@@ -1052,3 +1052,85 @@ multisession 15、multisession-ui 23、catalog 18、todo 30、subagent 21、cach
 以及 rebase 进来的 v29 proxy 32/32，共 256 项）。
 
 **最终产物**：`index-5e8df10b1b.js`（由 `index-104b65a7f1.js` 增量生成，旧产物保留可回滚）。
+---
+
+## v34 · 工具执行超时与取消传播（工具挂死不再拖住整轮）
+
+**现象**：工具永不 resolve 时（网络挂起、沙箱 Worker 不回收、扩展工具写错 Promise），整轮 run 永久
+挂住，页面一直转圈；点「停止」也没用——`abort()` 只置了 run 的 signal，内核仍在等工具自己返回。
+
+**根因**：`Ql()` 直接 `await tool.execute(...)`，没有超时、不参与取消竞争；放弃等待后迟到 reject
+也没有被吞掉。
+
+**上游对标**（源码级）：Vercel AI SDK `timeout: { toolMs, tools: { <name>Ms } }` 且把
+`mergeAbortSignals(abortSignal, toolMs)` 传进工具；OpenAI Agents SDK `FunctionTool.timeout` 用
+`asyncio.wait_for` 竞争、默认把超时作为工具结果回填（error_as_result）；MCP TS SDK
+`DEFAULT_REQUEST_TIMEOUT_MSEC = 60_000` + signal 取消；SWE-agent 每条命令 25s timeout。
+
+**修复**（`scripts/patch_tool_timeout_v34.py`，只改 `Ql()` + 4 个 helper + 3 个工具的 `timeoutMs`）：
+- 真实执行与「超时 / 用户中止」竞争，任一先到立即释放等待，不再挂死；
+- 传给工具的 signal 由「用户中止 + 超时」合并（`AbortController` 转发），协作式工具能收到取消；
+  未配置超时时退化为直通、零额外对象；
+- 超时按可读错误回填（`isError=true`，不设 `terminate`），模型可自我纠正；连续相同超时仍由 v33 熔断兜底；
+- 逐工具 `tool.timeoutMs` 覆盖，`0` = 显式关闭；默认 300s，`window.__piToolTimeoutMs` 可覆盖并夹取
+  `[100ms, 1h]`；`window.__piToolTimeoutStats` 暴露 `count/aborted/lastTool/lastMs`。
+
+**回测**：`python3 tests/tool_timeout_backtest.py --js public/assets/index-8dc28d19dc.js --baseline-js public/assets/index-a00c660365.js`
+→ **43/43 PASS**（10 项静态 + 33 项行为）；旧产物 T1 挂死 3s 无结果、T4 无视 400ms 阈值等满 1.5s、
+T6 并行批次被一个挂死工具拖住，作为负向基线。真实 API：基线挂死 6s（烧掉 342 tokens 无产出），
+v34 按 2.5s 阈值收尾并二次请求给出终答；真实工具闭环返回 `hello-v34`。
+
+**回归**：hook 14/14、ext 11/11、delivery 10/10、longtask 7/7、compact 21/21、multisession 15/15、
+subagent 21/21、cache 全通过、multisession-ui 23/23、catalog 全通过、todo 全通过、deploy 45/45、
+proxy-timeout 全通过、stream-idle 26/26、loop-guard 26/26；`wrangler deploy --dry-run` 通过。
+
+**回滚**：`git revert <commit>`；只新增一个产物文件并切换 `index.html` 引用，未改依赖/Worker/代理/流式。
+
+## v35 · 流式实时渲染回调隔离（页面渲染异常不再中断网络流）
+
+**现象**：切视图 / 会话切走 / 页面卸载时，正在流式的回答会「清空重来」或界面永久停在
+「正在生成」，且同一轮在服务端账单上出现 **2 次上游请求**。v32 复核时已记录该缺口
+（`window.__piLive` 抛 `TypeError: ... reading 'sessions'`），本轮补上复现与修复。
+
+**根因**：`ha()` 的 `push` 回调内联执行 `i && window.__piLive && window.__piLive(h)`。
+`__piLive` 走 `__ensureStream()` → `E("#conversation")`（`document.querySelector`）→
+`.querySelector(".message-list")`，容器不在文档里时直接抛 `TypeError`。异常沿 `push` 冒泡：
+- 落到 `Ps()` 的 catch → `state=error`（非 terminal）→ `Eg()` 降级成非流式**再请求一次**，
+  已流出文本/工具参数被丢弃，token 双倍；
+- 若 `error` 事件再次触发抛错（`push` 在 `Ps` 的 catch 里又执行一次），异常直接冲出
+  `Ps/ha`，`Eg()` 的 async IIFE 变成 `unhandledRejection`，返回给调用方的事件队列再也收不到
+  `done` → 界面永久转圈（真实 API 复现：20s 未结束、`agent_end=0`、2 条未捕获 rejection）。
+- `window.__piLive` 被别处改成 truthy 非函数时同样直接抛，用户看到空回复。
+
+**上游对标**（源码级）：vercel/ai `packages/ai/src/util/notify.ts` 对每个回调 `try/catch`，
+注释原文 “Errors in callbacks do not break the generation flow.”；OpenHands
+`src/contexts/conversation-websocket-context.tsx` 把 WS parse+分发整体 `try/catch` 只 `warn`，
+`src/stores/use-event-store.ts` 把流式 `uiEvents` 与持久 `events` 拆成两条通道（渲染失败不影响
+事件落库）。
+
+**修复**（`scripts/patch_ui_live_isolation_v35.py`，只改 `ha()` 的 push 通道）：
+- 新增 `__piLiveSink(enabled)`：hook 不存在/非函数 → no-op；异常 `try/catch` 吞掉并计数；
+  每轮独立计数，连续失败达到阈值（默认 3，`window.__piLiveGuardCfg.maxErrors` 夹取 1..100）
+  即本轮暂停渲染，不影响会话与网络；
+- `push` 里先走隔离后的 sink，再**无条件** `l.push(__piSnapEvent(h))`，事件/文本/工具参数不丢；
+- `window.__piLiveGuard` 暴露 `rounds/calls/dropped/trips/lastError` 供线上排查。
+
+**回测**：`python3 tests/stream_ui_isolation_backtest.py --js public/assets/index-b0cf9ca4c3.js --out reports/ui-isolation-v35`
+→ **37/37 PASS**（30 行为 + 7 静态）；旧产物 `index-8dc28d19dc.js` 同套 **17/37**（T3/T5 各 2 次请求、
+T4 文本与事件全丢 + 逃逸 rejection、T6 空回复、无可观测计数）作为负向基线。
+
+**真实 API**（moxuna `deepseek-flash`，`scripts/live_ui_isolation_check.js`，2×2 矩阵）：
+
+| 产物 | `__piLive` | 请求数 | agent_end | 结果 | 未捕获 rejection | 耗时 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 旧 | 抛错 | 1 | 0 | 挂起/空 | 2 | 20s（上限） |
+| 旧 | 正常 | 1 | 1 | 正确 | 0 | 1.49s |
+| 新 | 抛错 | 1 | 1 | 正确 | 0 | 1.49s |
+| 新 | 正常 | 1 | 1 | 正确 | 0 | 1.03s |
+
+**回归**：hook 14/14、ext 11/11、delivery 10/10、longtask 7/7、compact 21/21、multisession 15/15、
+subagent 21/21、cache 9/9、multisession-ui 23/23、catalog 11/11、todo 30/30、deploy 45/45、
+proxy-timeout 32/32、stream-idle 26/26、loop-guard 26/26、tool-timeout 43/43；
+`wrangler deploy --dry-run` 通过；补丁可复现（同输入 sha256 一致）。
+
+**回滚**：`git revert <commit>`；只新增一个产物文件并切换 `index.html` 引用，未改 Worker/代理/流式解析/工具内核。

@@ -165,6 +165,12 @@ jobs:
       - name: Pyodide 沙箱预热/阶段化超时回测（v48 · issue #14 P0）
         run: python3 tests/py_warm_backtest.py --js tests/fixtures/legacy-index/index-6b43af336f.js --baseline-js tests/fixtures/legacy-index/index-3228728831.js --sandbox-src src/index.js --index-html public/index.html --out reports/py-warm-v48
 
+      - name: 工具执行超时与取消传播回测（v34 · 旧产物）
+        run: python3 tests/tool_timeout_backtest.py --js public/assets/index-8dc28d19dc.js --baseline-js public/assets/index-a00c660365.js --out reports/tool-timeout-v34
+
+      - name: 流式实时渲染回调隔离回测（v35 · 旧产物）
+        run: python3 tests/stream_ui_isolation_backtest.py --js public/assets/index-b0cf9ca4c3.js --out reports/ui-isolation-v35
+
   # ── 生产部署：仅 main 分支 ──
   deploy-production:
     needs: ci

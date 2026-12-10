@@ -1,0 +1,209 @@
+[
+ {
+  "case": "R1 基础对话",
+  "expect": "200",
+  "status": 200,
+  "elapsed": 1.371,
+  "usage": {
+   "prompt_tokens": 9,
+   "completion_tokens": 6,
+   "total_tokens": 15,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   },
+   "prompt_cache_hit_tokens": 0,
+   "prompt_cache_miss_tokens": 9
+  },
+  "extra": {
+   "has_text": true
+  }
+ },
+ {
+  "case": "R2 多轮记忆",
+  "expect": "200",
+  "status": 200,
+  "elapsed": 1.348,
+  "usage": {
+   "prompt_tokens": 26,
+   "completion_tokens": 1,
+   "total_tokens": 27,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   },
+   "prompt_cache_hit_tokens": 0,
+   "prompt_cache_miss_tokens": 26
+  },
+  "extra": {}
+ },
+ {
+  "case": "R2b 记忆正确",
+  "expect": "42",
+  "status": 200,
+  "elapsed": 0,
+  "usage": null,
+  "extra": {
+   "text": "42"
+  }
+ },
+ {
+  "case": "R3 流式输出",
+  "expect": "200 + [DONE]",
+  "status": 200,
+  "elapsed": 1.227,
+  "usage": null,
+  "extra": {
+   "chunks": 12,
+   "deltas": 9,
+   "done": true,
+   "usage": {
+    "prompt_tokens": 12,
+    "completion_tokens": 9,
+    "total_tokens": 21,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "prompt_cache_hit_tokens": 0,
+    "prompt_cache_miss_tokens": 12
+   },
+   "finish": "stop"
+  }
+ },
+ {
+  "case": "R4 并行工具声明",
+  "expect": ">=1 tool_call",
+  "status": 200,
+  "elapsed": 1.702,
+  "usage": {
+   "prompt_tokens": 327,
+   "completion_tokens": 67,
+   "total_tokens": 394,
+   "prompt_tokens_details": {
+    "cached_tokens": 128
+   },
+   "prompt_cache_hit_tokens": 128,
+   "prompt_cache_miss_tokens": 199
+  },
+  "extra": {
+   "tool_calls": 2,
+   "names": [
+    "read",
+    "search"
+   ]
+  }
+ },
+ {
+  "case": "R5 工具结果回填",
+  "expect": "200",
+  "status": 200,
+  "elapsed": 1.185,
+  "usage": {
+   "prompt_tokens": 134,
+   "completion_tokens": 2,
+   "total_tokens": 136,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   },
+   "prompt_cache_hit_tokens": 0,
+   "prompt_cache_miss_tokens": 134
+  },
+  "extra": {}
+ },
+ {
+  "case": "R5b 使用工具结果",
+  "expect": "hello-world",
+  "status": 200,
+  "elapsed": 0,
+  "usage": null,
+  "extra": {
+   "text": "hello-world"
+  }
+ },
+ {
+  "case": "R6 伪造 tool_call_id",
+  "expect": "4xx",
+  "status": 400,
+  "elapsed": 0.785,
+  "usage": null,
+  "extra": {}
+ },
+ {
+  "case": "R7 长上下文",
+  "expect": "200",
+  "status": 200,
+  "elapsed": 2.155,
+  "usage": {
+   "prompt_tokens": 18609,
+   "completion_tokens": 1,
+   "total_tokens": 18610,
+   "prompt_tokens_details": {
+    "cached_tokens": 18432
+   },
+   "prompt_cache_hit_tokens": 18432,
+   "prompt_cache_miss_tokens": 177
+  },
+  "extra": {
+   "prompt_chars": 35289
+  }
+ },
+ {
+  "case": "R8 401",
+  "status": 401,
+  "elapsed": 0.448,
+  "expect": "401",
+  "raw": "{\"error\":{\"code\":\"\",\"message\":\"Invalid token (request id: 202611172138257179467828268d9d6wjxs33PR)\",\"type\":\"new_api_erro"
+ },
+ {
+  "case": "R9 空 messages",
+  "expect": "4xx/5xx",
+  "status": 500,
+  "elapsed": 0.414,
+  "usage": null,
+  "extra": {}
+ },
+ {
+  "case": "R10 非法JSON",
+  "status": 400,
+  "expect": "400"
+ },
+ {
+  "case": "R11 未知模型",
+  "expect": "4xx",
+  "status": 503,
+  "elapsed": 0.407,
+  "usage": null,
+  "extra": {}
+ },
+ {
+  "case": "R12 emoji",
+  "expect": "200",
+  "status": 200,
+  "elapsed": 1.184,
+  "usage": {
+   "prompt_tokens": 13,
+   "completion_tokens": 4,
+   "total_tokens": 17,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   },
+   "prompt_cache_hit_tokens": 0,
+   "prompt_cache_miss_tokens": 13
+  },
+  "extra": {}
+ },
+ {
+  "case": "R12b emoji 回显",
+  "status": 200,
+  "text": "🙂→✅",
+  "expect": "含 emoji"
+ },
+ {
+  "case": "R13 3 并发",
+  "status": [
+   200,
+   200,
+   200
+  ],
+  "elapsed": 1.542,
+  "expect": "[200,200,200]"
+ }
+]
