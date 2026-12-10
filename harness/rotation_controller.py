@@ -266,6 +266,8 @@ ALERT_REPEAT_WINDOW_S = 900.0
 MAX_SHORT_REMAINING_RETRIES = 3
 #: 被拒的短命认领最多记多少条（持久化，供 creates 口径剔除与审计）。
 MAX_SHORT_CLAIM_RECORDS = 512
+#: 每账号最近一次地区观察的持久化上限（与 short_claim 同量级）。
+MAX_REGION_HINT_RECORDS = 512
 #: 短命租约释放时写进 stop 记录的 reason。
 SHORT_REMAINING_CLAIM_REASON = "short_remaining_claim"
 #: bootstrap 失败分因告警前缀（三类独立计数，不再混成 bringup_failed 一个数字）。
@@ -1601,6 +1603,10 @@ class RotationController:
         #: 被拒的短命认领 lease_id → 拒绝时刻（持久化）。这些租约虽然写了
         #: created，但没有真正占用服务槽位，不能计入 creates_last_hour。
         self._short_claim_leases: dict[str, float] = {}
+        #: 分配后从 endpoint(m-s-<region>) 读回的最近地区观察：
+        #: slug → {region, class, at, lease_id}（持久化）。只用于选号偏好，
+        #: 不改变资格/预算/熔断，也不触发 unassign。
+        self._region_hints: dict[str, dict[str, Any]] = {}
         #: bootstrap 失败分因累计：no_live_kernel / staging_failed / other。
         self._bootstrap_failure_counts: dict[str, int] = {
             kind: 0 for kind in rot.BOOTSTRAP_FAILURE_KINDS
@@ -1730,6 +1736,19 @@ class RotationController:
                 for k, v in rejected.items()
                 if isinstance(k, str) and isinstance(v, (int, float))
             }
+        region_hints = doc.get("region_hints") or {}
+        if isinstance(region_hints, dict):
+            for slug, entry in region_hints.items():
+                if not isinstance(slug, str) or not isinstance(entry, dict):
+                    continue
+                region = str(entry.get("region") or "")
+                self._region_hints[slug] = {
+                    "region": region,
+                    # 分类按当前代码重算，不信任可能过期的持久化值。
+                    "class": rot.region_survival_class(region),
+                    "at": float(entry.get("at") or 0.0),
+                    "lease_id": str(entry.get("lease_id") or ""),
+                }
         failure_counts = doc.get("bootstrap_failure_counts") or {}
         if isinstance(failure_counts, dict):
             for kind in rot.BOOTSTRAP_FAILURE_KINDS:
@@ -2971,9 +2990,39 @@ class RotationController:
                     skip_drain=bool(rec.get("skip_drain")),
                     # bootstrap 失败分因的输入（LeaseManager 写 error 时已脱敏）。
                     error=str(rec.get("error") or ""),
+                    region=rot.parse_lease_region(rec.get("endpoint")),
                 )
             )
         return views
+
+    def _region_hints_from_rows(self, rows: list[dict[str, Any]]) -> dict[str, tuple[float, str]]:
+        """状态文件缺失时，从租约 endpoint 兜底推导每账号最近地区。"""
+        hints: dict[str, tuple[float, str]] = {}
+        for rec in rows or []:
+            if not isinstance(rec, dict):
+                continue
+            region = rot.parse_lease_region(rec.get("endpoint"))
+            if not region:
+                continue
+            slug = str(rec.get("account") or "")
+            if not slug:
+                continue
+            created = float(rec.get("created") or 0.0)
+            if slug not in hints or created >= hints[slug][0]:
+                hints[slug] = (created, region)
+        return hints
+
+    def _region_for_account(
+        self, slug: str, row_hints: dict[str, tuple[float, str]]
+    ) -> str:
+        """持久化观察优先；租约记录更新时以租约记录为准。"""
+        row_at, row_region = row_hints.get(slug, (0.0, ""))
+        hint = self._region_hints.get(slug) or {}
+        region = str(hint.get("region") or "")
+        hint_at = float(hint.get("at") or 0.0)
+        if region and hint_at >= row_at:
+            return region
+        return row_region
 
     def _default_accounts(self) -> list[Any]:
         store = getattr(self.lease_manager, "store", None)
@@ -3036,6 +3085,8 @@ class RotationController:
             self._tier_snapshot = survival_tiers.TierSnapshot(
                 path=str(self.tiers_path), reason="error"
             )
+        rows_for_region = rows if rows is not None else []
+        row_region_hints = self._region_hints_from_rows(rows_for_region)
         views: list[rot.AccountView] = []
         for slug, acc, mapping in mapped:
             ledger = self._ledgers.setdefault(slug, rot.UsageLedger())
@@ -3043,6 +3094,7 @@ class RotationController:
             death_backoff = self._death_backoff.get(slug) or {}
             budget = self._effective_budget(slug, mapping)
             self._budget_effective[slug] = int(budget.max_starts_24h)
+            observed_region = self._region_for_account(slug, row_region_hints)
             views.append(
                 rot.AccountView(
                     slug=slug,
@@ -3060,6 +3112,8 @@ class RotationController:
                         (self._short_claim_backoff.get(slug) or {}).get("until") or 0.0
                     ),
                     tier=self._tier_snapshot.tier_for(slug, mapping.backend),
+                    region=observed_region,
+                    region_class=rot.region_survival_class(observed_region),
                 )
             )
         return views, unmapped
@@ -4314,6 +4368,54 @@ class RotationController:
         if self._last_plan is not None:
             self._last_plan.setdefault("short_remaining_claims", []).append(dict(info))
 
+    def _observe_lease_region(self, rec: dict[str, Any], now: float) -> dict[str, Any]:
+        """分配后读取 endpoint 地区，记入偏好状态；不 unassign、不额外 create。
+
+        免费 Colab 无法指定地区；美国地区实测短命，但立即 force_unassign
+        会多烧一次 create 并可能把账号推入 412/惩罚态。这里只写观察，
+        后续 tick 的 ``pick_account`` 按地区名次降权/保留。
+        """
+        account = str(rec.get("account") or "")
+        region = rot.parse_lease_region(rec.get("endpoint"))
+        klass = rot.region_survival_class(region)
+        info: dict[str, Any] = {
+            "account": account,
+            "lease_id": str(rec.get("id") or ""),
+            "region": region,
+            "class": klass,
+            "rank": rot.region_preference_rank(klass),
+            "at": float(now),
+        }
+        if account:
+            prev = self._region_hints.get(account) or {}
+            if float(prev.get("at") or 0.0) <= float(now):
+                self._region_hints[account] = {
+                    "region": region,
+                    "class": klass,
+                    "at": float(now),
+                    "lease_id": info["lease_id"],
+                }
+            if len(self._region_hints) > MAX_REGION_HINT_RECORDS:
+                keep = sorted(
+                    self._region_hints,
+                    key=lambda k: float((self._region_hints[k] or {}).get("at") or 0.0),
+                )[-MAX_REGION_HINT_RECORDS:]
+                self._region_hints = {k: self._region_hints[k] for k in keep}
+        if self._last_plan is not None:
+            self._last_plan.setdefault("region_aware", []).append(dict(info))
+        if klass == rot.REGION_CLASS_SHORT:
+            self._record_alert(
+                "region_short_lived_claim",
+                f"租约 {info['lease_id']} 分配到短命地区 {region or 'unknown'}"
+                f"（实测美国中位 1510s、>1h 41%）；仅记地区偏好，后续选号降权"
+                f"（不因地区 unassign/额外 create；短 TTL 仍由既有准入门槛处理）",
+                account=account,
+                lease_id=info["lease_id"],
+                region=region,
+                region_class=klass,
+            )
+        return info
+
     def _pick_short_retry_account(
         self,
         now: float,
@@ -4401,6 +4503,9 @@ class RotationController:
                 )
                 return None
             rec = mgr.create(account, name=backend, role=action.role, ttl_s=ttl_s)
+            # 地区只能分配后读回；不因美国地区立即 unassign/重试（会烧预算），
+            # 只记观察供后续选号降权；euw4/非美地区同理优先保留。
+            self._observe_lease_region(rec, now)
             short = self._short_claim_info(rec, now)
             if short is None:
                 return rec
@@ -4866,6 +4971,10 @@ class RotationController:
                 for slug, entry in sorted(self._short_claim_backoff.items())
             },
             "short_claim_leases": dict(sorted(self._short_claim_leases.items())),
+            "region_hints": {
+                slug: dict(entry)
+                for slug, entry in sorted(self._region_hints.items())
+            },
             "bootstrap_failure_counts": dict(sorted(self._bootstrap_failure_counts.items())),
             "budget_alert_keys": sorted(k for k, on in self._budget_alert_keys.items() if on),
             "alert_repeat": {k: dict(v) for k, v in sorted(self._alert_repeat.items())},
@@ -4899,6 +5008,10 @@ class RotationController:
                 for slug, entry in sorted(self._short_claim_backoff.items())
             },
             "short_claim_leases": dict(sorted(self._short_claim_leases.items())),
+            "region_hints": {
+                slug: dict(entry)
+                for slug, entry in sorted(self._region_hints.items())
+            },
             "bootstrap_failure_counts": dict(sorted(self._bootstrap_failure_counts.items())),
             "proxy_generation": self._proxy_generation,
             "pending_disk_writes": len(self._pending_disk_writes),
@@ -4985,6 +5098,10 @@ class RotationController:
                 for slug, entry in sorted(self._short_claim_backoff.items())
             },
             "short_claim_leases": dict(sorted(self._short_claim_leases.items())),
+            "region_hints": {
+                slug: dict(entry)
+                for slug, entry in sorted(self._region_hints.items())
+            },
             "bootstrap_failure_counts": dict(sorted(self._bootstrap_failure_counts.items())),
             "proxy_generation": self._proxy_generation,
             "pending_disk_writes": len(self._pending_disk_writes),

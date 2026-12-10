@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
@@ -137,6 +138,76 @@ SHORT_LIVED_BACKOFF_S: tuple[float, ...] = (120.0, 600.0, 1800.0, 7200.0)
 #: 概率极高，继续换号试只是把 churn 摊到别的账号上。
 SHORT_LIVED_REST_MIN_S: float = 7200.0
 SHORT_LIVED_TRIP_COUNT: int = 3
+
+# —— 按地区实际运行时长的选号偏好 ——
+#
+# 免费 Colab 的 create() 没有地区参数，地区只能在分配后从租约 endpoint
+# (`m-s-<region>-<id>`) 读回。2026-12-08/09 实测：美国 use/usc/usw 中位
+# 1510s、>1h 存活率 41%；非美国中位 11660s、>1h 88%（euw4 22/22 >1h）。
+# 因此这里只做**事后降权/保留**：短命地区不立即 unassign（force_unassign
+# 有 412/惩罚风险、且会多烧一次 create），而是在后续选号时排到长寿地区之后。
+LEASE_ENDPOINT_RE = re.compile(r"m-s-([a-z0-9]+)", re.IGNORECASE)
+#: 已知短命（美国）地区；`us-other` 是 `us*` 未列出的兜底归类。
+US_LEASE_REGIONS: frozenset[str] = frozenset({"use", "usc", "usw", "us", "us-other"})
+#: 已知长寿地区：euw4 实测 22/22 >1h，优先保留。
+PREFERRED_LEASE_REGIONS: frozenset[str] = frozenset({"euw4"})
+#: 先长后短，避免 `use1d10` 被 `us` 抢先匹配。
+KNOWN_LEASE_REGIONS: tuple[str, ...] = ("euw4", "usc", "use", "usw")
+REGION_CLASS_SHORT = "short"
+REGION_CLASS_LONG = "long"
+REGION_CLASS_PREFERRED = "preferred"
+REGION_CLASS_UNKNOWN = "unknown"
+#: 选号偏好名次：越小越优先。未知排在美国之前（不误伤无地区数据的账号），
+#: 但排在非美国/euw4 之后。
+REGION_PREFERENCE_RANK: dict[str, int] = {
+    REGION_CLASS_PREFERRED: 0,
+    REGION_CLASS_LONG: 1,
+    REGION_CLASS_UNKNOWN: 2,
+    REGION_CLASS_SHORT: 3,
+}
+
+
+def parse_lease_region(endpoint: Any) -> str:
+    """从租约 endpoint 解析 `m-s-<region>` 前缀，返回规范地区名。
+
+    例：`m-s-usc1c1-6i7k6v5tt08a` → `usc`；`m-s-use1d10-xxx` → `use`；
+    `m-s-euw4-xxx` → `euw4`。解析不到返回空串（未知地区，不做短命降权）。
+    """
+    if not isinstance(endpoint, str):
+        return ""
+    match = LEASE_ENDPOINT_RE.search(endpoint)
+    if match is None:
+        return ""
+    token = match.group(1).lower()
+    for known in KNOWN_LEASE_REGIONS:
+        if token.startswith(known):
+            return known
+    if token.startswith("us"):
+        return "us-other"
+    if token.startswith("eu"):
+        return "eu-other"
+    return token
+
+
+def region_survival_class(region: str) -> str:
+    """地区 → 实测存活分类（preferred / long / short / unknown）。"""
+    value = str(region or "").lower()
+    if value in PREFERRED_LEASE_REGIONS:
+        return REGION_CLASS_PREFERRED
+    if value in US_LEASE_REGIONS:
+        return REGION_CLASS_SHORT
+    if value.startswith("eu"):
+        return REGION_CLASS_LONG
+    return REGION_CLASS_UNKNOWN
+
+
+def region_preference_rank(region_or_class: str) -> int:
+    """地区或地区分类的选号名次；未知输入按 unknown 处理。"""
+    value = str(region_or_class or "").lower()
+    if value in REGION_PREFERENCE_RANK:
+        return REGION_PREFERENCE_RANK[value]
+    return REGION_PREFERENCE_RANK[region_survival_class(value)]
+
 
 #: 全局创建速率上限默认值（次/小时）：池补位 + warm 补位合计。
 #: active 接班（failover/emergency create）不受此限，否则 active 死了也补不上。
@@ -334,6 +405,10 @@ class AccountView:
     #: 存活档位 ``T1``–``T4``（来自 survival-tiers.json）；空字符串表示无档位
     #: 数据，选号回落到原有逻辑。
     tier: str = ""
+    #: 最近一次分配后从 endpoint `m-s-<region>` 读回的地区与存活分类。
+    #: 只影响选号排序（长寿/euw4 优先、美国降权），不改变资格/预算/熔断。
+    region: str = ""
+    region_class: str = ""
 
 
 @dataclass(frozen=True)
@@ -362,6 +437,8 @@ class LeaseView:
     #: 排空豁免只认 marker，**不会**据这些历史字段重新启用（见 ``_drain_exempt_ids``）。
     sentinel: bool = False
     skip_drain: bool = False
+    #: 分配后从 endpoint `m-s-<region>` 解析出的地区（未知为空串）。
+    region: str = ""
 
 
 @dataclass(frozen=True)
@@ -1290,9 +1367,14 @@ def pick_account(
             return 0.0
         return float(a.usage.starts_24h) / float(cap)
 
+    def _region_preference(a: AccountView) -> int:
+        # 地区只影响排序，资格仍由 _eligibility / 预算 / tier 门控决定。
+        return region_preference_rank(a.region_class or a.region)
+
     usable.sort(
         key=lambda a: (
             TIER_PREFERENCE.get(a.tier, TIER_UNKNOWN_PREFERENCE),
+            _region_preference(a),
             a.backoff_failures,
             _starts_pressure(a),
             a.consecutive_failures,
