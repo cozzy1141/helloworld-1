@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -121,16 +120,5 @@ func TestLeaseParamsProducerFeedsCollectThreePool(t *testing.T) {
 	}
 	if k.Busy == nil || *k.Busy {
 		t.Fatalf("kaggle-a busy = %v, want false (known, no sessions)", k.Busy)
-	}
-	// 页面渲染走 survivalValue 显示「样本不足（n）」而非空白/假值。
-	for _, want := range []string{
-		"survivalValue(l.s_h_30m,l.s_h_30m_samples)",
-		"survivalValue(l.s_h_2h,l.s_h_2h_samples)",
-		"survivalValue(l.rul_s,l.rul_samples,'s')",
-		"样本不足（",
-	} {
-		if !strings.Contains(Page, want) {
-			t.Fatalf("page missing %q", want)
-		}
 	}
 }

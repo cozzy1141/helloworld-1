@@ -136,50 +136,11 @@ func isJSRegexStart(script string, slash int) bool {
 	return true
 }
 
-func functionBodyContainsAssignment(script, functionName, assignment string) bool {
-	functionAt := strings.Index(script, "function "+functionName+"(")
-	assignmentAt := strings.Index(script, assignment)
-	if functionAt < 0 || assignmentAt < 0 || assignmentAt < functionAt {
-		return false
-	}
-	openAt := strings.IndexByte(script[functionAt:], '{')
-	if openAt < 0 {
-		return false
-	}
-	openAt += functionAt
-	depth := 0
-	for i := openAt; i < len(script); i++ {
-		switch script[i] {
-		case '{':
-			depth++
-		case '}':
-			depth--
-			if depth == 0 {
-				return assignmentAt > openAt && assignmentAt < i
-			}
-		}
-	}
-	return false
-}
-
-func TestPageScriptsAreBalancedAndFloorRendersInsideThreePool(t *testing.T) {
+func TestPageScriptsAreBalanced(t *testing.T) {
 	scripts := extractPageScripts(t, Page)
 	for i, script := range scripts {
 		if err := checkJSDelimiters(script); err != nil {
 			t.Fatalf("script %d delimiters invalid: %v", i+1, err)
 		}
-	}
-	var threePoolScript string
-	for _, script := range scripts {
-		if strings.Contains(script, "function renderThreePool(") {
-			threePoolScript = script
-			break
-		}
-	}
-	if threePoolScript == "" {
-		t.Fatal("renderThreePool function not found")
-	}
-	if !functionBodyContainsAssignment(threePoolScript, "renderThreePool", "threePoolFloor.innerHTML=") {
-		t.Fatal("threePoolFloor assignment is outside renderThreePool")
 	}
 }

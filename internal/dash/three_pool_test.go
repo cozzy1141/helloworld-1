@@ -229,17 +229,6 @@ func TestCollectThreePoolGatePolicyStatus(t *testing.T) {
 	}
 }
 
-func TestThreePoolPageContainsSegmentBLabels(t *testing.T) {
-	for _, want := range []string{
-		"S5 启用门已开启", "S5 启用门已关闭", "启用门状态未知",
-		"当前 floor 仅计", "依据：", "有效状态", "暂无数据",
-	} {
-		if !strings.Contains(Page, want) {
-			t.Fatalf("Page missing %q", want)
-		}
-	}
-}
-
 func TestCachedThreePoolConcurrentReads(t *testing.T) {
 	now := time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)
 	var calls atomic.Int32
@@ -380,13 +369,5 @@ func TestRegisterTripleAndQueueLatencyHuman(t *testing.T) {
 	}
 	if got := humanDuration(3725); got != "1小时2分" {
 		t.Fatalf("queue latency human = %q", got)
-	}
-}
-
-func TestThreePoolPageContainsSentinelAndFloorSeg(t *testing.T) {
-	for _, want := range []string{"哨兵", "floor 段", "未配置（默认关）", "哨兵不计", "threePoolFloor"} {
-		if !strings.Contains(Page, want) {
-			t.Fatalf("Page missing %q", want)
-		}
 	}
 }

@@ -14,8 +14,6 @@ func TestDashPageListUXMarkers(t *testing.T) {
 		"卡片可见窗口":    `var CARD_BATCH=6`,
 		"滚动加载哨兵":    `data-grid-sentinel`,
 		"加载更多按钮":    `data-grid-more`,
-		"租约表每页条数":   `var LEASE_PER=10`,
-		"租约表渲染函数":   `function renderLeases(`,
 		"历史行每页条数":   `var TASK_PER=20`,
 		"历史行渲染函数":   `function renderTaskRows(`,
 		"分页切片":      `function pageSlice(`,

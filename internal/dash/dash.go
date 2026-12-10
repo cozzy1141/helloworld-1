@@ -783,12 +783,6 @@ func (c *Collector) Handler(authSpec string) http.Handler {
 			c.handleKill(w, r)
 		case strings.HasSuffix(p, "/api/sessions"):
 			c.handleSessions(w, r)
-		case strings.HasSuffix(p, "/api/three-pool"):
-			snap := c.Snapshot()
-			if snap.ThreePool == nil {
-				snap.ThreePool = &ThreePoolState{Sources: []SupplySource{}, Metrics: []RuntimeMetric{}, Leases: []LeaseDetail{}, Gate: FloorGate{Text: "启用门状态未知"}}
-			}
-			writeJSON(w, snap.ThreePool)
 		case strings.HasSuffix(p, "/api/sched"):
 			snap := c.Snapshot()
 			if snap.Sched == nil {
