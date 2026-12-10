@@ -444,6 +444,15 @@ code{font-family:var(--font-mono);font-size:.94em;padding:1px 4px;border-radius:
 
 /* ---------- 后端卡片 ---------- */
 .grid{display:grid;grid-template-columns:1fr;gap:16px;align-items:start}
+/* 离线折叠区：默认收起，只露一行区头（含离线台数）；点开才渲染离线卡片。 */
+.offline-group{margin-top:16px;border:1px solid var(--line);border-radius:var(--radius-panel);background:var(--surface)}
+.offline-head{display:flex;align-items:center;gap:10px;width:100%;min-height:44px;padding:10px 16px;border:0;background:transparent;color:var(--text);font:inherit;font-size:13px;font-weight:600;text-align:left;cursor:pointer}
+.offline-head:hover{background:color-mix(in srgb,var(--accent) 6%,transparent)}
+.offline-title{flex:none}
+.offline-note{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-weight:400;font-size:12px}
+.offline-chev{flex:none;display:inline-flex;color:var(--muted)}
+.offline-head[aria-expanded="true"] .offline-chev svg{transform:rotate(180deg)}
+.offline-grid{margin:0;padding:0 16px 16px}
 .card{
   container-type:inline-size;
   min-width:0;
@@ -1178,6 +1187,7 @@ body.modal-open .content{overflow:hidden}
             <p>连接面板采集数据…</p>
           </div>
         </div>
+        <div id="offlineBox"></div>
       </section>
       <section class="view" id="relay" hidden>
         <div class="section-bar"><h2>Relay 域</h2><span id="relaysub"></span></div>
@@ -1509,7 +1519,7 @@ body.modal-open .content{overflow:hidden}
   };
 
   var root=document.documentElement;
-  var shell=$('#shell'), content=$('#content'), grid=$('#grid'), qbox=$('#qbox');
+  var shell=$('#shell'), content=$('#content'), grid=$('#grid'), qbox=$('#qbox'), offlineBox=$('#offlineBox');
   var pageTitle=$('#pageTitle'), health=$('#health'), refreshAt=$('#refreshAt');
   var sub=$('#sub'), avail=$('#avail'), segbar=$('#segbar');
   var sideDot=$('#sideDot'), sideText=$('#sideText'), ver=$('#ver'), foot=$('#foot');
@@ -1687,8 +1697,8 @@ body.modal-open .content{overflow:hidden}
   }
 
   // 动态卡片：租约类一张一条、服务器类一台一张（统一 dynCard 渲染）。
-  // 两者都保留"离线/过期也展示"的语义，只有 backends.json 的传统卡片
-  // 继续按"离线隐藏"处理（见 render）。
+  // 两类卡片的离线态不再直接铺在页面上：它们和传统卡片一起进折叠区
+  // （见 renderOffline），避免离线卡片把在线卡片挤到屏幕外。
   function remainTxt(b){
     if(!b.expires_at) return '无到期时间';
     var remain=Number(b.remaining_s);
@@ -1908,7 +1918,7 @@ body.modal-open .content{overflow:hidden}
 
   function emptyBackends(total){
     if(total>0){
-      return '<div class="empty-state">'+IC.server+'<strong>暂无在线执行端</strong><p>离线的执行端会自动隐藏，恢复连接后重新出现。</p></div>';
+      return '<div class="empty-state">'+IC.server+'<strong>暂无在线执行端</strong><p>离线后端收在下方折叠区里，恢复连接后自动回到这里。</p></div>';
     }
     return '<div class="empty-state">'+IC.server+'<strong>还没有后端</strong><p>在 <code>~/.config/bridge/backends.json</code> 里添加后端后，这里会自动出现。</p></div>';
   }
@@ -1950,22 +1960,49 @@ body.modal-open .content{overflow:hidden}
   function emptyQueue(){return ''}
 
   // ---------- 执行端卡片：可见窗口式按需渲染 ----------
-  // 卡片总量可能是几十张（每张一条动态租约）：首屏只渲染 CARD_BATCH 张，
-  // 滚到底部哨兵（或手动点“加载更多”）时再补下一批；加上卡片默认折叠，
+  // 卡片总量可能是几十张（每张一条动态租约）：首屏只渲染 CARD_BATCH 张在线
+  // 卡片，滚到底部哨兵（或手动点“加载更多”）时再补下一批；加上卡片默认折叠，
   // 单次刷新要拼的 HTML 与 DOM 节点都不是全量。
+  // 离线卡片不分页：它们默认收在折叠区里，不点开根本不进 DOM。
   var CARD_BATCH=6, gridLimit=CARD_BATCH, gridObs=null;
-  var LAST_SHOWN=[], LAST_TOTAL=0;
+  var LAST_ONLINE=[], LAST_OFFLINE=[], LAST_TOTAL=0;
+  // OFFLINE_OPEN 是折叠区的展开态：默认收起（只露区头），5s 刷新不重置。
+  var OFFLINE_OPEN=false;
+  function offlineGroupHtml(offline){
+    if(!offline.length) return '';
+    var open=OFFLINE_OPEN;
+    var body=open?('<div class="grid offline-grid">'+offline.map(card).join('')+'</div>'):'';
+    return '<section class="offline-group" data-offline="1">'+
+      '<button class="offline-head" type="button" data-offline-toggle="1" data-k="offline-toggle"'+
+      ' aria-expanded="'+(open?'true':'false')+'"'+
+      ' title="'+(open?'收起离线后端':'展开离线后端')+'">'+
+      '<span class="offline-title">离线 ('+offline.length+')</span>'+
+      '<span class="offline-note">'+(open?'点击收起':'默认收起 · 点击展开')+'</span>'+
+      '<span class="offline-chev">'+IC.chevD+'</span>'+
+      '</button>'+body+'</section>';
+  }
+  function renderOffline(){
+    var offline=LAST_OFFLINE||[];
+    patch(offlineBox,offlineGroupHtml(offline));
+    if(OFFLINE_OPEN&&offline.length) decorateTables(offlineBox);
+  }
   function renderGrid(){
-    var shown=LAST_SHOWN||[], total=LAST_TOTAL||0;
-    if(!shown.length){ patch(grid,emptyBackends(total)); stopGridObs(); return; }
-    gridLimit=Math.min(Math.max(gridLimit,CARD_BATCH),shown.length);
-    var vis=shown.slice(0,gridLimit);
+    var online=LAST_ONLINE||[], total=LAST_TOTAL||0;
+    if(!online.length){
+      // 全离线也要留出折叠区：在线区显示提示，离线卡片仍可展开查看。
+      patch(grid,emptyBackends(total));
+      stopGridObs();
+      renderOffline();
+      return;
+    }
+    gridLimit=Math.min(Math.max(gridLimit,CARD_BATCH),online.length);
+    var vis=online.slice(0,gridLimit);
     var html=vis.map(card).join('');
-    if(vis.length<shown.length){
+    if(vis.length<online.length){
       html+='<div class="grid-end" data-grid-sentinel="1"><button class="grid-more" type="button" data-grid-more="1">加载更多 · 还有 '+
-        (shown.length-vis.length)+' 张（滚动到底部自动加载）</button></div>';
-    }else if(shown.length>CARD_BATCH){
-      html+='<div class="grid-end"><span class="grid-note">已显示全部 '+shown.length+' 张卡片</span></div>';
+        (online.length-vis.length)+' 张（滚动到底部自动加载）</button></div>';
+    }else if(online.length>CARD_BATCH){
+      html+='<div class="grid-end"><span class="grid-note">已显示全部 '+online.length+' 张卡片</span></div>';
     }
     patch(grid,html);
     // 趋势图只能给已展开的卡片填：折叠卡片没有 [data-spark] 节点。
@@ -1979,6 +2016,7 @@ body.modal-open .content{overflow:hidden}
     // 展开卡片带的进程表也要补上窄屏列名。
     decorateTables(grid);
     watchGridSentinel();
+    renderOffline();
   }
   function stopGridObs(){ if(gridObs){gridObs.disconnect();gridObs=null} }
   function gridMore(){
@@ -1999,6 +2037,7 @@ body.modal-open .content{overflow:hidden}
   }
   document.addEventListener('click',function(e){
     if(e.target.closest('[data-grid-more]')){ gridMore(); return; }
+    if(e.target.closest('[data-offline-toggle]')){ OFFLINE_OPEN=!OFFLINE_OPEN; renderGrid(); return; }
     var tg=e.target.closest('[data-card-toggle]');
     if(!tg) return;
     var n=tg.getAttribute('data-card-toggle');
@@ -2008,11 +2047,12 @@ body.modal-open .content{overflow:hidden}
 
   function render(st){
     var all=(st&&st.backends)||[];
-    // 离线隐藏只针对 backends.json 的传统卡片（kind 为空）：动态卡
-    // 即使探活失败也保留，租约/元数据本身仍有排障价值。
-    var shown=all.filter(function(b){return b.ok||!!b.kind});
+    // 在线/离线分组：主网格只放在线卡片，离线卡片（传统卡 + 动态卡）统一
+    // 收进离线折叠区，默认收起。原来只隐藏传统离线卡的规则随之退役。
+    var online=all.filter(function(b){return b.ok});
+    var offline=all.filter(function(b){return !b.ok});
     // bs 只含在线卡片：概览计数、容量汇总、标题状态都按在线口径。
-    var bs=shown.filter(function(b){return b.ok});
+    var bs=online;
     var live=bs.filter(function(b){return b.sys&&b.sys.ok});
     var okN=bs.length;
     var total=all.length;
@@ -2110,7 +2150,7 @@ body.modal-open .content{overflow:hidden}
     refreshAt.textContent=fmtTime(st&&st.ts);
     ver.textContent=(st&&st.version)||'bridge';
 
-    LAST_SHOWN=shown; LAST_TOTAL=total;
+    LAST_ONLINE=online; LAST_OFFLINE=offline; LAST_TOTAL=total;
     renderGrid();
 
     var qhtml=queuePanel(st&&st.queue);
@@ -2120,7 +2160,11 @@ body.modal-open .content{overflow:hidden}
     var qnav=document.querySelector('.nav-link[data-sec="queue"]');
     if(qnav) qnav.style.display=hasQueue?'':'none';
 
-    $('#bksub').innerHTML=total?(bs.length?esc(bs.length+' 个在线后端'):'暂无在线执行端'):'还没有后端';
+    // 后端小节标题：在线台数为主，离线台数由折叠区自报（这里只做提示）。
+    $('#bksub').innerHTML=total
+      ?(bs.length?esc(bs.length+' 个在线后端'+(offline.length?' · 离线 '+offline.length:''))
+        :esc('暂无在线执行端'+(offline.length?' · 离线 '+offline.length:'')))
+      :'还没有后端';
     var footParts=['<span>bridge dash · '+esc((st&&st.version)||'dev')+'</span>',
       '<span>采集于 '+fmtTime(st&&st.ts)+' · '+(root.dataset.device==='mobile'?'移动端视图':'桌面视图')+'</span>'];
     if(st&&st.history_err) footParts.push('<span class="bad">趋势落盘失败：'+esc(st.history_err)+'</span>');
