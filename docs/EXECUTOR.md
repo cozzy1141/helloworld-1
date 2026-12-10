@@ -176,6 +176,35 @@ python3 harness/admin_app.py --port 8790 --trust-proxy --secure-cookie \
   --lease-accelerator '' --lease-ttl 39600
 ```
 
+#### 升级执行端二进制（bridge-bin 暂存 → 新租约生效）
+
+执行端的 `bridge serve` 二进制只由控制面 admin 的 `--bridge-bin`（线上
+`/opt/bridge-bin/bridge`，docker volume `bridge-bin`）经 `GET /dl/bridge/<sha256>`
+分发；租约 bootstrap 校验 sha 后才写 `/usr/local/bin/bridge`。所以升级 =
+换暂存字节，**不需要重启 admin 容器**（`_refresh_bridge_sha` 按 mtime+size 自动
+刷新 sha 与 URL）：
+
+```bash
+# 1) 暂存（字节来自 GHCR 已构建镜像，不在控制面本地编译）
+harness/stage_bridge_bin.sh --from-image f0f697a          # 需要 docker
+#    或无 docker 时用控制面正在运行的同一构建产物：
+harness/stage_bridge_bin.sh --from-file /usr/local/bin/bridge
+# 2) 校验公开下载端点（旧 sha 应变 404，新 sha 200 + X-Bridge-Sha256）
+harness/stage_bridge_bin.sh --check
+# 3) 回滚（脚本在覆盖前打印 backup 路径）
+harness/stage_bridge_bin.sh --rollback --backup /tmp/bridge-bin.bak-<旧sha前12位>
+```
+
+生效边界：**已在运行的 serve 不会被替换**（进程持有旧 inode）；新租约/轮换重建时
+bootstrap 才重新下载。验证新租约（无需登录 admin）：
+
+```bash
+curl -s http://127.0.0.1:<该租约 relay backend 端口>/v1/health | python3 -m json.tool
+bridge exec -backend <租约名> -cwd /tmp -- /usr/local/bin/bridge version   # 期望 bridge f0f697a
+```
+
+backend 端口来自 `~/.local/state/bridge/relay-status.json` 的 `backend_states`。
+
 `colab-relay.stickland.top` 自 2026-12-08 实证无 DNS（DoH NXDOMAIN），已停用；
 统一复用已经存在的存活路径路由：
 
