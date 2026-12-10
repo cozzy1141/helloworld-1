@@ -64,35 +64,36 @@ bootstrap 顶层代码、不联网、不读真实 `/work`：
 `"def okx_disk_preflight():"` 更新为新签名
 `"def okx_disk_preflight(path=OKX_WORK_DIR, usage_fn=None):"`（该断言只校验函数存在）。
 
-### 结果
+### 结果（在推送提交 `423f152` 的干净 worktree 上复跑，不含同目录其它 lane 的未提交改动）
 
 ```
-$ python3 -m pytest tests/test_okx_preflight_work_missing.py tests/test_okx_disk_hygiene.py -q
-2 failed, 11 passed        # 2 个失败见下：环境性既存失败
+$ python3 -m pytest -q tests/test_okx_preflight_work_missing.py tests/test_okx_disk_hygiene.py
+13 passed
 
 $ python3 -m pytest -q tests/test_bootstrap_credstage.py tests/test_bootstrap_sha_hardfail.py \
     tests/test_codex_bootstrap_install_20261209.py tests/test_kaggle_bootstrap_pi_acp_mjs.py \
-    tests/test_kaggle_bootstrap_register_wiring.py tests/test_plug_provider_bootstrap.py \
-    tests/test_okx_preflight_work_missing.py
-67 passed
+    tests/test_kaggle_bootstrap_register_wiring.py tests/test_plug_provider_bootstrap.py
+25 passed
 
-$ python3 -m pytest -q      # 全量
-41 failed, 1610 passed, 8 skipped, 66 subtests passed
+$ python3 -m pytest -q      # 全量，干净提交
+25 failed, 1626 passed, 8 skipped, 66 subtests passed
 ```
 
-全量 41 个失败**均与本改动无关**，两类已分别核实：
+全量 25 个失败与 `68f983e` 基线**完全一致**（同一批文件、同样数量），全部是既存
+环境性失败，与本改动无关：
 
-1. `test_okx_disk_hygiene.py::{test_clone_lane_…, test_sweep_…}` 在本机租约上失败
-   （`RuntimeError: 找不到可用的 okx 源仓库`：既存用例只给 `prepare_shared` 传了
-   `mirror_src`，`clone_lane` 内部的 `prepare_shared` 没传，本机又没有
-   `/work/okx*` 老克隆）。在未改动的 `68f983e` 干净 worktree 上同样失败。
-2. 其余 39 个（`test_colab_auth` / `test_admin_lease_routes` / `test_run_remote` /
-   `test_rotation_*` / `test_login_*` / `test_env_report` / …）是**同目录另一个 lane
-   的未提交改动** `harness/executor_lease.py`（`GitCredentialsMissing` 预检）造成的：
-   `executor_lease.GitCredentialsMissing: git 凭据源头缺失 … /home/collin/newapi/.secrets/git-credentials`。
-   该文件本 lane 未改、未 stage、未提交，工作区里保持原样。
-   对照实验：把本 lane 的改动应用到干净 `68f983e` worktree 后跑同一组文件，
-   失败数从 41 回到 25（= 未改动基线，含上面 2 个环境性失败）。
+- `ModuleNotFoundError: No module named 'mcp_server_colab_exec'`
+  （`test_login_*` / `test_run_remote` / `test_remote_runner` / `test_colab_auth`）；
+- 依赖 `HOME` / 可选依赖探测的断言（`test_env_report`、`test_config`，本机 `HOME=/tmp`）。
+
+注意：本工作区 `/work/colab-lab` 里有**另一个 lane 未提交的** `harness/executor_lease.py`
++ `tests/test_executor_lease.py`（`GitCredentialsMissing` 预检）。它们会把共享
+worktree 里的失败数抬到 41（多出 16 个 lease/admin/rotation 失败，报
+`executor_lease.GitCredentialsMissing: … /home/collin/newapi/.secrets/git-credentials`）。
+本 lane 未改、未 stage、未提交这两个文件；上表数字来自只含本 lane 提交的干净 worktree。
+早期 `test_okx_disk_hygiene.py::{test_clone_lane_…, test_sweep_…}` 报
+`RuntimeError: 找不到可用的 okx 源仓库`（本机当时没有 `/work/okx` 老克隆）；
+`/work/okx` 就位后这两个既存用例也通过。
 
 ## 4. 真实渲染冒烟
 
