@@ -93,3 +93,39 @@ clock/proc/API/probe, zero real sleep):
 - budget reserve boundary (remaining==reserve blocks,
   reserve+1 proceeds leaving reserve); max_concurrent=1 blocks.
 Directed: new 12 + existing test_modelscope_lease 79 = 91 passed.
+
+## Segment 4: bilateral reconciliation (main e71cfa3 vs branch)
+
+Detached sequential driver (one side settles before the other):
+branch full suite, then baseline full suite at
+e71cfa3451f117bb916ddcfbe9b9b27b3b690b70, pytest -q tests/.
+Verbatim rc and summaries:
+
+    branch_rc=1
+    baseline_rc=1
+    branch:   25 failed, 1566 passed, 8 skipped, 2 warnings, 66 subtests passed in 443.20s
+    baseline: 25 failed, 1554 passed, 8 skipped, 2 warnings, 66 subtests passed in 1382.00s
+
+Passed delta is exactly +12 = the new deterministic tests;
+collected 1599 (branch) vs 1587 (baseline); skips equal.
+
+Symdiff verbatim (comm -3 of sorted FAILED id sets, and of
+ERROR id sets):
+
+    symdiff.failed: <empty, 0 bytes>
+    symdiff.errors: <empty, 0 bytes>
+    diff branch.failed baseline.failed: identical (rc=0)
+
+Classification of the shared 25 failures (identical E-lines on
+both sides, diff rc=0; zero ERROR/collection entries either
+side, so script/collection errors = 0):
+- script/environment error: 21 x ModuleNotFoundError
+  "No module named 'mcp_server_colab_exec'" (executor env lacks
+  that optional module; harness/colab_auth.py import path).
+- test-failure (assertion, pre-existing on both sides):
+  4: "True is not false", PosixPath('/tmp/.config/colab-lab')
+  HOME-shape assertion, "False is not true",
+  "'missing' unexpectedly found ..." — same texts both sides.
+No branch-only failure, no baseline-only failure, hence no
+flake-isolation rerun was required to claim the sets equal:
+the 25-id sets and every E-line match byte-for-byte.
