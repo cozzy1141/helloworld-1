@@ -29,6 +29,8 @@
   D. 逐工具覆盖 tool.timeoutMs；`0` 表示显式关闭（deploy 这类交互式长任务）。
   E. 默认 300s，可用 window.__piToolTimeoutMs 覆盖并夹取 [100ms, 1h]；
      window.__piToolTimeoutStats 暴露 count/aborted/lastTool/lastMs。
+  F. 放弃等待时把已产生的进度回填 promise 一并收口（.catch 兜住订阅者抛错），
+     迟到失败不留 unhandledRejection。
 
 用法：
   python3 scripts/patch_tool_timeout_v34.py \
@@ -85,7 +87,7 @@ function __piToolTimeoutStats() {
 function __piToolTimeoutClamp(v) {
   return Math.max(__piToolTimeoutV34.minMs, Math.min(__piToolTimeoutV34.maxMs, Math.floor(v)));
 }
-// 默认阈值：window.__piToolTimeoutMs 可覆盖，夹取 [1s, 1h]。
+// 默认阈值：window.__piToolTimeoutMs 可覆盖，夹取 [100ms, 1h]。
 function __piToolTimeoutMs() {
   let ms = __piToolTimeoutV34.defaultMs;
   try {
@@ -193,6 +195,8 @@ QL_NEW = '''async function Ql(t, e, n) {
     __sig.dispose();
     // 已放弃的工具可能迟到 reject，必须吞掉，避免 unhandledRejection。
     __exec.catch(() => {});
+    // 已经推给订阅者的进度回填同样可能迟到 reject（订阅者抛错），一并收口。
+    await Promise.all(s).catch(() => {});
     const __st = __piToolTimeoutStats();
     if (__st) {
       __st.lastTool = t.toolCall.name;

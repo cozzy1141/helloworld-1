@@ -14,6 +14,7 @@
   9. 超时后被放弃的工具后续抛错 → 不产生 unhandledRejection
  10. tool.timeoutMs = 0 → 该工具关闭超时（长任务可显式豁免）
  11. 静态检查：超时判定在真实 execute 之外、信号合并在 execute 之内
+ 12. 放弃等待时进度回填 promise 抛错（订阅者炸）→ 不产生 unhandledRejection
 
 用法：
   python3 tests/tool_timeout_backtest.py \
@@ -164,6 +165,11 @@ function makeTools(mode, toolTimeoutMs) {
   } else if (mode === 'hang') {
     tools.push({ ...base, name: 'read', async execute(id, args, sig) {
       toolCalls++; watchSignal(sig); await new Promise(() => {}); } });
+  } else if (mode === 'hangEmit') {
+    tools.push({ ...base, name: 'read', async execute(id, args, sig, onUpdate) {
+      toolCalls++; watchSignal(sig);
+      onUpdate({ partial: 'partial-before-hang' });
+      await new Promise(() => {}); } });
   } else if (mode === 'hangReject') {
     tools.push({ ...base, name: 'read', async execute(id, args, sig) {
       toolCalls++; watchSignal(sig);
@@ -215,6 +221,9 @@ async function run(opts) {
     toolExecution: opts.toolExecution || 'sequential',
   });
   agent.subscribe(ev => events.push(ev));
+  // 订阅者抛错会让「进度回填」promise 迟到 reject，必须被内核收口。
+  if (opts.throwOnUpdate)
+    agent.subscribe(ev => { if (ev.type === 'tool_execution_update') throw new Error('subscriber boom'); });
   const t0 = Date.now();
   let hung = false;
   const limit = opts.harnessTimeout || 3000;
@@ -232,6 +241,8 @@ async function run(opts) {
     ? last.message.content.filter(c => c.type === 'text').map(c => c.text).join('') : '';
   let stats = null;
   try { stats = sandbox.window.__piToolTimeoutStats || null; } catch (e) {}
+  // 迟到 reject 的 unhandledRejection 在下一个事件轮次才上报，先放一拍再取证。
+  await new Promise(r => setTimeout(r, 60));
   return {
     elapsed, requests: requestCount, toolCalls,
     execStart: events.filter(e => e.type === 'tool_execution_start').length,
@@ -276,6 +287,8 @@ async function run(opts) {
     out.push(['T8 阈值夹取', await run({ plan: [one()], mode: 'slow', delayMs: 60, cfgMs: 1 })]);
     out.push(['T9 迟到抛错', await run({ plan: [one()], mode: 'hangReject', cfgMs: 400, harnessTimeout: 2500 })]);
     out.push(['T10 显式豁免', await run({ plan: [one()], mode: 'slow', delayMs: 700, cfgMs: 300, toolTimeoutMs: 0 })]);
+    out.push(['T11 进度回填迟到抛错', await run({ plan: [one()], mode: 'hangEmit', cfgMs: 400,
+      throwOnUpdate: true, harnessTimeout: 2500 })]);
   } catch (e) {
     out.push(['harness', { harnessError: [String(e && e.stack || e)] }]);
   }
@@ -305,8 +318,10 @@ def static_checks(js_path: Path):
         f"race={race}")
     add("S6 传给工具的是合并信号", "__piToolSignal(e, __ms)" in text and "__sig.signal" in text)
     add("S7 迟到拒绝被吞掉", "__exec.catch(() => {});" in text[ql:ql + 2000])
-    add("S8 逐工具 timeouts 覆盖", "timeoutMs" in text)
-    add("S9 允许 0 表示关闭（不夹取）", "__piToolTimeoutDisabled" in text or "=== 0" in text)
+    add("S7b 进度回填在放弃等待时也收口", "Promise.all(s).catch(() => {})" in text[ql:ql + 2000])
+    add("S8 逐工具 timeouts 覆盖",
+        all(k in text for k in ["timeoutMs: 900000", "timeoutMs: 1800000", "timeoutMs: 0"]))
+    add("S9 允许 0 表示关闭（不夹取）", "if (v <= 0) return 0;" in text)
     add("S10 关键函数未被破坏", all(k in text for k in ["function Eg(", "async function Ps(", "function ha(", "async function Yl(", "async function Xl(", "__piLoopGuardCheck"]))
     return checks
 
@@ -388,6 +403,11 @@ def main() -> int:
 
     t10 = by_name.get("T10 显式豁免", {})
     add("T10 timeoutMs=0 关闭超时", t10.get("okEnds") == 1 and t10.get("timeoutEnds") == 0, t10)
+
+    t11 = by_name.get("T11 进度回填迟到抛错", {})
+    add("T11 进度回调抛错不产生 unhandledRejection", (t11.get("unhandled") or []) == [], t11.get("unhandled"))
+    add("T11 挂死工具仍按时超时收尾", t11.get("hung") is False and t11.get("timeoutEnds") == 1
+        and t11.get("toolErrors") == 1, t11)
 
     baseline = {}
     if args.baseline_js:
