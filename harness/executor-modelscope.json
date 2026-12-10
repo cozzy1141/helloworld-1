@@ -1,6 +1,0 @@
-{
- "version": 1,
- "name": "modelscope",
- "kind": "modelscope",
- "tunnel": "wss://code.stickland.top/v1/tunnel/register-kaggle"
-}

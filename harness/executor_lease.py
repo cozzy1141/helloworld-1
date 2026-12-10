@@ -99,11 +99,6 @@ DEFAULT_RELAY_URL = "wss://code.stickland.top/v1/tunnel/register"
 #: backend_tunnel("kaggle") 在 executor-kaggle.json 缺失时回退到这里，
 #: 保证 kaggle claim 绝不落到 Colab 或通用端点。
 DEFAULT_KAGGLE_RELAY_URL = "wss://code.stickland.top/v1/tunnel/register-kaggle"
-#: ModelScope 专用注册路由：与 Kaggle 同属 leased 组（relay 18882），入口同为
-#: register-kaggle。backend_tunnel("modelscope") 在 relay-backends/modelscope.json
-#: 与 executor-modelscope.json 均缺失时回退到这里，保证 ms claim 绝不落到
-#: Colab relay_url（18881，ms 名不在该 relay 的 backend 列表内会被拒绝）。
-DEFAULT_MODELSCOPE_RELAY_URL = "wss://code.stickland.top/v1/tunnel/register-kaggle"
 DEFAULT_NAME = "colab"
 DEFAULT_ROOTS = "/work,/tmp,/content"
 DEFAULT_PI_PACKAGE = "@earendil-works/pi-coding-agent@1.8.0"
