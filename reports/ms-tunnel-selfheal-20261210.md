@@ -129,3 +129,37 @@ side, so script/collection errors = 0):
 No branch-only failure, no baseline-only failure, hence no
 flake-isolation rerun was required to claim the sets equal:
 the 25-id sets and every E-line match byte-for-byte.
+
+## Segment 5: residuals and completion
+
+Residual risks (honest boundaries of this branch):
+- Serve stall signal is bridge-pid ESTABLISHED TCP state via
+  /proc (fd inode x /proc/net/tcp), the only progress surface
+  visible inside the space; the Go bridge frame/pong timestamps
+  themselves are not exposed to app.py. A half-open drop that
+  preserves ESTABLISHED would not be seen serve-side and falls
+  back to the existing controller 300s mount_unmounted retire.
+- New app.py template (and slot-correct BACKEND for slot1
+  spaces) lands through the existing builder path: fresh space
+  creation or predecessor-None builds; a pre-existing slot
+  space redeploys its stored repo contents as before.
+- Prewarm spends one deploy ~480s before predicted tunnel
+  death; budget reserve (remaining > 1) and the one-attempt
+  guard bound the burn, and adoption cases are distinguished
+  from not-ready cases by the recorded gap_s (never faked 0).
+- No live ModelScope dual-slot validation was performed:
+  branch-only lane (no deploy/merge/spec/restart by order).
+
+Completion checklist:
+- Gate0 ls-remote rc=0 pre-code; skeleton pushed before code.
+- A: 45s stall -> kill/backoff-capped respawn + re-REGISTER,
+  episode cap 5, stable-reset aligned per Segment 2.
+- B: parametrized prewarm at 1823-480=1343s on a free slot
+  within max_concurrent + DeployBudget reserve; adopt at
+  retire with truthful gap_s.
+- Directed tests 91 passed (12 new + 79 existing MS lease);
+  bilateral symdiff empty both FAILED and ERROR sets.
+- Branch-only: code commit 92a6b35, tests cb4f06f, report
+  segments pushed on fix/ms-tunnel-selfheal-20261210.
+
+MS-TUNNEL-SELFHEAL-DONE
