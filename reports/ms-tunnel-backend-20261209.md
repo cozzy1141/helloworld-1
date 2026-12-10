@@ -34,3 +34,27 @@
 - main 缺失证据：`git cat-file -e origin/main:<path>` rc=128，涉及新增测试、`executor-modelscope.json`、两个 relay-backends policy 文件。
 
 ### 定向测（branch）
+- `python -m pytest -q tests/test_modelscope_tunnel_backend_20261209.py tests/test_executor_lease.py` → rc=0
+- 原文：`141 passed, 23 subtests passed in 19.77s`
+
+### 双边全量对账（base = 当前 main `8aefba9`）
+- 两侧同命令：`python -m pytest -q --ignore=tests/test_snt2_hazard_estimator.py`
+- **base rc=1**：`25 failed, 1576 passed, 8 skipped, 2 warnings, 66 subtests passed in 439.42s (0:07:19)`
+- **branch rc=1**：`25 failed, 1588 passed, 8 skipped, 2 warnings, 66 subtests passed in 507.56s (0:08:27)`
+- 失败集 base 25 行 / branch 25 行；`comm -3 base-fail branch-fail` 原文为空（`lines=0`, `comm rc=0`）
+- `diff -u base-fail branch-fail` 原文为空（`diff rc=0`）
+- 25 条均为环境类缺可选依赖/凭据（auth/login/remote-runner 类），两侧逐条一致；passed +12 为新增 ms tunnel 断言，非回归。
+- 门禁：**双 rc=1/1，symdiff 为空** → PASS。
+
+### file:line 证据（recovery branch）
+- `harness/executor_lease.py:106` `DEFAULT_MODELSCOPE_RELAY_URL = "wss://code.stickland.top/v1/tunnel/register-kaggle"`
+- `harness/admin_app.py:648` `if isinstance(backend, str) and (backend == "modelscope" or backend.startswith("modelscope-")):`
+- `harness/executor-modelscope.json:5` `"tunnel": "wss://code.stickland.top/v1/tunnel/register-kaggle"`
+- `harness/relay-backends/modelscope.json:5` / `.../modelscope-cn-stickland.json:5` 同一 register-kaggle 入口
+- `tests/test_modelscope_tunnel_backend_20261209.py:81,91,175` 完整 policy / reconcile 同步 / 注册名家族兜底断言
+- 上述路径在 `origin/main` 均不存在（rc=128），故本修复仍在 branch-only 恢复 lane，报告只证明分支内容与原对象一致。
+
+## 结论
+- `7e0670a`（含 parent `40daefa`）未合入 main；远端原分支已消失；本 lane 已从本地对象恢复并推新分支。
+- 定向测 rc=0；双边全量 rc=1/1 且失败集 symdiff 原文为空；未 merge、未部署、未改 spec。
+- marker: MS-TUNNEL-BACKEND-DONE
