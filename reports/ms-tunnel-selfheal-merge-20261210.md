@@ -34,3 +34,22 @@ Plan (segments pushed one at a time, each <=40 lines):
 - S2 M2a: detached bilateral full suites (premise main vs merge tree), rc + symdiff.
 - S3 M2b: red-item classification + same-blob flake falsification + directed test.
 - S4 M3: FF main push + ls-remote recheck + marker MS-TUNNEL-SELFHEAL-MERGE-DONE.
+
+## Segment 1: M1 merge of candidate into premise main
+
+Precheck `git merge-tree --write-tree 865092a8... b4d9c29...`:
+- rc=0, stderr_bytes=0
+- tree=`c05f9cb4e56bc988acd7780cd362968df59ad9ce` (== step6 V4 expected, no conflict)
+
+Real merge on branch `merge/ms-tunnel-selfheal-20261210`:
+- `git merge --no-edit b4d9c293...` -> rc=0, "Merge made by the 'ort' strategy"
+- merge commit `2ab7928fe02c0d076e07fb8dbbbb4d6569de9298`
+- HEAD tree `2277ad8e...`; vs merge-tree tree `c05f9cb4...` the only difference is
+  the added `reports/ms-tunnel-selfheal-merge-20261210.md` (this report skeleton).
+- Files vs premise: M `harness/modelscope_lease.py`,
+  A `reports/ms-tunnel-selfheal-20261210.md`,
+  A `tests/test_ms_tunnel_selfheal_20261210.py`,
+  A `reports/ms-tunnel-selfheal-merge-20261210.md`.
+- No spec/controller/deploy/Dockerfile/kaggle path touched (grep -> NONE).
+
+M1 verdict: PASS (no conflict; only candidate code/test/report + this report).
