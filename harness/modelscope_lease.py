@@ -102,6 +102,22 @@ DEFAULT_MAX_MOUNT_RECOVERIES = 3
 #: 挂载回收的独立 death_cause（survival_log 已列入 PLANNED_CAUSES：控制器计划性
 #: 介入，fold regime=planned，不污染自然 lost 死亡样本口径）。
 MOUNT_UNMOUNTED_CAUSE = "mount_unmounted"
+#: MS 隧道周期寿命下界（诊断实测簇 1823-1899s，n=8；下界口径偏保守=早触发）。
+DEFAULT_TUNNEL_PERIOD_S = 1823
+#: 预热提前量：预计死亡前先拉起 successor（冷启 REGISTER 实测 ~60-180s，
+#: 取 480s 覆盖上界并留切换裕量；诊断段 5a 建议 5-8min）。
+DEFAULT_PREWARM_LEAD_S = 480
+#: 预热预算保留：扣完预热那次 deploy 后当日至少还剩该次数给正常接班冷启。
+DEFAULT_PREWARM_BUDGET_RESERVE = 1
+#: serve 侧隧道自愈参数（注入 app.py 模板；45s 与 bridge 读超时静默口径一致）。
+DEFAULT_TUNNEL_STALL_TIMEOUT_S = 45
+DEFAULT_RECONNECT_BASE_S = 5
+DEFAULT_RECONNECT_MAX_S = 60
+DEFAULT_MAX_TUNNEL_RECONNECTS = 5
+#: 重连尝试计数重置门槛：新进程 ESTABLISHED 持续活满该时长才清 episode
+#: 尝试数（与 controller 300s 挂载阈值同窗，防 flap 风暴；静默计时本身
+#: 在每次 True 进度时立即刷新，与 controller True 清零口径一致）。
+DEFAULT_RECONNECT_STABLE_S = 300
 
 DEFAULT_SITES_FILE = HARNESS_DIR / "modelscope-accounts.json"
 DEFAULT_CLAIM_URL = "http://127.0.0.1:8790/v1/executor/claim"
@@ -266,6 +282,16 @@ class MsLeaseConfig:
     #: BRIDGE_RELAY_STATUS 或 ~/.local/state/bridge/relay-status.json）。
     mount_relay_status_path: str = ""
     mount_health_timeout_s: float = 3.0
+    # —— 隧道自愈（serve 侧，注入 app.py 模板）+ successor 预热（controller 侧）——
+    tunnel_stall_timeout_s: int = DEFAULT_TUNNEL_STALL_TIMEOUT_S
+    reconnect_base_s: int = DEFAULT_RECONNECT_BASE_S
+    reconnect_max_s: int = DEFAULT_RECONNECT_MAX_S
+    max_tunnel_reconnects: int = DEFAULT_MAX_TUNNEL_RECONNECTS
+    reconnect_stable_s: int = DEFAULT_RECONNECT_STABLE_S
+    successor_prewarm: bool = True
+    tunnel_period_s: int = DEFAULT_TUNNEL_PERIOD_S
+    prewarm_lead_s: int = DEFAULT_PREWARM_LEAD_S
+    prewarm_budget_reserve: int = DEFAULT_PREWARM_BUDGET_RESERVE
     nonce_channel: str = "secrets"
     nonce_secret_name: str = DEFAULT_NONCE_SECRET
     visibility: str = "private"
@@ -474,6 +500,40 @@ def relay_mount_probe(
     except Exception:  # noqa: BLE001
         return None
     return health is not None
+
+
+def prewarm_due(rec: dict[str, Any], now: float, *, period_s: int, lead_s: int) -> bool:
+    """纯函数：现役 lease 是否进入预热窗口（预计隧道死亡前 lead 秒）。
+
+    锚点取隧道寿命起点近似：ready_at（晋升 active 时刻）优先，其次 started，
+    最后 deployed_at；锚点缺失（0）或参数非正一律 False。触发年龄 =
+    max(0, period_s-lead_s)，恰满即到期（边界确定性，单测逐秒断言）。
+    """
+    period = max(0, int(period_s or 0))
+    lead = max(0, int(lead_s or 0))
+    if period <= 0:
+        return False
+    anchor = max(
+        _as_float(rec.get("ready_at")),
+        _as_float(rec.get("started")),
+        _as_float(rec.get("deployed_at")) if _as_float(rec.get("ready_at")) <= 0 else 0.0,
+    )
+    if anchor <= 0:
+        return False
+    return float(now) - anchor >= max(0, period - lead)
+
+
+def reconnect_delay(attempt: int, *, base_s: int, cap_s: int) -> int:
+    """纯函数：serve 侧重连退避（与 app.py 模板内同名逻辑镜像，改一处须同步）。
+
+    attempt=1→base，翻倍递增，cap 封顶；attempt<=0 不等待。
+    """
+    n = int(attempt or 0)
+    if n <= 0:
+        return 0
+    delay = int(base_s or 0) * (2 ** (n - 1))
+    cap = int(cap_s or 0)
+    return min(cap, delay) if cap > 0 else delay
 
 
 # —— deploy 预算（跨重启持久） ——
@@ -788,7 +848,14 @@ RELAY_FALLBACK = "@@RELAY_FALLBACK@@"
 # 构建期注入的静态 curl URL+sha256（env 已显式给出时不覆盖，测试可传空串关掉）。
 os.environ.setdefault("BRIDGE_CURL_URL", "@@BRIDGE_CURL_URL@@")
 os.environ.setdefault("BRIDGE_CURL_SHA256", "@@BRIDGE_CURL_SHA256@@")
-MAX_RESTARTS = 5
+# 隧道自愈参数（控制器构建期注入；退避/上限语义见 BridgeSupervisor）
+TUNNEL_STALL_TIMEOUT_S = @@TUNNEL_STALL_TIMEOUT_S@@
+RECONNECT_BASE_S = @@RECONNECT_BASE_S@@
+RECONNECT_MAX_S = @@RECONNECT_MAX_S@@
+MAX_TUNNEL_RECONNECTS = @@MAX_TUNNEL_RECONNECTS@@
+RECONNECT_STABLE_S = @@RECONNECT_STABLE_S@@
+TUNNEL_POLL_S = 5
+MAX_RESTARTS = MAX_TUNNEL_RECONNECTS
 
 # 新一代镜像 /work 是空的（只有 .cache）：这些资产**每次启动自愈**。
 PI_ACP_CJS = os.environ.get("PI_ACP_CJS") or "@@PI_ACP_CJS@@"
@@ -821,6 +888,10 @@ STATE = {
     "claim": "",
     "bridge_pid": 0,
     "restarts": 0,
+    "reconnects": 0,
+    "reconnect_attempts": 0,
+    "tunnel_last_progress_at": 0,
+    "tunnel_stall_timeout_s": TUNNEL_STALL_TIMEOUT_S,
     "exit_code": None,
     "boot_at": int(time.time()),
     "curl": "",
@@ -1141,22 +1212,198 @@ def spawn(cfg):
     return proc
 
 
-def watchdog(cfg, proc):
-    restarts = 0
-    while True:
-        code = proc.wait()
-        _mark(exit_code=code)
-        if restarts >= MAX_RESTARTS:
-            _mark(phase="bridge_dead")
-            return
-        restarts += 1
-        _mark(phase="restarting", restarts=restarts)
-        time.sleep(min(60, 5 * restarts))
+def reconnect_delay(attempt, base=RECONNECT_BASE_S, cap=RECONNECT_MAX_S):
+    # 指数退避：attempt=1 用 base，翻倍递增，cap 封顶；attempt<=0 不等待。
+    # 与 harness/modelscope_lease.py 模块级 reconnect_delay 镜像，改一处须同步。
+    n = int(attempt or 0)
+    if n <= 0:
+        return 0
+    delay = int(base or 0) * (2 ** (n - 1))
+    cap = int(cap or 0)
+    return min(cap, delay) if cap > 0 else delay
+
+
+def frame_stalled(last_progress_at, now, timeout=TUNNEL_STALL_TIMEOUT_S):
+    # 进度信号静默满 timeout（默认 45s，与 bridge 读超时口径一致）判停滞；边界 >=。
+    if last_progress_at is None:
+        return False
+    timeout = float(timeout or 0)
+    return timeout > 0 and (float(now) - float(last_progress_at)) >= timeout
+
+
+def bridge_tunnel_established(pid):
+    # True=bridge 进程有 ESTABLISHED TCP 连接；False=进程在但无 ESTABLISHED；
+    # None=/proc 不可读（未知，调用方 fail-safe 不据此杀进程）。
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return None
+    if pid <= 0:
+        return False
+    inodes = set()
+    try:
+        names = os.listdir("/proc/%d/fd" % pid)
+    except OSError:
+        return None
+    for name in names:
         try:
-            proc = spawn(cfg)
+            link = os.readlink("/proc/%d/fd/%s" % (pid, name))
+        except OSError:
+            continue
+        if link.startswith("socket:[") and link.endswith("]"):
+            inodes.add(link[8:-1])
+    if not inodes:
+        return False
+    saw = False
+    owned = False
+    for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                lines = fh.read().splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            parts = line.split()
+            if len(parts) < 10:
+                continue
+            saw = True
+            if parts[9] in inodes:
+                if parts[3] == "01":  # tcp st=01 ESTABLISHED
+                    return True
+                owned = True
+    if owned:
+        return False
+    return False if saw else None
+
+
+class BridgeSupervisor:
+    # serve 侧隧道自愈：进程退出或连接进度停滞满 TUNNEL_STALL_TIMEOUT_S 后
+    # 杀进程并原地重 spawn（同 cfg 重新 REGISTER，不走 controller 300s
+    # 挂载回收+全量 redeploy）。退避指数封顶、单 episode 尝试数封顶防风暴；
+    # 进度恢复立即刷新静默计时（对齐 controller 探针 True 清
+    # mount_unmounted_since），尝试计数在新进程稳定存活满 RECONNECT_STABLE_S
+    # 后清零（防 flap 时连接一闪而过重置预算）。
+    def __init__(
+        self, cfg, spawn_fn=None, clock=None, sleep_fn=None, progress_fn=None,
+        stall_timeout_s=TUNNEL_STALL_TIMEOUT_S, stable_s=RECONNECT_STABLE_S,
+        max_reconnects=MAX_TUNNEL_RECONNECTS, base_s=RECONNECT_BASE_S,
+        cap_s=RECONNECT_MAX_S, poll_s=TUNNEL_POLL_S, kill_grace_s=10,
+    ):
+        self.cfg = cfg
+        self.spawn_fn = spawn_fn or spawn
+        self.clock = clock or time.monotonic
+        self.sleep_fn = sleep_fn or time.sleep
+        self.progress_fn = progress_fn or bridge_tunnel_established
+        self.stall_timeout_s = float(stall_timeout_s or 0)
+        self.stable_s = float(stable_s or 0)
+        self.max_reconnects = int(max_reconnects or 0)
+        self.base_s = int(base_s or 0)
+        self.cap_s = int(cap_s or 0)
+        self.poll_s = float(poll_s or 1)
+        self.kill_grace_s = float(kill_grace_s or 1)
+        self.attempts = 0
+        self.total_reconnects = 0
+        self.proc = None
+        self.spawned_at = None
+        self.last_progress_at = None
+
+    def _note_progress(self, now):
+        self.last_progress_at = now
+        _mark(tunnel_last_progress_at=int(time.time()))
+        if (
+            self.attempts
+            and self.spawned_at is not None
+            and self.stable_s > 0
+            and now - self.spawned_at >= self.stable_s
+        ):
+            self.attempts = 0
+            _mark(phase="serving", reconnect_attempts=0, restarts=0)
+
+    def _terminate(self, proc):
+        try:
+            proc.terminate()
+        except Exception:  # noqa: BLE001
+            pass
+        deadline = self.clock() + self.kill_grace_s
+        while proc.poll() is None and self.clock() < deadline:
+            self.sleep_fn(self.poll_s)
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _reconnect_or_stop(self):
+        self.attempts += 1
+        self.total_reconnects += 1
+        _mark(
+            phase="restarting", restarts=self.attempts,
+            reconnect_attempts=self.attempts, reconnects=self.total_reconnects,
+        )
+        if self.attempts > self.max_reconnects:
+            _mark(phase="bridge_dead", claim="tunnel_reconnect_exhausted")
+            return False
+        delay = reconnect_delay(self.attempts, self.base_s, self.cap_s)
+        if delay > 0:
+            self.sleep_fn(delay)
+        try:
+            self.proc = self.spawn_fn(self.cfg)
         except Exception as exc:  # noqa: BLE001
-            _mark(phase="bridge_dead", claim="respawn_failed:%s" % type(exc).__name__)
-            return
+            _mark(claim="respawn_failed:%s" % type(exc).__name__)
+            return self._reconnect_or_stop()
+        now = self.clock()
+        self.spawned_at = now
+        self.last_progress_at = now
+        _mark(
+            phase="serving", bridge_pid=self.proc.pid,
+            tunnel_last_progress_at=int(time.time()),
+        )
+        return True
+
+    def run(self, proc=None, max_polls=None):
+        if proc is not None:
+            self.proc = proc
+            now = self.clock()
+            self.spawned_at = now
+            self.last_progress_at = now
+        polls = 0
+        while True:
+            if max_polls is not None and polls >= int(max_polls):
+                return
+            polls += 1
+            if self.proc is None:
+                if not self._reconnect_or_stop():
+                    return
+                continue
+            proc = self.proc
+            code = proc.poll()
+            if code is not None:
+                _mark(exit_code=code)
+                self.proc = None
+                if not self._reconnect_or_stop():
+                    return
+                continue
+            now = self.clock()
+            try:
+                progress = self.progress_fn(proc.pid)
+            except Exception:  # noqa: BLE001 — 进度未知不据此杀进程
+                progress = None
+            if progress is True:
+                self._note_progress(now)
+            elif progress is False and frame_stalled(
+                self.last_progress_at, now, self.stall_timeout_s
+            ):
+                _mark(phase="tunnel_stalled", tunnel_last_progress_at=int(time.time()))
+                self._terminate(proc)
+                self.proc = None
+                if not self._reconnect_or_stop():
+                    return
+                continue
+            self.sleep_fn(self.poll_s)
+
+
+def watchdog(cfg, proc):
+    BridgeSupervisor(cfg).run(proc)
 
 
 def boot():
@@ -1417,7 +1664,8 @@ class SpaceBuilder:
         self.root = Path(root).expanduser() if root else None
 
     def build(
-        self, account: MsAccount, site: SiteConfig, space: SpaceRef, cfg: MsLeaseConfig
+        self, account: MsAccount, site: SiteConfig, space: SpaceRef, cfg: MsLeaseConfig,
+        slot: int = 0,
     ) -> SpaceSpec:
         parent = self.root or Path(tempfile.mkdtemp(prefix="modelscope-lease-"))
         workdir = parent / space.repo
@@ -1435,7 +1683,9 @@ class SpaceBuilder:
         (workdir / "Dockerfile").write_text(dockerfile)
         app = APP_PY_TEMPLATE
         for key, value in (
-            ("@@BACKEND@@", backend_name(account, 0)),
+            # BACKEND 必须跟槽位一致：多槽预热时若仍注入 slot0 名，
+            # 新空间 REGISTER 会顶替现役槽的 relay 注册（互相顶替抖动）。
+            ("@@BACKEND@@", backend_name(account, slot)),
             ("@@APP_PORT@@", str(cfg.app_port or site.app_port)),
             ("@@SESSION_MAX_S@@", str(int(cfg.session_max_s))),
             ("@@BRIDGE_BIN@@", cfg.bridge_bin),
@@ -1448,6 +1698,11 @@ class SpaceBuilder:
             ("@@BRIDGE_CURL_SHA256@@", curl_sha),
             ("@@MS_VENDOR_DIR@@", "/app/" + MS_VENDOR_DIRNAME),
             ("@@MS_VENDOR_SPECS@@", json.dumps(vendor_specs, sort_keys=True)),
+            ("@@TUNNEL_STALL_TIMEOUT_S@@", str(int(cfg.tunnel_stall_timeout_s))),
+            ("@@RECONNECT_BASE_S@@", str(int(cfg.reconnect_base_s))),
+            ("@@RECONNECT_MAX_S@@", str(int(cfg.reconnect_max_s))),
+            ("@@MAX_TUNNEL_RECONNECTS@@", str(int(cfg.max_tunnel_reconnects))),
+            ("@@RECONNECT_STABLE_S@@", str(int(cfg.reconnect_stable_s))),
         ):
             app = app.replace(key, value)
         (workdir / "app.py").write_text(app)
@@ -1930,7 +2185,7 @@ class ModelscopeLeaseController:
             api = self._api(account)
             created = api.create(space, self.cfg)
             if created or predecessor is None:
-                spec = self.builder.build(account, site, space, self.cfg)
+                spec = self.builder.build(account, site, space, self.cfg, slot=slot)
                 try:
                     self.pusher.push(spec, self._token(account))
                 finally:
@@ -1995,6 +2250,14 @@ class ModelscopeLeaseController:
             "mount_last_state": "",
             "mount_last_probe_at": int(now),
             "mount_recovery_exhausted": False,
+            # successor 预热链路：prewarm_for=为哪一代预热（现役 id）；
+            # prewarm_id/at=现役为自己拉起预热的记录；ready_at 由挂载探针
+            # True 分支回填（见 _tick_mount_probe）。均默认空/0 保持旧记录兼容。
+            "prewarm_for": "",
+            "prewarm_id": "",
+            "prewarm_at": 0,
+            "prewarm_attempted_at": 0,
+            "prewarm_ready_at": 0,
         }
         self.store.upsert(rec)
         self._record_sentinel_event(rec, self._sentinel_marker(), "regime", now)
@@ -2128,6 +2391,9 @@ class ModelscopeLeaseController:
         if mounted is True:
             rec["mount_unmounted_since"] = 0
             rec["mount_recovery_exhausted"] = False
+            if rec.get("prewarm_for") and not rec.get("prewarm_ready_at"):
+                # 预热代首次被探针确认挂载：REGISTER 就绪时刻（接班零间隙判据）。
+                rec["prewarm_ready_at"] = int(now)
             return False
         if mounted is None:
             rec["mount_unmounted_since"] = 0
@@ -2184,6 +2450,105 @@ class ModelscopeLeaseController:
         )
         self._retire(rec, MOUNT_UNMOUNTED_CAUSE, now, lost=False, successor=True)
         self._settle_lost_sentinel(rec, marker, now)
+        return True
+
+    # —— successor 预热（~31min 隧道周期，诊断段 5a） ——
+
+    def _maybe_prewarm_successor(self, rec: dict[str, Any], now: float) -> bool:
+        """现役 lease 进入预热窗口时，提前在另一空槽拉起 successor。
+
+        守卫（全部满足才动手）：预热开启、现役 active 且未 draining、本 tick
+        挂载探针 True（mount_last_state=mounted）、到达触发年龄
+        （tunnel_period_s-prewarm_lead_s，默认周期下界 1823-480=1343s）、本
+        代未尝试过预热、同账号有空槽（必异于现役槽，max_concurrent 不突破）、
+        当日预算余量 > prewarm_budget_reserve（预热那次 deploy 经
+        _start_lease 的 DeployBudget.consume 记账，扣后仍留 reserve 次给
+        正常接班）。成功后新代回填 prewarm_for=现役 id；现役只记一次
+        attempted，预热代失败也不逐 tick 重试烧预算。
+        """
+        cfg = self.cfg
+        if not cfg.successor_prewarm:
+            return False
+        if rec.get("status") != LEASE_ACTIVE or rec.get("draining"):
+            return False
+        if rec.get("mount_last_state") != "mounted":
+            return False
+        if rec.get("prewarm_attempted_at"):
+            return False
+        if any(
+            r.get("prewarm_for") == rec.get("id") and r.get("status") in LIVE_STATUSES
+            for r in self.store.all()
+        ):
+            return False
+        if not prewarm_due(
+            rec, now, period_s=cfg.tunnel_period_s, lead_s=cfg.prewarm_lead_s
+        ):
+            return False
+        account = self.sites.account(str(rec.get("account") or ""))
+        if account is None or not account.enabled:
+            return False
+        cur_slot = _as_int(rec.get("slot"))
+        slot: int | None = None
+        for cand in range(max(0, int(account.max_concurrent or 0))):
+            if cand == cur_slot:
+                continue
+            if self._holding(account, cand) is None:
+                slot = cand
+                break
+        if slot is None:
+            return False
+        limit = account.max_deploys_per_day or cfg.max_deploys_per_day
+        reserve = max(0, int(cfg.prewarm_budget_reserve or 0))
+        if self.budget.remaining(account.slug, now, limit) <= reserve:
+            return False
+        rec["prewarm_attempted_at"] = int(now)
+        new = self._start_lease(account, now, slot=slot, predecessor=rec)
+        if new is None:
+            _log(f"prewarm_failed id={rec.get('id')} slot={slot}")
+            return False
+        new["prewarm_for"] = rec.get("id") or ""
+        self.store.upsert(new)
+        rec["prewarm_id"] = new["id"]
+        rec["prewarm_at"] = int(now)
+        _log(f"prewarm_started id={rec.get('id')} successor={new['id']} slot={slot}")
+        return True
+
+    def _adopt_prewarmed_successor(self, rec: dict[str, Any], now: float) -> bool:
+        """现役退休待接班时，若其预热代仍活着则直接收养，不再冷启浪费预算。
+
+        间隙口径：预热代在退休时刻（successor_since）前已就绪
+        （prewarm_ready_at 或 ready_at <= successor_since）记 gap_s=0；
+        否则以正常接班延迟（now-successor_since）记账，不冒报零间隙。
+        mount_unmounted 链继承与 _start_lease 同规则：退休代
+        lost_reason==mount_unmounted 才把其 mount_recoveries 回填给收养代。
+        """
+        target: dict[str, Any] | None = None
+        for cand in self.store.all():
+            if cand.get("prewarm_for") != rec.get("id"):
+                continue
+            if cand.get("status") not in LIVE_STATUSES:
+                continue
+            target = cand
+            break
+        if target is None:
+            return False
+        since = _as_float(rec.get("successor_since"), now)
+        ready = _as_float(target.get("prewarm_ready_at")) or _as_float(target.get("ready_at"))
+        gap = 0 if (ready > 0 and ready <= since) else max(0, int(float(now) - since))
+        rec["successor_needed"] = False
+        rec["successor_latency_s"] = gap
+        rec["successor_id"] = target["id"]
+        rec["updated"] = int(now)
+        self.store.upsert(rec)
+        if rec.get("lost_reason") == MOUNT_UNMOUNTED_CAUSE:
+            target["mount_recoveries"] = _as_int(rec.get("mount_recoveries"))
+        target["updated"] = int(now)
+        self.store.upsert(target)
+        survival_log.record(
+            "modelscope", rec.get("account") or "", rec["id"], survival_log.EVENT_SUCCESSOR,
+            {"successor_id": target["id"], "gap_s": gap, "prewarmed": True}, ts=now,
+        )
+        _log(f"prewarm_adopted id={rec['id']} successor={target['id']} gap_s={gap}")
         return True
 
     # —— 单租约推进 ——
@@ -2253,6 +2618,10 @@ class ModelscopeLeaseController:
             # 超阈则有界回收并接班；冷启宽限内不起计时。
             if self._tick_mount_probe(rec, now, marker):
                 return
+            # 3c) successor 预热：挂载健康且年龄进入窗口时提前拉起下一代，
+            # 死亡检出（300s）到来时直接收养、间隙≈0（守卫见
+            # _maybe_prewarm_successor；失败/不满足一律静默跳过走原路径）。
+            self._maybe_prewarm_successor(rec, now)
         elif platform in PLATFORM_STARTING:
             survival_log.record(
                 "modelscope", rec.get("account") or "", rec["id"], survival_log.EVENT_QUEUED,
@@ -2319,6 +2688,9 @@ class ModelscopeLeaseController:
         pending = [rec for rec in self.store.all() if rec.get("successor_needed")]
         pending.sort(key=lambda r: _as_float(r.get("successor_since")))
         for rec in pending:
+            if self._adopt_prewarmed_successor(rec, now):
+                started += 1
+                continue
             account = self._pick_account(now, preferred=str(rec.get("account") or ""))
             if account is None:
                 rec["successor_attempts"] = _as_int(rec.get("successor_attempts")) + 1
@@ -2478,6 +2850,8 @@ class ModelscopeLeaseController:
                     "mount_state": rec.get("mount_last_state") or "",
                     "mount_recoveries": _as_int(rec.get("mount_recoveries")),
                     "mount_unmounted_since": _as_int(rec.get("mount_unmounted_since")),
+                    "prewarm_for": rec.get("prewarm_for") or "",
+                    "prewarm_ready": bool(rec.get("prewarm_ready_at")),
                 }
             )
         rows.sort(key=lambda r: (str(r["backend"]), str(r["id"])))
@@ -2527,6 +2901,10 @@ def build_controller(
     mount_probe: Callable[[dict[str, Any]], bool | None] | None = None,
     mount_backend_ports: dict[str, int] | None = None,
     mount_relay_status_path: str = "",
+    successor_prewarm: bool = True,
+    tunnel_period_s: int = DEFAULT_TUNNEL_PERIOD_S,
+    prewarm_lead_s: int = DEFAULT_PREWARM_LEAD_S,
+    prewarm_budget_reserve: int = DEFAULT_PREWARM_BUDGET_RESERVE,
     now: Callable[[], float] = time.time,
 ) -> ModelscopeLeaseController:
     """按仓库内配置装配控制器；admin 主进程可直接调用后 ``reconcile()``。"""
@@ -2539,6 +2917,10 @@ def build_controller(
         nonce_channel=nonce_channel,
         mount_backend_ports=dict(mount_backend_ports or {}),
         mount_relay_status_path=mount_relay_status_path,
+        successor_prewarm=successor_prewarm,
+        tunnel_period_s=tunnel_period_s,
+        prewarm_lead_s=prewarm_lead_s,
+        prewarm_budget_reserve=prewarm_budget_reserve,
     )
     channel = StudioNonceChannel(cfg.nonce_channel, cfg.nonce_secret_name)
     return ModelscopeLeaseController(
