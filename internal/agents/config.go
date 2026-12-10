@@ -185,7 +185,13 @@ func isEnvRef(s string) bool {
 
 // ---- command-code ----
 
-const commandCodeBaseURL = "https://gptload.stickland.top/v1"
+const (
+	commandCodeBaseURL = "https://gptload.stickland.top/v1"
+
+	// gatewayFlashModel 是网关现网唯一存活的 flash 模型 id。
+	// 所有驱动共享此常量，避免再写死已下线的 deepseek-flash。
+	gatewayFlashModel = "deepseek-v4.1-flash"
+)
 
 func validateCommandCodeProviders(raw []byte) error {
 	root, err := decodeJSONObject(raw)
@@ -204,8 +210,8 @@ func validateCommandCodeProviders(raw []byte) error {
 	if !ok {
 		return fmt.Errorf("providers.gptload.models 必须是对象（CLI 只解析对象式 models；数组式会被静默跳过）")
 	}
-	if _, ok := models["deepseek-flash"]; !ok {
-		return fmt.Errorf("providers.gptload.models 缺少 deepseek-flash")
+	if _, ok := models[gatewayFlashModel]; !ok {
+		return fmt.Errorf("providers.gptload.models 缺少 %s", gatewayFlashModel)
 	}
 	apiKey, _ := gp["apiKey"].(string)
 	if !isEnvRef(apiKey) {
@@ -251,7 +257,7 @@ func renderCommandCodeProviders(auth AuthMaterial, _ Driver) ([]byte, error) {
 					"x-opencode-session": commandCodeSession,
 				},
 				"models": map[string]any{
-					"deepseek-flash": map[string]any{},
+					gatewayFlashModel: map[string]any{},
 				},
 			},
 		},

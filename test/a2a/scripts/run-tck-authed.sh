@@ -65,7 +65,7 @@ values = [
     ('ANTHROPIC_AUTH_TOKEN', token),
     ('ANTHROPIC_BASE_URL', 'https://gptload.stickland.top'),
     ('ANTHROPIC_CUSTOM_HEADERS', 'x-opencode-session: a2a-tck-live\nUser-Agent: pi/1.0'),
-    ('ANTHROPIC_DEFAULT_SONNET_MODEL', 'deepseek-flash'),
+    ('ANTHROPIC_DEFAULT_SONNET_MODEL', 'deepseek-v4.1-flash'),
     ('CLAUDE_CODE_EXECUTABLE', claude),
     ('DISABLE_TELEMETRY', '1'),
 ]

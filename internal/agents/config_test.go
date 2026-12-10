@@ -13,7 +13,7 @@ func TestCommandCodeProvidersRejectsArrayModels(t *testing.T) {
 	      "baseURL": "https://gptload.stickland.top/v1",
 	      "apiKey": "$COMMAND_CODE_GPTLOAD_API_KEY",
 	      "headers": {"x-opencode-session": "00000000-0000-4000-8000-000000000001"},
-	      "models": [{"id": "deepseek-flash"}]
+	      "models": [{"id": "` + gatewayFlashModel + `"}]
 	    }
 	  }
 	}`)
@@ -46,14 +46,14 @@ func TestCommandCodeProvidersAcceptsObjectModels(t *testing.T) {
 	if !ok {
 		t.Fatal("缺少 providers.json")
 	}
-	if !strings.Contains(string(providers), `"deepseek-flash"`) {
-		t.Errorf("providers.json 应含 deepseek-flash: %s", providers)
+	if !strings.Contains(string(providers), `"`+gatewayFlashModel+`"`) {
+		t.Errorf("providers.json 应含 %s: %s", gatewayFlashModel, providers)
 	}
-	// 探针只认模型行 gptload/deepseek-flash：command-code 1.93.2 的
+	// 探针只认模型行 commandCodeModel：command-code 1.93.2 的
 	// --list-models 不输出 "GPTLoad gateway"（见 driver 注释），旧断言会把
 	// 每次建会话都挡在探针处。
 	got := strings.Join(d.Probe.ExpectAll, "|")
-	if !strings.Contains(got, "gptload/deepseek-flash") {
+	if !strings.Contains(got, commandCodeModel) {
 		t.Errorf("command-code Probe.ExpectAll = %v", d.Probe.ExpectAll)
 	}
 	if strings.Contains(got, "GPTLoad gateway") {
@@ -79,11 +79,11 @@ func TestCommandCodeConfigModel(t *testing.T) {
 }
 
 func TestPiModelsSchemaIsArray(t *testing.T) {
-	ok := []byte(`{"providers":{"gptload":{"models":[{"id":"deepseek-flash"}],"headers":{"x-opencode-session":"x"}}}}`)
+	ok := []byte(`{"providers":{"gptload":{"models":[{"id":"` + gatewayFlashModel + `"}],"headers":{"x-opencode-session":"x"}}}}`)
 	if err := validatePiModels(ok); err != nil {
 		t.Fatalf("对象式 models 在 pi schema 下应被拒绝: %v", err)
 	}
-	bad := []byte(`{"providers":{"gptload":{"models":{"deepseek-flash":{}},"headers":{"x-opencode-session":"x"}}}}`)
+	bad := []byte(`{"providers":{"gptload":{"models":{"` + gatewayFlashModel + `":{}},"headers":{"x-opencode-session":"x"}}}}`)
 	if err := validatePiModels(bad); err == nil {
 		t.Fatal("pi 的数组式 schema 不应接受对象式 models")
 	}
@@ -97,9 +97,30 @@ func TestCodexConfigValidation(t *testing.T) {
 	if _, err := RenderConfigs(d, AuthMaterial{BaseURL: "https://gptload.stickland.top/v1"}); err != nil {
 		t.Fatalf("codex RenderConfigs: %v", err)
 	}
-	bad := []byte("model_provider = \"gptload\"\nmodel = \"deepseek-flash\"\n")
+	bad := []byte("model_provider = \"gptload\"\nmodel = \"" + gatewayFlashModel + "\"\n")
 	if err := validateCodexConfig(bad); err == nil {
 		t.Fatal("缺 base_url/wire_api/env_key/http_headers 应被拒绝")
+	}
+}
+
+func TestCodexDefaultModelIsCurrentGatewayFlash(t *testing.T) {
+	const want = "deepseek-v4.1-flash"
+	if got := codexModel; got != want {
+		t.Errorf("codexModel = %q，期望 %q（网关现网模型）", got, want)
+	}
+	if got := gatewayFlashModel; got != want {
+		t.Errorf("gatewayFlashModel = %q，期望 %q", got, want)
+	}
+	d, ok := Get("codex-remote")
+	if !ok {
+		t.Fatal("codex-remote 未登记")
+	}
+	rendered, err := RenderConfigs(d, AuthMaterial{BaseURL: "https://gptload.stickland.top/v1"})
+	if err != nil {
+		t.Fatalf("codex RenderConfigs: %v", err)
+	}
+	if got := string(rendered["config.toml"]); !strings.Contains(got, `model = "`+want+`"`) {
+		t.Errorf("codex config.toml 未写入默认模型 %q: %s", want, got)
 	}
 }
 

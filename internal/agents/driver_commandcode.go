@@ -17,9 +17,9 @@ package agents
 //	    CLI 只给 opencode.ai 域名自动加这个头，gptload 须在 providers.json 的 headers
 //	    里显式写一个固定 UUID（与 Pi 的 models.json 做法相同）。
 //	  - 默认模型走 ~/.commandcode/config.json 的 model 键（实测不调 set_model 也能命中
-//	    gptload/deepseek-flash）；COMMAND_CODE_API_KEY（官方 key）与 COMMAND_CODE_GPTLOAD_API_KEY（网关 key）由 spec 的 -env + acp-remote.env 下发；providers.json 的 gptload apiKey 引用 $COMMAND_CODE_GPTLOAD_API_KEY。
+//	    gptload/deepseek-v4.1-flash）；COMMAND_CODE_API_KEY（官方 key）与 COMMAND_CODE_GPTLOAD_API_KEY（网关 key）由 spec 的 -env + acp-remote.env 下发；providers.json 的 gptload apiKey 引用 $COMMAND_CODE_GPTLOAD_API_KEY。
 //	(c) 本地 ACP 探针与 Colab 冒烟均通过：tool_call Read + 正常 end_turn，模型
-//	    gptload/deepseek-flash；无 403、无 MCP 挂起。
+//	    gptload/deepseek-v4.1-flash；无 403、无 MCP 挂起。
 //	(d) 执行端验证待通路恢复后补做（2026-11-26 13:29–13:45 relay agent 组 agents=0、
 //	    ping 全丢、agent 503）。
 import "time"
@@ -29,7 +29,7 @@ const (
 	// commandCodePin 是实测可用的固定版本。升级须重走 create 的 2–6 步验证。
 	commandCodePin = "1.93.2"
 	// commandCodeModel 是网关模型 id（provider 限定名）。
-	commandCodeModel = "gptload/deepseek-flash"
+	commandCodeModel = "gptload/" + gatewayFlashModel
 )
 
 func init() {
@@ -100,7 +100,7 @@ func init() {
 			// 2026-11-29 实测（command-code 1.93.2，Colab）：--list-models 把
 			// gptload provider 印成 "gptload (byok)" 小节，不存在 "GPTLoad gateway"
 			// 这一串；旧期望导致每次建会话都在探针处 fail-closed。只认模型行。
-			ExpectAll: []string{"gptload/deepseek-flash"},
+			ExpectAll: []string{commandCodeModel},
 			Timeout:   30 * time.Second,
 		},
 		HistoryDir: "~/.commandcode/projects/",

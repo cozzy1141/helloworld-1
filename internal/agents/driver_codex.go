@@ -26,7 +26,7 @@ const (
 	// codexPin 是实测可用的固定版本。升级须重走 create 的 2–6 步验证。
 	codexPin = "2.12.0"
 	// codexModel 是网关侧实测可用的模型（config.toml 的 model）。
-	codexModel = "deepseek-v4.1-flash"
+	codexModel = gatewayFlashModel
 	// codexAdapterRel 是 dist/index.js 相对安装前缀的路径。
 	codexAdapterRel = "node_modules/@agentclientprotocol/codex-acp/dist/index.js"
 )
