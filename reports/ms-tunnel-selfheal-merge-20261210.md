@@ -84,3 +84,32 @@ Symdiff verbatim (`comm -3` on sorted ERROR nodeid sets):
 
 M2a verdict: PASS — both rc=1 with byte-identical 25-FAILED / 0-ERROR sets;
 only delta is +12 intended passing tests. No main-only or merge-only red id.
+
+## Segment 3: M2b red classification, flake falsification, directed test
+
+Classification of the shared 25 (identical E-lines both sides; zero ERROR/
+collection entries either side):
+- script-error / executor-env (21): `ModuleNotFoundError: No module named
+  'mcp_server_colab_exec'` — optional module absent in executor env, identical
+  on both blobs; not a regression from the merge.
+- test-failure / assertion (4): `True is not false`, `False is not true`,
+  HOME-shape `PosixPath('/tmp/.config/colab-lab') != PosixPath('/root/.config/colab-lab')`,
+  `'missing' unexpectedly found in 'missing (not installed)' : mcp_server_colab_exec`.
+  All four shared and pre-existing on premise main.
+No red id is main-only or merge-only, so no flake can mask a regression.
+
+Flake falsification on same blob (known `tests/test_executor_lease.py`
+tmp-cleanup flake), nodeid
+`tests/test_executor_lease.py::LeaseManagerTest::test_maybe_rotate_switches_before_expiry`,
+rerun twice each side with `-p no:cacheprovider`:
+    main  run1 rc=0 (1 passed 0.42s)   run2 rc=0 (1 passed 0.83s)
+    merge run1 rc=0 (1 passed 0.62s)   run2 rc=0 (1 passed 0.38s)
+    blob both sides = 8302376d3fc800df0f9e9b6cc2234b8c42d64257 (identical)
+Logs `/work/ms-merge-evidence/{main,merge}_flake_{1,2}.log`. Same blob,
+repeated rc=0 -> flake hypothesis falsified.
+
+Directed test on merge tree (detached HEAD 2ab7928):
+`python3 -m pytest tests/test_ms_tunnel_selfheal_20261210.py -q` -> rc=0,
+`12 passed in 2.08s` (`/work/ms-merge-evidence/directed_merge.log`). All green.
+
+M2 verdict: PASS.
