@@ -30,6 +30,7 @@ import (
 	"github.com/stickland1101/bridge/internal/sessionclient"
 	"github.com/stickland1101/bridge/internal/sessionfile"
 	"github.com/stickland1101/bridge/internal/sessionlog"
+	"github.com/stickland1101/bridge/internal/sessiontmp"
 )
 
 // cmdShim 是 codeg 侧 PI_ACP_PI_COMMAND 的落点。
@@ -564,6 +565,9 @@ func (r *shimRun) prepareBackend(c *client.Client, b client.Backend) (client.Hea
 		r.logf.Printf("AUTH-DIR backend=%s child_home=%q agent_dir=%s sessions=%s", b.Name, h.ChildHome, agentDir, sessionsDir)
 		piauth.Sync(r.ctx, c, agentDir, r.logf.Printf)
 	}
+	// 会话专属 TMPDIR：建在 sessions 根下，与其他 lane 的 /tmp 隔离。
+	// 创建失败只记日志、不阻塞会话（wrapper 里也有兜底 mkdir）。
+	sessiontmp.Ensure(r.ctx, c, sessiontmp.Dir(sessionsDir), r.logf.Printf)
 	if !ensureRemoteDisk(r.ctx, c, b.Name, remoteSessionHome(h), sessionsDir, r.logf) {
 		r.rt.Invalidate(b.Name)
 		return h, sessionsDir, false
@@ -591,7 +595,7 @@ func (r *shimRun) buildRemoteArgv(c *client.Client, sessionsDir string) ([]strin
 }
 
 // runRemoteSession 向一个后端转发完整会话并等待结束。
-func (r *shimRun) runRemoteSession(b client.Backend, c *client.Client, argv []string, sessionRemotePath string, h client.Health, start time.Time) sessionclient.Result {
+func (r *shimRun) runRemoteSession(b client.Backend, c *client.Client, argv []string, sessionRemotePath string, sessionsDir string, h client.Health, start time.Time) sessionclient.Result {
 	// 是否走可恢复会话由执行端说了算（health.session_resume：它配置了 detach 宽限期）。
 	// BRIDGE_SHIM_RESUME=0 可强制退回直通模式。
 	resume := h.SessionResume && envOr("BRIDGE_SHIM_RESUME", "1") != "0"
@@ -599,7 +603,7 @@ func (r *shimRun) runRemoteSession(b client.Backend, c *client.Client, argv []st
 	// （典型的 UNABLE_TO_GET_ISSUER_CERT_LOCALLY）。执行端的 fs API 只能看
 	// workspace，不能 stat /etc/ssl，因此改用远端 /bin/sh 自选系统 CA；同时把
 	// 控制面 shim 已有的 Node 资源参数带过去，避免远端默认值把内存调优吃掉。
-	dialArgv := remoteEnvArgv(argv)
+	dialArgv := remoteEnvArgv(argv, sessionsDir)
 	r.logf.Printf("REMOTE-CA discovery=shell")
 	backendName := b.Name
 	pc := sessionclient.Config{
@@ -703,7 +707,7 @@ func (r *shimRun) tryBackend(b client.Backend) (int, bool) {
 	}
 	start := time.Now()
 	argv, sessionRemotePath := r.buildRemoteArgv(c, sessionsDir)
-	res := r.runRemoteSession(b, c, argv, sessionRemotePath, h, start)
+	res := r.runRemoteSession(b, c, argv, sessionRemotePath, sessionsDir, h, start)
 	return r.finishRemoteSession(b, c, res, sessionRemotePath, start)
 }
 
@@ -1175,17 +1179,21 @@ func execLocal(logf *logger, bin string, args []string, in *sessionclient.Input,
 // remoteEnvArgv），不在脚本里拼接。改动它时禁止引入变量拼接。
 const caShellScript = `for f in /etc/ssl/certs/ca-certificates.crt /etc/ssl/cert.pem /etc/pki/tls/certs/ca-bundle.crt /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem /etc/ssl/ca-bundle.pem; do if [ -f "$f" ]; then export NODE_EXTRA_CA_CERTS="$f"; export SSL_CERT_FILE="$f"; break; fi; done; exec "$@"`
 
-// remoteEnvArgv 在远端 argv 前加 /bin/sh，由远端 shell 注入系统 CA 以及控制面
-// 已有的 Node 资源参数（NODE_OPTIONS/UV_THREADPOOL_SIZE）。
+// remoteEnvArgv 在远端 argv 前加 /bin/sh，由远端 shell 注入系统 CA、控制面
+// 已有的 Node 资源参数（NODE_OPTIONS/UV_THREADPOOL_SIZE），以及会话专属 TMPDIR。
 //
 // 不再用 /usr/bin/env 做前缀：有的执行端镜像里它是 busybox 软链，权限/exec 位
 // 异常时会报 `fork/exec /usr/bin/env: permission denied`（这个报错又常与 chdir
 // EACCES 混淆）。改用一定存在的 /bin/sh，先 export 再 exec，语义等价。
 //
-// 注入面：export 的键名是写死的白名单（NODE_OPTIONS/UV_THREADPOOL_SIZE），
-// 值（控制面进程环境，运维可控）一律经 shSingleQuote 转义；其余 argv 原样
-// 追加在 "sh" 之后，不进脚本正文。调用方禁止往脚本里拼用户输入。
-func remoteEnvArgv(argv []string) []string {
+// session 启动路径走 buildEnvHome(..., nil, ...)，没有 extra env 注入点，
+// 所以 TMPDIR 只能在这里覆盖执行端写死的 /tmp。resume 重连复用同一个 argv，
+// 因此 TMPDIR 在整条会话（含重连）里保持不变。
+//
+// 注入面：export 的键名是写死的白名单（NODE_OPTIONS/UV_THREADPOOL_SIZE/TMPDIR），
+// 值（控制面进程环境，运维可控；sessionsDir 来自 health）一律经 shSingleQuote
+// 转义；其余 argv 原样追加在 "sh" 之后，不进脚本正文。调用方禁止往脚本里拼用户输入。
+func remoteEnvArgv(argv []string, sessionsDir string) []string {
 	var script strings.Builder
 	for _, k := range []string{"NODE_OPTIONS", "UV_THREADPOOL_SIZE"} {
 		if v := os.Getenv(k); v != "" {
@@ -1195,6 +1203,17 @@ func remoteEnvArgv(argv []string) []string {
 			script.WriteString(shSingleQuote(v))
 			script.WriteString("; ")
 		}
+	}
+	if tmpDir := sessiontmp.Dir(sessionsDir); tmpDir != "" {
+		// mkdir 是兜底：prepareBackend 已经用 fs API 建过一次并记过失败日志。
+		// 这里失败只向 stderr 记一行，继续 exec（TMPDIR 保持执行端默认）。
+		script.WriteString("if mkdir -p ")
+		script.WriteString(shSingleQuote(tmpDir))
+		script.WriteString(" 2>/dev/null; then export TMPDIR=")
+		script.WriteString(shSingleQuote(tmpDir))
+		script.WriteString("; else printf '%s\\n' ")
+		script.WriteString(shSingleQuote("bridge-session-tmp: mkdir failed for " + tmpDir + "; TMPDIR stays default"))
+		script.WriteString(" >&2; fi; ")
 	}
 	script.WriteString(caShellScript)
 	out := []string{"/bin/sh", "-c", script.String(), "sh"}
@@ -1263,13 +1282,7 @@ func hasRemote(cands []client.Backend) bool {
 
 // remoteSessionsDir 选出执行端 pi 的 sessions 根。
 func remoteSessionsDir(h client.Health) string {
-	if v := strings.TrimSpace(os.Getenv("BRIDGE_REMOTE_SESSION_DIR")); v != "" {
-		return filepath.Clean(v)
-	}
-	if v := strings.TrimSpace(h.PiSessionDir); v != "" && filepath.IsAbs(v) {
-		return filepath.Clean(v)
-	}
-	return filepath.Join(piauth.RemoteAgentDir(h), "sessions")
+	return sessiontmp.Root(h)
 }
 
 // remoteSessionHome 是磁盘回收要看的执行端 HOME；拿不到就回退 /tmp。

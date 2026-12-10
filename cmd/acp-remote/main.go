@@ -54,6 +54,7 @@ import (
 	"github.com/stickland1101/bridge/internal/sched"
 	"github.com/stickland1101/bridge/internal/sessionclient"
 	"github.com/stickland1101/bridge/internal/sessionlog"
+	"github.com/stickland1101/bridge/internal/sessiontmp"
 	"github.com/stickland1101/bridge/internal/tasklog"
 	"github.com/stickland1101/bridge/internal/taskqueue"
 )
@@ -2590,7 +2591,8 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 			piauth.SyncAll(ctx, c, piauth.RemoteAgentDir(target.Health), "", r.logf)
 		}
 
-		argv, envPath, err := buildArgv(ctx, c, f.adapter, f.adapterArgs, r.envPairs, f.envFile, r.cfg.trace)
+		envPairs := r.envPairsForSessionTmp(ctx, c, target.Health)
+		argv, envPath, err := buildArgv(ctx, c, f.adapter, f.adapterArgs, envPairs, f.envFile, r.cfg.trace)
 		if err != nil {
 			if s := r.handleStepError(b.Name, err, "env_upload_failed", i, len(targets), argvStep); s.action != stepNext {
 				return s.code, s.fatal
@@ -3438,6 +3440,17 @@ func buildArgv(ctx context.Context, c *client.Client, adapter string, adapterArg
 	argv = append(argv, "/bin/sh", "-c", script, "acp-env", adapter)
 	argv = append(argv, adapterArgs...)
 	return argv, "", nil
+}
+
+// envPairsForSessionTmp 把 TMPDIR 指向当前落点的会话专属目录。
+// ACP 会话不走 shim，envPairs 是唯一能覆盖执行端 buildEnvHome 写死 /tmp 的入口；
+// 目录创建失败只记日志并退回默认环境，不阻塞建会话。
+func (r *acpRunner) envPairsForSessionTmp(ctx context.Context, c *client.Client, h client.Health) []string {
+	dir := sessiontmp.Dir(sessiontmp.Root(h))
+	if dir == "" || !sessiontmp.Ensure(ctx, c, dir, r.logf) {
+		return r.envPairs
+	}
+	return sessiontmp.MergeEnv(r.envPairs, dir)
 }
 
 // envExportScript 生成 `export K='V'; ...; exec "$@"` 的 POSIX sh 片段，

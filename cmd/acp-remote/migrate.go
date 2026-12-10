@@ -628,7 +628,8 @@ func (r *acpRunner) prepareMigrationLease(ctx context.Context, target preflight.
 	if r.cfg.rt != nil && r.cfg.rt.Config().SyncPiAuth && sched.Class(r.cfg.agent) == "pi" {
 		piauth.SyncAll(ctx, c, piauth.RemoteAgentDir(target.Health), "", r.logf)
 	}
-	argv, envPath, err := buildArgv(ctx, c, r.f.adapter, r.f.adapterArgs, r.envPairs, r.f.envFile, r.cfg.trace)
+	envPairs := r.envPairsForSessionTmp(ctx, c, target.Health)
+	argv, envPath, err := buildArgv(ctx, c, r.f.adapter, r.f.adapterArgs, envPairs, r.f.envFile, r.cfg.trace)
 	if err != nil {
 		return c, nil, "", fmt.Errorf("env upload: %w", err)
 	}
