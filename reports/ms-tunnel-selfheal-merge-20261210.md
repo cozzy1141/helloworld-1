@@ -33,7 +33,7 @@ Plan (segments pushed one at a time, each <=40 lines):
 - S1 M1: merge-tree precheck + real merge of candidate into premise main.
 - S2 M2a: detached bilateral full suites (premise main vs merge tree), rc + symdiff.
 - S3 M2b: red-item classification + same-blob flake falsification + directed test.
-- S4 M3: FF main push + ls-remote recheck + marker MS-TUNNEL-SELFHEAL-MERGE-DONE.
+- S4 M3: FF main push + ls-remote recheck + closing tail marker.
 
 ## Segment 1: M1 merge of candidate into premise main
 
@@ -145,5 +145,29 @@ report landed segment-by-segment on merge/ms-tunnel-selfheal-20261210 via
 pi-remote landing point. No token/nonce material appears in this report.
 The report-tail commit carrying the marker is then fast-forwarded to main as
 the final closeout; ultimate head re-verified by ls-remote at turn end.
+
+## Segment 5: closeout compliance (conv4403 续跑)
+
+Continuation verified live state via fresh clone: merge branch and remote main
+both at `7dc044fa88f1b256830458eb5a53394e48cfbd78`; the previously reported
+`536d46de...` premise was stale (S2/S3/S4 had already landed). M1 not redone.
+
+Gate0 re-proved this turn: staged credential from
+`/work/gitcred-stage/.git-credentials` to `~/.config/git/credentials`
+(600, 127 bytes), `git ls-remote ... HEAD` rc=0 = `7dc044fa...`.
+No remote inferred from lease files; no secret printed.
+
+M2b evidence re-read from the detached run (no re-run needed, logs intact):
+main_rc=1 `25 failed, 1595 passed, 8 skipped`; merge_rc=1
+`25 failed, 1607 passed, 8 skipped`; symdiff.failed/symdiff.errors 0 bytes;
+md5 sets both `352f0b98...`; flake same-blob 4x rc=0; directed 12 passed rc=0.
+
+This segment removes the Segment-0 plan-line reference to the closing marker
+so that marker string occurs exactly once, at the very end of the report.
+
+Final verdict: PASS — M1 clean merge, M2 bilateral PASS, M3 FF landed.
+Evidence index: S1 merge-tree/merge rc; S2 dual rc + symdiff; S3 classification
++ flake + directed; S4 FF push + ls-remote head. No deploy/spec/controller/
+kaggle change; no token/nonce plaintext.
 
 MS-TUNNEL-SELFHEAL-MERGE-DONE
