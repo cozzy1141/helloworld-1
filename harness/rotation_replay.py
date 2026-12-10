@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Iterable
 
 from . import rotation as rot
@@ -68,6 +69,19 @@ L5R3_ACCOUNTS: tuple[tuple[str, str], ...] = (
     ("cozzy1178", "colab-f"),
 )
 
+#: L5R3 回放对照用的账号档位（代理指标：死亡证据里的存活时长）。
+#: 5 条死亡中 cozzy1178 最久(11374s)→T1、cozzy1147 最短(306s)→T4；
+#: 未出现在死亡证据里的 primary/cozzy1141 按健康号填 T1/T2。真实档位来自
+#: survival-tiers.json，这里只是让回放能跑“档位加权 vs 原有选号”的对照。
+L5R3_TIERS: dict[str, str] = {
+    "primary": "T1",
+    "cozzy1178": "T1",
+    "cozzy1141": "T2",
+    "cozzy1148": "T2",
+    "cozzy1149": "T3",
+    "cozzy1147": "T4",
+}
+
 
 # ── 回放器 ──────────────────────────────────────────────────────────────────
 
@@ -113,6 +127,8 @@ class ReplayAccount:
     budget: rot.Budget
     starts_24h: int = 0
     last_used: float | None = None
+    #: 存活档位（T1–T4）；空字符串 = 无档位数据，选号回落原有逻辑。
+    tier: str = ""
 
 
 @dataclass
@@ -152,7 +168,11 @@ def _default_accounts() -> list[ReplayAccount]:
     ]
 
 
-def _initial_leases(start: float, residents: int = 3) -> list[ReplayLease]:
+def _initial_leases(
+    start: float,
+    residents: int = 3,
+    accounts: Iterable[ReplayAccount] | None = None,
+) -> list[ReplayLease]:
     """窗口开始时按 ``residents`` 条可服务租约起步（active + warm + pool…）。
 
     ``min_serving=3`` 的稳态就是 3：容量补到下限即停。用 3 条起步才能
@@ -164,9 +184,12 @@ def _initial_leases(start: float, residents: int = 3) -> list[ReplayLease]:
     所以 ``residents=floor+1`` 是**预算允许**的对照场景。
     """
     roles = [rot.ROLE_ACTIVE, rot.ROLE_WARM, *([rot.ROLE_POOL] * 16)]
+    pool_accounts = (
+        [(a.slug, a.backend) for a in accounts] if accounts is not None else list(L5R3_ACCOUNTS)
+    )
     leases: list[ReplayLease] = []
-    count = max(1, min(int(residents), len(L5R3_ACCOUNTS)))
-    for i, (slug, backend) in enumerate(L5R3_ACCOUNTS[:count]):
+    count = max(1, min(int(residents), len(pool_accounts)))
+    for i, (slug, backend) in enumerate(pool_accounts[:count]):
         leases.append(
             ReplayLease(
                 id=f"seed-{i}",
@@ -204,7 +227,7 @@ class _Runner:
         self.accounts = accounts
         self.deaths = sorted((dict(d) for d in deaths), key=lambda d: d["at"])
         self.death_idx = 0
-        self.leases = _initial_leases(start, residents)
+        self.leases = _initial_leases(start, residents, self.accounts)
         self._next_id = 0
         floor = rot.effective_min_serving(cfg, len(accounts))
         self.target = int(floor if target is None else target)
@@ -229,6 +252,7 @@ class _Runner:
                 last_used=a.last_used,
                 usage=rot.Usage(starts_24h=a.starts_24h),
                 budget=a.budget,
+                tier=a.tier,
             )
             for a in self.accounts
         ]
@@ -398,30 +422,135 @@ def replay_l5r3(
     end: float = L5R3_END,
     residents: int = 3,
     target_serviceable: int | None = None,
+    min_serving: int = 3,
+    tiers: dict[str, str] | None = None,
 ) -> ReplayResult:
     """回放 L5R3 窗口（默认参数 = 新逻辑 + 6 账号 × 8 starts/day）。
 
     默认仍是 L2FIX3 的口径（固定 8），L2FIX4 的动态预算场景走
     ``replay_l5r3_dynamic``：同一个回放器、只换预算与起步条数。
+
+    ``tiers``：账号 slug → 档位（T1–T4）。给定时回放“档位加权选号”，
+    否则沿用既有选号逻辑（可直接对照 L2FIX3 的 90.5% 基线）。
+    ``min_serving``：floor（缩容/补位的下限）；floor=5 的敏感性另测。
     """
     if cfg is None:
         cfg = rot.RotationConfig(
             enabled=True,
             lead_s=3600.0,
             window_s=6 * 3600.0,
-            pool=rot.PoolConfig(min_serving=3),
+            pool=rot.PoolConfig(min_serving=int(min_serving)),
         )
+    resolved = accounts or _default_accounts()
+    if tiers:
+        resolved = _apply_tiers(resolved, tiers)
     return _Runner(
         start=start,
         end=end,
         cfg=cfg,
         ready_delay_s=ready_delay_s,
         tick_s=tick_s,
-        accounts=accounts or _default_accounts(),
+        accounts=resolved,
         deaths=L5R3_DEATHS if deaths is None else deaths,
         residents=residents,
         target=target_serviceable,
     ).run()
+
+
+def _apply_tiers(
+    accounts: Iterable[ReplayAccount], tiers: dict[str, str]
+) -> list[ReplayAccount]:
+    out: list[ReplayAccount] = []
+    for a in accounts:
+        tier = tiers.get(a.slug) or tiers.get(a.backend) or ""
+        out.append(
+            ReplayAccount(
+                slug=a.slug,
+                backend=a.backend,
+                budget=a.budget,
+                starts_24h=a.starts_24h,
+                last_used=a.last_used,
+                tier=tier,
+            )
+        )
+    return out
+
+
+def load_executor_events(
+    path: str | Path,
+    *,
+    budget: rot.Budget | None = None,
+) -> tuple[list[ReplayAccount], list[dict[str, Any]]]:
+    """读 ``executor-events.jsonl`` → (账号, 死亡事件)。
+
+    生产环境里死亡事件只带 backend 名（``colab-x``），没有账号 slug；
+    回放按 backend 1:1 映射成同名账号，够用来比较“档位加权 vs 原有选号”
+    在同一死亡时间线下的覆盖率差异。``role`` 未知时标 pool，由
+    ``_find_lease`` 退化为杀该账号上当前任一在持租约。
+    """
+    import json
+
+    rows: list[dict[str, Any]] = []
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if "dead_at_unix" in row and "name" in row:
+            rows.append(row)
+    rows.sort(key=lambda r: float(r["dead_at_unix"]))
+
+    names: list[str] = []
+    for row in rows:
+        name = str(row["name"])
+        if name not in names:
+            names.append(name)
+    use_budget = budget or rot.Budget(max_hours_24h=24.0, max_hours_7d=168.0, max_starts_24h=8)
+    accounts = [ReplayAccount(slug=n, backend=n, budget=use_budget) for n in names]
+    deaths = [
+        {
+            "at": float(row["dead_at_unix"]),
+            "account": str(row["name"]),
+            "backend": str(row["name"]),
+            "uptime_s": float(row.get("uptime_s") or 0.0),
+            "role": rot.ROLE_POOL,
+        }
+        for row in rows
+    ]
+    return accounts, deaths
+
+
+def tiers_from_uptimes(
+    deaths: Iterable[dict[str, Any]], *, accounts: Iterable[str] | None = None
+) -> dict[str, str]:
+    """按观测到的平均存活时长把账号分到 T1–T4（四分位）。
+
+    仅用于回放对照：数据里没有现成档位时，用“谁活得久”当代理指标。
+    样本不足的账号不出现在结果里（保持无档位 → 回落）。
+    """
+    sums: dict[str, float] = {}
+    counts: dict[str, int] = {}
+    for event in deaths:
+        name = str(event.get("account") or event.get("backend") or "")
+        uptime = event.get("uptime_s")
+        if not name or uptime is None:
+            continue
+        sums[name] = sums.get(name, 0.0) + float(uptime)
+        counts[name] = counts.get(name, 0) + 1
+    means = {name: sums[name] / counts[name] for name in sums if counts[name]}
+    ranked = sorted(means, key=lambda n: means[n], reverse=True)
+    if accounts is not None:
+        ranked = [n for n in ranked if n in set(accounts)]
+    out: dict[str, str] = {}
+    total = len(ranked)
+    for idx, name in enumerate(ranked):
+        # 越长寿命 → 越高档：前 25% T1 … 后 25% T4。
+        quartile = min(3, int(idx * 4 / total)) if total else 0
+        out[name] = ("T1", "T2", "T3", "T4")[quartile]
+    return out
 
 
 def dynamic_budget_allocation(
@@ -602,6 +731,41 @@ def capacity_math(
     return out
 
 
+def tier_comparison() -> dict[str, Any]:
+    """档位加权选号 vs 既有选号的 L5R3 回放对照（floor=3 / floor=5）。
+
+    两个口径都从同一死亡时间线、同一预算（6 账号 × 8 starts/天）出发，
+    唯一差异是顶层的档位门控。基线 floor=3 应复现 L2FIX3 的 90.5%。
+    """
+    out: dict[str, Any] = {"tiers": dict(L5R3_TIERS), "floors": {}}
+    for floor in (3, 5):
+        base = replay_l5r3(
+            min_serving=floor, target_serviceable=floor, residents=floor
+        )
+        tiered = replay_l5r3(
+            min_serving=floor,
+            target_serviceable=floor,
+            residents=floor,
+            tiers=L5R3_TIERS,
+        )
+        out["floors"][floor] = {
+            "baseline": {
+                "ratio": base.ratio,
+                "serviceable_ticks": base.serviceable_ticks,
+                "ticks": base.ticks,
+                "min_serviceable": base.min_serviceable,
+            },
+            "tiered": {
+                "ratio": tiered.ratio,
+                "serviceable_ticks": tiered.serviceable_ticks,
+                "ticks": tiered.ticks,
+                "min_serviceable": tiered.min_serviceable,
+            },
+            "delta_pp": round((tiered.ratio - base.ratio) * 100.0, 2),
+        }
+    return out
+
+
 def _main() -> None:  # pragma: no cover - 手动复算入口
     import json
 
@@ -622,6 +786,7 @@ def _main() -> None:  # pragma: no cover - 手动复算入口
                 "budget_projection_table": budget_projection_table(),
                 "capacity_math_cap8": capacity_math(starts_cap_per_account=8),
                 "capacity_math_cap12": capacity_math(starts_cap_per_account=12),
+                "tier_comparison": tier_comparison(),
             },
             ensure_ascii=False,
             indent=2,

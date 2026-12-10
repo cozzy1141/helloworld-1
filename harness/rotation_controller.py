@@ -62,6 +62,7 @@ import disk_guard as dg
 import logging_setup
 import relay_policy
 import rotation as rot
+import survival_tiers
 
 logger = logging_setup.get_logger("rotation")
 
@@ -1428,6 +1429,7 @@ class RotationController:
         proxy_status_path: str | Path | None = None,
         account_map_path: str | Path | None = None,
         executor_events_path: str | Path | None = None,
+        tiers_path: str | Path | None = None,
         accounts_provider: Callable[[], Iterable[Any]] | None = None,
         session_count_provider: Callable[[str, str], int | None] | None = None,
         backend_load_provider: Callable[[], dict[str, dict[str, Any]]] | None = None,
@@ -1464,6 +1466,11 @@ class RotationController:
         self._executor_events_path = (
             Path(executor_events_path).expanduser() if executor_events_path else None
         )
+        #: 账号存活档位文件（T1–T4，外部每小时更新）；缺失/过期时自动回落。
+        self.tiers_path = (
+            Path(tiers_path).expanduser() if tiers_path else survival_tiers.default_tiers_path()
+        )
+        self._tier_snapshot = survival_tiers.TierSnapshot(path=str(self.tiers_path))
         self._accounts_provider = accounts_provider
         self._session_count_provider = session_count_provider
         #: pool 负载快照的注入点（测试用）；None 时读各后端 /v1/health，
@@ -2950,6 +2957,13 @@ class RotationController:
             n, int(getattr(self.config.pool, "min_serving", 0) or 0)
         )
         self._refresh_budget_allocation(now, n, floor, rows)
+        # 档位只读快照：缺失/损坏/过期（>2h）时为空，选号自动回落。
+        try:
+            self._tier_snapshot = survival_tiers.load_tiers(self.tiers_path, now=now)
+        except Exception:  # noqa: BLE001 — 档位是提示，读失败绝不阻塞 tick
+            self._tier_snapshot = survival_tiers.TierSnapshot(
+                path=str(self.tiers_path), reason="error"
+            )
         views: list[rot.AccountView] = []
         for slug, acc, mapping in mapped:
             ledger = self._ledgers.setdefault(slug, rot.UsageLedger())
@@ -2970,6 +2984,7 @@ class RotationController:
                     backoff_until=float(backoff.get("until") or 0.0),
                     backoff_failures=int(backoff.get("failures") or 0),
                     death_backoff_until=float(death_backoff.get("until") or 0.0),
+                    tier=self._tier_snapshot.tier_for(slug, mapping.backend),
                 )
             )
         return views, unmapped
