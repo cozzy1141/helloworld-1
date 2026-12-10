@@ -118,6 +118,9 @@ jobs:
       - name: 代理 TTFB 超时与客户端取消回测（v29）
         run: python3 tests/proxy_timeout_backtest.py --src src/index.js
 
+      - name: 流式截断/中断终态回测（v31 · SSE EOF / 工具参数完整性 / 不重复请求）
+        run: python3 tests/stream_truncation_backtest.py --js public/assets/index-5e8df10b1b.js --out reports/stream-truncation-backtest-v31
+
       - name: 流式 body 空闲看门狗回测（v32）
         run: python3 tests/stream_idle_backtest.py --js tests/fixtures/legacy-index/index-6b43af336f.js --out reports/stream-idle-backtest-v32
 
