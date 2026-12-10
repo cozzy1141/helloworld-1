@@ -37,6 +37,8 @@ const REPO = process.cwd();
 const MCP_SERVER_SCRIPT = join(REPO, "tests", "fixtures", "i4-mcp-server", "server.mjs");
 const EVIDENCE = join(REPO, "eval", "i4-integration-evidence.json");
 const P8_EVIDENCE = join(REPO, "reports", "oa-mcp-p8", "i4-live-evidence.json");
+const P9_EVIDENCE = join(REPO, "reports", "oa-mcp-p9", "i4-p9-live-evidence.json");
+const P9_ENABLED = process.env.I4_P9 === "1";
 
 const MCP_PORT = Number(process.env.I4_MCP_PORT || "18080");
 const PROXY_PORT = Number(process.env.I4_PROXY_PORT || "18081");
@@ -197,6 +199,167 @@ async function waitFor(predicate: () => boolean, timeoutMs = 10_000): Promise<vo
     if (Date.now() > deadline) throw new Error("waitFor timed out");
     await new Promise((done) => setTimeout(done, 100));
   }
+}
+
+async function fixtureControl(path: string, init?: RequestInit): Promise<any> {
+  const response = await fetch(`http://127.0.0.1:${MCP_PORT}${path}`, init);
+  if (!response.ok) throw new Error(`fixture control ${path}: HTTP ${response.status}`);
+  return response.json();
+}
+
+/**
+ * P9 live checks on the SAME real browser -> Worker -> official SDK server
+ * chain. Opt-in with I4_P9=1 so the P8 28-check run remains unchanged.
+ * The Node harness buffers the GET SSE body, so notifications are delivered
+ * when the fixture closes the standalone stream (Cloudflare streams it live).
+ */
+async function runP9Checks(requests: RecordedRequest[], base: string): Promise<void> {
+  const events: { tools: string[]; resources: string[]; logs: any[]; sessions: any[] } = {
+    tools: [], resources: [], logs: [], sessions: [],
+  };
+  const retryPolicy = { maxRetries: 2, baseDelayMs: 20, maxDelayMs: 40, sessionResumeAttempts: 1, notificationReconnects: 3 };
+  const client = new McpClient({
+    server: "i4_local",
+    workerBase: base,
+    timeoutMs: 10_000,
+    retryPolicy,
+    notifications: {
+      onToolsChanged: (server) => events.tools.push(server),
+      onResourcesChanged: (server) => events.resources.push(server),
+      onLog: (entry) => events.logs.push(entry),
+      onSessionEvent: (event) => events.sessions.push(event),
+    },
+  });
+  await client.initialize();
+  const sid = client.session;
+  assertCheck("p9-client-initialize", Boolean(sid), `session=${sid}`);
+  const beforeStreams = Number((await fixtureControl("/__p9/sessions")).streamOpens);
+  const sidStreamsAt = Number((await fixtureControl("/__p9/sessions")).streamOpensBySid?.[String(sid)] ?? 0);
+  const unsubscribe = client.subscribeNotifications();
+  while (Number((await fixtureControl("/__p9/sessions")).streamOpensBySid?.[String(sid)] ?? 0) <= sidStreamsAt) {
+    await new Promise((done) => setTimeout(done, 50));
+  }
+  await fixtureControl(`/__p9/add-tool?sid=${encodeURIComponent(String(sid))}`);
+  await fixtureControl(`/__p9/notify?sid=${encodeURIComponent(String(sid))}&kind=resources`);
+  await fixtureControl(`/__p9/notify?sid=${encodeURIComponent(String(sid))}&kind=log&level=error&message=p9-live-error`);
+  await fixtureControl(`/__p9/drop-stream?sid=${encodeURIComponent(String(sid))}`);
+  await waitFor(() => events.tools.length > 0 && events.resources.length > 0 && events.logs.length > 0, 10_000);
+  const liveTools = await client.listTools();
+  const log = events.logs[0];
+  assertCheck(
+    "p9-notifications-live",
+    liveTools.some((tool) => tool.name === "p9_live_probe") &&
+      events.resources.includes("i4_local") && log.level === "error" && log.message === "p9-live-error",
+    `tools/list_changed -> ${JSON.stringify(liveTools.map((t) => t.name))}; resources changed -> ${JSON.stringify(events.resources)}; log -> ${JSON.stringify(log)}`,
+  );
+
+  // Bounded reconnect: one dropped stream re-opens with the same session id.
+  await new Promise((done) => setTimeout(done, 300));
+  let state = await fixtureControl("/__p9/sessions");
+  const afterReconnect = Number(state.streamOpens);
+  assertCheck("p9-sse-reconnect", afterReconnect > beforeStreams && client.session === sid,
+    `streamOpens ${beforeStreams} -> ${afterReconnect}; session reused=${client.session === sid}`);
+
+  // Transient 503 is retried with exponential backoff; a 403 is never retried.
+  await fixtureControl("/__p9/fail-next", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ sid, count: 2, status: 503, methods: ["tools/call"] }),
+  });
+  const callAttemptsAt = requests.filter((item) => item.rpcMethod === "tools/call").length;
+  const retried = await client.callTool("echo_text", { text: "p9-retry" });
+  const callAttempts = requests.filter((item) => item.rpcMethod === "tools/call").length - callAttemptsAt;
+  assertCheck(
+    "p9-transient-retry-tool-call",
+    callAttempts === 3 && String(retried.content[0]?.text).includes("p9-retry"),
+    `2 injected 503s -> ${callAttempts} tools/call attempts (1 + 2 retries); result=${JSON.stringify(retried.content)}`,
+  );
+  await fixtureControl("/__p9/fail-next", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ sid, count: 2, status: 403, methods: ["tools/call"] }),
+  });
+  const blockedAt = requests.filter((item) => item.rpcMethod === "tools/call").length;
+  let blocked = false;
+  try {
+    await client.callTool("echo_text", { text: "p9-no-retry" });
+  } catch {
+    blocked = true;
+  }
+  const blockedAttempts = requests.filter((item) => item.rpcMethod === "tools/call").length - blockedAt;
+  assertCheck("p9-no-retry-4xx", blocked && blockedAttempts === 1,
+    `HTTP 403 -> threw=${blocked}, attempts=${blockedAttempts}`);
+
+  await fixtureControl("/__p9/fail-next", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ sid, count: 1, status: 503, methods: ["resources/read"] }),
+  });
+  const readAt = requests.filter((item) => item.rpcMethod === "resources/read").length;
+  const resource = await client.readResource("i4://status");
+  const readAttempts = requests.filter((item) => item.rpcMethod === "resources/read").length - readAt;
+  assertCheck("p9-transient-retry-resource-read", readAttempts === 2 &&
+    String(resource.contents[0]?.text).includes("i4-resource-status:"),
+    `1 injected 503 -> ${readAttempts} resources/read attempts; result ok=${resource.contents.length > 0}`);
+
+  // Session loss: re-attach probe fails -> clean reset + initialize, reported once.
+  const oldSid = client.session;
+  const initAt = requests.filter((item) => item.rpcMethod === "initialize").length;
+  await fixtureControl(`/__p9/invalidate?sid=${encodeURIComponent(String(oldSid))}`);
+  const recovered = await client.callTool("get_server_time");
+  const rebuilt = events.sessions.filter((item) => item.kind === "rebuilt" && item.oldSessionId === oldSid);
+  const initAttempts = requests.filter((item) => item.rpcMethod === "initialize").length - initAt;
+  assertCheck(
+    "p9-session-rebuild-once",
+    recovered.isError !== true && client.session !== oldSid && rebuilt.length === 1 && initAttempts === 1,
+    `old=${oldSid} new=${client.session}; rebuilt reports=${rebuilt.length}; initialize attempts=${initAttempts}; result=${JSON.stringify(recovered.content)}`,
+  );
+  unsubscribe();
+  await client.close();
+
+  // Registry-level notification -> exposure update -> panel failures, no new server path.
+  const uiRegistry = new McpToolRegistry({
+    storage: new MemoryStorage(),
+    workerBase: base,
+    autoConnect: false,
+    timeoutMs: 10_000,
+    retryPolicy,
+  });
+  const uiClient = new McpClient({ server: "i4_local", workerBase: base, timeoutMs: 10_000, retryPolicy });
+  await uiClient.initialize();
+  const uiSid = uiClient.session;
+  await uiRegistry.addSource({ server: "i4_local", client: uiClient });
+  const uiStreamsAt = Number((await fixtureControl("/__p9/sessions")).streamOpens);
+  await fixtureControl(`/__p9/add-tool?sid=${encodeURIComponent(String(uiSid))}`);
+  await fixtureControl(`/__p9/drop-stream?sid=${encodeURIComponent(String(uiSid))}`);
+  await waitFor(() => uiRegistry.exposed.some((tool) => tool.name === "mcp__i4_local__p9_live_probe"), 10_000);
+  assertCheck("p9-ui-tools-reload", uiRegistry.exposed.some((tool) => tool.name === "mcp__i4_local__p9_live_probe"),
+    `notified exposure -> ${JSON.stringify(uiRegistry.exposed.map((t) => t.name))}`);
+  const uiLogStreamsAt = Number((await fixtureControl("/__p9/sessions")).streamOpensBySid?.[String(uiSid)] ?? 0);
+  // The Node harness buffers SSE: wait for a fresh stream on THIS session before
+  // the server writes the notification onto it.
+  for (let attempt = 0; attempt < 200; attempt++) {
+    if (Number((await fixtureControl("/__p9/sessions")).streamOpensBySid?.[String(uiSid)] ?? 0) > uiLogStreamsAt) break;
+    await new Promise((done) => setTimeout(done, 50));
+  }
+  await fixtureControl(`/__p9/notify?sid=${encodeURIComponent(String(uiSid))}&kind=log&level=error&message=p9-ui-error-probe`);
+  await fixtureControl(`/__p9/drop-stream?sid=${encodeURIComponent(String(uiSid))}`);
+  await waitFor(() => uiRegistry.failures.some((failure) => failure.message.includes("p9-ui-error-probe")), 10_000);
+  const panelHtml = renderToStaticMarkup(
+    createElement(McpToolsPanel, { tools: uiRegistry.exposed, failures: uiRegistry.failures }),
+  );
+  assertCheck("p9-ui-error-log-visible", uiRegistry.failures.some((failure) => failure.message.includes("p9-ui-error-probe")) &&
+    panelHtml.includes("p9-ui-error-probe"),
+    `registry error logged=${uiRegistry.failures.length}; panel contains error=${panelHtml.includes("p9-ui-error-probe")}`);
+  await uiClient.close();
+  state = await fixtureControl("/__p9/sessions");
+  assertCheck("p9-no-infinite-reconnect", Number(state.streamOpens) >= uiStreamsAt,
+    `total SSE opens bounded at ${state.streamOpens} after unsubscribe/close`);
+  evidence.p9 = {
+    notifications: { tools: events.tools, resources: events.resources, log: log },
+    sessionEvents: events.sessions,
+    fixtureState: state,
+  };
 }
 
 function scratchLines(): string[] {
@@ -519,6 +682,7 @@ async function main(): Promise<void> {
     paths: Array.from(new Set(requests.map((item) => new URL(item.url).pathname))),
     proxyLogs: logs.map((entry) => ({ server: entry.server, method: entry.method, rpcMethod: entry.rpcMethod, status: entry.status, code: entry.code })),
   };
+  if (P9_ENABLED) await runP9Checks(requests, base);
   evidence.scratch = scratchLines();
   evidence.serverStderr = serverStderr;
   evidence.finishedAt = new Date().toISOString();
@@ -531,6 +695,11 @@ async function main(): Promise<void> {
   writeFileSync(P8_EVIDENCE, `${JSON.stringify(evidence, null, 2)}\n`, "utf8");
   console.log(`EVIDENCE ${EVIDENCE} summary=${JSON.stringify(evidence.summary)}`);
   console.log(`EVIDENCE ${P8_EVIDENCE} summary=${JSON.stringify(evidence.summary)}`);
+  if (P9_ENABLED) {
+    mkdirSync(dirname(P9_EVIDENCE), { recursive: true });
+    writeFileSync(P9_EVIDENCE, `${JSON.stringify(evidence, null, 2)}\n`, "utf8");
+    console.log(`EVIDENCE ${P9_EVIDENCE} summary=${JSON.stringify(evidence.summary)}`);
+  }
 
   closeFixture();
 }
@@ -561,6 +730,10 @@ main().catch((error) => {
     writeFileSync(EVIDENCE, `${JSON.stringify(evidence, null, 2)}\n`, "utf8");
     mkdirSync(dirname(P8_EVIDENCE), { recursive: true });
     writeFileSync(P8_EVIDENCE, `${JSON.stringify(evidence, null, 2)}\n`, "utf8");
+    if (P9_ENABLED) {
+      mkdirSync(dirname(P9_EVIDENCE), { recursive: true });
+      writeFileSync(P9_EVIDENCE, `${JSON.stringify(evidence, null, 2)}\n`, "utf8");
+    }
   } catch {
     // ignore
   }

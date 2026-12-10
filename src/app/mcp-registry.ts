@@ -23,7 +23,15 @@
  */
 
 import type { Tool } from "../contracts/tool.ts";
-import { McpClient, type McpInitializeResult, type McpInputSchema } from "../mcp/client.ts";
+import {
+  McpClient,
+  type McpInitializeResult,
+  type McpInputSchema,
+  type McpLogNotification,
+  type McpNotificationHandlers,
+  type McpRetryPolicy,
+  type McpSessionEvent,
+} from "../mcp/client.ts";
 import {
   McpServerConfigStore,
   classifyMcpError,
@@ -93,12 +101,16 @@ export interface McpRegistryOptions {
   route?: string;
   /** Per-request proxy timeout in ms (tests can shorten). */
   timeoutMs?: number;
+  /** Bounded transient-retry / SSE reconnect policy for created clients (P9). */
+  retryPolicy?: McpRetryPolicy;
   /** Immediately refresh newly added/edited configs. Default true. */
   autoConnect?: boolean;
 }
 
 const RESULT_PREVIEW_CHARS = 240;
 const RESOURCE_TOOL_NAMES = [LIST_MCP_RESOURCES_TOOL, LIST_MCP_RESOURCE_TEMPLATES_TOOL, READ_MCP_RESOURCE_TOOL];
+const MAX_SERVER_LOG_ENTRIES = 200;
+const MAX_SESSION_EVENTS = 50;
 
 /** FNV-1a suffix: stable across reloads, used only for genuine name collisions. */
 function nameHash(value: string): string {
@@ -178,8 +190,15 @@ export class McpToolRegistry implements McpUiRegistryApi {
   private readonly route: string;
   private readonly timeoutMs: number;
   private readonly autoConnect: boolean;
+  private readonly retryPolicy?: McpRetryPolicy;
   private readonly clients = new Map<string, McpClient>();
   private readonly toolSubscriptions = new Map<string, () => void>();
+  /** P9: one notification subscription per client; injected clients are supported too. */
+  private readonly notificationSubscriptions = new Map<string, () => void>();
+  private readonly watchedClients = new WeakSet<object>();
+  private readonly reportedSessionRebuilds = new Set<string>();
+  private serverLogs: McpLogNotification[] = [];
+  private sessionEvents: McpSessionEvent[] = [];
   private readonly sources = new Map<string, McpToolSource>();
   private readonly resourceSources = new Map<string, McpResourceSource>();
   /** `${server}\u0000${tool}` -> collision-free agent-facing name. */
@@ -208,6 +227,7 @@ export class McpToolRegistry implements McpUiRegistryApi {
     // until some unrelated refresh happens. Funnel every store change through
     // one reconcile path so the banner clears promptly (≤1.8s budget).
     this.configStore.subscribe(() => this.onConfigStoreChanged());
+    this.retryPolicy = options.retryPolicy;
   }
 
   get tools(): Tool[] {
@@ -258,6 +278,8 @@ export class McpToolRegistry implements McpUiRegistryApi {
     for (const [key, name] of Array.from(this.assignedNames.entries())) {
       if (!key.startsWith(`${id}\u0000`)) continue;
       this.toolsByName.delete(name.toLowerCase());
+      // A renamed tool may also have left the un-hashed canonical name behind.
+      this.toolsByName.delete(key.slice(`${id}\u0000`.length).toLowerCase());
       this.assignedNames.delete(key);
     }
     for (let i = this.exposedList.length - 1; i >= 0; i--) {
@@ -290,6 +312,84 @@ export class McpToolRegistry implements McpUiRegistryApi {
     for (const listener of this.listeners) listener();
   }
 
+  /** P9: bound, browser-local accounting of server notifications (never persisted). */
+  get logEntries(): ReadonlyArray<McpLogNotification> {
+    return this.serverLogs.slice();
+  }
+
+  get sessionEventLog(): ReadonlyArray<McpSessionEvent> {
+    return this.sessionEvents.slice();
+  }
+
+  private clientNotifications(id: string): McpNotificationHandlers {
+    return {
+      onToolsChanged: () => {
+        // Re-list on the same client: names are re-derived with the P8
+        // collision logic and the registry version bumps for the UI panel.
+        void this.reloadTools(id);
+      },
+      onResourcesChanged: () => this.handleResourcesChanged(id),
+      onLog: (entry) => this.handleLogNotification(id, entry),
+      onSessionEvent: (event) => this.handleSessionEvent(id, event),
+    };
+  }
+
+  /** Subscribe once per client, including clients injected by the app/tests. */
+  private ensureNotificationWatch(id: string, client: McpClientLike): void {
+    if (this.watchedClients.has(client)) return;
+    const candidate = client as McpClientLike & {
+      setNotificationHandlers?: (handlers: McpNotificationHandlers) => void;
+      subscribeNotifications?: () => () => void;
+    };
+    if (typeof candidate.subscribeNotifications !== "function") return;
+    candidate.setNotificationHandlers?.(this.clientNotifications(id));
+    this.watchedClients.add(client);
+    this.notificationSubscriptions.set(id, candidate.subscribeNotifications());
+  }
+
+  private handleResourcesChanged(id: string): void {
+    const client = this.clients.get(id) ?? this.sources.get(id)?.client;
+    if (client && isMcpResourceSource(client)) this.resourceSources.set(id, client);
+    // Resource tools read through the client at call time; rebuilding the
+    // shared tool set is enough, no new server-side write path is introduced.
+    this.rebuildResourceTools();
+    this.notify();
+  }
+
+  private handleLogNotification(id: string, entry: McpLogNotification): void {
+    const withServer: McpLogNotification = { ...entry, server: id };
+    this.serverLogs.push(withServer);
+    if (this.serverLogs.length > MAX_SERVER_LOG_ENTRIES) this.serverLogs.shift();
+    const sink = entry.level === "debug" ? console.debug
+      : entry.level === "warning" ? console.warn
+      : entry.level === "error" ? console.error
+      : console.info;
+    try {
+      sink.call(console, `[mcp/${id}] ${entry.line}`);
+    } catch {
+      // Logging is best effort, same as Pi's log writer.
+    }
+    if (entry.level === "error") {
+      // Existing MCP failure list in the panel is the error-level entry point;
+      // no new UI surface is introduced.
+      this.pushFailure(id, `MCP 日志[error] ${entry.message.slice(0, RESULT_PREVIEW_CHARS)}`);
+    }
+    this.notify();
+  }
+
+  private handleSessionEvent(id: string, event: McpSessionEvent): void {
+    this.sessionEvents.push(event);
+    if (this.sessionEvents.length > MAX_SESSION_EVENTS) this.sessionEvents.shift();
+    if (event.kind === "rebuilt") {
+      const key = `${id}\u0000${event.oldSessionId ?? ""}`;
+      if (!this.reportedSessionRebuilds.has(key)) {
+        this.reportedSessionRebuilds.add(key);
+        this.pushFailure(id, `MCP 会话已重建（${event.reason.slice(0, 160)}）`);
+      }
+    }
+    this.notify();
+  }
+
   /** List a source through the Worker, then register its exposed tools. */
   async addSource(source: McpToolSource): Promise<ExposedMcpTool[]> {
     let defs;
@@ -303,7 +403,31 @@ export class McpToolRegistry implements McpUiRegistryApi {
       this.notify();
       return [];
     }
-    this.forgetServerNames(source.server);
+    return this.registerSource(source, defs);
+  }
+
+  /**
+   * Re-register a source's tool set from a fresh `tools/list`. Used by the P9
+   * `notifications/tools/list_changed` handler so both the model (next turn)
+   * and the existing UI panel see additions/removals without a config edit.
+   */
+  private async reloadTools(server: string): Promise<void> {
+    const id = mcpServerId(server);
+    const source = this.sources.get(id) ?? (this.clients.get(id) ? { server: id, client: this.clients.get(id)! } : undefined);
+    if (!source) return;
+    try {
+      const defs = await source.client.listTools();
+      await this.registerSource(source, defs, { connected: this.clients.get(id) === source.client });
+    } catch (error) {
+      this.pushFailure(id, `刷新工具失败：${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  private async registerSource(
+    source: McpToolSource,
+    defs: McpToolDef[],
+    options: { connected?: boolean } = {},
+  ): Promise<ExposedMcpTool[]> {
     const exposed = selectExposedTools(source.server, defs, {
       readOnlyMode: this.readOnlyMode,
       allowWriteTools: this.allowWriteTools,
@@ -313,6 +437,9 @@ export class McpToolRegistry implements McpUiRegistryApi {
       readOnlyMode: this.readOnlyMode,
       allowWriteTools: this.allowWriteTools,
     });
+    // Clear after the await: concurrent list_changed refreshes must not
+    // interleave a clear between another refresh's registration.
+    this.forgetServerNames(source.server);
     for (const tool of tools) this.toolsByName.set(tool.name.toLowerCase(), tool);
     const byName = new Map(exposed.map((item) => [item.name, item]));
     const added: ExposedMcpTool[] = [];
@@ -334,18 +461,18 @@ export class McpToolRegistry implements McpUiRegistryApi {
       this.exposedList.push(record);
       added.push(record);
     }
-    this.sources.set(mcpServerId(source.server), source);
     const id = mcpServerId(source.server);
+    this.sources.set(id, source);
     if (isMcpResourceSource(source.client)) this.resourceSources.set(id, source.client);
     else this.resourceSources.delete(id);
     this.rebuildResourceTools();
-    this.sharedUiTools.set(
-      mcpServerId(source.server),
-      toUiTools(source.server, defs, "shared"),
-    );
-    if (!this.statuses.has(mcpServerId(source.server))) {
-      this.statuses.set(mcpServerId(source.server), { state: "connected", message: "已连接（注入源）" });
+    this.sharedUiTools.set(id, toUiTools(source.server, defs, "shared"));
+    if (options.connected) {
+      this.connectedUiTools.set(id, toUiTools(source.server, defs, "connected"));
+    } else if (!this.statuses.has(id)) {
+      this.statuses.set(id, { state: "connected", message: "已连接（注入源）" });
     }
+    this.ensureNotificationWatch(id, source.client);
     this.notify();
     return added;
   }
@@ -428,6 +555,12 @@ export class McpToolRegistry implements McpUiRegistryApi {
         message: "连接失败：服务器配置不存在",
       });
     }
+    // Reuse a healthy client so its notification stream survives UI refreshes.
+    const existing = this.clients.get(id);
+    if (existing?.isInitialized) {
+      this.ensureNotificationWatch(id, existing);
+      return this.setStatus(id, { state: "connected", message: "已连接（复用会话）" });
+    }
     this.setStatus(id, { state: "testing", message: "正在通过 /api/mcp 握手…" });
     const protocolMode = normalizeMcpProtocolMode(config.protocol) ?? "auto";
     const client = new McpClient({
@@ -438,6 +571,8 @@ export class McpToolRegistry implements McpUiRegistryApi {
       timeoutMs: this.timeoutMs,
       protocol: protocolMode,
       protocolVersion: protocolMode === "2026-07-28" ? "2026-07-28" : "2025-06-18",
+      retryPolicy: this.retryPolicy,
+      notifications: this.clientNotifications(id),
     });
     try {
       const info = await client.initialize();
@@ -448,6 +583,7 @@ export class McpToolRegistry implements McpUiRegistryApi {
       // once, so the settings "重试" control discharges the red banner instead
       // of leaving it up until the next full refresh.
       this.clearFailures(id);
+      this.ensureNotificationWatch(id, client);
       return this.setStatus(id, {
         state: "connected",
         message: `已连接 · ${info.protocolVersion}（经 /api/mcp 代理）`,
@@ -559,6 +695,8 @@ export class McpToolRegistry implements McpUiRegistryApi {
 
   private pushFailure(server: string, message: string, reason?: McpFailureReason): void {
     this.errors.push({ server, message, ...(reason ? { reason } : {}) });
+    // Repeated error-level notifications must not grow the UI failure list without bound.
+    if (this.errors.length > 50) this.errors.shift();
     this.notify();
   }
 
@@ -619,6 +757,13 @@ export class McpToolRegistry implements McpUiRegistryApi {
     }
     this.connectedUiTools.delete(id);
     this.sharedUiTools.delete(id);
+    this.notificationSubscriptions.get(id)?.();
+    this.notificationSubscriptions.delete(id);
+    for (const key of Array.from(this.reportedSessionRebuilds)) {
+      if (key.startsWith(`${id}\u0000`)) this.reportedSessionRebuilds.delete(key);
+    }
+    this.serverLogs = this.serverLogs.filter((item) => item.server !== id);
+    this.sessionEvents = this.sessionEvents.filter((item) => item.server !== id);
     this.clients.delete(id);
     this.sources.delete(id);
     this.resourceSources.delete(id);

@@ -1,0 +1,476 @@
+{
+  "startedAt": "2026-11-29T14:31:11.071Z",
+  "hostname": "1553991d7f97",
+  "node": "v22.23.4",
+  "server": {
+    "name": "i4-real-mcp-server",
+    "listen": "http://127.0.0.1:18080/mcp",
+    "alias": "http://i4-mcp-fixture.test:18080/mcp"
+  },
+  "proxy": {
+    "listen": "http://127.0.0.1:18081",
+    "allowlist": {
+      "i4_local": "http://i4-mcp-fixture.test:18080/mcp"
+    },
+    "allowInsecure": true
+  },
+  "checks": [
+    {
+      "id": "hosts-alias-present",
+      "pass": true,
+      "detail": "/etc/hosts already maps i4-mcp-fixture.test to 127.0.0.1"
+    },
+    {
+      "id": "real-mcp-server-process",
+      "pass": true,
+      "detail": "I4_MCP_READY name=i4-real-mcp-server url=http://127.0.0.1:18080/mcp scratch=/tmp/i4-mcp-notes-i4.log pid=75625 pid=75625"
+    },
+    {
+      "id": "worker-proxy-harness",
+      "pass": true,
+      "detail": "withMcpProxy listening at http://127.0.0.1:18081/api/mcp/i4_local"
+    },
+    {
+      "id": "ssrf-guard-probe",
+      "pass": true,
+      "detail": "literal 127.0.0.1 upstream: HTTP 403 {\"code\":\"MCP_SSRF_BLOCKED\",\"error\":\"拒绝代理 127.0.0.1：loopback 127.0.0.0/8\"} — alias i4-mcp-fixture.test used instead (guard untouched)"
+    },
+    {
+      "id": "client-initialize",
+      "pass": true,
+      "detail": "serverInfo={\"name\":\"i4-real-mcp-server\",\"version\":\"1.0.0\"} protocolVersion=2025-06-18 session=405e340c-3ae8-4cd7-9b8e-366feb4c12f8"
+    },
+    {
+      "id": "client-tools-list",
+      "pass": true,
+      "detail": "tools/list -> [\"get_server_time\",\"echo_text\",\"append_note\"]; annotations=[{\"name\":\"get_server_time\",\"annotations\":{\"readOnlyHint\":true,\"idempotentHint\":true,\"openWorldHint\":false}},{\"name\":\"echo_text\",\"annotations\":{\"readOnlyHint\":true,\"idempotentHint\":true,\"openWorldHint\":false}},{\"name\":\"append_note\",\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":true,\"idempotentHint\":false,\"openWorldHint\":false}}]"
+    },
+    {
+      "id": "client-resources-list",
+      "pass": true,
+      "detail": "resources/list -> [\"i4://status\"]; templates -> [\"i4://notes/{id}\"]"
+    },
+    {
+      "id": "client-resource-read",
+      "pass": true,
+      "detail": "resources/read -> [{\"uri\":\"i4://status\",\"mimeType\":\"text/plain\",\"text\":\"i4-resource-status:2026-11-29T14:31:12.304Z\"}] + [{\"uri\":\"i4://notes/p8\",\"mimeType\":\"text/plain\",\"text\":\"i4-note-resource:p8\"}]; allResources=1"
+    },
+    {
+      "id": "client-tools-call-readonly",
+      "pass": true,
+      "detail": "get_server_time -> [{\"type\":\"text\",\"text\":\"server-time:2026-11-29T14:31:12.383Z\"}]; echo_text -> [{\"type\":\"text\",\"text\":\"echo:i4-live\"}]"
+    },
+    {
+      "id": "wire-path-only-worker-route",
+      "pass": true,
+      "detail": "10 proxy requests, all to /api/mcp/i4_local; upstream alias never appears in browser URL"
+    },
+    {
+      "id": "config-id",
+      "pass": true,
+      "detail": "config id=i4_local; auth stored in localStorage only"
+    },
+    {
+      "id": "ui-tools-list",
+      "pass": true,
+      "detail": "registry.uiTools -> [{\"name\":\"mcp__i4_local__get_server_time\",\"tool\":\"get_server_time\",\"readOnly\":true},{\"name\":\"mcp__i4_local__echo_text\",\"tool\":\"echo_text\",\"readOnly\":true},{\"name\":\"mcp__i4_local__append_note\",\"tool\":\"append_note\",\"readOnly\":false}]"
+    },
+    {
+      "id": "p8-agent-tools-wired",
+      "pass": true,
+      "detail": "registry.agentTools() -> [\"mcp__i4_local__get_server_time\",\"mcp__i4_local__echo_text\",\"mcp__i4_local__append_note\",\"list_mcp_resources\",\"list_mcp_resource_templates\",\"read_mcp_resource\"]"
+    },
+    {
+      "id": "p8-resource-tools-live",
+      "pass": true,
+      "detail": "list_mcp_resources -> {\"server\":\"i4_local\",\"resources\":[{\"server\":\"i4_local\",\"uri\":\"i4://status\",\"name\":\"i4_status\",\"title\":\"I4 status\",\"description\":\"Live fixture status, read via resources/read\",\"mimeType\":\"text/plain\"}]}; read_mcp_resource -> i4-resource-status:2026-11-29T14:31:12.559Z"
+    },
+    {
+      "id": "ui-readonly-direct-call",
+      "pass": true,
+      "detail": "no approval needed: ok=true text=server-time:2026-11-29T14:31:12.572Z"
+    },
+    {
+      "id": "ui-approval-annotation",
+      "pass": true,
+      "detail": "needsApproval(get_server_time)=false needsApproval(append_note)=true"
+    },
+    {
+      "id": "ui-write-blocked-before-confirm",
+      "pass": true,
+      "detail": "ok=false error=写操作 mcp__i4_local__append_note 需要用户确认，确认前不会发出调用; scratch lines before=0 after=0; proxy append_note calls=0"
+    },
+    {
+      "id": "ui-write-approved-executes",
+      "pass": true,
+      "detail": "ok=true result=appended:i4-note:2026-11-29T14:31:12.587Z:after-approval; scratch appended=[\"i4-note:2026-11-29T14:31:12.587Z:after-approval\"]"
+    },
+    {
+      "id": "readonly-hard-gate",
+      "pass": true,
+      "detail": "readOnlyMode=true allowWriteTools=3 forms -> exposed=[\"mcp__i4_local__get_server_time\",\"mcp__i4_local__echo_text\"]; selectExposedTools=[\"mcp__i4_local__get_server_time\",\"mcp__i4_local__echo_text\"]"
+    },
+    {
+      "id": "secret-localstorage-only",
+      "pass": true,
+      "detail": "localStorage contains secret=true; SSR DOM contains secret=false; proxy requests contain secret=false; proxy log methods=[\"initialize\",\"notifications/initialized\",\"tools/list\",\"resources/list\",\"resources/list\",\"resources/templates/list\",\"resources/read\",\"resources/read\",\"tools/call\",\"tools/call\",\"DELETE\",\"initialize\",\"notifications/initialized\",\"GET\",\"tools/list\",\"tools/list\",\"tools/list\",\"resources/list\",\"resources/read\",\"tools/call\",\"tools/call\",\"initialize\",\"notifications/initialized\",\"GET\",\"tools/list\",\"tools/list\",\"tools/list\"]"
+    },
+    {
+      "id": "ui-write-button-rendered",
+      "pass": true,
+      "detail": "write button rendered for append_note: true"
+    },
+    {
+      "id": "ui-write-approval-modal",
+      "pass": true,
+      "detail": "click -> role=dialog modal=true; scratch unchanged=true; no append_note call after click"
+    },
+    {
+      "id": "ui-write-cancel-no-call",
+      "pass": true,
+      "detail": "cancel closes modal; scratch still 1 lines (no call)"
+    },
+    {
+      "id": "ui-confirm-button-rendered",
+      "pass": true,
+      "detail": "confirm button rendered: true"
+    },
+    {
+      "id": "ui-write-confirmed-executes",
+      "pass": true,
+      "detail": "confirm -> scratch=[\"i4-note:2026-11-29T14:31:12.587Z:after-approval\",\"i4-note:2026-11-29T14:31:14.232Z:i4-ui-confirmed\"]; append_note proxy call present=true"
+    },
+    {
+      "id": "ui-read-button-rendered",
+      "pass": true,
+      "detail": "read button rendered for get_server_time: true"
+    },
+    {
+      "id": "ui-read-direct-no-modal",
+      "pass": true,
+      "detail": "read call -> no modal; ok result shown; scratch lines=2"
+    },
+    {
+      "id": "ui-secret-not-in-live-dom",
+      "pass": true,
+      "detail": "secret in live DOM=false; masked hint=true"
+    },
+    {
+      "id": "p9-client-initialize",
+      "pass": true,
+      "detail": "session=85d355bc-876b-428e-99da-2f24081b08f4"
+    },
+    {
+      "id": "p9-notifications-live",
+      "pass": true,
+      "detail": "tools/list_changed -> [\"get_server_time\",\"echo_text\",\"append_note\",\"p9_live_probe\"]; resources changed -> [\"i4_local\"]; log -> {\"server\":\"i4_local\",\"level\":\"error\",\"logger\":\"p9-fixture\",\"message\":\"p9-live-error\",\"data\":\"p9-live-error\",\"at\":1795962674606,\"line\":\"2026-11-29T14:31:14.606Z [i4_local] error p9-fixture: p9-live-error\"}"
+    },
+    {
+      "id": "p9-sse-reconnect",
+      "pass": true,
+      "detail": "streamOpens 2 -> 4; session reused=true"
+    },
+    {
+      "id": "p9-transient-retry-tool-call",
+      "pass": true,
+      "detail": "2 injected 503s -> 3 tools/call attempts (1 + 2 retries); result=[{\"type\":\"text\",\"text\":\"echo:p9-retry\"}]"
+    },
+    {
+      "id": "p9-no-retry-4xx",
+      "pass": true,
+      "detail": "HTTP 403 -> threw=true, attempts=1"
+    },
+    {
+      "id": "p9-transient-retry-resource-read",
+      "pass": true,
+      "detail": "1 injected 503 -> 2 resources/read attempts; result ok=true"
+    },
+    {
+      "id": "p9-session-rebuild-once",
+      "pass": true,
+      "detail": "old=85d355bc-876b-428e-99da-2f24081b08f4 new=14ede912-4abb-456c-8204-fd5d1e094be0; rebuilt reports=1; initialize attempts=1; result=[{\"type\":\"text\",\"text\":\"server-time:2026-11-29T14:31:15.244Z\"}]"
+    },
+    {
+      "id": "p9-ui-tools-reload",
+      "pass": true,
+      "detail": "notified exposure -> [\"mcp__i4_local__get_server_time\",\"mcp__i4_local__echo_text\",\"mcp__i4_local__p9_live_probe\"]"
+    },
+    {
+      "id": "p9-ui-error-log-visible",
+      "pass": true,
+      "detail": "registry error logged=1; panel contains error=true"
+    },
+    {
+      "id": "p9-no-infinite-reconnect",
+      "pass": true,
+      "detail": "total SSE opens bounded at 7 after unsubscribe/close"
+    }
+  ],
+  "auth": {
+    "storageKey": "oa.mcp.servers.v1",
+    "secretInLocalStorage": true,
+    "secretInDom": false,
+    "secretInProxyRequests": false,
+    "requestPaths": [
+      "/api/mcp/i4_local"
+    ]
+  },
+  "wire": {
+    "totalProxyRequests": 29,
+    "rpcMethods": [
+      "initialize",
+      "notifications/initialized",
+      "tools/list",
+      "resources/list",
+      "resources/list",
+      "resources/templates/list",
+      "resources/read",
+      "resources/read",
+      "tools/call",
+      "tools/call",
+      "DELETE",
+      "initialize",
+      "notifications/initialized",
+      "GET",
+      "tools/list",
+      "tools/list",
+      "tools/list",
+      "resources/list",
+      "resources/read",
+      "tools/call",
+      "tools/call",
+      "initialize",
+      "notifications/initialized",
+      "GET",
+      "tools/list",
+      "tools/list",
+      "tools/list",
+      "tools/call",
+      "tools/call"
+    ],
+    "paths": [
+      "/api/mcp/i4_local"
+    ],
+    "proxyLogs": [
+      {
+        "server": "i4_local",
+        "method": "POST",
+        "rpcMethod": "initialize",
+        "status": 200
+      },
+      {
+        "server": "i4_local",
+        "method": "POST",
+        "rpcMethod": "notifications/initialized",
+        "status": 202
+      },
+      {
+        "server": "i4_local",
+        "method": "POST",
+        "rpcMethod": "tools/list",
+        "status": 200
+      },
+      {
+        "server": "i4_local",
+        "method": "POST",
+        "rpcMethod": "resources/list",
+        "status": 200
+      },
+      {
+        "server": "i4_local",
+        "method": "POST",
+        "rpcMethod": "resources/list",
+        "status": 200
+      },
+      {
+        "server": "i4_local",
+        "method": "POST",
+        "rpcMethod": "resources/templates/list",
+        "status": 200
+      },
+      {
+        "server": "i4_local",
+        "method": "POST",
+        "rpcMethod": "resources/read",
+        "status": 200
+      },
+      {
+        "server": "i4_local",
+        "method": "POST",
+        "rpcMethod": "resources/read",
+        "status": 200
+      },
+      {
+        "server": "i4_local",
+        "method": "POST",
+        "rpcMethod": "tools/call",
+        "status": 200
+      },
+      {
+        "server": "i4_local",
+        "method": "POST",
+        "rpcMethod": "tools/call",
+        "status": 200
+      },
+      {
+        "server": "i4_local",
+        "method": "DELETE",
+        "status": 200
+      },
+      {
+        "server": "i4_local",
+        "method": "POST",
+        "rpcMethod": "initialize",
+        "status": 200
+      },
+      {
+        "server": "i4_local",
+        "method": "POST",
+        "rpcMethod": "notifications/initialized",
+        "status": 202
+      },
+      {
+        "server": "i4_local",
+        "method": "POST",
+        "rpcMethod": "tools/list",
+        "status": 200
+      },
+      {
+        "server": "i4_local",
+        "method": "POST",
+        "rpcMethod": "tools/list",
+        "status": 200
+      },
+      {
+        "server": "i4_local",
+        "method": "POST",
+        "rpcMethod": "tools/list",
+        "status": 200
+      },
+      {
+        "server": "i4_local",
+        "method": "POST",
+        "rpcMethod": "resources/list",
+        "status": 200
+      },
+      {
+        "server": "i4_local",
+        "method": "POST",
+        "rpcMethod": "resources/read",
+        "status": 200
+      },
+      {
+        "server": "i4_local",
+        "method": "POST",
+        "rpcMethod": "tools/call",
+        "status": 200
+      },
+      {
+        "server": "i4_local",
+        "method": "POST",
+        "rpcMethod": "tools/call",
+        "status": 200
+      },
+      {
+        "server": "i4_local",
+        "method": "POST",
+        "rpcMethod": "initialize",
+        "status": 200
+      },
+      {
+        "server": "i4_local",
+        "method": "POST",
+        "rpcMethod": "notifications/initialized",
+        "status": 202
+      },
+      {
+        "server": "i4_local",
+        "method": "POST",
+        "rpcMethod": "tools/list",
+        "status": 200
+      },
+      {
+        "server": "i4_local",
+        "method": "POST",
+        "rpcMethod": "tools/list",
+        "status": 200
+      },
+      {
+        "server": "i4_local",
+        "method": "POST",
+        "rpcMethod": "tools/list",
+        "status": 200
+      },
+      {
+        "server": "i4_local",
+        "method": "POST",
+        "rpcMethod": "tools/call",
+        "status": 200
+      }
+    ]
+  },
+  "p9": {
+    "notifications": {
+      "tools": [
+        "i4_local",
+        "i4_local"
+      ],
+      "resources": [
+        "i4_local"
+      ],
+      "log": {
+        "server": "i4_local",
+        "level": "error",
+        "logger": "p9-fixture",
+        "message": "p9-live-error",
+        "data": "p9-live-error",
+        "at": 1795962674606,
+        "line": "2026-11-29T14:31:14.606Z [i4_local] error p9-fixture: p9-live-error"
+      }
+    },
+    "sessionEvents": [
+      {
+        "kind": "rebuilt",
+        "reason": "MCP 网关返回 400: {\"error\":\"Bad Request: no session / not an initialize request\"}",
+        "oldSessionId": "85d355bc-876b-428e-99da-2f24081b08f4",
+        "sessionId": "14ede912-4abb-456c-8204-fd5d1e094be0",
+        "server": "i4_local",
+        "at": 1795962675216
+      }
+    ],
+    "fixtureState": {
+      "sessions": [
+        "ae510666-13fa-4201-a3ec-fa758a15d2d2",
+        "bf84603a-ed78-4eb4-a868-1b4eef7cc3e3"
+      ],
+      "streamOpens": 7,
+      "streamOpensBySid": {
+        "ae510666-13fa-4201-a3ec-fa758a15d2d2": 1,
+        "bf84603a-ed78-4eb4-a868-1b4eef7cc3e3": 1,
+        "85d355bc-876b-428e-99da-2f24081b08f4": 2,
+        "14ede912-4abb-456c-8204-fd5d1e094be0": 1,
+        "ae566fdf-24f1-4240-9532-822b92647c32": 2
+      },
+      "logSends": 2,
+      "sent": {
+        "tools": 2,
+        "resources": 1,
+        "log": 2
+      },
+      "dynamic": [
+        false,
+        false
+      ]
+    }
+  },
+  "scratch": [
+    "i4-note:2026-11-29T14:31:12.587Z:after-approval",
+    "i4-note:2026-11-29T14:31:14.232Z:i4-ui-confirmed"
+  ],
+  "serverStderr": "",
+  "finishedAt": "2026-11-29T14:31:15.712Z",
+  "summary": {
+    "passed": 38,
+    "failed": 0
+  }
+}
