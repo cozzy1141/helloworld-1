@@ -89,8 +89,8 @@ A 未出现在进度文件中（v29 是 Worker 代理 TTFB、v32 是流式 body 
 验收（全部可执行）：
 
 ```bash
-python3 tests/tool_timeout_backtest.py --js public/assets/index-8dc28d19dc.js \
-  --baseline-js public/assets/index-a00c660365.js --out reports/tool-timeout-v34   # 43/43 PASS
+python3 tests/tool_timeout_backtest.py --js public/assets/index-5285dcbc10.js \
+  --baseline-js public/assets/index-a00c660365.js --out reports/tool-timeout-v34   # 46/46 PASS（含 S7b / T11）
 python3 scripts/patch_tool_timeout_v34.py --src public/assets/index-a00c660365.js --out /tmp/v34check  # 幂等、sha256 一致
 npx wrangler deploy --dry-run --outdir /tmp/dryrun-v34                                # 通过
 ```
