@@ -24,6 +24,15 @@ import rotation as rot  # noqa: E402
 import rotation_controller as rc  # noqa: E402
 import scheduler as sch  # noqa: E402
 
+def seed_git_cred_source(root):
+    """造源头凭据（假哨兵值），让 create() 的源头预检通过；不碰真实凭据。"""
+    cred_dir = Path(root) / "newapi" / ".secrets"
+    cred_dir.mkdir(parents=True, exist_ok=True)
+    path = cred_dir / "git-credentials"
+    path.write_text("https://sentinel-user:sentinel-pass@github.com\n")
+    return path
+
+
 NOW = 1_000_000.0
 TOKEN = "tok-test"
 RELAY_TOKEN = "relay-token-0123456789abcdef"
@@ -1373,7 +1382,10 @@ class PerLeaseManagerTest(unittest.TestCase):
             monitor_interval_s=60,
             sync_workspace=False,
             state_file=str(self.base / "colab-lease.json"),
+            # 2026-12-10 inc：create() 预检源头凭据；指到临时根并造假凭据。
+            workspace_src_root=str(self.base),
         )
+        seed_git_cred_source(self.base)
         self.mgr = el.LeaseManager(
             self.store,
             token_for=lambda slug: TOKEN,

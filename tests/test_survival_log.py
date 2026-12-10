@@ -328,7 +328,14 @@ def test_colab_hooks_write_events(tmp_path, survival_env):
 
     store = sch.StateStore(tmp_path / "state.json")
     cfg = el.LeaseConfig(bridge_url="https://x/bridge", bridge_sha256="deadbeef",
-                         ttl_s=3600, monitor_interval_s=60, sync_workspace=False)
+                         ttl_s=3600, monitor_interval_s=60, sync_workspace=False,
+                         # create() 预检源头凭据：临时根 + 假凭据，不碰真实文件。
+                         workspace_src_root=str(tmp_path))
+    cred_dir = tmp_path / "newapi" / ".secrets"
+    cred_dir.mkdir(parents=True, exist_ok=True)
+    (cred_dir / "git-credentials").write_text(
+        "https://sentinel-user:sentinel-pass@github.com\n"
+    )
     rt = RT()
     mgr2 = el.LeaseManager(
         store, token_for=lambda slug: "t", relay_token="relay",

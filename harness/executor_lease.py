@@ -172,6 +172,9 @@ WORKSPACE_SYNC_TIMEOUT_S = 300
 #: 同步时经 execute_code 写到远端 /work/gitcred-stage/.git-credentials。
 GIT_CREDENTIALS_SRC = "newapi/.secrets/git-credentials"
 GIT_CREDENTIALS_DST = "/work/gitcred-stage/.git-credentials"
+#: 源头凭据缺失时的稳定错误码：创建前预检与 bootstrap 预同步都用它，
+#: admin 层据此返回明确失败，不再“记 warning 放行”。
+GIT_CREDENTIALS_MISSING = "git_credentials_source_missing"
 #: 租约上 git 默认 helper（2026-12-09：匿名 HTTPS 出口系统性 401）。
 #: 只写路径/helper 值，不写凭据值。bootstrap 以 root/HOME=/root 跑，
 #: lane 会话以 root/HOME=/tmp 跑，两个 .gitconfig 都要覆盖。
@@ -294,6 +297,41 @@ class LeaseConflict(LeaseError):
 class LeaseBadState(LeaseError):
     status = 409
     default_code = "lease_bad_state"
+
+
+class GitCredentialsMissing(LeaseError):
+    """源头 git 凭据文件缺失/不可用：明确失败，绝不放行。
+
+    错误信息只含路径，不含任何凭据值（也绝不回显文件内容）。
+    """
+
+    status = 400
+    default_code = GIT_CREDENTIALS_MISSING
+
+
+def git_credentials_source_path(root: str | os.PathLike[str]) -> Path:
+    """返回源头凭据路径 <workspace_src_root>/newapi/.secrets/git-credentials。"""
+    return Path(root) / GIT_CREDENTIALS_SRC
+
+
+def ensure_git_credentials_source(root: str | os.PathLike[str]) -> Path:
+    """建租约前的源头凭据预检：缺失/非普通文件/空文件一律明确失败。
+
+    2026-12-10 inc：源头文件丢失时 presync 只记 warning 就放行，租约建出来
+    才在 bootstrap 的 ensure_git_credentials 硬关卡上 100% 死亡，白烧
+    creates 与预算。这里在写任何租约状态之前就阻断。
+    信息里只出现路径，不出现凭据值。
+    """
+    path = git_credentials_source_path(root)
+    try:
+        usable = path.is_file() and path.stat().st_size > 0
+    except OSError:
+        usable = False
+    if not usable:
+        raise GitCredentialsMissing(
+            f"git 凭据源头缺失，拒绝创建租约：{path}（恢复该文件后重试）"
+        )
+    return path
 
 
 # —— 配置 ——
@@ -1554,6 +1592,11 @@ class LeaseManager:
                 "必须与 relay 的 RELAY_TOKEN 一致）",
                 "relay_token_missing",
             )
+        # 2026-12-10 inc：该租约的 bootstrap cell 必须能通过
+        # ensure_git_credentials 硬关卡，而凭据源头在控制面本地——源头缺失时
+        # 租约注定在 bootstrap 里死。所以在写任何状态、allocate runtime 之前
+        # 先预检源头；缺失即明确失败（只报路径，不碰凭据值）。
+        ensure_git_credentials_source(self.cfg.workspace_src_root)
         # pool 成员与 warm 共用同一 TTL window：都按 cfg.ttl_s（或显式
         # ttl_s）算 expires_at，没有按角色区分的过期策略。
         ttl = self.cfg.ttl_s if ttl_s is None else ttl_s
@@ -2255,15 +2298,20 @@ class LeaseManager:
         return ""
 
     def _sync_git_credentials(
-        self, lease_id: str, live: dict, *, backend_name: str = ""
+        self, lease_id: str, live: dict, *, backend_name: str = "", strict: bool = False
     ) -> bool:
-        """把控制面 git 凭证送到远端（尽力而为，失败只记 warning）。
+        """把控制面 git 凭证送到远端。
 
         读本地 newapi/.secrets/git-credentials（容器只挂载了 newapi 目录，
         读不到宿主 ~/.git-credentials），经 execute_code 写到远端
         /work/gitcred-stage/.git-credentials（600），并在 staged 文件存在时
-        配置默认 credential.helper（root/lane 两个 HOME）；缺文件静默跳过。
-        失败不影响工作区同步本身。
+        配置默认 credential.helper（root/lane 两个 HOME）。
+
+        2026-12-10 inc：源头文件缺失时**不再静默跳过**。默认（strict=False，
+        如 active 租约的周期同步）只记 error 并返回 False；租约创建/bootstrap
+        预同步路径传 strict=True，直接抛 ``GitCredentialsMissing`` 阻断——源头
+        缺失时租约本来就必然死在 ensure_git_credentials 硬关卡上，提前失败能
+        省下整次 create。报错/日志只含路径，不含任何凭据值。
         """
         proxy_url = live.get("proxy_url") or ""
         proxy_token = live.get("proxy_token") or ""
@@ -2273,15 +2321,21 @@ class LeaseManager:
         endpoint = live.get("endpoint") or ""
         if not kernel_id and self._effective_maint_policy() != "bridge":
             return False
+        cred_path = git_credentials_source_path(self.cfg.workspace_src_root)
         try:
-            cred_path = Path(self.cfg.workspace_src_root) / GIT_CREDENTIALS_SRC
             raw = cred_path.read_bytes()
         except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "gitcred_sync_skip lease_id=%s reason=no-local-cred error=%s",
+            # 只报路径与异常类型/消息（OSError 不含文件内容），凭据值绝不进日志。
+            logger.error(
+                "gitcred_sync_skip lease_id=%s reason=no-local-cred path=%s error=%s",
                 lease_id,
+                cred_path,
                 _redact(f"{type(exc).__name__}: {exc}"),
             )
+            if strict:
+                raise GitCredentialsMissing(
+                    f"git 凭据源头缺失，无法预同步（lease_id={lease_id}）：{cred_path}"
+                ) from None
             return False
         b64 = base64.b64encode(raw).decode("ascii")
         code = (
@@ -2737,6 +2791,10 @@ class LeaseManager:
             rec = self.store.find_lease(lease_id)
             if rec is None or rec.get("status") != LEASE_STARTING:
                 return
+            # 2026-12-10 inc：bootstrap 第一件事就复核源头凭据。create() 已
+            # 预检过，但预检与真正 bootstrap 之间可能被删；这里再挡一次，
+            # 免得白 allocate 一个 runtime 才死。
+            ensure_git_credentials_source(self.cfg.workspace_src_root)
             token = self.token_for(account)
             assignment = self.allocate(
                 token, self.cfg.accelerator, notebook_hash=self._nbh(account, rec.get("name"))
@@ -2776,12 +2834,13 @@ class LeaseManager:
             # 新租约 100% 失败。改为在 cell 执行前先把凭据同步到 runtime
             # （走同一 live kernel，与 cell 同一通道），让 cell 里的
             # ensure_git_credentials 硬关卡能通过。硬关卡保留，不降级。
-            # 预同步失败只记 warning（_sync_git_credentials 内已记），仍进
-            # cell 由硬关卡裁决——此时错误信息已含 stdout 尾巴，可诊断。
+            # 预同步失败即阻断（strict=True 抛 GitCredentialsMissing），不再
+            # 只记 warning 放行。硬关卡保留，不降级。
             presynced = self._sync_git_credentials(
                 lease_id,
                 dict(self._live.get(lease_id) or {}),
                 backend_name=str(rec.get("name") or self.cfg.name),
+                strict=True,
             )
             logger.info(
                 "bootstrap_gitcred_presync lease_id=%s ok=%s",

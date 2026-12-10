@@ -515,6 +515,8 @@ class DeathEventToOneProbeLostTest(EventsFixture):
                 ttl_s=3600,
                 monitor_interval_s=30.0,
                 sync_workspace=False,
+                # create() 预检源头凭据：临时根 + 假凭据，不碰真实文件。
+                workspace_src_root=str(self.dir),
             ),
             allocate=self.rt.allocate,
             start_keepalive=self.rt.start_keepalive,
@@ -524,6 +526,11 @@ class DeathEventToOneProbeLostTest(EventsFixture):
             now=lambda: self.clock["now"],
         )
         self.addCleanup(self.mgr.shutdown)
+        cred_dir = self.dir / "newapi" / ".secrets"
+        cred_dir.mkdir(parents=True, exist_ok=True)
+        (cred_dir / "git-credentials").write_text(
+            "https://sentinel-user:sentinel-pass@github.com\n"
+        )
 
     def _active_lease(self, name: str = "colab-a") -> dict:
         rec = self.mgr.create("primary", name=name, async_=False)

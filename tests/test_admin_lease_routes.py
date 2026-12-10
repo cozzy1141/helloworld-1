@@ -81,6 +81,12 @@ class AdminLeaseRoutesTest(unittest.TestCase):
         self.bridge = base / "bridge"
         self.bridge.write_bytes(b"#!/bin/sh\necho bridge\n")
         self.rt = FakeRuntime()
+        # create() 预检源头凭据：临时根下造一份假凭据，不碰真实文件。
+        cred_dir = base / "newapi" / ".secrets"
+        cred_dir.mkdir(parents=True, exist_ok=True)
+        (cred_dir / "git-credentials").write_text(
+            "https://sentinel-user:sentinel-pass@github.com\n"
+        )
         self.app = aa.App(
             vault=self.vault,
             store=self.store,
@@ -104,6 +110,8 @@ class AdminLeaseRoutesTest(unittest.TestCase):
                     bridge_sha256=el.sha256_file(self.bridge),
                     ttl_s=3600,
                     monitor_interval_s=0.02,
+                    # create() 预检源头凭据：指到临时根并造假凭据，不碰真实文件。
+                    workspace_src_root=str(base),
                 ),
                 allocate=self.rt.allocate,
                 start_keepalive=self.rt.start_keepalive,

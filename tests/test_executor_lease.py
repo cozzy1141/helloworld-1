@@ -53,6 +53,19 @@ STAGING_MISSING = (
 )
 
 
+#: 假凭据哨兵值：只用于断言预同步/阻断行为，本身不是任何真实凭据。
+SENTINEL_CRED = "https://sentinel-user:sentinel-pass@github.com"
+
+
+def seed_git_cred_source(root, value: str = SENTINEL_CRED):
+    """在临时 workspace_src_root 下造源头凭据文件；套件永不碰真实凭据。"""
+    cred_dir = Path(root) / "newapi" / ".secrets"
+    cred_dir.mkdir(parents=True, exist_ok=True)
+    path = cred_dir / "git-credentials"
+    path.write_text(value + "\n")
+    return path
+
+
 class FakeRuntime:
     def __init__(self):
         self.allocate_calls: list[tuple[str, str]] = []
@@ -154,6 +167,9 @@ class LeaseManagerTest(unittest.TestCase):
             # git-credentials；指到临时目录，套件永不碰机器上的真实凭据。
             workspace_src_root=str(self.base),
         )  # 默认关同步钩子；同步测试里单独打开
+        # 2026-12-10 inc：create() 现在会预检源头凭据并阻断缺失；给所有用例
+        # 造一份假凭据，缺凭据的阻断行为由 test_gitcred_presync_harden 覆盖。
+        self.cred_src = seed_git_cred_source(self.base)
         self.mgr = el.LeaseManager(
             self.store,
             token_for=lambda slug: TOKEN,
@@ -389,7 +405,7 @@ class LeaseManagerTest(unittest.TestCase):
         # 到 runtime，凭据片段必须出现在 bootstrap cell 之前。假凭据只
         # 用于断言顺序，本身不是任何真实凭据。
         cred_dir = self.base / "newapi" / ".secrets"
-        cred_dir.mkdir(parents=True)
+        cred_dir.mkdir(parents=True, exist_ok=True)
         (cred_dir / "git-credentials").write_text(
             "https://sentinel-user:sentinel-pass@github.com\n"
         )
@@ -410,7 +426,7 @@ class LeaseManagerTest(unittest.TestCase):
         # 2026-12-09：helper 必须是 store --file=<path> 形式，且缺文件时静默跳过。
         # 假凭据只用于触发预同步，不触网、不读真实凭据。
         cred_dir = self.base / "newapi" / ".secrets"
-        cred_dir.mkdir(parents=True)
+        cred_dir.mkdir(parents=True, exist_ok=True)
         (cred_dir / "git-credentials").write_text(
             "https://sentinel-user:sentinel-pass@github.com\n"
         )
@@ -536,7 +552,7 @@ class LeaseManagerTest(unittest.TestCase):
 
     def test_takeover_staging_missing_is_backfilled_then_rechecked(self):
         cred_dir = self.base / "newapi" / ".secrets"
-        cred_dir.mkdir(parents=True)
+        cred_dir.mkdir(parents=True, exist_ok=True)
         (cred_dir / "git-credentials").write_text(
             "https://sentinel-user:sentinel-pass@github.com\n"
         )
@@ -1005,6 +1021,8 @@ class LeaseManagerTest(unittest.TestCase):
         calls: list[dict] = []
 
         def fake_execute(proxy_url, proxy_token, kernel_id, code, *, timeout, access_token, endpoint):
+            if "__GITCRED__" in code:  # create() 的凭据预同步，不是 bootstrap cell
+                return OK_STDOUT, "", 0
             kind = "wait" if "__BRIDGE_HEARTBEAT__" in code else "bootstrap"
             calls.append(
                 {
@@ -1955,7 +1973,10 @@ class BridgeMaintPolicyTest(unittest.TestCase):
             ttl_s=3600,
             monitor_interval_s=0.02,
             sync_workspace=False,
+            # create() 预检源头凭据：指到临时根并造假凭据，不碰真实文件。
+            workspace_src_root=str(self.base),
         )
+        seed_git_cred_source(self.base)
         self.serve_doc = None
         self.serve_exec_calls: list[dict] = []
         self.exec_calls: list[dict] = []
@@ -2537,7 +2558,9 @@ class StreamingWorkspaceSyncTest(unittest.TestCase):
             monitor_interval_s=3600,
             sync_workspace=False,
             sync_min_age_s=0,
+            workspace_src_root=str(self.base),
         )
+        seed_git_cred_source(self.base)
         self.mgr = el.LeaseManager(
             self.store,
             token_for=lambda _slug: TOKEN,
@@ -2637,6 +2660,138 @@ class SyncReasonClassifyTest(unittest.TestCase):
         self.assertEqual(c(RuntimeError("runtime was released")), "runtime_released")
         self.assertEqual(c(RuntimeError("boom")), "upload_error:RuntimeError")
         self.assertEqual(c(None, "plain failure"), "upload_failed")
+
+
+class GitCredPresyncHardenTest(unittest.TestCase):
+    """2026-12-10 inc：源头凭据缺失时创建必须明确失败，不得静默放行。
+
+    背景：租约 bootstrap cell 里有 ensure_git_credentials 硬关卡，源头文件
+    丢失时 presync 只记 warning 就放行，新租约 100% 死在 bootstrap，白烧
+    creates/预算。这里断言两条确定性路径：
+
+    1. 源头缺失：create() 在写状态、allocate 之前就抛
+       GitCredentialsMissing（错误信息只含路径）；
+    2. 源头存在：presync 正常 stage，且凭据值不进租约记录/日志/state。
+
+    全部用临时目录 + 假 runtime；假凭据只是哨兵字符串，不触网、不读真实凭据。
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.store = sch.StateStore(self.base / "state.json")
+        self.rt = FakeRuntime()
+        self.cfg = el.LeaseConfig(
+            bridge_url="https://colab.example/dl/bridge/deadbeef",
+            bridge_sha256="deadbeef",
+            ttl_s=3600,
+            monitor_interval_s=60,
+            sync_workspace=False,
+            workspace_src_root=str(self.base),
+        )
+        self.mgr = el.LeaseManager(
+            self.store,
+            token_for=lambda slug: TOKEN,
+            relay_token=RELAY_TOKEN,
+            config=self.cfg,
+            allocate=self.rt.allocate,
+            start_keepalive=self.rt.start_keepalive,
+            create_session=self.rt.create_session,
+            execute_code=self.rt.execute_code,
+            unassign=self.rt.unassign,
+            allocate_existing=self.rt.allocate_existing,
+        )
+
+    def tearDown(self):
+        self.mgr.shutdown()
+
+    def test_create_blocked_when_source_missing(self):
+        # 先造一份假凭据再删掉：断言错误/日志里不残留任何凭据值。
+        src = seed_git_cred_source(self.base)
+        src.unlink()
+        with self.assertRaises(el.GitCredentialsMissing) as ctx:
+            self.mgr.create("primary", async_=False)
+        exc = ctx.exception
+        self.assertEqual(exc.error_code, el.GIT_CREDENTIALS_MISSING)
+        self.assertIn(str(src), str(exc), "错误信息必须指明缺失的路径")
+        self.assertIn("拒绝创建租约", str(exc))
+        # 没有任何凭据值，也没有分配 runtime / 落库：创建被真正阻断。
+        self.assertNotIn("sentinel-pass", str(exc))
+        self.assertEqual(self.rt.allocate_calls, [], "缺失时连 runtime 都不能分配")
+        self.assertEqual(self.rt.sessions, [])
+        self.assertEqual(self.store.leases(), [], "缺失时不能留下半成品租约")
+        self.assertFalse(self.store.path.exists())
+
+    def test_create_blocked_when_source_is_empty(self):
+        src = seed_git_cred_source(self.base)
+        src.write_text("")  # 空文件同样不可用：staged 空凭据只会让 git 401
+        with self.assertRaises(el.GitCredentialsMissing):
+            self.mgr.create("primary", async_=False)
+        self.assertEqual(self.store.leases(), [])
+        self.assertEqual(self.rt.allocate_calls, [])
+
+    def test_create_stages_source_when_present(self):
+        seed_git_cred_source(self.base)
+        rec = self.mgr.create("primary", async_=False)
+        self.assertEqual(rec["status"], el.LEASE_ACTIVE)
+        codes = [e["code"] for e in self.rt.execs]
+        cred_cells = [c for c in codes if "__GITCRED__" in c]
+        self.assertEqual(len(cred_cells), 1, "源头存在时必须预同步一次凭据")
+        self.assertIn("/work/gitcred-stage/.git-credentials", cred_cells[0])
+        boot_idx = next(i for i, c in enumerate(codes) if "__BRIDGE_BOOTSTRAP__" in c)
+        self.assertLess(
+            next(i for i, c in enumerate(codes) if "__GITCRED__" in c),
+            boot_idx,
+            "凭据 stage 必须在 bootstrap cell 之前",
+        )
+        dumped = json.dumps(rec, ensure_ascii=False) + self.store.path.read_text()
+        self.assertNotIn("sentinel-pass", dumped, "凭据值绝不进租约记录/state")
+
+    def test_sync_strict_raises_after_source_removed(self):
+        src = seed_git_cred_source(self.base)
+        rec = self.mgr.create("primary", async_=False)
+        self.rt.execs.clear()
+        src.unlink()
+        live = dict(self.mgr._live.get(rec["id"]) or {})
+        # 非严格（active 周期同步）：只记 error 并返回 False，不抛。
+        with self.assertLogs("executor_lease", level="ERROR") as logs:
+            self.assertFalse(self.mgr._sync_git_credentials(rec["id"], live))
+        self.assertIn("no-local-cred", "\n".join(logs.output))
+        self.assertIn(str(src), "\n".join(logs.output))
+        self.assertNotIn("sentinel-pass", "\n".join(logs.output))
+        self.assertFalse(any("__GITCRED__" in e["code"] for e in self.rt.execs))
+        # 严格（创建/bootstrap 预同步）：明确抛出，信息只含路径。
+        with self.assertRaises(el.GitCredentialsMissing) as ctx:
+            self.mgr._sync_git_credentials(rec["id"], live, strict=True)
+        self.assertIn(str(src), str(ctx.exception))
+        self.assertNotIn("sentinel-pass", str(ctx.exception))
+
+    def test_bootstrap_rechecks_source_before_allocate(self):
+        seed_git_cred_source(self.base)
+        lid = "aabbccddeeff"
+        self.store.add_lease(
+            {
+                "id": lid,
+                "account": "primary",
+                "status": el.LEASE_STARTING,
+                "accelerator": "CPU",
+                "name": "colab-a",
+                "created": 1000.0,
+                "updated": 1000.0,
+                "started": None,
+                "finished": None,
+                "expires_at": 99999.0,
+                "role": "active",
+            }
+        )
+        (self.base / "newapi" / ".secrets" / "git-credentials").unlink()
+        self.mgr._bootstrap(lid, "primary")
+        row = self.store.find_lease(lid)
+        self.assertEqual(row["status"], el.LEASE_FAILED)
+        self.assertIn("git-credentials", row["error"])
+        self.assertEqual(self.rt.allocate_calls, [], "源头缺失时 bootstrap 不得分配 runtime")
+        self.assertEqual(self.rt.sessions, [])
 
 
 if __name__ == "__main__":
