@@ -39,6 +39,9 @@ const RegisterPath = "/v1/tunnel/register"
 // 正常负载是个位数（几条会话 + dash 的 keep-alive）；上限只为挡住失控的调用方。
 const DefaultMaxConns = 256
 
+// nextAddrOwner 给没有显式 AddrOwner 的 Server 分配进程内唯一身份。
+var nextAddrOwner atomic.Uint64
+
 // Config 配置 relay。
 type Config struct {
 	// Token 是启动时的共享密钥（没有 TokenSource 时用它）。
@@ -99,6 +102,15 @@ type Config struct {
 	// DeathSink 接收异常断开的死亡信号（写共享事件文件 + 死亡标记文件）。
 	// nil 时只在内存里记一份（/v1/agents 的 dead 可见），不落盘。
 	DeathSink DeathSink
+	// AddrLocks 是同一进程内跨 group 共享的端口占用表。`executor relay -all`
+	// 传入同一实例，避免两个 group 把同一个 listen.backend 各绑一次。
+	// 单 group / 老调用方不传时 New 会建私有表，行为逐字不变。
+	AddrLocks *AddrLocks
+	// AddrOwner / AddrLabel 是上面那张表里本 Server 的身份与日志名。
+	// 多 group 传 group id（如 "18883"），日志会显示 relay[18883]。
+	// 空 Owner 由 New 分配进程内唯一值。
+	AddrOwner string
+	AddrLabel string
 	// Logf 默认写标准 log。
 	Logf func(format string, args ...any)
 }
@@ -117,6 +129,18 @@ type listenFailure struct {
 	addr string
 	at   time.Time
 	err  string
+}
+
+// addrConflict 记录本 group 想绑的端口被同进程另一个 group 占住。
+// 与 listenFailure 分开：冲突不是 net.Listen 失败，不该触发 30s 退避，
+// 占用者一释放，下一轮 SyncBackends 就该立刻接管。
+//
+// 这个结构也进 relay-status.json 的 BackendStatus.Error，让面板能区分
+// "同进程重复声明" 与 "外部进程抢占"。
+type addrConflict struct {
+	addr  string
+	owner string
+	at    time.Time
 }
 
 // rejectInfo 是最近一次 REGISTER 被拒的记录。name 为空表示握手阶段就失败、
@@ -169,6 +193,12 @@ type Server struct {
 	listeners  map[string]net.Listener
 	addrs      map[string]string        // 本机地址 -> 占用它的后端名（"" = 本进程保留，如 group 注册端口）
 	listenFail map[string]listenFailure // 后端名 -> 最近一次绑端口失败（退避用）
+
+	// 跨 group 端口锁：与 addrs（本 group 可见）互补，specMu -> addrLocks.mu。
+	addrLocks     *AddrLocks
+	addrOwner     string
+	addrLabel     string
+	addrConflicts map[string]addrConflict // 后端名 -> 被同进程哪个 group 占住
 
 	emptyLog sync.Map // 后端名 -> *rateLog，空载拒绝日志限频
 }
@@ -335,6 +365,7 @@ func (s *Server) SyncBackends() (added, removed []string) {
 				}
 			}
 			s.detachBackend(name)
+			delete(s.addrConflicts, name)
 			removed = append(removed, name)
 			continue
 		}
@@ -347,6 +378,8 @@ func (s *Server) SyncBackends() (added, removed []string) {
 		delete(s.listeners, name)
 		delete(s.specs, name)
 		delete(s.listenFail, name)
+		delete(s.addrConflicts, name)
+		s.addrLocks.Release(addr, s.addrOwner)
 		if cur, ok := s.addrs[addr]; ok && cur == name {
 			delete(s.addrs, addr)
 		}
@@ -358,6 +391,11 @@ func (s *Server) SyncBackends() (added, removed []string) {
 	for name := range s.listenFail {
 		if _, ok := want[name]; !ok {
 			delete(s.listenFail, name)
+		}
+	}
+	for name := range s.addrConflicts {
+		if _, ok := want[name]; !ok {
+			delete(s.addrConflicts, name)
 		}
 	}
 	for name, addr := range want {
@@ -390,11 +428,26 @@ func (s *Server) SyncBackends() (added, removed []string) {
 
 		// 同名后端改了监听地址、或首次开端口。先在新地址开监听，成功后再关
 		// 旧端口：端口写错时旧后端仍然可用，不会因为一次坏配置把在线执行端断掉。
+		//
+		// 先占进程级端口锁再 net.Listen。`-all` 下另一个 group 可能已经因
+		// canonical/backends.json 重复声明绑了同一端口；本 group 看到占用就跳过，
+		// 而不是让内核给出 bind: address already in use（监听者其实是本进程）。
+		if ok, owner := s.addrLocks.Claim(addr, s.addrOwner, s.addrLabel); !ok {
+			c := s.addrConflicts[name]
+			if c.owner != owner || c.addr != addr {
+				s.cfg.Logf("BACKEND %s 跳过 listen %s：本进程 relay[%s] 已绑定（跨 group 重复声明，避免二次 bind）", name, addr, owner)
+				s.addrConflicts[name] = addrConflict{addr: addr, owner: owner, at: time.Now()}
+			}
+			continue
+		}
+		delete(s.addrConflicts, name)
 		if !s.mayListen(name, addr) {
+			s.addrLocks.Release(addr, s.addrOwner)
 			continue
 		}
 		nln, err := net.Listen("tcp", addr)
 		if err != nil {
+			s.addrLocks.Release(addr, s.addrOwner)
 			s.listenFail[name] = listenFailure{addr: addr, at: time.Now(), err: err.Error()}
 			s.cfg.Logf("BACKEND %s listen %s: %v（%s 后重试）", name, addr, err, listenRetryBackoff)
 			continue
@@ -430,6 +483,10 @@ func (s *Server) ReserveAddr(addr string) {
 		s.addrs = map[string]string{}
 	}
 	s.addrs[addr] = ""
+	// 跨 group 也可见：另一个 group 的策略若也声明这个端口，直接跳过。
+	if ok, owner := s.addrLocks.Claim(addr, s.addrOwner, s.addrLabel); !ok {
+		s.cfg.Logf("保留地址 %s 已被本进程 relay[%s] 占用（仍以本 group 已绑定为准）", addr, owner)
+	}
 	s.specMu.Unlock()
 }
 
@@ -522,6 +579,7 @@ func (s *Server) closeOld(name, addr string, ln net.Listener) {
 		s.cfg.Logf("BACKEND %s 关闭旧监听 %s 失败：%v（保留地址索引）", name, addr, err)
 		return
 	}
+	s.addrLocks.Release(addr, s.addrOwner)
 	if cur, ok := s.addrs[addr]; ok && cur == name {
 		delete(s.addrs, addr)
 	}
@@ -565,6 +623,7 @@ func (s *Server) CloseBackends() {
 		addr := s.specs[name]
 		delete(s.listeners, name)
 		delete(s.specs, name)
+		s.addrLocks.Release(addr, s.addrOwner)
 		if cur, ok := s.addrs[addr]; ok && cur == name {
 			delete(s.addrs, addr)
 		}
@@ -763,6 +822,10 @@ func (s *Server) BackendStatuses() []BackendStatus {
 	for name, f := range s.listenFail {
 		fails[name] = f
 	}
+	conflicts := make(map[string]addrConflict, len(s.addrConflicts))
+	for name, c := range s.addrConflicts {
+		conflicts[name] = c
+	}
 	s.specMu.Unlock()
 
 	s.mu.RLock()
@@ -772,11 +835,14 @@ func (s *Server) BackendStatuses() []BackendStatus {
 	}
 	s.mu.RUnlock()
 
-	names := make(map[string]bool, len(listening)+len(fails)+len(rejects))
+	names := make(map[string]bool, len(listening)+len(fails)+len(conflicts)+len(rejects))
 	for name := range listening {
 		names[name] = true
 	}
 	for name := range fails {
+		names[name] = true
+	}
+	for name := range conflicts {
 		names[name] = true
 	}
 	for name := range rejects {
@@ -797,6 +863,13 @@ func (s *Server) BackendStatuses() []BackendStatus {
 				st.Error = f.err
 				st.FailedAt = f.at.Unix()
 			}
+		}
+		if c, ok := conflicts[name]; ok && !st.Listen {
+			if st.Addr == "" {
+				st.Addr = c.addr
+			}
+			st.Error = "本进程 relay[" + c.owner + "] 已绑定 " + c.addr + "（跨 group 重复声明，未二次 bind）"
+			st.FailedAt = c.at.Unix()
 		}
 		if r, ok := rejects[name]; ok {
 			st.Reject = r.reason
@@ -859,18 +932,34 @@ func New(cfg Config) *Server {
 	if cfg.Logf == nil {
 		cfg.Logf = log.Printf
 	}
+	locks := cfg.AddrLocks
+	if locks == nil {
+		locks = NewAddrLocks()
+	}
+	owner := cfg.AddrOwner
+	if owner == "" {
+		owner = fmt.Sprintf("relay-%d", nextAddrOwner.Add(1))
+	}
+	label := cfg.AddrLabel
+	if label == "" {
+		label = owner
+	}
 	s := &Server{
-		cfg:        cfg,
-		allowed:    make(map[string]bool, len(cfg.Backends)),
-		replay:     auth.NewReplayCache(),
-		agents:     make(map[string]*agent),
-		dead:       make(map[string]DeadInfo),
-		rejects:    make(map[string]rejectInfo),
-		slots:      make(map[string]chan struct{}, len(cfg.Backends)),
-		specs:      make(map[string]string, len(cfg.Backends)),
-		listeners:  make(map[string]net.Listener, len(cfg.Backends)),
-		addrs:      make(map[string]string, len(cfg.Backends)),
-		listenFail: make(map[string]listenFailure),
+		cfg:           cfg,
+		allowed:       make(map[string]bool, len(cfg.Backends)),
+		replay:        auth.NewReplayCache(),
+		agents:        make(map[string]*agent),
+		dead:          make(map[string]DeadInfo),
+		rejects:       make(map[string]rejectInfo),
+		slots:         make(map[string]chan struct{}, len(cfg.Backends)),
+		specs:         make(map[string]string, len(cfg.Backends)),
+		listeners:     make(map[string]net.Listener, len(cfg.Backends)),
+		addrs:         make(map[string]string, len(cfg.Backends)),
+		listenFail:    make(map[string]listenFailure),
+		addrLocks:     locks,
+		addrOwner:     owner,
+		addrLabel:     label,
+		addrConflicts: make(map[string]addrConflict),
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  32 << 10,
 			WriteBufferSize: 32 << 10,
