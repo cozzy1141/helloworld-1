@@ -460,6 +460,37 @@ class LeaseManagerTest(unittest.TestCase):
         self.assertFalse(any("__GITCRED__" in c for c in codes))
         self.assertNotIn("sentinel", json.dumps(summary, ensure_ascii=False))
 
+    def test_takeover_staging_reclaims_missing_live_kernel(self):
+        """warm 接管时 _live 没有 kernel：复用 active 的只读认领路径找回。"""
+        rec = self.mgr.create("primary", role="warm", async_=False)
+        self.assertEqual(rec["status"], el.LEASE_ACTIVE)
+        self.rt.execs.clear()
+        # 模拟 bootstrap 完成但内存态 kernel 丢失（如 admin 重启后接管）。
+        self.mgr._live[rec["id"]]["kernel_id"] = None
+        sessions_before = len(self.rt.sessions)
+        allocs_before = len(self.rt.allocate_calls)
+
+        summary = self.mgr.ensure_lease_staging(rec["id"])
+
+        self.assertEqual(summary["ls_remote_rc"], 0)
+        self.assertEqual(self.mgr._live[rec["id"]]["kernel_id"], "kernel-1")
+        self.assertEqual(len(self.rt.sessions), sessions_before + 1)
+        # 只读查活，绝不 allocate 新 runtime 抢占账号槽位。
+        self.assertEqual(len(self.rt.allocate_calls), allocs_before)
+        self.assertTrue(self.rt.alloc_existing_calls)
+        self.assertEqual(
+            len([e for e in self.rt.execs if "__LEASE_STAGING__" in e["code"]]), 1
+        )
+
+    def test_takeover_staging_without_live_kernel_fails_closed(self):
+        rec = self.mgr.create("primary", role="warm", async_=False)
+        self.mgr._live[rec["id"]]["kernel_id"] = None
+        self.rt.alloc_existing = {}  # runtime 已被回收：不新建，也不放行 lane
+        with self.assertRaises(el.LeaseError) as ctx:
+            self.mgr.ensure_lease_staging(rec["id"])
+        self.assertEqual(ctx.exception.error_code, "git_staging_unavailable")
+        self.assertIn("无 live kernel", str(ctx.exception))
+
     def test_staging_audit_accepts_bridge_worktree_without_newapi(self):
         """回归 2026-12-09 误判：/work/bridge 是真 worktree，但 /work/newapi
         还没同步下来、/work/.git 也不存在，旧口径把 worktree 误报为 False，

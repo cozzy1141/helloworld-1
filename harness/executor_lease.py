@@ -1103,6 +1103,9 @@ class LeaseManager:
         #: _restart_serve 单飞登记：同 lease 已有重启在途时第二个调用立即
         #: 返回 False，不再往同一 kernel 排第二个重启 cell。
         self._restarting_serve: set[str] = set()
+        #: warm 接管 staging 时找回 live kernel 的单飞登记（与 _recover 的
+        #: allocate_existing + create_session 共用口径，不新建 runtime）。
+        self._staging_claiming: set[str] = set()
         #: 探活成功计数器：每 10 次成功打一条汇总（P0 观测补齐，不刷屏）。
         self._probe_ok: dict[str, int] = {}
         #: workspace sync 正在跑的租约：monitor 每 30s 扫一遍，防止年龄到达
@@ -2307,6 +2310,74 @@ class LeaseManager:
         logger.info("gitcred_synced lease_id=%s bytes=%d", lease_id, len(raw))
         return True
 
+    def _claim_live_kernel_for_staging(
+        self, lease_id: str, rec: dict[str, Any], live: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """warm 接管时找回 live kernel：只读查活 + create_session（不 allocate）。
+
+        12-10 warm 后继反复 ``successor_staging_failed: 无 live kernel``：
+        ``_live`` 只在进程内维护，admin 重启 / bootstrap 与 promote 交错时
+        接管瞬间可能没有 kernel_id。旧门禁直接判失败，而 active 认领路径
+        （``_recover``）用 ``allocate_existing`` + ``create_session`` 能找回
+        同一个 runtime。这里复用那条已验证路径；查不到就返回 None，由控制器
+        按 tick 重试，绝不新建 runtime 抢占账号槽位。
+        """
+        with self._lock:
+            if lease_id in self._staging_claiming:
+                return None
+            self._staging_claiming.add(lease_id)
+        try:
+            current = dict(live)
+            if current.get("kernel_id"):
+                return current
+            with self._lock:
+                current = dict(self._live.get(lease_id) or current)
+            if current.get("kernel_id"):
+                return current
+            endpoint = str(current.get("endpoint") or rec.get("endpoint") or "")
+            if not endpoint:
+                return None
+            token = self.token_for(str(rec.get("account") or ""))
+            assignment = self.allocate_existing(
+                token,
+                self.cfg.accelerator,
+                notebook_hash=self._nbh(str(rec.get("account") or ""), str(rec.get("name") or "")),
+                endpoint=endpoint,
+            )
+            found = str((assignment or {}).get("endpoint") or "")
+            if not found or found != endpoint:
+                return None  # runtime 已被回收/替换：跟 _recover 一样不新建
+            proxy_url = str((assignment or {}).get("proxy_url") or "")
+            proxy_token = str((assignment or {}).get("proxy_token") or "")
+            if not proxy_url or not proxy_token:
+                return None
+            kernel_id = str(self.create_session(proxy_url, proxy_token) or "")
+            if not kernel_id:
+                return None
+            current.update(
+                {
+                    "token": token,
+                    "endpoint": endpoint,
+                    "proxy_url": proxy_url,
+                    "proxy_token": proxy_token,
+                    "kernel_id": kernel_id,
+                }
+            )
+            with self._lock:
+                self._live[lease_id] = current
+            logger.info("lease_staging_kernel_reclaimed lease_id=%s", lease_id)
+            return current
+        except Exception as exc:  # noqa: BLE001 — 失败由控制器按 tick 重试
+            logger.warning(
+                "lease_staging_kernel_reclaim_failed lease_id=%s error=%s",
+                lease_id,
+                _redact(f"{type(exc).__name__}: {exc}"),
+            )
+            return None
+        finally:
+            with self._lock:
+                self._staging_claiming.discard(lease_id)
+
     def ensure_lease_staging(self, lease_id: str) -> dict[str, Any]:
         """迁移/轮换接管的 git staging 门禁（lane 分发前调用）。
 
@@ -2329,10 +2400,24 @@ class LeaseManager:
         kernel_id = live.get("kernel_id") or ""
         endpoint = live.get("endpoint") or ""
         if not kernel_id and self._effective_maint_policy() != "bridge":
-            raise LeaseError(
-                f"租约 {lease_id} 无 live kernel，无法校验 git staging",
-                "git_staging_unavailable",
-            )
+            # 与 active 认领共用已验证的 kernel 找回路径；找回后刷新所有
+            # 连接参数，审计走的是同一个 live kernel。
+            reclaimed = self._claim_live_kernel_for_staging(lease_id, rec, live)
+            if reclaimed is not None:
+                live = reclaimed
+                proxy_url = reclaimed.get("proxy_url") or ""
+                proxy_token = reclaimed.get("proxy_token") or ""
+                access_token = (
+                    reclaimed.get("access_token") or reclaimed.get("token") or ""
+                )
+                kernel_id = reclaimed.get("kernel_id") or ""
+                endpoint = reclaimed.get("endpoint") or ""
+            if not kernel_id:
+                raise LeaseError(
+                    f"租约 {lease_id} 无 live kernel，无法校验 git staging"
+                    "（只读找回失败，等待 kernel 就绪后复审）",
+                    "git_staging_unavailable",
+                )
 
         def _audit() -> dict[str, Any]:
             stdout, _stderr, rc = self._maint_execute_code(
