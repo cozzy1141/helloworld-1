@@ -113,3 +113,37 @@ Directed test on merge tree (detached HEAD 2ab7928):
 `12 passed in 2.08s` (`/work/ms-merge-evidence/directed_merge.log`). All green.
 
 M2 verdict: PASS.
+
+## Segment 4: M3 fast-forward push to remote main + closeout
+
+Pre-push state:
+- remote main = `865092a87d2d96e09ad69dc87296453349b9c4ef` (== premise,
+  unchanged by any other lane; sole main writer discipline)
+- merge branch tip = `2a151a8da0f6bfc17443c4035c8be0ed875733e9`
+- `git merge-base --is-ancestor 865092a8... HEAD` -> rc=0 (FF eligible)
+
+`git push origin merge/ms-tunnel-selfheal-20261210:main`
+-> rc=0, transport reported `865092a..2a151a8` (non-forced fast-forward)
+
+ls-remote recheck (`git ls-remote https://github.com/stickland1101/colab-lab.git`):
+    2a151a8da0f6bfc17443c4035c8be0ed875733e9  HEAD
+    2a151a8da0f6bfc17443c4035c8be0ed875733e9  refs/heads/main
+    2a151a8da0f6bfc17443c4035c8be0ed875733e9  refs/heads/merge/ms-tunnel-selfheal-20261210
+(new main head == merge branch tip; ls-remote rc=0)
+
+Final verdict table:
+| check | result | basis |
+|---|---|---|
+| Gate0 | PASS | cred via mandated path 600; ls-remote rc=0; skeleton first |
+| M1 | PASS | merge-tree rc=0 tree c05f9cb4; real merge rc=0, no conflict |
+| M2 | PASS | both rc=1, 25F/0E each, symdiff 0 bytes, +12 passed; flake rc=0 |
+| M3 | PASS | FF main 865092a..2a151a8, ls-remote recheck matches |
+
+Overall: PASS — candidate merged into premise main and pushed to remote main.
+No deploy, no spec edit, no controller change, no local Docker packaging;
+report landed segment-by-segment on merge/ms-tunnel-selfheal-20261210 via
+pi-remote landing point. No token/nonce material appears in this report.
+The report-tail commit carrying the marker is then fast-forwarded to main as
+the final closeout; ultimate head re-verified by ls-remote at turn end.
+
+MS-TUNNEL-SELFHEAL-MERGE-DONE
