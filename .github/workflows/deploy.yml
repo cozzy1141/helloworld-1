@@ -121,6 +121,9 @@ jobs:
       - name: 流式截断/中断终态回测（v31 · SSE EOF / 工具参数完整性 / 不重复请求）
         run: python3 tests/stream_truncation_backtest.py --js public/assets/index-5e8df10b1b.js --out reports/stream-truncation-backtest-v31
 
+      - name: 工具循环熔断回测（v33 · 结果感知重复调用保护）
+        run: python3 tests/loop_guard_backtest.py --js public/assets/index-9376c686b4.js --baseline-js public/assets/index-5e8df10b1b.js --out reports/loop-guard-v33
+
       - name: 流式 body 空闲看门狗回测（v32）
         run: python3 tests/stream_idle_backtest.py --js tests/fixtures/legacy-index/index-6b43af336f.js --out reports/stream-idle-backtest-v32
 
