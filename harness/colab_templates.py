@@ -152,6 +152,8 @@ ARTIFACTS = @@ARTIFACTS@@
 LINKS = @@LINKS@@
 REAP_ENFORCE = @@REAP_ENFORCE@@
 REAP_MIN_AGE = @@REAP_MIN_AGE@@
+OKX_MIN_FREE_GIB = @@OKX_MIN_FREE_GIB@@
+OKX_LANE_TTL_S = @@OKX_LANE_TTL_S@@
 ''' + _GIT_CRED_STAGE_TEMPLATE + r'''
 
 
@@ -170,6 +172,76 @@ def sha256_file(path):
 def fail(msg):
     print("__BRIDGE_ERROR__", msg)
     raise SystemExit(1)
+
+
+def okx_disk_preflight():
+    """OKX lane 启动前磁盘闸门：<20 GiB 直接 BLOCKED（2026-12-10 磁盘写满）。
+
+    与 harness/okx_hygiene.check_free_space 同阈值；bootstrap 阶段先拦，
+    lane 自己 clone 前还会再查一次（防止 bootstrap 与 clone 之间被别的 lane 写满）。
+    """
+    try:
+        free = shutil.disk_usage("/work").free / (1024.0 ** 3)
+    except OSError as exc:
+        fail("BLOCKED: /work 可用空间探测失败: %s" % exc)
+    if free < OKX_MIN_FREE_GIB:
+        fail("BLOCKED: /work 可用 %.2f GiB < %.2f GiB，拒绝启动 OKX lane"
+             % (free, OKX_MIN_FREE_GIB))
+    return {"free_gib": round(free, 3), "min_free_gib": OKX_MIN_FREE_GIB, "ok": True}
+
+
+def okx_lane_sweep():
+    """回收 okx_hygiene 登记且已过期的 lane clone；只认 marker + 注册表。
+
+    常驻 /work/<repo>、/work/ref 与凭据目录永不触碰；未登记/未过期的一律保留。
+    """
+    registry_path = "/work/ref/okx-lane-registry.json"
+    lane_root = "/work/.okx-lanes"
+    marker_name = ".git/.okx-lane-hygiene.json"
+    removed, kept = [], []
+    try:
+        doc = json.loads(open(registry_path).read())
+        lanes = doc.get("lanes") or {}
+    except (OSError, ValueError, AttributeError):
+        return {"removed": [], "kept": [], "reason": "no-registry"}
+    now = time.time()
+    for lane_id, entry in list(lanes.items()):
+        if not isinstance(entry, dict):
+            kept.append(lane_id)
+            continue
+        dest = os.path.normpath(str(entry.get("dest") or ""))
+        if not dest.startswith(lane_root + "/") or "/" in dest[len(lane_root) + 1:]:
+            kept.append(lane_id)
+            continue
+        try:
+            marker = json.loads(open(os.path.join(dest, marker_name)).read())
+        except (OSError, ValueError):
+            kept.append(lane_id)
+            continue
+        if marker.get("lane_id") != lane_id or marker.get("dest") != dest:
+            kept.append(lane_id)
+            continue
+        age = now - float(entry.get("created_at", now))
+        if age < OKX_LANE_TTL_S:
+            kept.append(lane_id)
+            continue
+        try:
+            shutil.rmtree(dest)
+        except OSError:
+            kept.append(lane_id)
+            continue
+        removed.append(lane_id)
+    if removed:
+        for lane_id in removed:
+            lanes.pop(lane_id, None)
+        try:
+            tmp = registry_path + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(doc, f, sort_keys=True)
+            os.replace(tmp, registry_path)
+        except OSError:
+            pass
+    return {"removed": removed, "kept": kept}
 
 
 def assert_cpu():
@@ -820,6 +892,11 @@ def start_bridge():
 
 
 assert_cpu()
+# OKX 大仓磁盘闸门 + lane 残留回收：必须在任何 clone/下载之前执行。
+disk_preflight = okx_disk_preflight()
+print("__BRIDGE_DISK_PREFLIGHT__", json.dumps(disk_preflight, sort_keys=True))
+lane_sweep = okx_lane_sweep()
+print("__BRIDGE_OKX_LANE_SWEEP__", json.dumps(lane_sweep, sort_keys=True))
 node_version = expose_node()
 bridge_state = ensure_bridge()
 ensure_roots()
@@ -847,6 +924,8 @@ print("__BRIDGE_ARTIFACTS__", json.dumps(artifact_state, sort_keys=True))
 print("__BRIDGE_LINKS__", links_made)
 print("__BRIDGE_CLEANUP__", cleaned)
 print("__BRIDGE_REAP__", json.dumps(reap_state, sort_keys=True))
+print("__BRIDGE_DISK_PREFLIGHT__", json.dumps(disk_preflight, sort_keys=True))
+print("__BRIDGE_OKX_LANE_SWEEP__", json.dumps(lane_sweep, sort_keys=True))
 print("__BRIDGE_BOOTSTRAP__ ok")
 '''
 

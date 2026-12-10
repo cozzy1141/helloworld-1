@@ -896,6 +896,8 @@ class LeaseManagerTest(unittest.TestCase):
             "LINKS": manifest.get("links") or [],
             "REAP_ENFORCE": bool(self.cfg.reap_enforce),
             "REAP_MIN_AGE": int(self.cfg.reap_min_age_s),
+            "OKX_MIN_FREE_GIB": float(self.cfg.okx_min_free_gib),
+            "OKX_LANE_TTL_S": int(self.cfg.okx_lane_ttl_s),
             "RUNTIME_ID": "",
             "LEASE_EXPIRES": 0,
             "ACCELERATOR": self.cfg.display_accelerator,
