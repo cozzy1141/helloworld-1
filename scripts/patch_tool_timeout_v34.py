@@ -177,7 +177,14 @@ QL_NEW = '''async function Ql(t, e, n) {
   try {
     const __exec = Promise.resolve().then(() =>
       t.tool.execute(t.toolCall.id, t.args, __sig.signal, (c) => {
-        i && s.push(Promise.resolve(n(c)));
+        if (i) {
+          const __u = Promise.resolve(n(c));
+          // 订阅者抛错时，拒绝必须在 promise 创建当下就有 handler；
+          // 否则 race 结束前 Node 已上报 unhandledRejection（T11）。
+          // 原 promise 仍入 s，Promise.all(s) 的既有语义不变。
+          __u.catch(() => {});
+          s.push(__u);
+        }
       }),
     );
     const __r = await __piToolRace(__exec, __sig);
