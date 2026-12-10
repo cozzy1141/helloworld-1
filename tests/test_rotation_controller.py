@@ -1245,6 +1245,83 @@ class ControllerTest(unittest.TestCase):
             ctl._alerts,
         )
 
+    def test_short_claim_backoff_and_creates_accounting(self):
+        """12-10 creates 风暴：拒绝后该号退避 15min，且拒绝不计入 creates。"""
+
+        class ShortThenLongManager(FakeLeaseManager):
+            def create(self, account, *, name=None, role="active", ttl_s=None):
+                ttl = 6227.0 if account == "primary" else ttl_s
+                return super().create(account, name=name, role=role, ttl_s=ttl)
+
+        mgr = ShortThenLongManager()
+        ctl = self._controller(mgr)
+        ctl._last_plan = {"reason": "test"}
+        accounts, _ = ctl._account_views(NOW, None, mgr.list())
+        ctl._execute_one(
+            rot.CreateLease("primary", "colab-a", 21600.0, rot.ROLE_POOL),
+            rot.Plan(now=NOW),
+            NOW,
+            accounts=accounts,
+            leases=ctl._lease_views(mgr.list()),
+        )
+        # 被拒账号拿到默认 900s 退避，并单独告警。
+        backoff = ctl._short_claim_backoff["primary"]
+        self.assertEqual(backoff["until"], NOW + 900.0)
+        self.assertEqual(backoff["last_lease"], "new-0")
+        self.assertTrue(
+            any(a["kind"] == "short_claim_backoff" for a in ctl._alerts), ctl._alerts
+        )
+        views, _ = ctl._account_views(NOW, None, mgr.list())
+        primary = next(v for v in views if v.slug == "primary")
+        self.assertEqual(primary.short_claim_backoff_until, NOW + 900.0)
+        # 本 tick 换号重试不回头撞刚被拒的账号。
+        picked, rows = rot.pick_account(
+            NOW, ctl.config, views, ctl._lease_views(mgr.list()), exclude={"cozzy1141"}
+        )
+        self.assertIsNone(picked, rows)
+        self.assertTrue(
+            any("短命认领退避中" in str(r.get("reason")) for r in rows), rows
+        )
+        # 两条 created 里只有一条是成功创建；被拒的一条单独计数。
+        self.assertEqual(len(mgr.list()), 2)
+        self.assertEqual(ctl._creates_last_hour(NOW, mgr.list()), 1)
+        self.assertEqual(ctl._rejected_claims_last_hour(NOW), 1)
+        # 退避时长可配置。
+        write_config(self.config_path, short_claim_backoff_s=60)
+        ctl2 = self._controller(FakeLeaseManager())
+        self.assertEqual(ctl2.config.short_claim_backoff_s, 60.0)
+
+    def test_bootstrap_failure_kinds_counted_and_alerted(self):
+        """无 live kernel / staging / 其他三类分因计数，不再混成一个数字。"""
+
+        def failed(lid, account, backend, error):
+            return lease_row(
+                lid,
+                account,
+                backend,
+                status=rot.FAILED,
+                started=None,
+                finished=NOW - 5,
+                error=error,
+            )
+
+        rows = [
+            failed("F1", "primary", "colab-a", "bootstrap 失败：无 live kernel，无法校验 git staging"),
+            failed("F2", "cozzy1141", "colab-b", "git_staging_missing: ls_remote_rc=128"),
+            failed("F3", "primary", "colab-a", "RuntimeError: allocate 412"),
+        ]
+        ctl = self._controller(FakeLeaseManager())
+        ctl._update_bringup_backoff(NOW, ctl._lease_views(rows))
+        self.assertEqual(
+            ctl._bootstrap_failure_counts,
+            {"no_live_kernel": 1, "staging_failed": 1, "other": 1},
+        )
+        kinds = [a["kind"] for a in ctl._alerts]
+        self.assertIn("bootstrap_failed_no_live_kernel", kinds)
+        self.assertIn("bootstrap_failed_staging_failed", kinds)
+        self.assertIn("bootstrap_failed_other", kinds)
+        self.assertNotIn("bringup_failed", kinds)
+
 
 class FakeRuntime:
     def __init__(self):

@@ -81,6 +81,11 @@ BUDGET_WARN_STARTS_MARGIN = 1
 #: 2h 就释放/unassign 该租约并换账号重试。可由 rotation.json 的
 #: ``short_remaining_threshold_s`` 覆盖。
 SHORT_REMAINING_THRESHOLD_S = 2 * 3600.0
+#: 短命认领被拒后，该账号的退避时长（秒，默认 15 分钟）。
+#: 仅靠“释放后换下一个账号”会把 creates 风暴摊到全池（12-10 峰值 66/h），
+#: 拒绝过的账号必须至少休息一个退避窗口；rotation.json 的
+#: ``short_claim_backoff_s`` 可覆盖。
+DEFAULT_SHORT_CLAIM_BACKOFF_S: float = 15 * 60.0
 #: 告警/日志里标注 expires_at 来源。按本项目代码实际行为：create() 写的是
 #: 租约 TTL（created + ttl_s；ttl_s 来自预算窗口 granted_window + lead），
 #: 不是 Colab runtime 自身的到期时间；远端 BRIDGE_LEASE_EXPIRES_AT 也是
@@ -159,6 +164,45 @@ def is_short_lived(lifetime_s: float | None) -> bool:
     if not math.isfinite(lifetime) or lifetime <= 0:
         return True
     return lifetime < SHORT_LIVED_S
+
+
+#: bootstrap 失败分因（三类互斥，按此顺序匹配）。
+BOOTSTRAP_FAILURE_KINDS: tuple[str, ...] = (
+    "no_live_kernel",
+    "staging_failed",
+    "other",
+)
+_BOOTSTRAP_NO_KERNEL_MARKERS = (
+    "无 live kernel",
+    "no live kernel",
+    "no_live_kernel",
+    "kernel_dead",
+    "git_staging_unavailable",
+)
+_BOOTSTRAP_STAGING_MARKERS = (
+    "git staging",
+    "git_staging",
+    "gitcred",
+    "staging",
+    "ls_remote_rc=128",
+)
+
+
+def classify_bootstrap_failure(error: str | None, *, error_code: str = "") -> str:
+    """把 bootstrap 失败分成 ``no_live_kernel`` / ``staging_failed`` / ``other``。
+
+    “无 live kernel”优先于 staging：两者常同时出现（门禁在 kernel 缺失时
+    直接抛 ``git_staging_unavailable``），根因是 kernel 没认领到，不是凭据
+    补投失败。只做关键字匹配，错误串里不含 token（上层写 error 时已脱敏）。
+    """
+    text = f"{error_code or ''} {error or ''}".lower()
+    for marker in _BOOTSTRAP_NO_KERNEL_MARKERS:
+        if marker.lower() in text:
+            return "no_live_kernel"
+    for marker in _BOOTSTRAP_STAGING_MARKERS:
+        if marker.lower() in text:
+            return "staging_failed"
+    return "other"
 
 
 #: 单条 bring-up 超过这个时间仍是 STARTING → 视为“卡住”，允许在另一个
@@ -285,6 +329,8 @@ class AccountView:
     #: 已确认死亡后的短冷却截止时间（与 bring-up 退避分开；上限
     #: ``DEATH_BACKOFF_S``）。
     death_backoff_until: float = 0.0
+    #: 短命认领被拒后的账号退避截止（控制器持久化，避免跨 tick/重启空转）。
+    short_claim_backoff_until: float = 0.0
     #: 存活档位 ``T1``–``T4``（来自 survival-tiers.json）；空字符串表示无档位
     #: 数据，选号回落到原有逻辑。
     tier: str = ""
@@ -310,6 +356,8 @@ class LeaseView:
     #: 死亡已确认（探活 lost / relay death event 落到终态）：可以立即释放
     #: 账号槽位，不等 ``unassign_after_s``。状态不明（stopped）时保持 False。
     death_confirmed: bool = False
+    #: 租约 error 字段（只读）：bootstrap 失败分因的输入，绝不打印 token。
+    error: str = ""
     #: 历史哨兵标记（由 ``mark_colab_sentinel`` 写进租约记录）。仅供审计/读回；
     #: 排空豁免只认 marker，**不会**据这些历史字段重新启用（见 ``_drain_exempt_ids``）。
     sentinel: bool = False
@@ -352,6 +400,8 @@ class RotationConfig:
     min_window_s: float = 1800.0  # 预算不足 30 分钟就不用这个号
     #: 认领后 remaining_s 小于该值即视为短命认领；rotation.json 可覆盖。
     short_remaining_threshold_s: float = SHORT_REMAINING_THRESHOLD_S
+    #: 短命认领被拒后该账号的退避时长（秒；0 = 不额外退避）。
+    short_claim_backoff_s: float = DEFAULT_SHORT_CLAIM_BACKOFF_S
     #: 单账号 bring-up 超过这个时间仍 STARTING → 允许跨账号并行补位。
     bringup_grace_s: float = DEFAULT_BRINGUP_GRACE_S
     #: 并行 STARTING 的租约上限（跨账号补位，防止一个号卡住拖住全池）。
@@ -1060,6 +1110,10 @@ def _eligibility(
         return False, f"启动失败退避中：还剩 {int(acc.backoff_until - now)} 秒"
     if acc.death_backoff_until > now:
         return False, f"确认死亡冷却中：还剩 {int(acc.death_backoff_until - now)} 秒"
+    if acc.short_claim_backoff_until > now:
+        return False, (
+            f"短命认领退避中：还剩 {int(acc.short_claim_backoff_until - now)} 秒"
+        )
     if acc.last_used is not None and now - acc.last_used < cfg.min_interval_s:
         return False, f"刚用过：距上次 {int(now - acc.last_used)} 秒"
     if acc.usage.starts_24h >= acc.budget.max_starts_24h:
@@ -1202,6 +1256,7 @@ def pick_account(
                 "backoff_until": acc.backoff_until,
                 "backoff_failures": acc.backoff_failures,
                 "death_backoff_until": acc.death_backoff_until,
+                "short_claim_backoff_until": acc.short_claim_backoff_until,
                 "last_used": acc.last_used,
                 "hours_24h": acc.usage.hours_24h,
                 "hours_7d": acc.usage.hours_7d,

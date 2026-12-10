@@ -264,8 +264,12 @@ MIGRATION_RETRY_S = 60.0
 ALERT_REPEAT_WINDOW_S = 900.0
 #: 短命认领最多换账号重试次数（不含首次认领）。
 MAX_SHORT_REMAINING_RETRIES = 3
+#: 被拒的短命认领最多记多少条（持久化，供 creates 口径剔除与审计）。
+MAX_SHORT_CLAIM_RECORDS = 512
 #: 短命租约释放时写进 stop 记录的 reason。
 SHORT_REMAINING_CLAIM_REASON = "short_remaining_claim"
+#: bootstrap 失败分因告警前缀（三类独立计数，不再混成 bringup_failed 一个数字）。
+BOOTSTRAP_FAILURE_ALERT_PREFIX = "bootstrap_failed_"
 #: 需要限频的告警类型（其余类型保持“上一条去重”的旧语义）。
 ALERT_REPEAT_LIMITED_KINDS = frozenset(
     {
@@ -792,6 +796,7 @@ def load_rotation_config(
         min_interval_s=DEFAULT_MIN_INTERVAL_S,
         min_window_s=DEFAULT_MIN_WINDOW_S,
         short_remaining_threshold_s=rot.SHORT_REMAINING_THRESHOLD_S,
+        short_claim_backoff_s=rot.DEFAULT_SHORT_CLAIM_BACKOFF_S,
         bringup_grace_s=rot.DEFAULT_BRINGUP_GRACE_S,
         max_parallel_bringups=rot.DEFAULT_MAX_PARALLEL_BRINGUPS,
     )
@@ -821,6 +826,15 @@ def load_rotation_config(
             "short_remaining_threshold_s",
             rot.SHORT_REMAINING_THRESHOLD_S,
             warnings,
+        ),
+        short_claim_backoff_s=max(
+            0.0,
+            _as_float(
+                doc,
+                "short_claim_backoff_s",
+                rot.DEFAULT_SHORT_CLAIM_BACKOFF_S,
+                warnings,
+            ),
         ),
         bringup_grace_s=max(
             0.0,
@@ -1581,6 +1595,16 @@ class RotationController:
         #: 与 ``_death_backoff`` 分开存：后者只表达“现在到什么时候不可选”，
         #: 这里保留连续次数，供下一次短命死亡继续升级（120→600→1800→7200）。
         self._short_lived: dict[str, dict[str, Any]] = {}
+        #: 短命认领被拒后的账号退避：slug → {until, last_lease, remaining_s}
+        #: （持久化）。只压该账号，不跨账号传染；与 bring-up/死亡退避独立。
+        self._short_claim_backoff: dict[str, dict[str, Any]] = {}
+        #: 被拒的短命认领 lease_id → 拒绝时刻（持久化）。这些租约虽然写了
+        #: created，但没有真正占用服务槽位，不能计入 creates_last_hour。
+        self._short_claim_leases: dict[str, float] = {}
+        #: bootstrap 失败分因累计：no_live_kernel / staging_failed / other。
+        self._bootstrap_failure_counts: dict[str, int] = {
+            kind: 0 for kind in rot.BOOTSTRAP_FAILURE_KINDS
+        }
         #: 已经计入退避的租约 id（同一条失败租约只计一次；持久化）。
         self._backoff_counted: set[str] = set()
         #: 预算预警的“已发过”状态：key(slug:metric) → 是否在告警中（持久化，
@@ -1690,6 +1714,26 @@ class RotationController:
                         "last_lease": str(entry.get("last_lease") or ""),
                         "lifetime_s": float(entry.get("lifetime_s") or 0.0),
                     }
+        short_claim = doc.get("short_claim_backoff") or {}
+        if isinstance(short_claim, dict):
+            for slug, entry in short_claim.items():
+                if isinstance(slug, str) and isinstance(entry, dict):
+                    self._short_claim_backoff[slug] = {
+                        "until": float(entry.get("until") or 0.0),
+                        "last_lease": str(entry.get("last_lease") or ""),
+                        "remaining_s": float(entry.get("remaining_s") or 0.0),
+                    }
+        rejected = doc.get("short_claim_leases") or {}
+        if isinstance(rejected, dict):
+            self._short_claim_leases = {
+                str(k): float(v)
+                for k, v in rejected.items()
+                if isinstance(k, str) and isinstance(v, (int, float))
+            }
+        failure_counts = doc.get("bootstrap_failure_counts") or {}
+        if isinstance(failure_counts, dict):
+            for kind in rot.BOOTSTRAP_FAILURE_KINDS:
+                self._bootstrap_failure_counts[kind] = int(failure_counts.get(kind) or 0)
         budget_keys = doc.get("budget_alert_keys") or {}
         if isinstance(budget_keys, dict):
             self._budget_alert_keys = {
@@ -2393,11 +2437,20 @@ class RotationController:
                 delay,
                 lease.id,
             )
+            # 12-10 bootstrap_failed 分因：无 live kernel / staging 失败 /
+            # 其他各自计数与告警，不再混成一个 bringup_failed 数字。
+            kind = rot.classify_bootstrap_failure(lease.error)
+            kind_failures = int(self._bootstrap_failure_counts.get(kind) or 0) + 1
+            self._bootstrap_failure_counts[kind] = kind_failures
             self._record_alert(
-                "bringup_failed",
-                f"账号 {slug} 拉起失败（第 {failures} 次），退避 {int(delay)}s",
+                BOOTSTRAP_FAILURE_ALERT_PREFIX + kind,
+                f"账号 {slug} bootstrap 失败（{kind}，同类第 {kind_failures} 次，"
+                f"总第 {failures} 次），退避 {int(delay)}s，lease={lease.id}",
                 account=slug,
                 lease_id=lease.id,
+                failure_kind=kind,
+                kind_failures=kind_failures,
+                failures=failures,
             )
         if len(self._backoff_counted) > MAX_BACKOFF_COUNTED:
             keep = sorted(self._backoff_counted)[-MAX_BACKOFF_COUNTED:]
@@ -2410,6 +2463,23 @@ class RotationController:
         expired = [slug for slug, entry in self._death_backoff.items() if float(entry.get("until") or 0.0) <= now]
         for slug in expired:
             self._death_backoff.pop(slug, None)
+            changed = True
+        # 短命认领退避过期后清掉，状态文件不膨胀；lease_id 记账保留 2h。
+        expired_short = [
+            slug
+            for slug, entry in self._short_claim_backoff.items()
+            if float(entry.get("until") or 0.0) <= now
+        ]
+        for slug in expired_short:
+            self._short_claim_backoff.pop(slug, None)
+            changed = True
+        stale_claims = [
+            lease_id
+            for lease_id, at in self._short_claim_leases.items()
+            if float(at) < now - 7200.0
+        ]
+        for lease_id in stale_claims:
+            self._short_claim_leases.pop(lease_id, None)
             changed = True
         if changed:
             logger.debug(
@@ -2899,6 +2969,8 @@ class RotationController:
                     # 历史哨兵字段：只读回供审计；排空豁免只认 marker，plan 不据它启用。
                     sentinel=bool(rec.get("sentinel")),
                     skip_drain=bool(rec.get("skip_drain")),
+                    # bootstrap 失败分因的输入（LeaseManager 写 error 时已脱敏）。
+                    error=str(rec.get("error") or ""),
                 )
             )
         return views
@@ -2984,20 +3056,27 @@ class RotationController:
                     backoff_until=float(backoff.get("until") or 0.0),
                     backoff_failures=int(backoff.get("failures") or 0),
                     death_backoff_until=float(death_backoff.get("until") or 0.0),
+                    short_claim_backoff_until=float(
+                        (self._short_claim_backoff.get(slug) or {}).get("until") or 0.0
+                    ),
                     tier=self._tier_snapshot.tier_for(slug, mapping.backend),
                 )
             )
         return views, unmapped
 
     def _creates_last_hour(self, now: float, rows: list[dict[str, Any]]) -> int:
-        """近 1 小时实际创建（allocate/bootstrap）的租约条数（P0-1）。
+        """近 1 小时**成功认领**的租约条数（P0-1 / 12-10 creates 口径修正）。
 
-        口径是租约存储的 ``created``：进程重启后不需要内存计数器，也不依赖
-        事件文件；``created`` 在未来的少量时钟抖动（<=60s）照常计入。
+        口径仍是租约存储的 ``created``（重启后不依赖内存计数器），但被短命
+        准入当场拒绝、随即 stop/force_unassign 的租约不算“创建”——它们没有
+        占用过服务槽位，正是 12-10 风暴里 66/h 的虚高来源。
         """
         window = 3600.0
         count = 0
         for row in rows:
+            lease_id = str(row.get("id") or "")
+            if lease_id in self._short_claim_leases:
+                continue
             created = row.get("created")
             if isinstance(created, bool) or not isinstance(created, (int, float)):
                 continue
@@ -3005,6 +3084,15 @@ class RotationController:
             if -60.0 <= age <= window:
                 count += 1
         return count
+
+    def _rejected_claims_last_hour(self, now: float) -> int:
+        """近 1 小时被短命准入拒绝的认领数（与成功创建分开计数）。"""
+        window = 3600.0
+        return sum(
+            1
+            for at in self._short_claim_leases.values()
+            if -60.0 <= float(now) - float(at) <= window
+        )
 
     def _settle_ledgers(self, rows: list[dict[str, Any]]) -> None:
         """租约终态后按实际存活时长结算进用量账本（24h/7d 预算的输入）。"""
@@ -3962,8 +4050,10 @@ class RotationController:
             "starts_total_24h": (
                 self._budget_alloc.total_starts_24h if self._budget_alloc else 0
             ),
-            # P0-1：全局创建速率熔断的输入（近 1h 实际创建条数 / 上限）。
+            # P0-1：全局创建速率熔断的输入（近 1h **成功**创建条数 / 上限）。
             "creates_last_hour": creates_last_hour,
+            # 被短命准入拒绝的认领单独计数，不混进 creates。
+            "rejected_claims_last_hour": self._rejected_claims_last_hour(now),
             "max_creates_per_hour": int(self.config.max_creates_per_hour or 0),
             # 每账号有效上限（min(推导, 分档) 后的真实额度）。
             "per_account_limits": per_account_limits,
@@ -4232,6 +4322,14 @@ class RotationController:
         leases: list[rot.LeaseView] | None,
     ) -> tuple[str, str, float] | None:
         """按同一预算口径挑一个能拿到 >= 门槛 TTL 的账号；返回 (slug, backend, ttl)。"""
+        # 即使调用方传来的是本 tick 开始时生成的账号视图，也要按最新退避状态
+        # 过滤：刚被短命准入拒绝的账号不能被同 tick 的换号重试立刻选中。
+        excluded = set(excluded)
+        excluded.update(
+            slug
+            for slug, entry in self._short_claim_backoff.items()
+            if float(entry.get("until") or 0.0) > now
+        )
         rows: list[dict[str, Any]] = []
         if accounts is None:
             try:
@@ -4307,6 +4405,32 @@ class RotationController:
             if short is None:
                 return rec
             self._record_short_claim(short)
+            # 12-10 creates 风暴修复：拒绝的账号必须休息一个退避窗口，
+            # 不能被本 tick 的“换账号重试”或后续 tick 立刻再选。
+            rejected_account = short["account"] or account
+            backoff_s = float(getattr(self.config, "short_claim_backoff_s", 0.0) or 0.0)
+            if backoff_s > 0:
+                self._short_claim_backoff[rejected_account] = {
+                    "until": float(now) + backoff_s,
+                    "last_lease": short["lease_id"],
+                    "remaining_s": float(short["remaining_s"]),
+                }
+                self._record_alert(
+                    "short_claim_backoff",
+                    f"短命认领账号 {rejected_account} 退避 {int(backoff_s)}s"
+                    f"（remaining_s={short['remaining_s']:.0f}，lease={short['lease_id']}）",
+                    account=rejected_account,
+                    lease_id=short["lease_id"],
+                    backoff_s=backoff_s,
+                )
+            # 拒绝的认领单独记账：不算成功 creates，避免限速误伤正常补位。
+            self._short_claim_leases[short["lease_id"]] = float(now)
+            if len(self._short_claim_leases) > MAX_SHORT_CLAIM_RECORDS:
+                keep = sorted(
+                    self._short_claim_leases,
+                    key=lambda k: self._short_claim_leases[k],
+                )[-MAX_SHORT_CLAIM_RECORDS:]
+                self._short_claim_leases = {k: self._short_claim_leases[k] for k in keep}
             try:
                 # force_unassign：stop worker 必须把刚认领的 runtime 也释放掉，
                 # 不能让短命租约继续占着账号的 runtime 槽位。
@@ -4687,6 +4811,7 @@ class RotationController:
             "executed": executed,
             "rss_mb": _rss_mb(),
             "config": {
+                "short_claim_backoff_s": self.config.short_claim_backoff_s,
                 "lead_s": self.config.lead_s,
                 "window_s": self.config.window_s,
                 "drain_timeout_s": self.config.drain_timeout_s,
@@ -4736,6 +4861,12 @@ class RotationController:
             "short_lived_backoff": {
                 slug: dict(entry) for slug, entry in sorted(self._short_lived.items())
             },
+            "short_claim_backoff": {
+                slug: dict(entry)
+                for slug, entry in sorted(self._short_claim_backoff.items())
+            },
+            "short_claim_leases": dict(sorted(self._short_claim_leases.items())),
+            "bootstrap_failure_counts": dict(sorted(self._bootstrap_failure_counts.items())),
             "budget_alert_keys": sorted(k for k, on in self._budget_alert_keys.items() if on),
             "alert_repeat": {k: dict(v) for k, v in sorted(self._alert_repeat.items())},
             "alert_suppressed": {
@@ -4763,6 +4894,12 @@ class RotationController:
             "settled_leases": sorted(self._settled),
             "rescued_leases": sorted(self._rescued_leases),
             "rescue_outcomes": dict(self._rescue_outcomes),
+            "short_claim_backoff": {
+                slug: dict(entry)
+                for slug, entry in sorted(self._short_claim_backoff.items())
+            },
+            "short_claim_leases": dict(sorted(self._short_claim_leases.items())),
+            "bootstrap_failure_counts": dict(sorted(self._bootstrap_failure_counts.items())),
             "proxy_generation": self._proxy_generation,
             "pending_disk_writes": len(self._pending_disk_writes),
             # ENOSPC 降级状态与降级区间（磁盘满时内存态为准，恢复后自动补写）。
@@ -4801,6 +4938,7 @@ class RotationController:
             "executed": False,
             "rss_mb": _rss_mb(),
             "config": {
+                "short_claim_backoff_s": self.config.short_claim_backoff_s,
                 "lead_s": self.config.lead_s,
                 "window_s": self.config.window_s,
                 "drain_timeout_s": self.config.drain_timeout_s,
@@ -4842,6 +4980,12 @@ class RotationController:
             "settled_leases": sorted(self._settled),
             "rescued_leases": sorted(self._rescued_leases),
             "rescue_outcomes": dict(self._rescue_outcomes),
+            "short_claim_backoff": {
+                slug: dict(entry)
+                for slug, entry in sorted(self._short_claim_backoff.items())
+            },
+            "short_claim_leases": dict(sorted(self._short_claim_leases.items())),
+            "bootstrap_failure_counts": dict(sorted(self._bootstrap_failure_counts.items())),
             "proxy_generation": self._proxy_generation,
             "pending_disk_writes": len(self._pending_disk_writes),
         }
