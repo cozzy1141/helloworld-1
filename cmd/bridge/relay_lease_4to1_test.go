@@ -80,7 +80,7 @@ func write4to1Policy(t *testing.T, dir, tokenFile, name, kind, leaseFile string)
 func register4to1(t *testing.T, g *relayGroup, regURL, name, lease string) (error, string) {
 	t.Helper()
 	m, err := relay.DialWithLease(context.Background(), regURL, name, relay4to1Token, lease,
-		tunnel.Options{PingInterval: 50 * time.Millisecond})
+		fastPingOptions())
 	if err == nil {
 		m.Close()
 		return nil, ""
@@ -90,6 +90,11 @@ func register4to1(t *testing.T, g *relayGroup, regURL, name, lease string) (erro
 		reason = r.Reason
 	}
 	return err, reason
+}
+
+// fastPingOptions 缩短心跳让注册/断开测试跑得快；pong 超时放宽避免 CI 抖动误杀。
+func fastPingOptions() tunnel.Options {
+	return tunnel.Options{PingInterval: 50 * time.Millisecond, PongTimeout: 2 * time.Second}
 }
 
 // 4:1 前提 FAIL：生产形状下隧道名 kaggle-probe 与租约槽位名

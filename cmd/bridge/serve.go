@@ -66,8 +66,9 @@ func cmdServe(args []string) {
 	envPass := fs.String("env-passthrough", envOr("BRIDGE_ENV_PASSTHROUGH", ""), "逗号分隔：从 serve 环境透传给子进程的变量（如 Colab 的 LD_LIBRARY_PATH）")
 	connect := fs.String("connect", "", "必填：relay 注册端点，如 wss://relay:8780/v1/tunnel/register")
 	leaseID := fs.String("lease-id", envOr("BRIDGE_LEASE_ID", envOr("BRIDGE_RUNTIME_ID", "")), "租约标识：colab 执行端注册时带给 relay 校验（env BRIDGE_LEASE_ID，缺省回落到 BRIDGE_RUNTIME_ID——colab bootstrap 已把租约 ID 写进该变量）；常驻执行端留空")
-	reconnectDelay := fs.Duration("reconnect-delay", 1*time.Second, "断线重连基础间隔（指数退避，封顶 30s）")
+	reconnectDelay := fs.Duration("reconnect-delay", reconnectMinDelay, "断线重连基础间隔（指数退避，下限 1s，封顶 5m）")
 	watchdog := fs.Duration("watchdog-timeout", envDuration("BRIDGE_WATCHDOG_TIMEOUT", 3*time.Minute), "隧道连续失联超过此时长就退出（让 systemd 重启）；0 关闭（env BRIDGE_WATCHDOG_TIMEOUT）")
+	tunnelFlags := addTunnelTuningFlags(fs)
 	fs.Parse(normalizeBoolFlags(args))
 
 	// 环境变量优先于默认值、但不覆盖显式旗标：只想加回收时不用改 systemd unit。
@@ -218,7 +219,7 @@ func cmdServe(args []string) {
 	} else {
 		log.Printf("session capacity: fixed max_sessions=%d（设置 BRIDGE_SESSION_MEM_MB 可改为动态）", cfg.MaxSessions)
 	}
-	code := runReverse(registerURL, *name, token, strings.TrimSpace(*leaseID), handler, *reconnectDelay, *watchdog, sig, srv.LiveSessions)
+	code := runReverse(registerURL, *name, token, strings.TrimSpace(*leaseID), handler, *reconnectDelay, *watchdog, sig, srv.LiveSessions, tunnelFlags.options())
 	if code != 0 {
 		// watchdog 主动退出：先把会话进程组收掉，再让 systemd 重启我们。
 		srv.Close()
@@ -275,8 +276,12 @@ func envDuration(k string, def time.Duration) time.Duration {
 	return d
 }
 
-// reconnectMaxDelay 是重连退避的封顶值；基础间隔由 -reconnect-delay 指定。
-const reconnectMaxDelay = 30 * time.Second
+// 重连退避边界：下限 1s 避免 -reconnect-delay=0 变成紧循环，
+// 上限 5m 避免 relay 长时间不可用时执行端疯狂重注册。
+const (
+	reconnectMinDelay = 1 * time.Second
+	reconnectMaxDelay = 5 * time.Minute
+)
 
 // stableAfter：隧道存活超过这个时长才算"连稳了"，退避清零。
 // 注册成功就清零的话，"接上即断"（例如代理每次都在握手后掐线）会变成 1s 一次的紧循环。
@@ -296,9 +301,13 @@ const stableAfter = 30 * time.Second
 //
 // 从未连上过（relay 还没发布、DNS 没起来）只告警不退出：重启既解决不了
 // 配置错，还会把 systemd 打进 start-limit 失败态，反而更难自愈。
-func runReverse(registerURL, name, token, lease string, handler http.Handler, baseDelay, watchdog time.Duration, sig <-chan os.Signal, liveSessions func() int) int {
-	if baseDelay <= 0 {
-		baseDelay = time.Second
+func runReverse(registerURL, name, token, lease string, handler http.Handler, baseDelay, watchdog time.Duration, sig <-chan os.Signal, liveSessions func() int, tunnelOpt ...tunnel.Options) int {
+	if baseDelay < reconnectMinDelay {
+		baseDelay = reconnectMinDelay
+	}
+	var topt tunnel.Options
+	if len(tunnelOpt) > 0 {
+		topt = tunnelOpt[0]
 	}
 	delay := baseDelay
 	consecFail := 0
@@ -357,7 +366,7 @@ func runReverse(registerURL, name, token, lease string, handler http.Handler, ba
 		}
 
 		dctx, dcancel := context.WithTimeout(context.Background(), 30*time.Second)
-		tm, err := relay.DialWithLease(dctx, registerURL, name, token, lease, tunnel.Options{})
+		tm, err := relay.DialWithLease(dctx, registerURL, name, token, lease, topt)
 		dcancel()
 		if err != nil {
 			log.Printf("reverse: register failed: %v", err)

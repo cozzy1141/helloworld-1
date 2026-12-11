@@ -73,6 +73,7 @@ func cmdRelay(args []string) {
 	policyRelayPort := fs.Int("policy-relay-port", 0, "只加载 listen.relay 等于该端口的策略：一条隧道一个 relay 进程")
 	policyRefresh := fs.Duration("policy-refresh", 2*time.Second, "策略目录重扫间隔；0 只在启动与注册时扫")
 	registerPaths := fs.String("register-paths", "", "额外注册路径（逗号分隔，如 /v1/tunnel/register-prized；默认路径始终注册）")
+	tunnelFlags := addTunnelTuningFlags(fs)
 	var specs backendList
 	fs.Var(&specs, "backend", "后端 name=:port，可重复；shim 把对应 url 指向该端口")
 	fs.Parse(normalizeBoolFlags(args))
@@ -116,6 +117,7 @@ func cmdRelay(args []string) {
 	rs := relay.New(relay.Config{
 		Token: token, TokenSource: src, Backends: names, MaxConns: *maxConns,
 		BackendsSource: policySource, RegisterPaths: splitComma(*registerPaths),
+		Tunnel: tunnelFlags.options(),
 		// 单 relay 生产接线同样走纯 JSON 生命周期通道（flags=0，无时间戳
 		// 前缀）：与多 group 接线一致保证行首即 {。Provider 此路径无策略组
 		// 语义、留空（dash 侧按 backend 已知映射补齐），不冒充组厂商。

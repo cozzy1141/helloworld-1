@@ -27,6 +27,7 @@ import (
 	"github.com/stickland1101/bridge/internal/executor"
 	"github.com/stickland1101/bridge/internal/relay"
 	"github.com/stickland1101/bridge/internal/relayctl"
+	"github.com/stickland1101/bridge/internal/tunnel"
 )
 
 // pureJSONLifecycleLogf 返回生命周期行的纯 JSON 写出通道：flags=0 的
@@ -62,7 +63,14 @@ type relayGroup struct {
 // 老调用方（单 group / 测试）走这里，拿到私有端口表，行为不变。
 func newRelayGroup(pols []executor.Policy, dir string, maxConns int,
 	refresh time.Duration, control *relayctl.ControlFile, sinks ...relay.DeathSink) (*relayGroup, error) {
-	return newRelayGroupWithLocks(pols, dir, maxConns, refresh, control, relay.NewAddrLocks(), sinks...)
+	return newRelayGroupTuned(pols, dir, maxConns, refresh, control, tunnel.Options{}, sinks...)
+}
+
+// newRelayGroupTuned 与原入口相同，但把隧道调参写进 relay.Config.Tunnel。
+// 零值 tunnel.Options 走 tunnel 自己的默认值，行为与改前一致。
+func newRelayGroupTuned(pols []executor.Policy, dir string, maxConns int,
+	refresh time.Duration, control *relayctl.ControlFile, topt tunnel.Options, sinks ...relay.DeathSink) (*relayGroup, error) {
+	return newRelayGroupWithLocksTuned(pols, dir, maxConns, refresh, control, topt, relay.NewAddrLocks(), sinks...)
 }
 
 // newRelayGroupWithLocks 与 newRelayGroup 相同，但多个 group 共享一份端口表。
@@ -70,6 +78,13 @@ func newRelayGroup(pols []executor.Policy, dir string, maxConns int,
 // listen.backend 时只绑一次，后声明的 group 跳过而不是二次 bind。
 func newRelayGroupWithLocks(pols []executor.Policy, dir string, maxConns int,
 	refresh time.Duration, control *relayctl.ControlFile, locks *relay.AddrLocks, sinks ...relay.DeathSink) (*relayGroup, error) {
+	return newRelayGroupWithLocksTuned(pols, dir, maxConns, refresh, control, tunnel.Options{}, locks, sinks...)
+}
+
+// newRelayGroupWithLocksTuned 是带隧道调参的共享端口表版本。
+func newRelayGroupWithLocksTuned(pols []executor.Policy, dir string, maxConns int,
+	refresh time.Duration, control *relayctl.ControlFile, topt tunnel.Options,
+	locks *relay.AddrLocks, sinks ...relay.DeathSink) (*relayGroup, error) {
 	if len(pols) == 0 {
 		return nil, fmt.Errorf("空 relay group")
 	}
@@ -131,6 +146,7 @@ func newRelayGroupWithLocks(pols []executor.Policy, dir string, maxConns int,
 			return policyBackendsFor(dir, port, tokenFile)
 		},
 		MaxConns:         maxConns,
+		Tunnel:           topt,
 		GroupKind:        groupKind,
 		LeaseFile:        pols[0].LeaseFile,
 		LeaseFiles:       leaseFiles,
@@ -319,6 +335,8 @@ type relayGroupOptions struct {
 	DeadPath   string
 	// AddrLocks 让本次启动的全部 group 共享进程级端口占用表；空则新建。
 	AddrLocks *relay.AddrLocks
+	// Tunnel 是 relay 侧隧道调参（窗口/心跳/早期授信/pong 超时）。
+	Tunnel tunnel.Options
 }
 
 // deathReporter 构造全进程共享的死亡信号写入端（多个 group 共用一个，
@@ -359,8 +377,8 @@ func runRelayGroups(pols []executor.Policy, opt relayGroupOptions) {
 	}
 	groups := make([]*relayGroup, 0, len(ports))
 	for _, port := range ports {
-		g, err := newRelayGroupWithLocks(executor.RelayGroup(pols, port), opt.PolicyDir,
-			opt.MaxConns, opt.PolicyRefresh, control, locks, sink)
+		g, err := newRelayGroupWithLocksTuned(executor.RelayGroup(pols, port), opt.PolicyDir,
+			opt.MaxConns, opt.PolicyRefresh, control, opt.Tunnel, locks, sink)
 		if err != nil {
 			// 注册端口起不来就整体失败：半套 relay 比没有更难查。
 			for _, started := range groups {

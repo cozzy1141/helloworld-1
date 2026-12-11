@@ -8,8 +8,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/stickland1101/bridge/internal/tunnel"
 )
 
 // writeLeaseDoc 把一段 colab-lease.json 写进临时文件，返回路径。
@@ -35,6 +33,9 @@ func leaseFixture(t *testing.T, cfg Config, backend string) (*Server, string, *l
 	if cfg.Tunnel.PingInterval == 0 {
 		cfg.Tunnel.PingInterval = 50 * time.Millisecond
 	}
+	if cfg.Tunnel.PongTimeout == 0 {
+		cfg.Tunnel.PongTimeout = 2 * time.Second
+	}
 	rs := New(cfg)
 	reg := httptest.NewServer(rs.Handler())
 	t.Cleanup(func() { rs.Close(); reg.Close() })
@@ -44,7 +45,7 @@ func leaseFixture(t *testing.T, cfg Config, backend string) (*Server, string, *l
 func dialLease(t *testing.T, regURL, lease string) error {
 	t.Helper()
 	m, err := DialWithLease(context.Background(), regURL, "colab-a", testToken, lease,
-		tunnel.Options{PingInterval: 50 * time.Millisecond})
+		fastPingOptions())
 	if err == nil {
 		m.Close()
 	}
@@ -185,7 +186,7 @@ func TestRegisterLeaseAcceptsAcrossMultipleFiles(t *testing.T) {
 		{"modelscope-a", "M1"},
 	} {
 		m, err := DialWithLease(context.Background(), regURL, tc.name, testToken, tc.lease,
-			tunnel.Options{PingInterval: 50 * time.Millisecond})
+			fastPingOptions())
 		if err != nil {
 			t.Fatalf("%s 的租约应在其所属文件里匹配通过：%v", tc.name, err)
 		}
@@ -197,7 +198,7 @@ func TestRegisterLeaseAcceptsAcrossMultipleFiles(t *testing.T) {
 func TestRegisterAgentGroupWarns(t *testing.T) {
 	_, regURL, lb := leaseFixture(t, Config{GroupKind: "agent"}, "agent")
 	m, err := DialWithLease(context.Background(), regURL, "agent", testToken, "",
-		tunnel.Options{PingInterval: 50 * time.Millisecond})
+		fastPingOptions())
 	if err != nil {
 		t.Fatalf("agent 组只验 token，应注册通过：%v", err)
 	}

@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"testing"
 	"time"
-
-	"github.com/stickland1101/bridge/internal/tunnel"
 )
 
 // perLeaseDoc 两槽位 Kaggle 租约文件：槽位名即注册名，ID 各绑其槽。
@@ -30,7 +28,7 @@ func perLeaseFixture(t *testing.T, backends []string, byName map[string][]string
 func dialPerLease(t *testing.T, regURL, name, lease string) error {
 	t.Helper()
 	m, err := DialWithLease(context.Background(), regURL, name, testToken, lease,
-		tunnel.Options{PingInterval: 50 * time.Millisecond})
+		fastPingOptions())
 	if err == nil {
 		m.Close()
 	}
@@ -69,13 +67,13 @@ func TestPerLeaseSlotNamesCoexistNoReplace(t *testing.T) {
 		}, leasePath)
 
 	m1, err := DialWithLease(context.Background(), regURL, "kaggle-balsercamps", testToken, "K1",
-		tunnel.Options{PingInterval: 50 * time.Millisecond})
+		fastPingOptions())
 	if err != nil {
 		t.Fatalf("槽位 1 注册应通过: %v", err)
 	}
 	defer m1.Close()
 	m2, err := DialWithLease(context.Background(), regURL, "kaggle-balsercamps-2", testToken, "K2",
-		tunnel.Options{PingInterval: 50 * time.Millisecond})
+		fastPingOptions())
 	if err != nil {
 		t.Fatalf("槽位 2 注册应通过: %v", err)
 	}
@@ -88,7 +86,7 @@ func TestPerLeaseSlotNamesCoexistNoReplace(t *testing.T) {
 
 	// 对照：同名同租约重注册仍是合法顶替（重启同名路径），行为不被误伤。
 	m1b, err := DialWithLease(context.Background(), regURL, "kaggle-balsercamps", testToken, "K1",
-		tunnel.Options{PingInterval: 50 * time.Millisecond})
+		fastPingOptions())
 	if err != nil {
 		t.Fatalf("同名重注册应通过: %v", err)
 	}

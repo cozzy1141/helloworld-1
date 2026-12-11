@@ -30,7 +30,8 @@
 // 稳定性约束（这一层没有就没有上层的稳定）：
 //
 //   - 读有 deadline：ReadTimeout 内收不到任何帧就判定对端失联并关闭整条隧道，
-//     半开连接不会永远挂着。
+//     半开连接不会永远挂着；v2 另有 PONG 超时（默认等于心跳间隔），
+//     盯住"还在读、但不再应答"的假活连接。
 //   - 写有 deadline：WriteTimeout 内写不出去同样关闭隧道，一条卡死的 TCP
 //     不会把所有流一起憋住。
 //   - 流有生命周期：Close/RST 之后立刻从表里移除，长连接不会越跑越胖。
@@ -43,6 +44,7 @@ package tunnel
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -73,7 +75,8 @@ const (
 	maxMessage = 16 << 20
 )
 
-// 默认参数。心跳 15s 远低于 nginx/LB 常见的 60s 空闲切断。
+// 默认参数。心跳 15s 远低于 nginx/LB 常见的 60s 空闲切断；
+// v2 的 pong 超时默认等于心跳间隔（Chisel 模式），不会另设一个更短的阈值。
 const (
 	DefaultWindow        = 256 << 10
 	DefaultPingInterval  = 15 * time.Second
@@ -87,6 +90,9 @@ var (
 	ErrClosed = errors.New("tunnel: closed")
 	// ErrStreamClosed 表示这条流已被本端关闭或被对端复位。
 	ErrStreamClosed = errors.New("tunnel: stream closed")
+	// ErrPongTimeout 表示 v2 隧道在 PongTimeout 内没有收到任何 PONG，
+	// 按半开连接处理并关闭整条隧道。v1 不期待 PONG，不会触发。
+	ErrPongTimeout = errors.New("tunnel: pong timeout")
 )
 
 // Options 调整 Mux 行为；零值字段取默认。
@@ -94,10 +100,20 @@ type Options struct {
 	// V2 表示握手时双方都声明支持 v2（PONG + 流控）。只有一端支持时必须为 false。
 	V2 bool
 	// Window 是每条流的接收窗口（字节），仅 v2 生效。
-	Window        int
-	PingInterval  time.Duration
-	ReadTimeout   time.Duration
-	WriteTimeout  time.Duration
+	Window int
+	// PingInterval 是心跳间隔；零值取 DefaultPingInterval。
+	PingInterval time.Duration
+	// PongTimeout 是 v2 等待 PONG 的最长时间；零值取 PingInterval。
+	// 只在 v2 生效，v1 不期待 PONG。
+	PongTimeout time.Duration
+	// DisableEarlyWindowUpdate 关闭"读到半窗就回 WINDOW 授信"的优化，
+	// 改为消费完当前缓冲才授信。零值 false 保持现有早期授信行为。仅 v2 生效。
+	DisableEarlyWindowUpdate bool
+	// ReadTimeout 是底层连接读超时。
+	ReadTimeout time.Duration
+	// WriteTimeout 是底层连接写超时。
+	WriteTimeout time.Duration
+	// AcceptBacklog 是待 Accept 的流队列长度。
 	AcceptBacklog int
 }
 
@@ -107,6 +123,9 @@ func (o Options) withDefaults() Options {
 	}
 	if o.PingInterval <= 0 {
 		o.PingInterval = DefaultPingInterval
+	}
+	if o.PongTimeout <= 0 {
+		o.PongTimeout = o.PingInterval
 	}
 	if o.ReadTimeout <= 0 {
 		o.ReadTimeout = DefaultReadTimeout
@@ -162,6 +181,10 @@ type Mux struct {
 	// 不快照的话事后永远只能看到 0，relay 的 DISCONNECT 日志也就数不出
 	// “这次断开同时杀了几个会话”。
 	closedStreams atomic.Int64
+	// pong 超时：以"第一次发出 PING"为基线，收到 PONG 就推进。
+	// pingStarted 避免 watchLoop 在首个 PING 还没发出前误判。
+	lastPongNanos atomic.Int64
+	pingStarted   atomic.Bool
 }
 
 // New 以 v1 兼容模式包装一条已建立的 WS 连接。
@@ -185,6 +208,9 @@ func NewWithOptions(conn *websocket.Conn, isServer bool, opt Options) *Mux {
 	conn.SetReadLimit(maxMessage)
 	go m.readLoop()
 	go m.pingLoop()
+	if opt.V2 {
+		go m.pongWatchLoop()
+	}
 	return m
 }
 
@@ -276,6 +302,7 @@ func (m *Mux) readLoop() {
 				_ = m.send(framePong, 0, payload)
 			}
 		case framePong:
+			m.lastPongNanos.Store(time.Now().UnixNano())
 			if len(payload) >= 8 {
 				sent := int64(binary.BigEndian.Uint64(payload[:8]))
 				if d := time.Now().UnixNano() - sent; d > 0 {
@@ -293,11 +320,45 @@ func (m *Mux) pingLoop() {
 	for {
 		select {
 		case <-t.C:
+			if m.opt.V2 && !m.pingStarted.Swap(true) {
+				// 首个 PING 的发出时刻就是 pong 超时的起算点。
+				m.lastPongNanos.Store(time.Now().UnixNano())
+			}
 			if m.opt.V2 {
 				binary.BigEndian.PutUint64(ts[:], uint64(time.Now().UnixNano()))
 				_ = m.send(framePing, 0, ts[:])
 			} else {
 				_ = m.send(framePing, 0, nil)
+			}
+		case <-m.done:
+			return
+		}
+	}
+}
+
+// pongWatchLoop 在 v2 下盯住 PONG：连续 PongTimeout 没有应答就关隧道。
+// 读超时负责收不到"任何帧"的半开连接；这条负责"对面还在读、但不再回 PONG"
+// 的假活连接（读 deadline 会被对端的业务帧续命，单靠它发现不了）。
+func (m *Mux) pongWatchLoop() {
+	every := m.opt.PongTimeout / 2
+	if every <= 0 {
+		every = time.Millisecond
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-t.C:
+			if !m.pingStarted.Load() {
+				continue
+			}
+			last := m.lastPongNanos.Load()
+			if last == 0 {
+				continue
+			}
+			if d := time.Since(time.Unix(0, last)); d > m.opt.PongTimeout {
+				m.closeWith(fmt.Errorf("%w: no pong for %s (ping every %s)", ErrPongTimeout, d.Round(time.Millisecond), m.opt.PingInterval))
+				return
 			}
 		case <-m.done:
 			return
@@ -560,10 +621,17 @@ func (s *Stream) Read(p []byte) (int, error) {
 				}
 				s.off = 0
 			}
+			drained := s.off == len(s.buf)
 			var ack int
 			if s.mux.opt.V2 && !s.closed {
 				s.unacked += n
-				if s.unacked >= s.mux.opt.Window/2 {
+				if s.mux.opt.DisableEarlyWindowUpdate {
+					// 关闭早期授信：只在读空缓冲时归还全部信用。
+					if drained {
+						ack, s.unacked = s.unacked, 0
+					}
+				} else if s.unacked >= s.mux.opt.Window/2 {
+					// 默认行为：读到半窗就先还信用，别等应用把整窗读完。
 					ack, s.unacked = s.unacked, 0
 				}
 			}
