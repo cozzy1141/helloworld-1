@@ -76,14 +76,14 @@ RUN apk add --no-cache ca-certificates tzdata bash git openssh-client curl procp
 # rclone：Drive 等远端同步的外部二进制依赖，只装二进制，不烘 rclone.conf/token
 # （配置仍在执行时递送）。用官方发行 zip 固定版本 + sha256，避免 current 漂移；
 # unzip/sha256sum 由 alpine 基础镜像的 busybox 提供，curl 在上面的工具集里。
-ARG RCLONE_VERSION=1.76.0
+ARG RCLONE_VER=1.76.0
 ARG RCLONE_SHA256=b00f00b3266c3764413afe599d3ec316f6f43b3e0ea8a0bc1d186d2133e46df7
 RUN cd /tmp \
-    && curl -fsSL -o rclone.zip "https://downloads.rclone.org/v${RCLONE_VERSION}/rclone-v${RCLONE_VERSION}-linux-amd64.zip" \
+    && curl -fsSL -o rclone.zip "https://downloads.rclone.org/v${RCLONE_VER}/rclone-v${RCLONE_VER}-linux-amd64.zip" \
     && echo "${RCLONE_SHA256}  rclone.zip" | sha256sum -c - \
     && unzip -q -o rclone.zip \
-    && install -m 0755 "rclone-v${RCLONE_VERSION}-linux-amd64/rclone" /usr/local/bin/rclone \
-    && rm -rf rclone.zip "rclone-v${RCLONE_VERSION}-linux-amd64" \
+    && install -m 0755 "rclone-v${RCLONE_VER}-linux-amd64/rclone" /usr/local/bin/rclone \
+    && rm -rf rclone.zip "rclone-v${RCLONE_VER}-linux-amd64" \
     && rclone --version
 
 COPY --from=build /out/bridge /usr/local/bin/bridge
