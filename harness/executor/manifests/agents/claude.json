@@ -4,17 +4,35 @@
   "version": "0.109.1",
   "source": {
     "type": "binary",
-    "artifact": "claude-agent-acp"
+    "artifact": "claude-agent-acp",
+    "url": "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.109.1/claude-agent-acp-linux-x64.tar.gz",
+    "sha256": "e6928844daee05acadb941e2601fe6dcef11b63e0b2db6a4a60268b176b6ac70"
   },
-  "installer": "unavailable",
+  "installer": "artifact",
   "dependencies": {
+    "node_min": "22.19",
     "units": []
   },
   "enabled": false,
   "enabled_when": "explicit",
   "health_check": {
-    "command": "claude --version"
+    "command": "/work/acp-bun/claude-agent-acp --version",
+    "expected": "0.109.1"
   },
   "bootstrap_fatal": false,
-  "note": "Phase 1 仅保留 manifest 位置；显式 profile 选中时降级，不实现 installer。"
+  "marker": "__BRIDGE_CLAUDE__",
+  "artifact": {
+    "name": "claude-agent-acp",
+    "class": "adapter",
+    "kind": "tar",
+    "url": "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.109.1/claude-agent-acp-linux-x64.tar.gz",
+    "sha256": "e6928844daee05acadb941e2601fe6dcef11b63e0b2db6a4a60268b176b6ac70",
+    "dest_dir": "/work/acp-bun",
+    "members": [
+      "claude-agent-acp",
+      "claude"
+    ],
+    "required": false
+  },
+  "note": "Phase 5：可选单元，只有 profile 显式 enabled 才装；走既有 artifacts 内容寻址缓存（sha256 复用），失败只降级本单元。"
 }

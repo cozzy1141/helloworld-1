@@ -2991,7 +2991,8 @@ class ProbePiTemplateTest(unittest.TestCase):
     def test_probe_reuses_bootstrap_install_pi(self):
         code = el.build_probe_script(self.cfg, repair_pi=True)
         self.assertIn("def install_pi(node_version):", code)
-        self.assertIn("def npm_installer(unit, node_version):", code)
+        self.assertIn("def npm_installer(unit, facts):", code)
+        self.assertIn("def _node_version_of(facts):", code)
         self.assertIn("i -g --prefix %s", code)
         self.assertIn("REPAIR_PI = True", code)
 

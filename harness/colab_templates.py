@@ -119,7 +119,7 @@ def ensure_git_credentials(stage_roots=None, remote=None, home=None):
 '''
 
 _BOOTSTRAP_TEMPLATE = r'''
-import hashlib, io, json, os, shutil, signal, subprocess, sys, tarfile, time, urllib.request
+import hashlib, io, json, os, re, shutil, signal, subprocess, sys, tarfile, time, urllib.request
 
 BRIDGE_URL = @@BRIDGE_URL@@
 BRIDGE_SHA = @@BRIDGE_SHA@@
@@ -749,21 +749,8 @@ def ensure_links():
     return made
 
 
-def npm_installer(unit, node_version):
-    """通用 npm 全局安装器：包名/版本/落点/健康检查全部来自 manifest。
-
-    原 install_pi 在这里降格：它只剩一个兼容 wrapper（探活自愈复用），
-    真正的幂等和命令都由这份通用实现承担；本函数不认识 pi/codex 等名字。
-    """
-    source = unit.get("source") or {}
-    package = str(source.get("package") or "")
-    prefix = str(source.get("prefix") or "/usr/local")
-    dest = str(unit.get("dest") or "")
-    version = str(unit.get("version") or "")
-    deps = unit.get("dependencies") or {}
-    min_node = str(deps.get("node_min") or "")
-    if unit.get("enabled") is False:
-        return "disabled"
+def _node_ok(node_version, min_node):
+    """installer 共用的 node 前置判定；返回 None 表示通过，否则返回状态字符串。"""
     if not node_version:
         return "no-node"
     try:
@@ -777,6 +764,110 @@ def npm_installer(unit, node_version):
             return "bad-node-version"
         if (major, minor) < want:
             return "node-too-old:%s" % node_version
+    return None
+
+
+def _node_version_of(facts):
+    """从 facts 里取 node 版本。
+
+    loader 把整个 ``facts`` 映射传给 installer（携带 env/cache_key 等上下文），
+    而探活/自愈路径直接传版本字符串；这里两种都接，避免再出现
+    “installer 把 dict 当字符串 split” 的隐性降级。
+    """
+    if isinstance(facts, dict):
+        return str(facts.get("node_version") or facts.get("node") or "")
+    return str(facts or "")
+
+
+def npm_cache_dir():
+    """npm 分层缓存落点：`<state>/cache/npm`，可被 EXECUTOR_NPM_CACHE 覆盖。
+
+    跨租约持久化留点由租约决定（现在只有本地盘）；配置哈希靠 state.json 里的
+    cache.key 体现，store 本身跨键共享，换键仍可能命中旧包。
+    """
+    explicit = os.environ.get("EXECUTOR_NPM_CACHE") or ""
+    if explicit:
+        return explicit
+    return os.path.join(EXECUTOR_STATE_DIR, CACHE_DIR_NAME, NPM_CACHE_DIR_NAME)
+
+
+def npm_env(cache_dir=""):
+    """npm 调用统一环境：env -i 收敛 PATH/HOME，并指定共享 cache 目录。
+
+    只含路径和 npm 自己的开关；不继承任何可能带凭据的环境变量。
+    """
+    cache = cache_dir or npm_cache_dir()
+    return (
+        "env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp "
+        "npm_config_cache=%s npm_config_prefer_offline=true "
+        "npm_config_audit=false npm_config_fund=false npm_config_update_notifier=false"
+        % cache
+    )
+
+
+def _split_npm_spec(spec):
+    """把 `@scope/name@1.2.3` / `name@1.2.3` 拆成 (名字, 版本)。"""
+    spec = str(spec or "").strip()
+    at = spec.find("@", 1) if spec.startswith("@") else spec.find("@")
+    if at <= 0:
+        return spec, ""
+    return spec[:at], spec[at + 1:]
+
+
+def npm_store_has(package, cache_dir=""):
+    """离线粗查 npm 内容寻址缓存里是否已有这个包（用于命中统计）。
+
+    只看 `<cache>/_cacache/index-v5` 的 key：命中不保证 100% 免网（依赖树可能
+    还缺别的包），所以它只标“命中预测”，真实速度仍由 npm 自己决定。
+    """
+    name, version = _split_npm_spec(package)
+    if not name:
+        return False
+    base = name.split("/")[-1]
+    index_root = os.path.join(cache_dir or npm_cache_dir(), "_cacache", "index-v5")
+    if not os.path.isdir(index_root):
+        return False
+    needles = []
+    if version:
+        needles.append("- %s-%s.tgz" % (base, version))
+        needles.append("/%s-%s.tgz" % (base, version))
+    else:
+        needles.append("/%s/-/" % base)
+    for root, _dirs, files in os.walk(index_root):
+        for fn in files:
+            path = os.path.join(root, fn)
+            try:
+                blob = open(path, "rb").read()
+            except OSError:
+                continue
+            text = blob.decode("utf-8", "replace")
+            for needle in needles:
+                if needle in text:
+                    return True
+    return False
+
+
+def npm_installer(unit, facts):
+    """通用 npm 全局安装器：包名/版本/落点/健康检查全部来自 manifest。
+
+    原 install_pi 在这里降格：它只剩一个兼容 wrapper（探活自愈复用），
+    真正的幂等和命令都由这份通用实现承担；本函数不认识 pi/codex 等名字。
+    Phase 5 起 npm 走分层缓存（`npm_cache_dir()`），并区分 `cache-hit:`
+    （复用共享缓存）/ `installed:`（真的从网络装），供 loader 算命中率。
+    """
+    source = unit.get("source") or {}
+    package = str(source.get("package") or "")
+    prefix = str(source.get("prefix") or "/usr/local")
+    dest = str(unit.get("dest") or "")
+    version = str(unit.get("version") or "")
+    deps = unit.get("dependencies") or {}
+    min_node = str(deps.get("node_min") or "")
+    node_version = _node_version_of(facts)
+    if unit.get("enabled") is False:
+        return "disabled"
+    bad_node = _node_ok(node_version, min_node)
+    if bad_node:
+        return bad_node
     npm = "/usr/local/bin/npm"
     if not os.path.exists(npm):
         return "no-npm"
@@ -785,12 +876,12 @@ def npm_installer(unit, node_version):
     health = unit.get("health_check") or {}
     check = str(health.get("command") or ((dest + " --version") if dest else ""))
     if version and dest and os.path.exists(dest) and check:
-        r = sh("env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp %s" % check,
-               timeout=60)
+        r = sh("%s %s" % (npm_env(), check), timeout=60)
         have = (r.stdout or r.stderr or "").strip()
         if r.returncode == 0 and have == version:
             return "cached:" + have
-    r = sh("%s i -g --prefix %s %s" % (npm, prefix, package), timeout=600)
+    hit = npm_store_has(package) if package else False
+    r = sh("%s %s i -g --prefix %s %s" % (npm_env(), npm, prefix, package), timeout=600)
     if r.returncode != 0:
         return "npm-failed"
     agent_dir = str(unit.get("agent_dir") or "")
@@ -800,8 +891,47 @@ def npm_installer(unit, node_version):
     if not dest or not os.path.exists(dest):
         return "install-missing"
     # 用 bridge 执行端真正会用到的 PATH 验证，避免“交互式能跑、执行端找不到”。
-    r = sh("env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp %s" % check, timeout=60)
-    return (r.stdout or r.stderr or "").strip()[:80] if r.returncode == 0 else "exec-failed"
+    r = sh("%s %s" % (npm_env(), check), timeout=60)
+    have = (r.stdout or r.stderr or "").strip()[:80]
+    if r.returncode != 0:
+        return "exec-failed"
+    return ("cache-hit:" if hit else "installed:") + have
+
+
+def npm_prefix_installer(unit, facts):
+    """非全局 npm 安装（`npm install --prefix <dir>`）：codex-acp 这类包。
+
+    和 npm_installer 的区别只在 npm 参数与幂等判据（看 dist 文件），缓存语义
+    完全一致：同一个 cache 目录、同一套 `cache-hit:` / `installed:` 前缀。
+    """
+    source = unit.get("source") or {}
+    package = str(source.get("package") or "")
+    prefix = str(source.get("prefix") or "")
+    dest = str(unit.get("dest") or "")
+    version = str(unit.get("version") or "")
+    deps = unit.get("dependencies") or {}
+    if unit.get("enabled") is False:
+        return "disabled"
+    if not package or not prefix:
+        return "bad-manifest"
+    bad_node = _node_ok(
+        _node_version_of(facts), str(deps.get("node_min") or "")
+    )
+    if bad_node:
+        return bad_node
+    npm = "/usr/local/bin/npm"
+    if not os.path.exists(npm):
+        return "no-npm"
+    if dest and os.path.exists(dest):
+        return "cached:" + (version or "1")
+    hit = npm_store_has(package)
+    r = sh("%s %s install --prefix %s --no-audit --no-fund %s"
+           % (npm_env(), npm, prefix, package), timeout=900)
+    if r.returncode != 0:
+        return "npm-failed"
+    if dest and not os.path.exists(dest):
+        return "install-missing"
+    return ("cache-hit:" if hit else "installed:") + (version or "1")
 
 
 def install_pi(node_version):
@@ -819,34 +949,177 @@ def install_pi(node_version):
 
 
 def install_artifact_unit(unit, _facts):
-    """通用 artifact 安装器：复用已验证的 sha256 内容寻址安装。"""
+    """通用 artifact 安装器：复用已验证的 sha256 内容寻址安装。
+
+    artifact 缓存关掉时直接使用 `skipped`，不去碰内容寻址目录（也不发 sha）。
+    """
+    if not EXECUTOR_ARTIFACTS_ENABLED:
+        return "skipped"
     artifact = dict(unit.get("artifact") or unit)
     if not artifact.get("name"):
         artifact["name"] = unit.get("name")
     return ensure_artifact(artifact)
 
 
-def run_executor_units(node_version):
-    """框架层入口：装载器自己读清单、跑 installer、记结果。"""
+def install_mcp_unit(unit, _facts):
+    """MCP 单元：按 Registry server.json 装包，并写一份**无凭据**注册文件。
+
+    注册文件只记名字/版本/启动命令/环境变量**名**与 remotes URL；取值一律不写，
+    运行时凭据仍走 staged 凭据 + piauth 同步。remotes-only 的 server 不装包，
+    只写注册（状态 `configured`）。
+    """
+    name = str(unit.get("name") or "")
+    version = str(unit.get("version") or "")
+    packages = unit.get("packages") or []
+    remotes = unit.get("remotes") or []
+    slug = re.sub(r"[^A-Za-z0-9_.-]", "_", name)[:80] or "mcp"
+    root = os.path.join(EXECUTOR_STATE_DIR, MCP_DIR_NAME)
+    reg_path = os.path.join(root, slug + ".json")
+    pkg = None
+    for entry in packages:
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("registryType") or entry.get("registry_type") or "") == "npm":
+            pkg = entry
+            break
+    if pkg is None:
+        if not remotes:
+            return "bad-manifest"
+        registration = {
+            "name": name, "version": version, "transport": "remote",
+            "command": [], "remotes": [
+                {"type": str(r.get("type") or "streamable-http"), "url": str(r.get("url") or "")}
+                for r in remotes if isinstance(r, dict)
+            ],
+            "env_names": [], "credentials": "staged+piauth",
+        }
+        os.makedirs(root, mode=0o700, exist_ok=True)
+        tmp = reg_path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(registration, f, indent=2, sort_keys=True)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, reg_path)
+        return "configured:" + (version or "1")
+    identifier = str(pkg.get("identifier") or "")
+    ver = str(pkg.get("version") or version or "")
+    package = identifier + (("@" + ver) if ver else "")
+    prefix = os.path.join(root, slug)
+    npm = "/usr/local/bin/npm"
+    if not os.path.exists(npm):
+        return "no-npm"
+    bin_rel = str(pkg.get("bin") or "")
+    dist = os.path.join(prefix, "node_modules", identifier, bin_rel) if bin_rel else ""
+    env_names = [
+        str(e.get("name")) for e in (pkg.get("environmentVariables") or [])
+        if isinstance(e, dict) and e.get("name")
+    ]
+    if os.path.exists(reg_path) and (not dist or os.path.exists(dist)):
+        return "cached:" + (ver or "1")
+    hit = npm_store_has(package)
+    r = sh("%s %s install --prefix %s --no-audit --no-fund %s"
+           % (npm_env(), npm, prefix, package), timeout=900)
+    if r.returncode != 0:
+        return "npm-failed"
+    if dist and not os.path.exists(dist):
+        return "install-missing"
+    registration = {
+        "name": name, "version": ver, "transport": "stdio",
+        "command": ["node", dist] if dist else ["npx", "-y", package],
+        "args": [str(a) for a in (pkg.get("packageArguments") or []) if isinstance(a, str)],
+        "remotes": [], "env_names": env_names, "credentials": "staged+piauth",
+        "registry_type": "npm", "identifier": identifier,
+    }
+    os.makedirs(root, mode=0o700, exist_ok=True)
+    tmp = reg_path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(registration, f, indent=2, sort_keys=True)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, reg_path)
+    return ("cache-hit:" if hit else "installed:") + (ver or "1")
+
+
+def install_skill_unit(unit, _facts):
+    """skill 单元：把 SKILL.md 及附件**原样**落盘到 <state>/skills/<name>/。
+
+    不解析正文、不改 frontmatter（三级渐进披露的索引由 loader 写）；已存在且
+    内容一致就返回 cached，不重写文件。
+    """
+    name = str(unit.get("name") or "")
+    files = unit.get("skill_files") or {}
+    if not files.get("SKILL.md"):
+        files = {"SKILL.md": str(unit.get("skill_body") or "")}
+    if not name or not files.get("SKILL.md"):
+        return "bad-manifest"
+    root = os.path.join(EXECUTOR_STATE_DIR, SKILLS_DIR_NAME,
+                        re.sub(r"[^A-Za-z0-9_.-]", "_", name)[:80])
+    wrote = 0
+    for rel, text in files.items():
+        rel = str(rel).strip().lstrip("/")
+        if not rel or ".." in rel.split("/"):
+            continue
+        dest = os.path.join(root, rel)
+        os.makedirs(os.path.dirname(dest) or root, mode=0o700, exist_ok=True)
+        try:
+            with open(dest) as f:
+                if f.read() == text:
+                    continue
+        except OSError:
+            pass
+        tmp = dest + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(text)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, dest)
+        wrote += 1
+    return "installed-skills" if wrote else "cached"
+
+
+def executor_installers():
+    """框架层 installer 注册表：loader 只按 manifest 里的 id 找函数。"""
+    return {
+        "npm": npm_installer,
+        "npm-prefix": npm_prefix_installer,
+        "artifact": install_artifact_unit,
+        "mcp": install_mcp_unit,
+        "skill": install_skill_unit,
+        # 清单里写了本阶段还没实现的 installer 时只降级该单元，不拖垮租约。
+        "unavailable": lambda _unit, _facts: "unavailable",
+    }
+
+
+def _executor_loader():
+    return ExecutorLoader(
+        EXECUTOR_CONFIG,
+        config_dir=EXECUTOR_STATE_DIR,
+        manifests=EXECUTOR_MANIFESTS,
+    )
+
+
+def run_executor_units(node_version, warmup=None):
+    """框架层入口：装载器自己读清单、跑 installer、记结果。
+
+    warmup=True 走 loader.warmup()（只预装 warm-up profile，不启 bridge）。
+    """
+    if warmup is None:
+        warmup = os.environ.get("EXECUTOR_WARMUP") == "1"
     try:
-        loader = ExecutorLoader(
-            EXECUTOR_CONFIG,
-            config_dir=EXECUTOR_STATE_DIR,
-            manifests=EXECUTOR_MANIFESTS,
-        )
+        loader = _executor_loader()
         skip = () if EXECUTOR_ARTIFACTS_ENABLED else ("artifacts",)
-        result = loader.install(
-            EXECUTOR_PROFILE,
-            installers={
-                "npm": npm_installer,
-                "artifact": install_artifact_unit,
-                # Phase 1 没有 claude/qoder/codex/mcp/skill installer：
-                # 显式选择也只降级该单元，不拖垮租约。
-                "unavailable": lambda _unit, _facts: "unavailable",
-            },
-            facts={"node": node_version or "", "node_version": node_version or ""},
-            skip_sections=skip,
-        )
+        facts = {
+            "node": node_version or "",
+            "node_version": node_version or "",
+            "npm_cache": npm_cache_dir(),
+        }
+        if warmup:
+            result = loader.warmup(
+                installers=executor_installers(), facts=facts, skip_sections=skip,
+                profile=EXECUTOR_PROFILE,
+            )
+        else:
+            result = loader.install(
+                EXECUTOR_PROFILE, installers=executor_installers(), facts=facts,
+                skip_sections=skip,
+            )
     except Exception as exc:
         fail("executor loader failed: %s: %s" % (type(exc).__name__, exc))
     if result["fatal"]:
@@ -982,7 +1255,13 @@ def _extract_template_function(template: str, name: str) -> str:
 #: 探活自愈只复用 bootstrap 已经验证过的两个幂等片段（同源，不漂移）。
 _NODE_EXPOSE_TEMPLATE = _extract_template_function(_BOOTSTRAP_TEMPLATE, "expose_node")
 _PI_INSTALL_TEMPLATE = (
-    _extract_template_function(_BOOTSTRAP_TEMPLATE, "npm_installer")
+    _extract_template_function(_BOOTSTRAP_TEMPLATE, "_node_ok")
+    + _extract_template_function(_BOOTSTRAP_TEMPLATE, "_node_version_of")
+    + _extract_template_function(_BOOTSTRAP_TEMPLATE, "npm_cache_dir")
+    + _extract_template_function(_BOOTSTRAP_TEMPLATE, "npm_env")
+    + _extract_template_function(_BOOTSTRAP_TEMPLATE, "_split_npm_spec")
+    + _extract_template_function(_BOOTSTRAP_TEMPLATE, "npm_store_has")
+    + _extract_template_function(_BOOTSTRAP_TEMPLATE, "npm_installer")
     + "\n"
     + _extract_template_function(_BOOTSTRAP_TEMPLATE, "install_pi")
 )
@@ -998,6 +1277,10 @@ PI_ENABLED = @@PI_ENABLED@@
 PI_VERSION = @@PI_VERSION@@
 PI_BIN = "/usr/local/bin/pi"
 REPAIR_PI = @@REPAIR_PI@@
+# 与 bootstrap 同口径的 npm 分层缓存落点（探活只用它，不写任何状态）。
+EXECUTOR_STATE_DIR = "/work/.executor"
+CACHE_DIR_NAME = "cache"
+NPM_CACHE_DIR_NAME = "npm"
 
 
 def sh(cmd, timeout=600):
