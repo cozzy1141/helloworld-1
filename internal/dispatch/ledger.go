@@ -57,6 +57,11 @@ const (
 	KindReceipt   = "receipt"    // 完成收据写入，receipt_id 附后
 	KindUnknown   = "unknown"    // 已接受命令中断，detail 含 unknown 清单
 	KindAbandoned = "abandoned"  // 人工放弃，detail 含原因
+	// 统一 Ask（GUGU-ASK-SANDBOX）：所有“等人/等授权”的等待只写这一种
+	// 记录。KindAsk 的 detail 是 AskRecord JSON；KindAskClosed 的 detail
+	// 引用同一 ask_id，记录 resolved/withdrawn/expired 的结果。
+	KindAsk       = "ask"        // 打开等待
+	KindAskClosed = "ask_closed" // 等待终结（保留原行，不删记录）
 )
 
 // MaxBytes 是 ledger 单文件轮转阈值；超过就把当前文件改名为 .1
@@ -180,12 +185,347 @@ func ClaimTokenDetail(token string) string {
 	return claimTokenPrefix + token
 }
 
-// ParseClaimToken 从 started 行的 detail 里取出绑定的 token（没有时 "")。
+// ParseClaimToken 从 started 行的 detail 里取出绑定的 token（没有时 ""）。
 func ParseClaimToken(detail string) string {
 	if rest, ok := strings.CutPrefix(detail, claimTokenPrefix); ok {
 		return strings.TrimSpace(rest)
 	}
 	return ""
+}
+
+// ---- 统一 Ask 记录（GUGU-ASK-SANDBOX-DONE 的 dispatch 落点）----
+//
+// 过去各处“等人/等授权”各写各的 detail，缺字段时既看不出谁在等、也不知道
+// 从哪条任务书/规则来、怎么撤回。这里收敛成唯一的 AskRecord + OpenAsk/
+// CloseAsk 入口：字段不齐直接失败（fail-closed），终结只追加一行，旧等待
+// 行永不删除，和 ledger/receipt 的 append-only 语义一致。
+
+// AskRecord 是统一的等待记录：谁在等、等什么、来源、超时、撤回路径。
+// SourceKind 取值建议 "task"/"rule"/"gate0"，只作检索用；Source 必须写清
+// 来源标识（任务书 id 或规则名），不能为空。
+type AskRecord struct {
+	AskID        string `json:"ask_id"`
+	DispatchID   string `json:"dispatch_id,omitempty"`
+	Requester    string `json:"requester"` // 谁在等
+	WaitFor      string `json:"wait_for"`  // 等什么（能力/授权/人工确认）
+	Source       string `json:"source"`    // 哪条任务书/哪条规则
+	SourceKind   string `json:"source_kind,omitempty"`
+	TimeoutMS    int64  `json:"timeout_ms"`    // 必须 >0，0 视为声明缺失
+	WithdrawPath string `json:"withdraw_path"` // 撤回/关闭路径，CloseAsk 会校验
+	CreatedAtMS  int64  `json:"created_at_ms,omitempty"`
+	Status       string `json:"status,omitempty"` // waiting/resolved/withdrawn/expired
+	Reason       string `json:"reason,omitempty"`
+}
+
+// Validate 对字段完整性做 fail-closed 校验：返回的错误逐项列出缺的字段，
+// 避免“不知道谁在等/不知道怎么撤回”的等待被静默记下来。
+func (a AskRecord) Validate() error {
+	missing := make([]string, 0, 6)
+	if strings.TrimSpace(a.AskID) == "" {
+		missing = append(missing, "ask_id")
+	}
+	if strings.TrimSpace(a.Requester) == "" {
+		missing = append(missing, "requester")
+	}
+	if strings.TrimSpace(a.WaitFor) == "" {
+		missing = append(missing, "wait_for")
+	}
+	if strings.TrimSpace(a.Source) == "" {
+		missing = append(missing, "source")
+	}
+	if a.TimeoutMS <= 0 {
+		missing = append(missing, "timeout_ms")
+	}
+	if strings.TrimSpace(a.WithdrawPath) == "" {
+		missing = append(missing, "withdraw_path")
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("%w: %s", ErrIncompleteAsk, strings.Join(missing, ", "))
+	}
+	return nil
+}
+
+// ErrIncompleteAsk 是 AskRecord 字段不全时的哨兵错误。
+var ErrIncompleteAsk = errors.New("incomplete-ask")
+
+// NewAskID 生成 ask id：ask-YYYYMMDD-<12 hex>。
+func NewAskID() string {
+	return fmt.Sprintf("ask-%s-%s", time.Now().Format("20060102"), randHex(6))
+}
+
+const askDetailPrefix = "ask-v1:"
+
+// askEventDetail 是 Ask 事件 detail 的唯一编码格式。
+type askEventDetail struct {
+	Record AskRecord `json:"ask"`
+	Action string    `json:"action"` // open/resolved/withdrawn/expired
+	Reason string    `json:"reason,omitempty"`
+}
+
+func encodeAskDetail(action string, a AskRecord, reason string) string {
+	a.Status = action
+	if reason != "" {
+		a.Reason = reason
+	}
+	raw, _ := json.Marshal(askEventDetail{Record: a, Action: action, Reason: reason})
+	return askDetailPrefix + string(raw)
+}
+
+// DecodeAskDetail 解析 Ask 事件 detail。非 Ask 格式返回错误，
+// 不把别人的 detail 猜成 Ask（fail-closed）。
+func DecodeAskDetail(detail string) (AskRecord, string, string, error) {
+	rest, ok := strings.CutPrefix(strings.TrimSpace(detail), askDetailPrefix)
+	if !ok {
+		return AskRecord{}, "", "", fmt.Errorf("%w: detail is not an Ask record", ErrIncompleteAsk)
+	}
+	var d askEventDetail
+	if err := json.Unmarshal([]byte(rest), &d); err != nil {
+		return AskRecord{}, "", "", fmt.Errorf("%w: malformed Ask detail: %v", ErrIncompleteAsk, err)
+	}
+	return d.Record, d.Action, d.Reason, nil
+}
+
+// OpenAsk 打开一条等待。字段不全或无法落盘时返回错误；重复 ask_id 的
+// 未终结等待原样返回（同一份等待不写第二行）。
+func OpenAsk(ledgerPath string, a AskRecord) (*Event, error) {
+	if err := a.Validate(); err != nil {
+		return nil, err
+	}
+	if open, err := FindOpenAsk(ledgerPath, a.AskID); err != nil {
+		return nil, err
+	} else if open != nil {
+		return nil, fmt.Errorf("ask %s already open (seq=%d)", a.AskID, open.Seq)
+	}
+	a.CreatedAtMS = time.Now().UnixMilli()
+	ev, err := AppendEvent(ledgerPath, Event{
+		DispatchID: a.DispatchID,
+		Kind:       KindAsk,
+		Agent:      a.Requester,
+		Detail:     encodeAskDetail("waiting", a, ""),
+	})
+	return ev, err
+}
+
+// AskClose 是一次等待终结的入参。Withdraw/expire 必须走 AskRecord 里
+// 声明的 WithdrawPath，防止旁路“口头撤回”。
+type AskClose struct {
+	Action string // resolved | withdrawn | expired
+	Via    string // 关闭路径；withdrawn/expired 必须与 WithdrawPath 相同
+	Reason string
+}
+
+// CloseAsk 追加一行 ask_closed；原 ask 行保留。找不到未终结等待或撤回
+// 路径不符时返回错误，不写成功行。
+func CloseAsk(ledgerPath, askID string, c AskClose) (*Event, error) {
+	switch c.Action {
+	case "resolved", "withdrawn", "expired":
+	default:
+		return nil, fmt.Errorf("%w: unsupported close action %q", ErrIncompleteAsk, c.Action)
+	}
+	views, err := ReadAsks(ledgerPath)
+	if err != nil {
+		return nil, err
+	}
+	var found *AskView
+	for i := range views {
+		if views[i].Record.AskID == askID && views[i].Status == "waiting" {
+			found = &views[i]
+			break
+		}
+	}
+	if found == nil {
+		return nil, fmt.Errorf("ask %s has no open record", askID)
+	}
+	if c.Action != "resolved" && strings.TrimSpace(c.Via) != found.Record.WithdrawPath {
+		return nil, fmt.Errorf("ask %s withdraw path mismatch: declared=%q got=%q",
+			askID, found.Record.WithdrawPath, c.Via)
+	}
+	return AppendEvent(ledgerPath, Event{
+		DispatchID: found.Record.DispatchID,
+		Kind:       KindAskClosed,
+		Agent:      found.Record.Requester,
+		Detail:     encodeAskDetail(c.Action, found.Record, c.Reason),
+	})
+}
+
+// AskView 是一条 Ask 的当前视图（打开行 + 最近终结行）。
+type AskView struct {
+	Record   AskRecord `json:"ask"`
+	Seq      int       `json:"seq"`
+	Status   string    `json:"status"`
+	Reason   string    `json:"reason,omitempty"`
+	ClosedMS int64     `json:"closed_ms,omitempty"`
+}
+
+// ReadAsks 读全部 Ask 记录（按打开顺序）。非 Ask 行跳过，损坏的 Ask 行
+// 跳过；终结行覆盖同一 ask_id 的状态。
+func ReadAsks(ledgerPath string) ([]AskView, error) {
+	events, err := readAllEvents(ledgerPath)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]AskView, 0)
+	idx := make(map[string]int)
+	for _, e := range events {
+		if e.Kind != KindAsk && e.Kind != KindAskClosed {
+			continue
+		}
+		rec, action, reason, err := DecodeAskDetail(e.Detail)
+		if err != nil || rec.AskID == "" {
+			continue
+		}
+		if e.Kind == KindAsk {
+			idx[rec.AskID] = len(out)
+			out = append(out, AskView{
+				Record: rec, Seq: e.Seq, Status: rec.Status, Reason: reason,
+			})
+			continue
+		}
+		if i, ok := idx[rec.AskID]; ok {
+			out[i].Record.Status = action
+			out[i].Record.Reason = reason
+			out[i].Status = action
+			out[i].Reason = reason
+			out[i].ClosedMS = e.TsMS
+		}
+	}
+	return out, nil
+}
+
+// FindOpenAsk 按 ask_id 找未终结的等待。
+func FindOpenAsk(ledgerPath, askID string) (*AskView, error) {
+	views, err := ReadAsks(ledgerPath)
+	if err != nil {
+		return nil, err
+	}
+	for i := range views {
+		if views[i].Record.AskID == askID && views[i].Status == "waiting" {
+			return &views[i], nil
+		}
+	}
+	return nil, nil
+}
+
+// ---- 能力/授权缺失 fail-closed ----
+
+var (
+	// ErrCapabilityUnknown 表示“不知道有没有权限/预算”，不得当无待办或全通过。
+	ErrCapabilityUnknown = errors.New("capability-unknown")
+	// ErrCapabilityUnauthorized 表示明确没有授权/凭据。
+	ErrCapabilityUnauthorized = errors.New("capability-unauthorized")
+	// ErrAuthorityMissing 表示结果没有权威来源（空成功、空列表、旧值顶替）。
+	ErrAuthorityMissing = errors.New("authority-missing")
+)
+
+// CapabilityFailure 是显式失败的结构化原因；Code 只会是 unknown /
+// unauthorized / authority-missing，不会伪装成“无待办/全部通过”。
+type CapabilityFailure struct {
+	Code       string // unknown | unauthorized | authority-missing
+	Field      string // capability | credential | budget | authority | stale | empty
+	Source     string // 后端/声明来源
+	Capability string
+	Detail     string
+}
+
+func (f CapabilityFailure) Error() string {
+	return fmt.Sprintf("capability-denied code=%s field=%s source=%s capability=%s detail=%s",
+		f.Code, f.Field, f.Source, f.Capability, f.Detail)
+}
+
+// Is 让调用方用 errors.Is 区分未知与未授权。
+func (f CapabilityFailure) Is(target error) bool {
+	switch f.Code {
+	case "unknown":
+		return target == ErrCapabilityUnknown || target == ErrAuthorityMissing
+	case "unauthorized":
+		return target == ErrCapabilityUnauthorized
+	default:
+		return target == ErrAuthorityMissing
+	}
+}
+
+// CapabilityCheck 是一次能力核查的输入。三个布尔量都必须为 true 才放行：
+// 后端返回了 capability、凭据已配置、预算已知。
+type CapabilityCheck struct {
+	Backend              string
+	Capability           string
+	Source               string
+	Returned             bool // 后端是否真的返回了 capability
+	CredentialConfigured bool
+	BudgetKnown          bool
+}
+
+// Verify 返回显式失败，绝不把缺失解释成“无待办/全部通过”。
+func (c CapabilityCheck) Verify() error {
+	if !c.CredentialConfigured {
+		return CapabilityFailure{
+			Code: "unauthorized", Field: "credential", Source: c.Source,
+			Capability: c.Capability, Detail: "credential not configured",
+		}
+	}
+	if !c.Returned {
+		return CapabilityFailure{
+			Code: "unknown", Field: "capability", Source: c.Source,
+			Capability: c.Capability, Detail: "backend did not return capability",
+		}
+	}
+	if !c.BudgetKnown {
+		return CapabilityFailure{
+			Code: "unknown", Field: "budget", Source: c.Source,
+			Capability: c.Capability, Detail: "budget unknown",
+		}
+	}
+	return nil
+}
+
+// Ask 把一次能力核查变成统一的 Ask 记录（字段自动补齐，调用方只描述
+// 来源与等待对象），避免各处再写一套等待结构。
+func (c CapabilityCheck) Ask(requester string) AskRecord {
+	source := c.Source
+	if source == "" {
+		source = c.Backend
+	}
+	return AskRecord{
+		AskID:        NewAskID(),
+		Requester:    requester,
+		WaitFor:      "capability " + c.Capability + " from backend " + c.Backend,
+		Source:       source,
+		SourceKind:   "rule",
+		TimeoutMS:    30 * 60 * 1000,
+		WithdrawPath: "dispatch ask close --via rule:" + source,
+	}
+}
+
+// AuthorityCheck 防止把“没有权威来源的空响应/旧值”伪装成成功。
+type AuthorityCheck struct {
+	Authoritative bool
+	Source        string
+	Count         int
+	EmptyVerified bool // 只有明确说明“空就是已核实结果”才允许 0 条
+	Stale         bool // 旧值顶替
+}
+
+// Verify 对结果做 fail-closed 校验。
+func (a AuthorityCheck) Verify() error {
+	if !a.Authoritative {
+		return CapabilityFailure{
+			Code: "authority-missing", Field: "authority", Source: a.Source,
+			Detail: "response has no authoritative source",
+		}
+	}
+	if a.Stale {
+		return CapabilityFailure{
+			Code: "authority-missing", Field: "stale", Source: a.Source,
+			Detail: "stale snapshot must not replace current result",
+		}
+	}
+	if a.Count == 0 && !a.EmptyVerified {
+		return CapabilityFailure{
+			Code: "authority-missing", Field: "empty", Source: a.Source,
+			Detail: "empty success/list is not proof of completion",
+		}
+	}
+	return nil
 }
 
 // ClaimRequest 是一次 claim 请求。
