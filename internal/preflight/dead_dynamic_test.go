@@ -289,6 +289,54 @@ func TestChoosePoolSkipsDeadLease(t *testing.T) {
 	}
 }
 
+// 通用行的旧名字判死后，热轮转接棒的具名租约仍能入池。修复前 Choose 在
+// 池路径之前就按 b.Name=="colab" 的死亡标记整行拒绝，colab-i 永远没机会。
+func TestChooseGenericRowRebindsPastOldNameDeadMark(t *testing.T) {
+	gSrv := healthServer(t, colabHealth("colab", "1623", 8))
+	iSrv := healthServer(t, colabHealth("colab-i", "e61986e5894a", 0))
+
+	dir := t.TempDir()
+	execDir := filepath.Join(dir, "executors")
+	if err := os.MkdirAll(execDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	leasePath := writeLeases(t,
+		map[string]any{"backend": "colab", "id": "1623", "status": "stopped", "role": "active",
+			"expires_at": time.Now().Add(-time.Minute).Unix()},
+		leaseRow("colab-i", "e61986e5894a", "active", 7*time.Hour),
+	)
+	token := filepath.Join(dir, "colab.token")
+	if err := os.WriteFile(token, []byte("0123456789abcdefghijklmnopqrstuv"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writePoolExecutor(t, execDir, "colab-i", iSrv.URL, token, leasePath)
+
+	cfg := backends(t, []map[string]any{
+		{"name": "colab", "url": gSrv.URL, "kind": "colab", "priority": 50,
+			"session": true, "exec": true},
+	})
+	mgr := poolMgr(t, leasePath)
+	rep := execstate.NewReporter(execstate.Options{
+		EventsPath: filepath.Join(dir, "executor-events.jsonl"),
+		MirrorPath: "", DeadPath: mgr.Colab.DeadPath,
+	})
+	if err := rep.MarkDead("colab", time.Now(),
+		"abnormal: 1006 abnormal closure, unexpected EOF", 5*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+
+	plan, err := Choose(context.Background(), loadRouter(t, cfg), mgr, Options{
+		NeedSession: true, Agent: "pi", EstMB: 80, ExecutorsDir: execDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !plan.OK() || plan.Target.Lease.Backend != "colab-i" {
+		t.Fatalf("旧名字判死不应挡住接棒的 colab-i：%+v rejected=%s",
+			plan.Target, plan.RejectedText())
+	}
+}
+
 // 非 colab 的普通后端同样受死亡信号约束：不再只按（可能陈旧的）health 判。
 func TestChooseRejectsDeadPlainBackend(t *testing.T) {
 	srv := healthServer(t, client.Health{OK: true, Name: "agent", Session: true,

@@ -380,6 +380,67 @@ func (s *ColabRuntimeState) leaseByName(kind, backend, runtimeID string) (ColabL
 	return l, true
 }
 
+// IsGenericLeaseName 报告 name 是否是某类 leased-runtime 在 backends.json
+// 里的通用入口名（colab/kaggle/modelscope）。热轮转把真实租约发布成具名
+// 槽位（colab-i / kaggle-xxx），但通用行与 routing.order 通常仍写类别名。
+func IsGenericLeaseName(name, kind string) bool {
+	return name != "" && kind != "" &&
+		strings.EqualFold(strings.TrimSpace(name), strings.TrimSpace(kind))
+}
+
+// reboundLease 报告一条通用后端行是否已把活租约接棒到别的具名槽位。
+// 只有类别入口行会被重绑定；具名后端自己的租约死亡不能被洗白。
+func reboundLease(candidateName string, lease ColabLease, kind string, now time.Time) bool {
+	if !IsGenericLeaseName(candidateName, kind) || lease.Backend == "" ||
+		strings.EqualFold(strings.TrimSpace(lease.Backend), strings.TrimSpace(candidateName)) {
+		return false
+	}
+	if !rotationUsable(lease, now) {
+		return false
+	}
+	// warm 是接班候选，不是当前接棒者；不能因为它健康就改通用行的落点。
+	return !strings.EqualFold(strings.TrimSpace(lease.Role), "warm")
+}
+
+// LiveRebindLease 返回通用后端名当前接棒的具名租约。
+// 只有 name 是类别通用名、且权威租约已是另一个名字时才返回 true。
+func (s *ColabRuntimeState) LiveRebindLease(kind, name, runtimeID string, now time.Time) (ColabLease, bool) {
+	if s == nil || !IsGenericLeaseName(name, kind) {
+		return ColabLease{}, false
+	}
+	// 探活缓存里可能还带着上一任的 runtime id（1623）。那种 id 指向的
+	// 终态租约不能代表当前落点，所以再按 rotation active / 活池租约找一次。
+	candidates := make([]ColabLease, 0, 4)
+	if l, ok := s.LeaseForKind(kind, name, runtimeID); ok && l.Backend != "" {
+		candidates = append(candidates, l)
+	}
+	if l, ok := s.LeaseForKind(kind, name, ""); ok && l.Backend != "" {
+		candidates = append(candidates, l)
+	}
+	candidates = append(candidates, s.LiveLeasesForPoolKind(kind, now)...)
+	// 通用名自己还有健康租约时就没有发生接棒：不能把它的死亡标记洗白，
+	// 也不能让 affinity 继续撞一个仍然在服务的旧执行端。
+	for _, l := range candidates {
+		if strings.EqualFold(strings.TrimSpace(l.Backend), strings.TrimSpace(name)) && rotationUsable(l, now) {
+			return ColabLease{}, false
+		}
+	}
+	for _, l := range candidates {
+		if reboundLease(name, l, kind, now) {
+			return l, true
+		}
+	}
+	return ColabLease{}, false
+}
+
+// LiveRebindLease 是 Manager 上的候选版入口。
+func (m *Manager) LiveRebindLease(c Candidate, now time.Time) (ColabLease, bool) {
+	if m == nil || m.Colab == nil || !c.IsLeasedRuntime() {
+		return ColabLease{}, false
+	}
+	return m.Colab.LiveRebindLease(c.LeaseKind(), c.Name, c.RuntimeID, now)
+}
+
 // ColabAdmission 是 Colab 候选的准入结论。Reason 同时用于日志/面板。
 type ColabAdmission struct {
 	Admitted bool
@@ -628,7 +689,14 @@ func (m *Manager) colabAdmissionMem(c Candidate, now time.Time, sessionSlots boo
 	// 新派发会绑到尸体租约上 spawn-fail，codeg 约 50 秒后把会话打 cancelled）。
 	// 查两个名字：c.Name（候选/采样到的后端名）与 lease.Backend（兜底后的
 	// 真实租约名，通用 "colab" 可能落到 colab-a 上）。
-	for _, name := range deadNames(c.Name, lease.Backend) {
+	// 例外：通用行已经把租约交棒给具名槽位（colab-i）时，旧名字上的死亡
+	// 标记属于已经停掉的上一任；只有接棒者自己的标记才算数。否则一条永远
+	// 不会再重连的旧名字会把整个类别永久锁死。
+	names := deadNames(c.Name, lease.Backend)
+	if reboundLease(c.Name, lease, kind, now) {
+		names = deadNames(lease.Backend)
+	}
+	for _, name := range names {
 		if mark, dead := m.ExecutorDead(name, now); dead {
 			return reject(WaitReasonBackendUnhealthy, DeadReason(mark))
 		}

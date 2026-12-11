@@ -233,13 +233,24 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 			reject(b.Name, reason, sched.WaitReasonAgentUnsupported)
 			continue
 		}
+		kind := leasedRuntimeKind(b, h)
 		// ROOTFIX-L2：relay 已判死的执行端直接拒绝（所有 kind，不只 colab）：
 		// 即使 health 缓存里还留着一个陈旧的 OK，也不该再往尸体上派活。
-		if mark, dead := mgr.ExecutorDead(b.Name, now); dead {
-			reject(b.Name, sched.DeadReason(mark), sched.WaitReasonBackendUnhealthy)
-			continue
+		// 通用类别行（colab/kaggle/modelscope）例外：热轮转后会接棒到具名
+		// 租约（colab-i），旧名字上的死亡标记属于上一任，不能挡住整个池；
+		// 池内逐台判死仍由 leasedPoolTarget 按真实租约名执行。
+		rebound := false
+		if kind != "" && mgr != nil && mgr.Colab != nil {
+			if l, ok := mgr.Colab.LiveRebindLease(kind, b.Name, h.RuntimeID, now); ok && l.Backend != "" {
+				rebound = true
+			}
 		}
-		kind := leasedRuntimeKind(b, h)
+		if !rebound {
+			if mark, dead := mgr.ExecutorDead(b.Name, now); dead {
+				reject(b.Name, sched.DeadReason(mark), sched.WaitReasonBackendUnhealthy)
+				continue
+			}
+		}
 		// P0-3：leased-runtime 先走池内多租约准入（逐台直探健康、算分取最优），
 		// 不再只算 proxy 探活采样到的那一台。池路径一旦给出结论（选中或全部拒绝）
 		// 即采用；池路径不可用（无租约状态、无 executors 目录、直探全败）

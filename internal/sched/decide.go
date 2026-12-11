@@ -1252,7 +1252,12 @@ func (m *Manager) candidateAdmission(c Candidate, remoteAllowed bool, estMB int6
 	// ROOTFIX-L2：relay 已判死的执行端立刻停止新绑定（不等健康轮询）。
 	// 放在 unhealthy 之前：死掉的执行端通常也探不通，但“dead”是更准确的
 	// 原因（rejected 文案会进 codeg 的 waitReason，运维一眼能看出不是网络抖动）。
-	if mark, dead := m.ExecutorDead(c.Name, now); dead {
+	// 通用行已把租约交棒给具名槽位时，旧名字的标记不算数；按接棒者判死。
+	deadCheck := c.Name
+	if rebound, ok := m.LiveRebindLease(c, now); ok {
+		deadCheck = rebound.Backend
+	}
+	if mark, dead := m.ExecutorDead(deadCheck, now); dead {
 		return false, WaitReasonBackendUnhealthy, DeadReason(mark)
 	}
 	switch {
@@ -1294,7 +1299,12 @@ func (m *Manager) fitForAffinity(c Candidate, estMB int64, adapterFits bool, now
 	}
 	// relay 已判死：原处接续也不可能成功（隧道断了，流全 RST）。返回 false
 	// 会让 decide 走 affinity 等待队列，而不是换执行端跑一半的会话。
-	if _, dead := m.ExecutorDead(c.Name, now); dead {
+	// 通用行已重绑定时按接棒者的具名租约判死，旧名字不阻断接续。
+	deadCheck := c.Name
+	if rebound, ok := m.LiveRebindLease(c, now); ok {
+		deadCheck = rebound.Backend
+	}
+	if _, dead := m.ExecutorDead(deadCheck, now); dead {
 		return false
 	}
 	if fit, _ := remoteFits(c, estMB, m.Policy); !fit {
@@ -1330,6 +1340,23 @@ func (m *Manager) rejectReasons(cs []Candidate, remoteAllowed bool, estMB int64,
 	return out, codes
 }
 
+// orderIndexWithRebind 返回候选在 routing.order 里的档位；通用类别名
+// 命中它当前接棒的具名租约时也返回同一个档位。
+func (m *Manager) orderIndexWithRebind(c Candidate, order []string, now time.Time) int {
+	for i, name := range order {
+		if name == c.Name {
+			return i
+		}
+		if !IsGenericLeaseName(name, c.LeaseKind()) || m == nil || m.Colab == nil {
+			continue
+		}
+		if l, ok := m.Colab.LiveRebindLease(c.LeaseKind(), name, c.RuntimeID, now); ok && l.Backend == c.Name {
+			return i
+		}
+	}
+	return -1
+}
+
 // rankCandidates 过滤出可用的执行端并排序。
 //
 //   - Order 非空时即为候选集全集：未列出的远端后端不参与派发；
@@ -1356,10 +1383,13 @@ func (m *Manager) rankCandidates(cs []Candidate, remoteAllowed bool, estMB int64
 		}
 	}
 	// Order 非空时即为候选集全集：未列出的远端后端不参与派发。
+	// 例外：Order 里的通用类别名（colab）也认它当前接棒的具名租约
+	//（colab-i），这样轮转后不必同步改 routing.order，`sched why` 也不会
+	// 因为只剩具名槽位而误报 local fallback。
 	if order := m.Policy.Routing.Order; len(order) > 0 {
 		kept := make([]Candidate, 0, len(out))
 		for _, c := range out {
-			if m.Policy.Routing.OrderIndex(c.Name) >= 0 {
+			if m.orderIndexWithRebind(c, order, now) >= 0 {
 				kept = append(kept, c)
 			}
 		}
@@ -1380,8 +1410,14 @@ func (m *Manager) rankCandidates(cs []Candidate, remoteAllowed bool, estMB int64
 	}
 	if order := m.Policy.Routing.Order; len(order) > 0 {
 		// 通用分层：Order 的位置就是层，组内仍按 score 排。
+		tierOf := func(c Candidate) int {
+			if idx := m.orderIndexWithRebind(c, order, now); idx >= 0 {
+				return idx
+			}
+			return len(order)
+		}
 		sort.SliceStable(out, func(i, j int) bool {
-			ti, tj := routingTier(order, out[i].Name), routingTier(order, out[j].Name)
+			ti, tj := tierOf(out[i]), tierOf(out[j])
 			if ti != tj {
 				return ti < tj
 			}
