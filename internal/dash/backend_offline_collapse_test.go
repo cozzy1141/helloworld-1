@@ -68,11 +68,11 @@ func TestDashBackendOfflineGrouping(t *testing.T) {
 // 折叠区默认收起：默认态只输出区头，卡体一行都不拼。
 func TestDashBackendOfflineCollapsedByDefault(t *testing.T) {
 	markers := map[string]string{
-		"默认收起状态":   `var OFFLINE_OPEN=false;`,
-		"卡体按展开态门控": `var body=open?('<div class="grid offline-grid">'+offline.map(card).join('')+'</div>'):'';`,
-		"区头离线台数":   `<span class="offline-title">离线 ('+offline.length+')</span>`,
+		"默认收起状态":    `var OFFLINE_OPEN=false;`,
+		"卡体按展开态门控":  `var body=open?('<div class="grid offline-grid">'+offline.map(card).join('')+'</div>'):'';`,
+		"区头离线台数":    `<span class="offline-title">离线 ('+offline.length+')</span>`,
 		"展开态进 aria": `aria-expanded="'+(open?'true':'false')+'"`,
-		"收起态提示":    `(open?'点击收起':'默认收起 · 点击展开')`,
+		"收起态提示":     `(open?'点击收起':'默认收起 · 点击展开')`,
 	}
 	for name, want := range markers {
 		if !strings.Contains(Page, want) {

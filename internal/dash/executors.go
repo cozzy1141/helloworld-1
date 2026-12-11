@@ -373,12 +373,21 @@ func probeHealthTargets(ctx context.Context, targets []healthTarget, timeout tim
 // profileSample 是一次成功健康探测的画像值与时间，用于探活失败时保鲜。
 // 只放内存：这是"当前卡片还能不能显示上次数字"的即时状态，不是趋势历史
 // （趋势由 Collector.ring/historyStore 负责，两者的数据源和用途都不同）。
+//
+// Generation/Sequence 是 lease_probe 源自己的版本：旧序号迟到直接丢，
+// 不覆盖新画像。InvalidatedAt 是一次 503/超时留下的失效凭据，只有严格
+// 晚于它的成功探活落地才清掉。
 type profileSample struct {
-	h  client.Health
-	at time.Time
+	h                client.Health
+	at               time.Time
+	generation       uint64
+	sequence         uint64
+	seen             bool
+	invalidatedAt    time.Time
+	invalidationCode string
 }
 
-// rememberProfile 记下某个执行端最近一次成功的画像。
+// rememberProfile 记下某个执行端最近一次成功的画像（不带版本，兼容旧调用）。
 func (c *Collector) rememberProfile(name string, h client.Health, at time.Time) {
 	if c == nil || name == "" {
 		return
@@ -391,6 +400,69 @@ func (c *Collector) rememberProfile(name string, h client.Health, at time.Time) 
 	c.profMu.Unlock()
 }
 
+// rememberProfileVersioned 按 (generation, sequence) 写入探活结果。
+// 返回 false 表示旧序号迟到被丢弃；返回 true 时给出当前可用的成功画像
+// （失败时返回上次成功的画像 + false 的 fresh 标记由调用方看）。
+func (c *Collector) rememberProfileVersioned(name string, h client.Health, at time.Time, gen, seq uint64) (applied bool, prof client.Health, profAt time.Time, fresh bool) {
+	if c == nil || name == "" {
+		return false, client.Health{}, time.Time{}, false
+	}
+	if at.IsZero() {
+		at = time.Now()
+	}
+	c.profMu.Lock()
+	defer c.profMu.Unlock()
+	if c.profiles == nil {
+		c.profiles = make(map[string]profileSample)
+	}
+	p := c.profiles[name]
+	// 调用方没给序号（租约文件没有 Updated）时由台账自己推进，
+	// 否则连续的两次探活都是 seq=0，第二次会被误判成旧序号丢掉。
+	if seq == 0 {
+		if p.seen {
+			seq = p.sequence + 1
+		} else {
+			seq = 1
+		}
+	}
+	if p.seen {
+		if gen < p.generation {
+			return false, p.h, p.at, false
+		}
+		if gen > p.generation {
+			p.sequence = 0
+		} else if seq <= p.sequence {
+			return false, p.h, p.at, false // 旧探活迟到：不覆盖新值
+		}
+	}
+	p.generation, p.sequence, p.seen = gen, seq, true
+	if !h.OK {
+		// 失效凭据：保留上次成功画像，但标失效；不把一次 503 写成故障画像。
+		p.invalidatedAt, p.invalidationCode = at, probeInvalidationCode(h)
+		c.profiles[name] = p
+		return true, p.h, p.at, false
+	}
+	if p.invalidatedAt.IsZero() || at.After(p.invalidatedAt) {
+		p.invalidatedAt, p.invalidationCode = time.Time{}, ""
+		p.h, p.at = h, at
+		c.profiles[name] = p
+		return true, h, at, true
+	}
+	c.profiles[name] = p
+	return true, p.h, p.at, false
+}
+
+// probeInvalidationCode 给失效凭据一个短码。
+func probeInvalidationCode(h client.Health) string {
+	if h.StatusCode > 0 {
+		return "http " + strconv.Itoa(h.StatusCode)
+	}
+	if h.Failure != "" {
+		return h.Failure
+	}
+	return "unknown"
+}
+
 // cachedProfile 取某个执行端最近一次成功的画像与时间。
 func (c *Collector) cachedProfile(name string) (client.Health, time.Time, bool) {
 	if c == nil || name == "" {
@@ -399,7 +471,21 @@ func (c *Collector) cachedProfile(name string) (client.Health, time.Time, bool) 
 	c.profMu.Lock()
 	defer c.profMu.Unlock()
 	p, ok := c.profiles[name]
+	if ok && p.at.IsZero() {
+		return client.Health{}, time.Time{}, false // 只有失效凭据、从未成功过：没有历史画像可保鲜
+	}
 	return p.h, p.at, ok
+}
+
+// probeInvalidated 报告某执行端是否仍带着失效凭据。
+func (c *Collector) probeInvalidated(name string) (time.Time, string) {
+	if c == nil || name == "" {
+		return time.Time{}, ""
+	}
+	c.profMu.Lock()
+	defer c.profMu.Unlock()
+	p := c.profiles[name]
+	return p.invalidatedAt, p.invalidationCode
 }
 
 // leaseLifecycleState 把租约本身的生命周期状态翻成人话。
@@ -463,11 +549,29 @@ func probeFailureState(card *Backend, h client.Health) (state, text string) {
 //   - 有历史成功画像就保留数值并标注数据年龄（ProfileStale/ProfileAgeS），
 //     只有从未成功过时才真的"画像不可用"。
 func (c *Collector) applyHealth(card *Backend, h client.Health) {
-	card.OK = h.OK
+	now := time.Now()
+	c.rememberProfile(card.Name, h, now)
+	c.paintHealth(card, h, h.OK, now)
+}
+
+// applyHealthVersioned 是租约探活的版本化入口：旧序号迟到时整次结果丢弃，
+// 不覆盖卡片画像；503/超时只留失效凭据，卡片显示补位/待确认而不是故障。
+func (c *Collector) applyHealthVersioned(card *Backend, h client.Health, gen, seq uint64) {
+	now := time.Now()
+	applied, _, _, fresh := c.rememberProfileVersioned(card.Name, h, now, gen, seq)
+	if !applied {
+		return // 旧探活迟到：连卡片状态都不碰
+	}
+	c.paintHealth(card, h, fresh, now)
+}
+
+// paintHealth 把探活结果与当前画像画到卡片上。fresh=false 表示本次是失效
+// 观察（503/超时或旧序号），只改状态文案/待确认标记，数值沿用上次成功画像。
+func (c *Collector) paintHealth(card *Backend, h client.Health, fresh bool, now time.Time) {
+	card.OK = h.OK && fresh
 	card.LatencyMS = h.LatencyM
 	card.ProbeErr = h.ErrText
-	if h.OK {
-		c.rememberProfile(card.Name, h, time.Now())
+	if fresh {
 		card.Active = h.Active
 		card.MaxJobs = h.MaxJobs
 		card.Sessions = h.Sessions
@@ -477,33 +581,80 @@ func (c *Collector) applyHealth(card *Backend, h client.Health) {
 		card.CPU = h.CPU
 		card.MemTotalMB = h.MemTotalMB
 		card.MemAvailMB = h.MemAvailMB
+		card.HostHex = shortHostHex(h.Host)
 		card.Err = ""
 		card.State = "online"
 		card.StateText = ""
 		card.ProfileAgeS = 0
 		card.ProfileStale = false
-		return
-	}
-	card.State, card.StateText = probeFailureState(card, h)
-	// 原始错误留在详情/日志字段：卡片主文案只认 StateText。
-	card.Err = orDefault(h.ErrText, "画像不可用（探活失败）")
-	if prof, at, ok := c.cachedProfile(card.Name); ok {
-		card.Active = prof.Active
-		card.MaxJobs = prof.MaxJobs
-		card.Sessions = prof.Sessions
-		card.MaxSessions = prof.MaxSessions
-		card.SessionIdleS = prof.SessionIdleS
-		card.Load1 = prof.Load1
-		card.CPU = prof.CPU
-		card.MemTotalMB = prof.MemTotalMB
-		card.MemAvailMB = prof.MemAvailMB
-		age := time.Since(at)
-		if age < 0 {
-			age = 0
+		card.ProbeOK = true
+		card.FreeSessions = h.FreeSessions
+		card.HealthPending = false
+		card.NeedsConfirm = false
+		card.Serviceable = !card.Expired
+		if c != nil {
+			// 台账序号用纳秒时钟，保证每次成功探活序号单调前进；
+			// generation=0 表示这一卡没有租约代次（与租约探活版本独立）。
+			c.health.Observe(card.IdentityKeyOrName(), HealthLeaseProbe, 0, uint64(now.UnixNano()), true, now, "")
 		}
-		card.ProfileAgeS = int64(age / time.Second)
-		card.ProfileStale = true
+	} else {
+		card.State, card.StateText = probeFailureState(card, h)
+		// 原始错误留在详情/日志字段：卡片主文案只认 StateText。
+		card.Err = orDefault(h.ErrText, "画像不可用（探活失败）")
+		card.HealthPending = true
+		if c != nil && !h.OK {
+			// 失败的是 lease_probe 这一路源：凭据记在同一源上，后续该源
+			// 的成功探活才能清。写成 relay_view 会让卡片永久卡在待确认。
+			c.health.Observe(card.IdentityKeyOrName(), HealthLeaseProbe, 0,
+				uint64(now.UnixNano()), false, now, probeInvalidationCode(h))
+		}
+		if prof, profAt, ok := c.cachedProfile(card.Name); ok {
+			card.FreeSessions = prof.FreeSessions
+			card.Active = prof.Active
+			card.MaxJobs = prof.MaxJobs
+			card.Sessions = prof.Sessions
+			card.MaxSessions = prof.MaxSessions
+			card.SessionIdleS = prof.SessionIdleS
+			card.Load1 = prof.Load1
+			card.CPU = prof.CPU
+			card.MemTotalMB = prof.MemTotalMB
+			card.MemAvailMB = prof.MemAvailMB
+			age := now.Sub(profAt)
+			if age < 0 {
+				age = 0
+			}
+			card.ProfileAgeS = int64(age / time.Second)
+			card.ProfileStale = true
+		}
 	}
+	if d := c.deriveCardHealth(card, now); d.Evidence > 0 || d.Pending {
+		card.Online = d.Online
+		card.OnlineSource = string(d.Source)
+		card.HealthPending = d.Pending || card.HealthPending
+		if !d.LastSeen.IsZero() {
+			card.LastSeenAt = d.LastSeen.Unix()
+			card.OfflineForS = int64(d.Offline / time.Second)
+		}
+	}
+}
+
+// IdentityKeyOrName 让没有租约身份的旧卡片也能进健康台账。
+func (b *Backend) IdentityKeyOrName() string {
+	if b == nil {
+		return ""
+	}
+	if b.IdentityKey != "" {
+		return b.IdentityKey
+	}
+	return b.Name
+}
+
+// deriveCardHealth 调健康台账现算在线态，不写回可长期为真的 online 布尔。
+func (c *Collector) deriveCardHealth(card *Backend, now time.Time) HealthDerivation {
+	if c == nil {
+		return HealthDerivation{}
+	}
+	return c.health.Derive(card.IdentityKeyOrName(), now, 90*time.Second)
 }
 
 // relayBackendStates 汇总各 group 上报的后端端口状态（同名取第一个）。
@@ -563,6 +714,16 @@ func (c *Collector) collectColabCards(ctx context.Context, st *SchedState, proxy
 	now := time.Now()
 	nowUnix := now.Unix()
 	leases := liveColabLeases(st.Colab.Leases)
+	lByName := make(map[string]*sched.ColabLease, len(leases))
+	for i := range leases {
+		name := strings.TrimSpace(leases[i].Backend)
+		if name == "" {
+			name = strings.TrimSpace(leases[i].Relay)
+		}
+		if name != "" {
+			lByName[name] = &leases[i]
+		}
+	}
 	cards := make([]Backend, 0, len(leases))
 	targets := make([]healthTarget, 0, len(leases))
 	for _, l := range leases {
@@ -584,22 +745,29 @@ func (c *Collector) collectColabCards(ctx context.Context, st *SchedState, proxy
 		}
 		draining := l.Draining || ctl.DrainUntil > nowUnix
 		expires := l.ExpiresAt
+		// region 在 lease 文件里没有专用字段；用空值保持主键稳定。
+		// 三池页有 site 字段时由 detailFor 填 region。
+		id := MakeLeaseIdentity(l.LeaseKind(), "", l.Account, name, l.ID, "")
 		card := Backend{
-			Name:          name,
-			Kind:          "colab",
-			Provider:      l.LeaseKind(),
-			Account:       l.Account,
-			Role:          l.Role,
-			RoleBadge:     colabRoleBadge(l, draining),
-			Status:        l.Status,
-			ExpiresAt:     expires,
-			RemainingS:    expires - nowUnix,
-			Expired:       expires > 0 && expires <= nowUnix,
-			Draining:      draining,
-			DrainUntil:    ctl.DrainUntil,
-			CooldownUntil: hl.CooldownUntil,
-			Degraded:      l.Degraded,
-			Proxy:         proxy.infoFor([]string{l.Backend, l.Relay}, now),
+			Name:                 name,
+			Kind:                 "colab",
+			Provider:             l.LeaseKind(),
+			Account:              id.AccountAlias,
+			AccountAlias:         id.AccountAlias,
+			AccountAliasFallback: id.AliasFallback,
+			IdentityKey:          id.Key(),
+			LeaseIDShort:         id.LeaseIDShort,
+			Role:                 l.Role,
+			RoleBadge:            colabRoleBadge(l, draining),
+			Status:               l.Status,
+			ExpiresAt:            expires,
+			RemainingS:           expires - nowUnix,
+			Expired:              expires > 0 && expires <= nowUnix,
+			Draining:             draining,
+			DrainUntil:           ctl.DrainUntil,
+			CooldownUntil:        hl.CooldownUntil,
+			Degraded:             l.Degraded,
+			Proxy:                proxy.infoFor([]string{l.Backend, l.Relay}, now),
 		}
 		if expires == 0 {
 			card.RemainingS = 0
@@ -614,18 +782,60 @@ func (c *Collector) collectColabCards(ctx context.Context, st *SchedState, proxy
 		}
 		cards = append(cards, card)
 	}
+	// 首帧：先把上次可信快照铺进卡片并标待确认；后台探活落地后自然覆盖。
+	if c.cfg.FirstFramePath != "" {
+		if snap, err := LoadFirstFrameSnapshot(c.cfg.FirstFramePath, now, c.cfg.FirstFrameConfirmAfter); err == nil {
+			mergeFirstFrame(cards, snap, now, c.cfg.FirstFrameConfirmAfter)
+		}
+	}
 	if len(targets) > 0 {
 		health := probeHealthTargets(ctx, targets, leaseProbeTimeout)
 		for i := range cards {
 			if h, ok := health[cards[i].Name]; ok {
-				c.applyHealth(&cards[i], h)
+				var gen, seq uint64
+				if l := lByName[cards[i].Name]; l != nil {
+					if l.Generation > 0 {
+						gen = uint64(l.Generation)
+					}
+					seq = uint64(l.Updated)
+				}
+				c.applyHealthVersioned(&cards[i], h, gen, seq)
 			}
 		}
 	}
 	for i := range cards {
 		if bs, ok := relayStates[cards[i].Name]; ok {
 			applyRelayState(&cards[i], bs)
+			// relay_view 源：只记这台后端自己-port 的监听结果，
+			// 一台后端的 503 不会写到别的后端键上（不全红）。
+			seq := uint64(bs.FailedAt)
+			if seq == 0 {
+				seq = uint64(bs.RejectAt)
+			}
+			if seq == 0 {
+				seq = uint64(now.Unix())
+			}
+			c.health.Observe(cards[i].IdentityKeyOrName(), HealthRelayView, 0, seq, bs.Listen, time.Unix(int64(seq), 0), "")
 		}
+		// 在线态从三源台账现算；relay_view 只在 relay 真有上报时记一条。
+		if d := c.health.Derive(cards[i].IdentityKeyOrName(), now, 90*time.Second); d.Evidence > 0 || d.Pending {
+			cards[i].Online = d.Online
+			cards[i].OnlineSource = string(d.Source)
+			cards[i].HealthPending = d.Pending || cards[i].HealthPending
+			if !d.LastSeen.IsZero() {
+				cards[i].LastSeenAt = d.LastSeen.Unix()
+				cards[i].OfflineForS = int64(d.Offline / time.Second)
+			}
+		}
+	}
+	// 只写第一帧字段，派生值不存。
+	if c.cfg.FirstFramePath != "" {
+		ff := make([]FirstFrameCard, 0, len(cards))
+		for _, card := range cards {
+			ff = append(ff, FirstFrameCard{Name: card.Name, Online: card.Online, Version: card.Version, LastSeenAt: card.LastSeenAt})
+		}
+		sortFirstFrameCards(ff)
+		_, _, _ = WriteFirstFrameSnapshot(c.cfg.FirstFramePath, ff)
 	}
 	return cards, names
 }

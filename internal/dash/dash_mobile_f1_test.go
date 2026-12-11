@@ -20,13 +20,13 @@ import (
 func TestDashPageMobileF1LogSourceContainment(t *testing.T) {
 	markers := map[string]string{
 		"日志工具条可收缩":       `.log-tools{min-width:0;max-width:100%}`,
-		"日志 label 可收缩":     `.log-tools label{min-width:0;max-width:100%}`,
-		"含控件 label 可伸缩":   `.log-tools label:has(> .input){flex:1 1 120px}`,
+		"日志 label 可收缩":   `.log-tools label{min-width:0;max-width:100%}`,
+		"含控件 label 可伸缩":  `.log-tools label:has(> .input){flex:1 1 120px}`,
 		"日志源 label 优先伸缩": `#logs .log-tools label:has(> #logSource){flex:2 1 180px}`,
-		"工具条控件可收缩":      `.log-tools .input{min-width:0;max-width:100%;flex:1 1 auto}`,
-		"日志源下拉可收缩":      `#logSource{min-width:0;max-width:100%;flex:1 1 auto}`,
+		"工具条控件可收缩":       `.log-tools .input{min-width:0;max-width:100%;flex:1 1 auto}`,
+		"日志源下拉可收缩":       `#logSource{min-width:0;max-width:100%;flex:1 1 auto}`,
 		"移动端触控高度":        `.input{min-height:44px;padding:8px 10px;font-size:14px}`,
-		"日志源元素":            `id="logSource"`,
+		"日志源元素":          `id="logSource"`,
 	}
 	for name, want := range markers {
 		if !strings.Contains(Page, want) {

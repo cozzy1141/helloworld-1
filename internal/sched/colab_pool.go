@@ -393,6 +393,8 @@ func (m *Manager) ColabAdmissionForPoolReservedMB(cands []Candidate, now time.Ti
 // 选中的预留按 estMB 以 v2 清单记账（双写 v1 Expires）。
 func (m *Manager) ColabAdmissionForPoolReservedPinMem(cands []Candidate, now time.Time, sessionSlots bool,
 	pin *PinLease, pinMode string, pinAffinity float64, estMB int64) (ColabAdmission, string) {
+	// 与原子 claim 同一道门：两系列 admission 的候选集口径必须一致。
+	cands = probePassedCandidates(cands)
 	label := poolLabel(cands)
 	if m == nil {
 		return ColabAdmission{Admitted: false, Reason: label + " pool: scheduler not initialized", Code: WaitReasonLeaseUnknown}, ""
@@ -465,6 +467,8 @@ func (m *Manager) ColabAdmissionForPoolClaimMB(cands []Candidate, now time.Time,
 // estMB 的 v2 预留。pin 落点/代次语义与 MEM 投影门同时生效，互不回退。
 func (m *Manager) ColabAdmissionForPoolClaimPinMem(cands []Candidate, now time.Time, sessionSlots bool,
 	pin *PinLease, pinMode string, pinAffinity float64, estMB int64) (ColabAdmission, string) {
+	// 候选集只含探活通过的后端：离线租约在 dash 置灰可见，但不排队等它上线。
+	cands = probePassedCandidates(cands)
 	if m == nil || m.Colab == nil {
 		return m.ColabAdmissionForPoolReservedPinMem(cands, now, sessionSlots, pin, pinMode, pinAffinity, estMB)
 	}

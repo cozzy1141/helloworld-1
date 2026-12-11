@@ -6,6 +6,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/stickland1101/bridge/internal/sysprobe"
 )
@@ -315,4 +317,148 @@ func pidAlive(pid int, startTicks uint64) bool {
 func SelfStartTicks() uint64 {
 	v, _ := procStartTicks(os.Getpid())
 	return v
+}
+
+// ——— 健康分源的调度侧账本（P1）———
+//
+// 与 dash 侧的健康台账口径一致：每源独立 (generation, sequence)，跨源不比较；
+// 旧序号迟到直接丢；失败只留失效凭据，成功必须晚于失效时间才清。
+// 这里只保留调度准入需要的“这台后端此刻是否探活通过”，不存在线布尔。
+
+// HealthSource 是健康证据来源名（与 dash 侧字符串一致，避免跨包耦合）。
+type HealthSource string
+
+const (
+	SourceRelayView      HealthSource = "relay_view"
+	SourceLeaseProbe     HealthSource = "lease_probe"
+	SourceExecutorDialin HealthSource = "executor_dialin"
+)
+
+// ProbeObservation 是一条带版本的探活观察。
+type ProbeObservation struct {
+	Backend    string
+	Source     HealthSource
+	Generation uint64
+	Sequence   uint64
+	OK         bool
+	At         time.Time
+	Failure    string
+}
+
+type probeLedgerEntry struct {
+	gen, seq   uint64
+	seen, ok   bool
+	at         time.Time
+	invalidAt  time.Time
+	invalidWhy string
+}
+
+// ProbeLedger 是并发安全的探活账本。
+type ProbeLedger struct {
+	mu    sync.Mutex
+	byKey map[string]map[HealthSource]*probeLedgerEntry
+}
+
+// Observe 写入一条观察；false 表示旧序号迟到被丢弃。
+func (p *ProbeLedger) Observe(o ProbeObservation) bool {
+	if p == nil || o.Backend == "" || o.Source == "" {
+		return false
+	}
+	if o.At.IsZero() {
+		o.At = time.Now()
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.byKey == nil {
+		p.byKey = make(map[string]map[HealthSource]*probeLedgerEntry)
+	}
+	bySrc := p.byKey[o.Backend]
+	if bySrc == nil {
+		bySrc = make(map[HealthSource]*probeLedgerEntry)
+		p.byKey[o.Backend] = bySrc
+	}
+	e := bySrc[o.Source]
+	if e == nil {
+		e = &probeLedgerEntry{}
+		bySrc[o.Source] = e
+	}
+	if e.seen {
+		if o.Generation < e.gen {
+			return false
+		}
+		if o.Generation > e.gen {
+			e.seq = 0
+		} else if o.Sequence <= e.seq {
+			return false
+		}
+	}
+	e.gen, e.seq, e.seen = o.Generation, o.Sequence, true
+	if !o.OK {
+		e.invalidAt, e.invalidWhy = o.At, o.Failure
+		return true
+	}
+	if e.invalidAt.IsZero() || o.At.After(e.invalidAt) {
+		e.invalidAt, e.invalidWhy = time.Time{}, ""
+		e.ok, e.at = true, o.At
+	}
+	return true
+}
+
+// Passed 报告后端是否有一条新鲜、无失效凭据的成功观察。
+func (p *ProbeLedger) Passed(backend string, now time.Time, fresh time.Duration) bool {
+	if p == nil || backend == "" {
+		return false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if fresh <= 0 {
+		fresh = 90 * time.Second
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	bySrc := p.byKey[backend]
+	if bySrc == nil {
+		return false
+	}
+	// 低优先级源也可以让后端进入候选集：准入只关心“有没有成功探活”，
+	// 展示优先级由 dash 的 Derive 决定。
+	for _, src := range []HealthSource{SourceExecutorDialin, SourceLeaseProbe, SourceRelayView} {
+		e := bySrc[src]
+		if e == nil || !e.seen || !e.ok || !e.invalidAt.IsZero() {
+			continue
+		}
+		if now.Sub(e.at) <= fresh {
+			return true
+		}
+	}
+	return false
+}
+
+// Invalidated 报告后端是否仍带失效凭据。
+func (p *ProbeLedger) Invalidated(backend string) bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, e := range p.byKey[backend] {
+		if !e.invalidAt.IsZero() {
+			return true
+		}
+	}
+	return false
+}
+
+// probePassedCandidates 在 admission 入口收敛候选集：带租约的后端必须有
+// 一次探活通过；离线后端在 dash 置灰可见，但不进候选、不排队等它上线。
+func probePassedCandidates(cands []Candidate) []Candidate {
+	out := make([]Candidate, 0, len(cands))
+	for _, c := range cands {
+		if c.IsLeasedRuntime() && !c.Healthy {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out
 }

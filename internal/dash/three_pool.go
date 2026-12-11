@@ -201,6 +201,18 @@ type LeaseDetail struct {
 	Site         string          `json:"site,omitempty"`
 	QueueLatency string          `json:"queue_latency,omitempty"`
 	Register     *RegisterTriple `json:"register,omitempty"`
+
+	// 稳定身份卡（P0）：主键不含 host；host 只做小字副标。
+	IdentityKey  string `json:"identity_key,omitempty"`
+	AccountAlias string `json:"account_alias,omitempty"`
+	LeaseIDShort string `json:"lease_id_short,omitempty"`
+	HostHex      string `json:"host_hex,omitempty"`
+	Region       string `json:"region,omitempty"`
+	IsOnline     bool   `json:"is_online,omitempty"` // 派生值，不落快照
+	OnlineSource string `json:"online_source,omitempty"`
+	LastSeenAt   int64  `json:"last_seen_at,omitempty"`
+	OfflineForS  int64  `json:"offline_for_s,omitempty"`
+	NeedsConfirm bool   `json:"needs_confirm,omitempty"`
 }
 
 type FloorContrib struct {
@@ -486,6 +498,12 @@ type leaseRow struct {
 
 func detailFor(source string, l leaseRow, p leaseParamsFile, marker SentinelMarker) LeaseDetail {
 	d := LeaseDetail{Source: source, Account: l.Account, Backend: l.Backend, Status: l.Status, Role: l.Role, ExpiresAt: l.ExpiresAt, Draining: l.Draining, Degraded: l.Degraded, Updated: l.Updated, Site: l.Site}
+	id := MakeLeaseIdentity(l.Kind, l.Site, l.Account, l.Backend, l.ID, "")
+	if id.Provider == "" {
+		id.Provider = source
+	}
+	d.IdentityKey, d.AccountAlias, d.LeaseIDShort, d.Region = id.Key(), id.AccountAlias, id.LeaseIDShort, id.Region
+	d.Account = id.AccountAlias
 	if sl := marker.sentinelFor(l.ID); sl != nil {
 		d.Sentinel = true
 		d.SentinelMode = sentinelModeText(sl.Mode)

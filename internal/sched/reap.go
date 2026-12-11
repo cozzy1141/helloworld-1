@@ -1780,3 +1780,156 @@ func (s *reapState) save(path string, groups []*reapGroup, now time.Time) error 
 	}
 	return os.Rename(name, path)
 }
+
+// ——— 租约回收守卫（P0-4）———
+//
+// 有活会话绑定的租约默认不回收、不删。要连会话一起迁移，必须同时给出
+// 显式 cascade=true 与二次确认 token；两者缺一即阻断，并留下可审计原因。
+// 每次级联迁移消耗一份会话迁移预算，预算耗尽后剩下的租约同样阻断。
+
+// SessionBinding 是一条活会话到租约的绑定。
+type SessionBinding struct {
+	SessionID string `json:"session_id"`
+	Backend   string `json:"backend,omitempty"`
+	LeaseKey  string `json:"lease_key,omitempty"`
+}
+
+// MigrationBudget 是一次回收演练允许级联迁移的额度。
+type MigrationBudget struct {
+	MaxPerCycle int `json:"max_per_cycle"`
+	Used        int `json:"used,omitempty"`
+}
+
+// Available 返回剩余额度。
+func (b *MigrationBudget) Available() int {
+	if b == nil {
+		return 0
+	}
+	n := b.MaxPerCycle - b.Used
+	if n < 0 {
+		return 0
+	}
+	return n
+}
+
+// Consume 消耗一个额度；返回 false 表示预算不足。
+func (b *MigrationBudget) Consume() bool {
+	if b == nil || b.Available() <= 0 {
+		return false
+	}
+	b.Used++
+	return true
+}
+
+// ReclaimOptions 是回收一次租约的显式选项。
+type ReclaimOptions struct {
+	Cascade      bool             // 显式级联：连活会话一起迁移
+	ConfirmToken string           // 二次确认 token
+	Budget       *MigrationBudget // 会话迁移预算（nil=不允许级联）
+}
+
+// LeaseReclaimGuard 把活会话绑定与回收选项绑在一起。
+type LeaseReclaimGuard struct {
+	Bindings map[string][]SessionBinding // lease key → 活会话
+	Opts     ReclaimOptions
+	// ConfirmExpected 为空时任何非空 ConfirmToken 都算二次确认；
+	// 设置了则必须严格相等（演练里由调用方下发）。
+	ConfirmExpected string
+}
+
+// CanReclaim 给出一条租约能否回收，以及阻断原因。
+func (g LeaseReclaimGuard) CanReclaim(key string) (bool, string) {
+	bindings := g.Bindings[key]
+	if len(bindings) == 0 {
+		return true, ""
+	}
+	if !g.Opts.Cascade {
+		return false, fmt.Sprintf("lease %s 绑定了 %d 条活会话；默认不回收，需显式 cascade + 二次确认", key, len(bindings))
+	}
+	if strings.TrimSpace(g.Opts.ConfirmToken) == "" {
+		return false, fmt.Sprintf("lease %s 级联回收缺二次确认 token", key)
+	}
+	if g.ConfirmExpected != "" && g.Opts.ConfirmToken != g.ConfirmExpected {
+		return false, fmt.Sprintf("lease %s 二次确认 token 不匹配", key)
+	}
+	if g.Opts.Budget == nil {
+		return false, fmt.Sprintf("lease %s 级联回收缺会话迁移预算", key)
+	}
+	if g.Opts.Budget.Available() <= 0 {
+		return false, fmt.Sprintf("lease %s 级联回收超出本次会话迁移预算", key)
+	}
+	return true, ""
+}
+
+// leaseReclaimCandidate 判断一条租约是否已到回收时机（不看会话绑定）。
+func leaseReclaimCandidate(l ColabLease, now time.Time) bool {
+	s := strings.ToLower(strings.TrimSpace(l.Status))
+	switch s {
+	case "reclaiming", "reclaimed", "released", "stopped", "lost", "expired":
+		return true
+	}
+	return l.ExpiresAt > 0 && l.ExpiresAt <= now.Unix()
+}
+
+// ReapColabLeasesWithGuard 按守卫回收租约：返回被回收的 key 与被阻断的 key/原因。
+// 不改原文件，由调用方在持有锁时把结果写回。
+func ReapColabLeasesWithGuard(f *colabLeaseFile, now time.Time, guard LeaseReclaimGuard) (reclaimed []string, blocked []string) {
+	if f == nil {
+		return nil, nil
+	}
+	kept := make([]ColabLease, 0, len(f.Leases))
+	for _, l := range f.Leases {
+		key := strings.TrimSpace(l.Backend)
+		if key == "" {
+			key = strings.TrimSpace(l.Relay)
+		}
+		if key == "" {
+			key = l.ID
+		}
+		if !leaseReclaimCandidate(l, now) {
+			kept = append(kept, l)
+			continue
+		}
+		ok, why := guard.CanReclaim(key)
+		if !ok {
+			blocked = append(blocked, why)
+			kept = append(kept, l)
+			continue
+		}
+		if len(guard.Bindings[key]) > 0 {
+			// 有活会话的级联回收才消耗迁移预算。
+			guard.Opts.Budget.Consume()
+		}
+		reclaimed = append(reclaimed, key)
+	}
+	f.Leases = kept
+	return reclaimed, blocked
+}
+
+// ReapColabLeasesWithGuard 是 Manager 侧的守卫入口：把内存租约视图转成
+// 一次带守卫的回收演练，回收结果同步回 m.Colab.Leases。默认不级联、不确认
+// 时一条有活会话的租约都不会删。
+func (m *Manager) ReapColabLeasesWithGuard(now time.Time, guard LeaseReclaimGuard) (reclaimed []string, blocked []string) {
+	if m == nil || m.Colab == nil {
+		return nil, nil
+	}
+	f := &colabLeaseFile{Version: 1, Leases: make([]ColabLease, 0, len(m.Colab.Leases))}
+	keys := make([]string, 0, len(m.Colab.Leases))
+	backendByKey := make(map[string]string, len(m.Colab.Leases))
+	for k, l := range m.Colab.Leases {
+		f.Leases = append(f.Leases, l)
+		keys = append(keys, k)
+		backendByKey[k] = l.Backend
+	}
+	reclaimed, blocked = ReapColabLeasesWithGuard(f, now, guard)
+	reclaimedSet := make(map[string]bool, len(reclaimed))
+	for _, k := range reclaimed {
+		reclaimedSet[k] = true
+	}
+	for _, k := range keys {
+		if reclaimedSet[k] || reclaimedSet[backendByKey[k]] {
+			delete(m.Colab.Leases, k)
+		}
+	}
+	return reclaimed, blocked
+}

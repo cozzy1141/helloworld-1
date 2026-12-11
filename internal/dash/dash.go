@@ -125,6 +125,29 @@ type Backend struct {
 	// RelayReject 是 relay 回报的最近一次 REGISTER 被拒原因（该后端）。
 	RelayReject   string `json:"relay_reject,omitempty"`
 	RelayRejectAt int64  `json:"relay_reject_at,omitempty"`
+
+	// —— 稳定身份卡（P0）——
+	// IdentityKey = provider/region/账号别名/租约短 id；host hex 只做小字副标。
+	IdentityKey          string `json:"identity_key,omitempty"`
+	AccountAlias         string `json:"account_alias,omitempty"`
+	AccountAliasFallback bool   `json:"account_alias_fallback,omitempty"`
+	LeaseIDShort         string `json:"lease_id_short,omitempty"`
+	HostHex              string `json:"host_hex,omitempty"`
+	// Online/OnlineSource/LastSeenAt/OfflineForS 是三源派生值，不落快照。
+	Online        bool   `json:"online,omitempty"`
+	OnlineSource  string `json:"online_source,omitempty"`
+	LastSeenAt    int64  `json:"last_seen_at,omitempty"`
+	OfflineForS   int64  `json:"offline_for_s,omitempty"`
+	HealthPending bool   `json:"health_pending,omitempty"`
+	ProbeOK       bool   `json:"probe_ok,omitempty"` // 本次有成功探活落地（首帧覆盖判断用）
+	// —— 首帧快照（P3）——
+	NeedsConfirm   bool `json:"needs_confirm,omitempty"`   // 快照旧值，待后台重探确认
+	SnapshotBacked bool `json:"snapshot_backed,omitempty"` // 该卡来自首帧快照
+	// Version 是执行端自报版本（首帧字段之一）；Serviceable/FreeSessions
+	// 是渲染派生值，只算不进快照。
+	Version      string `json:"version,omitempty"`
+	FreeSessions int    `json:"free_sessions,omitempty"`
+	Serviceable  bool   `json:"serviceable,omitempty"`
 }
 
 // Viewer 是当前访问者的身份信息，下发到前端做权限控制。
@@ -292,6 +315,11 @@ type Config struct {
 	AgentOpsPath string
 	// AgentStatusPath 是 reconcile/status 写回的状态文件（面板只读）。
 	AgentStatusPath string
+
+	// FirstFramePath 是首帧快照落盘路径。空表示不启用首帧旧值回填。
+	FirstFramePath string
+	// FirstFrameConfirmAfter 是快照条目保持可信的时长；超过则标待确认。
+	FirstFrameConfirmAfter time.Duration
 }
 
 // Collector 定时采集并保留环形历史。
@@ -316,6 +344,10 @@ type Collector struct {
 	// 这里只留一份内存快照，不落盘、不进曲线，避免两套历史互相打架。
 	profMu   sync.Mutex
 	profiles map[string]profileSample
+
+	// health 保存 relay_view/lease_probe/executor_dialin 三源证据；在线态
+	// 每次 Derive，不缓存布尔值。
+	health HealthLedger
 
 	// threePoolMu 保护三池页的 60 秒缓存。三池采集读多个状态文件，
 	// 页面请求只拿缓存副本，避免并发 Refresh 或调用方改写缓存。
