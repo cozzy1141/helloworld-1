@@ -64,6 +64,13 @@ type Backend struct {
 	ProcsTotal int          `json:"procs_total"`
 	ProcsErr   string       `json:"procs_err"`
 
+	// ProbeTS/Fresh 是探活分级（probe_tier.go）的采样痕迹：
+	// ProbeTS 是这张卡片最近一次真采样的 Unix 秒，0 表示从未采过；
+	// Fresh 表示这一轮真的打了请求（曲线追加一个点），false 表示本轮
+	// 用上一轮样本回填（档位未到点）。增量推送靠它决定要不要补趋势点。
+	ProbeTS int64 `json:"probe_ts,omitempty"`
+	Fresh   bool  `json:"fresh,omitempty"`
+
 	// —— 动态执行端卡片 ——
 	// Kind 区分卡片来源：空 = backends.json 的传统卡片；"colab" = 一条
 	// Colab 租约；"server" = 一台常驻服务器执行端。前端据此选择渲染方式，
@@ -170,7 +177,10 @@ type Viewer struct {
 
 // Snapshot 是一次完整采集的结果。
 type Snapshot struct {
-	TS         int64                `json:"ts"`
+	TS int64 `json:"ts"`
+	// Rev 是结构性状态指纹的递增号（event_push.go）。客户端把上一轮的 rev
+	// 带在 ?rev= 里，服务端据此决定推全量还是增量。
+	Rev        int64                `json:"rev"`
 	Version    string               `json:"version"`
 	Backends   []Backend            `json:"backends"`
 	Queue      QueueState           `json:"queue"`
@@ -320,6 +330,10 @@ type Config struct {
 	FirstFramePath string
 	// FirstFrameConfirmAfter 是快照条目保持可信的时长；超过则标待确认。
 	FirstFrameConfirmAfter time.Duration
+
+	// ProbeTiers 是探活分级策略（probe_tier.go）。nil 表示不启用分级，
+	// 保持改动前的“每轮全量 5s 采集”（单测与 -probe-tiers=off 走这条）。
+	ProbeTiers *ProbeTierPolicy
 }
 
 // Collector 定时采集并保留环形历史。
@@ -356,6 +370,40 @@ type Collector struct {
 	threePoolCachedAt time.Time
 	threePoolNow      func() time.Time
 	threePoolCollect  func() (*ThreePoolState, error)
+
+	// gate 是探活分级门（probe_tier.go）；nil 表示未启用分级。
+	gate *probeGate
+	// sysSamples/procsSamples 缓存未到点轮次的画像与进程表，避免慢档
+	// 后端在面板上变成空卡片。sampleMu 保护这两个 map。
+	sampleMu     sync.Mutex
+	sysSamples   map[string]sysSample
+	procsSamples map[string]procsSample
+	// cardsNow/cardsPrev 是动态卡片（colab/server）上一轮与本轮的探活结果，
+	// 供未到点轮次回填（carryPrevCard）。
+	cardsNow  map[string]Backend
+	cardsPrev map[string]Backend
+
+	// 事件化推送（event_push.go）：eventMu 保护 rev/sig。
+	eventMu  sync.Mutex
+	rev      int64
+	sig      uint64
+	sigValid bool
+	// 推送计数用原子操作，避免在 Handler 里抢 eventMu。
+	fullPushes     int64
+	heartbeats     int64
+	fullBytes      int64
+	heartbeatBytes int64
+}
+
+// sysSample / procsSample 是分级采样缓存。
+type sysSample struct {
+	sys proto.SysInfo
+	at  time.Time
+}
+
+type procsSample struct {
+	procs proto.Procs
+	at    time.Time
 }
 
 // principalFrom 从请求上下文取认证主体。
@@ -388,6 +436,10 @@ func New(rt *router.Router, cfg Config) *Collector {
 	c.threePoolCollect = func() (*ThreePoolState, error) {
 		return collectThreePool(c.cfg, c.cfg.SchedPolicyPath, nil), nil
 	}
+	if cfg.ProbeTiers != nil {
+		pol := cfg.ProbeTiers.normalized()
+		c.gate = newProbeGate(pol)
+	}
 	// 起始指纹：构造时的 Router 刚从同一份文件加载，不必再 Reload 一次。
 	for _, kind := range []string{"backends", "sched"} {
 		if st, err := fileStampOf(c.configPath(kind)); err == nil {
@@ -411,6 +463,7 @@ func (c *Collector) Snapshot() Snapshot {
 	defer c.mu.RUnlock()
 	out := Snapshot{
 		TS:           c.snap.TS,
+		Rev:          c.snap.Rev,
 		Version:      c.snap.Version,
 		HistoryErr:   c.snap.HistoryErr,
 		Queue:        c.snap.Queue,
@@ -489,6 +542,14 @@ func (c *Collector) Run(ctx context.Context, interval time.Duration) {
 	if interval <= 0 {
 		interval = 5 * time.Second
 	}
+	// 采集间隔就是“最快刷新粒度”：-interval 被调得比 critical 档大时，
+	// 关键后端的变更→显示会退化到采集间隔。这里只说一声，不默默改配置。
+	if g := c.probeGateOf(); g != nil {
+		if crit := g.policy.Interval(ProbeTierCritical); interval > crit {
+			fmt.Fprintf(os.Stderr, "dash: 采集间隔 %s 大于 critical 档 %s，关键后端显示延迟会受采集间隔限制\n",
+				interval, crit)
+		}
+	}
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	st := time.NewTicker(configSyncInterval)
@@ -511,8 +572,17 @@ func (c *Collector) Run(ctx context.Context, interval time.Duration) {
 }
 
 // Refresh 采集一轮：容量来自 router 的健康缓存，画像/进程现拉。
+//
+// 启用探活分级（probe_tier.go）时，只有到点的后端才真发请求：健康检查走
+// Router.AllDue，画像/进程表用上一轮样本回填，卡片上带 Fresh=false。
 func (c *Collector) Refresh(ctx context.Context) Snapshot {
-	rows := c.rt.All(ctx)
+	rows, _, due := c.probeRows(ctx)
+	freshRow := func(name string) bool {
+		if due == nil {
+			return true // 未启用分级：保持改动前的每轮全量采样
+		}
+		return due[name]
+	}
 	byName := make(map[string]router.Row, len(rows))
 	for _, r := range rows {
 		byName[r.Backend.Name] = r
@@ -531,6 +601,7 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 	relayState := c.collectRelay()
 	execs := loadExecutorsReadOnly(c.cfg.ExecutorsPath)
 	proxy := loadProxyStatusReadOnly(c.cfg.ProxyStatusPath)
+	c.beginCardRound()
 	colabCards, colabNames := c.collectColabCards(ctx, schedState, proxy, relayState)
 	serverCards, serverNames := c.collectServerCards(ctx, relayState, execs, colabNames)
 	// discovery 视图：每 provider 一份 status 文件展开成卡片；同名已被
@@ -580,6 +651,8 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 			continue
 		}
 		row := byName[b.Name]
+		isFresh := freshRow(b.Name)
+		sys, sysAt, sysFresh := c.sampleSys(ctx, row, isFresh)
 		e := Backend{
 			Name:         b.Name,
 			URL:          b.URL,
@@ -592,8 +665,10 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 			MaxSessions:  row.Health.MaxSessions,
 			SessionIdleS: row.Health.SessionIdleS,
 			Note:         row.Health.ErrText,
-			Sys:          c.sysFor(ctx, row),
+			Sys:          sys,
 			Priority:     b.Priority,
+			Fresh:        sysFresh,
+			ProbeTS:      sysAt,
 		}
 		if e.Local {
 			e.Note = "本机执行"
@@ -620,10 +695,17 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 
 		// 画像都拿不到就别再问进程表了，省一个超时等待。
 		if e.Sys.OK && c.cfg.ProcsLimit > 0 {
-			pr := c.procsFor(ctx, row)
-			e.Procs = pr.List
-			e.ProcsTotal = pr.Total
-			e.ProcsErr = pr.ErrText
+			if sysFresh {
+				pr, _ := c.sampleProcs(ctx, row)
+				e.Procs = pr.List
+				e.ProcsTotal = pr.Total
+				e.ProcsErr = pr.ErrText
+			} else if pr, ok := c.cachedProcs(b.Name); ok {
+				// 未到点：用上一轮的进程表，不重打请求。
+				e.Procs = pr.List
+				e.ProcsTotal = pr.Total
+				e.ProcsErr = pr.ErrText
+			}
 			if e.Procs == nil {
 				e.Procs = []proto.Proc{}
 			}
@@ -702,7 +784,9 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 	c.mu.Lock()
 	for i := range out.Backends {
 		e := &out.Backends[i]
-		if e.Sys.OK {
+		// 只有本轮真采的样本才进趋势：慢档后端回填的旧样本再追加一次
+		// 会在曲线上造出“同一秒两个点”的假台阶。
+		if e.Sys.OK && e.Fresh {
 			s := Sample{TS: out.TS, MemUsed: e.Sys.MemUsedP, SwapUsed: e.Sys.SwapUsedM,
 				Load1: e.Sys.Load1, Procs: e.Sys.Procs}
 			h := append(c.ring[e.Name], s)
@@ -719,8 +803,11 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 		c.hist.compact(c.ring)
 	}
 	out.HistoryErr = c.hist.errText()
+	// 事件化推送：结构性状态变了才推下一份全量（event_push.go）。
+	out.Rev, _ = c.noteStateSignature(out)
 	c.snap = out
 	c.mu.Unlock()
+	c.maybeLogProbeStats()
 
 	// 不能在持写锁时调 Snapshot：RWMutex 不可重入，会自己把自己锁死。
 	return c.Snapshot()
@@ -808,9 +895,28 @@ func (c *Collector) Handler(authSpec string) http.Handler {
 		p := strings.TrimSuffix(raw, "/")
 		switch {
 		case strings.HasSuffix(p, "/api/state"):
-			snap := c.Snapshot()
-			snap.Me = c.viewerOf(r)
-			writeJSON(w, snap)
+			// 事件化推送：带上一轮 rev 且状态未变时只回增量（heartbeat），
+			// 首屏/rev 不匹配/?full=1 时回全量。见 event_push.go。
+			payload, full := c.stateResponse(stateRevParam(r), r.URL.Query().Get("full") != "", c.viewerOf(r))
+			b, err := json.Marshal(payload)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			if full {
+				c.countFullPush(len(b))
+			} else {
+				c.countHeartbeat(len(b))
+			}
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			_, _ = w.Write(b)
+		case strings.HasSuffix(p, "/api/dash/probe-stats"):
+			// 探活分级 + 事件化推送的计数口径（复测用）。
+			writeJSON(w, struct {
+				ProbeStats
+				StatePushes StatePushStats `json:"state_pushes"`
+			}{ProbeStats: c.ProbeStats(), StatePushes: c.StatePushStats()})
 		case strings.HasSuffix(p, "/api/kill"):
 			c.handleKill(w, r)
 		case strings.HasSuffix(p, "/api/sessions"):

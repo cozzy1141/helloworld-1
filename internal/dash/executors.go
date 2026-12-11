@@ -788,8 +788,19 @@ func (c *Collector) collectColabCards(ctx context.Context, st *SchedState, proxy
 			mergeFirstFrame(cards, snap, now, c.cfg.FirstFrameConfirmAfter)
 		}
 	}
+	// 探活分级（probe_tier.go）：只探本轮到点的卡片；未到点的用上一轮
+	// 已经落地的探活结果重画（不发请求，数字最多旧一个档位间隔）。
 	if len(targets) > 0 {
-		health := probeHealthTargets(ctx, targets, leaseProbeTimeout)
+		dueTargets := make([]healthTarget, 0, len(targets))
+		for _, t := range targets {
+			if c.cardDue(t.name, "colab", 0, now) {
+				dueTargets = append(dueTargets, t)
+			}
+		}
+		health := probeHealthTargets(ctx, dueTargets, leaseProbeTimeout)
+		for name, h := range health {
+			c.cardObserved(name, "colab", 0, h, now)
+		}
 		for i := range cards {
 			if h, ok := health[cards[i].Name]; ok {
 				var gen uint64
@@ -802,7 +813,16 @@ func (c *Collector) collectColabCards(ctx context.Context, st *SchedState, proxy
 					gen = uint64(l.Generation)
 				}
 				c.applyHealthVersioned(&cards[i], h, gen, 0)
+				cards[i].Fresh = true
+			} else {
+				// 未到点：把上一轮的探活字段搬回来，不发请求。
+				c.carryPrevCard(&cards[i])
 			}
+		}
+	}
+	for i := range cards {
+		if !cards[i].Fresh {
+			c.carryPrevCard(&cards[i])
 		}
 	}
 	for i := range cards {
@@ -836,6 +856,7 @@ func (c *Collector) collectColabCards(ctx context.Context, st *SchedState, proxy
 		sortFirstFrameCards(ff)
 		_, _, _ = WriteFirstFrameSnapshot(c.cfg.FirstFramePath, ff)
 	}
+	c.storeCards(cards)
 	return cards, names
 }
 
@@ -967,7 +988,18 @@ func (c *Collector) collectServerCards(ctx context.Context, relay *RelayState, e
 		}
 	}
 	if len(targets) > 0 {
-		health := probeHealthTargets(ctx, targets, leaseProbeTimeout)
+		nowSrv := time.Now()
+		dueTargets := make([]healthTarget, 0, len(targets))
+		for _, t := range targets {
+			prio := legacy[t.name].Priority
+			if c.cardDue(t.name, "server", prio, nowSrv) {
+				dueTargets = append(dueTargets, t)
+			}
+		}
+		health := probeHealthTargets(ctx, dueTargets, leaseProbeTimeout)
+		for name, h := range health {
+			c.cardObserved(name, "server", legacy[name].Priority, h, nowSrv)
+		}
 		for i := range cards {
 			if h, ok := health[cards[i].Name]; ok {
 				declaredMax := cards[i].MaxSessions
@@ -977,6 +1009,10 @@ func (c *Collector) collectServerCards(ctx context.Context, relay *RelayState, e
 				if declaredMax > 0 {
 					cards[i].MaxSessions = declaredMax
 				}
+				cards[i].Fresh = true
+			} else {
+				// 未到点：用上一轮探活结果重画，不发请求。
+				c.carryPrevCard(&cards[i])
 			}
 		}
 	}
@@ -985,5 +1021,6 @@ func (c *Collector) collectServerCards(ctx context.Context, relay *RelayState, e
 			applyRelayState(&cards[i], bs)
 		}
 	}
+	c.storeCards(cards)
 	return cards, names
 }

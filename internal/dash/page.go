@@ -2340,6 +2340,44 @@ body.modal-open .content{overflow:hidden}
   }
 
   var timer=null,fails=0,inflight=false,spyTick=false,lastActiveSec='';
+  // 事件化推送（阶段 4）：lastState 保存最近一份全量快照，stateRev 是它的
+  // 结构性状态版本。轮询带上 rev，服务端状态未变时只回增量（unchanged:true），
+  // 客户端把增量合进 lastState 再重绘——曲线仍然每轮刷新，全量不再重发。
+  var lastState=null,stateRev=0;
+  function applyDelta(s,d){
+    if(!s) return;
+    if(d.ts) s.ts=d.ts;
+    if(d.queue) s.queue=d.queue;
+    if(d.providers) s.providers=d.providers;
+    if(d.sched_live&&s.sched){
+      var sl=d.sched_live;
+      ['working_mb','headroom_mb','mem_avail_mb','pressure_full10','local_cli','local_adapters'].forEach(function(k){
+        if(sl[k]!==undefined) s.sched[k]=sl[k];
+      });
+    }
+    if(d.relay_live&&s.relay){s.relay.updated=d.relay_live.updated;s.relay.stale=d.relay_live.stale}
+    var by={};(s.backends||[]).forEach(function(b){by[b.name]=b});
+    (d.backends||[]).forEach(function(m){
+      var b=by[m.name]; if(!b) return;
+      ['ok','online','latency_ms','active','sessions','max_jobs','max_sessions','session_idle_s',
+       'note','err','probe_ok','free_sessions','serviceable','last_seen_at','offline_for_s',
+       'state','state_text','probe_err','profile_age_s','load1','cpu','mem_total_mb',
+       'mem_avail_mb','mem_pct','remaining_s','procs_total','probe_ts'].forEach(function(k){
+        if(m[k]!==undefined) b[k]=m[k];
+      });
+      if(m.sys_ok!==undefined&&b.sys){
+        b.sys.ok=m.sys_ok;b.sys.mem_used_pct=m.mem_used_pct;b.sys.swap_used_mb=m.swap_used_mb;
+        b.sys.load1=m.sys_load1;b.sys.load5=m.sys_load5;b.sys.cpu=m.sys_cpu;
+        b.sys.disk_used_pct=m.disk_used_pct;b.sys.home_free_mb=m.home_free_mb;b.sys.procs=m.sys_procs;
+      }
+      // 本轮真采过样本才补趋势点，避免同一秒两个点（探活分级的慢档）。
+      if(m.fresh&&b.sys&&b.sys.ok){
+        var h=b.history||(b.history=[]);
+        h.push({ts:m.probe_ts,mem:m.mem_used_pct,swap:m.swap_used_mb,load:m.sys_load1,procs:m.sys_procs});
+        if(h.length>90) h.splice(0,h.length-90);
+      }
+    });
+  }
   function schedule(ms){
     clearTimeout(timer);
     if(document.hidden) return;
@@ -2352,9 +2390,17 @@ body.modal-open .content{overflow:hidden}
     var btn=$('#refresh');
     if(btn){btn.disabled=true;btn.classList.add('spin')}
     try{
-      var r=await fetch('api/state',{cache:'no-store'});
+      var r=await fetch('api/state'+(stateRev?('?rev='+stateRev):''),{cache:'no-store'});
       if(!r.ok) throw new Error('HTTP '+r.status);
       var st=await r.json();
+      if(st&&st.unchanged){
+        // 状态没变：服务端只回增量。手上没有全量快照时不猜，立刻重拉全量。
+        if(lastState){applyDelta(lastState,st);st=lastState;}
+        else{stateRev=0;schedule(50);return}
+      }else{
+        lastState=st;
+        stateRev=Number(st.rev)||0;
+      }
       fails=0;
       notice.hidden=true;
       render(st);

@@ -30,12 +30,21 @@
 ```
 codeg ─► pi-acp ─► bridge shim ──HTTP/WS(HMAC)──► relay :19001 ══ 隧道流 ══► 执行端 serve
                     (每会话一进程)                 relay :18880 ◄─ WSS 注册 ─┘ (经 nginx:443)
-bridge dash ─ 每 5s 轮询 health/sysinfo/procs ──► 同一条隧道
+bridge dash ─ 每 5s 一轮：关键后端全采，慢档后端按档位回填 ──► 同一条隧道
 ```
 
 约 1.7 万行 Go，唯一外部依赖 `gorilla/websocket`。外围模块（auth / archive / pathmap /
 sessionfile / sessionlog / sysprobe / dash）结构清晰且有单测；**问题集中在数据面核心**：
 `tunnel`（零测试）、`relay`、执行端会话引擎、shim 的会话泵。
+
+> 探活分级（阶段 4）：dash 的采集轮次仍是 5s，但**只有到点的后端才真的打
+> health/sysinfo/procs**。backends.json 的 `priority >= 20` 为 critical（5s）、
+> `10..19` 为 normal（15s）、其余为 low（30s），colab 租约卡先命中 low；
+> 到点规则、容差与权重见 `internal/dash/probe_tier.go`，可用 `-probe-tiers`
+> JSON 覆盖（`off` 回滚成改动前的每轮全量采集）。与此同时 `/api/state` 改为
+> 事件化推送：状态指纹（后端 ok/note/err、租约、relay 组、任务历史…）不变时
+> 只回增量（`unchanged:true` + 曲线指标 + 队列/水位），指纹变化或首屏才回全量。
+> 复测口径见 `BACKTEST-phase4.md`。
 
 ### 2.2 实测发现的问题
 

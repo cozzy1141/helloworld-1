@@ -350,13 +350,9 @@ func (r *Router) healthy(ctx context.Context, b client.Backend) (client.Health, 
 	now := time.Now()
 	r.mu.Lock()
 	// 失败冷却：连续失败达到阈值后，冷却期内直接判不健康、跳过探测。
-	if fs, ok := r.failures[b.Name]; ok && !fs.cooldownUntil.IsZero() && now.Before(fs.cooldownUntil) {
+	if h, cooling := r.cooldownHealthLocked(b.Name, now); cooling {
 		r.mu.Unlock()
-		errText := "failure cooldown until " + fs.cooldownUntil.Format(time.RFC3339)
-		if fs.lastErr != "" {
-			errText = fs.lastErr + " (" + errText + ")"
-		}
-		return client.Health{OK: false, Name: b.Name, ErrText: errText}, false
+		return h, false
 	}
 	if c, ok := r.cache[b.Name]; ok && time.Since(c.at) < time.Duration(r.cfg.HealthTTLS)*time.Second {
 		r.mu.Unlock()
@@ -397,6 +393,24 @@ func (r *Router) healthy(ctx context.Context, b client.Backend) (client.Health, 
 	st.okStreak = 0
 	r.noteFailureLocked(b.Name, h.ErrText, time.Now())
 	return h, false
+}
+
+// cooldownHealthLocked 合成失败冷却期的健康值。第二个返回值表示“正处于
+// 冷却期”（调用方要跳过探测）。调用方必须持有 r.mu。
+//
+// 抽出来是为了让“不发起探测、只读缓存”的路径（AllDue 的非到点后端）与
+// healthy 的冷却判定完全一致：否则面板上同一个后端会因为走哪条路径而
+// 一个显示冷却错误、一个显示缓存里的旧值。
+func (r *Router) cooldownHealthLocked(name string, now time.Time) (client.Health, bool) {
+	fs, ok := r.failures[name]
+	if !ok || fs.cooldownUntil.IsZero() || !now.Before(fs.cooldownUntil) {
+		return client.Health{}, false
+	}
+	errText := "failure cooldown until " + fs.cooldownUntil.Format(time.RFC3339)
+	if fs.lastErr != "" {
+		errText = fs.lastErr + " (" + errText + ")"
+	}
+	return client.Health{OK: false, Name: name, ErrText: errText}, true
 }
 
 // ResetFailures 清掉某个后端的失败计数与冷却，同时清去抖标记。
@@ -979,6 +993,74 @@ func (r *Router) All(ctx context.Context) []Row {
 		out = append(out, Row{Backend: b, Health: probes[i].h, OK: probes[i].ok})
 	}
 	return out
+}
+
+// AllDue 与 All 相同，但对 due 判定为假的后端不发起任何网络探活，
+// 直接用缓存里的健康快照合成行。
+//
+// 用途：dash 的探活分级（internal/dash 的 probe_tier.go）。dash 按后端
+// 重要性决定“这一轮到点没有”，到点的交给 AllDue 真探（先清掉该后端的
+// 健康缓存，让 healthy 不会因 HealthTTLS 命中旧值），没到点的只读缓存，
+// 于是探活请求量随档位下降。
+//
+// due 为 nil 时退化成 All（全探），语义与调用方未启用分级时一致。
+// 路由决策路径（Candidates/CandidatesFor）不经过这里，判定语义不变。
+func (r *Router) AllDue(ctx context.Context, due func(client.Backend) bool) []Row {
+	if due == nil {
+		return r.All(ctx)
+	}
+	bs := r.ordered()
+	out := make([]Row, len(bs))
+	filled := make([]bool, len(bs))
+	probeIdx := make([]int, 0, len(bs))
+	dueBs := make([]client.Backend, 0, len(bs))
+	for i, b := range bs {
+		if due(b) {
+			probeIdx = append(probeIdx, i)
+			dueBs = append(dueBs, b)
+		}
+	}
+	if len(dueBs) > 0 {
+		// 到点的后端先清健康缓存：healthy 会按 HealthTTLS 复用缓存，
+		// 不清就等不到“真的再探一次”。失败冷却不受影响（healthy 先判冷却）。
+		r.mu.Lock()
+		for _, b := range dueBs {
+			delete(r.cache, b.Name)
+		}
+		r.mu.Unlock()
+		probes := r.probeAll(ctx, dueBs)
+		for j, idx := range probeIdx {
+			out[idx] = Row{Backend: bs[idx], Health: probes[j].h, OK: probes[j].ok}
+			filled[idx] = true
+		}
+	}
+	// 未到点的后端：只读缓存/冷却状态，不发请求。
+	now := time.Now()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i, b := range bs {
+		if !filled[i] {
+			out[i] = r.cachedRowLocked(b, now)
+		}
+	}
+	return out
+}
+
+// cachedRowLocked 用缓存与失败冷却合成一行，不发起任何探活（持锁调用）。
+//
+// 缓存缺失时返回“尚未探活”而不是“在线”：慢档后端刚启动、还没轮到
+// 第一次探活时，面板应该显示未确认，不能凭空给一个绿色。
+func (r *Router) cachedRowLocked(b client.Backend, now time.Time) Row {
+	if b.Local {
+		return Row{Backend: b, Health: client.Health{OK: true, Name: b.Name, Session: true, MaxJobs: b.MaxConcurrent}, OK: true}
+	}
+	if h, cooling := r.cooldownHealthLocked(b.Name, now); cooling {
+		return Row{Backend: b, Health: h, OK: false}
+	}
+	if c, ok := r.cache[b.Name]; ok {
+		return Row{Backend: b, Health: c.h, OK: c.h.OK}
+	}
+	return Row{Backend: b, Health: client.Health{Name: b.Name, ErrText: "尚未探活"}, OK: false}
 }
 
 // Cached 返回最近一次成功探测到的健康快照（不发起探测）。
