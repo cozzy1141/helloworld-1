@@ -39,8 +39,40 @@ OK_STDOUT = (
     "__BRIDGE_STATE__ cached\n"
     "__BRIDGE_BOOTSTRAP__ ok\n"
 )
-PROBE_ALIVE = 'probe\n__BRIDGE_PROBE__ {"alive": true, "output": "bridge serve"}\n'
-PROBE_DEAD = 'probe\n__BRIDGE_PROBE__ {"alive": false, "output": ""}\n'
+def _pi_probe(**kw):
+    doc = {
+        "ok": True, "missing": False, "version": "1.8.0", "expected": "1.8.0",
+        "warning": "", "repair_attempted": False, "repair": "", "repair_ok": False,
+    }
+    doc.update(kw)
+    return "__BRIDGE_PI_PROBE__ " + json.dumps(doc, sort_keys=True) + "\n"
+
+
+PROBE_ALIVE = (
+    'probe\n__BRIDGE_PROBE__ {"alive": true, "serve_alive": true, "output": "bridge serve"}\n'
+    + _pi_probe()
+)
+PROBE_DEAD = (
+    'probe\n__BRIDGE_PROBE__ {"alive": false, "serve_alive": false, "output": ""}\n'
+    + _pi_probe()
+)
+PROBE_PI_MISSING = (
+    'probe\n__BRIDGE_PROBE__ {"alive": false, "serve_alive": true, "output": ""}\n'
+    + _pi_probe(ok=False, missing=True, version="", warning="pi_not_executable")
+)
+PROBE_PI_VERSION_MISMATCH = (
+    'probe\n__BRIDGE_PROBE__ {"alive": true, "serve_alive": true, "output": ""}\n'
+    + _pi_probe(warning="pi_version_mismatch", version="1.7.0")
+)
+PROBE_PI_REPAIRED = (
+    'probe\n__BRIDGE_PROBE__ {"alive": true, "serve_alive": true, "output": ""}\n'
+    + _pi_probe(repair_attempted=True, repair="1.8.0", repair_ok=True)
+)
+PROBE_PI_REPAIR_FAILED = (
+    'probe\n__BRIDGE_PROBE__ {"alive": false, "serve_alive": true, "output": ""}\n'
+    + _pi_probe(ok=False, missing=True, version="", warning="npm-failed",
+                repair_attempted=True, repair="npm-failed", repair_ok=False)
+)
 # 迁移/轮换接管 gate 的假审计返回（只含元数据，无凭据值）。
 STAGING_OK = (
     '__LEASE_STAGING__ {"installed": {"mode": "0o600", "bytes": 397}, '
@@ -1977,6 +2009,7 @@ class BridgeMaintPolicyTest(unittest.TestCase):
         )
         seed_git_cred_source(self.base)
         self.serve_doc = None
+        self.serve_pi_stdout = _pi_probe()
         self.serve_exec_calls: list[dict] = []
         self.exec_calls: list[dict] = []
         self.mgr = el.LeaseManager(
@@ -2009,6 +2042,8 @@ class BridgeMaintPolicyTest(unittest.TestCase):
         if "__BRIDGE_KILLED__" in joined:
             self.serve_doc = None
             return "__BRIDGE_KILLED__ ok\n", "", 0
+        if "__BRIDGE_PI_PROBE__" in joined:
+            return self.serve_pi_stdout, "", 0
         return "", "", 0
 
     def tearDown(self):
@@ -2203,6 +2238,32 @@ class BridgeMaintPolicyTest(unittest.TestCase):
         self.assertEqual(joined, base64.b64encode(blob).decode("ascii"))
         sync_cells = [c for c in self.exec_calls if "__WORKSPACE_SYNC__" in c["code"]]
         self.assertEqual(sync_cells, [], "bridge sync 不得发 kernel sync cell")
+
+
+    def test_bridge_probe_pi_missing_is_not_alive(self):
+        # serve /v1/health 通但 pi 丢了：主路径必须经 serve_exec 验证 pi，
+        # 不能再把空壳租约报 healthy（2026-12-11 根因）。
+        rec = self.mgr.create("primary", async_=False)
+        self._enable_bridge()
+        self.serve_doc = self._healthy_doc(rec)
+        self.serve_pi_stdout = _pi_probe(
+            ok=False, missing=True, version="", warning="pi_not_executable"
+        )
+        self.exec_calls.clear()
+        with mock.patch.object(el.survival_log, "record") as recorded:
+            alive, err, runtime_alive = self.mgr._probe_once(
+                "https://proxy.invalid", PROXY_TOKEN, "kernel-1", TOKEN, "m-s-test",
+                cfg=self.mgr._lease_cfg(rec), lease_id=rec["id"], account="primary",
+            )
+        self.assertFalse(alive)
+        self.assertIn("pi_unhealthy", err)
+        self.assertTrue(runtime_alive, "runtime 仍活着，后续应先重装 pi 而不是杀租约")
+        self.assertEqual(self.exec_calls, [], "bridge 主路径不得发 kernel cell")
+        pi_calls = [c for c in self.serve_exec_calls
+                    if "__BRIDGE_PI_PROBE__" in " ".join(c["argv"])]
+        self.assertEqual(len(pi_calls), 1)
+        events = [c.args[3] for c in recorded.call_args_list]
+        self.assertIn(el.survival_log.EVENT_PI_MISSING, events)
 
 
 class ServeClientTest(unittest.TestCase):
@@ -2791,6 +2852,225 @@ class GitCredPresyncHardenTest(unittest.TestCase):
         self.assertIn("git-credentials", row["error"])
         self.assertEqual(self.rt.allocate_calls, [], "源头缺失时 bootstrap 不得分配 runtime")
         self.assertEqual(self.rt.sessions, [])
+
+
+def _run_pi_probe_template(code, *, pi_exists=True, npm_ok=True, pi_version="1.8.0"):
+    """在控制面用假 subprocess/os 跑渲染后的 pi 探活片段，验证真实模板行为。"""
+    state = {"pi": bool(pi_exists)}
+    real_isfile, real_lexists, real_access = os.path.isfile, os.path.lexists, os.access
+
+    def fake_run(cmd, **_kw):
+        if "pgrep" in cmd:
+            return mock.Mock(returncode=0, stdout="bridge serve -name colab\n", stderr="")
+        if "/usr/local/bin/node" in cmd and "--version" in cmd:
+            return mock.Mock(returncode=0, stdout="v22.23.4\n", stderr="")
+        if "/usr/local/bin/pi" in cmd and "--version" in cmd:
+            if state["pi"]:
+                return mock.Mock(returncode=0, stdout=pi_version + "\n", stderr="")
+            return mock.Mock(returncode=1, stdout="", stderr="not found")
+        if "npm" in cmd and (" i -g " in cmd or " install " in cmd):
+            state["pi"] = bool(npm_ok)
+            return mock.Mock(returncode=0 if npm_ok else 1, stdout="", stderr="")
+        return mock.Mock(returncode=0, stdout="", stderr="")
+
+    def fake_isfile(path):
+        if str(path) == "/usr/local/bin/pi":
+            return state["pi"]
+        if str(path) == "/usr/local/bin/node":
+            return True
+        return real_isfile(path)
+
+    def fake_lexists(path):
+        if str(path) in ("/usr/local/bin/node", "/usr/local/bin/npm", "/usr/local/bin/npx"):
+            return True
+        return real_lexists(path)
+
+    def fake_access(path, mode):
+        if str(path) == "/usr/local/bin/pi":
+            return state["pi"]
+        return real_access(path, mode)
+
+    buf = io.StringIO()
+    with mock.patch("subprocess.run", side_effect=fake_run), \
+            mock.patch.object(os.path, "isfile", side_effect=fake_isfile), \
+            mock.patch.object(os.path, "lexists", side_effect=fake_lexists), \
+            mock.patch.object(os, "access", side_effect=fake_access), \
+            mock.patch.object(os, "makedirs"), \
+            mock.patch("sys.stdout", buf):
+        exec(code, {"__name__": "__probe_pi_test__"})
+    raw = el._marker(buf.getvalue(), "__BRIDGE_PROBE__")
+    probe = json.loads(raw) if raw else {}
+    raw_pi = el._marker(buf.getvalue(), "__BRIDGE_PI_PROBE__")
+    pi = json.loads(raw_pi) if raw_pi else {}
+    return probe, pi
+
+
+class ProbePiTemplateTest(unittest.TestCase):
+    """探活模板本身：pi 在/不在、重装成功/失败的判定必须可离线复现。"""
+
+    def setUp(self):
+        self.cfg = el.LeaseConfig()
+
+    def test_pi_present_reports_alive(self):
+        probe, pi = _run_pi_probe_template(el.build_probe_script(self.cfg))
+        self.assertTrue(probe["alive"])
+        self.assertTrue(probe["serve_alive"])
+        self.assertTrue(pi["ok"])
+        self.assertFalse(pi["missing"])
+        self.assertEqual(pi["version"], "1.8.0")
+
+    def test_pi_missing_reports_not_alive(self):
+        probe, pi = _run_pi_probe_template(
+            el.build_probe_script(self.cfg), pi_exists=False
+        )
+        self.assertFalse(probe["alive"])
+        self.assertTrue(probe["serve_alive"], "serve 还在，只有 pi 丢了")
+        self.assertTrue(pi["missing"])
+        self.assertFalse(pi["ok"])
+
+    def test_pi_version_mismatch_warns_but_stays_alive(self):
+        probe, pi = _run_pi_probe_template(
+            el.build_probe_script(self.cfg), pi_version="1.7.0"
+        )
+        self.assertEqual(pi["warning"], "pi_version_mismatch")
+        self.assertTrue(pi["ok"])
+        self.assertTrue(probe["alive"])
+
+    def test_repair_success_restores_alive(self):
+        probe, pi = _run_pi_probe_template(
+            el.build_probe_script(self.cfg, repair_pi=True), pi_exists=False, npm_ok=True
+        )
+        self.assertTrue(pi["repair_attempted"])
+        self.assertTrue(pi["repair_ok"])
+        self.assertTrue(pi["ok"])
+        self.assertTrue(probe["alive"])
+
+    def test_repair_failure_stays_not_alive(self):
+        probe, pi = _run_pi_probe_template(
+            el.build_probe_script(self.cfg, repair_pi=True), pi_exists=False, npm_ok=False
+        )
+        self.assertTrue(pi["repair_attempted"])
+        self.assertFalse(pi["repair_ok"])
+        self.assertTrue(pi["missing"])
+        self.assertFalse(probe["alive"])
+
+    def test_probe_reuses_bootstrap_install_pi(self):
+        code = el.build_probe_script(self.cfg, repair_pi=True)
+        self.assertIn("def install_pi(node_version):", code)
+        self.assertIn("i -g --prefix /usr/local", code)
+        self.assertIn("REPAIR_PI = True", code)
+
+
+class ProbePiRecoveryTest(unittest.TestCase):
+    """_probe_active：重装成功恢复 / 重装失败 degraded，不误杀租约。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+        self.store = sch.StateStore(self.base / "state.json")
+        self.rt = FakeRuntime()
+        self.cfg = el.LeaseConfig(
+            bridge_url="https://colab.example/dl/bridge/deadbeef",
+            bridge_sha256="deadbeef",
+            ttl_s=3600,
+            monitor_interval_s=0.02,
+            sync_workspace=False,
+            workspace_src_root=str(self.base),
+        )
+        seed_git_cred_source(self.base)
+        self.mgr = el.LeaseManager(
+            self.store,
+            token_for=lambda slug: TOKEN,
+            relay_token=RELAY_TOKEN,
+            config=self.cfg,
+            allocate=self.rt.allocate,
+            start_keepalive=self.rt.start_keepalive,
+            create_session=self.rt.create_session,
+            execute_code=self.rt.execute_code,
+            unassign=self.rt.unassign,
+            allocate_existing=self.rt.allocate_existing,
+        )
+        self.cfg.probe_interval_s = 0.001
+
+    def tearDown(self):
+        self.mgr.shutdown()
+        self._tmp.cleanup()
+
+    def _probe_once(self, rec):
+        live = dict(self.mgr._live[rec["id"]])
+        return self.mgr._probe_once(
+            live.get("proxy_url") or "", live.get("proxy_token") or "",
+            live.get("kernel_id") or "", TOKEN, live.get("endpoint") or "",
+            cfg=self.mgr._lease_cfg(rec), lease_id=rec["id"], account=rec.get("account") or "",
+        )
+
+    def test_pi_missing_not_alive_logs_structured_and_survival(self):
+        rec = self.mgr.create("primary", async_=False)
+        self.rt.probe_stdout = PROBE_PI_MISSING
+        with mock.patch.object(el.survival_log, "record") as recorded:
+            alive, err, runtime_alive = self._probe_once(rec)
+        self.assertFalse(alive)
+        self.assertTrue(runtime_alive)
+        self.assertIn("pi_unhealthy", err)
+        events = [c.args[3] for c in recorded.call_args_list]
+        self.assertIn(el.survival_log.EVENT_PI_MISSING, events)
+        self.assertTrue(all(c.args[0] == "colab" and c.args[2] == rec["id"]
+                            for c in recorded.call_args_list))
+
+    def test_pi_version_mismatch_logs_survival_event(self):
+        rec = self.mgr.create("primary", async_=False)
+        self.rt.probe_stdout = PROBE_PI_VERSION_MISMATCH
+        with mock.patch.object(el.survival_log, "record") as recorded:
+            alive, err, _ = self._probe_once(rec)
+        self.assertTrue(alive)
+        self.assertEqual(err, "")
+        events = [c.args[3] for c in recorded.call_args_list]
+        self.assertIn(el.survival_log.EVENT_PI_VERSION_MISMATCH, events)
+
+    def test_repair_success_recovers_lease(self):
+        rec = self.mgr.create("primary", async_=False)
+        self.rt.probe_stdout = PROBE_PI_REPAIRED
+        seen: list[str] = []
+        orig = self.mgr.execute_code
+
+        def capture(*args, **kwargs):
+            seen.append(args[3])
+            return orig(*args, **kwargs)
+
+        self.mgr.execute_code = capture
+        with mock.patch.object(el.survival_log, "record") as recorded:
+            self.mgr._probe_active(rec, time.time() + 1000)
+        out = self.mgr.get(rec["id"])
+        self.assertEqual(out["status"], el.LEASE_ACTIVE)
+        self.assertEqual(out.get("probe_failures"), 0)
+        self.assertFalse(out.get("degraded"))
+        probes = [c for c in seen if "__BRIDGE_PI_PROBE__" in c]
+        self.assertTrue(probes)
+        self.assertIn("REPAIR_PI = True", probes[0])
+        self.assertIn("install_pi(node_version)", probes[0])
+        events = [c.args[3] for c in recorded.call_args_list]
+        self.assertIn(el.survival_log.EVENT_PI_REPAIRED, events)
+
+    def test_repair_failure_degrades_without_killing_lease(self):
+        rec = self.mgr.create("primary", async_=False)
+        self.rt.probe_stdout = PROBE_PI_REPAIR_FAILED
+        boots_before = len([e for e in self.rt.execs if "__BRIDGE_BOOTSTRAP__" in e["code"]])
+        with mock.patch.object(el.survival_log, "record") as recorded:
+            self.mgr._probe_active(rec, time.time() + 1000)
+            mid = self.mgr.get(rec["id"])
+            self.assertEqual(mid.get("probe_failures"), 1)
+            self.assertFalse(mid.get("degraded"))
+            self.mgr._probe_active(mid, time.time() + 2000)
+        out = self.mgr.get(rec["id"])
+        self.assertEqual(out["status"], el.LEASE_ACTIVE, "pi 缺失不能立即杀租约")
+        self.assertTrue(out.get("degraded"))
+        self.assertEqual(out.get("probe_failures"), 2)
+        boots_after = len([e for e in self.rt.execs if "__BRIDGE_BOOTSTRAP__" in e["code"]])
+        self.assertEqual(boots_after, boots_before, "pi 故障不应误触发 serve 原地重启")
+        events = [c.args[3] for c in recorded.call_args_list]
+        self.assertIn(el.survival_log.EVENT_PI_REPAIR_FAILED, events)
+        self.assertIn(el.survival_log.EVENT_PI_MISSING, events)
+        self.assertIn(el.survival_log.EVENT_PI_DEGRADED, events)
 
 
 if __name__ == "__main__":

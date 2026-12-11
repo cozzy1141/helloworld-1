@@ -59,6 +59,7 @@ from colab_templates import (
     _BLOCKING_WAIT_TEMPLATE,
     _BOOTSTRAP_TEMPLATE,
     _KILL_TEMPLATE,
+    _PI_PROBE_TEMPLATE,
     _PROBE_TEMPLATE,
 )
 
@@ -111,6 +112,12 @@ BOOTSTRAP_TIMEOUT_S = 900
 #: 探活参数可由 COLAB_LEASE_PROBE_* 环境变量覆盖（见 config.py）；非法值
 #: 在 import 时即抛 ValueError，不带病启动。
 PROBE_TIMEOUT_S = config.probe_timeout_s()
+#: pi 验证与自愈独立超时：check 只跑 `--version`，repair 复用 install_pi 的
+#: 600s npm 上限，不能被 30s 常规探活超时截断。
+PI_PROBE_TIMEOUT_S = 60
+PI_REPAIR_TIMEOUT_S = 600
+#: 同租约 pi 重装节流：失败后至少隔这么久再试，避免每轮探活都跑一次 npm。
+PI_REPAIR_COOLDOWN_S = 300
 MONITOR_INTERVAL_S = 30.0
 #: active 租约的周期探活；连续失败 PROBE_FAIL_LIMIT 次后才做完整恢复/判 lost。
 PROBE_INTERVAL_S = config.probe_interval_s()
@@ -1060,8 +1067,62 @@ def build_kill_script(cfg: LeaseConfig) -> str:
     return _render(_KILL_TEMPLATE, {"NAME": cfg.name, "PIDFILE": cfg.pid_path})
 
 
-def build_probe_script(cfg: LeaseConfig) -> str:
-    return _render(_PROBE_TEMPLATE, {"NAME": cfg.name})
+def _pi_probe_values(cfg: LeaseConfig, *, repair_pi: bool = False) -> dict[str, Any]:
+    """pi 探活模板的渲染值；REPAIR_PI 由控制面按节流决定，不在模板里猜。"""
+    return {
+        "PI_PACKAGE": cfg.pi_package,
+        "PI_ENABLED": bool(cfg.pi_enabled),
+        "PI_VERSION": _pi_version_from_package(cfg.pi_package),
+        "REPAIR_PI": bool(repair_pi),
+    }
+
+
+def build_pi_probe_script(cfg: LeaseConfig, *, repair_pi: bool = False) -> str:
+    """serve-health 主路径的 pi 验证片段（经 serve_exec 跑，不经 kernel）。"""
+    return _render(_PI_PROBE_TEMPLATE, _pi_probe_values(cfg, repair_pi=repair_pi))
+
+
+def build_probe_script(cfg: LeaseConfig, *, repair_pi: bool = False) -> str:
+    """kernel-probe fallback：serve 进程检查 + pi 验证/自愈同一份模板。"""
+    values = _pi_probe_values(cfg, repair_pi=repair_pi)
+    values["NAME"] = cfg.name
+    return _render(_PROBE_TEMPLATE, values)
+
+
+def _pi_status_from(stdout: Any) -> dict[str, Any]:
+    """解析 __BRIDGE_PI_PROBE__ marker；缺失/非法一律按“未验证=不健康”。"""
+    raw = _marker(str(stdout or ""), "__BRIDGE_PI_PROBE__")
+    if not raw:
+        return {
+            "ok": False,
+            "missing": False,
+            "warning": "pi_probe_unavailable",
+            "repair_ok": False,
+        }
+    try:
+        doc = json.loads(raw)
+    except (json.JSONDecodeError, AttributeError):
+        return {
+            "ok": False,
+            "missing": False,
+            "warning": "pi_probe_unavailable",
+            "repair_ok": False,
+        }
+    return dict(doc) if isinstance(doc, dict) else {
+        "ok": False,
+        "missing": False,
+        "warning": "pi_probe_unavailable",
+        "repair_ok": False,
+    }
+
+
+def _pi_status_error(status: dict[str, Any]) -> str:
+    """把 pi 状态压成稳定错误串（不含 token/路径之外的内容）。"""
+    if status.get("warning"):
+        return "pi_unhealthy:" + str(status["warning"])
+    if status.get("missing"):
+        return "pi_unhealthy:pi_missing"
+    return "pi_unhealthy"
 
 
 # —— 租约管理器 ——
@@ -1154,6 +1215,9 @@ class LeaseManager:
         self._staging_claiming: set[str] = set()
         #: 探活成功计数器：每 10 次成功打一条汇总（P0 观测补齐，不刷屏）。
         self._probe_ok: dict[str, int] = {}
+        #: pi 探活/自愈：最近一次状态用于 degraded 判定与去重；重装按租约节流。
+        self._pi_last_status: dict[str, dict[str, Any]] = {}
+        self._pi_repair_last: dict[str, float] = {}
         #: workspace sync 正在跑的租约：monitor 每 30s 扫一遍，防止年龄到达
         #: sync_min_age_s 后重复 spawn 上传线程。
         self._syncing: set[str] = set()
@@ -3528,6 +3592,89 @@ class LeaseManager:
         finally:
             self._forget(threading.current_thread())
 
+    def _pi_repair_due(self, lease_id: str) -> bool:
+        """同一租约 pi 重装节流：失败后 PI_REPAIR_COOLDOWN_S 内不再跑 npm。"""
+        if not lease_id:
+            return False
+        return (self.now() - float(self._pi_repair_last.get(lease_id) or 0)) >= PI_REPAIR_COOLDOWN_S
+
+    def _note_pi_status(
+        self, lease_id: str, account: str, status: dict[str, Any], *, ts: float | None = None
+    ) -> None:
+        """pi 缺失/版本不一致/重装结果同时落结构化日志与 survival log。"""
+        if not isinstance(status, dict):
+            return
+        self._pi_last_status[lease_id] = dict(status)
+        if not lease_id:
+            return  # 离线直接调用 _probe_once 没有租约上下文，不写生存日志
+        ts = self.now() if ts is None else ts
+        warning = str(status.get("warning") or "")
+        data = {
+            "version": status.get("version") or "",
+            "expected": status.get("expected") or "",
+            "warning": warning,
+            "repair": status.get("repair") or "",
+        }
+        if status.get("repair_attempted"):
+            if status.get("repair_ok"):
+                logger.info("lease_pi_repaired lease_id=%s account=%s version=%s", lease_id,
+                            account, data["version"])
+                survival_log.record("colab", account, lease_id, survival_log.EVENT_PI_REPAIRED,
+                                    data, ts=ts)
+            else:
+                logger.warning("lease_pi_repair_failed lease_id=%s account=%s warning=%s repair=%s",
+                               lease_id, account, warning or "pi_missing", data["repair"])
+                survival_log.record("colab", account, lease_id,
+                                    survival_log.EVENT_PI_REPAIR_FAILED, data, ts=ts)
+        if status.get("missing"):
+            logger.warning("lease_pi_missing lease_id=%s account=%s warning=%s",
+                           lease_id, account, warning or "pi_missing")
+            survival_log.record("colab", account, lease_id, survival_log.EVENT_PI_MISSING,
+                                data, ts=ts)
+        elif warning == "pi_version_mismatch":
+            logger.warning("lease_pi_version_mismatch lease_id=%s version=%s expected=%s",
+                           lease_id, data["version"], data["expected"])
+            survival_log.record("colab", account, lease_id,
+                                survival_log.EVENT_PI_VERSION_MISMATCH, data, ts=ts)
+        elif warning in ("pi_probe_unavailable", "pi_probe_rc"):
+            # 没拿到 pi 证据也绝不报 alive；但不冒充“pi 缺失”，避免误杀租约。
+            logger.warning("lease_pi_unverified lease_id=%s account=%s warning=%s",
+                           lease_id, account, warning)
+
+    def _verify_pi(
+        self,
+        proxy_url: str,
+        proxy_token: str,
+        kernel_id: str,
+        token: str,
+        endpoint: str,
+        cfg: LeaseConfig,
+        lease_id: str,
+        account: str,
+        *,
+        repair: bool,
+    ) -> dict[str, Any]:
+        """走维护面执行 pi 验证片段；bridge 策略下经 serve_exec，不发 kernel cell。"""
+        code = build_pi_probe_script(cfg, repair_pi=repair)
+        timeout = PI_REPAIR_TIMEOUT_S if repair else PI_PROBE_TIMEOUT_S
+        stdout, _stderr, rc = self._maint_execute_code(
+            cfg.name,
+            proxy_url,
+            proxy_token,
+            kernel_id,
+            code,
+            timeout=timeout,
+            access_token=token,
+            endpoint=endpoint,
+        )
+        status = _pi_status_from(stdout)
+        status["rc"] = rc
+        if rc != 0:
+            status["ok"] = False
+            status.setdefault("warning", "pi_probe_rc")
+        self._note_pi_status(lease_id, account, status)
+        return status
+
     def _probe_once(
         self,
         proxy_url: str,
@@ -3539,8 +3686,12 @@ class LeaseManager:
         *,
         lease_id: str = "",
         account: str = "",
+        pi_status_out: dict[str, Any] | None = None,
     ) -> tuple[bool, str, bool]:
         """执行一次探活。返回 (alive, err, runtime_alive)。
+
+        `pi_status_out` 传出本轮 pi 检查结果（若提供），供 `_probe_active` 区分
+        「pi 缺失/重装失败」与「serve 进程死了」，避免误做 serve 原地重启。
 
         runtime_alive 表示 kernel 通路本身是通的（execute_code 正常返回）：
         此时 serve 死了可以原地重启；反之 kernel 都不通，runtime 很可能已死。
@@ -3561,7 +3712,24 @@ class LeaseManager:
                     if (not doc_name or doc_name == eff_cfg.name) and (
                         not lease_id or not doc_rid or doc_rid == lease_id
                     ):
-                        return True, "", True
+                        # serve 活着 ≠ 可用：pi 二进制丢失时 /v1/health 仍通，
+                        # 必须再验一次 pi，否则 rotation 会把空壳租约判 healthy。
+                        repair = self._pi_repair_due(lease_id)
+                        if repair:
+                            self._pi_repair_last[lease_id] = self.now()
+                        status = self._verify_pi(
+                            proxy_url, proxy_token, kernel_id, token, endpoint,
+                            eff_cfg, lease_id, account, repair=repair,
+                        )
+                        if pi_status_out is not None:
+                            pi_status_out.update(status)
+                        if status.get("repair_ok"):
+                            self._pi_repair_last.pop(lease_id, None)
+                        return (
+                            bool(status.get("ok")),
+                            "" if status.get("ok") else _pi_status_error(status),
+                            True,
+                        )
                     return False, "bridge serve identity mismatch", True
                 runtime_alive = (
                     self._runtime_assigned(token, endpoint, account, eff_cfg)
@@ -3575,26 +3743,46 @@ class LeaseManager:
             )
         if not kernel_id:
             return False, "no kernel", False
+        repair = self._pi_repair_due(lease_id)
+        if repair:
+            self._pi_repair_last[lease_id] = self.now()
         try:
             stdout, stderr, rc = self._maint_execute_code(
                 eff_cfg.name,
                 proxy_url,
                 proxy_token,
                 kernel_id,
-                build_probe_script(eff_cfg),
-                timeout=PROBE_TIMEOUT_S,
+                build_probe_script(eff_cfg, repair_pi=repair),
+                timeout=PI_REPAIR_TIMEOUT_S if repair else PROBE_TIMEOUT_S,
                 access_token=token,
                 endpoint=endpoint,
             )
         except Exception as exc:  # noqa: BLE001
             return False, _redact(f"{type(exc).__name__}: {exc}", token, self.relay_token), False
+        status = _pi_status_from(stdout)
+        status["rc"] = rc
+        if rc != 0:
+            status["ok"] = False
+            status.setdefault("warning", "pi_probe_rc")
+        self._note_pi_status(lease_id, account, status)
+        if pi_status_out is not None:
+            pi_status_out.update(status)
+        if status.get("repair_ok"):
+            self._pi_repair_last.pop(lease_id, None)
         if rc == 0:
             raw = _marker(stdout or "", "__BRIDGE_PROBE__") or "{}"
             try:
-                alive = bool(json.loads(raw).get("alive"))
+                doc = json.loads(raw)
             except (json.JSONDecodeError, AttributeError):
-                alive = False
-            return alive, "" if alive else "bridge serve 不在了", True
+                doc = {}
+            doc = doc if isinstance(doc, dict) else {}
+            # 新模板的 alive 已含 pi 状态；老式假数据只有 alive 时也按 pi marker 复核。
+            serve_alive = bool(doc.get("serve_alive", doc.get("alive")))
+            alive = bool(serve_alive and status.get("ok"))
+            err = "" if alive else (
+                _pi_status_error(status) if not status.get("ok") else "bridge serve 不在了"
+            )
+            return alive, err, True
         err = _redact((stderr or stdout or "")[-160:], token, self.relay_token)
         # queued 超时 = cell 根本没跑到（排在 wait cell 后），kernel 通路并
         # 没有被证明是通的：runtime_alive=False 让 _probe_active 跳过同
@@ -3886,6 +4074,8 @@ class LeaseManager:
         话、已有会话可接续），并在 runtime 还活着时原地重启一次 serve；
         达到 probe_fail_limit 才走完整恢复（重新 allocate + 新 kernel +
         probe），仍然探不到才标记 lost。探活本身不杀远端、不 unassign。
+        pi 缺失是独立故障：先原地重装（幂等 install_pi），失败只降级、
+        不走 serve 重启，计数到阈值后才轮换租约。
         """
         lease_id = rec["id"]
         interval = float(
@@ -3915,6 +4105,7 @@ class LeaseManager:
             proxy_url = live.get("proxy_url") or ""
             proxy_token = live.get("proxy_token") or ""
             kernel_id = live.get("kernel_id") or ""
+            pi_status: dict[str, Any] = {}
             alive, err, runtime_alive = self._probe_once(
                 proxy_url,
                 proxy_token,
@@ -3924,6 +4115,7 @@ class LeaseManager:
                 cfg=self._lease_cfg(rec),
                 lease_id=lease_id,
                 account=account,
+                pi_status_out=pi_status,
             )
             if alive:
                 ok_n = int(self._probe_ok.get(lease_id) or 0) + 1
@@ -3961,6 +4153,18 @@ class LeaseManager:
             )
             if updated is None:
                 return  # stop 已接管，别再触发恢复
+            if degraded and pi_status.get("missing"):
+                # pi 缺失已经先尝试过 install_pi；失败就停在 degraded 等下次
+                # 节流窗口重试，不能把它当 serve 死而原地重启 serve。
+                logger.warning(
+                    "lease_pi_degraded lease_id=%s failures=%s warning=%s",
+                    lease_id, failures, pi_status.get("warning") or "pi_missing",
+                )
+                survival_log.record(
+                    "colab", account, lease_id, survival_log.EVENT_PI_DEGRADED,
+                    {"failures": failures, "warning": pi_status.get("warning") or "pi_missing"},
+                    ts=self.now(),
+                )
             if degraded and failures == degraded_at and not runtime_alive and _is_kernel_queued_error(err):
                 # 探活 cell 排在同 kernel 的 wait cell 后面超时（3701）：同
                 # kernel 重启只会继续排队、把 monitor 冻住，所以跳过重启，
@@ -3971,7 +4175,7 @@ class LeaseManager:
                     lease_id,
                     failures,
                 )
-            if degraded and failures == degraded_at and runtime_alive and kernel_id:
+            if degraded and failures == degraded_at and runtime_alive and kernel_id and not pi_status.get("missing"):
                 # runtime 还活着，只是 serve 死了：原地重启一次 serve；成功
                 # 则清零失败计数、取消 degraded，不必走完整恢复。每个失败
                 # 周期只试一次（failures==degraded_at 时），避免反复重跑。

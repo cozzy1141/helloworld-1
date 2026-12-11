@@ -911,6 +911,95 @@ print("__BRIDGE_OKX_LANE_SWEEP__", json.dumps(lane_sweep, sort_keys=True))
 print("__BRIDGE_BOOTSTRAP__ ok")
 '''
 
+
+def _extract_template_function(template: str, name: str) -> str:
+    """从已渲染前的 bootstrap 模板里按函数名取原文，保证探活自愈复用同一实现。
+
+    只取顶层 `def NAME(` 到下一个顶层语句前的连续行；bootstrap 本体一个字不改，
+    probe 模板拼进去的 expose_node/install_pi 与 bootstrap 永远同源。
+    """
+    marker = "def " + name + "("
+    start = template.find(marker)
+    if start < 0:
+        raise RuntimeError("template function not found: " + name)
+    out: list[str] = []
+    for line in template[start:].splitlines(keepends=True):
+        if out and line and not line[0].isspace():
+            break
+        out.append(line)
+    return "".join(out).rstrip() + "\n"
+
+
+#: 探活自愈只复用 bootstrap 已经验证过的两个幂等片段（同源，不漂移）。
+_NODE_EXPOSE_TEMPLATE = _extract_template_function(_BOOTSTRAP_TEMPLATE, "expose_node")
+_PI_INSTALL_TEMPLATE = _extract_template_function(_BOOTSTRAP_TEMPLATE, "install_pi")
+
+#: pi 探活片段： checking/repair 都走 `/usr/local/bin/pi --version`，与 bootstrap 的
+#: install_pi 完全同一口径。REPAIR_PI=True 时先 check，缺失或版本不一致才调用
+#: install_pi()（幂等：版本一致直接 cached，不会反复 npm）。
+_PI_TEMPLATE_HEADER = r'''
+import json, os, subprocess
+
+PI_PACKAGE = @@PI_PACKAGE@@
+PI_ENABLED = @@PI_ENABLED@@
+PI_VERSION = @@PI_VERSION@@
+PI_BIN = "/usr/local/bin/pi"
+REPAIR_PI = @@REPAIR_PI@@
+
+
+def sh(cmd, timeout=600):
+    return subprocess.run(cmd, shell=True, text=True, capture_output=True, timeout=timeout)
+
+''' + _NODE_EXPOSE_TEMPLATE + _PI_INSTALL_TEMPLATE + r'''
+
+def _pi_probe_status():
+    status = {
+        "ok": False, "missing": False, "version": "", "expected": PI_VERSION,
+        "warning": "", "repair_attempted": False, "repair": "", "repair_ok": False,
+    }
+    if not PI_ENABLED:
+        status["ok"] = True
+        status["disabled"] = True
+        return status
+    if not (os.path.isfile(PI_BIN) and os.access(PI_BIN, os.X_OK)):
+        status["missing"] = True
+        status["warning"] = "pi_not_executable"
+        return status
+    r = sh("env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp %s --version" % PI_BIN, timeout=60)
+    version = (r.stdout or r.stderr or "").strip()[:80] if r.returncode == 0 else ""
+    status["version"] = version
+    if not version:
+        status["missing"] = True
+        status["warning"] = "pi_version_unavailable"
+        return status
+    status["ok"] = True
+    if PI_VERSION and version != PI_VERSION:
+        status["warning"] = "pi_version_mismatch"
+    return status
+
+
+PI_PROBE_STATUS = _pi_probe_status()
+if REPAIR_PI and (PI_PROBE_STATUS["missing"] or
+                  PI_PROBE_STATUS["warning"] == "pi_version_mismatch"):
+    PI_PROBE_STATUS["repair_attempted"] = True
+    node_version = expose_node()
+    PI_PROBE_STATUS["node_version"] = node_version
+    PI_PROBE_STATUS["repair"] = install_pi(node_version)
+    after = _pi_probe_status()
+    PI_PROBE_STATUS["version"] = after["version"]
+    PI_PROBE_STATUS["missing"] = after["missing"]
+    PI_PROBE_STATUS["warning"] = after["warning"]
+    PI_PROBE_STATUS["ok"] = after["ok"]
+    PI_PROBE_STATUS["repair_ok"] = bool(after["ok"] and not after["missing"])
+'''
+
+#: bridge serve-health 主路径用这个独立片段经 serve_exec 验证 pi；
+#: kernel-probe fallback 用 _PROBE_TEMPLATE（同一 header + pgrep 合成）。
+_PI_PROBE_TEMPLATE = _PI_TEMPLATE_HEADER + r'''
+
+print("__BRIDGE_PI_PROBE__", json.dumps(PI_PROBE_STATUS, sort_keys=True))
+'''
+
 _BLOCKING_BOOTSTRAP_SUFFIX = r'''
 
 BOOTSTRAP_BLOCKING_DEFAULT = @@BOOTSTRAP_BLOCKING_DEFAULT@@
@@ -993,10 +1082,19 @@ print("__BRIDGE_KILLED__", len(set(pids)))
 """
 
 _PROBE_TEMPLATE = r"""
-import json, subprocess
+import json, os, subprocess
+
 NAME = @@NAME@@
 r = subprocess.run(["pgrep", "-af", "bridge serve .* -name " + NAME],
                    capture_output=True, text=True, timeout=15)
-print("__BRIDGE_PROBE__", json.dumps({"alive": r.returncode == 0,
-                                      "output": (r.stdout or "")[-300:]}))
+""" + _PI_TEMPLATE_HEADER + r"""
+_serve_alive = r.returncode == 0
+_alive = bool(_serve_alive and PI_PROBE_STATUS["ok"])
+print("__BRIDGE_PROBE__", json.dumps({
+    "alive": _alive,
+    "serve_alive": _serve_alive,
+    "output": (r.stdout or "")[-300:],
+    "pi": PI_PROBE_STATUS,
+}, sort_keys=True))
+print("__BRIDGE_PI_PROBE__", json.dumps(PI_PROBE_STATUS, sort_keys=True))
 """
