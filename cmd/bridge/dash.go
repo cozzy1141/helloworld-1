@@ -39,6 +39,7 @@ func cmdDash(args []string) {
 	interval := fs.Int("interval", 5, "采集间隔秒")
 	hist := fs.Int("history", 90, "每个后端保留的趋势点数")
 	procs := fs.Int("procs", 12, "每张卡片列出的进程数（0 表示不采集）")
+	probeTiers := fs.String("probe-tiers", "", "探活分级配置 JSON 文件（空=用内置默认分档：priority>=20 关键 5s / 10-19 普通 15s / 其余低 30s；off=关闭分级，退回每轮全量采集）")
 	state := fs.String("state", defaultStatePath(), "趋势落盘文件（空表示只留内存）")
 	queuePath := fs.String("queue-state", defaultQueuePath(), "heavy-queue 状态文件（空表示不展示）")
 	cfg := fs.String("config", "", "后端配置文件")
@@ -159,6 +160,7 @@ func cmdDash(args []string) {
 		TasksPath:             *tasksFile,
 		TasksN:                *tasksN,
 		ExecQueuePath:         *execQueueFile,
+		ProbeTiers:            probeTierPolicyOf(*probeTiers),
 		RelayControlPath:      *relayControl,
 		RelayStatusPath:       *relayStatus,
 		ExecutorsPath:         *executorsState,
@@ -369,4 +371,23 @@ func displayAddr(addr string) string {
 		host = "127.0.0.1"
 	}
 	return host + ":" + port
+}
+
+// probeTierPolicyOf 解析 -probe-tiers。
+//
+//   - 空串      → 内置默认分档（probe_tier.go 的 DefaultProbeTierPolicy）：
+//     backends.json priority>=20 的后端 5s、10..19 的 15s、其余 30s；
+//   - off/none/0 → 关闭分级，退回改动前的每轮全量采集（回滚开关）；
+//   - 其它值     → 当 JSON 文件读（分档间隔 + 规则都可在文件里覆盖）。
+func probeTierPolicyOf(spec string) *dash.ProbeTierPolicy {
+	switch strings.ToLower(strings.TrimSpace(spec)) {
+	case "off", "none", "0", "false":
+		return nil
+	}
+	pol, err := dash.LoadProbeTierPolicy(strings.TrimSpace(spec))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "探活分级配置 %q: %v\n", spec, err)
+		os.Exit(2)
+	}
+	return &pol
 }
