@@ -23,6 +23,20 @@
 main:
   push:
   - name: one-agent-ci-then-deploy-production
+    # 仅文档/报告类推送跳过构建；手动触发（web_trigger / api_trigger）不受影响。
+    # 注意：新建分支 push 没有 before/after，CNB 会忽略 ifModify 检查。
+    ifModify:
+    - package.json
+    - package-lock.json
+    - src/**
+    - public/**
+    - worker/**
+    - scripts/**
+    - wrangler.toml
+    - vite.config.ts
+    - tsconfig.json
+    - tsconfig.app.json
+    - .cnb.yml
     imports:
     - https://cnb.cool/stickland.top/cnb-keys/-/blob/main/envs.yaml
     runner: {tags: cnb:arch:amd64, cpus: 4}
@@ -130,10 +144,7 @@ main:
       script: python3 tests/fs_lock_backtest.py --js tests/fixtures/legacy-index/index-6b43af336f.js --baseline-js tests/fixtures/legacy-index/index-69e5b409b3.js --out reports/fs-lock-v47
     - name: Pyodide 沙箱预热/阶段化超时回测（v48 · issue
       script: python3 tests/py_warm_backtest.py --js tests/fixtures/legacy-index/index-6b43af336f.js --baseline-js tests/fixtures/legacy-index/index-3228728831.js --sandbox-src src/index.js --index-html public/index.html --out reports/py-warm-v48
-    - name: 安装依赖
-      script: npm ci
-    - name: 生成并切换 Wave 3 生产 bundle
-      script: bash scripts/build-wave3-release.sh
+    # CI 阶段已在同一流水线工作区完成 npm ci 与 Wave 3 bundle 构建，此处直接复用，不重复执行。
     - name: MCP 白名单 KV seed（幂等）
       script: bash scripts/seed-mcp-kv.sh
     - name: 部署到 Cloudflare（one-agent）
