@@ -877,8 +877,11 @@ func TestRelayDisconnectLogsLiveStreams(t *testing.T) {
 		}
 	}()
 	deadline := time.Now().Add(3 * time.Second)
+	var oldRemote string
 	for {
-		if len(f.rs.Agents()) == 1 && f.rs.Agents()[0].Streams == 2 {
+		if ag := f.rs.Agents(); len(ag) == 1 && ag[0].Streams == 2 {
+			// 记下持有活流那条旧隧道的地址：后面的断言只针对它。
+			oldRemote = ag[0].Remote
 			break
 		}
 		if time.Now().After(deadline) {
@@ -916,8 +919,15 @@ func TestRelayDisconnectLogsLiveStreams(t *testing.T) {
 	if drops := f.logs.count("RELAY-STREAM-DROP"); drops != 0 {
 		t.Fatalf("多次顶替后不应有 STREAM-DROP，实际 %d\n%s", drops, f.logs.dump())
 	}
-	if d := f.logs.count("DISCONNECT name=agent"); d != 0 {
-		t.Fatalf("旧隧道还在 drain，不应立刻 DISCONNECT：%d\n%s", d, f.logs.dump())
+	// 中间那几条 0 流的旧隧道排空后会立即关闭（记 DISCONNECT），这是预期
+	// 行为，不能当成“杀了活流”。真正要守的是：**持有 2 条活流的那条旧
+	// 隧道**在流结束前不能被回收。旧断言数所有 “DISCONNECT name=agent”，
+	// 机器一慢、注册循环跨过 drain 轮询（10ms）就误报。
+	if line := f.logs.find("REGISTER-RETIRE name=agent old_remote=" + oldRemote); line != "" {
+		t.Fatalf("持有活流的旧隧道不应在流结束前回收：%q\n%s", line, f.logs.dump())
+	}
+	if d := f.logs.count("DISCONNECT name=agent remote=" + oldRemote); d != 0 {
+		t.Fatalf("持有活流的旧隧道不应在流结束前断开：%d\n%s", d, f.logs.dump())
 	}
 	if line := f.logs.find("REGISTER-REPLACED"); !strings.Contains(line, "old_streams=2") ||
 		!strings.Contains(line, "action=drain") {
@@ -935,7 +945,10 @@ func TestRelayDisconnectLogsLiveStreams(t *testing.T) {
 	held = nil
 	deadline = time.Now().Add(3 * time.Second)
 	for {
-		if f.logs.count("REGISTER-RETIRE") >= 1 &&
+		// 必须是**那条持流的旧隧道**排空后退出；只看 REGISTER-RETIRE>=1 会被
+		// 中间零流隧道的正常回收提前满足，等于没验到 drain 路径。
+		if f.logs.count("REGISTER-RETIRE name=agent old_remote="+oldRemote) >= 1 &&
+			f.logs.count("DISCONNECT name=agent remote="+oldRemote) >= 1 &&
 			f.logs.count("DISCONNECT-CLASS name=agent kind=planned") >= 1 {
 			break
 		}

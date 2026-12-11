@@ -105,9 +105,14 @@ func (s *Server) admitRegister(name, runID, idKey string, now time.Time, f fence
 
 // commitRegister 在 ack 写完后把新 agent 原子挂进 agents 表。并发注册时若
 // 已有更大 generation 的持有者抢先提交，本次提交被拒（旧写回不得覆盖新状态）。
+// relay 正在关闭（Close 已置位）时同样拒绝：Close 已经把 agents 表清空了，
+// 晚到的提交不能再挂进来（否则它的处理器会阻塞在 mux.Done 上）。
 func (s *Server) commitRegister(name, runID, idKey string, now time.Time, f fence, ag *agent) (*agent, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closing.Load() {
+		return nil, false
+	}
 	if cur := s.agents[name]; cur != nil && cur.fence.generation >= f.generation {
 		s.cfg.Logf("FENCE-REJECT op=register name=%s %s current_gen=%d", name, f.String(), cur.fence.generation)
 		return cur, false
@@ -115,6 +120,11 @@ func (s *Server) commitRegister(name, runID, idKey string, now time.Time, f fenc
 	old := s.agents[name]
 	if old != nil {
 		old.retiring.Store(true)
+		// 旧隧道还在 drain：记进 detached，Close 时要能一起收掉。
+		if s.detached == nil {
+			s.detached = make(map[*agent]struct{})
+		}
+		s.detached[old] = struct{}{}
 	}
 	s.agents[name] = ag
 	s.regs[name] = regRecord{idKey: idKey, runID: runID, generation: f.generation, at: now}

@@ -195,6 +195,17 @@ type Server struct {
 	nextGeneration atomic.Uint64
 	streamDrops    atomic.Uint64
 
+	// 关闭屏障：closing 置位后拒绝新注册；Close 会等所有注册处理器退出才
+	// 返回。否则进程/测试退出时处理器还在异步写死亡标记（events.jsonl 等），
+	// 轻则丢事件，重则写进一个已经被删掉的临时目录。
+	// handlerMu 只用来保证 handlers.Add 与 Close 里的 Wait 有确定的先后。
+	closing   atomic.Bool
+	handlerMu sync.Mutex
+	handlers  sync.WaitGroup
+	// detached 记录已被同名注册顶替、正在 drain 的旧隧道。它们不在 agents
+	// 表里，但 Close 必须一起收掉，否则对应处理器会一直等 mux.Done。
+	detached map[*agent]struct{}
+
 	// 动态后端：specMu 保护 specs/listeners，不与上面的 agents 锁混用，
 	// 避免「关监听」时阻塞注册/转发。
 	specMu     sync.Mutex
@@ -1006,6 +1017,7 @@ func New(cfg Config) *Server {
 		allowed:       make(map[string]bool, len(cfg.Backends)),
 		replay:        auth.NewReplayCache(),
 		agents:        make(map[string]*agent),
+		detached:      make(map[*agent]struct{}),
 		dead:          make(map[string]DeadInfo),
 		rejects:       make(map[string]rejectInfo),
 		regs:          make(map[string]regRecord),
@@ -1132,6 +1144,13 @@ type registerMsg struct {
 }
 
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
+	// 关闭屏障：Close 之后不再受理注册，且 Close 会等这里已登记的处理器退出。
+	if !s.beginHandler() {
+		s.noteReject("", "relay shutting down")
+		http.Error(w, "relay shutting down", http.StatusServiceUnavailable)
+		return
+	}
+	defer s.endHandler()
 	if !s.Enabled() {
 		s.noteReject("", "relay group disabled")
 		http.Error(w, "relay group disabled", http.StatusServiceUnavailable)
@@ -1276,7 +1295,12 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	old, ok := s.commitRegister(msg.Name, msg.RunID, msg.IDKey, now, f, ag)
 	if !ok {
-		s.closeDetached(ag, "register-fenced")
+		// closing 时提交被拒属正常关闭路径，不能记成 fencing 冲突。
+		reason := "register-fenced"
+		if s.closing.Load() {
+			reason = "relay-close"
+		}
+		s.closeDetached(ag, reason)
 		return
 	}
 	if old == nil && d.prev.runID != "" && d.prev.runID != msg.RunID {
@@ -1322,6 +1346,8 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	if s.agents[msg.Name] == ag {
 		delete(s.agents, msg.Name)
 	}
+	// 这条隧道若是被顶替后 drain 完的旧隧道，处理器退出即从 detached 摘除。
+	delete(s.detached, ag)
 	closedBy := ag.closed
 	s.mu.Unlock()
 	// 隧道断开时的快照：streams 是断开瞬间还挂在隧道上的流数（= 同时被
@@ -1464,16 +1490,57 @@ func (s *Server) backendForListener(ln net.Listener, fallback string) string {
 }
 
 // Close 断开所有执行端。挂起的请求随隧道关闭立即失败。
-func (s *Server) Close() { s.closeAll("relay-close") }
+//
+// 返回时保证不会再有注册处理器在跑（不会再写死亡标记），也不会再挂上新的
+// 执行端：closing 先置位，closeAll 再连同 drain 中的旧隧道一起收掉，最后等
+// 处理器退出。顺序不能反——先等处理器会死锁在 mux.Done 上。
+func (s *Server) Close() {
+	s.handlerMu.Lock()
+	s.closing.Store(true)
+	s.handlerMu.Unlock()
+	s.closeAllWith("relay-close", true)
+	s.handlers.Wait()
+}
 
-// closeAll 以给定原因断开所有执行端；原因是计划类，不产生死亡信号。
-func (s *Server) closeAll(reason string) {
+// beginHandler 登记一个注册处理器；false 表示 relay 正在关闭，调用方必须
+// 立刻返回，不能再落任何状态。
+func (s *Server) beginHandler() bool {
+	s.handlerMu.Lock()
+	defer s.handlerMu.Unlock()
+	if s.closing.Load() {
+		return false
+	}
+	s.handlers.Add(1)
+	return true
+}
+
+func (s *Server) endHandler() { s.handlers.Done() }
+
+// closeAll 以给定原因断开所有执行端（停用 group 等热路径用，不收 drain 中的
+// 旧隧道：那些流应该继续自然结束）。
+func (s *Server) closeAll(reason string) { s.closeAllWith(reason, false) }
+
+// closeAllWith 以给定原因断开所有执行端；原因是计划类，不产生死亡信号。
+// includeDraining 为 true 时连已顶替、仍在 drain 的旧隧道也一起收掉：
+// Close 需要它，否则这些隧道上的处理器会一直阻塞在 mux.Done 上。
+func (s *Server) closeAllWith(reason string, includeDraining bool) {
 	s.mu.Lock()
 	agents := s.agents
 	s.agents = make(map[string]*agent)
+	var draining []*agent
+	if includeDraining {
+		for a := range s.detached {
+			draining = append(draining, a)
+		}
+	}
 	s.mu.Unlock()
 	for _, a := range agents {
 		s.closeDetached(a, reason)
+	}
+	for _, a := range draining {
+		// closed 在顶替时就已记为 replaced，closeDetached 不会覆盖它，
+		// 断开分类仍是计划类。
+		s.closeDetached(a, "replaced-drained")
 	}
 }
 

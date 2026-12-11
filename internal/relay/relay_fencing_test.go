@@ -26,10 +26,12 @@ import (
 var rawNonce atomic.Uint64
 
 // executorIdentity 用带实例身份的执行端注册，并在隧道上跑 echo handler。
+// 心跳参数与 executor() 保持一致：PingInterval 50ms 时若 PongTimeout 留空会
+// 退化成 50ms，-race 下注册风暴一多就会把健康隧道判成 pong 超时死掉。
 func (f *fixture) executorIdentity(id Identity) *tunnel.Mux {
 	f.t.Helper()
 	m, err := DialWithIdentity(context.Background(), f.regURL, "agent", testToken, "", id,
-		tunnel.Options{PingInterval: 50 * time.Millisecond})
+		fastPingOptions())
 	if err != nil {
 		f.t.Fatalf("带身份注册失败：%v", err)
 	}
@@ -272,7 +274,7 @@ func TestRegisterDedupeWindow80Reregistrations(t *testing.T) {
 		t.Fatalf("去重风暴不应杀流，STREAM-DROP=%d\n%s", n, f.logs.dump())
 	}
 	if code, body := f.get("/ping"); code != 200 || body != "pong" {
-		t.Fatalf("风暴后当前隧道仍应服务：%d %q", code, body)
+		t.Fatalf("风暴后当前隧道仍应服务：%d %q\n%s", code, body, f.logs.dump())
 	}
 	_ = m2
 }
