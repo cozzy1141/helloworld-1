@@ -209,11 +209,19 @@ type agent struct {
 	remote string
 	since  time.Time
 
+	// retiring 标记这条隧道已被同名新注册顶替、正在 drain 旧流。
+	// handleConn 取到旧 agent 时会重新解析到当前 agent，避免顶替竞态里
+	// 新连接落到马上要关的隧道上。
+	retiring atomic.Bool
+
 	// closed 记录 relay 自己关闭这条隧道的原因（空 = 对端断开）。
 	// 断开分类（planned/abnormal）靠它区分“运维动作”与“执行端真死了”。
 	// 由 s.mu 保护。
 	closed string
 }
+
+// retirePollInterval 是旧隧道 drain 时的轮询间隔。抽成变量便于单测缩短等待。
+var retirePollInterval = 200 * time.Millisecond
 
 // legacySharedTunnelNames 是仍兼容的共享隧道名：组类别名与旧探针名。
 // 这些名字下多台租约共用一个隧道名（4:1），条目 Backend 是槽位名而非
@@ -522,6 +530,45 @@ func (s *Server) closeAgent(ag *agent, reason string) {
 	}
 	s.mu.Unlock()
 	ag.mux.Close()
+}
+
+// retireAgent 回收被同名新注册顶替的旧隧道。
+//
+// 关键点：**不主动杀流**。旧隧道已从 agents 表摘下、retiring 已置位，
+// 不会再有新的控制面连接落到它上面；在途的流交给对端自然结束（HTTP
+// 请求完成 / 会话关闭）。等 Streams 归零后才关隧道。已经死掉的隧道
+// 直接 Close 释放资源。这样重注册风暴不再制造 RELAY-STREAM-DROP。
+func (s *Server) retireAgent(ag *agent) {
+	if ag == nil {
+		return
+	}
+	if ag.mux.Err() != nil {
+		// 旧隧道已经死了，它的 Done goroutine 会记 DISCONNECT；这里只回收资源。
+		ag.mux.Close()
+		return
+	}
+	go func() {
+		t := time.NewTicker(retirePollInterval)
+		defer t.Stop()
+		for {
+			select {
+			case <-ag.mux.Done():
+				return
+			case <-t.C:
+			}
+			if ag.mux.Err() != nil {
+				return
+			}
+			if ag.mux.Stats().Streams > 0 {
+				continue
+			}
+			// Streams==0 且旧隧道再也不会接新流，可以安全关闭。
+			s.cfg.Logf("REGISTER-RETIRE name=%s old_remote=%s streams=0（旧隧道已排空，关闭）",
+				ag.name, ag.remote)
+			ag.mux.Close()
+			return
+		}
+	}()
 }
 
 // sharedByOther 报告除 name 之外是否还有后端用着同一个 listener。
@@ -1160,20 +1207,32 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	old := s.agents[msg.Name]
+	if old != nil {
+		// 先挂 retiring 再换 map：在途的 handleConn 取到旧 agent 后会重取新的。
+		old.retiring.Store(true)
+	}
 	s.agents[msg.Name] = ag
 	// 注册成功即清掉该后端上一次的拒绝记录，状态文件只保留“最近一次失败”。
 	delete(s.rejects, msg.Name)
 	s.mu.Unlock()
 	if old != nil {
-		// 同名重连：新隧道顶替旧隧道。关掉旧的会 RST 它上面所有流，
-		// 挂在旧隧道上的请求立即失败而不是等超时。
-		// 顶替是“多会话同时 1006”的候选触发源之一：记下旧隧道死时
-		// 还挂着多少条流，事后能从日志里数出这一顶替杀了几个会话。
+		// 同名重连：新隧道接管新连接，但**不再无条件关掉旧隧道**。
+		// 旧注册方可能只是网络抖动后重连，旧隧道上的会话还活着；直接
+		// closeAgent 会给每条流发 RST，制造“一次重注册杀 N 条会话”的
+		// P0。这里改为 drain：旧隧道不再接新流，等它上面的流自然结束后
+		// 再关闭。只有已经死掉的旧隧道才立即回收。
+		// closedBy 先标为 replaced：drain 期间旧隧道若自己对端断开，也归
+		// 计划类，不会误标执行端死亡。
 		st := old.mux.Stats()
-		s.closeAgent(old, "replaced")
-		s.cfg.Logf("REGISTER-REPLACED name=%s old_remote=%s old_uptime=%s old_streams=%d old_opened=%d",
+		s.mu.Lock()
+		if old.closed == "" {
+			old.closed = "replaced"
+		}
+		s.mu.Unlock()
+		s.cfg.Logf("REGISTER-REPLACED name=%s old_remote=%s old_uptime=%s old_streams=%d old_opened=%d action=drain",
 			msg.Name, old.remote, time.Since(old.since).Round(time.Second), st.Streams, st.Opened)
-		s.logLifecycle("register", "warn", msg.Name, "previous tunnel replaced by re-registration")
+		s.logLifecycle("register", "warn", msg.Name, "previous tunnel superseded by re-registration; draining old streams")
+		s.retireAgent(old)
 	}
 	s.cfg.Logf("REGISTER OK name=%s remote=%s mux=v%d", msg.Name, ag.remote, muxVer(v2))
 	s.logLifecycle("register", "info", msg.Name, fmt.Sprintf("tunnel registered from %s mux=v%d", ag.remote, muxVer(v2)))
@@ -1403,6 +1462,12 @@ func (s *Server) handleConn(conn net.Conn, name string) {
 	s.mu.RLock()
 	ag := s.agents[name]
 	s.mu.RUnlock()
+	if ag != nil && ag.retiring.Load() {
+		// 顶替竞态：取 map 时正好换人，重新解析到新隧道。
+		s.mu.RLock()
+		ag = s.agents[name]
+		s.mu.RUnlock()
+	}
 	if ag == nil {
 		s.logEmpty(name)
 		refuse(conn)

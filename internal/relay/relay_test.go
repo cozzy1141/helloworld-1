@@ -836,16 +836,19 @@ func TestDisableRejectsRegistrationsAndClosesAgents(t *testing.T) {
 	f.waitAgents(1)
 }
 
-// P2：隧道断开时 DISCONNECT 日志必须记下断开瞬间挂着的流数（= 同时被断掉的
-// 会话数），而不是事后只能看到的 0；同名执行端重注册顶替旧隧道时记一行
-// REGISTER-REPLACED；每条被复位的流记一行 RELAY-STREAM-DROP。
-// 这三行是事后判断“是不是集群断开、死了几个、谁先动手”的最小证据。
+// P2 -> P0：同名执行端重注册时，REGISTER-REPLACED 必须记下旧隧道死时的
+// 流数，但**不能再无条件 RST 旧隧道上的活流**。现在新隧道接管新连接，
+// 旧隧道 drain 到 Streams==0 才关；顶替期间 RELAY-STREAM-DROP 必须为 0。
 func TestRelayDisconnectLogsLiveStreams(t *testing.T) {
+	oldPoll := retirePollInterval
+	retirePollInterval = 10 * time.Millisecond
+	t.Cleanup(func() { retirePollInterval = oldPoll })
+
 	f := newFixture(t, Config{})
 	m1 := f.executor(echoHandler())
 	_ = m1
 
-	// 挂两条 /hang 连接，占住两条流。
+	// 挂两条 /hang 连接，占住旧隧道的两条流。
 	var held []net.Conn
 	for i := 0; i < 2; i++ {
 		c, err := net.Dial("tcp", f.backend)
@@ -875,28 +878,49 @@ func TestRelayDisconnectLogsLiveStreams(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 
-	// 第二个执行端同名注册，顶替旧隧道：旧隧道上的两条流应同时被复位。
+	// 第二个执行端同名注册：旧隧道上的两条流必须活着。
 	m2 := f.executor(echoHandler())
 	_ = m2
 	deadline = time.Now().Add(3 * time.Second)
 	for {
-		if f.logs.count("REGISTER-REPLACED") == 1 &&
-			f.logs.count("DISCONNECT name=agent") == 1 &&
-			f.logs.count("RELAY-STREAM-DROP") == 2 {
+		if f.logs.count("REGISTER-REPLACED") == 1 {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("集群断开日志不全：REPLACED=%d DISCONNECT=%d STREAM-DROP=%d\n%s",
-				f.logs.count("REGISTER-REPLACED"), f.logs.count("DISCONNECT name=agent"),
-				f.logs.count("RELAY-STREAM-DROP"), f.logs.dump())
+			t.Fatalf("缺少 REGISTER-REPLACED\n%s", f.logs.dump())
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if line := f.logs.find("DISCONNECT name=agent"); !strings.Contains(line, "streams=2") {
-		t.Fatalf("DISCONNECT 应记下断开瞬间流数 streams=2，实际：%q", line)
+	if drops := f.logs.count("RELAY-STREAM-DROP"); drops != 0 {
+		t.Fatalf("健康隧道顶替期间不应杀流，实际 STREAM-DROP=%d\n%s", drops, f.logs.dump())
 	}
-	if line := f.logs.find("REGISTER-REPLACED"); !strings.Contains(line, "old_streams=2") {
-		t.Fatalf("REGISTER-REPLACED 应记下旧隧道流数 old_streams=2，实际：%q", line)
+	if d := f.logs.count("DISCONNECT name=agent"); d != 0 {
+		t.Fatalf("旧隧道还在 drain，不应立刻 DISCONNECT：%d\n%s", d, f.logs.dump())
+	}
+	if line := f.logs.find("REGISTER-REPLACED"); !strings.Contains(line, "old_streams=2") ||
+		!strings.Contains(line, "action=drain") {
+		t.Fatalf("REGISTER-REPLACED 应记 old_streams=2 action=drain，实际：%q", line)
+	}
+	// 新连接必须走新隧道。
+	if code, body := f.get("/ping"); code != 200 || body != "pong" {
+		t.Fatalf("顶替后新隧道应正常服务，得到 %d %q", code, body)
+	}
+
+	// 客户端释放旧流，旧隧道排空后才关闭，且归为计划内断开。
+	for _, c := range held {
+		c.Close()
+	}
+	held = nil
+	deadline = time.Now().Add(3 * time.Second)
+	for {
+		if f.logs.count("REGISTER-RETIRE") == 1 &&
+			f.logs.count("DISCONNECT-CLASS name=agent kind=planned") >= 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("旧隧道未在流排空后退出\n%s", f.logs.dump())
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 

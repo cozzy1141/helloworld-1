@@ -282,6 +282,24 @@ const reconnectMaxDelay = 30 * time.Second
 // 注册成功就清零的话，"接上即断"（例如代理每次都在握手后掐线）会变成 1s 一次的紧循环。
 const stableAfter = 30 * time.Second
 
+// shortLiveMinDelay 是"连上又很快断掉"时的退避下限。
+// 过去只靠 delay*=2，但第一次断线时 delay 仍是 baseDelay(1s)，
+// 多个注册方各自持有一份状态，就出现观测到的 1s 重注册风暴。
+// 存活不足 stableAfter 的会话一律至少隔 shortLiveMinDelay 再重连。
+const shortLiveMinDelay = 5 * time.Second
+
+// backoffAfterSession 根据这次隧道存活时长给出下一次重连的基础间隔。
+// reset=true 表示连稳了，调用方应把退避清零回 baseDelay。
+func backoffAfterSession(delay, uptime time.Duration) (time.Duration, bool) {
+	if uptime >= stableAfter {
+		return delay, true
+	}
+	if delay < shortLiveMinDelay {
+		return shortLiveMinDelay, false
+	}
+	return delay, false
+}
+
 // runReverse 执行端主动连接 relay 并注册，随后把本地 handler 跑在反向隧道上。
 // 断线后按指数退避 + 抖动自动重连；relay 重启后自愈。收到退出信号才停止。
 //
@@ -406,9 +424,12 @@ func runReverse(registerURL, name, token, lease string, handler http.Handler, ba
 		if everConnected && downSince.IsZero() {
 			downSince = time.Now()
 		}
-		if time.Since(connectedAt) >= stableAfter {
+		// 真退避：活过 stableAfter 才算连稳；短命隧道不允许以 baseDelay 重试。
+		if d, reset := backoffAfterSession(delay, time.Since(connectedAt)); reset {
 			delay = baseDelay
 			consecFail = 0
+		} else {
+			delay = d
 		}
 		consecFail++
 	}
