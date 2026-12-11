@@ -38,6 +38,7 @@ import (
 	"github.com/stickland1101/bridge/internal/procsample"
 	"github.com/stickland1101/bridge/internal/proto"
 	"github.com/stickland1101/bridge/internal/sched"
+	"github.com/stickland1101/bridge/internal/session"
 	"github.com/stickland1101/bridge/internal/sessionclient"
 	"github.com/stickland1101/bridge/internal/sessionfile"
 	"github.com/stickland1101/bridge/internal/sessionlog"
@@ -703,6 +704,8 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 	r.inflight.releaseAll()
 	// 账本：尝试次数与墙钟分开记（FI-FIX-20261206，见 migrationLedger）。
 	ledger := newMigrationLedger(start, cfg)
+	// 读游标只认目标端回执；本轮从 0 起算，任何进度都要靠 confirm() 换来。
+	cursor := session.ReadCursor{}
 	redrives := 0
 	for {
 		if !ledger.slotsLeft() {
@@ -761,8 +764,10 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 			ledger.bumpLease()
 			continue
 		}
+		var proof *deliveryProof
+		var repush func() (*deliveryProof, error)
 		if s != nil {
-			rp, deg, perr := s.pushSessionForLoad(r.ctx, c, r.cfg.remoteCwd, fullLoad)
+			p, rp, deg, perr := r.pushDeliveryProof(r.ctx, s, c, tgtName, in.sid, fullLoad, cursor)
 			if perr != nil {
 				r.logf("MIGRATE-SESSION-PUSH-ERR trace=%s to=%s err=%v", r.cfg.trace, tgtName, perr)
 				r.migrateEvent("push-session", curName, tgtName, time.Since(step), perr.Error(), true)
@@ -773,10 +778,26 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 			}
 			remotePath = rp
 			degraded = deg
-			r.logf("MIGRATE-SESSION-PUSH trace=%s to=%s path=%s degraded=%v", r.cfg.trace, tgtName, remotePath, degraded)
+			// 空会话（bootstrap）不是已投递证据；只有真实 transcript 推送
+			// 才建立待回执的进度点。
+			if !degraded {
+				proof = p
+			}
+			r.logf("MIGRATE-SESSION-PUSH trace=%s to=%s path=%s degraded=%v cursor_base=%d",
+				r.cfg.trace, tgtName, remotePath, degraded, cursor.Delivered)
 			if degraded {
 				r.logf("MIGRATE-DEGRADED trace=%s reason=no_session_file action=empty_session+replay sid=%s", r.cfg.trace, r.currentSID())
 				r.migrateEvent("degraded", curName, tgtName, time.Since(step), "no_session_file: empty session + replay", false)
+			}
+			repush = func() (*deliveryProof, error) {
+				refreshed, _, deg2, err := r.pushDeliveryProof(r.ctx, s, c, tgtName, in.sid, fullLoad, cursor)
+				if err != nil {
+					return nil, err
+				}
+				if deg2 {
+					return nil, fmt.Errorf("补投递 gap 时会话退化为 bootstrap，不推进游标")
+				}
+				return refreshed, nil
 			}
 		}
 		// 尾部是不是停在一个被传输死亡打断的 turn？只在这种情况补 continue；
@@ -796,9 +817,19 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 		var mres sessionclient.Result
 		var mc *client.Client
 		for sameLease := 0; ; sameLease++ {
+			// 同一租约上的下一轮尝试必须重读/重传源端：上一轮如果目标端没
+			// 收到新增段，只有补推后的内容才能作为新的进度点。
+			if sameLease > 0 && repush != nil {
+				refreshed, rerr := repush()
+				if rerr != nil {
+					att = takeoverResult{err: fmt.Errorf("重推会话文件失败: %w", rerr)}
+					break
+				}
+				proof = refreshed
+			}
 			attemptCfg := cfg
 			attemptCfg.loadBudget = clampTimeout(cfg.loadBudget, deadline)
-			att, mres, mc = r.takeoverLease(c, argv, envPath, tgtName, in, resume, attemptCfg, fullLoad)
+			att, mres, mc = r.takeoverLease(c, argv, envPath, tgtName, in, resume, attemptCfg, fullLoad, proof, repush)
 			// takeoverLease 自己跑过降级（把目标端会话换成空会话）后就没有
 			// 可重试的原始会话了，只能换租约。
 			degradedTried := att.degraded
@@ -1114,23 +1145,125 @@ func (r *acpRunner) migrationInputs() migrationInputs {
 	return in
 }
 
+// deliveryProof 把「目标租约确实收到了这段转录」绑定到一次具体的推送。
+//
+// 契约在 internal/session：只读行号、turn_end、文件存在都不是证据；只有
+// 目标端的回执（这里就是 session/load 的 JSON-RPC result）加内容指纹才能
+// 推进 Delivered。push 之后再读入源端文件做 gap 检查：源端涨了但目标端
+// 没收到（回执对应的是旧内容）必须判失败，先重推补 gap 再推进。
+type deliveryProof struct {
+	cursor    session.ReadCursor
+	lease     string
+	sid       string
+	localPath string
+	from      int64
+	to        int64
+	hash      string
+	gap       bool // 本次确认发现源端越过已投递段：调用方必须重推，不能降级
+}
+
+// newDeliveryProof 以「实际推送时的源端快照」建立一次待回执的进度点。
+func newDeliveryProof(cursor session.ReadCursor, lease, sid, localPath string, data []byte) (*deliveryProof, error) {
+	if lease == "" || sid == "" || localPath == "" {
+		return nil, fmt.Errorf("投递证据缺少 lease/sid/本地会话路径")
+	}
+	lines := sessionfile.LineCount(data)
+	from := cursor.Delivered
+	if int64(lines) < from {
+		return nil, fmt.Errorf("%w: source=%d delivered=%d", session.ErrSourceAhead, lines, from)
+	}
+	hash, err := session.HashDelivered(data, from, int64(lines))
+	if err != nil {
+		return nil, err
+	}
+	return &deliveryProof{
+		cursor: cursor, lease: lease, sid: sid, localPath: localPath,
+		from: from, to: int64(lines), hash: hash,
+	}, nil
+}
+
+// confirm 只能在目标端回执到达后调用。源端在 push 之后又涨了（目标端没
+// 收到那一段）时不推进；回执本身不合法（租约/sid 串号、内容不符）同样拒绝。
+func (p *deliveryProof) confirm(lease, sid string) error {
+	if p == nil {
+		return fmt.Errorf("%w: 没有投递证据", session.ErrNotDeliveryEvidence)
+	}
+	if lease != p.lease || sid != p.sid {
+		return fmt.Errorf("%w: ack lease=%q sid=%q proof lease=%q sid=%q",
+			session.ErrDeliveryInvalid, lease, sid, p.lease, p.sid)
+	}
+	data, err := os.ReadFile(p.localPath)
+	if err != nil {
+		return fmt.Errorf("read source transcript: %w", err)
+	}
+	sourceLines := int64(sessionfile.LineCount(data))
+	if sourceLines > p.to {
+		p.gap = true
+		return fmt.Errorf("%w: source=%d pushed=%d（转录涨了但目标端没收到）",
+			session.ErrSourceAhead, sourceLines, p.to)
+	}
+	p.gap = false
+	if sourceLines < p.to {
+		return fmt.Errorf("%w: source=%d pushed=%d", session.ErrDeliveryHash, sourceLines, p.to)
+	}
+	ack := session.DeliveryAck{
+		Lease: p.lease, SessionID: p.sid, Kind: session.DeliveryKindSessionLoad,
+		From: p.from, To: p.to, Hash: p.hash,
+	}
+	return p.cursor.Advance(ack, p.hash)
+}
+
+// delivered 返回本游标已确认投递到的行号（只供日志/判据读取）。
+func (p *deliveryProof) delivered() int64 {
+	if p == nil {
+		return 0
+	}
+	return p.cursor.Delivered
+}
+
+// pushDeliveryProof 推会话文件并返回与本次推送字节绑定的待回执进度点。
+// 本地文件的 header cwd 会在推送时改写；HashDelivered 会规范化 header，
+// 因此这里读源端副本算出的指纹与目标端实际收到的内容一致。
+func (r *acpRunner) pushDeliveryProof(ctx context.Context, s *sessionSyncer, c *client.Client, lease, sid string, requireSaved bool, cursor session.ReadCursor) (*deliveryProof, string, bool, error) {
+	remote, degraded, err := s.pushSessionForLoad(ctx, c, r.cfg.remoteCwd, requireSaved)
+	if err != nil {
+		return nil, remote, degraded, err
+	}
+	s.mu.Lock()
+	local := s.localPath
+	s.mu.Unlock()
+	data, err := os.ReadFile(local)
+	if err != nil {
+		return nil, remote, degraded, fmt.Errorf("read pushed session source: %w", err)
+	}
+	proof, err := newDeliveryProof(cursor, lease, sid, local, data)
+	return proof, remote, degraded, err
+}
+
 // takeoverResult 是一次 session/load 接管的结果快照（可安全复制）。
 //
 // 只看会话泵的 Result 无法判断接管是否成功：接管失败返回的是 outFatal/
 // !Migratable，旧代码把它当成了「已恢复」并记下 result=resumed（conv 1857
 // 就是这样一边报成功一边把错误招回 codeg 导致 cancelled）。
 type takeoverResult struct {
-	ok       bool
-	degraded bool
-	resumed  bool
-	took     time.Duration
-	err      error
+	ok        bool
+	degraded  bool
+	resumed   bool
+	cursorGap bool // 目标端没有收到源端新增段：必须重推补 gap，不能记 resumed
+	took      time.Duration
+	err       error
 }
 
 // takeoverState 是 Takeover 闭包与调用方共享的可变状态（需锁）。
 type takeoverState struct {
 	mu  sync.Mutex
 	res takeoverResult
+}
+
+func (a *takeoverState) setCursorGap() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.res.cursorGap = true
 }
 
 func (a *takeoverState) setResult(err error, took time.Duration, resumed bool) {
@@ -1152,16 +1285,48 @@ func (a *takeoverState) snapshot() takeoverResult {
 // 三个阶段都受 cfg.loadBudget 硬约束，超时逐次裁短；降级走控制面已验证的
 // 「空会话 + 重放最后一条 user prompt」路径（TurnRetrier），codeg 的
 // sessionId 不变，turn 能继续并正常 turn_end。
-func (r *acpRunner) takeoverLease(c *client.Client, argv []string, envPath, backend string, in migrationInputs, resume migrationResume, cfg migrationConfig, fullLoad bool) (takeoverResult, sessionclient.Result, *client.Client) {
+func (r *acpRunner) takeoverLease(c *client.Client, argv []string, envPath, backend string, in migrationInputs, resume migrationResume, cfg migrationConfig, fullLoad bool, proof *deliveryProof, repush func() (*deliveryProof, error)) (takeoverResult, sessionclient.Result, *client.Client) {
 	loadDeadline := time.Now().Add(cfg.loadBudget)
 	// 子步骤事件的 dur= 要真实：takeover-retry / degraded 都是「在本次接管里
 	// 从什么时候起的」。之前传 0，日志里全是 dur=0s。
 	began := time.Now()
 
+	// attempt 在 load 回执到达后做投递证据校验：只有回执对应本次推送的
+	// 字节、且源端没有越过它继续增长，才允许把进度点往前推。
+	attempt := func(budget time.Duration, p *deliveryProof) (sessionclient.Result, *client.Client, takeoverResult) {
+		// 投递回执在 runTakeover 收到 session/load result 的当下确认，
+		// 不等整个会话结束；att.cursorGap 由 Takeover 闭包写回。
+		mres, mc, att := r.runMigratedSession(r.ctx, c, argv, envPath, backend, in, resume, clampTimeout(budget, loadDeadline), p)
+		if att.cursorGap {
+			r.migrateEvent("cursor-gap", "", backend, time.Since(began), shortErr(att.err), true)
+		}
+		return mres, mc, att
+	}
+
 	// 1) 首次 session/load（用全部预算，但不能超过 loadTimeout）。
-	mres, mc, att := r.runMigratedSession(r.ctx, c, argv, envPath, backend, in, resume, clampTimeout(cfg.loadTimeout, loadDeadline))
+	mres, mc, att := attempt(cfg.loadTimeout, proof)
 	if att.ok {
 		return att, mres, mc
+	}
+
+	// 1b) 转录涨了但目标端没收到：重读/重传补 gap 后重新 load。这里绝不
+	// 降级成空会话冒充成功（那会直接跳读未确认段）。
+	if att.cursorGap {
+		if repush == nil || !cfg.fitsAfter(time.Until(loadDeadline), cfg.loadRetryTimeout) || !r.waitDelay(cfg) {
+			return att, mres, mc
+		}
+		r.logf("MIGRATE-CURSOR-REPUSH trace=%s to=%s reason=%s", r.cfg.trace, backend, shortErr(att.err))
+		r.migrateEvent("cursor-repush", "", backend, time.Since(began), "re-push transcript to fill delivery gap", false)
+		refreshed, err := repush()
+		if err != nil {
+			att.err = fmt.Errorf("补投递 gap 失败: %w", err)
+			return att, mres, mc
+		}
+		proof = refreshed
+		mres, mc, att = attempt(cfg.loadRetryTimeout, proof)
+		if att.ok || att.cursorGap {
+			return att, mres, mc
+		}
 	}
 
 	// 2) 暂时性错误（超时/传输抖动）且预算够：同一租约原样重试一次。
@@ -1172,15 +1337,17 @@ func (r *acpRunner) takeoverLease(c *client.Client, argv []string, envPath, back
 	if loadFailureRetryable(att.err) && cfg.fitsAfter(time.Until(loadDeadline), cfg.loadRetryTimeout) && r.waitDelay(cfg) {
 		r.logf("MIGRATE-TAKEOVER-RETRY trace=%s to=%s reason=%s", r.cfg.trace, backend, shortErr(att.err))
 		r.migrateEvent("takeover-retry", "", backend, time.Since(began), "retry: "+shortErr(att.err), false)
-		mres, mc, att = r.runMigratedSession(r.ctx, c, argv, envPath, backend, in, resume, clampTimeout(cfg.loadRetryTimeout, loadDeadline))
-		if att.ok {
+		mres, mc, att = attempt(cfg.loadRetryTimeout, proof)
+		if att.ok || att.cursorGap {
 			return att, mres, mc
 		}
 	}
 
 	// 3) 降级兜底：把目标端的会话文件换成同 sid 的空会话，重建后重放最后
 	//    一条 user prompt。只有这里会标 MIGRATE-DEGRADED。
-	if fullLoad || !cfg.canAttempt(time.Until(loadDeadline)) || !r.waitDelay(cfg) {
+	//    投递 gap 未补好时不能走这里：空会话 + 重放只覆盖最后一条 prompt，
+	//    会把前面未确认的段直接跳过。
+	if att.cursorGap || fullLoad || !cfg.canAttempt(time.Until(loadDeadline)) || !r.waitDelay(cfg) {
 		return att, mres, mc
 	}
 	r.logf("MIGRATE-DEGRADED trace=%s reason=load_failed action=empty_session+replay sid=%s", r.cfg.trace, in.sid)
@@ -1199,7 +1366,7 @@ func (r *acpRunner) takeoverLease(c *client.Client, argv []string, envPath, back
 	if !degradedResume.needed {
 		r.logf("MIGRATE-DEGRADED-SKIP trace=%s reason=no_prompt_in_flight", r.cfg.trace)
 	}
-	mres, mc, att = r.runMigratedSession(r.ctx, c, argv, envPath, backend, in, degradedResume, clampTimeout(cfg.loadDegradedTimeout, loadDeadline))
+	mres, mc, att = r.runMigratedSession(r.ctx, c, argv, envPath, backend, in, degradedResume, clampTimeout(cfg.loadDegradedTimeout, loadDeadline), nil)
 	att.degraded = true
 	return att, mres, mc
 }
@@ -1283,7 +1450,7 @@ func (r *acpRunner) forceDegradedSession(ctx context.Context, c *client.Client) 
 //   - Takeover：握手后先 initialize + session/load（新 adapter 是全新进程）；
 //   - StdinBase：旧租约上已发出的 stdin 不再重放（Rebase 后的绝对偏移）；
 //   - 不清理旧租约的 env 文件（对端已经没了，清理由调用方 best-effort 做）。
-func (r *acpRunner) runMigratedSession(ctx context.Context, c *client.Client, argv []string, envPath, backend string, in migrationInputs, resume migrationResume, loadBudget time.Duration) (sessionclient.Result, *client.Client, takeoverResult) {
+func (r *acpRunner) runMigratedSession(ctx context.Context, c *client.Client, argv []string, envPath, backend string, in migrationInputs, resume migrationResume, loadBudget time.Duration, proof *deliveryProof) (sessionclient.Result, *client.Client, takeoverResult) {
 	r.dispatchMu.Lock()
 	r.backend = backend
 	r.dispatchMu.Unlock()
@@ -1338,7 +1505,10 @@ func (r *acpRunner) runMigratedSession(ctx context.Context, c *client.Client, ar
 		PingEvery:            25 * time.Second,
 		Takeover: func(tio sessionclient.TakeoverIO) error {
 			t0 := time.Now()
-			err := r.runTakeover(tio, in.initLine, in.mcpServers, in.sid, loadBudget)
+			err := r.runTakeover(tio, in.initLine, in.mcpServers, in.sid, backend, loadBudget, proof)
+			if err != nil && proof != nil && proof.gap {
+				att.setCursorGap()
+			}
 			resumed := false
 			if err == nil {
 				r.activeClient.Store(c)
@@ -1490,7 +1660,7 @@ func (r *acpRunner) currentSID() string {
 // 顺序与 codeg 首次建会话一致：initialize -> notifications/initialized ->
 // session/load。期间 adapter 回放的历史消息全部丢弃：codeg 的 transcript
 // 里已经有这些内容，再推一遍会出现重复消息。
-func (r *acpRunner) runTakeover(tio sessionclient.TakeoverIO, initLine, mcpServers []byte, sid string, budget time.Duration) error {
+func (r *acpRunner) runTakeover(tio sessionclient.TakeoverIO, initLine, mcpServers []byte, sid, lease string, budget time.Duration, proof *deliveryProof) error {
 	if sid == "" {
 		return fmt.Errorf("缺少 ACP sessionId，无法 session/load")
 	}
@@ -1526,6 +1696,20 @@ func (r *acpRunner) runTakeover(tio sessionclient.TakeoverIO, initLine, mcpServe
 		return fmt.Errorf("session/load: %w", err)
 	}
 	r.logf("MIGRATE-TAKEOVER-OK trace=%s sid=%s", r.cfg.trace, sid)
+	// 进度点只在这里推进：session/load 的 result 已经收到，并且回执
+	// 对应的正是本次推送的字节；源端在推送后又涨了则不能确认。
+	if proof == nil {
+		return nil
+	}
+	if err := proof.confirm(lease, sid); err != nil {
+		if proof.gap {
+			r.logf("MIGRATE-CURSOR-GAP trace=%s to=%s err=%v delivered=%d（转录涨了但目标端没收到，不推进）",
+				r.cfg.trace, lease, err, proof.delivered())
+		}
+		return err
+	}
+	r.logf("MIGRATE-DELIVERY-OK trace=%s to=%s sid=%s cursor=%d（已确认投递，非转录增长）",
+		r.cfg.trace, lease, sid, proof.delivered())
 	return nil
 }
 

@@ -104,6 +104,13 @@ func (l *logRecorder) waitFor(t *testing.T, substr string, timeout time.Duration
 	return false
 }
 
+// snapshot 返回按时间顺序排列的日志副本，供「gap 之前不得报成功」这类断言使用。
+func (l *logRecorder) snapshot() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.lines...)
+}
+
 // adapterScript 写一个假 adapter：按 ACP 报文回应 initialize / session/new /
 // session/load / session/prompt。
 //
@@ -295,6 +302,10 @@ func TestMigrationIntegrationDualLeases(t *testing.T) {
 	}
 	if !lg.waitFor(t, "MIGRATE-SESSION-PUSH", 10*time.Second) {
 		t.Fatalf("应先推会话文件: %v", lg.lines)
+	}
+	// 新契约：真实迁移必须走投递回执确认，不能只凭 session/load 回包或转录行数。
+	if !lg.waitFor(t, "MIGRATE-DELIVERY-OK", 20*time.Second) {
+		t.Fatalf("迁移应记录已确认投递的进度点: %v", lg.lines)
 	}
 
 	// 会话文件必须落在 lease-b 的 sessions 根下。
@@ -738,5 +749,123 @@ func TestMigrationRetriesSessionLoadTimeout(t *testing.T) {
 	}
 	if fx.lg.has("MIGRATE-EXHAUSTED") {
 		t.Fatalf("一次 load 超时不应直接耗尽预算: %v", fx.lg.lines)
+	}
+}
+
+// —— GUGU-READ-CURSOR-DONE：已投递证据 / 禁止跳读 ———————————————
+
+// growingTranscriptAdapterScript 在第一次 session/load 时把一行新转录写进
+// 控制面会话文件（环境里模拟「源端又涨了，但目标租约收到的还是旧推送」），
+// 然后照样回 load 成功的 result。旧实现会把它当成 resumed；新契约必须拒绝
+// 这条回执，重推补 gap 后才推进。
+func growingTranscriptAdapterScript(t *testing.T, dir, pointer string) string {
+	t.Helper()
+	script := `#!/bin/sh
+tag=$(basename "$HOME")
+reply() {
+  line="$1"; res="$2"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+  if [ -n "$id" ]; then
+    printf '{"jsonrpc":"2.0","id":"%s","result":%s}\n' "$id" "$res"
+    return
+  fi
+  id=$(printf '%s' "$line" | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p')
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$res"
+}
+while IFS= read -r line; do
+  case "$line" in
+    *'"initialize"'*)
+      reply "$line" '{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}' ;;
+    *'"session/new"'*)
+      echo '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"turn_end"}}}'
+      reply "$line" '{"sessionId":"sid-resume"}' ;;
+    *'"session/load"'*)
+      if [ -f '` + pointer + `' ] && [ ! -f "$HOME/grown-once" ]; then
+        : > "$HOME/grown-once"
+        target=$(cat '` + pointer + `' 2>/dev/null)
+        if [ -n "$target" ]; then
+          printf '{"type":"message","message":{"role":"user","content":[{"type":"text","text":"GROWN-AFTER-PUSH"}]}}\n' >> "$target"
+        fi
+      fi
+      reply "$line" '{}' ;;
+    *'"session/prompt"'*)
+      echo "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"from-$tag\"}}}}"
+      echo '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"turn_end"}}}'
+      reply "$line" '{"stopReason":"end_turn"}' ;;
+  esac
+done
+`
+	path := filepath.Join(dir, "growing-adapter.sh")
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestMigrationRejectsGrownTranscriptUntilGapIsRepushed(t *testing.T) {
+	pointer := filepath.Join(t.TempDir(), "grow-pointer")
+	adapter := growingTranscriptAdapterScript(t, t.TempDir(), pointer)
+	fx := newMigrationFixture(t, adapter)
+	defer fx.finish(t)
+	sid := "sid-resume"
+	fx.seed(t, `{"type":"session","id":"`+sid+`","cwd":"`+fx.remote+`"}`+"\n"+
+		`{"type":"message","message":{"role":"user","content":[{"type":"text","text":"PROMPT-ONE"}]}}`+"\n")
+
+	// 告诉 adapter 往控制面会话副本追加新行；文件在 seed 后才知道。
+	s := fx.r.currentSyncer()
+	if s == nil {
+		t.Fatal("没有同步器")
+	}
+	s.mu.Lock()
+	local := s.localPath
+	s.mu.Unlock()
+	if err := os.WriteFile(pointer, []byte(local), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	fx.write(t, `{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"`+sid+`","prompt":[{"type":"text","text":"one"}]}}`)
+	if !fx.out.waitFor(t, "from-home-lease-a", 20*time.Second) {
+		t.Fatalf("lease-a 没有输出: %s", fx.out.String())
+	}
+	fx.leaseA.kill()
+
+	// 目标端虽然回了 load 成功，但源端转录在推送后继续涨了：必须判 gap。
+	if !fx.lg.waitFor(t, "MIGRATE-CURSOR-GAP", 40*time.Second) {
+		t.Fatalf("转录涨了但目标没收到，必须报投递 gap: %v", fx.lg.snapshot())
+	}
+	for _, line := range fx.lg.snapshot() {
+		if strings.Contains(line, "MIGRATE-CURSOR-GAP") {
+			break
+		}
+		if strings.Contains(line, "MIGRATE-OK") || strings.Contains(line, "MIGRATE-DELIVERY-OK") {
+			t.Fatalf("gap 被判成成功（日志顺序错误）: %v", fx.lg.snapshot())
+		}
+	}
+	if !fx.lg.waitFor(t, "MIGRATE-CURSOR-REPUSH", 20*time.Second) {
+		t.Fatalf("gap 应先重推补上，而不是直接推进: %v", fx.lg.snapshot())
+	}
+	if !fx.lg.waitFor(t, "MIGRATE-DELIVERY-OK", 20*time.Second) {
+		t.Fatalf("补 gap 后才应有已投递进度点: %v", fx.lg.snapshot())
+	}
+	// gap 补好后才把新 prompt 交给 lease-b：真实续跑必须在新租约上出字。
+	fx.write(t, `{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"`+sid+`","prompt":[{"type":"text","text":"after-gap"}]}}`)
+	if !fx.out.waitFor(t, "from-home-lease-b", 20*time.Second) {
+		t.Fatalf("补 gap 后 lease-b 没有继续输出: %s", fx.out.String())
+	}
+	if !fx.lg.waitFor(t, "SESSION-TAKEOVER-OK backend=lease-b", 20*time.Second) {
+		t.Fatalf("补 gap 后迁移应成功: %v", fx.lg.snapshot())
+	}
+
+	// 目标租约上最终必须真的收到那一行，才算推进。
+	pushed, err := findPushed(t, fx.leaseB.home, sid)
+	if err != nil {
+		t.Fatalf("lease-b 上没有会话文件: %v", err)
+	}
+	data, err := os.ReadFile(pushed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "GROWN-AFTER-PUSH") {
+		t.Fatalf("补 gap 后目标端仍缺新增行: %s", data)
 	}
 }
