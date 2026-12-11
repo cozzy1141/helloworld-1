@@ -51,6 +51,7 @@ from pathlib import Path
 from typing import Any
 
 import config
+import okx_hygiene
 import provider_status as pstatus
 import serve_client
 import survival_log
@@ -141,6 +142,14 @@ EXECUTE_HEARTBEAT_TIMEOUT_S = config.execute_heartbeat_timeout_s()
 #: 心跳 cell 本体：一次 print，无状态、无 IO、毫秒级；带固定 marker 便于在
 #: 远端执行历史与本仓测试里识别心跳 cell。
 HEARTBEAT_CODE = "print('lease-heartbeat')"
+#: OKX 磁盘卫生：bootstrap 的一次 sweep 不够（租约 11h、lane 可随时死亡/结算）。
+#: monitor 每 OKX_SWEEP_INTERVAL_S 给 active 租约发一个自包含维护 cell；租约侧
+#: /work 可用低于 OKX_SWEEP_PRESSURE_FREE_GIB 时，cell 当轮立即跑压力 sweep。
+#: 与 clone_lane 的 20 GiB 启动闸门语义不同：这里只催回收，不拦任何 lane。
+OKX_SWEEP_ENABLED = True
+OKX_SWEEP_INTERVAL_S = 60.0
+OKX_SWEEP_TIMEOUT_S = 45
+OKX_SWEEP_PRESSURE_FREE_GIB = float(okx_hygiene.DEFAULT_PRESSURE_FREE_GIB)
 #: 到期前主动轮换：剩余时间低于 ROTATE_BEFORE_S 时标记 rotation=scheduled；
 #: 低于 ROTATE_GRACE_S 时停旧建新（单 runtime 槽位，无法双租约并行）。
 ROTATE_BEFORE_S = 1800
@@ -466,6 +475,12 @@ class LeaseConfig:
     #: 本轮；cell 本身仍在远端队列里最终执行（execute_code 无 cancel API），
     #: kernel 活动的目的照样达成，harness 侧只记日志不触发任何恢复。
     execute_heartbeat_timeout_s: int = EXECUTE_HEARTBEAT_TIMEOUT_S
+    #: OKX lane 清理跟上租约生命期：周期维护 + 25 GiB 磁盘压力触发。
+    #: 独立于 bootstrap 的一次性 sweep；关掉即回到旧行为（仅 bootstrap）。
+    okx_sweep: bool = OKX_SWEEP_ENABLED
+    okx_sweep_interval_s: float = OKX_SWEEP_INTERVAL_S
+    okx_sweep_timeout_s: int = OKX_SWEEP_TIMEOUT_S
+    okx_sweep_pressure_free_gib: float = OKX_SWEEP_PRESSURE_FREE_GIB
     ttl_s: float | None = DEFAULT_TTL_S
     monitor_interval_s: float = MONITOR_INTERVAL_S
     probe_interval_s: float = PROBE_INTERVAL_S
@@ -1224,6 +1239,8 @@ class LeaseManager:
         #: execute_code 心跳在途的租约（单飞）：同一 kernel 的心跳未返回前
         #: 不再排第二个 cell，避免心跳自身堆积。
         self._heartbeating: set[str] = set()
+        #: OKX 卫生 sweep 在途的租约（单飞，避免 monitor 每 tick 堆 cell）。
+        self._sweeping: set[str] = set()
         #: RotationController 接管后为 True：_monitor_loop 不再跑旧的
         #: maybe_rotate（单租约“停旧建新”），避免两套轮换互相打架。
         #: 回退：把控制器停掉（enabled=false）并把本标志置回 False，
@@ -2831,6 +2848,145 @@ class LeaseManager:
                 self._heartbeating.discard(lease_id)
             self._forget(threading.current_thread())
 
+    def _maybe_okx_sweep(self, rec: dict[str, Any], now: float) -> bool:
+        """monitor 每轮调：定期给活 kernel 发一次 OKX 卫生维护 cell。
+
+        与心跳同构：worker 线程执行、单飞、超时短、失败只记日志，绝不碰探活
+        计数或恢复路径。``maintenance_code()`` 在租约侧读 /work 余量，低于
+        25 GiB 时当轮立即触发压力 sweep，因此“定期”同时覆盖了压力触发。
+        """
+        if not bool(getattr(self.cfg, "okx_sweep", OKX_SWEEP_ENABLED)):
+            return False
+        interval = max(
+            1.0,
+            float(
+                getattr(self.cfg, "okx_sweep_interval_s", OKX_SWEEP_INTERVAL_S)
+                or OKX_SWEEP_INTERVAL_S
+            ),
+        )
+        last = float(
+            rec.get("last_okx_sweep_at") or rec.get("started") or rec.get("created") or now
+        )
+        if now - last < interval:
+            return False
+        lease_id = str(rec.get("id") or "")
+        if not lease_id or lease_id in self._sweeping:
+            return False
+        with self._lock:
+            if lease_id in self._sweeping:
+                return False
+            live = dict(self._live.get(lease_id) or {})
+        if not live or not live.get("kernel_id"):
+            return False
+        if lease_id in self._restarting_serve:
+            return False
+        with self._lock:
+            if lease_id in self._sweeping:
+                return False
+            self._sweeping.add(lease_id)
+        self._spawn(
+            self._okx_sweep_worker, lease_id, str(rec.get("name") or ""), live
+        )
+        return True
+
+    def _okx_sweep_worker(
+        self, lease_id: str, name: str, live: dict[str, Any]
+    ) -> None:
+        """卫生 sweep worker：解析远端 marker，记回收/释放/余量/告警日志。"""
+        ok = False
+        report: dict[str, Any] = {}
+        try:
+            proxy_url = live.get("proxy_url") or ""
+            proxy_token = live.get("proxy_token") or ""
+            kernel_id = live.get("kernel_id") or ""
+            token = live.get("token") or ""
+            endpoint = live.get("endpoint") or ""
+            if not (proxy_url and kernel_id):
+                return  # live 信息不完整，等下一轮
+            code = okx_hygiene.maintenance_code(
+                pressure_free_gib=float(
+                    getattr(
+                        self.cfg,
+                        "okx_sweep_pressure_free_gib",
+                        OKX_SWEEP_PRESSURE_FREE_GIB,
+                    )
+                ),
+                max_age_s=float(
+                    getattr(self.cfg, "okx_lane_ttl_s", 6 * 3600)
+                ),
+            )
+            out, err, rc = self._maint_execute_code(
+                name,
+                proxy_url,
+                proxy_token,
+                kernel_id,
+                code,
+                timeout=int(
+                    getattr(self.cfg, "okx_sweep_timeout_s", OKX_SWEEP_TIMEOUT_S)
+                    or OKX_SWEEP_TIMEOUT_S
+                ),
+                access_token=token,
+                endpoint=endpoint,
+            )
+            if int(rc) == 0:
+                for line in (out or "").splitlines():
+                    if line.startswith(okx_hygiene.SWEEP_MARKER + " "):
+                        try:
+                            report = json.loads(line.split(" ", 1)[1])
+                        except ValueError:
+                            report = {}
+                        break
+            ok = bool(report)
+            if ok:
+                logger.info(
+                    "okx_sweep_ok lease_id=%s trigger=%s removed=%d kept=%d"
+                    " freed_gib=%s free_gib=%s unregistered=%d",
+                    lease_id,
+                    report.get("trigger"),
+                    int(report.get("removed_count") or 0),
+                    int(report.get("kept_count") or 0),
+                    report.get("freed_gib"),
+                    report.get("free_gib"),
+                    int(report.get("unregistered_count") or 0),
+                )
+                if report.get("pressure"):
+                    logger.warning(
+                        "okx_sweep_pressure lease_id=%s free_gib=%s threshold=%s",
+                        lease_id,
+                        report.get("free_gib"),
+                        report.get("pressure_free_gib"),
+                    )
+            else:
+                logger.warning(
+                    "okx_sweep_failed lease_id=%s rc=%s stderr=%s",
+                    lease_id,
+                    rc,
+                    _redact((err or "")[-200:]),
+                )
+        except Exception as exc:  # noqa: BLE001 — sweep 失败绝不触发恢复
+            logger.warning(
+                "okx_sweep_error lease_id=%s error=%s",
+                lease_id,
+                _redact(f"{type(exc).__name__}: {exc}"),
+            )
+        finally:
+            with self._lock:
+                self._sweeping.discard(lease_id)
+            try:
+                cur = self.store.find_lease(lease_id) or {}
+                attempts = int(cur.get("okx_sweeps") or 0) + 1
+                failures = int(cur.get("okx_sweep_failures") or 0) + (0 if ok else 1)
+                self._update_if(
+                    lease_id,
+                    LEASE_ACTIVE,
+                    last_okx_sweep_at=self.now(),
+                    okx_sweeps=attempts,
+                    okx_sweep_failures=failures,
+                )
+            except Exception as exc:  # noqa: BLE001 — 计数失败不影响租约
+                logger.warning("okx_sweep_state_error lease_id=%s error=%s", lease_id, exc)
+            self._forget(threading.current_thread())
+
     def _sync_workspace_worker(self, lease_id: str) -> None:
         try:
             self.sync_workspace(lease_id)
@@ -3495,6 +3651,10 @@ class LeaseManager:
                 try:
                     self._maybe_execute_heartbeat(rec, now)
                 except Exception:  # noqa: BLE001 — 心跳失败不能拖垮监控
+                    pass
+                try:
+                    self._maybe_okx_sweep(rec, now)
+                except Exception:  # noqa: BLE001 — 卫生 sweep 失败不能拖垮监控
                     pass
 
     def maybe_rotate(self, rec: dict[str, Any], now: float) -> bool:
