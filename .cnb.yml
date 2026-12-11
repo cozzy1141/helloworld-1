@@ -16,16 +16,34 @@
 # 仓库后把 stickland.top 换成真实组织名（见 cnb-pilot-colab-lab-runbook.md）。
 # 触发说明：CNB 只监听 CNB 自己的仓库；GitHub 侧代码需镜像到 CNB
 # （git push --mirror），镜像延迟最长约 1 小时。
-# 已知差异（相对 docker.yml）：无 paths 过滤——PR 流水线对所有到 main 的 PR
-# 都跑；无 concurrency cancel-in-progress（CNB 的 lock 语义未核实，未启用）。
+# 省核时（2026-12-12）：main push 加 runner.cpus=2（CNB 默认 8 核）、
+# pipeline lock（cancel-in-progress，防快速连推重复构建）与 ifModify 路径过滤；
+# PR 与 tag 流水线保持原样。PR 流水线仍对所有到 main 的 PR 跑（未加 paths 过滤）。
+# ifModify 不支持「新建分支的 push」（无对比基准，CNB 会忽略检查），
+# 文档明确支持非新建分支的 push；此类遗漏可用 CNB 网页端手动触发兜底。
 
 main:
   push:
     - name: docker-build-push
       imports:
         - https://cnb.cool/stickland.top/cnb-keys/-/blob/main/envs.yaml
+      runner: {cpus: 2}
       services:
         - docker
+      lock:
+        key: docker-${CNB_EVENT}-${CNB_BRANCH}
+        expires: 3600
+        timeout: 3600
+        wait: false
+        cancel-in-progress: true
+        cancel-in-wait: true
+      ifModify:
+        - "Dockerfile"
+        - "requirements.txt"
+        - "pyproject.toml"
+        - "harness/**"
+        - "docker/**"
+        - ".cnb.yml"
       stages:
         - name: build and push
           script: |
