@@ -643,6 +643,7 @@ class ExecutorDeathEventTest(DualLeaseFixture):
 class BudgetWarningTest(DualLeaseFixture):
     def test_budget_warning_fires_once_per_crossing(self):
         self.write_config(
+            budgets_enabled=True,  # 预算预警依赖预算字段生效（缺省 OFF）
             accounts={
                 "primary": {"backend": "colab-a", "port": 19002, "budget": generous_budget()},
                 "cozzy1141": {
@@ -669,6 +670,7 @@ class BudgetWarningTest(DualLeaseFixture):
 
     def test_budget_warning_on_hours(self):
         self.write_config(
+            budgets_enabled=True,
             accounts={
                 "primary": {
                     "backend": "colab-a",
@@ -687,6 +689,7 @@ class BudgetWarningTest(DualLeaseFixture):
         self.assertIn("24h 用量", alerts[0]["message"])
 
     def test_no_warning_below_threshold(self):
+        self.write_config(budgets_enabled=True)
         ctl = self.controller(FakeLeaseManager([lease_row("L1", "primary", "colab-a")]))
         ctl.tick(NOW)
         self.assertEqual(

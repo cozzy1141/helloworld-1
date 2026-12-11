@@ -181,6 +181,18 @@ DEFAULT_ACCOUNT_BUDGET = rot.Budget(
     max_hours_7d=DEFAULT_ACCOUNT_HOURS_7D,
     max_starts_24h=rot.STARTS_BUDGET_MIN,
 )
+#: rotation.json 顶层 ``budgets_enabled``：账号 ``budget`` 三键的总开关。
+#: 缺省/非法一律 OFF（与 survival-tiers.py 的 writer 口径一致：只有显式
+#: ``true`` 才写预算）；关闭时文件里的旧预算绝不能约束调度。
+DEFAULT_BUDGETS_ENABLED: bool = False
+#: 预算关闭时替代文件预算的有限“不设限”上限。有限值是为了让状态文件
+#: 里的 per_account_limits 仍是合法 JSON（不写 Infinity）；starts 的兜底
+#: 只在没有任何动态推导结果（N=0）时生效，有推导时仍用推导值。
+BUDGETS_DISABLED_BUDGET = rot.Budget(
+    max_hours_24h=24.0 * 365.0 * 100.0,
+    max_hours_7d=24.0 * 365.0 * 700.0,
+    max_starts_24h=1_000_000_000,
+)
 #: 寿命估计的滚动窗口：24h 内确认死亡的 runtime 样本。
 BUDGET_LIFETIME_WINDOW_S: float = 24 * 3600.0
 #: 为寿命估计最多回读 executor-events 的尾部字节数（大文件不能拖慢 tick）。
@@ -720,6 +732,32 @@ def _as_bool(doc: dict[str, Any], key: str, default: bool, warnings: list[str]) 
         warnings.append(f"rotation.json 的 {key} 非布尔（{raw!r}），用默认值 {default}")
         return bool(default)
     return raw
+
+
+def budgets_enabled_from_doc(doc: Any, warnings: list[str] | None = None) -> bool:
+    """读 rotation.json 顶层的 ``budgets_enabled``；缺失/非布尔默认 OFF。
+
+    这是账号 ``budget`` 字段生效的唯一开关：writer 侧（survival-tiers.py）
+    也只在它为 ``true`` 时才写预算。字符串 ``"true"`` 不算显式开启。
+    """
+    if not isinstance(doc, dict):
+        return DEFAULT_BUDGETS_ENABLED
+    raw = doc.get("budgets_enabled", DEFAULT_BUDGETS_ENABLED)
+    if isinstance(raw, bool):
+        return raw
+    if warnings is not None:
+        warnings.append(
+            f"rotation.json 的 budgets_enabled 非布尔（{raw!r}），按 false 处理"
+        )
+    return DEFAULT_BUDGETS_ENABLED
+
+
+def load_budgets_enabled(
+    path: str | Path | None = None, warnings: list[str] | None = None
+) -> bool:
+    """从配置路径读预算总开关；文件缺失/损坏时默认 OFF（fail-safe）。"""
+    cfg_path = Path(path).expanduser() if path else default_config_path()
+    return budgets_enabled_from_doc(_read_json(cfg_path), warnings)
 
 
 def _parse_pool(raw: Any, warnings: list[str]) -> rot.PoolConfig:
@@ -1537,6 +1575,11 @@ class RotationController:
         self.config, self.account_configs, self._config_warnings = load_rotation_config(
             self.config_path, mapping_path=self.account_map_path
         )
+        #: 账号预算三键的总开关（顶层 budgets_enabled，缺省 OFF）。每 tick
+        #: 重读，运维关/开预算后不需要重启控制器。
+        self._budgets_enabled = load_budgets_enabled(
+            self.config_path, self._config_warnings
+        )
         #: 自动映射文档：{version, updated, accounts{slug:{backend,port,...}},
         #: migrations{slug:{from_port,to_port,state,...}}}。
         self._account_map = load_account_mapping(self.account_map_path)
@@ -1830,6 +1873,7 @@ class RotationController:
             self._record_alert("config_reload_failed", f"重读 rotation.json 失败：{exc}")
             return
         self.config, self.account_configs = cfg, accounts
+        self._budgets_enabled = load_budgets_enabled(self.config_path, warnings)
         # 配置警告只进状态文件（config_warnings），不每 tick 重复发告警。
         self._config_warnings = warnings
 
@@ -2705,10 +2749,16 @@ class RotationController:
         self._budget_alloc = alloc
         # 每次重算一条日志：N、寿命（含来源/样本数/安全系数）、floor、推导值、
         # 以及每账号**生效**值（min(推导, 分档)：分档更小听分档，推导更小听推导）。
+        # 预算关闭时忽略文件里手写的 starts（哪怕它更小），只保留动态推导
+        # 额度；开启时维持既有“min(推导, 手写)”口径。
         self._budget_effective = {
             slug: rot.effective_starts_cap(
                 alloc.per_account_starts,
-                int(ac.budget.max_starts_24h) if ac.budget_starts_explicit else None,
+                (
+                    int(ac.budget.max_starts_24h)
+                    if ac.budget_starts_explicit and self._budgets_enabled
+                    else None
+                ),
             )
             for slug, ac in sorted(self.account_configs.items())
         }
@@ -2731,7 +2781,18 @@ class RotationController:
         return alloc
 
     def _effective_budget(self, slug: str, mapping: AccountConfig) -> rot.Budget:
-        """账号**生效**预算：手动 written starts 优先，其余走上一步的推导值。"""
+        """账号**生效**预算：预算开关关闭时，文件里的三键一律不参与调度。
+
+        小时预算换成不设限的有限哨兵（最终仍被 cfg.window_s 约束），starts
+        只保留按账号数动态推导的结果——这是唯一不来自账号 ``budget`` 字段
+        的额度。开启时完全回到原有口径（手动 starts 优先，小时用文件值）。
+        """
+        if not self._budgets_enabled:
+            return rot.apply_budget_allocation(
+                BUDGETS_DISABLED_BUDGET,
+                self._budget_alloc,
+                starts_explicit=False,
+            )
         return rot.apply_budget_allocation(
             mapping.budget,
             self._budget_alloc,

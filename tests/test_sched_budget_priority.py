@@ -151,7 +151,7 @@ class _CtlFixture(unittest.TestCase):
         logging_setup.reset("rotation")
         self._tmp.cleanup()
 
-    def write_config(self, *, min_serving: int = 0) -> None:
+    def write_config(self, *, min_serving: int = 0, **overrides) -> None:
         doc = {
             "enabled": True,
             "lead_s": 3600,
@@ -159,6 +159,7 @@ class _CtlFixture(unittest.TestCase):
             "pool": {"min_serving": min_serving},
             "accounts": self.accounts_cfg,
         }
+        doc.update(overrides)
         self.config_path.write_text(json.dumps(doc))
 
     def controller(self) -> rc.RotationController:
@@ -183,6 +184,7 @@ class CapacityStatusTest(_CtlFixture):
     """capacity 状态块：每账号有效上限 + 可持续 floor。"""
 
     def test_per_account_limits_and_sustainable_floor_written(self):
+        self.write_config(budgets_enabled=True)  # 预算口径用例显式 opt-in
         ctl = self.controller()
         ctl.tick(NOW)
         cap = self.state()["capacity"]
@@ -202,7 +204,7 @@ class CapacityStatusTest(_CtlFixture):
     def test_effective_total_respects_tier_cap(self):
         # 全部账号显式分档 starts=8（< 推导 12）→ 有效每账号 8，总量 48。
         self.accounts_cfg = tier_accounts(8)
-        self.write_config()
+        self.write_config(budgets_enabled=True)
         ctl = self.controller()
         ctl.tick(NOW)
         cap = self.state()["capacity"]
@@ -225,7 +227,7 @@ class SustainableFloorAlertTest(_CtlFixture):
     def test_alert_when_sustainable_below_min_serving(self):
         # 每账号分档 8 → 总量 48 → 可持续 2.898 < min_serving 3 → 告警。
         self.accounts_cfg = tier_accounts(8)
-        self.write_config(min_serving=3)
+        self.write_config(min_serving=3, budgets_enabled=True)
         ctl = self.controller()
         ctl.tick(NOW)
         state = self.state()

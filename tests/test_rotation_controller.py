@@ -2107,6 +2107,7 @@ class ChurnP0ControllerTest(ControllerTest):
     def test_execute_create_blocked_by_budget(self):
         write_config(
             self.config_path,
+            budgets_enabled=True,  # 预算执行用例必须显式 opt-in（缺省 OFF）
             accounts={
                 "primary": {
                     "backend": "colab-a",

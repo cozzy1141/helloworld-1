@@ -299,6 +299,7 @@ class ControllerAllocationTest(_CtlFixture):
 
     def test_manual_starts_is_respected(self):
         self.write_config(
+            budgets_enabled=True,  # 预算总开关打开，手写 6 次才生效
             accounts={
                 "cozzy1141": {
                     "backend": "colab-b",
@@ -349,6 +350,7 @@ class ControllerAllocationTest(_CtlFixture):
 
     def test_manual_hours_only_still_derives_starts(self):
         self.write_config(
+            budgets_enabled=True,  # 打开预算开关，手写小时预算才生效
             accounts={
                 "cozzy1141": {
                     "backend": "colab-b",
@@ -518,6 +520,106 @@ class L5R3DynamicReplayTest(unittest.TestCase):
         new = replay.capacity_math(accounts=6, floor=3, starts_cap_per_account=12)
         self.assertTrue(new["caps"][12]["feasible"])
         self.assertGreaterEqual(new["caps"][12]["sustainable_floor"], 4.0)
+
+
+class BudgetToggleTest(_CtlFixture):
+    """COLAB-BUDGET-TOGGLE-20261211：顶层 budgets_enabled 默认 OFF。
+
+    writer(survival-tiers.py) 只在 flag=true 时写账号预算；控制器这边必须
+    对称地只在 flag=true 时**执行**它。关闭时文件里残留的 T4 4/30/6 不得
+    卡住 hours/starts；starts 只保留按账号数动态推导的额度。
+    """
+
+    T4_BUDGET = {"max_hours_24h": 4, "max_hours_7d": 30, "max_starts_24h": 6}
+
+    def write_toggle_config(self, *, flag: bool | None = None) -> None:
+        accounts = {
+            "primary": {
+                "backend": "colab-a",
+                "port": 19002,
+                "budget": dict(self.T4_BUDGET),
+            }
+        }
+        overrides = {} if flag is None else {"budgets_enabled": flag}
+        self.write_config(accounts=accounts, **overrides)
+
+    def _primary_budget(self, ctl: rc.RotationController) -> rot.Budget:
+        views, _ = ctl._account_views(NOW)
+        return next(v.budget for v in views if v.slug == "primary")
+
+    def _exhaust_stale_budget(self, ctl: rc.RotationController) -> None:
+        """6 次启动 + 25h runtime：旧 T4 预算(4/30/6)一定判“预算不足”。"""
+        ledger = ctl._ledgers.setdefault("primary", rot.UsageLedger())
+        for _ in range(6):
+            ledger.record_start(NOW - 60.0)
+        ledger.record_runtime(NOW - 25 * 3600.0, NOW)
+
+    def test_absent_flag_ignores_account_budget(self):
+        self.write_toggle_config()
+        self.assertFalse(rc.load_budgets_enabled(self.config_path))
+        ctl = self.controller()
+        ctl.tick(NOW)
+        budget = self._primary_budget(ctl)
+        derived = ctl._budget_alloc.per_account_starts
+        # hours 不设限；starts 只剩动态推导值，不再是文件里的 6。
+        self.assertGreater(budget.max_hours_24h, 4.0)
+        self.assertGreater(budget.max_hours_7d, 30.0)
+        self.assertEqual(budget.max_starts_24h, derived)
+        self.assertNotEqual(budget.max_starts_24h, 6)
+        self.assertEqual(self.state()["effective_starts_budget"]["primary"], derived)
+        self._exhaust_stale_budget(ctl)
+        self.assertEqual(ctl._budget_block_reason("primary", NOW), "")
+
+    def test_false_flag_ignores_account_budget(self):
+        self.write_toggle_config(flag=False)
+        ctl = self.controller()
+        ctl.tick(NOW)
+        budget = self._primary_budget(ctl)
+        self.assertGreater(budget.max_hours_24h, 30.0)
+        self.assertEqual(budget.max_starts_24h, ctl._budget_alloc.per_account_starts)
+        self._exhaust_stale_budget(ctl)
+        self.assertEqual(ctl._budget_block_reason("primary", NOW), "")
+
+    def test_non_boolean_flag_defaults_off(self):
+        self.write_toggle_config()
+        doc = json.loads(self.config_path.read_text())
+        doc["budgets_enabled"] = "true"  # 字符串不是显式 true
+        self.config_path.write_text(json.dumps(doc))
+        self.assertFalse(rc.load_budgets_enabled(self.config_path))
+        ctl = self.controller()
+        ctl.tick(NOW)
+        self.assertGreater(self._primary_budget(ctl).max_hours_24h, 4.0)
+
+    def test_true_flag_enforces_same_budget(self):
+        self.write_toggle_config(flag=True)
+        self.assertTrue(rc.load_budgets_enabled(self.config_path))
+        ctl = self.controller()
+        ctl.tick(NOW)
+        budget = self._primary_budget(ctl)
+        self.assertEqual(
+            (
+                budget.max_hours_24h,
+                budget.max_hours_7d,
+                budget.max_starts_24h,
+            ),
+            (4.0, 30.0, 6),
+        )
+        self.assertEqual(self.state()["effective_starts_budget"]["primary"], 6)
+        self._exhaust_stale_budget(ctl)
+        self.assertIn("预算不足", ctl._budget_block_reason("primary", NOW))
+
+    def test_flag_flips_on_next_tick_without_restart(self):
+        self.write_toggle_config(flag=False)
+        ctl = self.controller()
+        ctl.tick(NOW)
+        self.assertGreater(self._primary_budget(ctl).max_hours_24h, 30.0)
+        doc = json.loads(self.config_path.read_text())
+        doc["budgets_enabled"] = True
+        self.config_path.write_text(json.dumps(doc))
+        ctl.tick(NOW + 30)
+        budget = self._primary_budget(ctl)
+        self.assertEqual((budget.max_hours_24h, budget.max_starts_24h), (4.0, 6))
+        self.assertEqual(self.state()["effective_starts_budget"]["primary"], 6)
 
 
 if __name__ == "__main__":
