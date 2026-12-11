@@ -23,7 +23,14 @@
 3. 结束清理：``finish_lane()`` / ``sweep()`` 只删本模块在
    ``/work/.okx-lanes/`` 下登记且带 marker 的隔离 clone；
    常驻 ``/work/<repo>``、``/work/ref`` 与凭据目录永不触碰。
-   bootstrap 每次启动时调用 sweep 回收已过期的登记 lane。
+   bootstrap 每次启动时回收一次；**租约生命期内**由
+   ``maintenance_sweep()`` / ``maintenance_code()`` 接入控制面 monitor
+   周期维护（默认 60s），并在 /work 可用 <25 GiB 时当轮立即触发压力回收。
+   未登记且无 marker 的 ``/work/okx-merge-*`` 只报告、绝不删除。
+
+4. lane 取码：所有 OKX lane 必须调 ``clone_lane()``（CLI: ``clone``），
+   结束调 ``finish_lane()``；``lane_instructions()`` 给出可直接贴进任务书的
+   最小用法。禁止 lane 自己手写 ``git clone ... /work/okx-merge-*``。
 
 不依赖第三方包；可在租约上直接 ``python3 harness/okx_hygiene.py --help``。
 """
@@ -31,6 +38,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import shutil
@@ -45,7 +53,16 @@ DEFAULT_REF_ROOT = "/work/ref"
 DEFAULT_LANE_ROOT = "/work/.okx-lanes"
 DEFAULT_ORIGIN = "https://github.com/stickland1101/okx.git"
 DEFAULT_MIN_FREE_GIB = 20.0
+#: 周期维护里的磁盘压力线：低于它当轮立即跑一次 sweep（告警 + 回收已过期登记 clone）。
+#: 与 clone_lane 的 20 GiB 启动闸门是两个不同语义：门拦新 lane，压力线催回收。
+DEFAULT_PRESSURE_FREE_GIB = 25.0
 DEFAULT_TTL_S = 6 * 3600
+#: 未登记全量克隆的报告前缀（只报告，不删）。
+LEGACY_CLONE_PREFIX = "okx-merge-"
+SWEEP_MARKER = "__BRIDGE_OKX_SWEEP__"
+SWEEP_LOG = "OKX-LANE-SWEEP"
+PRESSURE_LOG = "OKX-DISK-PRESSURE"
+UNREGISTERED_LOG = "OKX-LANE-UNREGISTERED"
 #: 老 lane 的全量克隆目录（只读数据来源，不删、不改）。
 LEGACY_DATA_SOURCES = (
     "/work/okx-btmerge-20261210",
@@ -134,6 +151,57 @@ def _safe_lane_dir(path: str | Path, lane_root: str | Path = DEFAULT_LANE_ROOT) 
     if dest == root or root not in dest.parents or len(dest.relative_to(root).parts) != 1:
         raise ValueError("lane 目录必须在 %s 的直接子层：%s" % (root, dest))
     return dest
+
+
+def _free_value(
+    path: str | Path = "/work", usage_fn: Callable[[str], Any] | None = None
+) -> float:
+    """可用 GiB；``usage_fn`` 注入与 ``check_free_space`` 同款。"""
+    usage = usage_fn or shutil.disk_usage
+    return float(usage(str(path)).free) / (1024**3)
+
+
+def _unregistered_clones(
+    work_root: str | Path = "/work",
+    *,
+    ref_root: str | Path = DEFAULT_REF_ROOT,
+    lane_root: str | Path = DEFAULT_LANE_ROOT,
+) -> list[str]:
+    """报告 /work 下无 marker、未登记的 OKX 全量克隆目录（只读，绝不删）。
+
+    典型目标是历史任务书留下的 ``/work/okx-merge-*``。常驻数据仓
+    （``LEGACY_DATA_SOURCES``）、共享 ref、登记目录与带 marker 的目录都跳过。
+    """
+    work = Path(work_root)
+    if not work.is_dir():
+        return []
+    try:
+        lane = Path(lane_root).resolve()
+    except OSError:
+        lane = Path(lane_root)
+    known = {str(Path(p).resolve()) for p in LEGACY_DATA_SOURCES}
+    registered_dest = set()
+    for entry in _load_registry(ref_root)["lanes"].values():
+        if isinstance(entry, dict) and entry.get("dest"):
+            registered_dest.add(str(Path(str(entry["dest"])).resolve()))
+    found: list[str] = []
+    candidates = set(work.glob(LEGACY_CLONE_PREFIX + "*"))
+    candidates.update(p for p in work.glob("okx-*") if (p / ".git").exists())
+    for p in sorted(candidates, key=lambda q: str(q)):
+        if not p.is_dir() or p.is_symlink():
+            continue
+        try:
+            rp = p.resolve()
+        except OSError:
+            continue
+        if str(rp) in known or str(rp) in registered_dest:
+            continue
+        if rp == lane or lane in rp.parents:
+            continue
+        if (p / ".git" / MARKER_NAME).is_file():
+            continue
+        found.append(str(p))
+    return found
 
 
 def prepare_shared(
@@ -341,8 +409,13 @@ def sweep(
     lease_id: str = "",
     max_age_s: float = DEFAULT_TTL_S,
     now_fn: Callable[[], float] = time.time,
+    trigger: str = "manual",
 ) -> dict[str, Any]:
-    """bootstrap 钩子：回收过期（或属于当前租约已结束）的登记 lane。"""
+    """回收过期登记 lane（周期/压力/bootstrap 都走这里）。
+
+    ``lease_id`` 只在**租约已结束时**显式传入以清掉该租约遗留；周期维护
+    绝不传它，否则会把同一租约正在跑的 lane 一起删掉。
+    """
     now = now_fn()
     registry = _load_registry(ref_root)
     removed: list[str] = []
@@ -359,7 +432,148 @@ def sweep(
             continue
         res = finish_lane(lane_id, ref_root=ref_root, lane_root=lane_root, now_fn=now_fn)
         (removed if res["removed"] else kept).append(lane_id)
-    return {"removed": removed, "kept": kept, "now": now}
+    return {"removed": removed, "kept": kept, "now": now, "trigger": trigger}
+
+
+def maintenance_sweep(
+    *,
+    ref_root: str | Path = DEFAULT_REF_ROOT,
+    lane_root: str | Path = DEFAULT_LANE_ROOT,
+    work_root: str | Path = "/work",
+    pressure_free_gib: float = DEFAULT_PRESSURE_FREE_GIB,
+    max_age_s: float = DEFAULT_TTL_S,
+    usage_fn: Callable[[str], Any] | None = None,
+    now_fn: Callable[[], float] = time.time,
+    log_fn: Callable[[str], None] | None = print,
+) -> dict[str, Any]:
+    """租约生命期内的周期/压力维护钩子；内部只调既有 ``sweep()``。
+
+    - 每轮读 /work 可用：低于 ``pressure_free_gib`` 记告警并立即 sweep；
+      否则也 sweep（周期回收），两者都只删登记且带 marker 的过期 clone。
+    - 返回给调用方的报告含回收数、释放 GiB、剩余 GiB、未登记目录清单。
+    - ``log_fn=None`` 可静默（CLI 用）；默认 print，便于 kernel cell 回传。
+    """
+    free_before = round(_free_value(work_root, usage_fn), 3)
+    pressure = free_before < float(pressure_free_gib)
+    trigger = "pressure" if pressure else "periodic"
+    if pressure and log_fn is not None:
+        log_fn(
+            "%s ALERT: %s 可用 %.2f GiB < %.2f GiB，立即执行激进 sweep"
+            "（仅回收登记且过期的隔离 clone）"
+            % (PRESSURE_LOG, work_root, free_before, float(pressure_free_gib))
+        )
+    res = sweep(
+        ref_root=ref_root, lane_root=lane_root, max_age_s=max_age_s,
+        now_fn=now_fn, trigger=trigger,
+    )
+    free_after = round(_free_value(work_root, usage_fn), 3)
+    unregistered = _unregistered_clones(
+        work_root, ref_root=ref_root, lane_root=lane_root
+    )
+    report = {
+        "trigger": trigger,
+        "pressure": pressure,
+        "pressure_free_gib": float(pressure_free_gib),
+        "removed_count": len(res["removed"]),
+        "kept_count": len(res["kept"]),
+        "removed": res["removed"],
+        "kept": res["kept"],
+        "freed_gib": round(max(0.0, free_after - free_before), 3),
+        "free_before_gib": free_before,
+        "free_gib": free_after,
+        "unregistered": unregistered,
+        "unregistered_count": len(unregistered),
+        "now": res["now"],
+    }
+    if log_fn is not None:
+        log_fn(
+            "%s trigger=%s removed=%d kept=%d freed_gib=%.3f free_gib=%.3f"
+            % (SWEEP_LOG, trigger, report["removed_count"], report["kept_count"],
+               report["freed_gib"], report["free_gib"])
+        )
+        if unregistered:
+            log_fn(
+                "%s ALERT: 未登记 OKX 全量克隆 %d 个（只报告不删除）：%s"
+                % (UNREGISTERED_LOG, len(unregistered), ",".join(unregistered[:5]))
+            )
+    return report
+
+
+def maintenance_code(
+    *,
+    ref_root: str | Path = DEFAULT_REF_ROOT,
+    lane_root: str | Path = DEFAULT_LANE_ROOT,
+    work_root: str | Path = "/work",
+    pressure_free_gib: float = DEFAULT_PRESSURE_FREE_GIB,
+    max_age_s: float = DEFAULT_TTL_S,
+    source: str = "",
+) -> str:
+    """生成控制面 monitor 发到租约 kernel 的自包含维护 cell。
+
+    单文件自包含：把本模块源码 base64 内嵌，kernel 里 exec 后调用
+    ``maintenance_sweep()``，最后打印 ``__BRIDGE_OKX_SWEEP__`` 供控制面解析。
+    不依赖租约上是否已部署 colab-lab 仓；``source`` 只供测试注入。
+    """
+    src = source or Path(__file__).read_text(encoding="utf-8")
+    encoded = base64.b64encode(src.encode("utf-8")).decode("ascii")
+    return (
+        "import base64, json\n"
+        "_OKX_HYGIENE_SRC = " + repr(encoded) + "\n"
+        "_OKX_HYGIENE_NS = {'__name__': 'okx_hygiene'}\n"
+        "exec(compile(base64.b64decode(_OKX_HYGIENE_SRC), '<okx_hygiene>', 'exec'),"
+        " _OKX_HYGIENE_NS)\n"
+        "_OKX_SWEEP_REPORT = _OKX_HYGIENE_NS['maintenance_sweep']("
+        "ref_root=" + repr(str(ref_root)) + ", lane_root=" + repr(str(lane_root)) +
+        ", work_root=" + repr(str(work_root)) +
+        ", pressure_free_gib=" + repr(float(pressure_free_gib)) +
+        ", max_age_s=" + repr(float(max_age_s)) + ", log_fn=print)\n"
+        "print(" + repr(SWEEP_MARKER) +
+        ", json.dumps(_OKX_SWEEP_REPORT, sort_keys=True))\n"
+    )
+
+
+def lane_instructions(
+    lane_id: str,
+    branch: str = "",
+    *,
+    ref_root: str | Path = DEFAULT_REF_ROOT,
+    lane_root: str | Path = DEFAULT_LANE_ROOT,
+    lease_id: str = "",
+    harness_dir: str = "/work/colab-lab/harness",
+) -> str:
+    """OKX lane 任务书必贴的最小取码/收尾命令（唯一合法路径）。
+
+    凭据不进 argv/不贴 token：clone 本身只读租约内共享 mirror；需要补取
+    远端分支时用 ``git -C <lane> -c credential.helper=... fetch``。
+    """
+    if not lane_id:
+        raise ValueError("lane_id 必填")
+    lease_arg = ("    lease_id=" + repr(lease_id) + ",\n") if lease_id else ""
+    cli_lease = (" --lease-id " + lease_id) if lease_id else ""
+    return (
+        "# FIX-DISK-ROOT-20261211：OKX lane 必须走 clone_lane()/finish_lane()，\n"
+        "# 禁止手写 git clone ... /work/okx-merge-*（会复制 12G objects + 11.4G 数据）。\n"
+        "# harness_dir 换成你本次任务独占 colab-lab 克隆的 harness 目录。\n"
+        "import sys; sys.path.insert(0, " + repr(harness_dir) + ")\n"
+        "from okx_hygiene import clone_lane, finish_lane\n"
+        "lane = clone_lane(\n"
+        "    'okx', lane_id=" + repr(lane_id) + ", branch=" + (repr(branch) if branch else "''") +
+        ",\n"
+        "    ref_root=" + repr(str(ref_root)) + ", lane_root=" + repr(str(lane_root)) +
+        ",\n" + lease_arg +
+        "    origin='https://github.com/stickland1101/okx.git',\n"
+        ")\n"
+        "workdir = lane['dest']  # 隔离工作区；objects 走 /work/ref/okx.git，data/market 硬链接\n"
+        "# 远端分支若不在共享 mirror：定向 fetch，沿用租约 staged 凭据，不传 token：\n"
+        "# git -C " + repr(str(Path(lane_root) / ("okx-" + lane_id))) +
+        " -c credential.helper='store --file=/work/gitcred-stage/.git-credentials' \\\n"
+        "#     fetch origin " + (branch or "<branch>") + "\n"
+        "# lane 结束（含失败 finally）：finish_lane(" + repr(lane_id) + \
+        ") 立刻释放隔离目录。\n"
+        "# CLI 等价（同样只走 clone_lane）：python3 " + repr(harness_dir + "/okx_hygiene.py") +
+        " clone --lane-id " + lane_id + " --branch " + (branch or "<branch>") +
+        cli_lease + "\n"
+    )
 
 
 def status(*, ref_root: str | Path = DEFAULT_REF_ROOT) -> dict[str, Any]:
@@ -406,6 +620,20 @@ def _main(argv: list[str] | None = None) -> int:
     p.add_argument("--lane-root", default=DEFAULT_LANE_ROOT)
     p.add_argument("--lease-id", default="")
     p.add_argument("--max-age-s", type=float, default=DEFAULT_TTL_S)
+    p = sub.add_parser("maintenance", help="周期/压力维护 sweep（带日志报告）")
+    p.add_argument("--ref-root", default=DEFAULT_REF_ROOT)
+    p.add_argument("--lane-root", default=DEFAULT_LANE_ROOT)
+    p.add_argument("--work-root", default="/work")
+    p.add_argument("--pressure-free-gib", type=float, default=DEFAULT_PRESSURE_FREE_GIB)
+    p.add_argument("--max-age-s", type=float, default=DEFAULT_TTL_S)
+    p.add_argument("--quiet", action="store_true")
+    p = sub.add_parser("lane-instructions", help="打印 OKX lane 必贴的最小 clone_lane 用法")
+    p.add_argument("--lane-id", required=True)
+    p.add_argument("--branch", default="")
+    p.add_argument("--lease-id", default="")
+    p.add_argument("--harness-dir", default="/work/colab-lab/harness")
+    p.add_argument("--ref-root", default=DEFAULT_REF_ROOT)
+    p.add_argument("--lane-root", default=DEFAULT_LANE_ROOT)
     args = ap.parse_args(argv)
     try:
         if args.cmd == "status":
@@ -425,6 +653,21 @@ def _main(argv: list[str] | None = None) -> int:
             )
         elif args.cmd == "finish":
             out = finish_lane(args.lane_id, ref_root=args.ref_root, lane_root=args.lane_root)
+        elif args.cmd == "maintenance":
+            out = maintenance_sweep(
+                ref_root=args.ref_root, lane_root=args.lane_root,
+                work_root=args.work_root,
+                pressure_free_gib=args.pressure_free_gib,
+                max_age_s=args.max_age_s,
+                log_fn=None if args.quiet else print,
+            )
+        elif args.cmd == "lane-instructions":
+            print(lane_instructions(
+                args.lane_id, args.branch, ref_root=args.ref_root,
+                lane_root=args.lane_root, lease_id=args.lease_id,
+                harness_dir=args.harness_dir,
+            ))
+            return 0
         else:
             out = sweep(
                 ref_root=args.ref_root, lane_root=args.lane_root,
