@@ -518,7 +518,7 @@ func (r *acpRunner) runDeferredSession(ctx context.Context, c *client.Client, ar
 	// 本地应答过，不能再发给新 adapter；prompt 及之后必须原样重放。
 	in.base = r.rebaseAfterSessionStart()
 	r.logf("DISPATCH-DEFER-BIND trace=%s to=%s sid=%s base=%d", r.cfg.trace, backend, sid, in.base)
-	mres, _, att := r.runMigratedSession(ctx, c, argv, envPath, backend, in, migrationResume{}, deferBindLoadBudget())
+	mres, _, att := r.runMigratedSession(ctx, c, argv, envPath, backend, in, migrationResume{}, deferBindLoadBudget(), nil)
 	if !att.ok {
 		r.logf("DISPATCH-DEFER-BIND-FAILED trace=%s to=%s err=%v", r.cfg.trace, backend, att.err)
 	}
