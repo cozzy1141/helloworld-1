@@ -191,8 +191,16 @@ def run_acp_prompt(bundle: Path | str, *, pi_command: str | Path, cwd: str | Pat
             record(msg)
             if msg.get("id") == 3:
                 elapsed_ms = (time.monotonic() - t_prompt) * 1000.0
-                stop_reason = (msg.get("result") or {}).get("stopReason")
                 raw_response = msg
+                result = msg.get("result") or {}
+                # Newer bundles (1477fc85+ in production) propagate a failed
+                # turn as a JSON-RPC error whose `data.stopReason` carries the
+                # ACP stop reason, instead of a successful result. Read both
+                # shapes so the retry-settled assertions still see "error".
+                error = msg.get("error") or {}
+                error_data = error.get("data") if isinstance(error, dict) else None
+                error_data = error_data if isinstance(error_data, dict) else {}
+                stop_reason = result.get("stopReason") or error_data.get("stopReason")
                 break
         # Keep listening briefly: anything the bundle emits after completing the
         # prompt (e.g. a second turn_end) must show up in the transcript too.
