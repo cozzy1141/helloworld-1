@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/stickland1101/bridge/internal/auth"
 	"github.com/stickland1101/bridge/internal/logx"
 	"github.com/stickland1101/bridge/internal/relay"
 	"github.com/stickland1101/bridge/internal/server"
@@ -330,6 +331,13 @@ func runReverse(registerURL, name, token, lease string, handler http.Handler, ba
 	delay := baseDelay
 	consecFail := 0
 	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
+	// 阶段 3：runID 是实例身份（每次进程启动生成一次，重连时复用），relay
+	// 据此拒绝“不同实例同名顶替”；idKey 每次注册尝试都换，保证真正的断线
+	// 重连不会被 2 分钟去重窗口挡住，只有同一请求的重复提交才被去重。
+	runID, err := auth.NewNonce()
+	if err != nil {
+		runID = strconv.Itoa(os.Getpid()) + "-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	}
 	startedAt := time.Now()
 	var downSince time.Time // 零值 = 当前在线，或还没连过
 	everConnected := false  // 区分「隧道假死」与「从来没连上」：后者不能重启
@@ -383,8 +391,14 @@ func runReverse(registerURL, name, token, lease string, handler http.Handler, ba
 			}
 		}
 
+		idKey, ierr := auth.NewNonce()
+		if ierr != nil {
+			idKey = strconv.FormatInt(time.Now().UnixNano(), 10)
+		}
 		dctx, dcancel := context.WithTimeout(context.Background(), 30*time.Second)
-		tm, err := relay.DialWithLease(dctx, registerURL, name, token, lease, topt)
+		// 阶段 3 身份/fencing + beta 的 tunnel 调参：两者都要传下去。
+		tm, err := relay.DialWithIdentity(dctx, registerURL, name, token, lease,
+			relay.Identity{RunID: runID, IDKey: idKey}, topt)
 		dcancel()
 		if err != nil {
 			log.Printf("reverse: register failed: %v", err)

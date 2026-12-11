@@ -903,6 +903,19 @@ func TestRelayDisconnectLogsLiveStreams(t *testing.T) {
 	if drops := f.logs.count("RELAY-STREAM-DROP"); drops != 0 {
 		t.Fatalf("健康隧道顶替期间不应杀流，实际 STREAM-DROP=%d\n%s", drops, f.logs.dump())
 	}
+	if drops := f.rs.StreamDrops(); drops != 0 {
+		t.Fatalf("健康隧道顶替期间杀流计数应为 0，实际 %d", drops)
+	}
+	// 连续多次同名重注册（顶替风暴）仍不得杀掉首条隧道上的活流。
+	for i := 0; i < 4; i++ {
+		f.executor(echoHandler())
+	}
+	if drops := f.rs.StreamDrops(); drops != 0 {
+		t.Fatalf("多次顶替后杀流计数应为 0，实际 %d\n%s", drops, f.logs.dump())
+	}
+	if drops := f.logs.count("RELAY-STREAM-DROP"); drops != 0 {
+		t.Fatalf("多次顶替后不应有 STREAM-DROP，实际 %d\n%s", drops, f.logs.dump())
+	}
 	if d := f.logs.count("DISCONNECT name=agent"); d != 0 {
 		t.Fatalf("旧隧道还在 drain，不应立刻 DISCONNECT：%d\n%s", d, f.logs.dump())
 	}
@@ -922,7 +935,7 @@ func TestRelayDisconnectLogsLiveStreams(t *testing.T) {
 	held = nil
 	deadline = time.Now().Add(3 * time.Second)
 	for {
-		if f.logs.count("REGISTER-RETIRE") == 1 &&
+		if f.logs.count("REGISTER-RETIRE") >= 1 &&
 			f.logs.count("DISCONNECT-CLASS name=agent kind=planned") >= 1 {
 			break
 		}
