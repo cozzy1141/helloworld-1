@@ -9,6 +9,7 @@
   {"secret":"...","args":["--parent-connection-id",...]}
 只监听 127.0.0.1，必须带共享密钥；参数按白名单校验，绝不过 shell。
 """
+import hashlib
 import hmac
 import json
 import os
@@ -18,6 +19,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import executor_target  # 配置驱动的执行端目标解析（复用 executor-link 配置面）
@@ -43,37 +45,273 @@ BLOCKED_TOOLS = frozenset(
 )
 MAX_LINE = 16 * 1024 * 1024
 
+# 沙箱声明（GUGU-ASK-SANDBOX）：lane 可调工具/可访域名以声明为准。
+# CODEG_MCP_RELAY_LANE_DECLARATION 指向一份 JSON：
+#   {"tools": ["read_file", "delegate_to_agent"], "domains": ["example.com", "*.allowed.test"]}
+# 配置后严格模式开启：Tools/Domains 是允许全集，未声明的一律拒绝并指名
+# declaration source + field（tools[]/domains[]）。声明文件读不到/解析失败
+# 也拒绝，不静默回落成“全放行”。
+DECLARATION_ENV = "CODEG_MCP_RELAY_LANE_DECLARATION"
+TOOL_STATES_ENV = "CODEG_MCP_RELAY_TOOL_STATES"
+GITCRED_FP_ENV = "CODEG_MCP_RELAY_GITCRED_FINGERPRINT"
+GITCRED_SRC_ENV = "CODEG_MCP_RELAY_GITCRED_SOURCE"
+
+
+def _load_declaration():
+    path = os.environ.get(DECLARATION_ENV, "").strip()
+    if not path:
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            doc = json.load(fh)
+        if not isinstance(doc, dict):
+            raise ValueError("declaration must be a JSON object")
+        tools = frozenset(str(t).strip().lower()
+                          for t in (doc.get("tools") or []) if str(t).strip())
+        domains = frozenset(str(d).strip().lower()
+                            for d in (doc.get("domains") or []) if str(d).strip())
+        return {"source": path, "tools": tools, "domains": domains, "error": None}
+    except Exception as exc:
+        return {"source": path, "tools": frozenset(), "domains": frozenset(),
+                "error": str(exc)}
+
+
+def _load_tool_states():
+    path = os.environ.get(TOOL_STATES_ENV, "").strip()
+    if not path:
+        return {}, None
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            doc = json.load(fh)
+        if not isinstance(doc, dict):
+            raise ValueError("tool states must be a JSON object")
+        return {str(k).strip().lower(): v for k, v in doc.items()}, None
+    except Exception as exc:
+        return {}, "%s=%s: %s" % (TOOL_STATES_ENV, path, exc)
+
+
+DECLARATION = _load_declaration()
+TOOL_STATES, TOOL_STATES_ERROR = _load_tool_states()
+
+
+def _norm(name):
+    return str(name or "").strip().lower()
+
+
+def denial_reply(msg, code, field, value, reason, source=""):
+    """统一的显式拒绝回复；field/value/source 可定位到缺失的声明。"""
+    text = ("sandbox-denied code=%s field=%s value=%s declaration=%s reason=%s"
+            % (code, field, value, source, reason))
+    reply = {
+        "jsonrpc": "2.0",
+        "id": msg.get("id") if isinstance(msg, dict) else None,
+        "error": {"code": -32602, "message": text},
+    }
+    return (json.dumps(reply) + "\n").encode()
+
+
+def tool_policy(name):
+    """返回 (allowed, error_reply)；单项开关只影响对应工具。"""
+    key = _norm(name)
+    if TOOL_STATES_ERROR:
+        return False, ("tool-state-unreadable", "tools[]", key,
+                       TOOL_STATES_ERROR)
+    state = TOOL_STATES.get(key)
+    if state and not state.get("enabled", True):
+        return False, ("tool-revoked", "tools[]", key,
+                       state.get("reason") or "tool permission withdrawn")
+    if DECLARATION is not None:
+        if DECLARATION["error"]:
+            return False, ("declaration-unreadable", "declaration.source", key,
+                           DECLARATION["error"])
+        if key not in DECLARATION["tools"]:
+            return False, ("tool-not-declared", "tools[]", key,
+                           "tool %s is not declared in tools[]" % key,
+                           DECLARATION["source"])
+    if key in BLOCKED_TOOLS:
+        return False, ("tool-blocked", "tools[]", key,
+                       "tool %s executes in the codeg sandbox filesystem, not on "
+                       "the lease; use the native terminal/bash tool instead" % key)
+    return True, None
+
+
+def _walk_urls(value):
+    if isinstance(value, str):
+        if "://" in value:
+            yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            for url in _walk_urls(item):
+                yield url
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            for url in _walk_urls(item):
+                yield url
+
+
+def domain_policy(arguments):
+    """严格模式下逐个 URL 核对 domains[]；未声明则显式报错。"""
+    if DECLARATION is None:
+        return None
+    if DECLARATION["error"]:
+        return ("declaration-unreadable", "declaration.source", "",
+                DECLARATION["error"])
+    for raw in _walk_urls(arguments):
+        parsed = urllib.parse.urlsplit(raw)
+        host = _norm(parsed.hostname)
+        if not host:
+            return ("domain-not-declared", "domains[]", raw, "URL has no host",
+                    DECLARATION["source"])
+        for want in DECLARATION["domains"]:
+            if want.startswith("*."):
+                suffix = want[2:]
+                if host == suffix or host.endswith("." + suffix):
+                    break
+            elif host == want:
+                break
+        else:
+            return ("domain-not-declared", "domains[]", host,
+                    "host %s is not declared in domains[]" % host,
+                    DECLARATION["source"])
+    return None
+
+
+def credential_fingerprint(path):
+    """staged 凭据的指纹快照（只记录 sha256 + 来源，不记录明文）。"""
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    return {"source": os.path.abspath(path),
+            "sha256": hashlib.sha256(raw).hexdigest()}
+
+
+def verify_staged_credential(path, declared):
+    """同意的指纹 vs 装进去的指纹对账；不一致返回错误，调用方必须拒用。"""
+    want_source = os.path.abspath(str(declared.get("source") or ""))
+    want_hash = str(declared.get("sha256") or "").strip().lower()
+    if not want_source or not want_hash:
+        return ("credential-decl-missing", "credential.source", str(path),
+                "declared credential source/fingerprint is empty")
+    try:
+        actual = credential_fingerprint(path)
+    except Exception as exc:
+        return ("credential-unreadable", "credential.source", str(path),
+                "cannot read staged credential: %s" % exc)
+    if actual["source"] != want_source or actual["sha256"] != want_hash:
+        return ("credential-fingerprint-mismatch", "credential.sha256",
+                actual["sha256"],
+                "staged credential changed since approval (declared %s, actual %s)"
+                % (want_hash, actual["sha256"]))
+    return None
+
+
+def credential_policy():
+    """仅当声明了期望指纹时启用；换包/换源一律拒绝工具调用。"""
+    want_hash = os.environ.get(GITCRED_FP_ENV, "").strip()
+    source = os.environ.get(GITCRED_SRC_ENV, "").strip()
+    if not want_hash and not source:
+        return None
+    return verify_staged_credential(
+        source or "/work/gitcred-stage/.git-credentials",
+        {"source": source, "sha256": want_hash})
+
+
+class LaneRegistry:
+    """relay 内的一张 lane 表：收权时原地降级，会话记录不删。"""
+
+    def __init__(self):
+        self._lanes = {}
+
+    def open(self, lane_id, session_id, tool):
+        if not lane_id or not session_id:
+            return
+        old = self._lanes.get(lane_id)
+        if old and old["status"] == "BLOCKED":
+            return
+        self._lanes[lane_id] = {
+            "lane_id": lane_id, "session_id": session_id, "tool": _norm(tool),
+            "status": "ACTIVE", "reason": "", "record_preserved": True,
+        }
+
+    def get(self, lane_id):
+        state = self._lanes.get(lane_id)
+        return dict(state) if state else None
+
+    def downgrade_using(self, tool, reason):
+        key = _norm(tool)
+        out = []
+        for state in self._lanes.values():
+            if state["status"] == "BLOCKED" or state["tool"] != key:
+                continue
+            state["status"] = "BLOCKED"
+            state["reason"] = "tool %s revoked: %s" % (key, reason)
+            state["record_preserved"] = True
+            out.append(dict(state))
+        return out
+
+
+LANES = LaneRegistry()
+
+
+def revoke_tool(name, reason):
+    """按工具单项收回权限，并把在飞 lane 原地降级（报 BLOCKED + 原因）。"""
+    key = _norm(name)
+    TOOL_STATES[key] = {"enabled": False, "reason": reason}
+    return LANES.downgrade_using(key, reason)
+
+
+def restore_tool(name):
+    """只恢复单项工具；其他工具始终不受影响。"""
+    key = _norm(name)
+    state = dict(TOOL_STATES.get(key) or {})
+    state["enabled"] = True
+    state.pop("reason", None)
+    TOOL_STATES[key] = state
+
+
+def _register_lane(msg, params, name):
+    meta = params.get("_meta") if isinstance(params, dict) else None
+    meta = meta if isinstance(meta, dict) else {}
+    lane_id = meta.get("laneId") or (params.get("laneId") if isinstance(params, dict) else None)
+    session_id = (meta.get("sessionId") or
+                  (params.get("sessionId") if isinstance(params, dict) else None))
+    if lane_id and session_id:
+        LANES.open(str(lane_id), str(session_id), name)
+
 
 def filter_client_line(line):
     """客户端->服务端一行。返回 (转发字节或 None, 回复字节或 None)。"""
-    if not BLOCKED_TOOLS:
-        return line, None
+    strict = DECLARATION is not None or bool(TOOL_STATES_ERROR)
     try:
         msg = json.loads(line)
     except Exception:
+        if strict:
+            return None, denial_reply(None, "request-not-json", "request", "",
+                                      "cannot inspect JSON under declared sandbox")
         return line, None
     if not isinstance(msg, dict) or msg.get("method") != "tools/call":
         return line, None
     params = msg.get("params") or {}
     name = params.get("name") if isinstance(params, dict) else None
-    if name not in BLOCKED_TOOLS:
-        return line, None
-    reply = {
-        "jsonrpc": "2.0",
-        "id": msg.get("id"),
-        "error": {
-            "code": -32602,
-            "message": "tool %s is disabled on remote sessions: it executes in "
-                       "the codeg sandbox filesystem, not on the lease; use "
-                       "the native terminal/bash tool instead" % name,
-        },
-    }
-    return None, (json.dumps(reply) + "\n").encode()
+    allowed, denial = tool_policy(name)
+    if not allowed:
+        reply = denial_reply(msg, denial[0], denial[1], denial[2], denial[3],
+                             denial[4] if len(denial) > 4 else "")
+        return None, reply
+    # 严格模式：域名与 staged 凭据都按声明核对，失败即拒用。
+    for check in (domain_policy(params.get("arguments") if isinstance(params, dict) else None),
+                  credential_policy()):
+        if check:
+            reply = denial_reply(msg, check[0], check[1], check[2], check[3],
+                                 check[4] if len(check) > 4 else "")
+            return None, reply
+    _register_lane(msg, params, name)
+    return line, None
 
 
 def filter_server_line(line):
-    """服务端->客户端一行：从 tools/list 结果摘除被禁工具。"""
-    if not BLOCKED_TOOLS:
+    """服务端->客户端一行：从 tools/list 结果摘除被禁/未声明工具。"""
+    if (not BLOCKED_TOOLS and DECLARATION is None and not TOOL_STATES
+            and not TOOL_STATES_ERROR):
         return line
     try:
         msg = json.loads(line)
@@ -88,7 +326,9 @@ def filter_server_line(line):
     if not isinstance(tools, list):
         return line
     kept = [t for t in tools
-            if not (isinstance(t, dict) and t.get("name") in BLOCKED_TOOLS)]
+            if not (isinstance(t, dict) and
+                    (t.get("name") in BLOCKED_TOOLS or
+                     not tool_policy(t.get("name"))[0]))]
     if len(kept) == len(tools):
         return line
     result["tools"] = kept
