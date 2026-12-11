@@ -41,6 +41,7 @@ main:
             SHORT7=$(printf '%s' "$CNB_COMMIT_SHORT" | cut -c1-7)
             VERSION="$SHORT7"
             echo "$GHCR_PAT" | docker login ghcr.io -u stickland1101 --password-stdin
+            FAILED_TARGETS=""
             for target in relay executor control; do
               IMAGE="ghcr.io/stickland1101/bridge-${target}"
               EXTRA_TAG=""
@@ -48,7 +49,8 @@ main:
                 VERSION=$(printf '%s' "$CNB_BRANCH" | sed 's/^v//')
                 EXTRA_TAG="--tag ${IMAGE}:${VERSION}"
               fi
-              docker buildx build \
+              # `if` 条件里的命令不受 set -e 影响：单个 target 失败也继续构建其余两个。
+              if docker buildx build \
                 --file deploy/docker/Dockerfile \
                 --target "$target" \
                 --build-arg "VERSION=${VERSION}" \
@@ -58,8 +60,17 @@ main:
                 --cache-from "type=registry,ref=${IMAGE}:buildcache" \
                 --cache-to "type=registry,ref=${IMAGE}:buildcache,mode=max" \
                 --push \
-                .
+                . ; then
+                echo "docker build ${target}: OK"
+              else
+                echo "docker build ${target}: FAILED"
+                FAILED_TARGETS="${FAILED_TARGETS} ${target}"
+              fi
             done
+            if [ -n "${FAILED_TARGETS}" ]; then
+              echo "docker build failed for targets:${FAILED_TARGETS}"
+              exit 1
+            fi
 
   pull_request:
     - name: docker-images-pr-build-only
@@ -91,6 +102,7 @@ main:
             SHORT7=$(printf '%s' "$CNB_COMMIT_SHORT" | cut -c1-7)
             VERSION="$SHORT7"
             # PR 不登录 GHCR、不 push；cache-from 为只读 registry 缓存。
+            FAILED_TARGETS=""
             for target in relay executor control; do
               IMAGE="ghcr.io/stickland1101/bridge-${target}"
               EXTRA_TAG=""
@@ -98,7 +110,8 @@ main:
                 VERSION=$(printf '%s' "$CNB_BRANCH" | sed 's/^v//')
                 EXTRA_TAG="--tag ${IMAGE}:${VERSION}"
               fi
-              docker buildx build \
+              # `if` 条件里的命令不受 set -e 影响：单个 target 失败也继续构建其余两个。
+              if docker buildx build \
                 --file deploy/docker/Dockerfile \
                 --target "$target" \
                 --build-arg "VERSION=${VERSION}" \
@@ -106,8 +119,17 @@ main:
                 --tag "${IMAGE}:sha-${SHORT7}" \
                 ${EXTRA_TAG} \
                 --cache-from "type=registry,ref=${IMAGE}:buildcache" \
-                .
+                . ; then
+                echo "docker build ${target}: OK"
+              else
+                echo "docker build ${target}: FAILED"
+                FAILED_TARGETS="${FAILED_TARGETS} ${target}"
+              fi
             done
+            if [ -n "${FAILED_TARGETS}" ]; then
+              echo "docker build failed for targets:${FAILED_TARGETS}"
+              exit 1
+            fi
     - name: go-test-pr
       docker:
         image: golang:1.27
@@ -156,9 +178,11 @@ main:
             # tag 触发去掉 v 前缀作为 VERSION；非 tag 用 7 位短 SHA。
             VERSION=$(printf '%s' "$CNB_BRANCH" | sed 's/^v//')
             echo "$GHCR_PAT" | docker login ghcr.io -u stickland1101 --password-stdin
+            FAILED_TARGETS=""
             for target in relay executor control; do
               IMAGE="ghcr.io/stickland1101/bridge-${target}"
-              docker buildx build \
+              # `if` 条件里的命令不受 set -e 影响：单个 target 失败也继续构建其余两个。
+              if docker buildx build \
                 --file deploy/docker/Dockerfile \
                 --target "$target" \
                 --build-arg "VERSION=${VERSION}" \
@@ -168,8 +192,17 @@ main:
                 --cache-from "type=registry,ref=${IMAGE}:buildcache" \
                 --cache-to "type=registry,ref=${IMAGE}:buildcache,mode=max" \
                 --push \
-                .
+                . ; then
+                echo "docker build ${target}: OK"
+              else
+                echo "docker build ${target}: FAILED"
+                FAILED_TARGETS="${FAILED_TARGETS} ${target}"
+              fi
             done
+            if [ -n "${FAILED_TARGETS}" ]; then
+              echo "docker build failed for targets:${FAILED_TARGETS}"
+              exit 1
+            fi
 
 # ---------------------------------------------------------------------------
 # go-test.yml：范围严格按原文——go build ./... + go test ./internal/executorlink/...
