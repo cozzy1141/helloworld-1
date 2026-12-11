@@ -374,7 +374,7 @@ export function Composer(props: ComposerProps) {
           aria-label="Message"
           value={value}
           disabled={disabled}
-          placeholder={placeholder ?? (isRunning ? "Steer the running agent (Enter), Shift+Enter for newline" : "Send a message (Enter)")}
+          placeholder={placeholder ?? (isRunning ? "追加指令，Enter 发送…" : "输入任务或提问，Enter 发送…")}
           style={styles.textarea}
           onChange={(event) => setValue(event.target.value)}
           onKeyDown={(event) => {
@@ -385,7 +385,7 @@ export function Composer(props: ComposerProps) {
           }}
         />
         <button type="button" style={styles.primary} onClick={submit} disabled={disabled || value.trim().length === 0}>
-          {isRunning ? (mode === "steer" ? "Steer" : "Queue follow-up") : "Send"}
+          {isRunning ? (mode === "steer" ? "追加" : "排队") : "发送"}
         </button>
       </div>
 

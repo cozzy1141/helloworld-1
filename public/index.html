@@ -5,15 +5,15 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="referrer" content="strict-origin-when-cross-origin" />
     <meta name="color-scheme" content="dark light" />
-    <title>one agent · 浏览器里的个人智能体</title>
+    <title>one-agent</title>
     <style>
       /* 启动壳：主题背景色提前上墙，JS 加载期间显示加载动画，避免白屏/黑屏 */
-      html{background:#111111}
-      html[data-theme=light]{background:#f4f4f4}
-      #boot{position:fixed;inset:0;display:flex;flex-direction:column;gap:14px;align-items:center;justify-content:center;background:#111111;color:#ababab;font:14px/1.6 system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;z-index:9}
-      html[data-theme=light] #boot{background:#f4f4f4;color:#5c5c5c}
-      #boot .ring{width:28px;height:28px;border:3px solid #333333;border-top-color:#93b3ad;border-radius:50%;animation:bootspin .9s linear infinite}
-      html[data-theme=light] #boot .ring{border-color:#d9d9d9;border-top-color:#4f6f6a}
+      html{background:#0d1620}
+      html[data-theme=light]{background:#f6f2e9}
+      #boot{position:fixed;inset:0;display:flex;flex-direction:column;gap:14px;align-items:center;justify-content:center;background:#0d1620;color:#9daec0;font:14px/1.6 system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;z-index:9}
+      html[data-theme=light] #boot{background:#f6f2e9;color:#6c6556}
+      #boot .ring{width:28px;height:28px;border:3px solid #26384a;border-top-color:#80b7ac;border-radius:50%;animation:bootspin .9s linear infinite}
+      html[data-theme=light] #boot .ring{border-color:#ddd4c2;border-top-color:#38695f}
       @keyframes bootspin{to{transform:rotate(360deg)}}
       @media (prefers-reduced-motion: reduce){#boot .ring{animation:none}}
     </style>

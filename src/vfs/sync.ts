@@ -197,7 +197,7 @@ async function acquireWithLockFile(
 }
 
 /** Read-only banner text shared by the UI. */
-export const READ_ONLY_BANNER = "只读模式：另一个标签页持有写锁。关闭其他标签页后刷新即可写入。";
+export const READ_ONLY_BANNER = "只读模式：另一标签页占用写锁。";
 
 // ---------------------------------------------------------------------------
 // Sync controller

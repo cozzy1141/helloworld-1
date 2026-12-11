@@ -20,60 +20,68 @@ export const OA_THEME_STORAGE_KEY = "oa-theme";
 
 export const OA_THEME_PALETTE: Record<OaTheme, Record<string, string>> = {
   light: {
-    "--oa-bg": "#f4f4f4",
-    "--oa-surface": "#ffffff",
-    "--oa-surface-2": "#ececec",
-    "--oa-surface-3": "#dedede",
-    "--oa-border": "#d9d9d9",
-    "--oa-border-strong": "#b8b8b8",
-    "--oa-text": "#1a1a1a",
-    "--oa-text-secondary": "#3d3d3d",
-    "--oa-text-muted": "#5c5c5c",
-    "--oa-accent": "#4f6f6a",
-    "--oa-accent-bg": "#e7eded",
-    "--oa-accent-border": "#b5c1be",
-    "--oa-on-accent": "#ffffff",
-    "--oa-success": "#476b4f",
-    "--oa-success-bg": "#e9edea",
-    "--oa-success-border": "#b7c2ba",
-    "--oa-warning": "#73613a",
-    "--oa-warning-bg": "#f1efe8",
-    "--oa-warning-border": "#c9bda0",
-    "--oa-error": "#7c4a4a",
-    "--oa-error-bg": "#f2ebeb",
-    "--oa-error-border": "#cdb0b0",
-    "--oa-highlight": "#dedac9",
-    "--oa-code-bg": "#ececec",
-    "--oa-code-text": "#262626",
-    "--oa-scrim": "rgba(0,0,0,.38)",
+    "--oa-bg": "#f6f2e9",
+    "--oa-surface": "#fffdf7",
+    "--oa-surface-2": "#f0eadc",
+    "--oa-surface-3": "#e5dccb",
+    "--oa-border": "#ddd4c2",
+    "--oa-border-strong": "#b6ab95",
+    "--oa-text": "#201e19",
+    "--oa-text-secondary": "#4c463b",
+    "--oa-text-muted": "#6c6556",
+    "--oa-accent": "#38695f",
+    "--oa-accent-bg": "#e2ece7",
+    "--oa-accent-border": "#a8c3b9",
+    "--oa-on-accent": "#fffdf7",
+    "--oa-success": "#3f6949",
+    "--oa-success-bg": "#e5ece5",
+    "--oa-success-border": "#adc0ae",
+    "--oa-warning": "#6d5a35",
+    "--oa-warning-bg": "#f2ead8",
+    "--oa-warning-border": "#c8b994",
+    "--oa-error": "#774545",
+    "--oa-error-bg": "#f3e8e6",
+    "--oa-error-border": "#caa9a5",
+    "--oa-highlight": "#e6dfc9",
+    "--oa-code-bg": "#f0eadc",
+    "--oa-code-text": "#2b281f",
+    "--oa-scrim": "rgba(28,27,22,.34)",
+    "--oa-radius-sm": "8px",
+    "--oa-radius-lg": "14px",
+    "--oa-shadow-sm": "0 1px 3px rgba(45,39,27,.07)",
+    "--oa-shadow-md": "0 10px 28px rgba(45,39,27,.14)",
   },
   dark: {
-    "--oa-bg": "#111111",
-    "--oa-surface": "#1a1a1a",
-    "--oa-surface-2": "#242424",
-    "--oa-surface-3": "#2f2f2f",
-    "--oa-border": "#333333",
-    "--oa-border-strong": "#4d4d4d",
-    "--oa-text": "#e8e8e8",
-    "--oa-text-secondary": "#c6c6c6",
-    "--oa-text-muted": "#ababab",
-    "--oa-accent": "#93b3ad",
-    "--oa-accent-bg": "#232d2b",
-    "--oa-accent-border": "#465550",
-    "--oa-on-accent": "#111111",
-    "--oa-success": "#9db8a1",
-    "--oa-success-bg": "#202b22",
-    "--oa-success-border": "#435446",
-    "--oa-warning": "#b3a37f",
-    "--oa-warning-bg": "#26241f",
-    "--oa-warning-border": "#686047",
-    "--oa-error": "#c69a9a",
-    "--oa-error-bg": "#282222",
-    "--oa-error-border": "#6e5555",
-    "--oa-highlight": "#5f5943",
-    "--oa-code-bg": "#242424",
-    "--oa-code-text": "#d9d9d9",
-    "--oa-scrim": "rgba(0,0,0,.62)",
+    "--oa-bg": "#0d1620",
+    "--oa-surface": "#131e2a",
+    "--oa-surface-2": "#1b2937",
+    "--oa-surface-3": "#26384a",
+    "--oa-border": "#2b3b4c",
+    "--oa-border-strong": "#43596e",
+    "--oa-text": "#e9f0f7",
+    "--oa-text-secondary": "#c5d1dd",
+    "--oa-text-muted": "#9daec0",
+    "--oa-accent": "#80b7ac",
+    "--oa-accent-bg": "#1c3236",
+    "--oa-accent-border": "#43685f",
+    "--oa-on-accent": "#0d1620",
+    "--oa-success": "#9fbaa3",
+    "--oa-success-bg": "#1c2f24",
+    "--oa-success-border": "#405947",
+    "--oa-warning": "#b6a680",
+    "--oa-warning-bg": "#26251f",
+    "--oa-warning-border": "#665d47",
+    "--oa-error": "#c99b9b",
+    "--oa-error-bg": "#2a2226",
+    "--oa-error-border": "#715456",
+    "--oa-highlight": "#5d5843",
+    "--oa-code-bg": "#1b2937",
+    "--oa-code-text": "#dce6f0",
+    "--oa-scrim": "rgba(2,7,12,.62)",
+    "--oa-radius-sm": "8px",
+    "--oa-radius-lg": "14px",
+    "--oa-shadow-sm": "0 1px 3px rgba(0,0,0,.3)",
+    "--oa-shadow-md": "0 10px 28px rgba(0,0,0,.42)",
   },
 };
 
@@ -83,24 +91,24 @@ function cssBlock(selector: string, vars: Record<string, string>): string {
 }
 
 /**
- * Token stylesheet. Light is the default on `:root` and `.wb-app`; the dark
+ * Token stylesheet. Light is the default on `:root` and `.oa-app`; the dark
  * selectors carry an extra attribute selector so they outrank the light
  * defaults whether the attribute lands on <html> (boot shell / body CSS) or
- * on the `.wb-app` root itself (React state).
+ * on the `.oa-app` root itself (React state).
  */
 export const OA_THEME_CSS = [
-  cssBlock(":root, .wb-app", { ...OA_THEME_PALETTE.light, "color-scheme": "light" }),
-  cssBlock(':root[data-theme="dark"], .wb-app[data-theme="dark"]', {
+  cssBlock(":root, .oa-app", { ...OA_THEME_PALETTE.light, "color-scheme": "light" }),
+  cssBlock(':root[data-theme="dark"], .oa-app[data-theme="dark"]', {
     ...OA_THEME_PALETTE.dark,
     "color-scheme": "dark",
   }),
-  cssBlock(':root[data-theme="light"], .wb-app[data-theme="light"]', {
+  cssBlock(':root[data-theme="light"], .oa-app[data-theme="light"]', {
     ...OA_THEME_PALETTE.light,
     "color-scheme": "light",
   }),
-  `.wb-app input:not([type="radio"]):not([type="checkbox"]), .wb-app select, .wb-app textarea { background-color: var(--oa-surface); color: var(--oa-text); }
-.wb-app ::placeholder { color: var(--oa-text-muted); }
-.wb-app :focus-visible { outline: 2px solid var(--oa-accent); outline-offset: 2px; }`,
+  `.oa-app input:not([type="radio"]):not([type="checkbox"]), .oa-app select, .oa-app textarea { background-color: var(--oa-surface); color: var(--oa-text); }
+.oa-app ::placeholder { color: var(--oa-text-muted); }
+.oa-app :focus-visible { outline: 2px solid var(--oa-accent); outline-offset: 2px; }`,
 ].join("\n");
 
 export function isOaTheme(value: unknown): value is OaTheme {

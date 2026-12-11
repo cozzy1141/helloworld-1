@@ -38,7 +38,7 @@ const STATUS_COLOR: Record<ScheduleView["status"], string> = {
 };
 
 export function CronPanel(props: CronPanelProps): React.JSX.Element {
-  const { store, ticker, now = Date.now(), onDelete, onCreate, title = "Cron schedules" } = props;
+  const { store, ticker, now = Date.now(), onDelete, onCreate, title = "定时任务" } = props;
   const schedules = useSyncExternalStore(store.subscribe, store.snapshot, store.snapshot);
   const [cron, setCron] = useState("*/15 * * * *");
   const [brief, setBrief] = useState("");
@@ -58,7 +58,7 @@ export function CronPanel(props: CronPanelProps): React.JSX.Element {
     >
       <header style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 12 }}>
         <h2 style={{ margin: 0, fontSize: 15 }}>{title}</h2>
-        <span style={{ color: "var(--oa-text-secondary,#3d3d3d)" }}>{views.length} plan(s) · tab-only scheduler</span>
+        <span style={{ color: "var(--oa-text-secondary,#3d3d3d)" }}>{views.length} 个计划 · 仅本标签页</span>
       </header>
 
       <div
@@ -72,16 +72,16 @@ export function CronPanel(props: CronPanelProps): React.JSX.Element {
           borderRadius: 6,
         }}
       >
-        页关了不运行：执行只发生在当前标签页打开时。重新打开时每个计划最多补跑一次，其余到期轮次记为 missed
-        (tab closed)，不会重放。
+        关闭标签页即停止；重新打开后每个计划最多补跑一次。
       </div>
 
       <p style={{ margin: "6px 0 10px", color: "var(--oa-text-secondary,#3d3d3d)" }}>
-        仅当前标签页：60 秒轮询只在本页存活期间工作；没有 Worker 触发器，也没有跨页面的补跑。
+        60 秒轮询仅在本页存活时生效。
       </p>
 
       {onCreate ? (
         <form
+          data-testid="cron-form"
           onSubmit={(event) => {
             event.preventDefault();
             if (!brief.trim()) return;
@@ -114,22 +114,22 @@ export function CronPanel(props: CronPanelProps): React.JSX.Element {
             aria-label="schedule title"
             value={titleInput}
             onChange={(event) => setTitleInput(event.target.value)}
-            placeholder="title (optional)"
+            placeholder="名称（可选）"
             style={{ padding: "4px 6px" }}
           />
           <input
             aria-label="task brief"
             value={brief}
             onChange={(event) => setBrief(event.target.value)}
-            placeholder="brief handed to the agent on each run"
+            placeholder="每次运行发给任务的指令"
             style={{ padding: "4px 6px" }}
           />
-          <button type="submit">Add plan</button>
+          <button type="submit">添加</button>
         </form>
       ) : null}
 
       {views.length === 0 ? (
-        <p style={{ color: "var(--oa-text-muted,#5c5c5c)" }}>No cron plans yet.</p>
+        <p style={{ color: "var(--oa-text-muted,#5c5c5c)" }}>暂无定时任务。</p>
       ) : (
         <ul style={{ listStyle: "none", margin: 0, padding: 0 }}>
           {views.map((view) => (

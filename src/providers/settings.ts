@@ -16,7 +16,7 @@
  * Ownership: provider settings (Wave 6) / write side (2026-12-01).
  */
 
-import { parseCatalog, parseMeta, type CatalogSnapshot, type CatalogMeta } from "./catalog.ts";
+import { parseCatalog, parseMeta, type CatalogSnapshot, type CatalogMeta, type CatalogPrice } from "./catalog.ts";
 import catalogJson from "./models.dev.json" with { type: "json" };
 import metaJson from "./_meta.json" with { type: "json" };
 import {
@@ -28,8 +28,8 @@ import {
 
 export const SETTINGS_KEY = "oa-wave3-settings-v1";
 
-/** Existing UI/live endpoint used by the shipped deepseek-flash gateway. */
-export const DEFAULT_GATEWAY_BASE_URL = "https://jpn.cdn.moxuna.com/v1";
+/** No third-party gateway is shipped: users bring their own endpoint. */
+export const DEFAULT_GATEWAY_BASE_URL = "";
 export const DEFAULT_PROVIDER = "deepseek";
 export const DEFAULT_MODEL_ID = "deepseek-flash";
 
@@ -85,6 +85,8 @@ export interface ModelOption {
   vision?: boolean;
   /** Catalog `reasoning` capability (OA-GAP-Q5): drives which thinking levels the panel offers. */
   reasoning?: boolean;
+  /** Short, visible price hint: USD per 1M input/output tokens. */
+  price?: string;
 }
 
 /**
@@ -144,6 +146,43 @@ export function modelOptions(snapshot: CatalogSnapshot = catalogSnapshot()): Mod
         asOf: model.asOf,
         vision: model.vision,
         reasoning: model.reasoning,
+      });
+    }
+  }
+  options.sort((a, b) => {
+    if (a.provider === DEFAULT_PROVIDER && a.id === DEFAULT_MODEL_ID) return -1;
+    if (b.provider === DEFAULT_PROVIDER && b.id === DEFAULT_MODEL_ID) return 1;
+    return a.label.localeCompare(b.label);
+  });
+  return options;
+}
+
+function priceLabel(cost: CatalogPrice | undefined): string {
+  if (!cost) return "价格未知";
+  const usd = (value: number) => `$${Number.isInteger(value) ? value : value.toFixed(2)}`;
+  return `入 ${usd(cost.input)} / 出 ${usd(cost.output)}`;
+}
+
+/**
+ * Chat-capable models only. The raw 391-model catalog also contains embedding,
+ * TTS and image models; those must never appear in the composer picker.
+ */
+export function chatModelOptions(snapshot: CatalogSnapshot = catalogSnapshot()): ModelOption[] {
+  const options: ModelOption[] = [];
+  for (const provider of Object.keys(snapshot.providers).sort()) {
+    for (const model of Object.values(snapshot.providers[provider]?.models ?? {})) {
+      if (!model.toolCall) continue;
+      if (/embed|tts|image|audio|speech|whisper|dall|imagen|transcribe/i.test(model.id)) continue;
+      options.push({
+        provider,
+        id: model.id,
+        name: model.name,
+        label: `${provider}/${model.id} · ${model.name}`,
+        costSource: model.costSource,
+        asOf: model.asOf,
+        vision: model.vision,
+        reasoning: model.reasoning,
+        price: priceLabel(model.cost),
       });
     }
   }

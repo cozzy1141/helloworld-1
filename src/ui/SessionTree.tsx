@@ -122,7 +122,7 @@ export interface SessionTreeProps {
 }
 
 export function SessionTree(props: SessionTreeProps): ReactElement {
-  const { manager, title = "Session tree", showIds = false, onNavigate, onFork } = props;
+  const { manager, title = "会话树", showIds = false, onNavigate, onFork } = props;
   const roots = useMemo(() => manager.buildTree(), [manager, manager.entries.length, manager.leafId]);
   const branches = useMemo(() => manager.branchPoints(), [manager, manager.entries.length]);
 
@@ -131,7 +131,7 @@ export function SessionTree(props: SessionTreeProps): ReactElement {
       <header style={styles.header}>
         <h3 style={styles.title}>{title}</h3>
         <span data-testid="session-tree-meta" style={styles.muted}>
-          {manager.entries.length} entries · {branches.length} branch point{branches.length === 1 ? "" : "s"}
+          {manager.entries.length} 条 · {branches.length} 个分支
         </span>
       </header>
       <div data-testid="session-tree-scroll" style={styles.scroll}>
@@ -197,7 +197,7 @@ function TreeBranch({
         ) : null}
         {node.children.length > 1 ? (
           <span data-testid="tree-branch" style={styles.branchBadge}>
-            {node.children.length} branches
+            {node.children.length} 分支
           </span>
         ) : null}
         {showIds ? <code style={styles.id}>{entry.id.slice(0, 8)}</code> : null}

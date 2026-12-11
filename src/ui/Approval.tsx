@@ -299,7 +299,7 @@ export interface ApprovalProps {
 }
 
 export function Approval(props: ApprovalProps): ReactElement {
-  const { controller, title = "Approvals", showModeToggle = true } = props;
+  const { controller, title = "审批", showModeToggle = true } = props;
   const subscribe = useCallback((listener: () => void) => controller.subscribe(listener), [controller]);
   const getSnapshot = useCallback(() => controller.snapshot(), [controller]);
   const snapshot = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
@@ -309,7 +309,7 @@ export function Approval(props: ApprovalProps): ReactElement {
       <header style={styles.header}>
         <h3 style={styles.title}>{title}</h3>
         <span data-testid="approval-counts" style={styles.muted}>
-          {snapshot.pending.length} pending · {snapshot.approved} approved · {snapshot.rejected} rejected
+          待批 {snapshot.pending.length} · 通过 {snapshot.approved} · 拒绝 {snapshot.rejected}
         </span>
       </header>
 

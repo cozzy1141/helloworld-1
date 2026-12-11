@@ -83,7 +83,7 @@ export function McpToolsPanel(props: McpToolsPanelProps): ReactElement {
   const {
     tools,
     failures = [],
-    title = "MCP tools (Streamable HTTP via Worker)",
+    title = "MCP 工具",
     registry: injectedRegistry,
     initialQuery = "",
   } = props;
@@ -151,7 +151,7 @@ export function McpToolsPanel(props: McpToolsPanelProps): ReactElement {
 
       {catalog.length === 0 ? (
         <p data-testid="mcp-empty" style={styles.muted}>
-          未注册 MCP 工具（运行时通过 Worker 代理接入 Streamable HTTP 服务器；默认只读硬护栏已启用）。
+          暂无 MCP 工具，写操作默认拒绝。
         </p>
       ) : visible.length === 0 ? (
         <p data-testid="mcp-search-empty" style={styles.muted}>没有匹配的工具。</p>

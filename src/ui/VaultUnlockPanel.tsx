@@ -48,7 +48,7 @@ import {
 
 /** Always-visible notice. Must contain the non-recoverable loss statement. */
 export const VAULT_PANEL_NOTICE =
-  "口令只在本页内存中，刷新或关闭即丢失，丢失不可恢复。";
+  "口令仅存本页，刷新即失效且不可恢复。";
 
 export const VAULT_UNAVAILABLE_TEXT = VAULT_UNAVAILABLE_CODE;
 
@@ -133,10 +133,10 @@ function statusLine(snapshot: VaultSessionSnapshot, source: SecretSource): strin
       // disabled; the vault source states the handle is missing but the
       // credential path stays fail-closed on vault.
       return source === "env"
-        ? `${VAULT_UNAVAILABLE_TEXT}（本部署未启用 vault 源：env 回滚态）`
-        : `${VAULT_UNAVAILABLE_TEXT}（vault 源已启用但未拿到句柄，fail-closed）`;
+        ? `${VAULT_UNAVAILABLE_TEXT} · env 回滚态`
+        : `${VAULT_UNAVAILABLE_TEXT} · 凭据路径保持锁定`;
     case "unlocked":
-      return `已解锁 · 空闲 ${minutesOf(snapshot.idleTimeoutMs)} 分钟自动锁定`;
+      return `已解锁 · ${minutesOf(snapshot.idleTimeoutMs)} 分钟后锁定`;
     case "timed-out":
       return "已超时锁定 · 需要重新输入口令";
     case "locked":
@@ -400,17 +400,18 @@ export function VaultUnlockPanel(props: VaultUnlockPanelProps): ReactElement {
       {unavailable ? (
         <span data-testid="vault-unlock-hint" style={HINT_STYLE}>
           {source === "env"
-            ? "本部署为 env 回滚态（显式 OA_SECRET_SOURCE=env）：口令面板不显示，凭据走环境变量读取，未启用 vault。未静默改写。"
-            : "未拿到 vault 句柄：口令面板不显示，凭据路径保持 vault 默认（fail-closed，不回退 env、未静默改写）。"}
+            ? "env 回滚态，凭据走环境变量。"
+            : "未接入 vault，凭据路径保持锁定。"}
         </span>
       ) : null}
 
       {open && !unavailable && !unlocked ? (
         <form data-testid="vault-unlock-form" onSubmit={onSubmit} style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
-          <div style={ROW_STYLE}>
+          <label style={ROW_STYLE}>
+            <span style={{ flex: "0 0 auto" }}>解锁口令</span>
             <input
               data-testid="vault-unlock-input"
-              aria-label="vault 解锁口令"
+              aria-label="解锁口令"
               type="password"
               name="oa-vault-passphrase"
               autoComplete="off"
@@ -428,7 +429,7 @@ export function VaultUnlockPanel(props: VaultUnlockPanelProps): ReactElement {
             <button type="submit" data-testid="vault-unlock-submit" style={BUTTON_STYLE} disabled={busy}>
               解锁
             </button>
-          </div>
+          </label>
           <span data-testid="vault-unlock-notice" style={NOTICE_STYLE}>
             {VAULT_PANEL_NOTICE}
           </span>
@@ -442,9 +443,11 @@ export function VaultUnlockPanel(props: VaultUnlockPanelProps): ReactElement {
 
       {initOpen && !unavailable && !unlocked ? (
         <form data-testid="vault-init-form" onSubmit={onInitSubmit} style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
-          <input
+          <label style={{ display: "flex", flexDirection: "column", gap: "3px" }}>
+            <span>初设口令</span>
+            <input
             data-testid="vault-init-input"
-            aria-label="vault 初始口令"
+            aria-label="初设口令"
             type="password"
             name="oa-vault-init-passphrase"
             autoComplete="new-password"
@@ -458,10 +461,13 @@ export function VaultUnlockPanel(props: VaultUnlockPanelProps): ReactElement {
               setInitPassphrase(event.target.value);
               setInitError(null);
             }}
-          />
-          <input
+            />
+          </label>
+          <label style={{ display: "flex", flexDirection: "column", gap: "3px" }}>
+            <span>确认口令</span>
+            <input
             data-testid="vault-init-confirm-input"
-            aria-label="确认 vault 初始口令"
+            aria-label="确认口令"
             type="password"
             name="oa-vault-init-confirm"
             autoComplete="new-password"
@@ -475,7 +481,8 @@ export function VaultUnlockPanel(props: VaultUnlockPanelProps): ReactElement {
               setInitConfirm(event.target.value);
               setInitError(null);
             }}
-          />
+            />
+          </label>
           <div>
             <button type="submit" data-testid="vault-init-submit" style={BUTTON_STYLE} disabled={busy}>
               创建 vault

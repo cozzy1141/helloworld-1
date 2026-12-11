@@ -74,7 +74,7 @@ export function ThemeToggle({
   return (
     <button
       type="button"
-      className="wb-theme-toggle"
+      className="oa-theme-toggle"
       data-testid="theme-toggle"
       data-theme-value={theme}
       data-target-theme={target}

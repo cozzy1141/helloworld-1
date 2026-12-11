@@ -37,7 +37,7 @@ const DIMENSION_LABEL: Record<BudgetDimension, string> = {
 };
 
 export function BudgetGate(props: BudgetGateProps): ReactElement {
-  const { budget, approval, title = "Budget & gate" } = props;
+  const { budget, approval, title = "预算与门禁" } = props;
   const rows: Array<{ key: string; label: string; used: number; limit: number; display: string }> = [
     {
       key: "toolCalls",
@@ -75,16 +75,16 @@ export function BudgetGate(props: BudgetGateProps): ReactElement {
         <h3 style={styles.title}>{title}</h3>
         {budget.exhausted ? (
           <span data-testid="budget-exhausted" style={styles.exhausted}>
-            exhausted · {budget.exhaustedOn ? DIMENSION_LABEL[budget.exhaustedOn] : "unknown"}
+            已用尽 · {budget.exhaustedOn ? DIMENSION_LABEL[budget.exhaustedOn] : "未知"}
           </span>
         ) : (
           <span data-testid="budget-ok" style={styles.ok}>
-            within budget
+            预算内
           </span>
         )}
         {approval ? (
           <span data-testid="gate-counts" style={styles.muted}>
-            gate: {approval.pending} pending · {approval.approved} ok · {approval.rejected} rejected
+            门禁：待批 {approval.pending} · 通过 {approval.approved} · 拒绝 {approval.rejected}
           </span>
         ) : null}
       </header>

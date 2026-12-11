@@ -159,7 +159,7 @@ export function GlobalSearch({
 
   return (
     <div
-      className="wb-gsearch-layer"
+      className="oa-gsearch-layer"
       data-testid="global-search-layer"
       role="dialog"
       aria-modal="true"
@@ -168,21 +168,30 @@ export function GlobalSearch({
     >
       <button
         type="button"
-        className="wb-gsearch-scrim"
+        className="oa-gsearch-scrim"
         data-testid="global-search-scrim"
         aria-label="关闭搜索"
         onClick={close}
       />
-      <div className="wb-gsearch-panel" data-testid="global-search-panel">
+      <div className="oa-gsearch-panel" data-testid="global-search-panel">
+        <button
+          type="button"
+          className="oa-gsearch-close"
+          data-testid="global-search-close"
+          aria-label="关闭搜索"
+          onClick={close}
+        >
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true"><path d="M6 6l12 12" /><path d="M18 6L6 18" /></svg>
+        </button>
         <input
           ref={inputRef}
-          className="wb-gsearch-input"
+          className="oa-gsearch-input"
           data-testid="global-search-input"
           type="search"
           role="combobox"
           aria-expanded={hits.length > 0}
-          aria-controls="wb-gsearch-results"
-          aria-activedescendant={hits.length > 0 ? `wb-gsearch-hit-${active}` : undefined}
+          aria-controls="oa-gsearch-results"
+          aria-activedescendant={hits.length > 0 ? `oa-gsearch-hit-${active}` : undefined}
           placeholder="搜索会话标题与消息内容…"
           value={query}
           onChange={(event) => setQuery(event.target.value)}
@@ -191,31 +200,31 @@ export function GlobalSearch({
           spellCheck={false}
         />
         {showPrompt ? (
-          <p className="wb-gsearch-hint" data-testid="global-search-prompt">
+          <p className="oa-gsearch-hint" data-testid="global-search-prompt">
             输入关键词后搜索本机会话的标题与消息内容。
           </p>
         ) : null}
         {showLoading ? (
-          <p className="wb-gsearch-hint" data-testid="global-search-loading" aria-busy="true">
+          <p className="oa-gsearch-hint" data-testid="global-search-loading" aria-busy="true">
             搜索中…
           </p>
         ) : null}
         {showEmpty ? (
-          <p className="wb-gsearch-hint" data-testid="global-search-empty">
+          <p className="oa-gsearch-hint" data-testid="global-search-empty">
             无匹配：本机会话里没有包含“{settledQuery.trim()}”的标题或消息。
           </p>
         ) : null}
-        <ul className="wb-gsearch-results" data-testid="global-search-results" id="wb-gsearch-results" role="listbox">
+        <ul className="oa-gsearch-results" data-testid="global-search-results" id="oa-gsearch-results" role="listbox">
           {hits.map((hit, index) => {
             const parts = splitHighlight(hit);
             return (
               <li key={`${hit.sessionId}-${hit.field}`} role="none">
                 <button
                   type="button"
-                  id={`wb-gsearch-hit-${index}`}
+                  id={`oa-gsearch-hit-${index}`}
                   role="option"
                   aria-selected={index === active}
-                  className="wb-gsearch-item"
+                  className="oa-gsearch-item"
                   data-testid="global-search-hit"
                   data-active={index === active}
                   data-field={hit.field}
@@ -223,9 +232,9 @@ export function GlobalSearch({
                   onClick={() => submit(hit)}
                   onMouseEnter={() => setActive(index)}
                 >
-                  <span className="wb-gsearch-title">{hit.title}</span>
+                  <span className="oa-gsearch-title">{hit.title}</span>
                   {hit.snippet ? (
-                    <span className="wb-gsearch-snippet" data-testid="global-search-snippet">
+                    <span className="oa-gsearch-snippet" data-testid="global-search-snippet">
                       {parts.before}
                       {parts.match ? <mark>{parts.match}</mark> : null}
                       {parts.after}
@@ -236,7 +245,7 @@ export function GlobalSearch({
             );
           })}
         </ul>
-        <div className="wb-gsearch-foot">
+        <div className="oa-gsearch-foot">
           <span>
             <kbd>↑</kbd>
             <kbd>↓</kbd> 选择 · <kbd>Enter</kbd> 打开 · <kbd>Esc</kbd> 关闭

@@ -51,14 +51,14 @@ const STATUS_MARKER: Record<Task["status"], string> = {
 };
 
 const SUMMARY_LABEL: Record<TaskSummaryState, string> = {
-  done: "summary: Done",
-  "in-progress": "summary: In Progress",
-  blocked: "summary: Blocked",
+  done: "摘要：完成",
+  "in-progress": "摘要：进行中",
+  blocked: "摘要：阻塞",
   unknown: "",
 };
 
 export function TaskPanel(props: TaskPanelProps): React.JSX.Element {
-  const { store, summary = "", readOnly = false, title = "Task ledger", emptyText = "No tasks yet." } = props;
+  const { store, summary = "", readOnly = false, title = "任务账本", emptyText = "暂无任务。" } = props;
   const tasks = useSyncExternalStore(store.subscribe, store.snapshot, store.snapshot);
   const progress = deriveProgress(tasks);
   const summaryProgress = parseCompactionProgress(summary);
@@ -76,9 +76,9 @@ export function TaskPanel(props: TaskPanelProps): React.JSX.Element {
       <header style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 12 }}>
         <h2 style={{ margin: 0, fontSize: 15 }}>{title}</h2>
         <span style={{ color: "var(--oa-text-secondary,#3d3d3d)", fontVariantNumeric: "tabular-nums" }}>
-          {progress.done}/{progress.total} done · {progress.percent}%
-          {progress.inProgress ? ` · ${progress.inProgress} in progress` : ""}
-          {progress.blocked ? ` · ${progress.blocked} blocked` : ""}
+          {progress.done}/{progress.total} 已完成 · {progress.percent}%
+          {progress.inProgress ? ` · ${progress.inProgress} 进行中` : ""}
+          {progress.blocked ? ` · ${progress.blocked} 阻塞` : ""}
         </span>
       </header>
 
@@ -94,7 +94,8 @@ export function TaskPanel(props: TaskPanelProps): React.JSX.Element {
             borderRadius: 6,
           }}
         >
-          只读模式：另一个标签页持有写锁。关闭其他标签页后刷新即可写入。
+          只读：另一标签页占用写锁。
+          <details><summary>详情</summary>关闭其他标签页后刷新即可写入。</details>
         </div>
       ) : null}
 

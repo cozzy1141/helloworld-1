@@ -21,10 +21,10 @@ export interface ComposerModelPreset {
 }
 
 export const COMPOSER_MODEL_PRESETS: readonly ComposerModelPreset[] = [
-  { label: "Auto", provider: DEFAULT_PROVIDER, modelId: DEFAULT_MODEL_ID, hint: "0.15x" },
-  { label: "Max", provider: "deepseek", modelId: "deepseek-v4-pro", hint: "1.33x" },
-  { label: "Hy4", provider: "openrouter", modelId: "tencent/hy4", hint: "0.29x" },
-  { label: "Hy4 flash", provider: "openrouter", modelId: "tencent/hy4-flash", hint: "0.00x" },
+  { label: "Auto", provider: DEFAULT_PROVIDER, modelId: DEFAULT_MODEL_ID, hint: "deepseek-flash" },
+  { label: "Max", provider: "deepseek", modelId: "deepseek-v4-pro", hint: "deepseek-v4-pro" },
+  { label: "Hy4", provider: "openrouter", modelId: "tencent/hy4", hint: "tencent/hy4" },
+  { label: "Hy4 flash", provider: "openrouter", modelId: "tencent/hy4-flash", hint: "tencent/hy4-flash" },
 ];
 
 export function findComposerModelPreset(label: string): ComposerModelPreset | undefined {

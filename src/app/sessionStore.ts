@@ -1,5 +1,5 @@
 /**
- * Browser-local session registry for the WorkBuddy-style shell.
+ * Browser-local session registry for the one-agent shell.
  *
  * The shell previously rendered five hard-coded "recent tasks". This store is
  * the honest replacement: it keeps one JSONL snapshot per real SessionManager
@@ -49,7 +49,7 @@ export interface SessionMirrorWriteState {
  * still correct for this page — what is at risk is the after-reload state.
  */
 export const SESSION_MIRROR_WRITE_FAILED_MESSAGE =
-  "会话保存失败：浏览器本地存储不可写（配额已满或隐私模式）。当前页面仍可继续，但刷新后这些会话可能丢失。";
+  "会话保存失败：本地存储不可写，请检查浏览器存储权限。";
 
 export const SESSION_STORE_KEY = "oa.wave3.sessions.v1";
 /** Key holding the id of the session that must be reopened after a refresh. */

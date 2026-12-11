@@ -213,7 +213,7 @@ export interface DiffPreviewProps {
 }
 
 export function DiffPreview(props: DiffPreviewProps): ReactElement {
-  const { changes, decisions, onApply, title = "Proposed changes", defaultCollapsed = false, contextLines } = props;
+  const { changes, decisions, onApply, title = "改动预览", defaultCollapsed = false, contextLines } = props;
   // Deliberately NOT memoized on `changes` identity: the host shell owns a
   // single stable array for the session and mutates it in place (push on
   // propose, splice on apply — see createWave3Services in wave3-app.tsx).
@@ -261,16 +261,16 @@ export function DiffPreview(props: DiffPreviewProps): ReactElement {
       <header style={styles.header}>
         <h3 style={styles.title}>{title}</h3>
         <span data-testid="diff-totals" style={styles.totals}>
-          {totals.files} file{totals.files === 1 ? "" : "s"} · <span style={styles.add}>+{totals.additions}</span>{" "}
+          {totals.files} 个文件 · <span style={styles.add}>+{totals.additions}</span>{" "}
           <span style={styles.del}>-{totals.deletions}</span>
         </span>
         <button type="button" data-testid="diff-accept-all" style={styles.primary} onClick={acceptAll}>
-          Accept all
+          全部接受
         </button>
       </header>
 
       {diffs.length === 0 ? (
-        <p style={styles.muted}>No changes.</p>
+        <p style={styles.muted}>暂无改动。</p>
       ) : (
         <ul style={styles.list}>
           {diffs.map((diff) => {
@@ -316,7 +316,7 @@ export function DiffPreview(props: DiffPreviewProps): ReactElement {
                 {!isCollapsed ? (
                   <div style={styles.hunks}>
                     {diff.hunks.length === 0 ? (
-                      <div style={styles.muted}>No textual change.</div>
+                      <div style={styles.muted}>无文本差异（二进制或过大）。</div>
                     ) : (
                       diff.hunks.map((hunk, hunkIndex) => (
                         <div key={`${diff.path}-${hunkIndex}`} data-testid="diff-hunk">
@@ -356,10 +356,10 @@ export function DiffPreview(props: DiffPreviewProps): ReactElement {
 
       <footer style={styles.footer}>
         <span style={styles.muted}>
-          {acceptedCount}/{diffs.length} file{diffs.length === 1 ? "" : "s"} selected
+          已选 {acceptedCount}/{diffs.length} 个文件
         </span>
         <button type="button" data-testid="diff-apply" style={styles.primary} onClick={applyAccepted}>
-          Apply {acceptedCount} file{acceptedCount === 1 ? "" : "s"}
+          应用 {acceptedCount} 个文件
         </button>
       </footer>
     </section>

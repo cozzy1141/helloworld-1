@@ -59,6 +59,7 @@ import {
   catalogMeta,
   catalogSnapshot,
   loadSettings,
+  chatModelOptions,
   modelOptions,
   normalizeThinkingLevel,
   persistSettingsKeyToVault,
@@ -562,15 +563,36 @@ export function CodeCard({ language, code }: { language: string; code: string })
     window.setTimeout(() => setFeedback("idle"), 1600);
   };
   return (
-    <section className="wb-code-card" data-testid="code-block" data-language={language}>
-      <header className="wb-code-head">
-        <code className="wb-code-lang">{language}</code>
-        <button type="button" data-testid="code-copy" className="wb-code-copy" onClick={() => void copy()}>
+    <section className="oa-code-card" data-testid="code-block" data-language={language}>
+      <header className="oa-code-head">
+        <code className="oa-code-lang">{language}</code>
+        <button type="button" data-testid="code-copy" className="oa-code-copy" onClick={() => void copy()}>
           {feedback === "copied" ? "✓ 已复制" : feedback === "failed" ? "复制失败" : "复制代码"}
         </button>
       </header>
-      <pre className="wb-code-pre"><code>{code}</code></pre>
+      <pre className="oa-code-pre"><code>{code}</code></pre>
     </section>
+  );
+}
+
+/** One icon set for the whole shell: no mixed text glyphs. */
+type AppIconName = "menu" | "close" | "plus" | "search" | "panel" | "chevron" | "spark" | "trash" | "download";
+const APP_ICON_PATHS: Record<AppIconName, ReactElement> = {
+  menu: <><path d="M4 6h16" /><path d="M4 12h16" /><path d="M4 18h16" /></>,
+  close: <><path d="M6 6l12 12" /><path d="M18 6L6 18" /></>,
+  plus: <><path d="M12 5v14" /><path d="M5 12h14" /></>,
+  search: <><circle cx="11" cy="11" r="7" /><path d="M16.5 16.5L21 21" /></>,
+  panel: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M15 4v16" /></>,
+  chevron: <path d="M6 9l6 6 6-6" />,
+  spark: <><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z" /><path d="M18 16l.7 2.3L21 19l-2.3.7L18 22l-.7-2.3L15 19l2.3-.7z" /></>,
+  trash: <><path d="M4 7h16" /><path d="M9 7V4h6v3" /><path d="M6 7l1 13h10l1-13" /></>,
+  download: <><path d="M12 3v12" /><path d="M7 11l5 5 5-5" /><path d="M4 20h16" /></>,
+};
+function AppIcon({ name, size = 18 }: { name: AppIconName; size?: number }): ReactElement {
+  return (
+    <svg className="oa-icon" width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+      {APP_ICON_PATHS[name]}
+    </svg>
   );
 }
 
@@ -753,6 +775,8 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
       setUsageSnapshot(services.usage.setActiveModel(next.provider, next.modelId));
     }
     setSettings(next);
+    setSavedFlash(true);
+    window.setTimeout(() => setSavedFlash(false), 1400);
   };
 
   const updateSettings = (patch: Partial<AppSettings>) => {
@@ -826,6 +850,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
     setSessionRev((value) => value + 1);
     setPlusOpen(false);
     setDrawerOpen(false);
+    notify("已新建任务");
     window.setTimeout(() => document.getElementById("composer-input")?.focus(), 0);
   };
 
@@ -896,7 +921,22 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
       try {
         const snapshot = await gateway.list();
         if (cancelled) return;
-        setSessions(snapshot.summaries);
+        const bootActiveId = sessionStore.readActiveId();
+        // The shell auto-creates a session at boot. Register it once so the
+        // sidebar can never say "no sessions" while the main pane has one.
+        if ((!bootActiveId || bootActiveId === activeSessionId) &&
+            !snapshot.summaries.some((record) => record.id === activeSessionId)) {
+          const record = {
+            id: activeSessionId,
+            opencodeSessionId: activeSessionId,
+            title: "未命名会话",
+            updatedAt: Date.now(),
+            jsonl: serializeSessionExport(manager, { title: "未命名会话" }),
+          };
+          sessionStore.save(record);
+          void history.save(record, { secrets: activeSecretValues() });
+        }
+        setSessions(sessionStore.list().length > 0 ? sessionStore.list() : snapshot.summaries);
         if (snapshot.corrupt.length > 0) {
           terminal.pushLine("system", `历史中有 ${snapshot.corrupt.length} 条记录无法读取，已隔离。`);
         }
@@ -1172,7 +1212,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
     }
 
     if (!active.apiKey.trim()) {
-      const note = "生成未发起：点右上角 ▤ 打开右侧面板，在「模型与网关」填入自己的 API key（仅保存在本次会话内存，不写入 localStorage，刷新后需重新填写）。";
+      const note = "未配置 API key 或网关地址，请在「模型与网关」填写。";
       appendTranscript({ role: "assistant", content: [{ type: "text", text: note }], timestamp: new Date().toISOString() });
       setGeneration((current) => ({ ...current, phase: "error", status: note, totalMs: Date.now() - startedAt }));
       rememberFailed();
@@ -1484,8 +1524,46 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
   };
 
   const tools = mcp.exposed;
-  const pickerOptions = modelOptions(services.catalog);
+
+  // Layout-only state. All service wiring above is untouched: the same
+  // callbacks, stores and component props are simply projected into a
+  // one-agent three-zone shell (sidebar / conversation / right panel).
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  // Wide screens start as a true three-column workspace; narrow screens start
+  // with the right panel collapsed into a scrim-backed drawer.
+  const [rightOpen, setRightOpen] = useState(() => typeof window === "undefined" ? false : window.innerWidth >= 1024);
+  const [rightFull, setRightFull] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [plusOpen, setPlusOpen] = useState(false);
+  const [modelOpen, setModelOpen] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [toast, setToast] = useState<{ id: number; text: string } | null>(null);
+  const toastTimer = useRef<number | null>(null);
+  const notify = useCallback((text: string) => {
+    const id = Date.now();
+    setToast({ id, text });
+    if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => setToast((current) => (current?.id === id ? null : current)), 1800);
+  }, []);
+  const [savedFlash, setSavedFlash] = useState(false);
+  const [modelQuery, setModelQuery] = useState("");
   const selectedKey = `${settings.provider}/${settings.modelId}`;
+  const pickerOptions = modelOptions(services.catalog);
+  // One picker: chat-capable models only. The native 391-option catalog select
+  // (embedding / TTS / image models included) is gone.
+  const chatOptions = chatModelOptions(services.catalog);
+  if (!chatOptions.some((option) => `${option.provider}/${option.id}` === selectedKey)) {
+    chatOptions.unshift({ provider: settings.provider, id: settings.modelId, name: settings.modelId, label: selectedKey, price: "自定义" });
+  }
+  const modelNeedle = modelQuery.trim().toLowerCase();
+  const visibleModelOptions = chatOptions.filter((option) =>
+    `${option.provider} ${option.id} ${option.name}`.toLowerCase().includes(modelNeedle),
+  );
+  const modelGroups = Array.from(new Set(visibleModelOptions.map((option) => option.provider))).map((provider) => ({
+    provider,
+    options: visibleModelOptions.filter((option) => option.provider === provider),
+  }));
   if (!pickerOptions.some((option) => `${option.provider}/${option.id}` === selectedKey)) {
     pickerOptions.unshift({
       provider: settings.provider,
@@ -1505,20 +1583,12 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
   const effectiveThinkingLevel = selectedThinkingOptions.includes(settings.thinkingLevel)
     ? settings.thinkingLevel
     : "off";
-
-  // Layout-only state. All service wiring above is untouched: the same
-  // callbacks, stores and component props are simply projected into a
-  // WorkBuddy-style three-zone shell (sidebar / conversation / right panel).
-  const [drawerOpen, setDrawerOpen] = useState(false);
-  const [rightOpen, setRightOpen] = useState(false);
-  const [rightFull, setRightFull] = useState(false);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [plusOpen, setPlusOpen] = useState(false);
-  const [modelOpen, setModelOpen] = useState(false);
-  const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [searchOpen, setSearchOpen] = useState(false);
   // Light/dark: stored localStorage choice wins, else system preference.
-  const [theme, toggleTheme] = useOaTheme();
+  const [theme, baseToggleTheme] = useOaTheme();
+  const toggleTheme = useCallback(() => {
+    baseToggleTheme();
+    notify("主题已切换");
+  }, [baseToggleTheme, notify]);
 
   // Cmd/Ctrl+K is the only global shortcut; it opens the real search overlay.
   // Escape / arrows / Enter are handled inside GlobalSearch itself.
@@ -1528,31 +1598,38 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
   // Close transient popovers on Escape / outside click — a menu that stays open
   // after the mouse leaves is one of the "dead control" smells from the audit.
   useEffect(() => {
-    if (!plusOpen && !modelOpen) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setPlusOpen(false);
-        setModelOpen(false);
-      }
+      if (event.key !== "Escape") return;
+      setPlusOpen(false);
+      setModelOpen(false);
+      setDrawerOpen(false);
+      setRightOpen(false);
     };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, []);
+  useEffect(() => {
+    if (!plusOpen && !modelOpen) return;
     const onPointerDown = (event: PointerEvent | MouseEvent) => {
       const target = event.target;
       if (!(target instanceof Element)) return;
-      if (plusOpen && !target.closest(".wb-plus-wrap")) setPlusOpen(false);
-      if (modelOpen && !target.closest(".wb-model-wrap")) setModelOpen(false);
+      if (plusOpen && !target.closest(".oa-plus-wrap")) setPlusOpen(false);
+      if (modelOpen && !target.closest(".oa-model-wrap")) setModelOpen(false);
     };
-    document.addEventListener("keydown", onKeyDown);
     document.addEventListener("pointerdown", onPointerDown);
-    return () => {
-      document.removeEventListener("keydown", onKeyDown);
-      document.removeEventListener("pointerdown", onPointerDown);
-    };
+    return () => document.removeEventListener("pointerdown", onPointerDown);
   }, [plusOpen, modelOpen]);
 
   // The chip is a view of `settings` — the same object generation reads.
   const presetLabel = composerModelLabel(settings);
   const activeModelKey = `${settings.provider}/${settings.modelId}`;
   const model = `${presetLabel} · ${activeModelKey}`;
+  const gatewayReady = settings.baseUrl.trim().length > 0;
+  const keyReady = Boolean(settings.apiKey.trim()) || vaultStatus === "unlocked" || deploymentSecretSource === "env";
+  const composerReady = gatewayReady && keyReady;
+  const composerReason = !gatewayReady && !keyReady
+    ? "未配置网关地址和 API key"
+    : !gatewayReady ? "未配置网关地址" : "未配置 API key";
 
   const messageText = (content: unknown): string => {
     if (typeof content === "string") return content;
@@ -1600,7 +1677,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
     while ((match = fence.exec(text)) !== null) {
       if (match.index > last) {
         parts.push(
-          <div className="wb-assistant-text" key={`t-${last}`} data-testid="assistant-text">
+          <div className="oa-assistant-text" key={`t-${last}`} data-testid="assistant-text">
             {text.slice(last, match.index)}
           </div>,
         );
@@ -1610,26 +1687,27 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
     }
     if (last < text.length) {
       parts.push(
-        <div className="wb-assistant-text" key={`t-${last}`} data-testid="assistant-text">
+        <div className="oa-assistant-text" key={`t-${last}`} data-testid="assistant-text">
           {text.slice(last)}
         </div>,
       );
     }
-    return parts.length > 0 ? parts : <div className="wb-assistant-text">{text}</div>;
+    return parts.length > 0 ? parts : <div className="oa-assistant-text">{text}</div>;
   };
 
   return (
     <div
       data-testid="wave3-app"
-      className="wb-app"
+      className="oa-app"
       data-drawer-open={drawerOpen}
       data-right-open={rightOpen}
+      data-plus-open={plusOpen}
       data-right-full={rightFull}
       data-sidebar-collapsed={sidebarCollapsed}
       data-theme={theme}
       data-session-rev={sessionRev}
     >
-      <style>{`${OA_THEME_CSS}\n${WORKBUDDY_CSS}`}</style>
+      <style>{`${OA_THEME_CSS}\n${OA_SHELL_CSS}`}</style>
 
       {/* V12b: a failed settings write is surfaced at the app root, so it stays
           visible even when the right panel is collapsed (fail-open but loud). */}
@@ -1641,7 +1719,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
           aria-live="assertive"
           style={{ padding: "6px 10px", background: "var(--oa-error-bg,#f2ebeb)", color: "var(--oa-error,#7c4a4a)", borderBottom: "1px solid var(--oa-error-border,#cdb0b0)", fontSize: 12 }}
         >
-          {settingsSaveError.message ?? "保存失败：本次修改未能写入本地存储。"}
+          {settingsSaveError.message ?? "保存失败，请重试。"}
         </div>
       ) : null}
 
@@ -1656,7 +1734,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
           aria-live="assertive"
           style={{ padding: "6px 10px", background: "var(--oa-error-bg,#f2ebeb)", color: "var(--oa-error,#7c4a4a)", borderBottom: "1px solid var(--oa-error-border,#cdb0b0)", fontSize: 12 }}
         >
-          设置迁移失败：本机旧的设置未能改写为脱敏格式（{settingsMigration.code ?? "STORAGE_WRITE_FAILED"}）。旧值可能仍在本机存储中，请在设置面板重新保存一次。
+          设置迁移失败，请在下方重新保存。
         </div>
       ) : null}
 
@@ -1665,6 +1743,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
       {services.vfsReadOnly ? (
         <div
           data-testid="vfs-readonly-banner"
+          className="oa-readonly-banner"
           role="alert"
           style={{ padding: "6px 10px", background: "var(--oa-warning-bg,#f1efe8)", borderBottom: "1px solid var(--oa-warning-border,#c9bda0)", fontSize: 12 }}
         >
@@ -1702,18 +1781,28 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
       {drawerOpen ? (
         <button
           type="button"
-          className="wb-backdrop"
+          className="oa-backdrop"
           data-testid="drawer-backdrop"
           aria-label="关闭侧边栏"
           onClick={() => setDrawerOpen(false)}
         />
       ) : null}
 
-      <aside className="wb-sidebar" aria-label="主侧边栏">
-        <div className="wb-brand-row">
+      {rightOpen ? (
+        <button
+          type="button"
+          className="oa-right-scrim"
+          data-testid="right-scrim"
+          aria-label="关闭右侧面板"
+          onClick={() => setRightOpen(false)}
+        />
+      ) : null}
+
+      <aside className="oa-sidebar" aria-label="主侧边栏">
+        <div className="oa-brand-row">
           <button
             type="button"
-            className="wb-icon-btn wb-hamburger"
+            className="oa-icon-btn oa-hamburger"
             data-testid="sidebar-hamburger"
             aria-label="打开侧边栏"
             onClick={() => {
@@ -1723,50 +1812,59 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
               void refreshHistory();
             }}
           >
-            ☰
+            <AppIcon name="menu" size={18} />
           </button>
-          <span className="wb-logo" aria-hidden="true">W</span>
-          <strong className="wb-brand-name">one-agent</strong>
+          <span className="oa-logo" aria-hidden="true"><AppIcon name="spark" size={16} /></span>
+          <strong className="oa-brand-name">one-agent</strong>
           <button
             type="button"
-            className="wb-icon-btn wb-collapse-btn"
+            className="oa-icon-btn oa-collapse-btn"
             data-testid="sidebar-collapse"
             aria-label="收起侧边栏"
             onClick={() => setSidebarCollapsed((value) => !value)}
           >
-            ⇤
+            <AppIcon name="panel" size={16} />
+          </button>
+          <button
+            type="button"
+            className="oa-icon-btn oa-drawer-close"
+            data-testid="sidebar-close"
+            aria-label="关闭侧边栏"
+            onClick={() => setDrawerOpen(false)}
+          >
+            <AppIcon name="close" size={18} />
           </button>
         </div>
 
-        <div className="wb-tab-panel">
-          <button type="button" className="wb-new-task" data-testid="new-task" onClick={startNewSession}>
-            <span className="wb-plus">＋</span> 新建任务
+        <div className="oa-tab-panel">
+          <button type="button" className="oa-new-task" data-testid="new-task" onClick={startNewSession}>
+            <span className="oa-plus">＋</span> 新建任务
           </button>
-          <div className="wb-group-label">最近 · 本机会话</div>
+          <div className="oa-group-label">最近 · 本机会话</div>
           {sessions.length === 0 ? (
-            <p className="wb-empty-recent" data-testid="recent-empty">
-              还没有会话。发送第一条消息或点“新建任务”后会在这里出现。
+            <p className="oa-empty-recent" data-testid="recent-empty">
+              还没有会话。
             </p>
           ) : (
-            <ul className="wb-recent">
+            <ul className="oa-recent">
               {sessions.map((session, index) => (
                 <li key={session.id}>
-                  <div className="wb-recent-row" data-active={session.id === activeSessionId}>
+                  <div className="oa-recent-row" data-active={session.id === activeSessionId}>
                     <button
                       type="button"
-                      className="wb-recent-item"
+                      className="oa-recent-item"
                       data-active={session.id === activeSessionId}
                       data-testid={`recent-task-${index}`}
                       data-session-id={session.id}
                       title={session.title}
                       onClick={() => openRecentSession(session.id)}
                     >
-                      <span className="wb-recent-title">{session.title}</span>
-                      <span className="wb-recent-date">{formatRelativeTime(session.updatedAt)}</span>
+                      <span className="oa-recent-title">{session.title}</span>
+                      <span className="oa-recent-date">{formatRelativeTime(session.updatedAt)}</span>
                     </button>
                     <button
                       type="button"
-                      className="wb-recent-export"
+                      className="oa-recent-export"
                       data-testid={`recent-export-${index}`}
                       aria-label={`导出会话 ${session.title}`}
                       title="导出为 JSONL 文件（本机下载）"
@@ -1779,7 +1877,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
                     </button>
                     <button
                       type="button"
-                      className="wb-recent-delete"
+                      className="oa-recent-delete"
                       data-testid={`recent-delete-${index}`}
                       aria-label={`删除会话 ${session.title}`}
                       title="删除这个会话（本机）"
@@ -1797,7 +1895,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
           )}
           <button
             type="button"
-            className="wb-session-import"
+            className="oa-session-import"
             data-testid="session-import"
             onClick={() => sessionImportInputRef.current?.click()}
           >
@@ -1814,63 +1912,69 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
             onChange={onSessionImportFile}
           />
           {sessionImportError ? (
-            <p className="wb-session-import-error" data-testid="session-import-error" role="alert">
+            <p className="oa-session-import-error" data-testid="session-import-error" role="alert">
               {sessionImportError}
             </p>
           ) : null}
-          <section className="wb-tree-section" aria-label="会话树">
-            <SessionTree manager={manager} showIds onNavigate={handleTreeNavigate} onFork={handleTreeFork} />
-          </section>
+          <details className="oa-advanced-inline" data-testid="sidebar-advanced">
+            <summary>更多</summary>
+            <section className="oa-tree-section" aria-label="会话树">
+              <SessionTree manager={manager} showIds onNavigate={handleTreeNavigate} onFork={handleTreeFork} />
+            </section>
+          </details>
         </div>
 
-        <div className="wb-sidebar-bottom">
+        <div className="oa-sidebar-bottom">
           {/* 14C2 vault 最小解锁 UI：句柄来自既有 credentialResolver 注入面；
               未注入时面板显示 VAULT-UNAVAILABLE，其横幅 + hint 按实际 secret
               source 条件化（vault 源 fail-closed 不回退 env / env 回滚态明示 env）。 */}
-          <VaultUnlockPanel
-            session={vaultSession}
-            resolver={services.credentialResolver ?? null}
-            secretSource={deploymentSecretSource}
-            verifyKey={services.credentialKey ?? null}
-          />
-          <div className="wb-user-row" data-testid="user-row">
-            <span className="wb-avatar" aria-hidden="true">stick</span>
-            <span className="wb-user-name">stickland1101</span>
-            <span className="wb-user-local" title="仅本机展示，无通知服务">本机</span>
+          <details className="oa-advanced-inline oa-vault-details">
+            <summary>本机密钥（可选）</summary>
+            <VaultUnlockPanel
+              session={vaultSession}
+              resolver={services.credentialResolver ?? null}
+              secretSource={deploymentSecretSource}
+              verifyKey={services.credentialKey ?? null}
+            />
+          </details>
+          <div className="oa-user-row" data-testid="user-row">
+            <span className="oa-avatar" aria-hidden="true">oa</span>
+            <span className="oa-user-name">stickland1101</span>
+            <span className="oa-user-local" title="仅本机展示，无通知服务">本机</span>
           </div>
         </div>
       </aside>
 
-      <main className="wb-main">
-        <div className="wb-center">
-          <header className="wb-chat-header">
-            <div className="wb-chat-heading">
-              <h1 className="wb-chat-title">one-agent · WorkBuddy 风格工作区</h1>
-              <span className="wb-chat-subtitle" data-testid="active-session-id">会话 {activeSessionId.slice(0, 8)}</span>
+      <main className="oa-main">
+        <div className="oa-center">
+          <header className="oa-chat-header">
+            <div className="oa-chat-heading">
+              <h1 className="oa-chat-title">one-agent</h1>
+              <span className="oa-chat-subtitle" data-testid="active-session-id">会话 {activeSessionId.slice(0, 8)}</span>
             </div>
-            <div className="wb-chat-actions">
+            <div className="oa-chat-actions">
               <ThemeToggle theme={theme} onToggle={toggleTheme} />
               <button
                 type="button"
-                className="wb-icon-btn"
+                className="oa-icon-btn"
                 data-testid="global-search-open"
                 aria-label="全局搜索（⌘K）"
                 title="全局搜索（⌘K）"
                 onClick={() => setSearchOpen(true)}
               >
-                ⌕
+                <AppIcon name="search" size={17} />
               </button>
-              <button type="button" className="wb-icon-btn wb-mobile-menu" data-testid="mobile-hamburger" aria-label="打开侧边栏" onClick={() => { setDrawerOpen(true); void refreshHistory(); }}>☰</button>
-              <button type="button" className="wb-icon-btn" data-testid="right-toggle" aria-label="打开右侧面板" onClick={() => setRightOpen(true)}>▤</button>
+              <button type="button" className="oa-icon-btn oa-mobile-menu" data-testid="mobile-hamburger" aria-label="打开侧边栏" onClick={() => { setDrawerOpen(true); void refreshHistory(); }}><AppIcon name="menu" size={18} /></button>
+              <button type="button" className="oa-icon-btn" data-testid="right-toggle" aria-label="打开右侧面板" onClick={() => setRightOpen(true)}><AppIcon name="panel" size={18} /></button>
             </div>
           </header>
 
-          <div className="wb-messages" data-testid="message-list">
+          <div className="oa-messages" data-testid="message-list">
             {approvalSnapshot.pending.map((request) => (
-              <section className="wb-inline-approval" data-testid="inline-approval" key={request.id} data-kind={request.kind}>
+              <section className="oa-inline-approval" data-testid="inline-approval" key={request.id} data-kind={request.kind}>
                 <strong>需要你的批准</strong>
                 <code>{request.toolName ? `${request.toolName} → ` : ""}{request.target}</code>
-                <div className="wb-inline-approval-actions">
+                <div className="oa-inline-approval-actions">
                   <button type="button" data-testid="inline-approve" onClick={() => approvals.resolve(request.id, "approve")}>批准执行</button>
                   <button type="button" data-testid="inline-reject" onClick={() => approvals.resolve(request.id, "reject")}>拒绝</button>
                 </div>
@@ -1878,12 +1982,12 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
               </section>
             ))}
             {messages.length === 0 ? (
-              <section className="wb-empty-state" data-testid="empty-state">
+              <section className="oa-empty-state" data-testid="empty-state">
                 <h2>从一个想法开始</h2>
-                <p>当前会话还没有消息。要真实生成，请在「模型与网关」中填入你自己的 API key 和网关地址（仅保存在本机浏览器），然后发送第一条消息。目录只用于价格估算，不提供免 key 的模型。</p>
-                <div className="wb-empty-actions">
-                  <button type="button" onClick={() => setRightOpen(true)}>配置模型与网关</button>
-                  <button type="button" onClick={focusComposer}>写第一条消息</button>
+                <div className="oa-onboarding">
+                  <button type="button" data-testid="onboarding-task" onClick={startNewSession}>1 新建任务</button>
+                  <button type="button" data-testid="onboarding-config" onClick={() => setRightOpen(true)}>2 填网关与 key</button>
+                  <button type="button" data-testid="onboarding-send" onClick={focusComposer}>3 发送消息</button>
                 </div>
               </section>
             ) : null}
@@ -1891,12 +1995,12 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
               const isUser = entry.message.role === "user";
               const text = messageText(entry.message.content);
               return isUser ? (
-                <div key={entry.id} className="wb-turn wb-turn-user" data-role="user">
-                  <div className="wb-user-bubble">{text}</div>
-                  <div className="wb-turn-meta">
+                <div key={entry.id} className="oa-turn oa-turn-user" data-role="user">
+                  <div className="oa-user-bubble">{text}</div>
+                  <div className="oa-turn-meta">
                     <button
                       type="button"
-                      className="wb-text-btn"
+                      className="oa-text-btn"
                       data-testid={`message-copy-${entry.id}`}
                       onClick={() => {
                         void navigator.clipboard?.writeText(text);
@@ -1910,122 +2014,165 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
                   </div>
                 </div>
               ) : (
-                <div key={entry.id} className="wb-turn wb-turn-assistant" data-role="assistant">
-                  <div className="wb-assistant-name">one-agent AI</div>
-                  <div className="wb-assistant-body">{renderMessageBody(text)}</div>
+                <div key={entry.id} className="oa-turn oa-turn-assistant" data-role="assistant">
+                  <div className="oa-assistant-name">one-agent AI</div>
+                  <div className="oa-assistant-body">{renderMessageBody(text)}</div>
                 </div>
               );
             })}
           </div>
         </div>
 
-        <div className="wb-composer-dock">
-          <div className="wb-composer-shell">
+        <div className="oa-composer-dock">
+          <div className="oa-composer-shell">
             <Composer
               queues={queues}
               isRunning={isRunning}
               onSend={onSend}
+              disabled={!composerReady}
               storageKey={false}
               inputId="composer-input"
               placeholder="输入任务，Enter 发送，Shift+Enter 换行"
             />
+            {!composerReady ? (
+              <div className="oa-send-reason" data-testid="send-disabled-reason" role="status">
+                {composerReason} · <button type="button" className="oa-text-btn" onClick={() => setRightOpen(true)}>去配置</button>
+              </div>
+            ) : null}
             {generation.phase === "streaming" || generation.phase === "error" ? (
-              <div className="wb-generation-actions" data-testid="generation-actions" data-state={generation.phase}>
-                <span className="wb-generation-actions-status" data-testid="generation-actions-status">{generation.status}</span>
+              <div className="oa-generation-actions" data-testid="generation-actions" data-state={generation.phase}>
+                {generation.phase === "streaming" && !generation.text ? (
+                  <div className="oa-skeleton" data-testid="generation-skeleton" aria-hidden="true"><i /><i /><i /></div>
+                ) : null}
+                <span className="oa-generation-actions-status" data-testid="generation-actions-status">{generation.status}</span>
                 {generation.phase === "streaming" ? (
-                  <button type="button" className="wb-generation-stop" data-testid="generation-stop" aria-label="Stop generation（停止生成）" onClick={stopGeneration}>
-                    Stop 停止生成
+                  <button type="button" className="oa-generation-stop" data-testid="generation-stop" aria-label="停止生成" onClick={stopGeneration}>
+                    停止生成
                   </button>
                 ) : null}
                 {generation.phase === "error" && lastFailedGeneration?.sessionId === activeSessionId ? (
-                  <button type="button" className="wb-generation-retry" data-testid="generation-retry" aria-label="Retry generation（重试生成）" onClick={retryFailedGeneration}>
-                    Retry 重试生成
+                  <button type="button" className="oa-generation-retry" data-testid="generation-retry" aria-label="重试生成" onClick={retryFailedGeneration}>
+                    重试
                   </button>
                 ) : null}
               </div>
             ) : null}
-            <div className="wb-composer-tools">
-              <div className="wb-plus-wrap">
-                <button type="button" className="wb-round-tool" data-testid="composer-plus" aria-label="更多操作" onClick={() => setPlusOpen((value) => !value)}>＋</button>
+            <div className="oa-composer-tools">
+              <div className="oa-plus-wrap">
+                <button type="button" className="oa-round-tool" data-testid="composer-plus" aria-label="更多操作" onClick={() => setPlusOpen((value) => !value)}><AppIcon name="plus" size={17} /></button>
                 {plusOpen ? (
-                  <div className="wb-popover wb-plus-menu" data-testid="composer-plus-menu">
+                  <div className="oa-popover oa-plus-menu" data-testid="composer-plus-menu">
                     <button type="button" data-testid="plus-open-workspace" onClick={() => { setRightOpen(true); setPlusOpen(false); }}>
-                      打开工作区 <small>模型 / 网关 / 审批 / 终端</small>
+                      打开工作区 <small>高级设置</small>
                     </button>
                     <button type="button" data-testid="plus-new-task" onClick={startNewSession}>
-                      新建任务 <small>清空当前会话并建立新的 session id</small>
+                      新建任务
                     </button>
                   </div>
                 ) : null}
               </div>
-              <span className="wb-composer-hint">Enter 发送 · Shift+Enter 换行</span>
-              <div className="wb-model-wrap">
-                <button type="button" className="wb-model-btn" data-testid="model-selector" aria-label="模型选择器" onClick={() => setModelOpen((value) => !value)}>{model} ⌄</button>
-                {modelOpen ? (
-                  <div className="wb-popover wb-model-menu" data-testid="model-menu">
-                    {COMPOSER_MODEL_PRESETS.map((preset) => (
-                      <button
-                        type="button"
-                        key={preset.label}
-                        data-active={presetLabel === preset.label}
-                        data-model-id={`${preset.provider}/${preset.modelId}`}
-                        onClick={() => {
-                          const next = applyComposerModelPreset(settings, preset.label);
-                          if (next) applySettings(next);
-                          setModelOpen(false);
-                        }}
-                      >
-                        <span>{preset.label}</span><span className="wb-model-meta">{preset.hint}</span>
-                      </button>
+              <div className="oa-model-wrap">
+                <button type="button" className="oa-model-btn" data-testid="model-selector" aria-label="模型选择器" onClick={() => setModelOpen((value) => !value)}>
+                {presetLabel} <AppIcon name="chevron" size={14} />
+              </button>
+              {modelOpen ? (
+                <div className="oa-popover oa-model-menu" data-testid="model-menu">
+                  <div className="oa-model-search">
+                    <AppIcon name="search" size={14} />
+                    <input
+                      data-testid="model-search"
+                      aria-label="搜索模型"
+                      autoFocus
+                      placeholder="搜索模型…"
+                      value={modelQuery}
+                      onChange={(event) => setModelQuery(event.target.value)}
+                    />
+                  </div>
+                  <div className="oa-model-list">
+                    {modelGroups.length === 0 ? <p className="oa-model-empty">没有匹配的模型</p> : null}
+                    {modelGroups.map((group) => (
+                      <div className="oa-model-group" key={group.provider}>
+                        <div className="oa-model-group-title">{group.provider}</div>
+                        {group.options.map((option) => {
+                          const key = `${option.provider}/${option.id}`;
+                          return (
+                            <button
+                              type="button"
+                              key={key}
+                              data-active={activeModelKey === key}
+                              data-model-id={key}
+                              title={`${key} · ${option.price ?? "价格未知"}`}
+                              onClick={() => {
+                                updateSettings({ provider: option.provider, modelId: option.id });
+                                setModelOpen(false);
+                                setModelQuery("");
+                              }}
+                            >
+                              <span className="oa-model-name">{option.name || option.id}</span>
+                              <span className="oa-model-meta">{option.price ?? "价格未知"}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
                     ))}
                   </div>
-                ) : null}
+                </div>
+              ) : null}
               </div>
             </div>
           </div>
         </div>
       </main>
 
-      <aside className="wb-right" aria-label="右侧面板">
-        <header className="wb-right-header">
-          <strong>工作区</strong>
-          <div className="wb-right-actions">
-            <button type="button" className="wb-text-btn" data-testid="right-fullscreen" onClick={() => setRightFull((value) => !value)}>{rightFull ? "退出全屏" : "进入全屏"}</button>
-            <button type="button" className="wb-text-btn" data-testid="right-close" onClick={() => setRightOpen(false)}>收起右侧面板</button>
+      <aside className="oa-right" aria-label="右侧面板">
+        <header className="oa-right-header">
+          <strong>模型与网关</strong>
+          <div className="oa-right-actions">
+            <button type="button" className="oa-text-btn" data-testid="right-fullscreen" onClick={() => setRightFull((value) => !value)}>{rightFull ? "退出全屏" : "全屏"}</button>
+            <button type="button" className="oa-text-btn" data-testid="right-close" onClick={() => setRightOpen(false)}><AppIcon name="close" size={15} /> 收起</button>
           </div>
         </header>
-        <div className="wb-right-scroll">
+        <div className="oa-right-scroll">
 
-          <section className="wb-panel-section" data-testid="generation-settings" aria-label="模型与网关">
-            <div style={{ fontWeight: 600, marginBottom: 6 }}>
-              模型与网关 · 真实生成
-              <small className="wb-panel-note"> models.dev 价格快照 {services.catalogAsOf}：仅估算成本，不代表可用或已发布；能否调用取决于你自己的网关。</small>
+          <section className="oa-panel-section" data-testid="generation-settings" aria-label="模型与网关">
+            <div className="oa-panel-head">
+              <strong>模型与网关</strong>
+              {savedFlash ? <span className="oa-saved" data-testid="settings-saved">已保存</span> : null}
             </div>
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-              <label>
-                模型{" "}
-                <select
-                  data-testid="model-select"
-                  aria-label="Model"
-                  value={selectedKey}
-                  onChange={(event) => {
-                    const [provider, ...rest] = event.target.value.split("/");
-                    updateSettings({ provider, modelId: rest.join("/") });
-                  }}
-                  style={{ font: "inherit", padding: "3px 6px", border: "1px solid var(--oa-border-strong,#b8b8b8)", borderRadius: 6 }}
-                >
-                  {pickerOptions.map((option) => (
-                    <option key={`${option.provider}/${option.id}`} value={`${option.provider}/${option.id}`}>
-                      {option.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label>
-                思考级别 {" "}
+            <p className="oa-panel-note">填自己的网关地址和 API key；价格仅供参考，能否调用取决于你的网关。</p>
+            <label className="oa-field">网关地址
+              <input
+                data-testid="gateway-base"
+                aria-label="网关地址"
+                placeholder="https://your-provider.example/v1"
+                value={settings.baseUrl}
+                onChange={(event) => updateSettings({ baseUrl: event.target.value })}
+              />
+            </label>
+            <label className="oa-field">API key
+              {/*
+                Deliberately uncontrolled: a controlled `value` would write the
+                plaintext key into the value attribute / outerHTML.
+              */}
+              <input
+                data-testid="api-key"
+                type="password"
+                autoComplete="off"
+                aria-label="API key"
+                placeholder="粘贴你的 API key"
+                onChange={(event) => updateSettings({ apiKey: event.target.value })}
+              />
+            </label>
+            <p className="oa-panel-note">vault 口令只用于加密本机存储；API key 用于向网关鉴权，两者不是一回事。</p>
+            <div className="oa-config-row">
+              <span>模型：{model}</span>
+              <button type="button" className="oa-text-btn" data-testid="config-model-picker" onClick={() => setModelOpen(true)}>切换模型</button>
+            </div>
+            <div className="oa-config-row">
+              <label>思考
                 <select
                   data-testid="thinking-level-select"
-                  aria-label="Thinking level"
+                  aria-label="思考级别"
                   value={effectiveThinkingLevel}
                   onChange={(event) => {
                     const level: AppThinkingLevel = normalizeThinkingLevel(event.target.value);
@@ -2035,60 +2182,32 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
                     setSessionRev((value) => value + 1);
                     terminal.pushLine("system", `思考级别已切换为 ${level}`);
                   }}
-                  style={{ font: "inherit", padding: "3px 6px", border: "1px solid var(--oa-border-strong,#b8b8b8)", borderRadius: 6 }}
                 >
-                  {selectedThinkingOptions.map((level) => (
-                    <option key={level} value={level}>
-                      {level}
-                    </option>
-                  ))}
+                  {selectedThinkingOptions.map((level) => <option key={level} value={level}>{level}</option>)}
                 </select>
               </label>
-              <label>
-                网关 Base URL{" "}
-                <input
-                  data-testid="gateway-base"
-                  aria-label="Gateway base URL"
-                  value={settings.baseUrl}
-                  onChange={(event) => updateSettings({ baseUrl: event.target.value })}
-                  style={{ ...{ font: "inherit", padding: "3px 6px", border: "1px solid var(--oa-border-strong,#b8b8b8)", borderRadius: 6 }, width: 260 }}
-                />
-              </label>
-              <label>
-                API key（只存本次会话内存）{" "}
-                {/*
-                  Deliberately uncontrolled: a controlled `value` binding makes
-                  React sync `defaultValue`, which writes the plaintext key into
-                  the `value` attribute and therefore into `outerHTML`
-                  (verification FAIL V13). The key lives in the session sink and
-                  React state only; the DOM property never serializes.
-                */}
-                <input
-                  data-testid="api-key"
-                  type="password"
-                  autoComplete="off"
-                  aria-label="API key"
-                  onChange={(event) => updateSettings({ apiKey: event.target.value })}
-                  style={{ ...{ font: "inherit", padding: "3px 6px", border: "1px solid var(--oa-border-strong,#b8b8b8)", borderRadius: 6 }, width: 220 }}
-                />
-              </label>
             </div>
-            <div data-testid="provider-status" style={{ fontSize: 11, color: "var(--oa-text-muted,#5c5c5c)", marginTop: 4 }}>
-              注册表：{services.registry.status().map((status) => `${status.id}${status.enabled ? "✓" : "×"}`).join(" · ")}；
-              目录快照模型 {Object.values(services.catalog.providers).reduce((sum, provider) => sum + Object.keys(provider.models).length, 0)} 个
-            </div>
-            <div
-              data-testid="budget-store"
-              data-model={selectedKey}
-              data-max-tokens={budgetSnapshot.limits.maxTokens}
-              style={{ fontSize: 11, color: "var(--oa-text-muted,#5c5c5c)", marginTop: 4 }}
-            >
-              budget store · {selectedKey} · tokens 上限{" "}
-              {Number.isFinite(budgetSnapshot.limits.maxTokens) ? budgetSnapshot.limits.maxTokens : "∞"}
-            </div>
+            {settingsSaveError ? <p className="oa-inline-error" role="alert">保存失败，请重试。</p> : null}
+            <details className="oa-advanced-inline">
+              <summary>详情</summary>
+              <div data-testid="provider-status" className="oa-detail-line">
+                注册表：{services.registry.status().map((status) => `${status.id}${status.enabled ? "✓" : "×"}`).join(" · ")}；
+                目录快照模型 {Object.values(services.catalog.providers).reduce((sum, provider) => sum + Object.keys(provider.models).length, 0)} 个
+              </div>
+              <div
+                data-testid="budget-store"
+                data-model={selectedKey}
+                data-max-tokens={budgetSnapshot.limits.maxTokens}
+                className="oa-detail-line"
+              >
+                tokens 上限 {Number.isFinite(budgetSnapshot.limits.maxTokens) ? budgetSnapshot.limits.maxTokens : "∞"}
+              </div>
+            </details>
           </section>
 
-          <section className="wb-panel-section" data-testid="generation-panel" data-state={generation.phase} aria-label="生成">
+          <details className="oa-debug-details" data-testid="advanced-panel">
+            <summary>高级 / 调试</summary>
+          <section className="oa-panel-section" data-testid="generation-panel" data-state={generation.phase} aria-label="生成">
             <div style={{ fontWeight: 600, marginBottom: 6 }}>
               生成 · {generation.model || "—"} ·{" "}
               <span data-testid="generation-status" data-state={generation.phase}>
@@ -2124,7 +2243,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
               首 token {generation.firstTokenMs ?? "—"} ms · 总耗时 {generation.totalMs ?? "—"} ms
             </div>
           </section>
-          <section className="wb-panel-section" aria-label="预算与审批门禁">
+          <section className="oa-panel-section" aria-label="预算与审批门禁">
             <BudgetGate
               budget={budgetSnapshot}
               approval={{
@@ -2134,15 +2253,15 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
               }}
             />
           </section>
-          <section className="wb-panel-section" aria-label="任务账本">
+          <section className="oa-panel-section" aria-label="任务账本">
             <TaskPanel store={taskStore} />
           </section>
-          <section className="wb-panel-section" aria-label="审批">
-            <div className="wb-toolbar">
+          <section className="oa-panel-section" aria-label="审批">
+            <div className="oa-toolbar">
               <button
                 type="button"
                 data-testid="approval-demo"
-                className="wb-small-btn"
+                className="oa-small-btn"
                 onClick={() => {
                   void approvals.request({ kind: "shell", target: "npm test", reason: "示例审批请求（不会执行命令）" });
                 }}
@@ -2152,7 +2271,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
               <button
                 type="button"
                 data-testid="budget-demo"
-                className="wb-small-btn"
+                className="oa-small-btn"
                 onClick={() => {
                   budget.recordToolCall();
                   setBudgetSnapshot(budget.snapshot());
@@ -2163,7 +2282,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
             </div>
             <Approval controller={approvals} />
           </section>
-          <section className="wb-panel-section" aria-label="改动预览">
+          <section className="oa-panel-section" aria-label="改动预览">
             <DiffPreview
               changes={services.proposedChanges}
               onApply={async (accepted) => {
@@ -2188,7 +2307,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
               }}
             />
           </section>
-          <section className="wb-panel-section" aria-label="定时任务">
+          <section className="oa-panel-section" aria-label="定时任务">
             <CronPanel
               store={cronStore}
               ticker={ticker}
@@ -2196,7 +2315,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
               onDelete={(id) => cronStore.remove(id)}
             />
           </section>
-          <section className="wb-panel-section" aria-label="MCP 工具">
+          <section className="oa-panel-section" aria-label="MCP 工具">
             {/* OBS-1: inject the registry the app already subscribes to, so the
                 settings UI, the tool catalogue and the failure ("retry") banner
                 share one configStore instead of the panel defaulting to a
@@ -2205,17 +2324,22 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
           </section>
           {/* S3-B 只读面：快照/存储元数据面板。纯插入，无写路径；vault 未解锁时显锁定态，
               解锁入口沿用 14C2 vault 解锁 UI，本面板不自建解锁流程。 */}
-          <section className="wb-panel-section" data-testid="snapshot-vault-section" aria-label="快照与存储">
+          <section className="oa-panel-section" data-testid="snapshot-vault-section" aria-label="快照与存储">
             <SnapshotVaultPanel key={vaultStatus} {...snapshotSource} />
           </section>
-          <section className="wb-panel-section" aria-label="终端">
+          <section className="oa-panel-section" aria-label="终端">
             <Terminal buffer={terminal} approval={approvals} onSubmit={onTerminal} />
           </section>
+          </details>
         </div>
       </aside>
 
       {/* Real global search: Cmd/Ctrl+K or the header entry opens it. It only ever
           lists sessions that exist in SessionStore / the live transcript. */}
+      {toast ? (
+        <div className="oa-toast" data-testid="toast" role="status" aria-live="polite">{toast.text}</div>
+      ) : null}
+
       <GlobalSearch
         open={searchOpen}
         documents={searchDocs}
@@ -2250,12 +2374,12 @@ export async function mountWave3App(root: HTMLElement, options: Wave3AppOptions 
 }
 
 /**
- * WorkBuddy-style presentation layer. Scoped to .wb-app so the inherited
+ * one-agent presentation layer. Scoped to .oa-app so the inherited
  * Wave 1/2 components keep their own inline styles; `!important` is used only
  * where an inline style on a child must give way to the new visual language.
  */
-const WORKBUDDY_CSS = `
-.wb-app {
+const OA_SHELL_CSS = `
+.oa-app {
   position: relative;
   display: flex;
   width: 100%;
@@ -2265,11 +2389,11 @@ const WORKBUDDY_CSS = `
   color: var(--oa-text,#1a1a1a);
   font: 15px/1.7 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif;
 }
-.wb-app * { box-sizing: border-box; }
-.wb-app button { font: inherit; color: inherit; cursor: pointer; }
-.wb-app h1, .wb-app h3 { margin: 0; }
+.oa-app * { box-sizing: border-box; }
+.oa-app button { font: inherit; color: inherit; cursor: pointer; }
+.oa-app h1, .oa-app h3 { margin: 0; }
 
-.wb-sidebar {
+.oa-sidebar {
   position: relative;
   z-index: 20;
   flex: 0 0 280px;
@@ -2284,277 +2408,385 @@ const WORKBUDDY_CSS = `
   border-right: 1px solid var(--oa-border,#d9d9d9);
   transition: width 160ms ease, flex-basis 160ms ease, transform 180ms ease;
 }
-.wb-app[data-sidebar-collapsed="true"] .wb-sidebar { flex-basis: 64px; width: 64px; padding-left: 10px; padding-right: 10px; }
-.wb-app[data-sidebar-collapsed="true"] .wb-sidebar .wb-brand-name,
-.wb-app[data-sidebar-collapsed="true"] .wb-sidebar .wb-tab,
-.wb-app[data-sidebar-collapsed="true"] .wb-sidebar .wb-tab-panel,
-.wb-app[data-sidebar-collapsed="true"] .wb-sidebar .wb-sidebar-bottom { display: none; }
-.wb-brand-row { display: flex; align-items: center; gap: 8px; min-height: 32px; }
-.wb-logo {
+.oa-app[data-sidebar-collapsed="true"] .oa-sidebar { flex-basis: 64px; width: 64px; padding-left: 10px; padding-right: 10px; }
+.oa-app[data-sidebar-collapsed="true"] .oa-sidebar .oa-brand-name,
+.oa-app[data-sidebar-collapsed="true"] .oa-sidebar .oa-tab,
+.oa-app[data-sidebar-collapsed="true"] .oa-sidebar .oa-tab-panel,
+.oa-app[data-sidebar-collapsed="true"] .oa-sidebar .oa-sidebar-bottom { display: none; }
+.oa-brand-row { display: flex; align-items: center; gap: 8px; min-height: 32px; }
+.oa-logo {
   display: inline-flex; align-items: center; justify-content: center;
   width: 28px; height: 28px; border-radius: 9px;
   background: var(--oa-accent,#4f6f6a); color: var(--oa-on-accent,#ffffff); font-weight: 800; font-size: 15px;
   box-shadow: 0 2px 8px rgba(0,0,0,.24);
 }
-.wb-brand-name { font-size: 15px; letter-spacing: .2px; flex: 1; }
-.wb-icon-btn {
+.oa-brand-name { font-size: 15px; letter-spacing: .2px; flex: 1; }
+.oa-icon-btn {
   display: inline-flex; align-items: center; justify-content: center;
   width: 30px; height: 30px; border-radius: 9px;
   border: 1px solid transparent; background: transparent;
   font-size: 16px; line-height: 1;
 }
-.wb-icon-btn:hover { background: var(--oa-surface-2,#ececec); }
-.wb-hamburger, .wb-mobile-menu { display: none; }
-.wb-tab-panel { display: flex; flex-direction: column; gap: 8px; min-height: 0; overflow: auto; flex: 1; }
-.wb-new-task {
+.oa-icon-btn:hover { background: var(--oa-surface-2,#ececec); }
+.oa-hamburger, .oa-mobile-menu { display: none; }
+.oa-tab-panel { display: flex; flex-direction: column; gap: 8px; min-height: 0; overflow: auto; flex: 1; }
+.oa-new-task {
   display: flex; align-items: center; justify-content: center; gap: 6px;
   width: 100%; padding: 9px 12px; border-radius: 12px;
   border: 1px solid var(--oa-border,#d9d9d9); background: var(--oa-surface,#ffffff); color: var(--oa-accent,#4f6f6a);
   font-weight: 600; box-shadow: 0 1px 3px rgba(0,0,0,.04);
 }
-.wb-plus { font-size: 17px; line-height: 1; }
-.wb-group-label { margin-top: 8px; color: var(--oa-text-muted,#5c5c5c); font-size: 12px; letter-spacing: .4px; }
-.wb-recent { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
-.wb-recent-row { display: flex; align-items: center; gap: 2px; border-radius: 10px; }
-.wb-recent-row[data-active="true"] { background: var(--oa-surface-3,#dedede); }
-.wb-recent-item {
+.oa-plus { font-size: 17px; line-height: 1; }
+.oa-group-label { margin-top: 8px; color: var(--oa-text-muted,#5c5c5c); font-size: 12px; letter-spacing: .4px; }
+.oa-recent { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.oa-recent-row { display: flex; align-items: center; gap: 2px; border-radius: 10px; }
+.oa-recent-row[data-active="true"] { background: var(--oa-surface-3,#dedede); }
+.oa-recent-item {
   display: flex; align-items: center; gap: 8px;
   width: 100%; padding: 8px 10px; border: 0; border-radius: 10px;
   background: transparent; text-align: left;
 }
-.wb-recent-item:hover { background: var(--oa-surface-2,#ececec); }
-.wb-recent-item[data-active="true"] { background: var(--oa-surface-3,#dedede); }
-.wb-recent-title {
+.oa-recent-item:hover { background: var(--oa-surface-2,#ececec); }
+.oa-recent-item[data-active="true"] { background: var(--oa-surface-3,#dedede); }
+.oa-recent-title {
   flex: 1; min-width: 0; font-size: 13px; overflow-wrap: anywhere;
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
 }
-.wb-recent-date { flex: none; color: var(--oa-text-muted,#5c5c5c); font-size: 11px; }
-.wb-recent-delete {
+.oa-recent-date { flex: none; color: var(--oa-text-muted,#5c5c5c); font-size: 11px; }
+.oa-recent-delete {
   flex: none; width: 22px; height: 22px; line-height: 1; padding: 0; margin-right: 4px;
   border: 0; border-radius: 6px; background: transparent; color: var(--oa-text-muted,#5c5c5c); font-size: 14px;
   opacity: 0; transition: opacity .12s ease;
 }
-.wb-recent-row:hover .wb-recent-delete, .wb-recent-delete:focus-visible { opacity: 1; }
-.wb-recent-delete:hover { background: var(--oa-error-bg,#f2ebeb); color: var(--oa-error,#7c4a4a); }
-.wb-recent-export {
+.oa-recent-row:hover .oa-recent-delete, .oa-recent-delete:focus-visible { opacity: 1; }
+.oa-recent-delete:hover { background: var(--oa-error-bg,#f2ebeb); color: var(--oa-error,#7c4a4a); }
+.oa-recent-export {
   flex: none; height: 22px; line-height: 1; padding: 0 6px; margin-right: 2px;
   border: 0; border-radius: 6px; background: transparent; color: var(--oa-text-muted,#5c5c5c); font-size: 11px;
   opacity: 0; transition: opacity .12s ease;
 }
-.wb-recent-row:hover .wb-recent-export, .wb-recent-export:focus-visible { opacity: 1; }
-.wb-recent-export:hover { background: var(--oa-surface-2,#ececec); color: var(--oa-text,#1a1a1a); }
-.wb-session-import {
+.oa-recent-row:hover .oa-recent-export, .oa-recent-export:focus-visible { opacity: 1; }
+.oa-recent-export:hover { background: var(--oa-surface-2,#ececec); color: var(--oa-text,#1a1a1a); }
+.oa-session-import {
   margin-top: 8px; width: 100%; padding: 6px 10px; border-radius: 10px;
   border: 1px solid var(--oa-border,#d9d9d9); background: transparent; color: var(--oa-text-secondary,#3d3d3d); font-size: 12px;
 }
-.wb-session-import:hover { background: var(--oa-surface-2,#ececec); }
-.wb-session-import-error { margin: 6px 0 0; font-size: 12px; color: var(--oa-error,#7c4a4a); }
-.wb-empty-recent { margin: 4px 2px; color: var(--oa-text-muted,#5c5c5c); font-size: 12px; line-height: 1.6; }
-.wb-tree-section { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--oa-border,#d9d9d9); max-height: 34vh; overflow-x: hidden; overflow-y: auto; }
-.wb-tree-section [data-testid="session-tree-scroll"] { overflow-x: auto; overflow-y: hidden; }
-.wb-library-table { width: 100%; border-collapse: collapse; font-size: 11px; color: var(--oa-text-secondary,#3d3d3d); }
-.wb-library-table th { text-align: left; color: var(--oa-text-muted,#5c5c5c); font-weight: 500; padding: 6px 2px; }
-.wb-library-table td { border-top: 1px solid var(--oa-border,#d9d9d9); padding: 7px 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 64px; }
-.wb-storage { margin-top: 12px; color: var(--oa-text-muted,#5c5c5c); font-size: 11px; }
-.wb-storage-bar { display: block; height: 4px; margin-top: 6px; border-radius: 2px; background: var(--oa-border,#d9d9d9); }
-.wb-storage-bar span { display: block; width: 4%; height: 100%; border-radius: 2px; background: var(--oa-accent,#4f6f6a); }
-.wb-expert-grid { display: grid; grid-template-columns: 1fr; gap: 8px; }
-.wb-expert-card { display: grid; grid-template-columns: 34px 1fr; gap: 2px 8px; padding: 10px; border: 1px solid var(--oa-border,#d9d9d9); border-radius: 12px; background: var(--oa-surface,#ffffff); font-size: 12px; }
-.wb-expert-avatar { grid-row: span 3; display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px; border-radius: 9px; background: var(--oa-accent-bg,#e7eded); color: var(--oa-accent,#4f6f6a); font-weight: 700; }
-.wb-expert-desc, .wb-expert-tags { color: var(--oa-text-muted,#5c5c5c); }
-.wb-sidebar-bottom { margin-top: auto; display: flex; flex-direction: column; gap: 10px; }
-.wb-invite { display: flex; flex-direction: column; gap: 4px; padding: 12px; border: 1px solid var(--oa-border,#d9d9d9); border-radius: 14px; background: var(--oa-surface,#ffffff); box-shadow: 0 2px 8px rgba(0,0,0,.04); font-size: 12px; }
-.wb-invite em { color: var(--oa-accent,#4f6f6a); font-style: normal; font-weight: 700; }
-.wb-user-row { display: flex; align-items: center; gap: 8px; padding: 4px 2px; }
-.wb-avatar { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: 50%; background: var(--oa-accent-bg,#e7eded); color: var(--oa-accent,#4f6f6a); font-size: 10px; font-weight: 700; }
-.wb-user-name { flex: 1; font-size: 13px; }
-.wb-user-local { color: var(--oa-text-muted,#5c5c5c); font-size: 11px; border: 1px solid var(--oa-border,#d9d9d9); border-radius: 999px; padding: 1px 7px; }
+.oa-session-import:hover { background: var(--oa-surface-2,#ececec); }
+.oa-session-import-error { margin: 6px 0 0; font-size: 12px; color: var(--oa-error,#7c4a4a); }
+.oa-empty-recent { margin: 4px 2px; color: var(--oa-text-muted,#5c5c5c); font-size: 12px; line-height: 1.6; }
+.oa-tree-section { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--oa-border,#d9d9d9); max-height: 34vh; overflow-x: hidden; overflow-y: auto; }
+.oa-tree-section [data-testid="session-tree-scroll"] { overflow-x: auto; overflow-y: hidden; }
+.oa-library-table { width: 100%; border-collapse: collapse; font-size: 11px; color: var(--oa-text-secondary,#3d3d3d); }
+.oa-library-table th { text-align: left; color: var(--oa-text-muted,#5c5c5c); font-weight: 500; padding: 6px 2px; }
+.oa-library-table td { border-top: 1px solid var(--oa-border,#d9d9d9); padding: 7px 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 64px; }
+.oa-storage { margin-top: 12px; color: var(--oa-text-muted,#5c5c5c); font-size: 11px; }
+.oa-storage-bar { display: block; height: 4px; margin-top: 6px; border-radius: 2px; background: var(--oa-border,#d9d9d9); }
+.oa-storage-bar span { display: block; width: 4%; height: 100%; border-radius: 2px; background: var(--oa-accent,#4f6f6a); }
+.oa-expert-grid { display: grid; grid-template-columns: 1fr; gap: 8px; }
+.oa-expert-card { display: grid; grid-template-columns: 34px 1fr; gap: 2px 8px; padding: 10px; border: 1px solid var(--oa-border,#d9d9d9); border-radius: 12px; background: var(--oa-surface,#ffffff); font-size: 12px; }
+.oa-expert-avatar { grid-row: span 3; display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px; border-radius: 9px; background: var(--oa-accent-bg,#e7eded); color: var(--oa-accent,#4f6f6a); font-weight: 700; }
+.oa-expert-desc, .oa-expert-tags { color: var(--oa-text-muted,#5c5c5c); }
+.oa-sidebar-bottom { margin-top: auto; display: flex; flex-direction: column; gap: 10px; }
+.oa-invite { display: flex; flex-direction: column; gap: 4px; padding: 12px; border: 1px solid var(--oa-border,#d9d9d9); border-radius: 14px; background: var(--oa-surface,#ffffff); box-shadow: 0 2px 8px rgba(0,0,0,.04); font-size: 12px; }
+.oa-invite em { color: var(--oa-accent,#4f6f6a); font-style: normal; font-weight: 700; }
+.oa-user-row { display: flex; align-items: center; gap: 8px; padding: 4px 2px; }
+.oa-avatar { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: 50%; background: var(--oa-accent-bg,#e7eded); color: var(--oa-accent,#4f6f6a); font-size: 10px; font-weight: 700; }
+.oa-user-name { flex: 1; font-size: 13px; }
+.oa-user-local { color: var(--oa-text-muted,#5c5c5c); font-size: 11px; border: 1px solid var(--oa-border,#d9d9d9); border-radius: 999px; padding: 1px 7px; }
 
-.wb-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; min-height: 100vh; min-height: 100dvh; }
-.wb-center { flex: 1; width: 100%; max-width: 935px; margin: 0 auto; padding: 28px 32px 232px; }
-.wb-chat-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 28px; }
-.wb-chat-heading { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-.wb-chat-title { font-size: 20px; font-weight: 700; letter-spacing: -.2px; }
-.wb-chat-subtitle { color: var(--oa-text-muted,#5c5c5c); font-size: 11px; font-family: ui-monospace, monospace; }
-.wb-chat-actions { display: flex; gap: 4px; flex: none; }
-.wb-messages { display: flex; flex-direction: column; }
-.wb-turn { max-width: 100%; }
-.wb-turn-user { align-items: flex-end; margin-bottom: 24px; }
-.wb-user-bubble { max-width: 82%; padding: 9px 14px; border-radius: 12px; background: var(--oa-surface-2,#ececec); color: var(--oa-text,#1a1a1a); overflow-wrap: anywhere; }
-.wb-turn-meta { display: flex; align-items: center; gap: 12px; margin-top: 6px; color: var(--oa-text-muted,#5c5c5c); font-size: 11px; }
-.wb-turn-assistant { margin-bottom: 30px; }
-.wb-assistant-name { font-size: 13px; font-weight: 700; margin-bottom: 6px; }
-.wb-assistant-body { color: var(--oa-text-secondary,#3d3d3d); }
-.wb-assistant-text { white-space: pre-wrap; overflow-wrap: anywhere; }
-.wb-empty-state { margin: 36px auto; max-width: 560px; padding: 28px; border: 1px dashed var(--oa-border,#d9d9d9); border-radius: 18px; background: var(--oa-surface-2,#ececec); }
-.wb-empty-state h2 { margin: 0 0 8px; font-size: 20px; }
-.wb-empty-state p { margin: 0 0 18px; color: var(--oa-text-secondary,#3d3d3d); line-height: 1.75; }
-.wb-empty-actions { display: flex; gap: 10px; flex-wrap: wrap; }
-.wb-empty-actions button { border: 1px solid var(--oa-border,#d9d9d9); border-radius: 999px; padding: 7px 14px; background: var(--oa-surface,#ffffff); color: var(--oa-accent,#4f6f6a); font-size: 13px; }
-.wb-inline-approval { display: flex; flex-direction: column; gap: 6px; margin-bottom: 18px; padding: 12px 14px; border: 1px solid var(--oa-warning-border,#c9bda0); border-radius: 12px; background: var(--oa-warning-bg,#f1efe8); }
-.wb-inline-approval code { overflow-wrap: anywhere; font-size: 12px; color: var(--oa-warning,#73613a); }
-.wb-inline-approval small { color: var(--oa-warning,#73613a); }
-.wb-inline-approval-actions { display: flex; gap: 8px; }
-.wb-inline-approval-actions button { border: 1px solid var(--oa-warning-border,#c9bda0); border-radius: 8px; background: var(--oa-surface,#ffffff); padding: 4px 10px; font-size: 12px; }
-.wb-text-btn { border: 0; background: transparent; color: var(--oa-text-muted,#5c5c5c); font-size: 12px; padding: 2px 4px; border-radius: 6px; }
-.wb-text-btn:hover { color: var(--oa-accent,#4f6f6a); background: var(--oa-accent-bg,#e7eded); }
-.wb-code-card { border: 1px solid var(--oa-border,#d9d9d9); border-radius: 12px; background: var(--oa-code-bg,#ececec); overflow: hidden; margin-top: 8px; }
-.wb-code-head { display: flex; align-items: center; justify-content: space-between; padding: 6px 12px; border-bottom: 1px solid var(--oa-border,#d9d9d9); }
-.wb-code-lang { color: var(--oa-text-muted,#5c5c5c); font-size: 11px; font-family: ui-monospace, monospace; }
-.wb-code-copy { border: 0; border-radius: 6px; background: transparent; color: var(--oa-accent,#4f6f6a); font-size: 11px; padding: 3px 8px; }
-.wb-code-copy:hover { background: var(--oa-accent-bg,#e7eded); }
-.wb-code-pre { margin: 0; padding: 12px 14px; overflow: auto; font: 13px/1.65 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--oa-code-text,#262626); tab-size: 4; white-space: pre; overflow-wrap: normal; }
+.oa-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; min-height: 100vh; min-height: 100dvh; }
+.oa-center { flex: 1; width: 100%; max-width: 935px; margin: 0 auto; padding: 28px 32px 232px; }
+.oa-chat-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 28px; }
+.oa-chat-heading { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.oa-chat-title { font-size: 20px; font-weight: 700; letter-spacing: -.2px; }
+.oa-chat-subtitle { color: var(--oa-text-muted,#5c5c5c); font-size: 11px; font-family: ui-monospace, monospace; }
+.oa-chat-actions { display: flex; gap: 4px; flex: none; }
+.oa-messages { display: flex; flex-direction: column; }
+.oa-turn { max-width: 100%; }
+.oa-turn-user { align-items: flex-end; margin-bottom: 24px; }
+.oa-user-bubble { max-width: 82%; padding: 9px 14px; border-radius: 12px; background: var(--oa-surface-2,#ececec); color: var(--oa-text,#1a1a1a); overflow-wrap: anywhere; }
+.oa-turn-meta { display: flex; align-items: center; gap: 12px; margin-top: 6px; color: var(--oa-text-muted,#5c5c5c); font-size: 11px; }
+.oa-turn-assistant { margin-bottom: 30px; }
+.oa-assistant-name { font-size: 13px; font-weight: 700; margin-bottom: 6px; }
+.oa-assistant-body { color: var(--oa-text-secondary,#3d3d3d); }
+.oa-assistant-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.oa-empty-state { margin: 36px auto; max-width: 560px; padding: 28px; border: 1px dashed var(--oa-border,#d9d9d9); border-radius: 18px; background: var(--oa-surface-2,#ececec); }
+.oa-empty-state h2 { margin: 0 0 8px; font-size: 20px; }
+.oa-empty-state p { margin: 0 0 18px; color: var(--oa-text-secondary,#3d3d3d); line-height: 1.75; }
+.oa-empty-actions { display: flex; gap: 10px; flex-wrap: wrap; }
+.oa-empty-actions button { border: 1px solid var(--oa-border,#d9d9d9); border-radius: 999px; padding: 7px 14px; background: var(--oa-surface,#ffffff); color: var(--oa-accent,#4f6f6a); font-size: 13px; }
+.oa-inline-approval { display: flex; flex-direction: column; gap: 6px; margin-bottom: 18px; padding: 12px 14px; border: 1px solid var(--oa-warning-border,#c9bda0); border-radius: 12px; background: var(--oa-warning-bg,#f1efe8); }
+.oa-inline-approval code { overflow-wrap: anywhere; font-size: 12px; color: var(--oa-warning,#73613a); }
+.oa-inline-approval small { color: var(--oa-warning,#73613a); }
+.oa-inline-approval-actions { display: flex; gap: 8px; }
+.oa-inline-approval-actions button { border: 1px solid var(--oa-warning-border,#c9bda0); border-radius: 8px; background: var(--oa-surface,#ffffff); padding: 4px 10px; font-size: 12px; }
+.oa-text-btn { border: 0; background: transparent; color: var(--oa-text-muted,#5c5c5c); font-size: 12px; padding: 2px 4px; border-radius: 6px; }
+.oa-text-btn:hover { color: var(--oa-accent,#4f6f6a); background: var(--oa-accent-bg,#e7eded); }
+.oa-code-card { border: 1px solid var(--oa-border,#d9d9d9); border-radius: 12px; background: var(--oa-code-bg,#ececec); overflow: hidden; margin-top: 8px; }
+.oa-code-head { display: flex; align-items: center; justify-content: space-between; padding: 6px 12px; border-bottom: 1px solid var(--oa-border,#d9d9d9); }
+.oa-code-lang { color: var(--oa-text-muted,#5c5c5c); font-size: 11px; font-family: ui-monospace, monospace; }
+.oa-code-copy { border: 0; border-radius: 6px; background: transparent; color: var(--oa-accent,#4f6f6a); font-size: 11px; padding: 3px 8px; }
+.oa-code-copy:hover { background: var(--oa-accent-bg,#e7eded); }
+.oa-code-pre { margin: 0; padding: 12px 14px; overflow: auto; font: 13px/1.65 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--oa-code-text,#262626); tab-size: 4; white-space: pre; overflow-wrap: normal; }
 
-.wb-composer-dock {
+.oa-composer-dock {
   position: sticky; bottom: 0; z-index: 15;
   display: flex; flex-direction: column; align-items: center; gap: 8px;
   padding: 20px 16px 18px;
   background: linear-gradient(to bottom, transparent, var(--oa-surface,#ffffff) 24%);
 }
-.wb-composer-shell { position: relative; width: min(935px, calc(100% - 24px)); }
-.wb-composer-shell [data-testid="composer"] {
+.oa-composer-shell { position: relative; width: min(935px, calc(100% - 24px)); }
+.oa-composer-shell [data-testid="composer"] {
   border: 1px solid var(--oa-border,#d9d9d9) !important; border-radius: 24px !important;
   padding: 12px 16px 8px !important; background: var(--oa-surface,#ffffff) !important;
   box-shadow: 0 8px 28px rgba(0,0,0,.07); font-size: 15px !important;
 }
-.wb-composer-shell [data-testid="composer"] textarea {
+.oa-composer-shell [data-testid="composer"] textarea {
   border: 0 !important; border-radius: 0 !important; background: transparent !important;
   padding: 6px 2px !important; min-height: 72px; font-size: 15px !important;
 }
-.wb-composer-shell [data-testid="composer"] button {
+.oa-composer-shell [data-testid="composer"] button {
   border-radius: 999px !important; border: 1px solid var(--oa-border,#d9d9d9) !important;
   background: var(--oa-bg,#f4f4f4) !important; font-size: 13px !important; padding: 6px 14px !important;
 }
-.wb-composer-shell [data-testid="composer"] button:disabled { opacity: .45; cursor: not-allowed; }
-.wb-generation-actions { display: flex; align-items: center; gap: 8px; padding: 6px 4px 0; font-size: 12px; }
-.wb-generation-actions-status { flex: 1; min-width: 0; color: var(--oa-text-muted,#5c5c5c); overflow-wrap: anywhere; }
-.wb-generation-stop, .wb-generation-retry { flex: none; border-radius: 999px; padding: 5px 12px; font-size: 12px; }
-.wb-generation-stop { border: 1px solid var(--oa-warning-border,#c9bda0); background: var(--oa-warning-bg,#f1efe8); color: var(--oa-warning,#73613a); }
-.wb-generation-retry { border: 1px solid var(--oa-accent-border,#b5c1be); background: var(--oa-accent-bg,#e7eded); color: var(--oa-accent,#4f6f6a); }
-.wb-composer-tools { position: relative; display: flex; align-items: center; gap: 8px; padding: 6px 4px 2px; }
-.wb-round-tool { width: 32px; height: 32px; border-radius: 50%; border: 1px solid var(--oa-border,#d9d9d9); background: var(--oa-surface,#ffffff); font-size: 18px; line-height: 1; }
-.wb-composer-hint { flex: 1; color: var(--oa-text-muted,#5c5c5c); font-size: 12px; }
-.wb-model-btn { border: 1px solid var(--oa-border,#d9d9d9); border-radius: 999px; background: var(--oa-surface,#ffffff); padding: 4px 10px; font-size: 12px; color: var(--oa-text-secondary,#3d3d3d); }
-.wb-theme-toggle { flex: none; border: 1px solid var(--oa-border,#d9d9d9); border-radius: 999px; background: var(--oa-surface,#ffffff); color: var(--oa-text-secondary,#3d3d3d); font-size: 12px; padding: 4px 10px; white-space: nowrap; }
-.wb-plus-wrap, .wb-model-wrap { position: relative; }
-.wb-popover { position: absolute; bottom: calc(100% + 8px); z-index: 25; border: 1px solid var(--oa-border,#d9d9d9); border-radius: 12px; background: var(--oa-surface,#ffffff); box-shadow: 0 10px 30px rgba(0,0,0,.1); }
-.wb-plus-menu { left: 0; display: flex; flex-direction: column; min-width: 228px; padding: 6px; font-size: 13px; }
-.wb-plus-menu button { display: flex; flex-direction: column; gap: 2px; border: 0; border-radius: 8px; background: transparent; padding: 7px 8px; text-align: left; }
-.wb-plus-menu button:hover { background: var(--oa-surface-2,#ececec); }
-.wb-plus-menu small { color: var(--oa-text-muted,#5c5c5c); font-size: 11px; }
-.wb-model-menu { right: 0; display: flex; flex-direction: column; width: 220px; max-height: 260px; overflow: auto; padding: 6px; }
-.wb-model-menu button { display: flex; justify-content: space-between; gap: 8px; border: 0; border-radius: 8px; background: transparent; padding: 7px 8px; font-size: 13px; text-align: left; }
-.wb-model-menu button:hover { background: var(--oa-surface-2,#ececec); }
-.wb-model-menu button[data-active="true"] { color: var(--oa-accent,#4f6f6a); font-weight: 700; }
-.wb-model-meta { color: var(--oa-text-muted,#5c5c5c); font-size: 11px; }
+.oa-composer-shell [data-testid="composer"] button:disabled { opacity: .45; cursor: not-allowed; }
+.oa-generation-actions { display: flex; align-items: center; gap: 8px; padding: 6px 4px 0; font-size: 12px; }
+.oa-generation-actions-status { flex: 1; min-width: 0; color: var(--oa-text-muted,#5c5c5c); overflow-wrap: anywhere; }
+.oa-generation-stop, .oa-generation-retry { flex: none; border-radius: 999px; padding: 5px 12px; font-size: 12px; }
+.oa-generation-stop { border: 1px solid var(--oa-warning-border,#c9bda0); background: var(--oa-warning-bg,#f1efe8); color: var(--oa-warning,#73613a); }
+.oa-generation-retry { border: 1px solid var(--oa-accent-border,#b5c1be); background: var(--oa-accent-bg,#e7eded); color: var(--oa-accent,#4f6f6a); }
+.oa-composer-tools { position: relative; display: flex; align-items: center; gap: 8px; padding: 6px 4px 2px; }
+.oa-round-tool { width: 32px; height: 32px; border-radius: 50%; border: 1px solid var(--oa-border,#d9d9d9); background: var(--oa-surface,#ffffff); font-size: 18px; line-height: 1; }
+.oa-composer-hint { flex: 1; color: var(--oa-text-muted,#5c5c5c); font-size: 12px; }
+.oa-model-btn { border: 1px solid var(--oa-border,#d9d9d9); border-radius: 999px; background: var(--oa-surface,#ffffff); padding: 4px 10px; font-size: 12px; color: var(--oa-text-secondary,#3d3d3d); }
+.oa-theme-toggle { flex: none; border: 1px solid var(--oa-border,#d9d9d9); border-radius: 999px; background: var(--oa-surface,#ffffff); color: var(--oa-text-secondary,#3d3d3d); font-size: 12px; padding: 4px 10px; white-space: nowrap; }
+.oa-plus-wrap, .oa-model-wrap { position: relative; }
+.oa-popover { position: absolute; bottom: calc(100% + 8px); z-index: 25; border: 1px solid var(--oa-border,#d9d9d9); border-radius: 12px; background: var(--oa-surface,#ffffff); box-shadow: 0 10px 30px rgba(0,0,0,.1); }
+.oa-plus-menu { left: 0; display: flex; flex-direction: column; min-width: 228px; padding: 6px; font-size: 13px; }
+.oa-plus-menu button { display: flex; flex-direction: column; gap: 2px; border: 0; border-radius: 8px; background: transparent; padding: 7px 8px; text-align: left; }
+.oa-plus-menu button:hover { background: var(--oa-surface-2,#ececec); }
+.oa-plus-menu small { color: var(--oa-text-muted,#5c5c5c); font-size: 11px; }
+.oa-model-menu { right: 0; display: flex; flex-direction: column; width: 220px; max-height: 260px; overflow: auto; padding: 6px; }
+.oa-model-menu button { display: flex; justify-content: space-between; gap: 8px; border: 0; border-radius: 8px; background: transparent; padding: 7px 8px; font-size: 13px; text-align: left; }
+.oa-model-menu button:hover { background: var(--oa-surface-2,#ececec); }
+.oa-model-menu button[data-active="true"] { color: var(--oa-accent,#4f6f6a); font-weight: 700; }
+.oa-model-meta { color: var(--oa-text-muted,#5c5c5c); font-size: 11px; }
 
-.wb-right {
+.oa-right {
   position: relative; z-index: 30; display: flex; flex-direction: column;
   flex: 0 0 auto; width: clamp(320px, 30vw, 380px); max-width: 380px;
   min-height: 100vh; min-height: 100dvh;
   background: var(--oa-surface,#ffffff); border-left: 1px solid var(--oa-border,#d9d9d9);
   box-shadow: -8px 0 28px rgba(0,0,0,.04);
 }
-.wb-app[data-right-open="false"] .wb-right { display: none; }
-.wb-app[data-right-full="true"] .wb-right { width: min(900px, 86vw); max-width: 900px; }
-.wb-right-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 18px; border-bottom: 1px solid var(--oa-border,#d9d9d9); font-size: 15px; }
-.wb-right-actions { display: flex; gap: 8px; }
-.wb-right-scroll { display: flex; flex-direction: column; gap: 12px; padding: 14px 16px 36px; overflow: auto; }
-.wb-panel-section { padding: 12px; border: 1px solid var(--oa-border,#d9d9d9); border-radius: 14px; background: var(--oa-surface,#ffffff); }
-.wb-panel-note { display: block; margin-top: 4px; color: var(--oa-text-muted,#5c5c5c); font-size: 11px; font-weight: 400; line-height: 1.5; }
-.wb-panel-section section { border: 0 !important; box-shadow: none !important; padding: 0 !important; }
-.wb-toolbar { display: flex; gap: 8px; margin-bottom: 10px; }
-.wb-small-btn { border: 1px solid var(--oa-border,#d9d9d9); border-radius: 999px; background: var(--oa-accent-bg,#e7eded); color: var(--oa-accent,#4f6f6a); padding: 5px 12px; font-size: 12px; }
+.oa-app[data-right-open="false"] .oa-right { display: none; }
+.oa-app[data-right-full="true"] .oa-right { width: min(900px, 86vw); max-width: 900px; }
+.oa-right-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 18px; border-bottom: 1px solid var(--oa-border,#d9d9d9); font-size: 15px; }
+.oa-right-actions { display: flex; gap: 8px; }
+.oa-right-scroll { display: flex; flex-direction: column; gap: 12px; padding: 14px 16px 36px; overflow: auto; }
+.oa-panel-section { padding: 12px; border: 1px solid var(--oa-border,#d9d9d9); border-radius: 14px; background: var(--oa-surface,#ffffff); }
+.oa-panel-note { display: block; margin-top: 4px; color: var(--oa-text-muted,#5c5c5c); font-size: 11px; font-weight: 400; line-height: 1.5; }
+.oa-panel-section section { border: 0 !important; box-shadow: none !important; padding: 0 !important; }
+.oa-toolbar { display: flex; gap: 8px; margin-bottom: 10px; }
+.oa-small-btn { border: 1px solid var(--oa-border,#d9d9d9); border-radius: 999px; background: var(--oa-accent-bg,#e7eded); color: var(--oa-accent,#4f6f6a); padding: 5px 12px; font-size: 12px; }
 
-.wb-backdrop { display: none; }
+.oa-backdrop { display: none; }
 
 @media (min-width: 1280px) {
-  .wb-sidebar { padding-left: 18px; padding-right: 18px; }
-  .wb-center { padding-left: 36px; padding-right: 36px; }
-  .wb-right { width: 380px; }
+  .oa-sidebar { padding-left: 18px; padding-right: 18px; }
+  .oa-center { padding-left: 36px; padding-right: 36px; }
+  .oa-right { width: 380px; }
 }
 @media (max-width: 767px) {
-  .wb-sidebar {
+  .oa-sidebar {
     position: fixed; top: 0; bottom: 0; left: 0; z-index: 60;
     width: min(84vw, 320px); max-width: 320px; flex-basis: auto;
     transform: translateX(-100%); box-shadow: 12px 0 32px rgba(0,0,0,.14);
   }
-  .wb-app[data-drawer-open="true"] .wb-sidebar { transform: translateX(0); }
-  .wb-app[data-sidebar-collapsed="true"] .wb-sidebar { width: min(84vw, 320px); padding-left: 14px; padding-right: 14px; }
-  .wb-app[data-sidebar-collapsed="true"] .wb-sidebar .wb-brand-name,
-  .wb-app[data-sidebar-collapsed="true"] .wb-sidebar .wb-tab,
-  .wb-app[data-sidebar-collapsed="true"] .wb-sidebar .wb-tab-panel,
-  .wb-app[data-sidebar-collapsed="true"] .wb-sidebar .wb-sidebar-bottom { display: revert; }
-  .wb-hamburger, .wb-mobile-menu { display: inline-flex; }
-  .wb-collapse-btn { display: none; }
-  .wb-chat-header { min-height: 44px; align-items: center; }
-  .wb-app[data-drawer-open="true"] .wb-backdrop { display: block; position: fixed; inset: 0; z-index: 55; border: 0; background: var(--oa-scrim,rgba(0,0,0,.38)); }
-  .wb-main { width: 100%; }
-  .wb-center { padding: 18px 16px 224px; }
-  .wb-chat-title { font-size: 18px; }
-  .wb-chat-header { margin-bottom: 20px; }
-  .wb-composer-dock { padding: 10px 12px 14px; }
-  .wb-composer-shell { width: 100%; }
+  .oa-app[data-drawer-open="true"] .oa-sidebar { transform: translateX(0); }
+  .oa-app[data-sidebar-collapsed="true"] .oa-sidebar { width: min(84vw, 320px); padding-left: 14px; padding-right: 14px; }
+  .oa-app[data-sidebar-collapsed="true"] .oa-sidebar .oa-brand-name,
+  .oa-app[data-sidebar-collapsed="true"] .oa-sidebar .oa-tab,
+  .oa-app[data-sidebar-collapsed="true"] .oa-sidebar .oa-tab-panel,
+  .oa-app[data-sidebar-collapsed="true"] .oa-sidebar .oa-sidebar-bottom { display: revert; }
+  .oa-hamburger, .oa-mobile-menu { display: inline-flex; }
+  .oa-collapse-btn { display: none; }
+  .oa-chat-header { min-height: 44px; align-items: center; }
+  .oa-app[data-drawer-open="true"] .oa-backdrop { display: block; position: fixed; inset: 0; z-index: 55; border: 0; background: var(--oa-scrim,rgba(0,0,0,.38)); }
+  .oa-main { width: 100%; }
+  .oa-center { padding: 18px 16px 224px; }
+  .oa-chat-title { font-size: 18px; }
+  .oa-chat-header { margin-bottom: 20px; }
+  .oa-composer-dock { padding: 10px 12px 14px; }
+  .oa-composer-shell { width: 100%; }
   /* Narrow screens: a bottom sheet, never a full-height page takeover. */
-  .wb-right {
+  .oa-right {
     position: fixed; top: auto; right: 0; bottom: 0; left: 0; z-index: 70;
     width: 100%; max-width: 100%; height: 62vh; height: 62dvh;
     min-height: 0; max-height: 62dvh; border-left: 0; border-top: 1px solid var(--oa-border,#d9d9d9);
     border-radius: 18px 18px 0 0; box-shadow: 0 -12px 32px rgba(0,0,0,.16);
   }
-  .wb-app[data-right-full="true"] .wb-right { width: 100%; max-width: 100%; height: 62dvh; }
-  .wb-right-header { position: relative; padding-top: 20px; }
-  .wb-right-header::before {
+  .oa-app[data-right-full="true"] .oa-right { width: 100%; max-width: 100%; height: 62dvh; }
+  .oa-right-header { position: relative; padding-top: 20px; }
+  .oa-right-header::before {
     content: ""; position: absolute; top: 8px; left: 50%; transform: translateX(-50%);
     width: 36px; height: 4px; border-radius: 2px; background: var(--oa-border-strong,#b8b8b8);
   }
-  .wb-right-actions [data-testid="right-fullscreen"] { display: none; }
-  .wb-right-scroll { padding-bottom: calc(24px + env(safe-area-inset-bottom)); }
+  .oa-right-actions [data-testid="right-fullscreen"] { display: none; }
+  .oa-right-scroll { padding-bottom: calc(24px + env(safe-area-inset-bottom)); }
 }
 
 /* ---- global search (real local retrieval) ---- */
-.wb-gsearch-layer {
+.oa-gsearch-layer {
   position: fixed; inset: 0; z-index: 100;
   display: flex; align-items: flex-start; justify-content: center;
   padding: 12vh 16px 16px;
 }
-.wb-gsearch-scrim {
+.oa-gsearch-scrim {
   position: absolute; inset: 0; border: 0;
   background: var(--oa-scrim,rgba(0,0,0,.38));
 }
-.wb-gsearch-panel {
+.oa-gsearch-panel {
   position: relative; z-index: 1; width: 100%; max-width: 620px;
   display: flex; flex-direction: column; gap: 8px;
   padding: 12px; border-radius: 14px; background: var(--oa-surface,#ffffff);
   border: 1px solid var(--oa-border,#d9d9d9); box-shadow: 0 18px 48px rgba(0,0,0, .22);
 }
-.wb-gsearch-input {
+.oa-gsearch-input {
   width: 100%; font: inherit; padding: 10px 12px;
   border: 1px solid var(--oa-border-strong,#b8b8b8); border-radius: 10px; outline: none; color: inherit;
 }
-.wb-gsearch-input:focus { border-color: var(--oa-text-muted,#5c5c5c); box-shadow: 0 0 0 3px var(--oa-accent-border,#b5c1be); }
-.wb-gsearch-hint { margin: 2px 4px; font-size: 13px; color: var(--oa-text-muted,#5c5c5c); }
-.wb-gsearch-results { list-style: none; margin: 0; padding: 0; max-height: 46vh; overflow-y: auto; }
-.wb-gsearch-item {
+.oa-gsearch-input:focus { border-color: var(--oa-text-muted,#5c5c5c); box-shadow: 0 0 0 3px var(--oa-accent-border,#b5c1be); }
+.oa-gsearch-hint { margin: 2px 4px; font-size: 13px; color: var(--oa-text-muted,#5c5c5c); }
+.oa-gsearch-results { list-style: none; margin: 0; padding: 0; max-height: 46vh; overflow-y: auto; }
+.oa-gsearch-item {
   display: flex; flex-direction: column; gap: 2px; width: 100%; text-align: left;
   padding: 8px 10px; border: 0; border-radius: 9px; background: transparent;
 }
-.wb-gsearch-item[data-active="true"] { background: var(--oa-surface-2,#ececec); }
-.wb-gsearch-title { font-weight: 600; font-size: 14px; }
-.wb-gsearch-snippet { font-size: 12.5px; color: var(--oa-text-secondary,#3d3d3d); overflow-wrap: anywhere; }
-.wb-gsearch-snippet mark { background: var(--oa-highlight,#dedac9); color: inherit; border-radius: 3px; padding: 0 1px; }
-.wb-gsearch-foot {
+.oa-gsearch-item[data-active="true"] { background: var(--oa-surface-2,#ececec); }
+.oa-gsearch-title { font-weight: 600; font-size: 14px; }
+.oa-gsearch-snippet { font-size: 12.5px; color: var(--oa-text-secondary,#3d3d3d); overflow-wrap: anywhere; }
+.oa-gsearch-snippet mark { background: var(--oa-highlight,#dedac9); color: inherit; border-radius: 3px; padding: 0 1px; }
+.oa-gsearch-foot {
   display: flex; justify-content: space-between; gap: 8px;
   font-size: 11.5px; color: var(--oa-text-muted,#5c5c5c); border-top: 1px solid var(--oa-border,#d9d9d9); padding-top: 6px;
 }
-.wb-gsearch-foot kbd {
+.oa-gsearch-foot kbd {
   font: inherit; font-size: 11px; padding: 0 4px; margin-right: 2px;
   border: 1px solid var(--oa-border,#d9d9d9); border-bottom-width: 2px; border-radius: 4px; background: var(--oa-surface-2,#ececec);
 }
 @media (max-width: 640px) {
-  .wb-gsearch-layer { padding: 8vh 10px 10px; }
-  .wb-gsearch-results { max-height: 56vh; }
+  .oa-gsearch-layer { padding: 8vh 10px 10px; }
+  .oa-gsearch-results { max-height: 56vh; }
 }
+/* ---- one-agent v2: compact, tokenised shell -------------------------------- */
+.oa-app { font-size: 14px; line-height: 1.55; }
+.oa-app button, .oa-app input, .oa-app select, .oa-app textarea {
+  border-radius: var(--oa-radius-sm, 8px);
+  min-height: 32px;
+  font-size: 13px;
+  transition: background-color .14s ease, border-color .14s ease, transform .14s ease, opacity .14s ease;
+}
+.oa-app button:active { transform: translateY(1px); }
+.oa-app svg.oa-icon { flex: none; vertical-align: middle; }
+.oa-chat-title { font-size: 18px !important; font-weight: 700; white-space: nowrap; overflow-wrap: normal; }
+.oa-chat-subtitle { white-space: nowrap; }
+.oa-chat-actions [data-testid="theme-toggle"] {
+  padding: 5px 10px !important; font-size: 12px !important; white-space: nowrap !important;
+  line-height: 1.4 !important; display: inline-flex; align-items: center;
+}
+.oa-readonly-banner { white-space: nowrap; overflow-wrap: normal; font-size: 12px; padding: 5px 12px; }
+.oa-inline-error { margin: 6px 0 0; font-size: 12px; color: var(--oa-error, #7c4a4a); }
+.oa-drawer-close { display: none; }
+.oa-user-name { flex: 0 0 auto; min-width: 0; white-space: nowrap; overflow-wrap: normal; font-size: 12px; }
+.oa-user-local { margin-left: auto; }
+.oa-empty-state {
+  margin: 24px auto; max-width: 520px; padding: 18px 20px;
+  border: 1px solid var(--oa-border, #d9d9d9); border-radius: var(--oa-radius-lg, 14px);
+  background: var(--oa-surface-2, #ececec);
+}
+.oa-empty-state h2 { font-size: 17px; margin: 0 0 10px; }
+.oa-onboarding { display: flex; flex-wrap: wrap; gap: 8px; }
+.oa-onboarding button {
+  border: 1px solid var(--oa-accent-border, #b5c1be); background: var(--oa-surface, #fff);
+  color: var(--oa-accent, #4f6f6a); border-radius: 999px; padding: 5px 12px; font-size: 12px;
+}
+.oa-send-reason { margin: 0 4px 2px; font-size: 12px; color: var(--oa-text-muted, #5c5c5c); }
+.oa-skeleton { display: flex; flex: 1; flex-direction: column; gap: 5px; max-width: 240px; }
+.oa-skeleton i { display: block; height: 8px; border-radius: 4px; background: var(--oa-surface-3, #dedede); animation: oa-pulse 1.1s ease-in-out infinite; }
+.oa-skeleton i:nth-child(2) { width: 76%; }
+.oa-skeleton i:nth-child(3) { width: 48%; }
+@keyframes oa-pulse { 50% { opacity: .38; } }
+.oa-composer-tools { flex-wrap: nowrap; }
+.oa-plus-menu { bottom: auto; top: calc(100% + 8px); left: 0; min-width: 180px; }
+.oa-app[data-plus-open="true"] .oa-composer-dock { padding-bottom: 112px; }
+.oa-plus-menu button small { display: none; }
+.oa-model-btn { display: inline-flex; align-items: center; gap: 6px; max-width: 190px; overflow: hidden; white-space: nowrap; }
+.oa-model-menu { width: min(320px, 88vw); max-height: min(420px, 60dvh); padding: 0; overflow: hidden; }
+.oa-model-search { position: sticky; top: 0; display: flex; align-items: center; gap: 6px; padding: 8px; border-bottom: 1px solid var(--oa-border, #d9d9d9); background: var(--oa-surface, #fff); }
+.oa-model-search input { width: 100%; border: 1px solid var(--oa-border, #d9d9d9); padding: 5px 8px; }
+.oa-model-list { overflow-y: auto; max-height: min(360px, 52dvh); padding: 4px; }
+.oa-model-group-title { padding: 6px 8px 2px; font-size: 11px; color: var(--oa-text-muted, #5c5c5c); text-transform: uppercase; letter-spacing: .4px; }
+.oa-model-menu button { gap: 10px; }
+.oa-model-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.oa-model-meta { flex: none; font-size: 10px; color: var(--oa-text-muted, #5c5c5c); }
+.oa-model-empty { margin: 8px; font-size: 12px; color: var(--oa-text-muted, #5c5c5c); }
+.oa-right-scrim { display: none; }
+.oa-panel-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
+.oa-panel-section { border-radius: var(--oa-radius-lg, 14px); box-shadow: var(--oa-shadow-sm, 0 1px 3px rgba(0,0,0,.06)); }
+.oa-panel-note { margin: 2px 0 8px; font-size: 11px; line-height: 1.45; }
+.oa-field { display: flex; flex-direction: column; gap: 3px; margin: 7px 0; font-size: 12px; color: var(--oa-text-secondary, #3d3d3d); }
+.oa-field input { width: 100%; padding: 6px 9px; border: 1px solid var(--oa-border, #d9d9d9); }
+.oa-config-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; font-size: 12px; }
+.oa-config-row select { padding: 4px 8px; border: 1px solid var(--oa-border, #d9d9d9); }
+.oa-detail-line { margin-top: 4px; font-size: 11px; color: var(--oa-text-muted, #5c5c5c); overflow-wrap: anywhere; }
+.oa-saved { font-size: 11px; color: var(--oa-success, #476b4f); animation: oa-fade 1.4s ease forwards; }
+@keyframes oa-fade { 70% { opacity: 1; } 100% { opacity: 0; } }
+.oa-advanced-inline { margin-top: 8px; border-top: 1px solid var(--oa-border, #d9d9d9); padding-top: 6px; }
+.oa-advanced-inline > summary, .oa-debug-details > summary {
+  cursor: pointer; font-size: 12px; color: var(--oa-text-muted, #5c5c5c); padding: 4px 2px;
+  list-style: none; user-select: none;
+}
+.oa-advanced-inline > summary::before, .oa-debug-details > summary::before { content: "▸ "; }
+.oa-advanced-inline[open] > summary::before, .oa-debug-details[open] > summary::before { content: "▾ "; }
+.oa-debug-details { display: flex; flex-direction: column; gap: 12px; }
+.oa-tree-section { max-height: 30vh; }
+.oa-toast {
+  position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); z-index: 120;
+  padding: 8px 16px; border-radius: 999px; background: var(--oa-text, #1a1a1a); color: var(--oa-surface, #fff);
+  font-size: 12px; box-shadow: var(--oa-shadow-md, 0 8px 24px rgba(0,0,0,.18)); animation: oa-toast-in .18s ease;
+}
+@keyframes oa-toast-in { from { opacity: 0; transform: translate(-50%, 8px); } }
+@media (max-width: 767px) {
+  .oa-app[data-drawer-open="true"] .oa-drawer-close { display: inline-flex; }
+  .oa-app[data-drawer-open="true"] .oa-collapse-btn { display: none; }
+  .oa-backdrop { z-index: 65; }
+  .oa-sidebar { z-index: 70; }
+  .oa-right-scrim { display: block; position: fixed; inset: 0; z-index: 69; border: 0; background: var(--oa-scrim, rgba(0,0,0,.38)); }
+  .oa-right { z-index: 72; height: 54dvh; max-height: 54dvh; }
+  .oa-app[data-right-full="true"] .oa-right { height: 72dvh; max-height: 72dvh; }
+  .oa-chat-title { font-size: 17px !important; }
+  .oa-center { padding-bottom: 168px; }
+  .oa-composer-hint { display: none; }
+  .oa-model-btn { max-width: 150px; }
+  .oa-onboarding { gap: 6px; }
+  .oa-onboarding button { padding: 5px 9px; font-size: 11px; }
+  .oa-panel-section form { grid-template-columns: minmax(0, 1fr) !important; }
+  .oa-panel-section form input, .oa-panel-section form button { min-width: 0; width: 100%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .oa-app *, .oa-app *::before, .oa-app *::after { animation: none !important; transition: none !important; }
+}
+
+.oa-gsearch-panel { position: relative; }
+.oa-gsearch-close {
+  position: absolute; top: 8px; right: 8px; width: 28px; height: 28px;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 1px solid var(--oa-border, #d9d9d9); border-radius: 8px;
+  background: var(--oa-surface-2, #ececec); color: var(--oa-text-muted, #5c5c5c);
+}
+.oa-gsearch-input { padding-right: 40px !important; }
+
 `;
 
 export default Wave3App;
