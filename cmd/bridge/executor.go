@@ -74,6 +74,7 @@ func cmdExecutor(args []string) {
 	obRegion := fs.String("region", "", "onboard: 区域（状态 schema region）")
 	obSize := fs.String("size", "", "onboard: 规格（状态 schema size）")
 	obTimeout := fs.Duration("timeout", 5*time.Minute, "offboard: 排空等待上限（超时强制摘除）")
+	tunnelFlags := addTunnelTuningFlags(fs)
 	fs.Parse(args[1:])
 
 	polDir := *dir
@@ -209,6 +210,7 @@ func cmdExecutor(args []string) {
 			PolicyRefresh: *policyRefresh,
 			EventsPath:    *eventsPath,
 			DeadPath:      *deadPath,
+			Tunnel:        tunnelFlags.options(),
 		})
 	default:
 		fmt.Fprintln(os.Stderr, usage)

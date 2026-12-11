@@ -33,7 +33,7 @@ func TestLifecycleRegisterAndDisconnectLines(t *testing.T) {
 	t.Cleanup(reg.Close)
 	t.Cleanup(rs.Close)
 	url := "ws" + strings.TrimPrefix(reg.URL, "http") + "/v1/tunnel/register-prized"
-	m, err := Dial(context.Background(), url, "prized", testToken, tunnel.Options{PingInterval: 50 * time.Millisecond})
+	m, err := Dial(context.Background(), url, "prized", testToken, fastPingOptions())
 	if err != nil {
 		t.Fatalf("执行端注册失败：%v", err)
 	}

@@ -319,7 +319,8 @@ func TestReadDeadlineWakesBlockedRead(t *testing.T) {
 func TestIdleTunnelHasNoPingStorm(t *testing.T) {
 	for _, v2 := range []bool{false, true} {
 		t.Run(fmt.Sprintf("v2=%v", v2), func(t *testing.T) {
-			opener, acceptor := muxPair(t, Options{V2: v2, PingInterval: 20 * time.Millisecond})
+			// 心跳缩短后 pong 超时放宽：本测试只数心跳帧，不让调度抖动误杀隧道。
+			opener, acceptor := muxPair(t, Options{V2: v2, PingInterval: 20 * time.Millisecond, PongTimeout: 500 * time.Millisecond})
 			time.Sleep(400 * time.Millisecond) // ≈20 个心跳周期
 			for name, m := range map[string]*Mux{"opener": opener, "acceptor": acceptor} {
 				st := m.Stats()
@@ -351,7 +352,8 @@ func TestDeadPeerDetected(t *testing.T) {
 			}
 		}
 	}()
-	m := NewWithOptions(a, false, Options{V2: true, PingInterval: 20 * time.Millisecond, ReadTimeout: 150 * time.Millisecond})
+	// 本测试盯的是读超时，pong 超时放宽，确保关闭由 ReadTimeout 触发。
+	m := NewWithOptions(a, false, Options{V2: true, PingInterval: 20 * time.Millisecond, PongTimeout: time.Second, ReadTimeout: 150 * time.Millisecond})
 	defer m.Close()
 	s, err := m.Open()
 	if err != nil {

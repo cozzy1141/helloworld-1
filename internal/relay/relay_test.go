@@ -78,6 +78,12 @@ func (l *logBuf) dump() string {
 	return strings.Join(l.b, "\n")
 }
 
+// fastPingOptions 缩短心跳让测试跑得快；pong 超时放宽到 2s，
+// 避免 CI 调度抖动把健康测试隧道判死。
+func fastPingOptions() tunnel.Options {
+	return tunnel.Options{PingInterval: 50 * time.Millisecond, PongTimeout: 2 * time.Second}
+}
+
 func newFixture(t *testing.T, cfg Config) *fixture {
 	t.Helper()
 	lb := &logBuf{}
@@ -88,6 +94,9 @@ func newFixture(t *testing.T, cfg Config) *fixture {
 	cfg.Logf = lb.logf
 	if cfg.Tunnel.PingInterval == 0 {
 		cfg.Tunnel.PingInterval = 50 * time.Millisecond
+	}
+	if cfg.Tunnel.PongTimeout == 0 {
+		cfg.Tunnel.PongTimeout = 2 * time.Second
 	}
 	rs := New(cfg)
 	reg := httptest.NewServer(rs.Handler())
@@ -108,7 +117,7 @@ func newFixture(t *testing.T, cfg Config) *fixture {
 // executor 模拟一个新版执行端：注册后在隧道上跑 handler。
 func (f *fixture) executor(h http.Handler) *tunnel.Mux {
 	f.t.Helper()
-	m, err := Dial(context.Background(), f.regURL, "agent", testToken, tunnel.Options{PingInterval: 50 * time.Millisecond})
+	m, err := Dial(context.Background(), f.regURL, "agent", testToken, fastPingOptions())
 	if err != nil {
 		f.t.Fatalf("执行端注册失败：%v", err)
 	}
@@ -809,7 +818,7 @@ func TestDisableRejectsRegistrationsAndClosesAgents(t *testing.T) {
 		t.Fatalf("停用后后端应为空载 503，得到 %d", code)
 	}
 	if _, err := Dial(context.Background(), f.regURL, "agent", testToken,
-		tunnel.Options{PingInterval: 50 * time.Millisecond}); err == nil {
+		fastPingOptions()); err == nil {
 		t.Fatal("停用后新注册应被拒绝")
 	}
 
@@ -828,7 +837,7 @@ func TestDisableRejectsRegistrationsAndClosesAgents(t *testing.T) {
 
 	f.rs.SetEnabled(true)
 	m, err := Dial(context.Background(), f.regURL, "agent", testToken,
-		tunnel.Options{PingInterval: 50 * time.Millisecond})
+		fastPingOptions())
 	if err != nil {
 		t.Fatalf("重新启用后注册应成功：%v", err)
 	}
