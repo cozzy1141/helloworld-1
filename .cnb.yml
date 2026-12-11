@@ -21,6 +21,19 @@ main:
     - name: docker-images-main-push
       imports:
         - https://cnb.cool/stickland.top/cnb-keys/-/blob/main/envs.yaml
+      # CNB 官方：runner.cpus 是 Pipeline 级字段；未配置时由节点默认分配（实测 8 核）。
+      # 先设 2 核跑一轮量耗时（内存 = CPU x 2 GiB），慢了再提到 4 核。
+      runner:
+        cpus: 2
+      # CNB 官方：非新建分支的 push 支持 ifModify（对比 before/after）。
+      # 只列影响镜像的路径；.cnb.yml 自身变更需触发以验证流水线改动。
+      ifModify:
+        - "deploy/docker/**"
+        - "cmd/**"
+        - "internal/**"
+        - "go.mod"
+        - "go.sum"
+        - ".cnb.yml"
       services:
         - docker
       docker:
@@ -45,6 +58,12 @@ main:
             for target in relay executor control; do
               IMAGE="ghcr.io/stickland1101/bridge-${target}"
               EXTRA_TAG=""
+              # 三目标共享 Go 构建缓存：前两个目标只读缓存，最后一个目标写缓存，
+              # 避免按镜像分家导致 Go 编译重复跑三次；GHCR_PAT 已授权该仓库。
+              CACHE_TO=""
+              case "$target" in
+                control) CACHE_TO="--cache-to type=registry,ref=ghcr.io/stickland1101/bridge:buildcache,mode=max" ;;
+              esac
               if [ "${CNB_IS_TAG:-}" = "true" ]; then
                 VERSION=$(printf '%s' "$CNB_BRANCH" | sed 's/^v//')
                 EXTRA_TAG="--tag ${IMAGE}:${VERSION}"
@@ -57,8 +76,8 @@ main:
                 --tag "${IMAGE}:latest" \
                 --tag "${IMAGE}:sha-${SHORT7}" \
                 ${EXTRA_TAG} \
-                --cache-from "type=registry,ref=${IMAGE}:buildcache" \
-                --cache-to "type=registry,ref=${IMAGE}:buildcache,mode=max" \
+                --cache-from "type=registry,ref=ghcr.io/stickland1101/bridge:buildcache" \
+                ${CACHE_TO} \
                 --push \
                 . ; then
                 echo "docker build ${target}: OK"
@@ -118,7 +137,7 @@ main:
                 --tag "${IMAGE}:latest" \
                 --tag "${IMAGE}:sha-${SHORT7}" \
                 ${EXTRA_TAG} \
-                --cache-from "type=registry,ref=${IMAGE}:buildcache" \
+                --cache-from "type=registry,ref=ghcr.io/stickland1101/bridge:buildcache" \
                 . ; then
                 echo "docker build ${target}: OK"
               else
@@ -181,6 +200,11 @@ main:
             FAILED_TARGETS=""
             for target in relay executor control; do
               IMAGE="ghcr.io/stickland1101/bridge-${target}"
+              # 三目标共享 Go 构建缓存：前两个目标只读缓存，最后一个目标写缓存。
+              CACHE_TO=""
+              case "$target" in
+                control) CACHE_TO="--cache-to type=registry,ref=ghcr.io/stickland1101/bridge:buildcache,mode=max" ;;
+              esac
               # `if` 条件里的命令不受 set -e 影响：单个 target 失败也继续构建其余两个。
               if docker buildx build \
                 --file deploy/docker/Dockerfile \
@@ -189,8 +213,8 @@ main:
                 --tag "${IMAGE}:latest" \
                 --tag "${IMAGE}:sha-${SHORT7}" \
                 --tag "${IMAGE}:${VERSION}" \
-                --cache-from "type=registry,ref=${IMAGE}:buildcache" \
-                --cache-to "type=registry,ref=${IMAGE}:buildcache,mode=max" \
+                --cache-from "type=registry,ref=ghcr.io/stickland1101/bridge:buildcache" \
+                ${CACHE_TO} \
                 --push \
                 . ; then
                 echo "docker build ${target}: OK"
