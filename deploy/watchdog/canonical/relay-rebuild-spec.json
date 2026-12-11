@@ -1,0 +1,65 @@
+{
+  "schema": "bridge-relay-rebuild-spec/v1",
+  "container": "bridge-relay",
+  "image": {
+    "source": "ghcr",
+    "reference": "ghcr.io/stickland1101/bridge-relay:latest",
+    "env_override": "BRIDGE_RELAY_IMAGE",
+    "required_prefix": "ghcr.io/stickland1101/",
+    "forbidden_substrings": ["bridge-relay:local", "bridge-control:local"],
+    "forbid_local_build": true
+  },
+  "runtime": {
+    "network": "host",
+    "user": "1000:1000",
+    "home": "/home/bridge",
+    "restart": "unless-stopped",
+    "init": true,
+    "read_only": true,
+    "tmpfs": ["/tmp"],
+    "cap_drop": ["ALL"],
+    "security_opt": ["no-new-privileges:true"],
+    "pids_limit": 256,
+    "stop_timeout": 15,
+    "healthcheck": {
+      "cmd": "/usr/local/bin/healthcheck",
+      "interval": "15s",
+      "timeout": "3s",
+      "retries": 3,
+      "start_period": "5s"
+    }
+  },
+  "env": {
+    "HOME": "/home/bridge",
+    "RELAY_HEALTH_PORTS": "18880,18881"
+  },
+  "entrypoint": "/usr/local/bin/entrypoint",
+  "cmd": ["relay"],
+  "mounts": [
+    {
+      "source": "/home/collin/.config/bridge",
+      "target": "/home/bridge/.config/bridge",
+      "mode": "ro"
+    },
+    {
+      "source": "/home/collin/.local/state/bridge",
+      "target": "/home/bridge/.local/state/bridge",
+      "mode": "rw"
+    }
+  ],
+  "probes": {
+    "uid": "1000",
+    "home": "/home/bridge",
+    "token_glob": "$HOME/.config/bridge/*.token",
+    "health_urls": [
+      "http://127.0.0.1:18880/v1/health",
+      "http://127.0.0.1:18881/v1/health"
+    ],
+    "expected_http": 200
+  },
+  "forbidden_rebuild_paths": [
+    "compose.relay.yml",
+    "local-docker-build",
+    "docker-compose"
+  ]
+}
