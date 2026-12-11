@@ -343,25 +343,36 @@ def backend_name(slug: str, slot: int = 0) -> str:
 
 
 _KERNEL_SLUG_RE = re.compile(r"^bridge-kaggle-([a-z0-9][a-z0-9_-]*)-(\d+)-(\d{8}T\d{6})$")
+#: 一等池新 kernel 必须注册为裸 kaggle（执行端 19020 只认此名）；
+#: 探针租约（slug/id 含独立 probe 段，或已是 kaggle-<name> 裸名）保留原名。
+_FIRST_CLASS_REGISTER_NAME = "kaggle"
+_PROBE_TOKEN_RE = re.compile(r"(?:^|[-_/])probe(?:[-_/]|$)", re.I)
 
 
 def register_name_from_lease_id(lease_id: str) -> str:
-    """由 claim lease_id 确定性派生每租约唯一注册名（无随机、重启同名）。
+    """由 claim lease_id 确定性派生 serve 注册名（无随机、重启同名）。
 
-    生产形态 <owner>/bridge-kaggle-<slug>-<slot+1>-<stamp> 还原为
-    backend_name(slug, slot)。与 kaggle/bootstrap.py 同名函数逐字镜像
-    （bootstrap 单文件独立运行）：lease 文件 Backend 字段取本函数值，
-    bootstrap serve 注册名取镜像函数值，两侧恒等由测试锁住。无法按
-    生产形态解析的 lease_id 走全串净化兜底，仍是 lease_id 的纯函数。
+    一等池生产形态 <owner>/bridge-kaggle-<slug>-<slot+1>-<stamp> 统一返回
+    裸 kaggle，供执行端 19020 接收；探针形态（slug 或 id 含独立 ``probe``
+    段）仍还原为 backend_name(slug, slot)，已是 ``kaggle-<name>`` 的裸名
+    原样透传。其余非生产 id 走净化兜底。与 kaggle/bootstrap.py 同名函数
+    逐字镜像：lease 文件 Backend 字段取本函数值，bootstrap serve 注册名取
+    镜像函数值，两侧恒等由测试锁住。
     """
     raw = str(lease_id or "").strip()
     slug_part = raw.rsplit("/", 1)[-1]
     m = _KERNEL_SLUG_RE.match(slug_part)
     if m:
         slug, slot_no = m.group(1), int(m.group(2))
-        return backend_name(slug, slot_no - 1)
+        if _PROBE_TOKEN_RE.search(slug) or _PROBE_TOKEN_RE.search(raw):
+            return backend_name(slug, slot_no - 1)
+        return _FIRST_CLASS_REGISTER_NAME
     cleaned = re.sub(r"[^a-z0-9]+", "-", raw.lower()).strip("-")
-    return f"kaggle-{cleaned}" if cleaned else ""
+    if not cleaned:
+        return ""
+    if cleaned == "kaggle" or cleaned.startswith("kaggle-"):
+        return cleaned
+    return f"kaggle-{cleaned}"
 
 
 def kernel_slug(slug: str, slot: int, now: float) -> str:

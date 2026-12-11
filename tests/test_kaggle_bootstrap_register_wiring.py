@@ -21,10 +21,10 @@ ROOT = Path(__file__).resolve().parents[1]
 
 # 控制面 executor_claim_payload 对 nonce backend=kaggle 的原样回显（已核实）。
 CLAIM_BACKEND_VALUE = "kaggle"
-# 注册名由 claim lease_id 确定性派生（每租约唯一、无随机、重启同名）：
-# 通用 lease_id K-LEASE-1 净化兜底为 kaggle-k-lease-1；生产形态
-# <owner>/bridge-kaggle-<slug>-<slot+1>-<stamp> 还原为 kaggle-<slug>[-<slot+1>]，
-# 与 kaggle_lease backend_name / lease 文件 Backend 恒等（见下方派生测试）。
+# 注册名由 claim lease_id 确定性派生（无随机、重启同名）：
+# 通用 lease_id K-LEASE-1 净化兜底为 kaggle-k-lease-1；一等池生产形态
+# <owner>/bridge-kaggle-<slug>-<slot+1>-<stamp> 统一派生裸 kaggle
+# （19020 执行端只认此名）；探针形态保留原名（见下方派生测试）。
 EXPECTED_REGISTER_NAME = "kaggle-k-lease-1"
 LEASE_ID = "K-LEASE-1"
 TOKEN = "tok-KAGGLE-REGISTER-WIRING-sentinel"
@@ -223,32 +223,39 @@ def test_token_only_in_serve_env_not_argv_or_emit(boot, monkeypatch, tmp_path, c
 PROD_LEASE_1 = "balsercamps/bridge-kaggle-balsercamps-1-20261210T080000"
 PROD_LEASE_3 = "balsercamps/bridge-kaggle-balsercamps-3-20261210T080000"
 PROD_LEASE_OTHER = "cozzy1146/bridge-kaggle-cozzy1146-1-20261210T080000"
+PROBE_LEASE = "balsercamps/bridge-kaggle-probe-1-20261211T072127"
+PROBE_LEASE_SLOT3 = "balsercamps/bridge-kaggle-balsercamps-probe-3-20261211T072127"
 
 
 def test_register_name_derivation_from_production_lease_ids(boot):
     derive = boot.register_name_from_lease_id
-    assert derive(PROD_LEASE_1) == "kaggle-balsercamps"
-    assert derive(PROD_LEASE_3) == "kaggle-balsercamps-3"
-    assert derive(PROD_LEASE_OTHER) == "kaggle-cozzy1146"
+    # 一等池：异 slot / 异账号统一裸 kaggle。
+    assert derive(PROD_LEASE_1) == "kaggle"
+    assert derive(PROD_LEASE_3) == "kaggle"
+    assert derive(PROD_LEASE_OTHER) == "kaggle"
+    # 探针形态：生产形态按 backend_name 口径保留原名；裸名原样透传。
+    assert derive(PROBE_LEASE) == "kaggle-probe"
+    assert derive(PROBE_LEASE_SLOT3) == "kaggle-balsercamps-probe-3"
+    assert derive("kaggle-probe") == "kaggle-probe"
+    assert derive("kaggle-balsercamps-2") == "kaggle-balsercamps-2"
     # 重启同名：同一 lease_id 反复派生恒等（纯函数、无随机/时间参与）。
     assert derive(PROD_LEASE_1) == derive(PROD_LEASE_1)
-    # 异租约（异 slot / 异账号）异名，互不顶替的前提。
-    names = {derive(PROD_LEASE_1), derive(PROD_LEASE_3), derive(PROD_LEASE_OTHER)}
-    assert len(names) == 3
-    # 同槽后代（stamp 不同、slot 相同）：槽位复用同名——前代已死才被接班，
-    # 不与前代并发顶替；这也是单租约行为与旧 backend_name 等价的原因。
+    # 同槽后代（stamp 不同、slot 相同）：一等池仍同名；探针槽位名也稳定。
     successor = "balsercamps/bridge-kaggle-balsercamps-1-20261211T090000"
     assert derive(successor) == derive(PROD_LEASE_1)
 
 
-def test_two_leases_get_different_register_names(boot, monkeypatch, tmp_path, capsys):
+def test_pool_leases_wire_bare_kaggle_register_name(boot, monkeypatch, tmp_path, capsys):
     first = _run_claim_to_argv(boot, monkeypatch, tmp_path, capsys, lease_id=PROD_LEASE_1)
     second = _run_claim_to_argv(boot, monkeypatch, tmp_path, capsys, lease_id=PROD_LEASE_3)
     name1 = first["argv"][first["argv"].index("-name") + 1]
     name2 = second["argv"][second["argv"].index("-name") + 1]
-    assert name1 == "kaggle-balsercamps"
-    assert name2 == "kaggle-balsercamps-3"
-    assert name1 != name2
+    assert name1 == name2 == "kaggle"
     # 重启同名：同 claim 再走一遍，接线出的 -name 不变。
     again = _run_claim_to_argv(boot, monkeypatch, tmp_path, capsys, lease_id=PROD_LEASE_1)
     assert again["argv"][again["argv"].index("-name") + 1] == name1
+
+
+def test_probe_lease_keeps_original_register_name(boot, monkeypatch, tmp_path, capsys):
+    got = _run_claim_to_argv(boot, monkeypatch, tmp_path, capsys, lease_id=PROBE_LEASE)
+    assert got["argv"][got["argv"].index("-name") + 1] == "kaggle-probe"

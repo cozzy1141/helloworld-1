@@ -28,7 +28,7 @@ nonce 配置来源（按优先级）
 
     __KAGGLE_BOOTSTRAP__ ok
     __KAGGLE_TOKEN__ source=dataset:... len=64
-    __KAGGLE_REGISTER__ name=kaggle-balsercamps name_source=claim lease_source=claim
+    __KAGGLE_REGISTER__ name=kaggle name_source=claim lease_source=claim
     __BRIDGE_PID__ 1234
     __BRIDGE_NODE__ 22.23.4
     __BRIDGE_PI__ 1.8.0
@@ -67,33 +67,42 @@ NAME = os.environ.get("BRIDGE_NAME", "kaggle")
 #: serve 注册名解析：explicit env > claim lease_id 派生 > claim meta backend
 #: （显式映射，仅 env/secrets 通道）> 现默认。派生规则与
 #: harness/kaggle_lease.py:register_name_from_lease_id 逐字镜像（本文件单文件
-#: 独立运行，不能 import harness）：claim 里 lease_id 形如
-#: <owner>/bridge-kaggle-<slug>-<slot+1>-<stamp>，还原为控制面 lease 文件的
-#: Backend 名 kaggle-<slug>（slot 0）/ kaggle-<slug>-<slot+1>。同一 lease
-#: 重启 claim 不变 → 同名重注册；不同租约 slug/slot 不同 → 注册名不同，
-#: 不再五台共用 kaggle/kaggle-probe 互相顶替（REGISTER-REPLACED 抖动根因）。
+#: 独立运行，不能 import harness）：一等池 claim lease_id 形如
+#: <owner>/bridge-kaggle-<slug>-<slot+1>-<stamp>，统一派生裸 kaggle
+#: （执行端 19020 只认此名）；探针形态（slug/id 含独立 probe 段，或已是
+#: kaggle-<name> 裸名）仍保留原名，同 lease 重启同名、重启不换名。
 DEFAULT_REGISTER_NAME = "kaggle"
 CLAIM_BACKEND_TO_REGISTER_NAME = {"kaggle": "kaggle"}
 _KERNEL_SLUG_RE = re.compile(r"^bridge-kaggle-([a-z0-9][a-z0-9_-]*)-(\d+)-(\d{8}T\d{6})$")
+#: 一等池新 kernel 必须注册为裸 kaggle（执行端 19020 只认此名）；
+#: 探针租约（slug/id 含独立 probe 段，或已是 kaggle-<name> 裸名）保留原名。
+_FIRST_CLASS_REGISTER_NAME = "kaggle"
+_PROBE_TOKEN_RE = re.compile(r"(?:^|[-_/])probe(?:[-_/]|$)", re.I)
 
 
 def register_name_from_lease_id(lease_id: str) -> str:
-    """由 claim lease_id 确定性派生每租约唯一注册名（无随机、重启同名）。
+    """由 claim lease_id 确定性派生 serve 注册名（无随机、重启同名）。
 
-    生产形态 <owner>/bridge-kaggle-<slug>-<slot+1>-<stamp> 还原为
-    kaggle-<slug> / kaggle-<slug>-<slot+1>，与 kaggle_lease.py 的
-    backend_name(slug, slot) 及 lease 文件 Backend 字段恒等。无法按生产
-    形态解析的 lease_id 走全串净化兜底（小写、非字母数字折为 -、前缀
-    kaggle-），仍是 lease_id 的纯函数，重启同名、不同 id 不同名。
+    一等池生产形态 <owner>/bridge-kaggle-<slug>-<slot+1>-<stamp> 统一返回
+    裸 kaggle，供执行端 19020 接收；探针形态（slug 或 id 含独立 ``probe``
+    段）仍还原为 kaggle-<slug>[-<slot+1>]，已是 ``kaggle-<name>`` 的裸名
+    原样透传。其余非生产 id 走净化兜底（小写、非字母数字折为 -）。
+    与 harness/kaggle_lease.py 同名函数逐字镜像。
     """
     raw = str(lease_id or "").strip()
     slug_part = raw.rsplit("/", 1)[-1]
     m = _KERNEL_SLUG_RE.match(slug_part)
     if m:
         slug, slot_no = m.group(1), int(m.group(2))
-        return f"kaggle-{slug}" if slot_no <= 1 else f"kaggle-{slug}-{slot_no}"
+        if _PROBE_TOKEN_RE.search(slug) or _PROBE_TOKEN_RE.search(raw):
+            return f"kaggle-{slug}" if slot_no <= 1 else f"kaggle-{slug}-{slot_no}"
+        return _FIRST_CLASS_REGISTER_NAME
     cleaned = re.sub(r"[^a-z0-9]+", "-", raw.lower()).strip("-")
-    return f"kaggle-{cleaned}" if cleaned else ""
+    if not cleaned:
+        return ""
+    if cleaned == "kaggle" or cleaned.startswith("kaggle-"):
+        return cleaned
+    return f"kaggle-{cleaned}"
 ROOTS = os.environ.get("BRIDGE_ROOTS", "/work,/tmp,/kaggle/working")
 MAX_JOBS = int(os.environ.get("BRIDGE_MAX_JOBS", "2"))
 MAX_SESSIONS = int(os.environ.get("BRIDGE_MAX_SESSIONS", "2"))

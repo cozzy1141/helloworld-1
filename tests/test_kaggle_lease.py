@@ -285,21 +285,30 @@ def test_register_name_from_lease_id_mirrors_bootstrap():
     assert spec is not None and spec.loader is not None
     boot = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(boot)
-    cases = [
+    first_class = [
         "balsercamps/bridge-kaggle-balsercamps-1-20261210T080000",
+        "balsercamps/bridge-kaggle-balsercamps-1-20261211T072127",
         "balsercamps/bridge-kaggle-balsercamps-5-20270115T080000",
         "owner/bridge-kaggle-otheracct-2-20261210T235959",
-        "K-LEASE-1",
-        "",
     ]
+    probes = [
+        "balsercamps/bridge-kaggle-probe-1-20261211T072127",
+        "balsercamps/bridge-kaggle-balsercamps-probe-3-20261211T072127",
+        "kaggle-probe",
+        "kaggle-balsercamps-2",
+        "kaggle-balsercamps",
+    ]
+    cases = first_class + probes + ["K-LEASE-1", ""]
     for lease_id in cases:
         assert kl.register_name_from_lease_id(lease_id) == boot.register_name_from_lease_id(lease_id), lease_id
-    # 生产形态与 backend_name 恒等；异 slot 异名。
-    assert kl.register_name_from_lease_id(cases[0]) == kl.backend_name("balsercamps", 0)
-    assert kl.register_name_from_lease_id(cases[1]) == kl.backend_name("balsercamps", 4)
-    assert kl.register_name_from_lease_id(cases[0]) != kl.register_name_from_lease_id(cases[1])
+    # 一等池生产形态统一裸 kaggle（19020 执行端只认此名）。
+    assert all(kl.register_name_from_lease_id(x) == "kaggle" for x in first_class)
+    # 探针形态保留原名：生产形态按 backend_name 口径，裸名原样透传。
+    assert kl.register_name_from_lease_id(probes[0]) == kl.backend_name("probe", 0)
+    assert kl.register_name_from_lease_id(probes[1]) == kl.backend_name("balsercamps-probe", 2)
+    assert [kl.register_name_from_lease_id(x) for x in probes[2:]] == probes[2:]
     # 重启同名：纯函数反复派生恒等。
-    assert kl.register_name_from_lease_id(cases[0]) == kl.register_name_from_lease_id(cases[0])
+    assert kl.register_name_from_lease_id(first_class[0]) == kl.register_name_from_lease_id(first_class[0])
 
 
 def test_started_lease_backend_is_register_name(tmp_path):
@@ -492,7 +501,7 @@ def test_start_publishes_colab_schema(tmp_path):
     assert len(leases) == 1
     rec = leases[0]
     assert rec["status"] == kl.LEASE_STARTING
-    assert rec["backend"] == "kaggle-balsercamps"
+    assert rec["backend"] == "kaggle"  # 一等池新 kernel 裸 kaggle 注册
     assert rec["account"] == "balsercamps"
     assert rec["role"] == "active"
     assert rec["accelerator"] == "CPU"
@@ -828,7 +837,7 @@ def test_successor_prefers_another_enabled_account(tmp_path):
     live = [r for r in ctrl.store.all() if r["status"] in kl.LIVE_STATUSES]
     assert len(live) == 1
     assert live[0]["account"] == "altacct"
-    assert live[0]["backend"] == "kaggle-altacct"
+    assert live[0]["backend"] == "kaggle"  # 一等池接班仍裸 kaggle 注册
 
 
 def test_no_successor_when_all_budgets_exhausted(tmp_path):
