@@ -51,6 +51,7 @@ from pathlib import Path
 from typing import Any
 
 import config
+import executor_loader
 import okx_hygiene
 import provider_status as pstatus
 import serve_client
@@ -104,6 +105,18 @@ DEFAULT_KAGGLE_RELAY_URL = "wss://code.stickland.top/v1/tunnel/register-kaggle"
 DEFAULT_NAME = "colab"
 DEFAULT_ROOTS = "/work,/tmp,/content"
 DEFAULT_PI_PACKAGE = "@earendil-works/pi-coding-agent@1.8.0"
+
+
+def default_executor_config() -> Path:
+    """执行端装载配置（仓库根，随代码发布；配置里禁放凭据）。"""
+    return Path(__file__).resolve().parents[1] / "executor.yaml"
+
+
+def default_executor_manifest_root() -> Path:
+    """agent/mcp/skill/artifact manifest 根目录（路径相对此根写在 executor.yaml）。"""
+    return Path(__file__).resolve().parent / "executor" / "manifests"
+
+
 #: codex ACP adapter：pin 与 provider_bootstrap / bridge 内嵌工件清单一致。
 #: 常驻装到隔离前缀 /work/codexacp（见 colab_templates.install_codex_acp）。
 DEFAULT_CODEX_ACP_PACKAGE = "@agentclientprotocol/codex-acp@2.12.0"
@@ -415,6 +428,11 @@ class LeaseConfig:
     pid_path: str = "/tmp/bridge-colab.pid"
     pi_package: str = DEFAULT_PI_PACKAGE
     pi_enabled: bool = True
+    #: 执行端二次装载：配置/manifest 在 build_bootstrap 时嵌入；state 落 /work/.executor。
+    executor_config: str = ""
+    executor_profile: str = ""
+    executor_manifest_root: str = ""
+    executor_state_dir: str = "/work/.executor"
     codex_package: str = DEFAULT_CODEX_ACP_PACKAGE
     codex_enabled: bool = True
     #: 远端工件清单（Bun/ACP adapter/npm 包之外的二进制）。空表示用
@@ -1025,6 +1043,39 @@ def _codex_version_from_package(package: str) -> str:
     return _pi_version_from_package(package)
 
 
+def _executor_bundle(cfg: LeaseConfig) -> dict[str, Any]:
+    """收集 loader 本体 + 配置 + manifest，渲染时嵌入 bootstrap。
+
+    控制面读文件；租约侧没有仓库 checkout，所有清单必须随 cell 下发。
+    配置/manifest 在 executor_loader 侧做凭据校验，这里只负责读取。
+    """
+    config_path = Path(cfg.executor_config or default_executor_config())
+    config_text = config_path.read_text(encoding="utf-8")
+    manifest_root = cfg.executor_manifest_root or default_executor_manifest_root()
+    return {
+        "source": Path(executor_loader.__file__).read_text(encoding="utf-8"),
+        "config": config_text,
+        "manifests": executor_loader.collect_manifest_files(
+            config_text,
+            config_dir=config_path.parent,
+            manifest_root=manifest_root,
+        ),
+    }
+
+
+def _executor_render_values(cfg: LeaseConfig) -> dict[str, Any]:
+    """bootstrap 模板里的 loader 占位符；所有值都是非秘密文本/整数。"""
+    bundle = _executor_bundle(cfg)
+    return {
+        "EXECUTOR_LOADER_SOURCE": bundle["source"],
+        "EXECUTOR_CONFIG": bundle["config"],
+        "EXECUTOR_MANIFESTS": bundle["manifests"],
+        "EXECUTOR_PROFILE": str(cfg.executor_profile or ""),
+        "EXECUTOR_STATE_DIR": str(cfg.executor_state_dir or "/work/.executor"),
+        "EXECUTOR_ARTIFACTS_ENABLED": bool(cfg.artifacts_enabled),
+    }
+
+
 # 用 .replace 而不是 f-string：脚本里本身有大量 {}，f-string 可读性太差。
 def _quote(value: Any) -> str:
     """替换进 bootstrap 的字面量：用 Python repr，token 里即便有引号也安全。"""
@@ -1089,6 +1140,7 @@ def build_bootstrap(
             "REAP_ENFORCE": bool(cfg.reap_enforce),
             "REAP_MIN_AGE": int(cfg.reap_min_age_s),
             "OKX_LANE_TTL_S": int(getattr(cfg, "okx_lane_ttl_s", 6 * 3600)),
+            **_executor_render_values(cfg),
             "BOOTSTRAP_BLOCKING_DEFAULT": bool(cfg.bootstrap_blocking),
             "RUNTIME_ID": lease_id,
             "LEASE_EXPIRES": int(expires_at or 0),

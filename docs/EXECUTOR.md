@@ -361,3 +361,31 @@ bridge exec -backend colab -cwd /work -- 'node --version && pi --version'
    `keepalive.sh` 末尾的 relay 段，否则下一分钟会被拉回来；
 4. 需要时从 Cloudflare 移除 `colab-relay.stickland.top` 的 ingress（`--replace` 或面板）。
 5. 主 relay、主后台和现有 `agent` 执行端不需要任何操作。
+
+## 9. 执行端装载器（Phase 1）
+
+`harness/executor_loader.py` 是**框架层**：只读清单、跑 installer、记结果，
+不认识任何具体 agent/mcp/skill 名字。配置在仓库根 `executor.yaml`，
+单元清单在 `harness/executor/manifests/`，都随 bootstrap 嵌入下发；
+租约侧不需要仓库 checkout。
+
+- `default` profile 只装载 `pi` + 必需工件 `pi-acp-pkg`；
+  `claude` / `qoder` / `codex` / MCP / skill 只保留 manifest 位置，
+  `installer: unavailable`，本阶段即使显式选中也只降级、不会安装。
+- 多 profile：`COLAB_LEASE_EXECUTOR_PROFILE=pi-plus` 或构造
+  `LeaseConfig(executor_profile="pi-plus")`；空值走配置里的 `default_profile`。
+  切换 profile 不改默认模型；默认模型来自 profile 的 `default_model`，
+  输出 `__EXECUTOR_MODEL__`，控制器仍用当前运行模型。
+- 幂等：npm installer 先比版本，工件走 sha256 内容寻址；每个成功单元写
+  `/work/.executor/units/<name>.sha256` marker，聚合状态在
+  `/work/.executor/state.json`。bootstrap stdout 每轮输出一次
+  `__EXECUTOR_UNITS__ {...}` 证据行（只含单元名/状态/版本/摘要，不含凭据）。
+- 失败语义：普通单元失败只 `degraded`；只有 `bootstrap_fatal: true` 的
+  `pi` / `pi-acp-pkg` 失败会让 bootstrap 退出。原有 `install_pi()` 探活自愈
+  入口已降格为通用 `npm_installer()` 的薄 wrapper。
+- 配置/manifest 禁止放 token、密码、cookie、环境变量全量内容；loader 会在
+  加载时拒绝这些字段。凭据仍只由 `BRIDGE_TOKEN` / staged git helper 传递。
+- 回滚：去掉 `executor.yaml` 引用（`LeaseConfig.executor_config` 指向空/旧模板）
+  即回到旧 bootstrap；loader 是加法，不改已有 lease/调度/heartbeat 协议。
+
+离线复核：`python3 tests/manual/executor_phase1_probe.py`。

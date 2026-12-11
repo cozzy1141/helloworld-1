@@ -1,0 +1,29 @@
+{
+  "name": "pi-acp-pkg",
+  "kind": "artifact",
+  "version": "1",
+  "source": {
+    "type": "url",
+    "url": "https://raw.githubusercontent.com/stickland1101/bridge-artifacts/main/pi-acp-pkg.cjs"
+  },
+  "sha256": "1477fc8511ebbb9c8f2277b2ba2d49f8b7b0d370392edf99383676e5e4c3f549",
+  "installer": "artifact",
+  "dependencies": {
+    "units": []
+  },
+  "enabled": true,
+  "enabled_when": "always",
+  "health_check": {
+    "path": "/work/pi-acp-pkg.cjs",
+    "sha256": "1477fc8511ebbb9c8f2277b2ba2d49f8b7b0d370392edf99383676e5e4c3f549"
+  },
+  "bootstrap_fatal": true,
+  "artifact": {
+    "name": "pi-acp-pkg",
+    "kind": "file",
+    "url": "https://raw.githubusercontent.com/stickland1101/bridge-artifacts/main/pi-acp-pkg.cjs",
+    "sha256": "1477fc8511ebbb9c8f2277b2ba2d49f8b7b0d370392edf99383676e5e4c3f549",
+    "dest": "/work/pi-acp-pkg.cjs",
+    "required": true
+  }
+}

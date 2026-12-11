@@ -7,12 +7,10 @@ pin 常量、字段默认值、隔离前缀安装命令、幂等检查先于 npm
 
 from __future__ import annotations
 
-import io
 import shutil
 import subprocess
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -95,19 +93,25 @@ def test_docker_install_command():
     assert "RUN npm install -g --prefix /usr/local" in dockerfile  # pi 保留
 
 
-def test_colab_lease_bootstrap_install_command():
+def test_colab_lease_bootstrap_uses_executor_loader_not_codex_installer():
+    """Phase 1：Colab 侧 codex 不再是 bootstrap 安装步骤。
+
+    vm-systemd / kernel-blocking / docker 三条既有路径仍保留 codex installer，
+    本测试只改 Colab lease 的断言：默认 profile 由 loader 选单元，codex 只留
+    manifest 位置，失败不再让整条 bootstrap 死掉。
+    """
     code = el.build_bootstrap(el.LeaseConfig(), "relay-token-sentinel")
     compile(code, "<codex-colab-bootstrap>", "exec")
     assert "CODEX_ACP_PACKAGE = " + repr(PIN) in code
     assert "CODEX_ENABLED = True" in code
-    assert INSTALL in code and PIN in code
-    assert "__BRIDGE_CODEX_ACP__" in code
-    assert "codex_state = install_codex_acp(node_version)" in code
+    assert PIN in code  # 可选单元 manifest 的 pin 仍在配置里
+    assert "__BRIDGE_CODEX_ACP__" in code  # manifest marker 位置保留
     assert "CODEX_GPTLOAD_API_KEY" not in code  # 网关 key 绝不进 cell
-    cached = code.index("if os.path.exists(dist):")
-    npm = code.index('r = sh("%s install --prefix /work/codexacp')
-    assert cached < npm
-    assert 'i -g --prefix /usr/local %s" % (npm, PI_PACKAGE)' in code  # pi 保留
+    assert "__EXECUTOR_UNITS__" in code
+    assert "run_executor_units(node_version)" in code
+    assert "codex_state = install_codex_acp(node_version)" not in code
+    assert 'i -g --prefix %s %s" % (npm, prefix, package)' in code  # 通用 npm installer
+    assert "agents/codex.json" in code  # 可选 manifest 随 bootstrap 下发
 
     off = el.build_bootstrap(el.LeaseConfig(codex_enabled=False), "relay-token-sentinel")
     assert "CODEX_ENABLED = False" in off
@@ -115,53 +119,3 @@ def test_colab_lease_bootstrap_install_command():
 
 def test_colab_template_adapter_names_include_codex():
     assert '"claude-agent-acp", "pi-acpinator", "codex-acp"' in ct._BOOTSTRAP_TEMPLATE
-
-
-def _colab_defs() -> dict:
-    code = el.build_bootstrap(el.LeaseConfig(), "relay-token-sentinel")
-    script = code.split("\nassert_cpu()\n", 1)[0]
-    ns: dict = {"__name__": "codex_colab_defs"}
-    exec(compile(script, "<codex-colab-defs>", "exec"), ns)  # noqa: S102
-    return ns
-
-
-def _fake_install_env(ns: dict, version: str):
-    calls: list[str] = []
-
-    class FakePath:
-        @staticmethod
-        def exists(path) -> bool:
-            p = str(path)
-            return p == "/usr/local/bin/npm" or "codex-acp" in p
-
-    class FakeOS:
-        path = FakePath()
-
-    ns["os"] = FakeOS()
-    ns["open"] = lambda *_a, **_k: io.StringIO('{"version": "%s"}' % version)
-    ns["sh"] = lambda cmd, timeout=600: (
-        calls.append(cmd) or SimpleNamespace(returncode=0, stdout="", stderr="")
-    )
-    return calls
-
-
-def test_install_codex_acp_skips_npm_when_version_cached():
-    ns = _colab_defs()
-    calls = _fake_install_env(ns, "2.12.0")
-    assert ns["install_codex_acp"]("22.19.0") == "cached:2.12.0"
-    assert calls == []  # 幂等：版本一致零 npm 开销
-
-
-def test_install_codex_acp_runs_pinned_npm_when_version_stale():
-    ns = _colab_defs()
-    calls = _fake_install_env(ns, "2.11.0")
-    assert ns["install_codex_acp"]("22.19.0") == "installed:2.12.0"
-    assert len(calls) == 1 and INSTALL in calls[0] and PIN in calls[0]
-
-
-def test_install_codex_acp_disabled_does_not_run_npm():
-    ns = _colab_defs()
-    calls = _fake_install_env(ns, "2.11.0")
-    ns["CODEX_ENABLED"] = False
-    assert ns["install_codex_acp"]("22.19.0") == "disabled"
-    assert calls == []

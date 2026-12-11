@@ -357,6 +357,9 @@ class App:
             bridge_url=self.bridge_url,
             bridge_sha256=self.bridge_sha256,
             ttl_s=lease_ttl_s,
+            # 执行端 loader profile：默认空 -> executor.yaml 的 default_profile；
+            # 显式设置可用自定义 profile（凭据仍不进配置，只走 staged/piauth）。
+            executor_profile=config.lease_executor_profile(),
             state_file=str(Path(lease_state_file).expanduser()) if lease_state_file else "",
             bootstrap_blocking=str(os.environ.get("BRIDGE_BOOTSTRAP_BLOCKING", "0")).lower()
             in ("1", "true", "yes", "on"),

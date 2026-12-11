@@ -153,6 +153,18 @@ LINKS = @@LINKS@@
 REAP_ENFORCE = @@REAP_ENFORCE@@
 REAP_MIN_AGE = @@REAP_MIN_AGE@@
 OKX_LANE_TTL_S = @@OKX_LANE_TTL_S@@
+# —— 执行端二次装载（Phase 1）——
+# loader 本体 + 配置 + 全部 manifest 由控制面渲染时嵌入：租约侧没有仓库 checkout。
+# 框架层只认 installer id，不认 agent/mcp/skill 的名字；名字/版本/sha 全在清单里。
+EXECUTOR_LOADER_SOURCE = @@EXECUTOR_LOADER_SOURCE@@
+EXECUTOR_CONFIG = @@EXECUTOR_CONFIG@@
+EXECUTOR_MANIFESTS = @@EXECUTOR_MANIFESTS@@
+EXECUTOR_PROFILE = @@EXECUTOR_PROFILE@@
+EXECUTOR_STATE_DIR = @@EXECUTOR_STATE_DIR@@
+EXECUTOR_ARTIFACTS_ENABLED = @@EXECUTOR_ARTIFACTS_ENABLED@@
+# 哨兵：bootstrap 也是 __main__，避免 loader 把自身 CLI 自检当成入口执行。
+EXECUTOR_EMBEDDED = True
+exec(compile(EXECUTOR_LOADER_SOURCE, "<executor_loader>", "exec"), globals())
 ''' + _GIT_CRED_STAGE_TEMPLATE + r'''
 
 
@@ -737,70 +749,109 @@ def ensure_links():
     return made
 
 
-def install_pi(node_version):
-    if not PI_ENABLED:
-        return ""
+def npm_installer(unit, node_version):
+    """通用 npm 全局安装器：包名/版本/落点/健康检查全部来自 manifest。
+
+    原 install_pi 在这里降格：它只剩一个兼容 wrapper（探活自愈复用），
+    真正的幂等和命令都由这份通用实现承担；本函数不认识 pi/codex 等名字。
+    """
+    source = unit.get("source") or {}
+    package = str(source.get("package") or "")
+    prefix = str(source.get("prefix") or "/usr/local")
+    dest = str(unit.get("dest") or "")
+    version = str(unit.get("version") or "")
+    deps = unit.get("dependencies") or {}
+    min_node = str(deps.get("node_min") or "")
+    if unit.get("enabled") is False:
+        return "disabled"
     if not node_version:
         return "no-node"
     try:
         major, minor = [int(x) for x in node_version.split(".")[:2]]
     except ValueError:
         return "bad-node-version"
-    if (major, minor) < (22, 19):
-        return "node-too-old:%s" % node_version
+    if min_node:
+        try:
+            want = tuple(int(x) for x in min_node.split(".")[:2])
+        except ValueError:
+            return "bad-node-version"
+        if (major, minor) < want:
+            return "node-too-old:%s" % node_version
     npm = "/usr/local/bin/npm"
     if not os.path.exists(npm):
         return "no-npm"
-    pi = "/usr/local/bin/pi"
     # 幂等：版本一致就不跑 npm。npm i -g 每次都会重写 node_modules，
     # 在 2 vCPU 的 Colab 上要几十秒，且会让正在跑的会话短暂看到半装的包。
-    if PI_VERSION and os.path.exists(pi):
-        r = sh("env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp %s --version" % pi,
+    health = unit.get("health_check") or {}
+    check = str(health.get("command") or ((dest + " --version") if dest else ""))
+    if version and dest and os.path.exists(dest) and check:
+        r = sh("env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp %s" % check,
                timeout=60)
         have = (r.stdout or r.stderr or "").strip()
-        if r.returncode == 0 and have == PI_VERSION:
+        if r.returncode == 0 and have == version:
             return "cached:" + have
-    r = sh("%s i -g --prefix /usr/local %s" % (npm, PI_PACKAGE), timeout=600)
+    r = sh("%s i -g --prefix %s %s" % (npm, prefix, package), timeout=600)
     if r.returncode != 0:
         return "npm-failed"
-    agent_dir = "/tmp/.pi/agent"
-    os.makedirs(agent_dir, mode=0o700, exist_ok=True)
-    os.chmod(agent_dir, 0o700)
-    if not os.path.exists(pi):
-        return "pi-missing"
+    agent_dir = str(unit.get("agent_dir") or "")
+    if agent_dir:
+        os.makedirs(agent_dir, mode=0o700, exist_ok=True)
+        os.chmod(agent_dir, 0o700)
+    if not dest or not os.path.exists(dest):
+        return "install-missing"
     # 用 bridge 执行端真正会用到的 PATH 验证，避免“交互式能跑、执行端找不到”。
-    r = sh("env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp %s --version" % pi, timeout=60)
-    return (r.stdout or r.stderr or "").strip()[:80] if r.returncode == 0 else "pi-exec-failed"
+    r = sh("env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp %s" % check, timeout=60)
+    return (r.stdout or r.stderr or "").strip()[:80] if r.returncode == 0 else "exec-failed"
 
 
-def install_codex_acp(node_version):
-    """常驻装 codex-acp 到隔离前缀；版本一致且入口存在时零 npm 开销。"""
-    if not CODEX_ENABLED:
-        return "disabled"
-    if not node_version:
-        return "no-node"
-    npm = "/usr/local/bin/npm"
-    if not os.path.exists(npm):
-        return "no-npm"
-    pkg_dir = "/work/codexacp/node_modules/@agentclientprotocol/codex-acp"
-    dist = pkg_dir + "/dist/index.js"
-    meta = pkg_dir + "/package.json"
-    if os.path.exists(dist):
-        try:
-            with open(meta) as f:
-                have = str(json.load(f).get("version") or "")
-        except Exception:
-            have = ""
-        if CODEX_ACP_VERSION and have == CODEX_ACP_VERSION:
-            return "cached:" + have
-    # CODEX_ACP_PACKAGE 在 LeaseConfig 创建时已过 npm 包名白名单校验。
-    r = sh("%s install --prefix /work/codexacp --no-audit --no-fund %s" %
-           (npm, CODEX_ACP_PACKAGE), timeout=600)
-    if r.returncode != 0:
-        fail("codex-acp npm install failed rc=%s" % r.returncode)
-    if not os.path.exists(dist):
-        fail("codex-acp install failed: dist/index.js missing")
-    return "installed:" + CODEX_ACP_VERSION
+def install_pi(node_version):
+    """探活自愈兼容入口：不再是完整安装逻辑，只是 npm_installer 的薄 wrapper。"""
+    if not PI_ENABLED:
+        return ""
+    return npm_installer({
+        "version": PI_VERSION,
+        "source": {"package": PI_PACKAGE, "prefix": "/usr/local"},
+        "dest": "/usr/local/bin/pi",
+        "agent_dir": "/tmp/.pi/agent",
+        "health_check": {"command": "/usr/local/bin/pi --version"},
+        "dependencies": {"node_min": "22.19"},
+    }, node_version)
+
+
+def install_artifact_unit(unit, _facts):
+    """通用 artifact 安装器：复用已验证的 sha256 内容寻址安装。"""
+    artifact = dict(unit.get("artifact") or unit)
+    if not artifact.get("name"):
+        artifact["name"] = unit.get("name")
+    return ensure_artifact(artifact)
+
+
+def run_executor_units(node_version):
+    """框架层入口：装载器自己读清单、跑 installer、记结果。"""
+    try:
+        loader = ExecutorLoader(
+            EXECUTOR_CONFIG,
+            config_dir=EXECUTOR_STATE_DIR,
+            manifests=EXECUTOR_MANIFESTS,
+        )
+        skip = () if EXECUTOR_ARTIFACTS_ENABLED else ("artifacts",)
+        result = loader.install(
+            EXECUTOR_PROFILE,
+            installers={
+                "npm": npm_installer,
+                "artifact": install_artifact_unit,
+                # Phase 1 没有 claude/qoder/codex/mcp/skill installer：
+                # 显式选择也只降级该单元，不拖垮租约。
+                "unavailable": lambda _unit, _facts: "unavailable",
+            },
+            facts={"node": node_version or "", "node_version": node_version or ""},
+            skip_sections=skip,
+        )
+    except Exception as exc:
+        fail("executor loader failed: %s: %s" % (type(exc).__name__, exc))
+    if result["fatal"]:
+        fail("executor 单元硬失败: " + "; ".join(result["fatal"]))
+    return result
 
 
 def kill_old():
@@ -891,19 +942,17 @@ except Exception as exc:
     fail("gitcred staging failed: %s: %s" % (type(exc).__name__, exc))
 print("__BRIDGE_GITCRED__", json.dumps(gitcred_state, sort_keys=True))
 links_made = ensure_links()
-artifact_state = ensure_artifacts()
 cleaned = cleanup_stale()
 reap_state = reap_orphans()
-pi_version = install_pi(node_version)
-codex_state = install_codex_acp(node_version)
+# 默认 profile 只装 pi（+ 必需 pi-acp-pkg）；codex/其它 artifacts 不再 bootstrap
+# 全量安装。loader 自己打印 __EXECUTOR_UNITS__ 与各单元 marker。
+executor_state = run_executor_units(node_version)
 kill_old()
 pid = start_bridge()
 print("__BRIDGE_PID__", pid)
 print("__BRIDGE_NODE__", node_version or "none")
-print("__BRIDGE_PI__", pi_version or "none")
-print("__BRIDGE_CODEX_ACP__", codex_state or "none")
 print("__BRIDGE_STATE__", bridge_state)
-print("__BRIDGE_ARTIFACTS__", json.dumps(artifact_state, sort_keys=True))
+print("__BRIDGE_ARTIFACTS__", json.dumps(executor_state["by_section"].get("artifacts", {}), sort_keys=True))
 print("__BRIDGE_LINKS__", links_made)
 print("__BRIDGE_CLEANUP__", cleaned)
 print("__BRIDGE_REAP__", json.dumps(reap_state, sort_keys=True))
@@ -932,7 +981,11 @@ def _extract_template_function(template: str, name: str) -> str:
 
 #: 探活自愈只复用 bootstrap 已经验证过的两个幂等片段（同源，不漂移）。
 _NODE_EXPOSE_TEMPLATE = _extract_template_function(_BOOTSTRAP_TEMPLATE, "expose_node")
-_PI_INSTALL_TEMPLATE = _extract_template_function(_BOOTSTRAP_TEMPLATE, "install_pi")
+_PI_INSTALL_TEMPLATE = (
+    _extract_template_function(_BOOTSTRAP_TEMPLATE, "npm_installer")
+    + "\n"
+    + _extract_template_function(_BOOTSTRAP_TEMPLATE, "install_pi")
+)
 
 #: pi 探活片段： checking/repair 都走 `/usr/local/bin/pi --version`，与 bootstrap 的
 #: install_pi 完全同一口径。REPAIR_PI=True 时先 check，缺失或版本不一致才调用

@@ -132,6 +132,13 @@ SETTINGS: list[tuple[str, str, str, str, str]] = [
         "executor_lease",
     ),
     ("COLAB_LEASE_PROBE_TIMEOUT_S", "int", "30", "单次探活超时（秒，至少 1）", "executor_lease"),
+    (
+        "COLAB_LEASE_EXECUTOR_PROFILE",
+        "str",
+        "",
+        "执行端装载 profile（空=executor.yaml 的 default_profile）",
+        "admin_app, executor_lease",
+    ),
 ]
 
 DEFAULT_CONFIG_DIR = Path.home() / ".config" / "colab-lab"
@@ -275,6 +282,11 @@ def probe_degraded_at() -> int:
 
 def probe_timeout_s() -> int:
     return env_int("COLAB_LEASE_PROBE_TIMEOUT_S", 30, min=1)
+
+
+def lease_executor_profile() -> str:
+    """执行端 profile；空字符串表示使用 executor.yaml 的 default_profile。"""
+    return env_str("COLAB_LEASE_EXECUTOR_PROFILE", "") or ""
 
 
 def execute_heartbeat_enabled() -> bool:

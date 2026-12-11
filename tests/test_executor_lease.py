@@ -978,6 +978,7 @@ class LeaseManagerTest(unittest.TestCase):
             "REAP_ENFORCE": bool(self.cfg.reap_enforce),
             "REAP_MIN_AGE": int(self.cfg.reap_min_age_s),
             "OKX_LANE_TTL_S": int(self.cfg.okx_lane_ttl_s),
+            **el._executor_render_values(self.cfg),
             "RUNTIME_ID": "",
             "LEASE_EXPIRES": 0,
             "ACCELERATOR": self.cfg.display_accelerator,
@@ -2990,7 +2991,8 @@ class ProbePiTemplateTest(unittest.TestCase):
     def test_probe_reuses_bootstrap_install_pi(self):
         code = el.build_probe_script(self.cfg, repair_pi=True)
         self.assertIn("def install_pi(node_version):", code)
-        self.assertIn("i -g --prefix /usr/local", code)
+        self.assertIn("def npm_installer(unit, node_version):", code)
+        self.assertIn("i -g --prefix %s", code)
         self.assertIn("REPAIR_PI = True", code)
 
 

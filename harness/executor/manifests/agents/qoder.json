@@ -1,0 +1,20 @@
+{
+  "name": "qoder",
+  "kind": "agent",
+  "version": "1",
+  "source": {
+    "type": "binary",
+    "artifact": "qoder"
+  },
+  "installer": "unavailable",
+  "dependencies": {
+    "units": []
+  },
+  "enabled": false,
+  "enabled_when": "explicit",
+  "health_check": {
+    "command": "qoder --version"
+  },
+  "bootstrap_fatal": false,
+  "note": "Phase 1 仅保留 manifest 位置；显式 profile 选中时降级，不实现 installer。"
+}

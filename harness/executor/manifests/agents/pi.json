@@ -1,0 +1,25 @@
+{
+  "name": "pi",
+  "kind": "agent",
+  "version": "1.8.0",
+  "source": {
+    "type": "npm",
+    "package": "@earendil-works/pi-coding-agent@1.8.0",
+    "prefix": "/usr/local",
+    "bin": "pi"
+  },
+  "installer": "npm",
+  "dependencies": {
+    "node_min": "22.19",
+    "units": []
+  },
+  "enabled": true,
+  "enabled_when": "node>=22.19",
+  "health_check": {
+    "command": "/usr/local/bin/pi --version",
+    "expected": "1.8.0"
+  },
+  "dest": "/usr/local/bin/pi",
+  "bootstrap_fatal": true,
+  "marker": "__BRIDGE_PI__"
+}

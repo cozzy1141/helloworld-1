@@ -1,0 +1,47 @@
+# Colab 执行端二次装载配置（Phase 1）
+#
+# 单一 YAML：profile + 默认 profile；所有单元都是“读清单 -> 跑 installer -> 记结果”。
+# 安全边界：本文件及引用的 manifest **禁止放任何凭据**；token/nonce 仍走 staged
+# 凭据 + piauth 同步 + relay nonce-claim，loader 只接受路径、版本、sha 与 installer id。
+#
+# manifest 路径相对于 harness/executor/manifests；skill 目录按 Agent Skills 规范，
+# 只读其中的 SKILL.md frontmatter，不发明第二套格式。
+
+version: 1
+default_profile: default
+
+profiles:
+  # 默认 profile：agent 单元只有 pi；pi-acp-pkg 是 pi 的必需 ACP artifact，
+  # 与 pi 同为唯一允许 fail bootstrap 的两个单元。codex/qoder/claude/mcp/skills
+  # 都不在默认路径上，租约不再全量安装。
+  default:
+    description: "默认单 pi（+ 必需 pi-acp-pkg）"
+    agents:
+      - manifest: agents/pi.json
+    artifacts:
+      - manifest: artifacts/pi-acp-pkg.json
+    mcp: []
+    skills: []
+    default_model: "pi/1.8.0"
+
+  # 自定义 profile：只用于显式选择。可选单元带 enabled: true 才会进入执行，
+  # 但本阶段没有它们的 installer，loader 会降级为 degraded 而不 fail bootstrap。
+  pi-plus:
+    description: "pi + 可选单元清单位置（Phase 1 installer 未实现，显式选择才可见）"
+    agents:
+      - manifest: agents/pi.json
+      - manifest: agents/claude.json
+        enabled: true
+      - manifest: agents/qoder.json
+        enabled: true
+      - manifest: agents/codex.json
+        enabled: true
+    artifacts:
+      - manifest: artifacts/pi-acp-pkg.json
+    mcp:
+      - manifest: mcp/executor-probe/server.json
+        enabled: true
+    skills:
+      - dir: skills/executor-probe
+        enabled: true
+    default_model: "pi/1.8.0"

@@ -1,0 +1,22 @@
+{
+  "$schema": "https://registry.modelcontextprotocol.io/v0/server.schema.json",
+  "name": "io.colab-lab/executor-probe",
+  "version": "0.1.0",
+  "description": "MCP Registry 式 server.json 清单占位：Phase 1 只解析清单，不安装 MCP server。",
+  "packages": [
+    {
+      "registry_type": "npm",
+      "identifier": "@colab-lab/executor-probe",
+      "version": "0.1.0"
+    }
+  ],
+  "remotes": [],
+  "installer": "unavailable",
+  "dependencies": {},
+  "enabled": false,
+  "enabled_when": "explicit",
+  "health_check": {
+    "type": "tools/list"
+  },
+  "bootstrap_fatal": false
+}

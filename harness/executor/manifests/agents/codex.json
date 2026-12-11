@@ -1,0 +1,22 @@
+{
+  "name": "codex",
+  "kind": "agent",
+  "version": "2.12.0",
+  "source": {
+    "type": "npm",
+    "package": "@agentclientprotocol/codex-acp@2.12.0",
+    "prefix": "/work/codexacp"
+  },
+  "installer": "unavailable",
+  "dependencies": {
+    "units": []
+  },
+  "enabled": false,
+  "enabled_when": "explicit",
+  "health_check": {
+    "command": "node /work/codexacp/node_modules/@agentclientprotocol/codex-acp/dist/index.js --version"
+  },
+  "bootstrap_fatal": false,
+  "marker": "__BRIDGE_CODEX_ACP__",
+  "note": "Phase 1 不再 bootstrap 安装 codex-acp；只保留 manifest，显式选择也只降级。"
+}
