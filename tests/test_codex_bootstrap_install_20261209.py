@@ -110,7 +110,10 @@ def test_colab_lease_bootstrap_uses_executor_loader_not_codex_installer():
     assert "__EXECUTOR_UNITS__" in code
     assert "run_executor_units(node_version)" in code
     assert "codex_state = install_codex_acp(node_version)" not in code
-    assert 'i -g --prefix %s %s" % (npm, prefix, package)' in code  # 通用 npm installer
+    # Phase 5：通用 npm installer 统一走 npm_env()（env -i + 共享缓存）。
+    assert "def npm_installer(unit, facts):" in code
+    assert 'i -g --prefix %s %s" % (npm_env(), npm, prefix, package)' in code
+    assert "def npm_prefix_installer(unit, facts):" in code  # codex 走通用 prefix installer
     assert "agents/codex.json" in code  # 可选 manifest 随 bootstrap 下发
 
     off = el.build_bootstrap(el.LeaseConfig(codex_enabled=False), "relay-token-sentinel")
