@@ -832,6 +832,8 @@ func (c *Collector) Handler(authSpec string) http.Handler {
 			c.handleAgents(w, r)
 		case strings.HasSuffix(p, "/api/failures"):
 			c.handleFailures(w, r)
+		case strings.HasSuffix(p, "/api/dash/health-ledger"):
+			c.handleHealthLedger(w, r)
 		case strings.HasSuffix(p, "/api/tasks"):
 			c.handleTasks(w, r)
 		case strings.HasSuffix(p, "/api/logs/sources"):

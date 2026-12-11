@@ -654,7 +654,7 @@ func (c *Collector) deriveCardHealth(card *Backend, now time.Time) HealthDerivat
 	if c == nil {
 		return HealthDerivation{}
 	}
-	return c.health.Derive(card.IdentityKeyOrName(), now, 90*time.Second)
+	return c.health.Derive(card.IdentityKeyOrName(), now, healthFreshWindow)
 }
 
 // relayBackendStates 汇总各 group 上报的后端端口状态（同名取第一个）。
@@ -792,14 +792,16 @@ func (c *Collector) collectColabCards(ctx context.Context, st *SchedState, proxy
 		health := probeHealthTargets(ctx, targets, leaseProbeTimeout)
 		for i := range cards {
 			if h, ok := health[cards[i].Name]; ok {
-				var gen, seq uint64
-				if l := lByName[cards[i].Name]; l != nil {
-					if l.Generation > 0 {
-						gen = uint64(l.Generation)
-					}
-					seq = uint64(l.Updated)
+				var gen uint64
+				// 探活序号必须与台账的 UnixNano 时钟同源、每次探活都前进。
+				// 旧代码用租约 Updated（秒级，租约文件不变时恒定）当 seq：
+				// 一次 503 落地后，Updated 不变的成功探活会被 rememberProfileVersioned
+				// 当旧序号整次丢弃，paintHealth 不执行，台账凭据永远清不掉。
+				// seq=0 让 rememberProfileVersioned 按探活次数自增（代次仍用 Generation）。
+				if l := lByName[cards[i].Name]; l != nil && l.Generation > 0 {
+					gen = uint64(l.Generation)
 				}
-				c.applyHealthVersioned(&cards[i], h, gen, seq)
+				c.applyHealthVersioned(&cards[i], h, gen, 0)
 			}
 		}
 	}
@@ -808,17 +810,14 @@ func (c *Collector) collectColabCards(ctx context.Context, st *SchedState, proxy
 			applyRelayState(&cards[i], bs)
 			// relay_view 源：只记这台后端自己-port 的监听结果，
 			// 一台后端的 503 不会写到别的后端键上（不全红）。
-			seq := uint64(bs.FailedAt)
-			if seq == 0 {
-				seq = uint64(bs.RejectAt)
-			}
-			if seq == 0 {
-				seq = uint64(now.Unix())
-			}
-			c.health.Observe(cards[i].IdentityKeyOrName(), HealthRelayView, 0, seq, bs.Listen, time.Unix(int64(seq), 0), "")
+			// seq/观察时间都用本次采集的时钟：FailedAt/RejectAt 是
+			// 上一次绑端口事故的秒级时间戳，拿来当序号会在同一秒的
+			// REGISTER-REPLACED/STREAM-DROP 抖动里停滞，成功观察进不来。
+			seq := uint64(now.UnixNano())
+			c.health.Observe(cards[i].IdentityKeyOrName(), HealthRelayView, 0, seq, bs.Listen, now, "")
 		}
 		// 在线态从三源台账现算；relay_view 只在 relay 真有上报时记一条。
-		if d := c.health.Derive(cards[i].IdentityKeyOrName(), now, 90*time.Second); d.Evidence > 0 || d.Pending {
+		if d := c.health.Derive(cards[i].IdentityKeyOrName(), now, healthFreshWindow); d.Evidence > 0 || d.Pending {
 			cards[i].Online = d.Online
 			cards[i].OnlineSource = string(d.Source)
 			cards[i].HealthPending = d.Pending || cards[i].HealthPending

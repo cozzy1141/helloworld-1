@@ -16,6 +16,7 @@ package dash
 // 值一律不参与派生，dash 显示待确认而不是故障。
 
 import (
+	"net/http"
 	"sync"
 	"time"
 )
@@ -28,6 +29,10 @@ const (
 	HealthLeaseProbe     HealthSource = "lease_probe"
 	HealthExecutorDialin HealthSource = "executor_dialin"
 )
+
+// healthFreshWindow 是在线判定的新鲜窗口，也是失效凭据的过期上限。
+// 凭据超过这个窗口没有刷新就不再压住派生；旧绿值仍受 lastSeenAt 新鲜度约束。
+const healthFreshWindow = 90 * time.Second
 
 // healthSourcePriority 是派生在线态时的固定优先级；低优先级源不能覆盖高优先级源。
 var healthSourcePriority = [...]HealthSource{
@@ -112,8 +117,12 @@ func (h *HealthLedger) Observe(key string, src HealthSource, gen, seq uint64, ok
 		r.invalidatedAt, r.invalidationCode = at, code
 		return true
 	}
-	if r.invalidatedAt.IsZero() || at.After(r.invalidatedAt) {
-		// 严格晚于失效时间的成功才清凭据。
+	// 凭据过期也算可清：relay_view 的观察时间只有秒级精度时，连续两次
+	// 观察可能落在同一秒，严格时间比较会永远不成立。过期判定用真实
+	// 时钟，和 Derive 的新鲜窗口同一把尺子；未过期的旧成功仍不许清凭据。
+	expired := !r.invalidatedAt.IsZero() && time.Since(r.invalidatedAt) > healthFreshWindow
+	if r.invalidatedAt.IsZero() || at.After(r.invalidatedAt) || expired {
+		// 严格晚于失效时间的成功（或已过期的旧凭据）才清凭据。
 		r.invalidatedAt, r.invalidationCode = time.Time{}, ""
 		r.ok, r.lastSeenAt = true, at
 	}
@@ -130,20 +139,28 @@ func (h *HealthLedger) Derive(key string, now time.Time, fresh time.Duration) He
 		now = time.Now()
 	}
 	if fresh <= 0 {
-		fresh = 90 * time.Second
+		fresh = healthFreshWindow
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	return h.deriveLocked(key, now, fresh)
+}
+
+// deriveLocked 假定调用方已持锁；Derive 与 View 共用，保证两份派生结论一致。
+func (h *HealthLedger) deriveLocked(key string, now time.Time, fresh time.Duration) HealthDerivation {
+	d := HealthDerivation{}
 	bySrc := h.records[key]
 	for _, src := range healthSourcePriority {
 		r := bySrc[src]
 		if r == nil || !r.seen {
 			continue
 		}
-		if !r.invalidatedAt.IsZero() {
+		if !r.invalidatedAt.IsZero() && now.Sub(r.invalidatedAt) <= fresh {
 			d.Pending = true
-			continue // 有失效凭据的源一律不参与派生，旧绿值不许冒充新值
+			continue // 窗口内失效凭据：该源不参与派生，旧绿值不许冒充新值
 		}
+		// 超过新鲜窗口仍未刷新的凭据视为过期，不再无限期压住整源；
+		// 下面仍要用 lastSeenAt 判新鲜，过期前的绿值不会被当成新值。
 		if !r.ok {
 			continue
 		}
@@ -160,6 +177,89 @@ func (h *HealthLedger) Derive(key string, now time.Time, fresh time.Duration) He
 	}
 	d.Unknown = d.Pending && !d.Online
 	return d
+}
+
+// HealthSourceEvidence 是调试接口对单路源证据的快照。
+type HealthSourceEvidence struct {
+	Source           string `json:"source"`
+	Seen             bool   `json:"seen"`
+	OK               bool   `json:"ok"`
+	Generation       uint64 `json:"generation"`
+	Sequence         uint64 `json:"sequence"`
+	LastSeenAt       int64  `json:"last_seen_at,omitempty"`   // UnixNano
+	InvalidatedAt    int64  `json:"invalidated_at,omitempty"` // UnixNano
+	InvalidationCode string `json:"invalidation_code,omitempty"`
+	Expired          bool   `json:"expired,omitempty"` // 凭据已超新鲜窗口
+}
+
+// HealthLedgerView 是一个后端三源的可观测派生视图。
+type HealthLedgerView struct {
+	Online  bool                   `json:"online"`
+	Pending bool                   `json:"pending"`
+	Unknown bool                   `json:"unknown"`
+	Source  string                 `json:"source,omitempty"`
+	Sources []HealthSourceEvidence `json:"sources"`
+}
+
+// View 导出所有后端三源的证据与当前派生结果，供 /api/dash/health-ledger 使用。
+// 只读：不修改台账，也不推进任何序号。
+func (h *HealthLedger) View(now time.Time, fresh time.Duration) map[string]HealthLedgerView {
+	out := map[string]HealthLedgerView{}
+	if h == nil {
+		return out
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if fresh <= 0 {
+		fresh = healthFreshWindow
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for key, bySrc := range h.records {
+		v := HealthLedgerView{Sources: make([]HealthSourceEvidence, 0, len(healthSourcePriority))}
+		for _, src := range healthSourcePriority {
+			e := HealthSourceEvidence{Source: string(src)}
+			if r := bySrc[src]; r != nil {
+				e.Seen, e.OK = r.seen, r.ok
+				e.Generation, e.Sequence = r.generation, r.sequence
+				if !r.lastSeenAt.IsZero() {
+					e.LastSeenAt = r.lastSeenAt.UnixNano()
+				}
+				if !r.invalidatedAt.IsZero() {
+					e.InvalidatedAt = r.invalidatedAt.UnixNano()
+					e.InvalidationCode = r.invalidationCode
+					e.Expired = now.Sub(r.invalidatedAt) > fresh
+				}
+			}
+			v.Sources = append(v.Sources, e)
+		}
+		d := h.deriveLocked(key, now, fresh)
+		v.Online, v.Pending, v.Unknown = d.Online, d.Pending, d.Unknown
+		v.Source = string(d.Source)
+		out[key] = v
+	}
+	return out
+}
+
+// handleHealthLedger 返回健康台账的只读调试视图：每个后端三源的
+// ok/失效时间/最后成功时间/序号，以及当前派生是否 pending。
+func (c *Collector) handleHealthLedger(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "只接受 GET", http.StatusMethodNotAllowed)
+		return
+	}
+	if c == nil {
+		writeJSONStatus(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "采集器未就绪"})
+		return
+	}
+	now := time.Now()
+	writeJSON(w, map[string]any{
+		"ok":       true,
+		"now":      now.UnixNano(),
+		"fresh_s":  int64(healthFreshWindow / time.Second),
+		"backends": c.health.View(now, healthFreshWindow),
+	})
 }
 
 // Invalidate 记一条失效凭据（供 relay 503 等外部事件调用）。
