@@ -47,3 +47,19 @@
 ### 2.3 "other" 分桶判定
 
 **证实掩盖机制（非猜测具体生产签名）：** `fail()` 把根因打到 stdout（`harness/colab_templates.py:171-173,886-891`），而 `_bootstrap` 只拼两段尾巴；`_redact` 再保留这个拼接串的头部，真实 `__BRIDGE_ERROR__` / `RuntimeError: ...` 首行可能被丢，留下 IPython ultratb 的 `TypeError: object of ty` 尾巴（`tests/test_executor_lease.py:485-488` 即此形状）。`classify_bootstrap_failure` 只做关键字匹配 → 尾巴无 marker → `bootstrap_failed_other`。与 12-07/08 历史教训同型。结论：先修可观测性（保留异常类型 + 首行消息 + 关键帧，截断保留头部），再让分类可见；不得默认归因 credstage 回归。
+
+## 块 3 — 任务二：主导机制修复 / 改动清单 / 预同步回归
+
+代码提交：`6dc879b032eb77480027d10ed899db802cc0b702`（分支头，已 push）。范围只含 bootstrap/successor 相关文件面；未改 bridge、控制面、Kaggle/ModelScope、并行池开关、退避表、超时阈值。
+
+| 文件 | 函数/位置 | 改动 | 对应任务一证据 |
+| --- | --- | --- | --- |
+| `harness/executor_lease.py` | 新增 `_redact_limit` / `_bootstrap_error_excerpt`（`_redact` 之后） | 保留异常类型 + 首行消息 + `File` 关键帧到 `signature=` 段；stdout/stderr 均按头部截断，不再 `[-tail:]`；脱敏不变 | 2.3 尾巴掩盖；2.2 `tests/test_executor_lease.py:483-488` |
+| `harness/executor_lease.py` | `LeaseManager._bootstrap`（rc/marker 失败分支） | 改用上述 excerpt；`MAX_ERROR_CHARS` 与 `LEASE_FAILED` 落盘路径不变 | 2.1 `:3104`；2.2 artifact/disk-gate 行 |
+| `harness/rotation.py` | 模块常量 + `classify_bootstrap_failure` | `BOOTSTRAP_FAILURE_KINDS` 增 `bootstrap_cell_error`（`__bridge_error__` marker，排在 `other` 前）；新增 `BOOTSTRAP_RETRYABLE_KINDS` | 2.1 `:241-277`；2.2 两行 `other` 样本 |
+| `harness/rotation_controller.py` | `RotationController._update_bringup_backoff` | 告警增 `retryable` 字段与“可重试/未分类”文案；退避时长/计数逻辑不动 | 2.1 `:2503-2517`；2.3 分桶判定 |
+| `tests/test_executor_lease.py` / `tests/test_rotation_controller.py` | 既有分因断言 + 2 条确定性新用例 | 断言新类别 0/1 计数、头部签名可见、`retryable` 语义；未 sleep/retry/Skip/放宽断言 | 2.2 样本来源已注明 |
+
+**主导机制判定：** 可达样本中“带 `__BRIDGE_ERROR__` 但因尾部截断落 `other`”占可达 `other` 样本的 2/3（artifact sha / disk-gate），另 1/3 是 allocate 外部失败；生产 112 次分布仍不可得（见 2.2）。因此本刀修复的是**可确定复现的主导失败路径：错误签名在采集阶段被掩盖 → 无法分类**，并把 cell 内确定失败转成明确可重试分类；不是放宽超时/退避/跳过校验。
+
+**32bf479 预同步回归证据：** 未改 `ensure_git_credentials`、`ensure_git_credentials_source`、`_sync_git_credentials`；`GitCredPresyncHardenTest` 5 条（`test_create_blocked_when_source_missing`、`test_create_blocked_when_source_is_empty`、`test_create_stages_source_when_present`、`test_sync_strict_raises_after_source_removed`、`test_bootstrap_rechecks_source_before_allocate`）在分支 targeted 套件全绿，其中 `test_create_stages_source_when_present` 断言预同步 cell 在 bootstrap cell 之前、`test_bootstrap_rechecks_source_before_allocate` 断言源头复核早于 allocate。`tests/test_bootstrap_credstage.py::test_colab_lease_bootstrap_embeds_staging_once_and_compiles` 同绿。预同步仍由 32bf479 路径提供，cell 内硬关卡保留未降级。
