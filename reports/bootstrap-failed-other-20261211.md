@@ -85,3 +85,23 @@
 | `__BRIDGE_ERROR__ artifact 安装硬失败: fake-adapter:fatal-sha-mismatch...` | `other` | `bootstrap_cell_error` | 类别迁移（可重试） |
 
 - 全量失败 nodeid 对称差：BASE_ONLY=`[]`，BRANCH_ONLY=`[]`，`symdiff_n=0`（25 vs 25，均环境性缺依赖等既有失败）；机器可读结果 `.../full-suite-symdiff.json`。生产 112 次首末时间/占比仍缺，待控制面补 2.2 所列字段；本 lane 未编造。
+
+## 块 5 — 部署后验收计划 / 边界 / 完成标记
+
+本 lane 只做分支实施与报告；合入走后续串行合入刀 + 独立 step6 复验，部署与实测由后续合入刀/监督执行。本 lane 未合 main、未部署、未重启控制器、未改控制面配置、未动 Kaggle/ModelScope 与并行池开关（保持默认关）；以下均为判定计划，不声称已验证。
+
+| 验收项 | 判定标准（部署后） | 证据口径 |
+| --- | --- | --- |
+| 新租约 bootstrap 成功率 | 统计创建后进入 `ACTIVE` 的租约 / 总 bootstrap 尝试（剔除 create 前源头预检阻断）；`bootstrap_failed_other` 不再承载 head 可见签名，签名进入 `bootstrap_cell_error` 等明确分类 | 按 15min / 1h 滚动窗，报成功率、分类计数与首末时间 |
+| `serviceable ≥ 2` 持续时长 | 连续满足 `serviceable≥2` 的分钟数（不是单点快照）；与 12-11 13:05 起长期 =1 对照 | 报 p50/p95 持续段长、退化次数与恢复时刻 |
+| successor 创建恢复 | 出现 successor 创建且达到 READY/ACTIVE；`creates_last_hour > 0`，不再只靠 Kaggle slot2 + Colab 单台撑 floor=2 | 报 successor 尝试/成功、失败 kind 分布、floor 来源 |
+| 有效分钟吞吐 | 每有效服务分钟完成的 prompt/turn 数 | 不用租约存活分钟替代 |
+| 完成率 | 完成 turn / 启动 turn；失败含明确 kind，不计入完成 | 区分客户端取消、外部依赖、bootstrap 分类 |
+| 有效启动延迟 | dispatch → 首个可用响应 的耗时；含 bootstrap/successor 排队 | 报 p50/p95，不报只到 ACTIVE 的时长 |
+| 中断损失 | 因 degraded/lost/restart 中断的会话数与丢失 turn 数 / 分钟 | 与吞吐并列报，不用“租约还活着”抵消 |
+
+部署后若仍出现 `bootstrap_failed_other`：先按 2.2 清单补控制面 112 条式字段（尤其 error 头部），再按新 `signature=` 段判主导 kind；不得直接回调 credstage 或放宽退避。若 head 可见签名已归 `bootstrap_cell_error`，按 `retryable=True` 走既有账号退避，不改阈值。
+
+CI 约束：分支-only 工作不依赖 CI；不等待 CI、不因 CI 红停工。本地双侧 `rc`、失败集对称差与红/绿用例为验收证据（见块 4）。
+
+BOOTSTRAP-OTHER-DONE
