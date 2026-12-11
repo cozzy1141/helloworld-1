@@ -869,6 +869,59 @@ def _redact(text: Any, *secrets: str) -> str:
     return out[:MAX_ERROR_CHARS]
 
 
+def _redact_limit(text: Any, limit: int, *secrets: str) -> str:
+    out = str(text or "")
+    for secret in secrets:
+        if secret:
+            out = out.replace(secret, "…")
+    if len(out) <= limit:
+        return out
+    return out[:limit] + f"…[head-only, +{len(out) - limit} chars omitted]"
+
+
+_EXC_SIGNATURE_RE = re.compile(
+    r"^(?:[A-Za-z_][\w.]*(?:Error|Exception|Warning|Exit|Interrupt|Timeout)"
+    r"|SystemExit|KeyboardInterrupt):\s"
+)
+
+
+def _bootstrap_error_excerpt(stdout: Any, stderr: Any, *secrets: str) -> str:
+    """bootstrap 失败时把可分类签名放在 error 头部。
+
+    2026-12-11：旧实现只拼 stdout/stderr 尾巴，真实 ``__BRIDGE_ERROR__`` /
+    ``RuntimeError: ...`` 首行会被 MAX_ERROR_CHARS 丢掉，只剩 IPython ultratb
+    的 ``TypeError`` 尾巴 → ``bootstrap_failed_other``。这里改为保留异常类型、
+    首行消息、关键帧，并把 stdout/stderr 也按**头部**截断。
+    """
+    signatures: list[str] = []
+    for text in (stdout, stderr):
+        lines = str(text or "").splitlines()
+        for idx, line in enumerate(lines):
+            hit = (
+                "__BRIDGE_ERROR__" in line
+                or line.startswith("Traceback (most recent call last)")
+                or bool(_EXC_SIGNATURE_RE.match(line))
+            )
+            if not hit:
+                continue
+            signatures.append(_redact_limit(line, 300, *secrets))
+            for follow in lines[idx + 1 : idx + 3]:
+                if 'File "' in follow or follow.lstrip().startswith("File "):
+                    signatures.append(_redact_limit(follow, 200, *secrets))
+            if len(signatures) >= 8:
+                break
+        if len(signatures) >= 8:
+            break
+    signature_text = " | ".join(signatures)[:1000] or "none"
+    budget = max(400, MAX_ERROR_CHARS - len(signature_text) - 40)
+    half = budget // 2
+    return (
+        "signature=" + signature_text
+        + " stdout=" + _redact_limit(stdout, half, *secrets)
+        + " stderr=" + _redact_limit(stderr, half, *secrets)
+    )[:MAX_ERROR_CHARS]
+
+
 def _lost_reason_from(exc: Exception) -> str:
     """把恢复异常归类成稳定的 lost_reason（只用异常类型和已知常量子串，
     不含 token/敏感信息；colab_api_error 后只跟异常类型名，不跟原文）。"""
@@ -3098,18 +3151,12 @@ class LeaseManager:
                 self._abort_bootstrap(lease_id, keepalive, token, endpoint, unassign_runtime=False)
                 return
             if rc != 0 or _marker(stdout or "", "__BRIDGE_BOOTSTRAP__") != "ok":
-                # 2026-12-08：只存 stderr 尾巴会丢根因——cell 的 fail() 把
-                # __BRIDGE_ERROR__ 打到 stdout，IPython 格式化崩溃的尾巴却在
-                # stderr；两边各取一半尾巴，stdout 在前（根因多半在那）。
-                tail = MAX_ERROR_CHARS // 2
+                # 2026-12-11：尾巴只留 IPython ultratb 会掩盖真实签名；
+                # 新 excerpt 把异常类型/首行/关键帧放到 error 头部，
+                # stdout/stderr 都按头部截断（不再 [-tail:]）。
                 raise RuntimeError(
                     "bootstrap 失败："
-                    + _redact(
-                        "stdout=" + (stdout or "")[-tail:]
-                        + " stderr=" + (stderr or "")[-tail:],
-                        token,
-                        self.relay_token,
-                    )
+                    + _bootstrap_error_excerpt(stdout, stderr, token, self.relay_token)
                 )
             now = self.now()
             # compare-and-set：stop 若已把状态改成 stopping/stopped，这里必须失败，

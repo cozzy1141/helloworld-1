@@ -2503,15 +2503,18 @@ class RotationController:
             # 12-10 bootstrap_failed 分因：无 live kernel / staging 失败 /
             # 其他各自计数与告警，不再混成一个 bringup_failed 数字。
             kind = rot.classify_bootstrap_failure(lease.error)
+            retryable = kind in rot.BOOTSTRAP_RETRYABLE_KINDS
             kind_failures = int(self._bootstrap_failure_counts.get(kind) or 0) + 1
             self._bootstrap_failure_counts[kind] = kind_failures
             self._record_alert(
                 BOOTSTRAP_FAILURE_ALERT_PREFIX + kind,
-                f"账号 {slug} bootstrap 失败（{kind}，同类第 {kind_failures} 次，"
+                f"账号 {slug} bootstrap 失败（{kind}，"
+                f"{'可重试' if retryable else '未分类'}，同类第 {kind_failures} 次，"
                 f"总第 {failures} 次），退避 {int(delay)}s，lease={lease.id}",
                 account=slug,
                 lease_id=lease.id,
                 failure_kind=kind,
+                retryable=retryable,
                 kind_failures=kind_failures,
                 failures=failures,
             )

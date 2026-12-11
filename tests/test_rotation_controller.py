@@ -1328,13 +1328,43 @@ class ControllerTest(unittest.TestCase):
         ctl._update_bringup_backoff(NOW, ctl._lease_views(rows))
         self.assertEqual(
             ctl._bootstrap_failure_counts,
-            {"no_live_kernel": 1, "staging_failed": 1, "other": 1},
+            {
+                "no_live_kernel": 1,
+                "staging_failed": 1,
+                "bootstrap_cell_error": 0,
+                "other": 1,
+            },
         )
-        kinds = [a["kind"] for a in ctl._alerts]
+        alerts = {a["kind"]: a for a in ctl._alerts}
+        kinds = list(alerts)
         self.assertIn("bootstrap_failed_no_live_kernel", kinds)
         self.assertIn("bootstrap_failed_staging_failed", kinds)
         self.assertIn("bootstrap_failed_other", kinds)
         self.assertNotIn("bringup_failed", kinds)
+        self.assertTrue(alerts["bootstrap_failed_no_live_kernel"]["retryable"])
+        self.assertFalse(alerts["bootstrap_failed_other"]["retryable"])
+
+    def test_bootstrap_cell_error_is_retryable_not_other(self):
+        # 签名来源（非自造）：reports/bootstrap-sha-hardfail-merge-20261207.md:63。
+        signature = (
+            "__BRIDGE_ERROR__ artifact 安装硬失败: fake-adapter:fatal-sha-mismatch "
+            "expected=… actual=…"
+        )
+        rows = [
+            lease_row(
+                "F4", "primary", "colab-a", status=rot.FAILED,
+                started=None, finished=NOW - 5, error=signature,
+            )
+        ]
+        ctl = self._controller(FakeLeaseManager())
+        ctl._update_bringup_backoff(NOW, ctl._lease_views(rows))
+        self.assertEqual(ctl._bootstrap_failure_counts["bootstrap_cell_error"], 1)
+        self.assertEqual(ctl._bootstrap_failure_counts["other"], 0)
+        alert = next(
+            a for a in ctl._alerts
+            if a["kind"] == "bootstrap_failed_bootstrap_cell_error"
+        )
+        self.assertTrue(alert["retryable"])
 
 
 class FakeRuntime:

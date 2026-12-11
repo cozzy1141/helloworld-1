@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "harness"))
 
 import executor_lease as el  # noqa: E402
+import rotation as rot  # noqa: E402
 import scheduler as sch  # noqa: E402
 
 TOKEN = "ya29.secret-relay-token-do-not-leak"
@@ -494,6 +495,38 @@ class LeaseManagerTest(unittest.TestCase):
         self.assertEqual(rec["status"], el.LEASE_FAILED)
         self.assertIn("gitcred staging missing", rec["error"])
         self.assertIn("TypeError: object of ty", rec["error"])
+
+    def test_bootstrap_failure_signature_survives_long_logs(self):
+        # 签名来源（非自造）：reports/bootstrap-sha-hardfail-merge-20261207.md:63。
+        # 长前缀/长 stderr 只是填充，用来复现 MAX_ERROR_CHARS 截断；签名本身取自仓内报告。
+        signature_line = (
+            "__BRIDGE_ERROR__ artifact 安装硬失败: fake-adapter:fatal-sha-mismatch "
+            "expected=… actual=…"
+        )
+
+        def fake_execute(proxy_url, proxy_token, kernel_id, code, *, timeout,
+                         access_token, endpoint):
+            if "__BRIDGE_BOOTSTRAP__" in code:
+                return (
+                    ("prefix-line\n" * 500) + signature_line + "\n",
+                    ("Traceback (most recent call last):\n"
+                     '  File "<ipython>", line 1, in <module>\n'
+                     "TypeError: object of ty\n") * 200,
+                    1,
+                )
+            return "", "", 0
+
+        self.mgr.execute_code = fake_execute
+        rec = self.mgr.create("primary", async_=False)
+        self.assertEqual(rec["status"], el.LEASE_FAILED)
+        self.assertIn(signature_line, rec["error"])
+        head = rec["error"].split("stdout=", 1)[0]
+        self.assertIn(signature_line, head, "签名必须留在 error 头部而非被截断丢失")
+        self.assertNotIn("prefix-line", head)
+        self.assertEqual(
+            rot.classify_bootstrap_failure(rec["error"]),
+            "bootstrap_cell_error",
+        )
 
     # —— 迁移/轮换接管 staging 门禁（不经过 bootstrap 预同步的路径）——
 

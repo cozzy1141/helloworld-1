@@ -241,7 +241,12 @@ def is_short_lived(lifetime_s: float | None) -> bool:
 BOOTSTRAP_FAILURE_KINDS: tuple[str, ...] = (
     "no_live_kernel",
     "staging_failed",
+    "bootstrap_cell_error",
     "other",
+)
+#: 已能明确判定、可按既有账号退避重试的 bootstrap 分因；`other` 保持未分类。
+BOOTSTRAP_RETRYABLE_KINDS: frozenset[str] = frozenset(
+    {"no_live_kernel", "staging_failed", "bootstrap_cell_error"}
 )
 _BOOTSTRAP_NO_KERNEL_MARKERS = (
     "无 live kernel",
@@ -257,14 +262,18 @@ _BOOTSTRAP_STAGING_MARKERS = (
     "staging",
     "ls_remote_rc=128",
 )
+#: bootstrap cell 自身用 fail() 打印的签名；保留在 error 头部后即可分类。
+_BOOTSTRAP_CELL_MARKERS = ("__bridge_error__",)
 
 
 def classify_bootstrap_failure(error: str | None, *, error_code: str = "") -> str:
-    """把 bootstrap 失败分成 ``no_live_kernel`` / ``staging_failed`` / ``other``。
+    """把 bootstrap 失败分成已知四类；无法归类的才落 ``other``。
 
     “无 live kernel”优先于 staging：两者常同时出现（门禁在 kernel 缺失时
     直接抛 ``git_staging_unavailable``），根因是 kernel 没认领到，不是凭据
-    补投失败。只做关键字匹配，错误串里不含 token（上层写 error 时已脱敏）。
+    补投失败。第三类来自 cell 的 ``__BRIDGE_ERROR__`` 首行（2026-12-11
+    head-preserving excerpt 后可见），代表 cell 内确定失败，可按既有退避重试。
+    只做关键字匹配，错误串里不含 token（上层写 error 时已脱敏）。
     """
     text = f"{error_code or ''} {error or ''}".lower()
     for marker in _BOOTSTRAP_NO_KERNEL_MARKERS:
@@ -273,6 +282,9 @@ def classify_bootstrap_failure(error: str | None, *, error_code: str = "") -> st
     for marker in _BOOTSTRAP_STAGING_MARKERS:
         if marker.lower() in text:
             return "staging_failed"
+    for marker in _BOOTSTRAP_CELL_MARKERS:
+        if marker.lower() in text:
+            return "bootstrap_cell_error"
     return "other"
 
 
