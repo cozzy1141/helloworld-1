@@ -71,9 +71,13 @@ def test_multiple_profiles_can_be_selected():
     assert default["name"] == "default"
     names = {u["name"] for u in cfg.resolve(custom)}
     assert {"claude", "qoder", "codex", "io.colab-lab/executor-probe", "executor-probe"} <= names
-    # 可选单元带显式 enabled: true，但 installer 本阶段不存在。
-    optional = {u["name"]: u for u in cfg.resolve(custom) if u["installer"] == "unavailable"}
+    # Phase 5：可选单元都有真实 installer（npm-prefix / artifact / mcp / skill），
+    # 不再有 installer: unavailable 的占位；仍必须是显式 opt-in 且非 fatal。
+    optional = {
+        u["name"]: u for u in cfg.resolve(custom) if u["name"] not in ("pi", "pi-acp-pkg")
+    }
     assert optional and all(u["explicit_optin"] for u in optional.values())
+    assert all(u["installer"] != "unavailable" for u in optional.values())
     assert all(not u["bootstrap_fatal"] for u in optional.values())
     with pytest.raises(ex.ConfigError):
         cfg.select("does-not-exist")

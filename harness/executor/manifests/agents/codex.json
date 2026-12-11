@@ -7,8 +7,9 @@
     "package": "@agentclientprotocol/codex-acp@2.12.0",
     "prefix": "/work/codexacp"
   },
-  "installer": "unavailable",
+  "installer": "npm-prefix",
   "dependencies": {
+    "node_min": "22.19",
     "units": []
   },
   "enabled": false,
@@ -16,7 +17,8 @@
   "health_check": {
     "command": "node /work/codexacp/node_modules/@agentclientprotocol/codex-acp/dist/index.js --version"
   },
+  "dest": "/work/codexacp/node_modules/@agentclientprotocol/codex-acp/dist/index.js",
   "bootstrap_fatal": false,
   "marker": "__BRIDGE_CODEX_ACP__",
-  "note": "Phase 1 不再 bootstrap 安装 codex-acp；只保留 manifest，显式选择也只降级。"
+  "note": "Phase 5：可选单元，显式选择才装；走 npm 分层缓存（配置哈希分键 + 跨键共享 store），失败只降级本单元。"
 }

@@ -1,0 +1,35 @@
+{
+  "$schema": "https://registry.modelcontextprotocol.io/v0/server.schema.json",
+  "name": "io.github.modelcontextprotocol/server-filesystem",
+  "version": "2.4.3",
+  "description": "官方 MCP filesystem server：把租约上的指定目录以只读/读写工具形式暴露给 MCP 客户端。Executor 只装包、写注册文件，不启动进程。",
+  "repository": {
+    "url": "https://github.com/modelcontextprotocol/servers",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "npm",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "@modelcontextprotocol/server-filesystem",
+      "version": "2.4.3",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": []
+    }
+  ],
+  "remotes": [],
+  "installer": "mcp",
+  "dependencies": {
+    "node_min": "22.19",
+    "units": []
+  },
+  "enabled": false,
+  "enabled_when": "explicit",
+  "health_check": {
+    "type": "tools/list"
+  },
+  "bootstrap_fatal": false,
+  "note": "Phase 5：MCP 单元按官方 Registry server.json 形态声明；配置里只有包标识/版本/环境变量名，凭据仍走 staged 凭据 + piauth 同步。"
+}

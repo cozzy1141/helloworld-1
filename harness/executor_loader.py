@@ -22,26 +22,51 @@ import json
 import os
 import re
 import time
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 DEFAULT_CONFIG_NAME = "executor.yaml"
 DEFAULT_STATE_DIR = "/work/.executor"
 STATE_FILE_NAME = "state.json"
 EVIDENCE_MARKER = "__EXECUTOR_UNITS__"
+CACHE_EVIDENCE_MARKER = "__EXECUTOR_CACHE__"
+WARMUP_EVIDENCE_MARKER = "__EXECUTOR_WARMUP__"
+
+# —— 分层缓存（Phase 5）——
+# 缓存按**配置哈希**分键：profile + 单元清单（名字/版本/source/installer/sha）
+# 变一位就换键；底层 npm 内容寻址缓存跨键共享，所以换键后仍可能命中旧包。
+CACHE_DIR_NAME = "cache"
+NPM_CACHE_DIR_NAME = "npm"
+CACHE_STATS_FILE = "cache-stats.json"
+#: skill 索引里每项只带约 100 token 的描述（三级渐进披露的第一级）。
+SKILL_TOKEN_BUDGET = 100
+CHARS_PER_TOKEN = 4
+SKILLS_DIR_NAME = "skills"
+SKILL_INDEX_FILE = "index.json"
+MCP_DIR_NAME = "mcp"
 
 _SECRET_KEY_RE = re.compile(
     r"(token|password|passwd|secret|api[_-]?key|credential|authorization|private[_-]?key)",
     re.IGNORECASE,
 )
 _URL_SECRET_RE = re.compile(r"https?://[^/\s:@]+:[^@\s]+@")
+# MCP Registry 名字是反向域名命名空间 + 斜杠 + 名字，如 io.github.user/server。
+_MCP_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9.-]*\.[a-z0-9-]+/[a-z0-9][a-z0-9._-]*$")
+_MCP_TRANSPORTS = ("stdio", "sse", "streamable-http", "streamable_http", "http")
+_MCP_ENV_FIELDS = ("name", "description", "isRequired", "is_secret", "isSecret", "format")
 _SECTIONS = ("agents", "mcp", "skills", "artifacts")
-_OK_PREFIXES = ("cached", "installed", "downloaded", "cache-hit", "ok", "installed-skills")
+_OK_PREFIXES = (
+    "cached", "installed", "downloaded", "cache-hit", "ok", "installed-skills", "configured",
+)
 _FAIL_PREFIXES = (
     "error", "failed", "npm-failed", "fatal", "required", "no-node", "no-npm",
     "bad-node", "node-too-old", "pi-missing", "pi-exec-failed", "unavailable",
     "missing", "invalid",
 )
+#: installer 返回这些前缀时说明“没有真的搬字节”：本地已装 / 缓存复用。
+_CACHE_HIT_PREFIXES = ("cache-hit",)
+_CACHE_LOCAL_PREFIXES = ("cached", "configured")
 
 
 class ConfigError(ValueError):
@@ -193,7 +218,10 @@ def assert_no_credentials(value: Any, path: str = "config") -> None:
     if isinstance(value, dict):
         for key, item in value.items():
             key_text = str(key)
-            if _SECRET_KEY_RE.search(key_text) and item not in (None, "", False, [], {}):
+            # bool 是能力开关（如 MCP 注册表的 isSecret），本身装不下凭据。
+            if isinstance(item, bool):
+                continue
+            if _SECRET_KEY_RE.search(key_text) and item not in (None, "", [], {}):
                 raise ConfigError(f"{path}.{key_text} 不允许出现凭据字段")
             assert_no_credentials(item, f"{path}.{key_text}")
     elif isinstance(value, list):
@@ -223,6 +251,16 @@ def load_config(text: str) -> dict[str, Any]:
             rows = profile.get(section) or []
             if not isinstance(rows, list):
                 raise ConfigError(f"profile {name!r}.{section} 必须是列表")
+    warmup = doc.get("warmup")
+    if warmup is not None:
+        if not isinstance(warmup, dict):
+            raise ConfigError("warmup 必须是映射")
+        targets = warmup.get("profiles") or []
+        if not isinstance(targets, list):
+            raise ConfigError("warmup.profiles 必须是列表")
+        for target in targets:
+            if str(target) not in profiles:
+                raise ConfigError(f"warmup.profiles 引用了不存在的 profile: {target!r}")
     return doc
 
 
@@ -238,6 +276,11 @@ def load_skill_manifest(skill_text: str, *, dir_key: str = "") -> dict[str, Any]
     if not isinstance(front, dict) or not front.get("name") or not front.get("description"):
         raise ConfigError(f"SKILL.md 必须包含 name/description: {dir_key}")
     meta = front.get("metadata") if isinstance(front.get("metadata"), dict) else {}
+    health = meta.get("health_check") or {"file": "SKILL.md"}
+    if not isinstance(health, dict):
+        # Agent Skills 的 metadata 允许自由字符串（如 "file: SKILL.md"），
+        # 归一成映射，避免下游 health_check 既可能是 str 又可能是 dict。
+        health = {"ref": str(health)}
     return {
         "name": str(front["name"]),
         "version": str(meta.get("version") or "1"),
@@ -247,10 +290,126 @@ def load_skill_manifest(skill_text: str, *, dir_key: str = "") -> dict[str, Any]
         "dependencies": meta.get("dependencies") or {},
         "enabled": meta.get("enabled", True),
         "enabled_when": meta.get("enabled_when") or "always",
-        "health_check": meta.get("health_check") or {"file": "SKILL.md"},
+        "health_check": health,
         "installer": meta.get("installer") or "unavailable",
         "bootstrap_fatal": bool(meta.get("bootstrap_fatal", False)),
     }
+
+
+def load_mcp_server_manifest(doc: dict[str, Any], *, source: str = "") -> dict[str, Any]:
+    """按官方 MCP Registry server.json 形态校验一个 MCP server 清单。
+
+    只做结构/安全校验，不联网：名字必须是反向域名命名空间，版本必填，
+    packages/remotes 至少一项。环境变量只允许名字与元数据，**任何取值字段
+    （value/default）都拒绝**——凭据仍走 staged 凭据 + piauth 同步。
+    """
+    if not isinstance(doc, dict):
+        raise ConfigError(f"MCP server 清单必须是映射: {source}")
+    name = str(doc.get("name") or "").strip()
+    if not _MCP_NAME_RE.match(name):
+        raise ConfigError(
+            f"MCP server 名字必须是反向域名命名空间（如 io.github.user/server）: {name!r}"
+        )
+    version = str(doc.get("version") or "").strip()
+    if not version:
+        raise ConfigError(f"MCP server 清单缺少 version: {source}")
+    packages = doc.get("packages") or []
+    remotes = doc.get("remotes") or []
+    if not isinstance(packages, list) or not isinstance(remotes, list):
+        raise ConfigError(f"MCP server packages/remotes 必须是列表: {source}")
+    if not packages and not remotes:
+        raise ConfigError(f"MCP server 至少要一个 packages 或 remotes 条目: {source}")
+    for i, entry in enumerate(packages):
+        if not isinstance(entry, dict):
+            raise ConfigError(f"{source}.packages[{i}] 必须是映射")
+        registry = str(entry.get("registryType") or entry.get("registry_type") or "").strip()
+        identifier = str(entry.get("identifier") or "").strip()
+        if not registry or not identifier:
+            raise ConfigError(f"{source}.packages[{i}] 缺少 registryType/identifier")
+        transport = entry.get("transport")
+        if isinstance(transport, dict) and transport.get("type"):
+            if str(transport["type"]) not in _MCP_TRANSPORTS:
+                raise ConfigError(f"{source}.packages[{i}].transport.type 不支持")
+        for j, env in enumerate(entry.get("environmentVariables") or []):
+            if not isinstance(env, dict) or not env.get("name"):
+                raise ConfigError(f"{source}.packages[{i}].environmentVariables[{j}] 缺少 name")
+            extra = sorted(set(env) - set(_MCP_ENV_FIELDS))
+            if extra:
+                raise ConfigError(
+                    f"{source}.packages[{i}].environmentVariables[{j}] 只允许名字/描述等元数据，"
+                    f"禁止 {'/'.join(extra)}（凭据不进配置）"
+                )
+    for i, entry in enumerate(remotes):
+        if not isinstance(entry, dict):
+            raise ConfigError(f"{source}.remotes[{i}] 必须是映射")
+        kind = str(entry.get("type") or "").strip()
+        url = str(entry.get("url") or "").strip()
+        if kind not in _MCP_TRANSPORTS:
+            raise ConfigError(f"{source}.remotes[{i}].type 不支持: {kind!r}")
+        if not url.startswith(("https://", "http://localhost", "http://127.0.0.1")):
+            raise ConfigError(f"{source}.remotes[{i}].url 必须是 https（本地开发除外）")
+    assert_no_credentials(doc, source or "mcp")
+    return {
+        "name": name,
+        "version": version,
+        "kind": "mcp",
+        "description": str(doc.get("description") or ""),
+        "source": {"type": "mcp-registry", "manifest": source, "schema": doc.get("$schema", "")},
+        "packages": packages,
+        "remotes": remotes,
+        "installer": str(doc.get("installer") or "unavailable"),
+        "dependencies": doc.get("dependencies") or {},
+        "enabled": doc.get("enabled", False),
+        "enabled_when": doc.get("enabled_when") or "explicit",
+        "health_check": doc.get("health_check") or {"type": "tools/list"},
+        "bootstrap_fatal": bool(doc.get("bootstrap_fatal", False)),
+    }
+
+
+def skill_index_entry(unit: dict[str, Any], *, budget: int = SKILL_TOKEN_BUDGET) -> dict[str, Any]:
+    """第一级渐进披露：只给名字 + 约 budget token 的描述 + 路径，不带全文。"""
+    body = str(unit.get("skill_body") or "")
+    desc = " ".join(str(unit.get("description") or "").split())
+    limit = max(1, budget) * CHARS_PER_TOKEN
+    if len(desc) > limit:
+        desc = desc[: max(0, limit - 1)].rstrip() + "\u2026"
+    return {
+        "name": str(unit.get("name") or ""),
+        "version": str(unit.get("version") or ""),
+        "description": desc,
+        "estimated_tokens": max(1, len(desc) // CHARS_PER_TOKEN),
+        "body_tokens": max(0, len(body) // CHARS_PER_TOKEN),
+        "path": str((unit.get("skill_files") or {}).get("_path") or ""),
+        "token_budget": int(budget),
+    }
+
+
+def read_skill_index(state_dir: str | Path) -> dict[str, Any]:
+    """读启动侧索引（启动只读这份，不读 SKILL.md 全文）。"""
+    path = Path(state_dir) / SKILLS_DIR_NAME / SKILL_INDEX_FILE
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"version": 1, "skills": [], "path": str(path)}
+    if not isinstance(doc, dict):
+        return {"version": 1, "skills": [], "path": str(path)}
+    doc.setdefault("skills", [])
+    doc["path"] = str(path)
+    return doc
+
+
+def load_skill_body(state_dir: str | Path, name: str) -> str:
+    """第三级按需加载：只有真要执行时才读 SKILL.md 全文（原样返回）。"""
+    root = Path(state_dir) / SKILLS_DIR_NAME
+    for entry in read_skill_index(state_dir).get("skills") or []:
+        if str(entry.get("name")) != str(name):
+            continue
+        rel = str(entry.get("path") or "")
+        path = Path(rel) if rel else root / str(name) / "SKILL.md"
+        if not path.is_absolute():
+            path = root / path
+        return path.read_text(encoding="utf-8")
+    raise ConfigError(f"skill 不在索引里: {name!r}")
 
 
 def collect_manifest_files(
@@ -286,9 +445,40 @@ def collect_manifest_files(
                     path = Path(skill_dir)
                     if not path.is_absolute():
                         path = base / path
-                    skill_file = path / "SKILL.md"
-                    dirs[skill_dir] = {"SKILL.md": skill_file.read_text(encoding="utf-8")}
+                    dirs[skill_dir] = _collect_skill_dir(path)
     return {"files": files, "dirs": dirs}
+
+
+def _collect_skill_dir(path: Path, *, max_bytes: int = 1 << 20) -> dict[str, str]:
+    """把一个 skill 目录原样打包成 {相对路径: 文本}（SKILL.md 必填）。
+
+    Agent Skills 规范允许 skill 自带 scripts/references/assets；租约侧没有仓库
+    checkout，所以这些附件必须随 bootstrap 下发。只收普通文本文件，跳过软链/
+    二进制与超预算内容，超总预算就不带（SKILL.md 仍单独保留）。
+    """
+    out: dict[str, str] = {}
+    skill_file = path / "SKILL.md"
+    out["SKILL.md"] = skill_file.read_text(encoding="utf-8")
+    total = len(out["SKILL.md"].encode("utf-8"))
+    for child in sorted(path.rglob("*")):
+        if not child.is_file() or child.is_symlink() or child == skill_file:
+            continue
+        rel = child.relative_to(path).as_posix()
+        if any(part.startswith(".") for part in rel.split("/")):
+            continue
+        try:
+            size = child.stat().st_size
+        except OSError:
+            continue
+        if size > max_bytes // 4 or total + size > max_bytes:
+            continue
+        try:
+            text = child.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        out[rel] = text
+        total += size
+    return out
 
 
 def _version_tuple(value: Any) -> tuple[int, ...] | None:
@@ -343,6 +533,21 @@ def _normalize_result(raw: Any) -> tuple[str, str]:
     return "ok", text
 
 
+def _unit_sha(unit: dict[str, Any]) -> str:
+    """单元声明的内容 sha（顶层 sha256 优先，否则取 health_check.sha256）。
+
+    health_check 在 skill 里可能被写成字符串（Agent Skills metadata 自由格式），
+    因此这里只认映射形态，非映射一律当作没有 sha。
+    """
+    explicit = unit.get("sha256")
+    if explicit:
+        return str(explicit)
+    health = unit.get("health_check")
+    if isinstance(health, dict):
+        return str(health.get("sha256") or "")
+    return ""
+
+
 def _unit_digest(unit: dict[str, Any]) -> str:
     payload = {
         "name": unit.get("name"),
@@ -350,11 +555,110 @@ def _unit_digest(unit: dict[str, Any]) -> str:
         "version": unit.get("version"),
         "source": unit.get("source"),
         "installer": unit.get("installer"),
-        "sha256": unit.get("sha256") or (unit.get("health_check") or {}).get("sha256", ""),
+        "sha256": _unit_sha(unit),
     }
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
     ).hexdigest()
+
+
+def classify_cache(detail: Any) -> str:
+    """把 installer 的返回字符串归到缓存三态：store_hit / local_hit / miss。
+
+    installer 只需要用已有前缀表达语义：``cache-hit:``＝复用共享缓存（不联网），
+    ``cached``/``configured``＝本租约已到位，``installed``/``downloaded``＝真的搬了字节。
+    """
+    low = str(detail or "").strip().lower()
+    if not low:
+        return "na"
+    if any(low.startswith(p) for p in _CACHE_HIT_PREFIXES):
+        return "store_hit"
+    if any(low.startswith(p) for p in _CACHE_LOCAL_PREFIXES):
+        return "local_hit"
+    if low.startswith(("installed", "downloaded")):
+        return "miss"
+    return "na"
+
+
+def unit_cache_key(profile: dict[str, Any], units: list[dict[str, Any]]) -> str:
+    """配置哈希：profile 名 + 每个单元的 (名字/版本/source/installer/sha) 变一位就换键。
+
+    为什么用清单而不是 lease 参数：缓存里只有包本身，能否复用只取决于“装的是
+    什么东西”；node 版本等运行期事实由 installer 自己判（不匹配就不装）。
+    """
+    payload = {
+        "profile": str(profile.get("name") or ""),
+        "units": sorted(
+            (
+                str(u.get("name") or ""),
+                str(u.get("kind") or ""),
+                str(u.get("version") or ""),
+                json.dumps(u.get("source") or {}, sort_keys=True, ensure_ascii=False),
+                str(u.get("installer") or ""),
+                _unit_sha(u),
+            )
+            for u in units
+        ),
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+
+
+def cache_paths(state_dir: str | Path, key: str, npm_cache: str = "") -> dict[str, str]:
+    """分层缓存落点：<state>/cache/npm 为共享 npm store，<key> 为配置哈希基座。"""
+    root = Path(state_dir) / CACHE_DIR_NAME
+    npm = Path(npm_cache) if npm_cache else root / NPM_CACHE_DIR_NAME
+    return {
+        "root": str(root),
+        "npm": str(npm),
+        "key_dir": str(root / "keys" / key),
+        "stats": str(root / CACHE_STATS_FILE),
+    }
+
+
+def _cache_summary(rows: list[dict[str, Any]], key: str, paths: dict[str, str]) -> dict[str, Any]:
+    counts = {"store_hit": 0, "local_hit": 0, "miss": 0, "na": 0}
+    for row in rows:
+        counts[row.get("cache") or "na"] = counts.get(row.get("cache") or "na", 0) + 1
+    attempted = counts["store_hit"] + counts["local_hit"] + counts["miss"]
+    hits = counts["store_hit"] + counts["local_hit"]
+    return {
+        "key": key,
+        "npm_cache": paths.get("npm", ""),
+        "store_hit": counts["store_hit"],
+        "local_hit": counts["local_hit"],
+        "miss": counts["miss"],
+        "na": counts["na"],
+        "attempted": attempted,
+        "hit_rate": round(hits / attempted, 4) if attempted else 0.0,
+    }
+
+
+def _merge_cache_stats(paths: dict[str, str], summary: dict[str, Any]) -> dict[str, Any]:
+    """把本次命中/未命中累加到 cache-stats.json（按配置哈希分桶，可观测）。"""
+    path = Path(paths["stats"])
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(doc, dict):
+            doc = {}
+    except (OSError, ValueError):
+        doc = {}
+    keys = doc.get("keys") if isinstance(doc.get("keys"), dict) else {}
+    key = str(summary.get("key") or "")
+    bucket = keys.get(key) if isinstance(keys.get(key), dict) else {}
+    for field in ("store_hit", "local_hit", "miss"):
+        bucket[field] = int(bucket.get(field) or 0) + int(summary.get(field) or 0)
+    bucket["runs"] = int(bucket.get("runs") or 0) + 1
+    bucket["updated"] = int(time.time())
+    bucket["npm_cache"] = paths.get("npm", "")
+    attempted = sum(int(bucket.get(f) or 0) for f in ("store_hit", "local_hit", "miss"))
+    hits = int(bucket.get("store_hit") or 0) + int(bucket.get("local_hit") or 0)
+    bucket["hit_rate"] = round(hits / attempted, 4) if attempted else 0.0
+    keys[key] = bucket
+    doc = {"version": 1, "updated": int(time.time()), "keys": keys}
+    _atomic_write_text(path, json.dumps(doc, indent=2, sort_keys=True) + "\n")
+    return bucket
 
 
 def _atomic_write_text(path: Path, text: str, *, mode: int = 0o600) -> None:
@@ -398,9 +702,17 @@ class ExecutorLoader:
             path = self.config_dir / path
         return path.read_text(encoding="utf-8")
 
-    def resolve(self, profile: dict[str, Any]) -> list[dict[str, Any]]:
+    def resolve(self, profile: dict[str, Any], skip_sections: Sequence[str] = ()) -> list[dict[str, Any]]:
+        """展开 profile 里的 manifest。
+
+        ``skip_sections`` 里的段直接不展开（整段载体关掉时，连清单都不在 cell 里，
+        强行 read 会变成“找不到文件”）；只影响本段，不影响其他单元。
+        """
         out: list[dict[str, Any]] = []
+        skip = set(skip_sections or ())
         for section in _SECTIONS:
+            if section in skip:
+                continue
             for entry in profile.get(section) or []:
                 if not isinstance(entry, dict):
                     raise ConfigError(f"profile {profile['name']}.{section} 条目必须是映射")
@@ -429,6 +741,21 @@ class ExecutorLoader:
                     raise ConfigError("单元 manifest 缺少 name")
                 merged.setdefault("kind", section)
                 merged["section"] = section
+                if section == "mcp":
+                    # MCP 单元统一按官方 Registry server.json 形态校验（反向域名 + 版本）。
+                    mcp_doc = {k: v for k, v in merged.items() if k != "section"}
+                    checked = load_mcp_server_manifest(mcp_doc, source=rel or str(entry.get("dir") or ""))
+                    checked.update({k: v for k, v in merged.items() if k not in checked})
+                    checked["kind"] = "mcp"
+                    checked["section"] = section
+                    merged = checked
+                if section == "skills":
+                    # 全文随单元下发，供 installer 原样落盘；索引只取描述。
+                    embedded_files = dict(
+                        (self.manifests.get("dirs") or {}).get(str(entry.get("dir") or "")) or {}
+                    )
+                    merged["skill_body"] = embedded_files.get("SKILL.md") or ""
+                    merged["skill_files"] = embedded_files
                 if "enabled" in entry:
                     merged["explicit_optin"] = bool(entry["enabled"])
                 out.append(merged)
@@ -436,6 +763,11 @@ class ExecutorLoader:
         if len(names) != len(set(names)):
             raise ConfigError(f"profile {profile['name']} 存在重复单元名")
         return out
+
+    def cache_key(self, profile: str = "", skip_sections: Sequence[str] = ()) -> str:
+        """该 profile 的配置哈希（缓存键）：清单变一位就换键。"""
+        selected = self.select(profile)
+        return unit_cache_key(selected, self.resolve(selected, skip_sections))
 
     def install(
         self,
@@ -446,10 +778,11 @@ class ExecutorLoader:
         state_path: str | Path | None = None,
         skip_sections: tuple[str, ...] = (),
         emit: Callable[[str], None] = print,
+        warmup: bool = False,
     ) -> dict[str, Any]:
         """按 profile 顺序安装单元；单单元失败只降级，fatal 单元单独上报。"""
         selected = self.select(profile)
-        units = [u for u in self.resolve(selected) if u["section"] not in skip_sections]
+        units = self.resolve(selected, skip_sections)
         installers = installers or {}
         facts = dict(facts or {})
         # env 只参与条件求值，绝不写进 state / marker / 证据行。
@@ -457,6 +790,14 @@ class ExecutorLoader:
         state_file = Path(state_path or self.config_dir / STATE_FILE_NAME)
         marker_dir = state_file.parent / "units"
         marker_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # 分层缓存：键随配置变，npm store 跨键共享（换键也可能命中旧包）。
+        cache_key = unit_cache_key(selected, units)
+        paths = cache_paths(
+            state_file.parent, cache_key, str(facts.get("npm_cache") or "")
+        )
+        facts.setdefault("cache_key", cache_key)
+        facts.setdefault("npm_cache", paths["npm"])
+        Path(paths["npm"]).mkdir(parents=True, exist_ok=True, mode=0o700)
 
         # 配置副本随租约落盘：轮换/重建不因为控制面配置变更而丢 profile 语义。
         _atomic_write_text(
@@ -465,6 +806,7 @@ class ExecutorLoader:
         )
 
         summaries: list[dict[str, Any]] = []
+        installed_units: list[dict[str, Any]] = []
         by_section: dict[str, dict[str, str]] = {s: {} for s in _SECTIONS}
         fatal: list[str] = []
         done: dict[str, str] = {}
@@ -483,8 +825,8 @@ class ExecutorLoader:
             dep_names = deps.get("units") or []
             unmet = [d for d in dep_names if done.get(str(d)) not in ("ok", "cached")]
             node_min = deps.get("node_min") or ""
-            if node_min and not evaluate_when("node>=%s" % node_min, facts, unit):
-                unmet.append("node>=%s" % node_min)
+            if node_min and not evaluate_when(f"node>={node_min}", facts, unit):
+                unmet.append(f"node>={node_min}")
 
             if unit.get("enabled") is False:
                 status, detail = "skipped", "disabled"
@@ -519,8 +861,12 @@ class ExecutorLoader:
                 "marker_hit": previous == digest,
                 "sha256": digest,
                 "required": bool(unit.get("bootstrap_fatal")),
+                # 缓存三态：store_hit（复用共享缓存）/ local_hit（本租约已就位）/ miss
+                "cache": classify_cache(detail) if status in ("ok", "cached") else "na",
             }
             summaries.append(row)
+            if status in ("cached", "ok"):
+                installed_units.append(unit)
             if status in ("failed", "degraded") and unit.get("bootstrap_fatal"):
                 fatal.append(f"{name}:{status}:{detail[:80]}")
             marker_name = str(unit.get("marker") or "")
@@ -528,6 +874,30 @@ class ExecutorLoader:
                 emit(f"{marker_name} {unit.get('version') or detail}")
 
         summaries.sort(key=lambda r: r["name"])
+        # 三级渐进披露的第一级：启动只读索引（名字 + 约 100 token 描述），不读全文。
+        skills_root = state_file.parent / SKILLS_DIR_NAME
+        installed_skills = [
+            unit for unit in installed_units if unit["section"] == "skills"
+        ]
+        skill_entries: list[dict[str, Any]] = []
+        if installed_skills:
+            skills_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+            for unit in installed_skills:
+                entry = skill_index_entry(unit)
+                entry["path"] = str(
+                    skills_root / str(unit["name"]).replace("/", "_") / "SKILL.md"
+                )
+                skill_entries.append(entry)
+            _atomic_write_text(
+                skills_root / SKILL_INDEX_FILE,
+                json.dumps(
+                    {"version": 1, "updated": int(time.time()), "token_budget": SKILL_TOKEN_BUDGET,
+                     "skills": skill_entries},
+                    indent=2, sort_keys=True, ensure_ascii=False,
+                ) + "\n",
+            )
+        cache_summary = _cache_summary(summaries, cache_key, paths)
+        cache_stats = _merge_cache_stats(paths, cache_summary)
         state = {
             "version": 1,
             "profile": selected["name"],
@@ -535,12 +905,22 @@ class ExecutorLoader:
             "updated": int(time.time()),
             "elapsed_s": int(time.time()) - started,
             "fatal": fatal,
+            "warmup": bool(warmup),
+            "cache": {**cache_summary, "key_dir": paths["key_dir"],
+                      "stats_path": paths["stats"], "runs": cache_stats.get("runs", 1)},
+            "skills_index": str(skills_root / SKILL_INDEX_FILE),
             "units": summaries,
         }
         _atomic_write_text(state_file, json.dumps(state, indent=2, sort_keys=True) + "\n")
         emit(EVIDENCE_MARKER + " " + json.dumps(
             {"profile": selected["name"], "units": summaries}, sort_keys=True
         ))
+        emit(CACHE_EVIDENCE_MARKER + " " + json.dumps(cache_summary, sort_keys=True))
+        if warmup:
+            emit(WARMUP_EVIDENCE_MARKER + " " + json.dumps(
+                {"profile": selected["name"], "units": len(summaries),
+                 "cache": cache_summary, "npm_cache": paths["npm"]}, sort_keys=True
+            ))
         emit("__EXECUTOR_PROFILE__ " + selected["name"])
         emit("__EXECUTOR_MODEL__ " + state["default_model"])
         return {
@@ -550,7 +930,39 @@ class ExecutorLoader:
             "units": summaries,
             "by_section": by_section,
             "state_path": str(state_file),
+            "cache": {**cache_summary, "key_dir": paths["key_dir"], "stats_path": paths["stats"]},
+            "skills_index": state["skills_index"],
+            "warmup": bool(warmup),
         }
+
+    def warmup(
+        self,
+        *,
+        installers: dict[str, Callable[[dict[str, Any], dict[str, Any]], Any]] | None = None,
+        facts: dict[str, Any] | None = None,
+        state_path: str | Path | None = None,
+        emit: Callable[[str], None] = print,
+        profile: str = "",
+        skip_sections: tuple[str, ...] = (),
+    ) -> dict[str, Any]:
+        """预热：预装 warm-up profile（默认即默认 profile）的单元，供调度侧以后调用。
+
+        不启 bridge、不改调度器；只把包与 marker 先铺好，随后真实租约再跑一次
+        就是 store_hit / local_hit。目标 profile 优先用参数，其次 ``warmup.profiles``
+        第一项，最后退回 ``default_profile``。
+        """
+        warm = self.config.get("warmup") or {}
+        targets = list(warm.get("profiles") or [])
+        target = str(profile or (targets[0] if targets else self.config.get("default_profile") or ""))
+        return self.install(
+            target,
+            installers=installers,
+            facts=facts,
+            state_path=state_path,
+            skip_sections=skip_sections,
+            emit=emit,
+            warmup=True,
+        )
 
 
 def main(argv: list[str] | None = None) -> int:

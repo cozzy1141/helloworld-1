@@ -1043,6 +1043,27 @@ def _codex_version_from_package(package: str) -> str:
     return _pi_version_from_package(package)
 
 
+def _drop_artifact_manifests(manifests: dict[str, Any]) -> dict[str, Any]:
+    """去掉 installer=artifact 的清单：artifact 缓存关掉时这些单元在租约上装不了。
+
+    不光是省体积——artifact 清单里带着内容 sha，与其发下去再跳过，不如根本不发，
+    免得“禁用 artifact”变成“清单里还有 sha、只是没执行”。非 JSON 清单（SKILL.md）
+    原样保留。
+    """
+    files = dict(manifests.get("files") or {})
+    kept: dict[str, Any] = {}
+    for rel, text in files.items():
+        try:
+            doc = json.loads(text)
+        except (TypeError, ValueError):
+            kept[rel] = text
+            continue
+        if isinstance(doc, dict) and str(doc.get("installer") or "") == "artifact":
+            continue
+        kept[rel] = text
+    return {**manifests, "files": kept}
+
+
 def _executor_bundle(cfg: LeaseConfig) -> dict[str, Any]:
     """收集 loader 本体 + 配置 + manifest，渲染时嵌入 bootstrap。
 
@@ -1052,14 +1073,17 @@ def _executor_bundle(cfg: LeaseConfig) -> dict[str, Any]:
     config_path = Path(cfg.executor_config or default_executor_config())
     config_text = config_path.read_text(encoding="utf-8")
     manifest_root = cfg.executor_manifest_root or default_executor_manifest_root()
+    manifests = executor_loader.collect_manifest_files(
+        config_text,
+        config_dir=config_path.parent,
+        manifest_root=manifest_root,
+    )
+    if not cfg.artifacts_enabled:
+        manifests = _drop_artifact_manifests(manifests)
     return {
         "source": Path(executor_loader.__file__).read_text(encoding="utf-8"),
         "config": config_text,
-        "manifests": executor_loader.collect_manifest_files(
-            config_text,
-            config_dir=config_path.parent,
-            manifest_root=manifest_root,
-        ),
+        "manifests": manifests,
     }
 
 

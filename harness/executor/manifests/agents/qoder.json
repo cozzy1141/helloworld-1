@@ -4,17 +4,35 @@
   "version": "1",
   "source": {
     "type": "binary",
-    "artifact": "qoder"
+    "artifact": "qoder",
+    "url": "https://raw.githubusercontent.com/stickland1101/bridge-artifacts/main/qoderclicn.tar.gz",
+    "sha256": "1da0ccefe0b30741ac6d3e7f893246790cc43e08638b9d6ad8e4d22a349d7c63"
   },
-  "installer": "unavailable",
+  "installer": "artifact",
   "dependencies": {
+    "node_min": "22.19",
     "units": []
   },
   "enabled": false,
   "enabled_when": "explicit",
   "health_check": {
-    "command": "qoder --version"
+    "command": "node /work/qoderclicn/node_modules/.bin/qoderclicn --version",
+    "path": "/work/qoderclicn/node_modules"
   },
   "bootstrap_fatal": false,
-  "note": "Phase 1 仅保留 manifest 位置；显式 profile 选中时降级，不实现 installer。"
+  "marker": "__BRIDGE_QODER__",
+  "artifact": {
+    "name": "qoder",
+    "kind": "tar",
+    "url": "https://raw.githubusercontent.com/stickland1101/bridge-artifacts/main/qoderclicn.tar.gz",
+    "sha256": "1da0ccefe0b30741ac6d3e7f893246790cc43e08638b9d6ad8e4d22a349d7c63",
+    "dest_dir": "/work/qoderclicn",
+    "members": [
+      "qoderclicn/package.json",
+      "qoderclicn/package-lock.json",
+      "qoderclicn/node_modules"
+    ],
+    "required": false
+  },
+  "note": "Phase 5：可选单元，显式选择才装；tar 里已带 node_modules，解包即用，不做 npm install。"
 }

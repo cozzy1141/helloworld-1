@@ -369,9 +369,9 @@ bridge exec -backend colab -cwd /work -- 'node --version && pi --version'
 单元清单在 `harness/executor/manifests/`，都随 bootstrap 嵌入下发；
 租约侧不需要仓库 checkout。
 
-- `default` profile 只装载 `pi` + 必需工件 `pi-acp-pkg`；
-  `claude` / `qoder` / `codex` / MCP / skill 只保留 manifest 位置，
-  `installer: unavailable`，本阶段即使显式选中也只降级、不会安装。
+- `default` profile 只装载 `pi` + 必需工件 `pi-acp-pkg`；`claude` / `qoder` /
+  `codex` / MCP / skill 都是**可选单元**（`enabled: false` + `enabled_when: explicit`），
+  Phase 5 起各自有真实 installer，但只在 profile 显式引用它们时才安装。
 - 多 profile：`COLAB_LEASE_EXECUTOR_PROFILE=pi-plus` 或构造
   `LeaseConfig(executor_profile="pi-plus")`；空值走配置里的 `default_profile`。
   切换 profile 不改默认模型；默认模型来自 profile 的 `default_model`，
@@ -389,3 +389,64 @@ bridge exec -backend colab -cwd /work -- 'node --version && pi --version'
   即回到旧 bootstrap；loader 是加法，不改已有 lease/调度/heartbeat 协议。
 
 离线复核：`python3 tests/manual/executor_phase1_probe.py`。
+
+## 10. 执行端装载器（Phase 5：可选单元 + 分层缓存）
+
+Phase 1 只有 pi 一条真链路；Phase 5 把 agent / MCP / skill 三类单元补成
+“**有清单、有 installer、默认不装**”，并给所有单元装上跨租约的 npm 缓存。
+
+### 10.1 三类单元
+
+| 类 | 清单形态 | installer | 默认 |
+|---|---|---|---|
+| agent | `harness/executor/manifests/agents/*.json` | `npm` / `npm-prefix` / `artifact` | 关（`enabled_when: explicit`） |
+| mcp | `manifests/mcp/<name>/server.json`（官方 Registry 形态） | `mcp` | 关 |
+| skill | `manifests/skills/<name>/SKILL.md`（Agent Skills 形态） | `skill` | 关 |
+
+- **agent**：`claude`（artifact，claude-agent-acp 包）、`qoder`（artifact，自带
+  node_modules 的 tar）、`codex`（`npm-prefix`，`codex-acp@2.12.0` 装到
+  `<state>/mcp/...` 之外的独立 prefix）。全部 `bootstrap_fatal: false`：装失败
+  只把该单元标 failed，pi/bridge 照常起。
+- **mcp**：清单就是 MCP Registry 的 `server.json`——反向域名 `name`、`version`、
+  `packages[]`（npm 包 + `environmentVariables` 只写名字）/`remotes[]`。
+  校验在 loader：名字必须反向域名、必须 ≥1 个 packages 或 remotes、transport
+  必须已知、环境变量条目**只允许 `name`/元数据**（出现 `value`/`default` 直接
+  拒绝），远端 URL 必须 https。installer 只写一份
+  `<state>/mcp/<slug>.json` 注册文件（命令 + 环境变量名 + `credentials:
+  staged+piauth`），**不启动进程、不写任何取值**；纯 remotes 的 server 不装包，
+  状态记 `configured`。
+- **skill**：`SKILL.md` **原样**落盘到 `<state>/skills/<name>/`（不解析、不改
+  frontmatter），同时写 `<state>/skills/index.json` 做三级渐进披露：
+  启动只读索引（name + ~100 token 描述 + 路径 + `estimated_tokens`），
+  需要时再 `load_skill_body()` 读全文。实测索引 35 token vs 全文 220 token。
+
+### 10.2 分层缓存
+
+- **共享 npm store**：`<state>/cache/npm`（可用 `EXECUTOR_NPM_CACHE` 覆盖），
+  所有租约共用；`npm_env()` 用 `env -i` 收敛 PATH/HOME 并只带
+  `npm_config_cache` / `prefer_offline` 等开关，不继承任何可能带凭据的环境。
+- **配置哈希键**：`unit_cache_key()` 对 profile + 每个单元的
+  `(name, kind, version, source, installer, sha)` 取 sha256。改任何清单 → 换键
+  （`<state>/cache/keys/<key>/`），但 store 跨键共享：换键后仍可能命中旧包。
+- **命中可观测**：installer 用前缀区分来源——`cache-hit:`（复用共享 store）、
+  `cached:` / `configured`（本地已装）、`installed:` / 下载（真做活）。
+  loader 折算成每单元 `cache: store_hit|local_hit|miss|na`，写
+  `state.json` 的 `cache` 段（`key`/`npm_cache`/`hit_rate`/计数/`runs`）并累加到
+  `<state>/cache/cache-stats.json`（按 key 分桶，跨租约累计），同时输出
+  `__EXECUTOR_CACHE__ {...}` 证据行。
+- **warm-up**：`executor.yaml` 的 `warmup.profiles`（默认 `[default]`）+ loader
+  `warmup()`；`EXECUTOR_WARMUP=1` 时 bootstrap 只预装这些 profile、不启 bridge，
+  并输出 `__EXECUTOR_WARMUP__ {...}`。调度器不需要知道这件事。
+- **跨租约持久化**：本阶段只落在租约自己的盘（`/work/.executor`），没有
+  新建外部存储；要跨 runtime 回收真正持久，需另开任务（见 BACKTEST-phase5.md）。
+
+### 10.3 与 Phase 1 的行为差异
+
+- 失败不再冒泡成“装载器报错”，仍按单元降级；但 pi 的 node 版本判定修了一个
+  真 bug：loader 传的是 `facts` 映射，旧 `npm_installer(unit, node_version)` 把
+  映射当字符串 `.split()`，导致 pi 在 baseline 上直接 failed/硬失败
+  （`AttributeError: 'dict' object has no attribute 'split'`）。现在 installer 统一
+  用 `_node_version_of(facts)` 兼容映射与字符串两种入参。
+- artifact 载体关闭（`EXECUTOR_ARTIFACTS_ENABLED=0`）时，`artifacts/` 段连清单
+  都不下发（`_drop_artifact_manifests`），artifact installer 直接返回 `skipped`，
+  避免“禁用了却还带着 sha、只是没执行”。
