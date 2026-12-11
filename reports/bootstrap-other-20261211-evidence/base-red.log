@@ -1,0 +1,65 @@
+FF                                                                       [100%]
+=================================== FAILURES ===================================
+_____ LeaseManagerTest.test_bootstrap_failure_signature_survives_long_logs _____
+
+self = <test_executor_lease.LeaseManagerTest testMethod=test_bootstrap_failure_signature_survives_long_logs>
+
+    def test_bootstrap_failure_signature_survives_long_logs(self):
+        # 签名来源（非自造）：reports/bootstrap-sha-hardfail-merge-20261207.md:63。
+        # 长前缀/长 stderr 只是填充，用来复现 MAX_ERROR_CHARS 截断；签名本身取自仓内报告。
+        signature_line = (
+            "__BRIDGE_ERROR__ artifact 安装硬失败: fake-adapter:fatal-sha-mismatch "
+            "expected=… actual=…"
+        )
+    
+        def fake_execute(proxy_url, proxy_token, kernel_id, code, *, timeout,
+                         access_token, endpoint):
+            if "__BRIDGE_BOOTSTRAP__" in code:
+                return (
+                    ("prefix-line\n" * 500) + signature_line + "\n",
+                    ("Traceback (most recent call last):\n"
+                     '  File "<ipython>", line 1, in <module>\n'
+                     "TypeError: object of ty\n") * 200,
+                    1,
+                )
+            return "", "", 0
+    
+        self.mgr.execute_code = fake_execute
+        rec = self.mgr.create("primary", async_=False)
+        self.assertEqual(rec["status"], el.LEASE_FAILED)
+        self.assertIn(signature_line, rec["error"])
+        head = rec["error"].split("stdout=", 1)[0]
+>       self.assertIn(signature_line, head, "签名必须留在 error 头部而非被截断丢失")
+E       AssertionError: '__BRIDGE_ERROR__ artifact 安装硬失败: fake-adapter:fatal-sha-mismatch expected=… actual=…' not found in 'RuntimeError: bootstrap 失败：' : 签名必须留在 error 头部而非被截断丢失
+
+tests/test_executor_lease.py:524: AssertionError
+_______ ControllerTest.test_bootstrap_cell_error_is_retryable_not_other ________
+
+self = <test_rotation_controller.ControllerTest testMethod=test_bootstrap_cell_error_is_retryable_not_other>
+
+    def test_bootstrap_cell_error_is_retryable_not_other(self):
+        # 签名来源（非自造）：reports/bootstrap-sha-hardfail-merge-20261207.md:63。
+        signature = (
+            "__BRIDGE_ERROR__ artifact 安装硬失败: fake-adapter:fatal-sha-mismatch "
+            "expected=… actual=…"
+        )
+        rows = [
+            lease_row(
+                "F4", "primary", "colab-a", status=rot.FAILED,
+                started=None, finished=NOW - 5, error=signature,
+            )
+        ]
+        ctl = self._controller(FakeLeaseManager())
+        ctl._update_bringup_backoff(NOW, ctl._lease_views(rows))
+>       self.assertEqual(ctl._bootstrap_failure_counts["bootstrap_cell_error"], 1)
+                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       KeyError: 'bootstrap_cell_error'
+
+tests/test_rotation_controller.py:1361: KeyError
+------------------------------ Captured log call -------------------------------
+WARNING  colab_lab.rotation:rotation_controller.py:2496 rotation bringup backoff account=primary failures=1 delay_s=60.0 lease=F4
+WARNING  colab_lab.rotation:rotation_controller.py:3013 rotation alert kind=bootstrap_failed_other msg=账号 primary bootstrap 失败（other，同类第 1 次，总第 1 次），退避 60s，lease=F4
+=========================== short test summary info ============================
+FAILED tests/test_executor_lease.py::LeaseManagerTest::test_bootstrap_failure_signature_survives_long_logs
+FAILED tests/test_rotation_controller.py::ControllerTest::test_bootstrap_cell_error_is_retryable_not_other
+2 failed in 0.69s

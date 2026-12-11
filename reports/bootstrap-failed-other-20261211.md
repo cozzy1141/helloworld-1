@@ -63,3 +63,25 @@
 **主导机制判定：** 可达样本中“带 `__BRIDGE_ERROR__` 但因尾部截断落 `other`”占可达 `other` 样本的 2/3（artifact sha / disk-gate），另 1/3 是 allocate 外部失败；生产 112 次分布仍不可得（见 2.2）。因此本刀修复的是**可确定复现的主导失败路径：错误签名在采集阶段被掩盖 → 无法分类**，并把 cell 内确定失败转成明确可重试分类；不是放宽超时/退避/跳过校验。
 
 **32bf479 预同步回归证据：** 未改 `ensure_git_credentials`、`ensure_git_credentials_source`、`_sync_git_credentials`；`GitCredPresyncHardenTest` 5 条（`test_create_blocked_when_source_missing`、`test_create_blocked_when_source_is_empty`、`test_create_stages_source_when_present`、`test_sync_strict_raises_after_source_removed`、`test_bootstrap_rechecks_source_before_allocate`）在分支 targeted 套件全绿，其中 `test_create_stages_source_when_present` 断言预同步 cell 在 bootstrap cell 之前、`test_bootstrap_rechecks_source_before_allocate` 断言源头复核早于 allocate。`tests/test_bootstrap_credstage.py::test_colab_lease_bootstrap_embeds_staging_once_and_compiles` 同绿。预同步仍由 32bf479 路径提供，cell 内硬关卡保留未降级。
+
+## 块 4 — 任务三：确定性回归 / 双侧 rc / 对称差
+
+- 双侧绝对路径：BASE=`/work/bootstrap-other-baseline-20261211103325`（detached @ `604652b...`）；BRANCH=`/work/bootstrap-other-20261211102640`（分支 @ `d1d7e4a...`）。证据日志在 BRANCH 下 `reports/bootstrap-other-20261211-evidence/`。
+- 新用例 nodeid：`tests/test_executor_lease.py::LeaseManagerTest::test_bootstrap_failure_signature_survives_long_logs`（签名来源 `reports/bootstrap-sha-hardfail-merge-20261207.md:63`）；`tests/test_rotation_controller.py::ControllerTest::test_bootstrap_cell_error_is_retryable_not_other`（同源）。长前缀仅为截断填充。
+- **Red（预期失败，非脚本错误）**：把两条新用例文件复制到 BASE 代码上跑，`BASE_RED_RC=1`，`2 failed`。失败形态：executor 用例 `AssertionError`，BASE 的 `error` 头部只有 `RuntimeError: bootstrap 失败：`（签名被尾巴截断完全吞掉）；controller 用例 `KeyError: 'bootstrap_cell_error'`（功能缺失）。pytest 已正常收集执行，非路径/脚本错误。日志：`/work/bootstrap-other-20261211102640/reports/bootstrap-other-20261211-evidence/base-red.log`。
+- **Green**：BRANCH 同两条 nodeid，`BRANCH_GREEN_RC=0`，`2 passed in 0.35s`。日志：`/work/bootstrap-other-20261211102640/reports/bootstrap-other-20261211-evidence/branch-green.log`。
+- **共享定向套件显式 rc**：BASE `BASE_TARGETED_RC=0`（293 passed, 23 subtests）；BRANCH `BRANCH_TARGETED_RC=0`（296 passed, 23 subtests；多出的 3 条为本刀新用例/双类继承）。失败集两侧均为空，对称差 0。
+- **全量套件（detached + 轮询日志，非前台阻塞）**：BASE `25 failed, 1667 passed, 1 skipped ... in 867.44s`；BRANCH `25 failed, 1670 passed, 1 skipped ... in 865.28s`。双侧 pytest 均 rc=1（由 25 failed 的 pytest 退出语义确定；后台 wrapper 未另写 rc 文件，故另以上方显式 rc 的定向套件交叉验证）。日志：`.../base-full.log`、`.../branch-full.log`。
+
+### 4.1 失败签名分布表（双侧 + 对称差；可达样本，非生产 112 次全量）
+
+| 签名（来源见 2.2） | BASE kind | BRANCH kind | 对称差 |
+| --- | --- | --- | --- |
+| `bootstrap 失败：无 live kernel，无法校验 git staging` | `no_live_kernel` | `no_live_kernel` | — |
+| `git_staging_missing: ls_remote_rc=128` | `staging_failed` | `staging_failed` | — |
+| `__BRIDGE_ERROR__ gitcred staging failed: RuntimeError: gitcred staging missing...` | `staging_failed` | `staging_failed` | — |
+| `RuntimeError: allocate 412` | `other` | `other` | — |
+| `__BRIDGE_ERROR__ BLOCKED: /work 可用 14.08 GiB < 20.00 GiB...` | `other` | `bootstrap_cell_error` | 类别迁移（可重试） |
+| `__BRIDGE_ERROR__ artifact 安装硬失败: fake-adapter:fatal-sha-mismatch...` | `other` | `bootstrap_cell_error` | 类别迁移（可重试） |
+
+- 全量失败 nodeid 对称差：BASE_ONLY=`[]`，BRANCH_ONLY=`[]`，`symdiff_n=0`（25 vs 25，均环境性缺依赖等既有失败）；机器可读结果 `.../full-suite-symdiff.json`。生产 112 次首末时间/占比仍缺，待控制面补 2.2 所列字段；本 lane 未编造。
