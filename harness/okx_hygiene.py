@@ -17,8 +17,9 @@
    git status 干净，物理字节不复制）。lane 得到隔离可写工作区，
    但 objects 与 data/market 全租约只有一份。
 2. 启动前磁盘检查：``check_free_space()``（默认 <20 GiB 即 BLOCKED），
-   在 ``clone_lane()`` 第一步调用；bootstrap 也内嵌同阈值预检（见
-   ``colab_templates._BOOTSTRAP_TEMPLATE`` 的 ``okx_disk_preflight``）。
+   只在 OKX lane 的派发入口 ``clone_lane()`` 第一步调用；bootstrap **不再**
+   内嵌同阈值预检（2026-12-11 #43：门放错层，非 OKX 租约被 /work 余量整条拒掉）。
+   因此非 OKX lane 不经过这里，不会因 /work 大小被拒；OKX lane 阈值不变。
 3. 结束清理：``finish_lane()`` / ``sweep()`` 只删本模块在
    ``/work/.okx-lanes/`` 下登记且带 marker 的隔离 clone；
    常驻 ``/work/<repo>``、``/work/ref`` 与凭据目录永不触碰。
@@ -156,22 +157,30 @@ def prepare_shared(
     data = data_root / "market"
 
     src = Path(mirror_src) if mirror_src else None
-    if src is None:
+    mirror_missing = not (mirror / "HEAD").exists()
+    data_missing = not data.is_dir()
+    # 只在确实需要建 mirror/data 时才要求源仓：mirror 与 data 都已存在时
+    # 本函数是纯幂等返回（此前会因源仓不可达而先报错，违背“幂等”契约）。
+    if src is None and (mirror_missing or data_missing):
         for cand in LEGACY_DATA_SOURCES:
             if (Path(cand) / ".git").exists():
                 src = Path(cand)
                 break
-    if src is None or not (src / ".git").exists():
+    if src is not None and not (src / ".git").exists():
+        src = None
+    if mirror_missing and src is None:
         raise RuntimeError("找不到可用的 %s 源仓库（只读复核用）" % repo)
 
-    if not (mirror / "HEAD").exists():
+    if mirror_missing:
         _run(["git", "clone", "--bare", "--local", str(src), str(mirror)], runner)
     if not (mirror / "HEAD").exists():
         raise RuntimeError("bare mirror 未生成：%s" % mirror)
 
-    if not (data / ".gitkeep").exists() and not data.is_dir():
-        source_data = Path(data_src) if data_src else src / "data" / "market"
-        if not source_data.is_dir():
+    if data_missing:
+        source_data = Path(data_src) if data_src else (
+            src / "data" / "market" if src is not None else None
+        )
+        if source_data is None or not source_data.is_dir():
             raise RuntimeError("共享 data/market 源不存在：%s" % source_data)
         data_root.mkdir(parents=True, exist_ok=True)
         _run(["cp", "-al", str(source_data) + "/.", str(data) + "/"], runner)
@@ -187,8 +196,10 @@ def prepare_shared(
     return {
         "mirror": str(mirror),
         "shared_data": str(data),
-        "source_repo": str(src),
-        "source_data": str(data_src or (src / "data" / "market")),
+        "source_repo": str(src) if src is not None else "",
+        "source_data": str(data_src) if data_src else (
+            str(src / "data" / "market") if src is not None else ""
+        ),
     }
 
 
@@ -210,6 +221,9 @@ def clone_lane(
     prepare: bool = True,
 ) -> dict[str, Any]:
     """一次新 lane clone：先查磁盘，再共享 objects + sparse checkout + 共享数据。
+
+    磁盘闸门只在这里（OKX lane 派发层）执行，是 20 GiB /work 门的唯一落点；
+    租约 bootstrap 不再检查 /work，非 OKX lane 不会被误拒。
 
     返回 ``free_before_gib`` / ``free_after_gib`` 供实测增量占用。
     """

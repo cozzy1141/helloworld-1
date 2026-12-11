@@ -119,17 +119,22 @@ def test_sweep_only_removes_registered_expired_lanes(tmp_path: Path, fake_repo: 
     assert (lane_root / "okx-fresh").is_dir() and outsider.is_dir()
 
 
-def test_bootstrap_renders_preflight_before_any_clone():
+def test_bootstrap_sweeps_lanes_but_holds_no_disk_gate():
     cfg = el.LeaseConfig()
     code = el.build_bootstrap(cfg, "fake-token")
     compile(code, "<bootstrap>", "exec")
-    assert "OKX_MIN_FREE_GIB = 20.0" in code
-    assert "def okx_disk_preflight(path=OKX_WORK_DIR, usage_fn=None):" in code
+    # 2026-12-11 #43：20 GiB /work 门已下移到 lane 派发层（okx_hygiene.clone_lane），
+    # 租约 bootstrap 不得再因 /work 余量拒绝整条租约。
+    assert "okx_disk_preflight" not in code
+    assert "OKX_WORK_DIR" not in code
+    assert "OKX_MIN_FREE_GIB" not in code
+    assert "disk_usage" not in code
+    assert "__BRIDGE_DISK_PREFLIGHT__" not in code
+    assert "BLOCKED" not in ct._BOOTSTRAP_TEMPLATE
+    # 回收仍留在 bootstrap（无磁盘门）。
     assert "def okx_lane_sweep():" in code
-    assert code.index("disk_preflight = okx_disk_preflight()") < code.index("node_version = expose_node()")
-    assert "__BRIDGE_DISK_PREFLIGHT__" in code
+    assert code.index("lane_sweep = okx_lane_sweep()") < code.index("node_version = expose_node()")
     assert "__BRIDGE_OKX_LANE_SWEEP__" in code
-    assert "BLOCKED" in ct._BOOTSTRAP_TEMPLATE
 
 
 def test_safe_lane_dir_rejects_resident_repo_and_traversal(tmp_path: Path):

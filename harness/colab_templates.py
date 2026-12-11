@@ -152,9 +152,6 @@ ARTIFACTS = @@ARTIFACTS@@
 LINKS = @@LINKS@@
 REAP_ENFORCE = @@REAP_ENFORCE@@
 REAP_MIN_AGE = @@REAP_MIN_AGE@@
-OKX_MIN_FREE_GIB = @@OKX_MIN_FREE_GIB@@
-#: OKX 磁盘闸门探测路径；新租约上可能尚未创建（存在才检查，缺失则跳过）。
-OKX_WORK_DIR = "/work"
 OKX_LANE_TTL_S = @@OKX_LANE_TTL_S@@
 ''' + _GIT_CRED_STAGE_TEMPLATE + r'''
 
@@ -174,34 +171,6 @@ def sha256_file(path):
 def fail(msg):
     print("__BRIDGE_ERROR__", msg)
     raise SystemExit(1)
-
-
-def okx_disk_preflight(path=OKX_WORK_DIR, usage_fn=None):
-    """OKX lane 启动前磁盘闸门：<20 GiB 直接 BLOCKED（2026-12-10 磁盘写满）。
-
-    与 harness/okx_hygiene.check_free_space 同阈值；bootstrap 阶段先拦，
-    lane 自己 clone 前还会再查一次（防止 bootstrap 与 clone 之间被别的 lane 写满）。
-
-    ``path`` 不存在（新租约上 /work 还没建）时**跳过**检查并返回
-    ``skipped=True``：此时无从判断余量，绝不能因为探测失败杀死 bootstrap
-    （2026-12-10 回归：FileNotFoundError 直接 SystemExit）。目录存在时行为
-    完全不变——余量不足仍然明确 BLOCKED。
-    """
-    usage = usage_fn or shutil.disk_usage
-    try:
-        free = usage(path).free / (1024.0 ** 3)
-    except (FileNotFoundError, NotADirectoryError):
-        print("__BRIDGE_INFO__ OKX 磁盘预检跳过：%s 不存在（新租约尚未创建）" % path)
-        return {"path": str(path), "free_gib": None,
-                "min_free_gib": OKX_MIN_FREE_GIB, "ok": True,
-                "skipped": True, "reason": "path-missing"}
-    except OSError as exc:
-        fail("BLOCKED: %s 可用空间探测失败: %s" % (path, exc))
-    if free < OKX_MIN_FREE_GIB:
-        fail("BLOCKED: %s 可用 %.2f GiB < %.2f GiB，拒绝启动 OKX lane"
-             % (path, free, OKX_MIN_FREE_GIB))
-    return {"path": str(path), "free_gib": round(free, 3),
-            "min_free_gib": OKX_MIN_FREE_GIB, "ok": True, "skipped": False}
 
 
 def okx_lane_sweep():
@@ -906,9 +875,9 @@ def start_bridge():
 
 
 assert_cpu()
-# OKX 大仓磁盘闸门 + lane 残留回收：必须在任何 clone/下载之前执行。
-disk_preflight = okx_disk_preflight()
-print("__BRIDGE_DISK_PREFLIGHT__", json.dumps(disk_preflight, sort_keys=True))
+# OKX lane 残留回收：必须在任何 clone/下载之前执行。磁盘闸门**不在**
+# bootstrap 层：20 GiB /work 门只属于 OKX lane，已下移到 lane 派发层
+# harness/okx_hygiene.clone_lane（check_free_space），非 OKX lane 不受影响。
 lane_sweep = okx_lane_sweep()
 print("__BRIDGE_OKX_LANE_SWEEP__", json.dumps(lane_sweep, sort_keys=True))
 node_version = expose_node()
@@ -938,7 +907,6 @@ print("__BRIDGE_ARTIFACTS__", json.dumps(artifact_state, sort_keys=True))
 print("__BRIDGE_LINKS__", links_made)
 print("__BRIDGE_CLEANUP__", cleaned)
 print("__BRIDGE_REAP__", json.dumps(reap_state, sort_keys=True))
-print("__BRIDGE_DISK_PREFLIGHT__", json.dumps(disk_preflight, sort_keys=True))
 print("__BRIDGE_OKX_LANE_SWEEP__", json.dumps(lane_sweep, sort_keys=True))
 print("__BRIDGE_BOOTSTRAP__ ok")
 '''

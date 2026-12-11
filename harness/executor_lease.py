@@ -411,8 +411,11 @@ class LeaseConfig:
     #: 且存活超过 min_age”的已知 adapter，不碰会话进程树。
     reap_enforce: bool = False
     reap_min_age_s: int = 900
-    #: OKX 大仓 lane 的磁盘闸门（GiB）与隔离 clone 过期回收年龄：
-    #: 渲染进 bootstrap 的 okx_disk_preflight / okx_lane_sweep。
+    #: OKX 大仓 lane 的隔离 clone 过期回收年龄（bootstrap 的 okx_lane_sweep）。
+    #: 20 GiB /work 磁盘闸门**不在这里**：它只属于 OKX lane，已下移到 lane
+    #: 派发层 ``okx_hygiene.clone_lane`` / ``check_free_space``，bootstrap
+    #: 不再因租约侧 /work 余量拒绝整条租约（2026-12-11 #43）。
+    #: ``okx_min_free_gib`` 保留仅为兼容已有配置键，不再渲染进 bootstrap。
     okx_min_free_gib: float = 20.0
     okx_lane_ttl_s: int = 6 * 3600
     bootstrap_timeout_s: int = BOOTSTRAP_TIMEOUT_S
@@ -1010,7 +1013,6 @@ def build_bootstrap(
             "LINKS": manifest.get("links") or [],
             "REAP_ENFORCE": bool(cfg.reap_enforce),
             "REAP_MIN_AGE": int(cfg.reap_min_age_s),
-            "OKX_MIN_FREE_GIB": float(getattr(cfg, "okx_min_free_gib", 20.0)),
             "OKX_LANE_TTL_S": int(getattr(cfg, "okx_lane_ttl_s", 6 * 3600)),
             "BOOTSTRAP_BLOCKING_DEFAULT": bool(cfg.bootstrap_blocking),
             "RUNTIME_ID": lease_id,
