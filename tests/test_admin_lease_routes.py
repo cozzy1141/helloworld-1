@@ -60,7 +60,12 @@ class FakeRuntime:
         self, proxy_url, proxy_token, kernel_id, code, *, timeout, access_token, endpoint
     ):
         if "__BRIDGE_PROBE__" in code:
-            return 'probe\n__BRIDGE_PROBE__ {"alive": true}\n', "", 0
+            return (
+                'probe\n__BRIDGE_PROBE__ {"alive": true, "serve_alive": true}\n'
+                '__BRIDGE_PI_PROBE__ {"ok": true, "missing": false, "version": "1.8.0", '
+                '"expected": "1.8.0", "warning": "", "repair_attempted": false, '
+                '"repair": "", "repair_ok": false}\n'
+            ), "", 0
         if "__BRIDGE_KILLED__" in code:
             return "__BRIDGE_KILLED__ 1\n", "", 0
         self.execs.append(code)

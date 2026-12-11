@@ -36,6 +36,11 @@ EVENT_DRAINING = "draining"              # 主动排空开始
 EVENT_DEATH = "death"                    # 终态：退休/丢失
 EVENT_MOUNT_RECOVERED = "mount_recovered"  # 控制器检出 serve 未挂载并有界回收（介入事件，非自然死亡）
 EVENT_SUCCESSOR = "successor_start"      # 接班租约已起（写在旧租约上）
+EVENT_PI_MISSING = "pi_missing"          # 探活发现 /usr/local/bin/pi 缺失或不可执行
+EVENT_PI_VERSION_MISMATCH = "pi_version_mismatch"  # pi 可执行但版本与 bootstrap PI_VERSION 不一致
+EVENT_PI_REPAIRED = "pi_repaired"        # 原地重装 pi 成功，租约恢复
+EVENT_PI_REPAIR_FAILED = "pi_repair_failed"  # 原地重装 pi 失败，继续走失败计数/轮换
+EVENT_PI_DEGRADED = "pi_degraded"        # 因 pi 缺失/重装失败被标 degraded
 
 PROVIDERS = ("kaggle", "colab", "modelscope")
 
