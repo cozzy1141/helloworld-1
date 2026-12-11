@@ -87,6 +87,9 @@ type Config struct {
 	// LeaseGrace 为 true 时，colab 组允许缺省 lease 标识的注册（仅告警），供执行端
 	// 升级的过渡窗口使用；lease 标识存在但不符时仍然拒绝。
 	LeaseGrace bool
+	// RegisterDedupeWindow 是注册幂等键的去重窗口；<=0 取
+	// DefaultRegisterDedupeWindow（2 分钟）。只有带 id_key 的新执行端参与。
+	RegisterDedupeWindow time.Duration
 	// RegisterPaths 是额外的注册端点路径（按 provider 推导的
 	// /v1/tunnel/register-<provider>）。默认 RegisterPath 始终注册；
 	// 这里列出的路径与默认路径指向同一个 handleRegister。空 = 只有默认路径
@@ -185,6 +188,12 @@ type Server struct {
 	dead    map[string]DeadInfo      // 异常断开、尚未重新注册的执行端（ROOTFIX-L2）
 	slots   map[string]chan struct{} // 每后端的连接配额
 	rejects map[string]rejectInfo    // 后端名 -> 最近一次 REGISTER 被拒原因（"" = 握手期）
+	regs    map[string]regRecord     // 后端名 -> 最近一次接受的注册（幂等键 / runID / fence）
+
+	// 阶段 3 fencing：generation 进程内全局单调；streamDrops 统计顶替/断联
+	// 期间被杀的流，测试用它区分“drain”与“RST”。
+	nextGeneration atomic.Uint64
+	streamDrops    atomic.Uint64
 
 	// 动态后端：specMu 保护 specs/listeners，不与上面的 agents 锁混用，
 	// 避免「关监听」时阻塞注册/转发。
@@ -208,6 +217,14 @@ type agent struct {
 	mux    *tunnel.Mux
 	remote string
 	since  time.Time
+
+	// fence 是本次注册的持有凭证：(全局单调 generation, 随机 token)。
+	// 关闭/注销/转发都要带它，relay 在 mu 下原子比对，旧持有者写回被拒。
+	fence fence
+	// runID 是 frp 风格实例身份：同实例重连可顶替，不同实例同名拒绝。
+	// idKey 是 NATS 风格幂等键，2 分钟内重复请求按去重处理。
+	runID string
+	idKey string
 
 	// retiring 标记这条隧道已被同名新注册顶替、正在 drain 旧流。
 	// handleConn 取到旧 agent 时会重新解析到当前 agent，避免顶替竞态里
@@ -515,21 +532,11 @@ func (s *Server) detachBackend(name string) {
 	delete(s.slots, name)
 	ag := s.agents[name]
 	delete(s.agents, name)
+	delete(s.regs, name)
 	s.mu.Unlock()
 	if ag != nil {
-		s.closeAgent(ag, "backend-removed")
+		s.closeDetached(ag, "backend-removed")
 	}
-}
-
-// closeAgent 标记关闭原因后关闭隧道。原因会写进 DISCONNECT 分类日志，
-// 计划内关闭（运维/顶替/退出）不会产生死亡信号。
-func (s *Server) closeAgent(ag *agent, reason string) {
-	s.mu.Lock()
-	if ag.closed == "" {
-		ag.closed = reason
-	}
-	s.mu.Unlock()
-	ag.mux.Close()
 }
 
 // retireAgent 回收被同名新注册顶替的旧隧道。
@@ -544,11 +551,14 @@ func (s *Server) retireAgent(ag *agent) {
 	}
 	if ag.mux.Err() != nil {
 		// 旧隧道已经死了，它的 Done goroutine 会记 DISCONNECT；这里只回收资源。
-		ag.mux.Close()
+		s.closeDetached(ag, "replaced-dead")
 		return
 	}
+	// 在启动 goroutine 前读一次轮询间隔：单测在 Cleanup 里恢复这个全局变量，
+	// goroutine 里再读会与 Cleanup 写竞争。
+	poll := retirePollInterval
 	go func() {
-		t := time.NewTicker(retirePollInterval)
+		t := time.NewTicker(poll)
 		defer t.Stop()
 		for {
 			select {
@@ -565,7 +575,7 @@ func (s *Server) retireAgent(ag *agent) {
 			// Streams==0 且旧隧道再也不会接新流，可以安全关闭。
 			s.cfg.Logf("REGISTER-RETIRE name=%s old_remote=%s streams=0（旧隧道已排空，关闭）",
 				ag.name, ag.remote)
-			ag.mux.Close()
+			s.closeDetached(ag, "replaced-drained")
 			return
 		}
 	}()
@@ -998,6 +1008,7 @@ func New(cfg Config) *Server {
 		agents:        make(map[string]*agent),
 		dead:          make(map[string]DeadInfo),
 		rejects:       make(map[string]rejectInfo),
+		regs:          make(map[string]regRecord),
 		slots:         make(map[string]chan struct{}, len(cfg.Backends)),
 		specs:         make(map[string]string, len(cfg.Backends)),
 		listeners:     make(map[string]net.Listener, len(cfg.Backends)),
@@ -1112,6 +1123,12 @@ type registerMsg struct {
 	Sig   string `json:"sig"`
 	Mux   int    `json:"mux,omitempty"`
 	Lease string `json:"lease,omitempty"`
+
+	// 阶段 3 新增（老执行端不发，行为保持旧语义）：RunID 是 frp 风格实例
+	// 身份，同一实例重连才允许顶替同名隧道；IDKey 是 NATS 风格幂等键，
+	// 2 分钟内同键请求去重为无操作。
+	RunID string `json:"run_id,omitempty"`
+	IDKey string `json:"id_key,omitempty"`
 }
 
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
@@ -1188,6 +1205,55 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	if v2 {
 		ack += " mux=2"
 	}
+
+	// 阶段 3：先分配 fencing 凭证，再在 mu 下原子完成准入判定 + 提交。
+	// 生成 token 失败是服务端瞬时错误：拒绝本次注册，不碰现有持有者。
+	f, err := s.newFence()
+	if err != nil {
+		s.noteReject(msg.Name, "fencing token 生成失败: "+err.Error())
+		s.cfg.Logf("REGISTER fence name=%s: %v", msg.Name, err)
+		s.logLifecycle("error", "error", msg.Name, "registration rejected: fence token failure")
+		ws.Close()
+		return
+	}
+	d := s.admitRegister(msg.Name, msg.RunID, msg.IDKey, now, f)
+	switch d.action {
+	case registerDedupe:
+		ack += fmt.Sprintf(" gen=%d dedupe=1 noop=1", d.gen)
+		_ = ws.SetWriteDeadline(now.Add(10 * time.Second))
+		_ = ws.WriteMessage(websocket.TextMessage, []byte(ack))
+		ws.Close()
+		s.cfg.Logf("REGISTER-DEDUP name=%s key=%s gen=%d window=%s",
+			msg.Name, msg.IDKey, d.gen, s.dedupeWindow())
+		s.logLifecycle("register", "info", msg.Name, "duplicate registration in dedupe window; no tunnel replacement")
+		return
+	case registerNoop:
+		ack += fmt.Sprintf(" gen=%d noop=1", d.gen)
+		_ = ws.SetWriteDeadline(now.Add(10 * time.Second))
+		_ = ws.WriteMessage(websocket.TextMessage, []byte(ack))
+		ws.Close()
+		s.cfg.Logf("REGISTER-NOOP name=%s runid=%s gen=%d reason=healthy-tunnel", msg.Name, msg.RunID, d.gen)
+		s.logLifecycle("register", "info", msg.Name, "healthy tunnel already registered; same-name re-registration is a no-op")
+		return
+	case registerReject:
+		s.noteReject(msg.Name, d.reason)
+		s.cfg.Logf("REGISTER-ID-REJECT name=%s runid=%s current_runid=%s gen=%d: %s",
+			msg.Name, msg.RunID, s.agentRunID(msg.Name), d.gen, d.reason)
+		s.logLifecycle("error", "error", msg.Name, "registration rejected: instance identity mismatch")
+		ws.Close()
+		return
+	}
+
+	// 接受注册：ack 把本次凭证回给执行端，便于它随后用相同 token/generation
+	// 做 compare-and-delete（关闭/注销），旧持有者拿不到这对值。
+	// ack 写完才建 Mux：Mux 自带 pingLoop 会写同一条 WS，提前建会与 ack 写竞争。
+	// 老执行端（不带身份字段）看到的 ack 必须与旧 relay 逐字一致。
+	if msg.RunID != "" || msg.IDKey != "" {
+		ack += fmt.Sprintf(" gen=%d token=%s", f.generation, f.token)
+		if msg.RunID != "" {
+			ack += " runid=" + msg.RunID
+		}
+	}
 	_ = ws.SetWriteDeadline(now.Add(10 * time.Second))
 	if err := ws.WriteMessage(websocket.TextMessage, []byte(ack)); err != nil {
 		s.noteReject(msg.Name, "注册应答写入失败: "+err.Error())
@@ -1196,7 +1262,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		ws.Close()
 		return
 	}
-
+	_ = ws.SetWriteDeadline(time.Time{})
 	opt := s.cfg.Tunnel
 	opt.V2 = v2
 	ag := &agent{
@@ -1204,21 +1270,25 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		mux:    tunnel.NewWithOptions(ws, false, opt), // relay 侧主动 Open 流
 		remote: ws.RemoteAddr().String(),
 		since:  now,
+		fence:  f,
+		runID:  msg.RunID,
+		idKey:  msg.IDKey,
 	}
-	s.mu.Lock()
-	old := s.agents[msg.Name]
-	if old != nil {
-		// 先挂 retiring 再换 map：在途的 handleConn 取到旧 agent 后会重取新的。
-		old.retiring.Store(true)
+	old, ok := s.commitRegister(msg.Name, msg.RunID, msg.IDKey, now, f, ag)
+	if !ok {
+		s.closeDetached(ag, "register-fenced")
+		return
 	}
-	s.agents[msg.Name] = ag
-	// 注册成功即清掉该后端上一次的拒绝记录，状态文件只保留“最近一次失败”。
-	delete(s.rejects, msg.Name)
-	s.mu.Unlock()
+	if old == nil && d.prev.runID != "" && d.prev.runID != msg.RunID {
+		// 旧隧道已经断开并摘牌：仍记一条顶替，便于把“1 次顶替 + N 次去重”
+		// 的风控效果直接数日志。
+		s.cfg.Logf("REGISTER-REPLACE name=%s old_runid=%s new_runid=%s gen=%d",
+			msg.Name, d.prev.runID, msg.RunID, f.generation)
+	}
 	if old != nil {
 		// 同名重连：新隧道接管新连接，但**不再无条件关掉旧隧道**。
-		// 旧注册方可能只是网络抖动后重连，旧隧道上的会话还活着；直接
-		// closeAgent 会给每条流发 RST，制造“一次重注册杀 N 条会话”的
+		// 旧注册方可能只是网络抖动后重连，旧隧道上的会话还活着；
+		// 直接 close 会给每条流发 RST，制造“一次重注册杀 N 条会话”的
 		// P0。这里改为 drain：旧隧道不再接新流，等它上面的流自然结束后
 		// 再关闭。只有已经死掉的旧隧道才立即回收。
 		// closedBy 先标为 replaced：drain 期间旧隧道若自己对端断开，也归
@@ -1353,7 +1423,16 @@ func (s *Server) ServeBackend(ln net.Listener, name string) {
 		if err != nil {
 			return
 		}
-		go s.handleConn(conn, s.backendForListener(ln, name))
+		backend := s.backendForListener(ln, name)
+		// 转发必须带 token + generation：在 accept 时快照当前持有者的凭证，
+		// handleConn 在 Open 流前原子比对；旧持有者的连接不得写回新隧道。
+		var f fence
+		s.mu.RLock()
+		if ag := s.agents[backend]; ag != nil {
+			f = ag.fence
+		}
+		s.mu.RUnlock()
+		go s.handleConn(conn, backend, f)
 	}
 }
 
@@ -1394,9 +1473,13 @@ func (s *Server) closeAll(reason string) {
 	s.agents = make(map[string]*agent)
 	s.mu.Unlock()
 	for _, a := range agents {
-		s.closeAgent(a, reason)
+		s.closeDetached(a, reason)
 	}
 }
+
+// StreamDrops 返回 relay 主动杀掉的流数量（RELAY-STREAM-DROP）。
+// 健康隧道顶替必须是 drain，这个计数在顶替前后都不应增长。
+func (s *Server) StreamDrops() uint64 { return s.streamDrops.Load() }
 
 const unavailable = "HTTP/1.1 503 Service Unavailable\r\n" +
 	"Content-Type: text/plain; charset=utf-8\r\n" +
@@ -1456,18 +1539,10 @@ func copyBuf(dst io.Writer, src io.Reader) {
 }
 
 // handleConn 把一条来自控制面的连接接到执行端的一条逻辑流上。
-func (s *Server) handleConn(conn net.Conn, name string) {
+func (s *Server) handleConn(conn net.Conn, name string, f fence) {
 	defer conn.Close()
 
-	s.mu.RLock()
-	ag := s.agents[name]
-	s.mu.RUnlock()
-	if ag != nil && ag.retiring.Load() {
-		// 顶替竞态：取 map 时正好换人，重新解析到新隧道。
-		s.mu.RLock()
-		ag = s.agents[name]
-		s.mu.RUnlock()
-	}
+	ag := s.agentForFence(name, f)
 	if ag == nil {
 		s.logEmpty(name)
 		refuse(conn)
@@ -1508,6 +1583,7 @@ func (s *Server) handleConn(conn net.Conn, name string) {
 		// 读到 EOF，不会关 doneCh。所以这一行只在“流异常死亡”时出现——
 		// 隧道/relay 一抖，同后端所有会话在同一秒各记一行，事后数行数
 		// 就能确认是不是集群断开、死了几个。
+		s.streamDrops.Add(1)
 		s.cfg.Logf("RELAY-STREAM-DROP backend=%s remote=%s err=%v", name, conn.RemoteAddr(), ag.mux.Err())
 		return
 	default:
