@@ -1610,3 +1610,91 @@ def test_register_name_collision_is_logged_once(tmp_path, capsys):
     # 冲突集合未变化：不重复刷屏。
     ctrl._log_register_collisions()
     assert capsys.readouterr().err == ""
+
+
+# —— 多槽位注册名自动判定（production max_concurrent>1 → 逐槽位唯一名） ——
+
+
+def test_multi_slot_account_auto_uses_per_slot_register_names(tmp_path):
+    """5 槽位账号必须逐槽位起名：共用裸 kaggle 时 relay 只能挂 1 条隧道。
+
+    这是“relay 18882 agents 恒为 1 / host 身份分钟级翻转”的代码级根因：
+    注册名由 lease_id 派生恒为裸 kaggle，5 个槽位后到顶替，只剩 1 个 agent。
+    """
+    account = make_account(tmp_path, max_concurrent=5)
+    ctrl, api, _ = make_ctrl(tmp_path, accounts=[account], channel="dataset")
+    assert ctrl.cfg.per_slot_register_names is None, "未设 env 时应为自动（三态 None）"
+    assert ctrl.cfg.per_slot_names_for(account) is True
+    recs = [
+        ctrl._start_lease(account, T0, slot=slot) for slot in range(5)
+    ]
+    assert all(rec is not None for rec in recs)
+    names = [rec["backend"] for rec in recs]
+    assert names == [
+        "kaggle-balsercamps",
+        "kaggle-balsercamps-2",
+        "kaggle-balsercamps-3",
+        "kaggle-balsercamps-4",
+        "kaggle-balsercamps-5",
+    ], names
+    assert len(set(names)) == 5, "多槽位注册名必须两两不同，否则 relay 只能留 1 个"
+    # 每份策略模板都必须有对应名字与独立后端端口（19018/19020-19023）。
+    ports = [_relay_template(name)["listen"]["backend"] for name in names]
+    assert ports == [19018, 19020, 19021, 19022, 19023]
+    claims = [json.loads(payload) for _ref, payload in api.dataset_created]
+    assert [c["register_name"] for c in claims] == names, "claim 下发名必须与租约行同名"
+
+
+def test_single_slot_account_keeps_bare_kaggle_by_default(tmp_path):
+    """单槽位部署行为不变：仍派生裸 kaggle（P1 白名单兼容）。"""
+    account = make_account(tmp_path, max_concurrent=1)
+    ctrl, api, _ = make_ctrl(tmp_path, accounts=[account], channel="dataset")
+    assert ctrl.cfg.per_slot_names_for(account) is False
+    rec = ctrl._start_lease(account, T0, slot=0)
+    assert rec is not None
+    assert rec["backend"] == "kaggle"
+    claims = [json.loads(payload) for _ref, payload in api.dataset_created]
+    assert [c["register_name"] for c in claims] == ["kaggle"]
+
+
+def test_explicit_env_switch_overrides_auto_decision(tmp_path, monkeypatch):
+    """env 显式开关压过自动判定：False 可退回单后端白名单，True 可强制逐槽位。"""
+    account = make_account(tmp_path, max_concurrent=5)
+    monkeypatch.setenv("KAGGLE_PER_SLOT_REGISTER_NAMES", "0")
+    ctrl, _api, _ = make_ctrl(tmp_path, accounts=[account], channel="dataset")
+    assert ctrl.cfg.per_slot_register_names is False
+    assert ctrl.cfg.per_slot_names_for(account) is False
+    rec = ctrl._start_lease(account, T0, slot=3)
+    assert rec is not None and rec["backend"] == "kaggle"
+
+    single = make_account(tmp_path, slug="solo", max_concurrent=1)
+    monkeypatch.setenv("KAGGLE_PER_SLOT_REGISTER_NAMES", "1")
+    ctrl2, _api2, _ = make_ctrl(tmp_path / "b", accounts=[single], channel="dataset")
+    assert ctrl2.cfg.per_slot_register_names is True
+    assert ctrl2.cfg.per_slot_names_for(single) is True
+    rec2 = ctrl2._start_lease(single, T0, slot=2)
+    assert rec2 is not None and rec2["backend"] == "kaggle-solo-3"
+
+
+def test_invalid_env_value_falls_back_to_auto(tmp_path, monkeypatch):
+    account = make_account(tmp_path, max_concurrent=3)
+    monkeypatch.setenv("KAGGLE_PER_SLOT_REGISTER_NAMES", "maybe")
+    ctrl, _api, _ = make_ctrl(tmp_path, accounts=[account], channel="dataset")
+    assert ctrl.cfg.per_slot_register_names is None
+    assert ctrl.cfg.per_slot_names_for(account) is True
+
+
+def test_collision_hint_points_at_the_fix(tmp_path, capsys):
+    """裸名冲突日志要给出可执行提示（否则“agents 只有 1 个”只能干看）。"""
+    ctrl, _api, _ = make_ctrl(tmp_path, channel="dataset")
+    for slot in (0, 1):
+        rec = ctrl._start_lease(ctrl.accounts[0], T0, slot=slot)
+        assert rec is not None
+        rec["status"] = kl.LEASE_ACTIVE
+        ctrl.store.upsert(rec)
+    capsys.readouterr()
+    ctrl._log_register_collisions()
+    err = capsys.readouterr().err
+    assert "register_name_collision name=kaggle count=2" in err
+    assert "hint=shared_register_name" in err
+    assert "KAGGLE_PER_SLOT_REGISTER_NAMES" in err or "max_concurrent" in err
