@@ -1342,6 +1342,7 @@ def pick_account(
                 "reason": reason,
                 "granted_s": grant[1] if grant else 0.0,
                 "consecutive_failures": acc.consecutive_failures,
+                "cooldown_until": acc.cooldown_until,
                 "backoff_until": acc.backoff_until,
                 "backoff_failures": acc.backoff_failures,
                 "death_backoff_until": acc.death_backoff_until,
@@ -1368,7 +1369,18 @@ def pick_account(
         no_t4 = [a for a in usable if a.tier not in TIER_NO_SUCCESSOR]
         preferred = [a for a in no_t4 if a.tier in ("T1", "T2")]
         # 未知档位（""）在无 T1/T2 时按 T3 兜底处理，有 T1/T2 时让位。
-        usable = preferred if preferred else no_t4
+        kept = preferred if preferred else no_t4
+        # 档位门控是 _eligibility 之后的**静默**丢弃：被丢的账号在候选表里
+        # 仍写 ok=True，线上只能看到“没有可用账号”，查不到是 T4 被门控
+        # （2026-12-12 池子 2→1 调查）。这里把门控原因回填进候选行，
+        # 让逐账号资格日志能直接指出“档位门控”而不是“看似空闲”。
+        kept_slugs = {a.slug for a in kept}
+        for row in rows:
+            if row["ok"] and row["slug"] not in kept_slugs:
+                row["ok"] = False
+                row["reason"] = "档位门控：T4 仅探针级，不接班/不扩容"
+                row["blocked_by"] = "tier"
+        usable = kept
     # 跨账号优先：先按档位（T1 > T2 > T3 > T4，未知按 T3），再按连续失败/
     # 退避档位排，再按 starts 配额压力排（24h 启动次数越接近上限越靠后），
     # 最后才看 last_used/slug。这样首选账号在 bring-up 退避或 starts 吃紧
@@ -2143,6 +2155,7 @@ def _pool_scale_out(
     active: LeaseView | None,
     backend_load: dict[str, dict[str, Any]],
     unreachable: set[str] = frozenset(),
+    out: Plan | None = None,
 ) -> list[Any]:
     """扩容 1 台 pool（每 tick 最多 1 台）。
 
@@ -2187,6 +2200,9 @@ def _pool_scale_out(
         if lease.role == ROLE_POOL and lease.status in (FAILED, LOST) and lease.account
     }
     acc, rows = pick_account(now, cfg, accounts, leases, exclude=failed_pool_accounts)
+    if out is not None and rows:
+        # 候选评估表回填给逐账号资格日志（pool_no_account 时排障用）。
+        out.candidates = rows
     if acc is None:
         # 账号已经全部被 active/warm/pool 占满 = 池到自然上限，静默不扩；
         # 还有空闲账号但不可用（冷却/预算/停用）才值得告警。
@@ -2231,7 +2247,7 @@ def _apply_pool(
         return
 
     scale_out = _pool_scale_out(
-        now, cfg, accounts, leases, pool, out.active, backend_load, unreachable
+        now, cfg, accounts, leases, pool, out.active, backend_load, unreachable, out
     )
     if scale_out:
         out.actions += scale_out

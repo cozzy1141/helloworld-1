@@ -308,6 +308,21 @@ MAX_ACTION_HISTORY = 50
 #: rotation.json 里 rescue_outcomes 保留的最近条数（按 at 排序）。
 MAX_RESCUE_OUTCOMES = 20
 
+#: “想要账号但一个都没选中”的告警类型：这些 tick 才值得逐账号输出资格行。
+#: 其余告警（预算预警、端口迁移等）不触发资格明细，避免日志膨胀。
+ELIGIBILITY_LOG_KINDS = frozenset(
+    {
+        "min_serving_unmet",
+        "no_account",
+        "no_successor",
+        "pool_replace_no_account",
+        "pool_no_account",
+    }
+)
+#: 资格行去重/限频窗口：同一组“账号+原因类别”在该窗口内只输出一轮明细。
+#: 归一化原因里的剩余秒数/计数，避免每 tick 因数字变化重复刷屏。
+ELIGIBILITY_LOG_WINDOW_S = 900.0
+
 _LEASE_NAME_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")
 
 
@@ -1625,6 +1640,12 @@ class RotationController:
         #: 最近一次寿命估计的原始样本（毫秒级缓存，避免每 tick 重读大文件）。
         self._lifetime_cache: dict[str, Any] | None = None
         self._last_plan: dict[str, Any] | None = None
+        #: 资格行日志去重：最近一次输出的签名/时间与被抑制的轮数。
+        #: 只在“min_serving 未满足且无可用账号”时按 900s 窗口输出，防止
+        #: 重演 kaggle-controller.log 68M 的刷屏（2026-12-12）。
+        self._elig_log_sig: tuple[Any, ...] | None = None
+        self._elig_log_at: float = 0.0
+        self._elig_log_suppressed: int = 0
         self._action_history: list[dict[str, Any]] = []
         #: 已抢救过的租约 id（兜底与前 Stop 共用；持久化到状态文件）。
         self._rescued_leases: set[str] = set()
@@ -3015,6 +3036,99 @@ class RotationController:
             self._alerts = self._alerts[-MAX_ALERTS:]
         logger.warning("rotation alert kind=%s msg=%s", kind, text)
 
+    def _log_eligibility(self, now: float, plan: rot.Plan) -> None:
+        """min_serving 未满足且一个账号都没选中时，逐账号记录资格判定。
+
+        背景（2026-12-12）：``pick_account`` 的候选评估表只回填到
+        ``plan.candidates`` / 状态文件，从不进日志；线上出现“池子 2→1、
+        6 个账号看似空闲却被挡”时，运维只能看到一句“没有可用账号”，
+        看不到每个账号究竟卡在冷却/退避/预算/占号哪一项。
+
+        日志量必须可控：只在“想要账号但无可选账号”的 tick 输出，并按
+        “账号+原因类别”做 ``ELIGIBILITY_LOG_WINDOW_S`` 窗口去重（原因
+        里的秒数/计数先归一化成 ``#``，根因不变时不重复刷）；账号或
+        原因类别变化时立即重发。只写账号 slug/backend，不写任何凭据。
+        """
+        rows = [r for r in (plan.candidates or []) if isinstance(r, dict)]
+        if not rows:
+            return
+        if any(isinstance(a, rot.CreateLease) for a in plan.actions):
+            return  # 已选到账号，不需要逐账号明细
+        if not any(
+            isinstance(a, rot.Alert) and a.kind in ELIGIBILITY_LOG_KINDS
+            for a in plan.actions
+        ):
+            return  # 不是“想要账号却没有”的 tick
+        ineligible = [r for r in rows if not r.get("ok")]
+        if not ineligible:
+            return
+
+        def _stable(reason: Any) -> str:
+            return re.sub(r"\d+", "#", str(reason or ""))[:120]
+
+        sig = tuple(
+            sorted(
+                (str(r.get("slug") or ""), bool(r.get("ok")), _stable(r.get("reason")))
+                for r in rows
+            )
+        )
+        if sig == self._elig_log_sig and now - self._elig_log_at < ELIGIBILITY_LOG_WINDOW_S:
+            self._elig_log_suppressed += 1
+            return
+        if self._elig_log_suppressed:
+            logger.info(
+                "rotation eligibility suppressed count=%s window_s=%.0f",
+                self._elig_log_suppressed,
+                now - self._elig_log_at,
+            )
+            self._elig_log_suppressed = 0
+        self._elig_log_sig = sig
+        self._elig_log_at = now
+
+        def _rem(until: Any) -> int:
+            try:
+                return max(0, int(float(until) - now))
+            except (TypeError, ValueError):
+                return 0
+
+        blocked: dict[str, int] = {}
+        for row in rows:
+            reason = str(row.get("reason") or "unknown")
+            ok = bool(row.get("ok"))
+            if not ok:
+                category = reason.split("：", 1)[0] or "unknown"
+                blocked[category] = blocked.get(category, 0) + 1
+            logger.warning(
+                "rotation eligibility account=%s backend=%s eligible=%s reason=%s "
+                "remaining_s=%d starts_24h=%s/%s hours_24h=%.2f/%.2f failures=%s "
+                "cooldown_s=%d backoff_s=%d death_backoff_s=%d short_claim_s=%d",
+                row.get("slug") or "",
+                row.get("backend") or "",
+                "true" if ok else "false",
+                reason,
+                max(
+                    _rem(row.get("cooldown_until")),
+                    _rem(row.get("backoff_until")),
+                    _rem(row.get("death_backoff_until")),
+                    _rem(row.get("short_claim_backoff_until")),
+                ),
+                row.get("starts_24h"),
+                row.get("budget_starts_24h"),
+                float(row.get("hours_24h") or 0.0),
+                float(row.get("budget_hours_24h") or 0.0),
+                row.get("consecutive_failures"),
+                _rem(row.get("cooldown_until")),
+                _rem(row.get("backoff_until")),
+                _rem(row.get("death_backoff_until")),
+                _rem(row.get("short_claim_backoff_until")),
+            )
+        logger.warning(
+            "rotation eligibility stuck accounts=%d blocked=%d reasons=%s",
+            len(rows),
+            len(ineligible),
+            ",".join(f"{k}={v}" for k, v in sorted(blocked.items())),
+        )
+
     # —— 视图：租约 / 账号 ——
 
     def _lease_views(self, rows: list[dict[str, Any]]) -> list[rot.LeaseView]:
@@ -4238,6 +4352,11 @@ class RotationController:
             "candidates": plan.candidates,
             "at": now,
         }
+        # 逐账号资格日志（限频）：只写内存日志，不改任何决策/状态。
+        try:
+            self._log_eligibility(now, plan)
+        except Exception:  # noqa: BLE001 — 日志绝不拖垮 tick
+            logger.warning("rotation eligibility log failed", exc_info=True)
         if list_failed or not self.config.enabled:
             # dry-run：只记录 plan、写状态，不动租约、不写 proxy 控制文件。
             self._write_state(now, plan, unmapped, executed=False)
