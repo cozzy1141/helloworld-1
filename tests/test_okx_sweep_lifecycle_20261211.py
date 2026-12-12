@@ -257,18 +257,29 @@ def test_monitor_loop_sends_okx_sweep_and_records_report(tmp_path: Path):
         lease = mgr.create("primary", async_=False)
         thread = threading.Thread(target=mgr._monitor_loop, daemon=True)
         thread.start()
+        # 发 cell 与记状态是两步：FakeRT 一进 execute_code 就把 cell 记进 execs，
+        # 而 worker 要等 execute_code 返回后才在 finally 里写 okx_sweeps /
+        # last_okx_sweep_at。只看 execs 会出现“cell 已发、状态未落盘”的窗口
+        # （负载高时稳定复现 assert 0 >= 1），因此等“两步都完成”这个条件。
         deadline = time.monotonic() + 5
-        sweeps = []
+        sweeps: list[str] = []
+        rec: dict = {}
         while time.monotonic() < deadline:
             sweeps = [c for c in rt.execs if oh.SWEEP_MARKER in c]
-            if sweeps:
+            rec = mgr.get(lease["id"]) or {}
+            if (
+                sweeps
+                and int(rec.get("okx_sweeps") or 0) >= 1
+                and float(rec.get("last_okx_sweep_at") or 0) > 0
+            ):
                 break
             time.sleep(0.01)
         assert sweeps, "monitor 循环应给 active 租约发 OKX 卫生维护 cell"
         code = sweeps[0]
         assert "maintenance_sweep" in code and "base64.b64decode" in code
-        rec = mgr.get(lease["id"])
-        assert int(rec.get("okx_sweeps") or 0) >= 1
+        assert int(rec.get("okx_sweeps") or 0) >= 1, (
+            "sweep cell 执行完后 monitor 应把 okx_sweeps 记进租约记录"
+        )
         assert float(rec.get("last_okx_sweep_at") or 0) > 0
     finally:
         mgr.shutdown()
