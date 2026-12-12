@@ -57,7 +57,10 @@ codeg 适配层」收敛成一份可执行计划。每条都先写**现状**（�
   并发 ensure 只有一个会真正分配（`LeaseConflict` 后复查 holding）。
 - `POST /api/leases/ensure`：幂等入口，返回 `{lease, created}`。
 - `admin_app.py --ensure-lease ACCOUNT --ensure-interval 300`：后台线程定期确保；
-  默认不开启，避免升级即烧配额。
+  默认不开启，避免升级即烧配额。每轮先读 `rotation.json` 的 `enabled`：
+  显式 `false` 时只抑制新认领/补位（已有租约不动），只记一条带累计抑制计数的
+  `lease_ensure_paused`，恢复时记 `lease_ensure_resumed`；字段缺失按启用处理，
+  热更新下一轮生效。
 - `keepalive.sh`：`COLAB_ENSURE_LEASES="primary second"` 时把账号传给后台。
 - 仍然**不**在 bridge 里直接调 admin：控制面/执行端边界不变；bridge 预检只负责
   “当前不可用 + 原因”。
