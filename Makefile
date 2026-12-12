@@ -17,7 +17,7 @@ TEST_ENV := env -u BRIDGE_AGENT
 REGRESS_ENV := $(TEST_ENV) RELAY_PORT=$(RELAY_PORT) BACKEND_PORT=$(BACKEND_PORT)
 
 .PHONY: all build test regress e2e realtest vet bundle clean \
-	docker-build docker-relay docker-executor docker-smoke lint vuln dist specs sec-check
+	docker-build docker-relay docker-executor docker-smoke lint vuln dist specs sec-check test-lane-notify
 
 all: build
 
@@ -37,6 +37,10 @@ vuln:
 
 test:
 	go test ./...
+
+# lane 收件箱：lane_notify 工具 + 参考读者的单测（不需要控制面）
+test-lane-notify:
+	python3 deploy/test_lane_notify_inbox.py
 
 # 安全加固结构回归（tunnel/.ssh/allowed_roots/relay 租约/config-guard）。
 sec-check:

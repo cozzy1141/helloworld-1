@@ -27,6 +27,7 @@
                      单测可指向伪造 proc 树）
   WORKSPACE_ALLOW_CONTROL_BASH=1 才暴露 workspace_control_bash
 """
+import fcntl
 import json
 import os
 import re
@@ -248,6 +249,195 @@ def _atomic_write(path, content):
                 pass
 
 
+# —— lane_notify：lane → 控制面的最小收件箱（LANE-NOTIFY-INBOX）——————
+#
+# 落点固定：~/.local/state/bridge/lane-inbox/<lane_id>/<seq>-<kind>-<ts>.json
+# 只接受约定参数，不接受任意路径；seq 由工具分配（也可以显式传，用于重试），
+# 同一 (lane_id, external_id, seq) 重发覆盖同一文件（幂等），重复不会产生
+# 第二个事件文件。inbox 只作线索：事件里的摘要/分支/commit 都要由读者再用
+# git ls-remote / 收据 / tasks.jsonl 交叉验证。
+LANE_INBOX_ROOT = os.path.join(STATE, "lane-inbox")
+LANE_KINDS = ("start", "milestone", "done", "blocked")
+LANE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+LANE_EXT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,191}$")
+LANE_EVENT_RE = re.compile(r"^(\d+)-([a-z]+)-(\d{8}T\d{6}Z)\.json$")
+LANE_MAX_SUMMARY = 4000
+LANE_MAX_MARKER = 200
+LANE_MAX_REF = 256
+
+
+def _env_int(name, default):
+    try:
+        value = int(os.environ.get(name, ""))
+        return value if value > 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
+LANE_RATE_PER_MIN = _env_int("LANE_NOTIFY_RATE_PER_MIN", 30)
+LANE_RATE_WINDOW = _env_int("LANE_NOTIFY_RATE_WINDOW", 60)
+
+
+def _lane_text(value, limit):
+    s = "" if value is None else str(value)
+    s = s.replace("\x00", "").strip()
+    truncated = len(s) > limit
+    if truncated:
+        s = s[:limit]
+    return s, truncated
+
+
+def _lane_events(lane_dir):
+    """[(seq, kind, ts_compact, path)] for event files (ignore dotfiles)."""
+    out = []
+    try:
+        names = os.listdir(lane_dir)
+    except OSError:
+        return out
+    for name in names:
+        m = LANE_EVENT_RE.match(name)
+        if not m:
+            continue
+        out.append((int(m.group(1)), m.group(2), m.group(3),
+                    os.path.join(lane_dir, name)))
+    out.sort(key=lambda row: (row[0], row[3]))
+    return out
+
+
+def _lane_read_json(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            doc = json.load(f)
+        return doc if isinstance(doc, dict) else {}
+    except Exception:
+        return {}
+
+
+def lane_notify(args):
+    """Validate, de-duplicate and persist one lane lifecycle event."""
+    kind = str(args.get("kind") or "").strip().lower()
+    if kind not in LANE_KINDS:
+        return text_result("lane_notify: kind must be one of %s" %
+                           ", ".join(LANE_KINDS), True)
+    lane_id = str(args.get("lane_id") or os.environ.get("CODEG_LANE_ID") or "").strip()
+    if not LANE_ID_RE.match(lane_id):
+        return text_result(
+            "lane_notify: invalid lane_id %r (must match %s)" %
+            (lane_id, LANE_ID_RE.pattern), True)
+    explicit_ext = str(args.get("external_id") or "").strip()
+    external_id = explicit_ext or str(
+        os.environ.get("CODEG_SESSION_ID") or "").strip()
+    if not LANE_EXT_ID_RE.match(external_id):
+        env_ext = str(os.environ.get("BRIDGE_TRACE_ID") or "").strip()
+        external_id = env_ext if LANE_EXT_ID_RE.match(env_ext) else lane_id
+    if explicit_ext and not LANE_EXT_ID_RE.match(explicit_ext):
+        return text_result("lane_notify: invalid external_id %r" % explicit_ext, True)
+    marker, _ = _lane_text(args.get("marker"), LANE_MAX_MARKER)
+    summary, summary_truncated = _lane_text(args.get("summary"), LANE_MAX_SUMMARY)
+    trace, _ = _lane_text(args.get("trace"), LANE_MAX_REF)
+    branch, _ = _lane_text(args.get("branch"), LANE_MAX_REF)
+    commit, _ = _lane_text(args.get("commit"), LANE_MAX_REF)
+    raw_seq = args.get("seq")
+    seq = None
+    if raw_seq not in (None, ""):
+        try:
+            seq = int(raw_seq)
+        except (TypeError, ValueError):
+            return text_result("lane_notify: seq must be an integer >= 1", True)
+        if seq < 1:
+            return text_result("lane_notify: seq must be an integer >= 1", True)
+
+    lane_dir = os.path.join(LANE_INBOX_ROOT, lane_id)
+    try:
+        os.makedirs(lane_dir, mode=0o700, exist_ok=True)
+        lock_path = os.path.join(lane_dir, ".lock")
+        with open(lock_path, "a+") as lockf:
+            fcntl.flock(lockf.fileno(), fcntl.LOCK_EX)
+            try:
+                existing = _lane_events(lane_dir)
+                by_seq = {row[0]: row for row in existing}
+                dedup = False
+                if seq is not None and seq in by_seq:
+                    old = _lane_read_json(by_seq[seq][3])
+                    if str(old.get("external_id") or "") == external_id:
+                        # 同一 (lane_id, external_id, seq) 重发：原地覆盖，不加文件。
+                        dedup = True
+                    else:
+                        # 同一序号被另一个 external_id 占用：换新号，绝不覆盖别人。
+                        seq = (max(by_seq) if by_seq else 0) + 1
+                if seq is None:
+                    seq = (max(by_seq) if by_seq else 0) + 1
+
+                now = time.time()
+                rate_path = os.path.join(lane_dir, ".rate.json")
+                stamps = []
+                try:
+                    raw = _lane_read_json(rate_path).get("ts") or []
+                    stamps = [t for t in raw
+                              if isinstance(t, (int, float)) and now - t < LANE_RATE_WINDOW]
+                except Exception:
+                    stamps = []
+                if not dedup and len(stamps) >= LANE_RATE_PER_MIN:
+                    retry = max(1, int(LANE_RATE_WINDOW - (now - stamps[0])))
+                    return text_result(
+                        "lane_notify: rate limited (%d events/%ds for lane %s); retry in %ds"
+                        % (LANE_RATE_PER_MIN, LANE_RATE_WINDOW, lane_id, retry), True)
+
+                if dedup:
+                    ts_compact = by_seq[seq][2]
+                    path = os.path.join(lane_dir, "%d-%s-%s.json" %
+                                        (seq, kind, ts_compact))
+                else:
+                    ts_compact = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now))
+                    path = os.path.join(lane_dir, "%d-%s-%s.json" %
+                                        (seq, kind, ts_compact))
+                # 同 seq 换了 kind：删掉旧文件，保证一个 seq 只有一份。
+                for row in existing:
+                    if row[0] == seq and row[3] != path:
+                        try:
+                            os.unlink(row[3])
+                        except OSError:
+                            pass
+
+                payload = {
+                    "v": 1,
+                    "lane_id": lane_id,
+                    "external_id": external_id,
+                    "seq": seq,
+                    "kind": kind,
+                    "marker": marker,
+                    "summary": summary,
+                    "summary_truncated": summary_truncated,
+                    "trace": trace,
+                    "branch": branch,
+                    "commit": commit,
+                    "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+                    "ts_compact": ts_compact,
+                    "host": os.uname().nodename,
+                }
+                _atomic_write(path, json.dumps(payload, ensure_ascii=False,
+                                               sort_keys=True) + "\n")
+                if not dedup:
+                    stamps.append(now)
+                    _atomic_write(rate_path, json.dumps({"ts": stamps}) + "\n")
+                log("lane_notify lane=%s seq=%d kind=%s dedup=%s" %
+                    (lane_id, seq, kind, dedup))
+                return text_result(json.dumps({
+                    "ok": True,
+                    "lane_id": lane_id,
+                    "external_id": external_id,
+                    "seq": seq,
+                    "kind": kind,
+                    "path": path,
+                    "dedup": dedup,
+                }, ensure_ascii=False))
+            finally:
+                fcntl.flock(lockf.fileno(), fcntl.LOCK_UN)
+    except Exception as e:
+        log("lane_notify error: %s: %s" % (type(e).__name__, e))
+        return text_result("lane_notify: %s: %s" % (type(e).__name__, e), True)
+
+
 # Retired 2026-12-06: the executor backend (bridge exec / rsync to the
 # executor host) is offline. These names are no longer exposed in
 # WORKSPACE_TOOLS; handle_workspace_tool answers them with a retired error
@@ -352,6 +542,8 @@ def handle_workspace_tool(name, a):
                     except Exception:
                         pass
             return text_result("\n".join(out))
+        if name == "lane_notify":
+            return lane_notify(a)
         if name == "workspace_control_bash":
             if not CONTROL_BASH:
                 return text_result("workspace_control_bash disabled", True)
@@ -439,6 +631,35 @@ WORKSPACE_TOOLS = [
                 "glob": {"type": "string"},
             },
             "required": ["pattern"],
+        },
+    },
+    {
+        "name": "lane_notify",
+        "description": "Append a lane lifecycle event to the control-plane inbox at "
+                       "~/.local/state/bridge/lane-inbox/<lane_id>/<seq>-<kind>-<ts>.json. "
+                       "The path is fixed (no arbitrary writes), seq is allocated by the "
+                       "tool and a resend with the same (lane_id, external_id, seq) is "
+                       "idempotent. kind must be start|milestone|done|blocked. The inbox "
+                       "is a hint only: readers must still verify branch/commit/receipts.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "lane_id": {"type": "string",
+                            "description": "lane identity, e.g. lane-notify-inbox-20261212"},
+                "kind": {"type": "string", "enum": list(LANE_KINDS)},
+                "summary": {"type": "string",
+                            "description": "short human summary (<=400 chars recommended)"},
+                "marker": {"type": "string",
+                           "description": "milestone marker line, e.g. LANE-...-DONE"},
+                "external_id": {"type": "string",
+                                "description": "session/attempt id; defaults to env or lane_id"},
+                "seq": {"type": "integer", "minimum": 1,
+                        "description": "explicit seq for retries; omit to allocate the next one"},
+                "trace": {"type": "string", "description": "BRIDGE_TRACE_ID (for tasks.jsonl cross-check)"},
+                "branch": {"type": "string"},
+                "commit": {"type": "string"},
+            },
+            "required": ["lane_id", "kind"],
         },
     },
     {
