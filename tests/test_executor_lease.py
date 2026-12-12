@@ -84,6 +84,22 @@ STAGING_MISSING = (
     '__LEASE_STAGING__ {"installed": null, "ls_remote_rc": 128, '
     '"roots": [], "worktree": false}'
 )
+#: 2026-12-12 colab-h 事故签名：凭据齐、ls-remote 通，但全新 successor 还没跑过
+#: lane、workspace-sync 的 900s 年龄门也没到，所以 /work/newapi（及 /work/.git、
+#: /work/bridge）都不存在 → worktree=False。此时 /work 存在且可写，lane Gate0
+#: 会自己 clone，不应判为 staging 缺失。
+STAGING_FRESH_WORK_ROOT = (
+    '__LEASE_STAGING__ {"installed": {"mode": "0o600", "bytes": 128}, '
+    '"ls_remote_rc": 0, "roots": [{"path": "/work/gitcred-stage/.git-credentials", '
+    '"mode": "0o600", "bytes": 128}], "worktree": false, '
+    '"work_root": true, "work_writable": true}'
+)
+STAGING_NO_WORK_ROOT = (
+    '__LEASE_STAGING__ {"installed": {"mode": "0o600", "bytes": 128}, '
+    '"ls_remote_rc": 0, "roots": [{"path": "/work/gitcred-stage/.git-credentials", '
+    '"mode": "0o600", "bytes": 128}], "worktree": false, '
+    '"work_root": false, "work_writable": false}'
+)
 
 
 #: 假凭据哨兵值：只用于断言预同步/阻断行为，本身不是任何真实凭据。
@@ -618,6 +634,83 @@ class LeaseManagerTest(unittest.TestCase):
         data = json.loads(raw)
         self.assertTrue(data["worktree"])
         self.assertEqual(data["ls_remote_rc"], 0)
+
+    def test_staging_audit_reports_fresh_work_root_without_worktree(self):
+        """全新 successor：/work 存在但没有 worktree，必须与“无 /work”区分开。
+
+        2026-12-12 根因：/work/newapi 只在租约 active 且 age≥900s 时由
+        sync_workspace 创建，交接时全新 successor 必然还没有 worktree；旧审计
+        只有 worktree 一个字段，把这种正常状态报成 staging 缺失，导致 successor
+        永远过不了门（colab-h cred_files=1 worktree=False ls_remote_rc=0）。
+        """
+        import contextlib
+        import subprocess as subprocess_mod
+
+        real_isdir, real_isfile = os.path.isdir, os.path.isfile
+
+        def audit_isdir(path):
+            if path == "/work":
+                return True
+            if path in ("/work/newapi", "/work/.git", "/work/bridge"):
+                return False
+            return real_isdir(path)
+
+        def audit_isfile(path):
+            return real_isfile(path) if path not in ("/work/.git",) else False
+
+        def audit_stat(path):
+            raise FileNotFoundError(path)  # 测试不碰任何真实凭据文件
+
+        class _Done:
+            returncode = 0
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(os.path, "isdir", side_effect=audit_isdir))
+            stack.enter_context(mock.patch.object(os.path, "isfile", side_effect=audit_isfile))
+            stack.enter_context(mock.patch.object(os, "stat", side_effect=audit_stat))
+            stack.enter_context(
+                mock.patch.object(os, "access", lambda path, mode: path == "/work")
+            )
+            stack.enter_context(
+                mock.patch.object(subprocess_mod, "run", lambda *a, **k: _Done())
+            )
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                exec(el.LEASE_STAGING_AUDIT_CODE, {})
+        data = json.loads(buf.getvalue().split(el.LEASE_STAGING_MARKER, 1)[1].strip())
+        self.assertFalse(data["worktree"])
+        self.assertTrue(data["work_root"])
+        self.assertTrue(data["work_writable"])
+        # ls-remote 返回非 0 不是这个用例的断言点，这里只关心字段可区分。
+        self.assertIn("ls_remote_rc", data)
+
+    def test_takeover_staging_accepts_fresh_successor_work_root(self):
+        """worktree=False 但 /work 可写 + 凭据齐 + ls-remote rc=0 → 放行。"""
+        rec = self.mgr.create("primary", async_=False)
+        self.rt.staging_stdout = STAGING_FRESH_WORK_ROOT
+        self.rt.execs.clear()
+        summary = self.mgr.ensure_lease_staging(rec["id"])
+        self.assertFalse(summary["worktree"])
+        self.assertTrue(summary["work_root"])
+        self.assertTrue(summary["work_writable"])
+        self.assertEqual(summary["ls_remote_rc"], 0)
+        self.assertEqual(summary["cred_files"], 1)
+        self.assertTrue(summary["installed"])
+        self.assertNotIn("sentinel", json.dumps(summary, ensure_ascii=False))
+        # 已就绪：不补投凭据、只审计一次。
+        codes = [e["code"] for e in self.rt.execs]
+        self.assertEqual(len([c for c in codes if "__LEASE_STAGING__" in c]), 1)
+        self.assertFalse(any("__GITCRED__" in c for c in codes))
+
+    def test_takeover_staging_rejects_missing_work_root(self):
+        """/work 不存在或不可写：worktree 也没有 → 仍然 fail-closed（不要放宽）。"""
+        rec = self.mgr.create("primary", async_=False)
+        self.rt.staging_stdout = STAGING_NO_WORK_ROOT
+        with self.assertRaises(el.LeaseError) as ctx:
+            self.mgr.ensure_lease_staging(rec["id"])
+        self.assertEqual(ctx.exception.error_code, "git_staging_missing")
+        self.assertIn("work_root", str(ctx.exception))
+        self.assertIn("work_writable", str(ctx.exception))
 
     def test_takeover_staging_missing_is_backfilled_then_rechecked(self):
         cred_dir = self.base / "newapi" / ".secrets"
