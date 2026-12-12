@@ -40,7 +40,10 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 import zipfile
+from concurrent import futures
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -108,6 +111,16 @@ NONCE_DATASET_PREFIX = "bridge-nonce-"
 #: （固定 slug 会让退役时的 datasets delete 波及仍在排队的同 slug 前代 kernel）。
 DEFAULT_UNIQUE_NONCE_DATASET = True
 DEFAULT_LEASE_FILE = "~/.config/bridge/kaggle-lease.json"
+#: relay /v1/health 探针（健康口径的唯一依据，见 relay_health_probe）。
+#: relay 与控制面同 host 网络，探本机回环口；超时短，每 tick 每 ACTIVE 槽一次。
+DEFAULT_HEALTH_PROBE_TIMEOUT_S = 3.0
+#: 变为 ACTIVE 后的探针宽限（秒）：宽限内发布 health_ok=None（未知），避免
+#: bootstrap/REGISTER 还没挂上 relay 时把"刚开始"误记成不健康（刷 False）。
+DEFAULT_HEALTH_PROBE_GRACE_S = 60
+#: relay 后端在本机监听的地址（relay/执行端隧道都走 host 网络回环）。
+HEALTH_PROBE_HOST = "127.0.0.1"
+#: relay-backends 模板目录：backend 名 → listen.backend 端口的唯一来源（只读）。
+RELAY_BACKENDS_DIR = HARNESS_DIR / "relay-backends"
 STATE_FILENAME = "kaggle-lease-state.json"
 BUDGET_FILENAME = "kaggle-lease-budget.json"
 STORE_VERSION = 1
@@ -288,6 +301,14 @@ class KaggleLeaseConfig:
     )
     nonce_channel: str = "dataset"
     nonce_secret_name: str = "BRIDGE_CLAIM_NONCE"
+    #: relay /v1/health 探针超时（秒）与 ACTIVE 后的宽限（秒）。
+    health_probe_timeout_s: float = DEFAULT_HEALTH_PROBE_TIMEOUT_S
+    health_probe_grace_s: int = DEFAULT_HEALTH_PROBE_GRACE_S
+    #: backend 名 → 本机 relay 端口覆盖（缺省从 relay-backends 模板推导）。
+    health_backend_ports: dict[str, int] = field(default_factory=dict)
+    #: relay-status.json 路径；空串走 rotation_controller 默认路径（env
+    #: BRIDGE_RELAY_STATUS 或 ~/.local/state/bridge/relay-status.json）。
+    health_relay_status_path: str = ""
     state_file: str = DEFAULT_LEASE_FILE
     state_dir: str = ""
     accounts_file: str = str(DEFAULT_ACCOUNTS_FILE)
@@ -406,6 +427,133 @@ def register_name_from_lease_id(lease_id: str) -> str:
 def kernel_slug(slug: str, slot: int, now: float) -> str:
     stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime(now))
     return f"bridge-kaggle-{slug}-{slot + 1}-{stamp}"
+
+
+def default_health_backend_ports(
+    directory: str | Path | None = None,
+) -> dict[str, int]:
+    """从 relay-backends 模板推导 ``backend 名 → 本机 relay 后端端口``。
+
+    模板（``harness/relay-backends/kaggle-*.json``）是端口分配的**唯一来源**：
+    ``kaggle-balsercamps`` → 19018，``kaggle-balsercamps-2..5`` → 19020..19023。
+    这里只读模板，不改注册名/端口分配语义；目录缺失或坏文件按空映射处理
+    （探针退回"未知"，不误报 False）。
+    """
+    base = Path(directory).expanduser() if directory else RELAY_BACKENDS_DIR
+    ports: dict[str, int] = {}
+    try:
+        files = sorted(base.glob("kaggle*.json"))
+    except OSError:
+        return ports
+    for path in files:
+        try:
+            doc = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(doc, dict):
+            continue
+        name = str(doc.get("name") or "").strip()
+        listen = doc.get("listen") if isinstance(doc.get("listen"), dict) else {}
+        port = _as_int(listen.get("backend"), 0)
+        if name and port > 0:
+            ports[name] = port
+    return ports
+
+
+def probe_relay_health(
+    host: str,
+    port: int,
+    timeout_s: float = DEFAULT_HEALTH_PROBE_TIMEOUT_S,
+) -> tuple[bool, str]:
+    """拨本机 relay 端口的执行端 ``/v1/health``，返回 ``(健康?, 证据串)``。
+
+    判定条件（与 relay 服务面口径一致）：
+
+    * HTTP 200 且 body 是 JSON 对象 → 执行端已挂在 relay 上（健康）；
+    * 503（relay 在听但无执行端注册）、拒连、超时、空响应、非 JSON →
+      不可接活（不健康）。
+    证据串只含 URL/状态类与失败类型，不含任何 token。
+    """
+    url = f"http://{host}:{int(port)}/v1/health"
+    try:
+        with urllib.request.urlopen(  # noqa: S310 — 只连本机回环
+            url, timeout=max(0.1, float(timeout_s))
+        ) as resp:
+            status = int(getattr(resp, "status", 0) or 0)
+            raw = resp.read(65536)
+    except urllib.error.HTTPError as exc:
+        return False, f"url={url} status={int(getattr(exc, 'code', 0) or 0)}"
+    except urllib.error.URLError as exc:
+        reason = getattr(exc, "reason", None)
+        name = type(reason).__name__ if reason is not None else "URLError"
+        return False, f"url={url} err={name}"
+    except (OSError, ValueError):
+        return False, f"url={url} err=unreachable"
+    if status != 200:
+        return False, f"url={url} status={status}"
+    try:
+        doc = json.loads(raw)
+    except (ValueError, TypeError):
+        return False, f"url={url} status=200 err=bad_json"
+    if not isinstance(doc, dict):
+        return False, f"url={url} status=200 err=not_object"
+    return True, f"url={url} status=200"
+
+
+def relay_health_probe(
+    rec: dict[str, Any], cfg: Any, *, now: float, ports: dict[str, int] | None = None
+) -> tuple[bool | None, str]:
+    """逐槽位健康探针：relay 端口 ``/v1/health`` → ``(True/False/None, 证据)``。
+
+    端口解析（不改分配语义，只读现有事实）：
+
+    1. relay-status（本机 relay 每 5s 刷盘）里该 backend 条目的 ``port``；
+    2. 否则用 :func:`default_health_backend_ports`（relay-backends 模板）；
+    3. 再否则 ``cfg.health_backend_ports`` 显式覆盖。
+
+    两路都拿不到端口（relay-status 缺失/过期且无模板映射）→ ``None``（未知）：
+    不发布 False，避免把"测不到"写成"不健康"。
+    本函数只读本机文件/回环端口，异常一律收敛为 None，不抛给 tick。
+    """
+    backend = str(rec.get("backend") or "")
+    if not backend:
+        return None, "no_backend"
+    port = 0
+    source = ""
+    try:
+        import rotation_controller as rc  # 延迟导入：避免循环/重模块装载成本
+
+        evidence = rc.read_relay_target_evidence(
+            getattr(cfg, "health_relay_status_path", "") or None, now=float(now)
+        )
+    except Exception:  # noqa: BLE001 — relay-status 不可读按未知端口处理
+        evidence = None
+    if isinstance(evidence, dict):
+        entry = evidence.get(backend)
+        if isinstance(entry, dict):
+            port = _as_int(entry.get("port"), 0)
+            if port > 0:
+                source = "relay-status"
+    if port <= 0:
+        mapping = (
+            ports if isinstance(ports, dict) else default_health_backend_ports()
+        )
+        override = getattr(cfg, "health_backend_ports", None) or {}
+        if isinstance(override, dict) and override.get(backend) is not None:
+            port = _as_int(override.get(backend), 0)
+            source = "override"
+        if port <= 0:
+            port = _as_int(mapping.get(backend), 0)
+            source = "relay-backends"
+    if port <= 0:
+        return None, f"backend={backend} no_port"
+    ok, detail = probe_relay_health(
+        HEALTH_PROBE_HOST,
+        port,
+        _as_float(getattr(cfg, "health_probe_timeout_s", DEFAULT_HEALTH_PROBE_TIMEOUT_S))
+        or DEFAULT_HEALTH_PROBE_TIMEOUT_S,
+    )
+    return ok, f"{detail} source={source} backend={backend}"
 
 
 def nonce_dataset_slug_suffix(slot: int, now: float) -> str:
@@ -998,6 +1146,7 @@ class KaggleLeaseController:
         channel: KernelNonceChannel,
         builder: KernelBuilder,
         session_count: Callable[[dict[str, Any]], int | None] | None = None,
+        relay_health_probe: Callable[[dict[str, Any]], bool | None] | None = None,
         now: Callable[[], float] = time.time,
         sleep: Callable[[float], None] | None = None,
         monotonic: Callable[[], float] | None = None,
@@ -1011,6 +1160,8 @@ class KaggleLeaseController:
         self.channel = channel
         self.builder = builder
         self._session_count = session_count or (lambda rec: None)
+        # 健康探针注入点（测试/离线）：None 时每 tick 拨 relay 端口 /v1/health。
+        self._relay_health_probe = relay_health_probe
         self._now = now
         self._sleep = sleep if sleep is not None else time.sleep
         self._monotonic = monotonic if monotonic is not None else time.monotonic
@@ -1701,16 +1852,97 @@ class KaggleLeaseController:
                     started += 1
         return started
 
+    def _health_ok_for(self, rec: dict[str, Any], now: float) -> bool | None:
+        """逐槽位健康判定（relay ``/v1/health`` 口径，三态）。
+
+        判定条件：
+
+        * 租约必须 ``active`` 且未在排空：排队/启动/终态都不接活 → ``False``；
+          **不探端口**（不浪费一次超时，也不把平台未 RUNNING 记成探针失败）。
+        * 刚变 ACTIVE 的 ``health_probe_grace_s`` 内 → ``None``（未知）：
+          bootstrap/REGISTER 尚未挂上 relay 时不该记 False。
+        * 否则拨本机 relay 后端端口 ``/v1/health``：HTTP 200 + JSON 对象且租约
+          active → ``True``；503/拒连/超时/空响应 → ``False``。
+        * 端口解析不到（relay-status 不可读且无 relay-backends 模板）→ ``None``
+          （未知）：不把"测不到"写成"不健康"。
+
+        旧口径（``not degraded and probe_failures == 0``）量的是 Kaggle 平台
+        status 轮询成败，与 19020 上 /v1/health 是否 200 无关：relay 明明健康也
+        会被记 False（19020=200 却上万条 health_ok=False 的口径错位）。
+        ``degraded``/``probe_failures`` 仍留在租约记录里描述平台面，不再充当
+        health_ok。
+        """
+        status = str(rec.get("status") or "")
+        if status != LEASE_ACTIVE:
+            # 排队/启动/终态：既不接活也不该被记成"探测失败"，按未知（null）发布，
+            # 由 ``state`` 字段说明原因；不探端口，不写 False 噪音。
+            return None
+        if rec.get("draining"):
+            # 仍 ACTIVE 但在排空：relay 可能 200，但不应再接新会话。
+            return False
+        started = _as_float(rec.get("started"))
+        grace = max(0, _as_int(getattr(self.cfg, "health_probe_grace_s", 0), 0))
+        if started > 0 and now - started < float(grace):
+            return None
+        try:
+            if self._relay_health_probe is not None:
+                result = self._relay_health_probe(rec)
+                return result if isinstance(result, bool) else None
+            ok, detail = relay_health_probe(rec, self.cfg, now=now)
+        except Exception as exc:  # noqa: BLE001 — 探针故障不拖垮 tick，按未知处理
+            _log(f"relay_health_probe_error id={rec.get('id')} err={type(exc).__name__}")
+            return None
+        # 探针诊断日志按"每槽位状态变化"记一次（不是每 tick 一条），
+        # 否则秒级探针会把"未知/不可达"的噪音变成新的磁盘增长源。
+        sig = getattr(self, "_health_probe_sig", None)
+        if not isinstance(sig, dict):
+            sig = {}
+            self._health_probe_sig = sig
+        rec_id = str(rec.get("id") or "")
+        if ok is None:
+            if sig.get(rec_id) != "unknown":
+                _log(f"relay_health_probe_unknown id={rec_id} {detail}")
+            sig[rec_id] = "unknown"
+            return None
+        if ok:
+            sig[rec_id] = "ok"
+            return True
+        if sig.get(rec_id) != "down":
+            _log(f"relay_health_probe_down id={rec_id} {detail}")
+        sig[rec_id] = "down"
+        return False
+
+    def _health_map(self, recs: list[dict[str, Any]], now: float) -> dict[str, bool | None]:
+        """并行给每个槽位算 health_ok：5 个端口全不可达时最坏一次超时，而非 5 次。"""
+        out: dict[str, bool | None] = {}
+        if not recs:
+            return out
+        workers = min(8, len(recs))
+        with futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            jobs = {
+                pool.submit(self._health_ok_for, rec, now): str(rec.get("id") or "")
+                for rec in recs
+            }
+            for job, rec_id in jobs.items():
+                try:
+                    out[rec_id] = job.result()
+                except Exception:  # noqa: BLE001 — 单槽探针异常不影响其它槽
+                    out[rec_id] = None
+        return out
+
     def _publish_provider_status(self, now: float) -> None:
         """统一发布 provider 状态 JSON（冻结契约）：best-effort，失败不影响租约。
 
         生命周期事件由快照差分生成（onboard/register/drain/offboard/health），
         并经契约日志行落 stderr；starts 日预算以 balance 形式呈现
-        （amount=今日剩余次数，currency=starts）。
+        （amount=今日剩余次数，currency=starts）。health_ok 取自逐槽位 relay
+        ``/v1/health`` 探针（见 :meth:`_health_ok_for`）。
         """
         try:
+            recs = list(self.store.all())
+            health_by_id = self._health_map(recs, now)
             backends = []
-            for rec in self.store.all():
+            for rec in recs:
                 account_slug = str(rec.get("account") or "")
                 slot = _as_int(rec.get("slot"), 0)
                 # 展示名按 slot 唯一：5 个槽位都注册为裸 kaggle（P1 要求），
@@ -1734,10 +1966,11 @@ class KaggleLeaseController:
                     active = self._session_count(rec)
                 except Exception:  # noqa: BLE001
                     active = None
+                health_ok = health_by_id.get(str(rec.get("id") or ""))
                 backends.append({
                     "name": display_name,
                     "state": rec.get("status"),
-                    "health_ok": not rec.get("degraded") and _as_int(rec.get("probe_failures")) == 0,
+                    "health_ok": health_ok,
                     "sessions": {"active": active or 0, "max": 0},
                     "lease": {
                         "role": rec.get("role") or "",
@@ -1749,10 +1982,15 @@ class KaggleLeaseController:
 
             def _on_events(events: list[dict[str, Any]]) -> None:
                 for event in events:
+                    suppressed = _as_int(event.get("suppressed"), 0)
+                    msg = str(event.get("detail") or event["event"])
+                    if suppressed:
+                        msg = f"{msg}（此前 {suppressed} 次未记录）"
                     _log(json.dumps(pstatus.make_log_record(
                         level="INFO", provider="kaggle", backend=event["backend"],
-                        kind="leased", event=event["event"], msg=event.get("detail") or event["event"],
+                        kind="leased", event=event["event"], msg=msg,
                         instance_id=event.get("instance_id"),
+                        suppressed=suppressed,
                         ts=event.get("ts") or int(now),
                     ), ensure_ascii=False))
 

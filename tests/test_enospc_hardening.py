@@ -179,7 +179,8 @@ def test_provider_status_offboard_event_not_repeated_while_degraded(tmp_path, en
         "kaggle", kind="leased", backends=active, status_dir=path, now=T0,
         on_events=first.extend,
     )
-    assert [e["event"] for e in first] == ["onboard"]
+    assert [e["event"] for e in first] == ["onboard", "health"], "首见必记一条 health"
+    assert first[-1]["detail"] == "health_ok=True"
 
     enospc.failing.add(str(path))
     before = path.read_bytes()

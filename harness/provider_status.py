@@ -18,7 +18,8 @@
   ``backends[].degraded`` / 顶层 ``stale`` / ``degraded``（聚合时由 admin
   标注，发布方不写）。事件行可带 ``instance_id``：发布方给出 lease/slot
   唯一标识后，同名 backend（例如多个槽位都注册为裸 ``kaggle``）也能逐个
-  追踪；``backend`` 字段始终只是展示名。
+  追踪；``backend`` 字段始终只是展示名。health 事件行还可带 ``suppressed``
+  （被抑制未记录的重复观测次数），仅在 ``health_ok`` 值未变时累计。
 
 * 日志字段：``{ts, level, provider, backend, kind, event, session_id?, msg}``，
   ``event ∈ onboard|register|health|drain|migrate|offboard|error|info``。
@@ -81,11 +82,15 @@ LOG_EVENTS = frozenset(
 EVENTS = LOG_EVENTS
 STALE_S = 120
 MAX_EVENTS = 100
-#: 同一 lease/slot 的 health 事件最小间隔（秒）。健康探针抖动时，若每个
-#: tick 都写一条 health 日志，kaggle-controller.log 会指数级膨胀；限频后
-#: 只保留"首次变化"和间隔后的稳定状态，当前 health 仍由 backends[].health_ok
-#: 实时呈现，不丢状态。
-HEALTH_EVENT_MIN_INTERVAL_S = 300
+#: 同一 lease/slot 同状态 health 事件的硬下限（秒）：窗口内最多一条，
+#: 其余重复观测只累计 ``suppressed`` 计数（状态翻转不受此限，见下）。
+HEALTH_EVENT_MIN_INTERVAL_S = 60
+#: 稳定状态汇总周期（秒）：窗口内的重复观测不写行，只在最近一条 health
+#: 事件上累加 suppressed；到点写一条带「此前 N 次未记录」的汇总行。
+#: 为什么不能只用 60s：控制器 tick 约 60–68s，窗口等于 tick 时几乎每拍都在
+#: 窗口外，等于没有抑制（kaggle-controller.log 涨到 68M 的直接机制）。
+#: **状态翻转必须立即记录**，只受 MIN_INTERVAL 约束的是"同值重复"。
+HEALTH_EVENT_ROLLUP_S = 300
 DEFAULT_STATUS_DIRNAME = "provider-status"
 ENV_STATUS_DIR = "COLAB_LAB_PROVIDER_STATUS_DIR"
 
@@ -262,6 +267,11 @@ def normalize_event(raw: Any) -> dict[str, Any] | None:
     instance_id = str(raw.get("instance_id") or "").strip()
     if instance_id:
         row["instance_id"] = instance_id
+    # 可选扩展：被抑制未记录的重复 health 观测次数（只出现在 health 行上）。
+    # 让"同槽同状态只记一条"不丢量：稳定期到底重复了多少次仍可读。
+    suppressed = _int_or_none(raw.get("suppressed"))
+    if suppressed:
+        row["suppressed"] = int(suppressed)
     return row
 
 
@@ -285,13 +295,26 @@ def normalize_status_doc(raw: Any, *, now: float | None = None) -> dict[str, Any
         event = normalize_event(row)
         if event is not None:
             events.append(event)
-    return {
+    # 可选内部扩展：待上报的重复 health 观测计数（lease/slot 追踪键 → N）。
+    # 只影响日志抑制口径，读取方（admin/bridge）忽略即可。
+    health_suppressed: dict[str, int] = {}
+    raw_suppressed = raw.get("health_suppressed")
+    if isinstance(raw_suppressed, dict):
+        for key, value in raw_suppressed.items():
+            identity = str(key or "").strip()
+            count = _int_or_none(value)
+            if identity and count and count > 0:
+                health_suppressed[identity] = int(count)
+    doc: dict[str, Any] = {
         "provider": provider,
         "kind": kind,
         "updated_at": int(_number(raw.get("updated_at") or raw.get("updated"), 0)),
         "backends": backends,
         "events": events[-MAX_EVENTS:],
     }
+    if health_suppressed:
+        doc["health_suppressed"] = health_suppressed
+    return doc
 
 
 def resident_readiness(backend: Any) -> dict[str, Any]:
@@ -324,6 +347,7 @@ def make_log_record(
     msg: str,
     session_id: str | None = None,
     instance_id: str | None = None,
+    suppressed: int = 0,
     ts: float | int | None = None,
 ) -> dict[str, Any]:
     """构造冻结契约日志行；event 不在词表内直接抛错（防口径漂移）。
@@ -348,6 +372,8 @@ def make_log_record(
     }
     if instance_id:
         record["instance_id"] = str(instance_id)
+    if suppressed:
+        record["suppressed"] = int(suppressed)
     if session_id:
         record["session_id"] = str(session_id)
     return record
@@ -408,17 +434,19 @@ def _event_identity(event: Any) -> str:
     return str(row.get("instance_id") or "").strip() or str(row.get("backend") or "").strip()
 
 
-def _last_health_event(
-    events: Any, identity: str
-) -> tuple[str | None, int]:
-    """返回该 lease/slot 最近一条 health 事件的 (detail, ts)；没有则 (None, 0)。"""
+def _last_health_event(events: Any, identity: str) -> dict[str, Any] | None:
+    """返回该 lease/slot 最近一条 health 事件行；没有则 None。
+
+    返回整行（而不只是 detail）以便同时读 ``ts``（限频窗口）与 ``suppressed``
+    （上一次已上报的未记录次数）；待上报计数另存文档顶层 ``health_suppressed``。
+    """
     for event in reversed(list(events or [])):
         if not isinstance(event, dict) or event.get("event") != "health":
             continue
         if _event_identity(event) != identity:
             continue
-        return str(event.get("detail") or ""), int(_number(event.get("ts"), 0))
-    return None, 0
+        return event
+    return None
 
 
 def _load_doc(path: Path) -> dict[str, Any] | None:
@@ -436,20 +464,34 @@ def _transition_events(
     ts: int,
     prev_events: Any = None,
     health_min_interval_s: float = HEALTH_EVENT_MIN_INTERVAL_S,
+    health_rollup_s: float = HEALTH_EVENT_ROLLUP_S,
+    health_pending: dict[str, int] | None = None,
 ) -> list[dict[str, Any]]:
     """由前后后端快照差分出生命周期事件（发布点统一生成，控制器无需逐点埋点）。
 
     差分键是 :func:`backend_identity`（lease/slot 唯一标识），不是展示名：
-    同名 backend 各自独立差分，不会互相塌陷。health 事件额外限频：同一
-    lease/slot 在 ``health_min_interval_s`` 内最多一条，且与最近一条已记录
-    的 health 值相同时完全不重复；健康状态本身仍实时写在 backends[].health_ok。
+    同名 backend 各自独立差分，不会互相塌陷。health 事件的口径：
+
+    * **翻转立即记录**：detail（``health_ok=True/False``）与最近一条已记录行
+      不同 → 立即写一条，不受限频窗口约束（旧实现把翻转也压在 300s 窗口里，
+      真翻转会等到窗口后甚至丢失）。
+    * **同值重复抑制 + 计数**：同槽同状态在 ``health_min_interval_s``（60s）内
+      只允许一条；窗口内重复观测不写行，只在 ``health_pending[identity]`` 里
+      累计。超过 ``health_rollup_s``（300s）写一条汇总行，行上带
+      ``suppressed``（此前 N 次未记录），随后计数清零。
+    * 计数与"已上报"分开存：``suppressed`` 是事件行上的**已上报**值（不可变），
+      ``health_pending`` 是文档顶层的**待上报**计数；不共用同一字段，避免下一
+      次汇总把已上报的 N 再数一遍。
+    * 健康状态本身仍每拍实时写在 backends[].health_ok，不因抑制丢状态。
     """
     events: list[dict[str, Any]] = []
 
-    def add(event: str, name: str, detail: str, identity: str) -> None:
+    def add(event: str, name: str, detail: str, identity: str, suppressed: int = 0) -> None:
         row: dict[str, Any] = {"ts": ts, "event": event, "backend": name, "detail": detail}
         if identity and identity != name:
             row["instance_id"] = identity
+        if suppressed:
+            row["suppressed"] = int(suppressed)
         events.append(row)
 
     prev_list = [b for b in (prev.values() if isinstance(prev, dict) else (prev or [])) if isinstance(b, dict)]
@@ -459,6 +501,39 @@ def _transition_events(
         prev_by_key[backend_identity(b)] = b
         prev_by_name.setdefault(str(b.get("name") or ""), []).append(b)
     matched: set[str] = set()
+
+    def track_health(
+        backend: dict[str, Any], name: str, identity: str
+    ) -> None:
+        """health 事件口径：首见必记、翻转立即记、同值重复抑制 + 计数。"""
+        if backend.get("health_ok") is None:
+            return
+        detail = f"health_ok={backend['health_ok']}"
+        last = _last_health_event(prev_events, identity)
+        if last is None:
+            # 新租约/新槽位首见：直接记一条。否则健康槽位永远没有 health 行
+            # （旧口径只在"变化"时记，而且 False 的变化远多于 True）。
+            add("health", name, detail, identity)
+            return
+        last_detail = str(last.get("detail") or "")
+        last_ts = int(_number(last.get("ts"), 0))
+        pending = isinstance(health_pending, dict)
+        suppressed = max(0, _int_or_none(health_pending.get(identity)) or 0) if pending else 0
+        elapsed = ts - last_ts
+        if last_detail != detail:
+            # 翻转：立即记录（不受窗口限制），并把旧状态的未记录次数带出。
+            add("health", name, detail, identity, suppressed=suppressed)
+            if pending:
+                health_pending[identity] = 0
+        elif elapsed >= max(0.0, health_rollup_s, health_min_interval_s):
+            # 稳定状态到点汇总：一条带计数的行，随后待上报计数清零。
+            add("health", name, detail, identity, suppressed=suppressed)
+            if pending:
+                health_pending[identity] = 0
+        elif pending:
+            # 窗口内同值重复：不写行，只累计待上报次数（不丢量）。
+            health_pending[identity] = suppressed + 1
+
     for b in cur:
         name = str(b["name"])
         identity = backend_identity(b)
@@ -475,6 +550,7 @@ def _transition_events(
                 matched_key = candidate_key
         if old is None:
             add("onboard", name, f"state={b['state']}", identity)
+            track_health(b, name, identity)
             continue
         matched.add(matched_key)
         if b["state"] in _TERMINAL_STATES and old["state"] not in _TERMINAL_STATES:
@@ -485,19 +561,12 @@ def _transition_events(
         new_draining = bool((b.get("lease") or {}).get("role") == "draining") or b["state"] == "draining"
         if new_draining and not old_draining:
             add("drain", name, "draining", identity)
-        if b.get("health_ok") is not None:
-            detail = f"health_ok={b['health_ok']}"
-            last_detail, last_ts = _last_health_event(prev_events, identity)
-            if last_detail is None:
-                # 还没有 health 日志：与上一快照比较，且首见（old 健康未知）也记一条。
-                if old.get("health_ok") is None or old.get("health_ok") != b.get("health_ok"):
-                    add("health", name, detail, identity)
-            elif last_detail != detail and (
-                health_min_interval_s <= 0 or ts - last_ts >= health_min_interval_s
-            ):
-                # 与"最近一次已记录"比较：被限频抑制的变化会保留到下一窗口，
-                # 不会因为快照每 tick 更新而丢失最终稳定状态。
-                add("health", name, detail, identity)
+        track_health(b, name, identity)
+    if isinstance(health_pending, dict):
+        # 已离场的 lease/slot 不再保留计数（防止文档无限增长）。
+        live = {backend_identity(b) for b in cur}
+        for identity in [k for k in health_pending if k not in live]:
+            health_pending.pop(identity, None)
     for identity, old in prev_by_key.items():
         if identity not in matched and old["state"] not in _TERMINAL_STATES:
             add("offboard", str(old["name"]), "removed", identity)
@@ -546,9 +615,11 @@ def publish_status(
         prev_doc = normalize_status_doc(writer.memory)
     prev_backends: Any = []
     prev_events: list[dict[str, Any]] = []
+    health_pending: dict[str, int] = {}
     if prev_doc is not None and prev_doc["provider"] == provider_name:
         prev_backends = list(prev_doc["backends"])
         prev_events = list(prev_doc["events"])
+        health_pending = dict(prev_doc.get("health_suppressed") or {})
 
     cur_backends = []
     for row in backends or []:
@@ -557,7 +628,11 @@ def publish_status(
             cur_backends.append(backend)
 
     new_events = _transition_events(
-        prev_backends, cur_backends, ts=ts, prev_events=prev_events
+        prev_backends,
+        cur_backends,
+        ts=ts,
+        prev_events=prev_events,
+        health_pending=health_pending,
     )
     for row in events or []:
         event = normalize_event(row)
@@ -573,6 +648,10 @@ def publish_status(
         "backends": cur_backends,
         "events": (prev_events + new_events)[-MAX_EVENTS:],
     }
+    if health_pending:
+        doc["health_suppressed"] = {
+            key: int(value) for key, value in health_pending.items() if int(value) > 0
+        }
 
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -590,14 +669,19 @@ def publish_status(
     elif emit_logs:
         for event in new_events:
             try:
+                suppressed = int(_number(event.get("suppressed"), 0))
+                msg = str(event.get("detail") or event["event"])
+                if suppressed:
+                    msg = f"{msg}（此前 {suppressed} 次未记录）"
                 emit_log_record(make_log_record(
                     level="INFO" if event["event"] != "error" else "ERROR",
                     provider=provider_name,
                     backend=event["backend"],
                     kind=kind_name,
                     event=event["event"],
-                    msg=str(event.get("detail") or event["event"]),
+                    msg=msg,
                     instance_id=event.get("instance_id"),
+                    suppressed=suppressed,
                     ts=event["ts"] or ts,
                 ), logger=logger)
             except Exception:  # noqa: BLE001 — 日志失败不影响发布结果
