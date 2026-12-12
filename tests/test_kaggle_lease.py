@@ -190,6 +190,7 @@ def make_ctrl(
     nonce_dataset_delete_grace_s: int = kl.DEFAULT_NONCE_DATASET_DELETE_GRACE_S,
     sleep=None,
     monotonic=None,
+    relay_health_probe=None,
 ):
     accounts = (
         accounts
@@ -225,6 +226,7 @@ def make_ctrl(
         channel=kl.KernelNonceChannel(channel),
         builder=kl.KernelBuilder(cfg.bootstrap_path, root=tmp / "kernels"),
         session_count=session_count,
+        relay_health_probe=relay_health_probe,
         now=clock or (lambda: T0),
         sleep=sleep,
         monotonic=monotonic,
@@ -1698,3 +1700,179 @@ def test_collision_hint_points_at_the_fix(tmp_path, capsys):
     assert "register_name_collision name=kaggle count=2" in err
     assert "hint=shared_register_name" in err
     assert "KAGGLE_PER_SLOT_REGISTER_NAMES" in err or "max_concurrent" in err
+
+
+# —— 健康口径：逐槽 relay /v1/health（问题清单 #45② / #47①） ————————————
+
+
+def test_health_ok_follows_relay_probe_and_lease_state(tmp_path):
+    """health_ok = relay /v1/health 200 且 lease active；503/超时 → False。"""
+    ctrl, _api, _ = make_ctrl(tmp_path)
+    rec = active_lease(ctrl, started=T0 - 3600)
+    ctrl._relay_health_probe = lambda r: True
+    assert ctrl._health_ok_for(rec, T0) is True
+    ctrl._relay_health_probe = lambda r: False
+    assert ctrl._health_ok_for(rec, T0) is False
+    # 非 active（排队/启动/终态）：不接活也不探端口 → null（由 state 说明）。
+    starting = dict(rec, status=kl.LEASE_STARTING)
+    ctrl._relay_health_probe = lambda r: True
+    assert ctrl._health_ok_for(starting, T0) is None
+    # 仍 active 但在排空：不接新会话 → False。
+    assert ctrl._health_ok_for(dict(rec, draining=True), T0) is False
+
+
+def test_health_ok_is_unknown_during_register_grace(tmp_path):
+    ctrl, _api, _ = make_ctrl(tmp_path)
+    rec = active_lease(ctrl, started=T0)
+    ctrl._relay_health_probe = lambda r: False
+    # 刚变 ACTIVE：REGISTER 尚未挂上，不能记 False。
+    assert ctrl._health_ok_for(rec, T0 + 30) is None
+    assert ctrl._health_ok_for(rec, T0 + ctrl.cfg.health_probe_grace_s + 1) is False
+
+
+def test_health_ok_is_unknown_when_probe_cannot_resolve_port(tmp_path):
+    """端口解析不到（无 relay-status/模板）→ None，不把“测不到”写成“不健康”。"""
+    ctrl, _api, _ = make_ctrl(tmp_path)
+    ctrl.cfg.health_relay_status_path = str(tmp_path / "no-relay-status.json")
+    ctrl.cfg.health_backend_ports = {}
+    rec = active_lease(ctrl, started=T0 - 3600)
+    rec["backend"] = "kaggle-no-such-slot"
+    ctrl.store.upsert(rec)
+    assert ctrl._health_ok_for(rec, T0) is None
+
+
+def test_relay_health_probe_maps_slot_ports_from_templates():
+    ports = kl.default_health_backend_ports()
+    assert ports["kaggle-balsercamps"] == 19018
+    assert [ports[f"kaggle-balsercamps-{n}"] for n in (2, 3, 4, 5)] == [
+        19020, 19021, 19022, 19023
+    ]
+    # 5 个槽位端口互不相同（逐槽探针的前提）。
+    assert len({ports[f"kaggle-balsercamps{n}"] for n in ("", *("-" + str(i) for i in range(2, 6)))}) == 5
+
+
+def _serve_once(payload: bytes, status: int = 200):
+    """起一个只答一次 /v1/health 的本机 HTTP 服务，返回 (port, thread)。"""
+    import http.server
+    import threading
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802 — http.server 约定
+            if self.path != "/v1/health":
+                self.send_error(404)
+                return
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *_args):  # 静音测试输出
+            return
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server.server_address[1], server, thread
+
+
+def test_probe_relay_health_200_true_503_false():
+    port, server, thread = _serve_once(b'{"ok": true, "name": "kaggle"}', 200)
+    try:
+        ok, detail = kl.probe_relay_health("127.0.0.1", port)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+    assert ok is True, detail
+    assert "status=200" in detail
+
+    port, server, thread = _serve_once(b"no executor registered", 503)
+    try:
+        ok, detail = kl.probe_relay_health("127.0.0.1", port)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+    assert ok is False, detail
+    assert "status=503" in detail
+
+
+def test_probe_relay_health_connection_refused_is_false():
+    import socket
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()  # 端口已关闭 → 拒连
+    ok, detail = kl.probe_relay_health("127.0.0.1", port, timeout_s=0.5)
+    assert ok is False, detail
+    assert "url=http://127.0.0.1:" in detail
+
+
+def test_relay_health_probe_uses_relay_status_port(tmp_path):
+    """relay-status 里的端口优先于模板（只读证据，不改端口分配）。"""
+    port, server, thread = _serve_once(b'{"ok": true}', 200)
+    try:
+        ctrl, _api, _ = make_ctrl(tmp_path)
+        ctrl.cfg.health_relay_status_path = str(tmp_path / "relay-status.json")
+        (tmp_path / "relay-status.json").write_text(json.dumps({
+            "updated": int(T0),
+            "groups": [{
+                "port": 19100,
+                "backend_states": [{
+                    "name": "kaggle-balsercamps-2",
+                    "addr": f"127.0.0.1:{port}",
+                    "listen": True,
+                }],
+            }],
+        }))
+        rec = {"id": "balsercamps/bridge-kaggle-balsercamps-2-20261212T000000",
+               "backend": "kaggle-balsercamps-2"}
+        ok, detail = kl.relay_health_probe(rec, ctrl.cfg, now=T0, ports={})
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+    assert ok is True, detail
+    assert "source=relay-status" in detail
+    assert str(port) in detail
+
+
+def test_five_slots_publish_unique_names_and_per_slot_health(tmp_path, capsys):
+    """5 个槽位逐槽发布：不塌成一条，health 日志能逐槽区分活/死。"""
+    acct = make_account(tmp_path, "balsercamps", max_concurrent=5)
+    healthy = {0, 1, 3, 4}
+    ctrl, _api, _ = make_ctrl(tmp_path, [acct])
+    ctrl.cfg.state_dir = str(tmp_path)
+    ctrl.cfg.provisioning = False
+    ctrl._relay_health_probe = lambda rec: int(rec.get("slot") or 0) in healthy
+    for slot in range(5):
+        _active_lease_in_slot(ctrl, slot, started=T0 - 3600)
+    capsys.readouterr()
+    now = T0
+    ctrl._publish_provider_status(now)
+
+    doc = json.loads(
+        (tmp_path / "provider-status" / "kaggle.json").read_text()
+    )
+    assert len(doc["backends"]) == 5
+    assert len({b["instance_id"] for b in doc["backends"]}) == 5
+    assert [b["health_ok"] for b in doc["backends"]] == [True, True, False, True, True]
+    names = {b["name"] for b in doc["backends"]}
+    assert names == {
+        "kaggle-balsercamps",
+        "kaggle-balsercamps-2",
+        "kaggle-balsercamps-3",
+        "kaggle-balsercamps-4",
+        "kaggle-balsercamps-5",
+    }
+    health = [e for e in doc["events"] if e["event"] == "health"]
+    assert len(health) == 5, "首见逐槽各记一条 health"
+    assert {e["instance_id"] for e in health} == set(doc["backends"][i]["instance_id"] for i in range(5))
+    assert [e["detail"] for e in health] == [
+        "health_ok=True", "health_ok=True", "health_ok=False", "health_ok=True", "health_ok=True"
+    ]
+    err = capsys.readouterr().err
+    assert "health_ok=False" in err
+    assert "kaggle-balsercamps-3" in err, "health 日志必须能定位到具体槽位"
