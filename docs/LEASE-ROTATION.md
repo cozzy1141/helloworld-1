@@ -408,11 +408,25 @@ mean_lifetime_s=… source=… starts_per_account=… reason=… effective={…}
   记入 `small_sample`，控制器把 `tier_samples` / `probe_eligible` 透传到
   账号视图与资格日志。理由：观测不足时档位推断不成立，钉死 T4 会变成
   “没数据 → T4 → 永不运行 → 永无数据”的冷启动死循环。
+- **样本数契约（TIER-CONTRACT-20261212）**：加载器同时认三种写法，任一即可：
+  1. **现行生成器格式（必须支持）**：`stats.<slug>.n`（别名同上），可选
+     `stats.<slug>.probe_eligible`；`tiers` 仍是扁平 `slug -> "T3"`。
+     2026-12-12 14:17 现场文件就是这个结构（小样本带
+     `note: "small-sample keep"`，`tier` 保持 prev），旧加载器只读条目内部
+     字段 → `samples={}` → 小样本解除钉死从未触发。
+  2. **条目内联**：`tiers.<slug>` 为对象时读 `tier` + `n` / `probe_eligible`；
+     `tiers` 为列表时读每项。
+  3. **显式新格式（可选）**：顶层 `samples: {"<slug>": <n>}` 与
+     `probe_eligible: ["<slug>", ...]` 或 `{"<slug>": true}`。
+
+  条目内联值优先，顶层值只补缺；只收录已出现在 `tiers` 里的账号（无档位
+  账号本来就不受门控，避免噪声）。`stats` 里的汇总键（如 `total`）忽略。
 - **T4 兜底**：可服务租约（`serviceable`）低于 `min_serving`（尤其 =0）时，
   若已无其它可用账号，T4 允许兜底认领/扩容把池拉起来（`tier_fallback_allowed`）；
   池达到下限后不再用 T4 扩容，档位偏好排序始终生效（先 T1/T2/T3/T4）。
-- 生成器侧配套（控制面）：每个账号条目请写出样本数 `n`，或对小样本账号写
-  `probe_eligible: true`；不写也能靠上面的兜底不空转，但档位仍会把它标成 T4。
+- 生成器侧配套（控制面，当前**不改也能生效**）：现行 `stats.<slug>.n` 已被
+  读取；建议再在每个 `stats.<slug>` 里加 `"probe_eligible": <bool>`（无样本/
+  样本不足为 true），并在日志打印 `small-sample keep` 的账号名，便于核对。
 
 运行时状态是另一个文件 `~/.local/state/colab-lab/rotation.json`
 （与配置同名、不同目录）：active/warm 摘要、最近一轮 plan、告警、
