@@ -60,7 +60,9 @@ docker build --target executor --build-arg VERSION=2.0.0 -t bridge-executor:2.0.
 
 > **控制面合并部署是唯一正确姿势**：本控制面的 relay 必须是单进程多 group
 > （bridge executor relay -all，见 deploy/docker/compose.control.yml /
-> run-control-docker.sh），同时托管 18880（agent）与 18881（colab）。
+> run-control-docker.sh），当前托管的是 colab 组 18881/19002（以及 19003-19005）；
+> agent 组 18880/19001 随 `executors/agent.json` 删除已于 2026-11-28 停用（C6），
+> 显式恢复步骤见 docs/relay-groups.md 第 6 节。
 > compose.relay.yml 是独立单后端部署专用：它启动旧 bridge relay 入口，
 > 该入口会丢弃 Cmd、只起 agent 一个后端。2026-11-29 事故：用它重建
 > bridge-relay 后 19002-19005 与 18881 全灭，colab 通道断了数小时。

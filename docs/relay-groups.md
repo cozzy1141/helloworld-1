@@ -122,7 +122,15 @@ bridge dash \
 
 ## 6. 策略与迁移
 
-合并模式要求 **主 relay 也走策略目录**。当前部署需要新增一份 agent 策略：
+合并模式要求 **主 relay 也走策略目录**。当前控制面的策略目录只有 colab 组
+（18881/19002）：2026-11-28 C6 已删除 agent.json，18880/19001 组停用
+（reports/closeout-small-items-20261128.md）。**新部署不需要 agent 策略**。
+
+下面这一段是**显式恢复 agent 组**的步骤（不是合并模式的前置条件）；恢复后
+relay 会在该组注册成功时打 `WARN REGISTER agent 组` 提示核查（internal/relay/relay.go），
+属预期行为，校验不变。恢复前把 canonical 重建规格的 `RELAY_HEALTH_PORTS` 与
+`probes.health_urls` 同时加回 18880（`deploy/watchdog/canonical/relay-rebuild-spec.json` 的
+notes 里有两种合法组合，守卫只接受那两种）：
 
 ```bash
 cp deploy/executors/agent.json.example ~/.config/bridge/executors/agent.json

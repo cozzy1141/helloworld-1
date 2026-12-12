@@ -18,7 +18,7 @@ executor-link 承担，不再复活旧转发。relay 和 dash 已经在 Docker �
 
 | service | 跑什么 | 端口 | 特殊点 |
 |---|---|---|---|
-| relay | `bridge executor relay -all` | 18880/18881/19001/19002 | 沿用 run-control-docker.sh 的命令 |
+| relay | `bridge executor relay -all` | 18881/19002/19003/19004/19005（18880/19001 随 agent.json 删除已停用，2026-11-28 C6） | 沿用 run-control-docker.sh 的命令 |
 | dash | `bridge dash` | 8765 | 必须 `pid: host`，否则 /proc 看不到宿主 |
 | dash-tasks | `bridge dash`（带 tasks） | 8767 | 凭据只传 `-auth-file`（0600 文件），口令不进 argv/ps |
 | mcp-relay | Python `codeg-mcp-relay` | 18990 | 必须 `pid: host` + 挂宿主 `/tmp` + 挂 `/usr/local/bin/codeg-mcp` |

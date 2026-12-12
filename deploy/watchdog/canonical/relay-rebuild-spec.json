@@ -31,8 +31,12 @@
   },
   "env": {
     "HOME": "/home/bridge",
-    "RELAY_HEALTH_PORTS": "18880,18881"
+    "RELAY_HEALTH_PORTS": "18881"
   },
+  "notes": [
+    "2026-11-28 C6（reports/closeout-small-items-20261128.md）：agent 组 18880/19001 随 executors/agent.json 删除已停用；默认只期待 colab 组 18881/19002。",
+    "显式恢复 agent 组：env.RELAY_HEALTH_PORTS 改回 \"18880,18881\"、probes.health_urls 补回 http://127.0.0.1:18880/v1/health，并恢复 executors/agent.json（docs/relay-groups.md 第 6 节）。守卫只接受 18881 或 18880,18881 这两种精确组合，health_urls 必须与端口一一对应。"
+  ],
   "entrypoint": "/usr/local/bin/entrypoint",
   "cmd": ["relay"],
   "mounts": [
@@ -52,7 +56,6 @@
     "home": "/home/bridge",
     "token_glob": "$HOME/.config/bridge/*.token",
     "health_urls": [
-      "http://127.0.0.1:18880/v1/health",
       "http://127.0.0.1:18881/v1/health"
     ],
     "expected_http": 200

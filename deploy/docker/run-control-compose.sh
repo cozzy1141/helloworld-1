@@ -49,7 +49,7 @@ done
 pkill -f '[c]laude-transcript-sync' 2>/dev/null || true
 pkill -f '[c]odeg-mcp-relay' 2>/dev/null || true
 sleep 3
-for p in 18990 18995 18771 8765 8767 18880 18881 19001 19002; do
+for p in 18990 18995 18771 8765 8767 18881 19002; do
   if ss -tln 2>/dev/null | grep -q ":$p "; then log "  WARN port $p still in use"; else log "  port $p free"; fi
 done
 
@@ -72,9 +72,11 @@ $SUDO docker compose -f deploy/docker/compose.control.yml up -d
 log "=== 4. 自检 ==="
 sleep 10
 $SUDO docker compose -f deploy/docker/compose.control.yml ps
-for p in 18990 18995 18771 8765 8767 18880 18881 19001 19002; do
+# 端口自检只看 C6 后仍应存在的组：18881/19002（agent 组 18880/19001 已随
+# agent.json 删除停用，2026-11-28 C6；显式恢复 agent 组时把它们加回本列表）。
+for p in 18990 18995 18771 8765 8767 18881 19002; do
   if ss -tln 2>/dev/null | grep -q ":$p "; then log "  port $p OK"; else log "  port $p MISSING"; fi
 done
 curl -fsS http://127.0.0.1:18995/healthz >/dev/null 2>&1 && log "  mcp-bridge /healthz OK" || log "  mcp-bridge /healthz FAIL"
-curl -fsS http://127.0.0.1:18880/v1/health >/dev/null 2>&1 && log "  relay 18880 /v1/health OK" || log "  relay 18880 /v1/health FAIL"
+curl -fsS http://127.0.0.1:18881/v1/health >/dev/null 2>&1 && log "  relay 18881 /v1/health OK" || log "  relay 18881 /v1/health FAIL"
 log "done. 日志：sudo docker compose -f deploy/docker/compose.control.yml logs -f <service>"

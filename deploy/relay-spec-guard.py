@@ -26,6 +26,15 @@ DEFAULT_EVIDENCE = REPO_ROOT / "reports" / "relay-spec-guard-20261211-evidence"
 DOCKER = os.environ.get("RELAY_SPEC_GUARD_DOCKER", "docker")
 CURL = os.environ.get("RELAY_SPEC_GUARD_CURL", "curl")
 
+# 2026-11-28 C6（reports/closeout-small-items-20261128.md）：agent 组（18880/19001）
+# 随 executors/agent.json 删除已停用，默认只期待 colab 组 18881。健康端口集合
+# 只有两种合法值：默认的 colab-only，或显式恢复 agent 组时的 18880,18881；
+# 不引入通配/放宽，health_urls 必须与端口集合逐项对应。
+HEALTH_PORT_SETS: dict[str, list[str]] = {
+    "18881": ["18881"],
+    "18880,18881": ["18880", "18881"],
+}
+
 
 class GuardError(Exception):
     pass
@@ -105,8 +114,11 @@ def expected_field_diffs(spec: dict[str, Any]) -> list[str]:
     check(env.get("HOME") == "/home/bridge", "env.HOME", "/home/bridge", env.get("HOME"))
     check(env.get("HOME") == runtime.get("home"),
           "env.HOME vs runtime.home", runtime.get("home"), env.get("HOME"))
-    check(env.get("RELAY_HEALTH_PORTS") == "18880,18881",
-          "env.RELAY_HEALTH_PORTS", "18880,18881", env.get("RELAY_HEALTH_PORTS"))
+    ports = env.get("RELAY_HEALTH_PORTS")
+    ports_ok = isinstance(ports, str) and ports in HEALTH_PORT_SETS
+    check(ports_ok, "env.RELAY_HEALTH_PORTS", sorted(HEALTH_PORT_SETS), ports)
+    want_urls = ([f"http://127.0.0.1:{p}/v1/health" for p in HEALTH_PORT_SETS[ports]]
+                 if ports_ok else [])
 
     check(spec.get("build_source", "docker-run") == "docker-run",
           "build_source", "docker-run", spec.get("build_source", "docker-run"))
@@ -141,9 +153,8 @@ def expected_field_diffs(spec: dict[str, Any]) -> list[str]:
     check(probes.get("expected_http") == 200, "probes.expected_http", 200,
           probes.get("expected_http"))
     urls = probes.get("health_urls") or []
-    check(urls == ["http://127.0.0.1:18880/v1/health", "http://127.0.0.1:18881/v1/health"],
-          "probes.health_urls", ["http://127.0.0.1:18880/v1/health",
-                                 "http://127.0.0.1:18881/v1/health"], urls)
+    check(ports_ok and urls == want_urls, "probes.health_urls",
+          want_urls or "<needs a pinned RELAY_HEALTH_PORTS set>", urls)
     return diffs
 
 
@@ -154,7 +165,11 @@ def validate_spec(spec: dict[str, Any]) -> int:
         for d in diffs:
             err(f"  DIFF {d}")
         return 1
-    out("SPEC-OK: all pinned fields present and consistent")
+    ports = str(spec.get("env", {}).get("RELAY_HEALTH_PORTS", ""))
+    agent_enabled = "18880" in ports.split(",")
+    suffix = ("；agent 组 18880/19001 为显式启用（默认配置不含，见 spec notes）"
+              if agent_enabled else "；未期待 agent 组 18880（C6 已停用）")
+    out(f"SPEC-OK: all pinned fields present and consistent{suffix}")
     return 0
 
 

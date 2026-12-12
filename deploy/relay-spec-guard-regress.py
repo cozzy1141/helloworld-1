@@ -40,7 +40,7 @@ case "$CMD" in
   run)
     shift
     /bin/echo "$@" >> "$TMP/run-args.txt"
-    user=""; home=""; network=""; restart=""; init=false; entrypoint=""; image=""; cmd=""; compose=false
+    user=""; home=""; envs=""; network=""; restart=""; init=false; entrypoint=""; image=""; cmd=""; compose=false
     while [ "$#" -gt 0 ]; do
       case "$1" in
         --user) user="$2"; shift 2 ;;
@@ -48,20 +48,20 @@ case "$CMD" in
         --restart) restart="$2"; shift 2 ;;
         --init) init=true; shift ;;
         --entrypoint) entrypoint="$2"; shift 2 ;;
-        -e) case "$2" in HOME=*) home="${2#HOME=}" ;; esac; shift 2 ;;
+        -e) case "$2" in HOME=*) home="${2#HOME=}" ;; esac; envs="$envs${envs:+|}$2"; shift 2 ;;
         -v|--health-cmd|--health-interval|--health-timeout|--health-retries|--health-start-period|--tmpfs|--cap-drop|--security-opt|--pids-limit|--stop-timeout) shift 2 ;;
         -d|--read-only) shift ;;
         --name) shift 2 ;;
         *) if [ -z "$image" ]; then image="$1"; else cmd="$cmd $1"; fi; shift ;;
       esac
     done
-    /usr/bin/python3 - "$STATE" "$user" "$home" "$network" "$restart" "$init" "$entrypoint" "$image" "$cmd" <<'PY'
+    /usr/bin/python3 - "$STATE" "$user" "$home" "$envs" "$network" "$restart" "$init" "$entrypoint" "$image" "$cmd" <<'PY'
 import json, sys
-p, user, home, network, restart, init, entrypoint, image, cmd = sys.argv[1:]
+p, user, home, envs, network, restart, init, entrypoint, image, cmd = sys.argv[1:]
 doc = {
   "Config": {
     "User": user,
-    "Env": ["HOME=" + home, "RELAY_HEALTH_PORTS=18880,18881"] if home else ["RELAY_HEALTH_PORTS=18880,18881"],
+    "Env": [e for e in envs.split("|") if e],
     "Entrypoint": [entrypoint],
     "Cmd": cmd.split(),
     "Labels": {},
@@ -131,7 +131,7 @@ def good_state() -> dict[str, Any]:
     return {
         "Config": {
             "User": "1000:1000",
-            "Env": ["HOME=/home/bridge", "RELAY_HEALTH_PORTS=18880,18881"],
+            "Env": ["HOME=/home/bridge", "RELAY_HEALTH_PORTS=18881"],
             "Entrypoint": ["/usr/local/bin/entrypoint"],
             "Cmd": ["relay"],
             "Labels": {},
@@ -225,10 +225,10 @@ def capture_guard(tmp: Path, mode: str, spec_override: Path | None = None,
     return proc.returncode, proc.stdout, proc.stderr
 
 
-def mutated_spec(tmp: Path, name: str, mutate) -> Path:
+def mutated_spec(tmp: Path, name: str, mutate, prefix: str = "bad") -> Path:
     data = json.loads(SPEC.read_text(encoding="utf-8"))
     mutate(data)
-    path = tmp / f"bad-{name}.json"
+    path = tmp / f"{prefix}-{name}.json"
     path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     return path
 
@@ -239,12 +239,29 @@ def inject_missing_home(d: dict[str, Any]) -> None:
 
 def inject_root_user(d: dict[str, Any]) -> None:
     d["runtime"]["user"] = "0:0"
-    d["env"]["RELAY_HEALTH_PORTS"] = "18880,18881"
 
 
 def inject_compose_path(d: dict[str, Any]) -> None:
     d["build_source"] = "compose"
     d["compose_file"] = "compose.relay.yml"
+
+
+def inject_agent_url_without_port(d: dict[str, Any]) -> None:
+    """默认端口集只有 18881，却多探一个 18880（agent 组未声明）。"""
+    d["probes"]["health_urls"].append("http://127.0.0.1:18880/v1/health")
+
+
+def inject_agent_only_port(d: dict[str, Any]) -> None:
+    """18880 单端口既非默认 colab-only，也非完整的 agent 恢复组合。"""
+    d["env"]["RELAY_HEALTH_PORTS"] = "18880"
+    d["probes"]["health_urls"] = ["http://127.0.0.1:18880/v1/health"]
+
+
+def enable_agent_group(d: dict[str, Any]) -> None:
+    """显式恢复 agent 组：ports 与 health_urls 同时改回 18880,18881。"""
+    d["env"]["RELAY_HEALTH_PORTS"] = "18880,18881"
+    d["probes"]["health_urls"] = ["http://127.0.0.1:18880/v1/health",
+                                  "http://127.0.0.1:18881/v1/health"]
 
 
 def legacy_accepts(_spec: dict[str, Any]) -> bool:
@@ -271,6 +288,8 @@ def main() -> int:
         ("missing_HOME", inject_missing_home, "env.HOME"),
         ("user_root", inject_root_user, "runtime.user"),
         ("compose_path", inject_compose_path, "compose"),
+        ("agent_url_without_port", inject_agent_url_without_port, "probes.health_urls"),
+        ("agent_only_port", inject_agent_only_port, "env.RELAY_HEALTH_PORTS"),
     ]
 
     bilateral_baseline_fail: set[str] = set()
@@ -320,7 +339,26 @@ def main() -> int:
     rc, stdout, stderr = capture_guard(tmp, "guard")
     curl_count = len(curl_args.read_text(encoding="utf-8").splitlines()) if curl_args.exists() else 0
     line("probe failure is fatal", rc != 0, f"rc={rc}")
-    line("health check probed once per port", curl_count == 2, f"curl_calls={curl_count}")
+    line("default health set probed once (18881 only)", curl_count == 1, f"curl_calls={curl_count}")
+    line("default spec does not expect agent port",
+         not any("18880" in ln for ln in curl_args.read_text(encoding="utf-8").splitlines())
+         if curl_args.exists() else False)
+
+    print("=== AGENT GROUP EXPLICIT RE-ENABLE ===")
+    enabled_spec = mutated_spec(tmp, "agent_enabled", enable_agent_group, prefix="spec")
+    rc, stdout, stderr = capture_guard(tmp, "plan", spec_override=enabled_spec)
+    line("agent-enabled spec accepted", rc == 0 and "RELAY_HEALTH_PORTS=18880,18881" in stdout,
+         f"rc={rc}")
+    (tmp / "curl_mode").write_text("200", encoding="utf-8")
+    set_state(tmp, good_state())
+    if curl_args.exists():
+        curl_args.unlink()
+    rc, stdout, stderr = capture_guard(tmp, "probe", spec_override=enabled_spec)
+    curl_count = len(curl_args.read_text(encoding="utf-8").splitlines()) if curl_args.exists() else 0
+    curls = curl_args.read_text(encoding="utf-8") if curl_args.exists() else ""
+    line("agent-enabled probe checks both ports",
+         rc == 0 and curl_count == 2 and "18880" in curls and "18881" in curls,
+         f"rc={rc} curl_calls={curl_count}")
 
     print("=== MANUAL BYPASS MARKER ===")
     rc_no, _, err_no = capture_guard(tmp, "manual-plan")

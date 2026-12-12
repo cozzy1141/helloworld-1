@@ -52,11 +52,13 @@ log "=== 3. 启动合并后的 relay 容器 (18880+18881 / 19001+19002) ==="
   log "  合并模式要求主 relay 也走策略目录；先按 docs/relay-groups.md 建好 agent 策略"
   exit 2
 }
+# 注意：本脚本前置要求 agent.json 存在（缺失即 exit 2），此时 18880 组存在，
+# 故此处保留 RELAY_HEALTH_PORTS=18880,18881（2026-11-28 C6 有意保留，不改）。
+# agent.json 已删时本脚本不可用，线上实际只剩 18881（见 compose.control.yml）。
+# 这些注释必须在命令外：行尾 `\` 续行里的 `#` 会提前结束 docker run。
 $SUDO docker run -d --name bridge-relay \
   --restart unless-stopped --init --network host \
   --user 1000:1000 -e HOME=/home/bridge \
-  # 注意：本脚本前置要求 agent.json 存在（缺失即 exit 2），此时 18880 组存在，故此处保留 18880,18881；
-  # agent.json 已删时本脚本不可用，线上实际只剩 18881（见 compose.control.yml，2026-11-28 C6）。
   -e RELAY_HEALTH_PORTS=18880,18881 \
   -v /home/collin/.config/bridge:/home/bridge/.config/bridge:ro \
   -v /home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw \
