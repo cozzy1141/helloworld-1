@@ -204,6 +204,225 @@ WORKSPACE_CHUNK_RAW_BYTES = (WORKSPACE_CHUNK_CHARS // 4) * 3
 #: 连续上传多少片后复核一次租约 / kernel 存活（避免每片都多打一次探针）。
 WORKSPACE_UPLOAD_BATCH = 8
 WORKSPACE_SYNC_TIMEOUT_S = 300
+#: 缺源（workspace source missing）是配置性错误，不是瞬时故障。旧实现按监控
+#: 周期（30s/tick、每租约一次）无限重试并每次都打一行 workspace_sync_failed：
+#: 2026-12-12 实测约 111 次/小时、12h 1335 条，空转烧 IO 且淹没真故障。
+#: 缺源单独走长退避：首次 60s，之后 2 倍递增，上限 30 分钟；同一 repo 同错误
+#: 在窗口内只记首条，其余只累加计数，恢复时补一条带计数/时长的汇总。
+WORKSPACE_SYNC_BACKOFF_INITIAL_S = 60.0
+WORKSPACE_SYNC_BACKOFF_FACTOR = 2.0
+WORKSPACE_SYNC_BACKOFF_MAX_S = 1800.0
+WORKSPACE_SYNC_LOG_WINDOW_S = 3600.0
+
+
+class WorkspaceSourceMissing(RuntimeError):
+    """控制面工作区源缺失：配置性错误，按 repo 长退避，不当瞬时故障重试。"""
+
+    def __init__(self, missing: Any, root: Any) -> None:
+        self.missing = tuple(str(p) for p in missing)
+        self.root = str(root)
+        #: 以顶层路径为 repo 粒度（newapi/src -> newapi）：退避/日志按 repo
+        #: 隔离，一个 repo 的历史退避不把另一个 repo 的检查拖到同一个长间隔。
+        self.repos = tuple(sorted({p.split("/", 1)[0] for p in self.missing if p}))
+        super().__init__(
+            f"workspace source missing: {', '.join(self.missing)} under {self.root}"
+        )
+
+
+def workspace_source_missing_repos(exc: BaseException) -> tuple[str, ...] | None:
+    """识别缺源错误并返回缺源的 repo 集合；非缺源错误返回 None。
+
+    注入的 fetch（测试/定制）可能只抛普通 ``RuntimeError``，所以除类型判断外
+    也接受同款消息前缀；网络/打包失败/空包等瞬时错误一律返回 None，保持原有
+    重试语义（不进长退避）。
+    """
+    if isinstance(exc, WorkspaceSourceMissing):
+        return exc.repos or ("unknown",)
+    msg = str(exc)
+    marker = "workspace source missing:"
+    if marker not in msg:
+        return None
+    head = msg.split(marker, 1)[1].split(" under ", 1)[0]
+    paths = [p.strip() for p in head.split(",") if p.strip()]
+    repos = tuple(sorted({p.split("/", 1)[0] for p in paths if p}))
+    return repos or ("unknown",)
+
+
+class WorkspaceSyncBackoff:
+    """缺源重试退避 + 日志抑制（纯状态机；时间由调用方传入，便于离线测试）。
+
+    * 只服务 ``workspace source missing``：瞬时错误不经过本类，语义不变。
+    * 状态按 repo 隔离：每个 repo 各自指数退避；只要有一个缺源 repo 到期就
+      允许发起一次检查（本次 tar 覆盖全部 repo，无法只取一个），所以新出现
+      的缺源 repo 不会被另一个 repo 已有的长退避压住；源已恢复的 repo 从状态
+      里移除，不把历史长间隔带进下一次故障。
+    * 日志抑制：同一缺源集合在窗口内只记首条，其余累加 ``suppressed``；被退避
+      挡下的重试累加 ``deferred``；窗口结束或源恢复时输出汇总，“哪个 repo
+      缺源、缺了多久”始终可观测。
+    """
+
+    def __init__(
+        self,
+        *,
+        initial_s: float = WORKSPACE_SYNC_BACKOFF_INITIAL_S,
+        factor: float = WORKSPACE_SYNC_BACKOFF_FACTOR,
+        max_s: float = WORKSPACE_SYNC_BACKOFF_MAX_S,
+        log_window_s: float = WORKSPACE_SYNC_LOG_WINDOW_S,
+    ) -> None:
+        self.initial_s = max(0.0, float(initial_s))
+        self.factor = max(1.0, float(factor))
+        self.max_s = max(self.initial_s, float(max_s))
+        self.log_window_s = max(0.0, float(log_window_s))
+        #: 同步 worker（多租约）与 monitor 线程会并发读写：状态机自持锁，
+        #: 不让“check-then-act”/字典迭代撞上另一个线程的 pop。
+        self._lock = threading.RLock()
+        #: repo -> {"attempts", "first_at", "last_at", "next_at"}
+        self._repos: dict[str, dict[str, float]] = {}
+        #: 上一次失败时观测到的缺源 repo 集合（gate 依据）。
+        self._missing: tuple[str, ...] = ()
+        #: 缺源集合 key -> {"window_at", "first_at", "suppressed", "deferred"}
+        self._log: dict[str, dict[str, float]] = {}
+
+    # —— 退避 ——
+
+    def allows(self, now: float) -> bool:
+        """是否允许发起一次 fetch 检查：任一（上次观测到的）缺源 repo 到期。"""
+        with self._lock:
+            if not self._missing:
+                return True
+            due = [
+                float(self._repos[repo]["next_at"])
+                for repo in self._missing
+                if repo in self._repos
+            ]
+            return not due or min(due) <= float(now)
+
+    def note_deferred(self, now: float) -> None:
+        """记一次被退避挡下的重试（只累加计数，不写日志）。"""
+        with self._lock:
+            st = self._log_for(self._key(self._missing), now)
+            st["deferred"] = float(st.get("deferred") or 0.0) + 1.0
+
+    def note_missing(
+        self, repos: tuple[str, ...] | list[str] | set[str], now: float
+    ) -> dict[str, Any]:
+        """记一次缺源失败：推进每个 repo 的指数退避；返回是否打日志与计数。"""
+        now = float(now)
+        with self._lock:
+            return self._note_missing_locked(repos, now)
+
+    def _note_missing_locked(
+        self, repos: tuple[str, ...] | list[str] | set[str], now: float
+    ) -> dict[str, Any]:
+        ordered = tuple(sorted({str(r) for r in repos if r})) or ("unknown",)
+        # 不在本次缺源集合里的 repo = 已恢复：清掉它的退避，不把历史长间隔
+        # 带进下一次检查（也含未来再次缺失时的起算）。
+        for repo in [r for r in self._repos if r not in ordered]:
+            self._repos.pop(repo, None)
+        delays: list[float] = []
+        attempts = 0
+        for repo in ordered:
+            st = self._repos.get(repo)
+            if st is None:
+                st = self._repos[repo] = {
+                    "attempts": 0.0,
+                    "first_at": now,
+                    "last_at": now,
+                    "next_at": 0.0,
+                }
+            st["attempts"] = float(st.get("attempts") or 0.0) + 1.0
+            st["last_at"] = now
+            delay = min(
+                self.max_s,
+                self.initial_s * (self.factor ** (int(st["attempts"]) - 1)),
+            )
+            st["next_at"] = now + delay
+            delays.append(delay)
+            attempts = max(attempts, int(st["attempts"]))
+        self._missing = ordered
+        key = self._key(ordered)
+        st = self._log.get(key)
+        emit = False
+        suppressed = 0
+        deferred = 0
+        if st is None:
+            st = self._log[key] = {
+                "window_at": now,
+                "first_at": now,
+                "suppressed": 0.0,
+                "deferred": 0.0,
+            }
+            emit = True
+        elif now - float(st["window_at"]) >= self.log_window_s:
+            # 窗口结束：这条日志兼作上个窗口的汇总（抑制/延后条数）。
+            suppressed = int(st.get("suppressed") or 0)
+            deferred = int(st.get("deferred") or 0)
+            st["window_at"] = now
+            st["suppressed"] = 0.0
+            st["deferred"] = 0.0
+            emit = True
+        else:
+            st["suppressed"] = float(st.get("suppressed") or 0.0) + 1.0
+        return {
+            "repos": ordered,
+            "emit": emit,
+            # 下一次允许检查的间隔 = 最早就到期的 repo（多 repo 时不互相拖累）。
+            "next_check_s": int(round(min(delays) if delays else 0.0)),
+            "attempt": attempts,
+            "suppressed": suppressed,
+            "deferred": deferred,
+            "outage_s": int(max(0.0, now - float(st["first_at"]))),
+        }
+
+    def note_ok(self, now: float) -> dict[str, Any] | None:
+        """fetch 成功：源已恢复，退避状态清零；若刚结束一段缺源则返回汇总。"""
+        now = float(now)
+        with self._lock:
+            summary = None
+            if self._missing:
+                st = self._log.pop(self._key(self._missing), None)
+                if st is not None:
+                    summary = {
+                        "repos": self._missing,
+                        "suppressed": int(st.get("suppressed") or 0),
+                        "deferred": int(st.get("deferred") or 0),
+                        "outage_s": int(max(0.0, now - float(st["first_at"]))),
+                    }
+            self._repos.clear()
+            self._missing = ()
+            self._log.clear()
+            return summary
+
+    def snapshot(self) -> dict[str, Any]:
+        """只读状态（测试/排障）：当前缺源 repo 与各自下一次允许检查时刻。"""
+        with self._lock:
+            return {
+                "missing": tuple(self._missing),
+                "repos": {
+                    repo: {
+                        "attempts": int(st.get("attempts") or 0),
+                        "next_at": float(st.get("next_at") or 0.0),
+                        "first_at": float(st.get("first_at") or 0.0),
+                        "last_at": float(st.get("last_at") or 0.0),
+                    }
+                    for repo, st in sorted(self._repos.items())
+                },
+            }
+
+    @staticmethod
+    def _key(repos: tuple[str, ...]) -> str:
+        return ",".join(repos) if repos else "unknown"
+
+    def _log_for(self, key: str, now: float) -> dict[str, float]:
+        st = self._log.get(key)
+        if st is None:
+            st = self._log[key] = {
+                "window_at": float(now),
+                "first_at": float(now),
+                "suppressed": 0.0,
+                "deferred": 0.0,
+            }
+        return st
 #: git 凭证源（相对 WORKSPACE_SRC_ROOT）：容器只挂载了 newapi 目录，
 #: 读不到宿主 ~/.git-credentials。宿主侧把凭证副本放到
 #: newapi/.secrets/git-credentials（.gitignore 已排除 .secrets/），
@@ -817,7 +1036,7 @@ def default_workspace_fetch(root: str = WORKSPACE_SRC_ROOT) -> bytes:
     src_root = Path(root).expanduser()
     missing = [p for p in WORKSPACE_PATHS if not (src_root / p).exists()]
     if missing:
-        raise RuntimeError(f"workspace source missing: {', '.join(missing)} under {src_root}")
+        raise WorkspaceSourceMissing(missing, src_root)
     cmd = [
         "tar",
         "-czf",
@@ -854,7 +1073,7 @@ def default_workspace_fetch_to_file(root: str = WORKSPACE_SRC_ROOT) -> str:
     src_root = Path(root).expanduser()
     missing = [p for p in WORKSPACE_PATHS if not (src_root / p).exists()]
     if missing:
-        raise RuntimeError(f"workspace source missing: {', '.join(missing)} under {src_root}")
+        raise WorkspaceSourceMissing(missing, src_root)
     cmd = [
         "tar",
         "-czf",
@@ -1385,6 +1604,8 @@ class LeaseManager:
         #: workspace sync 正在跑的租约：monitor 每 30s 扫一遍，防止年龄到达
         #: sync_min_age_s 后重复 spawn 上传线程。
         self._syncing: set[str] = set()
+        #: 缺源类 fetch 失败的长退避 + 日志抑制（按 repo 隔离；瞬时错误不经过）。
+        self._ws_backoff = WorkspaceSyncBackoff()
         #: execute_code 心跳在途的租约（单飞）：同一 kernel 的心跳未返回前
         #: 不再排第二个 cell，避免心跳自身堆积。
         self._heartbeating: set[str] = set()
@@ -2179,6 +2400,49 @@ class LeaseManager:
         except Exception:  # noqa: BLE001 — 可观测性写入失败不影响租约
             pass
 
+    def _workspace_fetch_failed(self, lease_id: str, exc: BaseException) -> None:
+        """fetch 失败日志：缺源走长退避 + 抑制计数，其它错误保持原样。"""
+        now = self.now()
+        repos = workspace_source_missing_repos(exc)
+        if repos is None:
+            logger.warning(
+                "workspace_sync_failed lease_id=%s stage=fetch error=%s",
+                lease_id,
+                _redact(f"{type(exc).__name__}: {exc}"),
+            )
+            return
+        info = self._ws_backoff.note_missing(repos, now)
+        # 缺源状态写进租约 last_error：即使日志被窗口抑制，状态字段里也能
+        # 看出哪个 repo 缺源（观测面不依赖日志单点）。
+        self._record_sync_error(lease_id, "source_missing:" + ",".join(info["repos"]))
+        if not info["emit"]:
+            return
+        logger.warning(
+            "workspace_sync_failed lease_id=%s stage=fetch error=source_missing "
+            "repos=%s attempt=%d next_check_s=%d outage_s=%d suppressed=%d deferred=%d",
+            lease_id,
+            ",".join(info["repos"]),
+            info["attempt"],
+            info["next_check_s"],
+            info["outage_s"],
+            info["suppressed"],
+            info["deferred"],
+        )
+
+    def _workspace_fetch_recovered(self) -> None:
+        """fetch 成功：源已恢复，退避清零并补一条恢复汇总（含计数/持续时长）。"""
+        summary = self._ws_backoff.note_ok(self.now())
+        if summary is None:
+            return
+        logger.info(
+            "workspace_sync_recovered source=present repos=%s suppressed=%s "
+            "deferred=%s outage_s=%s",
+            ",".join(summary["repos"]),
+            summary["suppressed"],
+            summary["deferred"],
+            summary["outage_s"],
+        )
+
     def _probe_kernel(self, live: dict[str, Any], backend_name: str = "") -> tuple[bool, str]:
         """轻量复核 kernel 存活：rc==0 即存活（404/断连会抛异常或返回非 0）。"""
         if not (live.get("kernel_id") or ""):
@@ -2305,12 +2569,10 @@ class LeaseManager:
         try:
             tar_path, owns = self._acquire_workspace_tar()
         except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "workspace_sync_failed lease_id=%s stage=fetch error=%s",
-                lease_id,
-                _redact(f"{type(exc).__name__}: {exc}"),
-            )
+            self._workspace_fetch_failed(lease_id, exc)
             return False
+        # fetch 成功 = 源已恢复：退避状态清零，后续检查回到正常节奏。
+        self._workspace_fetch_recovered()
         try:
             try:
                 size = os.path.getsize(tar_path)
@@ -2877,7 +3139,12 @@ class LeaseManager:
         self._spawn(self._sync_workspace_worker, lease_id)
 
     def _maybe_deferred_workspace_sync(self, rec: dict[str, Any], now: float) -> None:
-        """monitor 每轮调：租约活到 sync_min_age_s 后再补一次同步。"""
+        """monitor 每轮调：租约活到 sync_min_age_s 后再补一次同步。
+
+        缺源（配置性错误）按 repo 长退避：被挡下的轮询只累加 deferred 计数，
+        不再每 30s spawn 一次注定失败的 fetch；网络/上传等瞬时错误不经过
+        退避，仍按原语义每轮重试。
+        """
         if not getattr(self.cfg, "sync_workspace", True):
             return
         if rec.get("workspace_synced_at"):
@@ -2886,8 +3153,12 @@ class LeaseManager:
         if not lease_id or lease_id in self._syncing:
             return
         ok, _why = self._sync_gate(rec, now)
-        if ok:
-            self._start_workspace_sync(lease_id)
+        if not ok:
+            return
+        if not self._ws_backoff.allows(now):
+            self._ws_backoff.note_deferred(now)
+            return
+        self._start_workspace_sync(lease_id)
 
     def _maybe_execute_heartbeat(self, rec: dict[str, Any], now: float) -> bool:
         """monitor 每轮调：到间隔就给活 kernel 发一个 trivial execute_code 心跳。
