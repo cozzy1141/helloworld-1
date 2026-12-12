@@ -8,7 +8,8 @@
 本文件锁点：
 (a) `instance_id`（lease/slot 唯一标识）是差分键，同名 N 条后端逐条保留；
 (b) 只有真正翻转的那条 lease 产生 health 事件，其余不误报；
-(c) 同一 lease 的 health 变化限频/去重，稳定状态不重复写日志；
+(c) 同槽同状态 60s 窗口只记一条 + `suppressed` 计数（"此前 N 次未记录"），
+    状态翻转立即记录（不受限频窗口约束）；
 (d) `make_log_record`/事件行带 `instance_id`，backend 仅展示；
 (e) 发布方后补 `instance_id` 时按唯一同名旧行续接状态，不误报 onboard/offboard。
 """
@@ -54,7 +55,11 @@ def test_same_name_backends_are_tracked_per_instance(tmp_path: Path) -> None:
     doc, events = _publish(tmp_path, T0, rows)
     assert len(doc["backends"]) == 3
     assert {b["instance_id"] for b in doc["backends"]} == {r["instance_id"] for r in rows}
-    assert [e["event"] for e in events] == ["onboard", "onboard", "onboard"]
+    assert [e["event"] for e in events if e["event"] == "onboard"] == [
+        "onboard", "onboard", "onboard"
+    ]
+    # 首见必记一条 health（否则健康槽位永远没有 health 行）。
+    assert len([e for e in events if e["event"] == "health"]) == 3
 
     # 只翻转 slot1：事件必须精确落到该 lease，另外两条不产生 health。
     flipped = [_backend("a", 0, True), _backend("b", 1, False), _backend("c", 2, True)]
@@ -76,22 +81,88 @@ def test_health_events_are_deduped_when_state_stable(tmp_path: Path) -> None:
 
 
 def test_health_events_are_rate_limited_per_instance(tmp_path: Path) -> None:
+    """同槽同状态：60s 窗口内只记一条；翻转立即记录。
+
+    不要用 60s 做唯一窗口——控制器 tick 约 60–68s，窗口等于 tick 等于没有
+    抑制。这里锁住两层：窗口内重复被计上 `suppressed`，到 300s 汇总一条。
+    """
     rows = [_backend("a", 0, True)]
-    _publish(tmp_path, T0, rows)
-    # 5 分钟内每 tick 翻转：只允许一条（首次变化），其余被限频。
+    _publish(tmp_path, T0, rows)  # 首见 health_ok=True（一条）
     seen: list[dict] = []
-    for i, offset in enumerate((60, 120, 180, 240, 300, 360)):
-        rows = [_backend("a", 0, i % 2 == 0)]
+    for offset in (60, 128, 196, 264):
         _doc, events = _publish(tmp_path, T0 + offset, rows)
         seen.extend(e for e in events if e["event"] == "health")
-    assert len(seen) == 1, seen
-    # 超过 300s 窗口后，仍未被记录的最新稳定值会补记一条。
-    rows = [_backend("a", 0, True)]
-    _doc, events = _publish(tmp_path, T0 + 800, rows)
+    assert seen == [], "同槽同状态窗口内不重复写行"
+    _doc, events = _publish(tmp_path, T0 + 368, rows)
     health = [e for e in events if e["event"] == "health"]
-    assert len(health) <= 1
-    if health:
-        assert health[0]["detail"] == "health_ok=True"
+    assert len(health) == 1
+    assert health[0]["detail"] == "health_ok=True"
+    assert health[0]["suppressed"] == 4, "汇总行必须带此前未记录的次数"
+
+
+def test_health_flip_is_recorded_immediately(tmp_path: Path) -> None:
+    rows = [_backend("a", 0, True)]
+    _publish(tmp_path, T0, rows)  # 首见 health_ok=True
+    # 30s 后翻转为 False：窗口内也必须立即记一条。
+    _doc, events = _publish(tmp_path, T0 + 30, [_backend("a", 0, False)])
+    health = [e for e in events if e["event"] == "health"]
+    assert len(health) == 1
+    assert health[0]["detail"] == "health_ok=False"
+    assert "suppressed" not in health[0]
+    # 再翻回来也立即记。
+    _doc, events = _publish(tmp_path, T0 + 60, [_backend("a", 0, True)])
+    health = [e for e in events if e["event"] == "health"]
+    assert len(health) == 1 and health[0]["detail"] == "health_ok=True"
+
+
+def test_health_flip_carries_suppressed_count(tmp_path: Path) -> None:
+    rows = [_backend("a", 0, True)]
+    _publish(tmp_path, T0, rows)  # health_ok=True 行
+    _publish(tmp_path, T0 + 60, rows)  # 抑制 1
+    _publish(tmp_path, T0 + 128, rows)  # 抑制 2
+    _doc, events = _publish(tmp_path, T0 + 196, [_backend("a", 0, False)])
+    health = [e for e in events if e["event"] == "health"]
+    assert len(health) == 1 and health[0]["detail"] == "health_ok=False"
+    assert health[0]["suppressed"] == 2, "翻转行要带出旧状态被抑制的次数"
+
+
+def test_suppressed_count_appears_in_log_message(tmp_path: Path, monkeypatch) -> None:
+    records: list[dict] = []
+    monkeypatch.setattr(ps, "emit_log_record", lambda rec, logger=None: records.append(rec))
+
+    def publish(now: int) -> None:
+        ps.publish_status(
+            "kaggle", kind="leased", status_dir=tmp_path, now=now,
+            backends=[_backend("a", 0, True)],
+        )
+
+    publish(T0)  # 首见 health_ok=True（一条）
+    for offset in (60, 128, 196, 264):  # 4 次同值重复被抑制
+        publish(T0 + offset)
+    publish(T0 + 368)
+    msgs = [r["msg"] for r in records if r["event"] == "health"]
+    assert msgs, records
+    assert any("此前 4 次未记录" in m for m in msgs), msgs
+    assert any(r.get("suppressed") for r in records if r["event"] == "health")
+
+
+def test_five_same_name_kaggle_slots_do_not_collapse(tmp_path: Path) -> None:
+    """5 个槽位同名 `kaggle`：逐槽发布/差分，不塌成一条。"""
+    rows = [_backend("balsercamps", i, True) for i in range(5)]
+    doc, events = _publish(tmp_path, T0, rows)
+    assert len(doc["backends"]) == 5
+    assert len({b["instance_id"] for b in doc["backends"]}) == 5
+    onboards = [e for e in events if e["event"] == "onboard"]
+    assert len(onboards) == 5
+    assert all(e["backend"] == "kaggle" for e in onboards)
+    # 只让 slot3 掉健康：health 事件只能落该槽，其余 4 槽不误报。
+    flipped = [_backend("balsercamps", i, i != 3) for i in range(5)]
+    doc, events = _publish(tmp_path, T0 + 68, flipped)
+    health = [e for e in events if e["event"] == "health"]
+    assert len(health) == 1, health
+    assert health[0]["instance_id"] == rows[3]["instance_id"]
+    assert health[0]["detail"] == "health_ok=False"
+    assert len(doc["backends"]) == 5
 
 
 def test_transition_events_rate_limit_is_injectable() -> None:

@@ -30,6 +30,7 @@ docs/ADMIN.md             # 后台的使用、策略、安全边界与运维手�
 docs/LOGGING.md           # 结构化日志：字段、脱敏、轮转、任务日志与查询
 docs/BACKUP.md            # 凭证库异地备份：rclone/Drive、cron、恢复演练、密钥托管
 docs/DEPLOY.md            # 公网部署：Cloudflare tunnel + DNS + 加固清单
+docs/PROVIDER-STATUS-HEALTH.md # provider-status 的 health 口径：逐槽位 /v1/health、判定条件、抑制计数
 harness/deploy_cf.py      # Cloudflare tunnel/ingress/DNS 幂等部署（令牌只从凭证库取）
 harness/run_lab.sh        # 一键起 后台 + tunnel
 tests/test_cred.py        # 凭证库行为测试（含"密钥/密文被动过必须失败"）
