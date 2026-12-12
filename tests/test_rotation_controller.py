@@ -287,8 +287,13 @@ class ControllerTest(unittest.TestCase):
         self.assertNotIn("rotation eligibility account=", "\n".join(logs.output))
 
     def test_tier_gated_accounts_named_in_eligibility_log(self):
-        """全池 T4 时日志必须写“档位门控”，而不是只说“没有可用账号”。"""
-        write_config(self.config_path, pool={"min_serving": 2})
+        """池已达 min_serving、只是缺后继时，日志必须写“档位门控”。
+
+        TIER-SMALL-SAMPLE-FIX-20261212 之后，**可服务 < min_serving** 时 T4
+        允许兜底认领（池子不许空转，否则永远攒不到样本），所以这里改成池已达
+        下限、只是想要接班人的场景：此时 T4 仍必须被门控并写进日志。
+        """
+        write_config(self.config_path, pool={"min_serving": 1})
         tiers_path = self.dir / "survival-tiers.json"
         tiers_path.write_text(
             json.dumps(
@@ -296,14 +301,19 @@ class ControllerTest(unittest.TestCase):
             )
         )
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        ctl = self._controller(FakeLeaseManager([]), tiers_path=tiers_path)
+        # active 临期（remaining < lead_s）且无后继；serving=1 == min_serving=1。
+        mgr = FakeLeaseManager([lease_row("L1", "primary", "colab-a", expires_at=NOW + 100)])
+        ctl = self._controller(mgr, tiers_path=tiers_path)
         with self.assertLogs("colab_lab.rotation", level="WARNING") as logs:
             ctl.tick(NOW)
         text = "\n".join(logs.output)
         self.assertIn("rotation eligibility account=primary", text)
+        self.assertIn("rotation eligibility account=cozzy1141", text)
         self.assertIn("eligible=false", text)
         self.assertIn("档位门控", text)
         self.assertIn("blocked_by=tier", text)
+        self.assertIn("tier=T4", text)
+        self.assertIn("probe_eligible=false", text)
         self.assertIn("rotation eligibility stuck accounts=2 blocked=2", text)
 
     def test_account_views_apply_tier_file(self):
@@ -316,6 +326,32 @@ class ControllerTest(unittest.TestCase):
         views, _ = ctl._account_views(NOW)
         tiers = {v.slug: v.tier for v in views}
         self.assertEqual(tiers, {"primary": "T4", "cozzy1141": "T1"})
+
+    def test_account_views_expose_small_sample_metadata(self):
+        """小样本账号：档位降为未知（有资格）+ tier_samples/probe_eligible 透传。"""
+        tiers_path = self.dir / "survival-tiers.json"
+        tiers_path.write_text(
+            json.dumps(
+                {
+                    "updated_at": NOW,
+                    "tiers": {
+                        "primary": {"tier": "T4", "n": 88},
+                        "cozzy1141": {"tier": "T4", "n": 0},
+                    },
+                }
+            )
+        )
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        ctl = self._controller(FakeLeaseManager([]), tiers_path=tiers_path)
+        views, _ = ctl._account_views(NOW)
+        by_slug = {v.slug: v for v in views}
+        self.assertEqual(by_slug["primary"].tier, "T4")
+        self.assertEqual(by_slug["primary"].tier_samples, 88)
+        self.assertFalse(by_slug["primary"].probe_eligible)
+        self.assertEqual(by_slug["cozzy1141"].tier, "", "n=0 不得被钉死 T4")
+        self.assertEqual(by_slug["cozzy1141"].tier_samples, 0)
+        self.assertTrue(by_slug["cozzy1141"].probe_eligible)
+        self.assertEqual(ctl._tier_snapshot.small_sample, {"cozzy1141": "T4"})
 
     def test_account_views_ignore_stale_tier_file(self):
         tiers_path = self.dir / "survival-tiers.json"

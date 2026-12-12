@@ -3100,13 +3100,17 @@ class RotationController:
                 blocked[category] = blocked.get(category, 0) + 1
             logger.warning(
                 "rotation eligibility account=%s backend=%s eligible=%s reason=%s "
-                "blocked_by=%s remaining_s=%d starts_24h=%s/%s hours_24h=%.2f/%.2f "
+                "blocked_by=%s tier=%s tier_samples=%s probe_eligible=%s "
+                "remaining_s=%d starts_24h=%s/%s hours_24h=%.2f/%.2f "
                 "failures=%s cooldown_s=%d backoff_s=%d death_backoff_s=%d short_claim_s=%d",
                 row.get("slug") or "",
                 row.get("backend") or "",
                 "true" if ok else "false",
                 reason,
                 row.get("blocked_by") or "-",
+                row.get("tier") or "-",
+                row.get("tier_samples") if row.get("tier_samples") is not None else "-",
+                "true" if row.get("probe_eligible") else "false",
                 max(
                     _rem(row.get("cooldown_until")),
                     _rem(row.get("backoff_until")),
@@ -3291,6 +3295,13 @@ class RotationController:
                         (self._short_claim_backoff.get(slug) or {}).get("until") or 0.0
                     ),
                     tier=self._tier_snapshot.tier_for(slug, mapping.backend),
+                    # 小样本观测（TIER-SMALL-SAMPLE-FIX-20261212）：样本数 + 探针级标记。
+                    # 小样本 T4 已在 survival_tiers 里降为未知档位（有资格），
+                    # 这里额外标 probe_eligible，即使上游仍写 T4 也不会被门控卡死。
+                    tier_samples=self._tier_snapshot.sample_for(slug, mapping.backend),
+                    probe_eligible=self._tier_snapshot.is_small_sample(
+                        slug, mapping.backend
+                    ),
                     region=observed_region,
                     region_class=rot.region_survival_class(observed_region),
                 )
@@ -4640,7 +4651,13 @@ class RotationController:
         )
         for _ in range(len(accounts) + 1):
             acc, _candidates = rot.pick_account(
-                now, self.config, accounts, leases, exclude=excluded
+                now,
+                self.config,
+                accounts,
+                leases,
+                exclude=excluded,
+                # 短认领换号重试也不能因为“只剩 T4”就把池子放空：低 min_serving 时兜底。
+                allow_t4=rot.tier_fallback_allowed(self.config, accounts, leases),
             )
             if acc is None:
                 return None

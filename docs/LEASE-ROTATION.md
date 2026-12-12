@@ -392,6 +392,28 @@ mean_lifetime_s=… source=… starts_per_account=… reason=… effective={…}
   立即再报。旧实现只跟“上一条”比 message，中间插入任何其它告警就会每 tick
   追一条（L5R2：同一根因 17 分钟 52 条）。
 
+### 3.1.4 存活档位（T1–T4）、小样本与 T4 兜底
+
+档位文件 `~/.local/state/colab-lab/survival-tiers.json` 由外部
+`~/bin/survival-tiers.py` 每小时重算（脚本不在本仓库），`harness/survival_tiers.py`
+只读加载：文件缺失 / 损坏 / 超过 2h 未更新 → 空档位，选号完全回落到既有逻辑。
+
+- **排序**：`T1 > T2 > T3 > 未知 = T3`；有 T1/T2 可用时 T3 与未知让位。
+- **门控**：T4 仅探针级，不接班、不扩容；被门控的账号在逐账号资格日志里写
+  `blocked_by=tier`（不再只是“没有可用账号”）。
+- **小样本不当真 T4**（TIER-SMALL-SAMPLE-FIX-20261212）：条目带样本数
+  （`n`/`samples`/`sample_n`/`sample_size`/`observations`/`deaths`/`events`）
+  且小于 `MIN_TIER_SAMPLE_N`（3），或显式写 `probe_eligible: true` 时，
+  **T4 档位不被钉死**：账号按未知档位（T3 等效）处理、有资格运行，快照里
+  记入 `small_sample`，控制器把 `tier_samples` / `probe_eligible` 透传到
+  账号视图与资格日志。理由：观测不足时档位推断不成立，钉死 T4 会变成
+  “没数据 → T4 → 永不运行 → 永无数据”的冷启动死循环。
+- **T4 兜底**：可服务租约（`serviceable`）低于 `min_serving`（尤其 =0）时，
+  若已无其它可用账号，T4 允许兜底认领/扩容把池拉起来（`tier_fallback_allowed`）；
+  池达到下限后不再用 T4 扩容，档位偏好排序始终生效（先 T1/T2/T3/T4）。
+- 生成器侧配套（控制面）：每个账号条目请写出样本数 `n`，或对小样本账号写
+  `probe_eligible: true`；不写也能靠上面的兜底不空转，但档位仍会把它标成 T4。
+
 运行时状态是另一个文件 `~/.local/state/colab-lab/rotation.json`
 （与配置同名、不同目录）：active/warm 摘要、最近一轮 plan、告警、
 每账号用量账本（`usage_detail`）、proxy 目标与 generation、账号表

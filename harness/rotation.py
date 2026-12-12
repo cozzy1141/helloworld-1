@@ -57,6 +57,10 @@ TIER_PREFERENCE: dict[str, int] = {"T1": 0, "T2": 1, "T3": 2, "T4": 3}
 TIER_UNKNOWN_PREFERENCE: int = 2
 #: T4 仅用于探针级工作，不接班、不参与扩容。
 TIER_NO_SUCCESSOR: frozenset[str] = frozenset({"T4"})
+#: 小样本/探针级账号的兜底说明（写进候选行 reason/note，方便线上排障）。
+TIER_PROBE_REASON = "档位探针：小样本账号按未知档位（T3 等效）放行攒样本"
+#: 可服务租约低于 min_serving 时 T4 兜底认领的说明。
+TIER_FALLBACK_REASON = "档位兜底：可服务租约低于 min_serving，T4 临时放行"
 #: 缩容释放名次：越小越先释放（低档位先走，T4 → T1）。
 TIER_RELEASE_RANK: dict[str, float] = {"T4": 0.0, "T3": 1.0, "T2": 2.0, "T1": 3.0}
 #: 未知档位在缩容里排在 T3 与 T2 之间（不抢在已知 T4/T3 之前，也不赖到最后）。
@@ -417,6 +421,12 @@ class AccountView:
     #: 存活档位 ``T1``–``T4``（来自 survival-tiers.json）；空字符串表示无档位
     #: 数据，选号回落到原有逻辑。
     tier: str = ""
+    #: 档位样本数（survival-tiers.json 的 ``n``/``samples``/…）；None = 文件没写。
+    #: 只用于观测与“小样本不当真 T4”的日志，不参与预算/资格判定。
+    tier_samples: int | None = None
+    #: 小样本/探针级标记：样本不足以支撑档位推断（n=0、n=2…）。这类账号**永远
+    #: 不被 T4 门控拦住**（即使上游把 tier 写成 T4），按 T3 等效排序、允许攒样本。
+    probe_eligible: bool = False
     #: 最近一次分配后从 endpoint `m-s-<region>` 读回的地区与存活分类。
     #: 只影响选号排序（长寿/euw4 优先、美国降权），不改变资格/预算/熔断。
     region: str = ""
@@ -1316,6 +1326,53 @@ def recently_failed_accounts(
     return out
 
 
+def tier_rank(account: "AccountView") -> int:
+    """账号在档位排序里的名次（越小越优先）。
+
+    * 正常：``T1=0, T2=1, T3=2, T4=3``，未知档位按 T3（2）；
+    * 小样本/探针级账号：按未知档位（2）排序，于是它排在真 T4 之前、T3 之后。
+    """
+    if account.probe_eligible and account.tier in TIER_NO_SUCCESSOR:
+        return TIER_UNKNOWN_PREFERENCE
+    return TIER_PREFERENCE.get(account.tier, TIER_UNKNOWN_PREFERENCE)
+
+
+def tier_gated(account: "AccountView") -> bool:
+    """账号是否被“T4 不接班/不扩容”挡住。
+
+    小样本/探针级账号豁免：档位推断没有样本支撑，不能拿它当“真 T4”排除，
+    否则就是“没数据 → T4 → 永不运行 → 永无数据”的死循环
+    （TIER-SMALL-SAMPLE-FIX-20261212）。
+    """
+    return account.tier in TIER_NO_SUCCESSOR and not account.probe_eligible
+
+
+def tier_fallback_allowed(
+    cfg: RotationConfig,
+    accounts: Iterable["AccountView"],
+    leases: Iterable["LeaseView"],
+    unreachable: Iterable[str] = (),
+) -> bool:
+    """可服务租约 < ``min_serving``（尤其 =0）时，是否允许 T4 兜底认领/扩容。
+
+    档位偏好排序不变（T1→T2→T3→T4），仅当**除了 T4 已无其他可用账号**且
+    可服务数低于下限时放行：用一个差档位把池拉起来，比让池空转到底好——
+    池空转期间没有任何租约，账号永远攒不到样本，档位也就永远不可能改善。
+
+    池达到/超过 ``min_serving`` 时返回 False：T4 不无谓扩容。
+    """
+    accounts = list(accounts)
+    leases = list(leases)
+    n = sum(1 for acc in accounts if acc.enabled)
+    if n <= 0:
+        return False
+    floor = effective_min_serving(cfg, n)
+    if floor <= 0:
+        return False
+    serving = len(serviceable_leases(leases, unreachable))
+    return serving < floor
+
+
 def pick_account(
     now: float,
     cfg: RotationConfig,
@@ -1323,8 +1380,15 @@ def pick_account(
     leases: Iterable[LeaseView],
     *,
     exclude: Iterable[str] = (),
+    allow_t4: bool = False,
 ) -> tuple[AccountView | None, list[dict[str, Any]]]:
-    """按调度器同款语义挑号；返回 (账号, 候选评估表)。"""
+    """按调度器同款语义挑号；返回 (账号, 候选评估表)。
+
+    ``allow_t4``：只有当调用方判定“可服务租约 < min_serving”时才传 True
+    （通常直接用 ``tier_fallback_allowed()`` 算）。此时如果唯一可用的账号都是
+    T4（或无档位数据无法判断），T4 也被允许接手，避免池子空转；仍然**先**按
+    档位偏好选，有非 T4 可用时不会用到 T4。
+    """
     holding = {lease.account for lease in leases if _still_holding(lease)}
     exclude_set = set(exclude)
     rows: list[dict[str, Any]] = []
@@ -1334,6 +1398,10 @@ def pick_account(
         grant = _granted_window(acc, cfg)
         if ok and grant is None:
             ok, reason = False, "预算不足（24h/7d 可服务时长不够）"
+        if ok and acc.probe_eligible:
+            # 小样本/探针级：档位推断不可信，按未知档位（T3 等效）放行攒样本。
+            # 在候选行里写明原因，资格日志能看出“没被档位门控”而不需查代码。
+            reason = TIER_PROBE_REASON
         rows.append(
             {
                 "slug": acc.slug,
@@ -1352,6 +1420,10 @@ def pick_account(
                 "hours_7d": acc.usage.hours_7d,
                 "starts_24h": acc.usage.starts_24h,
                 "tier": acc.tier,
+                # 小样本观测：样本数 + 探针级标记，供档位门控排障
+                # （线上要能一眼看出“这个 T4 是不是没样本被钉死的”）。
+                "tier_samples": acc.tier_samples,
+                "probe_eligible": acc.probe_eligible,
                 # 预算校准：候选行同步暴露生效预算，便于与执行层
                 # _effective_budget / usage_detail 做双侧对账（同一对象）。
                 "budget_hours_24h": acc.budget.max_hours_24h,
@@ -1364,22 +1436,35 @@ def pick_account(
     # 档位门控（调度设计 §4.2）：只要拿到档位数据就按档位收紧候选。
     # * T4 仅探针级使用，不接班、不扩容；
     # * T3 只在 T1/T2 全部不可用时兜底；
-    # * 无档位数据时 usable 原样保留，完全回落到既有排序（不阻塞）。
+    # * 无档位数据时 usable 原样保留，完全回落到既有排序（不阻塞）；
+    # * 小样本/探针级账号不算 T4（``tier_gated`` 豁免），照常攒样本；
+    # * ``allow_t4``（池低于 min_serving）时，若只剩 T4 可用则放行兜底。
     if any(a.tier for a in usable):
-        no_t4 = [a for a in usable if a.tier not in TIER_NO_SUCCESSOR]
+        no_t4 = [a for a in usable if not tier_gated(a)]
         preferred = [a for a in no_t4 if a.tier in ("T1", "T2")]
         # 未知档位（""）在无 T1/T2 时按 T3 兜底处理，有 T1/T2 时让位。
         kept = preferred if preferred else no_t4
+        fallback_used = False
+        if not kept and allow_t4:
+            # 池低于 min_serving 且只剩 T4：兜底认领，不让池子空转
+            # （空转 = 没有租约 = 永远攒不到样本 = 档位永远无法改善）。
+            kept = [a for a in usable if tier_gated(a)]
+            fallback_used = bool(kept)
         # 档位门控是 _eligibility 之后的**静默**丢弃：被丢的账号在候选表里
         # 仍写 ok=True，线上只能看到“没有可用账号”，查不到是 T4 被门控
         # （2026-12-12 池子 2→1 调查）。这里把门控原因回填进候选行，
         # 让逐账号资格日志能直接指出“档位门控”而不是“看似空闲”。
         kept_slugs = {a.slug for a in kept}
         for row in rows:
-            if row["ok"] and row["slug"] not in kept_slugs:
-                row["ok"] = False
-                row["reason"] = "档位门控：T4 仅探针级，不接班/不扩容"
-                row["blocked_by"] = "tier"
+            if not row["ok"] or row["slug"] not in kept_slugs:
+                if row["ok"]:
+                    row["ok"] = False
+                    row["reason"] = "档位门控：T4 仅探针级，不接班/不扩容"
+                    row["blocked_by"] = "tier"
+                continue
+            if fallback_used:
+                row["reason"] = TIER_FALLBACK_REASON
+                row["tier_fallback"] = True
         usable = kept
     # 跨账号优先：先按档位（T1 > T2 > T3 > T4，未知按 T3），再按连续失败/
     # 退避档位排，再按 starts 配额压力排（24h 启动次数越接近上限越靠后），
@@ -1397,7 +1482,7 @@ def pick_account(
 
     usable.sort(
         key=lambda a: (
-            TIER_PREFERENCE.get(a.tier, TIER_UNKNOWN_PREFERENCE),
+            tier_rank(a),
             _region_preference(a),
             a.backoff_failures,
             _starts_pressure(a),
@@ -1683,7 +1768,10 @@ def _capacity_actions(
     if not want_warm and not want_pool:
         return []
     role = ROLE_WARM if want_warm else ROLE_POOL
-    acc, rows = pick_account(now, cfg, accounts, leases, exclude=exclude)
+    # 可服务租约低于 min_serving 时才允许 T4 兜底（池已达标时 T4 不无谓扩容）。
+    acc, rows = pick_account(
+        now, cfg, accounts, leases, exclude=exclude, allow_t4=serving < floor
+    )
     out.candidates = rows or out.candidates
     why = "resident warm" if want_warm else "min_serving top-up"
     if acc is None:
@@ -1730,6 +1818,9 @@ def _plan_rotation(
     failed_warm_accounts = recently_failed_accounts(
         now, leases, roles=(ROLE_WARM,), lead_s=cfg.lead_s
     )
+    # T4 兜底门控（只算一次）：可服务租约 < min_serving（尤其 =0）时，允许
+    # T4 账号接手，把池从“空转 → 无样本 → 永远 T4”的死循环里拉出来。
+    tier_fallback = tier_fallback_allowed(cfg, accounts, leases)
 
     # 旧租约 stop 后按策略释放 runtime；幂等，由执行器标记 unassigned。
     # 同一账号上已经有新的 holding 租约时绝不能 unassign：那会拔掉新执行端。
@@ -1793,7 +1884,14 @@ def _plan_rotation(
                 out.actions += [Promote(pool.id, pool.name), ClearDraining(pool.name)]
                 out.reason = "adopt healthy pool"
             else:
-                acc, rows = pick_account(now, cfg, accounts, leases, exclude=failed_warm_accounts)
+                acc, rows = pick_account(
+                    now,
+                    cfg,
+                    accounts,
+                    leases,
+                    exclude=failed_warm_accounts,
+                    allow_t4=tier_fallback,
+                )
                 out.candidates = rows
                 if acc:
                     grant = _granted_window(acc, cfg)
@@ -1825,7 +1923,12 @@ def _plan_rotation(
                 out.reason = "failover to healthy pool"
             else:
                 acc, rows = pick_account(
-                    now, cfg, accounts, leases, exclude={active.account} | failed_warm_accounts
+                    now,
+                    cfg,
+                    accounts,
+                    leases,
+                    exclude={active.account} | failed_warm_accounts,
+                    allow_t4=tier_fallback,
                 )
                 out.candidates = rows
                 if acc:
@@ -1885,6 +1988,7 @@ def _plan_rotation(
                 exclude={warm.account}
                 | failed_warm_accounts
                 | {lease.account for lease in starting if lease.account},
+                allow_t4=tier_fallback,
             )
             out.candidates = rows or out.candidates
             if acc:
@@ -1954,7 +2058,12 @@ def _plan_rotation(
         return out
 
     acc, rows = pick_account(
-        now, cfg, accounts, leases, exclude={active.account} | failed_warm_accounts
+        now,
+        cfg,
+        accounts,
+        leases,
+        exclude={active.account} | failed_warm_accounts,
+        allow_t4=tier_fallback,
     )
     out.candidates = rows
     if acc:
@@ -2002,7 +2111,15 @@ def _pool_replace_dead(
     if _in_rotation_lead_window(out.active, out.warm, now, cfg):
         return []
     failed_accounts = {lease.account for lease in dead if lease.account}
-    acc, rows = pick_account(now, cfg, accounts, leases, exclude=failed_accounts)
+    # 池成员失联 → 可服务数已经降了：低于 min_serving 时允许 T4 兜底补位。
+    acc, rows = pick_account(
+        now,
+        cfg,
+        accounts,
+        leases,
+        exclude=failed_accounts,
+        allow_t4=tier_fallback_allowed(cfg, accounts, leases),
+    )
     out.candidates = rows
     if acc is None:
         return [Alert("pool_replace_no_account", "池成员失联但没有可用账号补位")]
