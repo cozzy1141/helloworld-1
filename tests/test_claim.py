@@ -169,7 +169,9 @@ class NonceStoreTest(unittest.TestCase):
 # ── HTTP 端点 ──────────────────────────────────────────────────────────────
 
 
-class ClaimHTTPTest(unittest.TestCase):
+class _ClaimHTTPServerTest(unittest.TestCase):
+    """起一个真实 admin HTTP 服务的最小夹具（子类只放各自的 test_*）。"""
+
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         base = Path(self._tmp.name)
@@ -210,15 +212,12 @@ class ClaimHTTPTest(unittest.TestCase):
         aa.AUDIT_PATH = self._orig_audit
         self._tmp.cleanup()
 
-    def post_claim(self, body, raw_body=None):
+    def post_claim(self, body, raw_body=None, headers=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         payload = raw_body if raw_body is not None else json.dumps(body).encode()
-        conn.request(
-            "POST",
-            "/v1/executor/claim",
-            body=payload,
-            headers={"Content-Type": "application/json"},
-        )
+        hdrs = {"Content-Type": "application/json"}
+        hdrs.update(headers or {})
+        conn.request("POST", "/v1/executor/claim", body=payload, headers=hdrs)
         resp = conn.getresponse()
         data = resp.read()
         headers = {k.lower(): v for k, v in resp.getheaders()}
@@ -229,6 +228,23 @@ class ClaimHTTPTest(unittest.TestCase):
             parsed = {"raw": data.decode("utf-8", "replace")}
         return resp.status, headers, parsed
 
+    def claim_audit(self):
+        """只取 executor_claim 审计行（保持写盘顺序）。"""
+        if not self.audit_path.exists():
+            return []
+        rows = []
+        for line in self.audit_path.read_text().splitlines():
+            if line.strip():
+                rec = json.loads(line)
+                if rec.get("event") == "executor_claim":
+                    rows.append(rec)
+        return rows
+
+    def denied_audit(self):
+        return [r for r in self.claim_audit() if r.get("result") == "denied"]
+
+
+class ClaimHTTPTest(_ClaimHTTPServerTest):
     def test_claim_success_payload(self):
         nonce = self.claim_store.issue("kaggle")
         before = time.time()
@@ -300,6 +316,157 @@ class ClaimHTTPTest(unittest.TestCase):
         self.assertNotIn(RELAY_TOKEN, text, "审计绝不能出现 relay token")
         self.assertNotIn(ok_nonce, text, "审计绝不能出现 nonce 明文")
         self.assertNotIn(bad_nonce, text, "审计绝不能出现 nonce 明文")
+
+
+# ── 拒绝归因 / 同因审计抑制（问题清单 #8）───────────────────────────
+
+
+class ClaimDenyThrottleTest(unittest.TestCase):
+    """抑制状态机：首条立即、窗口内只累加、窗口结束带出计数、原因/来源互不影响。"""
+
+    def test_first_is_immediate_then_suppressed_then_summary(self):
+        th = aa.ClaimDenyAuditThrottle(window_s=60.0)
+        first = th.note("nonce_rejected", "1.2.3.4", 1000.0)
+        self.assertEqual(first, {"emit": True, "suppressed": 0})
+        for i in range(1, 4):
+            self.assertFalse(th.note("nonce_rejected", "1.2.3.4", 1000.0 + i)["emit"])
+        # 窗口结束后的首条兼作上个窗口的汇总（3 条被抑制）。
+        rollover = th.note("nonce_rejected", "1.2.3.4", 1060.0)
+        self.assertEqual(rollover, {"emit": True, "suppressed": 3})
+        self.assertFalse(th.note("nonce_rejected", "1.2.3.4", 1060.5)["emit"])
+
+    def test_different_reason_is_independent(self):
+        th = aa.ClaimDenyAuditThrottle(window_s=60.0)
+        th.note("empty_body", "127.0.0.1", 1000.0)
+        self.assertFalse(th.note("empty_body", "127.0.0.1", 1001.0)["emit"])
+        self.assertEqual(
+            th.note("bad_backend", "127.0.0.1", 1002.0),
+            {"emit": True, "suppressed": 0},
+        )
+
+    def test_different_source_is_independent(self):
+        th = aa.ClaimDenyAuditThrottle(window_s=60.0)
+        th.note("nonce_rejected", "127.0.0.1", 1000.0)
+        self.assertTrue(th.note("nonce_rejected", "10.0.0.9", 1001.0)["emit"])
+
+    def test_state_is_bounded(self):
+        th = aa.ClaimDenyAuditThrottle(window_s=60.0)
+        th.MAX_KEYS = 8
+        for i in range(40):
+            th.note(f"reason{i}", f"src{i}", 1000.0)
+        self.assertLessEqual(len(th.snapshot()), 8)
+
+
+class ClaimDenyAttributionTest(_ClaimHTTPServerTest):
+    """<invalid> denied 必须可归因（原因类别 + 调用方标识）；真 denied 首条不吞。"""
+
+    def test_denied_audit_records_reason_category(self):
+        # 响应仍统一 403/claim_denied：原因类别只进服务端审计，不给探测者区分信号。
+        cases = [
+            ("body_not_json", None, b"{not json", {}),
+            ("empty_body", {}, None, {}),
+            ("missing_backend", {"nonce": "abc"}, None, {}),
+            ("bad_backend", {"nonce": "abc", "backend": "Bad Backend!"}, None, {}),
+            ("missing_nonce", {"backend": "kaggle"}, None, {}),
+            ("nonce_rejected", {"nonce": "bogus", "backend": "kaggle"}, None, {}),
+        ]
+        bodies = set()
+        for reason, body, raw, headers in cases:
+            code, _, parsed = self.post_claim(body, raw_body=raw, headers=headers)
+            self.assertEqual(code, 403, reason)
+            self.assertEqual(parsed["error_code"], "claim_denied", reason)
+            bodies.add(json.dumps({k: v for k, v in parsed.items() if k != "request_id"}))
+            rec = self.denied_audit()[-1]
+            self.assertEqual(rec["reason"], reason)
+        # 各原因响应形状完全一致（只差 request_id），无可行性预言机。
+        self.assertEqual(len(bodies), 1)
+        invalid = [r for r in self.denied_audit() if r["backend"] == "<invalid>"]
+        self.assertEqual(
+            {r["reason"] for r in invalid},
+            {"body_not_json", "empty_body", "missing_backend", "bad_backend"},
+        )
+
+    def test_denied_audit_records_caller_identity(self):
+        self.post_claim({}, headers={"User-Agent": "claim-probe/1.0"})
+        rec = self.denied_audit()[-1]
+        self.assertEqual(rec["ip"], "127.0.0.1")
+        self.assertEqual(rec["user_agent"], "claim-probe/1.0")
+        self.assertEqual(rec["content_type"], "application/json")
+        self.assertEqual(rec["content_length"], 2)
+        # 不信任代理时不采信可伪造的转发头。
+        self.assertNotIn("forwarded_for", rec)
+        self.assertNotIn("cf_ip", rec)
+
+    def test_forwarded_chain_recorded_only_when_trusted(self):
+        httpd = aa.make_server("127.0.0.1", 0, self.app, trust_proxy=True)
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            conn.request(
+                "POST",
+                "/v1/executor/claim",
+                body=json.dumps({}).encode(),
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Forwarded-For": "203.0.113.7, 10.0.0.1",
+                    "CF-Connecting-IP": "203.0.113.7",
+                },
+            )
+            resp = conn.getresponse()
+            resp.read()
+            conn.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(timeout=5)
+        rec = self.denied_audit()[-1]
+        self.assertEqual(rec["ip"], "203.0.113.7")
+        self.assertEqual(rec["cf_ip"], "203.0.113.7")
+        self.assertEqual(rec["forwarded_for"], "203.0.113.7, 10.0.0.1")
+
+    def test_same_reason_denied_suppressed_after_first(self):
+        for _ in range(4):
+            self.post_claim(None, raw_body=b"{not json")
+        recs = self.denied_audit()
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0]["reason"], "body_not_json")
+        self.assertEqual(recs[0]["backend"], "<invalid>")
+
+    def test_real_denial_not_swallowed_by_other_suppressed_reason(self):
+        for _ in range(3):
+            self.post_claim(None, raw_body=b"{not json")
+        # 真 denied（nonce 不存在）与上一个原因不同：首条必须立即落盘。
+        self.post_claim({"nonce": "bogus", "backend": "kaggle"})
+        recs = self.denied_audit()
+        self.assertEqual([r["reason"] for r in recs], ["body_not_json", "nonce_rejected"])
+
+    def test_window_rollover_carries_suppressed_count(self):
+        for _ in range(3):
+            self.post_claim(None, raw_body=b"{not json")
+        self.assertEqual(len(self.denied_audit()), 1)
+        # 不拨系统时钟，只把该键的窗口起点调回过去，模拟窗口结束。
+        key = ("body_not_json", "127.0.0.1")
+        self.app.claim_deny_throttle._state[key]["window_at"] = (
+            time.time() - aa.CLAIM_DENY_LOG_WINDOW_S - 1
+        )
+        self.post_claim(None, raw_body=b"{not json")
+        recs = self.denied_audit()
+        self.assertEqual(len(recs), 2)
+        self.assertEqual(recs[-1]["suppressed"], 2)
+        self.assertIn("此前 2 次未记录", recs[-1]["detail"])
+
+    def test_success_claim_audit_unchanged(self):
+        nonce = self.claim_store.issue("kaggle")
+        code, _, _ = self.post_claim({"nonce": nonce, "backend": "kaggle"})
+        self.assertEqual(code, 200)
+        recs = self.claim_audit()
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0]["result"], "ok")
+        self.assertEqual(recs[0]["backend"], "kaggle")
+        self.assertNotIn("reason", recs[0])
+        self.assertNotIn("suppressed", recs[0])
 
 
 # ── bootstrap claim 客户端 ────────────────────────────────────────────────

@@ -102,6 +102,18 @@ BRIDGE_DL_MAX_HITS = 10
 #: 公开端点，失败统一 403，不区分原因；同一 IP 失败次数封顶。
 CLAIM_MAX_FAILS = 10
 CLAIM_FAIL_WINDOW_S = 600.0
+#: claim 拒绝审计的同类抑制窗口：同一 (原因, 来源) 在窗口内只写首条审计，
+#: 其余累加 suppressed（窗口结束后首条带“此前 N 次未记录”）。
+#: 审计是安全事实：首条立即落盘，绝不延迟/吞掉；只是不让同一探针刷屏。
+CLAIM_DENY_LOG_WINDOW_S = 300.0
+
+#: claim 拒绝原因类别（只进审计，响应仍是统一 403，不给探测者区分信号）。
+CLAIM_DENY_EMPTY_BODY = "empty_body"
+CLAIM_DENY_BODY_NOT_JSON = "body_not_json"
+CLAIM_DENY_MISSING_BACKEND = "missing_backend"
+CLAIM_DENY_BAD_BACKEND = "bad_backend"
+CLAIM_DENY_MISSING_NONCE = "missing_nonce"
+CLAIM_DENY_NONCE_REJECTED = "nonce_rejected"
 DEFAULT_LEASE_TTL_S = 11 * 3600
 DEFAULT_UPLOAD_BUDGET_BYTES = 32 * 1024 * 1024
 DEFAULT_UPLOAD_TTL_DAYS = 30
@@ -202,6 +214,60 @@ def _status_for(exc: BaseException) -> int:
     if isinstance(exc, LookupError):
         return 404
     return 400
+
+
+class ClaimDenyAuditThrottle:
+    """executor_claim 拒绝审计的同类抑制（纯状态机；时间由调用方传入，便于测试）。
+
+    * 键 = (原因类别, 来源)：不同拒绝原因各自独立，互不吞并；同一原因下
+      不同来源也各自独立，不会把 A 的 denied 记到 B 名下。
+    * 每个键在窗口内的**首条**拒绝立即 emit=True —— 真 denied（鉴权失败、
+      backend 不存在、nonce 过期/复用）首条必须当场可见，绝不吞。
+    * 窗口内其余只累加 ``suppressed``，不写审计；窗口结束后的首条记录携带
+      ``suppressed``（“此前 N 次未记录”）并重新计数，与仓内既有的
+      workspace_sync / health 日志抑制口径一致。
+    """
+
+    #: 防伪造来源/原因把状态字典撑爆：超过上限先清过期键，仍超再丢最旧窗口。
+    MAX_KEYS = 4096
+
+    def __init__(self, *, window_s: float = CLAIM_DENY_LOG_WINDOW_S) -> None:
+        self.window_s = max(0.0, float(window_s))
+        self._lock = threading.RLock()
+        self._state: dict[tuple[str, str], dict[str, float]] = {}
+
+    def note(self, reason: str, source: str, now: float) -> dict[str, Any]:
+        """记一次拒绝：返回是否写审计与上次窗口累计的 suppressed。"""
+        now = float(now)
+        key = (str(reason), str(source or ""))
+        with self._lock:
+            st = self._state.get(key)
+            if st is None or now - float(st["window_at"]) >= self.window_s:
+                # 新窗口：上一条窗口被抑制的条数搭本次首条一起带出（兼作汇总）。
+                suppressed = int(st.get("suppressed") or 0) if st else 0
+                self._state[key] = {"window_at": now, "first_at": now, "suppressed": 0.0}
+                self._prune(now)
+                return {"emit": True, "suppressed": suppressed}
+            st["suppressed"] = float(st.get("suppressed") or 0.0) + 1.0
+            return {"emit": False, "suppressed": 0}
+
+    def _prune(self, now: float) -> None:
+        """只在新建窗口时整理：过期键总是可丢，仍超限再丢最旧窗口。"""
+        if len(self._state) <= self.MAX_KEYS:
+            return
+        expired = [
+            k for k, st in self._state.items() if now - float(st["window_at"]) >= self.window_s
+        ]
+        for k in expired:
+            self._state.pop(k, None)
+        while len(self._state) > self.MAX_KEYS:
+            oldest = min(self._state, key=lambda k: float(self._state[k]["window_at"]))
+            self._state.pop(oldest, None)
+
+    def snapshot(self) -> dict[str, dict[str, float]]:
+        """只读状态（测试/排障）。"""
+        with self._lock:
+            return {f"{reason}|{source}": dict(st) for (reason, source), st in self._state.items()}
 
 
 # ── 应用核心（可注入依赖，方便离线测试）─────────────────────────────────────
@@ -409,6 +475,8 @@ class App:
         self._login_fails: dict[str, list[float]] = {}
         self._dl_hits: dict[str, list[float]] = {}
         self._claim_fails: dict[str, list[float]] = {}
+        #: claim 拒绝审计的同因抑制：首条立即写，窗口内重复只累加计数。
+        self.claim_deny_throttle = ClaimDenyAuditThrottle()
         self._bridge_cache: tuple[str, int, int, bytes] | None = None
         self._bridge_cache_lock = threading.Lock()
         self._stop = threading.Event()
@@ -4127,22 +4195,35 @@ class Handler(BaseHTTPRequestHandler):
         """公开领取端点：校验并作废 nonce，成功才回 relay 配置。
 
         失败统一 403、不区分“过期/复用/backend 不符/不存在”，避免给爆破者
-        任何区分信号。审计只记 backend/结果/来源，**绝不记 nonce 明文或 token**。
+        任何区分信号。审计记 backend/结果/来源 + **拒绝原因类别与调用方标识**
+        （UA/Content-Type/长度/代理链），便于把探针误入与真 denied 分开；
+        **绝不记 nonce 明文或 token，也不记请求体内容**。
+        同因同源的重复拒绝按窗口抑制计数，避免刷屏淹没真 denied；
+        每个（原因, 来源）的首条仍当场落盘。
         """
         ip = self.client_ip()
         try:
             body = self._body()
         except ValueError:
             self.app.note_claim_failure(ip)
-            self.app.audit("executor_claim", backend="<invalid>", result="denied", ip=ip)
+            self._claim_deny_audit(reason=CLAIM_DENY_BODY_NOT_JSON, backend="<invalid>", ip=ip)
             return self._json_error(403, "claim_denied", "nonce 不可用")
-        nonce = body.get("nonce")
-        backend = body.get("backend")
-        safe_backend = (
-            backend
-            if isinstance(backend, str) and claim.BACKEND_RE.fullmatch(backend)
-            else "<invalid>"
-        )
+        raw_nonce = body.get("nonce")
+        raw_backend = body.get("backend")
+        nonce = raw_nonce if isinstance(raw_nonce, str) else None
+        backend = raw_backend if isinstance(raw_backend, str) else None
+        safe_backend = backend if backend and claim.BACKEND_RE.fullmatch(backend) else "<invalid>"
+        # 拒绝原因类别（只进审计）：先分“请求形态”，再分“凭据”。
+        if not body:
+            reason = CLAIM_DENY_EMPTY_BODY
+        elif backend is None:
+            reason = CLAIM_DENY_MISSING_BACKEND
+        elif safe_backend == "<invalid>":
+            reason = CLAIM_DENY_BAD_BACKEND
+        elif nonce is None:
+            reason = CLAIM_DENY_MISSING_NONCE
+        else:
+            reason = CLAIM_DENY_NONCE_REJECTED
         if self.app.claim_rate_limited(ip):
             self.app.audit("executor_claim", backend=safe_backend, result="rate_limited", ip=ip)
             return self._json_error(
@@ -4156,14 +4237,45 @@ class Handler(BaseHTTPRequestHandler):
             self.app.audit("executor_claim", backend=safe_backend, result="not_configured", ip=ip)
             return self._json_error(503, "not_configured", "服务暂不可用")
         ok = False
-        if isinstance(nonce, str) and isinstance(backend, str):
+        if nonce is not None and backend is not None:
             ok = self.app.claim_store.consume(nonce, backend)
         if not ok:
             self.app.note_claim_failure(ip)
-            self.app.audit("executor_claim", backend=safe_backend, result="denied", ip=ip)
+            self._claim_deny_audit(reason=reason, backend=safe_backend, ip=ip)
             return self._json_error(403, "claim_denied", "nonce 不可用")
         self.app.audit("executor_claim", backend=backend, result="ok", ip=ip)
         return self._json(200, self.app.executor_claim_payload(backend))
+
+    def _claim_deny_audit(self, *, reason: str, backend: str, ip: str) -> None:
+        """写一条 claim 拒绝审计（带原因类别 + 可得的调用方标识，同因抑制计数）。
+
+        审计是安全事实：每个 (原因, 来源) 的**首条**当场写，绝不延迟；窗口内
+        重复只累加，窗口结束后的首条带 suppressed（“此前 N 次未记录”），
+        与 workspace_sync / health 日志抑制同一口径。
+        """
+        decision = self.app.claim_deny_throttle.note(reason, ip, time.time())
+        if not decision["emit"]:
+            return
+        fields: dict[str, Any] = {
+            "reason": reason,
+            "ip": ip,
+            # 调用方标识：只取请求头/长度，绝不取 nonce 或 body 内容。
+            "user_agent": (self.headers.get("User-Agent") or "")[:120],
+            "content_type": (self.headers.get("Content-Type") or "")[:80],
+            "content_length": int(self.headers.get("Content-Length") or 0),
+        }
+        if self.trust_proxy:
+            # 只有显式信任代理时这些头才可信（与 client_ip 的判定一致）。
+            cf_ip = (self.headers.get("CF-Connecting-IP") or "").strip()
+            fwd = (self.headers.get("X-Forwarded-For") or "").strip()
+            if cf_ip:
+                fields["cf_ip"] = cf_ip[:64]
+            if fwd:
+                fields["forwarded_for"] = fwd[:160]
+        if decision["suppressed"]:
+            fields["suppressed"] = decision["suppressed"]
+            fields["detail"] = f"{reason}（此前 {decision['suppressed']} 次未记录）"
+        self.app.audit("executor_claim", backend=backend, result="denied", **fields)
 
     def _route_overview(
         self, query: dict[str, list[str]], m: re.Match[str], session: str | None
