@@ -78,6 +78,16 @@ DEFAULT_REGISTER_TIMEOUT_S = 1800
 #: QUEUED 超过该时长判排队超时（2026-12-08 attempt4：28800=8h；平台 batch CPU 准入是随机彩票，
 #: 重推会清零排队位置，故覆盖已观测的 21528s 碰撞并保留 1h 余量）。
 DEFAULT_QUEUE_TIMEOUT_S = 28800
+#: ``api.status`` 持续抛错多久才按 status_error 退休（秒）。
+#: 2026-12-13 修复：原先只累计 ``probe_failures`` 就 return，槽位会永久卡死
+#: （slot3 实测 pf=243、永不 retire、永不 successor）。阈值取 7200=2h：
+#: 4×``register_timeout_s``(1800)、仍只有 ``queue_timeout_s``(28800) 的 1/4；
+#: 远长于 Kaggle status 接口的历史抖动窗口（分钟级），误 retire 会烧一次
+#: successor push（starts 预算），故宁保守、不做单次/短时判死。
+DEFAULT_STATUS_ERROR_TIMEOUT_S = 7200
+#: 连续 status 失败次数下限，和 ``status_error_timeout_s`` 双条件同时满足才退休：
+#: 轮询稀疏（poll_s 调大）时不会被少量失败次数骗过去。
+DEFAULT_STATUS_ERROR_MIN_FAILURES = 15
 #: 接班退避：首次立即试，失败后 base 起翻倍，封顶 max。
 DEFAULT_SUCCESSOR_BACKOFF_S = 30
 DEFAULT_SUCCESSOR_BACKOFF_MAX_S = 600
@@ -279,6 +289,8 @@ class KaggleLeaseConfig:
     drain_grace_s: int = DEFAULT_DRAIN_GRACE_S
     register_timeout_s: int = DEFAULT_REGISTER_TIMEOUT_S
     queue_timeout_s: int = DEFAULT_QUEUE_TIMEOUT_S
+    status_error_timeout_s: int = DEFAULT_STATUS_ERROR_TIMEOUT_S
+    status_error_min_failures: int = DEFAULT_STATUS_ERROR_MIN_FAILURES
     successor_backoff_s: int = DEFAULT_SUCCESSOR_BACKOFF_S
     successor_backoff_max_s: int = DEFAULT_SUCCESSOR_BACKOFF_MAX_S
     successor_target_s: int = DEFAULT_SUCCESSOR_TARGET_S
@@ -1499,6 +1511,7 @@ class KaggleLeaseController:
             "draining_since": 0,
             "degraded": False,
             "probe_failures": 0,
+            "status_error_since": 0,
             "last_probe_at": now,
             "last_status": "queued",
             "last_error": "",
@@ -1666,16 +1679,49 @@ class KaggleLeaseController:
             return
         try:
             status = self.api.status(rec["ref"], self._env(account))
-        except Exception as exc:  # noqa: BLE001 — 轮询失败只累计，不直接判死
+        except Exception as exc:  # noqa: BLE001 — 轮询失败先累计，持续超阈才判死
             rec["probe_failures"] = _as_int(rec.get("probe_failures")) + 1
             rec["degraded"] = rec["probe_failures"] >= 2
             rec["last_error"] = _redact(f"status_error:{type(exc).__name__}")
             rec["updated"] = now
+            since_error = _as_float(rec.get("status_error_since"))
+            if since_error <= 0:
+                since_error = now  # 本轮 status 失败序列的起点（成功后清零）
+                rec["status_error_since"] = int(now)
+            # 兜底退休：status API 对某 kernel 持续抛错时，queue/register 超时都
+            # 判不到（它们在 status 成功返回后才跑），槽位会永久卡死。双条件同时
+            # 满足才 retire(lost) 走原有 successor 路径：
+            #   1) 连续失败 >= status_error_min_failures（防稀疏轮询误杀）；
+            #   2) 失败已持续 >= status_error_timeout_s（熬过平台接口抖动）。
+            # 阈值选型沿用现有耐心语义：timeout 默认 7200s = 4×register_timeout_s，
+            # 仅 queue_timeout_s 的 1/4——比"仍在排队"的 8h 耐心短（观测不到状态
+            # 比排不上队更该退），但远长于平台接口抖动，且额外要求 15 次连续
+            # 失败；误 retire 会删掉可能健康的 kernel 并烧一次 successor push，
+            # 所以宁保守。
+            if (
+                rec["probe_failures"] >= self.cfg.status_error_min_failures
+                and now - since_error >= self.cfg.status_error_timeout_s
+            ):
+                rec["status_error_timeout"] = True
+                _log(
+                    f"status_error_timeout id={rec['id']} "
+                    f"failures={rec['probe_failures']} "
+                    f"sustained_s={int(now - since_error)} "
+                    f"limit={self.cfg.status_error_timeout_s}s "
+                    f"min_failures={self.cfg.status_error_min_failures} "
+                    f"last_error={rec['last_error']}"
+                )
+                # 日志里 status_error_timeout 与 queue_timeout / register_timeout
+                # 可区分：lost_reason 与 started/log 行都带具体原因。
+                self._retire(rec, "status_error_timeout", now, lost=True)
+                self._settle_lost_sentinel(rec, self._sentinel_marker())
+                return
             self.store.upsert(rec)
             return
         rec["last_status"] = status
         rec["probe_failures"] = 0
         rec["degraded"] = False
+        rec["status_error_since"] = 0
         rec["last_probe_at"] = now
         rec["updated"] = now
 

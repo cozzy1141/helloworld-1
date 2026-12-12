@@ -375,6 +375,18 @@ def test_timeout_defaults_queue_patience_20261208():
     assert kl.DEFAULT_MAX_CONCURRENT == 5, "batch CPU 并发上限 5（含 QUEUED），票数占满"
 
 
+def test_status_error_retire_defaults_are_conservative_20261213():
+    """2026-12-13：status_error 退休阈值 = 7200s（4×register、1/4×queue）+15 次连续失败。"""
+    cfg = kl.KaggleLeaseConfig()
+    assert kl.DEFAULT_STATUS_ERROR_TIMEOUT_S == 7200
+    assert kl.DEFAULT_STATUS_ERROR_MIN_FAILURES == 15
+    assert cfg.status_error_timeout_s == 7200
+    assert cfg.status_error_min_failures == 15
+    # 比“仍在排队”的耐心短（观测不到比排不上队更该退），但远长于接口抖动。
+    assert cfg.status_error_timeout_s < cfg.queue_timeout_s
+    assert cfg.status_error_timeout_s == 4 * cfg.register_timeout_s
+
+
 def test_queued_5h_then_running_activates_without_register_timeout(tmp_path):
     """2026-12-05 队列耐心：排队 5 小时后才 running，不应被 register_timeout 误杀，
     started_at 记录首次 RUNNING 时刻，queue_latency_s 仍按 push 起计。"""
@@ -569,7 +581,92 @@ def test_poll_error_degrades_then_recovers(tmp_path):
     rec = ctrl.store.get(rec["id"])
     assert rec["degraded"] is False
     assert rec["probe_failures"] == 0
+    assert rec["status_error_since"] == 0, "成功后失败序列归零"
     assert rec["status"] == kl.LEASE_ACTIVE
+    assert not rec.get("status_error_timeout")
+
+
+def test_status_error_sustained_retires_lost_with_successor(tmp_path):
+    """2026-12-13：status API 持续抛错超阈 → retire(lost) 走 successor，不再永久卡槽。"""
+    ctrl, api, _ = make_ctrl(tmp_path)
+    ctrl.cfg.status_error_timeout_s = 300
+    ctrl.cfg.status_error_min_failures = 3
+    rec = active_lease(ctrl)
+    api.status_error = RuntimeError("slot3 boom")
+
+    ctrl.reconcile(now=T0 + 60)  # 首次失败：起点 = T0+60
+    rec = ctrl.store.get(rec["id"])
+    assert rec["probe_failures"] == 1
+    assert rec["status_error_since"] == int(T0 + 60)
+    assert rec["status"] == kl.LEASE_ACTIVE, "单次抖动不判死，只降级计数"
+
+    ctrl.reconcile(now=T0 + 360)  # 已持续 300s，但失败次数 2 < 3
+    rec = ctrl.store.get(rec["id"])
+    assert rec["status"] == kl.LEASE_ACTIVE, "双条件：次数不足不判死"
+
+    ctrl.reconcile(now=T0 + 420)  # 3 次且持续 360s >= 300s → 退休
+    dead = ctrl.store.get(rec["id"])
+    assert dead["status"] == kl.LEASE_LOST
+    assert dead["lost_reason"] == "status_error_timeout", "与 queue/register timeout 可区分"
+    assert dead["status_error_timeout"] is True
+    assert dead["successor_ref"], "已起接班，不留 pending 标记"
+    assert ctrl.api.deleted == [rec["ref"]], "status 观测不到的 kernel 要删掉，别占配额"
+    live = [r for r in ctrl.store.all() if r["status"] in kl.LIVE_STATUSES]
+    assert len(live) == 1, "同 tick 起接班，槽位不卡死"
+    assert live[0]["ref"] != dead["ref"]
+    assert dead["successor_ref"] == live[0]["id"]
+    assert len(api.pushed) == 2
+
+
+def test_status_error_brief_blip_then_recovery_never_retires(tmp_path):
+    """短暂 status 抖动后恢复 → 不 retire、不烧 starts。"""
+    ctrl, api, _ = make_ctrl(tmp_path)
+    ctrl.cfg.status_error_timeout_s = 300
+    ctrl.cfg.status_error_min_failures = 3
+    rec = active_lease(ctrl)
+    api.status_error = RuntimeError("blip")
+    ctrl.reconcile(now=T0 + 60)
+    ctrl.reconcile(now=T0 + 120)
+    api.status_error = None
+    api.statuses[rec["ref"]] = "running"
+    ctrl.reconcile(now=T0 + 180)  # 恢复：计数与起点清零
+    rec = ctrl.store.get(rec["id"])
+    assert rec["status"] == kl.LEASE_ACTIVE
+    assert rec["probe_failures"] == 0
+    assert rec["status_error_since"] == 0
+    assert ctrl.api.deleted == []
+    assert len(api.pushed) == 1, "未误 retire，不烧 successor push"
+
+
+def test_status_error_restarts_episode_after_recovery(tmp_path):
+    """恢复后再次持续失败：从新的起点重新计时，不沿用旧起点。"""
+    ctrl, api, _ = make_ctrl(tmp_path)
+    ctrl.cfg.status_error_timeout_s = 300
+    ctrl.cfg.status_error_min_failures = 3
+    rec = active_lease(ctrl)
+    api.status_error = RuntimeError("first")
+    ctrl.reconcile(now=T0 + 60)
+    api.status_error = None
+    ctrl.reconcile(now=T0 + 600)  # 恢复，清零
+    api.status_error = RuntimeError("second")
+    ctrl.reconcile(now=T0 + 660)
+    rec = ctrl.store.get(rec["id"])
+    assert rec["status_error_since"] == int(T0 + 660)
+    assert rec["status"] == kl.LEASE_ACTIVE
+
+
+def test_status_ok_path_still_uses_queue_and_register_timeouts(tmp_path):
+    """status 正常返回时旧路径行为不变：queued 仍然走 queue_timeout，不误判 status_error。"""
+    ctrl, _api, _ = make_ctrl(tmp_path)
+    ctrl.reconcile(now=T0)
+    rec = ctrl.store.all()[0]
+    ctrl.cfg.queue_timeout_s = 300
+    ctrl.cfg.provisioning = False  # 只看判死，不补池
+    ctrl.reconcile(now=T0 + 301)
+    dead = ctrl.store.get(rec["id"])
+    assert dead["lost_reason"] == "queue_timeout"
+    assert not dead.get("status_error_timeout")
+    assert dead["status_error_since"] == 0
 
 
 # ── 12h 上限 / 11h 排空 ──────────────────────────────────────────────────
