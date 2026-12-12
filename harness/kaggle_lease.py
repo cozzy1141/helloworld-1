@@ -160,16 +160,14 @@ def _as_float(value: Any, default: float = 0.0) -> float:
     return out if math.isfinite(out) else default
 
 
-def _env_flag(name: str, default: bool = False) -> bool:
-    """读布尔型环境开关；未设置时用 default，非法值一律回到 default。"""
+def _env_flag_opt(name: str) -> bool | None:
+    """读三态环境开关：未设置/非法 → ``None``（交给自动判定）。"""
     raw = str(os.environ.get(name) or "").strip().lower()
-    if not raw:
-        return bool(default)
     if raw in ("1", "true", "yes", "on"):
         return True
     if raw in ("0", "false", "no", "off"):
         return False
-    return bool(default)
+    return None
 
 
 def utc_day(now: float) -> str:
@@ -277,12 +275,16 @@ class KaggleLeaseConfig:
     claim_url: str = DEFAULT_CLAIM_URL
     claim_backend: str = DEFAULT_CLAIM_BACKEND
     claim_ttl_s: int = DEFAULT_CLAIM_TTL_S
-    #: 多槽位部署（relay 策略已装入 kaggle-balsercamps{,-2..-5} 5 份模板）时，
-    #: 让每个槽位注册自己的 backend_name，使 19018/19020-19023 各自接到隧道；
-    #: 默认关：保持 P1 的裸 kaggle（执行端只认 kaggle 的单后端部署），
-    #: 不因本开关改变现有生产行为。
-    per_slot_register_names: bool = field(
-        default_factory=lambda: _env_flag("KAGGLE_PER_SLOT_REGISTER_NAMES", False)
+    #: 多槽位注册名开关，三态：
+    #:   None（默认，未设 env）→ 自动：账号 ``max_concurrent > 1`` 时按槽位起名，
+    #:                          单槽位部署仍保持裸 ``kaggle``（P1 行为不变）。
+    #:   True  → 强制按槽位 ``backend_name`` 注册（多槽位部署显式开启）。
+    #:   False → 强制裸 ``kaggle``（单后端 relay 白名单的逃生开关）。
+    #: 为什么自动：5 个槽位共用裸 ``kaggle`` 时 relay 只能挂 1 条隧道（后到顶替，
+    #: REGISTER-REPLACED），实测 agents 恒为 1 且 host 身份分钟级翻转；多槽位账号
+    #: 必须每槽位唯一名，才能让 19018/19020-19023 各自接到隧道（agents>=2）。
+    per_slot_register_names: bool | None = field(
+        default_factory=lambda: _env_flag_opt("KAGGLE_PER_SLOT_REGISTER_NAMES")
     )
     nonce_channel: str = "dataset"
     nonce_secret_name: str = "BRIDGE_CLAIM_NONCE"
@@ -295,6 +297,13 @@ class KaggleLeaseConfig:
     nonce_dataset_unique: bool = DEFAULT_UNIQUE_NONCE_DATASET
     enable_gpu: bool = False
     provisioning: bool = True
+
+    def per_slot_names_for(self, account: KaggleAccount) -> bool:
+        """该账号是否按槽位起唯一注册名（``None`` = 自动按并发槽位数判定）。"""
+        if self.per_slot_register_names is not None:
+            return bool(self.per_slot_register_names)
+        slots = max(1, _as_int(getattr(account, "max_concurrent", 1), 1))
+        return slots > 1
 
     def account_state_dir(self) -> Path:
         return Path(self.state_dir).expanduser() if self.state_dir else config.state_dir()
@@ -1208,6 +1217,24 @@ class KaggleLeaseController:
 
     # —— 启动一个租约 ——
 
+    def _register_name_for(self, account: KaggleAccount, slot: int, lease_id: str) -> tuple[str, str]:
+        """解析 serve 注册名与其模式，返回 ``(name, name_mode)``。
+
+        多槽位账号必须逐槽位唯一（``kaggle-<slug>[-N]``，与
+        ``harness/relay-backends`` 的 5 份策略端口一一对应）；单槽位账号保持
+        ``register_name_from_lease_id`` 派生的裸 ``kaggle``（P1 行为不变）。
+
+        共用裸名的后果是决定性的：relay 对同名注册是后到顶替
+        （REGISTER-REPLACED），5 个槽位轮番注册只会留下 1 个 agent，其余槽位
+        端口持续“空载拒绝连接”。名称来源与模式写进 started 日志
+        （``name_mode=slot|shared``），使“agents 只有 1 个”可按行归因。
+        """
+        if self.cfg.per_slot_names_for(account):
+            return backend_name(account.slug, slot), "slot"
+        return (
+            register_name_from_lease_id(lease_id) or backend_name(account.slug, slot), "shared"
+        )
+
     def _start_lease(
         self, account: KaggleAccount, now: float, slot: int = 0, predecessor: dict[str, Any] | None = None
     ) -> dict[str, Any] | None:
@@ -1229,11 +1256,7 @@ class KaggleLeaseController:
                 raise ValueError(f"账号 {account.slug} 未配置 token_file")
             nonce = self.claimer.issue(self.cfg.claim_backend, self.cfg.claim_ttl_s)
             lease_id = f"{account.owner}/{slug}"
-            register_name = (
-                backend_name(account.slug, slot)
-                if getattr(self.cfg, "per_slot_register_names", False)
-                else (register_name_from_lease_id(lease_id) or backend_name(account.slug, slot))
-            )
+            register_name, name_mode = self._register_name_for(account, slot, lease_id)
             if self.channel.uses_dataset:
                 dataset_root = Path(tempfile.mkdtemp(prefix="kaggle-nonce-"))
                 nonce_dataset = self.channel.build_dataset(
@@ -1337,7 +1360,10 @@ class KaggleLeaseController:
         }
         self._apply_sentinel(rec, self._sentinel_marker(), now)
         self.store.upsert(rec)
-        _log(f"started account={account.slug} backend={rec['backend']} ref={rec['ref']}")
+        _log(
+            f"started account={account.slug} backend={rec['backend']} "
+            f"name_mode={name_mode} slot={slot} ref={rec['ref']}"
+        )
         survival_log.record(
             "kaggle",
             rec["account"],
@@ -1769,9 +1795,22 @@ class KaggleLeaseController:
                 % (r.get("slot"), r.get("id"), r.get("status"))
                 for r in sorted(rows, key=lambda x: (str(x.get("slot")), str(x.get("id"))))[:5]
             )
+            # 冲突即“relay agents 恒为 1 / 隧道分钟级翻转”的直接证据：
+            # 裸名 kaggle 只对应一个 relay 监听，其余槽位端口必然空载。
             _log(
-                "register_name_collision name=%s count=%d %s"
-                % (name, len(rows), detail)
+                "register_name_collision name=%s count=%d %s hint=%s"
+                % (
+                    name,
+                    len(rows),
+                    detail,
+                    (
+                        "shared_register_name; 多槽位需逐槽位唯一名"
+                        "（KAGGLE_PER_SLOT_REGISTER_NAMES=1 或账号 max_concurrent>1）"
+                        "且 relay 已装对应 relay-backends 模板"
+                        if name == "kaggle"
+                        else "per_slot_names_duplicated; 检查槽位分配"
+                    ),
+                )
             )
 
     # —— 主循环 ——

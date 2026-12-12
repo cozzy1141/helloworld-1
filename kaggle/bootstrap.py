@@ -180,9 +180,25 @@ SERVE_START_PROBE_S = max(0.0, _env_float(("BRIDGE_SERVE_START_PROBE_S",), 2.0))
 #: 日志定位“kernel 活着但 executor 没挂上 relay”的原因。
 SERVE_EVIDENCE_MAX_LINES = max(1, int(_env_float(("BRIDGE_SERVE_EVIDENCE_MAX_LINES",), 8)))
 _SERVE_EVIDENCE_RE = re.compile(
-    r"REGISTER|REGISTER-REPLACED|DISCONNECT|reject|refused|空载|lease|upgrade|"
-    r"error|timeout|connect|tunnel|closed|shutdown|eof",
+    r"REGISTER|REGISTER-REPLACED|DISCONNECT|FENCE|fence|reject|refused|空载|lease|upgrade|"
+    r"error|timeout|connect|tunnel|closed|shutdown|eof|gen=|current=",
     re.I,
+)
+#: serve 刚启动就退出时的“永久拒绝”指纹：这类拒绝重试同一个名字不会有不同
+#: 结果，只会把隧道名反复顶替（REGISTER-REPLACED），故记录原因后立即收工，
+#: 让 kernel 日志里留下可逐 slot 归因的一行。
+_PERMANENT_DIAL_REJECTIONS = (
+    ("FENCE-REJECT", "fence_reject"),
+    ("fence-reject", "fence_reject"),
+    ("fence rejected", "fence_reject"),
+    ("lease 标识与活跃租约不符", "lease_mismatch"),
+    ("lease mismatch", "lease_mismatch"),
+    ("register rejected", "register_rejected"),
+    ("name not allowed", "name_not_allowed"),
+    ("unauthorized", "unauthorized"),
+    ("forbidden", "forbidden"),
+    ("HTTP 401", "unauthorized"),
+    ("HTTP 403", "forbidden"),
 )
 #: token 形长串（hex/base64/urlsafe）脱敏；路径/URL 含分隔符不会被整段命中。
 _EVIDENCE_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]{40,}(?![A-Za-z0-9_.-])")
@@ -346,6 +362,60 @@ def register_name_from_claim(meta: dict | None, environ=None) -> tuple[str, str]
     return DEFAULT_REGISTER_NAME, "fallback"
 
 
+def _first_class_lease_slot(lease_id: str) -> int | None:
+    """生产池 lease_id → 槽位序号（1-based）；探针/非生产形态 → ``None``。"""
+    raw = str(lease_id or "").strip()
+    slug_part = raw.rsplit("/", 1)[-1]
+    m = _KERNEL_SLUG_RE.match(slug_part)
+    if not m:
+        return None
+    if _PROBE_TOKEN_RE.search(m.group(1)) or _PROBE_TOKEN_RE.search(raw):
+        return None
+    return int(m.group(2))
+
+
+def _claim_evidence_keys(meta: dict | None) -> str:
+    """claim 文档里与 fence/租约相关的键名（只列键名，不含值）。"""
+    keys = (meta or {}).get("claim_doc_keys") or []
+    return ",".join(sorted(str(k) for k in keys)) or "-"
+
+
+def emit_register_evidence(meta: dict | None) -> None:
+    """把“注册名 ↔ 租约名”的绑定关系写进 kernel 日志（只含公开值）。
+
+    这是“relay agents 恒为 1 / FENCE-REJECT name=... gen=0 token= current=none”
+    在 kernel 侧的可归因证据：relay 用注册名去活跃租约里找条目，注册名与
+    租约声明的名字一旦分叉，就只能被 fence 拒（或在裸名下互相顶替）。
+    token/nonce 值一律不出现，只对比名字与来源。
+    """
+    meta = meta or {}
+    lease_id = str(meta.get("claim_lease_id") or "").strip() or CLAIM_LEASE_ID
+    claim_name = str(meta.get("register_name") or "").strip()
+    derived = register_name_from_lease_id(lease_id) if lease_id else ""
+    emit("__KAGGLE_REGISTER_EVIDENCE__", (
+        "name=%s name_source=%s lease_id=%s lease_source=%s claim_name=%s "
+        "derived_name=%s claim_keys=%s"
+    ) % (
+        NAME, CLAIM_NAME_SOURCE, lease_id or "-", CLAIM_LEASE_SOURCE,
+        claim_name or "-", derived or "-", _claim_evidence_keys(meta),
+    ))
+    if claim_name and derived and claim_name != derived:
+        # 控制面显式下发的名字与 lease_id 派生名不同：多槽位部署下这是**预期**
+        # （claim 名=kaggle-<slug>-N 覆盖派生裸 kaggle），但若 claim 名又退回
+        # 裸 kaggle 而租约本应逐槽位，就会重现“只挂 1 个”的困境；severe=1
+        # 标出后一种。只对比名字，不含任何值。
+        severe = claim_name == _FIRST_CLASS_REGISTER_NAME and derived != _FIRST_CLASS_REGISTER_NAME
+        emit("__KAGGLE_REGISTER_DIVERGE__", (
+            "claim_name=%s derived_name=%s lease_id=%s name_source=%s severe=%d"
+        ) % (claim_name, derived, lease_id or "-", CLAIM_NAME_SOURCE, 1 if severe else 0))
+    slot = _first_class_lease_slot(lease_id)
+    if slot is not None and NAME == _FIRST_CLASS_REGISTER_NAME:
+        # 共用裸名 + 多槽位 = relay 只能挂 1 条隧道（后到顶替），其余槽位空载。
+        emit("__KAGGLE_REGISTER_SHARED__", (
+            "name=%s slot=%s lease_id=%s hint=relay-agents-max-1"
+        ) % (NAME, slot, lease_id))
+
+
 def _apply_claim(meta: dict) -> None:
     """把领取到的配置覆盖到模块级全局（隧道 / 注册名 / 租约 ID / 租约到期）。"""
     global RELAY_URL, BRIDGE_URL, BRIDGE_SHA256, CLAIM_LEASE_EXPIRES_AT
@@ -366,6 +436,7 @@ def _apply_claim(meta: dict) -> None:
         CLAIM_LEASE_ID = ""
         CLAIM_LEASE_SOURCE = str(meta.get("lease_source") or "env").strip() or "env"
     NAME, CLAIM_NAME_SOURCE = register_name_from_claim(meta)
+    emit_register_evidence(meta)
 
 
 def read_claim_dataset(pattern: str | None = None) -> dict[str, str]:
@@ -617,6 +688,11 @@ def acquire_relay(
     claim_register_name = str(config.get("register_name") or "").strip()
     if claim_register_name:
         meta["register_name"] = claim_register_name
+    # 只把键名带回去当证据（值可能含 nonce/URL，不用于日志）。
+    meta["claim_doc_keys"] = sorted(
+        str(k) for k in config.keys()
+        if re.search(r"fence|gen|lease|name|backend|tunnel|expires", str(k), re.I)
+    )
     return meta["relay_token"], "claim", meta
 
 
@@ -1151,6 +1227,21 @@ def read_new_serve_evidence(max_lines: int | None = None) -> list[str]:
     return hits[-limit:]
 
 
+def _permanent_dial_rejection(tail: str) -> str:
+    """识别 serve 启动即退出中的永久拒绝指纹，返回原因标签（否则空串）。
+
+    只用于“启动 2s 内就退出”的分支：此时重试同名注册只会制造隧道抖动，
+    不会是暂时性网络问题；真瞬时失败仍走既有指数退避。
+    """
+    text = str(tail or "")
+    if not text:
+        return ""
+    for marker, reason in _PERMANENT_DIAL_REJECTIONS:
+        if marker.lower() in text.lower():
+            return reason
+    return ""
+
+
 def start_bridge(token: str, *, attempt: int = 1) -> int | None:
     suspend_ttl = os.environ.get("BRIDGE_SESSION_SUSPEND_TTL") or SUSPEND_TTL
     args = [
@@ -1191,6 +1282,7 @@ def start_bridge(token: str, *, attempt: int = 1) -> int | None:
         _SERVE_TAIL["offset"] = os.path.getsize(LOG) if os.path.exists(LOG) else 0
     except OSError:
         _SERVE_TAIL["offset"] = 0
+    _STATE["last_dial_reject"] = ""
     with open(LOG, "ab", buffering=0) as logf:
         p = subprocess.Popen(
             args, env=env, stdout=logf, stderr=subprocess.STDOUT,
@@ -1206,8 +1298,11 @@ def start_bridge(token: str, *, attempt: int = 1) -> int | None:
     time.sleep(SERVE_START_PROBE_S)
     if p.poll() is not None:
         tail = _serve_log_tail()
-        emit("__KAGGLE_DIAL_FAIL__", "attempt=%d rc=%s tail=%s" % (
-            attempt, p.returncode, tail.replace("\n", " | "),
+        reject = _permanent_dial_rejection(tail)
+        _STATE["last_dial_reject"] = reject
+        emit("__KAGGLE_DIAL_FAIL__", "attempt=%d name=%s rc=%s reason=%s tail=%s" % (
+            attempt, NAME, p.returncode, reject or "transient",
+            tail.replace("\n", " | "),
         ))
         return None
     return p.pid
@@ -1224,6 +1319,16 @@ def start_bridge_with_retry(token: str) -> int:
         pid = start_bridge(token, attempt=attempt)
         if pid is not None:
             return pid
+        reject = str(_STATE.get("last_dial_reject") or "")
+        if reject:
+            # 永久拒绝：重试同一个名字只会反复顶替，立即收工并留下归因行。
+            emit("__KAGGLE_DIAL_PERMANENT__", "attempt=%d name=%s lease_id=%s reason=%s" % (
+                attempt, NAME, CLAIM_LEASE_ID or "", reject,
+            ))
+            fail(
+                "bridge serve 被 relay 永久拒绝（reason=%s name=%s）；不再重试，"
+                "原因见 __KAGGLE_DIAL_FAIL__ 的 serve 尾部" % (reject, NAME)
+            )
         if attempt >= SERVE_RETRY_ATTEMPTS:
             break
         emit("__KAGGLE_DIAL_BACKOFF__", "attempt=%d next_in_s=%.0f/%d" % (

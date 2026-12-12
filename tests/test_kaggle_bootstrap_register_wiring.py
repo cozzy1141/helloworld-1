@@ -356,3 +356,177 @@ def test_start_bridge_with_retry_exhausted_fails_closed(boot, monkeypatch, capsy
     out = capsys.readouterr().out
     assert "__KAGGLE_ERROR__" in out
     assert "tok-SECRET" not in out
+
+
+# —— 10) 注册名 ↔ 租约绑定证据（“agents 只有 1 个 / FENCE-REJECT current=none”可归因） ——
+
+
+PROD_SLOT3 = "balsercamps/bridge-kaggle-balsercamps-4-20261212T062700"
+
+
+def test_register_evidence_reports_name_lease_and_claim_keys(boot, capsys):
+    boot._apply_claim(
+        {
+            "relay_token": TOKEN,
+            "backend": "kaggle",
+            "claim_lease_id": PROD_SLOT3,
+            "register_name": "kaggle-balsercamps-4",
+            "lease_source": "claim",
+            "claim_doc_keys": ["claim_url", "lease_id", "nonce", "register_name"],
+        }
+    )
+    out = capsys.readouterr().out
+    line = next(l for l in out.splitlines() if l.startswith("__KAGGLE_REGISTER_EVIDENCE__"))
+    assert "name=kaggle-balsercamps-4" in line
+    assert "name_source=claim" in line
+    assert "lease_id=" + PROD_SLOT3 in line
+    assert "derived_name=kaggle" in line
+    assert "claim_keys=claim_url,lease_id,nonce,register_name" in line
+    # token 值绝不出现（键名可以出现）。
+    assert TOKEN not in out
+
+
+def test_register_evidence_flags_shared_bare_name_on_production_slot(boot, capsys):
+    """生产槽位却注册裸 kaggle：relay 只能留 1 个 agent，必须留证据行。"""
+    boot._apply_claim(
+        {
+            "relay_token": TOKEN,
+            "backend": "kaggle",
+            "claim_lease_id": PROD_SLOT3,
+            "lease_source": "claim",
+        }
+    )
+    out = capsys.readouterr().out
+    assert boot.NAME == "kaggle"
+    shared = next(l for l in out.splitlines() if l.startswith("__KAGGLE_REGISTER_SHARED__"))
+    assert "name=kaggle" in shared and "slot=4" in shared
+    assert "hint=relay-agents-max-1" in shared
+
+
+def test_register_evidence_marks_severe_divergence(boot, capsys):
+    """claim 名退回裸 kaggle 而租约本应逐槽位：severe=1（真的会重现只挂 1 个）。"""
+    probe = "balsercamps/bridge-kaggle-balsercamps-probe-1-20261212T062700"
+    boot._apply_claim(
+        {
+            "relay_token": TOKEN,
+            "backend": "kaggle",
+            "claim_lease_id": probe,
+            "register_name": "kaggle",
+            "lease_source": "claim",
+        }
+    )
+    out = capsys.readouterr().out
+    diverge = next(l for l in out.splitlines() if l.startswith("__KAGGLE_REGISTER_DIVERGE__"))
+    assert "claim_name=kaggle" in diverge
+    assert "derived_name=kaggle-balsercamps-probe" in diverge
+    assert "severe=1" in diverge
+
+
+def test_register_evidence_divergence_not_severe_for_per_slot_claim(boot, capsys):
+    """正常多槽位路径（claim 名逐槽位、派生裸 kaggle）不应报 severe。"""
+    boot._apply_claim(
+        {
+            "relay_token": TOKEN,
+            "backend": "kaggle",
+            "claim_lease_id": PROD_SLOT3,
+            "register_name": "kaggle-balsercamps-4",
+            "lease_source": "claim",
+        }
+    )
+    out = capsys.readouterr().out
+    diverge = next(l for l in out.splitlines() if l.startswith("__KAGGLE_REGISTER_DIVERGE__"))
+    assert "severe=0" in diverge
+
+
+def test_register_evidence_absent_for_non_production_lease(boot, capsys):
+    boot._apply_claim({"relay_token": TOKEN, "backend": "kaggle", "lease_source": "env"})
+    out = capsys.readouterr().out
+    assert "__KAGGLE_REGISTER_SHARED__" not in out
+    assert "__KAGGLE_REGISTER_DIVERGE__" not in out
+
+
+# —— 11) 永久拒绝（fence/授权）不再重试，并留下逐 slot 归因行 ——
+
+
+def test_permanent_dial_rejection_classification(boot):
+    assert boot._permanent_dial_rejection("") == ""
+    assert boot._permanent_dial_rejection("boot ok\nREGISTER name=kaggle\n") == ""
+    assert (
+        boot._permanent_dial_rejection(
+            "FENCE-REJECT name=kaggle-balsercamps gen=0 token= current=none"
+        )
+        == "fence_reject"
+    )
+    assert boot._permanent_dial_rejection("error: lease 标识与活跃租约不符") == "lease_mismatch"
+    assert boot._permanent_dial_rejection("connect: HTTP 403 forbidden") == "forbidden"
+    # 空载是 relay 侧“该后端还没有执行端”的提示，不当作永久拒绝（避免误判）。
+    assert boot._permanent_dial_rejection("BACKEND kaggle-balsercamps-3 空载，拒绝连接") == ""
+
+
+def test_start_bridge_with_retry_stops_on_fence_reject(boot, monkeypatch, tmp_path, capsys):
+    calls: list[int] = []
+    log = tmp_path / "serve.log"
+    log.write_text(
+        "FENCE-REJECT name=kaggle-balsercamps-3 gen=0 token= current=none\n",
+        encoding="utf-8",
+    )
+
+    def fake_start(_token, *, attempt=1):
+        calls.append(attempt)
+        boot._STATE["last_dial_reject"] = boot._permanent_dial_rejection(
+            log.read_text(encoding="utf-8")
+        )
+        return None
+
+    monkeypatch.setattr(boot, "start_bridge", fake_start)
+    monkeypatch.setattr(boot.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(boot, "SERVE_RETRY_ATTEMPTS", 3)
+    monkeypatch.setattr(boot, "NAME", "kaggle-balsercamps-3")
+    monkeypatch.setattr(boot, "CLAIM_LEASE_ID", "balsercamps/bridge-kaggle-balsercamps-3-20261212T062700")
+    with pytest.raises(SystemExit) as exc:
+        boot.start_bridge_with_retry("tok-SECRET")
+    assert exc.value.code == 1
+    assert calls == [1], "永久拒绝不得重试（否则反复顶替同名隧道）"
+    out = capsys.readouterr().out
+    permanent = next(l for l in out.splitlines() if l.startswith("__KAGGLE_DIAL_PERMANENT__"))
+    assert "reason=fence_reject" in permanent
+    assert "name=kaggle-balsercamps-3" in permanent
+    assert "tok-SECRET" not in out
+
+
+def test_start_bridge_with_retry_still_retries_transient(boot, monkeypatch, capsys):
+    calls: list[int] = []
+
+    def fake_start(_token, *, attempt=1):
+        calls.append(attempt)
+        boot._STATE["last_dial_reject"] = ""
+        return 777 if attempt == 2 else None
+
+    monkeypatch.setattr(boot, "start_bridge", fake_start)
+    monkeypatch.setattr(boot.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(boot, "SERVE_RETRY_ATTEMPTS", 3)
+    assert boot.start_bridge_with_retry("tok") == 777
+    assert calls == [1, 2]
+    out = capsys.readouterr().out
+    assert "__KAGGLE_DIAL_PERMANENT__" not in out
+
+
+# —— 12) fence / gen / current 证据行必须进 kernel 日志 ——
+
+
+def test_serve_evidence_captures_fence_reject_lines(boot, monkeypatch, tmp_path):
+    log = tmp_path / "serve.log"
+    monkeypatch.setattr(boot, "LOG", str(log))
+    boot._SERVE_TAIL["offset"] = 0
+    log.write_text(
+        "REGISTER name=kaggle-balsercamps-3 ok\n"
+        "FENCE-REJECT name=kaggle-balsercamps-3 gen=0 token= current=none\n"
+        "BACKEND kaggle-balsercamps-4 空载，拒绝连接\n"
+        "tunnel closed reason=replaced\n",
+        encoding="utf-8",
+    )
+    lines = boot.read_new_serve_evidence(max_lines=10)
+    joined = " | ".join(lines)
+    assert "FENCE-REJECT" in joined and "current=none" in joined
+    assert "空载" in joined
+    assert "tunnel closed" in joined
