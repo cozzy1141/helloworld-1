@@ -221,6 +221,11 @@ type Server struct {
 	addrConflicts map[string]addrConflict // 后端名 -> 被同进程哪个 group 占住
 
 	emptyLog sync.Map // 后端名 -> *rateLog，空载拒绝日志限频
+	// fenceRejectLog 记录 FENCE-REJECT 的限频状态，键是 "op\x00name"。
+	// 空载后端被探活方反复 forward 时，同一个 name 的 forward 拒绝会在
+	// 60 秒窗口内刷满日志（问题清单 #48）；按 (op,name) 抑制既能压掉这股
+	// 噪音，又不会把 close/unregister 这类真错误藏起来。
+	fenceRejectLog sync.Map
 }
 
 type agent struct {
@@ -1665,25 +1670,41 @@ func (s *Server) handleConn(conn net.Conn, name string, f fence) {
 	}
 }
 
-// rateLog 让"空载拒绝"每个后端每 30 秒最多记一行。
+// rateLog 让一类周期性日志每个键每 window 最多记一行。
 // dash 每 5 秒探测一次，不限频的话空载期间日志全是这一句。
 type rateLog struct {
-	last    atomic.Int64
-	skipped atomic.Int64
+	last    atomic.Int64 // 上次放行的 Unix 秒
+	skipped atomic.Int64 // 窗口内被抑制的次数
+}
+
+// allow 报告本次是否应记日志；不应记时把 skipped 加一。
+// now-last < window 时抑制；window 已过但 CAS 失败（别的 goroutine 抢先
+// 放行）同样算抑制，保证并发下每个窗口最多一条。
+func (rl *rateLog) allow(now int64, window time.Duration) bool {
+	last := rl.last.Load()
+	if now-last < int64(window/time.Second) || !rl.last.CompareAndSwap(last, now) {
+		rl.skipped.Add(1)
+		return false
+	}
+	return true
+}
+
+// drainSkipped 返回并清零被抑制的次数。
+func (rl *rateLog) drainSkipped() int64 { return rl.skipped.Swap(0) }
+
+// note 返回“此前 N 次未记录”后缀，N 为 0 时返回空串。
+func (rl *rateLog) note() string {
+	if n := rl.drainSkipped(); n > 0 {
+		return fmt.Sprintf("（此前 %d 次未记录）", n)
+	}
+	return ""
 }
 
 func (s *Server) logEmpty(name string) {
 	v, _ := s.emptyLog.LoadOrStore(name, &rateLog{})
 	rl := v.(*rateLog)
-	now := time.Now().Unix()
-	last := rl.last.Load()
-	if now-last < 30 || !rl.last.CompareAndSwap(last, now) {
-		rl.skipped.Add(1)
+	if !rl.allow(time.Now().Unix(), 30*time.Second) {
 		return
 	}
-	extra := ""
-	if n := rl.skipped.Swap(0); n > 0 {
-		extra = fmt.Sprintf("（此前 %d 次未记录）", n)
-	}
-	s.cfg.Logf("BACKEND %s 空载（无执行端挂载），拒绝连接%s", name, extra)
+	s.cfg.Logf("BACKEND %s 空载（无执行端挂载），拒绝连接%s", name, rl.note())
 }
