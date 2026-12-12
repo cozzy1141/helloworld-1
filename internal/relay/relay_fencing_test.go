@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -277,4 +278,92 @@ func TestRegisterDedupeWindow80Reregistrations(t *testing.T) {
 		t.Fatalf("风暴后当前隧道仍应服务：%d %q\n%s", code, body, f.logs.dump())
 	}
 	_ = m2
+}
+
+// 问题清单 #48：空载后端被探活方反复 forward、被 fence 拒绝，FENCE-REJECT
+// 日志 12 小时刷了 3 万多行。按 (op,name) 复用 rateLog 抑制：首条立即记，
+// 60 秒窗口内只累加，窗口过期后记一条并带上抑制数；不同 name/op 互不影响。
+func TestFenceRejectLogRateLimited(t *testing.T) {
+	oldWindow := fenceRejectLogWindow
+	fenceRejectLogWindow = 60 * time.Second
+	t.Cleanup(func() { fenceRejectLogWindow = oldWindow })
+
+	f := newFixture(t, Config{})
+	f.rs.fenceReject("forward", "colab-a", fence{generation: 1, token: "tok-1"})
+
+	if n := f.logs.count("FENCE-REJECT op=forward name=colab-a"); n != 1 {
+		t.Fatalf("首条 FENCE-REJECT 应立即记，实际 %d 条\n%s", n, f.logs.dump())
+	}
+	if line := f.logs.find("FENCE-REJECT op=forward name=colab-a"); strings.Contains(line, "此前") {
+		t.Fatalf("首条不应带抑制计数：%s", line)
+	}
+
+	// 同一 (op,name) 在窗口内重复：全部抑制，只累加计数。
+	for i := 0; i < 100; i++ {
+		f.rs.fenceReject("forward", "colab-a", fence{generation: uint64(i + 2), token: "tok-x"})
+	}
+	if n := f.logs.count("FENCE-REJECT op=forward name=colab-a"); n != 1 {
+		t.Fatalf("窗口内同一后端只应记 1 条，实际 %d 条\n%s", n, f.logs.dump())
+	}
+
+	// 不同 name 不受影响，各自首条立即记。
+	f.rs.fenceReject("forward", "colab-b", fence{generation: 1, token: "tok-b"})
+	if n := f.logs.count("FENCE-REJECT op=forward name=colab-b"); n != 1 {
+		t.Fatalf("不同 name 应立即记，实际 %d 条\n%s", n, f.logs.dump())
+	}
+
+	// 同一 name 的 close/unregister 是真错误，不能被 forward 噪音吃掉。
+	f.rs.fenceReject("close", "colab-a", fence{generation: 1, token: "tok-1"})
+	if n := f.logs.count("FENCE-REJECT op=close name=colab-a"); n != 1 {
+		t.Fatalf("不同 op 应立即记，实际 %d 条\n%s", n, f.logs.dump())
+	}
+
+	// 窗口过期：把 last 拨回 61 秒前，下一次放行必须带出抑制数。
+	v, ok := f.rs.fenceRejectLog.Load("forward\x00colab-a")
+	if !ok {
+		t.Fatal("fenceRejectLog 未记录 colab-a 的限频状态")
+	}
+	v.(*rateLog).last.Store(time.Now().Unix() - 61)
+	f.rs.fenceReject("forward", "colab-a", fence{generation: 200, token: "tok-2"})
+
+	if n := f.logs.count("FENCE-REJECT op=forward name=colab-a"); n != 2 {
+		t.Fatalf("窗口过期后应再记 1 条，实际 %d 条\n%s", n, f.logs.dump())
+	}
+	line := f.logs.find("此前 100 次未记录")
+	if line == "" || !strings.Contains(line, "name=colab-a") {
+		t.Fatalf("放行时应带出 100 次抑制计数，实际日志：\n%s", f.logs.dump())
+	}
+}
+
+// 并发下每个窗口仍只放行一条，且被抑制的次数一条不丢。
+func TestFenceRejectLogConcurrentNoLostCount(t *testing.T) {
+	oldWindow := fenceRejectLogWindow
+	fenceRejectLogWindow = time.Hour
+	t.Cleanup(func() { fenceRejectLogWindow = oldWindow })
+
+	f := newFixture(t, Config{})
+	const goroutines, per = 32, 50
+
+	var wg sync.WaitGroup
+	for g := 0; g < goroutines; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for i := 0; i < per; i++ {
+				f.rs.fenceReject("forward", "kaggle", fence{generation: uint64(g*per + i + 1), token: "tok"})
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	if n := f.logs.count("FENCE-REJECT op=forward name=kaggle"); n != 1 {
+		t.Fatalf("并发下同一窗口只应记 1 条，实际 %d 条\n%s", n, f.logs.dump())
+	}
+	v, ok := f.rs.fenceRejectLog.Load("forward\x00kaggle")
+	if !ok {
+		t.Fatal("fenceRejectLog 未记录 kaggle 的限频状态")
+	}
+	if got, want := v.(*rateLog).skipped.Load(), int64(goroutines*per-1); got != want {
+		t.Fatalf("并发抑制计数丢数：want %d got %d", want, got)
+	}
 }

@@ -65,8 +65,8 @@ type registerDecision struct {
 }
 
 const (
-	registerAccept  = "accept"
-	registerDedupe  = "dedupe"
+	registerAccept = "accept"
+	registerDedupe = "dedupe"
 	registerNoop   = "noop"
 	registerReject = "reject-id"
 )
@@ -180,14 +180,31 @@ func (s *Server) fenceMatches(name string, f fence) (*agent, bool) {
 	return ag, true
 }
 
+// fenceRejectLogWindow 是 FENCE-REJECT 的抑制窗口。空载后端被探活方每 5 秒
+// forward 一次，不限频时 12 小时能刷出 3 万多行（问题清单 #48）。60 秒足够
+// 让真故障在日志里留痕，又不会把 relay 日志淹没。
+//
+// 是变量而非常量，测试用短窗口验证抑制与计数语义。
+var fenceRejectLogWindow = 60 * time.Second
+
 // fenceReject 记一条写回被拒日志，便于事后核对旧持有者是否还在尝试接管。
+//
+// 按 (op,name) 限频：首条立即记，窗口内只累加 skipped，下一次放行时把
+// “此前 N 次未记录”带出来——与 logEmpty 的 rateLog 语义一致。op 参与键是
+// 为了不把 close/unregister 这类罕见真错误藏在 forward 噪音后面；注册准入
+// 路径（commitRegister 的 op=register）不走这里，仍逐条记录。
 func (s *Server) fenceReject(op, name string, f fence) {
+	v, _ := s.fenceRejectLog.LoadOrStore(op+"\x00"+name, &rateLog{})
+	rl := v.(*rateLog)
+	if !rl.allow(time.Now().Unix(), fenceRejectLogWindow) {
+		return
+	}
 	cur, _, ok := s.Fence(name)
 	current := fmt.Sprintf("gen=%d", cur)
 	if !ok {
 		current = "none"
 	}
-	s.cfg.Logf("FENCE-REJECT op=%s name=%s %s current=%s", op, name, f.String(), current)
+	s.cfg.Logf("FENCE-REJECT op=%s name=%s %s current=%s%s", op, name, f.String(), current, rl.note())
 }
 
 // CloseTunnel 只有持有当前 (generation, token) 的一方可以关闭隧道。
