@@ -201,6 +201,30 @@ class CapacityStatusTest(_CtlFixture):
         self.assertAlmostEqual(cap["sustainable_floor_exact"], 4.346, places=3)
         self.assertEqual(cap["min_serving"], 3)
 
+    def test_starts_cap_fields_are_labeled_and_separate_from_counts(self):
+        """派生 cap 与观测计数不同名混用：canonical 名带 _cap，旧名标 deprecated。"""
+        self.write_config(budgets_enabled=True)
+        ctl = self.controller()
+        ctl.tick(NOW)
+        state = self.state()
+        cap = state["capacity"]
+        self.assertEqual(cap["starts_cap_per_account"], 12)
+        self.assertEqual(cap["starts_cap_total_24h"], 72)
+        # 旧名为 deprecated 别名（同数值），不再被当作“计数”。
+        self.assertEqual(cap["starts_total_24h"], cap["starts_cap_total_24h"])
+        self.assertIn("starts_used_total_24h", cap)
+        self.assertIsInstance(cap["starts_used_total_24h"], int)
+        sem = cap["field_semantics"]
+        self.assertIn("cap", sem["starts_cap_total_24h"])
+        self.assertIn("非计数", sem["starts_cap_total_24h"])
+        self.assertIn("deprecated", sem["starts_total_24h"])
+        alloc = state["budget_allocation"]
+        self.assertEqual(alloc["total_starts_cap_24h"], 72)
+        self.assertEqual(alloc["total_starts_cap_24h"], alloc["total_starts_24h"])
+        self.assertIn("deprecated", alloc["field_semantics"]["total_starts_24h"])
+        # last_plan 携带当刻池状态（reason 的派生依据）。
+        self.assertIn("pool_state", state["last_plan"])
+
     def test_effective_total_respects_tier_cap(self):
         # 全部账号显式分档 starts=8（< 推导 12）→ 有效每账号 8，总量 48。
         self.accounts_cfg = tier_accounts(8)

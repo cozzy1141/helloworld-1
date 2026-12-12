@@ -1271,7 +1271,12 @@ class MinServingPlanTest(unittest.TestCase):
         self.assertEqual(len(creates), 1)
         self.assertEqual(creates[0].role, rot.ROLE_WARM)
         self.assertEqual(creates[0].account, "acct1")
-        self.assertIn("resident warm", p.reason)
+        # 口径：warm 此刻仍为 null，reason 只能报“缺口 + 创建中”，不得宣称已 resident warm。
+        self.assertIn("min_serving unmet 1/3", p.reason)
+        self.assertIn("warm 创建中", p.reason)
+        self.assertNotIn("resident warm", p.reason)
+        self.assertTrue(p.pool_state["gap"] > 0)
+        self.assertFalse(p.pool_state["warm_present"])
 
     def test_min_serving_tops_up_pool_when_warm_ready(self):
         # active + READY warm = 2 < floor 3 → 同一 tick 建 pool 补到下限。
@@ -1689,6 +1694,74 @@ class ChurnP0Test(unittest.TestCase):
         )
         creates = [a for a in p.actions if isinstance(a, rot.CreateLease)]
         self.assertEqual(len(creates), 1, "used=7、cap=8 时还应放行 1 条")
+
+    def test_rate_limited_pool_reason_never_claims_resident_warm(self):
+        """问题清单 #21：warm 被限流丢掉后，reason 不得再写 “resident warm”。"""
+        # 3 账号 → floor=2；active=1、warm=null，本轮 warm 补位被全局限流丢掉。
+        p = rot.plan(
+            NOW,
+            cfg(max_creates_per_hour=8),
+            [acc("a", "colab-a"), acc("b", "colab-b"), acc("c", "colab-c")],
+            [lease("L1", "a", "colab-a", expires_at=NOW + 6 * HOUR)],
+            creates_last_hour=8,
+        )
+        self.assertEqual([a for a in p.actions if isinstance(a, rot.CreateLease)], [])
+        self.assertNotIn("resident warm", p.reason)
+        self.assertIn("min_serving unmet 1/2", p.reason)
+        self.assertIn("缺口 1", p.reason)
+        self.assertIn("rate limited", p.reason)
+        self.assertEqual(p.pool_state["top_up_blocked"], "rate_limited")
+        self.assertFalse(p.pool_state["warm_present"])
+        self.assertEqual(p.pool_state["gap"], 1)
+
+    def test_no_account_shortfall_reason_states_gap_and_category(self):
+        """serviceable<min_serving 且无可用账号：reason 必须明说缺口与原因类别。"""
+        # active 只有 acct0；acct1/acct2 的 pool 刚死 → 本轮退避不可重选。
+        p = rot.plan(
+            NOW,
+            cfg(),
+            [acc("a", "colab-a"), acc("b", "colab-b"), acc("c", "colab-c")],
+            [
+                lease("L1", "a", "colab-a", expires_at=NOW + 6 * HOUR),
+                lease(
+                    "L2", "b", "colab-b", role=rot.ROLE_POOL, status=rot.LOST,
+                    created=NOW - 500, started=NOW - 500, finished=NOW - 60,
+                ),
+                lease(
+                    "L3", "c", "colab-c", role=rot.ROLE_POOL, status=rot.LOST,
+                    created=NOW - 500, started=NOW - 500, finished=NOW - 60,
+                ),
+            ],
+        )
+        self.assertIn("min_serving unmet 1/2", p.reason)
+        self.assertIn("未补位原因", p.reason)
+        self.assertTrue(
+            any(k in p.reason for k in ("no account", "backoff", "其他")),
+            p.reason,
+        )
+        self.assertNotIn("resident warm", p.reason)
+        self.assertIsNotNone(p.pool_state["top_up_blocked"])
+        self.assertEqual(p.pool_state["gap"], 1)
+
+    def test_warm_present_reason_has_no_absent_wording(self):
+        """warm 真实存在时，reason 不再出现 “warm absent/未补位”。"""
+        p = rot.plan(
+            NOW,
+            cfg(),
+            [
+                acc("a", "colab-a"), acc("b", "colab-b"),
+                acc("c", "colab-c"), acc("d", "colab-d"),
+            ],
+            [
+                lease("L1", "a", "colab-a", expires_at=NOW + 6 * HOUR),
+                lease("L2", "b", "colab-b", role=rot.ROLE_WARM),
+            ],
+        )
+        self.assertTrue(p.pool_state["warm_present"])
+        self.assertEqual(p.pool_state["gap"], 0)
+        self.assertNotIn("warm absent", p.reason)
+        self.assertNotIn("未补位原因", p.reason)
+        self.assertNotIn("resident warm", p.reason)
 
     def test_budget_exhausted_account_is_not_selected_for_pool_refill(self):
         active = lease("L1", "a", "colab-a", expires_at=NOW + 3600)

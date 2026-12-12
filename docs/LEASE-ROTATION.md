@@ -252,6 +252,21 @@ mean_lifetime_s=… source=… starts_per_account=… reason=… effective={…}
 中位寿命 ÷ 24”估算的 `sustainable_floor`；估算 < `min_serving` 时产
 `sustainable_floor_low` 告警（只告警，不自动改 floor）。
 
+**口径标注（问题清单 #21）**：`starts_per_account` / `starts_total_24h` /
+`effective_starts_total` 是**派生上限（cap）**，不是观测计数。状态文件同时
+发布 canonical 名 `starts_cap_per_account` / `starts_cap_total_24h` /
+`effective_starts_cap_total`，旧名保留为 deprecated 别名（同数值，
+`capacity.field_semantics` / `budget_allocation.field_semantics` 里写明语义）。
+实际计数看：`starts_used_total_24h`（UsageLedger，成功认领才计）、
+`creates_last_hour`（近 1h 成功创建，排除被短命准入拒绝的认领）、
+`rejected_claims_last_hour`（被拒认领，单独计数）。
+
+**`last_plan` 发布口径**：`reason` 尾句在限流之后由当刻实际池状态派生
+（`pool_state`：`serviceable` / `min_serving` / `gap` / `warm_present` /
+`top_up` / `top_up_blocked`）。warm 不存在时不会出现 “resident warm” 类表述；
+`serviceable < min_serving` 时明说缺口数值与未补位原因类别
+（`no account` / `rate limited` / `backoff` / `其他`，复用既有判定）。
+
 重算触发：账号数变化、`min_serving`/`floor` 变化、寿命来源变化（回退↔实测）、
 寿命漂移超过 ±20%；其余情况下复用上次结果（额度不抖）。重算只影响**后续**
 分配判定，不打断进行中的 bring-up。

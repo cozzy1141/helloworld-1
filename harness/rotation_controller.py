@@ -4343,6 +4343,20 @@ class RotationController:
             "serviceable": len(rot.serviceable_leases(leases, unreachable)),
             "unreachable": sorted(unreachable),
             # 动态 starts 预算的生效口径（N 变化时本 tick 已重算）。
+            # 注意：下面 starts_* 都是**派生上限（cap）**，不是观测计数；
+            # 实际计数看 starts_used_total_24h / creates_last_hour /
+            # rejected_claims_last_hour。canonical 名带 _cap，旧名保留为
+            # deprecated 别名（同一数值），供尚未同步的 dash/脚本过渡。
+            "starts_cap_per_account": (
+                self._budget_alloc.per_account_starts if self._budget_alloc else 0
+            ),
+            "starts_cap_total_24h": (
+                self._budget_alloc.total_starts_24h if self._budget_alloc else 0
+            ),
+            "starts_used_total_24h": sum(
+                int(acc.usage.starts_24h) for acc in accounts if acc.enabled
+            ),
+            # deprecated：旧字段名与 cap 同名混用，请改用 *_cap。
             "starts_per_account": (
                 self._budget_alloc.per_account_starts if self._budget_alloc else 0
             ),
@@ -4362,7 +4376,28 @@ class RotationController:
             "median_lifetime_samples": median_samples,
             "sustainable_floor": int(math.floor(sustainable)),
             "sustainable_floor_exact": round(sustainable, 3),
+            "effective_starts_cap_total": total_effective_starts,
+            # deprecated：旧名，语义是 cap 而非计数。
             "effective_starts_total": total_effective_starts,
+            # 字段口径说明（机器可读）：区分“实际计数”与“派生 cap”，
+            # 并标明 rotation.json usage 与其他计数源的口径差异。
+            "field_semantics": {
+                "starts_cap_per_account": "派生预算上限（cap），非计数",
+                "starts_cap_total_24h": "派生预算上限合计（cap），非计数",
+                "starts_used_total_24h": (
+                    "实际成功认领计数（UsageLedger.record_start；被拒认领不计）"
+                ),
+                "creates_last_hour": "近 1h 实际成功创建租约条数（排除被短命准入拒绝的认领）",
+                "rejected_claims_last_hour": "近 1h 被短命准入拒绝的认领数（与 creates 分开）",
+                "usage.starts_24h": (
+                    "每账号 UsageLedger 的成功启动计数（record_start）；仅成功认领，"
+                    "窗口/口径与 creates_last_hour 不同，不与其他计数源混用"
+                ),
+                "effective_starts_cap_total": "每账号有效上限合计（min(推导,分档) 后的 cap）",
+                "starts_per_account": "deprecated 别名 = starts_cap_per_account（cap，非计数）",
+                "starts_total_24h": "deprecated 别名 = starts_cap_total_24h（cap，非计数）",
+                "effective_starts_total": "deprecated 别名 = effective_starts_cap_total",
+            },
         }
         if (
             self._capacity["min_serving"] > 0
@@ -4418,6 +4453,9 @@ class RotationController:
             "actions": [type(a).__name__ for a in plan.actions],
             "candidates": plan.candidates,
             "at": now,
+            # 当刻实际池状态（reason 的派生依据）：warm 是否存在、可服务数/
+            # 下限/缺口、补位意图与未补位原因类别。巡检不必再靠文案猜。
+            "pool_state": dict(plan.pool_state),
         }
         # 逐账号资格日志（限频）：只写内存日志，不改任何决策/状态。
         try:

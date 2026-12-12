@@ -234,7 +234,10 @@ class TierFallbackTest(unittest.TestCase):
         creates = [a for a in plan.actions if isinstance(a, rot.CreateLease)]
         self.assertEqual(len(creates), 1)
         self.assertIn(creates[0].account, {"b", "c"})
-        self.assertIn("resident warm", plan.reason)
+        # warm=null 的发布口径：只报缺口/创建中，不得写死 “resident warm”。
+        self.assertIn("min_serving unmet 1/2", plan.reason)
+        self.assertIn("warm 创建中", plan.reason)
+        self.assertNotIn("resident warm", plan.reason)
 
     def test_pool_at_min_serving_prefers_non_t4_and_skips_t4_expansion(self):
         # N=3 → floor=2，已有 active + warm READY（serving=2）；空闲的 T4 不该被

@@ -581,6 +581,9 @@ class Plan:
     actions: list[Any] = field(default_factory=list)
     candidates: list[dict[str, Any]] = field(default_factory=list)
     reason: str = ""
+    #: 常驻容量发布口径（``_capacity_actions`` 写入、写状态时随 last_plan 落盘）。
+    #: 只描述**当刻实际池状态**与“为什么没补位”，不参与任何调度决策。
+    pool_state: dict[str, Any] = field(default_factory=dict)
 
 
 # ── 账号选择 ────────────────────────────────────────────────────────────────
@@ -729,12 +732,22 @@ class BudgetAllocation:
             "mean_lifetime_s": round(self.mean_lifetime_s, 1),
             "mean_lifetime_h": round(self.mean_lifetime_h, 4),
             "safety_factor": self.safety_factor,
+            # canonical：派生上限（cap），不是观测计数。
+            "per_account_starts_cap": self.per_account_starts,
+            "total_starts_cap_24h": self.total_starts_24h,
+            # deprecated 别名：旧名像计数，实际是 cap；保留供旧消费方过渡。
             "per_account_starts": self.per_account_starts,
             "total_starts_24h": self.total_starts_24h,
             "lifetime_source": self.lifetime_source,
             "lifetime_samples": self.lifetime_samples,
             "at": self.at,
             "reason": self.reason,
+            "field_semantics": {
+                "per_account_starts_cap": "派生预算上限（cap），非计数",
+                "total_starts_cap_24h": "派生预算上限合计 = per_account × N（cap），非计数",
+                "per_account_starts": "deprecated 别名 = per_account_starts_cap",
+                "total_starts_24h": "deprecated 别名 = total_starts_cap_24h（cap，非计数）",
+            },
         }
 
 
@@ -1498,6 +1511,84 @@ def pick_account(
 # ── 主决策 ──────────────────────────────────────────────────────────────────
 
 
+#: 未补位原因类别 → 发布文案（复用既有判定：账号资格/退避/预算/档位/限流）。
+_SHORTFALL_LABELS = {
+    "no_account": "no account",
+    "rate_limited": "rate limited",
+    "backoff": "backoff",
+    "other": "其他",
+}
+
+
+def _shortfall_category(rows: Iterable[dict[str, Any]]) -> tuple[str, str]:
+    """把 ``pick_account`` 的候选行归到既有原因类别（不新造分类体系）。
+
+    返回 ``(category, detail)``，category ∈ no_account / backoff / other。
+    只读候选行里已有的 ``reason``（_eligibility 的判定文案）。
+    """
+    rows = list(rows)
+    reasons = [str(r.get("reason") or "") for r in rows if not r.get("ok")]
+    if not reasons:
+        reasons = [str(r.get("reason") or "") for r in rows]
+    joined = " ".join(reasons)
+    if "退避" in joined or "冷却" in joined:
+        return "backoff", "近期失败/冷却中"
+    if "预算" in joined:
+        return "other", "预算不足"
+    if "档位" in joined:
+        return "other", "档位门控"
+    if "占用" in joined:
+        return "other", "账号全被占用"
+    return "no_account", "无可用账号"
+
+
+def _finalize_pool_reason(out: Plan) -> None:
+    """按**实际存活的补位动作 + 当刻池状态**派生 last_plan.reason 尾句。
+
+    约束：
+
+    * ``warm=null`` 时不得出现 “resident warm” 类表述（过去在限流把
+      CreateLease 丢掉后仍保留该文案，会误导巡检）；
+    * ``serviceable < min_serving`` 时必须明说缺口数值与未补位原因类别；
+    * warm/pool 创建动作真实存活时才说“创建中”，否则只说状态 + 原因。
+
+    只改发布文案，不动任何动作/预算/退避/min_serving 语义。
+    """
+    state = out.pool_state
+    if not state:
+        return
+    issued = {
+        a.role
+        for a in out.actions
+        if isinstance(a, CreateLease) and a.role in (ROLE_WARM, ROLE_POOL)
+    }
+    serving = int(state.get("serviceable") or 0)
+    floor = int(state.get("min_serving") or 0)
+    gap = int(state.get("gap") or 0)
+    category = str(state.get("top_up_blocked") or "other")
+    detail = str(state.get("top_up_blocked_detail") or "")
+    label = _SHORTFALL_LABELS.get(category, "其他")
+    if detail:
+        label = f"{label}（{detail}）"
+    clause = ""
+    if gap > 0:
+        if ROLE_POOL in issued:
+            # 池子正在补到下限：保留既有词汇（测试/运维已按它检索）。
+            clause = "min_serving top-up"
+        elif ROLE_WARM in issued:
+            clause = f"min_serving unmet {serving}/{floor}（缺口 {gap}）, warm 创建中"
+        else:
+            clause = f"min_serving unmet {serving}/{floor}（缺口 {gap}）, 未补位原因: {label}"
+    else:
+        if ROLE_WARM in issued:
+            clause = "warm absent, warm 创建中"
+        elif state.get("top_up") == ROLE_WARM and not state.get("warm_present"):
+            clause = f"warm absent, 未补位原因: {label}"
+    if not clause:
+        return
+    out.reason = f"{out.reason} + {clause}" if out.reason else clause
+
+
 def _apply_create_rate_limit(out: Plan, cfg: RotationConfig, creates_last_hour: int) -> None:
     """全局创建速率熔断：超限时去掉 warm/pool 的 CreateLease 并告警。
 
@@ -1529,10 +1620,11 @@ def _apply_create_rate_limit(out: Plan, cfg: RotationConfig, creates_last_hour: 
                     f"近 1h 已创建 {used} 次 ≥ 上限 {cap}，暂停 warm/pool 补位 {dropped} 条",
                 )
             )
-            if out.reason:
-                out.reason = f"{out.reason} + create rate limited"
-            else:
-                out.reason = "create rate limited"
+            # 限流发生在本轮补位动作被丢掉之后：池子此刻确实没有新 warm/pool，
+            # 未补位原因必须按“rate limited”发布，绝不能保留“resident warm”意图。
+            if out.pool_state:
+                out.pool_state["top_up_blocked"] = "rate_limited"
+                out.pool_state["top_up_blocked_detail"] = f"近 1h 已创建 {used}/{cap}"
         return
     kept = []
     issued = 0
@@ -1553,6 +1645,9 @@ def _apply_create_rate_limit(out: Plan, cfg: RotationConfig, creates_last_hour: 
                 f"暂停 {dropped} 条",
             )
         )
+        if out.pool_state:
+            out.pool_state["top_up_blocked"] = "rate_limited"
+            out.pool_state["top_up_blocked_detail"] = f"近 1h 已创建 {used}/{cap}"
 
 
 def plan(
@@ -1584,6 +1679,8 @@ def plan(
         marker=marker,
     )
     _apply_create_rate_limit(out, cfg, creates_last_hour)
+    # 最后一步：reason 按“实际存活动作 + 当刻池状态”派生（限流后不会再自相矛盾）。
+    _finalize_pool_reason(out)
     return out
 
 
@@ -1732,15 +1829,35 @@ def _capacity_actions(
 
     stalled = [lease for lease in starting if _stalled(lease)]
     fresh_starting = [lease for lease in starting if not _stalled(lease)]
+    # 卡住的 warm 不能当作“后继已在路上”：它可能永远不 READY，必须允许
+    # 在另一个账号并行再拉一条。
+    warm_valid = [lease for lease in warm_left if lease not in stalled]
+    # 发布口径：当刻实际池状态 + 补位意图。只用于写 last_plan.reason，
+    # 不参与任何调度判定；“resident warm”之类表述必须由这里派生。
+    out.pool_state = {
+        "serviceable": serving,
+        "min_serving": floor,
+        "max_serving": cap,
+        "gap": max(0, floor - serving),
+        "warm_present": bool(warm_left),
+        "warm_valid": bool(warm_valid),
+        "top_up": None,
+        "top_up_blocked": None,
+        "top_up_blocked_detail": None,
+    }
+
+    def _block(category: str, detail: str) -> None:
+        out.pool_state["top_up_blocked"] = category
+        out.pool_state["top_up_blocked_detail"] = detail
+
     # active 还在正常 bootstrap（未超过 grace）→ 等它，别抢账号。
     if active.status == STARTING and not (stalled and parallel_ok):
+        if out.pool_state["gap"] > 0:
+            _block("other", "active 仍在 bootstrap（bring-up 进行中）")
         return []
     # 旧语义：已有活跃 bring-up 时不再开第二条（避免重复占 runtime）；
     # 只有“卡住的 bring-up + 还有并行额度”才放行换账号重试。
     bringup_blocked = bool(fresh_starting) or (bool(starting) and not parallel_ok)
-    # 卡住的 warm 不能当作“后继已在路上”：它可能永远不 READY，必须允许
-    # 在另一个账号并行再拉一条。
-    warm_valid = [lease for lease in warm_left if lease not in stalled]
     # 刚死掉的账号本轮不重选：runtime 被回收/建租约失败通常不是“这一秒就好”的
     # 瞬时故障，立刻重选同一个账号只会又撞一次（故障当 tick 补位要换账号）。
     # 正常运行时被回收只压 DEATH_BACKOFF_S（120s），bring-up 失败才压 900s。
@@ -1766,15 +1883,26 @@ def _capacity_actions(
         and not bringup_blocked
     )
     if not want_warm and not want_pool:
+        if out.pool_state["gap"] > 0:
+            if bringup_blocked:
+                _block("other", "bring-up 进行中或并行额度已满")
+            elif dead_accounts:
+                _block("backoff", "近期失败账号退避中")
+            else:
+                _block("other", "已达可服务上限或本轮无需补位")
         return []
     role = ROLE_WARM if want_warm else ROLE_POOL
+    out.pool_state["top_up"] = role
     # 可服务租约低于 min_serving 时才允许 T4 兜底（池已达标时 T4 不无谓扩容）。
     acc, rows = pick_account(
         now, cfg, accounts, leases, exclude=exclude, allow_t4=serving < floor
     )
     out.candidates = rows or out.candidates
-    why = "resident warm" if want_warm else "min_serving top-up"
+    # 告警文案用“补位意图”而不是状态断言：warm 此刻仍可能为 null。
+    why = "warm 补位" if want_warm else "min_serving 补位"
     if acc is None:
+        category, detail = _shortfall_category(rows)
+        _block(category, detail)
         if serving < floor:
             return [
                 Alert(
@@ -1785,8 +1913,10 @@ def _capacity_actions(
         return []
     grant = _granted_window(acc, cfg)
     if grant is None:  # pragma: no cover - pick_account 已过滤预算不足
+        _block("other", "选中账号预算不足")
         return [Alert("min_serving_unmet", f"可服务租约不足 {floor}，选中账号预算不足（{why}）")]
-    out.reason = f"{out.reason} + {why}" if out.reason else why
+    # reason 不在这里拼：等 _apply_create_rate_limit 跑完，由 _finalize_pool_reason
+    # 按“实际存活的动作 + 当刻池状态”派生，避免出现“resident warm + 却被限流”。
     return [CreateLease(acc.slug, acc.backend, grant[0], role)]
 
 
