@@ -89,6 +89,15 @@ LEASE_STATUSES = (
 HOLDING_STATUSES = frozenset({LEASE_STARTING, LEASE_ACTIVE, LEASE_STOPPING})
 TERMINAL_STATUSES = frozenset({LEASE_STOPPED, LEASE_FAILED, LEASE_LOST})
 
+#: 终态（failed/lost）租约的 runtime 收敛：终态后多久开始尝试释放。与
+#: rotation.plan 的 ``unassign_after_s`` 对齐，避免两条路径抢同一租约。
+TERMINAL_CONVERGE_AFTER_S = 900.0
+#: 收敛失败后的重试退避：base * 2^(attempts-1)，封顶 MAX。
+TERMINAL_CONVERGE_BACKOFF_S = 300.0
+TERMINAL_CONVERGE_BACKOFF_MAX_S = 6 * 3600.0
+#: 最多尝试次数；超过后标记 ``release_abandoned`` 并停止重试，不再永久占号。
+TERMINAL_CONVERGE_MAX_ATTEMPTS = 6
+
 #: CPU 运行时必须传空字符串；传 "CPU" 会得到 GPU variant + accelerator=CPU。
 DEFAULT_ACCELERATOR = ""
 DEFAULT_DISPLAY_ACCELERATOR = "CPU"
@@ -1345,6 +1354,8 @@ class LeaseManager:
         self._cancel: dict[str, threading.Event] = {}
         self._publish_lock = threading.Lock()
         self._stopping: set[str] = set()
+        #: 终态租约收敛单飞：monitor 与启动 restore 可能同时扫，避免重复 unassign。
+        self._converging: bool = False
         self._stop = threading.Event()
         #: 死亡事件路径的“立刻探活”信号：request_probe() 置位，监控线程提前醒来。
         #: 只改变探活**时机**，探活间隔/失败阈值（config.py）的语义不变。
@@ -3415,6 +3426,153 @@ class LeaseManager:
         finally:
             self._forget(threading.current_thread())
 
+    def _converge_terminal_leases(self, now: float) -> int:
+        """把陈旧 failed/lost 租约的 runtime 释放掉（一次性收敛，幂等）。
+
+        背景（2026-12-12）：``rotation.plan`` 只对“终态后 900s 内”的
+        failed/lost 租约发 UnassignLease；更老的终态行被 ``continue`` 跳过，
+        于是存量 failed 租约永远不会写 ``unassigned``，其 runtime 一直占着
+        账号槽位（线上 36 条）。这里在租约宿主侧做自动收敛：终态超过
+        ``TERMINAL_CONVERGE_AFTER_S``、账号上没有新的 holding 租约、且尚未
+        unassign 的租约，best-effort 调一次 unassign。
+
+        收敛与限量：成功时写 ``unassigned=True`` / ``released_at``；
+        失败记 ``release_attempts`` 并按指数退避排下一次，最多
+        ``TERMINAL_CONVERGE_MAX_ATTEMPTS`` 次，之后标记
+        ``release_abandoned=True`` + ``unassigned=True`` 停止重试（保留
+        ``release_error`` 供审计）。同账号存在 holding 租约时绝不释放，
+        否则会拔掉正在服务的新执行端（runtime 按 notebook hash 复用）。
+
+        返回本次实际收敛的租约数。
+        """
+        with self._lock:
+            if self._converging:
+                return 0
+            self._converging = True
+        try:
+            try:
+                leases = self.store.leases()
+            except Exception as exc:  # noqa: BLE001 — 状态库暂时读不了不阻塞监控
+                logger.warning(
+                    "terminal_converge_list_failed error=%s", type(exc).__name__
+                )
+                return 0
+            holding = {
+                r.get("account")
+                for r in leases
+                if r.get("status") in HOLDING_STATUSES and r.get("account")
+            }
+            done = 0
+            for rec in leases:
+                status = str(rec.get("status") or "")
+                if status not in (LEASE_FAILED, LEASE_LOST):
+                    continue
+                if rec.get("unassigned"):
+                    continue
+                lease_id = str(rec.get("id") or "")
+                account = str(rec.get("account") or "")
+                endpoint = str(rec.get("endpoint") or "")
+                if not lease_id or not account:
+                    continue
+                if account in holding:
+                    continue  # 该号上已有新 holding 租约：释放会拔掉新执行端
+                if not endpoint:
+                    # 没有 endpoint 就没什么可释放的：记为已收敛，不做网络调用。
+                    self._update(
+                        lease_id,
+                        unassigned=True,
+                        released_at=now,
+                        release_note="no_endpoint",
+                        updated=now,
+                    )
+                    done += 1
+                    continue
+                ref = rec.get("finished")
+                if ref is None:
+                    ref = rec.get("created")
+                try:
+                    ref_at = float(ref) if ref is not None else 0.0
+                except (TypeError, ValueError):
+                    ref_at = 0.0
+                if ref_at and (now - ref_at) < TERMINAL_CONVERGE_AFTER_S:
+                    continue  # 刚失败，留给 bootstrap/stop 收尾或计划内释放
+                try:
+                    attempts = int(rec.get("release_attempts") or 0)
+                except (TypeError, ValueError):
+                    attempts = 0
+                if attempts >= TERMINAL_CONVERGE_MAX_ATTEMPTS:
+                    continue
+                try:
+                    next_at = float(rec.get("next_release_at") or 0.0)
+                except (TypeError, ValueError):
+                    next_at = 0.0
+                if next_at > now:
+                    continue
+                token = ""
+                try:
+                    token = self.token_for(account)
+                    self.unassign(token, endpoint)
+                except Exception as exc:  # noqa: BLE001 — 收敛失败只记日志
+                    attempts += 1
+                    delay = min(
+                        TERMINAL_CONVERGE_BACKOFF_S * (2 ** (attempts - 1)),
+                        TERMINAL_CONVERGE_BACKOFF_MAX_S,
+                    )
+                    fields: dict[str, Any] = {
+                        "release_attempts": attempts,
+                        "next_release_at": now + delay,
+                        "release_error": _redact(
+                            f"{type(exc).__name__}: {exc}", token, self.relay_token
+                        ),
+                        "updated": now,
+                    }
+                    if attempts >= TERMINAL_CONVERGE_MAX_ATTEMPTS:
+                        fields.update(
+                            unassigned=True,
+                            released_at=now,
+                            release_abandoned=True,
+                        )
+                        logger.warning(
+                            "terminal_converge_abandoned lease_id=%s account=%s "
+                            "attempts=%s reason=%s (ledger released, stop retrying)",
+                            lease_id,
+                            account,
+                            attempts,
+                            fields["release_error"],
+                        )
+                    else:
+                        logger.warning(
+                            "terminal_converge_failed lease_id=%s account=%s "
+                            "attempts=%s retry_in_s=%.0f reason=%s",
+                            lease_id,
+                            account,
+                            attempts,
+                            delay,
+                            fields["release_error"],
+                        )
+                    self._update(lease_id, **fields)
+                    continue
+                self._update(
+                    lease_id,
+                    unassigned=True,
+                    released_at=now,
+                    release_attempts=attempts + 1,
+                    release_error=None,
+                    updated=now,
+                )
+                logger.info(
+                    "terminal_converge_released lease_id=%s account=%s status=%s age_s=%.0f",
+                    lease_id,
+                    account,
+                    status,
+                    max(0.0, now - ref_at),
+                )
+                done += 1
+            return done
+        finally:
+            with self._lock:
+                self._converging = False
+
     def _stop_worker(self, lease_id: str, force_unassign: bool, reason: str) -> None:
         token = ""
         endpoint = ""
@@ -3583,6 +3741,12 @@ class LeaseManager:
                 )
             elif status == LEASE_ACTIVE:
                 self._recover(rec)
+        # 启动时一次性收敛存量陈旧 failed/lost 租约（代码自动收敛，不靠手改
+        # 状态文件）：超时/终态判定修复前的 36 条老行也走这条路径。
+        try:
+            self._converge_terminal_leases(self.now())
+        except Exception:  # noqa: BLE001 — 单个收敛失败不能拖垮启动恢复
+            logger.warning("terminal_converge_on_restore_failed", exc_info=True)
 
     def _recover(self, rec: dict[str, Any], *, lost_reason: str | None = None) -> None:
         lease_id = rec["id"]
@@ -3742,6 +3906,13 @@ class LeaseManager:
                 leases = self.store.leases()
             except Exception:  # noqa: BLE001 — 状态库暂时读不了不能让监控线程死掉
                 continue
+            # 陈旧 failed/lost 租约的 runtime 收敛：每 tick 扫一遍，超过
+            # TERMINAL_CONVERGE_AFTER_S 的终态行会被自动 unassign 并标记
+            # unassigned，不再永久占号。已收敛/退避中的行直接跳过。
+            try:
+                self._converge_terminal_leases(now)
+            except Exception:  # noqa: BLE001 — 收敛失败不能拖垮监控
+                pass
             for rec in leases:
                 if rec.get("status") != LEASE_ACTIVE:
                     continue

@@ -243,6 +243,49 @@ class ControllerTest(unittest.TestCase):
         self.assertIn("rss_mb", self._state(), "tick 状态应带 rss_mb")
         self.assertIn("rotation tick", "\n".join(logs.output), "tick 日志应带 rss_mb")
 
+    def test_min_serving_unmet_logs_per_account_eligibility(self):
+        """池子未达标且无可用账号时，逐账号输出资格原因（含剩余秒数）。"""
+        write_config(self.config_path, pool={"min_serving": 2})
+        blocked = account_dicts("primary", "cozzy1141")
+        for row in blocked:
+            row["cooldown_until"] = NOW + 120
+        mgr = FakeLeaseManager([])
+        ctl = self._controller(mgr, accounts_provider=lambda: blocked)
+        with self.assertLogs("colab_lab.rotation", level="WARNING") as logs:
+            ctl.tick(NOW)
+        text = "\n".join(logs.output)
+        self.assertIn("rotation eligibility account=primary", text)
+        self.assertIn("rotation eligibility account=cozzy1141", text)
+        self.assertIn("eligible=false", text)
+        self.assertIn("冷却中", text)
+        self.assertIn("cooldown_s=120", text)
+        self.assertIn("rotation eligibility stuck accounts=2 blocked=2", text)
+
+    def test_eligibility_log_is_rate_limited_when_reason_unchanged(self):
+        """同一组账号+原因在窗口内只输出一轮，避免每 tick 刷屏。"""
+        write_config(self.config_path, pool={"min_serving": 2})
+        blocked = account_dicts("primary", "cozzy1141")
+        for row in blocked:
+            row["cooldown_until"] = NOW + 120
+        mgr = FakeLeaseManager([])
+        ctl = self._controller(mgr, accounts_provider=lambda: blocked)
+        with self.assertLogs("colab_lab.rotation", level="WARNING") as logs:
+            ctl.tick(NOW)
+            ctl.tick(NOW)  # 同一 now，原因签名不变 → 被限频
+        text = "\n".join(logs.output)
+        self.assertEqual(text.count("rotation eligibility account=primary"), 1)
+        self.assertEqual(text.count("rotation eligibility stuck accounts=2"), 1)
+
+    def test_eligibility_log_not_emitted_when_account_picked(self):
+        """能选到账号时不输出资格明细（日志量可控的反向断言）。"""
+        write_config(self.config_path, pool={"min_serving": 2})
+        mgr = FakeLeaseManager([])
+        ctl = self._controller(mgr)
+        with self.assertLogs("colab_lab.rotation", level="INFO") as logs:
+            plan = ctl.tick(NOW)
+        self.assertTrue(any(isinstance(a, rot.CreateLease) for a in plan.actions))
+        self.assertNotIn("rotation eligibility account=", "\n".join(logs.output))
+
     def test_account_views_apply_tier_file(self):
         tiers_path = self.dir / "survival-tiers.json"
         tiers_path.write_text(

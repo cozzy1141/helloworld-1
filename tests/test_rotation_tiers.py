@@ -116,6 +116,27 @@ class TierSelectionTest(unittest.TestCase):
         self.assertIsNotNone(chosen)
         self.assertEqual(chosen.slug, "b")
 
+    def test_tier_gating_is_visible_in_candidate_rows(self):
+        # 全 T4：选不到人，候选行必须把“档位门控”写成 explicit 原因，
+        # 否则线上只看到“没有可用账号”，误以为账号空闲却被资格检查挡住。
+        accounts = [acc("a", "colab-a", tier="T4"), acc("b", "colab-b", tier="T4")]
+        chosen, rows = rot.pick_account(NOW, cfg(), accounts, [])
+        self.assertIsNone(chosen)
+        by_slug = {row["slug"]: row for row in rows}
+        for slug in ("a", "b"):
+            self.assertFalse(by_slug[slug]["ok"])
+            self.assertEqual(by_slug[slug]["blocked_by"], "tier")
+            self.assertIn("档位门控", by_slug[slug]["reason"])
+
+    def test_tier_gating_marks_only_dropped_rows(self):
+        accounts = [acc("t3", "colab-a", tier="T3"), acc("t4", "colab-b", tier="T4")]
+        chosen, rows = rot.pick_account(NOW, cfg(), accounts, [])
+        self.assertEqual(chosen.slug, "t3")
+        by_slug = {row["slug"]: row for row in rows}
+        self.assertTrue(by_slug["t3"]["ok"])
+        self.assertFalse(by_slug["t4"]["ok"])
+        self.assertEqual(by_slug["t4"]["blocked_by"], "tier")
+
     def test_t3_only_as_fallback_when_t1_t2_unavailable(self):
         # T3 的 last_used 更旧（原逻辑会先选它），但 T1 存在时 T3 必须让位。
         accounts = [

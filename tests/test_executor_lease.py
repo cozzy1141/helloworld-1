@@ -105,6 +105,8 @@ class FakeRuntime:
         self.sessions: list[tuple[str, str]] = []
         self.execs: list[dict] = []
         self.unassigns: list[tuple[str, str]] = []
+        #: 置异常时 unassign 抛错（终态收敛退避/放弃用例）。
+        self.unassign_error: Exception | None = None
         self.keepalives: list[threading.Event] = []
         self.gate: threading.Event | None = None
         self.exec_gate: threading.Event | None = None
@@ -181,6 +183,8 @@ class FakeRuntime:
         return self.exec_stdout, "", self.exec_rc
 
     def unassign(self, token, endpoint):
+        if self.unassign_error is not None:
+            raise self.unassign_error
         self.unassigns.append((token, endpoint))
 
 
@@ -1765,6 +1769,115 @@ class LeaseManagerTest(unittest.TestCase):
     def test_bootstrap_rejects_bad_lease_name(self):
         with self.assertRaises(ValueError):
             el.build_bootstrap(el.LeaseConfig(name="bad name"), RELAY_TOKEN)
+
+    # —— 终态租约 runtime 收敛（2026-12-12 36 条陈旧 failed）——
+
+    def _seed_terminal(
+        self,
+        lease_id: str,
+        *,
+        status: str = el.LEASE_FAILED,
+        account: str = "primary",
+        endpoint: str = "m-s-old",
+        created: float,
+        finished: float,
+        **fields,
+    ) -> None:
+        row = {
+            "id": lease_id,
+            "account": account,
+            "name": "colab-a",
+            "status": status,
+            "role": rot.ROLE_WARM,
+            "created": created,
+            "started": None,
+            "expires_at": created + 3600,
+            "finished": finished,
+            "unassigned": False,
+            "endpoint": endpoint,
+        }
+        row.update(fields)
+        self.store.add_lease(row)
+
+    def test_terminal_converge_releases_stale_failed_lease(self):
+        now = time.time()
+        self._seed_terminal("L-old", created=now - 20000, finished=now - 10000)
+        done = self.mgr._converge_terminal_leases(now)
+        self.assertEqual(done, 1)
+        self.assertEqual(self.rt.unassigns, [(TOKEN, "m-s-old")])
+        rec = self.store.find_lease("L-old")
+        self.assertTrue(rec["unassigned"])
+        self.assertEqual(rec["release_attempts"], 1)
+        self.assertGreaterEqual(rec["released_at"], now)
+
+    def test_terminal_converge_skips_fresh_failed_lease(self):
+        now = time.time()
+        self._seed_terminal("L-fresh", created=now - 100, finished=now - 10)
+        done = self.mgr._converge_terminal_leases(now)
+        self.assertEqual(done, 0)
+        self.assertEqual(self.rt.unassigns, [])
+        self.assertFalse(self.store.find_lease("L-fresh").get("unassigned"))
+
+    def test_terminal_converge_skips_account_with_live_lease(self):
+        now = time.time()
+        self._seed_terminal("L-old", created=now - 20000, finished=now - 10000)
+        live = {
+            "id": "L-live",
+            "account": "primary",
+            "name": "colab-a",
+            "status": el.LEASE_ACTIVE,
+            "role": rot.ROLE_ACTIVE,
+            "created": now - 50,
+            "expires_at": now + 3600,
+            "finished": None,
+            "unassigned": False,
+            "endpoint": "m-s-new",
+        }
+        self.store.add_lease(live)
+        done = self.mgr._converge_terminal_leases(now)
+        self.assertEqual(done, 0)
+        self.assertEqual(self.rt.unassigns, [], "新 holding 租约在用时绝不能 unassign")
+
+    def test_terminal_converge_marks_no_endpoint_as_done(self):
+        now = time.time()
+        self._seed_terminal(
+            "L-noep", created=now - 20000, finished=now - 10000, endpoint=""
+        )
+        done = self.mgr._converge_terminal_leases(now)
+        self.assertEqual(done, 1)
+        self.assertEqual(self.rt.unassigns, [])
+        rec = self.store.find_lease("L-noep")
+        self.assertTrue(rec["unassigned"])
+        self.assertEqual(rec["release_note"], "no_endpoint")
+
+    def test_terminal_converge_retries_with_backoff_then_abandons(self):
+        now = time.time()
+        self._seed_terminal("L-bad", created=now - 20000, finished=now - 10000)
+        self.rt.unassign_error = RuntimeError("runtime unreachable")
+        # 首次尝试：记 attempts 并按退避排下一次，但不标 unassigned。
+        self.mgr._converge_terminal_leases(now)
+        rec = self.store.find_lease("L-bad")
+        self.assertEqual(rec["release_attempts"], 1)
+        self.assertFalse(rec.get("unassigned"))
+        self.assertGreater(rec["next_release_at"], now)
+        self.assertIn("runtime unreachable", rec["release_error"])
+        # 退避未到：同 now 再扫一次不得重复尝试。
+        self.mgr._converge_terminal_leases(now)
+        self.assertEqual(self.store.find_lease("L-bad")["release_attempts"], 1)
+        # 每次把时间推过退避，直到达到上限后标记放弃（不再永久占号）。
+        for i in range(1, el.TERMINAL_CONVERGE_MAX_ATTEMPTS + 1):
+            self.mgr._converge_terminal_leases(now + i * 100000)
+        rec = self.store.find_lease("L-bad")
+        self.assertEqual(rec["release_attempts"], el.TERMINAL_CONVERGE_MAX_ATTEMPTS)
+        self.assertTrue(rec.get("unassigned"))
+        self.assertTrue(rec.get("release_abandoned"))
+
+    def test_restore_converges_stale_failed_lease(self):
+        now = time.time()
+        self._seed_terminal("L-old", created=now - 20000, finished=now - 10000)
+        self.mgr.restore()
+        self.assertEqual(self.rt.unassigns, [(TOKEN, "m-s-old")])
+        self.assertTrue(self.store.find_lease("L-old")["unassigned"])
 
 
 class ExecuteHeartbeatTest(unittest.TestCase):
