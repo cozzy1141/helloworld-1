@@ -524,7 +524,7 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual(history[1]["status_before"], "active")
 
     def test_promote_runs_staging_gate_before_lane_dispatch(self):
-        # 接管（promote）之后、切代理目标（lane 分发）之前必须校验 staging。
+        # 接管（promote）之前必须先校验 staging：门不过就不 promote、不切 target。
         mgr = FakeLeaseManager(
             [
                 lease_row(
@@ -542,14 +542,14 @@ class ControllerTest(unittest.TestCase):
         ctl.tick(NOW)
         kinds = [c[0] for c in mgr.calls]
         self.assertIn(("ensure_lease_staging", "L2"), mgr.calls)
-        self.assertLess(kinds.index("promote"), kinds.index("ensure_lease_staging"))
+        self.assertLess(kinds.index("ensure_lease_staging"), kinds.index("promote"))
         self.assertEqual(self._control()["target"], "colab-b")
         self.assertFalse(
             any(a["kind"] == "successor_staging_failed" for a in self._state()["alerts"])
         )
 
     def test_promote_staging_failure_blocks_dispatch_and_alerts(self):
-        # staging 补不齐时明确告警 + 拒绝切 target，不把 rc=128 静默交给 Gate0。
+        # staging 补不齐时明确告警 + 拒绝 promote/切 target，不把 rc=128 静默交给 Gate0。
         mgr = FakeLeaseManager(
             [
                 lease_row(
@@ -568,7 +568,7 @@ class ControllerTest(unittest.TestCase):
         )
         ctl = self._controller(mgr)
         ctl.tick(NOW)
-        self.assertIn(("promote", "L2"), mgr.calls)
+        self.assertNotIn(("promote", "L2"), mgr.calls)
         self.assertIn(("ensure_lease_staging", "L2"), mgr.calls)
         control = self._control()
         self.assertNotEqual((control or {}).get("target"), "colab-b")
@@ -624,6 +624,132 @@ class ControllerTest(unittest.TestCase):
         ctl.tick(NOW + 1)
         self.assertEqual(ctl._staging_blocked, {})
         self.assertIn(("ensure_lease_staging", "L2"), mgr.calls)
+        self.assertEqual(self._control()["target"], "colab-b")
+
+    # —— 2026-12-12 交接顺序事故：staging/可达性未过就停旧租约 → 全端口 503 ——
+
+    def _handoff_rows(self):
+        return [
+            lease_row(
+                "L1",
+                "primary",
+                "colab-a",
+                expires_at=NOW + 3500,
+                draining=True,
+                draining_since=NOW - 3601,
+            ),
+            lease_row("L2", "cozzy1141", "colab-b", role=rot.ROLE_WARM),
+        ]
+
+    def _seed_control(self, target: str = "colab-a") -> None:
+        """预置线上已有的 control（真实环境交接时 target 已指向旧租约）。"""
+        self.control_path.parent.mkdir(parents=True, exist_ok=True)
+        self.control_path.write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "mode": "single",
+                    "target": target,
+                    "targets": [target],
+                    "weights": {target: 1.0},
+                    "generation": 1,
+                    "updated": NOW - 5,
+                }
+            )
+        )
+
+    def test_handoff_staging_failure_keeps_old_lease_serving(self):
+        """staging 失败的 successor：旧租约保留、不停、不切代理目标。"""
+        mgr = FakeLeaseManager(self._handoff_rows())
+        self._seed_control("colab-a")
+        mgr.staging_error = el.LeaseError(
+            "租约 L2 git staging 缺失/失效：cred_files=1 worktree=False installed=True "
+            "ls_remote_rc=0",
+            "git_staging_missing",
+        )
+        ctl = self._controller(mgr)
+        ctl.tick(NOW)
+        # 旧租约一个 stop 都没收到，promote 也没发生（不弄出两个 active）。
+        self.assertFalse([c for c in mgr.calls if c[0] == "stop"])
+        self.assertNotIn(("promote", "L2"), mgr.calls)
+        old = next(r for r in mgr.rows if r["id"] == "L1")
+        self.assertEqual(old["status"], rot.ACTIVE)
+        self.assertTrue(old["draining"], "hold 期间必须保留 draining（否则 plan 不再重试交接）")
+        # 代理目标仍是旧租约。
+        self.assertEqual(self._control()["target"], "colab-a")
+        alerts = self._state()["alerts"]
+        kinds = [a["kind"] for a in alerts]
+        self.assertIn("successor_staging_failed", kinds)
+        self.assertIn("handoff_held", kinds)
+        held = [a for a in alerts if a["kind"] == "handoff_held"][0]
+        self.assertIn("L1", held["message"])
+        self.assertIn("staging", held["message"])
+        # staging 修好后下一次交接自然推进（不停旧租约只是 hold，不是永久放弃）。
+        mgr.staging_error = None
+        ctl.tick(NOW + 1)
+        self.assertIn(("promote", "L2"), mgr.calls)
+        self.assertIn(("stop", "L1", False, "rotation"), mgr.calls)
+        self.assertEqual(self._control()["target"], "colab-b")
+
+    def test_handoff_success_promotes_stops_and_switches_target(self):
+        """staging 通过 + 执行端可达：handoff 正常推进（promote/停旧/切目标）。"""
+        mgr = FakeLeaseManager(self._handoff_rows())
+        ctl = self._controller(
+            mgr, reachability_provider=lambda host, port: True  # 执行端可达
+        )
+        ctl.tick(NOW)
+        self.assertIn(("ensure_lease_staging", "L2"), mgr.calls)
+        self.assertIn(("promote", "L2"), mgr.calls)
+        self.assertIn(("stop", "L1", False, "rotation"), mgr.calls)
+        self.assertEqual(self._control()["target"], "colab-b")
+        self.assertEqual(next(r for r in mgr.rows if r["id"] == "L1")["status"], "stopped")
+        self.assertEqual(next(r for r in mgr.rows if r["id"] == "L2")["role"], rot.ROLE_ACTIVE)
+        kinds = [a["kind"] for a in self._state()["alerts"]]
+        self.assertNotIn("handoff_held", kinds)
+        self.assertNotIn("successor_staging_failed", kinds)
+
+    def test_handoff_dead_old_lease_not_blocked_by_staging_failure(self):
+        """旧租约已真死 + successor staging 失败：仍能推进，不被门卡死。"""
+        rows = [
+            # 旧 active 已过期（_lease_is_dead=True），后继刚被 promote 过。
+            lease_row("L_old", "primary", "colab-a", created=NOW - 5000, expires_at=NOW - 10),
+            lease_row("L_new", "cozzy1141", "colab-b", created=NOW - 100),
+        ]
+        mgr = FakeLeaseManager(rows)
+        mgr.staging_error = el.LeaseError("staging missing", "git_staging_missing")
+        ctl = self._controller(mgr)
+        ctl.tick(NOW)
+        self.assertIn(("stop", "L_old", False, "rotation"), mgr.calls)
+        self.assertEqual(next(r for r in mgr.rows if r["id"] == "L_old")["status"], "stopped")
+        self.assertNotIn("handoff_held", [a["kind"] for a in self._state()["alerts"]])
+        # 死旧租约不挡交接：staging 修好后同一路径能直接推进到新目标。
+        mgr.staging_error = None
+        ctl.tick(NOW + 1)
+        self.assertEqual(self._control()["target"], "colab-b")
+        self.assertEqual(ctl._staging_blocked, {})
+
+    def test_handoff_holds_when_successor_executor_unreachable(self):
+        """staging 过了但 successor 执行端不可达：同样不停旧租约、不切目标。"""
+        mgr = FakeLeaseManager(self._handoff_rows())
+        reachable = {"colab-b": False}
+        self._seed_control("colab-a")
+        ctl = self._controller(
+            mgr,
+            reachability_provider=lambda host, port: reachable.get(
+                "colab-b" if port == 19003 else "colab-a", True
+            ),
+        )
+        ctl.tick(NOW)
+        self.assertFalse([c for c in mgr.calls if c[0] == "stop"])
+        self.assertEqual(self._control()["target"], "colab-a")
+        kinds = [a["kind"] for a in self._state()["alerts"]]
+        self.assertIn("successor_unreachable", kinds)
+        self.assertEqual(ctl._reach_blocked, {"colab-b": "L2"})
+        # 执行端起来后自动放行（复审不再需要人工介入）。
+        reachable["colab-b"] = True
+        ctl.tick(NOW + 1)
+        self.assertEqual(ctl._reach_blocked, {})
+        self.assertIn(("stop", "L1", False, "rotation"), mgr.calls)
         self.assertEqual(self._control()["target"], "colab-b")
 
     def test_duplicate_active_cleanup_is_warned(self):

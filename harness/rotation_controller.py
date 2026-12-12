@@ -1613,6 +1613,19 @@ class RotationController:
         #: backend 在 staging 复审通过前拒绝切 target（含 ClearDraining /
         #: _ensure_proxy_target 的后续切靶），每 tick 重试直到就绪。
         self._staging_blocked: dict[str, str] = {}
+        #: 后继执行端不可达（探活/relay 证据 False）的 backend -> lease_id。
+        #: 与 staging 门禁分开记因：staging 过了但执行端还没起来时同样不能
+        #: 切 target（2026-12-12 colab-h 接管后 404 degraded）。
+        self._reach_blocked: dict[str, str] = {}
+        #: 本 tick 被交接顺序门 hold 住的旧主租约 backend -> 原因。同一 tick 里
+        #: 跟在 StopLease 后面的 ClearDraining 也要拦：旧租约保持 draining
+        #: 语义（不再接新会话）但继续服务在跑的会话，下一 tick 仍能重试交接；
+        #: 一清掉 draining 反而会让 plan 回到“active healthy”不再尝试交接。
+        self._handoff_held: dict[str, str] = {}
+        #: 同一 tick 内后继分发门（staging + 可达性）的复审缓存，
+        #: lease_id -> (now, ok, why, kind)，避免 Promote/StopLease 门/复审
+        #: 对同一个租约重复跑一次远端审计。
+        self._dispatch_gate_cache: dict[str, tuple[float, bool, str, str]] = {}
         #: 代理 control v2：targets = 轮转 target + pool 后端；mode 记录
         #: single/pool。旧代理只读 target/generation，v2 字段向后兼容。
         self._proxy_targets: list[str] = []
@@ -3894,6 +3907,14 @@ class RotationController:
                 self._staging_blocked[target],
             )
             return False
+        if target in self._reach_blocked:
+            # staging 过了但执行端明确不可达：同样不能成为分发目标。
+            logger.warning(
+                "rotation reachability gate blocks proxy target=%s lease_id=%s",
+                target,
+                self._reach_blocked[target],
+            )
+            return False
         if (
             target not in self.proxy_upstreams()
             and target != self._proxy_target
@@ -4204,6 +4225,10 @@ class RotationController:
         """跑一轮决策 + 执行（enabled=false 时只算 plan、不执行）。"""
         now = self.now() if now is None else float(now)
         self._reload_config()
+        # 单 tick 内后继分发门的复审缓存：每 tick 清空，保证每个 tick 至少
+        # 真正审计一次（同一 tick 内 Promote / StopLease 门 / 复审共用结果）。
+        self._dispatch_gate_cache.clear()
+        self._handoff_held.clear()
         # staging 门禁被拦住的 backend 每 tick 复审；就绪后自动放行 target。
         self._retry_blocked_staging(now)
         # 人工/外部代理写入可能比控制器内存视图新（2026-12-08：8665/colab-i
@@ -4425,6 +4450,29 @@ class RotationController:
                         action.lease_id,
                         "duplicate-in-tick" if action.lease_id in stopped_ids else "already-stopping",
                     )
+                    continue
+                hold = self._handoff_stop_hold_reason(action, plan, before, now)
+                if hold:
+                    # 后继没准备好：保留旧租约继续服务。代理 target 也没切
+                    # （_set_proxy_target 被门禁拒绝），旧 target 仍然有效；
+                    # 每 tick 复审，staging/执行端就绪后下一次 handoff 自然推进。
+                    held = before.get(action.lease_id)
+                    logger.warning(
+                        "rotation handoff held lease_id=%s backend=%s reason=%s",
+                        action.lease_id,
+                        held.name if held is not None else "",
+                        hold,
+                    )
+                    self._record_alert(
+                        "handoff_held",
+                        f"交接未完成：{hold}，保留旧租约 {action.lease_id}"
+                        f"{('（' + held.name + '）') if held is not None else ''}"
+                        " 继续服务（不停旧租约、不切代理目标）",
+                        lease_id=action.lease_id,
+                        backend=held.name if held is not None else "",
+                    )
+                    if held is not None and held.name:
+                        self._handoff_held[str(held.name)] = hold
                     continue
             try:
                 self._execute_one(
@@ -4796,29 +4844,131 @@ class RotationController:
             code = getattr(exc, "error_code", "") or type(exc).__name__
             return False, f"{code}: {exc}"
 
+    def _successor_dispatch_gate(
+        self, lease_id: str, backend: str, now: float | None = None
+    ) -> tuple[bool, str, str]:
+        """后继分发门：staging 就绪 **且** 执行端可达才能切 target/停旧租约。
+
+        返回 ``(ok, why, kind)``，kind ∈ {``ok``, ``staging``, ``unreachable``}。
+        同一 tick 内同一租约只审查一次（Promote、StopLease 门、tick 开头复审
+        共用缓存，避免重复跑远端审计）。
+        """
+        now = self.now() if now is None else float(now)
+        key = str(lease_id or "")
+        cached = self._dispatch_gate_cache.get(key)
+        if cached is not None and cached[0] == now:
+            return cached[1], cached[2], cached[3]
+        staged, why = self._ensure_takeover_staging(lease_id, backend)
+        kind = "ok" if staged else "staging"
+        if staged:
+            # staging 是文件/凭据层的证据，不代表执行端已经能接活：
+            # 2026-12-12 colab-h 就是 staging 通过后接管、随后探活 404 degraded。
+            verdict = self._backend_executor_verdict(
+                str(backend or ""), self._target_evidence, self.proxy_upstreams()
+            )
+            if verdict is False:
+                kind = "unreachable"
+                why = (
+                    f"successor_unreachable: 后继 {backend!r} 无连接执行端"
+                    "（relay/探活证据为 False）"
+                )
+        if backend:
+            if kind == "unreachable":
+                self._reach_blocked[str(backend)] = key
+            elif kind == "ok":
+                self._reach_blocked.pop(str(backend), None)
+        result = (kind == "ok", why, kind)
+        self._dispatch_gate_cache[key] = (now, result[0], result[1], result[2])
+        return result
+
     def _retry_blocked_staging(self, now: float) -> None:
-        """每 tick 复审被 staging 门禁拦住的 backend，就绪后自动放行。
+        """每 tick 复审被 staging/可达性门禁拦住的 backend，就绪后自动放行。
 
         enabled=false 是 dry-run：不执行动作、不写代理控制文件，也不能因复审
         去远端补投凭据（那会产生真实副作用）。
         """
         if not self.config.enabled:
             return
-        for backend, lease_id in list(self._staging_blocked.items()):
-            ok, why = self._ensure_takeover_staging(lease_id, backend)
+        # 复审必须重新取证：上一 tick 的 verdict 缓存（探活 False / relay 证据）
+        # 直接沿用会把门永久焊死（2026-12-12：执行端起来了但门还拿着旧 False）。
+        self._verdict_cache = {}
+        blocked: dict[str, str] = dict(self._staging_blocked)
+        blocked.update(self._reach_blocked)
+        for backend, lease_id in blocked.items():
+            ok, why, kind = self._successor_dispatch_gate(lease_id, backend, now)
             if ok:
                 logger.info(
                     "rotation staging gate cleared backend=%s lease_id=%s",
                     backend,
                     lease_id,
                 )
+                self._staging_blocked.pop(backend, None)
+                self._reach_blocked.pop(backend, None)
                 continue
             self._record_alert(
-                "successor_staging_failed",
-                f"租约 {lease_id} git staging 仍不可用：{why}，继续拦住代理目标 {backend!r}",
+                "successor_staging_failed" if kind == "staging" else "successor_unreachable",
+                f"租约 {lease_id} "
+                + ("git staging 仍不可用" if kind == "staging" else "后继执行端仍不可达")
+                + f"：{why}，继续拦住代理目标 {backend!r}",
                 lease_id=lease_id,
                 backend=backend,
             )
+
+    @staticmethod
+    def _handoff_keeper(
+        action: rot.StopLease, plan: rot.Plan
+    ) -> tuple[str, str]:
+        """找出被本次交接要保的继任者（Promote 目标优先，其次 plan.active）。
+
+        交接 tick 里 ``plan.active`` 还是**执行前**的旧 active（plan 是快照），
+        所以必须优先看同一 plan 里的 Promote；上一 tick 已经 Promote 过的
+        部分交接则由 ``plan.active``（最新 holding active）兼备。
+        """
+        for item in plan.actions:
+            if isinstance(item, rot.Promote) and item.lease_id != action.lease_id:
+                return str(item.lease_id), str(item.backend or "")
+        active = plan.active
+        if active is not None and active.id != action.lease_id:
+            return str(active.id), str(active.name or "")
+        return "", ""
+
+    def _handoff_stop_hold_reason(
+        self,
+        action: rot.StopLease,
+        plan: rot.Plan,
+        before: dict[str, rot.LeaseView],
+        now: float,
+    ) -> str:
+        """交接顺序门：后继 staging 过 + 执行端可达之前，不得停旧租约。
+
+        2026-12-12 16:39 事故：Promote colab-h 被 staging 门拦住（没有切
+        target），同一个 plan 里的 StopLease colab-b 却照旧执行，旧租约先死、
+        新租约又被拦，7 分钟全部 Colab 端口 503。
+
+        旧租约**真死**（lost/failed/stopped 或已过 expires_at）时一律放行：
+        draining 的语义是“排空后停”，不能让已经不可达的旧租约把交接卡死。
+        返回非空字符串 = 本 tick 保留旧租约。
+        """
+        old = before.get(action.lease_id)
+        if old is None:
+            return ""
+        # 只有交接旧主租约（role=active）的 Stop 受本门约束：pool 缩容、
+        # 短命认领等与交接无关的 Stop 一律不受影响。
+        if str(old.role or "") != rot.ROLE_ACTIVE:
+            return ""
+        if self._lease_is_dead(
+            {"status": old.status, "expires_at": old.expires_at}, now
+        ):
+            return ""
+        keeper_id, keeper_backend = self._handoff_keeper(action, plan)
+        if not keeper_id:
+            return ""
+        ok, why, _kind = self._successor_dispatch_gate(keeper_id, keeper_backend, now)
+        if ok:
+            return ""
+        return (
+            f"后继 {keeper_backend or keeper_id} staging/执行端未就绪（{why}）"
+        )
 
     def _execute_one(
         self,
@@ -4877,34 +5027,95 @@ class RotationController:
             lease = mgr.find_by_name(action.backend)
             detail = {"backend": action.backend}
             if lease is not None:
+                detail.update(lease_id=lease["id"], status_after=lease.get("status"))
+            if action.backend in self._handoff_held:
+                # 交接被 hold：不能把旧租约的 draining 清掉，否则 plan 会回到
+                # “active healthy” 不再重试交接。告警已在 StopLease 门处记过。
+                logger.warning(
+                    "rotation clear_draining suppressed backend=%s reason=%s",
+                    action.backend,
+                    self._handoff_held[action.backend],
+                )
+                self._record_action(now, action, detail, before or {})
+                return
+            if lease is not None:
                 rec = mgr.clear_draining(lease["id"])
                 detail.update(lease_id=lease["id"], status_after=(rec or {}).get("status"))
-            if plan.active is not None:
+            # 交接 tick 里 ``plan.active`` 还是执行前的**旧** active（plan 是快照）：
+            # 此时回拨 target 会把 Promote 刚切到 successor 的目标又拨回旧租约
+            # （2026-12-12 事故同一条 ClearDraining）。交接 tick 只保 Promote 的结果。
+            handoff_tick = any(isinstance(item, rot.Promote) for item in plan.actions)
+            if plan.active is not None and not handoff_tick:
                 self._set_proxy_target(
                     self._resolve_proxy_target(plan.active.name, plan.active.account), now
                 )
         elif isinstance(action, rot.Promote):
             view = (before or {}).get(action.lease_id)
+            # 2026-12-09 staging 墙 + 2026-12-12 交接顺序事故：promote = 接管，
+            # _set_proxy_target = lane 分发。分发前必须校验/补齐该租约的
+            # /work/gitcred-stage + /work 可写 + 凭据，并要求执行端可达；
+            # 不过就明确告警，禁止把 rc=128 / 404 degraded 静默交给 lane Gate0。
+            # bootstrap 正常路径（32bf479）不经过这里。
+            gate_ok, gate_why, gate_kind = self._successor_dispatch_gate(
+                action.lease_id, str(action.backend or ""), now
+            )
+            # 旧主租约还活着 = 真交接：门不过就连 promote 都不做，避免弄出两个
+            # role=active 的 holding 租约（那会让下一 tick 的 duplicate-active
+            # 清理反过来停掉刚提拔的 successor）。旧租约已真死（lost/failed/
+            # 过期）= 接管/故障转移：必须 promote（否则流量无处可去、交接死锁），
+            # 但代理目标仍受门禁约束。
+            prev = plan.active
+            prev_alive = (
+                prev is not None
+                and prev.id != action.lease_id
+                and not self._lease_is_dead(
+                    {"status": prev.status, "expires_at": prev.expires_at}, now
+                )
+            )
+            if not gate_ok and prev_alive:
+                detail = {
+                    "lease_id": action.lease_id,
+                    "backend": action.backend,
+                    "role": str((view.role if view is not None else "") or ""),
+                    "status_after": str((view.status if view is not None else "") or ""),
+                    "staging": gate_why,
+                    "promote": "held",
+                }
+                self._record_alert(
+                    "successor_staging_failed"
+                    if gate_kind == "staging"
+                    else "successor_unreachable",
+                    f"租约 {action.lease_id} 接管前"
+                    + ("git staging 校验失败" if gate_kind == "staging" else "执行端不可达")
+                    + f"：{gate_why}，保留旧租约 {prev.id if prev is not None else ''}"
+                    " 继续服务，不 promote、不切代理目标",
+                    lease_id=action.lease_id,
+                    backend=action.backend,
+                )
+                logger.warning(
+                    "rotation promote held lease_id=%s backend=%s reason=%s",
+                    action.lease_id,
+                    action.backend,
+                    gate_why,
+                )
+                return
             rec = mgr.promote(action.lease_id)
             detail = {
                 "lease_id": action.lease_id,
                 "backend": action.backend,
                 "role": rot.ROLE_ACTIVE,
                 "status_after": (rec or {}).get("status"),
+                "staging": "ok" if gate_ok else gate_why,
             }
-            # 2026-12-09 staging 墙：promote = 租约接管，_set_proxy_target = lane
-            # 分发。分发前必须校验/补齐该租约的 /work/credstage + /work worktree
-            # + 凭据；补不齐明确告警且不切 target，禁止把 ls-remote rc=128
-            # 静默交给 lane Gate0。bootstrap 正常路径（32bf479）不经过这里。
-            staged, staging_why = self._ensure_takeover_staging(
-                action.lease_id, str(action.backend or "")
-            )
-            detail["staging"] = "ok" if staged else staging_why
-            if not staged:
+            if not gate_ok:
+                # 旧租约已死：先接管保命，但不把流量切到还没准备好的 successor。
                 self._record_alert(
-                    "successor_staging_failed",
-                    f"租约 {action.lease_id} 接管后 git staging 校验失败："
-                    f"{staging_why}，拒绝切代理目标（lane 不放行）",
+                    "successor_staging_failed"
+                    if gate_kind == "staging"
+                    else "successor_unreachable",
+                    f"租约 {action.lease_id} 接管后"
+                    + ("git staging 校验失败" if gate_kind == "staging" else "执行端不可达")
+                    + f"：{gate_why}，拒绝切代理目标（lane 不放行）",
                     lease_id=action.lease_id,
                     backend=action.backend,
                 )

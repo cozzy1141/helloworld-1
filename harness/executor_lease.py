@@ -256,7 +256,15 @@ for _root in ("/work/credstage", "/work/gitcred-stage"):
             continue
         if stat.S_ISREG(_st.st_mode):
             _roots.append({"path": _path, "mode": oct(_st.st_mode & 0o777), "bytes": _st.st_size})
-_worktree = os.path.isdir("/work") and (
+_work_root = os.path.isdir("/work")
+# /work 可写 = lane Gate0 能自己 clone 出工作树。全新 successor（从未跑过
+# lane、也还没到 workspace sync 的年龄门）根本不可能有 newapi/.git，这里
+# 必须能把“还没 clone 过”和“clone 不进去”区分开（2026-12-12 handoff 事故）。
+try:
+    _work_writable = bool(_work_root and os.access("/work", os.W_OK))
+except OSError:
+    _work_writable = False
+_worktree = _work_root and (
     os.path.isdir("/work/newapi")
     or os.path.isdir("/work/.git")
     or os.path.isfile("/work/.git")
@@ -287,6 +295,7 @@ except Exception:
     _ls_rc = -1
 print("__LEASE_STAGING__ " + json.dumps({
     "roots": _roots, "worktree": _worktree, "installed": _installed, "ls_remote_rc": _ls_rc,
+    "work_root": _work_root, "work_writable": _work_writable,
     "default_helper": _default_helper,
 }, sort_keys=True))
 '''
@@ -2743,7 +2752,19 @@ class LeaseManager:
                 and int(item.get("bytes") or 0) > 0
                 for item in roots
             )
-            return bool(has_cred and data.get("worktree") and data.get("ls_remote_rc") == 0)
+            # 已有工作树（交接前跑过 lane 的接管/认领）→ 直接放行。
+            worktree = bool(data.get("worktree"))
+            # 全新 successor 的 /work/newapi 由 ``sync_workspace`` 在**租约
+            # active 且年龄 ≥ sync_min_age_s** 之后才解压写入（见 _sync_gate），
+            # 因此 promote/handoff 当刻 worktree=False 是**正常态**，不是缺
+            # staging：lane Gate0 自己会 clone。2026-12-12 16:39 colab-h 正是
+            # "cred_files=1 worktree=False installed=True ls_remote_rc=0" 被本
+            # 门拦下，交接却继续停旧租约导致全端口 503（colab-c 同类）。
+            # 只要 /work 存在且可写，clone 就不会因环境失败，允许放行。
+            fresh_ok = data.get("work_root") is True and data.get("work_writable") is True
+            return bool(
+                has_cred and (worktree or fresh_ok) and data.get("ls_remote_rc") == 0
+            )
 
         data = _audit()
         if not _ready(data):
@@ -2754,11 +2775,14 @@ class LeaseManager:
         if not _ready(data):
             raise LeaseError(
                 "租约 %s git staging 缺失/失效：cred_files=%s worktree=%s "
-                "installed=%s ls_remote_rc=%s（不向 lane 放行 rc=128）"
+                "work_root=%s work_writable=%s installed=%s ls_remote_rc=%s"
+                "（不向 lane 放行 rc=128）"
                 % (
                     lease_id,
                     len(data.get("roots") or []),
                     bool(data.get("worktree")),
+                    bool(data.get("work_root")),
+                    bool(data.get("work_writable")),
                     bool(data.get("installed")),
                     data.get("ls_remote_rc"),
                 ),
@@ -2768,6 +2792,8 @@ class LeaseManager:
             "lease_id": lease_id,
             "cred_files": len(data.get("roots") or []),
             "worktree": bool(data.get("worktree")),
+            "work_root": bool(data.get("work_root")),
+            "work_writable": bool(data.get("work_writable")),
             "installed": bool(data.get("installed")),
             "ls_remote_rc": data.get("ls_remote_rc"),
         }
