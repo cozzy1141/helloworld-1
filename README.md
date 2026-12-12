@@ -1075,7 +1075,7 @@ multisession 15、multisession-ui 23、catalog 18、todo 30、subagent 21、cach
 - 逐工具 `tool.timeoutMs` 覆盖，`0` = 显式关闭；默认 300s，`window.__piToolTimeoutMs` 可覆盖并夹取
   `[100ms, 1h]`；`window.__piToolTimeoutStats` 暴露 `count/aborted/lastTool/lastMs`。
 
-**回测**：`python3 tests/tool_timeout_backtest.py --js public/assets/index-8dc28d19dc.js --baseline-js public/assets/index-a00c660365.js`
+**回测**：`python3 tests/tool_timeout_backtest.py --js public/assets/index-5285dcbc10.js --baseline-js public/assets/index-a00c660365.js`
 → **43/43 PASS**（10 项静态 + 33 项行为）；旧产物 T1 挂死 3s 无结果、T4 无视 400ms 阈值等满 1.5s、
 T6 并行批次被一个挂死工具拖住，作为负向基线。真实 API：基线挂死 6s（烧掉 342 tokens 无产出），
 v34 按 2.5s 阈值收尾并二次请求给出终答；真实工具闭环返回 `hello-v34`。
