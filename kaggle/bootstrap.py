@@ -18,7 +18,9 @@ nonce 配置来源（按优先级）
 1. **environment**：``BRIDGE_CLAIM_URL`` 与 ``BRIDGE_CLAIM_NONCE`` 必须成对提供。
 2. **Kaggle secrets**：通过 ``UserSecretsClient`` 读取同名 secret；backend 可选，默认 ``kaggle``。
 3. **私有 dataset**：扫描 ``/kaggle/input/<dataset-slug>/bridge-claim.json``，要求文档
-   精确包含 ``claim_url``、``claim_backend``、``lease_id``、``nonce`` 四字段。
+   包含 ``claim_url``、``claim_backend``、``lease_id``、``nonce`` 四个必需字段，
+   并可选携带 ``register_name``（控制面逐槽位注册名）；必需字段必须为非空字符串，
+   可选字段存在时必须为非空字符串，未知多余字段仍拒绝。
 
 这是三源 claim 契约：nonce 只能单次使用，并受 TTL 约束。claim 成功后 relay token
 只经 claim 响应处理进入 ``serve`` 子进程环境，永不写入 dataset 或 kernel 代码；不打印、
@@ -440,7 +442,20 @@ def _apply_claim(meta: dict) -> None:
 
 
 def read_claim_dataset(pattern: str | None = None) -> dict[str, str]:
-    """读取私有 dataset 的完整 claim 文档，不回显文档内容。"""
+    """读取私有 dataset 的完整 claim 文档，不回显文档内容。
+
+    契约（与写入端 ``harness/kaggle_lease.py::NonceChannel.build_dataset`` 对齐）：
+
+    * 必需四字段 ``claim_url``/``claim_backend``/``lease_id``/``nonce``，且均为
+      非空（非全空白）字符串；
+    * 可选第五字段 ``register_name``：存在时必须为非空字符串，原样带回返回值
+      （``acquire_relay`` 用它压过 ``lease_id`` 派生名）；全空白串视为未提供
+      （写入端只在非空时写该字段，语义等同缺省），非字符串视为契约漂移而拒绝；
+    * 未知多余字段仍拒绝，避免契约漂移被静默接受；
+    * 旧四字段文档行为不变（返回值不含 ``register_name`` 键）。
+    """
+    required = ("claim_url", "claim_backend", "lease_id", "nonce")
+    optional = ("register_name",)
     try:
         import glob
 
@@ -455,12 +470,18 @@ def read_claim_dataset(pattern: str | None = None) -> dict[str, str]:
             continue
         if not isinstance(doc, dict):
             continue
-        required = {"claim_url", "claim_backend", "lease_id", "nonce"}
-        if set(doc) != required:
+        if set(doc) - set(required) - set(optional):
+            continue
+        if any(not isinstance(doc.get(key), str) or not doc[key].strip() for key in required):
             continue
         values = {key: doc[key] for key in required}
-        if all(isinstance(values[key], str) and values[key] for key in required):
-            return values
+        if "register_name" in doc:
+            register_name = doc["register_name"]
+            if not isinstance(register_name, str):
+                continue
+            if register_name.strip():
+                values["register_name"] = register_name
+        return values
     return {}
 
 

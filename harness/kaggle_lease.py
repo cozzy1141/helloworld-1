@@ -238,6 +238,10 @@ def parse_claim_nonce(payload: bytes | str) -> str:
 
     只返回身份字符串；调用方只比较相等性、只记录 match 布尔值，绝不回显明文。
     内容缺失/损坏时返回空串（按未就绪处理，不误判为旧版本已刷新）。
+
+    不校验字段集合（与 ``kaggle/bootstrap.py::read_claim_dataset`` 的严格契约不同）：
+    这里只用于“文件里的 nonce 是否已刷成本租约”，对可选 ``register_name`` 等
+    额外字段天然宽容，因此不需要随 claim 文档契约变动。
     """
     text = payload.decode("utf-8", errors="replace") if isinstance(payload, bytes) else str(payload or "")
     try:
