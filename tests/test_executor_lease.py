@@ -2951,6 +2951,211 @@ class StreamingWorkspaceSyncTest(unittest.TestCase):
         self.assertEqual(self.rt.done_calls, 0)
 
 
+class WorkspaceSyncBackoffStateTest(unittest.TestCase):
+    """缺源退避状态机：指数退避到上限、抑制计数、恢复清零、多 repo 隔离。"""
+
+    def test_backoff_grows_exponentially_and_caps(self):
+        b = el.WorkspaceSyncBackoff(initial_s=60, factor=2, max_s=1800)
+        delays = []
+        t = 1000.0
+        for _ in range(8):
+            info = b.note_missing(("newapi",), t)
+            delays.append(info["next_check_s"])
+            self.assertFalse(b.allows(t + info["next_check_s"] - 1))
+            self.assertTrue(b.allows(t + info["next_check_s"]))
+            t += info["next_check_s"]
+        self.assertEqual(delays, [60, 120, 240, 480, 960, 1800, 1800, 1800])
+
+    def test_log_suppression_counts_and_reports_window_and_recovery(self):
+        b = el.WorkspaceSyncBackoff(initial_s=10, factor=2, max_s=60, log_window_s=100)
+        first = b.note_missing(("newapi",), 0.0)
+        self.assertTrue(first["emit"], "窗口内首条必须落日志")
+        for t in (1.0, 2.0, 5.0, 9.0):
+            info = b.note_missing(("newapi",), t)
+            self.assertFalse(info["emit"], "同 repo 同错误窗口内应只记首条")
+        # 窗口结束：这条日志兼作上个窗口的汇总。
+        info = b.note_missing(("newapi",), 100.0)
+        self.assertTrue(info["emit"])
+        self.assertEqual(info["suppressed"], 4)
+        b.note_deferred(101.0)
+        b.note_deferred(102.0)
+        rec = b.note_ok(120.0)
+        self.assertIsNotNone(rec)
+        self.assertEqual(rec["repos"], ("newapi",))
+        self.assertEqual(rec["deferred"], 2)
+        self.assertEqual(rec["outage_s"], 120)
+        self.assertTrue(b.allows(120.0), "源恢复后退避清零，下一周期立即恢复")
+        self.assertEqual(b.snapshot()["repos"], {})
+
+    def test_multi_repo_backoff_is_isolated(self):
+        b = el.WorkspaceSyncBackoff(initial_s=60, factor=2, max_s=1800)
+        b.note_missing(("alpha",), 0.0)   # alpha attempt 1 -> next 60
+        b.note_missing(("alpha",), 60.0)  # attempt 2 -> next 180
+        b.note_missing(("alpha",), 180.0)  # attempt 3 -> next 420
+        self.assertFalse(b.allows(200.0))
+        # beta 新缺源：不继承 alpha 的 420s 长间隔，按自己的首次间隔起算。
+        info = b.note_missing(("alpha", "beta"), 420.0)
+        self.assertEqual(info["next_check_s"], 60)
+        self.assertTrue(b.allows(480.0))
+        self.assertFalse(b.allows(479.0))
+        # alpha 恢复、只剩 beta：alpha 的退避状态被清掉，beta 自己继续指数递增。
+        info = b.note_missing(("beta",), 480.0)
+        snap = b.snapshot()
+        self.assertEqual(snap["missing"], ("beta",))
+        self.assertNotIn("alpha", snap["repos"])
+        self.assertEqual(snap["repos"]["beta"]["attempts"], 2)
+        self.assertEqual(info["next_check_s"], 120)
+
+    def test_concurrent_note_missing_is_thread_safe(self):
+        # 多租约 worker + monitor 会并发打缺源状态，不能因 dict 迭代/pop 撞车
+        # 掉到 workspace_sync_failed stage=worker（新故障形态）。
+        b = el.WorkspaceSyncBackoff(initial_s=1, factor=2, max_s=8, log_window_s=10)
+        errors: list[BaseException] = []
+
+        def worker(i: int) -> None:
+            try:
+                for k in range(200):
+                    repos = ("newapi",) if i % 2 else ("newapi", "bridge")
+                    b.note_missing(repos, float(k))
+                    b.allows(float(k))
+                    b.note_deferred(float(k))
+                    if k % 50 == 0:
+                        b.note_ok(float(k))
+                    b.snapshot()
+            except BaseException as exc:  # noqa: BLE001 — 测试要看到线程内异常
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(10)
+        self.assertEqual(errors, [])
+
+    def test_classify_only_source_missing(self):
+        exc = el.WorkspaceSourceMissing(["newapi/src", "newapi/tests"], "/home/collin")
+        self.assertEqual(el.workspace_source_missing_repos(exc), ("newapi",))
+        plain = RuntimeError("workspace source missing: newapi/.git under /home/collin")
+        self.assertEqual(el.workspace_source_missing_repos(plain), ("newapi",))
+        self.assertIsNone(el.workspace_source_missing_repos(RuntimeError("tar boom")))
+        self.assertIsNone(el.workspace_source_missing_repos(RuntimeError("fetch rc=2")))
+
+
+class WorkspaceSyncBackoffManagerTest(unittest.TestCase):
+    """LeaseManager 接线：缺源被退避挡下、瞬时错误照旧重试、恢复后回归同步。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.store = sch.StateStore(self.base / "state.json")
+        self.rt = FakeRuntime()
+        self.cfg = el.LeaseConfig(
+            ttl_s=3600,
+            monitor_interval_s=3600,
+            sync_workspace=False,  # 先关，避免 create 时后台 sync 干扰计数
+            sync_min_age_s=0,
+            workspace_src_root=str(self.base),
+        )
+        seed_git_cred_source(self.base)
+        self.mgr = el.LeaseManager(
+            self.store,
+            token_for=lambda _slug: TOKEN,
+            relay_token=RELAY_TOKEN,
+            config=self.cfg,
+            allocate=self.rt.allocate,
+            start_keepalive=self.rt.start_keepalive,
+            create_session=self.rt.create_session,
+            execute_code=self.rt.execute_code,
+            unassign=self.rt.unassign,
+        )
+        self.rec = self.mgr.create("primary", async_=False)
+        self.cfg.sync_workspace = True
+        # 假时钟：从租约 started 起算，年龄门/退避/汇总都用它。
+        self.clock = [float(self.rec.get("started") or time.time())]
+        self.mgr.now = lambda: self.clock[0]
+        self.fetch_calls = 0
+
+    def tearDown(self):
+        self.mgr.shutdown()
+
+    def _missing_fetch(self):
+        self.fetch_calls += 1
+        raise el.WorkspaceSourceMissing(["newapi/src"], self.base)
+
+    def _deferred(self, now: float) -> None:
+        self.clock[0] = now
+        self.mgr._maybe_deferred_workspace_sync(self.rec, now)
+        deadline = time.time() + 5
+        while self.mgr._syncing and time.time() < deadline:
+            time.sleep(0.005)
+
+    def test_source_missing_backs_off_and_suppresses_logs(self):
+        self.mgr.workspace_fetch_file = self._missing_fetch
+        t0 = self.clock[0]
+        with self.assertLogs(el.logger, level="WARNING") as logs:
+            self._deferred(t0)
+            self.assertEqual(self.fetch_calls, 1)
+            # 退避内：不再 spawn 注定失败的 fetch，只累加 deferred。
+            self._deferred(t0 + 10)
+            self._deferred(t0 + 30)
+            self.assertEqual(self.fetch_calls, 1)
+        lines = [ln for ln in logs.output if "workspace_sync_failed" in ln]
+        self.assertEqual(len(lines), 1, "同 repo 同错误窗口内只记首条")
+        self.assertIn("error=source_missing", lines[0])
+        self.assertIn("repos=newapi", lines[0])
+        self.assertIn("next_check_s=60", lines[0])
+        # 缺源状态仍可观测：租约 last_error 带 repo 名。
+        self.assertEqual(
+            self.mgr.get(self.rec["id"])["error"],
+            "workspace_sync_failed:source_missing:newapi",
+        )
+        # 到期后再次尝试，退避翻倍。
+        self._deferred(t0 + 60)
+        self.assertEqual(self.fetch_calls, 2)
+        snap = self.mgr._ws_backoff.snapshot()
+        self.assertEqual(snap["repos"]["newapi"]["attempts"], 2)
+        self.assertAlmostEqual(snap["repos"]["newapi"]["next_at"], t0 + 60 + 120)
+
+    def test_source_recovery_clears_backoff_and_resumes_sync(self):
+        self.mgr.workspace_fetch_file = self._missing_fetch
+        t0 = self.clock[0]
+        with self.assertLogs(el.logger, level="WARNING"):
+            self._deferred(t0)
+            self._deferred(t0 + 60)
+        self.assertEqual(self.fetch_calls, 2)
+        tar = self.base / "sync.tar.gz"
+        tar.write_bytes(b"x" * 100)
+        self.mgr.workspace_fetch_file = lambda: str(tar)
+        with self.assertLogs(el.logger, level="INFO") as logs:
+            self._deferred(t0 + 180)  # 第二次失败后的下一个允许检查点
+        self.assertTrue(self.mgr.get(self.rec["id"]).get("workspace_synced_at"))
+        snap = self.mgr._ws_backoff.snapshot()
+        self.assertEqual(snap["missing"], ())
+        self.assertEqual(snap["repos"], {})
+        self.assertTrue(self.mgr._ws_backoff.allows(t0 + 181))
+        recovery = [ln for ln in logs.output if "workspace_sync_recovered" in ln]
+        self.assertEqual(len(recovery), 1)
+        self.assertIn("repos=newapi", recovery[0])
+        self.assertIn("outage_s=180", recovery[0])
+
+    def test_transient_fetch_error_keeps_retrying_every_tick(self):
+        def boom():
+            self.fetch_calls += 1
+            raise RuntimeError("tar boom")
+
+        self.mgr.workspace_fetch_file = boom
+        t0 = self.clock[0]
+        with self.assertLogs(el.logger, level="WARNING") as logs:
+            self._deferred(t0)
+            self._deferred(t0 + 1)
+        self.assertEqual(self.fetch_calls, 2, "瞬时错误不进长退避，仍每轮重试")
+        self.assertEqual(self.mgr._ws_backoff.snapshot()["missing"], ())
+        lines = [ln for ln in logs.output if "workspace_sync_failed" in ln]
+        self.assertEqual(len(lines), 2, "瞬时错误日志语义不变，不抑制")
+        self.assertIn("tar boom", lines[0])
+
+
 class SyncReasonClassifyTest(unittest.TestCase):
     def test_classify_distinct_reasons(self):
         c = el.LeaseManager._classify_sync_reason
