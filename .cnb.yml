@@ -28,7 +28,7 @@ main:
       # CNB 官方：非新建分支的 push 支持 ifModify（对比 before/after）。
       # 只列影响镜像的路径；.cnb.yml 自身变更需触发以验证流水线改动。
       ifModify:
-        - "deploy/docker/**"
+        - "deploy/**"
         - "cmd/**"
         - "internal/**"
         - "go.mod"
@@ -96,7 +96,7 @@ main:
       imports:
         - https://cnb.cool/stickland.top/cnb-keys/-/blob/main/envs.yaml
       ifModify:
-        - "deploy/docker/**"
+        - "deploy/**"
         - "cmd/**"
         - "internal/**"
         - "go.mod"
