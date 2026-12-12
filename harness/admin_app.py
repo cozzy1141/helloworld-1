@@ -245,6 +245,7 @@ class App:
         lease_deps: dict[str, Any] | None = None,
         lease_manager: Any | None = None,
         rotation_controller: Any | None = None,
+        rotation_config_path: str | Path | None = None,
         ensure_leases: list[str] | None = None,
         ensure_interval_s: float = 300.0,
         pools_paths: Any | None = None,
@@ -386,6 +387,11 @@ class App:
         # 用默认路径构造一个挂上来。控制器默认 enabled=false，只做
         # dry-run + 写 rotation.json 状态，不动租约。
         self.rotation_controller = rotation_controller
+        #: ensure 循环读 enabled 的 rotation.json 路径。None 时优先复用控制器
+        #: 的 config_path，再退回默认配置目录（每次 tick 重读，热更新生效）。
+        self.rotation_config_path = (
+            Path(rotation_config_path).expanduser() if rotation_config_path else None
+        )
 
         self._lock = threading.RLock()
         self._upload_lock = threading.RLock()
@@ -410,6 +416,11 @@ class App:
         # 不会因为升级后台就自动烧 Colab 配额。
         self.ensure_leases = [s.strip() for s in (ensure_leases or []) if s.strip()]
         self.ensure_interval_s = max(5.0, float(ensure_interval_s))
+        # rotation.json enabled=false 期间的抑制状态：只在进入/退出暂停时各记
+        # 一条日志，避免每个 tick 刷屏；恢复时把累计计数带出来。
+        self._ensure_paused = False
+        self._ensure_suppressed_ticks = 0
+        self._ensure_suppressed_claims = 0
         # 租约池区（kaggle/modelscope/survival）：路径全部可注入，测试用临时目录。
         self.pools_paths = pools_paths or pools.default_paths(
             survival_state_file=self.lease_config.state_file
@@ -888,11 +899,126 @@ class App:
         # 探针先行；结果里只有 slug/token_file，凭据永不回显。
         return pools.import_accounts(provider, entries, self.pools_paths, probe=self._pool_probe)
 
+    def _rotation_config_path(self) -> Path:
+        """ensure 门控读的 rotation.json 路径（显式注入 > 控制器 > 默认）。"""
+        if self.rotation_config_path is not None:
+            return self.rotation_config_path
+        if self.rotation_controller is not None:
+            path = getattr(self.rotation_controller, "config_path", None)
+            if path:
+                return Path(path).expanduser()
+        return config.config_dir() / "rotation.json"
+
+    def _rotation_enabled(self) -> bool:
+        """rotation.json 的 ``enabled`` 是否允许 ensure 循环发起新认领/补位。
+
+        只认**显式**开关：字段缺失（文件不存在/损坏/没有该键）按启用处理，
+        保持 ensure 循环的历史行为（向后兼容）；非布尔值与
+        ``load_rotation_config`` 的既有语义一致，按 false 处理（fail closed）。
+        每轮重读文件，运维改开关后下一 tick 生效，不需要重启进程。
+        """
+        try:
+            raw = self._rotation_config_path().read_text()
+        except (OSError, ValueError):
+            return True
+        try:
+            doc = json.loads(raw)
+        except ValueError:
+            return True
+        if not isinstance(doc, dict):
+            return True
+        if "enabled" not in doc:
+            return True
+        enabled = doc["enabled"]
+        return enabled if isinstance(enabled, bool) else False
+
+    def _note_ensure_suppressed(self) -> None:
+        """enabled=false 的一轮：累加抑制计数；进入暂停时只记一条日志。"""
+        self._ensure_suppressed_ticks += 1
+        self._ensure_suppressed_claims += len(self.ensure_leases)
+        if self._ensure_paused:
+            return
+        self._ensure_paused = True
+        LOG.info(
+            "ensure loop paused: rotation.json enabled=false accounts=%s",
+            ",".join(self.ensure_leases),
+            extra=logging_setup.make_extra(
+                event="lease_ensure_paused",
+                accounts=list(self.ensure_leases),
+                config_path=str(self._rotation_config_path()),
+            ),
+        )
+
+    def _note_ensure_active(self) -> None:
+        """恢复放行：若刚从暂停恢复，记一条带累计抑制计数的日志。"""
+        if not self._ensure_paused:
+            return
+        self._ensure_paused = False
+        LOG.info(
+            "ensure loop resumed: suppressed_ticks=%s suppressed_claims=%s",
+            self._ensure_suppressed_ticks,
+            self._ensure_suppressed_claims,
+            extra=logging_setup.make_extra(
+                event="lease_ensure_resumed",
+                suppressed_ticks=self._ensure_suppressed_ticks,
+                suppressed_claims=self._ensure_suppressed_claims,
+            ),
+        )
+        self._ensure_suppressed_ticks = 0
+        self._ensure_suppressed_claims = 0
+
+    def _ensure_tick(self) -> int:
+        """跑一轮 ensure，返回本轮处理的账号数（被开关抑制时为 0）。
+
+        rotation.json ``enabled=false`` 时只抑制**新**认领/补位：不发
+        ensure、不写 ``lease_ensure_auto`` 审计；已有租约原样保留（停池、
+        排空仍由控制面/运维决定）。``enabled=true`` 或字段缺失时与历史
+        行为完全一致。
+        """
+        if not self._rotation_enabled():
+            self._note_ensure_suppressed()
+            return 0
+        self._note_ensure_active()
+        handled = 0
+        for account in list(self.ensure_leases):
+            handled += 1
+            try:
+                rec, created = self.ensure_lease(account)
+                if not created and rec.get("account") != account:
+                    # 轮转接管中、别的账号已经有 holding 租约：ensure 只跳过。
+                    LOG.debug(
+                        "ensure skipped account=%s: rotation managed, holding lease=%s account=%s",
+                        account,
+                        rec.get("id"),
+                        rec.get("account"),
+                    )
+                    continue
+                self.audit(
+                    "lease_ensure_auto", lease=rec["id"], account=account, created=created
+                )
+            except Exception as exc:  # noqa: BLE001 — 自动拉起失败不能停 worker
+                LOG.warning(
+                    "ensure lease failed account=%s: %s",
+                    account,
+                    _scrub(f"{type(exc).__name__}: {exc}"[:300]),
+                    extra=logging_setup.make_extra(event="lease_ensure_error", account=account),
+                )
+                self.audit(
+                    "lease_ensure_error",
+                    account=account,
+                    error=_scrub(f"{type(exc).__name__}: {exc}"[:300]),
+                )
+        return handled
+
     def _ensure_loop(self) -> None:
         """opt-in：定期确保配置的账号有 active/starting lease。
 
         只在“没有 holding lease”时分配；已有租约原样复用，所以这个循环
         不会因为 cron 每分钟跑一次就新开 runtime。
+
+        每轮先读 rotation.json 的 ``enabled``（``_ensure_tick``）：运维显式
+        关掉轮转时不发起新认领/补位，只记一条带抑制计数的日志；字段缺失
+        按启用处理，行为与历史一致。
 
         轮转接管中（``leases.rotation_managed=True``）由 ``LeaseManager.ensure``
         做全系统检查：只要还有 holding 租约就跳过；这里跳过时不写
@@ -905,33 +1031,7 @@ class App:
                 if self._stop.wait(self.ensure_interval_s):
                     return
             first = False
-            for account in list(self.ensure_leases):
-                try:
-                    rec, created = self.ensure_lease(account)
-                    if not created and rec.get("account") != account:
-                        # 轮转接管中、别的账号已经有 holding 租约：ensure 只跳过。
-                        LOG.debug(
-                            "ensure skipped account=%s: rotation managed, holding lease=%s account=%s",
-                            account,
-                            rec.get("id"),
-                            rec.get("account"),
-                        )
-                        continue
-                    self.audit(
-                        "lease_ensure_auto", lease=rec["id"], account=account, created=created
-                    )
-                except Exception as exc:  # noqa: BLE001 — 自动拉起失败不能停 worker
-                    LOG.warning(
-                        "ensure lease failed account=%s: %s",
-                        account,
-                        _scrub(f"{type(exc).__name__}: {exc}"[:300]),
-                        extra=logging_setup.make_extra(event="lease_ensure_error", account=account),
-                    )
-                    self.audit(
-                        "lease_ensure_error",
-                        account=account,
-                        error=_scrub(f"{type(exc).__name__}: {exc}"[:300]),
-                    )
+            self._ensure_tick()
 
     def reset_account(self, slug: str) -> bool:
         """清掉失败计数与退避 —— 只在确认过是瞬时故障时用。"""
