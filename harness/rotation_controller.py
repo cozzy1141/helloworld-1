@@ -1724,8 +1724,37 @@ class RotationController:
 
     # —— 配置与持久化状态 ——
 
+    def _trim_backoff_counted(self) -> bool:
+        """把已计入退避的租约 id 截到 ``MAX_BACKOFF_COUNTED``（防止状态文件膨胀）。
+
+        载入与更新共用同一套截断逻辑：文件里残留的超额条目也不会撑爆内存。
+        返回是否发生了截断。
+        """
+        if len(self._backoff_counted) <= MAX_BACKOFF_COUNTED:
+            return False
+        self._backoff_counted = set(sorted(self._backoff_counted)[-MAX_BACKOFF_COUNTED:])
+        return True
+
     def _load_state(self) -> None:
-        doc = _read_json(self.state_path) or {}
+        doc = _read_json(self.state_path)
+        if doc is None:
+            # 状态文件缺失（首次运行）或损坏：安全回退为空状态，绝不让控制器
+            # 起不来。文件存在但读不出内容时告警，便于重启后查为什么退避计数丢了。
+            try:
+                present = Path(self.state_path).expanduser().exists()
+            except OSError:
+                present = False
+            if present:
+                logger.warning(
+                    "rotation state unreadable, fallback to empty state path=%s",
+                    self.state_path,
+                )
+            else:
+                logger.info(
+                    "rotation state absent, start with empty state path=%s",
+                    self.state_path,
+                )
+        doc = doc or {}
         # 注意：状态文件里 "usage" 是快照摘要（小时数），账本本身在
         # "usage_detail"（buckets/starts）；读错会把账本清零。
         usage = doc.get("usage_detail") or {}
@@ -1775,9 +1804,12 @@ class RotationController:
                         "until": float(entry.get("until") or 0.0),
                         "last_lease": str(entry.get("last_lease") or ""),
                     }
+        # 已计入退避的租约 id：重启后恢复同一计数状态，避免账号被重复计入退避。
+        # 非 list / 非 str 条目一律忽略（损坏文件安全回退为空/部分状态）。
         counted = doc.get("backoff_counted") or []
         if isinstance(counted, list):
             self._backoff_counted = {str(x) for x in counted if isinstance(x, str)}
+            self._trim_backoff_counted()
         death_backoff = doc.get("death_backoff") or {}
         if isinstance(death_backoff, dict):
             for slug, entry in death_backoff.items():
@@ -2552,9 +2584,7 @@ class RotationController:
                 kind_failures=kind_failures,
                 failures=failures,
             )
-        if len(self._backoff_counted) > MAX_BACKOFF_COUNTED:
-            keep = sorted(self._backoff_counted)[-MAX_BACKOFF_COUNTED:]
-            self._backoff_counted = set(keep)
+        if self._trim_backoff_counted():
             changed = True
         # 过期的死亡冷却顺手清掉，状态文件不膨胀。
         # 注意：_short_lived 的 until 已过不代表计数作废（它记的是“连续短命”）；
@@ -5372,6 +5402,9 @@ class RotationController:
             "bringup_backoff": {
                 slug: dict(entry) for slug, entry in sorted(self._backoff.items())
             },
+            # 已计入退避的租约 id（同一条失败租约只计一次）：必须随 tick 落盘，
+            # 否则容器重启后集合清空，账号会被重新计入退避（问题清单 #10）。
+            "backoff_counted": sorted(self._backoff_counted),
             "death_backoff": {
                 slug: dict(entry) for slug, entry in sorted(self._death_backoff.items())
             },

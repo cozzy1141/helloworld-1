@@ -1592,6 +1592,103 @@ class ControllerTest(unittest.TestCase):
         self.assertTrue(alert["retryable"])
 
 
+class BackoffCountedPersistenceTest(ControllerTest):
+    """COLAB-BACKOFF-PERSIST-20261212：``_backoff_counted`` 必须落盘并在重启后恢复。
+
+    问题清单 #10：该集合原来只在内存里，部署/容器重启后清空，账号被重新
+    计入退避。这里只测持久化；退避阈值/计数时机语义必须保持不变。
+    """
+
+    def _failed_mgr(self, lid: str = "F1", *, account: str = "primary") -> FakeLeaseManager:
+        return FakeLeaseManager(
+            [
+                lease_row(
+                    lid,
+                    account,
+                    "colab-a" if account == "primary" else "colab-b",
+                    status=rot.FAILED,
+                    started=None,
+                    finished=NOW - 5,
+                    error="bootstrap 失败：无 live kernel",
+                )
+            ]
+        )
+
+    def test_count_persisted_to_state_file_and_semantics_unchanged(self):
+        mgr = self._failed_mgr()
+        ctl = self._controller(mgr)
+        ctl.tick(NOW)
+        self.assertIn("F1", ctl._backoff_counted)
+        state = self._state()
+        self.assertEqual(state["backoff_counted"], ["F1"])
+        # 计数语义不变：第一次失败 = failures 1、延迟取退避序列第一档。
+        self.assertEqual(ctl._backoff["primary"]["failures"], 1)
+        self.assertEqual(
+            ctl._backoff["primary"]["until"],
+            NOW + rc.BACKOFF_SCHEDULE_S[0],
+        )
+
+    def test_restart_restores_same_count_and_does_not_recount(self):
+        mgr = self._failed_mgr()
+        ctl = self._controller(mgr)
+        ctl.tick(NOW)
+
+        # 模拟部署/容器重启：同一 state 路径新建控制器。
+        restarted = self._controller(mgr)
+        self.assertEqual(restarted._backoff_counted, {"F1"})
+        self.assertEqual(restarted._backoff["primary"]["failures"], 1)
+        until_before = restarted._backoff["primary"]["until"]
+
+        restarted.tick(NOW + 30)
+        # 同一条失败租约不会因为重启被重新计入退避。
+        self.assertEqual(restarted._backoff["primary"]["failures"], 1)
+        self.assertEqual(restarted._backoff["primary"]["until"], until_before)
+        self.assertEqual(self._state()["backoff_counted"], ["F1"])
+
+    def test_missing_state_file_falls_back_empty_and_starts(self):
+        self.assertFalse(self.state_path.exists())
+        ctl = self._controller(self._failed_mgr())
+        self.assertEqual(ctl._backoff_counted, set())
+        ctl.tick(NOW)
+        self.assertEqual(self._state()["backoff_counted"], ["F1"])
+
+    def test_corrupt_state_file_falls_back_empty_without_crash(self):
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        self.state_path.write_text("{not valid json")
+        ctl = self._controller(self._failed_mgr())
+        self.assertEqual(ctl._backoff_counted, set())
+        ctl.tick(NOW)
+        self.assertEqual(self._state()["backoff_counted"], ["F1"])
+
+    def test_wrong_typed_backoff_counted_falls_back_empty(self):
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        self.state_path.write_text(
+            json.dumps({"backoff_counted": "not-a-list", "bringup_backoff": {}})
+        )
+        ctl = self._controller(self._failed_mgr())
+        self.assertEqual(ctl._backoff_counted, set())
+
+    def test_write_is_atomic_no_tmp_leftover(self):
+        ctl = self._controller(self._failed_mgr())
+        ctl.tick(NOW)
+        leftovers = sorted(p.name for p in self.state_path.parent.iterdir())
+        self.assertEqual(
+            [name for name in leftovers if ".tmp" in name],
+            [],
+            f"原子写不能留下半成品：{leftovers}",
+        )
+        # 文件内容必须是完整 JSON（不是半截）。
+        self.assertEqual(self._state()["backoff_counted"], ["F1"])
+
+    def test_persisted_count_capped_to_max(self):
+        many = [f"F{i}" for i in range(rc.MAX_BACKOFF_COUNTED + 5)]
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        self.state_path.write_text(json.dumps({"backoff_counted": many}))
+        ctl = self._controller(self._failed_mgr())
+        self.assertEqual(len(ctl._backoff_counted), rc.MAX_BACKOFF_COUNTED)
+        self.assertNotIn("F0", ctl._backoff_counted)
+
+
 class FakeRuntime:
     def __init__(self):
         self.allocate_calls: list[tuple] = []
