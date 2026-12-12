@@ -26,14 +26,40 @@ DEFAULT_EVIDENCE = REPO_ROOT / "reports" / "relay-spec-guard-20261211-evidence"
 DOCKER = os.environ.get("RELAY_SPEC_GUARD_DOCKER", "docker")
 CURL = os.environ.get("RELAY_SPEC_GUARD_CURL", "curl")
 
-# 2026-11-28 C6（reports/closeout-small-items-20261128.md）：agent 组（18880/19001）
-# 随 executors/agent.json 删除已停用，默认只期待 colab 组 18881。健康端口集合
-# 只有两种合法值：默认的 colab-only，或显式恢复 agent 组时的 18880,18881；
-# 不引入通配/放宽，health_urls 必须与端口集合逐项对应。
-HEALTH_PORT_SETS: dict[str, list[str]] = {
-    "18881": ["18881"],
-    "18880,18881": ["18880", "18881"],
+# 控制面 bridge-relay 单进程托管的 relay 组端口 → 组名。18880(agent) 与
+# 18881(colab) 是常驻组；18882 是 leased 运行时组 B（kaggle/modelscope/
+# generic，reports/leased-runtime-20261203.md；2026-12-13 实况三组同时在线）。
+# colab 18881 是控制面基线组，任何合法集合都必须含它——丢组即 SPEC-REJECT。
+RELAY_GROUP_NAMES: dict[str, str] = {
+    "18880": "agent",
+    "18881": "colab",
+    "18882": "kaggle",
 }
+REQUIRED_GROUP_PORT = "18881"
+
+
+def parse_port_set(raw: Any) -> tuple[list[str], str]:
+    """解析 env.RELAY_HEALTH_PORTS，返回 (ports, error)。
+
+    只接受 RELAY_GROUP_NAMES 里的已知组端口：逗号分隔、升序、无重复、无空白，
+    且必须包含基线 colab 组。未知端口一律拒绝（不接受额外探测端口或通配），
+    因此端口集合与组名是一一固定的；health_urls 由这里返回的 ports 逐项派生。
+    """
+    if not isinstance(raw, str) or raw == "":
+        return [], "必须是非空字符串"
+    parts = raw.split(",")
+    if any(part == "" or part != part.strip() for part in parts):
+        return [], "不允许空项或空白"
+    unknown = sorted({part for part in parts if part not in RELAY_GROUP_NAMES})
+    if unknown:
+        return [], f"未知 relay 组端口 {unknown}（已知 {sorted(RELAY_GROUP_NAMES)}）"
+    if len(set(parts)) != len(parts):
+        return [], "端口重复"
+    if parts != sorted(parts, key=int):
+        return [], "端口必须升序"
+    if REQUIRED_GROUP_PORT not in parts:
+        return [], f"缺少基线 colab 组 {REQUIRED_GROUP_PORT}"
+    return parts, ""
 
 
 class GuardError(Exception):
@@ -114,11 +140,12 @@ def expected_field_diffs(spec: dict[str, Any]) -> list[str]:
     check(env.get("HOME") == "/home/bridge", "env.HOME", "/home/bridge", env.get("HOME"))
     check(env.get("HOME") == runtime.get("home"),
           "env.HOME vs runtime.home", runtime.get("home"), env.get("HOME"))
-    ports = env.get("RELAY_HEALTH_PORTS")
-    ports_ok = isinstance(ports, str) and ports in HEALTH_PORT_SETS
-    check(ports_ok, "env.RELAY_HEALTH_PORTS", sorted(HEALTH_PORT_SETS), ports)
-    want_urls = ([f"http://127.0.0.1:{p}/v1/health" for p in HEALTH_PORT_SETS[ports]]
-                 if ports_ok else [])
+    raw_ports = env.get("RELAY_HEALTH_PORTS")
+    ports, ports_err = parse_port_set(raw_ports)
+    check(not ports_err, "env.RELAY_HEALTH_PORTS",
+          f"升序子集 of {sorted(RELAY_GROUP_NAMES)} 且必须含 {REQUIRED_GROUP_PORT}",
+          f"{raw_ports!r} ({ports_err})" if ports_err else raw_ports)
+    want_urls = [f"http://127.0.0.1:{p}/v1/health" for p in ports]
 
     check(spec.get("build_source", "docker-run") == "docker-run",
           "build_source", "docker-run", spec.get("build_source", "docker-run"))
@@ -153,8 +180,8 @@ def expected_field_diffs(spec: dict[str, Any]) -> list[str]:
     check(probes.get("expected_http") == 200, "probes.expected_http", 200,
           probes.get("expected_http"))
     urls = probes.get("health_urls") or []
-    check(ports_ok and urls == want_urls, "probes.health_urls",
-          want_urls or "<needs a pinned RELAY_HEALTH_PORTS set>", urls)
+    check(not ports_err and urls == want_urls, "probes.health_urls",
+          want_urls or "<needs a valid RELAY_HEALTH_PORTS set>", urls)
     return diffs
 
 
@@ -165,11 +192,9 @@ def validate_spec(spec: dict[str, Any]) -> int:
         for d in diffs:
             err(f"  DIFF {d}")
         return 1
-    ports = str(spec.get("env", {}).get("RELAY_HEALTH_PORTS", ""))
-    agent_enabled = "18880" in ports.split(",")
-    suffix = ("；agent 组 18880/19001 为显式启用（默认配置不含，见 spec notes）"
-              if agent_enabled else "；未期待 agent 组 18880（C6 已停用）")
-    out(f"SPEC-OK: all pinned fields present and consistent{suffix}")
+    ports, _ = parse_port_set(spec.get("env", {}).get("RELAY_HEALTH_PORTS"))
+    groups = ", ".join(f"{p}({RELAY_GROUP_NAMES[p]})" for p in ports)
+    out(f"SPEC-OK: all pinned fields present and consistent；期待 relay 组 {groups}")
     return 0
 
 
@@ -342,8 +367,8 @@ def probe_container(spec: dict[str, Any]) -> int:
     else:
         out(f"PROBE-OK in-container {stdout.strip()}")
 
-    # Probe both health ports once; no repeated attempt or early exit that would
-    # hide the second port's state.
+    # Probe every declared health port once; no repeated attempt or early exit
+    # that would hide a later port's state (agent/colab/kaggle 三组逐项验).
     for url in probes["health_urls"]:
         rc, stdout, stderr = run([CURL, "-sS", "-o", os.devnull, "-w", "%{http_code}", url])
         code = stdout.strip()

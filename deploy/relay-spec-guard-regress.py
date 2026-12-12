@@ -131,7 +131,7 @@ def good_state() -> dict[str, Any]:
     return {
         "Config": {
             "User": "1000:1000",
-            "Env": ["HOME=/home/bridge", "RELAY_HEALTH_PORTS=18881"],
+            "Env": ["HOME=/home/bridge", "RELAY_HEALTH_PORTS=18880,18881,18882"],
             "Entrypoint": ["/usr/local/bin/entrypoint"],
             "Cmd": ["relay"],
             "Labels": {},
@@ -246,22 +246,68 @@ def inject_compose_path(d: dict[str, Any]) -> None:
     d["compose_file"] = "compose.relay.yml"
 
 
-def inject_agent_url_without_port(d: dict[str, Any]) -> None:
-    """默认端口集只有 18881，却多探一个 18880（agent 组未声明）。"""
-    d["probes"]["health_urls"].append("http://127.0.0.1:18880/v1/health")
+def _set_ports(d: dict[str, Any], ports: str) -> None:
+    d["env"]["RELAY_HEALTH_PORTS"] = ports
+    d["probes"]["health_urls"] = [f"http://127.0.0.1:{p}/v1/health" for p in ports.split(",")]
+
+
+def inject_url_missing_port(d: dict[str, Any]) -> None:
+    """端口声明 18882，但 health_urls 少探这一组（端口/组名错配）。"""
+    d["probes"]["health_urls"] = [u for u in d["probes"]["health_urls"] if "18882" not in u]
+
+
+def inject_url_extra_unknown(d: dict[str, Any]) -> None:
+    """端口只声明三组，却多探一个未知的 18883（未声明的组/后端）。"""
+    d["probes"]["health_urls"].append("http://127.0.0.1:18883/v1/health")
+
+
+def inject_url_swap_18880_18881(d: dict[str, Any]) -> None:
+    """组端口集合合法，但两组 health_urls 顺序错位（组名/后端错配）。"""
+    urls = d["probes"]["health_urls"]
+    urls[0], urls[1] = urls[1], urls[0]
+
+
+def inject_unknown_port(d: dict[str, Any]) -> None:
+    """多出一个未注册的端口 18890。"""
+    _set_ports(d, "18881,18882,18890")
+
+
+def inject_missing_colab(d: dict[str, Any]) -> None:
+    """丢掉基线 colab 组 18881（agent+kaggle 不能代替它）。"""
+    _set_ports(d, "18880,18882")
+
+
+def inject_duplicate_port(d: dict[str, Any]) -> None:
+    _set_ports(d, "18880,18881,18881,18882")
+
+
+def inject_unsorted_ports(d: dict[str, Any]) -> None:
+    _set_ports(d, "18881,18880,18882")
 
 
 def inject_agent_only_port(d: dict[str, Any]) -> None:
-    """18880 单端口既非默认 colab-only，也非完整的 agent 恢复组合。"""
-    d["env"]["RELAY_HEALTH_PORTS"] = "18880"
-    d["probes"]["health_urls"] = ["http://127.0.0.1:18880/v1/health"]
+    """18880 单端口：不是合法子集（缺基线 colab 组）。"""
+    _set_ports(d, "18880")
 
 
 def enable_agent_group(d: dict[str, Any]) -> None:
-    """显式恢复 agent 组：ports 与 health_urls 同时改回 18880,18881。"""
-    d["env"]["RELAY_HEALTH_PORTS"] = "18880,18881"
-    d["probes"]["health_urls"] = ["http://127.0.0.1:18880/v1/health",
-                                  "http://127.0.0.1:18881/v1/health"]
+    """既有合法子集：agent + colab（不含 kaggle）。"""
+    _set_ports(d, "18880,18881")
+
+
+def colab_only_group(d: dict[str, Any]) -> None:
+    """既有合法子集：只跑 colab 组。"""
+    _set_ports(d, "18881")
+
+
+def colab_kaggle_groups(d: dict[str, Any]) -> None:
+    """合法子集：colab + kaggle（无 agent 组）。"""
+    _set_ports(d, "18881,18882")
+
+
+def _set_ports_three(d: dict[str, Any]) -> None:
+    """canonical 默认三组（agent + colab + kaggle）。"""
+    _set_ports(d, "18880,18881,18882")
 
 
 def legacy_accepts(_spec: dict[str, Any]) -> bool:
@@ -288,8 +334,14 @@ def main() -> int:
         ("missing_HOME", inject_missing_home, "env.HOME"),
         ("user_root", inject_root_user, "runtime.user"),
         ("compose_path", inject_compose_path, "compose"),
-        ("agent_url_without_port", inject_agent_url_without_port, "probes.health_urls"),
-        ("agent_only_port", inject_agent_only_port, "env.RELAY_HEALTH_PORTS"),
+        ("url_missing_port", inject_url_missing_port, "probes.health_urls"),
+        ("url_extra_unknown", inject_url_extra_unknown, "probes.health_urls"),
+        ("url_swap_18880_18881", inject_url_swap_18880_18881, "probes.health_urls"),
+        ("unknown_port", inject_unknown_port, "未知 relay 组端口"),
+        ("missing_colab_18881", inject_missing_colab, "缺少基线 colab 组 18881"),
+        ("duplicate_port", inject_duplicate_port, "端口重复"),
+        ("unsorted_ports", inject_unsorted_ports, "端口必须升序"),
+        ("agent_only_port", inject_agent_only_port, "缺少基线 colab 组 18881"),
     ]
 
     bilateral_baseline_fail: set[str] = set()
@@ -331,6 +383,22 @@ def main() -> int:
     line("good container passes guard", rc == 0, f"rc={rc}")
     line("good container not rebuilt", run_count == 0, f"run_count={run_count}")
 
+    print("=== PORT-SET DRIFT (18881-only container vs canonical three groups) ===")
+    if run_args.exists():
+        run_args.unlink()
+    legacy = good_state()
+    legacy["Config"]["Env"] = ["HOME=/home/bridge", "RELAY_HEALTH_PORTS=18881"]
+    set_state(tmp, legacy)
+    rc, stdout, stderr = capture_guard(tmp, "guard")
+    run_count = len(run_args.read_text(encoding="utf-8").splitlines()) if run_args.exists() else 0
+    args = run_args.read_text(encoding="utf-8") if run_args.exists() else ""
+    line("18881-only container detected as drift",
+         "GUARD-ALERT" in stderr and "Config.Env[RELAY_HEALTH_PORTS]" in stderr,
+         f"stderr={stderr.strip()[:160]}")
+    line("self-heal rebuilds with three relay groups",
+         rc == 0 and run_count == 1 and "RELAY_HEALTH_PORTS=18880,18881,18882" in args,
+         f"rc={rc} run_count={run_count} args={args.strip()[:160]}")
+
     print("=== PROBE FAILURE (EACH PORT PROBED ONCE) ===")
     if curl_args.exists():
         curl_args.unlink()
@@ -339,26 +407,37 @@ def main() -> int:
     rc, stdout, stderr = capture_guard(tmp, "guard")
     curl_count = len(curl_args.read_text(encoding="utf-8").splitlines()) if curl_args.exists() else 0
     line("probe failure is fatal", rc != 0, f"rc={rc}")
-    line("default health set probed once (18881 only)", curl_count == 1, f"curl_calls={curl_count}")
-    line("default spec does not expect agent port",
-         not any("18880" in ln for ln in curl_args.read_text(encoding="utf-8").splitlines())
-         if curl_args.exists() else False)
-
-    print("=== AGENT GROUP EXPLICIT RE-ENABLE ===")
-    enabled_spec = mutated_spec(tmp, "agent_enabled", enable_agent_group, prefix="spec")
-    rc, stdout, stderr = capture_guard(tmp, "plan", spec_override=enabled_spec)
-    line("agent-enabled spec accepted", rc == 0 and "RELAY_HEALTH_PORTS=18880,18881" in stdout,
-         f"rc={rc}")
-    (tmp / "curl_mode").write_text("200", encoding="utf-8")
-    set_state(tmp, good_state())
-    if curl_args.exists():
-        curl_args.unlink()
-    rc, stdout, stderr = capture_guard(tmp, "probe", spec_override=enabled_spec)
-    curl_count = len(curl_args.read_text(encoding="utf-8").splitlines()) if curl_args.exists() else 0
     curls = curl_args.read_text(encoding="utf-8") if curl_args.exists() else ""
-    line("agent-enabled probe checks both ports",
-         rc == 0 and curl_count == 2 and "18880" in curls and "18881" in curls,
-         f"rc={rc} curl_calls={curl_count}")
+    line("default three-group health set probed once each", curl_count == 3,
+         f"curl_calls={curl_count}")
+    line("default spec probes agent/colab/kaggle in order",
+         all(p in curls for p in ("18880", "18881", "18882"))
+         and curls.index("18880") < curls.index("18881") < curls.index("18882"),
+         f"curls={curls.strip()!r}")
+
+    print("=== LEGIT SUBSET ACCEPTANCE (18880 agent / 18881 colab / 18882 kaggle) ===")
+    subset_cases = [
+        ("colab_only", colab_only_group, "18881"),
+        ("agent_colab", enable_agent_group, "18880,18881"),
+        ("colab_kaggle", colab_kaggle_groups, "18881,18882"),
+        ("all_three", _set_ports_three, "18880,18881,18882"),
+    ]
+    for name, mutate, want_ports in subset_cases:
+        subset_spec = mutated_spec(tmp, name, mutate, prefix="spec")
+        rc, stdout, stderr = capture_guard(tmp, "plan", spec_override=subset_spec)
+        line(f"legit subset {name} accepted",
+             rc == 0 and f"RELAY_HEALTH_PORTS={want_ports}" in stdout, f"rc={rc}")
+        (tmp / "curl_mode").write_text("200", encoding="utf-8")
+        set_state(tmp, good_state())
+        if curl_args.exists():
+            curl_args.unlink()
+        rc, stdout, stderr = capture_guard(tmp, "probe", spec_override=subset_spec)
+        curls = curl_args.read_text(encoding="utf-8") if curl_args.exists() else ""
+        want_count = len(want_ports.split(","))
+        line(f"legit subset {name} probes exactly its ports",
+             rc == 0 and len(curls.splitlines()) == want_count
+             and all(f":{p}/" in curls for p in want_ports.split(",")),
+             f"rc={rc} curls={curls.strip()!r}")
 
     print("=== MANUAL BYPASS MARKER ===")
     rc_no, _, err_no = capture_guard(tmp, "manual-plan")

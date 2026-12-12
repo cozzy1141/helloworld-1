@@ -31,11 +31,12 @@
   },
   "env": {
     "HOME": "/home/bridge",
-    "RELAY_HEALTH_PORTS": "18881"
+    "RELAY_HEALTH_PORTS": "18880,18881,18882"
   },
   "notes": [
-    "2026-11-28 C6（reports/closeout-small-items-20261128.md）：agent 组 18880/19001 随 executors/agent.json 删除已停用；默认只期待 colab 组 18881/19002。",
-    "显式恢复 agent 组：env.RELAY_HEALTH_PORTS 改回 \"18880,18881\"、probes.health_urls 补回 http://127.0.0.1:18880/v1/health，并恢复 executors/agent.json（docs/relay-groups.md 第 6 节）。守卫只接受 18881 或 18880,18881 这两种精确组合，health_urls 必须与端口一一对应。"
+    "2026-12-13 实况：bridge-relay 单进程同时托管 18880(agent)、18881(colab)、18882(kaggle/leased 组 B) 三组，canonical 随实况期待这三个健康端口（docs/relay-groups.md 第 6 节；组 B 见 reports/leased-runtime-20261203.md）。",
+    "2026-11-28 C6 曾随 executors/agent.json 删除停用 agent 组（reports/closeout-small-items-20261128.md）；2026-12-13 实况 agent 组已重新在线（恢复步骤见 docs/relay-groups.md 第 6 节）。若只跑部分组，canonical 改回对应升序子集（18881、18880,18881、18881,18882）即可。",
+    "守卫只接受 18880/18881/18882 的升序子集且必须含基线 colab 组 18881；未知端口、重复/乱序、缺 18881、health_urls 与端口不一一对应均 SPEC-REJECT。临时停用某组仍需要对应端口真实监听（health_urls 逐项探活），不存在通配/放宽。"
   ],
   "entrypoint": "/usr/local/bin/entrypoint",
   "cmd": ["relay"],
@@ -56,7 +57,9 @@
     "home": "/home/bridge",
     "token_glob": "$HOME/.config/bridge/*.token",
     "health_urls": [
-      "http://127.0.0.1:18881/v1/health"
+      "http://127.0.0.1:18880/v1/health",
+      "http://127.0.0.1:18881/v1/health",
+      "http://127.0.0.1:18882/v1/health"
     ],
     "expected_http": 200
   },

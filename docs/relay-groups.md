@@ -18,6 +18,9 @@ bridge executor relay -all
   └─ group 18881  token=colab.token  backend 19002  members=[colab]
 ```
 
+18882 是 leased 运行时组 B（kaggle/modelscope/generic），与常驻的 agent/colab
+组同进程托管；2026-12-13 实况为三组同时在线（见第 6 节）。
+
 ## 2. 为什么这样做
 
 - 合并的是**进程/容器**，不是**信任域**：agent 的稳定 token 与 colab 的轮换
@@ -122,15 +125,21 @@ bridge dash \
 
 ## 6. 策略与迁移
 
-合并模式要求 **主 relay 也走策略目录**。当前控制面的策略目录只有 colab 组
-（18881/19002）：2026-11-28 C6 已删除 agent.json，18880/19001 组停用
-（reports/closeout-small-items-20261128.md）。**新部署不需要 agent 策略**。
+合并模式要求 **主 relay 也走策略目录**。2026-11-28 C6 曾删除 agent.json 停用
+agent 组（18880/19001，reports/closeout-small-items-20261128.md）；2026-12-13
+控制面实况是同一进程托管 **18880(agent) + 18881(colab) + 18882(kaggle/leased
+组 B)** 三组，canonical 重建规格（`deploy/watchdog/canonical/relay-rebuild-spec.json`）
+按这三组期待健康端口。
+
+canonical 的 `RELAY_HEALTH_PORTS` 与 `probes.health_urls` 只接受 18880/18881/
+18882 的**升序子集且必须包含基线 colab 组 18881**（`18881`、`18880,18881`、
+`18881,18882`、`18880,18881,18882`），health_urls 必须逐项对应；未知端口、
+重复/乱序、缺 18881、端口与 URL 错位都会被守卫 `SPEC-REJECT`，没有通配/放宽。
 
 下面这一段是**显式恢复 agent 组**的步骤（不是合并模式的前置条件）；恢复后
 relay 会在该组注册成功时打 `WARN REGISTER agent 组` 提示核查（internal/relay/relay.go），
-属预期行为，校验不变。恢复前把 canonical 重建规格的 `RELAY_HEALTH_PORTS` 与
-`probes.health_urls` 同时加回 18880（`deploy/watchdog/canonical/relay-rebuild-spec.json` 的
-notes 里有两种合法组合，守卫只接受那两种）：
+属预期行为，校验不变。若只跑部分组，把 canonical 规格的 `RELAY_HEALTH_PORTS`
+与 `probes.health_urls` 一起改成对应子集（不要只改一处）：
 
 ```bash
 cp deploy/executors/agent.json.example ~/.config/bridge/executors/agent.json
