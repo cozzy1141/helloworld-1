@@ -33,11 +33,38 @@ T3 等效、有资格处理），只在 ``small_sample`` 里留痕。判定输�
   ``observations`` / ``deaths`` / ``events``；
 * 条目显式声明 ``probe_eligible`` / ``small_sample`` = true。
 
-生成器侧契约（``~/bin/survival-tiers.py`` 不在本仓库，改造需控制面配合）：
-每个账号条目请写出样本数 ``n``（死亡/存活观测条数）；小样本账号要么给
-``n``，要么直接写 ``probe_eligible: true``。两者都不给时加载器无据可依，
-只能靠 ``rotation`` 的“可服务 < min_serving 时 T4 兜底认领”兜底（见
-``rotation.tier_fallback_allowed``），档位仍会把该账号钉在 T4 上。
+样本数契约（TIER-CONTRACT-20261212）
+-----------------------------------
+生成器（控制面 ``~/bin/survival-tiers.py``，**不在本仓库**）实际写出的格式
+（2026-12-12 14:17 现场核实）把样本数放在**顶层** ``stats``，而 ``tiers`` 仍是
+扁平的 ``slug -> "T3"``：
+
+.. code-block:: json
+
+    {
+      "updated_at": "2026-12-12T14:17:05Z",
+      "tiers": {"primary": "T4", "cozzy1141": "T3"},
+      "stats": {
+        "primary":   {"n": 88, "note": "recomputed"},
+        "cozzy1141": {"n": 1,  "note": "small-sample keep"}
+      }
+    }
+
+旧加载器只看条目内部字段，于是这种文件永远读到 ``samples={}`` —— 契约不一致
+导致 4651 的小样本解除钉死根本没触发。现在两者都认（任一即可）：
+
+1. **现行格式（顶层 stats，必须支持）**：``stats.<slug>.n``（别名同
+   ``SAMPLE_KEYS``），可选 ``stats.<slug>.probe_eligible``；
+2. **条目内联格式（向后兼容）**：``tiers.<slug>`` 为对象时读
+   ``tier`` + ``n`` / ``probe_eligible``，或 ``tiers`` 为列表时读每项；
+3. **显式新格式（可选，生成器可逐步迁移）**：顶层
+   ``"samples": {"<slug>": <n>}`` 与 ``"probe_eligible": ["<slug>", ...]``
+   或 ``{"<slug>": true}``。
+
+生成器侧最小配套改动（控制面，lane 无 SSH，需人执行）：现行 ``stats`` 已经
+写了 ``n``，**不改也能生效**；建议额外在每个 ``stats.<slug>`` 里加
+``"probe_eligible": <bool>``（无样本/样本不足时为 true），并在日志里打印
+``small-sample keep`` 的账号名，便于核对。
 """
 
 from __future__ import annotations
@@ -80,6 +107,20 @@ SAMPLE_KEYS: tuple[str, ...] = (
 
 #: 条目里可显式声明“探针级/小样本”的键（生成器可直接标注，无需给数字）。
 PROBE_KEYS: tuple[str, ...] = ("probe_eligible", "small_sample")
+
+#: 顶层“每账号统计”容器键。现行控制面生成器把样本数写在 ``stats.<slug>.n``，
+#: 而 ``tiers`` 仍是扁平的 ``slug -> "T3"``（TIER-CONTRACT-20261212）。
+STATS_CONTAINER_KEYS: tuple[str, ...] = ("stats", "accounts")
+
+#: 顶层“每账号样本数”映射键（可选新格式：``{"<slug>": <n>}``）。
+TOP_SAMPLES_KEYS: tuple[str, ...] = ("samples", "sample_counts", "sample_sizes")
+
+#: 顶层“探针级账号”列表/映射键（可选新格式）。
+TOP_PROBE_KEYS: tuple[str, ...] = (
+    "probe_eligible",
+    "probe_eligible_accounts",
+    "small_sample_accounts",
+)
 
 #: 只有 T4 会被小样本规则解除钉死（T1/T2/T3 保持原样：保守，不动既有排序）。
 DEMOTABLE_SMALL_SAMPLE_TIERS: frozenset[str] = frozenset({"T4"})
@@ -164,24 +205,81 @@ def _entry_samples(value: dict[str, Any]) -> int | None:
     return None
 
 
+def _probe_flag(raw: Any) -> bool:
+    """把 ``probe_eligible`` 一类的值归一成布尔（bool/数字/字符串都认）。"""
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    if isinstance(raw, str):
+        return raw.strip().lower() in {"1", "true", "yes", "on", "probe"}
+    return False
+
+
 def _entry_probe(value: dict[str, Any]) -> bool:
     """条目是否显式声明“探针级/小样本”（``probe_eligible``/``small_sample``）。"""
-    for key in PROBE_KEYS:
-        raw = value.get(key)
-        if isinstance(raw, bool):
-            if raw:
-                return True
-        elif isinstance(raw, (int, float)) and raw:
-            return True
-        elif isinstance(raw, str) and raw.strip().lower() in {
-            "1",
-            "true",
-            "yes",
-            "on",
-            "probe",
-        }:
-            return True
-    return False
+    return any(_probe_flag(value.get(key)) for key in PROBE_KEYS)
+
+
+def _extract_top_level_counts(
+    payload: dict[str, Any],
+) -> tuple[dict[str, int], set[str]]:
+    """读**顶层**统计里的每账号样本数与探针标记。
+
+    兼容：
+
+    * 现行生成器格式：``stats: {"<slug>": {"n": 1, "note": "small-sample keep"}}``
+      （``accounts`` 同义）；
+    * 可选新格式：``samples: {"<slug>": <n>}``；
+    * 可选新格式：``probe_eligible: ["<slug>", ...]`` 或 ``{"<slug>": true}``。
+
+    非账号键（例如 ``stats.total`` 这类汇总指标，或 ``"T4"`` 档位映射）忽略。
+    """
+    samples: dict[str, int] = {}
+    probe: set[str] = set()
+    for container_key in STATS_CONTAINER_KEYS:
+        container = payload.get(container_key)
+        if not isinstance(container, dict):
+            continue
+        for name, value in container.items():
+            if not isinstance(name, str) or not name:
+                continue
+            if normalize_tier(name):
+                # 形如 ``{"T4": {...}}`` 的档位映射，不是账号条目。
+                continue
+            if isinstance(value, dict):
+                count = _entry_samples(value)
+                if count is not None:
+                    samples.setdefault(name, count)
+                if _entry_probe(value):
+                    probe.add(name)
+            elif isinstance(value, (int, float)) and not isinstance(value, bool):
+                samples.setdefault(name, max(0, int(value)))
+    for key in TOP_SAMPLES_KEYS:
+        container = payload.get(key)
+        if not isinstance(container, dict):
+            continue
+        for name, value in container.items():
+            if not isinstance(name, str) or not name:
+                continue
+            if isinstance(value, bool):
+                if value:
+                    probe.add(name)
+                continue
+            count = _entry_samples({"n": value})
+            if count is not None:
+                samples.setdefault(name, count)
+    for key in TOP_PROBE_KEYS:
+        container = payload.get(key)
+        if isinstance(container, dict):
+            for name, value in container.items():
+                if isinstance(name, str) and name and _probe_flag(value):
+                    probe.add(name)
+        elif isinstance(container, (list, tuple, set)):
+            for name in container:
+                if isinstance(name, str) and name:
+                    probe.add(name)
+    return samples, probe
 
 
 def _iter_entries(tiers_field: Any) -> Iterator[tuple[str, str, int | None, bool]]:
@@ -317,6 +415,15 @@ def load_tiers(
             samples.setdefault(name, count)
         if probe:
             probe_names.add(name)
+    # 顶层统计（现行生成器的 ``stats.<slug>.n``）：这才是 2026-12-12 现场文件
+    # 真正写样本数的地方；条目内联字段优先，顶层值只补缺（TIER-CONTRACT-20261212）。
+    # 只收录已出现在 ``tiers`` 里的账号：无档位的账号本来就不受门控，不需要
+    # 靠样本数“解除钉死”，不把噪声扩到快照之外。
+    top_samples, top_probe = _extract_top_level_counts(payload)
+    for name, count in top_samples.items():
+        if name in raw_tiers:
+            samples.setdefault(name, count)
+    probe_names |= {name for name in top_probe if name in raw_tiers}
     # 小样本 T4 解除钉死（TIER-SMALL-SAMPLE-FIX-20261212）：样本不足时档位推断
     # 不成立，钉在 T4 等于“永不运行 → 永无样本”的冷启动死循环。这类账号按未知
     # 档位处理（T3 等效、有资格），只在 small_sample 里留痕。
@@ -357,8 +464,11 @@ __all__ = [
     "MIN_TIER_SAMPLE_N",
     "PROBE_KEYS",
     "SAMPLE_KEYS",
+    "STATS_CONTAINER_KEYS",
     "TIER_ORDER",
     "TIERS_PATH_ENV",
+    "TOP_PROBE_KEYS",
+    "TOP_SAMPLES_KEYS",
     "TierSnapshot",
     "default_tiers_path",
     "load_tiers",

@@ -324,5 +324,149 @@ class Incident20261212Test(unittest.TestCase):
         self.assertEqual(creates[0].role, rot.ROLE_ACTIVE)
 
 
+class RealTiersFileContractTest(unittest.TestCase):
+    """TIER-CONTRACT-20261212：控制面生成器**现行**文件格式（顶层 ``stats``）。
+
+    2026-12-12 14:17 重算后的真实结构：``tiers`` 是扁平 ``slug -> "T3"``，
+    样本数 ``n`` 在顶层 ``stats.<slug>.n``（小样本带 ``note: small-sample keep``，
+    tier 保持 prev）。旧加载器只看条目内部字段，于是读到 ``samples={}``，
+    4651 的小样本解除钉死完全没生效——本组用例锁定这个契约。
+    """
+
+    REAL_1417 = {
+        "updated_at": NOW,
+        "tiers": {
+            "primary": "T4",
+            "cozzy1178": "T4",
+            "cozzy1180": "T4",
+            "cozzy1141": "T3",
+            "cozzy1147": "T3",
+            "cozzy1148": "T3",
+            "cozzy1149": "T3",
+            "cozzy1163": "T3",
+            "cozzy1174": "T3",
+        },
+        "stats": {
+            "primary": {"n": 88, "note": "bootstrap failures, measured"},
+            "cozzy1178": {"n": 40, "note": "bootstrap failures, measured"},
+            "cozzy1180": {"n": 7, "note": "measured"},
+            "cozzy1141": {"n": 1, "note": "small-sample keep"},
+            "cozzy1147": {"n": 2, "note": "small-sample keep"},
+            "cozzy1148": {"n": 0, "note": "small-sample keep"},
+            "cozzy1149": {"n": 1, "note": "small-sample keep"},
+            "cozzy1163": {"n": 0, "note": "small-sample keep"},
+            "cozzy1174": {"n": 2, "note": "small-sample keep"},
+        },
+    }
+    SMALL = ("cozzy1141", "cozzy1147", "cozzy1148", "cozzy1149", "cozzy1163", "cozzy1174")
+    REAL_T4 = ("primary", "cozzy1178", "cozzy1180")
+
+    def _payload(self, tiers: dict[str, str] | None = None) -> dict:
+        payload = json.loads(json.dumps(self.REAL_1417))
+        if tiers:
+            payload["tiers"].update(tiers)
+        return payload
+
+    def test_top_level_stats_are_read(self):
+        snap = load(self._payload())
+        self.assertEqual(snap.reason, "ok")
+        self.assertEqual(snap.sample_for("cozzy1148"), 0)
+        self.assertEqual(snap.sample_for("cozzy1147"), 2)
+        self.assertEqual(snap.sample_for("primary"), 88)
+        for slug in self.SMALL:
+            self.assertTrue(snap.is_small_sample(slug), slug)
+        for slug in self.REAL_T4:
+            self.assertFalse(snap.is_small_sample(slug), slug)
+
+    def test_stats_aggregates_are_ignored(self):
+        payload = self._payload()
+        payload["stats"]["total"] = {"accounts": 9, "serviceable": 2}
+        payload["stats"]["generated_in_ms"] = 12
+        snap = load(payload)
+        self.assertNotIn("total", snap.samples)
+        self.assertNotIn("generated_in_ms", snap.samples)
+        self.assertEqual(snap.sample_for("cozzy1141"), 1)
+
+    def test_small_sample_t4_from_real_format_is_not_pinned(self):
+        # 符合“generator 再写 T4”的情形：只要样本数在顶层 stats 里，
+        # 小样本 T4 必须被解除钉死（否则 4651 的修复永远不触发）。
+        payload = self._payload({slug: "T4" for slug in self.SMALL})
+        snap = load(payload)
+        for slug in self.SMALL:
+            self.assertEqual(snap.tier_for(slug), "", slug)
+            self.assertTrue(snap.is_small_sample(slug), slug)
+            self.assertEqual(snap.small_sample[slug], "T4", slug)
+
+    def test_real_t4_from_real_format_stays_gated(self):
+        snap = load(self._payload())
+        for slug in self.REAL_T4:
+            self.assertEqual(snap.tier_for(slug), "T4", slug)
+        views = [
+            acc(slug, f"colab-{i}", tier=snap.tier_for(slug), tier_samples=snap.sample_for(slug))
+            for i, slug in enumerate(self.REAL_T4)
+        ]
+        chosen, rows = rot.pick_account(NOW, cfg_pool(), views, [])
+        self.assertIsNone(chosen, "真 T4（n 足够）池已达标时必须仍被门控")
+        self.assertTrue(all(row["blocked_by"] == "tier" for row in rows))
+
+    def test_real_format_pool_recovers_without_real_t4(self):
+        snap = load(self._payload({slug: "T4" for slug in self.SMALL}))
+        slugs = list(self.REAL_1417["tiers"])
+        views = [view_from_snapshot(snap, slug, f"colab-{i}") for i, slug in enumerate(slugs)]
+        plan = rot.plan(NOW, cfg_pool(), views, [])
+        creates = [a for a in plan.actions if isinstance(a, rot.CreateLease)]
+        self.assertEqual(len(creates), 1, "池空时必须能拉起一台")
+        self.assertIn(creates[0].account, set(self.SMALL), "应优先小样本（探针级），不用真 T4")
+        probe_rows = [
+            row for row in plan.candidates if row["slug"] == creates[0].account
+        ]
+        self.assertTrue(probe_rows and probe_rows[0]["probe_eligible"])
+
+    def test_real_format_below_min_serving_still_falls_back_to_real_t4(self):
+        # 只剩真 T4 可用且池低于 min_serving：仍必须兜底，不让池空转。
+        snap = load(self._payload())
+        views = [
+            acc(slug, f"colab-{i}", tier=snap.tier_for(slug), tier_samples=snap.sample_for(slug))
+            for i, slug in enumerate(self.REAL_T4)
+        ]
+        self.assertTrue(rot.tier_fallback_allowed(cfg_pool(), views, []))
+        chosen, rows = rot.pick_account(NOW, cfg_pool(), views, [], allow_t4=True)
+        self.assertIsNotNone(chosen, "池低于 min_serving 时真 T4 兜底仍生效")
+        self.assertTrue(any(row.get("tier_fallback") for row in rows))
+
+    def test_explicit_new_format_samples_and_probe_list(self):
+        # 可选新契约：顶层 samples + probe_eligible 列表，tiers 仍是扁平字符串。
+        snap = load(
+            {
+                "updated_at": NOW,
+                "tiers": {"a": "T4", "b": "T4", "c": "T3"},
+                "samples": {"a": 0, "b": 5, "c": 1},
+                "probe_eligible": ["a"],
+            }
+        )
+        self.assertEqual(snap.tier_for("a"), "")
+        self.assertTrue(snap.is_small_sample("a"))
+        self.assertEqual(snap.tier_for("b"), "T4", "n=5 达到阈值，仍是真 T4")
+        self.assertFalse(snap.is_small_sample("b"))
+        self.assertEqual(snap.tier_for("c"), "T3", "非 T4 档位不受小样本规则影响")
+
+    def test_entry_level_count_wins_over_top_level(self):
+        snap = load(
+            {
+                "updated_at": NOW,
+                "tiers": {"a": {"tier": "T4", "n": 40}},
+                "stats": {"a": {"n": 0, "note": "stale"}},
+            }
+        )
+        self.assertEqual(snap.sample_for("a"), 40)
+        self.assertEqual(snap.tier_for("a"), "T4")
+
+    def test_stats_without_tiers_does_not_fabricate_probe_accounts(self):
+        snap = load({"updated_at": NOW, "stats": {"a": {"n": 0}}})
+        self.assertFalse(snap.available)
+        self.assertEqual(snap.samples, {})
+        self.assertFalse(snap.is_small_sample("a"))
+
+
 if __name__ == "__main__":
     unittest.main()
