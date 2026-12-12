@@ -3100,12 +3100,13 @@ class RotationController:
                 blocked[category] = blocked.get(category, 0) + 1
             logger.warning(
                 "rotation eligibility account=%s backend=%s eligible=%s reason=%s "
-                "remaining_s=%d starts_24h=%s/%s hours_24h=%.2f/%.2f failures=%s "
-                "cooldown_s=%d backoff_s=%d death_backoff_s=%d short_claim_s=%d",
+                "blocked_by=%s remaining_s=%d starts_24h=%s/%s hours_24h=%.2f/%.2f "
+                "failures=%s cooldown_s=%d backoff_s=%d death_backoff_s=%d short_claim_s=%d",
                 row.get("slug") or "",
                 row.get("backend") or "",
                 "true" if ok else "false",
                 reason,
+                row.get("blocked_by") or "-",
                 max(
                     _rem(row.get("cooldown_until")),
                     _rem(row.get("backoff_until")),

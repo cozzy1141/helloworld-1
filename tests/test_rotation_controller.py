@@ -286,6 +286,26 @@ class ControllerTest(unittest.TestCase):
         self.assertTrue(any(isinstance(a, rot.CreateLease) for a in plan.actions))
         self.assertNotIn("rotation eligibility account=", "\n".join(logs.output))
 
+    def test_tier_gated_accounts_named_in_eligibility_log(self):
+        """全池 T4 时日志必须写“档位门控”，而不是只说“没有可用账号”。"""
+        write_config(self.config_path, pool={"min_serving": 2})
+        tiers_path = self.dir / "survival-tiers.json"
+        tiers_path.write_text(
+            json.dumps(
+                {"updated_at": NOW, "tiers": {"primary": "T4", "cozzy1141": "T4"}}
+            )
+        )
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        ctl = self._controller(FakeLeaseManager([]), tiers_path=tiers_path)
+        with self.assertLogs("colab_lab.rotation", level="WARNING") as logs:
+            ctl.tick(NOW)
+        text = "\n".join(logs.output)
+        self.assertIn("rotation eligibility account=primary", text)
+        self.assertIn("eligible=false", text)
+        self.assertIn("档位门控", text)
+        self.assertIn("blocked_by=tier", text)
+        self.assertIn("rotation eligibility stuck accounts=2 blocked=2", text)
+
     def test_account_views_apply_tier_file(self):
         tiers_path = self.dir / "survival-tiers.json"
         tiers_path.write_text(

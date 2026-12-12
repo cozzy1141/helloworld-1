@@ -42,7 +42,7 @@ Lane：`fix/pool-eligibility-logging-20261212`
      `pool_replace_no_account` / `pool_no_account` 之一。
 - 每个账号一行，字段为：
   `account`（账号 slug，非邮箱）、`backend`、`eligible`、
-  `reason`、`remaining_s`、`starts_24h/budget_starts_24h`、
+  `reason`、`blocked_by`、`remaining_s`、`starts_24h/budget_starts_24h`、
   `hours_24h/budget_hours_24h`、`failures`、`cooldown_s`、`backoff_s`、
   `death_backoff_s`、`short_claim_s`；随后一行汇总
   `stuck accounts=N blocked=M reasons=...`。
@@ -98,7 +98,7 @@ Lane：`fix/pool-eligibility-logging-20261212`
 新增/更新用例：
 
 - `tests/test_rotation_controller.py`：资格行逐账号输出、900s 限频、
-  能选中账号时不误报；
+  能选中账号时不误报、全池 T4 时日志直接写 `blocked_by=tier`；
 - `tests/test_rotation_tiers.py`：全 T4 时候选行 `ok=False` +
   `blocked_by=tier`，T3 存在时只标记被丢弃的 T4；
 - `tests/test_executor_lease.py`：终态收敛成功、新鲜失败跳过、
@@ -108,14 +108,14 @@ Lane：`fix/pool-eligibility-logging-20261212`
 
 | 运行 | 结果 |
 | --- | --- |
-| 相关 11 个测试文件 | `541 passed, 29 subtests passed` |
+| 相关 11 个测试文件 | `543 passed, 29 subtests passed` |
 | 基线（`565b3d9`，全量） | `25 failed, 1687 passed, 8 skipped` |
 | 合并后 beta（`4974f75`，全量） | `25 failed, 1716 passed, 8 skipped` |
 
 全量 25 个失败与基线**逐条同名**，全部是环境缺依赖类
 （`mcp_server_colab_exec` 缺失、`test_env_report` 主机断言等），
-没有新增失败。本 lane 新增 11 个测试方法；其中控制器 3 个方法同时被
-`ControllerTest` 与 `ChurnP0ControllerTest` 继承，实际收集为 14 条。
+没有新增失败。本 lane 新增 12 个测试方法；其中控制器 4 个方法同时被
+`ControllerTest` 与 `ChurnP0ControllerTest` 继承，实际收集为 16 条。
 通过数 1687 → 1716 的差额同时包含本 lane 与合并前另一 lane（`0050b52`）
 新增用例，不单独归因。
 
