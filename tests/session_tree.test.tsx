@@ -42,7 +42,7 @@ test("acceptance #3 — the tree renders the branch and its summary", () => {
   assert.match(html, /data-testid="tree-branch"/);
   // The current leaf is on the new branch.
   assert.match(html, /data-leaf="true"/);
-  assert.match(html, /1 branch point/);
+  assert.match(html, /1 个分支/);
 });
 
 test("empty session renders an explicit empty state", () => {

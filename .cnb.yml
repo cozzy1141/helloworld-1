@@ -11,10 +11,9 @@
 #   - actions/checkout 与 actions/setup-node 无对应 step：CNB 自动拉取代码，运行环境用 docker.image: node:22。
 #   - CNB 无 GITHUB_OUTPUT；主 JS 一致性检查 stage 前先准备 /tmp/cnb-github-output 临时文件，原检查命令不变。
 #   - 密钥只写变量名、不写值：imports 指向 https://cnb.cool/stickland.top/cnb-keys/-/blob/main/envs.yaml。
-#     该仓库目前只有 CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID；LOG_QUERY_KEY 尚无。
+#     该仓库含 CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID，LOG_QUERY_KEY 已于 2026-12-11 补齐。
 #     deploy-ci.sh:10 与 verify_online.sh:5 均有硬性 `: "${LOG_QUERY_KEY:?}"`。
-#     翻译时照常从 imports 引用该变量，未绕过守卫；首次 CNB 运行预计在该守卫处停止，
-#     需补齐 LOG_QUERY_KEY 后复验。Cloudflare token 到位只能保证 wrangler 相关步骤。
+#     翻译时照常从 imports 引用该变量，未绕过守卫。
 #   - 原「打开刷新 PR」用 peter-evans/create-pull-request@v6（GitHub API）。CNB 无该 action，
 #     改用流水线内置 CNB_TOKEN 调 CNB OpenAPI POST /{repo}/-/pulls，
 #     仓库/API 地址用内置变量 CNB_REPO_SLUG / CNB_API_ENDPOINT；不调 GitHub API、不写任何 token 值。

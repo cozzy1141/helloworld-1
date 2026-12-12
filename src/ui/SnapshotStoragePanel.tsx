@@ -100,7 +100,7 @@ export interface SnapshotPanelSource {
 }
 
 const READ_ONLY_KEY_POLICY =
-  "密钥来源 OA_SECRET_SOURCE（默认 vault）；密钥明文不进入本面板。";
+  "密钥来源 OA_SECRET_SOURCE（默认 vault，本面板不改变）；密钥明文不读入面板、不渲染、不落 localStorage。";
 
 const ENCRYPTION_LABELS: Record<SnapshotStorageInfo["encryption"], string> = {
   none: "未加密：快照 JSON 明文写入 KV（无信封）",
@@ -231,7 +231,7 @@ export async function loadSnapshotVaultPanelModel(
       records: [],
       selected: null,
       error: null,
-      note: "快照存储未接入，只读。",
+      note: "快照存储未接入本宿主：面板只读，未创建也未打开任何存储连接。",
     };
   }
 
@@ -242,7 +242,7 @@ export async function loadSnapshotVaultPanelModel(
       records: [],
       selected: null,
       error: null,
-      note: "vault 未解锁，未读取密文；请在密钥区解锁。",
+      note: "vault 未解锁：不读取密文信封。解锁入口由 vault 解锁 UI 提供，本面板不自建解锁流程。",
     };
   }
 
@@ -290,7 +290,7 @@ export async function loadSnapshotVaultPanelModel(
         records: [],
         selected: null,
         error: null,
-        note: "vault 未解锁，读取被拒；请解锁后重试。",
+        note: "vault 未解锁：读取被拒（SNAPSHOT_LOCKED），不读取密文信封。",
       };
     }
     const rawMessage = error instanceof Error ? error.message : String(error);
@@ -316,7 +316,7 @@ export function initialSnapshotPanelModel(source: SnapshotPanelSource = {}): Sna
     records: [],
     selected: null,
     error: null,
-    note: "正在读取快照…",
+    note: "正在只读读取快照元数据…",
   };
 }
 

@@ -162,7 +162,7 @@ async function typeIntoComposer(win: any, text: string): Promise<void> {
 
 async function sendPrompt(win: any, text: string): Promise<void> {
   await typeIntoComposer(win, text);
-  const send = findButton(win, "Send");
+  const send = findButton(win, "发送");
   assert.ok(send, "Send button not found while idle");
   await click(win, send);
 }
@@ -339,8 +339,9 @@ test("Q4 live: pre-turn entry compaction persists + steering queues and delivers
         "slow stream first chunk",
       );
 
-      const steerButton = findButton(dom.win, "Steer");
-      assert.ok(steerButton, "Composer must expose Steer while running (isRunning wired to real generation state)");
+      // The running composer's primary action is "追加" (steer) by default.
+      const steerButton = findButton(dom.win, "追加");
+      assert.ok(steerButton, "Composer must expose the steer action while running (isRunning wired to real generation state)");
 
       await typeIntoComposer(dom.win, "OA_Q4_STEER_FACT_42");
       await click(dom.win, steerButton);

@@ -166,7 +166,7 @@ async function sendAndCatch(h: Harness, text: string, expectedCount: number): Pr
     textSetter?.call(textarea, text);
     textarea.dispatchEvent(new win.Event("input", { bubbles: true }));
   });
-  const send = (Array.from(win.document.querySelectorAll("button")) as any[]).find((button) => (button.textContent ?? "").trim() === "Send");
+  const send = (Array.from(win.document.querySelectorAll("button")) as any[]).find((button) => (button.textContent ?? "").trim() === "发送");
   assert.ok(send, "Send button present");
   await react.act(async () => {
     send!.dispatchEvent(new win.MouseEvent("click", { bubbles: true }));

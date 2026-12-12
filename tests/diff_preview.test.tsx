@@ -78,8 +78,8 @@ test("DiffPreview renders all three files and accepts-by-default", () => {
   assert.match(html, /src\/a\.js/);
   assert.match(html, /src\/b\.js/);
   assert.match(html, /src\/c\.js/);
-  assert.match(html, /3 files selected/);
-  assert.match(html, /Apply 3 files/);
+  assert.match(html, /已选 3\/3 个文件/);
+  assert.match(html, /应用 3 个文件/);
   assert.match(html, /data-testid="diff-accept-all"/);
   assert.match(html, /data-testid="diff-reject"/);
   assert.match(html, /data-testid="diff-hunk"/);
@@ -89,8 +89,8 @@ test("DiffPreview honours initial decisions in the footer count", () => {
   const html = renderToStaticMarkup(
     <DiffPreview changes={threeChanges} decisions={{ "src/b.js": false }} />,
   );
-  assert.match(html, /2\/3 files selected/);
-  assert.match(html, /Apply 2 files/);
+  assert.match(html, /已选 2\/3 个文件/);
+  assert.match(html, /应用 2 个文件/);
   assert.match(html, /data-path="src\/b.js" data-accepted="false"/);
 });
 
@@ -121,15 +121,15 @@ test("OA-GAPQ3-R1: preview tracks a host-owned array mutated in place (same iden
   };
   try {
     await render();
-    assert.match(rootEl.textContent ?? "", /No changes\./);
+    assert.match(rootEl.textContent ?? "", /暂无改动/);
     changes.push({ path: "notes/sentinel.md", oldText: "alpha sentinel\n", newText: "beta sentinel\n" });
     await render();
     assert.equal(rootEl.querySelectorAll('[data-testid="diff-file"]').length, 1, "pushed change must render without identity change");
-    assert.match(rootEl.textContent ?? "", /1 file/);
+    assert.match(rootEl.textContent ?? "", /1 个文件/);
     assert.match(rootEl.textContent ?? "", /beta sentinel/);
     changes.splice(0, changes.length);
     await render();
-    assert.match(rootEl.textContent ?? "", /No changes\./, "spliced-away change must disappear from the preview");
+    assert.match(rootEl.textContent ?? "", /暂无改动/, "spliced-away change must disappear from the preview");
   } finally {
     await react.act(async () => { root.unmount(); });
     for (const [key, descriptor] of saved) {

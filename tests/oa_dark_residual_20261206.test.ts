@@ -34,7 +34,7 @@ import { readFileSync, existsSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { OA_THEME_PALETTE, hslSaturation } from "../src/ui/theme.ts";
+import { OA_THEME_PALETTE } from "../src/ui/theme.ts";
 
 const require = createRequire(import.meta.url);
 const { JSDOM } = require("jsdom") as {
@@ -98,10 +98,17 @@ function hexesOf(html: string): string[] {
   return [...new Set((html.match(/#[0-9a-fA-F]{6}\b|#[0-9a-fA-F]{3}\b/g) ?? []).map((h) => h.toLowerCase()))];
 }
 
-test("R1: /container + /lab templates contain no S>0.35 hex and only palette values", () => {
+/** Relative chroma (max-min)/255 — threshold matches the v2 palette ceiling. */
+function chroma(hex: string): number {
+  const h = hex.replace("#", "");
+  const channels = [0, 2, 4].map((i) => parseInt(h.slice(i, i + 2), 16));
+  return (Math.max(...channels) - Math.min(...channels)) / 255;
+}
+
+test("R1: /container + /lab templates contain only restrained palette values", () => {
   for (const [name, html] of Object.entries(HTML)) {
-    const bad = hexesOf(html).filter((h) => hslSaturation(h.length === 4 ? h : h) > 0.35);
-    assert.deepEqual(bad, [], `${name} still has high-saturation colors: ${bad.join(", ")}`);
+    const bad = hexesOf(html).filter((h) => chroma(h) > 0.25);
+    assert.deepEqual(bad, [], `${name} still has high-chroma colors: ${bad.join(", ")}`);
     for (const h of hexesOf(html)) {
       assert.ok(PALETTE_VALUES.has(h), `${name} color ${h} is not an OA_THEME_PALETTE value`);
     }
@@ -181,8 +188,8 @@ test("R3: boot resolution in jsdom — stored choice wins, else system preferenc
 test("R4: /lab embedded demo templates follow prefers-color-scheme with palette values", () => {
   const lab = HTML.lab;
   assert.ok(lab.includes("@media (prefers-color-scheme:dark)"), "lab demo templates must follow system scheme");
-  assert.ok(lab.includes("--demo-btn:#4f6f6a") && lab.includes("--demo-btn:#93b3ad"), "static demo button tokens must be palette accent values");
-  assert.ok(lab.includes("--demo-accent:#4f6f6a") && lab.includes("--demo-accent:#93b3ad"), "vite demo accent tokens must be palette accent values");
+  assert.ok(lab.includes("--demo-btn:#38695f") && lab.includes("--demo-btn:#80b7ac"), "static demo button tokens must be palette accent values");
+  assert.ok(lab.includes("--demo-accent:#38695f") && lab.includes("--demo-accent:#80b7ac"), "vite demo accent tokens must be palette accent values");
   assert.ok(!lab.includes("linear-gradient(135deg,#0f2027"), "old saturated demo gradient must be gone");
 });
 

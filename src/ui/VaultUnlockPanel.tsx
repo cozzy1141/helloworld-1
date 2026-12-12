@@ -48,7 +48,7 @@ import {
 
 /** Always-visible notice. Must contain the non-recoverable loss statement. */
 export const VAULT_PANEL_NOTICE =
-  "口令仅存本页，刷新即失效且不可恢复。";
+  "口令只在本页内存中，刷新或关闭即丢失，丢失不可恢复。";
 
 export const VAULT_UNAVAILABLE_TEXT = VAULT_UNAVAILABLE_CODE;
 
@@ -133,10 +133,10 @@ function statusLine(snapshot: VaultSessionSnapshot, source: SecretSource): strin
       // disabled; the vault source states the handle is missing but the
       // credential path stays fail-closed on vault.
       return source === "env"
-        ? `${VAULT_UNAVAILABLE_TEXT} · env 回滚态`
-        : `${VAULT_UNAVAILABLE_TEXT} · 凭据路径保持锁定`;
+        ? `${VAULT_UNAVAILABLE_TEXT}（本部署未启用 vault 源：env 回滚态）`
+        : `${VAULT_UNAVAILABLE_TEXT}（vault 源已启用但未拿到句柄，fail-closed）`;
     case "unlocked":
-      return `已解锁 · ${minutesOf(snapshot.idleTimeoutMs)} 分钟后锁定`;
+      return `已解锁 · 空闲 ${minutesOf(snapshot.idleTimeoutMs)} 分钟自动锁定`;
     case "timed-out":
       return "已超时锁定 · 需要重新输入口令";
     case "locked":
@@ -400,8 +400,8 @@ export function VaultUnlockPanel(props: VaultUnlockPanelProps): ReactElement {
       {unavailable ? (
         <span data-testid="vault-unlock-hint" style={HINT_STYLE}>
           {source === "env"
-            ? "env 回滚态，凭据走环境变量。"
-            : "未接入 vault，凭据路径保持锁定。"}
+            ? "本部署为 env 回滚态（显式 OA_SECRET_SOURCE=env）：口令面板不显示，凭据走环境变量读取，未启用 vault。未静默改写。"
+            : "未拿到 vault 句柄：口令面板不显示，凭据路径保持 vault 默认（fail-closed，不回退 env、未静默改写）。"}
         </span>
       ) : null}
 

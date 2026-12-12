@@ -99,12 +99,23 @@ function realJsonl(id: string, texts: string[]): string {
   return manager.toJsonl();
 }
 
-function recentRows(win: any): Array<{ id: string; title: string; index: number }> {
+function recentRows(win: any): Array<{ id: string; title: string; index: number; active: boolean }> {
   return Array.from(win.document.querySelectorAll('[data-testid^="recent-task-"]') as Element[]).map((node) => ({
     id: node.getAttribute("data-session-id") ?? "",
     title: node.textContent ?? "",
     index: Number((node.getAttribute("data-testid") ?? "").replace("recent-task-", "")),
+    active: node.getAttribute("data-active") === "true",
   }));
+}
+
+/**
+ * Durable (history-layer) rows only. The wave3 shell registers the current
+ * boot session in the recents list on mount (so the sidebar can never claim
+ * "no sessions" while the main pane holds one); that session is flagged
+ * data-active and is not part of the durable history layer this test asserts on.
+ */
+function durableRows(win: any) {
+  return recentRows(win).filter((row) => !row.active);
 }
 
 function historyKeys(win: any): string[] {
@@ -182,7 +193,7 @@ test("real DOM: list / restore / delete work against the history layer when the 
 
       /* 1. list — rows exist although the mirror was empty */
       const listed = recentRows(dom.win);
-      assert.deepEqual(listed.map((row) => row.id), ["hist-b", "hist-a"], "durable sessions listed, newest first");
+      assert.deepEqual(durableRows(dom.win).map((row) => row.id), ["hist-b", "hist-a"], "durable sessions listed, newest first");
       assert.equal(dom.win.document.querySelector('[data-testid="recent-empty"]'), null);
 
       /* 2. restore — click the durable-only row, it really opens */
@@ -223,7 +234,7 @@ test("real DOM: list / restore / delete work against the history layer when the 
       await app.reload();
       assert.equal(recentRows(dom.win).some((row) => row.id === "hist-b"), false, "deleted session does not resurrect");
       assert.equal(historyKeys(dom.win).includes(victimKey), false);
-      assert.deepEqual(recentRows(dom.win).map((row) => row.id), ["hist-a"], "the untouched session survived");
+      assert.deepEqual(durableRows(dom.win).map((row) => row.id), ["hist-a"], "the untouched session survived");
     } finally {
       await app.unmount();
     }

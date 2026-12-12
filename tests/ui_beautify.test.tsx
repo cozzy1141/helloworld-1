@@ -91,7 +91,7 @@ test("fresh shell shows an honest empty state instead of seeded demo content", a
     ]) {
       assert.ok(!html.includes(fake), `fake/dead surface still rendered: ${fake}`);
     }
-    for (const honest of ["empty-state", "recent-empty", "session-tree-empty", "配置模型与网关"]) {
+    for (const honest of ["empty-state", "recent-empty", "session-tree-empty", "未配置网关地址和 API key"]) {
       assert.ok(html.includes(honest), `honest surface missing: ${honest}`);
     }
   } finally {

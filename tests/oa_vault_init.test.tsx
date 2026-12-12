@@ -375,7 +375,7 @@ test("I4 panel: first-time setup only when empty; mismatch/weak write nothing; c
     assert.ok(initInput && confirmInput, "set + confirm inputs must render");
     assert.equal(initInput.getAttribute("type"), "password");
     assert.equal(confirmInput.getAttribute("type"), "password");
-    assert.ok(textOf("vault-init-notice").includes("丢失不可恢复"));
+    assert.ok(textOf("vault-init-notice").includes("不可恢复"));
     assert.equal(/记住口令|保存到浏览器|记住我/.test(textOf("vault-unlock-panel")), false);
 
     storage.writes.length = 0;

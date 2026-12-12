@@ -54,9 +54,40 @@ const AUX_VARS = [
   "--oa-error", "--oa-error-bg", "--oa-error-border", "--oa-highlight",
 ];
 
-function isPureGray(hex: string): boolean {
+const PALETTE_VALUES = new Set(
+  [...Object.values(OA_THEME_PALETTE.light), ...Object.values(OA_THEME_PALETTE.dark)]
+    .filter((value) => value.startsWith("#"))
+    .map((value) => value.toLowerCase()),
+);
+
+/**
+ * v2 palette (cba52ef): the neutral ladder is a warm cream (light) / deep
+ * slate (dark) tint rather than a pure-gray ramp, so "is gray" is expressed as
+ * "low chroma + one shared hue family" instead of exact channel equality.
+ */
+function rgbOf(hex: string): [number, number, number] {
   const h = hex.replace("#", "");
-  return h.slice(0, 2) === h.slice(2, 4) && h.slice(2, 4) === h.slice(4, 6);
+  return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
+}
+
+/** Relative chroma: (max channel - min channel) / 255 — 0 is a pure gray. */
+function chroma(hex: string): number {
+  const [r, g, b] = rgbOf(hex);
+  return (Math.max(r, g, b) - Math.min(r, g, b)) / 255;
+}
+
+function hue(hex: string): number {
+  const [r, g, b] = rgbOf(hex).map((v) => v / 255);
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const delta = max - min;
+  if (delta === 0) return 0;
+  let h: number;
+  if (max === r) h = ((g - b) / delta) % 6;
+  else if (max === g) h = (b - r) / delta + 2;
+  else h = (r - g) / delta + 4;
+  h *= 60;
+  return h < 0 ? h + 360 : h;
 }
 
 test("resolution: stored choice wins, otherwise system preference", () => {
@@ -112,12 +143,17 @@ test("applyOaTheme stamps <html> dataset + colorScheme and tolerates missing DOM
   assert.equal(applyOaTheme("dark", undefined), "dark");
 });
 
-test("palette: neutrals are pure grays, auxiliaries are low-saturation, text pairs >= 4.5:1", () => {
+test("palette: tinted neutrals share one hue family, auxiliaries stay low-chroma, text pairs >= 4.5:1", () => {
   for (const theme of ["light", "dark"] as const) {
     const p = OA_THEME_PALETTE[theme];
-    for (const name of GRAY_VARS) assert.ok(isPureGray(p[name]), `${theme} ${name} must be grayscale: ${p[name]}`);
+    for (const name of GRAY_VARS) {
+      assert.ok(chroma(p[name]) <= 0.2, `${theme} ${name} is not a restrained neutral (chroma ${chroma(p[name]).toFixed(3)}): ${p[name]}`);
+    }
+    const hues = GRAY_VARS.map((name) => hue(p[name]));
+    const spread = Math.max(...hues) - Math.min(...hues);
+    assert.ok(spread <= 12, `${theme} neutral hues drift across ${spread.toFixed(1)}° (> 12°): ${GRAY_VARS.map((n, i) => `${n}=${hues[i].toFixed(0)}°`).join(", ")}`);
     for (const name of AUX_VARS) {
-      assert.ok(hslSaturation(p[name]) <= 0.35, `${theme} ${name} saturation ${hslSaturation(p[name]).toFixed(2)} > 0.35: ${p[name]}`);
+      assert.ok(chroma(p[name]) <= 0.25, `${theme} ${name} chroma ${chroma(p[name]).toFixed(3)} > 0.25: ${p[name]}`);
     }
     const pairs: Array<[string, string]> = [
       ["--oa-text", "--oa-surface"], ["--oa-text", "--oa-bg"], ["--oa-text", "--oa-surface-2"],
@@ -139,7 +175,7 @@ test("palette: neutrals are pure grays, auxiliaries are low-saturation, text pai
   }
   // The emitted stylesheet carries every token for both themes.
   assert.match(OA_THEME_CSS, /:root\[data-theme="dark"\]/);
-  assert.match(OA_THEME_CSS, /\.wb-app\[data-theme="dark"\]/);
+  assert.match(OA_THEME_CSS, /\.oa-app\[data-theme="dark"\]/);
   for (const theme of ["light", "dark"] as const) {
     for (const [name, value] of Object.entries(OA_THEME_PALETTE[theme])) {
       assert.ok(OA_THEME_CSS.includes(`${name}: ${value}`), `CSS missing ${name}: ${value} (${theme})`);
@@ -194,11 +230,11 @@ test("boot shell + CSP: inline theme scripts are hash-aligned, colors are palett
     }
     const hexes = html.match(/#[0-9a-fA-F]{6}\b/g) ?? [];
     for (const hex of hexes) {
-      assert.ok(hslSaturation(hex) <= 0.35, `${page} saturated boot color ${hex}`);
+      assert.ok(PALETTE_VALUES.has(hex.toLowerCase()), `${page} boot color ${hex} is not an OA_THEME_PALETTE value`);
     }
   }
   const index = readFileSync(repoFile("public/index.html"), "utf8");
-  for (const expected of ["#111111", "#f4f4f4", "#93b3ad", "#4f6f6a", "#ababab", "#5c5c5c"]) {
+  for (const expected of ["#0d1620", "#f6f2e9", "#80b7ac", "#38695f", "#9daec0", "#6c6556"]) {
     assert.ok(index.includes(expected), `index boot shell missing ${expected}`);
   }
   assert.ok(!index.includes("#5ae6a0") && !index.includes("#2563eb"), "old saturated boot colors must be gone");
@@ -261,8 +297,8 @@ test("SSR: shell renders with a light default and the theme toggle", async () =>
     const html = renderToStaticMarkup(createElement(Wave3App, { services }));
     assert.match(html, /data-testid="theme-toggle"/);
     assert.match(html, /data-theme-value="light"/);
-    assert.ok(html.includes("--oa-bg: #111111"), "dark tokens present in style block");
-    assert.ok(html.includes("--oa-bg: #f4f4f4"), "light tokens present in style block");
+    assert.ok(html.includes("--oa-bg: #0d1620"), "dark tokens present in style block");
+    assert.ok(html.includes("--oa-bg: #f6f2e9"), "light tokens present in style block");
     assert.ok(html.includes("深色"), "toggle offers dark in light theme");
   } finally {
     services.ticker.stop();

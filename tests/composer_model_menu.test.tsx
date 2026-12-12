@@ -134,18 +134,16 @@ function click(win: any, element: Element): Promise<void> {
   });
 }
 
-function byText(win: any, selector: string, text: string): Element {
-  const found = (Array.from(win.document.querySelectorAll(selector)) as Element[]).find((node) =>
-    (node.textContent ?? "").trim().includes(text),
-  );
-  assert.ok(found, `${selector} containing ${text} not found`);
-  return found as Element;
-}
-
-async function chooseMenuModel(win: any, label: string): Promise<void> {
+/**
+ * The v2 composer has ONE model picker (the catalog list, keyed by
+ * `provider/modelId`) instead of preset chips, so select by model id.
+ */
+async function chooseMenuModel(win: any, modelKey: string): Promise<void> {
   await click(win, win.document.querySelector('[data-testid="model-selector"]') as Element);
   assert.ok(win.document.querySelector('[data-testid="model-menu"]'), "model menu did not open");
-  await click(win, byText(win, '[data-testid="model-menu"] button', label));
+  const row = win.document.querySelector(`[data-testid="model-menu"] [data-model-id="${modelKey}"]`);
+  assert.ok(row, `model row ${modelKey} not found in the picker`);
+  await click(win, row as Element);
   assert.equal(win.document.querySelector('[data-testid="model-menu"]'), null, "menu did not close after selection");
 }
 
@@ -157,7 +155,13 @@ async function sendPrompt(win: any, text: string): Promise<void> {
     setter?.call(textarea, text);
     textarea.dispatchEvent(new win.Event("input", { bubbles: true }));
   });
-  await click(win, byText(win, "button", "Send"));
+  // Exact match: the empty-state onboarding has a "3 发送消息" button that a
+  // substring match would grab instead of the composer's submit.
+  const submit = (Array.from(win.document.querySelectorAll("button")) as HTMLButtonElement[]).find(
+    (button) => (button.textContent ?? "").trim() === "发送",
+  );
+  assert.ok(submit, "composer submit button not found");
+  await click(win, submit);
 }
 
 test("Composer presets resolve to real registry models and only overwrite provider/model", () => {
@@ -229,12 +233,16 @@ test("switching the Composer menu changes the upstream model field and keeps x-o
 
       const selector = dom.win.document.querySelector('[data-testid="model-selector"]');
       assert.match(selector?.textContent ?? "", /Auto/);
-      await chooseMenuModel(dom.win, "Max");
+      await chooseMenuModel(dom.win, "deepseek/deepseek-v4-pro");
       assert.match(dom.win.document.querySelector('[data-testid="model-selector"]')?.textContent ?? "", /Max/);
+      // The picker itself reflects the upstream model the next turn will use.
+      await click(dom.win, dom.win.document.querySelector('[data-testid="model-selector"]') as Element);
       assert.equal(
-        (dom.win.document.querySelector('[data-testid="model-select"]') as HTMLSelectElement).value,
-        "deepseek/deepseek-v4-pro",
+        dom.win.document.querySelector('[data-testid="model-menu"] [data-model-id="deepseek/deepseek-v4-pro"]')?.getAttribute("data-active"),
+        "true",
+        "active model row is marked in the picker",
       );
+      await click(dom.win, dom.win.document.querySelector('[data-testid="model-selector"]') as Element);
       assert.deepEqual(loadSettings(), {
         provider: "deepseek",
         modelId: "deepseek-v4-pro",
@@ -253,7 +261,7 @@ test("switching the Composer menu changes the upstream model field and keeps x-o
       assert.equal(first.envelope.headers[OPENCODE_SESSION_HEADER], SESSION_ID);
       await waitFor(() => (dom.win.document.body.textContent ?? "").includes("OK"), "first turn to finish");
 
-      await chooseMenuModel(dom.win, "Auto");
+      await chooseMenuModel(dom.win, `${DEFAULT_PROVIDER}/${DEFAULT_MODEL_ID}`);
       assert.equal(loadSettings().modelId, DEFAULT_MODEL_ID);
       assert.equal(loadSettings().provider, DEFAULT_PROVIDER);
       assert.equal(loadSettings().apiKey, KEY);

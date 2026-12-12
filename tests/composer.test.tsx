@@ -40,7 +40,7 @@ test("Composer renders a plain send composer when idle", () => {
     <Composer queues={queues} isRunning={false} storageKey={false} onSend={() => {}} />,
   );
   assert.equal(html.includes("composer-abort"), false);
-  assert.match(html, />Send</);
+  assert.match(html, />发送</);
 });
 
 test("IndexedDB persistence degrades to a no-op without indexedDB", async () => {

@@ -194,7 +194,7 @@ async function sendPrompt(win: any, text: string): Promise<void> {
     textarea.dispatchEvent(new win.Event("input", { bubbles: true }));
   });
   const send = (Array.from(win.document.querySelectorAll("button")) as HTMLButtonElement[]).find(
-    (b) => (b.textContent ?? "").trim() === "Send",
+    (b) => (b.textContent ?? "").trim() === "发送",
   );
   assert.ok(send, "Send button not found");
   await click(win, send);
@@ -280,7 +280,7 @@ test("generation failure exposes Retry that re-sends the same prompt and clears 
 
       const retryButton = dom.win.document.querySelector('[data-testid="generation-retry"]') as HTMLButtonElement;
       assert.ok(retryButton, "Retry entry must exist in the error phase");
-      assert.match(retryButton.textContent ?? "", /Retry/);
+      assert.match(retryButton.textContent ?? "", /重试/);
       assert.equal(dom.win.document.querySelector('[data-testid="generation-stop"]'), null, "no Stop in the error phase");
 
       await click(dom.win, retryButton);
@@ -308,7 +308,7 @@ test("generation failure exposes Retry that re-sends the same prompt and clears 
       );
       const stopButton = dom.win.document.querySelector('[data-testid="generation-stop"]') as HTMLButtonElement;
       assert.ok(stopButton, "Stop entry must exist while streaming");
-      assert.match(stopButton.textContent ?? "", /Stop/);
+      assert.match(stopButton.textContent ?? "", /停止生成/);
       assert.equal(dom.win.document.querySelector('[data-testid="generation-retry"]'), null, "no Retry while streaming");
 
       await click(dom.win, stopButton);

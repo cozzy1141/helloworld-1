@@ -933,8 +933,11 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
             updatedAt: Date.now(),
             jsonl: serializeSessionExport(manager, { title: "未命名会话" }),
           };
+          // Mirror-only: the sidebar must show the pane's session, but an empty
+          // unnamed boot session must not enter the durable history layer — it
+          // would add one dead record per fresh visit. The first real turn (or
+          // 新建任务) persists it durably through saveActiveSession.
           sessionStore.save(record);
-          void history.save(record, { secrets: activeSecretValues() });
         }
         setSessions(sessionStore.list().length > 0 ? sessionStore.list() : snapshot.summaries);
         if (snapshot.corrupt.length > 0) {
@@ -1625,7 +1628,16 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
   const activeModelKey = `${settings.provider}/${settings.modelId}`;
   const model = `${presetLabel} · ${activeModelKey}`;
   const gatewayReady = settings.baseUrl.trim().length > 0;
-  const keyReady = Boolean(settings.apiKey.trim()) || vaultStatus === "unlocked" || deploymentSecretSource === "env";
+  // A vault source can be callable without a VaultSession: hosts may inject a
+  // credential resolver directly (no session/store wiring). Send must not be
+  // gated shut in that deployment; fail-closed still applies — a locked
+  // resolver or a non-vault source never counts as ready.
+  const injectedVaultReady = Boolean(
+    services.credentialResolver &&
+    services.credentialResolver.source === "vault" &&
+    !services.credentialResolver.locked,
+  );
+  const keyReady = Boolean(settings.apiKey.trim()) || vaultStatus === "unlocked" || injectedVaultReady || deploymentSecretSource === "env";
   const composerReady = gatewayReady && keyReady;
   const composerReason = !gatewayReady && !keyReady
     ? "未配置网关地址和 API key"

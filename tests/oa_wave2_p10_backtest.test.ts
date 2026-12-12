@@ -281,7 +281,7 @@ test("panel renders the honest copy and tab-bound status labels", async () => {
   await wake(store, { queues: queue, tasks: taskSink }, { now: clock.now });
 
   const html = renderToStaticMarkup(createElement(CronPanel, { store, now: clock.now }));
-  assert.match(html, /页关了不运行/);
+  assert.match(html, /关闭标签页即停止/);
   assert.match(html, /catch-up running/);
   assert.match(html, /missed \(tab closed\)/);
   assert.match(html, /missed 1 run while closed/);
@@ -526,7 +526,7 @@ test("all cron files state the page must stay open; no background claims", () =>
     );
   }
 
-  assert.match(sourceOf("src/ui/CronPanel.tsx"), /页关了不运行/);
+  assert.match(sourceOf("src/ui/CronPanel.tsx"), /关闭标签页即停止/);
   assert.match(sourceOf("src/cron/wake.ts"), /60s ticker/);
   assert.equal(describeSchedule({ ...makeSchedule(), missedRuns: 0 }, T0).honestyLabel, "runsWhileClosed: false — page closed = no run");
 });

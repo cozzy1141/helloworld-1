@@ -181,7 +181,7 @@ async function sendPrompt(win: any, text: string): Promise<void> {
     setter?.call(textarea, text);
     textarea.dispatchEvent(new win.Event("input", { bubbles: true }));
   });
-  const send = findButton(win, "Send");
+  const send = findButton(win, "发送");
   assert.ok(send, "Send button not found while idle");
   await click(win, send);
 }
