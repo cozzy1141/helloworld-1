@@ -287,19 +287,46 @@ def _lane_text(value, limit):
     return s, truncated
 
 
+def _lane_dir_contained(lane_id):
+    """Return the lane dir only if it is a real dir directly under the inbox root.
+
+    lane_id 的正则已经挡掉 ../ 和绝对路径；这里再挡符号链接逃逸：预先存在的
+    <root>/<lane_id> 指向 root 外（或指向 root 内别的 lane）时返回 None。
+    """
+    lane_dir = os.path.join(LANE_INBOX_ROOT, lane_id)
+    try:
+        if os.path.islink(lane_dir) or not os.path.isdir(lane_dir):
+            return None
+        root_real = os.path.realpath(LANE_INBOX_ROOT)
+        if os.path.realpath(lane_dir) != os.path.join(root_real, lane_id):
+            return None
+    except OSError:
+        return None
+    return lane_dir
+
+
 def _lane_events(lane_dir):
-    """[(seq, kind, ts_compact, path)] for event files (ignore dotfiles)."""
+    """[(seq, kind, ts_compact, path)] for regular event files (no symlinks)."""
     out = []
     try:
         names = os.listdir(lane_dir)
+        lane_real = os.path.realpath(lane_dir)
     except OSError:
         return out
     for name in names:
         m = LANE_EVENT_RE.match(name)
         if not m:
             continue
-        out.append((int(m.group(1)), m.group(2), m.group(3),
-                    os.path.join(lane_dir, name)))
+        path = os.path.join(lane_dir, name)
+        # 符号链接/非常规文件都不算事件：避免读取 root 外的文件。
+        try:
+            if os.path.islink(path) or not os.path.isfile(path):
+                continue
+            if os.path.dirname(os.path.realpath(path)) != lane_real:
+                continue
+        except OSError:
+            continue
+        out.append((int(m.group(1)), m.group(2), m.group(3), path))
     out.sort(key=lambda row: (row[0], row[3]))
     return out
 
@@ -350,10 +377,26 @@ def lane_notify(args):
     lane_dir = os.path.join(LANE_INBOX_ROOT, lane_id)
     try:
         os.makedirs(lane_dir, mode=0o700, exist_ok=True)
+        if _lane_dir_contained(lane_id) is None:
+            return text_result(
+                "lane_notify: lane dir escapes inbox root (symlink/not a dir): %s"
+                % lane_id, True)
         lock_path = os.path.join(lane_dir, ".lock")
-        with open(lock_path, "a+") as lockf:
+        # O_NOFOLLOW：预置的 .lock 符号链接不能把我们带出 lane 目录。
+        try:
+            lock_fd = os.open(lock_path,
+                              os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        except OSError as e:
+            return text_result("lane_notify: unsafe lock file for %s: %s"
+                               % (lane_id, e), True)
+        with os.fdopen(lock_fd, "a+") as lockf:
             fcntl.flock(lockf.fileno(), fcntl.LOCK_EX)
             try:
+                # 拿锁后再核一次：防止 makedirs 与 open 之间被换成符号链接。
+                if _lane_dir_contained(lane_id) is None:
+                    return text_result(
+                        "lane_notify: lane dir escapes inbox root (symlink): %s"
+                        % lane_id, True)
                 existing = _lane_events(lane_dir)
                 by_seq = {row[0]: row for row in existing}
                 dedup = False
@@ -370,6 +413,10 @@ def lane_notify(args):
 
                 now = time.time()
                 rate_path = os.path.join(lane_dir, ".rate.json")
+                if os.path.islink(rate_path):
+                    return text_result(
+                        "lane_notify: unsafe rate file for %s (symlink)" % lane_id,
+                        True)
                 stamps = []
                 try:
                     raw = _lane_read_json(rate_path).get("ts") or []

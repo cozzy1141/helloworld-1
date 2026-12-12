@@ -37,10 +37,15 @@ MAX_CONN = 24
 # 在 codeg 沙箱文件系统执行（无 /work、非租约 host），pi-remote 会话误选后
 # Gate0 假死。租约侧已有 Pi 原生 terminal 执行面，这两个工具对远端会话
 # 只产生错误落点，故在 relay 层从 tools/list 摘除并拒绝 tools/call。
+# 2026-12-13（LANE-NOTIFY-TOOLSET）：workspace_control_bash 也列入默认封禁。
+# 聚合器默认仍会暴露它（WORKSPACE_ALLOW_CONTROL_BASH 默认开），但 lane 工具集
+# 要求控制面 bash 保持封禁；两处是叠加关系，relay 在后，以 relay 名单为准。
+# lane_notify 不在名单里（只写固定 inbox，必须对 lane 放行）。
 # CODEG_MCP_RELAY_BLOCKED_TOOLS 逗号分隔覆盖名单；置空字符串关闭过滤。
 BLOCKED_TOOLS = frozenset(
     t.strip() for t in os.environ.get(
-        "CODEG_MCP_RELAY_BLOCKED_TOOLS", "workspace_bash,workspace_sync"
+        "CODEG_MCP_RELAY_BLOCKED_TOOLS",
+        "workspace_bash,workspace_sync,workspace_control_bash"
     ).split(",") if t.strip()
 )
 MAX_LINE = 16 * 1024 * 1024

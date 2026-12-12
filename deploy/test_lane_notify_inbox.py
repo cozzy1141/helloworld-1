@@ -197,6 +197,111 @@ class LaneNotifyTest(unittest.TestCase):
         dups = [w for w in report["warnings"] if w["type"] == "duplicate-seq"]
         self.assertEqual(len(dups), 1, report["warnings"])
 
+    # 注册与事件文件格式 ---------------------------------------------------
+    def test_lane_notify_registered_in_lane_toolset(self):
+        """lane_notify 必须出现在聚合器对外工具集里，三件套不得被放回来。"""
+        names = [t["name"] for t in ws.WORKSPACE_TOOLS]
+        self.assertIn("lane_notify", names)
+        self.assertIn("lane_notify", ws.WORKSPACE_NAMES)
+        tool = [t for t in ws.WORKSPACE_TOOLS if t["name"] == "lane_notify"][0]
+        self.assertEqual(tool["inputSchema"]["properties"]["kind"]["enum"],
+                         list(ws.LANE_KINDS))
+        # 退役/封禁的工具不能因为本次注册被放回聚合器工具集。
+        self.assertNotIn("workspace_bash", names)
+        self.assertNotIn("workspace_sync", names)
+        self.assertEqual(ws.RETIRED_WORKSPACE_TOOLS,
+                         {"workspace_bash", "workspace_sync"})
+
+    def test_event_file_name_and_payload_fields(self):
+        out = self.notify("start", summary="started")
+        lane_dir = Path(self.root) / LANE
+        names = self.events()
+        self.assertEqual(len(names), 1)
+        self.assertRegex(names[0], r"^1-start-\d{8}T\d{6}Z\.json$")
+        doc = json.loads((lane_dir / names[0]).read_text())
+        self.assertEqual(doc["v"], 1)
+        self.assertEqual(doc["lane_id"], LANE)
+        self.assertEqual(doc["external_id"], EXT)
+        self.assertEqual(doc["seq"], 1)
+        self.assertEqual(doc["kind"], "start")
+        self.assertEqual(doc["marker"], "LANE-NOTIFY-INBOX-START")
+        self.assertEqual(doc["summary"], "started")
+        self.assertFalse(doc["summary_truncated"])
+        self.assertEqual(doc["trace"], TRACE)
+        self.assertEqual(doc["branch"], "fix/lane-notify-inbox-20261212")
+        self.assertEqual(doc["commit"], "abc1234")
+        self.assertEqual(doc["ts_compact"] + ".json",
+                         names[0].split("-", 2)[2])
+        for key in ("ts", "host", "path"):
+            if key == "path":
+                continue
+            self.assertTrue(doc.get(key), key)
+        self.assertEqual(out["path"], str(lane_dir / names[0]))
+
+    # 路径收紧：符号链接逃逸 -----------------------------------------------
+    def test_symlink_lane_dir_escape_rejected(self):
+        os.makedirs(self.root)
+        outside = os.path.join(self._tmp.name, "outside")
+        os.makedirs(outside)
+        os.symlink(outside, os.path.join(self.root, "evil"))
+        res = ws.handle_workspace_tool(
+            "lane_notify", {"lane_id": "evil", "kind": "start",
+                            "external_id": EXT})
+        self.assertTrue(res.get("isError"), res)
+        self.assertIn("escapes inbox root", res["content"][0]["text"])
+        self.assertEqual(os.listdir(outside), [])
+
+    def test_symlink_to_other_lane_rejected(self):
+        self.notify("start")
+        os.symlink(os.path.join(self.root, LANE),
+                   os.path.join(self.root, "alias"))
+        res = ws.handle_workspace_tool(
+            "lane_notify", {"lane_id": "alias", "kind": "start",
+                            "external_id": EXT})
+        self.assertTrue(res.get("isError"), res)
+        self.assertIn("escapes inbox root", res["content"][0]["text"])
+        self.assertEqual(len(self.events()), 1)
+
+    def test_symlink_lock_file_rejected(self):
+        lane_dir = Path(self.root) / LANE
+        lane_dir.mkdir(parents=True)
+        outside = Path(self._tmp.name) / "outside-lock"
+        outside.write_text("untouched")
+        os.symlink(outside, lane_dir / ".lock")
+        res = ws.handle_workspace_tool(
+            "lane_notify", {"lane_id": LANE, "kind": "start",
+                            "external_id": EXT})
+        self.assertTrue(res.get("isError"), res)
+        self.assertIn("unsafe lock file", res["content"][0]["text"])
+        self.assertEqual(outside.read_text(), "untouched")
+        self.assertEqual(self.events(), [])
+
+    def test_symlink_rate_file_rejected(self):
+        lane_dir = Path(self.root) / LANE
+        lane_dir.mkdir(parents=True)
+        (lane_dir / ".lock").touch()
+        outside = Path(self._tmp.name) / "outside-rate"
+        outside.write_text('{"ts": []}')
+        os.symlink(outside, lane_dir / ".rate.json")
+        res = ws.handle_workspace_tool(
+            "lane_notify", {"lane_id": LANE, "kind": "start",
+                            "external_id": EXT})
+        self.assertTrue(res.get("isError"), res)
+        self.assertIn("unsafe rate file", res["content"][0]["text"])
+        self.assertEqual(outside.read_text(), '{"ts": []}')
+        self.assertEqual(self.events(), [])
+
+    def test_symlink_event_file_ignored(self):
+        self.notify("start")
+        lane_dir = Path(self.root) / LANE
+        outside = Path(self._tmp.name) / "outside-event"
+        outside.write_text(json.dumps({"external_id": EXT, "seq": 9}))
+        os.symlink(outside, lane_dir / "9-start-20260101T000000Z.json")
+        # 符号链接不算已有 seq：不读取、不删、也不让 seq 走错。
+        out = self.notify("done")
+        self.assertEqual(out["seq"], 2)
+        self.assertTrue(outside.exists())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
