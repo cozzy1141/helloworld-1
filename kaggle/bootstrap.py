@@ -64,13 +64,15 @@ RELAY_URL = os.environ.get(
     "BRIDGE_RELAY_URL", "wss://code.stickland.top/v1/tunnel/register-kaggle"
 )
 NAME = os.environ.get("BRIDGE_NAME", "kaggle")
-#: serve 注册名解析：explicit env > claim lease_id 派生 > claim meta backend
-#: （显式映射，仅 env/secrets 通道）> 现默认。派生规则与
-#: harness/kaggle_lease.py:register_name_from_lease_id 逐字镜像（本文件单文件
-#: 独立运行，不能 import harness）：一等池 claim lease_id 形如
-#: <owner>/bridge-kaggle-<slug>-<slot+1>-<stamp>，统一派生裸 kaggle
-#: （执行端 19020 只认此名）；探针形态（slug/id 含独立 probe 段，或已是
-#: kaggle-<name> 裸名）仍保留原名，同 lease 重启同名、重启不换名。
+#: serve 注册名解析：explicit env > claim 显式 register_name > claim lease_id
+#: 派生 > claim meta backend（显式映射，仅 env/secrets 通道）> 现默认。
+#: 默认派生规则与 harness/kaggle_lease.py:register_name_from_lease_id 逐字镜像
+#: （本文件单文件独立运行，不能 import harness）：一等池 claim lease_id 形如
+#: <owner>/bridge-kaggle-<slug>-<slot+1>-<stamp>，默认统一派生裸 kaggle
+#: （执行端只认 kaggle 的单后端部署）；控制面开启多槽位注册名后，claim 会带
+#: 显式 register_name（kaggle-balsercamps[-N]），bootstrap 直接采用，使
+#: 19018/19020-19023 各槽位端口都有对应隧道。探针形态（slug/id 含独立 probe
+#: 段，或已是 kaggle-<name> 裸名）仍保留原名，同 lease 重启同名、重启不换名。
 DEFAULT_REGISTER_NAME = "kaggle"
 CLAIM_BACKEND_TO_REGISTER_NAME = {"kaggle": "kaggle"}
 _KERNEL_SLUG_RE = re.compile(r"^bridge-kaggle-([a-z0-9][a-z0-9_-]*)-(\d+)-(\d{8}T\d{6})$")
@@ -164,6 +166,27 @@ CLAIM_LEASE_ID = ""
 #: 证据来源标签：lease_source=claim|env|fallback；name_source=env|claim|fallback。
 CLAIM_LEASE_SOURCE = "fallback"
 CLAIM_NAME_SOURCE = "fallback"
+
+#: bridge serve 瞬时退出重试：Kaggle 队列最长可达 8h，kernel 因 relay 策略刚好
+#: 未热加载而秒退时，直接判死会白白烧掉一次 starts 配额并重新排队。这里在
+#: in-process 退避重试几次（只对“启动后立即退出”生效，正常运行后退出仍走
+#: 既有接班路径，不掩盖真故障）。
+SERVE_RETRY_ATTEMPTS = max(1, int(_env_float(("BRIDGE_SERVE_RETRY_ATTEMPTS",), 3)))
+SERVE_RETRY_BASE_S = max(0.0, _env_float(("BRIDGE_SERVE_RETRY_BASE_S",), 5.0))
+SERVE_RETRY_MAX_S = max(SERVE_RETRY_BASE_S, _env_float(("BRIDGE_SERVE_RETRY_MAX_S",), 60.0))
+#: serve 立即退出判定窗口（秒）；与 start_bridge 既有的 2s 探测保持一致。
+SERVE_START_PROBE_S = max(0.0, _env_float(("BRIDGE_SERVE_START_PROBE_S",), 2.0))
+#: 心跳时回显 serve 日志里与拨入/拒绝/隧道关闭相关的行，供控制面按 kernel
+#: 日志定位“kernel 活着但 executor 没挂上 relay”的原因。
+SERVE_EVIDENCE_MAX_LINES = max(1, int(_env_float(("BRIDGE_SERVE_EVIDENCE_MAX_LINES",), 8)))
+_SERVE_EVIDENCE_RE = re.compile(
+    r"REGISTER|REGISTER-REPLACED|DISCONNECT|reject|refused|空载|lease|upgrade|"
+    r"error|timeout|connect|tunnel|closed|shutdown|eof",
+    re.I,
+)
+#: token 形长串（hex/base64/urlsafe）脱敏；路径/URL 含分隔符不会被整段命中。
+_EVIDENCE_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]{40,}(?![A-Za-z0-9_.-])")
+_SERVE_TAIL = {"offset": 0}
 
 DEFAULT_ARTIFACT_CACHE = "/work/.cache/bridge/artifacts"
 DEFAULT_ARTIFACT_MANIFEST = "/work/.colab-lab/manifest.json"
@@ -297,14 +320,21 @@ def claim_config(url: str, nonce: str, backend: str, timeout: int = 20) -> dict:
 def register_name_from_claim(meta: dict | None, environ=None) -> tuple[str, str]:
     """解析 serve 注册名，返回 ``(name, name_source)``。
 
-    优先级：env ``BRIDGE_NAME`` 显式设置 > claim lease_id 派生（dataset
-    通道，每租约唯一名）> claim meta backend（映射表，env/secrets 通道
-    遗留兼容）> 现默认。只读公开字段，不接触 relay token / nonce。
+    优先级：env ``BRIDGE_NAME`` 显式设置 > env ``BRIDGE_CLAIM_REGISTER_NAME``
+    > claim meta ``register_name``（控制面多槽位显式下发）> claim lease_id
+    派生（dataset 通道，旧 claim 无显式名时）> claim meta backend（映射表，
+    env/secrets 通道遗留兼容）> 现默认。只读公开字段，不接触 relay token。
     """
     env = os.environ if environ is None else environ
     explicit = str(env.get("BRIDGE_NAME") or "").strip()
     if explicit:
         return explicit, "env"
+    explicit_claim = str(env.get("BRIDGE_CLAIM_REGISTER_NAME") or "").strip()
+    if explicit_claim:
+        return explicit_claim, "claim_env"
+    claimed = str((meta or {}).get("register_name") or "").strip()
+    if claimed:
+        return claimed, "claim"
     lease_id = str((meta or {}).get("claim_lease_id") or "").strip()
     if lease_id:
         derived = register_name_from_lease_id(lease_id)
@@ -582,6 +612,11 @@ def acquire_relay(
         meta["lease_source"] = "claim"
     else:
         meta["lease_source"] = "env" if channel in ("env", "secrets") else "fallback"
+    # 控制面显式下发的注册名（多槽位部署）：压过 lease_id 派生，让每个槽位
+    # 注册到自己的 relay 后端；旧 claim 无此字段时仍走既有派生（P1 裸 kaggle）。
+    claim_register_name = str(config.get("register_name") or "").strip()
+    if claim_register_name:
+        meta["register_name"] = claim_register_name
     return meta["relay_token"], "claim", meta
 
 
@@ -1069,7 +1104,54 @@ def runtime_id() -> str:
     return "kaggle-%s-%d" % (host, int(_START))
 
 
-def start_bridge(token: str) -> int:
+def _redact_evidence(text: str, limit: int = 400) -> str:
+    """脱敏 serve 日志行：token 形长串替换，长度截断。不删除可定位信息。"""
+    out = _EVIDENCE_TOKEN_RE.sub("<redacted>", str(text or ""))
+    return out[:limit]
+
+
+def _serve_log_tail(limit: int = 800) -> str:
+    """serve 日志尾部原文（脱敏后）；只用于失败/证据行，不当成秘密。"""
+    try:
+        with open(LOG, "r", errors="replace") as f:
+            return _redact_evidence(f.read()[-limit:], limit=limit)
+    except OSError:
+        return ""
+
+
+def read_new_serve_evidence(max_lines: int | None = None) -> list[str]:
+    """增量读取 serve 日志中拨入/拒绝/隧道关闭相关的行（脱敏）。
+
+    bridge serve 自己写日志，但控制面只能看到 kernel stdout；bootstrap 如果
+    不转发，出现“kernel 活着、executor 没挂上 relay”时控制面无迹可查。
+    用 offset 游标只读新增部分，避免每轮心跳重复刷屏。
+    """
+    limit = SERVE_EVIDENCE_MAX_LINES if max_lines is None else max(1, int(max_lines))
+    try:
+        size = os.path.getsize(LOG)
+    except OSError:
+        return []
+    offset = int(_SERVE_TAIL.get("offset") or 0)
+    if size < offset:  # 日志被截断/轮转：从头再读
+        offset = 0
+    if size == offset:
+        return []
+    try:
+        with open(LOG, "r", errors="replace") as f:
+            f.seek(offset)
+            data = f.read(65536)
+            _SERVE_TAIL["offset"] = f.tell()
+    except OSError:
+        return []
+    hits = [
+        _redact_evidence(line.strip())
+        for line in data.splitlines()
+        if line.strip() and _SERVE_EVIDENCE_RE.search(line)
+    ]
+    return hits[-limit:]
+
+
+def start_bridge(token: str, *, attempt: int = 1) -> int | None:
     suspend_ttl = os.environ.get("BRIDGE_SESSION_SUSPEND_TTL") or SUSPEND_TTL
     args = [
         BRIDGE_BIN, "serve", "-connect", RELAY_URL, "-name", NAME,
@@ -1100,7 +1182,15 @@ def start_bridge(token: str) -> int:
     emit("__KAGGLE_REGISTER__", "name=%s name_source=%s lease_source=%s" % (
         NAME, CLAIM_NAME_SOURCE, CLAIM_LEASE_SOURCE,
     ))
+    # 拨入尝试证据：name/relay/lease 都是公开值；token 不出现。
+    emit("__KAGGLE_DIAL__", "attempt=%d name=%s relay=%s lease_id=%s runtime_id=%s" % (
+        attempt, NAME, RELAY_URL, lease_id, env.get("BRIDGE_RUNTIME_ID") or "",
+    ))
     os.makedirs(os.path.dirname(LOG) or "/tmp", exist_ok=True)
+    try:
+        _SERVE_TAIL["offset"] = os.path.getsize(LOG) if os.path.exists(LOG) else 0
+    except OSError:
+        _SERVE_TAIL["offset"] = 0
     with open(LOG, "ab", buffering=0) as logf:
         p = subprocess.Popen(
             args, env=env, stdout=logf, stderr=subprocess.STDOUT,
@@ -1113,16 +1203,40 @@ def start_bridge(token: str) -> int:
         "kind": "kaggle", "id": lease_id, "expires_at": expires_at,
         "ttl_s": LEASE_TTL_S,
     }, sort_keys=True))
-    time.sleep(2.0)
+    time.sleep(SERVE_START_PROBE_S)
     if p.poll() is not None:
-        tail = ""
-        try:
-            with open(LOG, "r", errors="replace") as f:
-                tail = f.read()[-800:]
-        except OSError:
-            pass
-        fail("bridge serve 启动后立即退出 rc=%s log=%s" % (p.returncode, tail))
+        tail = _serve_log_tail()
+        emit("__KAGGLE_DIAL_FAIL__", "attempt=%d rc=%s tail=%s" % (
+            attempt, p.returncode, tail.replace("\n", " | "),
+        ))
+        return None
     return p.pid
+
+
+def start_bridge_with_retry(token: str) -> int:
+    """启动 bridge serve；只对“启动后立即退出”做有界退避重试。
+
+    正常跑起来的 serve 后续退出不走这里（heartbeat_until_exit 返回 rc，
+    kernel 按现有语义退出/由控制面接班），避免把真故障吞成永久重试。
+    """
+    delay = SERVE_RETRY_BASE_S
+    for attempt in range(1, SERVE_RETRY_ATTEMPTS + 1):
+        pid = start_bridge(token, attempt=attempt)
+        if pid is not None:
+            return pid
+        if attempt >= SERVE_RETRY_ATTEMPTS:
+            break
+        emit("__KAGGLE_DIAL_BACKOFF__", "attempt=%d next_in_s=%.0f/%d" % (
+            attempt, delay, SERVE_RETRY_ATTEMPTS,
+        ))
+        if delay > 0:
+            time.sleep(delay)
+        delay = min(SERVE_RETRY_MAX_S, delay * 2 if delay > 0 else SERVE_RETRY_BASE_S)
+    fail(
+        "bridge serve 连续 %d 次启动后立即退出；详见 __KAGGLE_DIAL_FAIL__ 的 serve 尾部"
+        % SERVE_RETRY_ATTEMPTS
+    )
+    raise AssertionError("unreachable")
 
 
 def _rss_mb(pid: int) -> int:
@@ -1147,12 +1261,19 @@ def _on_term(signum, _frame):
 
 
 def heartbeat_until_exit(pid: int) -> int:
-    """每 HEARTBEAT_S 打一行心跳；serve 一退出就返回它的退出码。"""
+    """每 HEARTBEAT_S 打一行心跳；serve 一退出就返回它的退出码。
+
+    心跳时顺带回显 serve 日志里的拨入/拒绝/隧道关闭行（__KAGGLE_SERVE__），
+    让控制面只凭 kernel 日志就能定位“kernel 活着但 executor 没挂上 relay”。
+    """
     child = _STATE["child"]
     next_beat = _START + HEARTBEAT_S
     while True:
         rc = child.poll()
         if rc is not None:
+            # 收尾前把最后一批证据行吐出来，避免退出瞬间的拒绝原因丢失。
+            for line in read_new_serve_evidence(max_lines=SERVE_EVIDENCE_MAX_LINES * 2):
+                emit("__KAGGLE_SERVE__", line)
             emit("__BRIDGE_EXIT__", "rc=%s uptime_s=%d" % (rc, int(time.time() - _START)))
             return rc
         now = time.time()
@@ -1160,6 +1281,8 @@ def heartbeat_until_exit(pid: int) -> int:
             emit("heartbeat", "ts=%d uptime_s=%d pid=%d rss_mb=%d state=%s" % (
                 int(now), int(now - _START), pid, _rss_mb(pid),
                 "stopping" if _STATE["stopping"] else "running"))
+            for line in read_new_serve_evidence():
+                emit("__KAGGLE_SERVE__", line)
             next_beat = now + HEARTBEAT_S
         time.sleep(1.0)
 
@@ -1206,7 +1329,7 @@ def main() -> int:
         os.kill(old, signal.SIGKILL)
     except Exception:
         pass
-    subprocess.run(["pkill", "-f", "bridge serve .* -name " + NAME],
+    subprocess.run(["pkill", "-f", "bridge serve .* -name " + re.escape(NAME)],
                    capture_output=True, text=True, timeout=30)
     try:
         os.unlink(PIDFILE)
@@ -1214,7 +1337,7 @@ def main() -> int:
         pass
     time.sleep(0.5)
 
-    pid = start_bridge(token)
+    pid = start_bridge_with_retry(token)
     emit("__BRIDGE_PID__", pid)
     emit("__KAGGLE_BOOTSTRAP__", "ok")
     rc = heartbeat_until_exit(pid)

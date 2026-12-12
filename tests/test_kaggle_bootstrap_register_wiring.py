@@ -81,6 +81,7 @@ def _run_claim_to_argv(
     meta_backend: str | None = CLAIM_BACKEND_VALUE,
     lease_id: str | None = LEASE_ID,
     env_name: str | None = None,
+    claim_register_name: str | None = None,
 ) -> dict:
     doc = {
         "claim_url": "http://127.0.0.1:1/v1/executor/claim",
@@ -88,6 +89,8 @@ def _run_claim_to_argv(
         "lease_id": lease_id or "",
         "nonce": "dataset-nonce-plain",
     }
+    if claim_register_name is not None:
+        doc["register_name"] = claim_register_name
     claim_file = tmp_path / "bridge-claim.json"
     claim_file.write_text(json.dumps(doc), encoding="utf-8")
     monkeypatch.setattr(boot, "CLAIM_DATASET_GLOB", str(claim_file))
@@ -259,3 +262,97 @@ def test_pool_leases_wire_bare_kaggle_register_name(boot, monkeypatch, tmp_path,
 def test_probe_lease_keeps_original_register_name(boot, monkeypatch, tmp_path, capsys):
     got = _run_claim_to_argv(boot, monkeypatch, tmp_path, capsys, lease_id=PROBE_LEASE)
     assert got["argv"][got["argv"].index("-name") + 1] == "kaggle-probe"
+
+
+# —— 7) 控制面显式注册名（多槽位）压过 lease_id 派生，P1 默认不变 ——
+
+
+def test_claim_register_name_overrides_lease_derivation(boot, monkeypatch, tmp_path, capsys):
+    got = _run_claim_to_argv(
+        boot, monkeypatch, tmp_path, capsys,
+        lease_id=PROD_LEASE_3, claim_register_name="kaggle-balsercamps-4",
+    )
+    name = got["argv"][got["argv"].index("-name") + 1]
+    assert name == "kaggle-balsercamps-4"
+    assert "name_source=claim" in got["stdout"]
+
+
+def test_env_claim_register_name_beats_meta(boot, monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("BRIDGE_CLAIM_REGISTER_NAME", "kaggle-balsercamps-2")
+    got = _run_claim_to_argv(boot, monkeypatch, tmp_path, capsys, channel="env")
+    name = got["argv"][got["argv"].index("-name") + 1]
+    assert name == "kaggle-balsercamps-2"
+    assert "name_source=claim_env" in got["stdout"]
+
+
+def test_old_claim_without_register_name_keeps_bare_kaggle(boot, monkeypatch, tmp_path, capsys):
+    got = _run_claim_to_argv(boot, monkeypatch, tmp_path, capsys, lease_id=PROD_LEASE_1)
+    assert got["argv"][got["argv"].index("-name") + 1] == "kaggle"
+
+
+# —— 8) 拨入/拒绝/隧道关闭诊断：增量读取、过滤、脱敏、游标 ——
+
+
+def test_serve_evidence_incremental_filter_and_redaction(boot, monkeypatch, tmp_path):
+    log = tmp_path / "serve.log"
+    monkeypatch.setattr(boot, "LOG", str(log))
+    boot._SERVE_TAIL["offset"] = 0
+    long_token = "Z" * 64
+    log.write_text(
+        "boot ok\n"
+        "REGISTER name=kaggle ok\n"
+        "REGISTER-REPLACED name=kaggle old=pid1\n"
+        "tunnel closed reason=peer\n"
+        "REGISTER token=%s\n" % long_token,
+        encoding="utf-8",
+    )
+    first = boot.read_new_serve_evidence(max_lines=10)
+    joined = " | ".join(first)
+    assert "REGISTER name=kaggle" in joined
+    assert "REGISTER-REPLACED" in joined
+    assert "tunnel closed" in joined
+    assert long_token not in joined
+    assert "<redacted>" in joined
+    assert "boot ok" not in joined
+    # 游标：没有新增时不再重复输出。
+    assert boot.read_new_serve_evidence() == []
+    with open(log, "a", encoding="utf-8") as f:
+        f.write("reject reason=lease mismatch\n")
+    second = boot.read_new_serve_evidence()
+    assert second and "reject" in second[0].lower()
+
+
+# —— 9) serve 瞬时退出退避重试：只在启动后立即退出时重试，全程不泄漏 token ——
+
+
+def test_start_bridge_with_retry_retries_then_succeeds(boot, monkeypatch, capsys):
+    calls: list[int] = []
+    sleeps: list[float] = []
+
+    def fake_start(_token, *, attempt=1):
+        calls.append(attempt)
+        return None if attempt < 3 else 999
+
+    monkeypatch.setattr(boot, "start_bridge", fake_start)
+    monkeypatch.setattr(boot.time, "sleep", lambda seconds: sleeps.append(seconds))
+    monkeypatch.setattr(boot, "SERVE_RETRY_ATTEMPTS", 3)
+    monkeypatch.setattr(boot, "SERVE_RETRY_BASE_S", 5.0)
+    monkeypatch.setattr(boot, "SERVE_RETRY_MAX_S", 60.0)
+    assert boot.start_bridge_with_retry("tok-SECRET") == 999
+    assert calls == [1, 2, 3]
+    assert sleeps == [5.0, 10.0]
+    out = capsys.readouterr().out
+    assert "__KAGGLE_DIAL_BACKOFF__" in out
+    assert "tok-SECRET" not in out
+
+
+def test_start_bridge_with_retry_exhausted_fails_closed(boot, monkeypatch, capsys):
+    monkeypatch.setattr(boot, "start_bridge", lambda _token, *, attempt=1: None)
+    monkeypatch.setattr(boot.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(boot, "SERVE_RETRY_ATTEMPTS", 2)
+    with pytest.raises(SystemExit) as exc:
+        boot.start_bridge_with_retry("tok-SECRET")
+    assert exc.value.code == 1
+    out = capsys.readouterr().out
+    assert "__KAGGLE_ERROR__" in out
+    assert "tok-SECRET" not in out

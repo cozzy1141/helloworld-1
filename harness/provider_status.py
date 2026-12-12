@@ -16,7 +16,9 @@
   可选扩展字段（向后兼容，bridge 解析时应忽略未知字段）：
   ``backends[].migration_gate``（resident 迁移门布尔值）、
   ``backends[].degraded`` / 顶层 ``stale`` / ``degraded``（聚合时由 admin
-  标注，发布方不写）。
+  标注，发布方不写）。事件行可带 ``instance_id``：发布方给出 lease/slot
+  唯一标识后，同名 backend（例如多个槽位都注册为裸 ``kaggle``）也能逐个
+  追踪；``backend`` 字段始终只是展示名。
 
 * 日志字段：``{ts, level, provider, backend, kind, event, session_id?, msg}``，
   ``event ∈ onboard|register|health|drain|migrate|offboard|error|info``。
@@ -79,6 +81,11 @@ LOG_EVENTS = frozenset(
 EVENTS = LOG_EVENTS
 STALE_S = 120
 MAX_EVENTS = 100
+#: 同一 lease/slot 的 health 事件最小间隔（秒）。健康探针抖动时，若每个
+#: tick 都写一条 health 日志，kaggle-controller.log 会指数级膨胀；限频后
+#: 只保留"首次变化"和间隔后的稳定状态，当前 health 仍由 backends[].health_ok
+#: 实时呈现，不丢状态。
+HEALTH_EVENT_MIN_INTERVAL_S = 300
 DEFAULT_STATUS_DIRNAME = "provider-status"
 ENV_STATUS_DIR = "COLAB_LAB_PROVIDER_STATUS_DIR"
 
@@ -244,12 +251,18 @@ def normalize_event(raw: Any) -> dict[str, Any] | None:
     event = str(raw.get("event") or "").strip().lower()
     if event not in LOG_EVENTS:
         event = "info"
-    return {
+    row: dict[str, Any] = {
         "ts": int(_number(raw.get("ts"), 0)),
         "event": event,
         "backend": str(raw.get("backend") or raw.get("name") or ""),
         "detail": str(raw.get("detail") or "")[:500],
     }
+    # 可选扩展：lease/slot 唯一标识。同名 backend 的差分/限频都靠它，
+    # 老文档没有该字段时退回 backend 名，行为与旧版一致。
+    instance_id = str(raw.get("instance_id") or "").strip()
+    if instance_id:
+        row["instance_id"] = instance_id
+    return row
 
 
 def normalize_status_doc(raw: Any, *, now: float | None = None) -> dict[str, Any] | None:
@@ -310,9 +323,14 @@ def make_log_record(
     event: str,
     msg: str,
     session_id: str | None = None,
+    instance_id: str | None = None,
     ts: float | int | None = None,
 ) -> dict[str, Any]:
-    """构造冻结契约日志行；event 不在词表内直接抛错（防口径漂移）。"""
+    """构造冻结契约日志行；event 不在词表内直接抛错（防口径漂移）。
+
+    ``instance_id`` 是可选扩展：lease/slot 唯一标识，便于同名 backend
+    （多个槽位都叫 ``kaggle``）的日志逐槽位读取；``backend`` 仍只展示。
+    """
     event_name = str(event or "").strip().lower()
     if event_name not in LOG_EVENTS:
         raise ValueError(f"未知日志 event：{event!r}（词表：{sorted(LOG_EVENTS)}）")
@@ -328,6 +346,8 @@ def make_log_record(
         "event": event_name,
         "msg": str(msg or "")[:1000],
     }
+    if instance_id:
+        record["instance_id"] = str(instance_id)
     if session_id:
         record["session_id"] = str(session_id)
     return record
@@ -358,6 +378,8 @@ def emit_log_record(record: dict[str, Any], logger: logging.Logger | None = None
     }
     if record.get("session_id"):
         extra["session_id"] = record["session_id"]
+    if record.get("instance_id"):
+        extra["instance_id"] = record["instance_id"]
     try:
         import logging_setup
 
@@ -365,6 +387,38 @@ def emit_log_record(record: dict[str, Any], logger: logging.Logger | None = None
     except Exception:  # noqa: BLE001 — 无 logging_setup 时裸 extra 亦可
         extra["event"] = record.get("event", "info")
     logger.log(level, str(record.get("msg") or ""), extra=extra)
+
+
+def backend_identity(backend: Any) -> str:
+    """返回后端的追踪键：lease/slot 唯一标识优先，``name`` 只作展示。
+
+    ``instance_id`` 是发布方填的租约/运行时唯一值（kaggle 为 claim lease_id，
+    colab 为 runtime id）。5 个 kaggle 槽位都注册为裸 ``kaggle`` 时，name
+    完全相同；若仍按 name 差分，5 条后端会塌成 1 条，health 在任意两条之间
+    翻转，每个 tick 都误报一次 health 事件（68M 日志噪音的根因）。
+
+    旧文档/旧发布方没有 ``instance_id`` 时退回 ``name``，保持向后兼容。
+    """
+    row = backend if isinstance(backend, dict) else {}
+    return str(row.get("instance_id") or "").strip() or str(row.get("name") or "").strip()
+
+
+def _event_identity(event: Any) -> str:
+    row = event if isinstance(event, dict) else {}
+    return str(row.get("instance_id") or "").strip() or str(row.get("backend") or "").strip()
+
+
+def _last_health_event(
+    events: Any, identity: str
+) -> tuple[str | None, int]:
+    """返回该 lease/slot 最近一条 health 事件的 (detail, ts)；没有则 (None, 0)。"""
+    for event in reversed(list(events or [])):
+        if not isinstance(event, dict) or event.get("event") != "health":
+            continue
+        if _event_identity(event) != identity:
+            continue
+        return str(event.get("detail") or ""), int(_number(event.get("ts"), 0))
+    return None, 0
 
 
 def _load_doc(path: Path) -> dict[str, Any] | None:
@@ -376,35 +430,77 @@ def _load_doc(path: Path) -> dict[str, Any] | None:
 
 
 def _transition_events(
-    prev: dict[str, dict[str, Any]], cur: list[dict[str, Any]], *, ts: int
+    prev: Any,
+    cur: list[dict[str, Any]],
+    *,
+    ts: int,
+    prev_events: Any = None,
+    health_min_interval_s: float = HEALTH_EVENT_MIN_INTERVAL_S,
 ) -> list[dict[str, Any]]:
-    """由前后后端快照差分出生命周期事件（发布点统一生成，控制器无需逐点埋点）。"""
+    """由前后后端快照差分出生命周期事件（发布点统一生成，控制器无需逐点埋点）。
+
+    差分键是 :func:`backend_identity`（lease/slot 唯一标识），不是展示名：
+    同名 backend 各自独立差分，不会互相塌陷。health 事件额外限频：同一
+    lease/slot 在 ``health_min_interval_s`` 内最多一条，且与最近一条已记录
+    的 health 值相同时完全不重复；健康状态本身仍实时写在 backends[].health_ok。
+    """
     events: list[dict[str, Any]] = []
-    cur_by_name = {str(b["name"]): b for b in cur}
+
+    def add(event: str, name: str, detail: str, identity: str) -> None:
+        row: dict[str, Any] = {"ts": ts, "event": event, "backend": name, "detail": detail}
+        if identity and identity != name:
+            row["instance_id"] = identity
+        events.append(row)
+
+    prev_list = [b for b in (prev.values() if isinstance(prev, dict) else (prev or [])) if isinstance(b, dict)]
+    prev_by_key: dict[str, dict[str, Any]] = {}
+    prev_by_name: dict[str, list[dict[str, Any]]] = {}
+    for b in prev_list:
+        prev_by_key[backend_identity(b)] = b
+        prev_by_name.setdefault(str(b.get("name") or ""), []).append(b)
+    matched: set[str] = set()
     for b in cur:
         name = str(b["name"])
-        old = prev.get(name)
+        identity = backend_identity(b)
+        old = prev_by_key.get(identity)
+        matched_key = identity
+        if old is None and len(prev_by_name.get(name, [])) == 1:
+            # identity 首次出现或变化（例如发布方后来才补 instance_id）：
+            # 唯一同名旧行视为同一个 backend，避免误报 onboard/offboard。
+            # 同名多行（5 个裸 kaggle）时不能猜，交给 identity/onboard 处理。
+            candidate = prev_by_name[name][0]
+            candidate_key = backend_identity(candidate)
+            if candidate_key not in matched:
+                old = candidate
+                matched_key = candidate_key
         if old is None:
-            events.append({"ts": ts, "event": "onboard", "backend": name,
-                           "detail": f"state={b['state']}"})
+            add("onboard", name, f"state={b['state']}", identity)
             continue
+        matched.add(matched_key)
         if b["state"] in _TERMINAL_STATES and old["state"] not in _TERMINAL_STATES:
-            events.append({"ts": ts, "event": "offboard", "backend": name,
-                           "detail": f"state={b['state']}"})
+            add("offboard", name, f"state={b['state']}", identity)
         elif old["state"] not in _ACTIVE_STATES and b["state"] in _ACTIVE_STATES:
-            events.append({"ts": ts, "event": "register", "backend": name,
-                           "detail": f"state={b['state']}"})
+            add("register", name, f"state={b['state']}", identity)
         old_draining = bool((old.get("lease") or {}).get("role") == "draining") or old["state"] == "draining"
         new_draining = bool((b.get("lease") or {}).get("role") == "draining") or b["state"] == "draining"
         if new_draining and not old_draining:
-            events.append({"ts": ts, "event": "drain", "backend": name, "detail": "draining"})
-        if old.get("health_ok") != b.get("health_ok") and b.get("health_ok") is not None:
-            events.append({"ts": ts, "event": "health", "backend": name,
-                           "detail": f"health_ok={b['health_ok']}"})
-    for name, old in prev.items():
-        if name not in cur_by_name and old["state"] not in _TERMINAL_STATES:
-            events.append({"ts": ts, "event": "offboard", "backend": name,
-                           "detail": "removed"})
+            add("drain", name, "draining", identity)
+        if b.get("health_ok") is not None:
+            detail = f"health_ok={b['health_ok']}"
+            last_detail, last_ts = _last_health_event(prev_events, identity)
+            if last_detail is None:
+                # 还没有 health 日志：与上一快照比较，且首见（old 健康未知）也记一条。
+                if old.get("health_ok") is None or old.get("health_ok") != b.get("health_ok"):
+                    add("health", name, detail, identity)
+            elif last_detail != detail and (
+                health_min_interval_s <= 0 or ts - last_ts >= health_min_interval_s
+            ):
+                # 与"最近一次已记录"比较：被限频抑制的变化会保留到下一窗口，
+                # 不会因为快照每 tick 更新而丢失最终稳定状态。
+                add("health", name, detail, identity)
+    for identity, old in prev_by_key.items():
+        if identity not in matched and old["state"] not in _TERMINAL_STATES:
+            add("offboard", str(old["name"]), "removed", identity)
     return events
 
 
@@ -448,10 +544,10 @@ def publish_status(
     if writer.degraded and writer.memory is not None:
         # 降级期间以内存态为准，避免事件差分基于过期文件重复生成。
         prev_doc = normalize_status_doc(writer.memory)
-    prev_backends: dict[str, dict[str, Any]] = {}
+    prev_backends: Any = []
     prev_events: list[dict[str, Any]] = []
     if prev_doc is not None and prev_doc["provider"] == provider_name:
-        prev_backends = {str(b["name"]): b for b in prev_doc["backends"]}
+        prev_backends = list(prev_doc["backends"])
         prev_events = list(prev_doc["events"])
 
     cur_backends = []
@@ -460,7 +556,9 @@ def publish_status(
         if backend is not None:
             cur_backends.append(backend)
 
-    new_events = _transition_events(prev_backends, cur_backends, ts=ts)
+    new_events = _transition_events(
+        prev_backends, cur_backends, ts=ts, prev_events=prev_events
+    )
     for row in events or []:
         event = normalize_event(row)
         if event is not None:
@@ -499,6 +597,7 @@ def publish_status(
                     kind=kind_name,
                     event=event["event"],
                     msg=str(event.get("detail") or event["event"]),
+                    instance_id=event.get("instance_id"),
                     ts=event["ts"] or ts,
                 ), logger=logger)
             except Exception:  # noqa: BLE001 — 日志失败不影响发布结果

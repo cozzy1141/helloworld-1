@@ -985,6 +985,7 @@ def test_dataset_nonce_channel_builds_private_claim_and_attaches_source(tmp_path
         "claim_url": "http://127.0.0.1:8790/v1/executor/claim",
         "lease_id": "balsercamps/bridge-kaggle-balsercamps-1-20270115T080000",
         "nonce": NONCE,
+        "register_name": "kaggle",
     }
     meta = json.loads((spec.workdir / "kernel-metadata.json").read_text())
     assert meta["dataset_sources"] == [ref]
@@ -1556,3 +1557,56 @@ def test_successor_start_uses_isolated_nonce_dataset_ref(tmp_path):
     ctrl._retire(first, "kernel_error", T0 + 2, lost=True)
     assert api.dataset_deleted == [first_dataset]
     assert second["nonce_dataset"] not in api.dataset_deleted, "前代退役不得删掉后代仍在用的 dataset"
+
+
+# —— 多槽位注册名：opt-in 对齐 relay-backends 模板，默认仍裸 kaggle（P1） ——
+
+
+def _relay_template(name: str) -> dict:
+    return json.loads((ROOT / "harness" / "relay-backends" / f"{name}.json").read_text())
+
+
+def test_per_slot_register_names_align_relay_templates(tmp_path):
+    ctrl, api, _ = make_ctrl(tmp_path, channel="dataset")
+    ctrl.cfg.per_slot_register_names = True
+    rec0 = ctrl._start_lease(ctrl.accounts[0], T0, slot=0)
+    rec1 = ctrl._start_lease(ctrl.accounts[0], T0, slot=3)
+    assert rec0 is not None and rec1 is not None
+    assert rec0["backend"] == "kaggle-balsercamps"
+    assert rec1["backend"] == "kaggle-balsercamps-4"
+    # 与模板名/端口口径对齐：slot0→19018，slot3→19022。
+    assert rec0["backend"] == _relay_template("kaggle-balsercamps")["name"]
+    assert rec1["backend"] == _relay_template("kaggle-balsercamps-4")["name"]
+    assert _relay_template("kaggle-balsercamps-4")["listen"]["backend"] == 19022
+    claims = [json.loads(payload) for _ref, payload in api.dataset_created]
+    assert [c["register_name"] for c in claims] == [
+        "kaggle-balsercamps",
+        "kaggle-balsercamps-4",
+    ]
+
+
+def test_default_register_names_stay_bare_kaggle(tmp_path):
+    ctrl, api, _ = make_ctrl(tmp_path, channel="dataset")
+    rec0 = ctrl._start_lease(ctrl.accounts[0], T0, slot=0)
+    rec1 = ctrl._start_lease(ctrl.accounts[0], T0, slot=3)
+    assert rec0 is not None and rec1 is not None
+    assert rec0["backend"] == rec1["backend"] == "kaggle"
+    claims = [json.loads(payload) for _ref, payload in api.dataset_created]
+    assert [c["register_name"] for c in claims] == ["kaggle", "kaggle"]
+
+
+def test_register_name_collision_is_logged_once(tmp_path, capsys):
+    ctrl, _api, _ = make_ctrl(tmp_path, channel="dataset")
+    for slot in (0, 1):
+        rec = ctrl._start_lease(ctrl.accounts[0], T0, slot=slot)
+        assert rec is not None
+        rec["status"] = kl.LEASE_ACTIVE
+        ctrl.store.upsert(rec)
+    capsys.readouterr()  # 丢掉起租约日志
+    ctrl._log_register_collisions()
+    err = capsys.readouterr().err
+    assert "register_name_collision name=kaggle count=2" in err
+    assert "slot=0" in err and "slot=1" in err
+    # 冲突集合未变化：不重复刷屏。
+    ctrl._log_register_collisions()
+    assert capsys.readouterr().err == ""

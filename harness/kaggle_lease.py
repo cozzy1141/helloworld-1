@@ -160,6 +160,18 @@ def _as_float(value: Any, default: float = 0.0) -> float:
     return out if math.isfinite(out) else default
 
 
+def _env_flag(name: str, default: bool = False) -> bool:
+    """读布尔型环境开关；未设置时用 default，非法值一律回到 default。"""
+    raw = str(os.environ.get(name) or "").strip().lower()
+    if not raw:
+        return bool(default)
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return bool(default)
+
+
 def utc_day(now: float) -> str:
     return time.strftime("%Y-%m-%d", time.gmtime(now))
 
@@ -265,6 +277,13 @@ class KaggleLeaseConfig:
     claim_url: str = DEFAULT_CLAIM_URL
     claim_backend: str = DEFAULT_CLAIM_BACKEND
     claim_ttl_s: int = DEFAULT_CLAIM_TTL_S
+    #: 多槽位部署（relay 策略已装入 kaggle-balsercamps{,-2..-5} 5 份模板）时，
+    #: 让每个槽位注册自己的 backend_name，使 19018/19020-19023 各自接到隧道；
+    #: 默认关：保持 P1 的裸 kaggle（执行端只认 kaggle 的单后端部署），
+    #: 不因本开关改变现有生产行为。
+    per_slot_register_names: bool = field(
+        default_factory=lambda: _env_flag("KAGGLE_PER_SLOT_REGISTER_NAMES", False)
+    )
     nonce_channel: str = "dataset"
     nonce_secret_name: str = "BRIDGE_CLAIM_NONCE"
     state_file: str = DEFAULT_LEASE_FILE
@@ -674,22 +693,23 @@ class KernelNonceChannel:
         lease_id: str,
         nonce: str,
         slug_suffix: str = "",
+        register_name: str = "",
     ) -> NonceDataset:
         slug = self.dataset_slug(slot, slug_suffix)
         path = Path(root) / slug
         path.mkdir(parents=True, exist_ok=True)
+        claim = {
+            "claim_url": claim_url,
+            "claim_backend": claim_backend,
+            "lease_id": lease_id,
+            "nonce": nonce,
+        }
+        # 显式注册名：控制面决定，bootstrap 优先使用；旧 claim 无此字段时
+        # 仍走 lease_id 派生，保持向前兼容。
+        if register_name:
+            claim["register_name"] = register_name
         (path / "bridge-claim.json").write_text(
-            json.dumps(
-                {
-                    "claim_url": claim_url,
-                    "claim_backend": claim_backend,
-                    "lease_id": lease_id,
-                    "nonce": nonce,
-                },
-                ensure_ascii=False,
-                sort_keys=True,
-            )
-            + "\n"
+            json.dumps(claim, ensure_ascii=False, sort_keys=True) + "\n"
         )
         (path / "dataset-metadata.json").write_text(
             json.dumps(
@@ -1209,6 +1229,11 @@ class KaggleLeaseController:
                 raise ValueError(f"账号 {account.slug} 未配置 token_file")
             nonce = self.claimer.issue(self.cfg.claim_backend, self.cfg.claim_ttl_s)
             lease_id = f"{account.owner}/{slug}"
+            register_name = (
+                backend_name(account.slug, slot)
+                if getattr(self.cfg, "per_slot_register_names", False)
+                else (register_name_from_lease_id(lease_id) or backend_name(account.slug, slot))
+            )
             if self.channel.uses_dataset:
                 dataset_root = Path(tempfile.mkdtemp(prefix="kaggle-nonce-"))
                 nonce_dataset = self.channel.build_dataset(
@@ -1220,6 +1245,7 @@ class KaggleLeaseController:
                     lease_id=lease_id,
                     nonce=nonce,
                     slug_suffix=dataset_slug_suffix,
+                    register_name=register_name,
                 )
                 env = self._env(account)
                 self.api.datasets_upsert(nonce_dataset, env)
@@ -1272,10 +1298,10 @@ class KaggleLeaseController:
             nonce = ""  # 尽早丢掉明文引用（Python 不保证擦除，但不再持有）
         rec = {
             "id": spec.ref,
-            # Backend 即 serve 注册名：由 lease_id（=spec.ref=claim 文件 lease_id）
-            # 派生，与 bootstrap register_name_from_lease_id 恒等；派生不出时
-            # 回退 slot 口径的 backend_name。
-            "backend": register_name_from_lease_id(lease_id) or backend_name(account.slug, slot),
+            # Backend 即 serve 注册名：默认由 lease_id 派生（一等池裸 kaggle，
+            # 保持 P1）；开启 per_slot_register_names 时改用槽位 backend_name，
+            # 与 relay-backends 的 5 份模板端口一一对应。
+            "backend": register_name,
             "account": account.slug,
             "slot": slot,
             "kernel_slug": slug,
@@ -1660,6 +1686,15 @@ class KaggleLeaseController:
             backends = []
             for rec in self.store.all():
                 account_slug = str(rec.get("account") or "")
+                slot = _as_int(rec.get("slot"), 0)
+                # 展示名按 slot 唯一：5 个槽位都注册为裸 kaggle（P1 要求），
+                # 但状态文档/日志要能逐槽位读。追踪键仍是 instance_id
+                # （= claim lease_id），provider_status 不会按 name 差分。
+                display_name = (
+                    backend_name(account_slug, slot)
+                    if account_slug
+                    else str(rec.get("backend") or rec.get("id") or "")
+                )
                 balance = None
                 try:
                     balance = {
@@ -1674,7 +1709,7 @@ class KaggleLeaseController:
                 except Exception:  # noqa: BLE001
                     active = None
                 backends.append({
-                    "name": rec.get("backend") or rec.get("id"),
+                    "name": display_name,
                     "state": rec.get("status"),
                     "health_ok": not rec.get("degraded") and _as_int(rec.get("probe_failures")) == 0,
                     "sessions": {"active": active or 0, "max": 0},
@@ -1691,6 +1726,7 @@ class KaggleLeaseController:
                     _log(json.dumps(pstatus.make_log_record(
                         level="INFO", provider="kaggle", backend=event["backend"],
                         kind="leased", event=event["event"], msg=event.get("detail") or event["event"],
+                        instance_id=event.get("instance_id"),
                         ts=event.get("ts") or int(now),
                     ), ensure_ascii=False))
 
@@ -1700,6 +1736,43 @@ class KaggleLeaseController:
             )
         except Exception as exc:  # noqa: BLE001 — 状态发布失败只记账，不影响租约
             self._last_error = _redact(f"provider_status_publish_failed:{type(exc).__name__}")
+
+    def _log_register_collisions(self) -> None:
+        """同名注册冲突诊断：多个活跃租约共用一个 serve 名时打一行。
+
+        relay 对同名注册是后到顶替（REGISTER-REPLACED），但控制面原先完全
+        看不到这件事：5 个槽位都注册裸 kaggle 时，隧道会在槽位间分钟级翻转。
+        这里按活跃租约聚合，仅当冲突集合变化时记录一次（不刷屏）。
+        """
+        groups: dict[str, list[dict[str, Any]]] = {}
+        for rec in self.store.all():
+            if rec.get("status") not in LIVE_STATUSES:
+                continue
+            if rec.get("role") == "draining" or rec.get("draining"):
+                continue
+            groups.setdefault(str(rec.get("backend") or ""), []).append(rec)
+        signature = tuple(
+            sorted(
+                (name, tuple(sorted(str(r.get("id") or "") for r in rows)))
+                for name, rows in groups.items()
+                if name and len(rows) > 1
+            )
+        )
+        if signature == getattr(self, "_last_collision_sig", None):
+            return
+        self._last_collision_sig = signature
+        for name, rows in sorted(groups.items()):
+            if not name or len(rows) < 2:
+                continue
+            detail = ";".join(
+                "slot=%s id=%s status=%s"
+                % (r.get("slot"), r.get("id"), r.get("status"))
+                for r in sorted(rows, key=lambda x: (str(x.get("slot")), str(x.get("id"))))[:5]
+            )
+            _log(
+                "register_name_collision name=%s count=%d %s"
+                % (name, len(rows), detail)
+            )
 
     # —— 主循环 ——
 
@@ -1720,6 +1793,7 @@ class KaggleLeaseController:
         except (OSError, ValueError) as exc:  # noqa: BLE001 — 发布失败不影响租约
             self._last_error = _redact(f"publish_failed:{type(exc).__name__}")
         self._publish_provider_status(now)
+        self._log_register_collisions()
         return self.snapshot(now=now, started=started)
 
     def snapshot(self, now: float | None = None, started: int = 0) -> dict[str, Any]:
