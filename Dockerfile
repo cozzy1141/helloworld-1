@@ -55,6 +55,11 @@ WORKDIR /app
 COPY requirements.txt pyproject.toml ./
 RUN pip install --no-cache-dir -r requirements.txt \
     && kaggle --version
+# executor.yaml 必须在镜像根：executor_lease.default_executor_config() 取
+# harness/ 的上一级（/app/executor.yaml）。漏拷会让租约认领全部 failed
+# （FileNotFoundError: /app/executor.yaml），回归见
+# tests/test_executor_yaml_packaging_20261212.py。
+COPY executor.yaml ./
 COPY harness/ ./harness/
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint
 RUN chmod 0755 /usr/local/bin/entrypoint
