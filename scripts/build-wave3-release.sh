@@ -24,32 +24,19 @@ if [ -z "$entry" ]; then
 fi
 bundle="public/assets/$entry"
 
-python3 - "$entry" <<'PY'
-from pathlib import Path
-import os
-import sys
+# 入口形态不固定：历史是 index-<hash>.js，已切换过的是 wave3-app-<hash>.js。
+# 统一按「唯一的 type="module" + src="/assets/*.js" 入口行」改写，0 个或多于 1 个都报错退出。
+python3 scripts/wave3_entry.py switch --index public/index.html --entry "$entry"
 
-entry = sys.argv[1]
-path = Path("public/index.html")
-old = path.read_text(encoding="utf-8")
-lines = old.splitlines(keepends=True)
-needle = 'src="/assets/wave3-app-'
-indices = [i for i, line in enumerate(lines) if needle in line]
-if len(indices) != 1:
-    raise SystemExit(f"expected one live wave3 entry, found {len(indices)}")
-i = indices[0]
-line = lines[i]
-start = line.index(needle) + len('src="/assets/')
-end = line.index('"', start)
-lines[i] = line[:start] + entry + line[end:]
-tmp = path.with_name(path.name + ".tmp")
-tmp.write_text("".join(lines), encoding="utf-8")
-os.replace(tmp, path)
-PY
-
-live=$(grep -oE '/assets/wave3-app-[^" ]+\.js' public/index.html)
-test "$live" = "/assets/$entry"
-test -f "public${live}"
-printf 'wave3 release entry: %s\n' "$live"
+live=$(python3 scripts/wave3_entry.py resolve --index public/index.html)
+test "$live" = "$entry"
+test -f "public/assets/$live"
+for stale in moxuna WorkBuddy; do
+  if grep -qi "$stale" "$bundle"; then
+    echo "release bundle still carries $stale; refusing to switch" >&2
+    exit 1
+  fi
+done
+printf 'wave3 release entry: /assets/%s\n' "$live"
 printf 'wave3 release sha256: '
 sha256sum "$bundle" | cut -d' ' -f1
