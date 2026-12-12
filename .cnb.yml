@@ -117,6 +117,10 @@ main:
       script: python3 tests/todo_v28_backtest.py --js tests/fixtures/legacy-index/index-6b43af336f.js
     - name: 代理 TTFB 超时与客户端取消回测（v29）
       script: python3 tests/proxy_timeout_backtest.py --src src/index.js
+    - name: 流式截断/中断终态回测（v31 · SSE EOF / 工具参数完整性 / 不重复请求）
+      script: python3 tests/stream_truncation_backtest.py --js public/assets/index-5e8df10b1b.js --out reports/stream-truncation-backtest-v31
+    - name: 工具循环熔断回测（v33 · 结果感知重复调用保护）
+      script: python3 tests/loop_guard_backtest.py --js public/assets/index-9376c686b4.js --baseline-js public/assets/index-5e8df10b1b.js --out reports/loop-guard-v33
     - name: 流式 body 空闲看门狗回测（v32）
       script: python3 tests/stream_idle_backtest.py --js tests/fixtures/legacy-index/index-6b43af336f.js --out reports/stream-idle-backtest-v32
     - name: read 分页回测（v36 · offset/limit/续读提示/无损还原）
@@ -143,6 +147,13 @@ main:
       script: python3 tests/fs_lock_backtest.py --js tests/fixtures/legacy-index/index-6b43af336f.js --baseline-js tests/fixtures/legacy-index/index-69e5b409b3.js --out reports/fs-lock-v47
     - name: Pyodide 沙箱预热/阶段化超时回测（v48 · issue
       script: python3 tests/py_warm_backtest.py --js tests/fixtures/legacy-index/index-6b43af336f.js --baseline-js tests/fixtures/legacy-index/index-3228728831.js --sandbox-src src/index.js --index-html public/index.html --out reports/py-warm-v48
+    # v34/v35 与 deploy.yml 一致，pin 到随 public/assets 一起部署的旧产物；
+    # live 新 bundle 的门在上面 tsc/套件/eval 三步。build-wave3 的 emptyOutDir: false
+    # 不会删这些既有 hash 产物，故本流水线可直接复用。
+    - name: 工具执行超时与取消传播回测（v34 · 旧产物）
+      script: python3 tests/tool_timeout_backtest.py --js public/assets/index-5285dcbc10.js --baseline-js public/assets/index-a00c660365.js --out reports/tool-timeout-v34
+    - name: 流式实时渲染回调隔离回测（v35 · 旧产物）
+      script: python3 tests/stream_ui_isolation_backtest.py --js public/assets/index-b0cf9ca4c3.js --out reports/ui-isolation-v35
     # CI 阶段已在同一流水线工作区完成 npm ci 与 Wave 3 bundle 构建，此处直接复用，不重复执行。
     - name: MCP 白名单 KV seed（幂等）
       script: bash scripts/seed-mcp-kv.sh
