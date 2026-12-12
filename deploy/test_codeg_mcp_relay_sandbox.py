@@ -5,7 +5,8 @@ import os
 import sys
 import tempfile
 
-LANE_TMP = os.environ.get("GUGU_LANE_TMP", "/tmp/lane-01a264a0-9c3c-7551-b9c6-2f1c39947a81")
+LANE_TMP = os.environ.get("GUGU_LANE_TMP") or tempfile.mkdtemp(prefix="lane-relay-sandbox-")
+os.makedirs(LANE_TMP, exist_ok=True)
 work = tempfile.mkdtemp(prefix="relay-sandbox-", dir=LANE_TMP)
 decl_path = os.path.join(work, "lane-declaration.json")
 with open(decl_path, "w", encoding="utf-8") as fh:

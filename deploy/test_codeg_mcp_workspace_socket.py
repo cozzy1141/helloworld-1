@@ -122,6 +122,11 @@ class RetiredToolsTest(unittest.TestCase):
         # control-plane tool remains exposed (CONTROL_BASH defaults on)
         self.assertIn("workspace_control_bash", names)
         self.assertIn("workspace_write", names)
+        # lane_notify is part of the lane toolset (LANE-NOTIFY-TOOLSET); the
+        # relay deny-list blocks it for nobody, while the trio above is
+        # filtered at the relay layer (see test_codeg_mcp_relay_filter.py).
+        self.assertIn("lane_notify", names)
+        self.assertIn("lane_notify", mod.WORKSPACE_NAMES)
 
     def test_retired_tools_return_retired_error(self):
         for name in ("workspace_bash", "workspace_sync"):

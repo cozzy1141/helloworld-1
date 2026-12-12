@@ -29,6 +29,9 @@
   * `ts`：UTC 紧凑时间 `YYYYMMDDTHHMMSSZ`（文件名安全；payload 里另有 ISO 时间）。
 * `lane_id` 只允许 `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`，目录固定、不接受任何
   调用方路径 ⇒ 该工具无法被用来写控制面其它文件。
+  **符号链接也挡**：`<root>/<lane_id>` 必须是 root 下的真实目录；预先指向 root 外
+  （或指向 root 内别的 lane）的链接、`.lock`/`.rate.json` 链接、事件文件链接一律拒绝，
+  不参与读写/去重/seq 分配。
 
 ## 2. 事件格式（v1）
 
