@@ -3,6 +3,7 @@
 Lane：`fix/pool-eligibility-logging-20261212`
 基线：`main 565b3d9` → 合并前 rebase 到 `beta 0050b52`（另一 lane 已前进）
 合入：`beta 4974f75`（`Merge fix/pool-eligibility-logging-20261212 into beta: ...`）
+后续测试补强：`a4db4df`（日志补 `blocked_by` + 全 T4 日志断言，仍在 beta）
 隔离目录：`/work/colab-lab-pool-elig-20261212`；临时目录：`/tmp/lane-pool-elig-20261212/`
 
 ## 1. 现场与代码级根因
@@ -111,6 +112,7 @@ Lane：`fix/pool-eligibility-logging-20261212`
 | 相关 11 个测试文件 | `543 passed, 29 subtests passed` |
 | 基线（`565b3d9`，全量） | `25 failed, 1687 passed, 8 skipped` |
 | 合并后 beta（`4974f75`，全量） | `25 failed, 1716 passed, 8 skipped` |
+| 最终代码（`a4db4df`，全量） | `25 failed, 1718 passed, 8 skipped` |
 
 全量 25 个失败与基线**逐条同名**，全部是环境缺依赖类
 （`mcp_server_colab_exec` 缺失、`test_env_report` 主机断言等），
