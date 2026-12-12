@@ -3,7 +3,9 @@
 - 分支：`fix/lane-notify-inbox-20261212`（合入目标 `beta`）
 - marker：`LANE-NOTIFY-INBOX-DONE`
 - 隔离目录：`/work/bridge-lane-notify`；会话临时目录：`/tmp/lane-notify-inbox-20261212/`
-- 代码提交：`CODE_SHA`（本报告为后续提交；分支 head 见 `git ls-remote`）
+- 代码提交：`b9393c8c7ddccf79882c847c29b26650bffbfbe6`
+- 分支 head：本报告提交位于该提交之上；push 后以
+  `git ls-remote origin refs/heads/fix/lane-notify-inbox-20261212` 为准
 - 性质：只在本分支改代码/文档/测试；**未合入、未部署、未重启任何容器/控制器、未改 relay**。
 
 ---
