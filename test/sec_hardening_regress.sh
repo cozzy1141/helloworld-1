@@ -127,8 +127,13 @@ grep -q 'func (s \*Server) verifyLease' "$RELAY" \
 grep -Eq 'RequireLease:[[:space:]]+pols\[0\]\.IsLeasedRuntime\(\)' "$RELAYGROUPS" \
   && ok "relaygroups 按 IsLeasedRuntime 开启 RequireLease" \
   || no "relaygroups 未开启 RequireLease"
-grep -q 'DialWithLease' "$SERVE" \
-  && ok "serve 使用 DialWithLease" || no "serve 未使用 DialWithLease"
+# 阶段 3 起执行端注册走 DialWithIdentity（DialWithLease 的租约参数保留，
+# 另加 RunID/IDKey 做 fencing/幂等）；断言现行符号 + 租约仍被传下去。
+grep -q 'DialWithIdentity' "$SERVE" \
+  && ok "serve 使用 DialWithIdentity" || no "serve 未使用 DialWithIdentity"
+grep -Eq 'relay\.DialWithIdentity\([^)]*lease' "$SERVE" \
+  && ok "serve 注册携带 lease（租约绑定未回退）" \
+  || no "serve 未把 lease 传给 DialWithIdentity"
 grep -q 'Lease string `json:"lease,omitempty"`' "$RELAY" \
   && ok "registerMsg.Lease 协议字段存在" || no "registerMsg.Lease 缺失"
 
