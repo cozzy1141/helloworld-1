@@ -3,7 +3,14 @@
 - 分支：`fix/one-agent-picker-clip-20261214`（基线 `origin/beta` @ `705c692`，ls-remote 核实）
 - 隔离目录：`/work/one-agent-picker-clip-20261214-r3`
 - 会话临时目录：`/tmp/lane-oa-picker-clip-v2/`
-- 标记：`OA-PICKER-CLIP-V2-20261214-DONE`
+- 标记：## 5. 交付
+
+- 分支：`fix/one-agent-picker-clip-20261214`（只推该分支；`beta` 仍为 `705c692`，未合入、未删分支、未 force）
+- 代码 + 测试 + 报告提交：`584f601`（`584f60127e382ceba8af2a7c4fec2c6eae9e432d`）
+- 本文件末尾这一笔是纯文档提交，分支 tip 以
+  `git ls-remote origin refs/heads/fix/one-agent-picker-clip-20261214` 为准（`584f601` 是其祖先，可核）
+
+`OA-PICKER-CLIP-V2-20261214-DONE`
 
 ## 0. Gate0（写入前确认）
 
@@ -156,5 +163,12 @@ PLAYWRIGHT=/path/to/playwright-core/index.mjs URL=http://127.0.0.1:8931/ \
 - 未新增任何说明性文案/提示条。
 - 本次提交只含源码/测试/报告；`npm run build:wave3` 产生的 `public/assets/wave3-app-*.js` 等构建产物未入库
   （上线流程自己重建并按 hash 切换入口）。
+
+## 5. 交付
+
+- 分支：`fix/one-agent-picker-clip-20261214`（只推该分支；`beta` 仍为 `705c692`，未合入、未删分支、未 force）
+- 代码 + 测试 + 报告提交：`584f601`（`584f60127e382ceba8af2a7c4fec2c6eae9e432d`）
+- 本文件末尾这一笔是纯文档提交，分支 tip 以
+  `git ls-remote origin refs/heads/fix/one-agent-picker-clip-20261214` 为准（`584f601` 是其祖先，可核）
 
 `OA-PICKER-CLIP-V2-20261214-DONE`
