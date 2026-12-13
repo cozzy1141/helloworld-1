@@ -1,0 +1,256 @@
+package credbroker
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+)
+
+// Server wires the data plane (loopback, token audience "lane") and the admin
+// plane (unix socket, no token audience). The admin routes deliberately do not
+// exist on the data plane: a stolen lane token that reaches the public listener
+// gets a 404 and an audit row, not a management API.
+type Server struct {
+	Store *Store
+	Audit *AuditLog
+	Git   *GitRelay
+}
+
+func NewServer(store *Store, audit *AuditLog, entries map[string]Entry) *Server {
+	return &Server{Store: store, Audit: audit, Git: NewGitRelay(store, audit, entries)}
+}
+
+// DataHandler is what binds to 127.0.0.1:18996 (and via the tunnel to
+// colab.uglycat.cc/v1/cred/*).
+func (s *Server) DataHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		// Liveness only: no entry count, no entry names.
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}` + "\n"))
+	})
+	mux.Handle("/v1/git/", s.Git)
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		_ = s.Audit.Write(Event{
+			Actor: "lane", Event: "deny", Code: "route-not-found",
+			Decision: "deny", Result: "denied",
+			Detail: "method=" + r.Method + " path=" + r.URL.Path,
+		})
+		http.NotFound(w, r)
+	})
+	return mux
+}
+
+// AdminHandler is mounted on a 0600 unix socket only.
+func (s *Server) AdminHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true}` + "\n"))
+	})
+	mux.HandleFunc("/v1/capability", s.handleIssue)
+	mux.HandleFunc("/v1/capability/renew", s.handleRenew)
+	mux.HandleFunc("/v1/capability/revoke", s.handleRevoke)
+	mux.HandleFunc("/v1/capability/list", s.handleList)
+	return mux
+}
+
+type issueRequest struct {
+	Trace   string  `json:"trace"`
+	Session string  `json:"session"`
+	Lane    string  `json:"lane"`
+	Backend string  `json:"backend"`
+	Lease   string  `json:"lease"`
+	Repo    string  `json:"repo"`
+	TTLSec  int     `json:"ttl_s"`
+	MaxTTLS int     `json:"max_ttl_s"`
+	Grants  []Grant `json:"grants"`
+}
+
+type issueResponse struct {
+	Token     string    `json:"token"`
+	ID        string    `json:"id"`
+	ExpiresAt time.Time `json:"expires_at"`
+	MaxExpiry time.Time `json:"max_expires_at"`
+	Repo      string    `json:"repo"`
+}
+
+func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	var req issueRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		http.Error(w, "bad json", http.StatusBadRequest)
+		return
+	}
+	if len(req.Grants) == 0 {
+		// Fall back to the conservative default for the declared entries.
+		http.Error(w, "grants[] required", http.StatusBadRequest)
+		return
+	}
+	token, cap, err := s.Store.Issue(IssueInput{
+		Trace: req.Trace, Session: req.Session, Lane: req.Lane,
+		Backend: req.Backend, Lease: req.Lease, Repo: req.Repo,
+		TTL:    time.Duration(req.TTLSec) * time.Second,
+		MaxTTL: time.Duration(req.MaxTTLS) * time.Second,
+		Grants: req.Grants,
+	})
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	entries := make([]string, 0, len(cap.Grants))
+	for _, g := range cap.Grants {
+		entries = append(entries, g.Entry)
+	}
+	if err := s.Audit.Write(Event{
+		Actor: "acp-remote", Event: "cap.issue", TokenID: cap.ID,
+		Trace: cap.Trace, Session: cap.Session, Lane: cap.Lane,
+		Backend: cap.Backend, Lease: cap.Lease,
+		Decision: "allow", Result: "ok",
+		Detail: fmt.Sprintf("repo=%s entries=%s ttl=%s", cap.Repo, strings.Join(entries, ","), cap.ExpiresAt.Sub(cap.IssuedAt)),
+	}); err != nil {
+		// Fail closed: a token that cannot be accounted for is not issued.
+		_, _ = s.Store.Revoke(token, "audit-unavailable")
+		http.Error(w, "audit unavailable", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, issueResponse{
+		Token: token, ID: cap.ID, ExpiresAt: cap.ExpiresAt,
+		MaxExpiry: cap.MaxExpiresAt, Repo: cap.Repo,
+	})
+}
+
+type renewRequest struct {
+	Token  string `json:"token"`
+	TTLSec int    `json:"ttl_s"`
+}
+
+func (s *Server) handleRenew(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	var req renewRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		http.Error(w, "bad json", http.StatusBadRequest)
+		return
+	}
+	cap, err := s.Store.Renew(req.Token, time.Duration(req.TTLSec)*time.Second)
+	if err != nil {
+		var d *Denial
+		code := ""
+		if errors.As(err, &d) {
+			code = string(d.Code)
+		}
+		_ = s.Audit.Write(Event{Actor: "acp-remote", Event: "cap.renew", Decision: "deny",
+			Result: "denied", Code: code, Detail: err.Error()})
+		http.Error(w, err.Error(), http.StatusForbidden)
+		return
+	}
+	if err := s.Audit.Write(Event{
+		Actor: "acp-remote", Event: "cap.renew", TokenID: cap.ID, Trace: cap.Trace,
+		Lease: cap.Lease, Decision: "allow", Result: "ok",
+		Detail: fmt.Sprintf("renew_count=%d expires_at=%s", cap.RenewCount, cap.ExpiresAt.Format(time.RFC3339)),
+	}); err != nil {
+		http.Error(w, "audit unavailable", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id": cap.ID, "expires_at": cap.ExpiresAt, "renew_count": cap.RenewCount,
+	})
+}
+
+type revokeRequest struct {
+	Token  string `json:"token"`
+	Trace  string `json:"trace"`
+	Lease  string `json:"lease"`
+	Reason string `json:"reason"`
+}
+
+func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	var req revokeRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		http.Error(w, "bad json", http.StatusBadRequest)
+		return
+	}
+	switch {
+	case req.Token != "":
+		cap, err := s.Store.Revoke(req.Token, reasonOr(req.Reason, "admin"))
+		if err != nil {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		_ = s.Audit.Write(Event{Actor: "admin", Event: "cap.revoke", TokenID: cap.ID,
+			Trace: cap.Trace, Lease: cap.Lease, Decision: "allow", Result: "ok",
+			Detail: "reason=" + reasonOr(req.Reason, "admin")})
+		writeJSON(w, http.StatusOK, map[string]any{"revoked": 1})
+	case req.Trace != "":
+		n, err := s.Store.RevokeByTrace(req.Trace, reasonOr(req.Reason, "turn-end"))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		_ = s.Audit.Write(Event{Actor: "acp-remote", Event: "cap.revoke", Trace: req.Trace,
+			Decision: "allow", Result: "ok", Detail: fmt.Sprintf("matched=%d", n)})
+		writeJSON(w, http.StatusOK, map[string]any{"revoked": n})
+	case req.Lease != "":
+		n, err := s.Store.RevokeByLease(req.Lease, reasonOr(req.Reason, "lease-dead"))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		_ = s.Audit.Write(Event{Actor: "watchdog", Event: "cap.revoke", Lease: req.Lease,
+			Decision: "allow", Result: "ok", Detail: fmt.Sprintf("matched=%d", n)})
+		writeJSON(w, http.StatusOK, map[string]any{"revoked": n})
+	default:
+		http.Error(w, "token, trace or lease required", http.StatusBadRequest)
+	}
+}
+
+func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "GET only", http.StatusMethodNotAllowed)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"capabilities": s.Store.List()})
+}
+
+func reasonOr(s, fallback string) string {
+	if strings.TrimSpace(s) == "" {
+		return fallback
+	}
+	return s
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// writeDenial writes a small JSON refusal. It never includes request headers
+// or bodies; only the code and the policy coordinates.
+func writeDenial(w http.ResponseWriter, status int, d *Denial) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	if status == http.StatusUnauthorized {
+		// A Basic challenge is what makes a git client ask its credential
+		// helper for the capability token; without it git gives up instead of
+		// retrying with credentials.
+		w.Header().Set("WWW-Authenticate", `Basic realm="cred-broker"`)
+	}
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{
+		"code": string(d.Code), "entry": d.Entry, "op": d.Op,
+		"scope": d.Scope, "hint": d.Hint,
+	})
+}

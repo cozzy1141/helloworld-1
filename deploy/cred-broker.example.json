@@ -1,0 +1,19 @@
+{
+  "data_addr": "127.0.0.1:18996",
+  "admin_socket": "/var/lib/cred-broker/admin.sock",
+  "state_dir": "/var/lib/cred-broker",
+  "entries": [
+    {
+      "name": "git/test",
+      "upstream": "http://127.0.0.1:18899",
+      "username": "x-access-token",
+      "token_env": "CREDBROKER_TEST_ENTRY_TOKEN"
+    },
+    {
+      "name": "git/github",
+      "upstream": "https://github.com",
+      "username": "x-access-token",
+      "token_file": "/run/cred-broker/github.token"
+    }
+  ]
+}
