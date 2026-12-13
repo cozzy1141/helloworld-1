@@ -336,10 +336,24 @@ func validateCodexConfig(raw []byte) error {
 			return fmt.Errorf("config.toml 的 http_headers 缺少 %s", h)
 		}
 	}
+	// 只校验 key 存在还不够：手改/旧租约遗留的已下线模型也能混过校验，
+	// 下次 create 就继续跑死模型。这里与 command-code 的 validate 保持一致，
+	// 精确要求现网模型（单一来源 codexModel）。
+	model, ok := tomlStringValue(s, "model")
+	if !ok {
+		return fmt.Errorf("config.toml 的 model 必须是字符串")
+	}
+	if model != codexModel {
+		return fmt.Errorf("config.toml 的 model 必须是 %s（当前 %q）", codexModel, model)
+	}
 	return nil
 }
 
 func tomlHasKey(s, key string) bool {
+	_, ok := tomlStringValue(s, key)
+	if ok {
+		return true
+	}
 	for _, line := range strings.Split(s, "\n") {
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, key) {
@@ -350,6 +364,42 @@ func tomlHasKey(s, key string) bool {
 		}
 	}
 	return false
+}
+
+// tomlStringValue 读取顶层 `key = "value"` 的字符串值（仅用于本文件的简单 schema）。
+func tomlStringValue(s, key string) (string, bool) {
+	for _, line := range strings.Split(s, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, key) {
+			continue
+		}
+		rest := strings.TrimSpace(strings.TrimPrefix(line, key))
+		if !strings.HasPrefix(rest, "=") {
+			continue
+		}
+		rest = strings.TrimSpace(strings.TrimPrefix(rest, "="))
+		if len(rest) < 2 || rest[0] != '"' {
+			return "", false
+		}
+		var b strings.Builder
+		escaped := false
+		for _, r := range rest[1:] {
+			if escaped {
+				b.WriteRune(r)
+				escaped = false
+				continue
+			}
+			switch r {
+			case '\\':
+				escaped = true
+			case '"':
+				return b.String(), true
+			default:
+				b.WriteRune(r)
+			}
+		}
+	}
+	return "", false
 }
 
 func renderCodexConfig(auth AuthMaterial, _ Driver) ([]byte, error) {

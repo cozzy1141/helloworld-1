@@ -103,6 +103,37 @@ func TestCodexConfigValidation(t *testing.T) {
 	}
 }
 
+func TestCodexConfigRejectsDeadModel(t *testing.T) {
+	// 负向夹具：已下线模型名，仅用于断言校验会拒绝；拆成两段避免被当成活 pin。
+	deadModel := "deepseek-" + "flash"
+	d, ok := Get("codex-remote")
+	if !ok {
+		t.Fatal("codex-remote 未登记")
+	}
+	rendered, err := RenderConfigs(d, AuthMaterial{BaseURL: "https://gptload.stickland.top/v1"})
+	if err != nil {
+		t.Fatalf("codex RenderConfigs: %v", err)
+	}
+	good := string(rendered["config.toml"])
+	goodLine := `model = "` + gatewayFlashModel + `"`
+	if !strings.Contains(good, goodLine) {
+		t.Fatalf("渲染结果缺默认模型行 %q: %s", goodLine, good)
+	}
+	bad := strings.Replace(good, goodLine, `model = "`+deadModel+`"`, 1)
+	if !strings.Contains(bad, deadModel) {
+		t.Fatal("负向夹具构造失败")
+	}
+	if err := validateCodexConfig([]byte(bad)); err == nil {
+		t.Fatal("已下线模型应被 config.toml 校验拒绝")
+	} else if !strings.Contains(err.Error(), "model") {
+		t.Errorf("错误应指向 model: %v", err)
+	}
+	// 渲染出的现网模型必须能通过同一校验。
+	if err := validateCodexConfig([]byte(good)); err != nil {
+		t.Fatalf("渲染结果应通过校验: %v", err)
+	}
+}
+
 func TestCodexDefaultModelIsCurrentGatewayFlash(t *testing.T) {
 	const want = "deepseek-v4.1-flash"
 	if got := codexModel; got != want {
@@ -110,6 +141,12 @@ func TestCodexDefaultModelIsCurrentGatewayFlash(t *testing.T) {
 	}
 	if got := gatewayFlashModel; got != want {
 		t.Errorf("gatewayFlashModel = %q，期望 %q", got, want)
+	}
+	if got := codexModel; got != gatewayFlashModel {
+		t.Errorf("codexModel = %q，应引用单一来源 gatewayFlashModel = %q", got, gatewayFlashModel)
+	}
+	if got := commandCodeModel; got != "gptload/"+want {
+		t.Errorf("commandCodeModel = %q，期望 %q", got, "gptload/"+want)
 	}
 	d, ok := Get("codex-remote")
 	if !ok {
@@ -121,6 +158,17 @@ func TestCodexDefaultModelIsCurrentGatewayFlash(t *testing.T) {
 	}
 	if got := string(rendered["config.toml"]); !strings.Contains(got, `model = "`+want+`"`) {
 		t.Errorf("codex config.toml 未写入默认模型 %q: %s", want, got)
+	}
+	cc, ok := Get("command-code-remote")
+	if !ok {
+		t.Fatal("command-code-remote 未登记")
+	}
+	ccRendered, err := RenderConfigs(cc, AuthMaterial{BaseURL: commandCodeBaseURL})
+	if err != nil {
+		t.Fatalf("command-code RenderConfigs: %v", err)
+	}
+	if got := string(ccRendered["providers.json"]); !strings.Contains(got, `"`+want+`"`) {
+		t.Errorf("command-code providers.json 未写入默认模型 %q: %s", want, got)
 	}
 }
 
