@@ -91,9 +91,16 @@ test("fresh shell shows an honest empty state instead of seeded demo content", a
     ]) {
       assert.ok(!html.includes(fake), `fake/dead surface still rendered: ${fake}`);
     }
-    for (const honest of ["empty-state", "recent-empty", "session-tree-empty", "未配置网关地址和 API key"]) {
+    for (const honest of ["empty-state", "recent-empty", "未配置网关地址和 API key"]) {
       assert.ok(html.includes(honest), `honest surface missing: ${honest}`);
     }
+    // OA-HIDE-DEBUG: 会话树默认收在开发者模式里，默认壳不该有它。
+    assert.ok(!html.includes("session-tree-empty"), "session tree leaked into the default shell");
+    assert.ok(!html.includes('data-testid="active-session-id"'), "session id leaked into the default header");
+    // ...但开发者模式下它必须还在，否则等于删功能。
+    const devHtml = renderToStaticMarkup(createElement(Wave3App, { services, devMode: true }));
+    assert.ok(devHtml.includes("session-tree-empty"), "dev mode must still expose the session tree");
+    assert.ok(devHtml.includes('data-testid="active-session-id"'), "dev mode must still expose the session id");
   } finally {
     services.ticker.stop();
   }
@@ -142,7 +149,8 @@ test("＋新建任务 creates a real session id, clears the conversation and add
   const services = await createWave3Services();
   const root = client.createRoot(dom.win.document.getElementById("root"));
   try {
-    await react.act(async () => { root.render(react.createElement(Wave3App, { services })); });
+    // OA-HIDE-DEBUG: session ID 与树节点默认不渲染，显式开启开发者模式。
+    await react.act(async () => { root.render(react.createElement(Wave3App, { services, devMode: true })); });
     const before = dom.win.document.querySelector('[data-testid="active-session-id"]')?.textContent ?? "";
     await react.act(async () => {
       dom.win.document.querySelector('[data-testid="new-task"]').dispatchEvent(new dom.win.MouseEvent("click", { bubbles: true }));

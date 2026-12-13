@@ -305,7 +305,8 @@ test("Q4 live: pre-turn entry compaction persists + steering queues and delivers
     const reactRoot = reactDomClient.createRoot(dom.win.document.getElementById("root"));
     try {
       await react.act(async () => {
-        reactRoot.render(react.createElement(appModule.Wave3App, { services }));
+        // OA-HIDE-DEBUG: 生成调试面板默认不渲染，本用例读它，显式开启。
+        reactRoot.render(react.createElement(appModule.Wave3App, { services, devMode: true }));
       });
 
       // --- Phase A: entry compaction before the new user prompt ---

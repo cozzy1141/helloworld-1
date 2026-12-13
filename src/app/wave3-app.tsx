@@ -91,6 +91,7 @@ import { GlobalSearch, useGlobalSearchShortcut } from "../ui/GlobalSearch.tsx";
 import { ThemeToggle, useOaTheme } from "../ui/ThemeToggle.tsx";
 import { OA_THEME_CSS } from "../ui/theme.ts";
 import { SessionTree } from "../ui/SessionTree.tsx";
+import { loadDevMode, saveDevMode } from "./dev-mode.ts";
 import { SnapshotVaultPanel, type SnapshotBackend } from "../ui/SnapshotStoragePanel.tsx";
 import type { AsyncSnapshotStorage } from "../execution/snapshot-storage-async.ts";
 import type { VaultSession, VaultSessionSnapshot } from "../execution/vault-session.ts";
@@ -504,6 +505,11 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
 
 export interface Wave3AppProps {
   services: Wave3Services;
+  /**
+   * 开发者模式的初始值。不传 = 读 localStorage（默认关闭）；显式传值给
+   * 无 DOM 的 SSR 渲染 / 测试一个确定的起点。用户在设置里切换后以状态为准。
+   */
+  devMode?: boolean;
 }
 
 interface GenerationState {
@@ -596,7 +602,7 @@ function AppIcon({ name, size = 18 }: { name: AppIconName; size?: number }): Rea
   );
 }
 
-export function Wave3App({ services }: Wave3AppProps): ReactElement {
+export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): ReactElement {
   const { queues, taskStore, cronStore, ticker, budget, approvals, terminal, mcp } = services;
   // The deployment's *actual* secret source, resolved with the same order as
   // the app entry (window → build flag → process.env → vault default). It only
@@ -1541,6 +1547,9 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
   const [modelOpen, setModelOpen] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
+  // 开发者模式：默认关闭。关闭时 header 不显 session ID，侧栏不出会话树，
+  // 右面板不渲染「详情」与「高级 / 调试」两块内部信息。
+  const [devMode, setDevMode] = useState<boolean>(() => devModeInitial ?? loadDevMode());
   const [toast, setToast] = useState<{ id: number; text: string } | null>(null);
   const toastTimer = useRef<number | null>(null);
   const notify = useCallback((text: string) => {
@@ -1549,6 +1558,18 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
     if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
     toastTimer.current = window.setTimeout(() => setToast((current) => (current?.id === id ? null : current)), 1800);
   }, []);
+  // 开关即时生效；状态写进 localStorage（oa-dev-mode-v1），写失败时开关仍生效
+  // 但明确告知「刷新后会回到默认关闭」——不静默假装已持久化。
+  const toggleDevMode = () => {
+    const next = !devMode;
+    setDevMode(next);
+    const persisted = saveDevMode(next);
+    notify(
+      next
+        ? persisted ? "开发者模式已开启" : "开发者模式已开启（本地存储不可写，刷新后自动关闭）"
+        : persisted ? "开发者模式已关闭" : "开发者模式已关闭（本地存储不可写，刷新后自动开启）",
+    );
+  };
   const [savedFlash, setSavedFlash] = useState(false);
   const [modelQuery, setModelQuery] = useState("");
   const selectedKey = `${settings.provider}/${settings.modelId}`;
@@ -1717,6 +1738,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
       data-right-full={rightFull}
       data-sidebar-collapsed={sidebarCollapsed}
       data-theme={theme}
+      data-dev-mode={devMode ? "true" : "false"}
       data-session-rev={sessionRev}
     >
       <style>{`${OA_THEME_CSS}\n${OA_SHELL_CSS}`}</style>
@@ -1874,19 +1896,22 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
                       <span className="oa-recent-title">{session.title}</span>
                       <span className="oa-recent-date">{formatRelativeTime(session.updatedAt)}</span>
                     </button>
-                    <button
-                      type="button"
-                      className="oa-recent-export"
-                      data-testid={`recent-export-${index}`}
-                      aria-label={`导出会话 ${session.title}`}
-                      title="导出为 JSONL 文件（本机下载）"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        exportSessionRow(session);
-                      }}
-                    >
-                      导出
-                    </button>
+                    {/* 导出 JSONL 是内部格式：默认不显，开发者模式下才给。 */}
+                    {devMode ? (
+                      <button
+                        type="button"
+                        className="oa-recent-export"
+                        data-testid={`recent-export-${index}`}
+                        aria-label={`导出会话 ${session.title}`}
+                        title="导出为 JSONL 文件（本机下载）"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          exportSessionRow(session);
+                        }}
+                      >
+                        导出
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       className="oa-recent-delete"
@@ -1905,35 +1930,43 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
               ))}
             </ul>
           )}
-          <button
-            type="button"
-            className="oa-session-import"
-            data-testid="session-import"
-            onClick={() => sessionImportInputRef.current?.click()}
-          >
-            导入会话 JSONL
-          </button>
-          <input
-            ref={sessionImportInputRef}
-            type="file"
-            data-testid="session-import-input"
-            accept=".jsonl,.json,.txt,text/plain,application/json"
-            aria-label="选择要导入的会话 JSONL 文件"
-            tabIndex={-1}
-            style={{ display: "none" }}
-            onChange={onSessionImportFile}
-          />
-          {sessionImportError ? (
-            <p className="oa-session-import-error" data-testid="session-import-error" role="alert">
-              {sessionImportError}
-            </p>
+          {devMode ? (
+            <>
+              <button
+                type="button"
+                className="oa-session-import"
+                data-testid="session-import"
+                onClick={() => sessionImportInputRef.current?.click()}
+              >
+                导入会话 JSONL
+              </button>
+              <input
+                ref={sessionImportInputRef}
+                type="file"
+                data-testid="session-import-input"
+                accept=".jsonl,.json,.txt,text/plain,application/json"
+                aria-label="选择要导入的会话 JSONL 文件"
+                tabIndex={-1}
+                style={{ display: "none" }}
+                onChange={onSessionImportFile}
+              />
+              {sessionImportError ? (
+                <p className="oa-session-import-error" data-testid="session-import-error" role="alert">
+                  {sessionImportError}
+                </p>
+              ) : null}
+            </>
           ) : null}
-          <details className="oa-advanced-inline" data-testid="sidebar-advanced">
-            <summary>更多</summary>
-            <section className="oa-tree-section" aria-label="会话树">
-              <SessionTree manager={manager} showIds onNavigate={handleTreeNavigate} onFork={handleTreeFork} />
-            </section>
-          </details>
+          {/* 会话树（含 entry id/hash、custom/… 条目、fork）是内部结构：
+              默认隐藏，开发者模式才展开。 */}
+          {devMode ? (
+            <details className="oa-advanced-inline" data-testid="sidebar-advanced">
+              <summary>更多 · 开发者</summary>
+              <section className="oa-tree-section" aria-label="会话树">
+                <SessionTree manager={manager} showIds onNavigate={handleTreeNavigate} onFork={handleTreeFork} />
+              </section>
+            </details>
+          ) : null}
         </div>
 
         <div className="oa-sidebar-bottom">
@@ -1962,7 +1995,10 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
           <header className="oa-chat-header">
             <div className="oa-chat-heading">
               <h1 className="oa-chat-title">one-agent</h1>
-              <span className="oa-chat-subtitle" data-testid="active-session-id">会话 {activeSessionId.slice(0, 8)}</span>
+              {/* 会话 ID 是内部标识：默认不显，开发者模式下才露出。 */}
+              {devMode ? (
+                <span className="oa-chat-subtitle" data-testid="active-session-id">会话 {activeSessionId.slice(0, 8)}</span>
+              ) : null}
             </div>
             <div className="oa-chat-actions">
               <ThemeToggle theme={theme} onToggle={toggleTheme} />
@@ -2200,23 +2236,49 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
               </label>
             </div>
             {settingsSaveError ? <p className="oa-inline-error" role="alert">保存失败，请重试。</p> : null}
-            <details className="oa-advanced-inline">
-              <summary>详情</summary>
-              <div data-testid="provider-status" className="oa-detail-line">
-                注册表：{services.registry.status().map((status) => `${status.id}${status.enabled ? "✓" : "×"}`).join(" · ")}；
-                目录快照模型 {Object.values(services.catalog.providers).reduce((sum, provider) => sum + Object.keys(provider.models).length, 0)} 个
-              </div>
-              <div
-                data-testid="budget-store"
-                data-model={selectedKey}
-                data-max-tokens={budgetSnapshot.limits.maxTokens}
-                className="oa-detail-line"
-              >
-                tokens 上限 {Number.isFinite(budgetSnapshot.limits.maxTokens) ? budgetSnapshot.limits.maxTokens : "∞"}
-              </div>
-            </details>
+            {/* 注册表/目录/预算上限属于内部实现细节：默认不显。 */}
+            {devMode ? (
+              <details className="oa-advanced-inline" data-testid="settings-details">
+                <summary>详情</summary>
+                <div data-testid="provider-status" className="oa-detail-line">
+                  注册表：{services.registry.status().map((status) => `${status.id}${status.enabled ? "✓" : "×"}`).join(" · ")}；
+                  目录快照模型 {Object.values(services.catalog.providers).reduce((sum, provider) => sum + Object.keys(provider.models).length, 0)} 个
+                </div>
+                <div
+                  data-testid="budget-store"
+                  data-model={selectedKey}
+                  data-max-tokens={budgetSnapshot.limits.maxTokens}
+                  className="oa-detail-line"
+                >
+                  tokens 上限 {Number.isFinite(budgetSnapshot.limits.maxTokens) ? budgetSnapshot.limits.maxTokens : "∞"}
+                </div>
+              </details>
+            ) : null}
           </section>
 
+          {/* 开发者模式开关：放设置里（右面板顶部），状态落 localStorage。
+              关闭时下方调试面板整块不渲染，不只 CSS 隐藏。 */}
+          <section className="oa-panel-section" data-testid="dev-mode-section" aria-label="开发者模式">
+            <div className="oa-panel-head">
+              <strong>开发者模式</strong>
+              <span className="oa-dev-state" data-testid="dev-mode-state" data-on={devMode ? "true" : "false"}>
+                {devMode ? "已开启" : "已关闭"}
+              </span>
+            </div>
+            <p className="oa-panel-note">会话 ID、会话树、JSONL 导入导出与调试面板只在这里露出。普通使用无需开启。</p>
+            <label className="oa-switch-row">
+              <input
+                type="checkbox"
+                data-testid="dev-mode-toggle"
+                aria-label="开发者模式"
+                checked={devMode}
+                onChange={toggleDevMode}
+              />
+              <span>显示内部与调试信息</span>
+            </label>
+          </section>
+
+          {devMode ? (
           <details className="oa-debug-details" data-testid="advanced-panel">
             <summary>高级 / 调试</summary>
           <section className="oa-panel-section" data-testid="generation-panel" data-state={generation.phase} aria-label="生成">
@@ -2343,6 +2405,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
             <Terminal buffer={terminal} approval={approvals} onSubmit={onTerminal} />
           </section>
           </details>
+          ) : null}
         </div>
       </aside>
 
@@ -2752,6 +2815,10 @@ const OA_SHELL_CSS = `
 .oa-config-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; font-size: 12px; }
 .oa-config-row select { padding: 4px 8px; border: 1px solid var(--oa-border, #d9d9d9); }
 .oa-detail-line { margin-top: 4px; font-size: 11px; color: var(--oa-text-muted, #5c5c5c); overflow-wrap: anywhere; }
+.oa-dev-state { font-size: 11px; color: var(--oa-text-muted, #5c5c5c); }
+.oa-dev-state[data-on="true"] { color: var(--oa-success, #476b4f); }
+.oa-switch-row { display: flex; align-items: center; gap: 8px; font-size: 12px; cursor: pointer; }
+.oa-switch-row input { width: 15px; height: 15px; margin: 0; cursor: pointer; accent-color: var(--oa-accent, #38695f); }
 .oa-saved { font-size: 11px; color: var(--oa-success, #476b4f); animation: oa-fade 1.4s ease forwards; }
 @keyframes oa-fade { 70% { opacity: 1; } 100% { opacity: 0; } }
 .oa-advanced-inline { margin-top: 8px; border-top: 1px solid var(--oa-border, #d9d9d9); padding-top: 6px; }
