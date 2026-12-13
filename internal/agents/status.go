@@ -31,6 +31,12 @@ type RemoteStatus struct {
 	ConfigsOK *bool  `json:"configs_ok,omitempty"`
 	ProbeOK   *bool  `json:"probe_ok,omitempty"`
 	Error     string `json:"error,omitempty"`
+	// Failure 是这一行的失败分类，值与 client.Health.Failure 一致：
+	// http / timeout / refused / unreachable / decode。空表示探测成功。
+	// 逐后端降级靠它把“超时”和“503/HTTP 错”分开标，而不是合成一条总错误。
+	Failure string `json:"failure,omitempty"`
+	// StatusCode 是 HTTP 状态码（如 relay 空载的 503）；非 HTTP 失败为 0。
+	StatusCode int `json:"status_code,omitempty"`
 }
 
 // AgentRow 是 Agents 表格的一行。

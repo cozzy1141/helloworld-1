@@ -299,6 +299,39 @@ const (
 	FailDecode      = "decode"      // 200 但响应不是可解析的 Health
 )
 
+// HTTPStatusError 是非 200 响应。错误文案保持旧格式（status: body），
+// 额外携带状态码，供上层把“503 空载”和“超时/拒连”分开处理，
+// 而不是对着字符串做二次解析。
+type HTTPStatusError struct {
+	Status string // 如 "503 Service Unavailable"
+	Code   int    // 如 503
+	Body   string // 已截断的响应体（可空）
+}
+
+func (e *HTTPStatusError) Error() string {
+	if e.Body == "" {
+		return e.Status
+	}
+	return e.Status + ": " + e.Body
+}
+
+// FailureOf 把一次客户端错误的失败分类归到 Health.Failure 常量。
+// 逐后端展示（agent status / reconcile）用它把“超时”与“HTTP 503”分开标，
+// 单个后端失败只影响它自己那一行。
+func FailureOf(err error) string {
+	if err == nil {
+		return ""
+	}
+	var he *HTTPStatusError
+	if errors.As(err, &he) {
+		return FailHTTP
+	}
+	if errors.Is(err, context.Canceled) {
+		return ""
+	}
+	return classifyConnFailure(err)
+}
+
 // classifyConnFailure 把 HTTP 客户端的连接错误归到 Failure 常量。
 // 先看 context/超时，再看 ECONNREFUSED：超时在探活里意味着“黑洞端口”，
 // 与“端口没人听”对运维是两条完全不同的排查路径。
@@ -796,7 +829,7 @@ func (c *Client) Stat(ctx context.Context, p string) (StatResp, error) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return StatResp{}, fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(msg)))
+		return StatResp{}, &HTTPStatusError{Status: resp.Status, Code: resp.StatusCode, Body: strings.TrimSpace(string(msg))}
 	}
 	var out StatResp
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&out); err != nil {

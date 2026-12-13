@@ -33,6 +33,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"text/tabwriter"
 	"time"
 
@@ -41,7 +42,7 @@ import (
 	"github.com/stickland1101/bridge/internal/agents"
 	"github.com/stickland1101/bridge/internal/artifact"
 	"github.com/stickland1101/bridge/internal/client"
-	"github.com/stickland1101/bridge/internal/preflight"
+	"github.com/stickland1101/bridge/internal/router"
 	"github.com/stickland1101/bridge/internal/sched"
 )
 
@@ -169,7 +170,7 @@ func defaultAgentDeps() (*agentDeps, error) {
 		Poll:           5 * time.Second,
 	}
 	deps.RemoteCheck = defaultRemoteCheck("", "", deps.Now)
-	deps.RemoteVerify = defaultRemoteVerify("", "", deps.Now)
+	deps.RemoteVerify = defaultRemoteVerify("", "")
 	deps.RemoteEnsure = defaultRemoteEnsure("", "")
 	deps.Smoke = defaultSmoke
 	deps.PurgeRemote = defaultPurgeRemote("", "")
@@ -541,7 +542,7 @@ func cmdAgent(args []string) {
 	}
 	if *cfgPath != "" || *backend != "" {
 		deps.RemoteCheck = defaultRemoteCheck(*cfgPath, *backend, deps.Now)
-		deps.RemoteVerify = defaultRemoteVerify(*cfgPath, *backend, deps.Now)
+		deps.RemoteVerify = defaultRemoteVerify(*cfgPath, *backend)
 		deps.RemoteEnsure = defaultRemoteEnsure(*cfgPath, *backend)
 		deps.PurgeRemote = defaultPurgeRemote(*cfgPath, *backend)
 	}
@@ -760,12 +761,16 @@ func agentLoad(ctx context.Context, deps *agentDeps, id string, opts agentOption
 			if err != nil {
 				return fmt.Errorf("远端产物检查失败（可用 -skip-remote-check 跳过）: %w", err)
 			}
-			for _, s := range stats {
-				if !s.Exists {
-					return fmt.Errorf("远端产物不存在: %s（backend=%s）；先跑 bridge artifacts ensure 或补装", info.Adapter, s.Backend)
-				}
+			// 逐后端降级：只要存活的某个后端上有 adapter 就可装载，
+			// 不可达/缺装的后端逐条列出，而不是一个远端 503 把整次 load 拖死。
+			sum := summarizeRemote(stats)
+			if sum.Present == 0 {
+				return fmt.Errorf("远端产物不存在: %s（%s）；先跑 bridge artifacts ensure 或补装", info.Adapter, remoteSummaryText(stats))
 			}
-			fmt.Fprintf(deps.Out, "远端产物: %s 在 %d 个后端存在\n", info.Adapter, len(stats))
+			fmt.Fprintf(deps.Out, "远端产物: %s 在 %d/%d 个后端存在\n", info.Adapter, sum.Present, sum.Total)
+			for _, f := range sum.Failed {
+				fmt.Fprintf(deps.Out, "远端后端降级（不影响其它后端）: %s\n", f)
+			}
 		} else {
 			exists, detail, err := deps.RemoteCheck(ctx, info.Adapter)
 			if err != nil {
@@ -1044,8 +1049,20 @@ func agentStatus(ctx context.Context, deps *agentDeps, id string, opts agentOpti
 	}
 	if adapter != "" && deps.RemoteVerify != nil {
 		if stats, verr := deps.RemoteVerify(ctx, adapter); verr == nil {
+			// 行永远完整：不可达/超时的后端带 Error+Failure 单独列出，
+			// 整体不再退化成一条 "error: 没有可用的远端后端（503）"。
 			out["remote"] = stats
+			sum := summarizeRemote(stats)
+			out["remoteTotal"] = sum.Total
+			out["remotePresent"] = sum.Present
+			if len(sum.Failed) > 0 {
+				out["remoteFailed"] = sum.Failed
+			}
+			if len(sum.Missing) > 0 {
+				out["remoteMissing"] = sum.Missing
+			}
 		} else {
+			// 只有配置层错误（无远端后端 / -backend 不存在）才走到这里。
 			out["remote"] = "error: " + verr.Error()
 		}
 	}
@@ -1134,6 +1151,24 @@ func agentReconcile(ctx context.Context, deps *agentDeps, opts agentOptions) err
 		fmt.Fprintf(deps.Out, "已生成默认清单: %s\n", deps.ManifestPath)
 	}
 
+	// 逐后端远端状态按 adapter 记忆化：同一 adapter 在一次 reconcile 里只探一遍，
+	// 既给非 resident 的只读检查用，也给 resident 的展示列用。
+	remoteCache := map[string][]agents.RemoteStatus{}
+	remoteErrCache := map[string]error{}
+	verifyRemote := func(adapter string) ([]agents.RemoteStatus, error) {
+		adapter = strings.TrimSpace(adapter)
+		if adapter == "" || deps.RemoteVerify == nil {
+			return nil, nil
+		}
+		if stats, ok := remoteCache[adapter]; ok {
+			return stats, remoteErrCache[adapter]
+		}
+		stats, verr := deps.RemoteVerify(ctx, adapter)
+		remoteCache[adapter] = stats
+		remoteErrCache[adapter] = verr
+		return stats, verr
+	}
+
 	reg, err := deps.API.ListCustomAgents(ctx)
 	if err != nil {
 		return fmt.Errorf("读取注册表失败: %w", err)
@@ -1163,26 +1198,28 @@ func agentReconcile(ctx context.Context, deps *agentDeps, opts agentOptions) err
 			if adapter == "" || deps.RemoteVerify == nil {
 				continue
 			}
-			stats, verr := deps.RemoteVerify(ctx, adapter)
+			stats, verr := verifyRemote(adapter)
 			if verr != nil {
 				fmt.Fprintf(deps.Out, "%-16s REMOTE ERROR %v\n", id, verr)
 				remoteErrs[id] = verr.Error()
 				problems++
 				continue
 			}
-			ok := false
-			for _, s := range stats {
-				if s.Exists {
-					ok = true
-				}
+			sum := summarizeRemote(stats)
+			for _, f := range sum.Failed {
+				fmt.Fprintf(deps.Out, "%-16s REMOTE DEGRADED %s\n", id, f)
 			}
-			if !ok {
-				msg := fmt.Sprintf("远端 adapter 缺失: %s（只报不装）", adapter)
+			if sum.Present == 0 {
+				msg := fmt.Sprintf("远端 adapter 不可用: %s（%s）", adapter, remoteSummaryText(stats))
 				fmt.Fprintf(deps.Out, "%-16s REMOTE %s\n", id, msg)
 				remoteErrs[id] = msg
 				problems++
 			} else {
-				fmt.Fprintf(deps.Out, "%-16s REMOTE ok（%d 个后端）\n", id, len(stats))
+				fmt.Fprintf(deps.Out, "%-16s REMOTE ok（%d/%d 个后端）\n", id, sum.Present, sum.Total)
+				if len(sum.Failed) > 0 {
+					// 可达后端正常，不可达后端只在面板上标注，不算 reconcile 失败。
+					remoteErrs[id] = "部分后端不可达: " + strings.Join(sum.Failed, "; ")
+				}
 			}
 			upsertAgentStatus(st, id, func(r *agents.AgentStatusRec) { r.Remote = stats })
 			continue
@@ -1260,6 +1297,14 @@ func agentReconcile(ctx context.Context, deps *agentDeps, opts agentOptions) err
 		}
 		fmt.Fprintf(deps.Out, "%-16s %-16s spec=%s sha=%s args=%d\n",
 			id, action, filepath.Base(specFile), shortSHA(info.SHA256), len(info.Args))
+		// 展示用：逐后端 adapter 状态（resident 只读探测、不 ensure），
+		// 不可达后端单独标，不影响本次对账结论。
+		if stats, verr := verifyRemote(info.Adapter); verr == nil && len(stats) > 0 {
+			if sum := summarizeRemote(stats); len(sum.Failed) > 0 {
+				fmt.Fprintf(deps.Out, "%-16s REMOTE DEGRADED %s\n", id, strings.Join(sum.Failed, "; "))
+			}
+			upsertAgentStatus(st, id, func(r *agents.AgentStatusRec) { r.Remote = stats })
+		}
 	}
 
 	// 3) 用最新注册表刷新所有已知 agent 的注册态，dash 只读 status 文件。
@@ -1535,65 +1580,179 @@ func defaultSmoke(ctx context.Context, agentID string, timeout time.Duration) er
 	return nil
 }
 
-// defaultRemoteVerify 遍历预检出的全部远端后端，逐端 stat adapter。
-func defaultRemoteVerify(cfgPath, backend string, now func() time.Time) func(context.Context, string) ([]agents.RemoteStatus, error) {
+// remoteProbeTimeout 是单个后端 adapter 探测的上限。status 表不能因为
+// 一个后端挂死而无限等待：探测按后端并发、各自超时，失败只标自己那一行。
+var remoteProbeTimeout = 8 * time.Second
+
+// remoteStatFunc 探测单后端 adapter 是否存在（可注入，便于单测）。
+type remoteStatFunc func(ctx context.Context, b client.Backend, adapter string) (bool, error)
+
+// statAdapterOnBackend 是默认的单后端探测：直接打该后端 relay 的 /v1/fs/stat。
+func statAdapterOnBackend(ctx context.Context, b client.Backend, adapter string) (bool, error) {
+	st, err := client.New(b).Stat(ctx, adapter)
+	if err != nil {
+		return false, err
+	}
+	return st.Exists, nil
+}
+
+// probeRemoteAdapters 并发探测全部目标后端，返回与 backends 一一对应的行。
+//
+// 逐后端降级（本 lane 的核心保证）：任何后端失败只写进它自己那行
+// （Error/Failure/StatusCode），本函数不因单个、部分甚至全部后端失败而返回
+// 错误——整体视图始终按后端逐条展示，不会被一个 503 拖成一条总错误。
+func probeRemoteAdapters(ctx context.Context, adapter string, backends []client.Backend, timeout time.Duration, stat remoteStatFunc) []agents.RemoteStatus {
+	rows := make([]agents.RemoteStatus, len(backends))
+	var wg sync.WaitGroup
+	for i := range backends {
+		b := backends[i]
+		rows[i] = agents.RemoteStatus{Backend: b.Name, Adapter: adapter}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			cctx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
+			exists, err := stat(cctx, b, adapter)
+			if err != nil {
+				cls := client.FailureOf(err)
+				if cctx.Err() == context.DeadlineExceeded {
+					cls = client.FailTimeout
+				}
+				markRemoteFailure(&rows[i], err.Error(), cls, statusCodeOf(err))
+				return
+			}
+			rows[i].Exists = exists
+			if !exists {
+				rows[i].Error = "adapter 不存在"
+			}
+		}()
+	}
+	wg.Wait()
+	return rows
+}
+
+// markRemoteFailure 把一次探测失败写进单行；超时单独标出来，便于面板/CLI
+// 区分“后端回 503”和“后端根本不应答”两种完全不同的排障方向。
+func markRemoteFailure(row *agents.RemoteStatus, reason, failure string, status int) {
+	if strings.TrimSpace(reason) == "" {
+		reason = "探测失败"
+	}
+	if failure == client.FailTimeout {
+		reason = "探测超时: " + reason
+	}
+	row.Error = reason
+	row.Failure = failure
+	row.StatusCode = status
+}
+
+// statusCodeOf 取 HTTP 状态码；非 HTTP 错误（超时/拒连）返回 0。
+func statusCodeOf(err error) int {
+	var he *client.HTTPStatusError
+	if errors.As(err, &he) {
+		return he.Code
+	}
+	return 0
+}
+
+// configuredRemoteBackends 列出本次要用远端后端：全部配置里的远端后端（保持配置顺序），
+// 可用 -backend 缩小到单个。
+//
+// 刻意不再走 preflight.Choose：预检是给“派活”用的，会把不健康/503/饱和的
+// 后端从 Ordered 里剔掉。status 是展示，剔掉就等于让不可达后端消失，只剩
+// 一条“没有可用的远端后端”的总错误——正是要修复的系统性展示缺陷。
+func configuredRemoteBackends(cfg router.Config, want string) ([]client.Backend, error) {
+	want = strings.TrimSpace(want)
+	out := make([]client.Backend, 0, len(cfg.Backends))
+	found := false
+	for _, b := range cfg.Backends {
+		if want != "" && b.Name != want {
+			continue
+		}
+		found = true
+		if b.Local {
+			if want != "" {
+				return nil, fmt.Errorf("后端 %q 是本机后端，remote 只探远端执行端", want)
+			}
+			continue
+		}
+		out = append(out, b)
+	}
+	if want != "" && !found {
+		return nil, fmt.Errorf("未找到后端 %q", want)
+	}
+	if len(out) == 0 {
+		return nil, errors.New("配置里没有远端后端")
+	}
+	return out, nil
+}
+
+// remoteSummary 汇总逐后端探测结果：Present 为 adapter 存在的后端数，
+// Failed 为探测失败（不可达/超时/HTTP 错）的后端，Missing 为探测成功但
+// adapter 不存在的后端。调用方据此“可达的正常展示，不可达的单独标注”，
+// 不再用单个错误吞掉整张表。
+type remoteSummary struct {
+	Total   int
+	Present int
+	Failed  []string
+	Missing []string
+}
+
+func summarizeRemote(stats []agents.RemoteStatus) remoteSummary {
+	var s remoteSummary
+	s.Total = len(stats)
+	for _, r := range stats {
+		switch {
+		case r.Failure != "":
+			s.Failed = append(s.Failed, r.Backend+": "+r.Error)
+		case r.Exists:
+			s.Present++
+		default:
+			s.Missing = append(s.Missing, r.Backend)
+		}
+	}
+	return s
+}
+
+// remoteSummaryText 把逐后端结果压成一行人类可读的原因，供“一个都不可用”
+// 的报错和面板的降级备注用：每个后端一条，可达后端显式标 ok。
+func remoteSummaryText(stats []agents.RemoteStatus) string {
+	parts := make([]string, 0, len(stats))
+	for _, r := range stats {
+		switch {
+		case r.Error != "":
+			parts = append(parts, r.Backend+": "+r.Error)
+		case r.Exists:
+			parts = append(parts, r.Backend+": ok")
+		default:
+			parts = append(parts, r.Backend+": adapter 不存在")
+		}
+	}
+	if len(parts) == 0 {
+		return "没有远端后端结果"
+	}
+	return strings.Join(parts, "; ")
+}
+
+// defaultRemoteVerify 逐后端探测 adapter，绝不因单个/部分后端失败而整体报错。
+//
+// 返回 error 只表示“配置层没法探”（没有远端后端 / -backend 不存在 / 本机后端），
+// 后端不可达一律落在对应行的 Error+Failure 上，调用方按行展示。
+func defaultRemoteVerify(cfgPath, backend string) func(context.Context, string) ([]agents.RemoteStatus, error) {
 	return func(ctx context.Context, adapter string) ([]agents.RemoteStatus, error) {
-		if strings.TrimSpace(adapter) == "" {
+		adapter = strings.TrimSpace(adapter)
+		if adapter == "" {
 			return nil, nil
 		}
 		rt := mustRouter(cfgPath)
-		mgr := sched.NewManager(loadExecPolicy(), sched.OpenStore(""))
-		opts := preflight.Options{Want: backend, NeedSession: false, RemoteOnly: true}
-		plan, err := preflight.Choose(ctx, rt, mgr, opts)
+		backends, err := configuredRemoteBackends(rt.Config(), backend)
 		if err != nil {
 			return nil, err
 		}
-		if len(plan.Ordered) == 0 {
-			return nil, fmt.Errorf("没有可用的远端后端：%s", plan.RejectedText())
-		}
-		names := make([]string, 0, len(plan.Ordered))
-		stats := map[string]bool{}
-		statErrs := map[string]error{}
-		for _, target := range plan.Ordered {
-			c := client.New(target.Backend)
-			st, serr := c.Stat(ctx, adapter)
-			if serr != nil {
-				statErrs[target.Backend.Name] = serr
-			} else {
-				stats[target.Backend.Name] = st.Exists
-			}
-			names = append(names, target.Backend.Name)
-		}
-		out, firstErr := verifyAdapters(adapter, names, func(name string) (bool, error) {
-			return stats[name], statErrs[name]
-		})
-		return out, firstErr
+		return probeRemoteAdapters(ctx, adapter, backends, remoteProbeTimeout, statAdapterOnBackend), nil
 	}
 }
 
 // verifyAdapters 把多个后端的 stat 结果聚合成 RemoteStatus（纯函数便于单测）。
-func verifyAdapters(adapter string, backends []string, stat func(string) (bool, error)) ([]agents.RemoteStatus, error) {
-	out := make([]agents.RemoteStatus, 0, len(backends))
-	var firstErr error
-	for _, name := range backends {
-		rs := agents.RemoteStatus{Backend: name, Adapter: adapter}
-		exists, err := stat(name)
-		if err != nil {
-			rs.Error = err.Error()
-			if firstErr == nil {
-				firstErr = err
-			}
-		} else {
-			rs.Exists = exists
-			if !exists {
-				rs.Error = "adapter 不存在"
-			}
-		}
-		out = append(out, rs)
-	}
-	return out, firstErr
-}
-
 // defaultRemoteEnsure 按内嵌工件清单 ensure 远端 adapter；已存在时只 stat。
 func defaultRemoteEnsure(cfgPath, backend string) func(context.Context, string) error {
 	return func(ctx context.Context, adapter string) error {
