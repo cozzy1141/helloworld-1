@@ -20,6 +20,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { ChangeEvent, ReactElement } from "react";
 import { createRoot } from "react-dom/client";
+import { createPortal } from "react-dom";
 import type { AgentEvent, AgentMessage } from "@earendil-works/pi-agent-core";
 
 import { createExecutionBackends } from "../execution/backends.ts";
@@ -71,6 +72,22 @@ import {
   type SettingsMigrationResult,
 } from "../providers/settings.ts";
 import { applyComposerModelPreset, COMPOSER_MODEL_PRESETS, composerModelLabel } from "../providers/composerModels.ts";
+import {
+  buildModelGroups,
+  entryMatchesQuery,
+  filterModelGroups,
+  MODEL_FAVORITE_STORAGE_KEY,
+  MODEL_RECENT_LIMIT,
+  MODEL_RECENT_STORAGE_KEY,
+  pickerEntryKey,
+  pickerStorage,
+  pushRecent,
+  readKeyList,
+  resolveEntryKeys,
+  sectionGroups,
+  writeKeyList,
+  type PickerEntry,
+} from "../providers/modelPicker.ts";
 import { SessionManager } from "../session/manager.ts";
 import {
   downloadSessionExport,
@@ -1572,22 +1589,50 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
   };
   const [savedFlash, setSavedFlash] = useState(false);
   const [modelQuery, setModelQuery] = useState("");
+  const [modelAnchor, setModelAnchor] = useState<ModelMenuAnchor | null>(null);
+  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
+  const [openSections, setOpenSections] = useState<Record<string, boolean>>({});
+  const [recentModels, setRecentModels] = useState<string[]>(() => readKeyList(pickerStorage(), MODEL_RECENT_STORAGE_KEY));
+  const [favoriteModels, setFavoriteModels] = useState<string[]>(() => readKeyList(pickerStorage(), MODEL_FAVORITE_STORAGE_KEY));
+  const modelWrapRef = useRef<HTMLDivElement | null>(null);
   const selectedKey = `${settings.provider}/${settings.modelId}`;
   const pickerOptions = modelOptions(services.catalog);
-  // One picker: chat-capable models only. The native 391-option catalog select
-  // (embedding / TTS / image models included) is gone.
-  const chatOptions = chatModelOptions(services.catalog);
-  if (!chatOptions.some((option) => `${option.provider}/${option.id}` === selectedKey)) {
-    chatOptions.unshift({ provider: settings.provider, id: settings.modelId, name: settings.modelId, label: selectedKey, price: "自定义" });
-  }
-  const modelNeedle = modelQuery.trim().toLowerCase();
-  const visibleModelOptions = chatOptions.filter((option) =>
-    `${option.provider} ${option.id} ${option.name}`.toLowerCase().includes(modelNeedle),
+  // One picker: chat-capable models only, folded onto canonical model groups so
+  // the same model is not listed once per provider/snapshot date (see
+  // providers/modelPicker.ts). Variants stay reachable behind a disclosure.
+  const modelGroups = useMemo(() => {
+    const chatOptions = chatModelOptions(services.catalog);
+    if (!chatOptions.some((option) => `${option.provider}/${option.id}` === selectedKey)) {
+      chatOptions.unshift({ provider: settings.provider, id: settings.modelId, name: settings.modelId, label: selectedKey, price: "自定义" });
+    }
+    return buildModelGroups(chatOptions);
+  }, [services.catalog, selectedKey, settings.provider, settings.modelId]);
+  const modelSearching = modelQuery.trim().length > 0;
+  const visibleModelGroups = useMemo(() => filterModelGroups(modelGroups, modelQuery), [modelGroups, modelQuery]);
+  const modelSections = useMemo(() => {
+    const sections = sectionGroups(visibleModelGroups);
+    if (modelQuery.trim()) return sections;
+    // Keep the active model at the top of its own section so the current
+    // selection is never something the user has to scroll to find.
+    return sections.map((section) => {
+      const index = section.groups.findIndex((group) =>
+        group.variants.some((variant) => pickerEntryKey(variant) === selectedKey),
+      );
+      if (index <= 0) return section;
+      const groups = section.groups.slice();
+      const [active] = groups.splice(index, 1);
+      groups.unshift(active);
+      return { ...section, groups };
+    });
+  }, [visibleModelGroups, modelQuery, selectedKey]);
+  const recentEntries = useMemo(
+    () => resolveEntryKeys(modelGroups, recentModels).filter((entry) => entryMatchesQuery(entry, modelQuery)).slice(0, MODEL_RECENT_LIMIT),
+    [modelGroups, recentModels, modelQuery],
   );
-  const modelGroups = Array.from(new Set(visibleModelOptions.map((option) => option.provider))).map((provider) => ({
-    provider,
-    options: visibleModelOptions.filter((option) => option.provider === provider),
-  }));
+  const favoriteEntries = useMemo(
+    () => resolveEntryKeys(modelGroups, favoriteModels).filter((entry) => entryMatchesQuery(entry, modelQuery)),
+    [modelGroups, favoriteModels, modelQuery],
+  );
   if (!pickerOptions.some((option) => `${option.provider}/${option.id}` === selectedKey)) {
     pickerOptions.unshift({
       provider: settings.provider,
@@ -1621,28 +1666,104 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
 
   // Close transient popovers on Escape / outside click — a menu that stays open
   // after the mouse leaves is one of the "dead control" smells from the audit.
+  const closeModelMenu = useCallback(() => {
+    setModelOpen(false);
+    setModelQuery("");
+    setExpandedGroups({});
+    setOpenSections({});
+  }, []);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       setPlusOpen(false);
-      setModelOpen(false);
+      closeModelMenu();
       setDrawerOpen(false);
       setRightOpen(false);
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [closeModelMenu]);
   useEffect(() => {
     if (!plusOpen && !modelOpen) return;
     const onPointerDown = (event: PointerEvent | MouseEvent) => {
       const target = event.target;
       if (!(target instanceof Element)) return;
       if (plusOpen && !target.closest(".oa-plus-wrap")) setPlusOpen(false);
-      if (modelOpen && !target.closest(".oa-model-wrap")) setModelOpen(false);
+      // The picker is portalled to <body>, so it is outside .oa-model-wrap.
+      if (modelOpen && !target.closest(".oa-model-wrap") && !target.closest(".oa-model-menu-layer")) closeModelMenu();
     };
     document.addEventListener("pointerdown", onPointerDown);
     return () => document.removeEventListener("pointerdown", onPointerDown);
-  }, [plusOpen, modelOpen]);
+  }, [plusOpen, modelOpen, closeModelMenu]);
+
+  // The picker is anchored to the chip with viewport coordinates and portalled
+  // out of the composer, so neither the composer dock's stacking context, the
+  // sidebar nor the right panel can clip it. Re-measure on any viewport change.
+  const measureModelMenu = useCallback(() => {
+    const button = modelWrapRef.current?.querySelector('[data-testid="model-selector"]');
+    if (!button || typeof window === "undefined") return;
+    const rect = button.getBoundingClientRect();
+    const margin = 12;
+    const viewportWidth = window.innerWidth;
+    const viewportHeight = window.innerHeight;
+    const width = Math.max(240, Math.min(360, viewportWidth - margin * 2));
+    const left = Math.max(margin, Math.min(rect.right - width, viewportWidth - width - margin));
+    const spaceAbove = rect.top - margin;
+    const spaceBelow = viewportHeight - rect.bottom - margin;
+    const openUp = spaceAbove >= 220 || spaceAbove >= spaceBelow;
+    const available = openUp ? spaceAbove : spaceBelow;
+    const maxHeight = Math.max(180, Math.min(440, available - 8));
+    setModelAnchor(
+      openUp
+        ? { left, width, maxHeight, bottom: viewportHeight - rect.top + 8 }
+        : { left, width, maxHeight, top: rect.bottom + 8 },
+    );
+  }, []);
+  useEffect(() => {
+    if (!modelOpen) {
+      setModelAnchor(null);
+      return;
+    }
+    measureModelMenu();
+    const onViewportChange = () => measureModelMenu();
+    window.addEventListener("resize", onViewportChange);
+    window.addEventListener("scroll", onViewportChange, true);
+    return () => {
+      window.removeEventListener("resize", onViewportChange);
+      window.removeEventListener("scroll", onViewportChange, true);
+    };
+  }, [modelOpen, measureModelMenu]);
+  const toggleModelMenu = useCallback(() => {
+    if (modelOpen) {
+      setModelQuery("");
+      setExpandedGroups({});
+      setOpenSections({});
+    }
+    setModelOpen(!modelOpen);
+  }, [modelOpen]);
+  const chooseModelEntry = useCallback((entry: PickerEntry) => {
+    updateSettings({ provider: entry.provider, modelId: entry.id });
+    const key = pickerEntryKey(entry);
+    setRecentModels((previous) => {
+      const next = pushRecent(previous, key);
+      writeKeyList(pickerStorage(), MODEL_RECENT_STORAGE_KEY, next);
+      return next;
+    });
+    closeModelMenu();
+  }, [closeModelMenu]);
+  const toggleFavorite = useCallback((key: string) => {
+    setFavoriteModels((previous) => {
+      const next = previous.includes(key) ? previous.filter((item) => item !== key) : [key, ...previous];
+      writeKeyList(pickerStorage(), MODEL_FAVORITE_STORAGE_KEY, next);
+      return next;
+    });
+  }, []);
+  const toggleSection = useCallback((provider: string, open: boolean) => {
+    setOpenSections((previous) => ({ ...previous, [provider]: open }));
+  }, []);
+  const toggleGroup = useCallback((key: string) => {
+    setExpandedGroups((previous) => ({ ...previous, [key]: !previous[key] }));
+  }, []);
 
   // The chip is a view of `settings` — the same object generation reads.
   const presetLabel = composerModelLabel(settings);
@@ -2119,52 +2240,182 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
                   </div>
                 ) : null}
               </div>
-              <div className="oa-model-wrap">
-                <button type="button" className="oa-model-btn" data-testid="model-selector" aria-label="模型选择器" onClick={() => setModelOpen((value) => !value)}>
+              <div className="oa-model-wrap" ref={modelWrapRef}>
+                <button
+                  type="button"
+                  className="oa-model-btn"
+                  data-testid="model-selector"
+                  aria-label="模型选择器"
+                  aria-haspopup="dialog"
+                  aria-expanded={modelOpen}
+                  onClick={toggleModelMenu}
+                >
                 {presetLabel} <AppIcon name="chevron" size={14} />
               </button>
-              {modelOpen ? (
-                <div className="oa-popover oa-model-menu" data-testid="model-menu">
-                  <div className="oa-model-search">
-                    <AppIcon name="search" size={14} />
-                    <input
-                      data-testid="model-search"
-                      aria-label="搜索模型"
-                      autoFocus
-                      placeholder="搜索模型…"
-                      value={modelQuery}
-                      onChange={(event) => setModelQuery(event.target.value)}
-                    />
-                  </div>
-                  <div className="oa-model-list">
-                    {modelGroups.length === 0 ? <p className="oa-model-empty">没有匹配的模型</p> : null}
-                    {modelGroups.map((group) => (
-                      <div className="oa-model-group" key={group.provider}>
-                        <div className="oa-model-group-title">{group.provider}</div>
-                        {group.options.map((option) => {
-                          const key = `${option.provider}/${option.id}`;
-                          return (
+              {modelOpen && modelAnchor ? createPortal(
+                <div className="oa-model-menu-layer" data-testid="model-menu-layer">
+                  <div
+                    className="oa-model-menu"
+                    data-testid="model-menu"
+                    role="dialog"
+                    aria-label="选择模型"
+                    style={{
+                      left: `${modelAnchor.left}px`,
+                      width: `${modelAnchor.width}px`,
+                      maxHeight: `${modelAnchor.maxHeight}px`,
+                      ...(modelAnchor.bottom !== undefined
+                        ? { bottom: `${modelAnchor.bottom}px` }
+                        : { top: `${modelAnchor.top ?? 0}px` }),
+                    }}
+                  >
+                    <div className="oa-model-search">
+                      <AppIcon name="search" size={14} />
+                      <input
+                        data-testid="model-search"
+                        aria-label="搜索模型"
+                        autoFocus
+                        placeholder="搜索模型…"
+                        value={modelQuery}
+                        onChange={(event) => setModelQuery(event.target.value)}
+                        onKeyDown={(event) => {
+                          if (event.key !== "Enter") return;
+                          const first = visibleModelGroups[0];
+                          if (first) chooseModelEntry(first.preferred);
+                        }}
+                      />
+                      {modelQuery ? (
+                        <button type="button" className="oa-model-clear" aria-label="清空搜索" onClick={() => setModelQuery("")}>×</button>
+                      ) : null}
+                    </div>
+                    <div className="oa-model-list" data-testid="model-list">
+                      {recentEntries.length > 0 ? (
+                        <div className="oa-model-section" data-testid="model-recent">
+                          <div className="oa-model-section-static">最近使用</div>
+                          {recentEntries.map((entry) => (
+                            <ModelPickerRow
+                              key={`recent-${pickerEntryKey(entry)}`}
+                              entry={entry}
+                              active={pickerEntryKey(entry) === activeModelKey}
+                              favorite={favoriteModels.includes(pickerEntryKey(entry))}
+                              onSelect={chooseModelEntry}
+                              onToggleFavorite={toggleFavorite}
+                            />
+                          ))}
+                        </div>
+                      ) : null}
+                      {favoriteEntries.length > 0 ? (
+                        <div className="oa-model-section" data-testid="model-favorites">
+                          <div className="oa-model-section-static">收藏</div>
+                          {favoriteEntries.map((entry) => (
+                            <ModelPickerRow
+                              key={`fav-${pickerEntryKey(entry)}`}
+                              entry={entry}
+                              active={pickerEntryKey(entry) === activeModelKey}
+                              favorite
+                              onSelect={chooseModelEntry}
+                              onToggleFavorite={toggleFavorite}
+                            />
+                          ))}
+                        </div>
+                      ) : null}
+                      {visibleModelGroups.length === 0 && recentEntries.length === 0 && favoriteEntries.length === 0 ? (
+                        <p className="oa-model-empty">没有匹配的模型</p>
+                      ) : null}
+                      {modelSections.map((section) => {
+                        // Collapsed by default: the active provider is open so the
+                        // current model is always one glance away, and any search
+                        // auto-expands whatever matched.
+                        const open = modelSearching || (openSections[section.provider] ?? section.provider === settings.provider);
+                        return (
+                          <div className="oa-model-section" key={section.provider} data-provider={section.provider}>
                             <button
                               type="button"
-                              key={key}
-                              data-active={activeModelKey === key}
-                              data-model-id={key}
-                              title={`${key} · ${option.price ?? "价格未知"}`}
-                              onClick={() => {
-                                updateSettings({ provider: option.provider, modelId: option.id });
-                                setModelOpen(false);
-                                setModelQuery("");
-                              }}
+                              className="oa-model-section-head"
+                              data-expanded={open}
+                              data-testid={`model-section-${section.provider}`}
+                              aria-expanded={open}
+                              onClick={() => toggleSection(section.provider, !open)}
                             >
-                              <span className="oa-model-name">{option.name || option.id}</span>
-                              <span className="oa-model-meta">{option.price ?? "价格未知"}</span>
+                              <span className="oa-model-section-name">{section.provider}</span>
+                              <span className="oa-model-section-count">{section.groups.length}</span>
+                              <AppIcon name="chevron" size={12} />
                             </button>
-                          );
-                        })}
-                      </div>
-                    ))}
+                            {open ? section.groups.map((group) => {
+                              const groupKey = pickerEntryKey(group.preferred);
+                              const expanded = Boolean(expandedGroups[group.key]);
+                              const active = group.variants.some((variant) => pickerEntryKey(variant) === activeModelKey);
+                              const detail = group.variants.length > 1
+                                ? `${groupKey} · ${group.variants.length} 个来源 · ${group.preferred.price ?? "价格未知"}`
+                                : `${groupKey} · ${group.preferred.price ?? "价格未知"}`;
+                              return (
+                                <div className="oa-model-item" key={group.key} data-expanded={expanded}>
+                                  <button
+                                    type="button"
+                                    className="oa-model-row"
+                                    data-active={active}
+                                    data-model-id={groupKey}
+                                    title={detail}
+                                    onClick={() => chooseModelEntry(group.preferred)}
+                                  >
+                                    <span className="oa-model-name">{group.name}</span>
+                                    {group.variants.length > 1 ? <span className="oa-model-count">+{group.variants.length - 1}</span> : null}
+                                  </button>
+                                  {group.variants.length > 1 ? (
+                                    <button
+                                      type="button"
+                                      className="oa-model-expand"
+                                      aria-label={`${group.name} 的其他来源`}
+                                      aria-expanded={expanded}
+                                      data-testid={`model-expand-${group.key}`}
+                                      onClick={() => toggleGroup(group.key)}
+                                    ><AppIcon name="chevron" size={11} /></button>
+                                  ) : null}
+                                  <button
+                                    type="button"
+                                    className="oa-model-fav"
+                                    data-favorited={favoriteModels.includes(groupKey)}
+                                    aria-label={favoriteModels.includes(groupKey) ? `取消收藏 ${group.name}` : `收藏 ${group.name}`}
+                                    onClick={() => toggleFavorite(groupKey)}
+                                  >★</button>
+                                  {expanded ? (
+                                    <div className="oa-model-variants" data-testid={`model-variants-${group.key}`}>
+                                      {group.variants.map((variant) => {
+                                        const variantKey = pickerEntryKey(variant);
+                                        return (
+                                          <div className="oa-model-item" data-variant="true" key={variantKey}>
+                                            <button
+                                              type="button"
+                                              className="oa-model-row"
+                                              data-active={variantKey === activeModelKey}
+                                              data-model-id={variantKey}
+                                              title={`${variantKey} · ${variant.price ?? "价格未知"}`}
+                                              onClick={() => chooseModelEntry(variant)}
+                                            >
+                                              <span className="oa-model-provider">{variant.provider}</span>
+                                              <span className="oa-model-name">{variant.id}</span>
+                                            </button>
+                                            <button
+                                              type="button"
+                                              className="oa-model-fav"
+                                              data-favorited={favoriteModels.includes(variantKey)}
+                                              aria-label={favoriteModels.includes(variantKey) ? `取消收藏 ${variantKey}` : `收藏 ${variantKey}`}
+                                              onClick={() => toggleFavorite(variantKey)}
+                                            >★</button>
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  ) : null}
+                                </div>
+                              );
+                            }) : null}
+                          </div>
+                        );
+                      })}
+                    </div>
                   </div>
-                </div>
+                </div>,
+                document.body,
               ) : null}
               </div>
             </div>
@@ -2428,11 +2679,62 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
   );
 }
 
+/**
+ * Viewport-space placement for the portalled model menu. `bottom` is used when
+ * the menu opens upward from the chip (the common case), `top` when there is no
+ * room above; both are measured against the live chip rect so the panel stays
+ * fully on-screen at any width.
+ */
+interface ModelMenuAnchor {
+  left: number;
+  width: number;
+  maxHeight: number;
+  top?: number;
+  bottom?: number;
+}
+
+/** One selectable model row. Price is deliberately only in the hover title. */
+function ModelPickerRow({
+  entry,
+  active,
+  favorite,
+  onSelect,
+  onToggleFavorite,
+}: {
+  entry: PickerEntry;
+  active: boolean;
+  favorite: boolean;
+  onSelect: (entry: PickerEntry) => void;
+  onToggleFavorite: (key: string) => void;
+}): ReactElement {
+  const key = pickerEntryKey(entry);
+  return (
+    <div className="oa-model-item">
+      <button
+        type="button"
+        className="oa-model-row"
+        data-active={active}
+        data-model-id={key}
+        title={`${key} · ${entry.price ?? "价格未知"}`}
+        onClick={() => onSelect(entry)}
+      >
+        <span className="oa-model-name">{entry.name || entry.id}</span>
+      </button>
+      <button
+        type="button"
+        className="oa-model-fav"
+        data-favorited={favorite}
+        aria-label={favorite ? `取消收藏 ${entry.name}` : `收藏 ${entry.name}`}
+        onClick={() => onToggleFavorite(key)}
+      >★</button>
+    </div>
+  );
+}
+
 export interface MountedWave3App {
   services: Wave3Services;
   unmount: () => void;
 }
-
 /** Browser entry: build services, render into `root`, return a disposer. */
 export async function mountWave3App(root: HTMLElement, options: Wave3AppOptions = {}): Promise<MountedWave3App> {
   const services = await createWave3Services(options);
@@ -2641,11 +2943,7 @@ const OA_SHELL_CSS = `
 .oa-plus-menu button { display: flex; flex-direction: column; gap: 2px; border: 0; border-radius: 8px; background: transparent; padding: 7px 8px; text-align: left; }
 .oa-plus-menu button:hover { background: var(--oa-surface-2,#ececec); }
 .oa-plus-menu small { color: var(--oa-text-muted,#5c5c5c); font-size: 11px; }
-.oa-model-menu { right: 0; display: flex; flex-direction: column; width: 220px; max-height: 260px; overflow: auto; padding: 6px; }
-.oa-model-menu button { display: flex; justify-content: space-between; gap: 8px; border: 0; border-radius: 8px; background: transparent; padding: 7px 8px; font-size: 13px; text-align: left; }
-.oa-model-menu button:hover { background: var(--oa-surface-2,#ececec); }
-.oa-model-menu button[data-active="true"] { color: var(--oa-accent,#4f6f6a); font-weight: 700; }
-.oa-model-meta { color: var(--oa-text-muted,#5c5c5c); font-size: 11px; }
+
 
 .oa-right {
   position: relative; z-index: 30; display: flex; flex-direction: column;
@@ -2797,15 +3095,53 @@ const OA_SHELL_CSS = `
 .oa-app[data-plus-open="true"] .oa-composer-dock { padding-bottom: 112px; }
 .oa-plus-menu button small { display: none; }
 .oa-model-btn { display: inline-flex; align-items: center; gap: 6px; max-width: 190px; overflow: hidden; white-space: nowrap; }
-.oa-model-menu { width: min(320px, 88vw); max-height: min(420px, 60dvh); padding: 0; overflow: hidden; }
-.oa-model-search { position: sticky; top: 0; display: flex; align-items: center; gap: 6px; padding: 8px; border-bottom: 1px solid var(--oa-border, #d9d9d9); background: var(--oa-surface, #fff); }
-.oa-model-search input { width: 100%; border: 1px solid var(--oa-border, #d9d9d9); padding: 5px 8px; }
-.oa-model-list { overflow-y: auto; max-height: min(360px, 52dvh); padding: 4px; }
-.oa-model-group-title { padding: 6px 8px 2px; font-size: 11px; color: var(--oa-text-muted, #5c5c5c); text-transform: uppercase; letter-spacing: .4px; }
-.oa-model-menu button { gap: 10px; }
-.oa-model-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.oa-model-meta { flex: none; font-size: 10px; color: var(--oa-text-muted, #5c5c5c); }
-.oa-model-empty { margin: 8px; font-size: 12px; color: var(--oa-text-muted, #5c5c5c); }
+
+/* ---- Composer model picker --------------------------------------------
+ * Portalled to <body> and placed with viewport coordinates (see
+ * measureModelMenu) so no ancestor's overflow/stacking context can clip it:
+ * the composer dock, the left sidebar and the right panel all paint below.
+ */
+.oa-model-menu-layer { position: fixed; inset: 0; z-index: 200; pointer-events: none; }
+.oa-model-menu {
+  position: fixed; z-index: 201; pointer-events: auto;
+  display: flex; flex-direction: column; min-width: 240px;
+  border: 1px solid var(--oa-border, #d9d9d9); border-radius: 14px;
+  background: var(--oa-surface, #fff); box-shadow: 0 18px 44px rgba(0, 0, 0, .18);
+  overflow: hidden;
+}
+.oa-model-search { display: flex; align-items: center; gap: 6px; flex: none; padding: 8px 10px; border-bottom: 1px solid var(--oa-border, #d9d9d9); background: var(--oa-surface, #fff); color: var(--oa-text-muted, #5c5c5c); }
+.oa-model-search input { flex: 1; min-width: 0; border: 0; background: transparent; padding: 2px 0; font: inherit; font-size: 13px; color: var(--oa-text, #1a1a1a); outline: none; }
+.oa-model-clear { flex: none; border: 0; background: transparent; padding: 0 4px; font-size: 14px; line-height: 1; color: var(--oa-text-muted, #5c5c5c); }
+.oa-model-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 4px 6px 8px; }
+.oa-model-section + .oa-model-section { margin-top: 2px; }
+.oa-model-section-head {
+  display: flex; align-items: center; gap: 6px; width: 100%;
+  border: 0; background: transparent; padding: 7px 6px 3px;
+  font-size: 11px; letter-spacing: .4px; text-transform: uppercase;
+  color: var(--oa-text-muted, #5c5c5c); text-align: left;
+}
+.oa-model-section-head svg { margin-left: auto; transition: transform .12s ease; }
+.oa-model-section-head[data-expanded="false"] svg { transform: rotate(-90deg); }
+.oa-model-section-static { padding: 7px 6px 3px; font-size: 11px; letter-spacing: .4px; text-transform: uppercase; color: var(--oa-text-muted, #5c5c5c); }
+.oa-model-section-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.oa-model-section-count { flex: none; font-size: 10px; opacity: .7; }
+.oa-model-item { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; column-gap: 2px; border-radius: 8px; }
+.oa-model-item:hover { background: var(--oa-surface-2, #ececec); }
+.oa-model-row { display: flex; align-items: center; gap: 8px; min-width: 0; border: 0; border-radius: 8px; background: transparent; padding: 6px 8px; font-size: 13px; text-align: left; }
+.oa-model-row[data-active="true"] { color: var(--oa-accent, #4f6f6a); font-weight: 700; }
+.oa-model-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.oa-model-provider { flex: none; min-width: 62px; font-size: 10px; color: var(--oa-text-muted, #5c5c5c); }
+.oa-model-count { flex: none; font-size: 10px; color: var(--oa-text-muted, #5c5c5c); border: 1px solid var(--oa-border, #d9d9d9); border-radius: 999px; padding: 0 5px; }
+.oa-model-expand, .oa-model-fav { border: 0; background: transparent; padding: 4px 6px; line-height: 1; color: var(--oa-text-muted, #5c5c5c); }
+.oa-model-expand { opacity: .55; }
+.oa-model-expand[aria-expanded="true"] svg { transform: rotate(180deg); }
+.oa-model-fav { font-size: 13px; opacity: .3; }
+.oa-model-fav[data-favorited="true"] { opacity: 1; color: var(--oa-warning, #73613a); }
+.oa-model-variants { grid-column: 1 / -1; margin: 0 0 4px 14px; padding-left: 6px; border-left: 1px dashed var(--oa-border, #d9d9d9); }
+.oa-model-variants .oa-model-row { padding: 3px 6px; font-size: 12px; }
+.oa-model-variants .oa-model-item:hover { background: transparent; }
+.oa-model-variants .oa-model-row:hover { background: var(--oa-surface-2, #ececec); }
+.oa-model-empty { margin: 12px 8px; font-size: 12px; color: var(--oa-text-muted, #5c5c5c); }
 .oa-right-scrim { display: none; }
 .oa-panel-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
 .oa-panel-section { border-radius: var(--oa-radius-lg, 14px); box-shadow: var(--oa-shadow-sm, 0 1px 3px rgba(0,0,0,.06)); }

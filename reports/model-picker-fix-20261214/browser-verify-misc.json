@@ -1,0 +1,58 @@
+[
+  {
+    "name": "empty search shows the empty state, no stale rows",
+    "ok": true,
+    "detail": {
+      "text": "没有匹配的模型",
+      "rows": 0
+    }
+  },
+  {
+    "name": "Escape closes the picker",
+    "ok": true,
+    "detail": {
+      "menuOpen": false
+    }
+  },
+  {
+    "name": "outside click closes the picker and is not swallowed by the layer",
+    "ok": true,
+    "detail": {
+      "hitTest": {
+        "tag": "DIV",
+        "cls": "oa-group-label",
+        "inLayer": false
+      },
+      "menuOpen": false
+    }
+  },
+  {
+    "name": "picker re-anchors on resize and stays inside the viewport",
+    "ok": true,
+    "detail": {
+      "ok": true,
+      "rect": {
+        "left": 66.453125,
+        "top": 206.8125,
+        "right": 426.453125,
+        "bottom": 560
+      },
+      "vp": {
+        "w": 1000,
+        "h": 620
+      }
+    }
+  },
+  {
+    "name": "after switching, chip label + active row + persisted settings agree",
+    "ok": true,
+    "detail": {
+      "target": "google/gemini-3.1-pro-preview",
+      "sync": {
+        "label": "gemini-3.1-pro-preview",
+        "active": "google/gemini-3.1-pro-preview",
+        "stored": "google/gemini-3.1-pro-preview"
+      }
+    }
+  }
+]
