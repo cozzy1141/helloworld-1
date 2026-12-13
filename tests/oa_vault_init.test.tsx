@@ -244,7 +244,7 @@ test("I3 initialize refusals are local, secret-free, and write nothing", async (
     }
 
     // Copy mapping stays secret-free for every code.
-    assert.equal(describeInitFailure(new VaultUnlockError("ALREADY_INITIALIZED")), "vault 已初始化，请使用解锁");
+    assert.equal(describeInitFailure(new VaultUnlockError("ALREADY_INITIALIZED")), "金库已存在，请直接用「解锁」。");
     assert.equal(describeInitFailure(new VaultUnlockError("INIT_FAILED")), "初始化失败");
     assert.ok(describeInitFailure(new VaultUnlockError("VAULT-UNAVAILABLE" as never)).includes("VAULT-UNAVAILABLE"));
     assert.equal(describeInitFailure(new Error(PASS)).includes(PASS), false);

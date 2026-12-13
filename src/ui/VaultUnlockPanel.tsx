@@ -18,6 +18,10 @@
  *     local failure), then `session.initialize` creates the vault and enters
  *     the unlocked state. A non-empty/unavailable vault never shows it.
  *   - No vault handle → `VAULT-UNAVAILABLE`, never a silent env downgrade.
+ *   - OA-VAULT-FLOW (2026-12-14): the panel is not optional furniture. Sending
+ *     in `vault` source mode needs an unlocked vault, so the host can drive it
+ *     open (`openRequest`) straight from the send-time failure, and the copy
+ *     says "发送消息前需要先解锁" instead of a wall of explanation.
  *   - `OA_SECRET_SOURCE` is never read or written here; its default is now
  *     `vault` (deployment switch), with explicit `env` as the rollback.
  *   - The `VAULT-UNAVAILABLE` banner and the hint copy are conditioned on the
@@ -29,7 +33,7 @@
  * Ownership: UI group (vault unlock surface).
  */
 
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { ReactElement } from "react";
 
 import type { CredentialResolver, SecretSource } from "../execution/host-credentials.ts";
@@ -68,6 +72,18 @@ export interface VaultUnlockPanelProps {
    */
   secretSource?: SecretSource | null;
   title?: string;
+  /**
+   * Host-driven open request (OA-VAULT-FLOW): the send-time "金库未解锁" guide
+   * has to land the user *inside* the right form in one step. `seq` makes a
+   * repeated click re-open the same panel; `init` falls back to unlock when the
+   * vault turns out to exist already.
+   */
+  openRequest?: VaultOpenRequest | null;
+}
+
+export interface VaultOpenRequest {
+  panel: "unlock" | "init";
+  seq: number;
 }
 
 function minutesOf(ms: number): string {
@@ -80,7 +96,7 @@ export function describeUnlockFailure(error: unknown): string {
   if (error instanceof VaultUnlockError) {
     switch (error.code) {
       case VAULT_UNAVAILABLE_CODE:
-        return `${VAULT_UNAVAILABLE_TEXT}：当前部署未接入 vault（fail-closed，不会回退到 env 读取）`;
+        return `${VAULT_UNAVAILABLE_TEXT}：本部署未接入 vault`;
       case "EMPTY_PASSPHRASE":
         return "口令不能为空";
       case "WEAK_PASSPHRASE":
@@ -88,7 +104,7 @@ export function describeUnlockFailure(error: unknown): string {
       case "PASSPHRASE_TOO_LONG":
         return `口令过长：最多 ${MAX_VAULT_PASSPHRASE_LENGTH} 个字符`;
       case NO_VERIFIER_CODE:
-        return "无法校验口令：vault 内没有可用于校验的条目（fail-closed，未解锁）";
+        return "无法校验口令：金库里没有可校验条目（未解锁）";
       case "UNLOCK_FAILED":
         // R3: only "wrong passphrase" vs "no verifier" may be distinguishable.
         // Resolver internals (DECRYPT_FAILED / INVALID_ENVELOPE / …) stay hidden.
@@ -110,7 +126,7 @@ export function describeInitFailure(error: unknown): string {
   if (error instanceof VaultUnlockError) {
     switch (error.code) {
       case VAULT_UNAVAILABLE_CODE:
-        return `${VAULT_UNAVAILABLE_TEXT}：当前部署未接入 vault（fail-closed，不会回退到 env 读取）`;
+        return `${VAULT_UNAVAILABLE_TEXT}：本部署未接入 vault`;
       case "EMPTY_PASSPHRASE":
         return "口令不能为空";
       case "WEAK_PASSPHRASE":
@@ -118,7 +134,7 @@ export function describeInitFailure(error: unknown): string {
       case "PASSPHRASE_TOO_LONG":
         return `口令过长：最多 ${MAX_VAULT_PASSPHRASE_LENGTH} 个字符`;
       case "ALREADY_INITIALIZED":
-        return "vault 已初始化，请使用解锁";
+        return "金库已存在，请直接用「解锁」。";
       default:
         return "初始化失败";
     }
@@ -196,6 +212,7 @@ export function VaultUnlockPanel(props: VaultUnlockPanelProps): ReactElement {
     verifyKey = null,
     secretSource = null,
     title = "vault",
+    openRequest = null,
   } = props;
 
   const session = useMemo<VaultSession>(
@@ -225,6 +242,10 @@ export function VaultUnlockPanel(props: VaultUnlockPanelProps): ReactElement {
   const [initConfirm, setInitConfirm] = useState("");
   const [initError, setInitError] = useState<string | null>(null);
   const [initProbe, setInitProbe] = useState<VaultInitializationState | "unknown">("unknown");
+  const rootRef = useRef<HTMLElement | null>(null);
+  // Last handled request sequence: re-renders never re-open a form the user
+  // closed by hand, only a new click (new seq) does.
+  const handledSeqRef = useRef<number | null>(null);
 
   const unavailable = snapshot.status === "unavailable";
   const unlocked = snapshot.status === "unlocked";
@@ -269,6 +290,30 @@ export function VaultUnlockPanel(props: VaultUnlockPanelProps): ReactElement {
       cancelled = true;
     };
   }, [session, unavailable, unlocked]);
+
+  // OA-VAULT-FLOW: host-driven jump straight into the form that unblocks
+  // sending. Locked vault → unlock form; empty vault → first-time setup form
+  // (falling back to unlock once the probe says an entry already exists).
+  useEffect(() => {
+    if (!openRequest || unavailable) return;
+    if (handledSeqRef.current === openRequest.seq) return;
+    // A first-time-setup request waits for the empty-vault probe, so the form
+    // that opens is the one the button promised.
+    if (openRequest.panel === "init" && initProbe === "unknown") return;
+    handledSeqRef.current = openRequest.seq;
+    const wantsInit = openRequest.panel === "init" && initProbe === "empty";
+    setOpen(!wantsInit);
+    setInitOpen(wantsInit);
+    setError(null);
+    setInitError(null);
+  }, [openRequest, unavailable, initProbe]);
+
+  // Opening a form puts the caret in it: one click, then type.
+  useEffect(() => {
+    if (!open && !initOpen) return;
+    const selector = initOpen ? '[data-testid="vault-init-input"]' : '[data-testid="vault-unlock-input"]';
+    rootRef.current?.querySelector<HTMLInputElement>(selector)?.focus();
+  }, [open, initOpen]);
 
   async function onSubmit(event: { preventDefault: () => void }): Promise<void> {
     event.preventDefault();
@@ -330,6 +375,7 @@ export function VaultUnlockPanel(props: VaultUnlockPanelProps): ReactElement {
 
   return (
     <section
+      ref={rootRef}
       className="vault-unlock-panel"
       data-testid="vault-unlock-panel"
       data-vault-status={snapshot.status}
@@ -402,6 +448,14 @@ export function VaultUnlockPanel(props: VaultUnlockPanelProps): ReactElement {
           {source === "env"
             ? "本部署为 env 回滚态（显式 OA_SECRET_SOURCE=env）：口令面板不显示，凭据走环境变量读取，未启用 vault。未静默改写。"
             : "未拿到 vault 句柄：口令面板不显示，凭据路径保持 vault 默认（fail-closed，不回退 env、未静默改写）。"}
+        </span>
+      ) : null}
+
+      {/* OA-VAULT-FLOW: one short line instead of a paragraph — the point is
+          that sending needs this, and the buttons above are the way in. */}
+      {!unavailable && !unlocked && !open && !initOpen ? (
+        <span data-testid="vault-unlock-required" style={HINT_STYLE}>
+          发送消息前需要先解锁。
         </span>
       ) : null}
 

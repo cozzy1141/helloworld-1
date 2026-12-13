@@ -318,13 +318,15 @@ export const SETTINGS_SAVE_FAILED_MESSAGE =
 
 /**
  * Shown when the vault-mode write of the provider key did not land (locked
- * vault, no `put` seam, or a storage failure). The non-secret fields and the
- * session-sink value still applied (fail-open), but in vault mode the sink
- * value alone is unreadable by the provider call site, so the operator must
- * unlock the vault and save again. Never contains key material.
+ * vault, no `put` seam, or a storage failure). The non-secret fields still
+ * applied; the key did NOT. In vault mode the provider call site resolves the
+ * credential from the vault entry *only*, so there is no "it still works from
+ * memory" happy path here (OA-VAULT-FLOW, 2026-12-14: the old wording claimed
+ * the opposite and sent users straight into VAULT_LOCKED). Never contains key
+ * material.
  */
 export const VAULT_KEY_WRITE_FAILED_MESSAGE =
-  "保存失败：金库未解锁或不可写，API key 未落入金库。本次修改仅在当前会话内存中生效；解锁金库后重新保存即可写入。";
+  "API key 未保存：金库未解锁。解锁金库后重新保存，否则发送会失败。";
 
 /**
  * Structural seam for the vault-mode key write: exactly the `put` face of

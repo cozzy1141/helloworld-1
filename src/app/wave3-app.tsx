@@ -45,6 +45,12 @@ import { Budget, type BudgetSnapshot } from "../execution/budget.ts";
 import { lookupModel, makePriceCost, type CatalogSnapshot } from "../providers/catalog.ts";
 import { createGatewayStreamFn } from "../providers/gateway-stream.ts";
 import { resolveProviderCredential } from "../providers/credential.ts";
+import { CredentialResolutionError } from "../execution/host-credentials.ts";
+import {
+  describeCredentialFailure,
+  type CredentialGuide,
+} from "./credential-guide.ts";
+import type { VaultOpenRequest } from "../ui/VaultUnlockPanel.tsx";
 import type { CredentialResolver, SecretSource } from "../execution/host-credentials.ts";
 import { resolveEntrySecretSource } from "./entry-secret-source.ts";
 import { attemptUsageId, UsageLedger } from "../providers/metering.ts";
@@ -659,6 +665,16 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
   /** A4 R-a: a failed legacy-plaintext rewrite, captured during service start. */
   const settingsMigration = services.settingsMigration;
   const [generation, setGeneration] = useState<GenerationState>(idleGeneration);
+  /**
+   * OA-VAULT-FLOW: the single place a credential failure is reported. Rendered
+   * once, next to the composer, in Chinese and with the button that fixes it —
+   * never duplicated into the transcript + status line as raw English.
+   */
+  const [credentialGuide, setCredentialGuide] = useState<CredentialGuide | null>(null);
+  /** Host-driven "jump into the vault form" request (panel open, one click). */
+  const [vaultOpenRequest, setVaultOpenRequest] = useState<VaultOpenRequest | null>(null);
+  const vaultSeqRef = useRef(0);
+  const vaultDetailsRef = useRef<HTMLDetailsElement | null>(null);
   const [usageSnapshot, setUsageSnapshot] = useState(() => services.usage.snapshot());
   const busyRef = useRef(false);
   const subagentFallbackSeq = useRef(0);
@@ -695,6 +711,62 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
     if (!vaultSession) return;
     return () => vaultSession.dispose();
   }, [vaultSession]);
+
+  // OA-VAULT-FLOW (2026-12-14): in vault mode a locked vault blocks sending.
+  // That is a fact of the credential path, so the UI states it up front instead
+  // of calling the panel "optional".
+  const vaultResolver = services.credentialResolver;
+  const vaultRequired = Boolean(vaultResolver && vaultResolver.source === "vault" && vaultResolver.locked);
+  const vaultSummaryLabel = deploymentSecretSource === "env"
+    ? "本机密钥（环境变量）"
+    : !vaultResolver
+      ? "本机密钥（未接入）"
+      : vaultStatus === "unlocked"
+        ? "本机密钥（已解锁）"
+        : "本机密钥（发送前需解锁）";
+
+  /**
+   * Land the user in the vault form that unblocks sending: open the sidebar
+   * details (and the narrow-screen drawer), then hand the panel an open request.
+   */
+  const openVaultPanel = useCallback((panel: "unlock" | "init") => {
+    vaultSeqRef.current += 1;
+    setVaultOpenRequest({ panel, seq: vaultSeqRef.current });
+    setDrawerOpen(true);
+    const details = vaultDetailsRef.current;
+    if (details) {
+      details.open = true;
+      details.scrollIntoView({ block: "nearest" });
+    }
+  }, []);
+
+  /**
+   * One report path for credential failures. Returns false for anything else,
+   * so the caller's existing (redacted) error handling stays untouched.
+   * The action is refined by probing the vault: an empty vault offers
+   * "设置金库", an existing one "解锁金库".
+   */
+  const reportCredentialFailure = useCallback(async (error: unknown): Promise<boolean> => {
+    const guide = describeCredentialFailure(error);
+    if (!guide) return false;
+    let action = guide.action;
+    if (action === "unlock") {
+      if (!services.credentialResolver) action = null;
+      else if (vaultSession) {
+        try {
+          if ((await vaultSession.probeInitialization()) === "empty") action = "init";
+        } catch {
+          // Probe failure keeps the conservative unlock path.
+        }
+      }
+    }
+    setCredentialGuide({ ...guide, action });
+    return true;
+  }, [services.credentialResolver, vaultSession]);
+
+  // A successful unlock makes the guidance obsolete — but it is the only
+  // pointer back to the failed request, so it flips to a "可以重试" state
+  // instead of vanishing. The next send clears it.
 
   /** Panel props come straight from host injection (B3); no new default. */
   const snapshotSource = useMemo(() => {
@@ -1140,6 +1212,21 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
     const rememberFailed = () =>
       setLastFailedGeneration({ text, sessionId: activeSessionId, prior: turnPrior });
 
+    // OA-VAULT-FLOW: a locked vault makes `resolveProviderCredential` fail
+    // closed for every send. Intercept it here, before the provider call, so
+    // the only thing shown is one Chinese guidance line with the way in (the
+    // typed message stays in the transcript, so nothing is lost). The check
+    // reads the resolver live, so an unlock made through the panel is honoured
+    // even when the host injected no VaultSession to subscribe to.
+    const sendResolver = services.credentialResolver;
+    if (sendResolver && sendResolver.source === "vault" && sendResolver.locked) {
+      setGeneration(idleGeneration());
+      rememberFailed();
+      await reportCredentialFailure(new CredentialResolutionError("VAULT_LOCKED"));
+      return;
+    }
+    setCredentialGuide(null);
+
     if (busyRef.current) {
       // Q4: a running turn no longer swallows input into a dead-end note.
       // The user message is already appended above (durable transcript);
@@ -1203,6 +1290,9 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
         }),
       };
     } catch (error) {
+      rememberFailed();
+      setGeneration(idleGeneration());
+      if (await reportCredentialFailure(error)) return;
       const message = safeError(error, active.apiKey);
       appendTranscript({
         role: "assistant",
@@ -1642,6 +1732,12 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
   const composerReason = !gatewayReady && !keyReady
     ? "未配置网关地址和 API key"
     : !gatewayReady ? "未配置网关地址" : "未配置 API key";
+  // The guide stays useful after unlocking (a failed send can be retried) and
+  // stops being an "error" the moment the vault is open.
+  const guideUnblocked = Boolean(
+    credentialGuide && credentialGuide.code === "VAULT_LOCKED" && !vaultRequired,
+  );
+  const canRetryFailed = lastFailedGeneration?.sessionId === activeSessionId;
 
   const messageText = (content: unknown): string => {
     if (typeof content === "string") return content;
@@ -1732,6 +1828,17 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
           style={{ padding: "6px 10px", background: "var(--oa-error-bg,#f2ebeb)", color: "var(--oa-error,#7c4a4a)", borderBottom: "1px solid var(--oa-error-border,#cdb0b0)", fontSize: 12 }}
         >
           {settingsSaveError.message ?? "保存失败，请重试。"}
+          {settingsSaveError.code === "VAULT_KEY_WRITE_FAILED" ? (
+            <button
+              type="button"
+              className="oa-text-btn"
+              data-testid="settings-save-error-vault"
+              style={{ marginLeft: 8, color: "inherit", textDecoration: "underline" }}
+              onClick={() => openVaultPanel("unlock")}
+            >
+              解锁金库
+            </button>
+          ) : null}
         </div>
       ) : null}
 
@@ -1939,14 +2046,16 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
         <div className="oa-sidebar-bottom">
           {/* 14C2 vault 最小解锁 UI：句柄来自既有 credentialResolver 注入面；
               未注入时面板显示 VAULT-UNAVAILABLE，其横幅 + hint 按实际 secret
-              source 条件化（vault 源 fail-closed 不回退 env / env 回滚态明示 env）。 */}
-          <details className="oa-advanced-inline oa-vault-details">
-            <summary>本机密钥（可选）</summary>
+              source 条件化（vault 源 fail-closed 不回退 env / env 回滚态明示 env）。
+              OA-VAULT-FLOW：标题不再写“可选”——vault 源下发送前必须解锁。 */}
+          <details ref={vaultDetailsRef} className="oa-advanced-inline oa-vault-details">
+            <summary data-testid="vault-details-summary">{vaultSummaryLabel}</summary>
             <VaultUnlockPanel
               session={vaultSession}
               resolver={services.credentialResolver ?? null}
               secretSource={deploymentSecretSource}
               verifyKey={services.credentialKey ?? null}
+              openRequest={vaultOpenRequest}
             />
           </details>
           <div className="oa-user-row" data-testid="user-row">
@@ -2044,11 +2153,60 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
               disabled={!composerReady}
               storageKey={false}
               inputId="composer-input"
-              placeholder="输入任务，Enter 发送，Shift+Enter 换行"
+              placeholder={vaultRequired ? "先解锁金库后再发送" : "输入任务，Enter 发送，Shift+Enter 换行"}
             />
             {!composerReady ? (
               <div className="oa-send-reason" data-testid="send-disabled-reason" role="status">
-                {composerReason} · <button type="button" className="oa-text-btn" onClick={() => setRightOpen(true)}>去配置</button>
+                {composerReason}
+                {" · "}
+                {vaultRequired ? (
+                  <button
+                    type="button"
+                    className="oa-text-btn"
+                    data-testid="send-disabled-unlock-vault"
+                    onClick={() => openVaultPanel("unlock")}
+                  >
+                    解锁金库
+                  </button>
+                ) : null}
+                {vaultRequired ? " · " : null}
+                <button type="button" className="oa-text-btn" onClick={() => setRightOpen(true)}>去配置</button>
+              </div>
+            ) : null}
+            {/* OA-VAULT-FLOW: the one place a credential failure is reported.
+                Chinese sentence + the action that fixes it; never echoed into
+                the transcript or the generation status line. */}
+            {credentialGuide ? (
+              <div
+                className="oa-credential-guide"
+                data-testid="credential-guide"
+                data-code={credentialGuide.code}
+                data-action={credentialGuide.action ?? "none"}
+                role={guideUnblocked ? "status" : "alert"}
+              >
+                <span data-testid="credential-guide-text">
+                  {guideUnblocked ? "金库已解锁。" : credentialGuide.text}
+                </span>
+                {!guideUnblocked && (credentialGuide.action === "unlock" || credentialGuide.action === "init") ? (
+                  <button
+                    type="button"
+                    className="oa-text-btn"
+                    data-testid="credential-guide-vault"
+                    onClick={() => openVaultPanel(credentialGuide.action === "init" ? "init" : "unlock")}
+                  >
+                    {credentialGuide.action === "init" ? "设置金库" : "解锁金库"}
+                  </button>
+                ) : null}
+                {!guideUnblocked && credentialGuide.action === "config" ? (
+                  <button type="button" className="oa-text-btn" data-testid="credential-guide-config" onClick={() => setRightOpen(true)}>
+                    去填写
+                  </button>
+                ) : null}
+                {guideUnblocked && canRetryFailed ? (
+                  <button type="button" className="oa-text-btn" data-testid="credential-guide-retry" onClick={retryFailedGeneration}>
+                    重试发送
+                  </button>
+                ) : null}
               </div>
             ) : null}
             {generation.phase === "streaming" || generation.phase === "error" ? (
@@ -2724,6 +2882,15 @@ const OA_SHELL_CSS = `
   color: var(--oa-accent, #4f6f6a); border-radius: 999px; padding: 5px 12px; font-size: 12px;
 }
 .oa-send-reason { margin: 0 4px 2px; font-size: 12px; color: var(--oa-text-muted, #5c5c5c); }
+/* OA-VAULT-FLOW: one calm block, one action — not a red wall of error text. */
+.oa-credential-guide {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  margin: 0 4px 2px; padding: 6px 10px; font-size: 12px; line-height: 1.5;
+  border: 1px solid var(--oa-error-border, #cdb0b0); border-radius: var(--oa-radius, 10px);
+  background: var(--oa-error-bg, #f2ebeb); color: var(--oa-error, #7c4a4a);
+}
+.oa-credential-guide[data-action="none"] { border-color: var(--oa-border, #d9d9d9); background: var(--oa-surface-2, #ececec); color: var(--oa-text, #2b2b2b); }
+.oa-credential-guide .oa-text-btn { color: inherit; font-weight: 600; text-decoration: underline; }
 .oa-skeleton { display: flex; flex: 1; flex-direction: column; gap: 5px; max-width: 240px; }
 .oa-skeleton i { display: block; height: 8px; border-radius: 4px; background: var(--oa-surface-3, #dedede); animation: oa-pulse 1.1s ease-in-out infinite; }
 .oa-skeleton i:nth-child(2) { width: 76%; }
