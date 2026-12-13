@@ -131,10 +131,12 @@ func (s *Store) Issue(in IssueInput) (string, *Capability, error) {
 			return "", nil, err
 		}
 	}
-	if kind == KindAI && strings.TrimSpace(in.Lane) == "" {
-		// An AI virtual key is per-lane by construction; without a lane the
-		// quota could not be attributed to anything.
-		return "", nil, fmt.Errorf("cred-broker: AI virtual key needs a lane binding")
+	// An AI virtual key is per-lane by construction; without a lane the
+	// quota could not be attributed to anything. A generic capability is
+	// per-lane for the same reason: the injection may only be redeemed by the
+	// lane it was issued to.
+	if (kind == KindAI || kind == KindAPI) && strings.TrimSpace(in.Lane) == "" {
+		return "", nil, fmt.Errorf("cred-broker: %s capability needs a lane binding", kind)
 	}
 	ttl := in.TTL
 	if ttl <= 0 {
@@ -156,10 +158,11 @@ func (s *Store) Issue(in IssueInput) (string, *Capability, error) {
 		return "", nil, err
 	}
 	// Git capabilities keep the sha256 prefix as their id (the POC contract).
-	// AI virtual keys get an opaque random id instead: their audit rows must
-	// carry no key-derived material at all, not even a truncated hash.
+	// AI virtual keys and generic capabilities get an opaque random id instead:
+	// their audit rows must carry no key-derived material at all, not even a
+	// truncated hash.
 	id := sum[:12]
-	if kind == KindAI {
+	if kind == KindAI || kind == KindAPI {
 		if id, err = randomID(); err != nil {
 			return "", nil, err
 		}
@@ -198,16 +201,32 @@ func (s *Store) Issue(in IssueInput) (string, *Capability, error) {
 // cannot accidentally mint a git capability that opens the git plane.
 func issueKind(want string, grants []Grant) (string, error) {
 	want = strings.TrimSpace(strings.ToLower(want))
-	if want != "" && want != KindGit && want != KindAI {
+	if want != "" && want != KindGit && want != KindAI && want != KindAPI {
 		return "", fmt.Errorf("cred-broker: unknown capability kind %q", want)
 	}
-	inferred := KindGit
+	hasGit, hasAI, hasAPI := false, false, false
 	for _, g := range grants {
 		for _, op := range g.Ops {
-			if op == OpChat || op == OpModels {
-				inferred = KindAI
+			switch apiMethod(op) {
+			case "CHAT", "MODELS":
+				hasAI = true
+			case "FETCH", "PUSH":
+				hasGit = true
+			default:
+				if apiMethodAllowed(op) {
+					hasAPI = true
+				}
 			}
 		}
+	}
+	inferred := KindGit
+	switch {
+	case hasAPI && (hasGit || hasAI):
+		return "", fmt.Errorf("cred-broker: grants mix generic-plane methods with git/ai operations")
+	case hasAPI:
+		inferred = KindAPI
+	case hasAI:
+		inferred = KindAI
 	}
 	if want == "" {
 		return inferred, nil
@@ -219,16 +238,24 @@ func issueKind(want string, grants []Grant) (string, error) {
 }
 
 func prefixForKind(kind string) string {
-	if kind == KindAI {
+	switch kind {
+	case KindAI:
 		return TokenPrefixAI
+	case KindAPI:
+		return TokenPrefixAPI
+	default:
+		return TokenPrefixGit
 	}
-	return TokenPrefixGit
 }
 
-// validateGrant enforces the per-kind grant shape. Mixing git and AI fields in
-// one grant is refused: a virtual key that could also push would make the
-// audit and the quota attribution lie about what the token is.
+// validateGrant enforces the per-kind grant shape. Mixing git, AI and generic
+// fields in one grant is refused: a capability that could both push and inject
+// headers would make the audit and the quota attribution lie about what the
+// token is.
 func validateGrant(kind string, g Grant) error {
+	if kind == KindAPI {
+		return validateAPIGrant(g)
+	}
 	for _, op := range g.Ops {
 		switch op {
 		case OpFetch, OpPush:
@@ -242,6 +269,9 @@ func validateGrant(kind string, g Grant) error {
 		default:
 			return fmt.Errorf("cred-broker: unknown op %q", op)
 		}
+	}
+	if len(g.Hosts) > 0 {
+		return fmt.Errorf("cred-broker: grant for %q must not carry a host whitelist outside the api kind", g.Entry)
 	}
 	if kind == KindAI {
 		if len(g.Models) == 0 {
@@ -262,6 +292,35 @@ func validateGrant(kind string, g Grant) error {
 		// push without ref_allow would authorize nothing; fail at issue time
 		// instead of at push time.
 		return fmt.Errorf("cred-broker: push grant for %q needs ref_allow", g.Entry)
+	}
+	return nil
+}
+
+// validateAPIGrant enforces that a generic grant is exactly one thing: a set
+// of HTTP methods plus a host/path whitelist. Quotas, models and git refs must
+// be empty, and every host spec must parse.
+func validateAPIGrant(g Grant) error {
+	if len(g.Ops) == 0 {
+		return fmt.Errorf("cred-broker: api grant for %q needs at least one method", g.Entry)
+	}
+	for _, op := range g.Ops {
+		if !apiMethodAllowed(op) {
+			return fmt.Errorf("cred-broker: api grant for %q has unsupported method %q", g.Entry, op)
+		}
+	}
+	if len(g.Hosts) == 0 {
+		return fmt.Errorf("cred-broker: api grant for %q needs a host whitelist", g.Entry)
+	}
+	for _, h := range g.Hosts {
+		if _, _, err := ParseHostSpec(h); err != nil {
+			return fmt.Errorf("cred-broker: api grant for %q: %w", g.Entry, err)
+		}
+	}
+	if len(g.Models) > 0 || g.QuotaRequests > 0 || g.QuotaTokens > 0 {
+		return fmt.Errorf("cred-broker: api grant for %q must not carry AI scope", g.Entry)
+	}
+	if len(g.RefAllow) > 0 || len(g.RefDeny) > 0 || g.Force || g.Delete {
+		return fmt.Errorf("cred-broker: api grant for %q must not carry git ref scope", g.Entry)
 	}
 	return nil
 }
@@ -325,6 +384,25 @@ func (s *Store) AuthorizeAIKey(token, entry, model, laneHeader string) (*Capabil
 			Hint: "virtual key is unknown, forged or tampered"}
 	}
 	if d := c.AuthorizeAI(s.clock(), entry, model, laneHeader); d != nil {
+		return c, d
+	}
+	return c, nil
+}
+
+// AuthorizeAPI resolves a generic capability and applies the header-injection
+// gate. host is the entry's upstream host (never lane-controlled) and p is the
+// cleaned request path.
+func (s *Store) AuthorizeAPI(token, entry, host, p, method, laneHeader string) (*Capability, *Denial) {
+	if strings.TrimSpace(token) == "" {
+		return nil, &Denial{Code: CodeTokenMissing, Entry: entry, Op: apiMethod(method),
+			Hint: "no capability presented"}
+	}
+	c, err := s.Lookup(token)
+	if err != nil {
+		return nil, &Denial{Code: CodeTokenInvalid, Entry: entry, Op: apiMethod(method),
+			Hint: "capability is unknown, forged or tampered"}
+	}
+	if d := c.AuthorizeAPI(s.clock(), entry, host, p, method, laneHeader); d != nil {
 		return c, d
 	}
 	return c, nil
@@ -647,6 +725,7 @@ func cloneGrants(in []Grant) []Grant {
 		out[i].Ops = append([]string(nil), g.Ops...)
 		out[i].RefAllow = append([]string(nil), g.RefAllow...)
 		out[i].RefDeny = append([]string(nil), g.RefDeny...)
+		out[i].Hosts = append([]string(nil), g.Hosts...)
 	}
 	return out
 }

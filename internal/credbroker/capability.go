@@ -6,12 +6,15 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"path"
 	"strings"
 	"time"
 )
 
 // Operations a grant can authorize. Stage2 adds the AI data plane (chat and
-// model listing) next to the POC's git data plane.
+// model listing) next to the POC's git data plane. Stage3 adds the generic
+// header-injection plane, whose "operation" is the HTTP method itself, so the
+// method names live in apiMethods rather than in this list.
 const (
 	OpFetch  = "fetch"
 	OpPush   = "push"
@@ -26,6 +29,10 @@ const (
 const (
 	KindGit = "git"
 	KindAI  = "ai"
+	// KindAPI is the Stage3 generic plane: the broker verifies a capability
+	// bound to (host, path prefix, method) and injects the upstream's own
+	// authentication headers. The lane never holds the upstream credential.
+	KindAPI = "api"
 )
 
 // Token prefixes. The prefix is a routing hint for the relays and for humans;
@@ -33,6 +40,7 @@ const (
 const (
 	TokenPrefixGit = "cbt_"
 	TokenPrefixAI  = "cbk_"
+	TokenPrefixAPI = "cba_"
 )
 
 // Capability status values. "expired" is derived on read, never persisted as
@@ -65,6 +73,10 @@ const (
 	CodeModelNotAllowed DenialCode = "model-not-allowed"
 	CodeQuotaExceeded   DenialCode = "quota-exceeded"
 	CodeLaneMismatch    DenialCode = "lane-mismatch"
+	// Stage3 (generic header-injection proxy).
+	CodeHostNotAllowed   DenialCode = "host-not-allowed"
+	CodePathNotAllowed   DenialCode = "path-not-allowed"
+	CodeMethodNotAllowed DenialCode = "method-not-allowed"
 )
 
 // Denial is a policy refusal. It carries no secret and no request body, only
@@ -124,6 +136,12 @@ type Grant struct {
 	Models        []string `json:"models,omitempty"`
 	QuotaRequests int      `json:"quota_requests,omitempty"`
 	QuotaTokens   int64    `json:"quota_tokens,omitempty"`
+
+	// Stage3 generic-plane scope. Hosts is the (host[:port][/path-prefix])
+	// whitelist; Ops holds the allowed HTTP methods for an api grant. The
+	// upstream host must appear in Hosts, so changing an entry's upstream can
+	// never silently widen what an already-issued capability reaches.
+	Hosts []string `json:"hosts,omitempty"`
 }
 
 // Capability is the server-side record of one issued token. The plaintext
@@ -388,6 +406,142 @@ func (c *Capability) AuthorizeAI(now time.Time, entry, model, laneHeader string)
 	if laneHeader != "" && c.Lane != "" && !strings.EqualFold(strings.TrimSpace(laneHeader), c.Lane) {
 		return &Denial{Code: CodeLaneMismatch, Entry: entry, Op: OpChat, Scope: c.Lane,
 			Hint: "virtual key is bound to a different lane"}
+	}
+	return nil
+}
+
+// apiMethods is the closed set of HTTP methods a generic grant may authorize.
+// CONNECT and TRACE are absent on purpose: the first would turn the broker into
+// a tunnel, the second can echo request headers back.
+var apiMethods = []string{
+	"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS",
+}
+
+// API method helpers. Methods are stored upper-case and compared upper-case
+// so a grant written as "post" cannot silently authorize a different verb.
+func apiMethod(m string) string { return strings.ToUpper(strings.TrimSpace(m)) }
+
+func apiMethodAllowed(m string) bool {
+	m = apiMethod(m)
+	for _, v := range apiMethods {
+		if v == m {
+			return true
+		}
+	}
+	return false
+}
+
+// ParseHostSpec splits a grant host spec into (host, path-prefix). A spec is
+// host[:port] optionally followed by a path prefix; schemes, userinfo,
+// queries, fragments and traversal are refused so a spec can only ever narrow
+// the reach of the capability.
+func ParseHostSpec(spec string) (host, prefix string, err error) {
+	s := strings.TrimSpace(spec)
+	if s == "" {
+		return "", "", fmt.Errorf("empty host spec")
+	}
+	if strings.ContainsAny(s, " \t\r\n?#@") {
+		return "", "", fmt.Errorf("host spec %q contains a forbidden character", spec)
+	}
+	if strings.Contains(s, "://") || strings.Contains(s, "..") {
+		return "", "", fmt.Errorf("host spec %q must be host[:port][/path]", spec)
+	}
+	host, rest := s, ""
+	if i := strings.IndexByte(s, '/'); i >= 0 {
+		host, rest = s[:i], s[i:]
+	}
+	host = strings.ToLower(strings.TrimSpace(host))
+	if host == "" {
+		return "", "", fmt.Errorf("host spec %q has no host", spec)
+	}
+	if strings.ContainsAny(host, "/\\") {
+		return "", "", fmt.Errorf("host spec %q has a malformed host", spec)
+	}
+	if rest != "" {
+		prefix = path.Clean("/" + strings.TrimPrefix(rest, "/"))
+	}
+	return host, prefix, nil
+}
+
+// matchPathPrefix reports whether p is covered by prefix. A prefix is matched
+// on a path-segment boundary, so "/v1/charg" never authorizes "/v1/chargesx".
+func matchPathPrefix(prefix, p string) bool {
+	if prefix == "" || prefix == "/" {
+		return true
+	}
+	if p == prefix {
+		return true
+	}
+	return strings.HasPrefix(p, prefix+"/")
+}
+
+// hostPathAllowed is the host+path dimension on its own, so the relay can
+// reuse it for the redirect policy (a redirect may only be followed when the
+// target host and path stay inside the same grant).
+func hostPathAllowed(g *Grant, host, p string) *Denial {
+	if g == nil {
+		return &Denial{Code: CodeEntryNotAllowed, Hint: "no grant for this entry"}
+	}
+	seenHost := false
+	for _, spec := range g.Hosts {
+		h, prefix, err := ParseHostSpec(spec)
+		if err != nil {
+			continue
+		}
+		if !strings.EqualFold(h, host) {
+			continue
+		}
+		seenHost = true
+		if matchPathPrefix(prefix, p) {
+			return nil
+		}
+	}
+	if seenHost {
+		return &Denial{Code: CodePathNotAllowed, Scope: p,
+			Hint: "path is outside the granted path prefixes"}
+	}
+	return &Denial{Code: CodeHostNotAllowed, Scope: host,
+		Hint: "host is outside the granted host whitelist"}
+}
+
+// AuthorizeAPI is the generic-plane gate: token → kind → entry → method →
+// lane → host → path. It never looks at a credential value: the upstream
+// headers are resolved by the relay after this returns nil.
+//
+// host is the host the request would actually reach (the entry's upstream
+// host, never something the lane chose); p is the cleaned request path.
+func (c *Capability) AuthorizeAPI(now time.Time, entry, host, p, method, laneHeader string) *Denial {
+	if d := c.active(now); d != nil {
+		return d
+	}
+	if c.KindOrDefault() != KindAPI {
+		return &Denial{Code: CodeEntryNotAllowed, Entry: entry, Op: apiMethod(method),
+			Hint: "capability is not a generic header-injection capability"}
+	}
+	g := c.grant(entry)
+	if g == nil {
+		return &Denial{Code: CodeEntryNotAllowed, Entry: entry, Op: apiMethod(method),
+			Hint: "entry is not in this capability"}
+	}
+	m := apiMethod(method)
+	if !apiMethodAllowed(m) {
+		return &Denial{Code: CodeMethodNotAllowed, Entry: entry, Op: m,
+			Hint: "method is not a forwardable HTTP method"}
+	}
+	if !containsOp(g.Ops, m) {
+		return &Denial{Code: CodeMethodNotAllowed, Entry: entry, Op: m,
+			Hint: "method is not granted for this entry"}
+	}
+	// Lane binding is strict on this plane: an api capability is always issued
+	// with a lane, and a request without the header is indistinguishable from
+	// a stolen capability being replayed from somewhere else.
+	if c.Lane != "" && !strings.EqualFold(strings.TrimSpace(laneHeader), c.Lane) {
+		return &Denial{Code: CodeLaneMismatch, Entry: entry, Op: m, Scope: c.Lane,
+			Hint: "capability is bound to a different lane"}
+	}
+	if d := hostPathAllowed(g, host, p); d != nil {
+		d.Entry, d.Op = entry, m
+		return d
 	}
 	return nil
 }

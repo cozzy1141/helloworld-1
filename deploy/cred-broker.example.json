@@ -26,6 +26,28 @@
       "kind": "ai",
       "upstream": "https://newapi.example.invalid",
       "token_file": "/run/cred-broker/newapi.token"
+    },
+    {
+      "name": "api/mock",
+      "kind": "api",
+      "upstream": "http://127.0.0.1:18898",
+      "headers": [
+        {
+          "name": "Authorization",
+          "format": "Bearer {secret}",
+          "token_env": "CREDBROKER_TEST_API_AUTH"
+        },
+        {
+          "name": "X-Api-Key",
+          "format": "{secret}",
+          "token_env": "CREDBROKER_TEST_API_KEY"
+        },
+        {
+          "name": "Cookie",
+          "format": "session={secret}",
+          "token_env": "CREDBROKER_TEST_API_COOKIE"
+        }
+      ]
     }
   ]
 }
