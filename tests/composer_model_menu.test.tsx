@@ -155,8 +155,8 @@ async function sendPrompt(win: any, text: string): Promise<void> {
     setter?.call(textarea, text);
     textarea.dispatchEvent(new win.Event("input", { bubbles: true }));
   });
-  // Exact match: the empty-state onboarding has a "3 发送消息" button that a
-  // substring match would grab instead of the composer's submit.
+  // Exact match: the empty state's example chip is itself a button, so a
+  // substring match would grab it instead of the composer's submit.
   const submit = (Array.from(win.document.querySelectorAll("button")) as HTMLButtonElement[]).find(
     (button) => (button.textContent ?? "").trim() === "发送",
   );
