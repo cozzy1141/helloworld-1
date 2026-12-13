@@ -1,0 +1,136 @@
+[
+  {
+    "name": "desktop-1280x900",
+    "viewport": {
+      "width": 1280,
+      "height": 900
+    },
+    "beforeClose": {
+      "toastText": "金库未解锁，消息没有发出去。",
+      "actionText": "解锁金库",
+      "toastBox": {
+        "x": 968,
+        "y": 64,
+        "width": 296,
+        "height": 50
+      },
+      "modelBox": {
+        "x": 352,
+        "y": 848,
+        "width": 74.453125,
+        "height": 32
+      },
+      "composerBox": {
+        "x": 308,
+        "y": 726.359375,
+        "width": 564,
+        "height": 77.5
+      },
+      "toastStyle": {
+        "position": "fixed",
+        "top": "64px",
+        "right": "16px",
+        "left": "968px",
+        "maxWidth": "360px",
+        "width": "296px",
+        "height": "50px"
+      },
+      "toastModelOverlap": {
+        "width": 0,
+        "height": 0,
+        "area": 0
+      },
+      "toastComposerOverlap": {
+        "width": 0,
+        "height": 0,
+        "area": 0
+      },
+      "viewportContained": true,
+      "englishInToast": false,
+      "englishInTranscript": false,
+      "englishInBody": false,
+      "closeVisible": true,
+      "modelSelectorVisible": true
+    },
+    "afterClose": {
+      "toastGone": true,
+      "retryVisible": true,
+      "modelSelectorVisible": true
+    },
+    "afterAction": {
+      "toastGone": true,
+      "detailsOpen": true,
+      "vaultPanelVisible": true,
+      "drawerOpen": "true",
+      "overflowX": 0
+    },
+    "consoleErrors": []
+  },
+  {
+    "name": "mobile-540x900",
+    "viewport": {
+      "width": 540,
+      "height": 900
+    },
+    "beforeClose": {
+      "toastText": "金库未解锁，消息没有发出去。",
+      "actionText": "解锁金库",
+      "toastBox": {
+        "x": 12,
+        "y": 56,
+        "width": 516,
+        "height": 50
+      },
+      "modelBox": {
+        "x": 56,
+        "y": 852,
+        "width": 74.453125,
+        "height": 32
+      },
+      "composerBox": {
+        "x": 12,
+        "y": 730.359375,
+        "width": 516,
+        "height": 77.5
+      },
+      "toastStyle": {
+        "position": "fixed",
+        "top": "56px",
+        "right": "12px",
+        "left": "12px",
+        "maxWidth": "none",
+        "width": "516px",
+        "height": "50px"
+      },
+      "toastModelOverlap": {
+        "width": 74.453125,
+        "height": 0,
+        "area": 0
+      },
+      "toastComposerOverlap": {
+        "width": 516,
+        "height": 0,
+        "area": 0
+      },
+      "viewportContained": true,
+      "englishInToast": false,
+      "englishInTranscript": false,
+      "englishInBody": false,
+      "closeVisible": true,
+      "modelSelectorVisible": true
+    },
+    "afterClose": {
+      "toastGone": true,
+      "retryVisible": true,
+      "modelSelectorVisible": true
+    },
+    "afterAction": {
+      "toastGone": true,
+      "detailsOpen": true,
+      "vaultPanelVisible": true,
+      "drawerOpen": "true",
+      "overflowX": 0
+    },
+    "consoleErrors": []
+  }
+]

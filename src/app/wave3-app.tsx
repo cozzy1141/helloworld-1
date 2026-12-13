@@ -106,6 +106,8 @@ import {
 import { Approval, ApprovalController, approvalBeforeToolCall } from "../ui/Approval.tsx";
 import { BudgetGate } from "../ui/BudgetGate.tsx";
 import { VaultUnlockPanel } from "../ui/VaultUnlockPanel.tsx";
+import { ErrorToast } from "../ui/ErrorToast.tsx";
+import { toUserFacingError, type UserFacingError } from "./error-toast-copy.ts";
 import { Composer } from "../ui/Composer.tsx";
 import { CronPanel } from "../ui/CronPanel.tsx";
 import { DiffPreview, type FileChange } from "../ui/DiffPreview.tsx";
@@ -730,6 +732,11 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
     prior: AgentMessage[];
   } | null>(null);
   const stopCurrentRef = useRef<(() => void) | null>(null);
+  // OA-ERROR-TOAST-V2: one compact, user-dismissible error toast replaces the
+  // old full-width error strip. The raw status stays in `generation.status`
+  // for retry/debug; only the Chinese copy is rendered visibly.
+  const [errorToast, setErrorToast] = useState<UserFacingError | null>(null);
+  const vaultDetailsRef = useRef<HTMLDetailsElement | null>(null);
 
   // S3 wiring (B4/B9): the host owns the vault session; subscribe so the
   // snapshot panel re-reads on lock transitions. No session → unavailable.
@@ -806,6 +813,12 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
   // A successful unlock makes the guidance obsolete — but it is the only
   // pointer back to the failed request, so it flips to a "可以重试" state
   // instead of vanishing. The next send clears it.
+
+  // OA-ERROR-TOAST-V2: a new turn (or a successful one) retires the old toast;
+  // the error phase itself keeps it until the user closes it or acts on it.
+  useEffect(() => {
+    if (generation.phase !== "error") setErrorToast(null);
+  }, [generation.phase]);
 
   /** Panel props come straight from host injection (B3); no new default. */
   const snapshotSource = useMemo(() => {
@@ -1333,12 +1346,17 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
       setGeneration(idleGeneration());
       if (await reportCredentialFailure(error)) return;
       const message = safeError(error, active.apiKey);
+      // OA-ERROR-TOAST-V2: a credential/vault failure is user-actionable, so
+      // it is shown once as Chinese copy + unlock/settings entry instead of the
+      // raw English resolver text. Send/retry mechanics are unchanged.
+      const failure = toUserFacingError(message);
       appendTranscript({
         role: "assistant",
-        content: [{ type: "text", text: `生成失败：${message}` }],
+        content: [{ type: "text", text: `生成失败：${failure.message}` }],
         timestamp: new Date().toISOString(),
       });
-      setGeneration((current) => ({ ...current, phase: "error", status: message, totalMs: Date.now() - startedAt }));
+      setGeneration((current) => ({ ...current, phase: "error", status: failure.message, totalMs: Date.now() - startedAt }));
+      setErrorToast(failure);
       rememberFailed();
       return;
     }
@@ -1606,18 +1624,14 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
         return;
       }
       const message = safeError(error, active.apiKey);
+      const failure = toUserFacingError(message);
       appendTranscript({
         role: "assistant",
-        content: [{ type: "text", text: `生成失败：${message}` }],
+        content: [{ type: "text", text: `生成失败：${failure.message}` }],
         timestamp: new Date().toISOString(),
       });
-      setGeneration((current) => ({
-        ...current,
-        phase: "error",
-        text: current.text,
-        status: message,
-        totalMs: Date.now() - startedAt,
-      }));
+      setGeneration((current) => ({ ...current, phase: "error", status: message, totalMs: Date.now() - startedAt }));
+      setErrorToast(failure);
       rememberFailed();
     } finally {
       busyRef.current = false;
@@ -1638,6 +1652,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
     const failed = lastFailedGeneration;
     if (!failed || failed.sessionId !== activeSessionId || busyRef.current) return;
     setLastFailedGeneration(null);
+    setErrorToast(null);
     setGeneration((current) => ({ ...current, phase: "idle", status: "等待首 token…" }));
     void onSend(failed.text, { appendUser: false, priorOverride: failed.prior });
   };
@@ -1714,6 +1729,27 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [plusOpen, setPlusOpen] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
+
+  /** OA-ERROR-TOAST-V2: route the toast action to the one place that fixes it. */
+  const onErrorToastAction = (action: "unlock-vault" | "settings" | "retry") => {
+    if (action === "retry") {
+      retryFailedGeneration();
+      return;
+    }
+    setErrorToast(null);
+    if (action === "settings") {
+      setRightOpen(true);
+      return;
+    }
+    // Vault panel lives in the sidebar bottom; open it (and the mobile drawer).
+    setSidebarCollapsed(false);
+    setDrawerOpen(true);
+    const details = vaultDetailsRef.current;
+    if (details) {
+      details.open = true;
+      details.scrollIntoView?.({ block: "center" });
+    }
+  };
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   // 开发者模式：默认关闭。关闭时 header 不显 session ID，侧栏不出会话树，
@@ -2096,6 +2132,16 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
         </div>
       ) : null}
 
+      {/* OA-ERROR-TOAST-V2: compact top-right toast; fixed above the transcript,
+          so it never covers the bottom model selector. */}
+      {errorToast ? (
+        <ErrorToast
+          error={errorToast}
+          onAction={onErrorToastAction}
+          onClose={() => setErrorToast(null)}
+        />
+      ) : null}
+
       {drawerOpen ? (
         <button
           type="button"
@@ -2332,7 +2378,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
               未注入时面板显示 VAULT-UNAVAILABLE，其横幅 + hint 按实际 secret
               source 条件化（vault 源 fail-closed 不回退 env / env 回滚态明示 env）。
               OA-VAULT-FLOW：标题不再写“可选”——vault 源下发送前必须解锁。 */}
-          <details ref={vaultDetailsRef} className="oa-advanced-inline oa-vault-details">
+          <details ref={vaultDetailsRef} data-testid="vault-details" className="oa-advanced-inline oa-vault-details">
             <summary data-testid="vault-details-summary">{vaultSummaryLabel}</summary>
             <VaultUnlockPanel
               session={vaultSession}
@@ -2506,7 +2552,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
                 {generation.phase === "streaming" && !generation.text ? (
                   <div className="oa-skeleton" data-testid="generation-skeleton" aria-hidden="true"><i /><i /><i /></div>
                 ) : null}
-                <span className="oa-generation-actions-status" data-testid="generation-actions-status">{generation.status}</span>
+                <span className={generation.phase === "error" ? "oa-generation-actions-status oa-sr-only" : "oa-generation-actions-status"} data-testid="generation-actions-status" aria-hidden={generation.phase === "error" ? true : undefined}>{generation.status}</span>
                 {generation.phase === "streaming" ? (
                   <button type="button" className="oa-generation-stop" data-testid="generation-stop" aria-label="停止生成" onClick={stopGeneration}>
                     停止生成
@@ -3240,6 +3286,34 @@ const OA_SHELL_CSS = `
 }
 .oa-composer-shell [data-testid="composer"] button:disabled { opacity: .45; cursor: not-allowed; }
 .oa-generation-actions { display: flex; align-items: center; gap: 8px; padding: 6px 4px 0; font-size: 12px; }
+/* OA-ERROR-TOAST-V2: machine/test text stays in the DOM but is not shown; the
+   visible prompt is the compact toast. */
+.oa-sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+.oa-error-toast {
+  position: fixed; top: 64px; right: 16px; z-index: 80;
+  display: flex; align-items: center; gap: 8px;
+  width: max-content; max-width: min(360px, calc(100vw - 24px));
+  padding: 8px 10px;
+  border: 1px solid var(--oa-error-border,#caa9a5);
+  border-radius: 10px;
+  background: var(--oa-error-bg,#f3e8e6);
+  color: var(--oa-error,#774545);
+  font-size: 12px; line-height: 1.45;
+  box-shadow: var(--oa-shadow-md,0 10px 28px rgba(0,0,0,.14));
+}
+.oa-error-toast-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.oa-error-toast-action {
+  flex: none; padding: 3px 8px; font-size: 11px; cursor: pointer;
+  border: 1px solid var(--oa-error-border,#caa9a5); border-radius: 7px;
+  background: var(--oa-surface,#fffdf7); color: inherit;
+}
+.oa-error-toast-action:hover { background: var(--oa-surface-2,#f0eadc); }
+.oa-error-toast-close {
+  flex: none; display: inline-flex; align-items: center; justify-content: center;
+  width: 20px; height: 20px; padding: 0; border: 0; border-radius: 50%;
+  background: transparent; color: inherit; font-size: 12px; line-height: 1; cursor: pointer;
+}
+.oa-error-toast-close:hover { background: var(--oa-error-border,#caa9a5); }
 .oa-generation-actions-status { flex: 1; min-width: 0; color: var(--oa-text-muted,#5c5c5c); overflow-wrap: anywhere; }
 .oa-generation-stop, .oa-generation-retry { flex: none; border-radius: 999px; padding: 5px 12px; font-size: 12px; }
 .oa-generation-stop { border: 1px solid var(--oa-warning-border,#c9bda0); background: var(--oa-warning-bg,#f1efe8); color: var(--oa-warning,#73613a); }
@@ -3304,6 +3378,7 @@ const OA_SHELL_CSS = `
   .oa-chat-header { margin-bottom: 20px; }
   .oa-composer-dock { padding: 10px 12px 14px; }
   .oa-composer-shell { width: 100%; }
+  .oa-error-toast { top: 56px; left: 12px; right: 12px; width: auto; max-width: none; }
   /* Narrow screens: a bottom sheet, never a full-height page takeover. */
   .oa-right {
     position: fixed; top: auto; right: 0; bottom: 0; left: 0; z-index: 70;
