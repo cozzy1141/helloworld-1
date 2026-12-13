@@ -931,6 +931,25 @@ body.modal-open .content{overflow:hidden}
 .gate-row span{color:var(--muted);overflow-wrap:anywhere}
 .sched-inline{display:flex;align-items:center;gap:6px;color:var(--muted);font-size:12px}
 
+/* —— 执行端安装 —— */
+.exec-grid{display:grid;gap:12px}
+.exec-profiles{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.exec-chip{display:inline-flex;align-items:center;gap:6px;min-height:32px;padding:4px 11px;border:1px solid var(--control-border);border-radius:999px;background:var(--surface);color:var(--text);font-size:12px;cursor:pointer}
+.exec-chip:hover{border-color:var(--control-border-hover);background:var(--control-hover)}
+.exec-chip.is-active{border-color:var(--accent);background:var(--accent-soft);color:var(--accent);font-weight:600}
+.exec-units{display:grid;gap:8px}
+.exec-unit{display:flex;align-items:flex-start;gap:10px;padding:9px 11px;border:1px solid var(--line);border-radius:var(--radius-control);background:var(--surface)}
+.exec-unit .chk{margin:2px 0 0;flex:none}
+.exec-unit .meta{flex:1;min-width:0}
+.exec-unit .headline{display:flex;flex-wrap:wrap;align-items:center;gap:6px;font-size:13px;font-weight:600}
+.exec-unit .desc{color:var(--muted);font-size:12px;line-height:1.5;overflow-wrap:anywhere}
+.exec-tag{display:inline-block;padding:1px 7px;border-radius:999px;background:var(--track);color:var(--muted);font-size:10px;font-weight:600;line-height:1.6}
+.exec-tag.required{background:var(--warning-soft);color:var(--warning)}
+.exec-tag.overlay{background:var(--info-soft);color:var(--info)}
+.exec-import{display:grid;grid-template-columns:170px minmax(0,1fr) auto;gap:8px;align-items:end}
+.exec-import label{display:flex;flex-direction:column;gap:3px;color:var(--muted);font-size:12px;min-width:0}
+@media(max-width:760px){.exec-import{grid-template-columns:1fr}.exec-unit{padding:10px}.exec-chip{min-height:40px}}
+
 /* —— 会话生命周期 / 失败事件 —— */
 .sess-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:14px;align-items:start}
 .sess-card{padding:0;overflow:hidden}
@@ -1075,6 +1094,10 @@ body.modal-open .content{overflow:hidden}
       <a class="nav-link" data-sec="settings" href="#settings" id="navSettings" hidden>
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
         <span>设置</span>
+      </a>
+      <a class="nav-link" data-sec="executor" href="#executor" id="navExecutor" hidden>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01M11 7.5h6M11 16.5h6"/></svg>
+        <span>执行端安装</span>
       </a>
       <a class="nav-link" data-sec="agents" href="#agents" id="navAgents" hidden>
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="8" width="16" height="11" rx="2"/><path d="M12 8V4M9 4h6M8 13h.01M16 13h.01"/></svg>
@@ -1418,6 +1441,54 @@ body.modal-open .content{overflow:hidden}
           <div class="panel-body"><pre class="log-view" id="stSched">加载中…</pre></div>
         </div>
       </section>
+      <section class="view" id="executor" hidden>
+        <div class="section-bar"><h2>执行端安装</h2><span id="execsub"></span></div>
+        <div class="panel" style="margin-top:12px">
+          <div class="panel-head">
+            <div><h2>Profile</h2><p class="mono" id="execPath"></p></div>
+            <div class="log-tools"><span class="exec-tag" id="execState"></span><button class="btn primary" id="execSave" type="button">保存</button></div>
+          </div>
+          <div class="panel-body">
+            <div class="exec-grid">
+              <div class="notice" id="execStatus"></div>
+              <label style="display:flex;flex-direction:column;gap:3px;color:var(--muted);font-size:12px">default_profile
+                <select id="execDefault" class="input"></select>
+              </label>
+              <div class="exec-profiles" id="execProfiles"></div>
+              <div class="exec-import" style="grid-template-columns:minmax(0,1fr) 180px auto">
+                <label>新建 profile<input id="execNewName" class="input" placeholder="name" autocomplete="off"></label>
+                <label>复制自<select id="execCopyFrom" class="input"></select></label>
+                <button class="btn" id="execCreate" type="button">新建 / 复制</button>
+              </div>
+              <div class="notice" id="execNotice"></div>
+            </div>
+          </div>
+        </div>
+        <div class="panel" style="margin-top:12px">
+          <div class="panel-head"><div><h2>Agents</h2></div></div>
+          <div class="panel-body"><div class="exec-units" id="execAgents"></div></div>
+        </div>
+        <div class="panel" style="margin-top:12px">
+          <div class="panel-head"><div><h2>MCP</h2></div></div>
+          <div class="panel-body"><div class="exec-units" id="execMCP"></div></div>
+        </div>
+        <div class="panel" style="margin-top:12px">
+          <div class="panel-head"><div><h2>Skills</h2></div></div>
+          <div class="panel-body"><div class="exec-units" id="execSkills"></div></div>
+        </div>
+        <div class="panel" style="margin-top:12px">
+          <div class="panel-head"><div><h2>导入</h2><p>https 直链（server.json / SKILL.md / manifest）或 git 仓库地址</p></div></div>
+          <div class="panel-body">
+            <div class="exec-import">
+              <label>类型<select id="execImportKind" class="input"><option value="auto">自动</option><option value="agents">agent</option><option value="mcp">mcp</option><option value="skills">skill</option></select></label>
+              <label>安装地址<input id="execImportURL" class="input" placeholder="https://…" autocomplete="off" spellcheck="false"></label>
+              <button class="btn primary" id="execImportBtn" type="button">导入</button>
+            </div>
+            <div class="notice" id="execImportNotice"></div>
+          </div>
+        </div>
+        <div class="notice" id="execApply" style="margin-top:12px"></div>
+      </section>
       <section class="view" id="agents" hidden>
         <div class="section-bar"><h2>Agents</h2><span id="agentssub"></span></div>
         <div class="panel" style="margin-top:12px">
@@ -1527,8 +1598,8 @@ body.modal-open .content{overflow:hidden}
   var modal=$('#modal'), mBody=$('#mBody'), mOk=$('#mOk'), mCancel=$('#mCancel'), mClose=$('#mClose');
   var burger=$('#burger'), scrim=$('#scrim'), sidebar=$('#sidebar');
   var sections=Array.prototype.slice.call(document.querySelectorAll('section.view'));
-  var names={overview:'概览',backends:'后端',relay:'Relay 域',queue:'串行闸门',sessions:'会话',failures:'失败事件',tasks:'任务',logs:'日志',admin:'管理',settings:'设置',agents:'Agents'};
-  var ME={user:'',role:'',is_admin:false,admin_on:false,logs_on:false,sessions_on:false,placement_on:false,relay_on:false,settings_on:false};
+  var names={overview:'概览',backends:'后端',relay:'Relay 域',queue:'串行闸门',sessions:'会话',failures:'失败事件',tasks:'任务',logs:'日志',admin:'管理',settings:'设置',agents:'Agents',executor:'执行端安装'};
+  var ME={user:'',role:'',is_admin:false,admin_on:false,logs_on:false,sessions_on:false,placement_on:false,relay_on:false,settings_on:false,executor_on:false};
   var PINS={};
   var sectionsReady=false;
 
@@ -2190,8 +2261,9 @@ body.modal-open .content{overflow:hidden}
     var showRelay=!!ME.relay_on;
     var showSettings=!!(ME.settings_on&&ME.is_admin);
     var showAgents=!!ME.agents_on;
+    var showExecutor=!!(ME.executor_on&&ME.is_admin);
     var pb=$('#placeBar'); if(pb) pb.hidden=!(showSess&&ME.placement_on);
-    var nl=$('#navLogs'), na=$('#navAdmin'), ns=$('#navSessions'), nf=$('#navFailures'), nr=$('#navRelay'), nst=$('#navSettings'), nag=$('#navAgents');
+    var nl=$('#navLogs'), na=$('#navAdmin'), ns=$('#navSessions'), nf=$('#navFailures'), nr=$('#navRelay'), nst=$('#navSettings'), nag=$('#navAgents'), nex=$('#navExecutor');
     if(nl) nl.hidden=!showLogs;
     if(na) na.hidden=!showAdmin;
     if(ns) ns.hidden=!showSess;
@@ -2199,7 +2271,8 @@ body.modal-open .content{overflow:hidden}
     if(nr) nr.hidden=!showRelay;
     if(nst) nst.hidden=!showSettings;
     if(nag) nag.hidden=!showAgents;
-    var secLogs=$('#logs'), secAdmin=$('#admin'), secSess=$('#sessions'), secFail=$('#failures'), secRelay=$('#relay'), secSettings=$('#settings'), secAgents=$('#agents');
+    if(nex) nex.hidden=!showExecutor;
+    var secLogs=$('#logs'), secAdmin=$('#admin'), secSess=$('#sessions'), secFail=$('#failures'), secRelay=$('#relay'), secSettings=$('#settings'), secAgents=$('#agents'), secExec=$('#executor');
     if(secLogs) secLogs.hidden=!showLogs;
     if(secAdmin) secAdmin.hidden=!showAdmin;
     if(secSess) secSess.hidden=!showSess;
@@ -2207,6 +2280,7 @@ body.modal-open .content{overflow:hidden}
     if(secRelay) secRelay.hidden=!showRelay;
     if(secSettings) secSettings.hidden=!showSettings;
     if(secAgents) secAgents.hidden=!showAgents;
+    if(secExec) secExec.hidden=!showExecutor;
     // viewer 隐藏所有 kill 按钮。
     document.querySelectorAll('.kill').forEach(function(b){b.hidden=!ME.is_admin});
     // 账号管理表单仅 admin 可见。
@@ -2415,6 +2489,7 @@ body.modal-open .content{overflow:hidden}
       else if(activeSec==='tasks') loadTasks();
       else if(activeSec==='admin'){loadAdmin();loadAudit()}
       else if(activeSec==='settings') loadSettings();
+      else if(activeSec==='executor') loadExecutor();
       schedule(5000);
     }catch(e){
       fails++;
@@ -2466,6 +2541,7 @@ body.modal-open .content{overflow:hidden}
       logAuto(false);
     }
     if(id==='agents') loadAgents();
+    if(id==='executor') loadExecutor();
   }
   function spy(){
     spyTick=false;
@@ -3021,6 +3097,192 @@ body.modal-open .content{overflow:hidden}
   function postDash(url,body){
     return fetch(url,{method:'POST',headers:{'Content-Type':'application/json','X-Bridge-Dash':'1'},body:JSON.stringify(body)});
   }
+  // —— 执行端安装：profile / 勾选 / 导入 ——
+  var EX={view:null,active:'',dirty:false,version:'',loading:false};
+  function execProfile(name){
+    var ps=(EX.view&&EX.view.profiles)||[];
+    for(var i=0;i<ps.length;i++) if(ps[i].name===name) return ps[i];
+    return null;
+  }
+  function execNotice(id,text,kind){
+    var el=$(id); if(!el) return;
+    el.className='notice'+(kind?(' '+kind):'');
+    el.textContent=text||'';
+    el.hidden=!text;
+  }
+  function execUnitHTML(u,sec,i){
+    var tags='';
+    if(u.required) tags+='<span class="exec-tag required">必需 · 锁定</span>';
+    if(u.source==='overlay') tags+='<span class="exec-tag overlay">overlay</span>';
+    if(u.error) tags+='<span class="exec-tag required">'+esc(u.error)+'</span>';
+    var desc=u.description||u.manifest||u.dir||'';
+    return '<label class="exec-unit">'+
+      '<input class="chk" type="checkbox" data-exec-sec="'+sec+'" data-exec-idx="'+i+'"'+(u.enabled?' checked':'')+(u.required?' disabled':'')+'>'+
+      '<div class="meta"><div class="headline"><span>'+esc(u.name||'')+'</span>'+tags+'</div>'+
+      '<div class="desc">'+esc(desc)+'</div></div></label>';
+  }
+  function execUnitsHTML(list,sec){
+    if(!list||!list.length) return '<div class="tl-muted">（无）</div>';
+    return list.map(function(u,i){return execUnitHTML(u,sec,i)}).join('');
+  }
+  function renderExecutor(){
+    var v=EX.view; if(!v) return;
+    $('#execPath').textContent=v.config_path||'';
+    var st=$('#execStatus');
+    st.className='notice'+(v.configured?'':' warning');
+    st.textContent=v.configured?'运行时配置':'尚未创建运行时配置，保存后生成';
+    st.hidden=false;
+    $('#execState').textContent=EX.dirty?'未保存':'已保存';
+    $('#execApply').textContent=v.apply_note||'';
+    $('#execsub').textContent=(v.profiles||[]).length+' 个 profile';
+    var ds=$('#execDefault');
+    ds.innerHTML=(v.profiles||[]).map(function(p){
+      return '<option value="'+esc(p.name)+'"'+(p.name===v.default_profile?' selected':'')+'>'+esc(p.name)+'</option>';
+    }).join('');
+    var cf=$('#execCopyFrom');
+    cf.innerHTML='<option value="">空白</option>'+(v.profiles||[]).map(function(p){
+      return '<option value="'+esc(p.name)+'">'+esc(p.name)+'</option>';
+    }).join('');
+    $('#execProfiles').innerHTML=(v.profiles||[]).map(function(p){
+      return '<button type="button" class="exec-chip'+(p.name===EX.active?' is-active':'')+'" data-exec-profile="'+esc(p.name)+'">'+esc(p.name)+'</button>';
+    }).join('');
+    var p=execProfile(EX.active);
+    if(!p){
+      ['#execAgents','#execMCP','#execSkills'].forEach(function(id){$(id).innerHTML='<div class="tl-muted">（无）</div>'});
+      return;
+    }
+    var ag=$('#execAgents');
+    ag.innerHTML=execUnitsHTML(p.agents,'agents');
+    ag.insertAdjacentHTML('beforeend','<div class="tl-muted" style="margin:8px 0 2px">工件</div>'+execUnitsHTML(p.artifacts,'artifacts'));
+    $('#execMCP').innerHTML=execUnitsHTML(p.mcp,'mcp');
+    $('#execSkills').innerHTML=execUnitsHTML(p.skills,'skills');
+  }
+  function execPayload(){
+    var profiles={};
+    ((EX.view&&EX.view.profiles)||[]).forEach(function(p){
+      var o={description:p.description||'',default_model:p.default_model||'',agents:[],artifacts:[],mcp:[],skills:[]};
+      ['agents','artifacts','mcp','skills'].forEach(function(sec){
+        (p[sec]||[]).forEach(function(u){
+          o[sec].push({key:u.key,manifest:u.manifest||'',dir:u.dir||'',present:!!u.present,enabled:!!u.enabled});
+        });
+      });
+      profiles[p.name]=o;
+    });
+    return {op:'save',expected:EX.version,default_profile:EX.view.default_profile,profiles:profiles};
+  }
+  async function loadExecutor(force){
+    if(!ME.executor_on) return;
+    if(EX.loading) return;
+    if(EX.dirty&&!force) return;
+    EX.loading=true;
+    try{
+      var r=await fetch('api/executor/config',{cache:'no-store'});
+      var j=await r.json();
+      if(!r.ok||!j.ok) throw new Error(j.error||('HTTP '+r.status));
+      if(EX.dirty&&!force) return;
+      EX.view=j; EX.version=j.version||'';
+      if(!EX.active||!execProfile(EX.active)){
+        EX.active=j.default_profile||((j.profiles&&j.profiles[0]&&j.profiles[0].name)||'');
+      }
+      renderExecutor();
+      var errs=j.errors||[];
+      execNotice('#execNotice',errs.join('；'),errs.length?'warning':'');
+    }catch(e){
+      var st=$('#execStatus');
+      st.className='notice danger'; st.hidden=false;
+      st.textContent='加载失败：'+(e&&e.message?e.message:e);
+    }finally{EX.loading=false}
+  }
+  async function saveExecutor(){
+    if(!EX.view) return;
+    var btn=$('#execSave'); btn.disabled=true;
+    try{
+      var r=await postDash('api/executor/config',execPayload());
+      var j=await r.json();
+      if(!r.ok||!j.ok){
+        var msg=j.error||('HTTP '+r.status);
+        if(j.errors&&j.errors.length) msg+='：'+j.errors.join('；');
+        throw new Error(msg);
+      }
+      EX.view=j; EX.version=j.version||''; EX.dirty=false;
+      if(!execProfile(EX.active)) EX.active=j.default_profile;
+      renderExecutor();
+      execNotice('#execNotice','已保存','');
+      toast('执行端配置已保存','success');
+    }catch(e){
+      execNotice('#execNotice',(e&&e.message)?e.message:'保存失败','danger');
+      toast('保存失败','danger');
+    }finally{btn.disabled=false}
+  }
+  function createExecutorProfile(){
+    var name=($('#execNewName').value||'').trim();
+    if(!/^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/.test(name)){
+      execNotice('#execNotice','profile 名只能用小写字母、数字、连字符','danger'); return;
+    }
+    if(execProfile(name)){execNotice('#execNotice','profile 已存在：'+name,'danger'); return;}
+    var src=$('#execCopyFrom').value;
+    var from=execProfile(src)||execProfile(EX.view.default_profile)||(EX.view.profiles||[])[0];
+    if(!from){execNotice('#execNotice','没有可复制的 profile','danger'); return;}
+    var p=JSON.parse(JSON.stringify(from));
+    p.name=name;
+    p.description=src?('复制自 '+src):'';
+    ['agents','artifacts','mcp','skills'].forEach(function(sec){
+      (p[sec]||[]).forEach(function(u){
+        if(u.required){u.present=true;u.enabled=true;return}
+        if(!src){u.present=false;u.enabled=false}
+      });
+    });
+    EX.view.profiles.push(p);
+    EX.active=name;
+    EX.dirty=true;
+    $('#execNewName').value='';
+    renderExecutor();
+    execNotice('#execNotice','已创建 '+name+'（未保存）','');
+  }
+  async function importExecutorUnit(){
+    var url=($('#execImportURL').value||'').trim();
+    if(!url){execNotice('#execImportNotice','缺少安装地址','danger'); return;}
+    var btn=$('#execImportBtn'); btn.disabled=true;
+    try{
+      var r=await postDash('api/executor/import',{kind:$('#execImportKind').value,url:url,profile:EX.active});
+      var j=await r.json();
+      if(!r.ok||!j.ok) throw new Error(j.error||('HTTP '+r.status));
+      if(j.view){
+        EX.view=j.view; EX.version=j.view.version||''; EX.dirty=false;
+        if(!execProfile(EX.active)) EX.active=j.view.default_profile;
+        renderExecutor();
+      }
+      $('#execImportURL').value='';
+      execNotice('#execImportNotice','已导入 '+(j.imported&&j.imported.name?j.imported.name:'')+'（默认启用，已加入 '+EX.active+'）','');
+      toast('导入成功','success');
+    }catch(e){
+      execNotice('#execImportNotice',(e&&e.message)?e.message:'导入失败','danger');
+    }finally{btn.disabled=false}
+  }
+  if($('#execSave')) $('#execSave').addEventListener('click',saveExecutor);
+  if($('#execCreate')) $('#execCreate').addEventListener('click',createExecutorProfile);
+  if($('#execImportBtn')) $('#execImportBtn').addEventListener('click',importExecutorUnit);
+  if($('#execImportURL')) $('#execImportURL').addEventListener('keydown',function(e){if(e.key==='Enter'){e.preventDefault();importExecutorUnit()}});
+  if($('#execProfiles')) $('#execProfiles').addEventListener('click',function(e){
+    var b=e.target.closest('[data-exec-profile]'); if(!b) return;
+    EX.active=b.getAttribute('data-exec-profile'); renderExecutor();
+  });
+  document.addEventListener('change',function(e){
+    var t=e.target;
+    if(t.id==='execDefault'){
+      if(!EX.view) return;
+      EX.view.default_profile=t.value; EX.dirty=true;
+      $('#execState').textContent='未保存'; return;
+    }
+    var sec=t.getAttribute&&t.getAttribute('data-exec-sec');
+    if(!sec) return;
+    var idx=parseInt(t.getAttribute('data-exec-idx'),10);
+    var p=execProfile(EX.active); if(!p||!p[sec]||!p[sec][idx]) return;
+    if(p[sec][idx].required){t.checked=true;return}
+    p[sec][idx].enabled=!!t.checked;
+    EX.dirty=true;
+    $('#execState').textContent='未保存';
+  });
   if($('#auditReload')) $('#auditReload').addEventListener('click',loadAudit);
   document.addEventListener('click',async function(e){
     if(!ME.is_admin) return;

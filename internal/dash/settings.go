@@ -440,6 +440,12 @@ func mergeBackends(disk []client.Backend, req []settingsBackendIn) ([]client.Bac
 // backupFile 把现有文件复制成 path.bak-<时间戳>（仓库已有 .bak-* 人工备份先例）。
 // 文件不存在时返回空串、无错误（无物可备）。
 func backupFile(path string) (string, error) {
+	return backupFileKeep(path, maxBackups)
+}
+
+// backupFileKeep 与 backupFile 相同，但由调用方决定保留几份备份
+// （executor.yaml 按 lane 契约只保留最近 5 份）。
+func backupFileKeep(path string, keep int) (string, error) {
 	raw, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
 		return "", nil
@@ -458,7 +464,10 @@ func backupFile(path string) (string, error) {
 	if err := os.WriteFile(bak, raw, 0o600); err != nil {
 		return "", err
 	}
-	pruneBackups(path, maxBackups)
+	if keep <= 0 {
+		keep = maxBackups
+	}
+	pruneBackups(path, keep)
 	return bak, nil
 }
 
