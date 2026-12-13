@@ -207,11 +207,11 @@ func (c *Capability) active(now time.Time) *Denial {
 	return nil
 }
 
-// Authorize is the single policy gate used by the git relay: token → entry →
-// operation → repo → ref. Any dimension failing produces a Denial that names
-// that dimension. It never consults an approval loop; the grant set was
-// decided when the token was issued (pre-authorization).
-func (c *Capability) Authorize(now time.Time, entry, repo, op, ref string) *Denial {
+// AuthorizeOp is the policy gate without the ref dimension: token → entry →
+// operation → repo. The relay uses it for the read-only receive-pack
+// advertisement (GET info/refs?service=git-receive-pack), which carries no
+// ref to judge.
+func (c *Capability) AuthorizeOp(now time.Time, entry, repo, op string) *Denial {
 	if d := c.active(now); d != nil {
 		return d
 	}
@@ -226,9 +226,21 @@ func (c *Capability) Authorize(now time.Time, entry, repo, op, ref string) *Deni
 		return &Denial{Code: CodeRepoNotAllowed, Entry: entry, Op: op, Scope: repo,
 			Hint: "capability is bound to a different repository"}
 	}
+	return nil
+}
+
+// Authorize is the single policy gate used by the git relay: token → entry →
+// operation → repo → ref. Any dimension failing produces a Denial that names
+// that dimension. It never consults an approval loop; the grant set was
+// decided when the token was issued (pre-authorization).
+func (c *Capability) Authorize(now time.Time, entry, repo, op, ref string) *Denial {
+	if d := c.AuthorizeOp(now, entry, repo, op); d != nil {
+		return d
+	}
 	if op != OpPush {
 		return nil
 	}
+	g := c.grant(entry) // non-nil: AuthorizeOp already checked it
 	if ref == "" {
 		return &Denial{Code: CodeBadRequest, Entry: entry, Op: op, Hint: "push without a ref"}
 	}

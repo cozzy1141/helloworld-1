@@ -242,6 +242,12 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 func writeDenial(w http.ResponseWriter, status int, d *Denial) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
+	if status == http.StatusUnauthorized {
+		// A Basic challenge is what makes a git client ask its credential
+		// helper for the capability token; without it git gives up instead of
+		// retrying with credentials.
+		w.Header().Set("WWW-Authenticate", `Basic realm="cred-broker"`)
+	}
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]string{
 		"code": string(d.Code), "entry": d.Entry, "op": d.Op,

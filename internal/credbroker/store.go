@@ -46,6 +46,7 @@ var ErrNotFound = errors.New("cred-broker: not found")
 // single process, so the mutex is the only concurrency control needed.
 type Store struct {
 	mu    sync.Mutex
+	nowMu sync.RWMutex
 	path  string
 	now   func() time.Time
 	caps  map[string]*Capability // token sha256 -> record
@@ -93,8 +94,24 @@ func OpenStore(path string) (*Store, error) {
 	return s, nil
 }
 
-// SetClock is for tests only.
-func (s *Store) SetClock(f func() time.Time) { s.now = f }
+// SetClock is for tests only. The clock is swapped under its own lock because
+// the data plane reads it from HTTP goroutines.
+func (s *Store) SetClock(f func() time.Time) {
+	s.nowMu.Lock()
+	s.now = f
+	s.nowMu.Unlock()
+}
+
+// clock reads the current time source safely.
+func (s *Store) clock() time.Time {
+	s.nowMu.RLock()
+	f := s.now
+	s.nowMu.RUnlock()
+	if f == nil {
+		return time.Now()
+	}
+	return f()
+}
 
 // Issue mints a new capability and returns the plaintext token exactly once.
 func (s *Store) Issue(in IssueInput) (string, *Capability, error) {
@@ -135,7 +152,7 @@ func (s *Store) Issue(in IssueInput) (string, *Capability, error) {
 	if err != nil {
 		return "", nil, err
 	}
-	now := s.now().UTC()
+	now := s.clock().UTC()
 	c := &Capability{
 		ID:           sum[:12],
 		TokenSHA256:  sum,
@@ -178,6 +195,22 @@ func (s *Store) Lookup(token string) (*Capability, error) {
 	return c.Clone(), nil
 }
 
+// AuthorizeOp resolves the token and applies the gate without the ref
+// dimension (used for the receive-pack advertisement).
+func (s *Store) AuthorizeOp(token, entry, repo, op string) (*Capability, *Denial) {
+	c, err := s.Lookup(token)
+	if err != nil {
+		if strings.TrimSpace(token) == "" {
+			return nil, &Denial{Code: CodeTokenMissing, Entry: entry, Op: op, Hint: "no bearer token"}
+		}
+		return nil, &Denial{Code: CodeTokenMissing, Entry: entry, Op: op, Hint: "unknown token"}
+	}
+	if d := c.AuthorizeOp(s.clock(), entry, repo, op); d != nil {
+		return c, d
+	}
+	return c, nil
+}
+
 // Authorize resolves the token and applies the policy gate.
 func (s *Store) Authorize(token, entry, repo, op, ref string) (*Capability, *Denial) {
 	c, err := s.Lookup(token)
@@ -187,7 +220,7 @@ func (s *Store) Authorize(token, entry, repo, op, ref string) (*Capability, *Den
 		}
 		return nil, &Denial{Code: CodeTokenMissing, Entry: entry, Op: op, Hint: "unknown token"}
 	}
-	if d := c.Authorize(s.now(), entry, repo, op, ref); d != nil {
+	if d := c.Authorize(s.clock(), entry, repo, op, ref); d != nil {
 		return c, d
 	}
 	return c, nil
@@ -248,7 +281,7 @@ func (s *Store) revokeMatching(reason string, match func(*Capability) bool) (int
 
 func (s *Store) revokeLocked(c *Capability, reason string) {
 	c.Status = StatusRevoked
-	c.RevokedAt = s.now().UTC()
+	c.RevokedAt = s.clock().UTC()
 	c.RevokeReason = reason
 }
 
@@ -269,7 +302,7 @@ func (s *Store) Renew(token string, ttl time.Duration) (*Capability, error) {
 	if !ok {
 		return nil, ErrNotFound
 	}
-	now := s.now().UTC()
+	now := s.clock().UTC()
 	if d := c.active(now); d != nil {
 		return nil, d
 	}
