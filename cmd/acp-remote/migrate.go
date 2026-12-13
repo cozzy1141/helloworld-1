@@ -630,9 +630,18 @@ func (r *acpRunner) prepareMigrationLease(ctx context.Context, target preflight.
 		piauth.SyncAll(ctx, c, piauth.RemoteAgentDir(target.Health), "", r.logf)
 	}
 	envPairs := r.envPairsForSessionTmp(ctx, c, target.Health)
+	// Stage4: a migration is a new lease, so it needs its own capability
+	// bound to that lease. Do not replace the active handle until the new env
+	// file is uploaded: a failed attempt must leave the serving lease's
+	// capability intact while the migration loop retries.
+	envPairs, newHandle := r.issueDispatchCredentialHandle(ctx, target, envPairs)
 	argv, envPath, err := buildArgv(ctx, c, r.f.adapter, r.f.adapterArgs, envPairs, r.f.envFile, r.cfg.trace)
 	if err != nil {
+		r.discardDispatchHandle(newHandle, "migration-env-upload-failed")
 		return c, nil, "", fmt.Errorf("env upload: %w", err)
+	}
+	if newHandle != nil {
+		r.credDispatch.replace(newHandle, r.credDispatch.logf, r.cfg.trace)
 	}
 	return c, argv, envPath, nil
 }
