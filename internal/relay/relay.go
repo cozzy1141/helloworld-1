@@ -226,6 +226,11 @@ type Server struct {
 	// 60 秒窗口内刷满日志（问题清单 #48）；按 (op,name) 抑制既能压掉这股
 	// 噪音，又不会把 close/unregister 这类真错误藏起来。
 	fenceRejectLog sync.Map
+	// streamDropLog 记录 RELAY-STREAM-DROP 的限频状态，键是 backend 名。
+	// 只用于 err=<nil> 的“正常关闭但流已作废”这一类：执行端处理完请求
+	// 主动 RST 是常态，健康探活每 5 秒一次，逐条记会刷满日志（问题清单 #48）。
+	// err 非 nil 的真异常（隧道断开/流被复位）仍逐条记录，不进这里。
+	streamDropLog sync.Map
 }
 
 type agent struct {
@@ -1656,7 +1661,7 @@ func (s *Server) handleConn(conn net.Conn, name string, f fence) {
 		// 隧道/relay 一抖，同后端所有会话在同一秒各记一行，事后数行数
 		// 就能确认是不是集群断开、死了几个。
 		s.streamDrops.Add(1)
-		s.cfg.Logf("RELAY-STREAM-DROP backend=%s remote=%s err=%v", name, conn.RemoteAddr(), ag.mux.Err())
+		s.streamDrop(name, conn.RemoteAddr(), ag.mux.Err())
 		return
 	default:
 	}
@@ -1668,6 +1673,31 @@ func (s *Server) handleConn(conn net.Conn, name string, f fence) {
 	case <-upDone:
 	case <-st.Done():
 	}
+}
+
+// streamDropLogWindow 是 RELAY-STREAM-DROP(err=nil) 的抑制窗口，与
+// fenceRejectLogWindow 保持同一量级：60 秒足够让真故障留痕，又不会把
+// 探活/正常关闭的噪音写满日志。
+//
+// 是变量而非常量，测试用短窗口验证抑制与计数语义。
+var streamDropLogWindow = 60 * time.Second
+
+// streamDrop 记一条 RELAY-STREAM-DROP。
+//
+// err 非 nil 表示隧道/流真异常，逐条可见，绝不抑制；err 为 nil 是执行端
+// 正常关闭后流被判作废（健康探活、请求结束的常态），按 backend 60 秒窗口
+// 抑制：首条立即记，窗口内只累加，下一次放行时带出“此前 N 次未记录”。
+func (s *Server) streamDrop(name string, remote net.Addr, err error) {
+	if err != nil {
+		s.cfg.Logf("RELAY-STREAM-DROP backend=%s remote=%s err=%v", name, remote, err)
+		return
+	}
+	v, _ := s.streamDropLog.LoadOrStore(name, &rateLog{})
+	rl := v.(*rateLog)
+	if !rl.allow(time.Now().Unix(), streamDropLogWindow) {
+		return
+	}
+	s.cfg.Logf("RELAY-STREAM-DROP backend=%s remote=%s err=%v%s", name, remote, err, rl.note())
 }
 
 // rateLog 让一类周期性日志每个键每 window 最多记一行。

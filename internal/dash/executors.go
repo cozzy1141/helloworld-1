@@ -351,6 +351,20 @@ func probeHealthTargets(ctx context.Context, targets []healthTarget, timeout tim
 	if timeout <= 0 {
 		timeout = leaseProbeTimeout
 	}
+	// 同一轮里同名同 URL 只探一次：relay 的 members/executors.json 偶尔会
+	// 把同一后端登记两遍（大小写/空白差异），逐条探就是重复探活
+	//（问题清单 #48 里 kaggle-2 约为其它 kaggle 后端两倍的现象之一）。
+	// 结果按 name 归并，重复条目只会浪费请求，不减信息。
+	seen := make(map[healthTarget]bool, len(targets))
+	dedup := targets[:0]
+	for _, t := range targets {
+		if seen[t] {
+			continue
+		}
+		seen[t] = true
+		dedup = append(dedup, t)
+	}
+	targets = dedup
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	for _, t := range targets {
@@ -906,7 +920,7 @@ func summarizeColabPool(cards []Backend) *ColabPoolSummary {
 // collectServerCards 把 executors.json 与 relay-status 的 groups/members
 // 合并成"一台服务器一张卡"。relay 状态缺失时不合成（调用方回落到
 // backends.json 的旧卡片），状态过期仍保留，只打 stale 标记。
-func (c *Collector) collectServerCards(ctx context.Context, relay *RelayState, execs map[string]executorEntry, colabNames map[string]bool) ([]Backend, map[string]bool) {
+func (c *Collector) collectServerCards(ctx context.Context, relay *RelayState, execs map[string]executorEntry, colabNames map[string]bool, legacyProbed map[string]client.Health) ([]Backend, map[string]bool) {
 	names := map[string]bool{}
 	if relay == nil || !relay.Reported {
 		return nil, names
@@ -996,7 +1010,26 @@ func (c *Collector) collectServerCards(ctx context.Context, relay *RelayState, e
 				dueTargets = append(dueTargets, t)
 			}
 		}
-		health := probeHealthTargets(ctx, dueTargets, leaseProbeTimeout)
+		// 旧卡（backends.json）与这张卡指向同一个 URL 时，本轮已经真探过的
+		// 直接复用结果：面板只展示这张卡（旧卡被 suppressed），再打一次
+		// /v1/health 纯属重复探活，是 STREAM-DROP 噪音的主要来源
+		//（问题清单 #48：kaggle 每后端约 23 次/分，正是两处探活叠加）。
+		// 未到点（本轮没真探）的仍走卡片自己的探活节奏，语义不变。
+		reuse := map[string]client.Health{}
+		kept := dueTargets[:0]
+		for _, t := range dueTargets {
+			if lb, ok := legacy[t.name]; ok && lb.URL == t.url && t.url != "" {
+				if h, probed := legacyProbed[t.name]; probed {
+					reuse[t.name] = h
+					continue
+				}
+			}
+			kept = append(kept, t)
+		}
+		health := probeHealthTargets(ctx, kept, leaseProbeTimeout)
+		for name, h := range reuse {
+			health[name] = h
+		}
 		for name, h := range health {
 			c.cardObserved(name, "server", legacy[name].Priority, h, nowSrv)
 		}

@@ -584,8 +584,15 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 		return due[name]
 	}
 	byName := make(map[string]router.Row, len(rows))
+	// legacyProbed 只收“本轮真的打过 /v1/health”的旧后端名：动态卡片
+	// （server/租约）指向同一 URL 时复用它，避免同一轮对同一后端探两次
+	//（问题清单 #48：kaggle 每后端约 23 次/分 = 两处探活叠加）。
+	legacyProbed := make(map[string]client.Health, len(rows))
 	for _, r := range rows {
 		byName[r.Backend.Name] = r
+		if due == nil || due[r.Backend.Name] {
+			legacyProbed[r.Backend.Name] = r.Health
+		}
 	}
 
 	// 按优先级排序展示，与 CLI status 的顺序一致。
@@ -603,7 +610,7 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 	proxy := loadProxyStatusReadOnly(c.cfg.ProxyStatusPath)
 	c.beginCardRound()
 	colabCards, colabNames := c.collectColabCards(ctx, schedState, proxy, relayState)
-	serverCards, serverNames := c.collectServerCards(ctx, relayState, execs, colabNames)
+	serverCards, serverNames := c.collectServerCards(ctx, relayState, execs, colabNames, legacyProbed)
 	// discovery 视图：每 provider 一份 status 文件展开成卡片；同名已被
 	// 租约卡/服务器卡覆盖的 backend 不重复出卡（见下方 suppressed）。
 	providerStatuses := loadProviderStatuses(c.providerStatusDirOf())
