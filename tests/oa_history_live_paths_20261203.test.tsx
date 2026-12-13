@@ -140,7 +140,9 @@ async function shell(dom: Dom) {
     dom.win.document.body.appendChild(container);
     root = client.createRoot(container);
     await react.act(async () => {
-      root.render(react.createElement(Wave3App, { services }));
+      // OA-HIDE-DEBUG: header 的 session ID 与侧栏会话树默认不渲染，
+      // 本用例要观察它们，显式打开开发者模式。
+      root.render(react.createElement(Wave3App, { services, devMode: true }));
       await tick(60);
     });
   };

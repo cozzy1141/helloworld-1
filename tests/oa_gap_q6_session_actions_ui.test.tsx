@@ -69,7 +69,8 @@ test("Q6-UI3 Wave3App SSR mounts import controls and tree actions", async () => 
   services.manager.appendMessage(user("u1-第一问Q6"));
   services.manager.appendMessage(assistant("a1-第一答Q6"));
   void e2;
-  const html = renderToStaticMarkup(<Wave3App services={services} />);
+  // OA-HIDE-DEBUG: 会话树 / JSONL 导入导出默认收在开发者模式里，这里显式打开。
+  const html = renderToStaticMarkup(<Wave3App services={services} devMode />);
   assert.match(html, /data-testid="session-import"/);
   assert.match(html, /导入会话 JSONL/);
   assert.match(html, /data-testid="session-import-input"/);
@@ -155,7 +156,8 @@ test("Q6-UI4 real DOM: navigate/fork/export/import against the live shell", asyn
 
   try {
     await react.act(async () => {
-      root.render(react.createElement(Wave3App, { services }));
+      // OA-HIDE-DEBUG: 树/导出/导入入口默认不渲染，本用例显式开启开发者模式。
+      root.render(react.createElement(Wave3App, { services, devMode: true }));
       await tick(120);
     });
 

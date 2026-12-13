@@ -176,7 +176,8 @@ async function mountShell(
   const reactDomClient = await import("react-dom/client");
   const root = reactDomClient.createRoot(win.document.getElementById("root"));
   await act(async () => {
-    root.render(createElement(appModule.Wave3App, { services }));
+    // OA-HIDE-DEBUG: 快照面板位于开发者模式内，默认不渲染。
+    root.render(createElement(appModule.Wave3App, { services, devMode: true }));
   });
   return {
     win,
@@ -331,7 +332,7 @@ test("T7: env-shaped host (no injection) keeps the pre-wiring surface", async ()
     const reactDomClient = await import("react-dom/client");
     const root = reactDomClient.createRoot(win.document.getElementById("root"));
     await act(async () => {
-      root.render(createElement(appModule.Wave3App, { services }));
+      root.render(createElement(appModule.Wave3App, { services, devMode: true }));
     });
     assert.ok(win.document.querySelector('[data-testid="snapshot-vault-panel"]'), "snapshot panel not mounted");
     assert.equal(

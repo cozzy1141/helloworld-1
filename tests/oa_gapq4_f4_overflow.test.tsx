@@ -293,7 +293,8 @@ test("F4 shell: overflow-once compact-and-retry settles done with recovered tran
     const reactRoot = reactDomClient.createRoot(dom.win.document.getElementById("root"));
     try {
       await react.act(async () => {
-        reactRoot.render(react.createElement(appModule.Wave3App, { services }));
+        // OA-HIDE-DEBUG: 生成调试面板默认不渲染，本用例读它，显式开启。
+        reactRoot.render(react.createElement(appModule.Wave3App, { services, devMode: true }));
       });
 
       // --- overflow-once: recovery succeeds, shell must settle done ---

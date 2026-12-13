@@ -313,7 +313,8 @@ test("loading model is renderable without I/O (SSR-safe)", async () => {
 
 test("wave3 shell mounts the read-only snapshot panel", async () => {
   const services = await createWave3Services({});
-  const html = renderToStaticMarkup(createElement(Wave3App, { services }));
+  // OA-HIDE-DEBUG: 快照面板在「高级 / 调试」里，默认不渲染，显式开启开发者模式。
+  const html = renderToStaticMarkup(createElement(Wave3App, { services, devMode: true }));
   assert.ok(html.includes('data-testid="snapshot-vault-section"'), "panel section not mounted");
   assert.ok(html.includes('data-testid="snapshot-vault-panel"'), "panel not mounted");
   assert.ok(html.includes("快照与存储"), "panel title missing");

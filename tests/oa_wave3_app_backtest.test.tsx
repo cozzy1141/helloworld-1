@@ -37,7 +37,7 @@ test("wave3 shell mounts Composer/SessionTree/TaskPanel/Approval/DiffPreview/Cro
   const services = await createWave3Services({
     proposedChanges: [{ path: "src/demo.ts", oldText: "const a = 1;\n", newText: "const a = 2;\n" }],
   });
-  const html = renderToStaticMarkup(createElement(Wave3App, { services }));
+  const html = renderToStaticMarkup(createElement(Wave3App, { services, devMode: true }));
 
   for (const id of SURFACES) assert.ok(html.includes(`data-testid="${id}"`), `missing surface ${id}`);
   assert.ok(html.includes("任务账本"), "TaskPanel (Wave 1) not mounted");
@@ -49,6 +49,39 @@ test("wave3 shell mounts Composer/SessionTree/TaskPanel/Approval/DiffPreview/Cro
   assert.ok(html.includes("data-testid=\"empty-state\""), "empty-state prompt missing");
   assert.ok(html.includes("data-testid=\"recent-empty\""), "fake recent tasks still rendered");
   assert.ok(html.includes("data-testid=\"session-tree-empty\""), "fresh session tree is not empty");
+
+  services.ticker.stop();
+});
+
+/**
+ * OA-HIDE-DEBUG: 开发者模式默认关闭时，内部/调试面不得出现在默认界面上。
+ * 这是「默认界面只留普通用户需要的元素」的锁：默认渲染（devMode 未传且
+ * 无 localStorage）必须没有 session ID / 会话树 / 详情 / 高级调试入口，
+ * 而开关本身必须在设置里可见——否则用户无处找回来。
+ */
+test("dev surfaces are absent by default and the toggle stays reachable in settings", async () => {
+  const services = await createWave3Services();
+  const hidden = renderToStaticMarkup(createElement(Wave3App, { services }));
+  for (const id of [
+    "active-session-id",
+    "sidebar-advanced",
+    "session-tree",
+    "session-tree-empty",
+    "session-import",
+    "advanced-panel",
+  ]) {
+    assert.ok(!hidden.includes(`data-testid="${id}"`), `dev surface ${id} leaked into the default shell`);
+  }
+  assert.ok(hidden.includes('data-dev-mode="false"'), "default shell must report dev mode off");
+  assert.ok(hidden.includes('data-testid="dev-mode-section"'), "settings must offer the developer-mode switch");
+  assert.ok(hidden.includes('data-testid="dev-mode-toggle"'), "the switch itself must be renderable without dev mode");
+  assert.ok(!hidden.includes("更多 · 开发者"), "tree disclosure must not show up by default");
+
+  const shown = renderToStaticMarkup(createElement(Wave3App, { services, devMode: true }));
+  for (const id of ["active-session-id", "sidebar-advanced", "session-tree", "session-import", "advanced-panel"]) {
+    assert.ok(shown.includes(`data-testid="${id}"`), `dev mode must bring back ${id}`);
+  }
+  assert.ok(shown.includes('data-dev-mode="true"'));
 
   services.ticker.stop();
 });
