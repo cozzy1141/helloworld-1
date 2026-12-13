@@ -192,6 +192,7 @@ bridge shim ── backends.json colab=http://127.0.0.1:19000 ──┐
   "min_interval_s": 30,
   "min_window_s": 1800,
   "min_serving": 0,
+  "stagger_s": 1800,
   "accounts": {
     "primary": {
       "backend": "colab-a", "port": 19002,
@@ -338,6 +339,40 @@ mean_lifetime_s=… source=… starts_per_account=… reason=… effective={…}
 
 下限不足时**当轮**就补一台：宁可建一台常驻 warm，也不让唯一在服务的租约
 一死就断档。
+
+#### 创建错峰：避免 active/warm 成对同生同死（COLAB-PAIR-DEATH-20261213）
+
+2026-12-13 现场：成对创建的 active+warm 寿命 61.5–61.7min，几乎同一分钟
+404 死亡；12h 内 13 条 `stopped`，每寿命只有 5–6 次 600s 心跳。根因是
+**两条租约同刻创建 → 同刻被上游按同一寿命回收**，不是心跳没跑。
+
+`stagger_s`（默认 `1800` 秒，`0` = 关闭）只约束 warm 补位：当 active 还年轻
+（以**最年轻的可服务租约**为锚，含 pool）时，先不创建 warm，等锚满
+`stagger_s` 再补。这样两条租约的死亡时间至少错开 30min；一条死亡时另一条
+仍可接管，接管后新 warm 与接管者已经错开，不会重新同步。
+
+兜底规则（实现见 `rotation._warm_stagger_remaining`）：
+
+- 可服务租约归零（第一条 active 已死/冷启动）→ **立即**创建 active，绝不等待；
+- active 不是 READY、`degraded`、或剩余寿命不足 `stagger_s + lead_s` →
+  立即补 warm；
+- 等待上限就是 `stagger_s`，不会无限期把 serviceable 压在 1；
+- `rotation.json` 写 `stagger_s: 0` 可回滚到旧的“同 tick 补 warm”行为。
+
+> 代价：冷启动/池归零后的第一对租约，serviceable 可能停在 1 约 30min
+> （不是长期 <2）；换来的是后续不再成对死亡。
+
+#### 心跳 A/B（默认值不盲改）
+
+`COLAB_LEASE_EXECUTE_HEARTBEAT=1`、
+`COLAB_LEASE_EXECUTE_HEARTBEAT_INTERVAL_S=600`（默认）已把 trivial
+`execute_code` 心跳做成可配置开关。61min 寿命内 5–6 次心跳正好是 600s
+间隔的数学结果；现有证据不足以证明“心跳越密越长寿”（上游可能是绝对寿命
+而非 idle 回收），所以默认保持 600s。
+
+A/B 方式：A 组设 `COLAB_LEASE_EXECUTE_HEARTBEAT_INTERVAL_S=180`，B 组保持
+600；每组至少 3 条租约，按租约寿命比较。验收：某组连续 3 条 >3h 即视为
+fixed；若两组都仍 ~61min，则心跳不是根因，保留默认并转查地区/上游策略。
 
 `pool.enabled` 默认 **false**；打开后控制器额外管理 `role="pool"` 的租约
 （不参与 active/warm 选择，也永远不会被缩容路径当成 active 停掉）。负载

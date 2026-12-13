@@ -43,6 +43,9 @@ def lease(
 
 def cfg(**kw) -> rot.RotationConfig:
     kw.setdefault("enabled", True)
+    # 既有补位用例默认关闭错峰（它们验证的是“立即补位”语义）；错峰行为由
+    # StaggerPlanTest 显式开启 DEFAULT_CREATE_STAGGER_S 覆盖。
+    kw.setdefault("stagger_s", 0.0)
     return rot.RotationConfig(**kw)
 
 
@@ -1221,10 +1224,6 @@ class UsageLedgerTest(unittest.TestCase):
         self.assertEqual(clone.to_dict(), led.to_dict())
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class MinServingPlanTest(unittest.TestCase):
     """常驻双租约：min_serving 下限、常驻 warm、死亡同轮补位、缩容下限。"""
 
@@ -1628,6 +1627,143 @@ class MinServingPlanTest(unittest.TestCase):
         self.assertEqual([l.id for l in rot.serviceable_leases(rows)], ["L1", "L2", "L3"])
 
 
+class StaggerPlanTest(unittest.TestCase):
+    """COLAB-PAIR-DEATH：active/warm 创建错峰，避免成对同生同死。"""
+
+    def _accounts(self, n: int = 6) -> list[rot.AccountView]:
+        return [
+            acc(f"acct{i}", f"colab-{chr(ord('a') + i)}", budget=generous())
+            for i in range(n)
+        ]
+
+    def _cfg(self, **kw) -> rot.RotationConfig:
+        kw.setdefault("stagger_s", rot.DEFAULT_CREATE_STAGGER_S)
+        return cfg(**kw)
+
+    @staticmethod
+    def _creates(p: rot.Plan) -> list[rot.CreateLease]:
+        return [a for a in p.actions if isinstance(a, rot.CreateLease)]
+
+    def test_young_active_delays_warm_creation(self):
+        # active 10min 前 READY，warm=null：不立刻成对创建，等满 30min。
+        p = rot.plan(
+            NOW,
+            self._cfg(),
+            self._accounts(),
+            [lease("L1", "acct0", "colab-a", started=NOW - 600, expires_at=NOW + 6 * HOUR)],
+        )
+        self.assertEqual(self._creates(p), [])
+        self.assertEqual(p.pool_state["top_up"], rot.ROLE_WARM)
+        self.assertEqual(p.pool_state["top_up_blocked"], "stagger")
+        self.assertAlmostEqual(p.pool_state["stagger_wait_s"], 1200.0)
+        self.assertIn("错峰等待", p.reason)
+        self.assertNotIn("warm 创建中", p.reason)
+
+    def test_warm_created_after_stagger_window(self):
+        # active 已 31min：错峰窗口已满，允许立即补 warm。
+        p = rot.plan(
+            NOW,
+            self._cfg(),
+            self._accounts(),
+            [lease("L1", "acct0", "colab-a", started=NOW - 1860, expires_at=NOW + 6 * HOUR)],
+        )
+        creates = self._creates(p)
+        self.assertEqual(len(creates), 1)
+        self.assertEqual(creates[0].role, rot.ROLE_WARM)
+        self.assertNotEqual(creates[0].account, "acct0")
+
+    def test_stagger_disabled_restores_immediate_topup(self):
+        p = rot.plan(
+            NOW,
+            cfg(stagger_s=0.0),
+            self._accounts(),
+            [lease("L1", "acct0", "colab-a", started=NOW - 10, expires_at=NOW + 6 * HOUR)],
+        )
+        creates = self._creates(p)
+        self.assertEqual([c.role for c in creates], [rot.ROLE_WARM])
+        self.assertNotEqual(p.pool_state.get("top_up_blocked"), "stagger")
+
+    def test_stagger_never_delays_first_lease_when_pool_zero(self):
+        # 池归零：第一条 active 必须立即创建，错峰不参与。
+        p = rot.plan(NOW, self._cfg(), self._accounts(), [])
+        creates = self._creates(p)
+        self.assertEqual([c.role for c in creates], [rot.ROLE_ACTIVE])
+        self.assertEqual(p.reason, "bootstrap first lease")
+
+    def test_stagger_released_when_active_degraded_or_near_expiry(self):
+        for kwargs in (
+            {"degraded": True, "expires_at": NOW + 6 * HOUR},
+            {"expires_at": NOW + 600},
+        ):
+            with self.subTest(**kwargs):
+                fields = {
+                    "started": NOW - 600,
+                    "expires_at": NOW + 6 * HOUR,
+                    **kwargs,
+                }
+                p = rot.plan(
+                    NOW,
+                    self._cfg(),
+                    self._accounts(),
+                    [lease("L1", "acct0", "colab-a", **fields)],
+                )
+                self.assertEqual([c.role for c in self._creates(p)], [rot.ROLE_WARM])
+                self.assertNotEqual(p.pool_state.get("top_up_blocked"), "stagger")
+
+    def test_stagger_uses_newest_serving_lease_as_anchor(self):
+        # active 已老，但 pool 刚起 10min：新 warm 仍要与最新租约错开。
+        p = rot.plan(
+            NOW,
+            self._cfg(),
+            self._accounts(),
+            [
+                lease("L1", "acct0", "colab-a", started=NOW - 7200, expires_at=NOW + 6 * HOUR),
+                lease(
+                    "L2",
+                    "acct1",
+                    "colab-b",
+                    role=rot.ROLE_POOL,
+                    started=NOW - 600,
+                    expires_at=NOW + 6 * HOUR,
+                ),
+            ],
+        )
+        self.assertEqual(self._creates(p), [])
+        self.assertEqual(p.pool_state["top_up_blocked"], "stagger")
+        self.assertAlmostEqual(p.pool_state["stagger_wait_s"], 1200.0)
+
+    def test_stagger_keeps_offset_after_failover(self):
+        # active 死亡、30min 前创建的 warm 接管：新 warm 与接管者已错开，
+        # 不再额外等待。
+        p = rot.plan(
+            NOW,
+            self._cfg(),
+            self._accounts(),
+            [
+                lease(
+                    "L1",
+                    "acct0",
+                    "colab-a",
+                    status=rot.LOST,
+                    finished=NOW - 10,
+                    expires_at=NOW - 1,
+                ),
+                lease(
+                    "L2",
+                    "acct1",
+                    "colab-b",
+                    role=rot.ROLE_WARM,
+                    started=NOW - 1800,
+                    expires_at=NOW + 6 * HOUR,
+                ),
+            ],
+        )
+        self.assertTrue(any(isinstance(a, rot.Promote) for a in p.actions))
+        creates = self._creates(p)
+        self.assertEqual([c.role for c in creates], [rot.ROLE_WARM])
+        self.assertNotIn(creates[0].account, {"acct0", "acct1"})
+
+
 class ChurnP0Test(unittest.TestCase):
     """COLAB-CHURN-P0：短命退避（P0-1）、创建速率熔断（P0-1）、预算兜底（P0-2）。"""
 
@@ -1883,3 +2019,7 @@ class DrainExemptWiringTest(unittest.TestCase):
             any(isinstance(a, rot.MarkDraining) for a in hist.actions),
             "历史 sentinel/skip_drain 字段不得在 marker 缺失时重新启用排空豁免",
         )
+
+
+if __name__ == "__main__":
+    unittest.main()

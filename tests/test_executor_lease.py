@@ -2220,6 +2220,11 @@ class ExecuteHeartbeatTest(unittest.TestCase):
             self.assertFalse(cfg_mod.execute_heartbeat_enabled())
             self.assertEqual(cfg_mod.execute_heartbeat_interval_s(), 900.0)
             self.assertEqual(cfg_mod.execute_heartbeat_timeout_s(), 45)
+        # A/B 激进组：3min 心跳可通过同一个开关切入，默认值不变。
+        with mock.patch.dict(
+            os.environ, {"COLAB_LEASE_EXECUTE_HEARTBEAT_INTERVAL_S": "180"}
+        ):
+            self.assertEqual(cfg_mod.execute_heartbeat_interval_s(), 180.0)
         # 缺省：开、600s、60s。
         self.assertTrue(cfg_mod.execute_heartbeat_enabled())
         self.assertEqual(cfg_mod.execute_heartbeat_interval_s(), 600.0)

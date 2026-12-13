@@ -854,6 +854,7 @@ def load_rotation_config(
         short_claim_backoff_s=rot.DEFAULT_SHORT_CLAIM_BACKOFF_S,
         bringup_grace_s=rot.DEFAULT_BRINGUP_GRACE_S,
         max_parallel_bringups=rot.DEFAULT_MAX_PARALLEL_BRINGUPS,
+        stagger_s=rot.DEFAULT_CREATE_STAGGER_S,
     )
     cfg_path = Path(path).expanduser() if path else default_config_path()
     doc = _read_json(cfg_path)
@@ -917,6 +918,14 @@ def load_rotation_config(
             rot.DEFAULT_MAX_CREATES_PER_HOUR,
             warnings,
             minimum=0,
+        ),
+        # active/warm 创建错峰（秒）：0 = 关闭。默认 30min，避免成对创建后
+        # 在同一分钟被上游成对回收（2026-12-13 61.5–61.7min 成对 404）。
+        stagger_s=_as_float(
+            doc,
+            "stagger_s",
+            rot.DEFAULT_CREATE_STAGGER_S,
+            warnings,
         ),
         reserved_ports=_parse_reserved_ports(doc.get("reserved_ports"), warnings),
     )
