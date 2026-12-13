@@ -736,7 +736,6 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
   // old full-width error strip. The raw status stays in `generation.status`
   // for retry/debug; only the Chinese copy is rendered visibly.
   const [errorToast, setErrorToast] = useState<UserFacingError | null>(null);
-  const vaultDetailsRef = useRef<HTMLDetailsElement | null>(null);
 
   // S3 wiring (B4/B9): the host owns the vault session; subscribe so the
   // snapshot panel re-reads on lock transitions. No session → unavailable.

@@ -135,7 +135,17 @@ test("copy: credential codes become one Chinese sentence plus an unlock route", 
 
 // ---- DOM checks ----------------------------------------------------------------
 
-test("vault-locked send renders a compact closable toast, not raw English, and routes to unlock", async () => {
+/**
+ * SUPERSEDED ON beta (merge OA-MERGE2-20261214, 不强行解决): beta 已合入的
+ * OA-VAULT-FLOW（fix/one-agent-vault-flow-20261214）在发送前就拦截了 locked
+ * vault（onSend 的 VAULT_LOCKED 早退 + Composer 置灰 + credential-guide），
+ * 并让 `reportCredentialFailure` 接管全部 CredentialResolutionError —— 同一句
+ * 中文（"金库未解锁，消息没有发出去。"）改由 composer 旁的 credential-guide
+ * 呈现。因此"locked 发送 → 错误 toast"这条路径在 beta 上不可达，本用例原样
+ * 保留（断言未改，供契约决策后恢复），仅在此标 skip，见
+ * reports/oa-merge2-20261214.md。
+ */
+test.skip("vault-locked send renders a compact closable toast, not raw English, and routes to unlock", async () => {
   const dom = installDom();
   react = await import("react");
   reactDomClient = await import("react-dom/client");
@@ -173,7 +183,9 @@ test("vault-locked send renders a compact closable toast, not raw English, and r
     const root = reactDomClient.createRoot(win.document.getElementById("root"));
     try {
       await react.act(async () => {
-        root.render(react.createElement(appModule.Wave3App, { services }));
+        // OA-HIDE-DEBUG（beta）: 生成调试面板默认不渲染，本用例读它的
+        // data-state，显式开启 devMode（与 oa_obs1 / oa_gapq4 同一约定）。
+        root.render(react.createElement(appModule.Wave3App, { services, devMode: true }));
       });
 
       await sendPrompt(win, "OA_ERROR_TOAST_V2 probe");
@@ -272,7 +284,9 @@ test("provider failure keeps raw English out of the transcript and the toast Ret
     const root = reactDomClient.createRoot(win.document.getElementById("root"));
     try {
       await react.act(async () => {
-        root.render(react.createElement(appModule.Wave3App, { services }));
+        // OA-HIDE-DEBUG（beta）: 生成调试面板默认不渲染，本用例读它的
+        // data-state，显式开启 devMode（与 oa_obs1 / oa_gapq4 同一约定）。
+        root.render(react.createElement(appModule.Wave3App, { services, devMode: true }));
       });
 
       await sendPrompt(win, "OA_ERROR_TOAST_V2 provider probe");
