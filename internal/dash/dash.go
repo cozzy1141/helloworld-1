@@ -173,6 +173,8 @@ type Viewer struct {
 	SettingsOn bool `json:"settings_on"`
 	// AgentsOn 表示服务端配置了 remote agent 相关路径：可以展示 Agents 页。
 	AgentsOn bool `json:"agents_on"`
+	// ExecutorOn 表示启用了执行端安装控制层（读写 colab-lab 契约目录）。
+	ExecutorOn bool `json:"executor_on"`
 }
 
 // Snapshot 是一次完整采集的结果。
@@ -316,6 +318,12 @@ type Config struct {
 
 	// Placement 是会话放置规则存储（可为 nil，表示面板不提供拖拽放置）。
 	Placement *placement.Store
+
+	// ExecutorConfigDir 是 colab-lab 执行端运行时配置目录（executor.yaml +
+	// manifests/ overlay）。空表示 BRIDGE_EXECUTOR_CONFIG_DIR 或契约默认路径。
+	ExecutorConfigDir string
+	// ExecutorFetch 可注入导入拉取（单测用）。nil 表示走 SSRF 防护的生产拉取。
+	ExecutorFetch func(ctx context.Context, url string) ([]byte, string, error)
 
 	// AgentsOn 表示启用 Agents 视图（remote agent 驱动管理）。
 	AgentsOn bool
@@ -941,6 +949,10 @@ func (c *Collector) Handler(authSpec string) http.Handler {
 			c.handlePlacement(w, r)
 		case strings.HasSuffix(p, "/api/settings"):
 			c.handleSettings(w, r)
+		case strings.HasSuffix(p, "/api/executor/config"):
+			c.handleExecutorConfig(w, r)
+		case strings.HasSuffix(p, "/api/executor/import"):
+			c.handleExecutorImport(w, r)
 		case strings.HasSuffix(p, "/api/agents"):
 			c.handleAgents(w, r)
 		case strings.HasSuffix(p, "/api/failures"):
@@ -1041,6 +1053,7 @@ func (c *Collector) viewerOf(r *http.Request) Viewer {
 	v.RelayOn = c.cfg.RelayControlPath != "" || c.cfg.RelayStatusPath != ""
 	v.SettingsOn = c.cfg.SchedPolicyPath != "" || c.cfg.BackendsPath != ""
 	v.AgentsOn = c.agentsEnabled()
+	v.ExecutorOn = c.executorConfigDir() != ""
 	return v
 }
 
