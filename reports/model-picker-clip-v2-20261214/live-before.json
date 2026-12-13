@@ -1,0 +1,54 @@
+{
+  "measured_at": "2026-12-14T23:20Z",
+  "target": "https://agent.stickland.top/",
+  "note": "Before-fix baseline measured on the deployed bundle (assets/wave3-app-DnlQ1-1E.js). The menu is anchored to the chip's right edge (right:0, width:320px) inside the composer, so on narrow screens it starts left of the viewport and every row loses its leading characters. This is the live cause of the 'PSEEK' / 'epSeek' / 'ude Haiku' report.",
+  "viewport_probes": [
+    {
+      "viewport": "1440x900",
+      "chip": { "x": 352, "right": 432, "text": "Auto" },
+      "menu": { "x": 112, "right": 432, "width": 320, "height": 411 },
+      "clipped_left_px": 0,
+      "first_row_text_left": 117
+    },
+    {
+      "viewport": "1280x800",
+      "chip": { "x": 352, "right": 432, "text": "Auto" },
+      "menu": { "x": 112, "right": 432, "width": 320, "height": 411 },
+      "clipped_left_px": 0,
+      "first_row_text_left": 117
+    },
+    {
+      "viewport": "1024x768",
+      "chip": { "x": 352, "right": 432, "text": "Auto" },
+      "menu": { "x": 112, "right": 432, "width": 320, "height": 411 },
+      "clipped_left_px": 0,
+      "first_row_text_left": 117
+    },
+    {
+      "viewport": "820x700",
+      "chip": { "x": 352, "right": 432, "text": "Auto" },
+      "menu": { "x": 112, "right": 432, "width": 320, "height": 411 },
+      "clipped_left_px": 0,
+      "first_row_text_left": 117
+    },
+    {
+      "viewport": "540x720",
+      "chip": { "x": 56, "right": 136, "text": "Auto" },
+      "menu": { "x": -184, "right": 136, "width": 320, "height": 411 },
+      "clipped_left_px": 184,
+      "first_row_text_left": -179
+    },
+    {
+      "viewport": "390x700",
+      "chip": { "x": 56, "right": 136, "text": "Auto" },
+      "menu": { "x": -184, "right": 136, "width": 320, "height": 411 },
+      "clipped_left_px": 184,
+      "first_row_text_left": -179
+    }
+  ],
+  "also_observed": {
+    "chip_text": "Auto",
+    "live_rows_show_price_inline": ["DeepSeek V4.1 Flash 1017入 $0.15 / 出 $0.6", "DeepSeek V4 Flash入 $0.15 / 出 $0.60"],
+    "meaning": "live bundle still renders the pre-portal menu and the Auto-only chip label"
+  }
+}

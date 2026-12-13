@@ -48,6 +48,8 @@ const AGGREGATORS = new Set(["openrouter", "requesty", "ai-gateway", "openrouter
 const SECTION_ORDER = ["deepseek", "openai", "anthropic", "google", "openrouter"];
 
 const VENDOR_PREFIX = /^[a-z0-9~][a-z0-9_.~-]*\//;
+/** `claude-opus-4.5` is the openrouter spelling of `claude-opus-4-5`. */
+const DOTTED_VERSION = /(\d)\.(?=\d)/g;
 const SNAPSHOT_SUFFIX = /[-_.](?:20\d{2}[-_.]?\d{1,2}[-_.]?\d{1,2}|\d{8}|\d{6}|\d{1,2}[-_.]20\d{2})$/;
 const LATEST_SUFFIX = /[-_.]latest$/;
 const VARIANT_SUFFIX = /:(?:free|extended|thinking|beta|online)$/;
@@ -62,7 +64,7 @@ export function stripVendorPrefix(rawId: string): string {
  * `openai/gpt-4o-2024-11-20` and `gpt-4o` both collapse to `gpt-4o`;
  * `anthropic/claude-haiku-4-5-20251001` collapses to `claude-haiku-4-5`.
  * Version numbers that are genuinely part of a name (`gpt-5.4`, `qwen3-235b`)
- * are never touched — only snapshot dates and `-latest` shorthands are.
+ * are kept verbatim — only snapshot dates and `-latest` shorthands are cut.
  */
 export function canonicalModelKey(rawId: string): string {
   let key = stripVendorPrefix(rawId).replace(VARIANT_SUFFIX, "");
@@ -72,6 +74,16 @@ export function canonicalModelKey(rawId: string): string {
     key = next;
   }
   return key || stripVendorPrefix(rawId);
+}
+
+/**
+ * Grouping identity: the canonical key with dotted versions folded onto
+ * dashed ones, so `claude-opus-4.5` (openrouter) lands in the same bucket as
+ * `claude-opus-4-5` (anthropic). Kept separate from `canonicalModelKey` so the
+ * displayed group key keeps the spelling the catalog uses.
+ */
+function identityKey(rawId: string): string {
+  return canonicalModelKey(rawId).replace(DOTTED_VERSION, "$1-");
 }
 
 /** Vendor namespace of an id (`openai/gpt-5.5` → `openai`), else "". */
@@ -112,10 +124,46 @@ function displayName(entry: PickerEntry): string {
   return name;
 }
 
+/** Display-name identity: `GPT-4o`, `gpt 4o` and `GPT4o` are the same row. */
+function nameIdentity(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+
 function haystackFor(group: { name: string; key: string; preferred: PickerEntry; variants: PickerEntry[] }): string {
   const parts = [group.name, group.key, group.preferred.provider, group.preferred.id];
   for (const variant of group.variants) parts.push(variant.provider, variant.id, variant.name);
   return parts.join(" ").toLowerCase();
+}
+
+/**
+ * Fold rows that show the *same name* onto one row, keeping every entry as a
+ * selectable variant. Two spellings of one model (`claude-opus-4.5` on
+ * openrouter, `claude-opus-4-5` on anthropic) are different canonical keys but
+ * read as the same model in the list, so the user should not see both rows.
+ */
+function dedupeGroupsByName(groups: readonly ModelGroup[]): ModelGroup[] {
+  const byName = new Map<string, ModelGroup>();
+  const merged: ModelGroup[] = [];
+  for (const group of groups) {
+    const identity = nameIdentity(group.name);
+    const existing = identity ? byName.get(identity) : undefined;
+    if (!existing) {
+      if (identity) byName.set(identity, group);
+      merged.push(group);
+      continue;
+    }
+    for (const variant of group.variants) {
+      const duplicate = existing.variants.some(
+        (known) => known.provider === variant.provider && known.id === variant.id,
+      );
+      if (!duplicate) existing.variants.push(variant);
+    }
+    existing.variants.sort(compareEntries);
+    existing.preferred = existing.variants[0];
+    existing.provider = existing.preferred.provider;
+    existing.haystack = haystackFor(existing);
+  }
+  return merged;
 }
 
 /** Fold a catalog option list into canonical model groups (preferred first). */
@@ -129,7 +177,7 @@ export function buildModelGroups(options: readonly ModelOption[]): ModelGroup[] 
       price: option.price,
       reasoning: option.reasoning,
     };
-    const key = canonicalModelKey(entry.id);
+    const key = identityKey(entry.id);
     const bucket = buckets.get(key);
     if (bucket) bucket.push(entry);
     else buckets.set(key, [entry]);
@@ -139,7 +187,7 @@ export function buildModelGroups(options: readonly ModelOption[]): ModelGroup[] 
     entries.sort(compareEntries);
     const preferred = entries[0];
     const group: ModelGroup = {
-      key,
+      key: canonicalModelKey(preferred.id),
       name: displayName(preferred),
       provider: preferred.provider,
       preferred,
@@ -149,6 +197,7 @@ export function buildModelGroups(options: readonly ModelOption[]): ModelGroup[] 
     group.haystack = haystackFor(group);
     groups.push(group);
   }
+  groups.splice(0, groups.length, ...dedupeGroupsByName(groups));
   groups.sort((a, b) => {
     const rankA = SECTION_ORDER.indexOf(a.provider);
     const rankB = SECTION_ORDER.indexOf(b.provider);

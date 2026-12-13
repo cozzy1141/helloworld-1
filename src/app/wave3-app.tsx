@@ -17,7 +17,7 @@
  * Ownership: App shell (Wave 3).
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { ChangeEvent, ReactElement } from "react";
 import { createRoot } from "react-dom/client";
 import { createPortal } from "react-dom";
@@ -77,7 +77,12 @@ import {
   type SettingsSaveResult,
   type SettingsMigrationResult,
 } from "../providers/settings.ts";
-import { applyComposerModelPreset, COMPOSER_MODEL_PRESETS, composerModelLabel } from "../providers/composerModels.ts";
+import { applyComposerModelPreset, COMPOSER_MODEL_PRESETS, composerModelChipLabel, composerModelLabel } from "../providers/composerModels.ts";
+import {
+  clampMenuBox,
+  placeModelMenu,
+  type ModelMenuPlacement,
+} from "../providers/modelMenuPlacement.ts";
 import {
   buildModelGroups,
   entryMatchesQuery,
@@ -1776,12 +1781,13 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
   };
   const [savedFlash, setSavedFlash] = useState(false);
   const [modelQuery, setModelQuery] = useState("");
-  const [modelAnchor, setModelAnchor] = useState<ModelMenuAnchor | null>(null);
+  const [modelAnchor, setModelAnchor] = useState<ModelMenuPlacement | null>(null);
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
   const [openSections, setOpenSections] = useState<Record<string, boolean>>({});
   const [recentModels, setRecentModels] = useState<string[]>(() => readKeyList(pickerStorage(), MODEL_RECENT_STORAGE_KEY));
   const [favoriteModels, setFavoriteModels] = useState<string[]>(() => readKeyList(pickerStorage(), MODEL_FAVORITE_STORAGE_KEY));
   const modelWrapRef = useRef<HTMLDivElement | null>(null);
+  const modelMenuRef = useRef<HTMLDivElement | null>(null);
   const selectedKey = `${settings.provider}/${settings.modelId}`;
   const pickerOptions = modelOptions(services.catalog);
   // One picker: chat-capable models only, folded onto canonical model groups so
@@ -1893,23 +1899,20 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
   const measureModelMenu = useCallback(() => {
     const button = modelWrapRef.current?.querySelector('[data-testid="model-selector"]');
     if (!button || typeof window === "undefined") return;
-    const rect = button.getBoundingClientRect();
-    const margin = 12;
-    const viewportWidth = window.innerWidth;
-    const viewportHeight = window.innerHeight;
-    const width = Math.max(240, Math.min(360, viewportWidth - margin * 2));
-    const left = Math.max(margin, Math.min(rect.right - width, viewportWidth - width - margin));
-    const spaceAbove = rect.top - margin;
-    const spaceBelow = viewportHeight - rect.bottom - margin;
-    const openUp = spaceAbove >= 220 || spaceAbove >= spaceBelow;
-    const available = openUp ? spaceAbove : spaceBelow;
-    const maxHeight = Math.max(180, Math.min(440, available - 8));
-    setModelAnchor(
-      openUp
-        ? { left, width, maxHeight, bottom: viewportHeight - rect.top + 8 }
-        : { left, width, maxHeight, top: rect.bottom + 8 },
-    );
+    setModelAnchor(placeModelMenu(button.getBoundingClientRect(), menuViewport()));
   }, []);
+  // Safety net after paint: if the real box is wider than computed (zoom, font
+  // fallback, CSS min-width) nudge it back instead of letting the viewport or
+  // the composer edge cut its left column away.
+  useLayoutEffect(() => {
+    if (!modelOpen) return;
+    const element = modelMenuRef.current;
+    if (!element) return;
+    const box = element.getBoundingClientRect();
+    const clamped = clampMenuBox({ left: box.left, width: box.width }, menuViewport());
+    if (!clamped) return;
+    setModelAnchor((previous) => (previous ? { ...previous, ...clamped } : previous));
+  }, [modelOpen, modelAnchor, modelQuery]);
   useEffect(() => {
     if (!modelOpen) {
       setModelAnchor(null);
@@ -1959,6 +1962,12 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
   // The chip is a view of `settings` — the same object generation reads.
   const presetLabel = composerModelLabel(settings);
   const activeModelKey = `${settings.provider}/${settings.modelId}`;
+  const activeModelName = pickerOptions.find(
+    (option) => option.provider === settings.provider && option.id === settings.modelId,
+  )?.name;
+  // The chip names the model, not just the preset tier: "Auto" alone left the
+  // user guessing which model the next turn would actually use.
+  const modelChipLabel = composerModelChipLabel(settings, activeModelName);
   const model = `${presetLabel} · ${activeModelKey}`;
   // The guide stays useful after unlocking (a failed send can be retried) and
   // stops being an "error" the moment the vault is open.
@@ -2583,18 +2592,20 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
                   type="button"
                   className="oa-model-btn"
                   data-testid="model-selector"
-                  aria-label="模型选择器"
+                  aria-label={`模型选择器：${modelChipLabel}（${activeModelKey}）`}
+                  title={`${modelChipLabel} · ${activeModelKey}`}
                   aria-haspopup="dialog"
                   aria-expanded={modelOpen}
                   onClick={toggleModelMenu}
                 >
-                {presetLabel} <AppIcon name="chevron" size={14} />
+                <span className="oa-model-btn-label">{modelChipLabel}</span> <AppIcon name="chevron" size={14} />
               </button>
               {modelOpen && modelAnchor ? createPortal(
                 <div className="oa-model-menu-layer" data-testid="model-menu-layer">
                   <div
                     className="oa-model-menu"
                     data-testid="model-menu"
+                    ref={modelMenuRef}
                     role="dialog"
                     aria-label="选择模型"
                     style={{
@@ -3020,18 +3031,14 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
   );
 }
 
-/**
- * Viewport-space placement for the portalled model menu. `bottom` is used when
- * the menu opens upward from the chip (the common case), `top` when there is no
- * room above; both are measured against the live chip rect so the panel stays
- * fully on-screen at any width.
- */
-interface ModelMenuAnchor {
-  left: number;
-  width: number;
-  maxHeight: number;
-  top?: number;
-  bottom?: number;
+/** Viewport used for placement: `clientWidth` excludes the scrollbar, `innerWidth` does not. */
+function menuViewport(): { width: number; height: number } {
+  if (typeof window === "undefined") return { width: 0, height: 0 };
+  const doc = window.document?.documentElement;
+  return {
+    width: Math.max(0, doc?.clientWidth || window.innerWidth || 0),
+    height: Math.max(0, doc?.clientHeight || window.innerHeight || 0),
+  };
 }
 
 /** One selectable model row. Price is deliberately only in the hover title. */
@@ -3493,7 +3500,9 @@ const OA_SHELL_CSS = `
 .oa-plus-menu { bottom: auto; top: calc(100% + 8px); left: 0; min-width: 180px; }
 .oa-app[data-plus-open="true"] .oa-composer-dock { padding-bottom: 112px; }
 .oa-plus-menu button small { display: none; }
-.oa-model-btn { display: inline-flex; align-items: center; gap: 6px; max-width: 190px; overflow: hidden; white-space: nowrap; }
+.oa-model-btn { display: inline-flex; align-items: center; gap: 6px; max-width: 210px; overflow: hidden; white-space: nowrap; }
+.oa-model-btn .oa-model-btn-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.oa-model-btn svg { flex: none; }
 
 /* ---- Composer model picker --------------------------------------------
  * Portalled to <body> and placed with viewport coordinates (see
@@ -3503,7 +3512,7 @@ const OA_SHELL_CSS = `
 .oa-model-menu-layer { position: fixed; inset: 0; z-index: 200; pointer-events: none; }
 .oa-model-menu {
   position: fixed; z-index: 201; pointer-events: auto;
-  display: flex; flex-direction: column; min-width: 240px;
+  display: flex; flex-direction: column; min-width: min(240px, calc(100vw - 20px));
   border: 1px solid var(--oa-border, #d9d9d9); border-radius: 14px;
   background: var(--oa-surface, #fff); box-shadow: 0 18px 44px rgba(0, 0, 0, .18);
   overflow: hidden;
@@ -3582,7 +3591,7 @@ const OA_SHELL_CSS = `
   .oa-chat-title { font-size: 17px !important; }
   .oa-center { padding-bottom: 168px; }
   .oa-composer-hint { display: none; }
-  .oa-model-btn { max-width: 150px; }
+  .oa-model-btn { max-width: 168px; }
   .oa-panel-section form { grid-template-columns: minmax(0, 1fr) !important; }
   .oa-panel-section form input, .oa-panel-section form button { min-width: 0; width: 100%; }
 }
