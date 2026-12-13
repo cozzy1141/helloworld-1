@@ -1426,8 +1426,8 @@ body.modal-open .content{overflow:hidden}
           </div>
           <div class="panel-body">
             <div class="tbl-wrap"><table class="tbl"><thead>
-              <tr><th>Agent</th><th>常驻</th><th>注册态</th><th>安装态</th><th>Pin</th><th>最近使用</th><th>冒烟</th><th>认证</th><th>操作</th></tr>
-            </thead><tbody id="agentsRows"><tr><td colspan="9" class="tl-muted">加载中…</td></tr></tbody></table></div>
+              <tr><th>Agent</th><th>常驻</th><th>注册态</th><th>安装态</th><th>远端</th><th>Pin</th><th>最近使用</th><th>冒烟</th><th>认证</th><th>操作</th></tr>
+            </thead><tbody id="agentsRows"><tr><td colspan="10" class="tl-muted">加载中…</td></tr></tbody></table></div>
             <p class="tl-muted" id="agentsPaths" style="margin-top:8px"></p>
           </div>
         </div>
@@ -3340,6 +3340,23 @@ body.modal-open .content{overflow:hidden}
     }
     return '<span class="badge badge-xs badge-outline">未装</span>';
   }
+  // 远端逐后端状态：可达的后端标 ok，不可达的各自标 503/超时/错误，
+  // 一个后端失败不再被画成整张表失败。
+  function agentRemoteLabel(list){
+    if(!list||!list.length) return '<span class="tl-muted">—</span>';
+    return list.map(function(s){
+      var name=esc(s.backend||'?');
+      var cls='badge-success', txt='ok';
+      if(s.failure){
+        cls=(s.failure==='timeout')?'badge-warning':'badge-danger';
+        txt=(s.failure==='timeout')?'超时':(s.status_code?String(s.status_code):'错误');
+      }else if(!s.exists){
+        cls='badge-outline'; txt='缺';
+      }
+      var tip=s.error||s.adapter||'';
+      return '<span class="badge badge-xs '+cls+'" title="'+esc(tip)+'">'+name+' '+txt+'</span>';
+    }).join(' ');
+  }
   function agentOps(r){
     if(!ME.is_admin) return '<span class="tl-muted">只读</span>';
     if(!r.has_driver) return '<span class="tl-muted">—</span>';
@@ -3356,16 +3373,16 @@ body.modal-open .content{overflow:hidden}
   function renderAgents(v){
     var box=$('#agentsRows'), sub=$('#agentssub'), paths=$('#agentsPaths'), ops=$('#agentsOps');
     if(!box) return;
-    if(!v){ box.innerHTML='<tr><td colspan="9" class="tl-muted">加载中…</td></tr>'; return; }
+    if(!v){ box.innerHTML='<tr><td colspan="10" class="tl-muted">加载中…</td></tr>'; return; }
     if(!v.enabled){
-      sub&&(sub.textContent=''); box.innerHTML='<tr><td colspan="9" class="tl-muted">未启用（bridge dash -agents）</td></tr>';
+      sub&&(sub.textContent=''); box.innerHTML='<tr><td colspan="10" class="tl-muted">未启用（bridge dash -agents）</td></tr>';
       return;
     }
     var rows=v.rows||[];
     if(sub) sub.textContent=rows.length+' 个已知 agent'+(v.error?(' · '+v.error):'');
     if(paths&&v.paths) paths.textContent='manifest '+esc(v.paths.manifest||'—')+' · ops '+esc(v.paths.ops||'—')+' · status '+esc(v.paths.status||'—');
     if(!rows.length){
-      box.innerHTML='<tr><td colspan="9" class="tl-muted">暂无 agent</td></tr>';
+      box.innerHTML='<tr><td colspan="10" class="tl-muted">暂无 agent</td></tr>';
     }else{
       box.innerHTML=rows.map(function(r){
         var name='<div style="font-weight:600">'+esc(r.display_name||r.registry_id)+'</div><div class="tl-muted mono" style="font-size:11px">'+esc(r.registry_id)+'</div>';
@@ -3376,6 +3393,7 @@ body.modal-open .content{overflow:hidden}
           '<td>'+agentResidentLabel(r)+'</td>'+
           '<td>'+agentRegLabel(r.registration)+'</td>'+
           '<td>'+agentInstallLabel(r)+'</td>'+
+          '<td>'+agentRemoteLabel(r.remote)+'</td>'+
           '<td class="mono">'+esc(r.pin||'—')+'</td>'+
           '<td class="tl-muted">'+last+'</td>'+
           '<td>'+agentSmokeLabel(r.smoke)+'</td>'+
@@ -3405,7 +3423,7 @@ body.modal-open .content{overflow:hidden}
       renderAgents(v);
     }catch(e){
       var box=$('#agentsRows');
-      if(box) box.innerHTML='<tr><td colspan="9" class="bad">加载失败：'+esc(e&&e.message?e.message:e)+'</td></tr>';
+      if(box) box.innerHTML='<tr><td colspan="10" class="bad">加载失败：'+esc(e&&e.message?e.message:e)+'</td></tr>';
     }
   }
   async function queueAgentOp(kind,rid,args){

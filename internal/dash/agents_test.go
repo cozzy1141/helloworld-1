@@ -262,3 +262,69 @@ func TestAgentsPOSTResidentOp(t *testing.T) {
 		t.Errorf("args.resident = %v", read[0].Args["resident"])
 	}
 }
+
+// 逐后端降级在展示层的契约：状态文件里某个后端标了 503/超时后，
+// /api/agents 仍然是 200，且两个后端各自的 error/failure 原样透出——
+// 不会因为一个远端 503 把整张 Agents 表打成 503 或空表。
+func TestAgentsViewKeepsPerBackendRemoteErrors(t *testing.T) {
+	dir := t.TempDir()
+	manifest := filepath.Join(dir, "remote-agents.yaml")
+	status := filepath.Join(dir, "agent-status.json")
+	if err := agents.SaveManifest(manifest, &agents.Manifest{Agents: []agents.ManifestAgent{
+		{RegistryID: "pi-remote", Resident: true, Adapter: "/work/pi-acp-pkg.cjs"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := agents.SaveStatusFile(status, &agents.AgentStatusFile{Agents: []agents.AgentStatusRec{
+		{RegistryID: "pi-remote", Registration: agents.RegLoaded, Remote: []agents.RemoteStatus{
+			{Backend: "colab-a", Adapter: "/work/pi-acp-pkg.cjs", Exists: true},
+			{Backend: "colab-b", Adapter: "/work/pi-acp-pkg.cjs", Error: "relay 503（后端空载）", Failure: "http", StatusCode: 503},
+			{Backend: "colab-c", Adapter: "/work/pi-acp-pkg.cjs", Error: "探测超时: context deadline exceeded", Failure: "timeout"},
+		}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	rt := loadRouter(t, `{"name":"local","local":true,"priority":0}`)
+	c := New(rt, Config{
+		AgentsOn:           true,
+		AgentsManifestPath: manifest,
+		AgentStatusPath:    status,
+	})
+	srv := httptest.NewServer(c.Handler(""))
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/api/agents")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d，远端 503 不应把整表打成 503", resp.StatusCode)
+	}
+	var v AgentsView
+	if err := json.NewDecoder(resp.Body).Decode(&v); err != nil {
+		t.Fatal(err)
+	}
+	var row *agents.AgentRow
+	for i := range v.Rows {
+		if v.Rows[i].RegistryID == "pi-remote" {
+			row = &v.Rows[i]
+		}
+	}
+	if row == nil {
+		t.Fatal("pi-remote 行缺失")
+	}
+	if len(row.Remote) != 3 {
+		t.Fatalf("remote = %+v，应保留全部 3 个后端", row.Remote)
+	}
+	if row.Remote[0].Backend != "colab-a" || !row.Remote[0].Exists || row.Remote[0].Failure != "" {
+		t.Errorf("colab-a = %+v", row.Remote[0])
+	}
+	if row.Remote[1].Failure != "http" || row.Remote[1].StatusCode != 503 {
+		t.Errorf("colab-b = %+v", row.Remote[1])
+	}
+	if row.Remote[2].Failure != "timeout" {
+		t.Errorf("colab-c = %+v", row.Remote[2])
+	}
+}
