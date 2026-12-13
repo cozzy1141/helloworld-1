@@ -1,0 +1,256 @@
+package credbroker
+
+import (
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Stage4: dispatch-time capability issuance.
+//
+// The control plane is the only caller: right before it uploads the lane's
+// environment it turns the task's credential declaration into one capability.
+// The declaration is a set of pre-authorizations (entry, ops, ref scope), so
+// issuing is a pure translation plus the store's existing validation. Nothing
+// in this file reads a credential value; the lane only ever receives the
+// capability token and the broker URL.
+
+// Environment variables injected into the lane. They mirror the design doc
+// §4.2. BRIDGE_CRED_TOKEN is a capability (audience "lane"), never an upstream
+// credential.
+const (
+	EnvCredURL        = "BRIDGE_CRED_URL"
+	EnvCredToken      = "BRIDGE_CRED_TOKEN"
+	EnvCredExpires    = "BRIDGE_CRED_EXPIRES"
+	EnvCredMaxExpires = "BRIDGE_CRED_MAX_EXPIRES"
+	EnvCredID         = "BRIDGE_CRED_ID"
+	EnvCredLane       = "BRIDGE_CRED_LANE"
+)
+
+// DispatchSpec is the binding acp-remote has when it is about to start a lane:
+// dispatch identity (trace), lane/lease/backend, repository and the declared
+// grant set. TTL/MaxTTL are optional and fall back to the design defaults.
+type DispatchSpec struct {
+	Trace   string
+	Session string
+	Lane    string
+	Backend string
+	Lease   string
+	Repo    string
+	Kind    string
+	TTL     time.Duration
+	MaxTTL  time.Duration
+	Grants  []Grant
+}
+
+// Validate applies the dispatch-only restrictions before anything is minted.
+// The store already enforces the per-kind grant shape and the absolute TTL
+// ceilings; this layer additionally refuses declarations that ask for force or
+// deletion, because those are never part of a lane's pre-authorization and the
+// dispatch path must not become a way to widen the stage3 policy.
+func (s DispatchSpec) Validate() error {
+	if len(s.Grants) == 0 {
+		return fmt.Errorf("cred-dispatch: no grants declared")
+	}
+	kind, err := issueKind(s.Kind, s.Grants)
+	if err != nil {
+		return err
+	}
+	for i, g := range s.Grants {
+		if strings.TrimSpace(g.Entry) == "" {
+			return fmt.Errorf("cred-dispatch: grant[%d] has no entry", i)
+		}
+		if len(g.Ops) == 0 {
+			return fmt.Errorf("cred-dispatch: grant[%d] has no operations", i)
+		}
+		if g.Force {
+			return fmt.Errorf("cred-dispatch: grant[%d] requests force; dispatch grants are never force", i)
+		}
+		if g.Delete {
+			return fmt.Errorf("cred-dispatch: grant[%d] requests delete; dispatch grants are never delete", i)
+		}
+		if err := validateGrant(kind, g); err != nil {
+			return fmt.Errorf("cred-dispatch: grant[%d]: %w", i, err)
+		}
+		if containsOp(g.Ops, OpPush) {
+			if len(g.RefAllow) == 0 {
+				return fmt.Errorf("cred-dispatch: push grant[%d] needs an explicit branch pattern", i)
+			}
+			for _, pat := range g.RefAllow {
+				if !strings.HasPrefix(pat, "refs/") {
+					return fmt.Errorf("cred-dispatch: grant[%d] branch pattern %q is not a full ref", i, pat)
+				}
+				// Defense in depth: Authorize() already refuses these refs, but
+				// a declaration naming an integration branch should be rejected
+				// at issue time rather than producing a token whose only outcome
+				// is a later denial.
+				if protectedPush(pat) {
+					return fmt.Errorf("cred-dispatch: grant[%d] names protected branch %q", i, pat)
+				}
+			}
+		}
+	}
+	if kind == KindGit && strings.TrimSpace(s.Repo) == "" {
+		return fmt.Errorf("cred-dispatch: git capability needs a repo binding")
+	}
+	ttl := s.TTL
+	if ttl <= 0 {
+		ttl = DefaultTTL
+	}
+	if ttl < MinTokenTTL || ttl > MaxTokenTTL {
+		return fmt.Errorf("cred-dispatch: ttl %s outside [%s,%s]", ttl, MinTokenTTL, MaxTokenTTL)
+	}
+	maxTTL := s.MaxTTL
+	if maxTTL <= 0 {
+		maxTTL = DefaultMaxTTL
+	}
+	if maxTTL < ttl {
+		return fmt.Errorf("cred-dispatch: max_ttl %s is below ttl %s", maxTTL, ttl)
+	}
+	// The sliding-renewal hard cap is deliberately below 24h. The store's
+	// MaxTokenLife (8h) is the authority; this check keeps the requirement
+	// visible at the dispatch layer too.
+	if maxTTL > MaxTokenLife || maxTTL >= 24*time.Hour {
+		return fmt.Errorf("cred-dispatch: max_ttl %s must be below 24h (store cap %s)", maxTTL, MaxTokenLife)
+	}
+	return nil
+}
+
+// Normalize validates the spec and turns it into the store/admin-plane request.
+// The bindings (trace, lane, backend, lease, repo) are immutable on the issued
+// capability.
+func (s DispatchSpec) Normalize() (IssueInput, error) {
+	if err := s.Validate(); err != nil {
+		return IssueInput{}, err
+	}
+	if strings.TrimSpace(s.Trace) == "" {
+		return IssueInput{}, fmt.Errorf("cred-dispatch: trace binding is required")
+	}
+	if strings.TrimSpace(s.Lane) == "" {
+		return IssueInput{}, fmt.Errorf("cred-dispatch: lane binding is required")
+	}
+	if strings.TrimSpace(s.Repo) == "" && len(s.Grants) > 0 {
+		kind, _ := issueKind(s.Kind, s.Grants)
+		if kind == KindGit {
+			return IssueInput{}, fmt.Errorf("cred-dispatch: repo binding is required for git")
+		}
+	}
+	ttl, maxTTL := s.TTL, s.MaxTTL
+	if ttl <= 0 {
+		ttl = DefaultTTL
+	}
+	if maxTTL <= 0 {
+		maxTTL = DefaultMaxTTL
+	}
+	return IssueInput{
+		Trace: s.Trace, Session: s.Session, Lane: s.Lane,
+		Backend: s.Backend, Lease: s.Lease, Repo: s.Repo,
+		TTL: ttl, MaxTTL: maxTTL, Kind: s.Kind, Grants: s.Grants,
+	}, nil
+}
+
+// DispatchEnv returns the lane-facing environment. It deliberately contains
+// only the capability and its metadata; upstream credentials stay in the
+// broker process.
+func DispatchEnv(token, brokerURL, lane, id string, expires, maxExpires time.Time) []string {
+	if expires.IsZero() {
+		return nil
+	}
+	out := []string{
+		EnvCredToken + "=" + token,
+		EnvCredExpires + "=" + expires.UTC().Format(time.RFC3339),
+	}
+	if brokerURL != "" {
+		out = append(out, EnvCredURL+"="+brokerURL)
+	}
+	if lane != "" {
+		out = append(out, EnvCredLane+"="+lane)
+	}
+	if id != "" {
+		out = append(out, EnvCredID+"="+id)
+	}
+	if !maxExpires.IsZero() {
+		out = append(out, EnvCredMaxExpires+"="+maxExpires.UTC().Format(time.RFC3339))
+	}
+	return out
+}
+
+// Renewed is the small response of a sliding renewal. The store refuses a
+// renewal that would pass MaxExpiresAt, so the cap cannot be extended by
+// repeatedly renewing.
+type Renewed struct {
+	ID         string
+	ExpiresAt  time.Time
+	RenewCount int
+}
+
+// DispatchHandle is one issued capability. Settle and Cancel both revoke it;
+// they differ only in the reason recorded in the audit log. Revocation is
+// idempotent so the normal settle path plus a deferred safety net cannot turn
+// a successful session into an error.
+type DispatchHandle struct {
+	Token        string
+	ID           string
+	Trace        string
+	Lane         string
+	Backend      string
+	Lease        string
+	Repo         string
+	Grants       []Grant
+	ExpiresAt    time.Time
+	MaxExpiresAt time.Time
+
+	revoke func(reason string) error
+	renew  func(ttl time.Duration) (Renewed, error)
+
+	mu     sync.Mutex
+	closed bool
+	err    error
+}
+
+// Renew slides the expiry forward. It is capped server-side by the immutable
+// MaxExpiresAt, which in turn is below 24h.
+func (h *DispatchHandle) Renew(ttl time.Duration) (Renewed, error) {
+	if h == nil || h.renew == nil {
+		return Renewed{}, fmt.Errorf("cred-dispatch: handle has no renew path")
+	}
+	return h.renew(ttl)
+}
+
+// Settle revokes the capability when a lane finishes normally.
+func (h *DispatchHandle) Settle(reason string) error { return h.close("settle", reason) }
+
+// Cancel revokes the capability when a lane is cancelled or its process exits.
+func (h *DispatchHandle) Cancel(reason string) error { return h.close("cancel", reason) }
+
+// Revoke is the common path behind Settle/Cancel.
+func (h *DispatchHandle) Revoke(reason string) error { return h.close("revoke", reason) }
+
+func (h *DispatchHandle) close(kind, reason string) error {
+	if h == nil {
+		return nil
+	}
+	h.mu.Lock()
+	if h.closed {
+		err := h.err
+		h.mu.Unlock()
+		return err
+	}
+	h.closed = true
+	h.mu.Unlock()
+	if h.revoke == nil {
+		return nil
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "dispatch-" + kind
+	} else {
+		reason = "dispatch-" + kind + ":" + reason
+	}
+	err := h.revoke(reason)
+	h.mu.Lock()
+	h.err = err
+	h.mu.Unlock()
+	return err
+}

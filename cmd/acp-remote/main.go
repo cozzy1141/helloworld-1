@@ -1732,6 +1732,8 @@ type acpRunner struct {
 	mcpCanonical        string
 	mcpPathMap          map[string]string
 	backend             string // 当前落点后端名（runSession 设置）
+	// Stage4：派发时能力票接线（默认关闭；见 cred_dispatch.go）。
+	credDispatch *credDispatchIssuer
 	// dispatch 幂等状态（A-v1）。首个 prompt 到达前不知道 external_id 与
 	// prompt 文本，claim 只能在那时做；启动时只查显式 BRIDGE_DISPATCH_ID。
 	// OnWelcome（pump goroutine）与 OnRawLine（Feed goroutine）都会碰
@@ -1871,6 +1873,12 @@ func newAcpRunner(f *acpFlags, cfg *acpConfig, mgr *sched.Manager, envPairs []st
 			// 远端 Meta 帧会带完整 argv（含环境变量）；日志必须脱敏。
 			fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s %s\n", cfg.trace, redactSecrets(fmt.Sprintf(format, args...)))
 		}
+	}
+	// Stage4 dispatch-time capability wiring. newCredDispatchIssuer returns nil
+	// when BRIDGE_CRED_DISPATCH is unset/off, so the default path is identical.
+	r.credDispatch = newCredDispatchIssuer(os.Getenv, f.envFile, r.logf)
+	if r.credDispatch != nil && r.credDispatch.err == nil {
+		r.logf("CRED-DISPATCH-ENABLED trace=%s socket=%s", cfg.trace, r.credDispatch.cfg.AdminSocket)
 	}
 	tlPath := cfg.tasksPath
 	r.appendTask = func(rec tasklog.Record) {
@@ -2246,6 +2254,10 @@ func runAcp(f *acpFlags) (code int, fatalMsg string) {
 	// 先建好与 codeg 的字节流管道，再进连接期排队：排队期间 codeg 仍然
 	// 保持连接（不退出、不报 Initialize 失败），租约一到就继续建会话。
 	r := newAcpRunner(f, cfg, mgr, envPairs, time.Time{}, targets)
+	// Stage4 safety net: any exit path (including a panic-free early return)
+	// revokes the active capability. Normal settlement happens earlier, so this
+	// is idempotent and only covers the paths that never reached it.
+	defer func() { r.revokeDispatchCred("run-exit", r.ctx.Err() != nil) }()
 	// END 事件兜底（恰好一次由 emitEndOnce 保证）：handleStepError 致命、
 	// 迁移耗尽、无可用后端等未走显式 emitEnd 的终止路径，抵达这里时按
 	// 最终退出码补一条 END；已写过的路径（正常退出/coldstart/queue）
@@ -2592,8 +2604,12 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		}
 
 		envPairs := r.envPairsForSessionTmp(ctx, c, target.Health)
+		// Stage4: issue right before the env file is uploaded. The token only
+		// exists in the 0600 env file (and later the adapter's environment).
+		envPairs = r.issueDispatchCredential(ctx, target, envPairs)
 		argv, envPath, err := buildArgv(ctx, c, f.adapter, f.adapterArgs, envPairs, f.envFile, r.cfg.trace)
 		if err != nil {
+			r.revokeDispatchCred("env-upload-failed", false)
 			if s := r.handleStepError(b.Name, err, "env_upload_failed", i, len(targets), argvStep); s.action != stepNext {
 				return s.code, s.fatal
 			}
@@ -2610,10 +2626,15 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 			// session/load(sid) + 从 prompt 偏移重放 stdin。
 			var bound bool
 			res, bound = r.runDeferredSession(ctx, c, argv, envPath, b.Name)
+			// runDeferredSession can return before the adapter's own shell
+			// cleanup runs (unbound lease, bind failure). Delete the env file
+			// explicitly so a capability never survives on the remote disk.
+			cleanupEnvFile(c, envPath)
 			if !bound {
 				// 这条租约上根本没建起会话：换下一条；全部用完就回排队态。
 				// 不本地回退（codeg 已经拿到我们生成的 sid，本地 adapter
 				// 对不上），也不判死（租约还会再来）。
+				r.revokeDispatchCred("deferred-unbound", false)
 				r.logf("DISPATCH-DEFER-NEXT trace=%s backend=%s code=%s reason=%s",
 					r.cfg.trace, b.Name, res.ErrorCode, res.Reason)
 				r.recordStepNext(b.Name, i+1, targets, res.Code, res.Reason, res.ErrorCode)
@@ -2623,6 +2644,9 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		} else {
 			res = r.runSession(ctx, c, argv, envPath, b.Name)
 		}
+		// Settlement starts here: the session has ended (normal completion,
+		// cancel or transport death), so the capability must not outlive it.
+		r.revokeDispatchCred("session-settled", r.ctx.Err() != nil)
 		// ROOTFIX-L5R5-ITEM4：冷启动预算耗尽的终局。此时 codeg 已经收到逐条
 		// JSON-RPC 错误（不是沉默 60s 的空壳），这里只做记账与快速回收：
 		// 交还在途预留、按 coldstart_timeout 结束，不再换端/本地回退。
@@ -2648,6 +2672,7 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 				break
 			}
 			mres, mc, fatal := r.migrateSession(c, res, targets, i)
+			r.revokeDispatchCred("migration-settled", r.ctx.Err() != nil)
 			if fatal != nil {
 				return fatal.code, fatal.fatal
 			}
@@ -3421,6 +3446,10 @@ func buildArgv(ctx context.Context, c *client.Client, adapter string, adapterArg
 		envPath = remoteDir + "/" + name
 		// 旧执行端的 tar 解包会忽略 mode（实测 0644）；密钥文件必须显式 chmod。
 		if err := chmodRemote(ctx, c, envPath, 0o600); err != nil {
+			// The file may already contain the capability. Remove it before
+			// failing so a failed permission tightening cannot leave a token on
+			// the remote disk.
+			cleanupEnvFile(c, envPath)
 			return nil, "", fmt.Errorf("收紧远端 env 文件权限: %w", err)
 		}
 		// 子 shell source 后执行 adapter；正常退出时删掉 env 文件。
