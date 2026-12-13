@@ -348,11 +348,13 @@ test("F4 shell: overflow-once compact-and-retry settles done with recovered tran
         "terminal overflow surfaces as structured provider error status",
       );
       assert.ok(dom.win.document.querySelector('[data-testid="generation-retry"]'), "Retry must be offered after terminal overflow");
-      const overflowFailureEntries = transcriptTexts(services.manager).filter((t) => t.includes("maximum context"));
+      // OA-ERROR-TOAST-V2: the visible transcript is localized; the raw
+      // provider text stays on generation.status for machines/tests.
+      const overflowFailureEntries = transcriptTexts(services.manager).filter((t) => t.includes("对话超出模型上下文上限"));
       assert.equal(
         overflowFailureEntries.length,
         1,
-        `terminal overflow must leave exactly one structured failure transcript entry (saw ${JSON.stringify(overflowFailureEntries)})`,
+        `terminal overflow must leave exactly one localized failure transcript entry (saw ${JSON.stringify(overflowFailureEntries)})`,
       );
     } finally {
       await react.act(async () => {
