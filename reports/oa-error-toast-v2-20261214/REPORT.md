@@ -111,5 +111,6 @@ file is `tests/oa_gapq4_f4_overflow.test.tsx` (one assertion), unlikely to colli
 ## Branch
 
 Remote: `origin/fix/one-agent-error-toast-v2-20261214`
-Head: filled after push (see final line of the lane report / `git rev-parse`).
+Implementation commit: `aa299fda068501b76391f38b9cdab2dadc28292e` (`aa299fd`, pushed).
+This report-only follow-up commit is the final branch tip.
 No merge to `beta`/`main`, no deploy, no prod data/credentials, no vault passphrase setup.
