@@ -255,6 +255,12 @@ COPY deploy/claude-transcript-sync.py /usr/local/bin/claude-transcript-sync
 # /usr/local/bin/<script> 运行时 sys.path 含脚本目录，模块必须安装在同一目录，
 # 否则镜像启动即 ModuleNotFoundError（2026-12-07 部署车实测）。
 COPY deploy/executor_target.py /usr/local/bin/executor_target.py
+# 控制面侧卫生工具：staged 凭据指纹声明 / 作用域化 helper / scrub
+# （LANE-GITCRED-HYGIENE-20261214）。与 relay 读的声明 schema 一致，
+# 容器内可直接 `gitcred_guard issue|verify|scrub|end-session`。
+COPY deploy/gitcred_guard.py /usr/local/bin/gitcred_guard
+RUN chmod 0755 /usr/local/bin/gitcred_guard && ln -sf /usr/local/bin/gitcred_guard \
+        /usr/local/bin/gitcred_guard.py
 COPY deploy/docker/entrypoint-ui-proxy.sh /usr/local/bin/entrypoint-ui-proxy.sh
 COPY deploy/docker/entrypoint-dash-tasks.sh /usr/local/bin/entrypoint-dash-tasks.sh
 COPY deploy/docker/entrypoint-executor-link.sh /usr/local/bin/entrypoint-executor-link.sh

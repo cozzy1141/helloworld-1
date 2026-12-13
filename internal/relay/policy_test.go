@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestDeclarationRejectsUndeclaredToolWithLocation(t *testing.T) {
@@ -73,6 +74,62 @@ func TestStagedCredentialFingerprintMismatchRejectsUse(t *testing.T) {
 	}
 	if err := VerifyStagedCredential(other, approved); !errors.Is(err, ErrCredentialMismatch) {
 		t.Fatalf("swapped source err=%v", err)
+	}
+}
+
+func TestStagedCredentialScopeAndExpiryRejectUse(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, ".git-credentials")
+	if err := os.WriteFile(path, []byte("staged-credential-v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	approved, err := FingerprintFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 指纹对上 + 单仓作用域 + 未到期 => 放行。
+	scoped := approved
+	scoped.Repo = "stickland1101/bridge"
+	scoped.Branch = "fix/lane-test"
+	scoped.ExpiresAt = time.Now().UTC().Add(time.Minute).Format(time.RFC3339)
+	if err := VerifyStagedCredential(path, scoped); err != nil {
+		t.Fatalf("scoped credential rejected: %v", err)
+	}
+	// 声明缺仓（owner/name 形态不合法）=> 视为无效声明，拒绝。
+	badScope := scoped
+	badScope.Repo = "no-slash"
+	if err := VerifyStagedCredential(path, badScope); !errors.Is(err, ErrCredentialMismatch) {
+		t.Fatalf("bad scope err=%v", err)
+	}
+	// 到期 => 拒绝，且错误里带到期时间（便于对账），不带凭据内容。
+	expired := scoped
+	expired.ExpiresAt = time.Now().UTC().Add(-time.Minute).Format(time.RFC3339)
+	err = VerifyStagedCredential(path, expired)
+	if !errors.Is(err, ErrCredentialMismatch) || !strings.Contains(err.Error(), "expired") {
+		t.Fatalf("expired err=%v", err)
+	}
+	if strings.Contains(err.Error(), "staged-credential-v1") {
+		t.Fatalf("mismatch error leaked credential content: %v", err)
+	}
+	// 到期时间解析不了 => 拒绝（fail-closed）。
+	brokenExpiry := scoped
+	brokenExpiry.ExpiresAt = "not-a-time"
+	if err := VerifyStagedCredential(path, brokenExpiry); !errors.Is(err, ErrCredentialMismatch) {
+		t.Fatalf("broken expiry err=%v", err)
+	}
+	// 越界仓/分支：工具要动的仓必须在声明作用域内。
+	if err := CheckCredentialRepo(scoped, "stickland1101/bridge", "fix/lane-test"); err != nil {
+		t.Fatalf("declared repo rejected: %v", err)
+	}
+	if err := CheckCredentialRepo(scoped, "someone/other", ""); !errors.Is(err, ErrCredentialScope) {
+		t.Fatalf("cross-repo err=%v", err)
+	}
+	if err := CheckCredentialRepo(scoped, "stickland1101/bridge", "beta"); !errors.Is(err, ErrCredentialScope) {
+		t.Fatalf("out-of-scope branch err=%v", err)
+	}
+	// 空声明保持旧行为：只比指纹，不因缺作用域炸掉既有调用。
+	if err := CheckCredentialRepo(approved, "anyone/anywhere", "main"); err != nil {
+		t.Fatalf("unscoped declaration should not restrict: %v", err)
 	}
 }
 
