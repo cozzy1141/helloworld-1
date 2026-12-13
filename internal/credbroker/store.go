@@ -33,6 +33,7 @@ type IssueInput struct {
 	Repo    string
 	TTL     time.Duration
 	MaxTTL  time.Duration
+	Kind    string // "git" (default) or "ai"
 	Grants  []Grant
 }
 
@@ -118,20 +119,22 @@ func (s *Store) Issue(in IssueInput) (string, *Capability, error) {
 	if len(in.Grants) == 0 {
 		return "", nil, fmt.Errorf("cred-broker: issue without grants")
 	}
+	kind, err := issueKind(in.Kind, in.Grants)
+	if err != nil {
+		return "", nil, err
+	}
 	for _, g := range in.Grants {
 		if strings.TrimSpace(g.Entry) == "" || len(g.Ops) == 0 {
 			return "", nil, fmt.Errorf("cred-broker: grant needs entry and ops")
 		}
-		for _, op := range g.Ops {
-			if op != OpFetch && op != OpPush {
-				return "", nil, fmt.Errorf("cred-broker: unknown op %q", op)
-			}
+		if err := validateGrant(kind, g); err != nil {
+			return "", nil, err
 		}
-		if containsOp(g.Ops, OpPush) && !g.Force && len(g.RefAllow) == 0 {
-			// push without ref_allow would authorize nothing; fail at issue
-			// time instead of at push time.
-			return "", nil, fmt.Errorf("cred-broker: push grant for %q needs ref_allow", g.Entry)
-		}
+	}
+	if kind == KindAI && strings.TrimSpace(in.Lane) == "" {
+		// An AI virtual key is per-lane by construction; without a lane the
+		// quota could not be attributed to anything.
+		return "", nil, fmt.Errorf("cred-broker: AI virtual key needs a lane binding")
 	}
 	ttl := in.TTL
 	if ttl <= 0 {
@@ -148,14 +151,24 @@ func (s *Store) Issue(in IssueInput) (string, *Capability, error) {
 		return "", nil, fmt.Errorf("cred-broker: max_ttl %s outside [ttl,%s]", maxTTL, MaxTokenLife)
 	}
 
-	token, sum, err := newToken()
+	token, sum, err := newTokenWithPrefix(prefixForKind(kind))
 	if err != nil {
 		return "", nil, err
 	}
+	// Git capabilities keep the sha256 prefix as their id (the POC contract).
+	// AI virtual keys get an opaque random id instead: their audit rows must
+	// carry no key-derived material at all, not even a truncated hash.
+	id := sum[:12]
+	if kind == KindAI {
+		if id, err = randomID(); err != nil {
+			return "", nil, err
+		}
+	}
 	now := s.clock().UTC()
 	c := &Capability{
-		ID:           sum[:12],
+		ID:           id,
 		TokenSHA256:  sum,
+		Kind:         kind,
 		Trace:        in.Trace,
 		Session:      in.Session,
 		Lane:         in.Lane,
@@ -178,6 +191,79 @@ func (s *Store) Issue(in IssueInput) (string, *Capability, error) {
 		return "", nil, err
 	}
 	return token, c.Clone(), nil
+}
+
+// issueKind resolves the capability kind. An unspecified kind is inferred from
+// the grant operations so a caller that only knows "these are chat grants"
+// cannot accidentally mint a git capability that opens the git plane.
+func issueKind(want string, grants []Grant) (string, error) {
+	want = strings.TrimSpace(strings.ToLower(want))
+	if want != "" && want != KindGit && want != KindAI {
+		return "", fmt.Errorf("cred-broker: unknown capability kind %q", want)
+	}
+	inferred := KindGit
+	for _, g := range grants {
+		for _, op := range g.Ops {
+			if op == OpChat || op == OpModels {
+				inferred = KindAI
+			}
+		}
+	}
+	if want == "" {
+		return inferred, nil
+	}
+	if want != inferred {
+		return "", fmt.Errorf("cred-broker: kind %q does not match the grant operations (%s)", want, inferred)
+	}
+	return want, nil
+}
+
+func prefixForKind(kind string) string {
+	if kind == KindAI {
+		return TokenPrefixAI
+	}
+	return TokenPrefixGit
+}
+
+// validateGrant enforces the per-kind grant shape. Mixing git and AI fields in
+// one grant is refused: a virtual key that could also push would make the
+// audit and the quota attribution lie about what the token is.
+func validateGrant(kind string, g Grant) error {
+	for _, op := range g.Ops {
+		switch op {
+		case OpFetch, OpPush:
+			if kind != KindGit {
+				return fmt.Errorf("cred-broker: git op %q on a %s capability", op, kind)
+			}
+		case OpChat, OpModels:
+			if kind != KindAI {
+				return fmt.Errorf("cred-broker: AI op %q on a %s capability", op, kind)
+			}
+		default:
+			return fmt.Errorf("cred-broker: unknown op %q", op)
+		}
+	}
+	if kind == KindAI {
+		if len(g.Models) == 0 {
+			return fmt.Errorf("cred-broker: AI grant for %q needs a model whitelist", g.Entry)
+		}
+		if g.QuotaRequests <= 0 && g.QuotaTokens <= 0 {
+			return fmt.Errorf("cred-broker: AI grant for %q needs a request or token quota", g.Entry)
+		}
+		if len(g.RefAllow) > 0 || len(g.RefDeny) > 0 || g.Force || g.Delete {
+			return fmt.Errorf("cred-broker: AI grant for %q must not carry git ref scope", g.Entry)
+		}
+		return nil
+	}
+	if len(g.Models) > 0 || g.QuotaRequests > 0 || g.QuotaTokens > 0 {
+		return fmt.Errorf("cred-broker: git grant for %q must not carry AI scope", g.Entry)
+	}
+	if containsOp(g.Ops, OpPush) && !g.Force && len(g.RefAllow) == 0 {
+		// push without ref_allow would authorize nothing; fail at issue time
+		// instead of at push time.
+		return fmt.Errorf("cred-broker: push grant for %q needs ref_allow", g.Entry)
+	}
+	return nil
 }
 
 // Lookup resolves a plaintext token to its record.
@@ -221,6 +307,24 @@ func (s *Store) Authorize(token, entry, repo, op, ref string) (*Capability, *Den
 		return nil, &Denial{Code: CodeTokenMissing, Entry: entry, Op: op, Hint: "unknown token"}
 	}
 	if d := c.Authorize(s.clock(), entry, repo, op, ref); d != nil {
+		return c, d
+	}
+	return c, nil
+}
+
+// AuthorizeAIKey resolves a virtual key and applies the AI gate without
+// touching quota. Used by the model-listing endpoint, which is a read-only
+// discovery call and must not burn a chat request.
+func (s *Store) AuthorizeAIKey(token, entry, model, laneHeader string) (*Capability, *Denial) {
+	if strings.TrimSpace(token) == "" {
+		return nil, &Denial{Code: CodeTokenMissing, Entry: entry, Op: OpChat, Hint: "no virtual key presented"}
+	}
+	c, err := s.Lookup(token)
+	if err != nil {
+		return nil, &Denial{Code: CodeTokenInvalid, Entry: entry, Op: OpChat,
+			Hint: "virtual key is unknown, forged or tampered"}
+	}
+	if d := c.AuthorizeAI(s.clock(), entry, model, laneHeader); d != nil {
 		return c, d
 	}
 	return c, nil
@@ -283,6 +387,162 @@ func (s *Store) revokeLocked(c *Capability, reason string) {
 	c.Status = StatusRevoked
 	c.RevokedAt = s.clock().UTC()
 	c.RevokeReason = reason
+}
+
+// AIReservation is the accounting handle for one admitted AI request. It exists
+// only in memory for the life of that request; it carries no key material.
+type AIReservation struct {
+	ID     string `json:"id"` // capability id (sha256 prefix), never the key
+	Entry  string `json:"entry"`
+	Model  string `json:"model"`
+	Tokens int64  `json:"tokens"` // reserved token budget
+}
+
+// AIUsageEntry is the per-entry quota view exposed on the admin plane.
+type AIUsageEntry struct {
+	Entry         string   `json:"entry"`
+	Models        []string `json:"models"`
+	QuotaRequests int      `json:"quota_requests,omitempty"`
+	QuotaTokens   int64    `json:"quota_tokens,omitempty"`
+}
+
+// AIUsage is the per-key quota and lifecycle view. It contains no secret and
+// no fingerprint of a secret: only the token id (sha256 prefix), the lane
+// labels and the counters.
+type AIUsage struct {
+	ID             string         `json:"id"`
+	Lane           string         `json:"lane,omitempty"`
+	Trace          string         `json:"trace,omitempty"`
+	Session        string         `json:"session,omitempty"`
+	Entries        []AIUsageEntry `json:"entries"`
+	RequestsUsed   int            `json:"requests_used"`
+	TokensUsed     int64          `json:"tokens_used"`
+	TokensReserved int64          `json:"tokens_reserved"`
+	ExpiresAt      time.Time      `json:"expires_at"`
+	Status         string         `json:"status"`
+}
+
+// ReserveAI atomically authorizes one AI request and reserves its token
+// budget. The check and the counter mutation happen under the same mutex, so
+// concurrent requests cannot both see "one request left": the quota is exact
+// for the request dimension, and bounded by one request for the token
+// dimension (the reservation is clamped to the remaining budget).
+//
+// estimate is the worst-case token cost of the call (max_tokens, or a default
+// when the client does not send one); it is settled to the upstream-reported
+// usage by SettleAI.
+func (s *Store) ReserveAI(token, entry, model, laneHeader string, estimate int64) (*Capability, *AIReservation, *Denial, error) {
+	if strings.TrimSpace(token) == "" {
+		return nil, nil, &Denial{Code: CodeTokenMissing, Entry: entry, Op: OpChat,
+			Hint: "no virtual key presented"}, nil
+	}
+	if estimate < 0 {
+		estimate = 0
+	}
+	sum := tokenSHA256(token)
+	now := s.clock()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok := s.caps[sum]
+	if !ok {
+		return nil, nil, &Denial{Code: CodeTokenInvalid, Entry: entry, Op: OpChat,
+			Hint: "virtual key is unknown, forged or tampered"}, nil
+	}
+	if d := c.AuthorizeAI(now, entry, model, laneHeader); d != nil {
+		return c.Clone(), nil, d, nil
+	}
+	g := c.grant(entry)
+	if d := c.quotaDenial(g); d != nil {
+		return c.Clone(), nil, d, nil
+	}
+	reserve := estimate
+	if left := c.remainingTokens(g); left >= 0 && reserve > left {
+		reserve = left
+	}
+	c.RequestsUsed++
+	c.TokensReserved += reserve
+	res := &AIReservation{ID: c.ID, Entry: entry, Model: model, Tokens: reserve}
+	if err := s.saveLocked(); err != nil {
+		c.RequestsUsed--
+		c.TokensReserved -= reserve
+		return c.Clone(), nil, nil, err
+	}
+	return c.Clone(), res, nil, nil
+}
+
+// SettleAI replaces the token reservation with the usage the upstream
+// reported. The request counter stays incremented: the upstream call happened.
+// Settling is idempotent only in the sense that a nil reservation is a no-op;
+// a caller must settle once per reservation.
+func (s *Store) SettleAI(token string, res *AIReservation, actualTokens int64) error {
+	if res == nil {
+		return nil
+	}
+	if actualTokens < 0 {
+		actualTokens = 0
+	}
+	sum := tokenSHA256(token)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok := s.caps[sum]
+	if !ok {
+		return ErrNotFound
+	}
+	c.TokensReserved -= res.Tokens
+	if c.TokensReserved < 0 {
+		c.TokensReserved = 0
+	}
+	c.TokensUsed += actualTokens
+	return s.saveLocked()
+}
+
+// ReleaseAI undoes a reservation that never reached the upstream (audit
+// unavailable, unreadable request). It also gives the request slot back, so a
+// request that was refused before forwarding does not consume quota.
+func (s *Store) ReleaseAI(token string, res *AIReservation) error {
+	if res == nil {
+		return nil
+	}
+	sum := tokenSHA256(token)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok := s.caps[sum]
+	if !ok {
+		return ErrNotFound
+	}
+	c.TokensReserved -= res.Tokens
+	if c.TokensReserved < 0 {
+		c.TokensReserved = 0
+	}
+	if c.RequestsUsed > 0 {
+		c.RequestsUsed--
+	}
+	return s.saveLocked()
+}
+
+// AIUsage returns every AI virtual key with its counters, newest first.
+func (s *Store) AIUsage() []AIUsage {
+	caps := s.List()
+	out := make([]AIUsage, 0, len(caps))
+	for _, c := range caps {
+		if c.KindOrDefault() != KindAI {
+			continue
+		}
+		u := AIUsage{
+			ID: c.ID, Lane: c.Lane, Trace: c.Trace, Session: c.Session,
+			RequestsUsed: c.RequestsUsed, TokensUsed: c.TokensUsed,
+			TokensReserved: c.TokensReserved, ExpiresAt: c.ExpiresAt, Status: c.Status,
+		}
+		for _, g := range c.Grants {
+			u.Entries = append(u.Entries, AIUsageEntry{
+				Entry: g.Entry, Models: append([]string(nil), g.Models...),
+				QuotaRequests: g.QuotaRequests, QuotaTokens: g.QuotaTokens,
+			})
+		}
+		out = append(out, u)
+	}
+	return out
 }
 
 // Renew slides the expiry from now (never from the old expiry, per the Vault
