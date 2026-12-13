@@ -216,6 +216,11 @@ def region_preference_rank(region_or_class: str) -> int:
 #: 全局创建速率上限默认值（次/小时）：池补位 + warm 补位合计。
 #: active 接班（failover/emergency create）不受此限，否则 active 死了也补不上。
 DEFAULT_MAX_CREATES_PER_HOUR: int = 8
+#: active/warm 创建错峰窗口（秒）：两条租约同刻创建 → 同刻被上游回收。
+#: 2026-12-13 现场：成对创建的 active+warm 寿命 61.5–61.7min，几乎同时 404。
+#: 默认 30min：等最年轻的可服务租约满 30min 再补 warm；池归零时第一条
+#: active 仍立即创建（不等待错峰），存活租约死亡时也会立即补位。
+DEFAULT_CREATE_STAGGER_S: float = 30 * 60.0
 
 
 def short_lived_backoff(failures: int) -> float:
@@ -513,6 +518,11 @@ class RotationConfig:
     #: 超限时暂停 warm/pool 补位并告警 ``create_rate_limited``；active 接班
     #: （failover / emergency create）永远放行。默认 8 次/小时。
     max_creates_per_hour: int = DEFAULT_MAX_CREATES_PER_HOUR
+    #: active/warm 最小创建错峰（秒）：0 = 关闭（保持旧行为）。只约束 warm
+    #: 补位，active 接班/冷启动永远立即执行；可服务租约归零时同样不等待。
+    #: dataclass 默认 0（与 enabled=false/lead_s=900 一样是 API 默认）；线上
+    #: ``rotation.json``/``load_rotation_config`` 默认开启 1800s。
+    stagger_s: float = 0.0
     #: 端口保留集（rotation.json 顶层 ``reserved_ports``）：自动分配与端口
     #: 对账都跳过。默认空——正常靠宿主试绑探测兜底；这个开关用于“现在是空
     #: 的但永远别分配”的端口（宿主 nginx stream 的 Xray 入站等）。
@@ -1516,6 +1526,7 @@ _SHORTFALL_LABELS = {
     "no_account": "no account",
     "rate_limited": "rate limited",
     "backoff": "backoff",
+    "stagger": "错峰等待",
     "other": "其他",
 }
 
@@ -1767,6 +1778,49 @@ def _plan_impl(
     return out
 
 
+def _warm_stagger_remaining(
+    now: float,
+    cfg: RotationConfig,
+    active: LeaseView | None,
+    leases: Iterable[LeaseView],
+    serving: int,
+    unreachable: Iterable[str] = (),
+) -> float:
+    """warm 还需要等多久才允许创建（0 = 立即创建）。
+
+    只约束 warm，不约束 active：
+
+    * ``stagger_s<=0`` → 关闭错峰；
+    * ``serving<=0`` → 池已归零，第一条必须立即补，绝不等待；
+    * active 不是 READY / 已 degraded → 立即补 warm 救场；
+    * active 剩余寿命已不足一个错峰窗口 + lead → 立即补，避免等完 warm
+      时 active 已经到期；
+    * 否则以**最年轻的可服务租约**为锚，等它满 ``stagger_s`` 再补 warm。
+
+    上限就是 ``stagger_s``：即最多让 serviceable 停在 1 约 30 分钟，不会
+    长期低于 min_serving；存活租约死亡后 serving 归零，立即解除等待。
+    """
+    stagger_s = max(0.0, float(getattr(cfg, "stagger_s", 0.0) or 0.0))
+    if stagger_s <= 0 or serving <= 0 or active is None:
+        return 0.0
+    if active.status != ACTIVE or active.degraded:
+        return 0.0
+    lead_s = max(0.0, float(getattr(cfg, "lead_s", 0.0) or 0.0))
+    if active.expires_at is not None and active.expires_at - now <= stagger_s + lead_s:
+        return 0.0
+    dead = {str(name) for name in unreachable if name}
+    newest = 0.0
+    for lease in leases:
+        if lease.status != ACTIVE or lease.role not in SERVING_ROLES or lease.name in dead:
+            continue
+        ref = lease.started or lease.created
+        if ref and float(ref) > newest:
+            newest = float(ref)
+    if newest <= 0:
+        return 0.0
+    return max(0.0, stagger_s - (now - newest))
+
+
 def _capacity_actions(
     now: float,
     cfg: RotationConfig,
@@ -1891,6 +1945,15 @@ def _capacity_actions(
             else:
                 _block("other", "已达可服务上限或本轮无需补位")
         return []
+    # 成对创建 = 成对死亡：active 还年轻时先不补 warm，等最年轻的存活租约
+    # 满 stagger_s。池归零/active 不健康/临期时 helper 返回 0，立即补位。
+    if want_warm:
+        wait_s = _warm_stagger_remaining(now, cfg, active, live, serving, unreachable)
+        if wait_s > 0:
+            out.pool_state["top_up"] = ROLE_WARM
+            out.pool_state["stagger_wait_s"] = wait_s
+            _block("stagger", f"warm 错峰等待 {wait_s:.0f}s（避免与 active 同生同死）")
+            return []
     role = ROLE_WARM if want_warm else ROLE_POOL
     out.pool_state["top_up"] = role
     # 可服务租约低于 min_serving 时才允许 T4 兜底（池已达标时 T4 不无谓扩容）。

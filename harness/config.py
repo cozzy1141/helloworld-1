@@ -295,7 +295,13 @@ def execute_heartbeat_enabled() -> bool:
 
 
 def execute_heartbeat_interval_s() -> float:
-    """execute_code 心跳间隔（秒）：默认 600s，覆盖上游 ~20min idle 回收窗。"""
+    """execute_code 心跳间隔（秒）：默认 600s，覆盖上游 ~20min idle 回收窗。
+
+    A/B 开关：``COLAB_LEASE_EXECUTE_HEARTBEAT_INTERVAL_S=180`` 为 3min 激进
+    组，默认 600s 为对照。2026-12-13 现场 61min 成对死亡时每寿命只有 5–6
+    次心跳（600s 间隔的数学结果，不是心跳没跑）；在拿到 ≥3 条/组、连续 3
+    条 >3h 之前不改默认值。小于 30s 的值会被 env_float 直接拒绝启动。
+    """
     return env_float("COLAB_LEASE_EXECUTE_HEARTBEAT_INTERVAL_S", 600.0, min=30.0)
 
 

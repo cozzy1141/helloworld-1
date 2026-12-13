@@ -2499,3 +2499,16 @@ class ChurnP0ControllerTest(ControllerTest):
         write_config(self.config_path, max_creates_per_hour=3)
         ctl = self._controller(FakeLeaseManager())
         self.assertEqual(ctl.config.max_creates_per_hour, 3)
+
+    def test_create_stagger_config_default_and_override(self):
+        # 默认 30min：成对创建会把 61min 的成对死亡原样复制到下一对。
+        ctl = self._controller(FakeLeaseManager())
+        self.assertEqual(ctl.config.stagger_s, rot.DEFAULT_CREATE_STAGGER_S)
+        self.assertEqual(rot.DEFAULT_CREATE_STAGGER_S, 1800.0)
+        write_config(self.config_path, stagger_s=900)
+        ctl = self._controller(FakeLeaseManager())
+        self.assertEqual(ctl.config.stagger_s, 900.0)
+        # 0 = 显式关闭（运维回滚开关），不是非法值。
+        write_config(self.config_path, stagger_s=0)
+        ctl = self._controller(FakeLeaseManager())
+        self.assertEqual(ctl.config.stagger_s, 0.0)
