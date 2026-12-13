@@ -54,7 +54,21 @@ import {
 export const VAULT_PANEL_NOTICE =
   "口令只在本页内存中，刷新或关闭即丢失，丢失不可恢复。";
 
-export const VAULT_UNAVAILABLE_TEXT = VAULT_UNAVAILABLE_CODE;
+export const VAULT_UNAVAILABLE_TEXT = "本部署未接入金库";
+
+/**
+ * Machine code for the collapsed details drawer. The visible sentence is always
+ * plain Chinese: the raw code belongs in `data-code` / `<details>`, never in the
+ * copy a user reads.
+ */
+function failureCodeOf(error: unknown): string | null {
+  if (error instanceof VaultUnlockError) return error.code;
+  if (error !== null && typeof error === "object" && "code" in error) {
+    const code = (error as { code?: unknown }).code;
+    if (typeof code === "string" && code.length > 0) return code;
+  }
+  return null;
+}
 
 export interface VaultUnlockPanelProps {
   /** Host-injected resolver (same seam as Wave3AppOptions.credentialResolver). */
@@ -96,7 +110,7 @@ export function describeUnlockFailure(error: unknown): string {
   if (error instanceof VaultUnlockError) {
     switch (error.code) {
       case VAULT_UNAVAILABLE_CODE:
-        return `${VAULT_UNAVAILABLE_TEXT}：本部署未接入 vault`;
+        return "本部署未接入金库";
       case "EMPTY_PASSPHRASE":
         return "口令不能为空";
       case "WEAK_PASSPHRASE":
@@ -126,7 +140,7 @@ export function describeInitFailure(error: unknown): string {
   if (error instanceof VaultUnlockError) {
     switch (error.code) {
       case VAULT_UNAVAILABLE_CODE:
-        return `${VAULT_UNAVAILABLE_TEXT}：本部署未接入 vault`;
+        return "本部署未接入金库";
       case "EMPTY_PASSPHRASE":
         return "口令不能为空";
       case "WEAK_PASSPHRASE":
@@ -149,8 +163,8 @@ function statusLine(snapshot: VaultSessionSnapshot, source: SecretSource): strin
       // disabled; the vault source states the handle is missing but the
       // credential path stays fail-closed on vault.
       return source === "env"
-        ? `${VAULT_UNAVAILABLE_TEXT}（本部署未启用 vault 源：env 回滚态）`
-        : `${VAULT_UNAVAILABLE_TEXT}（vault 源已启用但未拿到句柄，fail-closed）`;
+        ? "本部署未接入金库（env 回滚态）"
+        : "本部署未接入金库（fail-closed）";
     case "unlocked":
       return `已解锁 · 空闲 ${minutesOf(snapshot.idleTimeoutMs)} 分钟自动锁定`;
     case "timed-out":
@@ -202,6 +216,15 @@ const BUTTON_STYLE: Record<string, string | number> = {
 
 const NOTICE_STYLE: Record<string, string | number> = { color: "var(--oa-warning,#73613a)", fontSize: "11px" };
 const ERROR_STYLE: Record<string, string | number> = { color: "var(--oa-error,#7c4a4a)", fontSize: "11px" };
+const ERROR_CLOSE_STYLE: Record<string, string | number> = {
+  border: 0,
+  background: "transparent",
+  color: "var(--oa-text-muted,#5c5c5c)",
+  cursor: "pointer",
+  fontSize: "11px",
+  lineHeight: 1,
+  padding: "0 2px",
+};
 const HINT_STYLE: Record<string, string | number> = { color: "var(--oa-text-muted,#5c5c5c)", fontSize: "11px" };
 
 export function VaultUnlockPanel(props: VaultUnlockPanelProps): ReactElement {
@@ -236,11 +259,13 @@ export function VaultUnlockPanel(props: VaultUnlockPanelProps): ReactElement {
   const [open, setOpen] = useState(false);
   const [passphrase, setPassphrase] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [errorCode, setErrorCode] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [initOpen, setInitOpen] = useState(false);
   const [initPassphrase, setInitPassphrase] = useState("");
   const [initConfirm, setInitConfirm] = useState("");
   const [initError, setInitError] = useState<string | null>(null);
+  const [initErrorCode, setInitErrorCode] = useState<string | null>(null);
   const [initProbe, setInitProbe] = useState<VaultInitializationState | "unknown">("unknown");
   const rootRef = useRef<HTMLElement | null>(null);
   // Last handled request sequence: re-renders never re-open a form the user
@@ -329,6 +354,7 @@ export function VaultUnlockPanel(props: VaultUnlockPanelProps): ReactElement {
       setOpen(false);
     } catch (failure) {
       setError(describeUnlockFailure(failure));
+      setErrorCode(failureCodeOf(failure));
     } finally {
       setBusy(false);
     }
@@ -368,6 +394,7 @@ export function VaultUnlockPanel(props: VaultUnlockPanelProps): ReactElement {
       setInitProbe("ready");
     } catch (failure) {
       setInitError(describeInitFailure(failure));
+      setInitErrorCode(failureCodeOf(failure));
     } finally {
       setBusy(false);
     }
@@ -379,6 +406,7 @@ export function VaultUnlockPanel(props: VaultUnlockPanelProps): ReactElement {
       className="vault-unlock-panel"
       data-testid="vault-unlock-panel"
       data-vault-status={snapshot.status}
+      data-code={unavailable ? VAULT_UNAVAILABLE_CODE : undefined}
       aria-label={`${title} 解锁`}
       style={CARD_STYLE}
     >
@@ -437,6 +465,13 @@ export function VaultUnlockPanel(props: VaultUnlockPanelProps): ReactElement {
         )}
       </div>
 
+      {unavailable ? (
+        <details className="oa-error-details" data-testid="vault-unavailable-details">
+          <summary style={HINT_STYLE}>详情</summary>
+          <code style={HINT_STYLE}>{VAULT_UNAVAILABLE_CODE}</code>
+        </details>
+      ) : null}
+
       {relockedAfterReadFailure ? (
         <span data-testid="vault-unlock-session-error" role="alert" style={ERROR_STYLE}>
           凭据解密失败，会话已回锁，请重新解锁
@@ -478,6 +513,7 @@ export function VaultUnlockPanel(props: VaultUnlockPanelProps): ReactElement {
               onChange={(event) => {
                 setPassphrase(event.target.value);
                 setError(null);
+                setErrorCode(null);
               }}
             />
             <button type="submit" data-testid="vault-unlock-submit" style={BUTTON_STYLE} disabled={busy}>
@@ -488,9 +524,29 @@ export function VaultUnlockPanel(props: VaultUnlockPanelProps): ReactElement {
             {VAULT_PANEL_NOTICE}
           </span>
           {error ? (
-            <span data-testid="vault-unlock-error" role="alert" style={ERROR_STYLE}>
-              {error}
-            </span>
+            <div className="oa-field-error-row" style={{ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
+              <span data-testid="vault-unlock-error" role="alert" data-code={errorCode ?? undefined} style={ERROR_STYLE}>
+                {error}
+              </span>
+              <button
+                type="button"
+                data-testid="vault-unlock-error-close"
+                aria-label="关闭解锁错误"
+                style={ERROR_CLOSE_STYLE}
+                onClick={() => {
+                  setError(null);
+                  setErrorCode(null);
+                }}
+              >
+                ✕
+              </button>
+              {errorCode ? (
+                <details className="oa-error-details" data-testid="vault-unlock-error-details">
+                  <summary style={HINT_STYLE}>详情</summary>
+                  <code style={HINT_STYLE}>{errorCode}</code>
+                </details>
+              ) : null}
+            </div>
           ) : null}
         </form>
       ) : null}
@@ -514,6 +570,7 @@ export function VaultUnlockPanel(props: VaultUnlockPanelProps): ReactElement {
             onChange={(event) => {
               setInitPassphrase(event.target.value);
               setInitError(null);
+              setInitErrorCode(null);
             }}
             />
           </label>
@@ -534,6 +591,7 @@ export function VaultUnlockPanel(props: VaultUnlockPanelProps): ReactElement {
             onChange={(event) => {
               setInitConfirm(event.target.value);
               setInitError(null);
+              setInitErrorCode(null);
             }}
             />
           </label>
@@ -546,9 +604,29 @@ export function VaultUnlockPanel(props: VaultUnlockPanelProps): ReactElement {
             {VAULT_PANEL_NOTICE}
           </span>
           {initError ? (
-            <span data-testid="vault-init-error" role="alert" style={ERROR_STYLE}>
-              {initError}
-            </span>
+            <div className="oa-field-error-row" style={{ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
+              <span data-testid="vault-init-error" role="alert" data-code={initErrorCode ?? undefined} style={ERROR_STYLE}>
+                {initError}
+              </span>
+              <button
+                type="button"
+                data-testid="vault-init-error-close"
+                aria-label="关闭初始化错误"
+                style={ERROR_CLOSE_STYLE}
+                onClick={() => {
+                  setInitError(null);
+                  setInitErrorCode(null);
+                }}
+              >
+                ✕
+              </button>
+              {initErrorCode ? (
+                <details className="oa-error-details" data-testid="vault-init-error-details">
+                  <summary style={HINT_STYLE}>详情</summary>
+                  <code style={HINT_STYLE}>{initErrorCode}</code>
+                </details>
+              ) : null}
+            </div>
           ) : null}
         </form>
       ) : null}

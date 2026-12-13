@@ -376,7 +376,9 @@ test("V8 panel renders without a resolver as VAULT-UNAVAILABLE (fail-closed, no 
   // `vault` source: the banner/hint keep the fail-closed posture and never
   // claim an env rollback. This is the deployment default.
   const vaultHtml = renderToStaticMarkup(<VaultUnlockPanel resolver={null} secretSource="vault" />);
-  assert.ok(vaultHtml.includes(VAULT_UNAVAILABLE_CODE), `expected ${VAULT_UNAVAILABLE_CODE} in: ${vaultHtml}`);
+  // OA-UI-RESIDUAL: the raw code is a detail, not the sentence a user reads.
+  assert.ok(vaultHtml.includes("本部署未接入金库"), "visible banner must be human-only");
+  assert.ok(vaultHtml.includes(VAULT_UNAVAILABLE_CODE), `the raw code stays reachable in <details>: ${vaultHtml}`);
   assert.ok(vaultHtml.includes("未拿到 vault 句柄"), "vault banner must say the handle is missing");
   assert.ok(vaultHtml.includes("凭据路径保持 vault 默认"), "vault hint must state the vault default");
   assert.ok(vaultHtml.includes("fail-closed"), "vault hint must keep the fail-closed posture");
@@ -388,8 +390,9 @@ test("V8 panel renders without a resolver as VAULT-UNAVAILABLE (fail-closed, no 
   // Explicit `env` rollback: banner/hint must say the current source is env and
   // must NOT show the vault no-fallback copy (that was the self-contradiction).
   const envHtml = renderToStaticMarkup(<VaultUnlockPanel resolver={null} secretSource="env" />);
-  assert.ok(envHtml.includes(VAULT_UNAVAILABLE_CODE), `expected ${VAULT_UNAVAILABLE_CODE} in: ${envHtml}`);
-  assert.ok(envHtml.includes("未启用 vault 源"), "env banner must say the vault source is not enabled");
+  assert.ok(envHtml.includes("本部署未接入金库"), "visible env banner must be human-only");
+  assert.ok(envHtml.includes(VAULT_UNAVAILABLE_CODE), `the raw code stays reachable in <details>: ${envHtml}`);
+  assert.ok(envHtml.includes("未启用 vault"), "env banner must say the vault source is not enabled");
   assert.ok(envHtml.includes("env 回滚态"), "env hint must name the rollback state");
   assert.ok(envHtml.includes("凭据走环境变量读取"), "env hint must name the env source");
   assert.equal(envHtml.includes("不回退 env"), false, "env state must not show the vault no-fallback copy");
