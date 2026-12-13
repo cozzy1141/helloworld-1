@@ -96,6 +96,13 @@ import type { AsyncSnapshotStorage } from "../execution/snapshot-storage-async.t
 import type { VaultSession, VaultSessionSnapshot } from "../execution/vault-session.ts";
 import { TaskPanel } from "../ui/TaskPanel.tsx";
 import { Terminal, TerminalBuffer, runCommandToBuffer } from "../ui/Terminal.tsx";
+import {
+  isSetupMarkedDone,
+  loadRightPanelPreference,
+  markSetupDone,
+  resolveRightPanelOpen,
+  saveRightPanelPreference,
+} from "./ui-prefs.ts";
 import type { ExecutionBackend, ExecutionBackendKind } from "../contracts/execution-backend.ts";
 import type { Tool } from "../contracts/tool.ts";
 import type { VFS } from "../contracts/vfs.ts";
@@ -576,7 +583,7 @@ export function CodeCard({ language, code }: { language: string; code: string })
 }
 
 /** One icon set for the whole shell: no mixed text glyphs. */
-type AppIconName = "menu" | "close" | "plus" | "search" | "panel" | "chevron" | "spark" | "trash" | "download";
+type AppIconName = "menu" | "close" | "plus" | "search" | "panel" | "chevron" | "spark" | "trash" | "download" | "upload" | "more";
 const APP_ICON_PATHS: Record<AppIconName, ReactElement> = {
   menu: <><path d="M4 6h16" /><path d="M4 12h16" /><path d="M4 18h16" /></>,
   close: <><path d="M6 6l12 12" /><path d="M18 6L6 18" /></>,
@@ -587,7 +594,16 @@ const APP_ICON_PATHS: Record<AppIconName, ReactElement> = {
   spark: <><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z" /><path d="M18 16l.7 2.3L21 19l-2.3.7L18 22l-.7-2.3L15 19l2.3-.7z" /></>,
   trash: <><path d="M4 7h16" /><path d="M9 7V4h6v3" /><path d="M6 7l1 13h10l1-13" /></>,
   download: <><path d="M12 3v12" /><path d="M7 11l5 5 5-5" /><path d="M4 20h16" /></>,
+  upload: <><path d="M12 20V8" /><path d="M7 12l5-5 5 5" /><path d="M4 4h16" /></>,
+  more: <><circle cx="5.5" cy="12" r="1.3" /><circle cx="12" cy="12" r="1.3" /><circle cx="18.5" cy="12" r="1.3" /></>,
 };
+/**
+ * The empty state is one hint + one concrete example. Clicking the example seeds
+ * the composer, replacing the old three-step onboarding cards (they repeated
+ * entries that already exist in the sidebar / right panel / composer).
+ */
+export const EMPTY_STATE_EXAMPLE = "读一下这个仓库的构建脚本，告诉我它是怎么打包的。";
+
 function AppIcon({ name, size = 18 }: { name: AppIconName; size?: number }): ReactElement {
   return (
     <svg className="oa-icon" width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
@@ -1528,14 +1544,60 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
 
   const tools = mcp.exposed;
 
+  // Readiness is computed before the layout state: the right panel's *default*
+  // visibility depends on whether setup is already done (see `ui-prefs.ts`).
+  const gatewayReady = settings.baseUrl.trim().length > 0;
+  // A vault source can be callable without a VaultSession: hosts may inject a
+  // credential resolver directly (no session/store wiring). Send must not be
+  // gated shut in that deployment; fail-closed still applies — a locked
+  // resolver or a non-vault source never counts as ready.
+  const injectedVaultReady = Boolean(
+    services.credentialResolver &&
+    services.credentialResolver.source === "vault" &&
+    !services.credentialResolver.locked,
+  );
+  const keyReady = Boolean(settings.apiKey.trim()) || vaultStatus === "unlocked" || injectedVaultReady || deploymentSecretSource === "env";
+  const composerReady = gatewayReady && keyReady;
+  const composerReason = !gatewayReady && !keyReady
+    ? "未配置网关地址和 API key"
+    : !gatewayReady ? "未配置网关地址" : "未配置 API key";
+
   // Layout-only state. All service wiring above is untouched: the same
   // callbacks, stores and component props are simply projected into a
   // one-agent three-zone shell (sidebar / conversation / right panel).
   const [drawerOpen, setDrawerOpen] = useState(false);
   // Wide screens start as a true three-column workspace; narrow screens start
   // with the right panel collapsed into a scrim-backed drawer.
-  const [rightOpen, setRightOpen] = useState(() => typeof window === "undefined" ? false : window.innerWidth >= 1024);
+  // Configured setups start with the panel closed; unconfigured ones start open
+  // because the panel is the only place to enter a gateway + key. An explicit
+  // user toggle (stored preference) always wins over that derived default.
+  const [rightOpen, setRightOpen] = useState(() => {
+    if (typeof window === "undefined") return false;
+    // "Configured" = ready right now (key in memory / unlocked vault / env) or
+    // set up in this browser before (the key itself is never persisted here).
+    const configured = composerReady || isSetupMarkedDone();
+    return resolveRightPanelOpen(loadRightPanelPreference(), configured);
+  });
+  /** Every user-initiated toggle goes through here so the choice is remembered. */
+  const setRightPanelOpen = useCallback((open: boolean) => {
+    setRightOpen(open);
+    saveRightPanelPreference(open);
+  }, []);
   const [rightFull, setRightFull] = useState(false);
+  // Sidebar overflow menu (`⋯`) and the per-row session menu: import/export and
+  // destructive row actions live here instead of in the prime list area.
+  const [sidebarMenuOpen, setSidebarMenuOpen] = useState(false);
+  // The row menu opens inside the scrolling list, so it must know whether there
+  // is room below the trigger (otherwise the last row's menu is clipped away).
+  const [rowMenu, setRowMenu] = useState<{ id: string; dir: "up" | "down" } | null>(null);
+  const rowMenuId = rowMenu?.id ?? null;
+  // The empty state offers one concrete example; clicking it seeds the composer.
+  const [composerSeed, setComposerSeed] = useState<{ text: string; nonce: number } | null>(null);
+  // Once a turn can actually be sent, remember that this browser is set up, so a
+  // later reload keeps the panel closed instead of re-opening the guide.
+  useEffect(() => {
+    if (composerReady) markSetupDone();
+  }, [composerReady]);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [plusOpen, setPlusOpen] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
@@ -1606,42 +1668,31 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
       setPlusOpen(false);
       setModelOpen(false);
       setDrawerOpen(false);
+      setSidebarMenuOpen(false);
+      setRowMenu(null);
       setRightOpen(false);
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
   }, []);
   useEffect(() => {
-    if (!plusOpen && !modelOpen) return;
+    if (!plusOpen && !modelOpen && !sidebarMenuOpen && !rowMenuId) return;
     const onPointerDown = (event: PointerEvent | MouseEvent) => {
       const target = event.target;
       if (!(target instanceof Element)) return;
       if (plusOpen && !target.closest(".oa-plus-wrap")) setPlusOpen(false);
       if (modelOpen && !target.closest(".oa-model-wrap")) setModelOpen(false);
+      if (sidebarMenuOpen && !target.closest(".oa-overflow-wrap")) setSidebarMenuOpen(false);
+      if (rowMenuId && !target.closest(".oa-recent-row")) setRowMenu(null);
     };
     document.addEventListener("pointerdown", onPointerDown);
     return () => document.removeEventListener("pointerdown", onPointerDown);
-  }, [plusOpen, modelOpen]);
+  }, [plusOpen, modelOpen, sidebarMenuOpen, rowMenuId]);
 
   // The chip is a view of `settings` — the same object generation reads.
   const presetLabel = composerModelLabel(settings);
   const activeModelKey = `${settings.provider}/${settings.modelId}`;
   const model = `${presetLabel} · ${activeModelKey}`;
-  const gatewayReady = settings.baseUrl.trim().length > 0;
-  // A vault source can be callable without a VaultSession: hosts may inject a
-  // credential resolver directly (no session/store wiring). Send must not be
-  // gated shut in that deployment; fail-closed still applies — a locked
-  // resolver or a non-vault source never counts as ready.
-  const injectedVaultReady = Boolean(
-    services.credentialResolver &&
-    services.credentialResolver.source === "vault" &&
-    !services.credentialResolver.locked,
-  );
-  const keyReady = Boolean(settings.apiKey.trim()) || vaultStatus === "unlocked" || injectedVaultReady || deploymentSecretSource === "env";
-  const composerReady = gatewayReady && keyReady;
-  const composerReason = !gatewayReady && !keyReady
-    ? "未配置网关地址和 API key"
-    : !gatewayReady ? "未配置网关地址" : "未配置 API key";
 
   const messageText = (content: unknown): string => {
     if (typeof content === "string") return content;
@@ -1678,6 +1729,11 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
     setDrawerOpen(false);
     const field = document.getElementById("composer-input") as HTMLTextAreaElement | null;
     field?.focus();
+  };
+  /** One-click example: seeds the composer instead of explaining in three steps. */
+  const seedComposer = (text: string) => {
+    setComposerSeed({ text, nonce: Date.now() });
+    focusComposer();
   };
 
   /** Render assistant text: fenced blocks become real code cards with copy feedback. */
@@ -1828,6 +1884,65 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
           </button>
           <span className="oa-logo" aria-hidden="true"><AppIcon name="spark" size={16} /></span>
           <strong className="oa-brand-name">one-agent</strong>
+          {/* Overflow (`⋯`): import/export are occasional maintenance actions, so
+              they live here instead of spending prime list space. The menu is
+              always mounted and closed via `display:none` (data-open), so the
+              controls keep stable test ids and are absent from a11y/tab order. */}
+          <div className="oa-overflow-wrap">
+            <button
+              type="button"
+              className="oa-icon-btn oa-overflow-btn"
+              data-testid="sidebar-overflow"
+              aria-label="更多操作（导入 / 导出）"
+              aria-haspopup="menu"
+              aria-expanded={sidebarMenuOpen}
+              title="更多操作"
+              onClick={() => {
+                setSidebarMenuOpen((value) => !value);
+                setRowMenu(null);
+              }}
+            >
+              <AppIcon name="more" size={18} />
+            </button>
+            <div className="oa-menu oa-sidebar-menu" data-testid="sidebar-overflow-menu" data-open={sidebarMenuOpen} role="menu">
+              <button
+                type="button"
+                className="oa-menu-item"
+                role="menuitem"
+                data-testid="session-import"
+                onClick={() => {
+                  setSidebarMenuOpen(false);
+                  sessionImportInputRef.current?.click();
+                }}
+              >
+                <AppIcon name="upload" size={15} /> 导入会话 JSONL
+              </button>
+              <button
+                type="button"
+                className="oa-menu-item"
+                role="menuitem"
+                data-testid="session-export-current"
+                disabled={sessions.length === 0}
+                onClick={() => {
+                  setSidebarMenuOpen(false);
+                  const current = sessions.find((session) => session.id === activeSessionId);
+                  if (current) exportSessionRow(current);
+                }}
+              >
+                <AppIcon name="download" size={15} /> 导出当前会话
+              </button>
+            </div>
+          </div>
+          <input
+            ref={sessionImportInputRef}
+            type="file"
+            data-testid="session-import-input"
+            accept=".jsonl,.json,.txt,text/plain,application/json"
+            aria-label="选择要导入的会话 JSONL 文件"
+            tabIndex={-1}
+            style={{ display: "none" }}
+            onChange={onSessionImportFile}
+          />
           <button
             type="button"
             className="oa-icon-btn oa-collapse-btn"
@@ -1861,7 +1976,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
             <ul className="oa-recent">
               {sessions.map((session, index) => (
                 <li key={session.id}>
-                  <div className="oa-recent-row" data-active={session.id === activeSessionId}>
+                  <div className="oa-recent-row" data-active={session.id === activeSessionId} data-menu-open={rowMenuId === session.id}>
                     <button
                       type="button"
                       className="oa-recent-item"
@@ -1874,55 +1989,69 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
                       <span className="oa-recent-title">{session.title}</span>
                       <span className="oa-recent-date">{formatRelativeTime(session.updatedAt)}</span>
                     </button>
-                    <button
-                      type="button"
-                      className="oa-recent-export"
-                      data-testid={`recent-export-${index}`}
-                      aria-label={`导出会话 ${session.title}`}
-                      title="导出为 JSONL 文件（本机下载）"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        exportSessionRow(session);
-                      }}
-                    >
-                      导出
-                    </button>
-                    <button
-                      type="button"
-                      className="oa-recent-delete"
-                      data-testid={`recent-delete-${index}`}
-                      aria-label={`删除会话 ${session.title}`}
-                      title="删除这个会话（本机）"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        deleteSession(session.id);
-                      }}
-                    >
-                      ×
-                    </button>
+                    {/* One `⋯` per row: export/delete are occasional actions, so
+                        they no longer take a fixed slice of every row. */}
+                    <div className="oa-overflow-wrap">
+                      <button
+                        type="button"
+                        className="oa-recent-more"
+                        data-testid={`recent-more-${index}`}
+                        aria-label={`会话操作：${session.title}`}
+                        aria-haspopup="menu"
+                        aria-expanded={rowMenuId === session.id}
+                        title="更多操作"
+                        onClick={(event) => {
+                          if (rowMenuId === session.id) {
+                            setRowMenu(null);
+                            return;
+                          }
+                          // Room below = the menu fits inside the scrolling list; else flip up.
+                          const trigger = event.currentTarget.getBoundingClientRect();
+                          const scroller = event.currentTarget.closest(".oa-tab-panel")?.getBoundingClientRect();
+                          const bottom = scroller?.bottom ?? window.innerHeight;
+                          setRowMenu({ id: session.id, dir: bottom - trigger.bottom < 104 ? "up" : "down" });
+                        }}
+                      >
+                        ⋯
+                      </button>
+                      <div
+                        className="oa-menu oa-recent-menu"
+                        data-testid={`recent-menu-${index}`}
+                        data-dir={rowMenu?.id === session.id ? rowMenu.dir : "down"}
+                        data-open={rowMenuId === session.id}
+                        role="menu"
+                      >
+                        <button
+                          type="button"
+                          className="oa-menu-item"
+                          role="menuitem"
+                          data-testid={`recent-export-${index}`}
+                          onClick={() => {
+                            setRowMenu(null);
+                            exportSessionRow(session);
+                          }}
+                        >
+                          <AppIcon name="download" size={15} /> 导出 JSONL
+                        </button>
+                        <button
+                          type="button"
+                          className="oa-menu-item oa-menu-danger"
+                          role="menuitem"
+                          data-testid={`recent-delete-${index}`}
+                          onClick={() => {
+                            setRowMenu(null);
+                            deleteSession(session.id);
+                          }}
+                        >
+                          <AppIcon name="trash" size={15} /> 删除会话
+                        </button>
+                      </div>
+                    </div>
                   </div>
                 </li>
               ))}
             </ul>
           )}
-          <button
-            type="button"
-            className="oa-session-import"
-            data-testid="session-import"
-            onClick={() => sessionImportInputRef.current?.click()}
-          >
-            导入会话 JSONL
-          </button>
-          <input
-            ref={sessionImportInputRef}
-            type="file"
-            data-testid="session-import-input"
-            accept=".jsonl,.json,.txt,text/plain,application/json"
-            aria-label="选择要导入的会话 JSONL 文件"
-            tabIndex={-1}
-            style={{ display: "none" }}
-            onChange={onSessionImportFile}
-          />
           {sessionImportError ? (
             <p className="oa-session-import-error" data-testid="session-import-error" role="alert">
               {sessionImportError}
@@ -1977,7 +2106,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
                 <AppIcon name="search" size={17} />
               </button>
               <button type="button" className="oa-icon-btn oa-mobile-menu" data-testid="mobile-hamburger" aria-label="打开侧边栏" onClick={() => { setDrawerOpen(true); void refreshHistory(); }}><AppIcon name="menu" size={18} /></button>
-              <button type="button" className="oa-icon-btn" data-testid="right-toggle" aria-label="打开右侧面板" onClick={() => setRightOpen(true)}><AppIcon name="panel" size={18} /></button>
+              <button type="button" className="oa-icon-btn" data-testid="right-toggle" aria-label="打开设置面板" title="设置：模型与网关" onClick={() => setRightPanelOpen(true)}><AppIcon name="panel" size={18} /></button>
             </div>
           </header>
 
@@ -1996,11 +2125,15 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
             {messages.length === 0 ? (
               <section className="oa-empty-state" data-testid="empty-state">
                 <h2>从一个想法开始</h2>
-                <div className="oa-onboarding">
-                  <button type="button" data-testid="onboarding-task" onClick={startNewSession}>1 新建任务</button>
-                  <button type="button" data-testid="onboarding-config" onClick={() => setRightOpen(true)}>2 填网关与 key</button>
-                  <button type="button" data-testid="onboarding-send" onClick={focusComposer}>3 发送消息</button>
-                </div>
+                <p className="oa-empty-hint">描述你要做的事，one-agent 会自己规划并执行。</p>
+                <button type="button" className="oa-empty-example" data-testid="empty-example" onClick={() => seedComposer(EMPTY_STATE_EXAMPLE)}>
+                  {EMPTY_STATE_EXAMPLE}
+                </button>
+                {composerReady ? null : (
+                  <p className="oa-empty-setup">
+                    还差一步：<button type="button" className="oa-text-btn" data-testid="empty-open-settings" onClick={() => setRightPanelOpen(true)}>填上网关与 API key</button>
+                  </p>
+                )}
               </section>
             ) : null}
             {messages.map((entry) => {
@@ -2044,11 +2177,12 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
               disabled={!composerReady}
               storageKey={false}
               inputId="composer-input"
+              seed={composerSeed}
               placeholder="输入任务，Enter 发送，Shift+Enter 换行"
             />
             {!composerReady ? (
               <div className="oa-send-reason" data-testid="send-disabled-reason" role="status">
-                {composerReason} · <button type="button" className="oa-text-btn" onClick={() => setRightOpen(true)}>去配置</button>
+                {composerReason} · <button type="button" className="oa-text-btn" onClick={() => setRightPanelOpen(true)}>去配置</button>
               </div>
             ) : null}
             {generation.phase === "streaming" || generation.phase === "error" ? (
@@ -2074,7 +2208,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
                 <button type="button" className="oa-round-tool" data-testid="composer-plus" aria-label="更多操作" onClick={() => setPlusOpen((value) => !value)}><AppIcon name="plus" size={17} /></button>
                 {plusOpen ? (
                   <div className="oa-popover oa-plus-menu" data-testid="composer-plus-menu">
-                    <button type="button" data-testid="plus-open-workspace" onClick={() => { setRightOpen(true); setPlusOpen(false); }}>
+                    <button type="button" data-testid="plus-open-workspace" onClick={() => { setRightPanelOpen(true); setPlusOpen(false); }}>
                       打开工作区 <small>高级设置</small>
                     </button>
                     <button type="button" data-testid="plus-new-task" onClick={startNewSession}>
@@ -2136,12 +2270,12 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
         </div>
       </main>
 
-      <aside className="oa-right" aria-label="右侧面板">
+      <aside className="oa-right" aria-label="设置面板">
         <header className="oa-right-header">
-          <strong>模型与网关</strong>
+          <strong>设置</strong>
           <div className="oa-right-actions">
             <button type="button" className="oa-text-btn" data-testid="right-fullscreen" onClick={() => setRightFull((value) => !value)}>{rightFull ? "退出全屏" : "全屏"}</button>
-            <button type="button" className="oa-text-btn" data-testid="right-close" onClick={() => setRightOpen(false)}><AppIcon name="close" size={15} /> 收起</button>
+            <button type="button" className="oa-text-btn" data-testid="right-close" title="偏好会记住" onClick={() => setRightPanelOpen(false)}><AppIcon name="close" size={15} /> 收起</button>
           </div>
         </header>
         <div className="oa-right-scroll">
@@ -2151,8 +2285,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
               <strong>模型与网关</strong>
               {savedFlash ? <span className="oa-saved" data-testid="settings-saved">已保存</span> : null}
             </div>
-            <p className="oa-panel-note">填自己的网关地址和 API key；价格仅供参考，能否调用取决于你的网关。</p>
-            <label className="oa-field">网关地址
+            <label className="oa-field" title="填自己的网关地址和 API key；价格仅供参考，能否调用取决于你的网关">网关地址
               <input
                 data-testid="gateway-base"
                 aria-label="网关地址"
@@ -2161,7 +2294,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
                 onChange={(event) => updateSettings({ baseUrl: event.target.value })}
               />
             </label>
-            <label className="oa-field">API key
+            <label className="oa-field" title="API key 只发给你的网关；vault 口令只用于加密本机存储，两者不是一回事">API key
               {/*
                 Deliberately uncontrolled: a controlled `value` would write the
                 plaintext key into the value attribute / outerHTML.
@@ -2175,7 +2308,12 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
                 onChange={(event) => updateSettings({ apiKey: event.target.value })}
               />
             </label>
-            <p className="oa-panel-note">vault 口令只用于加密本机存储；API key 用于向网关鉴权，两者不是一回事。</p>
+            {settingsSaveError ? <p className="oa-inline-error" role="alert">保存失败，请重试。</p> : null}
+            {savedFlash || settingsSaveError ? null : (
+              <p className="oa-panel-note" data-testid="settings-status">
+                {composerReady ? "已就绪" : composerReason}
+              </p>
+            )}
             <div className="oa-config-row">
               <span>模型：{model}</span>
               <button type="button" className="oa-text-btn" data-testid="config-model-picker" onClick={() => setModelOpen(true)}>切换模型</button>
@@ -2199,7 +2337,6 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
                 </select>
               </label>
             </div>
-            {settingsSaveError ? <p className="oa-inline-error" role="alert">保存失败，请重试。</p> : null}
             <details className="oa-advanced-inline">
               <summary>详情</summary>
               <div data-testid="provider-status" className="oa-detail-line">
@@ -2465,27 +2602,47 @@ const OA_SHELL_CSS = `
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
 }
 .oa-recent-date { flex: none; color: var(--oa-text-muted,#5c5c5c); font-size: 11px; }
-.oa-recent-delete {
-  flex: none; width: 22px; height: 22px; line-height: 1; padding: 0; margin-right: 4px;
-  border: 0; border-radius: 6px; background: transparent; color: var(--oa-text-muted,#5c5c5c); font-size: 14px;
-  opacity: 0; transition: opacity .12s ease;
+/* Row actions collapsed into one overflow trigger; it only shows on hover/focus so the title
+   keeps the full row width, and the menu itself is the only place they appear. */
+.oa-recent-more {
+  flex: none; width: 22px; height: 22px; line-height: 1; padding: 0; margin-right: 2px;
+  border: 0; border-radius: 6px; background: transparent; color: var(--oa-text-muted,#5c5c5c);
+  font-size: 14px; opacity: 0; transition: opacity .12s ease;
 }
-.oa-recent-row:hover .oa-recent-delete, .oa-recent-delete:focus-visible { opacity: 1; }
-.oa-recent-delete:hover { background: var(--oa-error-bg,#f2ebeb); color: var(--oa-error,#7c4a4a); }
-.oa-recent-export {
-  flex: none; height: 22px; line-height: 1; padding: 0 6px; margin-right: 2px;
-  border: 0; border-radius: 6px; background: transparent; color: var(--oa-text-muted,#5c5c5c); font-size: 11px;
-  opacity: 0; transition: opacity .12s ease;
-}
-.oa-recent-row:hover .oa-recent-export, .oa-recent-export:focus-visible { opacity: 1; }
-.oa-recent-export:hover { background: var(--oa-surface-2,#ececec); color: var(--oa-text,#1a1a1a); }
-.oa-session-import {
-  margin-top: 8px; width: 100%; padding: 6px 10px; border-radius: 10px;
-  border: 1px solid var(--oa-border,#d9d9d9); background: transparent; color: var(--oa-text-secondary,#3d3d3d); font-size: 12px;
-}
-.oa-session-import:hover { background: var(--oa-surface-2,#ececec); }
+.oa-recent-row:hover .oa-recent-more,
+.oa-recent-more:focus-visible,
+.oa-recent-row[data-menu-open="true"] .oa-recent-more { opacity: 1; }
+/* Touch/pen has no hover: keep the row trigger visible instead of unreachable. */
+@media (hover: none) { .oa-recent-more { opacity: 1; } }
+.oa-recent-more:hover, .oa-recent-more[aria-expanded="true"] { background: var(--oa-surface-2,#ececec); color: var(--oa-text,#1a1a1a); }
 .oa-session-import-error { margin: 6px 0 0; font-size: 12px; color: var(--oa-error,#7c4a4a); }
 .oa-empty-recent { margin: 4px 2px; color: var(--oa-text-muted,#5c5c5c); font-size: 12px; line-height: 1.6; }
+/* Overflow menus (three-dot trigger): one shared menu surface for sidebar import/export and
+   per-row session actions. A closed menu is display:none, so it costs no
+   layout space and stays out of the tab order. */
+.oa-overflow-wrap { position: relative; flex: none; display: flex; }
+.oa-overflow-btn { flex: none; }
+.oa-menu {
+  position: absolute; top: calc(100% + 6px); right: 0; z-index: 45;
+  display: flex; flex-direction: column; min-width: 188px; padding: 5px;
+  border: 1px solid var(--oa-border,#d9d9d9); border-radius: 12px;
+  background: var(--oa-surface,#ffffff); box-shadow: 0 10px 30px rgba(0,0,0,.12);
+}
+.oa-menu[data-open="false"] { display: none; }
+.oa-menu-item {
+  display: flex; align-items: center; gap: 8px; width: 100%;
+  border: 0; border-radius: 8px; background: transparent; color: var(--oa-text,#1a1a1a);
+  padding: 7px 9px; font: inherit; font-size: 12px; text-align: left; white-space: nowrap;
+}
+.oa-menu-item:hover:not(:disabled) { background: var(--oa-surface-2,#ececec); }
+.oa-menu-item:disabled { opacity: .45; cursor: not-allowed; }
+.oa-menu-danger { color: var(--oa-error,#7c4a4a); }
+.oa-menu-danger:hover:not(:disabled) { background: var(--oa-error-bg,#f2ebeb); }
+.oa-sidebar-menu { top: calc(100% + 8px); right: 0; }
+.oa-recent-menu { top: calc(100% + 4px); right: 0; }
+/* No room under the last rows: the same menu hangs upward instead of being clipped
+   by the sidebar's scrolling list. */
+.oa-recent-menu[data-dir="up"] { top: auto; bottom: calc(100% + 4px); }
 .oa-tree-section { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--oa-border,#d9d9d9); max-height: 34vh; overflow-x: hidden; overflow-y: auto; }
 .oa-tree-section [data-testid="session-tree-scroll"] { overflow-x: auto; overflow-y: hidden; }
 .oa-library-table { width: 100%; border-collapse: collapse; font-size: 11px; color: var(--oa-text-secondary,#3d3d3d); }
@@ -2522,11 +2679,7 @@ const OA_SHELL_CSS = `
 .oa-assistant-name { font-size: 13px; font-weight: 700; margin-bottom: 6px; }
 .oa-assistant-body { color: var(--oa-text-secondary,#3d3d3d); }
 .oa-assistant-text { white-space: pre-wrap; overflow-wrap: anywhere; }
-.oa-empty-state { margin: 36px auto; max-width: 560px; padding: 28px; border: 1px dashed var(--oa-border,#d9d9d9); border-radius: 18px; background: var(--oa-surface-2,#ececec); }
-.oa-empty-state h2 { margin: 0 0 8px; font-size: 20px; }
-.oa-empty-state p { margin: 0 0 18px; color: var(--oa-text-secondary,#3d3d3d); line-height: 1.75; }
-.oa-empty-actions { display: flex; gap: 10px; flex-wrap: wrap; }
-.oa-empty-actions button { border: 1px solid var(--oa-border,#d9d9d9); border-radius: 999px; padding: 7px 14px; background: var(--oa-surface,#ffffff); color: var(--oa-accent,#4f6f6a); font-size: 13px; }
+.oa-empty-state p { margin: 0; color: var(--oa-text-secondary,#3d3d3d); line-height: 1.6; }
 .oa-inline-approval { display: flex; flex-direction: column; gap: 6px; margin-bottom: 18px; padding: 12px 14px; border: 1px solid var(--oa-warning-border,#c9bda0); border-radius: 12px; background: var(--oa-warning-bg,#f1efe8); }
 .oa-inline-approval code { overflow-wrap: anywhere; font-size: 12px; color: var(--oa-warning,#73613a); }
 .oa-inline-approval small { color: var(--oa-warning,#73613a); }
@@ -2717,12 +2870,16 @@ const OA_SHELL_CSS = `
   border: 1px solid var(--oa-border, #d9d9d9); border-radius: var(--oa-radius-lg, 14px);
   background: var(--oa-surface-2, #ececec);
 }
-.oa-empty-state h2 { font-size: 17px; margin: 0 0 10px; }
-.oa-onboarding { display: flex; flex-wrap: wrap; gap: 8px; }
-.oa-onboarding button {
+.oa-empty-state h2 { font-size: 17px; margin: 0 0 6px; }
+.oa-empty-hint { margin: 0 0 12px; font-size: 13px; color: var(--oa-text-secondary, #3d3d3d); }
+.oa-empty-example {
+  display: block; width: 100%; text-align: left; font: inherit; font-size: 12px;
   border: 1px solid var(--oa-accent-border, #b5c1be); background: var(--oa-surface, #fff);
-  color: var(--oa-accent, #4f6f6a); border-radius: 999px; padding: 5px 12px; font-size: 12px;
+  color: var(--oa-accent, #4f6f6a); border-radius: 10px; padding: 8px 12px;
 }
+.oa-empty-example::before { content: "示例 · "; color: var(--oa-text-muted, #5c5c5c); }
+.oa-empty-example:hover { background: var(--oa-accent-bg, #e7eded); }
+.oa-empty-setup { margin: 10px 0 0; font-size: 12px; color: var(--oa-text-muted, #5c5c5c); }
 .oa-send-reason { margin: 0 4px 2px; font-size: 12px; color: var(--oa-text-muted, #5c5c5c); }
 .oa-skeleton { display: flex; flex: 1; flex-direction: column; gap: 5px; max-width: 240px; }
 .oa-skeleton i { display: block; height: 8px; border-radius: 4px; background: var(--oa-surface-3, #dedede); animation: oa-pulse 1.1s ease-in-out infinite; }
@@ -2781,8 +2938,6 @@ const OA_SHELL_CSS = `
   .oa-center { padding-bottom: 168px; }
   .oa-composer-hint { display: none; }
   .oa-model-btn { max-width: 150px; }
-  .oa-onboarding { gap: 6px; }
-  .oa-onboarding button { padding: 5px 9px; font-size: 11px; }
   .oa-panel-section form { grid-template-columns: minmax(0, 1fr) !important; }
   .oa-panel-section form input, .oa-panel-section form button { min-width: 0; width: 100%; }
 }

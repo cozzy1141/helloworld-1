@@ -42,6 +42,12 @@ export interface ComposerProps {
   placeholder?: string;
   /** Optional DOM id so a shell can focus the textarea after a real new-task action. */
   inputId?: string;
+  /**
+   * Optional one-shot text injection (e.g. an empty-state example). Applied when
+   * `nonce` changes so the same text can be seeded again; it only fills the
+   * input — sending still requires the user.
+   */
+  seed?: { text: string; nonce: number } | null;
 }
 
 const DB_NAME = "one-agent-composer";
@@ -223,6 +229,7 @@ export function Composer(props: ComposerProps) {
     disabled = false,
     placeholder,
     inputId,
+    seed,
   } = props;
 
   const [value, setValue] = useState("");
@@ -237,6 +244,26 @@ export function Composer(props: ComposerProps) {
     setSnapshot(queues.snapshot());
     return queues.subscribe(setSnapshot);
   }, [queues]);
+
+  // One-shot seed from the shell (empty-state example): fill the input, keep the
+  // caret at the end, and leave sending to the user.
+  const seedNonce = seed?.nonce;
+  useEffect(() => {
+    if (seedNonce === undefined || !seed) return;
+    setValue(seed.text);
+    const field = textareaRef.current;
+    if (field) {
+      field.focus();
+      const end = seed.text.length;
+      try {
+        field.setSelectionRange(end, end);
+      } catch {
+        /* selection is cosmetic */
+      }
+    }
+    // Only the nonce is a trigger: retyping does not re-seed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [seedNonce]);
 
   useEffect(() => {
     let cancelled = false;
