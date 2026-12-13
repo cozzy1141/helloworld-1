@@ -3,8 +3,11 @@ package credbroker
 import (
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -12,11 +15,115 @@ import (
 // reference (env var name or file path), never the value itself.
 type Entry struct {
 	Name      string `json:"name"`
-	Kind      string `json:"kind,omitempty"` // "git" (default) or "ai"
+	Kind      string `json:"kind,omitempty"` // "git" (default), "ai" or "api"
 	Upstream  string `json:"upstream"`       // e.g. https://github.com or the AI base URL
 	Username  string `json:"username"`       // e.g. x-access-token (git only)
 	TokenEnv  string `json:"token_env"`      // env var holding the upstream secret
 	TokenFile string `json:"token_file"`     // or a 0600 file holding it
+
+	// Headers is the generic-plane (Stage3) injection spec: which upstream
+	// headers the broker sets, and where each value comes from. It is only
+	// meaningful for kind=api; git and ai entries inject a fixed header shape
+	// instead. Values are resolved per request and never logged.
+	Headers []HeaderSpec `json:"headers,omitempty"`
+}
+
+// HeaderSpec is one injected upstream header. Name is the header to set,
+// Format is the value template and must contain exactly one {secret}
+// placeholder, and TokenEnv/TokenFile say where that secret comes from (they
+// fall back to the entry-level reference).
+type HeaderSpec struct {
+	Name      string `json:"name"`
+	Format    string `json:"format,omitempty"`
+	TokenEnv  string `json:"token_env,omitempty"`
+	TokenFile string `json:"token_file,omitempty"`
+}
+
+// SecretPlaceholder is the only template variable an injected header value may
+// contain. Everything else in Format is a literal prefix ("Bearer ",
+// "session=").
+const SecretPlaceholder = "{secret}"
+
+// headerNameOK restricts injected header names to RFC 7230 token characters.
+var headerNameOK = regexp.MustCompile(`^[A-Za-z0-9!#$%&'*+.^_|~-]+$`)
+
+// reservedHeaders can never be injected: framing/hop-by-hop headers belong to
+// the transport, and rewriting them from configuration would let an entry
+// desynchronise the upstream connection.
+var reservedHeaders = map[string]bool{
+	"host": true, "content-length": true, "transfer-encoding": true,
+	"connection": true, "keep-alive": true, "upgrade": true, "te": true,
+	"trailer": true, "proxy-connection": true, "proxy-authorization": true,
+	"expect": true,
+}
+
+// Validate checks one injected header spec at config-load time, so a bad entry
+// fails the broker start instead of failing (or worse, succeeding wrongly) on
+// a live request.
+func (h HeaderSpec) Validate(entryName string) error {
+	name := strings.TrimSpace(h.Name)
+	if name == "" {
+		return fmt.Errorf("cred-broker: entry %q: injected header needs a name", entryName)
+	}
+	if !headerNameOK.MatchString(name) {
+		return fmt.Errorf("cred-broker: entry %q: injected header name is not a valid token", entryName)
+	}
+	if reservedHeaders[strings.ToLower(name)] {
+		return fmt.Errorf("cred-broker: entry %q: header %q cannot be injected", entryName, name)
+	}
+	if strings.Count(h.Format, SecretPlaceholder) != 1 {
+		return fmt.Errorf("cred-broker: entry %q: header %q format must contain exactly one %s", entryName, name, SecretPlaceholder)
+	}
+	if strings.ContainsAny(h.Format, "\r\n") {
+		return fmt.Errorf("cred-broker: entry %q: header %q format must be a single line", entryName, name)
+	}
+	if strings.TrimSpace(h.TokenEnv) != "" && strings.TrimSpace(h.TokenFile) != "" {
+		return fmt.Errorf("cred-broker: entry %q: header %q has both token_env and token_file", entryName, name)
+	}
+	return nil
+}
+
+// resolveHeaderSecret resolves the secret for one injected header, falling
+// back to the entry-level reference.
+func (e Entry) resolveHeaderSecret(h HeaderSpec) (string, error) {
+	src := e
+	if strings.TrimSpace(h.TokenEnv) != "" {
+		src.TokenEnv, src.TokenFile = h.TokenEnv, ""
+	} else if strings.TrimSpace(h.TokenFile) != "" {
+		src.TokenEnv, src.TokenFile = "", h.TokenFile
+	}
+	return src.Secret()
+}
+
+// HeaderValue is one resolved injected header. Value carries a secret and must
+// only ever be written into the outbound request.
+type HeaderValue struct {
+	Name  string
+	Value string
+}
+
+// ResolveHeaders expands the injection spec for this request. It returns the
+// header values plus the raw secrets, which the relay registers for audit
+// scrubbing.
+func (e Entry) ResolveHeaders() ([]HeaderValue, []string, error) {
+	out := make([]HeaderValue, 0, len(e.Headers))
+	secrets := make([]string, 0, len(e.Headers))
+	for _, h := range e.Headers {
+		secret, err := e.resolveHeaderSecret(h)
+		if err != nil {
+			return nil, nil, err
+		}
+		format := h.Format
+		if strings.TrimSpace(format) == "" {
+			format = SecretPlaceholder
+		}
+		out = append(out, HeaderValue{
+			Name:  strings.TrimSpace(h.Name),
+			Value: strings.Replace(format, SecretPlaceholder, secret, 1),
+		})
+		secrets = append(secrets, secret)
+	}
+	return out, secrets, nil
 }
 
 // KindOrDefault returns "git" for entries written before Stage2.
@@ -116,19 +223,61 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("cred-broker: entry %q upstream must be http(s)", e.Name)
 		}
 		switch e.KindOrDefault() {
-		case KindGit:
-		case KindAI:
-			// An AI entry is an OpenAI-compatible API base; the upstream key is
-			// injected as a Bearer token by the AI relay, never handed to a lane.
+		case KindGit, KindAI:
+			if e.TokenEnv == "" && e.TokenFile == "" {
+				return fmt.Errorf("cred-broker: entry %q needs token_env or token_file", e.Name)
+			}
+			if e.TokenEnv != "" && e.TokenFile != "" {
+				return fmt.Errorf("cred-broker: entry %q has both token_env and token_file", e.Name)
+			}
+			if len(e.Headers) > 0 {
+				return fmt.Errorf("cred-broker: entry %q kind %q does not inject custom headers", e.Name, e.KindOrDefault())
+			}
+		case KindAPI:
+			// A generic entry is defined by its injection spec: at least one
+			// header, each with a resolvable secret reference.
+			if len(e.Headers) == 0 {
+				return fmt.Errorf("cred-broker: api entry %q needs at least one injected header", e.Name)
+			}
+			if e.TokenEnv != "" && e.TokenFile != "" {
+				return fmt.Errorf("cred-broker: entry %q has both token_env and token_file", e.Name)
+			}
+			for _, h := range e.Headers {
+				if err := h.Validate(e.Name); err != nil {
+					return err
+				}
+				if strings.TrimSpace(h.TokenEnv) == "" && strings.TrimSpace(h.TokenFile) == "" &&
+					e.TokenEnv == "" && e.TokenFile == "" {
+					return fmt.Errorf("cred-broker: api entry %q header %q has no credential reference", e.Name, h.Name)
+				}
+			}
 		default:
-			return fmt.Errorf("cred-broker: entry %q kind must be %q or %q", e.Name, KindGit, KindAI)
+			return fmt.Errorf("cred-broker: entry %q kind must be %q, %q or %q", e.Name, KindGit, KindAI, KindAPI)
 		}
-		if e.TokenEnv == "" && e.TokenFile == "" {
-			return fmt.Errorf("cred-broker: entry %q needs token_env or token_file", e.Name)
+		if err := checkUpstreamHost(e); err != nil {
+			return err
 		}
-		if e.TokenEnv != "" && e.TokenFile != "" {
-			return fmt.Errorf("cred-broker: entry %q has both token_env and token_file", e.Name)
+	}
+	return nil
+}
+
+// checkUpstreamHost refuses an upstream that points at a cloud metadata
+// endpoint. The broker is the egress point, so a mistyped or hostile entry must
+// not be able to read instance credentials. Private/loopback upstreams stay
+// allowed: in this POC the real upstreams are internal.
+func checkUpstreamHost(e Entry) error {
+	u, err := url.Parse(e.Upstream)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("cred-broker: entry %q upstream is not a valid URL", e.Name)
+	}
+	host := u.Hostname()
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+			return fmt.Errorf("cred-broker: entry %q upstream host is link-local/metadata; refusing", e.Name)
 		}
+	}
+	if strings.EqualFold(host, "metadata") || strings.EqualFold(host, "metadata.google.internal") {
+		return fmt.Errorf("cred-broker: entry %q upstream host is a metadata endpoint; refusing", e.Name)
 	}
 	return nil
 }

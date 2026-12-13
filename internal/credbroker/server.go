@@ -18,6 +18,7 @@ type Server struct {
 	Audit *AuditLog
 	Git   *GitRelay
 	AI    *AIRelay
+	API   *APIRelay
 }
 
 func NewServer(store *Store, audit *AuditLog, entries map[string]Entry) *Server {
@@ -26,6 +27,7 @@ func NewServer(store *Store, audit *AuditLog, entries map[string]Entry) *Server 
 		Audit: audit,
 		Git:   NewGitRelay(store, audit, entries),
 		AI:    NewAIRelay(store, audit, entries),
+		API:   NewAPIRelay(store, audit, entries),
 	}
 }
 
@@ -40,6 +42,7 @@ func (s *Server) DataHandler() http.Handler {
 	})
 	mux.Handle("/v1/git/", s.Git)
 	mux.Handle("/v1/ai/", s.AI)
+	mux.Handle("/v1/api/", s.API)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		_ = s.Audit.Write(Event{
 			Actor: "lane", Event: "deny", Code: "route-not-found",
