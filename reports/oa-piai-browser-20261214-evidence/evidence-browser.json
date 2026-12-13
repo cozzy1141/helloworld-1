@@ -1,0 +1,116 @@
+{
+  "marker": "OA-PIAI-BROWSER-20261214-DONE",
+  "startedAt": "2026-12-13T19:02:23.091Z",
+  "env": {
+    "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/160.0.8195.19 Safari/537.36",
+    "location": "http://127.0.0.1:45059/",
+    "hasWindow": true,
+    "hasDocument": true,
+    "processDefined": false,
+    "nodeVersion": null,
+    "hasFetch": true,
+    "hasWebCrypto": true,
+    "hasSubtleCrypto": true
+  },
+  "steps": [
+    {
+      "name": "init:entrypoints",
+      "ok": true,
+      "ms": 0,
+      "detail": {
+        "piAiVersion": "1.8.0",
+        "rootFauxProvider": "function",
+        "compatStreamSimple": "function",
+        "compatCompleteSimple": "function",
+        "supportedLevels": [
+          "off",
+          "minimal",
+          "low",
+          "medium",
+          "high"
+        ],
+        "clampedFromXhigh": "high"
+      }
+    },
+    {
+      "name": "init:uuidv7-webcrypto",
+      "ok": true,
+      "ms": 1,
+      "detail": {
+        "sample": "01a270c8-e274-719e-8a16-08c61bc1d9a1"
+      }
+    },
+    {
+      "name": "call:faux-provider-stream",
+      "ok": true,
+      "ms": 8,
+      "detail": {
+        "eventTypes": [
+          "start",
+          "thinking_start",
+          "thinking_delta",
+          "thinking_end",
+          "text_start",
+          "text_delta",
+          "text_end",
+          "done"
+        ],
+        "text": "faux-ok",
+        "fauxCalls": 1
+      }
+    },
+    {
+      "name": "call:compat-openai-completions-local-endpoint",
+      "ok": true,
+      "ms": 349,
+      "detail": {
+        "eventTypes": [
+          "start",
+          "text_start",
+          "text_delta",
+          "text_end",
+          "done"
+        ],
+        "streamedText": "pong-from-mock",
+        "completeText": "pong-from-mock",
+        "stopReason": "stop",
+        "usage": {
+          "input": 3,
+          "output": 3,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "reasoning": 0,
+          "totalTokens": 6,
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0,
+            "total": 0,
+            "totalFromProvider": false
+          }
+        }
+      }
+    }
+  ],
+  "verdict": "PASS",
+  "runtime": {
+    "kind": "chromium-headless",
+    "pageUrl": "http://127.0.0.1:45059/",
+    "browserVersion": "160.0.8195.19",
+    "consoleErrors": [],
+    "pageErrors": [],
+    "mockRequests": [
+      {
+        "url": "/v1/chat/completions",
+        "method": "POST",
+        "bodyBytes": 163
+      },
+      {
+        "url": "/v1/chat/completions",
+        "method": "POST",
+        "bodyBytes": 163
+      }
+    ]
+  }
+}

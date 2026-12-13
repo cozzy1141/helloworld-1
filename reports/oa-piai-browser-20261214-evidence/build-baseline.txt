@@ -1,0 +1,43 @@
+[33mThe CJS build of Vite's Node API is deprecated. See https://vite.dev/guide/troubleshooting.html#vite-cjs-node-api-deprecated for more details.[39m
+vite v5.4.21 building for production...
+transforming...
+✓ 788 modules transformed.
+rendering chunks...
+[plugin:vite:reporter] [plugin vite:reporter] 
+(!) /work/one-agent-piai-7f3a/src/vfs/vfs.ts is dynamically imported by /work/one-agent-piai-7f3a/src/app/wave3-app.tsx, /work/one-agent-piai-7f3a/src/app/wave3-app.tsx but also statically imported by /work/one-agent-piai-7f3a/src/tools/fileTools.ts, /work/one-agent-piai-7f3a/src/vfs/adapters.ts, /work/one-agent-piai-7f3a/src/vfs/opfs.ts, /work/one-agent-piai-7f3a/src/vfs/sync.ts, dynamic import will not move module into another chunk.
+
+[plugin:vite:reporter] [plugin vite:reporter] 
+(!) /work/one-agent-piai-7f3a/src/vfs/sync.ts is dynamically imported by /work/one-agent-piai-7f3a/src/app/wave3-app.tsx but also statically imported by /work/one-agent-piai-7f3a/src/app/wave3-app.tsx, /work/one-agent-piai-7f3a/src/tools/fileTools.ts, dynamic import will not move module into another chunk.
+
+computing gzip size...
+../../tmp/lane-oa-piai/dist-base2/assets/wave3-app-quickjs-DxHHhBGO.wasm                   637.41 kB
+../../tmp/lane-oa-piai/dist-base2/assets/wave3-app-sanitize-unicode-cmozpu7l.js              0.13 kB │ gzip:     0.11 kB
+../../tmp/lane-oa-piai/dist-base2/assets/wave3-app-openrouter-finish-reason-B-VQjVdQ.js      0.53 kB │ gzip:     0.32 kB
+../../tmp/lane-oa-piai/dist-base2/assets/wave3-app-node.browser-DMDhEOrV.js                  0.57 kB │ gzip:     0.37 kB
+../../tmp/lane-oa-piai/dist-base2/assets/wave3-app-openrouter-cost-Dn0t07DV.js               0.61 kB │ gzip:     0.30 kB
+../../tmp/lane-oa-piai/dist-base2/assets/wave3-app-classifier-shared-Dzf44YyY.js             0.77 kB │ gzip:     0.42 kB
+../../tmp/lane-oa-piai/dist-base2/assets/wave3-app-json-request-tKso4qYa.js                  1.30 kB │ gzip:     0.71 kB
+../../tmp/lane-oa-piai/dist-base2/assets/wave3-app-openrouter-images-shared-DWaEoh3-.js      1.45 kB │ gzip:     0.72 kB
+../../tmp/lane-oa-piai/dist-base2/assets/wave3-app-openrouter-images-B9gNU1MK.js             1.91 kB │ gzip:     0.98 kB
+../../tmp/lane-oa-piai/dist-base2/assets/wave3-app-node.browser-CGNT_rRf.js                  2.14 kB │ gzip:     0.83 kB
+../../tmp/lane-oa-piai/dist-base2/assets/wave3-app-openrouter-chat-images-B-wwsqsv.js        2.22 kB │ gzip:     1.07 kB
+../../tmp/lane-oa-piai/dist-base2/assets/wave3-app-openai-decisions-CMh_ILI5.js              3.34 kB │ gzip:     1.39 kB
+../../tmp/lane-oa-piai/dist-base2/assets/wave3-app-typesafe-system-one-BDYRAjHN.js           3.68 kB │ gzip:     1.55 kB
+../../tmp/lane-oa-piai/dist-base2/assets/wave3-app-provider-retry-DQbbMTOP.js                3.74 kB │ gzip:     1.55 kB
+../../tmp/lane-oa-piai/dist-base2/assets/wave3-app-adapters-BOc2qfyQ.js                      9.59 kB │ gzip:     2.88 kB
+../../tmp/lane-oa-piai/dist-base2/assets/wave3-app-transform-messages-DtC1Lmi0.js           10.31 kB │ gzip:     3.83 kB
+../../tmp/lane-oa-piai/dist-base2/assets/wave3-app-opfs-BO5evTFW.js                         10.55 kB │ gzip:     3.66 kB
+../../tmp/lane-oa-piai/dist-base2/assets/wave3-app-github-copilot-headers-DGhQzvcb.js       11.88 kB │ gzip:     4.59 kB
+../../tmp/lane-oa-piai/dist-base2/assets/wave3-app-openai-responses-ChQGRVeU.js             20.83 kB │ gzip:     6.89 kB
+../../tmp/lane-oa-piai/dist-base2/assets/wave3-app-openai-completions-CGZkv264.js           25.05 kB │ gzip:     7.77 kB
+../../tmp/lane-oa-piai/dist-base2/assets/wave3-app-portable-BmMaWIJD.js                     73.02 kB │ gzip:    21.66 kB
+../../tmp/lane-oa-piai/dist-base2/assets/wave3-app-anthropic-messages-CiPcMfYg.js          218.28 kB │ gzip:    58.55 kB
+../../tmp/lane-oa-piai/dist-base2/assets/wave3-app-openai-prompt-cache-BmLgioFH.js         396.00 kB │ gzip:    86.88 kB
+../../tmp/lane-oa-piai/dist-base2/assets/wave3-app-google-generative-ai-mTUYJgNT.js        478.01 kB │ gzip:    91.29 kB
+../../tmp/lane-oa-piai/dist-base2/assets/wave3-app-DnlQ1-1E.js                           6,734.29 kB │ gzip: 2,821.73 kB
+
+(!) Some chunks are larger than 500 kB after minification. Consider:
+- Using dynamic import() to code-split the application
+- Use build.rollupOptions.output.manualChunks to improve chunking: https://rollupjs.org/configuration-options/#output-manualchunks
+- Adjust chunk size limit for this warning via build.chunkSizeWarningLimit.
+✓ built in 1m 22s
