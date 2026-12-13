@@ -18,6 +18,7 @@ type Event struct {
 	Actor    string `json:"actor"`
 	Event    string `json:"event"`
 	Entry    string `json:"entry,omitempty"`
+	Kind     string `json:"kind,omitempty"`
 	TokenID  string `json:"token_id,omitempty"`
 	Trace    string `json:"trace,omitempty"`
 	Session  string `json:"session,omitempty"`
@@ -34,7 +35,7 @@ type Event struct {
 
 // tokenPattern catches a plaintext capability token anywhere we are about to
 // write. Tokens must only ever appear as their sha256 prefix.
-var tokenPattern = regexp.MustCompile(`cbt_[A-Za-z0-9_-]{8,}`)
+var tokenPattern = regexp.MustCompile(`(?:cbt|cbk)_[A-Za-z0-9_-]{8,}`)
 
 // secretishPattern catches classic credential shapes that must never reach the
 // audit file even if a caller passes them in Detail.
@@ -87,6 +88,12 @@ func (a *AuditLog) AddSecret(v string) {
 		return
 	}
 	a.mu.Lock()
+	for _, existing := range a.secrets {
+		if existing == v {
+			a.mu.Unlock()
+			return
+		}
+	}
 	a.secrets = append(a.secrets, v)
 	a.mu.Unlock()
 }
@@ -103,6 +110,7 @@ func (a *AuditLog) Write(ev Event) error {
 		ev.Actor = "lane"
 	}
 	ev.Entry = a.clean(ev.Entry)
+	ev.Kind = a.clean(ev.Kind)
 	ev.TokenID = a.clean(ev.TokenID)
 	ev.Trace = a.clean(ev.Trace)
 	ev.Session = a.clean(ev.Session)

@@ -10,10 +10,29 @@ import (
 	"time"
 )
 
-// Operations a grant can authorize. git is the only data plane in the POC.
+// Operations a grant can authorize. Stage2 adds the AI data plane (chat and
+// model listing) next to the POC's git data plane.
 const (
-	OpFetch = "fetch"
-	OpPush  = "push"
+	OpFetch  = "fetch"
+	OpPush   = "push"
+	OpChat   = "chat"
+	OpModels = "models"
+)
+
+// Capability kinds. One store, one issue/verify/revoke surface; the kind only
+// decides which data plane may redeem the token and which grant fields are
+// meaningful. A git capability can never be redeemed on the AI relay and vice
+// versa.
+const (
+	KindGit = "git"
+	KindAI  = "ai"
+)
+
+// Token prefixes. The prefix is a routing hint for the relays and for humans;
+// the authority is always the server-side record keyed by sha256(token).
+const (
+	TokenPrefixGit = "cbt_"
+	TokenPrefixAI  = "cbk_"
 )
 
 // Capability status values. "expired" is derived on read, never persisted as
@@ -41,6 +60,11 @@ const (
 	CodeDeleteDenied    DenialCode = "delete-denied"
 	CodeBadRequest      DenialCode = "bad-request"
 	CodeAuditDown       DenialCode = "audit-unavailable"
+	// Stage2 (AI virtual keys).
+	CodeTokenInvalid    DenialCode = "token-invalid"
+	CodeModelNotAllowed DenialCode = "model-not-allowed"
+	CodeQuotaExceeded   DenialCode = "quota-exceeded"
+	CodeLaneMismatch    DenialCode = "lane-mismatch"
 )
 
 // Denial is a policy refusal. It carries no secret and no request body, only
@@ -78,8 +102,13 @@ func (d *Denial) Is(target error) bool { return target == ErrDenied }
 // ErrDenied is the sentinel behind every *Denial.
 var ErrDenied = fmt.Errorf("cred-denied")
 
-// Grant is one (entry, ops, ref-pattern) tuple inside a capability. It holds
+// Grant is one (entry, ops, scope) tuple inside a capability. It holds
 // references only: never a credential value, never a credential version.
+//
+// The git fields (ref_*) and the AI fields (models/quota_*) live in the same
+// struct because both planes are redeemed through one capability surface; a
+// grant for one kind must leave the other kind's fields empty (enforced by
+// Issue).
 type Grant struct {
 	Entry    string   `json:"entry"`
 	Ops      []string `json:"ops"`
@@ -87,6 +116,14 @@ type Grant struct {
 	RefDeny  []string `json:"ref_deny,omitempty"`
 	Force    bool     `json:"force"`
 	Delete   bool     `json:"delete"`
+
+	// AI virtual-key scope (Stage2). Models is a whitelist (glob allowed).
+	// QuotaRequests limits the number of upstream calls; QuotaTokens limits the
+	// total tokens reported by the upstream usage block. A zero value means
+	// "no limit on that dimension"; an AI key must have at least one of them.
+	Models        []string `json:"models,omitempty"`
+	QuotaRequests int      `json:"quota_requests,omitempty"`
+	QuotaTokens   int64    `json:"quota_tokens,omitempty"`
 }
 
 // Capability is the server-side record of one issued token. The plaintext
@@ -109,6 +146,18 @@ type Capability struct {
 	RevokedAt    time.Time `json:"revoked_at,omitempty"`
 	RevokeReason string    `json:"revoke_reason,omitempty"`
 	Audience     string    `json:"aud"` // always "lane"; the admin plane has no token audience
+
+	// Kind selects the data plane ("git" or "ai"). Empty means "git" so
+	// POC-era capability files keep loading unchanged.
+	Kind string `json:"kind,omitempty"`
+
+	// Quota counters for AI virtual keys. RequestsUsed counts admitted
+	// upstream calls; TokensUsed is the settled token total; TokensReserved is
+	// the in-flight reservation that keeps concurrent requests from overshooting
+	// the budget. All three are mutated under the Store mutex only.
+	RequestsUsed   int   `json:"requests_used,omitempty"`
+	TokensUsed     int64 `json:"tokens_used,omitempty"`
+	TokensReserved int64 `json:"tokens_reserved,omitempty"`
 }
 
 // protectedPushRefs are refused for push no matter what a grant says. This is
@@ -270,6 +319,107 @@ func matchAnyRef(patterns []string, ref string) bool {
 	return false
 }
 
+// KindOrDefault returns the capability kind with the POC-era default applied:
+// records written before Stage2 have no kind and are git capabilities.
+func (c *Capability) KindOrDefault() string {
+	if c.Kind == "" {
+		return KindGit
+	}
+	return c.Kind
+}
+
+// matchModel matches a model id against a whitelist pattern. '*' matches any
+// run of characters, '?' one character; an exact match always wins. Model ids
+// contain '/' and ':' in the wild, so the glob is intentionally not
+// path-aware.
+func matchModel(pattern, model string) bool {
+	p := strings.TrimSpace(pattern)
+	m := strings.TrimSpace(model)
+	if p == "" || m == "" {
+		return false
+	}
+	if p == m {
+		return true
+	}
+	return globMatch(p, m)
+}
+
+func matchAnyModel(patterns []string, model string) bool {
+	for _, p := range patterns {
+		if matchModel(p, model) {
+			return true
+		}
+	}
+	return false
+}
+
+// AuthorizeAI is the AI virtual-key gate: token → kind → entry → operation →
+// model → lane binding. It never looks at a credential value; the upstream
+// key is injected later by the relay, not by this function.
+//
+// An empty model means "no model dimension on this request" and is only used
+// by the model-listing endpoint; a chat request must always carry a model,
+// which the relay checks before calling this.
+func (c *Capability) AuthorizeAI(now time.Time, entry, model, laneHeader string) *Denial {
+	if d := c.active(now); d != nil {
+		return d
+	}
+	if c.KindOrDefault() != KindAI {
+		return &Denial{Code: CodeEntryNotAllowed, Entry: entry, Op: OpChat,
+			Hint: "capability is not an AI virtual key"}
+	}
+	g := c.grant(entry)
+	if g == nil {
+		return &Denial{Code: CodeEntryNotAllowed, Entry: entry, Op: OpChat,
+			Hint: "entry is not in this virtual key"}
+	}
+	if !containsOp(g.Ops, OpChat) && !containsOp(g.Ops, OpModels) {
+		return &Denial{Code: CodeOpNotAuthorized, Entry: entry, Op: OpChat,
+			Hint: "operation is not granted for this entry"}
+	}
+	if model != "" && !matchAnyModel(g.Models, model) {
+		return &Denial{Code: CodeModelNotAllowed, Entry: entry, Op: OpChat, Scope: model,
+			Hint: "model is outside the virtual key whitelist"}
+	}
+	// Lane binding is a soft check: the lane can only lie about this header,
+	// but a mismatching header means a key is being used by the wrong lane and
+	// must never be silently accepted. Absent header keeps the key usable by
+	// clients that predate Stage2 (the key itself is the authority).
+	if laneHeader != "" && c.Lane != "" && !strings.EqualFold(strings.TrimSpace(laneHeader), c.Lane) {
+		return &Denial{Code: CodeLaneMismatch, Entry: entry, Op: OpChat, Scope: c.Lane,
+			Hint: "virtual key is bound to a different lane"}
+	}
+	return nil
+}
+
+// quotaDenial reports the first exhausted quota dimension, or nil. Requests
+// and tokens are checked independently so the audit can say which one ran out.
+func (c *Capability) quotaDenial(g *Grant) *Denial {
+	if g.QuotaRequests > 0 && c.RequestsUsed+1 > g.QuotaRequests {
+		return &Denial{Code: CodeQuotaExceeded, Entry: g.Entry, Op: OpChat,
+			Scope: fmt.Sprintf("requests=%d/%d", c.RequestsUsed, g.QuotaRequests),
+			Hint:  "request quota exhausted"}
+	}
+	if g.QuotaTokens > 0 && c.TokensUsed+c.TokensReserved >= g.QuotaTokens {
+		return &Denial{Code: CodeQuotaExceeded, Entry: g.Entry, Op: OpChat,
+			Scope: fmt.Sprintf("tokens=%d/%d", c.TokensUsed+c.TokensReserved, g.QuotaTokens),
+			Hint:  "token quota exhausted"}
+	}
+	return nil
+}
+
+// remainingTokens is the unreserved token budget, or -1 when unlimited.
+func (c *Capability) remainingTokens(g *Grant) int64 {
+	if g.QuotaTokens <= 0 {
+		return -1
+	}
+	left := g.QuotaTokens - c.TokensUsed - c.TokensReserved
+	if left < 0 {
+		return 0
+	}
+	return left
+}
+
 // DefaultGrants is the保守 default pre-authorization: read everything in the
 // bound repo, write only lane branches (fix/*, feat/*), never integration
 // refs, never force, never delete.
@@ -285,12 +435,27 @@ func DefaultGrants(entry string) []Grant {
 }
 
 // newToken returns (plaintext, sha256hex). 32 bytes of entropy from crypto/rand.
-func newToken() (string, string, error) {
+func newToken() (string, string, error) { return newTokenWithPrefix(TokenPrefixGit) }
+
+// randomID returns a 12-hex opaque correlation id that is independent of the
+// token, so an audit row can never be used to confirm a guessed key.
+func randomID() (string, error) {
+	var b [6]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("cred-broker: random id: %w", err)
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+// newTokenWithPrefix mints a token with the given plane prefix. Git
+// capabilities use cbt_, AI virtual keys use cbk_; both are 32 bytes of
+// crypto/rand and both are stored only as sha256.
+func newTokenWithPrefix(prefix string) (string, string, error) {
 	raw := make([]byte, 32)
 	if _, err := rand.Read(raw); err != nil {
 		return "", "", fmt.Errorf("cred-broker: token entropy: %w", err)
 	}
-	token := "cbt_" + base64.RawURLEncoding.EncodeToString(raw)
+	token := prefix + base64.RawURLEncoding.EncodeToString(raw)
 	sum := sha256.Sum256([]byte(token))
 	return token, hex.EncodeToString(sum[:]), nil
 }

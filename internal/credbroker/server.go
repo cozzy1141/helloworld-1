@@ -17,10 +17,16 @@ type Server struct {
 	Store *Store
 	Audit *AuditLog
 	Git   *GitRelay
+	AI    *AIRelay
 }
 
 func NewServer(store *Store, audit *AuditLog, entries map[string]Entry) *Server {
-	return &Server{Store: store, Audit: audit, Git: NewGitRelay(store, audit, entries)}
+	return &Server{
+		Store: store,
+		Audit: audit,
+		Git:   NewGitRelay(store, audit, entries),
+		AI:    NewAIRelay(store, audit, entries),
+	}
 }
 
 // DataHandler is what binds to 127.0.0.1:18996 (and via the tunnel to
@@ -33,6 +39,7 @@ func (s *Server) DataHandler() http.Handler {
 		_, _ = w.Write([]byte(`{"ok":true}` + "\n"))
 	})
 	mux.Handle("/v1/git/", s.Git)
+	mux.Handle("/v1/ai/", s.AI)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		_ = s.Audit.Write(Event{
 			Actor: "lane", Event: "deny", Code: "route-not-found",
@@ -54,10 +61,13 @@ func (s *Server) AdminHandler() http.Handler {
 	mux.HandleFunc("/v1/capability/renew", s.handleRenew)
 	mux.HandleFunc("/v1/capability/revoke", s.handleRevoke)
 	mux.HandleFunc("/v1/capability/list", s.handleList)
+	mux.HandleFunc("/v1/ai/key", s.handleAIKey)
+	mux.HandleFunc("/v1/ai/usage", s.handleAIUsage)
 	return mux
 }
 
 type issueRequest struct {
+	Kind    string  `json:"kind"`
 	Trace   string  `json:"trace"`
 	Session string  `json:"session"`
 	Lane    string  `json:"lane"`
@@ -93,6 +103,7 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token, cap, err := s.Store.Issue(IssueInput{
+		Kind:  req.Kind,
 		Trace: req.Trace, Session: req.Session, Lane: req.Lane,
 		Backend: req.Backend, Lease: req.Lease, Repo: req.Repo,
 		TTL:    time.Duration(req.TTLSec) * time.Second,
@@ -112,7 +123,7 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 		Trace: cap.Trace, Session: cap.Session, Lane: cap.Lane,
 		Backend: cap.Backend, Lease: cap.Lease,
 		Decision: "allow", Result: "ok",
-		Detail: fmt.Sprintf("repo=%s entries=%s ttl=%s", cap.Repo, strings.Join(entries, ","), cap.ExpiresAt.Sub(cap.IssuedAt)),
+		Detail: fmt.Sprintf("kind=%s repo=%s entries=%s ttl=%s", cap.KindOrDefault(), cap.Repo, strings.Join(entries, ","), cap.ExpiresAt.Sub(cap.IssuedAt)),
 	}); err != nil {
 		// Fail closed: a token that cannot be accounted for is not issued.
 		_, _ = s.Store.Revoke(token, "audit-unavailable")
@@ -222,6 +233,97 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"capabilities": s.Store.List()})
+}
+
+// aiKeyRequest is the admin-plane (unix socket) shape for minting one per-lane
+// virtual key. It is the same issue surface as /v1/capability, just with the
+// AI dimension spelled out so the dispatcher does not have to build a Grant.
+type aiKeyRequest struct {
+	Lane          string   `json:"lane"`
+	Trace         string   `json:"trace"`
+	Session       string   `json:"session"`
+	Backend       string   `json:"backend"`
+	Lease         string   `json:"lease"`
+	Entry         string   `json:"entry"`
+	Models        []string `json:"models"`
+	Ops           []string `json:"ops,omitempty"`
+	QuotaRequests int      `json:"quota_requests,omitempty"`
+	QuotaTokens   int64    `json:"quota_tokens,omitempty"`
+	TTLSec        int      `json:"ttl_s,omitempty"`
+	MaxTTLSec     int      `json:"max_ttl_s,omitempty"`
+}
+
+type aiKeyResponse struct {
+	Key           string    `json:"key"`
+	ID            string    `json:"id"`
+	Lane          string    `json:"lane"`
+	Entry         string    `json:"entry"`
+	Models        []string  `json:"models"`
+	QuotaRequests int       `json:"quota_requests,omitempty"`
+	QuotaTokens   int64     `json:"quota_tokens,omitempty"`
+	ExpiresAt     time.Time `json:"expires_at"`
+	MaxExpiry     time.Time `json:"max_expires_at"`
+}
+
+// handleAIKey mints a per-lane AI virtual key. The plaintext key is returned
+// exactly once (same discipline as the git capability); it is never stored and
+// never audited.
+func (s *Server) handleAIKey(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	var req aiKeyRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		http.Error(w, "bad json", http.StatusBadRequest)
+		return
+	}
+	ops := req.Ops
+	if len(ops) == 0 {
+		ops = []string{OpChat, OpModels}
+	}
+	token, cap, err := s.Store.Issue(IssueInput{
+		Kind: KindAI, Trace: req.Trace, Session: req.Session, Lane: req.Lane,
+		Backend: req.Backend, Lease: req.Lease,
+		TTL:    time.Duration(req.TTLSec) * time.Second,
+		MaxTTL: time.Duration(req.MaxTTLSec) * time.Second,
+		Grants: []Grant{{
+			Entry: req.Entry, Ops: ops, Models: req.Models,
+			QuotaRequests: req.QuotaRequests, QuotaTokens: req.QuotaTokens,
+		}},
+	})
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := s.Audit.Write(Event{
+		Actor: "acp-remote", Event: "cap.issue", TokenID: cap.ID, Kind: "ai",
+		Trace: cap.Trace, Session: cap.Session, Lane: cap.Lane,
+		Backend: cap.Backend, Lease: cap.Lease,
+		Decision: "allow", Result: "ok",
+		Detail: fmt.Sprintf("kind=ai entry=%s models=%s quota_requests=%d quota_tokens=%d ttl=%s",
+			req.Entry, strings.Join(req.Models, ","), req.QuotaRequests, req.QuotaTokens,
+			cap.ExpiresAt.Sub(cap.IssuedAt)),
+	}); err != nil {
+		_, _ = s.Store.Revoke(token, "audit-unavailable")
+		http.Error(w, "audit unavailable", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, aiKeyResponse{
+		Key: token, ID: cap.ID, Lane: cap.Lane, Entry: req.Entry, Models: req.Models,
+		QuotaRequests: req.QuotaRequests, QuotaTokens: req.QuotaTokens,
+		ExpiresAt: cap.ExpiresAt, MaxExpiry: cap.MaxExpiresAt,
+	})
+}
+
+// handleAIUsage reports per-key quotas and counters for the admin plane. It
+// never returns a key value or a hash of one.
+func (s *Server) handleAIUsage(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "GET only", http.StatusMethodNotAllowed)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"virtual_keys": s.Store.AIUsage()})
 }
 
 func reasonOr(s, fallback string) string {

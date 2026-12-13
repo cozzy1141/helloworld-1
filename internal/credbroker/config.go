@@ -12,10 +12,19 @@ import (
 // reference (env var name or file path), never the value itself.
 type Entry struct {
 	Name      string `json:"name"`
-	Upstream  string `json:"upstream"`   // e.g. https://github.com
-	Username  string `json:"username"`   // e.g. x-access-token
-	TokenEnv  string `json:"token_env"`  // env var holding the upstream secret
-	TokenFile string `json:"token_file"` // or a 0600 file holding it
+	Kind      string `json:"kind,omitempty"` // "git" (default) or "ai"
+	Upstream  string `json:"upstream"`       // e.g. https://github.com or the AI base URL
+	Username  string `json:"username"`       // e.g. x-access-token (git only)
+	TokenEnv  string `json:"token_env"`      // env var holding the upstream secret
+	TokenFile string `json:"token_file"`     // or a 0600 file holding it
+}
+
+// KindOrDefault returns "git" for entries written before Stage2.
+func (e Entry) KindOrDefault() string {
+	if strings.TrimSpace(e.Kind) == "" {
+		return KindGit
+	}
+	return strings.ToLower(strings.TrimSpace(e.Kind))
 }
 
 // Secret resolves the upstream credential at request time. The returned value
@@ -105,6 +114,14 @@ func (c *Config) Validate() error {
 		seen[e.Name] = true
 		if !strings.HasPrefix(e.Upstream, "https://") && !strings.HasPrefix(e.Upstream, "http://") {
 			return fmt.Errorf("cred-broker: entry %q upstream must be http(s)", e.Name)
+		}
+		switch e.KindOrDefault() {
+		case KindGit:
+		case KindAI:
+			// An AI entry is an OpenAI-compatible API base; the upstream key is
+			// injected as a Bearer token by the AI relay, never handed to a lane.
+		default:
+			return fmt.Errorf("cred-broker: entry %q kind must be %q or %q", e.Name, KindGit, KindAI)
 		}
 		if e.TokenEnv == "" && e.TokenFile == "" {
 			return fmt.Errorf("cred-broker: entry %q needs token_env or token_file", e.Name)

@@ -14,6 +14,18 @@
       "upstream": "https://github.com",
       "username": "x-access-token",
       "token_file": "/run/cred-broker/github.token"
+    },
+    {
+      "name": "ai/test",
+      "kind": "ai",
+      "upstream": "http://127.0.0.1:18899",
+      "token_env": "CREDBROKER_TEST_AI_UPSTREAM_TOKEN"
+    },
+    {
+      "name": "ai/newapi",
+      "kind": "ai",
+      "upstream": "https://newapi.example.invalid",
+      "token_file": "/run/cred-broker/newapi.token"
     }
   ]
 }
