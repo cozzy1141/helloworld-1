@@ -44,7 +44,7 @@ import urllib.error
 import urllib.request
 import zipfile
 from concurrent import futures
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -93,6 +93,24 @@ DEFAULT_SUCCESSOR_BACKOFF_S = 30
 DEFAULT_SUCCESSOR_BACKOFF_MAX_S = 600
 #: 接班目标延迟（tick 间隔 + push 预算须落在此值内）。
 DEFAULT_SUCCESSOR_TARGET_S = 300
+#: 后继提前推送 lead time 下限（秒）。2026-12-13 问题 #45：接班只在退休后才 push，
+#: 而本批 queue_latency 实测 4.6–5.4h（p95 5.4h），4 个 active 在 21:57–22:51 集中到期
+#: 时只剩 1 个 successor in flight → 接续缺口。下限 6h = queue p95 5.4h + 启动余量。
+#: 配置值低于下限时按 6h 执行（永不更早于 6h 之外的“更保守”方向被调小）。
+SUCCESSOR_LEAD_MIN_S = 6 * 3600
+DEFAULT_SUCCESSOR_LEAD_S = SUCCESSOR_LEAD_MIN_S
+#: lead 自适应余量（秒）：实测 queue p95 + 该余量 才是自适应 lead。
+DEFAULT_SUCCESSOR_LEAD_MARGIN_S = 900
+#: 是否按实测 queue 数据自适应 lead（下限仍是 SUCCESSOR_LEAD_MIN_S）。
+DEFAULT_SUCCESSOR_LEAD_ADAPTIVE = True
+#: 同槽 lead 缺口告警的抑制窗口（秒）：同一 active 槽每小时最多一条 alert。
+DEFAULT_SUCCESSOR_LEAD_ALERT_S = 3600
+#: queue_latency 自适应样本窗口（秒）与最少样本数：样本不足时只用配置值。
+QUEUE_LATENCY_SAMPLE_WINDOW_S = 7 * 24 * 3600
+QUEUE_LATENCY_MIN_SAMPLES = 3
+#: 每 tick 最多提前推几个 successor：提前推送会 push kernel（烧 starts 预算），
+#: 一次 tick 只推一个，避免同 tick 多槽集中 push 造成创建风暴。
+MAX_LEAD_SUCCESSOR_PUSHES_PER_TICK = 1
 DEFAULT_POLL_S = 60.0
 DEFAULT_DATASET_READY_TIMEOUT_S = 300
 DEFAULT_DATASET_READY_POLL_S = 10.0
@@ -154,6 +172,15 @@ def _log(msg: str) -> None:
     print(f"[kaggle-lease {time.strftime('%H:%M:%S')}] {msg}", file=sys.stderr, flush=True)
 
 
+def _alert(msg: str) -> None:
+    """ALERT 级日志（stderr 带 ALERT 前缀 + 结构化字段）。
+
+    本模块只用标准库、不引入 logging；keeper/扫描按 ``ALERT`` 前缀抓取。
+    调用方负责抑制重复（同槽每小时一条），这里不做去重。
+    """
+    print(f"[kaggle-lease {time.strftime('%H:%M:%S')}] ALERT {msg}", file=sys.stderr, flush=True)
+
+
 def _redact(text: Any, *secrets: str) -> str:
     """把已知秘密和长 token 形字符串从文本里抹掉。"""
     out = str(text)
@@ -191,6 +218,72 @@ def _env_flag_opt(name: str) -> bool | None:
     if raw in ("0", "false", "no", "off"):
         return False
     return None
+
+
+def clamp_successor_lead_s(value: Any, *, minimum: int = SUCCESSOR_LEAD_MIN_S) -> int:
+    """lead time 夹取：非数值/<=0 → 默认 6h；低于下限 → 下限。
+
+    反向保护：配置写小了（例如历史 transient 的 3600）也不会退回到
+    “退休后才 push”的行为。上限取 ``queue_timeout_s`` 级（不超过 12h 会话）。
+    """
+    try:
+        out = int(float(value))
+    except (TypeError, ValueError):
+        out = DEFAULT_SUCCESSOR_LEAD_S
+    if out <= 0:
+        out = DEFAULT_SUCCESSOR_LEAD_S
+    return max(int(minimum), out)
+
+
+def queue_latency_p95(samples: Iterable[Any]) -> float | None:
+    """queue_latency 的 p95（秒）；空/全非法返回 None。"""
+    vals = sorted(
+        v
+        for v in (_as_float(x, -1.0) for x in samples)
+        if math.isfinite(v) and v > 0
+    )
+    if not vals:
+        return None
+    idx = max(0, min(len(vals) - 1, math.ceil(0.95 * len(vals)) - 1))
+    return vals[idx]
+
+
+def adaptive_successor_lead_s(
+    base_s: Any,
+    samples: Iterable[Any],
+    *,
+    margin_s: float = DEFAULT_SUCCESSOR_LEAD_MARGIN_S,
+    minimum_s: int = SUCCESSOR_LEAD_MIN_S,
+    min_samples: int = QUEUE_LATENCY_MIN_SAMPLES,
+) -> tuple[int, dict[str, Any]]:
+    """lead = max(配置值, 下限, queue p95 + margin)；样本不足只用配置值/下限。
+
+    返回 ``(lead_s, detail)``，detail 供状态文件/报告核对（含 p95 与样本数）。
+    """
+    base = clamp_successor_lead_s(base_s, minimum=minimum_s)
+    vals = [v for v in (_as_float(x, -1.0) for x in samples) if math.isfinite(v) and v > 0]
+    p95 = queue_latency_p95(vals)
+    detail: dict[str, Any] = {
+        "configured_s": int(base),
+        "min_s": int(minimum_s),
+        "margin_s": int(max(0.0, float(margin_s))),
+        "samples": len(vals),
+        "p95_s": None if p95 is None else round(p95, 1),
+        "adaptive": False,
+        "source": "config",
+    }
+    if p95 is None or len(vals) < max(1, int(min_samples)):
+        return base, detail
+    adaptive_lead = int(math.ceil(p95 + max(0.0, float(margin_s))))
+    lead = max(base, int(minimum_s), adaptive_lead)
+    # source 说明“这一 tick 真正起作用的约束”：p95 没超过配置/下限时不虚报自适应。
+    detail.update(
+        {
+            "adaptive": True,
+            "source": "queue_p95" if adaptive_lead > max(base, int(minimum_s)) else "config",
+        }
+    )
+    return lead, detail
 
 
 def utc_day(now: float) -> str:
@@ -294,6 +387,14 @@ class KaggleLeaseConfig:
     successor_backoff_s: int = DEFAULT_SUCCESSOR_BACKOFF_S
     successor_backoff_max_s: int = DEFAULT_SUCCESSOR_BACKOFF_MAX_S
     successor_target_s: int = DEFAULT_SUCCESSOR_TARGET_S
+    #: 后继提前推送 lead time（秒）。< SUCCESSOR_LEAD_MIN_S 时按 6h 执行。
+    successor_lead_s: int = DEFAULT_SUCCESSOR_LEAD_S
+    successor_lead_min_s: int = SUCCESSOR_LEAD_MIN_S
+    #: 自适应：lead = max(配置值, 下限, 近期 queue_latency p95 + margin)。
+    successor_lead_adaptive: bool = DEFAULT_SUCCESSOR_LEAD_ADAPTIVE
+    successor_lead_margin_s: int = DEFAULT_SUCCESSOR_LEAD_MARGIN_S
+    #: 同槽 lead 缺口告警的抑制窗口（秒）。
+    successor_lead_alert_s: int = DEFAULT_SUCCESSOR_LEAD_ALERT_S
     poll_s: float = DEFAULT_POLL_S
     dataset_ready_timeout_s: int = DEFAULT_DATASET_READY_TIMEOUT_S
     dataset_ready_poll_s: float = DEFAULT_DATASET_READY_POLL_S
@@ -400,6 +501,92 @@ def account_by_slug(accounts: Iterable[KaggleAccount], slug: str) -> KaggleAccou
         if acct.slug == slug:
             return acct
     return None
+
+
+#: 可从账号配置文件（顶层或 ``lease`` 节）覆盖的租约旋钮。
+_LEASE_CONFIG_KEYS = frozenset(
+    {
+        "successor_lead_s",
+        "successor_lead_min_s",
+        "successor_lead_adaptive",
+        "successor_lead_margin_s",
+        "successor_lead_alert_s",
+    }
+)
+
+
+def _lease_config_overrides(path: str | Path) -> dict[str, Any]:
+    """读账号文件里的租约旋钮（顶层 key 或 ``lease`` / ``config`` 节）。
+
+    只读配置值，**从不打开 token 文件**；解析失败/非 dict → 空覆盖（全用默认）。
+    优先级：``lease`` 节 > 顶层 > 代码默认。
+    """
+    try:
+        doc = json.loads(Path(path).expanduser().read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(doc, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for src in (doc, doc.get("lease"), doc.get("config")):
+        if not isinstance(src, dict):
+            continue
+        for key in _LEASE_CONFIG_KEYS:
+            if key in src:
+                out[key] = src[key]
+    return out
+
+
+def apply_lease_config_overrides(
+    cfg: KaggleLeaseConfig, overrides: dict[str, Any]
+) -> KaggleLeaseConfig:
+    """把配置覆盖应用到 ``KaggleLeaseConfig``（不做 I/O，便于测试）。"""
+    if not overrides:
+        return cfg
+    changes: dict[str, Any] = {}
+    if "successor_lead_s" in overrides:
+        changes["successor_lead_s"] = clamp_successor_lead_s(overrides["successor_lead_s"])
+    if "successor_lead_min_s" in overrides:
+        # 下限只能抬高（>= 6h），不允许配置把它调到 6h 以下。
+        changes["successor_lead_min_s"] = max(
+            SUCCESSOR_LEAD_MIN_S, _as_int(overrides["successor_lead_min_s"], SUCCESSOR_LEAD_MIN_S)
+        )
+    if "successor_lead_adaptive" in overrides:
+        changes["successor_lead_adaptive"] = bool(overrides["successor_lead_adaptive"])
+    if "successor_lead_margin_s" in overrides:
+        changes["successor_lead_margin_s"] = max(
+            0, _as_int(overrides["successor_lead_margin_s"], DEFAULT_SUCCESSOR_LEAD_MARGIN_S)
+        )
+    if "successor_lead_alert_s" in overrides:
+        changes["successor_lead_alert_s"] = max(
+            0, _as_int(overrides["successor_lead_alert_s"], DEFAULT_SUCCESSOR_LEAD_ALERT_S)
+        )
+    return replace(cfg, **changes) if changes else cfg
+
+
+def load_lease_config(
+    path: str | Path = DEFAULT_ACCOUNTS_FILE, **kwargs: Any
+) -> KaggleLeaseConfig:
+    """构造租约配置：代码默认 → 账号文件旋钮 → 环境变量覆盖。
+
+    环境变量：``KAGGLE_SUCCESSOR_LEAD_S`` / ``KAGGLE_SUCCESSOR_LEAD_ADAPTIVE`` /
+    ``KAGGLE_SUCCESSOR_LEAD_MARGIN_S``（部署时可临时改，无需改仓内文件）。
+    """
+    cfg = KaggleLeaseConfig(**kwargs)
+    cfg = apply_lease_config_overrides(cfg, _lease_config_overrides(path))
+    env_lead = str(os.environ.get("KAGGLE_SUCCESSOR_LEAD_S") or "").strip()
+    env_adaptive = _env_flag_opt("KAGGLE_SUCCESSOR_LEAD_ADAPTIVE")
+    env_margin = str(os.environ.get("KAGGLE_SUCCESSOR_LEAD_MARGIN_S") or "").strip()
+    changes: dict[str, Any] = {}
+    if env_lead:
+        changes["successor_lead_s"] = clamp_successor_lead_s(env_lead)
+    if env_adaptive is not None:
+        changes["successor_lead_adaptive"] = env_adaptive
+    if env_margin:
+        changes["successor_lead_margin_s"] = max(
+            0, _as_int(env_margin, DEFAULT_SUCCESSOR_LEAD_MARGIN_S)
+        )
+    return replace(cfg, **changes) if changes else cfg
 
 
 def backend_name(slug: str, slot: int = 0) -> str:
@@ -1601,8 +1788,18 @@ class KaggleLeaseController:
         rec["lost_reason"] = reason
         rec["draining"] = False
         rec["updated"] = now
-        rec["successor_needed"] = True
-        rec["successor_since"] = int(now)
+        # 2026-12-13 lead time：退休时同槽已有 live 后继（提前推送/已就绪）则不再
+        # 标 successor_needed，避免同一替代链再 push 一次（白烧一次 starts 预算，
+        # 并突破并发上限）。只看 live：已死/已停的后继不算，仍需要接班。
+        live_successor = self._live_successor(rec)
+        if live_successor is not None:
+            rec["successor_needed"] = False
+            rec["successor_ref"] = str(live_successor.get("id") or "")
+            rec["successor_reused"] = True
+            rec["successor_since"] = 0
+        else:
+            rec["successor_needed"] = True
+            rec["successor_since"] = int(now)
         account = self._account(rec.get("account") or "") or KaggleAccount(slug=rec["account"])
         if reason == "kernel_error":
             self._capture_kernel_error(rec, now)
@@ -1839,6 +2036,216 @@ class KaggleLeaseController:
         step = max(0, min(int(attempts) - 1, 16))
         return min(cap, base * (2**step))
 
+    # —— 提前推送（lead time）——
+
+    @staticmethod
+    def _slot_key(rec: dict[str, Any]) -> tuple[str, int]:
+        """槽位身份：``(account, slot)``（同槽 = 同号的同一并发票）。"""
+        return (str(rec.get("account") or ""), _as_int(rec.get("slot"), 0))
+
+    def _live_count(self, account: KaggleAccount, leases: list[dict[str, Any]]) -> int:
+        """账号下 live（starting+active）租约数；并发上限的硬口径（含 QUEUED）。"""
+        return sum(
+            1
+            for rec in leases
+            if rec.get("account") == account.slug and rec.get("status") in LIVE_STATUSES
+        )
+
+    def _live_successor(
+        self, rec: dict[str, Any], leases: list[dict[str, Any]] | None = None
+    ) -> dict[str, Any] | None:
+        """该槽已有 in-flight/ready 后继时返回它（去重 + 告警门控的统一口径）。
+
+        判定（任一命中即算已有后继，宁可不推也不重复烧 starts）：
+        1. ``predecessor`` 指向该 active 的 live 租约（提前推/退休推的后继，可能在别的槽）；
+        2. 同 ``(account, slot)`` 的 **starting** 租约（同槽已有 starting 后继）。
+
+        同槽已 active 的租约不算后继（多代同槽重复记录的旧口径，不能拿来当成
+        “接班已在路上”的证据，否则待接班会被错误静默）。
+        """
+        rows = self.store.all() if leases is None else leases
+        rid = str(rec.get("id") or "")
+        key = self._slot_key(rec)
+        for other in rows:
+            if str(other.get("id") or "") == rid:
+                continue
+            if other.get("status") not in LIVE_STATUSES:
+                continue
+            if rid and str(other.get("predecessor") or "") == rid:
+                return other
+            if other.get("status") == LEASE_STARTING and self._slot_key(other) == key:
+                return other
+        return None
+
+    def _queue_latency_samples(self, now: float, leases: list[dict[str, Any]]) -> list[float]:
+        """近期实测 queue_latency（成功启动的租约）样本，供自适应 lead 用。"""
+        out: list[float] = []
+        for rec in leases:
+            q = _as_float(rec.get("queue_latency_s"), 0.0)
+            if q <= 0:
+                continue
+            ref = _as_float(rec.get("updated") or rec.get("created"), 0.0)
+            if ref and now - ref > QUEUE_LATENCY_SAMPLE_WINDOW_S:
+                continue
+            out.append(q)
+        return out
+
+    def _effective_successor_lead_s(
+        self, now: float, leases: list[dict[str, Any]] | None = None
+    ) -> tuple[int, dict[str, Any]]:
+        """本 tick 生效的 lead time（配置/下限/实测 queue p95 三者取大）。"""
+        rows = self.store.all() if leases is None else leases
+        cfg_lead = clamp_successor_lead_s(
+            getattr(self.cfg, "successor_lead_s", DEFAULT_SUCCESSOR_LEAD_S),
+            minimum=max(SUCCESSOR_LEAD_MIN_S, _as_int(getattr(self.cfg, "successor_lead_min_s", SUCCESSOR_LEAD_MIN_S))),
+        )
+        if not bool(getattr(self.cfg, "successor_lead_adaptive", DEFAULT_SUCCESSOR_LEAD_ADAPTIVE)):
+            return cfg_lead, {
+                "configured_s": cfg_lead,
+                "min_s": SUCCESSOR_LEAD_MIN_S,
+                "margin_s": _as_int(getattr(self.cfg, "successor_lead_margin_s", DEFAULT_SUCCESSOR_LEAD_MARGIN_S)),
+                "samples": 0,
+                "p95_s": None,
+                "adaptive": False,
+                "source": "config",
+            }
+        lead, detail = adaptive_successor_lead_s(
+            cfg_lead,
+            self._queue_latency_samples(now, rows),
+            margin_s=_as_float(
+                getattr(self.cfg, "successor_lead_margin_s", DEFAULT_SUCCESSOR_LEAD_MARGIN_S),
+                DEFAULT_SUCCESSOR_LEAD_MARGIN_S,
+            ),
+            minimum_s=max(SUCCESSOR_LEAD_MIN_S, _as_int(getattr(self.cfg, "successor_lead_min_s", SUCCESSOR_LEAD_MIN_S))),
+        )
+        return lead, detail
+
+    def _alert_lead_short(
+        self,
+        rec: dict[str, Any],
+        now: float,
+        remaining: float,
+        lead: float,
+        reason: str,
+    ) -> bool:
+        """同槽 lead 缺口告警；每槽每小时最多一条（状态文件持久抑制）。
+
+        触发条件：active 且 ``expires - now < lead`` 且同槽无 starting/ready
+        后继（由调用方先行校验）。返回是否真的打了这一条。
+        """
+        window = max(0, _as_int(getattr(self.cfg, "successor_lead_alert_s", DEFAULT_SUCCESSOR_LEAD_ALERT_S)))
+        last = _as_float(rec.get("successor_alert_at"), 0.0)
+        if last and window and now - last < window:
+            rec["successor_alert_suppressed"] = _as_int(rec.get("successor_alert_suppressed")) + 1
+            self.store.upsert(rec)
+            return False
+        rec["successor_alert_at"] = int(now)
+        rec["successor_alert_count"] = _as_int(rec.get("successor_alert_count")) + 1
+        rec["successor_alert_reason"] = reason
+        rec["successor_alert_remaining_s"] = int(remaining)
+        rec["updated"] = now
+        self.store.upsert(rec)
+        account, slot = self._slot_key(rec)
+        _alert(
+            "successor_lead_short "
+            f"account={account} slot={slot} id={rec.get('id')} "
+            f"remaining_s={int(remaining)} lead_s={int(lead)} reason={reason}"
+        )
+        return True
+
+    def _start_lead_successors(self, now: float) -> int:
+        """active 进入 ``expires - now <= lead`` 时提前 push successor。
+
+        约束（不得被提前推送打爆预算/并发）：
+        * 同槽已有 live 后继（starting/active）→ **不重复推**；
+        * 账号 live 数 >= ``max_concurrent``（含 QUEUED）→ 不推，打告警；
+        * 账号 starts 预算剩余 <= 0 → 不推，打告警；
+        * 每 tick 最多 ``MAX_LEAD_SUCCESSOR_PUSHES_PER_TICK`` 个 push（防创建风暴）。
+        推不出去不是静默降级：同槽每小时一条 ALERT，供 keeper/扫描发现。
+        """
+        leases = self.store.all()
+        lead, _detail = self._effective_successor_lead_s(now, leases)
+        started = 0
+        # 先处理最早到期的 active（同批多槽时优先级稳定）。
+        actives = sorted(
+            (
+                rec
+                for rec in leases
+                if rec.get("status") == LEASE_ACTIVE and not rec.get("draining")
+            ),
+            key=lambda r: _as_float(r.get("expires_at"), float("inf")),
+        )
+        for rec in actives:
+            expires = _as_float(rec.get("expires_at"), 0.0)
+            if expires <= 0:
+                continue
+            remaining = expires - now
+            if remaining > lead:
+                continue
+            successor = self._live_successor(rec, self.store.all())
+            if successor is not None:
+                # 已有 starting/ready 后继：同槽不重复推（starts 预算保护）。
+                continue
+            # push 失败退避：不能每 tick 都去推（会烧 creates/starts + 撞并发）。
+            if now < _as_float(rec.get("lead_successor_next_at"), 0.0):
+                self._alert_lead_short(rec, now, remaining, lead, "push_backoff")
+                continue
+            account = self._account(rec.get("account") or "")
+            reason = ""
+            if account is None or not account.enabled:
+                reason = "account_disabled"
+            else:
+                rows = self.store.all()
+                if self._live_count(account, rows) >= max(1, account.max_concurrent):
+                    reason = "at_max_concurrent"
+                else:
+                    limit = account.max_starts_per_day or self.cfg.max_starts_per_day
+                    if self.budget.remaining(account.slug, now, limit) <= 0:
+                        reason = "budget_exhausted"
+            if not reason and started >= MAX_LEAD_SUCCESSOR_PUSHES_PER_TICK:
+                reason = "push_rate_limited"
+            if reason:
+                self._alert_lead_short(rec, now, remaining, lead, reason)
+                continue
+            slot = 0
+            while slot < account.max_concurrent and self._holding(account, slot) is not None:
+                slot += 1
+            if slot >= account.max_concurrent:
+                self._alert_lead_short(rec, now, remaining, lead, "no_free_slot")
+                continue
+            new = self._start_lease(account, now, slot=slot, predecessor=rec)
+            if new is None:
+                attempts = _as_int(rec.get("lead_successor_attempts")) + 1
+                delay = self._successor_delay(attempts)
+                rec["lead_successor_attempts"] = attempts
+                rec["lead_successor_next_at"] = int(now + delay)
+                rec["updated"] = now
+                self.store.upsert(rec)
+                self._alert_lead_short(rec, now, remaining, lead, "push_failed")
+                continue
+            rec["lead_successor_ref"] = new["id"]
+            rec["lead_successor_at"] = int(now)
+            rec["lead_successor_slot"] = slot
+            rec["lead_lead_s"] = int(lead)
+            rec["lead_successor_attempts"] = 0
+            rec["lead_successor_next_at"] = 0
+            rec["updated"] = now
+            self.store.upsert(rec)
+            started += 1
+            _log(
+                f"lead_successor account={account.slug} slot={slot} id={new['id']} "
+                f"predecessor={rec.get('id')} remaining_s={int(remaining)} lead_s={int(lead)}"
+            )
+            survival_log.record(
+                "kaggle",
+                rec.get("account") or "",
+                rec.get("id") or "",
+                survival_log.EVENT_SUCCESSOR,
+                {"successor_id": new["id"], "gap_s": 0, "remaining_s": int(remaining), "mode": "lead"},
+                ts=now,
+            )
+        return started
+
     def _start_successors(self, now: float) -> int:
         started = 0
         for rec in self.store.all():
@@ -1881,7 +2288,13 @@ class KaggleLeaseController:
     # —— 首次填充 / 替补 ——
 
     def _ensure_pool(self, now: float) -> int:
-        """为启用账号补齐空槽；有 pending successor 的账号留给接班逻辑。"""
+        """为启用账号补齐空槽；有 pending successor 的账号留给接班逻辑。
+
+        2026-12-13 lead time：除了逐槽占用检查，再加一道“live 总数 < max_concurrent”
+        硬门。提前推送的 successor 占用的是另一槽，前代退休后该槽会空出来；
+        没有这道门就会一边有 in-flight successor、一边把空槽又填满，实际把
+        Kaggle 并发票推到 max_concurrent+1（含 QUEUED）而互相抢准入。
+        """
         if not self.cfg.provisioning:
             return 0
         pending_accounts = {
@@ -1892,12 +2305,16 @@ class KaggleLeaseController:
         for account in self.accounts:
             if not account.enabled or account.slug in pending_accounts:
                 continue
+            if self._live_count(account, self.store.all()) >= max(1, account.max_concurrent):
+                continue
             reserved = self._sentinel_slot(account, marker)
             for slot in range(account.max_concurrent):
                 if slot == reserved:
                     continue  # marker-enabled slot 2 remains the sentinel placeholder
                 if self._holding(account, slot) is not None:
                     continue
+                if self._live_count(account, self.store.all()) >= max(1, account.max_concurrent):
+                    break
                 if self._start_lease(account, now, slot=slot) is not None:
                     started += 1
         return started
@@ -2114,6 +2531,9 @@ class KaggleLeaseController:
             if rec.get("status") in LIVE_STATUSES:
                 self._tick_lease(rec, now)
         started = self._start_successors(now)
+        # 退休推后（successor_needed）优先，再对剩余临时 active 提前推送（lead）。
+        # 顺序不能反：退休的槽刚空出来，必须先给待接班记录用。
+        started += self._start_lead_successors(now)
         started += self._ensure_pool(now)
         try:
             self.store.publish(self.cfg.state_file, now)
@@ -2125,20 +2545,34 @@ class KaggleLeaseController:
 
     def snapshot(self, now: float | None = None, started: int = 0) -> dict[str, Any]:
         now = self._now() if now is None else float(now)
+        leases = self.store.all()
+        lead_s, lead_detail = self._effective_successor_lead_s(now, leases)
         rows = []
-        for rec in self.store.all():
+        for rec in leases:
+            remaining = max(0, int(_as_float(rec.get("expires_at")) - now))
             rows.append(
                 {
                     "backend": rec.get("backend"),
                     "account": rec.get("account"),
+                    "slot": _as_int(rec.get("slot"), 0),
                     "id": rec.get("id"),
                     "status": rec.get("status"),
                     "role": rec.get("role"),
                     "draining": bool(rec.get("draining")),
-                    "expires_in_s": max(0, int(_as_float(rec.get("expires_at")) - now)),
+                    "expires_in_s": remaining,
                     "last_status": rec.get("last_status"),
                     "queue_latency_s": int(rec.get("queue_latency_s") or 0),
                     "successor_needed": bool(rec.get("successor_needed")),
+                    "successor_ref": rec.get("successor_ref") or "",
+                    "predecessor": rec.get("predecessor") or "",
+                    # lead 视野：active 是否已进入提前推送窗口 / 是否已有后继。
+                    "in_lead_window": bool(
+                        rec.get("status") == LEASE_ACTIVE
+                        and remaining > 0
+                        and remaining <= lead_s
+                    ),
+                    "has_live_successor": self._live_successor(rec, leases) is not None,
+                    "successor_alert_at": int(rec.get("successor_alert_at") or 0),
                 }
             )
         rows.sort(key=lambda r: (str(r["account"]), str(r["backend"])))
@@ -2149,6 +2583,12 @@ class KaggleLeaseController:
             "budget": self.budget.snapshot(now),
             "last_error": self._last_error,
             "secret_channel": self.channel.mode,
+            # 现行 lead 策略（部署后主会话/扫描核验 gate 的直接依据）。
+            "successor_lead": {
+                "effective_s": int(lead_s),
+                "hours": round(lead_s / 3600.0, 2),
+                **lead_detail,
+            },
         }
 
 
@@ -2164,7 +2604,8 @@ def build_controller(
 ) -> KaggleLeaseController:
     """按仓库内配置装配控制器；admin 主进程可直接调用后 ``reconcile()``。"""
     accounts = load_accounts(config_path)
-    cfg = KaggleLeaseConfig(
+    cfg = load_lease_config(
+        config_path,
         accounts_file=str(config_path),
         state_dir=state_dir,
         state_file=lease_file or DEFAULT_LEASE_FILE,
@@ -2212,7 +2653,8 @@ def _parser() -> argparse.ArgumentParser:
 
 def _make(args: argparse.Namespace):
     accounts = load_accounts(args.config)
-    cfg = KaggleLeaseConfig(
+    cfg = load_lease_config(
+        args.config,
         accounts_file=str(args.config),
         state_dir=args.state_dir,
         state_file=args.lease_file or DEFAULT_LEASE_FILE,
