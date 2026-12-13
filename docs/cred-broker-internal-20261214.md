@@ -20,7 +20,7 @@
 ## 0. 结论（先看这里）
 
 **一句话架构**：控制面新增常驻服务 `cred-broker`，把真凭据收进现有 `Vault`
-（AES-256-GCM，逐条 AAD）；每次派发由 `acp-remote` 在**租约已绑定、会话已建立**之后
+（AES-256-GCM，逐条 AAD）；每次派发由 `acp-remote` 在**租约已绑定、adapter 启动之前**
 用 loopback/Unix socket 申请一张**短命能力票**（默认 30–60 分钟，滑动续期，硬顶 4h/8h），
 票里只有"允许对哪些条目做哪些操作"的声明；lane 通过 Cloudflare 隧道连 broker 的
 **数据面**（git 代理 / AI 虚拟 key / API 注入代理 / 网站会话代理）换取"代理执行"，
@@ -37,7 +37,7 @@ lane 在结构上无法抵达。
 | D4 | 策略语义 = **预授权即放行**（default-allow over pre-authorized set），运行时**没有**人工审批回路 | 预授权集合来自派发声明（task book / 派发参数）；集合外一律 fail-closed。人工审批会把"无人值守 lane"变成"等人" |
 | D5 | 票绑定 `(token_id, session_id, trace, backend, lease_id, repo, entries[], scopes)`，TTL 默认 30–60min，硬顶 4h，滑动续期上限 8h；**用户提的 24h 不建议** | 24h 的票在效果上等于长期口令（Colab/Kaggle 租约本身寿命常 <12h），一次性泄露的窗口等于整个工作日报 |
 
-被明确否掉的方案（见 §4.7、§7.4）：把 PAT 换成"更细的 PAT"、把 secret 注入执行端后
+被明确否掉的方案（见 §4.1、§4.6、§7.4）：把 PAT 换成"更细的 PAT"、把 secret 注入执行端后
 "用完删"、靠 agent 自觉不 `cat`、把票写进 `.git/config`。
 
 ---
