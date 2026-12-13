@@ -192,12 +192,22 @@ public/assets/wave3-app-Cs_jW6vq.js   6,734 kB │ gzip: 2,822 kB
 ## 5. 分支 head
 
 - 分支：`fix/one-agent-hide-debug-20261214`
-- head：**本报告所在提交**（功能 + 测试 + 本报告同一个提交，无后续提交）。
-  核实方式：
+- **功能提交（代码 + 测试 + 本报告正文，同一个提交）：
+  `b3c5dabc3a500a956682c8380403398fef830955`**
+  —— 已推送并实测读到（下表），`git ls-remote` 可直接核实：
 
 ```bash
-git ls-remote --heads https://github.com/stickland1101/one-agent.git fix/one-agent-hide-debug-20261214
+# 推送后立即读到（原文）：
+$ git ls-remote --heads https://github.com/stickland1101/one-agent.git fix/one-agent-hide-debug-20261214
+b3c5dabc3a500a956682c8380403398fef830955	refs/heads/fix/one-agent-hide-debug-20261214
 ```
+
+- 该提交之后仅在报告里追加「head 记录」这一小节（不改代码/测试），因此
+  **分支 head 以 `git ls-remote` 输出为准**：其 sha 对应的提交信息为
+  `fix(ui): 调试标签默认隐藏，收进设置里的开发者模式（OA-HIDE-DEBUG-20261214）`；
+  再往前的 `b3c5dab…` 就是上面这一笔功能提交。
+- `beta` / `main` 未被触碰：`f87044bbccb9bde56f3504462d207fbc78b6c3e2`
+  （与基线一致，未合入、未强推、未删任何分支）。
 
 ---
 
