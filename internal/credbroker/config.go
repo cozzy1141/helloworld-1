@@ -168,6 +168,14 @@ type Config struct {
 	AdminSocket string  `json:"admin_socket"`
 	StateDir    string  `json:"state_dir"`
 	Entries     []Entry `json:"entries"`
+
+	// BundlePush enables the Stage5 delegated bundle-push plane. It is off by
+	// default so a config written for Stage1-3 keeps exactly its old behaviour
+	// and no new route appears on the data plane.
+	BundlePush bool `json:"bundle_push,omitempty"`
+	// BundleMaxBytes is the per-upload limit for that plane. Zero selects the
+	// default (32 MiB); values above the hard ceiling are refused at load time.
+	BundleMaxBytes int64 `json:"bundle_max_bytes,omitempty"`
 }
 
 // LoadConfig reads and validates the config file. File mode is not inspected
@@ -211,6 +219,15 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("cred-broker: state_dir is required")
 	}
 	seen := map[string]bool{}
+	if c.BundleMaxBytes < 0 {
+		return fmt.Errorf("cred-broker: bundle_max_bytes must not be negative")
+	}
+	if c.BundleMaxBytes > HardBundleMaxBytes {
+		return fmt.Errorf("cred-broker: bundle_max_bytes %d exceeds the hard ceiling %d", c.BundleMaxBytes, HardBundleMaxBytes)
+	}
+	if c.BundlePush && c.BundleMaxBytes == 0 {
+		c.BundleMaxBytes = DefaultBundleMaxBytes
+	}
 	for i, e := range c.Entries {
 		if strings.TrimSpace(e.Name) == "" {
 			return fmt.Errorf("cred-broker: entries[%d] has no name", i)

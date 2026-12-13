@@ -70,6 +70,12 @@ func main() {
 
 	entries := cfg.EntryMap()
 	srv := credbroker.NewServer(store, audit, entries)
+	if cfg.BundlePush {
+		// Stage5 banner: the bundle-push plane is opt-in and logged so an
+		// operator can see exactly which broker has it open.
+		srv.EnableBundlePush(cfg.BundleMaxBytes)
+		log.Printf("cred-broker: bundle-push plane enabled (max_bytes=%d)", cfg.BundleMaxBytes)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
