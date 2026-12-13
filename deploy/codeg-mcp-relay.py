@@ -60,6 +60,156 @@ DECLARATION_ENV = "CODEG_MCP_RELAY_LANE_DECLARATION"
 TOOL_STATES_ENV = "CODEG_MCP_RELAY_TOOL_STATES"
 GITCRED_FP_ENV = "CODEG_MCP_RELAY_GITCRED_FINGERPRINT"
 GITCRED_SRC_ENV = "CODEG_MCP_RELAY_GITCRED_SOURCE"
+# 生产接线（LANE-GITCRED-HYGIENE-20261214 / Step1）：控制面投送 staged 凭据后写
+# 一份 0600 声明文件（deploy/gitcred_guard.py 的 `issue`），relay 读同一份做
+# 指纹 + 来源 + 作用域 + 到期对账。留空 = 只用上面两个 legacy 环境变量（兼容）。
+# 声明文件不存在时不开启门禁（多数 lane 本来不用凭据，不能因此全线拒工具）；
+# 一旦读到过一次合法声明，之后文件消失按“声明被撤”拒绝（sticky，防蒙混）。
+GITCRED_DECL_ENV = "CODEG_MCP_RELAY_GITCRED_DECL"
+GITCRED_AUDIT_ENV = "CODEG_MCP_RELAY_GITCRED_AUDIT"
+# 可选：控制面签名密钥文件（0600）。配了就要求声明带 sig，否则拒绝——这样
+# "换掉 staged 凭据 + 重写一份自洽声明"也过不了门禁（lane 侧无签名密钥）。
+GITCRED_HMAC_ENV = "CODEG_MCP_RELAY_GITCRED_HMAC_KEY"
+GITCRED_DECL_VERSION = 1
+GITCRED_STATE = {"decl": None, "source": None, "audit_warned": False}
+
+
+def _gitcred_audit(kind, **fields):
+    """审计行：只有指纹/路径/判定，不含凭据值。写失败不阻塞转发。"""
+    rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+           "kind": kind, "component": "codeg-mcp-relay"}
+    rec.update({k: v for k, v in fields.items() if v is not None})
+    line = json.dumps(rec, ensure_ascii=False, sort_keys=True)
+    log("gitcred %s %s" % (kind, line))
+    path = os.environ.get(GITCRED_AUDIT_ENV, "").strip()
+    if not path:
+        return rec
+    try:
+        os.makedirs(os.path.dirname(path) or ".", mode=0o700, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.write(fd, (line + "\n").encode())
+        finally:
+            os.close(fd)
+    except Exception as exc:
+        if not GITCRED_STATE["audit_warned"]:
+            GITCRED_STATE["audit_warned"] = True
+            log("gitcred audit disabled: cannot write %s: %s" % (path, exc))
+    return rec
+
+
+def _gitcred_decl_load(path):
+    """读声明；形态问题返回 (None, [(code, value, detail)])，不猜。"""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            decl = json.load(fh)
+    except FileNotFoundError:
+        return None, [("credential-declaration-missing", path,
+                       "declaration file does not exist")]
+    except Exception as exc:
+        return None, [("credential-declaration-unreadable", path,
+                       "cannot parse declaration: %s" % exc)]
+    if not isinstance(decl, dict):
+        return None, [("credential-declaration-invalid", path,
+                       "declaration is not a JSON object")]
+    out = []
+    if decl.get("version") != GITCRED_DECL_VERSION:
+        out.append(("credential-declaration-version", path,
+                    "unsupported version %r" % (decl.get("version"),)))
+    for field in ("source", "sha256"):
+        if not str(decl.get(field) or "").strip():
+            out.append(("credential-declaration-invalid", path,
+                        "missing required field %s" % field))
+    return decl, out
+
+
+def _gitcred_decl_message(decl):
+    return "|".join([
+        "gitcred-decl-v1",
+        os.path.abspath(str(decl.get("source") or "")),
+        str(decl.get("sha256") or "").strip().lower(),
+        str(decl.get("repo") or "").strip(),
+        str(decl.get("branch") or "*").strip(),
+        str(decl.get("expires_at") or "").strip(),
+    ])
+
+
+def _gitcred_signature_check(decl):
+    """配了密钥就强制验签；密钥文件读不到也拒（不静默放行）。"""
+    key_path = os.environ.get(GITCRED_HMAC_ENV, "").strip()
+    if not key_path:
+        return None
+    try:
+        with open(os.path.abspath(key_path), "rb") as fh:
+            key = fh.read().strip()
+        if not key:
+            raise ValueError("empty key file")
+    except Exception as exc:
+        return ("credential-signature-unavailable", key_path,
+                "cannot read control plane signing key: %s" % exc)
+    got = str(decl.get("sig") or "").strip().lower()
+    if not got:
+        return ("credential-signature-missing", "",
+                "declaration has no signature but the control plane key is configured")
+    want = hmac.new(key, _gitcred_decl_message(decl).encode(),
+                    hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(got, want):
+        return ("credential-signature-invalid", got,
+                "signature does not cover this source/sha256/scope/expiry")
+    return None
+
+
+def _gitcred_decl_verify(path, decl, now=None):
+    """指纹 + 来源 + 单仓作用域 + 到期 + 权限；只比哈希，不读值。"""
+    import re as _re
+    now = time.time() if now is None else now
+    staged = os.path.abspath(str(decl.get("source") or ""))
+    want_sha = str(decl.get("sha256") or "").strip().lower()
+    out = []
+    if not _re.fullmatch(r"[0-9a-f]{64}", want_sha):
+        out.append(("credential-declaration-invalid", path,
+                    "sha256 is not 64 hex chars"))
+    if not _re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+",
+                         str(decl.get("repo") or "")):
+        out.append(("credential-scope-missing", decl.get("repo") or "",
+                    "declaration must name exactly one repo (owner/name)"))
+    try:
+        expires = str(decl.get("expires_at") or "")
+        if not expires:
+            raise ValueError("empty")
+        raw = expires[:-1] + "+00:00" if expires.endswith("Z") else expires
+        import calendar
+        import datetime as _dt
+        exp = _dt.datetime.fromisoformat(raw)
+        if exp.tzinfo is None:
+            exp = exp.replace(tzinfo=_dt.timezone.utc)
+        if now >= calendar.timegm(exp.utctimetuple()):
+            out.append(("credential-expired", expires,
+                        "declaration expired at %s" % expires))
+    except Exception as exc:
+        out.append(("credential-expiry-invalid", decl.get("expires_at") or "",
+                    "cannot parse expires_at: %s" % exc))
+    sig = _gitcred_signature_check(decl)
+    if sig:
+        out.append(sig)
+    if out:
+        return out
+    try:
+        actual = credential_fingerprint(staged)
+        st = os.stat(staged)
+    except FileNotFoundError:
+        return [("credential-missing", staged, "staged credential does not exist")]
+    except Exception as exc:
+        return [("credential-unreadable", staged,
+                 "cannot read staged credential: %s" % exc)]
+    if actual["sha256"] != want_sha:
+        out.append(("credential-fingerprint-mismatch", actual["sha256"],
+                    "staged credential changed since approval (declared %s, actual %s)"
+                    % (want_sha, actual["sha256"])))
+    if st.st_mode & 0o077:
+        out.append(("credential-mode-too-open", "%04o" % (st.st_mode & 0o777),
+                    "staged credential must not be group/other readable"))
+    return out
 
 
 def _load_declaration():
@@ -209,8 +359,51 @@ def verify_staged_credential(path, declared):
     return None
 
 
+def credential_decl_policy():
+    """生产路径：读控制面写的指纹声明文件（签名/校验时都记审计）。"""
+    path = os.environ.get(GITCRED_DECL_ENV, "").strip()
+    if not path:
+        return None
+    path = os.path.abspath(path)
+    decl, errors = _gitcred_decl_load(path)
+    if decl is None:
+        if GITCRED_STATE["decl"] is not None:
+            _gitcred_audit("verify", decl=path, ok=False,
+                           reason="declaration-disappeared",
+                           source=GITCRED_STATE["source"],
+                           sha256=GITCRED_STATE["decl"].get("sha256"))
+            return ("credential-declaration-disappeared", "credential.source", path,
+                    "declaration vanished after a valid approval; refusing", path)
+        if errors and errors[0][0] != "credential-declaration-missing":
+            _gitcred_audit("verify", decl=path, ok=False, reason=errors[0][0])
+            return (errors[0][0], "credential.source", errors[0][1],
+                    errors[0][2], path)
+        # 还没签发过声明：该 lane 不用 staged 凭据，门禁保持惰性（fail-open,
+        # 与改动前的行为一致），但记一行便于对账“为什么没开”。
+        _gitcred_audit("verify", decl=path, ok=None, reason="declaration-absent")
+        return None
+    violations = errors + _gitcred_decl_verify(path, decl)
+    if violations:
+        code, value, detail = violations[0]
+        _gitcred_audit("verify", decl=path, ok=False, reason=code,
+                       source=decl.get("source"), sha256=decl.get("sha256"),
+                       repo=decl.get("repo"), branch=decl.get("branch"),
+                       actual=value if code.endswith("mismatch") else None)
+        return (code, "credential.sha256" if "sha256" in code else "credential.source",
+                value, detail, path)
+    GITCRED_STATE["decl"] = dict(decl)
+    GITCRED_STATE["source"] = os.path.abspath(str(decl.get("source") or ""))
+    _gitcred_audit("verify", decl=path, ok=True, source=decl.get("source"),
+                   sha256=decl.get("sha256"), repo=decl.get("repo"),
+                   branch=decl.get("branch"), expires_at=decl.get("expires_at"))
+    return None
+
+
 def credential_policy():
     """仅当声明了期望指纹时启用；换包/换源一律拒绝工具调用。"""
+    file_check = credential_decl_policy()
+    if file_check:
+        return file_check
     want_hash = os.environ.get(GITCRED_FP_ENV, "").strip()
     source = os.environ.get(GITCRED_SRC_ENV, "").strip()
     if not want_hash and not source:

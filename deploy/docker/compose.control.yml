@@ -227,6 +227,18 @@ services:
       # BRIDGE_EXECUTOR 默认空 = 走配置，不写死旧执行端。
       BRIDGE_EXECUTOR: "${BRIDGE_EXECUTOR:-}"
       BRIDGE_EXECUTOR_LINK: "${BRIDGE_EXECUTOR_LINK:-/home/collin/.config/bridge/executor-link.yaml}"
+      # staged 凭据指纹对账（LANE-GITCRED-HYGIENE-20261214 / Step1）。
+      # 控制面投送后由 `gitcred_guard.py issue` 写这份 0600 声明（sha256 +
+      # source + 单仓/可选单分支 + 到期），relay 每次 tools/call 前对账：
+      #   - 文件不存在 => 门禁惰性（多数 lane 本就不用 git 凭据，不能全线拒）；
+      #   - 读到过合法声明后再消失 => 按“声明被撤”拒绝（sticky）；
+      #   - 换包/换源/作用域不符/过期 => 拒绝并写 gitcred 审计行（不含凭据值）。
+      # 显式置空字符串 = 回到旧行为（只认 CODEG_MCP_RELAY_GITCRED_FINGERPRINT/SOURCE）。
+      CODEG_MCP_RELAY_GITCRED_DECL: "${CODEG_MCP_RELAY_GITCRED_DECL-/home/bridge/.local/state/bridge/gitcred-fingerprint.json}"
+      CODEG_MCP_RELAY_GITCRED_AUDIT: "${CODEG_MCP_RELAY_GITCRED_AUDIT-/home/bridge/.local/state/bridge/gitcred-audit.jsonl}"
+      # 可选：控制面签名密钥（0600 文件）。配了以后声明必须带 sig，
+      # "换掉 staged 凭据 + 重写一份自洽声明"也会被拒（lane 侧没有这把 key）。
+      CODEG_MCP_RELAY_GITCRED_HMAC_KEY: "${CODEG_MCP_RELAY_GITCRED_HMAC_KEY:-}"
     volumes:
       - /home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw
       # MCP aggregator children run with HOME=/home/collin (relay spawn env):

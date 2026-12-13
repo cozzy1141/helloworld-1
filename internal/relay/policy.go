@@ -141,10 +141,19 @@ func (d Declaration) CheckArguments(v any) error {
 
 // CredentialFingerprint 是“同意过的指纹 vs 装进去的指纹”对账用的快照。
 // Source 是声明的来源路径，SHA256 是文件字节的 SHA-256 hex（不记录明文）。
+// Repo/Branch/ExpiresAt 是作用域与寿命（LANE-GITCRED-HYGIENE-20261214 / Step2）：
+// 声明必须落到“单仓（可选单分支）+ 到期时间”，否则指纹对上了也只是“同一份
+// 未授权的凭据”。三者都缺省时退化为旧的“只比指纹/来源”行为，保持兼容。
 type CredentialFingerprint struct {
-	Source string `json:"source"`
-	SHA256 string `json:"sha256"`
+	Source    string `json:"source"`
+	SHA256    string `json:"sha256"`
+	Repo      string `json:"repo,omitempty"`
+	Branch    string `json:"branch,omitempty"`
+	ExpiresAt string `json:"expires_at,omitempty"`
 }
+
+// ErrCredentialScope 表示凭据落在声明的仓/分支之外。
+var ErrCredentialScope = errors.New("credential-scope-mismatch")
 
 // FingerprintFile 只读地算 staged 凭据指纹。
 func FingerprintFile(path string) (CredentialFingerprint, error) {
@@ -194,6 +203,52 @@ func VerifyStagedCredential(path string, expected CredentialFingerprint) error {
 			DeclaredSHA256: expected.SHA256, ActualSHA256: actual.SHA256,
 			Reason: "staged credential changed since approval",
 		}
+	}
+	return verifyCredentialScope(expected, time.Now())
+}
+
+// verifyCredentialScope 是对账的第二步：指纹对上之后再看“这份凭据被允许
+// 用到哪、还能用到什么时候”。声明带 Repo 就必须显式核对，声明带
+// ExpiresAt 就必须未过期；声明缺字段时保持旧行为（只看指纹）。
+func verifyCredentialScope(expected CredentialFingerprint, now time.Time) error {
+	if expected.Repo != "" {
+		repo := strings.TrimSpace(expected.Repo)
+		parts := strings.Split(repo, "/")
+		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+			return CredentialMismatch{DeclaredSource: expected.Source,
+				DeclaredSHA256: expected.SHA256,
+				Reason:         "declared repo scope must be owner/name"}
+		}
+	}
+	if expected.ExpiresAt != "" {
+		exp, err := time.Parse(time.RFC3339, strings.TrimSpace(expected.ExpiresAt))
+		if err != nil {
+			return CredentialMismatch{DeclaredSource: expected.Source,
+				DeclaredSHA256: expected.SHA256,
+				Reason:         "cannot parse declared expires_at: " + err.Error()}
+		}
+		if !now.Before(exp) {
+			return CredentialMismatch{DeclaredSource: expected.Source,
+				DeclaredSHA256: expected.SHA256,
+				Reason:         "declared credential expired at " + exp.UTC().Format(time.RFC3339)}
+		}
+	}
+	return nil
+}
+
+// CheckCredentialRepo 供“这次要动的仓/分支”与声明作用域对账；空声明=不限制。
+func CheckCredentialRepo(expected CredentialFingerprint, repo, branch string) error {
+	want := strings.TrimSpace(expected.Repo)
+	if want == "" {
+		return nil
+	}
+	if !strings.EqualFold(strings.TrimSpace(repo), want) {
+		return fmt.Errorf("%w declared=%s actual=%s", ErrCredentialScope, want, repo)
+	}
+	wantBranch := strings.TrimSpace(expected.Branch)
+	if branch != "" && wantBranch != "" && wantBranch != "*" && branch != wantBranch {
+		return fmt.Errorf("%w declared_branch=%s actual_branch=%s",
+			ErrCredentialScope, wantBranch, branch)
 	}
 	return nil
 }

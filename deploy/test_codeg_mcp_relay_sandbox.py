@@ -58,6 +58,7 @@ check("declared-tool-and-domain-pass", fwd is not None and reply is None)
 cred = os.path.join(work, ".git-credentials")
 with open(cred, "w", encoding="utf-8") as fh:
     fh.write("staged-v1\n")
+os.chmod(cred, 0o600)  # 门禁要求非 group/other 可读
 fp = m.credential_fingerprint(cred)
 os.environ["CODEG_MCP_RELAY_GITCRED_FINGERPRINT"] = fp["sha256"]
 os.environ["CODEG_MCP_RELAY_GITCRED_SOURCE"] = cred
@@ -75,6 +76,98 @@ check("swapped-credential-denies-use", fwd is None and "credential-fingerprint-m
 os.environ["CODEG_MCP_RELAY_GITCRED_FINGERPRINT"] = ""
 os.environ["CODEG_MCP_RELAY_GITCRED_SOURCE"] = ""
 check("credential-policy-cleared", m.credential_policy() is None)
+
+# 3b. 生产接线：声明文件（gitcred_guard.py issue 写的同一份 schema）。
+#     relay 读到就按 指纹+单源+单仓+到期 对账；没签发时惰性；读到后再消失=撤销。
+decl_file = os.path.join(work, "gitcred-fingerprint.json")
+os.environ["CODEG_MCP_RELAY_GITCRED_DECL"] = decl_file
+os.environ["CODEG_MCP_RELAY_GITCRED_AUDIT"] = os.path.join(work, "gitcred-audit.jsonl")
+m.GITCRED_STATE["decl"] = None
+check("gitcred-decl-absent-inert", m.credential_policy() is None)
+
+
+def relay_decl(path, content, repo="stickland1101/bridge", branch="*",
+               expires_at="2999-01-01T00:00:00Z"):
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump({"version": 1, "source": os.path.abspath(content),
+                   "sha256": m.credential_fingerprint(content)["sha256"],
+                   "repo": repo, "branch": branch, "expires_at": expires_at}, fh)
+
+
+relay_decl(decl_file, cred)
+check("gitcred-decl-match-allows", m.credential_policy() is None)
+with open(cred, "w", encoding="utf-8") as fh:
+    fh.write("swapped-v3\n")
+deny = m.credential_policy()
+check("gitcred-decl-swap-denied",
+      bool(deny) and deny[0] == "credential-fingerprint-mismatch", str(deny))
+with open(cred, "w", encoding="utf-8") as fh:
+    fh.write("swapped-v2\n")  # 恢复成上一步 3. 之后的内容，声明重新对上
+check("gitcred-decl-restored-allows", m.credential_policy() is None)
+relay_decl(decl_file, cred, expires_at="2020-01-01T00:00:00Z")
+deny = m.credential_policy()
+check("gitcred-decl-expired-denied",
+      bool(deny) and deny[0] == "credential-expired", str(deny))
+relay_decl(decl_file, cred, repo="")
+deny = m.credential_policy()
+check("gitcred-decl-missing-scope-denied",
+      bool(deny) and deny[0] == "credential-scope-missing", str(deny))
+audit_log = os.path.join(work, "gitcred-audit.jsonl")
+audit_text = open(audit_log, encoding="utf-8").read() if os.path.exists(audit_log) else ""
+check("gitcred-audit-records-fingerprint",
+      '"sha256"' in audit_text and '"ok": false' in audit_text)
+check("gitcred-audit-no-secret",
+      "swapped-v3" not in audit_text and "staged-v1" not in audit_text)
+# 3c. 签名模式：声明带 sig 才放行；伪造/篡改声明一律拒。
+key_file = os.path.join(work, "gitcred-signing.key")
+with open(key_file, "wb") as fh:
+    fh.write(b"relay-test-hmac-key\n")
+os.chmod(key_file, 0o600)
+os.environ["CODEG_MCP_RELAY_GITCRED_HMAC_KEY"] = key_file
+m.GITCRED_STATE["decl"] = None
+
+
+def signed_decl(path, content, **over):
+    import hashlib as _h
+    import hmac as _hm
+    msg = "|".join(["gitcred-decl-v1", os.path.abspath(content),
+                    m.credential_fingerprint(content)["sha256"],
+                    over.get("repo", "stickland1101/bridge"),
+                    over.get("branch", "*"),
+                    over.get("expires_at", "2999-01-01T00:00:00Z")])
+    doc = {"version": 1, "source": os.path.abspath(content),
+           "sha256": m.credential_fingerprint(content)["sha256"],
+           "repo": over.get("repo", "stickland1101/bridge"),
+           "branch": over.get("branch", "*"),
+           "expires_at": over.get("expires_at", "2999-01-01T00:00:00Z"),
+           "sig": _hm.new(open(key_file, "rb").read().strip(), msg.encode(),
+                          _h.sha256).hexdigest()}
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(doc, fh)
+    return doc
+
+
+signed_decl(decl_file, cred)
+check("gitcred-signed-decl-allows", m.credential_policy() is None)
+doc = signed_decl(decl_file, cred)
+doc["sig"] = "0" * 64  # 篡改签名
+with open(decl_file, "w", encoding="utf-8") as fh:
+    json.dump(doc, fh)
+deny = m.credential_policy()
+check("gitcred-bad-signature-denied",
+      bool(deny) and deny[0] == "credential-signature-invalid", str(deny))
+doc = signed_decl(decl_file, cred)
+doc.pop("sig")  # 换凭据后补不出签名
+with open(decl_file, "w", encoding="utf-8") as fh:
+    json.dump(doc, fh)
+deny = m.credential_policy()
+check("gitcred-missing-signature-denied",
+      bool(deny) and deny[0] == "credential-signature-missing", str(deny))
+os.environ.pop("CODEG_MCP_RELAY_GITCRED_HMAC_KEY", None)
+
+os.environ["CODEG_MCP_RELAY_GITCRED_DECL"] = ""
+os.environ["CODEG_MCP_RELAY_GITCRED_AUDIT"] = ""
+
 
 # 4. 单项收权：其他工具不受影响；在飞 lane 原地 BLOCKED + 原因，会话记录保留。
 m.LANES.open("lane-py-1", "session-py-A", "read_file")
