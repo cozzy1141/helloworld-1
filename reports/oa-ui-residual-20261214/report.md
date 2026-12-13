@@ -162,5 +162,31 @@ tests/vault_unlock_ui.test.js + oa_ui_residual + oa_wave3_app_backtest
   `git ls-remote` 实测给出；本次 push 之后不再改动代码/测试。
 - `beta` / `main` 未触碰，未合入、未强推、未删其他分支。
 
-<!-- HEAD-RECORD -->
+## 5. head 记录（推送后实测）
+
+功能提交（代码 + 测试 + 本报告正文）：
+`59d4e83236303d0870968e4d70129c97e7b932c4`
+
+推送后 `git ls-remote` 原文：
+
+```bash
+$ git ls-remote --heads https://github.com/stickland1101/one-agent.git \
+    fix/one-agent-ui-residual-20261214 refs/heads/beta refs/heads/main
+705c69224977e118e8b242ee3c69995fe64dc71a	refs/heads/beta
+59d4e83236303d0870968e4d70129c97e7b932c4	refs/heads/fix/one-agent-ui-residual-20261214
+f87044bbccb9bde56f3504462d207fbc78b6c3e2	refs/heads/main
+```
+
+本节是该功能提交之后唯一的一次追加（仅本文档，不改代码/测试）；追加后分支
+head 前移为这次 docs-only 提交，提交信息首行 `docs(report): 记录 OA-UI-RESIDUAL
+head 实测`。因此：
+
+- 代码/测试/证据 对应 `59d4e83…`（上表实测可核）；
+- 分支 head 以对 `fix/one-agent-ui-residual-20261214` 的 `git ls-remote` 为准，
+  其父提交即 `59d4e83…`。
+- `beta` / `main` 仍为基线 `705c692…` / `f87044b…`，未合入、未强推、未删分支。
+
+---
+
+OA-UI-RESIDUAL-20261214-DONE
 
