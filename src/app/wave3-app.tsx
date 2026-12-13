@@ -938,8 +938,15 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
     setSessionRev((value) => value + 1);
   };
 
-  /** ＋新建任务: a fresh manager + session id, not a cosmetic focus change. */
-  const startNewSession = () => {
+  /**
+   * Fresh manager + session id.
+   *
+   * `persist` also lists it in the sidebar/history (＋新建任务 does that).
+   * `persist: false` is the honest "vacuum" after deleting the last session:
+   * the pane is empty, no row is created, no toast fires. The first real turn
+   * still persists through `saveActiveSession`, so nothing is lost.
+   */
+  const resetSessionWorkspace = (options: { persist: boolean; notify: boolean }) => {
     abortRef.current?.abort();
     busyRef.current = false;
     setIsRunning(false);
@@ -958,24 +965,33 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
     });
     setManager(fresh);
     setActiveSessionId(id);
-    const record = {
-      id,
-      opencodeSessionId: id,
-      title: "未命名会话",
-      updatedAt: Date.now(),
-      jsonl: serializeSessionExport(fresh, { title: "未命名会话" }),
-    };
-    setSessions(sessionStore.save(record));
+    // Even in vacuum the active id must move off the deleted one, or the next
+    // save would resurrect it under the same id.
     sessionStore.writeActiveId(id);
-    void history.save(record, { secrets: activeSecretValues() });
+    if (options.persist) {
+      const record = {
+        id,
+        opencodeSessionId: id,
+        title: "未命名会话",
+        updatedAt: Date.now(),
+        jsonl: serializeSessionExport(fresh, { title: "未命名会话" }),
+      };
+      setSessions(sessionStore.save(record));
+      void history.save(record, { secrets: activeSecretValues() });
+    }
+    // `persist: false` leaves the sidebar list alone: the caller has already
+    // replaced it with the post-delete snapshot (empty when nothing is left).
     setGeneration(idleGeneration());
     setLastFailedGeneration(null);
     setSessionRev((value) => value + 1);
     setPlusOpen(false);
     setDrawerOpen(false);
-    notify("已新建任务");
+    if (options.notify) notify("已新建任务");
     window.setTimeout(() => document.getElementById("composer-input")?.focus(), 0);
   };
+
+  /** ＋新建任务: a fresh manager + session id, not a cosmetic focus change. */
+  const startNewSession = () => resetSessionWorkspace({ persist: true, notify: true });
 
   /** Apply one validated record to the live manager (shared by sync + durable paths). */
   const openSessionRecord = (record: { opencodeSessionId?: string; id: string; jsonl: string }) => {
@@ -1109,7 +1125,12 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
         }
         return;
       }
-      if (id === activeSessionId) startNewSession();
+      if (id !== activeSessionId) return;
+      // Deleting the open session never creates a replacement row: land on an
+      // existing session, or on an honest empty workspace (no toast either way).
+      const next = result.summaries[0];
+      if (next) openRecentSession(next.id);
+      else resetSessionWorkspace({ persist: false, notify: false });
     })();
   };
 
@@ -1688,6 +1709,10 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
   const composerReason = !gatewayReady && !keyReady
     ? "未配置网关地址和 API key"
     : !gatewayReady ? "未配置网关地址" : "未配置 API key";
+  // A disabled field must state why it is disabled; "Enter 发送" contradicted it.
+  const composerBlockReason = !composerReady
+    ? vaultRequired ? "先解锁金库后再发送" : composerReason
+    : null;
 
   // Layout-only state. All service wiring above is untouched: the same
   // callbacks, stores and component props are simply projected into a
@@ -1728,6 +1753,26 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [plusOpen, setPlusOpen] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
+  // 「去配置」lands in the one field that unblocks sending: open the panel, then
+  // scroll/focus/highlight the API key input instead of leaving the user to
+  // hunt for it.
+  const apiKeyInputRef = useRef<HTMLInputElement | null>(null);
+  const [focusKeyRequest, setFocusKeyRequest] = useState(0);
+  const [keyAttention, setKeyAttention] = useState(false);
+  const focusApiKey = useCallback(() => {
+    setRightPanelOpen(true);
+    setFocusKeyRequest((value) => value + 1);
+  }, [setRightPanelOpen]);
+  useEffect(() => {
+    if (focusKeyRequest === 0) return;
+    const input = apiKeyInputRef.current;
+    if (!input) return;
+    input.scrollIntoView?.({ block: "nearest" });
+    input.focus({ preventScroll: true });
+    setKeyAttention(true);
+    const timer = window.setTimeout(() => setKeyAttention(false), 1800);
+    return () => window.clearTimeout(timer);
+  }, [focusKeyRequest]);
 
   /** OA-ERROR-TOAST-V2: route the toast action to the one place that fixes it. */
   const onErrorToastAction = (action: "unlock-vault" | "settings" | "retry") => {
@@ -1737,7 +1782,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
     }
     setErrorToast(null);
     if (action === "settings") {
-      setRightOpen(true);
+      focusApiKey();
       return;
     }
     // Vault panel lives in the sidebar bottom; open it (and the mobile drawer).
@@ -2365,6 +2410,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
           {devMode ? (
             <details className="oa-advanced-inline" data-testid="sidebar-advanced">
               <summary>更多 · 开发者</summary>
+              <div className="oa-detail-line" data-testid="active-session-id">会话 {activeSessionId.slice(0, 8)}</div>
               <section className="oa-tree-section" aria-label="会话树">
                 <SessionTree manager={manager} showIds onNavigate={handleTreeNavigate} onFork={handleTreeFork} />
               </section>
@@ -2400,10 +2446,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
           <header className="oa-chat-header">
             <div className="oa-chat-heading">
               <h1 className="oa-chat-title">one-agent</h1>
-              {/* 会话 ID 是内部标识：默认不显，开发者模式下才露出。 */}
-              {devMode ? (
-                <span className="oa-chat-subtitle" data-testid="active-session-id">会话 {activeSessionId.slice(0, 8)}</span>
-              ) : null}
+              {/* 会话 ID 是内部标识：不在 header 露出，只有开发者模式把它列在侧栏详情里。 */}
             </div>
             <div className="oa-chat-actions">
               <ThemeToggle theme={theme} onToggle={toggleTheme} />
@@ -2443,7 +2486,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
                 </button>
                 {composerReady ? null : (
                   <p className="oa-empty-setup">
-                    还差一步：<button type="button" className="oa-text-btn" data-testid="empty-open-settings" onClick={() => setRightPanelOpen(true)}>填上网关与 API key</button>
+                    还差一步：<button type="button" className="oa-text-btn" data-testid="empty-open-settings" onClick={focusApiKey}>填上网关与 API key</button>
                   </p>
                 )}
               </section>
@@ -2490,24 +2533,31 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
               storageKey={false}
               inputId="composer-input"
               seed={composerSeed}
-              placeholder={vaultRequired ? "先解锁金库后再发送" : "输入任务，Enter 发送，Shift+Enter 换行"}
+              placeholder={composerBlockReason ?? "输入任务，Enter 发送，Shift+Enter 换行"}
             />
             {!composerReady ? (
-              <div className="oa-send-reason" data-testid="send-disabled-reason" role="status">
-                {composerReason}
+              <div
+                className="oa-send-reason"
+                data-testid="send-disabled-reason"
+                role="status"
+                aria-label={composerBlockReason ?? composerReason}
+              >
+                {composerBlockReason ?? composerReason}
                 {" · "}
                 {vaultRequired ? (
-                  <button
-                    type="button"
-                    className="oa-text-btn"
-                    data-testid="send-disabled-unlock-vault"
-                    onClick={() => openVaultPanel("unlock")}
-                  >
-                    解锁金库
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      className="oa-text-btn"
+                      data-testid="send-disabled-unlock-vault"
+                      onClick={() => openVaultPanel("unlock")}
+                    >
+                      解锁金库
+                    </button>
+                    {" · "}
+                  </>
                 ) : null}
-                {vaultRequired ? " · " : null}
-                <button type="button" className="oa-text-btn" data-testid="send-disabled-config" onClick={() => setRightPanelOpen(true)}>去配置</button>
+                <button type="button" className="oa-text-btn" data-testid="send-disabled-config" onClick={focusApiKey}>去配置</button>
               </div>
             ) : null}
             {/* OA-VAULT-FLOW: the one place a credential failure is reported.
@@ -2535,7 +2585,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
                   </button>
                 ) : null}
                 {!guideUnblocked && credentialGuide.action === "config" ? (
-                  <button type="button" className="oa-text-btn" data-testid="credential-guide-config" onClick={() => setRightOpen(true)}>
+                  <button type="button" className="oa-text-btn" data-testid="credential-guide-config" onClick={focusApiKey}>
                     去填写
                   </button>
                 ) : null}
@@ -2792,6 +2842,8 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
               */}
               <input
                 data-testid="api-key"
+                ref={apiKeyInputRef}
+                className={keyAttention ? "oa-field-attention" : undefined}
                 type="password"
                 autoComplete="off"
                 aria-label="API key"
@@ -3547,6 +3599,8 @@ const OA_SHELL_CSS = `
 .oa-panel-note { margin: 2px 0 8px; font-size: 11px; line-height: 1.45; }
 .oa-field { display: flex; flex-direction: column; gap: 3px; margin: 7px 0; font-size: 12px; color: var(--oa-text-secondary, #3d3d3d); }
 .oa-field input { width: 100%; padding: 6px 9px; border: 1px solid var(--oa-border, #d9d9d9); }
+/* 「去配置」落点：一次性高亮，不常驻。 */
+.oa-field input.oa-field-attention { border-color: var(--oa-accent, #4f6f6a); box-shadow: 0 0 0 3px var(--oa-accent-bg, #e7eded); }
 .oa-config-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; font-size: 12px; }
 .oa-config-row select { padding: 4px 8px; border: 1px solid var(--oa-border, #d9d9d9); }
 .oa-detail-line { margin-top: 4px; font-size: 11px; color: var(--oa-text-muted, #5c5c5c); overflow-wrap: anywhere; }

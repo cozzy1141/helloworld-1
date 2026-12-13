@@ -1,0 +1,368 @@
+{
+  "url": "http://127.0.0.1:8899/",
+  "startedAt": "2026-12-13T23:01:13.434Z",
+  "viewports": {
+    "1280x900": {
+      "width": 1280,
+      "height": 900,
+      "consoleErrors": [
+        "Failed to load resource: the server responded with a status of 501 (Unsupported method ('POST'))",
+        "Failed to load resource: the server responded with a status of 501 (Unsupported method ('POST'))"
+      ],
+      "pageErrors": []
+    },
+    "540x900": {
+      "width": 540,
+      "height": 900,
+      "consoleErrors": [
+        "Failed to load resource: the server responded with a status of 501 (Unsupported method ('POST'))"
+      ],
+      "pageErrors": []
+    }
+  },
+  "checks": [
+    {
+      "name": "desktop/1 composer disabled without a key",
+      "pass": true,
+      "detail": {
+        "disabled": true
+      }
+    },
+    {
+      "name": "desktop/1 placeholder states the blocker, not Enter 发送",
+      "pass": true,
+      "detail": {
+        "placeholder": "先解锁金库后再发送"
+      }
+    },
+    {
+      "name": "desktop/1 「去配置」 focuses the API key input",
+      "pass": true,
+      "detail": {
+        "testid": "api-key",
+        "className": "oa-field-attention"
+      }
+    },
+    {
+      "name": "desktop/1 focused key input is highlighted",
+      "pass": true,
+      "detail": {
+        "className": "oa-field-attention"
+      }
+    },
+    {
+      "name": "desktop/1 key input is in the viewport",
+      "pass": true,
+      "detail": {
+        "x": 930,
+        "y": 205.015625,
+        "width": 321,
+        "height": 34.140625
+      }
+    },
+    {
+      "name": "desktop/3 header has no session-id node",
+      "pass": true,
+      "detail": {
+        "text": "one-agent\n深色",
+        "idInHeader": false,
+        "headerText": "one-agent\n深色"
+      }
+    },
+    {
+      "name": "desktop/3 header text has no hex session id",
+      "pass": true,
+      "detail": {
+        "headerText": "one-agent\n深色"
+      }
+    },
+    {
+      "name": "desktop/4 vault summary never says 可选",
+      "pass": true,
+      "detail": {
+        "summary": "本机密钥（发送前需解锁）"
+      }
+    },
+    {
+      "name": "desktop/4 visible status carries no raw code",
+      "pass": true,
+      "detail": {
+        "statusText": "vault: 已锁定"
+      }
+    },
+    {
+      "name": "desktop/4 no raw credential code in visible text",
+      "pass": true,
+      "detail": {
+        "codes": []
+      }
+    },
+    {
+      "name": "desktop/4 unlock error is one human sentence",
+      "pass": true,
+      "detail": {
+        "text": "无法校验口令：金库里没有可校验条目（未解锁）"
+      }
+    },
+    {
+      "name": "desktop/4 unlock error exposes its code only in 详情",
+      "pass": true,
+      "detail": {
+        "code": "NO_VERIFIER",
+        "details": "详情NO_VERIFIER"
+      }
+    },
+    {
+      "name": "desktop/4 unlock error has a close button",
+      "pass": true,
+      "detail": {
+        "text": "无法校验口令：金库里没有可校验条目（未解锁）",
+        "code": "NO_VERIFIER",
+        "details": "详情NO_VERIFIER",
+        "close": true
+      }
+    },
+    {
+      "name": "desktop/4 closing the error removes it",
+      "pass": true
+    },
+    {
+      "name": "desktop/2 precondition: two sessions",
+      "pass": true,
+      "detail": [
+        {
+          "id": "4021d4b7-2b3d-439e-a97e-d77b919c62f0",
+          "active": "true",
+          "index": 0
+        },
+        {
+          "id": "37dd8ad3-8e42-47c6-b324-eb9566d4ef2c",
+          "active": "false",
+          "index": 1
+        }
+      ]
+    },
+    {
+      "name": "desktop/2 an active row exists",
+      "pass": true,
+      "detail": {
+        "id": "4021d4b7-2b3d-439e-a97e-d77b919c62f0",
+        "active": "true",
+        "index": 0
+      }
+    },
+    {
+      "name": "desktop/2 deleting the open session leaves the other one",
+      "pass": true,
+      "detail": [
+        {
+          "id": "37dd8ad3-8e42-47c6-b324-eb9566d4ef2c",
+          "active": "true",
+          "index": 0
+        }
+      ]
+    },
+    {
+      "name": "desktop/2 no 「已新建任务」/replacement row",
+      "pass": true,
+      "detail": {
+        "toastAfterDelete": 0,
+        "list": [
+          {
+            "id": "37dd8ad3-8e42-47c6-b324-eb9566d4ef2c",
+            "active": "true",
+            "index": 0
+          }
+        ]
+      }
+    },
+    {
+      "name": "desktop/2 focus lands on the existing session",
+      "pass": true,
+      "detail": {
+        "openAfter": "true"
+      }
+    },
+    {
+      "name": "desktop/2 deleting the last session is a true empty state",
+      "pass": true,
+      "detail": {
+        "rows": 0,
+        "recentEmpty": 1,
+        "emptyState": 1,
+        "toast": 0
+      }
+    },
+    {
+      "name": "desktop/2 vacuum shows no toast and no auto row",
+      "pass": true,
+      "detail": {
+        "rows": 0,
+        "recentEmpty": 1,
+        "emptyState": 1,
+        "toast": 0
+      }
+    },
+    {
+      "name": "desktop/2 no row appears later",
+      "pass": true
+    },
+    {
+      "name": "540/1 composer disabled without a key",
+      "pass": true
+    },
+    {
+      "name": "540/1 placeholder states the blocker, not Enter 发送",
+      "pass": true,
+      "detail": {
+        "placeholder": "先解锁金库后再发送"
+      }
+    },
+    {
+      "name": "540/1 「去配置」 focuses the API key input",
+      "pass": true,
+      "detail": {
+        "testid": "api-key",
+        "className": "oa-field-attention"
+      }
+    },
+    {
+      "name": "540/1 focused key input is highlighted",
+      "pass": true,
+      "detail": {
+        "className": "oa-field-attention"
+      }
+    },
+    {
+      "name": "540/3 header has no session-id node",
+      "pass": true,
+      "detail": {
+        "idInHeader": false,
+        "text": "one-agent\n深色"
+      }
+    },
+    {
+      "name": "540/3 header text has no hex session id",
+      "pass": true,
+      "detail": {
+        "text": "one-agent\n深色"
+      }
+    },
+    {
+      "name": "540/4 vault summary never says 可选",
+      "pass": true,
+      "detail": {
+        "summary": "本机密钥（发送前需解锁）"
+      }
+    },
+    {
+      "name": "540/4 visible status carries no raw code",
+      "pass": true,
+      "detail": {
+        "statusText": "vault: 已锁定"
+      }
+    },
+    {
+      "name": "540/4 no raw credential code in visible text",
+      "pass": true,
+      "detail": {
+        "codes": []
+      }
+    },
+    {
+      "name": "540/4 unlock error is one human sentence",
+      "pass": true,
+      "detail": {
+        "text": "无法校验口令：金库里没有可校验条目（未解锁）"
+      }
+    },
+    {
+      "name": "540/4 unlock error exposes its code only in 详情",
+      "pass": true,
+      "detail": {
+        "code": "NO_VERIFIER",
+        "details": "详情NO_VERIFIER"
+      }
+    },
+    {
+      "name": "540/4 unlock error has a close button",
+      "pass": true,
+      "detail": {
+        "text": "无法校验口令：金库里没有可校验条目（未解锁）",
+        "code": "NO_VERIFIER",
+        "details": "详情NO_VERIFIER",
+        "close": true
+      }
+    },
+    {
+      "name": "540/4 closing the error removes it",
+      "pass": true
+    },
+    {
+      "name": "540/2 precondition: two sessions",
+      "pass": true,
+      "detail": [
+        {
+          "id": "86bc75a3-51ea-4d38-954e-19b443d7ab8e",
+          "active": "true",
+          "index": 0
+        },
+        {
+          "id": "ae423c42-d351-4e18-9238-fda77f091f88",
+          "active": "false",
+          "index": 1
+        }
+      ]
+    },
+    {
+      "name": "540/2 deleting the open session leaves the other one",
+      "pass": true,
+      "detail": [
+        {
+          "id": "ae423c42-d351-4e18-9238-fda77f091f88",
+          "active": "true",
+          "index": 0
+        }
+      ]
+    },
+    {
+      "name": "540/2 no toast / no replacement row",
+      "pass": true,
+      "detail": {
+        "list": [
+          {
+            "id": "ae423c42-d351-4e18-9238-fda77f091f88",
+            "active": "true",
+            "index": 0
+          }
+        ]
+      }
+    },
+    {
+      "name": "540/2 last delete is a true empty state",
+      "pass": true,
+      "detail": {
+        "rows": 0,
+        "recentEmpty": 1,
+        "emptyState": 1,
+        "toast": 0
+      }
+    },
+    {
+      "name": "540/2 vacuum shows no toast",
+      "pass": true,
+      "detail": {
+        "rows": 0,
+        "recentEmpty": 1,
+        "emptyState": 1,
+        "toast": 0
+      }
+    }
+  ],
+  "finishedAt": "2026-12-13T23:01:43.454Z",
+  "summary": {
+    "total": 40,
+    "pass": 40,
+    "fail": 0
+  }
+}
