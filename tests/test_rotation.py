@@ -126,6 +126,65 @@ class RotationPlanTest(unittest.TestCase):
         self.assertFalse(row["ok"])
         self.assertIn("预算", row["reason"])
 
+    def test_pick_account_rows_list_every_blocker_not_just_first(self):
+        """候选行逐项列出全部不合格原因（冷却/退避/预算/槽位），不只第一项。"""
+        held = lease("L1", "a", "colab-a", expires_at=NOW + 3600)
+        a = acc(
+            "a",
+            "colab-a",
+            cooldown_until=NOW + 120,
+            backoff_until=NOW + 240,
+            death_backoff_until=NOW + 360,
+            short_claim_backoff_until=NOW + 60,
+            last_used=NOW - 5,
+            usage=rot.Usage(starts_24h=9, hours_24h=20.0, hours_7d=20.0),
+            budget=rot.Budget(max_starts_24h=9, max_hours_24h=8.0, max_hours_7d=40.0),
+        )
+        _picked, rows = rot.pick_account(
+            NOW,
+            cfg(),
+            [a],
+            [held],
+            exclude={"a"},
+            exclude_reasons={"a": "当前 active，跳过"},
+        )
+        row = rows[0]
+        self.assertFalse(row["ok"])
+        self.assertEqual(row["reason"], "当前 active，跳过")
+        blockers = [str(b) for b in row["blockers"]]
+        for token in (
+            "当前 active，跳过",
+            "slot_held",
+            "cooldown:120s",
+            "backoff:240s",
+            "death_backoff:360s",
+            "short_claim:60s",
+            "min_interval:25s",
+            "budget_starts:9/9",
+            "budget_hours:",
+        ):
+            self.assertTrue(
+                any(item.startswith(token) for item in blockers), (token, blockers)
+            )
+
+    def test_exclude_reason_distinguishes_failed_window_from_active(self):
+        """近期失败窗口排除不再伪装成“当前 active”：候选行写真实排除原因。"""
+        active = lease("L1", "a", "colab-a", expires_at=NOW + 100)
+        failed_warm = lease(
+            "L2",
+            "b",
+            "colab-b",
+            status=rot.LOST,
+            role=rot.ROLE_WARM,
+            finished=NOW - 30,
+        )
+        p = rot.plan(NOW, cfg(), [acc("a", "colab-a"), acc("b", "colab-b")], [active, failed_warm])
+        self.assertIsNone(p.warm)
+        row = next(r for r in p.candidates if r["slug"] == "b")
+        self.assertFalse(row["ok"])
+        self.assertEqual(row["reason"], "近期失败（warm 窗口内）")
+        self.assertIn("近期失败（warm 窗口内）", row["blockers"])
+
     def test_no_warm_no_account_near_expiry_emits_fallback_rescue(self):
         exhausted = acc("b", "colab-b", usage=rot.Usage(hours_24h=3.5), budget=rot.Budget())
         leases = [lease("L1", "a", "colab-a", expires_at=NOW + 3500)]

@@ -3144,21 +3144,29 @@ class RotationController:
                 return 0
 
         blocked: dict[str, int] = {}
+        blocker_items: dict[str, int] = {}
         for row in rows:
             reason = str(row.get("reason") or "unknown")
             ok = bool(row.get("ok"))
+            items = [str(item) for item in (row.get("blockers") or []) if item]
             if not ok:
                 category = reason.split("：", 1)[0] or "unknown"
                 blocked[category] = blocked.get(category, 0) + 1
+            for item in items:
+                # 逐项原因（backoff/cooldown/budget/槽位/档位）各计一次，
+                # 一个账号可同时贡献多项，汇总行能直接看出卡的维度分布。
+                key = item.split(":", 1)[0] or item
+                blocker_items[key] = blocker_items.get(key, 0) + 1
             logger.warning(
                 "rotation eligibility account=%s backend=%s eligible=%s reason=%s "
-                "blocked_by=%s tier=%s tier_samples=%s probe_eligible=%s "
+                "blockers=%s blocked_by=%s tier=%s tier_samples=%s probe_eligible=%s "
                 "remaining_s=%d starts_24h=%s/%s hours_24h=%.2f/%.2f "
                 "failures=%s cooldown_s=%d backoff_s=%d death_backoff_s=%d short_claim_s=%d",
                 row.get("slug") or "",
                 row.get("backend") or "",
                 "true" if ok else "false",
                 reason,
+                "|".join(items) or "-",
                 row.get("blocked_by") or "-",
                 row.get("tier") or "-",
                 row.get("tier_samples") if row.get("tier_samples") is not None else "-",
@@ -3180,10 +3188,12 @@ class RotationController:
                 _rem(row.get("short_claim_backoff_until")),
             )
         logger.warning(
-            "rotation eligibility stuck accounts=%d blocked=%d reasons=%s",
+            "rotation eligibility stuck accounts=%d blocked=%d reasons=%s "
+            "blocker_items=%s",
             len(rows),
             len(ineligible),
             ",".join(f"{k}={v}" for k, v in sorted(blocked.items())),
+            ",".join(f"{k}={v}" for k, v in sorted(blocker_items.items())) or "-",
         )
 
     # —— 视图：租约 / 账号 ——

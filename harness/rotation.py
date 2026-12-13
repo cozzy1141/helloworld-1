@@ -1246,6 +1246,61 @@ def _eligibility(
     return True, "可用"
 
 
+def _eligibility_blockers(
+    acc: AccountView,
+    now: float,
+    cfg: RotationConfig,
+    holding: set[str],
+    exclude: set[str],
+    *,
+    exclude_reason: str | None = None,
+) -> list[str]:
+    """逐项列出该账号当前**全部**不合格原因（只用于日志/排障，不参与决策）。
+
+    ``_eligibility`` 按决策顺序只返回第一个 blocker。线上排障时一个账号常同时
+    卡多项（冷却 + 退避 + 预算 + 槽位），只看到第一项会把“还卡着预算”误读成
+    “只是冷却”，于是出现“9 个号里 6 个看似空闲却不合格”却查不到原因的现场。
+    这里把每一项都列出来（剩余秒数原样带上），供 ``rotation eligibility``
+    日志直接定位；判定语义与 ``_eligibility`` 完全一致，不改变任何决策。
+
+    ``exclude_reason``：调用方对“为什么被排除”的说明（例如近期失败窗口内、
+    当前 active、同账号已有 STARTING 租约）；未提供时回退旧的“当前 active”
+    文案，保持既有日志可检索。
+    """
+    if not acc.enabled:
+        return ["disabled"]
+    blockers: list[str] = []
+    if acc.slug in exclude:
+        blockers.append(exclude_reason or "当前 active，跳过")
+    if acc.slug in holding:
+        blockers.append("slot_held")
+    if acc.cooldown_until > now:
+        blockers.append(f"cooldown:{int(acc.cooldown_until - now)}s")
+    if acc.backoff_until > now:
+        blockers.append(f"backoff:{int(acc.backoff_until - now)}s")
+    if acc.death_backoff_until > now:
+        blockers.append(f"death_backoff:{int(acc.death_backoff_until - now)}s")
+    if acc.short_claim_backoff_until > now:
+        blockers.append(f"short_claim:{int(acc.short_claim_backoff_until - now)}s")
+    if acc.last_used is not None and now - acc.last_used < cfg.min_interval_s:
+        blockers.append(f"min_interval:{int(cfg.min_interval_s - (now - acc.last_used))}s")
+    cap = int(acc.budget.max_starts_24h or 0)
+    if cap and acc.usage.starts_24h >= cap:
+        blockers.append(f"budget_starts:{acc.usage.starts_24h}/{cap}")
+    # 与 ``budget_exhausted_reason`` 同一口径，但**独立列出**：starts 打顶时
+    # 它提前返回，导致 hours 维度在日志里消失（正是“逐项原因”要避免的）。
+    remain_24h = (acc.budget.max_hours_24h - acc.usage.hours_24h) * 3600.0
+    remain_7d = (acc.budget.max_hours_7d - acc.usage.hours_7d) * 3600.0
+    avail = min(cfg.window_s, remain_24h, remain_7d)
+    if avail - cfg.lead_s < cfg.min_window_s:
+        blockers.append(
+            "budget_hours:24h="
+            f"{acc.usage.hours_24h:.2f}/{acc.budget.max_hours_24h},"
+            f"7d={acc.usage.hours_7d:.2f}/{acc.budget.max_hours_7d}"
+        )
+    return blockers
+
+
 def _failure_time(lease: LeaseView) -> float | None:
     """租约“什么时候失败的”：``finished`` 优先，回退 ``created``。
 
@@ -1404,6 +1459,7 @@ def pick_account(
     *,
     exclude: Iterable[str] = (),
     allow_t4: bool = False,
+    exclude_reasons: dict[str, str] | None = None,
 ) -> tuple[AccountView | None, list[dict[str, Any]]]:
     """按调度器同款语义挑号；返回 (账号, 候选评估表)。
 
@@ -1411,16 +1467,37 @@ def pick_account(
     （通常直接用 ``tier_fallback_allowed()`` 算）。此时如果唯一可用的账号都是
     T4（或无档位数据无法判断），T4 也被允许接手，避免池子空转；仍然**先**按
     档位偏好选，有非 T4 可用时不会用到 T4。
+
+    ``exclude_reasons``：``exclude`` 里的账号被排除的**具体原因**（slug → 文案）。
+    只影响候选行/资格日志的可读性，不影响候选集合与排序；不传时保持旧文案。
+    近期失败窗口排除此前一律显示“当前 active，跳过”，是“号码看似空闲却查不到
+    原因”的主要来源之一。
     """
     holding = {lease.account for lease in leases if _still_holding(lease)}
     exclude_set = set(exclude)
     rows: list[dict[str, Any]] = []
     usable: list[AccountView] = []
     for acc in accounts:
+        exclude_reason = (exclude_reasons or {}).get(acc.slug)
         ok, reason = _eligibility(acc, now, cfg, holding, exclude_set)
+        if not ok and exclude_reason and acc.slug in exclude_set:
+            # 决策不变；只把“当前 active，跳过”这类笼统文案换成调用方给的真因。
+            reason = exclude_reason
         grant = _granted_window(acc, cfg)
         if ok and grant is None:
             ok, reason = False, "预算不足（24h/7d 可服务时长不够）"
+        blockers = (
+            []
+            if ok
+            else _eligibility_blockers(
+                acc,
+                now,
+                cfg,
+                holding,
+                exclude_set,
+                exclude_reason=exclude_reason,
+            )
+        )
         if ok and acc.probe_eligible:
             # 小样本/探针级：档位推断不可信，按未知档位（T3 等效）放行攒样本。
             # 在候选行里写明原因，资格日志能看出“没被档位门控”而不需查代码。
@@ -1431,6 +1508,9 @@ def pick_account(
                 "backend": acc.backend,
                 "ok": ok,
                 "reason": reason,
+                # 逐项不合格原因（backoff/cooldown/budget/槽位…）：资格日志直接
+                # 输出，排障不需要再对照数字或翻代码。
+                "blockers": blockers,
                 "granted_s": grant[1] if grant else 0.0,
                 "consecutive_failures": acc.consecutive_failures,
                 "cooldown_until": acc.cooldown_until,
@@ -1484,6 +1564,9 @@ def pick_account(
                     row["ok"] = False
                     row["reason"] = "档位门控：T4 仅探针级，不接班/不扩容"
                     row["blocked_by"] = "tier"
+                    row["blockers"] = list(row.get("blockers") or []) + [
+                        f"tier_gated:{row.get('tier') or '?'}"
+                    ]
                 continue
             if fallback_used:
                 row["reason"] = TIER_FALLBACK_REASON
@@ -2083,6 +2166,9 @@ def _plan_rotation(
                     accounts,
                     leases,
                     exclude=failed_warm_accounts,
+                    exclude_reasons={
+                        slug: "近期失败（warm 窗口内）" for slug in failed_warm_accounts
+                    },
                     allow_t4=tier_fallback,
                 )
                 out.candidates = rows
@@ -2121,6 +2207,13 @@ def _plan_rotation(
                     accounts,
                     leases,
                     exclude={active.account} | failed_warm_accounts,
+                    exclude_reasons={
+                        active.account: "当前 active，跳过",
+                        **{
+                            slug: "近期失败（warm 窗口内）"
+                            for slug in failed_warm_accounts
+                        },
+                    },
                     allow_t4=tier_fallback,
                 )
                 out.candidates = rows
@@ -2181,6 +2274,18 @@ def _plan_rotation(
                 exclude={warm.account}
                 | failed_warm_accounts
                 | {lease.account for lease in starting if lease.account},
+                exclude_reasons={
+                    warm.account: "同账号已有 STARTING 租约",
+                    **{
+                        slug: "近期失败（warm 窗口内）"
+                        for slug in failed_warm_accounts
+                    },
+                    **{
+                        lease.account: "同账号已有 STARTING 租约"
+                        for lease in starting
+                        if lease.account
+                    },
+                },
                 allow_t4=tier_fallback,
             )
             out.candidates = rows or out.candidates
@@ -2256,6 +2361,10 @@ def _plan_rotation(
         accounts,
         leases,
         exclude={active.account} | failed_warm_accounts,
+        exclude_reasons={
+            active.account: "当前 active，跳过",
+            **{slug: "近期失败（warm 窗口内）" for slug in failed_warm_accounts},
+        },
         allow_t4=tier_fallback,
     )
     out.candidates = rows
@@ -2311,6 +2420,9 @@ def _pool_replace_dead(
         accounts,
         leases,
         exclude=failed_accounts,
+        exclude_reasons={
+            slug: "池成员刚失败（窗口内）" for slug in failed_accounts
+        },
         allow_t4=tier_fallback_allowed(cfg, accounts, leases),
     )
     out.candidates = rows
@@ -2509,7 +2621,16 @@ def _pool_scale_out(
         for lease in leases
         if lease.role == ROLE_POOL and lease.status in (FAILED, LOST) and lease.account
     }
-    acc, rows = pick_account(now, cfg, accounts, leases, exclude=failed_pool_accounts)
+    acc, rows = pick_account(
+        now,
+        cfg,
+        accounts,
+        leases,
+        exclude=failed_pool_accounts,
+        exclude_reasons={
+            slug: "池成员刚失败（窗口内）" for slug in failed_pool_accounts
+        },
+    )
     if out is not None and rows:
         # 候选评估表回填给逐账号资格日志（pool_no_account 时排障用）。
         out.candidates = rows

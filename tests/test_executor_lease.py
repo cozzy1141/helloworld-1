@@ -1972,6 +1972,33 @@ class LeaseManagerTest(unittest.TestCase):
         self.assertEqual(self.rt.unassigns, [(TOKEN, "m-s-old")])
         self.assertTrue(self.store.find_lease("L-old")["unassigned"])
 
+    def test_terminal_converge_handles_lost_and_is_idempotent(self):
+        """lost 走同一收敛路径；已 unassigned 的行不会被重复释放。"""
+        now = time.time()
+        self._seed_terminal(
+            "L-lost",
+            status=el.LEASE_LOST,
+            created=now - 20000,
+            finished=now - 10000,
+        )
+        self.assertEqual(self.mgr._converge_terminal_leases(now), 1)
+        self.assertTrue(self.store.find_lease("L-lost")["unassigned"])
+        self.assertEqual(self.mgr._converge_terminal_leases(now), 0)
+        self.assertEqual(len(self.rt.unassigns), 1, "已收敛的终态行不得重复 unassign")
+
+    def test_terminal_converge_leaves_stopped_to_unassign_after_s(self):
+        """状态机边界：stopped 不归终态收敛管，仍由 plan 的 unassign_after_s 处理。"""
+        now = time.time()
+        self._seed_terminal(
+            "L-stop",
+            status=el.LEASE_STOPPED,
+            created=now - 20000,
+            finished=now - 10000,
+        )
+        self.assertEqual(self.mgr._converge_terminal_leases(now), 0)
+        self.assertEqual(self.rt.unassigns, [])
+        self.assertFalse(self.store.find_lease("L-stop").get("unassigned"))
+
 
 class ExecuteHeartbeatTest(unittest.TestCase):
     """execute_code 心跳：按间隔触发、trivial、绝不干扰 lane/探活/monitor。

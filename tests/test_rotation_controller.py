@@ -261,6 +261,43 @@ class ControllerTest(unittest.TestCase):
         self.assertIn("cooldown_s=120", text)
         self.assertIn("rotation eligibility stuck accounts=2 blocked=2", text)
 
+    def test_eligibility_log_lists_every_blocker_dimension(self):
+        """逐账号行必须输出**全部**卡点（cooldown/backoff/budget/…），不只第一项。"""
+        write_config(self.config_path, pool={"min_serving": 2}, budgets_enabled=True)
+        blocked = account_dicts("primary", "cozzy1141")
+        blocked[0]["cooldown_until"] = NOW + 120
+        blocked[0]["consecutive_failures"] = 3
+        mgr = FakeLeaseManager([])
+        ctl = self._controller(mgr, accounts_provider=lambda: blocked)
+        # primary 同时卡冷却 + starts/hours 预算；cozzy 同时卡启动退避 + 死亡冷却。
+        ctl._ledgers["primary"] = rot.UsageLedger(
+            buckets={int((NOW - 3600) // 3600): 86400.0},
+            starts=[NOW - 10.0] * 50,
+        )
+        ctl._backoff["cozzy1141"] = {"until": NOW + 300, "failures": 2}
+        ctl._death_backoff["cozzy1141"] = {"until": NOW + 600}
+        with self.assertLogs("colab_lab.rotation", level="WARNING") as logs:
+            ctl.tick(NOW)
+        text = "\n".join(logs.output)
+        primary = next(
+            line
+            for line in text.splitlines()
+            if "account=primary" in line and "rotation eligibility" in line
+        )
+        cozzy = next(
+            line
+            for line in text.splitlines()
+            if "account=cozzy1141" in line and "rotation eligibility" in line
+        )
+        self.assertIn("blockers=", primary)
+        self.assertIn("cooldown:120s", primary)
+        self.assertIn("budget_starts:", primary)
+        self.assertIn("budget_hours:", primary)
+        self.assertIn("backoff:300s", cozzy)
+        self.assertIn("death_backoff:600s", cozzy)
+        self.assertIn("blocker_items=", text)
+        self.assertIn("rotation eligibility stuck accounts=2 blocked=2", text)
+
     def test_eligibility_log_is_rate_limited_when_reason_unchanged(self):
         """同一组账号+原因在窗口内只输出一轮，避免每 tick 刷屏。"""
         write_config(self.config_path, pool={"min_serving": 2})
