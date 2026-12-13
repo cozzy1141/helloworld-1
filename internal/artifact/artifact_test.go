@@ -76,6 +76,72 @@ func TestEnsureFileIdempotentAndShaChecked(t *testing.T) {
 	}
 }
 
+func TestEnsureFileRepairsMissingExecBit(t *testing.T) {
+	// 回归：dest 内容 sha 已匹配但权限是 0644（旧版安装/带外 staging），
+	// ensure 不能只报 ok 就走，必须按清单 mode 补回可执行位。
+	dir := t.TempDir()
+	src := filepath.Join(dir, "adapter")
+	body := []byte("#!/bin/sh\necho ok\n")
+	if err := os.WriteFile(src, body, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sha := fileSHA(t, src)
+	dest := filepath.Join(dir, "bin", "adapter")
+	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dest, body, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m := &Manifest{
+		Version:  1,
+		CacheDir: filepath.Join(dir, "cache"),
+		Artifacts: []Spec{{
+			Name: "adapter", URL: "file://" + src, SHA256: sha,
+			Dest: dest, Kind: "file", Mode: "0755",
+		}},
+	}
+	script, err := EnsureScript(m, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := runSH(t, script)
+	if !strings.Contains(out, "ok adapter") {
+		t.Fatalf("内容已匹配时应复用并报 ok：%s", out)
+	}
+	st, err := os.Stat(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode().Perm()&0o111 == 0 {
+		t.Fatalf("file 工件落盘后应可执行，mode=%v", st.Mode())
+	}
+	if st.Mode().Perm() != 0o755 {
+		t.Fatalf("应按清单 mode 校正为 0755，实际 %v", st.Mode())
+	}
+}
+
+func TestAgentsManifestFileArtifactsAreExecutable(t *testing.T) {
+	// file 类工件是 adapter/CLI 本体，清单必须声明可执行位；否则新
+	// kernel 首次 ensure 就会落成 0644，lane 启动直接 code=126。
+	m, err := DefaultAgents()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range m.Artifacts {
+		if s.Kind != "file" {
+			continue
+		}
+		mode, err := parseMode(s.Mode)
+		if err != nil {
+			t.Fatalf("%s: %v", s.Name, err)
+		}
+		if mode&0o111 == 0 {
+			t.Errorf("file 工件 %s 的 mode=%s 没有可执行位", s.Name, s.Mode)
+		}
+	}
+}
+
 func TestEnsureTarAndLinks(t *testing.T) {
 	dir := t.TempDir()
 	tgz := filepath.Join(dir, "bun.tar.gz")
@@ -113,6 +179,22 @@ func TestEnsureTarAndLinks(t *testing.T) {
 	out = runSH(t, script)
 	if strings.Contains(out, "installed claude") {
 		t.Fatalf("第二次不应重装：%s", out)
+	}
+	// marker 命中后仍要按 chmod 清单校正执行位（旧解包可能被带外改成 0644）。
+	for _, name := range []string{"claude-agent-acp", "claude"} {
+		if err := os.Chmod(filepath.Join(dest, name), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out = runSH(t, script)
+	if strings.Contains(out, "installed claude") {
+		t.Fatalf("权限修复不应重装：%s", out)
+	}
+	for _, name := range []string{"claude-agent-acp", "claude"} {
+		st, err := os.Stat(filepath.Join(dest, name))
+		if err != nil || st.Mode().Perm()&0o111 == 0 {
+			t.Fatalf("%s 执行位应修复: %v %v", name, st, err)
+		}
 	}
 }
 

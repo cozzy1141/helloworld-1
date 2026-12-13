@@ -522,7 +522,15 @@ fetch() {
 }
 ensure_file() {
   name=$1; url=$2; sha=$3; dest=$4; mode=$5
-  if verify "$dest" "$sha"; then echo "ok $name $dest"; return 0; fi
+  if verify "$dest" "$sha"; then
+    # 内容命中不等于安装完成：旧版本/带外 staging 可能落盘成 0644。
+    # 每次 ensure 都按声明 mode 校正权限，避免可执行工件继续 code=126。
+    want=${mode#0}
+    have=$(stat -c %a "$dest" 2>/dev/null || echo "")
+    if [ "$have" != "$want" ]; then chmod "$mode" "$dest"; fi
+    echo "ok $name $dest"
+    return 0
+  fi
   fetch "$url" "$sha" || return $?
   mkdir -p "$(dirname "$dest")"
   cp -f "$CACHE/sha256/$sha" "$dest.tmp.$$"
@@ -533,7 +541,15 @@ ensure_file() {
 ensure_tar() {
   name=$1; url=$2; sha=$3; dest=$4; strip=$5; chmod_list=$6
   marker="$dest/.bridge-artifact-$name.sha256"
-  if [ -f "$marker" ] && [ "$(cat "$marker")" = "$sha" ]; then echo "ok $name $dest"; return 0; fi
+  if [ -f "$marker" ] && [ "$(cat "$marker")" = "$sha" ]; then
+    # 与 ensure_file 同理：解包标记命中也要重新落实可执行位。
+    for rel in $chmod_list; do
+      [ -e "$dest/$rel" ] || { echo "missing after unpack: $dest/$rel" >&2; return 4; }
+      chmod 0755 "$dest/$rel"
+    done
+    echo "ok $name $dest"
+    return 0
+  fi
   fetch "$url" "$sha" || return $?
   mkdir -p "$dest"
   work="$CACHE/.unpack.$$"
