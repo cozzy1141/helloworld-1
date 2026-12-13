@@ -1,0 +1,187 @@
+[
+ {
+  "name": "[desktop-1440] picker fully inside 1440x900 viewport",
+  "ok": true,
+  "detail": "{\"box\": {\"x\": 66.453125, \"y\": 486.8125, \"width\": 360, \"height\": 353.1875}, \"vp\": {\"width\": 1440, \"height\": 900}}"
+ },
+ {
+  "name": "[desktop-1440] picker is the topmost layer (no sidebar/banner clipping)",
+  "ok": true,
+  "detail": "{\"ok\": true, \"hits\": [{\"x\": 246, \"y\": 495, \"inside\": true, \"tag\": \"DIV.oa-model-search\"}, {\"x\": 246, \"y\": 663, \"inside\": true, \"tag\": \"BUTTON.oa-model-row\"}, {\"x\": 106, \"y\": 826, \"inside\": true, \"tag\": \"SPAN.oa-model-section-name\"}]}"
+ },
+ {
+  "name": "[desktop-1440] price hidden in rows, shown in hover title",
+  "ok": true,
+  "detail": "{\"rows\": 4, \"textHasPrice\": false, \"titles\": [\"deepseek/deepseek-flash · 2 个来源 · 入 $0.15 / 出 $0.60\", \"deepseek/deepseek-v4-flash · 3 个来源 · 入 $0.15 / 出 $0.60\", \"deepseek/deepseek-v4-flash-vision-exp · 2 个来源 · 入 $0.15 / 出 $0.60\"], \"sectionCount\": 5, \"expandedSections\": [{\"provider\": \"deepseek\", \"open\"…"
+ },
+ {
+  "name": "[desktop-1440] default view is collapsed to provider sections",
+  "ok": true,
+  "detail": "[{\"provider\": \"deepseek\", \"open\": \"true\", \"rows\": 4}, {\"provider\": \"openai\", \"open\": \"false\", \"rows\": 0}, {\"provider\": \"anthropic\", \"open\": \"false\", \"rows\": 0}, {\"provider\": \"google\", \"open\": \"false\", \"rows\": 0}, {\"provider\": \"openrouter\", \"open\": \"false\", \"rows\": 0}]"
+ },
+ {
+  "name": "[desktop-1440] search \"gpt-5.5\" filters the list",
+  "ok": true,
+  "detail": "{\"count\": 2, \"ids\": [\"openai/gpt-5.5\", \"openai/gpt-5.5-pro\"], \"duplicates\": [], \"allMatch\": true}"
+ },
+ {
+  "name": "[desktop-1440] near-duplicate variants collapse to one default row (openai/gpt-4o)",
+  "ok": true,
+  "detail": "{\"ids\": [\"openai/gpt-4o\", \"openai/gpt-4o-mini\"], \"mainFound\": true, \"mainLabel\": \"GPT-4o+6\", \"badge\": \"+6\"}"
+ },
+ {
+  "name": "[desktop-1440] other providers reachable via \"other sources\" disclosure",
+  "ok": true,
+  "detail": "{\"count\": 7, \"ids\": [\"openai/gpt-4o\", \"openai/gpt-4o-2024-08-06\", \"openai/gpt-4o-2024-11-20\", \"openrouter/openai/gpt-4o\", \"openrouter/openai/gpt-4o-2024-05-13\", \"openrouter/openai/gpt-4o-2024-08-06\", \"openrouter/openai/gpt-4o-2024-11-20\"]}"
+ },
+ {
+  "name": "[desktop-1440] selecting a searched model switches the active model",
+  "ok": true,
+  "detail": "{\"clicked\": \"anthropic/claude-opus-4-5\", \"after\": {\"menuOpen\": false, \"label\": \"claude-opus-4-5\", \"stored\": \"anthropic/claude-opus-4-5\"}}"
+ },
+ {
+  "name": "[desktop-1440] recently used model is pinned at the top and marked active",
+  "ok": true,
+  "detail": "{\"present\": true, \"ids\": [\"anthropic/claude-opus-4-5\"], \"active\": \"anthropic/claude-opus-4-5\", \"recentFirst\": true}"
+ },
+ {
+  "name": "[desktop-1440] star adds the model to the pinned 收藏 section",
+  "ok": true,
+  "detail": "{\"section\": true, \"ids\": [\"anthropic/claude-opus-4-5\"], \"stored\": [\"anthropic/claude-opus-4-5\"]}"
+ },
+ {
+  "name": "[desktop-1440] picker stays fully visible with the right panel open",
+  "ok": true,
+  "detail": "{\"box\": {\"x\": 133.4375, \"y\": 400, \"width\": 360, \"height\": 440}, \"hits\": [{\"x\": 313, \"y\": 408, \"inside\": true, \"tag\": \"DIV.oa-model-search\"}, {\"x\": 313, \"y\": 620, \"inside\": true, \"tag\": \"BUTTON.oa-model-section-head\"}, {\"x\": 173, \"y\": 826, \"inside\": true, \"tag\": \"SPAN.oa-model-name\"}]}"
+ },
+ {
+  "name": "[desktop-1440] model list scrolls inside the menu",
+  "ok": true,
+  "detail": "{\"ok\": true, \"before\": 0, \"after\": 274, \"pageScrolled\": false, \"scrollHeight\": 670, \"clientHeight\": 396}"
+ },
+ {
+  "name": "[desktop-1280] picker fully inside 1280x800 viewport",
+  "ok": true,
+  "detail": "{\"box\": {\"x\": 66.453125, \"y\": 386.8125, \"width\": 360, \"height\": 353.1875}, \"vp\": {\"width\": 1280, \"height\": 800}}"
+ },
+ {
+  "name": "[desktop-1280] picker is the topmost layer (no sidebar/banner clipping)",
+  "ok": true,
+  "detail": "{\"ok\": true, \"hits\": [{\"x\": 246, \"y\": 395, \"inside\": true, \"tag\": \"DIV.oa-model-search\"}, {\"x\": 246, \"y\": 563, \"inside\": true, \"tag\": \"BUTTON.oa-model-row\"}, {\"x\": 106, \"y\": 726, \"inside\": true, \"tag\": \"SPAN.oa-model-section-name\"}]}"
+ },
+ {
+  "name": "[desktop-1280] price hidden in rows, shown in hover title",
+  "ok": true,
+  "detail": "{\"rows\": 4, \"textHasPrice\": false, \"titles\": [\"deepseek/deepseek-flash · 2 个来源 · 入 $0.15 / 出 $0.60\", \"deepseek/deepseek-v4-flash · 3 个来源 · 入 $0.15 / 出 $0.60\", \"deepseek/deepseek-v4-flash-vision-exp · 2 个来源 · 入 $0.15 / 出 $0.60\"], \"sectionCount\": 5, \"expandedSections\": [{\"provider\": \"deepseek\", \"open\"…"
+ },
+ {
+  "name": "[desktop-1280] default view is collapsed to provider sections",
+  "ok": true,
+  "detail": "[{\"provider\": \"deepseek\", \"open\": \"true\", \"rows\": 4}, {\"provider\": \"openai\", \"open\": \"false\", \"rows\": 0}, {\"provider\": \"anthropic\", \"open\": \"false\", \"rows\": 0}, {\"provider\": \"google\", \"open\": \"false\", \"rows\": 0}, {\"provider\": \"openrouter\", \"open\": \"false\", \"rows\": 0}]"
+ },
+ {
+  "name": "[desktop-1280] search \"gpt-5.5\" filters the list",
+  "ok": true,
+  "detail": "{\"count\": 2, \"ids\": [\"openai/gpt-5.5\", \"openai/gpt-5.5-pro\"], \"duplicates\": [], \"allMatch\": true}"
+ },
+ {
+  "name": "[desktop-1280] near-duplicate variants collapse to one default row (openai/gpt-4o)",
+  "ok": true,
+  "detail": "{\"ids\": [\"openai/gpt-4o\", \"openai/gpt-4o-mini\"], \"mainFound\": true, \"mainLabel\": \"GPT-4o+6\", \"badge\": \"+6\"}"
+ },
+ {
+  "name": "[desktop-1280] other providers reachable via \"other sources\" disclosure",
+  "ok": true,
+  "detail": "{\"count\": 7, \"ids\": [\"openai/gpt-4o\", \"openai/gpt-4o-2024-08-06\", \"openai/gpt-4o-2024-11-20\", \"openrouter/openai/gpt-4o\", \"openrouter/openai/gpt-4o-2024-05-13\", \"openrouter/openai/gpt-4o-2024-08-06\", \"openrouter/openai/gpt-4o-2024-11-20\"]}"
+ },
+ {
+  "name": "[desktop-1280] selecting a searched model switches the active model",
+  "ok": true,
+  "detail": "{\"clicked\": \"anthropic/claude-opus-4-5\", \"after\": {\"menuOpen\": false, \"label\": \"claude-opus-4-5\", \"stored\": \"anthropic/claude-opus-4-5\"}}"
+ },
+ {
+  "name": "[desktop-1280] recently used model is pinned at the top and marked active",
+  "ok": true,
+  "detail": "{\"present\": true, \"ids\": [\"anthropic/claude-opus-4-5\"], \"active\": \"anthropic/claude-opus-4-5\", \"recentFirst\": true}"
+ },
+ {
+  "name": "[desktop-1280] star adds the model to the pinned 收藏 section",
+  "ok": true,
+  "detail": "{\"section\": true, \"ids\": [\"anthropic/claude-opus-4-5\"], \"stored\": [\"anthropic/claude-opus-4-5\"]}"
+ },
+ {
+  "name": "[desktop-1280] picker stays fully visible with the right panel open",
+  "ok": true,
+  "detail": "{\"box\": {\"x\": 133.4375, \"y\": 300, \"width\": 360, \"height\": 440}, \"hits\": [{\"x\": 313, \"y\": 308, \"inside\": true, \"tag\": \"DIV.oa-model-search\"}, {\"x\": 313, \"y\": 520, \"inside\": true, \"tag\": \"BUTTON.oa-model-section-head\"}, {\"x\": 173, \"y\": 726, \"inside\": true, \"tag\": \"SPAN.oa-model-name\"}]}"
+ },
+ {
+  "name": "[desktop-1280] model list scrolls inside the menu",
+  "ok": true,
+  "detail": "{\"ok\": true, \"before\": 0, \"after\": 274, \"pageScrolled\": false, \"scrollHeight\": 670, \"clientHeight\": 396}"
+ },
+ {
+  "name": "[narrow-540] picker fully inside 540x720 viewport",
+  "ok": true,
+  "detail": "{\"box\": {\"x\": 12, \"y\": 310.8125, \"width\": 360, \"height\": 353.1875}, \"vp\": {\"width\": 540, \"height\": 720}}"
+ },
+ {
+  "name": "[narrow-540] picker is the topmost layer (no sidebar/banner clipping)",
+  "ok": true,
+  "detail": "{\"ok\": true, \"hits\": [{\"x\": 192, \"y\": 319, \"inside\": true, \"tag\": \"DIV.oa-model-search\"}, {\"x\": 192, \"y\": 487, \"inside\": true, \"tag\": \"BUTTON.oa-model-row\"}, {\"x\": 52, \"y\": 650, \"inside\": true, \"tag\": \"SPAN.oa-model-section-name\"}]}"
+ },
+ {
+  "name": "[narrow-540] price hidden in rows, shown in hover title",
+  "ok": true,
+  "detail": "{\"rows\": 4, \"textHasPrice\": false, \"titles\": [\"deepseek/deepseek-flash · 2 个来源 · 入 $0.15 / 出 $0.60\", \"deepseek/deepseek-v4-flash · 3 个来源 · 入 $0.15 / 出 $0.60\", \"deepseek/deepseek-v4-flash-vision-exp · 2 个来源 · 入 $0.15 / 出 $0.60\"], \"sectionCount\": 5, \"expandedSections\": [{\"provider\": \"deepseek\", \"open\"…"
+ },
+ {
+  "name": "[narrow-540] default view is collapsed to provider sections",
+  "ok": true,
+  "detail": "[{\"provider\": \"deepseek\", \"open\": \"true\", \"rows\": 4}, {\"provider\": \"openai\", \"open\": \"false\", \"rows\": 0}, {\"provider\": \"anthropic\", \"open\": \"false\", \"rows\": 0}, {\"provider\": \"google\", \"open\": \"false\", \"rows\": 0}, {\"provider\": \"openrouter\", \"open\": \"false\", \"rows\": 0}]"
+ },
+ {
+  "name": "[narrow-540] search \"gpt-5.5\" filters the list",
+  "ok": true,
+  "detail": "{\"count\": 2, \"ids\": [\"openai/gpt-5.5\", \"openai/gpt-5.5-pro\"], \"duplicates\": [], \"allMatch\": true}"
+ },
+ {
+  "name": "[narrow-540] near-duplicate variants collapse to one default row (openai/gpt-4o)",
+  "ok": true,
+  "detail": "{\"ids\": [\"openai/gpt-4o\", \"openai/gpt-4o-mini\"], \"mainFound\": true, \"mainLabel\": \"GPT-4o+6\", \"badge\": \"+6\"}"
+ },
+ {
+  "name": "[narrow-540] other providers reachable via \"other sources\" disclosure",
+  "ok": true,
+  "detail": "{\"count\": 7, \"ids\": [\"openai/gpt-4o\", \"openai/gpt-4o-2024-08-06\", \"openai/gpt-4o-2024-11-20\", \"openrouter/openai/gpt-4o\", \"openrouter/openai/gpt-4o-2024-05-13\", \"openrouter/openai/gpt-4o-2024-08-06\", \"openrouter/openai/gpt-4o-2024-11-20\"]}"
+ },
+ {
+  "name": "[narrow-540] selecting a searched model switches the active model",
+  "ok": true,
+  "detail": "{\"clicked\": \"anthropic/claude-opus-4-5\", \"after\": {\"menuOpen\": false, \"label\": \"claude-opus-4-5\", \"stored\": \"anthropic/claude-opus-4-5\"}}"
+ },
+ {
+  "name": "[narrow-540] recently used model is pinned at the top and marked active",
+  "ok": true,
+  "detail": "{\"present\": true, \"ids\": [\"anthropic/claude-opus-4-5\"], \"active\": \"anthropic/claude-opus-4-5\", \"recentFirst\": true}"
+ },
+ {
+  "name": "[narrow-540] star adds the model to the pinned 收藏 section",
+  "ok": true,
+  "detail": "{\"section\": true, \"ids\": [\"anthropic/claude-opus-4-5\"], \"stored\": [\"anthropic/claude-opus-4-5\"]}"
+ },
+ {
+  "name": "[narrow-540] picker stays fully visible with the right panel open",
+  "ok": true,
+  "detail": "{\"box\": {\"x\": 12, \"y\": 224, \"width\": 360, \"height\": 440}, \"hits\": [{\"x\": 192, \"y\": 232, \"inside\": true, \"tag\": \"DIV.oa-model-search\"}, {\"x\": 192, \"y\": 444, \"inside\": true, \"tag\": \"BUTTON.oa-model-section-head\"}, {\"x\": 52, \"y\": 650, \"inside\": true, \"tag\": \"SPAN.oa-model-name\"}]}"
+ },
+ {
+  "name": "[narrow-540] model list scrolls inside the menu",
+  "ok": true,
+  "detail": "{\"ok\": true, \"before\": 0, \"after\": 274, \"pageScrolled\": false, \"scrollHeight\": 670, \"clientHeight\": 396}"
+ },
+ {
+  "name": "[narrow-540x420] picker flips into the viewport instead of clipping",
+  "ok": true,
+  "detail": "{\"box\": {\"x\": 12, \"y\": 12, \"width\": 360, \"height\": 352}, \"vp\": {\"width\": 540, \"height\": 420}}"
+ }
+]
