@@ -1,0 +1,303 @@
+{
+  "generatedAt": "2026-12-13T19:02:43.366Z",
+  "esbuildVersion": "0.28.2",
+  "bundles": {
+    "root": {
+      "files": 1,
+      "rawBytes": 120284,
+      "gzipBytes": 37217,
+      "topPackages": {
+        "@earendil-works/pi-ai": {
+          "bytes": 57013,
+          "percent": 47.4
+        },
+        "@earendil-works/pi-schema": {
+          "bytes": 55626,
+          "percent": 46.2
+        },
+        "partial-json": {
+          "bytes": 3784,
+          "percent": 3.1
+        },
+        "@earendil-works/pi-telemetry": {
+          "bytes": 763,
+          "percent": 0.6
+        },
+        "(app)": {
+          "bytes": 0,
+          "percent": 0
+        }
+      },
+      "piAiPresent": true,
+      "piAiBytes": 57013
+    },
+    "models": {
+      "files": 1,
+      "rawBytes": 27328,
+      "gzipBytes": 8547,
+      "topPackages": {
+        "@earendil-works/pi-ai": {
+          "bytes": 26336,
+          "percent": 96.4
+        },
+        "@earendil-works/pi-telemetry": {
+          "bytes": 754,
+          "percent": 2.8
+        },
+        "(app)": {
+          "bytes": 0,
+          "percent": 0
+        }
+      },
+      "piAiPresent": true,
+      "piAiBytes": 26336
+    },
+    "compat": {
+      "files": 1,
+      "rawBytes": 2334191,
+      "gzipBytes": 382488,
+      "topPackages": {
+        "@earendil-works/pi-ai": {
+          "bytes": 1213266,
+          "percent": 52
+        },
+        "@google/genai": {
+          "bytes": 445514,
+          "percent": 19.1
+        },
+        "openai": {
+          "bytes": 405669,
+          "percent": 17.4
+        },
+        "@anthropic-ai/sdk": {
+          "bytes": 185648,
+          "percent": 8
+        },
+        "@earendil-works/pi-schema": {
+          "bytes": 55937,
+          "percent": 2.4
+        },
+        "standardwebhooks": {
+          "bytes": 13348,
+          "percent": 0.6
+        },
+        "partial-json": {
+          "bytes": 3878,
+          "percent": 0.2
+        },
+        "retry": {
+          "bytes": 3541,
+          "percent": 0.2
+        },
+        "p-retry": {
+          "bytes": 1041,
+          "percent": 0
+        },
+        "@earendil-works/pi-telemetry": {
+          "bytes": 862,
+          "percent": 0
+        },
+        "(app)": {
+          "bytes": 0,
+          "percent": 0
+        }
+      },
+      "piAiPresent": true,
+      "piAiBytes": 1213266
+    },
+    "root+openai-provider": {
+      "files": 1,
+      "rawBytes": 512834,
+      "gzipBytes": 117885,
+      "topPackages": {
+        "openai": {
+          "bytes": 402292,
+          "percent": 78.4
+        },
+        "@earendil-works/pi-ai": {
+          "bytes": 104851,
+          "percent": 20.4
+        },
+        "partial-json": {
+          "bytes": 3817,
+          "percent": 0.7
+        },
+        "@earendil-works/pi-telemetry": {
+          "bytes": 860,
+          "percent": 0.2
+        },
+        "(app)": {
+          "bytes": 0,
+          "percent": 0
+        }
+      },
+      "piAiPresent": true,
+      "piAiBytes": 104851
+    },
+    "lane-entry": {
+      "files": 1,
+      "rawBytes": 2264201,
+      "gzipBytes": 361213,
+      "topPackages": {
+        "@earendil-works/pi-ai": {
+          "bytes": 1200173,
+          "percent": 53
+        },
+        "@google/genai": {
+          "bytes": 445514,
+          "percent": 19.7
+        },
+        "openai": {
+          "bytes": 405393,
+          "percent": 17.9
+        },
+        "@anthropic-ai/sdk": {
+          "bytes": 185648,
+          "percent": 8.2
+        },
+        "standardwebhooks": {
+          "bytes": 13348,
+          "percent": 0.6
+        },
+        "partial-json": {
+          "bytes": 3878,
+          "percent": 0.2
+        },
+        "retry": {
+          "bytes": 3541,
+          "percent": 0.2
+        },
+        "(app)": {
+          "bytes": 3333,
+          "percent": 0.1
+        },
+        "p-retry": {
+          "bytes": 1041,
+          "percent": 0
+        },
+        "@earendil-works/pi-telemetry": {
+          "bytes": 862,
+          "percent": 0
+        }
+      },
+      "piAiPresent": true,
+      "piAiBytes": 1200173
+    }
+  },
+  "boundaries": {
+    "pi-ai/oauth": {
+      "bundlesInBrowser": true,
+      "errors": []
+    },
+    "pi-ai/bun-oauth": {
+      "bundlesInBrowser": false,
+      "errors": [
+        "Could not resolve \"node:http\"",
+        "Could not resolve \"node:crypto\"",
+        "Could not resolve \"node:http\"",
+        "Could not resolve \"node:crypto\""
+      ]
+    },
+    "pi-ai/session-resources": {
+      "bundlesInBrowser": true,
+      "errors": []
+    }
+  },
+  "inventory": {
+    "nodeSpecifierHits": [
+      {
+        "file": "auth/oauth/callback-server.js",
+        "specifier": "node:http"
+      },
+      {
+        "file": "auth/oauth/openai-chatgpt.js",
+        "specifier": "node:crypto"
+      },
+      {
+        "file": "auth/oauth/openai-chatgpt.js",
+        "specifier": "node:http"
+      },
+      {
+        "file": "cli.js",
+        "specifier": "node:crypto"
+      },
+      {
+        "file": "cli.js",
+        "specifier": "node:fs"
+      },
+      {
+        "file": "cli.js",
+        "specifier": "node:readline"
+      },
+      {
+        "file": "utils/provider-env.js",
+        "specifier": "node:fs"
+      }
+    ],
+    "piAiDependencies": [
+      {
+        "name": "@anthropic-ai/sdk",
+        "nodeOnlyDeclared": false,
+        "installed": true
+      },
+      {
+        "name": "@aws-sdk/client-bedrock-runtime",
+        "nodeOnlyDeclared": false,
+        "installed": true
+      },
+      {
+        "name": "@aws-sdk/credential-provider-node",
+        "nodeOnlyDeclared": true,
+        "installed": true
+      },
+      {
+        "name": "@earendil-works/pi-schema",
+        "nodeOnlyDeclared": false,
+        "installed": true
+      },
+      {
+        "name": "@earendil-works/pi-telemetry",
+        "nodeOnlyDeclared": false,
+        "installed": true
+      },
+      {
+        "name": "@google/genai",
+        "nodeOnlyDeclared": false,
+        "installed": true
+      },
+      {
+        "name": "@smithy/node-http-handler",
+        "nodeOnlyDeclared": true,
+        "installed": true
+      },
+      {
+        "name": "http-proxy-agent",
+        "nodeOnlyDeclared": true,
+        "installed": true
+      },
+      {
+        "name": "https-proxy-agent",
+        "nodeOnlyDeclared": true,
+        "installed": true
+      },
+      {
+        "name": "openai",
+        "nodeOnlyDeclared": false,
+        "installed": true
+      },
+      {
+        "name": "partial-json",
+        "nodeOnlyDeclared": false,
+        "installed": true
+      }
+    ],
+    "guardedNodeOnlyFiles": [
+      "dist/env-api-keys.js (dynamic import of node:fs/os/path, guarded by typeof process.versions.node/bun)",
+      "dist/auth/context.js (dynamic node:fs/promises + node:os, guarded)",
+      "dist/utils/provider-env.js (require('node:fs') only inside the Bun-sandbox branch)",
+      "dist/auth/oauth/load.js (variable-specifier import so bundlers skip node:http/node:crypto OAuth flows)",
+      "dist/api/openai-codex-responses.js (process.getBuiltinModule('node:zlib') guarded; browser fallback)",
+      "dist/cli.js (node:fs/readline/crypto, Node-only CLI entrypoint, not in browser graph)"
+    ]
+  }
+}

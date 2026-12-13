@@ -1,0 +1,51 @@
+vite v5.4.21 building for production...
+transforming...
+✓ 660 modules transformed.
+rendering chunks...
+computing gzip size...
+../../../../tmp/lane-oa-piai/dist-piai/.vite/manifest.json                                                 18.76 kB │ gzip:  1.73 kB
+../../../../tmp/lane-oa-piai/dist-piai/assets/piai-verify-session-resources-BMrsRydE.js                     0.08 kB │ gzip:  0.10 kB
+../../../../tmp/lane-oa-piai/dist-piai/assets/piai-verify-openai-prompt-cache-h_V5PL7P.js                   0.12 kB │ gzip:  0.13 kB
+../../../../tmp/lane-oa-piai/dist-piai/assets/piai-verify-sanitize-unicode-cmozpu7l.js                      0.13 kB │ gzip:  0.11 kB
+../../../../tmp/lane-oa-piai/dist-piai/assets/piai-verify-headers-DMWbYUcb.js                               0.30 kB │ gzip:  0.22 kB
+../../../../tmp/lane-oa-piai/dist-piai/assets/piai-verify-hash-DMDecQcg.js                                  0.35 kB │ gzip:  0.23 kB
+../../../../tmp/lane-oa-piai/dist-piai/assets/piai-verify-github-copilot-headers-CrHPofPv.js                0.45 kB │ gzip:  0.27 kB
+../../../../tmp/lane-oa-piai/dist-piai/assets/piai-verify-abort-signals-gAsGPjl-.js                         0.46 kB │ gzip:  0.28 kB
+../../../../tmp/lane-oa-piai/dist-piai/assets/piai-verify-openrouter-finish-reason-B-VQjVdQ.js              0.53 kB │ gzip:  0.32 kB
+../../../../tmp/lane-oa-piai/dist-piai/assets/piai-verify-openrouter-cost-Dn0t07DV.js                       0.61 kB │ gzip:  0.30 kB
+../../../../tmp/lane-oa-piai/dist-piai/assets/piai-verify-classifier-shared-kBgmD_ag.js                     0.78 kB │ gzip:  0.42 kB
+../../../../tmp/lane-oa-piai/dist-piai/assets/piai-verify-node.browser-DL-7oOCO.js                          0.80 kB │ gzip:  0.44 kB
+../../../../tmp/lane-oa-piai/dist-piai/assets/piai-verify-typesafe-system-one-CGPqCcTJ.js                   0.83 kB │ gzip:  0.48 kB
+../../../../tmp/lane-oa-piai/dist-piai/assets/piai-verify-sse-DuWgwGsi.js                                   1.19 kB │ gzip:  0.53 kB
+../../../../tmp/lane-oa-piai/dist-piai/assets/piai-verify-cloudflare-workers-ai-system-one-BQE_xXU5.js      1.36 kB │ gzip:  0.71 kB
+../../../../tmp/lane-oa-piai/dist-piai/assets/piai-verify-openrouter-images-shared-Bf28cSnn.js              1.45 kB │ gzip:  0.72 kB
+../../../../tmp/lane-oa-piai/dist-piai/assets/piai-verify-provider-retry-CBlTfVZ_.js                        1.67 kB │ gzip:  0.83 kB
+../../../../tmp/lane-oa-piai/dist-piai/assets/piai-verify-error-body-D-oPYURI.js                            1.85 kB │ gzip:  0.77 kB
+../../../../tmp/lane-oa-piai/dist-piai/assets/piai-verify-pi-image-CQurjVVL.js                              1.96 kB │ gzip:  0.88 kB
+../../../../tmp/lane-oa-piai/dist-piai/assets/piai-verify-openrouter-images-D8jUb6o3.js                     2.01 kB │ gzip:  1.01 kB
+../../../../tmp/lane-oa-piai/dist-piai/assets/piai-verify-openrouter-chat-images-Q8cdqyot.js                2.33 kB │ gzip:  1.11 kB
+../../../../tmp/lane-oa-piai/dist-piai/assets/piai-verify-json-request-IHDydAk-.js                          2.36 kB │ gzip:  1.07 kB
+../../../../tmp/lane-oa-piai/dist-piai/assets/piai-verify-node.browser-DyyclZFO.js                          2.37 kB │ gzip:  0.90 kB
+../../../../tmp/lane-oa-piai/dist-piai/assets/piai-verify-pi-decision-utR3dGQQ.js                           2.89 kB │ gzip:  1.13 kB
+../../../../tmp/lane-oa-piai/dist-piai/assets/piai-verify-system-one-shared-DkpMREgI.js                     3.25 kB │ gzip:  1.37 kB
+../../../../tmp/lane-oa-piai/dist-piai/assets/piai-verify-openai-decisions-Nx-cL3jo.js                      3.44 kB │ gzip:  1.43 kB
+../../../../tmp/lane-oa-piai/dist-piai/assets/piai-verify-pi-messages-BmC08PtX.js                           5.38 kB │ gzip:  2.15 kB
+../../../../tmp/lane-oa-piai/dist-piai/assets/piai-verify-google-generative-ai-Dldx94m0.js                  5.89 kB │ gzip:  2.16 kB
+../../../../tmp/lane-oa-piai/dist-piai/assets/piai-verify-azure-openai-responses-Bg41tyy-.js                6.60 kB │ gzip:  2.79 kB
+../../../../tmp/lane-oa-piai/dist-piai/assets/piai-verify-google-vertex-CORGJEu4.js                         6.98 kB │ gzip:  2.61 kB
+../../../../tmp/lane-oa-piai/dist-piai/assets/piai-verify-openai-responses-BvFttclQ.js                      7.23 kB │ gzip:  2.84 kB
+../../../../tmp/lane-oa-piai/dist-piai/assets/piai-verify-transform-messages-D_p6q-Af.js                   10.08 kB │ gzip:  3.73 kB
+../../../../tmp/lane-oa-piai/dist-piai/assets/piai-verify-mistral-conversations-WdCqliVh.js                12.11 kB │ gzip:  4.50 kB
+../../../../tmp/lane-oa-piai/dist-piai/assets/piai-verify-openai-responses-shared-BwBYCHz6.js              14.08 kB │ gzip:  4.65 kB
+../../../../tmp/lane-oa-piai/dist-piai/assets/piai-verify-openai-codex-responses-B5PKEJsn.js               22.75 kB │ gzip:  8.38 kB
+../../../../tmp/lane-oa-piai/dist-piai/assets/piai-verify-openai-completions-DtvKgRRQ.js                   25.26 kB │ gzip:  7.82 kB
+../../../../tmp/lane-oa-piai/dist-piai/assets/piai-verify-anthropic-messages-CAudtL_J.js                  217.67 kB │ gzip: 58.25 kB
+../../../../tmp/lane-oa-piai/dist-piai/assets/piai-verify-client-xTlmAsem.js                              396.01 kB │ gzip: 86.89 kB
+../../../../tmp/lane-oa-piai/dist-piai/assets/piai-verify-google-shared-ZXAXnrUQ.js                       472.71 kB │ gzip: 89.67 kB
+../../../../tmp/lane-oa-piai/dist-piai/assets/piai-verify-DbpxqBQh.js                                   1,045.20 kB │ gzip: 86.12 kB
+
+(!) Some chunks are larger than 500 kB after minification. Consider:
+- Using dynamic import() to code-split the application
+- Use build.rollupOptions.output.manualChunks to improve chunking: https://rollupjs.org/configuration-options/#output-manualchunks
+- Adjust chunk size limit for this warning via build.chunkSizeWarningLimit.
+✓ built in 34.72s
