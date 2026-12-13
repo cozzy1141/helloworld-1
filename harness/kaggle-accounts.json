@@ -2,6 +2,12 @@
   "version": 1,
   "note": "Kaggle 账号与预算。token 只写路径，永不写值；默认只用 balsercamps（P0 三并发实测通过）。cozzy1146 出站全挂，保留但禁用。",
   "max_starts_per_day": 10,
+  "lease": {
+    "successor_lead_s": 21600,
+    "successor_lead_adaptive": true,
+    "successor_lead_margin_s": 900,
+    "successor_lead_alert_s": 3600
+  },
   "accounts": [
     {
       "slug": "balsercamps",

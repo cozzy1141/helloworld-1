@@ -191,6 +191,10 @@ def make_ctrl(
     sleep=None,
     monotonic=None,
     relay_health_probe=None,
+    successor_lead_s: int | None = None,
+    successor_lead_adaptive: bool | None = None,
+    successor_lead_margin_s: int | None = None,
+    successor_lead_alert_s: int | None = None,
 ):
     accounts = (
         accounts
@@ -213,6 +217,16 @@ def make_ctrl(
         nonce_dataset_delete_grace_s=nonce_dataset_delete_grace_s,
         max_starts_per_day=max_starts,
         bootstrap_path=str(ROOT / "kaggle" / "bootstrap.py"),
+        **{
+            key: value
+            for key, value in (
+                ("successor_lead_s", successor_lead_s),
+                ("successor_lead_adaptive", successor_lead_adaptive),
+                ("successor_lead_margin_s", successor_lead_margin_s),
+                ("successor_lead_alert_s", successor_lead_alert_s),
+            )
+            if value is not None
+        },
     )
     api = FakeApi()
     issuer = FakeIssuer()
@@ -1973,3 +1987,142 @@ def test_five_slots_publish_unique_names_and_per_slot_health(tmp_path, capsys):
     err = capsys.readouterr().err
     assert "health_ok=False" in err
     assert "kaggle-balsercamps-3" in err, "health 日志必须能定位到具体槽位"
+
+
+# ── 后继提前推送 lead time（2026-12-13 问题 #45） ────────────────────────
+#
+# 背景：queue_latency 实测 4.6–5.4h（p95 5.4h），旧策略只在 retire 之后才 push
+# successor，4 个 active 集中到期时接续缺口 = queue 时长。新策略：active 进入
+# expires-6h 窗口就提前推，同槽已有 starting successor 不重复推，推不出去打
+# ALERT（同槽每小时一条）。
+
+
+def test_successor_lead_default_is_six_hours_and_cannot_go_below():
+    cfg = kl.KaggleLeaseConfig()
+    assert kl.SUCCESSOR_LEAD_MIN_S == 6 * 3600
+    assert kl.DEFAULT_SUCCESSOR_LEAD_S == 6 * 3600
+    assert cfg.successor_lead_s == 6 * 3600
+    assert cfg.successor_lead_alert_s == 3600
+    # 配置写小了（历史 1h）也按 6h 下限执行，绝不退回“退休后才推”。
+    assert kl.clamp_successor_lead_s(3600) == 6 * 3600
+    assert kl.clamp_successor_lead_s(0) == 6 * 3600
+    assert kl.clamp_successor_lead_s("bogus") == 6 * 3600
+    assert kl.clamp_successor_lead_s(10 * 3600) == 10 * 3600
+
+
+def test_successor_lead_configurable_via_accounts_file_and_env(tmp_path, monkeypatch):
+    path = tmp_path / "accounts.json"
+    path.write_text(
+        json.dumps({"lease": {"successor_lead_s": 3600, "successor_lead_adaptive": False}})
+    )
+    cfg = kl.load_lease_config(path)
+    assert cfg.successor_lead_s == 6 * 3600, "低于下限应被夹到 6h"
+    assert cfg.successor_lead_adaptive is False
+    path.write_text(json.dumps({"lease": {"successor_lead_s": 28800}}))
+    assert kl.load_lease_config(path).successor_lead_s == 28800
+    # 仓内账号配置显式带 lease 旋钮（部署默认值可核对；先于 env 断言，避免 env 污染）。
+    repo = kl.load_lease_config(ROOT / "harness" / "kaggle-accounts.json")
+    assert repo.successor_lead_s == 6 * 3600
+    monkeypatch.setenv("KAGGLE_SUCCESSOR_LEAD_S", "32400")
+    assert kl.load_lease_config(path).successor_lead_s == 32400
+
+
+def test_adaptive_lead_uses_queue_p95_but_never_below_six_hours():
+    # 实测 p95 5.4h + 15min 余量 < 6h：仍取 6h 下限。
+    lead, detail = kl.adaptive_successor_lead_s(6 * 3600, [int(5.4 * 3600)] * 5)
+    assert lead == 6 * 3600
+    assert detail["p95_s"] == int(5.4 * 3600)
+    assert detail["source"] == "config"
+    # p95 涨到 7h：自适应抬到 7h+15min，仍不低于 6h。
+    lead, detail = kl.adaptive_successor_lead_s(6 * 3600, [7 * 3600] * 5)
+    assert lead == 7 * 3600 + kl.DEFAULT_SUCCESSOR_LEAD_MARGIN_S
+    assert detail["adaptive"] is True
+    # 样本不足：只用配置值/下限。
+    lead, detail = kl.adaptive_successor_lead_s(6 * 3600, [7 * 3600])
+    assert lead == 6 * 3600 and detail["samples"] == 1
+
+
+def test_lead_successor_pushed_six_hours_before_expiry(tmp_path):
+    acct = make_account(tmp_path, max_concurrent=2)
+    ctrl, api, _ = make_ctrl(tmp_path, [acct])
+    ctrl.cfg.provisioning = False  # 隔离 lead 推送，不让 _ensure_pool 先填空槽
+    rec = _active_lease_in_slot(ctrl, 0)
+    pushes = len(api.pushed)
+    # 距离到期还有 6h+1min：不在窗口，不 push。
+    ctrl.reconcile(now=rec["expires_at"] - 6 * 3600 - 60)
+    assert len(api.pushed) == pushes
+    # 进入 6h 窗口（剩 6h-1s）：提前 push successor。
+    now = rec["expires_at"] - 6 * 3600 + 1
+    ctrl.reconcile(now=now)
+    assert len(api.pushed) == pushes + 1
+    pred = ctrl.store.get(rec["id"])
+    assert pred["lead_successor_ref"]
+    assert pred["lead_successor_at"] == int(now)
+    succ = ctrl.store.get(pred["lead_successor_ref"])
+    assert succ["status"] == kl.LEASE_STARTING
+    assert succ["predecessor"] == pred["id"]
+    assert succ["slot"] == 1, "提前推送使用空闲槽，不抢 active 的槽"
+    # 快照暴露 lead 策略 + 每槽窗口状态，供部署后扫描核验 gate。
+    snap = ctrl.snapshot(now=now)
+    assert snap["successor_lead"]["effective_s"] == 6 * 3600
+    row = [r for r in snap["leases"] if r["id"] == pred["id"]][0]
+    assert row["in_lead_window"] is True
+    assert row["has_live_successor"] is True
+
+
+def test_lead_successor_not_repeated_when_slot_already_has_starting_successor(tmp_path):
+    acct = make_account(tmp_path, max_concurrent=2)
+    ctrl, api, _ = make_ctrl(tmp_path, [acct])
+    ctrl.cfg.provisioning = False
+    rec = _active_lease_in_slot(ctrl, 0)
+    # 同槽已有 starting successor（另一槽、predecessor 指向该 active）。
+    succ = ctrl._start_lease(acct, T0 - 60, slot=1, predecessor=rec)
+    assert succ is not None and succ["status"] == kl.LEASE_STARTING
+    pushes = len(api.pushed)
+    now = rec["expires_at"] - 6 * 3600 + 1
+    ctrl.reconcile(now=now)
+    assert len(api.pushed) == pushes, "已有 starting successor 不得重复推"
+    # 退休时同样不重复推：接班直接复用已启动的后继。
+    ctrl._retire(ctrl.store.get(rec["id"]), "session_max", now, lost=False)
+    dead = ctrl.store.get(rec["id"])
+    assert dead["successor_needed"] is False
+    assert dead["successor_reused"] is True
+    assert dead["successor_ref"] == succ["id"]
+    ctrl.reconcile(now=now + 60)
+    assert len(api.pushed) == pushes, "退休后也不得二次 push"
+
+
+def test_lead_alert_fires_once_per_slot_per_hour(tmp_path, capsys):
+    acct = make_account(tmp_path, max_concurrent=1)  # 满并发：推不出去
+    ctrl, api, _ = make_ctrl(tmp_path, [acct])
+    ctrl.cfg.provisioning = False
+    rec = _active_lease_in_slot(ctrl, 0)
+    pushes = len(api.pushed)
+    now = rec["expires_at"] - 6 * 3600 + 1
+    ctrl.reconcile(now=now)
+    err = capsys.readouterr().err
+    assert "ALERT successor_lead_short" in err
+    assert "reason=at_max_concurrent" in err
+    assert f"slot=0" in err and f"account={acct.slug}" in err
+    assert len(api.pushed) == pushes, "满并发不得 push"
+    # 1 分钟内重复扫描：同槽抑制，不再打 ALERT。
+    ctrl.reconcile(now=now + 60)
+    assert "ALERT successor_lead_short" not in capsys.readouterr().err
+    alerting = ctrl.store.get(rec["id"])
+    assert alerting["successor_alert_count"] == 1
+    assert alerting["successor_alert_suppressed"] >= 1
+    # 超过 1h 抑制窗口：允许再报一条。
+    ctrl.reconcile(now=now + 3601)
+    assert "ALERT successor_lead_short" in capsys.readouterr().err
+
+
+def test_lead_push_respects_starts_budget(tmp_path, capsys):
+    acct = make_account(tmp_path, max_concurrent=2, max_starts_per_day=1)
+    ctrl, api, _ = make_ctrl(tmp_path, [acct], max_starts=1)
+    ctrl.cfg.provisioning = False
+    rec = _active_lease_in_slot(ctrl, 0)  # 用掉当天唯一 starts 配额
+    pushes = len(api.pushed)
+    ctrl.reconcile(now=rec["expires_at"] - 6 * 3600 + 1)
+    assert len(api.pushed) == pushes, "starts 预算耗尽不得提前 push"
+    err = capsys.readouterr().err
+    assert "ALERT successor_lead_short" in err and "reason=budget_exhausted" in err
