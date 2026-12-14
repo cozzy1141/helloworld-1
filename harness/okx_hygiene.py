@@ -545,9 +545,20 @@ def lane_instructions(
 
     凭据不进 argv/不贴 token：clone 本身只读租约内共享 mirror；需要补取
     远端分支时用 ``git -C <lane> -c credential.helper=... fetch``。
+    capability-only 模式（``BRIDGE_CRED_TOKEN`` 在 lane 环境里）提示改用
+    ``!cred-git-helper``；默认无该 env 时文字与旧版完全一致。
     """
     if not lane_id:
         raise ValueError("lane_id 必填")
+    capability = bool(str(os.environ.get("BRIDGE_CRED_TOKEN", "")).strip())
+    if capability:
+        fetch_note = "# 远端分支若不在共享 mirror：定向 fetch，capability-only，不传 token：\n"
+        fetch_helper = " -c credential.helper='!cred-git-helper' \\\n"
+    else:
+        fetch_note = "# 远端分支若不在共享 mirror：定向 fetch，沿用租约 staged 凭据，不传 token：\n"
+        fetch_helper = (
+            " -c credential.helper='store --file=/work/gitcred-stage/.git-credentials' \\\n"
+        )
     lease_arg = ("    lease_id=" + repr(lease_id) + ",\n") if lease_id else ""
     cli_lease = (" --lease-id " + lease_id) if lease_id else ""
     return (
@@ -564,10 +575,10 @@ def lane_instructions(
         "    origin='https://github.com/stickland1101/okx.git',\n"
         ")\n"
         "workdir = lane['dest']  # 隔离工作区；objects 走 /work/ref/okx.git，data/market 硬链接\n"
-        "# 远端分支若不在共享 mirror：定向 fetch，沿用租约 staged 凭据，不传 token：\n"
-        "# git -C " + repr(str(Path(lane_root) / ("okx-" + lane_id))) +
-        " -c credential.helper='store --file=/work/gitcred-stage/.git-credentials' \\\n"
-        "#     fetch origin " + (branch or "<branch>") + "\n"
+        + fetch_note
+        + "# git -C " + repr(str(Path(lane_root) / ("okx-" + lane_id)))
+        + fetch_helper
+        + "#     fetch origin " + (branch or "<branch>") + "\n"
         "# lane 结束（含失败 finally）：finish_lane(" + repr(lane_id) + \
         ") 立刻释放隔离目录。\n"
         "# CLI 等价（同样只走 clone_lane）：python3 " + repr(harness_dir + "/okx_hygiene.py") +

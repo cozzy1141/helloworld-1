@@ -36,7 +36,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
-from colab_templates import _GIT_CRED_STAGE_TEMPLATE
+from colab_templates import _GIT_CRED_CAPABILITY_TEMPLATE, _GIT_CRED_STAGE_TEMPLATE
 
 # —— 共享契约常量（bridge 侧 lane 同一口径）——
 
@@ -189,6 +189,10 @@ class BootstrapSpec:
     #: 会把任一根下的标准凭据文件装到 ~/.config/git/credentials（0600）并做
     #: ls-remote 自证，staging 缺失时明确失败。只存路径，永不存凭据值。
     git_cred_stage_roots: tuple[str, ...] = ()
+    #: capability-only 模式（bridge cred-broker）：不落任何 .git-credentials，
+    #: 只校验/透传 BRIDGE_CRED_* 七值并把 helper 指向 cred-git-helper。默认关；
+    #: 开关与 staging 根互斥（同时给就报错，避免两套凭据路径重叠）。
+    git_cred_capability: bool = False
     extra_meta: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -214,6 +218,11 @@ class BootstrapSpec:
         validate_service_name(self.unit_name)
         if not self.env_file:
             self.env_file = f"/etc/{self.unit_name}.env"
+        if self.git_cred_capability and self.git_cred_stage_roots:
+            raise ValueError(
+                "git_cred_capability 与 git_cred_stage_roots 互斥：capability-only "
+                "模式不读也不落 staged PAT"
+            )
 
     @property
     def nonce_file(self) -> str:
@@ -250,6 +259,7 @@ class BootstrapSpec:
             "service_user": self.service_user,
             "working_dir": self.working_dir,
             "git_cred_stage_roots": [str(r) for r in self.git_cred_stage_roots],
+            "git_cred_capability": bool(self.git_cred_capability),
         }
 
 
@@ -747,9 +757,11 @@ CODEX_ACP_VERSION = @@CODEX_ACP_VERSION@@
 NODE_VERSION = @@NODE_VERSION@@
 ROOTS = @@ROOTS@@
 ARTIFACTS = @@ARTIFACTS@@
-''' + _GIT_CRED_STAGE_TEMPLATE + r'''
+''' + _GIT_CRED_STAGE_TEMPLATE + _GIT_CRED_CAPABILITY_TEMPLATE + r'''
 #: 渲染期覆盖 staging 根（空列表 = 不做 staging，见 BootstrapSpec.git_cred_stage_roots）。
 GIT_CRED_STAGE_ROOTS = @@GIT_CRED_STAGE_ROOTS@@
+#: capability-only 模式（默认关）：关时下面走旧 staging 路径。
+GIT_CRED_CAPABILITY = @@GIT_CRED_CAPABILITY@@
 
 
 def sha256_file(path):
@@ -974,7 +986,16 @@ def main():
     # git 凭证 staging（bootstrap 自带）：配置了 staging 根时，落位
     # ~/.config/git/credentials（0600）并 ls-remote 显式远端自证（只记录 rc）；
     # staging 缺失时明确退出非零，不静默放行。凭据值永不打印。
-    if GIT_CRED_STAGE_ROOTS:
+    # git 凭证：capability 模式只校验 BRIDGE_CRED_* 七值、scrub 旧副本、把 helper
+    # 指向 cred-git-helper（不落任何凭据文件）；默认关仍走旧 staging 路径。
+    if GIT_CRED_CAPABILITY:
+        try:
+            gitcred_state = ensure_git_cred_capability()
+        except Exception as exc:
+            print("__BRIDGE_GITCRED__ failed error=%s:%s" % (type(exc).__name__, exc), flush=True)
+            raise SystemExit(1)
+        print("__BRIDGE_GITCRED__", json.dumps(gitcred_state, sort_keys=True), flush=True)
+    elif GIT_CRED_STAGE_ROOTS:
         try:
             gitcred_state = ensure_git_credentials()
         except Exception as exc:
@@ -1039,6 +1060,7 @@ if __name__ == "__main__":
         "ROOTS": spec.roots,
         "ARTIFACTS": artifacts,
         "GIT_CRED_STAGE_ROOTS": [str(r) for r in spec.git_cred_stage_roots],
+        "GIT_CRED_CAPABILITY": bool(spec.git_cred_capability),
     }
     out = body
     for key, value in values.items():

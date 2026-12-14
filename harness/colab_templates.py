@@ -118,6 +118,160 @@ def ensure_git_credentials(stage_roots=None, remote=None, home=None):
     }
 '''
 
+#: capability-only 模式片段（bridge cred-broker 契约的租约侧）。与 staging
+#: 片段并列：默认关时不执行、不改变旧路径；开启后不再落任何 .git-credentials
+#: 副本、不再设 store helper，只校验 BRIDGE_CRED_* 七值并把 helper 指向
+#: cred-git-helper（lane 镜像自带），同时 scrub 既有副本与 store 指针。
+#: 只输路径/键名元数据，永不输出任何凭据值。
+_GIT_CRED_CAPABILITY_TEMPLATE = r'''
+
+#: bridge cred-broker 契约的七个 lane 环境键（internal/credbroker 同源）。
+GIT_CRED_CAPABILITY_KEYS = (
+    "BRIDGE_CRED_URL",
+    "BRIDGE_CRED_TOKEN",
+    "BRIDGE_CRED_EXPIRES",
+    "BRIDGE_CRED_MAX_EXPIRES",
+    "BRIDGE_CRED_ID",
+    "BRIDGE_CRED_LANE",
+    "BRIDGE_CRED_LEASE",
+)
+#: git 经 shell 调 helper；helper 只从环境读票，不落盘、不进 argv。
+GIT_CRED_CAPABILITY_HELPER = "!cred-git-helper"
+GIT_CRED_CAPABILITY_HELPER_PATH = "/usr/local/bin/cred-git-helper"
+#: scrub 路径清单（只 stat/unlink，不读内容）。
+GIT_CRED_SCRUB_DIRS = ("/work/gitcred-stage", "/work/credstage")
+GIT_CRED_SCRUB_FILES = (
+    "/root/.git-credentials",
+    "/tmp/.git-credentials",
+    "/root/.config/git/credentials",
+    "/tmp/.config/git/credentials",
+)
+GIT_CRED_HELPER_CONFIGS = ("/root/.gitconfig", "/tmp/.gitconfig")
+#: bootstrap 以 root/HOME=/root 跑，lane 会话以 root/HOME=/tmp 跑。
+GIT_CRED_SESSION_HOMES = ("/root", "/tmp")
+
+
+def git_cred_capability_pairs():
+    """校验七个 BRIDGE_CRED_* 存在；缺任一键即 fail-closed（不回退 PAT）。
+
+    报错只列键名，绝不打印任何值。
+    """
+    missing = [
+        k for k in GIT_CRED_CAPABILITY_KEYS
+        if not str(os.environ.get(k, "")).strip()
+    ]
+    if missing:
+        raise RuntimeError(
+            "gitcred capability missing keys: %s" % ", ".join(missing)
+        )
+    return {k: str(os.environ[k]).strip() for k in GIT_CRED_CAPABILITY_KEYS}
+
+
+def scrub_git_cred_staging():
+    """删除既有 staged 凭据副本与 store helper 指针。
+
+    - 目录/文件只 stat 后 unlink/rmtree，**不打开、不读取**任何凭据内容。
+    - helper 指针只清 ``store`` / ``store --file=...`` 一类（旧链路写法），
+      其他 helper 值原样保留；读到的只是命令/路径，不是凭据。
+    - 返回只含路径与 helper 动作的元数据。
+    """
+    removed, absent = [], []
+    for path in GIT_CRED_SCRUB_DIRS:
+        if os.path.isdir(path):
+            try:
+                shutil.rmtree(path)
+                removed.append(path)
+            except OSError:
+                absent.append(path)
+        else:
+            absent.append(path)
+    for path in GIT_CRED_SCRUB_FILES:
+        if os.path.isfile(path):
+            try:
+                os.unlink(path)
+                removed.append(path)
+            except OSError:
+                absent.append(path)
+        else:
+            absent.append(path)
+    helper_unset = []
+    for cfg in GIT_CRED_HELPER_CONFIGS:
+        if not os.path.isfile(cfg):
+            continue
+        try:
+            got = subprocess.run(
+                ["git", "config", "--file", cfg, "--get-all", "credential.helper"],
+                capture_output=True, text=True, timeout=30,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        values = [v.strip() for v in (got.stdout or "").splitlines() if v.strip()]
+        stale = [
+            v for v in values
+            if v == "store"
+            or v.startswith("store --file=")
+            or "/work/gitcred-stage" in v
+            or "/work/credstage" in v
+        ]
+        if not stale:
+            continue
+        keep = [v for v in values if v not in stale]
+        try:
+            subprocess.run(
+                ["git", "config", "--file", cfg, "--unset-all", "credential.helper"],
+                check=True, capture_output=True, timeout=30,
+            )
+            for val in keep:
+                subprocess.run(
+                    ["git", "config", "--file", cfg, "--add", "credential.helper", val],
+                    check=True, capture_output=True, timeout=30,
+                )
+            helper_unset.append(cfg)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return {"removed": removed, "absent": absent, "helper_unset": helper_unset}
+
+
+def ensure_git_cred_capability(homes=None, helper=None, require_helper=True):
+    """capability-only：校验七值 → scrub 旧副本 → helper 指向 cred-git-helper。
+
+    不创建、不复制任何 ``.git-credentials``；写入的只有 helper 命令（不含票）。
+    helper 二进制缺失时 fail-closed（默认 require_helper=True）：没有 helper
+    就等于没有 git 能力，绝不静默回退到 store/PAT。
+    """
+    pairs = git_cred_capability_pairs()
+    helper = helper or GIT_CRED_CAPABILITY_HELPER
+    found = shutil.which("cred-git-helper") or (
+        GIT_CRED_CAPABILITY_HELPER_PATH
+        if os.path.isfile(GIT_CRED_CAPABILITY_HELPER_PATH)
+        else ""
+    )
+    if require_helper and not found:
+        raise RuntimeError(
+            "gitcred capability needs cred-git-helper on the lane image "
+            "(PATH or %s)" % GIT_CRED_CAPABILITY_HELPER_PATH
+        )
+    scrub = scrub_git_cred_staging()
+    written = []
+    for home in tuple(homes if homes is not None else GIT_CRED_SESSION_HOMES):
+        if not home or not os.path.isdir(home):
+            continue
+        cfg = os.path.join(home, ".gitconfig")
+        subprocess.run(
+            ["git", "config", "--file", cfg, "credential.helper", helper],
+            check=True, capture_output=True, timeout=30,
+        )
+        written.append(cfg)
+    return {
+        "mode": "capability",
+        "keys": sorted(pairs),
+        "helper": helper,
+        "helper_found": bool(found),
+        "configs": written,
+        "scrub": scrub,
+    }
+'''
+
 _BOOTSTRAP_TEMPLATE = r'''
 import hashlib, io, json, os, re, shutil, signal, subprocess, sys, tarfile, time, urllib.request
 
@@ -153,6 +307,8 @@ LINKS = @@LINKS@@
 REAP_ENFORCE = @@REAP_ENFORCE@@
 REAP_MIN_AGE = @@REAP_MIN_AGE@@
 OKX_LANE_TTL_S = @@OKX_LANE_TTL_S@@
+#: git 凭据 capability-only 模式（默认关；关时下面走旧 staging 路径）。
+GIT_CRED_CAPABILITY = @@GIT_CRED_CAPABILITY@@
 # —— 执行端二次装载（Phase 1）——
 # loader 本体 + 配置 + 全部 manifest 由控制面渲染时嵌入：租约侧没有仓库 checkout。
 # 框架层只认 installer id，不认 agent/mcp/skill 的名字；名字/版本/sha 全在清单里。
@@ -171,7 +327,7 @@ MCP_PROXY_SOURCES = @@MCP_PROXY_SOURCES@@
 # 哨兵：bootstrap 也是 __main__，避免 loader 把自身 CLI 自检当成入口执行。
 EXECUTOR_EMBEDDED = True
 exec(compile(EXECUTOR_LOADER_SOURCE, "<executor_loader>", "exec"), globals())
-''' + _GIT_CRED_STAGE_TEMPLATE + r'''
+''' + _GIT_CRED_STAGE_TEMPLATE + _GIT_CRED_CAPABILITY_TEMPLATE + r'''
 
 
 def sh(cmd, timeout=600):
@@ -1262,12 +1418,19 @@ print("__BRIDGE_OKX_LANE_SWEEP__", json.dumps(lane_sweep, sort_keys=True))
 node_version = expose_node()
 bridge_state = ensure_bridge()
 ensure_roots()
-# git 凭证 staging（bootstrap 自带）：落位 ~/.config/git/credentials（0600）
-# 并 ls-remote 显式远端自证（只记录 rc）。staging 缺失时明确 fail，不静默放行。
+# git 凭据：capability 模式只校验 BRIDGE_CRED_* 七值、scrub 旧副本、把 helper
+# 指向 cred-git-helper（不落任何凭据文件）；默认关仍走旧 staging 路径，行为不变。
 try:
-    gitcred_state = ensure_git_credentials()
+    if GIT_CRED_CAPABILITY:
+        gitcred_state = ensure_git_cred_capability()
+    else:
+        gitcred_state = ensure_git_credentials()
 except Exception as exc:
-    fail("gitcred staging failed: %s: %s" % (type(exc).__name__, exc))
+    fail("gitcred %s failed: %s: %s" % (
+        "capability" if GIT_CRED_CAPABILITY else "staging",
+        type(exc).__name__,
+        exc,
+    ))
 print("__BRIDGE_GITCRED__", json.dumps(gitcred_state, sort_keys=True))
 links_made = ensure_links()
 cleaned = cleanup_stale()

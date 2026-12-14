@@ -52,6 +52,7 @@ from typing import Any
 
 import config
 import executor_loader
+import gitcred_capability
 import okx_hygiene
 import provider_status as pstatus
 import serve_client
@@ -505,6 +506,9 @@ def _git_cred_default_config():
 #: 迁移/轮换接管后的 staging 审计标记。远端只 stat 路径（存在/权限/大小），
 #: 绝不读凭据内容、不回传凭据值；ls-remote 只记 rc，stdout/stderr 一律丢弃。
 LEASE_STAGING_MARKER = "__LEASE_STAGING__"
+#: capability 模式注入/scrub 的 marker（远端返回只含路径/键名元数据）。
+LEASE_CAPABILITY_MARKER = "__GITCRED_CAPABILITY__"
+LEASE_SCRUB_MARKER = "__GITCRED_SCRUB__"
 LEASE_STAGING_AUDIT_CODE = r'''
 import json, os, stat, subprocess
 ''' + GIT_CRED_DEFAULT_CONFIG_CODE + r'''
@@ -616,6 +620,28 @@ class GitCredentialsMissing(LeaseError):
 
     status = 400
     default_code = GIT_CREDENTIALS_MISSING
+
+
+class GitCredCapabilityMissing(LeaseError):
+    """capability-only 模式下 BRIDGE_CRED_* 缺失/非法：fail-closed，不回退 PAT。
+
+    错误信息只含键名/原因，不含任何凭据值。
+    """
+
+    status = 400
+    default_code = gitcred_capability.CAPABILITY_MISSING_CODE
+
+
+def gitcred_capability_enabled(cfg: LeaseConfig | None = None) -> bool:
+    """capability 模式开关（env ``COLAB_LEASE_GITCRED_CAPABILITY`` 优先）。"""
+    return gitcred_capability.enabled(cfg)
+
+
+def _capability_error(exc: BaseException) -> GitCredCapabilityMissing:
+    """把 ``CapabilityUnavailable`` 翻成带稳定 error_code 的 LeaseError。"""
+    return GitCredCapabilityMissing(
+        str(exc), getattr(exc, "error_code", None) or GitCredCapabilityMissing.default_code
+    )
 
 
 def git_credentials_source_path(root: str | os.PathLike[str]) -> Path:
@@ -779,6 +805,11 @@ class LeaseConfig:
     okx_sweep_interval_s: float = OKX_SWEEP_INTERVAL_S
     okx_sweep_timeout_s: int = OKX_SWEEP_TIMEOUT_S
     okx_sweep_pressure_free_gib: float = OKX_SWEEP_PRESSURE_FREE_GIB
+    #: git 凭据 capability-only 模式（bridge cred-broker）。默认关：旧 staged
+    #: PAT 路径逐字节不变。开启（或 env COLAB_LEASE_GITCRED_CAPABILITY=1）后
+    #: 不写任何 ``.git-credentials`` 副本、不设 store helper，只透传/校验
+    #: BRIDGE_CRED_* 七值并把 helper 指向 ``!cred-git-helper``；缺失 fail-closed。
+    gitcred_capability: bool = False
     ttl_s: float | None = DEFAULT_TTL_S
     monitor_interval_s: float = MONITOR_INTERVAL_S
     probe_interval_s: float = PROBE_INTERVAL_S
@@ -820,6 +851,7 @@ class LeaseConfig:
             "bridge_url_configured": bool(self.bridge_url),
             "bridge_available": bool(self.bridge_path and Path(self.bridge_path).is_file()),
             "ttl_s": self.ttl_s,
+            "gitcred_mode": gitcred_capability.mode(self),
         }
 
 
@@ -1245,6 +1277,21 @@ def _marker(stdout: str, name: str) -> str | None:
     return m.group(1).strip() if m else None
 
 
+def _e_or(stderr: Any, stdout: Any) -> str:
+    """错误尾巴：优先 stderr，空则 stdout（两处把尾部截断，不整包回传）。"""
+    return str(stderr or stdout or "")
+
+
+def _safe_json(raw: Any) -> Any:
+    """解析远端 marker 的 JSON 元数据；不可解析时只回 None（不抛错）。"""
+    if not raw:
+        return None
+    try:
+        return json.loads(str(raw))
+    except (TypeError, ValueError):
+        return None
+
+
 #: 同 kernel 排队超时（3701 原文 "Timed out waiting for kernel execution"）：
 #: cell 排在阻塞 wait cell 之后、根本没在 kernel 上执行过。这与「kernel 通、
 #: serve 死」是两回事——前者同 kernel 重启只会继续排队，后者才适合原地重启。
@@ -1529,6 +1576,9 @@ def build_bootstrap(
             "REAP_ENFORCE": bool(cfg.reap_enforce),
             "REAP_MIN_AGE": int(cfg.reap_min_age_s),
             "OKX_LANE_TTL_S": int(getattr(cfg, "okx_lane_ttl_s", 6 * 3600)),
+            # 默认关：False 与旧渲染唯一差异是 GIT_CRED_CAPABILITY 字面量
+            # 与分支判断；旧 staging 路径逐字不变。
+            "GIT_CRED_CAPABILITY": gitcred_capability_enabled(cfg),
             **_executor_render_values(cfg),
             "BOOTSTRAP_BLOCKING_DEFAULT": bool(cfg.bootstrap_blocking),
             "RUNTIME_ID": lease_id,
@@ -2177,7 +2227,15 @@ class LeaseManager:
         # ensure_git_credentials 硬关卡，而凭据源头在控制面本地——源头缺失时
         # 租约注定在 bootstrap 里死。所以在写任何状态、allocate runtime 之前
         # 先预检源头；缺失即明确失败（只报路径，不碰凭据值）。
-        ensure_git_credentials_source(self.cfg.workspace_src_root)
+        # capability 模式：没有 PAT 源头可查，改为在此校验 BRIDGE_CRED_* 七值，
+        # 缺失即 fail-closed（不 allocate、不回退 PAT）。
+        if gitcred_capability_enabled(self.cfg):
+            try:
+                gitcred_capability.collect()
+            except gitcred_capability.CapabilityUnavailable as exc:
+                raise _capability_error(exc) from None
+        else:
+            ensure_git_credentials_source(self.cfg.workspace_src_root)
         # pool 成员与 warm 共用同一 TTL window：都按 cfg.ttl_s（或显式
         # ttl_s）算 expires_at，没有按角色区分的过期策略。
         ttl = self.cfg.ttl_s if ttl_s is None else ttl_s
@@ -2934,7 +2992,14 @@ class LeaseManager:
         预同步路径传 strict=True，直接抛 ``GitCredentialsMissing`` 阻断——源头
         缺失时租约本来就必然死在 ensure_git_credentials 硬关卡上，提前失败能
         省下整次 create。报错/日志只含路径，不含任何凭据值。
+
+        capability 模式（默认关）：不读源头文件、不写任何 .git-credentials、
+        不设 store helper；改为把控制面 env 里的 BRIDGE_CRED_* 七值透传进
+        租约 kernel 环境，并 scrub 旧副本 + 把 helper 指向 cred-git-helper。
+        七值缺失即 fail-closed（无论 strict 与否），绝不回退 PAT。
         """
+        if gitcred_capability_enabled(self.cfg):
+            return self._inject_gitcred_capability(lease_id, live, backend_name=backend_name)
         proxy_url = live.get("proxy_url") or ""
         proxy_token = live.get("proxy_token") or ""
         # _live 里 token 存于 "token" 键（无 "access_token"）；回退兼容。
@@ -2991,6 +3056,131 @@ class LeaseManager:
             return False
         logger.info("gitcred_synced lease_id=%s bytes=%d", lease_id, len(raw))
         return True
+
+    def _inject_gitcred_capability(
+        self, lease_id: str, live: dict, *, backend_name: str = ""
+    ) -> bool:
+        """capability-only：透传 BRIDGE_CRED_* 七值并 scrub/改 helper（不落盘）。
+
+        * 值只来自控制面环境（由 bridge acp-remote dispatch 提供）；本仓只校验
+          存在与形态，不生成、不派生、不写任何文件。
+        * 注入只到租约 kernel 的 os.environ，serve/ lane 子进程自然继承；
+          ``.git-credentials`` 一个字节都不写。
+        * 缺键/形态非法/无 kernel 一律 fail-closed：抛
+          ``GitCredCapabilityMissing``，绝不回退 staged PAT。
+        * 日志/返回只含键名、路径、指纹与 helper 动作，无明文。
+        """
+        try:
+            pairs = gitcred_capability.collect()
+        except gitcred_capability.CapabilityUnavailable as exc:
+            logger.error(
+                "gitcred_capability_missing lease_id=%s error=%s",
+                lease_id,
+                _redact(str(exc)),
+            )
+            raise _capability_error(exc) from None
+        proxy_url = live.get("proxy_url") or ""
+        proxy_token = live.get("proxy_token") or ""
+        access_token = live.get("access_token") or live.get("token") or ""
+        kernel_id = live.get("kernel_id") or ""
+        endpoint = live.get("endpoint") or ""
+        if not kernel_id and self._effective_maint_policy() != "bridge":
+            logger.warning(
+                "gitcred_capability_skip lease_id=%s reason=no-live-kernel", lease_id
+            )
+            raise GitCredCapabilityMissing(
+                f"租约 {lease_id} 无 live kernel，无法注入 git 凭据 capability"
+                "（capability-only 不回退 PAT）",
+                "git_credentials_capability_unavailable",
+            )
+        if not kernel_id:
+            # bridge 策略下没有 kernel 单元格：env 由 dispatch/relay 侧注入，
+            # 本仓只完成校验与审计，不伪造写入。
+            logger.info(
+                "gitcred_capability_delegated lease_id=%s %s",
+                lease_id,
+                json.dumps(gitcred_capability.audit_fields(pairs), sort_keys=True),
+            )
+            return True
+        code = gitcred_capability.injection_code(pairs)
+        try:
+            stdout, stderr, rc = self._maint_execute_code(
+                backend_name,
+                proxy_url,
+                proxy_token,
+                kernel_id,
+                code,
+                timeout=60,
+                access_token=access_token,
+                endpoint=endpoint,
+            )
+            if rc != 0:
+                raise RuntimeError(f"capability rc={rc} {(_e_or(stderr, stdout))[-200:]}")
+            raw = _marker(stdout or "", LEASE_CAPABILITY_MARKER)
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "gitcred_capability_failed lease_id=%s error=%s",
+                lease_id,
+                _redact(f"{type(exc).__name__}: {exc}"),
+            )
+            raise GitCredCapabilityMissing(
+                f"租约 {lease_id} 注入 git 凭据 capability 失败"
+                "（capability-only 不回退 PAT）",
+                "git_credentials_capability_unavailable",
+            ) from None
+        fields = gitcred_capability.audit_fields(pairs)
+        fields.update({"lease_id": lease_id, "remote": _safe_json(raw)})
+        gitcred_capability.log_audit("gitcred_capability_injected", fields)
+        return True
+
+    def scrub_gitcred_staging(
+        self, lease_id: str, live: dict | None = None, *, backend_name: str = ""
+    ) -> dict[str, Any]:
+        """capability 模式下删除租约上既有的 staged 副本与 store helper 指针。
+
+        路径清单固定（``/work/gitcred-stage``、``/work/credstage``、``/root``、
+        ``/tmp`` 下的 ``.git-credentials`` / ``.config/git/credentials`` 与
+        ``.gitconfig`` 的 store 指针）；远端只 stat/unlink，不读任何凭据内容。
+        尽力而为：失败只记日志并返回 ``{"ok": False, ...}``，不阻塞租约回收。
+        """
+        if not gitcred_capability_enabled(self.cfg):
+            return {"ok": True, "mode": gitcred_capability.MODE_STAGED, "skipped": True}
+        current = dict(live if live is not None else (self._live.get(lease_id) or {}))
+        kernel_id = current.get("kernel_id") or ""
+        if not kernel_id:
+            return {"ok": False, "mode": gitcred_capability.MODE_CAPABILITY, "reason": "no-kernel"}
+        try:
+            stdout, stderr, rc = self._maint_execute_code(
+                backend_name,
+                current.get("proxy_url") or "",
+                current.get("proxy_token") or "",
+                kernel_id,
+                gitcred_capability.scrub_code(),
+                timeout=60,
+                access_token=current.get("access_token") or current.get("token") or "",
+                endpoint=current.get("endpoint") or "",
+            )
+            if rc != 0:
+                raise RuntimeError(f"scrub rc={rc} {(_e_or(stderr, stdout))[-200:]}")
+            raw = _marker(stdout or "", LEASE_SCRUB_MARKER)
+            report = _safe_json(raw)
+            logger.info(
+                "gitcred_staging_scrubbed lease_id=%s %s",
+                lease_id,
+                json.dumps(report, sort_keys=True, default=str),
+            )
+            return {"ok": True, "mode": gitcred_capability.MODE_CAPABILITY, "remote": report}
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "gitcred_staging_scrub_failed lease_id=%s error=%s",
+                lease_id,
+                _redact(f"{type(exc).__name__}: {exc}"),
+            )
+            return {
+                "ok": False,
+                "mode": gitcred_capability.MODE_CAPABILITY,
+                "error": _redact(f"{type(exc).__name__}: {exc}"),
+            }
 
     def _claim_live_kernel_for_staging(
         self, lease_id: str, rec: dict[str, Any], live: dict[str, Any]
@@ -3100,6 +3290,31 @@ class LeaseManager:
                     "（只读找回失败，等待 kernel 就绪后复审）",
                     "git_staging_unavailable",
                 )
+
+        if gitcred_capability_enabled(self.cfg):
+            # capability-only：没有 staged PAT 可审计。门禁换成「七值齐全 +
+            # 注入/scrub 成功」；缺键或注入失败都是 fail-closed，绝不回退旧路径。
+            self._inject_gitcred_capability(
+                lease_id, live, backend_name=backend_name
+            )
+            summary = {
+                "lease_id": lease_id,
+                "mode": gitcred_capability.MODE_CAPABILITY,
+                "cred_files": 0,
+                "capability_keys": len(gitcred_capability.CAPABILITY_KEYS),
+                "worktree": None,
+                "work_root": None,
+                "work_writable": None,
+                "installed": None,
+                "ls_remote_rc": None,
+                "pat_staging": False,
+            }
+            logger.info(
+                "lease_staging_ready lease_id=%s mode=capability keys=%s",
+                lease_id,
+                summary["capability_keys"],
+            )
+            return summary
 
         def _audit() -> dict[str, Any]:
             stdout, _stderr, rc = self._maint_execute_code(
@@ -3580,8 +3795,15 @@ class LeaseManager:
                 return
             # 2026-12-10 inc：bootstrap 第一件事就复核源头凭据。create() 已
             # 预检过，但预检与真正 bootstrap 之间可能被删；这里再挡一次，
-            # 免得白 allocate 一个 runtime 才死。
-            ensure_git_credentials_source(self.cfg.workspace_src_root)
+            # 免得白 allocate 一个 runtime 才死。capability 模式没有 PAT 源头，
+            # 改为复核七值（缺失同样在 allocate 前 fail-closed）。
+            if gitcred_capability_enabled(self.cfg):
+                try:
+                    gitcred_capability.collect()
+                except gitcred_capability.CapabilityUnavailable as exc:
+                    raise _capability_error(exc) from None
+            else:
+                ensure_git_credentials_source(self.cfg.workspace_src_root)
             token = self.token_for(account)
             assignment = self.allocate(
                 token, self.cfg.accelerator, notebook_hash=self._nbh(account, rec.get("name"))
@@ -4061,6 +4283,13 @@ class LeaseManager:
                         )
             except Exception as exc:  # noqa: BLE001 — 远端进程杀不掉不阻塞状态收尾
                 cleanup_error = _redact(f"{type(exc).__name__}: {exc}", token)
+            # capability 模式：租约回收前 scrub 既有 staged 副本与 store helper
+            # 指针（只删路径/改 helper，不读凭据内容）。默认关时直接跳过，
+            # 旧回收路径零变化。尽力而为，失败只记日志。
+            if gitcred_capability_enabled(self.cfg):
+                self.scrub_gitcred_staging(
+                    lease_id, live, backend_name=str(rec.get("name") or self.cfg.name)
+                )
             keepalive = live.get("keepalive")
             if keepalive is not None:
                 try:
