@@ -121,7 +121,14 @@ def test_idempotent_rerun_writes_marker_and_state(tmp_path: Path):
     assert doc["profile"] == "default"
     assert doc["updated"] > 0
     assert (tmp_path / "units" / "pi.sha256").read_text().strip() == rows["pi"]["sha256"]
-    assert (tmp_path / ex.DEFAULT_CONFIG_NAME).exists()
+    # 20261214 lane：配置副本改名成显式 snapshot，且 state 目录里不再出现
+    # 会被误当成读取源的 ``executor.yaml``（旧版行为）。
+    assert (tmp_path / ex.CONFIG_SNAPSHOT_NAME).exists()
+    assert not (tmp_path / ex.DEFAULT_CONFIG_NAME).exists()
+    assert json.loads((tmp_path / ex.CONFIG_SNAPSHOT_NAME).read_text())["version"] == 1
+    assert (tmp_path / ex.EVIDENCE_FILE_NAME).exists()
+    assert doc["evidence_path"] == str(tmp_path / ex.EVIDENCE_FILE_NAME)
+    assert doc["evidence_ok"] is True
 
 
 def test_single_unit_failure_degrades_and_only_fatal_units_block(tmp_path: Path):

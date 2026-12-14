@@ -1403,8 +1403,20 @@ def _executor_bundle(cfg: LeaseConfig) -> dict[str, Any]:
         )
     if not cfg.artifacts_enabled:
         bundle["manifests"] = _drop_artifact_manifests(bundle["manifests"])
+    # 配置**实际**读取源（回退后是镜像配置，不是被拒的那份运行时文件）：
+    # 随 bootstrap 下发给租约侧，只进 state.json / evidence.json 证据，不参与装载。
+    fallback = bundle.get("fallback")
+    origin: dict[str, Any] = {
+        "path": str(default_executor_config() if fallback else config_path),
+        "source": "image-fallback" if fallback else source,
+    }
+    if fallback:
+        origin["fallback"] = fallback
+    if overlay is not None:
+        origin["overlay_root"] = str(overlay)
     return {
         "source": Path(executor_loader.__file__).read_text(encoding="utf-8"),
+        "origin": origin,
         **bundle,
     }
 
@@ -1448,6 +1460,8 @@ def _executor_render_values(cfg: LeaseConfig) -> dict[str, Any]:
         "EXECUTOR_PROFILE": str(cfg.executor_profile or ""),
         "EXECUTOR_STATE_DIR": str(cfg.executor_state_dir or "/work/.executor"),
         "EXECUTOR_ARTIFACTS_ENABLED": bool(cfg.artifacts_enabled),
+        # 配置实际读取源（路径 + 来源 + 回退原因），只供租约侧落证据。
+        "EXECUTOR_CONFIG_ORIGIN": bundle["origin"],
     }
 
 
