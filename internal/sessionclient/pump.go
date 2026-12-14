@@ -227,22 +227,47 @@ func ClassifyError(reason string, neverConnected bool) string {
 		return "migration_takeover_failed"
 	case strings.Contains(r, "replay_gap"):
 		return "replay_gap"
-	case strings.Contains(r, "queued"), strings.Contains(r, "queue_timeout"):
-		return "queue_timeout"
-	case strings.Contains(r, "busy"), strings.Contains(r, "429"):
-		return "backend_busy"
-	case strings.Contains(r, "503"), strings.Contains(r, "service unavailable"):
-		return "backend_unavailable"
-	case strings.Contains(r, "cancelled"), strings.Contains(r, "context canceled"):
-		return "cancelled"
 	case strings.Contains(r, "abnormal closure"), strings.Contains(r, "abnormal close"), strings.Contains(r, "close 1006"):
 		// ws 1006 异常断开：传输层闪断，不是 agent 报错也不是后端拒绝。
 		// 单独成码，供 tasks.jsonl 聚合与后续“冷却按错误类型区分”使用。
+		// 必须排在 429/503 之前：异常断开的 reason 会带上底层 TCP 错误，
+		// 其中的端口号可能恰好含 429/503，不能把传输闪断降级成后端限流。
 		return "transport_abnormal_close"
+	case strings.Contains(r, "queued"), strings.Contains(r, "queue_timeout"):
+		return "queue_timeout"
+	case strings.Contains(r, "busy"), hasStandaloneCode(r, "429"):
+		return "backend_busy"
+	case hasStandaloneCode(r, "503"), strings.Contains(r, "service unavailable"):
+		return "backend_unavailable"
+	case strings.Contains(r, "cancelled"), strings.Contains(r, "context canceled"):
+		return "cancelled"
 	case neverConnected:
 		return "connect_failed"
 	}
 	return "remote_error"
+}
+
+// hasStandaloneCode 判断 code 是否作为独立数字出现在 s 中。
+//
+// 不能直接用 strings.Contains：TCP 端口/序号里也可能包含 "429"/"503"
+// （例如 127.0.0.1:35036、127.0.0.1:42998），否则链路一抖、reason 里带上
+// 随机端口，就会被误判成 backend_unavailable/backend_busy。
+func hasStandaloneCode(s, code string) bool {
+	for from := 0; from+len(code) <= len(s); {
+		i := strings.Index(s[from:], code)
+		if i < 0 {
+			return false
+		}
+		i += from
+		end := i + len(code)
+		leftOK := i == 0 || s[i-1] < '0' || s[i-1] > '9'
+		rightOK := end == len(s) || s[end] < '0' || s[end] > '9'
+		if leftOK && rightOK {
+			return true
+		}
+		from = i + 1
+	}
+	return false
 }
 
 // IsAbnormalClose 判断一次传输失败是否属于 ws 1006（abnormal closure）类异常断开。
