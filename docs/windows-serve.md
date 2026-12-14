@@ -62,22 +62,37 @@ Content-Type: application/json
  "max_concurrent":4,"agents":["pi"]}
 ```
 
-- `profile=windows` 必须被注册码存储接受；这是与 LANE-4840 的集成点。
-  若该 lane 尚未合并，安装器仍可用 `-Token` 直接给已有 token（见 §8）。
+- `profile=windows` 已被注册码存储接受（`enroll.ProfileWindows`），并且在
+  `provider` 留空时自动回落 `provider=windows`：dash 生成的策略与命令都走
+  `/v1/tunnel/register-windows`（见 §10）。roots 缺省为 `C:\work`、
+  `C:\Windows\Temp`，显式给出的 roots 必须是盘符或 UNC 绝对路径。
 - 安装器不依赖 `token_file`（固定写 `C:\ProgramData\bridge\bridge.token`）；
   `connect_url` 缺失时回退到 `<Server>/v1/tunnel/register-windows`。
 - 重复兑换返回 `409 already_enrolled`；token 只返回一次，安装器据此提示
   改用 `-Token` 或到 UI 删除设备后重新生成。
-- 设备删除/吊销由 dash 的既有逻辑负责；本 lane 不改 dash 设备逻辑，
-  只消费同一个兑换响应。
+- 设备删除/吊销由 dash 的既有逻辑负责。
 
 ## 4. 一条命令安装
 
-在**管理员 PowerShell** 中：
+在 **管理员 PowerShell** 中直接粘 dash「设备注册码」对话框的 **Windows (PowerShell)**
+tab（生成时 profile 选 `windows`），形如：
+
+```powershell
+$ErrorActionPreference='Stop'; $env:BRIDGE_ENROLL_CODE='brg1_xxx'; $env:BRIDGE_ENROLL_SERVER='https://code.stickland.top'; $p=Join-Path $env:TEMP 'install-bridge.ps1'; Invoke-WebRequest 'https://github.com/stickland1101/bridge/releases/latest/download/install-bridge.ps1' -OutFile $p -UseBasicParsing; & $p
+```
+
+这一行做两件事：设置 `BRIDGE_ENROLL_CODE` / `BRIDGE_ENROLL_SERVER` 环境变量，
+然后下载并执行官方的 `install-bridge.ps1`（脚本读取这两个变量，等价于
+`bridge.exe enroll -force` 的兑换/覆盖语义，但把 serve 安装/自启交给计划任务）。
+dash 在注册码绑定了 roots 时会再追加 `-Roots 'C:\work,C:\Windows\Temp'`，
+让 serve 的 `-roots` 与控制面策略完全一致（不追加时安装器默认把调用者的
+`%TEMP%` 当第二个 root，与策略里的 `C:\Windows\Temp` 不一致）。
+
+等价的手写形式（显式传参）：
 
 ```powershell
 $p = Join-Path $env:TEMP 'install-bridge.ps1'
-Invoke-WebRequest 'https://github.com/stickland1101/bridge/releases/latest/download/install-bridge.ps1' -OutFile $p
+Invoke-WebRequest 'https://github.com/stickland1101/bridge/releases/latest/download/install-bridge.ps1' -OutFile $p -UseBasicParsing
 & $p -EnrollCode 'brg1_xxx' -Server 'https://code.stickland.top'
 ```
 
@@ -171,7 +186,7 @@ token（以及可选的二进制/日志/安装目录）。设备本身仍需在 
 
 | 现象 | 排查 |
 | --- | --- |
-| `POST .../api/device/enroll` 401/409 | 注册码过期/已用；用 `-Token` 或到 UI 删除设备后重新生成。确认 `profile=windows` 已被 4840 的注册码存储接受 |
+| `POST .../api/device/enroll` 401/409 | 注册码过期/已用；用 `-Token` 或到 UI 删除设备后重新生成。dash 生成时 profile 必须选 `windows`（否则策略 roots/provider 是 Linux 语义） |
 | 下载 404 | `-Version` 与 release tag 不匹配；资产名应为 `bridge-windows-amd64.exe` / `bridge-windows-arm64.exe`，sidecar 同名 `.sha256` |
 | `SHA-256 mismatch` | 代理/镜像改写了二进制；重新下载，或显式 `-Sha256 <64hex>` |
 | 服务启动但注册失败 | 出站 443/DNS 被拦；检查系统代理（Go 读 `HTTPS_PROXY`，计划任务环境可能没有）；时间偏差导致 TLS 失败 |
@@ -209,19 +224,28 @@ GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet ./...
 GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go build ./...
 ```
 
-## 10. 与 LANE-4840 的集成 TODO
+## 10. 与 dash 设备页的集成（已落地）
 
-本 lane **不**改 dash 设备页/设备逻辑。合并前需要 4840 侧确认：
+LANE-4840 的注册码面板原来只有 Linux/WSL2/Docker 三个 tab，Windows 只能去跑
+WSL2/Docker。`fix/dash-enroll-windows-command-20261214` 把下面的集成做在 dash 里：
 
-1. 注册码存储接受 `profile=windows`（生成注册码时绑定），并允许设备策略
-   写入 Windows 绝对路径的 `roots`/`path_map`（例如 `/work` -> `C:\work`）。
-2. 兑换响应包含 `register_path` 与 `connect_url`（可缺省后者，安装器回退为
-   `<Server>/v1/tunnel/register-windows`）；`token` 必须返回一次。
-3. Windows tab 可直接嵌入下面这条文本（本 lane 只提供文案，不写 UI）：
+1. 注册码存储接受 `profile=windows`（`enroll.ProfileWindows`），roots 默认
+   `C:\work`、`C:\Windows\Temp`，`provider` 留空时回落 `provider=windows`，
+   于是策略/命令都走 `/v1/tunnel/register-windows`。
+2. 生成注册码对话框的 profile 下拉新增 `windows`；命令面板新增
+   **Windows (PowerShell)** tab。profile=windows 时该 tab 排第一（默认选中），
+   其它 profile 仍保持 linux/wsl2/docker 在前，Windows tab 殿后。
+3. 该 tab 就是 §4 的单行命令：导出 `BRIDGE_ENROLL_CODE` / `BRIDGE_ENROLL_SERVER`，
+   下载并执行官方 `install-bridge.ps1`（在其中下载 `bridge.exe` + `.sha256`
+   校验、兑换、写 ACL token、注册 `bridge-serve` 计划任务并启动）。
+   code/server/roots 按 PowerShell 单引号字面量双写转义；命令末尾按注册码绑定的
+   roots 追加 `-Roots '<roots>'`；WSL2 tab 的 note 改为指向 Windows tab，不再写
+   “不要在 PowerShell 执行”。
+4. 兑换响应继续包含 `register_path` / `connect_url` / `token`（可缺省
+   `connect_url`，安装器回退为 `<Server>/v1/tunnel/register-windows`）。
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$p=Join-Path $env:TEMP install-bridge.ps1; Invoke-WebRequest 'https://github.com/stickland1101/bridge/releases/latest/download/install-bridge.ps1' -OutFile $p; & $p -EnrollCode 'brg1_REPLACE_ME' -Server 'https://code.stickland.top'"
-```
+发布前提：release 资产必须按 §9 上传 `install-bridge.ps1` / `uninstall-bridge.ps1`
+与两个 `.exe` + `.sha256`，否则 Windows tab 的第一跳（下载脚本）会 404。
 
 ## 11. 测试矩阵（本 lane 实际做了什么）
 
@@ -239,8 +263,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "$p=Join-Path $env:TEMP i
 
 ## 12. 真实机器验收清单（必须在目标云桌面执行）
 
-1. 在云桌面以管理员 PowerShell 运行 §4 的一条命令，记录退出码与
-   `serve.log`。
+1. 在云桌面以管理员 PowerShell 运行 dash 生成页 **Windows (PowerShell)** tab
+   的一条命令（§4），记录退出码与 `serve.log`。
 2. `Get-ScheduledTask bridge-serve` 为 `Running`；重启云桌面后任务自动
    启动，`serve.log` 有新连接。
 3. dash 设备列表出现该设备，卡片在线；`child_home`/`pi_agent_dir` 是

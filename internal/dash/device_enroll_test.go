@@ -84,8 +84,12 @@ func TestEnrollGenerateRedeemCardHiddenDelete(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &gen); err != nil {
 		t.Fatal(err)
 	}
-	if !gen.OK || !strings.HasPrefix(gen.Code, "brg1_") || gen.Name != "edge-01" || len(gen.Commands) != 3 {
+	if !gen.OK || !strings.HasPrefix(gen.Code, "brg1_") || gen.Name != "edge-01" || len(gen.Commands) != 4 {
 		t.Fatalf("生成响应不对: %+v", gen)
+	}
+	// 第四个 tab 是 Windows（原生 PowerShell），顺序固定为 linux/wsl2/docker/windows。
+	if gen.Commands[3].ID != "windows" || !strings.Contains(gen.Commands[3].Command, "install-bridge.ps1") {
+		t.Fatalf("Windows tab 缺失: %+v", gen.Commands)
 	}
 	if strings.Contains(gen.Commands[0].Command, "BRIDGE_ENROLL_CODE='"+gen.Code+"'") == false {
 		t.Fatalf("命令应包含一次性码: %s", gen.Commands[0].Command)
@@ -369,4 +373,151 @@ func deviceRead(t *testing.T, path string) string {
 		t.Fatal(err)
 	}
 	return string(b)
+}
+
+// Windows tab：一条管理员 PowerShell 命令，注入 code/server 后由 4841 的
+// install-bridge.ps1 完成 exe 下载+SHA-256 校验、兑换、token ACL、计划任务与 serve 启动。
+func TestEnrollWindowsCommandGeneration(t *testing.T) {
+	const base = "https://code.example.test/"
+	const code = "brg1_0123456789abcdef"
+
+	roots := []string{`C:\work`, `C:\Windows\Temp`}
+	cmds := enrollCommands(base, code, enroll.ProfileWindows, "win-desk-1", "", roots)
+	if len(cmds) != 4 {
+		t.Fatalf("应有 4 个平台命令: %+v", cmds)
+	}
+	if cmds[0]["id"] != "windows" {
+		t.Fatalf("profile=windows 时 Windows tab 应排第一: %+v", cmds)
+	}
+	win := cmds[0]["command"]
+	for _, want := range []string{
+		"$env:BRIDGE_ENROLL_CODE='" + code + "'",
+		"$env:BRIDGE_ENROLL_SERVER='https://code.example.test'",
+		windowsInstallScriptURL,
+		"& $p -Roots 'C:\\work,C:\\Windows\\Temp'",
+	} {
+		if !strings.Contains(win, want) {
+			t.Fatalf("Windows 命令缺少 %q: %s", want, win)
+		}
+	}
+	if strings.Contains(win, "\n") || strings.Contains(win, "\r") {
+		t.Fatalf("Windows 命令必须是单行: %q", win)
+	}
+	// 其它平台命令保持原契约（不回归）。
+	if cmds[1]["id"] != "linux" || !strings.Contains(cmds[1]["command"], "BRIDGE_ENROLL_CODE='"+code+"'") {
+		t.Fatalf("Linux 命令回归: %+v", cmds[1])
+	}
+	if cmds[2]["id"] != "wsl2" || !strings.Contains(cmds[2]["command"], "bridge enroll -force") {
+		t.Fatalf("WSL2 命令回归: %+v", cmds[2])
+	}
+	if cmds[3]["id"] != "docker" || !strings.Contains(cmds[3]["command"], "BRIDGE_ENROLL_IN_CONTAINER=1") {
+		t.Fatalf("Docker 命令回归: %+v", cmds[3])
+	}
+	if strings.Contains(cmds[2]["note"], "不要在 PowerShell") || !strings.Contains(cmds[2]["note"], "Windows tab") {
+		t.Fatalf("WSL2 note 应改为指向 Windows tab: %q", cmds[2]["note"])
+	}
+	if !strings.Contains(win, "install-bridge.ps1") || !strings.Contains(cmds[0]["note"], "sha256") {
+		t.Fatalf("Windows note/命令应说明哈希校验: %q %q", win, cmds[0]["note"])
+	}
+
+	// 非 windows profile：Windows tab 仍可用，但排在最后，前三项顺序不变。
+	cmds = enrollCommands(base, code, enroll.ProfileDocker, "edge-01", "", nil)
+	if len(cmds) != 4 || cmds[0]["id"] != "linux" || cmds[2]["id"] != "docker" || cmds[3]["id"] != "windows" {
+		t.Fatalf("默认顺序回归: %+v", cmds)
+	}
+}
+
+// 码/server 是管理员可见的一次性值，但仍必须按 PowerShell 单引号规则转义，
+// 不能让引号闭合后拼出额外语句。
+func TestEnrollWindowsCommandEscaping(t *testing.T) {
+	code := `brg1_a'; Write-Host pwned; '`
+	base := `https://x.test/'; Remove-Item C:\ -Recurse; '`
+	roots := []string{`C:\a'b`, `D:\work`}
+	cmds := enrollCommands(base, code, enroll.ProfileWindows, "win-desk-1", "", roots)
+	win := cmds[0]["command"]
+	if strings.Contains(win, `'brg1_a'; Write-Host`) || strings.Contains(win, `'https://x.test/'; Remove-Item`) {
+		t.Fatalf("引号未转义，存在命令注入: %s", win)
+	}
+	if !strings.Contains(win, `'brg1_a''; Write-Host pwned; '''`) {
+		t.Fatalf("code 应按 '' 双写转义: %s", win)
+	}
+	if !strings.Contains(win, `'https://x.test/''; Remove-Item C:\ -Recurse; '''`) {
+		t.Fatalf("server 应按 '' 双写转义: %s", win)
+	}
+	if !strings.Contains(win, `-Roots 'C:\a''b,D:\work'`) {
+		t.Fatalf("roots 应按 '' 双写转义: %s", win)
+	}
+	if got, want := psQuote(`a'b`), `'a''b'`; got != want {
+		t.Fatalf("psQuote=%q want %q", got, want)
+	}
+}
+
+// 端到端（控制面侧）：profile=windows 生成 → 兑换后策略走 register-windows、
+// roots 是 Windows 绝对路径；非法 profile 在生成阶段直接 400。
+func TestEnrollWindowsProfileRedeem(t *testing.T) {
+	c, _, _ := newDeviceTestCollector(t)
+	admin := &Principal{User: "root", Role: RoleAdmin}
+
+	w := httptest.NewRecorder()
+	c.handleEnrollGenerate(w, reqWithPrincipal(http.MethodPost, "/api/devices/enroll",
+		`{"name":"win-desk-1","profile":"windows","agents":["pi"],"max_concurrent":2,"ttl_minutes":15}`, admin))
+	if w.Code != 200 {
+		t.Fatalf("windows profile 生成应 200: %d %s", w.Code, w.Body.String())
+	}
+	var gen struct {
+		OK       bool   `json:"ok"`
+		Code     string `json:"code"`
+		Provider string `json:"provider"`
+		Profile  string `json:"profile"`
+		Commands []struct {
+			ID      string `json:"id"`
+			Command string `json:"command"`
+			Note    string `json:"note"`
+		} `json:"commands"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &gen); err != nil {
+		t.Fatal(err)
+	}
+	if !gen.OK || gen.Profile != "windows" || gen.Provider != "windows" {
+		t.Fatalf("响应应绑定 profile/provider=windows: %+v", gen)
+	}
+	if len(gen.Commands) != 4 || gen.Commands[0].ID != "windows" ||
+		!strings.Contains(gen.Commands[0].Command, gen.Code) ||
+		!strings.Contains(gen.Commands[0].Command, `-Roots 'C:\work,C:\Windows\Temp'`) {
+		t.Fatalf("命令面板应含 Windows tab 并注入本次码: %+v", gen.Commands)
+	}
+
+	w = httptest.NewRecorder()
+	c.handleDeviceRedeem(w, reqWithPrincipal(http.MethodPost, "/api/device/enroll", `{"code":"`+gen.Code+`"}`, nil))
+	if w.Code != 200 {
+		t.Fatalf("windows 码兑换应 200: %d %s", w.Code, w.Body.String())
+	}
+	var red struct {
+		OK           bool   `json:"ok"`
+		RegisterPath string `json:"register_path"`
+		ConnectURL   string `json:"connect_url"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &red); err != nil {
+		t.Fatal(err)
+	}
+	if !red.OK || red.RegisterPath != "/v1/tunnel/register-windows" ||
+		red.ConnectURL != "wss://code.example.test/v1/tunnel/register-windows" {
+		t.Fatalf("windows 注册路径应为 register-windows: %+v", red)
+	}
+	pol, err := executor.Load(filepath.Join(c.policyDir(), "win-desk-1.json"))
+	if err != nil {
+		t.Fatalf("windows 策略未落盘: %v", err)
+	}
+	if pol.Bootstrap.Profile != executor.BootstrapWindows ||
+		strings.Join(pol.Roots, ",") != `C:\work,C:\Windows\Temp` {
+		t.Fatalf("windows 策略 profile/roots 不对: %+v", pol)
+	}
+
+	// 非法 profile 在生成阶段拒绝，且错误文案列出可选值。
+	w = httptest.NewRecorder()
+	c.handleEnrollGenerate(w, reqWithPrincipal(http.MethodPost, "/api/devices/enroll",
+		`{"name":"win-desk-2","profile":"wsl2"}`, admin))
+	if w.Code != 400 || !strings.Contains(w.Body.String(), "windows") {
+		t.Fatalf("非法 profile 应 400 并提示可选值: %d %s", w.Code, w.Body.String())
+	}
 }

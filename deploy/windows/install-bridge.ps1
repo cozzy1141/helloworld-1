@@ -20,7 +20,8 @@
 
 .PARAMETER EnrollCode
   One-time code from the dash UI. Optional when bridge.token already exists or
-  -Token is supplied.
+  -Token is supplied. Falls back to $env:BRIDGE_ENROLL_CODE (the dash Windows tab
+  command exports it).
 
 .PARAMETER Token
   Existing device token (for recovery when the enrollment code was already
@@ -72,6 +73,12 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+# The dash "Windows (PowerShell)" tab emits a one-liner that exports
+# BRIDGE_ENROLL_CODE / BRIDGE_ENROLL_SERVER and then runs this script, so honor
+# those variables unless the caller passed the corresponding parameter.
+if (-not $EnrollCode -and $env:BRIDGE_ENROLL_CODE) { $EnrollCode = [string]$env:BRIDGE_ENROLL_CODE }
+if (-not $PSBoundParameters.ContainsKey("Server") -and $env:BRIDGE_ENROLL_SERVER) { $Server = [string]$env:BRIDGE_ENROLL_SERVER }
 
 function Write-Step([string]$Message) { Write-Host "==> $Message" -ForegroundColor Cyan }
 function Write-Warn([string]$Message) { Write-Host "WARN: $Message" -ForegroundColor Yellow }
