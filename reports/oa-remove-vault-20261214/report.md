@@ -1,6 +1,7 @@
 # OA-REMOVE-VAULT-20261214 — 移除本地金库：网关 + API key 直接存浏览器，填完即发
 
-- 分支：`fix/one-agent-remove-vault-20261214`（基于 `origin/beta` = `666b198`，与 `origin/main` 同点）
+- 分支：`fix/one-agent-remove-vault-20261214`（基于 lane 起点 `origin/beta` = `666b198`，
+  当时与 `origin/main` 同点；此后 beta 被其他 lane 推进到 `47496a8`，见 §5）
 - 隔离克隆：`/work/one-agent-remove-vault-20261214`
 - 临时文件/证据原始路径：`/tmp/lane-oa-remove-vault/`
 - 目标：口令加密的金库挡住「开箱即用」——刷新后 key 不持久、发送前必须解锁
@@ -151,11 +152,24 @@ $ bash tests/run_oa_wave3_full_suite.sh
 
 ## 5. 与在途/已落金库分支的关系
 
-- `fix/one-agent-vault-actions-20261214`、`fix/one-agent-vault-flow-20261214`
-  等分支改的是本次删除的金库面（解锁/初始化/错误引导）。按本 lane 约定，
-  冲突以本分支为准：它们的目标行为（「别把金库说成可选」「错误给人话」）
-  在本分支以「根本没有金库这一步」达成；若日后合并，那些文件应整体保持删除。
-- 未合并、未删除任何其他分支；只推本分支。
+- **本 lane 进行期间 beta 前进了**：`666b198` → `f47d08f`（合入
+  `fix/one-agent-vault-actions-20261214`）→ `47496a8`（合入
+  `fix/one-agent-error-plain-20261214`）。本分支没有 rebase/合并它们
+  （lane 约定不许合并），所以仍停在自己的基线上。
+- 与金库分支（`fix/one-agent-vault-actions-20261214`、
+  `fix/one-agent-vault-flow-20261214`）的冲突按本 lane 约定**以本分支为准**：
+  它们改的正是本分支整体删除的金库面（`VaultUnlockPanel`、`vault-*` 模块、
+  `oa_vault_*` 用例）。它们想达成的效果（「别把金库说成可选」「凭据错误
+  给人话、只留一个动作」）在本分支里以「根本没有金库这一步」+「配置/重试
+  两个动作」实现，因此合并时**金库文件保持删除、相关用例保持删除**，
+  不要把它们恢复回来。
+- beta 上的 `fix/one-agent-error-plain-20261214`（`src/app/error-plain.ts`、
+  `src/ui/TranscriptError.tsx` 及其用例）与本分支**不冲突且应保留**：它是
+  错误展示层的通用改进，与凭据来源无关。建议的合并解析 = 本分支的删除 +
+  beta 的 `error-plain` 新增；`src/app/wave3-app.tsx` 以本分支为底再接入
+  `error-plain` 的调用点（本分支该文件已不含任何 vault 分支逻辑）。
+- 未合并、未删除任何其他分支；只推本分支。`beta`/`main` 的移动都来自
+  其他 lane（`git log 666b198..47496a8` 可查），本 lane 未推送过它们。
 
 ## 6. 有意保留的历史物（非产品代码）
 
