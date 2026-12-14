@@ -29,6 +29,11 @@
  *     resolver): the `vault` source states the fail-closed no-env-fallback
  *     posture, the explicit `env` rollback states that it is the env source.
  *     The two states never contradict each other on one screen.
+ *   - OA-VAULT-ACTIONS (2026-12-14): the status line is plain human copy — no
+ *     `vault:` debug prefix, and "not set up yet" reads as 未设置 instead of
+ *     已锁定. Exactly one applicable action is shown at a time: 未设置 →
+ *     首次设置 only, 已设置但未解锁 → 解锁 only, 已解锁 → 立即锁定 only.
+ *     Vault crypto/unlock logic is untouched by this UX-only change.
  *
  * Ownership: UI group (vault unlock surface).
  */
@@ -156,7 +161,11 @@ export function describeInitFailure(error: unknown): string {
   return "初始化失败";
 }
 
-function statusLine(snapshot: VaultSessionSnapshot, source: SecretSource): string {
+function statusLine(
+  snapshot: VaultSessionSnapshot,
+  source: SecretSource,
+  initState: VaultInitializationState | "unknown",
+): string {
   switch (snapshot.status) {
     case "unavailable":
       // Banner and hint must agree: the env rollback states that vault is
@@ -171,7 +180,9 @@ function statusLine(snapshot: VaultSessionSnapshot, source: SecretSource): strin
       return "已超时锁定 · 需要重新输入口令";
     case "locked":
     default:
-      return "已锁定";
+      // No vault yet is a different thing than a locked one: the only useful
+      // action is the first-time setup, and the copy says so.
+      return initState === "empty" ? "未设置" : "已锁定";
   }
 }
 
@@ -234,7 +245,7 @@ export function VaultUnlockPanel(props: VaultUnlockPanelProps): ReactElement {
     idleTimeoutMs = DEFAULT_VAULT_IDLE_TIMEOUT_MS,
     verifyKey = null,
     secretSource = null,
-    title = "vault",
+    title = "本机密钥",
     openRequest = null,
   } = props;
 
@@ -284,6 +295,9 @@ export function VaultUnlockPanel(props: VaultUnlockPanelProps): ReactElement {
   // session records why it locked and the surface reads that instead of
   // guessing. The two copies are mutually exclusive by construction.
   const relockedAfterReadFailure = !unlocked && snapshot.lastLockReason === "read-failed";
+  // "Not set up yet" is the one state that must not offer 解锁 (there is
+  // nothing to unlock) — and it must not show both buttons either.
+  const vaultEmpty = initProbe === "empty";
 
   // First-time setup is offered only on positive proof of an empty vault.
   // The probe is a passphrase-free index read; unknown/ready/unavailable all
@@ -407,12 +421,12 @@ export function VaultUnlockPanel(props: VaultUnlockPanelProps): ReactElement {
       data-testid="vault-unlock-panel"
       data-vault-status={snapshot.status}
       data-code={unavailable ? VAULT_UNAVAILABLE_CODE : undefined}
-      aria-label={`${title} 解锁`}
+      aria-label={`${title}：解锁与设置`}
       style={CARD_STYLE}
     >
       <div style={ROW_STYLE}>
         <span data-testid="vault-unlock-status" style={{ fontWeight: 600 }}>
-          {title}: {statusLine(snapshot, source)}
+          {statusLine(snapshot, source, initProbe)}
         </span>
         {unlocked ? (
           <button
@@ -427,41 +441,38 @@ export function VaultUnlockPanel(props: VaultUnlockPanelProps): ReactElement {
           >
             立即锁定
           </button>
-        ) : unavailable ? null : (
-          <span style={{ display: "flex", gap: "6px" }}>
-            <button
-              type="button"
-              data-testid="vault-unlock-toggle"
-              style={BUTTON_STYLE}
-              aria-expanded={open}
-              onClick={() => {
-                setOpen((current) => !current);
-                setInitOpen(false);
-                setError(null);
-                setInitError(null);
-              }}
-            >
-              {open ? "收起" : "解锁"}
-            </button>
-            {initProbe === "empty" ? (
-              <button
-                type="button"
-                data-testid="vault-init-toggle"
-                style={BUTTON_STYLE}
-                aria-expanded={initOpen}
-                onClick={() => {
-                  setInitOpen((current) => !current);
-                  setOpen(false);
-                  setInitPassphrase("");
-                  setInitConfirm("");
-                  setError(null);
-                  setInitError(null);
-                }}
-              >
-                首次设置
-              </button>
-            ) : null}
-          </span>
+        ) : unavailable ? null : vaultEmpty ? (
+          <button
+            type="button"
+            data-testid="vault-init-toggle"
+            style={BUTTON_STYLE}
+            aria-expanded={initOpen}
+            onClick={() => {
+              setInitOpen((current) => !current);
+              setOpen(false);
+              setInitPassphrase("");
+              setInitConfirm("");
+              setError(null);
+              setInitError(null);
+            }}
+          >
+            {initOpen ? "收起" : "首次设置"}
+          </button>
+        ) : (
+          <button
+            type="button"
+            data-testid="vault-unlock-toggle"
+            style={BUTTON_STYLE}
+            aria-expanded={open}
+            onClick={() => {
+              setOpen((current) => !current);
+              setInitOpen(false);
+              setError(null);
+              setInitError(null);
+            }}
+          >
+            {open ? "收起" : "解锁"}
+          </button>
         )}
       </div>
 
@@ -488,13 +499,13 @@ export function VaultUnlockPanel(props: VaultUnlockPanelProps): ReactElement {
 
       {/* OA-VAULT-FLOW: one short line instead of a paragraph — the point is
           that sending needs this, and the buttons above are the way in. */}
-      {!unavailable && !unlocked && !open && !initOpen ? (
+      {!unavailable && !unlocked && !open && !initOpen && !vaultEmpty ? (
         <span data-testid="vault-unlock-required" style={HINT_STYLE}>
           发送消息前需要先解锁。
         </span>
       ) : null}
 
-      {open && !unavailable && !unlocked ? (
+      {open && !unavailable && !unlocked && !vaultEmpty ? (
         <form data-testid="vault-unlock-form" onSubmit={onSubmit} style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
           <label style={ROW_STYLE}>
             <span style={{ flex: "0 0 auto" }}>解锁口令</span>
