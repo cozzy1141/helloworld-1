@@ -1,0 +1,172 @@
+{
+  "url": "http://127.0.0.1:8911/",
+  "results": [
+    {
+      "name": "desktop: two stored failures render as error lines",
+      "pass": true,
+      "detail": 2
+    },
+    {
+      "name": "desktop: human copy, no raw code in the sentence",
+      "pass": true,
+      "detail": [
+        "金库未解锁，消息没有发出去。",
+        "生成失败，请重试。"
+      ]
+    },
+    {
+      "name": "desktop: stable codes on data-code",
+      "pass": true,
+      "detail": [
+        "VAULT_LOCKED",
+        "UNKNOWN"
+      ]
+    },
+    {
+      "name": "desktop: raw resolver text absent from the transcript",
+      "pass": true
+    },
+    {
+      "name": "desktop: detail collapsed by default, 详情 present",
+      "pass": true,
+      "detail": {
+        "detailVisible": [
+          false,
+          false
+        ],
+        "toggles": [
+          "详情",
+          "详情"
+        ]
+      }
+    },
+    {
+      "name": "desktop: dismiss button present with a label",
+      "pass": true,
+      "detail": [
+        "忽略这条错误",
+        "忽略这条错误"
+      ]
+    },
+    {
+      "name": "desktop: 详情 reveals the raw text on demand",
+      "pass": true,
+      "detail": "credential resolution failed: VAULT_LOCKED"
+    },
+    {
+      "name": "desktop: 详情 collapses again",
+      "pass": true
+    },
+    {
+      "name": "desktop: close removes only that entry",
+      "pass": true,
+      "detail": [
+        "生成失败，请重试。"
+      ]
+    },
+    {
+      "name": "desktop: dismissal persisted browser-locally",
+      "pass": true,
+      "detail": "[\"b7b7b7b7-1111-4222-8333-944444444444-a1\"]"
+    },
+    {
+      "name": "desktop: reload does not bring the dismissed error back",
+      "pass": true,
+      "detail": {
+        "count": 1,
+        "texts": [
+          "生成失败，请重试。"
+        ]
+      }
+    },
+    {
+      "name": "desktop: no horizontal overflow",
+      "pass": true,
+      "detail": {
+        "scrollWidth": 1440,
+        "viewport": {
+          "w": 1440,
+          "h": 900
+        }
+      }
+    },
+    {
+      "name": "540px: two stored failures render as error lines",
+      "pass": true,
+      "detail": 2
+    },
+    {
+      "name": "540px: human copy only",
+      "pass": true,
+      "detail": [
+        "金库未解锁，消息没有发出去。",
+        "生成失败，请重试。"
+      ]
+    },
+    {
+      "name": "540px: raw resolver text absent from the transcript",
+      "pass": true
+    },
+    {
+      "name": "540px: detail collapsed by default",
+      "pass": true,
+      "detail": [
+        false,
+        false
+      ]
+    },
+    {
+      "name": "540px: error card fits the viewport (no clipped close button)",
+      "pass": true,
+      "detail": {
+        "card": {
+          "x": 16,
+          "y": 210,
+          "w": 508,
+          "h": 48
+        },
+        "close": {
+          "x": 491,
+          "y": 218,
+          "w": 22,
+          "h": 32
+        }
+      }
+    },
+    {
+      "name": "540px: no horizontal page overflow",
+      "pass": true,
+      "detail": {
+        "scrollWidth": 540,
+        "viewport": {
+          "w": 540,
+          "h": 812
+        }
+      }
+    },
+    {
+      "name": "540px: 详情 wraps inside the card and keeps the close button reachable",
+      "pass": true,
+      "detail": {
+        "card": {
+          "x": 16,
+          "y": 210,
+          "w": 508,
+          "h": 85
+        },
+        "scrollWidth": 540
+      }
+    },
+    {
+      "name": "540px: close dismisses the entry",
+      "pass": true,
+      "detail": 1
+    },
+    {
+      "name": "540px: reload keeps it dismissed",
+      "pass": true,
+      "detail": 1
+    }
+  ],
+  "failed": 0
+}

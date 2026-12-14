@@ -112,7 +112,14 @@ import { Approval, ApprovalController, approvalBeforeToolCall } from "../ui/Appr
 import { BudgetGate } from "../ui/BudgetGate.tsx";
 import { VaultUnlockPanel } from "../ui/VaultUnlockPanel.tsx";
 import { ErrorToast } from "../ui/ErrorToast.tsx";
+import { TranscriptError } from "../ui/TranscriptError.tsx";
 import { toUserFacingError, type UserFacingError } from "./error-toast-copy.ts";
+import {
+  loadDismissedFailures,
+  resolveStoredFailure,
+  saveDismissedFailures,
+  withDismissedFailure,
+} from "./error-plain.ts";
 import { Composer } from "../ui/Composer.tsx";
 import { CronPanel } from "../ui/CronPanel.tsx";
 import { DiffPreview, type FileChange } from "../ui/DiffPreview.tsx";
@@ -739,6 +746,16 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
   // old full-width error strip. The raw status stays in `generation.status`
   // for retry/debug; only the Chinese copy is rendered visibly.
   const [errorToast, setErrorToast] = useState<UserFacingError | null>(null);
+  // OA-ERROR-PLAIN: transcript failures are dismissible; closed ids persist on
+  // this browser so a dismissed historical error never pops back.
+  const [dismissedFailures, setDismissedFailures] = useState<string[]>(() => loadDismissedFailures());
+  const dismissFailureEntry = useCallback((id: string) => {
+    setDismissedFailures((current) => {
+      const next = withDismissedFailure(current, id);
+      saveDismissedFailures(next);
+      return next;
+    });
+  }, []);
 
   // S3 wiring (B4/B9): the host owns the vault session; subscribe so the
   // snapshot panel re-reads on lock transitions. No session → unavailable.
@@ -2497,6 +2514,11 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
             {messages.map((entry) => {
               const isUser = entry.message.role === "user";
               const text = messageText(entry.message.content);
+              // OA-ERROR-PLAIN: a stored generation failure renders as one
+              // Chinese sentence + 详情, not the raw resolver text. Dismissing it
+              // hides the entry until the user clears browser storage.
+              const failure = isUser ? null : resolveStoredFailure(text);
+              if (failure && dismissedFailures.includes(entry.id)) return null;
               return isUser ? (
                 <div key={entry.id} className="oa-turn oa-turn-user" data-role="user">
                   <div className="oa-user-bubble">{text}</div>
@@ -2519,7 +2541,11 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
               ) : (
                 <div key={entry.id} className="oa-turn oa-turn-assistant" data-role="assistant">
                   <div className="oa-assistant-name">one-agent AI</div>
-                  <div className="oa-assistant-body">{renderMessageBody(text)}</div>
+                  {failure ? (
+                    <TranscriptError failure={failure} onDismiss={() => dismissFailureEntry(entry.id)} />
+                  ) : (
+                    <div className="oa-assistant-body">{renderMessageBody(text)}</div>
+                  )}
                 </div>
               );
             })}
@@ -3366,6 +3392,34 @@ const OA_SHELL_CSS = `
   background: transparent; color: inherit; font-size: 12px; line-height: 1; cursor: pointer;
 }
 .oa-error-toast-close:hover { background: var(--oa-error-border,#caa9a5); }
+/* OA-ERROR-PLAIN: historical transcript failure — one Chinese line, collapsed
+   raw detail behind 详情, one-click dismiss. Wraps on ~540px, no fixed width. */
+.oa-transcript-error {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  max-width: 640px; padding: 7px 10px;
+  border: 1px solid var(--oa-error-border,#caa9a5);
+  border-radius: 10px;
+  background: var(--oa-error-bg,#f3e8e6);
+  color: var(--oa-error,#774545);
+  font-size: 13px; line-height: 1.45;
+}
+.oa-transcript-error-text { flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
+.oa-transcript-error-toggle,
+.oa-transcript-error-close {
+  flex: none; padding: 2px 8px; border: 1px solid transparent; border-radius: 7px;
+  background: transparent; color: inherit; font: inherit; font-size: 12px; cursor: pointer;
+}
+.oa-transcript-error-close {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 22px; height: 22px; min-height: 22px; padding: 0; border-radius: 50%;
+}
+.oa-transcript-error-toggle:hover,
+.oa-transcript-error-close:hover { background: var(--oa-error-border,#caa9a5); }
+.oa-transcript-error-detail {
+  flex: 1 1 100%; padding: 6px 8px; border-radius: 7px;
+  background: var(--oa-surface-2,#f0eadc); font-size: 12px;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
 .oa-generation-actions-status { flex: 1; min-width: 0; color: var(--oa-text-muted,#5c5c5c); overflow-wrap: anywhere; }
 .oa-generation-stop, .oa-generation-retry { flex: none; border-radius: 999px; padding: 5px 12px; font-size: 12px; }
 .oa-generation-stop { border: 1px solid var(--oa-warning-border,#c9bda0); background: var(--oa-warning-bg,#f1efe8); color: var(--oa-warning,#73613a); }
