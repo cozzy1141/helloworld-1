@@ -3,9 +3,14 @@
 Lane branch: `fix/cred-broker-stage6-20261214`
 Baseline: `origin/fix/cred-broker-stage5-20261214` @ `993ea011386e8ed9446f6befe8f9c77e2d29ca99`
 (push only, no merge).
-`origin/beta` @ `d0faa6f0931f663b6433856d33c23016a572fd62` already contains Stage4 but **not**
-Stage5, so the merge order is Stage5 first, then this branch. The branch was therefore cut from the
-Stage5 head, not from `beta`; merging in the other order would drag a Stage5-less tree into Stage6.
+
+At cut time `origin/beta` @ `d0faa6f0931f663b6433856d33c23016a572fd62` already contained Stage4 but
+**not** Stage5, so cutting from `beta` would have produced a Stage5-less tree and the branch was cut
+from the Stage5 head instead. While this lane ran, `beta` advanced to
+`a8eaf24ec4a0d9613b062a180575196fcf6d6ead` ("Merge … stage5 … into beta"), so the intended merge
+order is now already satisfied: `993ea01` is an ancestor of `beta`, `beta` does **not** contain
+Stage6, and a trial merge of this branch into `a8eaf24` is conflict-free (`git merge-tree
+--write-tree` returns a tree).
 
 Stage6 answers Stage5's first open prerequisite: a lane capability that is minted **at lease
 bootstrap** and whose life is the lease's life, instead of one capability per dispatch. A lease (one
@@ -203,6 +208,11 @@ The mock flow uses a local bare repo as the upstream and a placeholder secret
 (`bundleTestSecret`) registered with the audit sanitizer; no real credential and no real
 Kaggle/Colab endpoint is contacted.
 
+Merge check: a throwaway worktree at `origin/beta` (`a8eaf24`, which now carries Stage4 + Stage5) was
+merged with this branch, then `go build ./...`, `go vet ./internal/credbroker/` and
+`go test ./internal/credbroker/ ./cmd/cred-lease/` were run there — all green. Stage4's
+`dispatch*.go` and Stage6's `leasebootstrap*.go` coexist in one package without renaming.
+
 ## 7. Residual prerequisites before the static lane PAT can be deleted
 
 Stage6 is the issuer; it does not by itself remove the PAT. Checklist:
@@ -213,12 +223,13 @@ Stage6 is the issuer; it does not by itself remove the PAT. Checklist:
 - [x] Revocation at lease end by lease (± lane), idempotent.
 - [x] Lane environment carries only the capability; audit has no token or secret.
 - [x] Bundle-push path (Stage5) works with a lease capability end to end (mock upstream).
-- [ ] **Merge order**: Stage5 (`993ea01`) into `beta` first, then this branch. `origin/beta`
-      currently has neither.
-- [ ] **Stage4 dispatch issuance** (`7f71ba8`) must be merged and taught to *reuse* the lease
-      capability instead of minting per dispatch — otherwise the lane still gets a fresh token per
-      dispatch and there is no reason to drop the PAT. Stage6 deliberately names its symbols
-      distinctly (`LeaseEnv*`, `leasebootstrap*.go`, `Server.Lease`) so that merge is mechanical.
+- [x] **Merge order**: Stage5 (`993ea01`) is now merged into `beta` (`a8eaf24`); this branch sits on
+      top of the Stage5 head and trial-merges cleanly. `beta` has no Stage6 yet.
+- [ ] **Stage4 dispatch issuance** (`7f71ba8`, already in `beta` via `d0faa6f`) must be taught to
+      *reuse* the lease capability instead of minting per dispatch — otherwise the lane still gets a
+      fresh token per dispatch and there is no reason to drop the PAT. Stage6 deliberately names
+      its symbols distinctly (`LeaseEnv*`, `leasebootstrap*.go`, `Server.Lease`) so that merge is
+      mechanical; the trial merge above proves the two trees compile and test together.
 - [ ] **Lease bootstrap hook**: the executor/lease registration path (Kaggle/Colab bootstrap)
       must actually call `cred-lease watch` (or the in-process `LeaseSession.KeepAlive`) and export
       `BRIDGE_CRED_*` into the lane. Today the CLI and library exist; no deploy unit invokes them.
