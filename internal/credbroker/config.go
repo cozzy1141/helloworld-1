@@ -176,6 +176,11 @@ type Config struct {
 	// BundleMaxBytes is the per-upload limit for that plane. Zero selects the
 	// default (32 MiB); values above the hard ceiling are refused at load time.
 	BundleMaxBytes int64 `json:"bundle_max_bytes,omitempty"`
+
+	// LeaseBootstrap enables the Stage6 lease-scoped issuance routes on the
+	// admin socket (/v1/lease/*). Off by default: a Stage1-5 config keeps its
+	// exact behaviour and no lease capability can be minted.
+	LeaseBootstrap bool `json:"lease_bootstrap,omitempty"`
 }
 
 // LoadConfig reads and validates the config file. File mode is not inspected

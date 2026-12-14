@@ -76,6 +76,11 @@ func main() {
 		srv.EnableBundlePush(cfg.BundleMaxBytes)
 		log.Printf("cred-broker: bundle-push plane enabled (max_bytes=%d)", cfg.BundleMaxBytes)
 	}
+	if cfg.LeaseBootstrap {
+		// Stage6 banner: lease-scoped issuance is opt-in and admin-socket only.
+		srv.EnableLeaseBootstrap()
+		log.Printf("cred-broker: lease-bootstrap issuance enabled (admin socket only)")
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

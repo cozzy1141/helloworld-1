@@ -4,6 +4,7 @@
   "state_dir": "/var/lib/cred-broker",
   "bundle_push": false,
   "bundle_max_bytes": 33554432,
+  "lease_bootstrap": false,
   "entries": [
     {
       "name": "git/test",

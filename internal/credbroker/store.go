@@ -35,6 +35,11 @@ type IssueInput struct {
 	MaxTTL  time.Duration
 	Kind    string // "git" (default) or "ai"
 	Grants  []Grant
+
+	// Stage6 lease-scoped lifecycle. Zero on every non-lease path, so records
+	// issued by Stage1-5 keep exactly their old shape.
+	LeaseRenewInterval time.Duration
+	LeaseMaxRenews     int
 }
 
 // ErrNotFound is returned by Lookup/Revoke when the token or binding is unknown.
@@ -184,6 +189,12 @@ func (s *Store) Issue(in IssueInput) (string, *Capability, error) {
 		MaxExpiresAt: now.Add(maxTTL),
 		Status:       StatusActive,
 		Audience:     "lane",
+	}
+	if in.LeaseRenewInterval > 0 {
+		c.RenewIntervalS = int(in.LeaseRenewInterval / time.Second)
+	}
+	if in.LeaseMaxRenews > 0 {
+		c.MaxRenews = in.LeaseMaxRenews
 	}
 
 	s.mu.Lock()

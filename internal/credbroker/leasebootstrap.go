@@ -1,0 +1,500 @@
+package credbroker
+
+import (
+	"errors"
+	"fmt"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Stage6: lease-scoped capability issuance at lease bootstrap.
+//
+// Stage4 mints one capability per dispatch, right before the control plane
+// uploads a lane's environment. A lease (one executor slot on a Kaggle/Colab
+// style host) usually carries several dispatches and outlives each of them, so
+// the lane host needs a capability whose lifetime is the lease's lifetime:
+//
+//	lease bootstrap → issue once (bound to lease + lane + entries + branch set)
+//	lease alive     → sliding renewal, rate-limited, capped by a hard deadline
+//	lease ends      → revoke by lease (one call, every token of that lease)
+//
+// Nothing in this file reads a credential value. The lane host only ever
+// receives BRIDGE_CRED_* (a capability token plus the broker URL); the upstream
+// credential stays inside the broker and is injected on redemption.
+//
+// Default off. The admin routes mount only when EnableLeaseBootstrap was called
+// (config.lease_bootstrap), and the lane-side tool refuses to run without
+// BRIDGE_CRED_LEASE_BOOTSTRAP=on.
+
+// Environment variables injected into the lane at lease bootstrap. The values
+// are the same wire names Stage4 uses (so an adapter or helper reads one key
+// set regardless of which issuer minted the token), but the Go identifiers are
+// distinct so both stages can coexist in one package after they are merged.
+const (
+	LeaseEnvURL        = "BRIDGE_CRED_URL"
+	LeaseEnvToken      = "BRIDGE_CRED_TOKEN"
+	LeaseEnvExpires    = "BRIDGE_CRED_EXPIRES"
+	LeaseEnvMaxExpires = "BRIDGE_CRED_MAX_EXPIRES"
+	LeaseEnvID         = "BRIDGE_CRED_ID"
+	LeaseEnvLane       = "BRIDGE_CRED_LANE"
+	LeaseEnvLease      = "BRIDGE_CRED_LEASE"
+)
+
+// Lease-bootstrap limits. They are deliberately tighter than the store's
+// absolute ceilings: a lease token is minted unattended, so the shapes it may
+// ask for are a closed set.
+const (
+	// DefaultLeaseRenewInterval is how often a healthy lease renews. It is
+	// well below the default TTL so one lost renewal does not expire a lease.
+	DefaultLeaseRenewInterval = 5 * time.Minute
+	// MinLeaseRenewInterval is the floor: a caller may not turn renewal into a
+	// free issue loop (each renewal is an audit row and a store write).
+	MinLeaseRenewInterval = 30 * time.Second
+	// MaxLeaseRenews is the absolute renewal-count ceiling for any lease token,
+	// independent of the clock. The hard deadline (MaxExpiresAt) is the other
+	// ceiling; both must hold.
+	MaxLeaseRenews = 48
+	// MaxLeaseGrants bounds the pre-authorization set a lease may declare.
+	MaxLeaseGrants = 16
+)
+
+// leaseBranchPrefixes is the closed set of branch families a lease-scoped push
+// grant may name. Leases work on topic branches; integration refs are refused
+// by protectedPush anyway, this makes the intent explicit at issue time.
+var leaseBranchPrefixes = []string{"refs/heads/fix/", "refs/heads/feat/"}
+
+// LeaseSpec is the lease host's declaration. It is the lease analogue of
+// Stage4's DispatchSpec: identity (lease/lane/backend), repository, the closed
+// pre-authorization set and the lifecycle knobs. Zero TTL knobs fall back to
+// the design defaults; nothing is inferred from the environment.
+type LeaseSpec struct {
+	Trace   string
+	Session string
+	Lane    string
+	Backend string
+	Lease   string
+	Repo    string
+	Kind    string
+	TTL     time.Duration
+	MaxTTL  time.Duration
+	// RenewInterval is the minimum spacing between renewals.
+	RenewInterval time.Duration
+	// MaxRenews is the renewal count ceiling; zero derives it from TTL/MaxTTL.
+	MaxRenews int
+	Grants    []Grant
+}
+
+// LeaseRenewCap derives the renewal-count ceiling from the TTL pair: enough
+// renewals to cover the hard window, never above MaxLeaseRenews.
+func LeaseRenewCap(ttl, maxTTL time.Duration) int {
+	if ttl <= 0 {
+		ttl = DefaultTTL
+	}
+	if maxTTL <= 0 {
+		maxTTL = DefaultMaxTTL
+	}
+	n := int(maxTTL/ttl) + 1
+	if n < 1 {
+		n = 1
+	}
+	if n > MaxLeaseRenews {
+		n = MaxLeaseRenews
+	}
+	return n
+}
+
+// withDefaults fills the optional knobs. It is a pure value transform so
+// validation and normalization see exactly the same numbers.
+func (s LeaseSpec) withDefaults() LeaseSpec {
+	if s.TTL <= 0 {
+		s.TTL = DefaultTTL
+	}
+	if s.MaxTTL <= 0 {
+		s.MaxTTL = DefaultMaxTTL
+	}
+	if s.RenewInterval <= 0 {
+		s.RenewInterval = DefaultLeaseRenewInterval
+	}
+	if s.MaxRenews <= 0 {
+		s.MaxRenews = LeaseRenewCap(s.TTL, s.MaxTTL)
+	}
+	return s
+}
+
+// Validate applies the lease-only restrictions. entries may be nil (unit
+// tests); when present, every grant entry must exist and its kind must match
+// the capability kind, so a lease cannot be issued for an entry the broker
+// would never serve.
+//
+// Everything Stage4 refuses is refused here too (force, delete, integration
+// refs), plus the lease-specific shape: identity binding is mandatory, the
+// branch set is limited to fix/* and feat/*, and the renewal knobs are bounded.
+func (s LeaseSpec) Validate(entries map[string]Entry) error {
+	s = s.withDefaults()
+	if strings.TrimSpace(s.Lease) == "" {
+		return fmt.Errorf("cred-lease: lease binding is required")
+	}
+	if strings.TrimSpace(s.Lane) == "" {
+		return fmt.Errorf("cred-lease: lane binding is required")
+	}
+	if strings.TrimSpace(s.Backend) == "" {
+		return fmt.Errorf("cred-lease: backend binding is required")
+	}
+	if strings.TrimSpace(s.Trace) == "" {
+		return fmt.Errorf("cred-lease: trace binding is required")
+	}
+	if strings.ContainsAny(s.Lease, " \t\r\n/") {
+		return fmt.Errorf("cred-lease: lease id %q contains a forbidden character", s.Lease)
+	}
+	if strings.ContainsAny(s.Lane, " \t\r\n/") {
+		return fmt.Errorf("cred-lease: lane id %q contains a forbidden character", s.Lane)
+	}
+	if strings.Contains(s.Repo, "..") {
+		return fmt.Errorf("cred-lease: repo %q contains a traversal segment", s.Repo)
+	}
+	if len(s.Grants) == 0 {
+		return fmt.Errorf("cred-lease: no grants declared")
+	}
+	if len(s.Grants) > MaxLeaseGrants {
+		return fmt.Errorf("cred-lease: %d grants declared, limit is %d", len(s.Grants), MaxLeaseGrants)
+	}
+	kind, err := issueKind(s.Kind, s.Grants)
+	if err != nil {
+		return err
+	}
+	if kind == KindGit && strings.TrimSpace(s.Repo) == "" {
+		return fmt.Errorf("cred-lease: git capability needs a repo binding")
+	}
+
+	seen := map[string]bool{}
+	for i, g := range s.Grants {
+		entry := strings.TrimSpace(g.Entry)
+		if entry == "" {
+			return fmt.Errorf("cred-lease: grant[%d] has no entry", i)
+		}
+		if seen[strings.ToLower(entry)] {
+			return fmt.Errorf("cred-lease: duplicate entry %q", entry)
+		}
+		seen[strings.ToLower(entry)] = true
+		if len(g.Ops) == 0 {
+			return fmt.Errorf("cred-lease: grant[%d] has no operations", i)
+		}
+		if g.Force {
+			return fmt.Errorf("cred-lease: grant[%d] requests force; lease grants are never force", i)
+		}
+		if g.Delete {
+			return fmt.Errorf("cred-lease: grant[%d] requests delete; lease grants are never delete", i)
+		}
+		if err := validateGrant(kind, g); err != nil {
+			return fmt.Errorf("cred-lease: grant[%d]: %w", i, err)
+		}
+		if entries != nil {
+			e, ok := entries[entry]
+			if !ok {
+				return fmt.Errorf("cred-lease: grant[%d] names unknown entry %q", i, entry)
+			}
+			if e.KindOrDefault() != kind {
+				return fmt.Errorf("cred-lease: grant[%d] entry %q is a %s entry, capability is %s",
+					i, entry, e.KindOrDefault(), kind)
+			}
+		}
+		if !containsOp(g.Ops, OpPush) {
+			continue
+		}
+		if len(g.RefAllow) == 0 {
+			return fmt.Errorf("cred-lease: push grant[%d] needs an explicit branch pattern", i)
+		}
+		for _, pat := range g.RefAllow {
+			if err := leaseBranchPattern(pat); err != nil {
+				return fmt.Errorf("cred-lease: grant[%d]: %w", i, err)
+			}
+		}
+		// ref_deny may only narrow. Naming an integration branch here is
+		// redundant (protectedPush refuses it anyway) but harmless; what must
+		// not happen is a ref_deny pattern being the only guard, which is why
+		// the ref_allow check above is unconditional.
+	}
+	if s.TTL < MinTokenTTL || s.TTL > MaxTokenTTL {
+		return fmt.Errorf("cred-lease: ttl %s outside [%s,%s]", s.TTL, MinTokenTTL, MaxTokenTTL)
+	}
+	if s.MaxTTL < s.TTL {
+		return fmt.Errorf("cred-lease: max_ttl %s is below ttl %s", s.MaxTTL, s.TTL)
+	}
+	if s.MaxTTL > MaxTokenLife || s.MaxTTL >= 24*time.Hour {
+		return fmt.Errorf("cred-lease: max_ttl %s must be at most %s", s.MaxTTL, MaxTokenLife)
+	}
+	if s.RenewInterval < MinLeaseRenewInterval {
+		return fmt.Errorf("cred-lease: renew interval %s below %s", s.RenewInterval, MinLeaseRenewInterval)
+	}
+	if s.RenewInterval >= s.TTL {
+		return fmt.Errorf("cred-lease: renew interval %s must be shorter than ttl %s", s.RenewInterval, s.TTL)
+	}
+	if s.MaxRenews < 1 || s.MaxRenews > MaxLeaseRenews {
+		return fmt.Errorf("cred-lease: max_renews %d outside [1,%d]", s.MaxRenews, MaxLeaseRenews)
+	}
+	return nil
+}
+
+// leaseBranchPattern accepts only a full ref under one of the lease branch
+// families. A bare "refs/heads/fix" (no topic) or an integration ref is
+// refused: the pattern is the lease's write scope, and it must say "topic
+// branch" unambiguously.
+func leaseBranchPattern(pat string) error {
+	p := strings.TrimSpace(pat)
+	if p == "" {
+		return fmt.Errorf("empty branch pattern")
+	}
+	if protectedPush(p) {
+		return fmt.Errorf("branch pattern %q names a protected branch", p)
+	}
+	for _, prefix := range leaseBranchPrefixes {
+		if p == strings.TrimSuffix(prefix, "/") {
+			return fmt.Errorf("branch pattern %q has no topic under %s", p, prefix)
+		}
+		if !strings.HasPrefix(p, prefix) {
+			continue
+		}
+		if len(strings.TrimPrefix(p, prefix)) == 0 {
+			return fmt.Errorf("branch pattern %q has no topic under %s", p, prefix)
+		}
+		return nil
+	}
+	return fmt.Errorf("branch pattern %q must start with refs/heads/fix/ or refs/heads/feat/", p)
+}
+
+// Normalize validates and turns the declaration into the store request. The
+// bindings become immutable fields of the issued capability.
+func (s LeaseSpec) Normalize(entries map[string]Entry) (IssueInput, error) {
+	if err := s.Validate(entries); err != nil {
+		return IssueInput{}, err
+	}
+	s = s.withDefaults()
+	return IssueInput{
+		Trace: strings.TrimSpace(s.Trace), Session: strings.TrimSpace(s.Session),
+		Lane: strings.TrimSpace(s.Lane), Backend: strings.TrimSpace(s.Backend),
+		Lease: strings.TrimSpace(s.Lease), Repo: strings.TrimSpace(s.Repo),
+		TTL: s.TTL, MaxTTL: s.MaxTTL, Kind: s.Kind,
+		Grants:             cloneGrants(s.Grants),
+		LeaseRenewInterval: s.RenewInterval,
+		LeaseMaxRenews:     s.MaxRenews,
+	}, nil
+}
+
+// LeaseIssuer is the broker-side lease-bootstrap surface. It is only reachable
+// from the admin unix socket, and only mounted when the operator enabled it.
+type LeaseIssuer struct {
+	Store   *Store
+	Audit   *AuditLog
+	Entries map[string]Entry
+}
+
+// NewLeaseIssuer builds the issuer. entries is the broker's entry map; it is
+// used to refuse a declaration that names an entry the broker cannot serve.
+func NewLeaseIssuer(store *Store, audit *AuditLog, entries map[string]Entry) *LeaseIssuer {
+	return &LeaseIssuer{Store: store, Audit: audit, Entries: entries}
+}
+
+// Bootstrap mints the lease capability. The audit row is written before the
+// token is returned; if the row cannot be written the token is revoked and the
+// caller gets an error (same fail-closed ordering as the other issue paths).
+func (l *LeaseIssuer) Bootstrap(spec LeaseSpec) (string, *Capability, error) {
+	in, err := spec.Normalize(l.Entries)
+	if err != nil {
+		return "", nil, err
+	}
+	token, cap, err := l.Store.Issue(in)
+	if err != nil {
+		return "", nil, err
+	}
+	entries := make([]string, 0, len(cap.Grants))
+	for _, g := range cap.Grants {
+		entries = append(entries, g.Entry)
+	}
+	if err := l.Audit.Write(Event{
+		Actor: "lease-host", Event: "cap.bootstrap", TokenID: cap.ID,
+		Trace: cap.Trace, Session: cap.Session, Lane: cap.Lane, Backend: cap.Backend,
+		Lease: cap.Lease, Kind: cap.KindOrDefault(), Decision: "allow", Result: "ok",
+		Detail: fmt.Sprintf("kind=%s repo=%s entries=%s ttl=%s max_ttl=%s renew_s=%d max_renews=%d",
+			cap.KindOrDefault(), cap.Repo, strings.Join(entries, ","),
+			cap.ExpiresAt.Sub(cap.IssuedAt), cap.MaxExpiresAt.Sub(cap.IssuedAt),
+			cap.RenewIntervalS, cap.MaxRenews),
+	}); err != nil {
+		_, _ = l.Store.Revoke(token, "audit-unavailable")
+		return "", nil, fmt.Errorf("cred-lease: audit unavailable: %w", err)
+	}
+	return token, cap, nil
+}
+
+// Renew slides the lease capability forward. The binding is checked first: a
+// token can only be renewed by the (lease, lane) it was minted for. Then the
+// renewal rate, the renewal count and the hard deadline are enforced.
+func (l *LeaseIssuer) Renew(token, lease, lane string, ttl time.Duration) (*Capability, error) {
+	cap, err := l.Store.RenewLease(token, lease, lane, ttl)
+	if err != nil {
+		code := ""
+		var d *Denial
+		if errors.As(err, &d) {
+			code = string(d.Code)
+		}
+		_ = l.Audit.Write(Event{Actor: "lease-host", Event: "cap.renew",
+			Lease: lease, Lane: lane, Decision: "deny", Result: "denied",
+			Code: code, Detail: "renew refused"})
+		return nil, err
+	}
+	if err := l.Audit.Write(Event{
+		Actor: "lease-host", Event: "cap.renew", TokenID: cap.ID, Trace: cap.Trace,
+		Session: cap.Session, Lane: cap.Lane, Backend: cap.Backend, Lease: cap.Lease,
+		Kind: cap.KindOrDefault(), Decision: "allow", Result: "ok",
+		Detail: fmt.Sprintf("renew_count=%d expires_at=%s max_expires_at=%s",
+			cap.RenewCount, cap.ExpiresAt.Format(time.RFC3339), cap.MaxExpiresAt.Format(time.RFC3339)),
+	}); err != nil {
+		// A renewal the audit cannot account for must not extend the token.
+		_, _ = l.Store.Revoke(token, "audit-unavailable")
+		return nil, fmt.Errorf("cred-lease: audit unavailable: %w", err)
+	}
+	return cap, nil
+}
+
+// End revokes every capability of a lease. lane narrows the match when the
+// lease host knows its own lane; an empty lane revokes all tokens of the lease
+// (the lease is dead, nothing it minted may survive).
+func (l *LeaseIssuer) End(lease, lane, reason string) (int, error) {
+	lease = strings.TrimSpace(lease)
+	if lease == "" {
+		return 0, fmt.Errorf("cred-lease: lease binding is required")
+	}
+	if reason == "" {
+		reason = "lease-end"
+	}
+	lane = strings.TrimSpace(lane)
+	n, err := l.Store.revokeMatching(reason, func(c *Capability) bool {
+		if c.Lease != lease || c.Status == StatusRevoked {
+			return false
+		}
+		if lane != "" && !strings.EqualFold(c.Lane, lane) {
+			return false
+		}
+		return true
+	})
+	if err != nil {
+		return n, err
+	}
+	if err := l.Audit.Write(Event{
+		Actor: "lease-host", Event: "cap.end", Lease: lease, Lane: lane,
+		Decision: "allow", Result: "ok",
+		Detail: fmt.Sprintf("revoked=%d reason=%s", n, reason),
+	}); err != nil {
+		return n, fmt.Errorf("cred-lease: audit unavailable: %w", err)
+	}
+	return n, nil
+}
+
+// RenewLease is the store-side renewal for lease-scoped tokens: token →
+// binding → liveness → rate → count → hard cap. It runs under the store mutex
+// so two concurrent renewals cannot both pass the count check.
+func (s *Store) RenewLease(token, lease, lane string, ttl time.Duration) (*Capability, error) {
+	lease = strings.TrimSpace(lease)
+	lane = strings.TrimSpace(lane)
+	if lease == "" || lane == "" {
+		return nil, &Denial{Code: CodeLeaseMismatch, Hint: "lease and lane are required to renew"}
+	}
+	if ttl <= 0 {
+		ttl = DefaultTTL
+	}
+	if ttl < MinTokenTTL || ttl > MaxTokenTTL {
+		return nil, fmt.Errorf("cred-broker: renew ttl %s outside [%s,%s]", ttl, MinTokenTTL, MaxTokenTTL)
+	}
+	sum := tokenSHA256(token)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok := s.caps[sum]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	if c.Lease == "" || !strings.EqualFold(c.Lease, lease) || !strings.EqualFold(c.Lane, lane) {
+		return nil, &Denial{Code: CodeLeaseMismatch, Scope: c.Lease,
+			Hint: "capability is bound to a different lease or lane"}
+	}
+	now := s.clock().UTC()
+	if d := c.active(now); d != nil {
+		return nil, d
+	}
+	if c.RenewIntervalS > 0 {
+		// Before the first renewal the cadence is measured from issuance, so a
+		// lane cannot burn its renewal budget (or slide its expiry) instantly.
+		last := c.LastRenewAt
+		if last.IsZero() {
+			last = c.IssuedAt
+		}
+		if interval := time.Duration(c.RenewIntervalS) * time.Second; now.Sub(last) < interval {
+			return nil, &Denial{Code: CodeRenewTooSoon, Scope: interval.String(),
+				Hint: "renewal arrived before the lease renew interval elapsed"}
+		}
+	}
+	if c.MaxRenews > 0 && c.RenewCount >= c.MaxRenews {
+		return nil, &Denial{Code: CodeRenewCapReached, Scope: strconv.Itoa(c.MaxRenews),
+			Hint: "renewal count ceiling reached"}
+	}
+	next := now.Add(ttl)
+	if next.After(c.MaxExpiresAt) {
+		return nil, &Denial{Code: CodeRenewCapReached, Scope: "hard-cap",
+			Hint: "renew would pass the lease hard deadline"}
+	}
+	c.ExpiresAt = next
+	c.RenewCount++
+	c.LastRenewAt = now
+	if err := s.saveLocked(); err != nil {
+		return nil, err
+	}
+	return c.Clone(), nil
+}
+
+// LaneEnvironment renders the environment the lease host may hand to the lane:
+// the broker URL, the capability token and the token's public metadata. It
+// never includes an upstream credential, an entry credential reference or a
+// session identifier. The caller writes these pairs into a 0600 env file.
+func LaneEnvironment(brokerURL, token string, cap *Capability) ([]string, error) {
+	u, err := url.Parse(strings.TrimSpace(brokerURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, fmt.Errorf("cred-lease: broker URL must be an http(s) URL")
+	}
+	if cap == nil {
+		return nil, fmt.Errorf("cred-lease: capability is required")
+	}
+	if !strings.HasPrefix(token, TokenPrefixGit) && !strings.HasPrefix(token, TokenPrefixAI) &&
+		!strings.HasPrefix(token, TokenPrefixAPI) {
+		return nil, fmt.Errorf("cred-lease: token is not a capability")
+	}
+	return []string{
+		LeaseEnvURL + "=" + u.String(),
+		LeaseEnvToken + "=" + token,
+		LeaseEnvExpires + "=" + cap.ExpiresAt.UTC().Format(time.RFC3339),
+		LeaseEnvMaxExpires + "=" + cap.MaxExpiresAt.UTC().Format(time.RFC3339),
+		LeaseEnvID + "=" + cap.ID,
+		LeaseEnvLane + "=" + cap.Lane,
+		LeaseEnvLease + "=" + cap.Lease,
+	}, nil
+}
+
+// LeaseBootstrapEnabled reads the lane-side opt-in. Absent/empty/off means the
+// lease bootstrap path does not exist: no client, no socket, no token.
+func LeaseBootstrapEnabled(getenv func(string) string) (bool, error) {
+	raw := strings.TrimSpace(getenv(EnvLeaseBootstrap))
+	if raw == "" {
+		return false, nil
+	}
+	switch strings.ToLower(raw) {
+	case "1", "true", "yes", "on":
+		return true, nil
+	case "0", "false", "no", "off":
+		return false, nil
+	default:
+		return false, fmt.Errorf("cred-lease: %s wants on/off (got %q)", EnvLeaseBootstrap, raw)
+	}
+}
+
+// EnvLeaseBootstrap is the lane-side gate. Distinct from Stage4's
+// BRIDGE_CRED_DISPATCH: a lease may enable either issuer, never both.
+const EnvLeaseBootstrap = "BRIDGE_CRED_LEASE_BOOTSTRAP"

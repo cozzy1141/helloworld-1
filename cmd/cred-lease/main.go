@@ -1,0 +1,338 @@
+// Command cred-lease is the Stage6 lease-bootstrap credential helper.
+//
+// It is what a lease bootstrap/registration step runs on the lease host: it
+// asks the broker (admin unix socket) for one capability bound to the lease,
+// writes the lane's BRIDGE_CRED_* environment into a 0600 file, slides the
+// capability while the lease lives, and revokes it when the lease ends. The
+// lane never sees an upstream credential — only the capability token.
+//
+// Default off: without BRIDGE_CRED_LEASE_BOOTSTRAP=on the command prints that
+// it is disabled and exits 0 without touching a socket, a file or the broker.
+//
+// Subcommands:
+//
+//	bootstrap  issue once, write the env file, exit (token discarded)
+//	watch      issue once, write the env file, renew until SIGTERM/SIGINT,
+//	           then revoke (the lease-bootstrap mode)
+//	renew      one-shot renewal of an existing lease capability
+//	end        revoke every capability of a lease (lease end / death)
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"sort"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/stickland1101/bridge/internal/credbroker"
+)
+
+const envToken = "BRIDGE_CRED_TOKEN"
+
+// leaseDeclaration is the on-disk declaration the lease bootstrap writes. It
+// mirrors the admin wire shape (seconds, not Go durations) so a shell/python
+// bootstrap can emit it without knowing Go's encoding.
+type leaseDeclaration struct {
+	Trace            string             `json:"trace"`
+	Session          string             `json:"session,omitempty"`
+	Lane             string             `json:"lane"`
+	Backend          string             `json:"backend"`
+	Lease            string             `json:"lease"`
+	Repo             string             `json:"repo,omitempty"`
+	Kind             string             `json:"kind,omitempty"`
+	TTLSec           int                `json:"ttl_s,omitempty"`
+	MaxTTLSec        int                `json:"max_ttl_s,omitempty"`
+	RenewIntervalSec int                `json:"renew_interval_s,omitempty"`
+	MaxRenews        int                `json:"max_renews,omitempty"`
+	Grants           []credbroker.Grant `json:"grants"`
+}
+
+func (d leaseDeclaration) spec() credbroker.LeaseSpec {
+	return credbroker.LeaseSpec{
+		Trace: d.Trace, Session: d.Session, Lane: d.Lane, Backend: d.Backend,
+		Lease: d.Lease, Repo: d.Repo, Kind: d.Kind,
+		TTL:           time.Duration(d.TTLSec) * time.Second,
+		MaxTTL:        time.Duration(d.MaxTTLSec) * time.Second,
+		RenewInterval: time.Duration(d.RenewIntervalSec) * time.Second,
+		MaxRenews:     d.MaxRenews,
+		Grants:        d.Grants,
+	}
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	os.Exit(run(ctx, os.Args[1:], os.Getenv, os.Stdout, os.Stderr))
+}
+
+// run is the testable entry point. It returns a process exit code.
+func run(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
+	enabled, err := credbroker.LeaseBootstrapEnabled(getenv)
+	if err != nil {
+		fmt.Fprintf(stderr, "cred-lease: %v\n", err)
+		return 2
+	}
+	if !enabled {
+		// Zero behaviour: no socket, no file, no broker call.
+		fmt.Fprintf(stdout, "cred-lease: disabled (%s is off)\n", credbroker.EnvLeaseBootstrap)
+		return 0
+	}
+	if len(args) == 0 {
+		usage(stderr)
+		return 2
+	}
+	cmd, rest := args[0], args[1:]
+	socket := getenv("BRIDGE_CRED_ADMIN_SOCKET")
+	switch cmd {
+	case "bootstrap":
+		return cmdBootstrap(ctx, rest, socket, false, stdout, stderr)
+	case "watch":
+		return cmdBootstrap(ctx, rest, socket, true, stdout, stderr)
+	case "renew":
+		return cmdRenew(ctx, rest, socket, stdout, stderr)
+	case "end":
+		return cmdEnd(ctx, rest, socket, stdout, stderr)
+	case "-h", "--help", "help":
+		usage(stdout)
+		return 0
+	default:
+		fmt.Fprintf(stderr, "cred-lease: unknown subcommand %q\n", cmd)
+		usage(stderr)
+		return 2
+	}
+}
+
+func usage(w io.Writer) {
+	fmt.Fprint(w, `usage: cred-lease <bootstrap|watch|renew|end> [flags]
+
+  bootstrap  -spec file.json -broker-url URL [-env-out PATH | -print-env]
+  watch      -spec file.json -broker-url URL -env-out PATH
+  renew      -lease ID -lane ID [-token TOKEN] [-ttl-s N]
+  end        -lease ID [-lane ID] [-reason text]
+
+The admin socket comes from -socket or BRIDGE_CRED_ADMIN_SOCKET.
+The command is inert unless BRIDGE_CRED_LEASE_BOOTSTRAP=on.
+`)
+}
+
+// cmdBootstrap issues the lease capability and writes the lane env file. In
+// watch mode it then keeps the capability alive and revokes it on exit.
+func cmdBootstrap(ctx context.Context, args []string, socket string, watch bool, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("bootstrap", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	specPath := fs.String("spec", "", "lease declaration JSON")
+	sock := fs.String("socket", socket, "broker admin unix socket")
+	brokerURL := fs.String("broker-url", "", "broker data-plane URL the lane will use")
+	envOut := fs.String("env-out", "", "write the lane env file here (0600)")
+	printEnv := fs.Bool("print-env", false, "print the env pairs to stdout instead of a file")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *sock == "" {
+		fmt.Fprintf(stderr, "cred-lease: admin socket is required (-socket or BRIDGE_CRED_ADMIN_SOCKET)\n")
+		return 2
+	}
+	if *specPath == "" {
+		fmt.Fprintf(stderr, "cred-lease: -spec is required\n")
+		return 2
+	}
+	if err := credbroker.ValidateBrokerURL(*brokerURL); err != nil {
+		fmt.Fprintf(stderr, "cred-lease: %v\n", err)
+		return 2
+	}
+	if !*printEnv && *envOut == "" {
+		fmt.Fprintf(stderr, "cred-lease: -env-out or -print-env is required\n")
+		return 2
+	}
+	raw, err := os.ReadFile(*specPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "cred-lease: read spec: %v\n", err)
+		return 1
+	}
+	var decl leaseDeclaration
+	if err := json.Unmarshal(raw, &decl); err != nil {
+		fmt.Fprintf(stderr, "cred-lease: parse spec: %v\n", err)
+		return 2
+	}
+	spec := decl.spec()
+	if err := spec.Validate(nil); err != nil {
+		fmt.Fprintf(stderr, "cred-lease: %v\n", err)
+		return 2
+	}
+	client, err := credbroker.NewLeaseClient(*sock)
+	if err != nil {
+		fmt.Fprintf(stderr, "cred-lease: %v\n", err)
+		return 1
+	}
+	sess, err := client.Bootstrap(ctx, spec)
+	if err != nil {
+		fmt.Fprintf(stderr, "cred-lease: bootstrap: %v\n", err)
+		return 1
+	}
+	env, err := sess.Environment(*brokerURL)
+	if err != nil {
+		fmt.Fprintf(stderr, "cred-lease: %v\n", err)
+		_, _ = sess.End(context.Background(), "bootstrap-abort")
+		return 1
+	}
+	if *printEnv {
+		for _, kv := range env {
+			fmt.Fprintln(stdout, kv)
+		}
+	} else {
+		if err := writeEnvFile(*envOut, env); err != nil {
+			fmt.Fprintf(stderr, "cred-lease: %v\n", err)
+			_, _ = sess.End(context.Background(), "bootstrap-abort")
+			return 1
+		}
+	}
+	// The summary never contains the token: it goes to the env file only.
+	summary := map[string]any{
+		"id": sess.Cap.ID, "lease": sess.Cap.Lease, "lane": sess.Cap.Lane,
+		"repo": sess.Cap.Repo, "expires_at": sess.Cap.ExpiresAt,
+		"max_expires_at": sess.Cap.MaxExpiresAt, "renew_interval_s": sess.Cap.RenewIntervalS,
+	}
+	if *printEnv {
+		summary["env"] = "stdout"
+	} else {
+		summary["env_file"] = *envOut
+	}
+	_ = json.NewEncoder(stdout).Encode(summary)
+
+	if !watch {
+		// One-shot bootstrap: the env file is the deliverable; the token dies
+		// with the TTL unless a watcher (or the lane host) renews it.
+		return 0
+	}
+	interval := time.Duration(sess.Cap.RenewIntervalS) * time.Second
+	logf := func(format string, a ...any) { fmt.Fprintf(stderr, format+"\n", a...) }
+	if err := sess.KeepAlive(ctx, interval, logf); err != nil {
+		fmt.Fprintf(stderr, "cred-lease: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+// cmdRenew is the one-shot renewal used by a lease host that keeps the env file
+// but runs the watcher separately.
+func cmdRenew(ctx context.Context, args []string, socket string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("renew", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	token := fs.String("token", "", "capability token (defaults to $"+envToken+")")
+	lease := fs.String("lease", "", "lease id")
+	lane := fs.String("lane", "", "lane id")
+	ttl := fs.Int("ttl-s", 0, "requested ttl in seconds")
+	sock := fs.String("socket", socket, "broker admin unix socket")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	raw := strings.TrimSpace(*token)
+	if raw == "" {
+		raw = strings.TrimSpace(os.Getenv(envToken))
+	}
+	if raw == "" || *lease == "" || *lane == "" || *sock == "" {
+		fmt.Fprintf(stderr, "cred-lease: renew needs token, lease, lane and socket\n")
+		return 2
+	}
+	client, err := credbroker.NewLeaseClient(*sock)
+	if err != nil {
+		fmt.Fprintf(stderr, "cred-lease: %v\n", err)
+		return 1
+	}
+	sess := &credbroker.LeaseSession{
+		Client: client, Token: raw, TTL: time.Duration(*ttl) * time.Second,
+		Cap: &credbroker.Capability{Lease: *lease, Lane: *lane},
+	}
+	if err := sess.Renew(ctx); err != nil {
+		fmt.Fprintf(stderr, "cred-lease: renew: %v\n", err)
+		return 1
+	}
+	_ = json.NewEncoder(stdout).Encode(map[string]any{
+		"id": sess.Cap.ID, "expires_at": sess.Cap.ExpiresAt,
+		"max_expires_at": sess.Cap.MaxExpiresAt, "renew_count": sess.Cap.RenewCount,
+	})
+	return 0
+}
+
+func cmdEnd(ctx context.Context, args []string, socket string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("end", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	lease := fs.String("lease", "", "lease id")
+	lane := fs.String("lane", "", "lane id (narrows the revocation)")
+	reason := fs.String("reason", "lease-end", "audit reason")
+	sock := fs.String("socket", socket, "broker admin unix socket")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *lease == "" || *sock == "" {
+		fmt.Fprintf(stderr, "cred-lease: end needs lease and socket\n")
+		return 2
+	}
+	client, err := credbroker.NewLeaseClient(*sock)
+	if err != nil {
+		fmt.Fprintf(stderr, "cred-lease: %v\n", err)
+		return 1
+	}
+	sess := &credbroker.LeaseSession{
+		Client: client, Cap: &credbroker.Capability{Lease: *lease, Lane: *lane},
+	}
+	n, err := sess.End(ctx, *reason)
+	if err != nil {
+		fmt.Fprintf(stderr, "cred-lease: end: %v\n", err)
+		return 1
+	}
+	_ = json.NewEncoder(stdout).Encode(map[string]any{"revoked": n})
+	return 0
+}
+
+// writeEnvFile writes KEY=VALUE lines with 0600 through a temp file + rename so
+// a reader never sees a half-written file and a crash never leaves it 0644.
+func writeEnvFile(path string, env []string) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("cred-lease: env dir: %w", err)
+	}
+	lines := make([]string, 0, len(env))
+	for _, kv := range env {
+		if i := strings.IndexByte(kv, '='); i <= 0 {
+			return fmt.Errorf("cred-lease: malformed env pair")
+		}
+		lines = append(lines, kv)
+	}
+	// Stable order keeps the file diffable; LaneEnvironment already decided
+	// which keys exist and in what shape.
+	sort.Strings(lines)
+	tmp, err := os.CreateTemp(dir, ".cred-env-*.tmp")
+	if err != nil {
+		return fmt.Errorf("cred-lease: env temp: %w", err)
+	}
+	name := tmp.Name()
+	defer os.Remove(name)
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return fmt.Errorf("cred-lease: env chmod: %w", err)
+	}
+	if _, err := tmp.WriteString(strings.Join(lines, "\n") + "\n"); err != nil {
+		tmp.Close()
+		return fmt.Errorf("cred-lease: env write: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return fmt.Errorf("cred-lease: env sync: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("cred-lease: env close: %w", err)
+	}
+	if err := os.Rename(name, path); err != nil {
+		return fmt.Errorf("cred-lease: env rename: %w", err)
+	}
+	return nil
+}
