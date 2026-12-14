@@ -22,6 +22,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/stickland1101/bridge/internal/remotepath"
 )
 
 // remoteSessionsRoot 是执行端 pi 的默认 sessions 目录。
@@ -192,7 +194,7 @@ func (p Plan) RemotePathFrom(root, remoteCwd string) string {
 	case p.LocalPath != "":
 		base = filepath.Base(p.LocalPath)
 	case p.Kind == KindPath && p.Original != "" && isPathLike(p.Original):
-		base = filepath.Base(strings.TrimRight(p.Original, `/\`))
+		base = remotepath.Base(strings.TrimRight(p.Original, `/\`))
 	}
 	if base == "" || base == "." || base == string(filepath.Separator) {
 		return ""
@@ -207,24 +209,17 @@ func (p Plan) RemotePathFrom(root, remoteCwd string) string {
 	// （典型现象：Colab 上 /tmp/.pi/agent/sessions/<file>.jsonl 永远拉不回来）。
 	// 本地已有副本时仍走原来的 cwd 编码逻辑（本地路径与远端布局无关）。
 	if p.Kind == KindPath && !p.HasLocal && p.Original != "" && isPathLike(p.Original) {
-		orig := filepath.Clean(expandHome(p.Original))
+		orig := remotepath.Clean(expandHome(p.Original))
 		if rel, ok := relUnderRoot(orig, root); ok {
-			return filepath.Join(root, rel)
+			return remotepath.Join(root, rel)
 		}
 	}
-	return filepath.Join(root, EncodeCwd(remoteCwd), base)
+	return remotepath.Join(root, EncodeCwd(remoteCwd), base)
 }
 
 // relUnderRoot 返回 p 相对 root 的子路径；p 不在 root 下时 ok=false。
 func relUnderRoot(p, root string) (string, bool) {
-	p, root = filepath.Clean(p), filepath.Clean(root)
-	if p == root {
-		return "", false
-	}
-	if strings.HasPrefix(p, root+string(filepath.Separator)) {
-		return strings.TrimPrefix(p, root+string(filepath.Separator)), true
-	}
-	return "", false
+	return remotepath.RelUnder(p, root)
 }
 
 // RemoteArgv 复制一份参数，并把会话恢复参数改写成显式远端路径。
@@ -702,13 +697,16 @@ func isRemoteSessionPath(p string) bool {
 		(p == local || strings.HasPrefix(p, local+string(filepath.Separator))) {
 		return false
 	}
-	root := filepath.Clean(RemoteSessionsRoot())
-	if p == root || strings.HasPrefix(p, root+string(filepath.Separator)) {
+	root := remotepath.Clean(RemoteSessionsRoot())
+	if p == root || strings.HasPrefix(p, root+remotepath.Separator(root)) {
 		return true
 	}
 	// 执行端 HOME 可随 -child-home 变化（/work/.home、/root、/content/...）。
 	// pi-acp 会把执行端路径原样存进 session-map.json，所以形状匹配
 	// .../.pi/agent/sessions/<cwd>/<file>.jsonl 也要认。
+	if strings.Contains(p, `\`) {
+		return strings.Contains(strings.ToLower(p), `\.pi\agent\sessions\`)
+	}
 	marker := string(filepath.Separator) + filepath.Join(".pi", "agent", "sessions") + string(filepath.Separator)
 	return strings.Contains(p, marker)
 }

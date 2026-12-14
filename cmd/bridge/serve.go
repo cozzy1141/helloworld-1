@@ -37,7 +37,8 @@ func cmdServe(args []string) {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	name := fs.String("name", "agent", "后端名（需与 relay -backend 的名字一致）")
 	tokenEnv := fs.String("token-env", "BRIDGE_TOKEN", "存放共享密钥的环境变量名")
-	roots := fs.String("roots", "/work,/tmp", "允许的 cwd 前缀，逗号分隔；空表示不限制")
+	tokenFile := fs.String("token-file", envOr("BRIDGE_TOKEN_FILE", ""), "从文件读取共享密钥（优先于 -token-env；用于 Windows 计划任务，避免把 token 写进任务 XML）")
+	roots := fs.String("roots", defaultRootsFlag(), "允许的 cwd 前缀，逗号分隔；空表示不限制")
 	maxJobs := fs.Int("max-jobs", 4, "并发任务上限")
 	maxSessions := fs.Int("max-sessions", 0, "并发会话上限；0 表示与 -max-jobs 相同")
 	sessionIdle := fs.Duration("session-idle", 0, "会话空闲回收时长（如 40m）；0 表示不回收（env BRIDGE_SESSION_IDLE）")
@@ -63,7 +64,7 @@ func cmdServe(args []string) {
 	execLinger := fs.Duration("exec-linger", 0, "任务 exit 帧后继续持有连接多久（如 250ms），给慢链路留出最后一帧的送达时间")
 	session := fs.Bool("session", true, "允许长驻会话")
 	readOnly := fs.Bool("read-only", false, "只读模式，拒绝执行与写入")
-	childHome := fs.String("child-home", envOr("BRIDGE_CHILD_HOME", "/tmp"), "子进程的 HOME（claude 等需要持久 HOME 的 agent）；pi 的配置/会话目录另由 PI_CODING_AGENT_DIR 固定为 /tmp/.pi/agent（env BRIDGE_REMOTE_AGENT_DIR）")
+	childHome := fs.String("child-home", envOr("BRIDGE_CHILD_HOME", defaultChildHomeFlag()), "子进程的 HOME（claude 等需要持久 HOME 的 agent）；pi 的配置/会话目录另由 PI_CODING_AGENT_DIR 固定为 <child-home>/.pi/agent（env BRIDGE_REMOTE_AGENT_DIR）")
 	envPass := fs.String("env-passthrough", envOr("BRIDGE_ENV_PASSTHROUGH", ""), "逗号分隔：从 serve 环境透传给子进程的变量（如 Colab 的 LD_LIBRARY_PATH）")
 	connect := fs.String("connect", "", "必填：relay 注册端点，如 wss://relay:8780/v1/tunnel/register")
 	leaseID := fs.String("lease-id", envOr("BRIDGE_LEASE_ID", envOr("BRIDGE_RUNTIME_ID", "")), "租约标识：colab 执行端注册时带给 relay 校验（env BRIDGE_LEASE_ID，缺省回落到 BRIDGE_RUNTIME_ID——colab bootstrap 已把租约 ID 写进该变量）；常驻执行端留空")
@@ -119,8 +120,18 @@ func cmdServe(args []string) {
 	}
 
 	token := os.Getenv(*tokenEnv)
+	if *tokenFile != "" {
+		raw, err := os.ReadFile(*tokenFile)
+		if err != nil {
+			log.Fatalf("读取 -token-file %s 失败：%v（fail-closed）", *tokenFile, err)
+		}
+		token = strings.TrimSpace(string(raw))
+		if token == "" {
+			log.Fatalf("-token-file %s 为空：拒绝在无密钥状态下启动（fail-closed）", *tokenFile)
+		}
+	}
 	if token == "" {
-		log.Fatalf("环境变量 %s 为空：拒绝在无密钥状态下启动（fail-closed）", *tokenEnv)
+		log.Fatalf("环境变量 %s 为空且未指定 -token-file：拒绝在无密钥状态下启动（fail-closed）", *tokenEnv)
 	}
 	if len(token) < 24 {
 		log.Fatalf("密钥长度 %d 过短，至少 24 字符", len(token))
@@ -199,7 +210,7 @@ func cmdServe(args []string) {
 		}
 	}
 	// 远端 claude 的 --resume/auth 需要持久 HOME；/tmp 在 PrivateTmp 下重启即丢。
-	if cfg.ChildHome != "" && cfg.ChildHome != "/tmp" {
+	if cfg.ChildHome != "" {
 		if err := os.MkdirAll(cfg.ChildHome, 0o700); err != nil {
 			log.Printf("创建 child-home %s 失败: %v", cfg.ChildHome, err)
 		}

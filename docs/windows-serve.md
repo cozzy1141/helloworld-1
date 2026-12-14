@@ -1,0 +1,255 @@
+# Windows 云桌面执行端（原生，无 WSL2 / Docker）
+
+这条路径让 Windows 云桌面（例如联通云桌面）直接以 `bridge serve` 作为执行端：
+一个原生 `.exe`、一条出站 WSS、一个开机自启的计划任务。执行端不监听任何
+入站端口，不需要 WSL2、Docker、Hyper-V 或公网 IP。
+
+> **验证边界（必须如实引用）**
+> 本仓库只在 Linux 上做了 `GOOS=windows` 交叉编译、Windows 目标 `go vet`、
+> Go 单元测试和 PowerShell 语法解析；**没有在真实 Windows 上运行过**。
+> 上线前必须按文末「真实机器验收清单」在目标云桌面上走一遍。
+> 本文不构成「已在 Windows 验证」的结论。
+
+## 1. 拓扑与依赖
+
+```
+Windows 云桌面                        控制面
+┌──────────────────────┐   WSS 443   ┌──────────────────────┐
+│ bridge.exe serve     │ ──────────> │ relay /v1/tunnel/    │
+│  Job Object 子进程树 │  仅出站     │ register-windows     │
+│  计划任务 AtStartup  │             │ dash / 设备页        │
+└──────────────────────┘             └──────────────────────┘
+```
+
+- 注册路径由 `provider=windows` 推导为
+  `/v1/tunnel/register-windows`（`internal/executor` 的 `RegisterPathForProvider`）。
+- 设备 token 是**按设备名**的 token；同一台 relay 上不同设备不能混用。
+- 执行端只主动连 relay；dash 的会话/文件操作都复用它已有的反向通道。
+
+## 2. 前置条件
+
+| 项 | 要求 |
+| --- | --- |
+| 系统 | Windows 10 1809+ / Windows Server 2019+，x64；ARM64 用 arm64 资产 |
+| PowerShell | 5.1（系统自带），**管理员**运行；脚本为纯 ASCII，避免 5.1 把无 BOM UTF-8 当 ANSI |
+| Node | Node.js 18+，**机器级安装**（`C:\Program Files\nodejs`），计划任务以 SYSTEM 运行，用户级 PATH 不可见 |
+| agent CLI | `pi` / `claude` 等能在 SYSTEM PATH 中找到；npm 的 `.cmd` shim 由 serve 自动经 `cmd.exe` 解析 |
+| 工作目录 | 默认 `C:\work`（可用 `-Roots` 改）；需要可写、有足够空间 |
+| 网络 | 出站 TCP 443 到 relay 域名；DNS 正常；无需入站规则 |
+| 时间 | 与域/互联网时间同步（TLS 校验依赖） |
+| 权限 | 安装/卸载需要本地管理员；计划任务账户为 `SYSTEM` |
+
+## 3. 注册契约（复用 LANE-4840，不重写 UI）
+
+dash 设备页生成一次性注册码（`brg1_` 前缀，单次使用，默认 15 分钟），
+安装器兑换：
+
+```http
+POST <Server>/api/device/enroll
+Content-Type: application/json
+
+{"code":"brg1_..."}
+```
+
+设备名/`profile=windows` 由注册码本身绑定（在 dash 生成时选择）；安装器
+只兑换 code。若 4840 的接口支持覆盖字段，再在脚本里加 `name` 即可，不能
+假设它一定接受。响应至少包含：
+
+```json
+{"ok":true,"name":"win-desk-1","token":"...",
+ "register_path":"/v1/tunnel/register-windows",
+ "connect_url":"wss://...","server":"https://...","relay_host":"...",
+ "max_concurrent":4,"agents":["pi"]}
+```
+
+- `profile=windows` 必须被注册码存储接受；这是与 LANE-4840 的集成点。
+  若该 lane 尚未合并，安装器仍可用 `-Token` 直接给已有 token（见 §8）。
+- 安装器不依赖 `token_file`（固定写 `C:\ProgramData\bridge\bridge.token`）；
+  `connect_url` 缺失时回退到 `<Server>/v1/tunnel/register-windows`。
+- 重复兑换返回 `409 already_enrolled`；token 只返回一次，安装器据此提示
+  改用 `-Token` 或到 UI 删除设备后重新生成。
+- 设备删除/吊销由 dash 的既有逻辑负责；本 lane 不改 dash 设备逻辑，
+  只消费同一个兑换响应。
+
+## 4. 一条命令安装
+
+在**管理员 PowerShell** 中：
+
+```powershell
+$p = Join-Path $env:TEMP 'install-bridge.ps1'
+Invoke-WebRequest 'https://github.com/stickland1101/bridge/releases/latest/download/install-bridge.ps1' -OutFile $p
+& $p -EnrollCode 'brg1_xxx' -Server 'https://code.stickland.top'
+```
+
+指定版本/名称/根目录：
+
+```powershell
+& $p -EnrollCode 'brg1_xxx' -Name 'win-desk-1' -Version 'windows-v1.2.3' `
+     -Roots 'D:\work,C:\Windows\Temp'
+```
+
+`install-bridge.ps1` 做的事：
+
+1. 校验管理员权限与 TLS 1.2；按 CPU 架构选 `bridge-windows-amd64.exe` 或
+   `bridge-windows-arm64.exe`。
+2. 兑换 `POST /api/device/enroll`，拿到设备名/token/connect URL。
+3. 下载二进制 + `.sha256` sidecar，`Get-FileHash` 校验；**校验失败即中止**。
+4. 安装到 `C:\ProgramData\bridge`，用 `icacls` 去掉继承，只授予
+   `SYSTEM` 与 `Administrators` 完全控制（等价 Linux `0600` 的密钥文件）。
+5. 生成 `serve.cmd` 包装器：把 node/pi/claude 所在目录补进 PATH，
+   `-token-file` 读 ACL 保护的 token，参数不进入计划任务 XML。
+6. 注册计划任务 `bridge-serve`：`AtStartup`、`SYSTEM`、失败自动重启；
+   立即启动一次。
+7. 写 `install.json`（Server/Name/Roots/ChildHome/Version），支持幂等重跑。
+
+关键不变量：**child-home 必须在某个 root 下**。安装器默认取
+`<第一个 root>\.home`（例如 `C:\work\.home`），与 Linux 的 `/work/.home`
+一致；否则 `/v1/fs` 和 exec 访问 pi 配置/会话目录会被 403 拒绝。
+
+### 为什么用计划任务而不是 SCM 服务
+
+`bridge serve` 是控制台程序。做成真正的 Windows Service 需要额外实现
+`StartServiceCtrlDispatcher` / 服务控制回调（或引入 wrapper 二进制），
+而计划任务已经提供：开机启动、SYSTEM 账户、失败重启、无需交互登录。
+本 lane 选择 Scheduled Task，并把 token 放在 ACL 文件里、由 `serve.cmd`
+读取，避免 token 出现在任务 XML。若以后要做 SCM，`-token-file` 和
+`serve.cmd` 的 PATH 逻辑可以原样复用。
+
+## 5. Windows 平台适配（实现要点）
+
+- 统一 `syscall` 差异：`internal/fslock`（flock → `LockFileEx`）、
+  `internal/fsinfo`（UID/Inode/Statfs → `GetDiskFreeSpaceEx`）、
+  `internal/procutil`（信号/进程组/Job Object）。
+- 子进程清理：`procutil` 在 Windows 上创建 **Job Object** 并设置
+  `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`；serve 退出/崩溃时内核回收整棵
+  进程树。终止时优先 `TerminateJobObject`，兜底 `taskkill /T`。
+- 命令解析：`pi.cmd` / `claude.cmd` 不能直接 `CreateProcess`，serve 通过
+  `cmd.exe /d /s /c` 启动；`.exe` 保持直接启动。
+- 路径：默认 roots `C:\work,%TEMP%`，child-home `C:\work\.home`；
+  `C:\` 与 `/` 混用由 Go/Windows 接受，控制面侧用
+  `internal/remotepath` 识别 Windows 绝对路径。
+- 环境：Windows 子进程继承 `PATH/PATHEXT/SystemRoot/COMSPEC`，并写入
+  `HOME/USERPROFILE/PI_CODING_AGENT_DIR/PI_CODING_AGENT_SESSION_DIR`；
+  不再使用 Unix 固定 PATH 或 `/tmp`。
+- 不可用/降级：`SIGSTOP/SIGCONT` 无等价信号，API 明确拒绝；
+  进程表/`/proc` 扫描在 Windows 上不可用（返回空/保守值），
+  安装器用 `-orphan-scan-interval 0` 关闭 `/proc` 扫描，清理交给 Job Object；
+  负载/进程表等 `/proc` 指标为 0；内存改用 `GlobalMemoryStatusEx`、
+  磁盘改用 `GetDiskFreeSpaceEx`，CPU 数仍可用。
+- 跨系统工作目录：控制面 Linux 的 `/work/x` 不会自动变成 Windows 的
+  `C:\work\x`。设备策略里要配 `path_map`（例如 `/work` -> `C:\work`），
+  诊断时检查 `bridge` 日志里的 `PATH-MAP` 行。
+
+## 6. 验证安装
+
+```powershell
+Get-ScheduledTask -TaskName bridge-serve | Format-List TaskName,State
+Get-Content C:\ProgramData\bridge\serve.log -Tail 50
+Get-Content C:\ProgramData\bridge\install.json
+```
+
+预期日志出现连接/注册成功，dash 设备列表出现同名设备且卡片在线。然后：
+
+```powershell
+# 在 dash/会话里执行无害命令（不要用生产 token 做实验）
+cmd /c echo bridge-windows-ok
+```
+
+## 7. 卸载
+
+```powershell
+$u = Join-Path $env:TEMP 'uninstall-bridge.ps1'
+Invoke-WebRequest 'https://github.com/stickland1101/bridge/releases/latest/download/uninstall-bridge.ps1' -OutFile $u
+& $u
+```
+
+默认：停任务 → 只杀本安装目录的 `bridge.exe` → 注销计划任务 → 删除
+token（以及可选的二进制/日志/安装目录）。设备本身仍需在 dash UI 删除以
+吊销 token；按验收清单确认删除后执行端**不再重连**。
+
+## 8. 常见故障
+
+| 现象 | 排查 |
+| --- | --- |
+| `POST .../api/device/enroll` 401/409 | 注册码过期/已用；用 `-Token` 或到 UI 删除设备后重新生成。确认 `profile=windows` 已被 4840 的注册码存储接受 |
+| 下载 404 | `-Version` 与 release tag 不匹配；资产名应为 `bridge-windows-amd64.exe` / `bridge-windows-arm64.exe`，sidecar 同名 `.sha256` |
+| `SHA-256 mismatch` | 代理/镜像改写了二进制；重新下载，或显式 `-Sha256 <64hex>` |
+| 服务启动但注册失败 | 出站 443/DNS 被拦；检查系统代理（Go 读 `HTTPS_PROXY`，计划任务环境可能没有）；时间偏差导致 TLS 失败 |
+| `node not found` / `pi` 启动失败 | Node/pi 必须机器级安装；以 SYSTEM 运行 `where node` 验证；必要时改 `serve.cmd` 的 PATH 后重启任务 |
+| `403 path outside roots` | `-Roots` 不含 child-home；保持 `<root>\.home`，或同时改 `-ChildHome` |
+| 会话卡在 `authRequired` | 控制面未把 `~/.pi/agent` 推到执行端；确认 health 的 `child_home/pi_agent_dir` 是 Windows 绝对路径，且 relay 能读到 |
+| 设备删除后又上线 | token 未吊销或旧任务仍在跑；先卸载/停任务，再在 UI 删除；检查是否还有手工启动的 `bridge.exe` |
+| 面板进程/负载指标为空 | Windows 无 `/proc`，属预期降级；内存/磁盘仍有数字，不影响会话与文件同步 |
+| 无法冻结/恢复 | Windows 不提供 SIGSTOP/SIGCONT 语义，相关 API 会明确报错；使用 detach 宽限/销毁策略 |
+
+## 9. 构建与发布
+
+只交叉编译 + 校验和，**不自动发布**：
+
+```bash
+make windows-dist VERSION=windows-v1.2.3
+# 产物：
+# dist/windows/bridge-windows-amd64.exe (+ .sha256)
+# dist/windows/bridge-windows-arm64.exe (+ .sha256)
+# dist/windows/VERSION
+```
+
+- 版本映射：release tag `windows-v<version>`；资产名固定
+  `bridge-windows-<arch>.exe`，校验和是同名 `.sha256`
+  （首字段为 sha256）。
+- CI 模板：`.github/workflows/windows-build.yml`，仅
+  `workflow_dispatch` 与 `windows-v*` tag 触发，上传 artifact，
+  不创建 release、不推镜像、不推 CNB。
+- 发布是人工步骤：上传两个 `.exe`、两个 `.sha256`、两个 `.ps1` 到 release。
+- 交叉编译命令（可手工复现）：
+
+```bash
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./...
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet ./...
+GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go build ./...
+```
+
+## 10. 与 LANE-4840 的集成 TODO
+
+本 lane **不**改 dash 设备页/设备逻辑。合并前需要 4840 侧确认：
+
+1. 注册码存储接受 `profile=windows`（生成注册码时绑定），并允许设备策略
+   写入 Windows 绝对路径的 `roots`/`path_map`（例如 `/work` -> `C:\work`）。
+2. 兑换响应包含 `register_path` 与 `connect_url`（可缺省后者，安装器回退为
+   `<Server>/v1/tunnel/register-windows`）；`token` 必须返回一次。
+3. Windows tab 可直接嵌入下面这条文本（本 lane 只提供文案，不写 UI）：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$p=Join-Path $env:TEMP install-bridge.ps1; Invoke-WebRequest 'https://github.com/stickland1101/bridge/releases/latest/download/install-bridge.ps1' -OutFile $p; & $p -EnrollCode 'brg1_REPLACE_ME' -Server 'https://code.stickland.top'"
+```
+
+## 11. 测试矩阵（本 lane 实际做了什么）
+
+| 检查 | 状态 |
+| --- | --- |
+| Linux `go build ./...` | 通过（保持 beta 行为） |
+| Linux 相关包/全量测试 | 见交付报告（与 beta 基线对比，0 新增失败） |
+| `GOOS=windows GOARCH=amd64 go build ./...` | 通过 |
+| `GOOS=windows GOARCH=arm64 go build ./...` | 通过 |
+| `GOOS=windows GOARCH=amd64 go vet ./...` | 通过 |
+| Windows 目标测试编译 | `go vet` 已覆盖；未在 Windows 执行 |
+| PowerShell 语法解析 | 用 PowerShell 7.7.1（Linux）`Parser::ParseFile` 通过；**未用 Windows PowerShell 5.1 执行** |
+| 脚本 ASCII 检查 | Go 测试逐字节检查 `install-bridge.ps1` |
+| 真实 Windows 运行 | **未做**，见下 |
+
+## 12. 真实机器验收清单（必须在目标云桌面执行）
+
+1. 在云桌面以管理员 PowerShell 运行 §4 的一条命令，记录退出码与
+   `serve.log`。
+2. `Get-ScheduledTask bridge-serve` 为 `Running`；重启云桌面后任务自动
+   启动，`serve.log` 有新连接。
+3. dash 设备列表出现该设备，卡片在线；`child_home`/`pi_agent_dir` 是
+   `C:\...` 绝对路径。
+4. 通过 dash 发起一个会话，执行 `cmd /c echo bridge-windows-ok`，确认
+   输出回传、无孤儿进程（任务管理器检查 `pi.exe`/`node.exe`）。
+5. 结束会话后确认子进程树被回收（Job Object）；再启动一次仍正常。
+6. 在 dash UI 删除该设备，观察执行端日志：应在重连退避后停止重连，
+   而不是无限重试；必要时运行卸载脚本并确认 token 已删除。
+7. 运行卸载脚本，确认计划任务消失、`bridge.token` 不存在、端口/进程无残留。
+8. 记录 Windows 版本、PowerShell 版本、Node/pi 版本、代理/防火墙设置，
+   回填到发布记录。

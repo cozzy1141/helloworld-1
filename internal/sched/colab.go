@@ -7,9 +7,9 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 
+	"github.com/stickland1101/bridge/internal/fslock"
 	"github.com/stickland1101/bridge/internal/logx"
 )
 
@@ -1279,10 +1279,10 @@ func updateJSON(path string, fresh any, fn func(any) error) error {
 		return err
 	}
 	defer lock.Close()
-	if err := flockTimeout(lock, syscall.LOCK_EX, 2*time.Second); err != nil {
+	if err := flockTimeout(lock, true, 2*time.Second); err != nil {
 		return err
 	}
-	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	defer fslock.Unlock(lock)
 
 	if err := readJSON(path, fresh); err != nil && !os.IsNotExist(err) {
 		// 损坏文件按空重建，和 leases.json 的处理一致。

@@ -65,3 +65,23 @@ func TestEnsureFailureOnlyLogs(t *testing.T) {
 		t.Fatal("空目录不该成功")
 	}
 }
+
+func TestMergeEnvWindowsSetsTmpAndTemp(t *testing.T) {
+	in := []string{"PATH=C:\\Windows", "TEMP=C:\\Windows\\Temp", "TMP=old"}
+	got := MergeEnv(in, `C:\work\.home\.pi\agent\sessions\tmp`)
+	want := map[string]bool{
+		"PATH=C:\\Windows": true,
+		"TMPDIR=C:\\work\\.home\\.pi\\agent\\sessions\\tmp": true,
+		"TMP=C:\\work\\.home\\.pi\\agent\\sessions\\tmp":    true,
+		"TEMP=C:\\work\\.home\\.pi\\agent\\sessions\\tmp":   true,
+	}
+	if len(got) != len(want) {
+		t.Fatalf("MergeEnv len=%d got=%#v", len(got), got)
+	}
+	for _, kv := range got {
+		if !want[kv] {
+			t.Fatalf("unexpected env %q", kv)
+		}
+		delete(want, kv)
+	}
+}

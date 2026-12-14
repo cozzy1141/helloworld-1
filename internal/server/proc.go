@@ -6,6 +6,8 @@ import (
 	"os/exec"
 	"syscall"
 	"time"
+
+	"github.com/stickland1101/bridge/internal/procutil"
 )
 
 // proc 是一个已启动的子进程及其三条管道。
@@ -41,14 +43,18 @@ func startProc(argv []string, cwd string, env []string) (*proc, error) {
 		return nil, err
 	}
 
-	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd := newProcCommand(argv)
 	cmd.Dir = cwd
 	cmd.Env = env
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = inR, outW, errW
-	// 独立进程组：回收时能连子孙一起收掉，避免留下孤儿进程。
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// 独立进程组/Job Object：回收时能连子孙一起收掉，避免留下孤儿进程。
+	cmd.SysProcAttr = procutil.ChildSysProcAttr()
 
 	err = cmd.Start()
+	if err == nil {
+		// Windows: 放进 kill-on-close Job Object；其它平台 no-op。
+		procutil.AttachJob(cmd)
+	}
 	// 子进程一侧的端点在父进程里必须关掉，否则永远读不到 EOF。
 	inR.Close()
 	outW.Close()
@@ -124,11 +130,11 @@ func terminateGroup(pgid int) {
 	if groupIsActive(pgid) {
 		grace = 5 * time.Second
 	}
-	_ = syscall.Kill(-pgid, syscall.SIGTERM)
+	_ = procutil.SignalGroup(pgid, syscall.SIGTERM)
 	go func() {
 		time.Sleep(grace)
 		if groupAlive(pgid) {
-			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			_ = procutil.SignalGroup(pgid, syscall.SIGKILL)
 		}
 	}()
 }

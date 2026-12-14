@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/stickland1101/bridge/internal/client"
+	"github.com/stickland1101/bridge/internal/procutil"
 )
 
 // killReq 是面板 POST /api/kill 的请求体。
@@ -110,7 +111,7 @@ func (c *Collector) handleKill(w http.ResponseWriter, r *http.Request) {
 			reply(http.StatusBadRequest, err.Error())
 			return
 		}
-		if err := syscall.Kill(req.PID, sig); err != nil {
+		if err := procutil.SignalPID(req.PID, sig); err != nil {
 			c.audit(r, "kill", auditTarget, false, err.Error())
 			reply(http.StatusBadRequest, "kill 失败: "+err.Error())
 			return
@@ -127,22 +128,6 @@ func (c *Collector) handleKill(w http.ResponseWriter, r *http.Request) {
 	}
 	c.audit(r, "kill", auditTarget, true, "")
 	reply(http.StatusOK, "已在 "+target.Name+" 发送 "+req.Signal)
-}
-
-// sameUID 确认 /proc/<pid> 属于当前用户。
-func sameUID(pid int) error {
-	fi, err := os.Stat("/proc/" + strconv.Itoa(pid))
-	if err != nil {
-		return errStr("进程不存在")
-	}
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	if !ok {
-		return errStr("无法读取进程属主")
-	}
-	if int(st.Uid) != os.Getuid() && os.Getuid() != 0 {
-		return errStr("进程不属于当前用户")
-	}
-	return nil
 }
 
 type errStr string

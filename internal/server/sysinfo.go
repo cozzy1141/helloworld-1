@@ -9,6 +9,7 @@ import (
 	"sync"
 	"syscall"
 
+	"github.com/stickland1101/bridge/internal/procutil"
 	"github.com/stickland1101/bridge/internal/proto"
 	"github.com/stickland1101/bridge/internal/sysprobe"
 )
@@ -42,12 +43,12 @@ func (s *Server) sessionHome() string {
 	if s.cfg.ChildHome != "" {
 		return s.cfg.ChildHome
 	}
-	return "/tmp"
+	return defaultChildHome()
 }
 
 // sysinfo 用服务端自己的 probe，避免与 CLI 的包级实例互抢采样。
 func (s *Server) sysinfo() SysInfo {
-	path := "/"
+	path := defaultProbePath()
 	if len(s.cfg.AllowedRoots) > 0 {
 		path = s.cfg.AllowedRoots[0]
 	}
@@ -133,8 +134,8 @@ var killSignals = map[string]syscall.Signal{
 	"KILL": syscall.SIGKILL,
 	"INT":  syscall.SIGINT,
 	"HUP":  syscall.SIGHUP,
-	"STOP": syscall.SIGSTOP,
-	"CONT": syscall.SIGCONT,
+	"STOP": sigStop,
+	"CONT": sigCont,
 }
 
 // handleKill 终止执行端上的一个进程（面板上的"一键 kill"）。
@@ -165,7 +166,7 @@ func (s *Server) handleKill(w http.ResponseWriter, r *http.Request) {
 		req.Signal = "TERM"
 	}
 	sig, ok := killSignals[req.Signal]
-	if !ok {
+	if !ok || sig < 0 {
 		http.Error(w, "unsupported signal", http.StatusBadRequest)
 		return
 	}
@@ -173,7 +174,7 @@ func (s *Server) handleKill(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if err := syscall.Kill(req.PID, sig); err != nil {
+	if err := procutil.SignalPID(req.PID, sig); err != nil {
 		http.Error(w, "kill failed: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -195,16 +196,5 @@ func (s *Server) verifyKillable(pid int) error {
 	if pid == os.Getpid() {
 		return errSelfKill
 	}
-	fi, err := os.Stat("/proc/" + strconv.Itoa(pid))
-	if err != nil {
-		return errors.New("进程不存在")
-	}
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	if !ok {
-		return errors.New("无法读取进程属主")
-	}
-	if int(st.Uid) != os.Getuid() && os.Getuid() != 0 {
-		return errNotOwner
-	}
-	return nil
+	return verifyProcessOwner(pid)
 }

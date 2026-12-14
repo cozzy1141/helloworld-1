@@ -30,8 +30,9 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"syscall"
 	"time"
+
+	"github.com/stickland1101/bridge/internal/fslock"
 )
 
 // pin 变体相关的 env 键（写进 spec env 块，acp-remote 启动时读入填 Options）。
@@ -236,10 +237,10 @@ func SweepStale(ctx context.Context, reg Registrar, maxAge time.Duration) ([]str
 		return nil, err
 	}
 	defer lf.Close()
-	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
+	if err := fslock.Lock(lf, true); err != nil {
 		return nil, err
 	}
-	defer syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+	defer fslock.Unlock(lf)
 	ents, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err

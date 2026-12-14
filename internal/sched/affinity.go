@@ -6,8 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"syscall"
 	"time"
+
+	"github.com/stickland1101/bridge/internal/fslock"
 )
 
 // Affinity 是一条“这条会话上次在哪个执行端跑过”的持久记忆。
@@ -103,10 +104,10 @@ func (s *AffinityStore) Get(key string) (Affinity, bool, error) {
 		return Affinity{}, false, err
 	}
 	defer f.Close()
-	if err := flockTimeout(f, syscall.LOCK_SH, s.timeout); err != nil {
+	if err := flockTimeout(f, false, s.timeout); err != nil {
 		return Affinity{}, false, err
 	}
-	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	defer fslock.Unlock(f)
 	af, err := s.read()
 	if err != nil {
 		return Affinity{}, false, err
@@ -125,10 +126,10 @@ func (s *AffinityStore) List() ([]Affinity, error) {
 		return nil, err
 	}
 	defer f.Close()
-	if err := flockTimeout(f, syscall.LOCK_SH, s.timeout); err != nil {
+	if err := flockTimeout(f, false, s.timeout); err != nil {
 		return nil, err
 	}
-	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	defer fslock.Unlock(f)
 	af, err := s.read()
 	if err != nil {
 		return nil, err
@@ -327,10 +328,10 @@ func (s *AffinityStore) update(fn func(*affinityFile) error) error {
 		return err
 	}
 	defer f.Close()
-	if err := flockTimeout(f, syscall.LOCK_EX, s.timeout); err != nil {
+	if err := flockTimeout(f, true, s.timeout); err != nil {
 		return err
 	}
-	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	defer fslock.Unlock(f)
 
 	af, err := s.read()
 	if err != nil {

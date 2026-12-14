@@ -33,7 +33,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/stickland1101/bridge/internal/fslock"
 	"github.com/stickland1101/bridge/internal/metrics"
+	"github.com/stickland1101/bridge/internal/procutil"
 )
 
 const (
@@ -147,7 +149,7 @@ type ReapSignaler interface {
 
 type osReapSignaler struct{}
 
-func (osReapSignaler) Kill(pid int, sig syscall.Signal) error { return syscall.Kill(pid, sig) }
+func (osReapSignaler) Kill(pid int, sig syscall.Signal) error { return procutil.SignalPID(pid, sig) }
 
 // ReapAction 是一个进程级动作，写进日志便于审计。
 type ReapAction struct {
@@ -1666,12 +1668,12 @@ func loadReapStateLocked(path string, codegPID int, codegStart uint64) (*reapSta
 	if err != nil {
 		return nil, func() {}, err
 	}
-	if err := flockTimeout(lock, syscall.LOCK_EX, 2*time.Second); err != nil {
+	if err := flockTimeout(lock, true, 2*time.Second); err != nil {
 		lock.Close()
 		return nil, func() {}, err
 	}
 	unlock := func() {
-		_ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+		_ = fslock.Unlock(lock)
 		_ = lock.Close()
 	}
 

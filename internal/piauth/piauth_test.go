@@ -104,6 +104,12 @@ func TestRemoteAgentDir(t *testing.T) {
 	if got := RemoteAgentDir(client.Health{ChildHome: "/home/c"}); got != "/home/c/.pi/agent" {
 		t.Fatalf("child_home 推导错误: %q", got)
 	}
+	if got := RemoteAgentDir(client.Health{ChildHome: `C:\work\.home`}); got != `C:\work\.home\.pi\agent` {
+		t.Fatalf("Windows child_home 推导错误: %q", got)
+	}
+	if got := RemoteAgentDir(client.Health{PiAgentDir: `C:\work\.home\.pi\agent`}); got != `C:\work\.home\.pi\agent` {
+		t.Fatalf("Windows health PiAgentDir 错误: %q", got)
+	}
 	if got := RemoteAgentDir(client.Health{}); got != "/tmp/.pi/agent" {
 		t.Fatalf("兜底错误: %q", got)
 	}

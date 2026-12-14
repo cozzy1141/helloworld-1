@@ -11,6 +11,26 @@ import (
 	"strings"
 )
 
+// isWindowsPath 判断 p 是否是 Windows 盘符/UNC 路径。控制面是 Linux，但
+// path_map 的目标可以指向 Windows 执行端（C:\work），拼接时必须用 "\\"，
+// 否则会出现 C:\work/sub 这种混合分隔符（Windows 大多能忍，但日志/比较很难看）。
+func isWindowsPath(p string) bool {
+	if strings.HasPrefix(p, `\\`) {
+		return true
+	}
+	return len(p) >= 2 && p[1] == ':' && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z'))
+}
+
+func joinMapped(base, rest string) string {
+	if rest == "" {
+		return base
+	}
+	if isWindowsPath(base) {
+		return strings.TrimRight(base, `\/`) + `\` + strings.ReplaceAll(rest, "/", `\`)
+	}
+	return strings.TrimSuffix(base, "/") + "/" + strings.TrimPrefix(rest, "/")
+}
+
 // Map 把本地路径转成远端路径；无匹配则原样返回。
 func Map(p string, rules map[string]string) string {
 	if len(rules) == 0 {
@@ -27,7 +47,7 @@ func Map(p string, rules map[string]string) string {
 			return to
 		}
 		if strings.HasPrefix(p, from+"/") {
-			return strings.TrimSuffix(to, "/") + p[len(from):]
+			return joinMapped(to, strings.TrimPrefix(p[len(from):], "/"))
 		}
 	}
 	return p
@@ -53,8 +73,17 @@ func Reverse(p string, rules map[string]string) string {
 		// Reverse(Map("/data/a.txt")) 会错走到 /work 规则。精确匹配仍用
 		// 原始 to（"/work/data/" 精确命中时返回 "/data"，见测试）。
 		to := strings.TrimSuffix(x.to, "/")
-		if strings.HasPrefix(p, to+"/") {
-			return strings.TrimSuffix(x.from, "/") + p[len(to):]
+		sep := "/"
+		if isWindowsPath(to) {
+			to = strings.TrimRight(to, `\/`)
+			sep = `\`
+		}
+		if strings.HasPrefix(p, to+sep) {
+			rest := strings.TrimPrefix(p[len(to):], sep)
+			if sep == `\` {
+				rest = strings.ReplaceAll(rest, `\`, "/")
+			}
+			return joinMapped(x.from, rest)
 		}
 	}
 	return p

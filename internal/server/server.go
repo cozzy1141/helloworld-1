@@ -157,7 +157,7 @@ func New(cfg Config) *Server {
 		cfg.Name = "bridge"
 	}
 	if cfg.ChildHome == "" {
-		cfg.ChildHome = "/tmp"
+		cfg.ChildHome = defaultChildHome()
 	}
 	// health 会把这个值原样发给控制面，shim 据此推导 pi 的配置/会话目录；
 	// 必须是绝对路径，否则执行端 cwd 变化后两端会算出不同路径。
@@ -408,6 +408,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"child_home":     s.cfg.ChildHome,
 		"pi_agent_dir":   piAgentDirFor(s.cfg.ChildHome),
 		"pi_session_dir": piSessionDirFor(piAgentDirFor(s.cfg.ChildHome)),
+		"os":             runtime.GOOS,
 
 		// —— 资源水位：调度器/路由的准入依据（旧客户端忽略）——
 		"mem_total_mb": sysprobe.MemTotalMB(),
@@ -495,7 +496,7 @@ func hostname() string {
 // resolvePath 校验并规范化 cwd，越界直接拒绝。
 func (s *Server) resolvePath(p string) (string, error) {
 	if p == "" {
-		p = "/work"
+		p = defaultWorkDir()
 	}
 	if !filepath.IsAbs(p) {
 		return "", errors.New("path must be absolute")
@@ -538,8 +539,7 @@ func resolveExistingPath(p string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	resolved := string(filepath.Separator)
-	rest := strings.Split(strings.TrimPrefix(abs, string(filepath.Separator)), string(filepath.Separator))
+	resolved, rest := splitAbsPath(abs)
 	hops := 0
 	for len(rest) > 0 {
 		comp := rest[0]
@@ -572,8 +572,7 @@ func resolveExistingPath(p string) (string, error) {
 			var targetParts []string
 			target = filepath.Clean(target)
 			if filepath.IsAbs(target) {
-				resolved = string(filepath.Separator)
-				targetParts = strings.Split(strings.TrimPrefix(target, string(filepath.Separator)), string(filepath.Separator))
+				resolved, targetParts = splitAbsPath(target)
 			} else {
 				targetParts = strings.Split(target, string(filepath.Separator))
 			}

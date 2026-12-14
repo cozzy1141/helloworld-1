@@ -1,3 +1,5 @@
+//go:build !windows
+
 package client
 
 // HIB-STREAM-PUSH-FIX 回归网（D1）：进程在推送进行中被信号终止（SIGTERM = 租约

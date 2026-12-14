@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -169,17 +170,21 @@ func PlanOnboard(o OnboardOptions, existing []Policy) (OnboardPlan, error) {
 			agents = []string{"pi", "claude", "codex"}
 		}
 	}
+	bootstrap := o.Bootstrap
+	if bootstrap.Profile == "" {
+		bootstrap.Profile = BootstrapVMSystemd
+	}
 	roots := o.Roots
 	if len(roots) == 0 {
-		roots = []string{"/work", "/tmp"}
+		if bootstrap.Profile == BootstrapWindows {
+			roots = []string{`C:\work`, `C:\Windows\Temp`}
+		} else {
+			roots = []string{"/work", "/tmp"}
+		}
 	}
 	idle := o.SessionsIdle
 	if idle == "" {
 		idle = "45m"
-	}
-	bootstrap := o.Bootstrap
-	if bootstrap.Profile == "" {
-		bootstrap.Profile = BootstrapVMSystemd
 	}
 	tokenFile := o.TokenFile
 	if tokenFile == "" {
@@ -303,8 +308,33 @@ func ServeCommand(p Policy) string {
 	if tunnel == "" {
 		tunnel = "wss://code.stickland.top" + p.RegisterPath()
 	}
+	if p.Bootstrap.Profile == BootstrapWindows {
+		roots := strings.Join(p.Roots, ",")
+		if roots == "" {
+			roots = `C:\work,C:\Windows\Temp`
+		}
+		// child-home 必须在第一个 root 下，否则 /v1/fs 与 exec 会被 403；
+		// 安装器的默认值同样是 <first-root>\.home。
+		childHome := `C:\work\.home`
+		if len(p.Roots) > 0 {
+			if root := strings.TrimRight(strings.TrimSpace(p.Roots[0]), `\/`); root != "" {
+				childHome = root + `\.home`
+			}
+		}
+		return fmt.Sprintf(`"C:\ProgramData\bridge\bridge.exe" serve -connect %s -name %s -roots "%s" -max-jobs %d -max-sessions %d -session-idle %s -reconnect-delay 1s -watchdog-timeout 3m -child-home "%s" -token-file "C:\ProgramData\bridge\bridge.token" -orphan-scan-interval 0`,
+			tunnel, p.Name, roots, maxJobs, maxJobs, idle, childHome)
+	}
 	return fmt.Sprintf("bridge serve -connect %s -name %s -roots %s -max-jobs %d -max-sessions %d -session-idle %s -reconnect-delay 1s -watchdog-timeout 3m -child-home /work/.home -token-env BRIDGE_TOKEN",
 		tunnel, p.Name, strings.Join(p.Roots, ","), maxJobs, maxJobs, idle)
+}
+
+// tunnelHost 从 wss URL 里取 host（渲染防火墙提示用）。
+func tunnelHost(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return raw
+	}
+	return u.Host
 }
 
 // RenderBootstrapPackage 按 bootstrap.profile 渲染启动包：serve 命令、
@@ -314,10 +344,26 @@ func RenderBootstrapPackage(p Policy) string {
 	if profile == "" {
 		profile = BootstrapVMSystemd
 	}
+	tunnel := p.Tunnel
+	if tunnel == "" {
+		tunnel = "wss://code.stickland.top" + p.RegisterPath()
+	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "# bootstrap 包：%s（provider=%s profile=%s）\n", p.Name, p.Provider, profile)
-	fmt.Fprintf(&b, "# serve 命令（token 经 BRIDGE_TOKEN 环境变量，文件不回显）：\n%s\n\n", ServeCommand(p))
+	fmt.Fprintf(&b, "# serve 命令（token 只走环境变量或 0600/ACL 文件，不回显）：\n%s\n\n", ServeCommand(p))
 	switch profile {
+	case BootstrapWindows:
+		fmt.Fprintf(&b, "# Windows 原生（管理员 PowerShell；无需 WSL2 / Docker）：\n")
+		fmt.Fprintf(&b, "#   1) 在 dash 设备页生成 profile=windows 的一次性注册码（brg1_...）\n")
+		fmt.Fprintf(&b, "#   2) 下载并运行 deploy/windows/install-bridge.ps1：\n")
+		fmt.Fprintf(&b, "#      .\\install-bridge.ps1 -EnrollCode 'brg1_...' -Server https://code.stickland.top -Name %s\n", p.Name)
+		fmt.Fprintf(&b, "#   脚本会：兑换 POST /api/device/enroll -> 下载 bridge-windows-amd64.exe 并校验 SHA-256\n")
+		fmt.Fprintf(&b, "#           -> 写 C:\\ProgramData\\bridge\\bridge.token（仅 SYSTEM/Administrators）\n")
+		fmt.Fprintf(&b, "#           -> 注册计划任务 bridge-serve（AtStartup，SYSTEM，失败重启）并启动 serve\n")
+		fmt.Fprintf(&b, "#   日志：C:\\ProgramData\\bridge\\serve.log\n")
+		fmt.Fprintf(&b, "#   出站防火墙：只需允许 TCP 443 到 relay（%s），不监听任何入站端口\n\n", tunnelHost(tunnel))
+		fmt.Fprintf(&b, "# 手动排查用 serve 命令：\n%s\n\n", ServeCommand(p))
+		fmt.Fprintf(&b, "# 卸载：deploy/windows/uninstall-bridge.ps1（停任务、删自启、删 token）；再到 UI 删除设备吊销\n\n")
 	case BootstrapDocker:
 		ver := p.Bootstrap.PiVersion
 		if ver == "" {
