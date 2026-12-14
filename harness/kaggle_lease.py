@@ -55,6 +55,7 @@ if str(HARNESS_DIR) not in sys.path:
 import claim  # noqa: E402
 import config  # noqa: E402
 import disk_guard as dg  # noqa: E402
+import kaggle_slot_backends  # noqa: E402
 import provider_status as pstatus  # noqa: E402
 import sentinel  # noqa: E402
 import survival_log  # noqa: E402
@@ -68,6 +69,9 @@ LEASE_STOPPED = "stopped"
 LEASE_LOST = "lost"
 LIVE_STATUSES = (LEASE_STARTING, LEASE_ACTIVE)
 TERMINAL_STATUSES = (LEASE_STOPPED, LEASE_LOST)
+#: 账号级接班覆盖的证据条数上限（写进租约的 ``successor_covering``，只作审计面）：
+#: 账号同时 live 十几台时不该把整张租约表塞进每一行退役记录。
+_COVERAGE_EVIDENCE_LIMIT = 12
 
 #: 会话上限 12h；11h 主动排空（留 1h 给在跑会话收尾）。
 SESSION_MAX_S = 12 * 3600
@@ -641,9 +645,17 @@ def default_health_backend_ports(
     ``kaggle-balsercamps`` → 19018，``kaggle-balsercamps-2..5`` → 19020..19023。
     这里只读模板，不改注册名/端口分配语义；目录缺失或坏文件按空映射处理
     （探针退回"未知"，不误报 False）。
+
+    slot>4（``kaggle-<slug>-6..``）没有模板：端口由
+    :mod:`kaggle_slot_backends` 按槽号确定性派生（模板端口之后的顺延端口），
+    先铺动态项再由模板覆盖同名项——模板一旦存在就永远是最高优先级。
     """
     base = Path(directory).expanduser() if directory else RELAY_BACKENDS_DIR
     ports: dict[str, int] = {}
+    try:
+        ports.update(kaggle_slot_backends.dynamic_ports(directory=base))
+    except Exception:  # noqa: BLE001 — 派生失败只掉探针精度，不影响租约主流程
+        pass
     try:
         files = sorted(base.glob("kaggle*.json"))
     except OSError:
@@ -1791,16 +1803,41 @@ class KaggleLeaseController:
         # 2026-12-13 lead time：退休时同槽已有 live 后继（提前推送/已就绪）则不再
         # 标 successor_needed，避免同一替代链再 push 一次（白烧一次 starts 预算，
         # 并突破并发上限）。只看 live：已死/已停的后继不算，仍需要接班。
-        live_successor = self._live_successor(rec)
+        # 2026-12-14 successor 覆盖：链接之外再算账号维度（见 _account_coverage）。
+        # 现场问题：max_concurrent 临时抬到 10 时 _ensure_pool 推的 successor 在
+        # slot5-9、无 predecessor，旧批 slot0-4 同步退休时链接式判定认不出 → 又推
+        # 5 台，形成 5 active + 5 queued 的常驻流水线。账号级判定按 live 总数，
+        # 异槽/无链接的存量 queued successor 一样能认出来。
+        account = self._account(rec.get("account") or "") or KaggleAccount(slug=rec["account"])
+        live_successor, covered_by, coverage = self._live_successor_for_retire(rec)
         if live_successor is not None:
             rec["successor_needed"] = False
             rec["successor_ref"] = str(live_successor.get("id") or "")
             rec["successor_reused"] = True
             rec["successor_since"] = 0
+            rec["successor_covered_by"] = covered_by
+            rec["successor_covering"] = coverage["covering"] if covered_by == "account_live" else []
+            rec["successor_coverage"] = {
+                "live_before": coverage["live_before"],
+                "live_after": coverage["live_after"],
+                "cap": coverage["cap"],
+            }
+            if covered_by == "account_live":
+                _log(
+                    f"successor_covered id={rec['id']} account={rec['account']} "
+                    f"slot={_as_int(rec.get('slot'), 0)} live_after={coverage['live_after']} "
+                    f"cap={coverage['cap']} reused_slot={_as_int(live_successor.get('slot'), 0)}"
+                )
         else:
             rec["successor_needed"] = True
             rec["successor_since"] = int(now)
-        account = self._account(rec.get("account") or "") or KaggleAccount(slug=rec["account"])
+            rec["successor_covered_by"] = ""
+            rec["successor_covering"] = []
+            rec["successor_coverage"] = {
+                "live_before": coverage["live_before"],
+                "live_after": coverage["live_after"],
+                "cap": coverage["cap"],
+            }
         if reason == "kernel_error":
             self._capture_kernel_error(rec, now)
         try:
@@ -2051,6 +2088,77 @@ class KaggleLeaseController:
             if rec.get("account") == account.slug and rec.get("status") in LIVE_STATUSES
         )
 
+    def _account_live_cap(self, account: KaggleAccount | None) -> int:
+        """账号的 live 上限；与 ``_live_count`` 同口径（含 Kaggle 侧仍 QUEUED 的 starting）。"""
+        if account is None:
+            return 1
+        return max(1, _as_int(getattr(account, "max_concurrent", 1), 1))
+
+    def _account_coverage(
+        self,
+        rec: dict[str, Any],
+        leases: list[dict[str, Any]] | None = None,
+        account: KaggleAccount | None = None,
+    ) -> dict[str, Any]:
+        """账号维度「这台退休后还需不需要再推一台」的判定（不看槽号、不看链接）。
+
+        口径（与 :meth:`_live_count` 逐字一致：live = ``LIVE_STATUSES`` =
+        starting+active，**含** Kaggle 侧还 QUEUED 的 starting）：
+
+            live_after = 账号 live 总数 - 1（就是本次要退休的这台）
+            需要接班 ⇔ live_after < max_concurrent
+
+        为什么按账号而不是按槽号/``predecessor`` 链接：
+
+        * 2026-12-14 现场：临时把 ``max_concurrent`` 抬到 10 后 ``_ensure_pool``
+          推的 successor 落在 slot5-9，槽号与旧批 slot0-4 不同、也没有
+          ``predecessor``（``_ensure_pool`` 不绑定单一前代）→ 旧的
+          :meth:`_live_successor` 认不出，旧批 05:00-06:30 同步退休时又推 5 台，
+          变成 5 active + 5 queued 的流水线（10 starts/日）。
+        * 存量 queued successor 就是这种无链接形态，链接式修法只能挡住“新推的”，
+          挡不住现场；改 ``max_concurrent`` 后槽号也会漂移，槽号相等不可作为依据。
+
+        返回 ``{needed, live_before, live_after, cap, covering}``；``covering`` 是
+        账号内其余 live 租约（按最早到期排序，最多 ``_COVERAGE_EVIDENCE_LIMIT`` 条）
+        作为“谁在覆盖”的可审计证据（只写 id/slot/status，供状态文件与报告核对）。
+        """
+        rows = self.store.all() if leases is None else leases
+        slug = str(rec.get("account") or "")
+        acct = account if account is not None else self._account(slug)
+        cap = self._account_live_cap(acct)
+        rid = str(rec.get("id") or "")
+        others = [
+            other
+            for other in rows
+            if other.get("status") in LIVE_STATUSES
+            and str(other.get("account") or "") == slug
+            and str(other.get("id") or "") != rid
+        ]
+        live_before = len(others) + 1
+        live_after = len(others)
+        others.sort(
+            key=lambda r: (
+                _as_float(r.get("expires_at"), float("inf")),
+                str(r.get("id") or ""),
+            )
+        )
+        covering = [
+            {
+                "id": str(other.get("id") or ""),
+                "slot": _as_int(other.get("slot"), 0),
+                "status": str(other.get("status") or ""),
+            }
+            for other in others[:_COVERAGE_EVIDENCE_LIMIT]
+        ]
+        return {
+            "needed": live_after < cap,
+            "account": slug,
+            "live_before": live_before,
+            "live_after": live_after,
+            "cap": cap,
+            "covering": covering,
+        }
+
     def _live_successor(
         self, rec: dict[str, Any], leases: list[dict[str, Any]] | None = None
     ) -> dict[str, Any] | None:
@@ -2076,6 +2184,38 @@ class KaggleLeaseController:
             if other.get("status") == LEASE_STARTING and self._slot_key(other) == key:
                 return other
         return None
+
+    def _live_successor_for_retire(
+        self, rec: dict[str, Any], leases: list[dict[str, Any]] | None = None
+    ) -> tuple[dict[str, Any] | None, str, dict[str, Any]]:
+        """退休去重口径 = 链接式后继（:meth:`_live_successor`）∪ 账号级覆盖。
+
+        账号级覆盖（:meth:`_account_coverage` 的 ``needed is False``，即该账号
+        live 数在本次退休后仍 >= ``max_concurrent``）同样算“已有接班人”：
+        此时再推一台就会把 live 数推过并发上限（2026-12-14 现场 5 active +
+        5 queued 的来源）。
+
+        返回 ``(覆盖者租约 or None, 判定来源, 账号覆盖明细)``；``来源`` 为
+        ``live_successor``（链接/同槽 starting）、``account_live``（账号维度
+        覆盖，含异槽、无 predecessor 的存量 queued successor）或空串（没人覆盖，
+        需要接班）。
+        """
+        coverage = self._account_coverage(rec, leases)
+        successor = self._live_successor(rec, leases)
+        if successor is not None:
+            return successor, "live_successor", coverage
+        if coverage["needed"]:
+            return None, "", coverage
+        rows = self.store.all() if leases is None else leases
+        rid = str(rec.get("id") or "")
+        for other in rows:
+            if str(other.get("id") or "") == rid:
+                continue
+            if other.get("status") in LIVE_STATUSES and str(other.get("account") or "") == str(
+                rec.get("account") or ""
+            ):
+                return other, "account_live", coverage
+        return None, "", coverage
 
     def _queue_latency_samples(self, now: float, leases: list[dict[str, Any]]) -> list[float]:
         """近期实测 queue_latency（成功启动的租约）样本，供自适应 lead 用。"""
@@ -2253,6 +2393,29 @@ class KaggleLeaseController:
                 continue
             if now < _as_float(rec.get("successor_next_at")):
                 continue  # 退避窗口内不重试（避免对排队超时的账号狂刷）
+            # 账号维度 live 总数门（2026-12-14）：与 ``_live_count``/``max_concurrent``
+            # 同口径（starting+active，含 Kaggle 侧仍 QUEUED 的）。旧批退休时账号里
+            # 可能已经有 live successor（异槽、无 predecessor 的存量 queued，如
+            # max_concurrent 临时抬高后 ``_ensure_pool`` 推的 slot5-9）：此时再推
+            # 就是超额，形成 active+queued 双批流水线。票已满 → 不推，也不计失败
+            # （不计 attempts/退避：这是“不缺”而不是“推不出去”）。
+            owner = self._account(rec.get("account") or "")
+            if owner is not None:
+                live_now = self._live_count(owner, self.store.all())
+                cap = self._account_live_cap(owner)
+                if live_now >= cap:
+                    if rec.get("successor_gate") != "at_max_concurrent":
+                        rec["successor_gate"] = "at_max_concurrent"
+                        rec["successor_gate_at"] = int(now)
+                        rec["successor_gate_live"] = live_now
+                        rec["successor_gate_cap"] = cap
+                        rec["updated"] = now
+                        self.store.upsert(rec)
+                        _log(
+                            f"successor_gated id={rec['id']} account={owner.slug} "
+                            f"live={live_now} cap={cap} reason=at_max_concurrent"
+                        )
+                    continue
             account = self._pick_account(now, preferred=rec.get("account") or "")
             if account is None:
                 rec["successor_attempts"] = _as_int(rec.get("successor_attempts")) + 1
@@ -2261,6 +2424,10 @@ class KaggleLeaseController:
                 rec["successor_backoff_s"] = int(delay)
                 rec["updated"] = now
                 self.store.upsert(rec)
+                continue
+            # 目标账号也必须还有票（``_pick_account`` 可跨账号接替）：
+            # 只补到上限，不把接收方自己推过 max_concurrent。
+            if self._live_count(account, self.store.all()) >= self._account_live_cap(account):
                 continue
             slot = 0
             while slot < account.max_concurrent and self._holding(account, slot) is not None:
@@ -2274,6 +2441,7 @@ class KaggleLeaseController:
                 rec["successor_latency_s"] = latency
                 rec["successor_ref"] = new["id"]
                 rec["successor_next_at"] = 0
+                rec["successor_gate"] = ""
                 rec["updated"] = now
                 self.store.upsert(rec)
                 survival_log.record(

@@ -1007,7 +1007,13 @@ def test_pick_account_with_free_slot_succeeds_and_successor_same_tick(tmp_path):
 
 
 def test_pick_account_none_and_backoff_when_all_slots_live(tmp_path):
-    """全槽 live 时 pick 返回 None，待接班记录进入退避。"""
+    """全槽 live 时不再 push；多代同槽的重复记录退役按“账号已满”算已覆盖。
+
+    2026-12-14 successor 覆盖：退役时账号 live 数（本台之外）仍 >= max_concurrent
+    就不需要接班——旧口径把这种“重复代”当成待接班（successor_needed=True + 指数
+    退避），账号已经满票，推下去只能把 live 推过 max_concurrent。征活的那层语义
+    （不再 push、live 不超上限、`_pick_account` 全槽占用时返回 None）不变。
+    """
     acct = make_account(tmp_path, "balsercamps", max_concurrent=2)
     ctrl, api, _ = make_ctrl(tmp_path, [acct])
     _active_lease_in_slot(ctrl, 0)
@@ -1019,10 +1025,15 @@ def test_pick_account_none_and_backoff_when_all_slots_live(tmp_path):
     ctrl.reconcile(now=T0 + 120)
     dead = ctrl.store.get(extra["id"])
     assert dead["status"] == kl.LEASE_LOST
-    assert dead["successor_needed"] is True, "全槽占用时保持待接班"
-    assert dead["successor_attempts"] == 1, "pick 失败累计一次退避"
-    assert dead["successor_backoff_s"] == ctrl.cfg.successor_backoff_s
-    assert dead["successor_next_at"] == int(T0 + 120 + ctrl.cfg.successor_backoff_s)
+    assert dead["successor_needed"] is False, "账号 live 已满，不应再挂待接班"
+    assert dead["successor_covered_by"] == "account_live"
+    assert dead["successor_coverage"] == {
+        "live_before": 3,
+        "live_after": 2,
+        "cap": 2,
+    }
+    assert dead["successor_attempts"] == 0, "不缺票就不该烧退避次数"
+    assert not dead.get("successor_next_at"), "无待接班则没有退避时刻"
     live = [r for r in ctrl.store.all() if r["status"] in kl.LIVE_STATUSES]
     assert len(live) == 2, "全槽占用不应再 push"
 
