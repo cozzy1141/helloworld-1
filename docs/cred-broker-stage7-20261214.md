@@ -180,10 +180,15 @@ Stage7 closes the two code items Stage6 listed. Updated checklist:
 
 ## 7. Baseline, verification commands, and files
 
-**Baseline.** `origin/beta` at `a8eaf24` does **not** contain Stage6 (`bbd5b80`), so this branch was
-cut from the Stage6 head `bbd5b80` and `origin/beta` (`a8eaf24`, which already carries Stage4 dispatch
-`7f71ba8`/`d0faa6f` and Stage5) was merged in (`--no-ff` ort merge, clean). Stage7 therefore contains
-Stage4+5+6+7; the merge is the proof that the two trees compose.
+**Baseline.** At task start `origin/beta` was `a8eaf24`, which does **not** contain Stage6
+(`bbd5b80`), so this branch was cut from the Stage6 head `bbd5b80` and `origin/beta` (`a8eaf24`,
+which already carries Stage4 dispatch `7f71ba8`/`d0faa6f` and Stage5) was merged in (`--no-ff` ort
+merge, clean). Stage7 therefore contains Stage4+5+6+7; that merge is the proof that the two trees
+compose.
+
+While Stage7 was in flight, `beta` advanced to `96f5224` (Stage6 merged in). The branch was then
+merged with `96f5224` as well; the resulting tree is exactly Stage7-on-Stage6, and `beta` is now an
+ancestor, so the branch merges fast-forward-clean into `beta`.
 
 ```sh
 export GOROOT=/tmp/lane-bridge-merge-0826/go
