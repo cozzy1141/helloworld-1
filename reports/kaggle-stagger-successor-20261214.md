@@ -68,10 +68,17 @@ successor 侧 rotation / executor_lease / evidence_persist / gitcred / loader）
   其余 successor/rotation/executor 侧                 254 passed
 ```
 
-全仓 `pytest tests`：`2055 passed, 8 skipped, 25 failed`，25 个失败在 beta `f2c9a49` 上以
-同一 node id 复跑**完全一致**（`ModuleNotFoundError` 之类的环境缺依赖），本分支无新增失败；
-另有一例 `test_executor_lease.py::test_maybe_rotate_switches_before_expiry` 只在全仓顺序下
-偶发（单文件 167 passed），该 node id 在 beta 与本分支同样表现。
+全仓 `pytest tests`（修复树 vs beta `f2c9a49` 基线，两个隔离树各跑一遍）：
+
+| 树 | 结果 |
+| --- | --- |
+| 修复树 | `2055 passed, 8 skipped, 26 failed`（+27 个新测来自 stagger / successor 两支） |
+| beta `f2c9a49` | `2028 passed, 8 skipped, 26 failed` |
+
+两边的失败 node id 26 个里 25 个完全相同（`ModuleNotFoundError` 等本机缺依赖，与本次改动无关）；
+唯一差异是 `tests/test_executor_lease.py` 的**两个不同**顺序偶发例（修复树
+`test_maybe_rotate_switches_before_expiry`、beta `test_bootstrap_spawns_workspace_sync`），
+各自单独跑该文件在两边都是 `167 passed, 23 subtests passed`。**无新增失败。**
 
 48h sim（`test_lead_time_keeps_a_worker_active_through_48h`）：`min_active >= 1` 恢复，
 `len(api.pushed) >= 4` 仍成立；72h 五槽 sim：`min_push_gap = 12600s >= 0.95 * 12240s`、
