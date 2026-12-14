@@ -267,6 +267,98 @@ export function resolveEntryKeys(
   return entries;
 }
 
+/**
+ * The picker's pinned "go back to Auto" row, plus the catalog's Auto Router
+ * alias. Both are hoisted above recents/favourites/provider sections so the
+ * auto entry never has to be found by searching (OA-AUTO-PIN-20261214).
+ */
+export const AUTO_PIN_ROUTER_KEY = "openrouter/openrouter/auto";
+
+export interface AutoPin {
+  /** Short row label ("Auto", "Auto Router"). */
+  label: string;
+  entry: PickerEntry;
+}
+
+function optionEntry(option: ModelOption): PickerEntry {
+  return {
+    provider: option.provider,
+    id: option.id,
+    name: option.name || option.id,
+    price: option.price,
+    reasoning: option.reasoning,
+  };
+}
+
+/**
+ * Resolve the pinned auto entries from the same options the picker lists.
+ * `Auto` is the composer's default route (provider/model from settings);
+ * `Auto Router` is kept only when the catalog actually ships it.
+ */
+export function autoPinEntries(
+  options: readonly ModelOption[],
+  defaultProvider: string,
+  defaultModelId: string,
+): AutoPin[] {
+  const byKey = new Map<string, ModelOption>();
+  for (const option of options) byKey.set(`${option.provider}/${option.id}`, option);
+  const pins: AutoPin[] = [];
+  const seen = new Set<string>();
+  const add = (label: string, provider: string, id: string) => {
+    const key = `${provider}/${id}`;
+    if (seen.has(key)) return;
+    const option = byKey.get(key);
+    if (!option) return;
+    seen.add(key);
+    pins.push({ label, entry: optionEntry(option) });
+  };
+  add("Auto", defaultProvider, defaultModelId);
+  add("Auto Router", "openrouter", "openrouter/auto");
+  return pins;
+}
+
+/** Search filter for a pinned row: the visible label participates too. */
+export function autoPinMatchesQuery(pin: AutoPin, query: string): boolean {
+  const tokens = queryTokens(query);
+  if (tokens.length === 0) return true;
+  const haystack =
+    `${pin.label} ${pin.entry.name} ${pin.entry.id} ${pin.entry.provider}`.toLowerCase();
+  return tokens.every((token) => haystack.includes(token));
+}
+
+/**
+ * Drop entries that are already pinned at the top, so one model never renders
+ * twice in the same menu. Groups that only contained a pinned entry disappear;
+ * the input array/objects are left untouched.
+ */
+export function withoutPinnedVariants(
+  groups: readonly ModelGroup[],
+  pinnedKeys: readonly string[],
+): ModelGroup[] {
+  const pinned = new Set(pinnedKeys);
+  if (pinned.size === 0) return groups.slice();
+  const result: ModelGroup[] = [];
+  for (const group of groups) {
+    const variants = group.variants.filter((variant) => !pinned.has(entryKey(variant)));
+    if (variants.length === 0) continue;
+    if (variants.length === group.variants.length) {
+      result.push(group);
+      continue;
+    }
+    const preferred = variants[0];
+    const next: ModelGroup = {
+      ...group,
+      variants,
+      preferred,
+      provider: preferred.provider,
+      name: displayName(preferred),
+    };
+    next.haystack = haystackFor(next);
+    result.push(next);
+  }
+  return result;
+}
+
 export function entryMatchesQuery(entry: PickerEntry, query: string): boolean {
   const tokens = queryTokens(query);
   if (tokens.length === 0) return true;
