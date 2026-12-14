@@ -101,11 +101,18 @@ Gate0 满足后才克隆/写入。
 
 ### 分支 head
 
-分支 head 以 `git ls-remote` 为准：
+`93d580f92f1d6dfea89b30ed1d6fe41c23df26f1` 是「代码 + 产物 + 证据 + 报告」的完整提交
+（已 push）。其后的提交只在本报告目录追加本 head 记录，所以分支 head 以
+`ls-remote` 输出为准：
 
 ```bash
 git ls-remote https://github.com/stickland1101/one-agent.git \
   refs/heads/fix/one-agent-workspace-label-20261214
+# 93d580f92f1d6dfea89b30ed1d6fe41c23df26f1  refs/heads/fix/one-agent-workspace-label-20261214（代码提交）
+```
+
+```bash
+git diff 93d580f..<ls-remote 给出的 head> --stat   # 只会列出 reports/oa-workspace-label-20261214/
 ```
 
 ---
