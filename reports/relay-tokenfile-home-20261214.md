@@ -126,7 +126,7 @@ sudo cred-key migrate-staged \
   -key-file /etc/bridge/cred-master.key \
   -staged /work/gitcred-stage/.git-credentials \
   -name git/github \
-  -search-roots /work /root
+  -search-roots /work,/root
 ```
 
 Expected: entry `v1` is written and `Verify` succeeds; a copy list is printed;
@@ -246,7 +246,7 @@ sudo cred-key migrate-staged \
   -staged /work/gitcred-stage/.git-credentials \
   -name git/github \
   -replace \
-  -search-roots /work /root \
+  -search-roots /work,/root \
   -delete-roots /work \
   -delete-roots /root
 ```
