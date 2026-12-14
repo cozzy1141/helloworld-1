@@ -454,18 +454,39 @@ Phase 1 只有 pi 一条真链路；Phase 5 把 agent / MCP / skill 三类单元
 
 ## 11. 运行时 executor.yaml + manifest overlay（免发版）
 
-2026-12-14 起，执行端配置可以放在**已挂载**的配置目录里编辑，下一条新租约
+2026-12-14 起，执行端配置可以放在**已挂载**的专用配置子目录里编辑，下一条新租约
 即生效，不需要改仓 → 合 beta → 构建镜像 → 重启控制面。
+
+### 11.0 路径契约（与 bridge UI 支共用，务必一致）
+
+运行时配置**必须**落在配置根下的专用子目录，不写在配置根：
+
+```
+~/.config/colab-lab/            # 配置根（凭证库/状态/审计，勿放 executor 运行时文件）
+└── executor/                   # ← 运行时配置专用子目录（契约）
+    ├── executor.yaml           # 默认运行时配置
+    └── manifests/              # 镜像 harness/executor/manifests/ 的 overlay 根
+```
+
+- 宿主路径：`~/.config/colab-lab/executor/`；容器内跟随 `COLAB_LAB_CONFIG`
+  （默认 `~/.config/colab-lab/executor/`）。
+- bridge-dash 把同一宿主目录挂到 `/home/bridge/.config/colab-lab-executor`
+  （env `BRIDGE_EXECUTOR_CONFIG_DIR`），**目录内布局相同**：
+  `$BRIDGE_EXECUTOR_CONFIG_DIR/executor.yaml` +
+  `$BRIDGE_EXECUTOR_CONFIG_DIR/manifests/`。
+- 旧布局（配置根下 `~/.config/colab-lab/executor.yaml` 与
+  `~/.config/colab-lab/executor-manifests/`）**不再被读取**：等同于没有运行时
+  文件，直接走镜像配置（零回归）。
 
 ### 11.1 路径与优先级
 
 | 优先级 | 位置 | 说明 |
 |---|---|---|
 | 1（最高） | `COLAB_LEASE_EXECUTOR_CONFIG`（`LeaseConfig.executor_config`） | 显式路径；文件不存在时记 warning 并回退下一级 |
-| 2 | `$COLAB_LAB_CONFIG/executor.yaml` | 默认 `~/.config/colab-lab/executor.yaml`；容器内 `/home/colab/.config/colab-lab/executor.yaml`（该目录已挂载） |
+| 2 | `$COLAB_LAB_CONFIG/executor/executor.yaml` | 默认 `~/.config/colab-lab/executor/executor.yaml`；容器内 `/home/colab/.config/colab-lab/executor/executor.yaml`（该目录已挂载） |
 | 3 | `/app/executor.yaml` | 镜像内烘焙配置（`executor_lease.default_executor_config()`） |
 
-- 三级都没特殊设置、配置目录也没有 `executor.yaml` 时，**行为与之前完全一致**
+- 三级都没特殊设置、专用子目录也没有 `executor.yaml` 时，**行为与之前完全一致**
   （读镜像配置，无新增文件、无自动写盘）。
 - 只改 profile 仍可用 `COLAB_LEASE_EXECUTOR_PROFILE`；两者可叠加
   （profile 名来自环境变量，配置内容来自运行时文件）。
@@ -474,7 +495,8 @@ Phase 1 只有 pi 一条真链路；Phase 5 把 agent / MCP / skill 三类单元
 
 ### 11.2 manifest overlay
 
-配置目录下的 `executor-manifests/` 是镜像内
+专用子目录下的 `executor/manifests/`（即
+`~/.config/colab-lab/executor/manifests/`）是镜像内
 `harness/executor/manifests/` 的 **overlay**：
 
 - 同一相对路径（如 `agents/pi.json`、`mcp/server-filesystem/server.json`、
@@ -518,25 +540,30 @@ Phase 1 只有 pi 一条真链路；Phase 5 把 agent / MCP / skill 三类单元
 ### 11.5 首次使用：最小步骤
 
 ```bash
-# 1) 把镜像内配置复制到已挂载的配置目录（不自动生成，避免意外改变行为）
+# 0) 建契约目录（宿主机；bridge-dash 侧挂载到 /home/bridge/.config/colab-lab-executor）
+mkdir -p ~/.config/colab-lab/executor
+
+# 1) 把镜像内配置复制到专用子目录（不自动生成，避免意外改变行为）
 docker exec <colab-lab-container> cat /app/executor.yaml \
-  > ~/.config/colab-lab/executor.yaml
+  > ~/.config/colab-lab/executor/executor.yaml
 
 # 2) 改 default_profile（示例：从 default 换到 pi-plus）
-$EDITOR ~/.config/colab-lab/executor.yaml    # default_profile: default → pi-plus
+$EDITOR ~/.config/colab-lab/executor/executor.yaml    # default_profile: default → pi-plus
 
 # 3) 不改代码/不重启容器，直接起一条新租约；bootstrap 证据行应显示
 #    __EXECUTOR_PROFILE__ pi-plus 且 __EXECUTOR_UNITS__ 含 claude/qoder/codex/mcp/skill
+#    控制面日志应出现 executor_config_resolved source=config-dir
+#    且 path=…/.config/colab-lab/executor/executor.yaml
 
 # 4) 回滚：删掉运行时文件（或把 default_profile 改回 default）
-rm ~/.config/colab-lab/executor.yaml
+rm ~/.config/colab-lab/executor/executor.yaml
 ```
 
 新增/覆盖单元示例（overlay）：
 
 ```bash
-mkdir -p ~/.config/colab-lab/executor-manifests/skills/my-skill
-cat > ~/.config/colab-lab/executor-manifests/skills/my-skill/SKILL.md <<'YAML'
+mkdir -p ~/.config/colab-lab/executor/manifests/skills/my-skill
+cat > ~/.config/colab-lab/executor/manifests/skills/my-skill/SKILL.md <<'YAML'
 ---
 name: my-skill
 description: overlay 新增的 skill 样例
@@ -550,12 +577,27 @@ YAML
 ```
 
 校验建议：
-`COLAB_LAB_CONFIG=~/.config/colab-lab python3 -m harness.executor_loader --config ~/.config/colab-lab/executor.yaml --overlay-root ~/.config/colab-lab/executor-manifests --profile <name>`
+`COLAB_LAB_CONFIG=~/.config/colab-lab python3 -m harness.executor_loader --config ~/.config/colab-lab/executor/executor.yaml --overlay-root ~/.config/colab-lab/executor/manifests --profile <name>`
 （离线只打印单元清单，不安装）。
 
-### 11.6 回滚
+### 11.6 部署后回测清单（路径逐条核对）
 
-- 删除 `~/.config/colab-lab/executor.yaml` 与 `executor-manifests/` 即完全回到
-  镜像内配置；
+```bash
+C=${COLAB_LAB_CONFIG:-$HOME/.config/colab-lab}
+ls -l "$C/executor/executor.yaml" "$C/executor/manifests"          # 契约路径存在
+ls -l "$C/executor.yaml" "$C/executor-manifests" 2>&1 | tail -2   # 旧布局不存在（若存在可删）
+grep -c executor_config_resolved <控制面日志>                      # 每次 bootstrap 一行
+# 期望：source=config-dir 且 path=$C/executor/executor.yaml、
+#       overlay=$C/executor/manifests（未放文件时 overlay=-，source=image）
+# 容器内（Colab 语境）：
+docker exec <colab-lab-container> ls -l /home/colab/.config/colab-lab/executor/executor.yaml
+# bridge-dash 容器内：
+docker exec <bridge-dash-container> ls -l "$BRIDGE_EXECUTOR_CONFIG_DIR/executor.yaml"
+```
+
+### 11.7 回滚
+
+- 删除 `~/.config/colab-lab/executor/executor.yaml` 与
+  `~/.config/colab-lab/executor/manifests/` 即完全回到镜像内配置；
 - 或设 `COLAB_LEASE_EXECUTOR_CONFIG=/app/executor.yaml` 强制走镜像配置
   （显式路径优先级最高）。

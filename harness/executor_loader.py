@@ -27,9 +27,15 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_CONFIG_NAME = "executor.yaml"
-#: 运行时 manifest overlay 目录名（相对配置目录）：同相对路径覆盖镜像内清单，
+#: 运行时配置在配置根系下的**专用子目录**（共用契约，勿写在配置根下）：
+#: 宿主 ``~/.config/colab-lab/executor/``，bridge-dash 挂载到
+#: ``/home/bridge/.config/colab-lab-executor``（env ``BRIDGE_EXECUTOR_CONFIG_DIR``）。
+#: 目录内布局：``executor.yaml`` + ``manifests/``（overlay 根）。
+DEFAULT_RUNTIME_SUBDIR = "executor"
+#: 运行时 manifest overlay 目录名（相对运行时配置子目录，即
+#: ``~/.config/colab-lab/executor/manifests/``）：同相对路径覆盖镜像内清单，
 #: 新文件即新增单元。读取时 overlay 优先，不复制、不写回镜像路径。
-DEFAULT_OVERLAY_DIR_NAME = "executor-manifests"
+DEFAULT_OVERLAY_DIR_NAME = "manifests"
 DEFAULT_STATE_DIR = "/work/.executor"
 STATE_FILE_NAME = "state.json"
 EVIDENCE_MARKER = "__EXECUTOR_UNITS__"

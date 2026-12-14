@@ -3,7 +3,11 @@
 
 覆盖：
 
-1. 三级优先级：``COLAB_LEASE_EXECUTOR_CONFIG`` > 配置目录 executor.yaml >
+0. 路径契约（与 bridge UI 支共用）：默认运行时配置 =
+   ``~/.config/colab-lab/executor/executor.yaml``，overlay 根 =
+   ``~/.config/colab-lab/executor/manifests/``；配置根下的旧布局
+   （``<config>/executor.yaml`` + ``<config>/executor-manifests/``）不再被读取。
+1. 三级优先级：``COLAB_LEASE_EXECUTOR_CONFIG`` > 专用配置子目录 executor.yaml >
    镜像内 /app/executor.yaml；显式路径不存在时向下回退。
 2. overlay：同相对路径覆盖镜像 manifest，新文件即新增单元，skill 目录整目录覆盖；
    overlay 只读，不复制进镜像路径。
@@ -54,9 +58,20 @@ def _config_text(*, default_profile: str = "default", extra_agents: tuple[str, .
     )
 
 
+def _runtime_dir(cfg_dir: Path) -> Path:
+    """契约布局：配置根下的专用子目录 ``executor/``（不是配置根本身）。"""
+    return cfg_dir / ex.DEFAULT_RUNTIME_SUBDIR
+
+
+def _overlay_dir(cfg_dir: Path) -> Path:
+    """契约布局：``executor/manifests/``（旧布局 ``executor-manifests/`` 不读）。"""
+    return _runtime_dir(cfg_dir) / ex.DEFAULT_OVERLAY_DIR_NAME
+
+
 def _write_runtime_config(cfg_dir: Path, text: str) -> Path:
-    cfg_dir.mkdir(parents=True, exist_ok=True)
-    path = cfg_dir / "executor.yaml"
+    runtime_dir = _runtime_dir(cfg_dir)
+    runtime_dir.mkdir(parents=True, exist_ok=True)
+    path = runtime_dir / ex.DEFAULT_CONFIG_NAME
     path.write_text(text, encoding="utf-8")
     return path
 
@@ -72,6 +87,63 @@ def _manifest_doc(name: str, *, version: str = "9.9.9") -> str:
         },
         ensure_ascii=False,
     )
+
+
+# ── 0. 路径契约 ───────────────────────────────────────────────────────────────
+
+
+def test_runtime_config_contract_paths():
+    """契约钉死：专用子目录 executor/ + executor.yaml，overlay 为 manifests/。"""
+    assert ex.DEFAULT_RUNTIME_SUBDIR == "executor"
+    assert ex.DEFAULT_CONFIG_NAME == "executor.yaml"
+    assert ex.DEFAULT_OVERLAY_DIR_NAME == "manifests"
+
+    root = el.config.config_dir()
+    assert el.runtime_executor_config_dir() == root / "executor"
+    assert el.runtime_executor_config() == root / "executor" / "executor.yaml"
+    assert el.runtime_executor_manifest_root() == root / "executor" / "manifests"
+
+
+def test_default_runtime_path_under_dot_config_colab_lab_executor(tmp_path: Path, monkeypatch):
+    """无 env 覆盖时默认落在 ``~/.config/colab-lab/executor/``（不是配置根）。
+
+    ``config.DEFAULT_CONFIG_DIR`` 在 import 时展开，所以这里断言相对结构：
+    默认根尾段是 ``.config/colab-lab``，子目录固定为 ``executor``。
+    """
+    monkeypatch.delenv("COLAB_LAB_CONFIG", raising=False)
+    root = el.config.config_dir()
+    assert root.parts[-2:] == (".config", "colab-lab")
+    assert root.name == "colab-lab"
+    assert el.runtime_executor_config() == root / "executor" / "executor.yaml"
+    assert el.runtime_executor_manifest_root() == root / "executor" / "manifests"
+    # 旧布局位置（配置根下）明确不是默认运行时路径。
+    assert el.runtime_executor_config() != root / "executor.yaml"
+    assert el.runtime_executor_manifest_root() != root / "executor-manifests"
+
+
+def test_legacy_root_layout_is_ignored(tmp_path: Path, monkeypatch):
+    """旧 4791 布局（配置根下 executor.yaml + executor-manifests/）等同无运行时文件。"""
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir()
+    monkeypatch.setenv("COLAB_LAB_CONFIG", str(cfg_dir))
+    (cfg_dir / "executor.yaml").write_text(_config_text(default_profile="alt"), encoding="utf-8")
+    legacy_overlay = cfg_dir / "executor-manifests" / "agents"
+    legacy_overlay.mkdir(parents=True)
+    (legacy_overlay / "pi.json").write_text(_manifest_doc("pi-legacy"), encoding="utf-8")
+
+    path, source = el.resolve_executor_config_path(el.LeaseConfig())
+    assert (path, source) == (IMAGE_CONFIG, "image")
+
+    bundle = el._executor_bundle(el.LeaseConfig())
+    assert bundle["config"] == IMAGE_CONFIG.read_text(encoding="utf-8")
+    assert "fallback" not in bundle
+    # 旧 overlay 不被采纳：既没覆盖也没新增单元。
+    assert bundle["manifests"]["overlay"]["root"] == ""
+    assert bundle["manifests"]["files"] == {
+        rel: (IMAGE_MANIFESTS / rel).read_text(encoding="utf-8")
+        for rel in bundle["manifests"]["files"]
+    }
+    assert "pi-legacy" not in json.dumps(bundle["manifests"])
 
 
 # ── 1. 三级优先级 ─────────────────────────────────────────────────────────────
@@ -129,7 +201,7 @@ def test_overlay_overrides_manifest_without_touching_image(tmp_path: Path, monke
     cfg_dir = tmp_path / "cfg"
     monkeypatch.setenv("COLAB_LAB_CONFIG", str(cfg_dir))
     _write_runtime_config(cfg_dir, _config_text())
-    overlay = cfg_dir / "executor-manifests"
+    overlay = _overlay_dir(cfg_dir)
     (overlay / "agents").mkdir(parents=True)
     (overlay / "agents" / "pi.json").write_text(
         _manifest_doc("pi-overlay", version="2.0.0"), encoding="utf-8"
@@ -139,7 +211,7 @@ def test_overlay_overrides_manifest_without_touching_image(tmp_path: Path, monke
     bundle = el._executor_bundle(el.LeaseConfig())
     loader = ex.ExecutorLoader(
         bundle["config"],
-        config_dir=cfg_dir,
+        config_dir=_runtime_dir(cfg_dir),
         manifests=bundle["manifests"],
         overlay_dir=str(overlay),
     )
@@ -155,14 +227,14 @@ def test_overlay_adds_new_unit_referenced_by_runtime_profile(tmp_path: Path, mon
     cfg_dir = tmp_path / "cfg"
     monkeypatch.setenv("COLAB_LAB_CONFIG", str(cfg_dir))
     _write_runtime_config(cfg_dir, _config_text(extra_agents=("agents/extra.json",)))
-    overlay = cfg_dir / "executor-manifests"
+    overlay = _overlay_dir(cfg_dir)
     (overlay / "agents").mkdir(parents=True)
     (overlay / "agents" / "extra.json").write_text(_manifest_doc("extra-agent"), encoding="utf-8")
 
     bundle = el._executor_bundle(el.LeaseConfig())
     loader = ex.ExecutorLoader(
         bundle["config"],
-        config_dir=cfg_dir,
+        config_dir=_runtime_dir(cfg_dir),
         manifests=bundle["manifests"],
         overlay_dir=str(overlay),
     )
@@ -190,7 +262,7 @@ def test_overlay_skill_dir_whole_override(tmp_path: Path, monkeypatch):
         }
     )
     _write_runtime_config(cfg_dir, text)
-    overlay = cfg_dir / "executor-manifests"
+    overlay = _overlay_dir(cfg_dir)
     skill_dir = overlay / "skills" / "executor-probe"
     skill_dir.mkdir(parents=True)
     (skill_dir / "SKILL.md").write_text(
@@ -202,7 +274,7 @@ def test_overlay_skill_dir_whole_override(tmp_path: Path, monkeypatch):
     assert bundle["manifests"]["overlay"]["dirs"] == ["skills/executor-probe"]
     loader = ex.ExecutorLoader(
         bundle["config"],
-        config_dir=cfg_dir,
+        config_dir=_runtime_dir(cfg_dir),
         manifests=bundle["manifests"],
         overlay_dir=str(overlay),
     )
@@ -216,7 +288,7 @@ def test_overlay_skill_dir_whole_override(tmp_path: Path, monkeypatch):
 
 def _assert_image_fallback(bundle: dict, cfg_dir: Path) -> None:
     assert bundle["config"] == IMAGE_CONFIG.read_text(encoding="utf-8")
-    assert bundle["fallback"]["path"] == str(cfg_dir / "executor.yaml")
+    assert bundle["fallback"]["path"] == str(_runtime_dir(cfg_dir) / ex.DEFAULT_CONFIG_NAME)
     assert bundle["fallback"]["source"] == "config-dir"
 
 
@@ -229,7 +301,7 @@ def test_unparsable_runtime_config_falls_back(tmp_path: Path, monkeypatch, caplo
         bundle = el._executor_bundle(el.LeaseConfig())
     _assert_image_fallback(bundle, cfg_dir)
     assert "executor_config_invalid" in caplog.text
-    assert str(cfg_dir / "executor.yaml") in caplog.text
+    assert str(_runtime_dir(cfg_dir) / ex.DEFAULT_CONFIG_NAME) in caplog.text
     assert "回退镜像配置" in caplog.text
 
 
@@ -266,7 +338,7 @@ def test_secret_field_in_overlay_manifest_rejected_and_overlay_disabled(
     cfg_dir = tmp_path / "cfg"
     monkeypatch.setenv("COLAB_LAB_CONFIG", str(cfg_dir))
     _write_runtime_config(cfg_dir, _config_text())
-    overlay = cfg_dir / "executor-manifests"
+    overlay = _overlay_dir(cfg_dir)
     (overlay / "agents").mkdir(parents=True)
     bad = json.loads(_manifest_doc("pi-bad"))
     bad["api_key"] = "sentinel-not-a-real-key"

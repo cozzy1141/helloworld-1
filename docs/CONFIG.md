@@ -28,7 +28,7 @@
 | `COLAB_LEASE_EXECUTE_HEARTBEAT` | bool | `1` | monitor 的 execute_code 心跳开关（关闭即回到纯探活） |
 | `COLAB_LEASE_EXECUTE_HEARTBEAT_INTERVAL_S` | float | `600.0` | 心跳间隔（秒，至少 30） |
 | `COLAB_LEASE_EXECUTE_HEARTBEAT_TIMEOUT_S` | int | `60` | 单次心跳 execute_code 超时（秒，至少 5） |
-| `COLAB_LEASE_EXECUTOR_CONFIG` | path | 空 | 运行时 executor.yaml 路径（空=配置目录优先，再回退镜像 `/app/executor.yaml`；见 `docs/EXECUTOR.md` §11） |
+| `COLAB_LEASE_EXECUTOR_CONFIG` | path | 空 | 运行时 executor.yaml 路径（空=专用子目录 `~/.config/colab-lab/executor/executor.yaml` 优先，再回退镜像 `/app/executor.yaml`；见 `docs/EXECUTOR.md` §11） |
 
 不在这里的变量：`OAUTHLIB_INSECURE_TRANSPORT`（login 的 setdefault，
 不是用户配置）、`LANG`/`LC_ALL`（cpu_runner 透传给子进程）、

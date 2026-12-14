@@ -126,20 +126,35 @@ def default_executor_manifest_root() -> Path:
     return Path(__file__).resolve().parent / "executor" / "manifests"
 
 
+def runtime_executor_config_dir() -> Path:
+    """运行时配置专用子目录（共用契约）：``~/.config/colab-lab/executor/``。
+
+    注意不是配置根：根下放 ``executor.yaml``（旧布局）不再被读取。
+    bridge-dash 把同一目录挂到 ``/home/bridge/.config/colab-lab-executor``
+    （env ``BRIDGE_EXECUTOR_CONFIG_DIR``），两边写的路径必须是同一契约。
+    """
+    return Path(config.config_dir()) / executor_loader.DEFAULT_RUNTIME_SUBDIR
+
+
 def runtime_executor_config() -> Path:
-    """运行时 executor.yaml：配置目录（已挂载）→ 容器内 /home/colab/.config/colab-lab。"""
-    return Path(config.config_dir()) / executor_loader.DEFAULT_CONFIG_NAME
+    """运行时 executor.yaml：专用配置子目录内 ``executor.yaml``。"""
+    return runtime_executor_config_dir() / executor_loader.DEFAULT_CONFIG_NAME
 
 
 def runtime_executor_manifest_root() -> Path:
-    """运行时 manifest overlay 目录：同相对路径覆盖镜像清单，新文件即新增单元。"""
-    return Path(config.config_dir()) / executor_loader.DEFAULT_OVERLAY_DIR_NAME
+    """运行时 manifest overlay 根：子目录内 ``manifests/``。
+
+    同相对路径覆盖镜像清单，新文件即新增单元。
+    """
+    return runtime_executor_config_dir() / executor_loader.DEFAULT_OVERLAY_DIR_NAME
 
 
 def resolve_executor_config_path(cfg: LeaseConfig) -> tuple[Path, str]:
-    """运行时配置优先级：显式 env 路径 > 配置目录 > 镜像内 /app/executor.yaml。
+    """运行时配置优先级：显式 env 路径 > 专用配置目录 > 镜像内 /app/executor.yaml。
 
     返回 ``(路径, 来源)``，来源取值 ``env`` / ``config-dir`` / ``image``。
+    ``config-dir`` 指 ``~/.config/colab-lab/executor/executor.yaml``（不是配置根
+    下的 ``executor.yaml``）；旧布局文件被忽略，等同于无运行时文件。
     显式路径不存在时向下回退（记 warning），避免一个错字把整池租约打挂。
     """
     explicit = str(getattr(cfg, "executor_config", "") or "").strip()
@@ -1340,9 +1355,10 @@ def _executor_bundle(cfg: LeaseConfig) -> dict[str, Any]:
     重启控制面容器。
 
     优先级（见 resolve_executor_config_path）：
-    ``COLAB_LEASE_EXECUTOR_CONFIG`` / LeaseConfig.executor_config > 配置目录
-    ``executor.yaml`` > 镜像内 ``/app/executor.yaml``。manifest 的 overlay 目录
-    固定为配置目录下的 ``executor-manifests/``，同相对路径覆盖镜像清单。
+    ``COLAB_LEASE_EXECUTOR_CONFIG`` / LeaseConfig.executor_config >
+    ``~/.config/colab-lab/executor/executor.yaml`` > 镜像内 ``/app/executor.yaml``。
+    manifest 的 overlay 根固定为 ``~/.config/colab-lab/executor/manifests/``，
+    同相对路径覆盖镜像清单。
 
     运行时配置非法（解析失败 / profile 引用不存在 / 含凭据字段 / overlay 清单
     坏了）不回退成租约失败：记 error 日志（含路径与原因），回退镜像内配置 +
