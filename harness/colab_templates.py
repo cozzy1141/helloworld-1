@@ -272,6 +272,140 @@ def ensure_git_cred_capability(homes=None, helper=None, require_helper=True):
     }
 '''
 
+# bridge 二进制更新/校验之后统一调用：用 bridge 自带 credtools 生成
+# cred-git-helper / cred-lease shim，并校验 capability readiness。旧 bridge
+# 没有 cred 子命令时只记降级日志，不硬失败；fail-closed 留给 gitcred 注入门禁。
+_BRIDGE_CRED_SHIMS_TEMPLATE = r'''
+BRIDGE_CRED_INSTALL_DIR = "/usr/local/bin"
+
+
+def _bridge_cred_subprocess(bridge_bin, args, timeout=60):
+    """跑 bridge cred 子命令；输出只用于分类，绝不回显（可能含环境信息）。"""
+    try:
+        res = subprocess.run(
+            [str(bridge_bin)] + list(args),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        rc = int(getattr(res, "returncode", 1))
+        out = "%s\n%s" % (
+            getattr(res, "stderr", "") or "",
+            getattr(res, "stdout", "") or "",
+        )
+        return rc, out, ""
+    except Exception as exc:
+        return None, "", type(exc).__name__
+
+
+def bridge_cred_helper_available(which=None, helper_path=None):
+    finder = which if which is not None else shutil.which
+    try:
+        found = finder("cred-git-helper")
+    except Exception:
+        found = None
+    if found:
+        return str(found)
+    path = str(helper_path or GIT_CRED_CAPABILITY_HELPER_PATH)
+    if os.path.isfile(path):
+        return path
+    return ""
+
+
+def ensure_bridge_cred_shims(
+    bridge_bin=None,
+    install_dir=None,
+    capability=None,
+    which=None,
+    helper_path=None,
+):
+    bridge_bin = str(bridge_bin or BRIDGE_BIN)
+    install_dir = str(install_dir or BRIDGE_CRED_INSTALL_DIR)
+    rc, output, exc_name = _bridge_cred_subprocess(
+        bridge_bin, ["cred", "install", "-dir", install_dir]
+    )
+    if rc == 0:
+        install_state = {
+            "state": "installed",
+            "rc": 0,
+            "bridge_bin": bridge_bin,
+            "dir": install_dir,
+        }
+    else:
+        lowered = output.lower()
+        if "unknown command" in lowered or "unknown cred command" in lowered:
+            reason = "cred-subcommand-unavailable"
+        elif "exists with different content" in lowered:
+            reason = "shim-conflict"
+        elif exc_name:
+            reason = exc_name
+        else:
+            reason = "nonzero-exit"
+        install_state = {
+            "state": "degraded",
+            "rc": rc,
+            "reason": reason,
+            "bridge_bin": bridge_bin,
+            "dir": install_dir,
+        }
+    print("__BRIDGE_CRED_INSTALL__", json.dumps(install_state, sort_keys=True), flush=True)
+    if install_state["state"] != "installed":
+        print(
+            "bridge cred install degraded: %s rc=%s (continuing; bridge may predate credtools)"
+            % (install_state.get("reason"), install_state.get("rc")),
+            flush=True,
+        )
+
+    if capability is None:
+        capability = bool(GIT_CRED_CAPABILITY)
+    result = {"install": install_state}
+    if not capability:
+        return result
+
+    found = bridge_cred_helper_available(which=which, helper_path=helper_path)
+    readiness = {
+        "mode": "capability",
+        "helper_found": bool(found),
+        "helper_path": found,
+        "expected_helper_path": str(helper_path or GIT_CRED_CAPABILITY_HELPER_PATH),
+        "ready": bool(found),
+    }
+    if not found:
+        readiness["error"] = (
+            "gitcred capability needs cred-git-helper on the lane image "
+            "(PATH or %s)" % readiness["expected_helper_path"]
+        )
+        print(
+            "gitcred capability readiness failed: missing cred-git-helper "
+            "(PATH or %s); gitcred injection remains fail-closed"
+            % readiness["expected_helper_path"],
+            flush=True,
+        )
+    print("__BRIDGE_CRED_READINESS__", json.dumps(readiness, sort_keys=True), flush=True)
+    result["readiness"] = readiness
+
+    drc, _dout, dexc = _bridge_cred_subprocess(
+        bridge_bin, ["cred", "doctor", "-capability-only", "-no-broker"]
+    )
+    doctor = {
+        "ok": drc == 0,
+        "state": "ok" if drc == 0 else "failed",
+        "rc": drc,
+    }
+    if dexc:
+        doctor["reason"] = dexc
+    if not doctor["ok"]:
+        print(
+            "gitcred capability doctor failed: rc=%s reason=%s "
+            "(logged once per bootstrap tick; gitcred injection remains fail-closed)"
+            % (doctor.get("rc"), doctor.get("reason") or "nonzero-exit"),
+            flush=True,
+        )
+    print("__BRIDGE_CRED_DOCTOR__", json.dumps(doctor, sort_keys=True), flush=True)
+    result["doctor"] = doctor
+    return result
+'''
+
 _BOOTSTRAP_TEMPLATE = r'''
 import hashlib, io, json, os, re, shutil, signal, subprocess, sys, tarfile, time, urllib.request
 
@@ -327,7 +461,7 @@ MCP_PROXY_SOURCES = @@MCP_PROXY_SOURCES@@
 # 哨兵：bootstrap 也是 __main__，避免 loader 把自身 CLI 自检当成入口执行。
 EXECUTOR_EMBEDDED = True
 exec(compile(EXECUTOR_LOADER_SOURCE, "<executor_loader>", "exec"), globals())
-''' + _GIT_CRED_STAGE_TEMPLATE + _GIT_CRED_CAPABILITY_TEMPLATE + r'''
+''' + _GIT_CRED_STAGE_TEMPLATE + _GIT_CRED_CAPABILITY_TEMPLATE + _BRIDGE_CRED_SHIMS_TEMPLATE + r'''
 
 
 def sh(cmd, timeout=600):
@@ -432,30 +566,34 @@ def expose_node():
 
 def ensure_bridge():
     if os.path.exists(BRIDGE_BIN) and BRIDGE_SHA and sha256_file(BRIDGE_BIN) == BRIDGE_SHA:
-        return "cached"
-    if not BRIDGE_URL:
-        fail("bridge 未安装且没有配置下载地址（admin 用 --bridge-bin/--bridge-url）")
-    os.makedirs(os.path.dirname(BRIDGE_BIN), exist_ok=True)
-    tmp = BRIDGE_BIN + ".tmp"
-    # Cloudflare 对默认的 Python-urllib UA 返回 403（error code: 1010），
-    # 必须显式声明 UA，否则 bootstrap 下载 bridge 必然失败。
-    req = urllib.request.Request(BRIDGE_URL, headers={"User-Agent": "bridge-executor/2.0"})
-    try:
-        with urllib.request.urlopen(req, timeout=300) as resp, open(tmp, "wb") as f:
-            shutil.copyfileobj(resp, f)
-    except Exception as exc:
+        state = "cached"
+    else:
+        if not BRIDGE_URL:
+            fail("bridge 未安装且没有配置下载地址（admin 用 --bridge-bin/--bridge-url）")
+        os.makedirs(os.path.dirname(BRIDGE_BIN), exist_ok=True)
+        tmp = BRIDGE_BIN + ".tmp"
+        # Cloudflare 对默认的 Python-urllib UA 返回 403（error code: 1010），
+        # 必须显式声明 UA，否则 bootstrap 下载 bridge 必然失败。
+        req = urllib.request.Request(BRIDGE_URL, headers={"User-Agent": "bridge-executor/2.0"})
         try:
+            with urllib.request.urlopen(req, timeout=300) as resp, open(tmp, "wb") as f:
+                shutil.copyfileobj(resp, f)
+        except Exception as exc:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            fail("下载 bridge 失败：%s: %s" % (type(exc).__name__, exc))
+        got = sha256_file(tmp)
+        if BRIDGE_SHA and got != BRIDGE_SHA:
             os.unlink(tmp)
-        except OSError:
-            pass
-        fail("下载 bridge 失败：%s: %s" % (type(exc).__name__, exc))
-    got = sha256_file(tmp)
-    if BRIDGE_SHA and got != BRIDGE_SHA:
-        os.unlink(tmp)
-        fail("bridge sha256 不匹配：期望 %s，实际 %s" % (BRIDGE_SHA, got))
-    os.chmod(tmp, 0o755)
-    os.replace(tmp, BRIDGE_BIN)
-    return "downloaded"
+            fail("bridge sha256 不匹配：期望 %s，实际 %s" % (BRIDGE_SHA, got))
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, BRIDGE_BIN)
+        state = "downloaded"
+    # bridge 校验/落盘后必须生成 credtools shim（旧二进制缺 cred 子命令只降级）。
+    ensure_bridge_cred_shims()
+    return state
 
 
 def _download(url):

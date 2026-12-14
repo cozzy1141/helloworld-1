@@ -36,7 +36,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
-from colab_templates import _GIT_CRED_CAPABILITY_TEMPLATE, _GIT_CRED_STAGE_TEMPLATE
+from colab_templates import (
+    _BRIDGE_CRED_SHIMS_TEMPLATE,
+    _GIT_CRED_CAPABILITY_TEMPLATE,
+    _GIT_CRED_STAGE_TEMPLATE,
+)
 
 # —— 共享契约常量（bridge 侧 lane 同一口径）——
 
@@ -558,22 +562,40 @@ def render_vm_systemd_install(
         "}",
         "",
         "ensure_bridge() {",
-        "  if [ -x \"$BRIDGE_BIN\" ] && [ -n \"$BRIDGE_SHA256\" ]; then",
-        "    printf '%s  %s\\n' \"$BRIDGE_SHA256\" \"$BRIDGE_BIN\" | sha256sum -c - >/dev/null 2>&1 && return 0",
+        "  local tmp rc",
+        "  if [ -x \"$BRIDGE_BIN\" ] && [ -n \"$BRIDGE_SHA256\" ] && printf '%s  %s\\n' \"$BRIDGE_SHA256\" \"$BRIDGE_BIN\" | sha256sum -c - >/dev/null 2>&1; then",
+        "    :",
+        "  else",
+        "    if [ -z \"$BRIDGE_URL\" ]; then",
+        "      echo \"bridge missing and BRIDGE_URL is empty\" >&2",
+        "      exit 1",
+        "    fi",
+        "    mkdir -p \"$(dirname \"$BRIDGE_BIN\")\"",
+        "    tmp=$(mktemp)",
+        "    curl -fsSL -A \"bridge-executor/2.0\" \"$BRIDGE_URL\" -o \"$tmp\"",
+        "    if [ -n \"$BRIDGE_SHA256\" ]; then",
+        "      printf '%s  %s\\n' \"$BRIDGE_SHA256\" \"$tmp\" | sha256sum -c - >/dev/null",
+        "    fi",
+        "    chmod 0755 \"$tmp\"",
+        "    mv \"$tmp\" \"$BRIDGE_BIN\"",
         "  fi",
-        "  if [ -z \"$BRIDGE_URL\" ]; then",
-        "    echo \"bridge missing and BRIDGE_URL is empty\" >&2",
-        "    exit 1",
+        "  if \"$BRIDGE_BIN\" cred install -dir /usr/local/bin >/dev/null 2>&1; then",
+        "    echo \"bridge cred install: installed shims in /usr/local/bin\"",
+        "  else",
+        "    rc=$?",
+        "    echo \"bridge cred install degraded rc=$rc (continuing; bridge may predate credtools)\" >&2",
         "  fi",
-        "  mkdir -p \"$(dirname \"$BRIDGE_BIN\")\"",
-        "  local tmp",
-        "  tmp=$(mktemp)",
-        "  curl -fsSL -A \"bridge-executor/2.0\" \"$BRIDGE_URL\" -o \"$tmp\"",
-        "  if [ -n \"$BRIDGE_SHA256\" ]; then",
-        "    printf '%s  %s\\n' \"$BRIDGE_SHA256\" \"$tmp\" | sha256sum -c - >/dev/null",
+        "  if [ \"${GIT_CRED_CAPABILITY:-0}\" = \"1\" ] || [ \"${COLAB_LEASE_GITCRED_CAPABILITY:-0}\" = \"1\" ]; then",
+        "    if ! command -v cred-git-helper >/dev/null 2>&1 && [ ! -f /usr/local/bin/cred-git-helper ]; then",
+        "      echo \"gitcred capability readiness failed: missing cred-git-helper (PATH or /usr/local/bin/cred-git-helper)\" >&2",
+        "    fi",
+        "    if \"$BRIDGE_BIN\" cred doctor -capability-only -no-broker >/dev/null 2>&1; then",
+        "      echo \"gitcred capability doctor: ok\"",
+        "    else",
+        "      rc=$?",
+        "      echo \"gitcred capability doctor failed rc=$rc (continuing; gitcred injection remains fail-closed)\" >&2",
+        "    fi",
         "  fi",
-        "  chmod 0755 \"$tmp\"",
-        "  mv \"$tmp\" \"$BRIDGE_BIN\"",
         "}",
         "",
         "verify_sha() {",
@@ -757,7 +779,7 @@ CODEX_ACP_VERSION = @@CODEX_ACP_VERSION@@
 NODE_VERSION = @@NODE_VERSION@@
 ROOTS = @@ROOTS@@
 ARTIFACTS = @@ARTIFACTS@@
-''' + _GIT_CRED_STAGE_TEMPLATE + _GIT_CRED_CAPABILITY_TEMPLATE + r'''
+''' + _GIT_CRED_STAGE_TEMPLATE + _GIT_CRED_CAPABILITY_TEMPLATE + _BRIDGE_CRED_SHIMS_TEMPLATE + r'''
 #: 渲染期覆盖 staging 根（空列表 = 不做 staging，见 BootstrapSpec.git_cred_stage_roots）。
 GIT_CRED_STAGE_ROOTS = @@GIT_CRED_STAGE_ROOTS@@
 #: capability-only 模式（默认关）：关时下面走旧 staging 路径。
@@ -880,15 +902,19 @@ def ensure_codex_acp(node):
 
 def ensure_bridge():
     if os.path.exists(BRIDGE_BIN) and BRIDGE_SHA and sha256_file(BRIDGE_BIN) == BRIDGE_SHA:
-        return "cached"
-    if not BRIDGE_URL:
-        raise RuntimeError("bridge missing and BRIDGE_URL empty")
-    got = download(BRIDGE_URL, BRIDGE_BIN + ".tmp")
-    if BRIDGE_SHA and got != BRIDGE_SHA:
-        raise RuntimeError("bridge sha256 mismatch")
-    os.chmod(BRIDGE_BIN + ".tmp", 0o755)
-    os.replace(BRIDGE_BIN + ".tmp", BRIDGE_BIN)
-    return "downloaded"
+        state = "cached"
+    else:
+        if not BRIDGE_URL:
+            raise RuntimeError("bridge missing and BRIDGE_URL empty")
+        got = download(BRIDGE_URL, BRIDGE_BIN + ".tmp")
+        if BRIDGE_SHA and got != BRIDGE_SHA:
+            raise RuntimeError("bridge sha256 mismatch")
+        os.chmod(BRIDGE_BIN + ".tmp", 0o755)
+        os.replace(BRIDGE_BIN + ".tmp", BRIDGE_BIN)
+        state = "downloaded"
+    # bridge 校验/落盘后必须生成 credtools shim（旧二进制缺 cred 子命令只降级）。
+    ensure_bridge_cred_shims()
+    return state
 
 
 # 2026-12-07 sha 失配硬失败守卫：sha 失配或文件缺失一律非零退出（租约标
@@ -986,6 +1012,9 @@ def main():
     # git 凭证 staging（bootstrap 自带）：配置了 staging 根时，落位
     # ~/.config/git/credentials（0600）并 ls-remote 显式远端自证（只记录 rc）；
     # staging 缺失时明确退出非零，不静默放行。凭据值永不打印。
+    # bridge 必须在 gitcred capability 校验之前完成校验/落盘并安装 credtools
+    # shim：否则 capability helper 检查会先于 shim 安装执行，永远失败。
+    bridge_state = ensure_bridge()
     # git 凭证：capability 模式只校验 BRIDGE_CRED_* 七值、scrub 旧副本、把 helper
     # 指向 cred-git-helper（不落任何凭据文件）；默认关仍走旧 staging 路径。
     if GIT_CRED_CAPABILITY:
@@ -1006,7 +1035,6 @@ def main():
         print("__BRIDGE_GITCRED__ skipped (no stage roots configured)", flush=True)
     node = ensure_node()
     artifact_state = ensure_artifacts()
-    bridge_state = ensure_bridge()
     pi_version = ensure_pi(node)
     codex_state = ensure_codex_acp(node)
     token, meta = load_token()
