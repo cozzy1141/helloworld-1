@@ -37,6 +37,16 @@ import (
 
 const envToken = "BRIDGE_CRED_TOKEN"
 
+// Deploy-friendly defaults. Each flag still wins; these let a compose/systemd
+// unit describe the paths and the lane-reachable broker URL as environment
+// variables instead of duplicating them in argv.
+const (
+	envLeaseSpec     = "BRIDGE_CRED_LEASE_SPEC"
+	envLeaseEnvFile  = "BRIDGE_CRED_LEASE_ENV_FILE"
+	envLeaseTokenOut = "BRIDGE_CRED_LEASE_TOKEN_FILE"
+	envBrokerURL     = "BRIDGE_CRED_URL"
+)
+
 // envCapabilityOnly mirrors the acp-remote switch. The helper only needs to
 // know whether the deployment claims "no static PAT": in that mode a missing
 // lease plane is fatal instead of the usual silent disabled exit.
@@ -123,9 +133,9 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	socket := getenv("BRIDGE_CRED_ADMIN_SOCKET")
 	switch cmd {
 	case "bootstrap":
-		return cmdBootstrap(ctx, rest, socket, false, stdout, stderr)
+		return cmdBootstrap(ctx, rest, socket, false, getenv, stdout, stderr)
 	case "watch":
-		return cmdBootstrap(ctx, rest, socket, true, stdout, stderr)
+		return cmdBootstrap(ctx, rest, socket, true, getenv, stdout, stderr)
 	case "renew":
 		return cmdRenew(ctx, rest, socket, stdout, stderr)
 	case "end":
@@ -143,8 +153,8 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 func usage(w io.Writer) {
 	fmt.Fprint(w, `usage: cred-lease <bootstrap|watch|renew|end> [flags]
 
-  bootstrap  -spec file.json -broker-url URL [-env-out PATH | -print-env]
-  watch      -spec file.json -broker-url URL -env-out PATH
+  bootstrap  -spec file.json -broker-url URL [-env-out PATH | -print-env] [-token-out PATH]
+  watch      -spec file.json -broker-url URL -env-out PATH [-token-out PATH]
   renew      -lease ID -lane ID [-token TOKEN] [-ttl-s N]
   end        -lease ID [-lane ID] [-reason text]
 
@@ -155,13 +165,15 @@ The command is inert unless BRIDGE_CRED_LEASE_BOOTSTRAP=on.
 
 // cmdBootstrap issues the lease capability and writes the lane env file. In
 // watch mode it then keeps the capability alive and revokes it on exit.
-func cmdBootstrap(ctx context.Context, args []string, socket string, watch bool, stdout, stderr io.Writer) int {
+func cmdBootstrap(ctx context.Context, args []string, socket string, watch bool,
+	getenv func(string) string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("bootstrap", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	specPath := fs.String("spec", "", "lease declaration JSON")
+	specPath := fs.String("spec", getenv(envLeaseSpec), "lease declaration JSON ($"+envLeaseSpec+")")
 	sock := fs.String("socket", socket, "broker admin unix socket")
-	brokerURL := fs.String("broker-url", "", "broker data-plane URL the lane will use")
-	envOut := fs.String("env-out", "", "write the lane env file here (0600)")
+	brokerURL := fs.String("broker-url", getenv(envBrokerURL), "broker data-plane URL the lane will use ($"+envBrokerURL+")")
+	envOut := fs.String("env-out", getenv(envLeaseEnvFile), "write the lane env file here (0600, $"+envLeaseEnvFile+")")
+	tokenOut := fs.String("token-out", getenv(envLeaseTokenOut), "write the single parent capability here (0600, $"+envLeaseTokenOut+")")
 	printEnv := fs.Bool("print-env", false, "print the env pairs to stdout instead of a file")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -181,6 +193,16 @@ func cmdBootstrap(ctx context.Context, args []string, socket string, watch bool,
 	if !*printEnv && *envOut == "" {
 		fmt.Fprintf(stderr, "cred-lease: -env-out or -print-env is required\n")
 		return 2
+	}
+	if watch {
+		// A watcher owns the files. Drop any previous capability before the
+		// new bootstrap so a failed start cannot leave a stale (but still
+		// valid until TTL) token that a healthcheck or acp-remote would pick
+		// up. One-shot bootstrap keeps the old file until the new one lands.
+		if !*printEnv {
+			removeSecretFile(*envOut)
+		}
+		removeSecretFile(*tokenOut)
 	}
 	raw, err := os.ReadFile(*specPath)
 	if err != nil {
@@ -224,6 +246,18 @@ func cmdBootstrap(ctx context.Context, args []string, socket string, watch bool,
 			return 1
 		}
 	}
+	if strings.TrimSpace(*tokenOut) != "" {
+		// A single-token file is what acp-remote reads per dispatch. It is
+		// derived from the bootstrap response, never from a log line.
+		if err := writeSecretFile(*tokenOut, sess.Token); err != nil {
+			fmt.Fprintf(stderr, "cred-lease: %v\n", err)
+			if !*printEnv {
+				removeSecretFile(*envOut)
+			}
+			_, _ = sess.End(context.Background(), "bootstrap-abort")
+			return 1
+		}
+	}
 	// The summary never contains the token: it goes to the env file only.
 	summary := map[string]any{
 		"id": sess.Cap.ID, "lease": sess.Cap.Lease, "lane": sess.Cap.Lane,
@@ -235,6 +269,9 @@ func cmdBootstrap(ctx context.Context, args []string, socket string, watch bool,
 	} else {
 		summary["env_file"] = *envOut
 	}
+	if strings.TrimSpace(*tokenOut) != "" {
+		summary["token_file"] = *tokenOut
+	}
 	_ = json.NewEncoder(stdout).Encode(summary)
 
 	if !watch {
@@ -244,7 +281,15 @@ func cmdBootstrap(ctx context.Context, args []string, socket string, watch bool,
 	}
 	interval := time.Duration(sess.Cap.RenewIntervalS) * time.Second
 	logf := func(format string, a ...any) { fmt.Fprintf(stderr, format+"\n", a...) }
-	if err := sess.KeepAlive(ctx, interval, logf); err != nil {
+	err = sess.KeepAlive(ctx, interval, logf)
+	// The lease is over (clean signal, refusal or broker loss). Remove the
+	// local capability copies so a later reader fails closed instead of
+	// reusing a dead token. The broker already revoked it in KeepAlive.
+	if !*printEnv {
+		removeSecretFile(*envOut)
+	}
+	removeSecretFile(*tokenOut)
+	if err != nil {
 		fmt.Fprintf(stderr, "cred-lease: %v\n", err)
 		return 1
 	}
@@ -326,10 +371,6 @@ func cmdEnd(ctx context.Context, args []string, socket string, stdout, stderr io
 // writeEnvFile writes KEY=VALUE lines with 0600 through a temp file + rename so
 // a reader never sees a half-written file and a crash never leaves it 0644.
 func writeEnvFile(path string, env []string) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("cred-lease: env dir: %w", err)
-	}
 	lines := make([]string, 0, len(env))
 	for _, kv := range env {
 		if i := strings.IndexByte(kv, '='); i <= 0 {
@@ -340,29 +381,61 @@ func writeEnvFile(path string, env []string) error {
 	// Stable order keeps the file diffable; LaneEnvironment already decided
 	// which keys exist and in what shape.
 	sort.Strings(lines)
-	tmp, err := os.CreateTemp(dir, ".cred-env-*.tmp")
+	return writeFile0600(path, strings.Join(lines, "\n")+"\n", ".cred-env-*.tmp", "env")
+}
+
+// writeSecretFile writes exactly one line (the capability token) with 0600.
+// It uses the same atomic rename as the env file, so acp-remote never observes
+// a partial token.
+func writeSecretFile(path, token string) error {
+	token = strings.TrimSpace(token)
+	if token == "" || strings.ContainsAny(token, " \t\r\n") {
+		return fmt.Errorf("cred-lease: refusing to write an invalid token file")
+	}
+	return writeFile0600(path, token+"\n", ".cred-token-*.tmp", "token")
+}
+
+func writeFile0600(path, content, pattern, label string) error {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return fmt.Errorf("cred-lease: %s file path is empty", label)
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("cred-lease: %s dir: %w", label, err)
+	}
+	tmp, err := os.CreateTemp(dir, pattern)
 	if err != nil {
-		return fmt.Errorf("cred-lease: env temp: %w", err)
+		return fmt.Errorf("cred-lease: %s temp: %w", label, err)
 	}
 	name := tmp.Name()
 	defer os.Remove(name)
 	if err := tmp.Chmod(0o600); err != nil {
 		tmp.Close()
-		return fmt.Errorf("cred-lease: env chmod: %w", err)
+		return fmt.Errorf("cred-lease: %s chmod: %w", label, err)
 	}
-	if _, err := tmp.WriteString(strings.Join(lines, "\n") + "\n"); err != nil {
+	if _, err := tmp.WriteString(content); err != nil {
 		tmp.Close()
-		return fmt.Errorf("cred-lease: env write: %w", err)
+		return fmt.Errorf("cred-lease: %s write: %w", label, err)
 	}
 	if err := tmp.Sync(); err != nil {
 		tmp.Close()
-		return fmt.Errorf("cred-lease: env sync: %w", err)
+		return fmt.Errorf("cred-lease: %s sync: %w", label, err)
 	}
 	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("cred-lease: env close: %w", err)
+		return fmt.Errorf("cred-lease: %s close: %w", label, err)
 	}
 	if err := os.Rename(name, path); err != nil {
-		return fmt.Errorf("cred-lease: env rename: %w", err)
+		return fmt.Errorf("cred-lease: %s rename: %w", label, err)
 	}
 	return nil
+}
+
+// removeSecretFile unlinks a capability copy. A missing file is success: the
+// goal is merely that it is not there.
+func removeSecretFile(path string) {
+	if strings.TrimSpace(path) == "" {
+		return
+	}
+	_ = os.Remove(path)
 }

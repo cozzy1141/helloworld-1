@@ -129,7 +129,43 @@ func (s *Server) DataHandler() http.Handler {
 		})
 		http.NotFound(w, r)
 	})
-	return mux
+	return stripDataPrefix(mux)
+}
+
+// DataPathPrefix is the public prefix the tunnel/ingress uses for the broker
+// data plane (for example https://code.stickland.top/v1/cred). The broker
+// accepts both the bare routes and this prefixed form so an ingress that
+// forwards the path unchanged (Cloudflare direct to 18996) and one that strips
+// it (nginx) behave the same. The admin plane is never behind this prefix.
+const DataPathPrefix = "/v1/cred"
+
+// stripDataPrefix removes DataPathPrefix before routing. Only the data plane
+// is wrapped; admin routes are not reachable through either spelling.
+func stripDataPrefix(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		if p != DataPathPrefix && !strings.HasPrefix(p, DataPathPrefix+"/") {
+			h.ServeHTTP(w, r)
+			return
+		}
+		r2 := new(http.Request)
+		*r2 = *r
+		u := *r.URL
+		u.Path = strings.TrimPrefix(p, DataPathPrefix)
+		if u.Path == "" {
+			u.Path = "/"
+		}
+		// RawPath, when set, is the escaped form; keep it consistent with Path.
+		if u.RawPath != "" {
+			rp := strings.TrimPrefix(u.RawPath, DataPathPrefix)
+			if rp == "" {
+				rp = "/"
+			}
+			u.RawPath = rp
+		}
+		r2.URL = &u
+		h.ServeHTTP(w, r2)
+	})
 }
 
 // AdminHandler is mounted on a 0600 unix socket only.
