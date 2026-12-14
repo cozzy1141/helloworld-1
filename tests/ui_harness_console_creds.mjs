@@ -68,7 +68,7 @@ const snippets = [
   extractConst(HTML, 'pill'),
   ...['fmtHMS', 'fmtNum', 'fmtDur', 'leaseStatus', 'leaseIsTerminal', 'leaseRank',
       'leaseCreated', 'sortLeases', 'splitLeases', 'leaseCountText', 'leaseRemainingLabel',
-      'fmtAgo', 'fmtClock', 'poolCardHtml', 'poolColumnHtml', 'renderPools',
+      'fmtAgo', 'fmtClock', 'visiblePools', 'visibleImportProviders', 'poolCardHtml', 'poolColumnHtml', 'renderPools',
       'credProvider', 'credPill', 'renderCredentialAccounts', 'readFileText',
       'addCredentialAccount', 'credentialAction'].map((n) => extractFunction(HTML, n)),
 ];

@@ -1091,6 +1091,16 @@ async function refreshUploads() {
 
 
 // —— 租约池区（discovery 驱动：按聚合接口在场 provider 生成）——
+// 控制台只画后端 ``ui.hidden_providers`` 未隐藏的 provider。纯展示层过滤：
+// 被隐藏 provider 的数据仍由 /api/pools 返回，这里忽略不渲染。
+function visiblePools(agg) {
+  const hidden = new Set((agg && agg.ui && agg.ui.hidden_providers) || []);
+  return ((agg && agg.providers) || []).filter(p => p && !hidden.has(p.provider));
+}
+function visibleImportProviders(agg) {
+  const hidden = new Set((agg && agg.ui && agg.ui.hidden_providers) || []);
+  return ((agg && agg.importable_providers) || []).filter(x => !hidden.has(x));
+}
 function fmtNum(v) { if (v == null) return null; const n = Number(v);
   if (!Number.isFinite(n)) return null; return String(Math.round(n * 10) / 10); }
 function fmtDur(s) { if (s == null) return '—'; s = Math.round(s);
@@ -1098,7 +1108,6 @@ function fmtDur(s) { if (s == null) return '—'; s = Math.round(s);
   if (s < 0) return '已过期';
   if (s < 60) return s + 's'; if (s < 3600) return Math.round(s / 60) + 'm'; return Math.round(s / 3600) + 'h'; }
 function fmtAgo(ts) { return ts ? fmtDur(Math.max(0, Date.now() / 1000 - ts)) : '—'; }
-function fmtClock(ts) { return ts ? new Date(ts * 1000).toLocaleString() : '—'; }
 function poolCardHtml(c, opts) {
   opts = opts || {};
   const b = c.budget || { used: 0, limit: 0 };
@@ -1213,7 +1222,7 @@ function poolColumnHtml(p, showHistory) {
 }
 function renderPools(agg) {
   state.poolsAgg = agg || {};
-  const providers = (agg && agg.providers) || [];
+  const providers = visiblePools(agg);
   const leased = providers.filter(p => p.kind !== 'resident');
   const resident = providers.filter(p => p.kind === 'resident');
   const showHistory = (p) => !!(state.poolsShowHistory && state.poolsShowHistory[p.provider]);
@@ -1224,9 +1233,10 @@ function renderPools(agg) {
   if (rgrid) rgrid.innerHTML = resident.length ? resident.map(colHtml).join('')
     : '<div class="hint">暂无已接入的常驻 provider</div>';
   const sel = $('#poolImportProvider');
-  if (sel && agg && agg.importable_providers && agg.importable_providers.length) {
+  const importable = visibleImportProviders(agg);
+  if (sel && importable.length) {
     const keep = sel.value;
-    sel.innerHTML = agg.importable_providers.map(x => `<option value="${esc(x)}">${esc(x)}</option>`).join('');
+    sel.innerHTML = importable.map(x => `<option value="${esc(x)}">${esc(x)}</option>`).join('');
     if ([...sel.options].some(o => o.value === keep)) sel.value = keep;
   }
   $('#poolsSummary').textContent = '更新于 ' + new Date().toLocaleTimeString() +
@@ -1366,7 +1376,7 @@ async function poolAction(provider, lease, act) {
   let body = {};
   if (act === 'sentinel') {
     const agg = state.poolsAgg || {};
-    const prov = (agg.providers || []).find(p => p.provider === provider);
+    const prov = visiblePools(agg).find(p => p.provider === provider);
     const card = prov ? (prov.leases || []).find(l => l.id === lease) : null;
     const cur = card ? card.sentinel
       : (await api('/api/pools/' + provider)).leases.find(l => l.id === lease)?.sentinel;

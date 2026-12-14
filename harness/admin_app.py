@@ -901,6 +901,11 @@ class App:
 
     # —— 租约池区（kaggle / modelscope / survival）——
 
+    # 控制台租约池只画 colab + kaggle。这是纯呈现策略：/api/pools 照旧返回全部
+    # provider 数据（含 modelscope），只多给一条 ui.hidden_providers 提示，
+    # 由 admin_ui.html 的前端过滤忽略渲染；后端契约与池操作端点不变。
+    CONSOLE_HIDDEN_POOL_PROVIDERS = ("modelscope",)
+
     def pool_snapshot(self, provider: str) -> dict[str, Any]:
         """survival 池走内存 LeaseManager；其余池读状态文件。哨兵标记双格式兼容。
 
@@ -935,9 +940,16 @@ class App:
         return pools.snapshot_pool(provider, self.pools_paths, now=now)
 
     def pools_aggregate(self) -> dict[str, Any]:
-        """聚合全部 provider 状态（discovery 驱动）+ legacy 三池兼容映射。"""
+        """聚合全部 provider 状态（discovery 驱动）+ legacy 三池兼容映射。
+
+        ``ui.hidden_providers`` 只是控制台呈现提示（见
+        ``CONSOLE_HIDDEN_POOL_PROVIDERS``）：被隐藏 provider 的数据原样返回，
+        前端按提示忽略渲染。
+        """
         legacy = {p: self.pool_snapshot(p) for p in pools.PROVIDERS}
-        return pools.aggregate_pool_snapshots(self.pools_paths, legacy, now=time.time())
+        agg = pools.aggregate_pool_snapshots(self.pools_paths, legacy, now=time.time())
+        agg["ui"] = {"hidden_providers": list(self.CONSOLE_HIDDEN_POOL_PROVIDERS)}
+        return agg
 
     def pool_stop(self, provider: str, lease_id: str) -> dict[str, Any]:
         if provider == "colab":
