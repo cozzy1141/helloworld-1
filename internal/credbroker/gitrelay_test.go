@@ -133,6 +133,7 @@ type e2e struct {
 	relay   *httptest.Server
 	upstrm  *httptest.Server
 	store   *Store
+	server  *Server
 	audit   *AuditLog
 	auditFn string
 	token   string
@@ -283,6 +284,7 @@ func newE2E(t *testing.T, grants []Grant) *e2e {
 	e.token, e.cap = token, cap
 
 	srv := NewServer(store, audit, map[string]Entry{"git/test": entry})
+	e.server = srv
 	e.relay = httptest.NewServer(srv.DataHandler())
 	t.Cleanup(e.relay.Close)
 	e.url = e.relay.URL + "/v1/git/git%2Ftest/owner/demo.git"

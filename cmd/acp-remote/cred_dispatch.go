@@ -45,6 +45,11 @@ const (
 	envCredDispatchMode   = "BRIDGE_CRED_DISPATCH_MODE"
 	envCredLeaseTokenFile = "BRIDGE_CRED_LEASE_TOKEN_FILE"
 
+	// Stage8: fail-closed capability-only mode. When on, the runner refuses
+	// to start (or to dispatch) unless a capability could be issued; it never
+	// falls back to a static PAT in the base environment. Off by default.
+	envCredCapabilityOnly = "BRIDGE_CRED_CAPABILITY_ONLY"
+
 	credDispatchModeIssue = "issue"
 	credDispatchModeLease = "lease"
 )
@@ -67,16 +72,30 @@ type credDispatchConfig struct {
 	// Mode is "lease". It is re-read on every dispatch so a rotated lease
 	// token takes effect without restarting the runner.
 	LeaseTokenFile string
+	// CapabilityOnly makes a failed issuance fatal for the lane instead of
+	// continuing with the base environment (which may still point at the
+	// image's static PAT). It also strips static-PAT git env pointers.
+	CapabilityOnly bool
 }
 
 // credDispatchLeaseMode reports whether the lease-reuse wiring is selected.
 func (c credDispatchConfig) credDispatchLeaseMode() bool { return c.Mode == credDispatchModeLease }
 
+// credDispatchCapabilityOnly reports whether the fail-closed Stage8 mode is on.
+func (c credDispatchConfig) credDispatchCapabilityOnly() bool { return c.CapabilityOnly }
+
 // parseCredDispatchConfig is pure so the default-off behavior is testable
 // without touching the process environment.
 func parseCredDispatchConfig(getenv func(string) string) (credDispatchConfig, error) {
+	capabilityOnly, err := parseOnOffDefault(getenv(envCredCapabilityOnly))
+	if err != nil {
+		return credDispatchConfig{}, fmt.Errorf("%s: %w", envCredCapabilityOnly, err)
+	}
 	raw := strings.TrimSpace(getenv(envCredDispatch))
 	if raw == "" {
+		if capabilityOnly {
+			return credDispatchConfig{}, fmt.Errorf("%s=on requires %s=on", envCredCapabilityOnly, envCredDispatch)
+		}
 		return credDispatchConfig{}, nil
 	}
 	on, err := parseOnOff(raw)
@@ -84,6 +103,9 @@ func parseCredDispatchConfig(getenv func(string) string) (credDispatchConfig, er
 		return credDispatchConfig{}, fmt.Errorf("%s: %w", envCredDispatch, err)
 	}
 	if !on {
+		if capabilityOnly {
+			return credDispatchConfig{}, fmt.Errorf("%s=on requires %s=on", envCredCapabilityOnly, envCredDispatch)
+		}
 		return credDispatchConfig{}, nil
 	}
 	socket := strings.TrimSpace(getenv(envCredAdminSocket))
@@ -178,7 +200,7 @@ func parseCredDispatchConfig(getenv func(string) string) (credDispatchConfig, er
 	}
 	return credDispatchConfig{
 		AdminSocket: socket, BrokerURL: brokerURL, Spec: spec,
-		Mode: mode, LeaseTokenFile: leaseTokenFile,
+		Mode: mode, LeaseTokenFile: leaseTokenFile, CapabilityOnly: capabilityOnly,
 	}, nil
 }
 
@@ -222,6 +244,69 @@ func parseOnOff(raw string) (bool, error) {
 	default:
 		return false, fmt.Errorf("want on/off (got %q)", raw)
 	}
+}
+
+// parseOnOffDefault treats an empty value as off (the switch is optional).
+func parseOnOffDefault(raw string) (bool, error) {
+	if strings.TrimSpace(raw) == "" {
+		return false, nil
+	}
+	return parseOnOff(raw)
+}
+
+// staticCredentialEnvKey names the environment entries that can point git at a
+// pre-staged static PAT (a credentials store path or git config that selects
+// one). In capability-only mode they are dropped from the lane environment;
+// the capability plus the broker URL are the only credential material.
+func staticCredentialEnvKey(key string) bool {
+	switch key {
+	case "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_COUNT",
+		"GIT_ASKPASS", "SSH_ASKPASS", "GIT_CREDENTIAL_HELPER", "GIT_CREDENTIALS":
+		return true
+	}
+	return strings.HasPrefix(key, "GIT_CONFIG_KEY_") ||
+		strings.HasPrefix(key, "GIT_CONFIG_VALUE_")
+}
+
+// stripStaticCredentialEnv removes static-PAT git pointers. It never inspects
+// or logs values; only the key names matter.
+func stripStaticCredentialEnv(baseEnv []string) ([]string, int) {
+	if len(baseEnv) == 0 {
+		return baseEnv, 0
+	}
+	out := make([]string, 0, len(baseEnv))
+	removed := 0
+	for _, kv := range baseEnv {
+		key, _, ok := strings.Cut(kv, "=")
+		if ok && staticCredentialEnvKey(key) {
+			removed++
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out, removed
+}
+
+// validateCapabilityOnlyEnv is the startup gate for the Stage8 switch. When it
+// is on, a misconfigured dispatch/lease path is fatal instead of the legacy
+// warn-and-continue: the lane must not silently keep a static PAT. Off/absent
+// is a no-op, so the Stage4-7 startup path is byte-identical.
+func validateCapabilityOnlyEnv(getenv func(string) string) error {
+	on, err := parseOnOffDefault(getenv(envCredCapabilityOnly))
+	if err != nil {
+		return fmt.Errorf("%s: %w", envCredCapabilityOnly, err)
+	}
+	if !on {
+		return nil
+	}
+	cfg, err := parseCredDispatchConfig(getenv)
+	if err != nil {
+		return fmt.Errorf("capability-only: %w", err)
+	}
+	if !cfg.CapabilityOnly {
+		return fmt.Errorf("capability-only: switch did not reach the dispatch config")
+	}
+	return nil
 }
 
 func envSeconds(getenv func(string) string, key string, fallback int) (time.Duration, error) {
@@ -278,27 +363,44 @@ func (r *acpRunner) currentDispatchExternalID() string {
 
 // issueDispatchCredential returns baseEnv with BRIDGE_CRED_* appended. A
 // broker/declaration failure is logged and the session continues without a
-// capability, matching the design's "issuance failure never blocks a lane".
-func (r *acpRunner) issueDispatchCredential(ctx context.Context, target preflight.Target, baseEnv []string) []string {
-	out, h := r.issueDispatchCredentialHandle(ctx, target, baseEnv)
+// capability in the default mode, matching the design's "issuance failure
+// never blocks a lane". In capability-only mode the same failure is returned
+// as an error so the caller refuses the lane instead of falling back to a
+// static PAT.
+func (r *acpRunner) issueDispatchCredential(ctx context.Context, target preflight.Target, baseEnv []string) ([]string, error) {
+	out, h, err := r.issueDispatchCredentialHandle(ctx, target, baseEnv)
+	if err != nil {
+		return nil, err
+	}
 	if h != nil {
 		r.credDispatch.replace(h, r.credDispatch.logf, r.cfg.trace)
 	}
-	return out
+	return out, nil
 }
 
 // issueDispatchCredentialHandle issues without replacing the active handle.
 // Migration uses this so a failed env upload cannot revoke the capability of
 // the lease that is still serving the session; it commits the new handle only
 // after buildArgv has actually uploaded the new env file.
-func (r *acpRunner) issueDispatchCredentialHandle(ctx context.Context, target preflight.Target, baseEnv []string) ([]string, *credbroker.DispatchHandle) {
+func (r *acpRunner) issueDispatchCredentialHandle(ctx context.Context, target preflight.Target, baseEnv []string) ([]string, *credbroker.DispatchHandle, error) {
 	d := r.credDispatch
 	if d == nil {
-		return baseEnv, nil
+		return baseEnv, nil, nil
+	}
+	capabilityOnly := d.cfg.credDispatchCapabilityOnly()
+	if capabilityOnly {
+		var removed int
+		baseEnv, removed = stripStaticCredentialEnv(baseEnv)
+		if removed > 0 {
+			d.logf("CRED-DISPATCH-CAPABILITY-ONLY trace=%s stripped_static_env=%d", r.cfg.trace, removed)
+		}
 	}
 	if d.err != nil {
 		d.warn.Do(func() { d.logf("CRED-DISPATCH-OFF trace=%s err=%v", r.cfg.trace, d.err) })
-		return baseEnv, nil
+		if capabilityOnly {
+			return nil, nil, fmt.Errorf("capability-only: dispatch credential unavailable: %w", d.err)
+		}
+		return baseEnv, nil, nil
 	}
 	spec := d.cfg.Spec
 	spec.Trace = r.cfg.trace
@@ -324,7 +426,10 @@ func (r *acpRunner) issueDispatchCredentialHandle(ctx context.Context, target pr
 		if perr != nil {
 			d.logf("CRED-DISPATCH-LEASE-ERR trace=%s backend=%s lease=%s err=%v",
 				r.cfg.trace, spec.Backend, spec.Lease, perr)
-			return baseEnv, nil
+			if capabilityOnly {
+				return nil, nil, fmt.Errorf("capability-only: lease capability unavailable: %w", perr)
+			}
+			return baseEnv, nil, nil
 		}
 		h, err = d.client.DeriveFromLease(ctx, parent, spec)
 	} else {
@@ -335,7 +440,10 @@ func (r *acpRunner) issueDispatchCredentialHandle(ctx context.Context, target pr
 		// is the only component allowed to see the entry configuration.
 		d.logf("CRED-DISPATCH-ISSUE-ERR trace=%s backend=%s lease=%s err=%v",
 			r.cfg.trace, spec.Backend, spec.Lease, err)
-		return baseEnv, nil
+		if capabilityOnly {
+			return nil, nil, fmt.Errorf("capability-only: capability issuance failed: %w", err)
+		}
+		return baseEnv, nil, nil
 	}
 	out := append([]string(nil), baseEnv...)
 	out = append(out, credbroker.DispatchEnv(h.Token, d.cfg.BrokerURL, h.Lane, h.ID,
@@ -344,12 +452,12 @@ func (r *acpRunner) issueDispatchCredentialHandle(ctx context.Context, target pr
 		d.logf("CRED-DISPATCH-LEASE trace=%s id=%s shared=%t derived_from=%s lane=%s backend=%s lease=%s expires=%s max_expires=%s",
 			r.cfg.trace, h.ID, h.Shared, h.DerivedFrom, h.Lane, h.Backend, h.Lease,
 			h.ExpiresAt.Format(time.RFC3339), h.MaxExpiresAt.Format(time.RFC3339))
-		return out, h
+		return out, h, nil
 	}
 	d.logf("CRED-DISPATCH-ISSUE trace=%s id=%s lane=%s backend=%s lease=%s repo=%s entries=%d expires=%s max_expires=%s",
 		r.cfg.trace, h.ID, h.Lane, h.Backend, h.Lease, h.Repo, len(h.Grants),
 		h.ExpiresAt.Format(time.RFC3339), h.MaxExpiresAt.Format(time.RFC3339))
-	return out, h
+	return out, h, nil
 }
 
 // discardDispatchHandle revokes a handle that was issued for an attempt that

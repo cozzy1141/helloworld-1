@@ -81,6 +81,13 @@ func main() {
 		srv.EnableLeaseBootstrap()
 		log.Printf("cred-broker: lease-bootstrap issuance enabled (admin socket only)")
 	}
+	if cfg.CapabilityOnly {
+		// Stage8: every capability must be bound to a lease; an unbound
+		// /v1/capability request is refused instead of minting a token that
+		// could outlive the lane. This is a fail-closed operator choice.
+		srv.CapabilityOnly = true
+		log.Printf("cred-broker: capability-only mode: unbound capability issue refused")
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

@@ -37,6 +37,24 @@ import (
 
 const envToken = "BRIDGE_CRED_TOKEN"
 
+// envCapabilityOnly mirrors the acp-remote switch. The helper only needs to
+// know whether the deployment claims "no static PAT": in that mode a missing
+// lease plane is fatal instead of the usual silent disabled exit.
+const envCapabilityOnly = "BRIDGE_CRED_CAPABILITY_ONLY"
+
+func parseCapabilityOnly(raw string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return false, nil
+	case "1", "true", "yes", "on":
+		return true, nil
+	case "0", "false", "no", "off":
+		return false, nil
+	default:
+		return false, fmt.Errorf("want on/off (got %q)", raw)
+	}
+}
+
 // leaseDeclaration is the on-disk declaration the lease bootstrap writes. It
 // mirrors the admin wire shape (seconds, not Go durations) so a shell/python
 // bootstrap can emit it without knowing Go's encoding.
@@ -75,12 +93,24 @@ func main() {
 
 // run is the testable entry point. It returns a process exit code.
 func run(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
+	capabilityOnly, err := parseCapabilityOnly(getenv(envCapabilityOnly))
+	if err != nil {
+		fmt.Fprintf(stderr, "cred-lease: %s: %v\n", envCapabilityOnly, err)
+		return 2
+	}
 	enabled, err := credbroker.LeaseBootstrapEnabled(getenv)
 	if err != nil {
 		fmt.Fprintf(stderr, "cred-lease: %v\n", err)
 		return 2
 	}
 	if !enabled {
+		if capabilityOnly {
+			// Fail closed: the deployment says capability-only, but this host
+			// would keep whatever static PAT the lane image already staged.
+			fmt.Fprintf(stderr, "cred-lease: %s=on but %s is off; refusing to continue on a static PAT\n",
+				envCapabilityOnly, credbroker.EnvLeaseBootstrap)
+			return 2
+		}
 		// Zero behaviour: no socket, no file, no broker call.
 		fmt.Fprintf(stdout, "cred-lease: disabled (%s is off)\n", credbroker.EnvLeaseBootstrap)
 		return 0

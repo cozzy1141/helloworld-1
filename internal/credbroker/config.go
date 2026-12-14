@@ -181,6 +181,13 @@ type Config struct {
 	// admin socket (/v1/lease/*). Off by default: a Stage1-5 config keeps its
 	// exact behaviour and no lease capability can be minted.
 	LeaseBootstrap bool `json:"lease_bootstrap,omitempty"`
+
+	// CapabilityOnly is the Stage8 fail-closed mode on the broker side. When
+	// true the lease plane is mandatory and the legacy /v1/capability issue
+	// route refuses a request that is not bound to a lease, so every token has
+	// a lease lifecycle. Off by default: absent/false keeps the Stage1-7
+	// behaviour byte-identical. It never stages or reads a static PAT.
+	CapabilityOnly bool `json:"capability_only,omitempty"`
 }
 
 // LoadConfig reads and validates the config file. File mode is not inspected
@@ -232,6 +239,11 @@ func (c *Config) Validate() error {
 	}
 	if c.BundlePush && c.BundleMaxBytes == 0 {
 		c.BundleMaxBytes = DefaultBundleMaxBytes
+	}
+	if c.CapabilityOnly && !c.LeaseBootstrap {
+		// Fail closed on a half-configured broker: capability-only requires the
+		// lease plane, otherwise no capability can be issued at all.
+		return fmt.Errorf("cred-broker: capability_only requires lease_bootstrap")
 	}
 	for i, e := range c.Entries {
 		if strings.TrimSpace(e.Name) == "" {

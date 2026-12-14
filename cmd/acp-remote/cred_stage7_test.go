@@ -200,7 +200,10 @@ func TestCredDispatchLeaseModeSharesAndDerives(t *testing.T) {
 	// Same lane: the dispatch uses the lease capability itself and settling
 	// does not end the lease.
 	own := stage7Runner(cfg, "tr-7", "lane-a")
-	env, h := own.issueDispatchCredentialHandle(context.Background(), stage7Target("lease-7"), nil)
+	env, h, err := own.issueDispatchCredentialHandle(context.Background(), stage7Target("lease-7"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if h == nil || !h.Shared || h.Token != parent.Token {
 		t.Fatalf("same-lane dispatch did not share the lease: %+v", h)
 	}
@@ -216,7 +219,10 @@ func TestCredDispatchLeaseModeSharesAndDerives(t *testing.T) {
 
 	// Another lane: a one-hop child bound to the same lease.
 	other := stage7Runner(cfg, "tr-7", "lane-b")
-	_, child := other.issueDispatchCredentialHandle(context.Background(), stage7Target("lease-7"), nil)
+	_, child, err := other.issueDispatchCredentialHandle(context.Background(), stage7Target("lease-7"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if child == nil || child.Shared || child.Token == parent.Token {
 		t.Fatalf("other-lane dispatch did not derive: %+v", child)
 	}
@@ -232,7 +238,10 @@ func TestCredDispatchLeaseModeSharesAndDerives(t *testing.T) {
 		t.Fatalf("end revoked=%d err=%v", n, err)
 	}
 	base := []string{"PATH=/usr/bin"}
-	env, h = other.issueDispatchCredentialHandle(context.Background(), stage7Target("lease-7"), base)
+	env, h, err = other.issueDispatchCredentialHandle(context.Background(), stage7Target("lease-7"), base)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if h != nil || strings.Join(env, "\n") != strings.Join(base, "\n") {
 		t.Fatalf("dispatch after lease end still got a capability: %+v", h)
 	}

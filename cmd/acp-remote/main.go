@@ -2209,6 +2209,9 @@ func runAcp(f *acpFlags) (code int, fatalMsg string) {
 	if err != nil {
 		return 1, err.Error()
 	}
+	if err := validateCapabilityOnlyEnv(os.Getenv); err != nil {
+		return 1, err.Error()
+	}
 	envPairs, err := collectAcpEnv(f, cfg.trace)
 	if err != nil {
 		return 1, err.Error()
@@ -2616,7 +2619,14 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		envPairs := r.envPairsForSessionTmp(ctx, c, target.Health)
 		// Stage4: issue right before the env file is uploaded. The token only
 		// exists in the 0600 env file (and later the adapter's environment).
-		envPairs = r.issueDispatchCredential(ctx, target, envPairs)
+		// Stage8: capability-only mode refuses the lane when this fails instead
+		// of letting it fall back to a pre-staged static PAT.
+		envPairs, cerr := r.issueDispatchCredential(ctx, target, envPairs)
+		if cerr != nil {
+			r.revokeDispatchCred("capability-unavailable", false)
+			r.logf("CRED-DISPATCH-CAPABILITY-ONLY-REFUSE trace=%s err=%v", r.cfg.trace, cerr)
+			return 1, "capability-only: no capability could be issued; refusing static-PAT fallback"
+		}
 		argv, envPath, err := buildArgv(ctx, c, f.adapter, f.adapterArgs, envPairs, f.envFile, r.cfg.trace)
 		if err != nil {
 			r.revokeDispatchCred("env-upload-failed", false)
