@@ -25,6 +25,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -695,13 +696,43 @@ func (p Policy) SecretLen() int {
 	return len(strings.TrimSpace(string(raw)))
 }
 
+// passwdHome is the last-resort home resolver. It is a variable only so the
+// regression test can model a container where the process uid has no passwd
+// entry; production uses os/user's platform lookup.
+var passwdHome = func() string {
+	u, err := user.Current()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(u.HomeDir)
+}
+
+// homeDir resolves the current user's home without depending on a passwd
+// entry that may be absent for the runtime uid.
+//
+// Order matters for containers: the relay runs as uid 1000 with HOME set by
+// compose, while that uid may be absent from /etc/passwd. $HOME is the
+// authoritative mount view; passwd is only a fallback when HOME is empty.
+func homeDir() string {
+	if home := strings.TrimSpace(os.Getenv("HOME")); home != "" {
+		return home
+	}
+	if home := passwdHome(); home != "" {
+		return home
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		return strings.TrimSpace(home)
+	}
+	return ""
+}
+
 func expandHome(s string) string {
 	s = strings.TrimSpace(s)
 	if s == "" || !strings.HasPrefix(s, "~") {
 		return s
 	}
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
+	home := homeDir()
+	if home == "" {
 		return s
 	}
 	if s == "~" {
