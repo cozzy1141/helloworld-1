@@ -35,7 +35,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build \
 RUN CGO_ENABLED=0 GOOS=linux go build \
         -trimpath -ldflags "-s -w" \
         -o /out/a2a-server ./cmd/a2a-server
-# 凭据面（lane/租约宿主）两个二进制都没有 main.Version，不能用 -X main.Version。
+# 凭据面（lane/控制面共用的租约客户端）二进制没有 main.Version，不能用 -X main.Version。
 #   cred-lease      租约引导：bootstrap/watch/renew/end，写 0600 的 lane env 文件；
 #   cred-git-helper git credential helper：只从 BRIDGE_CRED_TOKEN 读能力票。
 RUN CGO_ENABLED=0 GOOS=linux go build \
@@ -44,6 +44,15 @@ RUN CGO_ENABLED=0 GOOS=linux go build \
 RUN CGO_ENABLED=0 GOOS=linux go build \
         -trimpath -ldflags "-s -w" \
         -o /out/cred-git-helper ./cmd/cred-git-helper
+# 凭据面（控制面管理/数据面）两个二进制同样没有 main.Version，不能用 -X main.Version。
+#   cred-key     加密 keystore CLI：init-key / import / rotate / migrate-staged；
+#   cred-broker  数据面(:18996) + 管理 unix socket；默认配置全关，不自启能力面。
+RUN CGO_ENABLED=0 GOOS=linux go build \
+        -trimpath -ldflags "-s -w" \
+        -o /out/cred-key ./cmd/cred-key
+RUN CGO_ENABLED=0 GOOS=linux go build \
+        -trimpath -ldflags "-s -w" \
+        -o /out/cred-broker ./cmd/cred-broker
 
 # ---------- 分发端：relay ----------
 FROM alpine:3.22 AS relay
@@ -281,6 +290,18 @@ RUN apk add --no-cache ca-certificates tzdata bash python3 py3-yaml rsync openss
 
 COPY --from=build /out/bridge /usr/local/bin/bridge
 COPY --from=build /out/a2a-server /usr/local/bin/a2a-server
+# 凭据面控制工具（CRED-BROKER-CONTROL-IMAGE）：只装控制面管理/数据面二进制，
+# 不装 lane 侧的 cred-git-helper（它在 lane/executor 镜像里）。
+#   cred-key      keystore 管理 / migrate-staged；
+#   cred-broker   数据面 + 管理 unix socket；
+#   cred-lease    租约引导客户端，控制面用它向 0600 admin socket 申请能力，
+#                 再把短票/环境文件交给 lane；admin socket 本身永不下发。
+# 默认不接线：本镜像不 ENV 任何 BRIDGE_CRED_*、不写 git config、不烘任何
+# keystore 或 master key；compose 里 cred-broker 走 profile "cred-broker"，
+# 默认 `up -d` 不会启动它。
+COPY --from=build /out/cred-key /usr/local/bin/cred-key
+COPY --from=build /out/cred-broker /usr/local/bin/cred-broker
+COPY --from=build /out/cred-lease /usr/local/bin/cred-lease
 # A2A 服务端（a2a-server）要求真实 ACP adapter（-acp-command）。控制面镜像必须自带
 # 一份，否则按仓库 compose 部署会以 "-acp-command is required to serve real ACP
 # turns" 崩溃循环（2026-12-01 线上实证）。这里复用 executor 阶段已经做过 sha256
@@ -313,9 +334,16 @@ RUN chmod 0755 /usr/local/bin/bridge /usr/local/bin/a2a-server /usr/local/bin/co
         /usr/local/bin/entrypoint-dash-tasks.sh /usr/local/bin/entrypoint-executor-link.sh \
         /usr/local/bin/entrypoint-a2a-server.sh \
         /usr/local/bin/healthcheck /usr/local/bin/healthcheck-tcp \
+        /usr/local/bin/cred-key /usr/local/bin/cred-broker /usr/local/bin/cred-lease \
     && chmod -R a+rX /opt/bridge/acp-bun \
     && test -x /opt/bridge/acp-bun/claude-agent-acp \
-    && test -x /opt/bridge/acp-bun/claude
+    && test -x /opt/bridge/acp-bun/claude \
+    && test -x /usr/local/bin/cred-key \
+    && test -x /usr/local/bin/cred-broker \
+    && test -x /usr/local/bin/cred-lease \
+    && /usr/local/bin/cred-key --help >/dev/null 2>&1 \
+    && /usr/local/bin/cred-broker --help >/dev/null 2>&1 \
+    && /usr/local/bin/cred-lease --help >/dev/null 2>&1
 
 WORKDIR /home/bridge
 # 端口由 network_mode: host 直接用宿主网络，这里只作声明。
