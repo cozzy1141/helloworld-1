@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/stickland1101/bridge/internal/auth"
+	"github.com/stickland1101/bridge/internal/credgate"
 	"github.com/stickland1101/bridge/internal/credtools"
 	"github.com/stickland1101/bridge/internal/logx"
 	"github.com/stickland1101/bridge/internal/relay"
@@ -180,6 +181,8 @@ func cmdServe(args []string) {
 
 		DestroyDryRun:   *destroyDryRun,
 		DestroyMaxPgids: *destroyMaxPgids,
+
+		CredGate: credgate.NewFromEnv(Version, log.Printf),
 	}
 	srv := server.New(cfg)
 	// 凭据面自安装（CRED-DISPATCH-LANE-ENV）：单二进制 lane（Colab/Kaggle）

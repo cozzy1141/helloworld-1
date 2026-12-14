@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/stickland1101/bridge/internal/agentenv"
+	"github.com/stickland1101/bridge/internal/credgate"
 	"github.com/stickland1101/bridge/internal/procutil"
 )
 
@@ -160,6 +161,19 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.release()
 
+	// Real credential spawn gate: refresh/verify the lease credential plane
+	// and inject a fresh per-lane set of the seven BRIDGE_CRED_* variables
+	// before writing response headers or starting the child. Failure rejects
+	// the spawn (fail-closed, no static-PAT/staged fallback).
+	credEnv, cerr := s.prepareCredSpawn(ctx, credgate.SpawnRequest{
+		Kind: "exec", Lane: trace, ExtraEnv: req.Env, Argv: req.Argv,
+	})
+	if cerr != nil {
+		http.Error(w, "cred_spawn_rejected: "+cerr.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	spawnEnv := credgate.MergeEnv(req.Env, credEnv)
+
 	flusher, _ := w.(http.Flusher)
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	w.Header().Set("Cache-Control", "no-store")
@@ -169,7 +183,7 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 	em := &emitter{enc: json.NewEncoder(w), flusher: flusher, max: s.cfg.MaxOutput}
 
 	start := time.Now()
-	p, err := startProc(req.Argv, cwd, buildEnvHome(s.cfg.ChildHome, req.Env, s.cfg.EnvPassthrough...))
+	p, err := startProc(req.Argv, cwd, buildEnvHome(s.cfg.ChildHome, spawnEnv, s.cfg.EnvPassthrough...))
 	if err != nil {
 		em.emit(execEvent{T: "exit", Code: -1, Err: err.Error(), Trace: trace})
 		return

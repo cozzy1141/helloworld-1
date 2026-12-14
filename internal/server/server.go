@@ -25,6 +25,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/stickland1101/bridge/internal/auth"
+	"github.com/stickland1101/bridge/internal/credgate"
 	"github.com/stickland1101/bridge/internal/credtools"
 	"github.com/stickland1101/bridge/internal/metrics"
 	"github.com/stickland1101/bridge/internal/proto"
@@ -99,6 +100,12 @@ type Config struct {
 	// DestroyMaxPgids 是每次 destroy 最多补杀的逃逸进程组数；0 用默认 10；
 	// PID 上限是其 5 倍，超了记 truncated，剩余的留给 60 秒扫描。
 	DestroyMaxPgids int
+
+	// CredGate is the real spawn-path credential refresh/injection gate.
+	// It runs before handleExec/startSession starts a child process. When
+	// enabled or auto-activated for a credential-dispatch spawn, failure
+	// rejects the spawn (fail-closed) instead of starting with 0/7 keys.
+	CredGate *credgate.Gate
 }
 
 // Server 是执行端 HTTP 服务。
@@ -242,6 +249,20 @@ func New(cfg Config) *Server {
 
 		orphanStop: make(chan struct{}),
 	}
+}
+
+// prepareCredSpawn runs the spawn-time credential gate. It is called from
+// the actual child-process spawn paths (handleExec and startSession), never
+// from a background ensure loop.
+func (s *Server) prepareCredSpawn(ctx context.Context, req credgate.SpawnRequest) (map[string]string, error) {
+	if s.cfg.CredGate == nil {
+		return nil, nil
+	}
+	creds, _, err := s.cfg.CredGate.PrepareSpawn(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return creds, nil
 }
 
 // Handler 返回带中间件的路由。
@@ -438,10 +459,11 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		// 旧执行端不报这些字段（空串/空数组/零值）→ capability-only 下会被
 		// 拒绝而不是静默沿用旧二进制。只上报能力名/布尔/公开版本号，
 		// 不包含任何 token、密钥指纹或主机画像（免签端点的前提不变）。
-		"bridge_version": s.cfg.BridgeVersion,
-		"cred_plane":     credtools.Features(),
-		"cred_helper":    credtools.FindTool(credtools.HelperName) != "",
-		"cred_lease":     credtools.FindTool(credtools.LeaseName) != "",
+		"bridge_version":  s.cfg.BridgeVersion,
+		"cred_plane":      credtools.Features(),
+		"cred_helper":     credtools.FindTool(credtools.HelperName) != "",
+		"cred_lease":      credtools.FindTool(credtools.LeaseName) != "",
+		"cred_spawn_gate": s.cfg.CredGate != nil,
 
 		// —— 运行时租约：Colab 等"临时执行端"由启动器注入环境变量 ——
 		"runtime_kind":     rt.Kind,

@@ -20,6 +20,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"github.com/stickland1101/bridge/internal/credgate"
 	"github.com/stickland1101/bridge/internal/metrics"
 	"github.com/stickland1101/bridge/internal/procutil"
 	"github.com/stickland1101/bridge/internal/proto"
@@ -796,6 +797,16 @@ var errDuplicate = errors.New("duplicate session")
 // ACTIVE，不存在"有进程但还没人接"的中间态。调用方必须已经拿到会话槽位；
 // 失败时槽位由本函数归还，成功后由 run 在进程退出时归还。
 func (s *Server) startSession(id, token, commandID, cwd string, argv []string, trace string, resumable bool, first *attachment) (*session, error) {
+	// Real credential spawn gate at session start. It runs before the session
+	// manager lock and before startProc; a rejection releases the slot and
+	// returns an explicit start error (never falls back to a static PAT).
+	credEnv, cerr := s.prepareCredSpawn(context.Background(), credgate.SpawnRequest{
+		Kind: "session", Lane: trace, Argv: argv,
+	})
+	if cerr != nil {
+		s.releaseSession()
+		return nil, cerr
+	}
 	s.smgr.mu.Lock()
 	if id == "" {
 		id = newID()
@@ -808,7 +819,7 @@ func (s *Server) startSession(id, token, commandID, cwd string, argv []string, t
 		s.releaseSession()
 		return nil, errDuplicate
 	}
-	p, err := startProc(argv, cwd, buildEnvHome(s.cfg.ChildHome, nil, s.cfg.EnvPassthrough...))
+	p, err := startProc(argv, cwd, buildEnvHome(s.cfg.ChildHome, credEnv, s.cfg.EnvPassthrough...))
 	if err != nil {
 		s.smgr.mu.Unlock()
 		s.releaseSession()

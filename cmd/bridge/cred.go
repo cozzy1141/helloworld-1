@@ -7,6 +7,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/stickland1101/bridge/internal/credgate"
 	"github.com/stickland1101/bridge/internal/credtools"
 )
 
@@ -42,6 +43,8 @@ func cmdCred(args []string) {
 		os.Exit(credtools.RunDoctor(args[1:], Version, os.Getenv, os.Stdout, os.Stderr))
 	case "install":
 		os.Exit(credtools.RunInstall(args[1:], os.Stdout, os.Stderr))
+	case "refresh-lane":
+		os.Exit(credgate.RunRefreshLane(args[1:], Version, os.Getenv, os.Stdout, os.Stderr))
 	case "help", "-h", "--help":
 		fmt.Print(credUsage)
 	default:
@@ -64,6 +67,10 @@ const credUsage = `usage: bridge cred <command>
   install [-dir /usr/local/bin] [-force]
                                  write cred-git-helper / cred-lease shims that
                                  exec this binary
+  refresh-lane [-json] [-bridge-path P] [-install-dir D] [-staged-dir S]
+                                 spawn/dispatch refresh: shims, staged-PAT scrub,
+                                 gitconfig helper rewrite, optional atomic binary
+                                 update (never restarts a serving lane)
 
 The helpers exist so a lane that only receives the single bridge binary still
 has the whole credential plane. They print no credential value except the git

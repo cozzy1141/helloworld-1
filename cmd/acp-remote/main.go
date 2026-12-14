@@ -1734,6 +1734,8 @@ type acpRunner struct {
 	backend             string // 当前落点后端名（runSession 设置）
 	// Stage4：派发时能力票接线（默认关闭；见 cred_dispatch.go）。
 	credDispatch *credDispatchIssuer
+	// 派发路径上的租约凭据刷新（见 cred_refresh.go）。
+	credRefresh credRefreshConfig
 	// Stage7b：租约非正常死亡时的 cred-lease end 钩子（默认关闭；见
 	// cred_lease_end.go）。
 	leaseEnd *leaseEndSupervisor
@@ -1879,6 +1881,7 @@ func newAcpRunner(f *acpFlags, cfg *acpConfig, mgr *sched.Manager, envPairs []st
 	}
 	// Stage4 dispatch-time capability wiring. newCredDispatchIssuer returns nil
 	// when BRIDGE_CRED_DISPATCH is unset/off, so the default path is identical.
+	r.credRefresh = parseCredRefreshConfig(os.Getenv)
 	r.credDispatch = newCredDispatchIssuer(os.Getenv, f.envFile, r.logf)
 	if r.credDispatch != nil && r.credDispatch.err == nil {
 		r.logf("CRED-DISPATCH-ENABLED trace=%s socket=%s mode=%s", cfg.trace, r.credDispatch.cfg.AdminSocket, r.credDispatch.cfg.Mode)
@@ -2616,6 +2619,22 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 			piauth.SyncAll(ctx, c, piauth.RemoteAgentDir(target.Health), "", r.logf)
 		}
 
+		// Real dispatch-path refresh: verify/repair the lease credential
+		// plane before building/uploading the per-lane env file. Failure is
+		// fail-closed (never falls back to a staged PAT).
+		if r.credRefresh.Enabled {
+			runningVer := target.Health.BridgeVersion
+			rep, rerr := r.refreshLaneForDispatch(ctx, c, target)
+			r.logCredRefresh(target, rep, runningVer, rerr)
+			if rerr != nil {
+				r.revokeDispatchCred("cred-refresh-failed", false)
+				return 1, "credential refresh failed; refusing static-PAT fallback"
+			}
+			if !applyRefreshedLaneHealth(&target, rep, r.credRefresh.RequiredVersion) {
+				r.revokeDispatchCred("cred-refresh-unverified", false)
+				return 1, "credential refresh did not verify lane readiness; refusing static-PAT fallback"
+			}
+		}
 		envPairs := r.envPairsForSessionTmp(ctx, c, target.Health)
 		// Stage4: issue right before the env file is uploaded. The token only
 		// exists in the 0600 env file (and later the adapter's environment).
