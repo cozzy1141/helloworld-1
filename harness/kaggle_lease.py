@@ -141,6 +141,14 @@ DEFAULT_STAGGER_COLD_START_BATCH = False
 DEFAULT_STAGGER_DESYNC = True
 #: 提前 drain 的窗口（秒）：默认一个相位（≈3.4h），即每相位最多提前排空一个空闲槽。
 DEFAULT_STAGGER_DESYNC_WINDOW_S = 0
+#: 相位门与「接班覆盖」的仲裁（2026-12-14 合并 lane 实证）：错峰只允许在
+#: **不危及 lead / 覆盖**的前提下延迟。当一次提交正处于 lead 窗口（前代
+#: ``expires - lead`` 之内）时，若「等到相位允许时刻``next_at``才提交」会让
+#: 后继最早 ready 时刻 ``next_at + queue_est`` 晚于 ``expires - margin``，
+#: 相位门必须放行（reason=expiry_override），否则 queue 会把 lead 吃掉，
+#: 前代到期时后继仍在排队 → active 数为 0 的空窗（48h sim 复现）。
+#: 关掉该开关即回到「相位优先」的旧语义（stagger 单支行为），便于回滚对照。
+DEFAULT_STAGGER_EXPIRY_OVERRIDE = True
 #: stagger_wait 审计日志的同键抑制窗口（秒）：被相位挡住的 tick 会持续发生，
 #: 不抑制会每 60s 刷一行；每 30min 一条足够扫描/人工核对。
 STAGGER_WAIT_LOG_INTERVAL_S = 1800  # 0 → 自动取一个相位
@@ -495,6 +503,8 @@ class KaggleLeaseConfig:
     stagger_desync: bool = DEFAULT_STAGGER_DESYNC
     #: 提前 drain 窗口（秒）；0 → 自动取一个相位。
     stagger_desync_window_s: int = DEFAULT_STAGGER_DESYNC_WINDOW_S
+    #: 相位门与接班覆盖的仲裁：临近到期（lead 窗口）时相位不得阻挡 successor 提交。
+    stagger_expiry_override: bool = DEFAULT_STAGGER_EXPIRY_OVERRIDE
     poll_s: float = DEFAULT_POLL_S
     dataset_ready_timeout_s: int = DEFAULT_DATASET_READY_TIMEOUT_S
     dataset_ready_poll_s: float = DEFAULT_DATASET_READY_POLL_S
@@ -616,6 +626,7 @@ _LEASE_CONFIG_KEYS = frozenset(
         "stagger_cold_start_batch",
         "stagger_desync",
         "stagger_desync_window_s",
+        "stagger_expiry_override",
     }
 )
 
@@ -678,6 +689,8 @@ def apply_lease_config_overrides(
         changes["stagger_desync_window_s"] = max(
             0, _as_int(overrides["stagger_desync_window_s"], 0)
         )
+    if "stagger_expiry_override" in overrides:
+        changes["stagger_expiry_override"] = bool(overrides["stagger_expiry_override"])
     return replace(cfg, **changes) if changes else cfg
 
 
@@ -706,6 +719,7 @@ def load_lease_config(
     env_stagger = _env_flag_opt("KAGGLE_STAGGER")
     env_cold_batch = _env_flag_opt("KAGGLE_STAGGER_COLD_START_BATCH")
     env_desync = _env_flag_opt("KAGGLE_STAGGER_DESYNC")
+    env_expiry_override = _env_flag_opt("KAGGLE_STAGGER_EXPIRY_OVERRIDE")
     env_queue_est = str(os.environ.get("KAGGLE_STAGGER_QUEUE_EST_S") or "").strip()
     if env_stagger is not None:
         changes["stagger_enabled"] = env_stagger
@@ -713,6 +727,8 @@ def load_lease_config(
         changes["stagger_cold_start_batch"] = env_cold_batch
     if env_desync is not None:
         changes["stagger_desync"] = env_desync
+    if env_expiry_override is not None:
+        changes["stagger_expiry_override"] = env_expiry_override
     if env_queue_est:
         changes["stagger_queue_est_s"] = max(0, _as_int(env_queue_est, 0))
     return replace(cfg, **changes) if changes else cfg
@@ -2346,6 +2362,9 @@ class KaggleLeaseController:
         slot: int,
         now: float,
         leases: list[dict[str, Any]] | None = None,
+        *,
+        expiry_override: float | None = None,
+        discretionary: bool = False,
     ) -> tuple[bool, dict[str, Any]]:
         """相位门：决定「现在能否再向这个账号提交一个 kernel」。
 
@@ -2356,7 +2375,10 @@ class KaggleLeaseController:
            后续槽位仍由相位门按 interval 逐个拉开。
         3. 池全空（无 live，含 QUEUED）且显式开启 ``stagger_cold_start_batch``
            → 放行整批（reason=cold_start_batch_override，调用方必须写日志）。
-        4. 其余：``now >= 最近一次提交 + interval`` 才放行，否则 phase_pace。
+        4. ``expiry_override``（接班 lead 窗口内前代的 ``expires_at``）且「等相位
+           会丢覆盖」→ 放行（reason=expiry_override，见
+           ``_stagger_expiry_override_detail``）：错峰只在不危及 lead/覆盖的前提下延迟。
+        5. 其余：``now >= 最近一次提交 + interval`` 才放行，否则 phase_pace。
 
         返回 ``(allowed, detail)``；detail 含 ``next_allowed_at`` 与槽位相位
         ``phase_s = slot * interval``，供状态快照/扫描核验。
@@ -2397,6 +2419,18 @@ class KaggleLeaseController:
             ]
         )
         next_at = last_push + interval
+        # 先仲裁“相位 vs 接班覆盖”（可选补槽的保留也要在 phase_due 之前生效：
+        # 一旦推出去，相位就被占掉了）。
+        override = self._stagger_expiry_override_detail(
+            now=now,
+            next_at=next_at,
+            expiry_override=expiry_override,
+            detail=out,
+            discretionary=discretionary,
+        )
+        if override is not None:
+            out.update(override)
+            return bool(override.get("allowed", True)), out
         if now + 1e-6 >= next_at:
             out.update({"allowed": True, "reason": "phase_due", "next_allowed_at": int(next_at)})
             return True, out
@@ -2409,6 +2443,145 @@ class KaggleLeaseController:
             }
         )
         return False, out
+
+    def _stagger_coverage_deadline(
+        self, expires_at: float, queue_est_s: Any
+    ) -> tuple[float, int, int]:
+        """最晚可提交时刻 = ``expires - queue_est - margin``。
+
+        口径：后继从 push 到 ready 约一个 queue（相位门自己用的 p50 口径），
+        再加 ``successor_lead_margin_s`` 作启动余量（与自适应 lead 同一个余量）。
+        晚于这个时刻才 push，后继就会在前代到期之后才接上 → 空窗。
+        返回 ``(deadline, queue_est_s, margin_s)``，整数秒便于审计对比。
+        """
+        queue_est = max(0, _as_int(queue_est_s, DEFAULT_STAGGER_QUEUE_EST_S))
+        margin = max(
+            0,
+            _as_int(
+                getattr(self.cfg, "successor_lead_margin_s", DEFAULT_SUCCESSOR_LEAD_MARGIN_S),
+                DEFAULT_SUCCESSOR_LEAD_MARGIN_S,
+            ),
+        )
+        return float(expires_at) - queue_est - margin, queue_est, margin
+
+    def _stagger_expiry_override_detail(
+        self,
+        *,
+        now: float,
+        next_at: float,
+        expiry_override: float | None,
+        detail: dict[str, Any],
+        discretionary: bool = False,
+    ) -> dict[str, Any] | None:
+        """相位门与接班覆盖的仲裁：等相位会不会把 lead/覆盖吃掉？
+
+        背景（2026-12-14 合并 lane）：stagger 与 successor 单独都绿，合起来
+        ``test_lead_time_keeps_a_worker_active_through_48h`` 挂。相位间隔
+        ``(session_max+queue_est)/slots`` 在低并发账号（如 2 票：8.5h）上比 lead
+        窗口（6h）还宽，于是「前代进入 lead 窗口、该推 successor」的 tick 正好落在
+        ``phase_pace`` 里，push 被推迟到 ``last_push+interval``；queue（5.4h）一叠，
+        后继 ready 晚于前代到期 → 该 tick active=0（48h 空窗）。
+
+        口径：**错峰只在不危及 lead/覆盖的前提下延迟**，并且靠“优先权”而不是
+        “提前偷跑”来保住相位（否则 5 槽 steady state 的 min_push_gap 会破）：
+
+        * 强制推送（lead successor，``discretionary=False``）：最晚提交时刻
+          ``deadline = expires - queue_est - margin``；若等到相位时刻 ``next_at``
+          已晚于它 → 现在就用（reason=expiry_override），并把被跳过的相位时刻
+          留给审计。
+        * 可选推送（``_ensure_pool`` 补空槽，``discretionary=True``）：不抢相位。
+          若一个待接班的 active 的最晚提交时刻落在``现在~下一个相位``之间，
+          就置 ``lead_reserved``把本相位让给 lead 推送（推进槽位，但相位间隔不被
+          破；正因如此才能同时满足 48h 无空窗与相位 min_gap）。
+
+        ``expiry_override is None``（``_start_successors`` 等非 lead 路径）或
+        开关关闭 → 返回 ``None``，保持纯相位语义。
+        """
+        if expiry_override is None:
+            return None
+        if not bool(
+            getattr(self.cfg, "stagger_expiry_override", DEFAULT_STAGGER_EXPIRY_OVERRIDE)
+        ):
+            return None
+        expires_at = _as_float(expiry_override, 0.0)
+        if expires_at <= 0:
+            return None
+        deadline, queue_est, margin = self._stagger_coverage_deadline(
+            expires_at, detail.get("queue_est_s", DEFAULT_STAGGER_QUEUE_EST_S)
+        )
+        if discretionary:
+            # 可选补槽：如果推出去，这个相位就被占到最后到 ``now + interval``。
+            # 只要强制推送的最晚提交时刻落在这段时间内，就让出相位（否则 lead
+            # 推送会被逼成同一相位里破相）。
+            interval = _as_float(detail.get("interval_s"), 0.0)
+            if deadline < now + interval:
+                reserve_until = max(now + interval, next_at)
+                return {
+                    "allowed": False,
+                    "reason": "lead_reserved",
+                    "next_allowed_at": int(math.ceil(reserve_until)),
+                    "wait_s": int(math.ceil(reserve_until - now)),
+                    "interval_s": int(interval),
+                    "lead_deadline_at": int(deadline),
+                    "lead_expires_at": int(expires_at),
+                    "queue_est_s": int(queue_est),
+                    "coverage_margin_s": int(margin),
+                }
+            return None
+        if next_at <= deadline:
+            # 等一个相位仍能赶在前代到期前排上 → 相位优先，不破约束。
+            return None
+        return {
+            "allowed": True,
+            "reason": "expiry_override",
+            "next_allowed_at": int(now),
+            # 本来会被推迟到的相位时刻 + 依据，供快照/扫描核验。
+            "deferred_until_at": int(math.ceil(next_at)),
+            "expiry_override_at": int(expires_at),
+            "lead_deadline_at": int(deadline),
+            "coverage_deadline_at": int(deadline),
+            "ready_if_deferred_at": int(next_at + queue_est),
+            "queue_est_s": int(queue_est),
+            "coverage_margin_s": int(margin),
+        }
+
+    def _lead_urgent_expiry(
+        self,
+        account: KaggleAccount,
+        now: float,
+        leases: list[dict[str, Any]],
+        *,
+        lookahead_s: float = 0.0,
+    ) -> float | None:
+        """该账号最早一个“需要提前接班、且窗口已到（或即将到）的 active”的 ``expires_at``。
+
+        与 ``_start_lead_successors`` 同口径（ACTIVE 未 drain、同槽无 starting/ready
+        后继），再用 ``lead_s + lookahead_s`` 圈定“本相位内要动手”的范围：
+
+        * ``lookahead_s=0``（快照/lead 窗口判定）：只算已进 lead 窗口的；
+        * ``lookahead_s=interval``（``_ensure_pool`` 的可选补槽）：把**本相位内会进入
+          lead 窗口**的前代也算进来。原因：一次可选补槽会占掉相位直到
+          ``now+interval``，若某个前代的最晚提交时刻就落在这一段里，补槽会把
+          lead 推送逼成同相位破相（5 槽 steady state 的 min_push_gap 就是这样掉的）。
+        """
+        lead_s, _detail = self._effective_successor_lead_s(now, leases)
+        window = lead_s + max(0.0, float(lookahead_s or 0.0))
+        urgent: float | None = None
+        for rec in leases:
+            if rec.get("account") != account.slug:
+                continue
+            if rec.get("status") != LEASE_ACTIVE or rec.get("draining"):
+                continue
+            expires_at = _as_float(rec.get("expires_at"), 0.0)
+            if expires_at <= 0:
+                continue
+            remaining = expires_at - now
+            if remaining <= 0 or remaining > window:
+                continue
+            if self._live_successor(rec, leases) is not None:
+                continue
+            urgent = expires_at if urgent is None else min(urgent, expires_at)
+        return urgent
 
     def _desync_sessions(self, rec: dict[str, Any], now: float) -> int | None:
         """提前 drain 用的会话数：注入的 provider 优先，否则拨本槽 relay 健康口。
@@ -2628,7 +2801,9 @@ class KaggleLeaseController:
             if slot >= account.max_concurrent:
                 self._alert_lead_short(rec, now, remaining, lead, "no_free_slot")
                 continue
-            allowed, gate = self._stagger_gate(account, slot, now, self.store.all())
+            allowed, gate = self._stagger_gate(
+                account, slot, now, self.store.all(), expiry_override=expires
+            )
             if not allowed:
                 # 相位节流（预期行为）：本相位已有别的提交，等下一个相位再推 lead successor。
                 rec["lead_successor_stagger_reason"] = str(gate.get("reason") or "")
@@ -2643,6 +2818,26 @@ class KaggleLeaseController:
                     now,
                 )
                 continue
+            if str(gate.get("reason") or "") == "expiry_override":
+                # 相位门为保覆盖而让路：必须可审计（不静默破相位）。
+                rec["lead_successor_expiry_override_at"] = int(now)
+                rec["lead_successor_expiry_override"] = {
+                    "expires_at": int(gate.get("expiry_override_at") or 0),
+                    "lead_deadline_at": int(gate.get("lead_deadline_at") or 0),
+                    "coverage_deadline_at": int(gate.get("coverage_deadline_at") or 0),
+                    "deferred_until_at": int(gate.get("deferred_until_at") or 0),
+                    "ready_if_deferred_at": int(gate.get("ready_if_deferred_at") or 0),
+                    "queue_est_s": int(gate.get("queue_est_s") or 0),
+                }
+                self._stagger_log(
+                    f"override:lead_successor:{account.slug}:{slot}",
+                    f"stagger_expiry_override kind=lead_successor account={account.slug} "
+                    f"slot={slot} expires_at={gate.get('expiry_override_at')} "
+                    f"deferred_until_at={gate.get('deferred_until_at')} "
+                    f"ready_if_deferred_at={gate.get('ready_if_deferred_at')} "
+                    f"queue_est_s={gate.get('queue_est_s')}",
+                    now,
+                )
             new = self._start_lease(account, now, slot=slot, predecessor=rec)
             if new is None:
                 attempts = _as_int(rec.get("lead_successor_attempts")) + 1
@@ -2755,6 +2950,12 @@ class KaggleLeaseController:
                 continue
             reserved = self._sentinel_slot(account, marker)
             cold_start = self._live_count(account, self.store.all()) == 0
+            # 强制推送（lead successor）的最晚提交时刻优先占相位：可选补槽让路。
+            # lookahead 一个相位：本相位内会进入 lead 窗口的前代也算“应急”。
+            _interval, _gate_detail = self._stagger_interval(account, now, self.store.all())
+            lead_expiry = self._lead_urgent_expiry(
+                account, now, self.store.all(), lookahead_s=_interval
+            )
             batch_override = bool(
                 cold_start
                 and getattr(
@@ -2777,7 +2978,14 @@ class KaggleLeaseController:
                 if self._live_count(account, self.store.all()) >= max(1, account.max_concurrent):
                     break
                 if not batch_override:
-                    allowed, gate = self._stagger_gate(account, slot, now, self.store.all())
+                    allowed, gate = self._stagger_gate(
+                        account,
+                        slot,
+                        now,
+                        self.store.all(),
+                        expiry_override=lead_expiry,
+                        discretionary=True,
+                    )
                     if not allowed:
                         # 相位节流：本相位已提交过一个，或槽位相位未到 → 本 tick 不再补。
                         self._stagger_log(
@@ -3074,7 +3282,13 @@ class KaggleLeaseController:
             if not account.enabled:
                 continue
             interval, detail = self._stagger_interval(account, now, leases)
-            allowed, gate = self._stagger_gate(account, 0, now, leases)
+            # 与 lead 路径同口径：若该账号有 active 已进 lead 窗口、且同槽无后继，
+            # 则相位门的快照必须按 expiry_override 仲裁后的结果发布（否则扫描看到
+            # push_allowed=False 但实际已破相位 push，审计面与行为不一致）。
+            urgent_expiry = self._lead_urgent_expiry(account, now, leases)
+            allowed, gate = self._stagger_gate(
+                account, 0, now, leases, expiry_override=urgent_expiry
+            )
             accounts_stagger[account.slug] = {
                 **detail,
                 "slot_phase_s": [
@@ -3084,6 +3298,9 @@ class KaggleLeaseController:
                 "next_push_at": int(gate.get("next_allowed_at") or 0),
                 "push_allowed": bool(allowed),
                 "gate_reason": gate.get("reason"),
+                "lead_expiry_at": int(urgent_expiry or 0),
+                "lead_deadline_at": int(gate.get("lead_deadline_at") or 0),
+                "expiry_override_at": int(gate.get("expiry_override_at") or 0),
             }
         return {
             "now": int(now),
@@ -3107,6 +3324,13 @@ class KaggleLeaseController:
                     )
                 ),
                 "desync": bool(getattr(self.cfg, "stagger_desync", DEFAULT_STAGGER_DESYNC)),
+                "expiry_override": bool(
+                    getattr(
+                        self.cfg,
+                        "stagger_expiry_override",
+                        DEFAULT_STAGGER_EXPIRY_OVERRIDE,
+                    )
+                ),
                 "queue_est_override_s": int(getattr(self.cfg, "stagger_queue_est_s", 0) or 0),
                 "default_queue_est_s": int(DEFAULT_STAGGER_QUEUE_EST_S),
                 "accounts": accounts_stagger,
