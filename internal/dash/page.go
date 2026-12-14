@@ -2798,7 +2798,7 @@ body.modal-open .content{overflow:hidden}
       '<div class="dev-form">'+
       '<label>设备名<input id="devName" autocomplete="off" placeholder="如 edge-hk-01"></label>'+
       '<label>provider<input id="devProvider" autocomplete="off" placeholder="provider 名（可选）"></label>'+
-      '<label>profile<select id="devProfile"><option value="vm-systemd">vm-systemd</option><option value="docker">docker</option><option value="kernel-blocking">kernel-blocking</option></select></label>'+
+      '<label>profile<select id="devProfile"><option value="vm-systemd">vm-systemd</option><option value="docker">docker</option><option value="kernel-blocking">kernel-blocking</option><option value="windows">windows</option></select></label>'+
       '<label>并发<input id="devConc" type="number" min="1" max="64" value="2"></label>'+
       '<label>agents<input id="devAgents" autocomplete="off" value="pi,claude,codex"></label>'+
       '<label>有效期（分钟）<input id="devTTL" type="number" min="1" max="60" value="15"></label>'+

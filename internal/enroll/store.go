@@ -27,6 +27,14 @@ const (
 	ProfileVMSystemd      = "vm-systemd"
 	ProfileDocker         = "docker"
 	ProfileKernelBlocking = "kernel-blocking"
+	// ProfileWindows 是原生 Windows 云桌面（无 WSL2/Docker）：serve 以
+	// bridge.exe + 计划任务常驻，注册路径由 provider=windows 推导为
+	// /v1/tunnel/register-windows（与 LANE-4841 的 Windows serve 契约一致）。
+	ProfileWindows = "windows"
+
+	// defaultWindowsProvider：profile=windows 且未显式给 provider 时回落，
+	// 保证生成的策略/命令走 /v1/tunnel/register-windows 而不是 register-<name>。
+	defaultWindowsProvider = "windows"
 
 	defaultTTL = 15 * time.Minute
 	maxTTL     = 60 * time.Minute
@@ -174,9 +182,12 @@ func ValidateParams(p Params) (Params, error) {
 		p.Profile = ProfileVMSystemd
 	}
 	switch p.Profile {
-	case ProfileVMSystemd, ProfileDocker, ProfileKernelBlocking:
+	case ProfileVMSystemd, ProfileDocker, ProfileKernelBlocking, ProfileWindows:
 	default:
-		return p, fmt.Errorf("profile 不支持：%s（vm-systemd、docker、kernel-blocking）", p.Profile)
+		return p, fmt.Errorf("profile 不支持：%s（vm-systemd、docker、kernel-blocking、windows）", p.Profile)
+	}
+	if p.Profile == ProfileWindows && p.Provider == "" {
+		p.Provider = defaultWindowsProvider
 	}
 	if p.MaxConcurrent <= 0 {
 		p.MaxConcurrent = 2
@@ -208,7 +219,15 @@ func ValidateParams(p Params) (Params, error) {
 	roots := make([]string, 0, len(p.Roots))
 	for _, r := range p.Roots {
 		r = strings.TrimSpace(r)
-		if r == "" || !strings.HasPrefix(r, "/") || strings.Contains(r, "..") {
+		if r == "" || strings.Contains(r, "..") || strings.ContainsAny(r, "\x00\r\n") {
+			return p, fmt.Errorf("root %q 非法（必须是绝对路径且不含 ..）", r)
+		}
+		if p.Profile == ProfileWindows {
+			// Windows 设备没有 "/" 根：接受 C:\dir、\\server\share 两种绝对路径。
+			if !isWindowsAbsPath(r) {
+				return p, fmt.Errorf("root %q 非法（profile=windows 只接受 C:\\... 或 \\\\server\\share 形式的绝对路径）", r)
+			}
+		} else if !strings.HasPrefix(r, "/") {
 			return p, fmt.Errorf("root %q 非法（必须是绝对路径且不含 ..）", r)
 		}
 		if !seenRoot[r] {
@@ -217,10 +236,25 @@ func ValidateParams(p Params) (Params, error) {
 		}
 	}
 	if len(roots) == 0 {
-		roots = []string{"/work", "/tmp"}
+		if p.Profile == ProfileWindows {
+			// 与 LANE-4841 install-bridge.ps1 的默认 roots 一致；child-home
+			// 由 serve 侧取 <first-root>\.home。
+			roots = []string{`C:\work`, `C:\Windows\Temp`}
+		} else {
+			roots = []string{"/work", "/tmp"}
+		}
 	}
 	p.Roots = roots
 	return p, nil
+}
+
+// isWindowsAbsPath 判断是否 Windows 绝对路径（盘符或 UNC），不收相对路径。
+func isWindowsAbsPath(p string) bool {
+	if len(p) >= 3 && p[1] == ':' && (p[2] == '\\' || p[2] == '/') {
+		c := p[0]
+		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+	}
+	return strings.HasPrefix(p, `\\`)
 }
 
 var (
