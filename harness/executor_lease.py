@@ -126,6 +126,49 @@ def default_executor_manifest_root() -> Path:
     return Path(__file__).resolve().parent / "executor" / "manifests"
 
 
+def runtime_executor_config_dir() -> Path:
+    """运行时配置专用子目录（共用契约）：``~/.config/colab-lab/executor/``。
+
+    注意不是配置根：根下放 ``executor.yaml``（旧布局）不再被读取。
+    bridge-dash 把同一目录挂到 ``/home/bridge/.config/colab-lab-executor``
+    （env ``BRIDGE_EXECUTOR_CONFIG_DIR``），两边写的路径必须是同一契约。
+    """
+    return Path(config.config_dir()) / executor_loader.DEFAULT_RUNTIME_SUBDIR
+
+
+def runtime_executor_config() -> Path:
+    """运行时 executor.yaml：专用配置子目录内 ``executor.yaml``。"""
+    return runtime_executor_config_dir() / executor_loader.DEFAULT_CONFIG_NAME
+
+
+def runtime_executor_manifest_root() -> Path:
+    """运行时 manifest overlay 根：子目录内 ``manifests/``。
+
+    同相对路径覆盖镜像清单，新文件即新增单元。
+    """
+    return runtime_executor_config_dir() / executor_loader.DEFAULT_OVERLAY_DIR_NAME
+
+
+def resolve_executor_config_path(cfg: LeaseConfig) -> tuple[Path, str]:
+    """运行时配置优先级：显式 env 路径 > 专用配置目录 > 镜像内 /app/executor.yaml。
+
+    返回 ``(路径, 来源)``，来源取值 ``env`` / ``config-dir`` / ``image``。
+    ``config-dir`` 指 ``~/.config/colab-lab/executor/executor.yaml``（不是配置根
+    下的 ``executor.yaml``）；旧布局文件被忽略，等同于无运行时文件。
+    显式路径不存在时向下回退（记 warning），避免一个错字把整池租约打挂。
+    """
+    explicit = str(getattr(cfg, "executor_config", "") or "").strip()
+    if explicit:
+        path = Path(explicit).expanduser()
+        if path.is_file():
+            return path, "env"
+        logger.warning("executor_config_missing path=%s source=env; 回退下一优先级", path)
+    runtime = runtime_executor_config()
+    if runtime.is_file():
+        return runtime, "config-dir"
+    return default_executor_config(), "image"
+
+
 #: codex ACP adapter：pin 与 provider_bootstrap / bridge 内嵌工件清单一致。
 #: 常驻装到隔离前缀 /work/codexacp（见 colab_templates.install_codex_acp）。
 DEFAULT_CODEX_ACP_PACKAGE = "@agentclientprotocol/codex-acp@2.12.0"
@@ -1306,22 +1349,78 @@ def _executor_bundle(cfg: LeaseConfig) -> dict[str, Any]:
 
     控制面读文件；租约侧没有仓库 checkout，所有清单必须随 cell 下发。
     配置/manifest 在 executor_loader 侧做凭据校验，这里只负责读取。
+
+    生效时机：本函数在**每次** build_bootstrap（新租约认领、restart_serve）
+    时重新读盘，不做进程级缓存——改运行时文件后，下一条新租约即生效，无需
+    重启控制面容器。
+
+    优先级（见 resolve_executor_config_path）：
+    ``COLAB_LEASE_EXECUTOR_CONFIG`` / LeaseConfig.executor_config >
+    ``~/.config/colab-lab/executor/executor.yaml`` > 镜像内 ``/app/executor.yaml``。
+    manifest 的 overlay 根固定为 ``~/.config/colab-lab/executor/manifests/``，
+    同相对路径覆盖镜像清单。
+
+    运行时配置非法（解析失败 / profile 引用不存在 / 含凭据字段 / overlay 清单
+    坏了）不回退成租约失败：记 error 日志（含路径与原因），回退镜像内配置 +
+    镜像 manifest（同时关掉 overlay，避免坏 overlay 再次触发）。
     """
-    config_path = Path(cfg.executor_config or default_executor_config())
+    config_path, source = resolve_executor_config_path(cfg)
+    manifest_root = (
+        Path(cfg.executor_manifest_root)
+        if cfg.executor_manifest_root
+        else default_executor_manifest_root()
+    )
+    overlay_root = runtime_executor_manifest_root()
+    overlay = overlay_root if overlay_root.is_dir() else None
+    try:
+        bundle = _read_executor_bundle(config_path, manifest_root, overlay)
+    except (OSError, ValueError) as exc:
+        if source == "image":
+            raise
+        image_config = default_executor_config()
+        logger.error(
+            "executor_config_invalid path=%s source=%s reason=%s: %s; "
+            "回退镜像配置 %s（overlay 关闭）",
+            config_path,
+            source,
+            type(exc).__name__,
+            str(exc)[:300],
+            image_config,
+        )
+        bundle = _read_executor_bundle(image_config, default_executor_manifest_root(), None)
+        bundle["fallback"] = {
+            "path": str(config_path),
+            "source": source,
+            "reason": f"{type(exc).__name__}: {str(exc)[:300]}",
+        }
+    else:
+        logger.info(
+            "executor_config_resolved path=%s source=%s manifests=%s overlay=%s",
+            config_path,
+            source,
+            manifest_root,
+            overlay or "-",
+        )
+    if not cfg.artifacts_enabled:
+        bundle["manifests"] = _drop_artifact_manifests(bundle["manifests"])
+    return {
+        "source": Path(executor_loader.__file__).read_text(encoding="utf-8"),
+        **bundle,
+    }
+
+
+def _read_executor_bundle(
+    config_path: Path, manifest_root: Path, overlay_root: Path | None
+) -> dict[str, Any]:
+    """读一份配置 + 收集其 manifest（可能抛 ConfigError/OSError，由调用方回退）。"""
     config_text = config_path.read_text(encoding="utf-8")
-    manifest_root = cfg.executor_manifest_root or default_executor_manifest_root()
     manifests = executor_loader.collect_manifest_files(
         config_text,
         config_dir=config_path.parent,
         manifest_root=manifest_root,
+        overlay_root=str(overlay_root) if overlay_root is not None else "",
     )
-    if not cfg.artifacts_enabled:
-        manifests = _drop_artifact_manifests(manifests)
-    return {
-        "source": Path(executor_loader.__file__).read_text(encoding="utf-8"),
-        "config": config_text,
-        "manifests": manifests,
-    }
+    return {"config": config_text, "manifests": manifests}
 
 
 def _executor_render_values(cfg: LeaseConfig) -> dict[str, Any]:

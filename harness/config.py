@@ -139,6 +139,13 @@ SETTINGS: list[tuple[str, str, str, str, str]] = [
         "执行端装载 profile（空=executor.yaml 的 default_profile）",
         "admin_app, executor_lease",
     ),
+    (
+        "COLAB_LEASE_EXECUTOR_CONFIG",
+        "path",
+        "",
+        "运行时 executor.yaml 路径（空=配置目录优先，再回退镜像 /app/executor.yaml）",
+        "admin_app, executor_lease",
+    ),
 ]
 
 DEFAULT_CONFIG_DIR = Path.home() / ".config" / "colab-lab"
@@ -287,6 +294,11 @@ def probe_timeout_s() -> int:
 def lease_executor_profile() -> str:
     """执行端 profile；空字符串表示使用 executor.yaml 的 default_profile。"""
     return env_str("COLAB_LEASE_EXECUTOR_PROFILE", "") or ""
+
+
+def lease_executor_config() -> str:
+    """运行时 executor.yaml 路径；空字符串表示按配置目录 > 镜像内优先级自动选择。"""
+    return env_str("COLAB_LEASE_EXECUTOR_CONFIG", "") or ""
 
 
 def execute_heartbeat_enabled() -> bool:
