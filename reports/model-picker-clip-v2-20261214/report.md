@@ -3,14 +3,14 @@
 - 分支：`fix/one-agent-picker-clip-20261214`（基线 `origin/beta` @ `705c692`，ls-remote 核实）
 - 隔离目录：`/work/one-agent-picker-clip-20261214-r3`
 - 会话临时目录：`/tmp/lane-oa-picker-clip-v2/`
-- 标记：## 5. 交付
+- 标记：`OA-PICKER-CLIP-20261214-DONE`（见文末）
 
 - 分支：`fix/one-agent-picker-clip-20261214`（只推该分支；`beta` 仍为 `705c692`，未合入、未删分支、未 force）
 - 代码 + 测试 + 报告提交：`584f601`（`584f60127e382ceba8af2a7c4fec2c6eae9e432d`）
 - 本文件末尾这一笔是纯文档提交，分支 tip 以
   `git ls-remote origin refs/heads/fix/one-agent-picker-clip-20261214` 为准（`584f601` 是其祖先，可核）
 
-`OA-PICKER-CLIP-V2-20261214-DONE`
+`OA-PICKER-CLIP-20261214-DONE`
 
 ## 0. Gate0（写入前确认）
 
@@ -172,3 +172,48 @@ PLAYWRIGHT=/path/to/playwright-core/index.mjs URL=http://127.0.0.1:8931/ \
   `git ls-remote origin refs/heads/fix/one-agent-picker-clip-20261214` 为准（`584f601` 是其祖先，可核）
 
 `OA-PICKER-CLIP-V2-20261214-DONE`
+
+## 6. 独立复跑核对（新容器、干净克隆 `-r4`）
+
+会话迁移后在新容器（`f2d033da4c16`）从 origin 重新拉取核对了一遍，不依赖旧容器残留：
+
+```bash
+git -c credential.helper='store --file=/work/gitcred-stage/.git-credentials' \
+  clone https://github.com/stickland1101/one-agent.git /work/one-agent-picker-clip-20261214-r4
+git checkout -B fix/one-agent-picker-clip-20261214 origin/fix/one-agent-picker-clip-20261214  # d6d83b1
+npm install && npm run typecheck:app && npm run build:wave3
+bash reports/model-picker-clip-v2-20261214/run-unit.sh
+# 本地静态站点指向本次产物后跑真机 Chromium
+PLAYWRIGHT=<playwright-core-1.55.0>/index.mjs URL=http://127.0.0.1:8931/ \
+  node reports/model-picker-clip-v2-20261214/verify-browser.mjs
+```
+
+| 项 | 结果 |
+| --- | --- |
+| `typecheck:app` | PASS，0 error |
+| `build:wave3` | PASS，1m19s，产物 hash 与 §3 完全一致：`wave3-app-cmv6Kjq8.js`（6,760.06 kB / gzip 2,830.11 kB） |
+| 纯模块单测 | **19/19 PASS** |
+| 真机浏览器（Chromium Headless Shell 140；6 视口 + 重开 + 打开中 resize + 短横屏） | **121/121 PASS** |
+
+复跑数值与 §3 一致（同 hash 产物、确定性可复现）：
+
+| 视口 | 菜单左边缘 | 左裁剪 | 首行文字左边缘 | chip 文案 |
+| --- | --- | --- | --- | --- |
+| 1440×900 | 286.5 | 0 | 301.5 | `Auto · DeepSeek V4.1 Flash 1017` |
+| 1280×800 | 206.5 | 0 | 221.5 | 同上 |
+| **540×720** | **10**（旧线上 −184） | **0** | 25 | 同上 |
+| 540×420（短横屏） | 10，top 10.8 → bottom 364 | 0 | ✅ | 同上 |
+| 390×700 | 10，右 370 | 0 | 25 | 同上 |
+
+选中 `anthropic/claude-opus-4-5` 后 chip 变为 `Claude Opus 4.5 (latest)`，`title` 为
+`Claude Opus 4.5 (latest) · anthropic/claude-opus-4-5`，`aria-label` 为
+`模型选择器：Claude Opus 4.5 (latest)（anthropic/claude-opus-4-5）`，`localStorage` 同步为同一 provider/modelId。
+复跑原始断言：`browser-verify-rerun-20261214.json`（121 条全 PASS）。
+
+## 7. 交付确认
+
+- 分支：`fix/one-agent-picker-clip-20261214`，tip 以
+  `git ls-remote origin refs/heads/fix/one-agent-picker-clip-20261214` 为准（本文件所在提交即 tip）。
+- 未合入 `beta`/`main`、未删分支、未 force、未改网关拉取、默认模型不变。
+
+`OA-PICKER-CLIP-20261214-DONE`
