@@ -970,6 +970,32 @@ class App:
         # 探针先行；结果里只有 slug/token_file，凭据永不回显。
         return pools.import_accounts(provider, entries, self.pools_paths, probe=self._pool_probe)
 
+    # —— Kaggle 凭据：添加/启用禁用/删除/校验（凭据永不出现在返回值/审计）——
+
+    def pool_account_add(self, provider: str, entry: Any) -> dict[str, Any]:
+        if provider not in pools.MANAGED_ACCOUNT_PROVIDERS:
+            raise pools.PoolError(
+                f"{provider} 暂不支持在控制台添加凭据；用导入接口", "bad_provider"
+            )
+        return pools.add_kaggle_account(entry, self.pools_paths, probe=self._pool_probe)
+
+    def pool_account_toggle(self, provider: str, slug: str, enabled: bool) -> dict[str, Any]:
+        self._require_managed_provider(provider)
+        return pools.set_pool_account_enabled(provider, slug, enabled, self.pools_paths)
+
+    def pool_account_delete(self, provider: str, slug: str) -> dict[str, Any]:
+        self._require_managed_provider(provider)
+        return pools.delete_pool_account(provider, slug, self.pools_paths)
+
+    def pool_account_test(self, provider: str, slug: str) -> dict[str, Any]:
+        self._require_managed_provider(provider)
+        return pools.test_pool_account(provider, slug, self.pools_paths, probe=self._pool_probe)
+
+    @staticmethod
+    def _require_managed_provider(provider: str) -> None:
+        if provider not in pools.MANAGED_ACCOUNT_PROVIDERS:
+            raise pools.PoolError(f"{provider} 暂不支持凭据管理", "bad_provider")
+
     def _rotation_config_path(self) -> Path:
         """ensure 门控读的 rotation.json 路径（显式注入 > 控制器 > 默认）。"""
         if self.rotation_config_path is not None:
@@ -3714,6 +3740,15 @@ ROUTES: list[tuple[str, str, str, bool]] = [
     ("POST", "/api/backup/run-once", "_route_backup_run_once", True),
     ("GET", "/api/pools", "_route_pools_aggregate", True),
     ("GET", "/api/pools/kaggle", "_route_pool_kaggle", True),
+    # 账号凭据管理：provider 段是参数（UI 不写死 provider 名）。
+    ("GET", "/api/pools/([a-z0-9_-]+)/accounts", "_route_pool_accounts_list", True),
+    ("POST", "/api/pools/([a-z0-9_-]+)/accounts", "_route_pool_account_add", True),
+    ("POST", "/api/pools/([a-z0-9_-]+)/accounts/([a-z0-9_-]{1,32})/toggle",
+     "_route_pool_account_toggle", True),
+    ("POST", "/api/pools/([a-z0-9_-]+)/accounts/([a-z0-9_-]{1,32})/test",
+     "_route_pool_account_test", True),
+    ("DELETE", "/api/pools/([a-z0-9_-]+)/accounts/([a-z0-9_-]{1,32})",
+     "_route_pool_account_delete", True),
     ("GET", "/api/pools/modelscope", "_route_pool_modelscope", True),
     ("GET", "/api/pools/survival", "_route_pool_survival", True),
     ("GET", "/api/pools/([a-z0-9_-]+)", "_route_pool_generic", True),
@@ -4398,6 +4433,63 @@ class Handler(BaseHTTPRequestHandler):
 
     def _route_pool_kaggle(self, query, m, session):
         return self._pool_route("kaggle")
+
+    def _route_pool_accounts_list(self, query, m, session):
+        provider = m.group(1)
+        if provider not in pools.MANAGED_ACCOUNT_PROVIDERS:
+            return self._json_error(400, "bad_provider", "该池不支持凭据管理")
+        try:
+            snap = self.app.pool_snapshot(provider)
+        except pools.PoolError as exc:
+            return self._json_error(exc.status, exc.error_code, str(exc))
+        return self._json(200, {"provider": provider, "accounts": snap.get("accounts") or []})
+
+    def _route_pool_account_add(self, query, m, session):
+        provider = m.group(1)
+        body = self._body()
+        entry = body.get("account") if isinstance(body.get("account"), dict) else body
+        if not isinstance(entry, dict):
+            raise ApiError("需要 username+key 或凭据 JSON", "bad_entry")
+        try:
+            out = self.app.pool_account_add(provider, entry)
+        except pools.PoolError as exc:
+            return self._json_error(exc.status, exc.error_code, str(exc))
+        # 审计只记 slug 与结果，凭据值永不进审计。
+        self.app.audit(
+            "pool_account_add", provider=provider, slug=out.get("slug"),
+            ok=bool(out.get("ok")), ip=self.client_ip(),
+        )
+        return self._json(200 if out.get("ok") else 422, out)
+
+    def _route_pool_account_toggle(self, query, m, session):
+        provider, slug = m.group(1), m.group(2)
+        body = self._body()
+        try:
+            out = self.app.pool_account_toggle(provider, slug, bool(body.get("enabled")))
+        except pools.PoolError as exc:
+            return self._json_error(exc.status, exc.error_code, str(exc))
+        self.app.audit(
+            "pool_account_toggle", provider=provider, slug=slug,
+            enabled=bool(out.get("enabled")), ip=self.client_ip(),
+        )
+        return self._json(200, out)
+
+    def _route_pool_account_delete(self, query, m, session):
+        provider, slug = m.group(1), m.group(2)
+        try:
+            out = self.app.pool_account_delete(provider, slug)
+        except pools.PoolError as exc:
+            return self._json_error(exc.status, exc.error_code, str(exc))
+        self.app.audit("pool_account_delete", provider=provider, slug=slug, ip=self.client_ip())
+        return self._json(200, out)
+
+    def _route_pool_account_test(self, query, m, session):
+        provider, slug = m.group(1), m.group(2)
+        try:
+            out = self.app.pool_account_test(provider, slug)
+        except pools.PoolError as exc:
+            return self._json_error(exc.status, exc.error_code, str(exc))
+        return self._json(200, out)
 
     def _route_pool_modelscope(self, query, m, session):
         return self._pool_route("modelscope")

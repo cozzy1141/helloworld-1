@@ -839,7 +839,7 @@ class RoutesTableTest(unittest.TestCase):
     公开路由集合不变。路由行为由 test_admin_extended 等 HTTP 套件覆盖。"""
 
     def test_routes_table_complete(self):
-        self.assertEqual(len(aa.ROUTES), 58)
+        self.assertEqual(len(aa.ROUTES), 63)
         seen = set()
         for method, pattern, name, needs_auth in aa.ROUTES:
             self.assertIn(method, ("GET", "POST", "DELETE"), pattern)
@@ -878,6 +878,13 @@ class RoutesTableTest(unittest.TestCase):
             "/api/pools/([a-z0-9_-]+)/([0-9A-Za-z_.-]{1,128})/stop": "/api/pools/kaggle/L1-2_3/stop",
             "/api/pools/([a-z0-9_-]+)/([0-9A-Za-z_.-]{1,128})/takeover": "/api/pools/kaggle/L1-2_3/takeover",
             "/api/pools/([a-z0-9_-]+)/([0-9A-Za-z_.-]{1,128})/sentinel": "/api/pools/kaggle/L1-2_3/sentinel",
+            "/api/pools/([a-z0-9_-]+)/accounts": "/api/pools/kaggle/accounts",
+            "/api/pools/([a-z0-9_-]+)/accounts/([a-z0-9_-]{1,32})/toggle":
+                "/api/pools/kaggle/accounts/alice/toggle",
+            "/api/pools/([a-z0-9_-]+)/accounts/([a-z0-9_-]{1,32})/test":
+                "/api/pools/kaggle/accounts/alice/test",
+            "/api/pools/([a-z0-9_-]+)/accounts/([a-z0-9_-]{1,32})":
+                "/api/pools/kaggle/accounts/alice",
         }
         for _method, pattern, _name, _auth in aa.ROUTES:
             sample = examples.get(pattern, pattern.replace("\\.", "."))

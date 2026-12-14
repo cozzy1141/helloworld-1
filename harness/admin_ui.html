@@ -621,6 +621,31 @@
       <div class="hint" id="poolsSummary">加载中…</div>
       <div class="pool-grid" id="poolGrid"></div>
     </div>
+    <div class="card" id="credCard">
+      <div class="card-head">
+        <h2 id="credTitle">账号凭据</h2>
+        <div class="row">
+          <select id="credProv" aria-label="平台"></select>
+          <button class="act" id="credRefresh">刷新</button>
+        </div>
+      </div>
+      <div class="hint">只显示用户名与状态；密钥只写 0600 文件，页面/日志/审计不回显。</div>
+      <div class="shared-rows" id="credList" aria-live="polite"><div class="hint">加载中…</div></div>
+      <details class="advanced" id="credAdd">
+        <summary>添加账号凭据</summary>
+        <div class="row" style="margin-top:8px; flex-wrap:wrap">
+          <input id="credUser" placeholder="username" size="18" autocomplete="off">
+          <input id="credKey" type="password" placeholder="key / API 密钥" size="26" autocomplete="off">
+          <input id="credSlug" placeholder="slug（可空）" size="12" autocomplete="off">
+          <button class="act primary" id="credAddBtn">校验并保存</button>
+        </div>
+        <div class="row" style="margin-top:8px; flex-wrap:wrap">
+          <label class="hint" for="credFile">或从凭据 JSON 文件导入（可选）：</label>
+          <input id="credFile" type="file" accept="application/json,.json">
+        </div>
+        <div class="hint" id="credAddResult" aria-live="polite"></div>
+      </details>
+    </div>
     <div class="card">
       <div class="card-head">
         <h2>常驻 Provider</h2>
@@ -1015,7 +1040,10 @@ function fmtNum(v) { if (v == null) return null; const n = Number(v);
   if (!Number.isFinite(n)) return null; return String(Math.round(n * 10) / 10); }
 function fmtDur(s) { if (s == null) return '—'; s = Math.round(s);
   if (s < 60) return s + 's'; if (s < 3600) return Math.round(s / 60) + 'm'; return Math.round(s / 3600) + 'h'; }
-function poolCardHtml(c) {
+function fmtAgo(ts) { return ts ? fmtDur(Math.max(0, Date.now() / 1000 - ts)) : '—'; }
+function fmtClock(ts) { return ts ? new Date(ts * 1000).toLocaleString() : '—'; }
+function poolCardHtml(c, opts) {
+  opts = opts || {};
   const b = c.budget || { used: 0, limit: 0 };
   const pct = b.limit > 0 ? Math.min(100, Math.round(b.used / b.limit * 100)) : null;
   const bcls = pct == null ? '' : pct >= 90 ? 'bad' : pct >= 70 ? 'warn' : '';
@@ -1023,13 +1051,19 @@ function poolCardHtml(c) {
   const bal = c.balance || null;
   const sess = c.sessions || {};
   const kv = [];
+  if (c.slot) kv.push(['槽位', '#' + esc(c.slot)]);
+  if (c.backend) kv.push(['后端', esc(c.backend)]);
   if ((sess.max || 0) > 0 || (sess.active || 0) > 0) kv.push(['会话', `${sess.active || 0}/${sess.max || 0}`]);
   if (c.load != null || c.mem_pct != null) kv.push(['负载', `load ${fmtNum(c.load) ?? '—'} · 内存 ${c.mem_pct != null ? fmtNum(c.mem_pct) + '%' : '—'}`]);
   const where = [c.region, c.size, c.instance_id].filter(Boolean).map(x => esc(x)).join(' · ');
   if (where) kv.push(['位置', where]);
   if (c.health_ok != null) kv.push(['健康', c.health_ok ? '正常' : '异常']);
   if (c.role || c.remaining_s != null) kv.push(['租约', `${esc(c.role || '')} · 余 ${fmtDur(c.remaining_s)}`]);
-  if (c.probe_failures || c.lost_reason || c.last_error) kv.push(['失败', `${c.probe_failures || 0}${c.lost_reason ? ' · ' + esc(c.lost_reason) : ''}${c.last_error ? ' · ' + esc(c.last_error) : ''}`]);
+  if (c.submitted) kv.push(['提交', fmtAgo(c.submitted) + ' 前']);
+  if (c.started) kv.push(['启动', c.started === c.submitted ? '同提交' : fmtAgo(c.started) + ' 前']);
+  if (c.expires_at) kv.push(['到期', fmtClock(c.expires_at)]);
+  if (c.queue_latency_s) kv.push(['排队', fmtDur(c.queue_latency_s)]);
+  if (c.failure_reason || c.probe_failures || c.lost_reason || c.last_error) kv.push(['失败', `${c.failure_reason ? esc(c.failure_reason) : (c.probe_failures || 0)}${c.lost_reason && !c.failure_reason ? ' · ' + esc(c.lost_reason) : ''}${c.last_error && !c.failure_reason ? ' · ' + esc(c.last_error) : ''}`]);
   let trio;
   if (c.kind === 'resident') {
     const rd = c.readiness || {};
@@ -1047,9 +1081,11 @@ function poolCardHtml(c) {
   }
   budgetParts.push(`排队 ${fmtDur(c.queue_latency_s)}`);
   let actions = '';
-  if (ctl.takeover) actions += '<button class="act" data-act="takeover">接班</button>';
-  if (ctl.sentinel) actions += `<button class="act" data-act="sentinel">${c.sentinel ? '关哨兵' : '开哨兵'}</button>`;
-  if (ctl.stop) actions += '<button class="act ghost" data-act="stop">停租约</button>';
+  if (!opts.history) {
+    if (ctl.takeover) actions += '<button class="act" data-act="takeover">接班</button>';
+    if (ctl.sentinel) actions += `<button class="act" data-act="sentinel">${c.sentinel ? '关哨兵' : '开哨兵'}</button>`;
+    if (ctl.stop) actions += '<button class="act ghost" data-act="stop">停租约</button>';
+  }
   return `<div class="pool-card" data-pool="${esc(c.provider)}" data-lease="${esc(c.id)}">
     <div class="pc-head">
       <b>${esc(c.account || c.backend || c.name)}</b>
@@ -1073,9 +1109,21 @@ function renderPools(agg) {
   const leased = providers.filter(p => p.kind !== 'resident');
   const resident = providers.filter(p => p.kind === 'resident');
   const colHtml = (p) => {
-    const cards = p.leases || [];
-    let html = `<div class="pool-col"><h3>${esc(p.provider)} <span class="hint">${esc(p.kind || '')}</span>${p.stale ? pill('状态过期', 'bad') : ''}<span class="hint">${cards.length} 条</span></h3>`;
-    html += cards.length ? cards.map(poolCardHtml).join('') : '<div class="hint">暂无在场后端</div>';
+    const all = p.leases || [];
+    const cur = Array.isArray(p.current_leases) ? p.current_leases : all;
+    const hist = Array.isArray(p.history_leases) ? p.history_leases : [];
+    const counts = p.lease_counts || {};
+    const tally = [`当前 ${cur.length}`];
+    if (counts.active != null) tally.push(`active ${counts.active}`);
+    if (hist.length) tally.push(`历史 ${hist.length}`);
+    let html = `<div class="pool-col"><h3>${esc(p.provider)} <span class="hint">${esc(p.kind || '')}</span>${p.stale ? pill('状态过期', 'bad') : ''}<span class="hint">${tally.join(' · ')}</span></h3>`;
+    html += cur.length ? cur.map(c => poolCardHtml(c)).join('') : '<div class="hint">暂无在场后端</div>';
+    if (hist.length) {
+      html += `<details class="advanced"><summary>历史 ${hist.length} 条（lost/stopped 折叠）</summary>`
+        + '<div class="pool-grid" style="margin-top:8px">'
+        + hist.slice(0, 50).map(c => poolCardHtml(c, { history: true })).join('')
+        + '</div></details>';
+    }
     const evs = p.events || [];
     if (evs.length) {
       html += '<table class="slog"><tr><th>时</th><th>后端</th><th>事件</th></tr>' + evs.slice(-8).map(e =>
@@ -1103,7 +1151,128 @@ function renderPools(agg) {
 
 async function refreshPools() {
   renderPools(await api('/api/pools'));
+  await refreshCredentialAccounts().catch(() => {});
 }
+
+// —— 平台账号凭据：列表只显示用户名 + 状态；密钥不回显、不落页面 ——
+// 平台名来自 /api/pools 的 account_providers（本文件不写死 provider 字面量）。
+function credProvider() {
+  const agg = state.poolsAgg || {};
+  const list = agg.account_providers || [];
+  const saved = state.credProvider;
+  if (saved && list.includes(saved)) return saved;
+  return list[0] || '';
+}
+function credPill(a) {
+  if (!a.enabled) return pill('已禁用', 'dim');
+  return a.credential_ok ? pill('可用', 'ok') : pill('缺凭据', 'bad');
+}
+function renderCredentialAccounts() {
+  const box = $('#credList');
+  if (!box) return;
+  const prov = credProvider();
+  $('#credTitle').textContent = prov ? prov + ' 凭据' : '账号凭据';
+  const sel = $('#credProv');
+  const list = (state.poolsAgg || {}).account_providers || [];
+  const keep = sel.value;
+  sel.innerHTML = list.map(x => `<option value="${esc(x)}">${esc(x)}</option>`).join('');
+  if (list.includes(keep)) sel.value = keep; else if (prov) sel.value = prov;
+  $('#credAdd').hidden = !prov;
+  const rows = state.credAccounts || [];
+  if (!prov) { box.innerHTML = '<div class="hint">暂无可管理凭据的平台。</div>'; return; }
+  if (!rows.length) { box.innerHTML = '<div class="hint">还没有账号。</div>'; return; }
+  box.innerHTML = rows.map(a => `<div class="pool-card" data-cred="${esc(a.slug)}">
+    <div class="pc-head">
+      <b>${esc(a.username)}</b>${credPill(a)}
+      <span class="pc-id">${esc(a.slug)}</span>
+    </div>
+    <div class="pc-actions">
+      <button class="act" data-cred-act="toggle">${a.enabled ? '禁用' : '启用'}</button>
+      <button class="act" data-cred-act="test">校验</button>
+      <button class="act ghost" data-cred-act="delete">删除</button>
+    </div>
+  </div>`).join('');
+}
+async function refreshCredentialAccounts() {
+  const prov = credProvider();
+  if (!prov) { state.credAccounts = []; renderCredentialAccounts(); return; }
+  const snap = await api('/api/pools/' + encodeURIComponent(prov));
+  state.credProvider = prov;
+  state.credAccounts = snap.accounts || [];
+  renderCredentialAccounts();
+}
+function readFileText(file) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result || ''));
+    r.onerror = () => reject(new Error('读取文件失败'));
+    r.readAsText(file);
+  });
+}
+async function addCredentialAccount() {
+  const prov = credProvider();
+  const out = $('#credAddResult');
+  if (!prov) return;
+  const body = { username: $('#credUser').value.trim(), key: $('#credKey').value, slug: $('#credSlug').value.trim() };
+  const files = $('#credFile').files;
+  try {
+    if (files && files[0]) body.kaggle_json = await readFileText(files[0]);
+    if (!body.username && !body.kaggle_json) throw new Error('填 username+key 或选择凭据 JSON 文件');
+    out.textContent = '校验中…'; out.className = 'hint';
+    try {
+      const res = await api('/api/pools/' + encodeURIComponent(prov) + '/accounts', { method: 'POST', body });
+      out.textContent = `已保存 ${res.username}（${res.slug}）`;
+      out.className = 'hint ok';
+      $('#credUser').value = ''; $('#credSlug').value = '';
+      toast('已添加账号 ' + res.slug);
+    } catch (e) {
+      const d = e.data || {};
+      out.textContent = (d.error || e.message) + (d.detail ? ` · ${d.detail}` : '');
+      out.className = 'hint err';
+      return;
+    }
+    await refreshCredentialAccounts(); await refreshPools();
+  } catch (e) {
+    out.textContent = e.message; out.className = 'hint err';
+  } finally {
+    // 密钥在成功/失败/异常三条路径都不留在输入框。
+    $('#credKey').value = '';
+    $('#credFile').value = '';
+  }
+}
+async function credentialAction(slug, act) {
+  const prov = credProvider();
+  const a = (state.credAccounts || []).find(x => x.slug === slug);
+  if (!prov || !a) return;
+  const url = '/api/pools/' + encodeURIComponent(prov) + '/accounts/' + encodeURIComponent(slug);
+  try {
+    if (act === 'toggle') {
+      await api(url + '/toggle', { method: 'POST', body: { enabled: !a.enabled } });
+      toast((a.enabled ? '已禁用 ' : '已启用 ') + slug);
+    } else if (act === 'test') {
+      const r = await api(url + '/test', { method: 'POST', body: {} });
+      toast(r.ok ? slug + ' 校验通过' : slug + ' 校验失败' + (r.detail ? ' · ' + r.detail : ''), !r.ok);
+    } else if (act === 'delete') {
+      if (!confirm('删除账号 ' + slug + '？凭据文件一并删除')) return;
+      await api(url, { method: 'DELETE' });
+      toast('已删除 ' + slug);
+    }
+    await refreshCredentialAccounts(); await refreshPools();
+  } catch (e) { toast(e.message, true); }
+}
+$('#credRefresh').addEventListener('click', () => refreshCredentialAccounts().catch(e => toast(e.message, true)));
+$('#credProv').addEventListener('change', () => {
+  state.credProvider = $('#credProv').value;
+  refreshCredentialAccounts().catch(e => toast(e.message, true));
+});
+$('#credAddBtn').addEventListener('click', addCredentialAccount);
+$('#credList').addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-cred-act]');
+  if (!btn) return;
+  const card = btn.closest('[data-cred]');
+  if (card) credentialAction(card.dataset.cred, btn.dataset.credAct);
+});
+
 async function poolAction(provider, lease, act) {
   const labels = { stop: '停租约', takeover: '接班让位', sentinel: '切换哨兵' };
   if (!confirm(`${labels[act]}？\n池 ${provider} / 租约 ${lease}`)) return;
