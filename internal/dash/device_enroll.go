@@ -73,7 +73,7 @@ func (c *Collector) handleEnrollGenerate(w http.ResponseWriter, r *http.Request)
 		"name": rec.Name, "provider": rec.Provider, "profile": rec.Profile,
 		"agents": rec.Agents, "max_concurrent": rec.MaxConcurrent,
 		"expires_at": rec.ExpiresAt,
-		"commands":   enrollCommands(base, code, rec.Profile, rec.Name, c.cfg.EnrollDockerImage),
+		"commands":   enrollCommands(base, code, rec.Profile, rec.Name, c.cfg.EnrollDockerImage, rec.Roots),
 		"note":       "注册码只显示这一次；兑换后即失效。",
 	})
 }
@@ -362,9 +362,12 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, v any, max int64) er
 	return json.NewDecoder(r.Body).Decode(v)
 }
 
-// enrollCommands 生成三个部署形态的设备侧命令。码只出现在返回给管理员的
+// enrollCommands 生成设备侧部署命令（按平台分 tab）。码只出现在返回给管理员的
 // 一次性视图里；命令文本不落盘、不进审计。
-func enrollCommands(base, code, profile, name, dockerImage string) []map[string]string {
+//
+// 注册码绑定 profile：profile=windows 时 Windows 命令排在第一（默认选中），
+// 因为该码的兑换会按 profile 写 Windows 策略（roots 为 C:\... 绝对路径）。
+func enrollCommands(base, code, profile, name, dockerImage string, roots []string) []map[string]string {
 	base = strings.TrimRight(base, "/")
 	if base == "" {
 		base = "https://code.stickland.top"
@@ -378,11 +381,20 @@ func enrollCommands(base, code, profile, name, dockerImage string) []map[string]
 	docker := "docker run -d --name " + shellQuote(container) + " --restart unless-stopped --network host -v /work:/work" +
 		" -e BRIDGE_ENROLL_IN_CONTAINER=1 -e BRIDGE_ENROLL_CODE=" + shellQuote(code) +
 		" -e BRIDGE_ENROLL_SERVER=" + shellQuote(base) + " " + shellQuote(dockerImageFor(dockerImage)) + " bridge enroll"
-	return []map[string]string{
+	cmds := []map[string]string{
 		{"id": "linux", "label": "Linux", "command": shell, "note": note},
-		{"id": "wsl2", "label": "WSL2", "command": shell, "note": "Windows 请用 WSL2（需启用 systemd）或 Docker；不要在 PowerShell 直接执行。"},
+		{"id": "wsl2", "label": "WSL2", "command": shell, "note": "WSL2 需要启用 systemd；原生 Windows 云桌面不需要 WSL2，直接用 Windows tab（管理员 PowerShell）。"},
 		{"id": "docker", "label": "Docker", "command": docker, "note": "容器内直接运行 serve（profile 只影响 Linux/WSL2 安装方式）；查看日志：docker logs -f " + container + "；容器已存在时先确认再 docker rm -f " + container},
 	}
+	win := map[string]string{
+		"id": "windows", "label": "Windows (PowerShell)",
+		"command": enrollWindowsCommand(base, code, roots),
+		"note":    "在「管理员 PowerShell」里粘一行即可：设置 BRIDGE_ENROLL_CODE/BRIDGE_ENROLL_SERVER → 从官方 release 下载 install-bridge.ps1 → 它再下载 bridge.exe 并用同名 .sha256 校验（不匹配即中止）→ 兑换注册码（等价 bridge enroll -force 的兑换/覆盖语义）→ 写 ACL 保护的 token → 注册计划任务 bridge-serve（AtStartup/SYSTEM）并启动 serve。日志：C:\\ProgramData\\bridge\\serve.log；已有 token 会复用，设备已在 UI 删除后重装请给脚本加 -ForceEnroll。",
+	}
+	if profile == enroll.ProfileWindows {
+		return append([]map[string]string{win}, cmds...)
+	}
+	return append(cmds, win)
 }
 
 func dockerImageFor(img string) string {
@@ -390,6 +402,38 @@ func dockerImageFor(img string) string {
 		return "bridge-executor:latest"
 	}
 	return strings.TrimSpace(img)
+}
+
+// windowsInstallScriptURL 是 LANE-4841 发布的 Windows 安装脚本（官方 release 资产）。
+const windowsInstallScriptURL = "https://github.com/stickland1101/bridge/releases/latest/download/install-bridge.ps1"
+
+// enrollWindowsCommand 生成一条可直接粘进「管理员 PowerShell」的单行命令：
+//
+//	$env:BRIDGE_ENROLL_CODE / $env:BRIDGE_ENROLL_SERVER → 下载 install-bridge.ps1 → 执行
+//
+// 实际的 bridge.exe 下载 + SHA-256 校验、注册码兑换、token ACL、计划任务安装与
+// serve 启动都在 install-bridge.ps1 里（就是 4841 的 Windows serve 契约），本函数
+// 只负责注入 code/server（以及策略里的 roots，保证 serve 侧的 -roots 与控制面策略
+// 一致），所以必须按 PowerShell 单引号字面量安全转义。
+func enrollWindowsCommand(base, code string, roots []string) string {
+	cmd := "$ErrorActionPreference='Stop'; " +
+		"$env:BRIDGE_ENROLL_CODE=" + psQuote(code) + "; " +
+		"$env:BRIDGE_ENROLL_SERVER=" + psQuote(base) + "; " +
+		"$p=Join-Path $env:TEMP 'install-bridge.ps1'; " +
+		"Invoke-WebRequest " + psQuote(windowsInstallScriptURL) + " -OutFile $p -UseBasicParsing; " +
+		"& $p"
+	if len(roots) > 0 {
+		// 不传的话安装器会按“调用者 %TEMP%”取第二个 root，与策略里的
+		// C:\Windows\Temp 不一致，/v1/fs 会一边允许一边 403。
+		cmd += " -Roots " + psQuote(strings.Join(roots, ","))
+	}
+	return cmd
+}
+
+// psQuote 把任意字符串包成 PowerShell 单引号字面量：内部单引号双写。
+// 保证 code/server 不能闭合引号注入额外语句。
+func psQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
 }
 
 func shellQuote(s string) string {

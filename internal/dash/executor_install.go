@@ -39,7 +39,8 @@ const (
 
 // executorBuiltinDoc 是镜像内 executor.yaml 的只读快照：没有运行时配置时
 // 页面展示它，保存后才在契约目录生成文件。内容与 colab-lab 仓库里的
-// executor.yaml 保持一致（default/agents/mcp/skills/pi-plus 五个 profile）。
+// executor.yaml 保持一致（default/agents/mcp/skills/pi-plus 五个 profile，
+// 加上本仓新增的 windows：exe 执行端单元随 windows profile 一起可选）。
 const executorBuiltinDoc = `{
   "default_profile": "default",
   "profiles": {
@@ -95,6 +96,17 @@ const executorBuiltinDoc = `{
       "description": "pi + executor-probe skill（三级渐进披露）",
       "mcp": [],
       "skills": [{"dir": "skills/executor-probe", "enabled": true}]
+    },
+    "windows": {
+      "agents": [{"manifest": "agents/pi.json"}],
+      "artifacts": [
+        {"manifest": "artifacts/pi-acp-pkg.json"},
+        {"enabled": true, "manifest": "artifacts/bridge-windows-amd64.json"}
+      ],
+      "default_model": "pi/1.8.0",
+      "description": "Windows 原生 exe 执行端（bridge.exe + pi；exe 单元由 PowerShell 安装器校验安装）",
+      "mcp": [],
+      "skills": []
     }
   },
   "version": 1,
@@ -168,6 +180,9 @@ func defaultExecutorCatalog() []execCatalogItem {
 			Description: "Codex ACP（显式 opt-in）", Source: "builtin", Available: true},
 		{Key: "artifacts/pi-acp-pkg.json", Name: "pi-acp-pkg", Section: "artifacts", Manifest: "artifacts/pi-acp-pkg.json",
 			Description: "pi ACP 工件（必需）", Required: true, EnabledDefault: true, Source: "builtin", Available: true},
+		{Key: "artifacts/bridge-windows-amd64.json", Name: "bridge-exe", Section: "artifacts", Manifest: "artifacts/bridge-windows-amd64.json",
+			Description: "Windows 原生执行端 bridge.exe（amd64，带 SHA-256；PowerShell 安装器下载/校验/自启）",
+			Source:      "builtin", Available: true},
 		{Key: "mcp/server-filesystem/server.json", Name: "server-filesystem", Section: "mcp", Manifest: "mcp/server-filesystem/server.json",
 			Description: "官方 filesystem MCP server", Source: "builtin", Available: true},
 		{Key: "mcp/executor-probe/server.json", Name: "executor-probe", Section: "mcp", Manifest: "mcp/executor-probe/server.json",

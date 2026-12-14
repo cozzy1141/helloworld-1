@@ -1,0 +1,15 @@
+{
+  "name": "bridge-windows-amd64",
+  "kind": "artifact",
+  "version": "1",
+  "description": "Windows 原生执行端 bridge.exe（windows/amd64）。安装器下载 exe 并校验 SHA-256 后注册计划任务自启；不监听入站端口。",
+  "platform": "windows/amd64",
+  "installer": "powershell",
+  "installer_manifest": "deploy/windows/install-bridge.ps1",
+  "uninstaller_manifest": "deploy/windows/uninstall-bridge.ps1",
+  "asset": "bridge-windows-amd64.exe",
+  "asset_sha256_sidecar": "bridge-windows-amd64.exe.sha256",
+  "version_manifest": "VERSION",
+  "sha256": "",
+  "enabled": true
+}

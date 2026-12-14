@@ -20,7 +20,8 @@
 
 .PARAMETER EnrollCode
   One-time code from the dash UI. Optional when bridge.token already exists or
-  -Token is supplied.
+  -Token is supplied. Falls back to $env:BRIDGE_ENROLL_CODE (the dash Windows tab
+  command exports it).
 
 .PARAMETER Token
   Existing device token (for recovery when the enrollment code was already
@@ -35,7 +36,9 @@
 
 .PARAMETER Name
   Device name. Normally bound to the enrollment code; pass it explicitly when
-  recovering with -Token and install.json is missing.
+  recovering with -Token and install.json is missing. Falls back to
+  $env:BRIDGE_ENROLL_NAME (for `irm <script> | iex`, which cannot pass
+  parameters).
 
 .PARAMETER Roots
   Comma-separated absolute roots, default "%SystemDrive%\work,%TEMP%".
@@ -72,6 +75,17 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+# The dash "Windows (PowerShell)" tab emits a one-liner that exports
+# BRIDGE_ENROLL_CODE / BRIDGE_ENROLL_SERVER and then runs this script, so honor
+# those variables unless the caller passed the corresponding parameter.
+if (-not $EnrollCode -and $env:BRIDGE_ENROLL_CODE) { $EnrollCode = [string]$env:BRIDGE_ENROLL_CODE }
+if (-not $Name -and $env:BRIDGE_ENROLL_NAME) { $Name = [string]$env:BRIDGE_ENROLL_NAME }
+if (-not $PSBoundParameters.ContainsKey("Server") -and $env:BRIDGE_ENROLL_SERVER) { $Server = [string]$env:BRIDGE_ENROLL_SERVER }
+# Asset source can be an internal mirror (e.g. the CNB OCI build artifact) so
+# real-machine acceptance does not depend on an external release.
+if (-not $PSBoundParameters.ContainsKey("ReleaseBase") -and $env:BRIDGE_RELEASE_BASE) { $ReleaseBase = [string]$env:BRIDGE_RELEASE_BASE }
+if (-not $DownloadUrl -and $env:BRIDGE_DOWNLOAD_URL) { $DownloadUrl = [string]$env:BRIDGE_DOWNLOAD_URL }
 
 function Write-Step([string]$Message) { Write-Host "==> $Message" -ForegroundColor Cyan }
 function Write-Warn([string]$Message) { Write-Host "WARN: $Message" -ForegroundColor Yellow }

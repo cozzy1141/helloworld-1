@@ -91,6 +91,55 @@ main:
               exit 1
             fi
 
+    # Windows 原生 exe 执行端：只交叉编译 + 校验和，不上 GitHub Release、
+    # 不推镜像；产物（exe/sha256/SHA256SUMS/VERSION/安装器）传到 CNB OCI
+    # 制品库（仓库内网制品，不是对外发布）。版本与本次 main 提交对应：
+    # VERSION=7 位短 SHA，与镜像 tag sha-<SHORT7> 同口径。
+    - name: windows-exe-main-push
+      ifModify:
+        - "cmd/**"
+        - "internal/**"
+        - "deploy/windows/**"
+        - "scripts/build-windows.sh"
+        - "go.mod"
+        - "go.sum"
+        - ".cnb.yml"
+      docker:
+        image: golang:1.27
+        volumes:
+          - /go/pkg/mod:copy-on-write
+          - /root/.cache/go-build:copy-on-write
+      lock:
+        key: windows-exe-${CNB_EVENT}-${CNB_BRANCH}
+        expires: 3600
+        timeout: 3600
+        wait: false
+        cancel-in-progress: true
+        cancel-in-wait: true
+      stages:
+        - name: build windows/amd64 exe + sha256
+          timeout: 30m
+          script: |
+            set -eu
+            SHORT7=$(printf '%s' "$CNB_COMMIT_SHORT" | cut -c1-7)
+            VERSION="$SHORT7" ARCHES="amd64" bash scripts/build-windows.sh
+            ( cd dist/windows && sha256sum -c SHA256SUMS )
+            GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet ./...
+        - name: upload windows exe to CNB OCI artifacts (internal, no release)
+          image: ghcr.io/oras-project/oras
+          timeout: 10m
+          script: |
+            set -eu
+            VERSION=$(cat dist/windows/VERSION)
+            echo "$CNB_TOKEN" | oras login "$CNB_OCI_REGISTRY" -u "$CNB_TOKEN_USER_NAME" --password-stdin
+            oras push "${CNB_OCI_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/bridge-windows-exe:${VERSION}" \
+              dist/windows/bridge-windows-amd64.exe \
+              dist/windows/bridge-windows-amd64.exe.sha256 \
+              dist/windows/SHA256SUMS \
+              dist/windows/VERSION \
+              dist/windows/install-bridge.ps1 \
+              dist/windows/uninstall-bridge.ps1
+
   pull_request:
     - name: docker-images-pr-build-only
       imports:
@@ -328,6 +377,66 @@ $:
             echo "$CNB_TOKEN" | oras login "$CNB_OCI_REGISTRY" -u "$CNB_TOKEN_USER_NAME" --password-stdin
             oras push "${CNB_OCI_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/acp-remote:${SHORT7}" \
               acp-remote.tar.gz acp-remote.sha256
+  web_trigger_windows_exe_build:
+    - name: windows-exe-build-manual-web
+      docker:
+        image: golang:1.27
+        volumes:
+          - /go/pkg/mod:copy-on-write
+          - /root/.cache/go-build:copy-on-write
+      stages:
+        - name: build windows/amd64 exe + sha256
+          timeout: 30m
+          script: |
+            set -eu
+            SHORT7=$(printf '%s' "$CNB_COMMIT_SHORT" | cut -c1-7)
+            VERSION="$SHORT7" ARCHES="amd64" bash scripts/build-windows.sh
+            ( cd dist/windows && sha256sum -c SHA256SUMS )
+            GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet ./...
+        - name: upload windows exe to CNB OCI artifacts (internal, no release)
+          image: ghcr.io/oras-project/oras
+          timeout: 10m
+          script: |
+            set -eu
+            VERSION=$(cat dist/windows/VERSION)
+            echo "$CNB_TOKEN" | oras login "$CNB_OCI_REGISTRY" -u "$CNB_TOKEN_USER_NAME" --password-stdin
+            oras push "${CNB_OCI_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/bridge-windows-exe:${VERSION}" \
+              dist/windows/bridge-windows-amd64.exe \
+              dist/windows/bridge-windows-amd64.exe.sha256 \
+              dist/windows/SHA256SUMS \
+              dist/windows/VERSION \
+              dist/windows/install-bridge.ps1 \
+              dist/windows/uninstall-bridge.ps1
+  api_trigger_windows_exe_build:
+    - name: windows-exe-build-manual-api
+      docker:
+        image: golang:1.27
+        volumes:
+          - /go/pkg/mod:copy-on-write
+          - /root/.cache/go-build:copy-on-write
+      stages:
+        - name: build windows/amd64 exe + sha256
+          timeout: 30m
+          script: |
+            set -eu
+            SHORT7=$(printf '%s' "$CNB_COMMIT_SHORT" | cut -c1-7)
+            VERSION="$SHORT7" ARCHES="amd64" bash scripts/build-windows.sh
+            ( cd dist/windows && sha256sum -c SHA256SUMS )
+            GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet ./...
+        - name: upload windows exe to CNB OCI artifacts (internal, no release)
+          image: ghcr.io/oras-project/oras
+          timeout: 10m
+          script: |
+            set -eu
+            VERSION=$(cat dist/windows/VERSION)
+            echo "$CNB_TOKEN" | oras login "$CNB_OCI_REGISTRY" -u "$CNB_TOKEN_USER_NAME" --password-stdin
+            oras push "${CNB_OCI_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/bridge-windows-exe:${VERSION}" \
+              dist/windows/bridge-windows-amd64.exe \
+              dist/windows/bridge-windows-amd64.exe.sha256 \
+              dist/windows/SHA256SUMS \
+              dist/windows/VERSION \
+              dist/windows/install-bridge.ps1 \
+              dist/windows/uninstall-bridge.ps1
   api_trigger_acp_remote_build:
     - name: acp-remote-build-manual-api
       docker:

@@ -101,8 +101,10 @@ specs: dist
 	python3 scripts/update-remote-specs.py --dist dist --spec-dir "$(SPEC_DIR)"
 
 # Windows 原生执行端：只交叉编译 + 校验和，不发布（发布是人工步骤）。
+# ARCHES="amd64" 只出 amd64 产物（main 推送的构建链就走这一档）。
+WINDOWS_ARCHES ?= amd64 arm64
 windows-dist:
-	VERSION=$(VERSION) bash scripts/build-windows.sh
+	VERSION=$(VERSION) ARCHES="$(WINDOWS_ARCHES)" bash scripts/build-windows.sh
 
 # 二进制分发包：bridge + systemd unit（执行端/控制面）+ env 模板 + 安装器。
 # 全部是纯二进制，不依赖 Docker / 容器运行时，也没有任何云厂商启停脚本。

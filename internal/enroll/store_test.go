@@ -100,3 +100,50 @@ func TestLimiter(t *testing.T) {
 		t.Fatal("不同 key 独立")
 	}
 }
+
+// profile=windows 是原生 Windows 云桌面（LANE-4841 契约）：必须被注册码存储接受，
+// 且默认 provider/roots 要落到 Windows 语义（register-windows + C:\ 绝对路径），
+// 否则生成的命令与策略会指向 POSIX 路径。
+func TestValidateParamsWindowsProfile(t *testing.T) {
+	got, err := ValidateParams(Params{Name: "win-desk-1", Profile: ProfileWindows})
+	if err != nil {
+		t.Fatalf("windows profile 应被接受: %v", err)
+	}
+	if got.Profile != ProfileWindows || got.Provider != defaultWindowsProvider {
+		t.Fatalf("windows profile 应默认 provider=windows: %+v", got)
+	}
+	if strings.Join(got.Roots, ",") != `C:\work,C:\Windows\Temp` {
+		t.Fatalf("windows 默认 roots 不对: %+v", got.Roots)
+	}
+
+	// 显式 provider/roots 不被覆盖（盘符与 UNC 都接受）。
+	got, err = ValidateParams(Params{
+		Name: "win-desk-2", Profile: ProfileWindows, Provider: "edge",
+		Roots: []string{`D:\work`, `\\nas\share`, `D:\work`},
+	})
+	if err != nil {
+		t.Fatalf("显式 windows roots 应被接受: %v", err)
+	}
+	if got.Provider != "edge" || strings.Join(got.Roots, ",") != `D:\work,\\nas\share` {
+		t.Fatalf("显式值被改写或未去重: %+v", got)
+	}
+
+	bad := []Params{
+		{Name: "win-bad-1", Profile: ProfileWindows, Roots: []string{"/work"}},
+		{Name: "win-bad-2", Profile: ProfileWindows, Roots: []string{`C:work`}},
+		{Name: "win-bad-3", Profile: ProfileWindows, Roots: []string{`C:\work\..\Windows`}},
+		{Name: "win-bad-4", Profile: ProfileWindows, Roots: []string{"C:\\work\nBRIDGE_TOKEN=x"}},
+		{Name: "lin-bad-1", Roots: []string{`C:\work`}},
+		{Name: "bad-profile", Profile: "wsl2"},
+		{Name: "bad-profile-2", Profile: "Windows"},
+	}
+	for _, p := range bad {
+		if _, err := ValidateParams(p); err == nil {
+			t.Fatalf("应拒绝: %+v", p)
+		}
+	}
+	if _, err := ValidateParams(Params{Name: "bad-profile", Profile: "wsl2"}); err == nil ||
+		!strings.Contains(err.Error(), ProfileWindows) {
+		t.Fatalf("非法 profile 的错误文案应列出 windows: %v", err)
+	}
+}

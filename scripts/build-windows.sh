@@ -2,9 +2,14 @@
 # Build the native Windows bridge binaries and checksums (no publish).
 #
 # Output:
-#   dist/windows/bridge-windows-amd64.exe (+ .sha256)
-#   dist/windows/bridge-windows-arm64.exe (+ .sha256)
+#   dist/windows/bridge-windows-<arch>.exe (+ .sha256 sidecar)
+#   dist/windows/SHA256SUMS          (aggregate of all exe sidecars)
 #   dist/windows/VERSION
+#
+# ARCHES defaults to "amd64 arm64"; CI builds only amd64 on main pushes so the
+# published artifact set is exactly `bridge-windows-amd64.exe` + checksum.
+# VERSION is the version baked into the exe (ldflags main.Version). Main pushes
+# pass the 7-char commit SHA (same convention as the Docker image tags).
 #
 # Release mapping: tag windows-v<version>, assets named bridge-windows-<arch>.exe
 # and .exe.sha256. The installer accepts -Version <tag> (or latest).
@@ -14,12 +19,13 @@ cd "$(dirname "$0")/.."
 
 VERSION="${VERSION:-$(git describe --tags --always --dirty 2>/dev/null || echo dev)}"
 OUT="${OUT:-dist/windows}"
+ARCHES="${ARCHES:-amd64 arm64}"
 mkdir -p "$OUT"
 
-echo "windows-dist: version=$VERSION out=$OUT"
+echo "windows-dist: version=$VERSION out=$OUT arches=$ARCHES"
 printf '%s\n' "$VERSION" > "$OUT/VERSION"
 
-for arch in amd64 arm64; do
+for arch in $ARCHES; do
   echo "  build GOOS=windows GOARCH=$arch"
   CGO_ENABLED=0 GOOS=windows GOARCH="$arch" \
     go build -trimpath -ldflags "-s -w -X main.Version=$VERSION" \
@@ -32,8 +38,14 @@ done
 # consistent asset set (installer + uninstaller + checksums).
 cp deploy/windows/install-bridge.ps1 deploy/windows/uninstall-bridge.ps1 "$OUT/"
 
+# Aggregate checksums: one file the CI job uploads next to the exe. Each line is
+# "<sha256>  <asset name>" so it can be consumed by sha256sum -c or a PowerShell
+# install step without re-deriving the sidecar name.
+( cd "$OUT" && sha256sum bridge-windows-*.exe > SHA256SUMS )
+
 if command -v file >/dev/null 2>&1; then
   file "$OUT"/bridge-windows-*.exe
 fi
 ls -lh "$OUT"
-cat "$OUT"/*.sha256
+cat "$OUT/SHA256SUMS"
+echo "windows-dist: done version=$VERSION"
