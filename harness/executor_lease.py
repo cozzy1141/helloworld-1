@@ -1871,6 +1871,9 @@ class LeaseManager:
         #: _restart_serve 单飞登记：同 lease 已有重启在途时第二个调用立即
         #: 返回 False，不再往同一 kernel 排第二个重启 cell。
         self._restarting_serve: set[str] = set()
+        #: 最近一次重启 bootstrap 的 stdout（仅供 bridge 刷新校验 cred
+        #: install/doctor marker；不落状态、不含凭据值，用完即清）。
+        self._last_restart_stdout: dict[str, str] = {}
         #: warm 接管 staging 时找回 live kernel 的单飞登记（与 _recover 的
         #: allocate_existing + create_session 共用口径，不新建 runtime）。
         self._staging_claiming: set[str] = set()
@@ -3195,6 +3198,60 @@ class LeaseManager:
             summary["outage_s"],
         )
 
+    def _mark_gitcred_capability_fail_closed(
+        self, lease_id: str, exc: BaseException
+    ) -> None:
+        """capability 注入失败时把 active 租约标 degraded+draining（幂等）。
+
+        所有 capability 注入入口（staging 门禁、周期 workspace 同步、刷新准备）
+        共用：只要失败就不能让租约继续以“健康”身份接新会话，否则 bridge 仍会
+        派新会话到缺 helper 的执行端并静默落回 staged PAT。degraded 保持布尔
+        字段，status 仍 active 供探活/轮换；发布经 _update_if 同步。
+        """
+        try:
+            current = self.get(lease_id)
+        except Exception:  # noqa: BLE001 — 状态库暂时读不到时不额外抛
+            return
+        if current.get("status") != LEASE_ACTIVE:
+            return
+        if current.get("capability_fail_closed") and current.get("draining"):
+            return
+        now = self.now()
+        reason = _redact(str(exc), self.relay_token)
+        try:
+            self._update_if(
+                lease_id,
+                LEASE_ACTIVE,
+                degraded=True,
+                draining=True,
+                draining_since=current.get("draining_since") or now,
+                drain_reason="gitcred_capability_missing",
+                capability_fail_closed=True,
+                error="git 凭据 capability fail-closed：" + reason,
+                updated=now,
+            )
+        except Exception:  # noqa: BLE001 — 状态写失败不掩盖原异常
+            pass
+        logger.error(
+            "gitcred_capability_fail_closed lease_id=%s action=drain reason=%s",
+            lease_id,
+            reason,
+        )
+
+    def _scrub_gitcred_after_capability_failure(
+        self, lease_id: str, live: dict, backend_name: str
+    ) -> None:
+        """capability 注入失败时尽力 scrub 旧 staged 副本/store 指针。
+
+        远端 ensure_git_cred_capability 在 helper 缺失时会在写 helper 配置前
+        抛错（旧 staged 仍在）；gate 失败后额外跑一次纯 scrub（只需标准库，
+        不依赖 helper/凭据值），把静默回退到 staged PAT 的路彻底断掉。
+        """
+        try:
+            self.scrub_gitcred_staging(lease_id, live, backend_name=backend_name)
+        except Exception:  # noqa: BLE001 — 清理失败不掩盖 fail-closed 主错误
+            pass
+
     def _inject_gitcred_capability(
         self, lease_id: str, live: dict, *, backend_name: str = ""
     ) -> bool:
@@ -3213,6 +3270,12 @@ class LeaseManager:
         except gitcred_capability.CapabilityUnavailable as exc:
             self._log_gitcred_capability_failure(
                 lease_id, "gitcred_capability_missing", str(exc)
+            )
+            self._mark_gitcred_capability_fail_closed(
+                lease_id, _capability_error(exc)
+            )
+            self._scrub_gitcred_after_capability_failure(
+                lease_id, live, backend_name
             )
             raise _capability_error(exc) from None
         proxy_url = live.get("proxy_url") or ""
@@ -3260,11 +3323,16 @@ class LeaseManager:
                 "gitcred_capability_failed",
                 f"{type(exc).__name__}: {exc}",
             )
-            raise GitCredCapabilityMissing(
+            wrapped = GitCredCapabilityMissing(
                 f"租约 {lease_id} 注入 git 凭据 capability 失败"
                 "（capability-only 不回退 PAT）",
                 "git_credentials_capability_unavailable",
-            ) from None
+            )
+            self._mark_gitcred_capability_fail_closed(lease_id, wrapped)
+            self._scrub_gitcred_after_capability_failure(
+                lease_id, live, backend_name
+            )
+            raise wrapped from None
         fields = gitcred_capability.audit_fields(pairs)
         fields.update({"lease_id": lease_id, "remote": _safe_json(raw)})
         gitcred_capability.log_audit("gitcred_capability_injected", fields)
@@ -3432,9 +3500,15 @@ class LeaseManager:
         if gitcred_capability_enabled(self.cfg):
             # capability-only：没有 staged PAT 可审计。门禁换成「七值齐全 +
             # 注入/scrub 成功」；缺键或注入失败都是 fail-closed，绝不回退旧路径。
-            self._inject_gitcred_capability(
-                lease_id, live, backend_name=backend_name
-            )
+            try:
+                self._inject_gitcred_capability(
+                    lease_id, live, backend_name=backend_name
+                )
+            except GitCredCapabilityMissing as exc:
+                # 兜底：_inject_gitcred_capability 内已标 degraded+draining，
+                # 这里再调一次（幂等），覆盖注入方法被替换/提前抛出的情形。
+                self._mark_gitcred_capability_fail_closed(lease_id, exc)
+                raise
             summary = {
                 "lease_id": lease_id,
                 "mode": gitcred_capability.MODE_CAPABILITY,
@@ -4728,6 +4802,17 @@ class LeaseManager:
                 if rotating:
                     continue
                 try:
+                    refreshed = self._maybe_refresh_bridge(rec, now)
+                except Exception:  # noqa: BLE001 — 刷新失败不能拖垮监控
+                    refreshed = False
+                if refreshed:
+                    try:
+                        rec = self.get(rec["id"])
+                    except Exception:  # noqa: BLE001
+                        continue
+                    if rec.get("status") != LEASE_ACTIVE or rec.get("draining"):
+                        continue
+                try:
                     self._probe_active(rec, now)
                 except Exception:  # noqa: BLE001 — 探活失败不能拖垮监控
                     pass
@@ -5193,6 +5278,8 @@ class LeaseManager:
             if rc != 0 or _marker(stdout or "", "__BRIDGE_BOOTSTRAP__") != "ok":
                 _record("failed", f"bootstrap_rc={rc}")
                 return False
+            with self._lock:
+                self._last_restart_stdout[lease_id] = str(stdout or "")
             alive, err, _runtime_alive = self._probe_once(
                 live.get("proxy_url") or "",
                 live.get("proxy_token") or "",
@@ -5248,6 +5335,8 @@ class LeaseManager:
             )
             if rc != 0 or _marker(stdout or "", "__BRIDGE_BOOTSTRAP__") != "ok":
                 return False
+            with self._lock:
+                self._last_restart_stdout[lease_id] = str(stdout or "")
             alive, _err, _runtime_alive = self._probe_once(
                 live.get("proxy_url") or "",
                 live.get("proxy_token") or "",
@@ -5312,6 +5401,328 @@ class LeaseManager:
         finally:
             self._forget(threading.current_thread())
 
+    def _capability_health_drift(self, doc: dict[str, Any] | None) -> str:
+        """镜像 bridge checkLaneCredPlane：从 /v1/health 判断执行端是否够新。
+
+        旧执行端不报 bridge_version / cred_plane / cred_helper（omitempty），
+        这正是“旧租约一直跑旧 bridge、helper 不存在”的静默情形。返回空串
+        表示 capability 就绪；否则返回可分类的短原因（无任何凭据值）。
+        """
+        if not isinstance(doc, dict):
+            return ""
+        version = str(doc.get("bridge_version") or "").strip()
+        if not version:
+            return "bridge_version_missing"
+        plane = doc.get("cred_plane")
+        features = [str(x) for x in plane] if isinstance(plane, (list, tuple)) else []
+        if "dispatch-env" not in features:
+            return "cred_plane_missing_dispatch_env"
+        if not bool(doc.get("cred_helper")):
+            return "cred_helper_missing"
+        return ""
+
+    def _mark_bridge_refresh_failed(
+        self,
+        lease_id: str,
+        rec: dict[str, Any],
+        reason: str,
+        *,
+        drift: str = "",
+        attempted_at: float | None = None,
+    ) -> None:
+        """刷新失败 → 显式 fail-closed：标记 degraded + draining。
+
+        旧租约刷新不成功时不能继续以“健康”身份接新会话，否则 bridge 仍会
+        把 lane 派到旧 bridge/缺 helper 的执行端并静默落回 staged 凭据。
+        degraded 保持布尔字段（不是 status），draining 让调度器停接新会话，
+        租约仍 active 供探活/轮换收尾。所有写经 _update_if 以同步发布视图。
+        """
+        ts = self.now() if attempted_at is None else attempted_at
+        reason = _redact(reason or "refresh_failed", self.relay_token)
+        current = dict(rec)
+        try:
+            current = self.get(lease_id)
+        except Exception:  # noqa: BLE001 — 状态库暂时读不到时退回旧 rec
+            pass
+        if current.get("status") != LEASE_ACTIVE:
+            return
+        fields: dict[str, Any] = {
+            "degraded": True,
+            "draining": True,
+            "draining_since": current.get("draining_since") or ts,
+            "drain_reason": "bridge_refresh_failed",
+            "bridge_refresh_state": "failed",
+            "bridge_refresh_error": reason,
+            "bridge_refresh_attempted_at": ts,
+            "bridge_refresh_from": current.get("bridge_sha256"),
+            "bridge_refresh_to": str(getattr(self.cfg, "bridge_sha256", "") or ""),
+            "error": "bridge_refresh_failed: " + reason,
+            "updated": ts,
+        }
+        if drift:
+            fields["bridge_refresh_drift"] = drift
+        logger.error(
+            "lease_bridge_refresh_failed lease_id=%s action=drain fail_closed=1 "
+            "drift=%s from=%s to=%s reason=%s",
+            lease_id,
+            drift or "unknown",
+            current.get("bridge_sha256"),
+            fields["bridge_refresh_to"],
+            reason,
+        )
+        try:
+            self._update_if(lease_id, LEASE_ACTIVE, **fields)
+        except Exception:  # noqa: BLE001 — 刷新失败路径不能把 monitor 拖崩
+            pass
+
+    def _prime_gitcred_capability_for_refresh(
+        self, lease_id: str, live: dict[str, Any], backend_name: str
+    ) -> tuple[bool, str]:
+        """刷新 bridge 前先把 capability 七值注入 kernel 并 scrub staged。
+
+        旧租约的 helper 还没安装，所以这里用 require_helper=False：先校验
+        七值、把 env 放进 kernel、删除 staged 副本并改 helper 指针，再让
+        bootstrap 下载新 bridge + `cred install` 安装 helper，最后 capability
+        门禁以 helper 已就绪通过。缺键/注入失败直接 fail-closed，绝不调用
+        旧 PAT 预同步路径。
+        """
+        try:
+            pairs = gitcred_capability.collect()
+        except gitcred_capability.CapabilityUnavailable as exc:
+            self._log_gitcred_capability_failure(
+                lease_id, "gitcred_capability_missing", str(exc)
+            )
+            self._scrub_gitcred_after_capability_failure(
+                lease_id, live, backend_name
+            )
+            return False, "capability_missing:" + _redact(str(exc))
+        kernel_id = str(live.get("kernel_id") or "")
+        if not kernel_id:
+            self._log_gitcred_capability_failure(
+                lease_id, "gitcred_capability_skip", "reason=no-live-kernel"
+            )
+            return False, "capability_no_live_kernel"
+        code = gitcred_capability.injection_code(pairs, require_helper=False)
+        secrets = [self.relay_token, *[str(v) for v in pairs.values()]]
+        try:
+            stdout, stderr, rc = self.execute_code(
+                live.get("proxy_url") or "",
+                live.get("proxy_token") or "",
+                kernel_id,
+                code,
+                timeout=60,
+                access_token=live.get("access_token") or live.get("token") or "",
+                endpoint=live.get("endpoint") or "",
+            )
+            if rc != 0:
+                raise RuntimeError(
+                    f"capability-refresh rc={rc} {(_e_or(stderr, stdout))[-200:]}"
+                )
+            raw = _marker(stdout or "", LEASE_CAPABILITY_MARKER)
+        except Exception as exc:  # noqa: BLE001
+            text = _redact(f"{type(exc).__name__}: {exc}", *secrets)
+            self._log_gitcred_capability_failure(
+                lease_id, "gitcred_capability_failed", text
+            )
+            return False, "capability_prime_failed:" + text
+        fields = gitcred_capability.audit_fields(pairs)
+        fields.update(
+            {
+                "lease_id": lease_id,
+                "require_helper": False,
+                "backend": backend_name,
+                "remote": _safe_json(raw),
+            }
+        )
+        gitcred_capability.log_audit("gitcred_capability_refresh_primed", fields)
+        return True, ""
+
+    def _verify_bridge_refresh_stdout(self, stdout: str) -> str:
+        """capability 模式下校验刷新 bootstrap 的 cred 安装/就绪/doctor marker。
+
+        只对显式出现的 marker 判失败（旧 bridge 无 cred 子命令 → state
+        degraded；缺 helper → ready=false；doctor rc!=0 → ok=false）。旧 boot
+        未打印 marker 时由后续 /v1/health 的 bridge_version/cred_plane/
+        cred_helper 门禁兜底。
+        """
+        install = _safe_json(_marker(stdout or "", "__BRIDGE_CRED_INSTALL__"))
+        if isinstance(install, dict):
+            state = str(install.get("state") or "")
+            if state != "installed":
+                return "cred_install_degraded:" + str(
+                    install.get("reason") or install.get("rc") or "unknown"
+                )
+        readiness = _safe_json(_marker(stdout or "", "__BRIDGE_CRED_READINESS__"))
+        if isinstance(readiness, dict) and readiness.get("ready") is False:
+            return "cred_readiness_failed"
+        doctor = _safe_json(_marker(stdout or "", "__BRIDGE_CRED_DOCTOR__"))
+        if isinstance(doctor, dict) and doctor.get("ok") is False:
+            return "cred_doctor_failed"
+        gitcred = _safe_json(_marker(stdout or "", "__BRIDGE_GITCRED__"))
+        if (
+            isinstance(gitcred, dict)
+            and gitcred.get("mode")
+            and str(gitcred.get("mode")) != "capability"
+        ):
+            return "gitcred_mode_not_capability"
+        return ""
+
+    def _maybe_refresh_bridge(
+        self,
+        rec: dict[str, Any],
+        now: float,
+        *,
+        health_doc: dict[str, Any] | None = None,
+    ) -> bool:
+        """artifact sha 漂移/capability 健康面不够新时刷新旧租约 bridge。
+
+        根因：ensure_bridge()/cred install 只在 bootstrap 模板里跑一次；控制面
+        _refresh_bridge_sha() 更新 lease_config.bridge_sha256 后，活着的旧租约
+        从不再校验，一直跑旧二进制（缺 cred 子命令/缺 helper）。这里在 monitor
+        探活前复用 _restart_serve（有界、单飞、恒 include_blocking_wait=False）
+        重跑 bootstrap 完成下载 + cred install；capability 模式下先注入七值并
+        scrub staged，再校验 cred marker 与 /v1/health 的 capability 字段。
+        任一步失败都标 degraded+draining（不回退 staged，不静默当健康）。
+
+        返回 True 表示本轮已采取动作（成功刷新或失败转 draining）；False 表示
+        无需刷新/已有重启在途。
+        """
+        lease_id = rec.get("id") or ""
+        if not lease_id or rec.get("status") != LEASE_ACTIVE:
+            return False
+        if rec.get("draining") or rec.get("bridge_refresh_state") == "failed":
+            return False
+        cfg = self._lease_cfg(rec)
+        capability = gitcred_capability_enabled(self.cfg)
+        desired = str(getattr(self.cfg, "bridge_sha256", "") or "").strip().lower()
+        actual = str(rec.get("bridge_sha256") or "").strip().lower()
+        drift = ""
+        doc = health_doc
+        if desired and actual != desired:
+            drift = "bridge_sha_drift"
+        elif capability and self._serve_surface_available(cfg.name):
+            if doc is None:
+                _avail, doc = self._serve_health_doc(cfg.name)
+            why = self._capability_health_drift(doc)
+            if why:
+                drift = "capability_health:" + why
+        if not drift:
+            return False
+        with self._lock:
+            if lease_id in self._restarting_serve:
+                return False
+            live = dict(self._live.get(lease_id) or {})
+        if not live:
+            if capability:
+                self._mark_bridge_refresh_failed(
+                    lease_id, rec, "no_live_kernel", drift=drift, attempted_at=now
+                )
+                return True
+            return False
+        if capability:
+            ok, why = self._prime_gitcred_capability_for_refresh(
+                lease_id, live, cfg.name
+            )
+            if not ok:
+                self._mark_bridge_refresh_failed(
+                    lease_id, rec, why, drift=drift, attempted_at=now
+                )
+                return True
+        with self._lock:
+            self._last_restart_stdout.pop(lease_id, None)
+        account = str(rec.get("account") or "")
+        try:
+            token = live.get("token") or (self.token_for(account) if account else "")
+        except Exception:  # noqa: BLE001 — token_for 失败交给 restart 的异常路径
+            token = live.get("token") or ""
+        try:
+            ok = self._restart_serve(lease_id, rec, live, token)
+        except Exception as exc:  # noqa: BLE001
+            ok = False
+            restart_error = _redact(f"{type(exc).__name__}: {exc}", self.relay_token)
+        else:
+            restart_error = ""
+        with self._lock:
+            stdout = self._last_restart_stdout.pop(lease_id, "")
+        if not ok:
+            if not restart_error:
+                try:
+                    restart_error = str(
+                        self.get(lease_id).get("restart_serve_error") or ""
+                    )
+                except Exception:  # noqa: BLE001
+                    restart_error = ""
+            self._mark_bridge_refresh_failed(
+                lease_id,
+                rec,
+                restart_error or "restart_serve_failed",
+                drift=drift,
+                attempted_at=now,
+            )
+            return True
+        if capability:
+            why = self._verify_bridge_refresh_stdout(stdout)
+            if why:
+                self._mark_bridge_refresh_failed(
+                    lease_id, rec, why, drift=drift, attempted_at=now
+                )
+                return True
+        health_version = ""
+        if capability and self._serve_surface_available(cfg.name):
+            _avail, doc = self._serve_health_doc(cfg.name)
+            if not doc:
+                self._mark_bridge_refresh_failed(
+                    lease_id,
+                    rec,
+                    "health_unreachable_after_refresh",
+                    drift=drift,
+                    attempted_at=now,
+                )
+                return True
+            why = self._capability_health_drift(doc)
+            if why:
+                self._mark_bridge_refresh_failed(
+                    lease_id,
+                    rec,
+                    "health_not_capable_after_refresh:" + why,
+                    drift=drift,
+                    attempted_at=now,
+                )
+                return True
+            health_version = str(doc.get("bridge_version") or "").strip()
+        ts = self.now()
+        fields: dict[str, Any] = {
+            "bridge_sha256": desired or rec.get("bridge_sha256") or "",
+            "bridge_refresh_state": "succeeded",
+            "bridge_refresh_error": None,
+            "bridge_refresh_drift": drift,
+            "bridge_refresh_from": rec.get("bridge_sha256"),
+            "bridge_refresh_to": desired,
+            "bridge_refresh_attempted_at": now,
+            "bridge_refreshed_at": ts,
+            "probe_failures": 0,
+            "degraded": False,
+            "error": None,
+            "updated": ts,
+        }
+        if health_version:
+            fields["bridge_version"] = health_version
+        updated = self._update_if(lease_id, LEASE_ACTIVE, **fields)
+        logger.info(
+            "lease_bridge_refreshed lease_id=%s drift=%s from=%s to=%s "
+            "version=%s mode=%s updated=%s",
+            lease_id,
+            drift,
+            rec.get("bridge_sha256"),
+            desired,
+            health_version or "-",
+            gitcred_capability.mode(self.cfg),
+            bool(updated),
+        )
+        if capability:
+            self._note_gitcred_capability_ok(lease_id)
+        return True
+
     def _probe_active(self, rec: dict[str, Any], now: float) -> None:
         """周期探活：lease 说 active，但远端 serve 可能已经消失。
 
@@ -5325,6 +5736,13 @@ class LeaseManager:
         不走 serve 重启，计数到阈值后才轮换租约。
         """
         lease_id = rec["id"]
+        try:
+            if self._maybe_refresh_bridge(rec, now):
+                rec = self.get(lease_id)
+                if rec.get("status") != LEASE_ACTIVE or rec.get("draining"):
+                    return
+        except Exception:  # noqa: BLE001 — 刷新失败不能拖垮探活主循环
+            pass
         interval = float(
             getattr(self.cfg, "probe_interval_s", PROBE_INTERVAL_S) or PROBE_INTERVAL_S
         )
@@ -5374,15 +5792,23 @@ class LeaseManager:
                         rec.get("account") or "",
                         ok_n,
                     )
-                self._update_if(
-                    lease_id,
-                    LEASE_ACTIVE,
-                    last_probe_at=self.now(),
-                    updated=self.now(),
-                    probe_failures=0,
-                    degraded=False,
-                    error=None,
+                probe_fields: dict[str, Any] = {
+                    "last_probe_at": self.now(),
+                    "updated": self.now(),
+                    "probe_failures": 0,
+                }
+                fail_closed = (
+                    rec.get("bridge_refresh_state") == "failed"
+                    or bool(rec.get("capability_fail_closed"))
+                    or rec.get("drain_reason")
+                    in ("bridge_refresh_failed", "gitcred_capability_missing")
                 )
+                if not fail_closed:
+                    # 刷新失败/capability fail-closed 的租约即便探活活着也不
+                    # 能清 degraded/error，否则发布视图又变回“健康”。
+                    probe_fields["degraded"] = False
+                    probe_fields["error"] = None
+                self._update_if(lease_id, LEASE_ACTIVE, **probe_fields)
                 survival_log.record(
                     "colab", account, lease_id, survival_log.EVENT_ALIVE, {}, ts=self.now()
                 )
