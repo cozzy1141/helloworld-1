@@ -339,6 +339,20 @@ func (s *LeaseSession) KeepAlive(ctx context.Context, interval time.Duration, lo
 				if logf != nil {
 					logf("cred-lease: renewal refused: %v", err)
 				}
+				// The watcher is about to stop, so the lease has no keeper.
+				// Revoke now instead of leaving the capability alive until
+				// max_expires_at; end is idempotent and uses a detached
+				// context so a refused renewal still reaches the broker.
+				endCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				n, eerr := s.End(endCtx, "lease-renew-failed")
+				cancel()
+				if logf != nil {
+					if eerr != nil {
+						logf("cred-lease: revoke after renewal failure: %v", eerr)
+					} else {
+						logf("cred-lease: revoked after renewal failure, revoked=%d", n)
+					}
+				}
 				return err
 			}
 			if logf != nil {

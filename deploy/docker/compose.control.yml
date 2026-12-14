@@ -9,8 +9,9 @@
 #   sudo docker compose -f deploy/docker/compose.control.yml down
 #
 # 设计原则
-# - 一个镜像 bridge-control:local，9 个常驻 service + 1 个 profile 内的 cred-broker，
-#   只换 command/entrypoint，不换镜像。cred-broker 默认不随 `up -d` 启动。
+# - 一个镜像 bridge-control:local，9 个常驻 service + 2 个 profile 内的凭据服务
+#   （cred-broker、cred-lease），只换 command/entrypoint，不换镜像。两者默认都
+#   不随 `up -d` 启动；cred-lease 只在 broker 与租约声明都就绪后显式启用。
 # - 全部 network_mode: host，沿用原端口，外部零改动。
 #   relay 18881/19002/19003/19004/19005（18880/19001 随 agent.json 删除已停用；恢复 agent.json 时改回），dash 8765，dash-tasks 8767，
 #   mcp-relay 18990，mcp-bridge 18995，ui-proxy 18771，codeg 3080（宿主，不在 compose 里）。
@@ -386,6 +387,52 @@ services:
       timeout: 3s
       retries: 3
       start_period: 5s
+
+  # 租约看护（CRED-INGRESS-BOOTSTRAP）：broker 的 lease_bootstrap 打开后，
+  # 这里用 `cred-lease watch` 领取一份 capability、写出 seven-key env 和
+  # 单 token 文件，并在租约被拒/进程收到 SIGTERM 时调用 /v1/lease/end。
+  # 默认不启动：profile "cred-lease" 不在 `up -d` 范围；必须同时显式启用
+  # broker profile，否则 admin.sock 不存在，watch 会失败退出（fail-closed）。
+  #
+  #   sudo docker compose -f deploy/docker/compose.control.yml \
+  #     --profile cred-broker --profile cred-lease up -d cred-broker cred-lease
+  #
+  # 挂载：声明与 broker 配置同目录（只读），env/token 写进 cred-broker state
+  # 目录（0700），文件名与 acp-remote 的 BRIDGE_CRED_LEASE_TOKEN_FILE 对齐。
+  # 令牌绝不进 argv/日志；`cred-lease` 只把 token 写进 0600 文件。
+  cred-lease:
+    <<: *control-image
+    container_name: bridge-cred-lease
+    profiles: ["cred-lease"]
+    depends_on:
+      - cred-broker
+    environment:
+      HOME: /home/bridge
+      BRIDGE_CRED_LEASE_BOOTSTRAP: "on"
+      # capability-only 与 acp-remote 保持同一姿态：bootstrap 关掉时退出 2，
+      # 绝不回退到镜像里可能残留的静态 PAT。
+      BRIDGE_CRED_CAPABILITY_ONLY: "on"
+      BRIDGE_CRED_ADMIN_SOCKET: /home/bridge/.local/state/bridge/cred-broker/admin.sock
+      BRIDGE_CRED_URL: "http://127.0.0.1:18996"
+      BRIDGE_CRED_LEASE_SPEC: /home/bridge/.config/bridge/cred-lease.json
+      BRIDGE_CRED_LEASE_ENV_FILE: /home/bridge/.local/state/bridge/cred-broker/lane.env
+      BRIDGE_CRED_LEASE_TOKEN_FILE: /home/bridge/.local/state/bridge/cred-broker/lease.token
+    volumes:
+      - /home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw
+      - /home/collin/.config/bridge:/home/bridge/.config/bridge:ro
+    tmpfs:
+      - /tmp
+    pids_limit: 32
+    stop_grace_period: 20s
+    entrypoint: ["/usr/local/bin/cred-lease"]
+    # 路径全部来自上面的 BRIDGE_CRED_LEASE_* 环境变量；argv 里不出现 token。
+    command: ["watch"]
+    healthcheck:
+      test: ["CMD", "/bin/sh", "-c", "test -s /home/bridge/.local/state/bridge/cred-broker/lease.token && test -s /home/bridge/.local/state/bridge/cred-broker/lane.env"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
 
   # 通用执行端链路（配置驱动）：目标清单/转发/路径镜像全走配置文件，
   # 退役写死的 path-mirror。无目标时空转且健康；单目标失败按目标隔离。
