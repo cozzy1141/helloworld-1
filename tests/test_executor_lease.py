@@ -1075,6 +1075,8 @@ class LeaseManagerTest(unittest.TestCase):
             "REAP_ENFORCE": bool(self.cfg.reap_enforce),
             "REAP_MIN_AGE": int(self.cfg.reap_min_age_s),
             "OKX_LANE_TTL_S": int(self.cfg.okx_lane_ttl_s),
+            # capability 模式默认关：新占位符默认 False，旧 staging 路径不变。
+            "GIT_CRED_CAPABILITY": False,
             **el._executor_render_values(self.cfg),
             "RUNTIME_ID": "",
             "LEASE_EXPIRES": 0,
