@@ -11,6 +11,7 @@
 - 全程用 staged 凭据：`git -c credential.helper='store --file=/work/gitcred-stage/.git-credentials'`；凭据文件 0600 在位，未打印、未复制、未入库。
 - clone：`git clone --filter=tree:0 --single-branch --branch beta --no-tags https://github.com/stickland1101/colab-lab /work/colab-kaggle-lead-b4002ce8`；`remote.origin.fetch=+refs/heads/beta:refs/remotes/origin/beta`，无懒取回全量比对。
 - clone 时 `ls-remote`：`beta=259b5110568aa817f4b0261dec88ea927597b499`；本地 HEAD 与 `origin/beta` 一致。
+- 最终 push 前复核：`origin/beta` 已前进到 `f2c9a496ae7f7ff617a57c082adc0cf38c59b614`（仅合并 `fix/colab-gitcred-envfile-20261214 @6cebd8b`，与本分支改动文件无重叠）。本分支仍以审计时基线 `259b511` 开出，留 merge lane 正常 merge/rebase；不把无关 gitcred 提交混进本分支。
 
 ## 1. 缺口审计：lead 已合 beta，本 lane 不重复实现
 
@@ -27,7 +28,7 @@
 
 ### 1.2 与错峰分支的关系（不重复实现）
 
-- `fix/kaggle-slot-stagger-20261214` @ `25c9740` 在 `origin/beta` **尚未合入**（现场 `ls-remote` beta 仍是 `259b511`；另有本地 merge `caaf19d` 未推）。
+- `fix/kaggle-slot-stagger-20261214` @ `25c9740` 在 `origin/beta` **尚未合入**（push 时最终复核 beta=`f2c9a49`，其两个提交均为 gitcred 修复，不含 stagger；另有本地 merge `caaf19d` 未推）。
 - 错峰分支不改变 lead 公式；它新增相位闸，把「同 tick 整批提交」改成每相位最多一个 push，并会对 `_start_lead_successors()` 的 push 做相位节流。
 - 两者是互补关系：**lead 解决“排队 5h 需要提前 6h 推”，错峰解决“5 张票被同批 active 占满，lead 无票可推”**。因此本 lane 只做缺口部分，不复制相位/错峰逻辑；后续 merge lane 合并错峰时，需以错峰分支的 lead 相位断言为准（它会把 lead 推送推迟到下一相位，但不会丢失）。
 
