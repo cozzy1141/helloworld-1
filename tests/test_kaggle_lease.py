@@ -992,10 +992,19 @@ def test_pick_account_with_free_slot_succeeds_and_successor_same_tick(tmp_path):
     assert ctrl._pick_account(T0).slug == "balsercamps"
     dying = _active_lease_in_slot(ctrl, 3)
     api.statuses[dying["ref"]] = "error"
-    ctrl.reconcile(now=T0 + 60)
+    now = T0 + 60
+    ctrl.reconcile(now=now)
     dead = ctrl.store.get(dying["id"])
     assert dead["status"] == kl.LEASE_LOST
-    assert dead["successor_needed"] is False, "有空槽时应同 tick 接班"
+    # 相位错峰（fix/kaggle-slot-stagger-20261214）：本相位刚提交过 → 接班排到下一相位，
+    # 空槽仍然是“可 pick”的，只是不再同 tick 补位（同 tick 整批正是羊群同步的成因）。
+    assert dead["successor_needed"] is True
+    assert dead["stagger_wait_reason"] == "phase_pace"
+    assert dead["successor_attempts"] == 0, "被相位挡住不算失败，不累计退避次数"
+    interval = kl.stagger_interval_s(4, ctrl.cfg.session_max_s, kl.DEFAULT_STAGGER_QUEUE_EST_S)
+    ctrl.reconcile(now=now + interval + 1)
+    dead = ctrl.store.get(dying["id"])
+    assert dead["successor_needed"] is False, "下一相位应接班"
     assert dead["successor_attempts"] == 0, "pick 成功不应累计退避次数"
     assert dead["successor_ref"], "应记录接班 ref"
     successor = ctrl.store.get(dead["successor_ref"])
@@ -1635,7 +1644,12 @@ def test_marker_enables_slot_two_placeholder(tmp_path, monkeypatch):
     monkeypatch.setenv("COLAB_LAB_SENTINEL_STATE", str(marker))
     account = make_account(tmp_path, max_concurrent=3)
     ctrl, api, _ = make_ctrl(tmp_path, [account])
-    assert ctrl._ensure_pool(T0) == 2
+    # 相位门：多槽账号一个相位只提交一个 kernel（旧行为是同 tick 把空槽全部填满）。
+    assert ctrl._ensure_pool(T0) == 1
+    interval = kl.stagger_interval_s(3, ctrl.cfg.session_max_s, kl.DEFAULT_STAGGER_QUEUE_EST_S)
+    assert ctrl._ensure_pool(T0 + interval - 1) == 0
+    assert ctrl._ensure_pool(T0 + interval + 1) == 1
+    # slot 2 是 sentinel 预留位：无论几个相位，都不会被普通租约占用。
     assert {int(row["slot"]) for row in ctrl.store.all()} == {0, 1}
 
 
@@ -2043,6 +2057,18 @@ def test_adaptive_lead_uses_queue_p95_but_never_below_six_hours():
 
 
 def test_lead_successor_pushed_six_hours_before_expiry(tmp_path):
+    """lead 窗口一开就推 successor：相位门不得把覆盖让给相位。
+
+    2026-12-14 合并 lane 修正（stagger × successor）：本测试原先断言「相位 8.5h
+    > lead 6h，所以第一次进窗口的那一 tick 被 ``phase_pace`` 挡下、推到下一个相位
+    （``T0+8.5h``），不是丢失」。这个前提只看**推送时刻**（8.5h < 到期 12h），
+    忽略了 queue：queued 5.4h → 后继 ready ≈ 13.9h > 到期 12h，前代退休后继仍在
+    排队 → active 归 0。``test_lead_time_keeps_a_worker_active_through_48h`` 用
+    48h 时序实测的正是同一格（min_active=0）。故语义改为：
+    **相位只在不危及 lead/覆盖的前提下延迟**；临近到期（最晚提交时刻
+    ``expires - queue_est - margin`` 早于下一个相位）时用 ``expiry_override`` 放行，
+    并把被跳过的相位时刻留在审计字段里。
+    """
     acct = make_account(tmp_path, max_concurrent=2)
     ctrl, api, _ = make_ctrl(tmp_path, [acct])
     ctrl.cfg.provisioning = False  # 隔离 lead 推送，不让 _ensure_pool 先填空槽
@@ -2051,10 +2077,26 @@ def test_lead_successor_pushed_six_hours_before_expiry(tmp_path):
     # 距离到期还有 6h+1min：不在窗口，不 push。
     ctrl.reconcile(now=rec["expires_at"] - 6 * 3600 - 60)
     assert len(api.pushed) == pushes
-    # 进入 6h 窗口（剩 6h-1s）：提前 push successor。
+    # 进入 6h 窗口：2 槽 → 相位 8.5h，等到下一相位（T0+8.5h）才推会让后继
+    # ready（8.5h+5h）晚于到期 → 覆盖会丢，相位门必须让路（expiry_override）。
+    interval = kl.stagger_interval_s(2, ctrl.cfg.session_max_s, kl.DEFAULT_STAGGER_QUEUE_EST_S)
     now = rec["expires_at"] - 6 * 3600 + 1
     ctrl.reconcile(now=now)
-    assert len(api.pushed) == pushes + 1
+    assert len(api.pushed) == pushes + 1, "lead 窗口内的首 tick 就要 push（覆盖优先）"
+    pred = ctrl.store.get(rec["id"])
+    assert pred["lead_successor_ref"], "覆盖优先：必须产生 lead 后继"
+    assert pred.get("lead_successor_stagger_reason") in (None, ""), "没有被相位挡下"
+    ov = pred["lead_successor_expiry_override"]
+    assert ov["expires_at"] == int(rec["expires_at"])
+    assert ov["deferred_until_at"] == int(T0 + interval), "被跳过的相位时刻留档可审计"
+    queue_est = kl.DEFAULT_STAGGER_QUEUE_EST_S
+    margin = ctrl.cfg.successor_lead_margin_s
+    # 最晚提交时刻 = 到期 - queue_est(5h) - margin(15min)；相位时刻已晚于它 → 必须现在推。
+    assert ov["lead_deadline_at"] == int(rec["expires_at"]) - queue_est - margin
+    assert ov["coverage_deadline_at"] == ov["lead_deadline_at"]
+    assert ov["ready_if_deferred_at"] == int(T0 + interval + queue_est)
+    assert ov["deferred_until_at"] > ov["lead_deadline_at"], "等相位已来不及：才允许破相"
+    assert ov["ready_if_deferred_at"] > int(rec["expires_at"]), "等相位会让后继晚于前代到期"
     pred = ctrl.store.get(rec["id"])
     assert pred["lead_successor_ref"]
     assert pred["lead_successor_at"] == int(now)
@@ -2068,6 +2110,45 @@ def test_lead_successor_pushed_six_hours_before_expiry(tmp_path):
     row = [r for r in snap["leases"] if r["id"] == pred["id"]][0]
     assert row["in_lead_window"] is True
     assert row["has_live_successor"] is True
+
+
+def test_lead_successor_keeps_phase_when_queue_has_slack(tmp_path):
+    """反向保证：queue 有富余时相位仍然是闸门（expiry_override 不是万能放行）。
+
+    同一个 2 槽/6h lead 场景，把 queue_est 覆盖成 1h：最晚提交时刻变成
+    ``expires-1h-15min``，等到下一个相位（8.5h）推仍能在到期前排上 →
+    相位门必须继续 ``phase_pace``，并把等待原因写进审计字段。
+    """
+    acct = make_account(tmp_path, max_concurrent=2)
+    ctrl, api, _ = make_ctrl(tmp_path, [acct])
+    ctrl.cfg.provisioning = False
+    ctrl.cfg.stagger_queue_est_s = 3600
+    rec = _active_lease_in_slot(ctrl, 0)
+    pushes = len(api.pushed)
+    ctrl.reconcile(now=rec["expires_at"] - 6 * 3600 + 1)
+    assert len(api.pushed) == pushes, "queue 有富余：相位优先，不提前偷跑"
+    pred = ctrl.store.get(rec["id"])
+    assert pred.get("lead_successor_ref") in (None, "")
+    assert pred["lead_successor_stagger_reason"] == "phase_pace"
+    interval = kl.stagger_interval_s(2, ctrl.cfg.session_max_s, ctrl.cfg.stagger_queue_est_s)
+    now = T0 + interval + 1
+    ctrl.reconcile(now=now)
+    assert len(api.pushed) == pushes + 1, "下一个相位立刻补上"
+    pred = ctrl.store.get(rec["id"])
+    assert pred["lead_successor_ref"]
+    assert pred["lead_successor_at"] == int(now)
+    assert "lead_successor_expiry_override" not in pred, "有富余时不留破相审计痕迹"
+    # 逃生开关：关掉仲裁即回到“相位优先”的旧语义。
+    off = tmp_path / "off"
+    off.mkdir()
+    ctrl2, api2, _ = make_ctrl(off, [make_account(off, max_concurrent=2)])
+    ctrl2.cfg.provisioning = False
+    ctrl2.cfg.stagger_expiry_override = False
+    rec2 = _active_lease_in_slot(ctrl2, 0)
+    pushes2 = len(api2.pushed)
+    ctrl2.reconcile(now=rec2["expires_at"] - 6 * 3600 + 1)
+    assert len(api2.pushed) == pushes2
+    assert ctrl2.store.get(rec2["id"])["lead_successor_stagger_reason"] == "phase_pace"
 
 
 def test_lead_successor_not_repeated_when_slot_already_has_starting_successor(tmp_path):
@@ -2114,6 +2195,48 @@ def test_lead_alert_fires_once_per_slot_per_hour(tmp_path, capsys):
     # 超过 1h 抑制窗口：允许再报一条。
     ctrl.reconcile(now=now + 3601)
     assert "ALERT successor_lead_short" in capsys.readouterr().err
+
+
+def test_lead_time_keeps_a_worker_active_through_48h(tmp_path):
+    """48h 滚动时序：queue 实测 5.4h、lead=6h 时单链不出现空窗。
+
+    真实的 5 槽同批仍受票数限制（见报告“与错峰的关系”）；这里用
+    ``max_concurrent=2``（1 个 active + 1 张 in-flight successor 票）验证
+    lead 机制本身：在 ``expires-6h`` 推 successor，排队 5.4h 后在
+    ``expires-0.6h`` 就绪，前代退休前已接上，48h 内 active 数从未为 0。
+    """
+    queue_s = int(5.4 * 3600)
+    acct = make_account(tmp_path, max_concurrent=2, max_starts_per_day=20)
+    clock = [T0]
+    ctrl, api, _ = make_ctrl(
+        tmp_path,
+        [acct],
+        clock=lambda: clock[0],
+        session_count=lambda rec: 1,
+    )
+    ctrl.cfg.provisioning = False
+    first = active_lease(ctrl, started=T0)
+    push_times = {first["ref"]: T0}
+    min_active = 10**9
+    max_active = 0
+    for step in range(1, int(48 * 3600 / 1800) + 1):
+        now = T0 + step * 1800
+        clock[0] = now
+        # 本轮 reconcile 可能 push 新 kernel：按观测时刻记 push 时间。
+        for spec, _env in api.pushed:
+            push_times.setdefault(spec.ref, now)
+        # 排队满 5.4h 才转 RUNNING（平台 queue 实测口径）。
+        for ref, pushed_at in push_times.items():
+            if api.statuses.get(ref) == "queued" and now >= pushed_at + queue_s:
+                api.statuses[ref] = "running"
+        ctrl.reconcile(now=now)
+        rows = ctrl.store.all()
+        active = sum(1 for r in rows if r.get("status") == kl.LEASE_ACTIVE)
+        min_active = min(min_active, active)
+        max_active = max(max_active, active)
+    assert len(api.pushed) >= 4, "48h 内应完成多代接班"
+    assert min_active >= 1, "任何 tick 都必须至少有一个 active（lead 覆盖 queue）"
+    assert max_active <= 2, "交接窗口最多 1 个 successor 并行，不能无限堆叠"
 
 
 def test_lead_push_respects_starts_budget(tmp_path, capsys):
