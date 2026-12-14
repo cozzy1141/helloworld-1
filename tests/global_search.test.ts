@@ -145,7 +145,8 @@ test("overlay renders an honest prompt, never results, for an unopened or blank 
   const opened = renderToStaticMarkup(
     createElement(GlobalSearch, { open: true, documents: docs, onOpenSession: () => {}, onClose: () => {} }),
   );
-  assert.match(opened, /data-testid="global-search-prompt"/);
+  assert.match(opened, /placeholder="搜索会话标题与消息内容…"/, "the input carries the only hint");
+  assert.doesNotMatch(opened, /输入关键词后搜索/, "no explainer paragraph under the input");
   assert.doesNotMatch(opened, /data-testid="global-search-hit"/, "no rows before a query is typed");
   assert.doesNotMatch(opened, /斐波那契数/, "demo rows must never come back");
 });
@@ -238,7 +239,8 @@ test("keyboard: ↓/↑ move the selection, Enter opens a real session, Esc clos
       input.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
     });
     assert.deepEqual(opened, [], "blank query opens nothing");
-    assert.ok(container.querySelector('[data-testid="global-search-prompt"]'), "prompt state, not results");
+    assert.ok(container.querySelector('[data-testid="global-search-input"]'), "input state, not results");
+    assert.equal(container.querySelector('[data-testid="global-search-prompt"]'), null, "no explainer paragraph");
 
     // Type via the native setter so React's onChange fires.
     const setValue = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")?.set;
@@ -250,7 +252,7 @@ test("keyboard: ↓/↑ move the selection, Enter opens a real session, Esc clos
 
     const rows = container.querySelectorAll('[data-testid="global-search-hit"]');
     assert.equal(rows.length, 2, "both real sessions are listed");
-    assert.equal(container.querySelector('[data-testid="global-search-prompt"]'), null, "prompt replaced by results");
+    assert.equal(container.querySelector('[data-testid="global-search-prompt"]'), null, "no explainer paragraph after results");
     assert.equal(
       container.querySelector('[data-testid="global-search-hit"]')?.getAttribute("data-session-id"),
       "s-a",

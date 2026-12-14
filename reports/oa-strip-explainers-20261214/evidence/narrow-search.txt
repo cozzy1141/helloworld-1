@@ -1,0 +1,37 @@
+strong.oa-brand-name | one-agent
+span.oa-plus | ＋
+button.oa-new-task | 新建任务
+div.oa-group-label | 最近 · 本机会话
+span.oa-recent-title | 未命名会话
+span.oa-recent-date | 刚刚
+button.oa-recent-more | ⋯
+summary. | 本机密钥（发送前需解锁）
+span. | vault
+span. | :
+span. | 已锁定
+button. | 解锁
+button. | 首次设置
+span. | 发送消息前需要先解锁。
+span.oa-avatar | oa
+span.oa-user-name | stickland1101
+span.oa-user-local | 本机
+h1.oa-chat-title | one-agent
+button.oa-theme-toggle | 深色
+button.oa-text-btn | 解锁金库
+button. | 发送
+div.oa-send-reason | 先解锁金库后再发送
+div.oa-send-reason | ·
+button.oa-text-btn | 解锁金库
+div.oa-send-reason | ·
+button.oa-text-btn | 去配置
+span.oa-model-btn-label | Auto · DeepSeek V4.1 Flash 1017
+div.oa-toast | 开发者模式已关闭
+kbd. | ↑
+kbd. | ↓
+span. | 选择 ·
+kbd. | Enter
+span. | 打开 ·
+kbd. | Esc
+span. | 关闭
+span. | 0
+span. | 条

@@ -99,19 +99,18 @@ export interface SnapshotPanelSource {
   keySource?: string;
 }
 
-const READ_ONLY_KEY_POLICY =
-  "密钥来源 OA_SECRET_SOURCE（默认 vault，本面板不改变）；密钥明文不读入面板、不渲染、不落 localStorage。";
+const READ_ONLY_KEY_POLICY = "OA_SECRET_SOURCE · 密钥明文不读入面板";
 
 const ENCRYPTION_LABELS: Record<SnapshotStorageInfo["encryption"], string> = {
-  none: "未加密：快照 JSON 明文写入 KV（无信封）",
-  "aes-gcm-envelope": "AES-GCM 信封：仅密文信封落盘，明文只存在于内存",
-  undeclared: "未声明：自定义适配器不报告加密状态（不作未加密假设）",
+  none: "未加密（明文 KV）",
+  "aes-gcm-envelope": "AES-GCM 信封",
+  undeclared: "未声明",
 };
 
 const BACKEND_LABELS: Record<SnapshotBackend, string> = {
   indexeddb: "IndexedDB KV（页面 / Worker）",
-  "vault+async": "vault + async 适配器（加密信封）",
-  unknown: "自定义适配器（未声明后端）",
+  "vault+async": "vault + async（加密信封）",
+  unknown: "自定义适配器",
   none: "未接入",
 };
 
@@ -184,8 +183,8 @@ function storageInfoFor(
         ? "锁定：不读取密文信封"
         : "已解锁：只读读取"
       : backend === "unknown"
-        ? "未声明（自定义适配器不报告锁状态）"
-        : "不适用（明文 KV，无解锁步骤）",
+        ? "未声明"
+        : "不适用",
     keySourceLabel: keySource ?? READ_ONLY_KEY_POLICY,
   };
 }
@@ -231,7 +230,7 @@ export async function loadSnapshotVaultPanelModel(
       records: [],
       selected: null,
       error: null,
-      note: "快照存储未接入本宿主：面板只读，未创建也未打开任何存储连接。",
+      note: "快照存储未接入本宿主。",
     };
   }
 
@@ -242,7 +241,7 @@ export async function loadSnapshotVaultPanelModel(
       records: [],
       selected: null,
       error: null,
-      note: "vault 未解锁：不读取密文信封。解锁入口由 vault 解锁 UI 提供，本面板不自建解锁流程。",
+      note: "vault 未解锁：不读取密文信封。",
     };
   }
 
@@ -290,7 +289,7 @@ export async function loadSnapshotVaultPanelModel(
         records: [],
         selected: null,
         error: null,
-        note: "vault 未解锁：读取被拒（SNAPSHOT_LOCKED），不读取密文信封。",
+        note: "vault 未解锁：读取被拒（SNAPSHOT_LOCKED）。",
       };
     }
     const rawMessage = error instanceof Error ? error.message : String(error);
@@ -300,7 +299,7 @@ export async function loadSnapshotVaultPanelModel(
       records: [],
       selected: null,
       error: { code, message: redactMessage(rawMessage) },
-      note: `读取快照失败（${code}）：面板不回退为空态，错误保持可见。`,
+      note: `读取快照失败（${code}）`,
     };
   }
 }

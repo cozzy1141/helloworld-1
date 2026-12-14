@@ -153,9 +153,8 @@ export function GlobalSearch({
     }
   };
 
-  const showPrompt = phase === "idle" && !settledQuery.trim();
   const showLoading = phase === "loading";
-  const showEmpty = !showPrompt && !showLoading && phase === "done" && hits.length === 0;
+  const showEmpty = !showLoading && phase === "done" && hits.length === 0;
 
   return (
     <div
@@ -199,11 +198,6 @@ export function GlobalSearch({
           autoComplete="off"
           spellCheck={false}
         />
-        {showPrompt ? (
-          <p className="oa-gsearch-hint" data-testid="global-search-prompt">
-            输入关键词后搜索本机会话的标题与消息内容。
-          </p>
-        ) : null}
         {showLoading ? (
           <p className="oa-gsearch-hint" data-testid="global-search-loading" aria-busy="true">
             搜索中…
@@ -211,7 +205,7 @@ export function GlobalSearch({
         ) : null}
         {showEmpty ? (
           <p className="oa-gsearch-hint" data-testid="global-search-empty">
-            无匹配：本机会话里没有包含“{settledQuery.trim()}”的标题或消息。
+            无匹配：“{settledQuery.trim()}”
           </p>
         ) : null}
         <ul className="oa-gsearch-results" data-testid="global-search-results" id="oa-gsearch-results" role="listbox">

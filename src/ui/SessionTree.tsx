@@ -214,7 +214,7 @@ function TreeBranch({
             data-testid="tree-navigate"
             data-entry-id={entry.id}
             aria-label={`跳转到条目 ${entry.id.slice(0, 8)}`}
-            title="跳转到此条目（后续写入从这里分支）"
+            title="跳转到此条目"
             disabled={node.leaf}
             onClick={() => onNavigate(entry.id)}
             style={styles.action}
@@ -228,7 +228,7 @@ function TreeBranch({
             data-testid="tree-fork"
             data-entry-id={entry.id}
             aria-label={`在条目 ${entry.id.slice(0, 8)} fork 新分支`}
-            title="在此条目 fork 新分支（原分支写入摘要边界）"
+            title="在此 fork 新分支"
             onClick={() => onFork(entry.id)}
             style={styles.action}
           >

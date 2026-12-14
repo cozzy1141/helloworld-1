@@ -1,0 +1,22 @@
+strong.oa-brand-name | one-agent
+span.oa-plus | ＋
+button.oa-new-task | 新建任务
+div.oa-group-label | 最近 · 本机会话
+span.oa-recent-title | 未命名会话
+span.oa-recent-date | 刚刚
+button.oa-recent-more | ⋯
+summary. | 本机密钥（已解锁）
+span. | vault
+span. | :
+span. | 已解锁 · 空闲 15 分钟自动锁定
+button. | 立即锁定
+span. | 口令只在本页内存中，刷新或关闭即丢失，丢失不可恢复。
+span.oa-avatar | oa
+span.oa-user-name | stickland1101
+span.oa-user-local | 本机
+h1.oa-chat-title | one-agent
+button.oa-theme-toggle | 深色
+p.oa-empty-hint | 描述你要做的事，one-agent 会自己规划并执行。
+button.oa-empty-example | 读一下这个仓库的构建脚本，告诉我它是怎么打包的。
+button. | 发送
+span.oa-model-btn-label | Auto · DeepSeek V4.1 Flash 1017

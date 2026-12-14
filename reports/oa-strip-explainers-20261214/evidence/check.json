@@ -1,0 +1,1396 @@
+{
+  "total": 278,
+  "failed": 0,
+  "results": [
+    {
+      "name": "desktop/empty: no \"会话 ID、会话树与调试面板只在这里\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/empty: no \"填自己的网关地址和 API key\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/empty: no \"价格仅供参考\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/empty: no \"vault 口令只用于加密本机存储\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/empty: no \"两者不是一回事\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/empty: no \"输入关键词后搜索本机会话的标题与消息\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/empty: no \"本机会话里没有包含\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/empty: no \"60 秒轮询仅在本页存活时生效\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/empty: no \"关闭其他标签页后刷新即可写入\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/empty: no \"未作决定前工具不会执行\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/empty: no \"暂无 MCP 工具，写操作默认拒绝\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/empty: no \"仅支持 Streamable HTT\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/empty: no \"面板不回退为空态，错误保持可见\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/empty: no \"快照存储未接入本宿主：面板只读\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/empty: no \"解锁入口由 vault 解锁 UI \"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/empty: no \"未声明：自定义适配器不报告加密状态\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/empty: no \"按路径模式自动放行\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/empty: no \"仅本机展示，无通知服务\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/empty: no \"跳转到此条目（后续写入从这里分支）\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/empty: no \"在此条目 fork 新分支（原分支写\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/empty: entry [data-testid=new-task]",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/empty: entry [data-testid=right-toggle]",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/empty: entry [data-testid=global-search-open]",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/empty: entry [data-testid=theme-toggle], .oa-theme-toggle",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/empty: entry #composer-input",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/empty: entry [data-testid=model-picker] , .oa-model-btn",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/empty: entry [data-testid=sidebar-collapse], [data-testid=mobile-hamburger]",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/settings: no \"会话 ID、会话树与调试面板只在这里\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/settings: no \"填自己的网关地址和 API key\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/settings: no \"价格仅供参考\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/settings: no \"vault 口令只用于加密本机存储\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/settings: no \"两者不是一回事\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/settings: no \"输入关键词后搜索本机会话的标题与消息\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/settings: no \"本机会话里没有包含\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/settings: no \"60 秒轮询仅在本页存活时生效\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/settings: no \"关闭其他标签页后刷新即可写入\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/settings: no \"未作决定前工具不会执行\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/settings: no \"暂无 MCP 工具，写操作默认拒绝\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/settings: no \"仅支持 Streamable HTT\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/settings: no \"面板不回退为空态，错误保持可见\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/settings: no \"快照存储未接入本宿主：面板只读\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/settings: no \"解锁入口由 vault 解锁 UI \"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/settings: no \"未声明：自定义适配器不报告加密状态\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/settings: no \"按路径模式自动放行\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/settings: no \"仅本机展示，无通知服务\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/settings: no \"跳转到此条目（后续写入从这里分支）\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/settings: no \"在此条目 fork 新分支（原分支写\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/settings: fields present",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/settings: model switch present",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/dev: no \"会话 ID、会话树与调试面板只在这里\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/dev: no \"填自己的网关地址和 API key\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/dev: no \"价格仅供参考\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/dev: no \"vault 口令只用于加密本机存储\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/dev: no \"两者不是一回事\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/dev: no \"输入关键词后搜索本机会话的标题与消息\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/dev: no \"本机会话里没有包含\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/dev: no \"60 秒轮询仅在本页存活时生效\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/dev: no \"关闭其他标签页后刷新即可写入\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/dev: no \"未作决定前工具不会执行\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/dev: no \"暂无 MCP 工具，写操作默认拒绝\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/dev: no \"仅支持 Streamable HTT\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/dev: no \"面板不回退为空态，错误保持可见\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/dev: no \"快照存储未接入本宿主：面板只读\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/dev: no \"解锁入口由 vault 解锁 UI \"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/dev: no \"未声明：自定义适配器不报告加密状态\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/dev: no \"按路径模式自动放行\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/dev: no \"仅本机展示，无通知服务\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/dev: no \"跳转到此条目（后续写入从这里分支）\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/dev: no \"在此条目 fork 新分支（原分支写\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/dev: panel [data-testid=\"generation-panel\"]",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/dev: panel [data-testid=\"task-ledger\"], section[aria-label=\"任务账本\"]",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/dev: panel [data-testid=\"approval\"]",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/dev: panel section[aria-label=\"改动预览\"]",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/dev: panel section[aria-label=\"定时任务\"]",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/dev: panel section[aria-label=\"MCP 工具\"]",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/dev: panel [data-testid=\"snapshot-vault-section\"]",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/dev: panel section[aria-label=\"终端\"]",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/search: no \"会话 ID、会话树与调试面板只在这里\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/search: no \"填自己的网关地址和 API key\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/search: no \"价格仅供参考\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/search: no \"vault 口令只用于加密本机存储\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/search: no \"两者不是一回事\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/search: no \"输入关键词后搜索本机会话的标题与消息\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/search: no \"本机会话里没有包含\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/search: no \"60 秒轮询仅在本页存活时生效\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/search: no \"关闭其他标签页后刷新即可写入\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/search: no \"未作决定前工具不会执行\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/search: no \"暂无 MCP 工具，写操作默认拒绝\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/search: no \"仅支持 Streamable HTT\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/search: no \"面板不回退为空态，错误保持可见\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/search: no \"快照存储未接入本宿主：面板只读\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/search: no \"解锁入口由 vault 解锁 UI \"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/search: no \"未声明：自定义适配器不报告加密状态\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/search: no \"按路径模式自动放行\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/search: no \"仅本机展示，无通知服务\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/search: no \"跳转到此条目（后续写入从这里分支）\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/search: no \"在此条目 fork 新分支（原分支写\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/search: short empty label",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/search-empty: no \"会话 ID、会话树与调试面板只在这里\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/search-empty: no \"填自己的网关地址和 API key\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/search-empty: no \"价格仅供参考\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/search-empty: no \"vault 口令只用于加密本机存储\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/search-empty: no \"两者不是一回事\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/search-empty: no \"输入关键词后搜索本机会话的标题与消息\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/search-empty: no \"本机会话里没有包含\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/search-empty: no \"60 秒轮询仅在本页存活时生效\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/search-empty: no \"关闭其他标签页后刷新即可写入\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/search-empty: no \"未作决定前工具不会执行\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/search-empty: no \"暂无 MCP 工具，写操作默认拒绝\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/search-empty: no \"仅支持 Streamable HTT\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/search-empty: no \"面板不回退为空态，错误保持可见\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/search-empty: no \"快照存储未接入本宿主：面板只读\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/search-empty: no \"解锁入口由 vault 解锁 UI \"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/search-empty: no \"未声明：自定义适配器不报告加密状态\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/search-empty: no \"按路径模式自动放行\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/search-empty: no \"仅本机展示，无通知服务\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/search-empty: no \"跳转到此条目（后续写入从这里分支）\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/search-empty: no \"在此条目 fork 新分支（原分支写\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/session: no \"会话 ID、会话树与调试面板只在这里\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/session: no \"填自己的网关地址和 API key\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/session: no \"价格仅供参考\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/session: no \"vault 口令只用于加密本机存储\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/session: no \"两者不是一回事\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/session: no \"输入关键词后搜索本机会话的标题与消息\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/session: no \"本机会话里没有包含\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/session: no \"60 秒轮询仅在本页存活时生效\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/session: no \"关闭其他标签页后刷新即可写入\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/session: no \"未作决定前工具不会执行\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/session: no \"暂无 MCP 工具，写操作默认拒绝\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/session: no \"仅支持 Streamable HTT\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/session: no \"面板不回退为空态，错误保持可见\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/session: no \"快照存储未接入本宿主：面板只读\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/session: no \"解锁入口由 vault 解锁 UI \"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/session: no \"未声明：自定义适配器不报告加密状态\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/session: no \"按路径模式自动放行\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/session: no \"仅本机展示，无通知服务\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/session: no \"跳转到此条目（后续写入从这里分支）\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/session: no \"在此条目 fork 新分支（原分支写\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop/session: transcript rendered",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/empty: no \"会话 ID、会话树与调试面板只在这里\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/empty: no \"填自己的网关地址和 API key\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/empty: no \"价格仅供参考\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/empty: no \"vault 口令只用于加密本机存储\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/empty: no \"两者不是一回事\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/empty: no \"输入关键词后搜索本机会话的标题与消息\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/empty: no \"本机会话里没有包含\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/empty: no \"60 秒轮询仅在本页存活时生效\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/empty: no \"关闭其他标签页后刷新即可写入\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/empty: no \"未作决定前工具不会执行\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/empty: no \"暂无 MCP 工具，写操作默认拒绝\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/empty: no \"仅支持 Streamable HTT\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/empty: no \"面板不回退为空态，错误保持可见\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/empty: no \"快照存储未接入本宿主：面板只读\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/empty: no \"解锁入口由 vault 解锁 UI \"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/empty: no \"未声明：自定义适配器不报告加密状态\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/empty: no \"按路径模式自动放行\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/empty: no \"仅本机展示，无通知服务\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/empty: no \"跳转到此条目（后续写入从这里分支）\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/empty: no \"在此条目 fork 新分支（原分支写\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/empty: entry [data-testid=new-task]",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/empty: entry [data-testid=right-toggle]",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/empty: entry [data-testid=global-search-open]",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/empty: entry [data-testid=theme-toggle], .oa-theme-toggle",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/empty: entry #composer-input",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/empty: entry [data-testid=model-picker] , .oa-model-btn",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/empty: entry [data-testid=sidebar-collapse], [data-testid=mobile-hamburger]",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/settings: no \"会话 ID、会话树与调试面板只在这里\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/settings: no \"填自己的网关地址和 API key\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/settings: no \"价格仅供参考\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/settings: no \"vault 口令只用于加密本机存储\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/settings: no \"两者不是一回事\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/settings: no \"输入关键词后搜索本机会话的标题与消息\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/settings: no \"本机会话里没有包含\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/settings: no \"60 秒轮询仅在本页存活时生效\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/settings: no \"关闭其他标签页后刷新即可写入\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/settings: no \"未作决定前工具不会执行\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/settings: no \"暂无 MCP 工具，写操作默认拒绝\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/settings: no \"仅支持 Streamable HTT\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/settings: no \"面板不回退为空态，错误保持可见\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/settings: no \"快照存储未接入本宿主：面板只读\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/settings: no \"解锁入口由 vault 解锁 UI \"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/settings: no \"未声明：自定义适配器不报告加密状态\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/settings: no \"按路径模式自动放行\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/settings: no \"仅本机展示，无通知服务\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/settings: no \"跳转到此条目（后续写入从这里分支）\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/settings: no \"在此条目 fork 新分支（原分支写\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/settings: fields present",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/settings: model switch present",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/dev: no \"会话 ID、会话树与调试面板只在这里\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/dev: no \"填自己的网关地址和 API key\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/dev: no \"价格仅供参考\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/dev: no \"vault 口令只用于加密本机存储\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/dev: no \"两者不是一回事\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/dev: no \"输入关键词后搜索本机会话的标题与消息\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/dev: no \"本机会话里没有包含\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/dev: no \"60 秒轮询仅在本页存活时生效\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/dev: no \"关闭其他标签页后刷新即可写入\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/dev: no \"未作决定前工具不会执行\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/dev: no \"暂无 MCP 工具，写操作默认拒绝\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/dev: no \"仅支持 Streamable HTT\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/dev: no \"面板不回退为空态，错误保持可见\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/dev: no \"快照存储未接入本宿主：面板只读\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/dev: no \"解锁入口由 vault 解锁 UI \"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/dev: no \"未声明：自定义适配器不报告加密状态\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/dev: no \"按路径模式自动放行\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/dev: no \"仅本机展示，无通知服务\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/dev: no \"跳转到此条目（后续写入从这里分支）\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/dev: no \"在此条目 fork 新分支（原分支写\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/dev: panel [data-testid=\"generation-panel\"]",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/dev: panel [data-testid=\"task-ledger\"], section[aria-label=\"任务账本\"]",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/dev: panel [data-testid=\"approval\"]",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/dev: panel section[aria-label=\"改动预览\"]",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/dev: panel section[aria-label=\"定时任务\"]",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/dev: panel section[aria-label=\"MCP 工具\"]",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/dev: panel [data-testid=\"snapshot-vault-section\"]",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/dev: panel section[aria-label=\"终端\"]",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/search: no \"会话 ID、会话树与调试面板只在这里\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/search: no \"填自己的网关地址和 API key\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/search: no \"价格仅供参考\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/search: no \"vault 口令只用于加密本机存储\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/search: no \"两者不是一回事\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/search: no \"输入关键词后搜索本机会话的标题与消息\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/search: no \"本机会话里没有包含\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/search: no \"60 秒轮询仅在本页存活时生效\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/search: no \"关闭其他标签页后刷新即可写入\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/search: no \"未作决定前工具不会执行\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/search: no \"暂无 MCP 工具，写操作默认拒绝\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/search: no \"仅支持 Streamable HTT\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/search: no \"面板不回退为空态，错误保持可见\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/search: no \"快照存储未接入本宿主：面板只读\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/search: no \"解锁入口由 vault 解锁 UI \"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/search: no \"未声明：自定义适配器不报告加密状态\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/search: no \"按路径模式自动放行\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/search: no \"仅本机展示，无通知服务\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/search: no \"跳转到此条目（后续写入从这里分支）\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/search: no \"在此条目 fork 新分支（原分支写\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/search: short empty label",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/search-empty: no \"会话 ID、会话树与调试面板只在这里\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/search-empty: no \"填自己的网关地址和 API key\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/search-empty: no \"价格仅供参考\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/search-empty: no \"vault 口令只用于加密本机存储\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/search-empty: no \"两者不是一回事\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/search-empty: no \"输入关键词后搜索本机会话的标题与消息\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/search-empty: no \"本机会话里没有包含\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/search-empty: no \"60 秒轮询仅在本页存活时生效\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/search-empty: no \"关闭其他标签页后刷新即可写入\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/search-empty: no \"未作决定前工具不会执行\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/search-empty: no \"暂无 MCP 工具，写操作默认拒绝\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/search-empty: no \"仅支持 Streamable HTT\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/search-empty: no \"面板不回退为空态，错误保持可见\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/search-empty: no \"快照存储未接入本宿主：面板只读\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/search-empty: no \"解锁入口由 vault 解锁 UI \"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/search-empty: no \"未声明：自定义适配器不报告加密状态\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/search-empty: no \"按路径模式自动放行\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/search-empty: no \"仅本机展示，无通知服务\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/search-empty: no \"跳转到此条目（后续写入从这里分支）\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/search-empty: no \"在此条目 fork 新分支（原分支写\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/session: no \"会话 ID、会话树与调试面板只在这里\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/session: no \"填自己的网关地址和 API key\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/session: no \"价格仅供参考\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/session: no \"vault 口令只用于加密本机存储\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/session: no \"两者不是一回事\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/session: no \"输入关键词后搜索本机会话的标题与消息\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/session: no \"本机会话里没有包含\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/session: no \"60 秒轮询仅在本页存活时生效\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/session: no \"关闭其他标签页后刷新即可写入\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/session: no \"未作决定前工具不会执行\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/session: no \"暂无 MCP 工具，写操作默认拒绝\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/session: no \"仅支持 Streamable HTT\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/session: no \"面板不回退为空态，错误保持可见\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/session: no \"快照存储未接入本宿主：面板只读\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/session: no \"解锁入口由 vault 解锁 UI \"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/session: no \"未声明：自定义适配器不报告加密状态\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/session: no \"按路径模式自动放行\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/session: no \"仅本机展示，无通知服务\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/session: no \"跳转到此条目（后续写入从这里分支）\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/session: no \"在此条目 fork 新分支（原分支写\"",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow/session: transcript rendered",
+      "ok": true,
+      "detail": ""
+    }
+  ]
+}
