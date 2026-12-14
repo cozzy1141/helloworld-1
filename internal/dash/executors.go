@@ -7,7 +7,7 @@ package dash
 //     （19002…19005）。探不到时按租约状态给人话（启动中/未挂载（补位中）/
 //     排空/回收…），并保留上次成功画像、标注数据年龄；只有从未成功过才
 //     显示“画像不可用”。
-//   - 服务器执行端（executors.json + relay-status.json）：一台一张卡，
+//   - 服务器执行端（executors/ 策略 + backends.json + relay-status.json）：一台一张卡，
 //     与 relay 上报的 groups/members 合并，只收非 colab 的成员。
 //
 // 为什么不在 Refresh 的 backends.json 循环里做：backends.json 是"派发用的
@@ -83,51 +83,6 @@ type ColabPoolSummary struct {
 	// Provider 是池内卡片的 provider 名（首张卡为准）；前端汇总文案据此
 	// 显示，空时前端回落通用词，不写死任何 provider。
 	Provider string `json:"provider,omitempty"`
-}
-
-// executorEntry 对应 executors.json 里的一条（internal/executor 的
-// stateEntry 未导出，这里按同样的 JSON 字段只读解析）。
-type executorEntry struct {
-	PolicyHash string   `json:"policy_hash"`
-	Kind       string   `json:"kind,omitempty"`
-	BackendURL string   `json:"backend_url"`
-	TokenFile  string   `json:"token_file"`
-	Roots      []string `json:"roots,omitempty"`
-	Sessions   struct {
-		Max  int    `json:"max,omitempty"`
-		Idle string `json:"idle,omitempty"`
-	} `json:"sessions,omitempty"`
-	LeaseFile  string `json:"lease_file,omitempty"`
-	AppliedAt  int64  `json:"applied_at"`
-	PolicyPath string `json:"policy_path,omitempty"`
-}
-
-type executorsFile struct {
-	Version   int                      `json:"version"`
-	Updated   int64                    `json:"updated,omitempty"`
-	Executors map[string]executorEntry `json:"executors"`
-}
-
-// loadExecutorsReadOnly 读取 executor apply 的状态文件。
-// 路径为空/文件缺失/损坏都按"没有元数据"处理：卡片仍可由 relay-status
-// 与 backends.json 合成，只是少 backend_url/roots。
-func loadExecutorsReadOnly(path string) map[string]executorEntry {
-	path = strings.TrimSpace(path)
-	if path == "" {
-		return nil
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil || len(strings.TrimSpace(string(raw))) == 0 {
-		return nil
-	}
-	var f executorsFile
-	if err := json.Unmarshal(raw, &f); err != nil {
-		return nil
-	}
-	if f.Executors == nil {
-		return nil
-	}
-	return f.Executors
 }
 
 // loadProxyStatusReadOnly 读取 colab_proxy 状态文件；缺失/损坏返回 nil。
@@ -351,7 +306,7 @@ func probeHealthTargets(ctx context.Context, targets []healthTarget, timeout tim
 	if timeout <= 0 {
 		timeout = leaseProbeTimeout
 	}
-	// 同一轮里同名同 URL 只探一次：relay 的 members/executors.json 偶尔会
+	// 同一轮里同名同 URL 只探一次：relay members 里偶尔会
 	// 把同一后端登记两遍（大小写/空白差异），逐条探就是重复探活
 	//（问题清单 #48 里 kaggle-2 约为其它 kaggle 后端两倍的现象之一）。
 	// 结果按 name 归并，重复条目只会浪费请求，不减信息。
@@ -709,8 +664,11 @@ func applyRelayState(card *Backend, bs RelayBackendState) {
 		} else {
 			text += "：" + bs.Error
 		}
-		card.State = "bind_failed"
-		card.StateText = text
+		// 身份不匹配是更重的事实：端口应答的是另一台设备，别被端口占用文案盖掉。
+		if !card.IdentityMismatch {
+			card.State = "bind_failed"
+			card.StateText = text
+		}
 	}
 	if card.RelayReject != "" && !card.OK {
 		card.StateText = strings.TrimRight(card.StateText, "。") + "；最近 REGISTER 被拒：" + card.RelayReject
@@ -917,154 +875,305 @@ func summarizeColabPool(cards []Backend) *ColabPoolSummary {
 	return s
 }
 
-// collectServerCards 把 executors.json 与 relay-status 的 groups/members
-// 合并成"一台服务器一张卡"。relay 状态缺失时不合成（调用方回落到
-// backends.json 的旧卡片），状态过期仍保留，只打 stale 标记。
-func (c *Collector) collectServerCards(ctx context.Context, relay *RelayState, execs map[string]executorEntry, colabNames map[string]bool, legacyProbed map[string]client.Health) ([]Backend, map[string]bool) {
-	names := map[string]bool{}
-	if relay == nil || !relay.Reported {
-		return nil, names
-	}
-	members := map[string]bool{}
-	for _, g := range relay.Groups {
-		for _, m := range g.Members {
-			if m = strings.TrimSpace(m); m != "" {
-				members[m] = true
-			}
+// serverSources 合成本轮的服务器执行端视图（三种来源各一份事实）。
+//
+// 成员集合 = executors/ 策略名 ∪ relay 成员/后端名。刻意不把
+// backends.json 里「只有后端名」的条目拉进来：那是传统卡片的范围，否则
+// local/legacy1 之类会凭空变成服务器卡，行为改动过大且没有信息量。
+func (c *Collector) serverSources(relay *RelayState, colabNames map[string]bool) map[string]*serverSource {
+	srcs := map[string]*serverSource{}
+	get := func(name string) *serverSource {
+		if s, ok := srcs[name]; ok {
+			return s
 		}
-		for _, b := range g.Backends {
-			if b = strings.TrimSpace(b); b != "" {
-				members[b] = true
-			}
+		s := &serverSource{name: name}
+		srcs[name] = s
+		return s
+	}
+	policies, policyAt := loadPolicyCards(c.policyDir())
+	for name, pc := range policies {
+		s := get(name)
+		s.policy = pc
+		s.kind = pc.Kind
+		s.roots = append([]string{}, pc.Roots...)
+		s.maxSession = pc.MaxSessions
+		s.priority = pc.Priority
+		if pc.ModUnix > s.updated {
+			s.updated = pc.ModUnix
 		}
 	}
-	for name := range execs {
-		if name = strings.TrimSpace(name); name != "" {
-			members[name] = true
-		}
-	}
+
 	// Colab 池成员（colab-a…d）只由租约卡负责：它们可能只在 relay 的
-	// 18881 组里出现，executors.json 和租约文件里都没有记录；若按普通
-	// 成员合成，就会得到一张没有 backend_url 的幽灵服务器卡。
+	// 18881 组里出现，策略目录与租约文件里都没有记录；若按普通成员合成，
+	// 就会得到一张没有 backend_url 的幽灵服务器卡。
 	colabPoolNames := make(map[string]bool, len(executor.ColabRelayBackends))
 	for _, b := range executor.ColabRelayBackends {
 		colabPoolNames[strings.ToLower(b.Name)] = true
 	}
-	// 非 colab 才做服务器卡：colab 租约由 collectColabCards 负责。
-	for name := range members {
+	skip := func(name string) bool {
 		if strings.EqualFold(name, "colab") || colabNames[name] || colabPoolNames[strings.ToLower(name)] {
-			delete(members, name)
-			continue
+			return true
 		}
-		if e, ok := execs[name]; ok && strings.EqualFold(strings.TrimSpace(e.Kind), "colab") {
-			delete(members, name)
+		if pc := policies[name]; pc != nil && pc.Kind == executor.KindColab {
+			return true
+		}
+		return false
+	}
+
+	for name, pc := range policies {
+		if skip(name) {
+			delete(srcs, name)
+			_ = pc
 		}
 	}
-	// 删除入口只给有 resident 策略的设备：executors.json 可能缺失/滞后，
-	// 以策略文件为准再兜一层；租约/colab 策略不算 resident。
-	residentPolicies := map[string]bool{}
-	if pols, err := executor.LoadDir(c.policyDir()); err == nil {
-		for _, p := range pols {
-			if p.IsResidentRuntime() {
-				residentPolicies[p.Name] = true
+	if relay != nil {
+		for _, g := range relay.Groups {
+			for _, list := range [][]string{g.Members, g.Backends} {
+				for _, m := range list {
+					m = strings.TrimSpace(m)
+					if m == "" || skip(m) {
+						continue
+					}
+					s := get(m)
+					s.inRelay = true
+					if g.Updated > s.updated {
+						s.updated = g.Updated
+					}
+				}
 			}
 		}
 	}
-	legacy := map[string]client.Backend{}
+	if c.rt != nil {
+		relayAddr := relayBackendStates(relay)
+		for _, b := range c.rt.Config().Backends {
+			s, ok := srcs[b.Name]
+			if !ok {
+				continue // 只有后端名的条目归传统卡片，不合成服务器卡
+			}
+			s.inBackends = true
+			if s.kind == "" {
+				s.kind = strings.ToLower(strings.TrimSpace(b.Kind))
+			}
+			if s.priority == 0 {
+				s.priority = b.Priority
+			}
+			// URL 优先级：relay 回报的监听地址（实际在听的）→ backends.json
+			// （派发事实）→ 策略推导（proxy/backend 端口）。
+			switch {
+			case strings.TrimSpace(relayAddr[b.Name].Addr) != "":
+				s.url = "http://" + strings.TrimSpace(relayAddr[b.Name].Addr)
+			case strings.TrimSpace(b.URL) != "":
+				s.url = strings.TrimSpace(b.URL)
+			default:
+				s.url = s.policy.policyURL()
+			}
+		}
+	}
+	for name, s := range srcs {
+		if s.url == "" {
+			s.url = s.policy.policyURL()
+		}
+		if st, err := os.Stat(c.policyDir() + "/" + name + ".json"); err == nil {
+			if mt := st.ModTime().Unix(); mt > s.updated {
+				s.updated = mt
+			}
+		}
+		if s.updated == 0 && policyAt > 0 {
+			s.updated = policyAt
+		}
+	}
+	return srcs
+}
+
+// serverDeletable 报告这台设备能不能走面板删除流程：必须有 resident 策略
+// （resident 或 legacy 空 kind），租约/colab 策略不算。
+func serverDeletable(src *serverSource) bool {
+	if src == nil || src.policy == nil {
+		return false
+	}
+	switch src.policy.Kind {
+	case executor.KindPlain, executor.KindResident:
+		return true
+	}
+	return false
+}
+
+// collectServerCards 把三个来源合成「一台服务器一张卡」：
+//
+//	executors/ 策略目录   配置事实（kind/provider/roots/sessions/端口）
+//	backends.json         派发事实（后端名 + URL）
+//	relay-status.json     运行事实（group 成员、后端监听地址、心跳新鲜度）
+//
+// 不再读 executors.json（apply 摘要没有定时写入端，必然过期，见
+// server_identity.go 顶部注释）。同一 backend_url 只出一张卡，名字取执行端
+// 自报的 health.name；relay 状态缺失时不合成（调用方回落到 backends.json
+// 的旧卡片），状态过期仍保留，只打 stale 标记。
+func (c *Collector) collectServerCards(ctx context.Context, relay *RelayState, colabNames map[string]bool, legacyProbed map[string]client.Health) ([]Backend, map[string]bool) {
+	names := map[string]bool{}
+	if relay == nil || !relay.Reported {
+		return nil, names
+	}
+	srcs := c.serverSources(relay, colabNames)
+
+	// 按 backend_url 分组：同一 URL 上的多个注册名（kaggle 与
+	// kaggle-balsercamps-2 都指向 19020、kaggle-probe 与 kaggle-balsercamps
+	// 都指向 19018）只出一张卡，其余名字进 aliases。
+	type urlGroup struct {
+		url   string
+		names []string
+	}
+	groups := map[string]*urlGroup{}
+	for name, s := range srcs {
+		key := s.url
+		if key == "" {
+			key = "\x00" + name // 没有 URL 的名字各自成组，别拿空串合并
+		}
+		g, ok := groups[key]
+		if !ok {
+			g = &urlGroup{url: s.url}
+			groups[key] = g
+		}
+		g.names = append(g.names, name)
+		names[name] = true // 卡片已代表这个名字，旧卡片一律让位
+	}
+	type cardGroup struct {
+		url  string
+		pref string
+		all  []string
+	}
+	gs := make([]*cardGroup, 0, len(groups))
+	for _, g := range groups {
+		sort.Strings(g.names)
+		gs = append(gs, &cardGroup{url: g.url, pref: canonicalName(srcs, g.names), all: g.names})
+	}
+	sort.Slice(gs, func(i, j int) bool { return gs[i].pref < gs[j].pref })
+
+	// 旧卡（backends.json）与这张卡指向同一个 URL 时，本轮已经真探过的
+	// 直接复用结果：面板只展示这张卡（旧卡被 suppressed），再打一次
+	// /v1/health 纯属重复探活，是 STREAM-DROP 噪音的主要来源（问题清单
+	// #48：kaggle 每后端约 23 次/分，正是两处探活叠加）。
+	urlProbed := map[string]client.Health{}
 	if c.rt != nil {
 		for _, b := range c.rt.Config().Backends {
-			legacy[b.Name] = b
-		}
-	}
-	relayStates := relayBackendStates(relay)
-	sorted := make([]string, 0, len(members))
-	for name := range members {
-		sorted = append(sorted, name)
-	}
-	sort.Strings(sorted)
-	cards := make([]Backend, 0, len(sorted))
-	targets := make([]healthTarget, 0, len(sorted))
-	for _, name := range sorted {
-		e := execs[name]
-		card := Backend{
-			Name:        name,
-			Kind:        "server",
-			URL:         strings.TrimSpace(e.BackendURL),
-			Roots:       append([]string{}, e.Roots...),
-			MaxSessions: e.Sessions.Max,
-			Stale:       relay.Stale,
-			Deletable:   residentPolicies[name] || strings.EqualFold(strings.TrimSpace(e.Kind), executor.KindResident),
-		}
-		if card.URL == "" {
-			if lb, ok := legacy[name]; ok {
-				card.URL = lb.URL
+			u := strings.TrimSpace(b.URL)
+			if u == "" {
+				continue
+			}
+			if h, ok := legacyProbed[b.Name]; ok {
+				if _, seen := urlProbed[u]; !seen {
+					urlProbed[u] = h
+				}
 			}
 		}
-		known := true
-		if card.URL == "" {
-			known = false
-			card.Err = "缺少 backend_url（executors.json 与 backends.json 都没有）"
+	}
+	nowSrv := time.Now()
+	targets := make([]healthTarget, 0, len(gs))
+	health := map[string]client.Health{}
+	for _, g := range gs {
+		if g.url == "" {
+			continue
 		}
-		// 卡片已经代表这台执行端，旧卡片一律让位（即使暂时没有 URL）。
-		names[name] = true
-		cards = append(cards, card)
-		if known {
-			targets = append(targets, healthTarget{name: name, url: card.URL})
+		if h, ok := urlProbed[g.url]; ok {
+			health[g.pref] = h
+			continue
 		}
+		if !c.cardDue(g.pref, "server", srcs[g.pref].priority, nowSrv) {
+			continue
+		}
+		targets = append(targets, healthTarget{name: g.pref, url: g.url})
 	}
 	if len(targets) > 0 {
-		nowSrv := time.Now()
-		dueTargets := make([]healthTarget, 0, len(targets))
-		for _, t := range targets {
-			prio := legacy[t.name].Priority
-			if c.cardDue(t.name, "server", prio, nowSrv) {
-				dueTargets = append(dueTargets, t)
-			}
-		}
-		// 旧卡（backends.json）与这张卡指向同一个 URL 时，本轮已经真探过的
-		// 直接复用结果：面板只展示这张卡（旧卡被 suppressed），再打一次
-		// /v1/health 纯属重复探活，是 STREAM-DROP 噪音的主要来源
-		//（问题清单 #48：kaggle 每后端约 23 次/分，正是两处探活叠加）。
-		// 未到点（本轮没真探）的仍走卡片自己的探活节奏，语义不变。
-		reuse := map[string]client.Health{}
-		kept := dueTargets[:0]
-		for _, t := range dueTargets {
-			if lb, ok := legacy[t.name]; ok && lb.URL == t.url && t.url != "" {
-				if h, probed := legacyProbed[t.name]; probed {
-					reuse[t.name] = h
-					continue
-				}
-			}
-			kept = append(kept, t)
-		}
-		health := probeHealthTargets(ctx, kept, leaseProbeTimeout)
-		for name, h := range reuse {
+		for name, h := range probeHealthTargets(ctx, targets, leaseProbeTimeout) {
 			health[name] = h
 		}
-		for name, h := range health {
-			c.cardObserved(name, "server", legacy[name].Priority, h, nowSrv)
-		}
-		for i := range cards {
-			if h, ok := health[cards[i].Name]; ok {
-				declaredMax := cards[i].MaxSessions
-				c.applyHealth(&cards[i], h)
-				// executors.json 声明的会话上限是配置事实，优先于执行端
-				// 动态容量（后者会随内存水位浮动）；没声明时才用实测值。
-				if declaredMax > 0 {
-					cards[i].MaxSessions = declaredMax
-				}
-				cards[i].Fresh = true
-			} else {
-				// 未到点：用上一轮探活结果重画，不发请求。
-				c.carryPrevCard(&cards[i])
+	}
+
+	cards := make([]Backend, 0, len(gs))
+	for _, g := range gs {
+		h, probed := health[g.pref]
+		canonical := g.pref
+		if probed && h.OK {
+			if member, ok := foldMember(g.all, h.Name); ok {
+				canonical = member
 			}
 		}
-	}
-	for i := range cards {
-		if bs, ok := relayStates[cards[i].Name]; ok {
-			applyRelayState(&cards[i], bs)
+		src := srcs[canonical]
+		if src == nil {
+			src = srcs[g.pref]
 		}
+		card := Backend{
+			Name:        canonical,
+			Kind:        "server",
+			URL:         g.url,
+			Roots:       append([]string{}, src.roots...),
+			MaxSessions: src.maxSession,
+			Stale:       relay.Stale,
+			Deletable:   serverDeletable(src),
+			Priority:    src.priority,
+			Provider:    src.policy.providerOr(""),
+		}
+		if src.updated > card.Updated {
+			card.Updated = src.updated
+		}
+		if relay.Updated > card.Updated {
+			card.Updated = relay.Updated
+		}
+		if g.url == "" {
+			card.Err = "缺少 backend_url（策略目录、backends.json、relay-status 都没有）"
+		}
+		if probed {
+			declaredMax := card.MaxSessions
+			c.applyHealth(&card, h)
+			// 策略声明的会话上限是配置事实，优先于执行端动态容量
+			//（后者会随内存水位浮动）；没声明时才用实测值。
+			if declaredMax > 0 {
+				card.MaxSessions = declaredMax
+			}
+			card.Fresh = true
+			card.ProbeTS = nowSrv.Unix()
+			if card.Updated < card.ProbeTS {
+				card.Updated = card.ProbeTS
+			}
+			c.cardObserved(canonical, "server", card.Priority, h, nowSrv)
+		} else {
+			// 未到点：用上一轮探活结果重画，不发请求。
+			c.carryPrevCard(&card)
+		}
+		applyServerMeta(&card, src, h)
+		// 身份校验（D）：端口上应答的自报名与卡片名不一致 → 不得显示在线。
+		healthName, mismatch := identityVerdict(canonical, h, probed)
+		if mismatch {
+			applyIdentityMismatch(&card, healthName)
+		} else if healthName != "" {
+			card.HealthName = healthName
+		}
+		if len(g.all) > 1 {
+			for _, n := range g.all {
+				if n != canonical {
+					card.Aliases = append(card.Aliases, n)
+				}
+			}
+		}
+		if bs, ok := relayBackendStates(relay)[canonical]; ok {
+			applyRelayState(&card, bs)
+		}
+		cards = append(cards, card)
 	}
+	sort.SliceStable(cards, func(i, j int) bool { return cards[i].Name < cards[j].Name })
 	c.storeCards(cards)
 	return cards, names
+}
+
+// foldMember 在别名集合里按大小写不敏感匹配执行端自报名，返回组内原名。
+func foldMember(names []string, want string) (string, bool) {
+	want = strings.TrimSpace(want)
+	if want == "" {
+		return "", false
+	}
+	for _, n := range names {
+		if strings.EqualFold(n, want) {
+			return n, true
+		}
+	}
+	return "", false
 }

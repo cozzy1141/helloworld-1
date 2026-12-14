@@ -404,6 +404,9 @@ code{font-family:var(--font-mono);font-size:.94em;padding:1px 4px;border-radius:
 .view{display:grid;gap:12px;scroll-margin-top:20px}
 .view + .view{margin-top:28px}
 .section-bar{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:0 2px;color:var(--muted);font-size:12px}
+.reg-strip{font-size:12px;color:var(--muted);background:var(--control);border:1px solid var(--control-border);border-radius:8px;padding:8px 10px}
+.reg-strip .ok{color:var(--success,#1a7f37)}
+.reg-strip .bad{color:var(--danger,#c0392b)}
 .device-bar{flex-wrap:wrap;gap:8px;margin-bottom:10px}
 .device-bar label{display:inline-flex;align-items:center;gap:6px;cursor:pointer}
 .device-actions{display:inline-flex;gap:6px;margin-left:6px}
@@ -1225,6 +1228,7 @@ body.modal-open .content{overflow:hidden}
           <button class="btn small" id="enrollList" type="button">注册码</button>
           <label><input type="checkbox" id="showHidden"> 显示已隐藏 (<span id="hiddenCount">0</span>)</label>
         </div>
+        <div id="registryInfo" class="reg-strip" hidden></div>
         <div class="grid" id="grid">
           <div class="empty-state">
             <span class="spinner" aria-hidden="true"></span>
@@ -1940,23 +1944,65 @@ body.modal-open .content{overflow:hidden}
     if(b.hidden) return badge('已隐藏','badge-outline',false);
     return '';
   }
+  // metaGapText 把「未知字段」翻成用户能区分的一句话：未上报 = 等执行端
+  // 上报；不适用 = 这种运行时本来就没有该字段。两者都不应该是 unknown。
+  function metaGapText(b, field){
+    var gaps=b.meta_unknown||[];
+    var sawNotReported=false, sawNotApplicable=false;
+    for(var i=0;i<gaps.length;i++){
+      var g=gaps[i];
+      if(field&&g.field!==field) continue;
+      if(g.reason==='not_reported') sawNotReported=true;
+      if(g.reason==='not_applicable') sawNotApplicable=true;
+    }
+    if(sawNotReported) return '未上报';
+    if(sawNotApplicable) return '不适用';
+    return '';
+  }
+  // metaGapList 把缺口逐字段写出来：区分“等上报”和“本来没有”，
+  // 不再用一个笼统的 unknown 盖住两种完全不同的情况。
+  function metaGapList(b){
+    var gaps=b.meta_unknown||[];
+    var label={runtime_kind:'类型',host:'主机',runtime_id:'实例',account:'账号'};
+    var out=[];
+    for(var i=0;i<gaps.length;i++){
+      var g=gaps[i];
+      var name=label[g.field]||g.field;
+      var why=g.reason==='not_applicable'?'不适用':'未上报';
+      out.push(name+' '+why);
+    }
+    return out.join(' · ');
+  }
   function dynCard(b){
-    var role=b.role_badge||b.role||b.status||'unknown';
+    // role 只对租约卡有意义（active/warm/pool/draining）：服务器卡没有角色，
+    // 以前这里回落到 'unknown'，就是面板上那张 “unknown” 卡的来源。
+    var role=b.role_badge||b.role||b.status||'';
     var nowS=Math.floor(Date.now()/1000);
     var chips=badge(b.ok?'在线':'离线', b.ok?'badge-success':'badge-danger', true);
+    if(b.identity_mismatch) chips+=badge('身份不匹配','badge-danger',false);
     if(b.provider) chips+=badge(esc(b.provider),'badge-outline',false);
-    var kindTxt=b.provider_kind||b.kind;
+    // 徽标文案：provider 类别优先，其次运行时类型（server 卡也要显示
+    // 具体运行时，如 leased 池的类型）；卡片类别 "server" 本身不是标签。
+    var kindTxt=b.provider_kind||b.runtime_kind||(b.kind&&b.kind!=='server'?b.kind:'');
     if(kindTxt) chips+=badge(esc(kindTxt),'badge-outline',false);
-    chips+=badge(esc(role), roleTone(role), false);
+    if(role) chips+=badge(esc(role), roleTone(role), false);
     if(b.expired) chips+=badge('已过期','badge-danger',false);
     chips+=deviceStateBadge(b);
     if(b.draining&&String(role).toLowerCase()!=='draining') chips+=badge('排空中','badge-warning',false);
     if(b.degraded) chips+=badge('降级','badge-warning',false);
     if(b.stale) chips+=badge('状态过期','badge-warning',false);
     if(Number(b.cooldown_until)>nowS) chips+=badge('冷却中','badge-warning',false);
+    // 副标题：账号 → 主机 → 实例 id（能取到哪个用哪个）；都没有时显示
+    // “未上报/不适用”，而不是把角色或 unknown 当副标题。
     var endpointParts=[];
     if(b.account) endpointParts.push(b.account);
-    endpointParts.push(b.status||role);
+    if(b.host) endpointParts.push(b.host);
+    if(b.runtime_id) endpointParts.push(b.runtime_id);
+    if(!endpointParts.length){
+      var gapTxt=metaGapText(b);
+      if(gapTxt) endpointParts.push(gapTxt);
+    }
+    if(!endpointParts.length&&b.status) endpointParts.push(b.status);
     var endpoint=endpointParts.join(' · ');
     var side=b.expires_at?'<span class="mono">'+esc(remainTxt(b))+'</span>'
       :'<span>'+(b.ok?(Math.round(Number(b.latency_ms)||0)+' ms'):'—')+'</span>';
@@ -1971,9 +2017,22 @@ body.modal-open .content{overflow:hidden}
     var meta=[];
     if(b.provider) meta.push('<span>provider <b>'+esc(b.provider)+'</b></span>');
     if(b.provider_kind) meta.push('<span>类型 <b>'+esc(b.provider_kind)+'</b></span>');
+    if(b.runtime_kind) meta.push('<span>运行时 <b>'+esc(b.runtime_kind)+'</b></span>');
     if(b.account) meta.push('<span>账号 <b>'+esc(b.account)+'</b></span>');
-    meta.push('<span>角色 <b>'+esc(role)+'</b></span>');
-    meta.push('<span>状态 <b>'+esc(b.status||'—')+'</b></span>');
+    if(b.host) meta.push('<span>主机 <b class="mono">'+esc(b.host)+'</b></span>');
+    if(b.runtime_id) meta.push('<span>实例 <b class="mono">'+esc(b.runtime_id)+'</b></span>');
+    if(b.health_name&&b.health_name!==b.name) meta.push('<span>自报名 <b class="mono">'+esc(b.health_name)+'</b></span>');
+    if(b.aliases&&b.aliases.length) meta.push('<span title="同一 backend_url 上的其它注册名">别名 <b class="mono">'+esc((b.aliases||[]).join(' · '))+'</b></span>');
+    var gapList=metaGapList(b);
+    if(gapList) meta.push('<span>缺 <b>'+esc(gapList)+'</b></span>');
+    if(role) meta.push('<span>角色 <b>'+esc(role)+'</b></span>');
+    if(b.status) meta.push('<span>状态 <b>'+esc(b.status)+'</b></span>');
+    // 离线卡要能回答“什么时候还在线、为什么掉”：残留条目靠对账清理，
+    // 真离线则给出最后在线时间与探活原因，别只留一个“离线”。
+    if(!b.ok){
+      if(b.last_seen_at) meta.push('<span>最后在线 <b>'+esc(fmtAge(nowS-b.last_seen_at))+'</b></span>');
+      if(b.state) meta.push('<span>原因 <b>'+esc(b.state_text||b.state)+'</b></span>');
+    }
     if(b.region) meta.push('<span>区域 <b>'+esc(b.region)+'</b></span>');
     if(b.size) meta.push('<span>规格 <b>'+esc(b.size)+'</b></span>');
     if(b.instance_id) meta.push('<span>实例 <b class="mono">'+esc(b.instance_id)+'</b></span>');
@@ -2361,6 +2420,7 @@ body.modal-open .content{overflow:hidden}
     PINS=(st&&st.pins)||{};
     applyMe(st&&st.me);
     renderRelay(st&&st.relay);
+    renderRegistry(st&&st.registry);
     renderTasks(st);
     // 放置规则的目标仍是 backends.json 的后端名：动态卡片不参与拖拽。
     renderPlaceTargets(bs.filter(function(b){return !b.kind}));
@@ -2513,6 +2573,27 @@ body.modal-open .content{overflow:hidden}
       var box=$('#taskList');
       if(box) box.innerHTML='<div class="bad">任务历史读取失败：'+esc(e&&e.message?e.message:e)+'</div>';
     }
+  }
+
+  /* ---------- 注册表摘要新鲜度/对账 ---------- */
+  function renderRegistry(reg){
+    var box=$('#registryInfo');
+    if(!box) return;
+    // 未配置时不占位（老部署没有 executors.json，别留一条空提示）。
+    box.hidden=!reg;
+    if(!reg) return;
+    var bits=[];
+    bits.push('文件：'+esc(reg.path||'—'));
+    bits.push(reg.updated?('更新于 '+fmtAge(reg.age_s)):'无 updated 时间戳');
+    if(reg.stale) bits.push('<span class="bad">已过期：面板按 executors/ + backends.json + relay 上报合成，摘要不再作事实来源</span>');
+    else bits.push('<span class="ok">新鲜</span>');
+    if(reg.pruned&&reg.pruned.length){
+      bits.push('本轮对账清理 '+reg.pruned.length+' 条（'+esc(reg.pruned.map(function(p){return p.name+'：'+p.reason}).join('；'))+'）');
+    }else{
+      bits.push('本轮无残留条目');
+    }
+    if(reg.err) bits.push('<span class="bad">'+esc(reg.err)+'</span>');
+    box.innerHTML='<div class="card-meta"><span>'+bits.join(' · ')+'</span></div>';
   }
 
   async function toggleRelay(id,enabled){

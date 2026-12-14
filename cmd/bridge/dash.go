@@ -16,6 +16,7 @@ import (
 	"github.com/stickland1101/bridge/internal/agents"
 	"github.com/stickland1101/bridge/internal/dash"
 	"github.com/stickland1101/bridge/internal/enroll"
+	"github.com/stickland1101/bridge/internal/execstate"
 	"github.com/stickland1101/bridge/internal/executor"
 	"github.com/stickland1101/bridge/internal/placement"
 	"github.com/stickland1101/bridge/internal/proto"
@@ -65,7 +66,8 @@ func cmdDash(args []string) {
 	execQueueFile := fs.String("exec-queue", taskqueue.DefaultPath(), "bridge exec/acp-remote 跨进程排队票据文件（空表示不展示）")
 	relayControl := fs.String("relay-control", relayctl.DefaultControlPath(), "relay 域控制文件（面板写入，relay 读取；空表示关闭启停视图）")
 	relayStatus := fs.String("relay-status", relayctl.DefaultStatusPath(), "relay 域状态文件（relay 写入，面板读取；空表示关闭启停视图）")
-	executorsState := fs.String("executors", executor.DefaultStatePath(), "executor apply 状态文件 executors.json（面板只读；空表示不按执行端展开服务器卡片）")
+	executorsState := fs.String("executors", executor.DefaultStatePath(), "executor apply 摘要文件 executors.json（面板只做对账清理 + 新鲜度展示，不再当卡片来源；空表示关闭对账）")
+	executorDead := fs.String("executor-dead", execstate.DefaultDeadPath(), "relay 写的死亡标记 executor-dead.json（面板对账清理残留条目；空表示不清理）")
 	proxyStatus := fs.String("proxy-status", defaultProxyStatusPath(), "colab_proxy 状态文件（面板只读：连接数/权重/模式；空表示不展示）")
 	providerStatusDir := fs.String("provider-status-dir", "", "provider status discovery 目录（每 provider 一份 status JSON；空表示 ~/.config/bridge/provider-status.d 或 BRIDGE_PROVIDER_STATUS_DIR）")
 	agentsOn := fs.Bool("agents", true, "启用 Agents 视图（remote agent 驱动状态 + 意向队列）")
@@ -190,6 +192,7 @@ func cmdDash(args []string) {
 		RelayControlPath:      *relayControl,
 		RelayStatusPath:       *relayStatus,
 		ExecutorsPath:         *executorsState,
+		ExecutorDeadPath:      *executorDead,
 		ProxyStatusPath:       *proxyStatus,
 		ProviderStatusDir:     *providerStatusDir,
 		AgentsOn:              *agentsOn,

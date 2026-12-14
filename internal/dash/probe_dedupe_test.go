@@ -29,7 +29,7 @@ func TestServerCardReusesLegacyProbe(t *testing.T) {
 
 	// 本轮旧后端已经真探过：卡片只复用，不再发请求。
 	legacy := map[string]client.Health{"kaggle-2": {OK: true, Name: "kaggle-2"}}
-	cards, _ := c.collectServerCards(context.Background(), relay, nil, nil, legacy)
+	cards, _ := c.collectServerCards(context.Background(), relay, nil, legacy)
 	if n := hits.Load(); n != 0 {
 		t.Fatalf("旧后端本轮已探过，卡片不应重复探活，实际请求 %d 次", n)
 	}
@@ -39,7 +39,7 @@ func TestServerCardReusesLegacyProbe(t *testing.T) {
 
 	// 本轮没真探（未到点/无 legacy 结果）时保持原语义：卡片自己探一次。
 	c.beginCardRound()
-	cards, _ = c.collectServerCards(context.Background(), relay, nil, nil, nil)
+	cards, _ = c.collectServerCards(context.Background(), relay, nil, nil)
 	if n := hits.Load(); n != 1 {
 		t.Fatalf("无 legacy 结果时卡片应自己探 1 次，实际 %d 次", n)
 	}

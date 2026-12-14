@@ -105,7 +105,7 @@ type Backend struct {
 	Degraded      bool   `json:"degraded,omitempty"`
 	// Stale 表示元数据来源（relay 心跳）已过期，卡片仍展示。
 	Stale bool `json:"stale,omitempty"`
-	// Roots 是服务器执行端允许访问的根目录（executors.json）。
+	// Roots 是服务器执行端允许访问的根目录（executors/ 策略）。
 	Roots []string `json:"roots,omitempty"`
 	// Proxy 是 colab_proxy 状态里与这条租约相关的连接数/权重/模式。
 	Proxy *ProxyInfo `json:"proxy,omitempty"`
@@ -164,6 +164,29 @@ type Backend struct {
 	// Deletable 表示这是有 resident 策略的常驻设备，面板可以走删除流程；
 	// 租约/colab 卡与无法确认策略的成员不给删除入口。
 	Deletable bool `json:"deletable,omitempty"`
+
+	// —— 运行时身份（DASH-IDENTITY）——
+	// RuntimeKind 是展示用的运行时类型：执行端上报的 runtime_kind 优先，
+	// 其次策略/backends.json 的配置 kind（kaggle/colab/modelscope/resident）。
+	// 它和 Kind 不是一回事：Kind 是卡片类别（server/colab/空），决定前端
+	// 渲染方式；RuntimeKind 只决定徽标文案——server 卡也要显示 "kaggle"。
+	RuntimeKind string `json:"runtime_kind,omitempty"`
+	// RuntimeID/Host 是执行端 /v1/health 自报的实例 id 与主机名。
+	RuntimeID string `json:"runtime_id,omitempty"`
+	Host      string `json:"host,omitempty"`
+	// HealthName 是执行端自报的注册名（身份校验用，不是卡片名）。
+	HealthName string `json:"health_name,omitempty"`
+	// IdentityMismatch 表示同一端口上应答的是另一台执行端：不得以旧名
+	// 显示在线（幽灵在线），必须降级并给出真实名字。
+	IdentityMismatch bool `json:"identity_mismatch,omitempty"`
+	// Aliases 是同一 backend_url 上的其它注册名：只展示，不单独出卡，
+	// 也不参与调度/删除判定（调度读 backends.json，不受展示层影响）。
+	Aliases []string `json:"aliases,omitempty"`
+	// MetaUnknown 记录仍未知的展示字段及原因（not_reported/not_applicable），
+	// 前端据此显示"未上报/不适用"，只有真的没有数据才回落 unknown。
+	MetaUnknown []MetaGap `json:"meta_unknown,omitempty"`
+	// Updated 是这张卡片元数据的最新观测时刻（策略 mtime/relay 状态/探活）。
+	Updated int64 `json:"updated,omitempty"`
 }
 
 // Viewer 是当前访问者的身份信息，下发到前端做权限控制。
@@ -232,6 +255,8 @@ type Snapshot struct {
 	DeviceOps map[string]DeviceOp `json:"device_ops,omitempty"`
 	// DevicesOn 表示服务端启用了设备管理（注册码/删除/隐藏）。
 	DevicesOn bool `json:"devices_on,omitempty"`
+	// Registry 是控制面注册表（executors.json）的对账/新鲜度视图。
+	Registry *RegistryState `json:"registry,omitempty"`
 }
 
 // SchedState 是面板用的调度快照。
@@ -316,8 +341,15 @@ type Config struct {
 	RelayStatusPath  string
 
 	// ExecutorsPath 是 `bridge executor apply` 写的摘要文件（executors.json）。
-	// 空表示不按执行端展开服务器卡片（回落到 backends.json 的旧行为）。
+	//
+	// DASH-IDENTITY 起它不再是卡片的事实来源（服务器卡改读 executors/
+	// 策略目录 + backends.json + relay-status 三源），但仍被 CLI（executor
+	// ls/drift）读取，所以面板负责对账清理残留条目、并报告 updated 新鲜度。
+	// 空表示关闭对账（不读不写）。
 	ExecutorsPath string
+	// ExecutorDeadPath 是 relay 写的 executor-dead.json（死亡标记）。
+	// 空表示不清理（库调用方不传就不动这个文件）。
+	ExecutorDeadPath string
 	// ProxyStatusPath 是 colab_proxy 写的状态文件（连接数/权重/模式）。
 	// 空表示租约卡不展示代理信息。
 	ProxyStatusPath string
@@ -575,6 +607,11 @@ func (c *Collector) Snapshot() Snapshot {
 		}
 		out.Relay = &r
 	}
+	if c.snap.Registry != nil {
+		reg := *c.snap.Registry
+		reg.Pruned = append([]PruneAction{}, c.snap.Registry.Pruned...)
+		out.Registry = &reg
+	}
 	if c.cfg.Placement != nil {
 		_ = c.cfg.Placement.Reload()
 		out.Pins = c.cfg.Placement.All()
@@ -584,6 +621,8 @@ func (c *Collector) Snapshot() Snapshot {
 		out.Backends[i].History = append([]Sample{}, c.snap.Backends[i].History...)
 		out.Backends[i].Procs = append([]proto.Proc{}, c.snap.Backends[i].Procs...)
 		out.Backends[i].Roots = append([]string{}, c.snap.Backends[i].Roots...)
+		out.Backends[i].Aliases = append([]string{}, c.snap.Backends[i].Aliases...)
+		out.Backends[i].MetaUnknown = append([]MetaGap{}, c.snap.Backends[i].MetaUnknown...)
 		if c.snap.Backends[i].Proxy != nil {
 			pi := *c.snap.Backends[i].Proxy
 			out.Backends[i].Proxy = &pi
@@ -686,11 +725,13 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 	// 动态执行端视图：colab 租约展开成一条一卡，服务器执行端一台一卡。
 	// 两者都在这里一次性算好，旧 backends.json 卡片只负责"没被展开的部分"。
 	relayState := c.collectRelay()
-	execs := loadExecutorsReadOnly(c.cfg.ExecutorsPath)
+	// 注册表对账（DASH-IDENTITY-A/B）：executors.json / relay-control /
+	// executor-dead 的残留清理 + 摘要新鲜度，走代码路径并记审计。
+	registry := c.reconcileState(relayState, time.Now())
 	proxy := loadProxyStatusReadOnly(c.cfg.ProxyStatusPath)
 	c.beginCardRound()
 	colabCards, colabNames := c.collectColabCards(ctx, schedState, proxy, relayState)
-	serverCards, serverNames := c.collectServerCards(ctx, relayState, execs, colabNames, legacyProbed)
+	serverCards, serverNames := c.collectServerCards(ctx, relayState, colabNames, legacyProbed)
 	// discovery 视图：每 provider 一份 status 文件展开成卡片；同名已被
 	// 租约卡/服务器卡覆盖的 backend 不重复出卡（见下方 suppressed）。
 	providerStatuses := loadProviderStatuses(c.providerStatusDirOf())
@@ -700,10 +741,14 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 	}
 	providerCards := providerCards(providerStatuses, priorityByName, time.Now())
 	providerNames := providerNameSet(providerStatuses)
+	// colab 策略/后端由租约卡负责（一条租约一张卡），旧卡片必须让位。
+	// 这里只用策略目录，不再读 executors.json。
 	colabExecs := map[string]bool{}
-	for name, e := range execs {
-		if strings.EqualFold(strings.TrimSpace(e.Kind), "colab") {
-			colabExecs[name] = true
+	if pcards, _ := loadPolicyCards(c.policyDir()); len(pcards) > 0 {
+		for name, pc := range pcards {
+			if pc.Kind == "colab" {
+				colabExecs[name] = true
+			}
 		}
 	}
 	// suppressed 决定一条 backends.json 旧卡片是否让位给动态卡片：
@@ -823,6 +868,7 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 	out.Queue = readQueue(c.cfg.QueuePath)
 	out.Sched = schedState
 	out.Relay = relayState
+	out.Registry = registry
 	out.ThreePool = c.cachedThreePool()
 
 	// 会话生命周期事件：从 shim 写的 JSONL 读尾部，聚合成会话与失败列表。
