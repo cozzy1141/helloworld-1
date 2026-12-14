@@ -12,7 +12,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/stickland1101/bridge/internal/client"
 	"github.com/stickland1101/bridge/internal/credbroker"
+	"github.com/stickland1101/bridge/internal/credtools"
 	"github.com/stickland1101/bridge/internal/preflight"
 )
 
@@ -50,6 +52,12 @@ const (
 	// falls back to a static PAT in the base environment. Off by default.
 	envCredCapabilityOnly = "BRIDGE_CRED_CAPABILITY_ONLY"
 
+	// envCredLaneVersion pins the executor build the lane must report before a
+	// capability is dispatched to it. Unset means "any build that reports the
+	// credential plane", which still refuses a pre-fix binary (those report
+	// nothing). See docs/cred-dispatch-lane-env-20261214.md.
+	envCredLaneVersion = "BRIDGE_CRED_LANE_VERSION"
+
 	credDispatchModeIssue = "issue"
 	credDispatchModeLease = "lease"
 )
@@ -76,6 +84,11 @@ type credDispatchConfig struct {
 	// continuing with the base environment (which may still point at the
 	// image's static PAT). It also strips static-PAT git env pointers.
 	CapabilityOnly bool
+	// LaneVersion, when set, is the exact bridge_version a lane must report
+	// before it may receive a capacity-only dispatch. It closes the "old lease
+	// kept the old binary" hole: a lease that never got refreshed fails loudly
+	// instead of serving with a stale helper.
+	LaneVersion string
 }
 
 // credDispatchLeaseMode reports whether the lease-reuse wiring is selected.
@@ -198,9 +211,19 @@ func parseCredDispatchConfig(getenv func(string) string) (credDispatchConfig, er
 	} else if err := spec.Validate(); err != nil {
 		return credDispatchConfig{}, err
 	}
+	laneVersion := strings.TrimSpace(getenv(envCredLaneVersion))
+	if strings.ContainsAny(laneVersion, " \t\r\n") {
+		return credDispatchConfig{}, fmt.Errorf("%s must be a single version token", envCredLaneVersion)
+	}
+	if capabilityOnly && laneVersion == "" {
+		// Refusing to start without a pin would be too strict for a mixed
+		// fleet; the dispatch gate below still refuses a pre-fix lane.
+		laneVersion = ""
+	}
 	return credDispatchConfig{
 		AdminSocket: socket, BrokerURL: brokerURL, Spec: spec,
 		Mode: mode, LeaseTokenFile: leaseTokenFile, CapabilityOnly: capabilityOnly,
+		LaneVersion: laneVersion,
 	}, nil
 }
 
@@ -285,6 +308,35 @@ func stripStaticCredentialEnv(baseEnv []string) ([]string, int) {
 		out = append(out, kv)
 	}
 	return out, removed
+}
+
+// checkLaneCredPlane is the dispatch-time lane-readiness gate. It answers one
+// question: can this lease actually *use* a capability right now?
+//
+//	A pre-fix executor reports no bridge_version and no credential features,
+//	which is exactly the "old lease silently kept the old binary" case: the
+//	helper it needs does not exist on that host. Refusing the lane (rather
+//	than issuing a token nobody can spend) turns a silent stale-credential
+//	fallback into a visible CRED-DISPATCH-LANE-STALE line.
+//
+// requireVersion is the optional exact pin (BRIDGE_CRED_LANE_VERSION).
+func checkLaneCredPlane(h client.Health, requireVersion string) error {
+	ver := strings.TrimSpace(h.BridgeVersion)
+	if ver == "" {
+		return fmt.Errorf("lane binary reports no bridge_version (pre-fix executor: refresh it with the current bridge build)")
+	}
+	if req := strings.TrimSpace(requireVersion); req != "" && ver != req {
+		return fmt.Errorf("lane bridge_version %q != required %q (refresh the executor binary)", ver, req)
+	}
+	if !credtools.HasFeature(h.CredPlane, credtools.FeatureDispatchEnv) {
+		return fmt.Errorf("lane bridge_version %q does not report the %s feature (refresh the executor binary)",
+			ver, credtools.FeatureDispatchEnv)
+	}
+	if !h.CredHelper {
+		return fmt.Errorf("lane bridge_version %q has no %s on PATH (run `bridge cred install` on the lane)",
+			ver, credtools.HelperName)
+	}
+	return nil
 }
 
 // validateCapabilityOnlyEnv is the startup gate for the Stage8 switch. When it
@@ -394,6 +446,14 @@ func (r *acpRunner) issueDispatchCredentialHandle(ctx context.Context, target pr
 		if removed > 0 {
 			d.logf("CRED-DISPATCH-CAPABILITY-ONLY trace=%s stripped_static_env=%d", r.cfg.trace, removed)
 		}
+		// Last-mile gate: a lease that is still running a pre-fix binary must
+		// not receive a capability. It would have no helper to use it, so the
+		// session would fall back to whatever stale git credential it has.
+		if err := checkLaneCredPlane(target.Health, d.cfg.LaneVersion); err != nil {
+			d.logf("CRED-DISPATCH-LANE-STALE trace=%s backend=%s lease=%q version=%q err=%v",
+				r.cfg.trace, target.Backend.Name, target.Lease.ID, target.Health.BridgeVersion, err)
+			return nil, nil, fmt.Errorf("capability-only: %w", err)
+		}
 	}
 	if d.err != nil {
 		d.warn.Do(func() { d.logf("CRED-DISPATCH-OFF trace=%s err=%v", r.cfg.trace, d.err) })
@@ -448,6 +508,17 @@ func (r *acpRunner) issueDispatchCredentialHandle(ctx context.Context, target pr
 	out := append([]string(nil), baseEnv...)
 	out = append(out, credbroker.DispatchEnv(h.Token, d.cfg.BrokerURL, h.Lane, h.ID,
 		h.ExpiresAt, h.MaxExpiresAt, h.Lease)...)
+	// Self-check the seven-key contract before the env leaves this process.
+	// A short env is a bug here, not a lane problem, so it is always fatal
+	// under capability-only (never silently start git without a credential).
+	if missing := credtools.MissingCredKeys(out); len(missing) > 0 {
+		d.logf("CRED-DISPATCH-ENV-SHORT trace=%s id=%s missing=%s",
+			r.cfg.trace, h.ID, strings.Join(missing, ","))
+		if capabilityOnly {
+			r.discardDispatchHandle(h, "dispatch-env-short")
+			return nil, nil, fmt.Errorf("capability-only: dispatched env missing %s", strings.Join(missing, ","))
+		}
+	}
 	if d.cfg.credDispatchLeaseMode() {
 		d.logf("CRED-DISPATCH-LEASE trace=%s id=%s shared=%t derived_from=%s lane=%s backend=%s lease=%s expires=%s max_expires=%s",
 			r.cfg.trace, h.ID, h.Shared, h.DerivedFrom, h.Lane, h.Backend, h.Lease,

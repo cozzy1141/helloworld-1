@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/stickland1101/bridge/internal/auth"
+	"github.com/stickland1101/bridge/internal/credtools"
 	"github.com/stickland1101/bridge/internal/logx"
 	"github.com/stickland1101/bridge/internal/relay"
 	"github.com/stickland1101/bridge/internal/server"
@@ -147,6 +148,7 @@ func cmdServe(args []string) {
 	cfg := server.Config{
 		Name:               *name,
 		Token:              token,
+		BridgeVersion:      Version,
 		AllowedRoots:       rootList,
 		MaxJobs:            *maxJobs,
 		MaxSessions:        *maxSessions,
@@ -180,6 +182,13 @@ func cmdServe(args []string) {
 		DestroyMaxPgids: *destroyMaxPgids,
 	}
 	srv := server.New(cfg)
+	// 凭据面自安装（CRED-DISPATCH-LANE-ENV）：单二进制 lane（Colab/Kaggle）
+	// 只收到 bridge 一个文件，而 cred-git-helper/cred-lease 历史上只存在于
+	// docker lane 镜像 → 这类租约静默没有凭据面（git 仍指向暂存 PAT）。
+	// serve 启动时补齐两个同名 shim，现网升级到本版本即自动到位，不依赖
+	// 跨仓 bootstrap 改动。默认只在凭据面开启时生效，BRIDGE_CRED_SELF_INSTALL
+	// 可显式覆盖；失败只记日志，doctor/派发门禁仍会拦住。
+	credtools.SelfInstall(os.Getenv, "", log.Printf)
 	// 孤儿扫描：destroy 后复查墓碑、杀残留进程（见 internal/server/orphan.go）。
 	// 同步销毁（destroy 内直接补杀逃逸进程）是主力，扫描降级为验证器：
 	// 复查墓碑幸存者，死干净即摘除，仍活着按原判定补杀。
