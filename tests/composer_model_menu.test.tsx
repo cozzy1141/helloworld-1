@@ -198,11 +198,8 @@ test("switching the Composer menu changes the upstream model field and keeps x-o
   appModule = await import("../src/app/wave3-app.tsx");
 
   const originalFetch = globalThis.fetch;
-  // Deployment switch: OA_SECRET_SOURCE now defaults to vault, so this test
-  // exercises the explicit env fallback (the one-version rollback path) using
-  // the settings-held key. Restored in the finally block below.
-  const originalSecretSource = process.env.OA_SECRET_SOURCE;
-  process.env.OA_SECRET_SOURCE = "env";
+  // The key comes straight from the settings panel, which persists it in the
+  // browser's site storage; no env switch participates in this path.
   const requests: CapturedRequest[] = [];
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : (input as Request).url;
@@ -284,8 +281,6 @@ test("switching the Composer menu changes the upstream model field and keeps x-o
   } finally {
     stopTicker?.();
     globalThis.fetch = originalFetch;
-    if (originalSecretSource === undefined) delete process.env.OA_SECRET_SOURCE;
-    else process.env.OA_SECRET_SOURCE = originalSecretSource;
     dom.cleanup();
   }
 });

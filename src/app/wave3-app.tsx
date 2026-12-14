@@ -45,15 +45,6 @@ import { createCronTicker, type CronTicker } from "../cron/wake.ts";
 import { Budget, type BudgetSnapshot } from "../execution/budget.ts";
 import { lookupModel, makePriceCost, type CatalogSnapshot } from "../providers/catalog.ts";
 import { createGatewayStreamFn } from "../providers/gateway-stream.ts";
-import { resolveProviderCredential } from "../providers/credential.ts";
-import { CredentialResolutionError } from "../execution/host-credentials.ts";
-import {
-  describeCredentialFailure,
-  type CredentialGuide,
-} from "./credential-guide.ts";
-import type { VaultOpenRequest } from "../ui/VaultUnlockPanel.tsx";
-import type { CredentialResolver, SecretSource } from "../execution/host-credentials.ts";
-import { resolveEntrySecretSource } from "./entry-secret-source.ts";
 import { attemptUsageId, UsageLedger } from "../providers/metering.ts";
 import {
   attachSubagentUsageRecorder,
@@ -69,13 +60,11 @@ import {
   chatModelOptions,
   modelOptions,
   normalizeThinkingLevel,
-  persistSettingsKeyToVault,
   saveSettings,
   thinkingLevelOptions,
   type AppSettings,
   type AppThinkingLevel,
   type SettingsSaveResult,
-  type SettingsMigrationResult,
 } from "../providers/settings.ts";
 import { applyComposerModelPreset, COMPOSER_MODEL_PRESETS, composerModelChipLabel, composerModelLabel } from "../providers/composerModels.ts";
 import {
@@ -110,7 +99,6 @@ import {
 } from "../session/sessionActions.ts";
 import { Approval, ApprovalController, approvalBeforeToolCall } from "../ui/Approval.tsx";
 import { BudgetGate } from "../ui/BudgetGate.tsx";
-import { VaultUnlockPanel } from "../ui/VaultUnlockPanel.tsx";
 import { ErrorToast } from "../ui/ErrorToast.tsx";
 import { toUserFacingError, type UserFacingError } from "./error-toast-copy.ts";
 import { Composer } from "../ui/Composer.tsx";
@@ -122,9 +110,6 @@ import { ThemeToggle, useOaTheme } from "../ui/ThemeToggle.tsx";
 import { OA_THEME_CSS } from "../ui/theme.ts";
 import { SessionTree } from "../ui/SessionTree.tsx";
 import { loadDevMode, saveDevMode } from "./dev-mode.ts";
-import { SnapshotVaultPanel, type SnapshotBackend } from "../ui/SnapshotStoragePanel.tsx";
-import type { AsyncSnapshotStorage } from "../execution/snapshot-storage-async.ts";
-import type { VaultSession, VaultSessionSnapshot } from "../execution/vault-session.ts";
 import { TaskPanel } from "../ui/TaskPanel.tsx";
 import { Terminal, TerminalBuffer, runCommandToBuffer } from "../ui/Terminal.tsx";
 import {
@@ -176,19 +161,6 @@ export interface Wave3AppOptions {
   /** Fail-closed default: write tools stay hidden unless explicitly allowlisted. */
   mcpReadOnlyMode?: boolean;
   mcpAllowWriteTools?: string[];
-  /** Optional resolver injection; absent means the unchanged env default. */
-  credentialResolver?: CredentialResolver;
-  /** Optional vault entry name; does not change env-mode values. */
-  credentialKey?: string;
-  /**
-   * S3 wiring: host-injected snapshot storage. Absent means the panel keeps its
-   * current default (plain IDB) — the pre-wiring behaviour, unchanged.
-   */
-  snapshotStorage?: AsyncSnapshotStorage | null;
-  /** Declared snapshot backend; only "vault+async" enables the locked surface. */
-  snapshotBackend?: SnapshotBackend;
-  /** Host-owned vault session; the unlock panel and this shell share it. */
-  vaultSession?: VaultSession;
   budgetLimits?: ConstructorParameters<typeof Budget>[0];
   /**
    * Stored per-session id to reuse on restore (from the session JSONL header).
@@ -227,13 +199,6 @@ export interface Wave3Services {
   proposedChanges: FileChange[];
   /** Browser-side provider registry — built only from providers/* subpaths. */
   registry: ProviderRegistry;
-  /** Optional credential resolver injected by the host (vault mode only). */
-  credentialResolver?: CredentialResolver;
-  credentialKey?: string;
-  /** S3 wiring: snapshot storage/backend + shared vault session (vault mode only). */
-  snapshotStorage?: AsyncSnapshotStorage | null;
-  snapshotBackend?: SnapshotBackend;
-  vaultSession?: VaultSession;
   /** models.dev snapshot (vendored, never fetched at runtime). */
   catalog: CatalogSnapshot;
   catalogAsOf: string;
@@ -247,8 +212,6 @@ export interface Wave3Services {
   runCommand?: (command: string, buffer: TerminalBuffer) => Promise<void>;
   /** Tool-call loop bound to the injected browser backends and this session's budget. */
   toolLoop?: ToolLoop;
-  /** A4 R-a: outcome of the legacy-plaintext settings migration on load. */
-  settingsMigration?: SettingsMigrationResult;
   /**
    * Contract tools declared to the generation turn, assembled live on every
    * read (OA-GAP-Q1 dynamic registry): ToolLoop `execute` (when a browser
@@ -275,12 +238,6 @@ export interface Wave3Services {
   /** Q4 context-window override (absent = model window at generation time). */
   compactionContextWindow?: number;
 }
-
-/** Stable identity for "no vault session injected" (SSR + client agree). */
-const UNAVAILABLE_VAULT_SNAPSHOT = Object.freeze({
-  status: "unavailable",
-  source: "none",
-}) as unknown as VaultSessionSnapshot;
 
 const SYSTEM_PROMPT =
   "You are the one-agent assistant. Sessions are a JSONL tree; tools run in a browser sandbox only " +
@@ -316,12 +273,7 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
   const catalog = catalogSnapshot();
   const catalogAsOf = catalogMeta().fetchDate;
   const usage = new UsageLedger();
-  const initialSettingsMigration: { result?: SettingsMigrationResult } = {};
-  const initialSettings = loadSettings(undefined, undefined, {
-    onMigration: (result) => {
-      initialSettingsMigration.result = result;
-    },
-  });
+  const initialSettings = loadSettings();
   usage.setActiveModel(initialSettings.provider, initialSettings.modelId);
   // P1-2 residual (postmerge D2): the subagent sink/attach pair was test-only
   // because no app entry wired it. Create the sink over this session's ledger
@@ -511,11 +463,6 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
     mcp,
     proposedChanges,
     registry,
-    ...(options.credentialResolver ? { credentialResolver: options.credentialResolver } : {}),
-    ...(options.credentialKey ? { credentialKey: options.credentialKey } : {}),
-    ...(options.snapshotStorage ? { snapshotStorage: options.snapshotStorage } : {}),
-    ...(options.snapshotBackend ? { snapshotBackend: options.snapshotBackend } : {}),
-    ...(options.vaultSession ? { vaultSession: options.vaultSession } : {}),
     catalog,
     catalogAsOf,
     usage,
@@ -524,7 +471,6 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
     systemPrompt: options.systemPrompt ?? SYSTEM_PROMPT,
     ...(runCommand ? { runCommand } : {}),
     ...(toolLoop ? { toolLoop } : {}),
-    ...(initialSettingsMigration.result ? { settingsMigration: initialSettingsMigration.result } : {}),
   get generationTools(): Tool[] {
     return getGenerationTools();
   },
@@ -648,17 +594,6 @@ function AppIcon({ name, size = 18 }: { name: AppIconName; size?: number }): Rea
 
 export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): ReactElement {
   const { queues, taskStore, cronStore, ticker, budget, approvals, terminal, mcp } = services;
-  // The deployment's *actual* secret source, resolved with the same order as
-  // the app entry (window → build flag → process.env → vault default). It only
-  // selects the correct VAULT-UNAVAILABLE banner/hint copy; it never switches
-  // the wiring. An injected resolver still wins below (it is vault-only).
-  const deploymentSecretSource: SecretSource = (() => {
-    try {
-      return resolveEntrySecretSource();
-    } catch {
-      return "vault";
-    }
-  })();
   const sessionStoreRef = useRef<SessionStore | undefined>(undefined);
   if (!sessionStoreRef.current) sessionStoreRef.current = new SessionStore();
   const sessionStore = sessionStoreRef.current;
@@ -695,30 +630,11 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
   /** Non-null after a settings write failed: rendered as a persistent alert (V12b). */
   const [settingsSaveError, setSettingsSaveError] = useState<SettingsSaveResult | null>(null);
-  /**
-   * OA-VAULT-KEYFIX: last apiKey value known to have landed in the vault entry
-   * (null = none known this session). Dedupes the per-keystroke save path and
-   * lets the generation path complete a pending write exactly once. Holds no
-   * key material beyond what `settings` state already holds.
-   */
-  const vaultPersistedKeyRef = useRef<string | null>(null);
   /** A4 R-d′: the mirror's last failed write, read on every render (setSessions
    *  and setSessionRev re-render right after the failing call, so no new
    *  subscription machinery is needed). */
   const sessionWriteState = sessionStore.getWriteState();
-  /** A4 R-a: a failed legacy-plaintext rewrite, captured during service start. */
-  const settingsMigration = services.settingsMigration;
   const [generation, setGeneration] = useState<GenerationState>(idleGeneration);
-  /**
-   * OA-VAULT-FLOW: the single place a credential failure is reported. Rendered
-   * once, next to the composer, in Chinese and with the button that fixes it —
-   * never duplicated into the transcript + status line as raw English.
-   */
-  const [credentialGuide, setCredentialGuide] = useState<CredentialGuide | null>(null);
-  /** Host-driven "jump into the vault form" request (panel open, one click). */
-  const [vaultOpenRequest, setVaultOpenRequest] = useState<VaultOpenRequest | null>(null);
-  const vaultSeqRef = useRef(0);
-  const vaultDetailsRef = useRef<HTMLDetailsElement | null>(null);
   const [usageSnapshot, setUsageSnapshot] = useState(() => services.usage.snapshot());
   const busyRef = useRef(false);
   const subagentFallbackSeq = useRef(0);
@@ -740,94 +656,14 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
   // for retry/debug; only the Chinese copy is rendered visibly.
   const [errorToast, setErrorToast] = useState<UserFacingError | null>(null);
 
-  // S3 wiring (B4/B9): the host owns the vault session; subscribe so the
-  // snapshot panel re-reads on lock transitions. No session → unavailable.
-  const vaultSession = services.vaultSession;
-  const subscribeVault = useCallback(
-    (listener: () => void) => (vaultSession ? vaultSession.subscribe(listener) : () => {}),
-    [vaultSession],
-  );
-  const vaultRead = useCallback(
-    () => vaultSession?.snapshot() ?? UNAVAILABLE_VAULT_SNAPSHOT,
-    [vaultSession],
-  );
-  const vaultSnapshot = useSyncExternalStore(subscribeVault, vaultRead, vaultRead);
-  const vaultStatus = vaultSession ? vaultSnapshot.status : "unavailable";
-
-  // R11: the shell owns the injected session and disposes it exactly once.
-  useEffect(() => {
-    if (!vaultSession) return;
-    return () => vaultSession.dispose();
-  }, [vaultSession]);
-
-  // OA-VAULT-FLOW (2026-12-14): in vault mode a locked vault blocks sending.
-  // That is a fact of the credential path, so the UI states it up front instead
-  // of calling the panel "optional".
-  const vaultResolver = services.credentialResolver;
-  const vaultRequired = Boolean(vaultResolver && vaultResolver.source === "vault" && vaultResolver.locked);
-  const vaultSummaryLabel = deploymentSecretSource === "env"
-    ? "本机密钥（环境变量）"
-    : !vaultResolver
-      ? "本机密钥（未接入）"
-      : vaultStatus === "unlocked"
-        ? "本机密钥（已解锁）"
-        : "本机密钥（发送前需解锁）";
-
-  /**
-   * Land the user in the vault form that unblocks sending: open the sidebar
-   * details (and the narrow-screen drawer), then hand the panel an open request.
-   */
-  const openVaultPanel = useCallback((panel: "unlock" | "init") => {
-    vaultSeqRef.current += 1;
-    setVaultOpenRequest({ panel, seq: vaultSeqRef.current });
-    setDrawerOpen(true);
-    const details = vaultDetailsRef.current;
-    if (details) {
-      details.open = true;
-      details.scrollIntoView({ block: "nearest" });
-    }
-  }, []);
-
-  /**
-   * One report path for credential failures. Returns false for anything else,
-   * so the caller's existing (redacted) error handling stays untouched.
-   * The action is refined by probing the vault: an empty vault offers
-   * "设置金库", an existing one "解锁金库".
-   */
-  const reportCredentialFailure = useCallback(async (error: unknown): Promise<boolean> => {
-    const guide = describeCredentialFailure(error);
-    if (!guide) return false;
-    let action = guide.action;
-    if (action === "unlock") {
-      if (!services.credentialResolver) action = null;
-      else if (vaultSession) {
-        try {
-          if ((await vaultSession.probeInitialization()) === "empty") action = "init";
-        } catch {
-          // Probe failure keeps the conservative unlock path.
-        }
-      }
-    }
-    setCredentialGuide({ ...guide, action });
-    return true;
-  }, [services.credentialResolver, vaultSession]);
-
-  // A successful unlock makes the guidance obsolete — but it is the only
-  // pointer back to the failed request, so it flips to a "可以重试" state
-  // instead of vanishing. The next send clears it.
+  /** True once a key is present: that is all sending needs. */
+  const keyReady = Boolean(settings.apiKey.trim());
 
   // OA-ERROR-TOAST-V2: a new turn (or a successful one) retires the old toast;
   // the error phase itself keeps it until the user closes it or acts on it.
   useEffect(() => {
     if (generation.phase !== "error") setErrorToast(null);
   }, [generation.phase]);
-
-  /** Panel props come straight from host injection (B3); no new default. */
-  const snapshotSource = useMemo(() => {
-    if (services.snapshotStorage === undefined) return {};
-    const locked = vaultSession ? vaultStatus !== "unlocked" : services.snapshotBackend === "vault+async";
-    return { storage: services.snapshotStorage, backend: services.snapshotBackend, locked };
-  }, [services.snapshotStorage, services.snapshotBackend, vaultSession, vaultStatus]);
 
   const subscribeApprovals = useCallback((listener: () => void) => approvals.subscribe(listener), [approvals]);
   const approvalSnapshot = useSyncExternalStore(
@@ -845,48 +681,12 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
     return () => clearInterval(handle);
   }, [budget]);
 
-  const applySettings = (next: AppSettings, options?: { apiKeyExplicit?: boolean }) => {
+  const applySettings = (next: AppSettings) => {
     const saved = saveSettings(next);
     // V12b: a failed write must be visible, not silently swallowed. A later
     // successful write clears the notice; the in-memory value always applies
     // (fail-open), and the notice never carries key material.
     setSettingsSaveError(saved.ok ? null : saved);
-    // OA-VAULT-KEYFIX: in vault mode the sink write above is invisible to the
-    // provider call site (it reads only the vault entry), so land the same
-    // value through the resolver's `put` face — the same face vault
-    // initialization uses for the verifier. Env mode is a no-op inside the
-    // helper. A failure is loud, never a silent env downgrade.
-    // OA-GAP-Q5 eviction fix: after a reload the in-memory apiKey is "" by
-    // design (memory-only contract) while the real key sits in the vault
-    // entry, and `vaultPersistedKeyRef` is still null. A settings patch that
-    // does not touch the key field (thinking level, model, base URL, …)
-    // therefore carries "" without the operator clearing anything — landing
-    // it would overwrite the vault entry and the next generation would fail
-    // UNKNOWN_KEY. Only an explicit apiKey patch (the panel key input,
-    // including an explicit clear to "", whose overwrite semantics are the
-    // K4 contract) or a non-empty new key may write through to the vault;
-    // a carried empty value from a non-key patch never evicts the entry.
-    // The generation path still heals a non-empty unlanded key before
-    // resolving, and `persistSettingsKeyToVault` itself is unchanged.
-    const vaultResolver = services.credentialResolver;
-    if (
-      vaultResolver?.source === "vault" &&
-      typeof vaultResolver.put === "function" &&
-      next.apiKey !== vaultPersistedKeyRef.current &&
-      (options?.apiKeyExplicit || next.apiKey)
-    ) {
-      const writtenKey = next.apiKey;
-      void persistSettingsKeyToVault(next, vaultResolver, services.credentialKey).then((vaultSaved) => {
-        if (vaultSaved.ok) {
-          vaultPersistedKeyRef.current = writtenKey;
-          setSettingsSaveError((current) =>
-            current?.code === "VAULT_KEY_WRITE_FAILED" ? null : current,
-          );
-        } else {
-          setSettingsSaveError(vaultSaved);
-        }
-      });
-    }
     const modelChanged =
       next.provider !== settings.provider || next.modelId !== settings.modelId;
     if (modelChanged) {
@@ -906,10 +706,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
   };
 
   const updateSettings = (patch: Partial<AppSettings>) => {
-    applySettings(
-      { ...settings, ...patch },
-      { apiKeyExplicit: Object.prototype.hasOwnProperty.call(patch, "apiKey") },
-    );
+    applySettings({ ...settings, ...patch });
   };
 
   /** Persist the live manager as the one JSONL record the sidebar reads. */
@@ -1287,21 +1084,6 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
     const rememberFailed = () =>
       setLastFailedGeneration({ text, sessionId: activeSessionId, prior: turnPrior });
 
-    // OA-VAULT-FLOW: a locked vault makes `resolveProviderCredential` fail
-    // closed for every send. Intercept it here, before the provider call, so
-    // the only thing shown is one Chinese guidance line with the way in (the
-    // typed message stays in the transcript, so nothing is lost). The check
-    // reads the resolver live, so an unlock made through the panel is honoured
-    // even when the host injected no VaultSession to subscribe to.
-    const sendResolver = services.credentialResolver;
-    if (sendResolver && sendResolver.source === "vault" && sendResolver.locked) {
-      setGeneration(idleGeneration());
-      rememberFailed();
-      await reportCredentialFailure(new CredentialResolutionError("VAULT_LOCKED"));
-      return;
-    }
-    setCredentialGuide(null);
-
     if (busyRef.current) {
       // Q4: a running turn no longer swallows input into a dead-end note.
       // The user message is already appended above (durable transcript);
@@ -1333,59 +1115,10 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
       usage: { input: 0, output: 0, cost: 0, costSource: "none" },
     });
 
-    // Provider call-site adoption (14C3, kept across the beautify refactor): default
-    // env mode returns the settings key verbatim; vault mode is fail-closed and
-    // never falls back to env.
-    // OA-VAULT-KEYFIX: complete a not-yet-landed vault write for the current
-    // in-memory key before resolving, so save-then-generate cannot race the
-    // async put. This writes only — the value returned below still comes
-    // exclusively from the vault entry (or the env rollback), never from the
-    // sink, and a locked/corrupt vault still fails closed at resolve.
-    const generationResolver = services.credentialResolver;
-    if (
-      generationResolver?.source === "vault" &&
-      typeof generationResolver.put === "function" &&
-      active.apiKey &&
-      active.apiKey !== vaultPersistedKeyRef.current
-    ) {
-      const healSaved = await persistSettingsKeyToVault(
-        active,
-        generationResolver,
-        services.credentialKey,
-      );
-      if (healSaved.ok) vaultPersistedKeyRef.current = active.apiKey;
-    }
-    try {
-      active = {
-        ...active,
-        apiKey: await resolveProviderCredential({
-          legacyApiKey: active.apiKey,
-          ...(services.credentialKey ? { credentialKey: services.credentialKey } : {}),
-          ...(services.credentialResolver ? { resolver: services.credentialResolver } : {}),
-        }),
-      };
-    } catch (error) {
-      rememberFailed();
-      setGeneration(idleGeneration());
-      if (await reportCredentialFailure(error)) return;
-      const message = safeError(error, active.apiKey);
-      // OA-ERROR-TOAST-V2: a credential/vault failure is user-actionable, so
-      // it is shown once as Chinese copy + unlock/settings entry instead of the
-      // raw English resolver text. Send/retry mechanics are unchanged.
-      const failure = toUserFacingError(message);
-      appendTranscript({
-        role: "assistant",
-        content: [{ type: "text", text: `生成失败：${failure.message}` }],
-        timestamp: new Date().toISOString(),
-      });
-      setGeneration((current) => ({ ...current, phase: "error", status: failure.message, totalMs: Date.now() - startedAt }));
-      setErrorToast(failure);
-      rememberFailed();
-      return;
-    }
-
+    // The key comes straight from the settings the user typed — no resolver
+    // hop, no unlock step: fill it once and the very next send uses it.
     if (!active.apiKey.trim()) {
-      const note = "未配置 API key 或网关地址，请在「模型与网关」填写。";
+      const note = "未配置 API key，请在「模型与网关」填写。";
       appendTranscript({ role: "assistant", content: [{ type: "text", text: note }], timestamp: new Date().toISOString() });
       setGeneration((current) => ({ ...current, phase: "error", status: note, totalMs: Date.now() - startedAt }));
       rememberFailed();
@@ -1698,24 +1431,12 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
   // Readiness is computed before the layout state: the right panel's *default*
   // visibility depends on whether setup is already done (see `ui-prefs.ts`).
   const gatewayReady = settings.baseUrl.trim().length > 0;
-  // A vault source can be callable without a VaultSession: hosts may inject a
-  // credential resolver directly (no session/store wiring). Send must not be
-  // gated shut in that deployment; fail-closed still applies — a locked
-  // resolver or a non-vault source never counts as ready.
-  const injectedVaultReady = Boolean(
-    services.credentialResolver &&
-    services.credentialResolver.source === "vault" &&
-    !services.credentialResolver.locked,
-  );
-  const keyReady = Boolean(settings.apiKey.trim()) || vaultStatus === "unlocked" || injectedVaultReady || deploymentSecretSource === "env";
   const composerReady = gatewayReady && keyReady;
   const composerReason = !gatewayReady && !keyReady
     ? "未配置网关地址和 API key"
     : !gatewayReady ? "未配置网关地址" : "未配置 API key";
   // A disabled field must state why it is disabled; "Enter 发送" contradicted it.
-  const composerBlockReason = !composerReady
-    ? vaultRequired ? "先解锁金库后再发送" : composerReason
-    : null;
+  const composerBlockReason = composerReady ? null : composerReason;
 
   // Layout-only state. All service wiring above is untouched: the same
   // callbacks, stores and component props are simply projected into a
@@ -1768,24 +1489,13 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
   }, [focusKeyRequest]);
 
   /** OA-ERROR-TOAST-V2: route the toast action to the one place that fixes it. */
-  const onErrorToastAction = (action: "unlock-vault" | "settings" | "retry") => {
+  const onErrorToastAction = (action: "settings" | "retry") => {
     if (action === "retry") {
       retryFailedGeneration();
       return;
     }
     setErrorToast(null);
-    if (action === "settings") {
-      focusApiKey();
-      return;
-    }
-    // Vault panel lives in the sidebar bottom; open it (and the mobile drawer).
-    setSidebarCollapsed(false);
-    setDrawerOpen(true);
-    const details = vaultDetailsRef.current;
-    if (details) {
-      details.open = true;
-      details.scrollIntoView?.({ block: "center" });
-    }
+    focusApiKey();
   };
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -2002,11 +1712,6 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
   // user guessing which model the next turn would actually use.
   const modelChipLabel = composerModelChipLabel(settings, activeModelName);
   const model = `${presetLabel} · ${activeModelKey}`;
-  // The guide stays useful after unlocking (a failed send can be retried) and
-  // stops being an "error" the moment the vault is open.
-  const guideUnblocked = Boolean(
-    credentialGuide && credentialGuide.code === "VAULT_LOCKED" && !vaultRequired,
-  );
   const canRetryFailed = lastFailedGeneration?.sessionId === activeSessionId;
 
   const messageText = (content: unknown): string => {
@@ -2104,32 +1809,6 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
           style={{ padding: "6px 10px", background: "var(--oa-error-bg,#f2ebeb)", color: "var(--oa-error,#7c4a4a)", borderBottom: "1px solid var(--oa-error-border,#cdb0b0)", fontSize: 12 }}
         >
           {settingsSaveError.message ?? "保存失败，请重试。"}
-          {settingsSaveError.code === "VAULT_KEY_WRITE_FAILED" ? (
-            <button
-              type="button"
-              className="oa-text-btn"
-              data-testid="settings-save-error-vault"
-              style={{ marginLeft: 8, color: "inherit", textDecoration: "underline" }}
-              onClick={() => openVaultPanel("unlock")}
-            >
-              解锁金库
-            </button>
-          ) : null}
-        </div>
-      ) : null}
-
-      {/* A4 R-a: the legacy-plaintext migration write failed. Fail-open (the turn
-          runs on the in-memory value) but loud — the on-disk copy may still carry
-          the pre-contract plaintext, so the operator is told to re-save. */}
-      {settingsMigration && !settingsMigration.ok ? (
-        <div
-          data-testid="settings-migration-error"
-          data-code={settingsMigration.code ?? "STORAGE_WRITE_FAILED"}
-          role="alert"
-          aria-live="assertive"
-          style={{ padding: "6px 10px", background: "var(--oa-error-bg,#f2ebeb)", color: "var(--oa-error,#7c4a4a)", borderBottom: "1px solid var(--oa-error-border,#cdb0b0)", fontSize: 12 }}
-        >
-          设置迁移失败，请在下方重新保存。
         </div>
       ) : null}
 
@@ -2414,20 +2093,6 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
         </div>
 
         <div className="oa-sidebar-bottom">
-          {/* 14C2 vault 最小解锁 UI：句柄来自既有 credentialResolver 注入面；
-              未注入时面板显示 VAULT-UNAVAILABLE，其横幅 + hint 按实际 secret
-              source 条件化（vault 源 fail-closed 不回退 env / env 回滚态明示 env）。
-              OA-VAULT-FLOW：标题不再写“可选”——vault 源下发送前必须解锁。 */}
-          <details ref={vaultDetailsRef} data-testid="vault-details" className="oa-advanced-inline oa-vault-details">
-            <summary data-testid="vault-details-summary">{vaultSummaryLabel}</summary>
-            <VaultUnlockPanel
-              session={vaultSession}
-              resolver={services.credentialResolver ?? null}
-              secretSource={deploymentSecretSource}
-              verifyKey={services.credentialKey ?? null}
-              openRequest={vaultOpenRequest}
-            />
-          </details>
           <div className="oa-user-row" data-testid="user-row">
             <span className="oa-avatar" aria-hidden="true">oa</span>
             <span className="oa-user-name">stickland1101</span>
@@ -2485,11 +2150,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
                   </>
                 ) : (
                   <p className="oa-empty-hint">
-                    {vaultRequired ? (
-                      <button type="button" className="oa-text-btn" data-testid="empty-open-vault" onClick={() => openVaultPanel("unlock")}>解锁金库</button>
-                    ) : (
-                      <button type="button" className="oa-text-btn" data-testid="empty-open-settings" onClick={focusApiKey}>填上网关与 API key</button>
-                    )}
+                    <button type="button" className="oa-text-btn" data-testid="empty-open-settings" onClick={focusApiKey}>填上网关与 API key</button>
                   </p>
                 )}
               </section>
@@ -2547,56 +2208,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
               >
                 {composerBlockReason ?? composerReason}
                 {" · "}
-                {vaultRequired ? (
-                  <>
-                    <button
-                      type="button"
-                      className="oa-text-btn"
-                      data-testid="send-disabled-unlock-vault"
-                      onClick={() => openVaultPanel("unlock")}
-                    >
-                      解锁金库
-                    </button>
-                    {" · "}
-                  </>
-                ) : null}
                 <button type="button" className="oa-text-btn" data-testid="send-disabled-config" onClick={focusApiKey}>去配置</button>
-              </div>
-            ) : null}
-            {/* OA-VAULT-FLOW: the one place a credential failure is reported.
-                Chinese sentence + the action that fixes it; never echoed into
-                the transcript or the generation status line. */}
-            {credentialGuide ? (
-              <div
-                className="oa-credential-guide"
-                data-testid="credential-guide"
-                data-code={credentialGuide.code}
-                data-action={credentialGuide.action ?? "none"}
-                role={guideUnblocked ? "status" : "alert"}
-              >
-                <span data-testid="credential-guide-text">
-                  {guideUnblocked ? "金库已解锁。" : credentialGuide.text}
-                </span>
-                {!guideUnblocked && (credentialGuide.action === "unlock" || credentialGuide.action === "init") ? (
-                  <button
-                    type="button"
-                    className="oa-text-btn"
-                    data-testid="credential-guide-vault"
-                    onClick={() => openVaultPanel(credentialGuide.action === "init" ? "init" : "unlock")}
-                  >
-                    {credentialGuide.action === "init" ? "设置金库" : "解锁金库"}
-                  </button>
-                ) : null}
-                {!guideUnblocked && credentialGuide.action === "config" ? (
-                  <button type="button" className="oa-text-btn" data-testid="credential-guide-config" onClick={focusApiKey}>
-                    去填写
-                  </button>
-                ) : null}
-                {guideUnblocked && canRetryFailed ? (
-                  <button type="button" className="oa-text-btn" data-testid="credential-guide-retry" onClick={retryFailedGeneration}>
-                    重试发送
-                  </button>
-                ) : null}
               </div>
             ) : null}
             {generation.phase === "streaming" || generation.phase === "error" ? (
@@ -2831,7 +2443,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
               <strong>模型与网关</strong>
               {savedFlash ? <span className="oa-saved" data-testid="settings-saved">已保存</span> : null}
             </div>
-            <label className="oa-field" title="填自己的网关地址和 API key；价格仅供参考，能否调用取决于你的网关">网关地址
+            <label className="oa-field" title="填自己的网关地址和 API key，保存在本机浏览器存储里">网关地址
               <input
                 data-testid="gateway-base"
                 aria-label="网关地址"
@@ -2840,11 +2452,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
                 onChange={(event) => updateSettings({ baseUrl: event.target.value })}
               />
             </label>
-            <label className="oa-field" title="API key 只发给你的网关；vault 口令只用于加密本机存储，两者不是一回事">API key
-              {/*
-                Deliberately uncontrolled: a controlled `value` would write the
-                plaintext key into the value attribute / outerHTML.
-              */}
+            <label className="oa-field" title="API key 只发给你的网关，保存在本机浏览器存储里">API key
               <input
                 data-testid="api-key"
                 ref={apiKeyInputRef}
@@ -2853,6 +2461,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
                 autoComplete="off"
                 aria-label="API key"
                 placeholder="粘贴你的 API key"
+                value={settings.apiKey}
                 onChange={(event) => updateSettings({ apiKey: event.target.value })}
               />
             </label>
@@ -3044,11 +2653,6 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
                 share one configStore instead of the panel defaulting to a
                 separate shared registry. */}
             <McpToolsPanel tools={tools} failures={mcp.failures} registry={mcp} />
-          </section>
-          {/* S3-B 只读面：快照/存储元数据面板。纯插入，无写路径；vault 未解锁时显锁定态，
-              解锁入口沿用 14C2 vault 解锁 UI，本面板不自建解锁流程。 */}
-          <section className="oa-panel-section" data-testid="snapshot-vault-section" aria-label="快照与存储">
-            <SnapshotVaultPanel key={vaultStatus} {...snapshotSource} />
           </section>
           <section className="oa-panel-section" aria-label="终端">
             <Terminal buffer={terminal} approval={approvals} onSubmit={onTerminal} />
@@ -3526,15 +3130,6 @@ const OA_SHELL_CSS = `
 .oa-empty-example::before { content: "示例 · "; color: var(--oa-text-muted, #5c5c5c); }
 .oa-empty-example:hover { background: var(--oa-accent-bg, #e7eded); }
 .oa-send-reason { margin: 0 4px 2px; font-size: 12px; color: var(--oa-text-muted, #5c5c5c); }
-/* OA-VAULT-FLOW: one calm block, one action — not a red wall of error text. */
-.oa-credential-guide {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
-  margin: 0 4px 2px; padding: 6px 10px; font-size: 12px; line-height: 1.5;
-  border: 1px solid var(--oa-error-border, #cdb0b0); border-radius: var(--oa-radius, 10px);
-  background: var(--oa-error-bg, #f2ebeb); color: var(--oa-error, #7c4a4a);
-}
-.oa-credential-guide[data-action="none"] { border-color: var(--oa-border, #d9d9d9); background: var(--oa-surface-2, #ececec); color: var(--oa-text, #2b2b2b); }
-.oa-credential-guide .oa-text-btn { color: inherit; font-weight: 600; text-decoration: underline; }
 .oa-skeleton { display: flex; flex: 1; flex-direction: column; gap: 5px; max-width: 240px; }
 .oa-skeleton i { display: block; height: 8px; border-radius: 4px; background: var(--oa-surface-3, #dedede); animation: oa-pulse 1.1s ease-in-out infinite; }
 .oa-skeleton i:nth-child(2) { width: 76%; }

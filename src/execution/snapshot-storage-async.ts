@@ -7,6 +7,10 @@
  * This file only ADDS explicit asynchronous functions and storage adapters;
  * there is no in-memory cache pretending that an IDB transaction or a quota
  * decision has completed. See reports/oa-idb-wiring-plan-20261130.md.
+ *
+ * Snapshots are plain JSON records in the page/Worker IndexedDB store. Older
+ * passphrase-encrypted snapshots are simply unreadable here: they are treated
+ * as "no snapshot yet" and are never surfaced as an error or a prompt.
  */
 
 import {
@@ -21,7 +25,6 @@ import {
   type IdbAdapter,
   type IdbAdapterOptions,
 } from "./idb-adapter.ts";
-import { createVault, VaultError, type Vault, type VaultStorage } from "./secret-vault.ts";
 
 /** Explicit async surface; never passed to the pinned synchronous functions. */
 export interface AsyncSnapshotStorage {
@@ -31,11 +34,7 @@ export interface AsyncSnapshotStorage {
 }
 
 export type SnapshotStorageErrorCode =
-  | "SNAPSHOT_LOCKED"
-  | "SNAPSHOT_KEY_MISSING"
-  | "SNAPSHOT_DECRYPT_FAILED"
   | "SNAPSHOT_INVALID_DATA"
-  | "SNAPSHOT_INDEX_INVALID"
   | "SNAPSHOT_STORAGE_FAILURE"
   | "SNAPSHOT_UNSUPPORTED"
   | "SNAPSHOT_INVALID_CONFIG";
@@ -105,131 +104,7 @@ function rethrowFailClosed(error: unknown): never {
   if (error instanceof SnapshotStorageError || error instanceof IdbAdapterError) throw error;
   const cause = error instanceof Error ? (error as { cause?: unknown }).cause : undefined;
   if (cause instanceof IdbAdapterError || cause instanceof SnapshotStorageError) throw cause;
-  if (error instanceof VaultError) {
-    switch (error.code) {
-      case "ENVELOPE_NOT_FOUND":
-        throw new SnapshotStorageError("SNAPSHOT_KEY_MISSING", "snapshot storage: key missing");
-      case "DECRYPT_FAILED":
-      case "AAD_MISMATCH":
-      case "INVALID_ENVELOPE":
-      case "UNKNOWN_VERSION":
-      case "STALE_ENVELOPE":
-        throw new SnapshotStorageError("SNAPSHOT_DECRYPT_FAILED", "snapshot storage: envelope verification failed");
-      case "INDEX_CORRUPT":
-        throw new SnapshotStorageError("SNAPSHOT_INDEX_INVALID", "snapshot storage: vault index is unusable");
-      default:
-        throw new SnapshotStorageError("SNAPSHOT_STORAGE_FAILURE", "snapshot storage: vault operation failed");
-    }
-  }
   throw new SnapshotStorageError("SNAPSHOT_STORAGE_FAILURE", "snapshot storage: operation failed");
-}
-
-export interface VaultSnapshotStorageOptions {
-  /** The async IDB snapshot storage (or any equivalent async KV surface). */
-  storage: AsyncSnapshotStorage;
-  /** Omitted means locked: both reads and writes fail until unlock(). */
-  passphrase?: string;
-  /** Tests only; production default (310000) stays inside the pinned vault. */
-  iterations?: number;
-  /** Logical vault key; defaults to the canonical snapshot key. */
-  key?: string;
-}
-
-export interface VaultSnapshotStorage extends AsyncSnapshotStorage {
-  readonly kind: "vault+async";
-  readonly key: string;
-  readonly locked: boolean;
-  unlock(passphrase: string): void;
-  lock(): void;
-}
-
-/**
- * Encrypted async path: the pinned vault owns the KDF/AES-GCM envelope and the
- * key lifecycle; this wrapper owns the fail-closed mapping. Only ciphertext
- * envelopes reach the underlying storage, never snapshot plaintext.
- */
-export function createVaultSnapshotStorage(options: VaultSnapshotStorageOptions): VaultSnapshotStorage {
-  if (
-    !options ||
-    !options.storage ||
-    typeof options.storage.getItem !== "function" ||
-    typeof options.storage.setItem !== "function"
-  ) {
-    throw new SnapshotStorageError("SNAPSHOT_STORAGE_FAILURE", "snapshot storage: storage adapter required");
-  }
-  const key = options.key ?? SNAPSHOT_STORAGE_KEY;
-  if (typeof key !== "string" || key.length === 0) {
-    throw new SnapshotStorageError("SNAPSHOT_INVALID_CONFIG", "snapshot storage: logical key must be non-empty");
-  }
-  const storage = options.storage;
-  const vaultStorage: VaultStorage = {
-    getItem: (storageKey) => storage.getItem(storageKey),
-    setItem: (storageKey, value) => storage.setItem(storageKey, value),
-    ...(storage.removeItem ? { removeItem: (storageKey: string) => storage.removeItem!(storageKey) } : {}),
-  };
-  let vault: Vault | null = null;
-
-  const unlock = (passphrase: string): void => {
-    if (typeof passphrase !== "string" || passphrase.length === 0) {
-      throw new SnapshotStorageError("SNAPSHOT_INVALID_CONFIG", "snapshot storage: passphrase required");
-    }
-    try {
-      vault = createVault({
-        storage: vaultStorage,
-        kdf: {
-          passphrase,
-          ...(options.iterations === undefined ? {} : { iterations: options.iterations }),
-        },
-      });
-    } catch (error) {
-      vault = null;
-      rethrowFailClosed(error);
-    }
-  };
-  if (options.passphrase !== undefined) unlock(options.passphrase);
-
-  const activeVault = (): Vault => {
-    if (!vault) throw new SnapshotStorageError("SNAPSHOT_LOCKED", "snapshot storage: vault is locked");
-    return vault;
-  };
-
-  return {
-    kind: "vault+async",
-    key,
-    get locked() {
-      return vault === null;
-    },
-    unlock,
-    lock: () => {
-      vault = null;
-    },
-    async getItem(): Promise<string | null> {
-      const current = activeVault();
-      try {
-        // Missing/unreadable key is an error, never an empty snapshot.
-        return await current.get(key);
-      } catch (error) {
-        rethrowFailClosed(error);
-      }
-    },
-    async setItem(_requestedKey: string, value: string): Promise<void> {
-      const current = activeVault();
-      if (typeof value !== "string") {
-        throw new SnapshotStorageError("SNAPSHOT_INVALID_DATA", "snapshot storage: invalid value");
-      }
-      try {
-        await current.put(key, value);
-      } catch (error) {
-        rethrowFailClosed(error);
-      }
-    },
-    async removeItem(): Promise<void> {
-      throw new SnapshotStorageError(
-        "SNAPSHOT_UNSUPPORTED",
-        "snapshot storage: vault-backed removal is not available",
-      );
-    },
-  };
 }
 
 /** Persist a validated snapshot through an explicitly async storage adapter. */
@@ -243,7 +118,11 @@ export async function saveSnapshotAsync(
   if (!storage || typeof storage.setItem !== "function") {
     throw new SnapshotStorageError("SNAPSHOT_STORAGE_FAILURE", "snapshot storage: storage adapter required");
   }
-  await storage.setItem(SNAPSHOT_STORAGE_KEY, JSON.stringify(snapshot));
+  try {
+    await storage.setItem(SNAPSHOT_STORAGE_KEY, JSON.stringify(snapshot));
+  } catch (error) {
+    rethrowFailClosed(error);
+  }
 }
 
 /**
@@ -256,7 +135,12 @@ export async function loadSnapshotAsync(
   if (!storage || typeof storage.getItem !== "function") {
     throw new SnapshotStorageError("SNAPSHOT_STORAGE_FAILURE", "snapshot storage: storage adapter required");
   }
-  const raw = await storage.getItem(SNAPSHOT_STORAGE_KEY);
+  let raw: string | null;
+  try {
+    raw = await storage.getItem(SNAPSHOT_STORAGE_KEY);
+  } catch (error) {
+    rethrowFailClosed(error);
+  }
   if (raw === null) return null;
   if (typeof raw !== "string") {
     throw new SnapshotStorageError("SNAPSHOT_INVALID_DATA", "snapshot storage: snapshot is not a string");

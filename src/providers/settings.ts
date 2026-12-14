@@ -1,19 +1,17 @@
 /**
  * Wave 6 browser settings.
  *
- * Write-side contract (OA vault write-side, 2026-12-01): the non-secret fields
- * (provider / modelId / baseUrl) are persisted to localStorage; the gateway key
- * is NOT. It lives in React form state plus the session-scoped `SecretSink`
- * (`src/execution/secret-sink.ts`) and is deliberately absent from every
- * localStorage payload. A payload written by an older build is migrated on the
- * next `loadSettings()`: the plaintext moves into the sink and the stored JSON
- * is rewritten without it. This module never logs the key and never embeds one
- * in source. Model names and prices come from the committed models.dev
- * snapshot — there is no runtime fetch of models.dev and no price literal here.
+ * Persistence (2026-12-14, passphrase-storage removal): every field the composer needs
+ * to send — gateway base URL, provider, model, thinking level and the API key —
+ * is written to the browser's own site storage (`localStorage` under
+ * `SETTINGS_KEY`). There is no passphrase, no unlock step and no second store:
+ * fill the fields once, reload, and the values come back.
  *
- * Contract: reports/oa-vault-write-contract-20261201.md
- *
- * Ownership: provider settings (Wave 6) / write side (2026-12-01).
+ * The same key is also handed to the session `SecretSink`
+ * (`src/execution/secret-sink.ts`) so transcript/session redaction keeps
+ * working. This module never logs the key and never embeds one in source. Model
+ * names and prices come from the committed models.dev snapshot — there is no
+ * runtime fetch of models.dev and no price literal here.
  */
 
 import { parseCatalog, parseMeta, type CatalogSnapshot, type CatalogMeta, type CatalogPrice } from "./catalog.ts";
@@ -22,7 +20,6 @@ import metaJson from "./_meta.json" with { type: "json" };
 import {
   SETTINGS_CREDENTIAL_KEY,
   defaultSecretSink,
-  payloadCarriesSecret,
   type SecretSink,
 } from "../execution/secret-sink.ts";
 
@@ -68,10 +65,7 @@ export interface AppSettings {
   baseUrl: string;
   /** Persisted thinking level (OA-GAP-Q5). Non-secret; survives reload like provider/modelId. */
   thinkingLevel: AppThinkingLevel;
-  /**
-   * User-supplied key. Never logged, never written to localStorage and never
-   * serialized; it lives in the session `SecretSink` only (contract W1).
-   */
+  /** User-supplied key: persisted with the rest of the settings, never logged. */
   apiKey: string;
 }
 
@@ -89,15 +83,13 @@ export interface ModelOption {
   price?: string;
 }
 
-/**
- * The only settings shape allowed into localStorage: `apiKey` is absent by
- * construction, so no future refactor can re-introduce it by spreading.
- */
+/** The exact settings shape written to localStorage (including the API key). */
 export interface PersistedAppSettings {
   provider: string;
   modelId: string;
   baseUrl: string;
   thinkingLevel: AppThinkingLevel;
+  apiKey: string;
 }
 
 export interface SettingsStorage {
@@ -194,45 +186,26 @@ export function chatModelOptions(snapshot: CatalogSnapshot = catalogSnapshot()):
   return options;
 }
 
-/** Public projection: the exact bytes that may be persisted (no `apiKey`). */
+/** The exact bytes that are persisted: the full settings object. */
 export function persistedSettings(settings: AppSettings): PersistedAppSettings {
   return {
     provider: settings.provider,
     modelId: settings.modelId,
     baseUrl: settings.baseUrl,
     thinkingLevel: normalizeThinkingLevel(settings.thinkingLevel),
+    apiKey: typeof settings.apiKey === "string" ? settings.apiKey : "",
   };
 }
 
 /**
- * Visible outcome of the legacy-plaintext migration performed by
- * `loadSettings`. Mirrors `SettingsSaveResult`'s code vocabulary so the caller
- * renders the same "fail-open but loud" notice (A4 R-a).
- */
-export interface SettingsMigrationResult {
-  ok: boolean;
-  code?: SettingsSaveCode;
-}
-
-/**
- * Sink for the migration outcome. Deliberately an out-parameter instead of a
- * field on the returned `AppSettings`: `loadSettings` keeps its exact return
- * shape (existing callers and the A4 R-a lock-in case are untouched), while the
- * caller that can show a notice gets the failure on the same call.
- */
-export interface SettingsMigrationObserver {
-  onMigration?: (result: SettingsMigrationResult) => void;
-}
-
-/**
- * Read settings. The key comes from the session sink; a legacy plaintext
- * `apiKey` found in storage is migrated into the sink and scrubbed in place.
- * After a reload the sink is empty, so `apiKey` is `""` and the UI asks again.
+ * Read settings from site storage. Everything the composer needs — including
+ * the API key — comes back after a reload; nothing has to be unlocked.
+ * A payload written by an older build without `apiKey` simply yields `""`.
+ * The key is also put into the session sink so redaction keeps covering it.
  */
 export function loadSettings(
   storage: SettingsStorage | undefined = browserStorage(),
   secrets: SecretSink = defaultSecretSink(),
-  observer: SettingsMigrationObserver = {},
 ): AppSettings {
   const fallback = defaultSettings();
   let raw: string | null = null;
@@ -241,57 +214,25 @@ export function loadSettings(
   } catch {
     raw = null;
   }
-  if (!raw) return { ...fallback, apiKey: secrets.get(SETTINGS_CREDENTIAL_KEY) ?? "" };
+  if (!raw) return fallback;
   let parsed: Partial<AppSettings>;
   try {
     parsed = JSON.parse(raw) as Partial<AppSettings>;
   } catch {
-    return { ...fallback, apiKey: secrets.get(SETTINGS_CREDENTIAL_KEY) ?? "" };
+    return fallback;
   }
   const provider = typeof parsed.provider === "string" && parsed.provider ? parsed.provider : fallback.provider;
   const modelId = typeof parsed.modelId === "string" && parsed.modelId ? parsed.modelId : fallback.modelId;
   const baseUrl = typeof parsed.baseUrl === "string" && parsed.baseUrl.trim() ? parsed.baseUrl.trim() : fallback.baseUrl;
-  const settings: AppSettings = {
+  const apiKey = typeof parsed.apiKey === "string" ? parsed.apiKey : "";
+  if (apiKey) secrets.put(SETTINGS_CREDENTIAL_KEY, apiKey);
+  return {
     provider,
     modelId,
     baseUrl: baseUrl.replace(/\/$/, ""),
     thinkingLevel: normalizeThinkingLevel(parsed.thinkingLevel),
-    apiKey: secrets.get(SETTINGS_CREDENTIAL_KEY) ?? "",
+    apiKey,
   };
-
-  // Legacy migration (write-side contract §6): a pre-contract payload carries
-  // the plaintext key. Move it into the sink, then rewrite the same key without
-  // it. Failures are silent here — storage may be unavailable, and the turn
-  // must still run with the in-memory value.
-  const legacyApiKey = typeof parsed.apiKey === "string" ? parsed.apiKey : "";
-  const hasApiKeyField = Object.prototype.hasOwnProperty.call(parsed, "apiKey");
-  if (hasApiKeyField) {
-    if (legacyApiKey && !settings.apiKey) {
-      secrets.put(SETTINGS_CREDENTIAL_KEY, legacyApiKey);
-      settings.apiKey = legacyApiKey;
-    }
-    // A4 R-a: the migration write used to fail silently (the sibling
-    // `saveSettings` path already reports STORAGE_WRITE_FAILED). The return
-    // shape stays `AppSettings`, so the outcome goes to `observer.onMigration`:
-    // the turn still runs on the in-memory value (fail-open), but a caller with
-    // a notice surface can tell the operator the plaintext rewrite did not land.
-    const scrubbed = JSON.stringify(persistedSettings(settings));
-    if (payloadCarriesSecret(scrubbed, settings.apiKey)) {
-      observer.onMigration?.({ ok: false, code: "SECRET_BLOCKED" });
-    } else if (!storage) {
-      observer.onMigration?.({ ok: false, code: "STORAGE_UNAVAILABLE" });
-    } else {
-      try {
-        storage.setItem(SETTINGS_KEY, scrubbed);
-        observer.onMigration?.({ ok: true });
-      } catch {
-        // Private-mode storage failures must not break the turn — but they are
-        // now reported instead of swallowed.
-        observer.onMigration?.({ ok: false, code: "STORAGE_WRITE_FAILED" });
-      }
-    }
-  }
-  return settings;
 }
 
 /**
@@ -299,11 +240,7 @@ export function loadSettings(
  * render a specific, non-transient degradation notice (V12b) instead of
  * pretending the write succeeded.
  */
-export type SettingsSaveCode =
-  | "STORAGE_UNAVAILABLE"
-  | "STORAGE_WRITE_FAILED"
-  | "SECRET_BLOCKED"
-  | "VAULT_KEY_WRITE_FAILED";
+export type SettingsSaveCode = "STORAGE_UNAVAILABLE" | "STORAGE_WRITE_FAILED";
 
 export interface SettingsSaveResult {
   ok: boolean;
@@ -317,85 +254,11 @@ export const SETTINGS_SAVE_FAILED_MESSAGE =
   "保存失败：浏览器本地存储不可写（配额已满或隐私模式）。本次修改仅在当前会话内存中生效，刷新后会丢失。";
 
 /**
- * Shown when the vault-mode write of the provider key did not land (locked
- * vault, no `put` seam, or a storage failure). The non-secret fields still
- * applied; the key did NOT. In vault mode the provider call site resolves the
- * credential from the vault entry *only*, so there is no "it still works from
- * memory" happy path here (OA-VAULT-FLOW, 2026-12-14: the old wording claimed
- * the opposite and sent users straight into VAULT_LOCKED). Never contains key
- * material.
- */
-export const VAULT_KEY_WRITE_FAILED_MESSAGE =
-  "API key 未保存：金库未解锁。解锁金库后重新保存，否则发送会失败。";
-
-/**
- * Structural seam for the vault-mode key write: exactly the `put` face of
- * `CredentialResolver` (host-credentials.ts) that vault initialization uses
- * for the verifier entry, narrowed so this module needs no concrete import.
- */
-export interface VaultKeyWriteResolver {
-  readonly source: string;
-  readonly locked: boolean;
-  put?(key: string, plaintext: string): Promise<void>;
-}
-
-/**
- * Vault-mode write path for the provider key (OA-VAULT-KEYFIX, 2026-12-06).
- *
- * `saveSettings` above is synchronous and therefore only ever reaches the
- * session sink; in vault mode the provider call site reads *only* the vault
- * entry under the credential key, so a key saved that way resolved as
- * `UNKNOWN_KEY` until now (3558 OBS-1 preparation). This async companion is
- * the missing write half: it puts the same in-memory value through the same
- * `resolver.put` face as the initialization verifier, so a lock/unlock cycle
- * reads the key back from the vault.
- *
- * Semantics:
- *   - No resolver, or `source !== "vault"` (explicit `env` rollback): no-op
- *     success — the sink/localStorage behaviour of `saveSettings` is the
- *     whole contract there and is unchanged (G0: env fallback retained).
- *   - Vault mode but locked, or the resolver has no `put` seam: fail-visible
- *     (`VAULT_KEY_WRITE_FAILED`), nothing is written and no env downgrade
- *     happens. The caller keeps running on the in-memory value (fail-open
- *     for the turn, loud for the operator), matching `saveSettings`.
- *   - Vault mode unlocked: `put(credentialKey, apiKey)` — including the
- *     empty string when the operator cleared the field, which overwrites any
- *     previous entry with an empty plaintext that resolves as UNKNOWN_KEY
- *     rather than silently resurrecting the old key.
- *
- * The plaintext is handed to the resolver's memory only; it is never logged,
- * serialized, or embedded in the result.
- */
-export async function persistSettingsKeyToVault(
-  settings: AppSettings,
-  resolver: VaultKeyWriteResolver | null | undefined,
-  credentialKey: string = SETTINGS_CREDENTIAL_KEY,
-): Promise<SettingsSaveResult> {
-  if (!resolver || resolver.source !== "vault") return { ok: true };
-  if (typeof resolver.put !== "function" || resolver.locked) {
-    return { ok: false, code: "VAULT_KEY_WRITE_FAILED", message: VAULT_KEY_WRITE_FAILED_MESSAGE };
-  }
-  const apiKey = typeof settings.apiKey === "string" ? settings.apiKey : "";
-  const key = typeof credentialKey === "string" && credentialKey ? credentialKey : SETTINGS_CREDENTIAL_KEY;
-  try {
-    await resolver.put(key, apiKey);
-    return { ok: true };
-  } catch {
-    return { ok: false, code: "VAULT_KEY_WRITE_FAILED", message: VAULT_KEY_WRITE_FAILED_MESSAGE };
-  }
-}
-
-/**
- * Persist settings. The key is written to the session sink; localStorage gets
- * only the public projection. If the projection somehow still contained the key
- * the write is refused rather than leaking it. In vault mode this synchronous
- * path is only half of the save: the app additionally calls
- * `persistSettingsKeyToVault` so the same value lands in the vault entry the
- * provider call site reads (OA-VAULT-KEYFIX, 2026-12-06).
+ * Persist settings — including the API key — to the browser's site storage.
+ * The same key is put into the session sink so redaction keeps covering it.
  *
  * Fail-open is preserved (the turn must keep running on the in-memory value),
- * but a failure is *reported* to the caller so the UI can show it — silently
- * swallowing the error was FAIL V12b of the 2026-12-01 verification.
+ * but a failure is *reported* to the caller so the UI can show it.
  */
 export function saveSettings(
   settings: AppSettings,
@@ -406,15 +269,6 @@ export function saveSettings(
   if (apiKey) secrets.put(SETTINGS_CREDENTIAL_KEY, apiKey);
   else secrets.remove(SETTINGS_CREDENTIAL_KEY);
   const payload = JSON.stringify(persistedSettings(settings));
-  if (payloadCarriesSecret(payload, apiKey)) {
-    // Fail-closed on the secret, fail-visible to the user: never fall back to
-    // writing the plaintext payload.
-    return {
-      ok: false,
-      code: "SECRET_BLOCKED",
-      message: "保存失败：本地存储载荷含未脱敏的秘密，已拒绝写入。本次修改仅在当前会话内存中生效。",
-    };
-  }
   if (!storage) {
     return { ok: false, code: "STORAGE_UNAVAILABLE", message: SETTINGS_SAVE_FAILED_MESSAGE };
   }

@@ -13,7 +13,7 @@
  *   - save(record)     upsert one session, then evict by count + bytes (LRU)
  *   - list()/get(id)   newest-first, corrupt records are quarantined per key
  *   - remove(id)       transactional delete
- *   - secret boundary  a persisted payload never contains a vault secret
+ *   - secret boundary  a persisted payload never contains a credential value
  *
  * Failure posture: every operation resolves; nothing here throws into render.
  * When IndexedDB is unavailable the caller keeps using the localStorage

@@ -200,8 +200,8 @@ test("source audit: live UI sources carry no hardcoded colors outside var() toke
     "src/ui/Approval.tsx", "src/ui/BudgetGate.tsx", "src/ui/Composer.tsx",
     "src/ui/CronPanel.tsx", "src/ui/DiffPreview.tsx", "src/ui/GlobalSearch.tsx",
     "src/ui/McpServerConfig.tsx", "src/ui/McpToolsPanel.tsx", "src/ui/SessionTree.tsx",
-    "src/ui/SnapshotStoragePanel.tsx", "src/ui/TaskPanel.tsx", "src/ui/Terminal.tsx",
-    "src/ui/VaultUnlockPanel.tsx", "src/ui/ThemeToggle.tsx",
+    "src/ui/TaskPanel.tsx", "src/ui/Terminal.tsx",
+    "src/ui/ThemeToggle.tsx",
   ];
   for (const rel of files) {
     const src = readFileSync(repoFile(rel), "utf8");

@@ -15,7 +15,7 @@
  * so the value is configuration for the operator and is deliberately not sent
  * from the page.
  *
- * Write-side contract: reports/oa-vault-write-contract-20261201.md
+ * MCP auth-header values stay out of the persisted config payload.
  *
  * Ownership: MCP UX (Wave 7) / write side (2026-12-01).
  */

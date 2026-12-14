@@ -85,7 +85,7 @@ test("empty state is one line + the one thing actually missing", async () => {
     const emptySection = emptyBlock.slice(0, emptyBlock.indexOf("</section>"));
     // Exactly one next step: the example when a turn can be sent, otherwise the
     // single entry that unblocks sending — never a step list, never two prompts.
-    const ctas = ["empty-example", "empty-open-settings", "empty-open-vault"]
+    const ctas = ["empty-example", "empty-open-settings"]
       .filter((id) => emptySection.includes(`data-testid="${id}"`));
     assert.equal(ctas.length, 1, `empty state must offer exactly one next step (got ${ctas.join(", ")})`);
     if (ctas[0] === "empty-example") assert.ok(emptySection.includes(EMPTY_STATE_EXAMPLE), "the example text is rendered");
@@ -167,7 +167,6 @@ test("long explainer paragraphs are replaced by tooltips", async () => {
   try {
     const html = renderToStaticMarkup(createElement(Wave3App, { services }));
     assert.ok(!html.includes("填自己的网关地址和 API key；价格仅供参考，能否调用取决于你的网关。"), "gateway explainer still a paragraph");
-    assert.ok(!html.includes("vault 口令只用于加密本机存储；API key 用于向网关鉴权，两者不是一回事。"), "key explainer still a paragraph");
     assert.match(html, /title="填自己的网关地址和 API key/, "gateway explainer survives as a tooltip");
     assert.match(html, /title="API key 只发给你的网关/, "key explainer survives as a tooltip");
   } finally {

@@ -79,7 +79,7 @@ test("server config: add / edit / delete with confirmation, localStorage persist
   assert.equal(added.protocol, "2026-07-28");
   assert.ok(storage.raw().includes("2026-07-28"), "protocol version must be persisted");
   assert.equal(registry.getConfigs().length, 1);
-  // Write-side contract (reports/oa-vault-write-contract-20261201.md): the
+  // MCP auth-header values stay out of the persisted payload: the
   // header NAME is persisted, the value never is. A store rebuilt in the same
   // session still resolves the value from the session secret sink.
   const reloaded = new McpServerConfigStore(storage).get("demo_server");

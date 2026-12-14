@@ -71,22 +71,8 @@ export interface HostBridgeRequest {
   origin: string;
   operation: string;
   payload?: unknown;
-  /**
-   * Name of the provider credential to resolve before invoking the adapter.
-   * This is a key, never the secret itself. When absent the call path is
-   * byte-identical to the pre-wiring bridge (no resolver, no request rewrite).
-   */
-  credentialKey?: string;
-  /** Injected plaintext, memory-only; never serialized into health or errors. */
-  credential?: string;
   signal?: AbortSignal;
   timeoutMs?: number;
-}
-
-/** Resolver contract implemented by `host-credentials.ts` (env or vault). */
-export interface HostCredentialResolver {
-  readonly source: "env" | "vault";
-  resolve(key: string): Promise<string>;
 }
 
 export interface HostBridgeResponse {
@@ -254,14 +240,11 @@ export interface HostBridgeOptions {
   adapter?: HostBridgeAdapter;
   environment?: HostBridgeEnvironment;
   clock?: () => number;
-  /** Optional credential gate. Without it, credentialed calls fail closed. */
-  credentialResolver?: HostCredentialResolver;
 }
 
 export function createHostBridge(options: HostBridgeOptions = {}): HostBridge {
   const environment = options.environment ?? browserEnvironment();
   const adapter = options.adapter ?? createDetectedAdapter(environment);
-  const credentialResolver = options.credentialResolver;
   const now = options.clock ?? (() => Date.now());
   const listeners = new Set<(health: HostHealth) => void>();
   let probed = false;
@@ -368,34 +351,6 @@ export function createHostBridge(options: HostBridgeOptions = {}): HostBridge {
     return probing;
   }
 
-  /** Resolve a credential without ever surfacing its value in an error/log. */
-  async function credentialedRequest(request: HostBridgeRequest): Promise<HostBridgeRequest> {
-    const key = request.credentialKey;
-    if (key === undefined) return request;
-    if (!credentialResolver) throw new HostBridgeError("HOST_CALL_FAILED", request.capability);
-    let credential: string;
-    try {
-      credential = await credentialResolver.resolve(key);
-      if (typeof credential !== "string" || credential.length === 0) {
-        throw new Error("empty credential");
-      }
-    } catch {
-      publish({
-        ...health,
-        status: "degraded",
-        reasonCode: "HOST_CALL_FAILED",
-        capabilities: {
-          ...health.capabilities,
-          [request.capability]: { status: "degraded", reasonCode: "HOST_CALL_FAILED" },
-        },
-        checkedAt: now(),
-      });
-      throw new HostBridgeError("HOST_CALL_FAILED", request.capability);
-    }
-    const { credentialKey: _unused, ...rest } = request;
-    return { ...rest, credential };
-  }
-
   async function invoke(request: HostBridgeRequest): Promise<HostBridgeResponse> {
     if (request.origin !== environment.origin) {
       throw new HostBridgeError("HOST_ORIGIN_BLOCKED", request.capability);
@@ -404,7 +359,6 @@ export function createHostBridge(options: HostBridgeOptions = {}): HostBridge {
       throw new HostBridgeError("CAPABILITY_UNSUPPORTED");
     }
     gate(request.capability);
-    const adapterRequest = await credentialedRequest(request);
     if (inFlight > 0) throw new HostBridgeError("HOST_BUSY", request.capability);
 
     const before = snapshot();
@@ -413,7 +367,7 @@ export function createHostBridge(options: HostBridgeOptions = {}): HostBridge {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const response = await Promise.race([
-        Promise.resolve(adapter.invoke(adapterRequest)),
+        Promise.resolve(adapter.invoke(request)),
         new Promise<never>((_resolve, reject) => {
           if (request.signal?.aborted) {
             reject(new HostBridgeError("HOST_CANCELLED", request.capability));

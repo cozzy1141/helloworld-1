@@ -44,9 +44,10 @@ import {
 import { createStorageBackend, SessionHistoryStore } from "../src/app/session-history.ts";
 import {
   SETTINGS_KEY,
+  SETTINGS_SAVE_FAILED_MESSAGE,
   loadSettings,
+  saveSettings,
   type SettingsStorage,
-  type SettingsMigrationResult,
 } from "../src/providers/settings.ts";
 import { MemorySecretSink, SETTINGS_CREDENTIAL_KEY } from "../src/execution/secret-sink.ts";
 import { McpServerConfig } from "../src/ui/McpServerConfig.tsx";
@@ -233,7 +234,7 @@ test("A4 R-b/R-b2 UI: the panel renders the write error with its code and a retr
 
 /* --------------------------------------------------------- R-a (settings) */
 
-test("A4 R-a: a failed legacy-plaintext migration is reported, fail-open, with no half-write", () => {
+test("A4 R-a: a stored gateway+key loads directly, with no rewrite and no network", () => {
   const payload = JSON.stringify({
     provider: "openai",
     modelId: "gpt-4o-mini",
@@ -242,48 +243,48 @@ test("A4 R-a: a failed legacy-plaintext migration is reported, fail-open, with n
   });
   const storage = new ThrowingStorage(new Map([[SETTINGS_KEY, payload]]));
   const sink = new MemorySecretSink();
-  const reports: SettingsMigrationResult[] = [];
 
-  const spied = withNetworkSpy(() =>
-    loadSettings(storage, sink, { onMigration: (result) => reports.push(result) }),
-  );
-  assert.equal(spied.calls, 0, "settings migration must not produce a network request");
+  const spied = withNetworkSpy(() => loadSettings(storage, sink));
+  assert.equal(spied.calls, 0, "settings load must not produce a network request");
 
-  // Fail-open: the turn keeps running on the in-memory value.
-  assert.equal(spied.result.apiKey, FAKE_SETTINGS_KEY);
-  assert.equal(sink.get(SETTINGS_CREDENTIAL_KEY), FAKE_SETTINGS_KEY);
-
-  // Visible failure with a stable code (the sibling `saveSettings` vocabulary).
-  assert.deepEqual(reports, [{ ok: false, code: "STORAGE_WRITE_FAILED" }]);
-  assert.equal(storage.setItemCalls, 1, "the rewrite was attempted, not skipped");
-
-  // No half-write: the disk is unchanged (still the old payload, still plaintext),
-  // and the failure was reported instead of pretending it was scrubbed.
-  assert.equal(storage.raw().includes(FAKE_SETTINGS_KEY), true, "the old bytes are untouched, not partially rewritten");
-
-  // The legacy lock-in case asserts `loaded.migration === undefined`; the
-  // report channel is deliberately an out-parameter, so the return shape stays
-  // exactly `AppSettings` (no field added).
-  assert.equal(Object.prototype.hasOwnProperty.call(spied.result, "migration"), false);
+  assert.equal(spied.result.apiKey, FAKE_SETTINGS_KEY, "the key comes straight from site storage");
+  assert.equal(spied.result.baseUrl, "https://api.example.test/v1");
+  assert.equal(sink.get(SETTINGS_CREDENTIAL_KEY), FAKE_SETTINGS_KEY, "the sink still sees the key for redaction");
+  assert.equal(storage.setItemCalls, 0, "loading never rewrites storage");
+  assert.equal(storage.raw().includes(FAKE_SETTINGS_KEY), true, "the payload is left untouched");
 });
 
-test("A4 R-a: a successful migration reports ok and scrubs the stored payload", () => {
-  const payload = JSON.stringify({
-    provider: "openai",
-    modelId: "gpt-4o-mini",
-    baseUrl: "https://api.example.test/v1",
-    apiKey: FAKE_SETTINGS_KEY,
-  });
-  const storage = new ThrowingStorage(new Map([[SETTINGS_KEY, payload]]));
-  storage.throwing = false;
-  const sink = new MemorySecretSink();
-  const reports: SettingsMigrationResult[] = [];
+test("A4 R-a: a failed settings write is reported visibly, fail-open, with no half-write", () => {
+  const storage = new ThrowingStorage();
+  const saved = withNetworkSpy(() =>
+    saveSettings(
+      {
+        provider: "openai",
+        modelId: "gpt-4o-mini",
+        baseUrl: "https://api.example.test/v1",
+        apiKey: FAKE_SETTINGS_KEY,
+      },
+      storage,
+    ),
+  );
+  assert.equal(saved.calls, 0, "settings save must not produce a network request");
+  assert.deepEqual(saved.result, { ok: false, code: "STORAGE_WRITE_FAILED", message: SETTINGS_SAVE_FAILED_MESSAGE });
+  assert.equal(storage.setItemCalls, 1, "exactly one attempted write");
+  assert.equal(storage.raw(), "", "no half-write is left behind");
 
-  const loaded = loadSettings(storage, sink, { onMigration: (result) => reports.push(result) });
-  assert.deepEqual(reports, [{ ok: true }]);
-  assert.equal(loaded.apiKey, FAKE_SETTINGS_KEY, "success path keeps the same in-memory value");
-  assert.equal(storage.raw().includes(FAKE_SETTINGS_KEY), false, "the plaintext is gone from disk");
-  assert.equal(storage.setItemCalls, 1, "exactly one rewrite (byte-identical success behaviour)");
+  // Once storage recovers the same call succeeds and stores the key.
+  storage.throwing = false;
+  const retry = saveSettings(
+    {
+      provider: "openai",
+      modelId: "gpt-4o-mini",
+      baseUrl: "https://api.example.test/v1",
+      apiKey: FAKE_SETTINGS_KEY,
+    },
+    storage,
+  );
+  assert.deepEqual(retry, { ok: true });
+  assert.equal(storage.raw().includes(FAKE_SETTINGS_KEY), true, "the key is persisted after recovery");
 });
 
 /* ------------------------------------------------------- R-d′ (sessionStore) */

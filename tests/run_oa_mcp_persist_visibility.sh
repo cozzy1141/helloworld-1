@@ -2,7 +2,7 @@
 # A4 R-b / R-b2 gate: MCP config write-failure visibility registration.
 #
 # Compiles the MCP seam plus the visibility backtest to a tree-specific OUT and
-# runs it with node:test. Same tsc+node pattern as run_oa_vault_write_contract.sh;
+# runs it with node:test. Same tsc+node pattern as the other run_*.sh harnesses;
 # OUT is never shared with another tree.
 #
 # The cases in this file are intentional known-residual lock-ins (see the file
