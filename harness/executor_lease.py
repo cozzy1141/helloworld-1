@@ -467,6 +467,106 @@ class WorkspaceSyncBackoff:
                 "deferred": 0.0,
             }
         return st
+
+
+#: gitcred capability 注入失败日志窗口：同 lease 同事件同错误只记首条完整
+#: 错误，窗口内其余仅计数；窗口到期/恢复时补一条带 suppressed/outage 的汇总。
+#: 仍每次执行 fail-closed（抛 GitCredCapabilityMissing），只是日志不刷屏。
+CAPABILITY_FAILURE_LOG_WINDOW_S = 3600.0
+
+
+class CapabilityFailureLogLimiter:
+    """按 (lease_id, event, error) 限频 capability 失败日志（纯状态机）。
+
+    时间由调用方传入，便于离线测试。首次完整错误必打；同键窗口内抑制并累加
+    suppressed；窗口结束再次放行时带 suppressed/occurrences/outage_s 汇总。
+    恢复成功时清除该 lease 的全部错误状态，返回汇总供上层补恢复日志。
+    """
+
+    def __init__(self, *, window_s: float = CAPABILITY_FAILURE_LOG_WINDOW_S) -> None:
+        self.window_s = max(0.0, float(window_s))
+        self._lock = threading.RLock()
+        #: (lease_id, event, error) -> {"window_at", "first_at", "suppressed", "occurrences"}
+        self._states: dict[tuple[str, str, str], dict[str, float]] = {}
+
+    def note_failure(
+        self, lease_id: str, event: str, error: str, now: float
+    ) -> dict[str, Any]:
+        now = float(now)
+        key = (str(lease_id), str(event), str(error))
+        with self._lock:
+            st = self._states.get(key)
+            if st is None:
+                self._states[key] = {
+                    "window_at": now,
+                    "first_at": now,
+                    "suppressed": 0.0,
+                    "occurrences": 1.0,
+                }
+                return {
+                    "emit": True,
+                    "first": True,
+                    "suppressed": 0,
+                    "occurrences": 1,
+                    "outage_s": 0,
+                }
+            st["occurrences"] = float(st.get("occurrences") or 0.0) + 1.0
+            if now - float(st["window_at"]) >= self.window_s:
+                suppressed = int(st.get("suppressed") or 0)
+                st["window_at"] = now
+                st["suppressed"] = 0.0
+                return {
+                    "emit": True,
+                    "first": False,
+                    "suppressed": suppressed,
+                    "occurrences": int(st["occurrences"]),
+                    "outage_s": int(max(0.0, now - float(st["first_at"]))),
+                }
+            st["suppressed"] = float(st.get("suppressed") or 0.0) + 1.0
+            return {
+                "emit": False,
+                "first": False,
+                "suppressed": int(st.get("suppressed") or 0),
+                "occurrences": int(st["occurrences"]),
+                "outage_s": int(max(0.0, now - float(st["first_at"]))),
+            }
+
+    def note_ok(self, lease_id: str, now: float) -> dict[str, Any] | None:
+        now = float(now)
+        with self._lock:
+            keys = [k for k in self._states if k[0] == str(lease_id)]
+            if not keys:
+                return None
+            suppressed = sum(int(self._states[k].get("suppressed") or 0) for k in keys)
+            occurrences = sum(int(self._states[k].get("occurrences") or 0) for k in keys)
+            first_at = min(float(self._states[k].get("first_at") or now) for k in keys)
+            for k in keys:
+                self._states.pop(k, None)
+            return {
+                "errors": len(keys),
+                "suppressed": suppressed,
+                "occurrences": occurrences,
+                "outage_s": int(max(0.0, now - first_at)),
+            }
+
+    def clear_lease(self, lease_id: str) -> None:
+        with self._lock:
+            for k in [k for k in self._states if k[0] == str(lease_id)]:
+                self._states.pop(k, None)
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "entries": {
+                    "|".join(k): {
+                        "window_at": float(st.get("window_at") or 0.0),
+                        "first_at": float(st.get("first_at") or 0.0),
+                        "suppressed": int(st.get("suppressed") or 0),
+                        "occurrences": int(st.get("occurrences") or 0),
+                    }
+                    for k, st in sorted(self._states.items())
+                }
+            }
 #: git 凭证源（相对 WORKSPACE_SRC_ROOT）：容器只挂载了 newapi 目录，
 #: 读不到宿主 ~/.git-credentials。宿主侧把凭证副本放到
 #: newapi/.secrets/git-credentials（.gitignore 已排除 .secrets/），
@@ -1784,6 +1884,8 @@ class LeaseManager:
         self._syncing: set[str] = set()
         #: 缺源类 fetch 失败的长退避 + 日志抑制（按 repo 隔离；瞬时错误不经过）。
         self._ws_backoff = WorkspaceSyncBackoff()
+        #: gitcred capability 注入失败日志限频（同 lease 同事件同错误只首报）。
+        self._capability_log = CapabilityFailureLogLimiter()
         #: execute_code 心跳在途的租约（单飞）：同一 kernel 的心跳未返回前
         #: 不再排第二个 cell，避免心跳自身堆积。
         self._heartbeating: set[str] = set()
@@ -3057,6 +3159,42 @@ class LeaseManager:
         logger.info("gitcred_synced lease_id=%s bytes=%d", lease_id, len(raw))
         return True
 
+    def _log_gitcred_capability_failure(
+        self, lease_id: str, event: str, error: str
+    ) -> None:
+        """capability 注入失败日志：同 lease 同事件同错误窗口内只报一次。"""
+        text = _redact(str(error))
+        info = self._capability_log.note_failure(lease_id, event, text, self.now())
+        if not info["emit"]:
+            return
+        log = logger.warning if event == "gitcred_capability_skip" else logger.error
+        if info["first"]:
+            log("%s lease_id=%s error=%s", event, lease_id, text)
+            return
+        log(
+            "%s lease_id=%s error=%s suppressed=%d occurrences=%d outage_s=%d",
+            event,
+            lease_id,
+            text,
+            info["suppressed"],
+            info["occurrences"],
+            info["outage_s"],
+        )
+
+    def _note_gitcred_capability_ok(self, lease_id: str) -> None:
+        summary = self._capability_log.note_ok(lease_id, self.now())
+        if summary is None:
+            return
+        logger.info(
+            "gitcred_capability_recovered lease_id=%s errors=%d suppressed=%d "
+            "occurrences=%d outage_s=%d",
+            lease_id,
+            summary["errors"],
+            summary["suppressed"],
+            summary["occurrences"],
+            summary["outage_s"],
+        )
+
     def _inject_gitcred_capability(
         self, lease_id: str, live: dict, *, backend_name: str = ""
     ) -> bool:
@@ -3073,10 +3211,8 @@ class LeaseManager:
         try:
             pairs = gitcred_capability.collect()
         except gitcred_capability.CapabilityUnavailable as exc:
-            logger.error(
-                "gitcred_capability_missing lease_id=%s error=%s",
-                lease_id,
-                _redact(str(exc)),
+            self._log_gitcred_capability_failure(
+                lease_id, "gitcred_capability_missing", str(exc)
             )
             raise _capability_error(exc) from None
         proxy_url = live.get("proxy_url") or ""
@@ -3085,8 +3221,8 @@ class LeaseManager:
         kernel_id = live.get("kernel_id") or ""
         endpoint = live.get("endpoint") or ""
         if not kernel_id and self._effective_maint_policy() != "bridge":
-            logger.warning(
-                "gitcred_capability_skip lease_id=%s reason=no-live-kernel", lease_id
+            self._log_gitcred_capability_failure(
+                lease_id, "gitcred_capability_skip", "reason=no-live-kernel"
             )
             raise GitCredCapabilityMissing(
                 f"租约 {lease_id} 无 live kernel，无法注入 git 凭据 capability"
@@ -3101,6 +3237,7 @@ class LeaseManager:
                 lease_id,
                 json.dumps(gitcred_capability.audit_fields(pairs), sort_keys=True),
             )
+            self._note_gitcred_capability_ok(lease_id)
             return True
         code = gitcred_capability.injection_code(pairs)
         try:
@@ -3118,10 +3255,10 @@ class LeaseManager:
                 raise RuntimeError(f"capability rc={rc} {(_e_or(stderr, stdout))[-200:]}")
             raw = _marker(stdout or "", LEASE_CAPABILITY_MARKER)
         except Exception as exc:  # noqa: BLE001
-            logger.error(
-                "gitcred_capability_failed lease_id=%s error=%s",
+            self._log_gitcred_capability_failure(
                 lease_id,
-                _redact(f"{type(exc).__name__}: {exc}"),
+                "gitcred_capability_failed",
+                f"{type(exc).__name__}: {exc}",
             )
             raise GitCredCapabilityMissing(
                 f"租约 {lease_id} 注入 git 凭据 capability 失败"
@@ -3131,6 +3268,7 @@ class LeaseManager:
         fields = gitcred_capability.audit_fields(pairs)
         fields.update({"lease_id": lease_id, "remote": _safe_json(raw)})
         gitcred_capability.log_audit("gitcred_capability_injected", fields)
+        self._note_gitcred_capability_ok(lease_id)
         return True
 
     def scrub_gitcred_staging(
@@ -4290,6 +4428,7 @@ class LeaseManager:
                 self.scrub_gitcred_staging(
                     lease_id, live, backend_name=str(rec.get("name") or self.cfg.name)
                 )
+            self._capability_log.clear_lease(lease_id)
             keepalive = live.get("keepalive")
             if keepalive is not None:
                 try:
