@@ -1,0 +1,197 @@
+{
+  "url": "http://127.0.0.1:8877/",
+  "results": [
+    {
+      "check": "desktop-1440: right panel is not rendered on first screen",
+      "ok": true,
+      "detail": "data-right-open=false"
+    },
+    {
+      "check": "desktop-1440: '模型与网关' text not visible on first screen",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "desktop-1440: three-step onboarding cards are gone",
+      "ok": true,
+      "detail": "解锁金库"
+    },
+    {
+      "check": "desktop-1440: empty state does not repeat the sidebar/composer entries",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "desktop-1440: empty state has no heading paragraph",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "desktop-1440: empty state offers exactly one next step",
+      "ok": true,
+      "detail": "example=0 config=0 vault=1"
+    },
+    {
+      "check": "desktop-1440: the one next step names what is actually missing",
+      "ok": true,
+      "detail": "解锁金库"
+    },
+    {
+      "check": "desktop-1440: overflow (⋯) trigger exists in the sidebar",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "desktop-1440: import is hidden while the menu is closed",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "desktop-1440: no import button outside the overflow menu",
+      "ok": true,
+      "detail": "count=0"
+    },
+    {
+      "check": "desktop-1440: ⋯ opens the overflow menu",
+      "ok": true,
+      "detail": "data-open=true"
+    },
+    {
+      "check": "desktop-1440: '导入会话 JSONL' is inside the menu",
+      "ok": true,
+      "detail": "导入会话 JSONL"
+    },
+    {
+      "check": "desktop-1440: import sits inside the overflow menu element",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "desktop-1440: clicking the header toggle opens the panel",
+      "ok": true,
+      "detail": "data-right-open=true"
+    },
+    {
+      "check": "desktop-1440: explicit open is remembered",
+      "ok": true,
+      "detail": "pref=open"
+    },
+    {
+      "check": "desktop-1440: closing stores 'closed'",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "desktop-1440: reload after close keeps the panel collapsed",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "desktop-1440: no page errors",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "narrow-540: right panel is not rendered on first screen",
+      "ok": true,
+      "detail": "data-right-open=false"
+    },
+    {
+      "check": "narrow-540: '模型与网关' text not visible on first screen",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "narrow-540: three-step onboarding cards are gone",
+      "ok": true,
+      "detail": "解锁金库"
+    },
+    {
+      "check": "narrow-540: empty state does not repeat the sidebar/composer entries",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "narrow-540: empty state has no heading paragraph",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "narrow-540: empty state offers exactly one next step",
+      "ok": true,
+      "detail": "example=0 config=0 vault=1"
+    },
+    {
+      "check": "narrow-540: the one next step names what is actually missing",
+      "ok": true,
+      "detail": "解锁金库"
+    },
+    {
+      "check": "narrow-540: sidebar drawer opens under 768px",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "narrow-540: overflow (⋯) trigger exists in the sidebar",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "narrow-540: import is hidden while the menu is closed",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "narrow-540: no import button outside the overflow menu",
+      "ok": true,
+      "detail": "count=0"
+    },
+    {
+      "check": "narrow-540: ⋯ opens the overflow menu",
+      "ok": true,
+      "detail": "data-open=true"
+    },
+    {
+      "check": "narrow-540: '导入会话 JSONL' is inside the menu",
+      "ok": true,
+      "detail": "导入会话 JSONL"
+    },
+    {
+      "check": "narrow-540: import sits inside the overflow menu element",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "narrow-540: drawer closes again",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "narrow-540: clicking the header toggle opens the panel",
+      "ok": true,
+      "detail": "data-right-open=true"
+    },
+    {
+      "check": "narrow-540: explicit open is remembered",
+      "ok": true,
+      "detail": "pref=open"
+    },
+    {
+      "check": "narrow-540: closing stores 'closed'",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "narrow-540: reload after close keeps the panel collapsed",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "narrow-540: no page errors",
+      "ok": true,
+      "detail": ""
+    }
+  ],
+  "passed": 38,
+  "total": 38
+}

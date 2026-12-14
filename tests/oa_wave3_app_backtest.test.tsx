@@ -67,7 +67,6 @@ test("dev surfaces are absent by default and the toggle stays reachable in setti
     "sidebar-advanced",
     "session-tree",
     "session-tree-empty",
-    "session-import",
     "advanced-panel",
   ]) {
     assert.ok(!hidden.includes(`data-testid="${id}"`), `dev surface ${id} leaked into the default shell`);
@@ -76,9 +75,11 @@ test("dev surfaces are absent by default and the toggle stays reachable in setti
   assert.ok(hidden.includes('data-testid="dev-mode-section"'), "settings must offer the developer-mode switch");
   assert.ok(hidden.includes('data-testid="dev-mode-toggle"'), "the switch itself must be renderable without dev mode");
   assert.ok(!hidden.includes("更多 · 开发者"), "tree disclosure must not show up by default");
+  // 导入不是调试面（它收在侧栏 ⋯ 菜单里），但也不能作为主界面按钮出现。
+  assert.ok(!hidden.includes('class="oa-session-import"'), "import must not be a prime-UI button");
 
   const shown = renderToStaticMarkup(createElement(Wave3App, { services, devMode: true }));
-  for (const id of ["active-session-id", "sidebar-advanced", "session-tree", "session-import", "advanced-panel"]) {
+  for (const id of ["active-session-id", "sidebar-advanced", "session-tree", "session-import", "session-export-current", "advanced-panel"]) {
     assert.ok(shown.includes(`data-testid="${id}"`), `dev mode must bring back ${id}`);
   }
   assert.ok(shown.includes('data-dev-mode="true"'));

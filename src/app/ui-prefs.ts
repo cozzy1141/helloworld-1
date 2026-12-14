@@ -1,31 +1,23 @@
 /**
  * Browser-local *layout* preferences (non-secret).
  *
- * The right panel is a setup surface, not a permanent third column: a user who
- * has already pointed the app at a gateway + key does not need ~360px of it on
- * every load. So the panel's default is derived, never hardcoded:
+ * The right panel is a settings surface, not a permanent third column: it never
+ * takes ~360px of the first screen. The default is always *closed*.
  *
  *   stored choice ("open"/"closed")  →  wins (the user's toggle is remembered)
- *   otherwise, setup complete        →  closed
- *   otherwise, still unconfigured    →  open (the only guidance entry point)
+ *   otherwise                        →  closed
  *
- * Only the boolean the user actually clicked is written; the readiness default
- * is recomputed on every load so a stale "open" from first-run guidance cannot
- * outlive the setup it was guiding.
+ * Nothing is derived from setup state any more: an unconfigured first run no
+ * longer pops the panel open. Guidance is a one-line entry in the empty state
+ * (it opens the panel on click), so the layout stays the same either way.
+ *
+ * Only the boolean the user actually clicked is written.
  *
  * Ownership: App shell (Wave 3) layout.
  */
 
 /** Same shape/precedent as the other `oa-*` browser-local keys. */
 export const RIGHT_PANEL_PREF_KEY = "oa-ui-right-panel-v1";
-
-/**
- * "This browser has been pointed at a gateway + key at least once" (a boolean,
- * never key material). Needed because the key itself is memory/vault-only and
- * does not survive a reload: without this marker a configured reload would look
- * unconfigured and pop the guidance panel open again.
- */
-export const SETUP_DONE_KEY = "oa-ui-setup-done-v1";
 
 export type RightPanelPreference = "open" | "closed";
 
@@ -39,31 +31,14 @@ function preferenceStorage(): PreferenceStorage | null {
   return candidate ?? null;
 }
 
-/** `null` = never expressed a preference (default stays derived from setup state). */
+/** `null` = never expressed a preference (the panel then starts collapsed). */
 export function loadRightPanelPreference(storage: PreferenceStorage | null = preferenceStorage()): RightPanelPreference | null {
   try {
     const raw = storage?.getItem(RIGHT_PANEL_PREF_KEY);
     return raw === "open" || raw === "closed" ? raw : null;
   } catch {
-    // Private mode / disabled storage: fall back to the derived default.
+    // Private mode / disabled storage: fall back to the collapsed default.
     return null;
-  }
-}
-
-/** Records that setup completed in this browser (idempotent, no key material). */
-export function markSetupDone(storage: PreferenceStorage | null = preferenceStorage()): void {
-  try {
-    storage?.setItem(SETUP_DONE_KEY, "1");
-  } catch {
-    /* storage unavailable — the derived default just stays "unconfigured" */
-  }
-}
-
-export function isSetupMarkedDone(storage: PreferenceStorage | null = preferenceStorage()): boolean {
-  try {
-    return storage?.getItem(SETUP_DONE_KEY) === "1";
-  } catch {
-    return false;
   }
 }
 
@@ -79,11 +54,7 @@ export function saveRightPanelPreference(
   }
 }
 
-/** Stored choice wins; otherwise open only while setup is incomplete. */
-export function resolveRightPanelOpen(
-  preference: RightPanelPreference | null,
-  setupComplete: boolean,
-): boolean {
-  if (preference) return preference === "open";
-  return !setupComplete;
+/** Stored choice wins; otherwise the panel starts collapsed. */
+export function resolveRightPanelOpen(preference: RightPanelPreference | null): boolean {
+  return preference === "open";
 }

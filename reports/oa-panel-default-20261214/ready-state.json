@@ -1,0 +1,7 @@
+{
+  "send_disabled_reason": 0,
+  "empty_state_html": "<p class=\"oa-empty-hint\">描述你要做的事，one-agent 会自己规划并执行。</p><button type=\"button\" class=\"oa-empty-example\" data-testid=\"empty-example\">读一下这个仓库的构建脚本，告诉我它是怎么打包的。</button>",
+  "empty_state_text": "描述你要做的事，one-agent 会自己规划并执行。\n\n读一下这个仓库的构建脚本，告诉我它是怎么打包的。",
+  "right_open_after_fill": "false",
+  "saved_flash": 0
+}

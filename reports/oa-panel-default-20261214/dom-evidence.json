@@ -1,0 +1,216 @@
+{
+  "desktop-1440": {
+    "first_screen": {
+      "data_right_open": "false",
+      "data_drawer_open": "false",
+      "right_panel": {
+        "display": "none",
+        "box": {
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0
+        }
+      },
+      "sidebar": {
+        "display": "flex",
+        "box": {
+          "x": 0,
+          "y": 0,
+          "w": 280,
+          "h": 900
+        }
+      },
+      "main": {
+        "display": "flex",
+        "box": {
+          "x": 280,
+          "y": 0,
+          "w": 1160,
+          "h": 900
+        }
+      },
+      "empty_state_html": "<p class=\"oa-empty-hint\"><button type=\"button\" class=\"oa-text-btn\" data-testid=\"empty-open-vault\">解锁金库</button></p>",
+      "sidebar_controls": [
+        "sidebar-hamburger :: 打开侧边栏",
+        "sidebar-overflow :: 更多操作",
+        "session-import :: 导入会话 JSONL",
+        "sidebar-collapse :: 收起侧边栏",
+        "sidebar-close :: 关闭侧边栏",
+        "new-task :: ＋\n新建任务",
+        "recent-task-0 :: 未命名会话\n刚刚",
+        "recent-more-0 :: 会话操作：未命名会话",
+        "recent-delete-0 :: 删除会话",
+        "vault-unlock-toggle :: ",
+        "vault-init-toggle :: "
+      ],
+      "right_panel_text_visible": [],
+      "pref": null
+    },
+    "menu_open": {
+      "menu_open": "true",
+      "items": [
+        {
+          "id": "session-import",
+          "text": "导入会话 JSONL",
+          "visible": true
+        }
+      ],
+      "import_outside_menu": 0
+    },
+    "panel_open": {
+      "data_right_open": "true",
+      "data_drawer_open": "false",
+      "right_panel": {
+        "display": "flex",
+        "box": {
+          "x": 1060,
+          "y": 0,
+          "w": 380,
+          "h": 900
+        }
+      },
+      "sidebar": {
+        "display": "flex",
+        "box": {
+          "x": 0,
+          "y": 0,
+          "w": 280,
+          "h": 900
+        }
+      },
+      "main": {
+        "display": "flex",
+        "box": {
+          "x": 280,
+          "y": 0,
+          "w": 780,
+          "h": 900
+        }
+      },
+      "empty_state_html": "<p class=\"oa-empty-hint\"><button type=\"button\" class=\"oa-text-btn\" data-testid=\"empty-open-vault\">解锁金库</button></p>",
+      "sidebar_controls": [
+        "sidebar-hamburger :: 打开侧边栏",
+        "sidebar-overflow :: 更多操作",
+        "session-import :: 导入会话 JSONL",
+        "sidebar-collapse :: 收起侧边栏",
+        "sidebar-close :: 关闭侧边栏",
+        "new-task :: ＋\n新建任务",
+        "recent-task-0 :: 未命名会话\n刚刚",
+        "recent-more-0 :: 会话操作：未命名会话",
+        "recent-delete-0 :: 删除会话",
+        "vault-unlock-toggle :: ",
+        "vault-init-toggle :: "
+      ],
+      "right_panel_text_visible": [],
+      "pref": "open"
+    }
+  },
+  "narrow-540": {
+    "first_screen": {
+      "data_right_open": "false",
+      "data_drawer_open": "false",
+      "right_panel": {
+        "display": "none",
+        "box": {
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0
+        }
+      },
+      "sidebar": {
+        "display": "flex",
+        "box": {
+          "x": -320,
+          "y": 0,
+          "w": 320,
+          "h": 900
+        }
+      },
+      "main": {
+        "display": "flex",
+        "box": {
+          "x": 0,
+          "y": 0,
+          "w": 540,
+          "h": 900
+        }
+      },
+      "empty_state_html": "<p class=\"oa-empty-hint\"><button type=\"button\" class=\"oa-text-btn\" data-testid=\"empty-open-vault\">解锁金库</button></p>",
+      "sidebar_controls": [
+        "sidebar-hamburger :: 打开侧边栏",
+        "sidebar-overflow :: 更多操作",
+        "session-import :: 导入会话 JSONL",
+        "sidebar-collapse :: 收起侧边栏",
+        "sidebar-close :: 关闭侧边栏",
+        "new-task :: ＋\n新建任务",
+        "recent-task-0 :: 未命名会话\n刚刚",
+        "recent-more-0 :: 会话操作：未命名会话",
+        "recent-delete-0 :: 删除会话",
+        "vault-unlock-toggle :: ",
+        "vault-init-toggle :: "
+      ],
+      "right_panel_text_visible": [],
+      "pref": null
+    },
+    "menu_open": {
+      "menu_open": "true",
+      "items": [
+        {
+          "id": "session-import",
+          "text": "导入会话 JSONL",
+          "visible": true
+        }
+      ],
+      "import_outside_menu": 0
+    },
+    "panel_open": {
+      "data_right_open": "true",
+      "data_drawer_open": "false",
+      "right_panel": {
+        "display": "flex",
+        "box": {
+          "x": 0,
+          "y": 414,
+          "w": 540,
+          "h": 486
+        }
+      },
+      "sidebar": {
+        "display": "flex",
+        "box": {
+          "x": -320,
+          "y": 0,
+          "w": 320,
+          "h": 900
+        }
+      },
+      "main": {
+        "display": "flex",
+        "box": {
+          "x": 0,
+          "y": 0,
+          "w": 540,
+          "h": 900
+        }
+      },
+      "empty_state_html": "<p class=\"oa-empty-hint\"><button type=\"button\" class=\"oa-text-btn\" data-testid=\"empty-open-vault\">解锁金库</button></p>",
+      "sidebar_controls": [
+        "sidebar-hamburger :: 打开侧边栏",
+        "sidebar-overflow :: 更多操作",
+        "session-import :: 导入会话 JSONL",
+        "sidebar-collapse :: 收起侧边栏",
+        "sidebar-close :: 关闭侧边栏",
+        "new-task :: ＋\n新建任务",
+        "recent-task-0 :: 未命名会话\n刚刚",
+        "recent-more-0 :: 会话操作：未命名会话",
+        "recent-delete-0 :: 删除会话",
+        "vault-unlock-toggle :: ",
+        "vault-init-toggle :: "
+      ],
+      "right_panel_text_visible": [],
+      "pref": "open"
+    }
+  }
+}
