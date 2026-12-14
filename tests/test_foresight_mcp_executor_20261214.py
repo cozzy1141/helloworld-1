@@ -191,6 +191,7 @@ class _FakeMCP(BaseHTTPRequestHandler):
             {
                 "auth": self.headers.get("Authorization", ""),
                 "session": self.headers.get("Mcp-Session-Id", ""),
+                "protocol": self.headers.get("MCP-Protocol-Version", ""),
                 "method": payload.get("method"),
             }
         )
@@ -340,5 +341,7 @@ def test_stdio_proxy_forwards_and_keeps_notifications_silent(monkeypatch, capsys
         lines = [json.loads(line) for line in out.getvalue().splitlines()]
         assert [line["id"] for line in lines] == [1, 2]
         assert lines[1]["result"]["structuredContent"]["profit_factor"] == 1.87
+        tool_call = next(row for row in _FakeMCP.seen if row["method"] == "tools/call")
+        assert tool_call["protocol"] == "2025-06-18"
     finally:
         httpd.shutdown()

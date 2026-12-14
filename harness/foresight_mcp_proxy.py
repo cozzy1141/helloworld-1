@@ -272,6 +272,15 @@ def serve_stdio(out=None, url: str | None = None) -> int:
             continue
         try:
             replies = session.post(message)
+            if message.get("method") == "initialize":
+                # 会话级协议版本由 initialize 结果决定；后续请求带上它。
+                for reply in replies:
+                    if reply.get("id") == message.get("id"):
+                        result = reply.get("result") or {}
+                        version = str(result.get("protocolVersion") or "")
+                        if version:
+                            session.protocol_version = version
+                        break
         except ProxyError as exc:
             if "id" not in message:
                 sys.stderr.write("foresight-mcp-proxy: %s\n" % exc)
