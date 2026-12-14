@@ -2116,6 +2116,48 @@ def test_lead_alert_fires_once_per_slot_per_hour(tmp_path, capsys):
     assert "ALERT successor_lead_short" in capsys.readouterr().err
 
 
+def test_lead_time_keeps_a_worker_active_through_48h(tmp_path):
+    """48h 滚动时序：queue 实测 5.4h、lead=6h 时单链不出现空窗。
+
+    真实的 5 槽同批仍受票数限制（见报告“与错峰的关系”）；这里用
+    ``max_concurrent=2``（1 个 active + 1 张 in-flight successor 票）验证
+    lead 机制本身：在 ``expires-6h`` 推 successor，排队 5.4h 后在
+    ``expires-0.6h`` 就绪，前代退休前已接上，48h 内 active 数从未为 0。
+    """
+    queue_s = int(5.4 * 3600)
+    acct = make_account(tmp_path, max_concurrent=2, max_starts_per_day=20)
+    clock = [T0]
+    ctrl, api, _ = make_ctrl(
+        tmp_path,
+        [acct],
+        clock=lambda: clock[0],
+        session_count=lambda rec: 1,
+    )
+    ctrl.cfg.provisioning = False
+    first = active_lease(ctrl, started=T0)
+    push_times = {first["ref"]: T0}
+    min_active = 10**9
+    max_active = 0
+    for step in range(1, int(48 * 3600 / 1800) + 1):
+        now = T0 + step * 1800
+        clock[0] = now
+        # 本轮 reconcile 可能 push 新 kernel：按观测时刻记 push 时间。
+        for spec, _env in api.pushed:
+            push_times.setdefault(spec.ref, now)
+        # 排队满 5.4h 才转 RUNNING（平台 queue 实测口径）。
+        for ref, pushed_at in push_times.items():
+            if api.statuses.get(ref) == "queued" and now >= pushed_at + queue_s:
+                api.statuses[ref] = "running"
+        ctrl.reconcile(now=now)
+        rows = ctrl.store.all()
+        active = sum(1 for r in rows if r.get("status") == kl.LEASE_ACTIVE)
+        min_active = min(min_active, active)
+        max_active = max(max_active, active)
+    assert len(api.pushed) >= 4, "48h 内应完成多代接班"
+    assert min_active >= 1, "任何 tick 都必须至少有一个 active（lead 覆盖 queue）"
+    assert max_active <= 2, "交接窗口最多 1 个 successor 并行，不能无限堆叠"
+
+
 def test_lead_push_respects_starts_budget(tmp_path, capsys):
     acct = make_account(tmp_path, max_concurrent=2, max_starts_per_day=1)
     ctrl, api, _ = make_ctrl(tmp_path, [acct], max_starts=1)

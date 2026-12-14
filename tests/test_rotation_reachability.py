@@ -367,6 +367,31 @@ class SuccessorAlertRateLimitTest(ReachabilityFixture):
         ctl.tick(self.clock[0])
         self.assertEqual(len(self.alerts("successor_failed")), 2)
 
+    def test_same_lost_warm_alerted_once_even_after_repeat_window(self):
+        """plan 每 tick 都产出同一条 lost warm 告警，但同一租约只应落一条。"""
+        mgr = FakeLeaseManager(
+            [
+                lease_row("L1", "primary", "colab-a"),
+                lease_row(
+                    "W-dead",
+                    "cozzy1141",
+                    "colab-b",
+                    role=rot.ROLE_WARM,
+                    status=rot.LOST,
+                    created=NOW - 200,
+                    finished=NOW - 100,
+                ),
+            ]
+        )
+        ctl = self.controller(mgr)
+        ctl.tick(NOW)
+        self.assertEqual(len(self.alerts("successor_failed")), 1)
+        self.clock[0] = NOW + rc.ALERT_REPEAT_WINDOW_S + 30
+        ctl.tick(self.clock[0])
+        self.assertEqual(
+            len(self.alerts("successor_failed")), 1, "同一 lost 租约不得跨窗口重报"
+        )
+
     def test_alert_window_cleared_after_successful_promote(self):
         mgr = FakeLeaseManager(
             [

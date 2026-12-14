@@ -362,6 +362,40 @@ class AlertIntegrityTest(DualLeaseFixture):
         self.assertNotIn("alert suppressed kind=", text)
         self.assertEqual(ctl._alert_suppressed, {})
 
+    def test_lost_lease_successor_failed_alerted_only_once_forever(self):
+        """已 lost 租约的 successor_failed 只报一次：跨 900s 窗口/重启都不重报。"""
+        clock = [NOW]
+        ctl = self._clock_controller(FakeLeaseManager(), clock)
+        ctl._record_alert(
+            "successor_failed", "warm W-lost lost", lease_id="W-lost", status="lost"
+        )
+        self.assertEqual(len(ctl._alerts), 1)
+        self.assertIn("successor_failed:W-lost", ctl._terminal_alerts)
+
+        # 900s 限频窗口已过，但同一 lost 租约仍只保留首条（只累计抑制数）。
+        clock[0] = NOW + rc.ALERT_REPEAT_WINDOW_S + 1
+        with self.assertNoLogs("colab_lab.rotation", level="WARNING"):
+            ctl._record_alert(
+                "successor_failed", "warm W-lost lost", lease_id="W-lost", status="lost"
+            )
+        self.assertEqual(len(ctl._alerts), 1)
+        self.assertEqual(ctl._alert_suppressed["successor_failed:W-lost"]["count"], 1)
+
+        # 持久化后重启仍记得（lost 记录在存储里会留约 12h）。
+        ctl._write_state(clock[0], rot.Plan(now=clock[0]), [], executed=False)
+        ctl2 = self._clock_controller(FakeLeaseManager(), clock)
+        self.assertIn("successor_failed:W-lost", ctl2._terminal_alerts)
+        ctl2._record_alert(
+            "successor_failed", "warm W-lost lost", lease_id="W-lost", status="lost"
+        )
+        self.assertEqual(len(ctl2._alerts), 1)
+
+        # 另一条 lost 租约是不同根因，仍要给它首条告警。
+        ctl2._record_alert(
+            "successor_failed", "warm W-other lost", lease_id="W-other", status="lost"
+        )
+        self.assertEqual(len(ctl2._alerts), 2)
+
     def test_pool_promote_does_not_reset_successor_window(self):
         clock = [NOW]
         mgr = FakeLeaseManager(

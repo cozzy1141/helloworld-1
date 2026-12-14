@@ -580,6 +580,10 @@ class FallbackRescue:
 class Alert:
     kind: str
     message: str
+    #: 可选结构化字段：控制器用 ``lease_id`` 对终态失败做“同一租约只报一次”
+    #: 的持久去重（见 rotation_controller._record_alert）。纯 plan 决策不读它。
+    lease_id: str = ""
+    status: str = ""
 
 
 @dataclass
@@ -2238,7 +2242,14 @@ def _plan_rotation(
     # 失败时间取最新（历史 lost 行的顺序不稳定，旧写法可能报一条很老的记录）。
     lease = latest_failed_warm(leases)
     if lease is not None:
-        out.actions.append(Alert("successor_failed", f"warm {lease.id} {lease.status}"))
+        out.actions.append(
+            Alert(
+                "successor_failed",
+                f"warm {lease.id} {lease.status}",
+                lease_id=lease.id,
+                status=lease.status,
+            )
+        )
     if active.draining and not (warm and warm.status in (STARTING, ACTIVE)):
         out.actions.append(
             Alert("draining_without_successor", "后继失败，取消 draining，继续使用当前 lease")

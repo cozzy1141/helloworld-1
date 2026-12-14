@@ -264,6 +264,11 @@ EXECUTOR_EVENTS_PLANNED_MARKERS: tuple[str, ...] = (
 PROXY_HOST = "127.0.0.1"
 PROXY_STATUS_MAX_AGE_S = 120.0
 MAX_ALERTS = 20
+#: 终态租约告警（successor_failed）的“同一租约只报一次”持久去重上限/保留时长。
+#: lost 租约会在存储里保留约 12h，900s 限频窗口过后旧实现会反复重报；
+#: 按 lease_id 永久记住“已报过”，既保留首条证据，又不再刷屏。
+MAX_TERMINAL_ALERTS = 512
+TERMINAL_ALERT_RETENTION_S = 7 * 24 * 3600.0
 #: primary 端口迁移的重试间隔：验证（探活）失败后每 60s 重试一次——relay 策略
 #: 热加载约 2s，留出 executor 重新注册的时间。验证通过前绝不记 done。
 MIGRATION_RETRY_S = 60.0
@@ -1708,6 +1713,9 @@ class RotationController:
         #: 被限频抑制的计数：key → {count, first, last}。只累计，不逐条打日志；
         #: 窗口结束/清空时输出一条带 count 的汇总。
         self._alert_suppressed: dict[str, dict[str, Any]] = {}
+        #: 已按租约永久报过的终态告警：key ``kind:lease_id`` → {at,status,message}
+        #: （持久化）。同一 lost/failed 租约即使 900s 限频窗口已过也只报一次。
+        self._terminal_alerts: dict[str, dict[str, Any]] = {}
         #: 已消费的执行端死亡事件文件游标（offset + inode，持久化）。
         self._events_offset = 0
         self._events_inode: int | None = None
@@ -1892,6 +1900,13 @@ class RotationController:
                     "last": float((v or {}).get("last") or 0.0),
                 }
                 for k, v in suppressed.items()
+                if isinstance(k, str) and isinstance(v, dict)
+            }
+        terminal = doc.get("terminal_alerts") or {}
+        if isinstance(terminal, dict):
+            self._terminal_alerts = {
+                str(k): dict(v)
+                for k, v in terminal.items()
                 if isinstance(k, str) and isinstance(v, dict)
             }
         events = doc.get("executor_events") or {}
@@ -3044,6 +3059,28 @@ class RotationController:
                 return f"{kind}:{value}"
         return kind
 
+    def _bump_alert_suppressed(self, key: str, now: float) -> None:
+        """累计某告警 key 被抑制的次数（不逐条打日志）。"""
+        stat = self._alert_suppressed.setdefault(
+            key, {"count": 0, "first": now, "last": now}
+        )
+        stat["count"] = int(stat.get("count") or 0) + 1
+        stat["last"] = now
+
+    def _prune_terminal_alerts(self, now: float) -> None:
+        """清掉超过保留时长/上限的终态告警游标，防止状态文件无限增长。"""
+        cutoff = now - TERMINAL_ALERT_RETENTION_S
+        for key, entry in list(self._terminal_alerts.items()):
+            if float(entry.get("at") or 0.0) < cutoff:
+                self._terminal_alerts.pop(key, None)
+        if len(self._terminal_alerts) > MAX_TERMINAL_ALERTS:
+            keep = sorted(
+                self._terminal_alerts.items(),
+                key=lambda item: float(item[1].get("at") or 0.0),
+                reverse=True,
+            )[:MAX_TERMINAL_ALERTS]
+            self._terminal_alerts = dict(keep)
+
     def _record_alert(self, kind: str, message: str, **fields: Any) -> None:
         """记一条告警；同因重复在窗口内去重/限频（L5R2：17 分钟 52 条）。
 
@@ -3059,16 +3096,24 @@ class RotationController:
         """
         now = self.now()
         text = str(message)[:300]
+        # 终态失败按租约永久只报一次：lost 记录会在存储里留 12h，旧的 900s
+        # 限频窗口过后会反复重报同一条已 lost 租约。首条仍走下面的正常限频
+        # 逻辑（避免同一 tick 多槽刷屏），真正落库时才写进终态游标。
+        terminal_key = ""
+        terminal_status = str(fields.get("status") or "")
+        if kind == "successor_failed":
+            lease_id = str(fields.get("lease_id") or "")
+            if lease_id:
+                terminal_key = f"{kind}:{lease_id}"
+                if terminal_key in self._terminal_alerts:
+                    self._bump_alert_suppressed(terminal_key, now)
+                    return
         if kind in ALERT_REPEAT_LIMITED_KINDS:
             key = self._alert_repeat_key(kind, fields)
             prev = self._alert_repeat.get(key)
             prev_at = float((prev or {}).get("at") or 0.0)
             if prev is not None and now - prev_at < ALERT_REPEAT_WINDOW_S:
-                stat = self._alert_suppressed.setdefault(
-                    key, {"count": 0, "first": now, "last": now}
-                )
-                stat["count"] = int(stat.get("count") or 0) + 1
-                stat["last"] = now
+                self._bump_alert_suppressed(key, now)
                 return
             suppressed = self._alert_suppressed.pop(key, None)
             if suppressed and int(suppressed.get("count") or 0) > 0:
@@ -3081,6 +3126,13 @@ class RotationController:
                     float(suppressed.get("last") or 0.0),
                 )
             self._alert_repeat[key] = {"at": now, "message": text}
+        if terminal_key:
+            self._terminal_alerts[terminal_key] = {
+                "at": now,
+                "status": terminal_status,
+                "message": text,
+            }
+            self._prune_terminal_alerts(now)
         if not self._alerts or self._alerts[-1].get("message") != text:
             entry = {"kind": kind, "message": text, "at": now}
             entry.update(fields)
@@ -5239,7 +5291,14 @@ class RotationController:
                 "status_after": (rec or {}).get("status"),
             }
         elif isinstance(action, rot.Alert):
-            self._record_alert(action.kind, action.message)
+            # Alert 的结构化字段（lease_id/status）用于终态告警的按租约去重；
+            # 没有字段的旧写法仍走原限频逻辑。
+            alert_fields: dict[str, Any] = {}
+            if getattr(action, "lease_id", ""):
+                alert_fields["lease_id"] = action.lease_id
+            if getattr(action, "status", ""):
+                alert_fields["status"] = action.status
+            self._record_alert(action.kind, action.message, **alert_fields)
         else:  # pragma: no cover - plan() 只产出上面这些 Action
             self._record_alert("unknown_action", f"未知 Action：{action!r}")
         self._record_action(now, action, detail, before or {})
@@ -5482,6 +5541,9 @@ class RotationController:
             "alert_repeat": {k: dict(v) for k, v in sorted(self._alert_repeat.items())},
             "alert_suppressed": {
                 k: dict(v) for k, v in sorted(self._alert_suppressed.items())
+            },
+            "terminal_alerts": {
+                k: dict(v) for k, v in sorted(self._terminal_alerts.items())
             },
             "executor_events": {
                 "path": str(self.executor_events_path()),
