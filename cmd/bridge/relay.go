@@ -26,6 +26,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -73,6 +74,7 @@ func cmdRelay(args []string) {
 	policyRelayPort := fs.Int("policy-relay-port", 0, "只加载 listen.relay 等于该端口的策略：一条隧道一个 relay 进程")
 	policyRefresh := fs.Duration("policy-refresh", 2*time.Second, "策略目录重扫间隔；0 只在启动与注册时扫")
 	registerPaths := fs.String("register-paths", "", "额外注册路径（逗号分隔，如 /v1/tunnel/register-prized；默认路径始终注册）")
+	tokenPolicy := fs.Bool("token-policy", false, "按注册名从 -policy-dir 各自的 token_file 取密钥（设备 enrollment；与 -token-file 互斥）")
 	tunnelFlags := addTunnelTuningFlags(fs)
 	var specs backendList
 	fs.Var(&specs, "backend", "后端 name=:port，可重复；shim 把对应 url 指向该端口")
@@ -81,8 +83,17 @@ func cmdRelay(args []string) {
 	if len(specs) == 0 && *policyDir == "" {
 		log.Fatalf("至少需要一个 -backend name=:port 或 -policy-dir（否则无后端可挂载）")
 	}
+	if *tokenPolicy && *policyDir == "" {
+		log.Fatalf("-token-policy 需要同时给 -policy-dir")
+	}
+	if *tokenPolicy && *tokenFile != "" {
+		log.Fatalf("-token-policy 与 -token-file 互斥：按名密钥来自策略各自的 token_file")
+	}
 	var src func() string
-	if *tokenFile != "" {
+	var srcFor func(string) string
+	if *tokenPolicy {
+		srcFor = policyTokenSource(normalizePolicyDir(*policyDir), *policyRelayPort)
+	} else if *tokenFile != "" {
 		src = relay.TokenSourceFromFile(*tokenFile)
 	} else {
 		v := os.Getenv(*tokenEnv)
@@ -91,12 +102,14 @@ func cmdRelay(args []string) {
 		}
 		src = func() string { return v }
 	}
-	token := src()
-	if token == "" {
-		log.Fatalf("密钥为空（token-file=%q token-env=%s）：拒绝在无密钥状态下启动", *tokenFile, *tokenEnv)
-	}
-	if len(token) < 24 {
-		log.Fatalf("密钥长度 %d 过短，至少 24 字符", len(token))
+	if src != nil {
+		token := src()
+		if token == "" {
+			log.Fatalf("密钥为空（token-file=%q token-env=%s）：拒绝在无密钥状态下启动", *tokenFile, *tokenEnv)
+		}
+		if len(token) < 24 {
+			log.Fatalf("密钥长度 %d 过短，至少 24 字符", len(token))
+		}
 	}
 
 	names := make([]string, 0, len(specs))
@@ -105,17 +118,12 @@ func cmdRelay(args []string) {
 	}
 	var policySource func() []relay.BackendSpec
 	if *policyDir != "" {
-		dir := *policyDir
-		if strings.HasPrefix(dir, "~/") {
-			if home, herr := os.UserHomeDir(); herr == nil {
-				dir = home + dir[1:]
-			}
-		}
+		dir := normalizePolicyDir(*policyDir)
 		port := *policyRelayPort
 		policySource = func() []relay.BackendSpec { return policyBackends(dir, port) }
 	}
 	rs := relay.New(relay.Config{
-		Token: token, TokenSource: src, Backends: names, MaxConns: *maxConns,
+		TokenSource: src, TokenSourceFor: srcFor, Backends: names, MaxConns: *maxConns,
 		BackendsSource: policySource, RegisterPaths: splitComma(*registerPaths),
 		Tunnel: tunnelFlags.options(),
 		// 单 relay 生产接线同样走纯 JSON 生命周期通道（flags=0，无时间戳
@@ -240,4 +248,52 @@ func policyBackendsFor(dir string, relayPort int, tokenFile string) []relay.Back
 		})
 	}
 	return out
+}
+
+// normalizePolicyDir 展开 ~/ 前缀（relay 从 systemd 启动时 HOME 可能不是登录用户）。
+func normalizePolicyDir(dir string) string {
+	if strings.HasPrefix(dir, "~/") {
+		if home, err := os.UserHomeDir(); err == nil {
+			return home + dir[1:]
+		}
+	}
+	return dir
+}
+
+// policyTokenSource 返回按注册名查策略 token_file 的密钥源。
+// 每次注册都重扫策略目录：enrollment 新增设备后，relay 不需要重启就能认新
+// token；设备被删除后策略消失，注册自然被拒。每个 token_file 复用
+// TokenSourceFromFile（mtime+size 缓存），不会每次读盘。
+func policyTokenSource(dir string, relayPort int) func(string) string {
+	var mu sync.Mutex
+	sources := map[string]func() string{}
+	get := func(path string) func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		if fn := sources[path]; fn != nil {
+			return fn
+		}
+		fn := relay.TokenSourceFromFile(path)
+		sources[path] = fn
+		return fn
+	}
+	return func(name string) string {
+		pols, err := executor.LoadDir(dir)
+		if err != nil {
+			return ""
+		}
+		for _, p := range pols {
+			if p.Name != name {
+				continue
+			}
+			if relayPort > 0 && p.Listen.Relay != relayPort {
+				continue
+			}
+			if p.TokenFile == "" {
+				return ""
+			}
+			return get(p.TokenFile)()
+		}
+		return ""
+	}
 }

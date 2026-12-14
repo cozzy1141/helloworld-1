@@ -404,6 +404,19 @@ code{font-family:var(--font-mono);font-size:.94em;padding:1px 4px;border-radius:
 .view{display:grid;gap:12px;scroll-margin-top:20px}
 .view + .view{margin-top:28px}
 .section-bar{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:0 2px;color:var(--muted);font-size:12px}
+.device-bar{flex-wrap:wrap;gap:8px;margin-bottom:10px}
+.device-bar label{display:inline-flex;align-items:center;gap:6px;cursor:pointer}
+.device-actions{display:inline-flex;gap:6px;margin-left:6px}
+.device-actions .btn{min-height:28px;padding:3px 9px;font-size:12px}
+.dev-tabs{display:flex;gap:6px;margin:12px 0 8px}
+.dev-tabs button{flex:1}
+.dev-tabs button[aria-selected="true"]{border-color:var(--action);color:var(--text)}
+.dev-code{white-space:pre-wrap;word-break:break-all;font:12px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--control);border:1px solid var(--control-border);border-radius:8px;padding:10px;margin:6px 0}
+.dev-form{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:10px}
+.dev-form label{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--muted)}
+.dev-form input,.dev-form select{min-height:34px;padding:4px 8px;border-radius:8px;border:1px solid var(--control-border);background:var(--control);color:var(--text)}
+.dev-form .wide{grid-column:1/-1}
+@media (max-width:640px){.dev-form{grid-template-columns:1fr}.device-actions{width:100%;margin:8px 0 0}.dev-tabs button{min-height:40px}}
 .section-bar .bad{font-weight:500}
 
 /* ---------- 概览 ---------- */
@@ -1203,6 +1216,11 @@ body.modal-open .content{overflow:hidden}
           <span id="bksub">正在加载后端…</span>
           <span>按优先级排序</span>
         </div>
+        <div class="section-bar device-bar" id="deviceBar" hidden>
+          <button class="btn primary small" id="addDevice" type="button">添加设备</button>
+          <button class="btn small" id="enrollList" type="button">注册码</button>
+          <label><input type="checkbox" id="showHidden"> 显示已隐藏 (<span id="hiddenCount">0</span>)</label>
+        </div>
         <div class="grid" id="grid">
           <div class="empty-state">
             <span class="spinner" aria-hidden="true"></span>
@@ -1530,6 +1548,21 @@ body.modal-open .content{overflow:hidden}
     </div>
   </div>
 </div>
+<div class="modal" id="devModal" hidden>
+  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="devTitle">
+    <div class="dialog-head">
+      <h3 id="devTitle">添加设备</h3>
+      <button class="icon-btn" id="devClose" type="button" aria-label="关闭">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="dialog-body" id="devBody"></div>
+    <div class="dialog-foot">
+      <button class="btn" id="devCancel" type="button">取消</button>
+      <button class="btn primary" id="devOk" type="button">生成注册码</button>
+    </div>
+  </div>
+</div>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 <script>
 (function(){
@@ -1596,6 +1629,7 @@ body.modal-open .content{overflow:hidden}
   var sideDot=$('#sideDot'), sideText=$('#sideText'), ver=$('#ver'), foot=$('#foot');
   var notice=$('#notice'), noticeText=$('#noticeText'), toastEl=$('#toast');
   var modal=$('#modal'), mBody=$('#mBody'), mOk=$('#mOk'), mCancel=$('#mCancel'), mClose=$('#mClose');
+  var devModal=$('#devModal');
   var burger=$('#burger'), scrim=$('#scrim'), sidebar=$('#sidebar');
   var sections=Array.prototype.slice.call(document.querySelectorAll('section.view'));
   var names={overview:'概览',backends:'后端',relay:'Relay 域',queue:'串行闸门',sessions:'会话',failures:'失败事件',tasks:'任务',logs:'日志',admin:'管理',settings:'设置',agents:'Agents',executor:'执行端安装'};
@@ -1835,6 +1869,29 @@ body.modal-open .content{overflow:hidden}
   // 动态卡（discovery 驱动）：kind 非空的卡片统一走这里渲染。provider/kind
   // 徽标、租约到期倒计时与 role、余额/续航/区域/规格、roots、代理信息全部
   // 按卡片字段条件渲染，字段缺失就不显示对应行；前端不判定任何 provider。
+  function deviceActions(b){
+    if(!ME.is_admin||!ME.devices_on||b.kind!=='server') return '';
+    var op=b.device_op||{};
+    var out='<div class="device-actions">';
+    out+='<button class="btn mini-btn" type="button" title="只影响面板显示：设备仍在线并参与调度；删除才会注销" data-dev-hide="'+esc(b.name)+'" data-hidden="'+(b.hidden?'1':'0')+'">'+(b.hidden?'取消隐藏':'隐藏')+'</button>';
+    if(!b.deletable) return out+'</div>';
+    if(op.state==='needs_force'){
+      out+='<button class="btn danger mini-btn" type="button" data-dev-del="'+esc(b.name)+'" data-force="1">强制删除</button>';
+    }else{
+      var retry=op.state==='failed';
+      out+='<button class="btn danger mini-btn" type="button" data-dev-del="'+esc(b.name)+'"'+(op.state&&!retry?' disabled':'')+'>'+(retry?'重试删除':'删除')+'</button>';
+    }
+    return out+'</div>';
+  }
+  function deviceStateBadge(b){
+    var op=b.device_op||{};
+    if(op.state==='draining') return badge('排空中','badge-warning',false);
+    if(op.state==='needs_force') return badge('待确认强制','badge-warning',false);
+    if(op.state==='deleting') return badge('删除中','badge-danger',false);
+    if(op.state==='failed') return badge('删除失败','badge-danger',false);
+    if(b.hidden) return badge('已隐藏','badge-outline',false);
+    return '';
+  }
   function dynCard(b){
     var role=b.role_badge||b.role||b.status||'unknown';
     var nowS=Math.floor(Date.now()/1000);
@@ -1844,6 +1901,7 @@ body.modal-open .content{overflow:hidden}
     if(kindTxt) chips+=badge(esc(kindTxt),'badge-outline',false);
     chips+=badge(esc(role), roleTone(role), false);
     if(b.expired) chips+=badge('已过期','badge-danger',false);
+    chips+=deviceStateBadge(b);
     if(b.draining&&String(role).toLowerCase()!=='draining') chips+=badge('排空中','badge-warning',false);
     if(b.degraded) chips+=badge('降级','badge-warning',false);
     if(b.stale) chips+=badge('状态过期','badge-warning',false);
@@ -1861,7 +1919,7 @@ body.modal-open .content{overflow:hidden}
       '<div class="card-side">'+side+
       (b.url&&b.expires_at?'<span class="mono" title="'+esc(b.url)+'">'+esc(b.url)+'</span>':'')+
       cardToggle(b)+'</div></header>';
-    var body='';
+    var body=deviceActions(b);
     var meta=[];
     if(b.provider) meta.push('<span>provider <b>'+esc(b.provider)+'</b></span>');
     if(b.provider_kind) meta.push('<span>类型 <b>'+esc(b.provider_kind)+'</b></span>');
@@ -2117,7 +2175,18 @@ body.modal-open .content{overflow:hidden}
   });
 
   function render(st){
-    var all=(st&&st.backends)||[];
+    // 删除完成的卡片先短暂显示「已删除」，随后从列表消失（不等下一轮
+    // 采集把后端移除；刷新后超过窗口的已删除卡也不再出现）。
+    var nowS=Date.now()/1000;
+    var rawAll=((st&&st.backends)||[]).filter(function(b){
+      var op=b.device_op||{};
+      return op.state!=='deleted' || (nowS-(op.updated||0)<6);
+    });
+    var hiddenCount=rawAll.filter(function(b){return b.hidden}).length;
+    var all=SHOW_HIDDEN?rawAll:rawAll.filter(function(b){return !b.hidden});
+    var db=$('#deviceBar');
+    if(db){db.hidden=!(ME.is_admin&&ME.devices_on);var hc=$('#hiddenCount');if(hc)hc.textContent=hiddenCount;
+      var sh=$('#showHidden');if(sh)sh.checked=SHOW_HIDDEN;}
     // 在线/离线分组：主网格只放在线卡片，离线卡片（传统卡 + 动态卡）统一
     // 收进离线折叠区，默认收起。原来只隐藏传统离线卡的规则随之退役。
     var online=all.filter(function(b){return b.ok});
@@ -2262,6 +2331,7 @@ body.modal-open .content{overflow:hidden}
     var showSettings=!!(ME.settings_on&&ME.is_admin);
     var showAgents=!!ME.agents_on;
     var showExecutor=!!(ME.executor_on&&ME.is_admin);
+    var db=$('#deviceBar'); if(db) db.hidden=!(ME.is_admin&&ME.devices_on);
     var pb=$('#placeBar'); if(pb) pb.hidden=!(showSess&&ME.placement_on);
     var nl=$('#navLogs'), na=$('#navAdmin'), ns=$('#navSessions'), nf=$('#navFailures'), nr=$('#navRelay'), nst=$('#navSettings'), nag=$('#navAgents'), nex=$('#navExecutor');
     if(nl) nl.hidden=!showLogs;
@@ -2413,7 +2483,7 @@ body.modal-open .content{overflow:hidden}
     }
   }
 
-  var timer=null,fails=0,inflight=false,spyTick=false,lastActiveSec='';
+  var timer=null,fails=0,inflight=false,spyTick=false,lastActiveSec='',SHOW_HIDDEN=false;
   // 事件化推送（阶段 4）：lastState 保存最近一份全量快照，stateRev 是它的
   // 结构性状态版本。轮询带上 rev，服务端状态未变时只回增量（unchanged:true），
   // 客户端把增量合进 lastState 再重绘——曲线仍然每轮刷新，全量不再重发。
@@ -2665,6 +2735,168 @@ body.modal-open .content{overflow:hidden}
     if(!themeMenu.hidden){closeMenu(true);return}
     if(document.body.classList.contains('nav-open')) setNav(false,true);
   });
+
+  /* ---------- 设备管理（添加 / 删除 / 隐藏） ---------- */
+  var devLastFocus=null;
+  function openDevModal(){
+    devLastFocus=document.activeElement;
+    $('#devTitle').textContent='添加设备';
+    $('#devBody').innerHTML=
+      '<p class="dialog-hint">注册码一次性有效，默认 15 分钟；明文只显示一次。</p>'+
+      '<div class="dev-form">'+
+      '<label>设备名<input id="devName" autocomplete="off" placeholder="如 edge-hk-01"></label>'+
+      '<label>provider<input id="devProvider" autocomplete="off" placeholder="provider 名（可选）"></label>'+
+      '<label>profile<select id="devProfile"><option value="vm-systemd">vm-systemd</option><option value="docker">docker</option><option value="kernel-blocking">kernel-blocking</option></select></label>'+
+      '<label>并发<input id="devConc" type="number" min="1" max="64" value="2"></label>'+
+      '<label>agents<input id="devAgents" autocomplete="off" value="pi,claude,codex"></label>'+
+      '<label>有效期（分钟）<input id="devTTL" type="number" min="1" max="60" value="15"></label>'+
+      '</div>';
+    $('#devOk').textContent='生成注册码';
+    $('#devOk').disabled=false;
+    $('#devOk').hidden=false;
+    devModal.hidden=false;
+    document.body.classList.add('modal-open');
+    setTimeout(function(){var n=$('#devName');if(n)n.focus()},30);
+  }
+  function closeDevModal(){
+    devModal.hidden=true;
+    document.body.classList.remove('modal-open');
+    if(devLastFocus&&document.contains(devLastFocus)) devLastFocus.focus();
+    devLastFocus=null;
+  }
+  function devicesOn(){return !!(ME.is_admin&&ME.devices_on)}
+  var enrollStateLabel={fresh:'待兑换',used:'已使用',expired:'已过期',revoked:'已撤销'};
+  async function openEnrollList(){
+    devLastFocus=document.activeElement;
+    $('#devTitle').textContent='注册码';
+    $('#devOk').hidden=true;
+    $('#devBody').innerHTML='<p class="dialog-hint">加载中…</p>';
+    devModal.hidden=false;
+    document.body.classList.add('modal-open');
+    try{
+      var r=await fetch('api/devices/enroll/list',{cache:'no-store',headers:{'X-Bridge-Dash':'1'}});
+      var j=await r.json();
+      if(!r.ok||!j.ok) throw new Error(j.error||('HTTP '+r.status));
+      var rows=(j.codes||[]).map(function(c){
+        var can=c.state==='fresh';
+        return '<div class="src-row"><div><b>'+esc(c.name)+'</b> '+
+          badge(enrollStateLabel[c.state]||c.state,can?'badge-ok':'badge-outline',false)+
+          '<div class="dialog-hint">'+esc(c.provider||'-')+' · '+esc(c.profile||'-')+' · 到期 '+esc(fmtTime(c.expires_at))+'</div></div>'+
+          (can?'<button class="btn danger mini-btn" type="button" data-enroll-revoke="'+esc(c.id)+'" data-enroll-name="'+esc(c.name)+'">撤销</button>':'')+
+          '</div>';
+      }).join('');
+      $('#devBody').innerHTML='<p class="dialog-hint">明文码只在生成时显示一次；这里只列状态。</p>'+
+        (rows||'<p class="dialog-hint">暂无注册码。</p>');
+    }catch(err){
+      $('#devBody').innerHTML='<p class="dialog-hint">加载失败：'+esc(err.message||String(err))+'</p>';
+    }
+  }
+  async function refreshAll(){
+    try{
+      var r=await fetch('api/state?full=1',{cache:'no-store'});
+      if(!r.ok) return;
+      var st=await r.json();
+      lastState=st; stateRev=Number(st.rev)||0; render(st);
+    }catch(e){}
+  }
+  function deviceCommandPanel(res){
+    var cmds=res.commands||[];
+    var tabs=cmds.map(function(c,i){return '<button class="btn small" type="button" data-cmd-tab="'+i+'" aria-selected="'+(i===0?'true':'false')+'">'+esc(c.label)+'</button>'}).join('');
+    var panes=cmds.map(function(c,i){
+      return '<div data-cmd-pane="'+i+'"'+(i?' hidden':'')+'>'+
+        '<div class="dev-code" id="devCmd'+i+'">'+esc(c.command)+'</div>'+
+        '<p class="dialog-hint">'+esc(c.note||'')+'</p>'+
+        '<button class="btn small" type="button" data-copy-cmd="'+i+'">复制命令</button></div>';
+    }).join('');
+    return '<p class="dialog-hint">设备 <b>'+esc(res.name)+'</b> 的注册码（只显示这一次）：</p>'+
+      '<div class="dev-code">'+esc(res.code)+'</div>'+
+      '<p class="dialog-hint">有效期至 '+esc(fmtTime(res.expires_at))+'。在设备上执行对应命令；兑换后卡片会在刷新周期内出现。</p>'+
+      '<div class="dev-tabs">'+tabs+'</div>'+panes;
+  }
+  document.addEventListener('click',async function(e){
+    if(e.target.closest('#addDevice')){openDevModal();return}
+    if(e.target.closest('#enrollList')){openEnrollList();return}
+    var rv=e.target.closest('[data-enroll-revoke]');
+    if(rv){
+      var rid=rv.getAttribute('data-enroll-revoke'), rname=rv.getAttribute('data-enroll-name')||rid;
+      if(!confirm('撤销注册码 '+rname+'？撤销后设备无法再用它兑换。')) return;
+      rv.disabled=true;
+      try{
+        var rr=await postDash('api/devices/enroll/revoke',{id:rid});
+        var rj=await rr.json();
+        if(rj.ok){toast('已撤销','success');openEnrollList()}else toast(rj.error||'撤销失败','danger');
+      }catch(err){toast('请求失败','danger')}
+      rv.disabled=false;
+      return;
+    }
+    if(e.target.closest('#devCancel')||e.target.closest('#devClose')){closeDevModal();return}
+    var tab=e.target.closest('[data-cmd-tab]');
+    if(tab){
+      var i=tab.getAttribute('data-cmd-tab');
+      document.querySelectorAll('[data-cmd-tab]').forEach(function(b){b.setAttribute('aria-selected',b===tab?'true':'false')});
+      document.querySelectorAll('[data-cmd-pane]').forEach(function(p){p.hidden=p.getAttribute('data-cmd-pane')!==i});
+      return;
+    }
+    var cp=e.target.closest('[data-copy-cmd]');
+    if(cp){
+      var idx=cp.getAttribute('data-copy-cmd'), el=$('#devCmd'+idx);
+      var txt=el?el.textContent:'';
+      try{await navigator.clipboard.writeText(txt);toast('命令已复制','success')}
+      catch(err){toast('复制失败，请手动选择','danger')}
+      return;
+    }
+    var hb=e.target.closest('[data-dev-hide]');
+    if(hb){
+      var hn=hb.getAttribute('data-dev-hide'), hid=hb.getAttribute('data-hidden')!=='1';
+      hb.disabled=true;
+      try{
+        var hr=await postDash('api/devices/hidden',{name:hn,hidden:hid});
+        var hj=await hr.json();
+        if(hj.ok){toast(hid?'已隐藏（仍参与调度）':'已取消隐藏','success');await refreshAll()}
+        else toast(hj.error||'操作失败','danger');
+      }catch(err){toast('请求失败','danger')}
+      hb.disabled=false;
+      return;
+    }
+    var db=e.target.closest('[data-dev-del]');
+    if(db){
+      var dn=db.getAttribute('data-dev-del'), force=db.getAttribute('data-force')==='1';
+      var msg=force?('仍有会话在运行。强制删除 '+dn+' 会立即断开这些会话，确定继续？'):('删除设备 '+dn+'？将排空并停止新会话，然后删除策略、注销后端并吊销 token。此操作不可撤销。');
+      if(!confirm(msg)) return;
+      if(force&&!confirm('再次确认：立即强制删除 '+dn+'？')) return;
+      db.disabled=true;
+      try{
+        var dr=await postDash('api/devices/delete',{name:dn,force:force});
+        var dj=await dr.json();
+        if(dj.ok){toast(force?'已提交强制删除':'已开始排空删除','success');await refreshAll()}
+        else toast(dj.error||'删除失败','danger');
+      }catch(err){toast('请求失败','danger')}
+      db.disabled=false;
+      return;
+    }
+  });
+  $('#devOk').addEventListener('click',async function(){
+    var ok=$('#devOk');
+    if(ok.textContent==='完成'){closeDevModal();return}
+    var name=($('#devName')&&$('#devName').value||'').trim().toLowerCase();
+    var provider=($('#devProvider')&&$('#devProvider').value||'').trim().toLowerCase();
+    if(!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(name)){toast('设备名只允许小写字母、数字、-、_（不能以符号开头）','danger');return}
+    if(provider&&!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(provider)){toast('provider 非法','danger');return}
+    var body={name:name,provider:provider,profile:$('#devProfile').value,
+      agents:($('#devAgents').value||'').split(',').map(function(x){return x.trim()}).filter(Boolean),
+      max_concurrent:Number($('#devConc').value)||0,ttl_minutes:Number($('#devTTL').value)||15};
+    ok.disabled=true;ok.textContent='生成中…';
+    try{
+      var r=await postDash('api/devices/enroll',body);
+      var j=await r.json();
+      if(!r.ok||!j.ok){toast(j.error||('生成失败：HTTP '+r.status),'danger');ok.disabled=false;ok.textContent='生成注册码';return}
+      $('#devTitle').textContent='设备注册码';
+      $('#devBody').innerHTML=deviceCommandPanel(j);
+      ok.textContent='完成';
+      ok.disabled=false;
+    }catch(err){toast('请求失败','danger');ok.disabled=false;ok.textContent='生成注册码'}
+  });
+  $('#showHidden').addEventListener('change',function(e){SHOW_HIDDEN=!!e.target.checked;refreshAll()});
 
   /* ---------- 终止进程 ---------- */
   var pending=null,lastFocus=null;

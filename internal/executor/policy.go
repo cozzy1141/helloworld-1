@@ -260,15 +260,17 @@ func RelayArgsFor(group []Policy) ([]string, error) {
 		return nil, fmt.Errorf("空 relay 组")
 	}
 	tokenFile := group[0].TokenFile
+	sharedToken := true
 	args := []string{"relay", "-listen", group[0].RelayListen()}
 	for _, p := range group {
 		if p.Listen.Relay != group[0].Listen.Relay {
 			return nil, fmt.Errorf("relay 组内监听端口不一致：%d / %d", group[0].Listen.Relay, p.Listen.Relay)
 		}
 		if p.TokenFile != tokenFile {
-			// 一条 relay 只有一个验签密钥；不同密钥的执行端必须各自一条 relay。
-			return nil, fmt.Errorf("%s 与 %s 共用 relay 端口 %d 但 token_file 不同（%s / %s）",
-				group[0].Name, p.Name, p.Listen.Relay, tokenFile, p.TokenFile)
+			// 2026-12-14 起 relay 支持按注册名取 token（-token-policy），
+			// 同组可以每台设备一把钥匙；只有静态 -backend 列表（没有
+			// -policy-dir 可查）才必须共用。
+			sharedToken = false
 		}
 		if group[0].SourceDir != "" {
 			continue // 静态列表退化成参数里的 -policy-dir
@@ -284,7 +286,14 @@ func RelayArgsFor(group []Policy) ([]string, error) {
 	if paths := RegisterPathsFor(group); len(paths) > 0 {
 		args = append(args, "-register-paths", strings.Join(paths, ","))
 	}
-	args = append(args, "-token-file", tokenFile)
+	if sharedToken {
+		args = append(args, "-token-file", tokenFile)
+	} else if group[0].SourceDir != "" {
+		args = append(args, "-token-policy")
+	} else {
+		return nil, fmt.Errorf("relay 组 %d 内 token_file 不一致且没有 -policy-dir：无法按名取密钥",
+			group[0].Listen.Relay)
+	}
 	return args, nil
 }
 

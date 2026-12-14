@@ -15,6 +15,7 @@ import (
 
 	"github.com/stickland1101/bridge/internal/agents"
 	"github.com/stickland1101/bridge/internal/dash"
+	"github.com/stickland1101/bridge/internal/enroll"
 	"github.com/stickland1101/bridge/internal/executor"
 	"github.com/stickland1101/bridge/internal/placement"
 	"github.com/stickland1101/bridge/internal/proto"
@@ -72,6 +73,15 @@ func cmdDash(args []string) {
 	agentOps := fs.String("agent-ops", agents.DefaultOpsPath(), "agent 意向队列文件（面板只写不消费）")
 	agentStatus := fs.String("agent-status", agents.DefaultStatusPath(), "agent 状态文件（reconcile 写、面板读）")
 	executorConfig := fs.String("executor-config", dash.ExecutorConfigDirFromEnv(), "执行端安装配置目录（executor.yaml + manifests/ overlay；env BRIDGE_EXECUTOR_CONFIG_DIR）")
+	enrollStorePath := fs.String("enroll-store", envOr("BRIDGE_ENROLL_STORE", filepath.Join(bridgeConfigDir(), "enroll-codes.json")), "一次性注册码存储文件（只存 SHA-256，0600；空表示关闭注册码）")
+	enrollServer := fs.String("enroll-server", envOr("BRIDGE_ENROLL_SERVER", "https://code.stickland.top"), "设备侧命令里的控制面地址")
+	enrollRelayHost := fs.String("enroll-relay-host", envOr("BRIDGE_ENROLL_RELAY_HOST", "code.stickland.top"), "设备 serve 连接的 relay 主机名")
+	enrollTokenDir := fs.String("enroll-token-dir", envOr("BRIDGE_ENROLL_TOKEN_DIR", bridgeConfigDir()), "设备 token 落盘目录")
+	enrollDockerImage := fs.String("enroll-docker-image", envOr("BRIDGE_ENROLL_DOCKER_IMAGE", "bridge-executor:latest"), "Docker tab 命令里的执行端镜像")
+	executorPolicyDir := fs.String("executor-policy-dir", "", "执行端策略目录（默认 ~/.config/bridge/executors）")
+	deviceStatePath := fs.String("device-state", envOr("BRIDGE_DEVICE_STATE", filepath.Join(bridgeConfigDir(), "devices.json")), "设备隐藏状态文件（0600；空表示不持久化隐藏）")
+	deleteDrain := fs.Duration("device-delete-drain", 30*time.Second, "删除设备时停止新会话的排空窗口")
+	deleteWait := fs.Duration("device-delete-wait", 15*time.Second, "删除设备时等待会话归零的上限")
 	fs.Parse(args)
 
 	// 凭据解析：-auth-file 优先；两者同给时只提示覆盖，绝不回显口令值。
@@ -137,6 +147,18 @@ func cmdDash(args []string) {
 		}
 	}
 
+	var enrollStore *enroll.Store
+	if strings.TrimSpace(*enrollStorePath) != "" {
+		enrollStore, err = enroll.Open(*enrollStorePath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "注册码存储不可用: %v\n", err)
+			os.Exit(1)
+		}
+	}
+	polDir := *executorPolicyDir
+	if polDir == "" {
+		polDir = executor.DefaultDir()
+	}
 	col := dash.New(rt, dash.Config{
 		Placement:             placeStore,
 		History:               *hist,
@@ -172,6 +194,15 @@ func cmdDash(args []string) {
 		AgentOpsPath:          *agentOps,
 		AgentStatusPath:       *agentStatus,
 		ExecutorConfigDir:     *executorConfig,
+		EnrollStore:           enrollStore,
+		EnrollServerURL:       *enrollServer,
+		EnrollRelayHost:       *enrollRelayHost,
+		EnrollTokenDir:        *enrollTokenDir,
+		EnrollDockerImage:     *enrollDockerImage,
+		ExecutorPolicyDir:     polDir,
+		DeviceStatePath:       *deviceStatePath,
+		DeleteDrainTimeout:    *deleteDrain,
+		DeleteWaitTimeout:     *deleteWait,
 		LocalSys: func() proto.SysInfo {
 			return server.CollectSysInfo("local", "/")
 		},

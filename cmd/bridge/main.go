@@ -71,6 +71,8 @@ func main() {
 		cmdStatus(os.Args[2:])
 	case "dash":
 		cmdDash(os.Args[2:])
+	case "enroll":
+		cmdEnroll(os.Args[2:])
 	case "sync":
 		cmdSync(os.Args[2:])
 	case "session":
@@ -124,6 +126,7 @@ func usage() {
   bridge agent    list|load <id>|unload [--drain] [--purge] <id>|status <id>|reconcile # 自定义 agent 热装载/卸载
   bridge agent    create <id> [flags]           # remote agent 驱动：自动创建流水线（探环境→装 adapter→配认证→渲染 spec→注册→冒烟→登记）
   bridge executor ls|show|apply|check|relay # 执行端接入：一份策略 → backends.json/sched.json/relay
+  bridge enroll                           # 设备侧：用一次性注册码兑换 token 并启动 serve
   bridge executor-link check|print|run [-config FILE]  # 通用执行端链路：配置驱动 tunnel/path-mirror，空目标空转
   bridge claude   -- <argv...>                # CLAUDE_CODE_EXECUTABLE 单入口：预检短路 + 调度分派
   bridge config   check [-restore] [-json]    # 配置断言：relay 绑回环 / nginx 443 隧道入口

@@ -78,7 +78,7 @@ CG="$ROOT/deploy/watchdog/config-guard.sh"
 CANON="$MOCK/canon"; mkdir -p "$CANON"
 # 构造正确的黄金副本
 printf 'RELAY_TOKEN=realsecret1234567890\nRELAY_LISTEN=127.0.0.1:18880\nRELAY_BACKEND=agent=127.0.0.1:19001\n' > "$CANON/relay.env"
-printf 'server { listen 127.0.0.1:1443 ssl proxy_protocol; location = /v1/tunnel/register { proxy_pass http://127.0.0.1:18880; } }\n' > "$CANON/code.stickland.top"
+printf 'server {\n listen 127.0.0.1:1443 ssl proxy_protocol;\n location = /v1/tunnel/register { proxy_pass http://127.0.0.1:18880; }\n location = /v1/tunnel/register-prized { proxy_pass http://127.0.0.1:18883/v1/tunnel/register; }\n location ~ ^/v1/tunnel/register-[a-z0-9][a-z0-9_-]*$ { proxy_pass http://127.0.0.1:18880; }\n}\n' > "$CANON/code.stickland.top"
 RELAY="$MOCK/relay.env"; NGINX="$MOCK/nginx.conf"
 export CANON_DIR="$CANON" RELAY_ENV="$RELAY" NGINX_CONF="$NGINX"
 MATTC="$MOCK/maint_cfg"; export MAINT_FLAG="$MATTC"; rm -f "$MATTC"
