@@ -168,8 +168,15 @@ fix/one-agent-panel-default-20261214
 OA-PANEL-DEFAULT-20261214-DONE
 ```
 
-head 以 ls-remote 为准（本分支只有一个提交，落在 `origin/beta` `829fb25` 之上；报告里不写死
-自己的提交号——那会迫使每改一个字再提交一次）：
+收尾时 `ls-remote` 实测（代码 + 用例 + 证据 + 本报告，均在这一个提交里；落在 `origin/beta`
+`829fb25` 之上）：
+
+```
+35ca094c3a1ec30fc661439842eddfbca69387fd
+```
+
+若该值之后又前进了若干提交，那些只改 `reports/oa-panel-default-20261214/`（文档同步，
+`git diff 35ca094..HEAD --stat` 只会列出 reports/），评审以 `35ca094` 为准：
 
 ```
 $ git ls-remote https://github.com/stickland1101/one-agent.git refs/heads/fix/one-agent-panel-default-20261214
