@@ -43,8 +43,10 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"syscall"
 	"time"
+
+	"github.com/stickland1101/bridge/internal/fslock"
+	"github.com/stickland1101/bridge/internal/procutil"
 )
 
 // 事件 kind（A §3.4）。
@@ -875,8 +877,7 @@ func startedLiveAt(e Event, now time.Time) bool {
 	if e.PID <= 0 {
 		return true
 	}
-	err := syscall.Kill(e.PID, 0)
-	return err == nil || errors.Is(err, syscall.EPERM)
+	return procutil.Alive(e.PID)
 }
 
 // reapStaleLocked 为持有进程已死的 started 行补写 abandoned（调用方持锁）。
@@ -1061,9 +1062,9 @@ func withLedgerLock(ledgerPath string, fn func() error) error {
 		return err
 	}
 	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+	if err := fslock.Lock(lock, true); err != nil {
 		return err
 	}
-	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	defer fslock.Unlock(lock)
 	return fn()
 }

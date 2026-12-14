@@ -21,6 +21,7 @@ import (
 
 	"github.com/stickland1101/bridge/internal/auth"
 	"github.com/stickland1101/bridge/internal/client"
+	"github.com/stickland1101/bridge/internal/procutil"
 	"github.com/stickland1101/bridge/internal/proto"
 )
 
@@ -152,7 +153,7 @@ func waitFor(t *testing.T, d time.Duration, what string, cond func() bool) {
 	}
 }
 
-func pidAlive(pid int) bool { return syscall.Kill(pid, 0) == nil }
+func pidAlive(pid int) bool { return procutil.Alive(pid) }
 
 func sessionPID(t *testing.T, srv *Server, id string) int {
 	t.Helper()

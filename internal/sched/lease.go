@@ -6,8 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"syscall"
 	"time"
+
+	"github.com/stickland1101/bridge/internal/fslock"
 )
 
 // Lease 是一条“会话在哪里跑”的租约。
@@ -85,10 +86,10 @@ func (s *Store) Snapshot() ([]Lease, int64, error) {
 		return nil, 0, err
 	}
 	defer f.Close()
-	if err := flockTimeout(f, syscall.LOCK_SH, s.timeout); err != nil {
+	if err := flockTimeout(f, false, s.timeout); err != nil {
 		return nil, 0, err
 	}
-	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	defer fslock.Unlock(f)
 	lf, err := s.read()
 	if err != nil {
 		return nil, 0, err
@@ -115,10 +116,10 @@ func (s *Store) Update(fn func(*leasesFile) error) error {
 		return err
 	}
 	defer f.Close()
-	if err := flockTimeout(f, syscall.LOCK_EX, s.timeout); err != nil {
+	if err := flockTimeout(f, true, s.timeout); err != nil {
 		return err
 	}
-	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	defer fslock.Unlock(f)
 
 	lf, err := s.read()
 	if err != nil {
@@ -212,21 +213,14 @@ func reap(lf *leasesFile, now time.Time) {
 	}
 }
 
-// flockTimeout 用非阻塞 flock + 短重试实现带超时的锁，避免一个卡死的
-// 进程让所有新会话在启动路径上无限等待。
-func flockTimeout(f *os.File, how int, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	for {
-		err := syscall.Flock(int(f.Fd()), how|syscall.LOCK_NB)
-		if err == nil {
-			return nil
-		}
-		if err != syscall.EWOULDBLOCK && err != syscall.EAGAIN {
-			return err
-		}
-		if time.Now().After(deadline) {
+// flockTimeout 用非阻塞锁 + 短重试实现带超时的锁，避免一个卡死的
+// 进程让所有新会话在启动路径上无限等待。Windows 走 LockFileEx（见 fslock）。
+func flockTimeout(f *os.File, exclusive bool, timeout time.Duration) error {
+	if err := fslock.LockTimeout(f, exclusive, timeout); err != nil {
+		if err == os.ErrDeadlineExceeded {
 			return fmt.Errorf("leases 锁等待超时（%s）", timeout)
 		}
-		time.Sleep(20 * time.Millisecond)
+		return err
 	}
+	return nil
 }

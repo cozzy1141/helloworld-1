@@ -3600,6 +3600,7 @@ func runLocalFallback(localAdapter, localCwd string, adapterArgs, envPairs []str
 		fmt.Fprintf(os.Stderr, "acp-remote: 本地回退启动 %s: %v (trace=%s)\n", localAdapter, err, trace)
 		return 1
 	}
+	procutil.AttachJob(cmd)
 	go func() {
 		_ = in.CopyFrom(0, stdin)
 		_ = stdin.Close()

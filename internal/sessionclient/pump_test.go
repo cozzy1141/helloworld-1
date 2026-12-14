@@ -15,11 +15,11 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/stickland1101/bridge/internal/procutil"
 
 	"github.com/stickland1101/bridge/internal/client"
 	"github.com/stickland1101/bridge/internal/proto"
@@ -582,7 +582,7 @@ func TestPumpCancelReapsRemoteImmediately(t *testing.T) {
 		t.Fatalf("got %+v", res)
 	}
 	waitFor(t, 4*time.Second, "取消后远端进程立即被回收（grace 是 1 分钟）", func() bool {
-		return syscall.Kill(pid, 0) != nil
+		return !procutil.Alive(pid)
 	})
 }
 

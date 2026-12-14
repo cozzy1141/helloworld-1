@@ -417,7 +417,7 @@ func TestSysInfoReportsSessionHome(t *testing.T) {
 	if si.HomeFree <= 0 {
 		t.Fatalf("home free=%dMB total=%dMB", si.HomeFree, si.HomeTotal)
 	}
-	if ensureRemoteDisk(context.Background(), c, "test", remoteRoot, sessionfile.RemoteSessionsRoot(), &logger{}) != true {
+	if ensureRemoteDisk(context.Background(), c, "test", "linux", remoteRoot, sessionfile.RemoteSessionsRoot(), &logger{}) != true {
 		t.Fatal("space is fine, should not refuse")
 	}
 }

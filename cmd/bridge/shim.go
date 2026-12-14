@@ -25,6 +25,7 @@ import (
 	"github.com/stickland1101/bridge/internal/placement"
 	"github.com/stickland1101/bridge/internal/preflight"
 	"github.com/stickland1101/bridge/internal/procutil"
+	"github.com/stickland1101/bridge/internal/remotepath"
 	"github.com/stickland1101/bridge/internal/router"
 	"github.com/stickland1101/bridge/internal/sched"
 	"github.com/stickland1101/bridge/internal/sessionclient"
@@ -568,7 +569,7 @@ func (r *shimRun) prepareBackend(c *client.Client, b client.Backend) (client.Hea
 	// 会话专属 TMPDIR：建在 sessions 根下，与其他 lane 的 /tmp 隔离。
 	// 创建失败只记日志、不阻塞会话（wrapper 里也有兜底 mkdir）。
 	sessiontmp.Ensure(r.ctx, c, sessiontmp.Dir(sessionsDir), r.logf.Printf)
-	if !ensureRemoteDisk(r.ctx, c, b.Name, remoteSessionHome(h), sessionsDir, r.logf) {
+	if !ensureRemoteDisk(r.ctx, c, b.Name, h.OS, remoteSessionHome(h), sessionsDir, r.logf) {
 		r.rt.Invalidate(b.Name)
 		return h, sessionsDir, false
 	}
@@ -604,7 +605,14 @@ func (r *shimRun) runRemoteSession(b client.Backend, c *client.Client, argv []st
 	// workspace，不能 stat /etc/ssl，因此改用远端 /bin/sh 自选系统 CA；同时把
 	// 控制面 shim 已有的 Node 资源参数带过去，避免远端默认值把内存调优吃掉。
 	dialArgv := remoteEnvArgv(argv, sessionsDir)
-	r.logf.Printf("REMOTE-CA discovery=shell")
+	if strings.EqualFold(h.OS, "windows") {
+		// Windows 端点没有 POSIX sh，不能套 /bin/sh -c 的 env 包装；
+		// 服务端 buildEnvHome 已继承 PATH/PATHEXT 并写入 HOME/PI_* 目录。
+		dialArgv = argv
+		r.logf.Printf("REMOTE-ENV os=windows passthrough=argv")
+	} else {
+		r.logf.Printf("REMOTE-CA discovery=shell")
+	}
 	backendName := b.Name
 	pc := sessionclient.Config{
 		Dial: func(ctx context.Context) (*websocket.Conn, error) {
@@ -836,7 +844,7 @@ const (
 // （code=1），codeg 侧只表现为「空回复」——2026-11-19 那次连点 8 次合并
 // 全部失败就是这个原因。这里先回收可再生内容，仍然不足就跳过该后端：
 // 宁可降级到本地/下一个后端，也不要产出空回复。
-func ensureRemoteDisk(ctx context.Context, c *client.Client, backend, remoteHome, sessionsRoot string, logf *logger) bool {
+func ensureRemoteDisk(ctx context.Context, c *client.Client, backend, remoteOS, remoteHome, sessionsRoot string, logf *logger) bool {
 	si := c.SysInfo(ctx)
 	if !si.OK || si.HomeTotal == 0 {
 		return true // 拿不到画像就不拦，保持原行为
@@ -845,7 +853,12 @@ func ensureRemoteDisk(ctx context.Context, c *client.Client, backend, remoteHome
 		return true
 	}
 	logf.Printf("DISK-LOW backend=%s path=%s free=%dMB used=%.1f%%", backend, si.HomePath, si.HomeFree, si.HomeUsedP)
-	cleanupRemoteDisk(ctx, c, remoteHome, sessionsRoot, logf)
+	if strings.EqualFold(remoteOS, "windows") {
+		// 回收脚本是 POSIX sh/find；Windows 端点没有 sh，跳过并只按阈值决定。
+		logf.Printf("DISK-CLEANUP-SKIP os=windows backend=%s", backend)
+	} else {
+		cleanupRemoteDisk(ctx, c, remoteHome, sessionsRoot, logf)
+	}
 	si = c.SysInfo(ctx)
 	if !si.OK || si.HomeTotal == 0 {
 		return true
@@ -861,10 +874,10 @@ func ensureRemoteDisk(ctx context.Context, c *client.Client, backend, remoteHome
 // cleanupRemoteDisk 回收执行端 HOME 里可再生的内容（缓存/旧日志/0 字节会话残骸）。
 // 路径通过 argv 传入，不拼进 shell 字符串；非法/可疑根（非绝对路径、/）直接跳过。
 func cleanupRemoteDisk(ctx context.Context, c *client.Client, remoteHome, sessionsRoot string, logf *logger) {
-	if !filepath.IsAbs(remoteHome) || filepath.Clean(remoteHome) == "/" {
+	if !remotepath.IsAbs(remoteHome) || remotepath.Clean(remoteHome) == "/" {
 		remoteHome = ""
 	}
-	if !filepath.IsAbs(sessionsRoot) || filepath.Clean(sessionsRoot) == "/" {
+	if !remotepath.IsAbs(sessionsRoot) || remotepath.Clean(sessionsRoot) == "/" {
 		sessionsRoot = ""
 	}
 	const script = `home=$1; sessions=$2
@@ -1149,6 +1162,7 @@ func execLocal(logf *logger, bin string, args []string, in *sessionclient.Input,
 		logf.Printf("LOCAL-ERR %v", err)
 		os.Exit(127)
 	}
+	procutil.AttachJob(cmd)
 	// 我们接管了终止信号，就得负责转交给子进程，否则上游杀不掉本地会话。
 	if sigCh != nil {
 		go func() {
@@ -1287,8 +1301,8 @@ func remoteSessionsDir(h client.Health) string {
 
 // remoteSessionHome 是磁盘回收要看的执行端 HOME；拿不到就回退 /tmp。
 func remoteSessionHome(h client.Health) string {
-	if v := strings.TrimSpace(h.ChildHome); v != "" && filepath.IsAbs(v) {
-		return filepath.Clean(v)
+	if v := strings.TrimSpace(h.ChildHome); v != "" && remotepath.IsAbs(v) {
+		return remotepath.Clean(v)
 	}
 	return "/tmp"
 }

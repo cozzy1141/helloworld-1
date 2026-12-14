@@ -1,0 +1,31 @@
+name: windows-build
+
+# Build-only template: produces native Windows amd64/arm64 binaries + SHA-256.
+# It intentionally does NOT create a GitHub release or push images. Publishing
+# is a separate, manual step (see docs/windows-serve.md).
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "windows-v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+      - name: Cross-compile Windows amd64/arm64
+        run: VERSION="${GITHUB_REF_NAME:-dev}" bash scripts/build-windows.sh
+      - name: Windows vet (non-test target)
+        run: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet ./...
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bridge-windows
+          path: dist/windows/
+          if-no-files-found: error

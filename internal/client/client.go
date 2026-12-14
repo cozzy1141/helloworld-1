@@ -252,6 +252,7 @@ type Health struct {
 	ChildHome    string `json:"child_home,omitempty"`
 	PiAgentDir   string `json:"pi_agent_dir,omitempty"`
 	PiSessionDir string `json:"pi_session_dir,omitempty"`
+	OS           string `json:"os,omitempty"` // 执行端 GOOS；旧执行端不报
 
 	// —— 资源水位（新执行端才报；旧执行端为零，路由自动退回槽位口径）——
 	FreeSessions int   `json:"free_sessions,omitempty"`

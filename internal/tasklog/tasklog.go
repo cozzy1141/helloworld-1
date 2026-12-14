@@ -19,8 +19,9 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
+
+	"github.com/stickland1101/bridge/internal/fslock"
 )
 
 // DefaultPath 返回任务日志路径（BRIDGE_TASKS 可覆盖）。
@@ -98,10 +99,10 @@ func Append(path string, rec Record) error {
 		return err
 	}
 	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+	if err := fslock.Lock(lock, true); err != nil {
 		return err
 	}
-	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	defer fslock.Unlock(lock)
 
 	if st, err := os.Stat(path); err == nil && MaxBytes > 0 && st.Size() >= MaxBytes {
 		_ = os.Remove(path + ".1")

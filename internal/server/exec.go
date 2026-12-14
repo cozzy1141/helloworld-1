@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/stickland1101/bridge/internal/agentenv"
+	"github.com/stickland1101/bridge/internal/procutil"
 )
 
 // execReq 是一次性任务请求。
@@ -194,7 +195,7 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		select {
 		case <-ctx.Done():
-			_ = syscall.Kill(-p.pid, syscall.SIGKILL)
+			_ = procutil.SignalGroup(p.pid, syscall.SIGKILL)
 		case <-exited:
 		}
 	}()
@@ -243,7 +244,7 @@ func piAgentDirFor(home string) string {
 		return filepath.Clean(v)
 	}
 	if home == "" {
-		home = "/tmp"
+		home = defaultChildHome()
 	}
 	return filepath.Join(home, ".pi", "agent")
 }
@@ -258,8 +259,9 @@ func piSessionDirFor(agentDir string) string {
 
 // buildEnv 合并基础环境与请求环境；extra 中的键覆盖同名基础变量。
 // 覆盖能力用于后端声明自定义 PATH（如容器内 node/pi 位于非标准路径）。
-// HOME 固定为 /tmp：容器/沙箱里通常只有 /tmp 可写，pi 的认证与会话文件都放那里。
-func buildEnv(extra map[string]string) []string { return buildEnvHome("/tmp", extra) }
+// HOME 取平台 child-home（Linux /tmp，Windows C:\work\.home）；pi 的认证
+// 与会话文件都放那里，必须落在 AllowedRoots 内。
+func buildEnv(extra map[string]string) []string { return buildEnvHome(defaultChildHome(), extra) }
 
 // buildEnvHome 是 buildEnv 的指定 HOME 版本：执行端可以用 -child-home 把
 // 子进程的 HOME 指到别处（测试隔离、或工作区在持久盘上的部署）。
@@ -267,7 +269,7 @@ func buildEnv(extra map[string]string) []string { return buildEnvHome("/tmp", ex
 // 控制面 shim，保证「pi 实际读的目录」与「shim 推送的目录」始终一致。
 func buildEnvHome(home string, extra map[string]string, passthrough ...string) []string {
 	if home == "" {
-		home = "/tmp"
+		home = defaultChildHome()
 	}
 	piDir := piAgentDirFor(home)
 	// extra 显式给了 PI_CODING_AGENT_DIR 时，sessions 目录也要跟着它，
@@ -275,18 +277,8 @@ func buildEnvHome(home string, extra map[string]string, passthrough ...string) [
 	if v, ok := extra["PI_CODING_AGENT_DIR"]; ok && strings.TrimSpace(v) != "" {
 		piDir = filepath.Clean(v)
 	}
-	base := []string{
-		"PATH=/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin",
-		"HOME=" + home,
-		// 显式固定 pi 的目录；extra / passthrough 仍可覆盖。
-		"PI_CODING_AGENT_DIR=" + piDir,
-		"PI_CODING_AGENT_SESSION_DIR=" + piSessionDirFor(piDir),
-		"LANG=C.UTF-8",
-		"TMPDIR=/tmp",
-		"PYTHONUNBUFFERED=1",
-		"PYTHONDONTWRITEBYTECODE=1",
-		"NODE_OPTIONS=--max-old-space-size=4096",
-	}
+	// 平台基础环境：Unix 固定系统 PATH；Windows 继承 PATH/PATHEXT/SystemRoot。
+	base := platformBaseEnv(home, piDir)
 	out := make([]string, 0, len(base)+len(extra))
 	for _, kv := range base {
 		k, _, _ := strings.Cut(kv, "=")

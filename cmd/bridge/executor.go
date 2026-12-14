@@ -66,7 +66,7 @@ func cmdExecutor(args []string) {
 	obAgents := fs.String("agents", "", "onboard: agents 逗号分隔（默认按厂商）")
 	obMaxConcurrent := fs.Int("max-concurrent", 0, "onboard: 并发/会话上限（默认 2）")
 	obPriority := fs.Int("priority", 0, "onboard: 优先级（默认 100）")
-	obProfile := fs.String("profile", "", "onboard: bootstrap profile（vm-systemd|kernel-blocking|docker，默认 vm-systemd）")
+	obProfile := fs.String("profile", "", "onboard: bootstrap profile（vm-systemd|kernel-blocking|docker|windows，默认 vm-systemd）")
 	obPiVersion := fs.String("pi-version", "", "onboard: bootstrap 的 pi 版本")
 	obArtifacts := fs.String("artifacts-manifest", "", "onboard: bootstrap 的 artifacts 清单")
 	obProvisioner := fs.String("provisioner", "", "onboard: provisioner 元数据")

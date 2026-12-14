@@ -18,6 +18,7 @@ import (
 
 	"github.com/stickland1101/bridge/internal/client"
 	"github.com/stickland1101/bridge/internal/executor"
+	"github.com/stickland1101/bridge/internal/remotepath"
 )
 
 // Files 是同步的配置文件名。
@@ -79,13 +80,13 @@ func WithGatewayRetrySettings(raw []byte) ([]byte, bool) {
 // health 自报的 ChildHome 下 .pi/agent > /tmp/.pi/agent（Colab 默认）。
 func RemoteAgentDir(h client.Health) string {
 	if v := strings.TrimSpace(os.Getenv("BRIDGE_REMOTE_AGENT_DIR")); v != "" {
-		return filepath.Clean(v)
+		return remotepath.Clean(v)
 	}
-	if v := strings.TrimSpace(h.PiAgentDir); v != "" && filepath.IsAbs(v) {
-		return filepath.Clean(v)
+	if v := strings.TrimSpace(h.PiAgentDir); v != "" && remotepath.IsAbs(v) {
+		return remotepath.Clean(v)
 	}
-	if v := strings.TrimSpace(h.ChildHome); v != "" && filepath.IsAbs(v) {
-		return filepath.Join(filepath.Clean(v), ".pi", "agent")
+	if v := strings.TrimSpace(h.ChildHome); v != "" && remotepath.IsAbs(v) {
+		return remotepath.Join(remotepath.Clean(v), ".pi", "agent")
 	}
 	return "/tmp/.pi/agent"
 }
@@ -129,7 +130,8 @@ func Sync(ctx context.Context, c *client.Client, remoteDir string, logf func(for
 				data = patched
 			}
 		}
-		if cur, gerr := c.GetFile(ctx, remoteDir+"/"+name); gerr == nil && bytes.Equal(cur, data) {
+		remotePath := remotepath.Join(remoteDir, name)
+		if cur, gerr := c.GetFile(ctx, remotePath); gerr == nil && bytes.Equal(cur, data) {
 			continue
 		}
 		if err := c.PutFile(ctx, remoteDir, name, data, 0o600); err != nil {

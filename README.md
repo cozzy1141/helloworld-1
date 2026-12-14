@@ -56,7 +56,8 @@
 **交付形态**：`make bundle` 产出一个 `dist/bridge-<版本>.tar.gz`，内含静态二进制、
 systemd unit（执行端 + 控制面 relay）、env 模板与安装器。默认纯二进制，无需 Docker；
 另提供可选的分发端/执行端 Docker 镜像与 compose 模板（`deploy/docker/`，见
-`docs/docker-deploy.md`）。
+`docs/docker-deploy.md`）。Windows 云桌面可直接跑原生执行端（无 WSL2/Docker），
+用 `make windows-dist` 交叉编译，安装/验收见 `docs/windows-serve.md`。
 
 ## 2.1 反向挂载（唯一模式）
 

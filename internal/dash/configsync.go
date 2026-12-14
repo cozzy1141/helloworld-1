@@ -11,8 +11,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"syscall"
 	"time"
+
+	"github.com/stickland1101/bridge/internal/fsinfo"
+	"github.com/stickland1101/bridge/internal/fslock"
 )
 
 // configSyncInterval 是后台轮询间隔。选 2s：比 dash 5s 采集更及时，
@@ -54,9 +56,7 @@ func fileStampOf(path string) (fileStamp, error) {
 		return fileStamp{}, err
 	}
 	st := fileStamp{mod: fi.ModTime().UnixNano(), size: fi.Size()}
-	if raw, ok := fi.Sys().(*syscall.Stat_t); ok {
-		st.ino = int64(raw.Ino)
-	}
+	st.ino = int64(fsinfo.Inode(fi))
 	return st, nil
 }
 
@@ -178,12 +178,12 @@ func lockConfigFile(path string) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+	if err := fslock.Lock(f, true); err != nil {
 		_ = f.Close()
 		return nil, err
 	}
 	return func() {
-		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = fslock.Unlock(f)
 		_ = f.Close()
 	}, nil
 }

@@ -22,8 +22,9 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
+
+	"github.com/stickland1101/bridge/internal/fslock"
 )
 
 // Version 是控制/状态文件的格式版本。
@@ -238,10 +239,10 @@ func UpdateControl(path string, fn func(*ControlFile) error) error {
 		return err
 	}
 	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+	if err := fslock.Lock(lock, true); err != nil {
 		return err
 	}
-	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	defer fslock.Unlock(lock)
 
 	f, err := LoadControl(path)
 	if err != nil {

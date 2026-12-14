@@ -17,7 +17,8 @@ TEST_ENV := env -u BRIDGE_AGENT
 REGRESS_ENV := $(TEST_ENV) RELAY_PORT=$(RELAY_PORT) BACKEND_PORT=$(BACKEND_PORT)
 
 .PHONY: all build test regress e2e realtest vet bundle clean \
-	docker-build docker-relay docker-executor docker-smoke lint vuln dist specs sec-check test-lane-notify
+	docker-build docker-relay docker-executor docker-smoke lint vuln dist specs sec-check test-lane-notify \
+	windows-dist
 
 all: build
 
@@ -85,6 +86,10 @@ dist:
 
 specs: dist
 	python3 scripts/update-remote-specs.py --dist dist --spec-dir "$(SPEC_DIR)"
+
+# Windows 原生执行端：只交叉编译 + 校验和，不发布（发布是人工步骤）。
+windows-dist:
+	VERSION=$(VERSION) bash scripts/build-windows.sh
 
 # 二进制分发包：bridge + systemd unit（执行端/控制面）+ env 模板 + 安装器。
 # 全部是纯二进制，不依赖 Docker / 容器运行时，也没有任何云厂商启停脚本。

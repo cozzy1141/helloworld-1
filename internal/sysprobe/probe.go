@@ -17,9 +17,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
+	"github.com/stickland1101/bridge/internal/fsinfo"
 	"github.com/stickland1101/bridge/internal/proto"
 )
 
@@ -78,7 +78,15 @@ func NewAt(procRoot, sysRoot string) *Probe {
 // 单项读取失败只让该字段为 0，不返回错误：监控缺一项也比整页 500 强。
 func (p *Probe) Sys(diskPath string) proto.SysInfo {
 	if diskPath == "" {
-		diskPath = "/"
+		if runtime.GOOS == "windows" {
+			drive := os.Getenv("SystemDrive")
+			if drive == "" {
+				drive = "C:"
+			}
+			diskPath = drive + `\`
+		} else {
+			diskPath = "/"
+		}
 	}
 	si := proto.SysInfo{OK: true, Host: hostname(), DiskPath: diskPath, CPU: runtime.NumCPU()}
 
@@ -88,7 +96,9 @@ func (p *Probe) Sys(diskPath string) proto.SysInfo {
 	if raw, err := os.ReadFile(p.path("loadavg")); err == nil {
 		si.Load1, si.Load5, si.Load15 = parseLoadavg(string(raw))
 	}
+	memRead := false
 	if raw, err := os.ReadFile(p.path("meminfo")); err == nil {
+		memRead = true
 		m := parseMeminfo(string(raw))
 		si.MemTotalM = m.totalKB / 1024
 		si.MemAvailM = m.availKB / 1024
@@ -99,6 +109,18 @@ func (p *Probe) Sys(diskPath string) proto.SysInfo {
 		si.SwapUsedM = (m.swapTotalKB - m.swapFreeKB) / 1024
 		if m.totalKB > 0 {
 			si.MemUsedP = round1(float64(m.totalKB-m.availKB) * 100 / float64(m.totalKB))
+		}
+	}
+	if !memRead {
+		// Windows 没有 /proc/meminfo；用 GlobalMemoryStatusEx 补内存画像，
+		// 让 dash 的设备卡片/准入至少有真实数字（其余 /proc 指标仍为 0）。
+		if total, avail, ok := platformMemMB(); ok {
+			si.MemTotalM = total
+			si.MemAvailM = avail
+			si.MemUsedM = total - avail
+			if total > 0 {
+				si.MemUsedP = round1(float64(total-avail) * 100 / float64(total))
+			}
 		}
 	}
 	if raw, err := os.ReadFile(p.path("stat")); err == nil {
@@ -334,8 +356,8 @@ func (p *Probe) readProc(pid int, now time.Time) (pr proto.Proc, ticks uint64, o
 		return pr, 0, false
 	}
 	if fi, err := os.Stat(filepath.Join(p.procRoot, strconv.Itoa(pid))); err == nil {
-		if st, ok := fi.Sys().(*syscall.Stat_t); ok {
-			stat.uid = int(st.Uid)
+		if uid, ok := fsinfo.UID(fi); ok {
+			stat.uid = uid
 		}
 	}
 	// 内核线程没有 cmdline，列出来只会淹没真正吃资源的进程。
@@ -577,16 +599,7 @@ func userNameByUID(uid int) string {
 // 导出给 server 采集「会话 HOME 分区」，与 diskPath 可能是两个分区（/work 与 /tmp）。
 func DiskUsage(path string) (total, used int64, ok bool) { return diskUsage(path) }
 
-func diskUsage(path string) (int64, int64, bool) {
-	var st syscall.Statfs_t
-	if err := syscall.Statfs(path, &st); err != nil {
-		return 0, 0, false
-	}
-	bs := int64(st.Bsize)
-	total := int64(st.Blocks) * bs
-	free := int64(st.Bavail) * bs
-	return total, total - free, true
-}
+func diskUsage(path string) (int64, int64, bool) { return fsinfo.DiskUsage(path) }
 
 func hostname() string {
 	h, err := os.Hostname()

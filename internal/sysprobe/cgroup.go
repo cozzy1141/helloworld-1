@@ -434,12 +434,24 @@ func readPressure(p string) (some, full float64) {
 
 // MemAvailableMB 读 /proc/meminfo 的 MemAvailable。
 func MemAvailableMB() int64 {
-	return memAvailableMB("/proc/meminfo")
+	if v := memAvailableMB("/proc/meminfo"); v > 0 {
+		return v
+	}
+	if _, avail, ok := platformMemMB(); ok {
+		return avail
+	}
+	return 0
 }
 
 // MemTotalMB 读 /proc/meminfo 的 MemTotal。
 func MemTotalMB() int64 {
-	return memInfoMB("/proc/meminfo", "MemTotal:")
+	if v := memInfoMB("/proc/meminfo", "MemTotal:"); v > 0 {
+		return v
+	}
+	if total, _, ok := platformMemMB(); ok {
+		return total
+	}
+	return 0
 }
 
 func memAvailableMB(path string) int64 {

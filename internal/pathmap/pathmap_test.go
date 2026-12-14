@@ -136,3 +136,31 @@ func TestMapDeterministicAcrossRuns(t *testing.T) {
 		}
 	}
 }
+
+func TestMapToWindowsTarget(t *testing.T) {
+	rules := map[string]string{"/work": `C:\work`, "/data": `D:\data`}
+	cases := map[string]string{
+		"/work":           `C:\work`,
+		"/work/proj/a.go": `C:\work\proj\a.go`,
+		"/data/x/y":       `D:\data\x\y`,
+		"/work2/no":       "/work2/no",
+	}
+	for in, want := range cases {
+		if got := Map(in, rules); got != want {
+			t.Fatalf("Map(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestReverseFromWindowsTarget(t *testing.T) {
+	rules := map[string]string{"/work": `C:\work`}
+	cases := map[string]string{
+		`C:\work\proj\a.go`: "/work/proj/a.go",
+		`C:\work2\no`:       `C:\work2\no`,
+	}
+	for in, want := range cases {
+		if got := Reverse(in, rules); got != want {
+			t.Fatalf("Reverse(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

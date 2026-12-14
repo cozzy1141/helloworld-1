@@ -370,3 +370,141 @@ func TestBootstrapProfilesRender(t *testing.T) {
 		t.Fatalf("kernel-blocking 包:\n%s", out)
 	}
 }
+
+func TestWindowsBootstrapRenderAndServeCommand(t *testing.T) {
+	p := Policy{
+		Name:          "win-desk-1",
+		Provider:      "windows",
+		Bootstrap:     Bootstrap{Profile: BootstrapWindows},
+		Roots:         []string{`C:\work`, `C:\Windows\Temp`},
+		Sessions:      Sessions{Max: 2, Idle: "45m"},
+		MaxConcurrent: 2,
+	}
+	p.Tunnel = "wss://code.stickland.top" + p.RegisterPath()
+	cmd := ServeCommand(p)
+	for _, want := range []string{
+		`C:\ProgramData\bridge\bridge.exe`,
+		"-token-file",
+		`C:\ProgramData\bridge\bridge.token`,
+		`C:\work`,
+		"-connect wss://code.stickland.top/v1/tunnel/register-windows",
+	} {
+		if !strings.Contains(cmd, want) {
+			t.Fatalf("ServeCommand missing %q:\n%s", want, cmd)
+		}
+	}
+	if strings.Contains(cmd, "/work/.home") || strings.Contains(cmd, "-token-env") {
+		t.Fatalf("windows ServeCommand leaked unix defaults:\n%s", cmd)
+	}
+	if !strings.Contains(cmd, `-child-home "C:\work\.home"`) {
+		t.Fatalf("windows ServeCommand does not put child-home under first root:\n%s", cmd)
+	}
+	p.Roots = []string{`D:\work`, `C:\Windows\Temp`}
+	if got := ServeCommand(p); !strings.Contains(got, `-child-home "D:\work\.home"`) || strings.Contains(got, `C:\work\.home`) {
+		t.Fatalf("windows ServeCommand must derive child-home from first root:\n%s", got)
+	}
+
+	out := RenderBootstrapPackage(p)
+	for _, want := range []string{
+		"install-bridge.ps1",
+		"/api/device/enroll",
+		"bridge-serve",
+		"bridge.token",
+		"SHA-256",
+		"uninstall-bridge.ps1",
+		"TCP 443",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("windows bootstrap missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestWindowsOnboardDefaultsRoots(t *testing.T) {
+	plan, err := PlanOnboard(OnboardOptions{
+		Provider:  "windows",
+		Name:      "win-desk-2",
+		Bootstrap: Bootstrap{Profile: BootstrapWindows},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Policy.Roots) == 0 || plan.Policy.Roots[0] != `C:\work` {
+		t.Fatalf("windows roots = %#v", plan.Policy.Roots)
+	}
+	if got := plan.Policy.RegisterPath(); got != "/v1/tunnel/register-windows" {
+		t.Fatalf("register path = %q", got)
+	}
+	if plan.BootstrapPackage == "" {
+		t.Fatal("empty windows bootstrap package")
+	}
+}
+
+// PowerShell 安装器没有 Go 类型可测，这里锁住与 4840 enrollment 契约、
+// token ACL、计划任务自启和卸载动作绑定的关键文本，防止后续重构悄悄丢字段。
+func TestWindowsInstallScriptContract(t *testing.T) {
+	install, err := os.ReadFile(filepath.Join("..", "..", "deploy", "windows", "install-bridge.ps1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	uninstall, err := os.ReadFile(filepath.Join("..", "..", "deploy", "windows", "uninstall-bridge.ps1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	checks := []string{
+		"#Requires -RunAsAdministrator",
+		"/api/device/enroll",
+		"br" + "g1_", // avoid a literal code prefix in this source file
+		"Get-FileHash",
+		"SHA-256 mismatch",
+		"icacls",
+		"*S-1-5-18",
+		"*S-1-5-32-544",
+		"New-ScheduledTaskTrigger -AtStartup",
+		"LogonType ServiceAccount",
+		"-token-file",
+		"/v1/tunnel/register-windows",
+	}
+	for _, want := range checks {
+		if !strings.Contains(string(install), want) {
+			t.Fatalf("install-bridge.ps1 missing %q", want)
+		}
+	}
+	for _, b := range install {
+		if b > 0x7f {
+			t.Fatalf("install-bridge.ps1 must stay ASCII for Windows PowerShell 5.1 (found 0x%x)", b)
+		}
+	}
+	unchecks := []string{
+		"Stop-ScheduledTask",
+		"Unregister-ScheduledTask",
+		"bridge.token",
+		"Remove-Item",
+	}
+	for _, want := range unchecks {
+		if !strings.Contains(string(uninstall), want) {
+			t.Fatalf("uninstall-bridge.ps1 missing %q", want)
+		}
+	}
+	for _, b := range uninstall {
+		if b > 0x7f {
+			t.Fatalf("uninstall-bridge.ps1 must stay ASCII for Windows PowerShell 5.1 (found 0x%x)", b)
+		}
+	}
+}
+
+func TestWindowsPolicyShapeValidation(t *testing.T) {
+	dir := t.TempDir()
+	tok := writeTokenForTest(t, dir)
+	p := Policy{
+		Name:      "win-desk",
+		TokenFile: tok,
+		Provider:  "windows",
+		Roots:     []string{`C:\work`, `C:\Windows\Temp`},
+		PathMap:   map[string]string{"/work": `C:\work`},
+		Bootstrap: Bootstrap{Profile: BootstrapWindows},
+	}
+	if err := p.Validate(); err != nil {
+		t.Fatalf("Windows 绝对路径的 roots/path_map 应通过: %v", err)
+	}
+}

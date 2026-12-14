@@ -487,6 +487,7 @@ func runClaudeLocal(logf *logger, bin string, args []string, env []string) int {
 		fmt.Fprintln(os.Stderr, "claude 启动失败:", err)
 		return 127
 	}
+	procutil.AttachJob(cmd)
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
 	defer signal.Stop(sigCh)

@@ -1,3 +1,5 @@
+//go:build !windows
+
 package main
 
 // HIB-WAKE-RETEST：休眠-唤醒独立复测 harness（只加测试，不改实现）。
@@ -448,11 +450,11 @@ func TestWakeRetestAdapterHost(t *testing.T) {
 				default:
 				}
 			},
-			OnHead:              r.persistResumeHead,
-			MaxAttempts:         1,
-			FirstAttempts:       1,
-			PingEvery:           20 * time.Second,
-			Takeover:            nil,
+			OnHead:        r.persistResumeHead,
+			MaxAttempts:   1,
+			FirstAttempts: 1,
+			PingEvery:     20 * time.Second,
+			Takeover:      nil,
 		})
 	}()
 
@@ -1151,10 +1153,10 @@ func TestWakeRetestPreSyncFastFail(t *testing.T) {
 		TarGzUnreadable        bool   `json:"targz_unreadable"`
 		TarGzErrPath           string `json:"targz_err_path"`
 		TarGzSkipUnreadable    int    `json:"targz_skip_unreadable"`
-		OKEntries          int    `json:"ok_manifest_entries"`
-		UnsafeTmp          bool   `json:"unsafe_tmp"`
-		UnsafeHome         bool   `json:"unsafe_home"`
-		UnsafeNormal       bool   `json:"unsafe_normal"`
+		OKEntries              int    `json:"ok_manifest_entries"`
+		UnsafeTmp              bool   `json:"unsafe_tmp"`
+		UnsafeHome             bool   `json:"unsafe_home"`
+		UnsafeNormal           bool   `json:"unsafe_normal"`
 	}
 	if err := json.Unmarshal(raw, &rep); err != nil {
 		t.Fatalf("子进程报告不是 JSON: %v (%s)", err, string(raw))

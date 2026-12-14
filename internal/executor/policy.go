@@ -56,12 +56,15 @@ const (
 	BootstrapVMSystemd      = "vm-systemd"
 	BootstrapKernelBlocking = "kernel-blocking"
 	BootstrapDocker         = "docker"
+	// BootstrapWindows 是原生 Windows 云桌面（无 WSL2/Docker）：
+	// PowerShell 安装器 + 计划任务自启，serve 只做出站 WSS。
+	BootstrapWindows = "windows"
 )
 
 // Bootstrap 是随接随用的启动包声明：执行端如何被拉起、装什么版本。
 // 全部可选；缺失时按 vm-systemd 渲染默认包（见 onboard.go）。
 type Bootstrap struct {
-	Profile           string `json:"profile,omitempty"`            // vm-systemd | kernel-blocking | docker
+	Profile           string `json:"profile,omitempty"`            // vm-systemd | kernel-blocking | docker | windows
 	PiVersion         string `json:"pi_version,omitempty"`         // 期望的 pi 版本（安装清单用）
 	ArtifactsManifest string `json:"artifacts_manifest,omitempty"` // artifacts 清单路径/地址（安装列表用）
 }
@@ -593,6 +596,20 @@ var nameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
 func (p Policy) Validate() error { return p.validate(true) }
 
 // validateShape 只查形状不查 token 内容（onboard dry-run 在 token 生成前用）。
+// isAbsPath 同时接受宿主平台绝对路径和 Windows 盘符/UNC 路径。
+// 控制面是 Linux，但可以为 Windows 执行端生成策略；这里不能只用
+// filepath.IsAbs，否则 C:\work 在 Linux 上会被误判为相对路径。
+func isAbsPath(p string) bool {
+	if filepath.IsAbs(p) {
+		return true
+	}
+	if len(p) >= 3 && p[1] == ':' && (p[2] == '\\' || p[2] == '/') {
+		c := p[0]
+		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+	}
+	return strings.HasPrefix(p, `\\`)
+}
+
 func (p Policy) validateShape() error { return p.validate(false) }
 
 func (p Policy) validate(checkSecret bool) error {
@@ -608,9 +625,9 @@ func (p Policy) validate(checkSecret bool) error {
 		return fmt.Errorf("provider %q 非法：只允许小写字母开头、字母/数字/-/_，最长 32", p.Provider)
 	}
 	switch p.Bootstrap.Profile {
-	case "", BootstrapVMSystemd, BootstrapKernelBlocking, BootstrapDocker:
+	case "", BootstrapVMSystemd, BootstrapKernelBlocking, BootstrapDocker, BootstrapWindows:
 	default:
-		return fmt.Errorf("bootstrap.profile %q 不支持（vm-systemd、kernel-blocking 或 docker）", p.Bootstrap.Profile)
+		return fmt.Errorf("bootstrap.profile %q 不支持（vm-systemd、kernel-blocking、docker 或 windows）", p.Bootstrap.Profile)
 	}
 	if p.TokenFile == "" {
 		return fmt.Errorf("token_file 必填：bridge 不接受没有密钥的执行端")
@@ -654,12 +671,12 @@ func (p Policy) validate(checkSecret bool) error {
 		}
 	}
 	for _, r := range p.Roots {
-		if !filepath.IsAbs(r) {
+		if !isAbsPath(r) {
 			return fmt.Errorf("roots 必须是绝对路径，收到 %q", r)
 		}
 	}
 	for k, v := range p.PathMap {
-		if !filepath.IsAbs(k) || !filepath.IsAbs(v) {
+		if !isAbsPath(k) || !isAbsPath(v) {
 			return fmt.Errorf("path_map 两端都必须是绝对路径：%q -> %q", k, v)
 		}
 	}

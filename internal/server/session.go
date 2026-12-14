@@ -15,13 +15,13 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 	"unicode/utf8"
 
 	"github.com/gorilla/websocket"
 
 	"github.com/stickland1101/bridge/internal/metrics"
+	"github.com/stickland1101/bridge/internal/procutil"
 	"github.com/stickland1101/bridge/internal/proto"
 	lifecycle "github.com/stickland1101/bridge/internal/session"
 	"github.com/stickland1101/bridge/internal/sysprobe"
@@ -442,7 +442,7 @@ func (s *session) destroy(why string) {
 		logf("session destroy backend=%s pid=%d id=%s reason=%s", s.srv.cfg.Name, s.p.pid, s.id, why)
 		if frozen {
 			// 停住的进程收不到 TERM（信号会挂着），先 CONT 让它能退出。
-			_ = syscall.Kill(-s.p.pid, syscall.SIGCONT)
+			_ = procutil.ResumeGroup(s.p.pid)
 		}
 		// 8787 预检：共享 8787 的 pgid 永远不应出现在本会话的快照里；
 		// 一旦出现，说明快照错了，整单销毁中止并告警。
@@ -593,7 +593,7 @@ func (s *session) freeze(gen uint64) {
 	s.frozenAt = time.Now()
 	s.mu.Unlock()
 
-	if err := syscall.Kill(-s.p.pid, syscall.SIGSTOP); err != nil {
+	if err := procutil.SuspendGroup(s.p.pid); err != nil {
 		// 进程刚走：不算冻结，让 run() 正常收尾。
 		s.mu.Lock()
 		s.frozen = false
@@ -627,7 +627,7 @@ func (s *session) thaw() {
 	needSlot := !s.slotHeld
 	s.mu.Unlock()
 
-	_ = syscall.Kill(-s.p.pid, syscall.SIGCONT)
+	_ = procutil.ResumeGroup(s.p.pid)
 	if needSlot {
 		if s.srv.tryAcquireSessionSlot() {
 			s.mu.Lock()
@@ -1242,7 +1242,7 @@ func (s *Server) serve(sess *session, a *attachment, idle, pingEvery time.Durati
 			}
 			if c.Signal != "" {
 				if sig := signalByName(c.Signal); sig > 0 {
-					_ = syscall.Kill(-sess.p.pid, sig)
+					_ = procutil.SignalGroup(sess.p.pid, sig)
 				}
 			}
 			if c.Close {

@@ -19,8 +19,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
+
+	"github.com/stickland1101/bridge/internal/fslock"
 )
 
 // 会话生命周期事件类型。
@@ -160,10 +161,10 @@ func (w *Writer) write(e Event) {
 		return
 	}
 	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+	if err := fslock.Lock(lock, true); err != nil {
 		return
 	}
-	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	defer fslock.Unlock(lock)
 
 	if st, err := os.Stat(w.path); err == nil && st.Size() > maxFileBytes {
 		rotate(w.path)
