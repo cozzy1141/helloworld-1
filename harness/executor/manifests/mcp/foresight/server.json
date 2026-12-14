@@ -1,0 +1,54 @@
+{
+  "$schema": "https://registry.modelcontextprotocol.io/v0/server.schema.json",
+  "name": "trading.foresight/mcp",
+  "version": "0.1.0",
+  "description": "Foresight 官方远程 MCP（https://foresight.trading/mcp）：跑回测/优化/前向验证并读回统计、逐笔与权益曲线。本清单只登记远端地址与 OAuth 元数据；凭据由控制面 broker 托管，租约只持 capability。Web 触发依赖已 Connect 的前台标签页，MCP 触发是否同样依赖尚未实测，首次验收时保持标签页连接。",
+  "repository": {
+    "url": "https://foresight.trading/docs/",
+    "source": "docs"
+  },
+  "packages": [],
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://foresight.trading/mcp"
+    }
+  ],
+  "installer": "mcp",
+  "dependencies": {},
+  "enabled": false,
+  "enabled_when": "explicit",
+  "health_check": {
+    "type": "tools/list",
+    "auth": "oauth2"
+  },
+  "bootstrap_fatal": false,
+  "auth": {
+    "type": "oauth2",
+    "issuer": "https://foresight.trading",
+    "resource_metadata": "https://foresight.trading/.well-known/oauth-protected-resource/mcp",
+    "grant_types": [
+      "authorization_code",
+      "refresh_token"
+    ],
+    "pkce": "S256",
+    "client_auth": "none",
+    "registration": "dcr",
+    "scopes": [
+      "foresight:agent"
+    ],
+    "holder": "control-plane-broker",
+    "lease_form": "capability",
+    "note": "refresh token 只存 Secure Vault；租约侧只拿短期 capability，经 broker 注入 Bearer。"
+  },
+  "proxy": {
+    "script": "foresight_mcp_proxy.py",
+    "transport": "stdio",
+    "env": [
+      "FORESIGHT_MCP_BROKER_URL",
+      "FORESIGHT_MCP_CAPABILITY"
+    ],
+    "note": "给只支持本地 stdio 的 MCP 客户端的转发器：stdio JSON-RPC ↔ 远程 Streamable HTTP，Authorization 用 capability，不落明文。"
+  },
+  "note": "可选单元：未授权/未 Connect 时只影响本单元的工具调用，bootstrap_fatal=false，不拖垮租约。首次在线验收时保持同一账号的 Foresight 标签页已 Connect（Web 触发已确认需要，MCP 触发待实测）。"
+}

@@ -372,6 +372,10 @@ def load_mcp_server_manifest(doc: dict[str, Any], *, source: str = "") -> dict[s
         "enabled_when": doc.get("enabled_when") or "explicit",
         "health_check": doc.get("health_check") or {"type": "tools/list"},
         "bootstrap_fatal": bool(doc.get("bootstrap_fatal", False)),
+        # 认证与本地代理是可选元数据：远程 OAuth 单元靠它们把「凭据在
+        # broker、租约只持 capability」写进注册文件；stdio 单元一般没有。
+        "auth": doc.get("auth") if isinstance(doc.get("auth"), dict) else {},
+        "proxy": doc.get("proxy") if isinstance(doc.get("proxy"), dict) else {},
     }
 
 

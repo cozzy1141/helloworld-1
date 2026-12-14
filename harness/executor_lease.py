@@ -1423,6 +1423,20 @@ def _read_executor_bundle(
     return {"config": config_text, "manifests": manifests}
 
 
+def _mcp_proxy_sources() -> dict[str, str]:
+    """随 bootstrap 下发的 MCP stdio 代理源码（文件名 → 文本）。
+
+    代理只依赖标准库，租约上没有仓库 checkout，所以必须随 cell 嵌入。
+    文件缺失时返回空字典：manifest 里声明了 proxy 的单元会在注册文件里
+    记 ``proxy-source-missing``，但不阻塞 bootstrap。
+    """
+    path = Path(__file__).with_name("foresight_mcp_proxy.py")
+    try:
+        return {path.name: path.read_text(encoding="utf-8")}
+    except OSError:
+        return {}
+
+
 def _executor_render_values(cfg: LeaseConfig) -> dict[str, Any]:
     """bootstrap 模板里的 loader 占位符；所有值都是非秘密文本/整数。"""
     bundle = _executor_bundle(cfg)
@@ -1430,6 +1444,7 @@ def _executor_render_values(cfg: LeaseConfig) -> dict[str, Any]:
         "EXECUTOR_LOADER_SOURCE": bundle["source"],
         "EXECUTOR_CONFIG": bundle["config"],
         "EXECUTOR_MANIFESTS": bundle["manifests"],
+        "MCP_PROXY_SOURCES": _mcp_proxy_sources(),
         "EXECUTOR_PROFILE": str(cfg.executor_profile or ""),
         "EXECUTOR_STATE_DIR": str(cfg.executor_state_dir or "/work/.executor"),
         "EXECUTOR_ARTIFACTS_ENABLED": bool(cfg.artifacts_enabled),

@@ -162,6 +162,9 @@ EXECUTOR_MANIFESTS = @@EXECUTOR_MANIFESTS@@
 EXECUTOR_PROFILE = @@EXECUTOR_PROFILE@@
 EXECUTOR_STATE_DIR = @@EXECUTOR_STATE_DIR@@
 EXECUTOR_ARTIFACTS_ENABLED = @@EXECUTOR_ARTIFACTS_ENABLED@@
+# 随 bootstrap 下发的 MCP stdio 代理源码（文件名 → 文本）：远程 MCP 的凭据
+# 由控制面 broker 托管，租约侧只拿到 capability；代理只做 stdio↔HTTP 转发。
+MCP_PROXY_SOURCES = @@MCP_PROXY_SOURCES@@
 # 哨兵：bootstrap 也是 __main__，避免 loader 把自身 CLI 自检当成入口执行。
 EXECUTOR_EMBEDDED = True
 exec(compile(EXECUTOR_LOADER_SOURCE, "<executor_loader>", "exec"), globals())
@@ -961,12 +964,49 @@ def install_artifact_unit(unit, _facts):
     return ensure_artifact(artifact)
 
 
+def _mcp_proxy_registration(unit):
+    """把 manifest.proxy 声明的 stdio 代理落到 <state>/bin 并返回注册字段。
+
+    源码随 bootstrap 嵌入（MCP_PROXY_SOURCES），不在租约上下载；写 0700，
+    只含转发逻辑，不含任何凭据。源码缺失时返回 {"error": ...}，注册里照写
+    这个错误，单元本身仍算 configured（可选单元，不拖垮 bootstrap）。
+    """
+    proxy = unit.get("proxy") if isinstance(unit.get("proxy"), dict) else {}
+    script = str(proxy.get("script") or "").strip()
+    if not script:
+        return {}
+    env_names = [str(e) for e in (proxy.get("env") or []) if isinstance(e, str) and e]
+    src = (MCP_PROXY_SOURCES or {}).get(script)
+    if not src:
+        return {"script": script, "error": "proxy-source-missing", "env_names": env_names}
+    bindir = os.path.join(EXECUTOR_STATE_DIR, "bin")
+    os.makedirs(bindir, mode=0o700, exist_ok=True)
+    dest = os.path.join(bindir, script)
+    try:
+        with open(dest, encoding="utf-8") as f:
+            current = f.read()
+    except OSError:
+        current = ""
+    if current != src:
+        tmp = dest + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(src)
+        os.chmod(tmp, 0o700)
+        os.replace(tmp, dest)
+    return {
+        "script": script, "path": dest, "transport": "stdio",
+        "command": ["python3", dest], "env_names": env_names,
+        "auth": "capability",
+    }
+
+
 def install_mcp_unit(unit, _facts):
     """MCP 单元：按 Registry server.json 装包，并写一份**无凭据**注册文件。
 
-    注册文件只记名字/版本/启动命令/环境变量**名**与 remotes URL；取值一律不写，
-    运行时凭据仍走 staged 凭据 + piauth 同步。remotes-only 的 server 不装包，
-    只写注册（状态 `configured`）。
+    注册文件只记名字/版本/启动命令/环境变量**名**、remotes URL 与 auth
+    元数据；取值一律不写。stdin 包走 staged 凭据 + piauth，远程 OAuth 单元
+    只记 broker/capability 形态，真实 token 不进注册文件、不进租约。
+    remotes-only 的 server 不装包，只写注册（状态 `configured`）。
     """
     name = str(unit.get("name") or "")
     version = str(unit.get("version") or "")
@@ -985,6 +1025,10 @@ def install_mcp_unit(unit, _facts):
     if pkg is None:
         if not remotes:
             return "bad-manifest"
+        auth = unit.get("auth") if isinstance(unit.get("auth"), dict) else {}
+        if auth:
+            assert_no_credentials(auth, "mcp.auth")
+        proxy = _mcp_proxy_registration(unit)
         registration = {
             "name": name, "version": version, "transport": "remote",
             "command": [], "remotes": [
@@ -992,7 +1036,12 @@ def install_mcp_unit(unit, _facts):
                 for r in remotes if isinstance(r, dict)
             ],
             "env_names": [], "credentials": "staged+piauth",
+            "auth_mode": "broker-capability" if auth else "staged+piauth",
         }
+        if auth:
+            registration["auth"] = auth
+        if proxy:
+            registration["stdio_proxy"] = proxy
         os.makedirs(root, mode=0o700, exist_ok=True)
         tmp = reg_path + ".tmp"
         with open(tmp, "w") as f:
@@ -1027,6 +1076,7 @@ def install_mcp_unit(unit, _facts):
         "command": ["node", dist] if dist else ["npx", "-y", package],
         "args": [str(a) for a in (pkg.get("packageArguments") or []) if isinstance(a, str)],
         "remotes": [], "env_names": env_names, "credentials": "staged+piauth",
+        "auth_mode": "staged+piauth",
         "registry_type": "npm", "identifier": identifier,
     }
     os.makedirs(root, mode=0o700, exist_ok=True)

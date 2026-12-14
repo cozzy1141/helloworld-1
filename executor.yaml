@@ -45,6 +45,27 @@
       "mcp": [],
       "skills": []
     },
+    "foresight": {
+      "agents": [
+        {
+          "manifest": "agents/pi.json"
+        }
+      ],
+      "artifacts": [
+        {
+          "manifest": "artifacts/pi-acp-pkg.json"
+        }
+      ],
+      "default_model": "pi/1.8.0",
+      "description": "pi + Foresight 远程 MCP（OAuth 由控制面 broker 托管，租约只持 capability；未授权只降级本单元）",
+      "mcp": [
+        {
+          "enabled": true,
+          "manifest": "mcp/foresight/server.json"
+        }
+      ],
+      "skills": []
+    },
     "mcp": {
       "agents": [
         {
