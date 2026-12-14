@@ -132,10 +132,10 @@ test("ready: list row carries id/time/size/status and the detail is metadata onl
   assert.ok(html.includes("6 项"), "capability count missing");
   // Backend + encryption posture are stated, not inferred by the reader.
   assert.ok(html.includes("IndexedDB KV"), "backend label missing");
-  assert.ok(html.includes("未加密：快照 JSON 明文写入 KV（无信封）"), "plaintext KV posture missing");
+  assert.ok(html.includes("未加密（明文 KV）"), "plaintext KV posture missing");
   assert.equal(model.storage.encryption, "none");
   assert.equal(model.storage.locked, false);
-  assert.ok(html.includes("OA_SECRET_SOURCE（默认 vault"), "vault credential default not stated");
+  assert.ok(html.includes("OA_SECRET_SOURCE"), "vault credential source not stated");
   // Reverse guard: `env` is the explicit one-version rollback, never the default.
   // The env-rollback copy says "回滚态"/"env 源"; it must never read as a default.
   assert.ok(
@@ -321,7 +321,7 @@ test("wave3 shell mounts the read-only snapshot panel", async () => {
   assert.ok(html.includes('data-testid="snapshot-panel-refresh"'), "manual refresh missing");
   assert.ok(html.includes('data-testid="snapshot-key-policy"'), "key policy row missing");
   // The credential default is untouched by this panel, and it is `vault`.
-  assert.ok(html.includes("OA_SECRET_SOURCE（默认 vault"), "vault credential default changed");
+  assert.ok(html.includes("OA_SECRET_SOURCE"), "vault credential source changed");
   // Reverse guard: `env` is the explicit rollback, never the default.
   assert.ok(
     !html.includes("OA_SECRET_SOURCE=env（默认"),

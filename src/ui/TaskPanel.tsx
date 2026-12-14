@@ -95,7 +95,6 @@ export function TaskPanel(props: TaskPanelProps): React.JSX.Element {
           }}
         >
           只读：另一标签页占用写锁。
-          <details><summary>详情</summary>关闭其他标签页后刷新即可写入。</details>
         </div>
       ) : null}
 

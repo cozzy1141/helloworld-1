@@ -89,8 +89,7 @@ export function McpServerConfig(props: McpServerConfigProps): ReactElement {
     <section data-testid="mcp-server-config" style={styles.root}>
       <h4 style={styles.heading}>MCP 服务器配置</h4>
       <p data-testid="mcp-transport-note" style={styles.note}>
-        仅支持 Streamable HTTP（浏览器不支持 stdio）。页面只请求 Worker 的 /api/mcp/&lt;id&gt; 代理握手；
-        上游 URL 与鉴权头由 Worker 白名单配置，鉴权值与 API key 只保存在本次会话内存（不写入 localStorage），刷新后需重新填写；不会写入代码或浏览器请求。
+        仅 Streamable HTTP
       </p>
 
       {configs.length === 0 ? (
@@ -254,7 +253,7 @@ export function McpServerConfig(props: McpServerConfigProps): ReactElement {
           />
         </label>
         <label style={styles.label}>
-          鉴权头值（可选，仅存本次会话内存）
+          鉴权头值
           <input
             data-testid="mcp-config-auth-value"
             type="password"

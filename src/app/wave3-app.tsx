@@ -2431,7 +2431,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
           <div className="oa-user-row" data-testid="user-row">
             <span className="oa-avatar" aria-hidden="true">oa</span>
             <span className="oa-user-name">stickland1101</span>
-            <span className="oa-user-local" title="仅本机展示，无通知服务">本机</span>
+            <span className="oa-user-local">本机</span>
           </div>
         </div>
       </aside>
@@ -2469,7 +2469,6 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
                   <button type="button" data-testid="inline-approve" onClick={() => approvals.resolve(request.id, "approve")}>批准执行</button>
                   <button type="button" data-testid="inline-reject" onClick={() => approvals.resolve(request.id, "reject")}>拒绝</button>
                 </div>
-                <small>未作决定前工具不会执行。</small>
               </section>
             ))}
             {messages.length === 0 ? (
@@ -2831,7 +2830,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
               <strong>模型与网关</strong>
               {savedFlash ? <span className="oa-saved" data-testid="settings-saved">已保存</span> : null}
             </div>
-            <label className="oa-field" title="填自己的网关地址和 API key；价格仅供参考，能否调用取决于你的网关">网关地址
+            <label className="oa-field">网关地址
               <input
                 data-testid="gateway-base"
                 aria-label="网关地址"
@@ -2840,7 +2839,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
                 onChange={(event) => updateSettings({ baseUrl: event.target.value })}
               />
             </label>
-            <label className="oa-field" title="API key 只发给你的网关；vault 口令只用于加密本机存储，两者不是一回事">API key
+            <label className="oa-field">API key
               {/*
                 Deliberately uncontrolled: a controlled `value` would write the
                 plaintext key into the value attribute / outerHTML.
@@ -2914,7 +2913,6 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
                 {devMode ? "已开启" : "已关闭"}
               </span>
             </div>
-            <p className="oa-panel-note">会话 ID、会话树与调试面板只在这里露出。</p>
             <label className="oa-switch-row">
               <input
                 type="checkbox"

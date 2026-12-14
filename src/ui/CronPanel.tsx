@@ -72,12 +72,8 @@ export function CronPanel(props: CronPanelProps): React.JSX.Element {
           borderRadius: 6,
         }}
       >
-        关闭标签页即停止；重新打开后每个计划最多补跑一次。
+        关闭标签页即停止 · 最多补跑一次。
       </div>
-
-      <p style={{ margin: "6px 0 10px", color: "var(--oa-text-secondary,#3d3d3d)" }}>
-        60 秒轮询仅在本页存活时生效。
-      </p>
 
       {onCreate ? (
         <form
