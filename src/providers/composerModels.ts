@@ -45,3 +45,20 @@ export function composerModelLabel(settings: Pick<AppSettings, "provider" | "mod
   );
   return match?.label ?? settings.modelId;
 }
+
+/**
+ * Chip text: the preset tier *and* the model it resolves to ("Auto · DeepSeek
+ * V4 Flash"), so the button never hides which model the next turn uses. For a
+ * catalog pick the tier is the model itself, hence just the name.
+ */
+export function composerModelChipLabel(
+  settings: Pick<AppSettings, "provider" | "modelId">,
+  modelName?: string,
+): string {
+  const name = (modelName ?? "").trim() || settings.modelId;
+  const preset = COMPOSER_MODEL_PRESETS.find(
+    (candidate) => candidate.provider === settings.provider && candidate.modelId === settings.modelId,
+  );
+  if (!preset) return name;
+  return name && name !== preset.label ? `${preset.label} · ${name}` : preset.label;
+}

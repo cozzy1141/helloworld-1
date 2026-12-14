@@ -1,0 +1,1307 @@
+{
+  "url": "http://127.0.0.1:8931/",
+  "results": [
+    {
+      "name": "[desktop-1440] picker opened",
+      "ok": true,
+      "detail": {
+        "rows": 4
+      }
+    },
+    {
+      "name": "[desktop-1440] menu starts inside the viewport (left 287px, was -184px on live)",
+      "ok": true,
+      "detail": {
+        "left": 286.5,
+        "clippedLeftPx": 0,
+        "viewportWidth": 1440
+      }
+    },
+    {
+      "name": "[desktop-1440] menu does not overflow the right edge or the viewport",
+      "ok": true,
+      "detail": {
+        "right": 646.5,
+        "bottom": 840,
+        "vp": {
+          "width": 1440,
+          "height": 900
+        }
+      }
+    },
+    {
+      "name": "[desktop-1440] no row text is cut off on the left",
+      "ok": true,
+      "detail": {
+        "menuLeft": 286.5,
+        "firstRowTextLeft": 301.5,
+        "firstRowTextRight": 464.109375,
+        "firstRow": "deepseek/deepseek-flash"
+      }
+    },
+    {
+      "name": "[desktop-1440] menu content is not horizontally scrolled or clipped away",
+      "ok": true,
+      "detail": {
+        "menu": 0,
+        "list": 0,
+        "document": 0,
+        "body": 0
+      }
+    },
+    {
+      "name": "[desktop-1440] nothing paints over the menu's left column",
+      "ok": true,
+      "detail": [
+        {
+          "x": 291,
+          "y": 501,
+          "inside": true
+        },
+        {
+          "x": 467,
+          "y": 663,
+          "inside": true
+        },
+        {
+          "x": 291,
+          "y": 826,
+          "inside": true
+        }
+      ]
+    },
+    {
+      "name": "[desktop-1440] chip shows a model name, not just the tier",
+      "ok": true,
+      "detail": {
+        "text": "Auto · DeepSeek V4.1 Flash 1017",
+        "title": "Auto · DeepSeek V4.1 Flash 1017 · deepseek/deepseek-flash",
+        "ariaLabel": "模型选择器：Auto · DeepSeek V4.1 Flash 1017（deepseek/deepseek-flash）"
+      }
+    },
+    {
+      "name": "[desktop-1440] chip title/aria carry the full provider/model id",
+      "ok": true,
+      "detail": {
+        "active": "deepseek/deepseek-flash",
+        "title": "Auto · DeepSeek V4.1 Flash 1017 · deepseek/deepseek-flash",
+        "ariaLabel": "模型选择器：Auto · DeepSeek V4.1 Flash 1017（deepseek/deepseek-flash）"
+      }
+    },
+    {
+      "name": "[desktop-1440] no two rows share the same name",
+      "ok": true,
+      "detail": {
+        "duplicates": [],
+        "rowCount": 4
+      }
+    },
+    {
+      "name": "[desktop-1440] \"claude opus 4.5\" yields one row (dotted/dashed spellings folded)",
+      "ok": true,
+      "detail": [
+        {
+          "id": "anthropic/claude-opus-4-5",
+          "text": "Claude Opus 4.5 (latest)+2"
+        }
+      ]
+    },
+    {
+      "name": "[desktop-1440] picking a model closes the menu and names it on the chip",
+      "ok": true,
+      "detail": {
+        "menuOpen": false,
+        "text": "Claude Opus 4.5 (latest)",
+        "title": "Claude Opus 4.5 (latest) · anthropic/claude-opus-4-5",
+        "stored": "anthropic/claude-opus-4-5"
+      }
+    },
+    {
+      "name": "[desktop-1440-reopen] menu starts inside the viewport (left 287px, was -184px on live)",
+      "ok": true,
+      "detail": {
+        "left": 286.5,
+        "clippedLeftPx": 0,
+        "viewportWidth": 1440
+      }
+    },
+    {
+      "name": "[desktop-1440-reopen] menu does not overflow the right edge or the viewport",
+      "ok": true,
+      "detail": {
+        "right": 646.5,
+        "bottom": 840,
+        "vp": {
+          "width": 1440,
+          "height": 900
+        }
+      }
+    },
+    {
+      "name": "[desktop-1440-reopen] no row text is cut off on the left",
+      "ok": true,
+      "detail": {
+        "menuLeft": 286.5,
+        "firstRowTextLeft": 301.5,
+        "firstRowTextRight": 449.59375,
+        "firstRow": "anthropic/claude-opus-4-5"
+      }
+    },
+    {
+      "name": "[desktop-1440-reopen] menu content is not horizontally scrolled or clipped away",
+      "ok": true,
+      "detail": {
+        "menu": 0,
+        "list": 0,
+        "document": 0,
+        "body": 0
+      }
+    },
+    {
+      "name": "[desktop-1440-reopen] nothing paints over the menu's left column",
+      "ok": true,
+      "detail": [
+        {
+          "x": 291,
+          "y": 414,
+          "inside": true
+        },
+        {
+          "x": 467,
+          "y": 620,
+          "inside": true
+        },
+        {
+          "x": 291,
+          "y": 826,
+          "inside": true
+        }
+      ]
+    },
+    {
+      "name": "[desktop-1440-reopen] chip shows a model name, not just the tier",
+      "ok": true,
+      "detail": {
+        "text": "Claude Opus 4.5 (latest)",
+        "title": "Claude Opus 4.5 (latest) · anthropic/claude-opus-4-5",
+        "ariaLabel": "模型选择器：Claude Opus 4.5 (latest)（anthropic/claude-opus-4-5）"
+      }
+    },
+    {
+      "name": "[desktop-1440-reopen] chip title/aria carry the full provider/model id",
+      "ok": true,
+      "detail": {
+        "active": "anthropic/claude-opus-4-5",
+        "title": "Claude Opus 4.5 (latest) · anthropic/claude-opus-4-5",
+        "ariaLabel": "模型选择器：Claude Opus 4.5 (latest)（anthropic/claude-opus-4-5）"
+      }
+    },
+    {
+      "name": "[desktop-1440] survives a live resize to 540px without clipping",
+      "ok": true,
+      "detail": {
+        "left": 10,
+        "right": 370,
+        "clippedLeftPx": 0
+      }
+    },
+    {
+      "name": "[desktop-1440] Escape still closes the picker",
+      "ok": true,
+      "detail": {
+        "menuOpen": false
+      }
+    },
+    {
+      "name": "[desktop-1280] picker opened",
+      "ok": true,
+      "detail": {
+        "rows": 4
+      }
+    },
+    {
+      "name": "[desktop-1280] menu starts inside the viewport (left 207px, was -184px on live)",
+      "ok": true,
+      "detail": {
+        "left": 206.5,
+        "clippedLeftPx": 0,
+        "viewportWidth": 1280
+      }
+    },
+    {
+      "name": "[desktop-1280] menu does not overflow the right edge or the viewport",
+      "ok": true,
+      "detail": {
+        "right": 566.5,
+        "bottom": 740,
+        "vp": {
+          "width": 1280,
+          "height": 800
+        }
+      }
+    },
+    {
+      "name": "[desktop-1280] no row text is cut off on the left",
+      "ok": true,
+      "detail": {
+        "menuLeft": 206.5,
+        "firstRowTextLeft": 221.5,
+        "firstRowTextRight": 384.109375,
+        "firstRow": "deepseek/deepseek-flash"
+      }
+    },
+    {
+      "name": "[desktop-1280] menu content is not horizontally scrolled or clipped away",
+      "ok": true,
+      "detail": {
+        "menu": 0,
+        "list": 0,
+        "document": 0,
+        "body": 0
+      }
+    },
+    {
+      "name": "[desktop-1280] nothing paints over the menu's left column",
+      "ok": true,
+      "detail": [
+        {
+          "x": 211,
+          "y": 401,
+          "inside": true
+        },
+        {
+          "x": 387,
+          "y": 563,
+          "inside": true
+        },
+        {
+          "x": 211,
+          "y": 726,
+          "inside": true
+        }
+      ]
+    },
+    {
+      "name": "[desktop-1280] chip shows a model name, not just the tier",
+      "ok": true,
+      "detail": {
+        "text": "Auto · DeepSeek V4.1 Flash 1017",
+        "title": "Auto · DeepSeek V4.1 Flash 1017 · deepseek/deepseek-flash",
+        "ariaLabel": "模型选择器：Auto · DeepSeek V4.1 Flash 1017（deepseek/deepseek-flash）"
+      }
+    },
+    {
+      "name": "[desktop-1280] chip title/aria carry the full provider/model id",
+      "ok": true,
+      "detail": {
+        "active": "deepseek/deepseek-flash",
+        "title": "Auto · DeepSeek V4.1 Flash 1017 · deepseek/deepseek-flash",
+        "ariaLabel": "模型选择器：Auto · DeepSeek V4.1 Flash 1017（deepseek/deepseek-flash）"
+      }
+    },
+    {
+      "name": "[desktop-1280] no two rows share the same name",
+      "ok": true,
+      "detail": {
+        "duplicates": [],
+        "rowCount": 4
+      }
+    },
+    {
+      "name": "[desktop-1280] \"claude opus 4.5\" yields one row (dotted/dashed spellings folded)",
+      "ok": true,
+      "detail": [
+        {
+          "id": "anthropic/claude-opus-4-5",
+          "text": "Claude Opus 4.5 (latest)+2"
+        }
+      ]
+    },
+    {
+      "name": "[desktop-1280] picking a model closes the menu and names it on the chip",
+      "ok": true,
+      "detail": {
+        "menuOpen": false,
+        "text": "Claude Opus 4.5 (latest)",
+        "title": "Claude Opus 4.5 (latest) · anthropic/claude-opus-4-5",
+        "stored": "anthropic/claude-opus-4-5"
+      }
+    },
+    {
+      "name": "[desktop-1280-reopen] menu starts inside the viewport (left 207px, was -184px on live)",
+      "ok": true,
+      "detail": {
+        "left": 206.5,
+        "clippedLeftPx": 0,
+        "viewportWidth": 1280
+      }
+    },
+    {
+      "name": "[desktop-1280-reopen] menu does not overflow the right edge or the viewport",
+      "ok": true,
+      "detail": {
+        "right": 566.5,
+        "bottom": 740,
+        "vp": {
+          "width": 1280,
+          "height": 800
+        }
+      }
+    },
+    {
+      "name": "[desktop-1280-reopen] no row text is cut off on the left",
+      "ok": true,
+      "detail": {
+        "menuLeft": 206.5,
+        "firstRowTextLeft": 221.5,
+        "firstRowTextRight": 369.59375,
+        "firstRow": "anthropic/claude-opus-4-5"
+      }
+    },
+    {
+      "name": "[desktop-1280-reopen] menu content is not horizontally scrolled or clipped away",
+      "ok": true,
+      "detail": {
+        "menu": 0,
+        "list": 0,
+        "document": 0,
+        "body": 0
+      }
+    },
+    {
+      "name": "[desktop-1280-reopen] nothing paints over the menu's left column",
+      "ok": true,
+      "detail": [
+        {
+          "x": 211,
+          "y": 314,
+          "inside": true
+        },
+        {
+          "x": 387,
+          "y": 520,
+          "inside": true
+        },
+        {
+          "x": 211,
+          "y": 726,
+          "inside": true
+        }
+      ]
+    },
+    {
+      "name": "[desktop-1280-reopen] chip shows a model name, not just the tier",
+      "ok": true,
+      "detail": {
+        "text": "Claude Opus 4.5 (latest)",
+        "title": "Claude Opus 4.5 (latest) · anthropic/claude-opus-4-5",
+        "ariaLabel": "模型选择器：Claude Opus 4.5 (latest)（anthropic/claude-opus-4-5）"
+      }
+    },
+    {
+      "name": "[desktop-1280-reopen] chip title/aria carry the full provider/model id",
+      "ok": true,
+      "detail": {
+        "active": "anthropic/claude-opus-4-5",
+        "title": "Claude Opus 4.5 (latest) · anthropic/claude-opus-4-5",
+        "ariaLabel": "模型选择器：Claude Opus 4.5 (latest)（anthropic/claude-opus-4-5）"
+      }
+    },
+    {
+      "name": "[desktop-1280] survives a live resize to 540px without clipping",
+      "ok": true,
+      "detail": {
+        "left": 10,
+        "right": 370,
+        "clippedLeftPx": 0
+      }
+    },
+    {
+      "name": "[desktop-1280] Escape still closes the picker",
+      "ok": true,
+      "detail": {
+        "menuOpen": false
+      }
+    },
+    {
+      "name": "[desktop-1024] picker opened",
+      "ok": true,
+      "detail": {
+        "rows": 4
+      }
+    },
+    {
+      "name": "[desktop-1024] menu starts inside the viewport (left 202px, was -184px on live)",
+      "ok": true,
+      "detail": {
+        "left": 202,
+        "clippedLeftPx": 0,
+        "viewportWidth": 1024
+      }
+    },
+    {
+      "name": "[desktop-1024] menu does not overflow the right edge or the viewport",
+      "ok": true,
+      "detail": {
+        "right": 562,
+        "bottom": 708,
+        "vp": {
+          "width": 1024,
+          "height": 768
+        }
+      }
+    },
+    {
+      "name": "[desktop-1024] no row text is cut off on the left",
+      "ok": true,
+      "detail": {
+        "menuLeft": 202,
+        "firstRowTextLeft": 217,
+        "firstRowTextRight": 379.609375,
+        "firstRow": "deepseek/deepseek-flash"
+      }
+    },
+    {
+      "name": "[desktop-1024] menu content is not horizontally scrolled or clipped away",
+      "ok": true,
+      "detail": {
+        "menu": 0,
+        "list": 0,
+        "document": 0,
+        "body": 0
+      }
+    },
+    {
+      "name": "[desktop-1024] nothing paints over the menu's left column",
+      "ok": true,
+      "detail": [
+        {
+          "x": 206,
+          "y": 369,
+          "inside": true
+        },
+        {
+          "x": 382,
+          "y": 531,
+          "inside": true
+        },
+        {
+          "x": 206,
+          "y": 694,
+          "inside": true
+        }
+      ]
+    },
+    {
+      "name": "[desktop-1024] chip shows a model name, not just the tier",
+      "ok": true,
+      "detail": {
+        "text": "Auto · DeepSeek V4.1 Flash 1017",
+        "title": "Auto · DeepSeek V4.1 Flash 1017 · deepseek/deepseek-flash",
+        "ariaLabel": "模型选择器：Auto · DeepSeek V4.1 Flash 1017（deepseek/deepseek-flash）"
+      }
+    },
+    {
+      "name": "[desktop-1024] chip title/aria carry the full provider/model id",
+      "ok": true,
+      "detail": {
+        "active": "deepseek/deepseek-flash",
+        "title": "Auto · DeepSeek V4.1 Flash 1017 · deepseek/deepseek-flash",
+        "ariaLabel": "模型选择器：Auto · DeepSeek V4.1 Flash 1017（deepseek/deepseek-flash）"
+      }
+    },
+    {
+      "name": "[desktop-1024] no two rows share the same name",
+      "ok": true,
+      "detail": {
+        "duplicates": [],
+        "rowCount": 4
+      }
+    },
+    {
+      "name": "[desktop-1024] \"claude opus 4.5\" yields one row (dotted/dashed spellings folded)",
+      "ok": true,
+      "detail": [
+        {
+          "id": "anthropic/claude-opus-4-5",
+          "text": "Claude Opus 4.5 (latest)+2"
+        }
+      ]
+    },
+    {
+      "name": "[desktop-1024] picking a model closes the menu and names it on the chip",
+      "ok": true,
+      "detail": {
+        "menuOpen": false,
+        "text": "Claude Opus 4.5 (latest)",
+        "title": "Claude Opus 4.5 (latest) · anthropic/claude-opus-4-5",
+        "stored": "anthropic/claude-opus-4-5"
+      }
+    },
+    {
+      "name": "[desktop-1024-reopen] menu starts inside the viewport (left 202px, was -184px on live)",
+      "ok": true,
+      "detail": {
+        "left": 202,
+        "clippedLeftPx": 0,
+        "viewportWidth": 1024
+      }
+    },
+    {
+      "name": "[desktop-1024-reopen] menu does not overflow the right edge or the viewport",
+      "ok": true,
+      "detail": {
+        "right": 562,
+        "bottom": 708,
+        "vp": {
+          "width": 1024,
+          "height": 768
+        }
+      }
+    },
+    {
+      "name": "[desktop-1024-reopen] no row text is cut off on the left",
+      "ok": true,
+      "detail": {
+        "menuLeft": 202,
+        "firstRowTextLeft": 217,
+        "firstRowTextRight": 365.09375,
+        "firstRow": "anthropic/claude-opus-4-5"
+      }
+    },
+    {
+      "name": "[desktop-1024-reopen] menu content is not horizontally scrolled or clipped away",
+      "ok": true,
+      "detail": {
+        "menu": 0,
+        "list": 0,
+        "document": 0,
+        "body": 0
+      }
+    },
+    {
+      "name": "[desktop-1024-reopen] nothing paints over the menu's left column",
+      "ok": true,
+      "detail": [
+        {
+          "x": 206,
+          "y": 282,
+          "inside": true
+        },
+        {
+          "x": 382,
+          "y": 488,
+          "inside": true
+        },
+        {
+          "x": 206,
+          "y": 694,
+          "inside": true
+        }
+      ]
+    },
+    {
+      "name": "[desktop-1024-reopen] chip shows a model name, not just the tier",
+      "ok": true,
+      "detail": {
+        "text": "Claude Opus 4.5 (latest)",
+        "title": "Claude Opus 4.5 (latest) · anthropic/claude-opus-4-5",
+        "ariaLabel": "模型选择器：Claude Opus 4.5 (latest)（anthropic/claude-opus-4-5）"
+      }
+    },
+    {
+      "name": "[desktop-1024-reopen] chip title/aria carry the full provider/model id",
+      "ok": true,
+      "detail": {
+        "active": "anthropic/claude-opus-4-5",
+        "title": "Claude Opus 4.5 (latest) · anthropic/claude-opus-4-5",
+        "ariaLabel": "模型选择器：Claude Opus 4.5 (latest)（anthropic/claude-opus-4-5）"
+      }
+    },
+    {
+      "name": "[desktop-1024] survives a live resize to 540px without clipping",
+      "ok": true,
+      "detail": {
+        "left": 10,
+        "right": 370,
+        "clippedLeftPx": 0
+      }
+    },
+    {
+      "name": "[desktop-1024] Escape still closes the picker",
+      "ok": true,
+      "detail": {
+        "menuOpen": false
+      }
+    },
+    {
+      "name": "[tablet-820] picker opened",
+      "ok": true,
+      "detail": {
+        "rows": 4
+      }
+    },
+    {
+      "name": "[tablet-820] menu starts inside the viewport (left 202px, was -184px on live)",
+      "ok": true,
+      "detail": {
+        "left": 202,
+        "clippedLeftPx": 0,
+        "viewportWidth": 820
+      }
+    },
+    {
+      "name": "[tablet-820] menu does not overflow the right edge or the viewport",
+      "ok": true,
+      "detail": {
+        "right": 562,
+        "bottom": 640,
+        "vp": {
+          "width": 820,
+          "height": 700
+        }
+      }
+    },
+    {
+      "name": "[tablet-820] no row text is cut off on the left",
+      "ok": true,
+      "detail": {
+        "menuLeft": 202,
+        "firstRowTextLeft": 217,
+        "firstRowTextRight": 379.609375,
+        "firstRow": "deepseek/deepseek-flash"
+      }
+    },
+    {
+      "name": "[tablet-820] menu content is not horizontally scrolled or clipped away",
+      "ok": true,
+      "detail": {
+        "menu": 0,
+        "list": 0,
+        "document": 0,
+        "body": 0
+      }
+    },
+    {
+      "name": "[tablet-820] nothing paints over the menu's left column",
+      "ok": true,
+      "detail": [
+        {
+          "x": 206,
+          "y": 301,
+          "inside": true
+        },
+        {
+          "x": 382,
+          "y": 463,
+          "inside": true
+        },
+        {
+          "x": 206,
+          "y": 626,
+          "inside": true
+        }
+      ]
+    },
+    {
+      "name": "[tablet-820] chip shows a model name, not just the tier",
+      "ok": true,
+      "detail": {
+        "text": "Auto · DeepSeek V4.1 Flash 1017",
+        "title": "Auto · DeepSeek V4.1 Flash 1017 · deepseek/deepseek-flash",
+        "ariaLabel": "模型选择器：Auto · DeepSeek V4.1 Flash 1017（deepseek/deepseek-flash）"
+      }
+    },
+    {
+      "name": "[tablet-820] chip title/aria carry the full provider/model id",
+      "ok": true,
+      "detail": {
+        "active": "deepseek/deepseek-flash",
+        "title": "Auto · DeepSeek V4.1 Flash 1017 · deepseek/deepseek-flash",
+        "ariaLabel": "模型选择器：Auto · DeepSeek V4.1 Flash 1017（deepseek/deepseek-flash）"
+      }
+    },
+    {
+      "name": "[tablet-820] no two rows share the same name",
+      "ok": true,
+      "detail": {
+        "duplicates": [],
+        "rowCount": 4
+      }
+    },
+    {
+      "name": "[tablet-820] \"claude opus 4.5\" yields one row (dotted/dashed spellings folded)",
+      "ok": true,
+      "detail": [
+        {
+          "id": "anthropic/claude-opus-4-5",
+          "text": "Claude Opus 4.5 (latest)+2"
+        }
+      ]
+    },
+    {
+      "name": "[tablet-820] picking a model closes the menu and names it on the chip",
+      "ok": true,
+      "detail": {
+        "menuOpen": false,
+        "text": "Claude Opus 4.5 (latest)",
+        "title": "Claude Opus 4.5 (latest) · anthropic/claude-opus-4-5",
+        "stored": "anthropic/claude-opus-4-5"
+      }
+    },
+    {
+      "name": "[tablet-820-reopen] menu starts inside the viewport (left 202px, was -184px on live)",
+      "ok": true,
+      "detail": {
+        "left": 202,
+        "clippedLeftPx": 0,
+        "viewportWidth": 820
+      }
+    },
+    {
+      "name": "[tablet-820-reopen] menu does not overflow the right edge or the viewport",
+      "ok": true,
+      "detail": {
+        "right": 562,
+        "bottom": 640,
+        "vp": {
+          "width": 820,
+          "height": 700
+        }
+      }
+    },
+    {
+      "name": "[tablet-820-reopen] no row text is cut off on the left",
+      "ok": true,
+      "detail": {
+        "menuLeft": 202,
+        "firstRowTextLeft": 217,
+        "firstRowTextRight": 365.09375,
+        "firstRow": "anthropic/claude-opus-4-5"
+      }
+    },
+    {
+      "name": "[tablet-820-reopen] menu content is not horizontally scrolled or clipped away",
+      "ok": true,
+      "detail": {
+        "menu": 0,
+        "list": 0,
+        "document": 0,
+        "body": 0
+      }
+    },
+    {
+      "name": "[tablet-820-reopen] nothing paints over the menu's left column",
+      "ok": true,
+      "detail": [
+        {
+          "x": 206,
+          "y": 214,
+          "inside": true
+        },
+        {
+          "x": 382,
+          "y": 420,
+          "inside": true
+        },
+        {
+          "x": 206,
+          "y": 626,
+          "inside": true
+        }
+      ]
+    },
+    {
+      "name": "[tablet-820-reopen] chip shows a model name, not just the tier",
+      "ok": true,
+      "detail": {
+        "text": "Claude Opus 4.5 (latest)",
+        "title": "Claude Opus 4.5 (latest) · anthropic/claude-opus-4-5",
+        "ariaLabel": "模型选择器：Claude Opus 4.5 (latest)（anthropic/claude-opus-4-5）"
+      }
+    },
+    {
+      "name": "[tablet-820-reopen] chip title/aria carry the full provider/model id",
+      "ok": true,
+      "detail": {
+        "active": "anthropic/claude-opus-4-5",
+        "title": "Claude Opus 4.5 (latest) · anthropic/claude-opus-4-5",
+        "ariaLabel": "模型选择器：Claude Opus 4.5 (latest)（anthropic/claude-opus-4-5）"
+      }
+    },
+    {
+      "name": "[tablet-820] survives a live resize to 540px without clipping",
+      "ok": true,
+      "detail": {
+        "left": 10,
+        "right": 370,
+        "clippedLeftPx": 0
+      }
+    },
+    {
+      "name": "[tablet-820] Escape still closes the picker",
+      "ok": true,
+      "detail": {
+        "menuOpen": false
+      }
+    },
+    {
+      "name": "[narrow-540] picker opened",
+      "ok": true,
+      "detail": {
+        "rows": 4
+      }
+    },
+    {
+      "name": "[narrow-540] menu starts inside the viewport (left 10px, was -184px on live)",
+      "ok": true,
+      "detail": {
+        "left": 10,
+        "clippedLeftPx": 0,
+        "viewportWidth": 540
+      }
+    },
+    {
+      "name": "[narrow-540] menu does not overflow the right edge or the viewport",
+      "ok": true,
+      "detail": {
+        "right": 370,
+        "bottom": 664,
+        "vp": {
+          "width": 540,
+          "height": 720
+        }
+      }
+    },
+    {
+      "name": "[narrow-540] no row text is cut off on the left",
+      "ok": true,
+      "detail": {
+        "menuLeft": 10,
+        "firstRowTextLeft": 25,
+        "firstRowTextRight": 187.609375,
+        "firstRow": "deepseek/deepseek-flash"
+      }
+    },
+    {
+      "name": "[narrow-540] menu content is not horizontally scrolled or clipped away",
+      "ok": true,
+      "detail": {
+        "menu": 0,
+        "list": 0,
+        "document": 0,
+        "body": 0
+      }
+    },
+    {
+      "name": "[narrow-540] nothing paints over the menu's left column",
+      "ok": true,
+      "detail": [
+        {
+          "x": 14,
+          "y": 325,
+          "inside": true
+        },
+        {
+          "x": 190,
+          "y": 487,
+          "inside": true
+        },
+        {
+          "x": 14,
+          "y": 650,
+          "inside": true
+        }
+      ]
+    },
+    {
+      "name": "[narrow-540] chip shows a model name, not just the tier",
+      "ok": true,
+      "detail": {
+        "text": "Auto · DeepSeek V4.1 Flash 1017",
+        "title": "Auto · DeepSeek V4.1 Flash 1017 · deepseek/deepseek-flash",
+        "ariaLabel": "模型选择器：Auto · DeepSeek V4.1 Flash 1017（deepseek/deepseek-flash）"
+      }
+    },
+    {
+      "name": "[narrow-540] chip title/aria carry the full provider/model id",
+      "ok": true,
+      "detail": {
+        "active": "deepseek/deepseek-flash",
+        "title": "Auto · DeepSeek V4.1 Flash 1017 · deepseek/deepseek-flash",
+        "ariaLabel": "模型选择器：Auto · DeepSeek V4.1 Flash 1017（deepseek/deepseek-flash）"
+      }
+    },
+    {
+      "name": "[narrow-540] no two rows share the same name",
+      "ok": true,
+      "detail": {
+        "duplicates": [],
+        "rowCount": 4
+      }
+    },
+    {
+      "name": "[narrow-540] \"claude opus 4.5\" yields one row (dotted/dashed spellings folded)",
+      "ok": true,
+      "detail": [
+        {
+          "id": "anthropic/claude-opus-4-5",
+          "text": "Claude Opus 4.5 (latest)+2"
+        }
+      ]
+    },
+    {
+      "name": "[narrow-540] picking a model closes the menu and names it on the chip",
+      "ok": true,
+      "detail": {
+        "menuOpen": false,
+        "text": "Claude Opus 4.5 (latest)",
+        "title": "Claude Opus 4.5 (latest) · anthropic/claude-opus-4-5",
+        "stored": "anthropic/claude-opus-4-5"
+      }
+    },
+    {
+      "name": "[narrow-540-reopen] menu starts inside the viewport (left 10px, was -184px on live)",
+      "ok": true,
+      "detail": {
+        "left": 10,
+        "clippedLeftPx": 0,
+        "viewportWidth": 540
+      }
+    },
+    {
+      "name": "[narrow-540-reopen] menu does not overflow the right edge or the viewport",
+      "ok": true,
+      "detail": {
+        "right": 370,
+        "bottom": 664,
+        "vp": {
+          "width": 540,
+          "height": 720
+        }
+      }
+    },
+    {
+      "name": "[narrow-540-reopen] no row text is cut off on the left",
+      "ok": true,
+      "detail": {
+        "menuLeft": 10,
+        "firstRowTextLeft": 25,
+        "firstRowTextRight": 173.09375,
+        "firstRow": "anthropic/claude-opus-4-5"
+      }
+    },
+    {
+      "name": "[narrow-540-reopen] menu content is not horizontally scrolled or clipped away",
+      "ok": true,
+      "detail": {
+        "menu": 0,
+        "list": 0,
+        "document": 0,
+        "body": 0
+      }
+    },
+    {
+      "name": "[narrow-540-reopen] nothing paints over the menu's left column",
+      "ok": true,
+      "detail": [
+        {
+          "x": 14,
+          "y": 238,
+          "inside": true
+        },
+        {
+          "x": 190,
+          "y": 444,
+          "inside": true
+        },
+        {
+          "x": 14,
+          "y": 650,
+          "inside": true
+        }
+      ]
+    },
+    {
+      "name": "[narrow-540-reopen] chip shows a model name, not just the tier",
+      "ok": true,
+      "detail": {
+        "text": "Claude Opus 4.5 (latest)",
+        "title": "Claude Opus 4.5 (latest) · anthropic/claude-opus-4-5",
+        "ariaLabel": "模型选择器：Claude Opus 4.5 (latest)（anthropic/claude-opus-4-5）"
+      }
+    },
+    {
+      "name": "[narrow-540-reopen] chip title/aria carry the full provider/model id",
+      "ok": true,
+      "detail": {
+        "active": "anthropic/claude-opus-4-5",
+        "title": "Claude Opus 4.5 (latest) · anthropic/claude-opus-4-5",
+        "ariaLabel": "模型选择器：Claude Opus 4.5 (latest)（anthropic/claude-opus-4-5）"
+      }
+    },
+    {
+      "name": "[narrow-540] survives a live resize to 540px without clipping",
+      "ok": true,
+      "detail": {
+        "left": 10,
+        "right": 370,
+        "clippedLeftPx": 0
+      }
+    },
+    {
+      "name": "[narrow-540] Escape still closes the picker",
+      "ok": true,
+      "detail": {
+        "menuOpen": false
+      }
+    },
+    {
+      "name": "[phone-390] picker opened",
+      "ok": true,
+      "detail": {
+        "rows": 4
+      }
+    },
+    {
+      "name": "[phone-390] menu starts inside the viewport (left 10px, was -184px on live)",
+      "ok": true,
+      "detail": {
+        "left": 10,
+        "clippedLeftPx": 0,
+        "viewportWidth": 390
+      }
+    },
+    {
+      "name": "[phone-390] menu does not overflow the right edge or the viewport",
+      "ok": true,
+      "detail": {
+        "right": 370,
+        "bottom": 644,
+        "vp": {
+          "width": 390,
+          "height": 700
+        }
+      }
+    },
+    {
+      "name": "[phone-390] no row text is cut off on the left",
+      "ok": true,
+      "detail": {
+        "menuLeft": 10,
+        "firstRowTextLeft": 25,
+        "firstRowTextRight": 187.609375,
+        "firstRow": "deepseek/deepseek-flash"
+      }
+    },
+    {
+      "name": "[phone-390] menu content is not horizontally scrolled or clipped away",
+      "ok": true,
+      "detail": {
+        "menu": 0,
+        "list": 0,
+        "document": 0,
+        "body": 0
+      }
+    },
+    {
+      "name": "[phone-390] nothing paints over the menu's left column",
+      "ok": true,
+      "detail": [
+        {
+          "x": 14,
+          "y": 305,
+          "inside": true
+        },
+        {
+          "x": 190,
+          "y": 467,
+          "inside": true
+        },
+        {
+          "x": 14,
+          "y": 630,
+          "inside": true
+        }
+      ]
+    },
+    {
+      "name": "[phone-390] chip shows a model name, not just the tier",
+      "ok": true,
+      "detail": {
+        "text": "Auto · DeepSeek V4.1 Flash 1017",
+        "title": "Auto · DeepSeek V4.1 Flash 1017 · deepseek/deepseek-flash",
+        "ariaLabel": "模型选择器：Auto · DeepSeek V4.1 Flash 1017（deepseek/deepseek-flash）"
+      }
+    },
+    {
+      "name": "[phone-390] chip title/aria carry the full provider/model id",
+      "ok": true,
+      "detail": {
+        "active": "deepseek/deepseek-flash",
+        "title": "Auto · DeepSeek V4.1 Flash 1017 · deepseek/deepseek-flash",
+        "ariaLabel": "模型选择器：Auto · DeepSeek V4.1 Flash 1017（deepseek/deepseek-flash）"
+      }
+    },
+    {
+      "name": "[phone-390] no two rows share the same name",
+      "ok": true,
+      "detail": {
+        "duplicates": [],
+        "rowCount": 4
+      }
+    },
+    {
+      "name": "[phone-390] \"claude opus 4.5\" yields one row (dotted/dashed spellings folded)",
+      "ok": true,
+      "detail": [
+        {
+          "id": "anthropic/claude-opus-4-5",
+          "text": "Claude Opus 4.5 (latest)+2"
+        }
+      ]
+    },
+    {
+      "name": "[phone-390] picking a model closes the menu and names it on the chip",
+      "ok": true,
+      "detail": {
+        "menuOpen": false,
+        "text": "Claude Opus 4.5 (latest)",
+        "title": "Claude Opus 4.5 (latest) · anthropic/claude-opus-4-5",
+        "stored": "anthropic/claude-opus-4-5"
+      }
+    },
+    {
+      "name": "[phone-390-reopen] menu starts inside the viewport (left 10px, was -184px on live)",
+      "ok": true,
+      "detail": {
+        "left": 10,
+        "clippedLeftPx": 0,
+        "viewportWidth": 390
+      }
+    },
+    {
+      "name": "[phone-390-reopen] menu does not overflow the right edge or the viewport",
+      "ok": true,
+      "detail": {
+        "right": 370,
+        "bottom": 644,
+        "vp": {
+          "width": 390,
+          "height": 700
+        }
+      }
+    },
+    {
+      "name": "[phone-390-reopen] no row text is cut off on the left",
+      "ok": true,
+      "detail": {
+        "menuLeft": 10,
+        "firstRowTextLeft": 25,
+        "firstRowTextRight": 173.09375,
+        "firstRow": "anthropic/claude-opus-4-5"
+      }
+    },
+    {
+      "name": "[phone-390-reopen] menu content is not horizontally scrolled or clipped away",
+      "ok": true,
+      "detail": {
+        "menu": 0,
+        "list": 0,
+        "document": 0,
+        "body": 0
+      }
+    },
+    {
+      "name": "[phone-390-reopen] nothing paints over the menu's left column",
+      "ok": true,
+      "detail": [
+        {
+          "x": 14,
+          "y": 218,
+          "inside": true
+        },
+        {
+          "x": 190,
+          "y": 424,
+          "inside": true
+        },
+        {
+          "x": 14,
+          "y": 630,
+          "inside": true
+        }
+      ]
+    },
+    {
+      "name": "[phone-390-reopen] chip shows a model name, not just the tier",
+      "ok": true,
+      "detail": {
+        "text": "Claude Opus 4.5 (latest)",
+        "title": "Claude Opus 4.5 (latest) · anthropic/claude-opus-4-5",
+        "ariaLabel": "模型选择器：Claude Opus 4.5 (latest)（anthropic/claude-opus-4-5）"
+      }
+    },
+    {
+      "name": "[phone-390-reopen] chip title/aria carry the full provider/model id",
+      "ok": true,
+      "detail": {
+        "active": "anthropic/claude-opus-4-5",
+        "title": "Claude Opus 4.5 (latest) · anthropic/claude-opus-4-5",
+        "ariaLabel": "模型选择器：Claude Opus 4.5 (latest)（anthropic/claude-opus-4-5）"
+      }
+    },
+    {
+      "name": "[phone-390] survives a live resize to 540px without clipping",
+      "ok": true,
+      "detail": {
+        "left": 10,
+        "right": 370,
+        "clippedLeftPx": 0
+      }
+    },
+    {
+      "name": "[phone-390] Escape still closes the picker",
+      "ok": true,
+      "detail": {
+        "menuOpen": false
+      }
+    },
+    {
+      "name": "[narrow-540x420] menu flips into the viewport instead of clipping",
+      "ok": true,
+      "detail": {
+        "menu": {
+          "left": 10,
+          "right": 370,
+          "top": 10.8125,
+          "bottom": 364,
+          "width": 360,
+          "height": 353.1875
+        },
+        "clippedLeftPx": 0
+      }
+    }
+  ],
+  "shots": [
+    "/tmp/lane-oa-picker-clip-v2/shots/desktop-1440-open.png",
+    "/tmp/lane-oa-picker-clip-v2/shots/desktop-1440-picked.png",
+    "/tmp/lane-oa-picker-clip-v2/shots/desktop-1440-resized-540.png",
+    "/tmp/lane-oa-picker-clip-v2/shots/desktop-1280-open.png",
+    "/tmp/lane-oa-picker-clip-v2/shots/desktop-1280-picked.png",
+    "/tmp/lane-oa-picker-clip-v2/shots/desktop-1280-resized-540.png",
+    "/tmp/lane-oa-picker-clip-v2/shots/desktop-1024-open.png",
+    "/tmp/lane-oa-picker-clip-v2/shots/desktop-1024-picked.png",
+    "/tmp/lane-oa-picker-clip-v2/shots/desktop-1024-resized-540.png",
+    "/tmp/lane-oa-picker-clip-v2/shots/tablet-820-open.png",
+    "/tmp/lane-oa-picker-clip-v2/shots/tablet-820-picked.png",
+    "/tmp/lane-oa-picker-clip-v2/shots/tablet-820-resized-540.png",
+    "/tmp/lane-oa-picker-clip-v2/shots/narrow-540-open.png",
+    "/tmp/lane-oa-picker-clip-v2/shots/narrow-540-picked.png",
+    "/tmp/lane-oa-picker-clip-v2/shots/narrow-540-resized-540.png",
+    "/tmp/lane-oa-picker-clip-v2/shots/phone-390-open.png",
+    "/tmp/lane-oa-picker-clip-v2/shots/phone-390-picked.png",
+    "/tmp/lane-oa-picker-clip-v2/shots/phone-390-resized-540.png",
+    "/tmp/lane-oa-picker-clip-v2/shots/narrow-540x420-open.png"
+  ]
+}
