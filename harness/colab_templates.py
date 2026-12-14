@@ -162,6 +162,9 @@ EXECUTOR_MANIFESTS = @@EXECUTOR_MANIFESTS@@
 EXECUTOR_PROFILE = @@EXECUTOR_PROFILE@@
 EXECUTOR_STATE_DIR = @@EXECUTOR_STATE_DIR@@
 EXECUTOR_ARTIFACTS_ENABLED = @@EXECUTOR_ARTIFACTS_ENABLED@@
+# 配置**实际读取源**（控制面 resolve 结果：path/source/fallback/overlay_root）：
+# 只随证据落盘（state.json + evidence.json），不参与装载语义。
+EXECUTOR_CONFIG_ORIGIN = @@EXECUTOR_CONFIG_ORIGIN@@
 # 随 bootstrap 下发的 MCP stdio 代理源码（文件名 → 文本）：远程 MCP 的凭据
 # 由控制面 broker 托管，租约侧只拿到 capability；代理只做 stdio↔HTTP 转发。
 MCP_PROXY_SOURCES = @@MCP_PROXY_SOURCES@@
@@ -1142,6 +1145,8 @@ def _executor_loader():
         EXECUTOR_CONFIG,
         config_dir=EXECUTOR_STATE_DIR,
         manifests=EXECUTOR_MANIFESTS,
+        # 证据用：这条租约的配置到底是从哪个路径/来源读的。
+        origin=EXECUTOR_CONFIG_ORIGIN,
     )
 
 

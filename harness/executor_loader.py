@@ -38,7 +38,18 @@ DEFAULT_RUNTIME_SUBDIR = "executor"
 DEFAULT_OVERLAY_DIR_NAME = "manifests"
 DEFAULT_STATE_DIR = "/work/.executor"
 STATE_FILE_NAME = "state.json"
+#: 证据落盘文件：与 state.json **同目录**（最小改动），内容是 ``EVIDENCE_MARKER``
+#: 那行 stdout 的 payload（profile + units）加装载现场元数据（配置实际读取路径/
+#: 来源、profile、时间戳、manifest 读取方式）。落盘只为复验：loader 从不读回它。
+EVIDENCE_FILE_NAME = "evidence.json"
+EVIDENCE_VERSION = 1
+#: 配置**快照**文件名。刻意不叫 ``executor.yaml``：state 目录里的同名副本会被
+#: 事后审计误当成配置读取源（4883 核查踩过：副本无 foresight profile 却在读）。
+#: 真正的读取源见证据里的 ``config_path`` / ``config_source``。
+CONFIG_SNAPSHOT_NAME = "executor.snapshot.json"
 EVIDENCE_MARKER = "__EXECUTOR_UNITS__"
+#: 证据落盘结果的旁路证据行（成功给路径，失败给原因；失败不阻断 bootstrap）。
+EVIDENCE_PERSIST_MARKER = "__EXECUTOR_EVIDENCE__"
 CACHE_EVIDENCE_MARKER = "__EXECUTOR_CACHE__"
 WARMUP_EVIDENCE_MARKER = "__EXECUTOR_WARMUP__"
 
@@ -729,7 +740,113 @@ def _atomic_write_text(path: Path, text: str, *, mode: int = 0o600) -> None:
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(text, encoding="utf-8")
     os.chmod(tmp, mode)
-    os.replace(tmp, path)
+    try:
+        os.replace(tmp, path)
+    except OSError:
+        # 提交失败时清掉半成品：state/证据目录不该留 ``*.tmp`` 垃圾（也不该
+        # 让下一个读者把 .tmp 误当产物）。异常语义不变，仍然上抛。
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _iso_utc(ts: float | int) -> str:
+    """证据里的可读时间戳（UTC，秒级）；epoch 仍单独留一份给机器。"""
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(ts)))
+
+
+def normalize_origin(origin: Any) -> dict[str, Any]:
+    """归一配置来源元数据（``resolve_executor_config_path`` 的结果）。
+
+    租约侧拿到的是**嵌入**的配置文本，本身不携带来源；来源由控制面随 bootstrap
+    下发。老模板/裸调用可能给空串或已经渲染成 ``''``，一律归一成空映射，绝不让
+    证据字段把装载打挂。
+    """
+    if isinstance(origin, dict):
+        return {
+            key: origin[key]
+            for key in ("path", "source", "fallback", "overlay_root")
+            if origin.get(key) not in (None, "", [])
+        }
+    text = str(origin or "").strip()
+    return {"path": text} if text else {}
+
+
+def _persist_evidence(
+    path: Path, doc: dict[str, Any], *, emit: Callable[[str], None] = print
+) -> tuple[bool, str]:
+    """原子落盘证据；**任何失败都不阻断 bootstrap**（只降级为证据行告警）。
+
+    为什么必须不阻断：证据是复验用的旁路产物，装不上单元才是租约的真故障；
+    一个只读/满盘的 state 目录不该把整条租约打挂。
+    """
+    try:
+        _atomic_write_text(
+            path, json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+        )
+    except Exception as exc:  # noqa: BLE001 —— 证据失败绝不冒泡
+        error = f"{type(exc).__name__}: {str(exc)[:180]}"
+        try:
+            emit(EVIDENCE_PERSIST_MARKER + " " + json.dumps(
+                {"ok": False, "path": str(path), "error": error}, sort_keys=True
+            ))
+        except Exception:  # noqa: BLE001 —— emit 本身也可能坏（管道断开）
+            pass
+        return False, error
+    emit(EVIDENCE_PERSIST_MARKER + " " + json.dumps(
+        {"ok": True, "path": str(path)}, sort_keys=True
+    ))
+    return True, ""
+
+
+def drop_legacy_config_copy(config_dir: str | Path, *, read_source: str = "") -> bool:
+    """删掉旧版 loader 落在 state 目录里的 ``executor.yaml`` 副本（历史误导源）。
+
+    为什么删而不是标注：那份副本**从来没有读取方**（``_read`` 只解析 manifest 键；
+    运行时配置在 ``~/.config/colab-lab/executor/executor.yaml``，是另一个路径），
+    却会随控制面配置演进变成 stale 快照——4883 核查就把它当成了配置在读。改名为
+    ``executor.snapshot.json`` 只能防将来，已存在的副本必须清掉才不会继续误导。
+
+    三道防护（宁可留着也不误删）：
+
+    1. ``legacy`` 就是本次配置读取源（同路径）时不动；
+    2. 目录必须看得出是**装载器自己的 state 目录**（已有 state.json / units/ 或就是
+       ``DEFAULT_STATE_DIR``）——旧副本只能是上一次 ``install`` 留下的，它必然同时
+       写过 state.json；仓库根这类“配置目录”不满足；
+    3. 内容必须是配置 dump 形态（JSON 映射且带 profiles），否则不动。
+
+    任何失败只返回 False，绝不影响装载。
+    """
+    root = Path(config_dir)
+    legacy = root / DEFAULT_CONFIG_NAME
+    try:
+        if not legacy.is_file():
+            return False
+        if read_source:
+            try:
+                if Path(read_source).expanduser().resolve() == legacy.resolve():
+                    return False
+            except OSError:
+                return False
+        loader_owned = (
+            str(root) == str(DEFAULT_STATE_DIR)
+            or (root / STATE_FILE_NAME).is_file()
+            or (root / "units").is_dir()
+        )
+        if not loader_owned:
+            return False
+        try:
+            doc = json.loads(legacy.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        if not isinstance(doc, dict) or "profiles" not in doc:
+            return False
+        legacy.unlink()
+        return True
+    except OSError:
+        return False
 
 
 class ExecutorLoader:
@@ -742,14 +859,31 @@ class ExecutorLoader:
         config_dir: str | Path = DEFAULT_STATE_DIR,
         manifests: dict[str, Any] | None = None,
         overlay_dir: str | Path = "",
+        origin: dict[str, Any] | str | None = None,
     ) -> None:
         raw = load_config(config) if isinstance(config, str) else config
         assert_no_credentials(raw)
         self.config = raw
+        #: 配置原文（证据里的 sha256 就取这份；dict 形态没有原文字节，退回归一化 JSON）。
+        self.config_text = (
+            config if isinstance(config, str)
+            else json.dumps(config, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+        )
         self.config_dir = Path(config_dir)
         self.manifests = manifests or {"files": {}, "dirs": {}}
         #: 本地（未嵌入）解析时的运行时 overlay：同相对路径优先于 config_dir。
         self.overlay_dir = Path(overlay_dir) if overlay_dir else None
+        #: 配置**实际来源**（控制面 resolve 结果）：只进证据，不参与解析逻辑。
+        self.origin = normalize_origin(origin)
+        #: 本次装载真实读过的配置/manifest：``{key, via, path}``，只进证据。
+        self.read_paths: list[dict[str, str]] = []
+
+    @property
+    def config_sha256(self) -> str:
+        return hashlib.sha256(self.config_text.encode("utf-8")).hexdigest()
+
+    def _record_read(self, key: str, via: str, path: str = "") -> None:
+        self.read_paths.append({"key": str(key), "via": via, "path": str(path)})
 
     def select(self, profile: str = "") -> dict[str, Any]:
         name = str(profile or self.config.get("default_profile") or "")
@@ -773,8 +907,11 @@ class ExecutorLoader:
         key = str(rel)
         embedded = (self.manifests.get("files") or {}).get(key)
         if embedded is not None:
+            self._record_read(key, "embedded")
             return embedded
-        return self._local_path(key).read_text(encoding="utf-8")
+        path = self._local_path(key)
+        self._record_read(key, "file", str(path))
+        return path.read_text(encoding="utf-8")
 
     def resolve(self, profile: dict[str, Any], skip_sections: Sequence[str] = ()) -> list[dict[str, Any]]:
         """展开 profile 里的 manifest。
@@ -804,9 +941,11 @@ class ExecutorLoader:
                     embedded_dir = (self.manifests.get("dirs") or {}).get(skill_dir) or {}
                     skill_text = embedded_dir.get("SKILL.md")
                     if skill_text is None:
-                        skill_text = (self._local_path(skill_dir) / "SKILL.md").read_text(
-                            encoding="utf-8"
-                        )
+                        skill_path = self._local_path(skill_dir) / "SKILL.md"
+                        self._record_read(skill_dir, "file", str(skill_path))
+                        skill_text = skill_path.read_text(encoding="utf-8")
+                    else:
+                        self._record_read(skill_dir, "embedded")
                     doc = load_skill_manifest(skill_text, dir_key=skill_dir)
                     doc.update({k: v for k, v in entry.items() if k != "dir"})
                     merged = doc
@@ -854,6 +993,8 @@ class ExecutorLoader:
         warmup: bool = False,
     ) -> dict[str, Any]:
         """按 profile 顺序安装单元；单单元失败只降级，fatal 单元单独上报。"""
+        # 证据只记本次装载的读取：先清账，再 resolve（读取都发生在 resolve 里）。
+        self.read_paths.clear()
         selected = self.select(profile)
         units = self.resolve(selected, skip_sections)
         installers = installers or {}
@@ -872,9 +1013,15 @@ class ExecutorLoader:
         facts.setdefault("npm_cache", paths["npm"])
         Path(paths["npm"]).mkdir(parents=True, exist_ok=True, mode=0o700)
 
-        # 配置副本随租约落盘：轮换/重建不因为控制面配置变更而丢 profile 语义。
+        # 旧版把配置副本写成 <state>/executor.yaml，那份文件没有任何读取方，
+        # stale 之后只误导审计（4883：副本无 foresight 却被当成在读）。现改为
+        # 显式的 snapshot 名字 + 清掉历史副本；真正的读取源记进证据。
+        legacy_copy_removed = drop_legacy_config_copy(
+            self.config_dir, read_source=str(self.origin.get("path") or "")
+        )
+        config_snapshot = state_file.parent / CONFIG_SNAPSHOT_NAME
         _atomic_write_text(
-            self.config_dir / DEFAULT_CONFIG_NAME,
+            config_snapshot,
             json.dumps(self.config, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
         )
 
@@ -971,6 +1118,18 @@ class ExecutorLoader:
             )
         cache_summary = _cache_summary(summaries, cache_key, paths)
         cache_stats = _merge_cache_stats(paths, cache_summary)
+        # —— 证据落盘（与 state.json 同目录）：stdout 那行的 payload + 装载现场 ——
+        evidence_path = state_file.parent / EVIDENCE_FILE_NAME
+        evidence = self._evidence_doc(
+            selected=selected,
+            summaries=summaries,
+            cache_key=cache_key,
+            state_file=state_file,
+            warmup=warmup,
+            config_snapshot=config_snapshot,
+            legacy_copy_removed=legacy_copy_removed,
+        )
+        evidence_ok, evidence_error = _persist_evidence(evidence_path, evidence, emit=emit)
         state = {
             "version": 1,
             "profile": selected["name"],
@@ -983,7 +1142,14 @@ class ExecutorLoader:
                       "stats_path": paths["stats"], "runs": cache_stats.get("runs", 1)},
             "skills_index": str(skills_root / SKILL_INDEX_FILE),
             "units": summaries,
+            # 证据指针：state.json 自己也能说清 profile 是怎么来的。
+            "config_path": str(self.origin.get("path") or ""),
+            "config_source": str(self.origin.get("source") or ""),
+            "evidence_path": str(evidence_path),
+            "evidence_ok": bool(evidence_ok),
         }
+        if not evidence_ok:
+            state["evidence_error"] = evidence_error
         _atomic_write_text(state_file, json.dumps(state, indent=2, sort_keys=True) + "\n")
         emit(EVIDENCE_MARKER + " " + json.dumps(
             {"profile": selected["name"], "units": summaries}, sort_keys=True
@@ -1006,6 +1172,70 @@ class ExecutorLoader:
             "cache": {**cache_summary, "key_dir": paths["key_dir"], "stats_path": paths["stats"]},
             "skills_index": state["skills_index"],
             "warmup": bool(warmup),
+            "config_path": state["config_path"],
+            "config_source": state["config_source"],
+            "evidence_path": str(evidence_path),
+            "evidence_ok": bool(evidence_ok),
+        }
+
+    def _evidence_doc(
+        self,
+        *,
+        selected: dict[str, Any],
+        summaries: list[dict[str, Any]],
+        cache_key: str,
+        state_file: Path,
+        warmup: bool,
+        config_snapshot: Path,
+        legacy_copy_removed: bool,
+    ) -> dict[str, Any]:
+        """证据文档：stdout ``__EXECUTOR_UNITS__`` 的 payload + 现场元数据。
+
+        复验要求（4883 → 本 lane）：新租约事后必须能核到单元清单、**配置实际读取
+        路径**、profile、时间戳，而不必回去翻 bootstrap stdout。因此这里同时写：
+
+        * ``config_path`` / ``config_source``：控制面 resolve 到的真读取源（
+          ``image`` / ``config-dir`` / ``env``，回退时是镜像配置）；
+        * ``manifests``：每个清单的真实来源（``embedded`` 随 bootstrap 下发 /
+          ``file`` 本地路径），说明租约并不读 state 目录里的任何配置副本；
+        * ``config_sha256``：配置内容指纹——profile 语义可被独立复算。
+        """
+        seen: set[str] = set()
+        manifests: list[dict[str, str]] = []
+        for item in self.read_paths:
+            key = str(item.get("key") or "")
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            manifests.append({
+                "key": key,
+                "via": str(item.get("via") or ""),
+                "path": str(item.get("path") or ""),
+            })
+        now = int(time.time())
+        return {
+            "version": EVIDENCE_VERSION,
+            "marker": EVIDENCE_MARKER,
+            "profile": selected["name"],
+            "default_profile": str(self.config.get("default_profile") or ""),
+            "default_model": str(selected.get("default_model") or ""),
+            "config_path": str(self.origin.get("path") or ""),
+            "config_source": str(self.origin.get("source") or ""),
+            "config_sha256": self.config_sha256,
+            "config_origin": dict(self.origin),
+            "config_dir": str(self.config_dir),
+            # 快照是旁路产物，**不是**读取源：审计别再从它推断配置。
+            "config_snapshot": str(config_snapshot),
+            "config_snapshot_is_read_source": False,
+            "legacy_config_copy_removed": bool(legacy_copy_removed),
+            "state_path": str(state_file),
+            "cache_key": cache_key,
+            "manifests": manifests,
+            "units": summaries,
+            "unit_count": len(summaries),
+            "warmup": bool(warmup),
+            "ts": now,
+            "ts_iso": _iso_utc(now),
         }
 
     def warmup(
