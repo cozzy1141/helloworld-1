@@ -22,6 +22,9 @@ type Server struct {
 	// Bundle is the Stage5 delegated bundle-push plane. Nil (the default) means
 	// the route does not exist at all.
 	Bundle *BundlePush
+	// Lease is the Stage6 lease-bootstrap issuance plane (admin socket only).
+	// Nil (the default) means /v1/lease/* is not registered.
+	Lease *LeaseIssuer
 
 	entries map[string]Entry
 }
@@ -42,6 +45,13 @@ func NewServer(store *Store, audit *AuditLog, entries map[string]Entry) *Server 
 // decision (config.bundle_push), and while it is off no route is registered.
 func (s *Server) EnableBundlePush(maxBytes int64) {
 	s.Bundle = NewBundlePush(s.Store, s.Audit, s.entries, maxBytes)
+}
+
+// EnableLeaseBootstrap mounts the Stage6 lease-bootstrap admin routes. Like the
+// bundle plane it is not enabled by NewServer: while it is off the admin socket
+// answers /v1/lease/* with the mux's 404 and no token can be minted for a lease.
+func (s *Server) EnableLeaseBootstrap() {
+	s.Lease = NewLeaseIssuer(s.Store, s.Audit, s.entries)
 }
 
 // DataHandler is what binds to 127.0.0.1:18996 (and via the tunnel to
@@ -86,6 +96,13 @@ func (s *Server) AdminHandler() http.Handler {
 	mux.HandleFunc("/v1/capability/list", s.handleList)
 	mux.HandleFunc("/v1/ai/key", s.handleAIKey)
 	mux.HandleFunc("/v1/ai/usage", s.handleAIUsage)
+	if s.Lease != nil {
+		// Stage6, explicit opt-in only. The admin plane stays a unix socket;
+		// disabling it removes the routes, not just the handlers.
+		mux.HandleFunc("/v1/lease/bootstrap", s.handleLeaseBootstrap)
+		mux.HandleFunc("/v1/lease/renew", s.handleLeaseRenew)
+		mux.HandleFunc("/v1/lease/end", s.handleLeaseEnd)
+	}
 	return mux
 }
 

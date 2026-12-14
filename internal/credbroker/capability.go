@@ -88,6 +88,14 @@ const (
 	// CodeUpstreamError is the data plane's "the far side failed" code. It is
 	// shared by every plane; it never carries the upstream's response text.
 	CodeUpstreamError DenialCode = "upstream-error"
+	// Stage6 (lease-scoped issuance at lease bootstrap). A lease capability is
+	// bound to one (lease, lane) pair for its whole life; renewal and end are
+	// only accepted from that pair, renewals are rate-limited and counted, and
+	// the sliding window can never pass the hard cap.
+	CodeLeaseMismatch    DenialCode = "lease-mismatch"
+	CodeRenewTooSoon     DenialCode = "renew-too-soon"
+	CodeRenewCapReached  DenialCode = "renew-cap-reached"
+	CodeLeaseScopeDenied DenialCode = "lease-scope-denied"
 )
 
 // Denial is a policy refusal. It carries no secret and no request body, only
@@ -175,6 +183,15 @@ type Capability struct {
 	RevokedAt    time.Time `json:"revoked_at,omitempty"`
 	RevokeReason string    `json:"revoke_reason,omitempty"`
 	Audience     string    `json:"aud"` // always "lane"; the admin plane has no token audience
+
+	// Stage6 lease-scoped lifecycle. LastRenewAt is the last accepted sliding
+	// renewal (zero for never-renewed tokens), RenewIntervalS is the minimum
+	// spacing between renewals and MaxRenews is the hard renewal count. All
+	// three are zero for tokens minted outside the lease-bootstrap path, which
+	// keeps Stage1-5 records byte-identical when re-saved.
+	LastRenewAt    time.Time `json:"last_renew_at,omitempty"`
+	RenewIntervalS int       `json:"renew_interval_s,omitempty"`
+	MaxRenews      int       `json:"max_renews,omitempty"`
 
 	// Kind selects the data plane ("git" or "ai"). Empty means "git" so
 	// POC-era capability files keep loading unchanged.
