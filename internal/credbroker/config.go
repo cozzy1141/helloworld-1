@@ -12,7 +12,8 @@ import (
 )
 
 // Entry is one upstream credential reference. The config file holds the
-// reference (env var name or file path), never the value itself.
+// reference (env var name, file path or keystore entry name), never the value
+// itself.
 type Entry struct {
 	Name      string `json:"name"`
 	Kind      string `json:"kind,omitempty"` // "git" (default), "ai" or "api"
@@ -21,11 +22,23 @@ type Entry struct {
 	TokenEnv  string `json:"token_env"`      // env var holding the upstream secret
 	TokenFile string `json:"token_file"`     // or a 0600 file holding it
 
+	// KeyRef names a keystore entry (see keystore.go). It is the preferred
+	// reference: the value is encrypted at rest, injected by the broker and
+	// never touches the lane or a loose file. It is only honoured when the
+	// broker was started with a keystore (config.keystore), so a config that
+	// does not use it behaves exactly as before.
+	KeyRef string `json:"key_ref,omitempty"`
+
 	// Headers is the generic-plane (Stage3) injection spec: which upstream
 	// headers the broker sets, and where each value comes from. It is only
 	// meaningful for kind=api; git and ai entries inject a fixed header shape
 	// instead. Values are resolved per request and never logged.
 	Headers []HeaderSpec `json:"headers,omitempty"`
+
+	// keys is the keystore this entry resolves key_ref against. It is bound at
+	// load time (Config.BindKeyStore / Server.SetKeyStore) and is never part of
+	// the JSON config.
+	keys *KeyStore
 }
 
 // HeaderSpec is one injected upstream header. Name is the header to set,
@@ -37,6 +50,7 @@ type HeaderSpec struct {
 	Format    string `json:"format,omitempty"`
 	TokenEnv  string `json:"token_env,omitempty"`
 	TokenFile string `json:"token_file,omitempty"`
+	KeyRef    string `json:"key_ref,omitempty"`
 }
 
 // SecretPlaceholder is the only template variable an injected header value may
@@ -80,6 +94,9 @@ func (h HeaderSpec) Validate(entryName string) error {
 	if strings.TrimSpace(h.TokenEnv) != "" && strings.TrimSpace(h.TokenFile) != "" {
 		return fmt.Errorf("cred-broker: entry %q: header %q has both token_env and token_file", entryName, name)
 	}
+	if strings.TrimSpace(h.KeyRef) != "" && (strings.TrimSpace(h.TokenEnv) != "" || strings.TrimSpace(h.TokenFile) != "") {
+		return fmt.Errorf("cred-broker: entry %q: header %q has both key_ref and an env/file reference", entryName, name)
+	}
 	return nil
 }
 
@@ -87,7 +104,9 @@ func (h HeaderSpec) Validate(entryName string) error {
 // back to the entry-level reference.
 func (e Entry) resolveHeaderSecret(h HeaderSpec) (string, error) {
 	src := e
-	if strings.TrimSpace(h.TokenEnv) != "" {
+	if strings.TrimSpace(h.KeyRef) != "" {
+		src.KeyRef, src.TokenEnv, src.TokenFile = h.KeyRef, "", ""
+	} else if strings.TrimSpace(h.TokenEnv) != "" {
 		src.TokenEnv, src.TokenFile = h.TokenEnv, ""
 	} else if strings.TrimSpace(h.TokenFile) != "" {
 		src.TokenEnv, src.TokenFile = "", h.TokenFile
@@ -136,7 +155,34 @@ func (e Entry) KindOrDefault() string {
 
 // Secret resolves the upstream credential at request time. The returned value
 // is never logged, never audited and never sent to the lane.
+//
+// Resolution order: a key_ref (encrypted keystore) wins over env/file, so an
+// entry migrated to the keystore cannot silently keep using a stale staged
+// copy. A key_ref without a bound keystore is a hard error, never a fallback.
 func (e Entry) Secret() (string, error) {
+	if ref := strings.TrimSpace(e.KeyRef); ref != "" {
+		return e.keySecret(ref)
+	}
+	return e.fileSecret()
+}
+
+// keySecret resolves a key_ref through the bound keystore.
+func (e Entry) keySecret(ref string) (string, error) {
+	if e.keys == nil {
+		return "", fmt.Errorf("cred-broker: entry %q key_ref %q needs a keystore; broker was started without one", e.Name, ref)
+	}
+	secret, err := e.keys.ResolveEntrySecret(ref)
+	if err != nil {
+		return "", fmt.Errorf("cred-broker: entry %q: %w", e.Name, err)
+	}
+	if strings.TrimSpace(secret) == "" {
+		return "", fmt.Errorf("cred-broker: entry %q: keystore entry resolved to empty", e.Name)
+	}
+	return secret, nil
+}
+
+// fileSecret is the Stage1-3 reference path: env var or 0600 file.
+func (e Entry) fileSecret() (string, error) {
 	var raw string
 	switch {
 	case e.TokenEnv != "":
@@ -188,6 +234,14 @@ type Config struct {
 	// a lease lifecycle. Off by default: absent/false keeps the Stage1-7
 	// behaviour byte-identical. It never stages or reads a static PAT.
 	CapabilityOnly bool `json:"capability_only,omitempty"`
+
+	// Keystore enables the encrypted entry keystore (keys.json in StateDir).
+	// Off by default: while it is off, key_ref entries are refused at load time
+	// and every existing env/file entry behaves exactly as before.
+	Keystore bool `json:"keystore,omitempty"`
+	// KeyFile is the path to the 32-byte master key (0600). Required when
+	// Keystore is on; there is no default and no plaintext fallback.
+	KeyFile string `json:"key_file,omitempty"`
 }
 
 // LoadConfig reads and validates the config file. File mode is not inspected
@@ -245,6 +299,11 @@ func (c *Config) Validate() error {
 		// lease plane, otherwise no capability can be issued at all.
 		return fmt.Errorf("cred-broker: capability_only requires lease_bootstrap")
 	}
+	if c.Keystore && strings.TrimSpace(c.KeyFile) == "" {
+		// Fail closed: a keystore without a master key cannot decrypt anything,
+		// and defaulting to an unencrypted store would defeat the point.
+		return fmt.Errorf("cred-broker: keystore requires key_file")
+	}
 	for i, e := range c.Entries {
 		if strings.TrimSpace(e.Name) == "" {
 			return fmt.Errorf("cred-broker: entries[%d] has no name", i)
@@ -258,11 +317,8 @@ func (c *Config) Validate() error {
 		}
 		switch e.KindOrDefault() {
 		case KindGit, KindAI:
-			if e.TokenEnv == "" && e.TokenFile == "" {
-				return fmt.Errorf("cred-broker: entry %q needs token_env or token_file", e.Name)
-			}
-			if e.TokenEnv != "" && e.TokenFile != "" {
-				return fmt.Errorf("cred-broker: entry %q has both token_env and token_file", e.Name)
+			if err := checkEntrySecretRefs(e); err != nil {
+				return err
 			}
 			if len(e.Headers) > 0 {
 				return fmt.Errorf("cred-broker: entry %q kind %q does not inject custom headers", e.Name, e.KindOrDefault())
@@ -273,23 +329,38 @@ func (c *Config) Validate() error {
 			if len(e.Headers) == 0 {
 				return fmt.Errorf("cred-broker: api entry %q needs at least one injected header", e.Name)
 			}
-			if e.TokenEnv != "" && e.TokenFile != "" {
-				return fmt.Errorf("cred-broker: entry %q has both token_env and token_file", e.Name)
-			}
 			for _, h := range e.Headers {
 				if err := h.Validate(e.Name); err != nil {
 					return err
 				}
 				if strings.TrimSpace(h.TokenEnv) == "" && strings.TrimSpace(h.TokenFile) == "" &&
-					e.TokenEnv == "" && e.TokenFile == "" {
+					strings.TrimSpace(h.KeyRef) == "" &&
+					strings.TrimSpace(e.TokenEnv) == "" && strings.TrimSpace(e.TokenFile) == "" &&
+					strings.TrimSpace(e.KeyRef) == "" {
 					return fmt.Errorf("cred-broker: api entry %q header %q has no credential reference", e.Name, h.Name)
 				}
+			}
+			if err := checkEntrySecretRefs(e); err != nil {
+				return err
 			}
 		default:
 			return fmt.Errorf("cred-broker: entry %q kind must be %q, %q or %q", e.Name, KindGit, KindAI, KindAPI)
 		}
 		if err := checkUpstreamHost(e); err != nil {
 			return err
+		}
+		if !c.Keystore {
+			// Fail closed: a key_ref with no keystore would resolve to nothing at
+			// request time, and silently ignoring it could leave the entry using
+			// an env var the operator thought they had migrated away from.
+			if strings.TrimSpace(e.KeyRef) != "" {
+				return fmt.Errorf("cred-broker: entry %q uses key_ref but keystore is off", e.Name)
+			}
+			for _, h := range e.Headers {
+				if strings.TrimSpace(h.KeyRef) != "" {
+					return fmt.Errorf("cred-broker: entry %q header %q uses key_ref but keystore is off", e.Name, h.Name)
+				}
+			}
 		}
 	}
 	return nil
@@ -323,4 +394,40 @@ func (c *Config) EntryMap() map[string]Entry {
 		m[e.Name] = e
 	}
 	return m
+}
+
+// BindKeyStore attaches the keystore to every entry that references one. It is
+// the only way a key_ref becomes resolvable, so no relay can accidentally fall
+// back to an env var for an entry that is supposed to live in the keystore.
+func (c *Config) BindKeyStore(ks *KeyStore) {
+	for i := range c.Entries {
+		c.Entries[i].keys = ks
+	}
+}
+
+// checkEntrySecretRefs enforces "exactly one reference" for an entry: a
+// keystore key_ref, an env var, or a file. A key_ref also requires the keystore
+// to be enabled, because a broker started without one cannot resolve it.
+func checkEntrySecretRefs(e Entry) error {
+	n := 0
+	for _, ref := range []string{e.KeyRef, e.TokenEnv, e.TokenFile} {
+		if strings.TrimSpace(ref) != "" {
+			n++
+		}
+	}
+	if e.KindOrDefault() == KindAPI {
+		// For api entries every header may carry its own reference; the
+		// entry-level one is optional when all headers are specific.
+		if n > 1 {
+			return fmt.Errorf("cred-broker: entry %q has more than one credential reference", e.Name)
+		}
+		return nil
+	}
+	if n == 0 {
+		return fmt.Errorf("cred-broker: entry %q needs key_ref, token_env or token_file", e.Name)
+	}
+	if n > 1 {
+		return fmt.Errorf("cred-broker: entry %q has more than one credential reference", e.Name)
+	}
+	return nil
 }

@@ -288,12 +288,37 @@ type LeaseIssuer struct {
 	Store   *Store
 	Audit   *AuditLog
 	Entries map[string]Entry
+
+	// Keys is the encrypted entry keystore (nil when keystore is off). When it
+	// is set, a lease grant for a key_ref entry is checked against that entry's
+	// policy before the token is minted, exactly like the direct issue routes.
+	Keys *KeyStore
+
+	entries map[string]Entry
 }
 
 // NewLeaseIssuer builds the issuer. entries is the broker's entry map; it is
 // used to refuse a declaration that names an entry the broker cannot serve.
 func NewLeaseIssuer(store *Store, audit *AuditLog, entries map[string]Entry) *LeaseIssuer {
-	return &LeaseIssuer{Store: store, Audit: audit, Entries: entries}
+	return &LeaseIssuer{Store: store, Audit: audit, Entries: entries, entries: entries}
+}
+
+// checkKeyGrants applies the keystore entry policy to a lease declaration. It
+// is a no-op when the keystore is off or the entry does not use one.
+func (l *LeaseIssuer) checkKeyGrants(repo string, grants []Grant) error {
+	if l.Keys == nil {
+		return nil
+	}
+	for _, g := range grants {
+		e, ok := l.entries[g.Entry]
+		if !ok || strings.TrimSpace(e.KeyRef) == "" {
+			continue
+		}
+		if err := l.Keys.CheckGrant(e.KeyRef, e.KindOrDefault(), repo, g); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Bootstrap mints the lease capability. The audit row is written before the
@@ -302,6 +327,12 @@ func NewLeaseIssuer(store *Store, audit *AuditLog, entries map[string]Entry) *Le
 func (l *LeaseIssuer) Bootstrap(spec LeaseSpec) (string, *Capability, error) {
 	in, err := spec.Normalize(l.Entries)
 	if err != nil {
+		return "", nil, err
+	}
+	if err := l.checkKeyGrants(in.Repo, in.Grants); err != nil {
+		_ = l.Audit.Write(Event{Actor: "acp-remote", Event: "deny", Code: denialCodeOf(err),
+			Trace: in.Trace, Session: in.Session, Lane: in.Lane, Lease: in.Lease,
+			Decision: "deny", Result: "denied", Detail: "keystore policy: " + err.Error()})
 		return "", nil, err
 	}
 	token, cap, err := l.Store.Issue(in)
