@@ -17,7 +17,8 @@ TEST_ENV := env -u BRIDGE_AGENT
 REGRESS_ENV := $(TEST_ENV) RELAY_PORT=$(RELAY_PORT) BACKEND_PORT=$(BACKEND_PORT)
 
 .PHONY: all build test regress e2e realtest vet bundle clean \
-	docker-build docker-relay docker-executor docker-smoke lint vuln dist specs sec-check test-lane-notify \
+	docker-build docker-relay docker-executor docker-lane docker-smoke docker-smoke-lane \
+	lint vuln dist specs sec-check test-lane-notify test-lane-image \
 	windows-dist
 
 all: build
@@ -42,6 +43,11 @@ test:
 # lane 收件箱：lane_notify 工具 + 参考读者的单测（不需要控制面）
 test-lane-notify:
 	python3 deploy/test_lane_notify_inbox.py
+
+# lane 镜像静态核查：build 阶段编 cred-lease/cred-git-helper、executor/lane 阶段装且默认关闭。
+# 不需要 Docker daemon（运行时验证见 docker-smoke-lane）。
+test-lane-image:
+	python3 deploy/test_dockerfile_lane_image.py
 
 # 安全加固结构回归（tunnel/.ssh/allowed_roots/relay 租约/config-guard）。
 sec-check:
@@ -119,10 +125,21 @@ docker-executor:
 	docker build --target executor --build-arg VERSION=$(DOCKER_VERSION) \
 		-t bridge-executor:$(DOCKER_VERSION) -f deploy/docker/Dockerfile .
 
+# lane（租约宿主）镜像：executor 层 + cred-lease + cred-git-helper。
+docker-lane:
+	docker build --target lane --build-arg VERSION=$(DOCKER_VERSION) \
+		-t bridge-lane:$(DOCKER_VERSION) -f deploy/docker/Dockerfile .
+
 docker-smoke:
 	RELAY_IMAGE=bridge-relay:$(DOCKER_VERSION) \
 	EXECUTOR_IMAGE=bridge-executor:$(DOCKER_VERSION) \
 	bash deploy/docker/smoke-test.sh
+
+# lane 镜像运行冒烟：两二进制在位/可执行、cred-lease 默认 disabled、
+# cred-git-helper 无票不输出，并记录体积。需 Docker daemon + make docker-lane。
+docker-smoke-lane:
+	LANE_IMAGE=bridge-lane:$(DOCKER_VERSION) \
+	bash deploy/docker/smoke-test-lane.sh
 
 clean:
 	rm -f $(BIN)

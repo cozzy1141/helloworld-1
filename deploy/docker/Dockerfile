@@ -5,6 +5,11 @@
 #   docker build --target executor -t bridge-executor:local -f deploy/docker/Dockerfile .
 #   docker build --target a2a-server -t bridge-a2a-server:local -f deploy/docker/Dockerfile .
 #   docker build --target control  -t bridge-control:local  -f deploy/docker/Dockerfile .
+#   docker build --target lane     -t bridge-lane:local     -f deploy/docker/Dockerfile .
+#
+# lane 是租约宿主（Kaggle/Colab 执行端）镜像：与 executor 同一层，另保证
+# cred-lease + cred-git-helper 两个凭据面二进制在位（默认关闭、零行为变化，
+# 见 docs/cred-broker-lane-image-20261214.md）。
 #
 # 各最终阶段都：
 #   - 静态链接（CGO_ENABLED=0），运行时不依赖 libc/Go 工具链；
@@ -30,6 +35,15 @@ RUN CGO_ENABLED=0 GOOS=linux go build \
 RUN CGO_ENABLED=0 GOOS=linux go build \
         -trimpath -ldflags "-s -w" \
         -o /out/a2a-server ./cmd/a2a-server
+# 凭据面（lane/租约宿主）两个二进制都没有 main.Version，不能用 -X main.Version。
+#   cred-lease      租约引导：bootstrap/watch/renew/end，写 0600 的 lane env 文件；
+#   cred-git-helper git credential helper：只从 BRIDGE_CRED_TOKEN 读能力票。
+RUN CGO_ENABLED=0 GOOS=linux go build \
+        -trimpath -ldflags "-s -w" \
+        -o /out/cred-lease ./cmd/cred-lease
+RUN CGO_ENABLED=0 GOOS=linux go build \
+        -trimpath -ldflags "-s -w" \
+        -o /out/cred-git-helper ./cmd/cred-git-helper
 
 # ---------- 分发端：relay ----------
 FROM alpine:3.22 AS relay
@@ -87,9 +101,18 @@ RUN cd /tmp \
     && rclone --version
 
 COPY --from=build /out/bridge /usr/local/bin/bridge
+# 凭据面二进制（LANE CRED-BROKER-LANE-IMAGE）：装在执行端/租约宿主镜像里，
+# 但默认不接线——不改 git config、不设 credential.helper、不读任何静态 PAT。
+# cred-lease 在 BRIDGE_CRED_LEASE_BOOTSTRAP 关闭时直接打印 disabled 并 exit 0；
+# cred-git-helper 只在 git 主动询问且 BRIDGE_CRED_TOKEN 存在时才输出凭据。
+COPY --from=build /out/cred-lease /usr/local/bin/cred-lease
+COPY --from=build /out/cred-git-helper /usr/local/bin/cred-git-helper
 COPY deploy/docker/entrypoint-executor.sh /usr/local/bin/entrypoint
 COPY deploy/docker/healthcheck-executor.sh /usr/local/bin/healthcheck
-RUN chmod 0755 /usr/local/bin/bridge /usr/local/bin/entrypoint /usr/local/bin/healthcheck
+RUN chmod 0755 /usr/local/bin/bridge /usr/local/bin/entrypoint /usr/local/bin/healthcheck \
+        /usr/local/bin/cred-lease /usr/local/bin/cred-git-helper \
+    && BRIDGE_CRED_LEASE_BOOTSTRAP=on /usr/local/bin/cred-lease --help >/dev/null \
+    && printf '' | /usr/local/bin/cred-git-helper get >/dev/null
 
 # ACP adapter 与 agent：烘进镜像，不再依赖执行端宿主 /work 下的二进制。
 # - claude-agent-acp + claude：GitHub release v0.109.1（与 internal/artifact/colab.json
@@ -171,6 +194,24 @@ HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
     CMD ["/usr/local/bin/healthcheck"]
 ENTRYPOINT ["/usr/local/bin/entrypoint"]
 CMD ["serve"]
+
+# ---------- 租约宿主 / lane：executor + 凭据面 ----------
+# 与 executor 完全同一镜像层，只是把「lane 镜像」变成一个可 --target 的稳定名字，
+# 方便部署侧（Kaggle/Colab 引导脚本）钉版本时引用，而不必知道二进制清单。
+# 构建期断言两个凭据面二进制确实在镜像内且可执行：
+#   - cred-lease --help 在 bootstrap 开关打开时打印 usage（默认关闭时只打印 disabled）；
+#   - cred-git-helper 在无 BRIDGE_CRED_TOKEN 时对 get 不输出任何东西（降级为无凭据）。
+# 两者都不落盘、不读静态 PAT；本阶段不写 git config / 不设 credential.helper。
+FROM executor AS lane
+ARG VERSION=dev
+LABEL org.opencontainers.image.title="bridge-lane" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.description="bridge lane / lease-host runtime: executor + cred-lease + cred-git-helper (credential plane inert by default)"
+RUN test -x /usr/local/bin/cred-lease \
+    && test -x /usr/local/bin/cred-git-helper \
+    && BRIDGE_CRED_LEASE_BOOTSTRAP=on /usr/local/bin/cred-lease --help | grep -q "usage: cred-lease" \
+    && env -u BRIDGE_CRED_LEASE_BOOTSTRAP /usr/local/bin/cred-lease --help | grep -q "disabled" \
+    && [ -z "$(printf '' | env -u BRIDGE_CRED_TOKEN /usr/local/bin/cred-git-helper get)" ]
 
 # ---------- A2A 服务端：a2a-server ----------
 # 每个 (backend, runtime) 一个 A2A v1.0 JSON-RPC 端点（card + JSON-RPC + 可选 /files/）。

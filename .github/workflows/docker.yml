@@ -1,7 +1,11 @@
 # bridge Docker images -> GHCR
 #
-# Builds the three targets of deploy/docker/Dockerfile (relay, executor,
-# control) and pushes them to ghcr.io/stickland1101/*.
+# Builds the targets of deploy/docker/Dockerfile (relay, executor, lane, control)
+# and pushes them to ghcr.io/stickland1101/*.
+#
+# The `lane` target (executor + cred-lease + cred-git-helper) is built on every
+# run but deliberately NOT pushed while the credential-plane cutover is still
+# deploy-gated: publishing bridge-lane is a deployment step, not a build step.
 #
 # Triggers:
 #   - push to main: build + push, tags `latest` and `sha-<short sha>`
@@ -46,7 +50,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [relay, executor, control]
+        target: [relay, executor, lane, control]
     steps:
       - name: Check out
         uses: actions/checkout@v4
@@ -87,7 +91,8 @@ jobs:
           context: .
           file: deploy/docker/Dockerfile
           target: ${{ matrix.target }}
-          push: ${{ github.event_name != 'pull_request' }}
+          # lane 只构建校验，不推送（发布 bridge-lane 是部署动作，不属构建车道）。
+          push: ${{ github.event_name != 'pull_request' && matrix.target != 'lane' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
