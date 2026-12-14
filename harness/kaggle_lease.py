@@ -111,6 +111,39 @@ QUEUE_LATENCY_MIN_SAMPLES = 3
 #: 每 tick 最多提前推几个 successor：提前推送会 push kernel（烧 starts 预算），
 #: 一次 tick 只推一个，避免同 tick 多槽集中 push 造成创建风暴。
 MAX_LEAD_SUCCESSOR_PUSHES_PER_TICK = 1
+
+# —— 五槽相位错峰（2026-12-14，根治羊群同步）——
+#
+# 现象（控制面 kaggle-lease-state.json + 本文件 _ensure_pool/_start_successors）：
+# 单账号 balsercamps 五槽、max_concurrent=5（含 QUEUED）。_ensure_pool 在同一 tick
+# 补齐所有空槽、successor 由 clustered drain 触发，全程无相位/抖动：12-14 整批
+# 13:00–13:50 提交 → 18:00–18:25 整批启动（queue 4.58–5.01h；近 7 天 p50=4.54h,
+# n=79）→ 11h 后整批 drain → 整批退休 → 整批提交，queue≈5h 把接班 lead 压成 0，
+# 集群在 5 台 / 0 台之间做方波（物理均值 5×12/(12+5)≈3.5，整批模式把它做成 5/0）。
+#
+# 修法：每槽目标相位间隔 = (session_max_s + queue_est) / max_concurrent
+# （12h + 5h)/5 = 3.4h；同账号相邻两次提交至少间隔一个相位，槽位相位按槽号错开，
+# 于是启动/drain/提交/接班全部错峰，稳态在线 11h/3.4h≈3.2 台（min≥3）。
+DEFAULT_STAGGER_ENABLED = True
+#: 无实测 queue 样本（或样本 < STAGGER_QUEUE_EST_MIN_SAMPLES）时的保守默认：
+#: 实测 p50 4.54h、本批 4.58–5.01h → 取整上界 5h（宁可把相位拉宽，不再挤成一批）。
+DEFAULT_STAGGER_QUEUE_EST_S = 5 * 3600
+#: queue_est 滚动 p50 的最少样本数：不足则用保守默认（detail.source=default）。
+STAGGER_QUEUE_EST_MIN_SAMPLES = 3
+#: queue_est 滚动窗口（秒）：与 lead 自适应同口径（近 7 天实测 queue_latency）。
+STAGGER_QUEUE_EST_WINDOW_S = QUEUE_LATENCY_SAMPLE_WINDOW_S
+#: 冷启动（账号池全空且无排队）默认仍按相位逐个补，不整批；
+#: 只有显式开启 ``stagger_cold_start_batch``（env/账号文件）才允许整批提交，
+#: 且必然打 ``stagger_cold_start_batch`` 日志——禁止静默整批。
+DEFAULT_STAGGER_COLD_START_BATCH = False
+#: 存量同步批 desync：开启后只对「无会话的空闲槽」提前 drain（逐步、一次一个），
+#: 有会话的槽绝不动（见 ``_desync_synchronized_slots``）。
+DEFAULT_STAGGER_DESYNC = True
+#: 提前 drain 的窗口（秒）：默认一个相位（≈3.4h），即每相位最多提前排空一个空闲槽。
+DEFAULT_STAGGER_DESYNC_WINDOW_S = 0
+#: stagger_wait 审计日志的同键抑制窗口（秒）：被相位挡住的 tick 会持续发生，
+#: 不抑制会每 60s 刷一行；每 30min 一条足够扫描/人工核对。
+STAGGER_WAIT_LOG_INTERVAL_S = 1800  # 0 → 自动取一个相位
 DEFAULT_POLL_S = 60.0
 DEFAULT_DATASET_READY_TIMEOUT_S = 300
 DEFAULT_DATASET_READY_POLL_S = 10.0
@@ -286,6 +319,63 @@ def adaptive_successor_lead_s(
     return lead, detail
 
 
+def queue_latency_p50(samples: Iterable[Any]) -> float | None:
+    """queue_latency 的 p50（秒）；空/全非法返回 None。
+
+    相位错峰用 p50 而不是 p95：stagger 的相位宽度是「典型排队」尺度，
+    用 p95 会把相位拉宽到接近 queue_timeout，反而降低有效并发。
+    """
+    vals = sorted(
+        v for v in (_as_float(x, -1.0) for x in samples) if math.isfinite(v) and v > 0
+    )
+    if not vals:
+        return None
+    mid = len(vals) // 2
+    if len(vals) % 2:
+        return vals[mid]
+    return (vals[mid - 1] + vals[mid]) / 2.0
+
+
+def rolling_queue_est(
+    samples: Iterable[Any],
+    *,
+    default_s: int = DEFAULT_STAGGER_QUEUE_EST_S,
+    min_samples: int = STAGGER_QUEUE_EST_MIN_SAMPLES,
+) -> tuple[int, dict[str, Any]]:
+    """queue_est = 实测滚动 p50（样本不足 → 保守默认 5h，并在 detail 里注明）。
+
+    返回 ``(queue_est_s, detail)``；detail 供状态文件/报告核对（不写死常量）。
+    调用方负责把样本限制在 ``STAGGER_QUEUE_EST_WINDOW_S`` 滚动窗口内。
+    """
+    vals = [v for v in (_as_float(x, -1.0) for x in samples) if math.isfinite(v) and v > 0]
+    p50 = queue_latency_p50(vals)
+    default = max(1, int(default_s))
+    if p50 is None or len(vals) < max(1, int(min_samples)):
+        return default, {
+            "value_s": int(default),
+            "source": "default",
+            "samples": len(vals),
+            "min_samples": int(min_samples),
+            "p50_s": None if p50 is None else round(p50, 1),
+        }
+    return int(round(p50)), {
+        "value_s": int(round(p50)),
+        "source": "state_p50",
+        "samples": len(vals),
+        "min_samples": int(min_samples),
+        "p50_s": round(p50, 1),
+    }
+
+
+def stagger_interval_s(max_concurrent: Any, session_max_s: Any, queue_est_s: Any) -> float:
+    """每槽目标相位间隔 = (session_max_s + queue_est) / max_concurrent（秒）。"""
+    slots = max(1, _as_int(max_concurrent, 1))
+    cycle = max(1.0, _as_float(session_max_s, float(SESSION_MAX_S))) + max(
+        0.0, _as_float(queue_est_s, 0.0)
+    )
+    return cycle / slots
+
+
 def utc_day(now: float) -> str:
     return time.strftime("%Y-%m-%d", time.gmtime(now))
 
@@ -395,6 +485,16 @@ class KaggleLeaseConfig:
     successor_lead_margin_s: int = DEFAULT_SUCCESSOR_LEAD_MARGIN_S
     #: 同槽 lead 缺口告警的抑制窗口（秒）。
     successor_lead_alert_s: int = DEFAULT_SUCCESSOR_LEAD_ALERT_S
+    #: 相位错峰：同账号相邻两次 kernel 提交至少间隔 (session_max_s+queue_est)/max_concurrent。
+    stagger_enabled: bool = DEFAULT_STAGGER_ENABLED
+    #: queue_est 覆盖（秒）；0 = 用状态文件里近 7 天实测 queue_latency 的滚动 p50。
+    stagger_queue_est_s: int = 0
+    #: 冷启动是否允许整批提交（默认否；开启必然写 stagger_cold_start_batch 日志）。
+    stagger_cold_start_batch: bool = DEFAULT_STAGGER_COLD_START_BATCH
+    #: 存量同步批：是否允许只提前 drain 无会话空闲槽来 desync。
+    stagger_desync: bool = DEFAULT_STAGGER_DESYNC
+    #: 提前 drain 窗口（秒）；0 → 自动取一个相位。
+    stagger_desync_window_s: int = DEFAULT_STAGGER_DESYNC_WINDOW_S
     poll_s: float = DEFAULT_POLL_S
     dataset_ready_timeout_s: int = DEFAULT_DATASET_READY_TIMEOUT_S
     dataset_ready_poll_s: float = DEFAULT_DATASET_READY_POLL_S
@@ -511,6 +611,11 @@ _LEASE_CONFIG_KEYS = frozenset(
         "successor_lead_adaptive",
         "successor_lead_margin_s",
         "successor_lead_alert_s",
+        "stagger_enabled",
+        "stagger_queue_est_s",
+        "stagger_cold_start_batch",
+        "stagger_desync",
+        "stagger_desync_window_s",
     }
 )
 
@@ -561,6 +666,18 @@ def apply_lease_config_overrides(
         changes["successor_lead_alert_s"] = max(
             0, _as_int(overrides["successor_lead_alert_s"], DEFAULT_SUCCESSOR_LEAD_ALERT_S)
         )
+    if "stagger_enabled" in overrides:
+        changes["stagger_enabled"] = bool(overrides["stagger_enabled"])
+    if "stagger_queue_est_s" in overrides:
+        changes["stagger_queue_est_s"] = max(0, _as_int(overrides["stagger_queue_est_s"], 0))
+    if "stagger_cold_start_batch" in overrides:
+        changes["stagger_cold_start_batch"] = bool(overrides["stagger_cold_start_batch"])
+    if "stagger_desync" in overrides:
+        changes["stagger_desync"] = bool(overrides["stagger_desync"])
+    if "stagger_desync_window_s" in overrides:
+        changes["stagger_desync_window_s"] = max(
+            0, _as_int(overrides["stagger_desync_window_s"], 0)
+        )
     return replace(cfg, **changes) if changes else cfg
 
 
@@ -586,6 +703,18 @@ def load_lease_config(
         changes["successor_lead_margin_s"] = max(
             0, _as_int(env_margin, DEFAULT_SUCCESSOR_LEAD_MARGIN_S)
         )
+    env_stagger = _env_flag_opt("KAGGLE_STAGGER")
+    env_cold_batch = _env_flag_opt("KAGGLE_STAGGER_COLD_START_BATCH")
+    env_desync = _env_flag_opt("KAGGLE_STAGGER_DESYNC")
+    env_queue_est = str(os.environ.get("KAGGLE_STAGGER_QUEUE_EST_S") or "").strip()
+    if env_stagger is not None:
+        changes["stagger_enabled"] = env_stagger
+    if env_cold_batch is not None:
+        changes["stagger_cold_start_batch"] = env_cold_batch
+    if env_desync is not None:
+        changes["stagger_desync"] = env_desync
+    if env_queue_est:
+        changes["stagger_queue_est_s"] = max(0, _as_int(env_queue_est, 0))
     return replace(cfg, **changes) if changes else cfg
 
 
@@ -663,6 +792,42 @@ def default_health_backend_ports(
     return ports
 
 
+def fetch_relay_health(
+    host: str,
+    port: int,
+    timeout_s: float = DEFAULT_HEALTH_PROBE_TIMEOUT_S,
+) -> tuple[int, dict[str, Any] | None, str]:
+    """拨本机 relay 端口的 ``/v1/health``，返回 ``(status, doc, 失败证据)``。
+
+    只连回环、只读报文；``doc`` 只在 HTTP 200 且 body 是 JSON 对象时非 None。
+    证据串只含 URL/状态类与失败类型，不含任何 token。
+    """
+    url = f"http://{host}:{int(port)}/v1/health"
+    try:
+        with urllib.request.urlopen(  # noqa: S310 — 只连本机回环
+            url, timeout=max(0.1, float(timeout_s))
+        ) as resp:
+            status = int(getattr(resp, "status", 0) or 0)
+            raw = resp.read(65536)
+    except urllib.error.HTTPError as exc:
+        return 0, None, f"url={url} status={int(getattr(exc, 'code', 0) or 0)}"
+    except urllib.error.URLError as exc:
+        reason = getattr(exc, "reason", None)
+        name = type(reason).__name__ if reason is not None else "URLError"
+        return 0, None, f"url={url} err={name}"
+    except (OSError, ValueError):
+        return 0, None, f"url={url} err=unreachable"
+    if status != 200:
+        return status, None, f"url={url} status={status}"
+    try:
+        doc = json.loads(raw)
+    except (ValueError, TypeError):
+        return status, None, f"url={url} status=200 err=bad_json"
+    if not isinstance(doc, dict):
+        return status, None, f"url={url} status=200 err=not_object"
+    return status, doc, f"url={url} status=200"
+
+
 def probe_relay_health(
     host: str,
     port: int,
@@ -677,50 +842,30 @@ def probe_relay_health(
       不可接活（不健康）。
     证据串只含 URL/状态类与失败类型，不含任何 token。
     """
-    url = f"http://{host}:{int(port)}/v1/health"
-    try:
-        with urllib.request.urlopen(  # noqa: S310 — 只连本机回环
-            url, timeout=max(0.1, float(timeout_s))
-        ) as resp:
-            status = int(getattr(resp, "status", 0) or 0)
-            raw = resp.read(65536)
-    except urllib.error.HTTPError as exc:
-        return False, f"url={url} status={int(getattr(exc, 'code', 0) or 0)}"
-    except urllib.error.URLError as exc:
-        reason = getattr(exc, "reason", None)
-        name = type(reason).__name__ if reason is not None else "URLError"
-        return False, f"url={url} err={name}"
-    except (OSError, ValueError):
-        return False, f"url={url} err=unreachable"
-    if status != 200:
-        return False, f"url={url} status={status}"
-    try:
-        doc = json.loads(raw)
-    except (ValueError, TypeError):
-        return False, f"url={url} status=200 err=bad_json"
-    if not isinstance(doc, dict):
-        return False, f"url={url} status=200 err=not_object"
-    return True, f"url={url} status=200"
+    _status, doc, evidence = fetch_relay_health(host, port, timeout_s)
+    return doc is not None, evidence
 
 
-def relay_health_probe(
-    rec: dict[str, Any], cfg: Any, *, now: float, ports: dict[str, int] | None = None
-) -> tuple[bool | None, str]:
-    """逐槽位健康探针：relay 端口 ``/v1/health`` → ``(True/False/None, 证据)``。
+def relay_backend_port(
+    rec: dict[str, Any],
+    cfg: Any,
+    *,
+    now: float = 0.0,
+    ports: dict[str, int] | None = None,
+) -> tuple[int, str]:
+    """解析该槽位 relay 后端端口 → ``(port, source)``；拿不到返回 ``(0, "")``。
 
     端口解析（不改分配语义，只读现有事实）：
 
     1. relay-status（本机 relay 每 5s 刷盘）里该 backend 条目的 ``port``；
-    2. 否则用 :func:`default_health_backend_ports`（relay-backends 模板）；
-    3. 再否则 ``cfg.health_backend_ports`` 显式覆盖。
+    2. ``cfg.health_backend_ports`` 显式覆盖；
+    3. :func:`default_health_backend_ports`（relay-backends 模板）。
 
-    两路都拿不到端口（relay-status 缺失/过期且无模板映射）→ ``None``（未知）：
-    不发布 False，避免把"测不到"写成"不健康"。
-    本函数只读本机文件/回环端口，异常一律收敛为 None，不抛给 tick。
+    只读本机文件，异常一律收敛为 0（未知），不抛给 tick。
     """
     backend = str(rec.get("backend") or "")
     if not backend:
-        return None, "no_backend"
+        return 0, ""
     port = 0
     source = ""
     try:
@@ -738,16 +883,65 @@ def relay_health_probe(
             if port > 0:
                 source = "relay-status"
     if port <= 0:
-        mapping = (
-            ports if isinstance(ports, dict) else default_health_backend_ports()
-        )
         override = getattr(cfg, "health_backend_ports", None) or {}
         if isinstance(override, dict) and override.get(backend) is not None:
             port = _as_int(override.get(backend), 0)
             source = "override"
-        if port <= 0:
-            port = _as_int(mapping.get(backend), 0)
-            source = "relay-backends"
+    if port <= 0:
+        mapping = ports if isinstance(ports, dict) else default_health_backend_ports()
+        port = _as_int(mapping.get(backend), 0)
+        source = "relay-backends" if port > 0 else ""
+    return port, source
+
+
+def relay_session_count(
+    rec: dict[str, Any],
+    cfg: Any,
+    *,
+    now: float = 0.0,
+    ports: dict[str, int] | None = None,
+) -> int | None:
+    """读该槽位 relay 后端的真实会话数；端口/报文拿不到 → ``None``（未知）。
+
+    只用于 **提前 drain 的保守判定**：``0`` 才允许排空，``None``/``>0`` 一律不动。
+    因此这里任何失败都收敛成 ``None``，绝不回 0；解析口径与 rotation 侧
+    （``rotation_rescue.parse_health_sessions``）一致：``sessions``/``suspended``/
+    ``resumable_sessions`` 取最大值。
+    """
+    port, _source = relay_backend_port(rec, cfg, now=now, ports=ports)
+    if port <= 0:
+        return None
+    timeout_s = (
+        _as_float(getattr(cfg, "health_probe_timeout_s", DEFAULT_HEALTH_PROBE_TIMEOUT_S))
+        or DEFAULT_HEALTH_PROBE_TIMEOUT_S
+    )
+    _status, doc, _evidence = fetch_relay_health(HEALTH_PROBE_HOST, port, timeout_s)
+    if not isinstance(doc, dict):
+        return None
+    try:
+        from rotation_rescue import parse_health_sessions
+    except Exception:  # noqa: BLE001 — 解析器缺失按未知处理（不猜 0）
+        return None
+    try:
+        sessions = parse_health_sessions(doc)
+    except Exception:  # noqa: BLE001
+        return None
+    return sessions if isinstance(sessions, int) else None
+
+
+def relay_health_probe(
+    rec: dict[str, Any], cfg: Any, *, now: float, ports: dict[str, int] | None = None
+) -> tuple[bool | None, str]:
+    """逐槽位健康探针：relay 端口 ``/v1/health`` → ``(True/False/None, 证据)``。
+
+    端口解析见 :func:`relay_backend_port`。两路都拿不到端口（relay-status 缺失/
+    过期且无模板映射）→ ``None``（未知）：不发布 False，避免把"测不到"写成
+    "不健康"。本函数只读本机文件/回环端口，异常一律收敛为 None，不抛给 tick。
+    """
+    backend = str(rec.get("backend") or "")
+    if not backend:
+        return None, "no_backend"
+    port, source = relay_backend_port(rec, cfg, now=now, ports=ports)
     if port <= 0:
         return None, f"backend={backend} no_port"
     ok, detail = probe_relay_health(
@@ -1362,6 +1556,11 @@ class KaggleLeaseController:
         self.claimer = claimer
         self.channel = channel
         self.builder = builder
+        # 排空判断用的会话数来源。未注入（生产 CLI/主进程默认）时 ``_tick_lease``
+        # 沿用既有时间口径（``drain_grace``），行为不变；提前 drain（desync）缺
+        # 会话数时另行拨 relay ``/v1/health`` 取真实值（见 ``_desync_sessions``），
+        # 拿不到就是 None → 不提前排空。
+        self._session_count_injected = session_count is not None
         self._session_count = session_count or (lambda rec: None)
         # 健康探针注入点（测试/离线）：None 时每 tick 拨 relay 端口 /v1/health。
         self._relay_health_probe = relay_health_probe
@@ -1369,9 +1568,19 @@ class KaggleLeaseController:
         self._sleep = sleep if sleep is not None else time.sleep
         self._monotonic = monotonic if monotonic is not None else time.monotonic
         self._last_error = ""
+        #: stagger 日志抑制表：key → 上次打印时刻（避免每 tick 刷屏）。
+        self._stagger_log_at: dict[str, float] = {}
         # 内存中的 nonce 明文（按租约 id）：只在 push 成功后短暂持有，用于判断 claim
         # 是否已被消费；绝不写入租约文件/日志/快照，删除 dataset 后立即丢弃。
         self._pending_claims: dict[str, str] = {}
+
+    def _stagger_log(self, key: str, msg: str, now: float) -> None:
+        """按 key 抑制的 stagger 日志（同键 30min 一条，避免 60s tick 刷屏）。"""
+        last = self._stagger_log_at.get(key, 0.0)
+        if last and now - last < STAGGER_WAIT_LOG_INTERVAL_S:
+            return
+        self._stagger_log_at[key] = now
+        _log(msg)
 
     def _sentinel_marker(self) -> dict[str, Any]:
         return sentinel.load_marker()
@@ -2090,6 +2299,212 @@ class KaggleLeaseController:
             out.append(q)
         return out
 
+    # —— 相位错峰 ——
+
+    def _queue_est(self, now: float, leases: list[dict[str, Any]]) -> tuple[int, dict[str, Any]]:
+        """queue_est：配置覆盖 > 实测滚动 p50 > 保守默认（detail 说明来源）。"""
+        override = _as_int(getattr(self.cfg, "stagger_queue_est_s", 0), 0)
+        if override > 0:
+            return override, {
+                "value_s": int(override),
+                "source": "config",
+                "samples": 0,
+                "min_samples": STAGGER_QUEUE_EST_MIN_SAMPLES,
+                "p50_s": None,
+            }
+        return rolling_queue_est(self._queue_latency_samples(now, leases))
+
+    def _stagger_interval(
+        self, account: KaggleAccount, now: float, leases: list[dict[str, Any]]
+    ) -> tuple[float, dict[str, Any]]:
+        """该账号的相位间隔 = (session_max_s + queue_est) / max_concurrent。"""
+        queue_est, qdetail = self._queue_est(now, leases)
+        interval = stagger_interval_s(
+            account.max_concurrent, self.cfg.session_max_s, queue_est
+        )
+        return interval, {
+            "cycle_s": int(self.cfg.session_max_s + queue_est),
+            "slots": max(1, _as_int(account.max_concurrent, 1)),
+            "interval_s": int(round(interval)),
+            "queue_est_s": int(queue_est),
+            "queue_est": qdetail,
+        }
+
+    @staticmethod
+    def _account_last_push_at(account: KaggleAccount, leases: list[dict[str, Any]]) -> float:
+        """该账号最近一次 kernel 提交时刻（任何状态，含终态）；无 → 0。"""
+        latest = 0.0
+        for rec in leases:
+            if rec.get("account") != account.slug:
+                continue
+            latest = max(latest, _as_float(rec.get("pushed_at") or rec.get("created"), 0.0))
+        return latest
+
+    def _stagger_gate(
+        self,
+        account: KaggleAccount,
+        slot: int,
+        now: float,
+        leases: list[dict[str, Any]] | None = None,
+    ) -> tuple[bool, dict[str, Any]]:
+        """相位门：决定「现在能否再向这个账号提交一个 kernel」。
+
+        规则（按优先级）：
+
+        1. ``stagger_enabled`` 关 → 直接放行（reason=disabled，保持旧行为）。
+        2. 该账号**无任何租约记录** → 冷启动首次提交放行（reason=cold_start），
+           后续槽位仍由相位门按 interval 逐个拉开。
+        3. 池全空（无 live，含 QUEUED）且显式开启 ``stagger_cold_start_batch``
+           → 放行整批（reason=cold_start_batch_override，调用方必须写日志）。
+        4. 其余：``now >= 最近一次提交 + interval`` 才放行，否则 phase_pace。
+
+        返回 ``(allowed, detail)``；detail 含 ``next_allowed_at`` 与槽位相位
+        ``phase_s = slot * interval``，供状态快照/扫描核验。
+        """
+        if not bool(getattr(self.cfg, "stagger_enabled", DEFAULT_STAGGER_ENABLED)):
+            return True, {"allowed": True, "reason": "disabled", "slot": int(slot)}
+        if _as_int(account.max_concurrent, 1) <= 1:
+            # 单票账号没有「同账号多槽」可错峰，节流只会拖慢接班：直接放行。
+            return True, {"allowed": True, "reason": "single_slot_account", "slot": int(slot)}
+        rows = self.store.all() if leases is None else leases
+        interval, detail = self._stagger_interval(account, now, rows)
+        mine = [r for r in rows if r.get("account") == account.slug]
+        live = [r for r in mine if r.get("status") in LIVE_STATUSES]
+        last_push = self._account_last_push_at(account, mine)
+        out: dict[str, Any] = {
+            **detail,
+            "slot": int(slot),
+            "phase_s": int(round(max(0, int(slot)) * interval)),
+            "last_push_at": int(last_push),
+        }
+        if not mine:
+            out.update({"allowed": True, "reason": "cold_start", "next_allowed_at": int(now)})
+            return True, out
+        if not live and bool(
+            getattr(self.cfg, "stagger_cold_start_batch", DEFAULT_STAGGER_COLD_START_BATCH)
+        ):
+            out.update(
+                {"allowed": True, "reason": "cold_start_batch_override", "next_allowed_at": int(now)}
+            )
+            return True, out
+        reserved = self._sentinel_slot(account, self._sentinel_marker())
+        live_slots = {_as_int(r.get("slot"), 0) for r in live}
+        out["empty_slots"] = len(
+            [
+                slot_no
+                for slot_no in range(max(1, _as_int(account.max_concurrent, 1)))
+                if slot_no not in live_slots and slot_no != reserved
+            ]
+        )
+        next_at = last_push + interval
+        if now + 1e-6 >= next_at:
+            out.update({"allowed": True, "reason": "phase_due", "next_allowed_at": int(next_at)})
+            return True, out
+        out.update(
+            {
+                "allowed": False,
+                "reason": "phase_pace",
+                "next_allowed_at": int(math.ceil(next_at)),
+                "wait_s": int(math.ceil(next_at - now)),
+            }
+        )
+        return False, out
+
+    def _desync_sessions(self, rec: dict[str, Any], now: float) -> int | None:
+        """提前 drain 用的会话数：注入的 provider 优先，否则拨本槽 relay 健康口。
+
+        为什么单独一条通道：``_session_count`` 同时决定 ``_tick_lease`` 的排空
+        时机，生产上未注入（走 ``drain_grace`` 时间口径）。desync 只在成簇窗口
+        里每相位探一次，用它自己的只读探针，既不改变既有排空语义，又能保证
+        「有会话绝不提前排空」。
+        """
+        if self._session_count_injected:
+            return self._session_count(rec)
+        return relay_session_count(rec, self.cfg, now=now)
+
+    def _desync_synchronized_slots(self, now: float) -> int:
+        """存量同步批 desync：只把「无会话的空闲槽」提前 drain，绝不杀有会话的槽。
+
+        背景：旧逻辑里五槽同 tick 提交 → 同时启动 → 同时 drain → 同时退休，
+        相位永远同步。相位门只能错开**新**提交；已经同步的存量批要靠提前排空
+        空闲槽来逐步拉开（每账号每相位最多一个）。
+
+        全部条件同时满足才动作：
+
+        * ``stagger_enabled`` 且 ``stagger_desync`` 开启；
+        * 租约 ACTIVE、未 draining、未 ``skip_drain``（哨兵不碰）；
+        * ``_desync_sessions(rec) == 0``：无会话（注入 provider 或 relay 健康口实测）；``None``（未知）不动——
+          宁可少 desync 一次，也不能把可能还在跑会话的槽排空；
+        * ``now`` 已进入 ``drain_at - window`` 窗口（window 默认一个相位）；
+        * 与同账号另一个 ACTIVE 槽的 ``drain_at`` 相距 < 一个相位（真的成簇）；
+        * 该账号上一个相位内没有提前 drain 过（一次一个，逐步拉开）。
+
+        做法只是把 ``drain_at`` 提前到 now（并打标记），真正的 draining/退休仍由
+        ``_tick_lease`` 的既有路径完成（同 tick 会话归零才 retire）。
+        """
+        if not bool(getattr(self.cfg, "stagger_enabled", DEFAULT_STAGGER_ENABLED)):
+            return 0
+        if not bool(getattr(self.cfg, "stagger_desync", DEFAULT_STAGGER_DESYNC)):
+            return 0
+        rows = self.store.all()
+        marked = 0
+        for account in self.accounts:
+            if not account.enabled:
+                continue
+            interval, _detail = self._stagger_interval(account, now, rows)
+            window = _as_int(getattr(self.cfg, "stagger_desync_window_s", 0), 0) or interval
+            actives = [
+                r
+                for r in rows
+                if r.get("account") == account.slug
+                and r.get("status") == LEASE_ACTIVE
+                and not r.get("draining")
+                and not r.get("skip_drain")
+                # 提前 drain 只做一次：已经排空过的槽不再重复标记。
+                and not r.get("stagger_desync_at")
+            ]
+            if len(actives) < 2:
+                continue
+            # 本相位是否已经提前 drain 过（跨重启也看得见：标记写在租约记录上）。
+            last_desync = max(
+                (_as_float(r.get("stagger_desync_at"), 0.0) for r in rows
+                 if r.get("account") == account.slug),
+                default=0.0,
+            )
+            if last_desync and now - last_desync < interval:
+                continue
+            drains = sorted(
+                (_as_float(r.get("drain_at"), 0.0) for r in actives), key=float
+            )
+            # 成簇判定：任一相邻 drain 相距 < 一个相位。
+            clustered = any(
+                b - a < interval for a, b in zip(drains, drains[1:], strict=False)
+            )
+            if not clustered:
+                continue
+            for rec in sorted(actives, key=lambda r: _as_float(r.get("drain_at"), 0.0)):
+                drain_at = _as_float(rec.get("drain_at"), 0.0)
+                if drain_at <= 0 or now < drain_at - window:
+                    continue
+                try:
+                    sessions = self._desync_sessions(rec, now)
+                except Exception:  # noqa: BLE001 — 会话数探不到就不动（保守）
+                    sessions = None
+                if sessions != 0:
+                    continue
+                rec["drain_at"] = int(now)
+                rec["stagger_desync_at"] = int(now)
+                rec["stagger_desync_prev_drain_at"] = int(drain_at)
+                rec["updated"] = now
+                self.store.upsert(rec)
+                _log(
+                    f"stagger_desync_drain account={account.slug} slot={rec.get('slot')} "
+                    f"id={rec.get('id')} prev_drain_at={int(drain_at)} interval_s={int(interval)}"
+                )
+                marked += 1
+                break
+        return marked
+
     def _effective_successor_lead_s(
         self, now: float, leases: list[dict[str, Any]] | None = None
     ) -> tuple[int, dict[str, Any]]:
@@ -2213,6 +2628,21 @@ class KaggleLeaseController:
             if slot >= account.max_concurrent:
                 self._alert_lead_short(rec, now, remaining, lead, "no_free_slot")
                 continue
+            allowed, gate = self._stagger_gate(account, slot, now, self.store.all())
+            if not allowed:
+                # 相位节流（预期行为）：本相位已有别的提交，等下一个相位再推 lead successor。
+                rec["lead_successor_stagger_reason"] = str(gate.get("reason") or "")
+                rec["lead_successor_stagger_next_at"] = int(gate.get("next_allowed_at") or 0)
+                rec["updated"] = now
+                self.store.upsert(rec)
+                self._stagger_log(
+                    f"wait:lead_successor:{account.slug}:{slot}",
+                    f"stagger_wait kind=lead_successor account={account.slug} slot={slot} "
+                    f"reason={gate.get('reason')} next_allowed_at={gate.get('next_allowed_at')} "
+                    f"interval_s={gate.get('interval_s')}",
+                    now,
+                )
+                continue
             new = self._start_lease(account, now, slot=slot, predecessor=rec)
             if new is None:
                 attempts = _as_int(rec.get("lead_successor_attempts")) + 1
@@ -2267,6 +2697,22 @@ class KaggleLeaseController:
                 slot += 1
             if slot >= account.max_concurrent:
                 continue
+            allowed, gate = self._stagger_gate(account, slot, now, self.store.all())
+            if not allowed:
+                # 相位未到：不是失败，不烧 attempts，也不降级；把下一次允许时刻写回去。
+                rec["stagger_wait_reason"] = str(gate.get("reason") or "")
+                rec["stagger_next_at"] = int(gate.get("next_allowed_at") or 0)
+                rec["successor_next_at"] = int(gate.get("next_allowed_at") or (now + 60))
+                rec["updated"] = now
+                self.store.upsert(rec)
+                self._stagger_log(
+                    f"wait:successor:{account.slug}:{slot}",
+                    f"stagger_wait kind=successor account={account.slug} slot={slot} "
+                    f"reason={gate.get('reason')} next_allowed_at={gate.get('next_allowed_at')} "
+                    f"interval_s={gate.get('interval_s')}",
+                    now,
+                )
+                continue
             new = self._start_lease(account, now, slot=slot, predecessor=rec)
             if new is not None:
                 latency = int(now - _as_float(rec.get("successor_since"), now))
@@ -2308,6 +2754,21 @@ class KaggleLeaseController:
             if self._live_count(account, self.store.all()) >= max(1, account.max_concurrent):
                 continue
             reserved = self._sentinel_slot(account, marker)
+            cold_start = self._live_count(account, self.store.all()) == 0
+            batch_override = bool(
+                cold_start
+                and getattr(
+                    self.cfg, "stagger_cold_start_batch", DEFAULT_STAGGER_COLD_START_BATCH
+                )
+            )
+            if batch_override and not self._stagger_disabled():
+                # 冷启动整批是显式授权的例外，必须能审计：绝不静默。
+                self._stagger_log(
+                    f"cold_start_batch:{account.slug}",
+                    f"stagger_cold_start_batch account={account.slug} "
+                    f"slots={account.max_concurrent} reason=explicit_override",
+                    now,
+                )
             for slot in range(account.max_concurrent):
                 if slot == reserved:
                     continue  # marker-enabled slot 2 remains the sentinel placeholder
@@ -2315,9 +2776,27 @@ class KaggleLeaseController:
                     continue
                 if self._live_count(account, self.store.all()) >= max(1, account.max_concurrent):
                     break
+                if not batch_override:
+                    allowed, gate = self._stagger_gate(account, slot, now, self.store.all())
+                    if not allowed:
+                        # 相位节流：本相位已提交过一个，或槽位相位未到 → 本 tick 不再补。
+                        self._stagger_log(
+                            f"wait:ensure_pool:{account.slug}:{slot}",
+                            f"stagger_wait kind=ensure_pool account={account.slug} "
+                            f"slot={slot} reason={gate.get('reason')} "
+                            f"next_allowed_at={gate.get('next_allowed_at')} "
+                            f"interval_s={gate.get('interval_s')}",
+                            now,
+                        )
+                        break
                 if self._start_lease(account, now, slot=slot) is not None:
                     started += 1
+                    # 不再无条件 break：相位门本身就是“同 tick 不整批”的闸门
+                    # （≥2 个空槽时第二次提交必被 phase_pace 挡下）。
         return started
+
+    def _stagger_disabled(self) -> bool:
+        return not bool(getattr(self.cfg, "stagger_enabled", DEFAULT_STAGGER_ENABLED))
 
     def _health_ok_for(self, rec: dict[str, Any], now: float) -> bool | None:
         """逐槽位健康判定（relay ``/v1/health`` 口径，三态）。
@@ -2527,6 +3006,9 @@ class KaggleLeaseController:
             survival_log.poll_recovery()
         except Exception:  # noqa: BLE001 — 恢复轮询失败不影响租约主流程
             pass
+        # 存量同步批：只把无会话的空闲槽提前 drain（有会话的槽一律不动），
+        # 逐步把同步的 drain/退休相位拉开；紧随其后的 tick 会走既有 retire 路径。
+        self._desync_synchronized_slots(now)
         for rec in self.store.all():
             if rec.get("status") in LIVE_STATUSES:
                 self._tick_lease(rec, now)
@@ -2556,6 +3038,7 @@ class KaggleLeaseController:
                     "account": rec.get("account"),
                     "slot": _as_int(rec.get("slot"), 0),
                     "id": rec.get("id"),
+                    "pushed_at": int(_as_float(rec.get("pushed_at"), 0.0)),
                     "status": rec.get("status"),
                     "role": rec.get("role"),
                     "draining": bool(rec.get("draining")),
@@ -2573,9 +3056,35 @@ class KaggleLeaseController:
                     ),
                     "has_live_successor": self._live_successor(rec, leases) is not None,
                     "successor_alert_at": int(rec.get("successor_alert_at") or 0),
+                    # 相位错峰审计面：等待相位的原因/下次允许时刻/提前 drain 标记。
+                    "stagger_wait_reason": rec.get("stagger_wait_reason")
+                    or rec.get("lead_successor_stagger_reason")
+                    or "",
+                    "stagger_next_at": int(
+                        rec.get("stagger_next_at")
+                        or rec.get("lead_successor_stagger_next_at")
+                        or 0
+                    ),
+                    "stagger_desync_at": int(rec.get("stagger_desync_at") or 0),
                 }
             )
         rows.sort(key=lambda r: (str(r["account"]), str(r["backend"])))
+        accounts_stagger: dict[str, Any] = {}
+        for account in self.accounts:
+            if not account.enabled:
+                continue
+            interval, detail = self._stagger_interval(account, now, leases)
+            allowed, gate = self._stagger_gate(account, 0, now, leases)
+            accounts_stagger[account.slug] = {
+                **detail,
+                "slot_phase_s": [
+                    int(round(slot * interval)) for slot in range(account.max_concurrent)
+                ],
+                "last_push_at": int(gate.get("last_push_at") or 0),
+                "next_push_at": int(gate.get("next_allowed_at") or 0),
+                "push_allowed": bool(allowed),
+                "gate_reason": gate.get("reason"),
+            }
         return {
             "now": int(now),
             "leases": rows,
@@ -2588,6 +3097,19 @@ class KaggleLeaseController:
                 "effective_s": int(lead_s),
                 "hours": round(lead_s / 3600.0, 2),
                 **lead_detail,
+            },
+            # 相位错峰策略（部署后核验“不再整批提交”的直接依据）。
+            "stagger": {
+                "enabled": not self._stagger_disabled(),
+                "cold_start_batch": bool(
+                    getattr(
+                        self.cfg, "stagger_cold_start_batch", DEFAULT_STAGGER_COLD_START_BATCH
+                    )
+                ),
+                "desync": bool(getattr(self.cfg, "stagger_desync", DEFAULT_STAGGER_DESYNC)),
+                "queue_est_override_s": int(getattr(self.cfg, "stagger_queue_est_s", 0) or 0),
+                "default_queue_est_s": int(DEFAULT_STAGGER_QUEUE_EST_S),
+                "accounts": accounts_stagger,
             },
         }
 

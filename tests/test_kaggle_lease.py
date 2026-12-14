@@ -992,10 +992,19 @@ def test_pick_account_with_free_slot_succeeds_and_successor_same_tick(tmp_path):
     assert ctrl._pick_account(T0).slug == "balsercamps"
     dying = _active_lease_in_slot(ctrl, 3)
     api.statuses[dying["ref"]] = "error"
-    ctrl.reconcile(now=T0 + 60)
+    now = T0 + 60
+    ctrl.reconcile(now=now)
     dead = ctrl.store.get(dying["id"])
     assert dead["status"] == kl.LEASE_LOST
-    assert dead["successor_needed"] is False, "有空槽时应同 tick 接班"
+    # 相位错峰（fix/kaggle-slot-stagger-20261214）：本相位刚提交过 → 接班排到下一相位，
+    # 空槽仍然是“可 pick”的，只是不再同 tick 补位（同 tick 整批正是羊群同步的成因）。
+    assert dead["successor_needed"] is True
+    assert dead["stagger_wait_reason"] == "phase_pace"
+    assert dead["successor_attempts"] == 0, "被相位挡住不算失败，不累计退避次数"
+    interval = kl.stagger_interval_s(4, ctrl.cfg.session_max_s, kl.DEFAULT_STAGGER_QUEUE_EST_S)
+    ctrl.reconcile(now=now + interval + 1)
+    dead = ctrl.store.get(dying["id"])
+    assert dead["successor_needed"] is False, "下一相位应接班"
     assert dead["successor_attempts"] == 0, "pick 成功不应累计退避次数"
     assert dead["successor_ref"], "应记录接班 ref"
     successor = ctrl.store.get(dead["successor_ref"])
@@ -1635,7 +1644,12 @@ def test_marker_enables_slot_two_placeholder(tmp_path, monkeypatch):
     monkeypatch.setenv("COLAB_LAB_SENTINEL_STATE", str(marker))
     account = make_account(tmp_path, max_concurrent=3)
     ctrl, api, _ = make_ctrl(tmp_path, [account])
-    assert ctrl._ensure_pool(T0) == 2
+    # 相位门：多槽账号一个相位只提交一个 kernel（旧行为是同 tick 把空槽全部填满）。
+    assert ctrl._ensure_pool(T0) == 1
+    interval = kl.stagger_interval_s(3, ctrl.cfg.session_max_s, kl.DEFAULT_STAGGER_QUEUE_EST_S)
+    assert ctrl._ensure_pool(T0 + interval - 1) == 0
+    assert ctrl._ensure_pool(T0 + interval + 1) == 1
+    # slot 2 是 sentinel 预留位：无论几个相位，都不会被普通租约占用。
     assert {int(row["slot"]) for row in ctrl.store.all()} == {0, 1}
 
 
@@ -2051,8 +2065,17 @@ def test_lead_successor_pushed_six_hours_before_expiry(tmp_path):
     # 距离到期还有 6h+1min：不在窗口，不 push。
     ctrl.reconcile(now=rec["expires_at"] - 6 * 3600 - 60)
     assert len(api.pushed) == pushes
-    # 进入 6h 窗口（剩 6h-1s）：提前 push successor。
-    now = rec["expires_at"] - 6 * 3600 + 1
+    # 进入 6h 窗口，但本相位已经提交过（2 槽 → 相位 8.5h > 6h）：lead 推送被推到下一相位，
+    # 不是丢失；相位门是“同 tick 不整批”的唯一闸门。
+    ctrl.reconcile(now=rec["expires_at"] - 6 * 3600 + 1)
+    assert len(api.pushed) == pushes, "相位未到就不提交"
+    pred = ctrl.store.get(rec["id"])
+    assert pred.get("lead_successor_ref") in (None, ""), "相位未到：不产生 lead 后继"
+    assert pred["lead_successor_stagger_reason"] == "phase_pace"
+    # 下一个相位（仍在到期之前）→ 立刻提前 push successor。
+    interval = kl.stagger_interval_s(2, ctrl.cfg.session_max_s, kl.DEFAULT_STAGGER_QUEUE_EST_S)
+    now = T0 + interval + 1
+    assert now < rec["expires_at"], "相位门最迟在到期前完成 lead 推送"
     ctrl.reconcile(now=now)
     assert len(api.pushed) == pushes + 1
     pred = ctrl.store.get(rec["id"])
