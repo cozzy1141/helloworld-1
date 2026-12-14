@@ -273,6 +273,33 @@ class ClaimDenyAuditThrottle:
 # ── 应用核心（可注入依赖，方便离线测试）─────────────────────────────────────
 
 
+def _detect_required_bridge_version(bridge_bin: str) -> str:
+    """expected lease bridge version: env > local bridge --version > empty."""
+    env_version = str(os.environ.get("BRIDGE_CRED_REQUIRED_VERSION", "") or "").strip()
+    if env_version:
+        return env_version
+    path = str(bridge_bin or "")
+    if not path or not Path(path).is_file():
+        return ""
+    try:
+        if not (Path(path).stat().st_mode & 0o111):
+            return ""
+        import subprocess
+
+        res = subprocess.run(
+            [path, "--version"], capture_output=True, text=True, timeout=5
+        )
+        if int(getattr(res, "returncode", 1)) != 0:
+            return ""
+        first = str(res.stdout or "").strip().splitlines()
+        line = first[0].strip() if first else ""
+        if line.startswith("bridge "):
+            return line.split(None, 1)[1].strip()
+        return line if line and " " not in line else ""
+    except Exception:  # noqa: BLE001 — 探测失败不阻断启动，refresh 仍可按健康字段判断
+        return ""
+
+
 class App:
     def __init__(
         self,
@@ -414,6 +441,7 @@ class App:
             self.bridge_sha256 = lease.sha256_file(self.bridge_bin)
             st = Path(self.bridge_bin).stat()
             self._bridge_sha_key = (st.st_mtime_ns, st.st_size)
+        self.bridge_version = _detect_required_bridge_version(self.bridge_bin)
         self.lease_config = lease.LeaseConfig(
             accelerator=lease_accelerator,
             display_accelerator="CPU" if lease_accelerator == "" else lease_accelerator,
@@ -423,6 +451,7 @@ class App:
             bridge_path=self.bridge_bin,
             bridge_url=self.bridge_url,
             bridge_sha256=self.bridge_sha256,
+            bridge_version=self.bridge_version,
             ttl_s=lease_ttl_s,
             # 执行端 loader profile：默认空 -> executor.yaml 的 default_profile；
             # 显式设置可用自定义 profile（凭据仍不进配置，只走 staged/piauth）。
@@ -1076,14 +1105,64 @@ class App:
         self._ensure_suppressed_ticks = 0
         self._ensure_suppressed_claims = 0
 
+    def _refresh_active_leases_tick(self) -> list[dict[str, Any]]:
+        """ensure 每轮刷新已有 active 租约凭据面（无方法的老测试桩直接跳过）。"""
+        fn = getattr(self.leases, "refresh_active_leases", None)
+        if not callable(fn):
+            return []
+        try:
+            results = fn()
+        except Exception as exc:  # noqa: BLE001 — 刷新失败不能停 ensure 循环
+            LOG.warning(
+                "lease cred refresh tick failed: %s",
+                _scrub(f"{type(exc).__name__}: {exc}"[:300]),
+                extra=logging_setup.make_extra(event="lease_cred_refresh_error"),
+            )
+            self.audit(
+                "lease_cred_refresh",
+                action="refresh",
+                result="failed",
+                reason=_scrub(f"{type(exc).__name__}: {exc}"[:300]),
+            )
+            return []
+        if not isinstance(results, list):
+            return []
+        for res in results:
+            if not isinstance(res, dict):
+                continue
+            action = str(res.get("action") or "")
+            result = str(res.get("result") or "")
+            reason = str(res.get("reason") or "")
+            if action in ("", "none") or (
+                result == "skipped"
+                and reason in ("backoff", "refresh_in_progress", "not_active", "capability_disabled")
+            ):
+                continue
+            fields = {
+                "lease_id": str(res.get("lease_id") or ""),
+                "action": action,
+                "result": result,
+                "reason": _scrub(reason[:300]),
+                "old_version": str(res.get("old_version") or ""),
+                "new_version": str(res.get("new_version") or ""),
+                "stale_reason": _scrub(str(res.get("stale_reason") or "")[:300]),
+            }
+            for key in ("error_code", "token_fp", "backend", "injected", "attempted"):
+                if key in res and res[key] is not None:
+                    fields[key] = res[key]
+            self.audit("lease_cred_refresh", **fields)
+        return results
+
     def _ensure_tick(self) -> int:
         """跑一轮 ensure，返回本轮处理的账号数（被开关抑制时为 0）。
 
         rotation.json ``enabled=false`` 时只抑制**新**认领/补位：不发
         ensure、不写 ``lease_ensure_auto`` 审计；已有租约原样保留（停池、
         排空仍由控制面/运维决定）。``enabled=true`` 或字段缺失时与历史
-        行为完全一致。
+        行为完全一致。已有 active 租约的凭据面刷新独立于新认领开关，每轮
+        先执行（幂等 + 限速）。
         """
+        self._refresh_active_leases_tick()
         if not self._rotation_enabled():
             self._note_ensure_suppressed()
             return 0

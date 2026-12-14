@@ -4970,8 +4970,11 @@ class RotationController:
         告警 + 拒绝切 target，不让 rc=128 静默流到 lane Gate0。
         """
         ensure = getattr(self.lease_manager, "ensure_lease_staging", None)
+        prepare = getattr(self.lease_manager, "prepare_lane_dispatch", None)
         if not callable(ensure):
-            return True, "not-applicable"
+            if not callable(prepare):
+                return True, "not-applicable"
+            ensure = prepare
         try:
             ensure(lease_id)
             if backend:

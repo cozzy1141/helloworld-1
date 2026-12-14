@@ -609,6 +609,8 @@ LEASE_STAGING_MARKER = "__LEASE_STAGING__"
 #: capability 模式注入/scrub 的 marker（远端返回只含路径/键名元数据）。
 LEASE_CAPABILITY_MARKER = "__GITCRED_CAPABILITY__"
 LEASE_SCRUB_MARKER = "__GITCRED_SCRUB__"
+#: existing-lease cred refresh 远端脚本 marker（旧/缺 shim 租约刷新）。
+LEASE_CRED_REFRESH_MARKER = "__CRED_REFRESH__"
 LEASE_STAGING_AUDIT_CODE = r'''
 import json, os, stat, subprocess
 ''' + GIT_CRED_DEFAULT_CONFIG_CODE + r'''
@@ -910,6 +912,13 @@ class LeaseConfig:
     #: 不写任何 ``.git-credentials`` 副本、不设 store helper，只透传/校验
     #: BRIDGE_CRED_* 七值并把 helper 指向 ``!cred-git-helper``；缺失 fail-closed。
     gitcred_capability: bool = False
+    #: existing-lease cred refresh：期望租约 bridge 版本（AdminApp 从本地
+    #: ``bridge --version`` 或 env BRIDGE_CRED_REQUIRED_VERSION 填入）。
+    bridge_version: str = ""
+    #: 每租约刷新最小间隔（秒；force 可绕过）；单轮 ensure 最多刷新数。
+    cred_refresh_backoff_s: float = 300.0
+    cred_refresh_max_per_round: int = 4
+    cred_refresh_timeout_s: int = 120
     ttl_s: float | None = DEFAULT_TTL_S
     monitor_interval_s: float = MONITOR_INTERVAL_S
     probe_interval_s: float = PROBE_INTERVAL_S
@@ -950,6 +959,7 @@ class LeaseConfig:
             "bridge_sha256": self.bridge_sha256,
             "bridge_url_configured": bool(self.bridge_url),
             "bridge_available": bool(self.bridge_path and Path(self.bridge_path).is_file()),
+            "bridge_version": self.bridge_version,
             "ttl_s": self.ttl_s,
             "gitcred_mode": gitcred_capability.mode(self),
         }
@@ -1886,6 +1896,9 @@ class LeaseManager:
         self._ws_backoff = WorkspaceSyncBackoff()
         #: gitcred capability 注入失败日志限频（同 lease 同事件同错误只首报）。
         self._capability_log = CapabilityFailureLogLimiter()
+        #: existing-lease cred refresh：在途单飞 / 每租约退避时间戳。
+        self._cred_refreshing: set[str] = set()
+        self._cred_refresh_last: dict[str, float] = {}
         #: execute_code 心跳在途的租约（单飞）：同一 kernel 的心跳未返回前
         #: 不再排第二个 cell，避免心跳自身堆积。
         self._heartbeating: set[str] = set()
@@ -3320,6 +3333,599 @@ class LeaseManager:
                 "error": _redact(f"{type(exc).__name__}: {exc}"),
             }
 
+    # —— existing-lease cred refresh（capability-only，默认关无副作用）——
+
+    @staticmethod
+    def _cred_refresh_expected_version(cfg: LeaseConfig | None = None) -> str:
+        value = str(getattr(cfg, "bridge_version", "") or "").strip()
+        if value:
+            return value
+        return str(os.environ.get("BRIDGE_CRED_REQUIRED_VERSION", "") or "").strip()
+
+    @staticmethod
+    def _cred_refresh_stale_state(
+        doc: dict[str, Any], cfg: LeaseConfig | None = None
+    ) -> tuple[bool, str, str, bool]:
+        """比对 /v1/health 的凭据面字段，返回 (stale, reason, old_version, needs_restart)。"""
+        old_version = str(doc.get("bridge_version") or "").strip()
+        expected = LeaseManager._cred_refresh_expected_version(cfg)
+        reasons: list[str] = []
+        needs_restart = False
+        if expected:
+            if old_version != expected:
+                reasons.append(
+                    "version_mismatch:%s->%s" % (old_version or "missing", expected)
+                )
+                needs_restart = True
+        elif not old_version:
+            reasons.append("bridge_version_missing")
+            needs_restart = True
+        raw_plane = doc.get("cred_plane")
+        if isinstance(raw_plane, (list, tuple)):
+            plane = [str(item) for item in raw_plane]
+        elif isinstance(raw_plane, str) and raw_plane.strip():
+            plane = [raw_plane.strip()]
+        else:
+            plane = []
+        if not plane:
+            reasons.append("cred_plane_missing")
+            needs_restart = True
+        else:
+            required = ("dispatch-env", "git-helper", "lease")
+            missing = [name for name in required if name not in plane]
+            if missing:
+                reasons.append("cred_plane_missing_features:" + ",".join(missing))
+                needs_restart = True
+        if not bool(doc.get("cred_helper")):
+            reasons.append("cred_helper_missing")
+        if not bool(doc.get("cred_lease")):
+            reasons.append("cred_lease_missing")
+        return bool(reasons), ";".join(reasons), old_version, needs_restart
+
+    @staticmethod
+    def _serve_lanes_in_flight(doc: dict[str, Any] | None) -> bool:
+        if not isinstance(doc, dict):
+            return False
+        for key in (
+            "active",
+            "queued",
+            "sessions",
+            "resumable_sessions",
+            "suspended",
+        ):
+            value = doc.get(key)
+            try:
+                if int(value or 0) > 0:
+                    return True
+            except (TypeError, ValueError):
+                if value:
+                    return True
+        return False
+
+    def _audit_cred_refresh(
+        self,
+        lease_id: str,
+        *,
+        action: str,
+        result: str,
+        reason: str = "",
+        old_version: str = "",
+        new_version: str = "",
+        stale_reason: str = "",
+        backend: str = "",
+        **extra: Any,
+    ) -> dict[str, Any]:
+        """结构化 lease_cred_refresh 审计（只含元数据/脱敏原因，绝无凭据值）。"""
+        fields: dict[str, Any] = {
+            "lease_id": str(lease_id or ""),
+            "action": str(action or ""),
+            "result": str(result or ""),
+            "reason": _redact_limit(reason, 300, self.relay_token),
+            "old_version": _redact_limit(old_version, 100, self.relay_token),
+            "new_version": _redact_limit(new_version, 100, self.relay_token),
+            "stale_reason": _redact_limit(stale_reason, 300, self.relay_token),
+        }
+        if backend:
+            fields["backend"] = str(backend)
+        for key in (
+            "error_code",
+            "injected",
+            "attempted",
+            "max_attempts",
+            "token_fp",
+        ):
+            if key in extra and extra[key] is not None:
+                fields[key] = extra[key]
+        logger.info(
+            "lease_cred_refresh %s",
+            json.dumps(fields, sort_keys=True, default=str),
+        )
+        return fields
+
+    def _cred_serve_wired(self, backend_name: str) -> bool:
+        if not backend_name:
+            return False
+        if self.serve_health is not None or self.serve_exec is not None:
+            return True
+        return self._serve_base_url(backend_name) is not None
+
+    def _run_cred_refresh_code(
+        self,
+        backend_name: str,
+        live: dict[str, Any],
+        code: str,
+        *,
+        timeout_s: int,
+    ) -> tuple[str, str, int]:
+        kernel_id = str(live.get("kernel_id") or "")
+        policy = self._effective_maint_policy()
+        if kernel_id or policy == "bridge":
+            return self._maint_execute_code(
+                backend_name,
+                str(live.get("proxy_url") or ""),
+                str(live.get("proxy_token") or ""),
+                kernel_id,
+                code,
+                timeout=int(timeout_s),
+                access_token=str(live.get("access_token") or live.get("token") or ""),
+                endpoint=str(live.get("endpoint") or ""),
+            )
+        if self._serve_surface_available(backend_name):
+            return self._serve_exec_cmd(
+                backend_name,
+                ["/usr/bin/python3", "-c", code],
+                timeout_s=int(timeout_s),
+            )
+        raise RuntimeError("no refresh channel (neither live kernel nor serve exec)")
+
+    def refresh_lease_credentials(
+        self, lease_id: str, *, force: bool = False
+    ) -> dict[str, Any]:
+        """刷新单条 active 租约的凭据面（幂等 + 单飞 + 退避）。
+
+        * 仅 capability 模式生效；staged 模式直接 no-op。
+        * /v1/health 报 bridge_version/cred_plane/cred_helper/cred_lease 已最新
+          → no-op（不跑远端脚本、不重启）。
+        * 旧/缺 shim → 经既有 serve_exec/execute_code 通道跑
+          ``__CRED_REFRESH__`` 脚本（更新 bridge + cred install + scrub），
+          再注入七值；需要重启 serve 且发现有在飞 lane 时跳过并审计，绝不
+          强杀/回收健康租约。force 只绕过退避，不绕过在途单飞。
+        * 返回值与审计只含公开版本/路径/键名/脱敏原因，绝无凭据值。
+        """
+        rec = self.store.find_lease(lease_id)
+        if rec is None:
+            raise LeaseNotFound(f"没有这个租约：{lease_id}", "lease_not_found")
+        result: dict[str, Any] = {
+            "lease_id": lease_id,
+            "action": "none",
+            "result": "noop",
+            "reason": "",
+            "old_version": "",
+            "new_version": "",
+            "stale_reason": "",
+            "attempted": False,
+            "injected": False,
+        }
+        if not gitcred_capability_enabled(self.cfg):
+            result.update(result="skipped", reason="capability_disabled")
+            return result
+        if rec.get("status") != LEASE_ACTIVE:
+            result.update(result="skipped", reason="not_active")
+            return result
+        now = float(self.now())
+        with self._lock:
+            if lease_id in self._cred_refreshing:
+                result.update(result="skipped", reason="refresh_in_progress")
+                return result
+            last = self._cred_refresh_last.get(lease_id)
+            backoff = float(getattr(self.cfg, "cred_refresh_backoff_s", 300.0) or 0.0)
+            if not force and last is not None and (now - last) < max(0.0, backoff):
+                result.update(result="skipped", reason="backoff")
+                return result
+            self._cred_refreshing.add(lease_id)
+        try:
+            return self._refresh_lease_credentials_locked(
+                lease_id, rec, now, force=force, result=result
+            )
+        finally:
+            with self._lock:
+                self._cred_refreshing.discard(lease_id)
+
+    def _refresh_lease_credentials_locked(
+        self,
+        lease_id: str,
+        rec: dict[str, Any],
+        now: float,
+        *,
+        force: bool,
+        result: dict[str, Any],
+    ) -> dict[str, Any]:
+        backend_name = str(rec.get("name") or self.cfg.name)
+        eff_cfg = self._lease_cfg(rec)
+        live = dict(self._live.get(lease_id) or {})
+        if not live.get("kernel_id") and self._effective_maint_policy() != "bridge":
+            reclaimed = self._claim_live_kernel_for_staging(lease_id, rec, live)
+            if reclaimed is not None:
+                live = dict(reclaimed)
+        health_available, doc = self._serve_health_doc(backend_name)
+        if not health_available:
+            result.update(
+                action="check",
+                result="skipped",
+                reason="serve_surface_unavailable",
+            )
+            return result
+        if not isinstance(doc, dict):
+            result.update(
+                action="check",
+                result="skipped",
+                reason="serve_unreachable",
+            )
+            return result
+        if doc.get("ok") is False:
+            result.update(action="check", result="skipped", reason="serve_not_ok")
+            return result
+        stale, stale_reason, old_version, needs_restart = self._cred_refresh_stale_state(
+            doc, cfg=eff_cfg
+        )
+        result["old_version"] = old_version
+        result["new_version"] = old_version
+        result["stale_reason"] = stale_reason
+        if not stale:
+            return result
+
+        with self._lock:
+            self._cred_refresh_last[lease_id] = now
+        result["attempted"] = True
+        if needs_restart and self._serve_lanes_in_flight(doc):
+            result.update(
+                action="refresh_deferred",
+                result="skipped",
+                reason="lanes_in_flight",
+            )
+            self._audit_cred_refresh(
+                lease_id,
+                action=result["action"],
+                result=result["result"],
+                reason=result["reason"],
+                old_version=old_version,
+                new_version=old_version,
+                stale_reason=stale_reason,
+                backend=backend_name,
+                attempted=True,
+                injected=False,
+            )
+            return result
+
+        try:
+            pairs = gitcred_capability.collect()
+        except gitcred_capability.CapabilityUnavailable as exc:
+            result.update(
+                action="refresh",
+                result="failed",
+                reason=str(exc),
+                error_code=getattr(exc, "error_code", None)
+                or gitcred_capability.CAPABILITY_MISSING_CODE,
+            )
+            self._log_gitcred_capability_failure(
+                lease_id, "gitcred_capability_missing", str(exc)
+            )
+            self._audit_cred_refresh(
+                lease_id,
+                action=result["action"],
+                result=result["result"],
+                reason=result["reason"],
+                old_version=old_version,
+                new_version=old_version,
+                stale_reason=stale_reason,
+                backend=backend_name,
+                error_code=result["error_code"],
+                attempted=True,
+                injected=False,
+            )
+            return result
+
+        result["token_fp"] = gitcred_capability.token_fingerprint(
+            pairs.get("BRIDGE_CRED_TOKEN") or ""
+        )
+        expected = self._cred_refresh_expected_version(eff_cfg)
+        script = gitcred_capability.refresh_code(
+            bridge_url=eff_cfg.bridge_url,
+            bridge_sha256=eff_cfg.bridge_sha256,
+            bridge_install_path=eff_cfg.bridge_install_path,
+            install_dir="/usr/local/bin",
+            expected_version=expected,
+        )
+        timeout_s = int(getattr(self.cfg, "cred_refresh_timeout_s", 120) or 120)
+        try:
+            stdout, stderr, rc = self._run_cred_refresh_code(
+                backend_name, live, script, timeout_s=timeout_s
+            )
+            raw = _marker(stdout or "", LEASE_CRED_REFRESH_MARKER)
+            report = _safe_json(raw) if raw else None
+            if int(rc) != 0 or not isinstance(report, dict) or not report.get("ok"):
+                reason = f"refresh_failed:rc={rc}"
+                if isinstance(report, dict) and report.get("reason"):
+                    reason += ":" + str(report.get("reason"))
+                elif not raw:
+                    reason += ":no_marker"
+                elif stderr:
+                    reason += ":" + _redact(str(stderr)[-160:], self.relay_token)
+                raise RuntimeError(reason)
+        except Exception as exc:  # noqa: BLE001 — 刷新失败落审计，绝不回退 PAT
+            reason = _redact(f"{type(exc).__name__}: {exc}", self.relay_token)
+            result.update(action="refresh", result="failed", reason=reason)
+            self._audit_cred_refresh(
+                lease_id,
+                action=result["action"],
+                result=result["result"],
+                reason=reason,
+                old_version=old_version,
+                new_version=old_version,
+                stale_reason=stale_reason,
+                backend=backend_name,
+                token_fp=result.get("token_fp"),
+                attempted=True,
+                injected=False,
+            )
+            return result
+
+        try:
+            self._inject_gitcred_capability(
+                lease_id, live, backend_name=backend_name
+            )
+            result["injected"] = True
+        except GitCredCapabilityMissing as exc:
+            result.update(
+                action="refresh",
+                result="failed",
+                reason=str(exc),
+                error_code=exc.error_code,
+            )
+            self._audit_cred_refresh(
+                lease_id,
+                action=result["action"],
+                result=result["result"],
+                reason=str(exc),
+                old_version=old_version,
+                new_version=old_version,
+                stale_reason=stale_reason,
+                backend=backend_name,
+                error_code=exc.error_code,
+                token_fp=result.get("token_fp"),
+                attempted=True,
+                injected=False,
+            )
+            return result
+
+        if needs_restart:
+            fresh = self.store.find_lease(lease_id) or {}
+            if fresh.get("status") != LEASE_ACTIVE:
+                result.update(
+                    action="refresh_deferred",
+                    result="skipped",
+                    reason="lease_not_active",
+                    injected=True,
+                )
+                self._audit_cred_refresh(
+                    lease_id,
+                    action=result["action"],
+                    result=result["result"],
+                    reason=result["reason"],
+                    old_version=old_version,
+                    new_version=old_version,
+                    stale_reason=stale_reason,
+                    backend=backend_name,
+                    token_fp=result.get("token_fp"),
+                    attempted=True,
+                    injected=True,
+                )
+                return result
+            _avail2, doc2 = self._serve_health_doc(backend_name)
+            if isinstance(doc2, dict) and self._serve_lanes_in_flight(doc2):
+                result.update(
+                    action="refresh_deferred",
+                    result="skipped",
+                    reason="lanes_in_flight",
+                    injected=True,
+                )
+                self._audit_cred_refresh(
+                    lease_id,
+                    action=result["action"],
+                    result=result["result"],
+                    reason=result["reason"],
+                    old_version=old_version,
+                    new_version=old_version,
+                    stale_reason=stale_reason,
+                    backend=backend_name,
+                    token_fp=result.get("token_fp"),
+                    attempted=True,
+                    injected=True,
+                )
+                return result
+            token = (
+                str(live.get("access_token") or live.get("token") or "")
+                or self.token_for(str(rec.get("account") or ""))
+            )
+            ok = self._restart_serve(lease_id, fresh or rec, live, token)
+            if not ok:
+                reason = "serve_restart_failed"
+                result.update(action="refresh_restart", result="failed", reason=reason)
+                self._audit_cred_refresh(
+                    lease_id,
+                    action=result["action"],
+                    result=result["result"],
+                    reason=reason,
+                    old_version=old_version,
+                    new_version=old_version,
+                    stale_reason=stale_reason,
+                    backend=backend_name,
+                    token_fp=result.get("token_fp"),
+                    attempted=True,
+                    injected=True,
+                )
+                return result
+            result["action"] = "refresh_restart"
+        else:
+            result["action"] = "refresh_shims"
+
+        _avail3, post_doc = self._serve_health_doc(backend_name)
+        new_version = ""
+        if isinstance(post_doc, dict):
+            new_version = str(post_doc.get("bridge_version") or "").strip()
+        if not new_version:
+            new_version = str(
+                (report or {}).get("bridge_version") or (expected if needs_restart else old_version)
+            ).strip()
+        result.update(
+            result="ok",
+            reason="",
+            new_version=new_version or old_version,
+            injected=True,
+        )
+        try:
+            self._update_if(
+                lease_id,
+                LEASE_ACTIVE,
+                cred_refreshed_at=now,
+                cred_bridge_version=result["new_version"],
+                updated=self.now(),
+            )
+        except Exception:  # noqa: BLE001 — 审计优先级高于元数据写入
+            pass
+        self._audit_cred_refresh(
+            lease_id,
+            action=result["action"],
+            result="ok",
+            reason="",
+            old_version=old_version,
+            new_version=result["new_version"],
+            stale_reason=stale_reason,
+            backend=backend_name,
+            token_fp=result.get("token_fp"),
+            attempted=True,
+            injected=True,
+        )
+        return result
+
+    def refresh_active_leases(
+        self, *, force: bool = False, max_refreshes: int | None = None
+    ) -> list[dict[str, Any]]:
+        """ensure 循环每轮调用：幂等/限速地刷新所有 active 租约凭据面。"""
+        if not gitcred_capability_enabled(self.cfg):
+            return []
+        limit_raw = (
+            self.cfg.cred_refresh_max_per_round
+            if max_refreshes is None
+            else max_refreshes
+        )
+        try:
+            limit = int(limit_raw)
+        except (TypeError, ValueError):
+            limit = 4
+        limit = max(0, limit)
+        results: list[dict[str, Any]] = []
+        attempted = 0
+        try:
+            records = list(self.store.leases())
+        except Exception as exc:  # noqa: BLE001 — 列表失败不能拖垮 ensure
+            logger.warning(
+                "lease_cred_refresh list failed: %s", _redact(type(exc).__name__)
+            )
+            return results
+        for rec in records:
+            if rec.get("status") != LEASE_ACTIVE:
+                continue
+            lease_id = str(rec.get("id") or "")
+            if not lease_id:
+                continue
+            if attempted >= limit:
+                break
+            try:
+                res = self.refresh_lease_credentials(lease_id, force=force)
+            except Exception as exc:  # noqa: BLE001 — 单租约失败不影响其余
+                reason = _redact(f"{type(exc).__name__}: {exc}", self.relay_token)
+                fields = self._audit_cred_refresh(
+                    lease_id,
+                    action="refresh",
+                    result="failed",
+                    reason=reason,
+                    attempted=True,
+                )
+                res = {
+                    "lease_id": lease_id,
+                    **fields,
+                    "attempted": True,
+                }
+            if res.get("attempted"):
+                attempted += 1
+            results.append(res)
+        return results
+
+    def prepare_lane_dispatch(self, lease_id: str) -> dict[str, Any]:
+        """lane 分发前的凭据门：按租约实况 force-refresh + 注入七值，缺则 fail-closed。"""
+        rec = self.store.find_lease(lease_id)
+        if rec is None:
+            raise LeaseNotFound(f"没有这个租约：{lease_id}", "lease_not_found")
+        if not gitcred_capability_enabled(self.cfg):
+            return {
+                "lease_id": lease_id,
+                "mode": gitcred_capability.MODE_STAGED,
+                "skipped": True,
+            }
+        backend_name = str(rec.get("name") or self.cfg.name)
+        live = dict(self._live.get(lease_id) or {})
+        if not live.get("kernel_id") and self._effective_maint_policy() != "bridge":
+            reclaimed = self._claim_live_kernel_for_staging(lease_id, rec, live)
+            if reclaimed is not None:
+                live = dict(reclaimed)
+        refresh_result: dict[str, Any] | None = None
+        if self._cred_serve_wired(backend_name):
+            health_available, doc = self._serve_health_doc(backend_name)
+            if health_available and isinstance(doc, dict):
+                stale, _reason, _old, _needs_restart = self._cred_refresh_stale_state(
+                    doc, cfg=self._lease_cfg(rec)
+                )
+                if stale:
+                    refresh_result = self.refresh_lease_credentials(lease_id, force=True)
+                    if refresh_result.get("result") != "ok":
+                        code = str(
+                            refresh_result.get("error_code")
+                            or "git_credentials_capability_unavailable"
+                        )
+                        raise GitCredCapabilityMissing(
+                            f"租约 {lease_id} 凭据刷新失败，lane 分发 fail-closed："
+                            f"{refresh_result.get('reason') or 'unknown'}"
+                            "（capability-only 不回退 PAT）",
+                            code,
+                        )
+        if not (refresh_result and refresh_result.get("injected")):
+            try:
+                self._inject_gitcred_capability(
+                    lease_id, live, backend_name=backend_name
+                )
+            except GitCredCapabilityMissing as exc:
+                if refresh_result is None:
+                    self._audit_cred_refresh(
+                        lease_id,
+                        action="dispatch_gate",
+                        result="failed",
+                        reason=str(exc),
+                        backend=backend_name,
+                        error_code=exc.error_code,
+                        injected=False,
+                    )
+                raise
+        return {
+            "lease_id": lease_id,
+            "mode": gitcred_capability.MODE_CAPABILITY,
+            "capability_keys": len(gitcred_capability.CAPABILITY_KEYS),
+            "cred_files": 0,
+            "pat_staging": False,
+            "refresh": refresh_result,
+            "injected": True,
+        }
+
     def _claim_live_kernel_for_staging(
         self, lease_id: str, rec: dict[str, Any], live: dict[str, Any]
     ) -> dict[str, Any] | None:
@@ -3431,10 +4037,17 @@ class LeaseManager:
 
         if gitcred_capability_enabled(self.cfg):
             # capability-only：没有 staged PAT 可审计。门禁换成「七值齐全 +
-            # 注入/scrub 成功」；缺键或注入失败都是 fail-closed，绝不回退旧路径。
-            self._inject_gitcred_capability(
-                lease_id, live, backend_name=backend_name
-            )
+            # 注入/scrub 成功」；serve 面已接线时先过 prepare_lane_dispatch：
+            # 旧租约强制刷新（更新 bridge + cred install），失败 fail-closed，
+            # 绝不回退旧 staged 路径。serve 面未接线的离线入口保持原注入行为。
+            refresh_summary: dict[str, Any] | None = None
+            if self._cred_serve_wired(backend_name):
+                prepared = self.prepare_lane_dispatch(lease_id)
+                refresh_summary = prepared.get("refresh")
+            else:
+                self._inject_gitcred_capability(
+                    lease_id, live, backend_name=backend_name
+                )
             summary = {
                 "lease_id": lease_id,
                 "mode": gitcred_capability.MODE_CAPABILITY,
@@ -3447,6 +4060,8 @@ class LeaseManager:
                 "ls_remote_rc": None,
                 "pat_staging": False,
             }
+            if refresh_summary is not None:
+                summary["cred_refresh"] = refresh_summary
             logger.info(
                 "lease_staging_ready lease_id=%s mode=capability keys=%s",
                 lease_id,

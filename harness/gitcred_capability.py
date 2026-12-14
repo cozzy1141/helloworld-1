@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from colab_templates import _GIT_CRED_CAPABILITY_TEMPLATE
+from colab_templates import _BRIDGE_CRED_SHIMS_TEMPLATE, _GIT_CRED_CAPABILITY_TEMPLATE
 
 logger = logging.getLogger(__name__)
 
@@ -334,6 +334,130 @@ def scrub_code() -> str:
         + "_state = scrub_git_cred_staging()\n"
         "print('__GITCRED_SCRUB__ ' + json.dumps(_state, sort_keys=True))\n"
     )
+#: existing-lease cred refresh 远端脚本 marker（离线测试用同一常量识别）。
+REFRESH_MARKER = "__CRED_REFRESH__"
+
+
+def refresh_code(
+    *,
+    bridge_url: str = "",
+    bridge_sha256: str = "",
+    bridge_install_path: str = "/usr/local/bin/bridge",
+    install_dir: str = "/usr/local/bin",
+    expected_version: str = "",
+) -> str:
+    """生成远端 existing-lease 刷新脚本：更新 bridge 二进制 → cred install → scrub。
+
+    脚本只含公开 URL/sha/路径/期望版本，不含任何 BRIDGE_CRED_* 值；marker
+    line 为 ``__CRED_REFRESH__ <json>``。缺省旧 bridge 没有 ``cred`` 子命令时
+    ensure_bridge_cred_shims 会降级记录，不伪报安装成功，由门禁按健康字段复核。
+    """
+    return (
+        "import hashlib, json, os, shutil, subprocess, tempfile, urllib.request\n"
+        f"BRIDGE_URL = {str(bridge_url or '')!r}\n"
+        f"BRIDGE_SHA = {str(bridge_sha256 or '').strip().lower()!r}\n"
+        f"BRIDGE_BIN = {str(bridge_install_path or '/usr/local/bin/bridge')!r}\n"
+        f"INSTALL_DIR = {str(install_dir or '/usr/local/bin')!r}\n"
+        f"EXPECTED_VERSION = {str(expected_version or '').strip()!r}\n"
+        "GIT_CRED_CAPABILITY = True\n"
+        + _GIT_CRED_CAPABILITY_TEMPLATE
+        + _BRIDGE_CRED_SHIMS_TEMPLATE
+        + r"""
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _ensure_bridge():
+    want = str(BRIDGE_SHA or "").strip().lower()
+    path = str(BRIDGE_BIN or "/usr/local/bin/bridge")
+    if not want:
+        return {"state": "unpinned", "path": path, "changed": False}
+    try:
+        if os.path.isfile(path) and _sha256_file(path) == want:
+            return {"state": "cached", "path": path, "changed": False}
+    except OSError:
+        pass
+    if not BRIDGE_URL:
+        return {"state": "failed", "reason": "missing-bridge-url", "path": path, "changed": False}
+    tmp = ""
+    try:
+        fd, tmp = tempfile.mkstemp(prefix="bridge-refresh-", dir="/tmp")
+        with os.fdopen(fd, "wb") as out:
+            with urllib.request.urlopen(str(BRIDGE_URL), timeout=120) as resp:
+                while True:
+                    chunk = resp.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+        if _sha256_file(tmp) != want:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            return {"state": "failed", "reason": "sha-mismatch", "path": path, "changed": False}
+        os.chmod(tmp, 0o755)
+        parent = os.path.dirname(path) or "/"
+        os.makedirs(parent, exist_ok=True)
+        os.replace(tmp, path)
+        tmp = ""
+        return {"state": "updated", "path": path, "changed": True}
+    except Exception as exc:
+        return {"state": "failed", "reason": type(exc).__name__, "path": path, "changed": False}
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def _bridge_version():
+    try:
+        r = subprocess.run(
+            [str(BRIDGE_BIN), "--version"], capture_output=True, text=True, timeout=15
+        )
+        out = (r.stdout or "").strip()
+        line = out.splitlines()[0].strip() if out else ""
+        if line.startswith("bridge "):
+            return line.split(None, 1)[1].strip()
+        return line
+    except Exception:
+        return ""
+
+
+_report = {"ok": False, "marker": "__CRED_REFRESH__"}
+_report["bridge"] = _ensure_bridge()
+_report["scrub"] = scrub_git_cred_staging()
+if _report["bridge"].get("state") == "failed":
+    _report["reason"] = "bridge_update_failed"
+else:
+    try:
+        _shims = ensure_bridge_cred_shims(
+            bridge_bin=str(BRIDGE_BIN), install_dir=str(INSTALL_DIR), capability=True
+        )
+    except Exception as exc:
+        _shims = {"install": {"state": "degraded", "reason": type(exc).__name__}}
+    if isinstance(_shims, dict):
+        _report["install"] = _shims.get("install")
+        _report["readiness"] = _shims.get("readiness")
+        _report["doctor"] = _shims.get("doctor")
+    _report["bridge_version"] = _bridge_version()
+    _report["helper_found"] = bridge_cred_helper_available()
+    _report["lease_found"] = str(
+        shutil.which("cred-lease")
+        or ("/usr/local/bin/cred-lease" if os.path.isfile("/usr/local/bin/cred-lease") else "")
+    )
+    _report["ok"] = True
+print("__CRED_REFRESH__ " + json.dumps(_report, sort_keys=True, default=str), flush=True)
+"""
+    )
+
+
 
 
 def log_audit(event: str, fields: Mapping[str, Any]) -> None:
