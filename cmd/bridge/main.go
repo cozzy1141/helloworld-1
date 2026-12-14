@@ -93,6 +93,8 @@ func main() {
 		cmdConfig(os.Args[2:])
 	case "admin":
 		cmdAdmin(os.Args[2:])
+	case "cred":
+		cmdCred(os.Args[2:])
 	case "version", "-v", "--version":
 		fmt.Printf("bridge %s\n", Version)
 	case "help", "-h", "--help":
@@ -131,6 +133,7 @@ func usage() {
   bridge claude   -- <argv...>                # CLAUDE_CODE_EXECUTABLE 单入口：预检短路 + 调度分派
   bridge config   check [-restore] [-json]    # 配置断言：relay 绑回环 / nginx 443 隧道入口
   bridge admin    list|add|passwd|del|audit   # 管理面板管理员账号
+  bridge cred     git-helper|lease|doctor|install  # lane 凭据面：单二进制内建 helper/租约/自检/安装
 
 环境变量:
   BRIDGE_CONFIG       后端配置文件 (默认 ~/.config/bridge/backends.json)

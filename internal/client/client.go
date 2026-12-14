@@ -254,6 +254,15 @@ type Health struct {
 	PiSessionDir string `json:"pi_session_dir,omitempty"`
 	OS           string `json:"os,omitempty"` // 执行端 GOOS；旧执行端不报
 
+	// —— 凭据面就绪度（CRED-DISPATCH-LANE-ENV-20261214）——
+	// 旧执行端一律不报：BridgeVersion 为空串、CredPlane 为 nil。控制面在
+	// capability-only 模式下据此拒绝「旧二进制租约」，不静默沿用。
+	// 只含公开版本号/能力名/布尔，不含任何 token 或凭据值。
+	BridgeVersion string   `json:"bridge_version,omitempty"`
+	CredPlane     []string `json:"cred_plane,omitempty"`
+	CredHelper    bool     `json:"cred_helper,omitempty"`
+	CredLease     bool     `json:"cred_lease,omitempty"`
+
 	// —— 资源水位（新执行端才报；旧执行端为零，路由自动退回槽位口径）——
 	FreeSessions int   `json:"free_sessions,omitempty"`
 	MemTotalMB   int64 `json:"mem_total_mb,omitempty"`

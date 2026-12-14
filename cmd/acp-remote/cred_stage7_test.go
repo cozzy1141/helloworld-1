@@ -15,6 +15,7 @@ import (
 
 	"github.com/stickland1101/bridge/internal/client"
 	"github.com/stickland1101/bridge/internal/credbroker"
+	"github.com/stickland1101/bridge/internal/credtools"
 	"github.com/stickland1101/bridge/internal/preflight"
 	"github.com/stickland1101/bridge/internal/sched"
 )
@@ -101,8 +102,22 @@ func stage7Target(lease string) preflight.Target {
 	return preflight.Target{
 		Backend: client.Backend{Name: "colab-7"},
 		Lease:   sched.ColabLease{ID: lease, Backend: "colab-7", Status: "active"},
+		// A capability-only lane is gated on this plane report before any
+		// capability is dispatched (CRED-DISPATCH-LANE-ENV). Tests that are
+		// not about staleness describe a healthy, current lane.
+		Health: client.Health{
+			Name:          "colab-7",
+			BridgeVersion: testLaneVersion,
+			CredPlane:     credtools.Features(),
+			CredHelper:    true,
+			CredLease:     true,
+		},
 	}
 }
+
+// testLaneVersion is a stand-in build id for lane-health fixtures. It is never
+// compared against a real build.
+const testLaneVersion = "test-lane-version"
 
 func TestCredDispatchLeaseModeDefaultOff(t *testing.T) {
 	// Default (no mode) stays the Stage4 issue path: an extra env var alone
