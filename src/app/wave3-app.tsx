@@ -2312,9 +2312,6 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
                 <button type="button" className="oa-round-tool" data-testid="composer-plus" aria-label="更多操作" onClick={() => setPlusOpen((value) => !value)}><AppIcon name="plus" size={17} /></button>
                 {plusOpen ? (
                   <div className="oa-popover oa-plus-menu" data-testid="composer-plus-menu">
-                    <button type="button" data-testid="plus-open-workspace" onClick={() => { setRightPanelOpen(true); setPlusOpen(false); }}>
-                      打开工作区 <small>高级设置</small>
-                    </button>
                     <button type="button" data-testid="plus-new-task" onClick={startNewSession}>
                       新建任务
                     </button>
