@@ -211,3 +211,35 @@ relay 热加载: +[colab-c] -[]
 
 策略来源未知（直接构造的 `Policy`，如单测）时 `RelayArgsFor` 仍退回静态
 `-backend name=host:port` 列表，行为与旧版一致。
+
+## 9. 面板的事实来源（2026-12-14 起）
+
+`executors.json` 曾同时承担两件事：`bridge executor apply` 的落盘摘要，以及
+dash 面板合成「服务器卡」的输入。后者是错的：**只有 `apply` 会写这个文件，
+没有任何定时器或对账会刷新它**，所以只要最后一次 apply 之后策略/端口/上下架
+有变动，摘要就永久停在旧状态。2026-12-14 的事故就是它：`prized` 的策略和
+执行端都删了，摘要条目还在，而它记录的 19021 已被另一台执行端复用，面板
+于是显示「prized 在线」并挂着别人的规格。
+
+现在面板只用三份**在运行时被持续维护**的事实：
+
+| 来源 | 回答什么 | 谁在写 |
+| --- | --- | --- |
+| `~/.config/bridge/executors/<name>.json` | 这个执行端声明自己是什么（kind、roots、槽位、region） | 执行端安装/`apply` |
+| `backends.json` | 控制面怎么调度它（URL、token、优先级） | `apply` / 手改 |
+| `relay-status.json` | 它现在真的连上了吗（成员、端口、注册数） | relay 进程，秒级 |
+
+规则：
+
+- **同一 `backend_url` 只出一张卡**。名字优先取执行端 `/v1/health` 的
+  `name`，其次 `executors/` 策略名，再次 `backends.json` 名；其余名字进
+  `aliases` 只做展示，不单独出卡，也不影响调度。
+- **身份校验**：health 报的名字与卡片名不一致时，卡片标
+  `identity_mismatch`、降级并显示真实名字，绝不按旧名显示在线。
+- **kind/副标题回填**：`health.runtime_kind` > 策略 `kind` > 常驻兜底；
+  副标题取 account/host/runtime_id。缺失字段区分「未上报」与「不适用」
+  （常驻设备没有租约实例 id），只有完全无数据才显示 `unknown`。
+- `executors.json` 仍保留给 `bridge executor ls`/漂移检查，但面板每轮对账
+  会删掉残留条目（策略文件已不存在，或既不在 `executors/` 也不在
+  `backends.json`），并写审计日志 `registry_prune`。摘要 `updated` 超过
+  24h 时面板标「已过期」，以三份事实来源为准。

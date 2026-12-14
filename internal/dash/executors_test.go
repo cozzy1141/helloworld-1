@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/stickland1101/bridge/internal/client"
+	"github.com/stickland1101/bridge/internal/executor"
 	"github.com/stickland1101/bridge/internal/proto"
 	"github.com/stickland1101/bridge/internal/relayctl"
 	"github.com/stickland1101/bridge/internal/sched"
@@ -407,9 +408,20 @@ func TestColabLeaseCardsExpand(t *testing.T) {
 	}
 }
 
-// TestServerExecutorCardsMergeRelayAndExecutors 覆盖服务器执行端一卡一台：
-// executors.json 元数据 + relay-status 成员合并，colab 成员交给租约卡。
-func TestServerExecutorCardsMergeRelayAndExecutors(t *testing.T) {
+// writePolicy 在 executors/ 目录写一份最小策略（面板只读解析展示字段，
+// 不做 Validate，所以不需要 token 文件）。
+func writePolicy(t *testing.T, dir, name, body string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(dir, name+".json"), body)
+}
+
+// TestServerExecutorCardsMergeRelayAndPolicies 覆盖服务器执行端一卡一台：
+// executors/ 策略元数据 + backends.json 的 URL + relay-status 成员合并，
+// colab 成员交给租约卡。
+func TestServerExecutorCardsMergeRelayAndPolicies(t *testing.T) {
 	now := time.Now().Unix()
 	agentSrv := newHealthServer(t, 0.8, 2, 6)
 	ecsSrv := newHealthServer(t, 1.2, 0, 4)
@@ -417,12 +429,16 @@ func TestServerExecutorCardsMergeRelayAndExecutors(t *testing.T) {
 	legacySrv := newHealthServer(t, 0.1, 0, 1)
 
 	dir := t.TempDir()
+	polDir := filepath.Join(dir, "executors")
+	writePolicy(t, polDir, "agent", `{"name":"agent","kind":"","roots":["/work","/tmp"],"sessions":{"max":8,"idle":"30m"}}`)
+	writePolicy(t, polDir, "ecs2", `{"name":"ecs2","kind":"resident","roots":["/data"],"sessions":{"max":4}}`)
+	// 调度摘要：面板不再读它取 URL/roots，但会对账清理；这里放一条与策略
+	// 一致的条目（应保留）+ 一条残留（应被删除）。
 	exPath := filepath.Join(dir, "executors.json")
-	writeFile(t, exPath, fmt.Sprintf(`{"version":1,"executors":{
-		"agent":{"kind":"","backend_url":%q,"roots":["/work","/tmp"],"sessions":{"max":8,"idle":"30m"},"applied_at":%d},
-		"ecs2":{"backend_url":%q,"roots":["/data"],"sessions":{"max":4},"applied_at":%d},
-		"colab-a":{"kind":"colab","backend_url":"http://127.0.0.1:19002","sessions":{"max":2},"applied_at":%d}
-	}}`, agentSrv.URL, now, ecsSrv.URL, now, now))
+	writeFile(t, exPath, fmt.Sprintf(`{"version":1,"updated":%d,"executors":{
+		"agent":{"backend_url":%q,"applied_at":%d},
+		"ghost":{"backend_url":"http://127.0.0.1:19999","policy_path":"/nonexistent/ghost.json","applied_at":%d}
+	}}`, now, agentSrv.URL, now, now))
 
 	control := filepath.Join(dir, "relay-control.json")
 	writeFile(t, control, `{"version":1,"groups":{"18880":{"enabled":true},"18881":{"enabled":true}}}`)
@@ -444,20 +460,22 @@ func TestServerExecutorCardsMergeRelayAndExecutors(t *testing.T) {
 		{"backend":"colab-a","account":"primary","id":"l-a","status":"active","role":"active","expires_at":%d}]}`, now+3600))
 
 	cfg := Config{
-		History:          5,
-		SchedPolicyPath:  policy,
-		LeasesPath:       leases,
-		ColabLeasePath:   leasePath,
-		ExecutorsPath:    exPath,
-		RelayControlPath: control,
-		RelayStatusPath:  status,
-		LeaseURL:         func(l sched.ColabLease) string { return colabSrv.URL },
+		History:           5,
+		SchedPolicyPath:   policy,
+		LeasesPath:        leases,
+		ColabLeasePath:    leasePath,
+		ExecutorsPath:     exPath,
+		ExecutorPolicyDir: polDir,
+		RelayControlPath:  control,
+		RelayStatusPath:   status,
+		LeaseURL:          func(l sched.ColabLease) string { return colabSrv.URL },
 	}
 	isolateColabStatePaths(t, &cfg)
-	// backends.json 里保留 agent（旧卡）与一个无关后端 legacy1：
-	// agent 应让位给 server 卡，legacy1 仍是传统卡片。
+	// backends.json 里保留 agent（旧卡）、ecs2 与一个无关后端 legacy1：
+	// agent/ecs2 应让位给 server 卡，legacy1 仍是传统卡片。
 	rt := loadRouter(t, fmt.Sprintf(`{"name":"agent","url":%q,"local":false},`+
-		`{"name":"legacy1","url":%q,"local":false}`, legacySrv.URL, legacySrv.URL))
+		`{"name":"ecs2","url":%q,"local":false},`+
+		`{"name":"legacy1","url":%q,"local":false}`, agentSrv.URL, ecsSrv.URL, legacySrv.URL))
 	c := New(rt, cfg)
 	snap := c.Refresh(context.Background())
 	by := cardsByName(snap)
@@ -467,13 +485,19 @@ func TestServerExecutorCardsMergeRelayAndExecutors(t *testing.T) {
 		t.Fatalf("agent 应为 server 卡，得到 %q", agent.Kind)
 	}
 	if agent.URL != agentSrv.URL {
-		t.Fatalf("agent URL 应取 executors.json：%q", agent.URL)
+		t.Fatalf("agent URL 应取 backends.json：%q", agent.URL)
 	}
 	if strings.Join(agent.Roots, ",") != "/work,/tmp" {
 		t.Fatalf("agent roots = %+v", agent.Roots)
 	}
 	if agent.MaxSessions != 8 || agent.Sessions != 2 || !agent.OK || agent.Load1 != 0.8 {
 		t.Fatalf("agent 实测健康/上限不对：%+v", agent)
+	}
+	if agent.RuntimeKind != executor.KindResident {
+		t.Fatalf("空 kind 策略应回填 resident，得到 %q", agent.RuntimeKind)
+	}
+	if !agent.Deletable {
+		t.Fatal("有 resident 策略的设备应可删除")
 	}
 	ecs := by["ecs2"]
 	if ecs.Kind != "server" || ecs.URL != ecsSrv.URL || !ecs.OK || ecs.MaxSessions != 4 {
@@ -497,22 +521,34 @@ func TestServerExecutorCardsMergeRelayAndExecutors(t *testing.T) {
 	if snap.Relay == nil || !snap.Relay.Reported {
 		t.Fatalf("relay 上报标记丢失：%+v", snap.Relay)
 	}
+	// 对账：ghost 条目没有策略、也不在 backends.json → 从摘要里删掉。
+	if snap.Registry == nil || len(snap.Registry.Pruned) == 0 {
+		t.Fatalf("注册表对账应记录删除动作：%+v", snap.Registry)
+	}
+	raw, err := os.ReadFile(exPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "ghost") {
+		t.Fatalf("残留条目应被删除：%s", raw)
+	}
+	if !strings.Contains(string(raw), "agent") {
+		t.Fatalf("有效条目不应被删：%s", raw)
+	}
 }
 
 // TestServerCardsSkipColabPoolMembers 覆盖幽灵卡：relay 18881 组上报了
-// Colab 池成员，但 executors.json 与租约文件都没有 colab-a 的记录，
-// 这些成员不能合成服务器卡；普通 agent/ecs2 卡保持不变。
+// Colab 池成员，但策略目录与租约文件都没有 colab-a 的记录，这些成员不能
+// 合成服务器卡；普通 agent/ecs2 卡不受影响。
 func TestServerCardsSkipColabPoolMembers(t *testing.T) {
 	now := time.Now().Unix()
 	agentSrv := newHealthServer(t, 0.8, 2, 6)
 	ecsSrv := newHealthServer(t, 1.2, 0, 4)
 
 	dir := t.TempDir()
-	exPath := filepath.Join(dir, "executors.json")
-	writeFile(t, exPath, fmt.Sprintf(`{"version":1,"executors":{
-		"agent":{"backend_url":%q,"roots":["/work"],"sessions":{"max":8},"applied_at":%d},
-		"ecs2":{"backend_url":%q,"roots":["/data"],"sessions":{"max":4},"applied_at":%d}
-	}}`, agentSrv.URL, now, ecsSrv.URL, now))
+	polDir := filepath.Join(dir, "executors")
+	writePolicy(t, polDir, "agent", `{"name":"agent","roots":["/work"],"sessions":{"max":8}}`)
+	writePolicy(t, polDir, "ecs2", `{"name":"ecs2","kind":"resident","roots":["/data"],"sessions":{"max":4}}`)
 
 	control := filepath.Join(dir, "relay-control.json")
 	writeFile(t, control, `{"version":1,"groups":{"18880":{"enabled":true},"18881":{"enabled":true}}}`)
@@ -534,17 +570,18 @@ func TestServerCardsSkipColabPoolMembers(t *testing.T) {
 	writeFile(t, leasePath, `{"version":1,"leases":[]}`)
 
 	cfg := Config{
-		History:          5,
-		SchedPolicyPath:  policy,
-		LeasesPath:       leases,
-		ColabLeasePath:   leasePath,
-		ExecutorsPath:    exPath,
-		RelayControlPath: control,
-		RelayStatusPath:  status,
+		History:           5,
+		SchedPolicyPath:   policy,
+		LeasesPath:        leases,
+		ColabLeasePath:    leasePath,
+		ExecutorPolicyDir: polDir,
+		RelayControlPath:  control,
+		RelayStatusPath:   status,
 	}
 	isolateColabStatePaths(t, &cfg)
 	// backends.json 里没有池中任何一台：若冒出 colab-* 卡只能是 relay 成员误合成。
-	c := New(loadRouter(t, ""), cfg)
+	c := New(loadRouter(t, fmt.Sprintf(`{"name":"agent","url":%q,"local":false},`+
+		`{"name":"ecs2","url":%q,"local":false}`, agentSrv.URL, ecsSrv.URL)), cfg)
 	snap := c.Refresh(context.Background())
 	by := cardsByName(snap)
 
