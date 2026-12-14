@@ -121,6 +121,12 @@ label.oa-field | API key
 p.oa-panel-note | 未配置网关地址和 API key
 ```
 
+### 基线漂移（记录，不追平）
+
+- 克隆时 `origin/beta = 666b198`；本 lane 运行期间 beta 被其他 lane 前进到
+  `47496a8`（合入 error-plain / vault-actions）。`666b198` 仍是当前 beta 的祖先，
+  本分支未 rebase、未合并 beta（按令只推本分支）。合入时由集成方决定顺序。
+
 ## 4. 结论
 
 - 界面说明性文字已按要求清扫；空状态 = 一句提示 + 示例；错误提示仍是人话短句；
