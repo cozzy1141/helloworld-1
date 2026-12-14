@@ -3336,6 +3336,10 @@ class LeaseManager:
           存在与形态，不生成、不派生、不写任何文件。
         * 注入只到租约 kernel 的 os.environ，serve/ lane 子进程自然继承；
           ``.git-credentials`` 一个字节都不写。
+        * 新租约 bootstrap 前 helper 可能尚未由 ``bridge cred install`` 安装：
+          注入阶段用 ``require_helper=False`` 只校验七值、写 helper 指针并
+          scrub；bootstrap 之后的 readiness/doctor 与
+          ``ensure_git_cred_capability()`` 门禁兜底校验 helper 已就绪。
         * 缺键/形态非法/无 kernel 一律 fail-closed：抛
           ``GitCredCapabilityMissing``，绝不回退 staged PAT。
         * 日志/返回只含键名、路径、指纹与 helper 动作，无明文。
@@ -3377,7 +3381,7 @@ class LeaseManager:
             )
             self._note_gitcred_capability_ok(lease_id)
             return True
-        code = gitcred_capability.injection_code(pairs)
+        code = gitcred_capability.injection_code(pairs, require_helper=False)
         try:
             stdout, stderr, rc = self._maint_execute_code(
                 backend_name,

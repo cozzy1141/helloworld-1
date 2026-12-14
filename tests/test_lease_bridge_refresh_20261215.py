@@ -137,6 +137,7 @@ class FakeRuntime:
         self.unassigns = []
         self.endpoint = "m-s-refresh"
         self.capability_fail = False
+        self.capability_requires_preinstalled_helper = False
         self.bootstrap_stdout = OK_STDOUT
         self.bootstrap_rc = 0
         self.hang_bootstrap = False
@@ -172,6 +173,11 @@ class FakeRuntime:
         self.execs.append(code)
         if CAPABILITY_MARKER in code:
             if self.capability_fail:
+                return "", "gitcred capability needs cred-git-helper", 1
+            if (
+                self.capability_requires_preinstalled_helper
+                and "require_helper=False" not in code
+            ):
                 return "", "gitcred capability needs cred-git-helper", 1
             return (
                 CAPABILITY_MARKER
@@ -458,6 +464,52 @@ def test_capability_missing_keys_fails_closed_and_scrubs_staged(
         assert not any("__BRIDGE_BOOTSTRAP__" in c for c in rt.execs)
         assert any(SCRUB_MARKER in c for c in rt.execs), "失败后仍需尽力 scrub 旧 staged"
         assert not any("__GITCRED__ ok" in c for c in rt.execs)
+    finally:
+        mgr.shutdown()
+
+
+def test_new_lease_bootstrap_injection_does_not_require_preinstalled_helper(
+    tmp_path: Path, clean_capability_env
+):
+    """新租约 bootstrap 前 helper 尚未安装，注入不得要求 helper 预装。
+
+    旧行为在 presync 调 injection_code(pairs) 默认 require_helper=True，
+    新租约会在 bootstrap 安装 credtools shim 之前就 fail-closed。修复后注入
+    用 require_helper=False，随后 bootstrap 跑 readiness/doctor 门禁兜底。
+    """
+    rt = FakeRuntime()
+    rt.capability_requires_preinstalled_helper = True
+    mgr, store = _make_mgr(tmp_path, rt, capability=True)
+    try:
+        rec = mgr.create("primary", async_=False)
+        assert rec["status"] == el.LEASE_ACTIVE
+        assert rec.get("degraded") is False
+        assert rec.get("draining") is False
+
+        inject_idx = next(
+            i
+            for i, c in enumerate(rt.execs)
+            if CAPABILITY_MARKER in c and "require_helper=False" in c
+        )
+        boot_idx = next(i for i, c in enumerate(rt.execs) if "__BRIDGE_BOOTSTRAP__" in c)
+        assert inject_idx < boot_idx, "注入必须早于 bootstrap 安装 helper"
+        inject_code = rt.execs[inject_idx]
+        assert "!cred-git-helper" in inject_code
+        assert "store --file=/work/gitcred-stage" not in inject_code
+
+        boot_code = rt.execs[boot_idx]
+        assert "GIT_CRED_CAPABILITY = True" in boot_code
+        assert "def ensure_bridge_cred_shims(" in boot_code
+        assert '["cred", "install", "-dir", install_dir]' in boot_code or (
+            "['cred', 'install', '-dir', install_dir]" in boot_code
+        )
+        assert '["cred", "doctor", "-capability-only", "-no-broker"]' in boot_code or (
+            "['cred', 'doctor', '-capability-only', '-no-broker']" in boot_code
+        )
+        assert boot_code.index("bridge_state = ensure_bridge()") < boot_code.index(
+            "if GIT_CRED_CAPABILITY:"
+        )
+        assert "ensure_git_cred_capability()" in boot_code
     finally:
         mgr.shutdown()
 
