@@ -341,6 +341,119 @@ class CapabilityModeTest(unittest.TestCase):
         self.assertFalse(gc.enabled(el.LeaseConfig(gitcred_capability=True)))
 
 
+
+class LeaseEnvFileCollectTest(unittest.TestCase):
+    """collect() 的 lane.env 补齐：fresh 读、进程 env 优先、缺失 fail-closed。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+        self.env_file = self.base / "cred-broker" / "lane.env"
+        self.env_file.parent.mkdir(parents=True)
+        keys = (gc.CAPABILITY_ENV, gc.LEASE_ENV_FILE_ENV, *gc.CAPABILITY_KEYS)
+        self._saved = {k: os.environ.get(k) for k in keys}
+        for key in keys:
+            os.environ.pop(key, None)
+        self._saved_paths = gc.LEASE_ENV_DEFAULT_PATHS
+
+    def tearDown(self):
+        gc.LEASE_ENV_DEFAULT_PATHS = self._saved_paths
+        for key, value in self._saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        self._tmp.cleanup()
+
+    def _write(self, pairs, path=None):
+        target = self.env_file if path is None else Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            "\n".join(f"{key}={value}" for key, value in pairs.items()) + "\n",
+            encoding="utf-8",
+        )
+        return target
+
+    def test_explicit_env_file_fills_all_seven_values(self):
+        self._write(CRED_ENV)
+        os.environ[gc.LEASE_ENV_FILE_ENV] = str(self.env_file)
+        self.assertEqual(gc.collect(), CRED_ENV)
+
+    def test_each_collect_rereads_renewed_env_file(self):
+        self._write(CRED_ENV)
+        os.environ[gc.LEASE_ENV_FILE_ENV] = str(self.env_file)
+        first = gc.collect()
+        renewed = dict(CRED_ENV)
+        renewed["BRIDGE_CRED_TOKEN"] = "cbt_renewed-after-watch-0002"
+        renewed["BRIDGE_CRED_EXPIRES"] = "2026-12-14T13:00:00Z"
+        self._write(renewed)
+        second = gc.collect()
+        self.assertEqual(first["BRIDGE_CRED_TOKEN"], CRED_ENV["BRIDGE_CRED_TOKEN"])
+        self.assertEqual(second["BRIDGE_CRED_TOKEN"], renewed["BRIDGE_CRED_TOKEN"])
+        self.assertEqual(second["BRIDGE_CRED_EXPIRES"], renewed["BRIDGE_CRED_EXPIRES"])
+
+    def test_process_env_wins_and_complete_env_does_not_read_file(self):
+        os.environ.update(CRED_ENV)
+        os.environ[gc.LEASE_ENV_FILE_ENV] = str(self.base / "missing-lane.env")
+        self.assertEqual(gc.collect(), CRED_ENV)
+
+    def test_partial_process_env_overrides_file_and_is_filled(self):
+        file_pairs = dict(CRED_ENV)
+        file_pairs["BRIDGE_CRED_URL"] = "https://from-file.invalid/broker"
+        file_pairs["BRIDGE_CRED_ID"] = "cap-from-file"
+        self._write(file_pairs)
+        os.environ[gc.LEASE_ENV_FILE_ENV] = str(self.env_file)
+        os.environ["BRIDGE_CRED_URL"] = "https://from-process.invalid/broker"
+        out = gc.collect()
+        self.assertEqual(out["BRIDGE_CRED_URL"], "https://from-process.invalid/broker")
+        self.assertEqual(out["BRIDGE_CRED_ID"], "cap-from-file")
+        self.assertEqual(out["BRIDGE_CRED_TOKEN"], CRED_ENV["BRIDGE_CRED_TOKEN"])
+
+    def test_default_paths_try_both_hosts_in_order(self):
+        self._write(CRED_ENV)
+        gc.LEASE_ENV_DEFAULT_PATHS = (
+            str(self.base / "missing-home" / "lane.env"),
+            str(self.env_file),
+        )
+        os.environ.pop(gc.LEASE_ENV_FILE_ENV, None)
+        self.assertEqual(gc.collect()["BRIDGE_CRED_TOKEN"], CRED_ENV["BRIDGE_CRED_TOKEN"])
+
+    def test_missing_env_file_fails_closed_without_pat_fallback(self):
+        missing = self.base / "no-such-lane.env"
+        os.environ[gc.LEASE_ENV_FILE_ENV] = str(missing)
+        with self.assertRaises(gc.CapabilityUnavailable) as ctx:
+            gc.collect()
+        self.assertEqual(ctx.exception.error_code, gc.CAPABILITY_MISSING_CODE)
+        self.assertEqual(set(ctx.exception.missing), set(gc.CAPABILITY_KEYS))
+        self.assertIn(str(missing), str(ctx.exception))
+        self.assertNotIn("ghp_", str(ctx.exception))
+
+    def test_unreadable_env_file_fails_closed(self):
+        # 目录代替文件：read_text 抛 IsADirectoryError（OSError），同样 fail-closed。
+        self.env_file.mkdir()
+        os.environ[gc.LEASE_ENV_FILE_ENV] = str(self.env_file)
+        with self.assertRaises(gc.CapabilityUnavailable) as ctx:
+            gc.collect()
+        self.assertEqual(ctx.exception.error_code, gc.CAPABILITY_MISSING_CODE)
+        self.assertIn("IsADirectoryError", str(ctx.exception))
+        self.assertEqual(set(ctx.exception.missing), set(gc.CAPABILITY_KEYS))
+
+    def test_parser_only_accepts_seven_capability_keys(self):
+        self._write(
+            {
+                **CRED_ENV,
+                "BRIDGE_CRED_LEASE_ENV_FILE": "/tmp/other-lane.env",
+                "GIT_CREDENTIALS": "https://user:pat@github.com",
+                "ANTHROPIC_AUTH_TOKEN": "sk-not-ours",
+            }
+        )
+        os.environ[gc.LEASE_ENV_FILE_ENV] = str(self.env_file)
+        out = gc.collect()
+        self.assertEqual(sorted(out), sorted(gc.CAPABILITY_KEYS))
+        self.assertNotIn("GIT_CREDENTIALS", out)
+        self.assertNotIn("sk-not-ours", str(out))
+
+
 class RemoteFragmentTest(unittest.TestCase):
     def test_scrub_code_only_lists_paths(self):
         code = gc.scrub_code()

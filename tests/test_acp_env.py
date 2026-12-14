@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import contextlib
 import io
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "harness"))
@@ -83,6 +85,48 @@ class AcpEnvTest(unittest.TestCase):
             acp_env.extract_env({"A": "x\ny"})
         with self.assertRaises(SystemExit):
             acp_env.extract_env(["not", "a", "dict"])
+
+    def test_static_dispatch_switches_pass_through_and_token_never_renders(self):
+        switches = {
+            "BRIDGE_CRED_DISPATCH": "on",
+            "BRIDGE_CRED_DISPATCH_MODE": "lease",
+            "BRIDGE_CRED_CAPABILITY_ONLY": "on",
+            "BRIDGE_CRED_ADMIN_SOCKET": "/home/collin/.local/state/bridge/cred-broker/admin.sock",
+            "BRIDGE_CRED_URL": "https://cred.invalid/v1/cred",
+            "BRIDGE_CRED_DECLARATION_FILE": "/home/collin/.config/bridge/lease-dispatch.json",
+            "BRIDGE_CRED_LEASE_TOKEN_FILE": "/home/collin/.local/state/bridge/cred-broker/lease.token",
+            "BRIDGE_CRED_LEASE_END": "on",
+        }
+        source = dict(switches)
+        source["BRIDGE_CRED_TOKEN"] = "cbt_must-never-be-rendered-0001"
+        with mock.patch.dict(os.environ, source, clear=False):
+            rc, out = self.render({"ANTHROPIC_BASE_URL": "https://example.invalid"})
+        self.assertEqual(rc, 0)
+        body = self.out.read_text()
+        self.assertIn("export ANTHROPIC_BASE_URL='https://example.invalid'", body)
+        for key, value in switches.items():
+            self.assertIn(f"export {key}='{value}'", body)
+        self.assertNotIn("BRIDGE_CRED_TOKEN", body)
+        self.assertNotIn("cbt_must-never-be-rendered-0001", body)
+        self.assertNotIn("cbt_must-never-be-rendered-0001", out)
+
+    def test_render_never_emits_token_from_source_or_payload(self):
+        body = acp_env.render(
+            {"A": "1", "BRIDGE_CRED_TOKEN": "cbt_payload-token-0002"},
+            source={"BRIDGE_CRED_TOKEN": "cbt_source-token-0003"},
+        ).decode()
+        self.assertIn("export A='1'", body)
+        self.assertNotIn("BRIDGE_CRED_TOKEN", body)
+        self.assertNotIn("cbt_payload-token-0002", body)
+        self.assertNotIn("cbt_source-token-0003", body)
+
+    def test_static_source_wins_over_payload_for_dispatch_switches(self):
+        body = acp_env.render(
+            {"BRIDGE_CRED_DISPATCH": "off"},
+            source={"BRIDGE_CRED_DISPATCH": "on"},
+        ).decode()
+        self.assertIn("export BRIDGE_CRED_DISPATCH='on'", body)
+        self.assertNotIn("export BRIDGE_CRED_DISPATCH='off'", body)
 
     def test_missing_entry_is_error(self):
         buf = io.StringIO()
