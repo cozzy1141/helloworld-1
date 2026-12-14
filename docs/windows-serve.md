@@ -218,9 +218,6 @@ make windows-dist VERSION=windows-v1.2.3
   `VERSION=7 位短 SHA`；`workflow_dispatch` / `windows-v*` tag 出
   amd64+arm64）与 `.cnb.yml` 的 `windows-exe-main-push` / 手动触发
   （上传仓库内网 CNB OCI 制品），都不创建 release、不推镜像、不对外发布。
-- 执行端目录：exe 作为一等单元 `artifacts/bridge-windows-amd64.json`
-  （`bridge-exe`）挂在内置 `windows` profile 上，dash 执行端安装页可勾选
-  查看；添加/卸载/真机验收见 [executor-exe-windows.md](executor-exe-windows.md)。
 - 发布是人工步骤：上传两个 `.exe`、两个 `.sha256`、两个 `.ps1` 到 release。
 - 交叉编译命令（可手工复现）：
 

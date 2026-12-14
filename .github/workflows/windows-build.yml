@@ -2,8 +2,7 @@ name: windows-build
 
 # Build-only template: produces the native Windows executor binaries + SHA-256.
 # It intentionally does NOT create a GitHub release, upload to a release, or
-# push images. Publishing is a separate, manual step (see docs/windows-serve.md
-# and docs/executor-exe-windows.md).
+# push images. Publishing is a separate, manual step (see docs/windows-serve.md).
 #
 # - push to main: amd64 only, VERSION = 7-char commit SHA (same version skew
 #   rule as the Docker images), artifacts kept in the workflow run.
