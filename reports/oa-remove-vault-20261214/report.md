@@ -211,16 +211,17 @@ git ls-remote https://github.com/stickland1101/one-agent.git \
 
 只推了 `fix/one-agent-remove-vault-20261214`；`beta`/`main` 未动，未合并、未删分支。
 
-### 分支 head（撰写/推送时实测）
+### 分支 head
 
-```
-20ac907b7bc8f0537488d359a7b5db4bf15ff9fc   refs/heads/fix/one-agent-remove-vault-20261214
+`20ac907b7bc8f0537488d359a7b5db4bf15ff9fc` 是「代码 + 用例 + 产物 + 证据 +
+首版报告」的完整提交。其后的提交只在 `reports/oa-remove-vault-20261214/` 内
+追加 head 记录与冲突口径，所以分支 head 以 `ls-remote` 输出为准，且
+
+```bash
+git diff 20ac907..<ls-remote 给出的 head> --stat   # 只会列出 reports/
 ```
 
-该 head 即「代码 + 用例 + 产物 + 证据 + 本报告」的完整状态。此后若再有人只改
-`reports/oa-remove-vault-20261214/` 里的措辞，`git diff 20ac907..HEAD --stat`
-只会列出本目录；代码/测试/产物仍以 `20ac907` 为准，评审可用上面那条
-`ls-remote` 复核。
+代码/测试/产物仍以 `20ac907` 为准。
 
 ---
 
