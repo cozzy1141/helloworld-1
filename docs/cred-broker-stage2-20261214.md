@@ -260,3 +260,86 @@ export OPENAI_API_KEY="$BRIDGE_AI_KEY"
 - 模型匹配是 `*` glob，不是正则；大小写敏感，与上游模型名一致。
 - 只代理 `chat/completions` 与 `models` 两个端点；embeddings、images、responses
   等需要时按同一模式扩展（判权 + 预留 + 注入 + 审计），未在本次范围。
+
+## 7. 结算与联合回测（20261214）
+
+### 7.1 Gate0
+
+| 项 | 结果 |
+| --- | --- |
+| 宿主 | 租约宿主 `63f6b3cca5a8`（有 `/work`，非控制面 `hcss-ecs-47d5`） |
+| `/work` 可用 | 103G（阈值 20G，通过） |
+| staged 凭据 | `/work/gitcred-stage/.git-credentials` 存在，`0600`（通过） |
+| clone | `git -c credential.helper='store --file=/work/gitcred-stage/.git-credentials' clone …`，未用匿名 clone、未 `--unshallow`、未做全量 blob 对比 |
+| 隔离目录 | `/work/bridge-cred-stage2-63f6b3cc`（分支检查）、`/work/bridge-cred-stage2-63f6b3cc-beta`（联合验收 worktree） |
+| 临时目录 | 仅 `/tmp/lane-cred-stage2/` |
+
+### 7.2 基线与分支现状（重要）
+
+POC 结算于 `0097bdc`，其后 `origin/beta` 仍无 `internal/credbroker`；本阶段按指示以
+`0097bdc` 为基线叠加，先推骨架分支，骨架内容为
+
+- 通用 header 注入代理：`KindHTTP` 条目 + `/v1/http/<entry>/…`（条目/方法/路径/过期/撤销
+  双层判权，出站注入真实 header，剥 lane 凭据头，不跟随重定向，反 SSRF）；
+- AI 虚拟 key：`vk_` 签发（只存 sha256+前缀）+ `/v1/ai/<entry>/…`（条目/模型/额度/
+  过期/撤销，注入真实上游 key，SSE 透传与记账）。
+
+该骨架（`0cdd3dc`）在会话迁移期间被同一 stage2 目标上的并行实现取代，远端
+`fix/cred-broker-stage2-20261214` 现指向 `cef6eb1`（AI 虚拟 key 面，`/v1/ai`、`cbk_`）。
+通用 header 注入面随后作为 stage3 落地（`d10b9a5`，`/v1/api`、`cba_`、`KindAPI` +
+`Entry.Headers`）。两条都已合入 beta：
+
+| 提交 | 内容 |
+| --- | --- |
+| `cef6eb1` | stage2：per-lane AI 虚拟 key（本条分支 head） |
+| `d10b9a5` | stage3：通用 header 注入代理 |
+| `662fe44` / `c80c70f` | stage2 / stage3 合入 beta |
+| `d0faa6f` | beta 当前 head（已含 stage4），本次联合验收对象 |
+
+因此本报告的验收口径是「分支 head + beta 联合」：两项要求分别由 stage2（AI 虚拟 key）
+与 stage3（通用 header 注入）实现，未重复实现第二套代理，也未改写已合并行为。
+
+### 7.3 自动化测试
+
+```
+# 分支 head（cef6eb1）
+go test ./internal/credbroker/ -count=1        ok  15.083s
+go test ./internal/credbroker/ -race -count=1  ok  17.593s
+
+# beta d0faa6f（stage2 + stage3 同时在位）
+go test ./internal/credbroker/ -count=1        ok  17.179s
+go test ./internal/credbroker/ -race -count=1  ok  21.159s
+```
+
+工具链 `go1.27.5`（`GOTOOLCHAIN`），`go vet` 无告警；未改动 lane 现有凭据路径。
+
+### 7.4 端到端回测（本地假上游，54 项全过）
+
+驱动：`/tmp/lane-cred-stage2/demo/run_backtest.sh`（真实 `cred-broker` 二进制 + 管理面
+unix socket + 两个本地假上游 `:18898` / `:18897`）。密钥全部为构造假值，只放在 shell
+变量与上游子进程环境里；上游证据日志只记布尔事实（「收到的 Authorization 是否等于本假
+上游期望值」），从不记凭据值。证据：`/tmp/lane-cred-stage2/evidence/`。
+
+| 组 | 覆盖 | 结果 |
+| --- | --- | --- |
+| A1 | `/v1/api` 注入：上游收到真实 `Authorization`/`X-Api-Key`/`Cookie` 注入值；lane 的 `cba_` 票、`Cookie`、`X-Bridge-*` 均未被转发；上游 `Set-Cookie` 被剥离 | PASS |
+| A2/A3 | 无票 `401 token-missing`；伪造票 `401 token-invalid` | PASS |
+| A4/A5/A6/A7 | 换 lane `403 lane-mismatch`；越权路径 `403 path-not-allowed`；越权方法 `403 method-not-allowed`；越权上游 `403 host-not-allowed` | PASS |
+| A8/A9 | 过期 `401 token-expired`（最短合法 TTL 60s，计时到期）；撤销后立即 `401 token-revoked` | PASS |
+| A10 | 上游 302 指向授权外主机：3xx 原样回给 lane，注入凭据未随行（对端零命中） | PASS |
+| B1 | `/v1/ai` 注入：上游收到真实 AI key，未收到 `cbk_` 虚拟 key；`usage` 透传 | PASS |
+| B2 | SSE 流式透传：4 个 chunk 间隔 0.400/0.405/0.401s 陆续到达（非缓冲），`[DONE]` 透传 | PASS |
+| B3 | 无 key `401`；换 lane `403 lane-mismatch`；越权模型 `403 model-not-allowed`；超额 `429 quota-exceeded`；撤销 `401 token-revoked`；被拒调用零上游命中 | PASS |
+| C | 审计 `0600`；审计内无构造密钥值、无任何 `cba_`/`cbk_`/`cbt_`；lane 环境/工作树/近 60 提交补丁/all refs 提交信息/上游证据日志均无凭据命中；上游从未收到 `cba_`/`cbk_` 票 | PASS |
+
+审计摘要（该次运行）：35 行，其中 `deny=13`；`use.api`/`use.ai` allow 行只含
+`entry/token_id/lane/op/scope`，不含密钥、查询串、请求体或响应体。
+
+### 7.5 已知限制（沿用设计文档，未扩大）
+
+- `/v1/api` 响应按设计整体缓冲（上限 32 MiB）后再回 lane；流式透传由 `/v1/ai` 面承担，
+  本次以 SSE 实测（B2）。若通用面也需要流式，需按 stage3 文档单列改动。
+- 单进程 store：配额/撤销在单副本内强一致（POC 约束）。
+- 未触达生产：未部署、未读任何真实凭据值、未改生产 staged PAT。
+
+CRED-BROKER-STAGE2-20261214-DONE
