@@ -91,7 +91,7 @@ def pool_cfg(**overrides) -> rot.RotationConfig:
         "drain_timeout_s": 600.0,
     }
     pool.update(overrides.pop("pool", {}))
-    return rot.RotationConfig(enabled=True, lead_s=3600.0, pool=rot.PoolConfig(**pool), **overrides)
+    return rot.RotationConfig(enabled=True, proactive_reclaim=True, lead_s=3600.0, pool=rot.PoolConfig(**pool), **overrides)
 
 
 def load_entry(**kw) -> dict:

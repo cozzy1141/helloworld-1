@@ -43,6 +43,8 @@ def lease(
 
 def cfg(**kw) -> rot.RotationConfig:
     kw.setdefault("enabled", True)
+    # 既有轮转用例验证主动 drain/scale-in 语义；默认关闭由独立用例覆盖。
+    kw.setdefault("proactive_reclaim", True)
     # 既有补位用例默认关闭错峰（它们验证的是“立即补位”语义）；错峰行为由
     # StaggerPlanTest 显式开启 DEFAULT_CREATE_STAGGER_S 覆盖。
     kw.setdefault("stagger_s", 0.0)

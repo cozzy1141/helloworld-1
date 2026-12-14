@@ -61,11 +61,13 @@ const NAMES = [
   'fmtHMS', 'fmtDur', 'leaseStatus', 'leaseIsTerminal', 'leaseRank', 'leaseCreated',
   'sortLeases', 'splitLeases', 'leaseCountText', 'leaseRemainingLabel',
   'fmtNum', 'fmtAgo', 'fmtClock', 'poolCardHtml', 'poolColumnHtml',
+  'leaseActivatedAt', 'leaseReclaimedAt', 'leaseReclaimReason', 'leaseAliveSeconds',
 ];
 const body = NAMES.map((n) => extractFunction(HTML, n)).join('\n');
 const sandbox = new Function('esc', 'pill', `${body}\nreturn {
   fmtDur, sortLeases, splitLeases, leaseCountText, leaseRemainingLabel,
-  poolCardHtml, poolColumnHtml,
+  poolCardHtml, poolColumnHtml, leaseActivatedAt, leaseReclaimedAt,
+  leaseReclaimReason, leaseAliveSeconds,
 };`);
 const api = sandbox((v) => String(v ?? ''), (t, c) => `[${t}:${c}]`);
 
@@ -134,9 +136,30 @@ check(expanded.includes('只看当前'), '展开态缺少收回按钮');
 const onlyHistory = api.poolColumnHtml({ provider: 'p', kind: 'leased', leases: [rows[0]], events: [] }, false);
 check(onlyHistory.includes('当前没有在场租约（历史 1 条已折叠）'), '只有历史时提示错误');
 
+// 7) 激活/回收/存活时长：新字段优先，旧记录不伪造；卡片显示回收原因
+eq(api.leaseActivatedAt({ activated_at: 1000, started: 900 }), 1000, '激活时间应优先 activated_at');
+eq(api.leaseActivatedAt({ started_at: 1000 }), 1000, '缺少 activated_at 时回退 started_at');
+eq(api.leaseActivatedAt({}), 0, '缺失激活时间返回 0');
+eq(api.leaseReclaimedAt({ reclaimed_at: 1300 }), 1300, '回收时间读取 reclaimed_at');
+eq(api.leaseReclaimedAt({}), 0, '缺失回收时间返回 0');
+eq(api.leaseAliveSeconds({ activated_at: 1000, reclaimed_at: 1300 }, 2000), 300,
+  '已回收租约存活时长 = 回收 - 激活');
+eq(api.leaseAliveSeconds({ activated_at: 1000, status: 'active' }, 1200), 200,
+  '在场租约存活时长 = now - 激活');
+eq(api.leaseAliveSeconds({ status: 'active' }, 1200), null,
+  '旧记录缺激活时间不得伪造存活时长');
+const deadCard = api.poolCardHtml({
+  id: 'dead-card', provider: 'kaggle', kind: 'leased', status: 'stopped',
+  created: 900, activated_at: 1000, reclaimed_at: 1300, reclaim_reason: 'session_max',
+  alive_s: 300, remaining_s: 0, controls: {},
+});
+check(deadCard.includes('激活') && deadCard.includes('回收') && deadCard.includes('存活'),
+  '租约卡片缺少激活/回收/存活字段');
+check(deadCard.includes('session_max'), '租约卡片缺少回收原因');
+
 if (failures.length) {
   console.error('LEASE_LIST_HARNESS_FAIL');
   for (const f of failures) console.error(' - ' + f);
   process.exit(1);
 }
-console.log('LEASE_LIST_HARNESS_OK 6 groups: 排序/过滤/计数/负数截止/折叠/空当前');
+console.log('LEASE_LIST_HARNESS_OK 7 groups: 排序/过滤/计数/负数截止/折叠/空当前/时间字段');

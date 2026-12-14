@@ -61,6 +61,7 @@ def write_config(path: Path, *, enabled: bool = True, **overrides) -> None:
     pool.update(overrides.pop("pool", None) or {})
     doc = {
         "enabled": enabled,
+        "proactive_reclaim": True,
         "lead_s": 3600,
         "window_s": 21600,
         "drain_timeout_s": 300,

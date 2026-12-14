@@ -22,6 +22,9 @@
   （`{current, history, active, by_status}`）。`leases` 保留原顺序，兼容旧调用方。
 - 卡片新增 `slot/submitted/pushed_at/updated/failure_reason`；
   页面显示槽位、提交/启动/到期、排队时长与失败原因。
+- 租约记录与卡片另含激活/回收时间：`activated_at`、`reclaimed_at`、
+  `reclaim_reason`、`alive_s`（由 `build_card` 换算，缺失字段保持 0/null，
+  旧记录不伪造）；控制台租约表显示激活时间、存活时长与回收时间/原因。
 - UI：`renderPools` 只用 `current_leases` 铺首屏，`history_leases` 放进
   `<details>` 折叠，历史卡不渲染 stop/takeover/sentinel（终态操作会 404）。
 

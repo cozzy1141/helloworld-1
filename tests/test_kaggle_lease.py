@@ -195,6 +195,7 @@ def make_ctrl(
     successor_lead_adaptive: bool | None = None,
     successor_lead_margin_s: int | None = None,
     successor_lead_alert_s: int | None = None,
+    proactive_reclaim: bool = False,
 ):
     accounts = (
         accounts
@@ -210,6 +211,7 @@ def make_ctrl(
         session_max_s=12 * 3600,
         drain_at_s=11 * 3600,
         drain_grace_s=300,
+        proactive_reclaim=proactive_reclaim,
         register_timeout_s=1800,
         dataset_ready_timeout_s=dataset_ready_timeout_s,
         dataset_ready_poll_s=dataset_ready_poll_s,
@@ -687,7 +689,9 @@ def test_status_ok_path_still_uses_queue_and_register_timeouts(tmp_path):
 
 
 def test_11h_marks_draining_but_keeps_running_sessions(tmp_path):
-    ctrl, api, _ = make_ctrl(tmp_path, session_count=lambda rec: 2)
+    ctrl, api, _ = make_ctrl(
+        tmp_path, session_count=lambda rec: 2, proactive_reclaim=True
+    )
     rec = active_lease(ctrl)
     ctrl.reconcile(now=T0 + 11 * 3600)
     rec = ctrl.store.get(rec["id"])
@@ -699,7 +703,9 @@ def test_11h_marks_draining_but_keeps_running_sessions(tmp_path):
 
 def test_drain_waits_for_empty_then_retires_and_succeeds(tmp_path):
     sessions = {"n": 2}
-    ctrl, api, _ = make_ctrl(tmp_path, session_count=lambda rec: sessions["n"])
+    ctrl, api, _ = make_ctrl(
+        tmp_path, session_count=lambda rec: sessions["n"], proactive_reclaim=True
+    )
     rec = active_lease(ctrl)
     ctrl.reconcile(now=T0 + 11 * 3600)
     assert ctrl.store.get(rec["id"])["draining"] is True
@@ -716,7 +722,9 @@ def test_drain_waits_for_empty_then_retires_and_succeeds(tmp_path):
 
 
 def test_drain_grace_kills_when_session_count_unknown(tmp_path):
-    ctrl, api, _ = make_ctrl(tmp_path, session_count=lambda rec: None)
+    ctrl, api, _ = make_ctrl(
+        tmp_path, session_count=lambda rec: None, proactive_reclaim=True
+    )
     rec = active_lease(ctrl)
     ctrl.reconcile(now=T0 + 11 * 3600)
     assert ctrl.store.get(rec["id"])["status"] == kl.LEASE_ACTIVE
@@ -1624,7 +1632,9 @@ def test_empty_sentinel_marker_keeps_existing_drain_behavior(tmp_path, monkeypat
     marker = tmp_path / "sentinel.json"
     marker.write_text("{}")
     monkeypatch.setenv("COLAB_LAB_SENTINEL_STATE", str(marker))
-    ctrl, api, _ = make_ctrl(tmp_path, session_count=lambda rec: 1)
+    ctrl, api, _ = make_ctrl(
+        tmp_path, session_count=lambda rec: 1, proactive_reclaim=True
+    )
     rec = active_lease(ctrl)
     before = set(rec)
     ctrl._tick_lease(rec, T0 + ctrl.cfg.drain_at_s + 1)

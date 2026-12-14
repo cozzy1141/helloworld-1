@@ -185,6 +185,7 @@ bridge shim ── backends.json colab=http://127.0.0.1:19000 ──┐
 ```json
 {
   "enabled": false,
+  "proactive_reclaim": false,
   "lead_s": 3600,
   "window_s": 21600,
   "drain_timeout_s": 300,
@@ -207,14 +208,36 @@ bridge shim ── backends.json colab=http://127.0.0.1:19000 ──┐
 ```
 
 `enabled` 默认 **false**：先 dry-run 观察 plan，再打开。
+`proactive_reclaim` 默认 **false**：关闭时**不做主动回收**——即使 `enabled=true`
+且健康 active 临期，也不会提前标 draining / 触发 pool scale-in，健康租约一直跑到
+自然到期或上游回收（后继 warm 的创建/接班路径与真实丢失后的 Failover 不受影响）；
+显式设为 `true`（控制台状态里的 `config.proactive_reclaim` 可核对）才恢复旧的
+临期排空/交接与主动缩容语义。兼容别名 `reclaim_enabled` /
+`allow_proactive_reclaim`；非布尔值告警并按 false 处理。
+
+独立运行（未启用 RotationController）的 colab `LeaseManager` 使用
+`LeaseConfig.proactive_reclaim`（环境变量 `COLAB_LEASE_PROACTIVE_RECLAIM=1` 可开启），
+默认同样为 false：不提前 `maybe_rotate`，bootstrap 的 `REAP_ENFORCE` 也仅在
+`proactive_reclaim` 与 `reap_enforce` 同时为真时生效。
+
+Kaggle 侧对应开关为 `KaggleLeaseConfig.proactive_reclaim`（`kaggle-accounts.json`
+顶层/`lease`/`config` 节的同名键，或环境变量 `KAGGLE_PROACTIVE_RECLAIM=1` /
+`KAGGLE_RECLAIM_ENABLED=1`），默认 false：不在 `drain_at` 提前排空、不做
+desync 提前 drain；`session_max` 自然到期/上游丢失仍会退休并由既有 successor
+池上限逻辑接班。
+
+两类租约记录都会落账激活时间 `activated_at`、回收时间 `reclaimed_at` 与原因
+`reclaim_reason`（colab publish / kaggle public_row 均为整数秒，兼容 Go 解析）；
+旧记录缺字段时控制台显示 `—`，不崩溃也不伪造时间。控制台租约表展示激活时间、
+存活时长（`alive_s`）、到期时间与回收时间/原因。
 `lead_s=3600`（1 小时）是用户 2026-11-24 的拍板（原设计默认 900s）；
 注意 plan() 的语义：排空计时从 warm READY、active 进 draining 才开始，
 `drain_timeout_s=300` 一到就 Promote + Stop——1 小时 lead 主要是给
 warm 的 bootstrap / 失败重试留缓冲，不是让旧租约多活 1 小时；想让旧
 会话真正排空 1 小时，要把 `drain_timeout_s` 往 3600 放（观察项）。
 
-配置文件不存在时控制器用内置默认（`enabled=false`、`lead_s=3600`、
-`drain_timeout_s=300`，账号映射 primary→colab-a、cozzy1141→colab-b、
+配置文件不存在时控制器用内置默认（`enabled=false`、`proactive_reclaim=false`、
+`lead_s=3600`、`drain_timeout_s=300`，账号映射 primary→colab-a、cozzy1141→colab-b、
 cozzy1147→colab-c、cozzy1149→colab-d）；`accounts` 段只写要覆盖的
 映射即可，不用把账号再抄一遍。控制器每 tick 重读配置，改
 `enabled` / `lead_s` 热生效，不用重启 admin。
@@ -332,6 +355,8 @@ mean_lifetime_s=… source=… starts_per_account=… reason=… effective={…}
 `min_serving` 是**服务数量下限**（active + 常驻 warm + pool 三类租约的总和），
 与 `pool.enabled` 无关——`pool.enabled` 只控制“按负载扩缩容”：
 
+- 主动缩容（`_pool_scale_in`）受顶层 `proactive_reclaim` 门控：默认 false 时
+  健康 pool 成员不会被提前回收。
 - `0`（默认）= 按账号数自动推导：`N<=3` → 2，`N>=4` → `ceil(N/2)`，上限
   `N-1`（永远留一个账号做储备）。6 个账号 → 3；10 个账号 → 5。
 - `>0` = 显式下限（仍会被截到 `N-1`）。

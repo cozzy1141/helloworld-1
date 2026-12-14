@@ -484,6 +484,29 @@ def build_card(
         if kind_name == "resident"
         else None
     )
+    # 激活/回收时间：新字段优先；旧记录仅在已有真实 started_at/started 时
+    # 回退显示（不把 created 伪造成激活时间），缺失保持 0/空串。
+    if provider == "kaggle":
+        activated_raw = rec.get("activated_at") or rec.get("started_at")
+    else:
+        activated_raw = (
+            rec.get("activated_at") or rec.get("started_at") or rec.get("started")
+        )
+    activated_at = int(_number(activated_raw, 0))
+    reclaimed_at = int(_number(rec.get("reclaimed_at") or 0, 0))
+    reclaim_reason = str(rec.get("reclaim_reason") or rec.get("lost_reason") or "")
+    alive_s = None
+    if activated_at > 0:
+        if reclaimed_at > 0:
+            alive_s = max(0, reclaimed_at - activated_at)
+        elif str(rec.get("status") or rec.get("state") or "").lower() in (
+            "active",
+            "starting",
+            "warm",
+            "running",
+            "queued",
+        ):
+            alive_s = max(0, int(now) - activated_at)
     return {
         "provider": provider,
         "id": lease_id,
@@ -515,6 +538,10 @@ def build_card(
         "probe_failures": int(_number(rec.get("probe_failures"), 0)),
         "last_error": str(rec.get("last_error") or rec.get("error") or "")[:200],
         "lost_reason": str(rec.get("lost_reason") or ""),
+        "activated_at": activated_at,
+        "reclaimed_at": reclaimed_at,
+        "reclaim_reason": reclaim_reason,
+        "alive_s": alive_s,
         "generation": int(_number(rec.get("generation"), 1)),
         # —— discovery 泛化字段 ——
         "kind": kind_name,
@@ -746,7 +773,8 @@ def _apply_legacy_faces(card: dict[str, Any], legacy_card: dict[str, Any] | None
     if merged.get("balance") is None and isinstance(legacy_card.get("balance"), dict):
         merged["balance"] = dict(legacy_card["balance"])
     for key in ("site", "queue_latency_s", "probe_failures", "started",
-                "last_error", "lost_reason", "endpoint", "sentinel_since"):
+                "last_error", "lost_reason", "endpoint", "sentinel_since",
+                "activated_at", "reclaimed_at", "reclaim_reason", "alive_s"):
         if merged.get(key) in (None, "", 0) and legacy_card.get(key) not in (None, "", 0):
             merged[key] = legacy_card[key]
     if not merged.get("sentinel") and legacy_card.get("sentinel"):

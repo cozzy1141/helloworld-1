@@ -211,6 +211,7 @@ class LeaseManagerTest(unittest.TestCase):
         self.store = sch.StateStore(self.base / "state.json")
         self.rt = FakeRuntime()
         self.cfg = el.LeaseConfig(
+            proactive_reclaim=True,
             bridge_url="https://colab.example/dl/bridge/deadbeef",
             bridge_sha256="deadbeef",
             ttl_s=3600,

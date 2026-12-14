@@ -39,6 +39,7 @@ BACKENDS = ("colab-a", "colab-b", "colab-c", "colab-d", "colab-e", "colab-f")
 def cfg(**kw) -> rot.RotationConfig:
     base = dict(
         enabled=True,
+        proactive_reclaim=True,
         lead_s=3600.0,
         window_s=21600.0,
         pool=rot.PoolConfig(min_serving=3),

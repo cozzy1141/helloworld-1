@@ -94,7 +94,9 @@ codeg 适配层」收敛成一份可执行计划。每条都先写**现状**（�
 - **Colab 侧孤儿回收（本轮继续）**：bootstrap 的 `reap_orphans()` 默认
   **observe-only**，只认 `claude-agent-acp` / `pi-acpinator` /
   `/acp-bun/claude`，且要求 PPID=1、存活超过 `reap_min_age_s`（默认 900s）；
-  `reap_enforce=True` 或 `BRIDGE_REAP=1` 才真杀，`BRIDGE_REAP=0` 完全关闭。
+  `reap_enforce=True` 或 `BRIDGE_REAP=1` 且 `proactive_reclaim=True`
+  （`COLAB_LEASE_PROACTIVE_RECLAIM=1`）才真杀，`BRIDGE_REAP=0` 完全关闭；
+  `proactive_reclaim` 默认 false（不提前回收健康租约）。
 
 ### 0.6 测试
 
@@ -313,7 +315,7 @@ python3 -m unittest tests.test_executor_lease
 
 | 对象 | 现状 | 方案 |
 |---|---|---|
-| Colab adapter/CLI 进程 | `serve` 会话结束会杀进程组；SIGKILL/断线可能残留 | **已落地 observe-only**：bootstrap `reap_orphans()` 只报 PPID=1 且超龄的已知 adapter；`reap_enforce=True` 才 TERM/KILL |
+| Colab adapter/CLI 进程 | `serve` 会话结束会杀进程组；SIGKILL/断线可能残留 | **已落地 observe-only**：bootstrap `reap_orphans()` 只报 PPID=1 且超龄的已知 adapter；`reap_enforce=True` 且 `proactive_reclaim=True` 才 TERM/KILL（默认均不主动回收） |
 | Colab 临时文件 | 本轮 `/tmp/.acp-env`、artifact `.tmp` 有 TTL | 增加 `/work/.colab-lab/tmp`、npm `_cacache` 上限与 LRU |
 | 自定义 agent 二进制 | `~/.local/share/codeg/acp-binaries` 无 TTL | **已落地**：`deploy/codeg-acp-binaries-gc.sh`（默认 dry-run，`--apply` 才删；每个 agent 保留最新 `--keep` 个，默认 2；拒绝根目录） |
 | 任务历史 | `~/.local/state/bridge/tasks.jsonl` 8MiB 轮转一代 | 已实现；`-tasks off` 可关闭 |

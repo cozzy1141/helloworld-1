@@ -494,6 +494,10 @@ class PoolConfig:
 class RotationConfig:
     #: 默认关闭：轮转会在两个账号上同时占 runtime，必须由运维显式打开。
     enabled: bool = False
+    #: 主动回收开关（默认 OFF）：关闭时即使 enabled=true 也不做事先排空/
+    #: 缩容等主动退休，健康租约一直跑到自然到期或上游回收；显式打开后
+    #: 恢复旧的临期 drain / pool scale-in 语义。后继创建/接班路径不受影响。
+    proactive_reclaim: bool = False
     lead_s: float = 900.0  # 提前多久拉起后继（bootstrap + probe + 排空）
     window_s: float = 6 * 3600.0  # 一次租约计划服务时长
     drain_timeout_s: float = 300.0  # draining 预期排空时长；超期只告警，不触发 Stop（P0-2）
@@ -1164,6 +1168,9 @@ def _active_should_drain(
     if active.degraded:
         return True
     if active.expires_at is None:
+        return False
+    if not getattr(cfg, "proactive_reclaim", False):
+        # 默认不主动回收健康租约：临期也不提前 drain，等自然到期/上游回收。
         return False
     return active.expires_at - now <= cfg.lead_s
 
@@ -2524,6 +2531,9 @@ def _pool_scale_in(
     同一时间只允许一个 pool 成员处于 draining/stopping，避免连续缩容把池
     抽空；active 不在候选里，所以轮转主链路不受影响。
     """
+    if not getattr(cfg, "proactive_reclaim", False):
+        # 默认关闭主动缩容：不在健康时提前回收 pool 成员。
+        return None
     if _pool_globally_hot(active, pool, backend_load, cfg):
         return None
     n = sum(1 for acc in accounts if acc.enabled)

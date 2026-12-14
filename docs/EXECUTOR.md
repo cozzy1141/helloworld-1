@@ -64,8 +64,10 @@ sha256 校验后才落盘，单个可选工件失败不阻断 bridge/pi。清单
 
 bootstrap 还会调用 `reap_orphans()`：只观察“父进程已退出（PPID=1）且存活超过
 `reap_min_age_s`（默认 900s）”的已知 adapter/CLI，结果写进
-`__BRIDGE_REAP__`；默认不杀，`reap_enforce=True`（或 `BRIDGE_REAP=1`）才
-TERM/KILL，`BRIDGE_REAP=0` 完全关闭。
+`__BRIDGE_REAP__`；默认不杀，`reap_enforce=True`（或 `BRIDGE_REAP=1`）且
+租约主动回收总开关 `proactive_reclaim=True`（`COLAB_LEASE_PROACTIVE_RECLAIM=1`）
+同时开启时才 TERM/KILL，`BRIDGE_REAP=0` 完全关闭。`proactive_reclaim` 默认
+false：不提前轮换/主动回收，健康租约跑到 TTL 自然到期或上游回收。
 
 同时 bootstrap 给 `bridge serve` 注入运行时租约环境变量（只有元数据，没有 token）：
 
