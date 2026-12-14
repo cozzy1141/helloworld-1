@@ -391,6 +391,258 @@ func (l *LeaseIssuer) End(lease, lane, reason string) (int, error) {
 	return n, nil
 }
 
+// DeriveSpec is a dispatch-side request to reuse a lease capability for one
+// lane: the lane that is about to be started plus an optional, possibly
+// narrower, grant set. Empty grants inherit the lease's set unchanged.
+type DeriveSpec struct {
+	Trace   string
+	Session string
+	Lane    string
+	TTL     time.Duration
+	Grants  []Grant
+}
+
+// Derive turns one lease capability into the capability for one lane of that
+// lease. It is the Stage7 wiring point between the Stage6 issuer and the Stage4
+// dispatch/bootstrap path: instead of minting a fresh token per dispatch, the
+// dispatch path asks for a lane capability that shares the lease's scope. It
+// never mints a token for a lease it cannot prove is alive:
+//
+//   - the parent must be a lease-bootstrap token (Lease set, DerivedFrom empty)
+//     and it must still be active;
+//   - lane == the parent's lane returns the parent token itself ("share");
+//   - any other lane gets a child bound to the same lease/backend/repo, with
+//     grants that may only narrow the parent's, an expiry clamped to the
+//     parent's hard deadline, and DerivedFrom set. A derived token cannot be
+//     derived again, so the fan-out is one hop.
+//
+// Because the child carries the same Lease, LeaseIssuer.End revokes it together
+// with the parent: ending the lease still ends every lane capability.
+func (l *LeaseIssuer) Derive(parentToken string, spec DeriveSpec) (string, *Capability, bool, error) {
+	parent, err := l.Store.Lookup(parentToken)
+	if err != nil {
+		return "", nil, false, ErrNotFound
+	}
+	if parent.Lease == "" || parent.DerivedFrom != "" {
+		return "", nil, false, &Denial{Code: CodeLeaseMismatch,
+			Hint: "capability was not minted by the lease plane, or is already derived"}
+	}
+	now := l.Store.clock().UTC()
+	if d := parent.active(now); d != nil {
+		return "", nil, false, d
+	}
+	lane := strings.TrimSpace(spec.Lane)
+	if lane == "" {
+		return "", nil, false, &Denial{Code: CodeBadRequest, Hint: "lane binding is required"}
+	}
+	trace := strings.TrimSpace(spec.Trace)
+	if trace == "" {
+		trace = parent.Trace
+	}
+	session := strings.TrimSpace(spec.Session)
+	if session == "" {
+		session = parent.Session
+	}
+
+	if strings.EqualFold(lane, parent.Lane) {
+		// Same lane: hand back the lease capability itself. No new record, so a
+		// lease with N dispatches on its own lane holds exactly one token.
+		if err := l.Audit.Write(Event{
+			Actor: "lease-host", Event: "cap.derive", TokenID: parent.ID,
+			Trace: trace, Session: session, Lane: parent.Lane, Backend: parent.Backend,
+			Lease: parent.Lease, Kind: parent.KindOrDefault(), Decision: "allow", Result: "ok",
+			Detail: "shared=true lane matches the lease capability",
+		}); err != nil {
+			return "", nil, false, fmt.Errorf("cred-lease: audit unavailable: %w", err)
+		}
+		return parentToken, parent.Clone(), true, nil
+	}
+
+	grants := cloneGrants(parent.Grants)
+	if len(spec.Grants) > 0 {
+		if err := grantsWithinParent(spec.Grants, parent.Grants); err != nil {
+			return "", nil, false, &Denial{Code: CodeLeaseScopeDenied, Hint: err.Error()}
+		}
+		grants = cloneGrants(spec.Grants)
+	}
+
+	hardLeft := parent.MaxExpiresAt.Sub(now)
+	if hardLeft < MinTokenTTL+time.Second {
+		return "", nil, false, &Denial{Code: CodeLeaseScopeDenied,
+			Hint: "lease hard deadline is too close to derive a lane capability"}
+	}
+	// Keep a second of slack so the store's (later) clock cannot put the ttl
+	// past the parent's hard deadline.
+	ttlCap := hardLeft - time.Second
+	ttl := spec.TTL
+	if ttl <= 0 {
+		ttl = DefaultTTL
+	}
+	if ttl > ttlCap {
+		ttl = ttlCap
+	}
+	if ttl < MinTokenTTL {
+		return "", nil, false, &Denial{Code: CodeBadRequest,
+			Hint: fmt.Sprintf("ttl %s is below the %s minimum", ttl, MinTokenTTL)}
+	}
+
+	in := IssueInput{
+		Trace: trace, Session: session, Lane: lane,
+		Backend: parent.Backend, Lease: parent.Lease, Repo: parent.Repo,
+		Kind: parent.KindOrDefault(), Grants: grants,
+		TTL: ttl, MaxTTL: hardLeft,
+		// A child inherits the lease's renewal bounds, so it cannot be renewed
+		// more often or more times than the lease itself.
+		LeaseRenewInterval:   time.Duration(parent.RenewIntervalS) * time.Second,
+		LeaseMaxRenews:       parent.MaxRenews,
+		DerivedFrom:          parent.ID,
+		AbsoluteMaxExpiresAt: parent.MaxExpiresAt,
+	}
+	token, cap, err := l.Store.Issue(in)
+	if err != nil {
+		return "", nil, false, err
+	}
+	entries := make([]string, 0, len(cap.Grants))
+	for _, g := range cap.Grants {
+		entries = append(entries, g.Entry)
+	}
+	if err := l.Audit.Write(Event{
+		Actor: "lease-host", Event: "cap.derive", TokenID: cap.ID,
+		Trace: cap.Trace, Session: cap.Session, Lane: cap.Lane, Backend: cap.Backend,
+		Lease: cap.Lease, Kind: cap.KindOrDefault(), Decision: "allow", Result: "ok",
+		Detail: fmt.Sprintf("shared=false derived_from=%s repo=%s entries=%s ttl=%s max_expires_at=%s",
+			parent.ID, cap.Repo, strings.Join(entries, ","),
+			cap.ExpiresAt.Sub(cap.IssuedAt), cap.MaxExpiresAt.Format(time.RFC3339)),
+	}); err != nil {
+		_, _ = l.Store.Revoke(token, "audit-unavailable")
+		return "", nil, false, fmt.Errorf("cred-lease: audit unavailable: %w", err)
+	}
+	return token, cap, false, nil
+}
+
+// grantsWithinParent refuses a derived grant set that is not a pure narrowing
+// of the lease capability's. Every child grant must resolve to a parent grant
+// for the same entry, every operation must already be granted, ref/models/hosts
+// scope may only shrink, quotas may only tighten, and force/delete can never
+// appear unless the parent already had them (it cannot: the lease plane refuses
+// both at validation time).
+func grantsWithinParent(child, parent []Grant) error {
+	for _, cg := range child {
+		var pg *Grant
+		for j := range parent {
+			if strings.EqualFold(strings.TrimSpace(parent[j].Entry), strings.TrimSpace(cg.Entry)) {
+				pg = &parent[j]
+				break
+			}
+		}
+		if pg == nil {
+			return fmt.Errorf("entry %q is not covered by the lease capability", cg.Entry)
+		}
+		if len(cg.Ops) == 0 {
+			return fmt.Errorf("grant for %q has no operations", cg.Entry)
+		}
+		for _, op := range cg.Ops {
+			if !containsOp(pg.Ops, op) {
+				return fmt.Errorf("operation %q is not granted to the lease for %q", op, cg.Entry)
+			}
+		}
+		if cg.Force && !pg.Force {
+			return fmt.Errorf("grant for %q requests force the lease does not have", cg.Entry)
+		}
+		if cg.Delete && !pg.Delete {
+			return fmt.Errorf("grant for %q requests delete the lease does not have", cg.Entry)
+		}
+		for _, pat := range cg.RefAllow {
+			if !refPatternCovered(pat, pg.RefAllow) {
+				return fmt.Errorf("branch pattern %q is outside the lease scope for %q", pat, cg.Entry)
+			}
+		}
+		for _, pat := range pg.RefDeny {
+			if !denyPatternKept(pat, cg.RefDeny) {
+				return fmt.Errorf("derived grant for %q drops the lease's ref_deny %q", cg.Entry, pat)
+			}
+		}
+		for _, m := range cg.Models {
+			if !matchAnyModel(pg.Models, m) {
+				return fmt.Errorf("model %q is outside the lease scope for %q", m, cg.Entry)
+			}
+		}
+		for _, h := range cg.Hosts {
+			if !hostListed(pg.Hosts, h) {
+				return fmt.Errorf("host %q is outside the lease scope for %q", h, cg.Entry)
+			}
+		}
+		if pg.QuotaRequests > 0 && (cg.QuotaRequests == 0 || cg.QuotaRequests > pg.QuotaRequests) {
+			return fmt.Errorf("request quota for %q widens the lease's", cg.Entry)
+		}
+		if pg.QuotaTokens > 0 && (cg.QuotaTokens == 0 || cg.QuotaTokens > pg.QuotaTokens) {
+			return fmt.Errorf("token quota for %q widens the lease's", cg.Entry)
+		}
+	}
+	return nil
+}
+
+// refPatternCovered reports whether a child ref pattern stays inside the
+// parent's set. Identical patterns cover each other, a literal ref is covered
+// by a parent glob, and a trailing-'*' child glob is covered when the parent
+// glob's prefix contains it. Other glob shapes are refused rather than guessed:
+// a widening bug here would silently hand out a branch the lease never had.
+func refPatternCovered(child string, parent []string) bool {
+	c := strings.TrimSpace(child)
+	if c == "" {
+		return false
+	}
+	for _, p := range parent {
+		if globSubsumes(p, c) {
+			return true
+		}
+	}
+	return false
+}
+
+func globSubsumes(parent, child string) bool {
+	p := strings.TrimSpace(parent)
+	c := strings.TrimSpace(child)
+	if p == "" || c == "" {
+		return false
+	}
+	if p == c {
+		return true
+	}
+	if !strings.HasSuffix(p, "*") {
+		return false
+	}
+	prefix := strings.TrimSuffix(p, "*")
+	if strings.ContainsAny(c, "?") {
+		return false
+	}
+	if strings.HasSuffix(c, "*") {
+		return strings.HasPrefix(strings.TrimSuffix(c, "*"), prefix)
+	}
+	if strings.ContainsAny(c, "*") {
+		return false
+	}
+	return strings.HasPrefix(c, prefix)
+}
+
+func denyPatternKept(pat string, child []string) bool {
+	for _, c := range child {
+		if strings.TrimSpace(c) == strings.TrimSpace(pat) {
+			return true
+		}
+	}
+	return false
+}
+
+func hostListed(list []string, want string) bool {
+	for _, h := range list {
+		if strings.TrimSpace(h) == strings.TrimSpace(want) {
+			return true
+		}
+	}
+	return false
+}
+
 // RenewLease is the store-side renewal for lease-scoped tokens: token →
 // binding → liveness → rate → count → hard cap. It runs under the store mutex
 // so two concurrent renewals cannot both pass the count check.

@@ -84,6 +84,9 @@ type LeaseClientError struct {
 }
 
 func (e *LeaseClientError) Error() string {
+	if e.Code != "" && e.Message != "" {
+		return fmt.Sprintf("cred-lease: broker refused status=%d code=%s hint=%s", e.Status, e.Code, e.Message)
+	}
 	if e.Code != "" {
 		return fmt.Sprintf("cred-lease: broker refused status=%d code=%s", e.Status, e.Code)
 	}
@@ -211,17 +214,99 @@ type leaseEndResponse struct {
 	Revoked int `json:"revoked"`
 }
 
+// leaseDeriveRequest adds one lane to a lease. Grants may be omitted, in which
+// case the child inherits the lease's grants unchanged.
+type leaseDeriveRequest struct {
+	Token   string  `json:"token"`
+	Trace   string  `json:"trace,omitempty"`
+	Session string  `json:"session,omitempty"`
+	Lane    string  `json:"lane"`
+	TTLSec  int     `json:"ttl_s,omitempty"`
+	Grants  []Grant `json:"grants,omitempty"`
+}
+
+type leaseDeriveResponse struct {
+	Token            string    `json:"token"`
+	ID               string    `json:"id"`
+	ExpiresAt        time.Time `json:"expires_at"`
+	MaxExpiresAt     time.Time `json:"max_expires_at"`
+	Repo             string    `json:"repo"`
+	Lane             string    `json:"lane"`
+	Lease            string    `json:"lease"`
+	Backend          string    `json:"backend"`
+	Kind             string    `json:"kind"`
+	RenewIntervalSec int       `json:"renew_interval_s"`
+	MaxRenews        int       `json:"max_renews"`
+	DerivedFrom      string    `json:"derived_from,omitempty"`
+	Shared           bool      `json:"shared"`
+}
+
 // End revokes every capability of the lease (the session's lane narrows the
 // match). It is idempotent: ending a lease twice reports the second no-op.
 func (s *LeaseSession) End(ctx context.Context, reason string) (int, error) {
 	if s == nil || s.Client == nil {
 		return 0, fmt.Errorf("cred-lease: session has no client")
 	}
+	return s.Client.EndLease(ctx, s.Cap.Lease, s.Cap.Lane, reason)
+}
+
+// EndLease revokes every capability of a lease without needing the session (or
+// its token). It is what a supervisor calls when it sees a lease die: the
+// call is idempotent, so a watchdog that fires twice reports revoked=0 the
+// second time instead of failing.
+func (c *LeaseClient) EndLease(ctx context.Context, lease, lane, reason string) (int, error) {
+	if c == nil {
+		return 0, fmt.Errorf("cred-lease: client is required")
+	}
+	lease = strings.TrimSpace(lease)
+	if lease == "" {
+		return 0, fmt.Errorf("cred-lease: lease binding is required")
+	}
 	var out leaseEndResponse
-	err := s.Client.post(ctx, "/v1/lease/end", leaseEndRequest{
-		Lease: s.Cap.Lease, Lane: s.Cap.Lane, Reason: reason,
-	}, &out)
-	return out.Revoked, err
+	if err := c.post(ctx, "/v1/lease/end", leaseEndRequest{
+		Lease: lease, Lane: strings.TrimSpace(lane), Reason: reason,
+	}, &out); err != nil {
+		return 0, err
+	}
+	return out.Revoked, nil
+}
+
+// Derive asks the broker for the capability of one more lane of a lease. lane
+// equal to the parent's lane returns the parent token itself (shared=true);
+// any other lane gets a child bound to the same lease (shared=false). See
+// LeaseIssuer.Derive for the narrowing rules.
+func (c *LeaseClient) Derive(ctx context.Context, parentToken string, spec DeriveSpec) (*LeaseSession, bool, error) {
+	if c == nil {
+		return nil, false, fmt.Errorf("cred-lease: client is required")
+	}
+	if strings.TrimSpace(parentToken) == "" {
+		return nil, false, fmt.Errorf("cred-lease: parent lease token is required")
+	}
+	req := leaseDeriveRequest{
+		Token: parentToken, Trace: strings.TrimSpace(spec.Trace),
+		Session: strings.TrimSpace(spec.Session), Lane: strings.TrimSpace(spec.Lane),
+		TTLSec: int(spec.TTL / time.Second), Grants: cloneGrants(spec.Grants),
+	}
+	var out leaseDeriveResponse
+	if err := c.post(ctx, "/v1/lease/derive", req, &out); err != nil {
+		return nil, false, err
+	}
+	if out.Token == "" {
+		return nil, false, fmt.Errorf("cred-lease: broker returned no token")
+	}
+	cap := &Capability{
+		ID: out.ID, TokenSHA256: tokenSHA256(out.Token), Kind: out.Kind,
+		Trace: req.Trace, Session: req.Session, Lane: out.Lane, Backend: out.Backend,
+		Lease: out.Lease, Repo: out.Repo, DerivedFrom: out.DerivedFrom,
+		IssuedAt: time.Now().UTC(), ExpiresAt: out.ExpiresAt, MaxExpiresAt: out.MaxExpiresAt,
+		RenewIntervalS: out.RenewIntervalSec, MaxRenews: out.MaxRenews,
+		Status: StatusActive, Audience: "lane",
+	}
+	ttl := spec.TTL
+	if ttl <= 0 {
+		ttl = DefaultTTL
+	}
+	return &LeaseSession{Client: c, Token: out.Token, Cap: cap, TTL: ttl}, out.Shared, nil
 }
 
 // KeepAlive renews every interval until ctx is done, then revokes the lease
@@ -293,6 +378,7 @@ func (c *LeaseClient) post(ctx context.Context, path string, in, out any) error 
 		}
 		if json.Unmarshal(raw, &d) == nil {
 			le.Code = d.Code
+			le.Message = Sanitize(shortLine(d.Hint, 120))
 		}
 		if le.Code == "" {
 			// The admin plane answers some refusals with a plain-text code or

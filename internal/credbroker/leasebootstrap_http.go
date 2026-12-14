@@ -90,6 +90,41 @@ func (s *Server) handleLeaseEnd(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, leaseEndResponse{Revoked: n})
 }
 
+// handleLeaseDerive is the Stage7 wiring point: the dispatch/bootstrap path
+// asks for the capability of one more lane of an existing lease instead of
+// minting an unrelated per-dispatch token. It is only registered when the lease
+// plane is enabled, and it answers with shared=true when the lane is the
+// lease's own.
+func (s *Server) handleLeaseDerive(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	var req leaseDeriveRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		http.Error(w, "bad json", http.StatusBadRequest)
+		return
+	}
+	if req.Token == "" {
+		writeDenial(w, http.StatusBadRequest, &Denial{Code: CodeBadRequest, Hint: "parent lease token required"})
+		return
+	}
+	token, cap, shared, err := s.Lease.Derive(req.Token, DeriveSpec{
+		Trace: req.Trace, Session: req.Session, Lane: req.Lane,
+		TTL: time.Duration(req.TTLSec) * time.Second, Grants: req.Grants,
+	})
+	if err != nil {
+		s.writeLeaseError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, leaseDeriveResponse{
+		Token: token, ID: cap.ID, ExpiresAt: cap.ExpiresAt, MaxExpiresAt: cap.MaxExpiresAt,
+		Repo: cap.Repo, Lane: cap.Lane, Lease: cap.Lease, Backend: cap.Backend,
+		Kind: cap.KindOrDefault(), RenewIntervalSec: cap.RenewIntervalS,
+		MaxRenews: cap.MaxRenews, DerivedFrom: cap.DerivedFrom, Shared: shared,
+	})
+}
+
 // writeLeaseError maps an issuer error to a status + JSON body. Denials carry
 // their code; validation errors are 400 with the message (it names the failing
 // field, never a secret).

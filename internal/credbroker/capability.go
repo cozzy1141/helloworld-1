@@ -193,6 +193,12 @@ type Capability struct {
 	RenewIntervalS int       `json:"renew_interval_s,omitempty"`
 	MaxRenews      int       `json:"max_renews,omitempty"`
 
+	// DerivedFrom is the id of the lease capability a lane capability was
+	// derived from (Stage7). Empty on every token that was not derived, so
+	// Stage1-6 records stay byte-identical when re-saved and a derived token is
+	// never itself derivable (one hop only).
+	DerivedFrom string `json:"derived_from,omitempty"`
+
 	// Kind selects the data plane ("git" or "ai"). Empty means "git" so
 	// POC-era capability files keep loading unchanged.
 	Kind string `json:"kind,omitempty"`
