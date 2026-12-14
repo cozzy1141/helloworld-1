@@ -1,5 +1,6 @@
 #!/usr/bin/python3
-"""Regression test: the control image ships cred-key + cred-broker, default off.
+"""Regression test: the control image ships cred-key + cred-broker + acp-remote,
+and never cred-git-helper; everything stays default-off.
 
 Run:  python3 deploy/test_dockerfile_control_cred_image.py
   or: python3 -m unittest discover -s deploy -p 'test_dockerfile_control_cred_image.py'
@@ -12,17 +13,29 @@ no production entry point.  This is the control-plane counterpart of
 ``test_dockerfile_lane_image.py`` (which put cred-lease/cred-git-helper in the
 lane image).
 
+ACP-REMOTE-CONTROL-IMAGE (2026-12-14): the control image also ships
+``acp-remote``.  The deployed 0.1.28 binary (built 2026-12-07, distributed as a
+tarball under /data/acp-binaries) predates the Stage4 dispatch wiring and has no
+``BRIDGE_CRED_DISPATCH`` string, so the seven ``BRIDGE_CRED_*`` values never
+reached the lane (canary lane 4934).  None of the deployed relay/executor/
+control images contained acp-remote, so there was no way to ship a new one from
+the image set.  The control stage now builds/copies it so it can be extracted
+with ``docker create`` + ``docker cp``; relay/executor/lane keep their existing
+binary set (lanes get acp-remote from codeg's acp-binaries cache, not the image).
+
 Static checks only (no Docker daemon, safe in CI):
 
-  1. the ``build`` stage compiles ``./cmd/cred-key``, ``./cmd/cred-broker`` and
-     ``./cmd/cred-lease`` to ``/out/*`` with ``-s -w`` only (none has a
-     ``main.Version`` symbol);
-  2. the ``control`` stage COPYs all three into ``/usr/local/bin`` mode 0755 and
+  1. the ``build`` stage compiles ``./cmd/cred-key``, ``./cmd/cred-broker``,
+     ``./cmd/cred-lease`` and ``./cmd/acp-remote`` to ``/out/*`` with ``-s -w``
+     only (none has a ``main.Version`` symbol);
+  2. the ``control`` stage COPYs all four into ``/usr/local/bin`` mode 0755 and
      runs ``--help`` at build time, so a missing/broken binary fails the build;
   3. the lane-only ``cred-git-helper`` stays out of the control stage
      (control-plane admin tooling, not lane runtime); ``cred-lease`` is the
      control-side lease bootstrap client, because the admin socket must never be
      handed to a lease;
+  3b. ``acp-remote`` stays out of the relay/executor/lane/a2a-server stages, so
+     their binary sets are unchanged by this change;
   4. no stage bakes a credential switch, git config, key file or credentials
      file: the image must remain inert when the deployment switches are unset;
   5. ``compose.control.yml`` has a ``cred-broker`` service in the
@@ -48,8 +61,15 @@ _BINARIES = {
     "cred-key": "./cmd/cred-key",
     "cred-broker": "./cmd/cred-broker",
     "cred-lease": "./cmd/cred-lease",
+    # ACP-REMOTE-CONTROL-IMAGE: the dispatch wiring (BRIDGE_CRED_DISPATCH + the
+    # seven lane values) only exists in binaries built from cmd/acp-remote.
+    "acp-remote": "./cmd/acp-remote",
 }
 _LANE_ONLY = ("cred-git-helper",)
+# Binaries that belong to the control image only.
+_CONTROL_ONLY = ("acp-remote",)
+# Stages whose binary set must not change: acp-remote is control-only.
+_NON_CONTROL_STAGES = ("relay", "executor", "lane", "a2a-server")
 _FORBIDDEN_ENV = (
     "BRIDGE_CRED_DISPATCH",
     "BRIDGE_CRED_LEASE_BOOTSTRAP",
@@ -93,7 +113,7 @@ def _stages(text):
     current = None
     for line in _logical_lines(text):
         if line.upper().startswith("FROM "):
-            m = re.search(r"\bAS\s+(\w+)\s*$", line, re.IGNORECASE)
+            m = re.search(r"\bAS\s+([\w.-]+)\s*$", line, re.IGNORECASE)
             name = m.group(1).lower() if m else None
             current = [name, [line], _stage_base(line)]
             stages.append(current)
@@ -151,6 +171,16 @@ def _dockerfile_errors(text):
         if "%s/%s" % (_INSTALL_DIR, name) in control:
             errors.append("control stage must not install lane-only %s "
                           "(it lives in the executor/lane image)" % name)
+
+    for stage_name in _NON_CONTROL_STAGES:
+        stage = _stage_text(text, stage_name)
+        if not stage:
+            continue
+        for name in _CONTROL_ONLY:
+            if "%s/%s" % (_INSTALL_DIR, name) in stage:
+                errors.append("%s stage must not gain %s; it is control-only "
+                              "(lanes get it from codeg acp-binaries)"
+                              % (stage_name, name))
 
     for stage in _stages(text):
         for line in stage[1]:
@@ -245,6 +275,37 @@ class ControlCredImageTest(unittest.TestCase):
             self.assertTrue((_REPO / pkg.strip("./") / "main.go").is_file(),
                             "%s/main.go is missing" % pkg)
 
+    def test_acp_remote_dispatch_symbol_in_source(self):
+        """The shipped acp-remote must come from a tree that wires dispatch.
+
+        The deployed 0.1.28 binary had no BRIDGE_CRED_DISPATCH string; shipping
+        a build from this tree is only useful if the switch is still there.
+        """
+        src = (_REPO / "cmd" / "acp-remote" / "cred_dispatch.go").read_text(
+            encoding="utf-8")
+        self.assertIn('envCredDispatch          = "BRIDGE_CRED_DISPATCH"', src)
+        lane_env = (_REPO / "internal" / "credbroker" / "dispatch.go").read_text(
+            encoding="utf-8")
+        self.assertRegex(lane_env, r"EnvCredLease\s*=\s*LeaseEnvLease",
+                         "BRIDGE_CRED_LEASE must stay the lease builder's wire key")
+        seen = set(re.findall(r'=\s*"(BRIDGE_CRED_[A-Z_]+)"', lane_env))
+        seen |= set(re.findall(
+            r'=\s*"(BRIDGE_CRED_[A-Z_]+)"',
+            (_REPO / "internal" / "credbroker" / "leasebootstrap.go").read_text(
+                encoding="utf-8")))
+        for key in ("BRIDGE_CRED_URL", "BRIDGE_CRED_TOKEN", "BRIDGE_CRED_EXPIRES",
+                    "BRIDGE_CRED_MAX_EXPIRES", "BRIDGE_CRED_ID",
+                    "BRIDGE_CRED_LANE", "BRIDGE_CRED_LEASE"):
+            self.assertIn(key, seen,
+                          "lane-facing value %s left DispatchEnv" % key)
+
+    def test_acp_remote_is_control_only(self):
+        for stage_name in ("relay", "executor", "lane", "a2a-server"):
+            stage = _stage_text(self.text, stage_name)
+            self.assertTrue(stage, "no 'AS %s' stage" % stage_name)
+            self.assertNotIn("/usr/local/bin/acp-remote", stage,
+                             "%s stage must not ship acp-remote" % stage_name)
+
     def test_control_image_contract(self):
         self.assertEqual([], _dockerfile_errors(self.text))
 
@@ -279,6 +340,14 @@ class ControlCredImageTest(unittest.TestCase):
             "master key baked": (
                 "WORKDIR /home/bridge\n",
                 "WORKDIR /home/bridge\nCOPY master.key /home/bridge/master.key\n"),
+            "missing acp-remote COPY": (
+                "COPY --from=build /out/acp-remote /usr/local/bin/acp-remote\n", ""),
+            "acp-remote in executor/lane": (
+                "COPY --from=build /out/cred-lease /usr/local/bin/cred-lease\n"
+                "COPY --from=build /out/cred-git-helper /usr/local/bin/cred-git-helper\n",
+                "COPY --from=build /out/cred-lease /usr/local/bin/cred-lease\n"
+                "COPY --from=build /out/acp-remote /usr/local/bin/acp-remote\n"
+                "COPY --from=build /out/cred-git-helper /usr/local/bin/cred-git-helper\n"),
         }
         for label, (old, new) in mutations.items():
             with self.subTest(mutation=label):

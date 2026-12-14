@@ -34,7 +34,7 @@ echo "image=$CONTROL_IMAGE size=$((IMG_SIZE / 1024 / 1024))MiB (${IMG_SIZE}B)"
 echo "== 1. control binaries present + executable, lane helper absent =="
 docker run --rm --name "$CTR" --user 0:0 --entrypoint sh "$CONTROL_IMAGE" -c '
   set -e
-  for b in cred-key cred-broker cred-lease; do
+  for b in cred-key cred-broker cred-lease acp-remote; do
     p="/usr/local/bin/$b"
     test -x "$p" || { echo "missing: $p" >&2; exit 1; }
     ls -l "$p"
@@ -43,7 +43,7 @@ docker run --rm --name "$CTR" --user 0:0 --entrypoint sh "$CONTROL_IMAGE" -c '
     p="/usr/local/bin/$b"
     if [ -e "$p" ]; then echo "unexpected lane-only binary on control: $p" >&2; exit 1; fi
   done
-' || fail "credential binaries are missing or lane-only binaries leaked into control"
+' || fail "control binaries are missing or lane-only binaries leaked into control"
 
 echo "== 2. cred-key --help =="
 docker run --rm --name "$CTR" --entrypoint /usr/local/bin/cred-key \
@@ -100,7 +100,19 @@ docker run --rm --name "$CTR" --user 0:0 --entrypoint sh "$CONTROL_IMAGE" -c '
 
 echo "== 8. sizes =="
 docker run --rm --name "$CTR" --user 0:0 --entrypoint sh "$CONTROL_IMAGE" -c \
-  'du -h /usr/local/bin/cred-key /usr/local/bin/cred-broker /usr/local/bin/cred-lease' \
+  'du -h /usr/local/bin/cred-key /usr/local/bin/cred-broker /usr/local/bin/cred-lease /usr/local/bin/acp-remote' \
   || fail "could not record binary sizes"
+
+echo "== 9. acp-remote carries the Stage4 dispatch wiring (ACP-REMOTE-CONTROL-IMAGE) =="
+# 2026-12-14 线上阻塞：发布的 0.1.28 acp-remote 里没有 BRIDGE_CRED_DISPATCH，
+# dispatch 注入的七值到不了 lane（canary lane 4934）。镜像里的这份必须带符号，
+# 否则提取出来做成 tarball 也修不了任何东西。
+docker run --rm --name "$CTR" --user 0:0 --entrypoint sh "$CONTROL_IMAGE" -c '
+  set -e
+  grep -aq BRIDGE_CRED_DISPATCH /usr/local/bin/acp-remote \
+    || { echo "acp-remote has no BRIDGE_CRED_DISPATCH symbol" >&2; exit 1; }
+  /usr/local/bin/acp-remote --help >/dev/null 2>&1 \
+    || { echo "acp-remote --help exited non-zero" >&2; exit 1; }
+' || fail "acp-remote is missing the dispatch switch or is not runnable"
 
 echo "CONTROL-CRED-SMOKE-OK: $CONTROL_IMAGE"
