@@ -183,6 +183,9 @@ func TestDispatchDeclarationRestrictions(t *testing.T) {
 		"protected pattern": func(s *DispatchSpec) {
 			s.Grants[0].RefAllow = []string{"refs/heads/beta"}
 		},
+		"integration flag": func(s *DispatchSpec) {
+			s.Grants[0].AllowIntegration = true
+		},
 		"24h cap": func(s *DispatchSpec) {
 			s.MaxTTL = 24 * time.Hour
 		},

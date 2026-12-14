@@ -169,9 +169,14 @@ func TestLeaseSpecValidation(t *testing.T) {
 		{"push-without-scope", func(s *LeaseSpec) { s.Grants[0].RefAllow = nil }, "needs ref_allow"},
 		{"integration-branch", func(s *LeaseSpec) { s.Grants[0].RefAllow = []string{"refs/heads/beta"} }, "protected branch"},
 		{"main-branch", func(s *LeaseSpec) { s.Grants[0].RefAllow = []string{"refs/heads/main"} }, "protected branch"},
-		{"bare-fix", func(s *LeaseSpec) { s.Grants[0].RefAllow = []string{"refs/heads/fix"} }, "no topic"},
-		{"foreign-family", func(s *LeaseSpec) { s.Grants[0].RefAllow = []string{"refs/heads/release/*"} }, "must start with"},
+		{"full-wildcard", func(s *LeaseSpec) { s.Grants[0].RefAllow = []string{"refs/heads/*"} }, "full wildcard"},
+		{"multi-segment-prefix", func(s *LeaseSpec) { s.Grants[0].RefAllow = []string{"refs/heads/release/team/*"} }, "single-segment"},
 		{"short-pattern", func(s *LeaseSpec) { s.Grants[0].RefAllow = []string{"fix/*"} }, "must start with"},
+		{"embedded-star", func(s *LeaseSpec) { s.Grants[0].RefAllow = []string{"refs/heads/fix*"} }, "exact ref or"},
+		{"double-star", func(s *LeaseSpec) { s.Grants[0].RefAllow = []string{"refs/heads/fix/**"} }, "exact ref or"},
+		{"question-glob", func(s *LeaseSpec) { s.Grants[0].RefAllow = []string{"refs/heads/fix/?"} }, "exact ref or"},
+		{"empty-component", func(s *LeaseSpec) { s.Grants[0].RefAllow = []string{"refs/heads/fix//x"} }, "not a valid branch"},
+		{"traversal-ref", func(s *LeaseSpec) { s.Grants[0].RefAllow = []string{"refs/heads/fix/../main"} }, "not a valid branch"},
 		{"deny-extra", func(s *LeaseSpec) { s.Grants[0].RefDeny = append(s.Grants[0].RefDeny, "refs/heads/fix/never") }, ""},
 		{"ttl-small", func(s *LeaseSpec) { s.TTL = 30 * time.Second }, "ttl"},
 		{"ttl-large", func(s *LeaseSpec) { s.TTL = 5 * time.Hour }, "ttl"},
@@ -209,6 +214,40 @@ func TestLeaseSpecValidation(t *testing.T) {
 	good := base()
 	if err := good.Validate(entries); err != nil {
 		t.Fatalf("baseline spec must validate: %v", err)
+	}
+	// Widened topic prefixes and exact non-protected branches all validate.
+	for _, allow := range [][]string{
+		{"refs/heads/crawl/*", "refs/heads/investigate/*", "refs/heads/docs/*", "refs/heads/chore/*"},
+		{"refs/heads/release/*"},
+		{"refs/heads/fix"},
+		{"refs/heads/crawl/full-20261126"},
+	} {
+		s := base()
+		s.Grants[0].RefAllow = allow
+		if err := s.Validate(entries); err != nil {
+			t.Fatalf("widened ref_allow %v must validate: %v", allow, err)
+		}
+	}
+	// Integration refs are accepted only with the explicit flag, and only as
+	// exact refs. The flag cannot ride on a fetch-only grant.
+	s := base()
+	s.Grants[0].AllowIntegration = true
+	s.Grants[0].RefAllow = []string{"refs/heads/fix/*", "refs/heads/beta", "refs/heads/main"}
+	if err := s.Validate(entries); err != nil {
+		t.Fatalf("explicit integration declaration must validate: %v", err)
+	}
+	s = base()
+	s.Grants[0].AllowIntegration = true
+	s.Grants[0].RefAllow = []string{"refs/heads/*"}
+	if err := s.Validate(entries); err == nil {
+		t.Fatal("allow_integration must not accept the full wildcard")
+	}
+	s = base()
+	s.Grants[0].AllowIntegration = true
+	s.Grants[0].Ops = []string{OpFetch}
+	s.Grants[0].RefAllow = nil
+	if err := s.Validate(entries); err == nil || !strings.Contains(err.Error(), "without push") {
+		t.Fatalf("allow_integration without push err = %v", err)
 	}
 	// Naming an integration branch in ref_deny is redundant but explicitly
 	// safe: it narrows, never widens.

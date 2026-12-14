@@ -47,6 +47,12 @@ type IssueInput struct {
 	// zero on every other path, so existing records keep their exact shape.
 	AbsoluteMaxExpiresAt time.Time
 	DerivedFrom          string
+
+	// leaseBootstrap marks an issuance that came from LeaseSpec.Normalize or a
+	// lease derivation. It is intentionally unexported: only those two in-package
+	// paths can set it, so allow_integration cannot be minted by a dispatch or a
+	// hand-written /v1/capability request.
+	leaseBootstrap bool
 }
 
 // ErrNotFound is returned by Lookup/Revoke when the token or binding is unknown.
@@ -138,6 +144,14 @@ func (s *Store) Issue(in IssueInput) (string, *Capability, error) {
 	for _, g := range in.Grants {
 		if strings.TrimSpace(g.Entry) == "" || len(g.Ops) == 0 {
 			return "", nil, fmt.Errorf("cred-broker: grant needs entry and ops")
+		}
+		if g.AllowIntegration {
+			if !in.leaseBootstrap {
+				return "", nil, fmt.Errorf("cred-broker: allow_integration is only available through lease bootstrap")
+			}
+			if !containsOp(g.Ops, OpPush) {
+				return "", nil, fmt.Errorf("cred-broker: allow_integration needs a push grant")
+			}
 		}
 		if err := validateGrant(kind, g); err != nil {
 			return "", nil, err

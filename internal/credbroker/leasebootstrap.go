@@ -60,11 +60,6 @@ const (
 	MaxLeaseGrants = 16
 )
 
-// leaseBranchPrefixes is the closed set of branch families a lease-scoped push
-// grant may name. Leases work on topic branches; integration refs are refused
-// by protectedPush anyway, this makes the intent explicit at issue time.
-var leaseBranchPrefixes = []string{"refs/heads/fix/", "refs/heads/feat/"}
-
 // LeaseSpec is the lease host's declaration. It is the lease analogue of
 // Stage4's DispatchSpec: identity (lease/lane/backend), repository, the closed
 // pre-authorization set and the lifecycle knobs. Zero TTL knobs fall back to
@@ -128,9 +123,10 @@ func (s LeaseSpec) withDefaults() LeaseSpec {
 // the capability kind, so a lease cannot be issued for an entry the broker
 // would never serve.
 //
-// Everything Stage4 refuses is refused here too (force, delete, integration
-// refs), plus the lease-specific shape: identity binding is mandatory, the
-// branch set is limited to fix/* and feat/*, and the renewal knobs are bounded.
+// Everything Stage4 refuses is refused here too (force, delete), plus the
+// lease-specific shape: identity binding is mandatory, ref_allow is limited to
+// exact branches or single-segment wildcard prefixes, integration refs need an
+// explicit allow_integration, and the renewal knobs are bounded.
 func (s LeaseSpec) Validate(entries map[string]Entry) error {
 	s = s.withDefaults()
 	if strings.TrimSpace(s.Lease) == "" {
@@ -187,6 +183,9 @@ func (s LeaseSpec) Validate(entries map[string]Entry) error {
 		if g.Delete {
 			return fmt.Errorf("cred-lease: grant[%d] requests delete; lease grants are never delete", i)
 		}
+		if g.AllowIntegration && !containsOp(g.Ops, OpPush) {
+			return fmt.Errorf("cred-lease: grant[%d] sets allow_integration without push", i)
+		}
 		if err := validateGrant(kind, g); err != nil {
 			return fmt.Errorf("cred-lease: grant[%d]: %w", i, err)
 		}
@@ -207,7 +206,7 @@ func (s LeaseSpec) Validate(entries map[string]Entry) error {
 			return fmt.Errorf("cred-lease: push grant[%d] needs an explicit branch pattern", i)
 		}
 		for _, pat := range g.RefAllow {
-			if err := leaseBranchPattern(pat); err != nil {
+			if err := leaseBranchPattern(pat, g.AllowIntegration); err != nil {
 				return fmt.Errorf("cred-lease: grant[%d]: %w", i, err)
 			}
 		}
@@ -237,31 +236,74 @@ func (s LeaseSpec) Validate(entries map[string]Entry) error {
 	return nil
 }
 
-// leaseBranchPattern accepts only a full ref under one of the lease branch
-// families. A bare "refs/heads/fix" (no topic) or an integration ref is
-// refused: the pattern is the lease's write scope, and it must say "topic
-// branch" unambiguously.
-func leaseBranchPattern(pat string) error {
+// leaseBranchPattern accepts an exact branch ref or a wildcard under a
+// single-segment prefix (refs/heads/fix/*, refs/heads/crawl/*, ...). A full
+// wildcard (refs/heads/*), a multi-segment prefix and malformed glob shapes are
+// refused: the pattern is the lease's write scope, not a repository-wide grant.
+// Protected integration refs (beta/main/master) are refused unless the grant
+// explicitly carries allow_integration and names the exact ref.
+func leaseBranchPattern(pat string, allowIntegration bool) error {
 	p := strings.TrimSpace(pat)
 	if p == "" {
 		return fmt.Errorf("empty branch pattern")
 	}
-	if protectedPush(p) {
-		return fmt.Errorf("branch pattern %q names a protected branch", p)
+	if !strings.HasPrefix(p, "refs/heads/") {
+		return fmt.Errorf("branch pattern %q must start with refs/heads/", p)
 	}
-	for _, prefix := range leaseBranchPrefixes {
-		if p == strings.TrimSuffix(prefix, "/") {
-			return fmt.Errorf("branch pattern %q has no topic under %s", p, prefix)
+	rest := strings.TrimPrefix(p, "refs/heads/")
+	if rest == "" {
+		return fmt.Errorf("branch pattern %q has no branch name", p)
+	}
+	if strings.ContainsAny(p, "*?") {
+		if strings.Contains(p, "?") || strings.Count(p, "*") != 1 || !strings.HasSuffix(p, "/*") {
+			return fmt.Errorf("branch pattern %q must be an exact ref or refs/heads/<prefix>/*", p)
 		}
-		if !strings.HasPrefix(p, prefix) {
-			continue
+		prefix := strings.TrimSuffix(rest, "/*")
+		if prefix == "" || rest == "*" {
+			return fmt.Errorf("branch pattern %q is a full wildcard; name a topic prefix", p)
 		}
-		if len(strings.TrimPrefix(p, prefix)) == 0 {
-			return fmt.Errorf("branch pattern %q has no topic under %s", p, prefix)
+		if strings.Contains(prefix, "/") || !validBranchRefName(prefix) {
+			return fmt.Errorf("branch pattern %q must use a single-segment prefix", p)
 		}
 		return nil
 	}
-	return fmt.Errorf("branch pattern %q must start with refs/heads/fix/ or refs/heads/feat/", p)
+	if !validBranchRefName(rest) {
+		return fmt.Errorf("branch pattern %q is not a valid branch ref", p)
+	}
+	if protectedPush(p) && !allowIntegration {
+		return fmt.Errorf("branch pattern %q names a protected branch", p)
+	}
+	return nil
+}
+
+// validBranchRefName checks the part after refs/heads/. It deliberately follows
+// git's conservative branch-name rules so a pattern cannot smuggle a glob, a
+// traversal, a control character or an empty path component into a grant.
+func validBranchRefName(name string) bool {
+	if name == "" || strings.HasPrefix(name, "/") || strings.HasSuffix(name, "/") {
+		return false
+	}
+	if strings.Contains(name, "//") || strings.Contains(name, "..") || strings.Contains(name, "@{") {
+		return false
+	}
+	if strings.HasPrefix(name, "-") || strings.HasSuffix(name, ".") || strings.HasSuffix(name, ".lock") {
+		return false
+	}
+	if strings.ContainsAny(name, " \t\r\n~^:?*[\\") {
+		return false
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	for _, comp := range strings.Split(name, "/") {
+		if comp == "" || comp == "." || comp == ".." || strings.HasPrefix(comp, ".") ||
+			strings.HasSuffix(comp, ".") || strings.HasSuffix(comp, ".lock") {
+			return false
+		}
+	}
+	return true
 }
 
 // Normalize validates and turns the declaration into the store request. The
@@ -279,6 +321,7 @@ func (s LeaseSpec) Normalize(entries map[string]Entry) (IssueInput, error) {
 		Grants:             cloneGrants(s.Grants),
 		LeaseRenewInterval: s.RenewInterval,
 		LeaseMaxRenews:     s.MaxRenews,
+		leaseBootstrap:     true,
 	}, nil
 }
 
@@ -528,6 +571,7 @@ func (l *LeaseIssuer) Derive(parentToken string, spec DeriveSpec) (string, *Capa
 		LeaseMaxRenews:       parent.MaxRenews,
 		DerivedFrom:          parent.ID,
 		AbsoluteMaxExpiresAt: parent.MaxExpiresAt,
+		leaseBootstrap:       true,
 	}
 	token, cap, err := l.Store.Issue(in)
 	if err != nil {
@@ -582,6 +626,9 @@ func grantsWithinParent(child, parent []Grant) error {
 		}
 		if cg.Delete && !pg.Delete {
 			return fmt.Errorf("grant for %q requests delete the lease does not have", cg.Entry)
+		}
+		if cg.AllowIntegration && !pg.AllowIntegration {
+			return fmt.Errorf("grant for %q requests allow_integration the lease does not have", cg.Entry)
 		}
 		for _, pat := range cg.RefAllow {
 			if !refPatternCovered(pat, pg.RefAllow) {
