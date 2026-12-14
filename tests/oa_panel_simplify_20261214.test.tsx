@@ -196,7 +196,6 @@ test("OA-STRIP-EXPLAINERS: secondary panels keep labels, not explainer sentences
     "src/ui/GlobalSearch.tsx": ["输入关键词后搜索本机会话的标题与消息内容"],
     "src/ui/McpServerConfig.tsx": ["仅支持 Streamable HTTP（浏览器不支持 stdio）", "刷新后需重新填写"],
     "src/ui/McpToolsPanel.tsx": ["暂无 MCP 工具，写操作默认拒绝"],
-    "src/ui/SnapshotStoragePanel.tsx": ["面板不回退为空态", "自定义适配器不报告加密状态"],
     "src/ui/Approval.tsx": ["按路径模式自动放行"],
     "src/app/wave3-app.tsx": ["未作决定前工具不会执行", "会话 ID、会话树与调试面板只在这里露出"],
   };

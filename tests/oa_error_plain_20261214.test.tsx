@@ -98,11 +98,14 @@ function fakeStorage(initial: Record<string, string> = {}) {
 
 // ---- pure copy/dismissal checks ------------------------------------------------
 
-test("stored VAULT_LOCKED failure renders Chinese copy and keeps the raw text in detail", () => {
+test("legacy VAULT_LOCKED failure still renders one Chinese line and keeps the raw text in detail", () => {
   const failure = resolveStoredFailure(RAW_LOCKED);
   assert.ok(failure, "stored failure must be recognised");
-  assert.equal(failure.code, "VAULT_LOCKED");
-  assert.equal(failure.message, "金库未解锁，消息没有发出去。");
+  // OA-REMOVE-VAULT: the vault is gone, so its machine code no longer maps to a
+  // credential copy; a historical VAULT_LOCKED line degrades to the generic
+  // sentence while the raw text stays available in 详情.
+  assert.equal(failure.code, null);
+  assert.equal(failure.message, "生成失败，请重试。");
   assert.equal(/VAULT_LOCKED|credential resolution failed/i.test(failure.message), false, "raw text in the sentence");
   assert.equal(failure.detail, "credential resolution failed: VAULT_LOCKED");
 });
@@ -204,9 +207,11 @@ test("historical failures render as one Chinese line, expand on 详情, and stay
       const cards = () => Array.from(win.document.querySelectorAll('[data-testid="transcript-error"]')) as HTMLElement[];
       assert.equal(cards().length, 2, "both stored failures render as error lines");
       const first = cards()[0];
-      assert.equal(first.getAttribute("data-code"), "VAULT_LOCKED", "stable code stays on data-code");
+      // OA-REMOVE-VAULT: legacy VAULT_LOCKED is an unknown code now, so the card
+      // carries the UNKNOWN fallback; the raw text still lives in 详情.
+      assert.equal(first.getAttribute("data-code"), "UNKNOWN", "unmapped legacy code falls back to UNKNOWN");
       assert.equal(first.getAttribute("role"), "alert");
-      assert.equal(first.querySelector('[data-testid="transcript-error-text"]')?.textContent, "金库未解锁，消息没有发出去。");
+      assert.equal(first.querySelector('[data-testid="transcript-error-text"]')?.textContent, "生成失败，请重试。");
       assert.equal(cards()[1].querySelector('[data-testid="transcript-error-text"]')?.textContent, "生成失败，请重试。");
 
       // Not one raw byte in the default reading.

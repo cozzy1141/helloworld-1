@@ -18,7 +18,7 @@
  *       the store), these cases fail loudly and get rewritten as the
  *       "is visible" assertions the pack specifies.
  *
- * Why a separate file (pack §3.2 ②): `tests/oa_vault_write_contract.test.ts`
+ * Why a separate file (pack §3.2 ②): the older write-contract test file
  * is organised around "does the payload carry a secret"; this file is
  * organised around "is a failure reported". Two invariants, two files.
  *
@@ -40,7 +40,7 @@ const W2_VALUE = "mcp-FAKE-RB-PLACEHOLDER-NOT-A-REAL-KEY";
 const SERVER_URL = "https://scan.example.test/mcp";
 
 /**
- * Same shape as `ThrowingStorage` in `tests/oa_vault_failfix2.test.tsx` and the
+ * Same shape as the `ThrowingStorage` helper used by the A4 write-failure tests and the
  * one the pack specifies for §3.2: reads are normal, writes throw a
  * `QuotaExceededError` and are counted.
  */

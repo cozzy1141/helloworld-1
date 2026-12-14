@@ -16,7 +16,7 @@
  * usable while making "the secret is absent from the persisted bytes" a
  * mechanically testable property.
  *
- * Ownership: OA vault write-side (2026-12-01) / F1 persistence boundary.
+ * Ownership: write-side secret boundary (2026-12-01) / F1 persistence boundary.
  */
 
 import { collectEverSeenValues, collectSecretValues } from "./secret-sink.ts";

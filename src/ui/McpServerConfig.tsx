@@ -10,7 +10,8 @@
  * persisted to localStorage, the value lives in the session-scoped secret sink
  * (`src/execution/secret-sink.ts`), is rendered as a mask, and is never added to
  * a browser request. The Worker gateway adds its own allowlisted upstream
- * headers. Contract: reports/oa-vault-write-contract-20261201.md.
+ * headers; the values stay in the session sink and never reach the config
+ * payload.
  *
  * Ownership: MCP UX (Wave 7).
  */

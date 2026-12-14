@@ -1,0 +1,253 @@
+{
+  "base": "http://127.0.0.1:8971/",
+  "runs": [
+    {
+      "label": "desktop",
+      "width": 1280,
+      "height": 860,
+      "checks": [
+        {
+          "check": "no 金库 wording in shell",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "no VAULT_LOCKED code in shell",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "composer disabled while unconfigured",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "disabled hint names gateway+key",
+          "ok": true,
+          "detail": "未配置网关地址和 API key · 去配置"
+        },
+        {
+          "check": "hint mentions no passphrase",
+          "ok": true,
+          "detail": "未配置网关地址和 API key · 去配置"
+        },
+        {
+          "check": "settings panel has no passphrase unlock UI",
+          "ok": true,
+          "detail": "模型与网关 | 网关地址 | API key | 未配置网关地址和 API key | 模型：Auto · deepseek/deepseek-flash | 切换模型 | 思考 | off | minimal | low | medium | high | xhigh | max"
+        },
+        {
+          "check": "no vault details block",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "composer enabled right after filling",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "disabled hint gone",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "gateway persisted in site storage",
+          "ok": true,
+          "detail": "https://gateway.verify.example/v1"
+        },
+        {
+          "check": "api key persisted in site storage",
+          "ok": true,
+          "detail": "present"
+        },
+        {
+          "check": "no vault keys in storage",
+          "ok": true,
+          "detail": "oa-ui-right-panel-v1,oa.wave3.sessions.v1,oa-wave3-settings-v1"
+        },
+        {
+          "check": "key not echoed as page text",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "no prompt after reload with legacy data",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "composer still enabled after reload",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "gateway survives refresh",
+          "ok": true,
+          "detail": "https://gateway.verify.example/v1"
+        },
+        {
+          "check": "key survives refresh",
+          "ok": true,
+          "detail": "present"
+        },
+        {
+          "check": "no 金库 after reload",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "no error banner after legacy data",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "send after refresh reaches the gateway with no unlock",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "proxy body carries no passphrase/vault fields",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "composer disabled again when key cleared",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "short hint for missing key",
+          "ok": true,
+          "detail": "未配置 API key · 去配置"
+        }
+      ],
+      "consoleErrors": [],
+      "pageErrors": []
+    },
+    {
+      "label": "narrow-540",
+      "width": 540,
+      "height": 900,
+      "checks": [
+        {
+          "check": "no 金库 wording in shell",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "no VAULT_LOCKED code in shell",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "composer disabled while unconfigured",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "disabled hint names gateway+key",
+          "ok": true,
+          "detail": "未配置网关地址和 API key · 去配置"
+        },
+        {
+          "check": "hint mentions no passphrase",
+          "ok": true,
+          "detail": "未配置网关地址和 API key · 去配置"
+        },
+        {
+          "check": "settings panel has no passphrase unlock UI",
+          "ok": true,
+          "detail": "模型与网关 | 网关地址 | API key | 未配置网关地址和 API key | 模型：Auto · deepseek/deepseek-flash | 切换模型 | 思考 | off | minimal | low | medium | high | xhigh | max"
+        },
+        {
+          "check": "no vault details block",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "composer enabled right after filling",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "disabled hint gone",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "gateway persisted in site storage",
+          "ok": true,
+          "detail": "https://gateway.verify.example/v1"
+        },
+        {
+          "check": "api key persisted in site storage",
+          "ok": true,
+          "detail": "present"
+        },
+        {
+          "check": "no vault keys in storage",
+          "ok": true,
+          "detail": "oa-ui-right-panel-v1,oa.wave3.sessions.v1,oa-wave3-settings-v1"
+        },
+        {
+          "check": "key not echoed as page text",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "no prompt after reload with legacy data",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "composer still enabled after reload",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "gateway survives refresh",
+          "ok": true,
+          "detail": "https://gateway.verify.example/v1"
+        },
+        {
+          "check": "key survives refresh",
+          "ok": true,
+          "detail": "present"
+        },
+        {
+          "check": "no 金库 after reload",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "no error banner after legacy data",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "send after refresh reaches the gateway with no unlock",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "proxy body carries no passphrase/vault fields",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "composer disabled again when key cleared",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "short hint for missing key",
+          "ok": true,
+          "detail": "未配置 API key · 去配置"
+        }
+      ],
+      "consoleErrors": [],
+      "pageErrors": []
+    }
+  ]
+}
