@@ -66,7 +66,9 @@ const ESC = "const esc = (v) => String(v ?? '').replace(/[&<>\"']/g, c => "
 const snippets = [
   ESC,
   extractConst(HTML, 'pill'),
-  ...['fmtNum', 'fmtDur', 'fmtAgo', 'fmtClock', 'poolCardHtml', 'renderPools',
+  ...['fmtHMS', 'fmtNum', 'fmtDur', 'leaseStatus', 'leaseIsTerminal', 'leaseRank',
+      'leaseCreated', 'sortLeases', 'splitLeases', 'leaseCountText', 'leaseRemainingLabel',
+      'fmtAgo', 'fmtClock', 'poolCardHtml', 'poolColumnHtml', 'renderPools',
       'credProvider', 'credPill', 'renderCredentialAccounts', 'readFileText',
       'addCredentialAccount', 'credentialAction'].map((n) => extractFunction(HTML, n)),
 ];

@@ -584,6 +584,7 @@ class UiGrepGateTest(unittest.TestCase):
             "const pill = (t, c) => '[' + t + ':' + c + ']';",
             extract("function fmtDur("),
             extract("function fmtNum("),
+            extract("function leaseRemainingLabel("),
             extract("function poolCardHtml("),
             """
 const resident = poolCardHtml({provider:'prized', id:'i-1', account:'prized-eu-1',

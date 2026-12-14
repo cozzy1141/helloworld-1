@@ -501,6 +501,7 @@ def build_card(
         "submitted": int(_number(rec.get("created") or rec.get("pushed_at"), 0)),
         "pushed_at": int(_number(rec.get("pushed_at"), 0)),
         "updated": int(_number(rec.get("updated"), 0)),
+        "created": int(_number(rec.get("created") or rec.get("started"), 0)),
         "expires_at": expires,
         "remaining_s": max(0, expires - int(now)) if expires else None,
         "failure_reason": str(
