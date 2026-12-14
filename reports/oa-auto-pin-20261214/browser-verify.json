@@ -1,0 +1,437 @@
+{
+  "url": "http://127.0.0.1:8933/",
+  "results": [
+    {
+      "name": "[desktop-1440] picker opened",
+      "ok": true,
+      "detail": {
+        "rows": 5
+      }
+    },
+    {
+      "name": "[desktop-1440] pinned Auto section is the first section in the picker",
+      "ok": true,
+      "detail": {
+        "firstSectionTestId": "model-auto-pin",
+        "pins": [
+          {
+            "id": "deepseek/deepseek-flash",
+            "label": "Auto",
+            "hint": "→ DeepSeek V4.1 Flash 1017",
+            "active": "true",
+            "ariaCurrent": "true",
+            "currentBadge": "当前"
+          },
+          {
+            "id": "openrouter/openrouter/auto",
+            "label": "Auto Router",
+            "hint": "openrouter/auto",
+            "active": "false",
+            "ariaCurrent": null,
+            "currentBadge": ""
+          }
+        ]
+      }
+    },
+    {
+      "name": "[desktop-1440] Auto is the very first row and resolves to the default route",
+      "ok": true,
+      "detail": {
+        "id": "deepseek/deepseek-flash",
+        "label": "Auto",
+        "active": "true",
+        "ariaCurrent": "true",
+        "text": "Auto→ DeepSeek V4.1 Flash 1017当前"
+      }
+    },
+    {
+      "name": "[desktop-1440] Auto Router is pinned right below Auto",
+      "ok": true,
+      "detail": {
+        "id": "openrouter/openrouter/auto",
+        "label": "Auto Router",
+        "hint": "openrouter/auto",
+        "active": "false",
+        "ariaCurrent": null,
+        "currentBadge": ""
+      }
+    },
+    {
+      "name": "[desktop-1440] pinned entries are not duplicated in the sections below",
+      "ok": true,
+      "detail": {
+        "regularKeys": []
+      }
+    },
+    {
+      "name": "[desktop-1440] menu stays inside the viewport",
+      "ok": true,
+      "detail": {
+        "menu": {
+          "left": 286.5,
+          "right": 646.5,
+          "top": 423.234375,
+          "bottom": 840
+        },
+        "viewport": {
+          "width": 1440,
+          "height": 900
+        }
+      }
+    },
+    {
+      "name": "[desktop-1440] no long price explanation sentence in the picker",
+      "ok": true,
+      "detail": {
+        "textSample": "自动路由Auto→ DeepSeek V4.1 Flash 1017当前★Auto Routeropenrouter/auto★deepseek3DeepSeek V4 Flash+2★DeepSeek V4 Flash Vision Ex"
+      }
+    },
+    {
+      "name": "[desktop-1440] active row is marked clearly (data-active + 当前 badge)",
+      "ok": true,
+      "detail": {
+        "activeKeys": [
+          "deepseek/deepseek-flash"
+        ],
+        "auto": {
+          "id": "deepseek/deepseek-flash",
+          "label": "Auto",
+          "hint": "→ DeepSeek V4.1 Flash 1017",
+          "active": "true",
+          "ariaCurrent": "true",
+          "currentBadge": "当前"
+        }
+      }
+    },
+    {
+      "name": "[desktop-1440] searching \"auto\" keeps Auto first and Auto Router second",
+      "ok": true,
+      "detail": {
+        "firstRow": {
+          "id": "deepseek/deepseek-flash",
+          "label": "Auto",
+          "active": "true",
+          "ariaCurrent": "true",
+          "text": "Auto→ DeepSeek V4.1 Flash 1017当前"
+        },
+        "pins": [
+          {
+            "id": "deepseek/deepseek-flash",
+            "label": "Auto",
+            "hint": "→ DeepSeek V4.1 Flash 1017",
+            "active": "true",
+            "ariaCurrent": "true",
+            "currentBadge": "当前"
+          },
+          {
+            "id": "openrouter/openrouter/auto",
+            "label": "Auto Router",
+            "hint": "openrouter/auto",
+            "active": "false",
+            "ariaCurrent": null,
+            "currentBadge": ""
+          }
+        ]
+      }
+    },
+    {
+      "name": "[desktop-1440] manual pick closes the menu and updates the chip + stored route",
+      "ok": true,
+      "detail": {
+        "stored": "deepseek/deepseek-v4-pro",
+        "chip": {
+          "text": "Max · DeepSeek V4 Pro",
+          "title": "Max · DeepSeek V4 Pro · deepseek/deepseek-v4-pro",
+          "ariaLabel": "模型选择器：Max · DeepSeek V4 Pro（deepseek/deepseek-v4-pro）"
+        }
+      }
+    },
+    {
+      "name": "[desktop-1440] after manual pick, the manual row is current and Auto is not",
+      "ok": true,
+      "detail": {
+        "activeKeys": [
+          "deepseek/deepseek-v4-pro",
+          "deepseek/deepseek-v4-pro"
+        ],
+        "auto": {
+          "id": "deepseek/deepseek-flash",
+          "label": "Auto",
+          "hint": "→ DeepSeek V4.1 Flash 1017",
+          "active": "false",
+          "ariaCurrent": null,
+          "currentBadge": ""
+        }
+      }
+    },
+    {
+      "name": "[desktop-1440] one click on Auto restores the default route",
+      "ok": true,
+      "detail": {
+        "stored": "deepseek/deepseek-flash",
+        "chip": {
+          "text": "Auto · DeepSeek V4.1 Flash 1017",
+          "title": "Auto · DeepSeek V4.1 Flash 1017 · deepseek/deepseek-flash",
+          "ariaLabel": "模型选择器：Auto · DeepSeek V4.1 Flash 1017（deepseek/deepseek-flash）"
+        }
+      }
+    },
+    {
+      "name": "[desktop-1440] reopened picker marks Auto current at the top",
+      "ok": true,
+      "detail": {
+        "firstRow": {
+          "id": "deepseek/deepseek-flash",
+          "label": "Auto",
+          "active": "true",
+          "ariaCurrent": "true",
+          "text": "Auto→ DeepSeek V4.1 Flash 1017当前"
+        },
+        "activeKeys": [
+          "deepseek/deepseek-flash"
+        ]
+      }
+    },
+    {
+      "name": "[desktop-1440] picking Auto Router stores its exact route and names it on the chip",
+      "ok": true,
+      "detail": {
+        "stored": "openrouter/openrouter/auto",
+        "chip": {
+          "text": "Auto Router",
+          "title": "Auto Router · openrouter/openrouter/auto",
+          "ariaLabel": "模型选择器：Auto Router（openrouter/openrouter/auto）"
+        }
+      }
+    },
+    {
+      "name": "[desktop-1440] Escape still closes the picker",
+      "ok": true,
+      "detail": {
+        "menuOpen": false
+      }
+    },
+    {
+      "name": "[narrow-540] picker opened",
+      "ok": true,
+      "detail": {
+        "rows": 5
+      }
+    },
+    {
+      "name": "[narrow-540] pinned Auto section is the first section in the picker",
+      "ok": true,
+      "detail": {
+        "firstSectionTestId": "model-auto-pin",
+        "pins": [
+          {
+            "id": "deepseek/deepseek-flash",
+            "label": "Auto",
+            "hint": "→ DeepSeek V4.1 Flash 1017",
+            "active": "true",
+            "ariaCurrent": "true",
+            "currentBadge": "当前"
+          },
+          {
+            "id": "openrouter/openrouter/auto",
+            "label": "Auto Router",
+            "hint": "openrouter/auto",
+            "active": "false",
+            "ariaCurrent": null,
+            "currentBadge": ""
+          }
+        ]
+      }
+    },
+    {
+      "name": "[narrow-540] Auto is the very first row and resolves to the default route",
+      "ok": true,
+      "detail": {
+        "id": "deepseek/deepseek-flash",
+        "label": "Auto",
+        "active": "true",
+        "ariaCurrent": "true",
+        "text": "Auto→ DeepSeek V4.1 Flash 1017当前"
+      }
+    },
+    {
+      "name": "[narrow-540] Auto Router is pinned right below Auto",
+      "ok": true,
+      "detail": {
+        "id": "openrouter/openrouter/auto",
+        "label": "Auto Router",
+        "hint": "openrouter/auto",
+        "active": "false",
+        "ariaCurrent": null,
+        "currentBadge": ""
+      }
+    },
+    {
+      "name": "[narrow-540] pinned entries are not duplicated in the sections below",
+      "ok": true,
+      "detail": {
+        "regularKeys": []
+      }
+    },
+    {
+      "name": "[narrow-540] menu stays inside the viewport",
+      "ok": true,
+      "detail": {
+        "menu": {
+          "left": 10,
+          "right": 370,
+          "top": 247.234375,
+          "bottom": 664
+        },
+        "viewport": {
+          "width": 540,
+          "height": 720
+        }
+      }
+    },
+    {
+      "name": "[narrow-540] no long price explanation sentence in the picker",
+      "ok": true,
+      "detail": {
+        "textSample": "自动路由Auto→ DeepSeek V4.1 Flash 1017当前★Auto Routeropenrouter/auto★deepseek3DeepSeek V4 Flash+2★DeepSeek V4 Flash Vision Ex"
+      }
+    },
+    {
+      "name": "[narrow-540] active row is marked clearly (data-active + 当前 badge)",
+      "ok": true,
+      "detail": {
+        "activeKeys": [
+          "deepseek/deepseek-flash"
+        ],
+        "auto": {
+          "id": "deepseek/deepseek-flash",
+          "label": "Auto",
+          "hint": "→ DeepSeek V4.1 Flash 1017",
+          "active": "true",
+          "ariaCurrent": "true",
+          "currentBadge": "当前"
+        }
+      }
+    },
+    {
+      "name": "[narrow-540] searching \"auto\" keeps Auto first and Auto Router second",
+      "ok": true,
+      "detail": {
+        "firstRow": {
+          "id": "deepseek/deepseek-flash",
+          "label": "Auto",
+          "active": "true",
+          "ariaCurrent": "true",
+          "text": "Auto→ DeepSeek V4.1 Flash 1017当前"
+        },
+        "pins": [
+          {
+            "id": "deepseek/deepseek-flash",
+            "label": "Auto",
+            "hint": "→ DeepSeek V4.1 Flash 1017",
+            "active": "true",
+            "ariaCurrent": "true",
+            "currentBadge": "当前"
+          },
+          {
+            "id": "openrouter/openrouter/auto",
+            "label": "Auto Router",
+            "hint": "openrouter/auto",
+            "active": "false",
+            "ariaCurrent": null,
+            "currentBadge": ""
+          }
+        ]
+      }
+    },
+    {
+      "name": "[narrow-540] manual pick closes the menu and updates the chip + stored route",
+      "ok": true,
+      "detail": {
+        "stored": "deepseek/deepseek-v4-pro",
+        "chip": {
+          "text": "Max · DeepSeek V4 Pro",
+          "title": "Max · DeepSeek V4 Pro · deepseek/deepseek-v4-pro",
+          "ariaLabel": "模型选择器：Max · DeepSeek V4 Pro（deepseek/deepseek-v4-pro）"
+        }
+      }
+    },
+    {
+      "name": "[narrow-540] after manual pick, the manual row is current and Auto is not",
+      "ok": true,
+      "detail": {
+        "activeKeys": [
+          "deepseek/deepseek-v4-pro",
+          "deepseek/deepseek-v4-pro"
+        ],
+        "auto": {
+          "id": "deepseek/deepseek-flash",
+          "label": "Auto",
+          "hint": "→ DeepSeek V4.1 Flash 1017",
+          "active": "false",
+          "ariaCurrent": null,
+          "currentBadge": ""
+        }
+      }
+    },
+    {
+      "name": "[narrow-540] one click on Auto restores the default route",
+      "ok": true,
+      "detail": {
+        "stored": "deepseek/deepseek-flash",
+        "chip": {
+          "text": "Auto · DeepSeek V4.1 Flash 1017",
+          "title": "Auto · DeepSeek V4.1 Flash 1017 · deepseek/deepseek-flash",
+          "ariaLabel": "模型选择器：Auto · DeepSeek V4.1 Flash 1017（deepseek/deepseek-flash）"
+        }
+      }
+    },
+    {
+      "name": "[narrow-540] reopened picker marks Auto current at the top",
+      "ok": true,
+      "detail": {
+        "firstRow": {
+          "id": "deepseek/deepseek-flash",
+          "label": "Auto",
+          "active": "true",
+          "ariaCurrent": "true",
+          "text": "Auto→ DeepSeek V4.1 Flash 1017当前"
+        },
+        "activeKeys": [
+          "deepseek/deepseek-flash"
+        ]
+      }
+    },
+    {
+      "name": "[narrow-540] picking Auto Router stores its exact route and names it on the chip",
+      "ok": true,
+      "detail": {
+        "stored": "openrouter/openrouter/auto",
+        "chip": {
+          "text": "Auto Router",
+          "title": "Auto Router · openrouter/openrouter/auto",
+          "ariaLabel": "模型选择器：Auto Router（openrouter/openrouter/auto）"
+        }
+      }
+    },
+    {
+      "name": "[narrow-540] Escape still closes the picker",
+      "ok": true,
+      "detail": {
+        "menuOpen": false
+      }
+    }
+  ],
+  "shots": [
+    "/tmp/lane-oa-auto-pin/shots/desktop-1440-open.png",
+    "/tmp/lane-oa-auto-pin/shots/desktop-1440-search-auto.png",
+    "/tmp/lane-oa-auto-pin/shots/desktop-1440-picked-manual.png",
+    "/tmp/lane-oa-auto-pin/shots/desktop-1440-back-auto.png",
+    "/tmp/lane-oa-auto-pin/shots/desktop-1440-auto-router.png",
+    "/tmp/lane-oa-auto-pin/shots/narrow-540-open.png",
+    "/tmp/lane-oa-auto-pin/shots/narrow-540-search-auto.png",
+    "/tmp/lane-oa-auto-pin/shots/narrow-540-picked-manual.png",
+    "/tmp/lane-oa-auto-pin/shots/narrow-540-back-auto.png",
+    "/tmp/lane-oa-auto-pin/shots/narrow-540-auto-router.png"
+  ]
+}

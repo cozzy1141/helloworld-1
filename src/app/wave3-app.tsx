@@ -62,6 +62,8 @@ import {
   normalizeThinkingLevel,
   saveSettings,
   thinkingLevelOptions,
+  DEFAULT_MODEL_ID,
+  DEFAULT_PROVIDER,
   type AppSettings,
   type AppThinkingLevel,
   type SettingsSaveResult,
@@ -73,6 +75,8 @@ import {
   type ModelMenuPlacement,
 } from "../providers/modelMenuPlacement.ts";
 import {
+  autoPinEntries,
+  autoPinMatchesQuery,
   buildModelGroups,
   entryMatchesQuery,
   filterModelGroups,
@@ -85,7 +89,9 @@ import {
   readKeyList,
   resolveEntryKeys,
   sectionGroups,
+  withoutPinnedVariants,
   writeKeyList,
+  type AutoPin,
   type PickerEntry,
 } from "../providers/modelPicker.ts";
 import { SessionManager } from "../session/manager.ts";
@@ -1602,17 +1608,30 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
   // One picker: chat-capable models only, folded onto canonical model groups so
   // the same model is not listed once per provider/snapshot date (see
   // providers/modelPicker.ts). Variants stay reachable behind a disclosure.
-  const modelGroups = useMemo(() => {
+  const chatOptions = useMemo(() => {
     const chatOptions = chatModelOptions(services.catalog);
     if (!chatOptions.some((option) => `${option.provider}/${option.id}` === selectedKey)) {
       chatOptions.unshift({ provider: settings.provider, id: settings.modelId, name: settings.modelId, label: selectedKey, price: "自定义" });
     }
-    return buildModelGroups(chatOptions);
+    return chatOptions;
   }, [services.catalog, selectedKey, settings.provider, settings.modelId]);
+  const modelGroups = useMemo(() => buildModelGroups(chatOptions), [chatOptions]);
+  // Auto (the composer default route) and the catalog's Auto Router stay at the
+  // top of the picker, before recents/favourites/sections. Search matches them
+  // by label too, so "auto" returns the same first row (OA-AUTO-PIN-20261214).
+  const autoPins = useMemo(
+    () => autoPinEntries(chatOptions, DEFAULT_PROVIDER, DEFAULT_MODEL_ID),
+    [chatOptions],
+  );
+  const pinnedAutoKeys = useMemo(() => autoPins.map((pin) => pickerEntryKey(pin.entry)), [autoPins]);
   const modelSearching = modelQuery.trim().length > 0;
+  const visibleAutoPins = useMemo(
+    () => autoPins.filter((pin) => autoPinMatchesQuery(pin, modelQuery)),
+    [autoPins, modelQuery],
+  );
   const visibleModelGroups = useMemo(() => filterModelGroups(modelGroups, modelQuery), [modelGroups, modelQuery]);
   const modelSections = useMemo(() => {
-    const sections = sectionGroups(visibleModelGroups);
+    const sections = sectionGroups(withoutPinnedVariants(visibleModelGroups, pinnedAutoKeys));
     if (modelQuery.trim()) return sections;
     // Keep the active model at the top of its own section so the current
     // selection is never something the user has to scroll to find.
@@ -1626,14 +1645,19 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
       groups.unshift(active);
       return { ...section, groups };
     });
-  }, [visibleModelGroups, modelQuery, selectedKey]);
+  }, [visibleModelGroups, modelQuery, selectedKey, pinnedAutoKeys]);
   const recentEntries = useMemo(
-    () => resolveEntryKeys(modelGroups, recentModels).filter((entry) => entryMatchesQuery(entry, modelQuery)).slice(0, MODEL_RECENT_LIMIT),
-    [modelGroups, recentModels, modelQuery],
+    () => resolveEntryKeys(modelGroups, recentModels)
+      .filter((entry) => !pinnedAutoKeys.includes(pickerEntryKey(entry)))
+      .filter((entry) => entryMatchesQuery(entry, modelQuery))
+      .slice(0, MODEL_RECENT_LIMIT),
+    [modelGroups, recentModels, modelQuery, pinnedAutoKeys],
   );
   const favoriteEntries = useMemo(
-    () => resolveEntryKeys(modelGroups, favoriteModels).filter((entry) => entryMatchesQuery(entry, modelQuery)),
-    [modelGroups, favoriteModels, modelQuery],
+    () => resolveEntryKeys(modelGroups, favoriteModels)
+      .filter((entry) => !pinnedAutoKeys.includes(pickerEntryKey(entry)))
+      .filter((entry) => entryMatchesQuery(entry, modelQuery)),
+    [modelGroups, favoriteModels, modelQuery, pinnedAutoKeys],
   );
   if (!pickerOptions.some((option) => `${option.provider}/${option.id}` === selectedKey)) {
     pickerOptions.unshift({
@@ -2359,8 +2383,8 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
                         onChange={(event) => setModelQuery(event.target.value)}
                         onKeyDown={(event) => {
                           if (event.key !== "Enter") return;
-                          const first = visibleModelGroups[0];
-                          if (first) chooseModelEntry(first.preferred);
+                          const first = visibleAutoPins[0]?.entry ?? visibleModelGroups[0]?.preferred;
+                          if (first) chooseModelEntry(first);
                         }}
                       />
                       {modelQuery ? (
@@ -2368,6 +2392,26 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
                       ) : null}
                     </div>
                     <div className="oa-model-list" data-testid="model-list">
+                      {visibleAutoPins.length > 0 ? (
+                        <div className="oa-model-section" data-testid="model-auto-pin">
+                          <div className="oa-model-section-static">自动路由</div>
+                          {visibleAutoPins.map((pin: AutoPin) => {
+                            const key = pickerEntryKey(pin.entry);
+                            return (
+                              <ModelPickerRow
+                                key={`auto-${key}`}
+                                entry={pin.entry}
+                                label={pin.label}
+                                hint={pin.label === "Auto" ? `→ ${pin.entry.name}` : pin.entry.id}
+                                active={key === activeModelKey}
+                                favorite={favoriteModels.includes(key)}
+                                onSelect={chooseModelEntry}
+                                onToggleFavorite={toggleFavorite}
+                              />
+                            );
+                          })}
+                        </div>
+                      ) : null}
                       {recentEntries.length > 0 ? (
                         <div className="oa-model-section" data-testid="model-recent">
                           <div className="oa-model-section-static">最近使用</div>
@@ -2398,7 +2442,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
                           ))}
                         </div>
                       ) : null}
-                      {visibleModelGroups.length === 0 && recentEntries.length === 0 && favoriteEntries.length === 0 ? (
+                      {visibleAutoPins.length === 0 && modelSections.length === 0 && recentEntries.length === 0 && favoriteEntries.length === 0 ? (
                         <p className="oa-model-empty">没有匹配的模型</p>
                       ) : null}
                       {modelSections.map((section) => {
@@ -2434,11 +2478,13 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
                                     className="oa-model-row"
                                     data-active={active}
                                     data-model-id={groupKey}
+                                    aria-current={active ? "true" : undefined}
                                     title={detail}
                                     onClick={() => chooseModelEntry(group.preferred)}
                                   >
                                     <span className="oa-model-name">{group.name}</span>
                                     {group.variants.length > 1 ? <span className="oa-model-count">+{group.variants.length - 1}</span> : null}
+                                    {active ? <span className="oa-model-current">当前</span> : null}
                                   </button>
                                   {group.variants.length > 1 ? (
                                     <button
@@ -2468,11 +2514,13 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
                                               className="oa-model-row"
                                               data-active={variantKey === activeModelKey}
                                               data-model-id={variantKey}
+                                              aria-current={variantKey === activeModelKey ? "true" : undefined}
                                               title={`${variantKey} · ${variant.price ?? "价格未知"}`}
                                               onClick={() => chooseModelEntry(variant)}
                                             >
                                               <span className="oa-model-provider">{variant.provider}</span>
                                               <span className="oa-model-name">{variant.id}</span>
+                                              {variantKey === activeModelKey ? <span className="oa-model-current">当前</span> : null}
                                             </button>
                                             <button
                                               type="button"
@@ -2793,12 +2841,18 @@ function ModelPickerRow({
   favorite,
   onSelect,
   onToggleFavorite,
+  label,
+  hint,
 }: {
   entry: PickerEntry;
   active: boolean;
   favorite: boolean;
   onSelect: (entry: PickerEntry) => void;
   onToggleFavorite: (key: string) => void;
+  /** Override the row label (pinned Auto/Auto Router). */
+  label?: string;
+  /** Secondary text after the label, e.g. the model Auto resolves to. */
+  hint?: string;
 }): ReactElement {
   const key = pickerEntryKey(entry);
   return (
@@ -2808,10 +2862,13 @@ function ModelPickerRow({
         className="oa-model-row"
         data-active={active}
         data-model-id={key}
+        aria-current={active ? "true" : undefined}
         title={`${key} · ${entry.price ?? "价格未知"}`}
         onClick={() => onSelect(entry)}
       >
-        <span className="oa-model-name">{entry.name || entry.id}</span>
+        <span className="oa-model-name">{label ?? (entry.name || entry.id)}</span>
+        {hint ? <span className="oa-model-pin-sub">{hint}</span> : null}
+        {active ? <span className="oa-model-current">当前</span> : null}
       </button>
       <button
         type="button"
@@ -3298,8 +3355,10 @@ const OA_SHELL_CSS = `
 .oa-model-item { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; column-gap: 2px; border-radius: 8px; }
 .oa-model-item:hover { background: var(--oa-surface-2, #ececec); }
 .oa-model-row { display: flex; align-items: center; gap: 8px; min-width: 0; border: 0; border-radius: 8px; background: transparent; padding: 6px 8px; font-size: 13px; text-align: left; }
-.oa-model-row[data-active="true"] { color: var(--oa-accent, #4f6f6a); font-weight: 700; }
-.oa-model-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.oa-model-row[data-active="true"] { color: var(--oa-accent, #4f6f6a); font-weight: 700; background: var(--oa-accent-bg, #e7eded); }
+.oa-model-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.oa-model-pin-sub { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--oa-text-muted, #5c5c5c); }
+.oa-model-current { flex: none; padding: 0 5px; border-radius: 999px; background: var(--oa-accent-bg, #e7eded); color: var(--oa-accent, #4f6f6a); font-size: 10px; font-weight: 600; line-height: 16px; }
 .oa-model-provider { flex: none; min-width: 62px; font-size: 10px; color: var(--oa-text-muted, #5c5c5c); }
 .oa-model-count { flex: none; font-size: 10px; color: var(--oa-text-muted, #5c5c5c); border: 1px solid var(--oa-border, #d9d9d9); border-radius: 999px; padding: 0 5px; }
 .oa-model-expand, .oa-model-fav { border: 0; background: transparent; padding: 4px 6px; line-height: 1; color: var(--oa-text-muted, #5c5c5c); }
