@@ -72,6 +72,9 @@ func cmdDash(args []string) {
 	agentOps := fs.String("agent-ops", agents.DefaultOpsPath(), "agent 意向队列文件（面板只写不消费）")
 	agentStatus := fs.String("agent-status", agents.DefaultStatusPath(), "agent 状态文件（reconcile 写、面板读）")
 	executorConfig := fs.String("executor-config", dash.ExecutorConfigDirFromEnv(), "执行端安装配置目录（executor.yaml + manifests/ overlay；env BRIDGE_EXECUTOR_CONFIG_DIR）")
+	credsStore := fs.String("creds-store", "", "凭据密钥库目录（含 keys.json；空=禁用密钥库视图）")
+	credsKey := fs.String("creds-key-file", "", "凭据密钥库主密钥文件（32 字节，0600；与 -creds-store 同时给出）")
+	credsAudit := fs.String("creds-audit", "", "凭据密钥库审计日志（空=<creds-store>/audit.jsonl）")
 	fs.Parse(args)
 
 	// 凭据解析：-auth-file 优先；两者同给时只提示覆盖，绝不回显口令值。
@@ -172,6 +175,9 @@ func cmdDash(args []string) {
 		AgentOpsPath:          *agentOps,
 		AgentStatusPath:       *agentStatus,
 		ExecutorConfigDir:     *executorConfig,
+		CredsStorePath:        *credsStore,
+		CredsKeyFile:          *credsKey,
+		CredsAuditPath:        *credsAudit,
 		LocalSys: func() proto.SysInfo {
 			return server.CollectSysInfo("local", "/")
 		},

@@ -29,6 +29,11 @@ type Server struct {
 	// issue route only accepts requests bound to a lease. Off by default.
 	CapabilityOnly bool
 
+	// Keys is the encrypted entry keystore (nil when keystore is off). When it
+	// is set, the issue routes check every grant against the entry policy, so a
+	// capability can never reach further than the credential itself allows.
+	Keys *KeyStore
+
 	entries map[string]Entry
 }
 
@@ -55,6 +60,46 @@ func (s *Server) EnableBundlePush(maxBytes int64) {
 // answers /v1/lease/* with the mux's 404 and no token can be minted for a lease.
 func (s *Server) EnableLeaseBootstrap() {
 	s.Lease = NewLeaseIssuer(s.Store, s.Audit, s.entries)
+}
+
+// SetKeyStore attaches the encrypted entry keystore. It is deliberately an
+// explicit call (config.keystore): while it is not called, no entry can carry a
+// key_ref (config validation refuses it) and every issue path behaves exactly
+// as it did in Stage8.
+func (s *Server) SetKeyStore(ks *KeyStore) {
+	s.Keys = ks
+	if ks == nil {
+		return
+	}
+	for name, e := range s.entries {
+		e.keys = ks
+		s.entries[name] = e
+	}
+	if s.Lease != nil {
+		s.Lease.entries = s.entries
+		if s.Lease.Keys == nil {
+			s.Lease.Keys = ks
+		}
+	}
+}
+
+// checkKeyGrant is the entry→capability ceiling. It is a no-op unless the
+// keystore is enabled and the grant names a keystore-backed entry, which keeps
+// the Stage1-8 issue path byte-identical when the keystore is off.
+func (s *Server) checkKeyGrant(repo string, grants []Grant) error {
+	if s.Keys == nil {
+		return nil
+	}
+	for _, g := range grants {
+		e, ok := s.entries[g.Entry]
+		if !ok || strings.TrimSpace(e.KeyRef) == "" {
+			continue
+		}
+		if err := s.Keys.CheckGrant(e.KeyRef, e.KindOrDefault(), repo, g); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // DataHandler is what binds to 127.0.0.1:18996 (and via the tunnel to
@@ -146,6 +191,16 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 	if len(req.Grants) == 0 {
 		// Fall back to the conservative default for the declared entries.
 		http.Error(w, "grants[] required", http.StatusBadRequest)
+		return
+	}
+	if err := s.checkKeyGrant(req.Repo, req.Grants); err != nil {
+		_ = s.Audit.Write(Event{
+			Actor: "acp-remote", Event: "deny", Code: denialCodeOf(err),
+			Trace: req.Trace, Session: req.Session, Lane: req.Lane,
+			Backend: req.Backend, Decision: "deny", Result: "denied",
+			Detail: "keystore policy: " + err.Error(),
+		})
+		http.Error(w, err.Error(), http.StatusForbidden)
 		return
 	}
 	if s.CapabilityOnly && strings.TrimSpace(req.Lease) == "" {
@@ -342,6 +397,16 @@ func (s *Server) handleAIKey(w http.ResponseWriter, r *http.Request) {
 	if len(ops) == 0 {
 		ops = []string{OpChat, OpModels}
 	}
+	if err := s.checkKeyGrant("", []Grant{{Entry: req.Entry, Ops: ops, Models: req.Models}}); err != nil {
+		_ = s.Audit.Write(Event{
+			Actor: "acp-remote", Event: "deny", Code: denialCodeOf(err),
+			Trace: req.Trace, Session: req.Session, Lane: req.Lane,
+			Backend: req.Backend, Decision: "deny", Result: "denied",
+			Detail: "keystore policy: " + err.Error(),
+		})
+		http.Error(w, err.Error(), http.StatusForbidden)
+		return
+	}
 	token, cap, err := s.Store.Issue(IssueInput{
 		Kind: KindAI, Trace: req.Trace, Session: req.Session, Lane: req.Lane,
 		Backend: req.Backend, Lease: req.Lease,
@@ -391,6 +456,16 @@ func reasonOr(s, fallback string) string {
 		return fallback
 	}
 	return s
+}
+
+// denialCodeOf extracts the audit code from a *Denial, falling back to a
+// generic policy code so a keystore refusal is never recorded as a success.
+func denialCodeOf(err error) string {
+	var d *Denial
+	if errors.As(err, &d) {
+		return string(d.Code)
+	}
+	return "key-policy-denied"
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

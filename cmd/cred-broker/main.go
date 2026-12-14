@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -91,6 +92,42 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	// Encrypted entry keystore (opt-in). When off, nothing below changes: no key
+	// file is read, no keys.json is created, key_ref entries were already
+	// refused by config validation.
+	if cfg.Keystore {
+		master, err := credbroker.LoadKeyMaster(cfg.KeyFile)
+		if err != nil {
+			log.Printf("cred-broker: keystore master key: %v", err)
+			os.Exit(1)
+		}
+		ks, err := credbroker.OpenKeyStore(filepath.Join(cfg.StateDir, credbroker.KeystoreFile), master, audit)
+		if err != nil {
+			log.Printf("cred-broker: keystore: %v", err)
+			os.Exit(1)
+		}
+		// Fail fast on a typo: a key_ref that does not resolve would otherwise
+		// only surface on the first lane request, as a deny.
+		for _, e := range cfg.Entries {
+			refs := []string{e.KeyRef}
+			for _, h := range e.Headers {
+				refs = append(refs, h.KeyRef)
+			}
+			for _, ref := range refs {
+				if strings.TrimSpace(ref) == "" {
+					continue
+				}
+				if err := ks.Verify(ref); err != nil {
+					log.Printf("cred-broker: entry %q: %v", e.Name, err)
+					os.Exit(1)
+				}
+			}
+		}
+		cfg.BindKeyStore(ks)
+		srv.SetKeyStore(ks)
+		log.Printf("cred-broker: encrypted keystore enabled (%s, %d entries)", credbroker.KeystoreFile, len(ks.List()))
+	}
 
 	// Admin plane: unix socket only, 0600. Remove a stale socket first, but
 	// only if it is a socket (never clobber a regular file).

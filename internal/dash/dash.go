@@ -173,6 +173,8 @@ type Viewer struct {
 	SettingsOn bool `json:"settings_on"`
 	// AgentsOn 表示服务端配置了 remote agent 相关路径：可以展示 Agents 页。
 	AgentsOn bool `json:"agents_on"`
+	// CredsOn 表示服务端启用了凭据密钥库视图（仅 admin 可见）。
+	CredsOn bool `json:"creds_on"`
 	// ExecutorOn 表示启用了执行端安装控制层（读写 colab-lab 契约目录）。
 	ExecutorOn bool `json:"executor_on"`
 }
@@ -333,6 +335,15 @@ type Config struct {
 	AgentOpsPath string
 	// AgentStatusPath 是 reconcile/status 写回的状态文件（面板只读）。
 	AgentStatusPath string
+
+	// CredsStorePath 是凭据密钥库目录（含 keys.json）。空表示禁用凭据视图。
+	// 与 CredsKeyFile 必须同时给出；缺一即视为未启用。
+	CredsStorePath string
+	// CredsKeyFile 是 32 字节主密钥文件（0600）。缺失/权限不对时面板只报错，
+	// 绝不降级到明文或默认密钥。
+	CredsKeyFile string
+	// CredsAuditPath 是密钥库审计日志路径（空=<store>/audit.jsonl）。
+	CredsAuditPath string
 
 	// FirstFramePath 是首帧快照落盘路径。空表示不启用首帧旧值回填。
 	FirstFramePath string
@@ -955,6 +966,8 @@ func (c *Collector) Handler(authSpec string) http.Handler {
 			c.handleExecutorImport(w, r)
 		case strings.HasSuffix(p, "/api/agents"):
 			c.handleAgents(w, r)
+		case strings.HasSuffix(p, "/api/creds"):
+			c.handleCreds(w, r)
 		case strings.HasSuffix(p, "/api/failures"):
 			c.handleFailures(w, r)
 		case strings.HasSuffix(p, "/api/dash/health-ledger"):
@@ -1053,6 +1066,7 @@ func (c *Collector) viewerOf(r *http.Request) Viewer {
 	v.RelayOn = c.cfg.RelayControlPath != "" || c.cfg.RelayStatusPath != ""
 	v.SettingsOn = c.cfg.SchedPolicyPath != "" || c.cfg.BackendsPath != ""
 	v.AgentsOn = c.agentsEnabled()
+	v.CredsOn = c.credsEnabled()
 	v.ExecutorOn = c.executorConfigDir() != ""
 	return v
 }

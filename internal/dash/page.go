@@ -1103,6 +1103,10 @@ body.modal-open .content{overflow:hidden}
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="8" width="16" height="11" rx="2"/><path d="M12 8V4M9 4h6M8 13h.01M16 13h.01"/></svg>
         <span>Agents</span>
       </a>
+      <a class="nav-link" data-sec="creds" href="#creds" id="navCreds" hidden>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v2"/></svg>
+        <span>密钥库</span>
+      </a>
     </nav>
     <div class="side-foot">
       <div class="side-health">
@@ -1505,6 +1509,50 @@ body.modal-open .content{overflow:hidden}
         <div class="panel" style="margin-top:12px">
           <div class="panel-head"><div><h2>操作队列</h2><p>agent-ops.jsonl（最近 50 条；pending 等待 reconcile 消费）</p></div></div>
           <div class="panel-body"><div id="agentsOps" class="qlist"><div class="tl-muted">暂无操作</div></div></div>
+        </div>
+      </section>
+      <section class="view" id="creds" hidden>
+        <div class="section-bar"><h2>密钥库</h2><span id="credssub"></span></div>
+        <div class="panel" style="margin-top:12px">
+          <div class="panel-head"><div><h2>导入 / 更新凭据</h2><p>值只在此处一次性粘贴或从文件读入（浏览器本地读，不发第二个请求）；提交后输入框立即清空，永不回显。落盘为 AES-256-GCM 密文，lane 只拿能力令牌。</p></div>
+            <button class="btn" id="credsReload" type="button">刷新</button>
+          </div>
+          <div class="panel-body">
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px">
+              <label>名称<input class="input" id="credName" placeholder="git/github 或 ai/openai"></label>
+              <label>类型<select class="input" id="credKind"><option value="git">git</option><option value="ai">ai</option><option value="api">api</option><option value="site">site（仅存储）</option></select></label>
+              <label>用户名 / 账号<input class="input" id="credUser" placeholder="x-access-token"></label>
+              <label>上游<select class="input" id="credUpstreamMode"><option value="auto">按类型默认</option><option value="custom">自定义</option></select></label>
+              <label>上游地址<input class="input" id="credUpstream" placeholder="https://api.openai.com 或 https://github.com"></label>
+              <label>ops（逗号）<input class="input" id="credOps" placeholder="fetch,push / POST / chat"></label>
+              <label>repos / hosts<input class="input" id="credScope" placeholder="owner/repo* 或 api.openai.com/v1"></label>
+              <label>refs（git）<input class="input" id="credRefs" placeholder="refs/heads/fix/*"></label>
+              <label>models（ai）<input class="input" id="credModels" placeholder="gpt-4o*"></label>
+              <label>过期<input class="input" id="credExpires" placeholder="90d 或 2027-03-01T00:00:00Z"></label>
+              <label>轮换提醒（天）<input class="input" id="credRotateDays" placeholder="90"></label>
+            </div>
+            <label style="display:block;margin-top:10px">凭据值（只提交一次）
+              <textarea class="input" id="credSecret" rows="2" autocomplete="off" spellcheck="false" placeholder="粘贴 token / 密码，或选择文件"></textarea>
+            </label>
+            <input type="file" id="credFile" style="display:none">
+            <div class="row" style="margin-top:10px;gap:8px;flex-wrap:wrap">
+              <button class="btn primary" id="credImportBtn" type="button">导入</button>
+              <button class="btn" id="credUpdateBtn" type="button">更新</button>
+              <button class="btn" id="credRotateBtn" type="button">轮换</button>
+              <button class="btn" id="credPickFile" type="button">从文件读入</button>
+              <button class="btn" id="credClear" type="button">清空</button>
+            </div>
+            <div class="notice" id="credNotice"></div>
+          </div>
+        </div>
+        <div class="panel" style="margin-top:12px">
+          <div class="panel-head"><div><h2>已入库条目</h2><p>只有元数据：名称、类型、策略、版本、使用计数、轮换期限、HMAC 指纹。任何视图都不含凭据值。</p></div></div>
+          <div class="panel-body">
+            <div class="tbl-wrap"><table class="tbl"><thead>
+              <tr><th>名称</th><th>类型</th><th>版本</th><th>状态</th><th>使用</th><th>过期</th><th>策略</th><th>操作</th></tr>
+            </thead><tbody id="credsRows"><tr><td colspan="8" class="tl-muted">未加载</td></tr></tbody></table></div>
+            <p class="tl-muted" id="credsPaths" style="margin-top:8px"></p>
+          </div>
         </div>
       </section>
       <footer class="foot" id="foot">
@@ -2261,9 +2309,10 @@ body.modal-open .content{overflow:hidden}
     var showRelay=!!ME.relay_on;
     var showSettings=!!(ME.settings_on&&ME.is_admin);
     var showAgents=!!ME.agents_on;
+    var showCreds=!!(ME.creds_on&&ME.is_admin);
     var showExecutor=!!(ME.executor_on&&ME.is_admin);
     var pb=$('#placeBar'); if(pb) pb.hidden=!(showSess&&ME.placement_on);
-    var nl=$('#navLogs'), na=$('#navAdmin'), ns=$('#navSessions'), nf=$('#navFailures'), nr=$('#navRelay'), nst=$('#navSettings'), nag=$('#navAgents'), nex=$('#navExecutor');
+    var nl=$('#navLogs'), na=$('#navAdmin'), ns=$('#navSessions'), nf=$('#navFailures'), nr=$('#navRelay'), nst=$('#navSettings'), nag=$('#navAgents'), nex=$('#navExecutor'), ncr=$('#navCreds');
     if(nl) nl.hidden=!showLogs;
     if(na) na.hidden=!showAdmin;
     if(ns) ns.hidden=!showSess;
@@ -2272,7 +2321,8 @@ body.modal-open .content{overflow:hidden}
     if(nst) nst.hidden=!showSettings;
     if(nag) nag.hidden=!showAgents;
     if(nex) nex.hidden=!showExecutor;
-    var secLogs=$('#logs'), secAdmin=$('#admin'), secSess=$('#sessions'), secFail=$('#failures'), secRelay=$('#relay'), secSettings=$('#settings'), secAgents=$('#agents'), secExec=$('#executor');
+    if(ncr) ncr.hidden=!showCreds;
+    var secLogs=$('#logs'), secAdmin=$('#admin'), secSess=$('#sessions'), secFail=$('#failures'), secRelay=$('#relay'), secSettings=$('#settings'), secAgents=$('#agents'), secExec=$('#executor'), secCreds=$('#creds');
     if(secLogs) secLogs.hidden=!showLogs;
     if(secAdmin) secAdmin.hidden=!showAdmin;
     if(secSess) secSess.hidden=!showSess;
@@ -2281,6 +2331,7 @@ body.modal-open .content{overflow:hidden}
     if(secSettings) secSettings.hidden=!showSettings;
     if(secAgents) secAgents.hidden=!showAgents;
     if(secExec) secExec.hidden=!showExecutor;
+    if(secCreds) secCreds.hidden=!showCreds;
     // viewer 隐藏所有 kill 按钮。
     document.querySelectorAll('.kill').forEach(function(b){b.hidden=!ME.is_admin});
     // 账号管理表单仅 admin 可见。
@@ -2542,6 +2593,7 @@ body.modal-open .content{overflow:hidden}
     }
     if(id==='agents') loadAgents();
     if(id==='executor') loadExecutor();
+    if(id==='creds') loadCreds();
   }
   function spy(){
     spyTick=false;
@@ -3711,6 +3763,145 @@ body.modal-open .content{overflow:hidden}
       queueAgentOp('purge',rid,{});
     }else{
       queueAgentOp(kind,rid,{});
+    }
+  });
+
+  // —— 密钥库：只写值一次，读只读元数据 ——
+  var CRED={loaded:false,last:null};
+  function credNotice(text,kind){
+    var el=$('#credNotice'); if(!el) return;
+    el.className='notice'+(kind?(' '+kind):'');
+    el.textContent=text||''; el.hidden=!text;
+  }
+  function credSplit(id){
+    var el=$(id); if(!el||!el.value) return [];
+    return el.value.split(/[,\s]+/).filter(function(s){return !!s});
+  }
+  function credsRowsHTML(list){
+    if(!list||!list.length) return '<tr><td colspan="8" class="tl-muted">（尚无条目）</td></tr>';
+    return list.map(function(e){
+      var pol=[];
+      if(e.policy){
+        if(e.policy.ops&&e.policy.ops.length) pol.push('ops:'+e.policy.ops.join('/'));
+        if(e.policy.repos&&e.policy.repos.length) pol.push('repos:'+e.policy.repos.join(','));
+        if(e.policy.refs&&e.policy.refs.length) pol.push('refs:'+e.policy.refs.join(','));
+        if(e.policy.hosts&&e.policy.hosts.length) pol.push('hosts:'+e.policy.hosts.join(','));
+        if(e.policy.models&&e.policy.models.length) pol.push('models:'+e.policy.models.join(','));
+      }
+      var cls=e.status==='active'?'ok':'bad';
+      var rot=e.needs_rotation?' <span class="bad">待轮换</span>':' ';
+      return '<tr>'+
+        '<td>'+esc(e.name)+'</td>'+
+        '<td>'+esc(e.kind)+'</td>'+
+        '<td>v'+esc(e.version)+'</td>'+
+        '<td class="'+cls+'">'+esc(e.status)+'</td>'+
+        '<td>'+esc(e.use_count||0)+'</td>'+
+        '<td>'+esc(e.expires_at||'—')+rot+'</td>'+
+        '<td class="tl-muted" style="max-width:280px;word-break:break-all">'+esc(pol.join(' · ')||'—')+'</td>'+
+        '<td><button class="btn" type="button" data-cred-pick="'+esc(e.name)+'">选中</button> '+
+            '<button class="btn" type="button" data-cred-del="'+esc(e.name)+'">删除</button></td>'+
+      '</tr>';
+    }).join('');
+  }
+  function renderCreds(v){
+    var box=$('#credsRows'), sub=$('#credssub'), paths=$('#credsPaths');
+    if(!box) return;
+    if(!v||v.enabled===false||v.ok===false){
+      box.innerHTML='<tr><td colspan="8" class="tl-muted">'+(v&&v.error?esc(v.error):'未启用（dash -creds-store/-creds-key-file）')+'</td></tr>';
+      if(sub) sub.textContent='';
+      return;
+    }
+    CRED.last=v; CRED.loaded=true;
+    box.innerHTML=credsRowsHTML(v.entries);
+    if(sub) sub.textContent=(v.entries||[]).length+' 条';
+    if(paths) paths.textContent=v.store?('库文件：'+v.store):'';
+  }
+  async function loadCreds(){
+    try{
+      var r=await fetch('api/creds',{cache:'no-store'});
+      var v=await r.json();
+      renderCreds(v);
+    }catch(e){
+      var box=$('#credsRows');
+      if(box) box.innerHTML='<tr><td colspan="8" class="bad">加载失败：'+esc(e&&e.message?e.message:e)+'</td></tr>';
+    }
+  }
+  function credBody(op){
+    var kind=$('#credKind')?$('#credKind').value:'git';
+    var mode=$('#credUpstreamMode')?$('#credUpstreamMode').value:'auto';
+    var upstream=($('#credUpstream')&&$('#credUpstream').value.trim())||'';
+    if(mode==='auto') upstream='';
+    var b={
+      op:op,
+      name:($('#credName')&&$('#credName').value.trim())||'',
+      kind:kind,
+      username:($('#credUser')&&$('#credUser').value.trim())||'',
+      upstream:upstream,
+      expires_at:($('#credExpires')&&$('#credExpires').value.trim())||'',
+      ops:credSplit('#credOps'),
+      refs:credSplit('#credRefs'),
+      models:credSplit('#credModels')
+    };
+    var scope=credSplit('#credScope');
+    if(kind==='api') b.hosts=scope; else b.repos=scope;
+    var rd=parseInt(($('#credRotateDays')&&$('#credRotateDays').value)||'0',10);
+    b.rotate_after_days=isNaN(rd)?0:rd;
+    if(op!=='delete') b.secret=($('#credSecret')&&$('#credSecret').value)||'';
+    return b;
+  }
+  function credClearSecret(){
+    var s=$('#credSecret'); if(s) s.value='';
+    var f=$('#credFile'); if(f) f.value='';
+  }
+  async function credSubmit(op){
+    if(!op) return;
+    var body=credBody(op);
+    if(!body.name){ credNotice('缺少名称','danger'); return; }
+    if(!body.secret && (op==='import'||op==='update'||op==='rotate')){ credNotice('缺少凭据值','danger'); return; }
+    if(op==='update'||op==='delete'||op==='rotate'){
+      if(!confirm(op+' 条目 '+body.name+'？')) return;
+    }
+    try{
+      var r=await postDash('api/creds',body);
+      var v=await r.json();
+      credClearSecret();
+      if(!r.ok||v.ok===false){ credNotice((v&&v.error)||('HTTP '+r.status),'danger'); return; }
+      credNotice((op==='delete'?'已删除 ':'已写入 ')+body.name+'（值未回显）','success');
+      if(v.entries) renderCreds({ok:true,enabled:true,entries:v.entries,store:CRED.last&&CRED.last.store});
+      else loadCreds();
+    }catch(e){
+      credClearSecret();
+      credNotice('请求失败：'+(e&&e.message?e.message:e),'danger');
+    }
+  }
+  if($('#credsReload')) $('#credsReload').addEventListener('click',loadCreds);
+  if($('#credImportBtn')) $('#credImportBtn').addEventListener('click',function(){credSubmit('import')});
+  if($('#credUpdateBtn')) $('#credUpdateBtn').addEventListener('click',function(){credSubmit('update')});
+  if($('#credRotateBtn')) $('#credRotateBtn').addEventListener('click',function(){credSubmit('rotate')});
+  if($('#credClear')) $('#credClear').addEventListener('click',function(){credClearSecret();credNotice('','')});
+  if($('#credPickFile')) $('#credPickFile').addEventListener('click',function(){var f=$('#credFile');if(f)f.click()});
+  if($('#credFile')) $('#credFile').addEventListener('change',function(){
+    var f=this.files&&this.files[0]; if(!f) return;
+    var fr=new FileReader();
+    fr.onload=function(){var s=$('#credSecret');if(s)s.value=String(fr.result||'').trim();credNotice('已从本地文件读入 '+f.name+'，确认后提交','success')};
+    fr.readAsText(f);
+  });
+  document.addEventListener('click',function(e){
+    var pick=e.target.closest('[data-cred-pick]');
+    if(pick){
+      var nm=pick.getAttribute('data-cred-pick');
+      var n=$('#credName'); if(n) n.value=nm;
+      credNotice('已选中 '+nm+'（填入新值后可轮换）','success');
+      return;
+    }
+    var del=e.target.closest('[data-cred-del]');
+    if(del){
+      var name=del.getAttribute('data-cred-del');
+      if(!confirm('删除条目 '+name+'？删除后使用该条目的能力立即失效。')) return;
+      postDash('api/creds',{op:'delete',name:name}).then(function(r){return r.json()}).then(function(v){
+        if(v&&v.ok){ credNotice('已删除 '+name,'success'); if(v.entries) renderCreds({ok:true,enabled:true,entries:v.entries,store:CRED.last&&CRED.last.store}); else loadCreds(); }
+        else credNotice((v&&v.error)||'删除失败','danger');
+      }).catch(function(err){ credNotice('请求失败：'+(err&&err.message?err.message:err),'danger'); });
     }
   });
 
