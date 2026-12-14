@@ -5,6 +5,7 @@
   "bundle_push": false,
   "bundle_max_bytes": 33554432,
   "lease_bootstrap": false,
+  "capability_only": false,
   "entries": [
     {
       "name": "git/test",

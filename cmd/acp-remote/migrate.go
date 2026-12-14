@@ -637,7 +637,11 @@ func (r *acpRunner) prepareMigrationLease(ctx context.Context, target preflight.
 	// bound to that lease. Do not replace the active handle until the new env
 	// file is uploaded: a failed attempt must leave the serving lease's
 	// capability intact while the migration loop retries.
-	envPairs, newHandle := r.issueDispatchCredentialHandle(ctx, target, envPairs)
+	envPairs, newHandle, cerr := r.issueDispatchCredentialHandle(ctx, target, envPairs)
+	if cerr != nil {
+		r.discardDispatchHandle(newHandle, "migration-capability-unavailable")
+		return c, nil, "", fmt.Errorf("capability-only: %w", cerr)
+	}
 	argv, envPath, err := buildArgv(ctx, c, r.f.adapter, r.f.adapterArgs, envPairs, r.f.envFile, r.cfg.trace)
 	if err != nil {
 		r.discardDispatchHandle(newHandle, "migration-env-upload-failed")

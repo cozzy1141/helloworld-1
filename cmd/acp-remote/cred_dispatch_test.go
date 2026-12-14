@@ -31,7 +31,10 @@ func TestCredDispatchConfigDefaultOff(t *testing.T) {
 func TestCredDispatchDefaultOffIsNoop(t *testing.T) {
 	r := &acpRunner{}
 	base := []string{"A=1", "B=two"}
-	got := r.issueDispatchCredential(context.Background(), preflight.Target{}, base)
+	got, err := r.issueDispatchCredential(context.Background(), preflight.Target{}, base)
+	if err != nil {
+		t.Fatalf("default-off must not error: %v", err)
+	}
 	if strings.Join(got, "\n") != strings.Join(base, "\n") {
 		t.Fatalf("default-off changed env: got %v want %v", got, base)
 	}

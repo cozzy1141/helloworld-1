@@ -165,6 +165,33 @@ func TestRunBootstrapAndEnd(t *testing.T) {
 	}
 }
 
+func TestRunCapabilityOnlyRequiresLeasePlane(t *testing.T) {
+	// Stage8: capability-only claims there is no static PAT, so a host that
+	// would otherwise print "disabled" and exit 0 must fail closed instead.
+	var out, errb bytes.Buffer
+	code := run(context.Background(), []string{"bootstrap", "-spec", "/nonexistent"}, envFunc(map[string]string{
+		envCapabilityOnly: "on",
+	}), &out, &errb)
+	if code != 2 {
+		t.Fatalf("exit = %d, want 2 (capability-only without lease plane)", code)
+	}
+	if !strings.Contains(errb.String(), "refusing to continue on a static PAT") {
+		t.Fatalf("stderr %q does not name the fail-closed reason", errb.String())
+	}
+	if out.Len() != 0 {
+		t.Fatalf("fail-closed run wrote to stdout: %s", out.String())
+	}
+
+	// Explicitly off keeps the legacy inert exit.
+	var out2, errb2 bytes.Buffer
+	code = run(context.Background(), []string{"bootstrap", "-spec", "/nonexistent"}, envFunc(map[string]string{
+		envCapabilityOnly: "off",
+	}), &out2, &errb2)
+	if code != 0 || !strings.Contains(out2.String(), "disabled") || errb2.Len() != 0 {
+		t.Fatalf("off must stay inert: code=%d stdout=%q stderr=%q", code, out2.String(), errb2.String())
+	}
+}
+
 func TestRunBootstrapDisabledPlane(t *testing.T) {
 	// Broker side is off: the CLI is enabled but the admin routes do not exist.
 	f := newCLIFixture(t, false)

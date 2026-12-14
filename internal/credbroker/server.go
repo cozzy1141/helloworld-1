@@ -25,6 +25,9 @@ type Server struct {
 	// Lease is the Stage6 lease-bootstrap issuance plane (admin socket only).
 	// Nil (the default) means /v1/lease/* is not registered.
 	Lease *LeaseIssuer
+	// CapabilityOnly is the Stage8 fail-closed mode: when true the legacy
+	// issue route only accepts requests bound to a lease. Off by default.
+	CapabilityOnly bool
 
 	entries map[string]Entry
 }
@@ -143,6 +146,20 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 	if len(req.Grants) == 0 {
 		// Fall back to the conservative default for the declared entries.
 		http.Error(w, "grants[] required", http.StatusBadRequest)
+		return
+	}
+	if s.CapabilityOnly && strings.TrimSpace(req.Lease) == "" {
+		// Stage8 fail-closed: in capability-only mode every token must be
+		// bound to a lease so lease end/death can revoke it. Refuse an
+		// unbound per-dispatch capability rather than minting one that
+		// outlives the lane's lifecycle.
+		_ = s.Audit.Write(Event{
+			Actor: "acp-remote", Event: "deny", Code: "lease-required",
+			Trace: req.Trace, Session: req.Session, Lane: req.Lane,
+			Backend: req.Backend, Decision: "deny", Result: "denied",
+			Detail: "capability-only: lease binding required",
+		})
+		http.Error(w, "capability-only: lease binding required", http.StatusForbidden)
 		return
 	}
 	token, cap, err := s.Store.Issue(IssueInput{
