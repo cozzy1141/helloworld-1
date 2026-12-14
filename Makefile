@@ -17,8 +17,9 @@ TEST_ENV := env -u BRIDGE_AGENT
 REGRESS_ENV := $(TEST_ENV) RELAY_PORT=$(RELAY_PORT) BACKEND_PORT=$(BACKEND_PORT)
 
 .PHONY: all build test regress e2e realtest vet bundle clean \
-	docker-build docker-relay docker-executor docker-lane docker-smoke docker-smoke-lane \
-	lint vuln dist specs sec-check test-lane-notify test-lane-image \
+	docker-build docker-relay docker-executor docker-lane docker-control \
+	docker-smoke docker-smoke-lane docker-smoke-control-cred \
+	lint vuln dist specs sec-check test-lane-notify test-lane-image test-control-image \
 	windows-dist
 
 all: build
@@ -48,6 +49,12 @@ test-lane-notify:
 # 不需要 Docker daemon（运行时验证见 docker-smoke-lane）。
 test-lane-image:
 	python3 deploy/test_dockerfile_lane_image.py
+
+# 控制面镜像静态核查：build 阶段编 cred-key/cred-broker/cred-lease、control 阶段装且默认关闭，
+# compose 的 cred-broker 服务走 profile（默认 up -d 不启动）。
+# 不需要 Docker daemon（运行时验证见 docker-smoke-control-cred）。
+test-control-image:
+	python3 deploy/test_dockerfile_control_cred_image.py
 
 # 安全加固结构回归（tunnel/.ssh/allowed_roots/relay 租约/config-guard）。
 sec-check:
@@ -140,6 +147,18 @@ docker-smoke:
 docker-smoke-lane:
 	LANE_IMAGE=bridge-lane:$(DOCKER_VERSION) \
 	bash deploy/docker/smoke-test-lane.sh
+
+# 控制面镜像：cred-key + cred-broker + cred-lease（管理/数据面/租约客户端；
+# lane 专用的 cred-git-helper 仍不装）。
+docker-control:
+	docker build --target control --build-arg VERSION=$(DOCKER_VERSION) \
+		-t bridge-control:$(DOCKER_VERSION) -f deploy/docker/Dockerfile .
+
+# 控制面凭据面运行冒烟：二进制在位、--help 可跑、无配置拒绝启动、
+# init-key 生成 0600/32B key、镜像无烘入开关/key/helper。需 Docker daemon。
+docker-smoke-control-cred:
+	CONTROL_IMAGE=bridge-control:$(DOCKER_VERSION) \
+	bash deploy/docker/smoke-test-control-cred.sh
 
 clean:
 	rm -f $(BIN)
