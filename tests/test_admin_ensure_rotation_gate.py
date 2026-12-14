@@ -221,5 +221,19 @@ class EnsureRotationGateTest(unittest.TestCase):
         self.assertEqual(self.mgr.ensure_calls, [])
 
 
+    def test_ensure_thread_needed_for_refresh_even_without_ensure_accounts(self):
+        # 即使没配 --ensure-lease，只要 manager 有 refresh_active_leases，
+        # 也必须启动后台 ensure 循环，否则 existing-lease cred refresh 永不触发。
+        with_refresh = types.SimpleNamespace(
+            ensure_leases=[],
+            leases=types.SimpleNamespace(refresh_active_leases=lambda: []),
+        )
+        self.assertTrue(aa.App._needs_lease_ensure_thread(with_refresh))
+        no_refresh = types.SimpleNamespace(ensure_leases=[], leases=object())
+        self.assertFalse(aa.App._needs_lease_ensure_thread(no_refresh))
+        ensure_only = types.SimpleNamespace(ensure_leases=["primary"], leases=object())
+        self.assertTrue(aa.App._needs_lease_ensure_thread(ensure_only))
+
+
 if __name__ == "__main__":
     unittest.main()
