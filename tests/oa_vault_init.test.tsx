@@ -367,10 +367,17 @@ test("I4 panel: first-time setup only when empty; mismatch/weak write nothing; c
     await react.act(async () => {
       root.render(<VaultUnlockPanel resolver={resolver} session={session} />);
     });
-    assert.ok(textOf("vault-unlock-status").includes("已锁定"));
+    // Right after mount the probe may still be pending (已锁定) or already
+    // resolved to empty (未设置); both are honest, and neither carries a prefix.
+    assert.ok(/已锁定|未设置/.test(textOf("vault-unlock-status")), textOf("vault-unlock-status"));
+    assert.equal(/vault\s*[:：]/.test(textOf("vault-unlock-status")), false, "no debug prefix in status");
     await settleUntil(() => q("vault-init-toggle") !== null, "首次设置 entry on empty vault");
     assert.ok(textOf("vault-init-toggle").includes("首次设置"));
-    assert.ok(q("vault-unlock-toggle"), "unlock entry stays beside setup");
+    // OA-VAULT-ACTIONS: an empty vault offers setup only, and the status line
+    // is plain human copy without the old `vault:` debug prefix.
+    assert.equal(q("vault-unlock-toggle"), null, "empty vault must not offer 解锁");
+    assert.ok(textOf("vault-unlock-status").includes("未设置"), textOf("vault-unlock-status"));
+    assert.equal(/vault:/.test(textOf("vault-unlock-status")), false, "no debug prefix in status");
 
     await click("vault-init-toggle");
     const initInput = q("vault-init-input") as HTMLInputElement;
