@@ -6,6 +6,8 @@
   "bundle_max_bytes": 33554432,
   "lease_bootstrap": false,
   "capability_only": false,
+  "keystore": true,
+  "key_file": "/var/lib/cred-broker/master.key",
   "entries": [
     {
       "name": "git/test",
@@ -17,7 +19,7 @@
       "name": "git/github",
       "upstream": "https://github.com",
       "username": "x-access-token",
-      "token_file": "/run/cred-broker/github.token"
+      "key_ref": "git/github"
     },
     {
       "name": "ai/test",

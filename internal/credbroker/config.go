@@ -304,6 +304,13 @@ func (c *Config) Validate() error {
 		// and defaulting to an unencrypted store would defeat the point.
 		return fmt.Errorf("cred-broker: keystore requires key_file")
 	}
+	if c.CapabilityOnly && !c.Keystore {
+		// Capability-only is the static-PAT retirement mode. Without the
+		// keystore the production GitHub entry could still point at an env var or
+		// a loose file, so the whole lane would remain backed by a staged static
+		// credential even though every capability is lease-bound.
+		return fmt.Errorf("cred-broker: capability_only requires keystore (GitHub entry must use key_ref)")
+	}
 	for i, e := range c.Entries {
 		if strings.TrimSpace(e.Name) == "" {
 			return fmt.Errorf("cred-broker: entries[%d] has no name", i)
@@ -362,8 +369,29 @@ func (c *Config) Validate() error {
 				}
 			}
 		}
+		if c.CapabilityOnly && isGitHubEntry(e) && strings.TrimSpace(e.KeyRef) == "" {
+			// The GitHub entry is the one the external bootstrap stages as a
+			// static PAT. In capability-only mode it must be keystore-backed, so
+			// there is no env/file fallback left for the production credential.
+			return fmt.Errorf("cred-broker: capability_only requires GitHub entry %q to use key_ref (not token_env or token_file)", e.Name)
+		}
 	}
 	return nil
+}
+
+// isGitHubEntry reports whether e is a git entry whose upstream is GitHub. It
+// is deliberately host-based rather than name-based: an operator may call the
+// entry anything, and github.com is what the staged PAT actually authenticates.
+func isGitHubEntry(e Entry) bool {
+	if e.KindOrDefault() != KindGit {
+		return false
+	}
+	u, err := url.Parse(e.Upstream)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "github.com" || strings.HasSuffix(host, ".github.com")
 }
 
 // checkUpstreamHost refuses an upstream that points at a cloud metadata
