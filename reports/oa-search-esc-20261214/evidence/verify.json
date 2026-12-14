@@ -1,0 +1,36 @@
+{
+  "desktop": {
+    "width": 1440,
+    "height": 900,
+    "focusAfterOpen": "global-search-input",
+    "footerText": "0 条",
+    "footerHasEscHint": false,
+    "inputFocusedEscClosed": true,
+    "ctrlKOpened": true,
+    "focusOutside": "BODY",
+    "outsideFocusedEscClosed": true,
+    "rightPanelBeforeSearch": "true",
+    "searchClosedOverSettings": true,
+    "rightPanelStillOpen": "true",
+    "rightPanelClosedOnSecondEsc": true,
+    "searchStayedClosed": true,
+    "pageErrors": []
+  },
+  "narrow": {
+    "width": 540,
+    "height": 812,
+    "focusAfterOpen": "global-search-input",
+    "footerText": "0 条",
+    "footerHasEscHint": false,
+    "inputFocusedEscClosed": true,
+    "ctrlKOpened": true,
+    "focusOutside": "BODY",
+    "outsideFocusedEscClosed": true,
+    "rightPanelBeforeSearch": "true",
+    "searchClosedOverSettings": true,
+    "rightPanelStillOpen": "true",
+    "rightPanelClosedOnSecondEsc": true,
+    "searchStayedClosed": true,
+    "pageErrors": []
+  }
+}

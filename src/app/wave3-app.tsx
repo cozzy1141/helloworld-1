@@ -1677,6 +1677,10 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
+      // The search overlay is modal and owns Escape while it is open (it closes
+      // itself, in the capture phase). Dismissing the panels underneath here at
+      // the same time would close layers the user never saw.
+      if (searchOpen) return;
       setPlusOpen(false);
       closeModelMenu();
       setDrawerOpen(false);
@@ -1686,7 +1690,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [closeModelMenu]);
+  }, [searchOpen, closeModelMenu]);
   useEffect(() => {
     if (!plusOpen && !modelOpen && !sidebarMenuOpen && !rowMenuId) return;
     const onPointerDown = (event: PointerEvent | MouseEvent) => {
@@ -3206,7 +3210,7 @@ const OA_SHELL_CSS = `
 .oa-gsearch-snippet { font-size: 12.5px; color: var(--oa-text-secondary,#3d3d3d); overflow-wrap: anywhere; }
 .oa-gsearch-snippet mark { background: var(--oa-highlight,#dedac9); color: inherit; border-radius: 3px; padding: 0 1px; }
 .oa-gsearch-foot {
-  display: flex; justify-content: space-between; gap: 8px;
+  display: flex; justify-content: flex-end; gap: 8px;
   font-size: 11.5px; color: var(--oa-text-muted,#5c5c5c); border-top: 1px solid var(--oa-border,#d9d9d9); padding-top: 6px;
 }
 .oa-gsearch-foot kbd {
