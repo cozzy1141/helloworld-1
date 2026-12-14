@@ -134,7 +134,10 @@ test("dev mode: default shell hides internals; the settings switch brings them b
     assert.equal(s.tree, null, "默认不得有 session tree");
     assert.equal(s.sidebarTree, null, "默认侧栏不得有「更多」入口");
     assert.equal(s.advanced, null, "默认不得有「高级 / 调试」");
-    assert.equal(s.importButton, null, "默认不得有 JSONL 导入");
+    // 导入不是调试面：它收在侧栏 ⋯ 菜单里（默认可达），但不能是主界面按钮。
+    assert.ok(s.importButton, "导入必须在默认界面的 ⋯ 菜单内可达");
+    assert.ok(s.importButton.closest('[data-testid="sidebar-overflow-menu"]'), "导入必须在溢出菜单里");
+    assert.equal(dom.win.document.querySelector('[data-testid="sidebar-overflow-menu"]').getAttribute("data-open"), "false", "菜单默认收起");
     assert.ok(s.devSection, "开发者模式开关必须在设置里可见");
     assert.equal(s.devState, "false");
     assert.equal(s.devToggle.checked, false, "开关默认关闭");

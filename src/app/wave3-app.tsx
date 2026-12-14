@@ -128,9 +128,7 @@ import type { VaultSession, VaultSessionSnapshot } from "../execution/vault-sess
 import { TaskPanel } from "../ui/TaskPanel.tsx";
 import { Terminal, TerminalBuffer, runCommandToBuffer } from "../ui/Terminal.tsx";
 import {
-  isSetupMarkedDone,
   loadRightPanelPreference,
-  markSetupDone,
   resolveRightPanelOpen,
   saveRightPanelPreference,
 } from "./ui-prefs.ts";
@@ -1723,17 +1721,12 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
   // callbacks, stores and component props are simply projected into a
   // one-agent three-zone shell (sidebar / conversation / right panel).
   const [drawerOpen, setDrawerOpen] = useState(false);
-  // Wide screens start as a true three-column workspace; narrow screens start
-  // with the right panel collapsed into a scrim-backed drawer.
-  // Configured setups start with the panel closed; unconfigured ones start open
-  // because the panel is the only place to enter a gateway + key. An explicit
-  // user toggle (stored preference) always wins over that derived default.
+  // The right panel starts collapsed on every screen: it is settings, not a
+  // permanent third column. Only an explicit user toggle (stored preference)
+  // opens it, and that choice is remembered.
   const [rightOpen, setRightOpen] = useState(() => {
     if (typeof window === "undefined") return false;
-    // "Configured" = ready right now (key in memory / unlocked vault / env) or
-    // set up in this browser before (the key itself is never persisted here).
-    const configured = composerReady || isSetupMarkedDone();
-    return resolveRightPanelOpen(loadRightPanelPreference(), configured);
+    return resolveRightPanelOpen(loadRightPanelPreference());
   });
   /** Every user-initiated toggle goes through here so the choice is remembered. */
   const setRightPanelOpen = useCallback((open: boolean) => {
@@ -1750,11 +1743,6 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
   const rowMenuId = rowMenu?.id ?? null;
   // The empty state offers one concrete example; clicking it seeds the composer.
   const [composerSeed, setComposerSeed] = useState<{ text: string; nonce: number } | null>(null);
-  // Once a turn can actually be sent, remember that this browser is set up, so a
-  // later reload keeps the panel closed instead of re-opening the guide.
-  useEffect(() => {
-    if (composerReady) markSetupDone();
-  }, [composerReady]);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [plusOpen, setPlusOpen] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
@@ -2233,19 +2221,17 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
           </button>
           <span className="oa-logo" aria-hidden="true"><AppIcon name="spark" size={16} /></span>
           <strong className="oa-brand-name">one-agent</strong>
-          {/* Overflow (`⋯`) holds import/export only. Both are JSONL (an internal
-              format), so OA-HIDE-DEBUG keeps the trigger out of the default
-              shell entirely; in dev mode the menu is mounted-but-closed
-              (`display:none`), so the controls keep stable test ids and stay out
-              of the a11y/tab order. */}
-          {devMode ? (
-            <>
+          {/* Overflow (`⋯`) keeps occasional session actions out of the prime
+              list area: JSONL import is user-facing (a saved session can be
+              brought back), so it is available by default; debug-only export
+              follows the developer-mode switch. The menu is mounted-but-closed
+              (`data-open=false`), so its items stay out of the tab order. */}
           <div className="oa-overflow-wrap">
             <button
               type="button"
               className="oa-icon-btn oa-overflow-btn"
               data-testid="sidebar-overflow"
-              aria-label="更多操作（导入 / 导出）"
+              aria-label="更多操作"
               aria-haspopup="menu"
               aria-expanded={sidebarMenuOpen}
               title="更多操作"
@@ -2269,20 +2255,22 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
               >
                 <AppIcon name="upload" size={15} /> 导入会话 JSONL
               </button>
-              <button
-                type="button"
-                className="oa-menu-item"
-                role="menuitem"
-                data-testid="session-export-current"
-                disabled={sessions.length === 0}
-                onClick={() => {
-                  setSidebarMenuOpen(false);
-                  const current = sessions.find((session) => session.id === activeSessionId);
-                  if (current) exportSessionRow(current);
-                }}
-              >
-                <AppIcon name="download" size={15} /> 导出当前会话
-              </button>
+              {devMode ? (
+                <button
+                  type="button"
+                  className="oa-menu-item"
+                  role="menuitem"
+                  data-testid="session-export-current"
+                  disabled={sessions.length === 0}
+                  onClick={() => {
+                    setSidebarMenuOpen(false);
+                    const current = sessions.find((session) => session.id === activeSessionId);
+                    if (current) exportSessionRow(current);
+                  }}
+                >
+                  <AppIcon name="download" size={15} /> 导出当前会话
+                </button>
+              ) : null}
             </div>
           </div>
           <input
@@ -2295,8 +2283,6 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
             style={{ display: "none" }}
             onChange={onSessionImportFile}
           />
-            </>
-          ) : null}
           <button
             type="button"
             className="oa-icon-btn oa-collapse-btn"
@@ -2488,14 +2474,22 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
             ))}
             {messages.length === 0 ? (
               <section className="oa-empty-state" data-testid="empty-state">
-                <h2>从一个想法开始</h2>
-                <p className="oa-empty-hint">描述你要做的事，one-agent 会自己规划并执行。</p>
-                <button type="button" className="oa-empty-example" data-testid="empty-example" onClick={() => seedComposer(EMPTY_STATE_EXAMPLE)}>
-                  {EMPTY_STATE_EXAMPLE}
-                </button>
-                {composerReady ? null : (
-                  <p className="oa-empty-setup">
-                    还差一步：<button type="button" className="oa-text-btn" data-testid="empty-open-settings" onClick={focusApiKey}>填上网关与 API key</button>
+                {/* One line of guidance plus the one thing actually missing:
+                    nothing repeats the sidebar / composer entries. */}
+                {composerReady ? (
+                  <>
+                    <p className="oa-empty-hint">描述你要做的事，one-agent 会自己规划并执行。</p>
+                    <button type="button" className="oa-empty-example" data-testid="empty-example" onClick={() => seedComposer(EMPTY_STATE_EXAMPLE)}>
+                      {EMPTY_STATE_EXAMPLE}
+                    </button>
+                  </>
+                ) : (
+                  <p className="oa-empty-hint">
+                    {vaultRequired ? (
+                      <button type="button" className="oa-text-btn" data-testid="empty-open-vault" onClick={() => openVaultPanel("unlock")}>解锁金库</button>
+                    ) : (
+                      <button type="button" className="oa-text-btn" data-testid="empty-open-settings" onClick={focusApiKey}>填上网关与 API key</button>
+                    )}
                   </p>
                 )}
               </section>
@@ -2920,7 +2914,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
                 {devMode ? "已开启" : "已关闭"}
               </span>
             </div>
-            <p className="oa-panel-note">会话 ID、会话树、JSONL 导入导出与调试面板只在这里露出。普通使用无需开启。</p>
+            <p className="oa-panel-note">会话 ID、会话树与调试面板只在这里露出。</p>
             <label className="oa-switch-row">
               <input
                 type="checkbox"
@@ -3523,7 +3517,6 @@ const OA_SHELL_CSS = `
   border: 1px solid var(--oa-border, #d9d9d9); border-radius: var(--oa-radius-lg, 14px);
   background: var(--oa-surface-2, #ececec);
 }
-.oa-empty-state h2 { font-size: 17px; margin: 0 0 6px; }
 .oa-empty-hint { margin: 0 0 12px; font-size: 13px; color: var(--oa-text-secondary, #3d3d3d); }
 .oa-empty-example {
   display: block; width: 100%; text-align: left; font: inherit; font-size: 12px;
@@ -3532,7 +3525,6 @@ const OA_SHELL_CSS = `
 }
 .oa-empty-example::before { content: "示例 · "; color: var(--oa-text-muted, #5c5c5c); }
 .oa-empty-example:hover { background: var(--oa-accent-bg, #e7eded); }
-.oa-empty-setup { margin: 10px 0 0; font-size: 12px; color: var(--oa-text-muted, #5c5c5c); }
 .oa-send-reason { margin: 0 4px 2px; font-size: 12px; color: var(--oa-text-muted, #5c5c5c); }
 /* OA-VAULT-FLOW: one calm block, one action — not a red wall of error text. */
 .oa-credential-guide {
