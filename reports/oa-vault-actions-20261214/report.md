@@ -106,3 +106,24 @@ $ npm run build:wave3                  # vite build --config vite.config.ts → 
 结果：PASS（Gate0 通过；typecheck + build:wave3 通过；真机浏览器桌面与 540px 窄屏均为「单一适用动作 + 无 `vault:` 前缀」）。
 
 OA-VAULT-ACTIONS-20261214-DONE
+
+## head 记录（推送后实测）
+
+实现提交（代码 + 测试 + 本报告 + 证据）：
+
+```
+7f9734ca04b2c65da22f36005373e7601425949f
+```
+
+推送后 `git ls-remote --heads` 原文：
+
+```
+$ git ls-remote --heads https://github.com/stickland1101/one-agent.git \
+    fix/one-agent-vault-actions-20261214 refs/heads/beta refs/heads/main
+666b198c2d2197ab50b5240587656652a3708f05	refs/heads/beta
+7f9734ca04b2c65da22f36005373e7601425949f	refs/heads/fix/one-agent-vault-actions-20261214
+666b198c2d2197ab50b5240587656652a3708f05	refs/heads/main
+```
+
+`git branch -vv` 复核：本地 `main` = `666b198 [origin/main]`（未被本刀推进），实做分支为 `fix/one-agent-vault-actions-20261214`。
+注意：本报告落盘后还有一次 docs-only 提交（只补本节，不改任何实现/证据），那之后分支尖端会前移一格；`7f9734c` 是该 docs 提交的父提交，用 `git ls-remote` 对 `fix/one-agent-vault-actions-20261214` 取尖端、`git log -1 --skip=1` 即可核对到 `7f9734c`。beta/main 始终为 `666b198`，本刀不合入、不删除任何分支。
