@@ -197,13 +197,42 @@ def _compose_errors(text):
         if key in block:
             errors.append("cred-broker service must not set %s (default off is "
                           "a config decision, not a compose env)" % key)
-    # The service must be the only profiled one, so every other service keeps
-    # its existing default `up -d` behaviour byte-for-byte.
+    # Only the two credential services are profiled, so every other service
+    # keeps its existing default `up -d` behaviour byte-for-byte.
     for name in re.findall(r"(?m)^  ([a-z][a-z0-9-]+):\s*$", text):
-        if name == "cred-broker":
+        if name in ("cred-broker", "cred-lease"):
             continue
         if "profiles:" in _service_block(text, name):
             errors.append("existing service %r gained a profile" % name)
+    return errors
+
+
+def _cred_lease_errors(text):
+    errors = []
+    block = _service_block(text, "cred-lease")
+    if not block:
+        return ["compose.control.yml has no cred-lease service"]
+    required = (
+        ('profiles: ["cred-lease"]', "cred-lease must be behind its own profile"),
+        ("entrypoint: [\"/usr/local/bin/cred-lease\"]",
+         "cred-lease service must run the packaged binary"),
+        ("command: [\"watch\"]", "cred-lease must watch, not one-shot bootstrap"),
+        ("BRIDGE_CRED_LEASE_BOOTSTRAP: \"on\"",
+         "the helper is inert without its bootstrap switch"),
+        ("BRIDGE_CRED_CAPABILITY_ONLY: \"on\"",
+         "the lease service must fail closed if bootstrap is off"),
+        ("BRIDGE_CRED_LEASE_TOKEN_FILE:", "token file path must be explicit"),
+        ("/home/bridge/.local/state/bridge/cred-broker/lease.token",
+         "token must land in the broker state volume"),
+        ("BRIDGE_CRED_ADMIN_SOCKET:", "admin socket path must be explicit"),
+        ("http://127.0.0.1:18996", "data plane must stay loopback"),
+        ("stop_grace_period: 20s", "SIGTERM needs time to call /v1/lease/end"),
+    )
+    for needle, why in required:
+        if needle not in block:
+            errors.append("%s: missing %r" % (why, needle))
+    if re.search(r"(?i)BRIDGE_CRED_TOKEN|--token|lease\.token.*=.*cbt_", block):
+        errors.append("cred-lease service must not put a token in argv/env")
     return errors
 
 
@@ -267,6 +296,9 @@ class ControlComposeTest(unittest.TestCase):
     def test_cred_broker_service_contract(self):
         self.assertEqual([], _compose_errors(self.text))
 
+    def test_cred_lease_service_contract(self):
+        self.assertEqual([], _cred_lease_errors(self.text))
+
     def test_compose_mutations_are_detected(self):
         mutations = {
             "no profile": ('    profiles: ["cred-broker"]\n', ""),
@@ -283,13 +315,19 @@ class ControlComposeTest(unittest.TestCase):
             "existing service profile": (
                 "  relay:\n    <<: *control-image\n",
                 "  relay:\n    <<: *control-image\n    profiles: [\"x\"]\n"),
+            "lease service unprofiled": (
+                '    profiles: ["cred-lease"]\n', ""),
+            "lease service token argv": (
+                '    command: ["watch"]\n',
+                '    command: ["watch", "-token-out", "cbt_secret"]\n'),
         }
         for label, (old, new) in mutations.items():
             with self.subTest(mutation=label):
                 self.assertIn(old, self.text)
                 mutated = self.text.replace(old, new, 1)
-                self.assertNotEqual([], _compose_errors(mutated),
-                                    "static check missed compose mutation: %s" % label)
+                self.assertNotEqual(
+                    [], _compose_errors(mutated) + _cred_lease_errors(mutated),
+                    "static check missed compose mutation: %s" % label)
 
 
 if __name__ == "__main__":

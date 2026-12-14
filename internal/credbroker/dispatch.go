@@ -26,6 +26,7 @@ const (
 	EnvCredMaxExpires = "BRIDGE_CRED_MAX_EXPIRES"
 	EnvCredID         = "BRIDGE_CRED_ID"
 	EnvCredLane       = "BRIDGE_CRED_LANE"
+	EnvCredLease      = LeaseEnvLease // same wire key as the bootstrap builder
 )
 
 // DispatchSpec is the binding acp-remote has when it is about to start a lane:
@@ -152,8 +153,9 @@ func (s DispatchSpec) Normalize() (IssueInput, error) {
 
 // DispatchEnv returns the lane-facing environment. It deliberately contains
 // only the capability and its metadata; upstream credentials stay in the
-// broker process.
-func DispatchEnv(token, brokerURL, lane, id string, expires, maxExpires time.Time) []string {
+// broker process. lease is optional so older call sites keep their exact six
+// keys; lease mode adds the seventh BRIDGE_CRED_LEASE value.
+func DispatchEnv(token, brokerURL, lane, id string, expires, maxExpires time.Time, lease ...string) []string {
 	if expires.IsZero() {
 		return nil
 	}
@@ -172,6 +174,9 @@ func DispatchEnv(token, brokerURL, lane, id string, expires, maxExpires time.Tim
 	}
 	if !maxExpires.IsZero() {
 		out = append(out, EnvCredMaxExpires+"="+maxExpires.UTC().Format(time.RFC3339))
+	}
+	if len(lease) > 0 && strings.TrimSpace(lease[0]) != "" {
+		out = append(out, EnvCredLease+"="+strings.TrimSpace(lease[0]))
 	}
 	return out
 }

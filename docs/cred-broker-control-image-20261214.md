@@ -417,10 +417,12 @@ acp-remote.
 
 `cred-lease bootstrap -broker-url` must be the same lane-reachable base. For a
 remote lane, the broker stays on `127.0.0.1:18996`; use the reverse tunnel/CF
-base as `BROKER_BASE`, and verify `$BROKER_BASE/healthz` from the lane. If the
-base has a path prefix, it must be stripped before the broker sees
-`/v1/git/...`; `curl` the prefix + `/healthz` and, after bootstrap, prefix +
-`/v1/git/...` (the 401/403 shape is expected without a token).
+base as `BROKER_BASE`, and verify `$BROKER_BASE/healthz` from the lane. With the
+2026-12-14 ingress change the base may keep the `/v1/cred` prefix: the broker
+strips `credbroker.DataPathPrefix` itself, so nginx/CF can forward the path
+unchanged (and an ingress that strips it still works). `curl` the prefix +
+`/healthz` and, after bootstrap, prefix + `/v1/git/...` (the 401/403 shape is
+expected without a token). See `docs/cred-ingress-bootstrap-20261214.md`.
 
 ## 8. Real lane backtest (canary)
 

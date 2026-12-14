@@ -464,6 +464,9 @@ func TestWindowsInstallScriptContract(t *testing.T) {
 		"LogonType ServiceAccount",
 		"-token-file",
 		"/v1/tunnel/register-windows",
+		// dash 的 Windows tab 一行命令只导出环境变量，脚本必须自己读。
+		"$env:BRIDGE_ENROLL_CODE",
+		"$env:BRIDGE_ENROLL_SERVER",
 	}
 	for _, want := range checks {
 		if !strings.Contains(string(install), want) {

@@ -1,3 +1,10 @@
+# cred-broker data plane. The broker binds 127.0.0.1:18996 only; this is the
+# single public alias. Path is forwarded unchanged because the broker owns the
+# /v1/cred prefix (a stripping ingress and a non-stripping one both work).
+# Keep the zone names stable: config-guard compares this file byte-for-byte.
+limit_req_zone $binary_remote_addr zone=cred_data:10m rate=20r/s;
+limit_conn_zone $binary_remote_addr zone=cred_conn:10m;
+
 server {
     listen 80;
     server_name code.stickland.top;
@@ -52,6 +59,44 @@ server {
     location = /v1/agents {
         proxy_pass http://127.0.0.1:18880;
         proxy_set_header Host $host;
+    }
+
+    # ---- cred-broker data plane (2026-12-14) ----
+    # https://code.stickland.top/v1/cred/{healthz,v1/git/...} -> 18996.
+    # Admin is a 0600 unix socket, never a TCP route; /v1/cred/v1/capability,
+    # /v1/cred/v1/lease/* and /v1/cred/admin/* are 404s from the broker (and
+    # land in its audit log). No token is added or logged here: the lane's
+    # Authorization header passes through untouched, so missing/expired/
+    # revoked keep the broker's 401/403 shape.
+    #
+    # Cloudflare equivalent (external, applied by colab-lab/harness/deploy_cf.py
+    # build_ingress; not applied by this repo). Same host, same path, no rewrite:
+    #   ingress:
+    #     - hostname: colab.uglycat.cc
+    #       path: ^/v1/cred(?:/.*)?$
+    #       service: http://127.0.0.1:18996
+    #   - preserve the path (no /v1/cred strip): credbroker.DataPathPrefix does it
+    #   - do NOT put CF Access on this path: lanes send Bearer cbt_... and the
+    #     broker must answer 401/403 itself, not a CF login page
+    #   - do NOT add a /v1/cred/admin rule: the admin plane is unix-only
+    location = /v1/cred {
+        return 308 /v1/cred/;
+    }
+    location /v1/cred/ {
+        limit_req zone=cred_data burst=60 nodelay;
+        limit_conn cred_conn 20;
+        limit_req_status 429;
+        limit_conn_status 429;
+        proxy_pass http://127.0.0.1:18996;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_request_buffering off;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
     }
 
     location / {
@@ -133,6 +178,44 @@ server {
     location = /v1/agents {
         proxy_pass http://127.0.0.1:18880;
         proxy_set_header Host $host;
+    }
+
+    # ---- cred-broker data plane (2026-12-14) ----
+    # https://code.stickland.top/v1/cred/{healthz,v1/git/...} -> 18996.
+    # Admin is a 0600 unix socket, never a TCP route; /v1/cred/v1/capability,
+    # /v1/cred/v1/lease/* and /v1/cred/admin/* are 404s from the broker (and
+    # land in its audit log). No token is added or logged here: the lane's
+    # Authorization header passes through untouched, so missing/expired/
+    # revoked keep the broker's 401/403 shape.
+    #
+    # Cloudflare equivalent (external, applied by colab-lab/harness/deploy_cf.py
+    # build_ingress; not applied by this repo). Same host, same path, no rewrite:
+    #   ingress:
+    #     - hostname: colab.uglycat.cc
+    #       path: ^/v1/cred(?:/.*)?$
+    #       service: http://127.0.0.1:18996
+    #   - preserve the path (no /v1/cred strip): credbroker.DataPathPrefix does it
+    #   - do NOT put CF Access on this path: lanes send Bearer cbt_... and the
+    #     broker must answer 401/403 itself, not a CF login page
+    #   - do NOT add a /v1/cred/admin rule: the admin plane is unix-only
+    location = /v1/cred {
+        return 308 /v1/cred/;
+    }
+    location /v1/cred/ {
+        limit_req zone=cred_data burst=60 nodelay;
+        limit_conn cred_conn 20;
+        limit_req_status 429;
+        limit_conn_status 429;
+        proxy_pass http://127.0.0.1:18996;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_request_buffering off;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
     }
 
     location / {

@@ -447,7 +447,7 @@ func (r *acpRunner) issueDispatchCredentialHandle(ctx context.Context, target pr
 	}
 	out := append([]string(nil), baseEnv...)
 	out = append(out, credbroker.DispatchEnv(h.Token, d.cfg.BrokerURL, h.Lane, h.ID,
-		h.ExpiresAt, h.MaxExpiresAt)...)
+		h.ExpiresAt, h.MaxExpiresAt, h.Lease)...)
 	if d.cfg.credDispatchLeaseMode() {
 		d.logf("CRED-DISPATCH-LEASE trace=%s id=%s shared=%t derived_from=%s lane=%s backend=%s lease=%s expires=%s max_expires=%s",
 			r.cfg.trace, h.ID, h.Shared, h.DerivedFrom, h.Lane, h.Backend, h.Lease,

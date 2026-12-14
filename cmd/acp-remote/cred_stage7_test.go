@@ -207,8 +207,12 @@ func TestCredDispatchLeaseModeSharesAndDerives(t *testing.T) {
 	if h == nil || !h.Shared || h.Token != parent.Token {
 		t.Fatalf("same-lane dispatch did not share the lease: %+v", h)
 	}
-	if len(env) != len(credbroker.DispatchEnv(h.Token, cfg.BrokerURL, h.Lane, h.ID, h.ExpiresAt, h.MaxExpiresAt)) {
-		t.Fatalf("unexpected env size: %v", env)
+	want := credbroker.DispatchEnv(h.Token, cfg.BrokerURL, h.Lane, h.ID, h.ExpiresAt, h.MaxExpiresAt, h.Lease)
+	if strings.Join(env, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("unexpected lease-lane env: got %v want %v", env, want)
+	}
+	if !strings.Contains(strings.Join(env, "\n"), "BRIDGE_CRED_LEASE=lease-7") {
+		t.Fatalf("lease-lane env has no BRIDGE_CRED_LEASE: %v", env)
 	}
 	if err := h.Settle("session-settled"); err != nil {
 		t.Fatal(err)

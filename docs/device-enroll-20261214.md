@@ -8,7 +8,7 @@
 2. **删除设备**：resident 服务器卡片提供管理员删除；异步状态机 `draining -> needs_force -> deleting -> deleted/failed`，排空停新会话、等会话归零，超时需强制删除二次确认。租约设备拒绝删除。
 3. **隐藏设备**：管理员可隐藏/取消隐藏，状态持久化到独立状态文件；默认列表隐藏，工具栏「显示已隐藏」可找回。只影响显示，不停调度、不注销。
 4. **权限与安全**：生成/删除/隐藏均走 `requireAdmin` + 审计；viewer 写接口 403；注册码/token 不进日志、审计和列表回显；兑换限速，错误文案不区分设备是否存在。
-5. **UI**：沿用现有 dash 风格，新增设备工具栏、注册码对话框、三平台（Linux/WSL2/Docker）命令面板、卡片隐藏/删除操作与状态 badge；移动端单列。
+5. **UI**：沿用现有 dash 风格，新增设备工具栏、注册码对话框、四平台（Linux/WSL2/Docker/Windows PowerShell）命令面板、卡片隐藏/删除操作与状态 badge；移动端单列。profile 下拉含 `windows`；profile=windows 时 Windows tab 默认选中（后续 lane `fix/dash-enroll-windows-command-20261214` 补齐，见 `docs/windows-serve.md` §4/§10）。
 
 ## 关键设计
 

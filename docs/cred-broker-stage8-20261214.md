@@ -147,9 +147,10 @@ than the 108-byte limit; rerunning with `/tmp/lc8t` passed. That failure is envi
       ensure no deployment constructs it.
 - [ ] Remove or empty `CODEG_MCP_RELAY_GITCRED_DECL/AUDIT/HMAC_KEY` in
       `deploy/docker/compose.control.yml` once the staged file is gone.
-- [ ] Add a deploy unit that runs `cred-lease bootstrap|watch`, imports the 0600 `BRIDGE_CRED_*`
+- [x] Add a deploy unit that runs `cred-lease bootstrap|watch`, imports the 0600 `BRIDGE_CRED_*`
       file into the lane, runs `cred-lease end` on death, and installs `cred-git-helper` as the git
-      `credential.helper`.
+      `credential.helper`. See `docs/cred-ingress-bootstrap-20261214.md` (compose profile
+      `cred-lease`, default off).
 - [ ] Flip the production wiring last: broker `lease_bootstrap:true` + `capability_only:true`;
       runner `BRIDGE_CRED_DISPATCH=on`, `BRIDGE_CRED_DISPATCH_MODE=lease`,
       `BRIDGE_CRED_LEASE_TOKEN_FILE`, `BRIDGE_CRED_LEASE_END=on`, `BRIDGE_CRED_CAPABILITY_ONLY=on`.

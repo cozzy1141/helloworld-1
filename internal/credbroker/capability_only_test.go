@@ -163,6 +163,9 @@ func TestCapabilityOnlyRefusesUnboundIssue(t *testing.T) {
 // acp-remote test).
 func TestCapabilityOnlyLeaseE2E(t *testing.T) {
 	e := newE2E(t, defaultE2EGrants())
+	// Walk the full chain through the public ingress prefix, the same shape
+	// the lane gets from BRIDGE_CRED_URL=https://<host>/v1/cred.
+	e.url = e.relay.URL + DataPathPrefix + "/v1/git/git%2Ftest/owner/demo.git"
 	e.server.EnableLeaseBootstrap()
 	e.server.CapabilityOnly = true
 
@@ -180,7 +183,7 @@ func TestCapabilityOnlyLeaseE2E(t *testing.T) {
 
 	// The lane environment is capability-only: seven BRIDGE_CRED_* keys and
 	// none of the upstream secret or a static-PAT pointer.
-	env, err := sess.Environment(e.relay.URL)
+	env, err := sess.Environment(e.relay.URL + DataPathPrefix)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,6 +221,51 @@ func TestCapabilityOnlyLeaseE2E(t *testing.T) {
 	e.mustRun(dir, append(authArgs(sess.Token), "push", "-q", "origin", "HEAD:refs/heads/fix/stage8")...)
 	if e.bareRev("refs/heads/fix/stage8") == "" {
 		t.Fatal("capability push did not land upstream")
+	}
+
+	// Force push: a capability can create a fix/* branch but can never rewrite
+	// an existing one (non-fast-forward is denied before upstream).
+	e.mustRun(dir, append(authArgs(sess.Token), "push", "-q", "origin", "HEAD:refs/heads/fix/force")...)
+	forceTip := e.bareRev("refs/heads/fix/force")
+	e.mustRun(dir, "reset", "-q", "--hard", "origin/main")
+	e.commit(dir, "FORCED.md", "forced\n", "forced")
+	if out, err := e.run(dir, append(authArgs(sess.Token), "push", "-q", "--force", "origin", "HEAD:refs/heads/fix/force")...); err == nil {
+		t.Fatalf("force push must fail:\n%s", out)
+	}
+	if got := e.bareRev("refs/heads/fix/force"); got != forceTip {
+		t.Fatalf("force push moved the ref: %s != %s", got, forceTip)
+	}
+	if ev := e.lastDeny(); ev == nil || ev.Code != string(CodeNonFastForward) {
+		t.Fatalf("want non-fast-forward deny, got %+v", ev)
+	}
+
+	// Delete: refs are append-only through the broker.
+	if out, err := e.run(dir, append(authArgs(sess.Token), "push", "-q", "origin", "--delete", "fix/stage8")...); err == nil {
+		t.Fatalf("delete must fail:\n%s", out)
+	}
+	if e.bareRev("refs/heads/fix/stage8") == "" {
+		t.Fatal("delete removed the upstream ref")
+	}
+	if ev := e.lastDeny(); ev == nil || ev.Code != string(CodeDeleteDenied) {
+		t.Fatalf("want delete-denied, got %+v", ev)
+	}
+
+	// Unknown entry: the route exists but the grant does not.
+	unknown := e.relay.URL + DataPathPrefix + "/v1/git/git%2Fnope/owner/demo.git"
+	if out, err := e.run(dir, append(authArgs(sess.Token), "fetch", "-q",
+		unknown, "+refs/heads/main:refs/remotes/nope/main")...); err == nil {
+		t.Fatalf("unknown entry fetch must fail:\n%s", out)
+	}
+	if ev := e.lastDeny(); ev == nil || ev.Decision != "deny" {
+		t.Fatalf("unknown entry did not produce a deny row: %+v", ev)
+	}
+
+	// No token at all: the ingress must pass the broker's 401 shape through.
+	if out, err := e.run(dir, "fetch", "-q", "origin"); err == nil {
+		t.Fatalf("missing token fetch must fail:\n%s", out)
+	}
+	if ev := e.lastDeny(); ev == nil || ev.Code != string(CodeTokenMissing) {
+		t.Fatalf("want token-missing deny, got %+v", ev)
 	}
 
 	// Over-privilege: the capability grant only allows fix/*.

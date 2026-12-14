@@ -165,6 +165,100 @@ func TestRunBootstrapAndEnd(t *testing.T) {
 	}
 }
 
+func TestRunBootstrapEnvDefaultsAndTokenFile(t *testing.T) {
+	f := newCLIFixture(t, true)
+	dir := t.TempDir()
+	spec := writeDecl(t, dir)
+	envPath := filepath.Join(dir, "state", "cred.env")
+	tokenPath := filepath.Join(dir, "state", "lease.token")
+	env := map[string]string{
+		credbroker.EnvLeaseBootstrap: "on",
+		"BRIDGE_CRED_ADMIN_SOCKET":   f.socket,
+		envLeaseSpec:                 spec,
+		envLeaseEnvFile:              envPath,
+		envLeaseTokenOut:             tokenPath,
+		envBrokerURL:                 "https://code.example/v1/cred",
+	}
+	var out, errb bytes.Buffer
+	code := run(context.Background(), []string{"bootstrap"}, envFunc(env), &out, &errb)
+	if code != 0 {
+		t.Fatalf("bootstrap exit = %d stderr=%s", code, errb.String())
+	}
+	envRaw, err := os.ReadFile(envPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var envToken string
+	for _, line := range strings.Split(string(envRaw), "\n") {
+		if strings.HasPrefix(line, "BRIDGE_CRED_TOKEN=") {
+			envToken = strings.TrimPrefix(line, "BRIDGE_CRED_TOKEN=")
+		}
+	}
+	if envToken == "" {
+		t.Fatal("env file has no capability token")
+	}
+	tokRaw, err := os.ReadFile(tokenPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(string(tokRaw)); got != envToken || strings.ContainsAny(got, " \t\r\n") {
+		t.Fatal("token file does not hold exactly the one capability token")
+	}
+	fi, err := os.Stat(tokenPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("token file mode = %v, want 0600", fi.Mode())
+	}
+	if strings.Contains(out.String(), envToken) || strings.Contains(out.String(), "cbt_") {
+		t.Fatal("stdout summary leaked the token")
+	}
+	if !strings.Contains(out.String(), tokenPath) {
+		t.Fatalf("summary does not name the token file: %s", out.String())
+	}
+}
+
+func TestWriteSecretFileRefusesMultiline(t *testing.T) {
+	dir := t.TempDir()
+	for _, bad := range []string{"", "a b", "one\ntwo"} {
+		if err := writeSecretFile(filepath.Join(dir, "lease.token"), bad); err == nil {
+			t.Fatalf("%q must be refused", bad)
+		}
+	}
+}
+
+func TestRunWatchRemovesStaleFilesBeforeBootstrap(t *testing.T) {
+	dir := t.TempDir()
+	envPath := filepath.Join(dir, "cred.env")
+	tokenPath := filepath.Join(dir, "lease.token")
+	for _, p := range []string{envPath, tokenPath} {
+		if err := os.WriteFile(p, []byte("stale\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// No admin socket: bootstrap cannot succeed. A watcher must still scrub
+	// the previous capability before it tries, so a healthcheck cannot report
+	// a dead lease as ready.
+	env := map[string]string{
+		credbroker.EnvLeaseBootstrap: "on",
+		"BRIDGE_CRED_ADMIN_SOCKET":   filepath.Join(dir, "missing.sock"),
+		envLeaseSpec:                 filepath.Join(dir, "missing.json"),
+		envLeaseEnvFile:              envPath,
+		envLeaseTokenOut:             tokenPath,
+		envBrokerURL:                 "https://code.example/v1/cred",
+	}
+	var out, errb bytes.Buffer
+	if code := run(context.Background(), []string{"watch"}, envFunc(env), &out, &errb); code == 0 {
+		t.Fatal("watch without a broker must fail")
+	}
+	for _, p := range []string{envPath, tokenPath} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("stale file %s survived a failed watch start", p)
+		}
+	}
+}
+
 func TestRunCapabilityOnlyRequiresLeasePlane(t *testing.T) {
 	// Stage8: capability-only claims there is no static PAT, so a host that
 	// would otherwise print "disabled" and exit 0 must fail closed instead.
