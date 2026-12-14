@@ -53,6 +53,20 @@ RUN CGO_ENABLED=0 GOOS=linux go build \
 RUN CGO_ENABLED=0 GOOS=linux go build \
         -trimpath -ldflags "-s -w" \
         -o /out/cred-broker ./cmd/cred-broker
+# ACP 远端执行器（cmd/acp-remote）：控制面镜像必须自带一份可提取的二进制。
+# 2026-12-14 线上阻塞实证：pi-remote 用的 acp-remote 是 0.1.28（2026-12-07
+# 构建，/data/acp-binaries 分发的 tarball），strings 里没有
+# BRIDGE_CRED_DISPATCH，dispatch 注入的七值根本到不了 lane；而 relay/
+# executor/control 三个已部署镜像都不含 acp-remote，没有任何入口能从镜像更新
+# 它。这里把源码构建的产物装进 control 阶段，用
+#   docker create + docker cp 提取 /usr/local/bin/acp-remote
+# 就能发布新 tarball（见 docs/acp-remote-control-image-20261214.md）。
+# 同样没有 main.Version 符号，不能用 -X main.Version。
+# 只进 control：relay/executor/lane 的二进制集合保持原样（lane 的
+# acp-remote 由 codeg 的 acp-binaries 分发，不在镜像里）。
+RUN CGO_ENABLED=0 GOOS=linux go build \
+        -trimpath -ldflags "-s -w" \
+        -o /out/acp-remote ./cmd/acp-remote
 
 # ---------- 分发端：relay ----------
 FROM alpine:3.22 AS relay
@@ -302,6 +316,13 @@ COPY --from=build /out/a2a-server /usr/local/bin/a2a-server
 COPY --from=build /out/cred-key /usr/local/bin/cred-key
 COPY --from=build /out/cred-broker /usr/local/bin/cred-broker
 COPY --from=build /out/cred-lease /usr/local/bin/cred-lease
+# ACP-REMOTE-CONTROL-IMAGE (2026-12-14)：acp-remote 与上面三个 cred-* 同层
+# 装进控制面镜像，成为分发端唯一的可信来源。镜像只是「带上可执行文件」，
+# 不 ENV 任何 BRIDGE_CRED_*、不写 git config、不挂分发目录——发布 tarball 与
+# 更新 codeg 的 pi-remote spec 仍是显式人工步骤（见
+# docs/acp-remote-control-image-20261214.md）。relay/executor/lane 三个阶段
+# 都不装它，保持既有二进制集合不变。
+COPY --from=build /out/acp-remote /usr/local/bin/acp-remote
 # A2A 服务端（a2a-server）要求真实 ACP adapter（-acp-command）。控制面镜像必须自带
 # 一份，否则按仓库 compose 部署会以 "-acp-command is required to serve real ACP
 # turns" 崩溃循环（2026-12-01 线上实证）。这里复用 executor 阶段已经做过 sha256
@@ -335,15 +356,18 @@ RUN chmod 0755 /usr/local/bin/bridge /usr/local/bin/a2a-server /usr/local/bin/co
         /usr/local/bin/entrypoint-a2a-server.sh \
         /usr/local/bin/healthcheck /usr/local/bin/healthcheck-tcp \
         /usr/local/bin/cred-key /usr/local/bin/cred-broker /usr/local/bin/cred-lease \
+        /usr/local/bin/acp-remote \
     && chmod -R a+rX /opt/bridge/acp-bun \
     && test -x /opt/bridge/acp-bun/claude-agent-acp \
     && test -x /opt/bridge/acp-bun/claude \
     && test -x /usr/local/bin/cred-key \
     && test -x /usr/local/bin/cred-broker \
     && test -x /usr/local/bin/cred-lease \
+    && test -x /usr/local/bin/acp-remote \
     && /usr/local/bin/cred-key --help >/dev/null 2>&1 \
     && /usr/local/bin/cred-broker --help >/dev/null 2>&1 \
-    && /usr/local/bin/cred-lease --help >/dev/null 2>&1
+    && /usr/local/bin/cred-lease --help >/dev/null 2>&1 \
+    && /usr/local/bin/acp-remote --help >/dev/null 2>&1
 
 WORKDIR /home/bridge
 # 端口由 network_mode: host 直接用宿主网络，这里只作声明。
