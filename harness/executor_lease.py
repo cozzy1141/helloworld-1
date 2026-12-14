@@ -147,9 +147,7 @@ def resolve_executor_config_path(cfg: LeaseConfig) -> tuple[Path, str]:
         path = Path(explicit).expanduser()
         if path.is_file():
             return path, "env"
-        logger.warning(
-            "executor_config_missing path=%s source=env; 回退下一优先级", path
-        )
+        logger.warning("executor_config_missing path=%s source=env; 回退下一优先级", path)
     runtime = runtime_executor_config()
     if runtime.is_file():
         return runtime, "config-dir"
@@ -1373,9 +1371,7 @@ def _executor_bundle(cfg: LeaseConfig) -> dict[str, Any]:
             str(exc)[:300],
             image_config,
         )
-        bundle = _read_executor_bundle(
-            image_config, default_executor_manifest_root(), None
-        )
+        bundle = _read_executor_bundle(image_config, default_executor_manifest_root(), None)
         bundle["fallback"] = {
             "path": str(config_path),
             "source": source,
