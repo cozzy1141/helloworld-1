@@ -148,7 +148,7 @@ import type { McpToolSource } from "../tools/mcpTools.ts";
 import { activeSecretValues } from "../execution/secret-redaction.ts";
 import { combineTools } from "../tools/mcpTools.ts";
 import { McpToolRegistry } from "./mcp-registry.ts";
-import { SessionStore, formatRelativeTime, titleFromPrompt, type SessionSummary } from "./sessionStore.ts";
+import { SessionStore, formatRelativeTime, titleFromPrompt, type SessionSummary, type StoredSession } from "./sessionStore.ts";
 import { createSessionHistory, type SessionHistoryStore } from "./session-history.ts";
 import {
   createSessionHistoryGateway,
@@ -1124,16 +1124,50 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
   }, []);
 
   /**
+   * OA-DELETE-CONFIRM: put a just-deleted record back into both layers.
+   *
+   * Only called from the undo action on the delete toast, i.e. after the
+   * gateway has already finished deleting the id, so the write cannot be
+   * erased by an in-flight delete. The original `updatedAt` is kept, so the
+   * row returns to the same place in the list.
+   */
+  const restoreDeletedSession = (record: StoredSession, wasActive: boolean) => {
+    setSessions(sessionStore.save(record));
+    setSessionRev((value) => value + 1);
+    void history.save(record, { secrets: activeSecretValues() });
+    notify(`已恢复会话「${record.title}」`);
+    if (wasActive) openSessionRecord(record);
+  };
+
+  /**
    * Delete one stored session and fall back to a fresh one.
    *
    * The gateway removes the mirror row and awaits the durable delete; if the
    * durable layer keeps the record, the row is restored and the failure is
    * reported — a deletion the next reload undoes is worse than a visible error.
+   *
+   * OA-DELETE-CONFIRM: the row is captured before it is removed and the
+   * success path offers a 6s undo toast, so a mis-click is recoverable without
+   * a blocking dialog. A delete whose bytes could not be captured is refused
+   * (row restored) rather than done irreversibly.
    */
   const deleteSession = (id: string) => {
-    setSessions(sessionStore.remove(id));
+    const mirrored = sessionStore.get(id);
+    const title = mirrored?.title ?? sessions.find((session) => session.id === id)?.title ?? "该会话";
+    const wasActive = id === activeSessionId;
+    // Optimistic row removal only: the store record must stay readable until
+    // `gateway.delete` resolves, otherwise a mirror-only row (the boot session)
+    // looks like NOT_FOUND to the gateway and the undo toast never fires.
+    setSessions(sessions.filter((session) => session.id !== id));
     setSessionRev((value) => value + 1);
     void (async () => {
+      const captured = mirrored ?? (await gateway.restore(id)).record;
+      if (!captured) {
+        setSessions(sessionStore.list());
+        setSessionRev((value) => value + 1);
+        terminal.pushLine("system", `未能读取会话「${title}」的内容，已取消删除。`);
+        return;
+      }
       const result = await gateway.delete(id);
       setSessions(result.summaries);
       setSessionRev((value) => value + 1);
@@ -1145,6 +1179,11 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
         }
         return;
       }
+      notify(
+        `已删除会话「${title}」`,
+        { label: "撤销", run: () => restoreDeletedSession(captured, wasActive) },
+        6000,
+      );
       if (id !== activeSessionId) return;
       // Deleting the open session never creates a replacement row: land on an
       // existing session, or on an honest empty workspace (no toast either way).
@@ -1809,13 +1848,23 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
   // 开发者模式：默认关闭。关闭时 header 不显 session ID，侧栏不出会话树，
   // 右面板不渲染「详情」与「高级 / 调试」两块内部信息。
   const [devMode, setDevMode] = useState<boolean>(() => devModeInitial ?? loadDevMode());
-  const [toast, setToast] = useState<{ id: number; text: string } | null>(null);
+  const [toast, setToast] = useState<{
+    id: number;
+    text: string;
+    /** Optional single action (OA-DELETE-CONFIRM: undo a just-deleted session). */
+    action?: { label: string; run: () => void };
+  } | null>(null);
   const toastTimer = useRef<number | null>(null);
-  const notify = useCallback((text: string) => {
+  const notify = useCallback((text: string, action?: { label: string; run: () => void }, ms = 1800) => {
     const id = Date.now();
-    setToast({ id, text });
+    setToast({ id, text, ...(action ? { action } : {}) });
     if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToast((current) => (current?.id === id ? null : current)), 1800);
+    toastTimer.current = window.setTimeout(() => setToast((current) => (current?.id === id ? null : current)), ms);
+  }, []);
+  // A toast timer must not outlive the shell (an unmounted React tree would
+  // otherwise dispatch into a torn-down `window` when the 6s undo timer fires).
+  useEffect(() => () => {
+    if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
   }, []);
   // 开关即时生效；状态写进 localStorage（oa-dev-mode-v1），写失败时开关仍生效
   // 但明确告知「刷新后会回到默认关闭」——不静默假装已持久化。
@@ -3085,7 +3134,24 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
       {/* Real global search: Cmd/Ctrl+K or the header entry opens it. It only ever
           lists sessions that exist in SessionStore / the live transcript. */}
       {toast ? (
-        <div className="oa-toast" data-testid="toast" role="status" aria-live="polite">{toast.text}</div>
+        <div className="oa-toast" data-testid="toast" role="status" aria-live="polite">
+          <span className="oa-toast-text">{toast.text}</span>
+          {toast.action ? (
+            <button
+              type="button"
+              className="oa-toast-action"
+              data-testid="toast-undo"
+              onClick={() => {
+                const action = toast.action;
+                if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
+                setToast(null);
+                action?.run();
+              }}
+            >
+              {toast.action.label}
+            </button>
+          ) : null}
+        </div>
       ) : null}
 
       <GlobalSearch
@@ -3674,9 +3740,16 @@ const OA_SHELL_CSS = `
 .oa-tree-section { max-height: 30vh; }
 .oa-toast {
   position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); z-index: 120;
+  display: flex; align-items: center; gap: 10px; max-width: min(560px, calc(100% - 24px));
   padding: 8px 16px; border-radius: 999px; background: var(--oa-text, #1a1a1a); color: var(--oa-surface, #fff);
   font-size: 12px; box-shadow: var(--oa-shadow-md, 0 8px 24px rgba(0,0,0,.18)); animation: oa-toast-in .18s ease;
 }
+.oa-toast-text { min-width: 0; overflow-wrap: anywhere; }
+.oa-toast-action {
+  flex: none; border: 1px solid currentColor; border-radius: 999px; background: transparent;
+  color: inherit; font: inherit; padding: 2px 10px; cursor: pointer;
+}
+.oa-toast-action:hover { background: rgba(255,255,255,.16); }
 @keyframes oa-toast-in { from { opacity: 0; transform: translate(-50%, 8px); } }
 @media (max-width: 767px) {
   .oa-app[data-drawer-open="true"] .oa-drawer-close { display: inline-flex; }
