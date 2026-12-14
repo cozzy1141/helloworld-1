@@ -390,6 +390,7 @@ def build_card(
         "draining": bool(rec.get("draining")),
         "queue_latency_s": int(_number(rec.get("queue_latency_s"), 0)),
         "started": int(_number(rec.get("started") or rec.get("created"), 0)),
+        "created": int(_number(rec.get("created") or rec.get("started"), 0)),
         "expires_at": expires,
         "remaining_s": max(0, expires - int(now)) if expires else None,
         "sentinel": bool(rec.get("sentinel")) or row is not None,

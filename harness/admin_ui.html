@@ -276,6 +276,7 @@
   .pc-kv b { color: var(--fg); font-weight: 500; overflow-wrap: anywhere; }
   .pc-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; }
   .pc-actions button.act { flex: 1; padding: 6px 4px; font-size: 12px; }
+  .pool-hist-label { margin: 10px 0 4px; padding-top: 8px; border-top: 1px dashed var(--line); }
   .slog { width: 100%; border-collapse: collapse; font-size: 11px; margin-top: 8px; }
   .slog td, .slog th { border-top: 1px solid var(--line); padding: 4px 6px; text-align: left; color: var(--dim); }
   #poolImport textarea { width: 100%; min-height: 64px; font-family: var(--mono); font-size: 12px; }
@@ -316,7 +317,10 @@
   <section id="tab-accounts" class="on">
     <div class="card">
       <h2>租约时长</h2>
-      <div class="hint" id="leaseSummary">加载中…</div>
+      <div class="row" style="margin-top:10px">
+        <div class="hint" id="leaseSummary">加载中…</div>
+        <button class="act ghost" id="leaseHistoryBtn" style="display:none">显示历史</button>
+      </div>
       <table style="margin-top:10px">
         <thead><tr>
           <th scope="col">租约</th><th scope="col">账号</th><th scope="col">角色</th><th scope="col">状态</th>
@@ -649,7 +653,8 @@
 
 <script>
 const $ = (s) => document.querySelector(s);
-let state = { overview: null, authed: false, openJob: null, tab: 'accounts' };
+let state = { overview: null, authed: false, openJob: null, tab: 'accounts',
+  poolsShowHistory: {}, leasesShowHistory: false };
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
@@ -772,23 +777,74 @@ function leaseBarClass(remaining) {
   return '';
 }
 
+// —— 租约列表显示层：终态判定 / 排序 / 过滤 / 计数 ——
+// 默认只展示在场（非终态）租约，lost/stopped 等历史条目折叠；只影响展示。
+function leaseStatus(l) {
+  return String((l && (l.status || l.state)) || '').toLowerCase();
+}
+function leaseIsTerminal(l) {
+  return ['lost', 'stopped', 'failed', 'error', 'expired', 'cancelled', 'canceled',
+    'terminated', 'ended', 'deleted'].includes(leaseStatus(l));
+}
+function leaseRank(l) {
+  const st = leaseStatus(l);
+  if (st === 'active' && String((l && l.role) || 'active') !== 'warm') return 0;
+  if (st === 'active') return 1;
+  if (leaseIsTerminal(l)) return 3;
+  return 2;
+}
+function leaseCreated(l) {
+  const v = Number((l && (l.created || l.started)) || 0);
+  return Number.isFinite(v) ? v : 0;
+}
+function sortLeases(rows) {
+  return (Array.isArray(rows) ? rows : []).slice().sort((a, b) =>
+    leaseRank(a) - leaseRank(b) || leaseCreated(b) - leaseCreated(a));
+}
+function splitLeases(rows) {
+  const all = sortLeases(rows);
+  return {
+    current: all.filter((l) => !leaseIsTerminal(l)),
+    history: all.filter((l) => leaseIsTerminal(l)),
+  };
+}
+function leaseCountText(current, history) {
+  return `当前 ${current} · 历史 ${history}`;
+}
+function leaseRemainingLabel(l, now) {
+  const expires = Number((l && l.expires_at) || 0);
+  let remaining = expires ? expires - now : null;
+  if (remaining === null && l && l.remaining_s != null) remaining = Number(l.remaining_s);
+  if (remaining === null || !Number.isFinite(remaining)) return '—';
+  if (remaining <= 0) return '已过期';
+  return fmtHMS(remaining);
+}
+
 function renderLeases(ov) {
   // 数据源就是 /api/overview 本来返回的 leases + rotation（控制器快照），
   // 不另起状态源；只做显示，不改租约逻辑。页面每 3s 重渲染，倒计时自动走。
   const now = ov.now || Date.now() / 1000;
-  const rows = (ov.leases || []).slice().sort((a, b) => {
-    const rank = (l) => (l.status === 'active' && l.role !== 'warm' ? 0
-      : l.status === 'active' ? 1 : l.status === 'starting' ? 2 : 3);
-    return rank(a) - rank(b) || (b.created || 0) - (a.created || 0);
-  });
-  const holding = rows.filter((l) => l.status === 'active' || l.status === 'starting');
-  $('#leaseSummary').textContent = holding.length
-    ? `当前 ${holding.length} 个执行端租约在跑（共 ${rows.length} 条记录，只显示最近 6 条）。`
-    : (rows.length ? '当前没有在跑的执行端租约。' : '还没有执行端租约。');
-  const shown = rows.slice(0, 6);
+  const showHistory = !!state.leasesShowHistory;
+  const { current, history } = splitLeases(ov.leases);
+  const histBtn = $('#leaseHistoryBtn');
+  if (histBtn) {
+    histBtn.style.display = history.length ? '' : 'none';
+    histBtn.textContent = showHistory ? '只看当前' : `显示历史 ${history.length}`;
+  }
+  $('#leaseSummary').textContent = current.length
+    ? `当前 ${current.length} 个执行端租约在跑 · 历史 ${history.length} 条`
+      + `${history.length && !showHistory ? '（已折叠）' : ''}。`
+    : (history.length
+      ? `当前没有在跑的执行端租约 · 历史 ${history.length} 条`
+        + `${showHistory ? '' : '（已折叠）'}。`
+      : '还没有执行端租约。');
+  const shown = showHistory
+    ? current.slice(0, 6).concat(history.slice(0, 12))
+    : current.slice(0, 6);
   const tb = $('#leaseRows');
   if (!shown.length) {
-    tb.innerHTML = '<tr><td colspan="9" class="hint">还没有租约</td></tr>';
+    tb.innerHTML = `<tr><td colspan="9" class="hint">${history.length
+      ? '当前没有在跑的执行端租约（历史已折叠）' : '还没有租约'}</td></tr>`;
   } else {
     tb.innerHTML = shown.map((l) => {
       const total = l.expires_at && l.created ? l.expires_at - l.created
@@ -807,11 +863,10 @@ function renderLeases(ov) {
         : l.status === 'stopped' ? pill('stopped', 'dim')
         : pill(l.status || '—', 'bad');
       const drain = l.draining ? ' ' + pill('排空中', 'warn') : '';
-      const remainText = remaining === null ? '—'
-        : remaining <= 0 ? '已到期' : fmtHMS(remaining);
+      const remainText = leaseRemainingLabel(l, now);
       const bar = pct === null ? '—'
         : `<div class="leasebar ${cls}"><i style="width:${pct.toFixed(1)}%"></i></div>`;
-      return `<tr>
+      return `<tr${leaseIsTerminal(l) ? ' style="opacity:.7"' : ''}>
         <td class="mono">${esc((l.id || '').slice(0, 12))}</td>
         <td class="mono">${esc(l.account || '—')}</td>
         <td>${role}</td>
@@ -1014,6 +1069,8 @@ async function refreshUploads() {
 function fmtNum(v) { if (v == null) return null; const n = Number(v);
   if (!Number.isFinite(n)) return null; return String(Math.round(n * 10) / 10); }
 function fmtDur(s) { if (s == null) return '—'; s = Math.round(s);
+  if (!Number.isFinite(s)) return '—';
+  if (s < 0) return '已过期';
   if (s < 60) return s + 's'; if (s < 3600) return Math.round(s / 60) + 'm'; return Math.round(s / 3600) + 'h'; }
 function poolCardHtml(c) {
   const b = c.budget || { used: 0, limit: 0 };
@@ -1028,7 +1085,7 @@ function poolCardHtml(c) {
   const where = [c.region, c.size, c.instance_id].filter(Boolean).map(x => esc(x)).join(' · ');
   if (where) kv.push(['位置', where]);
   if (c.health_ok != null) kv.push(['健康', c.health_ok ? '正常' : '异常']);
-  if (c.role || c.remaining_s != null) kv.push(['租约', `${esc(c.role || '')} · 余 ${fmtDur(c.remaining_s)}`]);
+  if (c.role || c.remaining_s != null) kv.push(['租约', `${esc(c.role || '')} · 余 ${leaseRemainingLabel(c, Date.now() / 1000)}`]);
   if (c.probe_failures || c.lost_reason || c.last_error) kv.push(['失败', `${c.probe_failures || 0}${c.lost_reason ? ' · ' + esc(c.lost_reason) : ''}${c.last_error ? ' · ' + esc(c.last_error) : ''}`]);
   let trio;
   if (c.kind === 'resident') {
@@ -1067,22 +1124,39 @@ function poolCardHtml(c) {
     ${actions ? `<div class="pc-actions">${actions}</div>` : ''}
   </div>`;
 }
+function poolColumnHtml(p, showHistory) {
+  const all = Array.isArray(p.leases) ? p.leases : [];
+  const { current, history } = splitLeases(all);
+  const toggle = history.length
+    ? `<button class="act ghost" data-hist="${esc(p.provider)}">${showHistory
+      ? '只看当前' : '显示历史 ' + history.length}</button>`
+    : '';
+  let html = `<div class="pool-col"><h3>${esc(p.provider)} <span class="hint">${esc(p.kind || '')}</span>${p.stale ? pill('状态过期', 'bad') : ''}<span class="hint">${leaseCountText(current.length, history.length)}</span>${toggle}</h3>`;
+  if (!current.length && !(showHistory && history.length)) {
+    html += history.length
+      ? `<div class="hint">当前没有在场租约（历史 ${history.length} 条已折叠）</div>`
+      : '<div class="hint">暂无在场后端</div>';
+  } else {
+    html += current.map(poolCardHtml).join('');
+  }
+  if (showHistory && history.length) {
+    html += `<div class="hint pool-hist-label">历史 ${history.length} 条（终态，只读）</div>`;
+    html += history.map(poolCardHtml).join('');
+  }
+  const evs = p.events || [];
+  if (evs.length) {
+    html += '<table class="slog"><tr><th>时</th><th>后端</th><th>事件</th></tr>' + evs.slice(-8).map(e =>
+      `<tr><td>${e.ts ? new Date(e.ts * 1000).toLocaleTimeString() : '—'}</td><td>${esc(e.backend || '—')}</td><td>${esc(e.event)}${e.detail ? ' · ' + esc(e.detail) : ''}</td></tr>`).join('') + '</table>';
+  }
+  return html + '</div>';
+}
 function renderPools(agg) {
   state.poolsAgg = agg || {};
   const providers = (agg && agg.providers) || [];
   const leased = providers.filter(p => p.kind !== 'resident');
   const resident = providers.filter(p => p.kind === 'resident');
-  const colHtml = (p) => {
-    const cards = p.leases || [];
-    let html = `<div class="pool-col"><h3>${esc(p.provider)} <span class="hint">${esc(p.kind || '')}</span>${p.stale ? pill('状态过期', 'bad') : ''}<span class="hint">${cards.length} 条</span></h3>`;
-    html += cards.length ? cards.map(poolCardHtml).join('') : '<div class="hint">暂无在场后端</div>';
-    const evs = p.events || [];
-    if (evs.length) {
-      html += '<table class="slog"><tr><th>时</th><th>后端</th><th>事件</th></tr>' + evs.slice(-8).map(e =>
-        `<tr><td>${e.ts ? new Date(e.ts * 1000).toLocaleTimeString() : '—'}</td><td>${esc(e.backend || '—')}</td><td>${esc(e.event)}${e.detail ? ' · ' + esc(e.detail) : ''}</td></tr>`).join('') + '</table>';
-    }
-    return html + '</div>';
-  };
+  const showHistory = (p) => !!(state.poolsShowHistory && state.poolsShowHistory[p.provider]);
+  const colHtml = (p) => poolColumnHtml(p, showHistory(p));
   $('#poolGrid').innerHTML = leased.length ? leased.map(colHtml).join('')
     : '<div class="hint">暂无已接入的租约池 provider</div>';
   const rgrid = $('#residentGrid');
@@ -1125,12 +1199,24 @@ async function poolAction(provider, lease, act) {
 for (const gridSel of ['#poolGrid', '#residentGrid']) {
   const gridEl = $(gridSel);
   if (gridEl) gridEl.addEventListener('click', (e) => {
+    const hist = e.target.closest('button[data-hist]');
+    if (hist) {
+      const provider = hist.dataset.hist;
+      state.poolsShowHistory[provider] = !state.poolsShowHistory[provider];
+      renderPools(state.poolsAgg || {});
+      return;
+    }
     const btn = e.target.closest('button[data-act]');
     if (!btn) return;
     const card = btn.closest('.pool-card');
     poolAction(card.dataset.pool, card.dataset.lease, btn.dataset.act);
   });
 }
+const leaseHistoryBtn = $('#leaseHistoryBtn');
+if (leaseHistoryBtn) leaseHistoryBtn.addEventListener('click', () => {
+  state.leasesShowHistory = !state.leasesShowHistory;
+  if (state.overview) renderLeases(state.overview);
+});
 $('#poolsRefresh').addEventListener('click', () => refreshPools().catch(e => toast(e.message, true)));
 
 async function refresh() {
