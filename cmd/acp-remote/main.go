@@ -1734,6 +1734,9 @@ type acpRunner struct {
 	backend             string // 当前落点后端名（runSession 设置）
 	// Stage4：派发时能力票接线（默认关闭；见 cred_dispatch.go）。
 	credDispatch *credDispatchIssuer
+	// Stage7b：租约非正常死亡时的 cred-lease end 钩子（默认关闭；见
+	// cred_lease_end.go）。
+	leaseEnd *leaseEndSupervisor
 	// dispatch 幂等状态（A-v1）。首个 prompt 到达前不知道 external_id 与
 	// prompt 文本，claim 只能在那时做；启动时只查显式 BRIDGE_DISPATCH_ID。
 	// OnWelcome（pump goroutine）与 OnRawLine（Feed goroutine）都会碰
@@ -1878,7 +1881,14 @@ func newAcpRunner(f *acpFlags, cfg *acpConfig, mgr *sched.Manager, envPairs []st
 	// when BRIDGE_CRED_DISPATCH is unset/off, so the default path is identical.
 	r.credDispatch = newCredDispatchIssuer(os.Getenv, f.envFile, r.logf)
 	if r.credDispatch != nil && r.credDispatch.err == nil {
-		r.logf("CRED-DISPATCH-ENABLED trace=%s socket=%s", cfg.trace, r.credDispatch.cfg.AdminSocket)
+		r.logf("CRED-DISPATCH-ENABLED trace=%s socket=%s mode=%s", cfg.trace, r.credDispatch.cfg.AdminSocket, r.credDispatch.cfg.Mode)
+	}
+	// Stage7b lease-death hook. Off unless BRIDGE_CRED_LEASE_END=on.
+	if sup, lerr := newLeaseEndSupervisor(os.Getenv, r.logf); lerr != nil {
+		r.logf("CRED-LEASE-END-OFF trace=%s err=%v", cfg.trace, lerr)
+	} else if sup != nil {
+		r.leaseEnd = sup
+		r.logf("CRED-LEASE-END-ENABLED trace=%s socket=%s", cfg.trace, os.Getenv(envCredAdminSocket))
 	}
 	tlPath := cfg.tasksPath
 	r.appendTask = func(rec tasklog.Record) {

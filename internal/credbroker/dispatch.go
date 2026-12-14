@@ -189,6 +189,10 @@ type Renewed struct {
 // they differ only in the reason recorded in the audit log. Revocation is
 // idempotent so the normal settle path plus a deferred safety net cannot turn
 // a successful session into an error.
+//
+// A handle built from a lease capability may be Shared: the token is the
+// lease's own (same lane), so settling it must not revoke the lease. Derived
+// handles are real child tokens and are revoked normally.
 type DispatchHandle struct {
 	Token        string
 	ID           string
@@ -200,6 +204,11 @@ type DispatchHandle struct {
 	Grants       []Grant
 	ExpiresAt    time.Time
 	MaxExpiresAt time.Time
+	// Shared reports that this handle is the lease capability itself, not a
+	// child: revocation is a no-op because the lease outlives the dispatch.
+	Shared bool
+	// DerivedFrom is the parent lease capability id (empty when Shared).
+	DerivedFrom string
 
 	revoke func(reason string) error
 	renew  func(ttl time.Duration) (Renewed, error)

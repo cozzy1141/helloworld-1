@@ -496,6 +496,9 @@ func (r *acpRunner) migrationTargetLedger(deadline time.Time, tried *migrationTr
 		for i, target := range targets {
 			lease := migrationLeaseGeneration(target)
 			dead[i] = r.migrationLeaseDead(target, now)
+			// Stage7: a terminal lease death ends that lease's capabilities
+			// (no-op when BRIDGE_CRED_LEASE_END is off).
+			r.noteDeadLeaseCred(target, dead[i])
 			if previous, duplicate := candidates[lease]; duplicate {
 				prefer := dead[previous] != "" && dead[i] == "" ||
 					dead[previous] == "" && dead[i] == "" && targets[previous].Inflight == "" && target.Inflight != ""

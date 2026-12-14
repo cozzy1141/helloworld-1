@@ -40,6 +40,13 @@ type IssueInput struct {
 	// issued by Stage1-5 keep exactly their old shape.
 	LeaseRenewInterval time.Duration
 	LeaseMaxRenews     int
+
+	// Stage7 derived lane capability. AbsoluteMaxExpiresAt carries the parent
+	// lease's hard deadline so a derived token can never outlive the lease it
+	// was derived from; DerivedFrom records the parent id for audit. Both are
+	// zero on every other path, so existing records keep their exact shape.
+	AbsoluteMaxExpiresAt time.Time
+	DerivedFrom          string
 }
 
 // ErrNotFound is returned by Lookup/Revoke when the token or binding is unknown.
@@ -173,6 +180,18 @@ func (s *Store) Issue(in IssueInput) (string, *Capability, error) {
 		}
 	}
 	now := s.clock().UTC()
+	maxExpires := now.Add(maxTTL)
+	if abs := in.AbsoluteMaxExpiresAt; !abs.IsZero() {
+		// A derived capability's hard deadline is the parent lease's. It may
+		// only shorten the window, never extend it. One second of slack covers
+		// the caller having computed the deadline just before this call.
+		if abs.Before(now.Add(ttl - time.Second)) {
+			return "", nil, fmt.Errorf("cred-broker: absolute hard deadline is inside ttl %s", ttl)
+		}
+		if abs.Before(maxExpires) {
+			maxExpires = abs.UTC()
+		}
+	}
 	c := &Capability{
 		ID:           id,
 		TokenSHA256:  sum,
@@ -186,7 +205,8 @@ func (s *Store) Issue(in IssueInput) (string, *Capability, error) {
 		Grants:       cloneGrants(in.Grants),
 		IssuedAt:     now,
 		ExpiresAt:    now.Add(ttl),
-		MaxExpiresAt: now.Add(maxTTL),
+		MaxExpiresAt: maxExpires,
+		DerivedFrom:  in.DerivedFrom,
 		Status:       StatusActive,
 		Audience:     "lane",
 	}

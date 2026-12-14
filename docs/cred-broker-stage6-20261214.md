@@ -215,6 +215,11 @@ merged with this branch, then `go build ./...`, `go vet ./internal/credbroker/` 
 
 ## 7. Residual prerequisites before the static lane PAT can be deleted
 
+> Update 2026-12-14: two code items below were closed by Stage7
+> (`docs/cred-broker-stage7-20261214.md`): Stage4 dispatch reuse
+> (`BRIDGE_CRED_DISPATCH_MODE=lease`) and the abnormal-death watcher hook
+> (`BRIDGE_CRED_LEASE_END=on`). The unchecked deployment steps still stand.
+
 Stage6 is the issuer; it does not by itself remove the PAT. Checklist:
 
 - [x] Lease-scoped capability minted at lease bootstrap, bound to lease/lane/backend/entries/

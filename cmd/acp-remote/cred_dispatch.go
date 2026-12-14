@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,6 +37,16 @@ const (
 	envCredMaxTTLSeconds     = "BRIDGE_CRED_MAX_TTL_S"
 	envCredRepo              = "BRIDGE_CRED_REPO"
 	credDispatchMaxDeclBytes = 1 << 20
+
+	// Stage7: how the dispatch path obtains its capability. "" and "issue"
+	// keep the Stage4 behaviour (one fresh capability per dispatch). "lease"
+	// reuses the lease capability from a 0600 token file (share on the lease's
+	// own lane, one-hop derive for another lane).
+	envCredDispatchMode   = "BRIDGE_CRED_DISPATCH_MODE"
+	envCredLeaseTokenFile = "BRIDGE_CRED_LEASE_TOKEN_FILE"
+
+	credDispatchModeIssue = "issue"
+	credDispatchModeLease = "lease"
 )
 
 type dispatchDeclaration struct {
@@ -50,7 +61,16 @@ type credDispatchConfig struct {
 	AdminSocket string
 	BrokerURL   string
 	Spec        credbroker.DispatchSpec
+	// Mode is credDispatchModeIssue (default) or credDispatchModeLease.
+	Mode string
+	// LeaseTokenFile is the 0600 file holding the parent lease capability when
+	// Mode is "lease". It is re-read on every dispatch so a rotated lease
+	// token takes effect without restarting the runner.
+	LeaseTokenFile string
 }
+
+// credDispatchLeaseMode reports whether the lease-reuse wiring is selected.
+func (c credDispatchConfig) credDispatchLeaseMode() bool { return c.Mode == credDispatchModeLease }
 
 // parseCredDispatchConfig is pure so the default-off behavior is testable
 // without touching the process environment.
@@ -120,10 +140,77 @@ func parseCredDispatchConfig(getenv func(string) string) (credDispatchConfig, er
 		Repo: repo, Kind: strings.TrimSpace(decl.Kind),
 		TTL: ttl, MaxTTL: maxTTL, Grants: decl.Grants,
 	}
-	if err := spec.Validate(); err != nil {
+
+	mode := strings.ToLower(strings.TrimSpace(getenv(envCredDispatchMode)))
+	switch mode {
+	case "", credDispatchModeIssue:
+		mode = credDispatchModeIssue
+	case credDispatchModeLease:
+	default:
+		return credDispatchConfig{}, fmt.Errorf("%s must be %q or %q (got %q)",
+			envCredDispatchMode, credDispatchModeIssue, credDispatchModeLease, mode)
+	}
+	leaseTokenFile := strings.TrimSpace(getenv(envCredLeaseTokenFile))
+	if mode == credDispatchModeLease {
+		// Lease mode: grants are optional (empty inherits the lease's set).
+		if len(decl.Grants) > 0 {
+			if err := spec.Validate(); err != nil {
+				return credDispatchConfig{}, err
+			}
+		}
+		if leaseTokenFile == "" {
+			return credDispatchConfig{}, fmt.Errorf("%s=%s but %s is empty",
+				envCredDispatchMode, credDispatchModeLease, envCredLeaseTokenFile)
+		}
+		if !filepath.IsAbs(leaseTokenFile) {
+			return credDispatchConfig{}, fmt.Errorf("%s must be an absolute path", envCredLeaseTokenFile)
+		}
+		// Validate the file now so a misconfigured runner fails before the
+		// first dispatch; the token itself is re-read per dispatch.
+		if _, err := readLeaseTokenFile(leaseTokenFile); err != nil {
+			return credDispatchConfig{}, err
+		}
+	} else if leaseTokenFile != "" {
+		return credDispatchConfig{}, fmt.Errorf("%s is only valid with %s=%s",
+			envCredLeaseTokenFile, envCredDispatchMode, credDispatchModeLease)
+	} else if err := spec.Validate(); err != nil {
 		return credDispatchConfig{}, err
 	}
-	return credDispatchConfig{AdminSocket: socket, BrokerURL: brokerURL, Spec: spec}, nil
+	return credDispatchConfig{
+		AdminSocket: socket, BrokerURL: brokerURL, Spec: spec,
+		Mode: mode, LeaseTokenFile: leaseTokenFile,
+	}, nil
+}
+
+// readLeaseTokenFile reads the parent lease capability from a 0600 regular
+// file. The token is never accepted from argv or from a world-readable file:
+// it grants the whole lease's scope.
+func readLeaseTokenFile(path string) (string, error) {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return "", fmt.Errorf("lease token file: %w", err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("lease token file must not be a symlink")
+	}
+	if !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("lease token file is not a regular file")
+	}
+	if perm := fi.Mode().Perm(); perm&0o077 != 0 {
+		return "", fmt.Errorf("lease token file mode %04o is not 0600", perm)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("lease token file: %w", err)
+	}
+	tok := strings.TrimSpace(string(raw))
+	if tok == "" {
+		return "", fmt.Errorf("lease token file is empty")
+	}
+	if strings.ContainsAny(tok, " \t\r\n") {
+		return "", fmt.Errorf("lease token file must hold exactly one token")
+	}
+	return tok, nil
 }
 
 func parseOnOff(raw string) (bool, error) {
@@ -226,7 +313,23 @@ func (r *acpRunner) issueDispatchCredentialHandle(ctx context.Context, target pr
 	}
 	spec.Session = r.currentDispatchExternalID()
 
-	h, err := d.client.Issue(ctx, spec)
+	var (
+		h   *credbroker.DispatchHandle
+		err error
+	)
+	if d.cfg.credDispatchLeaseMode() {
+		// Stage7: reuse the lease capability instead of minting a new one.
+		// Same lane ⇒ the lease token itself; other lane ⇒ one-hop child.
+		parent, perr := readLeaseTokenFile(d.cfg.LeaseTokenFile)
+		if perr != nil {
+			d.logf("CRED-DISPATCH-LEASE-ERR trace=%s backend=%s lease=%s err=%v",
+				r.cfg.trace, spec.Backend, spec.Lease, perr)
+			return baseEnv, nil
+		}
+		h, err = d.client.DeriveFromLease(ctx, parent, spec)
+	} else {
+		h, err = d.client.Issue(ctx, spec)
+	}
 	if err != nil {
 		// Never log the declaration body: it may contain URLs, and the broker
 		// is the only component allowed to see the entry configuration.
@@ -237,6 +340,12 @@ func (r *acpRunner) issueDispatchCredentialHandle(ctx context.Context, target pr
 	out := append([]string(nil), baseEnv...)
 	out = append(out, credbroker.DispatchEnv(h.Token, d.cfg.BrokerURL, h.Lane, h.ID,
 		h.ExpiresAt, h.MaxExpiresAt)...)
+	if d.cfg.credDispatchLeaseMode() {
+		d.logf("CRED-DISPATCH-LEASE trace=%s id=%s shared=%t derived_from=%s lane=%s backend=%s lease=%s expires=%s max_expires=%s",
+			r.cfg.trace, h.ID, h.Shared, h.DerivedFrom, h.Lane, h.Backend, h.Lease,
+			h.ExpiresAt.Format(time.RFC3339), h.MaxExpiresAt.Format(time.RFC3339))
+		return out, h
+	}
 	d.logf("CRED-DISPATCH-ISSUE trace=%s id=%s lane=%s backend=%s lease=%s repo=%s entries=%d expires=%s max_expires=%s",
 		r.cfg.trace, h.ID, h.Lane, h.Backend, h.Lease, h.Repo, len(h.Grants),
 		h.ExpiresAt.Format(time.RFC3339), h.MaxExpiresAt.Format(time.RFC3339))
