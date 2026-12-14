@@ -32,11 +32,11 @@ func TestCapabilityOnlyConfig(t *testing.T) {
 	if _, err := LoadConfig(write("half.json", `{`+base+`,"capability_only":true}`)); err == nil {
 		t.Fatal("capability_only without lease_bootstrap must be refused")
 	}
-	cfg, err := LoadConfig(write("full.json", `{`+base+`,"lease_bootstrap":true,"capability_only":true}`))
+	cfg, err := LoadConfig(write("full.json", `{`+base+`,"keystore":true,"key_file":"/tmp/x.key","lease_bootstrap":true,"capability_only":true}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !cfg.CapabilityOnly || !cfg.LeaseBootstrap {
+	if !cfg.CapabilityOnly || !cfg.LeaseBootstrap || !cfg.Keystore {
 		t.Fatalf("switch not loaded: %+v", cfg)
 	}
 	cfg, err = LoadConfig(write("old.json", `{`+base+`}`))
@@ -46,6 +46,76 @@ func TestCapabilityOnlyConfig(t *testing.T) {
 	if cfg.CapabilityOnly {
 		t.Fatal("an old config gained capability-only")
 	}
+}
+
+// TestCapabilityOnlyConfigGuards covers G4: capability-only is not a lease
+// flag alone. It must also retire the static-PAT fallback, so the broker needs
+// the keystore and the GitHub entry must resolve through key_ref.
+func TestCapabilityOnlyConfigGuards(t *testing.T) {
+	base := func() Config {
+		return Config{
+			AdminSocket:    "/tmp/cap-only.sock",
+			StateDir:       "/tmp/cap-only-state",
+			LeaseBootstrap: true,
+			CapabilityOnly: true,
+		}
+	}
+	githubEnv := Entry{Name: "git/github", Kind: KindGit, Upstream: "https://github.com",
+		Username: "x-access-token", TokenEnv: "GITHUB_TOKEN"}
+	githubFile := Entry{Name: "git/github", Kind: KindGit, Upstream: "https://github.com",
+		Username: "x-access-token", TokenFile: "/run/cred-broker/github.token"}
+	githubKey := Entry{Name: "git/github", Kind: KindGit, Upstream: "https://github.com",
+		Username: "x-access-token", KeyRef: "git/github"}
+
+	t.Run("keystore off is refused", func(t *testing.T) {
+		c := base()
+		c.Entries = []Entry{githubEnv}
+		err := c.Validate()
+		if err == nil || !strings.Contains(err.Error(), "capability_only requires keystore") {
+			t.Fatalf("capability_only with keystore off err = %v", err)
+		}
+	})
+
+	t.Run("github entry without key_ref is refused", func(t *testing.T) {
+		for _, e := range []Entry{githubEnv, githubFile} {
+			c := base()
+			c.Keystore = true
+			c.KeyFile = "/tmp/cap-only-master.key"
+			c.Entries = []Entry{e}
+			err := c.Validate()
+			if err == nil || !strings.Contains(err.Error(), "capability_only requires GitHub entry") ||
+				!strings.Contains(err.Error(), "key_ref") {
+				t.Fatalf("capability_only with %s err = %v", e.Name, err)
+			}
+		}
+	})
+
+	t.Run("keystore and github key_ref pass", func(t *testing.T) {
+		c := base()
+		c.Keystore = true
+		c.KeyFile = "/tmp/cap-only-master.key"
+		c.Entries = []Entry{
+			githubKey,
+			// A non-GitHub entry may keep its legacy shape: the guard targets
+			// the production GitHub PAT, not every auxiliary test upstream.
+			{Name: "git/test", Kind: KindGit, Upstream: "http://127.0.0.1:18899",
+				Username: "x-access-token", TokenEnv: "CREDBROKER_TEST_ENTRY_TOKEN"},
+		}
+		if err := c.Validate(); err != nil {
+			t.Fatalf("complete capability-only config rejected: %v", err)
+		}
+	})
+
+	t.Run("capability_only off keeps legacy github entry", func(t *testing.T) {
+		c := Config{
+			AdminSocket: "/tmp/cap-only-off.sock",
+			StateDir:    "/tmp/cap-only-off-state",
+			Entries:     []Entry{githubFile},
+		}
+		if err := c.Validate(); err != nil {
+			t.Fatalf("capability_only off rejected a legacy GitHub entry: %v", err)
+		}
+	})
 }
 
 func TestCapabilityOnlyRefusesUnboundIssue(t *testing.T) {
