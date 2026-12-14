@@ -31,6 +31,8 @@ import provider_status as pstatus  # noqa: E402
 
 PROVIDERS = ("kaggle", "modelscope", "survival")
 POOL_PROVIDERS = ("kaggle", "modelscope")  # 文件态池；survival 走 admin 的 LeaseManager
+#: 支持“控制台添加/禁用/删除 + 先校验后落盘”凭据的池（目前只有 kaggle）。
+MANAGED_ACCOUNT_PROVIDERS = ("kaggle",)
 
 SLUG_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
 LEASE_ID_RE = re.compile(r"^[0-9A-Za-z_.-]{1,128}$")
@@ -59,6 +61,22 @@ def canonical_provider(provider: Any) -> str:
     return LEGACY_PROVIDER_ALIASES.get(name, name)
 DEFAULT_KAGGLE_ACCOUNTS = str(HARNESS_DIR / "kaggle-accounts.json")
 DEFAULT_MODELSCOPE_SITES = str(HARNESS_DIR / "modelscope-accounts.json")
+
+#: 首屏分区判据：当前在租赁约族 / 历史终态族。
+CURRENT_LEASE_STATUSES = ("active", "warm", "starting", "queued", "draining", "stopping")
+HISTORY_LEASE_STATUSES = ("lost", "stopped", "failed", "expired", "closed", "deleted")
+#: 当前族排序：正在服务的排最前，让位/停机的排后面。
+_LEASE_STATUS_RANK = {
+    "active": 0,
+    "warm": 1,
+    "starting": 2,
+    "queued": 3,
+    "draining": 4,
+    "stopping": 5,
+}
+
+#: kaggle.json 上限（真实文件 ~100 字节；限长避免把大文件塞进请求体）。
+KAGGLE_JSON_MAX_BYTES = 8192
 
 #: 人话状态：把机器 status 翻给管理员看。
 STATUS_TEXT = {
@@ -255,6 +273,24 @@ def load_budget(path: str | Path) -> dict[str, Any]:
     }
 
 
+def credential_present(token_file: str) -> bool:
+    """凭据文件是否存在且非空；**只查存在性/大小，不读内容**。"""
+    if not token_file:
+        return False
+    try:
+        p = Path(token_file).expanduser()
+        return p.is_file() and p.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def account_status_text(enabled: bool, credential_ok: bool) -> str:
+    """账号列表只报状态，不报任何凭据内容。"""
+    if not enabled:
+        return "已禁用"
+    return "可用" if credential_ok else "缺凭据"
+
+
 def load_pool_accounts(provider: str, paths: PoolPaths) -> list[dict[str, Any]]:
     """账号元数据（slug/开关/日限额）；只读配置，**从不打开 token 文件**。"""
     if provider == "kaggle":
@@ -265,10 +301,14 @@ def load_pool_accounts(provider: str, paths: PoolPaths) -> list[dict[str, Any]]:
         for row in rows if isinstance(rows, list) else []:
             if not isinstance(row, dict) or not SLUG_RE.match(str(row.get("slug") or "")):
                 continue
+            enabled = bool(row.get("enabled", True))
+            cred_ok = credential_present(str(row.get("token_file") or ""))
             out.append({
                 "slug": str(row["slug"]).lower(),
                 "username": str(row.get("username") or row["slug"]),
-                "enabled": bool(row.get("enabled", True)),
+                "enabled": enabled,
+                "credential_ok": cred_ok,
+                "status_text": account_status_text(enabled, cred_ok),
                 "limit": int(_number(row.get("max_starts_per_day"), default_limit)),
                 "max_concurrent": max(1, int(_number(row.get("max_concurrent"), 1))),
             })
@@ -291,6 +331,72 @@ def load_pool_accounts(provider: str, paths: PoolPaths) -> list[dict[str, Any]]:
             })
         return out
     return []
+
+
+def _lease_sort_key(card: dict[str, Any]) -> tuple[Any, ...]:
+    status = str(card.get("status") or card.get("state") or "").strip().lower()
+    return (
+        _LEASE_STATUS_RANK.get(status, 9),
+        -int(_number(card.get("remaining_s"), 0)),
+        -int(_number(card.get("started") or card.get("created"), 0)),
+        str(card.get("id") or ""),
+    )
+
+
+def lease_sections(cards: list[dict[str, Any]], now: float | None = None) -> dict[str, Any]:
+    """租约卡片分区：``current`` 当前在场（首屏）/ ``history`` 历史（折叠）。
+
+    这是“当前在场过滤 + 排序 + 计数”的**唯一实现**：UI 只消费返回的
+    三个字段，别的 lane（如 console-lease-list）要改口径就在这里改，
+    不要在前端或路由里再写一套过滤。
+
+    判据：status 命中当前族 → current；命中终态族 → history；
+    未知/空 status 用 ``expires_at`` 与 ``remaining_s`` 兜底（未过期算在场）。
+    排序：current 先按状态优先级（active 最前），再按剩余时间、启动时间倒序；
+    history 按最后更新/到期倒序，最新的历史在前。
+    """
+    now_f = time.time() if now is None else float(now)
+    current: list[dict[str, Any]] = []
+    history: list[dict[str, Any]] = []
+    for card in cards or []:
+        if not isinstance(card, dict):
+            continue
+        status = str(card.get("status") or card.get("state") or "").strip().lower()
+        expires = int(_number(card.get("expires_at"), 0))
+        remaining = card.get("remaining_s")
+        if status in CURRENT_LEASE_STATUSES:
+            current.append(card)
+        elif status in HISTORY_LEASE_STATUSES:
+            history.append(card)
+        elif remaining is not None and int(_number(remaining, 0)) > 0:
+            current.append(card)
+        elif expires and expires > now_f:
+            current.append(card)
+        else:
+            history.append(card)
+    current.sort(key=_lease_sort_key)
+
+    def _hist_key(card: dict[str, Any]) -> tuple[Any, ...]:
+        return (
+            -int(_number(card.get("updated") or card.get("expires_at") or card.get("started"), 0)),
+            str(card.get("id") or ""),
+        )
+
+    history.sort(key=_hist_key)
+    by_status: dict[str, int] = {}
+    for card in current + history:
+        status = str(card.get("status") or card.get("state") or "unknown").strip().lower()
+        by_status[status] = by_status.get(status, 0) + 1
+    return {
+        "current": current,
+        "history": history,
+        "counts": {
+            "current": len(current),
+            "history": len(history),
+            "active": sum(1 for c in current if str(c.get("status") or c.get("state")) == "active"),
+            "by_status": by_status,
+        },
+    }
 
 
 def account_limit(provider: str, slug: str, paths: PoolPaths) -> int:
@@ -383,6 +489,7 @@ def build_card(
         "id": lease_id,
         "account": account,
         "backend": str(rec.get("backend") or f"{provider}-{account}"),
+        "slot": int(_number(rec.get("slot"), 0)),
         "site": str(rec.get("site") or ""),
         "status": str(rec.get("status") or rec.get("state") or ""),
         "status_text": status_text(rec.get("status") or rec.get("state")),
@@ -390,8 +497,15 @@ def build_card(
         "draining": bool(rec.get("draining")),
         "queue_latency_s": int(_number(rec.get("queue_latency_s"), 0)),
         "started": int(_number(rec.get("started") or rec.get("created"), 0)),
+        # 提交/推送/最后更新：页面显示“提交于 / 启动于 / 剩余”，三列可追溯。
+        "submitted": int(_number(rec.get("created") or rec.get("pushed_at"), 0)),
+        "pushed_at": int(_number(rec.get("pushed_at"), 0)),
+        "updated": int(_number(rec.get("updated"), 0)),
         "expires_at": expires,
         "remaining_s": max(0, expires - int(now)) if expires else None,
+        "failure_reason": str(
+            rec.get("lost_reason") or rec.get("last_error") or rec.get("stop_reason") or ""
+        )[:200],
         "sentinel": bool(rec.get("sentinel")) or row is not None,
         "sentinel_since": int(_number((row or {}).get("since"), 0)) if row else 0,
         "register": None if kind_name == "resident" else register_trio(provider, rec),
@@ -563,11 +677,16 @@ def snapshot_pool(provider: str, paths: PoolPaths, now: float | None = None) -> 
         build_card(provider, rec, marker, budget, paths, now)
         for rec in sorted(rows.values(), key=lambda r: str(r.get("id") or ""))
     ]
+    sections = lease_sections(cards, now)
     return {
         "provider": provider,
         "kind": "leased",
         "generated_at": int(now),
         "leases": cards,
+        # 首屏只渲染 current；history 折叠。UI 不自己再过滤一遍。
+        "current_leases": sections["current"],
+        "history_leases": sections["history"],
+        "lease_counts": sections["counts"],
         "accounts": load_pool_accounts(provider, paths) if provider in POOL_PROVIDERS else [],
         "sentinel_enabled": [k for k in marker.get("leases", {})],
         "survival_log": survival_log_tail(paths.survival_log_file, 12) if provider == "survival" else [],
@@ -702,6 +821,12 @@ def aggregate_pool_snapshots(
         entry["legacy_key"] = legacy_key
         providers_by_key[canonical] = entry
     providers = [providers_by_key[k] for k in sorted(providers_by_key)]
+    for entry in providers:
+        # 分区/排序/计数只在 lease_sections 里做一次，接口直接下发结果。
+        sections = lease_sections(list(entry.get("leases") or []), now_f)
+        entry["current_leases"] = sections["current"]
+        entry["history_leases"] = sections["history"]
+        entry["lease_counts"] = sections["counts"]
     events: list[dict[str, Any]] = []
     for entry in providers:
         for event in entry.get("events") or []:
@@ -716,6 +841,8 @@ def aggregate_pool_snapshots(
         "events": events[-50:],
         "legacy": legacy_snapshots or {},
         "importable_providers": list(POOL_PROVIDERS),
+        # UI 用它填凭据卡片的平台下拉，避免前端写死 provider 名。
+        "account_providers": list(MANAGED_ACCOUNT_PROVIDERS),
     }
 
 
@@ -941,27 +1068,51 @@ def _default_token_path(provider: str, entry: dict[str, str], paths: PoolPaths) 
     return str(home / ".config" / "modelscope" / f"token-{entry['slug']}-{entry.get('site', 'cn')}")
 
 
-def _upsert_account(provider: str, entry: dict[str, str], token_file: str, paths: PoolPaths) -> None:
-    """账号配置 upsert：只写 token_file 路径，**token 值不进配置文件**。"""
+def _account_config(provider: str, paths: PoolPaths) -> tuple[Path, str]:
     if provider == "kaggle":
-        path, key = paths.kaggle_accounts_file, "accounts"
-        row = {
-            "slug": entry["slug"], "username": entry.get("username") or entry["slug"],
-            "token_file": token_file, "enabled": True, "note": entry.get("note") or "",
-        }
-    else:
-        path, key = paths.modelscope_sites_file, "accounts"
-        row = {
-            "slug": entry["slug"], "site": entry.get("site") or "cn",
-            "owner": entry.get("owner") or entry["slug"], "token_file": token_file,
-            "enabled": True, "note": entry.get("note") or "",
-        }
+        return Path(paths.kaggle_accounts_file), "accounts"
+    if provider == "modelscope":
+        return Path(paths.modelscope_sites_file), "accounts"
+    raise PoolError("provider 只能是 kaggle 或 modelscope", "bad_provider")
+
+
+def _account_rows(provider: str, paths: PoolPaths) -> tuple[dict[str, Any], Path, str, list]:
+    path, key = _account_config(provider, paths)
     doc = _read_json(path, {})
     if not isinstance(doc, dict):
         doc = {"version": 1, key: []}
     rows = doc.setdefault(key, [])
     if not isinstance(rows, list):
         raise PoolError("账号配置损坏（accounts 不是列表）", "accounts_corrupt", 500)
+    return doc, path, key, rows
+
+
+def _upsert_account(
+    provider: str, entry: dict[str, Any], token_file: str, paths: PoolPaths
+) -> None:
+    """账号配置 upsert：只写 token_file 路径，**token 值不进配置文件**。"""
+    doc, path, key, rows = _account_rows(provider, paths)
+    existing = next(
+        (r for r in rows if isinstance(r, dict) and str(r.get("slug") or "") == entry["slug"]),
+        {},
+    )
+    if provider == "kaggle":
+        row = {
+            **existing,
+            "slug": entry["slug"], "username": entry.get("username") or entry["slug"],
+            "token_file": token_file, "note": entry.get("note") or existing.get("note") or "",
+        }
+    else:
+        row = {
+            **existing,
+            "slug": entry["slug"], "site": entry.get("site") or "cn",
+            "owner": entry.get("owner") or entry["slug"], "token_file": token_file,
+            "note": entry.get("note") or existing.get("note") or "",
+        }
+    row["enabled"] = True
+    for limit_key in ("max_starts_per_day", "max_deploys_per_day", "max_concurrent"):
+        if entry.get(limit_key) not in (None, ""):
+            row[limit_key] = int(_number(entry[limit_key], 0))
     rows[:] = [r for r in rows if isinstance(r, dict) and str(r.get("slug") or "") != entry["slug"]]
     rows.append(row)
     _atomic_write(path, doc)
@@ -994,3 +1145,211 @@ def import_accounts(
         _upsert_account(provider, entry, token_file, paths)
         results.append({**safe, "ok": True, "token_file": token_file})
     return results
+
+
+# —— Kaggle 账号凭据：username+key / kaggle.json 上传 ——
+
+#: Kaggle 用户名允许的字符（用户名/邮箱前缀）；不放进 URL 或文件路径。
+KAGGLE_USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@+-]{0,63}$")
+
+
+def slug_from_username(username: str) -> str:
+    """由 Kaggle 用户名派生 slug（小写，非法字符折叠成 ``-``）。"""
+    slug = re.sub(r"[^a-z0-9_-]+", "-", str(username or "").strip().lower()).strip("-_")[:32]
+    return slug or "kaggle"
+
+
+def _parse_kaggle_json(raw: Any) -> dict[str, str]:
+    """解析 kaggle.json（字符串/bytes/dict）→ ``{username, key}``。不打印、不落日志。"""
+    doc: Any = raw
+    if isinstance(doc, (bytes, bytearray)):
+        if len(doc) > KAGGLE_JSON_MAX_BYTES:
+            raise PoolError("kaggle.json 太大", "bad_kaggle_json")
+        try:
+            doc = doc.decode("utf-8")
+        except UnicodeDecodeError:
+            raise PoolError("kaggle.json 不是 UTF-8 文本", "bad_kaggle_json") from None
+    if isinstance(doc, str):
+        if len(doc.encode("utf-8", "ignore")) > KAGGLE_JSON_MAX_BYTES:
+            raise PoolError("kaggle.json 太大", "bad_kaggle_json")
+        try:
+            doc = json.loads(doc)
+        except ValueError:
+            raise PoolError("kaggle.json 不是合法 JSON", "bad_kaggle_json") from None
+    if not isinstance(doc, dict):
+        raise PoolError("kaggle.json 必须是对象", "bad_kaggle_json")
+    return {
+        "username": str(doc.get("username") or "").strip(),
+        "key": str(doc.get("key") or doc.get("api_key") or "").strip(),
+    }
+
+
+def normalize_kaggle_entry(entry: Any) -> dict[str, Any]:
+    """归一化一条 Kaggle 账号输入：username+key 或 kaggle.json，返回含 token 的内部项。
+
+    返回值里的 ``token`` 只给 probe 与 ``write_token_file``，**不得**进入
+    响应/审计/日志（调用方用 ``_safe_kaggle_result`` 剥离）。
+    """
+    if not isinstance(entry, dict):
+        raise PoolError("账号项必须是 JSON 对象", "bad_entry")
+    username = str(entry.get("username") or "").strip()
+    key = str(entry.get("key") or entry.get("token") or "").strip()
+    if entry.get("kaggle_json") is not None:
+        parsed = _parse_kaggle_json(entry.get("kaggle_json"))
+        username = username or parsed["username"]
+        key = key or parsed["key"]
+    if not username:
+        raise PoolError("缺少 Kaggle username", "bad_username")
+    if not KAGGLE_USERNAME_RE.match(username):
+        raise PoolError("Kaggle username 含非法字符", "bad_username")
+    if len(key) < 8:
+        raise PoolError("Kaggle key 太短，不是合法凭据", "bad_key")
+    if any(ch.isspace() for ch in key):
+        raise PoolError("Kaggle key 含空白字符", "bad_key")
+    slug = str(entry.get("slug") or "").strip().lower() or slug_from_username(username)
+    if not SLUG_RE.match(slug):
+        raise PoolError("slug 只能小写字母/数字/_/-，1-32 位", "bad_slug")
+    out: dict[str, Any] = {
+        "slug": slug,
+        "username": username,
+        "token": key,
+        "note": str(entry.get("note") or "")[:200],
+    }
+    for limit_key in ("max_starts_per_day", "max_concurrent"):
+        if entry.get(limit_key) not in (None, ""):
+            out[limit_key] = int(_number(entry[limit_key], 0))
+    return out
+
+
+def add_kaggle_account(
+    entry: Any,
+    paths: PoolPaths,
+    probe: ProbeFn | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """添加 Kaggle 账号：**先校验，通过才落盘**。
+
+    选型（校验失败不落盘）：探针失败（凭据假/网络不可达）一律不写 token 文件、
+    不写账号行。理由：池会用落盘凭据直接拉起 kernel，留下 invalid 行只会
+    让调度器反复用坏凭据失败；管理员重试成本低于坏行持续污染。
+    响应只回 ``ok/slug/username/status_text`` 与失败码，不回任何凭据值。
+    """
+    norm = normalize_kaggle_entry(entry)
+    probe = probe or default_probe
+    ok, detail = probe("kaggle", {"slug": norm["slug"], "username": norm["username"],
+                                 "token": norm["token"]})
+    if not ok:
+        return {
+            "ok": False, "slug": norm["slug"], "username": norm["username"],
+            "error_code": "probe_failed", "error": "凭据校验失败", "detail": detail,
+        }
+    token_file = write_token_file(_default_token_path("kaggle", norm, paths), norm["token"])
+    _upsert_account("kaggle", norm, token_file, paths)
+    return {
+        "ok": True, "slug": norm["slug"], "username": norm["username"],
+        "enabled": True, "credential_ok": True, "status_text": account_status_text(True, True),
+    }
+
+
+def _token_roots(paths: PoolPaths) -> list[Path]:
+    """允许删除凭据文件的目录白名单：token_dir / 家目录下两个 provider 配置目录。"""
+    roots: list[Path] = []
+    if paths.token_dir:
+        roots.append(Path(paths.token_dir).expanduser())
+    roots.append(Path.home() / ".config" / "kaggle")
+    roots.append(Path.home() / ".config" / "modelscope")
+    return [r.resolve() for r in roots]
+
+
+def _remove_token_file(token_file: str, paths: PoolPaths) -> bool:
+    """只删白名单目录内的普通文件；符号链接/目录/外部路径一律不动。"""
+    if not token_file:
+        return False
+    try:
+        p = Path(token_file).expanduser()
+        if p.is_symlink() or not p.is_file():
+            return False
+        resolved = p.resolve()
+        if not any(resolved == root or root in resolved.parents for root in _token_roots(paths)):
+            return False
+        resolved.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def set_pool_account_enabled(
+    provider: str, slug: str, enabled: bool, paths: PoolPaths
+) -> dict[str, Any]:
+    """启用/禁用账号；只改 ``enabled``，不动凭据文件。"""
+    norm_slug = str(slug or "").strip().lower()
+    if not SLUG_RE.match(norm_slug):
+        raise PoolError("slug 非法", "bad_slug")
+    doc, path, _key, rows = _account_rows(provider, paths)
+    for row in rows:
+        if isinstance(row, dict) and str(row.get("slug") or "") == norm_slug:
+            row["enabled"] = bool(enabled)
+            _atomic_write(path, doc)
+            return {"slug": norm_slug, "enabled": bool(enabled)}
+    raise PoolError(f"没有这个账号：{norm_slug}", "unknown_account", 404)
+
+
+def delete_pool_account(provider: str, slug: str, paths: PoolPaths) -> dict[str, Any]:
+    """删除账号行，并尽力删掉白名单内的 0600 凭据文件。"""
+    norm_slug = str(slug or "").strip().lower()
+    if not SLUG_RE.match(norm_slug):
+        raise PoolError("slug 非法", "bad_slug")
+    doc, path, _key, rows = _account_rows(provider, paths)
+    target = None
+    for row in rows:
+        if isinstance(row, dict) and str(row.get("slug") or "") == norm_slug:
+            target = row
+            break
+    if target is None:
+        raise PoolError(f"没有这个账号：{norm_slug}", "unknown_account", 404)
+    rows[:] = [
+        r
+        for r in rows
+        if not (isinstance(r, dict) and str(r.get("slug") or "") == norm_slug)
+    ]
+    _atomic_write(path, doc)
+    removed_file = _remove_token_file(str(target.get("token_file") or ""), paths)
+    return {"slug": norm_slug, "deleted": True, "token_file_removed": removed_file}
+
+
+def test_pool_account(
+    provider: str, slug: str, paths: PoolPaths, probe: ProbeFn | None = None
+) -> dict[str, Any]:
+    """用已落盘凭据跑一次探针；只回 ok/detail，不回凭据值。"""
+    norm_slug = str(slug or "").strip().lower()
+    if not SLUG_RE.match(norm_slug):
+        raise PoolError("slug 非法", "bad_slug")
+    _doc, _path, _key, rows = _account_rows(provider, paths)
+    row = next(
+        (r for r in rows if isinstance(r, dict) and str(r.get("slug") or "") == norm_slug), None
+    )
+    if row is None:
+        raise PoolError(f"没有这个账号：{norm_slug}", "unknown_account", 404)
+    token_file = str(row.get("token_file") or "")
+    if not credential_present(token_file):
+        return {"slug": norm_slug, "ok": False, "error_code": "missing_credential",
+                "error": "凭据文件不存在"}
+    try:
+        if provider == "kaggle":
+            import kaggle_lease  # 惰性导入：复用 token 文件三格式解析，避免复制一份
+
+            username, key = kaggle_lease.load_kaggle_credentials(
+                token_file, str(row.get("username") or norm_slug)
+            )
+            entry = {"slug": norm_slug, "username": username, "token": key}
+        else:
+            username, key = str(row.get("owner") or norm_slug), Path(
+                token_file
+            ).expanduser().read_text().strip()
+            entry = {"slug": norm_slug, "owner": username, "token": key,
+                     "site": str(row.get("site") or "cn")}
+    except (OSError, ValueError):
+        return {"slug": norm_slug, "ok": False, "error_code": "missing_credential",
+                "error": "凭据不可读"}
+    ok, detail = (probe or default_probe)(provider, entry)
+    return {"slug": norm_slug, "ok": bool(ok), "detail": detail}
