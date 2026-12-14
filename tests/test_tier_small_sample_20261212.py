@@ -37,6 +37,7 @@ def acc(slug: str, backend: str, **kw) -> rot.AccountView:
 
 def cfg(**kw) -> rot.RotationConfig:
     kw.setdefault("enabled", True)
+    kw.setdefault("proactive_reclaim", True)
     kw.setdefault("lead_s", 900.0)
     return rot.RotationConfig(**kw)
 

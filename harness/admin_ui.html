@@ -324,10 +324,11 @@
       <table style="margin-top:10px">
         <thead><tr>
           <th scope="col">租约</th><th scope="col">账号</th><th scope="col">角色</th><th scope="col">状态</th>
-          <th scope="col">总时长</th><th scope="col">已用</th><th scope="col">剩余</th>
-          <th scope="col">到期时间</th><th scope="col">进度</th>
+          <th scope="col">总时长</th><th scope="col">激活时间</th><th scope="col">存活时长</th>
+          <th scope="col">剩余</th><th scope="col">到期时间</th><th scope="col">回收时间</th>
+          <th scope="col">进度</th>
         </tr></thead>
-        <tbody id="leaseRows"><tr><td colspan="9" class="hint">加载中…</td></tr></tbody>
+        <tbody id="leaseRows"><tr><td colspan="11" class="hint">加载中…</td></tr></tbody>
       </table>
       <div class="hint" id="leaseRotation" style="margin-top:8px"></div>
     </div>
@@ -822,6 +823,29 @@ function leaseCreated(l) {
   const v = Number((l && (l.created || l.started)) || 0);
   return Number.isFinite(v) ? v : 0;
 }
+// 激活时间：只用记录里真实存在的激活/启动字段，缺失返回 0（不伪造）。
+function leaseActivatedAt(l) {
+  const v = Number((l && (l.activated_at || l.started_at || l.started)) || 0);
+  return Number.isFinite(v) && v > 0 ? v : 0;
+}
+// 回收时间：只认显式回收/退休时间戳，缺失返回 0。
+function leaseReclaimedAt(l) {
+  const v = Number((l && (l.reclaimed_at || l.finished)) || 0);
+  return Number.isFinite(v) && v > 0 ? v : 0;
+}
+function leaseReclaimReason(l) {
+  return String((l && (l.reclaim_reason || l.lost_reason)) || '');
+}
+// 存活时长：已回收 = 回收时间-激活时间；在场 = now-激活时间；
+// 旧记录缺任一真实时间戳 → null（UI 显示 —）。
+function leaseAliveSeconds(l, now) {
+  const start = leaseActivatedAt(l);
+  if (!start) return null;
+  const reclaimed = leaseReclaimedAt(l);
+  if (reclaimed) return Math.max(0, reclaimed - start);
+  if (leaseIsTerminal(l)) return null;
+  return Math.max(0, now - start);
+}
 function sortLeases(rows) {
   return (Array.isArray(rows) ? rows : []).slice().sort((a, b) =>
     leaseRank(a) - leaseRank(b) || leaseCreated(b) - leaseCreated(a));
@@ -868,14 +892,15 @@ function renderLeases(ov) {
     : current.slice(0, 6);
   const tb = $('#leaseRows');
   if (!shown.length) {
-    tb.innerHTML = `<tr><td colspan="9" class="hint">${history.length
+    tb.innerHTML = `<tr><td colspan="11" class="hint">${history.length
       ? '当前没有在跑的执行端租约（历史已折叠）' : '还没有租约'}</td></tr>`;
   } else {
     tb.innerHTML = shown.map((l) => {
       const total = l.expires_at && l.created ? l.expires_at - l.created
         : (ov.config && ov.config.lease_ttl_s ? ov.config.lease_ttl_s : null);
-      const start = l.started || l.created;
-      const elapsed = start ? now - start : null;
+      const activated = leaseActivatedAt(l);
+      const reclaimed = leaseReclaimedAt(l);
+      const elapsed = leaseAliveSeconds(l, now);
       const remaining = l.expires_at ? l.expires_at - now : null;
       const pct = total && elapsed !== null
         ? Math.min(100, Math.max(0, elapsed / total * 100)) : null;
@@ -891,15 +916,21 @@ function renderLeases(ov) {
       const remainText = leaseRemainingLabel(l, now);
       const bar = pct === null ? '—'
         : `<div class="leasebar ${cls}"><i style="width:${pct.toFixed(1)}%"></i></div>`;
+      const reason = leaseReclaimReason(l);
+      const reclaimedCell = reclaimed
+        ? `${esc(fmtClock(reclaimed))}${reason ? ` <span class="hint">${esc(reason)}</span>` : ''}`
+        : '—';
       return `<tr${leaseIsTerminal(l) ? ' style="opacity:.7"' : ''}>
         <td class="mono">${esc((l.id || '').slice(0, 12))}</td>
         <td class="mono">${esc(l.account || '—')}</td>
         <td>${role}</td>
         <td>${st}${drain}</td>
         <td class="mono">${total ? fmtHMS(total) : '—'}</td>
+        <td class="mono">${activated ? esc(fmtClock(activated)) : '—'}</td>
         <td class="mono">${elapsed !== null ? fmtHMS(elapsed) : '—'}</td>
         <td class="mono">${remainText}</td>
         <td class="mono">${fmtClock(l.expires_at)}</td>
+        <td class="mono">${reclaimedCell}</td>
         <td>${bar}</td></tr>`;
     }).join('');
   }
@@ -1127,7 +1158,10 @@ function poolCardHtml(c, opts) {
   if (c.role || c.remaining_s != null) kv.push(['租约', `${esc(c.role || '')} · 余 ${leaseRemainingLabel(c, Date.now() / 1000)}`]);
   if (c.submitted) kv.push(['提交', fmtAgo(c.submitted) + ' 前']);
   if (c.started) kv.push(['启动', c.started === c.submitted ? '同提交' : fmtAgo(c.started) + ' 前']);
+  if (c.activated_at) kv.push(['激活', fmtClock(c.activated_at)]);
+  if (c.alive_s != null) kv.push(['存活', fmtHMS(c.alive_s)]);
   if (c.expires_at) kv.push(['到期', fmtClock(c.expires_at)]);
+  if (c.reclaimed_at) kv.push(['回收', fmtClock(c.reclaimed_at) + (c.reclaim_reason ? ' · ' + esc(c.reclaim_reason) : '')]);
   if (c.queue_latency_s) kv.push(['排队', fmtDur(c.queue_latency_s)]);
   if (c.failure_reason || c.probe_failures || c.lost_reason || c.last_error) kv.push(['失败', `${c.failure_reason ? esc(c.failure_reason) : (c.probe_failures || 0)}${c.lost_reason && !c.failure_reason ? ' · ' + esc(c.lost_reason) : ''}${c.last_error && !c.failure_reason ? ' · ' + esc(c.last_error) : ''}`]);
   let trio;

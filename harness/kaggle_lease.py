@@ -265,6 +265,21 @@ def _env_flag_opt(name: str) -> bool | None:
     return None
 
 
+def _as_bool_loose(value: Any, default: bool = False) -> bool:
+    """宽松布尔解析（配置/环境）：“false”/“0” 等字符串按 False，不误判为 True。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        raw = value.strip().lower()
+        if raw in ("1", "true", "yes", "on"):
+            return True
+        if raw in ("0", "false", "no", "off", ""):
+            return False
+    return default
+
+
 def clamp_successor_lead_s(value: Any, *, minimum: int = SUCCESSOR_LEAD_MIN_S) -> int:
     """lead time 夹取：非数值/<=0 → 默认 6h；低于下限 → 下限。
 
@@ -482,6 +497,12 @@ class KaggleLeaseConfig:
     session_max_s: int = SESSION_MAX_S
     drain_at_s: int = DRAIN_AT_S
     drain_grace_s: int = DEFAULT_DRAIN_GRACE_S
+    #: 主动回收开关（默认 OFF）：关闭时不做提前 drain/desync（健康租约跑到
+    #: session_max 自然到期或上游回收）；显式 true（账号配置/lease 节或 env
+    #: KAGGLE_PROACTIVE_RECLAIM=1）恢复旧的 drain/retire 行为。
+    proactive_reclaim: bool = field(
+        default_factory=lambda: bool(_env_flag_opt("KAGGLE_PROACTIVE_RECLAIM") or False)
+    )
     register_timeout_s: int = DEFAULT_REGISTER_TIMEOUT_S
     queue_timeout_s: int = DEFAULT_QUEUE_TIMEOUT_S
     status_error_timeout_s: int = DEFAULT_STATUS_ERROR_TIMEOUT_S
@@ -620,6 +641,9 @@ def account_by_slug(accounts: Iterable[KaggleAccount], slug: str) -> KaggleAccou
 #: 可从账号配置文件（顶层或 ``lease`` 节）覆盖的租约旋钮。
 _LEASE_CONFIG_KEYS = frozenset(
     {
+        "proactive_reclaim",
+        "reclaim_enabled",
+        "allow_proactive_reclaim",
         "successor_lead_s",
         "successor_lead_min_s",
         "successor_lead_adaptive",
@@ -664,6 +688,10 @@ def apply_lease_config_overrides(
     if not overrides:
         return cfg
     changes: dict[str, Any] = {}
+    for key in ("proactive_reclaim", "reclaim_enabled", "allow_proactive_reclaim"):
+        if key in overrides:
+            changes["proactive_reclaim"] = _as_bool_loose(overrides[key], False)
+            break
     if "successor_lead_s" in overrides:
         changes["successor_lead_s"] = clamp_successor_lead_s(overrides["successor_lead_s"])
     if "successor_lead_min_s" in overrides:
@@ -720,6 +748,11 @@ def load_lease_config(
         changes["successor_lead_margin_s"] = max(
             0, _as_int(env_margin, DEFAULT_SUCCESSOR_LEAD_MARGIN_S)
         )
+    env_proactive = _env_flag_opt("KAGGLE_PROACTIVE_RECLAIM")
+    if env_proactive is None:
+        env_proactive = _env_flag_opt("KAGGLE_RECLAIM_ENABLED")
+    if env_proactive is not None:
+        changes["proactive_reclaim"] = env_proactive
     env_stagger = _env_flag_opt("KAGGLE_STAGGER")
     env_cold_batch = _env_flag_opt("KAGGLE_STAGGER_COLD_START_BATCH")
     env_desync = _env_flag_opt("KAGGLE_STAGGER_DESYNC")
@@ -1204,6 +1237,13 @@ def public_row(rec: dict[str, Any]) -> dict[str, Any]:
         "expires_at": int(rec.get("expires_at") or 0),
         "started": int(rec.get("started") or 0),
         "started_at": int(rec.get("started_at") or 0),
+        "activated_at": int(
+            rec.get("activated_at") or rec.get("started_at") or 0
+        ),
+        "reclaimed_at": int(rec.get("reclaimed_at") or rec.get("finished") or 0),
+        "reclaim_reason": str(
+            rec.get("reclaim_reason") or rec.get("lost_reason") or ""
+        ),
         "updated": int(rec.get("updated") or 0),
         "probe_failures": int(rec.get("probe_failures") or 0),
         "last_probe_at": int(rec.get("last_probe_at") or 0),
@@ -1927,7 +1967,11 @@ class KaggleLeaseController:
             "created": now,
             "pushed_at": now,
             "started_at": 0,
+            "activated_at": 0,
             "started": now,
+            "finished": 0,
+            "reclaimed_at": 0,
+            "reclaim_reason": "",
             "updated": now,
             "expires_at": int(now + self.cfg.session_max_s),
             "drain_at": int(now + self.cfg.drain_at_s),
@@ -2024,6 +2068,9 @@ class KaggleLeaseController:
         rec["status"] = LEASE_LOST if lost else LEASE_STOPPED
         rec["lost_reason"] = reason
         rec["draining"] = False
+        rec["finished"] = int(now)
+        rec["reclaimed_at"] = int(now)
+        rec["reclaim_reason"] = str(reason)
         rec["updated"] = now
         # 2026-12-13 lead time：退休时同槽已有 live 后继（提前推送/已就绪）则不再
         # 标 successor_needed，避免同一替代链再 push 一次（白烧一次 starts 预算，
@@ -2223,6 +2270,8 @@ class KaggleLeaseController:
         if rec.get("status") == LEASE_STARTING and status == "running":
             if _as_float(rec.get("started_at")) <= 0:
                 rec["started_at"] = now  # 首次观测到 RUNNING 的时刻
+            if _as_float(rec.get("activated_at")) <= 0:
+                rec["activated_at"] = int(now)
             rec["queue_latency_s"] = int(max(0.0, since_push))
             survival_log.record(
                 "kaggle", rec.get("account") or "", rec["id"], survival_log.EVENT_RUNNING,
@@ -2250,8 +2299,13 @@ class KaggleLeaseController:
             self._retire(rec, "session_max", now, lost=False)
             return
 
-        # 5) 11h 主动排空：标 draining，等空后删 kernel
-        if now >= _as_float(rec.get("drain_at")) and not rec.get("skip_drain"):
+        # 5) 11h 主动排空：标 draining，等空后删 kernel。
+        # 主动回收开关默认 OFF：不提前 drain，跑到 session_max 自然到期或上游回收。
+        if (
+            bool(getattr(self.cfg, "proactive_reclaim", False))
+            and now >= _as_float(rec.get("drain_at"))
+            and not rec.get("skip_drain")
+        ):
             if not rec.get("draining"):
                 rec["draining"] = True
                 rec["draining_since"] = int(now)
@@ -2755,6 +2809,8 @@ class KaggleLeaseController:
         做法只是把 ``drain_at`` 提前到 now（并打标记），真正的 draining/退休仍由
         ``_tick_lease`` 的既有路径完成（同 tick 会话归零才 retire）。
         """
+        if not bool(getattr(self.cfg, "proactive_reclaim", False)):
+            return 0
         if not bool(getattr(self.cfg, "stagger_enabled", DEFAULT_STAGGER_ENABLED)):
             return 0
         if not bool(getattr(self.cfg, "stagger_desync", DEFAULT_STAGGER_DESYNC)):

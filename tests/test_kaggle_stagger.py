@@ -155,7 +155,8 @@ def test_desync_early_drains_only_session_free_slots(tmp_path):
     sessions = {0: 0, 1: 4, 2: 0, 3: 0, 4: 7}
     acct = base.make_account(tmp_path, max_concurrent=5)
     ctrl, api, _ = base.make_ctrl(
-        tmp_path, [acct], session_count=lambda rec: sessions[int(rec["slot"])]
+        tmp_path, [acct], session_count=lambda rec: sessions[int(rec["slot"])],
+        proactive_reclaim=True,
     )
     for slot in range(5):
         base._active_lease_in_slot(ctrl, slot)
@@ -187,7 +188,9 @@ def test_desync_early_drains_only_session_free_slots(tmp_path):
 
 def test_desync_skips_unknown_session_count(tmp_path):
     acct = base.make_account(tmp_path, max_concurrent=3)
-    ctrl, _, _ = base.make_ctrl(tmp_path, [acct], session_count=lambda rec: None)
+    ctrl, _, _ = base.make_ctrl(
+        tmp_path, [acct], session_count=lambda rec: None, proactive_reclaim=True
+    )
     for slot in range(3):
         base._active_lease_in_slot(ctrl, slot)
     iv = interval_for(3)
@@ -200,7 +203,8 @@ def test_desync_respects_disable_switch(tmp_path):
     sessions = {0: 0, 1: 0}
     acct = base.make_account(tmp_path, max_concurrent=2)
     ctrl, _, _ = base.make_ctrl(
-        tmp_path, [acct], session_count=lambda rec: sessions[int(rec["slot"])]
+        tmp_path, [acct], session_count=lambda rec: sessions[int(rec["slot"])],
+        proactive_reclaim=True,
     )
     for slot in range(2):
         base._active_lease_in_slot(ctrl, slot)
@@ -213,7 +217,8 @@ def test_desync_drain_makes_reconcile_retire_session_free_slot(tmp_path):
     sessions = {0: 0, 1: 5}
     acct = base.make_account(tmp_path, max_concurrent=2)
     ctrl, api, _ = base.make_ctrl(
-        tmp_path, [acct], session_count=lambda rec: sessions[int(rec["slot"])]
+        tmp_path, [acct], session_count=lambda rec: sessions[int(rec["slot"])],
+        proactive_reclaim=True,
     )
     recs = [base._active_lease_in_slot(ctrl, slot) for slot in range(2)]
     iv = interval_for(2)
@@ -369,7 +374,7 @@ def test_snapshot_exposes_stagger_plan(tmp_path):
 def test_desync_probes_relay_health_when_no_provider_injected(tmp_path, monkeypatch):
     """生产默认装配（无注入 provider）：探针说 0 会话 → 才提前排空。"""
     acct = base.make_account(tmp_path, max_concurrent=3)
-    ctrl, _, _ = base.make_ctrl(tmp_path, [acct])
+    ctrl, _, _ = base.make_ctrl(tmp_path, [acct], proactive_reclaim=True)
     assert ctrl._session_count_injected is False
     for slot in range(3):
         base._active_lease_in_slot(ctrl, slot)
@@ -391,7 +396,7 @@ def test_desync_probes_relay_health_when_no_provider_injected(tmp_path, monkeypa
 def test_desync_probe_unreachable_never_drains(tmp_path, monkeypatch):
     """relay 探不到（None）→ 一个都不动：宁可相位不齐，也不误杀可能有会话的槽。"""
     acct = base.make_account(tmp_path, max_concurrent=3)
-    ctrl, _, _ = base.make_ctrl(tmp_path, [acct])
+    ctrl, _, _ = base.make_ctrl(tmp_path, [acct], proactive_reclaim=True)
     for slot in range(3):
         base._active_lease_in_slot(ctrl, slot)
     monkeypatch.setattr(

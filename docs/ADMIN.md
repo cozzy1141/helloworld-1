@@ -281,7 +281,7 @@ GET    /api/jobs/<id>/artifact       原始 JSON 字节（attachment）
 GET    /api/jobs/<id>/log            任务完整 stdout/stderr（text/plain attachment）
 POST   /api/jobs/<id>/cancel         {} → {id, status:"cancelled"|"cancelling"}
 
-GET    /api/leases                   执行端租约列表 + 公开配置
+GET    /api/leases                   执行端租约列表 + 公开配置（含 proactive_reclaim / activated_at / reclaimed_at / reclaim_reason）
 POST   /api/leases                   {account, ttl_s?} → 202 租约记录
 GET    /api/leases/<id>              单个租约
 DELETE /api/leases/<id>?force_unassign=0|1   停止租约（默认不 unassign）

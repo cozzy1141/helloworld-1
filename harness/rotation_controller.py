@@ -126,6 +126,8 @@ DEFAULT_DRAIN_TIMEOUT_S = 300.0
 DEFAULT_DRAIN_MAX_S = 3600.0
 DEFAULT_DRAIN_MIN_REMAINING_S = 600.0
 DEFAULT_WINDOW_S = 6 * 3600.0
+#: 主动回收（临期 drain / pool scale-in）默认 OFF；显式配置 true 才恢复。
+DEFAULT_PROACTIVE_RECLAIM = False
 DEFAULT_UNASSIGN_AFTER_S = 900.0
 DEFAULT_MIN_INTERVAL_S = 30.0
 DEFAULT_MIN_WINDOW_S = 1800.0
@@ -806,6 +808,25 @@ def _parse_pool(raw: Any, warnings: list[str]) -> rot.PoolConfig:
     )
 
 
+def _parse_proactive_reclaim(doc: dict[str, Any], warnings: list[str]) -> bool:
+    """解析顶层主动回收开关（默认 OFF，fail-safe）。
+
+    主键 ``proactive_reclaim``；兼容别名 ``reclaim_enabled`` /
+    ``allow_proactive_reclaim``（仅主键缺失时读取）。非布尔值告警并按 false。
+    """
+    for key in ("proactive_reclaim", "reclaim_enabled", "allow_proactive_reclaim"):
+        if key not in doc:
+            continue
+        raw = doc.get(key)
+        if isinstance(raw, bool):
+            return raw
+        warnings.append(
+            f"rotation.json 的 {key} 非布尔（{raw!r}），按 {DEFAULT_PROACTIVE_RECLAIM} 处理"
+        )
+        return bool(DEFAULT_PROACTIVE_RECLAIM)
+    return bool(DEFAULT_PROACTIVE_RECLAIM)
+
+
 def _parse_reserved_ports(raw: Any, warnings: list[str]) -> tuple[int, ...]:
     """解析 rotation.json 顶层的 ``reserved_ports``（非法项丢弃并告警）。"""
     if raw is None:
@@ -847,6 +868,7 @@ def load_rotation_config(
     }
     cfg = rot.RotationConfig(
         enabled=False,
+        proactive_reclaim=DEFAULT_PROACTIVE_RECLAIM,
         lead_s=DEFAULT_LEAD_S,
         window_s=DEFAULT_WINDOW_S,
         drain_timeout_s=DEFAULT_DRAIN_TIMEOUT_S,
@@ -872,6 +894,7 @@ def load_rotation_config(
         enabled = False
     cfg = rot.RotationConfig(
         enabled=enabled,
+        proactive_reclaim=_parse_proactive_reclaim(doc, warnings),
         lead_s=_as_float(doc, "lead_s", DEFAULT_LEAD_S, warnings),
         window_s=_as_float(doc, "window_s", DEFAULT_WINDOW_S, warnings),
         drain_timeout_s=_as_float(doc, "drain_timeout_s", DEFAULT_DRAIN_TIMEOUT_S, warnings),
@@ -5478,6 +5501,7 @@ class RotationController:
             "rss_mb": _rss_mb(),
             "config": {
                 "short_claim_backoff_s": self.config.short_claim_backoff_s,
+                "proactive_reclaim": bool(self.config.proactive_reclaim),
                 "lead_s": self.config.lead_s,
                 "window_s": self.config.window_s,
                 "drain_timeout_s": self.config.drain_timeout_s,
@@ -5619,6 +5643,7 @@ class RotationController:
             "rss_mb": _rss_mb(),
             "config": {
                 "short_claim_backoff_s": self.config.short_claim_backoff_s,
+                "proactive_reclaim": bool(self.config.proactive_reclaim),
                 "lead_s": self.config.lead_s,
                 "window_s": self.config.window_s,
                 "drain_timeout_s": self.config.drain_timeout_s,

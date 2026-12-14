@@ -46,7 +46,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -795,6 +795,15 @@ def validate_npm_package(package: str) -> str:
     return package
 
 
+def _env_flag_opt(name: str) -> bool | None:
+    raw = str(os.environ.get(name) or "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return None
+
+
 @dataclass
 class LeaseConfig:
     """非敏感配置。真正的 token 永远由 token_for 在运行时取。"""
@@ -853,6 +862,12 @@ class LeaseConfig:
     #: 且存活超过 min_age”的已知 adapter，不碰会话进程树。
     reap_enforce: bool = False
     reap_min_age_s: int = 900
+    #: 主动回收总开关（默认 OFF）：关闭时不提前轮换、不强制 reap，
+    #: 健康租约跑到自然到期（TTL）/上游回收；显式 true（或 env
+    #: COLAB_LEASE_PROACTIVE_RECLAIM=1）恢复旧的 rotate/reap 行为。
+    proactive_reclaim: bool = field(
+        default_factory=lambda: bool(_env_flag_opt("COLAB_LEASE_PROACTIVE_RECLAIM") or False)
+    )
     #: OKX 大仓 lane 的隔离 clone 过期回收年龄（bootstrap 的 okx_lane_sweep）。
     #: 20 GiB /work 磁盘闸门**不在这里**：它只属于 OKX lane，已下移到 lane
     #: 派发层 ``okx_hygiene.clone_lane`` / ``check_free_space``，bootstrap
@@ -961,6 +976,7 @@ class LeaseConfig:
             "bridge_available": bool(self.bridge_path and Path(self.bridge_path).is_file()),
             "bridge_version": self.bridge_version,
             "ttl_s": self.ttl_s,
+            "proactive_reclaim": bool(getattr(self, "proactive_reclaim", False)),
             "gitcred_mode": gitcred_capability.mode(self),
         }
 
@@ -1683,7 +1699,9 @@ def build_bootstrap(
             "ARTIFACT_MANIFEST": manifest["manifest_path"],
             "ARTIFACTS": manifest["artifacts"],
             "LINKS": manifest.get("links") or [],
-            "REAP_ENFORCE": bool(cfg.reap_enforce),
+            "REAP_ENFORCE": bool(
+                cfg.reap_enforce and getattr(cfg, "proactive_reclaim", False)
+            ),
             "REAP_MIN_AGE": int(cfg.reap_min_age_s),
             "OKX_LANE_TTL_S": int(getattr(cfg, "okx_lane_ttl_s", 6 * 3600)),
             # 默认关：False 与旧渲染唯一差异是 GIT_CRED_CAPABILITY 字面量
@@ -1980,15 +1998,41 @@ class LeaseManager:
 
     # —— 公开状态发布 ——
 
+    def _with_reclaim_fields(
+        self, lease_id: str, fields: dict[str, Any]
+    ) -> dict[str, Any]:
+        """终态落账补 reclaimed_at / reclaim_reason（幂等，旧记录不伪造）。"""
+        status = fields.get("status")
+        if status not in TERMINAL_STATUSES:
+            return fields
+        out = dict(fields)
+        if not out.get("reclaimed_at"):
+            out["reclaimed_at"] = out.get("finished") or out.get("updated") or self.now()
+        if not out.get("reclaim_reason"):
+            reason = out.get("lost_reason") or out.get("reason")
+            if not reason:
+                existing = self.store.find_lease(lease_id) or {}
+                reason = (
+                    existing.get("lost_reason")
+                    or existing.get("reason")
+                    or existing.get("reclaim_reason")
+                )
+            out["reclaim_reason"] = str(reason or status)
+        return out
+
     def _update(self, lease_id: str, **fields: Any) -> dict[str, Any] | None:
         """所有租约状态变更都走这里，保证 bridge 侧的公开视图不会滞后。"""
-        rec = self.store.update_lease(lease_id, **fields)
+        rec = self.store.update_lease(
+            lease_id, **self._with_reclaim_fields(lease_id, fields)
+        )
         self._publish()
         return rec
 
     def _update_if(self, lease_id: str, expected: str, **fields: Any) -> dict[str, Any] | None:
         """条件状态迁移；返回 None 说明另一个线程已经改了状态（例如 stop 赢了）。"""
-        rec = self.store.update_lease_if(lease_id, expected, **fields)
+        rec = self.store.update_lease_if(
+            lease_id, expected, **self._with_reclaim_fields(lease_id, fields)
+        )
         self._publish()
         return rec
 
@@ -2259,6 +2303,16 @@ class LeaseManager:
                     # 时间戳会让 Go 的 encoding/json 直接拒绝整个文件。
                     "expires_at": int(rec.get("expires_at") or 0),
                     "started": int(rec.get("started") or 0),
+                    "activated_at": int(
+                        rec.get("activated_at") or rec.get("started") or 0
+                    ),
+                    "reclaimed_at": int(rec.get("reclaimed_at") or 0),
+                    "reclaim_reason": str(
+                        rec.get("reclaim_reason")
+                        or rec.get("lost_reason")
+                        or rec.get("reason")
+                        or ""
+                    ),
                     "updated": int(rec.get("updated") or 0),
                     "role": rec.get("role") or "",
                     "draining": bool(rec.get("draining")),
@@ -2304,7 +2358,12 @@ class LeaseManager:
                             "state": row["status"],
                             "health_ok": not row["degraded"] and row["probe_failures"] == 0,
                             "sessions": {"active": 0, "max": int(getattr(self.cfg, "max_sessions", 0) or 0)},
-                            "lease": {"role": row["role"], "expires_at": row["expires_at"]},
+                            "lease": {
+                                "role": row["role"],
+                                "expires_at": row["expires_at"],
+                                "activated_at": row["activated_at"],
+                                "reclaimed_at": row["reclaimed_at"],
+                            },
                             "instance_id": row["id"],
                         }
                         for row in rows
@@ -2375,7 +2434,10 @@ class LeaseManager:
             "created": now,
             "updated": now,
             "started": None,
+            "activated_at": None,
             "finished": None,
+            "reclaimed_at": None,
+            "reclaim_reason": None,
             "expires_at": (now + ttl) if ttl else None,
             "endpoint": None,
             "pid": None,
@@ -4730,6 +4792,7 @@ class LeaseManager:
                 endpoint=endpoint,
                 updated=now,
                 started=now,
+                activated_at=now,
                 pid=_marker(stdout or "", "__BRIDGE_PID__"),
                 node_version=_marker(stdout or "", "__BRIDGE_NODE__"),
                 pi_version=_marker(stdout or "", "__BRIDGE_PI__"),
@@ -4812,6 +4875,7 @@ class LeaseManager:
                 status=LEASE_FAILED,
                 finished=self.now(),
                 updated=self.now(),
+                reclaim_reason="bootstrap_failed",
                 endpoint=endpoint or None,
                 error=_redact(f"{type(exc).__name__}: {exc}", token, self.relay_token),
             )
@@ -5139,6 +5203,7 @@ class LeaseManager:
                 status=LEASE_STOPPED,
                 finished=self.now(),
                 updated=self.now(),
+                reclaim_reason=reason,
                 endpoint=endpoint or rec.get("endpoint"),
                 error=cleanup_error,
                 cleanup_error=cleanup_error,
@@ -5152,6 +5217,7 @@ class LeaseManager:
                 status=LEASE_STOPPED,
                 finished=self.now(),
                 updated=self.now(),
+                reclaim_reason=reason,
                 error=_redact(f"{type(exc).__name__}: {exc}", token),
             )
         finally:
@@ -5462,6 +5528,9 @@ class LeaseManager:
         轮换失败不致命：admin 的 ensure 线程（5 分钟一轮）会在旧租约终态
         后补建；rotation=failed 时不再重复触发。
         """
+        if not bool(getattr(self.cfg, "proactive_reclaim", False)):
+            # 默认关闭主动轮换：健康租约不提前停旧建新，跑到自然到期。
+            return False
         lease_id = rec["id"]
         expires = rec.get("expires_at")
         if not expires:
