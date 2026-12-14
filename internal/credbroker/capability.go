@@ -77,6 +77,17 @@ const (
 	CodeHostNotAllowed   DenialCode = "host-not-allowed"
 	CodePathNotAllowed   DenialCode = "path-not-allowed"
 	CodeMethodNotAllowed DenialCode = "method-not-allowed"
+	// Stage5 (delegated bundle push). The bundle is data from the lane, so the
+	// refusals name the failing property of that data rather than a policy
+	// coordinate: corrupt/mistyped bundle, over-limit bundle, prerequisites the
+	// upstream cannot satisfy, and a stale expected base.
+	CodeBundleInvalid    DenialCode = "bundle-invalid"
+	CodeBundleTooLarge   DenialCode = "bundle-too-large"
+	CodeBundleIncomplete DenialCode = "bundle-incomplete"
+	CodeStaleBase        DenialCode = "stale-base"
+	// CodeUpstreamError is the data plane's "the far side failed" code. It is
+	// shared by every plane; it never carries the upstream's response text.
+	CodeUpstreamError DenialCode = "upstream-error"
 )
 
 // Denial is a policy refusal. It carries no secret and no request body, only

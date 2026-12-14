@@ -19,16 +19,29 @@ type Server struct {
 	Git   *GitRelay
 	AI    *AIRelay
 	API   *APIRelay
+	// Bundle is the Stage5 delegated bundle-push plane. Nil (the default) means
+	// the route does not exist at all.
+	Bundle *BundlePush
+
+	entries map[string]Entry
 }
 
 func NewServer(store *Store, audit *AuditLog, entries map[string]Entry) *Server {
 	return &Server{
-		Store: store,
-		Audit: audit,
-		Git:   NewGitRelay(store, audit, entries),
-		AI:    NewAIRelay(store, audit, entries),
-		API:   NewAPIRelay(store, audit, entries),
+		Store:   store,
+		Audit:   audit,
+		Git:     NewGitRelay(store, audit, entries),
+		AI:      NewAIRelay(store, audit, entries),
+		API:     NewAPIRelay(store, audit, entries),
+		entries: entries,
 	}
+}
+
+// EnableBundlePush mounts the Stage5 bundle-push plane on the data plane. It is
+// deliberately not called by NewServer: enabling it is an explicit operator
+// decision (config.bundle_push), and while it is off no route is registered.
+func (s *Server) EnableBundlePush(maxBytes int64) {
+	s.Bundle = NewBundlePush(s.Store, s.Audit, s.entries, maxBytes)
 }
 
 // DataHandler is what binds to 127.0.0.1:18996 (and via the tunnel to
@@ -43,6 +56,13 @@ func (s *Server) DataHandler() http.Handler {
 	mux.Handle("/v1/git/", s.Git)
 	mux.Handle("/v1/ai/", s.AI)
 	mux.Handle("/v1/api/", s.API)
+	if s.Bundle != nil {
+		// Stage5, explicit opt-in only. Registering it conditionally keeps the
+		// disabled broker byte-for-byte identical in behaviour: the catch-all
+		// below answers /v1/bundle/... with the same 404 + audit row any unknown
+		// route gets.
+		mux.Handle("/v1/bundle/", s.Bundle)
+	}
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		_ = s.Audit.Write(Event{
 			Actor: "lane", Event: "deny", Code: "route-not-found",

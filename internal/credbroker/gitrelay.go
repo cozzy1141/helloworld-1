@@ -525,9 +525,13 @@ func statusFor(code DenialCode) int {
 	switch code {
 	case CodeTokenMissing, CodeTokenExpired, CodeTokenRevoked:
 		return http.StatusUnauthorized
-	case CodeBadRequest:
+	case CodeBadRequest, CodeBundleInvalid, CodeBundleIncomplete:
 		return http.StatusBadRequest
-	case CodeAuditDown, "upstream-error":
+	case CodeBundleTooLarge:
+		return http.StatusRequestEntityTooLarge
+	case CodeStaleBase:
+		return http.StatusConflict
+	case CodeAuditDown, CodeUpstreamError:
 		return http.StatusBadGateway
 	default:
 		return http.StatusForbidden
