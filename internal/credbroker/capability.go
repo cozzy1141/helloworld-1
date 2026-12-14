@@ -148,6 +148,14 @@ type Grant struct {
 	Force    bool     `json:"force"`
 	Delete   bool     `json:"delete"`
 
+	// AllowIntegration lifts the hard-coded protected-ref refusal for the exact
+	// integration refs named in RefAllow (for example refs/heads/beta or
+	// refs/heads/main). It defaults to false and is only accepted from the lease
+	// bootstrap path, so a dispatch or hand-written capability cannot turn it on.
+	// Exact refs only: a wildcard can never authorize a protected branch, and
+	// force/delete stay denied on every plane.
+	AllowIntegration bool `json:"allow_integration,omitempty"`
+
 	// AI virtual-key scope (Stage2). Models is a whitelist (glob allowed).
 	// QuotaRequests limits the number of upstream calls; QuotaTokens limits the
 	// total tokens reported by the upstream usage block. A zero value means
@@ -225,6 +233,18 @@ var protectedPushRefs = []string{
 func protectedPush(ref string) bool {
 	for _, p := range protectedPushRefs {
 		if ref == p {
+			return true
+		}
+	}
+	return false
+}
+
+// exactRefIn reports whether ref is named literally in patterns. Integration
+// refs are never matched through a glob: allow_integration must spell out the
+// protected branch it intends to write.
+func exactRefIn(patterns []string, ref string) bool {
+	for _, p := range patterns {
+		if strings.TrimSpace(p) == ref {
 			return true
 		}
 	}
@@ -346,8 +366,10 @@ func (c *Capability) Authorize(now time.Time, entry, repo, op, ref string) *Deni
 		return &Denial{Code: CodeBadRequest, Entry: entry, Op: op, Hint: "push without a ref"}
 	}
 	if protectedPush(ref) {
-		return &Denial{Code: CodeProtectedRef, Entry: entry, Op: op, Scope: ref,
-			Hint: "integration branch is protected"}
+		if !g.AllowIntegration || !exactRefIn(g.RefAllow, ref) {
+			return &Denial{Code: CodeProtectedRef, Entry: entry, Op: op, Scope: ref,
+				Hint: "integration branch is protected"}
+		}
 	}
 	for _, pat := range g.RefDeny {
 		if matchRef(pat, ref) {

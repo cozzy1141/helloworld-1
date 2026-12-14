@@ -71,6 +71,9 @@ func (s DispatchSpec) Validate() error {
 		if g.Delete {
 			return fmt.Errorf("cred-dispatch: grant[%d] requests delete; dispatch grants are never delete", i)
 		}
+		if g.AllowIntegration {
+			return fmt.Errorf("cred-dispatch: grant[%d] requests allow_integration; only lease bootstrap may grant integration refs", i)
+		}
 		if err := validateGrant(kind, g); err != nil {
 			return fmt.Errorf("cred-dispatch: grant[%d]: %w", i, err)
 		}
