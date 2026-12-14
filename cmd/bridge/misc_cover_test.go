@@ -435,9 +435,13 @@ func TestNewRelayGroupErrors(t *testing.T) {
 	if err := os.WriteFile(p4.TokenFile, []byte("0123456789abcdefghijklmnopqrstuv"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := newRelayGroup([]executor.Policy{p3, p4}, dir, 0, 0, control); err == nil {
-		t.Fatalf("token_file 不一致应报错")
+	// 策略目录模式：同组不同 token_file 合法，relay 按注册名取各自密钥
+	// （设备 enrollment）。静态 -backend 列表仍必须共用 token。
+	gdiff, err := newRelayGroup([]executor.Policy{p3, p4}, dir, 0, 0, control)
+	if err != nil {
+		t.Fatalf("策略目录模式 token_file 不一致应按名取密钥，不应报错: %v", err)
 	}
+	gdiff.close()
 	// 端口冲突：先占住，再建同端口 group。
 	g, err := newRelayGroup([]executor.Policy{p1}, dir, 0, 0, control)
 	if err != nil {

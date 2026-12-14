@@ -90,16 +90,20 @@ func newRelayGroupWithLocksTuned(pols []executor.Policy, dir string, maxConns in
 	}
 	port := pols[0].Listen.Relay
 	id := strconv.Itoa(port)
+	// 2026-12-14 起 relay.Server 支持按注册名取 token（TokenSourceFor）：
+	// 同一 group 内不再强制共用 token_file（设备 enrollment 每台一把钥匙）。
+	// 全组仍相同的时候保留旧路径，行为与日志逐字不变。
 	tokenFile := pols[0].TokenFile
+	sharedToken := true
+	for _, p := range pols {
+		if p.TokenFile != tokenFile {
+			sharedToken = false
+		}
+	}
 	names := make([]string, 0, len(pols))
 	for _, p := range pols {
 		if p.Listen.Relay != port {
 			return nil, fmt.Errorf("group %d 内监听端口不一致：%d", port, p.Listen.Relay)
-		}
-		if p.TokenFile != tokenFile {
-			// 当前 relay.Server 每个实例只有一套验签密钥；不同密钥必须属于
-			// 不同 group（不同 listen.relay）。这与 executor.apply 的校验一致。
-			return nil, fmt.Errorf("group %d 内 token_file 不一致：%s / %s", port, tokenFile, p.TokenFile)
 		}
 		names = append(names, p.Name)
 	}
@@ -139,11 +143,25 @@ func newRelayGroupWithLocksTuned(pols []executor.Policy, dir string, maxConns in
 			leaseFilesByName[p.Name] = append(leaseFilesByName[p.Name], p.LeaseFile)
 		}
 	}
+	var tokenSource func() string
+	var tokenSourceFor func(string) string
+	backendTokenFile := tokenFile
+	if sharedToken {
+		tokenSource = relay.TokenSourceFromFile(tokenFile)
+	} else {
+		if dir == "" {
+			return nil, fmt.Errorf("group %d 内 token_file 不一致且没有策略目录：无法按名取密钥", port)
+		}
+		// 每个名字查自己的策略 token 文件；relay 热加载新增/轮换都跟得住。
+		tokenSourceFor = policyTokenSource(dir, port)
+		backendTokenFile = ""
+	}
 	cfg := relay.Config{
-		TokenSource: relay.TokenSourceFromFile(tokenFile),
-		Backends:    names,
+		TokenSource:    tokenSource,
+		TokenSourceFor: tokenSourceFor,
+		Backends:       names,
 		BackendsSource: func() []relay.BackendSpec {
-			return policyBackendsFor(dir, port, tokenFile)
+			return policyBackendsFor(dir, port, backendTokenFile)
 		},
 		MaxConns:         maxConns,
 		Tunnel:           topt,

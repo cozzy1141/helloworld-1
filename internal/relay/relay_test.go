@@ -1091,3 +1091,65 @@ func TestRegisterRejectRecordedInBackendStatus(t *testing.T) {
 		t.Fatalf("成功注册后应清掉旧拒绝记录：%+v", got)
 	}
 }
+
+// 设备 enrollment：同一 relay 实例按注册名取各自 token，互不串钥匙。
+func TestRegisterTokenSourceForPerName(t *testing.T) {
+	const ta = "aaaaaaaaaaaaaaaaaaaaaaaa-token-a"
+	const tb = "bbbbbbbbbbbbbbbbbbbbbbbb-token-b"
+	f := newFixture(t, Config{Backends: []string{"dev-a", "dev-b"}, TokenSourceFor: func(name string) string {
+		switch name {
+		case "dev-a":
+			return ta
+		case "dev-b":
+			return tb
+		}
+		return ""
+	}})
+	register := func(name, token, nonce string) (string, error) {
+		ws, _, err := websocket.DefaultDialer.Dial(f.regURL, nil)
+		if err != nil {
+			return "", err
+		}
+		defer ws.Close()
+		ts := strconv.FormatInt(time.Now().Unix(), 10)
+		msg, _ := json.Marshal(registerMsg{Name: name, TS: ts, Nonce: nonce,
+			Sig: auth.Sign(token, ts, nonce, "REGISTER", name, "", "")})
+		ws.WriteMessage(websocket.TextMessage, msg)
+		ws.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, data, err := ws.ReadMessage()
+		return string(data), err
+	}
+	if ack, err := register("dev-a", ta, "p1"); err != nil || !strings.HasPrefix(ack, "OK dev-a") {
+		t.Fatalf("dev-a 应通过自己的 token: %q %v", ack, err)
+	}
+	if ack, err := register("dev-b", tb, "p2"); err != nil || !strings.HasPrefix(ack, "OK dev-b") {
+		t.Fatalf("dev-b 应通过自己的 token: %q %v", ack, err)
+	}
+	if ack, err := register("dev-b", ta, "p3"); err == nil {
+		t.Fatalf("dev-b 不得接受 dev-a 的 token: %q", ack)
+	}
+	if ack, err := register("unknown", ta, "p4"); err == nil {
+		t.Fatalf("未知名字应被白名单拒绝: %q", ack)
+	}
+}
+
+// 运行中新增 provider 的注册别名必须无需重启即可用；非法后缀仍 404。
+func TestRegisterPathDynamicProviderAlias(t *testing.T) {
+	f := newFixture(t, Config{})
+	h := f.rs.Handler()
+	for _, tc := range []struct {
+		path string
+		code int
+	}{
+		{"/v1/tunnel/register-newprov", http.StatusBadRequest},
+		{"/v1/tunnel/register-UPPER", http.StatusNotFound},
+		{"/v1/tunnel/register-x/../etc", http.StatusTemporaryRedirect},
+		{"/v1/tunnel/other", http.StatusNotFound},
+	} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if w.Code != tc.code {
+			t.Fatalf("%s: status=%d want %d", tc.path, w.Code, tc.code)
+		}
+	}
+}

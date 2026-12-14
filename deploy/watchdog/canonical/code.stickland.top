@@ -27,6 +27,28 @@ server {
         proxy_send_timeout 3600s;
         proxy_buffering off;
     }
+    # 通用注册入口：enrollment 写入任意 provider 后无需再改 nginx。
+    # 精确的 register-prized 优先匹配 18883；其余 register-<provider> 走 18880。
+    # 名字字符集与 bridge enroll/provider 校验保持一致。
+    location ~ ^/v1/tunnel/register-[a-z0-9][a-z0-9_-]*$ {
+        proxy_pass http://127.0.0.1:18880;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_buffering off;
+    }
+    # 设备注册码兑换：唯一对外开放的 dash 写接口（只认一次性码，码即凭据）。
+    # 放在根路径，设备命令无需知道面板挂在 /dash/ 与否。
+    location = /api/device/enroll {
+        proxy_pass http://127.0.0.1:8765;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 30s;
+    }
     location = /v1/agents {
         proxy_pass http://127.0.0.1:18880;
         proxy_set_header Host $host;
@@ -86,6 +108,28 @@ server {
         proxy_buffering off;
     }
 
+    # 通用注册入口：enrollment 写入任意 provider 后无需再改 nginx。
+    # 精确的 register-prized 优先匹配 18883；其余 register-<provider> 走 18880。
+    # 名字字符集与 bridge enroll/provider 校验保持一致。
+    location ~ ^/v1/tunnel/register-[a-z0-9][a-z0-9_-]*$ {
+        proxy_pass http://127.0.0.1:18880;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_buffering off;
+    }
+    # 设备注册码兑换：唯一对外开放的 dash 写接口（只认一次性码，码即凭据）。
+    # 放在根路径，设备命令无需知道面板挂在 /dash/ 与否。
+    location = /api/device/enroll {
+        proxy_pass http://127.0.0.1:8765;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 30s;
+    }
     location = /v1/agents {
         proxy_pass http://127.0.0.1:18880;
         proxy_set_header Host $host;

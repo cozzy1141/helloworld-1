@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/stickland1101/bridge/internal/client"
+	"github.com/stickland1101/bridge/internal/enroll"
 	"github.com/stickland1101/bridge/internal/placement"
 	"github.com/stickland1101/bridge/internal/proto"
 	"github.com/stickland1101/bridge/internal/router"
@@ -155,6 +156,14 @@ type Backend struct {
 	Version      string `json:"version,omitempty"`
 	FreeSessions int    `json:"free_sessions,omitempty"`
 	Serviceable  bool   `json:"serviceable,omitempty"`
+
+	// Hidden 是面板“只隐藏不注销”标记（device_state.go）：默认列表不渲染，
+	// 不影响调度、不断连、不删策略。DeviceOp 是异步删除任务的当前状态。
+	Hidden   bool      `json:"hidden,omitempty"`
+	DeviceOp *DeviceOp `json:"device_op,omitempty"`
+	// Deletable 表示这是有 resident 策略的常驻设备，面板可以走删除流程；
+	// 租约/colab 卡与无法确认策略的成员不给删除入口。
+	Deletable bool `json:"deletable,omitempty"`
 }
 
 // Viewer 是当前访问者的身份信息，下发到前端做权限控制。
@@ -177,6 +186,10 @@ type Viewer struct {
 	CredsOn bool `json:"creds_on"`
 	// ExecutorOn 表示启用了执行端安装控制层（读写 colab-lab 契约目录）。
 	ExecutorOn bool `json:"executor_on"`
+	// DevicesOn 表示启用了设备注册码/删除/隐藏控制（管理员可写）。
+	DevicesOn bool `json:"devices_on"`
+	// HiddenCount 是当前被隐藏的设备数（用于“显示已隐藏”开关）。
+	HiddenCount int `json:"hidden_count,omitempty"`
 }
 
 // Snapshot 是一次完整采集的结果。
@@ -215,6 +228,10 @@ type Snapshot struct {
 	// ExecQueueOn 表示面板配置了票据文件。
 	ExecQueueOn  bool   `json:"exec_queue_on,omitempty"`
 	ExecQueueErr string `json:"exec_queue_err,omitempty"`
+	// DeviceOps 是异步删除任务（按设备名）。
+	DeviceOps map[string]DeviceOp `json:"device_ops,omitempty"`
+	// DevicesOn 表示服务端启用了设备管理（注册码/删除/隐藏）。
+	DevicesOn bool `json:"devices_on,omitempty"`
 }
 
 // SchedState 是面板用的调度快照。
@@ -353,6 +370,19 @@ type Config struct {
 	// ProbeTiers 是探活分级策略（probe_tier.go）。nil 表示不启用分级，
 	// 保持改动前的“每轮全量 5s 采集”（单测与 -probe-tiers=off 走这条）。
 	ProbeTiers *ProbeTierPolicy
+
+	// —— 设备 enrollment / 管理（2026-12-14）——
+	// EnrollStore 为 nil 表示关闭注册码。EnrollServerURL 是设备侧命令里的
+	// 控制面地址（留空按请求 Host 推导）；EnrollRelayHost 是 relay 主机名。
+	EnrollStore        *enroll.Store
+	EnrollServerURL    string
+	EnrollRelayHost    string
+	EnrollTokenDir     string // 设备 token 落盘目录，空用 ~/.config/bridge
+	EnrollDockerImage  string // Docker tab 命令里的镜像
+	ExecutorPolicyDir  string // 执行端策略目录，空用 executor.DefaultDir()
+	DeviceStatePath    string // 隐藏状态文件，空表示不持久化
+	DeleteDrainTimeout time.Duration
+	DeleteWaitTimeout  time.Duration
 }
 
 // Collector 定时采集并保留环形历史。
@@ -412,6 +442,14 @@ type Collector struct {
 	heartbeats     int64
 	fullBytes      int64
 	heartbeatBytes int64
+
+	// 设备管理（device_enroll.go / device_ops.go）。
+	enroll        *enroll.Store
+	enrollLimiter *enroll.Limiter
+	provisionMu   sync.Mutex
+	deviceState   *deviceStateStore
+	deviceMu      sync.Mutex
+	deviceOps     map[string]DeviceOp
 }
 
 // sysSample / procsSample 是分级采样缓存。
@@ -443,14 +481,18 @@ func New(rt *router.Router, cfg Config) *Collector {
 		cfg.ProcsLimit = 12
 	}
 	c := &Collector{
-		rt:           rt,
-		cfg:          cfg,
-		hist:         newHistoryStore(cfg.StatePath),
-		ring:         map[string][]Sample{},
-		snap:         Snapshot{TS: time.Now().Unix()},
-		stamps:       map[string]fileStamp{},
-		profiles:     map[string]profileSample{},
-		threePoolNow: time.Now,
+		rt:            rt,
+		cfg:           cfg,
+		hist:          newHistoryStore(cfg.StatePath),
+		ring:          map[string][]Sample{},
+		snap:          Snapshot{TS: time.Now().Unix()},
+		stamps:        map[string]fileStamp{},
+		profiles:      map[string]profileSample{},
+		threePoolNow:  time.Now,
+		enroll:        cfg.EnrollStore,
+		enrollLimiter: enroll.NewLimiter(0, 0),
+		deviceState:   newDeviceStateStore(cfg.DeviceStatePath),
+		deviceOps:     map[string]DeviceOp{},
 	}
 	c.threePoolCollect = func() (*ThreePoolState, error) {
 		return collectThreePool(c.cfg, c.cfg.SchedPolicyPath, nil), nil
@@ -553,6 +595,25 @@ func (c *Collector) Snapshot() Snapshot {
 	}
 	out.Queue.Running = append([]QueueItem{}, c.snap.Queue.Running...)
 	out.Queue.Queued = append([]QueueItem{}, c.snap.Queue.Queued...)
+	// 隐藏标记与删除任务不写入采集缓存，读取时叠加：重启保留隐藏状态，
+	// 删除进度也不会被下一次 Refresh 覆盖。
+	out.DevicesOn = c.cfg.EnrollStore != nil && c.cfg.DeviceStatePath != ""
+	if hidden := c.deviceState.hiddenNames(); len(hidden) > 0 {
+		for i := range out.Backends {
+			if hidden[out.Backends[i].Name] {
+				out.Backends[i].Hidden = true
+			}
+		}
+	}
+	if ops := c.deviceOpSnapshot(); len(ops) > 0 {
+		out.DeviceOps = ops
+		for i := range out.Backends {
+			if op, ok := ops[out.Backends[i].Name]; ok {
+				cp := op
+				out.Backends[i].DeviceOp = &cp
+			}
+		}
+	}
 	return out
 }
 
@@ -937,6 +998,18 @@ func (c *Collector) Handler(authSpec string) http.Handler {
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
 			_, _ = w.Write(b)
+		case strings.HasSuffix(p, "/api/devices/enroll"):
+			c.handleEnrollGenerate(w, r)
+		case strings.HasSuffix(p, "/api/devices/enroll/list"):
+			c.handleEnrollList(w, r)
+		case strings.HasSuffix(p, "/api/devices/enroll/revoke"):
+			c.handleEnrollRevoke(w, r)
+		case strings.HasSuffix(p, "/api/devices/hidden"):
+			c.handleDeviceHidden(w, r)
+		case strings.HasSuffix(p, "/api/devices/delete"):
+			c.handleDeviceDelete(w, r)
+		case strings.HasSuffix(p, "/api/device/enroll"):
+			c.handleDeviceRedeem(w, r)
 		case strings.HasSuffix(p, "/api/dash/probe-stats"):
 			// 探活分级 + 事件化推送的计数口径（复测用）。
 			writeJSON(w, struct {
@@ -1013,7 +1086,22 @@ func (c *Collector) Handler(authSpec string) http.Handler {
 	} else if authSpec != "" {
 		auth = singleAuth(mux, user, pass)
 	}
+	// 设备兑换必须能在无管理员凭据时调用（设备只有一次性注册码）。
+	// 只放行 POST /api/device/enroll；其它路径仍走原认证链。
+	if c.enroll != nil {
+		auth = c.allowDeviceRedeem(auth)
+	}
 	return auth
+}
+
+func (c *Collector) allowDeviceRedeem(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasSuffix(strings.TrimSuffix(r.URL.Path, "/"), "/api/device/enroll") {
+			c.handleDeviceRedeem(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // proxyAuth 信任反向代理透传的用户名（仅回环来源）。角色优先从 admins.json
@@ -1062,6 +1150,8 @@ func (c *Collector) viewerOf(r *http.Request) Viewer {
 	if c.cfg.SessionEventsPath != "" {
 		v.SessionsOn = true
 	}
+	v.DevicesOn = c.cfg.EnrollStore != nil && c.cfg.DeviceStatePath != ""
+	v.HiddenCount = len(c.deviceState.list())
 	v.PlacementOn = c.cfg.Placement != nil
 	v.RelayOn = c.cfg.RelayControlPath != "" || c.cfg.RelayStatusPath != ""
 	v.SettingsOn = c.cfg.SchedPolicyPath != "" || c.cfg.BackendsPath != ""

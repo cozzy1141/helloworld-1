@@ -49,6 +49,11 @@ type Config struct {
 	// TokenSource 在每次校验时取当前密钥。用它可以从文件读取，从而跟住
 	// token 轮换：执行端换了新密钥并重连后，relay 不需要重启也能认。
 	TokenSource func() string
+	// TokenSourceFor 按执行端名取密钥（按名 token，2026-12-14 设备 enrollment）。
+	// 非 nil 时优先于 TokenSource：每个后端可以有自己的 token 文件，控制面
+	// 新增设备只需写策略，不再要求整组共用一个密钥。返回空串表示该名字没有
+	// 可用密钥，注册会被拒绝（不会回落到共享 Token，避免意外放行）。
+	TokenSourceFor func(name string) string
 	// Backends 是允许注册的后端名；不在表里的名字一律拒绝，避免任意执行端占位。
 	Backends []string
 	// BackendsSource 让后端集合变成动态的：每次 SyncBackends 读一次，新增的名字
@@ -708,12 +713,21 @@ func (s *Server) CloseBackends() {
 	}
 }
 
-// token 返回当前用于校验的密钥。
+// token 返回当前用于校验的共享密钥（按名 token 见 tokenFor）。
 func (s *Server) token() string {
 	if s.cfg.TokenSource != nil {
 		return s.cfg.TokenSource()
 	}
 	return s.cfg.Token
+}
+
+// tokenFor 返回某个执行端名对应的密钥。按名 token 源存在时绝不回落共享
+// token：否则一个误配置就会让所有设备共用同一把钥匙。
+func (s *Server) tokenFor(name string) string {
+	if s.cfg.TokenSourceFor != nil {
+		return strings.TrimSpace(s.cfg.TokenSourceFor(name))
+	}
+	return s.token()
 }
 
 // leaseFileEntry 是活跃租约文件里的单条租约（只取校验需要的字段）。
@@ -1106,6 +1120,16 @@ func (s *Server) Handler() http.Handler {
 		seen[p] = true
 		mux.HandleFunc(p, s.handleRegister)
 	}
+	// 设备 enrollment 会在运行中写入新的 register-<provider> 别名，不能要求
+	// relay 重启才能接受。这里用前缀兜底 + validRegisterPath 严格校验；名字是否
+	// 允许仍由 handleRegister 的白名单/token 决定。精确路径（上面）优先。
+	mux.HandleFunc("/v1/tunnel/", func(w http.ResponseWriter, r *http.Request) {
+		if !validRegisterPath(r.URL.Path) {
+			http.NotFound(w, r)
+			return
+		}
+		s.handleRegister(w, r)
+	})
 	mux.HandleFunc("/v1/agents", s.handleAgents)
 	mux.HandleFunc("/v1/health", s.handleHealth)
 	return mux
@@ -1203,7 +1227,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now()
-	if err := auth.Verify(s.token(), msg.TS, msg.Nonce, "REGISTER", msg.Name, "", "", msg.Sig, now); err != nil {
+	if err := auth.Verify(s.tokenFor(msg.Name), msg.TS, msg.Nonce, "REGISTER", msg.Name, "", "", msg.Sig, now); err != nil {
 		s.noteReject(msg.Name, "验签失败: "+err.Error())
 		s.cfg.Logf("REGISTER auth name=%s: %v", msg.Name, err)
 		s.logLifecycle("error", "error", msg.Name, "registration rejected: signature verify failed")

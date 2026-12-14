@@ -960,6 +960,16 @@ func (c *Collector) collectServerCards(ctx context.Context, relay *RelayState, e
 			delete(members, name)
 		}
 	}
+	// 删除入口只给有 resident 策略的设备：executors.json 可能缺失/滞后，
+	// 以策略文件为准再兜一层；租约/colab 策略不算 resident。
+	residentPolicies := map[string]bool{}
+	if pols, err := executor.LoadDir(c.policyDir()); err == nil {
+		for _, p := range pols {
+			if p.IsResidentRuntime() {
+				residentPolicies[p.Name] = true
+			}
+		}
+	}
 	legacy := map[string]client.Backend{}
 	if c.rt != nil {
 		for _, b := range c.rt.Config().Backends {
@@ -983,6 +993,7 @@ func (c *Collector) collectServerCards(ctx context.Context, relay *RelayState, e
 			Roots:       append([]string{}, e.Roots...),
 			MaxSessions: e.Sessions.Max,
 			Stale:       relay.Stale,
+			Deletable:   residentPolicies[name] || strings.EqualFold(strings.TrimSpace(e.Kind), executor.KindResident),
 		}
 		if card.URL == "" {
 			if lb, ok := legacy[name]; ok {

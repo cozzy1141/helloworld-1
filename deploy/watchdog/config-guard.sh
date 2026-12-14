@@ -67,10 +67,12 @@ fi
 # 443 由 stream 层持有，http 层只能监听 127.0.0.1:1443 并解 proxy_protocol；
 # http 层严禁 `listen 443 ssl`（与 stream 抢端口，config-guard 会把正确配置
 # 判成漂移→回滚，正是 2026-12-02 事故路径）。
-# 检查 1443 监听块与两个注册 location（普通 + prized）缺一不可。
+# 检查 1443 监听块、普通/prized 注册 location，以及任意 provider 的通用
+# register-<provider> 正则入口（设备 enrollment 不再逐台同步 nginx）。
 if [ ! -f "$NGINX_CONF" ] || ! "$GREP_BIN" -Fq 'listen 127.0.0.1:1443 ssl proxy_protocol' "$NGINX_CONF" \
    || ! "$GREP_BIN" -q '/v1/tunnel/register' "$NGINX_CONF" \
-   || ! "$GREP_BIN" -q '/v1/tunnel/register-prized' "$NGINX_CONF"; then
+   || ! "$GREP_BIN" -q '/v1/tunnel/register-prized' "$NGINX_CONF" \
+   || ! "$GREP_BIN" -Fq 'location ~ ^/v1/tunnel/register-[a-z0-9]' "$NGINX_CONF"; then
   log "DRIFT: ${NGINX_CONF} missing 1443 proxy_protocol tunnel entry"
   drift=1
   if [ "$DRY_RUN" != "1" ] && [ -f "$CANON_DIR/code.stickland.top" ]; then
