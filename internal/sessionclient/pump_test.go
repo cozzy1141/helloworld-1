@@ -208,6 +208,7 @@ func TestPumpSurvivesRepeatedDisconnects(t *testing.T) {
 	for i := 0; i < lines; i++ {
 		fmt.Fprintf(&want, "line-%06d %s\n", i, strings.Repeat("p", i%97))
 	}
+	fed := make(chan struct{})
 	go func() {
 		data := want.Bytes()
 		for len(data) > 0 {
@@ -220,14 +221,28 @@ func TestPumpSurvivesRepeatedDisconnects(t *testing.T) {
 			time.Sleep(time.Millisecond)
 		}
 		pw.Close()
+		close(fed) // 输入已发完：之后远端退出/送 exit 帧的窗口不再掐线
 	}()
 	stopCuts := make(chan struct{})
+	// 只在会话已经建立、且还在双向传输时掐线。
+	//
+	// 之前从 Run 之前就开始按 60ms 掐，会随机打中两个不属于本用例
+	// 断言的窗口：首帧握手还没完成（FirstAttempts 用尽就会按设计让位），
+	// 以及 stdin EOF 后远端已经退出、exit 帧刚写进 socket 就被 RST 打掉
+	// （服务端标记 delivered 并移除会话，客户端只看到 unknown_session）。
+	// 本用例断言的是“稳定传输期间反复断链不丢字节”，所以从首次 Welcome
+	// 之后开始掐、输入发完即停止，不删断言、不靠 sleep 规避。
+	welcomed := make(chan struct{})
+	var welcomeOnce sync.Once
 	go func() {
+		<-welcomed
 		t := time.NewTicker(60 * time.Millisecond)
 		defer t.Stop()
 		for {
 			select {
 			case <-stopCuts:
+				return
+			case <-fed:
 				return
 			case <-t.C:
 				h.proxy.cut()
@@ -235,7 +250,9 @@ func TestPumpSurvivesRepeatedDisconnects(t *testing.T) {
 		}
 	}()
 
-	res := Run(context.Background(), h.config(true, []string{"cat"}, in, &out, &lg))
+	cfg := h.config(true, []string{"cat"}, in, &out, &lg)
+	cfg.OnWelcome = func(proto.Welcome) { welcomeOnce.Do(func() { close(welcomed) }) }
+	res := Run(context.Background(), cfg)
 	close(stopCuts)
 	_, cuts := h.proxy.stats()
 	if !res.Exited || res.Code != 0 {
@@ -835,6 +852,12 @@ func TestClassifyError(t *testing.T) {
 		{"queued position 2", true, "queue_timeout"},
 		{"connect: connection refused", true, "connect_failed"},
 		{"http 503: empty backend", true, "backend_unavailable"},
+		{"status 429: rate limited", false, "backend_busy"},
+		// 端口号里的 429/503 不是后端状态码：:50398 / :42998 都是随机
+		// 临时端口，不能把传输失败误判成后端限流/不可用。
+		{"dial: dial 127.0.0.1:50398: connect: connection refused", true, "connect_failed"},
+		{"abnormal close (1006) after 2 retries: ws read: read tcp 127.0.0.1:35036->127.0.0.1:37185: read: connection reset by peer", false, "transport_abnormal_close"},
+		{"abnormal close (1006) after 2 retries: ws read: read tcp 127.0.0.1:42998->127.0.0.1:38223: read: connection reset by peer", false, "transport_abnormal_close"},
 		{"context canceled", false, "cancelled"},
 		{"ws read: websocket: close 1006 (abnormal closure): unexpected EOF", false, "transport_abnormal_close"},
 		{"abnormal close (1006) after 3 retries: ws read: websocket: close 1006 (abnormal closure)", false, "transport_abnormal_close"},
