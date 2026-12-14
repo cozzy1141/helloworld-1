@@ -27,6 +27,9 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_CONFIG_NAME = "executor.yaml"
+#: 运行时 manifest overlay 目录名（相对配置目录）：同相对路径覆盖镜像内清单，
+#: 新文件即新增单元。读取时 overlay 优先，不复制、不写回镜像路径。
+DEFAULT_OVERLAY_DIR_NAME = "executor-manifests"
 DEFAULT_STATE_DIR = "/work/.executor"
 STATE_FILE_NAME = "state.json"
 EVIDENCE_MARKER = "__EXECUTOR_UNITS__"
@@ -412,21 +415,58 @@ def load_skill_body(state_dir: str | Path, name: str) -> str:
     raise ConfigError(f"skill 不在索引里: {name!r}")
 
 
+def _resolve_manifest_path(rel: str, base: Path, overlay: Path | None = None) -> tuple[Path, bool]:
+    """按 overlay 优先解析一个清单/技能目录相对路径。
+
+    返回 ``(路径, 是否来自 overlay)``。绝对路径原样使用（不看 overlay）。
+    """
+    path = Path(rel)
+    if path.is_absolute():
+        return path, False
+    if overlay is not None:
+        candidate = overlay / path
+        if candidate.exists():
+            return candidate, True
+    return base / path, False
+
+
+def _validate_manifest_text(text: str, rel: str) -> None:
+    """收集期就做与租约侧同口径的 manifest 结构/凭据校验。
+
+    为什么要提前：运行时 overlay 里的清单坏了（含凭据/不是映射）若留到租约侧
+    ``resolve`` 才爆，会把整条新租约打挂；收集期报错才能让控制面回退镜像配置。
+    """
+    doc = parse_yaml(text)
+    if not isinstance(doc, dict):
+        raise ConfigError(f"manifest 必须是映射: {rel}")
+    assert_no_credentials(doc, rel)
+
+
 def collect_manifest_files(
     config_text: str,
     *,
     config_dir: str | Path = "",
     manifest_root: str | Path = "",
+    overlay_root: str | Path = "",
 ) -> dict[str, Any]:
     """控制面侧：把配置引用的所有 manifest 收集成可嵌入的字典。
 
-    返回 ``{"files": {相对路径: 文本}, "dirs": {相对路径: {"SKILL.md": 文本}}}``。
+    返回 ``{"files": {相对路径: 文本}, "dirs": {相对路径: {"SKILL.md": 文本}},
+    "overlay": {"root": ..., "files": [...], "dirs": [...]}}``。
     租约上没有仓库 checkout，所有 manifest 必须随 bootstrap 一起下发。
+
+    ``overlay_root`` 是运行时 overlay 目录：同一相对路径优先读 overlay（覆盖），
+    overlay 里新增的相对路径直接作为新单元下发（新增）。overlay 只被**读取**，
+    绝不复制进镜像 manifest 路径。``overlay`` 子字典只用于观测/测试，不参与
+    租约侧解析（租约侧拿到的是扁平的 files/dirs）。
     """
     doc = load_config(config_text)
     base = Path(manifest_root) if manifest_root else Path(config_dir)
+    overlay = Path(overlay_root) if overlay_root else None
     files: dict[str, str] = {}
     dirs: dict[str, dict[str, str]] = {}
+    overlay_files: list[str] = []
+    overlay_dirs: list[str] = []
     for profile in doc["profiles"].values():
         for section in _SECTIONS:
             for entry in profile.get(section) or []:
@@ -435,18 +475,31 @@ def collect_manifest_files(
                 rel = str(entry.get("manifest") or "")
                 if rel:
                     if rel not in files:
-                        path = Path(rel)
-                        if not path.is_absolute():
-                            path = base / path
-                        files[rel] = Path(path).read_text(encoding="utf-8")
+                        path, from_overlay = _resolve_manifest_path(rel, base, overlay)
+                        text = Path(path).read_text(encoding="utf-8")
+                        _validate_manifest_text(text, rel)
+                        files[rel] = text
+                        if from_overlay and rel not in overlay_files:
+                            overlay_files.append(rel)
                     continue
                 skill_dir = str(entry.get("dir") or "")
                 if skill_dir and section == "skills" and skill_dir not in dirs:
-                    path = Path(skill_dir)
-                    if not path.is_absolute():
-                        path = base / path
-                    dirs[skill_dir] = _collect_skill_dir(path)
-    return {"files": files, "dirs": dirs}
+                    path, from_overlay = _resolve_manifest_path(skill_dir, base, overlay)
+                    collected = _collect_skill_dir(path)
+                    # 同口径校验 SKILL.md frontmatter（含禁凭据），早于租约侧。
+                    load_skill_manifest(collected["SKILL.md"], dir_key=skill_dir)
+                    dirs[skill_dir] = collected
+                    if from_overlay and skill_dir not in overlay_dirs:
+                        overlay_dirs.append(skill_dir)
+    return {
+        "files": files,
+        "dirs": dirs,
+        "overlay": {
+            "root": str(overlay) if overlay is not None else "",
+            "files": sorted(overlay_files),
+            "dirs": sorted(overlay_dirs),
+        },
+    }
 
 
 def _collect_skill_dir(path: Path, *, max_bytes: int = 1 << 20) -> dict[str, str]:
@@ -678,12 +731,15 @@ class ExecutorLoader:
         *,
         config_dir: str | Path = DEFAULT_STATE_DIR,
         manifests: dict[str, Any] | None = None,
+        overlay_dir: str | Path = "",
     ) -> None:
         raw = load_config(config) if isinstance(config, str) else config
         assert_no_credentials(raw)
         self.config = raw
         self.config_dir = Path(config_dir)
         self.manifests = manifests or {"files": {}, "dirs": {}}
+        #: 本地（未嵌入）解析时的运行时 overlay：同相对路径优先于 config_dir。
+        self.overlay_dir = Path(overlay_dir) if overlay_dir else None
 
     def select(self, profile: str = "") -> dict[str, Any]:
         name = str(profile or self.config.get("default_profile") or "")
@@ -692,15 +748,23 @@ class ExecutorLoader:
             raise ConfigError(f"executor profile 不存在: {name!r}")
         return {"name": name, **profiles[name]}
 
+    def _local_path(self, rel: str) -> Path:
+        """本地文件解析：overlay 优先，其次 config_dir（绝对路径不看 overlay）。"""
+        path = Path(rel)
+        if path.is_absolute():
+            return path
+        if self.overlay_dir is not None:
+            candidate = self.overlay_dir / path
+            if candidate.exists():
+                return candidate
+        return self.config_dir / path
+
     def _read(self, rel: str) -> str:
         key = str(rel)
         embedded = (self.manifests.get("files") or {}).get(key)
         if embedded is not None:
             return embedded
-        path = Path(key)
-        if not path.is_absolute():
-            path = self.config_dir / path
-        return path.read_text(encoding="utf-8")
+        return self._local_path(key).read_text(encoding="utf-8")
 
     def resolve(self, profile: dict[str, Any], skip_sections: Sequence[str] = ()) -> list[dict[str, Any]]:
         """展开 profile 里的 manifest。
@@ -730,10 +794,9 @@ class ExecutorLoader:
                     embedded_dir = (self.manifests.get("dirs") or {}).get(skill_dir) or {}
                     skill_text = embedded_dir.get("SKILL.md")
                     if skill_text is None:
-                        path = Path(skill_dir)
-                        if not path.is_absolute():
-                            path = self.config_dir / path
-                        skill_text = (path / "SKILL.md").read_text(encoding="utf-8")
+                        skill_text = (self._local_path(skill_dir) / "SKILL.md").read_text(
+                            encoding="utf-8"
+                        )
                     doc = load_skill_manifest(skill_text, dir_key=skill_dir)
                     doc.update({k: v for k, v in entry.items() if k != "dir"})
                     merged = doc
@@ -973,6 +1036,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config", default="")
     parser.add_argument("--profile", default="")
     parser.add_argument("--manifest-root", default="")
+    parser.add_argument(
+        "--overlay-root",
+        default="",
+        help="运行时 overlay 目录（同相对路径覆盖 --manifest-root，新路径即新增单元）",
+    )
     args = parser.parse_args(argv)
     here = Path(__file__).resolve().parent.parent
     config_path = Path(args.config or here / DEFAULT_CONFIG_NAME)
@@ -983,7 +1051,9 @@ def main(argv: list[str] | None = None) -> int:
         manifests=collect_manifest_files(
             text, config_dir=config_path.parent,
             manifest_root=args.manifest_root or here / "harness" / "executor" / "manifests",
+            overlay_root=args.overlay_root,
         ),
+        overlay_dir=args.overlay_root,
     )
     selected = loader.select(args.profile)
     rows = loader.resolve(selected)

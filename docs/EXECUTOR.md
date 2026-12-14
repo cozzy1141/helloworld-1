@@ -365,9 +365,10 @@ bridge exec -backend colab -cwd /work -- 'node --version && pi --version'
 ## 9. 执行端装载器（Phase 1）
 
 `harness/executor_loader.py` 是**框架层**：只读清单、跑 installer、记结果，
-不认识任何具体 agent/mcp/skill 名字。配置在仓库根 `executor.yaml`，
+不认识任何具体 agent/mcp/skill 名字。默认配置在仓库根 `executor.yaml`，
 单元清单在 `harness/executor/manifests/`，都随 bootstrap 嵌入下发；
-租约侧不需要仓库 checkout。
+租约侧不需要仓库 checkout。运行时也可用挂载目录里的配置/manifest overlay
+免发版覆盖，见 §11。
 
 - `default` profile 只装载 `pi` + 必需工件 `pi-acp-pkg`；`claude` / `qoder` /
   `codex` / MCP / skill 都是**可选单元**（`enabled: false` + `enabled_when: explicit`），
@@ -450,3 +451,111 @@ Phase 1 只有 pi 一条真链路；Phase 5 把 agent / MCP / skill 三类单元
 - artifact 载体关闭（`EXECUTOR_ARTIFACTS_ENABLED=0`）时，`artifacts/` 段连清单
   都不下发（`_drop_artifact_manifests`），artifact installer 直接返回 `skipped`，
   避免“禁用了却还带着 sha、只是没执行”。
+
+## 11. 运行时 executor.yaml + manifest overlay（免发版）
+
+2026-12-14 起，执行端配置可以放在**已挂载**的配置目录里编辑，下一条新租约
+即生效，不需要改仓 → 合 beta → 构建镜像 → 重启控制面。
+
+### 11.1 路径与优先级
+
+| 优先级 | 位置 | 说明 |
+|---|---|---|
+| 1（最高） | `COLAB_LEASE_EXECUTOR_CONFIG`（`LeaseConfig.executor_config`） | 显式路径；文件不存在时记 warning 并回退下一级 |
+| 2 | `$COLAB_LAB_CONFIG/executor.yaml` | 默认 `~/.config/colab-lab/executor.yaml`；容器内 `/home/colab/.config/colab-lab/executor.yaml`（该目录已挂载） |
+| 3 | `/app/executor.yaml` | 镜像内烘焙配置（`executor_lease.default_executor_config()`） |
+
+- 三级都没特殊设置、配置目录也没有 `executor.yaml` 时，**行为与之前完全一致**
+  （读镜像配置，无新增文件、无自动写盘）。
+- 只改 profile 仍可用 `COLAB_LEASE_EXECUTOR_PROFILE`；两者可叠加
+  （profile 名来自环境变量，配置内容来自运行时文件）。
+- 模型走 profile 的 `default_model`，本特性不改 profile 语义、不改 loader 单元
+  安装逻辑、不碰 Kaggle bootstrap / 凭据 staging。
+
+### 11.2 manifest overlay
+
+配置目录下的 `executor-manifests/` 是镜像内
+`harness/executor/manifests/` 的 **overlay**：
+
+- 同一相对路径（如 `agents/pi.json`、`mcp/server-filesystem/server.json`、
+  `skills/<name>/SKILL.md`）**overlay 优先**；
+- overlay 里新增的清单路径可被运行时 `executor.yaml` 的 profile 引用，即“新增单元”
+  （skill 目录按整目录覆盖：overlay 目录里有 `SKILL.md` 就用 overlay 的）；
+- overlay 只被**读取**并随 bootstrap 嵌入下发，不会复制进镜像 manifest 路径，
+  也不写回任何镜像/仓库文件。
+
+### 11.3 生效时机（代码证据）
+
+`executor_lease._executor_bundle()` 在**每次** `build_bootstrap()` 时重新读盘：
+新租约认领（`_bootstrap`）与 `restart_serve` 各调用一次，没有进程级缓存
+（无 lru_cache / 无模块级变量）。因此：
+
+- 编辑运行时 `executor.yaml` / overlay → **下一条新租约即生效**，无需重启容器；
+- 已在运行的租约不受影响（配置在 bootstrap 时嵌入该租约的 cell）；
+- 删掉运行时文件 → 下一条新租约立即回到镜像内配置。
+
+控制面日志每次解析都会打一行
+`executor_config_resolved path=… source=env|config-dir|image manifests=… overlay=…`，
+可直接用于回测取证。
+
+### 11.4 非法运行时配置的回退
+
+以下情况**不会**让租约池失败：记一条 `ERROR` 日志
+`executor_config_invalid path=<路径> source=<来源> reason=<异常类型: 原因>`，
+然后回退镜像内 `/app/executor.yaml` + 镜像内 manifest（overlay 同时关闭，避免
+坏 overlay 再次触发）：
+
+- YAML/JSON 解析失败；
+- `default_profile` / `warmup.profiles` 引用不存在的 profile；
+- 配置或 overlay 清单出现凭据字段（`token`/`password`/`secret`/`api_key`/
+  `credential`/`authorization`/`private_key` 等）或 URL 内联密码——loader 的
+  禁凭据校验对运行时路径同样生效；
+- overlay 清单不是合法映射 / skill `SKILL.md` frontmatter 非法。
+
+镜像内配置本身非法时仍按原行为抛错（镜像配置由测试保证合法，不存在回退死循环）。
+该错误目前只落日志（无独立状态面）：`/api/leases` 等现有接口不新增字段。
+
+### 11.5 首次使用：最小步骤
+
+```bash
+# 1) 把镜像内配置复制到已挂载的配置目录（不自动生成，避免意外改变行为）
+docker exec <colab-lab-container> cat /app/executor.yaml \
+  > ~/.config/colab-lab/executor.yaml
+
+# 2) 改 default_profile（示例：从 default 换到 pi-plus）
+$EDITOR ~/.config/colab-lab/executor.yaml    # default_profile: default → pi-plus
+
+# 3) 不改代码/不重启容器，直接起一条新租约；bootstrap 证据行应显示
+#    __EXECUTOR_PROFILE__ pi-plus 且 __EXECUTOR_UNITS__ 含 claude/qoder/codex/mcp/skill
+
+# 4) 回滚：删掉运行时文件（或把 default_profile 改回 default）
+rm ~/.config/colab-lab/executor.yaml
+```
+
+新增/覆盖单元示例（overlay）：
+
+```bash
+mkdir -p ~/.config/colab-lab/executor-manifests/skills/my-skill
+cat > ~/.config/colab-lab/executor-manifests/skills/my-skill/SKILL.md <<'YAML'
+---
+name: my-skill
+description: overlay 新增的 skill 样例
+---
+正文……
+YAML
+# 在运行时 executor.yaml 的某个 profile 里加：
+#   skills:
+#     - dir: skills/my-skill
+#       enabled: true
+```
+
+校验建议：
+`COLAB_LAB_CONFIG=~/.config/colab-lab python3 -m harness.executor_loader --config ~/.config/colab-lab/executor.yaml --overlay-root ~/.config/colab-lab/executor-manifests --profile <name>`
+（离线只打印单元清单，不安装）。
+
+### 11.6 回滚
+
+- 删除 `~/.config/colab-lab/executor.yaml` 与 `executor-manifests/` 即完全回到
+  镜像内配置；
+- 或设 `COLAB_LEASE_EXECUTOR_CONFIG=/app/executor.yaml` 强制走镜像配置
+  （显式路径优先级最高）。

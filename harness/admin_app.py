@@ -427,6 +427,9 @@ class App:
             # 执行端 loader profile：默认空 -> executor.yaml 的 default_profile；
             # 显式设置可用自定义 profile（凭据仍不进配置，只走 staged/piauth）。
             executor_profile=config.lease_executor_profile(),
+            # 运行时 executor.yaml 路径：空 -> 配置目录（已挂载）优先，
+            # 再回退镜像内 /app/executor.yaml；改文件对下一条新租约生效。
+            executor_config=config.lease_executor_config(),
             state_file=str(Path(lease_state_file).expanduser()) if lease_state_file else "",
             bootstrap_blocking=str(os.environ.get("BRIDGE_BOOTSTRAP_BLOCKING", "0")).lower()
             in ("1", "true", "yes", "on"),
