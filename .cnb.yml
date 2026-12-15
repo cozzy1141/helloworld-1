@@ -13,7 +13,7 @@
 
 # ---------------------------------------------------------------------------
 # docker.yml：main push / v* tag_push 构建并推 GHCR；PR 只构建不推。
-# 3 个目标 relay/executor/control（CNB 无 matrix，按原顺序循环三次 --target）。
+# 3 个目标 control/relay/executor（CNB 无 matrix，control 优先发布，再循环构建其余 --target）。
 # a2a-server 目标故意不构建：docker.yml 不构建它。
 # ---------------------------------------------------------------------------
 main:
@@ -55,7 +55,7 @@ main:
             VERSION="$SHORT7"
             echo "$GHCR_PAT" | docker login ghcr.io -u stickland1101 --password-stdin
             FAILED_TARGETS=""
-            for target in relay executor control; do
+            for target in control relay executor; do
               IMAGE="ghcr.io/stickland1101/bridge-${target}"
               EXTRA_TAG=""
               # 三目标共享 Go 构建缓存：前两个目标只读缓存，最后一个目标写缓存，
@@ -64,7 +64,7 @@ main:
               # 推送证明可写），不依赖单独的 bridge:buildcache 包。
               CACHE_TO=""
               case "$target" in
-                control) CACHE_TO="--cache-to type=registry,ref=ghcr.io/stickland1101/bridge-control:buildcache,mode=max" ;;
+                executor) CACHE_TO="--cache-to type=registry,ref=ghcr.io/stickland1101/bridge-control:buildcache,mode=max" ;;
               esac
               if [ "${CNB_IS_TAG:-}" = "true" ]; then
                 VERSION=$(printf '%s' "$CNB_BRANCH" | sed 's/^v//')
@@ -173,7 +173,7 @@ main:
             VERSION="$SHORT7"
             # PR 不登录 GHCR、不 push；cache-from 为只读 registry 缓存。
             FAILED_TARGETS=""
-            for target in relay executor control; do
+            for target in control relay executor; do
               IMAGE="ghcr.io/stickland1101/bridge-${target}"
               EXTRA_TAG=""
               if [ "${CNB_IS_TAG:-}" = "true" ]; then
@@ -249,13 +249,13 @@ main:
             VERSION=$(printf '%s' "$CNB_BRANCH" | sed 's/^v//')
             echo "$GHCR_PAT" | docker login ghcr.io -u stickland1101 --password-stdin
             FAILED_TARGETS=""
-            for target in relay executor control; do
+            for target in control relay executor; do
               IMAGE="ghcr.io/stickland1101/bridge-${target}"
               # 三目标共享 Go 构建缓存：前两个目标只读缓存，最后一个目标写缓存；
               # 缓存标签固定在 bridge-control:buildcache（公开可读且可写）。
               CACHE_TO=""
               case "$target" in
-                control) CACHE_TO="--cache-to type=registry,ref=ghcr.io/stickland1101/bridge-control:buildcache,mode=max" ;;
+                executor) CACHE_TO="--cache-to type=registry,ref=ghcr.io/stickland1101/bridge-control:buildcache,mode=max" ;;
               esac
               # `if` 条件里的命令不受 set -e 影响：单个 target 失败也继续构建其余两个。
               if docker buildx build \
