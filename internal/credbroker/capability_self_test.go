@@ -257,3 +257,64 @@ func TestCapabilitySelfMergeGrantCoordinatesVisible(t *testing.T) {
 		}
 	})
 }
+
+func TestCapabilitySelfAIKeyViaXAPIKeyNoStoreNoSecrets(t *testing.T) {
+	store := newTestStore(t)
+	key, cap := issue(t, store, IssueInput{
+		Kind: KindAI, Trace: "tr-self-ai", Lane: "lane-ai", TTL: time.Hour,
+		Grants: []Grant{{
+			Entry: "ai/test", Ops: []string{OpChat},
+			Models: []string{"gpt-*"}, QuotaTokens: 100,
+		}},
+	})
+	srv := capabilitySelfServer(t, store)
+
+	req, err := http.NewRequest(http.MethodGet, srv.URL+DataPathPrefix+"/v1/capability/self", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Api-Key", key)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("self = %d %s, want 200", resp.StatusCode, body)
+	}
+	if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", got)
+	}
+	if got := resp.Header.Get("Content-Type"); got != "application/json" {
+		t.Fatalf("Content-Type = %q, want application/json", got)
+	}
+	var out capabilitySelfResponse
+	if err := json.Unmarshal(body, &out); err != nil {
+		t.Fatalf("decode: %v (%s)", err, body)
+	}
+	if out.ID != cap.ID || out.Kind != KindAI || out.Lane != "lane-ai" {
+		t.Fatalf("unexpected identity: %+v", out)
+	}
+	if len(out.Grants) != 1 || out.Grants[0].Entry != "ai/test" ||
+		len(out.Grants[0].Models) != 1 || out.Grants[0].Models[0] != "gpt-*" ||
+		out.Grants[0].QuotaTokens != 100 || out.Grants[0].GrantType != "standard" {
+		t.Fatalf("unexpected AI grant coordinates: %+v", out.Grants)
+	}
+	for _, forbidden := range []string{
+		key, cap.TokenSHA256, "token_sha256",
+		capabilitySelfSecretSentinel, "CAPABILITY_SELF_UPSTREAM_SECRET",
+	} {
+		if strings.Contains(string(body), forbidden) {
+			t.Fatalf("body leaks %q: %s", forbidden, body)
+		}
+	}
+
+	// Basic auth also accepts AI capability keys (same helper shape as git).
+	basic := "Basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:"+key))
+	if code, body := capabilitySelfGet(t, srv.URL+"/v1/capability/self", basic); code != http.StatusOK {
+		t.Fatalf("Basic AI key = %d %s, want 200", code, body)
+	} else if strings.Contains(body, key) || strings.Contains(body, cap.TokenSHA256) {
+		t.Fatalf("Basic response leaks token/hash: %s", body)
+	}
+}
