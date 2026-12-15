@@ -5176,14 +5176,18 @@ def make_server(
 
 
 def check_optional_deps() -> dict[str, str]:
-    """启动自检：OAuth 登录链与 rclone 是否可用。返回 {依赖名: 版本或缺失原因}。
+    """启动自检：OAuth 登录链、rclone 与 Go 工具链是否可用。返回 {依赖名: 版本或缺失原因}。
 
     OAuth 只在发起/完成授权时才用，缺失不阻止后台启动（口令登录仍可用），
     但 oauth_start/oauth_finish 会在调用时报出带安装指引的 RuntimeError。
-    rclone 只在 vault 备份时用，最低 1.60。
+    rclone 只在 vault 备份时用，最低 1.60。Go 只在租约里跑 bridge 的
+    go test 时用（EXECUTOR-GO-TOOLCHAIN-0118）：doctor 报版本或 missing，
+    缺失只降级告警、不阻止后台启动（bootstrap 的 __BRIDGE_GO__ 证据行
+    是租约侧口径，这里是管理面镜像的同一探测）。
     """
     import importlib.metadata
     import importlib.util
+    import shutil
     import subprocess
 
     # 注意：只探测、不 import。OAuth 模块是懒加载的（只在发起/完成授权时
@@ -5208,6 +5212,16 @@ def check_optional_deps() -> dict[str, str]:
         out["rclone"] = first or f"missing (rc={r.returncode})"
     except (OSError, subprocess.SubprocessError) as exc:
         out["rclone"] = f"missing ({exc})"
+    go_bin = shutil.which("go")
+    if go_bin is None:
+        out["go"] = "missing (not on PATH)"
+    else:
+        try:
+            r = subprocess.run([go_bin, "version"], capture_output=True, text=True, timeout=10)
+            first = (r.stdout or "").splitlines()[0] if r.returncode == 0 else ""
+            out["go"] = first or f"missing (rc={r.returncode})"
+        except (OSError, subprocess.SubprocessError) as exc:
+            out["go"] = f"missing ({exc})"
     return out
 
 
