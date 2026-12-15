@@ -118,14 +118,17 @@ func (g *GitRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		// upload-pack POST bodies carry the want/have negotiation and are
 		// forwarded verbatim — with one exception: git gzip-compresses large
-		// bodies (Content-Encoding: gzip), which is exactly what a batch
-		// promisor fetch on checkout of a tree:0/blob:none partial clone
-		// produces (thousands of wants). upstreamRequest deliberately does
-		// not forward Content-Encoding, so forwarding the compressed bytes
-		// would make the upstream parse gzip as pkt-lines (HTTP 400,
-		// "expected 'packfile'" on the client; single-blob fetches are small
-		// enough to stay uncompressed and used to work). Decode here, the
-		// same way readPushBody already does for receive-pack, and refuse
+		// bodies (Content-Encoding: gzip). Two shapes cross the compression
+		// threshold: a batch promisor fetch on checkout of a tree:0/blob:none
+		// partial clone (thousands of wants), and the ls-refs listing a
+		// multi-refspec fetch sends first (one prefix line per requested
+		// ref; dozens of long branch names are enough). upstreamRequest
+		// deliberately does not forward Content-Encoding, so forwarding the
+		// compressed bytes would make the upstream parse gzip as pkt-lines
+		// (HTTP 400, "expected 'packfile'" for fetch and "expected flush
+		// after ref listing" for ls-refs on the client; single-refspec/small
+		// bodies stay uncompressed and used to work). Decode here, the same
+		// way readPushBody already does for receive-pack, and refuse
 		// encodings we cannot decode instead of forwarding them blind.
 		body, err := io.ReadAll(io.LimitReader(r.Body, maxPushBody+1))
 		if err != nil || len(body) > maxPushBody {
@@ -895,30 +898,64 @@ func dropPktCapabilities(raw []byte, drop ...string) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
+// gunzipBody decodes one gzip layer, bounded by the POC buffer limit.
+func gunzipBody(raw []byte, what string) ([]byte, *Denial) {
+	zr, err := gzip.NewReader(bytes.NewReader(raw))
+	if err != nil {
+		return nil, &Denial{Code: CodeBadRequest, Hint: "gzip " + what + " body unreadable"}
+	}
+	defer zr.Close()
+	plain, err := io.ReadAll(io.LimitReader(zr, maxPushBody+1))
+	if err != nil {
+		return nil, &Denial{Code: CodeBadRequest, Hint: "gzip " + what + " body unreadable"}
+	}
+	if len(plain) > maxPushBody {
+		return nil, &Denial{Code: CodeBadRequest, Hint: "gzip " + what + " body exceeds the POC buffer limit"}
+	}
+	return plain, nil
+}
+
 // decodeRequestBody transparently gunzips a compressed request body.
 // `what` only flavours the denial hints ("push" / "upload-pack"). A body we
 // cannot decode is refused, never forwarded blind.
+//
+// Content-Encoding may arrive as a comma-separated list (applied in listed
+// order, so decoded in reverse); git/curl send a single "gzip". If no
+// encoding is declared but the body starts with the gzip magic, decode it
+// anyway: both upload-pack and receive-pack bodies start with an ASCII
+// pkt-line length, so 0x1f 0x8b can never be a legitimate plain body, and an
+// ingress that strips the header (observed in front of the production
+// broker, where a gzipped ls-refs body draws HTTP 400 "expected flush after
+// ref listing" upstream) must not turn into a blind forward of compressed
+// bytes. A corrupt gzip stream behind the magic is a clear local 400.
 func decodeRequestBody(raw []byte, encoding, what string) ([]byte, *Denial) {
-	switch strings.ToLower(strings.TrimSpace(encoding)) {
-	case "", "identity":
-		return raw, nil
-	case "gzip":
-		zr, err := gzip.NewReader(bytes.NewReader(raw))
-		if err != nil {
-			return nil, &Denial{Code: CodeBadRequest, Hint: "gzip " + what + " body unreadable"}
+	var tokens []string
+	for _, tok := range strings.Split(encoding, ",") {
+		if tok = strings.ToLower(strings.TrimSpace(tok)); tok != "" {
+			tokens = append(tokens, tok)
 		}
-		defer zr.Close()
-		plain, err := io.ReadAll(io.LimitReader(zr, maxPushBody+1))
-		if err != nil {
-			return nil, &Denial{Code: CodeBadRequest, Hint: "gzip " + what + " body unreadable"}
-		}
-		if len(plain) > maxPushBody {
-			return nil, &Denial{Code: CodeBadRequest, Hint: "gzip " + what + " body exceeds the POC buffer limit"}
-		}
-		return plain, nil
-	default:
-		return nil, &Denial{Code: CodeBadRequest, Hint: "unsupported Content-Encoding"}
 	}
+	if len(tokens) == 0 {
+		if len(raw) >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
+			return gunzipBody(raw, what)
+		}
+		return raw, nil
+	}
+	body := raw
+	for i := len(tokens) - 1; i >= 0; i-- {
+		switch tokens[i] {
+		case "identity":
+		case "gzip", "x-gzip":
+			plain, d := gunzipBody(body, what)
+			if d != nil {
+				return nil, d
+			}
+			body = plain
+		default:
+			return nil, &Denial{Code: CodeBadRequest, Hint: "unsupported Content-Encoding"}
+		}
+	}
+	return body, nil
 }
 
 // readPushBody buffers the receive-pack request, transparently gunzipping a
