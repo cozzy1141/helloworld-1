@@ -43,6 +43,9 @@ func NewLeaseClient(socket string) (*LeaseClient, error) {
 	if !strings.HasPrefix(socket, "/") {
 		return nil, fmt.Errorf("cred-lease: admin socket must be an absolute path")
 	}
+	if err := checkUnixSocketPath(socket); err != nil {
+		return nil, fmt.Errorf("cred-lease: %w", err)
+	}
 	fi, err := os.Lstat(socket)
 	if err != nil {
 		return nil, fmt.Errorf("cred-lease: admin socket: %w", err)

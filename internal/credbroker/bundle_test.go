@@ -93,9 +93,13 @@ func TestBundlePushOffByDefault(t *testing.T) {
 
 func TestConfigBundlePushDefaults(t *testing.T) {
 	dir := t.TempDir()
+	// The admin socket is never bound in this test; a fixed short literal
+	// keeps config validation independent of the (possibly very long)
+	// $TMPDIR-derived dir, whose join would exceed the sun_path limit.
+	sockPath := "/tmp/a.sock"
 	base := `{"admin_socket":%q,"state_dir":%q,"entries":[]}`
 	path := filepath.Join(dir, "cfg.json")
-	if err := os.WriteFile(path, []byte(fmt.Sprintf(base, filepath.Join(dir, "a.sock"), dir)), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(fmt.Sprintf(base, sockPath, dir)), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := LoadConfig(path)
@@ -109,7 +113,7 @@ func TestConfigBundlePushDefaults(t *testing.T) {
 		t.Fatalf("bundle_max_bytes must stay 0 when the plane is off, got %d", cfg.BundleMaxBytes)
 	}
 
-	on := fmt.Sprintf(`{"admin_socket":%q,"state_dir":%q,"bundle_push":true,"entries":[]}`, filepath.Join(dir, "a.sock"), dir)
+	on := fmt.Sprintf(`{"admin_socket":%q,"state_dir":%q,"bundle_push":true,"entries":[]}`, sockPath, dir)
 	if err := os.WriteFile(path, []byte(on), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -123,9 +127,9 @@ func TestConfigBundlePushDefaults(t *testing.T) {
 
 	for name, doc := range map[string]string{
 		"above ceiling": fmt.Sprintf(`{"admin_socket":%q,"state_dir":%q,"bundle_push":true,"bundle_max_bytes":%d,"entries":[]}`,
-			filepath.Join(dir, "a.sock"), dir, HardBundleMaxBytes+1),
+			sockPath, dir, HardBundleMaxBytes+1),
 		"negative": fmt.Sprintf(`{"admin_socket":%q,"state_dir":%q,"bundle_max_bytes":-1,"entries":[]}`,
-			filepath.Join(dir, "a.sock"), dir),
+			sockPath, dir),
 	} {
 		if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
 			t.Fatal(err)

@@ -11,6 +11,25 @@ import (
 	"time"
 )
 
+// shortSocketDir returns a short directory for unix socket files. A socket
+// path must fit sockaddr_un.sun_path (107 bytes on Linux), but t.TempDir()
+// honours $TMPDIR, which may itself be longer than that — net.Listen then
+// fails with "bind: invalid argument" through no fault of the code under
+// test. Regular files (audit logs, stores) stay in t.TempDir(); only socket
+// paths need the short prefix, so tests put sockets here and everything
+// else in t.TempDir().
+func shortSocketDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "b-sock-*")
+	if err != nil {
+		// No /tmp (non-Linux dev box): fall back to the test temp dir; the
+		// socket tests skip or fail exactly as they did before.
+		return t.TempDir()
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
 // newDispatchHarness starts the real admin plane on a unix socket, so the tests
 // exercise the same issue/renew/revoke path acp-remote uses (no direct Store
 // shortcut).
@@ -26,7 +45,7 @@ func newDispatchHarness(t *testing.T) (*AdminClient, *Store, *AuditLog, string) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	sock := filepath.Join(dir, "admin.sock")
+	sock := filepath.Join(shortSocketDir(t), "admin.sock")
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
 		t.Fatal(err)

@@ -58,6 +58,11 @@ func (c *AdminClient) post(ctx context.Context, path string, in, out any) error 
 	if c == nil || strings.TrimSpace(c.socket) == "" {
 		return fmt.Errorf("cred-dispatch: admin socket is not configured")
 	}
+	// NewAdminClient has no error return, so the sun_path limit is enforced
+	// here, at the dial site, rather than at construction.
+	if err := checkUnixSocketPath(c.socket); err != nil {
+		return fmt.Errorf("cred-dispatch: %w", err)
+	}
 	raw, err := json.Marshal(in)
 	if err != nil {
 		return fmt.Errorf("cred-dispatch: marshal request: %w", err)
