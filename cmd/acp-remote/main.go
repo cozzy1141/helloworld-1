@@ -974,6 +974,17 @@ func checkStartupDispatch(cfg *acpConfig, dispID string, verbose bool) (bool, in
 			Agent: cfg.agent, WorkingDir: cfg.remoteCwd,
 			Detail: fmt.Sprintf("已有进行中的派发 dispatch_id=%s trace=%s seq=%d", st.DispatchID, st.Trace, st.Seq),
 		})
+		// ledger duplicate 行之外补任务记录：runner 还没建，这条拒绝原先只
+		// 在 stderr/ledger 里有，tasks.jsonl 按 trace 查不到、也无 error_code。
+		if cfg.tasksPath != "" {
+			now := tasklog.NowMS()
+			_ = tasklog.Append(cfg.tasksPath, tasklog.Record{
+				Phase: "end", Trace: cfg.trace, Kind: "acp", Agent: cfg.agent, Cwd: cfg.remoteCwd,
+				StartedAt: now, EndedAt: now, ExitCode: 2,
+				Error:     fmt.Sprintf("已有进行中的派发 dispatch_id=%s trace=%s", st.DispatchID, st.Trace),
+				ErrorCode: "dispatch_duplicate", DispatchID: dispID,
+			})
+		}
 		fmt.Fprintf(os.Stderr, "acp-remote: 拒绝派发：该任务已有进行中的派发 dispatch_id=%s trace=%s（trace=%s）\n",
 			dispID, st.Trace, cfg.trace)
 		return true, 2
@@ -2323,21 +2334,70 @@ func (r *acpRunner) pullWorkspace(c *client.Client) {
 	}
 }
 
+// recordEarlySpawnFailure 给 runner/IO 建起来之前的早期 spawn-gate 终局
+// 留痕：写一条 phase=end 的任务记录（带 error_code）并打一行结构化
+// SPAWN-GATE-FAIL stderr。5245（bbba6d4）已把凭据面两步改走
+// handleStepError，但 loadAcpConfig/collectAcpEnv/capability-only 校验/
+// pin 解析这几处仍在 newAcpRunner+setupIO 之前裸 return，codeg 只看到
+// EOF 记成 cancelled 空壳，任务历史里连原因码都没有。写盘失败 fail-open
+// （stderr 行仍在），不改变原退出码与 fatal 文案（调用方照常返回）。
+// tasks 路径口径与 loadAcpConfig/runner 一致：off/0 关闭、cfg 已归一化时
+// 以 cfg.tasksPath 为准。
+func recordEarlySpawnFailure(f *acpFlags, cfg *acpConfig, errCode string, exitCode int, err error) tasklog.Record {
+	if f == nil {
+		f = &acpFlags{}
+	}
+	trace := strings.TrimSpace(f.traceFlag)
+	tasksPath := strings.TrimSpace(f.tasksFlag)
+	if tasksPath == "off" || tasksPath == "0" {
+		tasksPath = ""
+	}
+	agent := agentFromAdapter(f.adapter)
+	cwd := strings.TrimSpace(f.cwd)
+	if cfg != nil {
+		trace = cfg.trace
+		tasksPath = cfg.tasksPath
+		agent = cfg.agent
+		cwd = cfg.remoteCwd
+	}
+	if trace == "" {
+		trace = preflight.NewTraceID()
+	}
+	now := tasklog.NowMS()
+	rec := tasklog.Record{
+		Phase: "end", Trace: trace, Kind: "acp", Agent: agent, Cwd: cwd,
+		StartedAt: now, EndedAt: now, ExitCode: exitCode,
+		Error: err.Error(), ErrorCode: errCode,
+	}
+	if f.adapter != "" {
+		rec.Adapter = filepath.Base(f.adapter)
+	}
+	if tasksPath != "" {
+		_ = tasklog.Append(tasksPath, rec)
+	}
+	fmt.Fprintf(os.Stderr, "[acp-remote] SPAWN-GATE-FAIL trace=%s error_code=%s exit=%d err=%s\n",
+		trace, errCode, exitCode, redactSecrets(err.Error()))
+	return rec
+}
+
 // runAcp 是 main 的可测试主体。返回进程退出码；fatalMsg 非空时调用方
 // 用 fail() 打印并以 1 退出（与原来 fatal() 的文案一致）。
 func runAcp(f *acpFlags) (code int, fatalMsg string) {
 	cfg, err := loadAcpConfig(f)
 	if err != nil {
+		recordEarlySpawnFailure(f, nil, "config_load_failed", 1, err)
 		return 1, err.Error()
 	}
 	envPairs, err := collectAcpEnv(f, cfg.trace)
 	if err != nil {
+		recordEarlySpawnFailure(f, cfg, "env_collect_failed", 1, err)
 		return 1, err.Error()
 	}
 	// Validate after the env file is parsed: capability-only may live only in
 	// the 0600 file (the production rotation shape), so os.Getenv alone would
 	// silently bypass the fail-closed startup check.
 	if err := validateCapabilityOnlyEnv(f.lookupEnv); err != nil {
+		recordEarlySpawnFailure(f, cfg, "capability_only_invalid", 1, err)
 		return 1, err.Error()
 	}
 	// A-v1 启动时 dispatch 检查（preflight 之前）：只有显式
@@ -2364,6 +2424,7 @@ func runAcp(f *acpFlags) (code int, fatalMsg string) {
 		ExecutorsDir: filepath.Join(filepath.Dir(f.cfgPath), "executors")}
 	// PIN-1：flag/env 填充 pin 字段（flag 优先于 env，见 resolvePinOptions）。
 	if pinLease, pinMode, pinAffinity, perr := resolvePinOptions(f); perr != nil {
+		recordEarlySpawnFailure(f, cfg, "pin_options_invalid", 1, perr)
 		return 1, perr.Error()
 	} else if pinLease.Valid() || strings.TrimSpace(f.pinMode) != "" {
 		opts.PinLease = pinLease
@@ -2522,7 +2583,15 @@ func (r *acpRunner) noTargets(rejected string) (int, string) {
 		return code, ""
 	}
 	msg := fmt.Sprintf("无可用远端后端：%s（trace=%s）", rejected, r.cfg.trace)
-	r.endTask(1, msg)
+	// 与 handleStepError 终局同款落盘（5245 补齐凭据面时漏了这条）：回给
+	// codeg 显式错误帧（含冷启动窗口未答握手请求的 drain）、任务记录带
+	// error_code，而不是只写 endTask 空码后 EOF 成 cancelled 空壳。
+	// 延迟绑定模式不走这里的终局语义（预算耗尽由 queueExhausted 回显式
+	// 错误），故只在非 defer 时 surfaceFatal；本地回退分支不变。
+	if !r.deferHandshakeOn() {
+		r.surfaceFatal("no_available_backend", "", msg)
+	}
+	r.endTaskWithCode(1, msg, "no_available_backend")
 	return 1, msg
 }
 
@@ -2916,7 +2985,10 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		r.logf("DISPATCH-DEFER-ALLFAILED trace=%s %s", r.cfg.trace, msg)
 		return 1, msg
 	}
-	r.endTask(1, msg)
+	// 防御性终局（正常路径各步已在循环内显式终局）：与 noTargets 同款，
+	// surfaceFatal 回错误帧 + endTaskWithCode 带码落盘，不静默 EOF。
+	r.surfaceFatal("all_backends_unavailable", "", msg)
+	r.endTaskWithCode(1, msg, "all_backends_unavailable")
 	return 1, msg
 }
 
