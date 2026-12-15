@@ -367,7 +367,8 @@ func liveFromConnections(conns []sched.CodegConnection, id string) []liveSession
 }
 
 // liveFromTranscripts 补 list 的漏报：最后一条记录不是 turn_end 且文件仍新鲜，
-// 说明这一轮还没结束。
+// 说明这一轮还没结束。`.jsonl.gz` 是保留治理（deploy/transcript-retention.py）
+// 的已结算归档，绝不判活——与 keeper 的判活契约一致（归档存在=已结算）。
 func liveFromTranscripts(dir string, now time.Time, staleAfter time.Duration) ([]liveSession, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -378,7 +379,9 @@ func liveFromTranscripts(dir string, now time.Time, staleAfter time.Duration) ([
 	}
 	var out []liveSession
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
+		// .jsonl.gz 已结算归档绝不判活（后缀检查本就跳过，这里显式写明契约，
+		// 防日后改后缀判断时无意把归档当活会话）。
+		if e.IsDir() || strings.HasSuffix(e.Name(), ".jsonl.gz") || !strings.HasSuffix(e.Name(), ".jsonl") {
 			continue
 		}
 		p := filepath.Join(dir, e.Name())

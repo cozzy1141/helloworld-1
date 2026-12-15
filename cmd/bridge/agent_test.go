@@ -750,6 +750,31 @@ func writeTranscript(t *testing.T, deps *agentDeps, agentID, sessionID string, l
 	return p
 }
 
+// TestLiveFromTranscriptsIgnoresGzipArchive：保留治理契约——新鲜的
+// .jsonl.gz（已结算归档）绝不判活；同尾巴的明文 .jsonl 仍判活（对照组）。
+func TestLiveFromTranscriptsIgnoresGzipArchive(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	midTurn := []byte(`{"k":"update","p":{"sessionUpdate":"agent_message_chunk"}}` + "\n")
+	plain := filepath.Join(dir, "live-plain.jsonl")
+	archived := filepath.Join(dir, "archived.jsonl.gz")
+	for _, p := range []string{plain, archived} {
+		if err := os.WriteFile(p, midTurn, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, now, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	live, err := liveFromTranscripts(dir, now, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(live) != 1 || live[0].ID != "live-plain" {
+		t.Fatalf("只应判活明文会话，got %+v", live)
+	}
+}
+
 func contains(list []string, want string) bool {
 	for _, v := range list {
 		if v == want {
