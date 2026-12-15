@@ -219,7 +219,18 @@ FAIL 行: 0
 real 3m52.486s
 ```
 
-结论：`5743d03` 上测试通过，无 FAIL；本报告只新增文档，不改变 Go 源码/测试。
+4. 会话迁移后复核（2026-12-15T21:39Z，分支 `a880706`，工作树从远端重建）：
+
+```text
+$ go test -count=1 -p=2 ./internal/lanequeue ./internal/dash ./cmd/bridge
+ok  github.com/stickland1101/bridge/internal/lanequeue  0.239s
+ok  github.com/stickland1101/bridge/internal/dash       9.503s
+ok  github.com/stickland1101/bridge/cmd/bridge          24.861s
+RC=0
+real 2m16.996s
+```
+
+结论：`5743d03` 上测试通过，无 FAIL；迁移后复核 `RC=0`。本报告只新增文档，不改变 Go 源码/测试。
 
 ## 7. 远端 `ls-remote` 验证
 
