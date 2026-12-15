@@ -367,7 +367,7 @@ func probeableMCPServers(servers []mcpServerConfig, wrappers ...string) (probe, 
 	return probe, skipped
 }
 
-// mcpReadyGate 在放行一行 session/new 之前做就绪探活；无 MCP server、
+// mcpReadyGate 在放行一行 session/new（新建）或 session/load（恢复）之前做就绪探活；无 MCP server、
 // 已关闭门、或无活动执行端时放行（本地回退没有远端可探）。
 func (r *acpRunner) mcpReadyGate(raw []byte) error {
 	if mcpReadyGateDisabled() {
@@ -408,7 +408,7 @@ func (r *acpRunner) mcpReadyGate(raw []byte) error {
 	return nil
 }
 
-// rejectSessionNew 把 session/new 的 id 原样带回一条 JSON-RPC 错误响应，
+// rejectSessionNew 把 session/new 或 session/load 的 id 原样带回一条 JSON-RPC 错误响应，
 // 明确告诉客户端 MCP initialize 未就绪；调用方随后丢弃原始行（不转发）。
 func (r *acpRunner) rejectSessionNew(raw []byte, cause error) {
 	var msg struct {

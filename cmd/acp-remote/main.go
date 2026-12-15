@@ -2054,7 +2054,7 @@ func (r *acpRunner) setupIO(stdin io.Reader, stdout io.Writer) {
 		// MCP 改写预览：只按原始行算一遍留日志（哪个 server/字段/旧值→新值），
 		// 不消费结果。真正转发的行在 pathrewrite 之后由 Transform 幂等改写；
 		// 这样 pathrewrite 先改掉 command/args/cwd 时，日志仍能看到原始值。
-		if bytes.Contains(line, []byte("session/new")) {
+		if bytes.Contains(line, []byte("session/new")) || bytes.Contains(line, []byte(`"session/load"`)) {
 			eff, _ := r.mcpWrapperEffective.Load().(string)
 			_, _ = rewriteMCPServers(line, r.mcpPathMap, r.mcpCanonical, eff, r.logf)
 		}
@@ -2089,8 +2089,10 @@ func (r *acpRunner) setupIO(stdin io.Reader, stdout io.Writer) {
 	// MCP 改写（mcp.json 全量路径）：command/args/cwd/env 里的控制面绝对
 	// 路径按 path_map 改为运行时路径；wrapper 生效时再做 codeg-mcp basename
 	// 替换。wrapper 未生效也要做路径改写（Pi 原生 MCP 不经过 wrapper）。
-	// 随后在 session/new 放行前做 initialize 就绪门：失败回一条 JSON-RPC
-	// 错误并丢弃该行，绝不静默退回 bash。
+	// session/new 与 session/load（恢复）都要改写+过就绪门：恢复只放行
+	// 原文件、不改写时，远端 adapter 拿控制面路径起不了 codeg-mcp，恢复后
+	// 工具清单没有 lane_notify、模型落回 bash（5242/5244）。就绪门失败回
+	// 一条 JSON-RPC 错误并丢弃该行，绝不静默退回 bash。
 	r.mcpWrapperEffective.Store("")
 	rwReader.Transform = func(line []byte) []byte {
 		// HIB-WAKE-FIX：session/load 先保证 Pi 上下文可恢复；推不到就回
@@ -2106,12 +2108,18 @@ func (r *acpRunner) setupIO(stdin io.Reader, stdout io.Writer) {
 		if changed > 0 {
 			line = out
 		}
-		if bytes.Contains(line, []byte("session/new")) && !r.deferHandshakeOn() {
+		isLoad := bytes.Contains(line, []byte(`"session/load"`))
+		if (bytes.Contains(line, []byte("session/new")) || isLoad) && !r.deferHandshakeOn() {
 			// 延迟绑定：session/new 已经由本地应答，且绑定后从 session/new 之后
 			// 重放，这一行根本不会发给 adapter，不需要走 MCP 就绪门（排队期也
-			// 没有 client 可探；MCP 配置在 session/load 里原样下发）。
+			// 没有 client 可探；MCP 配置在绑定时的 session/load 里下发，届时已
+			// 按目标租约的生效 wrapper 重写，见 migrate.go takeoverMCP）。
 			if err := r.mcpReadyGate(line); err != nil {
-				r.rejectSessionNew(line, err)
+				if isLoad && !bytes.Contains(line, []byte("session/new")) {
+					r.rejectRequest(line, -32603, "MCP initialize not ready: "+err.Error())
+				} else {
+					r.rejectSessionNew(line, err)
+				}
 				return []byte{}
 			}
 		}
