@@ -157,6 +157,14 @@ func (s *Store) Issue(in IssueInput) (string, *Capability, error) {
 			return "", nil, err
 		}
 	}
+	if kind == KindGit {
+		repo := strings.TrimSpace(in.Repo)
+		if repo != "" {
+			if err := validateRepoBinding(repo); err != nil {
+				return "", nil, fmt.Errorf("cred-broker: %w", err)
+			}
+		}
+	}
 	// An AI virtual key is per-lane by construction; without a lane the
 	// quota could not be attributed to anything. A generic capability is
 	// per-lane for the same reason: the injection may only be redeemed by the

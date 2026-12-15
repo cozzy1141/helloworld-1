@@ -147,8 +147,11 @@ func (s LeaseSpec) Validate(entries map[string]Entry) error {
 	if strings.ContainsAny(s.Lane, " \t\r\n/") {
 		return fmt.Errorf("cred-lease: lane id %q contains a forbidden character", s.Lane)
 	}
-	if strings.Contains(s.Repo, "..") {
-		return fmt.Errorf("cred-lease: repo %q contains a traversal segment", s.Repo)
+	repo := strings.TrimSpace(s.Repo)
+	if repo != "" {
+		if err := validateRepoBinding(repo); err != nil {
+			return fmt.Errorf("cred-lease: %w", err)
+		}
 	}
 	if len(s.Grants) == 0 {
 		return fmt.Errorf("cred-lease: no grants declared")
@@ -160,7 +163,7 @@ func (s LeaseSpec) Validate(entries map[string]Entry) error {
 	if err != nil {
 		return err
 	}
-	if kind == KindGit && strings.TrimSpace(s.Repo) == "" {
+	if kind == KindGit && repo == "" {
 		return fmt.Errorf("cred-lease: git capability needs a repo binding")
 	}
 

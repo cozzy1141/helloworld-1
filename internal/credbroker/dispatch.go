@@ -109,7 +109,13 @@ func (s DispatchSpec) validate(leaseDerivation bool) error {
 			}
 		}
 	}
-	if kind == KindGit && !leaseDerivation && strings.TrimSpace(s.Repo) == "" {
+	repo := strings.TrimSpace(s.Repo)
+	if repo != "" {
+		if err := validateRepoBinding(repo); err != nil {
+			return fmt.Errorf("cred-dispatch: %w", err)
+		}
+	}
+	if kind == KindGit && !leaseDerivation && repo == "" {
 		// Lease derivation inherits the repo binding from the parent lease; a
 		// declaration is not allowed to widen or replace it.
 		return fmt.Errorf("cred-dispatch: git capability needs a repo binding")
