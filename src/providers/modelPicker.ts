@@ -359,6 +359,48 @@ export function withoutPinnedVariants(
   return result;
 }
 
+/**
+ * Drop a whole canonical group when any of its variants is already shown in a
+ * shortcut area (recents/favourites), so the same model never renders twice.
+ * The input array/objects are left untouched.
+ */
+export function withoutShortcutGroups(
+  groups: readonly ModelGroup[],
+  shortcutKeys: readonly string[],
+): ModelGroup[] {
+  const shortcuts = new Set(shortcutKeys);
+  if (shortcuts.size === 0) return groups.slice();
+  return groups.filter((group) => !group.variants.some((variant) => shortcuts.has(entryKey(variant))));
+}
+
+/** Canonical group key for an entry, or its own key when it is not in `groups`. */
+export function groupKeyForEntry(
+  groups: readonly ModelGroup[],
+  entry: Pick<PickerEntry, "provider" | "id">,
+): string {
+  const key = entryKey(entry);
+  for (const group of groups) {
+    if (group.variants.some((variant) => entryKey(variant) === key)) return group.key;
+  }
+  return key;
+}
+
+/** Keep only the first entry per canonical model group, preserving order. */
+export function dedupeEntriesByGroup(
+  groups: readonly ModelGroup[],
+  entries: readonly PickerEntry[],
+): PickerEntry[] {
+  const seen = new Set<string>();
+  const result: PickerEntry[] = [];
+  for (const entry of entries) {
+    const groupKey = groupKeyForEntry(groups, entry);
+    if (seen.has(groupKey)) continue;
+    seen.add(groupKey);
+    result.push(entry);
+  }
+  return result;
+}
+
 export function entryMatchesQuery(entry: PickerEntry, query: string): boolean {
   const tokens = queryTokens(query);
   if (tokens.length === 0) return true;

@@ -78,8 +78,10 @@ import {
   autoPinEntries,
   autoPinMatchesQuery,
   buildModelGroups,
+  dedupeEntriesByGroup,
   entryMatchesQuery,
   filterModelGroups,
+  groupKeyForEntry,
   MODEL_FAVORITE_STORAGE_KEY,
   MODEL_RECENT_LIMIT,
   MODEL_RECENT_STORAGE_KEY,
@@ -90,6 +92,7 @@ import {
   resolveEntryKeys,
   sectionGroups,
   withoutPinnedVariants,
+  withoutShortcutGroups,
   writeKeyList,
   type AutoPin,
   type PickerEntry,
@@ -1630,8 +1633,37 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
     [autoPins, modelQuery],
   );
   const visibleModelGroups = useMemo(() => filterModelGroups(modelGroups, modelQuery), [modelGroups, modelQuery]);
+  const recentEntries = useMemo(
+    () => dedupeEntriesByGroup(
+      modelGroups,
+      resolveEntryKeys(modelGroups, recentModels)
+        .filter((entry) => !pinnedAutoKeys.includes(pickerEntryKey(entry)))
+        .filter((entry) => entryMatchesQuery(entry, modelQuery)),
+    ).slice(0, MODEL_RECENT_LIMIT),
+    [modelGroups, recentModels, modelQuery, pinnedAutoKeys],
+  );
+  const recentGroupKeys = useMemo(
+    () => new Set(recentEntries.map((entry) => groupKeyForEntry(modelGroups, entry))),
+    [modelGroups, recentEntries],
+  );
+  const favoriteEntries = useMemo(
+    () => dedupeEntriesByGroup(
+      modelGroups,
+      resolveEntryKeys(modelGroups, favoriteModels)
+        .filter((entry) => !pinnedAutoKeys.includes(pickerEntryKey(entry)))
+        .filter((entry) => entryMatchesQuery(entry, modelQuery))
+        .filter((entry) => !recentGroupKeys.has(groupKeyForEntry(modelGroups, entry))),
+    ),
+    [modelGroups, favoriteModels, modelQuery, pinnedAutoKeys, recentGroupKeys],
+  );
+  const shortcutKeys = useMemo(
+    () => [...recentEntries, ...favoriteEntries].map((entry) => pickerEntryKey(entry)),
+    [recentEntries, favoriteEntries],
+  );
   const modelSections = useMemo(() => {
-    const sections = sectionGroups(withoutPinnedVariants(visibleModelGroups, pinnedAutoKeys));
+    const sections = sectionGroups(
+      withoutShortcutGroups(withoutPinnedVariants(visibleModelGroups, pinnedAutoKeys), shortcutKeys),
+    );
     if (modelQuery.trim()) return sections;
     // Keep the active model at the top of its own section so the current
     // selection is never something the user has to scroll to find.
@@ -1645,20 +1677,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
       groups.unshift(active);
       return { ...section, groups };
     });
-  }, [visibleModelGroups, modelQuery, selectedKey, pinnedAutoKeys]);
-  const recentEntries = useMemo(
-    () => resolveEntryKeys(modelGroups, recentModels)
-      .filter((entry) => !pinnedAutoKeys.includes(pickerEntryKey(entry)))
-      .filter((entry) => entryMatchesQuery(entry, modelQuery))
-      .slice(0, MODEL_RECENT_LIMIT),
-    [modelGroups, recentModels, modelQuery, pinnedAutoKeys],
-  );
-  const favoriteEntries = useMemo(
-    () => resolveEntryKeys(modelGroups, favoriteModels)
-      .filter((entry) => !pinnedAutoKeys.includes(pickerEntryKey(entry)))
-      .filter((entry) => entryMatchesQuery(entry, modelQuery)),
-    [modelGroups, favoriteModels, modelQuery, pinnedAutoKeys],
-  );
+  }, [visibleModelGroups, modelQuery, selectedKey, pinnedAutoKeys, shortcutKeys]);
   if (!pickerOptions.some((option) => `${option.provider}/${option.id}` === selectedKey)) {
     pickerOptions.unshift({
       provider: settings.provider,
@@ -2446,10 +2465,9 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
                         <p className="oa-model-empty">没有匹配的模型</p>
                       ) : null}
                       {modelSections.map((section) => {
-                        // Collapsed by default: the active provider is open so the
-                        // current model is always one glance away, and any search
-                        // auto-expands whatever matched.
-                        const open = modelSearching || (openSections[section.provider] ?? section.provider === settings.provider);
+                        // Collapsed by default so the picker stays short; any
+                        // search auto-expands whatever matched across groups.
+                        const open = modelSearching || Boolean(openSections[section.provider]);
                         return (
                           <div className="oa-model-section" key={section.provider} data-provider={section.provider}>
                             <button

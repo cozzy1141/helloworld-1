@@ -1,0 +1,477 @@
+{
+  "url": "http://127.0.0.1:18941/",
+  "results": [
+    {
+      "name": "[desktop-1440] picker opened",
+      "ok": true,
+      "detail": {
+        "visibleRows": 2
+      }
+    },
+    {
+      "name": "[desktop-1440] all provider sections start collapsed",
+      "ok": true,
+      "detail": {
+        "providers": [
+          "deepseek:false:3",
+          "openai:false:22",
+          "anthropic:false:11",
+          "google:false:18",
+          "openrouter:false:208"
+        ]
+      }
+    },
+    {
+      "name": "[desktop-1440] fresh picker only shows Auto pins (no expanded wall of models)",
+      "ok": true,
+      "detail": {
+        "visibleKeys": [
+          "deepseek/deepseek-flash",
+          "openrouter/openrouter/auto"
+        ]
+      }
+    },
+    {
+      "name": "[desktop-1440] Auto regression intact: Auto first/current, Auto Router second",
+      "ok": true,
+      "detail": {
+        "pins": [
+          {
+            "id": "deepseek/deepseek-flash",
+            "label": "Auto",
+            "hint": "→ DeepSeek V4.1 Flash 1017",
+            "active": "true",
+            "ariaCurrent": "true",
+            "currentBadge": "当前"
+          },
+          {
+            "id": "openrouter/openrouter/auto",
+            "label": "Auto Router",
+            "hint": "openrouter/auto",
+            "active": "false",
+            "ariaCurrent": null,
+            "currentBadge": ""
+          }
+        ]
+      }
+    },
+    {
+      "name": "[desktop-1440] menu stays inside viewport when collapsed",
+      "ok": true,
+      "detail": {
+        "menu": {
+          "left": 286.5,
+          "right": 646.5,
+          "top": 523.546875,
+          "bottom": 840
+        },
+        "viewport": {
+          "width": 1440,
+          "height": 900
+        }
+      }
+    },
+    {
+      "name": "[desktop-1440] no long price explanation sentence in picker",
+      "ok": true,
+      "detail": {
+        "sample": "自动路由Auto→ DeepSeek V4.1 Flash 1017当前★Auto Routeropenrouter/auto★deepseek3openai22anthropic11google18"
+      }
+    },
+    {
+      "name": "[desktop-1440] expanding OpenRouter lists all groups indented by its count",
+      "ok": true,
+      "detail": {
+        "count": 208,
+        "rendered": 208
+      }
+    },
+    {
+      "name": "[desktop-1440] expanded menu stays inside viewport",
+      "ok": true,
+      "detail": {
+        "menu": {
+          "left": 286.5,
+          "right": 646.5,
+          "top": 400,
+          "bottom": 840
+        },
+        "viewport": {
+          "width": 1440,
+          "height": 900
+        },
+        "scrollable": true
+      }
+    },
+    {
+      "name": "[desktop-1440] search auto-expands matching provider sections across groups",
+      "ok": true,
+      "detail": {
+        "visibleKeys": [
+          "anthropic/claude-opus-4-5",
+          "anthropic/claude-opus-4-6",
+          "anthropic/claude-opus-4-7",
+          "anthropic/claude-opus-4-8",
+          "anthropic/claude-opus-5",
+          "anthropic/claude-opus-5-5",
+          "openrouter/anthropic/claude-opus-4.1",
+          "openrouter/~anthropic/claude-opus-latest"
+        ],
+        "sections": [
+          "anthropic:true:6",
+          "openrouter:true:2"
+        ]
+      }
+    },
+    {
+      "name": "[desktop-1440] searched menu stays inside viewport",
+      "ok": true,
+      "detail": {
+        "menu": {
+          "left": 286.5,
+          "right": 646.5,
+          "top": 452.0625,
+          "bottom": 840
+        },
+        "viewport": {
+          "width": 1440,
+          "height": 900
+        }
+      }
+    },
+    {
+      "name": "[desktop-1440] search finds gpt-4o directly",
+      "ok": true,
+      "detail": {
+        "visibleKeys": [
+          "openai/gpt-4o",
+          "openai/gpt-4o-mini"
+        ]
+      }
+    },
+    {
+      "name": "[desktop-1440] manual pick updates stored route and closes menu",
+      "ok": true,
+      "detail": {
+        "stored": "openai/gpt-4o",
+        "chip": {
+          "text": "GPT-4o",
+          "title": "GPT-4o · openai/gpt-4o"
+        }
+      }
+    },
+    {
+      "name": "[desktop-1440] recent section shows the picked model once and active",
+      "ok": true,
+      "detail": {
+        "recent": [
+          {
+            "id": "openai/gpt-4o",
+            "active": "true",
+            "currentBadge": "当前"
+          }
+        ]
+      }
+    },
+    {
+      "name": "[desktop-1440] provider section count drops by the recent duplicate",
+      "ok": true,
+      "detail": {
+        "before": 22,
+        "after": 21
+      }
+    },
+    {
+      "name": "[desktop-1440] no model row is duplicated across recent + expanded sections",
+      "ok": true,
+      "detail": {
+        "duplicateKeys": [],
+        "gpt4oCount": 1
+      }
+    },
+    {
+      "name": "[desktop-1440] picked model stays out of its provider section (shortcut is canonical)",
+      "ok": true,
+      "detail": {
+        "openaiCount": 21,
+        "rendered": 21
+      }
+    },
+    {
+      "name": "[desktop-1440] all-open menu stays inside viewport (scrolls inside list)",
+      "ok": true,
+      "detail": {
+        "menu": {
+          "left": 172.3125,
+          "right": 532.3125,
+          "top": 400,
+          "bottom": 840
+        },
+        "viewport": {
+          "width": 1440,
+          "height": 900
+        },
+        "scrollable": true
+      }
+    },
+    {
+      "name": "[desktop-1440] aggregator-id search still reaches the canonical group despite recent spelling",
+      "ok": true,
+      "detail": {
+        "visibleKeys": [
+          "openai/gpt-4o",
+          "openai/gpt-4o-mini"
+        ],
+        "recentKeys": []
+      }
+    },
+    {
+      "name": "[desktop-1440] Escape still closes the picker",
+      "ok": true,
+      "detail": {}
+    },
+    {
+      "name": "[narrow-540] picker opened",
+      "ok": true,
+      "detail": {
+        "visibleRows": 2
+      }
+    },
+    {
+      "name": "[narrow-540] all provider sections start collapsed",
+      "ok": true,
+      "detail": {
+        "providers": [
+          "deepseek:false:3",
+          "openai:false:22",
+          "anthropic:false:11",
+          "google:false:18",
+          "openrouter:false:208"
+        ]
+      }
+    },
+    {
+      "name": "[narrow-540] fresh picker only shows Auto pins (no expanded wall of models)",
+      "ok": true,
+      "detail": {
+        "visibleKeys": [
+          "deepseek/deepseek-flash",
+          "openrouter/openrouter/auto"
+        ]
+      }
+    },
+    {
+      "name": "[narrow-540] Auto regression intact: Auto first/current, Auto Router second",
+      "ok": true,
+      "detail": {
+        "pins": [
+          {
+            "id": "deepseek/deepseek-flash",
+            "label": "Auto",
+            "hint": "→ DeepSeek V4.1 Flash 1017",
+            "active": "true",
+            "ariaCurrent": "true",
+            "currentBadge": "当前"
+          },
+          {
+            "id": "openrouter/openrouter/auto",
+            "label": "Auto Router",
+            "hint": "openrouter/auto",
+            "active": "false",
+            "ariaCurrent": null,
+            "currentBadge": ""
+          }
+        ]
+      }
+    },
+    {
+      "name": "[narrow-540] menu stays inside viewport when collapsed",
+      "ok": true,
+      "detail": {
+        "menu": {
+          "left": 10,
+          "right": 370,
+          "top": 347.546875,
+          "bottom": 664
+        },
+        "viewport": {
+          "width": 540,
+          "height": 720
+        }
+      }
+    },
+    {
+      "name": "[narrow-540] no long price explanation sentence in picker",
+      "ok": true,
+      "detail": {
+        "sample": "自动路由Auto→ DeepSeek V4.1 Flash 1017当前★Auto Routeropenrouter/auto★deepseek3openai22anthropic11google18"
+      }
+    },
+    {
+      "name": "[narrow-540] expanding OpenRouter lists all groups indented by its count",
+      "ok": true,
+      "detail": {
+        "count": 208,
+        "rendered": 208
+      }
+    },
+    {
+      "name": "[narrow-540] expanded menu stays inside viewport",
+      "ok": true,
+      "detail": {
+        "menu": {
+          "left": 10,
+          "right": 370,
+          "top": 224,
+          "bottom": 664
+        },
+        "viewport": {
+          "width": 540,
+          "height": 720
+        },
+        "scrollable": true
+      }
+    },
+    {
+      "name": "[narrow-540] search auto-expands matching provider sections across groups",
+      "ok": true,
+      "detail": {
+        "visibleKeys": [
+          "anthropic/claude-opus-4-5",
+          "anthropic/claude-opus-4-6",
+          "anthropic/claude-opus-4-7",
+          "anthropic/claude-opus-4-8",
+          "anthropic/claude-opus-5",
+          "anthropic/claude-opus-5-5",
+          "openrouter/anthropic/claude-opus-4.1",
+          "openrouter/~anthropic/claude-opus-latest"
+        ],
+        "sections": [
+          "anthropic:true:6",
+          "openrouter:true:2"
+        ]
+      }
+    },
+    {
+      "name": "[narrow-540] searched menu stays inside viewport",
+      "ok": true,
+      "detail": {
+        "menu": {
+          "left": 10,
+          "right": 370,
+          "top": 276.0625,
+          "bottom": 664
+        },
+        "viewport": {
+          "width": 540,
+          "height": 720
+        }
+      }
+    },
+    {
+      "name": "[narrow-540] search finds gpt-4o directly",
+      "ok": true,
+      "detail": {
+        "visibleKeys": [
+          "openai/gpt-4o",
+          "openai/gpt-4o-mini"
+        ]
+      }
+    },
+    {
+      "name": "[narrow-540] manual pick updates stored route and closes menu",
+      "ok": true,
+      "detail": {
+        "stored": "openai/gpt-4o",
+        "chip": {
+          "text": "GPT-4o",
+          "title": "GPT-4o · openai/gpt-4o"
+        }
+      }
+    },
+    {
+      "name": "[narrow-540] recent section shows the picked model once and active",
+      "ok": true,
+      "detail": {
+        "recent": [
+          {
+            "id": "openai/gpt-4o",
+            "active": "true",
+            "currentBadge": "当前"
+          }
+        ]
+      }
+    },
+    {
+      "name": "[narrow-540] provider section count drops by the recent duplicate",
+      "ok": true,
+      "detail": {
+        "before": 22,
+        "after": 21
+      }
+    },
+    {
+      "name": "[narrow-540] no model row is duplicated across recent + expanded sections",
+      "ok": true,
+      "detail": {
+        "duplicateKeys": [],
+        "gpt4oCount": 1
+      }
+    },
+    {
+      "name": "[narrow-540] picked model stays out of its provider section (shortcut is canonical)",
+      "ok": true,
+      "detail": {
+        "openaiCount": 21,
+        "rendered": 21
+      }
+    },
+    {
+      "name": "[narrow-540] all-open menu stays inside viewport (scrolls inside list)",
+      "ok": true,
+      "detail": {
+        "menu": {
+          "left": 10,
+          "right": 370,
+          "top": 224,
+          "bottom": 664
+        },
+        "viewport": {
+          "width": 540,
+          "height": 720
+        },
+        "scrollable": true
+      }
+    },
+    {
+      "name": "[narrow-540] aggregator-id search still reaches the canonical group despite recent spelling",
+      "ok": true,
+      "detail": {
+        "visibleKeys": [
+          "openai/gpt-4o",
+          "openai/gpt-4o-mini"
+        ],
+        "recentKeys": []
+      }
+    },
+    {
+      "name": "[narrow-540] Escape still closes the picker",
+      "ok": true,
+      "detail": {}
+    }
+  ],
+  "shots": [
+    "/tmp/lane-oa-picker-fold/shots/desktop-1440-01-default-collapsed.png",
+    "/tmp/lane-oa-picker-fold/shots/desktop-1440-02-expanded-openrouter.png",
+    "/tmp/lane-oa-picker-fold/shots/desktop-1440-03-search-cross-group.png",
+    "/tmp/lane-oa-picker-fold/shots/desktop-1440-04-picked-model.png",
+    "/tmp/lane-oa-picker-fold/shots/desktop-1440-05-recent-dedup-collapsed.png",
+    "/tmp/lane-oa-picker-fold/shots/desktop-1440-06-all-expanded-dedup.png",
+    "/tmp/lane-oa-picker-fold/shots/narrow-540-01-default-collapsed.png",
+    "/tmp/lane-oa-picker-fold/shots/narrow-540-02-expanded-openrouter.png",
+    "/tmp/lane-oa-picker-fold/shots/narrow-540-03-search-cross-group.png",
+    "/tmp/lane-oa-picker-fold/shots/narrow-540-04-picked-model.png",
+    "/tmp/lane-oa-picker-fold/shots/narrow-540-05-recent-dedup-collapsed.png",
+    "/tmp/lane-oa-picker-fold/shots/narrow-540-06-all-expanded-dedup.png"
+  ]
+}
