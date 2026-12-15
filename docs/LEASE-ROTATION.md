@@ -680,6 +680,30 @@ bridge 读取时可忽略未知顶层字段；没有租约时该块仍可能出�
      （Codeg 0.47 会等 60s 超时）；
    - 所有同步子进程 `stdin=DEVNULL`，避免 transcript-sync 吃掉 ACP 帧。
 
+### 8.1 Stop 前抢救（已落地的 Phase 1.5 兜底）
+
+Phase 2 自动化完成前，`RotationController` 在 `StopLease` 前调用
+`rotation_rescue.make_pre_stop_rescue`，把旧 runtime 上**不在控制面仓库清单**
+里的工作也拉回 `<state>/rescue/<lease_id>/<UTC ts>/`：
+
+1. `pi-sessions/`：`bridge sync pull` 拉 `/tmp/.pi/agent/sessions`（不走准入）；
+2. `isolation/<root>/<dir>/`：隔离工作目录整棵拉回，**包含 `.git`**，因此未提交
+   改动与未推送 commit 都在里面。来源可叠加：
+   - 显式 `isolation_dirs`（调用方已知的 lane 目录）；
+   - `bridge session ps` 的活会话 `/work`/`/tmp` CWD 顶层目录；
+   - 旧 runtime 上的只读扫描：`/work` 非基础设施顶层目录全收；`/tmp` 只收名字
+     像 lane/colab/okx 等、或带 git 仓库且最近改过的目录；
+   - 扫描被 draining 拒绝时，从已拉回的 Pi JSONL 转录里找 `/work`、`/tmp`
+     路径作兜底；
+3. `workspaces/<dir>/`：活会话 CWD ∪ 控制面仓库清单，与旧行为一致；
+4. `MANIFEST.json`：与 summary 同内容，含隔离目录候选、来源、git 元数据、
+   成功/失败/跳过清单。
+
+约束：总预算 `timeout_s`（默认 120s）、单项 `per_repo_timeout_s`（默认 60s），
+隔离目录最多 8 个、工作区最多 20 个；任何失败只记日志并继续，绝不阻塞
+Stop。生产接线在 `harness/admin_app.py`，扫描根可用
+`COLAB_RESCUE_ISOLATION_ROOTS`（冒号分隔）覆盖，空串关闭。
+
 ## 9. 失败矩阵
 
 | 场景 | 决策 |

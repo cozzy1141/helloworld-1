@@ -1096,6 +1096,69 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual(entry["workspaces_ok"], ["repo-a"])
         self.assertEqual(entry["workspaces_failed"], ["repo-b"])
 
+    def test_rescue_isolation_only_outcome_is_ok_and_recorded(self):
+        # 隔离目录是独立账本：即使没有工作区仓库、Pi 会话键缺失，只要隔离
+        # 目录拉成功就是 ok；旧 summary 的缺键语义不被改变。
+        summary = {
+            "ok": [],
+            "failed": [],
+            "skipped": [],
+            "dest": "/state/rescue/L1/20261128T000000Z",
+            "isolation_ok": ["/work/lane-a"],
+            "isolation_failed": [],
+            "isolation_skipped": [],
+            "isolation_source": "explicit+scan",
+        }
+        mgr = self._handoff_mgr()
+        ctl = self._controller(mgr, pre_stop_rescue=lambda lid, backend, account: summary)
+        ctl.tick(NOW)
+        entry = self._state()["rescue_outcomes"]["L1"]
+        self.assertEqual(entry["outcome"], "ok")
+        self.assertEqual(entry["isolation_ok"], ["/work/lane-a"])
+        self.assertEqual(entry["isolation_failed"], [])
+        self.assertEqual(entry["isolation_skipped"], [])
+        self.assertEqual(entry["isolation_source"], "explicit+scan")
+
+    def test_rescue_isolation_failure_makes_outcome_partial(self):
+        summary = {
+            "ok": ["repo-a"],
+            "failed": [],
+            "skipped": [],
+            "dest": "/state/rescue/L1/20261128T000000Z",
+            "pi_sessions_ok": True,
+            "isolation_ok": ["/work/lane-a"],
+            "isolation_failed": ["/tmp/lane-b"],
+            "isolation_skipped": [],
+            "isolation_source": "scan",
+        }
+        mgr = self._handoff_mgr()
+        ctl = self._controller(mgr, pre_stop_rescue=lambda lid, backend, account: summary)
+        ctl.tick(NOW)
+        entry = self._state()["rescue_outcomes"]["L1"]
+        self.assertEqual(entry["outcome"], "partial")
+        self.assertEqual(entry["workspaces_ok"], ["repo-a"])
+        self.assertEqual(entry["isolation_ok"], ["/work/lane-a"])
+        self.assertEqual(entry["isolation_failed"], ["/tmp/lane-b"])
+        self.assertEqual(entry["isolation_source"], "scan")
+
+    def test_rescue_isolation_skipped_only_is_failed(self):
+        summary = {
+            "ok": [],
+            "failed": [],
+            "skipped": [],
+            "dest": "/state/rescue/L1/20261128T000000Z",
+            "pi_sessions_ok": False,
+            "isolation_ok": [],
+            "isolation_failed": [],
+            "isolation_skipped": ["/work/lane-a"],
+        }
+        mgr = self._handoff_mgr()
+        ctl = self._controller(mgr, pre_stop_rescue=lambda lid, backend, account: summary)
+        ctl.tick(NOW)
+        entry = self._state()["rescue_outcomes"]["L1"]
+        self.assertEqual(entry["outcome"], "failed")
+        self.assertEqual(entry["isolation_skipped"], ["/work/lane-a"])
+
     def test_rescue_failed_outcome_when_nothing_ok(self):
         # P0-2：新语义下须过硬上限才交接（_handoff_mgr：draining 3601 秒，过 drain_max_s）。
         summary = {
