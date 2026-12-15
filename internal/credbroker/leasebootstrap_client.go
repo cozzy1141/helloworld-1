@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -114,6 +115,19 @@ func IsRenewTooSoon(err error) bool {
 	return errors.As(err, &le) && le.Code == CodeRenewTooSoon
 }
 
+// RenewTooSoonRetryAfter returns the broker-advertised wait carried by a
+// renew-too-soon refusal (0 when err is not such a refusal or the broker
+// sent no hint). Dispatch-side callers (AdminClient.renewLease, the
+// acp-remote renewal hook) use it to schedule their retry after the hint
+// instead of treating the transient 429 as a dead lease.
+func RenewTooSoonRetryAfter(err error) time.Duration {
+	var le *LeaseClientError
+	if errors.As(err, &le) {
+		return le.RetryAfter
+	}
+	return 0
+}
+
 type leaseBootstrapRequest struct {
 	Trace            string  `json:"trace"`
 	Session          string  `json:"session,omitempty"`
@@ -150,6 +164,10 @@ type LeaseSession struct {
 	Token  string
 	Cap    *Capability
 	TTL    time.Duration
+	// mu serializes Renew so two goroutines sharing one session (a
+	// heartbeat plus a one-shot caller) cannot race the broker or the
+	// Cap fields Renew mutates.
+	mu sync.Mutex
 }
 
 // Bootstrap asks the broker for the lease capability.
@@ -210,6 +228,8 @@ func (s *LeaseSession) Renew(ctx context.Context) error {
 	if s == nil || s.Client == nil {
 		return fmt.Errorf("cred-lease: session has no client")
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	var out leaseRenewResponse
 	err := s.Client.post(ctx, "/v1/lease/renew", leaseRenewRequest{
 		Token: s.Token, Lease: s.Cap.Lease, Lane: s.Cap.Lane,
@@ -345,7 +365,62 @@ func (c *LeaseClient) Derive(ctx context.Context, parentToken string, spec Deriv
 // broker) and retries, without revoking. If the lease expires while
 // waiting, the next attempt fails with the true fatal code and the normal
 // revoke path runs.
+// keepAliveOwners tracks, per process, which lease watcher is running
+// so a second KeepAlive for the same token/lease/lane in the same process
+// refuses to start instead of racing the first: duplicate watchers each
+// renew at their own cadence, overwrite the same env/token files, and burn
+// the capability's MaxRenews budget to no purpose (and a duplicate that
+// exits via ctx would End a lease the first watcher still owns).
+// Cross-process duplicates on one host are refused by the credtools watch
+// flock (see internal/credtools); cross-host/container duplicates cannot be
+// seen here, but the broker's renew interval caps their combined successful
+// renewals (too-soon refusals are not counted).
+var keepAliveOwners = struct {
+	sync.Mutex
+	active map[string]struct{}
+}{active: make(map[string]struct{})}
+
+func leaseWatcherKey(s *LeaseSession) string {
+	lease, lane, id := "", "", ""
+	if s != nil && s.Cap != nil {
+		lease, lane, id = s.Cap.Lease, s.Cap.Lane, s.Cap.ID
+	}
+	tok := ""
+	if s != nil && strings.TrimSpace(s.Token) != "" {
+		tok = tokenSHA256(s.Token)
+	}
+	return tok + "|" + lease + "|" + lane + "|" + id
+}
+
+func claimLeaseWatcher(key string) bool {
+	keepAliveOwners.Lock()
+	defer keepAliveOwners.Unlock()
+	if _, ok := keepAliveOwners.active[key]; ok {
+		return false
+	}
+	keepAliveOwners.active[key] = struct{}{}
+	return true
+}
+
+func releaseLeaseWatcher(key string) {
+	keepAliveOwners.Lock()
+	defer keepAliveOwners.Unlock()
+	delete(keepAliveOwners.active, key)
+}
+
 func (s *LeaseSession) KeepAlive(ctx context.Context, interval time.Duration, logf func(string, ...any)) error {
+	key := leaseWatcherKey(s)
+	if !claimLeaseWatcher(key) {
+		lease, lane := "", ""
+		if s != nil && s.Cap != nil {
+			lease, lane = s.Cap.Lease, s.Cap.Lane
+		}
+		if logf != nil {
+			logf("cred-lease: duplicate watcher for lease=%s lane=%s already running in this process; refusing duplicate renewals (lease kept, MaxRenews protected)", lease, lane)
+		}
+		return fmt.Errorf("cred-lease: duplicate lease watcher for lease %q lane %q: another watcher already owns it", lease, lane)
+	}
+	defer releaseLeaseWatcher(key)
 	if interval <= 0 {
 		interval = DefaultLeaseRenewInterval
 	}
@@ -438,6 +513,41 @@ func renewTooSoonRetryAfter(err error, s *LeaseSession, interval time.Duration) 
 	return retry + 10*time.Millisecond
 }
 
+// parseLeaseDenial turns a non-200 admin response into a *LeaseClientError,
+// resolving the broker's retry hint from retry_after_s / retry_after body
+// fields and, failing those, the Retry-After header. Shared by LeaseClient
+// and AdminClient so the dispatch plane (renewLease) sees exactly the same
+// typed refusal — code, hint and retry_after — as the watcher plane.
+func parseLeaseDenial(status int, header http.Header, raw []byte) *LeaseClientError {
+	le := &LeaseClientError{Status: status}
+	var d struct {
+		Code DenialCode `json:"code"`
+		Hint string     `json:"hint"`
+		// retry_after_s is the precise broker wait (fractional seconds);
+		// retry_after is accepted as an alias.
+		RetryAfterS *float64 `json:"retry_after_s"`
+		RetryAfter  *float64 `json:"retry_after"`
+	}
+	if json.Unmarshal(raw, &d) == nil {
+		le.Code = d.Code
+		le.Message = Sanitize(shortLine(d.Hint, 120))
+		if d.RetryAfterS != nil && *d.RetryAfterS > 0 {
+			le.RetryAfter = time.Duration(*d.RetryAfterS * float64(time.Second))
+		} else if d.RetryAfter != nil && *d.RetryAfter > 0 {
+			le.RetryAfter = time.Duration(*d.RetryAfter * float64(time.Second))
+		}
+	}
+	if le.RetryAfter <= 0 {
+		if secs, err := time.ParseDuration(header.Get("Retry-After") + "s"); err == nil && secs > 0 {
+			le.RetryAfter = secs
+		}
+	}
+	if le.Code == "" {
+		le.Message = Sanitize(shortLine(string(raw), 120))
+	}
+	return le
+}
+
 // post sends one JSON request and decodes the response. Error bodies are
 // decoded as a denial ({code,...}) and never echoed verbatim into a log.
 func (c *LeaseClient) post(ctx context.Context, path string, in, out any) error {
@@ -460,37 +570,7 @@ func (c *LeaseClient) post(ctx context.Context, path string, in, out any) error 
 		return fmt.Errorf("cred-lease: read response: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		le := &LeaseClientError{Status: resp.StatusCode}
-		var d struct {
-			Code DenialCode `json:"code"`
-			Hint string     `json:"hint"`
-			// retry_after_s is the precise broker wait (fractional seconds);
-			// retry_after is accepted as an alias.
-			RetryAfterS *float64 `json:"retry_after_s"`
-			RetryAfter  *float64 `json:"retry_after"`
-		}
-		if json.Unmarshal(raw, &d) == nil {
-			le.Code = d.Code
-			le.Message = Sanitize(shortLine(d.Hint, 120))
-			if d.RetryAfterS != nil && *d.RetryAfterS > 0 {
-				le.RetryAfter = time.Duration(*d.RetryAfterS * float64(time.Second))
-			} else if d.RetryAfter != nil && *d.RetryAfter > 0 {
-				le.RetryAfter = time.Duration(*d.RetryAfter * float64(time.Second))
-			}
-		}
-		if le.RetryAfter <= 0 {
-			// Standard header fallback (whole seconds), e.g. from a broker
-			// that only sends Retry-After.
-			if secs, err := time.ParseDuration(resp.Header.Get("Retry-After") + "s"); err == nil && secs > 0 {
-				le.RetryAfter = secs
-			}
-		}
-		if le.Code == "" {
-			// The admin plane answers some refusals with a plain-text code or
-			// message; keep only a short, non-secret token of it.
-			le.Message = Sanitize(shortLine(string(raw), 120))
-		}
-		return le
+		return parseLeaseDenial(resp.StatusCode, resp.Header, raw)
 	}
 	if out == nil {
 		return nil

@@ -205,3 +205,70 @@ func TestKeepAliveRevokesOnFatalRenewalRefusal(t *testing.T) {
 		t.Fatalf("expected the revocation log line for a fatal refusal, got %v", logs.logs)
 	}
 }
+
+// TestKeepAliveDuplicateWatcherRefused pins the double-watcher guard: a
+// second KeepAlive for the same token/lease/lane in one process must refuse
+// immediately — without renewing (each success burns MaxRenews) and without
+// ending the lease the first watcher owns. The first watcher uses an hour
+// interval so its claim is registered but no tick fires; the duplicate must
+// lose deterministically, then the owner ends cleanly on cancel.
+func TestKeepAliveDuplicateWatcherRefusedWithoutRenewingOrRevoking(t *testing.T) {
+	var renews, ends atomic.Int64
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/lease/renew", func(w http.ResponseWriter, r *http.Request) {
+		renews.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": "cap-1", "expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+			"max_expires_at": time.Now().Add(2 * time.Hour).UTC().Format(time.RFC3339),
+			"renew_count":    1, "max_renews": 4,
+		})
+	})
+	mux.HandleFunc("/v1/lease/end", func(w http.ResponseWriter, r *http.Request) {
+		ends.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]int{"revoked": 1})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	newSess := func() *LeaseSession {
+		return &LeaseSession{
+			Client: newLeaseClientForURL(srv.URL, nil),
+			Token:  "cbt_test", TTL: time.Minute,
+			Cap: &Capability{ID: "cap-1", Lease: "lease-1", Lane: "lane-1",
+				ExpiresAt: time.Now().Add(time.Minute)},
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- newSess().KeepAlive(ctx, time.Hour, nil) }()
+	time.Sleep(20 * time.Millisecond)
+
+	logs := &logCollector{}
+	err := newSess().KeepAlive(context.Background(), 10*time.Millisecond, logs.logf)
+	if err == nil || !strings.Contains(err.Error(), "duplicate lease watcher") {
+		t.Fatalf("duplicate watcher err = %v, want duplicate-lease-watcher refusal", err)
+	}
+	if !logs.contains("duplicate watcher") {
+		t.Fatalf("expected duplicate-watcher log line, got %v", logs.logs)
+	}
+	if got := renews.Load(); got != 0 {
+		t.Fatalf("duplicate watcher renewed %d times, want 0 (MaxRenews protected)", got)
+	}
+	if got := ends.Load(); got != 0 {
+		t.Fatalf("duplicate watcher ended the lease %d times, want 0 (owner still running)", got)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("owner clean end: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("owner KeepAlive did not stop after cancel")
+	}
+	if got := ends.Load(); got != 1 {
+		t.Fatalf("owner end calls = %d, want exactly 1 (lease-end by owner)", got)
+	}
+}

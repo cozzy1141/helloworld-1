@@ -604,6 +604,16 @@ func (r *acpRunner) renewDispatchCred(ttl time.Duration) error {
 	}
 	_, err := h.Renew(ttl)
 	if err != nil {
+		if credbroker.IsRenewTooSoon(err) {
+			// Transient 429 even after renewLease's bounded internal
+			// backoff: the tick landed inside the broker's renew interval
+			// (duplicated/restarted watcher, racing host renew, clock skew).
+			// The lease is still valid — log the broker hint for the next
+			// heartbeat tick and do NOT revoke. A future heartbeat must
+			// retry after RenewTooSoonRetryAfter instead of settling.
+			r.logf("CRED-DISPATCH-RENEW-TOO-SOON trace=%s id=%s retry_after=%s err=%v (lease kept, not revoked)", r.cfg.trace, h.ID, credbroker.RenewTooSoonRetryAfter(err), err)
+			return err
+		}
 		r.logf("CRED-DISPATCH-RENEW-ERR trace=%s id=%s err=%v", r.cfg.trace, h.ID, err)
 		return err
 	}

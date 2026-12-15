@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -17,6 +18,7 @@ import (
 // over TCP. The client is intentionally small: issue, renew, revoke.
 type AdminClient struct {
 	socket string
+	base   string // "http://unix" in production (transport dials the socket)
 	hc     *http.Client
 }
 
@@ -32,11 +34,24 @@ func NewAdminClient(socket string) *AdminClient {
 		// The socket is local; proxy inheritance would be a routing surprise.
 		Proxy: nil,
 	}
-	return &AdminClient{socket: socket, hc: &http.Client{Transport: tr, Timeout: 5 * time.Second}}
+	return &AdminClient{socket: socket, base: "http://unix", hc: &http.Client{Transport: tr, Timeout: 5 * time.Second}}
+}
+
+// newAdminClientForURL is the test seam, mirroring newLeaseClientForURL: it
+// points the client at an httptest server instead of a real unix socket.
+func newAdminClientForURL(base string, hc *http.Client) *AdminClient {
+	if hc == nil {
+		hc = &http.Client{Timeout: 5 * time.Second}
+	}
+	return &AdminClient{socket: "test", base: strings.TrimRight(base, "/"), hc: hc}
 }
 
 func (c *AdminClient) endpoint(path string) string {
-	return "http://unix" + path
+	base := c.base
+	if base == "" {
+		base = "http://unix"
+	}
+	return base + path
 }
 
 func (c *AdminClient) post(ctx context.Context, path string, in, out any) error {
@@ -59,6 +74,12 @@ func (c *AdminClient) post(ctx context.Context, path string, in, out any) error 
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode != http.StatusOK {
+		// Typed denial (same parser as LeaseClient): renew-too-soon arrives
+		// here with its Retry-After header / retry_after_s field intact, so
+		// renewLease can back off instead of surfacing an opaque string.
+		if le := parseLeaseDenial(resp.StatusCode, resp.Header, body); le.Code != "" {
+			return le
+		}
 		msg := strings.TrimSpace(Sanitize(string(body)))
 		if len(msg) > 512 {
 			msg = msg[:512]
@@ -181,21 +202,57 @@ func (c *AdminClient) DeriveFromLease(ctx context.Context, parentToken string, s
 	return h, nil
 }
 
+// maxLeaseRenewTooSoonRetries bounds how many broker-advertised too-soon
+// waits renewLease absorbs internally before surfacing the typed refusal
+// (which still carries RetryAfter for the caller to schedule around).
+const maxLeaseRenewTooSoonRetries = 3
+
+// renewLease renews a lease-scoped capability. A broker renew-too-soon
+// refusal (429) is transient — the dispatch tick landed inside the broker's
+// renew interval (restarted/duplicated watcher, a racing host one-shot, or
+// clock skew) — so renewLease waits the broker-advertised retry_after
+// (Retry-After header / retry_after_s field, parsed by post) and retries,
+// without revoking anything, up to maxLeaseRenewTooSoonRetries times.
+// Exhausted retries return the typed *LeaseClientError so the caller can
+// check IsRenewTooSoon and keep the lease alive. Every other refusal
+// (expired, revoked, mismatch, renewal cap, transport) is returned
+// immediately and unchanged: the caller decides the fatal path.
 func (c *AdminClient) renewLease(ctx context.Context, token, lease, lane string, ttl time.Duration) (Renewed, error) {
 	if ttl <= 0 {
 		ttl = DefaultTTL
 	}
-	var out struct {
-		ID         string    `json:"id"`
-		ExpiresAt  time.Time `json:"expires_at"`
-		RenewCount int       `json:"renew_count"`
+	for attempt := 0; ; attempt++ {
+		var out struct {
+			ID         string    `json:"id"`
+			ExpiresAt  time.Time `json:"expires_at"`
+			RenewCount int       `json:"renew_count"`
+		}
+		err := c.post(ctx, "/v1/lease/renew", leaseRenewRequest{
+			Token: token, Lease: lease, Lane: lane, TTLSec: int(ttl / time.Second),
+		}, &out)
+		if err == nil {
+			return Renewed{ID: out.ID, ExpiresAt: out.ExpiresAt, RenewCount: out.RenewCount}, nil
+		}
+		if !IsRenewTooSoon(err) || attempt >= maxLeaseRenewTooSoonRetries {
+			return Renewed{}, err
+		}
+		retry := RenewTooSoonRetryAfter(err)
+		if retry <= 0 {
+			retry = DefaultLeaseRenewInterval
+		}
+		const floor = 10 * time.Millisecond
+		if retry < floor {
+			retry = floor
+		}
+		wait := retry + 10*time.Millisecond
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return Renewed{}, err
+		case <-timer.C:
+		}
 	}
-	if err := c.post(ctx, "/v1/lease/renew", leaseRenewRequest{
-		Token: token, Lease: lease, Lane: lane, TTLSec: int(ttl / time.Second),
-	}, &out); err != nil {
-		return Renewed{}, err
-	}
-	return Renewed{ID: out.ID, ExpiresAt: out.ExpiresAt, RenewCount: out.RenewCount}, nil
 }
 
 func (c *AdminClient) renew(ctx context.Context, token string, ttl time.Duration) (Renewed, error) {
@@ -231,7 +288,8 @@ func (c *AdminClient) revoke(token, reason string) error {
 	err := c.post(ctx, "/v1/capability/revoke", revokeRequest{
 		Token: token, Reason: reason,
 	}, nil)
-	if err != nil && strings.Contains(err.Error(), "admin status 404") {
+	var le *LeaseClientError
+	if err != nil && ((errors.As(err, &le) && le.Status == http.StatusNotFound) || strings.Contains(err.Error(), "admin status 404")) {
 		return nil
 	}
 	return err

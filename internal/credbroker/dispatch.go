@@ -264,6 +264,10 @@ type DispatchHandle struct {
 	mu     sync.Mutex
 	closed bool
 	err    error
+	// renewMu serializes concurrent Renew calls on one handle (e.g. a
+	// heartbeat racing a one-shot caller) so they cannot both spend a
+	// broker renewal or race each other's result.
+	renewMu sync.Mutex
 }
 
 // Renew slides the expiry forward. It is capped server-side by the immutable
@@ -272,6 +276,8 @@ func (h *DispatchHandle) Renew(ttl time.Duration) (Renewed, error) {
 	if h == nil || h.renew == nil {
 		return Renewed{}, fmt.Errorf("cred-dispatch: handle has no renew path")
 	}
+	h.renewMu.Lock()
+	defer h.renewMu.Unlock()
 	return h.renew(ttl)
 }
 
