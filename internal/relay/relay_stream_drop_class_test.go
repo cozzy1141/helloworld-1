@@ -1,0 +1,202 @@
+package relay
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stickland1101/bridge/internal/tunnel"
+)
+
+// 分类映射（RELAY-STREAMDROP-1808）：只有 remote-rst（执行端正常关流）
+// 可抑制；tunnel-closed / local-overflow / local-abort 一律逐条可见。
+// local-overflow 过去与 remote-rst 同为 err=nil 被抑制 5 分钟，是本
+// 分类修复的核心回归点。
+func TestStreamDropClassMapping(t *testing.T) {
+	boom := errors.New("pong timeout")
+	cases := []struct {
+		name       string
+		reason     tunnel.TermReason
+		muxErr     error
+		wantClass  string
+		wantErrNil bool
+		wantSupp   bool
+	}{
+		{"remote-rst", tunnel.TermRemoteRST, nil, "remote-rst", true, true},
+		// RST 已先发生时隧道恰好也死了：按先因归类，不误报 tunnel-closed。
+		{"remote-rst-wins-race", tunnel.TermRemoteRST, boom, "remote-rst", true, true},
+		{"tunnel-closed", tunnel.TermTunnelClosed, boom, "tunnel-closed", false, false},
+		{"local-overflow", tunnel.TermLocalOverflow, nil, "local-overflow", true, false},
+		{"local-abort", tunnel.TermLocalAbort, nil, "local-abort", true, false},
+		{"accept-backlog", tunnel.TermAcceptBacklog, nil, "accept-backlog", true, false},
+		{"unknown-with-muxerr", tunnel.TermNone, boom, "tunnel-closed", false, false},
+		{"unknown", tunnel.TermNone, nil, "unknown", true, false},
+	}
+	for _, tc := range cases {
+		class, err := streamDropClass(tc.reason, tc.muxErr)
+		if class != tc.wantClass {
+			t.Errorf("%s: class=%q want %q", tc.name, class, tc.wantClass)
+		}
+		if (err == nil) != tc.wantErrNil {
+			t.Errorf("%s: err=%v wantNil=%v", tc.name, err, tc.wantErrNil)
+		}
+		if got := streamDropSuppressible(class); got != tc.wantSupp {
+			t.Errorf("%s: suppressible=%v want %v", tc.name, got, tc.wantSupp)
+		}
+	}
+}
+
+// local-overflow 逐条可见，绝不进 remote-rst 的限频窗口（回归：过去
+// err=nil 一律抑制，慢消费者打爆窗口的真故障 5 分钟只留一行）。
+func TestStreamDropLocalOverflowNeverSuppressed(t *testing.T) {
+	oldWindow := streamDropLogWindow
+	streamDropLogWindow = time.Hour
+	t.Cleanup(func() { streamDropLogWindow = oldWindow })
+
+	f := newFixture(t, Config{})
+	for i := 0; i < 20; i++ {
+		f.rs.streamDrop("colab-g", nil, "local-overflow", nil)
+	}
+	if n := f.logs.count("class=local-overflow"); n != 20 {
+		t.Fatalf("local-overflow 应逐条记 20 条，实际 %d\n%s", n, f.logs.dump())
+	}
+	// 同 backend 的 remote-rst 首条仍应放行（两类互不冲刷）。
+	f.rs.streamDrop("colab-g", nil, "remote-rst", nil)
+	if n := f.logs.count("class=remote-rst"); n != 1 {
+		t.Fatalf("remote-rst 首条应放行，实际 %d\n%s", n, f.logs.dump())
+	}
+	for _, line := range strings.Split(f.logs.dump(), "\n") {
+		if strings.Contains(line, "RELAY-STREAM-DROP") && !strings.Contains(line, "class=") {
+			t.Fatalf("STREAM-DROP 行缺失 class 分类字段：%s", line)
+		}
+	}
+}
+
+func waitLogClass(t *testing.T, f *fixture, sub string, want int) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if f.logs.count(sub) >= want {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("等待日志 %q 达 %d 条超时，实际 %d\n%s", sub, want, f.logs.count(sub), f.logs.dump())
+}
+
+// 集成：正常请求完成 → 执行端 http.Server 关流（RST）→ relay 应记
+// class=remote-rst（常态分类，可与其他真故障一眼区分），不再是无因 err=nil。
+func TestStreamDropNormalCompletionIsRemoteRST(t *testing.T) {
+	f := newFixture(t, Config{})
+	f.executor(echoHandler())
+
+	code, body := f.get("/ping")
+	if code != 200 || body != "pong" {
+		t.Fatalf("正常请求失败：code=%d body=%q", code, body)
+	}
+	waitLogClass(t, f, "RELAY-STREAM-DROP backend=agent", 1)
+	line := f.logs.find("class=remote-rst")
+	if line == "" {
+		t.Fatalf("正常完成应分类为 remote-rst\n%s", f.logs.dump())
+	}
+	if f.rs.StreamDrops() < 1 {
+		t.Fatalf("正常完成的流应计入 StreamDrops，实际 %d", f.rs.StreamDrops())
+	}
+}
+
+// 集成：隧道中途死亡（两条挂起流）→ 每条记 class=tunnel-closed 逐条可见，
+// 不被限频吞掉。这正是池未断但连接抖动时要能数清死因的场景。
+func TestStreamDropTunnelClosedPerStream(t *testing.T) {
+	f := newFixture(t, Config{})
+	m := f.executor(echoHandler())
+
+	results := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			resp, err := f.client().Get("http://" + f.backend + "/hang")
+			if err != nil {
+				results <- err
+				return
+			}
+			defer resp.Body.Close()
+			_, err = io.ReadAll(resp.Body)
+			results <- err
+		}()
+	}
+	// 等两条流都已打开（hang 已 flush 响应头，流必然已建）。
+	time.Sleep(300 * time.Millisecond)
+	m.Close()
+
+	for i := 0; i < 2; i++ {
+		select {
+		case <-results:
+		case <-time.After(3 * time.Second):
+			t.Fatal("隧道关闭后挂起请求未收尾")
+		}
+	}
+	waitLogClass(t, f, "class=tunnel-closed", 2)
+	if f.rs.StreamDrops() < 2 {
+		t.Fatalf("两条被杀的流应计数 ≥2，实际 %d\n%s", f.rs.StreamDrops(), f.logs.dump())
+	}
+}
+
+// 集成：执行端只半关闭（EOF）不关流、控制面保持连接不关 → 上行等待必须
+// 被 streamUpWaitTimeout 截断（half-open-timeout），handleConn 不再永久
+// 占用连接配额槽。
+func TestStreamDropHalfOpenUpWaitTimeout(t *testing.T) {
+	old := streamUpWaitTimeout
+	streamUpWaitTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { streamUpWaitTimeout = old })
+
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "no hijack", 500)
+			return
+		}
+		conn, buf, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		fmt.Fprint(buf, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Type: text/plain\r\n\r\nok")
+		_ = buf.Flush()
+		if sc, ok := conn.(interface{ CloseWrite() error }); ok {
+			_ = sc.CloseWrite()
+		}
+		started <- struct{}{}
+		<-release // 只 EOF 不 RST：流保持打开
+		conn.Close()
+	})
+	f := newFixture(t, Config{})
+	f.executor(handler)
+
+	conn, err := net.Dial("tcp", f.backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	fmt.Fprint(conn, "GET /half HTTP/1.1\r\nHost: x\r\n\r\n")
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	body, err := io.ReadAll(conn)
+	if err != nil || !strings.HasSuffix(string(body), "ok") || !strings.Contains(string(body), "200 OK") {
+		t.Fatalf("半关闭响应应完整送达：body=%q err=%v", body, err)
+	}
+	select {
+	case <-started:
+	default:
+		t.Fatal("执行端 handler 未运行（半关闭未发生）")
+	}
+	// 此时下行已 EOF、上行无数据、连接仍开着：等超时分类日志。
+	waitLogClass(t, f, "class=half-open-timeout", 1)
+	if !strings.Contains(f.logs.find("class=half-open-timeout"), "RELAY-STREAM-DROP") {
+		t.Fatalf("半开超时应记 STREAM-DROP 分类行\n%s", f.logs.dump())
+	}
+}

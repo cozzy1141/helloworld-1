@@ -30,7 +30,7 @@
 // 稳定性约束（这一层没有就没有上层的稳定）：
 //
 //   - 读有 deadline：ReadTimeout 内收不到任何帧就判定对端失联并关闭整条隧道，
-//     半开连接不会永远挂着；v2 另有 PONG 超时（默认等于心跳间隔），
+//     半开连接不会永远挂着；v2 另有 PONG 超时（默认 3× 心跳间隔，容忍偶发迟到），
 //     盯住"还在读、但不再应答"的假活连接。
 //   - 写有 deadline：WriteTimeout 内写不出去同样关闭隧道，一条卡死的 TCP
 //     不会把所有流一起憋住。
@@ -76,10 +76,16 @@ const (
 )
 
 // 默认参数。心跳 15s 远低于 nginx/LB 常见的 60s 空闲切断；
-// v2 的 pong 超时默认等于心跳间隔（Chisel 模式），不会另设一个更短的阈值。
+// v2 的 pong 超时默认是心跳间隔的 3 倍（45s）：容忍连续 2 次 PONG 因
+// GC 停顿 / 共享机 CPU 节流 / 瞬时网络抖动迟到。曾默认等于心跳间隔
+// （只有一个间隔的容忍），在 Colab/Kaggle 这类被节流的共享 vCPU 上单次
+// 迟到就杀整条隧道，把隧道上每条流都打成 STREAM-DROP 后立刻重连，
+// 池还活着却持续抖动（RELAY-STREAMDROP-1808）。真半开由 ReadTimeout
+// （45s 无任何帧）与 pong 超时（45s 无 PONG）双双兜底，检测延迟不变。
 const (
 	DefaultWindow        = 256 << 10
 	DefaultPingInterval  = 15 * time.Second
+	DefaultPongTimeout   = 3 * DefaultPingInterval
 	DefaultReadTimeout   = 45 * time.Second
 	DefaultWriteTimeout  = 15 * time.Second
 	DefaultAcceptBacklog = 256
@@ -103,8 +109,8 @@ type Options struct {
 	Window int
 	// PingInterval 是心跳间隔；零值取 DefaultPingInterval。
 	PingInterval time.Duration
-	// PongTimeout 是 v2 等待 PONG 的最长时间；零值取 PingInterval。
-	// 只在 v2 生效，v1 不期待 PONG。
+	// PongTimeout 是 v2 等待 PONG 的最长时间；零值取 3×PingInterval
+	// （见 DefaultPongTimeout 的注释）。只在 v2 生效，v1 不期待 PONG。
 	PongTimeout time.Duration
 	// DisableEarlyWindowUpdate 关闭"读到半窗就回 WINDOW 授信"的优化，
 	// 改为消费完当前缓冲才授信。零值 false 保持现有早期授信行为。仅 v2 生效。
@@ -125,7 +131,7 @@ func (o Options) withDefaults() Options {
 		o.PingInterval = DefaultPingInterval
 	}
 	if o.PongTimeout <= 0 {
-		o.PongTimeout = o.PingInterval
+		o.PongTimeout = 3 * o.PingInterval
 	}
 	if o.ReadTimeout <= 0 {
 		o.ReadTimeout = DefaultReadTimeout
@@ -286,7 +292,7 @@ func (m *Mux) readLoop() {
 		case frameRST:
 			if s := m.lookup(id); s != nil {
 				m.drop(id)
-				s.reset()
+				s.resetWith(TermRemoteRST)
 			}
 		case frameWindow:
 			if len(payload) >= 4 {
@@ -395,7 +401,7 @@ func (m *Mux) accept(id uint32) *Stream {
 		return s
 	default:
 		m.drop(id)
-		s.reset()
+		s.resetWith(TermAcceptBacklog)
 		_ = m.send(frameRST, id, nil)
 		return nil
 	}
@@ -450,7 +456,7 @@ func (m *Mux) closeWith(err error) {
 		// 先关底层连接再去抢写锁：若有写正卡在 TCP 上，关连接能让它立刻返回。
 		_ = m.conn.Close()
 		for _, s := range streams {
-			s.reset()
+			s.resetWith(TermTunnelClosed)
 		}
 	})
 }
@@ -498,6 +504,31 @@ func (m *Mux) Stats() Stats {
 // Read 必须响应 SetReadDeadline：net/http 在 handler 返回前会起一个后台读
 // 预读下一个请求，hijack 时通过设置读 deadline 把它叫醒。deadline 若是
 // no-op，那个后台读永远阻塞，WebSocket Upgrade 就会卡死。
+// TermReason 是一条流终止的原因（first-wins，Done 关闭后不再变）。
+// 过去 reset() 对所有路径一视同仁：对端正常 RST（执行端 HTTP handler
+// 结束后关 conn 的常态）、本端窗口溢出 abort、整条隧道关闭全都只剩
+// closed=true，上层（relay）只能靠 mux.Err() 猜，err=nil 的真缺陷
+// （如窗口溢出）被当正常关闭抑制进日志窗口，根因不可见。
+type TermReason string
+
+const (
+	// TermNone 表示流尚未终止（至多对端半关闭 EOF）。
+	TermNone TermReason = ""
+	// TermRemoteRST 表示对端发来 RST。执行端 http.Server 在 handler
+	// 结束后 Close 流即走此路，数据通常已在 RST 前发完（缓冲先读完）。
+	TermRemoteRST TermReason = "remote-rst"
+	// TermTunnelClosed 表示整条隧道被关闭（对端断开/读超时/pong 超时/
+	// 本端 Close），流随隧道一起作废，具体错误看 Mux.Err()。
+	TermTunnelClosed TermReason = "tunnel-closed"
+	// TermLocalAbort 表示本端主动 abort（Close/RST）。
+	TermLocalAbort TermReason = "local-abort"
+	// TermLocalOverflow 表示 v2 下接收缓冲超过窗口+一帧：对端无视流控
+	// 或本端消费者太慢把缓冲喂爆，本端复位保内存。这是真异常信号。
+	TermLocalOverflow TermReason = "local-overflow"
+	// TermAcceptBacklog 表示被动侧 Accept 队列已满，新流被拒。
+	TermAcceptBacklog TermReason = "accept-backlog"
+)
+
 type Stream struct {
 	mux *Mux
 	id  uint32
@@ -507,6 +538,7 @@ type Stream struct {
 	off     int
 	eof     bool // 对端已半关闭
 	closed  bool // 本端 Close 或对端 RST：读写都不再可用
+	term    TermReason
 	eofSent bool
 	readDL  time.Time
 	writeDL time.Time
@@ -551,7 +583,7 @@ func (s *Stream) push(p []byte) {
 	// 留一帧的余量给授信在途的情况。
 	if s.mux.opt.V2 && len(s.buf)-s.off+len(p) > s.mux.opt.Window+MaxPayload {
 		s.mu.Unlock()
-		s.abort()
+		s.abortWith(TermLocalOverflow)
 		return
 	}
 	if s.off > 0 && s.off == len(s.buf) {
@@ -570,23 +602,46 @@ func (s *Stream) remoteEOF() {
 }
 
 // reset 把流标记为作废并唤醒所有等待者；不发任何帧、不动 Mux 的表。
-func (s *Stream) reset() {
+// 默认原因 TermLocalAbort；对端 RST / 隧道关闭 / 溢出等路径走 resetWith
+// 记下真实原因（first-wins，先到的为准）。
+func (s *Stream) reset() { s.resetWith(TermLocalAbort) }
+
+func (s *Stream) resetWith(r TermReason) {
 	s.mu.Lock()
 	s.closed = true
 	s.eof = true
+	if s.term == TermNone {
+		s.term = r
+	}
 	s.mu.Unlock()
 	s.once.Do(func() { close(s.doneCh) })
 	wake(s.readCh)
 	wake(s.writeCh)
 }
 
+// DoneReason 返回流的终止原因；流未终止时为 TermNone（含仅对端 EOF 半关）。
+func (s *Stream) DoneReason() TermReason {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.term
+}
+
+// RemoteEOF 报告对端是否已半关闭（EOF 帧），且流尚未被作废。
+func (s *Stream) RemoteEOF() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.eof && s.term == TermNone
+}
+
 // abort 主动作废这条流并通知对端。
-func (s *Stream) abort() {
+func (s *Stream) abort() { s.abortWith(TermLocalAbort) }
+
+func (s *Stream) abortWith(r TermReason) {
 	s.mu.Lock()
 	already := s.closed
 	s.mu.Unlock()
 	s.mux.drop(s.id)
-	s.reset()
+	s.resetWith(r)
 	if !already {
 		_ = s.mux.send(frameRST, s.id, nil)
 	}

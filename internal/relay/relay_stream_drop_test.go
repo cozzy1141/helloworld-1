@@ -18,7 +18,7 @@ func TestStreamDropNilErrRateLimited(t *testing.T) {
 	t.Cleanup(func() { streamDropLogWindow = oldWindow })
 
 	f := newFixture(t, Config{})
-	f.rs.streamDrop("kaggle-1", nil, nil)
+	f.rs.streamDrop("kaggle-1", nil, "remote-rst", nil)
 
 	if n := f.logs.count("RELAY-STREAM-DROP backend=kaggle-1"); n != 1 {
 		t.Fatalf("首条 err=nil 的 STREAM-DROP 应立即记，实际 %d 条\n%s", n, f.logs.dump())
@@ -29,7 +29,7 @@ func TestStreamDropNilErrRateLimited(t *testing.T) {
 
 	// 同一 backend 在窗口内重复：全部抑制，只累加计数。
 	for i := 0; i < 100; i++ {
-		f.rs.streamDrop("kaggle-1", nil, nil)
+		f.rs.streamDrop("kaggle-1", nil, "remote-rst", nil)
 	}
 	if n := f.logs.count("RELAY-STREAM-DROP backend=kaggle-1"); n != 1 {
 		t.Fatalf("窗口内同一 backend 只应记 1 条，实际 %d 条\n%s", n, f.logs.dump())
@@ -41,7 +41,7 @@ func TestStreamDropNilErrRateLimited(t *testing.T) {
 		t.Fatal("streamDropLog 未记录 kaggle-1 的限频状态")
 	}
 	v.(*rateLog).last.Store(time.Now().Unix() - 61)
-	f.rs.streamDrop("kaggle-1", nil, nil)
+	f.rs.streamDrop("kaggle-1", nil, "remote-rst", nil)
 
 	if n := f.logs.count("RELAY-STREAM-DROP backend=kaggle-1"); n != 2 {
 		t.Fatalf("窗口过期后应再记 1 条，实际 %d 条\n%s", n, f.logs.dump())
@@ -64,11 +64,11 @@ func TestStreamDropRealErrNeverSuppressed(t *testing.T) {
 
 	// 先制造一批 err=nil 噪音，再打真异常：两者互不影响。
 	for i := 0; i < 50; i++ {
-		f.rs.streamDrop("kaggle-1", nil, nil)
+		f.rs.streamDrop("kaggle-1", nil, "remote-rst", nil)
 	}
 	const real = 7
 	for i := 0; i < real; i++ {
-		f.rs.streamDrop("kaggle-1", nil, boom)
+		f.rs.streamDrop("kaggle-1", nil, "tunnel-closed", boom)
 	}
 
 	if n := f.logs.count("RELAY-STREAM-DROP backend=kaggle-1"); n != real+1 {
@@ -100,12 +100,12 @@ func TestStreamDropPerBackendIndependent(t *testing.T) {
 
 	f := newFixture(t, Config{})
 	for i := 0; i < 40; i++ {
-		f.rs.streamDrop("kaggle-1", nil, nil)
+		f.rs.streamDrop("kaggle-1", nil, "remote-rst", nil)
 	}
 	for i := 0; i < 40; i++ {
-		f.rs.streamDrop("kaggle-2", nil, nil)
+		f.rs.streamDrop("kaggle-2", nil, "remote-rst", nil)
 	}
-	f.rs.streamDrop("colab-h", nil, nil)
+	f.rs.streamDrop("colab-h", nil, "remote-rst", nil)
 
 	for _, name := range []string{"kaggle-1", "kaggle-2", "colab-h"} {
 		if n := f.logs.count("RELAY-STREAM-DROP backend=" + name); n != 1 {
@@ -120,8 +120,8 @@ func TestStreamDropPerBackendIndependent(t *testing.T) {
 		}
 		v.(*rateLog).last.Store(time.Now().Unix() - 61)
 	}
-	f.rs.streamDrop("kaggle-1", nil, nil)
-	f.rs.streamDrop("kaggle-2", nil, nil)
+	f.rs.streamDrop("kaggle-1", nil, "remote-rst", nil)
+	f.rs.streamDrop("kaggle-2", nil, "remote-rst", nil)
 	if line := f.logs.find("此前 39 次未记录"); line == "" {
 		t.Fatalf("窗口过期应带出 39 次抑制计数，实际：\n%s", f.logs.dump())
 	}
@@ -145,7 +145,7 @@ func TestStreamDropConcurrentNoLostCount(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for i := 0; i < per; i++ {
-				f.rs.streamDrop("kaggle", nil, nil)
+				f.rs.streamDrop("kaggle", nil, "remote-rst", nil)
 			}
 		}()
 	}
