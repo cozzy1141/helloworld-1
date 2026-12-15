@@ -180,12 +180,13 @@ func (s *Server) fenceMatches(name string, f fence) (*agent, bool) {
 	return ag, true
 }
 
-// fenceRejectLogWindow 是 FENCE-REJECT 的抑制窗口。空载后端被探活方每 5 秒
-// forward 一次，不限频时 12 小时能刷出 3 万多行（问题清单 #48）。60 秒足够
-// 让真故障在日志里留痕，又不会把 relay 日志淹没。
+// fenceRejectLogWindow 是 FENCE-REJECT 的抑制窗口。旧持有者/旧凭证可能
+// 每 5 秒重试一次，不限频时 12 小时能刷出 3 万多行（问题清单 #48）。
+// 5 分钟窗口让首条真故障立即留痕，之后按窗口汇总“此前 N 次未记录”，
+// 既保可见性又把持续重试压到每后端每窗口最多一行。
 //
 // 是变量而非常量，测试用短窗口验证抑制与计数语义。
-var fenceRejectLogWindow = 60 * time.Second
+var fenceRejectLogWindow = 5 * time.Minute
 
 // fenceReject 记一条写回被拒日志，便于事后核对旧持有者是否还在尝试接管。
 //
@@ -257,15 +258,27 @@ func (s *Server) Unregister(name, token string, generation uint64) bool {
 	return true
 }
 
-// agentForFence 是转发流的准入：控制面连接到达时带上当时快照到的 fence，
-// 只有仍与当前持有者一致才允许在隧道上 Open 流。
-func (s *Server) agentForFence(name string, f fence) *agent {
-	ag, ok := s.fenceMatches(name, f)
-	if !ok {
-		s.fenceReject("forward", name, f)
-		return nil
+// agentForFence 是转发流的准入：控制面连接到达时带上当时快照到的 fence。
+// empty=true 表示当前没有任何执行端挂载（调用方按“空载”快速拒绝，不记
+// FENCE-REJECT）：探活方每 5 秒打一次空载端口并不是 fencing 冲突，逐条记
+// FENCE-REJECT 正是问题清单 #48 的主要噪音源。
+//
+// 只有“当前确有持有者、但来者拿的是非零且不匹配的旧凭证”才算真正的
+// stale forward，仍记 FENCE-REJECT。fence 为零表示 accept 时还没有持有者
+// （随后执行端恰好注册上来），此时采用当前持有者，避免把注册竞态误报成
+// 旧持有者写回——与“有执行端就转发”的语义一致。
+func (s *Server) agentForFence(name string, f fence) (ag *agent, empty bool) {
+	s.mu.RLock()
+	cur := s.agents[name]
+	s.mu.RUnlock()
+	if cur == nil {
+		return nil, true
 	}
-	return ag
+	if f.generation == 0 || cur.fence.equal(f) {
+		return cur, false
+	}
+	s.fenceReject("forward", name, f)
+	return nil, false
 }
 
 // closeDetached 关闭已从 agents 表摘下的 agent（顶替 drain、后端删除、
