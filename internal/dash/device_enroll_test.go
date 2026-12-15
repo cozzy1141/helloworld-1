@@ -393,9 +393,16 @@ func TestEnrollWindowsCommandGeneration(t *testing.T) {
 	for _, want := range []string{
 		"$env:BRIDGE_ENROLL_CODE='" + code + "'",
 		"$env:BRIDGE_ENROLL_SERVER='https://code.example.test'",
+		"Set-ExecutionPolicy -Scope Process Bypass",
 		"https://code.stickland.top/dl/install-bridge.ps1",
 		windowsInstallScriptURL,
-		"& $p -Roots 'C:\\work,C:\\Windows\\Temp'",
+		"https://code.stickland.top/dl/bridge-windows-amd64.exe",
+		windowsBinaryURL,
+		"https://code.stickland.top/dl/bridge-windows-amd64.exe.sha256",
+		windowsBinarySHA256URL,
+		"-DownloadUrl 'https://code.stickland.top/dl/bridge-windows-amd64.exe'",
+		"-Sha256 $s",
+		"-Roots 'C:\\work,C:\\Windows\\Temp'",
 	} {
 		if !strings.Contains(win, want) {
 			t.Fatalf("Windows 命令缺少 %q: %s", want, win)
@@ -403,6 +410,9 @@ func TestEnrollWindowsCommandGeneration(t *testing.T) {
 	}
 	if strings.Contains(win, "github.com/stickland1101/bridge/releases") {
 		t.Fatalf("Windows 命令不应再指向不存在的 GitHub release: %s", win)
+	}
+	if strings.Contains(win, "arm64") {
+		t.Fatalf("Windows 命令不应引用镜像上 404 的 arm64 资产: %s", win)
 	}
 	if strings.Contains(win, "\n") || strings.Contains(win, "\r") {
 		t.Fatalf("Windows 命令必须是单行: %q", win)
