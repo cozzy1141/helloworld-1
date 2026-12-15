@@ -178,6 +178,90 @@ func TestRewriteMCPServersLogging(t *testing.T) {
 	}
 }
 
+// 5262：新 pi 会话的 codeg-mcp --features 必须含 lane，否则落盘的
+// .pi/mcp.json 无 lane 标记、工具面只剩原生工具。session/new 与
+// session/load 都要补；已有 lane 不重复；非 codeg-mcp 条目不动；
+// 完全没有 --features 的条目不动（走默认开关，不凭空收窄）。
+func TestRewriteMCPServersStampsLaneFeature(t *testing.T) {
+	featuresOf := func(t *testing.T, out []byte) []string {
+		t.Helper()
+		msg := decodeLine(t, out)
+		var found []string
+		for _, e := range mcpEntries(t, msg) {
+			if e["name"] != "codeg-mcp" {
+				continue
+			}
+			args, _ := e["args"].([]any)
+			for i, a := range args {
+				if s, _ := a.(string); s == "--features" && i+1 < len(args) {
+					found = append(found, args[i+1].(string))
+				}
+				if s, _ := a.(string); strings.HasPrefix(s, "--features=") {
+					found = append(found, strings.TrimPrefix(s, "--features="))
+				}
+			}
+		}
+		return found
+	}
+	base := "feedback,sessions,automations,taskboard"
+	cases := []struct {
+		name string
+		line string
+		want string // 期望的 features 值；"" = 不应出现 --features
+	}{
+		{
+			"session/new 分离形态追加 lane",
+			`{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"mcpServers":[{"name":"codeg-mcp","command":"/usr/local/bin/codeg-mcp","args":["--features","` + base + `","--token","t"]}]}}`,
+			base + ",lane",
+		},
+		{
+			"session/load 等号形态追加 lane",
+			`{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"mcpServers":[{"name":"codeg-mcp","command":"/usr/local/bin/codeg-mcp","args":["--features=` + base + `"]}]}}`,
+			base + ",lane",
+		},
+		{
+			"已有 lane 幂等",
+			`{"jsonrpc":"2.0","id":3,"method":"session/new","params":{"mcpServers":[{"name":"codeg-mcp","command":"/usr/local/bin/codeg-mcp","args":["--features","` + base + `,lane"]}]}}`,
+			base + ",lane",
+		},
+		{
+			"无 --features 不动",
+			`{"jsonrpc":"2.0","id":4,"method":"session/new","params":{"mcpServers":[{"name":"codeg-mcp","command":"/usr/local/bin/codeg-mcp","args":["--token","t"]}]}}`,
+			"",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// rules/swap 全空也要打戳：注入不依赖隧道是否生效。
+			out, _ := rewriteMCPServers([]byte(tc.line), nil, "", "", nil)
+			got := featuresOf(t, out)
+			if tc.want == "" {
+				if len(got) != 0 {
+					t.Fatalf("无 --features 条目不应被补造，features=%v", got)
+				}
+				return
+			}
+			if len(got) != 1 || got[0] != tc.want {
+				t.Fatalf("features = %v, want [%s]", got, tc.want)
+			}
+		})
+	}
+
+	// 非 codeg-mcp 条目的 --features 不许被碰。
+	line := `{"jsonrpc":"2.0","id":5,"method":"session/new","params":{"mcpServers":[{"name":"other","command":"/bin/other","args":["--features","x"]}]}}`
+	out, n := rewriteMCPServers([]byte(line), nil, "", "", nil)
+	if n != 0 || string(out) != line {
+		t.Fatalf("非 codeg-mcp 条目被改: n=%d out=%s", n, out)
+	}
+
+	// 接管列表（迁移 session/load 下发）同样打戳。
+	raw := json.RawMessage(`[{"name":"codeg-mcp","command":"/usr/local/bin/codeg-mcp","args":["--features","` + base + `"]}]`)
+	got := rewriteMCPServerList(raw, nil, "", "", nil)
+	if !strings.Contains(string(got), base+",lane") {
+		t.Fatalf("接管列表缺 lane: %s", got)
+	}
+}
+
 func TestParseMCPServersBothShapes(t *testing.T) {
 	arr := []byte(`{"method":"session/new","params":{"mcpServers":[{"name":"a","command":"/x","args":["1"],"cwd":"/c","env":{"E":"v"}}]}}`)
 	got := parseMCPServers(arr)

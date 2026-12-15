@@ -18,6 +18,14 @@ package main
 //   args     整个参数是绝对路径时改写；`--flag=/abs` 形式改写 "=" 右侧；
 //            其它参数（--root 之外的纯文本/相对路径）不动。
 //   cwd      绝对路径按 path_map 改写。
+//   features codeg-mcp 条目的 --features 必须含 lane（5262）：codeg 下发
+//            的 features 恒为 feedback,sessions,automations,taskboard，
+//            新 pi 会话的 .pi/mcp.json 就此写死、无 lane 时工具面只剩
+//            原生 bash/read/edit/write。acp-remote 在转发前把 lane 补进
+//            --features（两种形态都认）。lane 是 bridge 侧标记：真正启动
+//            codeg-mcp 的一端是 deploy/codeg-mcp-workspace.py 聚合器，
+//            它把 lane 从转发给原生 codeg-mcp 的 argv 里剥掉、并无条件
+//            并入 lane_notify 工具定义（override 不动）。
 //   env      值本身是绝对路径时改写；`VAR=/abs` 改写右侧；
 //            `:` 分隔且每段都是绝对路径的列表逐段改写；其它值不动。
 //
@@ -177,9 +185,9 @@ func isSessionStartMethod(method string) bool {
 // 与改动字段数；没有任何改动时返回原字节（保证“其它字段一个字节不动”
 // 的既有不变量）。logf 可为 nil。
 func rewriteMCPServers(raw []byte, rules map[string]string, swapFrom, swapTo string, logf func(string, ...any)) ([]byte, int) {
-	if len(rules) == 0 && (swapFrom == "" || swapTo == "") {
-		return raw, 0
-	}
+	// 无规则/无替换时不再整行早退：codeg-mcp 的 lane feature 注入
+	// （见文件头）必须与隧道 wrapper 是否生效无关，否则隧道没装上时
+	// 新会话的 mcp.json 连 lane 标记都没有。无改动仍原字节返回。
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return raw, 0
@@ -242,6 +250,9 @@ func rewriteMCPEntry(name string, entry map[string]any, rules map[string]string,
 		}
 	}
 
+	origCmd, _ := entry["command"].(string)
+	isCodeg := name == "codeg-mcp" || filepath.Base(origCmd) == "codeg-mcp"
+
 	if cmd, ok := entry["command"].(string); ok && cmd != "" {
 		next := cmd
 		if strings.HasPrefix(next, "/") {
@@ -258,16 +269,23 @@ func rewriteMCPEntry(name string, entry map[string]any, rules map[string]string,
 		}
 	}
 
-	if args, ok := entry["args"].([]any); ok {
-		for i, a := range args {
-			s, ok := a.(string)
-			if !ok {
-				continue
-			}
-			if next := rewriteMCPArg(s, rules); next != s {
-				args[i] = next
-				logChange("args["+strconv.Itoa(i)+"]", s, next)
-			}
+	args, _ := entry["args"].([]any)
+	for i, a := range args {
+		s, ok := a.(string)
+		if !ok {
+			continue
+		}
+		if next := rewriteMCPArg(s, rules); next != s {
+			args[i] = next
+			logChange("args["+strconv.Itoa(i)+"]", s, next)
+		}
+	}
+	// lane feature 注入（5262）：只认 codeg-mcp 提供方条目，其他 server
+	// 的 --features 不动。详见文件头 features 一条。
+	if isCodeg {
+		if next, changed := ensureLaneFeature(args); changed {
+			entry["args"] = next
+			logChange("args.features", mcpFeaturesValue(args), mcpFeaturesValue(next))
 		}
 	}
 
@@ -296,6 +314,80 @@ func rewriteMCPEntry(name string, entry map[string]any, rules map[string]string,
 		}
 	}
 	return changes
+}
+
+// laneFeature 是 bridge 侧的 feature 标记：codeg-mcp-workspace.py
+// 聚合器消费它（剥离转发 argv、并入 lane_notify 工具），原生
+// codeg-mcp 从不收到这个 token。
+const laneFeature = "lane"
+
+func hasLaneFeature(v string) bool {
+	for _, p := range strings.Split(v, ",") {
+		if strings.TrimSpace(p) == laneFeature {
+			return true
+		}
+	}
+	return false
+}
+
+func withLaneFeature(v string) string {
+	v = strings.TrimSuffix(v, ",")
+	if strings.TrimSpace(v) == "" {
+		return laneFeature
+	}
+	return v + "," + laneFeature
+}
+
+// mcpFeaturesValue 取 args 里 --features 的值（两种形态），无则空串。
+// 只用于改写日志（features 值不含密钥）。
+func mcpFeaturesValue(args []any) string {
+	for i, a := range args {
+		s, ok := a.(string)
+		if !ok {
+			continue
+		}
+		if s == "--features" && i+1 < len(args) {
+			v, _ := args[i+1].(string)
+			return v
+		}
+		if strings.HasPrefix(s, "--features=") {
+			return strings.TrimPrefix(s, "--features=")
+		}
+	}
+	return ""
+}
+
+// ensureLaneFeature 给既有 --features 值追加 lane。已含或根本没有
+// --features 时原样返回（changed=false）：缺失形态走 codeg-mcp 默认
+// 开关，聚合器对 tools/list 无条件并入 lane_notify，工具面不依赖
+// 这个标记；凭空补一个 --features 反而可能收窄默认开关。
+func ensureLaneFeature(args []any) ([]any, bool) {
+	for i, a := range args {
+		s, ok := a.(string)
+		if !ok {
+			continue
+		}
+		switch {
+		case s == "--features":
+			if i+1 >= len(args) {
+				return append(args, laneFeature), true
+			}
+			v, ok := args[i+1].(string)
+			if !ok || hasLaneFeature(v) {
+				return args, false
+			}
+			args[i+1] = withLaneFeature(v)
+			return args, true
+		case strings.HasPrefix(s, "--features="):
+			v := strings.TrimPrefix(s, "--features=")
+			if hasLaneFeature(v) {
+				return args, false
+			}
+			args[i] = "--features=" + withLaneFeature(v)
+			return args, true
+		}
+	}
+	return args, false
 }
 
 // rewriteMCPPath 改写单个绝对路径；相对路径/未命中映射原样返回。

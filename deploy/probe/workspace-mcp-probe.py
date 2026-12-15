@@ -26,7 +26,11 @@ ARGS = [
     "--socket-path", "/tmp/codeg-delegation-419316.sock",
     "--token", "0123456789abcdef0123456789abcdef",
     "--parent-pid", "419316",
-    "--features", "feedback,sessions,automations,taskboard",
+    # Mirrors the config acp-remote stamps into a new pi session
+    # (5262): lane is the bridge-side marker the workspace aggregator
+    # consumes to expose lane_notify; it is stripped before the
+    # native codeg-mcp child is spawned, so it must never reach it.
+    "--features", "feedback,sessions,automations,taskboard,lane",
 ]
 EXEC_PROBE = CWD.rstrip("/") + "/wsprobe-exec.txt"
 CTL_PROBE = CWD.rstrip("/") + "/wsprobe-control.txt"
@@ -98,8 +102,8 @@ def main():
     tools = (r or {}).get("result", {}).get("tools", [])
     names = sorted(t["name"] for t in tools)
     print("TOOLS", len(names), names)
-    if "workspace_bash" not in names:
-        print("FAIL: aggregator tools missing")
+    if "workspace_bash" not in names or "lane_notify" not in names:
+        print("FAIL: aggregator tools missing (lane_notify must be exposed to new sessions)")
         return 1
 
     failed = []
