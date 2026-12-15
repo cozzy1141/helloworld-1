@@ -22,7 +22,9 @@ func overlayColabProviderStatus(cards []Backend, statuses []ProviderStatus) {
 			if name == "" {
 				continue
 			}
-			if _, exists := idx[name]; !exists {
+			// 同名条目不先到先得：离线历史条目排在前时不能压掉后面的
+			// 在线条目（会话信号随之变 0）。质量分高者胜，同分后者胜。
+			if prev, exists := idx[name]; !exists || providerBackendScore(b) >= providerBackendScore(prev) {
 				idx[name] = b
 			}
 		}
@@ -84,7 +86,12 @@ func applyColabProviderStatus(card *Backend, b ProviderBackendStatus) {
 	}
 
 	if freshProbe {
-		// 探活拿到的是执行端实时画像（含动态 max_sessions），保持不动。
+		// 探活拿到的是执行端实时画像（含动态 max_sessions），保持不动；
+		// 仅当 sessions 为 0 而 registry 的 free 信号在场时按 max-free
+		// 兜底（不读 health.active：那是 exec 槽，不数 ACP 会话）。
+		if card.Sessions == 0 {
+			card.Sessions = registryCardSessions(card)
+		}
 		return
 	}
 
