@@ -37,6 +37,9 @@ nonce 配置来源（按优先级）
     __BRIDGE_STATE__ downloaded
     __BRIDGE_ARTIFACTS__ {...}
     __BRIDGE_LEASE__ {"kind":"kaggle","id":"...","expires_at":...}
+    __KAGGLE_GITCRED__ {"degraded":false,"dst":"...","ls_remote_rc":0,"state":"staged",...}
+    __BRIDGE_GITCRED__ {"degraded":false,...}
+    __KAGGLE_GITCRED_DEGRADED__ reason=staging_missing
     heartbeat ts=... uptime_s=60 pid=1234 rss_mb=42 state=running
 
 用法：把这个文件作为 script kernel 的 ``script.py`` 直接运行。
@@ -834,6 +837,147 @@ def ensure_roots() -> None:
             pass
 
 
+# —— 3b) git 凭据 staging（与 Colab bootstrap 同一路径/同一实现）——
+#
+# 单文件 script kernel 不能 import harness，故这里逐字镜像
+# harness/colab_templates.py::_GIT_CRED_STAGE_TEMPLATE 的 helper 与常量；
+# tests/test_kaggle_gitcred_staging.py 钉住两侧行为一致。凭据值永不进
+# 返回值、日志、emit 或 git 提交，只记录路径/mode/字节数/ls-remote rc。
+
+#: 显式 git 远端（自证用），禁止从租约文件推断。
+GIT_CRED_REMOTE = "https://github.com/stickland1101/colab-lab.git"
+#: staging 候选根（既有安全通道落点），每个根下按标准文件名查找。
+GIT_CRED_STAGE_ROOTS = ("/work/credstage", "/work/gitcred-stage")
+GIT_CRED_STAGE_FILES = (".git-credentials", ".config/git/credentials", "credentials")
+GIT_CRED_LSREMOTE_TIMEOUT_S = 60
+#: 默认凭据路径与 helper 值（2026-12-09：匿名 HTTPS 在租约出口系统性 401）。
+#: 只写路径，不写凭据值。
+GIT_CRED_DEFAULT_STAGE_FILE = "/work/gitcred-stage/.git-credentials"
+GIT_CRED_DEFAULT_HELPER = "store --file=/work/gitcred-stage/.git-credentials"
+#: bootstrap 以 root/HOME=/root 跑，lane 会话以 root/HOME=/tmp 跑；
+#: 两处 .gitconfig 都是租约上 git 实际会读的全局配置，都要覆盖。
+GIT_CRED_SESSION_HOMES = ("/root", "/tmp")
+
+
+def _git_cred_stage_candidates(stage_roots=None):
+    roots = tuple(stage_roots) if stage_roots else GIT_CRED_STAGE_ROOTS
+    for root in roots:
+        for rel in GIT_CRED_STAGE_FILES:
+            yield os.path.join(root, rel)
+
+
+def ensure_git_default_credential(stage_file=None, homes=None, home=None):
+    """staged 凭据存在时，把租约 git 全局 helper 指向它（不复制、不落空文件）。
+
+    与 Colab staging 片段同语义：缺文件静默跳过，不创建空凭据、不改既有
+    helper；返回值只含 helper 与配置路径，不含任何凭据值。
+    """
+    stage_file = stage_file or GIT_CRED_DEFAULT_STAGE_FILE
+    if not os.path.isfile(stage_file):
+        return {"helper": GIT_CRED_DEFAULT_HELPER, "configs": [], "skipped": True}
+    primary = home or os.path.expanduser("~")
+    selected = []
+    for candidate in (primary,) + tuple(homes if homes is not None else GIT_CRED_SESSION_HOMES):
+        if candidate and candidate not in selected and os.path.isdir(candidate):
+            selected.append(candidate)
+    written = []
+    for candidate in selected:
+        cfg = os.path.join(candidate, ".gitconfig")
+        subprocess.run(
+            ["git", "config", "--file", cfg, "credential.helper", GIT_CRED_DEFAULT_HELPER],
+            check=True, capture_output=True, timeout=30,
+        )
+        written.append(cfg)
+    return {"helper": GIT_CRED_DEFAULT_HELPER, "configs": written, "skipped": False}
+
+
+def ensure_git_credentials(stage_roots=None, remote=None, home=None):
+    """把 staging 区的 git 凭据装到 ~/.config/git/credentials（0600），并做 ls-remote 自证。
+
+    与 Colab staging 片段同语义：自动 mkdir -p ~/.config/git；只从既有安全
+    通道的 staging 路径复制，落位后 chmod 0600 并写 credential.helper=store；
+    ls-remote 显式远端自证只记录 rc，stdout/stderr 一律不上抛；返回 dict
+    仅含 src/dst/mode/bytes/ls_remote_rc/default_helper，不含任何凭据值。
+    任一候选路径都找不到时抛 RuntimeError（由调用方显式降级留证）。
+    """
+    home = home or os.path.expanduser("~")
+    dst_dir = os.path.join(home, ".config", "git")
+    os.makedirs(dst_dir, exist_ok=True)
+    dst = os.path.join(dst_dir, "credentials")
+    src = next((p for p in _git_cred_stage_candidates(stage_roots) if os.path.isfile(p)), None)
+    if src is None:
+        roots = list(stage_roots) if stage_roots else list(GIT_CRED_STAGE_ROOTS)
+        raise RuntimeError(
+            "gitcred staging missing: roots=%s files=%s" % (roots, list(GIT_CRED_STAGE_FILES))
+        )
+    shutil.copyfile(src, dst)
+    os.chmod(dst, 0o600)
+    subprocess.run(
+        ["git", "config", "--global", "credential.helper", "store"],
+        check=True, capture_output=True, timeout=30,
+    )
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    r = subprocess.run(
+        ["git", "ls-remote", remote or GIT_CRED_REMOTE, "HEAD"],
+        capture_output=True, text=True, timeout=GIT_CRED_LSREMOTE_TIMEOUT_S, env=env,
+    )
+    default_helper = ensure_git_default_credential(home=home)
+    return {
+        "src": src,
+        "dst": dst,
+        "mode": oct(os.stat(dst).st_mode & 0o777),
+        "bytes": os.path.getsize(dst),
+        "ls_remote_rc": r.returncode,
+        "default_helper": default_helper,
+    }
+
+
+def stage_git_credentials(stage_roots=None, remote=None, home=None):
+    """执行 staging；缺失/失败不 abort，返回显式 degraded 状态供日志留证。
+
+    Kaggle 仍要能跑只读/无凭据 lane，故无 staging 时不 fail-closed 退出，
+    而是返回 ``degraded=true`` + ``reason`` 让调用方 emit 明确降级标记。
+    返回值只含路径/mode/bytes/rc/错误类型，绝不含任何凭据值。
+    """
+    try:
+        state = ensure_git_credentials(
+            stage_roots=stage_roots, remote=remote, home=home
+        )
+    except Exception as exc:  # noqa: BLE001 — 显式降级，不静默、不阻断只读 lane
+        message = str(exc)
+        reason = "staging_missing" if "gitcred staging missing" in message else "staging_error"
+        return {
+            "state": "degraded",
+            "degraded": True,
+            "reason": reason,
+            "error": "%s: %s" % (type(exc).__name__, message),
+        }
+    out = {"state": "staged", "degraded": False, "reason": ""}
+    out.update(state)
+    if state.get("ls_remote_rc") not in (0, None):
+        out["state"] = "degraded"
+        out["degraded"] = True
+        out["reason"] = "ls_remote_failed"
+    return out
+
+
+def emit_git_cred_evidence(state: dict) -> None:
+    """输出 staging 证据行；只含元数据，任何情况下都不打印凭据内容。"""
+    payload = json.dumps(state, sort_keys=True)
+    emit("__KAGGLE_GITCRED__", payload)
+    emit("__BRIDGE_GITCRED__", payload)
+    if state.get("degraded"):
+        emit(
+            "__KAGGLE_GITCRED_DEGRADED__",
+            "reason=%s state=%s" % (state.get("reason") or "unknown", state.get("state") or "degraded"),
+        )
+        log(
+            "git cred staging degraded: reason=%s (continuing; no-credential/read-only lanes only)"
+            % (state.get("reason") or "unknown")
+        )
+
+
 # —— 4) bridge 二进制 ——
 
 
@@ -1440,6 +1584,10 @@ def main() -> int:
     globals()["ROOTS"] = roots
     emit("__KAGGLE_WORK__", work_mode + " roots=" + roots)
     ensure_roots()
+    # 与 Colab bootstrap 相同 staging 路径；缺失时显式 degraded 标记并继续，
+    # 保留只读/无凭据 lane 可启动，不再静默假装有 git 能力。
+    gitcred_state = stage_git_credentials()
+    emit_git_cred_evidence(gitcred_state)
 
     node_version = ensure_node()
     emit("__BRIDGE_NODE__", node_version or "none")
