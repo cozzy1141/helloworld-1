@@ -25,7 +25,7 @@ const (
 	codexPackage = "@agentclientprotocol/codex-acp"
 	// codexPin 是实测可用的固定版本。升级须重走 create 的 2–6 步验证。
 	codexPin = "2.12.0"
-	// codexModel 是网关侧实测可用的模型（config.toml 的 model）。
+	// codexModel 是未设置 BRIDGE_CODEX_MODEL 时的默认模型（config.toml 的 model）。
 	codexModel = gatewayFlashModel
 	// codexAdapterRel 是 dist/index.js 相对安装前缀的路径。
 	codexAdapterRel = "node_modules/@agentclientprotocol/codex-acp/dist/index.js"
@@ -55,7 +55,7 @@ func init() {
 		ModelConfig: ModelSpec{
 			Kind:  ModelConfig,
 			Model: codexModel,
-			Note:  "模型与路由写在 CODEX_HOME/config.toml（model_provider=gptload, model=deepseek-v4.1-flash）；不是 ACP set_model。",
+			Note:  "模型与路由写在 CODEX_HOME/config.toml（model_provider=gptload, model 默认取当前网关模型，可用 BRIDGE_CODEX_MODEL 覆盖）；不是 ACP set_model。",
 		},
 		Auth: AuthSpec{
 			Kind:         AuthGatewayKey,

@@ -7,9 +7,9 @@
 // 启动时拒绝启动，而不是带着错误配置继续跑。
 //
 // 覆盖范围：token / relay 监听 / 后端与调度文件路径 / 租约身份 / 会话
-// 容量与回收时限 / reaper 开关。未列入的变量（如 ACP_REMOTE_*、
-// PI_CODING_AGENT_DIR 等只在单个调用点透传的值）暂不收敛，见
-// docs/observability-and-security-tradeoffs.md 的迁移清单。
+// 容量与回收时限 / reaper 开关 / agent 模型默认值。未列入的变量（如
+// ACP_REMOTE_*、PI_CODING_AGENT_DIR 等只在单个调用点透传的值）暂不收敛，
+// 见 docs/observability-and-security-tradeoffs.md 的迁移清单。
 //
 // 使用：
 //
@@ -76,6 +76,7 @@ const (
 	EnvAccelerator         = "BRIDGE_ACCELERATOR"
 	EnvAdminPass           = "BRIDGE_ADMIN_PASS"
 	EnvLogLevel            = "BRIDGE_LOG_LEVEL"
+	EnvCodexModel          = "BRIDGE_CODEX_MODEL"
 )
 
 // 默认值与校验边界。与 cmd/bridge/serve.go 的旗标默认值保持一致，
@@ -92,6 +93,11 @@ const (
 
 	MinTokenLen     = 24 // 与 serve.go 的 fail-closed 长度一致
 	MinAdminPassLen = 8
+
+	// DefaultGatewayFlashModel 是网关当前存活的 flash 模型 id。
+	// codex-remote 等驱动把它当作默认值；可用 BRIDGE_CODEX_MODEL 覆盖，
+	// 避免模型下线时又被迫改源码。旧 flash 模型已下线，勿再回写。
+	DefaultGatewayFlashModel = "deepseek-v4.1-flash"
 )
 
 // Config 是从环境变量集中解析出的配置。零值即默认值（Load 会填好）。
@@ -149,7 +155,8 @@ type Config struct {
 	LeaseStatus    string
 	Accelerator    string
 
-	LogLevel string // BRIDGE_LOG_LEVEL：debug|info|warn|error
+	LogLevel   string // BRIDGE_LOG_LEVEL：debug|info|warn|error
+	CodexModel string // BRIDGE_CODEX_MODEL；为空时由调用方回落 DefaultGatewayFlashModel
 }
 
 // Lookup 从环境读取一个变量，供测试注入。os.LookupEnv 可直接传入。
@@ -184,6 +191,7 @@ func Load(lookup Lookup) (Config, error) {
 		SessionMin:             DefaultSessionMin,
 		SessionCapacityRefresh: DefaultCapacityRefresh,
 		LogLevel:               "info",
+		CodexModel:             DefaultGatewayFlashModel,
 	}
 
 	if v, ok := get(EnvToken); ok {
@@ -200,6 +208,9 @@ func Load(lookup Lookup) (Config, error) {
 	}
 	if v, ok := get(EnvLogLevel); ok && v != "" {
 		c.LogLevel = strings.ToLower(v)
+	}
+	if v, ok := get(EnvCodexModel); ok && v != "" {
+		c.CodexModel = v
 	}
 
 	// 路径类：空表示“用各模块自己的默认路径”，只校验已给的值。
@@ -392,6 +403,9 @@ func (c Config) Validate() error {
 	default:
 		errs = append(errs, fmt.Errorf("%s=%q 非法（debug|info|warn|error）", EnvLogLevel, c.LogLevel))
 	}
+	if c.CodexModel != "" {
+		errs = append(errs, checkModelID(EnvCodexModel, c.CodexModel))
+	}
 	for _, b := range c.PreflightBins {
 		if b == "" {
 			errs = append(errs, fmt.Errorf("%s 含空项", EnvPreflightBins))
@@ -430,6 +444,37 @@ func isSchedOff(v string) bool {
 		return true
 	}
 	return false
+}
+
+// ResolveCodexModel 解析 codex 驱动渲染 config.toml 时应使用的模型。
+// BRIDGE_CODEX_MODEL 显式非空时用它（非法值 fail-closed），否则回落到
+// DefaultGatewayFlashModel。供 internal/agents 复用集中 env 解析与校验。
+func ResolveCodexModel(lookup Lookup) (string, error) {
+	if lookup == nil {
+		lookup = os.LookupEnv
+	}
+	v := ""
+	if raw, ok := lookup(EnvCodexModel); ok {
+		v = strings.TrimSpace(raw)
+	}
+	if v == "" {
+		return DefaultGatewayFlashModel, nil
+	}
+	if err := checkModelID(EnvCodexModel, v); err != nil {
+		return "", err
+	}
+	return v, nil
+}
+
+// checkModelID 拒绝会破坏 TOML/JSON/shell 配置的模型 id（空白、引号、反斜杠、
+// 控制字符）；模型 id 本身的字符集不锁死，便于网关换模型时只改 env。
+func checkModelID(key, v string) error {
+	bad := strings.ContainsAny(v, " \t\r\n\"'\\") ||
+		strings.IndexFunc(v, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0
+	if bad {
+		return fmt.Errorf("%s=%q 非法（模型 id 不能含空白、引号、反斜杠或控制字符）", key, v)
+	}
+	return nil
 }
 
 func checkAbsPath(key, v string) error {
@@ -481,6 +526,6 @@ func EnvKeys() []string {
 		EnvWatchdogTimeout, EnvPreflightBins, EnvChildHome, EnvEnvPassthrough,
 		EnvRemoteAgentDir, EnvRemoteSessionDir, EnvLeaseExpiresAt,
 		EnvRuntimeKind, EnvRuntimeID, EnvLeaseStatus, EnvAccelerator,
-		EnvAdminPass, EnvLogLevel,
+		EnvAdminPass, EnvLogLevel, EnvCodexModel,
 	}
 }

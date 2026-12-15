@@ -3,6 +3,8 @@ package agents
 import (
 	"strings"
 	"testing"
+
+	bridgeconfig "github.com/stickland1101/bridge/internal/config"
 )
 
 func TestCommandCodeProvidersRejectsArrayModels(t *testing.T) {
@@ -90,6 +92,7 @@ func TestPiModelsSchemaIsArray(t *testing.T) {
 }
 
 func TestCodexConfigValidation(t *testing.T) {
+	t.Setenv(bridgeconfig.EnvCodexModel, "")
 	d, ok := Get("codex-remote")
 	if !ok {
 		t.Fatal("codex-remote 未登记")
@@ -104,6 +107,7 @@ func TestCodexConfigValidation(t *testing.T) {
 }
 
 func TestCodexConfigRejectsDeadModel(t *testing.T) {
+	t.Setenv(bridgeconfig.EnvCodexModel, "")
 	// 负向夹具：已下线模型名，仅用于断言校验会拒绝；拆成两段避免被当成活 pin。
 	deadModel := "deepseek-" + "flash"
 	d, ok := Get("codex-remote")
@@ -135,6 +139,7 @@ func TestCodexConfigRejectsDeadModel(t *testing.T) {
 }
 
 func TestCodexDefaultModelIsCurrentGatewayFlash(t *testing.T) {
+	t.Setenv(bridgeconfig.EnvCodexModel, "")
 	const want = "deepseek-v4.1-flash"
 	if got := codexModel; got != want {
 		t.Errorf("codexModel = %q，期望 %q（网关现网模型）", got, want)
@@ -169,6 +174,52 @@ func TestCodexDefaultModelIsCurrentGatewayFlash(t *testing.T) {
 	}
 	if got := string(ccRendered["providers.json"]); !strings.Contains(got, `"`+want+`"`) {
 		t.Errorf("command-code providers.json 未写入默认模型 %q: %s", want, got)
+	}
+}
+
+func TestCodexModelConfigurableByEnv(t *testing.T) {
+	const override = "codex-next-model"
+	t.Setenv(bridgeconfig.EnvCodexModel, override)
+	d, ok := Get("codex-remote")
+	if !ok {
+		t.Fatal("codex-remote 未登记")
+	}
+	rendered, err := RenderConfigs(d, AuthMaterial{BaseURL: "https://gptload.stickland.top/v1"})
+	if err != nil {
+		t.Fatalf("codex RenderConfigs（env 覆盖）: %v", err)
+	}
+	got := string(rendered["config.toml"])
+	if !strings.Contains(got, `model = "`+override+`"`) {
+		t.Fatalf("config.toml 未使用 %s 覆盖值: %s", bridgeconfig.EnvCodexModel, got)
+	}
+	if err := validateCodexConfig([]byte(got)); err != nil {
+		t.Fatalf("覆盖后的渲染结果应通过校验: %v", err)
+	}
+	// 覆盖生效时旧默认模型不能再通过，避免 create 悄悄回退。
+	old := strings.Replace(got, `model = "`+override+`"`, `model = "`+gatewayFlashModel+`"`, 1)
+	if err := validateCodexConfig([]byte(old)); err == nil {
+		t.Fatal("覆盖生效时默认模型应被拒绝")
+	}
+	// command-code 不走 BRIDGE_CODEX_MODEL，仍使用网关默认模型。
+	cc, _ := Get("command-code-remote")
+	ccRendered, err := RenderConfigs(cc, AuthMaterial{BaseURL: commandCodeBaseURL})
+	if err != nil {
+		t.Fatalf("command-code RenderConfigs: %v", err)
+	}
+	if !strings.Contains(string(ccRendered["providers.json"]), `"`+gatewayFlashModel+`"`) {
+		t.Errorf("command-code providers.json 不应受 %s 影响: %s", bridgeconfig.EnvCodexModel, ccRendered["providers.json"])
+	}
+}
+
+func TestCodexModelEnvInvalidFailsClosed(t *testing.T) {
+	t.Setenv(bridgeconfig.EnvCodexModel, "bad\nmodel = injected")
+	d, _ := Get("codex-remote")
+	if _, err := RenderConfigs(d, AuthMaterial{BaseURL: "https://gptload.stickland.top/v1"}); err == nil {
+		t.Fatal("非法 BRIDGE_CODEX_MODEL 应让渲染 fail-closed")
+	}
+	good := []byte("model_provider = \"gptload\"\nmodel = \"" + gatewayFlashModel + "\"\n")
+	if err := validateCodexConfig(good); err == nil {
+		t.Fatal("配置了非法 BRIDGE_CODEX_MODEL 时校验也应 fail-closed")
 	}
 }
 
