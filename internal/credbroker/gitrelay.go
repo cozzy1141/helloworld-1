@@ -483,11 +483,19 @@ func (g *GitRelay) checkAncestry(ctx context.Context, rt *gitRoute, cmds []pushC
 		return err
 	}
 
+	// fullMirror records whether the throwaway mirror already holds the
+	// complete history of every current head. Only then is a failed
+	// ancestry walk a proof of non-fast-forwardness; in the depth-1
+	// mirror a lost walk can be an artifact (see below).
+	fullMirror := false
+
 	if len(pack) > 0 {
 		err := indexPack()
 		if err != nil {
 			// Bases may live on another branch's depth-1 snapshot (typical for
-			// a new lane branch based on beta/main).
+			// a new lane branch based on beta/main). Note this fetch grafts
+			// every head tip at the shallow boundary; the walk below must
+			// not treat a path through such a graft as disproof.
 			if ferr := fetchAllHeads(false); ferr == nil {
 				err = indexPack()
 			}
@@ -503,6 +511,7 @@ func (g *GitRelay) checkAncestry(ctx context.Context, rt *gitRoute, cmds []pushC
 				return &Denial{Code: "upstream-error", Entry: rt.entryName, Op: OpPush,
 					Hint: "cannot fetch upstream objects"}
 			}
+			fullMirror = true
 			rebuildTips()
 			err = indexPack()
 		}
@@ -512,15 +521,58 @@ func (g *GitRelay) checkAncestry(ctx context.Context, rt *gitRoute, cmds []pushC
 		}
 	}
 
-	for _, cmd := range cmds {
-		tip := tips[cmd.Ref]
-		if tip == "" || strings.EqualFold(tip, cmd.New) {
-			continue // creating a ref, or no-op update
+	// checkAncestryWalk asks git whether each updated ref's current tip is
+	// an ancestor of the pushed oid, in whatever mirror state is current.
+	checkAncestryWalk := func() *Denial {
+		for _, cmd := range cmds {
+			tip := tips[cmd.Ref]
+			if tip == "" || strings.EqualFold(tip, cmd.New) {
+				continue // creating a ref, or no-op update
+			}
+			if _, err := g.runGit(ctx, tmp, nil, nil, "merge-base", "--is-ancestor", tip, cmd.New); err != nil {
+				return &Denial{Code: CodeNonFastForward, Entry: rt.entryName, Op: OpPush, Scope: cmd.Ref,
+					Hint: "update is not a fast-forward of the current upstream tip"}
+			}
 		}
-		if _, err := g.runGit(ctx, tmp, nil, nil, "merge-base", "--is-ancestor", tip, cmd.New); err != nil {
-			return &Denial{Code: CodeNonFastForward, Entry: rt.entryName, Op: OpPush, Scope: cmd.Ref,
-				Hint: "update is not a fast-forward of the current upstream tip"}
+		return nil
+	}
+
+	if d := checkAncestryWalk(); d != nil {
+		if fullMirror {
+			return d // already verified against complete histories
 		}
+		// The depth-1 (possibly grafted) mirror cannot prove a negative
+		// for merge pushes. Two artifacts lose a valid fast-forward walk:
+		// (1) the depth-1 fetch-all-heads fallback above grafts every
+		// head tip, cutting parent edges the proof path may need (e.g.
+		// beta tip reached through the merged feature tip); (2) the push
+		// pack excludes commits the server already has under other
+		// advertised refs (the merged feature tip is such a "have"),
+		// so a merge parent object is absent from the mirror and
+		// --is-ancestor bails on the missing object before reaching the
+		// tip (observed with equal commit timestamps in multi-merge
+		// pushes). Re-verify in a fresh complete mirror — full history
+		// of all heads, pack re-indexed — and refuse only if the walk
+		// still fails there. A true non-fast-forward (force) update
+		// fails in the complete graph too, so the gate is unchanged;
+		// the full fetch is paid only on this fast-path failure.
+		if rerr := resetMirror(); rerr != nil {
+			return &Denial{Code: "upstream-error", Entry: rt.entryName, Op: OpPush,
+				Hint: "cannot reset mirror"}
+		}
+		if ferr := fetchAllHeads(true); ferr != nil {
+			return &Denial{Code: "upstream-error", Entry: rt.entryName, Op: OpPush,
+				Hint: "cannot fetch upstream objects"}
+		}
+		fullMirror = true
+		rebuildTips()
+		if len(pack) > 0 {
+			if err := indexPack(); err != nil {
+				return &Denial{Code: CodeNonFastForward, Entry: rt.entryName, Op: OpPush,
+					Hint: "received pack cannot be verified; refusing the update"}
+			}
+		}
+		return checkAncestryWalk()
 	}
 	return nil
 }
