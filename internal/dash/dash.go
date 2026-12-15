@@ -1079,6 +1079,11 @@ func (c *Collector) Handler(authSpec string) http.Handler {
 			c.handleKill(w, r)
 		case strings.HasSuffix(p, "/api/sessions"):
 			c.handleSessions(w, r)
+		case strings.Contains(p, "/api/sessions/") && strings.HasSuffix(p, "/share-bundle"):
+			// /api/sessions/<id>/share-bundle（下载）；id 为空的畸形路径由 handler 回 404。
+			c.handleShareBundle(w, r, p)
+		case strings.HasSuffix(p, "/api/share") || strings.Contains(p, "/api/share/"):
+			c.handleShare(w, r, p)
 		case strings.HasSuffix(p, "/api/sched"):
 			snap := c.Snapshot()
 			if snap.Sched == nil {
