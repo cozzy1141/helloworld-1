@@ -125,6 +125,32 @@ head -5 /tmp/lane-execdocs0548/executor-docs-stage/docs/executor-guides/README.m
 绝对路径或文件内容；源文件漂移由 `WriteDir` 复验拦截（单测
 `TestWriteDirDetectsSourceDrift`）。
 
+### 4.4 分支推送与远端核验
+
+首次推送失败（`HTTP 400` / `empty receive-pack command list`），根因见“新问题 3”：
+clone 是 `--depth 1`，实施期间远端 `beta` 从 `5743d03` 前进到 `8963576`，
+新分支 pack 无法用已公告 ref 排除基线树，达到 8.3 MB；超过默认
+`http.postBuffer`（1 MiB）后 Git 先发 `probe_rpc`（body 为 `0000`），
+broker 以 400 拒绝，真实请求未发出。
+
+用单次命令级 `http.postBuffer=33554432` 绕过 probe 后推送成功：
+
+```text
+git -c http.postBuffer=33554432 push -v origin HEAD:refs/heads/fix/executor-docs-visibility-20261216
+POST git-receive-pack (8327737 bytes)
+ * [new branch]      HEAD -> fix/executor-docs-visibility-20261216
+
+git ls-remote origin refs/heads/fix/executor-docs-visibility-20261216
+7d6312162e328d17af32787536ccd1b058d573d0	refs/heads/fix/executor-docs-visibility-20261216
+
+local_head=7d6312162e328d17af32787536ccd1b058d573d0
+remote_head=7d6312162e328d17af32787536ccd1b058d573d0
+VERIFY_OK
+```
+
+（本报告后续提交会令分支 HEAD 前进；最终以远端
+`fix/executor-docs-visibility-20261216` 的最新 head 与 `git ls-remote` 为准。）
+
 ## 5. 后续 keeper 配合项
 
 1. **把 docs bundle 接入租约 bootstrap**：在 `colab-lab` 的
@@ -140,6 +166,13 @@ head -5 /tmp/lane-execdocs0548/executor-docs-stage/docs/executor-guides/README.m
 4. **新租约工具面回归**：见“新问题 1”，建议 keeper 在迁移/恢复路径复核 MCP
    tunnel wrapper 与 secret 是否真的落到新租约，避免 lane 在恢复会话里丢
    `lane_notify`。
+5. **credential broker 兼容 Git 大推送 probe**：见“新问题 3”。Git 在
+   `large_request`（请求超过 `http.postBuffer`）时会先 `POST git-receive-pack`
+   一个 body 为 `0000` 的 `probe_rpc`，收到 200 后才发实际 chunked 请求；
+   当前 broker 的 `parsePushCommands` 把空命令表当 400，导致所有超过 1 MiB
+   的推送（例如浅 clone 在远古 ref 上新建分支）在真实数据发出前失败。建议
+   `handleReceivePack` 识别单独的 `0000` probe（或 GET/POST 语义上的空命令表）
+   返回 200 空结果，并补回归测试。
 
 ## 6. 新问题
 
@@ -154,6 +187,15 @@ head -5 /tmp/lane-execdocs0548/executor-docs-stage/docs/executor-guides/README.m
    `/tmp/tmp.3kdlqP01OV`（0600，mtime 2026-12-15 21:59）含 GitHub PAT 形态内容。
    未改动该文件；建议 keeper 核查 `cred-git-helper`/相关临时文件的清理生命周期，
    并视情况轮换该凭据。
+3. **credential broker 拒绝 Git 大推送的 `0000` probe，导致 HTTP 400 误导性失败**：
+   当推送请求体超过 `http.postBuffer`（默认 1 MiB）时，`git remote-curl` 会先
+   发一个 body 仅为 `0000` 的 `probe_rpc` 探测服务端是否可用，待返回 200 后再
+   发送实际 chunked 请求。当前 broker `parsePushCommands` 将空命令表判为
+   `bad-request: empty receive-pack command list`（400），于是 Git 报
+   `RPC failed; HTTP 400` + `Everything up-to-date`，实际推送内容从未发出。
+   本次因远端 `beta` 前进、浅 clone 新建分支 pack 达 8.3 MB 而触发；单次
+   `-c http.postBuffer=33554432` 可绕过并成功推送。建议 broker 侧对空
+   `0000` probe 返回 200（不转发/不审计为真实 push），并补回归测试。
 
 ## 7. 回滚
 
