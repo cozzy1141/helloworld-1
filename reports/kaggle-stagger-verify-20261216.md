@@ -22,6 +22,8 @@ a3364534b5b8f5c06f7e7b36f5fe81d494129206	refs/heads/main
 
 验证开始时远端尚无 `refs/heads/fix/kaggle-stagger-verify-20261216`；本地 `HEAD` 与前序 `beta` 一致（`21f5519 Merge fix/kaggle-provider-sessions-max-20261215@0aca3f4 into beta`）。`main` 未被检出、合并或推送。
 
+推送前复核（21:16Z）：远端 `beta` 已被其他 lane 推进到 `8a2006bdecbe4ab71a77e5963df431bb153fd638`，远端 `main` 仍为 `a3364534b5b8f5c06f7e7b36f5fe81d494129206`；本分支仍以开工基线 `21f5519` 为父，不擅自合入/改写远端 `beta`，由后续 merge lane 处理。
+
 ## 1. 测试结果（PASS）
 
 命令（当前容器，tmpfs 作为 `TMPDIR` 规避 overlayfs 写回卡顿）：
@@ -89,7 +91,7 @@ TMPDIR=/dev/shm/lane-re5355/tmp python3 -m pytest \
 | 只基于 `beta`，不碰 `main` | PASS | 基线 `beta=21f5519`，远端 `main=a3364534` 未检出/未推送；本分支仅报告+证据 |
 | 相关测试 PASS | PASS | **199 passed / 390.37s / EXIT=0**，`pytest-targeted.txt` |
 | stagger / successor 行为验证 | PASS | q3/q5 测量窗口 top-level `ok=true`；legacy 对照 FAIL；`sim-q3.json`、`sim-q5.json`、`sim-legacy.txt` |
-| 结论 + 证据推 feature 分支 | PASS（提交后推送并 `ls-remote` 复核） | 本报告 + `reports/kaggle-stagger-verify-20261216-evidence/`；推送后输出见 `/tmp/lane-re5355/evidence/remote-heads-after-push.txt` |
+| 结论 + 证据推 feature 分支 | PASS（已推送并 `ls-remote` 复核） | 本报告 + `reports/kaggle-stagger-verify-20261216-evidence/`；首次 push 后 `ls-remote` 输出见 `/tmp/lane-re5355/evidence/remote-heads-after-push.txt`，最终头以交付时复核为准 |
 | 报告含 lane_notify blocked/milestone 新问题 | PASS | 见 §4.1、§4.2 |
 | marker | `KAGGLE-STAGGER-VERIFY-DONE` | 本报告与 done 待发载荷 |
 
@@ -121,6 +123,12 @@ TMPDIR=/dev/shm/lane-re5355/tmp python3 -m pytest \
 - 环境未安装 pytest `--timeout` 插件（首次 `--timeout=120` 报 `unrecognized arguments`），需用 shell `timeout`/后台运行控制；`renice` 无权限。
 - 仅 shallow `beta` clone，尝试更深 fetch 返回 HTTP 400；本次验证基线通过 `git ls-remote` 和已知 SHA 确认，未做完整历史拉取。
 
+### 4.5 P3 — shallow clone 下 `git push` 先被 broker 以 HTTP 400 拒绝（`empty receive-pack command list`）
+
+- 首次执行 `git push -u origin fix/kaggle-stagger-verify-20261216` 失败：`RPC failed; HTTP 400 curl 22 The requested URL returned error: 400`。
+- `GIT_TRACE_CURL` 显示 `POST .../git-receive-pack` 仅发送 4 字节 `0000` 探测请求；直接复现该 POST 返回 broker JSON：`{"code":"bad-request","entry":"git/github","hint":"empty receive-pack command list","op":"push","scope":""}`（`push-broker-400.txt`）。
+- 规避：`git -c http.postBuffer=524288000 push -u origin fix/kaggle-stagger-verify-20261216` 成功创建远端分支（EXIT=0）。这属于 cred broker 对 Git HTTP push 探测请求的兼容性问题，与 §4.4 的旧 broker/部署滞后同源；建议 broker 对空 command-list 探测返回兼容响应而非 400，或在文档中记录 `http.postBuffer` 规避。
+
 ## 5. 证据清单（本分支 `reports/kaggle-stagger-verify-20261216-evidence/`）
 
 | 文件 | 字节 | SHA-256 |
@@ -130,6 +138,7 @@ TMPDIR=/dev/shm/lane-re5355/tmp python3 -m pytest \
 | `lane-notify-milestone-prior-host.txt` | 1178 | `e1b62da0ed598f4b019b2b3dac9676f1a6a405237e903f16019dcd5b849899f9` |
 | `mcp-session-5340.json` | 1665 | `551c9cefab2a0d98c1bb3c32cbd94653d8c2410b0186777b182009c27220ae71` |
 | `mcp-session-5355.json` | 1665 | `551c9cefab2a0d98c1bb3c32cbd94653d8c2410b0186777b182009c27220ae71` |
+| `push-broker-400.txt` | 789 | `c11e2d6fbd9bc2b7f1cbdeeccaeb531953cfbeb9d26ef32c753f2af8f4c182d2` |
 | `pytest-targeted.txt` | 2031 | `2780bef85c8a02c575fec2ac75a7b2eaa4565debf4338b91a5d1dc7bfb006424` |
 | `remote-heads.txt` | 237 | `782549925543f8d6ee6316c7393ecbbc49cd25b91558a55d1bf60f9d01d1b0ba` |
 | `sim-legacy.txt` | 1034 | `c9aeb03038f206da5bfde330497ec8b00e02a8cf9d5ef0974499929e82530a2c` |
@@ -154,6 +163,9 @@ TMPDIR=/dev/shm/lane-re5355/tmp python3 -m pytest \
 python3 harness/kaggle_stagger_sim.py --hours 72 --warmup-h 24 --queue-h 3 --tick-s 600 --json --workdir /dev/shm/lane-re5355/sim-q3
 python3 harness/kaggle_stagger_sim.py --hours 72 --warmup-h 24 --queue-h 5 --tick-s 600 --json --workdir /dev/shm/lane-re5355/sim-q5
 python3 harness/kaggle_stagger_sim.py --hours 48 --warmup-h 12 --queue-h 5 --tick-s 600 --legacy --workdir /dev/shm/lane-re5355/sim-legacy
+
+# 若 shallow clone 的首次 push 触发 broker 空探测 400：
+git -c http.postBuffer=524288000 push -u origin fix/kaggle-stagger-verify-20261216
 ```
 
 结论：**PASS**（199/199 测试通过；q3/q5 测量窗口 top-level `ok=true`，legacy 对照 FAIL；新问题仅 lane_notify 通道/环境与诊断可读性，不改变本次 stagger/successor 验收结论）。`KAGGLE-STAGGER-VERIFY-DONE`
