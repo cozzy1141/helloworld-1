@@ -89,9 +89,11 @@ type KeyPolicy struct {
 	Models []string `json:"models,omitempty"` // ai: model globs
 
 	// AllowForce/AllowDelete stay false for every lane entry: the relay
-	// hard-denies ref deletion and verifies fast-forward, so these exist only
-	// so an operator can record an explicit exception rather than have the
-	// keystore silently disagree with the relay.
+	// verifies fast-forward (Grant.Force changes nothing there) and only
+	// honours a deletion when the grant carries Delete on a non-protected
+	// ref, so these exist only so an operator can record an explicit
+	// exception rather than have the keystore silently disagree with the
+	// relay.
 	AllowForce  bool `json:"allow_force,omitempty"`
 	AllowDelete bool `json:"allow_delete,omitempty"`
 }

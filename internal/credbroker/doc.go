@@ -7,7 +7,9 @@
 //     (trace, session, lane, backend, lease, repo, entry+ops+ref-pattern, exp);
 //   - a git smart-HTTP relay that rejects anything outside that binding,
 //     hard-denies direct pushes to refs/heads/{main,master,beta}, ref
-//     deletion and non-fast-forward (force) updates;
+//     deletion of protected refs (lane-ref deletion needs an explicit
+//     delete grant) and non-fast-forward (force) updates, while allowing
+//     create and fast-forward update of refs the grant admits;
 //   - an append-only JSONL audit log that never contains a secret value, a
 //     token plaintext or a request body.
 //
