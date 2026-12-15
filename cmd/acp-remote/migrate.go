@@ -26,6 +26,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -93,6 +95,79 @@ const deathConfirmReserve = 55 * time.Second
 // 0 秒再去拨号，等于把最后一次机会扔掉。冷却等待最多等到
 // deadline - minCooldownMargin。
 const minCooldownMargin = 5 * time.Second
+
+// maxMigrationCooldownWait 是单次「等冷却」的最长跨度（MIGRATION-COOLDOWN-0018）。
+// 候选全冷却时按最短剩余冷却退避，但一次最多睡这么久就重选：期间可能有
+// 新租约入池、健康翻转或大会话被取消，长睡会把它们全错过。
+const maxMigrationCooldownWait = 30 * time.Second
+
+// cooldownReserve 是等冷却后必须留在预算内的余量。固定 5s 余量会把秒级
+// 冷却（如剩 1s）在预算边缘误判耗尽：1s 冷却留 1s 余量足够完成一次被
+// 剩余预算裁短的接管尝试；长冷却仍按原来的 5s 余量走。
+func cooldownReserve(cool time.Duration) time.Duration {
+	if cool <= 0 {
+		return 0
+	}
+	if cool < minCooldownMargin {
+		return cool
+	}
+	return minCooldownMargin
+}
+
+// 预检拒绝文案里的剩余冷却（sched shortDuration 形式：1s / 12m / 2h05m）。
+var cooldownLeftRe = regexp.MustCompile(`cooldown:?\s+([0-9]+h(?:[0-9]+m)?|[0-9]+m(?:[0-9]+s)?|[0-9]+s)\s+left`)
+var cooldownUntilRe = regexp.MustCompile(`cooldown until\s+([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]+(?:Z|[+-][0-9:]+))`)
+
+// shortestCooldownInText 从拒绝/原因文案里解析最短的剩余冷却。
+func shortestCooldownInText(text string, now time.Time) time.Duration {
+	var best time.Duration
+	consider := func(d time.Duration) {
+		if d > 0 && (best == 0 || d < best) {
+			best = d
+		}
+	}
+	for _, m := range cooldownLeftRe.FindAllStringSubmatch(text, -1) {
+		if d, err := time.ParseDuration(m[1]); err == nil {
+			consider(d)
+		}
+	}
+	for _, m := range cooldownUntilRe.FindAllStringSubmatch(text, -1) {
+		if t, err := time.Parse(time.RFC3339, m[1]); err == nil {
+			consider(t.Sub(now))
+		}
+	}
+	return best
+}
+
+type namedCooldown struct {
+	name string
+	left time.Duration
+}
+
+// migrationHealthCooldowns 刷新并返回健康账本里仍在冷却的后端（按剩余
+// 时长升序）。线上预检用的是每次现开的 Manager 读盘健康快照，冷却候选
+// 根本不会出现在 targets 里，runner 自带 mgr 的内存快照又可能过期——
+// 两边不一致正是 5294「候选全冷却只剩 1s 却判耗尽」的根因之一。
+func (r *acpRunner) migrationHealthCooldowns(now time.Time) []namedCooldown {
+	if r == nil || r.mgr == nil || r.mgr.Colab == nil {
+		return nil
+	}
+	r.mgr.Colab.Reload()
+	var out []namedCooldown
+	for name, h := range r.mgr.Colab.Health {
+		if h.CooldownUntil <= now.Unix() {
+			continue
+		}
+		out = append(out, namedCooldown{name, time.Duration(h.CooldownUntil-now.Unix()) * time.Second})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].left != out[j].left {
+			return out[i].left < out[j].left
+		}
+		return out[i].name < out[j].name
+	})
+	return out
+}
 
 // migrationDeadline 是 L5 判据：迁移总时长（含死亡确认）≤ 120s。
 const migrationDeadline = 120 * time.Second
@@ -466,7 +541,10 @@ func (r *acpRunner) migrationTarget(deadline time.Time, tried *migrationTried, r
 //   - 跳过 tried 里的租约（含所有别名）；
 //   - 跳过已死/已过期/已排空/执行端已判死的租约——绝不把会话迁到刚被
 //     kill 的那条上；
-//   - 明确全死时立即返回；已试候选或空候选按 recheck 观察变化。
+//   - 明确全死时立即返回；已试候选或空候选按 recheck 观察变化；
+//   - 候选全冷却时按最短剩余冷却退避等待（上限 maxMigrationCooldownWait），
+//     秒级冷却在预算内必须等解冻重试，不得因 recheck/固定余量判耗尽
+//     （MIGRATION-COOLDOWN-0018）。
 func (r *acpRunner) migrationTargetWithReason(deadline time.Time, tried *migrationTried, recheck time.Duration) (preflight.Target, bool, string) {
 	return r.migrationTargetLedger(deadline, tried, recheck, nil)
 }
@@ -510,6 +588,7 @@ func (r *acpRunner) migrationTargetLedger(deadline time.Time, tried *migrationTr
 			health[lease] = dead[i] == ""
 		}
 		tried.refresh(health)
+		var coolWait time.Duration
 		if len(targets) > 0 {
 			sel := -1
 			shouldRecheck := false
@@ -568,16 +647,54 @@ func (r *acpRunner) migrationTargetLedger(deadline time.Time, tried *migrationTr
 			if !shouldRecheck {
 				return preflight.Target{}, false, lastWhy
 			}
-			// 冷却中的候选：在墙钟允许的范围内等到最早一条租约解冻，
-			// 而不是按 recheck 空转，也不是当它已经失败。
-			if earliestCool > 0 {
-				wait := earliestCool
-				if left := time.Until(deadline) - minCooldownMargin; wait > left {
-					wait = left
+			// 未试过的冷却候选先记下最早解冻点，统一在下方按最短冷却
+			// 退避等待（MIGRATION-COOLDOWN-0018），而不是只覆盖这条路径。
+			coolWait = earliestCool
+		} else {
+			if rejected == "" {
+				rejected = "预检无可用目标"
+			}
+			lastWhy = rejected
+		}
+		// 统一冷却等待（MIGRATION-COOLDOWN-0018）：线上预检会把冷却候选
+		// 直接过滤掉（targets 为空），旧代码只等 targets 里未试过的冷却
+		// 候选，于是落到 recheck 空转，并在 now+recheck>deadline 时把
+		// 「只剩 1s 就解冻」的候选判耗尽（5294/5300）。现在从三处取最短
+		// 剩余冷却：targets 里的最早解冻、拒绝文案、刷新后的健康账本；
+		// 在预算内按它退避（单次上限 maxMigrationCooldownWait），日志与
+		// 终局原因都带候选名与剩余冷却。冷却等不起时才落回 recheck 路径，
+		// 真无候选仍由墙钟预算终止。
+		{
+			healthCool := r.migrationHealthCooldowns(now)
+			if len(targets) == 0 && len(healthCool) > 0 && !strings.Contains(lastWhy, "cooldown") {
+				parts := make([]string, len(healthCool))
+				for i, c := range healthCool {
+					parts[i] = fmt.Sprintf("%s: cooldown %s left", c.name, c.left.Round(time.Second))
+				}
+				lastWhy = "全部候选在冷却: " + strings.Join(parts, "; ")
+			}
+			if coolWait == 0 {
+				coolWait = shortestCooldownInText(lastWhy, now)
+			}
+			if len(healthCool) > 0 && (coolWait == 0 || healthCool[0].left < coolWait) {
+				coolWait = healthCool[0].left
+			}
+			if coolWait > 0 {
+				wait := coolWait
+				if wait > maxMigrationCooldownWait {
+					wait = maxMigrationCooldownWait
+				}
+				if budget := time.Until(deadline) - cooldownReserve(wait); budget < wait {
+					wait = budget
 				}
 				if wait > 0 {
-					r.logf("MIGRATE-COOLDOWN-WAIT trace=%s 等待冷却租约 %s（最早解冻），原因: %s",
-						r.cfg.trace, wait.Round(time.Second), lastWhy)
+					if r.cfg.rt != nil {
+						for _, b := range r.cfg.rt.Config().Backends {
+							r.cfg.rt.Invalidate(b.Name)
+						}
+					}
+					r.logf("MIGRATE-COOLDOWN-WAIT trace=%s 等待冷却租约 %s（最早解冻，上限 %s），原因: %s",
+						r.cfg.trace, wait.Round(time.Millisecond), maxMigrationCooldownWait, lastWhy)
 					if ledger != nil {
 						ledger.bumpCooldown(wait)
 					}
@@ -589,11 +706,6 @@ func (r *acpRunner) migrationTargetLedger(deadline time.Time, tried *migrationTr
 					continue
 				}
 			}
-		} else {
-			if rejected == "" {
-				rejected = "预检无可用目标"
-			}
-			lastWhy = rejected
 		}
 		if r.cfg.rt != nil {
 			for _, b := range r.cfg.rt.Config().Backends {
@@ -934,7 +1046,9 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 			wait, why := cfg.takeoverDelay, "backoff"
 			if left := r.migrationCooldownLeft(target, time.Now()); left > 0 {
 				wait, why = left, "cooldown"
-				if budget := time.Until(deadline) - minCooldownMargin - cfg.loadTimeout; budget < wait {
+				// 秒级冷却不再要求完整的 loadTimeout 余量（0018）：接管预算
+				// 本就会被 deadline 裁短，固定大余量只会把 1s 解冻判死并烧名额。
+				if budget := time.Until(deadline) - cooldownReserve(left) - cfg.minLoadTimeout; budget < wait {
 					wait = budget
 				}
 				if wait <= 0 {
