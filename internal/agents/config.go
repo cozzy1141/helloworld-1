@@ -16,6 +16,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	bridgeconfig "github.com/stickland1101/bridge/internal/config"
 )
 
 // AuthMaterial 是渲染配置时可用的认证材料（密钥值不进错误/日志）。
@@ -188,9 +190,9 @@ func isEnvRef(s string) bool {
 const (
 	commandCodeBaseURL = "https://gptload.stickland.top/v1"
 
-	// gatewayFlashModel 是网关现网唯一存活的 flash 模型 id。
-	// 所有驱动共享此常量，避免再写死已下线的 deepseek-flash。
-	gatewayFlashModel = "deepseek-v4.1-flash"
+	// gatewayFlashModel 是网关当前存活的默认模型 id（单一来源见 internal/config）。
+	// 避免再写死已下线的 deepseek-flash；codex 可用 BRIDGE_CODEX_MODEL 覆盖。
+	gatewayFlashModel = bridgeconfig.DefaultGatewayFlashModel
 )
 
 func validateCommandCodeProviders(raw []byte) error {
@@ -324,6 +326,16 @@ func validatePiAuth(raw []byte) error {
 
 // ---- codex ----
 
+// codexModelForEnv 解析 codex-remote 当前生效模型：BRIDGE_CODEX_MODEL 可覆盖，
+// 未设/为空时回落到 gatewayFlashModel。渲染与校验共用同一解析，保证一致。
+func codexModelForEnv() (string, error) {
+	model, err := bridgeconfig.ResolveCodexModel(os.LookupEnv)
+	if err != nil {
+		return "", fmt.Errorf("解析 codex 模型配置: %w", err)
+	}
+	return model, nil
+}
+
 func validateCodexConfig(raw []byte) error {
 	s := string(raw)
 	for _, key := range []string{"model_provider", "model", "base_url", "wire_api", "env_key", "http_headers"} {
@@ -338,13 +350,17 @@ func validateCodexConfig(raw []byte) error {
 	}
 	// 只校验 key 存在还不够：手改/旧租约遗留的已下线模型也能混过校验，
 	// 下次 create 就继续跑死模型。这里与 command-code 的 validate 保持一致，
-	// 精确要求现网模型（单一来源 codexModel）。
+	// 精确要求当前生效模型（BRIDGE_CODEX_MODEL 覆盖值或默认 gatewayFlashModel）。
+	want, err := codexModelForEnv()
+	if err != nil {
+		return err
+	}
 	model, ok := tomlStringValue(s, "model")
 	if !ok {
 		return fmt.Errorf("config.toml 的 model 必须是字符串")
 	}
-	if model != codexModel {
-		return fmt.Errorf("config.toml 的 model 必须是 %s（当前 %q）", codexModel, model)
+	if model != want {
+		return fmt.Errorf("config.toml 的 model 必须是 %s（当前 %q；可用 %s 覆盖默认）", want, model, bridgeconfig.EnvCodexModel)
 	}
 	return nil
 }
@@ -407,9 +423,13 @@ func renderCodexConfig(auth AuthMaterial, _ Driver) ([]byte, error) {
 	if base == "" {
 		base = "https://gptload.stickland.top/v1"
 	}
+	model, err := codexModelForEnv()
+	if err != nil {
+		return nil, err
+	}
 	var b strings.Builder
 	b.WriteString("model_provider = \"gptload\"\n")
-	b.WriteString("model = \"" + codexModel + "\"\n\n")
+	b.WriteString("model = \"" + model + "\"\n\n")
 	b.WriteString("[model_providers.gptload]\n")
 	b.WriteString("name = \"gptload\"\n")
 	b.WriteString("base_url = \"" + base + "\"\n")

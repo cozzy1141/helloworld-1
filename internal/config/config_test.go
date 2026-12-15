@@ -28,6 +28,9 @@ func TestLoadDefaults(t *testing.T) {
 	if c.TokenSet {
 		t.Error("空环境下 TokenSet 应为 false")
 	}
+	if c.CodexModel != DefaultGatewayFlashModel {
+		t.Errorf("CodexModel=%q，应为默认 %q", c.CodexModel, DefaultGatewayFlashModel)
+	}
 }
 
 func TestLoadValidValues(t *testing.T) {
@@ -71,11 +74,38 @@ func TestLoadInvalidFailClosed(t *testing.T) {
 		{"非法日志级别", map[string]string{EnvLogLevel: "verbose"}},
 		{"非法布尔", map[string]string{EnvReapDisabled: "maybe"}},
 		{"admin密码过短", map[string]string{EnvAdminPass: "short"}},
+		{"模型id含空白", map[string]string{EnvCodexModel: "deepseek next"}},
+		{"模型id含换行", map[string]string{EnvCodexModel: "deepseek\nmodel"}},
+		{"模型id含引号", map[string]string{EnvCodexModel: "deepseek\"x"}},
 	}
 	for _, c := range cases {
 		if _, err := Load(lookupOf(c.env)); err == nil {
 			t.Errorf("%s：非法值未被拒绝", c.name)
 		}
+	}
+}
+
+func TestCodexModelOverride(t *testing.T) {
+	c, err := Load(lookupOf(map[string]string{EnvCodexModel: "  deepseek-next-flash  "}))
+	if err != nil {
+		t.Fatalf("合法模型覆盖被拒: %v", err)
+	}
+	if c.CodexModel != "deepseek-next-flash" {
+		t.Errorf("CodexModel=%q，应为 trim 后的覆盖值", c.CodexModel)
+	}
+	got, err := ResolveCodexModel(lookupOf(map[string]string{EnvCodexModel: "deepseek-next-flash"}))
+	if err != nil || got != "deepseek-next-flash" {
+		t.Errorf("ResolveCodexModel=%q, err=%v", got, err)
+	}
+	// 未设/空串均回落默认；非法值 fail-closed。
+	for _, env := range []map[string]string{nil, {EnvCodexModel: ""}, {EnvCodexModel: "   "}} {
+		got, err := ResolveCodexModel(lookupOf(env))
+		if err != nil || got != DefaultGatewayFlashModel {
+			t.Errorf("env=%v 应回落默认 %q，得到 %q err=%v", env, DefaultGatewayFlashModel, got, err)
+		}
+	}
+	if _, err := ResolveCodexModel(lookupOf(map[string]string{EnvCodexModel: "bad model"})); err == nil {
+		t.Error("带空白的非法模型 id 应 fail-closed")
 	}
 }
 
