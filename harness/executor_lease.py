@@ -265,18 +265,188 @@ WORKSPACE_SYNC_LOG_WINDOW_S = 3600.0
 WORKSPACE_SYNC_BACKOFF_STATE_NAME = "workspace-sync-backoff.json"
 
 
+#: 缺源分类：稳定、可 grep 的字符串（只进日志/租约记录，不含敏感值）。
+#: 全部在 fetch 阶段（上传前）算出：这里给出的任何原因都属于**控制面源头**
+#: 问题，不可能是租约侧解压/落盘（staging）漏仓——fetch 抛错时根本没有上传，
+#: 远端 /work 一个字节都没动。
+SOURCE_REPO_OK = "ok"
+#: 整个 repo 目录不在挂载里（挂载缺失 / 挂错路径）。
+SOURCE_REPO_ABSENT = "repo_absent"
+#: repo 目录在，但清单点名的路径一个都不在（空壳目录：只剩恢复占位文件 /
+#: .secrets 之类，checkout 没恢复）。2026-12-15 的 newapi 就是这个形态。
+SOURCE_REPO_EMPTY = "repo_empty"
+#: 其它路径在、但 .git 不在：会话无法 commit/push（源仓未完整 staging）。
+SOURCE_REPO_GIT_MISSING = "git_missing"
+#: 清单里部分非 .git 路径缺失（残缺 checkout）。
+SOURCE_REPO_PATHS_MISSING = "paths_missing"
+
+#: git 身份探测结果（只报“有没有 origin”，绝不记录 remote URL 原文，避免
+#: https://user:token@host 形态的凭据被写进日志）。
+SOURCE_GIT_ORIGIN_PRESENT = "present"
+SOURCE_GIT_ORIGIN_MISSING = "missing"
+SOURCE_GIT_UNVERIFIED = "unverified"
+
+_SOURCE_MISSING_REASONS = (
+    SOURCE_REPO_ABSENT,
+    SOURCE_REPO_EMPTY,
+    SOURCE_REPO_GIT_MISSING,
+    SOURCE_REPO_PATHS_MISSING,
+)
+
+
+def workspace_manifest_by_repo(paths: Any = None) -> dict[str, tuple[str, ...]]:
+    """把扁平清单按顶层目录（repo）分组，保持清单内顺序。"""
+    manifest = tuple(str(p) for p in (paths if paths is not None else WORKSPACE_PATHS))
+    groups: dict[str, list[str]] = {}
+    for rel in manifest:
+        repo = rel.split("/", 1)[0]
+        if not repo:
+            continue
+        groups.setdefault(repo, []).append(rel)
+    return {repo: tuple(items) for repo, items in groups.items()}
+
+
+def _probe_source_git(repo_dir: Path) -> dict[str, str]:
+    """只读探测源 checkout 的 git 身份（不联网、不读凭据、不记录 URL）。
+
+    只是诊断信息，不参与“能否同步”的判定：环境里没有 git 二进制、或
+    .git 不是可用仓时返回 unverified，同步语义不变。
+    """
+    try:
+        probe = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "--git-dir"],
+            capture_output=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:  # 无 git 二进制 / 超时
+        return {"origin": SOURCE_GIT_UNVERIFIED, "detail": type(exc).__name__}
+    if probe.returncode != 0:
+        # .git 在但不是可用仓（例如只落了空 HEAD 的备份副本）。
+        return {"origin": SOURCE_GIT_UNVERIFIED, "detail": "rev-parse_failed"}
+    try:
+        cfg = subprocess.run(
+            ["git", "-C", str(repo_dir), "config", "--get", "remote.origin.url"],
+            capture_output=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"origin": SOURCE_GIT_UNVERIFIED, "detail": type(exc).__name__}
+    # rc=0 且有值 = 有 origin；rc=1 = 明确的“没有这个键”。
+    if cfg.returncode == 0 and cfg.stdout.strip():
+        return {"origin": SOURCE_GIT_ORIGIN_PRESENT, "detail": ""}
+    if cfg.returncode in (0, 1):
+        return {"origin": SOURCE_GIT_ORIGIN_MISSING, "detail": "no_remote_origin"}
+    return {"origin": SOURCE_GIT_UNVERIFIED, "detail": f"config_rc={cfg.returncode}"}
+
+
+def classify_workspace_source(
+    root: str | os.PathLike[str], paths: Any = None
+) -> dict[str, dict[str, Any]]:
+    """按 repo 判定控制面工作区源是否可同步（只读，不写源目录）。
+
+    返回 ``{repo: info}``，info 字段：
+
+    * ``paths``  / ``missing``：该 repo 的清单路径 / 其中缺失的路径；
+    * ``reason``：``ok`` / ``repo_absent`` / ``repo_empty`` / ``git_missing``
+      / ``paths_missing``（缺源分类，见上方常量）；
+    * ``syncable``：能否进本次 tarball（清单路径齐 = True）；
+    * ``git``：``{"origin": present|missing|unverified, "detail": ...}``
+      诊断信息（origin 缺失不阻止同步，只用于回答“源仓是不是缺 origin”）。
+
+    缺源按 repo 隔离：一个 repo 缺源不再让同一次 sync 里其它健康 repo 也
+    传不出去（旧实现整包 tar 失败 -> 整份工作区不同步）。
+    """
+    src_root = Path(root).expanduser()
+    plan: dict[str, dict[str, Any]] = {}
+    for repo, repo_paths in workspace_manifest_by_repo(paths).items():
+        repo_dir = src_root / repo
+        missing = tuple(p for p in repo_paths if not (src_root / p).exists())
+        git_prefix = f"{repo}/.git"
+        if not repo_dir.is_dir():
+            reason = SOURCE_REPO_ABSENT
+        elif len(missing) == len(repo_paths):
+            reason = SOURCE_REPO_EMPTY
+        elif any(p == git_prefix or p.startswith(git_prefix + "/") for p in missing):
+            reason = SOURCE_REPO_GIT_MISSING
+        elif missing:
+            reason = SOURCE_REPO_PATHS_MISSING
+        else:
+            reason = SOURCE_REPO_OK
+        git_info: dict[str, str] = {"origin": SOURCE_GIT_UNVERIFIED, "detail": ""}
+        if (repo_dir / ".git").exists():
+            git_info = _probe_source_git(repo_dir)
+        plan[repo] = {
+            "repo": repo,
+            "root": str(src_root),
+            "paths": repo_paths,
+            "missing": missing,
+            "reason": reason,
+            "syncable": reason == SOURCE_REPO_OK,
+            "git": git_info,
+        }
+    return plan
+
+
+def workspace_source_plan_text(plan: dict[str, dict[str, Any]]) -> str:
+    """把分类结果压成一行稳定文本（``newapi=repo_empty``），无凭据值。"""
+    return ",".join(f"{repo}={info.get('reason', '?')}" for repo, info in sorted(plan.items()))
+
+
+def workspace_source_missing_paths_text(
+    plan: dict[str, dict[str, Any]], limit: int = 24
+) -> str:
+    """缺源路径清单（相对路径，无凭据值；超长截断只报个数）。"""
+    items = [p for info in plan.values() for p in info.get("missing", ())]
+    if not items:
+        return ""
+    if len(items) <= limit:
+        return ",".join(items)
+    return ",".join(items[:limit]) + f",+{len(items) - limit}more"
+
+
 class WorkspaceSourceMissing(RuntimeError):
     """控制面工作区源缺失：配置性错误，按 repo 长退避，不当瞬时故障重试。"""
 
-    def __init__(self, missing: Any, root: Any) -> None:
+    def __init__(
+        self,
+        missing: Any,
+        root: Any,
+        *,
+        detail: dict[str, dict[str, Any]] | None = None,
+    ) -> None:
         self.missing = tuple(str(p) for p in missing)
         self.root = str(root)
         #: 以顶层路径为 repo 粒度（newapi/src -> newapi）：退避/日志按 repo
         #: 隔离，一个 repo 的历史退避不把另一个 repo 的检查拖到同一个长间隔。
         self.repos = tuple(sorted({p.split("/", 1)[0] for p in self.missing if p}))
+        #: 分类明细（缺源：repo -> reason/missing/git）；注入式 fetch 不带。
+        self.detail = dict(detail or {})
         super().__init__(
             f"workspace source missing: {', '.join(self.missing)} under {self.root}"
         )
+
+    @property
+    def reasons(self) -> str:
+        """``newapi=repo_empty`` 形态的分类串；未知时为空。"""
+        if not self.detail:
+            return ""
+        return workspace_source_plan_text(
+            {repo: info for repo, info in self.detail.items() if not info.get("syncable", True)}
+        )
+
+    @property
+    def missing_paths(self) -> str:
+        return workspace_source_missing_paths_text(self.detail)
+
+
+def workspace_source_missing_reason(exc: BaseException) -> str:
+    """缺源分类串（``newapi=repo_empty``）；注入式错误/非缺源返回空串。"""
+    detail = getattr(exc, "detail", None)
+    if not isinstance(detail, dict) or not detail:
+        return ""
+    return workspace_source_plan_text(
+        {repo: info for repo, info in detail.items() if not info.get("syncable", True)}
+    )
 
 
 def workspace_source_missing_repos(exc: BaseException) -> tuple[str, ...] | None:
@@ -1476,17 +1646,76 @@ def default_kernel_interrupt(
     return True
 
 
-def default_workspace_fetch(root: str = WORKSPACE_SRC_ROOT) -> bytes:
+def _plan_workspace_fetch(
+    src_root: Path, paths: Any = None
+) -> tuple[tuple[str, ...], dict[str, dict[str, Any]]]:
+    """分类后算出本次 tar 该取哪些路径，并把跳过的 repo 记一条告警。
+
+    返回 ``(syncable_paths, plan)``；syncable_paths 为空时上调
+    ``WorkspaceSourceMissing``（带分类明细）。
+    """
+    plan = classify_workspace_source(src_root, paths)
+    syncable_paths = tuple(
+        rel for info in plan.values() if info["syncable"] for rel in info["paths"]
+    )
+    skipped = {repo: info for repo, info in plan.items() if not info["syncable"]}
+    if skipped:
+        missing = workspace_source_missing_paths_text(skipped)
+        if syncable_paths:
+            # 部分可同步：缺源 repo 跳过，健康 repo 照旧进本次 tarball（旧实现
+            # 整包失败，一个 repo 缺源把其它 repo 的同步也拖死）。
+            logger.warning(
+                "workspace_sync_source_skip repos=%s reason=%s missing=%s action=partial",
+                ",".join(sorted(skipped)),
+                workspace_source_plan_text(skipped),
+                missing,
+            )
+            for repo, info in sorted(skipped.items()):
+                _log_source_git_state(repo, info)
+        else:
+            # 全部缺源：不打包、不上传（fetch 阶段就结束），由调用方按配置性
+            # 错误长退避；异常里带分类，日志/租约记录能直接回答“哪个 repo、
+            # 缺哪些路径、是缺 .git 还是缺 origin”。
+            for repo, info in sorted(skipped.items()):
+                _log_source_git_state(repo, info)
+            raise WorkspaceSourceMissing(
+                sorted(p for info in skipped.values() for p in info["missing"]),
+                src_root,
+                detail=skipped,
+            )
+    for repo, info in sorted(plan.items()):
+        if info["syncable"]:
+            _log_source_git_state(repo, info)
+    return syncable_paths, plan
+
+
+def _log_source_git_state(repo: str, info: dict[str, Any]) -> None:
+    """源仓 git 身份告警：缺 origin / 无法验证都要重（会话内 push 会失败）。"""
+    git = info.get("git") or {}
+    origin = git.get("origin") or SOURCE_GIT_UNVERIFIED
+    if origin == SOURCE_GIT_ORIGIN_PRESENT:
+        return
+    logger.warning(
+        "workspace_source_git repo=%s origin=%s detail=%s action=%s",
+        repo,
+        origin,
+        git.get("detail") or "",
+        "skip" if not info.get("syncable", False) else "sync",
+    )
+
+
+def default_workspace_fetch(
+    root: str = WORKSPACE_SRC_ROOT, paths: Any = None
+) -> bytes:
     """从控制面本地工作目录打 tarball（gzip）。失败抛异常，由调用方消化。
 
     源是 admin 容器里只读挂载的控制面目录（默认 /home/collin，newapi 在
     它下面）。不再 ssh 到执行端：那台机器已下线，而且控制面才是最新源。
-    只取 WORKSPACE_PATHS 点名的路径，且排除任意层级的 node_modules。
+    只取清单点名的路径，且排除任意层级的 node_modules。缺源按 repo 隔离：
+    个别 repo 缺源时只跳过它，其余 repo 照常打包。
     """
     src_root = Path(root).expanduser()
-    missing = [p for p in WORKSPACE_PATHS if not (src_root / p).exists()]
-    if missing:
-        raise WorkspaceSourceMissing(missing, src_root)
+    syncable_paths, _plan = _plan_workspace_fetch(src_root, paths)
     cmd = [
         "tar",
         "-czf",
@@ -1496,7 +1725,7 @@ def default_workspace_fetch(root: str = WORKSPACE_SRC_ROOT) -> bytes:
         "--exclude=node_modules",
         "--exclude=*/node_modules",
         "--",
-        *WORKSPACE_PATHS,
+        *syncable_paths,
     ]
     r = subprocess.run(cmd, capture_output=True, timeout=WORKSPACE_SYNC_TIMEOUT_S)
     if r.returncode != 0:
@@ -1509,7 +1738,9 @@ def default_workspace_fetch(root: str = WORKSPACE_SRC_ROOT) -> bytes:
     return r.stdout
 
 
-def default_workspace_fetch_to_file(root: str = WORKSPACE_SRC_ROOT) -> str:
+def default_workspace_fetch_to_file(
+    root: str = WORKSPACE_SRC_ROOT, paths: Any = None
+) -> str:
     """同 default_workspace_fetch，但把 tar 的 stdout 流式写进临时文件。
 
     memfix r2：旧实现用 ``subprocess.run(capture_output=True)`` 把整包 tar
@@ -1521,9 +1752,7 @@ def default_workspace_fetch_to_file(root: str = WORKSPACE_SRC_ROOT) -> str:
     调用方负责在 finally 里删除返回的文件。
     """
     src_root = Path(root).expanduser()
-    missing = [p for p in WORKSPACE_PATHS if not (src_root / p).exists()]
-    if missing:
-        raise WorkspaceSourceMissing(missing, src_root)
+    syncable_paths, _plan = _plan_workspace_fetch(src_root, paths)
     cmd = [
         "tar",
         "-czf",
@@ -1533,7 +1762,7 @@ def default_workspace_fetch_to_file(root: str = WORKSPACE_SRC_ROOT) -> str:
         "--exclude=node_modules",
         "--exclude=*/node_modules",
         "--",
-        *WORKSPACE_PATHS,
+        *syncable_paths,
     ]
     fd, tmp = tempfile.mkstemp(prefix="newapi-sync-", suffix=".tar.gz")
     os.close(fd)
@@ -3054,14 +3283,23 @@ class LeaseManager:
             )
             return
         info = self._ws_backoff.note_missing(repos, now)
+        #: 分类串（``newapi=repo_empty``）：把“缺什么”从 repo 名级细到
+        #: 原因级（整个 repo 不在 / 空壳目录 / 缺 .git / 个别路径缺），
+        #: 且只可能来自 fetch（上传前）阶段 => 不可能是租约 staging 漏仓。
+        reason = workspace_source_missing_reason(exc)
+        missing_paths = getattr(exc, "missing_paths", "") or ""
         # 缺源状态写进租约 last_error：即使日志被窗口抑制，状态字段里也能
-        # 看出哪个 repo 缺源（观测面不依赖日志单点）。
-        self._record_sync_error(lease_id, "source_missing:" + ",".join(info["repos"]))
+        # 看出哪个 repo 缺源、为什么缺（观测面不依赖日志单点）。
+        self._record_sync_error(
+            lease_id,
+            "source_missing:" + ",".join(info["repos"]) + (f":{reason}" if reason else ""),
+        )
         if not info["emit"]:
             return
         logger.warning(
             "workspace_sync_failed lease_id=%s stage=fetch error=source_missing "
-            "repos=%s attempt=%d next_check_s=%d outage_s=%d suppressed=%d deferred=%d",
+            "repos=%s attempt=%d next_check_s=%d outage_s=%d suppressed=%d deferred=%d "
+            "reason=%s missing=%s",
             lease_id,
             ",".join(info["repos"]),
             info["attempt"],
@@ -3069,6 +3307,8 @@ class LeaseManager:
             info["outage_s"],
             info["suppressed"],
             info["deferred"],
+            reason or "unknown",
+            missing_paths or "unknown",
         )
 
     def _workspace_fetch_recovered(self) -> None:
@@ -3135,14 +3375,15 @@ class LeaseManager:
             return False, why, live
         return True, "", live
 
-    def _acquire_workspace_tar(self) -> tuple[str, bool]:
-        """取待同步 tar 的本地文件路径，返回 (path, 是否由本方法创建需删除)。
+    def _acquire_workspace_tar(self) -> tuple[str, bool, dict[str, dict[str, Any]]]:
+        """取待同步 tar 的本地文件路径，返回 (path, 是否需删除, 跳过的缺源 repo)。
 
         优先用流式文件源（默认，tar 直接落盘）；仅在 workspace_fetch 被显式
         覆盖（bytes 版注入/测试）时，把 bytes 落成临时文件再流式上传。
+        第三个返回值只用于观测：默认源里被跳过的缺源 repo（注入式源不分类）。
         """
         if self.workspace_fetch_file is not self._default_fetch_file:
-            return str(self.workspace_fetch_file()), False
+            return str(self.workspace_fetch_file()), False, {}
         if self.workspace_fetch is not self._default_fetch:
             blob = self.workspace_fetch()
             fd, tmp = tempfile.mkstemp(prefix="newapi-sync-", suffix=".tar.gz")
@@ -3155,8 +3396,13 @@ class LeaseManager:
                 except OSError:
                     pass
                 raise
-            return tmp, True
-        return str(self._default_fetch_file()), True
+            return tmp, True, {}
+        try:
+            plan = classify_workspace_source(self.cfg.workspace_src_root)
+        except Exception:  # noqa: BLE001 — 观测面失败不影响同步
+            plan = {}
+        skipped = {repo: info for repo, info in plan.items() if not info["syncable"]}
+        return str(self._default_fetch_file()), True, skipped
 
     def sync_workspace(self, lease_id: str) -> bool:
         """新租约就绪后：把控制面最新 /home/collin/newapi 推到 Colab runtime。
@@ -3209,12 +3455,25 @@ class LeaseManager:
             )
             return False
         try:
-            tar_path, owns = self._acquire_workspace_tar()
+            tar_path, owns, skipped_repos = self._acquire_workspace_tar()
         except Exception as exc:  # noqa: BLE001
             self._workspace_fetch_failed(lease_id, exc)
             return False
         # fetch 成功 = 源已恢复：退避状态清零，后续检查回到正常节奏。
         self._workspace_fetch_recovered()
+        if skipped_repos:
+            # 部分 staging：缺源 repo 没进本次包，健康 repo 已进。不写回
+            # workspace_synced_at 的重试路径（租约已拿到可用工作区），但必须
+            # 在租约记录上留痕，避免“同步成功”浮层遮住缺源 repo。
+            self._record_sync_error(
+                lease_id, "source_skipped:" + workspace_source_plan_text(skipped_repos)
+            )
+            logger.warning(
+                "workspace_sync_partial lease_id=%s skipped=%s missing=%s",
+                lease_id,
+                workspace_source_plan_text(skipped_repos),
+                workspace_source_missing_paths_text(skipped_repos),
+            )
         try:
             try:
                 size = os.path.getsize(tar_path)

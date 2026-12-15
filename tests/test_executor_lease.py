@@ -13,6 +13,8 @@ import io
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -2983,6 +2985,169 @@ class WorkspaceFetchTest(unittest.TestCase):
             os.unlink(path)
 
 
+class WorkspaceSourceClassifyTest(unittest.TestCase):
+    """缺源分类 + 按 repo 跳过 staging（WSYNC-NEWAPI-SOURCE-20261215）。
+
+    回归背景：2026-12-15 控制面 `/home/collin/newapi` 只剩恢复占位文件，
+    fetch 报 `workspace source missing`，日志只有 `repos=newapi`：既看不出
+    缺哪些路径，也没法回答“是控制面源仓的问题还是租约 staging 漏仓”。
+    这里把判定固定在 fetch（上传前）阶段，并按 repo 隔离缺源。
+    """
+
+    TWO_REPO_PATHS = (
+        "newapi/src",
+        "newapi/.git",
+        "bridge/src",
+        "bridge/README.md",
+    )
+
+    def _root(self) -> Path:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        return Path(tmp.name)
+
+    def _complete_newapi(self, root: Path) -> Path:
+        for rel in el.WORKSPACE_PATHS:
+            (root / rel).mkdir(parents=True, exist_ok=True)
+        (root / "newapi/src/app.py").write_text("print('app')\n")
+        (root / "newapi/.git/HEAD").write_text("ref: refs/heads/main\n")
+        return root
+
+    def _empty_shell_newapi(self, root: Path) -> Path:
+        """复刻事故现场：目录在、只剩恢复占位文件和 .secrets。"""
+        (root / "newapi/.secrets").mkdir(parents=True)
+        (root / "newapi/.restore-placeholder").write_text("placeholder to restore executor cwd\n")
+        return root
+
+    def test_repo_empty_shell_is_classified_and_not_diagnosed_as_staging(self):
+        root = self._empty_shell_newapi(self._root())
+        plan = el.classify_workspace_source(root)
+        info = plan["newapi"]
+        self.assertEqual(info["reason"], el.SOURCE_REPO_EMPTY)
+        self.assertFalse(info["syncable"])
+        self.assertEqual(info["missing"], el.WORKSPACE_PATHS)
+        # 分类只在 fetch 阶段得出：fetch 抛错时还没上传，租约侧 staging
+        # （解压到 /work/newapi）根本没开始，所以不可能是“漏 staging”。
+        with self.assertRaises(el.WorkspaceSourceMissing) as ctx:
+            el.default_workspace_fetch(str(root))
+        exc = ctx.exception
+        self.assertEqual(exc.repos, ("newapi",))
+        self.assertEqual(exc.reasons, "newapi=repo_empty")
+        self.assertIn("newapi/src", exc.missing_paths)
+        self.assertEqual(el.workspace_source_missing_reason(exc), "newapi=repo_empty")
+
+    def test_repo_absent_vs_empty_vs_git_missing_vs_paths_missing(self):
+        root = self._root()
+        self.assertEqual(
+            el.classify_workspace_source(root)["newapi"]["reason"], el.SOURCE_REPO_ABSENT
+        )
+
+        shell = self._empty_shell_newapi(self._root())
+        self.assertEqual(
+            el.classify_workspace_source(shell)["newapi"]["reason"], el.SOURCE_REPO_EMPTY
+        )
+
+        # 路径齐但 .git 不在：会话无法 commit/push。
+        no_git = self._root()
+        for rel in el.WORKSPACE_PATHS:
+            if rel != "newapi/.git":
+                (no_git / rel).mkdir(parents=True)
+        self.assertEqual(
+            el.classify_workspace_source(no_git)["newapi"]["reason"], el.SOURCE_REPO_GIT_MISSING
+        )
+
+        # 只有个别路径缺。
+        no_reports = self._root()
+        for rel in el.WORKSPACE_PATHS:
+            if rel != "newapi/reports":
+                (no_reports / rel).mkdir(parents=True)
+        self.assertEqual(
+            el.classify_workspace_source(no_reports)["newapi"]["reason"],
+            el.SOURCE_REPO_PATHS_MISSING,
+        )
+
+    def test_origin_state_is_diagnostic_not_blocking(self):
+        root = self._complete_newapi(self._root())
+        plan = el.classify_workspace_source(root)
+        self.assertTrue(plan["newapi"]["syncable"])
+        self.assertEqual(
+            plan["newapi"]["git"]["origin"], el.SOURCE_GIT_UNVERIFIED
+        )  # 假 .git：不是可用仓，只能标注“无法验证”，不能因此判定缺源
+
+        real = self._root()
+        self._complete_newapi(real)
+        shutil.rmtree(real / "newapi/.git")
+        run_git = subprocess.run(
+            ["git", "-C", str(real / "newapi"), "init", "-q"], capture_output=True
+        )
+        if run_git.returncode != 0:  # 环境没有 git：跳过 origin 断言
+            self.skipTest("git 不可用")
+        self.assertEqual(
+            el.classify_workspace_source(real)["newapi"]["git"]["origin"],
+            el.SOURCE_GIT_ORIGIN_MISSING,
+        )
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(real / "newapi"),
+                "remote",
+                "add",
+                "origin",
+                "https://example.invalid/newapi.git",
+            ],
+            check=True,
+            capture_output=True,
+        )
+        plan = el.classify_workspace_source(real)
+        self.assertEqual(plan["newapi"]["git"]["origin"], el.SOURCE_GIT_ORIGIN_PRESENT)
+        self.assertTrue(plan["newapi"]["syncable"])
+
+    def test_partial_fetch_skips_missing_repo_and_packages_healthy_one(self):
+        root = self._empty_shell_newapi(self._root())
+        (root / "bridge/src").mkdir(parents=True)
+        (root / "bridge/src/main.py").write_text("print('bridge')\n")
+        (root / "bridge/README.md").write_text("# bridge\n")
+        plan = el.classify_workspace_source(root, self.TWO_REPO_PATHS)
+        self.assertFalse(plan["newapi"]["syncable"])
+        self.assertTrue(plan["bridge"]["syncable"])
+        with self.assertLogs(el.logger, level="WARNING") as logs:
+            blob = el.default_workspace_fetch(str(root), self.TWO_REPO_PATHS)
+        joined = "\n".join(logs.output)
+        self.assertIn("workspace_sync_source_skip", joined)
+        self.assertIn("repos=newapi", joined)
+        self.assertIn("reason=newapi=repo_empty", joined)
+        self.assertIn("action=partial", joined)
+        with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as tf:
+            names = tf.getnames()
+        self.assertIn("bridge/src/main.py", names)
+        self.assertIn("bridge/README.md", names)
+        self.assertFalse([n for n in names if n.startswith("newapi")], names)
+
+    def test_streaming_partial_fetch_matches_bytes_fetch(self):
+        root = self._empty_shell_newapi(self._root())
+        (root / "bridge/src").mkdir(parents=True)
+        (root / "bridge/src/main.py").write_text("print('bridge')\n")
+        (root / "bridge/README.md").write_text("# bridge\n")
+        with self.assertLogs(el.logger, level="WARNING"):
+            blob = el.default_workspace_fetch(str(root), self.TWO_REPO_PATHS)
+            path = el.default_workspace_fetch_to_file(str(root), self.TWO_REPO_PATHS)
+        try:
+            with open(path, "rb") as f:
+                self.assertEqual(f.read(), blob)
+        finally:
+            os.unlink(path)
+
+    def test_all_repos_missing_reports_every_repo(self):
+        root = self._root()
+        with self.assertRaises(el.WorkspaceSourceMissing) as ctx:
+            el.default_workspace_fetch(str(root), self.TWO_REPO_PATHS)
+        exc = ctx.exception
+        self.assertEqual(exc.repos, ("bridge", "newapi"))
+        self.assertEqual(exc.reasons, "bridge=repo_absent,newapi=repo_absent")
+        self.assertTrue(exc.missing_paths.startswith("newapi/src") or "newapi" in exc.missing_paths)
+
+
 class NoteAbnormalDisconnectTest(unittest.TestCase):
     """bridge 死亡事件 → 探活失败数抬到“下一次失败即 lost”。
 
@@ -3503,6 +3668,29 @@ class WorkspaceSyncBackoffManagerTest(unittest.TestCase):
         snap = self.mgr._ws_backoff.snapshot()
         self.assertEqual(snap["repos"]["newapi"]["attempts"], 2)
         self.assertAlmostEqual(snap["repos"]["newapi"]["next_at"], t0 + 60 + 120)
+
+    def test_source_missing_logs_classification_and_records_reason(self):
+        """真缺源（空壳 newapi）时：日志/租约记录带分类与缺哪些路径。
+
+        事故回归：旧日志只有 `repos=newapi`，无法区分“控制面源仓没恢复/
+        缺 .git” 还是“租约 staging 漏仓”；这里把分类固定进日志与 last_error。
+        """
+        shell = self.base / "newapi"
+        (shell / ".secrets").mkdir(parents=True, exist_ok=True)
+        (shell / ".restore-placeholder").write_text("placeholder to restore executor cwd\n")
+        t0 = self.clock[0]
+        with self.assertLogs(el.logger, level="WARNING") as logs:
+            self._deferred(t0)
+        lines = [ln for ln in logs.output if "error=source_missing" in ln]
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("stage=fetch", lines[0])
+        self.assertIn("repos=newapi", lines[0])
+        self.assertIn("reason=newapi=repo_empty", lines[0])
+        self.assertIn("missing=newapi/src", lines[0])
+        self.assertEqual(
+            self.mgr.get(self.rec["id"])["error"],
+            "workspace_sync_failed:source_missing:newapi:newapi=repo_empty",
+        )
 
     def test_source_recovery_clears_backoff_and_resumes_sync(self):
         self.mgr.workspace_fetch_file = self._missing_fetch
