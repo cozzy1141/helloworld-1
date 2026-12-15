@@ -59,10 +59,12 @@ main:
               IMAGE="ghcr.io/stickland1101/bridge-${target}"
               EXTRA_TAG=""
               # 三目标共享 Go 构建缓存：前两个目标只读缓存，最后一个目标写缓存，
-              # 避免按镜像分家导致 Go 编译重复跑三次；GHCR_PAT 已授权该仓库。
+              # 避免按镜像分家导致 Go 编译重复跑三次。缓存固定在公开的
+              # bridge-control 包（PR cache-from 无需登录；GHCR_PAT 已随该镜像
+              # 推送证明可写），不依赖单独的 bridge:buildcache 包。
               CACHE_TO=""
               case "$target" in
-                control) CACHE_TO="--cache-to type=registry,ref=ghcr.io/stickland1101/bridge:buildcache,mode=max" ;;
+                control) CACHE_TO="--cache-to type=registry,ref=ghcr.io/stickland1101/bridge-control:buildcache,mode=max" ;;
               esac
               if [ "${CNB_IS_TAG:-}" = "true" ]; then
                 VERSION=$(printf '%s' "$CNB_BRANCH" | sed 's/^v//')
@@ -76,7 +78,7 @@ main:
                 --tag "${IMAGE}:latest" \
                 --tag "${IMAGE}:sha-${SHORT7}" \
                 ${EXTRA_TAG} \
-                --cache-from "type=registry,ref=ghcr.io/stickland1101/bridge:buildcache" \
+                --cache-from "type=registry,ref=ghcr.io/stickland1101/bridge-control:buildcache" \
                 ${CACHE_TO} \
                 --push \
                 . ; then
@@ -186,7 +188,7 @@ main:
                 --tag "${IMAGE}:latest" \
                 --tag "${IMAGE}:sha-${SHORT7}" \
                 ${EXTRA_TAG} \
-                --cache-from "type=registry,ref=ghcr.io/stickland1101/bridge:buildcache" \
+                --cache-from "type=registry,ref=ghcr.io/stickland1101/bridge-control:buildcache" \
                 . ; then
                 echo "docker build ${target}: OK"
               else
@@ -249,10 +251,11 @@ main:
             FAILED_TARGETS=""
             for target in relay executor control; do
               IMAGE="ghcr.io/stickland1101/bridge-${target}"
-              # 三目标共享 Go 构建缓存：前两个目标只读缓存，最后一个目标写缓存。
+              # 三目标共享 Go 构建缓存：前两个目标只读缓存，最后一个目标写缓存；
+              # 缓存标签固定在 bridge-control:buildcache（公开可读且可写）。
               CACHE_TO=""
               case "$target" in
-                control) CACHE_TO="--cache-to type=registry,ref=ghcr.io/stickland1101/bridge:buildcache,mode=max" ;;
+                control) CACHE_TO="--cache-to type=registry,ref=ghcr.io/stickland1101/bridge-control:buildcache,mode=max" ;;
               esac
               # `if` 条件里的命令不受 set -e 影响：单个 target 失败也继续构建其余两个。
               if docker buildx build \
@@ -262,7 +265,7 @@ main:
                 --tag "${IMAGE}:latest" \
                 --tag "${IMAGE}:sha-${SHORT7}" \
                 --tag "${IMAGE}:${VERSION}" \
-                --cache-from "type=registry,ref=ghcr.io/stickland1101/bridge:buildcache" \
+                --cache-from "type=registry,ref=ghcr.io/stickland1101/bridge-control:buildcache" \
                 ${CACHE_TO} \
                 --push \
                 . ; then
