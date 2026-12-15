@@ -14,7 +14,9 @@ import (
 	"time"
 
 	"github.com/stickland1101/bridge/internal/dispatch"
+	"github.com/stickland1101/bridge/internal/fslock"
 	"github.com/stickland1101/bridge/internal/lanequeue"
+	"github.com/stickland1101/bridge/internal/sched"
 )
 
 // cmdLaneq 是控制面的 lane 持久队列：
@@ -22,6 +24,7 @@ import (
 //	bridge laneq enqueue -dispatch-id ID -agent TYPE -dir DIR -prompt TEXT
 //	bridge laneq list [-state queued] [-limit 30] [-json]
 //	bridge laneq cancel <ticket|dispatch_id> [-reason TEXT]
+//	bridge laneq complete <ticket|dispatch_id> [-detail TEXT]
 //	bridge laneq serve [-once] [-interval 3s] [-dispatch-url URL]
 //
 // 队列只保存任务规格；会话由 Dispatcher 在派发时创建。serve 默认
@@ -50,6 +53,7 @@ func cmdLaneq(args []string) {
 	state := fs.String("state", "", "list: 只看某个状态")
 	limit := fs.Int("limit", 30, "list: 最多显示多少条（<=0 不限）")
 	reason := fs.String("reason", "operator cancelled", "cancel: 取消原因")
+	completeDetail := fs.String("detail", "operator completed", "complete: 完成说明")
 
 	interval := fs.Duration("interval", 3*time.Second, "serve: 派发 tick 间隔")
 	once := fs.Bool("once", false, "serve: 只跑一个 tick 后退出")
@@ -59,6 +63,7 @@ func cmdLaneq(args []string) {
 	grantLease := fs.Duration("grant-lease", lanequeue.DefaultGrantLease, "serve: granted 票据租约")
 	retryBackoff := fs.Duration("retry-backoff", lanequeue.DefaultRetryBackoff, "serve: 失败后的默认退避")
 	maxBatch := fs.Int("max-batch", 64, "serve: 单 tick 最多派发多少票")
+	dispatchedTTL := fs.Duration("dispatched-ttl", lanequeue.DefaultDispatchedTTL, "serve: dispatched 无回执超时后转 unknown")
 	configPath := fs.String("config", defaultConfigPath(), "serve: backends.json 路径（router 健康探测）")
 
 	flagArgs, rest := splitFlags(args, "json", "quiet", "once")
@@ -77,10 +82,12 @@ func cmdLaneq(args []string) {
 		laneqList(rest, *dbPath, *ledgerPath, *maxDepth, *state, *limit, *jsonOut)
 	case "cancel":
 		laneqCancel(rest, *dbPath, *ledgerPath, *maxDepth, *reason, *jsonOut)
+	case "complete":
+		laneqComplete(rest, *dbPath, *ledgerPath, *maxDepth, *completeDetail, *jsonOut)
 	case "serve":
 		laneqServe(*dbPath, *ledgerPath, *maxDepth, *maxAttempts, *interval, *once,
-			*dispatchURL, *tokenEnv, *dispatchTimeout, *grantLease, *retryBackoff,
-			*maxBatch, *configPath, *jsonOut, *quiet)
+			*dispatchURL, *tokenEnv, *dispatchTimeout, *grantLease, *dispatchedTTL,
+			*retryBackoff, *maxBatch, *configPath, *jsonOut, *quiet)
 	case "help", "-h", "--help":
 		laneqUsage(os.Stdout)
 	default:
@@ -91,14 +98,15 @@ func cmdLaneq(args []string) {
 }
 
 func laneqUsage(w io.Writer) {
-	fmt.Fprint(w, `用法: bridge laneq <enqueue|list|cancel|serve> [flags]
+	fmt.Fprint(w, `用法: bridge laneq <enqueue|list|cancel|complete|serve> [flags]
 
 enqueue  -dispatch-id ID -agent TYPE -dir DIR [-prompt TEXT|-prompt-file F|-prompt-ref REF]
          [-model M] [-priority N] [-est-mb N] [-backend NAME] [-ttl 45m] [-deadline RFC3339]
 list     [-state STATE] [-limit 30] [-json]
 cancel   <ticket_id|dispatch_id> [-reason TEXT] [-json]
+complete <ticket_id|dispatch_id> [-detail TEXT] [-json]
 serve    [-once] [-interval 3s] [-dispatch-url URL] [-dispatch-token-env ENV]
-         [-config backends.json] [-max-depth 26] [-max-batch 64] [-json] [-quiet]
+         [-config backends.json] [-max-depth 26] [-max-batch 64] [-dispatched-ttl 45m] [-json] [-quiet]
 
 默认文件: `+lanequeue.DefaultPath()+`
 派发 token 只从环境变量读取，不落盘、不打印。serve 默认 fail-closed：
@@ -260,8 +268,31 @@ func laneqCancel(rest []string, dbPath, ledgerPath string, maxDepth int, reason 
 	fmt.Printf("cancelled: %s state=%s dispatch_id=%s\n", t.TicketID, t.State, t.DispatchID)
 }
 
+func laneqComplete(rest []string, dbPath, ledgerPath string, maxDepth int, detail string, jsonOut bool) {
+	if len(rest) != 1 {
+		fmt.Fprintln(os.Stderr, "用法: bridge laneq complete <ticket_id|dispatch_id> [-detail TEXT]")
+		os.Exit(2)
+	}
+	store, err := lanequeue.Open(lanequeue.Options{Path: dbPath, MaxDepth: maxDepth, LedgerPath: ledgerPath})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "bridge laneq complete: %v\n", err)
+		os.Exit(1)
+	}
+	defer store.Close()
+	t, err := store.Complete(context.Background(), rest[0], detail)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "bridge laneq complete: %v\n", err)
+		os.Exit(1)
+	}
+	if jsonOut {
+		writeJSON(os.Stdout, map[string]any{"ok": true, "ticket": t})
+		return
+	}
+	fmt.Printf("completed: %s state=%s dispatch_id=%s\n", t.TicketID, t.State, t.DispatchID)
+}
+
 func laneqServe(dbPath, ledgerPath string, maxDepth, maxAttempts int, interval time.Duration, once bool,
-	dispatchURL, tokenEnv string, dispatchTimeout, grantLease, retryBackoff time.Duration,
+	dispatchURL, tokenEnv string, dispatchTimeout, grantLease, dispatchedTTL, retryBackoff time.Duration,
 	maxBatch int, configPath string, jsonOut, quiet bool) {
 	store, err := lanequeue.Open(lanequeue.Options{
 		Path: dbPath, MaxDepth: maxDepth, LedgerPath: ledgerPath,
@@ -271,6 +302,25 @@ func laneqServe(dbPath, ledgerPath string, maxDepth, maxAttempts int, interval t
 		os.Exit(1)
 	}
 	defer store.Close()
+
+	// One serve process per queue: the local remaining budget is per-process,
+	// and even with the persisted inflight reservations two tick loops could
+	// otherwise probe the same free slot before either writes its reservation.
+	lockPath := store.Path() + ".serve.lock"
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "bridge laneq serve: 打开单实例锁 %s: %v\n", lockPath, err)
+		os.Exit(1)
+	}
+	defer lockFile.Close()
+	if ok, err := fslock.TryLock(lockFile, true); err != nil {
+		fmt.Fprintf(os.Stderr, "bridge laneq serve: 获取单实例锁 %s: %v\n", lockPath, err)
+		os.Exit(1)
+	} else if !ok {
+		fmt.Fprintf(os.Stderr, "bridge laneq serve: 已有进程持有单实例锁 %s\n", lockPath)
+		os.Exit(2)
+	}
+	defer fslock.Unlock(lockFile)
 
 	disp := lanequeue.NewHTTPDispatcher(lanequeue.HTTPConfig{
 		URL: dispatchURL, TokenEnv: tokenEnv, Timeout: dispatchTimeout,
@@ -286,9 +336,10 @@ func laneqServe(dbPath, ledgerPath string, maxDepth, maxAttempts int, interval t
 		os.Exit(1)
 	}
 	engine := &lanequeue.Engine{
-		Store: store, Dispatcher: disp, Capacity: &lanequeue.RouterCapacity{Router: rt},
-		LeaseTTL: grantLease, RetryBackoff: retryBackoff, MaxAttempts: maxAttempts,
-		MaxBatch: maxBatch,
+		Store: store, Dispatcher: disp,
+		Capacity: &lanequeue.RouterCapacity{Router: rt, Inflight: sched.LoadColabRuntimeState()},
+		LeaseTTL: grantLease, DispatchedTTL: dispatchedTTL, RetryBackoff: retryBackoff,
+		MaxAttempts: maxAttempts, MaxBatch: maxBatch,
 	}
 	logf := func(format string, args ...any) {
 		if quiet {
@@ -309,8 +360,8 @@ func laneqServe(dbPath, ledgerPath string, maxDepth, maxAttempts int, interval t
 		if jsonOut {
 			writeJSON(os.Stdout, res)
 		} else {
-			fmt.Printf("tick: dispatched=%d requeued=%d failed=%d expired=%d recovered=%d free_slots=%d\n",
-				len(res.Dispatched), res.Requeued, res.Failed, res.Expired, res.Recovered, res.FreeSlots)
+			fmt.Printf("tick: dispatched=%d requeued=%d failed=%d expired=%d reclaimed=%d recovered=%d free_slots=%d\n",
+				len(res.Dispatched), res.Requeued, res.Failed, res.Expired, res.Reclaimed, res.Recovered, res.FreeSlots)
 		}
 		for _, msg := range res.Errors {
 			logf("%s", msg)

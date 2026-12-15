@@ -104,3 +104,13 @@ go vet ./internal/credbroker/   # 无输出
    第二父拓扑）FF update，期望成功；
 2. 越权仍拒：force/non-FF、`main` 直推、`beta` 无 merge grant 直推、
    无 Delete grant 删除，期望保持上述拒绝码。
+
+## 操作侧清理（2026-12-16）
+
+常规 lane capability（lease/dispatch 发放路径）仍不含 Delete grant，因此
+merge lane 合入后删除源分支时会得到 `delete-denied`（或 protected ref 的
+`protected-ref` / HTTP 403）。这属于预期的 fail-closed 拒绝：merge lane 使用
+`bridge branch cleanup` 记录 `pending-delete-denied`、`ls-remote` 复核证据与
+`report_marker`，在结算报告「合入后删源分支」节和 `lane_notify` 中上报，由
+控制面用具备删除权限的凭据清理；不得 force push 或放宽 capability。协议见
+`docs/merge-branch-cleanup-20261216.md`。

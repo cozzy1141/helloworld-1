@@ -381,3 +381,240 @@ func clientHealth(active, max int, queued, free int) (h client.Health) {
 	h.FreeSessions = free
 	return
 }
+
+type fakeReserver struct {
+	mu       sync.Mutex
+	reserves []string
+	releases []string
+	err      error
+}
+
+func (f *fakeReserver) ReserveInflight(ctx context.Context, backend string, estMB int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return f.err
+	}
+	f.reserves = append(f.reserves, backend)
+	return nil
+}
+
+func (f *fakeReserver) ReleaseInflight(ctx context.Context, backend string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.releases = append(f.releases, backend)
+	return nil
+}
+
+func TestEngineBatchRespectsFreeSlotsAndRotates(t *testing.T) {
+	s, _ := testStore(t, 20)
+	ctx := context.Background()
+	for _, id := range []string{"d-1", "d-2", "d-3", "d-4", "d-5", "d-6"} {
+		enqueueTest(t, s, id, 0)
+	}
+	capacity := &fakeCapacity{slots: []Slot{{Backend: "colab-a", Free: 2}, {Backend: "colab-b", Free: 1}}}
+	disp := &fakeDispatcher{res: Result{ExternalID: "ext"}}
+	reserver := &fakeReserver{}
+	eng := &Engine{Store: s, Dispatcher: disp, Capacity: capacity, Reserver: reserver, MaxBatch: 10}
+	res, err := eng.Tick(ctx)
+	if err != nil {
+		t.Fatalf("Tick: %v", err)
+	}
+	if len(res.Dispatched) != 3 || disp.calls != 3 || res.Attempted != 3 {
+		t.Fatalf("batch = %+v calls=%d", res, disp.calls)
+	}
+	if res.FreeSlots != 3 {
+		t.Fatalf("FreeSlots = %d, want 3", res.FreeSlots)
+	}
+	gotBackends := make([]string, 0, len(res.Dispatched))
+	for _, ticket := range res.Dispatched {
+		gotBackends = append(gotBackends, ticket.Backend)
+	}
+	want := []string{"colab-a", "colab-b", "colab-a"}
+	if strings.Join(gotBackends, ",") != strings.Join(want, ",") {
+		t.Fatalf("backends = %v, want %v", gotBackends, want)
+	}
+	if strings.Join(reserver.reserves, ",") != strings.Join(want, ",") {
+		t.Fatalf("reservations = %v, want %v", reserver.reserves, want)
+	}
+	if len(reserver.releases) != 0 {
+		t.Fatalf("successful dispatches must keep reservations: %v", reserver.releases)
+	}
+	tickets, err := s.List(ctx, "", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	queued := 0
+	for _, ticket := range tickets {
+		if ticket.State == StateQueued {
+			queued++
+			if ticket.Attempts != 0 {
+				t.Fatalf("queued ticket was claimed/oversold: %+v", ticket)
+			}
+		}
+	}
+	if queued != 3 {
+		t.Fatalf("queued = %d, want 3", queued)
+	}
+}
+
+func TestEngineSingleFreeSlotIsNotReused(t *testing.T) {
+	s, _ := testStore(t, 10)
+	ctx := context.Background()
+	enqueueTest(t, s, "d-a", 0)
+	enqueueTest(t, s, "d-b", 0)
+	capacity := &fakeCapacity{slots: []Slot{{Backend: "colab", Free: 1}}}
+	disp := &fakeDispatcher{res: Result{ExternalID: "ext"}}
+	reserver := &fakeReserver{}
+	eng := &Engine{Store: s, Dispatcher: disp, Capacity: capacity, Reserver: reserver, MaxBatch: 64}
+	res, err := eng.Tick(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Dispatched) != 1 || disp.calls != 1 || res.Attempted != 1 {
+		t.Fatalf("single-slot tick = %+v calls=%d", res, disp.calls)
+	}
+	if len(reserver.reserves) != 1 || len(reserver.releases) != 0 {
+		t.Fatalf("reservations = %v releases=%v", reserver.reserves, reserver.releases)
+	}
+	tickets, err := s.List(ctx, StateQueued, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tickets) != 1 || tickets[0].Attempts != 0 {
+		t.Fatalf("remaining queued tickets = %+v", tickets)
+	}
+}
+
+func TestEngineReleasesInflightOnDefiniteFailure(t *testing.T) {
+	s, _ := testStore(t, 10)
+	ctx := context.Background()
+	enq := enqueueTest(t, s, "d-fail", 0)
+	capacity := &fakeCapacity{slots: []Slot{{Backend: "colab", Free: 2}}}
+	disp := &fakeDispatcher{err: errors.New("connection refused")}
+	reserver := &fakeReserver{}
+	eng := &Engine{Store: s, Dispatcher: disp, Capacity: capacity, Reserver: reserver, MaxBatch: 5}
+	res, err := eng.Tick(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Requeued != 1 || len(res.Dispatched) != 0 {
+		t.Fatalf("tick = %+v", res)
+	}
+	if len(reserver.reserves) != 1 || len(reserver.releases) != 1 ||
+		reserver.reserves[0] != "colab" || reserver.releases[0] != "colab" {
+		t.Fatalf("reservations = %v releases=%v", reserver.reserves, reserver.releases)
+	}
+	got, err := s.Get(ctx, enq.Ticket.TicketID)
+	if err != nil || got.State != StateQueued || got.Attempts != 1 {
+		t.Fatalf("ticket = %+v err=%v", got, err)
+	}
+}
+
+func TestRecoverStaleDispatchedToUnknown(t *testing.T) {
+	s, now := testStore(t, 10)
+	ctx := context.Background()
+	enq := enqueueTest(t, s, "d-stale", 0)
+	capacity := &fakeCapacity{slots: []Slot{{Backend: "colab", Free: 1}}}
+	disp := &fakeDispatcher{res: Result{ExternalID: "ext-stale"}}
+	eng := &Engine{Store: s, Dispatcher: disp, Capacity: capacity, DispatchedTTL: 10 * time.Minute, MaxBatch: 2}
+	res, err := eng.Tick(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Dispatched) != 1 || res.Reclaimed != 0 {
+		t.Fatalf("dispatch tick = %+v", res)
+	}
+	*now = now.Add(11 * time.Minute)
+	capacity.slots = nil
+	res, err = eng.Tick(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Reclaimed != 1 {
+		t.Fatalf("reclaimed = %d, want 1 (%+v)", res.Reclaimed, res)
+	}
+	got, err := s.Get(ctx, enq.Ticket.TicketID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != StateUnknown || !strings.Contains(got.LastError, "receipt missing") {
+		t.Fatalf("stale ticket = %+v", got)
+	}
+	events, err := dispatch.ReadEvents(s.LedgerPath(), "d-stale")
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundUnknown := false
+	for _, e := range events {
+		if e.Kind == dispatch.KindUnknown {
+			foundUnknown = true
+		}
+	}
+	if !foundUnknown {
+		t.Fatalf("ledger has no unknown event: %+v", events)
+	}
+	// Unknown is terminal and must not be re-dispatched on the next tick.
+	res, err = eng.Tick(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Attempted != 0 || len(res.Dispatched) != 0 {
+		t.Fatalf("unknown was retried: %+v", res)
+	}
+}
+
+func TestCompleteKeepsCompletedOutOfStaleRecovery(t *testing.T) {
+	s, now := testStore(t, 10)
+	ctx := context.Background()
+	enq := enqueueTest(t, s, "d-complete", 0)
+	claimed, err := s.ClaimTicket(ctx, enq.Ticket.TicketID)
+	if err != nil || claimed == nil {
+		t.Fatalf("ClaimTicket = %+v %v", claimed, err)
+	}
+	dispatched, err := s.MarkDispatched(ctx, claimed.TicketID, "colab", "ext-complete", "ok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dispatched.State != StateDispatched {
+		t.Fatalf("dispatched = %+v", dispatched)
+	}
+	done, err := s.Complete(ctx, "d-complete", "receipt observed")
+	if err != nil || done.State != StateCompleted {
+		t.Fatalf("Complete = %+v %v", done, err)
+	}
+	*now = now.Add(time.Hour)
+	reclaimed, err := s.RecoverStaleDispatched(ctx, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reclaimed) != 0 {
+		t.Fatalf("completed ticket was reclaimed: %+v", reclaimed)
+	}
+	got, err := s.Get(ctx, enq.Ticket.TicketID)
+	if err != nil || got.State != StateCompleted {
+		t.Fatalf("ticket = %+v err=%v", got, err)
+	}
+}
+
+func TestClaimTicketClaimsExactPeekedTicket(t *testing.T) {
+	s, _ := testStore(t, 10)
+	ctx := context.Background()
+	low := enqueueTest(t, s, "d-low", 0)
+	high := enqueueTest(t, s, "d-high", 10)
+	next, err := s.PeekNext(ctx)
+	if err != nil || next == nil || next.TicketID != high.Ticket.TicketID {
+		t.Fatalf("PeekNext = %+v %v", next, err)
+	}
+	got, err := s.ClaimTicket(ctx, low.Ticket.TicketID)
+	if err != nil || got == nil || got.TicketID != low.Ticket.TicketID {
+		t.Fatalf("ClaimTicket(low) = %+v %v", got, err)
+	}
+	if again, err := s.ClaimTicket(ctx, low.Ticket.TicketID); err != nil || again != nil {
+		t.Fatalf("second ClaimTicket(low) = %+v %v", again, err)
+	}
+	next, err = s.PeekNext(ctx)
+	if err != nil || next == nil || next.TicketID != high.Ticket.TicketID {
+		t.Fatalf("PeekNext after exact claim = %+v %v", next, err)
+	}
+}

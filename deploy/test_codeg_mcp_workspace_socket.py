@@ -214,6 +214,61 @@ class SocketRewriteTest(unittest.TestCase):
         finally:
             srv.close()
 
+    def test_check_user_feedback_roundtrip_nonstandard_codeg_path(self):
+        # CHECK-USER-FEEDBACK-CLEAN-0604 regression: production saw the
+        # strict /usr/local/bin/codeg-server scan return pids=[] for a
+        # containerised codeg-server. The basename-widened candidate must
+        # still carry a check_user_feedback broker round-trip without the
+        # pre-fix ENOENT / os error 2 on the unrewritten path.
+        orig = "/tmp/cufb-%s.sock" % self.root.name
+        self.assertFalse(os.path.exists(orig))
+        cand = self._fake_pid(4242, "/opt/codeg/codeg-server",
+                              orig, create_socket=True)
+        Path(cand).unlink()  # replace placeholder file with a real socket
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(cand)
+        srv.listen(1)
+        srv.settimeout(10)
+        received = {}
+
+        def serve():
+            try:
+                conn, _ = srv.accept()
+                with conn:
+                    data = conn.recv(4096)
+                    received["req"] = data
+                    conn.sendall(b'{"ok":true,"feedback":[]}\n')
+            except OSError as e:  # surfaced via assert below
+                received["err"] = e
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        try:
+            argv, _diags = mod._rewrite_socket_path_with_diagnostic(
+                ["--socket-path", orig])
+            self.assertEqual(argv, ["--socket-path", cand])
+            self.assertEqual(mod._extract_socket_path(argv), cand)
+            self.assertIsNone(mod.broker_unavailable(
+                "check_user_feedback", cand))
+            # The unrewritten path is exactly the old os error 2 failure.
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                with self.assertRaises(FileNotFoundError) as cm:
+                    probe.connect(orig)
+            self.assertEqual(cm.exception.errno, 2)
+            client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            client.settimeout(10)
+            client.connect(cand)
+            with client:
+                client.sendall(b'{"method":"check_user_feedback"}\n')
+                reply = client.recv(4096)
+            t.join(timeout=10)
+            self.assertNotIn("err", received)
+            self.assertIn(b"check_user_feedback", received.get("req", b""))
+            self.assertNotIn(b"os error 2", reply)
+            self.assertEqual(json.loads(reply), {"ok": True, "feedback": []})
+        finally:
+            srv.close()
+
     def test_extract_socket_path_forms(self):
         self.assertEqual(mod._extract_socket_path([]), "")
         self.assertEqual(

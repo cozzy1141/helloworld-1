@@ -34,6 +34,14 @@ handler refuses every delete command before any server-side ancestry proof
 (`delete-denied`), and deleting merged topic branches is not required to unblock
 the merge pipeline. This keeps the delete plane fail-closed with no new path.
 
+Operational follow-up (2026-12-16): merge lanes must still delete the source
+branch after the merge lands and verify absence with `ls-remote` (protected
+`main`/`master`/`beta`/`backup*`/`live*` excluded). Because normal lane
+capabilities cannot delete refs, a `delete-denied` / `protected-ref` / 403
+result is reported as pending cleanup rather than bypassed with force or a
+policy relaxation. See `docs/merge-branch-cleanup-20261216.md` and
+`bridge branch cleanup` (`internal/branchcleanup`).
+
 ### Audit
 
 `cap.issue`, `cap.bootstrap`, `cap.derive`, `cap.renew` and `use.git` rows now
