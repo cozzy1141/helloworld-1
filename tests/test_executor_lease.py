@@ -1416,6 +1416,10 @@ class LeaseManagerTest(unittest.TestCase):
         self.assertEqual(doc["leases"][0]["status"], el.LEASE_LOST)
         self.assertEqual(doc["leases"][0]["lost_reason"], "probe_failed_4x")
         self.assertEqual(doc["leases"][0]["probe_failures"], 4)
+        self.assertGreater(float(doc["leases"][0]["reclaimed_at"]), 0)
+        self.assertEqual(doc["leases"][0]["reclaim_reason"], "probe_failed_4x")
+        self.assertTrue(final.get("successor_needed"))
+        self.assertGreater(float(final.get("successor_since") or 0), 0)
 
     def test_probe_degraded_restart_serve_recovers(self):
         self.cfg.probe_interval_s = 0.001

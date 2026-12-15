@@ -6437,22 +6437,38 @@ class LeaseManager:
                     old_keepalive.set()
                 except Exception:  # noqa: BLE001
                     pass
-            self._update_if(
+            now = self.now()
+            cause = lost_reason or _lost_reason_from(exc)
+            updated = self._update_if(
                 lease_id,
                 LEASE_ACTIVE,
                 status=LEASE_LOST,
-                finished=self.now(),
-                updated=self.now(),
-                lost_reason=lost_reason or _lost_reason_from(exc),
+                finished=now,
+                updated=now,
+                lost_reason=cause,
                 error=_redact(f"恢复失败：{type(exc).__name__}: {exc}", token),
+                reclaimed_at=now,
+                reclaim_reason=cause,
+                # 显式请求接班：与 kernel_dead 退休同口径，rotation controller
+                # 下一 tick 看到 lost 立即补位；字段名与 successor 契约统一。
+                successor_needed=True,
+                successor_since=now,
+                draining=False,
             )
+            if updated is not None:
+                logger.warning(
+                    "lease_lost lease_id=%s account=%s reason=%s successor_needed=1",
+                    lease_id,
+                    rec.get("account") or "",
+                    cause,
+                )
             survival_log.record(
                 "colab",
                 rec.get("account") or "",
                 lease_id,
                 survival_log.EVENT_DEATH,
-                {"cause": lost_reason or _lost_reason_from(exc), "lost": True},
-                ts=self.now(),
+                {"cause": cause, "lost": True},
+                ts=now,
             )
 
     def request_probe(self) -> None:
