@@ -414,8 +414,10 @@ internal/
   placement/         会话放置规则（面板拖拽写入，shim 读取）
   sessionlog/        会话事件 JSONL；失联会话识别（shim 进程存活校验）
   archive/           tar.gz 打包解包（穿越防护）
+  docbundle/         executor 指南清单：只收 .md，logicalPath + sha256，可 staging
   pathmap/           本地路径 ↔ 远端路径映射
   v1ref/             v1 隧道实现的冻结副本，仅用于新旧互通回测
+docs/executor-guides/ lane 在租约上可读的执行路径指南（模板 + 示例 + bundle 说明）
 deploy/
   install-binary.sh   执行端二进制安装器（建用户/目录/systemd/自检）
   systemd/            bridge-relay / bridge-runner-connect / bridge-dash unit + env 模板
