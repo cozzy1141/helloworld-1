@@ -54,9 +54,9 @@ func TestStreamDropClassMapping(t *testing.T) {
 // local-overflow 逐条可见，绝不进 remote-rst 的限频窗口（回归：过去
 // err=nil 一律抑制，慢消费者打爆窗口的真故障 5 分钟只留一行）。
 func TestStreamDropLocalOverflowNeverSuppressed(t *testing.T) {
-	oldWindow := streamDropLogWindow
-	streamDropLogWindow = time.Hour
-	t.Cleanup(func() { streamDropLogWindow = oldWindow })
+	oldWindow := streamDropLogWindow()
+	setStreamDropLogWindow(time.Hour)
+	t.Cleanup(func() { setStreamDropLogWindow(oldWindow) })
 
 	f := newFixture(t, Config{})
 	for i := 0; i < 20; i++ {
