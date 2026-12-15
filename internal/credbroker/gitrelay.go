@@ -377,16 +377,32 @@ func copyResponseHeaders(dst, src http.Header) {
 
 // checkPushCommand judges the ref dimension of one command: scope, protected
 // refs and deletion. Fast-forwardness is checked separately.
+//
+// Create and fast-forward update are deliberately indistinguishable here:
+// Authorize judges the ref name only, and checkAncestry judges the update
+// against the live upstream tip (never the client-sent old value), so an
+// authorized lane ref may be created and then advanced by fast-forward for
+// the life of the capability. Deletion is the one operation with no
+// fast-forward analogue, so it is gated separately: it needs Grant.Delete
+// (which the keystore only issues when the entry policy carries
+// AllowDelete) on top of the normal ref authorization, and protected refs
+// (main/master/beta) can never be deleted through the relay — not even with
+// a Delete grant or a merge grant. Without Grant.Delete the denial code is
+// always the explicit delete-denied, for lane refs and protected refs alike
+// (a protected target reached through a merge grant still gets
+// delete-denied; without one Authorize has already refused it as
+// protected-ref above).
 func (g *GitRelay) checkPushCommand(cap *Capability, rt *gitRoute, cmd pushCommand) *Denial {
 	if d := cap.Authorize(g.store.now(), rt.entryName, rt.repo, OpPush, cmd.Ref); d != nil {
 		return d
 	}
 	if isZeroOID(cmd.New) {
-		// Deletion is always refused in the POC. Grant.Delete exists for
-		// forward compatibility but removing a remote ref is never part of a
-		// lane's job and has no fast-forward analogue.
-		return &Denial{Code: CodeDeleteDenied, Entry: rt.entryName, Op: OpPush, Scope: cmd.Ref,
-			Hint: "ref deletion is not allowed"}
+		gr := cap.grant(rt.entryName)
+		if protectedPush(cmd.Ref) || gr == nil || !gr.Delete {
+			return &Denial{Code: CodeDeleteDenied, Entry: rt.entryName, Op: OpPush, Scope: cmd.Ref,
+				Hint: "ref deletion requires a delete grant on a non-protected ref"}
+		}
+		return nil
 	}
 	return nil
 }
