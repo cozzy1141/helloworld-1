@@ -81,6 +81,14 @@ func TestFindTranscript(t *testing.T) {
 	if got := findTranscript("ext-missing"); got != "" {
 		t.Fatalf("不存在的 external_id 应返回空，got %q", got)
 	}
+	// 保留治理压缩后：明文缺失时回退到 .jsonl.gz 已结算归档。
+	gzPath := filepath.Join(dir, "ext-gz.jsonl.gz")
+	if err := os.WriteFile(gzPath, []byte("not-checked-here"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := findTranscript("ext-gz"); got != gzPath {
+		t.Fatalf("findTranscript(ext-gz) = %q，想要归档 %q", got, gzPath)
+	}
 }
 
 // checkStartupDispatch：启动时显式 dispatch_id 检查。

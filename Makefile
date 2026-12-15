@@ -19,7 +19,7 @@ REGRESS_ENV := $(TEST_ENV) RELAY_PORT=$(RELAY_PORT) BACKEND_PORT=$(BACKEND_PORT)
 .PHONY: all build test regress e2e realtest vet bundle clean \
 	docker-build docker-relay docker-executor docker-lane docker-control \
 	docker-smoke docker-smoke-lane docker-smoke-control-cred \
-	lint vuln dist specs sec-check test-lane-notify test-lane-image test-control-image \
+	lint vuln dist specs sec-check test-lane-notify test-lane-image test-control-image test-transcript-retention \
 	windows-dist
 
 all: build
@@ -44,6 +44,10 @@ test:
 # lane 收件箱：lane_notify 工具 + 参考读者的单测（不需要控制面）
 test-lane-notify:
 	python3 deploy/test_lane_notify_inbox.py
+
+# 转录保留治理：活跃不碰/双判稳定/过期 gzip/dry-run 零写/配置回退（docs/transcript-retention.md）。
+test-transcript-retention:
+	python3 deploy/test_transcript_retention.py
 
 # lane 镜像静态核查：build 阶段编 cred-lease/cred-git-helper、executor/lane 阶段装且默认关闭。
 # 不需要 Docker daemon（运行时验证见 docker-smoke-lane）。

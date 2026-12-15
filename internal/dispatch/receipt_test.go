@@ -1,6 +1,7 @@
 package dispatch
 
 import (
+	"compress/gzip"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -31,6 +32,57 @@ func writeTranscript(t *testing.T, path string, turns int, lastStop string) {
 	}
 	if err := os.WriteFile(path, []byte(joinLines(lines)), 0o600); err != nil {
 		t.Fatalf("写 transcript 失败: %v", err)
+	}
+}
+
+// TestInspectTranscriptGzipTransparent：保留治理压缩后，明文缺失时经
+// .jsonl.gz 透明读取，结果与明文逐字节一致（收据复用校验不失效）；
+// 直接传 .gz 路径同样可读。
+func TestInspectTranscriptGzipTransparent(t *testing.T) {
+	dir := t.TempDir()
+	tx := filepath.Join(dir, "t.jsonl")
+	writeTranscript(t, tx, 2, "end_turn")
+	plain, err := InspectTranscript(tx)
+	if err != nil || !plain.Exists || plain.Compressed {
+		t.Fatalf("明文检查 = %+v err=%v", plain, err)
+	}
+	raw, err := os.ReadFile(tx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gzPath := tx + ".gz"
+	gf, err := os.Create(gzPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := gzip.NewWriter(gf)
+	if _, err := zw.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	gf.Close()
+	if err := os.Remove(tx); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{tx, gzPath} {
+		got, err := InspectTranscript(p)
+		if err != nil {
+			t.Fatalf("InspectTranscript(%s): %v", p, err)
+		}
+		if !got.Exists || !got.Compressed {
+			t.Fatalf("%s 应经归档读取: %+v", p, got)
+		}
+		if got.Lines != plain.Lines || got.Turns != plain.Turns ||
+			got.LastKind != plain.LastKind || got.LastStop != plain.LastStop ||
+			got.TailSHA256 != plain.TailSHA256 {
+			t.Fatalf("%s 与明文不一致: got=%+v plain=%+v", p, got, plain)
+		}
+	}
+	missing, err := InspectTranscript(filepath.Join(dir, "nope.jsonl"))
+	if err != nil || missing.Exists || missing.Compressed {
+		t.Fatalf("全缺失应 Exists=false 不报错: %+v err=%v", missing, err)
 	}
 }
 

@@ -2,10 +2,12 @@ package dispatch
 
 import (
 	"bufio"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -59,6 +61,10 @@ type TranscriptInfo struct {
 	// UnclosedToolCalls 是最后一条 turn_end 之后未闭合 turn 里的 tool_call
 	// 清单（每条 "tool_call <id> (<title>)"，最多 20 条）：unknown 通知用。
 	UnclosedToolCalls []string
+	// Compressed 为 true 表示本次经 `<path>.jsonl.gz` 透明读取
+	// （转录保留治理 deploy/transcript-retention.py 压缩后）：
+	// Lines/Turns/TailSHA256 与未压缩时逐字节一致，收据校验不受影响。
+	Compressed bool
 }
 
 // tailLinesForHash 是收据里 transcript_sha256 取的尾部行数。
@@ -67,12 +73,50 @@ const tailLinesForHash = 64
 // maxUnknownItems 是 unknown 清单的上限。
 const maxUnknownItems = 20
 
+// openTranscript 打开 transcript 内容流：普通文件直读；以 .gz 结尾或
+// 明文不存在但 `<path>.gz` 存在时透明解压读（保留治理的压缩兼容）。
+// 明文与归档都不存在时返回 os.ErrNotExist 包装的错误。
+func openTranscript(path string) (io.ReadCloser, bool, error) {
+	candidates := []string{path}
+	if !strings.HasSuffix(path, ".gz") {
+		candidates = append(candidates, path+".gz")
+	}
+	for _, candidate := range candidates {
+		f, err := os.Open(candidate)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return nil, false, err
+		}
+		if strings.HasSuffix(candidate, ".gz") {
+			zr, err := gzip.NewReader(f)
+			if err != nil {
+				f.Close()
+				return nil, false, err
+			}
+			return &gzipReadCloser{Reader: zr, closer: f}, true, nil
+		}
+		return f, false, nil
+	}
+	return nil, false, os.ErrNotExist
+}
+
+type gzipReadCloser struct {
+	io.Reader
+	closer io.Closer
+}
+
+func (g *gzipReadCloser) Close() error { return g.closer.Close() }
+
 // InspectTranscript 检查 transcript 文件：行数、turn_end 累计次数、
 // 最后一条的 kind/stopReason、尾部 64 行 hash、未闭合 turn 的 tool_call。
 // 文件不存在时返回 Exists=false，不报错（调用方据此判“未知”而非“完成”）。
+// 明文缺失但 `<path>.jsonl.gz` 归档存在（或 path 本身以 .gz 结尾）时
+// 透明解压读取，Exists=true 且 Compressed=true，结果与明文逐字节一致。
 func InspectTranscript(path string) (TranscriptInfo, error) {
 	info := TranscriptInfo{Path: path}
-	f, err := os.Open(path)
+	f, compressed, err := openTranscript(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return info, nil
@@ -80,6 +124,7 @@ func InspectTranscript(path string) (TranscriptInfo, error) {
 		return info, err
 	}
 	defer f.Close()
+	info.Compressed = compressed
 	var lines []string
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 64<<10), 4<<20)

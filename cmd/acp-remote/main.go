@@ -824,6 +824,8 @@ func parseSessionPrompt(raw []byte) (string, bool) {
 
 // findTranscript 按 external_id 在全部 agent 的 transcript 目录里找文件
 // （acp-remote 不知道 codeg 注册表 id，只能 glob 匹配；返回排序后的第一个）。
+// 明文不存在时回退到 `<id>.jsonl.gz`（保留治理压缩后的已结算归档）：
+// 调用方都走 dispatch.InspectTranscript 透明解压读，行为与明文一致。
 func findTranscript(externalID string) string {
 	if externalID == "" {
 		return ""
@@ -832,7 +834,11 @@ func findTranscript(externalID string) string {
 	if err != nil || home == "" {
 		return ""
 	}
-	matches, _ := filepath.Glob(filepath.Join(home, ".local", "share", "codeg", "acp-transcripts", "*", externalID+".jsonl"))
+	base := filepath.Join(home, ".local", "share", "codeg", "acp-transcripts", "*")
+	matches, _ := filepath.Glob(filepath.Join(base, externalID+".jsonl"))
+	if len(matches) == 0 {
+		matches, _ = filepath.Glob(filepath.Join(base, externalID+".jsonl.gz"))
+	}
 	if len(matches) == 0 {
 		return ""
 	}
