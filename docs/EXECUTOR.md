@@ -393,7 +393,10 @@ bridge exec -backend colab -cwd /work -- 'node --version && pi --version'
   `/work/.executor/state.json`。bootstrap stdout 每轮输出一次
   `__EXECUTOR_UNITS__={...}` 证据行（含 profile、来源 image/runtime/fallback 与
   单元名/状态/版本/摘要，不含凭据），同源 payload 写入 `evidence.json`，原始行
-  旁路落盘到同目录 `evidence.line`。
+  旁路落盘到同目录 `evidence.line`。`evidence.json` 与 `evidence.line` 写失败
+  都不阻断 bootstrap，但都上 stdout 告警：`__EXECUTOR_EVIDENCE__ {"ok": false,
+  "path": ..., "file": "evidence.line", "error": ...}`（只报路径/截断原因，
+  不回显原始行内容），`state.json` 同步留 `evidence_line_ok`/`evidence_line_error`。
 - 失败语义：普通单元失败只 `degraded`；只有 `bootstrap_fatal: true` 的
   `pi` / `pi-acp-pkg` 失败会让 bootstrap 退出。原有 `install_pi()` 探活自愈
   入口已降格为通用 `npm_installer()` 的薄 wrapper。
