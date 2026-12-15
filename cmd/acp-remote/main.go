@@ -2189,9 +2189,16 @@ func (r *acpRunner) endAttempt(code int, errText, errCode string) {
 
 // endTask 结束后退出。
 func (r *acpRunner) endTask(code int, errText string) {
+	r.endTaskWithCode(code, errText, "")
+}
+
+// endTaskWithCode 同 endTask，但把错误分类写进任务记录的 error_code。
+// handleStepError 终局用它：终局记录原先只有 Error 全文、error_code 为空，
+// 面板侧只能靠全文猜分类；把已传给 surfaceFatal 的 errCode 一并落账。
+func (r *acpRunner) endTaskWithCode(code int, errText, errCode string) {
 	r.stopSessionSync()
 	r.maybeWriteReceipt()
-	r.endAttempt(code, errText, "")
+	r.endAttempt(code, errText, errCode)
 }
 
 // markLocal 把任务记录切换到本地回退：结束远端落点，再写一条本地 start 记录。
@@ -2464,6 +2471,11 @@ type stepSpec struct {
 	// 失败会把整个 Colab 后端指数冷却，冷却期内所有 agent 的新拨号都被
 	// preflight 0ms 拒掉（2026-11-27 事故）。
 	adapterStep bool
+	// noLocalFallback 表示终局时不许本地回退：凭据面失败（刷新/校验/
+	// capability 下发）走本地 adapter 等于绕过 fail-closed 用静态 PAT
+	// 起会话——这正是 Stage8 要拒绝的。保留原裸返回的拒绝语义，但把
+	// 「拒绝」从静默退出改成换租约重试 + 显式终局错误（见 credRefreshStep）。
+	noLocalFallback bool
 }
 
 var artifactStep = stepSpec{
@@ -2502,6 +2514,34 @@ var argvStep = stepSpec{
 	fatalFormat: "下发环境变量失败: %v (backend=%s trace=%s)",
 }
 
+// credRefreshStep / capabilityStep 是派发前凭据面两步的失败处置。
+//
+// 2026-12-15 事故（lane spawn 约 14s cancelled、无转录、无 session）：
+// 这两步原先失败时直接 `return 1`——不换租约、不写任务记录、不回任何
+// JSON-RPC 错误，acp-remote 在 codeg 的 initialize/session/new 还没应答
+// 时就 EOF，codeg 只能把会话记成 cancelled 空壳。切换窗口里旧租约
+// （无 updater 的 version_stale_no_updater）或 broker derive 抖动会让
+// 一批 lane 同时这样静默死亡。走 handleStepError 后：当前租约不行就换
+// 下一条（旧租约问题是租约局部的）、延迟绑定模式回排队等预算、终局时
+// surfaceFatal 把可诊断错误回给 codeg 并写任务记录。两步都禁止本地
+// 回退（fail-closed 语义不变），都算 adapterStep（broker 全局故障不应
+// 把每个后端都计成连续失败冷却）。
+var credRefreshStep = stepSpec{
+	nextLabel:       "凭据刷新失败",
+	localReason:     "credential refresh failed",
+	fatalFormat:     "credential refresh failed: %v (backend=%s trace=%s); refusing static-PAT fallback",
+	adapterStep:     true,
+	noLocalFallback: true,
+}
+
+var capabilityStep = stepSpec{
+	nextLabel:       "capability 下发失败",
+	localReason:     "capability unavailable",
+	fatalFormat:     "capability-only: no capability could be issued: %v (backend=%s trace=%s); refusing static-PAT fallback",
+	adapterStep:     true,
+	noLocalFallback: true,
+}
+
 // handleStepError 是 artifacts/push/buildArgv 三步共用的失败处置：
 // 记一次远端失败；还有下一个远端就换端；否则本地回退（跑完即退出）；
 // 否则致命。调用方按返回值继续循环 / 退出 / 返回 fatal。
@@ -2530,7 +2570,7 @@ func (r *acpRunner) handleStepError(backend string, err error, errCode string, i
 		}
 		return stepResult{action: stepNext}
 	}
-	if r.f.localAdapter != "" && !r.f.noLocalFallback {
+	if !spec.noLocalFallback && r.f.localAdapter != "" && !r.f.noLocalFallback {
 		if spec.localLog != "" && r.f.verbose {
 			fmt.Fprintf(os.Stderr, "[acp-remote] %s (trace=%s)\n", spec.localLog, r.cfg.trace)
 		}
@@ -2541,7 +2581,7 @@ func (r *acpRunner) handleStepError(backend string, err error, errCode string, i
 	}
 	msg := fmt.Sprintf(spec.fatalFormat, err, backend, r.cfg.trace)
 	r.surfaceFatal(errCode, backend, msg)
-	r.endTask(1, msg)
+	r.endTaskWithCode(1, msg, errCode)
 	return stepResult{action: stepFatal, code: 1, fatal: msg}
 }
 
@@ -2659,11 +2699,21 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 			r.logCredRefresh(target, rep, runningVer, rerr)
 			if rerr != nil {
 				r.revokeDispatchCred("cred-refresh-failed", false)
-				return 1, "credential refresh failed; refusing static-PAT fallback"
+				// 不再裸 return 1：单租约凭据面坏先换租约（旧二进制/无 updater
+				// 是租约局部的），全部用完才显式终局（任务记录 + 回给 codeg
+				// 的可诊断错误）；延迟绑定模式回排队等预算耗尽显式收场。
+				if s := r.handleStepError(b.Name, rerr, "cred_refresh_failed", i, len(targets), credRefreshStep); s.action != stepNext {
+					return s.code, s.fatal
+				}
+				continue
 			}
 			if !applyRefreshedLaneHealth(&target, rep, r.credRefresh.RequiredVersion) {
 				r.revokeDispatchCred("cred-refresh-unverified", false)
-				return 1, "credential refresh did not verify lane readiness; refusing static-PAT fallback"
+				uerr := fmt.Errorf("credential refresh did not verify lane readiness (disk_version=%q required=%q shims_ok=%t staged_clean=%t)", rep.DiskVersion, r.credRefresh.RequiredVersion, rep.ShimsOK, rep.StagedClean)
+				if s := r.handleStepError(b.Name, uerr, "cred_refresh_unverified", i, len(targets), credRefreshStep); s.action != stepNext {
+					return s.code, s.fatal
+				}
+				continue
 			}
 		}
 		envPairs := r.envPairsForSessionTmp(ctx, c, target.Health)
@@ -2675,7 +2725,12 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		if cerr != nil {
 			r.revokeDispatchCred("capability-unavailable", false)
 			r.logf("CRED-DISPATCH-CAPABILITY-ONLY-REFUSE trace=%s err=%v", r.cfg.trace, cerr)
-			return 1, "capability-only: no capability could be issued; refusing static-PAT fallback"
+			// 同上：lane-stale/lease-token 问题是租约局部的，先换租约；
+			// broker 全局故障则逐条试完后显式终局，不静默 EOF 成空壳 cancelled。
+			if s := r.handleStepError(b.Name, cerr, "capability_unavailable", i, len(targets), capabilityStep); s.action != stepNext {
+				return s.code, s.fatal
+			}
+			continue
 		}
 		argv, envPath, err := buildArgv(ctx, c, f.adapter, f.adapterArgs, envPairs, f.envFile, r.cfg.trace)
 		if err != nil {
