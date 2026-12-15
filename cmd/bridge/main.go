@@ -57,6 +57,8 @@ func main() {
 		cmdExec(os.Args[2:])
 	case "artifacts":
 		cmdArtifacts(os.Args[2:])
+	case "docs":
+		cmdDocs(os.Args[2:])
 	case "tasks":
 		cmdTasks(os.Args[2:])
 	case "dispatch":
@@ -117,6 +119,7 @@ func usage() {
   bridge shim     [--] <argv...>        # 供 PI_ACP_PI_COMMAND 调用
   bridge exec     -cwd DIR [-timeout 300] [--why] [--fallback] [-wait 5m] -- <cmd> [args...]
   bridge artifacts list|ensure|gc [-backend colab]   # 幂等安装/校验/清理远端工件
+  bridge docs     bundle [-dir DIR] [-out DIR] [-json]      # 生成租约可读的 executor 指南清单
   bridge tasks    list|show <trace> [-limit 20] [-json]   # trace 级任务历史
   bridge queue    list [-json]                           # exec -wait 跨进程票据
   bridge laneq    enqueue|list|cancel|serve ...          # lane 持久派发队列
