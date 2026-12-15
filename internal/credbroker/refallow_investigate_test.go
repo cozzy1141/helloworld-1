@@ -202,3 +202,137 @@ func TestE2EInvestigatePushAllowedProtectedForceDeleteDenied(t *testing.T) {
 
 	assertNoSecrets(t, e.auditFn, e.token, os.Getenv("CREDBROKER_TEST_UPSTREAM_TOKEN"))
 }
+
+// Regression for lane 5324 (push of
+// investigate/bridge-keeper-integration-internal-20261216 refused with
+// HTTP 403 scope-exceeded): 846a556 widened the two code defaults, but the
+// 1910 tests only proved branch creation. These tests pin the dispatch
+// matrix a live investigate lane needs: create AND fast-forward update of
+// investigate/* on the bound repo are allowed, an out-of-scope ref is still
+// refused on both create and update, and the same investigate/* push to any
+// other repository is refused as repo-not-allowed (403) at both the
+// Authorize gate and the real relay.
+
+func TestInvestigateDefaultGrantsCrossRepoDenied(t *testing.T) {
+	s := newTestStore(t)
+	tok, _ := issue(t, s, IssueInput{Trace: "tr-inv-xrepo", Repo: "acme/demo", Grants: DefaultGrants("git/test")})
+	const invRef = "refs/heads/investigate/bridge-keeper-integration-internal-20261216"
+
+	// Control: the bound repo admits the investigate/* push.
+	if _, d := s.Authorize(tok, "git/test", "acme/demo", OpPush, invRef); d != nil {
+		t.Fatalf("same-repo investigate push must be allowed, got %+v", d)
+	}
+	// The repo dimension is independent of the ref dimension: even an
+	// allowed lane prefix (investigate/* or fix/*) must not cross repos.
+	for _, tc := range []struct{ repo, ref string }{
+		{"acme/other", invRef},
+		{"acme/other.git", invRef},
+		{"stickland1101/bridge", invRef},
+		{"stickland1101/bridge.git", invRef},
+		{"other/demo", invRef},
+		{"acme/other", "refs/heads/fix/x"},
+	} {
+		_, d := s.Authorize(tok, "git/test", tc.repo, OpPush, tc.ref)
+		if d == nil || d.Code != CodeRepoNotAllowed {
+			t.Fatalf("cross-repo push repo=%q ref=%q denial = %+v, want %s", tc.repo, tc.ref, d, CodeRepoNotAllowed)
+		}
+		if got := statusFor(d.Code); got != http.StatusForbidden {
+			t.Fatalf("cross-repo push repo=%q denial status = %d, want 403", tc.repo, got)
+		}
+	}
+}
+
+// TestE2EInvestigateCreateUpdateOutOfScopeAndCrossRepo proves the relay
+// plane for the exact branch lane 5324 failed to push: creation, then a
+// normal fast-forward update, both land upstream under DefaultGrants; a
+// release/* create and update are scope-exceeded; and pushing the same
+// investigate/* ref through a different repository path on the same relay
+// is repo-not-allowed.
+func TestE2EInvestigateCreateUpdateOutOfScopeAndCrossRepo(t *testing.T) {
+	e := newE2E(t, DefaultGrants("git/test"))
+	const invBranch = "investigate/bridge-keeper-integration-internal-20261216"
+	const invRef = "refs/heads/" + invBranch
+
+	work := e.clone("work")
+	e.mustRun(work, "checkout", "-q", "-b", invBranch)
+
+	pushRelay := func(url, ref string) (string, error) {
+		return e.run(work, append(authArgs(e.token), "push", "-q", url, "HEAD:"+ref)...)
+	}
+	head := func() string {
+		return strings.TrimSpace(mustStdout(t, work, e, "rev-parse", "HEAD"))
+	}
+	deny := func(name string, want DenialCode, run func() (string, error)) {
+		t.Helper()
+		out, err := run()
+		if err == nil {
+			t.Fatalf("%s must fail:\n%s", name, out)
+		}
+		if ev := e.lastDeny(); ev == nil || ev.Code != string(want) {
+			t.Fatalf("%s: want %s deny, got %+v", name, want, ev)
+		}
+		if got := statusFor(want); got != http.StatusForbidden {
+			t.Fatalf("%s: denial %s maps to HTTP %d, want 403", name, want, got)
+		}
+	}
+
+	// Create: first push of investigate/* lands upstream.
+	e.commit(work, "INVESTIGATE.md", "v1\n", "investigate v1")
+	if out, err := pushRelay(e.url, invRef); err != nil {
+		t.Fatalf("create push of investigate/* should be allowed: %v\n%s", err, out)
+	}
+	createTip := e.bareRev(invRef)
+	if createTip == "" {
+		t.Fatalf("upstream did not receive created %s", invRef)
+	}
+	if createTip != head() {
+		t.Fatalf("created upstream tip %s != local HEAD %s", createTip, head())
+	}
+
+	// Update: a second, fast-forward (no --force) push moves the ref.
+	e.commit(work, "INVESTIGATE2.md", "v2\n", "investigate v2")
+	if out, err := pushRelay(e.url, invRef); err != nil {
+		t.Fatalf("fast-forward update push of investigate/* should be allowed: %v\n%s", err, out)
+	}
+	updateTip := e.bareRev(invRef)
+	if updateTip == createTip || updateTip != head() {
+		t.Fatalf("updated upstream tip %s, want new HEAD %s (create tip %s)", updateTip, head(), createTip)
+	}
+
+	// Out of scope, create: release/* is not in the default ref_allow.
+	deny("create branch outside ref_allow", CodeScopeExceeded, func() (string, error) {
+		return pushRelay(e.url, "refs/heads/release/x")
+	})
+	if got := e.bareRev("refs/heads/release/x"); got != "" {
+		t.Fatalf("unauthorized branch was created upstream: %s", got)
+	}
+
+	// Out of scope, update: seed release/preexisting directly in the bare
+	// repo (bypassing the relay, as an operator/legacy branch would exist),
+	// then a relay update of it must still be scope-exceeded and unmoved.
+	e.mustRun(work, "push", "-q", e.bare, "HEAD:refs/heads/release/preexisting")
+	seeded := e.bareRev("refs/heads/release/preexisting")
+	if seeded == "" {
+		t.Fatal("fixture failed to seed refs/heads/release/preexisting")
+	}
+	e.commit(work, "INVESTIGATE3.md", "v3\n", "investigate v3")
+	deny("update branch outside ref_allow", CodeScopeExceeded, func() (string, error) {
+		return pushRelay(e.url, "refs/heads/release/preexisting")
+	})
+	if got := e.bareRev("refs/heads/release/preexisting"); got != seeded {
+		t.Fatalf("out-of-scope update moved upstream ref: %s != seeded %s", got, seeded)
+	}
+
+	// Cross-repo: the fixture token is bound to owner/demo.git, so the same
+	// investigate/* push via another repository path on the same relay must
+	// be repo-not-allowed (403) and must not move the bound repo's ref.
+	otherURL := e.relay.URL + "/v1/git/git%2Ftest/owner/other.git"
+	deny("cross-repo investigate push", CodeRepoNotAllowed, func() (string, error) {
+		return pushRelay(otherURL, invRef)
+	})
+	if got := e.bareRev(invRef); got != updateTip {
+		t.Fatalf("cross-repo push moved upstream ref: %s != %s", got, updateTip)
+	}
+
+	assertNoSecrets(t, e.auditFn, e.token, os.Getenv("CREDBROKER_TEST_UPSTREAM_TOKEN"))
+}
