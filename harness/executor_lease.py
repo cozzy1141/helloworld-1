@@ -475,6 +475,108 @@ class WorkspaceSyncBackoff:
 CAPABILITY_FAILURE_LOG_WINDOW_S = 3600.0
 
 
+#: capability 失败告警窗口（秒）：state/health 里 ``failures_1h`` 的口径。
+#: 只统计 **lease bootstrap 被 capability 检查/注入阻断** 的尝试（含 create
+#: 预检与 _bootstrap 复核/预同步），不统计周期 refresh/workspace sync 的失败；
+#: 后者仍走 CapabilityFailureLogLimiter 与 degraded/draining 标记。
+GITCRED_CAPABILITY_ALERT_WINDOW_S = 3600.0
+#: health/state 里 reason 的最大长度（只放键名/错误码/通用消息，不放凭据值）。
+GITCRED_CAPABILITY_REASON_MAX_CHARS = 400
+
+
+class GitCredCapabilityFailureWindow:
+    """近 1h capability bootstrap 失败计数（纯状态机，时间由调用方传入）。
+
+    计数是“失败尝试次数”，不是“失败日志条数”：每次 create/_bootstrap 在
+    capability 检查或注入处失败只记一次；同一次 bootstrap 的外层异常不会与
+    create 预检重复计数（create 预检失败时不会进入 _bootstrap）。
+    失败时间戳轮转清理，``snapshot`` 直接给出 ``alert``（窗口内 >=1）。
+    ``last_failure_at`` / ``last_failure_reason`` 保留最近一次（即使已出窗口），
+    供排障；``alert`` 只由窗口内计数决定。
+    """
+
+    def __init__(self, *, window_s: float = GITCRED_CAPABILITY_ALERT_WINDOW_S) -> None:
+        self.window_s = max(0.0, float(window_s))
+        self._lock = threading.RLock()
+        self._events: list[float] = []
+        self._last_failure_at: float | None = None
+        self._last_failure_reason = ""
+
+    @staticmethod
+    def _clean_reason(reason: Any) -> str:
+        text = str(reason or "").strip()
+        if len(text) <= GITCRED_CAPABILITY_REASON_MAX_CHARS:
+            return text
+        return text[:GITCRED_CAPABILITY_REASON_MAX_CHARS] + "…"
+
+    def _prune(self, now: float) -> None:
+        # 严格大于 horizon：恰好 1h 前的失败已出窗（与 SupplyState 的
+        # “1h ring”口径一致）。window_s=0 时所有事件立即过期。
+        horizon = now - self.window_s
+        self._events = [t for t in self._events if t > horizon]
+
+    def note_failure(self, reason: Any, now: float) -> dict[str, Any]:
+        now = float(now)
+        reason_text = self._clean_reason(reason)
+        with self._lock:
+            self._prune(now)
+            self._events.append(now)
+            self._last_failure_at = now
+            self._last_failure_reason = reason_text
+            return self._snapshot_locked()
+
+    def snapshot(self, now: float) -> dict[str, Any]:
+        now = float(now)
+        with self._lock:
+            self._prune(now)
+            return self._snapshot_locked()
+
+    def _snapshot_locked(self) -> dict[str, Any]:
+        count = len(self._events)
+        return {
+            "window_s": int(round(self.window_s)),
+            "failures_1h": count,
+            "last_failure_at": int(self._last_failure_at or 0),
+            "last_failure_reason": self._last_failure_reason,
+            "alert": count >= 1,
+        }
+
+    def to_state(self) -> dict[str, Any]:
+        """供 StateStore 持久化（事件时间戳只在本机状态库，不进入公开视图）。"""
+        with self._lock:
+            return {
+                "window_s": self.window_s,
+                "events": [float(t) for t in self._events],
+                "last_failure_at": float(self._last_failure_at or 0.0),
+                "last_failure_reason": self._last_failure_reason,
+            }
+
+    def restore(self, state: Any) -> None:
+        """从 StateStore 恢复；坏数据忽略，绝不让 admin 启动失败。"""
+        if not isinstance(state, dict):
+            return
+        events: list[float] = []
+        for raw in state.get("events") or []:
+            try:
+                value = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(value) and value > 0:
+                events.append(value)
+        events.sort()
+        try:
+            last_at = float(state.get("last_failure_at") or 0.0)
+        except (TypeError, ValueError):
+            last_at = 0.0
+        if not math.isfinite(last_at) or last_at <= 0:
+            last_at = events[-1] if events else 0.0
+        reason = self._clean_reason(state.get("last_failure_reason"))
+        with self._lock:
+            self._events = events
+            self._last_failure_at = last_at or None
+            self._last_failure_reason = reason
+
+
 class CapabilityFailureLogLimiter:
     """按 (lease_id, event, error) 限频 capability 失败日志（纯状态机）。
 
@@ -1917,6 +2019,14 @@ class LeaseManager:
         self._ws_backoff = WorkspaceSyncBackoff()
         #: gitcred capability 注入失败日志限频（同 lease 同事件同错误只首报）。
         self._capability_log = CapabilityFailureLogLimiter()
+        #: capability bootstrap 失败近 1h 计数（state/health 告警面；可跨重启恢复）。
+        self._gitcred_capability_failures = GitCredCapabilityFailureWindow()
+        try:
+            loader = getattr(self.store, "gitcred_capability_failures", None)
+            if callable(loader):
+                self._gitcred_capability_failures.restore(loader())
+        except Exception:  # noqa: BLE001 — 告警状态坏掉不能阻塞租约管理
+            pass
         #: existing-lease cred refresh：在途单飞 / 每租约退避时间戳。
         self._cred_refreshing: set[str] = set()
         self._cred_refresh_last: dict[str, float] = {}
@@ -2320,7 +2430,15 @@ class LeaseManager:
                     "unassigned": bool(rec.get("unassigned")),
                 }
             )
-        doc = {"version": 1, "updated": int(self.now()), "leases": rows}
+        now = self.now()
+        doc = {
+            "version": 1,
+            "updated": int(now),
+            # 不依赖 leases 是否为空：create 预检失败时没有租约，但告警仍需
+            # 被 state/health 直接读到（近期 >=1 次即 alert）。
+            "gitcred_capability": self._gitcred_capability_failures.snapshot(now),
+            "leases": rows,
+        }
         # _publish 会被 bootstrap / stop / probe 多个线程同时调用；共用
         # pid-only 临时文件会让两次写互相截断，最终 replace 一份半截 JSON。
         with self._publish_lock:
@@ -2410,7 +2528,11 @@ class LeaseManager:
             try:
                 gitcred_capability.collect()
             except gitcred_capability.CapabilityUnavailable as exc:
-                raise _capability_error(exc) from None
+                missing = _capability_error(exc)
+                self._note_gitcred_capability_bootstrap_failure(
+                    missing, phase="create_precheck"
+                )
+                raise missing from None
         else:
             ensure_git_credentials_source(self.cfg.workspace_src_root)
         # pool 成员与 warm 共用同一 TTL window：都按 cfg.ttl_s（或显式
@@ -3258,6 +3380,41 @@ class LeaseManager:
             info["occurrences"],
             info["outage_s"],
         )
+
+    def _note_gitcred_capability_bootstrap_failure(
+        self, exc: BaseException, *, phase: str
+    ) -> None:
+        """记录一次 capability bootstrap 失败（计数/状态暴露，绝不改变 fail-closed）。
+
+        create 预检与 _bootstrap 外层异常各调用一次；异常文本只含错误码/键名/
+        通用消息，先 redact 再截断，绝不写凭据值。持久化/发布失败只记日志，
+        不能让原来的 GitCredCapabilityMissing 被吞掉。
+        """
+        try:
+            code = str(getattr(exc, "error_code", "") or "")
+            text = _redact(str(exc), self.relay_token)
+            reason = f"{code}: {text}" if code and not text.startswith(code + ":") else text
+            snap = self._gitcred_capability_failures.note_failure(reason, self.now())
+            setter = getattr(self.store, "set_gitcred_capability_failures", None)
+            if callable(setter):
+                setter(self._gitcred_capability_failures.to_state())
+            logger.warning(
+                "gitcred_capability_bootstrap_failed phase=%s failures_1h=%d "
+                "last_failure_at=%d reason=%s",
+                phase,
+                snap["failures_1h"],
+                snap["last_failure_at"],
+                reason,
+            )
+            # 即使仓里没有 live kernel / 租约记录，公开 state 也要立刻带告警，
+            # 这样无租约（事故场景）也能被外部监控读到。
+            self._publish()
+        except Exception as alert_exc:  # noqa: BLE001 — 告警失败不掩盖原异常
+            logger.warning(
+                "gitcred_capability_alert_record_failed phase=%s error=%s",
+                phase,
+                type(alert_exc).__name__,
+            )
 
     def _note_gitcred_capability_ok(self, lease_id: str) -> None:
         summary = self._capability_log.note_ok(lease_id, self.now())
@@ -5056,6 +5213,12 @@ class LeaseManager:
                         _redact(f"{type(exc).__name__}: {exc}", token, self.relay_token),
                     )
         except Exception as exc:  # noqa: BLE001 — 租约失败必须留下可诊断状态
+            # capability-only 的 bootstrap 失败（预检复核/helper 注入/预同步）
+            # 统一只在这里记一次近 1h 计数；不改变下面的 failed/fail-closed 路径。
+            if isinstance(exc, GitCredCapabilityMissing):
+                self._note_gitcred_capability_bootstrap_failure(
+                    exc, phase="bootstrap"
+                )
             if keepalive is not None:
                 try:
                     keepalive.set()

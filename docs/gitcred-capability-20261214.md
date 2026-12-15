@@ -69,6 +69,24 @@ LeaseConfig(gitcred_capability=True)
   （`ensure_git_credentials_source` → `_sync_git_credentials` → staging 审计）不变，
   仅 bootstrap 脚本多一段不执行的死分支。
 
+## 4.1 失败告警（2026-12-15 增补）
+
+- **计数口径**：仅统计 capability-only 模式下 **lease bootstrap 被 capability
+  检查/注入阻断** 的失败尝试（create 预检、`_bootstrap` 复核/预同步/注入）。
+  每次失败尝试只计一次；周期 refresh / workspace sync 的 capability 失败
+  仍只走日志限频与 `degraded/draining`，不进入该计数器。窗口 3600s，
+  恰好 1h 前的失败已过期；`alert = failures_1h >= 1`。
+- **公开 state**：`--lease-state-file` 顶层新增
+  `gitcred_capability: {window_s, failures_1h, last_failure_at,
+  last_failure_reason, alert}`；即使当前没有租约（create 预检即失败）
+  也会发布，时间戳为 int 秒，reason 只含错误码/键名/路径/通用消息。
+- **health**：`harness/lease_health.py` 原样带出 `gitcred_capability` 块
+  （无该块的旧 state 输出不变）；外部监控直接检查
+  `.gitcred_capability.alert` / `.gitcred_capability.failures_1h`。
+- **持久化**：内部窗口事件写 `state.json` 的
+  `gitcred_capability_failures`，admin 重启后近 1h 计数仍可恢复；
+  fail-closed 异常类型、无 PAT 回退、凭据值零读写语义全部不变。
+
 ## 5. 回测证据
 
 隔离克隆 `/work/colab-gitcred-capability-20261214`，基线 worktree

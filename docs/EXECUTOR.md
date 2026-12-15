@@ -128,6 +128,15 @@ starting ──bootstrap ok──► active ──stop/TTL──► stopping ─
   这避免 admin 在 runtime 被回收后继续对外宣称 active。参数可配，见
   `docs/CONFIG.md`（`COLAB_LEASE_PROBE_*`）；一行健康摘要见
   `harness/lease_health.py`。
+- **capability 失败告警**：capability-only 模式下，create 预检或 bootstrap
+  因 `GitCredCapabilityMissing` 失败时（每次失败尝试计一次，不重复计数），
+  admin 在公开 state 顶层写 `gitcred_capability`：
+  `window_s=3600` / `failures_1h` / `last_failure_at`（int 秒）/
+  `last_failure_reason` / `alert`（`failures_1h >= 1`）。即使没有任何租约
+  （create 预检即失败）该块也会发布，`lease_health.summarize` 原样带出
+  `gitcred_capability` 块，外部可直接判 `alert`。内部窗口事件同时持久化在
+  `state.json` 的 `gitcred_capability_failures`，重启不丢；只含错误码/键名/
+  路径/通用消息，绝不含凭据值。fail-closed 语义与 PAT 回退禁令不变。
 
 ## 4. Admin 接口
 

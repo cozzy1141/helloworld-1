@@ -198,6 +198,10 @@ class StateStore:
         doc.setdefault("accounts", {})
         doc.setdefault("jobs", [])
         doc.setdefault("leases", {})
+        # capability bootstrap 失败告警窗口（非敏感：时间戳/错误码/键名）。
+        # 旧 state 文件没有该键时补空对象，读写都向后兼容。
+        if not isinstance(doc.get("gitcred_capability_failures"), dict):
+            doc["gitcred_capability_failures"] = {}
         self._doc = doc
         return doc
 
@@ -318,6 +322,23 @@ class StateStore:
     # 租约占用的是 Colab 账号上唯一的 runtime 槽位，因此必须和账号状态一起
     # 持久化：admin 重启后要先恢复 keepalive，再决定是否继续把该号标记为占用。
     # 这里只存非敏感元数据；relay token / proxy token 一律不进 state。
+
+    # —— gitcred capability 告警窗口（executor lease bootstrap） ——
+
+    def gitcred_capability_failures(self) -> dict[str, Any]:
+        """返回 capability bootstrap 失败窗口的内部状态（事件时间戳）。
+
+        只给 executor 进程恢复/发布用；公开租约 state 文件里只有计数/最近
+        失败时间与 reason，不包含凭据值。
+        """
+        with self._lock:
+            raw = self._load().get("gitcred_capability_failures")
+            return dict(raw) if isinstance(raw, dict) else {}
+
+    def set_gitcred_capability_failures(self, state: dict[str, Any]) -> None:
+        with self._lock:
+            self._load()["gitcred_capability_failures"] = dict(state)
+            self._flush()
 
     def leases(self) -> list[dict[str, Any]]:
         """全部租约的只读快照（按创建时间倒序）。"""
