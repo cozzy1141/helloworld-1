@@ -725,6 +725,18 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 	// 每次尝试都重新捕一遍，而 Rebase 已把旧 stdin 丢掉，第二次捕到 nil，
 	// session/load 因此缺 mcpServers 被 adapter 回 -32602）。
 	in := r.migrationInputs()
+	// 隔离目录保留（MIGRATION-PRESERVE-WORK-2048）：趁源租约的 executor
+	// API 还可达，从源端收获 /tmp/lane-* 等隔离目录的未提交工作，稍后
+	// 在目标租约恢复到同名路径。源不可达不阻断迁移：发 warn 事件并在
+	// 恢复提示里说明（migrate_preserve_source.go）。
+	isoHarvest := &isolationHarvest{}
+	if res.ErrorCode == "stdin_offset_gap" || r.migrationOn() {
+		isoHarvest = r.harvestSourceIsolation(r.ctx, src)
+	}
+	defer isoHarvest.cleanup()
+	if isoHarvest.Unreachable {
+		r.migrateEvent("preserve-isolation-warn", srcName, "-", 0, unreachableIsoWarning(r.cfg.trace), true)
+	}
 	fullLoad := res.ErrorCode == "stdin_offset_gap"
 	if fullLoad && src != nil {
 		if s := r.currentSyncer(); s != nil {
@@ -861,6 +873,26 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 			r.migrateEvent("preserve-warn", curName, tgtName, time.Since(step), warn, true)
 		} else {
 			r.logf("MIGRATE-PRESERVE trace=%s to=%s dir=%s applied=%v", r.cfg.trace, tgtName, pres.Dir, pres.Applied)
+		}
+		// 会话隔离目录保留：从源租约收获的 /tmp/lane-* 等目录恢复到目标
+		// 同名路径（超限降级 patch 导出）。结论写进 resume.note 进恢复
+		// prompt；失败/降级发 preserve-isolation-* 事件，绝不静默（源端
+		// 不可达的 warn 已在收获时发过，这里只补恢复结果）。
+		if isoRes, isoErr := restoreIsolationWork(r.ctx, c, isoHarvest, r.cfg.trace); isoErr != nil {
+			r.logf("MIGRATE-PRESERVE-ISO-ERR trace=%s to=%s err=%v", r.cfg.trace, tgtName, isoErr)
+			r.migrateEvent("preserve-isolation-failed", curName, tgtName, time.Since(step), isoErr.Error(), true)
+			if isoRes.Note != "" {
+				resume.note = isoRes.Note
+			}
+		} else {
+			if len(isoRes.Warnings) > 0 {
+				warn := strings.Join(isoRes.Warnings, "; ")
+				r.logf("MIGRATE-PRESERVE-ISO-WARN trace=%s to=%s warnings=%s", r.cfg.trace, tgtName, warn)
+				r.migrateEvent("preserve-isolation-warn", curName, tgtName, time.Since(step), warn, true)
+			}
+			if isoRes.Note != "" {
+				resume.note = isoRes.Note
+			}
 		}
 
 		// 同一租约上的加载重试循环（FI-FIX-20261206 缺陷 1）：一次 session/load
@@ -1079,6 +1111,10 @@ type migrationResume struct {
 	needed   bool
 	reason   string
 	degraded bool
+	// note 是迁移保留的附加提示（如隔离目录恢复路径/源不可达），非空时
+	// 追加进 continue prompt 的 cause，让恢复后的 agent 看见（见
+	// migrate_preserve_source.go）。
+	note string
 }
 
 // migrationResumeInfo 读控制面会话文件的尾部，判断旧 turn 是否被死亡打断。
@@ -1794,6 +1830,9 @@ func mustJSON(v any) json.RawMessage {
 // turn_end，而不是 aborted 后一直 in_progress（conv 1819）。
 func (r *acpRunner) resumeInterruptedTurn(info migrationResume) bool {
 	cause := "会话迁移：旧租约传输中断"
+	if info.note != "" {
+		cause += "；" + info.note
+	}
 	if info.degraded {
 		cause = "会话迁移：控制面会话文件无法在新租约上恢复（session/load 失败），已用空会话重建"
 	}
