@@ -195,6 +195,19 @@ func cmdBootstrap(ctx context.Context, args []string, socket string, watch bool,
 		return 2
 	}
 	if watch {
+		// Single watcher per lease on this host: claim the watch lock
+		// BEFORE removing the env/token files or bootstrapping, so a
+		// duplicate start (double container, manual second `watch`) fails
+		// cleanly instead of deleting the first watcher's files, minting a
+		// rival capability and burning MaxRenews with duplicate renewals.
+		// The lock is keyed by the output paths, so it can be claimed before
+		// the spec is read; it is held until KeepAlive returns (defer).
+		release, lerr := acquireWatchLock(watchLockPath(*envOut, *tokenOut, *specPath), "watch")
+		if lerr != nil {
+			fmt.Fprintf(stderr, "cred-lease: %v\n", lerr)
+			return 1
+		}
+		defer release()
 		// A watcher owns the files. Drop any previous capability before the
 		// new bootstrap so a failed start cannot leave a stale (but still
 		// valid until TTL) token that a healthcheck or acp-remote would pick
@@ -294,6 +307,18 @@ func cmdBootstrap(ctx context.Context, args []string, socket string, watch bool,
 		return 1
 	}
 	return 0
+}
+
+// watchLockPath derives the single-watcher lock path for a watch invocation:
+// alongside the file the watcher owns (env file preferred, then token file,
+// then the spec as a passive anchor for -print-env watchers).
+func watchLockPath(envOut, tokenOut, specPath string) string {
+	for _, p := range []string{envOut, tokenOut, specPath} {
+		if strings.TrimSpace(p) != "" {
+			return p + ".watch.lock"
+		}
+	}
+	return ""
 }
 
 // cmdRenew is the one-shot renewal used by a lease host that keeps the env file
