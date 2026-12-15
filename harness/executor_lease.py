@@ -285,6 +285,10 @@ SOURCE_REPO_PATHS_MISSING = "paths_missing"
 #: https://user:token@host 形态的凭据被写进日志）。
 SOURCE_GIT_ORIGIN_PRESENT = "present"
 SOURCE_GIT_ORIGIN_MISSING = "missing"
+#: .git 目录不存在：根本没有可探测的仓。须与 unverified 分开——unverified
+#: 只用于“.git 在但探测失败”（无 git 二进制/仓损坏）；空壳源没有 .git 时
+#: 报 unverified 会把“源没恢复”误诊成“origin 无法验证”。
+SOURCE_GIT_ORIGIN_ABSENT = "absent"
 SOURCE_GIT_UNVERIFIED = "unverified"
 
 _SOURCE_MISSING_REASONS = (
@@ -292,6 +296,15 @@ _SOURCE_MISSING_REASONS = (
     SOURCE_REPO_EMPTY,
     SOURCE_REPO_GIT_MISSING,
     SOURCE_REPO_PATHS_MISSING,
+)
+
+#: 源确不可用（整 repo 不在挂载 / 空壳目录，清单路径一个都没有）：没有任何
+#: 可同步内容，属于控制面配置状态而非故障。用此分类时明确 skip 本次同步、
+#: 不计 outage/deferred（见 WorkspaceSyncBackoff.note_skipped）；git_missing /
+#: paths_missing 是残缺 checkout，仍走 outage 长退避提醒尽快修复。
+_SOURCE_SKIP_REASONS = (
+    SOURCE_REPO_ABSENT,
+    SOURCE_REPO_EMPTY,
 )
 
 
@@ -351,8 +364,9 @@ def classify_workspace_source(
     * ``reason``：``ok`` / ``repo_absent`` / ``repo_empty`` / ``git_missing``
       / ``paths_missing``（缺源分类，见上方常量）；
     * ``syncable``：能否进本次 tarball（清单路径齐 = True）；
-    * ``git``：``{"origin": present|missing|unverified, "detail": ...}``
+    * ``git``：``{"origin": present|missing|absent|unverified, "detail": ...}``
       诊断信息（origin 缺失不阻止同步，只用于回答“源仓是不是缺 origin”）。
+      ``absent`` = .git 目录不存在；``unverified`` = .git 在但探测失败。
 
     缺源按 repo 隔离：一个 repo 缺源不再让同一次 sync 里其它健康 repo 也
     传不出去（旧实现整包 tar 失败 -> 整份工作区不同步）。
@@ -373,9 +387,12 @@ def classify_workspace_source(
             reason = SOURCE_REPO_PATHS_MISSING
         else:
             reason = SOURCE_REPO_OK
-        git_info: dict[str, str] = {"origin": SOURCE_GIT_UNVERIFIED, "detail": ""}
         if (repo_dir / ".git").exists():
             git_info = _probe_source_git(repo_dir)
+        else:
+            # 没有可探测的仓：报 absent 而非 unverified（空壳源不是“无法
+            # 验证 origin”，是整个 checkout 都没恢复）。
+            git_info = {"origin": SOURCE_GIT_ORIGIN_ABSENT, "detail": "no_git_dir"}
         plan[repo] = {
             "repo": repo,
             "root": str(src_root),
@@ -450,6 +467,28 @@ def workspace_source_missing_reason(exc: BaseException) -> str:
     )
 
 
+def workspace_source_missing_skip_reason(exc: BaseException) -> str:
+    """源确不可用时的 skip 分类串；不构成明确 skip 时返回空串。
+
+    条件：带分类明细、且全部不可同步 repo 的原因都是 ``repo_absent`` /
+    ``repo_empty``（整 repo 不在 / 空壳，一件可同步内容都没有）。这样的
+    缺源是控制面配置状态：应明确 skip 并停止计 outage/deferred，而不是
+    按瞬时故障指数退避刷 ``workspace_sync_failed``。``git_missing`` /
+    ``paths_missing`` 与无明细的注入式错误不满足条件，保持原 outage 路径。
+    """
+    detail = getattr(exc, "detail", None)
+    if not isinstance(detail, dict) or not detail:
+        return ""
+    unsyncable = {
+        repo: info for repo, info in detail.items() if not info.get("syncable", True)
+    }
+    if not unsyncable or not all(
+        info.get("reason") in _SOURCE_SKIP_REASONS for info in unsyncable.values()
+    ):
+        return ""
+    return workspace_source_plan_text(unsyncable)
+
+
 def workspace_source_missing_repos(exc: BaseException) -> tuple[str, ...] | None:
     """识别缺源错误并返回缺源的 repo 集合；非缺源错误返回 None。
 
@@ -480,6 +519,9 @@ class WorkspaceSyncBackoff:
     * 日志抑制：同一缺源集合在窗口内只记首条，其余累加 ``suppressed``；被退避
       挡下的重试累加 ``deferred``；窗口结束或源恢复时输出汇总，“哪个 repo
       缺源、缺了多久”始终可观测。
+    * 源确不可用（``repo_absent``/``repo_empty``，见 ``note_skipped``）是独立
+      的 skip 状态：只用固定间隔门控下一次复查、窗口内只报首条 skip，不建
+      outage 窗口、不累加 attempts/deferred——配置状态不冒充故障持续时长。
     """
 
     def __init__(
@@ -507,29 +549,85 @@ class WorkspaceSyncBackoff:
         self._missing: tuple[str, ...] = ()
         #: 缺源集合 key -> {"window_at", "first_at", "suppressed", "deferred"}
         self._log: dict[str, dict[str, float]] = {}
+        #: skip 态（源确不可用）：repo -> 下一次允许复查时刻。
+        self._skipped: dict[str, float] = {}
+        #: skip 日志窗口：集合 key -> {"window_at", "suppressed"}。
+        self._skip_log: dict[str, dict[str, float]] = {}
         if self.persist_path is not None:
             self._load_state()
 
     # —— 退避 ——
 
     def allows(self, now: float) -> bool:
-        """是否允许发起一次 fetch 检查：任一（上次观测到的）缺源 repo 到期。"""
+        """是否允许发起一次 fetch 检查：任一缺源/skip 的 repo 到期即可。"""
         with self._lock:
-            if not self._missing:
-                return True
             due = [
                 float(self._repos[repo]["next_at"])
                 for repo in self._missing
                 if repo in self._repos
             ]
+            due += [float(at) for at in self._skipped.values()]
             return not due or min(due) <= float(now)
 
     def note_deferred(self, now: float) -> None:
-        """记一次被退避挡下的重试（只累加计数，不写日志）。"""
+        """记一次被退避挡下的重试（只累加计数，不写日志）。
+
+        skip 态下轮询被挡是预期节奏、不计 deferred（源确不可用不冒充
+        outage）；仅 outage 态（_missing 非空）才累加。
+        """
         with self._lock:
+            if not self._missing:
+                return
             st = self._log_for(self._key(self._missing), now)
             st["deferred"] = float(st.get("deferred") or 0.0) + 1.0
             self._persist_locked()
+
+    def note_skipped(
+        self,
+        repos: tuple[str, ...] | list[str] | set[str],
+        now: float,
+        delay_s: float | None = None,
+    ) -> dict[str, Any]:
+        """记一次“源确不可用”skip：固定间隔门控复查，不建 outage、不计数。
+
+        返回 ``{"repos", "emit", "next_check_s", "suppressed"}``：同一集合
+        在日志窗口内只 emit 首条，其余只累加 suppressed（与 outage 的
+        suppressed 同义，但没有 outage_s/deferred/attempt 字段）。默认间隔
+        用退避上限（与旧 source_missing 的封顶节奏一致，避免变相加密轮询）。
+        """
+        now = float(now)
+        delay = self.max_s if delay_s is None else max(0.0, float(delay_s))
+        with self._lock:
+            ordered = tuple(sorted({str(r) for r in repos if r})) or ("unknown",)
+            for repo in ordered:
+                self._skipped[repo] = now + delay
+                self._repos.pop(repo, None)
+            if self._missing:
+                remaining = tuple(r for r in self._missing if r not in ordered)
+                self._missing = remaining
+                if not remaining:
+                    self._log.clear()
+            key = self._key(ordered)
+            st = self._skip_log.get(key)
+            emit = False
+            suppressed = 0
+            if st is None:
+                st = self._skip_log[key] = {"window_at": now, "suppressed": 0.0}
+                emit = True
+            elif now - float(st["window_at"]) >= self.log_window_s:
+                suppressed = int(st.get("suppressed") or 0)
+                st["window_at"] = now
+                st["suppressed"] = 0.0
+                emit = True
+            else:
+                st["suppressed"] = float(st.get("suppressed") or 0.0) + 1.0
+            self._persist_locked()
+            return {
+                "repos": ordered,
+                "emit": emit,
+                "next_check_s": int(round(delay)),
+                "suppressed": suppressed,
+            }
 
     def note_missing(
         self, repos: tuple[str, ...] | list[str] | set[str], now: float
@@ -543,6 +641,11 @@ class WorkspaceSyncBackoff:
         self, repos: tuple[str, ...] | list[str] | set[str], now: float
     ) -> dict[str, Any]:
         ordered = tuple(sorted({str(r) for r in repos if r})) or ("unknown",)
+        # 进入 outage 态的 repo 不再处于 skip 态（两态互斥，按最新分类走）。
+        for repo in ordered:
+            self._skipped.pop(repo, None)
+        if not self._skipped:
+            self._skip_log.clear()
         # 不在本次缺源集合里的 repo = 已恢复：清掉它的退避，不把历史长间隔
         # 带进下一次检查（也含未来再次缺失时的起算）。
         for repo in [r for r in self._repos if r not in ordered]:
@@ -620,6 +723,8 @@ class WorkspaceSyncBackoff:
             self._repos.clear()
             self._missing = ()
             self._log.clear()
+            self._skipped.clear()
+            self._skip_log.clear()
             self._persist_locked()
             return summary
 
@@ -628,6 +733,10 @@ class WorkspaceSyncBackoff:
         with self._lock:
             return {
                 "missing": tuple(self._missing),
+                "skipped": {
+                    repo: {"next_at": float(at)}
+                    for repo, at in sorted(self._skipped.items())
+                },
                 "repos": {
                     repo: {
                         "attempts": int(st.get("attempts") or 0),
@@ -652,7 +761,7 @@ class WorkspaceSyncBackoff:
         try:
             raw = path.read_text()
             doc = json.loads(raw)
-            repos, missing, log = self._validate_state(doc)
+            repos, missing, log, skipped, skip_log = self._validate_state(doc)
         except FileNotFoundError:
             return
         except (OSError, ValueError, TypeError, KeyError) as exc:
@@ -666,10 +775,18 @@ class WorkspaceSyncBackoff:
         self._repos = repos
         self._missing = missing
         self._log = log
+        self._skipped = skipped
+        self._skip_log = skip_log
 
     def _validate_state(
         self, doc: Any
-    ) -> tuple[dict[str, dict[str, float]], tuple[str, ...], dict[str, dict[str, float]]]:
+    ) -> tuple[
+        dict[str, dict[str, float]],
+        tuple[str, ...],
+        dict[str, dict[str, float]],
+        dict[str, float],
+        dict[str, dict[str, float]],
+    ]:
         if not isinstance(doc, dict) or doc.get("version") != 1:
             raise ValueError("bad workspace sync state header")
         raw_missing = doc.get("missing")
@@ -707,7 +824,36 @@ class WorkspaceSyncBackoff:
             }
         if missing and self._key(missing) not in log:
             raise ValueError("missing log state")
-        return repos, missing, log
+        # skip 态可选（旧状态文件没有此键）：缺失按空处理；新文件带此键时
+        # 旧代码的 _validate 不看未知键，向后兼容不依赖升 version。
+        skipped: dict[str, float] = {}
+        skip_log: dict[str, dict[str, float]] = {}
+        raw_skipped = doc.get("skipped")
+        if raw_skipped is not None:
+            if not isinstance(raw_skipped, dict):
+                raise ValueError("bad skipped")
+            raw_skip_repos = raw_skipped.get("repos")
+            if not isinstance(raw_skip_repos, dict) or any(
+                not isinstance(repo, str) or not repo for repo in raw_skip_repos
+            ):
+                raise ValueError("bad skipped repos")
+            for repo, at in raw_skip_repos.items():
+                skipped[repo] = self._state_number(at, "skipped next_at")
+            raw_skip_log = raw_skipped.get("log")
+            if not isinstance(raw_skip_log, dict):
+                raise ValueError("bad skipped log")
+            for key, st in raw_skip_log.items():
+                if not isinstance(key, str) or not key or not isinstance(st, dict):
+                    raise ValueError("bad skipped log entry")
+                skip_log[key] = {
+                    "window_at": self._state_number(st.get("window_at"), "window_at"),
+                    "suppressed": self._state_number(
+                        st.get("suppressed"), "suppressed"
+                    ),
+                }
+        if set(skipped) & set(missing):
+            raise ValueError("repo in both missing and skipped")
+        return repos, missing, log, skipped, skip_log
 
     @staticmethod
     def _state_number(value: Any, name: str) -> float:
@@ -736,6 +882,12 @@ class WorkspaceSyncBackoff:
             "missing": list(self._missing),
             "repos": {repo: dict(self._repos[repo]) for repo in sorted(self._repos)},
             "log": {key: dict(self._log[key]) for key in sorted(self._log)},
+            "skipped": {
+                "repos": {repo: self._skipped[repo] for repo in sorted(self._skipped)},
+                "log": {
+                    key: dict(self._skip_log[key]) for key in sorted(self._skip_log)
+                },
+            },
         }
 
     def _persist_locked(self) -> None:
@@ -1674,9 +1826,10 @@ def _plan_workspace_fetch(
             for repo, info in sorted(skipped.items()):
                 _log_source_git_state(repo, info)
         else:
-            # 全部缺源：不打包、不上传（fetch 阶段就结束），由调用方按配置性
-            # 错误长退避；异常里带分类，日志/租约记录能直接回答“哪个 repo、
-            # 缺哪些路径、是缺 .git 还是缺 origin”。
+            # 全部缺源：不打包、不上传（fetch 阶段就结束）；异常里带分类，
+            # 由调用方按分类处置（纯 repo_absent/repo_empty 明确 skip、不计
+            # outage，其余按配置性错误长退避），日志/记录能直接回答“哪个
+            # repo、缺哪些路径、是缺 .git 还是缺 origin”。
             for repo, info in sorted(skipped.items()):
                 _log_source_git_state(repo, info)
             raise WorkspaceSourceMissing(
@@ -1691,10 +1844,17 @@ def _plan_workspace_fetch(
 
 
 def _log_source_git_state(repo: str, info: dict[str, Any]) -> None:
-    """源仓 git 身份告警：缺 origin / 无法验证都要重（会话内 push 会失败）。"""
+    """源仓 git 身份告警：缺 origin / 无法验证都要记（会话内 push 会失败）。
+
+    纯 repo_absent/repo_empty 时 repo 级 skip 已说明一切（没有仓、没有
+    .git 可探测），不再另打一行：旧实现此时打 ``origin=unverified``
+    ``action=skip``，把“源没恢复”误报成“origin 无法验证”。
+    """
     git = info.get("git") or {}
     origin = git.get("origin") or SOURCE_GIT_UNVERIFIED
     if origin == SOURCE_GIT_ORIGIN_PRESENT:
+        return
+    if origin == SOURCE_GIT_ORIGIN_ABSENT and info.get("reason") in _SOURCE_SKIP_REASONS:
         return
     logger.warning(
         "workspace_source_git repo=%s origin=%s detail=%s action=%s",
@@ -3286,12 +3446,33 @@ class LeaseManager:
                 _redact(f"{type(exc).__name__}: {exc}"),
             )
             return
-        info = self._ws_backoff.note_missing(repos, now)
         #: 分类串（``newapi=repo_empty``）：把“缺什么”从 repo 名级细到
         #: 原因级（整个 repo 不在 / 空壳目录 / 缺 .git / 个别路径缺），
         #: 且只可能来自 fetch（上传前）阶段 => 不可能是租约 staging 漏仓。
         reason = workspace_source_missing_reason(exc)
         missing_paths = getattr(exc, "missing_paths", "") or ""
+        skip_reason = workspace_source_missing_skip_reason(exc)
+        if skip_reason:
+            # 源确不可用（纯 repo_absent/repo_empty）：明确 skip，不进 outage
+            # 状态机——不累加 attempt/outage_s/deferred，日志不再是
+            # workspace_sync_failed（否则 9 小时空壳源会把计数刷到 attempt=23）。
+            # 复查节奏由 note_skipped 的固定间隔门控，恢复后正常 fetch 即清态。
+            skipped_info = self._ws_backoff.note_skipped(repos, now)
+            self._record_sync_error(lease_id, "source_skipped:" + skip_reason)
+            if skipped_info["emit"]:
+                logger.warning(
+                    "workspace_sync_skipped lease_id=%s stage=fetch "
+                    "error=source_skipped repos=%s reason=%s missing=%s "
+                    "next_check_s=%d suppressed=%d action=skip",
+                    lease_id,
+                    ",".join(skipped_info["repos"]),
+                    skip_reason,
+                    missing_paths or "unknown",
+                    skipped_info["next_check_s"],
+                    skipped_info["suppressed"],
+                )
+            return
+        info = self._ws_backoff.note_missing(repos, now)
         # 缺源状态写进租约 last_error：即使日志被窗口抑制，状态字段里也能
         # 看出哪个 repo 缺源、为什么缺（观测面不依赖日志单点）。
         self._record_sync_error(
@@ -5145,7 +5326,8 @@ class LeaseManager:
 
         缺源（配置性错误）按 repo 长退避：被挡下的轮询只累加 deferred 计数，
         不再每 30s spawn 一次注定失败的 fetch；网络/上传等瞬时错误不经过
-        退避，仍按原语义每轮重试。
+        退避，仍按原语义每轮重试。源确不可用（repo_absent/repo_empty）的
+        skip 态同样按固定间隔门控复查，但轮询被挡不计 deferred。
         """
         if not getattr(self.cfg, "sync_workspace", True):
             return
