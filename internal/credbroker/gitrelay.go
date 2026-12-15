@@ -1,10 +1,13 @@
 package credbroker
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -13,7 +16,9 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -45,6 +50,15 @@ type GitRelay struct {
 	client  *http.Client
 	locks   keyedMutex
 	gitBin  string
+	// Cross-request object cache for ancestry checks (see checkAncestry):
+	// objects are immutable by OID, so a bare repo per upstream+repo that
+	// accumulates only the blobs/commits actually fetched on demand can be
+	// shared read-only (via objects/info/alternates) by every throwaway
+	// mirror. cacheMu guards cacheDirs; fetchMu serializes writes (fetches)
+	// into a cache repo so concurrent pushes cannot corrupt it.
+	cacheMu   sync.Mutex
+	cacheDirs map[string]string
+	fetchMu   sync.Mutex
 }
 
 // NewGitRelay builds the relay over a capability store and a set of entries.
@@ -65,11 +79,12 @@ func NewGitRelay(store *Store, audit *AuditLog, entries map[string]Entry) *GitRe
 	}
 	bin, _ := exec.LookPath("git")
 	return &GitRelay{
-		store:   store,
-		audit:   audit,
-		entries: entries,
-		client:  &http.Client{Transport: tr},
-		gitBin:  bin,
+		store:     store,
+		audit:     audit,
+		entries:   entries,
+		client:    &http.Client{Transport: tr},
+		gitBin:    bin,
+		cacheDirs: map[string]string{},
 	}
 }
 
@@ -391,37 +406,92 @@ func (g *GitRelay) checkPushCommand(cap *Capability, rt *gitRoute, cmd pushComma
 	return nil
 }
 
-// checkAncestry refuses non-fast-forward updates. It fetches the current tip
-// of each updated ref into a throwaway mirror (depth 1), indexes the received
-// pack there and asks git itself whether tip is an ancestor of the new oid.
-// This is what catches `git push --force`: the client sends old == current tip
-// in that case, so comparing old with the tip is not enough.
+// Timeouts for the ancestry check. The old implementation ran every git
+// operation under the bare request context, so a fetch of a large repo's
+// tip snapshots could run until the client's own (90s) push timeout killed
+// the connection while the broker still held the per-capability lock. Each
+// stage now has a bounded budget and the whole check has an overall budget
+// (ancestryOverallTimeout) that fits inside a typical push client's timeout:
+// expiry fails closed (a denial), never a hang and never a blind allow.
+// They are vars so tests can shrink them.
+var (
+	ancestryOverallTimeout  = 75 * time.Second
+	ancestryLSRemoteTimeout = 30 * time.Second
+	ancestryFetchTimeout    = 60 * time.Second
+	ancestryIndexTimeout    = 60 * time.Second
+	ancestryLocalTimeout    = 15 * time.Second
+)
+
+// maxAncestryWalkCommits bounds one walker traversal; exceeding it is
+// treated as inconclusive (fail closed after expansion attempts), not as
+// proof either way.
+const maxAncestryWalkCommits = 1 << 20
+
+// checkAncestry refuses non-fast-forward updates to refs that already exist
+// upstream. Whether a push is a fast-forward is decided from the upstream
+// tip OID (ls-remote: refs only, no objects) and the commit graph carried
+// by the received pack, asking git itself about commit parentage
+// (cat-file --batch). This is what catches `git push --force`: the client
+// sends old == current tip in that case, so comparing old with the tip is
+// not enough.
 //
-// Smart-HTTP clients can send a thin pack even when the advertisement omits
-// thin-pack (git send-pack --stateless-rpc --thin). A thin pack's REF_DELTA
-// bases may be objects reachable from any advertised branch, not just the
-// updated ref, and may be historical objects outside a depth-1 snapshot. We
-// therefore index with --fix-thin and, if a base is still missing, add all
-// current heads (depth 1 first, then full history as a fallback) before
-// retrying. Policy checks run on the command list before this point and are
-// unchanged.
+// Why not the previous design (5276, okx): it fetched a depth-1 snapshot
+// (commit + trees + blobs) of every updated ref's tip, and on any index or
+// walk failure fell back to fetching *all* heads — depth-1, then full
+// history — into a throwaway mirror that it then discarded and refetched.
+// On a large repo a depth-1 snapshot fetch alone can exceed the push
+// client's 90s timeout (the crawl branch tip tree is the payload), so a
+// fast-forward update timed out twice even though a new-branch push had
+// succeeded. The mirror also grafted every head at the shallow boundary,
+// which could lose a valid merge walk (its parent edges were cut), forcing
+// the expensive full-refetch fallback on the common merge path.
 //
-// Fail-closed: if the pack cannot be indexed or the walk cannot be completed,
-// the update is refused as non-fast-forward.
+// The replacement resolves only what the proof actually needs, in order:
+//
+//  1. No tip upstream (ref creation) or tip == new (no-op): no ancestry
+//     proof exists to check, so allow without indexing the pack or
+//     fetching any object. Upstream receive-pack still validates the pack.
+//  2. Index the pack (--fix-thin) in an empty mirror that merely
+//     alternates to the shared object cache. A self-contained pack — the
+//     normal shape, since forwardAdvertise drops thin-pack — indexes with
+//     zero fetches.
+//  3. If indexing fails, the pack is thin: scan it for REF_DELTA base OIDs
+//     (git index-pack does not report them) and fetch exactly those
+//     objects, by OID, on demand (filtered tree:0 first, then plain).
+//     A base may be historical, not in any current tip snapshot.
+//  4. Walk parents from the new OID by ID (cat-file --batch over the pack
+//     plus cache). Reaching the tip ID — including as the *second* parent
+//     of a merge whose first-parent object is absent from the mirror —
+//     proves fast-forward (5277); merge-base --is-ancestor cannot do this
+//     with a missing object in the graph. Exhausting the walk at roots
+//     with no missing object proves non-fast-forward.
+//  5. Only if the walk is inconclusive (it hit OIDs the pack excluded as
+//     "haves") expand, progressively and single-target: fetch the missing
+//     OIDs by OID, then the updated refs' commit-only history
+//     (--filter=tree:0, no trees/blobs), then other heads one at a time
+//     (refs from ls-remote, objects commit-only), re-walking after each
+//     stage and stopping as soon as the outcome is decided. A
+//     depth-1 snapshot of a single head is the last resort for thin-pack
+//     bases when the upstream refuses OID wants.
+//
+// Fetched objects land in a per-upstream-repo cache bare repo shared by
+// later pushes on this relay (objects are immutable by OID; tips are
+// re-read with ls-remote on every push, so the cache can never make a
+// stale tip look current). Nothing is ever fetched for all heads at once.
+//
+// Fail-closed: if the pack cannot be indexed or the walk cannot be decided
+// after the bounded expansions above, the update is refused as
+// non-fast-forward — exactly the old gate's outcome for force/non-FF
+// pushes, which still fail step 4/5 against the complete graph. Policy
+// checks (checkPushCommand) run before this point and are unchanged.
 func (g *GitRelay) checkAncestry(ctx context.Context, rt *gitRoute, cmds []pushCommand, pack []byte) *Denial {
 	if g.gitBin == "" {
 		return &Denial{Code: "upstream-error", Entry: rt.entryName, Op: OpPush,
 			Hint: "git binary unavailable; cannot verify fast-forward"}
 	}
-	tmp, err := os.MkdirTemp("", "cred-broker-push-*")
-	if err != nil {
-		return &Denial{Code: "upstream-error", Entry: rt.entryName, Op: OpPush, Hint: "cannot create mirror"}
-	}
-	defer os.RemoveAll(tmp)
+	ctx, cancel := context.WithTimeout(ctx, ancestryOverallTimeout)
+	defer cancel()
 
-	if _, err := g.runGit(ctx, tmp, nil, nil, "init", "--bare", "-q"); err != nil {
-		return &Denial{Code: "upstream-error", Entry: rt.entryName, Op: OpPush, Hint: "cannot init mirror"}
-	}
 	secret, err := rt.entry.Secret()
 	if err != nil {
 		return &Denial{Code: "upstream-error", Entry: rt.entryName, Op: OpPush, Hint: "upstream credential unavailable"}
@@ -441,164 +511,599 @@ func (g *GitRelay) checkAncestry(ctx context.Context, rt *gitRoute, cmds []pushC
 	)
 	upstream := strings.TrimSuffix(rt.entry.Upstream, "/") + "/" + rt.repoEsc
 
-	tips := map[string]string{}
-	for _, ref := range uniqueRefs(cmds) {
-		// ls-remote tells "ref does not exist yet" apart from "fetch failed";
-		// the former legitimately allows creating the ref.
-		out, err := g.runGit(ctx, tmp, env, nil, "ls-remote", "--heads", upstream, ref)
+	// Phase 0: tip OIDs only (ls-remote, no object transfer). A scratch
+	// directory is required because runGit executes inside a repo dir.
+	tmp, err := os.MkdirTemp("", "cred-broker-push-*")
+	if err != nil {
+		return &Denial{Code: "upstream-error", Entry: rt.entryName, Op: OpPush, Hint: "cannot create mirror"}
+	}
+	defer os.RemoveAll(tmp)
+	if _, err := g.runGitTimeout(ctx, ancestryLocalTimeout, tmp, env, nil, "init", "--bare", "-q"); err != nil {
+		return &Denial{Code: "upstream-error", Entry: rt.entryName, Op: OpPush, Hint: "cannot init mirror"}
+	}
+
+	type proof struct {
+		cmd      pushCommand
+		tip      string
+		resolved walkOutcome
+		missing  []string
+	}
+	var proofs []*proof
+	for _, cmd := range cmds {
+		if isZeroOID(cmd.New) {
+			continue // deletion: already refused by checkPushCommand
+		}
+		tip, err := g.remoteTip(ctx, tmp, env, upstream, cmd.Ref)
 		if err != nil {
 			return &Denial{Code: "upstream-error", Entry: rt.entryName, Op: OpPush,
 				Hint: "cannot read upstream refs"}
 		}
-		if strings.TrimSpace(string(out)) == "" {
+		if tip == "" || strings.EqualFold(tip, cmd.New) {
+			continue // creating the ref, or no-op update: nothing to prove
+		}
+		proofs = append(proofs, &proof{cmd: cmd, tip: tip, resolved: walkInconclusive})
+	}
+	if len(proofs) == 0 {
+		return nil
+	}
+
+	// Shared object cache (best effort): the mirror sees cached objects via
+	// alternates; fetches go to the cache so later pushes reuse them.
+	fetchDir := tmp
+	if cacheDir := g.cacheRepo(ctx, upstream); cacheDir != "" {
+		alt := filepath.Join(tmp, "objects", "info", "alternates")
+		if err := os.MkdirAll(filepath.Dir(alt), 0o700); err == nil {
+			if err := os.WriteFile(alt, []byte(filepath.Join(cacheDir, "objects")+"\n"), 0o600); err == nil {
+				fetchDir = cacheDir
+			}
+		}
+	}
+
+	indexPack := func() error {
+		_, err := g.runGitTimeout(ctx, ancestryIndexTimeout, tmp, nil, bytes.NewReader(pack), "index-pack", "--stdin", "--fix-thin")
+		return err
+	}
+	if len(pack) > 0 {
+		if err := indexPack(); err != nil {
+			// Thin pack: fetch its external delta bases by OID, then retry.
+			if bases, serr := scanPackRefDeltaBases(pack); serr == nil && len(bases) > 0 {
+				g.fetchOIDs(ctx, tmp, fetchDir, env, upstream, bases)
+			}
+			if err := indexPack(); err != nil {
+				// Last resort for upstreams that refuse OID wants: one
+				// head at a time (updated refs first), depth-1 snapshot,
+				// retrying the index after each — never all heads at once.
+				proofCmds := make([]pushCommand, 0, len(proofs))
+				for _, pr := range proofs {
+					proofCmds = append(proofCmds, pr.cmd)
+				}
+				if !g.resolvePackBySingleHeads(ctx, tmp, fetchDir, env, upstream, proofCmds, indexPack) {
+					return &Denial{Code: CodeNonFastForward, Entry: rt.entryName, Op: OpPush,
+						Hint: "received pack cannot be verified; refusing the update"}
+				}
+			}
+		}
+	}
+
+	walkAll := func() {
+		for _, p := range proofs {
+			if p.resolved == walkProven || p.resolved == walkDisproven {
+				continue
+			}
+			p.resolved, p.missing = g.walkIsAncestor(ctx, tmp, p.tip, p.cmd.New)
+		}
+	}
+	allProven := func() bool {
+		for _, p := range proofs {
+			if p.resolved != walkProven {
+				return false
+			}
+		}
+		return true
+	}
+	walkAll()
+	if allProven() {
+		return nil
+	}
+	for _, p := range proofs {
+		if p.resolved == walkDisproven {
+			return &Denial{Code: CodeNonFastForward, Entry: rt.entryName, Op: OpPush, Scope: p.cmd.Ref,
+				Hint: "update is not a fast-forward of the current upstream tip"}
+		}
+	}
+
+	collectMissing := func() []string {
+		seen := map[string]bool{}
+		var out []string
+		for _, p := range proofs {
+			for _, m := range p.missing {
+				k := strings.ToLower(m)
+				if !seen[k] {
+					seen[k] = true
+					out = append(out, m)
+				}
+			}
+		}
+		return out
+	}
+
+	// Expansion 1: the exact OIDs the walk could not traverse.
+	if missing := collectMissing(); len(missing) > 0 {
+		g.fetchOIDs(ctx, tmp, fetchDir, env, upstream, missing)
+		walkAll()
+		if allProven() {
+			return nil
+		}
+	}
+	// Expansion 2: commit-only history of the updated refs themselves.
+	fetchedRefs := map[string]string{}
+	for _, p := range proofs {
+		if p.resolved == walkProven {
 			continue
 		}
-		local := "refs/cred/" + strings.TrimPrefix(ref, "refs/heads/")
-		if _, err := g.runGit(ctx, tmp, env, nil, "fetch", "-q", "--no-tags", "--depth=1",
-			upstream, "+"+ref+":"+local); err != nil {
-			return &Denial{Code: "upstream-error", Entry: rt.entryName, Op: OpPush,
-				Hint: "cannot fetch the upstream tip"}
+		if _, ok := fetchedRefs[p.cmd.Ref]; ok {
+			continue
 		}
-		if sha, err := g.runGit(ctx, tmp, nil, nil, "rev-parse", "--verify", local); err == nil {
-			tips[ref] = strings.TrimSpace(string(sha))
+		local := "refs/cred/tip"
+		if len(fetchedRefs) > 0 {
+			local = fmt.Sprintf("refs/cred/tip%d", len(fetchedRefs))
 		}
+		fetchedRefs[p.cmd.Ref] = local
+		g.fetchSingleRef(ctx, tmp, fetchDir, env, upstream, p.cmd.Ref, local, commitOnlyFetchVariants())
 	}
-
-	fetchAllHeads := func(full bool) error {
-		args := []string{"fetch", "-q", "--no-tags"}
-		if !full {
-			args = append(args, "--depth=1")
-		}
-		args = append(args, upstream, "+refs/heads/*:refs/cred/base/*")
-		if _, err := g.runGit(ctx, tmp, env, nil, args...); err != nil {
-			// A fetch refspec matching nothing (empty upstream) returns an
-			// error in some git versions; distinguish it from a real failure.
-			if out, lerr := g.runGit(ctx, tmp, env, nil, "ls-remote", "--heads", upstream); lerr == nil && len(bytes.TrimSpace(out)) == 0 {
+	walkAll()
+	if allProven() {
+		return nil
+	}
+	// Expansion 3: other heads, one at a time, commit-only, stopping as
+	// soon as every proof is decided. Head refs come from ls-remote
+	// (metadata only); objects are fetched for a single head per step.
+	heads, herr := g.remoteHeads(ctx, tmp, env, upstream)
+	if herr == nil {
+		for i, head := range heads {
+			if _, done := fetchedRefs[head]; done {
+				continue
+			}
+			// A disproof needs no more fetching once reached; check
+			// decided state before spending another fetch.
+			disproven := false
+			for _, p := range proofs {
+				if p.resolved == walkDisproven {
+					disproven = true
+				}
+			}
+			if disproven {
+				break
+			}
+			local := fmt.Sprintf("refs/cred/head%d", i)
+			fetchedRefs[head] = local
+			g.fetchSingleRef(ctx, tmp, fetchDir, env, upstream, head, local, commitOnlyFetchVariants())
+			walkAll()
+			if allProven() {
 				return nil
 			}
-			return err
-		}
-		return nil
-	}
-	resetMirror := func() error {
-		if err := os.RemoveAll(tmp); err != nil {
-			return err
-		}
-		if err := os.MkdirAll(tmp, 0700); err != nil {
-			return err
-		}
-		_, err := g.runGit(ctx, tmp, nil, nil, "init", "--bare", "-q")
-		return err
-	}
-	rebuildTips := func() {
-		tips = map[string]string{}
-		for _, ref := range uniqueRefs(cmds) {
-			local := "refs/cred/base/" + strings.TrimPrefix(ref, "refs/heads/")
-			if sha, err := g.runGit(ctx, tmp, nil, nil, "rev-parse", "--verify", local); err == nil {
-				tips[ref] = strings.TrimSpace(string(sha))
-			}
 		}
 	}
-	indexPack := func() error {
-		_, err := g.runGit(ctx, tmp, nil, bytes.NewReader(pack), "index-pack", "--stdin", "--fix-thin")
-		return err
+	// Final: a proven non-fast-forward anywhere dominates; anything still
+	// undecided after the bounded, on-demand expansions is refused closed.
+	for _, p := range proofs {
+		if p.resolved == walkDisproven {
+			return &Denial{Code: CodeNonFastForward, Entry: rt.entryName, Op: OpPush, Scope: p.cmd.Ref,
+				Hint: "update is not a fast-forward of the current upstream tip"}
+		}
 	}
+	return &Denial{Code: CodeNonFastForward, Entry: rt.entryName, Op: OpPush,
+		Hint: "fast-forward cannot be verified; refusing the update"}
+}
 
-	// fullMirror records whether the throwaway mirror already holds the
-	// complete history of every current head. Only then is a failed
-	// ancestry walk a proof of non-fast-forwardness; in the depth-1
-	// mirror a lost walk can be an artifact (see below).
-	fullMirror := false
+// remoteTip returns the current OID of one ref, or "" if it does not exist.
+func (g *GitRelay) remoteTip(ctx context.Context, dir string, env []string, upstream, ref string) (string, error) {
+	out, err := g.runGitTimeout(ctx, ancestryLSRemoteTimeout, dir, env, nil, "ls-remote", "--heads", upstream, ref)
+	if err != nil {
+		return "", err
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		f := strings.Fields(line)
+		if len(f) == 2 && f[1] == ref {
+			return f[0], nil
+		}
+	}
+	return "", nil
+}
 
-	if len(pack) > 0 {
-		err := indexPack()
+// remoteHeads lists every head ref -> OID. Metadata only; no objects move.
+func (g *GitRelay) remoteHeads(ctx context.Context, dir string, env []string, upstream string) ([]string, error) {
+	out, err := g.runGitTimeout(ctx, ancestryLSRemoteTimeout, dir, env, nil, "ls-remote", "--heads", upstream)
+	if err != nil {
+		return nil, err
+	}
+	var refs []string
+	for _, line := range strings.Split(string(out), "\n") {
+		if f := strings.Fields(line); len(f) == 2 {
+			refs = append(refs, f[1])
+		}
+	}
+	return refs, nil
+}
+
+// cacheRepo returns (creating on first use) the shared bare cache repo for
+// one upstream repo, or "" if the cache is unavailable (callers then fetch
+// into the throwaway mirror, which is still correct, just unshared).
+func (g *GitRelay) cacheRepo(ctx context.Context, upstream string) string {
+	g.cacheMu.Lock()
+	if g.cacheDirs == nil {
+		g.cacheDirs = map[string]string{}
+	}
+	if dir, ok := g.cacheDirs[upstream]; ok {
+		g.cacheMu.Unlock()
+		return dir
+	}
+	g.cacheMu.Unlock()
+
+	dir, err := os.MkdirTemp("", "cred-broker-cache-*")
+	if err != nil {
+		return ""
+	}
+	if _, err := g.runGitTimeout(ctx, ancestryLocalTimeout, dir, nil, nil, "init", "--bare", "-q"); err != nil {
+		_ = os.RemoveAll(dir)
+		return ""
+	}
+	g.cacheMu.Lock()
+	if existing, ok := g.cacheDirs[upstream]; ok {
+		g.cacheMu.Unlock()
+		_ = os.RemoveAll(dir)
+		return existing
+	}
+	g.cacheDirs[upstream] = dir
+	g.cacheMu.Unlock()
+	return dir
+}
+
+func (g *GitRelay) objectPresent(ctx context.Context, dir, oid string) bool {
+	if oid == "" {
+		return false
+	}
+	_, err := g.runGitTimeout(ctx, ancestryLocalTimeout, dir, nil, nil, "cat-file", "-e", oid)
+	return err == nil
+}
+
+// fetchVariants are the extra fetch arguments tried in order for one goal.
+func commitOnlyFetchVariants() [][]string {
+	return [][]string{
+		{"--filter=tree:0"},
+		{"--filter=blob:none"},
+		{},
+	}
+}
+
+// fetchOIDs fetches exactly the given objects by OID into fetchDir (the
+// cache, or the mirror when no cache). It first tries one filtered batch
+// fetch (tree:0 — commits only for commit wants; the wanted object itself
+// is always included), then per-OID plain and blob:none retries for
+// whatever is still absent. Presence is judged in mirror, which sees the
+// cache through alternates. Returns true if any object became present.
+func (g *GitRelay) fetchOIDs(ctx context.Context, mirror, fetchDir string, env []string, upstream string, oids []string) bool {
+	var missing []string
+	seen := map[string]bool{}
+	for _, oid := range oids {
+		k := strings.ToLower(oid)
+		if seen[k] || isZeroOID(oid) {
+			continue
+		}
+		seen[k] = true
+		if !g.objectPresent(ctx, mirror, oid) {
+			missing = append(missing, oid)
+		}
+	}
+	if len(missing) == 0 {
+		return false
+	}
+	g.fetchMu.Lock()
+	defer g.fetchMu.Unlock()
+	// Another push may have fetched some into the shared cache meanwhile.
+	still := missing[:0]
+	for _, oid := range missing {
+		if !g.objectPresent(ctx, mirror, oid) {
+			still = append(still, oid)
+		}
+	}
+	missing = still
+	if len(missing) == 0 {
+		return false
+	}
+	anyNow := false
+	const batch = 32
+	for i := 0; i < len(missing); i += batch {
+		end := min(i+batch, len(missing))
+		args := append([]string{"fetch", "-q", "--no-tags", "--filter=tree:0", upstream}, missing[i:end]...)
+		_, _ = g.runGitTimeout(ctx, ancestryFetchTimeout, fetchDir, env, nil, args...)
+	}
+	for _, oid := range missing {
+		if g.objectPresent(ctx, mirror, oid) {
+			anyNow = true
+			continue
+		}
+		if _, err := g.runGitTimeout(ctx, ancestryFetchTimeout, fetchDir, env, nil, "fetch", "-q", "--no-tags", upstream, oid); err == nil && g.objectPresent(ctx, mirror, oid) {
+			anyNow = true
+			continue
+		}
+		if _, err := g.runGitTimeout(ctx, ancestryFetchTimeout, fetchDir, env, nil, "fetch", "-q", "--no-tags", "--filter=blob:none", upstream, oid); err == nil && g.objectPresent(ctx, mirror, oid) {
+			anyNow = true
+		}
+	}
+	return anyNow
+}
+
+// fetchSingleRef fetches one ref (exactly one refspec) into fetchDir under
+// localRef, trying each variant's extra args in order until the ref
+// resolves to a commit in mirror. Returns whether it resolved.
+func (g *GitRelay) fetchSingleRef(ctx context.Context, mirror, fetchDir string, env []string, upstream, ref, localRef string, variants [][]string) bool {
+	present := func() bool {
+		// The ref lives in fetchDir (the cache or the mirror) while the
+		// objects are judged in mirror, which sees the cache only through
+		// alternates and does not share its refs.
+		out, err := g.runGitTimeout(ctx, ancestryLocalTimeout, fetchDir, nil, nil, "rev-parse", "--verify", "-q", localRef+"^{commit}")
 		if err != nil {
-			// Bases may live on another branch's depth-1 snapshot (typical for
-			// a new lane branch based on beta/main). Note this fetch grafts
-			// every head tip at the shallow boundary; the walk below must
-			// not treat a path through such a graft as disproof.
-			if ferr := fetchAllHeads(false); ferr == nil {
-				err = indexPack()
-			}
+			return false
 		}
-		if err != nil {
-			// Rare: a thin delta bases on an older historical object. Fall
-			// back to a complete mirror of all current heads.
-			if rerr := resetMirror(); rerr != nil {
-				return &Denial{Code: "upstream-error", Entry: rt.entryName, Op: OpPush,
-					Hint: "cannot reset mirror"}
-			}
-			if ferr := fetchAllHeads(true); ferr != nil {
-				return &Denial{Code: "upstream-error", Entry: rt.entryName, Op: OpPush,
-					Hint: "cannot fetch upstream objects"}
-			}
-			fullMirror = true
-			rebuildTips()
-			err = indexPack()
-		}
-		if err != nil {
-			return &Denial{Code: CodeNonFastForward, Entry: rt.entryName, Op: OpPush,
-				Hint: "received pack cannot be verified; refusing the update"}
+		return g.objectPresent(ctx, mirror, strings.TrimSpace(string(out)))
+	}
+	if present() {
+		return true
+	}
+	g.fetchMu.Lock()
+	defer g.fetchMu.Unlock()
+	for _, extra := range variants {
+		args := []string{"fetch", "-q", "--no-tags"}
+		args = append(args, extra...)
+		args = append(args, upstream, "+"+ref+":"+localRef)
+		if _, err := g.runGitTimeout(ctx, ancestryFetchTimeout, fetchDir, env, nil, args...); err == nil && present() {
+			return true
 		}
 	}
+	return present()
+}
 
-	// checkAncestryWalk asks git whether each updated ref's current tip is
-	// an ancestor of the pushed oid, in whatever mirror state is current.
-	checkAncestryWalk := func() *Denial {
-		for _, cmd := range cmds {
-			tip := tips[cmd.Ref]
-			if tip == "" || strings.EqualFold(tip, cmd.New) {
-				continue // creating a ref, or no-op update
-			}
-			if _, err := g.runGit(ctx, tmp, nil, nil, "merge-base", "--is-ancestor", tip, cmd.New); err != nil {
-				return &Denial{Code: CodeNonFastForward, Entry: rt.entryName, Op: OpPush, Scope: cmd.Ref,
-					Hint: "update is not a fast-forward of the current upstream tip"}
-			}
-		}
-		return nil
+// resolvePackBySingleHeads retries indexPack after fetching one head's
+// depth-1 snapshot at a time (updated refs first, then the rest in
+// ls-remote order). It exists only for upstreams that refuse OID wants;
+// the normal path never reaches it. Returns true if the pack indexed.
+func (g *GitRelay) resolvePackBySingleHeads(ctx context.Context, mirror, fetchDir string, env []string, upstream string, cmds []pushCommand, indexPack func() error) bool {
+	heads, err := g.remoteHeads(ctx, mirror, env, upstream)
+	if err != nil {
+		return false
 	}
+	ordered := make([]string, 0, len(heads))
+	seen := map[string]bool{}
+	for _, c := range cmds {
+		if !seen[c.Ref] {
+			seen[c.Ref] = true
+			ordered = append(ordered, c.Ref)
+		}
+	}
+	for _, h := range heads {
+		if !seen[h] {
+			seen[h] = true
+			ordered = append(ordered, h)
+		}
+	}
+	for i, ref := range ordered {
+		local := fmt.Sprintf("refs/cred/base%d", i)
+		if !g.fetchSingleRef(ctx, mirror, fetchDir, env, upstream, ref, local, [][]string{{"--depth=1"}}) {
+			continue
+		}
+		if err := indexPack(); err == nil {
+			return true
+		}
+	}
+	return indexPack() == nil
+}
 
-	if d := checkAncestryWalk(); d != nil {
-		if fullMirror {
-			return d // already verified against complete histories
+// scanPackRefDeltaBases extracts the base OID of every REF_DELTA object in
+// a packfile. git index-pack reports only "pack has N unresolved delta(s)"
+// without naming the bases, and those bases are exactly the objects a thin
+// pack needs from upstream — usually a handful, fetched here by OID
+// instead of by snapshotting whole heads. The pack is SHA-1 (the broker's
+// mirrors are SHA-1); a malformed pack yields an error and no bases.
+func scanPackRefDeltaBases(pack []byte) ([]string, error) {
+	if len(pack) < 12 || string(pack[:4]) != "PACK" {
+		return nil, fmt.Errorf("cred-broker: not a packfile")
+	}
+	num := int(binary.BigEndian.Uint32(pack[8:12]))
+	r := bufio.NewReader(bytes.NewReader(pack[12:]))
+	var bases []string
+	seen := map[string]bool{}
+	for i := 0; i < num; i++ {
+		b, err := r.ReadByte()
+		if err != nil {
+			return bases, fmt.Errorf("cred-broker: truncated pack object header: %w", err)
 		}
-		// The depth-1 (possibly grafted) mirror cannot prove a negative
-		// for merge pushes. Two artifacts lose a valid fast-forward walk:
-		// (1) the depth-1 fetch-all-heads fallback above grafts every
-		// head tip, cutting parent edges the proof path may need (e.g.
-		// beta tip reached through the merged feature tip); (2) the push
-		// pack excludes commits the server already has under other
-		// advertised refs (the merged feature tip is such a "have"),
-		// so a merge parent object is absent from the mirror and
-		// --is-ancestor bails on the missing object before reaching the
-		// tip (observed with equal commit timestamps in multi-merge
-		// pushes). Re-verify in a fresh complete mirror — full history
-		// of all heads, pack re-indexed — and refuse only if the walk
-		// still fails there. A true non-fast-forward (force) update
-		// fails in the complete graph too, so the gate is unchanged;
-		// the full fetch is paid only on this fast-path failure.
-		if rerr := resetMirror(); rerr != nil {
-			return &Denial{Code: "upstream-error", Entry: rt.entryName, Op: OpPush,
-				Hint: "cannot reset mirror"}
-		}
-		if ferr := fetchAllHeads(true); ferr != nil {
-			return &Denial{Code: "upstream-error", Entry: rt.entryName, Op: OpPush,
-				Hint: "cannot fetch upstream objects"}
-		}
-		fullMirror = true
-		rebuildTips()
-		if len(pack) > 0 {
-			if err := indexPack(); err != nil {
-				return &Denial{Code: CodeNonFastForward, Entry: rt.entryName, Op: OpPush,
-					Hint: "received pack cannot be verified; refusing the update"}
+		typ := (b >> 4) & 7
+		for b&0x80 != 0 {
+			if b, err = r.ReadByte(); err != nil {
+				return bases, fmt.Errorf("cred-broker: truncated pack object header: %w", err)
 			}
 		}
-		return checkAncestryWalk()
+		switch typ {
+		case 6: // OFS_DELTA: variable-length negative offset follows.
+			c, err := r.ReadByte()
+			if err != nil {
+				return bases, err
+			}
+			for c&0x80 != 0 {
+				if c, err = r.ReadByte(); err != nil {
+					return bases, err
+				}
+			}
+		case 7: // REF_DELTA: 20-byte base OID follows.
+			var raw [20]byte
+			if _, err := io.ReadFull(r, raw[:]); err != nil {
+				return bases, err
+			}
+			oid := hex.EncodeToString(raw[:])
+			if !seen[oid] {
+				seen[oid] = true
+				bases = append(bases, oid)
+			}
+		}
+		zr, err := zlib.NewReader(r)
+		if err != nil {
+			return bases, fmt.Errorf("cred-broker: pack object %d: %w", i, err)
+		}
+		_, err = io.Copy(io.Discard, zr)
+		_ = zr.Close()
+		if err != nil {
+			return bases, fmt.Errorf("cred-broker: pack object %d inflate: %w", i, err)
+		}
 	}
-	return nil
+	return bases, nil
+}
+
+type walkOutcome int
+
+const (
+	walkInconclusive walkOutcome = iota
+	walkProven
+	walkDisproven
+)
+
+// commitBatch is a `git cat-file --batch` child used by the ancestor
+// walker: one process serves every parent lookup in a traversal, and a
+// missing object is a normal answer ("<oid> missing"), not an error —
+// the walker needs missing parents to be distinguishable from roots.
+type commitBatch struct {
+	cmd *exec.Cmd
+	in  io.WriteCloser
+	out *bufio.Reader
+}
+
+func (g *GitRelay) openCommitBatch(ctx context.Context, dir string) (*commitBatch, error) {
+	cmd := exec.CommandContext(ctx, g.gitBin, "cat-file", "--batch")
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=")
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	return &commitBatch{cmd: cmd, in: in, out: bufio.NewReader(out)}, nil
+}
+
+func (b *commitBatch) parents(oid string) ([]string, bool, error) {
+	if _, err := io.WriteString(b.in, oid+"\n"); err != nil {
+		return nil, false, err
+	}
+	line, err := b.out.ReadString('\n')
+	if err != nil {
+		return nil, false, err
+	}
+	f := strings.Fields(strings.TrimSpace(line))
+	if len(f) >= 2 && f[1] == "missing" {
+		return nil, false, nil
+	}
+	if len(f) != 3 {
+		return nil, false, fmt.Errorf("cred-broker: unexpected cat-file --batch reply %q", line)
+	}
+	size, err := strconv.Atoi(f[2])
+	if err != nil {
+		return nil, false, err
+	}
+	buf := make([]byte, size+1) // object bytes + the separator newline
+	if _, err := io.ReadFull(b.out, buf); err != nil {
+		return nil, false, err
+	}
+	if f[1] != "commit" {
+		// A non-commit object (tree/blob) has no parents to walk through;
+		// treat it as a root of the commit graph.
+		return nil, true, nil
+	}
+	var parents []string
+	for _, hl := range strings.Split(string(buf[:size]), "\n") {
+		if hl == "" {
+			break
+		}
+		if rest, ok := strings.CutPrefix(hl, "parent "); ok {
+			parents = append(parents, strings.TrimSpace(rest))
+		}
+	}
+	return parents, true, nil
+}
+
+func (b *commitBatch) close() {
+	_ = b.in.Close()
+	_ = b.cmd.Wait()
+}
+
+// walkIsAncestor decides whether tip is an ancestor of newOID by walking
+// parent edges by OID. Reaching tip's OID proves it — even if tip's own
+// object (or a sibling parent's) is absent from the mirror, the case that
+// made merge-base --is-ancestor misjudge merge pushes whose tip is a
+// merge's second parent (5277). Exhausting the walk at roots with no
+// missing object disproves it; any missing object leaves it inconclusive
+// and reports the missing OIDs for on-demand fetching.
+func (g *GitRelay) walkIsAncestor(ctx context.Context, dir, tip, newOID string) (walkOutcome, []string) {
+	batch, err := g.openCommitBatch(ctx, dir)
+	if err != nil {
+		return walkInconclusive, nil
+	}
+	defer batch.close()
+
+	visited := map[string]bool{}
+	missingSeen := map[string]bool{}
+	var missing []string
+	queue := []string{newOID}
+	for head := 0; head < len(queue); head++ {
+		oid := queue[head]
+		k := strings.ToLower(oid)
+		if visited[k] {
+			continue
+		}
+		visited[k] = true
+		if len(visited) > maxAncestryWalkCommits {
+			return walkInconclusive, missing
+		}
+		if strings.EqualFold(oid, tip) {
+			return walkProven, nil
+		}
+		parents, present, err := batch.parents(oid)
+		if err != nil {
+			return walkInconclusive, missing
+		}
+		if !present {
+			if !missingSeen[k] {
+				missingSeen[k] = true
+				missing = append(missing, oid)
+			}
+			continue
+		}
+		queue = append(queue, parents...)
+	}
+	if len(missing) > 0 {
+		return walkInconclusive, missing
+	}
+	return walkDisproven, nil
 }
 
 func (g *GitRelay) runGit(ctx context.Context, dir string, env []string, stdin io.Reader, args ...string) ([]byte, error) {
+	return g.runGitTimeout(ctx, 0, dir, env, stdin, args...)
+}
+
+// runGitTimeout is runGit with a per-operation deadline derived from ctx
+// (0 = no extra deadline beyond ctx). Ancestry stages pass the budgets
+// above so one slow fetch cannot consume the whole push: it fails, and
+// the caller either retries a cheaper variant or fails closed.
+func (g *GitRelay) runGitTimeout(ctx context.Context, timeout time.Duration, dir string, env []string, stdin io.Reader, args ...string) ([]byte, error) {
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
 	cmd := exec.CommandContext(ctx, g.gitBin, args...)
 	cmd.Dir = dir
 	if env != nil {
@@ -613,6 +1118,9 @@ func (g *GitRelay) runGit(ctx context.Context, dir string, env []string, stdin i
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			return stdout.Bytes(), fmt.Errorf("git %s: %w: %s", args[0], err, msg)
+		}
 		return stdout.Bytes(), fmt.Errorf("git %s: %w", args[0], err)
 	}
 	return stdout.Bytes(), nil
