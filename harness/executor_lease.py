@@ -175,6 +175,13 @@ def resolve_executor_config_path(cfg: LeaseConfig) -> tuple[Path, str]:
 #: 常驻装到隔离前缀 /work/codexacp（见 colab_templates.install_codex_acp）。
 DEFAULT_CODEX_ACP_PACKAGE = "@agentclientprotocol/codex-acp@2.12.0"
 DEFAULT_CODEX_ACP_PREFIX = "/work/codexacp"
+#: Go 工具链 pin：与 provider_bootstrap.DEFAULT_GO_VERSION 单点一致（bridge
+#: go.mod 要求 go 1.27，pin 已验证补丁 1.27.5；官方 sha 双 arch）。改版须
+#: provider_bootstrap + 本处 + 根 Dockerfile ARG + verify 脚本四处同步，
+#: tests/test_executor_go_toolchain_20261215.py 钉死防漂移。
+DEFAULT_GO_VERSION = "1.27.5"
+DEFAULT_GO_SHA256_AMD64 = "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91"
+DEFAULT_GO_SHA256_ARM64 = "6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb"
 DEFAULT_TTL_S = 6 * 3600
 BOOTSTRAP_TIMEOUT_S = 900
 #: 探活参数可由 COLAB_LEASE_PROBE_* 环境变量覆盖（见 config.py）；非法值
@@ -1386,6 +1393,13 @@ class LeaseConfig:
         validate_lease_name(self.name)
         validate_npm_package(self.pi_package)
         validate_npm_package(self.codex_package)
+        # Go 版本会渲染进 bootstrap 模板：X.Y.Z 白名单 + sha 64hex（空=不校验）。
+        if self.go_enabled:
+            if not re.fullmatch(r"\d+\.\d+\.\d+", str(self.go_version or "")):
+                raise ValueError(f"invalid go_version {self.go_version!r}: must match X.Y.Z")
+            for _sha in (self.go_sha256_amd64, self.go_sha256_arm64):
+                if _sha and not re.fullmatch(r"[0-9a-fA-F]{64}", str(_sha)):
+                    raise ValueError("go sha256 must be 64 hex chars when set")
 
     accelerator: str = DEFAULT_ACCELERATOR  # allocate_runtime 的第二个参数
     display_accelerator: str = DEFAULT_DISPLAY_ACCELERATOR
@@ -1420,6 +1434,13 @@ class LeaseConfig:
     executor_state_dir: str = "/work/.executor"
     codex_package: str = DEFAULT_CODEX_ACP_PACKAGE
     codex_enabled: bool = True
+    #: Go 工具链（2026-12-15 EXECUTOR-GO-TOOLCHAIN-1808）：Colab 租约 bootstrap
+    #: 预装到 /usr/local/lib/go<ver>/bin/go（软链 /usr/local/bin/go）。默认开；
+    #: 关回旧行为（各 lane 自行拉 tmp 的 GOSEUM 时代）。失败降级不拖垮 serve。
+    go_version: str = DEFAULT_GO_VERSION
+    go_enabled: bool = True
+    go_sha256_amd64: str = DEFAULT_GO_SHA256_AMD64
+    go_sha256_arm64: str = DEFAULT_GO_SHA256_ARM64
     #: 远端工件清单（Bun/ACP adapter/npm 包之外的二进制）。空表示用
     #: harness/artifacts-colab.json。下载按 sha256 校验，落在内容寻址缓存里，
     #: Colab 重启后只要缓存还在就不重复下载。
@@ -2337,6 +2358,10 @@ def build_bootstrap(
             "CODEX_ACP_PACKAGE": cfg.codex_package,
             "CODEX_ENABLED": bool(cfg.codex_enabled),
             "CODEX_ACP_VERSION": _codex_version_from_package(cfg.codex_package),
+            "GO_VERSION": cfg.go_version,
+            "GO_ENABLED": bool(cfg.go_enabled),
+            "GO_SHA256_AMD64": cfg.go_sha256_amd64,
+            "GO_SHA256_ARM64": cfg.go_sha256_arm64,
             "ARTIFACT_CACHE": manifest["cache_dir"],
             "ARTIFACT_MANIFEST": manifest["manifest_path"],
             "ARTIFACTS": manifest["artifacts"],
@@ -3114,6 +3139,7 @@ class LeaseManager:
             "bridge_sha256": self.cfg.bridge_sha256,
             "pi_version": None,
             "node_version": None,
+            "go_version": None,
             "error": None,
             "reason": None,
             "recovered": False,
@@ -6001,6 +6027,7 @@ class LeaseManager:
                 activated_at=now,
                 pid=_marker(stdout or "", "__BRIDGE_PID__"),
                 node_version=_marker(stdout or "", "__BRIDGE_NODE__"),
+                go_version=_marker(stdout or "", "__BRIDGE_GO__"),
                 pi_version=_marker(stdout or "", "__BRIDGE_PI__"),
                 error=None,
             )

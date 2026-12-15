@@ -609,6 +609,10 @@ PI_VERSION = @@PI_VERSION@@
 CODEX_ACP_PACKAGE = @@CODEX_ACP_PACKAGE@@
 CODEX_ENABLED = @@CODEX_ENABLED@@
 CODEX_ACP_VERSION = @@CODEX_ACP_VERSION@@
+GO_VERSION = @@GO_VERSION@@
+GO_ENABLED = @@GO_ENABLED@@
+GO_SHA256_AMD64 = @@GO_SHA256_AMD64@@
+GO_SHA256_ARM64 = @@GO_SHA256_ARM64@@
 ARTIFACT_CACHE = @@ARTIFACT_CACHE@@
 ARTIFACT_MANIFEST = @@ARTIFACT_MANIFEST@@
 ARTIFACTS = @@ARTIFACTS@@
@@ -740,6 +744,89 @@ def expose_node():
     # Node 没有 print()；用 --version 并去掉前缀 v（install_pi 期望 22.23.4）。
     r = sh("/usr/local/bin/node --version", timeout=30)
     return (r.stdout or "").strip().lstrip("v")
+
+
+def _go_version_of(path):
+    try:
+        r = subprocess.run([path, "version"], capture_output=True, text=True, timeout=30)
+    except Exception:
+        return ""
+    for tok in (r.stdout or "").split():
+        if tok.startswith("go") and tok[2:].replace(".", "").isdigit():
+            return tok[2:]
+    return ""
+
+
+def ensure_go():
+    """Go 工具链预装（EXECUTOR-GO-TOOLCHAIN-1808；单点 GO_VERSION=1.27.5
+    与 bridge go.mod 的 go 1.27 线对齐，版本/sha 由控制面渲染注入）。
+
+    本地缓存 /usr/local/lib/go<ver>/bin/go 版本命中即跳过（同 VM 内
+    bootstrap 重跑不重下 68MB）；下载走官方 go.dev/dl 并按渲染 sha 校验，
+    失败只降级返回 unavailable:* 并继续启动 serve 与既有 units 装载——
+    Go 不是 serve 运行依赖，绝不能因拉工具链失败拖垮整条租约。
+    装好后软链 /usr/local/bin/go(+gofmt) 并把本进程 env GOTOOLCHAIN=local
+    传给 serve 子进程：agent 在租约里跑 go test 不再静默换工具链漂移，
+    go.mod 高于 pin 时明确报错。
+    """
+    if not GO_ENABLED:
+        return "disabled"
+    want = GO_VERSION
+    root = "/usr/local/lib/go%s" % want
+    install_bin = root + "/bin/go"
+    for cand in (shutil.which("go"), "/usr/local/bin/go", install_bin):
+        if cand and os.path.exists(cand) and _go_version_of(cand) == want:
+            if not os.path.lexists("/usr/local/bin/go"):
+                try:
+                    os.makedirs("/usr/local/bin", exist_ok=True)
+                    os.symlink(os.path.abspath(cand), "/usr/local/bin/go")
+                except OSError:
+                    pass
+            os.environ["GOTOOLCHAIN"] = "local"
+            return "cached:" + want
+    arch = {"x86_64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(os.uname().machine, "")
+    if not arch:
+        return "unavailable:unsupported-arch"
+    sha = GO_SHA256_AMD64 if arch == "amd64" else GO_SHA256_ARM64
+    tarball = "go%s.linux-%s.tar.gz" % (want, arch)
+    tmp = "/tmp/" + tarball
+    try:
+        req = urllib.request.Request(
+            "https://go.dev/dl/" + tarball,
+            headers={"User-Agent": "bridge-executor/2.0"})
+        with urllib.request.urlopen(req, timeout=600) as resp, open(tmp, "wb") as f:
+            shutil.copyfileobj(resp, f)
+        if sha and sha256_file(tmp) != sha.lower():
+            return "unavailable:sha-mismatch"
+        os.makedirs(root, exist_ok=True)
+        with tarfile.open(tmp, "r:gz") as tf:
+            for m in tf.getmembers():
+                rel = m.name.split("/", 1)[1] if "/" in m.name else ""
+                if not rel or rel.startswith(".."):
+                    continue
+                m.name = rel
+                tf.extract(m, root)
+    except Exception as exc:
+        return "unavailable:" + type(exc).__name__
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+    if _go_version_of(install_bin) != want:
+        return "unavailable:version-mismatch"
+    try:
+        os.makedirs("/usr/local/bin", exist_ok=True)
+        for tool in ("go", "gofmt"):
+            try:
+                os.symlink(root + "/bin/" + tool, "/usr/local/bin/." + tool + ".tmp-go")
+                os.replace("/usr/local/bin/." + tool + ".tmp-go", "/usr/local/bin/" + tool)
+            except OSError:
+                pass
+    except OSError:
+        pass
+    os.environ["GOTOOLCHAIN"] = "local"
+    return "installed:" + want
 
 
 def ensure_bridge():
@@ -1706,6 +1793,10 @@ def start_bridge():
     if LEASE_EXPIRES:
         env["BRIDGE_LEASE_EXPIRES_AT"] = str(int(LEASE_EXPIRES))
     env["BRIDGE_ACCELERATOR"] = str(ACCELERATOR or "CPU")
+    # Go 已预装时钉 GOTOOLCHAIN=local（ensure_go 已写本进程 env，这里对
+    # 显式覆盖过 environ 的路径兜底）：租约内不得静默再下拉工具链漂移。
+    if GO_ENABLED and _go_version_of("/usr/local/bin/go") == GO_VERSION:
+        env["GOTOOLCHAIN"] = "local"
     # 绝不把 token 放进 argv（ps 可见）；env 只对 root 可读。
     os.makedirs(os.path.dirname(LOG) or "/tmp", exist_ok=True)
     with open(LOG, "ab", buffering=0) as log:
@@ -1732,6 +1823,10 @@ assert_cpu()
 lane_sweep = okx_lane_sweep()
 print("__BRIDGE_OKX_LANE_SWEEP__", json.dumps(lane_sweep, sort_keys=True))
 node_version = expose_node()
+# Go 预装在 units 装载之前完成（agent 会话起来后 which go 直接可用）；
+# 失败降级不 fail，证据行 __BRIDGE_GO__ 供控制面落 go_version。
+go_state = ensure_go()
+print("__BRIDGE_GO__", go_state)
 bridge_state = ensure_bridge()
 ensure_roots()
 # git 凭据：capability 模式只校验 BRIDGE_CRED_* 七值、scrub 旧副本、把 helper
