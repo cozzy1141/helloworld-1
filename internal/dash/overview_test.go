@@ -320,3 +320,180 @@ func TestServerCardUsesDynamicMaxSessions(t *testing.T) {
 		t.Fatalf("概览应使用动态上限 12 / 会话 2: %+v", snap.Overview)
 	}
 }
+
+// TestOverviewColabUsesProviderStatusWhenProbeFails 复现真实故障：租约文件里
+// 8 个 Colab 槽位，5 台机器在线，但 dash 本地探不到 relay 端口（卡片全是
+// no_port）。Colab lane 发布的 provider-status/colab.json 是可用事实源；
+// 概览必须看到 5/8 在线与真实会话槽占用，而不是 0/8、sessions=0。
+func TestOverviewColabUsesProviderStatusWhenProbeFails(t *testing.T) {
+	dir := t.TempDir()
+	policy, leases := writeSchedBase(t, dir)
+	now := time.Now().Unix()
+	var leaseRows, statusRows []string
+	names := []string{"colab-a", "colab-b", "colab-c", "colab-d", "colab-e", "colab-f", "colab-g", "colab-h"}
+	for i, name := range names {
+		leaseRows = append(leaseRows, fmt.Sprintf(
+			`{"backend":%q,"account":"acct-%d","id":"lease-%d","status":"active","role":"active","expires_at":%d}`,
+			name, i, i, now+3600))
+		if i < 5 {
+			statusRows = append(statusRows, fmt.Sprintf(
+				`{"name":%q,"state":"active","health_ok":true,"load":0.5,"mem_pct":40,`+
+					`"sessions":{"active":2,"max":4},"lease":{"role":"active","expires_at":%d}}`,
+				name, now+3600))
+		} else {
+			statusRows = append(statusRows, fmt.Sprintf(
+				`{"name":%q,"state":"offline","health_ok":false,"sessions":{"active":0,"max":null}}`,
+				name))
+		}
+	}
+	leasePath := filepath.Join(dir, "colab-lease.json")
+	writeFile(t, leasePath, fmt.Sprintf(`{"version":1,"leases":[%s]}`, strings.Join(leaseRows, ",")))
+	statusDir := filepath.Join(dir, "provider-status")
+	writeProviderStatus(t, statusDir, "colab.json", fmt.Sprintf(
+		`{"provider":"colab","kind":"leased","updated_at":%d,"backends":[%s],"events":[]}`,
+		now, strings.Join(statusRows, ",")))
+
+	cfg := Config{
+		History:           5,
+		SchedPolicyPath:   policy,
+		LeasesPath:        leases,
+		ColabLeasePath:    leasePath,
+		ProviderStatusDir: statusDir,
+	}
+	isolateColabStatePaths(t, &cfg)
+	c := New(loadRouter(t, ""), cfg)
+	snap := c.Refresh(context.Background())
+	if snap.Overview == nil {
+		t.Fatal("Refresh 必须带 overview")
+	}
+	ov := snap.Overview
+	checkOverviewSums(t, ov)
+	colab := overviewPoolByName(t, ov, OverviewPoolColab)
+	if colab.Online != 5 || colab.Offline != 3 || colab.Total != 8 {
+		t.Fatalf("Colab 池应显示 5/8（而非 0/8）: %+v", colab)
+	}
+	if colab.Sessions != 10 || colab.MaxSessions != 20 {
+		t.Fatalf("Colab 会话必须来自 provider status 实际占用: %+v", colab)
+	}
+	if ov.Sessions != 10 {
+		t.Fatalf("总概览 sessions=%d，期望 10: %+v", ov.Sessions, ov)
+	}
+	by := cardsByName(snap)
+	for _, name := range names[:5] {
+		card, ok := by[name]
+		if !ok || !card.OK || !card.Online || card.OnlineSource != "provider_status" {
+			t.Fatalf("%s 应通过 provider status 兜底为在线: %+v", name, card)
+		}
+		if card.Sessions != 2 || card.MaxSessions != 4 || card.MaxSessionsUnknown {
+			t.Fatalf("%s 会话画像不对: %+v", name, card)
+		}
+	}
+	if len(snap.Providers) != 1 || snap.Providers[0].Provider != "colab" {
+		t.Fatalf("discovery 状态应保留在 snapshot.Providers: %+v", snap.Providers)
+	}
+	// provider 卡与租约卡同名，不能重复计入 total。
+	totalCards := 0
+	for _, b := range snap.Backends {
+		if overviewPoolOf(&b) == OverviewPoolColab {
+			totalCards++
+		}
+	}
+	if totalCards != 8 {
+		t.Fatalf("Colab 卡片总数=%d，期望 8（租约卡与 provider 卡不能双算）", totalCards)
+	}
+}
+
+// TestOverviewColabProviderStatusNullMaxNotZero 验证冻结契约 sessions.max=null
+// 的未知容量：不能静默按 0 计，必须保留 active 并标数据不完整/上限未知。
+func TestOverviewColabProviderStatusNullMaxNotZero(t *testing.T) {
+	dir := t.TempDir()
+	policy, leases := writeSchedBase(t, dir)
+	now := time.Now().Unix()
+	leasePath := filepath.Join(dir, "colab-lease.json")
+	writeFile(t, leasePath, fmt.Sprintf(
+		`{"version":1,"leases":[{"backend":"colab-a","account":"acct","id":"l-a","status":"active","role":"active","expires_at":%d}]}`,
+		now+3600))
+	statusDir := filepath.Join(dir, "provider-status")
+	writeProviderStatus(t, statusDir, "colab.json", fmt.Sprintf(
+		`{"provider":"colab","kind":"leased","updated_at":%d,"backends":[`+
+			`{"name":"colab-a","state":"active","health_ok":true,"sessions":{"active":3,"max":null}}]}`,
+		now))
+
+	cfg := Config{
+		History:           5,
+		SchedPolicyPath:   policy,
+		LeasesPath:        leases,
+		ColabLeasePath:    leasePath,
+		ProviderStatusDir: statusDir,
+	}
+	isolateColabStatePaths(t, &cfg)
+	c := New(loadRouter(t, ""), cfg)
+	snap := c.Refresh(context.Background())
+	by := cardsByName(snap)
+	card, ok := by["colab-a"]
+	if !ok || !card.OK {
+		t.Fatalf("colab-a 应在线: %+v", card)
+	}
+	if card.Sessions != 3 || card.MaxSessions != 0 || !card.MaxSessionsUnknown {
+		t.Fatalf("null max 应保持未知而不是可信 0: %+v", card)
+	}
+	colab := overviewPoolByName(t, snap.Overview, OverviewPoolColab)
+	if colab.Online != 1 || colab.Sessions != 3 || colab.MaxSessions != 0 || !colab.MaxSessionsUnknown {
+		t.Fatalf("Colab 池未知上限处理不对: %+v", colab)
+	}
+	if !colab.Incomplete || !snap.Overview.Incomplete || !snap.Overview.MaxSessionsUnknown {
+		t.Fatalf("未知会话上限必须标不完整: pool=%+v ov=%+v", colab, snap.Overview)
+	}
+	if !strings.Contains(colab.IncompleteNote, "未知") && !strings.Contains(colab.IncompleteNote, "上限") {
+		t.Fatalf("不完整原因应说明会话上限未知: %+v", colab)
+	}
+	// dash 转发 provider status 时保留 null 语义，不写成 0。
+	raw, err := json.Marshal(snap.Providers[0].Backends[0].Sessions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"max":null`) {
+		t.Fatalf("sessions.max=null 不被改写成 0: %s", raw)
+	}
+	checkOverviewSums(t, snap.Overview)
+}
+
+// TestProviderStatusDiscoveryCoversColabLaneDirs 验证 dash 默认发现目录覆盖
+// Colab lane 发布器实际使用的 provider-status 目录，且保留旧 provider-status.d。
+func TestProviderStatusDiscoveryCoversColabLaneDirs(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("BRIDGE_PROVIDER_STATUS_DIR", "")
+	t.Setenv("COLAB_LAB_PROVIDER_STATUS_DIR", "")
+	t.Setenv("COLAB_LAB_STATE", "")
+	colabDir := filepath.Join(home, ".config", "bridge", "provider-status")
+	legacyDir := filepath.Join(home, ".config", "bridge", "provider-status.d")
+	writeProviderStatus(t, colabDir, "colab.json", `{"provider":"colab","kind":"leased","updated_at":1765000000,`+
+		`"backends":[{"name":"colab-a","state":"active","health_ok":true,"sessions":{"active":1,"max":2}}]}`)
+	writeProviderStatus(t, legacyDir, "acme.json", fixtureAcmeResident)
+
+	got := providerStatusesForConfig(Config{})
+	if len(got) != 2 {
+		t.Fatalf("应同时发现 Colab lane 新目录与旧目录，得到 %d: %+v", len(got), got)
+	}
+	providers := map[string]bool{}
+	for _, st := range got {
+		providers[st.Provider] = true
+	}
+	if !providers["colab"] || !providers["acme"] {
+		t.Fatalf("发现 provider 不完整: %+v", providers)
+	}
+	if dir := defaultProviderStatusDir(); dir != colabDir {
+		t.Fatalf("已存在的 Colab lane 目录应优先: got=%q want=%q", dir, colabDir)
+	}
+
+	// COLAB_LAB_PROVIDER_STATUS_DIR 与 harness 发布器同名，显式设置时优先且隔离。
+	override := filepath.Join(home, "override-status")
+	writeProviderStatus(t, override, "colab.json", `{"provider":"colab","kind":"leased","updated_at":1765000001,`+
+		`"backends":[{"name":"colab-z","state":"active","health_ok":true,"sessions":{"active":4,"max":8}}]}`)
+	t.Setenv("COLAB_LAB_PROVIDER_STATUS_DIR", override)
+	got = providerStatusesForConfig(Config{})
+	if len(got) != 1 || got[0].Provider != "colab" || got[0].Backends[0].Name != "colab-z" {
+		t.Fatalf("显式 COLAB_LAB_PROVIDER_STATUS_DIR 应生效: %+v", got)
+	}
+}

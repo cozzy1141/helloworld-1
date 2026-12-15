@@ -46,37 +46,39 @@ var overviewPoolLabels = map[string]string{
 // OverviewPool 是单个供给池的概览拆分。所有数值只统计该池内在线、
 // 可见、经 URL 去重后的卡片；Offline 只用于解释缺口的来源。
 type OverviewPool struct {
-	Pool           string `json:"pool"`
-	Label          string `json:"label"`
-	Online         int    `json:"online"`
-	Offline        int    `json:"offline"`
-	Total          int    `json:"total"`
-	Active         int64  `json:"active"`
-	MaxJobs        int    `json:"max_jobs"`
-	Sessions       int64  `json:"sessions"`
-	MaxSessions    int    `json:"max_sessions"`
-	Incomplete     bool   `json:"incomplete"`
-	IncompleteNote string `json:"incomplete_note,omitempty"`
-	Failed         int    `json:"failed,omitempty"`
-	Deduplicated   int    `json:"deduplicated,omitempty"`
+	Pool               string `json:"pool"`
+	Label              string `json:"label"`
+	Online             int    `json:"online"`
+	Offline            int    `json:"offline"`
+	Total              int    `json:"total"`
+	Active             int64  `json:"active"`
+	MaxJobs            int    `json:"max_jobs"`
+	Sessions           int64  `json:"sessions"`
+	MaxSessions        int    `json:"max_sessions"`
+	MaxSessionsUnknown bool   `json:"max_sessions_unknown,omitempty"`
+	Incomplete         bool   `json:"incomplete"`
+	IncompleteNote     string `json:"incomplete_note,omitempty"`
+	Failed             int    `json:"failed,omitempty"`
+	Deduplicated       int    `json:"deduplicated,omitempty"`
 }
 
 // OverviewSummary 是概览所有瓦片与按池拆分的数据源；Total/各计数恒等于
 // Pools 对应字段之和（别名去重和隐藏排除都发生在分配池之前）。
 type OverviewSummary struct {
-	Online          int            `json:"online"`
-	Offline         int            `json:"offline"`
-	Hidden          int            `json:"hidden"`
-	Total           int            `json:"total"`
-	Deduplicated    int            `json:"deduplicated,omitempty"`
-	Active          int64          `json:"active"`
-	MaxJobs         int            `json:"max_jobs"`
-	Sessions        int64          `json:"sessions"`
-	MaxSessions     int            `json:"max_sessions"`
-	Pools           []OverviewPool `json:"pools"`
-	Incomplete      bool           `json:"incomplete"`
-	IncompletePools []string       `json:"incomplete_pools,omitempty"`
-	SessionScope    string         `json:"session_scope"`
+	Online             int            `json:"online"`
+	Offline            int            `json:"offline"`
+	Hidden             int            `json:"hidden"`
+	Total              int            `json:"total"`
+	Deduplicated       int            `json:"deduplicated,omitempty"`
+	Active             int64          `json:"active"`
+	MaxJobs            int            `json:"max_jobs"`
+	Sessions           int64          `json:"sessions"`
+	MaxSessions        int            `json:"max_sessions"`
+	MaxSessionsUnknown bool           `json:"max_sessions_unknown,omitempty"`
+	Pools              []OverviewPool `json:"pools"`
+	Incomplete         bool           `json:"incomplete"`
+	IncompletePools    []string       `json:"incomplete_pools,omitempty"`
+	SessionScope       string         `json:"session_scope"`
 }
 
 // aggregateOverview 从 Snapshot 的最终卡片列表计算概览。
@@ -138,6 +140,9 @@ func aggregateOverview(backends []Backend) *OverviewSummary {
 		p.MaxJobs += b.MaxJobs
 		p.Sessions += b.Sessions
 		p.MaxSessions += b.MaxSessions
+		if b.MaxSessionsUnknown {
+			p.MaxSessionsUnknown = true
+		}
 	}
 
 	// 总计从拆分回加，结构上保证 Total = sum(Pools)。
@@ -150,11 +155,22 @@ func aggregateOverview(backends []Backend) *OverviewSummary {
 		ov.MaxJobs += p.MaxJobs
 		ov.Sessions += p.Sessions
 		ov.MaxSessions += p.MaxSessions
+		if p.MaxSessionsUnknown {
+			ov.MaxSessionsUnknown = true
+			p.Incomplete = true
+		}
 		if p.Incomplete {
 			ov.Incomplete = true
 			ov.IncompletePools = append(ov.IncompletePools, p.Pool)
+			notes := make([]string, 0, 2)
 			if p.Failed > 0 {
-				p.IncompleteNote = "探活失败 " + strconv.Itoa(p.Failed) + " 张卡（数值未计入，数据不完整）"
+				notes = append(notes, "探活失败 "+strconv.Itoa(p.Failed)+" 张卡（数值未计入，数据不完整）")
+			}
+			if p.MaxSessionsUnknown {
+				notes = append(notes, "会话上限未知（provider sessions.max 为空，未按 0 计）")
+			}
+			if len(notes) > 0 {
+				p.IncompleteNote = strings.Join(notes, "；")
 			} else {
 				p.IncompleteNote = "数据不完整"
 			}

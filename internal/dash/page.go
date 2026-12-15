@@ -2314,7 +2314,7 @@ body.modal-open .content{overflow:hidden}
     // 老版本快照没有 overview 时退回前端对可见在线卡的汇总。
     var okN=ov?Number(ov.online)||0:bs.length;
     var total=ov?Number(ov.total)||0:all.length;
-    var maxJobs=0,act=0,maxSess=0,sess=0;
+    var maxJobs=0,act=0,maxSess=0,sess=0,maxSessUnknown=!!(ov&&ov.max_sessions_unknown);
     if(ov){
       maxJobs=Number(ov.max_jobs)||0;
       act=Number(ov.active)||0;
@@ -2377,7 +2377,7 @@ body.modal-open .content{overflow:hidden}
           return '<span class="pool-chip'+(p.incomplete?' is-incomplete':'')+'">'+
             '<strong>'+esc(label)+'</strong>'+
             '<span>槽 '+esc((Number(p.active)||0)+' / '+(Number(p.max_jobs)||0))+'</span>'+
-            '<span>会话 '+esc((Number(p.sessions)||0)+' / '+(Number(p.max_sessions)||0))+'</span>'+
+            '<span>会话 '+esc((Number(p.sessions)||0)+' / '+(Number(p.max_sessions)?String(p.max_sessions):'—'))+'</span>'+
             '<span>在线 '+esc((Number(p.online)||0)+' / '+(Number(p.total)||0))+'</span>'+
             warn+'</span>';
         }).join('');
@@ -2389,11 +2389,11 @@ body.modal-open .content{overflow:hidden}
     var runningQ=Number((st&&st.queue&&st.queue.running_n)||0);
     var jobSub=maxJobs?('占用 '+Math.round(jobPct)+'%'+(queuedN?' · 排队 '+queuedN:'')):
       (queuedN?('排队 '+queuedN+(runningQ?' · 运行 '+runningQ:'')):'未设置上限');
-    var sessSub=maxSess?('占用 '+Math.round(sessPct)+'%'):'未设置上限';
+    var sessSub=maxSess?('占用 '+Math.round(sessPct)+'%'):(maxSessUnknown?'上限未知（未按 0 计）':'未设置上限');
     sessSub+=' · 活跃会话槽，与任务分开'+dataWarn;
     jobSub+=dataWarn;
     setFact('Jobs',maxJobs?(act+' / '+maxJobs):'—',jobSub,(maxJobs||queuedN)?tone(queuedN?Math.min(100,jobPct+queuedN*20):jobPct):'');
-    setFact('Sess',maxSess?(sess+' / '+maxSess):'—',sessSub,maxSess?tone(sessPct):'');
+    setFact('Sess',maxSess?(sess+' / '+maxSess):(maxSessUnknown?(sess+' / —'):'—'),sessSub,maxSess?tone(sessPct):'');
     setFact('Mem',live.length?(Math.round(memAvg)+'%'):'—',
       live.length?(memWorstName?'峰值 '+memWorstName+' '+Math.round(memWorst)+'%':'峰值 —'):'等待画像',
       live.length?tone(memWorst):'');
