@@ -390,7 +390,7 @@ func enrollCommands(base, code, profile, name, dockerImage string, roots []strin
 	win := map[string]string{
 		"id": "windows", "label": "Windows (PowerShell)",
 		"command": enrollWindowsCommand(base, code, roots),
-		"note":    "在「管理员 PowerShell」里粘一行即可：设置进程级 ExecutionPolicy=Bypass 与 BRIDGE_ENROLL_CODE/BRIDGE_ENROLL_SERVER → 从已验证镜像 code.stickland.top/dl 下载 install-bridge.ps1 → 显式传入镜像 bridge-windows-amd64.exe 与同名 .sha256（不匹配即中止）→ 兑换注册码（等价 bridge enroll -force 的兑换/覆盖语义）→ 写 ACL 保护的 token → 注册计划任务 bridge-serve（AtStartup/SYSTEM）并启动 serve。日志：C:\\ProgramData\\bridge\\serve.log；已有 token 会复用，设备已在 UI 删除后重装请给脚本加 -ForceEnroll。",
+		"note":    "在「管理员 PowerShell」里粘一行即可：设置进程级 ExecutionPolicy=Bypass 与 BRIDGE_ENROLL_CODE/BRIDGE_ENROLL_SERVER → 从公开仓 stickland1101/bridge-release v0.1.0 下载 install-bridge.ps1 → 显式传入公开仓 bridge-windows-amd64.exe 与同名 .sha256（不匹配即中止）→ 兑换注册码（等价 bridge enroll -force 的兑换/覆盖语义）→ 写 ACL 保护的 token → 注册计划任务 bridge-serve（AtStartup/SYSTEM）并启动 serve。日志：C:\\ProgramData\\bridge\\serve.log；已有 token 会复用，设备已在 UI 删除后重装请给脚本加 -ForceEnroll。",
 	}
 	if profile == enroll.ProfileWindows {
 		return append([]map[string]string{win}, cmds...)
@@ -405,19 +405,19 @@ func dockerImageFor(img string) string {
 	return strings.TrimSpace(img)
 }
 
-// Windows 安装脚本、二进制与校验和均来自已验证镜像 code.stickland.top/dl
-// （仓库无 GitHub release）。镜像只提供 amd64 二进制（arm64 为 404），因此命令
-// 显式固定 amd64 资产，不再让安装器按本机架构选择。
+// Windows 安装脚本、二进制与校验和均来自公开仓 stickland1101/bridge-release
+// v0.1.0 的 GitHub Release（匿名可下载；只发布 amd64 资产）。因此命令显式固定
+// amd64 资产，不再让安装器按本机架构选择。
 const (
-	windowsInstallScriptURL = "https://code.stickland.top/dl/install-bridge.ps1"
-	windowsBinaryURL        = "https://code.stickland.top/dl/bridge-windows-amd64.exe"
+	windowsInstallScriptURL = "https://github.com/stickland1101/bridge-release/releases/download/v0.1.0/install-bridge.ps1"
+	windowsBinaryURL        = "https://github.com/stickland1101/bridge-release/releases/download/v0.1.0/bridge-windows-amd64.exe"
 	windowsBinarySHA256URL  = windowsBinaryURL + ".sha256"
 )
 
 // enrollWindowsCommand 生成一条可直接粘进「管理员 PowerShell」的单行命令：
 //
-//	Set-ExecutionPolicy -Scope Process Bypass → 导出 code/server → 下载安装脚本
-//	→ 从镜像读取 bridge-windows-amd64.exe.sha256 → 带 -DownloadUrl/-Sha256 执行
+//	Set-ExecutionPolicy -Scope Process Bypass → 导出 code/server → 从公开仓下载安装脚本
+//	→ 从公开仓读取 bridge-windows-amd64.exe.sha256 → 带 -DownloadUrl/-Sha256 执行
 //
 // 实际的 bridge.exe 下载 + SHA-256 校验、注册码兑换、token ACL、计划任务安装与
 // serve 启动都在 install-bridge.ps1 里（就是 4841 的 Windows serve 契约），本函数
