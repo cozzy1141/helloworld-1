@@ -3030,6 +3030,10 @@ class WorkspaceSourceClassifyTest(unittest.TestCase):
         self.assertEqual(info["reason"], el.SOURCE_REPO_EMPTY)
         self.assertFalse(info["syncable"])
         self.assertEqual(info["missing"], el.WORKSPACE_PATHS)
+        # 空壳源没有 .git 可探测：origin 报 absent 而非 unverified
+        # （unverified 只表示“.git 在但探测失败”，见下方 fake .git 用例）。
+        self.assertEqual(info["git"]["origin"], el.SOURCE_GIT_ORIGIN_ABSENT)
+        self.assertEqual(info["git"]["detail"], "no_git_dir")
         # 分类只在 fetch 阶段得出：fetch 抛错时还没上传，租约侧 staging
         # （解压到 /work/newapi）根本没开始，所以不可能是“漏 staging”。
         with self.assertRaises(el.WorkspaceSourceMissing) as ctx:
@@ -3042,23 +3046,24 @@ class WorkspaceSourceClassifyTest(unittest.TestCase):
 
     def test_repo_absent_vs_empty_vs_git_missing_vs_paths_missing(self):
         root = self._root()
-        self.assertEqual(
-            el.classify_workspace_source(root)["newapi"]["reason"], el.SOURCE_REPO_ABSENT
-        )
+        absent = el.classify_workspace_source(root)["newapi"]
+        self.assertEqual(absent["reason"], el.SOURCE_REPO_ABSENT)
+        self.assertEqual(absent["git"]["origin"], el.SOURCE_GIT_ORIGIN_ABSENT)
 
         shell = self._empty_shell_newapi(self._root())
-        self.assertEqual(
-            el.classify_workspace_source(shell)["newapi"]["reason"], el.SOURCE_REPO_EMPTY
-        )
+        empty = el.classify_workspace_source(shell)["newapi"]
+        self.assertEqual(empty["reason"], el.SOURCE_REPO_EMPTY)
+        self.assertEqual(empty["git"]["origin"], el.SOURCE_GIT_ORIGIN_ABSENT)
 
         # 路径齐但 .git 不在：会话无法 commit/push。
         no_git = self._root()
         for rel in el.WORKSPACE_PATHS:
             if rel != "newapi/.git":
                 (no_git / rel).mkdir(parents=True)
-        self.assertEqual(
-            el.classify_workspace_source(no_git)["newapi"]["reason"], el.SOURCE_REPO_GIT_MISSING
-        )
+        git_missing = el.classify_workspace_source(no_git)["newapi"]
+        self.assertEqual(git_missing["reason"], el.SOURCE_REPO_GIT_MISSING)
+        self.assertEqual(git_missing["git"]["origin"], el.SOURCE_GIT_ORIGIN_ABSENT)
+        self.assertEqual(git_missing["git"]["detail"], "no_git_dir")
 
         # 只有个别路径缺。
         no_reports = self._root()
@@ -3076,7 +3081,14 @@ class WorkspaceSourceClassifyTest(unittest.TestCase):
         self.assertTrue(plan["newapi"]["syncable"])
         self.assertEqual(
             plan["newapi"]["git"]["origin"], el.SOURCE_GIT_UNVERIFIED
-        )  # 假 .git：不是可用仓，只能标注“无法验证”，不能因此判定缺源
+        )  # 假 .git（只有空 HEAD）：.git 在但探测失败 -> unverified，不能因此判定缺源
+        # 对照：.git 根本不存在时是 absent（不是 unverified），且不改变 syncable 判定。
+        no_git_dir = self._root()
+        (no_git_dir / "newapi/src").mkdir(parents=True)
+        plan = el.classify_workspace_source(
+            no_git_dir, ("newapi/src", "newapi/.git")
+        )
+        self.assertEqual(plan["newapi"]["git"]["origin"], el.SOURCE_GIT_ORIGIN_ABSENT)
 
         real = self._root()
         self._complete_newapi(real)
@@ -3563,6 +3575,51 @@ class WorkspaceSyncBackoffStateTest(unittest.TestCase):
             self.assertEqual(info["deferred"], 1)
             self.assertEqual(info["outage_s"], 3600)
 
+    def test_note_skipped_gates_without_outage_or_deferred(self):
+        """纯 repo_empty/repo_absent skip：不建 outage 窗口、不计 deferred。
+
+        回归背景：空壳源持续约 9h 时旧路径每 1800s 记一次
+        workspace_sync_failed（attempt=23、outage_s=32931、deferred 不断累加），
+        源没恢复不是租约故障。skip 只用固定间隔（退避上限）门控复查。
+        """
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / el.WORKSPACE_SYNC_BACKOFF_STATE_NAME
+            b = el.WorkspaceSyncBackoff(
+                initial_s=60, factor=2, max_s=1800, log_window_s=3600,
+                persist_path=path,
+            )
+            info = b.note_skipped(("newapi",), 1000.0)
+            self.assertTrue(info["emit"])
+            self.assertEqual(info["next_check_s"], 1800)
+            self.assertEqual(info["suppressed"], 0)
+            snap = b.snapshot()
+            self.assertEqual(snap["missing"], ())
+            self.assertEqual(snap["repos"], {})
+            self.assertAlmostEqual(snap["skipped"]["newapi"]["next_at"], 2800.0)
+            self.assertFalse(b.allows(2799.0))
+            # skip 态轮询被挡是预期节奏：不计 deferred、不建 outage 日志条目。
+            b.note_deferred(1500.0)
+            snap = b.snapshot()
+            self.assertEqual(snap["repos"], {})
+            self.assertTrue(b.allows(2800.0))
+            # 窗口内再 skip：不重复打日志（emit=False，只累加 suppressed）。
+            info = b.note_skipped(("newapi",), 2800.0)
+            self.assertFalse(info["emit"])
+            # 落盘恢复后 skip 门控仍在；旧文件无 skipped 键的兼容见恢复路径。
+            restored = el.WorkspaceSyncBackoff(persist_path=path)
+            rsnap = restored.snapshot()
+            self.assertEqual(rsnap["missing"], ())
+            self.assertAlmostEqual(rsnap["skipped"]["newapi"]["next_at"], 4600.0)
+            self.assertFalse(restored.allows(4599.0))
+            # 转入 outage 态（git_missing 等）时 skip 清掉，两态互斥。
+            restored.note_missing(("newapi",), 4600.0)
+            self.assertEqual(restored.snapshot()["skipped"], {})
+            # note_ok 清空 skip 态。
+            restored.note_skipped(("newapi",), 4700.0)
+            restored.note_ok(4800.0)
+            self.assertEqual(restored.snapshot()["skipped"], {})
+            self.assertTrue(restored.allows(4800.0))
+
     def test_corrupt_or_missing_state_falls_back_and_recovers(self):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / el.WORKSPACE_SYNC_BACKOFF_STATE_NAME
@@ -3673,11 +3730,13 @@ class WorkspaceSyncBackoffManagerTest(unittest.TestCase):
         self.assertEqual(snap["repos"]["newapi"]["attempts"], 2)
         self.assertAlmostEqual(snap["repos"]["newapi"]["next_at"], t0 + 60 + 120)
 
-    def test_source_missing_logs_classification_and_records_reason(self):
-        """真缺源（空壳 newapi）时：日志/租约记录带分类与缺哪些路径。
+    def test_empty_shell_source_skips_without_outage_and_records_reason(self):
+        """真空壳源（repo_empty）：明确 skip、不计 outage/deferred。
 
-        事故回归：旧日志只有 `repos=newapi`，无法区分“控制面源仓没恢复/
-        缺 .git” 还是“租约 staging 漏仓”；这里把分类固定进日志与 last_error。
+        事故回归（2026-12-15 21:00）：空壳 newapi 持续约 9h，日志每 1800s
+        一条 workspace_sync_failed（attempt=23/outage_s=32931/deferred=76）且
+        另打 workspace_source_git origin=unverified。源确不可用时应是
+        workspace_sync_skipped + origin=absent 的语义，租约记录留 skip 痕迹。
         """
         shell = self.base / "newapi"
         (shell / ".secrets").mkdir(parents=True, exist_ok=True)
@@ -3685,16 +3744,65 @@ class WorkspaceSyncBackoffManagerTest(unittest.TestCase):
         t0 = self.clock[0]
         with self.assertLogs(el.logger, level="WARNING") as logs:
             self._deferred(t0)
+        joined = "\n".join(logs.output)
+        lines = [ln for ln in logs.output if "workspace_sync_skipped" in ln]
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("stage=fetch", lines[0])
+        self.assertIn("error=source_skipped", lines[0])
+        self.assertIn("repos=newapi", lines[0])
+        self.assertIn("reason=newapi=repo_empty", lines[0])
+        self.assertIn("missing=newapi/src", lines[0])
+        self.assertIn("action=skip", lines[0])
+        # 不再是故障：没有 workspace_sync_failed 行，也没有误导性的
+        # workspace_source_git origin=unverified 行（空壳无 .git 可探测）。
+        self.assertNotIn("workspace_sync_failed", joined)
+        self.assertNotIn("workspace_source_git", joined)
+        self.assertEqual(
+            self.mgr.get(self.rec["id"])["error"],
+            "workspace_sync_failed:source_skipped:newapi=repo_empty",
+        )
+        snap = self.mgr._ws_backoff.snapshot()
+        self.assertEqual(snap["missing"], ())
+        self.assertEqual(snap["repos"], {}, "repo_empty 不计 attempt/outage")
+        self.assertAlmostEqual(snap["skipped"]["newapi"]["next_at"], t0 + 1800)
+        # 门控期内轮询：不重复 fetch、不计 deferred（状态不变）。
+        self._deferred(t0 + 30)
+        snap = self.mgr._ws_backoff.snapshot()
+        self.assertEqual(snap["repos"], {})
+        self.assertAlmostEqual(snap["skipped"]["newapi"]["next_at"], t0 + 1800)
+        # 到期复查仍是空壳：继续 skip，仍不建 outage。
+        self._deferred(t0 + 1800)
+        snap = self.mgr._ws_backoff.snapshot()
+        self.assertEqual(snap["missing"], ())
+        self.assertEqual(snap["repos"], {})
+        self.assertAlmostEqual(snap["skipped"]["newapi"]["next_at"], t0 + 3600)
+
+    def test_git_missing_source_still_logs_failed_with_classification(self):
+        """残缺 checkout（git_missing）不是纯空壳：保持 outage 路径与分类日志。"""
+        for rel in el.WORKSPACE_PATHS:
+            if rel != "newapi/.git":
+                (self.base / rel).mkdir(parents=True, exist_ok=True)
+        t0 = self.clock[0]
+        with self.assertLogs(el.logger, level="WARNING") as logs:
+            self._deferred(t0)
+        joined = "\n".join(logs.output)
         lines = [ln for ln in logs.output if "error=source_missing" in ln]
         self.assertEqual(len(lines), 1, lines)
         self.assertIn("stage=fetch", lines[0])
         self.assertIn("repos=newapi", lines[0])
-        self.assertIn("reason=newapi=repo_empty", lines[0])
-        self.assertIn("missing=newapi/src", lines[0])
+        self.assertIn("reason=newapi=git_missing", lines[0])
+        self.assertIn("missing=newapi/.git", lines[0])
+        # .git 不存在报 absent（不是 unverified），且 checkout 在时仍要记这行。
+        self.assertIn("workspace_source_git repo=newapi origin=absent", joined)
+        self.assertIn("detail=no_git_dir", joined)
         self.assertEqual(
             self.mgr.get(self.rec["id"])["error"],
-            "workspace_sync_failed:source_missing:newapi:newapi=repo_empty",
+            "workspace_sync_failed:source_missing:newapi:newapi=git_missing",
         )
+        snap = self.mgr._ws_backoff.snapshot()
+        self.assertEqual(snap["missing"], ("newapi",))
+        self.assertEqual(snap["repos"]["newapi"]["attempts"], 1)
+        self.assertEqual(snap["skipped"], {})
 
     def test_source_recovery_clears_backoff_and_resumes_sync(self):
         self.mgr.workspace_fetch_file = self._missing_fetch
