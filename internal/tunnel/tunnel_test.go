@@ -86,7 +86,7 @@ func echoAccept(m *Mux) {
 			go func() {
 				_, _ = io.Copy(s, s)
 				_ = s.CloseWrite()
-				// 等对端读完再关：Close 发 RST，会让对端丢弃尚未读走的数据之外的一切。
+				// 等对端读完再关：这里只做半关闭，Close 留给对端收尾。
 				<-s.Done()
 			}()
 		}
@@ -206,7 +206,7 @@ func TestCloseDeliversPendingData(t *testing.T) {
 	if _, err := peer.Write(want); err != nil {
 		t.Fatal(err)
 	}
-	peer.Close() // 立即关闭：数据帧在 RST 之前
+	peer.Close() // 立即正常关闭：数据帧在 FIN 之前，对端先读完再看到 EOF
 
 	got, err := io.ReadAll(s)
 	if err != nil || !bytes.Equal(got, want) {

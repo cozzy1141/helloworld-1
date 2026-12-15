@@ -1688,6 +1688,10 @@ func (s *Server) handleConn(conn net.Conn, name string, f fence) {
 	//（defer 关 conn 会叫醒上行）。干净半关闭（仅对端 EOF）原因为空，
 	// 走下面的等待上行路径。
 	if reason := st.DoneReason(); reason != "" {
+		// 对端正常整关闭（FIN）是请求完成的常态，不是 drop：不计数也不记日志。
+		if reason == tunnel.TermRemoteClose {
+			return
+		}
 		class, derr := streamDropClass(reason, ag.mux.Err())
 		s.streamDrops.Add(1)
 		s.streamDrop(name, conn.RemoteAddr(), class, derr)
@@ -1707,10 +1711,10 @@ func (s *Server) handleConn(conn net.Conn, name string, f fence) {
 	select {
 	case <-upDone:
 	case <-st.Done():
-		// 响应已完整送达后对端全关（RST）是正常清理，保持原有静默；
+		// 响应已完整送达后对端全关（RST；新端为 FIN）是正常清理，保持静默；
 		// 隧道关闭 / 本端溢出 abort 在这个窗口里发生则还有上行数据在飞，
 		// 记为真 drop。
-		if reason := st.DoneReason(); reason == tunnel.TermRemoteRST {
+		if reason := st.DoneReason(); reason == tunnel.TermRemoteRST || reason == tunnel.TermRemoteClose {
 			return
 		} else {
 			class, derr := streamDropClass(reason, ag.mux.Err())
@@ -1724,8 +1728,8 @@ func (s *Server) handleConn(conn net.Conn, name string, f fence) {
 }
 
 // streamDropLogWindow 是 RELAY-STREAM-DROP(class=remote-rst) 的抑制窗口，与
-// fenceRejectLogWindow 保持同一量级。5 分钟足够让常态留痕，又不会把
-// 探活/正常关闭的噪音按分钟写满日志（问题清单 #48）。
+// fenceRejectLogWindow 保持同一量级。新端正常 FIN 已不再产生 drop；这里
+// 只兜旧执行端滚动升级期间的 RST 噪音（问题清单 #48）。
 //
 // 是变量而非常量，测试用短窗口验证抑制与计数语义。用 atomic 保存：
 // 服务 goroutine 在读写，本变量曾在测试赋值与 logEmpty 读取间构成数据竞争。
@@ -1755,9 +1759,12 @@ var errStreamUpWaitTimeout = errors.New("up-wait timeout: peer half-closed but c
 
 // streamDropClass 把隧道层终止原因 + 隧道错误映射成日志分类 class 与日志 err：
 //
-//   - remote-rst：对端 RST。执行端 http.Server handler 结束后关流的常态
-//     （数据在 RST 前已发完，缓冲先读完）。唯一可抑制的类别；err 恒 nil
+//   - remote-rst：对端 RST。旧执行端正常关流仍走此路（新端改发 FIN，
+//     由 handleConn 直接跳过、不计数），保留分类仅用于滚动升级兼容。
+//     数据在 RST 前已发完（缓冲先读完）。唯一可抑制的类别；err 恒 nil
 //     （哪怕此刻隧道恰好也死了——RST 已先发生，按先因归类，不重复报）。
+//   - remote-close / local-close：新端正常 FIN / 本端正常 Close。不是
+//     drop，handleConn 在计数前直接收尾；分类函数保留它们只为可读性。
 //   - tunnel-closed：整条隧道关闭带走所有流（对端断开/读超时/pong 超时），
 //     err 为隧道错误，逐条可见绝不抑制。
 //   - local-overflow：v2 接收缓冲超过窗口，本端慢消费者/对端无流控，
@@ -1769,6 +1776,10 @@ func streamDropClass(reason tunnel.TermReason, muxErr error) (string, error) {
 	switch reason {
 	case tunnel.TermRemoteRST:
 		return "remote-rst", nil
+	case tunnel.TermRemoteClose:
+		return "remote-close", nil
+	case tunnel.TermLocalClose:
+		return "local-close", nil
 	case tunnel.TermTunnelClosed:
 		return "tunnel-closed", muxErr
 	case tunnel.TermLocalOverflow:
@@ -1784,7 +1795,7 @@ func streamDropClass(reason tunnel.TermReason, muxErr error) (string, error) {
 }
 
 // streamDropSuppressible 报告类别是否可进限频窗口：仅
-// remote-rst（执行端正常关流）可抑制，真异常类别一律逐条可见。
+// remote-rst（旧执行端正常关流）可抑制，真异常类别一律逐条可见。
 func streamDropSuppressible(class string) bool { return class == "remote-rst" }
 
 // streamDrop 记一条 RELAY-STREAM-DROP（带 class 分类字段）。

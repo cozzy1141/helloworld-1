@@ -30,6 +30,10 @@ func TestStreamDropClassMapping(t *testing.T) {
 		{"remote-rst", tunnel.TermRemoteRST, nil, "remote-rst", true, true},
 		// RST 已先发生时隧道恰好也死了：按先因归类，不误报 tunnel-closed。
 		{"remote-rst-wins-race", tunnel.TermRemoteRST, boom, "remote-rst", true, true},
+		// 正常 FIN/本端正常 Close 不是故障；handleConn 在计数前就会跳过，
+		// 这里只锁定分类函数不会把二者误报成 tunnel-closed。
+		{"remote-close", tunnel.TermRemoteClose, nil, "remote-close", true, false},
+		{"local-close", tunnel.TermLocalClose, nil, "local-close", true, false},
 		{"tunnel-closed", tunnel.TermTunnelClosed, boom, "tunnel-closed", false, false},
 		{"local-overflow", tunnel.TermLocalOverflow, nil, "local-overflow", true, false},
 		{"local-abort", tunnel.TermLocalAbort, nil, "local-abort", true, false},
@@ -89,9 +93,10 @@ func waitLogClass(t *testing.T, f *fixture, sub string, want int) {
 	t.Fatalf("等待日志 %q 达 %d 条超时，实际 %d\n%s", sub, want, f.logs.count(sub), f.logs.dump())
 }
 
-// 集成：正常请求完成 → 执行端 http.Server 关流（RST）→ relay 应记
-// class=remote-rst（常态分类，可与其他真故障一眼区分），不再是无因 err=nil。
-func TestStreamDropNormalCompletionIsRemoteRST(t *testing.T) {
+// 集成（ROOTCAUSE-0）：正常请求完成 → 执行端 http.Server 正常 Close 发 FIN
+// → relay 直接收尾，既不记 RELAY-STREAM-DROP 也不计入 StreamDrops。正常流量
+// 不再制造任何 drop，剩下只有真正的异常（隧道死/溢出/半开超时）才可见。
+func TestStreamDropNormalCompletionIsGracefulClose(t *testing.T) {
 	f := newFixture(t, Config{})
 	f.executor(echoHandler())
 
@@ -99,13 +104,23 @@ func TestStreamDropNormalCompletionIsRemoteRST(t *testing.T) {
 	if code != 200 || body != "pong" {
 		t.Fatalf("正常请求失败：code=%d body=%q", code, body)
 	}
-	waitLogClass(t, f, "RELAY-STREAM-DROP backend=agent", 1)
-	line := f.logs.find("class=remote-rst")
-	if line == "" {
-		t.Fatalf("正常完成应分类为 remote-rst\n%s", f.logs.dump())
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		ag := f.rs.Agents()
+		if len(ag) == 1 && ag[0].Streams == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("正常流未从隧道表清空，agents=%v", ag)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
-	if f.rs.StreamDrops() < 1 {
-		t.Fatalf("正常完成的流应计入 StreamDrops，实际 %d", f.rs.StreamDrops())
+	time.Sleep(50 * time.Millisecond) // 给 handleConn 收尾日志一个落盘窗口
+	if n := f.logs.count("RELAY-STREAM-DROP"); n != 0 {
+		t.Fatalf("正常完成不应记 STREAM-DROP，实际 %d 条\n%s", n, f.logs.dump())
+	}
+	if got := f.rs.StreamDrops(); got != 0 {
+		t.Fatalf("正常完成不应计入 StreamDrops，实际 %d", got)
 	}
 }
 
