@@ -21,7 +21,12 @@ package main
 //   env      值本身是绝对路径时改写；`VAR=/abs` 改写右侧；
 //            `:` 分隔且每段都是绝对路径的列表逐段改写；其它值不动。
 //
-// 只在 method=="session/new" 时生效；没有可改写项时原字节返回。
+// 只在 method=="session/new"（新建）与 "session/load"（恢复/续跑）时生效；
+// 没有可改写项时原字节返回。恢复路径必须同样改写：codeg 的 session/load
+// 带的是控制面拼写的 mcpServers，不改写时远端 adapter 起不起 codeg-mcp
+// wrapper（lane_notify 的提供方），工具清单就缺 lane_notify、模型只能落回
+// bash（5242/5244）。迁移/延迟绑定的接管参数不是整行 RPC、走不了这个入口，
+// 见 rewriteMCPServerList。
 
 import (
 	"bytes"
@@ -44,9 +49,9 @@ type mcpServerConfig struct {
 	Env     map[string]string
 }
 
-// parseMCPServers 从一行 session/new 里解出 MCP server 列表。
+// parseMCPServers 从一行 session/new 或 session/load 里解出 MCP server 列表。
 // 支持 codeg 的数组形态以及 mcp.json 的 {"name":{...}} 对象形态；
-// 非 session/new / 解析失败 / 无 mcpServers 时返回 nil。
+// 非建会话/恢复请求 / 解析失败 / 无 mcpServers 时返回 nil。
 func parseMCPServers(raw []byte) []mcpServerConfig {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
@@ -61,7 +66,7 @@ func parseMCPServers(raw []byte) []mcpServerConfig {
 	if err := json.Unmarshal(trimmed, &msg); err != nil {
 		return nil
 	}
-	if msg.Method != "session/new" || len(msg.Params.MCPServers) == 0 {
+	if !isSessionStartMethod(msg.Method) || len(msg.Params.MCPServers) == 0 {
 		return nil
 	}
 	entries := decodeMCPServerEntries(msg.Params.MCPServers)
@@ -158,7 +163,14 @@ func stringSliceField(m map[string]any, key string) []string {
 	return nil
 }
 
-// rewriteMCPServers 是 mcp.json 全量路径改写的入口。
+// isSessionStartMethod 判断一行是否是会（重新）创建远端会话的方法：
+// session/new 建新会话、session/load 恢复旧会话带同一份 mcpServers 下发。
+// 两者都必须经 MCP 改写/就绪门，否则恢复后的工具清单与新建时不一致。
+func isSessionStartMethod(method string) bool {
+	return method == "session/new" || method == "session/load"
+}
+
+// rewriteMCPServers 是 mcp.json 全量路径改写的入口（整行 RPC，session/new 与 session/load）。
 //
 // rules 为 path_map（控制面 -> 运行时）；swapFrom/swapTo 保留旧的
 // codeg-mcp basename 替换语义（任一为空则不替换）。返回改写后的整行
@@ -178,7 +190,7 @@ func rewriteMCPServers(raw []byte, rules map[string]string, swapFrom, swapTo str
 	if err := dec.Decode(&msg); err != nil {
 		return raw, 0
 	}
-	if msg["method"] != "session/new" {
+	if !isSessionStartMethod(stringField(msg, "method")) {
 		return raw, 0
 	}
 	params, _ := msg["params"].(map[string]any)
@@ -348,6 +360,107 @@ func rewriteMCPEnvValue(s string, rules map[string]string) string {
 		}
 	}
 	return s
+}
+
+// rewriteMCPServerList 重写一份裸的 mcpServers 参数（数组或 {"name":{...}}
+// 对象），供迁移/延迟绑定接管时下发 session/load 用。
+//
+// 接管用的 mcpServers 是在原租约上捕的（session/new 的改写结果、或回放缓冲
+// 里的原始行），捕的时候新租约的 wrapper 还没装、eff 未知；直接原样下发会
+// 把旧租约的生效路径/控制面路径带到新租约上，远端起不了 codeg-mcp，恢复后
+// 的工具清单缺 lane_notify。因此接管下发前必须按目标租约当前生效的 wrapper
+// （swapTo）与 path_map 再改一次——codeg-mcp 按 basename 命中替换，与命令
+// 原来在哪个租约上被改写过无关。
+//
+// 对象形态归一化为数组（ACP 的 LoadSessionRequest 只认数组；原样下发对象
+// 会被 buildSessionLoadParams 丢成空数组，工具整表丢失）。无条目/解析失败
+// 时原样返回；数组形态且无改动时原字节返回。
+func rewriteMCPServerList(raw json.RawMessage, rules map[string]string, swapFrom, swapTo string, logf func(string, ...any)) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return raw
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return raw
+	}
+	entries := decodeMCPServerValue(v)
+	if len(entries) == 0 {
+		return raw
+	}
+	if logf != nil {
+		logf("MCP-REWRITE-LIST-BEGIN servers=%d rules=%d swap=%t", len(entries), len(rules), swapFrom != "" && swapTo != "")
+	}
+	total := 0
+	for _, e := range entries {
+		total += rewriteMCPEntry(e.name, e.value, rules, swapFrom, swapTo, logf)
+	}
+	isArray := trimmed[0] == '['
+	if total == 0 && isArray {
+		if logf != nil {
+			logf("MCP-REWRITE-LIST-END servers=%d changes=0", len(entries))
+		}
+		return raw
+	}
+	var out []byte
+	var err error
+	if isArray {
+		out, err = json.Marshal(v)
+	} else {
+		// 对象形态 -> 数组：补 name 字段（键就是 server 名）。
+		list := make([]any, 0, len(entries))
+		for _, e := range entries {
+			if stringField(e.value, "name") == "" && e.name != "" {
+				e.value["name"] = e.name
+			}
+			list = append(list, e.value)
+		}
+		out, err = json.Marshal(list)
+	}
+	if err != nil {
+		return raw
+	}
+	if logf != nil {
+		logf("MCP-REWRITE-LIST-END servers=%d changes=%d", len(entries), total)
+	}
+	return json.RawMessage(out)
+}
+
+// mcpServersHasEntries 判断一份 mcpServers 参数里是否真有 server 条目。
+// `[]`、缺字段、null 都算没有——恢复时的 session/load 常带空数组，若拿它
+// 覆盖 session/new 捕到的好配置，之后的迁移接管就发不出工具清单。
+func mcpServersHasEntries(raw json.RawMessage) bool {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return false
+	}
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return false
+	}
+	return len(decodeMCPServerValue(v)) > 0
+}
+
+// mcpServerListNames 只取 server 名（不带参数），供接管/恢复日志定位工具提供方。
+func mcpServerListNames(raw json.RawMessage) []string {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return nil
+	}
+	entries := decodeMCPServerValue(v)
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		name := e.name
+		if name == "" {
+			name = stringField(e.value, "name")
+		}
+		names = append(names, name)
+	}
+	return names
 }
 
 // redactMCPLogValue 避免把密钥类 env 的旧/新值写进日志。

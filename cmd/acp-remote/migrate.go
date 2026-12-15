@@ -626,6 +626,20 @@ func (r *acpRunner) prepareMigrationLease(ctx context.Context, target preflight.
 	if err := ensureRemoteDir(ctx, c, r.cfg.remoteCwd); err != nil {
 		return c, nil, "", fmt.Errorf("mkdir remote cwd: %w", err)
 	}
+	// 迁移租约和首次派发一样要装 MCP 隧道客户端并下发 secret/url：新租约
+	// 是全新执行端，没有 wrapper 二进制也没有 /tmp/.bridge-mcp.* 文件，
+	// 接管的 session/load 里就算带着 codeg-mcp 配置也起不来——恢复后的
+	// 工具清单缺 lane_notify（codeg-mcp 聚合器的工具）、模型落回 bash，
+	// done 再也写不进 inbox。失败与首次派发同语义：记日志继续接管。
+	if r.f != nil && r.f.mcpTunnel {
+		if eff, err := ensureMCPTunnel(ctx, c, r.f.mcpURL, r.f.mcpSecret, r.f.mcpWrapper, r.f.verbose); err != nil {
+			r.mcpWrapperEffective.Store("")
+			r.logf("MIGRATE-MCP-TUNNEL-ERR trace=%s to=%s err=%v（继续接管，MCP 工具可能不可用）", r.cfg.trace, target.Lease.Backend, err)
+		} else {
+			r.mcpWrapperEffective.Store(eff)
+			r.logf("MIGRATE-MCP-TUNNEL-OK trace=%s to=%s eff=%s", r.cfg.trace, target.Lease.Backend, eff)
+		}
+	}
 	if err := r.forcePushWorkspace(ctx, c); err != nil {
 		return c, nil, "", fmt.Errorf("workspace push: %w", err)
 	}
@@ -1552,6 +1566,12 @@ func (r *acpRunner) rememberMigrationRequest(line []byte) {
 		r.migrationInit = out
 		r.dispatchMu.Unlock()
 	case "session/new", "session/load":
+		// 空配置不覆盖：恢复会话的 session/load 常带 mcpServers=[]，若拿它
+		// 冲掉 session/new 时捕到的那份，之后迁移接管就发空清单、工具整表
+		// 丢失（lane_notify 不在恢复后的工具集里）。真配置才记。
+		if !mcpServersHasEntries(req.Params.McpServers) {
+			return
+		}
 		r.dispatchMu.Lock()
 		r.migrationMCP = req.Params.McpServers
 		r.dispatchMu.Unlock()
@@ -1630,7 +1650,7 @@ func (r *acpRunner) captureSessionLoadParams() json.RawMessage {
 		if err := json.Unmarshal([]byte(line), &msg); err != nil {
 			continue
 		}
-		if len(msg.Params.McpServers) > 0 {
+		if mcpServersHasEntries(msg.Params.McpServers) {
 			out = msg.Params.McpServers
 		}
 	}
@@ -1676,7 +1696,7 @@ func (r *acpRunner) runTakeover(tio sessionclient.TakeoverIO, initLine, mcpServe
 	if err := tio.WriteLine([]byte(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)); err != nil {
 		return fmt.Errorf("notifications/initialized 写入失败: %w", err)
 	}
-	body, err := buildSessionLoadParams(sid, r.cfg.remoteCwd, mcpServers)
+	body, err := buildSessionLoadParams(sid, r.cfg.remoteCwd, r.takeoverMCP(mcpServers))
 	if err != nil {
 		return err
 	}
@@ -1706,6 +1726,25 @@ func (r *acpRunner) runTakeover(tio sessionclient.TakeoverIO, initLine, mcpServe
 	r.logf("MIGRATE-DELIVERY-OK trace=%s to=%s sid=%s cursor=%d（已确认投递，非转录增长）",
 		r.cfg.trace, lease, sid, proof.delivered())
 	return nil
+}
+
+// takeoverMCP 在接管下发 session/load 前，按目标租约当前的 MCP 生效配置
+// 重写捕到的 mcpServers：路径走 path_map，codeg-mcp 命令换成刚在本租约上
+// 装好的 wrapper（prepareMigrationLease/runTargets 已更新 eff）。捕到的那份
+// 是原租约/排队期的拼写——延迟绑定与冷启动时 eff 甚至还没生效——原样下发
+// 远端起不了 lane_notify 的提供方，恢复后工具清单就缺 lane_notify。
+// 没有可改写项（无配置/无条目）时原样返回，形态合法性由
+// buildSessionLoadParams 兜底。
+func (r *acpRunner) takeoverMCP(raw json.RawMessage) json.RawMessage {
+	if r == nil {
+		return raw
+	}
+	eff, _ := r.mcpWrapperEffective.Load().(string)
+	out := rewriteMCPServerList(raw, r.mcpPathMap, r.mcpCanonical, eff, r.logf)
+	if r.logf != nil {
+		r.logf("MIGRATE-TAKEOVER-MCP trace=%s servers=%v eff=%q", r.cfg.trace, mcpServerListNames(out), eff)
+	}
+	return out
 }
 
 // buildSessionLoadParams 构 session/load 参数。
