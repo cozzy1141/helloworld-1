@@ -193,7 +193,10 @@ func TestDispatchDeclarationRestrictions(t *testing.T) {
 			s.TTL = 2 * time.Hour
 			s.MaxTTL = time.Hour
 		},
-		"missing repo": func(s *DispatchSpec) { s.Repo = "" },
+		"missing repo":        func(s *DispatchSpec) { s.Repo = "" },
+		"owner wildcard repo": func(s *DispatchSpec) { s.Repo = "*/*.git" },
+		"traversal repo":      func(s *DispatchSpec) { s.Repo = "owner/../x.git" },
+		"empty repo segment":  func(s *DispatchSpec) { s.Repo = "owner//x.git" },
 		"mixed kinds": func(s *DispatchSpec) {
 			s.Grants = append(s.Grants, Grant{Entry: "ai/x", Ops: []string{OpChat}, Models: []string{"m"}, QuotaRequests: 1})
 		},

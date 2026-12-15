@@ -120,6 +120,98 @@ func TestAuthorizeDimensions(t *testing.T) {
 	}
 }
 
+func TestAuthorizeWildcardRepoBinding(t *testing.T) {
+	s := newTestStore(t)
+	tok, cap := issue(t, s, IssueInput{Trace: "tr-wild", Repo: "stickland1101/*.git",
+		Grants: []Grant{{Entry: "git/test", Ops: []string{OpFetch, OpPush},
+			RefAllow: []string{"refs/heads/fix/*"}}}})
+	if cap.Repo != "stickland1101/*.git" {
+		t.Fatalf("binding not preserved: %q", cap.Repo)
+	}
+	cases := []struct {
+		name  string
+		repo  string
+		allow bool
+	}{
+		{"matching repo", "stickland1101/bridge.git", true},
+		{"matching repo without git suffix", "stickland1101/bridge", true},
+		{"sibling repo", "stickland1101/other.git", true},
+		{"case folded", "Stickland1101/Bridge.GIT", true},
+		{"different owner", "someoneelse/bridge.git", false},
+		{"extra segment", "stickland1101/team/bridge.git", false},
+		{"traversal", "stickland1101/../bridge.git", false},
+		{"empty segment", "stickland1101//bridge.git", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, d := s.Authorize(tok, "git/test", tc.repo, OpFetch, "")
+			if tc.allow {
+				if d != nil {
+					t.Fatalf("repo %q should match: %v", tc.repo, d)
+				}
+				return
+			}
+			if d == nil || d.Code != CodeRepoNotAllowed {
+				t.Fatalf("repo %q denial = %v, want %s", tc.repo, d, CodeRepoNotAllowed)
+			}
+		})
+	}
+	if _, d := s.Authorize(tok, "git/test", "stickland1101/bridge.git", OpPush, "refs/heads/fix/x"); d != nil {
+		t.Fatalf("push through wildcard binding denied: %v", d)
+	}
+
+	concrete, _ := issue(t, s, IssueInput{Trace: "tr-concrete", Repo: "stickland1101/bridge.git",
+		Grants: []Grant{{Entry: "git/test", Ops: []string{OpFetch}}}})
+	if _, d := s.Authorize(concrete, "git/test", "stickland1101/bridge.git", OpFetch, ""); d != nil {
+		t.Fatalf("concrete binding denied exact repo: %v", d)
+	}
+	if _, d := s.Authorize(concrete, "git/test", "stickland1101/other.git", OpFetch, ""); d == nil || d.Code != CodeRepoNotAllowed {
+		t.Fatalf("concrete binding allowed another repo: %v", d)
+	}
+}
+
+func TestRepoBindingValidationRejectsOutOfBounds(t *testing.T) {
+	valid := []string{
+		"owner/demo", "owner/demo.git", "owner/*.git", "owner/*",
+		"Owner/Repo-1.git", "owner/foo*.git",
+	}
+	for _, binding := range valid {
+		if err := validateRepoBinding(binding); err != nil {
+			t.Fatalf("valid binding %q rejected: %v", binding, err)
+		}
+	}
+	invalid := []string{
+		"", "*/*", "*/*.git", "owner/*/*.git", "owner/repo/extra",
+		"/owner/repo.git", "owner/", "owner//repo.git", "owner",
+		"owner/../repo.git", "../repo.git", "owner/re?o.git",
+		"owner\\repo.git", "owner/re po.git", "owner/.git",
+	}
+	for _, binding := range invalid {
+		t.Run(binding, func(t *testing.T) {
+			if err := validateRepoBinding(binding); err == nil {
+				t.Fatalf("invalid binding %q accepted", binding)
+			}
+			s := newTestStore(t)
+			if binding != "" {
+				if _, _, err := s.Issue(IssueInput{Trace: "tr-bad", Repo: binding,
+					Grants: []Grant{{Entry: "git/test", Ops: []string{OpFetch}}}}); err == nil {
+					t.Fatalf("store accepted invalid binding %q", binding)
+				}
+			}
+			lease := leaseTestSpec()
+			lease.Repo = binding
+			if err := lease.Validate(nil); err == nil {
+				t.Fatalf("lease accepted invalid binding %q", binding)
+			}
+			dispatch := dispatchSpec()
+			dispatch.Repo = binding
+			if err := dispatch.Validate(); err == nil {
+				t.Fatalf("dispatch accepted invalid binding %q", binding)
+			}
+		})
+	}
+}
+
 func TestPushRefPolicy(t *testing.T) {
 	s := newTestStore(t)
 	tok, _ := issue(t, s, IssueInput{Trace: "tr", Repo: "acme/demo", Grants: DefaultGrants("git/test")})

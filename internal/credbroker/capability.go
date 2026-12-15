@@ -293,6 +293,85 @@ func globMatch(p, s string) bool {
 	return pi == len(p)
 }
 
+// validateRepoBinding checks a capability's repo binding. A binding is
+// exactly "owner/repo" (one non-empty segment each); the optional ".git"
+// suffix is ignored, and '*' is allowed only in the repo segment, where it
+// matches any run of characters inside that segment. Traversal, empty
+// segments, owner wildcards (such as */*) and characters outside the GitHub
+// owner/repo alphabet are refused.
+func validateRepoBinding(binding string) error {
+	_, _, err := parseRepoBinding(binding, true)
+	return err
+}
+
+func parseRepoBinding(raw string, allowWildcard bool) (owner, repo string, err error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", "", fmt.Errorf("repo binding is empty")
+	}
+	if strings.Contains(raw, "..") {
+		return "", "", fmt.Errorf("repo binding %q contains a traversal segment", raw)
+	}
+	parts := strings.Split(raw, "/")
+	if len(parts) != 2 {
+		return "", "", fmt.Errorf("repo binding %q must name exactly owner/repo", raw)
+	}
+	owner, repo = parts[0], parts[1]
+	if owner == "" || repo == "" {
+		return "", "", fmt.Errorf("repo binding %q has an empty segment", raw)
+	}
+	if !validRepoBindingComponent(owner, false) {
+		return "", "", fmt.Errorf("repo binding %q has an invalid owner segment", raw)
+	}
+	if !validRepoBindingComponent(repo, allowWildcard) {
+		return "", "", fmt.Errorf("repo binding %q has an invalid repository segment", raw)
+	}
+	owner = strings.ToLower(owner)
+	repo = strings.TrimSuffix(strings.ToLower(repo), ".git")
+	if repo == "" {
+		return "", "", fmt.Errorf("repo binding %q has an empty repository name", raw)
+	}
+	return owner, repo, nil
+}
+
+func validRepoBindingComponent(s string, allowWildcard bool) bool {
+	if s == "" || s == "." || s == ".." {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+			c == '-' || c == '_' || c == '.' {
+			continue
+		}
+		if allowWildcard && c == '*' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// matchRepoBinding reports whether a concrete request repo matches a
+// capability binding. Matching is case-insensitive, ignores the optional
+// ".git" suffix on both sides, compares the owner literally, and applies '*'
+// only inside the repo segment. A malformed binding or request repo never
+// matches.
+func matchRepoBinding(binding, repo string) bool {
+	pOwner, pRepo, err := parseRepoBinding(binding, true)
+	if err != nil {
+		return false
+	}
+	rOwner, rRepo, err := parseRepoBinding(repo, false)
+	if err != nil {
+		return false
+	}
+	if pOwner != rOwner {
+		return false
+	}
+	return pRepo == rRepo || globMatch(pRepo, rRepo)
+}
+
 func containsOp(ops []string, op string) bool {
 	for _, o := range ops {
 		if strings.EqualFold(strings.TrimSpace(o), op) {
@@ -343,7 +422,7 @@ func (c *Capability) AuthorizeOp(now time.Time, entry, repo, op string) *Denial 
 	if !containsOp(g.Ops, op) {
 		return &Denial{Code: CodeOpNotAuthorized, Entry: entry, Op: op, Hint: "operation is not granted for this entry"}
 	}
-	if repo != "" && c.Repo != "" && !strings.EqualFold(repo, c.Repo) {
+	if repo != "" && c.Repo != "" && !matchRepoBinding(c.Repo, repo) {
 		return &Denial{Code: CodeRepoNotAllowed, Entry: entry, Op: op, Scope: repo,
 			Hint: "capability is bound to a different repository"}
 	}

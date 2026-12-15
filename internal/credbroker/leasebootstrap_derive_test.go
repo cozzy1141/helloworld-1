@@ -111,6 +111,33 @@ func TestLeaseDeriveChildIsNarrowAndBound(t *testing.T) {
 	}
 }
 
+func TestLeaseDeriveInheritsWildcardRepoBinding(t *testing.T) {
+	f := newLeaseFixture(t, true)
+	spec := leaseTestSpec()
+	spec.Repo = "stickland1101/*.git"
+	sess, err := f.client.Bootstrap(context.Background(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, isShared, err := f.client.Derive(context.Background(), sess.Token,
+		DeriveSpec{Trace: "tr-wild", Session: "sess-wild", Lane: "lane-wild", TTL: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if isShared {
+		t.Fatal("another lane must get a derived child")
+	}
+	if child.Cap.Repo != spec.Repo {
+		t.Fatalf("child repo binding = %q, want %q", child.Cap.Repo, spec.Repo)
+	}
+	if _, d := f.store.Authorize(child.Token, "git/test", "stickland1101/bridge.git", OpPush, "refs/heads/fix/child"); d != nil {
+		t.Fatalf("child wildcard binding denied matching repo: %v", d)
+	}
+	if _, d := f.store.Authorize(child.Token, "git/test", "someoneelse/bridge.git", OpPush, "refs/heads/fix/child"); d == nil || d.Code != CodeRepoNotAllowed {
+		t.Fatalf("child wildcard binding allowed another owner: %v", d)
+	}
+}
+
 func TestLeaseDeriveRefusesWidening(t *testing.T) {
 	f := newLeaseFixture(t, true)
 	sess, err := f.client.Bootstrap(context.Background(), leaseTestSpec())
