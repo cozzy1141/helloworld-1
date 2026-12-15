@@ -262,3 +262,40 @@ func TestParseEnvPairsAndAuditJSONHasNoValues(t *testing.T) {
 		t.Fatalf("audit leaked credential values: %s", b)
 	}
 }
+
+func TestNewFromEnvRollbackAllowsStagedSpawn(t *testing.T) {
+	// Kill-switch contract for a single-lease canary rollback: when the
+	// credential plane switches are off, an acp-remote env file may still exist
+	// for model secrets and must not be treated as a credential dispatch.
+	cases := []struct {
+		name           string
+		spawnGate      string
+		dispatch       string
+		capabilityOnly string
+	}{
+		{"plane off auto dormant", "", "off", "off"},
+		{"explicit spawn gate off", "off", "on", "on"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(EnvSpawnGate, tc.spawnGate)
+			t.Setenv("BRIDGE_CRED_DISPATCH", tc.dispatch)
+			t.Setenv("BRIDGE_CRED_CAPABILITY_ONLY", tc.capabilityOnly)
+			g := NewFromEnv("v-test", func(string, ...any) {})
+			envFile := filepath.Join(DefaultEnvFileDir, "acp-rollback.env")
+			creds, audit, err := g.PrepareSpawn(context.Background(), SpawnRequest{
+				Kind: "session", Lane: "lane-rollback",
+				Argv: []string{"/usr/local/bin/bridge", "-env-file", envFile},
+			})
+			if err != nil {
+				t.Fatalf("rollback spawn rejected: %v (audit=%+v)", err, audit)
+			}
+			if len(creds) != 0 {
+				t.Fatalf("rollback spawn must inject no credentials, got %d keys", len(creds))
+			}
+			if strings.Contains(audit.ErrorClass, "missing_cred_env") || strings.Contains(audit.Reason, "missing_cred_env") {
+				t.Fatalf("rollback spawn hit missing_cred_env: %+v", audit)
+			}
+		})
+	}
+}
