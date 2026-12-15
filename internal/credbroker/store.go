@@ -141,6 +141,7 @@ func (s *Store) Issue(in IssueInput) (string, *Capability, error) {
 	if err != nil {
 		return "", nil, err
 	}
+	hasMergeGrant := false
 	for _, g := range in.Grants {
 		if strings.TrimSpace(g.Entry) == "" || len(g.Ops) == 0 {
 			return "", nil, fmt.Errorf("cred-broker: grant needs entry and ops")
@@ -153,15 +154,35 @@ func (s *Store) Issue(in IssueInput) (string, *Capability, error) {
 				return "", nil, fmt.Errorf("cred-broker: allow_integration needs a push grant")
 			}
 		}
+		if strings.TrimSpace(g.MergeRef) != "" && !containsOp(g.Ops, OpPush) {
+			return "", nil, fmt.Errorf("cred-broker: merge_ref needs a push grant")
+		}
 		if err := validateGrant(kind, g); err != nil {
 			return "", nil, err
 		}
+		if kind == KindGit {
+			_, has, err := mergeGrantTarget(g)
+			if err != nil {
+				return "", nil, fmt.Errorf("cred-broker: %w", err)
+			}
+			if has {
+				hasMergeGrant = true
+			}
+		}
 	}
+	repo := strings.TrimSpace(in.Repo)
 	if kind == KindGit {
-		repo := strings.TrimSpace(in.Repo)
 		if repo != "" {
 			if err := validateRepoBinding(repo); err != nil {
 				return "", nil, fmt.Errorf("cred-broker: %w", err)
+			}
+		}
+		if hasMergeGrant {
+			if repo == "" {
+				return "", nil, fmt.Errorf("cred-broker: merge grant needs a repo binding")
+			}
+			if _, _, err := parseRepoBinding(repo, false); err != nil {
+				return "", nil, fmt.Errorf("cred-broker: merge grant needs an exact repo binding: %w", err)
 			}
 		}
 	}
@@ -333,7 +354,8 @@ func validateGrant(kind string, g Grant) error {
 		if g.QuotaRequests <= 0 && g.QuotaTokens <= 0 {
 			return fmt.Errorf("cred-broker: AI grant for %q needs a request or token quota", g.Entry)
 		}
-		if len(g.RefAllow) > 0 || len(g.RefDeny) > 0 || g.Force || g.Delete {
+		if len(g.RefAllow) > 0 || len(g.RefDeny) > 0 || g.Force || g.Delete ||
+			strings.TrimSpace(g.MergeRef) != "" || g.AllowIntegration {
 			return fmt.Errorf("cred-broker: AI grant for %q must not carry git ref scope", g.Entry)
 		}
 		return nil
@@ -341,10 +363,15 @@ func validateGrant(kind string, g Grant) error {
 	if len(g.Models) > 0 || g.QuotaRequests > 0 || g.QuotaTokens > 0 {
 		return fmt.Errorf("cred-broker: git grant for %q must not carry AI scope", g.Entry)
 	}
-	if containsOp(g.Ops, OpPush) && !g.Force && len(g.RefAllow) == 0 {
-		// push without ref_allow would authorize nothing; fail at issue time
-		// instead of at push time.
-		return fmt.Errorf("cred-broker: push grant for %q needs ref_allow", g.Entry)
+	if _, hasMerge, err := mergeGrantTarget(g); err != nil {
+		return fmt.Errorf("cred-broker: grant for %q: %w", g.Entry, err)
+	} else if hasMerge && !containsOp(g.Ops, OpPush) {
+		return fmt.Errorf("cred-broker: merge grant for %q needs push", g.Entry)
+	}
+	if containsOp(g.Ops, OpPush) && !g.Force && len(g.RefAllow) == 0 && strings.TrimSpace(g.MergeRef) == "" {
+		// push without ref_allow/merge_ref would authorize nothing; fail at
+		// issue time instead of at push time.
+		return fmt.Errorf("cred-broker: push grant for %q needs ref_allow or merge_ref", g.Entry)
 	}
 	return nil
 }
@@ -372,7 +399,8 @@ func validateAPIGrant(g Grant) error {
 	if len(g.Models) > 0 || g.QuotaRequests > 0 || g.QuotaTokens > 0 {
 		return fmt.Errorf("cred-broker: api grant for %q must not carry AI scope", g.Entry)
 	}
-	if len(g.RefAllow) > 0 || len(g.RefDeny) > 0 || g.Force || g.Delete {
+	if len(g.RefAllow) > 0 || len(g.RefDeny) > 0 || g.Force || g.Delete ||
+		strings.TrimSpace(g.MergeRef) != "" || g.AllowIntegration {
 		return fmt.Errorf("cred-broker: api grant for %q must not carry git ref scope", g.Entry)
 	}
 	return nil

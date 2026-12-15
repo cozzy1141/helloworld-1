@@ -425,6 +425,29 @@ func TestKeyStoreCheckGrantDeniesOverReach(t *testing.T) {
 			t.Fatalf("%s: grant was allowed", c.name)
 		}
 	}
+	// Merge grant must stay inside the entry ref ceiling and the closed target set.
+	f.put(KeyInput{Name: "git/merge", Kind: KindGit, Policy: KeyPolicy{
+		Ops: []string{OpFetch, OpPush}, Repos: []string{"acme/demo"},
+		Refs: []string{"refs/heads/fix/*", "refs/heads/beta"},
+	}, Secret: "ghs_merge_fake_0123456789abcdef"})
+	if err := f.ks.CheckGrant("git/merge", KindGit, "acme/demo", Grant{
+		Entry: "git/merge", Ops: []string{OpFetch, OpPush}, MergeRef: MergeRefBeta,
+	}); err != nil {
+		t.Fatalf("in-policy merge grant denied: %v", err)
+	}
+	if err := f.ks.CheckGrant("git/merge", KindGit, "acme/demo", Grant{
+		Entry: "git/merge", Ops: []string{OpPush}, MergeRef: "refs/heads/main",
+	}); err == nil {
+		t.Fatal("main merge ref was allowed by keystore policy")
+	}
+	f.put(KeyInput{Name: "git/merge-narrow", Kind: KindGit, Policy: KeyPolicy{
+		Ops: []string{OpFetch, OpPush}, Repos: []string{"acme/demo"}, Refs: []string{"refs/heads/fix/*"},
+	}, Secret: "ghs_merge_narrow_fake_0123456789"})
+	if err := f.ks.CheckGrant("git/merge-narrow", KindGit, "acme/demo", Grant{
+		Entry: "git/merge-narrow", Ops: []string{OpFetch, OpPush}, MergeRef: MergeRefBeta,
+	}); err == nil {
+		t.Fatal("merge ref outside entry ref ceiling was allowed")
+	}
 	// Kind confusion: a git entry cannot back an ai capability.
 	if err := f.ks.CheckGrant("git/github", KindAI, "", Grant{Entry: "git/github", Ops: []string{OpChat}}); err == nil {
 		t.Fatal("kind mismatch was allowed")

@@ -167,6 +167,7 @@ func (s LeaseSpec) Validate(entries map[string]Entry) error {
 		return fmt.Errorf("cred-lease: git capability needs a repo binding")
 	}
 
+	hasMerge := false
 	seen := map[string]bool{}
 	for i, g := range s.Grants {
 		entry := strings.TrimSpace(g.Entry)
@@ -189,6 +190,16 @@ func (s LeaseSpec) Validate(entries map[string]Entry) error {
 		if g.AllowIntegration && !containsOp(g.Ops, OpPush) {
 			return fmt.Errorf("cred-lease: grant[%d] sets allow_integration without push", i)
 		}
+		if strings.TrimSpace(g.MergeRef) != "" && !containsOp(g.Ops, OpPush) {
+			return fmt.Errorf("cred-lease: grant[%d] sets merge_ref without push", i)
+		}
+		mergeTarget, mergeBound, mergeErr := mergeGrantTarget(g)
+		if mergeErr != nil {
+			return fmt.Errorf("cred-lease: grant[%d]: %w", i, mergeErr)
+		}
+		if mergeBound {
+			hasMerge = true
+		}
 		if err := validateGrant(kind, g); err != nil {
 			return fmt.Errorf("cred-lease: grant[%d]: %w", i, err)
 		}
@@ -205,11 +216,12 @@ func (s LeaseSpec) Validate(entries map[string]Entry) error {
 		if !containsOp(g.Ops, OpPush) {
 			continue
 		}
-		if len(g.RefAllow) == 0 {
+		if len(g.RefAllow) == 0 && !mergeBound {
 			return fmt.Errorf("cred-lease: push grant[%d] needs an explicit branch pattern", i)
 		}
 		for _, pat := range g.RefAllow {
-			if err := leaseBranchPattern(pat, g.AllowIntegration); err != nil {
+			allowProtected := mergeBound && strings.TrimSpace(pat) == mergeTarget
+			if err := leaseBranchPattern(pat, allowProtected); err != nil {
 				return fmt.Errorf("cred-lease: grant[%d]: %w", i, err)
 			}
 		}
@@ -217,6 +229,14 @@ func (s LeaseSpec) Validate(entries map[string]Entry) error {
 		// redundant (protectedPush refuses it anyway) but harmless; what must
 		// not happen is a ref_deny pattern being the only guard, which is why
 		// the ref_allow check above is unconditional.
+	}
+	if hasMerge {
+		if repo == "" {
+			return fmt.Errorf("cred-lease: merge grant needs a repo binding")
+		}
+		if _, _, err := parseRepoBinding(repo, false); err != nil {
+			return fmt.Errorf("cred-lease: merge grant needs an exact repo binding: %w", err)
+		}
 	}
 	if s.TTL < MinTokenTTL || s.TTL > MaxTokenTTL {
 		return fmt.Errorf("cred-lease: ttl %s outside [%s,%s]", s.TTL, MinTokenTTL, MaxTokenTTL)
@@ -243,9 +263,9 @@ func (s LeaseSpec) Validate(entries map[string]Entry) error {
 // single-segment prefix (refs/heads/fix/*, refs/heads/crawl/*, ...). A full
 // wildcard (refs/heads/*), a multi-segment prefix and malformed glob shapes are
 // refused: the pattern is the lease's write scope, not a repository-wide grant.
-// Protected integration refs (beta/main/master) are refused unless the grant
-// explicitly carries allow_integration and names the exact ref.
-func leaseBranchPattern(pat string, allowIntegration bool) error {
+// Protected integration refs (beta/main/master) are refused unless this exact
+// ref is the grant's validated merge target.
+func leaseBranchPattern(pat string, allowProtected bool) error {
 	p := strings.TrimSpace(pat)
 	if p == "" {
 		return fmt.Errorf("empty branch pattern")
@@ -273,7 +293,7 @@ func leaseBranchPattern(pat string, allowIntegration bool) error {
 	if !validBranchRefName(rest) {
 		return fmt.Errorf("branch pattern %q is not a valid branch ref", p)
 	}
-	if protectedPush(p) && !allowIntegration {
+	if protectedPush(p) && !allowProtected {
 		return fmt.Errorf("branch pattern %q names a protected branch", p)
 	}
 	return nil
@@ -389,12 +409,14 @@ func (l *LeaseIssuer) Bootstrap(spec LeaseSpec) (string, *Capability, error) {
 	for _, g := range cap.Grants {
 		entries = append(entries, g.Entry)
 	}
+	grantType, targetRef := cap.auditGrants()
 	if err := l.Audit.Write(Event{
 		Actor: "lease-host", Event: "cap.bootstrap", TokenID: cap.ID,
 		Trace: cap.Trace, Session: cap.Session, Lane: cap.Lane, Backend: cap.Backend,
 		Lease: cap.Lease, Kind: cap.KindOrDefault(), Decision: "allow", Result: "ok",
-		Detail: fmt.Sprintf("kind=%s repo=%s entries=%s ttl=%s max_ttl=%s renew_s=%d max_renews=%d",
-			cap.KindOrDefault(), cap.Repo, strings.Join(entries, ","),
+		GrantType: grantType, TargetRef: targetRef,
+		Detail: fmt.Sprintf("kind=%s repo=%s entries=%s grant_type=%s target_ref=%s ttl=%s max_ttl=%s renew_s=%d max_renews=%d",
+			cap.KindOrDefault(), cap.Repo, strings.Join(entries, ","), grantType, targetRef,
 			cap.ExpiresAt.Sub(cap.IssuedAt), cap.MaxExpiresAt.Sub(cap.IssuedAt),
 			cap.RenewIntervalS, cap.MaxRenews),
 	}); err != nil {
@@ -420,10 +442,12 @@ func (l *LeaseIssuer) Renew(token, lease, lane string, ttl time.Duration) (*Capa
 			Code: code, Detail: "renew refused"})
 		return nil, err
 	}
+	grantType, targetRef := cap.auditGrants()
 	if err := l.Audit.Write(Event{
 		Actor: "lease-host", Event: "cap.renew", TokenID: cap.ID, Trace: cap.Trace,
 		Session: cap.Session, Lane: cap.Lane, Backend: cap.Backend, Lease: cap.Lease,
 		Kind: cap.KindOrDefault(), Decision: "allow", Result: "ok",
+		GrantType: grantType, TargetRef: targetRef,
 		Detail: fmt.Sprintf("renew_count=%d expires_at=%s max_expires_at=%s",
 			cap.RenewCount, cap.ExpiresAt.Format(time.RFC3339), cap.MaxExpiresAt.Format(time.RFC3339)),
 	}); err != nil {
@@ -524,10 +548,12 @@ func (l *LeaseIssuer) Derive(parentToken string, spec DeriveSpec) (string, *Capa
 	if strings.EqualFold(lane, parent.Lane) {
 		// Same lane: hand back the lease capability itself. No new record, so a
 		// lease with N dispatches on its own lane holds exactly one token.
+		grantType, targetRef := parent.auditGrants()
 		if err := l.Audit.Write(Event{
 			Actor: "lease-host", Event: "cap.derive", TokenID: parent.ID,
 			Trace: trace, Session: session, Lane: parent.Lane, Backend: parent.Backend,
 			Lease: parent.Lease, Kind: parent.KindOrDefault(), Decision: "allow", Result: "ok",
+			GrantType: grantType, TargetRef: targetRef,
 			Detail: "shared=true lane matches the lease capability",
 		}); err != nil {
 			return "", nil, false, fmt.Errorf("cred-lease: audit unavailable: %w", err)
@@ -584,12 +610,14 @@ func (l *LeaseIssuer) Derive(parentToken string, spec DeriveSpec) (string, *Capa
 	for _, g := range cap.Grants {
 		entries = append(entries, g.Entry)
 	}
+	grantType, targetRef := cap.auditGrants()
 	if err := l.Audit.Write(Event{
 		Actor: "lease-host", Event: "cap.derive", TokenID: cap.ID,
 		Trace: cap.Trace, Session: cap.Session, Lane: cap.Lane, Backend: cap.Backend,
 		Lease: cap.Lease, Kind: cap.KindOrDefault(), Decision: "allow", Result: "ok",
-		Detail: fmt.Sprintf("shared=false derived_from=%s repo=%s entries=%s ttl=%s max_expires_at=%s",
-			parent.ID, cap.Repo, strings.Join(entries, ","),
+		GrantType: grantType, TargetRef: targetRef,
+		Detail: fmt.Sprintf("shared=false derived_from=%s repo=%s entries=%s grant_type=%s target_ref=%s ttl=%s max_expires_at=%s",
+			parent.ID, cap.Repo, strings.Join(entries, ","), grantType, targetRef,
 			cap.ExpiresAt.Sub(cap.IssuedAt), cap.MaxExpiresAt.Format(time.RFC3339)),
 	}); err != nil {
 		_, _ = l.Store.Revoke(token, "audit-unavailable")
@@ -630,10 +658,24 @@ func grantsWithinParent(child, parent []Grant) error {
 		if cg.Delete && !pg.Delete {
 			return fmt.Errorf("grant for %q requests delete the lease does not have", cg.Entry)
 		}
-		if cg.AllowIntegration && !pg.AllowIntegration {
+		cgTarget, cgMerge, cgErr := mergeGrantTarget(cg)
+		if cgErr != nil {
+			return fmt.Errorf("grant for %q has invalid merge binding: %w", cg.Entry, cgErr)
+		}
+		pgTarget, pgMerge, pgErr := mergeGrantTarget(*pg)
+		if pgErr != nil {
+			return fmt.Errorf("parent lease grant for %q has invalid merge binding: %w", cg.Entry, pgErr)
+		}
+		if cgMerge && (!pgMerge || cgTarget != pgTarget) {
+			return fmt.Errorf("merge ref %q is outside the lease scope for %q", cgTarget, cg.Entry)
+		}
+		if cg.AllowIntegration && !pg.AllowIntegration && !(cgMerge && pgMerge && cgTarget == pgTarget) {
 			return fmt.Errorf("grant for %q requests allow_integration the lease does not have", cg.Entry)
 		}
 		for _, pat := range cg.RefAllow {
+			if cgMerge && pgMerge && cgTarget == pgTarget && strings.TrimSpace(pat) == cgTarget {
+				continue // covered by the parent's bound merge target
+			}
 			if !refPatternCovered(pat, pg.RefAllow) {
 				return fmt.Errorf("branch pattern %q is outside the lease scope for %q", pat, cg.Entry)
 			}

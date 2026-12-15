@@ -234,13 +234,68 @@ func TestLeaseSpecValidation(t *testing.T) {
 			t.Fatalf("widened ref_allow %v must validate: %v", allow, err)
 		}
 	}
-	// Integration refs are accepted only with the explicit flag, and only as
-	// exact refs. The flag cannot ride on a fetch-only grant.
+	// Integration refs are accepted only through one explicit allowed target
+	// (legacy allow_integration or the explicit merge_ref form), on an exact
+	// repo binding, and never for main/master.
 	s := base()
 	s.Grants[0].AllowIntegration = true
-	s.Grants[0].RefAllow = []string{"refs/heads/fix/*", "refs/heads/beta", "refs/heads/main"}
+	s.Grants[0].RefAllow = []string{"refs/heads/fix/*", "refs/heads/beta"}
 	if err := s.Validate(entries); err != nil {
 		t.Fatalf("explicit integration declaration must validate: %v", err)
+	}
+	s = base()
+	s.Grants[0].AllowIntegration = true
+	s.Grants[0].RefAllow = []string{"refs/heads/fix/*", "refs/heads/beta", "refs/heads/main"}
+	if err := s.Validate(entries); err == nil {
+		t.Fatal("integration declaration naming main must be rejected")
+	}
+	s = base()
+	s.Grants[0].MergeRef = MergeRefBeta
+	s.Grants[0].RefAllow = []string{"refs/heads/fix/*"}
+	if err := s.Validate(entries); err != nil {
+		t.Fatalf("explicit merge_ref declaration must validate: %v", err)
+	}
+	s = base()
+	s.Grants[0].MergeRef = MergeRefOKXCrawlFull
+	s.Grants[0].RefAllow = nil
+	if err := s.Validate(entries); err != nil {
+		t.Fatalf("merge_ref-only crawl/full declaration must validate: %v", err)
+	}
+	for _, ref := range []string{"refs/heads/main", "refs/heads/master", "refs/heads/release/x"} {
+		s = base()
+		s.Grants[0].MergeRef = ref
+		s.Grants[0].RefAllow = nil
+		if err := s.Validate(entries); err == nil {
+			t.Fatalf("merge_ref %q must be rejected", ref)
+		}
+	}
+	s = base()
+	s.Grants[0].MergeRef = MergeRefBeta
+	s.Grants[0].RefAllow = nil
+	s.Repo = "owner/*.git"
+	if err := s.Validate(entries); err == nil {
+		t.Fatal("merge_ref on a wildcard repo binding must be rejected")
+	}
+	s = base()
+	s.Grants[0].MergeRef = MergeRefBeta
+	s.Grants[0].RefAllow = nil
+	s.Grants[0].Force = true
+	if err := s.Validate(entries); err == nil {
+		t.Fatal("merge_ref with force must be rejected")
+	}
+	s = base()
+	s.Grants[0].MergeRef = MergeRefBeta
+	s.Grants[0].RefAllow = nil
+	s.Grants[0].Delete = true
+	if err := s.Validate(entries); err == nil {
+		t.Fatal("merge_ref with delete must be rejected")
+	}
+	s = base()
+	s.Grants[0].MergeRef = MergeRefBeta
+	s.Grants[0].RefAllow = nil
+	s.Grants[0].Ops = []string{OpFetch}
+	if err := s.Validate(entries); err == nil {
+		t.Fatal("merge_ref without push must be rejected")
 	}
 	s = base()
 	s.Grants[0].AllowIntegration = true

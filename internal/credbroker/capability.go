@@ -148,12 +148,20 @@ type Grant struct {
 	Force    bool     `json:"force"`
 	Delete   bool     `json:"delete"`
 
-	// AllowIntegration lifts the hard-coded protected-ref refusal for the exact
-	// integration refs named in RefAllow (for example refs/heads/beta or
-	// refs/heads/main). It defaults to false and is only accepted from the lease
-	// bootstrap path, so a dispatch or hand-written capability cannot turn it on.
-	// Exact refs only: a wildcard can never authorize a protected branch, and
-	// force/delete stay denied on every plane.
+	// MergeRef is the explicit merge/integration grant form. It binds the grant
+	// to exactly one integration ref (refs/heads/beta or the okx full-crawl ref
+	// refs/heads/crawl/full-20261126) and requires the capability to be bound to
+	// one exact repository (no wildcard). Merge permission is off by default;
+	// it is only present when the declaration spells this field out. Force and
+	// delete remain denied on every plane, and normal ref_allow scope is
+	// unchanged. MergeRef may be used with or without normal ref_allow patterns.
+	MergeRef string `json:"merge_ref,omitempty"`
+
+	// AllowIntegration is the legacy explicit flag for the same narrow merge
+	// grant. For compatibility it still works when RefAllow names exactly one
+	// allowed integration ref (beta or crawl/full-20261126) and the repo binding
+	// is exact; it can never grant main/master or more than one integration ref.
+	// It defaults to false and is only accepted from the lease bootstrap path.
 	AllowIntegration bool `json:"allow_integration,omitempty"`
 
 	// AI virtual-key scope (Stage2). Models is a whitelist (glob allowed).
@@ -220,13 +228,108 @@ type Capability struct {
 	TokensReserved int64 `json:"tokens_reserved,omitempty"`
 }
 
-// protectedPushRefs are refused for push no matter what a grant says. This is
-// deliberate defence in depth: even a wrongly issued grant cannot fast-forward
-// an integration branch.
+// protectedPushRefs are refused for push unless a grant carries an explicit
+// merge binding for that exact ref. main/master are never valid merge targets.
 var protectedPushRefs = []string{
 	"refs/heads/main",
 	"refs/heads/master",
 	"refs/heads/beta",
+}
+
+// Explicit merge/integration targets. The set is deliberately closed: beta for
+// the bridge repo and the okx full-crawl integration ref. A merge grant that
+// names any other ref is refused at issue/validation time and re-checked here.
+const (
+	MergeRefBeta         = "refs/heads/beta"
+	MergeRefOKXCrawlFull = "refs/heads/crawl/full-20261126"
+)
+
+func allowedMergeRef(ref string) bool {
+	return ref == MergeRefBeta || ref == MergeRefOKXCrawlFull
+}
+
+// mergeGrantTarget resolves the single integration ref a grant is explicitly
+// bound to. It returns an error for any ambiguous or disallowed binding so both
+// validation and the authorization gate fail closed.
+func mergeGrantTarget(g Grant) (string, bool, error) {
+	target := ""
+	seen := map[string]bool{}
+	consider := func(ref string) error {
+		ref = strings.TrimSpace(ref)
+		if ref == "" {
+			return nil
+		}
+		if !allowedMergeRef(ref) {
+			return fmt.Errorf("merge grant names disallowed integration ref %q", ref)
+		}
+		if seen[ref] {
+			return nil
+		}
+		seen[ref] = true
+		if target != "" && target != ref {
+			return fmt.Errorf("merge grant must bind exactly one integration ref (got %q and %q)", target, ref)
+		}
+		target = ref
+		return nil
+	}
+	if strings.TrimSpace(g.MergeRef) != "" {
+		if err := consider(g.MergeRef); err != nil {
+			return "", false, err
+		}
+	}
+	if g.AllowIntegration {
+		// Legacy form: the single integration ref is the exact entry in
+		// RefAllow. A protected ref in RefAllow without a valid merge target is
+		// refused here (main/master can never be a target).
+		for _, pat := range g.RefAllow {
+			p := strings.TrimSpace(pat)
+			if p == "" || strings.ContainsAny(p, "*?") {
+				continue
+			}
+			if allowedMergeRef(p) || protectedPush(p) {
+				if err := consider(p); err != nil {
+					return "", false, err
+				}
+			}
+		}
+	}
+	return target, target != "", nil
+}
+
+// grantAuditType returns the audit grant type and bound target ref for one
+// grant. Invalid merge shapes are reported as invalid rather than silently
+// treated as normal grants.
+func grantAuditType(g Grant) (string, string) {
+	target, has, err := mergeGrantTarget(g)
+	if err != nil {
+		return "invalid", ""
+	}
+	if has {
+		return "merge", target
+	}
+	return "standard", ""
+}
+
+// auditGrants returns the comma-joined grant type(s) and target ref(s) for a
+// capability's audit rows. Only policy coordinates are included.
+func (c *Capability) auditGrants() (string, string) {
+	if c == nil {
+		return "", ""
+	}
+	var types, targets []string
+	seenType, seenTarget := map[string]bool{}, map[string]bool{}
+	for _, g := range c.Grants {
+		k, t := grantAuditType(g)
+		if k != "" && !seenType[k] {
+			seenType[k] = true
+			types = append(types, k)
+		}
+		if t != "" && !seenTarget[t] {
+			seenTarget[t] = true
+			targets = append(targets, t)
+		}
+	}
+	return strings.Join(types, ","), strings.Join(targets, ",")
 }
 
 // protectedPush returns the hard-coded protected ref hit, if any.
@@ -444,10 +547,22 @@ func (c *Capability) Authorize(now time.Time, entry, repo, op, ref string) *Deni
 	if ref == "" {
 		return &Denial{Code: CodeBadRequest, Entry: entry, Op: op, Hint: "push without a ref"}
 	}
-	if protectedPush(ref) {
-		if !g.AllowIntegration || !exactRefIn(g.RefAllow, ref) {
-			return &Denial{Code: CodeProtectedRef, Entry: entry, Op: op, Scope: ref,
-				Hint: "integration branch is protected"}
+	target, hasMerge, mergeErr := mergeGrantTarget(*g)
+	if mergeErr != nil {
+		return &Denial{Code: CodeProtectedRef, Entry: entry, Op: op, Scope: ref,
+			Hint: "invalid merge grant binding"}
+	}
+	boundMerge := hasMerge && ref == target && allowedMergeRef(ref)
+	if protectedPush(ref) && !boundMerge {
+		return &Denial{Code: CodeProtectedRef, Entry: entry, Op: op, Scope: ref,
+			Hint: "integration branch is protected"}
+	}
+	if boundMerge {
+		// A merge grant is bound to one exact repository, never a wildcard
+		// binding. Re-check here so a malformed/old record cannot widen it.
+		if _, _, err := parseRepoBinding(c.Repo, false); err != nil {
+			return &Denial{Code: CodeRepoNotAllowed, Entry: entry, Op: op, Scope: repo,
+				Hint: "merge grant requires an exact repository binding"}
 		}
 	}
 	for _, pat := range g.RefDeny {
@@ -455,6 +570,9 @@ func (c *Capability) Authorize(now time.Time, entry, repo, op, ref string) *Deni
 			return &Denial{Code: CodeProtectedRef, Entry: entry, Op: op, Scope: ref,
 				Hint: "ref matches ref_deny"}
 		}
+	}
+	if boundMerge {
+		return nil
 	}
 	if !matchAnyRef(g.RefAllow, ref) {
 		return &Denial{Code: CodeScopeExceeded, Entry: entry, Op: op, Scope: ref,
