@@ -1016,6 +1016,72 @@ def relay_backend_port(
     return port, source
 
 
+def _positive_int_or_none(value: Any) -> int | None:
+    """正整数容量；空/布尔/0/负数/非法一律 None（未知），不冒充容量。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        out = int(float(value))
+    except (TypeError, ValueError):
+        return None
+    return out if out > 0 else None
+
+
+def relay_sessions_max(
+    rec: dict[str, Any],
+    cfg: Any,
+    *,
+    now: float = 0.0,
+    ports: dict[str, int] | None = None,
+) -> int | None:
+    """读该槽位 relay/执行端 ``/v1/health`` 的真实 ``max_sessions``。
+
+    这是执行端当前生效的动态/固定会话上限（真实容量来源）；端口/报文
+    拿不到或字段缺失一律返回 ``None``（未知），绝不回 0。
+    """
+    port, _source = relay_backend_port(rec, cfg, now=now, ports=ports)
+    if port <= 0:
+        return None
+    timeout_s = (
+        _as_float(getattr(cfg, "health_probe_timeout_s", DEFAULT_HEALTH_PROBE_TIMEOUT_S))
+        or DEFAULT_HEALTH_PROBE_TIMEOUT_S
+    )
+    _status, doc, _evidence = fetch_relay_health(HEALTH_PROBE_HOST, port, timeout_s)
+    if not isinstance(doc, dict):
+        return None
+    for key in ("max_sessions", "max_sessions_cap"):
+        cap = _positive_int_or_none(doc.get(key))
+        if cap is not None:
+            return cap
+    return None
+
+
+def policy_sessions_max(backend: str, *, directory: str | Path | None = None) -> int | None:
+    """从 relay 后端注册策略模板读该槽位声明的 ``sessions.max``。
+
+    策略目录缺失、无此 backend、字段缺失/非正数 → ``None``（未知）。
+    动态槽位（slot>=5，如 ``kaggle-<slug>-6``）回退到同账号 slot0 模板。
+    """
+    name = str(backend or "").strip()
+    if not name:
+        return None
+    try:
+        docs = kaggle_slot_backends.template_docs(directory)
+    except Exception:  # noqa: BLE001 — 模板不可读按未知处理
+        return None
+    doc = docs.get(name)
+    if not isinstance(doc, dict):
+        head, sep, tail = name.rpartition("-")
+        if sep and tail.isdigit():
+            candidate = docs.get(head)
+            if isinstance(candidate, dict):
+                doc = candidate
+    if not isinstance(doc, dict):
+        return None
+    sessions = doc.get("sessions") if isinstance(doc.get("sessions"), dict) else {}
+    return _positive_int_or_none(sessions.get("max"))
+
+
 def relay_session_count(
     rec: dict[str, Any],
     cfg: Any,
@@ -3630,28 +3696,92 @@ class KaggleLeaseController:
                     out[rec_id] = None
         return out
 
+    def _sessions_max_for(self, rec: dict[str, Any], display_name: str, now: float) -> int | None:
+        """该槽位会话容量（真实来源优先，全部未知返回 None，不造 0）。
+
+        优先级：执行端 ``/v1/health.max_sessions``（当前生效上限）>
+        relay 注册策略 ``sessions.max`` > 账号调度配置 ``max_concurrent``。
+        """
+        try:
+            cap = relay_sessions_max(rec, self.cfg, now=now)
+            if cap is not None:
+                return cap
+        except Exception:  # noqa: BLE001 — 探针失败不阻断发布，继续别的真实来源
+            pass
+        try:
+            cap = policy_sessions_max(display_name)
+            if cap is not None:
+                return cap
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            account = self._account(str(rec.get("account") or ""))
+            if account is not None:
+                cap = _positive_int_or_none(getattr(account, "max_concurrent", None))
+                if cap is not None:
+                    return cap
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+
+    def _sessions_max_map(
+        self, recs: list[dict[str, Any]], display_names: dict[str, str], now: float
+    ) -> dict[str, int | None]:
+        """并行算各槽位会话容量；单个探针/配置异常只让该槽为未知。"""
+        out: dict[str, int | None] = {}
+        if not recs:
+            return out
+        workers = min(8, len(recs))
+        with futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            jobs = {
+                pool.submit(
+                    self._sessions_max_for,
+                    rec,
+                    display_names.get(str(rec.get("id") or ""), ""),
+                    now,
+                ): str(rec.get("id") or "")
+                for rec in recs
+            }
+            for job, rec_id in jobs.items():
+                try:
+                    out[rec_id] = job.result()
+                except Exception:  # noqa: BLE001
+                    out[rec_id] = None
+        return out
+
     def _publish_provider_status(self, now: float) -> None:
         """统一发布 provider 状态 JSON（冻结契约）：best-effort，失败不影响租约。
 
         生命周期事件由快照差分生成（onboard/register/drain/offboard/health），
         并经契约日志行落 stderr；starts 日预算以 balance 形式呈现
         （amount=今日剩余次数，currency=starts）。health_ok 取自逐槽位 relay
-        ``/v1/health`` 探针（见 :meth:`_health_ok_for`）。
+        ``/v1/health`` 探针（见 :meth:`_health_ok_for`）；sessions.max 来自真实
+        容量来源，未知时发布 null（见 :meth:`_sessions_max_for`）。
         """
         try:
             recs = list(self.store.all())
             health_by_id = self._health_map(recs, now)
-            backends = []
+            display_by_id: dict[str, str] = {}
             for rec in recs:
                 account_slug = str(rec.get("account") or "")
                 slot = _as_int(rec.get("slot"), 0)
                 # 展示名按 slot 唯一：5 个槽位都注册为裸 kaggle（P1 要求），
                 # 但状态文档/日志要能逐槽位读。追踪键仍是 instance_id
                 # （= claim lease_id），provider_status 不会按 name 差分。
-                display_name = (
+                display_by_id[str(rec.get("id") or "")] = (
                     backend_name(account_slug, slot)
                     if account_slug
                     else str(rec.get("backend") or rec.get("id") or "")
+                )
+            sessions_max_by_id = self._sessions_max_map(recs, display_by_id, now)
+            backends = []
+            for rec in recs:
+                account_slug = str(rec.get("account") or "")
+                rec_id = str(rec.get("id") or "")
+                display_name = display_by_id.get(rec_id) or (
+                    backend_name(account_slug, _as_int(rec.get("slot"), 0))
+                    if account_slug
+                    else str(rec.get("backend") or rec_id)
                 )
                 balance = None
                 try:
@@ -3666,12 +3796,13 @@ class KaggleLeaseController:
                     active = self._session_count(rec)
                 except Exception:  # noqa: BLE001
                     active = None
-                health_ok = health_by_id.get(str(rec.get("id") or ""))
+                health_ok = health_by_id.get(rec_id)
+                sessions_max = sessions_max_by_id.get(rec_id)
                 backends.append({
                     "name": display_name,
                     "state": rec.get("status"),
                     "health_ok": health_ok,
-                    "sessions": {"active": active or 0, "max": 0},
+                    "sessions": {"active": active or 0, "max": sessions_max},
                     "lease": {
                         "role": rec.get("role") or "",
                         "expires_at": int(_as_float(rec.get("expires_at"))),

@@ -13,6 +13,9 @@
                    region, size, instance_id}],
        events: [{ts, event, backend, detail}]}
 
+  ``sessions.max`` 在容量未知时为 ``null``（不得以 0 冒充容量）；有真实
+  容量来源时才写正整数。
+
   可选扩展字段（向后兼容，bridge 解析时应忽略未知字段）：
   ``backends[].migration_gate``（resident 迁移门布尔值）、
   ``backends[].degraded`` / 顶层 ``stale`` / ``degraded``（聚合时由 admin
@@ -208,6 +211,9 @@ def normalize_backend(raw: Any, *, now: float | None = None) -> dict[str, Any] |
         sessions_raw.get("active", raw.get("sessions_active", raw.get("session_count")))
     )
     smax = _int_or_none(sessions_raw.get("max", raw.get("sessions_max", raw.get("max_sessions"))))
+    # 容量未知/旧发布方写 0：按契约上报 null，不能用 0 冒充真实容量。
+    if smax is not None and smax <= 0:
+        smax = None
 
     lease_raw = raw.get("lease") if isinstance(raw.get("lease"), dict) else None
     expires_at = _int_or_none((lease_raw or {}).get("expires_at", raw.get("expires_at")))
@@ -237,7 +243,7 @@ def normalize_backend(raw: Any, *, now: float | None = None) -> dict[str, Any] |
         "health_ok": health_ok,
         "load": _float_or_none(raw.get("load")),
         "mem_pct": _float_or_none(raw.get("mem_pct")),
-        "sessions": {"active": active or 0, "max": smax or 0},
+        "sessions": {"active": active or 0, "max": smax},
         "lease": lease,
         "balance": balance,
         "region": str(raw.get("region") or ""),
