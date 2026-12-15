@@ -71,6 +71,7 @@ func cmdRelay(args []string) {
 	tokenFile := fs.String("token-file", "", "共享密钥文件（优先于 -token-env）：每轮验签前重读，跟住 token 轮换")
 	maxConns := fs.Int("max-conns", relay.DefaultMaxConns, "每个后端端口的并发连接上限，超出回 503")
 	policyDir := fs.String("policy-dir", "", "执行端策略目录（热加载）：每份策略自动成为一条后端，加账号不用重启 relay")
+	backendsFile := fs.String("backends-file", os.Getenv("BRIDGE_CONFIG"), "backends.json 文件（热加载，与 -policy-dir 二选一）：文件变更防抖后同步后端表，加/删后端不用重启 relay；缺省取 BRIDGE_CONFIG")
 	policyRelayPort := fs.Int("policy-relay-port", 0, "只加载 listen.relay 等于该端口的策略：一条隧道一个 relay 进程")
 	policyRefresh := fs.Duration("policy-refresh", 2*time.Second, "策略目录重扫间隔；0 只在启动与注册时扫")
 	registerPaths := fs.String("register-paths", "", "额外注册路径（逗号分隔，如 /v1/tunnel/register-prized；默认路径始终注册）")
@@ -80,8 +81,11 @@ func cmdRelay(args []string) {
 	fs.Var(&specs, "backend", "后端 name=:port，可重复；shim 把对应 url 指向该端口")
 	fs.Parse(normalizeBoolFlags(args))
 
-	if len(specs) == 0 && *policyDir == "" {
-		log.Fatalf("至少需要一个 -backend name=:port 或 -policy-dir（否则无后端可挂载）")
+	if len(specs) == 0 && *policyDir == "" && *backendsFile == "" {
+		log.Fatalf("至少需要一个 -backend name=:port、-policy-dir 或 -backends-file（否则无后端可挂载）")
+	}
+	if *policyDir != "" && *backendsFile != "" {
+		log.Fatalf("-policy-dir 与 -backends-file 二选一：两者都是动态后端真相源，合并语义不明确，拒绝带病启动")
 	}
 	if *tokenPolicy && *policyDir == "" {
 		log.Fatalf("-token-policy 需要同时给 -policy-dir")
@@ -117,10 +121,15 @@ func cmdRelay(args []string) {
 		names = append(names, s.Name)
 	}
 	var policySource func() []relay.BackendSpec
+	var fileSource *relay.BackendsFileSource
 	if *policyDir != "" {
 		dir := normalizePolicyDir(*policyDir)
 		port := *policyRelayPort
 		policySource = func() []relay.BackendSpec { return policyBackends(dir, port) }
+	} else if *backendsFile != "" {
+		// backends.json 直配模式：文件是真相源，防抖+坏文件保旧表全在源里。
+		fileSource = relay.NewBackendsFileSource(*backendsFile, relay.BackendsFileOptions{Logf: log.Printf})
+		policySource = fileSource.Specs
 	}
 	rs := relay.New(relay.Config{
 		TokenSource: src, TokenSourceFor: srcFor, Backends: names, MaxConns: *maxConns,
@@ -155,9 +164,12 @@ func cmdRelay(args []string) {
 	}
 
 	if policySource != nil {
-		// 先同步一次：策略里已有的后端在对外服务前就位，避免启动瞬间的空窗。
+		if *backendsFile != "" {
+			fileSource.Prime() // 跳过防抖先读一版，启动瞬间不留空窗
+		}
+		// 先同步一次：策略/文件里已有的后端在对外服务前就位，避免启动瞬间的空窗。
 		if added, removed := rs.SyncBackends(); len(added) > 0 || len(removed) > 0 {
-			log.Printf("relay policy-dir=%s 初始同步: +%v -%v", *policyDir, added, removed)
+			log.Printf("relay 动态后端初始同步(policy-dir=%q backends-file=%q): +%v -%v", *policyDir, *backendsFile, added, removed)
 		}
 		if *policyRefresh > 0 {
 			go func() {
