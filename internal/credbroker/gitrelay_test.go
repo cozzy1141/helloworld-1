@@ -50,6 +50,29 @@ func TestParsePushCommands(t *testing.T) {
 	}
 }
 
+func TestParsePushCommandsShallowBoundary(t *testing.T) {
+	oidA := strings.Repeat("a", 40)
+	oidB := strings.Repeat("b", 40)
+	zero := strings.Repeat("0", 40)
+	body := pktLine("shallow "+oidB+"\n") +
+		pktLine(oidA+" "+zero+" refs/heads/fix/x\x00 report-status\n") +
+		"0000PACKDATA"
+	cmds, off, d := parsePushCommands([]byte(body))
+	if d != nil {
+		t.Fatalf("unexpected denial: %v", d)
+	}
+	if len(cmds) != 1 || cmds[0].Ref != "refs/heads/fix/x" {
+		t.Fatalf("unexpected commands: %+v", cmds)
+	}
+	if got := string([]byte(body)[off:]); got != "PACKDATA" {
+		t.Fatalf("pack offset wrong: %q", got)
+	}
+	bad := pktLine("shallow not-an-oid\n") + pktLine(oidA+" "+zero+" refs/heads/fix/x\n") + "0000"
+	if _, _, d := parsePushCommands([]byte(bad)); d == nil {
+		t.Fatal("malformed shallow boundary must be denied")
+	}
+}
+
 func TestParsePushCommandsRejectsGarbage(t *testing.T) {
 	cases := map[string]string{
 		"truncated header": "00",

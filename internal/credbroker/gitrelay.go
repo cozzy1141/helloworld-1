@@ -703,6 +703,25 @@ func parsePushCommands(body []byte) ([]pushCommand, int, *Denial) {
 		}
 		payload := body[i+4 : i+n]
 		i += n
+		if len(out) == 0 {
+			// A push from a shallow clone may announce its shallow boundary
+			// before the command list. These lines are not commands and are
+			// forwarded to upstream untouched; accept only a well-formed oid.
+			line := bytes.TrimRight(payload, "\r\n")
+			boundary := false
+			for _, prefix := range []string{"shallow ", "unshallow "} {
+				if rest, ok := bytes.CutPrefix(line, []byte(prefix)); ok {
+					if !isHexOID(string(rest)) {
+						return nil, 0, &Denial{Code: CodeBadRequest, Hint: "malformed shallow boundary"}
+					}
+					boundary = true
+					break
+				}
+			}
+			if boundary {
+				continue
+			}
+		}
 		if j := bytes.IndexByte(payload, 0); j >= 0 {
 			payload = payload[:j] // first command carries capabilities after NUL
 		}

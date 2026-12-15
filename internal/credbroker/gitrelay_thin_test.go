@@ -118,3 +118,27 @@ func TestE2EThinPackHistoricalBase(t *testing.T) {
 		t.Fatalf("upstream fix/history = %s, want %s", got, tip)
 	}
 }
+
+// TestE2EShallowClonePush covers ordinary pushes from a shallow lane clone.
+// Git announces the shallow boundary as pkt-lines before the command list;
+// those must not be mistaken for malformed commands, and the thin pack still
+// needs the ancestry mirror to resolve its base.
+func TestE2EShallowClonePush(t *testing.T) {
+	e := newE2E(t, defaultE2EGrants())
+
+	upstreamWork := filepath.Join(t.TempDir(), "upstream-shallow")
+	e.mustRun("", "clone", "-q", e.bare, upstreamWork)
+	e.commit(upstreamWork, "big.txt", thinTestContent("shallow-base"), "seed big file")
+	e.mustRun(upstreamWork, "push", "-q", "origin", "HEAD:refs/heads/main")
+
+	work := e.clone("shallow-work", "--depth=1")
+	e.mustRun(work, "checkout", "-q", "-b", "fix/shallow")
+	e.commit(work, "big.txt", thinTestContent("shallow-lane"), "shallow clone push")
+	tip := strings.TrimSpace(mustStdout(t, work, e, "rev-parse", "HEAD"))
+	if out, err := e.run(work, append(authArgs(e.token), "push", "-q", "origin", "HEAD:refs/heads/fix/shallow")...); err != nil {
+		t.Fatalf("push from shallow clone must succeed: %v\n%s", err, out)
+	}
+	if got := e.bareRev("refs/heads/fix/shallow"); got != tip {
+		t.Fatalf("upstream fix/shallow = %s, want %s", got, tip)
+	}
+}
