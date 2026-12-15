@@ -810,7 +810,6 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
     setGeneration(idleGeneration());
     setLastFailedGeneration(null);
     setSessionRev((value) => value + 1);
-    setPlusOpen(false);
     setDrawerOpen(false);
     if (options.notify) notify("已新建任务");
     window.setTimeout(() => document.getElementById("composer-input")?.focus(), 0);
@@ -1530,7 +1529,6 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
   // The empty state offers one concrete example; clicking it seeds the composer.
   const [composerSeed, setComposerSeed] = useState<{ text: string; nonce: number } | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [plusOpen, setPlusOpen] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
   // 「去配置」lands in the one field that unblocks sending: open the panel, then
   // scroll/focus/highlight the API key input instead of leaving the user to
@@ -1724,7 +1722,6 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
       // itself, in the capture phase). Dismissing the panels underneath here at
       // the same time would close layers the user never saw.
       if (searchOpen) return;
-      setPlusOpen(false);
       closeModelMenu();
       setDrawerOpen(false);
       setSidebarMenuOpen(false);
@@ -1735,11 +1732,10 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
     return () => document.removeEventListener("keydown", onKeyDown);
   }, [searchOpen, closeModelMenu]);
   useEffect(() => {
-    if (!plusOpen && !modelOpen && !sidebarMenuOpen && !rowMenuId) return;
+    if (!modelOpen && !sidebarMenuOpen && !rowMenuId) return;
     const onPointerDown = (event: PointerEvent | MouseEvent) => {
       const target = event.target;
       if (!(target instanceof Element)) return;
-      if (plusOpen && !target.closest(".oa-plus-wrap")) setPlusOpen(false);
       // The picker is portalled to <body>, so it is outside .oa-model-wrap.
       if (modelOpen && !target.closest(".oa-model-wrap") && !target.closest(".oa-model-menu-layer")) closeModelMenu();
       if (sidebarMenuOpen && !target.closest(".oa-overflow-wrap")) setSidebarMenuOpen(false);
@@ -1747,7 +1743,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
     };
     document.addEventListener("pointerdown", onPointerDown);
     return () => document.removeEventListener("pointerdown", onPointerDown);
-  }, [plusOpen, modelOpen, sidebarMenuOpen, rowMenuId, closeModelMenu]);
+  }, [modelOpen, sidebarMenuOpen, rowMenuId, closeModelMenu]);
 
   // The picker is anchored to the chip with viewport coordinates and portalled
   // out of the composer, so neither the composer dock's stacking context, the
@@ -1902,7 +1898,6 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
       className="oa-app"
       data-drawer-open={drawerOpen}
       data-right-open={rightOpen}
-      data-plus-open={plusOpen}
       data-right-full={rightFull}
       data-sidebar-collapsed={sidebarCollapsed}
       data-theme={theme}
@@ -2348,16 +2343,6 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
               </div>
             ) : null}
             <div className="oa-composer-tools">
-              <div className="oa-plus-wrap">
-                <button type="button" className="oa-round-tool" data-testid="composer-plus" aria-label="更多操作" onClick={() => setPlusOpen((value) => !value)}><AppIcon name="plus" size={17} /></button>
-                {plusOpen ? (
-                  <div className="oa-popover oa-plus-menu" data-testid="composer-plus-menu">
-                    <button type="button" data-testid="plus-new-task" onClick={startNewSession}>
-                      新建任务
-                    </button>
-                  </div>
-                ) : null}
-              </div>
               <div className="oa-model-wrap" ref={modelWrapRef}>
                 <button
                   type="button"
@@ -3170,16 +3155,10 @@ const OA_SHELL_CSS = `
 .oa-generation-stop { border: 1px solid var(--oa-warning-border,#c9bda0); background: var(--oa-warning-bg,#f1efe8); color: var(--oa-warning,#73613a); }
 .oa-generation-retry { border: 1px solid var(--oa-accent-border,#b5c1be); background: var(--oa-accent-bg,#e7eded); color: var(--oa-accent,#4f6f6a); }
 .oa-composer-tools { position: relative; display: flex; align-items: center; gap: 8px; padding: 6px 4px 2px; }
-.oa-round-tool { width: 32px; height: 32px; border-radius: 50%; border: 1px solid var(--oa-border,#d9d9d9); background: var(--oa-surface,#ffffff); font-size: 18px; line-height: 1; }
 .oa-composer-hint { flex: 1; color: var(--oa-text-muted,#5c5c5c); font-size: 12px; }
 .oa-model-btn { border: 1px solid var(--oa-border,#d9d9d9); border-radius: 999px; background: var(--oa-surface,#ffffff); padding: 4px 10px; font-size: 12px; color: var(--oa-text-secondary,#3d3d3d); }
 .oa-theme-toggle { flex: none; padding: 0; }
-.oa-plus-wrap, .oa-model-wrap { position: relative; }
-.oa-popover { position: absolute; bottom: calc(100% + 8px); z-index: 25; border: 1px solid var(--oa-border,#d9d9d9); border-radius: 12px; background: var(--oa-surface,#ffffff); box-shadow: 0 10px 30px rgba(0,0,0,.1); }
-.oa-plus-menu { left: 0; display: flex; flex-direction: column; min-width: 228px; padding: 6px; font-size: 13px; }
-.oa-plus-menu button { display: flex; flex-direction: column; gap: 2px; border: 0; border-radius: 8px; background: transparent; padding: 7px 8px; text-align: left; }
-.oa-plus-menu button:hover { background: var(--oa-surface-2,#ececec); }
-.oa-plus-menu small { color: var(--oa-text-muted,#5c5c5c); font-size: 11px; }
+.oa-model-wrap { position: relative; }
 
 
 .oa-right {
@@ -3328,9 +3307,6 @@ const OA_SHELL_CSS = `
 .oa-skeleton i:nth-child(3) { width: 48%; }
 @keyframes oa-pulse { 50% { opacity: .38; } }
 .oa-composer-tools { flex-wrap: nowrap; }
-.oa-plus-menu { bottom: auto; top: calc(100% + 8px); left: 0; min-width: 180px; }
-.oa-app[data-plus-open="true"] .oa-composer-dock { padding-bottom: 112px; }
-.oa-plus-menu button small { display: none; }
 .oa-model-btn { display: inline-flex; align-items: center; gap: 6px; max-width: 210px; overflow: hidden; white-space: nowrap; }
 .oa-model-btn .oa-model-btn-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .oa-model-btn svg { flex: none; }
