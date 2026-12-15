@@ -4,6 +4,15 @@
 目标：bridge `beta`（只推修复分支并合入 beta；不部署）
 Marker：`RELAY-STREAMDROP-ROOTCAUSE-0`
 
+## 当前状态（结算时）
+
+- 修复代码提交已推送：`557f8255af33f01c384879a63cbea3a33a998176`（本报告更新提交在其上）。
+- 本地已生成 beta 合并提交 `1ec2527`（第一父 `0037a68`、第二父 `557f825`），
+  但本 lane 的能力票对 `refs/heads/beta` 返回 HTTP 403；单推 beta、以及
+  “分支+beta 同一次 push”均被拒，远端 beta 仍为 `0037a68`。
+- 因此本报告结论中的代码/测试已完成；**beta 合并被凭据面阻塞**，需要
+  merge-capable lane 或重签带 `merge_ref=refs/heads/beta` 的能力票，见“新问题”。
+
 ## 结论
 
 正常请求完成不再产生 `RELAY-STREAM-DROP`，也不再计入 `StreamDrops()`。
@@ -80,7 +89,9 @@ relay 看到的终止原因只有 `remote-rst`，只能把常态和真实异常�
   `TestStreamTermReasons|TestStreamDropNormalCompletion...|TestStreamDropTunnelClosedPerStream|TestStreamDropHalfOpenUpWaitTimeout|TestStreamDropClassMapping|TestCloseDeliversPendingData|两个新旧互通用例`
   → tunnel/relay 均 PASS（10 轮）。
 - 竞态：`go test -race` 核心用例 → tunnel/relay 均 PASS。
-- 全仓 `go test ./...`：除下述既有并发 flake 外全部 `ok`。
+- 全仓 `go test ./...`（迁移前主机）：除下述既有并发 flake 外全部 `ok`。
+- 迁移到新主机后重放同一补丁，核心用例再次 PASS（tunnel/relay 均 `ok`）；
+  相关六包因多 lane 抢 CPU 在 7 分钟工具超时前未跑完，未记为失败。
 - `gofmt` 无输出；`go vet ./internal/tunnel ./internal/relay` 无输出（rc=0）。
 
 ## 新问题
@@ -105,3 +116,11 @@ relay 看到的终止原因只有 `remote-rst`，只能把常态和真实异常�
    `internal/server/TestOrphanScanSkipsFrozenSession` 在高负载下进程状态读成
    `R` 的既有环境 flake（新主机相关包全绿）。后续应把中断恢复所需的
    worktree/补丁落盘到租约内持久目录，减少迁移重放成本。
+6. **本 lane 缺 merge grant，beta 合并被拒（本次结算阻塞项）**：直接
+   `git push origin beta` 与 `git push origin beta fix/...` 都得到
+   `HTTP 403`，远端 beta 未变；能力票的 `ref_deny` 覆盖 beta，而
+   `merge_ref=refs/heads/beta` 只在 merge lane 的租约/派生票里签发。当前
+   部署的 broker 又不提供 `GET /v1/capability/self`（404），lane 无法自证
+   grant 坐标。需要二选一：由独立 merge lane 快进 beta 到 `1ec2527`，或
+   重签本 lane 能力票并显式加入 `merge_ref=refs/heads/beta`。这不是代码
+   回归，不能靠改本分支绕过（绕过 ref 保护会破坏凭据面边界）。
