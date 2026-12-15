@@ -71,6 +71,25 @@ DEFAULT_PI_PACKAGE = "@earendil-works/pi-coding-agent@1.8.0"
 DEFAULT_CODEX_ACP_PACKAGE = "@agentclientprotocol/codex-acp@2.12.0"
 DEFAULT_CODEX_ACP_PREFIX = "/work/codexacp"
 DEFAULT_NODE_VERSION = "22.14.0"
+
+#: Go 工具链单点定义（2026-12-15 EXECUTOR-GO-TOOLCHAIN-1808）：与 bridge 的
+#: go.mod 对齐——bridge 要求 go 1.27（见 reports/kaggle-register-name-fix-
+#: 20261210.md 租约本地实测 go1.27.5），此处 pin 该线已验证补丁 1.27.5。
+#: 两 arch 持官方 sha256（go.dev dl JSON 值，amd64 已按下载文件复核一致）。
+#: 防漂移契约：executor_lease.DEFAULT_GO_VERSION、根 Dockerfile 的
+#: ARG GO_VERSION、scripts/verify_go_toolchain.sh 的期望版本必须与此一致，
+#: tests/test_executor_go_toolchain_20261215.py 钉死四处；改版须同改四处
+#: 并更新两 arch sha（或传空 sha 经 build-arg/spec 关闭校验，不推荐）。
+#: 取舍（详见 reports/executor-go-toolchain-20261215.md）：docker/root 镜像
+#: 走镜像层（+283MB 解压体积，换启动零时延、版本随 digest 不可变）；
+#: vm-systemd/kernel-blocking/Colab 租约没有可烘的镜像，走 bootstrap
+#: 缓存安装到 /usr/local/lib/go<ver>（版本命中即跳过，同 VM 复用），
+#: 下载失败只降级告警不拖垮既有 units 装载。
+DEFAULT_GO_VERSION = "1.27.5"
+DEFAULT_GO_SHA256_AMD64 = "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91"
+DEFAULT_GO_SHA256_ARM64 = "6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb"
+GO_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
+GO_DOWNLOAD_BASE = "https://go.dev/dl"
 DEFAULT_SUSPEND_TTL = "2h"
 DEFAULT_ROOTS = "/work,/tmp"
 
@@ -80,6 +99,215 @@ PROVIDER_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 #: 执行端名（进 serve -name 与 unit 名）：字母/数字/_/. /-，与 executor_lease 同口径。
 SERVICE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+# —— chromium deps 预装（Playwright chromium install-deps 同源清单，五落点同值，见 tests/test_chromium_deps.py）——
+CHROMIUM_DEPS_LIBS = (
+    "libasound.so.2",
+    "libatk-1.0.so.0",
+    "libatk-bridge-2.0.so.0",
+    "libatspi.so.0",
+    "libcairo.so.2",
+    "libcups.so.2",
+    "libdbus-1.so.3",
+    "libdrm.so.2",
+    "libgbm.so.1",
+    "libgio-2.0.so.0",
+    "libglib-2.0.so.0",
+    "libgobject-2.0.so.0",
+    "libnspr4.so",
+    "libnss3.so",
+    "libnssutil3.so",
+    "libpango-1.0.so.0",
+    "libsmime3.so",
+    "libssl3.so",
+    "libX11.so.6",
+    "libXcomposite.so.1",
+    "libXdamage.so.1",
+    "libXext.so.6",
+    "libXfixes.so.3",
+    "libXrandr.so.2",
+    "libxcb.so.1",
+    "libxkbcommon.so.0",
+)
+CHROMIUM_DEPS_PACKAGES = (
+    "libasound2",
+    "libatk-bridge2.0-0",
+    "libatk1.0-0",
+    "libatspi2.0-0",
+    "libcairo2",
+    "libcups2",
+    "libdbus-1-3",
+    "libdrm2",
+    "libgbm1",
+    "libglib2.0-0",
+    "libnspr4",
+    "libnss3",
+    "libpango-1.0-0",
+    "libx11-6",
+    "libxcb1",
+    "libxcomposite1",
+    "libxdamage1",
+    "libxext6",
+    "libxfixes3",
+    "libxkbcommon0",
+    "libxrandr2",
+)
+CHROMIUM_DEPS_PACKAGES_T64 = (
+    "libasound2t64",
+    "libatk-bridge2.0-0t64",
+    "libatk1.0-0t64",
+    "libatspi2.0-0t64",
+    "libcairo2",
+    "libcups2t64",
+    "libdbus-1-3",
+    "libdrm2",
+    "libgbm1",
+    "libglib2.0-0t64",
+    "libnspr4",
+    "libnss3",
+    "libpango-1.0-0",
+    "libx11-6",
+    "libxcb1",
+    "libxcomposite1",
+    "libxdamage1",
+    "libxext6",
+    "libxfixes3",
+    "libxkbcommon0",
+    "libxrandr2",
+)
+
+_CHROMIUM_DEPS_PY_BODY = r'''
+def _chromium_deps_missing_libs():
+    try:
+        r = subprocess.run(["ldconfig", "-p"], capture_output=True, text=True, timeout=60)
+        out = (r.stdout or "") + (r.stderr or "")
+    except Exception:
+        out = ""
+    return [lib for lib in CHROMIUM_DEPS_LIBS if lib not in out]
+
+
+def _chromium_deps_fingerprint():
+    joined = "".join(x + "\n" for x in CHROMIUM_DEPS_LIBS + CHROMIUM_DEPS_PACKAGES + CHROMIUM_DEPS_PACKAGES_T64)
+    return hashlib.sha256(joined.encode()).hexdigest()
+
+
+def _chromium_deps_write_cache():
+    path = os.environ.get("BRIDGE_CHROMIUM_DEPS_CACHE", "/tmp/chromium-deps.sha256")
+    try:
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(path, "w") as f:
+            f.write(_chromium_deps_fingerprint() + "\n")
+    except OSError:
+        pass
+
+
+def ensure_chromium_deps():
+    # BRIDGE_CHROMIUM_DEPS=0 可关；全在则零 apt；缺失才整表 apt（先旧名、失败换 -t64），
+    # 失败日志带 rc + 尾部错误，仍缺则明确 missing:<libs> 不静默。
+    if os.environ.get("BRIDGE_CHROMIUM_DEPS") == "0":
+        return "disabled"
+    if not _chromium_deps_missing_libs():
+        _chromium_deps_write_cache()
+        return "cached:all-libs-present"
+    for label, pkgs in (("base", CHROMIUM_DEPS_PACKAGES), ("t64", CHROMIUM_DEPS_PACKAGES_T64)):
+        ok = True
+        for argv in (["apt-get", "update"], ["apt-get", "install", "-y", "--no-install-recommends"] + list(pkgs)):
+            try:
+                r = subprocess.run(argv, capture_output=True, text=True, timeout=900)
+                rc = r.returncode
+                tail = ((r.stderr or "") + (r.stdout or ""))[-500:]
+            except Exception as exc:
+                rc = -1
+                tail = "%s: %s" % (type(exc).__name__, exc)
+            if rc != 0:
+                print("chromium-deps apt %s failed rc=%s tail=%s" % (label, rc, tail.replace("\n", " ")), flush=True)
+                ok = False
+                break
+        if ok:
+            break
+    missing = _chromium_deps_missing_libs()
+    if not missing:
+        _chromium_deps_write_cache()
+        return "installed:all-libs-present"
+    return "missing:" + ",".join(missing)
+'''
+
+
+def _chromium_deps_python_block() -> str:
+    """生成 kernel-blocking 渲染内嵌的 ensure_chromium_deps python 块（与 colab/kaggle 同源）。"""
+    def _tup(name, vals):
+        return name + " = (\n" + "\n".join('    "%s",' % v for v in vals) + "\n)"
+    return (
+        "# —— chromium deps 预装（Playwright chromium install-deps 同源清单，五落点同值，见 tests/test_chromium_deps.py）——\n"
+        + _tup("CHROMIUM_DEPS_LIBS", CHROMIUM_DEPS_LIBS) + "\n"
+        + _tup("CHROMIUM_DEPS_PACKAGES", CHROMIUM_DEPS_PACKAGES) + "\n"
+        + _tup("CHROMIUM_DEPS_PACKAGES_T64", CHROMIUM_DEPS_PACKAGES_T64) + "\n"
+        + _CHROMIUM_DEPS_PY_BODY
+    )
+
+
+def _chromium_deps_bash_block() -> str:
+    """生成 vm-systemd 安装脚本内嵌的 bash 版 ensure_chromium_deps（清单取常量，禁手抄漂移）。"""
+    def _arr(name, vals):
+        return name + "=(\n" + "\n".join("'%s'" % v for v in vals) + "\n)"
+    return "\n".join([
+        "# __CHROMIUM_DEPS_BASH_BEGIN__",
+        _arr("CHROMIUM_DEPS_LIBS", CHROMIUM_DEPS_LIBS),
+        _arr("CHROMIUM_DEPS_PACKAGES", CHROMIUM_DEPS_PACKAGES),
+        _arr("CHROMIUM_DEPS_PACKAGES_T64", CHROMIUM_DEPS_PACKAGES_T64),
+        "ensure_chromium_deps() {",
+        '  if [ "${BRIDGE_CHROMIUM_DEPS:-1}" = "0" ]; then',
+        '    echo "__BRIDGE_CHROMIUM_DEPS__ disabled"',
+        "    return 0",
+        "  fi",
+        '  local _out _missing="" _lib _fp _cache _log _rc',
+        '  _cache="${BRIDGE_CHROMIUM_DEPS_CACHE:-/tmp/chromium-deps.sha256}"',
+        "  _out=$(ldconfig -p 2>/dev/null || true)",
+        '  for _lib in "${CHROMIUM_DEPS_LIBS[@]}"; do',
+        '    case "$_out" in',
+        '      *"$_lib"*) ;;',
+        '      *) _missing="${_missing:+$_missing,}$_lib" ;;',
+        "    esac",
+        "  done",
+        '  if [ -z "$_missing" ]; then',
+        "    _fp=$(printf '%s\\n' \"${CHROMIUM_DEPS_LIBS[@]}\" \"${CHROMIUM_DEPS_PACKAGES[@]}\" \"${CHROMIUM_DEPS_PACKAGES_T64[@]}\" | sha256sum | cut -d' ' -f1)",
+        '    mkdir -p "$(dirname "$_cache")"',
+        "    printf '%s\\n' \"$_fp\" > \"$_cache\" || true",
+        '    echo "__BRIDGE_CHROMIUM_DEPS__ cached:all-libs-present"',
+        "    return 0",
+        "  fi",
+        "  _log=$(mktemp)",
+        '  if apt-get update >>"$_log" 2>&1 && apt-get install -y --no-install-recommends "${CHROMIUM_DEPS_PACKAGES[@]}" >>"$_log" 2>&1; then',
+        "    :",
+        '  elif apt-get update >>"$_log" 2>&1 && apt-get install -y --no-install-recommends "${CHROMIUM_DEPS_PACKAGES_T64[@]}" >>"$_log" 2>&1; then',
+        "    :",
+        "  else",
+        "    _rc=$?",
+        "    echo \"chromium-deps apt failed rc=$_rc tail=$(tail -c 500 \"$_log\" | tr '\\n' ' ')\" >&2",
+        "  fi",
+        '  rm -f "$_log"',
+        "  _out=$(ldconfig -p 2>/dev/null || true)",
+        '  _missing=""',
+        '  for _lib in "${CHROMIUM_DEPS_LIBS[@]}"; do',
+        '    case "$_out" in',
+        '      *"$_lib"*) ;;',
+        '      *) _missing="${_missing:+$_missing,}$_lib" ;;',
+        "    esac",
+        "  done",
+        '  if [ -z "$_missing" ]; then',
+        "    _fp=$(printf '%s\\n' \"${CHROMIUM_DEPS_LIBS[@]}\" \"${CHROMIUM_DEPS_PACKAGES[@]}\" \"${CHROMIUM_DEPS_PACKAGES_T64[@]}\" | sha256sum | cut -d' ' -f1)",
+        '    mkdir -p "$(dirname "$_cache")"',
+        "    printf '%s\\n' \"$_fp\" > \"$_cache\" || true",
+        '    echo "__BRIDGE_CHROMIUM_DEPS__ installed:all-libs-present"',
+        "  else",
+        '    echo "__BRIDGE_CHROMIUM_DEPS__ missing:$_missing"',
+        "  fi",
+        "}",
+        "# __CHROMIUM_DEPS_BASH_END__",
+    ])
 
 
 def register_url(provider: str, base: str = DEFAULT_RELAY_BASE) -> str:
@@ -110,6 +338,21 @@ def pi_version_from_package(package: str) -> str:
     """
     m = re.search(r"@(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)$", str(package or "").strip())
     return m.group(1) if m else ""
+
+
+def validate_go_version(version: str) -> str:
+    """Go 版本白名单：只接受 X.Y.Z（渲染进 shell/python 模板，禁注入面）。"""
+    if not isinstance(version, str) or not GO_VERSION_RE.fullmatch(version):
+        raise ValueError(f"invalid go_version {version!r}: must match X.Y.Z")
+    return version
+
+
+def go_tarball_name(version: str, arch: str) -> str:
+    """官方 linux tarball 名：go1.27.5.linux-amd64.tar.gz（arch=amd64/arm64）。"""
+    validate_go_version(version)
+    if arch not in ("amd64", "arm64"):
+        raise ValueError(f"unsupported go arch {arch!r}: want amd64/arm64")
+    return f"go{version}.linux-{arch}.tar.gz"
 
 
 def codex_version_from_package(package: str) -> str:
@@ -178,6 +421,12 @@ class BootstrapSpec:
     bridge_bin: str = "/usr/local/bin/bridge"
     node_version: str = DEFAULT_NODE_VERSION
     node_sha256: str = ""
+    #: Go 工具链（单点 DEFAULT_GO_VERSION）。go_enabled=False 时三条渲染
+    #: 路径全不出 Go 段（docker 不装层、vm/kernel 不下载），行为回旧基线。
+    go_version: str = DEFAULT_GO_VERSION
+    go_enabled: bool = True
+    go_sha256_amd64: str = DEFAULT_GO_SHA256_AMD64
+    go_sha256_arm64: str = DEFAULT_GO_SHA256_ARM64
     artifacts_path: str = ""
     claim_url: str = ""
     claim_backend: str = ""
@@ -220,6 +469,11 @@ class BootstrapSpec:
             raise ValueError("nonce-claim token delivery requires claim_url (control-plane claim endpoint)")
         if self.bridge_sha256 and not _SHA256_RE.fullmatch(self.bridge_sha256.lower()):
             raise ValueError("bridge_sha256 must be 64 hex chars when set")
+        if self.go_enabled:
+            validate_go_version(self.go_version)
+            for _sha in (self.go_sha256_amd64, self.go_sha256_arm64):
+                if _sha and not _SHA256_RE.fullmatch(_sha.lower()):
+                    raise ValueError("go sha256 must be 64 hex chars when set")
         if not self.unit_name:
             self.unit_name = f"bridge-executor-{self.name}"
         validate_service_name(self.unit_name)
@@ -258,6 +512,8 @@ class BootstrapSpec:
             "bridge_sha256": self.bridge_sha256,
             "bridge_bin": self.bridge_bin,
             "node_version": self.node_version,
+            "go_version": self.go_version if self.go_enabled else "",
+            "go_enabled": bool(self.go_enabled),
             "claim_url": self.claim_url,
             "claim_backend": self.claim_backend,
             "env_file": self.env_file,
@@ -322,6 +578,10 @@ def _env_lines(spec: BootstrapSpec, token_value: str | None) -> list[str]:
         lines.append("# BRIDGE_TOKEN is claimed at boot via one-time nonce (see install script).")
     else:
         lines.append(f"BRIDGE_TOKEN={token_value if token_value is not None else ENV_TOKEN_PLACEHOLDER}")
+    if spec.go_enabled:
+        # GOTOOLCHAIN=local：租约里跑 go test 时不偷偷再下拉别的工具链版本
+        # （防漂移）；go.mod 高于 pin 时明确报错而非静默换版本。
+        lines.append("GOTOOLCHAIN=local")
     lines += [
         f"BRIDGE_RUNTIME_KIND={spec.provider}",
         f"BRIDGE_PROVIDER={spec.provider}",
@@ -489,6 +749,10 @@ def render_vm_systemd_install(
         f"BRIDGE_BIN={q(spec.bridge_bin)}",
         f"NODE_VERSION={q(spec.node_version)}",
         f"NODE_SHA256={q(spec.node_sha256)}",
+        f"GO_VERSION={q(spec.go_version)}",
+        f"GO_ENABLED={q('1' if spec.go_enabled else '0')}",
+        f"GO_SHA256_AMD64={q(spec.go_sha256_amd64)}",
+        f"GO_SHA256_ARM64={q(spec.go_sha256_arm64)}",
         f"ARTIFACT_CACHE={q(str(manifest.get('cache_dir') or ''))}",
         "",
         "echo \"bootstrap provider=$PROVIDER name=$NAME nonce_file=$NONCE_FILE delivery=$TOKEN_DELIVERY\"",
@@ -531,6 +795,46 @@ def render_vm_systemd_install(
         "  rm -rf \"$tmpdir\"",
         "}",
         "",
+        "install_go() {",
+        "  # Go 工具链（单点 GO_VERSION，与 bridge go.mod 的 1.27 线对齐）。",
+        "  # 缓存命中（版本一致）直接跳过；下载/校验失败只降级告警、继续装载",
+        "  # 既有 units——Go 不是 bridge serve 本身的运行依赖（同 kernel/colab 降级口径）。",
+        "  if [ \"$GO_ENABLED\" != \"1\" ]; then",
+        "    echo \"go toolchain: disabled\"",
+        "    return 0",
+        "  fi",
+        "  if command -v go >/dev/null 2>&1; then",
+        "    local have",
+        "    have=$(go version | awk '{print $3}')",
+        "    if [ \"$have\" = \"go${GO_VERSION}\" ]; then",
+        "      echo \"go toolchain: cached $(go version)\"",
+        "      return 0",
+        "    fi",
+        "  fi",
+        "  local arch tarball url tmpdir sha",
+        "  arch=$(uname -m)",
+        "  case \"$arch\" in",
+        "    x86_64) arch=amd64; sha=$GO_SHA256_AMD64 ;;",
+        "    aarch64|arm64) arch=arm64; sha=$GO_SHA256_ARM64 ;;",
+        "    *) echo \"go toolchain: unsupported arch $arch (degraded)\" >&2; return 0 ;;",
+        "  esac",
+        "  tarball=\"go${GO_VERSION}.linux-${arch}.tar.gz\"",
+        "  url=\"https://go.dev/dl/${tarball}\"",
+        "  tmpdir=$(mktemp -d)",
+        "  if ! curl -fsSL \"$url\" -o \"$tmpdir/$tarball\"; then",
+        "    echo \"go toolchain: download failed $url (degraded)\" >&2; rm -rf \"$tmpdir\"; return 0",
+        "  fi",
+        "  if [ -n \"$sha\" ] && ! printf '%s  %s\\n' \"$sha\" \"$tmpdir/$tarball\" | sha256sum -c - >/dev/null; then",
+        "    echo \"go toolchain: sha256 mismatch $tarball (degraded)\" >&2; rm -rf \"$tmpdir\"; return 0",
+        "  fi",
+        "  mkdir -p \"/usr/local/lib/go${GO_VERSION}\"",
+        "  tar -xzf \"$tmpdir/$tarball\" -C \"/usr/local/lib/go${GO_VERSION}\" --strip-components=1",
+        "  rm -rf \"$tmpdir\"",
+        "  ln -sfn \"/usr/local/lib/go${GO_VERSION}/bin/go\" /usr/local/bin/go",
+        "  ln -sfn \"/usr/local/lib/go${GO_VERSION}/bin/gofmt\" /usr/local/bin/gofmt",
+        "  echo \"go toolchain: installed $(go version)\"",
+        "}",
+        "",
         "install_pi() {",
         "  if [ \"$PI_ENABLED\" != \"1\" ]; then",
         "    return 0",
@@ -563,6 +867,8 @@ def render_vm_systemd_install(
         "    exit 1",
         "  fi",
         "}",
+        "",
+        _chromium_deps_bash_block(),
         "",
         "ensure_bridge() {",
         "  local tmp rc",
@@ -696,8 +1002,10 @@ def render_vm_systemd_install(
         "",
         "ensure_roots",
         "install_node",
+        "install_go",
         "install_pi",
         "install_codex_acp",
+        "ensure_chromium_deps",
         "ensure_bridge",
     ]
     for entry in _artifact_lines(manifest):
@@ -780,8 +1088,13 @@ CODEX_ACP_PACKAGE = @@CODEX_ACP_PACKAGE@@
 CODEX_ENABLED = @@CODEX_ENABLED@@
 CODEX_ACP_VERSION = @@CODEX_ACP_VERSION@@
 NODE_VERSION = @@NODE_VERSION@@
+GO_VERSION = @@GO_VERSION@@
+GO_ENABLED = @@GO_ENABLED@@
+GO_SHA256_AMD64 = @@GO_SHA256_AMD64@@
+GO_SHA256_ARM64 = @@GO_SHA256_ARM64@@
 ROOTS = @@ROOTS@@
 ARTIFACTS = @@ARTIFACTS@@
+@@CHROMIUM_DEPS_BLOCK@@
 ''' + _GIT_CRED_STAGE_TEMPLATE + _GIT_CRED_CAPABILITY_TEMPLATE + _BRIDGE_CRED_SHIMS_TEMPLATE + _STAGING_BUNDLE_TEMPLATE + r'''
 #: 渲染期覆盖 staging 根（空列表 = 不做 staging，见 BootstrapSpec.git_cred_stage_roots）。
 GIT_CRED_STAGE_ROOTS = @@GIT_CRED_STAGE_ROOTS@@
@@ -865,6 +1178,81 @@ def ensure_node():
     os.makedirs("/usr/local/lib", exist_ok=True)
     subprocess.run(["tar", "-xJf", dest, "-C", "/usr/local/lib"], check=True, timeout=300)
     return os.path.join(root, "bin", "node")
+
+
+def _go_version_of(path):
+    try:
+        r = subprocess.run([path, "version"], capture_output=True, text=True, timeout=30)
+    except Exception:
+        return ""
+    # go version go1.27.5 linux/amd64 -> 1.27.5
+    parts = (r.stdout or "").split()
+    for tok in parts:
+        if tok.startswith("go") and tok[2:].replace(".", "").isdigit():
+            return tok[2:]
+    return ""
+
+
+def ensure_go():
+    """Go 工具链单点版（GO_VERSION，与 bridge go.mod 1.27 线对齐）。
+
+    版本命中 /usr/local/lib/go<ver>/bin/go 直接缓存复用不重下；下载或
+    sha 校验失败只降级返回 unavailable:*，不拖垮 serve 与既有 units
+    （Go 不是 serve 运行依赖）。装好后 /usr/local/bin/go 软链 + 环境
+    GOTOOLCHAIN=local 防租约内静默换工具链版本漂移。
+    """
+    if not GO_ENABLED:
+        return "disabled"
+    want = GO_VERSION
+    install_bin = "/usr/local/lib/go%s/bin/go" % want
+    for cand in (shutil.which("go"), "/usr/local/bin/go", install_bin):
+        if cand and os.path.exists(cand) and _go_version_of(cand) == want:
+            if not os.path.lexists("/usr/local/bin/go"):
+                try:
+                    os.makedirs("/usr/local/bin", exist_ok=True)
+                    os.symlink(cand, "/usr/local/bin/go")
+                except OSError:
+                    pass
+            os.environ["GOTOOLCHAIN"] = "local"
+            return "cached:" + want
+    arch = {"x86_64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(os.uname().machine, "")
+    if not arch:
+        return "unavailable:unsupported-arch"
+    sha = GO_SHA256_AMD64 if arch == "amd64" else GO_SHA256_ARM64
+    tarball = "go%s.linux-%s.tar.gz" % (want, arch)
+    url = "https://go.dev/dl/" + tarball
+    tmp = "/tmp/" + tarball
+    try:
+        got = download(url, tmp)
+        if sha and got != sha:
+            return "unavailable:sha-mismatch"
+        os.makedirs(install_bin.rsplit("/bin/", 1)[0], exist_ok=True)
+        with tarfile.open(tmp, "r:gz") as tf:
+            for m in tf.getmembers():
+                rel = m.name.split("/", 1)[1] if "/" in m.name else ""
+                if not rel or rel.startswith(".."):
+                    continue
+                m.name = rel
+                tf.extract(m, install_bin.rsplit("/bin/", 1)[0])
+    except Exception as exc:
+        return "unavailable:" + type(exc).__name__
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+    if _go_version_of(install_bin) != want:
+        return "unavailable:version-mismatch"
+    try:
+        os.makedirs("/usr/local/bin", exist_ok=True)
+        os.symlink(install_bin, "/usr/local/bin/go.tmp-go")
+        os.replace("/usr/local/bin/go.tmp-go", "/usr/local/bin/go")
+        os.symlink(install_bin.rsplit("/bin/", 1)[0] + "/bin/gofmt", "/usr/local/bin/gofmt.tmp-go")
+        os.replace("/usr/local/bin/gofmt.tmp-go", "/usr/local/bin/gofmt")
+    except OSError:
+        pass
+    os.environ["GOTOOLCHAIN"] = "local"
+    return "installed:" + want
 
 
 def ensure_pi(node):
@@ -1069,9 +1457,12 @@ def main():
     if not staging_state["ready"]:
         raise SystemExit(1)
     node = ensure_node()
+    go_state = ensure_go()
+    print("__BRIDGE_GO__", go_state, flush=True)
     artifact_state = ensure_artifacts()
     pi_version = ensure_pi(node)
     codex_state = ensure_codex_acp(node)
+    print("__BRIDGE_CHROMIUM_DEPS__", ensure_chromium_deps(), flush=True)
     token, meta = load_token()
     if meta.get("tunnel"):
         for i, v in enumerate(ARGV):
@@ -1120,6 +1511,10 @@ if __name__ == "__main__":
         "CODEX_ENABLED": bool(spec.codex_enabled),
         "CODEX_ACP_VERSION": codex_version_from_package(spec.codex_package),
         "NODE_VERSION": spec.node_version,
+        "GO_VERSION": spec.go_version,
+        "GO_ENABLED": bool(spec.go_enabled),
+        "GO_SHA256_AMD64": spec.go_sha256_amd64,
+        "GO_SHA256_ARM64": spec.go_sha256_arm64,
         "ROOTS": spec.roots,
         "ARTIFACTS": artifacts,
         "GIT_CRED_STAGE_ROOTS": [str(r) for r in spec.git_cred_stage_roots],
@@ -1130,6 +1525,7 @@ if __name__ == "__main__":
     out = body
     for key, value in values.items():
         out = out.replace("@@%s@@" % key, repr(value))
+    out = out.replace("@@CHROMIUM_DEPS_BLOCK@@", _chromium_deps_python_block())
     return header + out.lstrip("\n")
 
 
@@ -1148,11 +1544,43 @@ def render_docker(spec: BootstrapSpec) -> dict[str, str]:
         if spec.codex_enabled
         else ""
     )
+    # Go 镜像层（docker 路径二选一取镜像层）：构建期装死、启动零下载，
+    # 版本随镜像 digest 不可漂移；构建失败即红，不降级（与 vm/kernel 的
+    # bootstrap 降级口径不同——镜像没有运行期再装的机会）。
+    # 版本单点 spec.go_version（默认 DEFAULT_GO_VERSION）；sha 双 arch 钉死。
+    go_line = ""
+    if spec.go_enabled:
+        go_line = (
+            "ARG GO_VERSION=" + spec.go_version + "\n"
+            "ARG GO_SHA256_AMD64=" + spec.go_sha256_amd64 + "\n"
+            "ARG GO_SHA256_ARM64=" + spec.go_sha256_arm64 + "\n"
+            "RUN set -eu; arch=\"$(uname -m)\"; "
+            "case \"$arch\" in x86_64) go_arch=amd64; go_sha=\"$GO_SHA256_AMD64\" ;; "
+            "aarch64|arm64) go_arch=arm64; go_sha=\"$GO_SHA256_ARM64\" ;; "
+            "*) echo \"unsupported arch: $arch\" >&2; exit 1 ;; esac; "
+            "tarball=\"go${GO_VERSION}.linux-${go_arch}.tar.gz\"; "
+            "curl -fsSL \"https://go.dev/dl/${tarball}\" -o \"/tmp/${tarball}\"; "
+            "if [ -n \"$go_sha\" ]; then echo \"$go_sha  /tmp/${tarball}\" | sha256sum -c -; fi; "
+            "mkdir -p \"/usr/local/lib/go${GO_VERSION}\"; "
+            "tar -xzf \"/tmp/${tarball}\" -C \"/usr/local/lib/go${GO_VERSION}\" --strip-components=1; "
+            "rm -f \"/tmp/${tarball}\"; "
+            "ln -sfn \"/usr/local/lib/go${GO_VERSION}/bin/go\" /usr/local/bin/go; "
+            "ln -sfn \"/usr/local/lib/go${GO_VERSION}/bin/gofmt\" /usr/local/bin/gofmt; "
+            "go version | grep -q \"go${GO_VERSION}\"\n"
+            "ENV GOTOOLCHAIN=local\n"
+        )
+    chromium_line = (
+        "RUN (apt-get update && apt-get install -y --no-install-recommends %s) "
+        "|| (apt-get update && apt-get install -y --no-install-recommends %s)\n"
+        % (" ".join(CHROMIUM_DEPS_PACKAGES), " ".join(CHROMIUM_DEPS_PACKAGES_T64))
+    )
     dockerfile = (
         "FROM node:%s-slim\n"
         "RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \\\n"
         " && rm -rf /var/lib/apt/lists/*\n"
-        "RUN npm install -g --prefix /usr/local %s\n"
+        + go_line
+        + "RUN npm install -g --prefix /usr/local %s\n"
+        "%s"
         "%s"
         "COPY bridge /usr/local/bin/bridge\n"
         "RUN chmod 0755 /usr/local/bin/bridge && mkdir -p %s\n"
@@ -1162,6 +1590,7 @@ def render_docker(spec: BootstrapSpec) -> dict[str, str]:
     ) % (
         spec.node_version.split(".")[0],
         shlex.quote(spec.pi_package),
+        chromium_line,
         codex_line,
         " ".join(shlex.quote(r.strip()) for r in spec.roots.split(",") if r.strip()),
     )

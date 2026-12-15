@@ -51,6 +51,37 @@ RUN apt-get update \
     && mkdir -p /app/results /home/colab/.config /home/colab/.local/state \
     && chown -R colab:colab /app /home/colab
 
+# Go 工具链（镜像层预装，EXECUTOR-GO-TOOLCHAIN-1808）：与 bridge go.mod 对齐
+# (要求 go 1.27)，pin 已验证补丁 1.27.5。版本单点在
+# harness/provider_bootstrap.py DEFAULT_GO_VERSION；此处 ARG 默认值、双 arch
+# sha、scripts/verify_go_toolchain.sh 期望版本四处必须一致，
+# tests/test_executor_go_toolchain_20261215.py 钉死防漂移（改版同改四处+sha）。
+# 取舍：选镜像层而非启动时 bootstrap 下载——tarball 68MB、解压后约 283MB
+# 烘进镜像（ghcr.io/stickland1101/colab-lab 体积增量可接受），换取租约/容器
+# 启动零下载时延、which go 立即可用、版本随镜像 digest 不可漂移；无镜像的
+# Colab/Kaggle kernel 与 vm-systemd 路径没有可烘的层，改走 bootstrap 缓存
+# 安装（provider_bootstrap.install_go / colab_templates.ensure_go，同版同 sha）。
+# GOTOOLCHAIN=local：租约内 go.mod 高于 pin 时明确报错，不静默拉新工具链。
+ARG GO_VERSION=1.27.5
+ARG GO_SHA256_AMD64=174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
+ARG GO_SHA256_ARM64=6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb
+RUN set -eu; arch="$(uname -m)"; \
+    case "$arch" in \
+      x86_64) go_arch=amd64; go_sha="$GO_SHA256_AMD64" ;; \
+      aarch64|arm64) go_arch=arm64; go_sha="$GO_SHA256_ARM64" ;; \
+      *) echo "unsupported arch: $arch" >&2; exit 1 ;; \
+    esac; \
+    tarball="go${GO_VERSION}.linux-${go_arch}.tar.gz"; \
+    curl -fsSL "https://go.dev/dl/${tarball}" -o "/tmp/${tarball}"; \
+    if [ -n "$go_sha" ]; then echo "$go_sha  /tmp/${tarball}" | sha256sum -c -; fi; \
+    mkdir -p "/usr/local/lib/go${GO_VERSION}"; \
+    tar -xzf "/tmp/${tarball}" -C "/usr/local/lib/go${GO_VERSION}" --strip-components=1; \
+    rm -f "/tmp/${tarball}"; \
+    ln -sfn "/usr/local/lib/go${GO_VERSION}/bin/go" /usr/local/bin/go; \
+    ln -sfn "/usr/local/lib/go${GO_VERSION}/bin/gofmt" /usr/local/bin/gofmt; \
+    go version | grep -q "go${GO_VERSION}"
+ENV GOTOOLCHAIN=local
+
 WORKDIR /app
 COPY requirements.txt pyproject.toml ./
 RUN pip install --no-cache-dir -r requirements.txt \

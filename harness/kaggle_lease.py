@@ -124,10 +124,18 @@ DEFAULT_SUCCESSOR_LEAD_ALERT_HORIZON_S = 4 * 3600
 #: 且该槽**无会话**时生效（健康租约默认不回收的语义不变：proactive_reclaim 默认
 #: False 时此开关无效，只保留 at_max_concurrent 告警）。
 DEFAULT_SUCCESSOR_LEAD_HANDOVER = True
-#: 5 槽 pushed 强制最小间隔（秒）：相邻两次 kernel 提交**至少** 30min，
-#: 即使相位门因 expiry_override 放行也不得连推（本批 05:07–05:31 24min 内连推 5 台 →
-#: 同 started/同 expires，零 stagger）。仅在 stagger_enabled 且多槽账号生效。
+#: 5 槽 pushed 强制最小间隔（秒）：相邻两次 kernel 提交的**硬底** 30min，
+#: 即使相位门因 expiry_override 在覆盖截止时刻放行也不得连推（本批
+#: 05:07–05:31 24min 内连推 5 台 → 同 started/同 expires，零 stagger）。
+#: 注意（2026-12-15 相位修复）：30min 只是紧急放行时的硬底，**不是**波次
+#: 阶梯间距——lead 波次与常态提交的相位间距是周期/槽数（见
+#: :func:`stagger_interval_s`，5 槽 queue≈5h 时 ≈3.4h）。仅在
+#: stagger_enabled 且多槽账号生效。
 DEFAULT_STAGGER_MIN_PUSH_GAP_S = 1800
+#: queue_latency 样本只收**已完成排队**（观测到 RUNNING/ACTIVE）的租约：
+#: 仍在排队的租约每个 tick 都把 elapsed 写进 queue_latency_s，那是删失下界
+#: 而非实测排队时长；排队超时退休的样本被 28800s 截断、真实值未知。两者进
+#: 入 p50/p95 会把 queue_est 与自适应 lead 系统性低估（2026-12-15 审计）。
 #: queue_latency 自适应样本窗口（秒）与最少样本数：样本不足时只用配置值。
 QUEUE_LATENCY_SAMPLE_WINDOW_S = 7 * 24 * 3600
 QUEUE_LATENCY_MIN_SAMPLES = 3
@@ -2369,7 +2377,11 @@ class KaggleLeaseController:
         # 2) QUEUED 超时 → 判 queue_timeout（attempt3：>69 分钟仍 QUEUED，health 503）。
         #    push->active 预算 8 分钟；15 分钟仍排不上就没必要继续等，直接接班。
         if rec.get("status") == LEASE_STARTING and status == "queued":
+            # 仍在排队：queue_latency_s 只是已流逝时间（删失样本），UI/审计可看
+            # 但绝不能进 p50/p95 样本池（见 _queue_latency_samples 的清洗）。
             rec["queue_latency_s"] = int(max(0.0, since_push))
+            rec["queue_latency_censored"] = True
+            rec["queue_completed"] = False
             survival_log.record(
                 "kaggle", rec.get("account") or "", rec["id"], survival_log.EVENT_QUEUED,
                 {"latency_s": rec["queue_latency_s"]}, ts=now,
@@ -2400,6 +2412,9 @@ class KaggleLeaseController:
             if _as_float(rec.get("activated_at")) <= 0:
                 rec["activated_at"] = int(now)
             rec["queue_latency_s"] = int(max(0.0, since_push))
+            # 观测到 RUNNING：排队已完成，这个 queue_latency_s 才是实测样本。
+            rec["queue_latency_censored"] = False
+            rec["queue_completed"] = True
             survival_log.record(
                 "kaggle", rec.get("account") or "", rec["id"], survival_log.EVENT_RUNNING,
                 {"queue_latency_s": rec["queue_latency_s"]}, ts=now,
@@ -2623,10 +2638,44 @@ class KaggleLeaseController:
                 return other, "account_live", coverage
         return None, "", coverage
 
+    @staticmethod
+    def _queue_sample_completed(rec: dict[str, Any]) -> bool:
+        """该租约的 queue_latency 是否是**已完成排队**的实测样本。
+
+        清洗口径（2026-12-15 审计）：
+
+        * 仍在排队（STARTING/queued）的 ``queue_latency_s`` 每个 tick 被覆写
+          成 elapsed——是真实排队时长的删失下界，混入会把 p50/p95 拉低，
+        进而低估 queue_est（相位变窄）与自适应 lead（触发太晚）；
+        * ``queue_timeout`` 退休租约的样本在超时上限（28800s）被截断，真实
+          排队更久、未知，同样是删失样本，不得进样本池；
+        * 只有观测到 RUNNING 并激活过（``activated_at``/``started_at``/
+          ``started`` 任一有值，或显式 ``queue_completed`` 且未标删失）的
+          租约，其 queue_latency 才是 push→RUNNING 的完整实测。
+        """
+        if rec.get("queue_latency_censored") or rec.get("queue_timeout"):
+            return False
+        if str(rec.get("lost_reason") or "") == "queue_timeout":
+            return False
+        if (
+            _as_float(rec.get("activated_at"), 0.0) > 0
+            or _as_float(rec.get("started_at"), 0.0) > 0
+            or _as_float(rec.get("started"), 0.0) > 0
+        ):
+            return True
+        return bool(rec.get("queue_completed"))
+
     def _queue_latency_samples(self, now: float, leases: list[dict[str, Any]]) -> list[float]:
-        """近期实测 queue_latency（成功启动的租约）样本，供自适应 lead 用。"""
+        """近期**已完成排队**的实测 queue_latency 样本（清洗后），供 lead/相位用。
+
+        仍在排队的 elapsed 与 queue_timeout 的截断值都在
+        :meth:`_queue_sample_completed` 里排除；样本不足时调用方回落保守
+        默认（5h），不会拿删失样本猜。
+        """
         out: list[float] = []
         for rec in leases:
+            if not self._queue_sample_completed(rec):
+                continue
             q = _as_float(rec.get("queue_latency_s"), 0.0)
             if q <= 0:
                 continue
@@ -2696,14 +2745,15 @@ class KaggleLeaseController:
            后续槽位仍由相位门按 interval 逐个拉开。
         3. 池全空（无 live，含 QUEUED）且显式开启 ``stagger_cold_start_batch``
            → 放行整批（reason=cold_start_batch_override，调用方必须写日志）。
-        4. ``expiry_override``（接班 lead 窗口内前代的 ``expires_at``）且「等相位
-           会丢覆盖」→ 放行（reason=expiry_override，见
-           ``_stagger_expiry_override_detail``）：错峰只在不危及 lead/覆盖的前提下延迟。
+        4. ``expiry_override``（接班 lead 窗口内前代锚点 ``drain_at``）：等相位会
+           丢覆盖时**等到覆盖截止时刻 ``deadline`` 才放行**
+           （reason=expiry_override，见 ``_stagger_expiry_override_detail``）；
+           deadline 之前仍是 phase_pace——错峰只在截止时刻后才为覆盖破例。
         5. 其余：``now >= 最近一次提交 + interval`` 才放行，否则 phase_pace。
         6. 硬底（2026-12-15）：不论 phase_due 还是 expiry_override，多槽账号
            ``now - last_push < stagger_min_push_gap_s``（默认 30min）→ 不放行
-           （reason=min_push_gap），保证 5 槽 pushed 至少隔 30min（不同
-           started/不同 expires）。
+           （reason=min_push_gap）。30min 只是紧急放行的硬底，常态间距是
+           上面的相位 ``interval``，不是 30min。
 
         返回 ``(allowed, detail)``；detail 含 ``next_allowed_at`` 与槽位相位
         ``phase_s = slot * interval``，供状态快照/扫描核验。
@@ -2760,6 +2810,10 @@ class KaggleLeaseController:
             expiry_override=expiry_override,
             detail=out,
             discretionary=discretionary,
+            account=account,
+            last_push=last_push,
+            interval=interval,
+            leases=rows,
         )
         if override is not None:
             out.update(override)
@@ -2792,8 +2846,10 @@ class KaggleLeaseController:
     ) -> dict[str, Any] | None:
         """5 槽 pushed 强制最小间隔闸门（≥30min）：命不命中都返回阻塞明细或 None。
 
-        这是比相位间隔更硬的底线：即使 ``expiry_override`` 为保覆盖而破相位，
-        也不得在同一 30min 内连推两个槽（否则同 started/同 expires，零 stagger）。
+        这是紧急放行（``expiry_override``，仅在覆盖截止时刻后触发）时的硬底：
+        即使为保覆盖而破相位，也不得在同一 30min 内连推两个槽。常态提交的
+        间距由相位门（interval，前置于本闸）保证，本闸只防止截止时刻后的
+        连推风暴。
         """
         if min_gap_s <= 0 or last_push <= 0:
             return None
@@ -2837,6 +2893,10 @@ class KaggleLeaseController:
         expiry_override: float | None,
         detail: dict[str, Any],
         discretionary: bool = False,
+        account: KaggleAccount | None = None,
+        last_push: float = 0.0,
+        interval: float = 0.0,
+        leases: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
         """相位门与接班覆盖的仲裁：等相位会不会把 lead/覆盖吃掉？
 
@@ -2852,9 +2912,18 @@ class KaggleLeaseController:
 
         * 强制推送（lead successor，``discretionary=False``）：最晚提交时刻
           ``deadline = anchor - queue_est - margin``（2026-12-15 起 anchor =
-          前代 ``drain_at``，旧版是 ``expires_at``）；若等到相位时刻 ``next_at``
-          已晚于它 → 现在就用（reason=expiry_override），并把被跳过的相位时刻
-          留给审计。
+          前代 ``drain_at``，旧版是 ``expires_at``）。若等到相位时刻
+          ``next_at`` 已晚于它 → **等到 deadline 本身才破相位**
+          （reason=expiry_override）：相位修复前这里在任何时刻都放行、只剩
+          30min 硬底挡，同步波的后继总能以 30min 间隔连推，下一代继续同相位
+          （synced-wave attractor）。改成「deadline 前不破相位、deadline 后
+          才紧急放行」后，波次的头部提交按相位间隔拉开，只有截止时刻已过、
+          等相位必然丢覆盖的槽才允许破相位跟进。且**一次破相位之后、到下
+          一个相位时刻之前不得再破**（最近一次提交本身是 override 时，后续
+          同样错过 deadline 的槽必须等相位）——否则波次尾部仍以 30min 连推、
+          每代把同一簇形态原样复制；改成至多一次后，尾部被推迟到下一个
+          相位，remaining 的间距逐代拉开、同步波被打破，并留被跳过的相位
+          时刻给审计。
         * 可选推送（``_ensure_pool`` 补空槽，``discretionary=True``）：不抢相位。
           若一个待接班的 active 的最晚提交时刻落在``现在~下一个相位``之间，
           就置 ``lead_reserved``把本相位让给 lead 推送（推进槽位，但相位间隔不被
@@ -2899,6 +2968,53 @@ class KaggleLeaseController:
         if next_at <= deadline:
             # 等一个相位仍能赶在前代到期前排上 → 相位优先，不破约束。
             return None
+        if now < deadline:
+            # 还没到最晚提交时刻：等相位虽会晚于 deadline，但现在破相位只会
+            # 把同步波以 30min 间隔原样复制到下一代。先按相位等（reason=
+            # phase_pace），到 deadline 那一刻仍未轮到才走下面的紧急放行。
+            return {
+                "allowed": False,
+                "reason": "phase_pace",
+                "next_allowed_at": int(math.ceil(deadline)),
+                "wait_s": int(math.ceil(deadline - now)),
+                "deferred_until_at": int(math.ceil(next_at)),
+                "anchor": "drain_at",
+                "anchor_at": int(expires_at),
+                "lead_deadline_at": int(deadline),
+                "lead_expires_at": int(expires_at),
+                "queue_est_s": int(queue_est),
+                "coverage_margin_s": int(margin),
+            }
+        # 一次破相位窗口：最近一次提交本身就是 override 的，后继槽即便同样已
+        # 过 deadline 也必须等到下一个相位时刻（phase_due 在门里另行放行），
+        # 不得连续破相位把同步波尾部以 30min 间隔整批推出去。
+        latest_override_at = 0.0
+        for row in leases or []:
+            if account is None or str(row.get("account") or "") != str(account.slug):
+                continue
+            latest_override_at = max(
+                latest_override_at,
+                _as_float(row.get("lead_successor_expiry_override_at"), 0.0),
+            )
+        if (
+            latest_override_at > 0
+            and latest_override_at >= last_push - 1
+            and now < last_push + interval
+        ):
+            return {
+                "allowed": False,
+                "reason": "phase_pace",
+                "next_allowed_at": int(math.ceil(last_push + interval)),
+                "wait_s": int(math.ceil(last_push + interval - now)),
+                "deferred_until_at": int(math.ceil(next_at)),
+                "anchor": "drain_at",
+                "anchor_at": int(expires_at),
+                "lead_deadline_at": int(deadline),
+                "lead_expires_at": int(expires_at),
+                "queue_est_s": int(queue_est),
+                "coverage_margin_s": int(margin),
+                "override_window_until_at": int(math.ceil(last_push + interval)),
+            }
         return {
             "allowed": True,
             "reason": "expiry_override",
@@ -3193,15 +3309,18 @@ class KaggleLeaseController:
         rec: dict[str, Any],
         now: float,
         leases: list[dict[str, Any]],
-        min_gap: int,
+        spacing_s: float,
     ) -> list[dict[str, Any]]:
         """同一“离场波次”里还没有 in-flight 后继的槽（用于算 pushed 阶梯）。
 
-        同批 5 槽 ``drain_at`` 相近（相距 <= 2×min_gap）→ 一次 lead 窗口要推 5 个，
-        触发窗口必须额外提前 ``min_gap*(n-1)``：否则第一个槽在 drain-4h 触发，
-        第 5 个槽被 30min 间隔串行化到 drain-2h（违反“drain 前 ≥4h push”）。
-        稳态错峰后相邻 drain 相距一个相位（>2×min_gap）→ 波次=1 → 阶梯=0，
-        与单槽行为完全一致。
+        波次的尺度是**一个相位间隔**（周期/槽数，5 槽 queue≈5h 时 ≈3.4h），
+        不是 30min 硬底：anchor 相距不超过一个相位的槽算同一波次，触发窗口
+        必须额外提前 ``interval*(n-1)``，让相位门能把这一波的提交按相位逐个
+        拉开（修复前用 min_gap 算阶梯，5 台只提前 2h、然后以 30min 间隔连推，
+        下一代 drain 仍相距 30min——同步波吸引子）。稳态错峰后相邻 drain
+        相距恰好一个相位、波次仍可能把相邻两槽算进去，但此时各自的 lead
+        窗口本就相差一个相位，阶梯=interval 正好让两者同 tick 到期触发、
+        由相位门串行，不改变稳态节奏。
         """
         account = str(rec.get("account") or "")
         anchor = self._lead_anchor_at(rec)
@@ -3212,12 +3331,37 @@ class KaggleLeaseController:
             if other.get("status") != LEASE_ACTIVE or other.get("draining"):
                 continue
             other_anchor = self._lead_anchor_at(other)
-            if other_anchor <= 0 or abs(other_anchor - anchor) > max(1, min_gap) * 2:
+            if other_anchor <= 0 or abs(other_anchor - anchor) > max(1.0, float(spacing_s)):
                 continue
             if self._live_successor(other, leases) is not None:
                 continue
             out.append(other)
         return out
+
+    def _lead_wave_spacing_s(
+        self, account: KaggleAccount | None, now: float, leases: list[dict[str, Any]]
+    ) -> float:
+        """lead 波次阶梯间距：错峰开启时用该账号相位间隔（周期/槽数）。
+
+        stagger 关闭/单槽账号回落 30min 硬底（门本身在这些情况下直接放行，
+        阶梯只影响触发提前量，保持旧行为不横生变数）。
+        """
+        if (
+            account is not None
+            and bool(getattr(self.cfg, "stagger_enabled", DEFAULT_STAGGER_ENABLED))
+            and _as_int(account.max_concurrent, 1) > 1
+        ):
+            interval, _detail = self._stagger_interval(account, now, leases)
+            return float(interval)
+        return float(
+            max(
+                0,
+                _as_int(
+                    getattr(self.cfg, "stagger_min_push_gap_s", DEFAULT_STAGGER_MIN_PUSH_GAP_S),
+                    DEFAULT_STAGGER_MIN_PUSH_GAP_S,
+                ),
+            )
+        )
 
     def _start_lead_successors(self, now: float) -> int:
         """前代进入 ``drain_at - now <= lead (+波次阶梯)`` 时提前 push successor。
@@ -3232,9 +3376,12 @@ class KaggleLeaseController:
           该槽无会话、``successor_lead_handover`` 未关 → 提前离场这个空闲前代腾票，
           同 tick 在其空出的槽 push successor（健康租约默认仍不回收：开关关闭时
           只打 ``at_max_concurrent`` 告警）；
-        * **5 槽 pushed 阶梯 ≥30min**：同波次 n 个无后继槽时触发窗口再提前
-          ``min_gap*(n-1)``；推送本身仍被 ``_stagger_gate`` 的 min_push_gap 硬闸
-          串行化，保证相邻 pushed ≥30min 且每个都 ≥lead 前发出。
+        * **波次阶梯按相位间隔**：同波次 n 个无后继槽时触发窗口再提前
+          ``interval*(n-1)``（interval=周期/槽数），推送由 ``_stagger_gate``
+          按相位串行（30min 只是覆盖截止后的硬底）；同步波的头部后继因此
+          按相位拉开、remaining 离散，而不是以 30min 间隔复制同步波。
+        * **先过相位门、再腾票交接**：handover 退休前代必须在门放行之后，
+          否则门挡住时前代已被退休、后继却没 push，纯白丢一个 active。
 
         约束（不得被提前推送打爆预算/并发）：
         * 同槽已有 live 后继（starting/active）→ **不重复推**；
@@ -3245,13 +3392,6 @@ class KaggleLeaseController:
         """
         leases = self.store.all()
         lead, _detail = self._effective_successor_lead_s(now, leases)
-        min_gap = max(
-            0,
-            _as_int(
-                getattr(self.cfg, "stagger_min_push_gap_s", DEFAULT_STAGGER_MIN_PUSH_GAP_S),
-                DEFAULT_STAGGER_MIN_PUSH_GAP_S,
-            ),
-        )
         started = 0
         # 先处理最早离场的 active（同批多槽时优先级稳定）。
         actives = sorted(
@@ -3275,8 +3415,10 @@ class KaggleLeaseController:
                 # 已有 starting/ready 后继：同槽不重复推（starts 预算保护）。
                 continue
             rows_now = self.store.all()
-            wave = self._lead_wave_pending(rec, now, rows_now, min_gap)
-            ladder = min_gap * max(0, len(wave) - 1)
+            wave_account = self._account(rec.get("account") or "")
+            spacing_s = self._lead_wave_spacing_s(wave_account, now, rows_now)
+            wave = self._lead_wave_pending(rec, now, rows_now, spacing_s)
+            ladder = spacing_s * max(0, len(wave) - 1)
             remaining = anchor - now
             if remaining > lead + ladder:
                 continue
@@ -3303,26 +3445,26 @@ class KaggleLeaseController:
             if reason:
                 self._alert_lead_short(rec, now, remaining, lead, reason)
                 continue
-            if handover_needed:
-                # 票满但前代无会话且 proactive_reclaim 开着：提前离场腾票。
-                prev_drain = _as_float(rec.get("drain_at"), 0.0)
-                self._retire(rec, "lead_handover_drain", now, lost=False)
-                rec["lead_handover_at"] = int(now)
-                rec["lead_handover_prev_drain_at"] = int(prev_drain)
-                rec["updated"] = now
-                self.store.upsert(rec)
-                _log(
-                    f"lead_handover_drain account={account.slug} slot={rec.get('slot')} "
-                    f"id={rec.get('id')} prev_drain_at={int(prev_drain)} now={int(now)}"
-                )
-            slot = 0
-            while slot < account.max_concurrent and self._holding(account, slot) is not None:
-                slot += 1
-            if slot >= account.max_concurrent:
-                self._alert_lead_short(rec, now, remaining, lead, "no_free_slot")
-                continue
+            # 先过相位门再腾票：门挡住（phase_pace/min_push_gap）时前代绝不能已
+            # 被 handover 退休——那会白丢一个 active 且后继还没 push。门的决定
+            # 只看 last_push/interval/deadline，不看槽是否空闲，故用前代槽位
+            # （handover 时）或第一个空槽做预演槽位即可。
+            prospective_slot = _as_int(rec.get("slot"), 0) if handover_needed else 0
+            if not handover_needed:
+                while (
+                    prospective_slot < account.max_concurrent
+                    and self._holding(account, prospective_slot) is not None
+                ):
+                    prospective_slot += 1
+                if prospective_slot >= account.max_concurrent:
+                    self._alert_lead_short(rec, now, remaining, lead, "no_free_slot")
+                    continue
             allowed, gate = self._stagger_gate(
-                account, slot, now, self.store.all(), expiry_override=anchor
+                account,
+                prospective_slot,
+                now,
+                self.store.all(),
+                expiry_override=anchor,
             )
             if not allowed:
                 if str(gate.get("reason") or "") == "min_push_gap":
@@ -3339,12 +3481,31 @@ class KaggleLeaseController:
                     rec["updated"] = now
                     self.store.upsert(rec)
                 self._stagger_log(
-                    f"wait:lead_successor:{account.slug}:{slot}",
-                    f"stagger_wait kind=lead_successor account={account.slug} slot={slot} "
+                    f"wait:lead_successor:{account.slug}:{prospective_slot}",
+                    f"stagger_wait kind=lead_successor account={account.slug} slot={prospective_slot} "
                     f"reason={gate.get('reason')} next_allowed_at={gate.get('next_allowed_at')} "
                     f"interval_s={gate.get('interval_s')}",
                     now,
                 )
+                continue
+            # 门已放行：现在才允许 handover 退休前代腾票（见上方预演注释）。
+            if handover_needed:
+                # 票满但前代无会话且 proactive_reclaim 开着：提前离场腾票。
+                prev_drain = _as_float(rec.get("drain_at"), 0.0)
+                self._retire(rec, "lead_handover_drain", now, lost=False)
+                rec["lead_handover_at"] = int(now)
+                rec["lead_handover_prev_drain_at"] = int(prev_drain)
+                rec["updated"] = now
+                self.store.upsert(rec)
+                _log(
+                    f"lead_handover_drain account={account.slug} slot={rec.get('slot')} "
+                    f"id={rec.get('id')} prev_drain_at={int(prev_drain)} now={int(now)}"
+                )
+            slot = prospective_slot
+            while slot < account.max_concurrent and self._holding(account, slot) is not None:
+                slot += 1
+            if slot >= account.max_concurrent:
+                self._alert_lead_short(rec, now, remaining, lead, "no_free_slot")
                 continue
             if str(gate.get("reason") or "") == "expiry_override":
                 # 相位门为保覆盖而让路：必须可审计（不静默破相位）。
@@ -3386,6 +3547,8 @@ class KaggleLeaseController:
             rec["lead_lead_s"] = int(lead)
             rec["lead_remaining_s"] = int(remaining)
             rec["lead_wave_slots"] = len(wave)
+            rec["lead_wave_interval_s"] = int(round(spacing_s))
+            rec["lead_wave_ladder_s"] = int(round(ladder))
             rec["lead_successor_attempts"] = 0
             rec["lead_successor_next_at"] = 0
             rec["updated"] = now

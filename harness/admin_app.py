@@ -527,6 +527,9 @@ class App:
         )
         if provider_status_dir:
             self.pools_paths.provider_status_dir = provider_status_dir
+            # 同一目录也是 colab.json 的发布目录（COLAB-PROVIDER-STATUS-0042）：
+            # 池聚合读取与 LeaseManager 发布共用一个 provider-status 目录。
+            self.lease_config.provider_status_dir = provider_status_dir
         self._pool_probe = pool_probe or pools.default_probe
         self._ensure_thread: threading.Thread | None = None
         self._worker: threading.Thread | None = None
@@ -5515,6 +5518,16 @@ def main(argv: list[str] | None = None) -> int:
         drive_data_remote=getattr(args, "drive_data_remote", None),
         drive_sync_state_path=getattr(args, "drive_sync_state", None),
     )
+    # provider-status canonical 目录（COLAB-PROVIDER-STATUS-0042）：colab.json
+    # 与 kaggle.json/modelscope.json 写同一个状态目录（config.state_dir()，
+    # 跟随 COLAB_LAB_STATE），LeaseManager 发布端同时双写 state_file 同级
+    # legacy 目录兼容 bridge 优先扫描。此前 colab 只写 legacy 目录，控制面
+    # canonical 目录恒无 colab.json、概览聚合不到 Colab。env
+    # COLAB_LAB_PROVIDER_STATUS_DIR 仍最高优先（发布端与池 resolve 共用）。
+    _lease_cfg = getattr(app.leases, "cfg", None)
+    if _lease_cfg is not None:
+        _lease_cfg.provider_status_dir = str(config.state_dir() / "provider-status")
+    app.pools_paths.provider_status_dir = str(config.state_dir() / "provider-status")
     # 热轮转控制器：默认读 ~/.config/colab-lab/rotation.json；文件不
     # 存在时控制器以 enabled=false 启动（dry-run + 写状态），不动租约。
     # 控制器起不来（例如状态目录不可写）不阻塞 admin 启动。

@@ -814,13 +814,37 @@ def units_evidence_payload(
     return payload
 
 
-def _persist_evidence_line(path: Path, line: str) -> bool:
-    """旁路落盘原始证据行；任何失败都不阻断 bootstrap（只返回 False）。"""
+def _persist_evidence_line(
+    path: Path, line: str, *, emit: Callable[[str], None] = print
+) -> tuple[bool, str]:
+    """旁路落盘原始证据行；失败不阻断 bootstrap，但必须上 stdout 告警。
+
+    与 ``_persist_evidence``（``evidence.json``）同一降级语义、同一告警
+    通道（``__EXECUTOR_EVIDENCE__``）：写失败时发一条
+    ``{"ok": false, "path": ..., "file": "evidence.line", "error": ...}``，
+    让只看 stdout 的租约侧当场可见，而不是事后只在 ``state.json`` 里发现
+    ``evidence_line_ok=false``（5249 实证）。成功不发告警行，避免既有
+    ``__EXECUTOR_EVIDENCE__`` 成功行语义被冲淡。
+
+    payload 边界：只带 ok/path/file/error（error 与 evidence.json 一样
+    截断到 180 字），**绝不带原始证据行内容**——那行含单元清单/sha 等，
+    告警通道只报“哪儿写坏了、为什么”，不回显、不重复落盘内容。
+    """
     try:
         _atomic_write_text(path, line + "\n")
-        return True
-    except Exception:  # noqa: BLE001 —— 证据旁路失败绝不冒泡
-        return False
+        return True, ""
+    except Exception as exc:  # noqa: BLE001 —— 证据旁路失败绝不冒泡
+        error = f"{type(exc).__name__}: {str(exc)[:180]}"
+        if emit is not None:
+            try:
+                emit(EVIDENCE_PERSIST_MARKER + " " + json.dumps(
+                    {"ok": False, "path": str(path),
+                     "file": EVIDENCE_LINE_FILE_NAME, "error": error},
+                    sort_keys=True,
+                ))
+            except Exception:  # noqa: BLE001 —— emit 本身也可能坏（管道断开）
+                pass
+        return False, error
 
 
 def _persist_evidence(
@@ -1187,7 +1211,9 @@ class ExecutorLoader:
             evidence_line=evidence_line,
         )
         evidence_ok, evidence_error = _persist_evidence(evidence_path, evidence, emit=emit)
-        evidence_line_ok = _persist_evidence_line(evidence_line_path, evidence_line)
+        evidence_line_ok, evidence_line_error = _persist_evidence_line(
+            evidence_line_path, evidence_line, emit=emit
+        )
         state = {
             "version": 1,
             "profile": selected["name"],
@@ -1210,6 +1236,8 @@ class ExecutorLoader:
         }
         if not evidence_ok:
             state["evidence_error"] = evidence_error
+        if not evidence_line_ok:
+            state["evidence_line_error"] = evidence_line_error
         _atomic_write_text(state_file, json.dumps(state, indent=2, sort_keys=True) + "\n")
         emit(evidence_line)
         emit(CACHE_EVIDENCE_MARKER + " " + json.dumps(cache_summary, sort_keys=True))
@@ -1236,6 +1264,7 @@ class ExecutorLoader:
             "evidence_ok": bool(evidence_ok),
             "evidence_line_path": str(evidence_line_path),
             "evidence_line_ok": bool(evidence_line_ok),
+            "evidence_line_error": evidence_line_error,
         }
 
     def _evidence_doc(

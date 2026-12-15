@@ -4559,6 +4559,7 @@ class RotationController:
         if list_failed or not self.config.enabled:
             # dry-run：只记录 plan、写状态，不动租约、不写 proxy 控制文件。
             self._write_state(now, plan, unmapped, executed=False)
+            self._publish_provider_status_periodic()
             return plan
         # 死租约先摘 proxy，再执行本轮计划；不依赖后续 load 探测。
         self._prune_dead_proxy_targets(rows, now)
@@ -4579,7 +4580,23 @@ class RotationController:
         except Exception:  # noqa: BLE001 — 刷新失败时保留 plan 快照
             pass
         self._write_state(now, plan, unmapped, executed=True)
+        self._publish_provider_status_periodic()
         return plan
+
+    def _publish_provider_status_periodic(self) -> None:
+        """让 LeaseManager 周期刷新 provider-status/colab.json（0042）。
+
+        FakeLeaseManager 等替身没有该方法时 getattr 跳过；真实现内部
+        节流且永不抛——这里再兜一层，发布失败绝不拖垮 tick。空池/无
+        变更时靠这条周期路径保持 colab.json 新鲜（120s stale 窗口）。
+        """
+        pub = getattr(self.lease_manager, "publish_provider_status", None)
+        if not callable(pub):
+            return
+        try:
+            pub()
+        except Exception:  # noqa: BLE001 — 发布失败不拖垮 tick
+            logger.warning("provider status periodic publish failed", exc_info=True)
 
     def _execute(
         self,

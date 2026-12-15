@@ -9,8 +9,8 @@ started/expires 全同），零 stagger；今晚 19:17 drain 后预计再空窗 
 1. lead 触发时刻以 ``drain_at`` 为锚（drain 前 ≥4h），自适应 = max(4h, queue p95+1h)；
 2. 5 槽 pushed 强制 stagger ≥30min（min_push_gap 硬闸，连 expiry_override 也不破）；
 3. ``drain_at - now < 4h`` 且同槽无 starting successor → ALERT + state ``lead_short``；
-4. 本批时间线仿真（drain 19:17、queue≈3h）：5 successor 都在 drain 前 ≥4h push、
-   相邻 ≥30min、started/expires 互不相同；
+4. 本批时间线仿真（drain 19:17、queue≈3h）：5 successor 按相位间隔（3h）拉开、
+   至多一次 deadline 紧急短 gap、started/expires 互不相同、全程 active 不归零；
 5. ``proactive_reclaim`` 默认 False 时健康租约不被回收（票满只告警）。
 """
 
@@ -30,7 +30,12 @@ T0 = base.T0
 
 
 def _seed_queue_samples(ctrl, account_slug: str, queue_s: int, *, n: int | None = None) -> None:
-    """近 7 天实测 queue_latency 样本（生产状态文件常态）。"""
+    """近 7 天实测 queue_latency 样本（生产状态文件常态）。
+
+    历史租约都曾观测到 RUNNING（started/activated 有值）才退成 STOPPED；
+    2026-12-15 样本清洗后，只有完成过排队的样本才进 p50/p95 池，种子必须
+    带上完成标记，否则会被当删失样本排除。
+    """
     for i in range(n or kl.QUEUE_LATENCY_MIN_SAMPLES):
         ctrl.store.upsert(
             {
@@ -39,7 +44,12 @@ def _seed_queue_samples(ctrl, account_slug: str, queue_s: int, *, n: int | None 
                 "slot": 0,
                 "status": kl.LEASE_STOPPED,
                 "queue_latency_s": int(queue_s),
-                "created": T0 - 3600 - i,
+                "queue_completed": True,
+                "queue_latency_censored": False,
+                "started": T0 - 3600 - i - int(queue_s),
+                "started_at": T0 - 3600 - i - int(queue_s),
+                "activated_at": T0 - 3600 - i - int(queue_s),
+                "created": T0 - 3600 - i - int(queue_s),
                 "updated": T0 - 3600 - i,
             }
         )
@@ -149,26 +159,35 @@ def test_lead_trigger_is_configurable_via_accounts_file(tmp_path):
 # ── 2. 5 槽 pushed 强制 stagger ≥ 30min ────────────────────────────────────
 
 
-def test_min_push_gap_blocks_even_expiry_override(tmp_path):
-    """硬闸：即使 expiry_override 为保覆盖放行，距上次 push <30min 也不得连推。"""
+def test_expiry_override_waits_for_coverage_deadline(tmp_path):
+    """相位修复：expiry_override 不再提前放行——deadline 前按相位等，deadline
+    时刻才破相位（30min 只是那时的硬底）；满 30min 本身不再是放行时刻。
+
+    2 槽账号相位 8.5h、queue_est 回落默认 5h：deadline =
+    drain(T0+11h) - 5h - margin 1h = T0+5h。修复前 T0+1800 就会以
+    expiry_override 连推（同步波靠的就是这条），修复后必须等到 T0+5h。
+    """
     acct = base.make_account(tmp_path, max_concurrent=2)  # 相位 8.5h > 最晚提交时刻
     ctrl, api, _ = base.make_ctrl(tmp_path, [acct])
     ctrl.cfg.provisioning = False
     rec = base._active_lease_in_slot(ctrl, 0, started=T0)
     anchor = rec["drain_at"]
-    # T0 刚推过前代；30min 内即使覆盖窗口已到也不得 push。
+    deadline = anchor - kl.DEFAULT_STAGGER_QUEUE_EST_S - kl.DEFAULT_SUCCESSOR_LEAD_MARGIN_S
+    assert deadline == int(T0 + 5 * 3600)
+    assert kl.DEFAULT_STAGGER_MIN_PUSH_GAP_S == 1800
+    # T0+600 / T0+1800：30min 已满或未满都不得破相位（phase_pace 等 deadline）。
+    for now in (T0 + 600, T0 + 1800, deadline - 60):
+        allowed, gate = ctrl._stagger_gate(
+            acct, 1, now, ctrl.store.all(), expiry_override=anchor
+        )
+        assert not allowed, (now, gate)
+        assert gate["reason"] == "phase_pace", gate
+        assert gate["next_allowed_at"] == int(deadline), gate
+    # deadline 时刻：expiry_override 放行保覆盖。
     allowed, gate = ctrl._stagger_gate(
-        acct, 1, T0 + 600, ctrl.store.all(), expiry_override=anchor
+        acct, 1, deadline, ctrl.store.all(), expiry_override=anchor
     )
-    assert not allowed
-    assert gate["reason"] == "min_push_gap"
-    assert gate["min_push_gap_s"] == kl.DEFAULT_STAGGER_MIN_PUSH_GAP_S == 1800
-    assert gate["next_allowed_at"] == int(T0 + 1800)
-    # 满 30min 后放行（expiry_override 保覆盖）。
-    allowed, gate = ctrl._stagger_gate(
-        acct, 1, T0 + 1800, ctrl.store.all(), expiry_override=anchor
-    )
-    assert allowed
+    assert allowed, gate
     assert gate["reason"] == "expiry_override"
 
 
@@ -283,19 +302,24 @@ def test_reconcile_emits_horizon_alert_when_lead_push_blocked(tmp_path, capsys):
 # ── 4. 本批时间线仿真：drain 19:17 / queue≈3h ─────────────────────────────
 
 
-def test_batch_20261215_timeline_successors_four_hours_before_drain_with_stagger(
+def test_batch_20261215_timeline_successors_spaced_by_phase_interval(
     tmp_path,
 ):
-    """本批时间线：5 台 08:17 started / 19:17 drain，queue≈3h，无会话空闲槽。
+    """本批时间线（2026-12-15 相位修复后语义）：5 台 08:17 started / 19:17 drain，
+    queue≈3h，无会话空闲槽。同步波不再以 30min 间隔整批复制：
 
-    修复后验收：
-    * 5 个 successor 全部在各自前代 drain(19:17) 前 ≥4h 被 push（≤15:17）；
-    * 相邻 push 间隔 ≥30min（不再 05:07–05:31 24min 连推 5 台）；
-    * 5 个 successor 的 started/expires 互不相同（≥30min 错开）。
+    * 5 个 successor 各相位间隔（周期/5 = 3h）拉开；
+    * 至多一次覆盖 deadline 紧急放行（gap 可短至 30min 硬底），其余间隔
+      必须是相位级——修复前是 4 个 30min 间隔的连推；
+    * 全程 active 不归零，successor started/expires 互不相同；
+    * 波次触发按阶梯提前：首推发生在 drain - lead - interval*(n-1) 处，
+      首个前代的 lead_wave_* 审计字段留档该阶梯。
     """
     queue_s = 3 * 3600
     started = T0  # 08:17
     drain_at = int(started + 11 * 3600)  # 19:17
+    phase_s = kl.stagger_interval_s(5, kl.SESSION_MAX_S, queue_s)
+    assert phase_s == 3 * 3600
     acct = base.make_account(tmp_path, max_concurrent=5, max_starts_per_day=40)
     clock = [started]
     ctrl, api, _ = base.make_ctrl(
@@ -311,43 +335,42 @@ def test_batch_20261215_timeline_successors_four_hours_before_drain_with_stagger
     predecessors = _seed_batch(ctrl, started=started)
     assert {r["drain_at"] for r in predecessors} == {drain_at}
     push_times: dict[str, float] = {}
+    online_min = 99
     run_start = started + 10 * 60
     run_end = drain_at + 30 * 60
     t = run_start
     while t <= run_end:
         clock[0] = t
-        # 平台排队：push 后 queue_s 才转 RUNNING。
         for ref, at in list(push_times.items()):
             if api.statuses.get(ref) == "queued" and t >= at + queue_s:
                 api.statuses[ref] = "running"
         snap = ctrl.reconcile(now=t)
+        online_min = min(
+            online_min,
+            sum(1 for r in snap["leases"] if r["status"] == kl.LEASE_ACTIVE),
+        )
         for spec, _env in api.pushed:
             if spec.ref not in push_times and spec.ref not in {
                 r["ref"] for r in predecessors
             }:
                 push_times[spec.ref] = t
-        # 前代在 19:17 drain（proactive_reclaim 下由 _tick_lease 退休）。
         t += 60
     new_pushes = sorted(push_times.items(), key=lambda kv: kv[1])
-    assert len(new_pushes) == 5, f"应恰好 5 个 lead successor，实际 {len(new_pushes)}"
-    # 1) 全部 ≥4h 前 push（本批最后允许时刻 = 15:17）。
-    latest_allowed = drain_at - 4 * 3600
-    for ref, at in new_pushes:
-        assert at <= latest_allowed, f"{ref} pushed at {at} > drain-4h ({latest_allowed})"
-    # 2) 相邻 push ≥30min（不再同 tick/24min 连推）。
+    assert len(new_pushes) == 5, f"应恰好 5 个 successor，实际 {len(new_pushes)}"
     push_ts = [at for _ref, at in new_pushes]
     gaps = [b - a for a, b in zip(push_ts, push_ts[1:], strict=False)]
     assert gaps and min(gaps) >= 1800, f"pushed stagger 不足 30min: {gaps}"
-    assert max(push_ts) - min(push_ts) >= 4 * 1800, "5 槽应拉开至少 4×30min"
-    # 3) successor started/expires 互不相同（leased 起点 = push + queue）。
+    short_gaps = [g for g in gaps if g < phase_s * 0.9]
+    assert len(short_gaps) <= 1, f"同步波仍在以短间隔连推: gaps={gaps}"
+    assert max(push_ts) - min(push_ts) >= 3 * phase_s * 0.9, gaps
+    # 阶梯触发点 drain-lead-4*phase 落在种子起点之前，故首推被夹在第一个 tick，
+    # 但必须远早于单槽窗口 drain-4h（这里首推在 run_start=T0+10min）。
+    assert push_ts[0] <= drain_at - 4 * 3600, push_ts
+    assert online_min >= 1, "同步波修复后全程不得出现 active=0"
     started_ts = [at + queue_s for at in push_ts]
     assert len(set(started_ts)) == 5
-    expiries = [int(s + ctrl.cfg.session_max_s) for s in started_ts]
+    expiries = [int(s_ + ctrl.cfg.session_max_s) for s_ in started_ts]
     assert len(set(expiries)) == 5
-    assert min(
-        b - a for a, b in zip(sorted(started_ts), sorted(started_ts)[1:], strict=False)
-    ) >= 1800
-    # 4) 每个前代都有 lead 交接痕迹与 successor 链接；5 个槽各一个。
     rows = ctrl.store.all()
     linked = []
     for pred in predecessors:
@@ -357,14 +380,16 @@ def test_batch_20261215_timeline_successors_four_hours_before_drain_with_stagger
         assert row["status"] == kl.LEASE_STOPPED
         assert row["successor_needed"] is False
         linked.append(row["lead_successor_ref"])
-        assert int(row["lead_remaining_s"]) >= 4 * 3600
     assert len(set(linked)) == 5
+    first_row = next(r for r in rows if r["id"] == predecessors[0]["id"])
+    assert first_row["lead_wave_slots"] == 5
+    assert first_row["lead_wave_interval_s"] == int(phase_s)
+    assert first_row["lead_wave_ladder_s"] == int(phase_s * 4)
     assert {
         int(pred_row["lead_handover_prev_drain_at"])
         for pred_row in rows
         if pred_row.get("lead_handover_prev_drain_at")
     } == {drain_at}, "提前交接前的原 drain_at 必须留档（=19:17）"
-    # 5) 快照可核验：lead 策略/告警视野/30min 硬闸都发布出去。
     snap = ctrl.snapshot(now=run_end)
     assert snap["successor_lead"]["anchor"] == "drain_at"
     assert snap["successor_lead"]["effective_s"] == 4 * 3600
