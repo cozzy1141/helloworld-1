@@ -631,6 +631,11 @@ Schema：
 {
   "version": 1,
   "updated": 1795300000,
+  "gitcred_capability": {
+    "window_s": 3600, "failures_1h": 0,
+    "last_failure_at": 0, "last_failure_reason": "",
+    "alert": false
+  },
   "leases": [
     {"backend": "colab-a", "account": "primary", "id": "61bc...",
      "status": "active", "role": "active", "draining": false,
@@ -639,6 +644,10 @@ Schema：
   ]
 }
 ```
+
+顶层 `gitcred_capability` 是可选观测块（capability 模式 bootstrap 失败告警）：
+所有时间戳均为 int64 秒；`alert=true` 表示近 1h 至少一次 capability 失败。
+bridge 读取时可忽略未知顶层字段；没有租约时该块仍可能出现。
 
 ### 7.2 调度器
 

@@ -23,6 +23,7 @@ sys.path.insert(0, str(ROOT / "harness"))
 
 import executor_lease as el  # noqa: E402
 import gitcred_capability as gc  # noqa: E402
+import lease_health as lh  # noqa: E402
 import provider_bootstrap as pb  # noqa: E402
 import scheduler as sch  # noqa: E402
 
@@ -329,6 +330,107 @@ class CapabilityModeTest(unittest.TestCase):
             self.mgr.create("primary", async_=False)
         self.assertEqual(ctx.exception.error_code, gc.CAPABILITY_MISSING_CODE)
         self.assertIn("BRIDGE_CRED_URL", str(ctx.exception))
+
+    # —— 可观测告警：近 1h capability bootstrap 失败计数/state/health ——
+
+    def test_create_precheck_failure_counts_and_exposes_alert(self):
+        public = self.base / "public.json"
+        mgr = self._manager(state_file=str(public))
+        os.environ[gc.CAPABILITY_ENV] = "1"
+        # 缺七值：create 预检就 fail-closed，不 allocate、不产生租约记录。
+        for expected in (1, 2):
+            with self.assertRaises(el.GitCredCapabilityMissing):
+                mgr.create("primary", async_=False)
+            doc = json.loads(public.read_text())
+            cap = doc["gitcred_capability"]
+            self.assertEqual(doc["leases"], [])
+            self.assertEqual(cap["failures_1h"], expected)
+            self.assertTrue(cap["alert"])
+            self.assertIsInstance(cap["last_failure_at"], int)
+            self.assertGreater(cap["last_failure_at"], 0)
+            self.assertIn("git_credentials_capability_missing", cap["last_failure_reason"])
+            self.assertIn("BRIDGE_CRED_URL", cap["last_failure_reason"])
+            # 公开 state/health 都不含任何凭据值（这里本来就没有值，只断言结构）。
+            health = lh.summarize(doc, now=cap["last_failure_at"] + 1)
+            self.assertEqual(health["status"], "none")
+            self.assertEqual(health["gitcred_capability"]["failures_1h"], expected)
+            self.assertTrue(health["gitcred_capability"]["alert"])
+            self.assertEqual(
+                health["gitcred_capability"]["last_failure_at"],
+                cap["last_failure_at"],
+            )
+        self.assertEqual(self.rt.allocate_calls, [])
+        # 内部状态库同样持久化，admin 重启后窗口不丢。
+        internal = self.store.gitcred_capability_failures()
+        self.assertEqual(len(internal["events"]), 2)
+        fresh = self._manager(state_file=str(public))
+        restored = fresh._gitcred_capability_failures.snapshot(fresh.now())
+        self.assertEqual(restored["failures_1h"], 2)
+        self.assertTrue(restored["alert"])
+
+    def test_bootstrap_injection_failure_counts_once_and_marks_failed(self):
+        public = self.base / "public.json"
+        os.environ[gc.CAPABILITY_ENV] = "1"
+        os.environ.update(CRED_ENV)
+        real_execute = self.rt.execute_code
+
+        def execute_code(*args, **kwargs):
+            code = args[3] if len(args) > 3 else kwargs.get("code", "")
+            if CAPABILITY_MARKER in code:
+                return "", "RuntimeError: cred-git-helper missing", 1
+            return real_execute(*args, **kwargs)
+
+        mgr = self._manager(state_file=str(public))
+        # _manager 只透传 cfg_kw 给 LeaseConfig；这里直接替换远端执行面。
+        mgr.execute_code = execute_code
+        rec = mgr.create("primary", async_=False)
+        self.assertEqual(rec["status"], el.LEASE_FAILED)
+        self.assertTrue(self.rt.allocate_calls, "应已 allocate 后才在注入处失败")
+        doc = json.loads(public.read_text())
+        cap = doc["gitcred_capability"]
+        # 一次 bootstrap 只计一次；不因 create 预检 / 注入内层日志重复计数。
+        self.assertEqual(cap["failures_1h"], 1)
+        self.assertTrue(cap["alert"])
+        self.assertIn("git_credentials_capability_unavailable", cap["last_failure_reason"])
+        self.assertNotIn(CRED_ENV["BRIDGE_CRED_TOKEN"], json.dumps(doc))
+
+    def test_capability_failure_window_expires_after_one_hour(self):
+        win = el.GitCredCapabilityFailureWindow()
+        first = win.note_failure("git_credentials_capability_missing: 缺少 X", 1000.0)
+        self.assertEqual(first["failures_1h"], 1)
+        self.assertTrue(first["alert"])
+        # 恰好 1h 算过期；last_* 保留最近一次供排障。
+        expired = win.snapshot(1000.0 + el.GITCRED_CAPABILITY_ALERT_WINDOW_S)
+        self.assertEqual(expired["failures_1h"], 0)
+        self.assertFalse(expired["alert"])
+        self.assertEqual(expired["last_failure_at"], 1000)
+        self.assertIn("缺少 X", expired["last_failure_reason"])
+        # 新失败重新进窗。
+        again = win.note_failure("git_credentials_capability_invalid: bad URL", 4601.0)
+        self.assertEqual(again["failures_1h"], 1)
+        self.assertTrue(again["alert"])
+
+    def test_health_without_capability_block_keeps_legacy_shape(self):
+        self.assertEqual(lh.summarize({"leases": []}, now=1.0), {"status": "none"})
+
+    def test_health_expires_stale_state_window(self):
+        doc = {
+            "leases": [],
+            "gitcred_capability": {
+                "window_s": 3600,
+                "failures_1h": 1,
+                "last_failure_at": 1000,
+                "last_failure_reason": "git_credentials_capability_missing: X",
+                "alert": True,
+            },
+        }
+        fresh = lh.summarize(doc, now=1000 + 3599)
+        self.assertTrue(fresh["gitcred_capability"]["alert"])
+        stale = lh.summarize(doc, now=1000 + 3600)
+        self.assertEqual(stale["gitcred_capability"]["failures_1h"], 0)
+        self.assertFalse(stale["gitcred_capability"]["alert"])
+        self.assertEqual(stale["gitcred_capability"]["last_failure_at"], 1000)
+        self.assertIn("missing", stale["gitcred_capability"]["last_failure_reason"])
 
     def test_config_field_turns_mode_on_without_env(self):
         cfg = el.LeaseConfig(gitcred_capability=True)

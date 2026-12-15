@@ -75,3 +75,8 @@ python3 harness/lease_health.py [state-file]
 `{"status": "unreadable", ...}` 并返回 1。字段：
 `lease_id / status / remaining_s / degraded / probe_failures / last_probe_at /
 last_error / lost_reason / rotation / rotated_from / endpoint / account`。
+公开 state 带 `gitcred_capability` 时，摘要并列输出同名字段块：
+`window_s`（3600）/ `failures_1h` / `last_failure_at`（int 秒）/
+`last_failure_reason` / `alert`（`failures_1h >= 1`）。即使 `status=none`
+也会输出该块，外部告警直接判 `gitcred_capability.alert`；无该字段的旧
+state 文件保持原输出不变。
