@@ -34,6 +34,10 @@
 //     盯住"还在读、但不再应答"的假活连接。
 //   - 写有 deadline：WriteTimeout 内写不出去同样关闭隧道，一条卡死的 TCP
 //     不会把所有流一起憋住。
+//   - 写走队列：单写 goroutine 按优先级取帧——PING/PONG 永远优先于数据帧，
+//     数据帧按流轮询（round-robin），一条流的洪泛既不会饿死控制帧，也不会
+//     饿死其他流；发送方只入队（本流队列满时回压在本流内），不再持有写锁
+//     等 TCP，读循环回 PONG 也不再被写卡住。
 //   - 流有生命周期：Close/RST 之后立刻从表里移除，长连接不会越跑越胖。
 //   - 接收缓冲有上限（v2）：发送方超过授信即被复位，慢消费者拖不垮内存。
 //
@@ -89,6 +93,9 @@ const (
 	DefaultReadTimeout   = 45 * time.Second
 	DefaultWriteTimeout  = 15 * time.Second
 	DefaultAcceptBacklog = 256
+	// DefaultWriteQueuePerStream 是每条流在写队列中最多积压的帧数（每帧至多
+	// MaxPayload 字节）。超限时该流的 Write 阻塞在回压上，只影响自己这一条流。
+	DefaultWriteQueuePerStream = 128
 )
 
 var (
@@ -121,6 +128,9 @@ type Options struct {
 	WriteTimeout time.Duration
 	// AcceptBacklog 是待 Accept 的流队列长度。
 	AcceptBacklog int
+	// WriteQueuePerStream 是每条流写队列的帧数上限；零值取
+	// DefaultWriteQueuePerStream。仅限制回压点，不改变线协议。
+	WriteQueuePerStream int
 }
 
 func (o Options) withDefaults() Options {
@@ -142,6 +152,9 @@ func (o Options) withDefaults() Options {
 	if o.AcceptBacklog <= 0 {
 		o.AcceptBacklog = DefaultAcceptBacklog
 	}
+	if o.WriteQueuePerStream <= 0 {
+		o.WriteQueuePerStream = DefaultWriteQueuePerStream
+	}
 	return o
 }
 
@@ -157,16 +170,46 @@ type Stats struct {
 	V2        bool
 }
 
+// wsConn 是 Mux 对底层连接的全部需求。*websocket.Conn 天然满足；
+// 测试用假连接注入"写缓慢"场景即可（见 writequeue_test.go）。
+type wsConn interface {
+	ReadMessage() (messageType int, p []byte, err error)
+	WriteMessage(messageType int, data []byte) error
+	SetReadDeadline(t time.Time) error
+	SetWriteDeadline(t time.Time) error
+	SetReadLimit(limit int64)
+	Close() error
+}
+
+// outFrame 是写队列中的一帧，已拼好整条 WS 消息。
+type outFrame struct {
+	t       byte
+	id      uint32
+	buf     []byte
+	payload int     // DATA 负载字节数（bytesOut 统计用）
+	bp      *[]byte // framePool 句柄，写完后归还
+}
+
 // Mux 是一条 WebSocket 上的多路复用器。
 //
 // gorilla/websocket 要求同一连接同一时刻只有一个 reader 和一个 writer：
-// 读在 readLoop 单 goroutine，写由 writeMu 串行化。
+// 读在 readLoop 单 goroutine，写在 writeLoop 单 goroutine（从写队列取帧）。
+// 此前所有 goroutine 直接抢 writeMu 同步写整帧：任一流的写卡在 TCP 上
+// （最长 WriteTimeout）就把全部流与 PING/PONG 一起堵住，PONG 被拖过
+// PongTimeout 后整条隧道被误判失联。现在发送方只入队：PING/PONG 走高优先
+// 队列，数据帧按流轮询，控制帧至多等一帧在途写。
 type Mux struct {
-	conn     *websocket.Conn
+	conn     wsConn
 	isServer bool // true: 被动 Accept 流（执行端）；false: 主动 Open 流（relay）
 	opt      Options
 
-	writeMu sync.Mutex
+	// 写队列：wmu 保护以下全部字段；wakeCh 每次状态变化时被关闭重建（广播唤醒）。
+	wmu     sync.Mutex
+	wakeCh  chan struct{}
+	hiQ     []outFrame            // PING/PONG 高优先队列（无流归属，永远先取）
+	dataQ   map[uint32][]outFrame // 每流待发帧（OPEN/DATA/EOF/RST/WINDOW 保持同流顺序）
+	ready   []uint32              // 有待发帧的流，轮询顺序
+	inReady map[uint32]bool       // 流是否已在 ready 中（去重）
 
 	mu      sync.Mutex
 	streams map[uint32]*Stream
@@ -201,6 +244,10 @@ func New(conn *websocket.Conn, isServer bool) *Mux {
 
 // NewWithOptions 包装一条已建立的 WS 连接。
 func NewWithOptions(conn *websocket.Conn, isServer bool, opt Options) *Mux {
+	return newMux(conn, isServer, opt)
+}
+
+func newMux(conn wsConn, isServer bool, opt Options) *Mux {
 	opt = opt.withDefaults()
 	m := &Mux{
 		conn:     conn,
@@ -210,9 +257,13 @@ func NewWithOptions(conn *websocket.Conn, isServer bool, opt Options) *Mux {
 		nextID:   1,
 		acceptQ:  make(chan *Stream, opt.AcceptBacklog),
 		done:     make(chan struct{}),
+		wakeCh:   make(chan struct{}),
+		dataQ:    make(map[uint32][]outFrame),
+		inReady:  make(map[uint32]bool),
 	}
 	conn.SetReadLimit(maxMessage)
 	go m.readLoop()
+	go m.writeLoop()
 	go m.pingLoop()
 	if opt.V2 {
 		go m.pongWatchLoop()
@@ -225,36 +276,148 @@ var framePool = sync.Pool{New: func() any {
 	return &b
 }}
 
-// send 写出一帧。任何写失败（含超时）都意味着这条隧道不再可信，直接关闭。
+// wakeLocked 广播唤醒所有在写队列上等待的 goroutine。调用方须持有 wmu。
+func (m *Mux) wakeLocked() {
+	close(m.wakeCh)
+	m.wakeCh = make(chan struct{})
+}
+
+// send 把一帧入队后立即返回；真正的写由 writeLoop 串行完成。
+//
+//   - PING/PONG 进高优先队列：下一帧被取走的就是它（至多等一帧在途写），
+//     不再与各流的数据帧抢写锁，pong 超时不再被单流写卡死级联放大。
+//   - 其余帧（OPEN/DATA/EOF/RST/WINDOW）进该流的队列并保持同流顺序：
+//     EOF/RST 不会越过排在它前面的 DATA 先到对端，既有"先送达再关"语义不变。
+//   - 本流队列满（WriteQueuePerStream 帧）时只阻塞调用方这一条 goroutine，
+//     回压不外溢到其他流与控制帧；隧道关闭时立即以 ErrClosed 返回。
+//
+// 返回 nil 只代表已入队；底层写失败沿用既有语义由 writeLoop 关闭整条隧道，
+// 调用方随后在下一次读写中感知到 ErrClosed。
 func (m *Mux) send(t byte, id uint32, payload []byte) error {
-	select {
-	case <-m.done:
-		return ErrClosed
-	default:
-	}
 	bp := framePool.Get().(*[]byte)
 	buf := append((*bp)[:0], t, 0, 0, 0, 0)
 	binary.BigEndian.PutUint32(buf[1:headerLen], id)
 	buf = append(buf, payload...)
-
-	m.writeMu.Lock()
-	_ = m.conn.SetWriteDeadline(time.Now().Add(m.opt.WriteTimeout))
-	err := m.conn.WriteMessage(websocket.BinaryMessage, buf)
-	m.writeMu.Unlock()
-
-	if cap(buf) <= headerLen+MaxPayload {
-		*bp = buf
-		framePool.Put(bp)
+	f := outFrame{t: t, id: id, buf: buf, payload: len(payload), bp: bp}
+	if t != framePing && t != framePong && cap(buf) > headerLen+MaxPayload {
+		f.bp = nil // 超限帧不回池，writeLoop 不归还
 	}
-	if err != nil {
-		m.closeWith(err)
+
+	m.wmu.Lock()
+	if t == framePing || t == framePong {
+		m.hiQ = append(m.hiQ, f)
+		m.wakeLocked()
+		m.wmu.Unlock()
+		return nil
+	}
+	for len(m.dataQ[id]) >= m.opt.WriteQueuePerStream {
+		ch := m.wakeCh
+		m.wmu.Unlock()
+		select {
+		case <-ch:
+		case <-m.done:
+			if f.bp != nil {
+				*f.bp = f.buf
+				framePool.Put(f.bp)
+			}
+			return ErrClosed
+		}
+		m.wmu.Lock()
+	}
+	select {
+	case <-m.done:
+		m.wmu.Unlock()
+		if f.bp != nil {
+			*f.bp = f.buf
+			framePool.Put(f.bp)
+		}
 		return ErrClosed
+	default:
 	}
-	m.framesOut.Add(1)
-	if t == frameData {
-		m.bytesOut.Add(uint64(len(payload)))
+	if !m.inReady[id] {
+		m.ready = append(m.ready, id)
+		m.inReady[id] = true
 	}
+	m.dataQ[id] = append(m.dataQ[id], f)
+	m.wakeLocked()
+	m.wmu.Unlock()
 	return nil
+}
+
+// writeLoop 是唯一的写 goroutine：高优先队列优先，其次按流轮询取帧。
+// 任何写失败（含 WriteTimeout 超时）都意味着这条隧道不再可信，直接关闭
+// ——半帧已落上 wire，继续发只会让对端收到损坏的帧序列。
+func (m *Mux) writeLoop() {
+	for {
+		f, ok := m.popFrame()
+		if !ok {
+			return
+		}
+		_ = m.conn.SetWriteDeadline(time.Now().Add(m.opt.WriteTimeout))
+		err := m.conn.WriteMessage(websocket.BinaryMessage, f.buf)
+		if f.bp != nil {
+			*f.bp = f.buf
+			framePool.Put(f.bp)
+		}
+		if err != nil {
+			m.closeWith(err)
+			return
+		}
+		m.framesOut.Add(1)
+		if f.t == frameData {
+			m.bytesOut.Add(uint64(f.payload))
+		}
+	}
+}
+
+// popFrame 取下一帧：先高优先队列，再按 ready 的轮询顺序取各流头帧
+// （取后把该流重新放回队尾，保证任何流都饿不着别的流）。无帧可取时
+// 阻塞到有帧入队或隧道关闭。
+func (m *Mux) popFrame() (outFrame, bool) {
+	m.wmu.Lock()
+	for {
+		if len(m.hiQ) > 0 {
+			f := m.hiQ[0]
+			m.hiQ[0] = outFrame{}
+			m.hiQ = m.hiQ[1:]
+			m.wmu.Unlock()
+			return f, true
+		}
+		if len(m.ready) > 0 {
+			id := m.ready[0]
+			m.ready[0] = 0
+			m.ready = m.ready[1:]
+			m.inReady[id] = false
+			q := m.dataQ[id]
+			f := q[0]
+			q[0] = outFrame{}
+			q = q[1:]
+			if len(q) > 0 {
+				m.dataQ[id] = q
+				m.ready = append(m.ready, id)
+				m.inReady[id] = true
+			} else {
+				delete(m.dataQ, id)
+			}
+			m.wakeLocked() // 本流腾出一格，唤醒可能在回压等待的发送方
+			m.wmu.Unlock()
+			return f, true
+		}
+		select {
+		case <-m.done:
+			m.wmu.Unlock()
+			return outFrame{}, false
+		default:
+		}
+		ch := m.wakeCh
+		m.wmu.Unlock()
+		select {
+		case <-ch:
+		case <-m.done:
+			return outFrame{}, false
+		}
+		m.wmu.Lock()
+	}
 }
 
 func (m *Mux) readLoop() {
@@ -453,7 +616,8 @@ func (m *Mux) closeWith(err error) {
 		m.closedStreams.Store(int64(len(streams)))
 		m.mu.Unlock()
 		close(m.done)
-		// 先关底层连接再去抢写锁：若有写正卡在 TCP 上，关连接能让它立刻返回。
+		// 先关底层连接：若 writeLoop 正卡在 TCP 写上，关连接能让它立刻返回；
+		// 入队等待者同时由 done 唤醒。
 		_ = m.conn.Close()
 		for _, s := range streams {
 			s.resetWith(TermTunnelClosed)
@@ -732,7 +896,8 @@ func (s *Stream) wait(ch chan struct{}, dl time.Time) error {
 }
 
 // Write 发送数据。v2 下受对端授信约束：对端不读，这里就阻塞，
-// 背压一路传回数据源，而不是堆在接收方内存里。
+// 背压一路传回数据源，而不是堆在接收方内存里。物理上还受写队列回压：
+// 本流队列满时同样阻塞在本流内，不影响其他流与控制帧。
 func (s *Stream) Write(p []byte) (int, error) {
 	total := 0
 	for len(p) > 0 {

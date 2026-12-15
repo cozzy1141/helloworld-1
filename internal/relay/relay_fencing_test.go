@@ -284,9 +284,9 @@ func TestRegisterDedupeWindow80Reregistrations(t *testing.T) {
 // 日志 12 小时刷了 3 万多行。按 (op,name) 复用 rateLog 抑制：首条立即记，
 // 60 秒窗口内只累加，窗口过期后记一条并带上抑制数；不同 name/op 互不影响。
 func TestFenceRejectLogRateLimited(t *testing.T) {
-	oldWindow := fenceRejectLogWindow
-	fenceRejectLogWindow = 60 * time.Second
-	t.Cleanup(func() { fenceRejectLogWindow = oldWindow })
+	oldWindow := fenceRejectLogWindow()
+	setFenceRejectLogWindow(60 * time.Second)
+	t.Cleanup(func() { setFenceRejectLogWindow(oldWindow) })
 
 	f := newFixture(t, Config{})
 	f.rs.fenceReject("forward", "colab-a", fence{generation: 1, token: "tok-1"})
@@ -337,9 +337,9 @@ func TestFenceRejectLogRateLimited(t *testing.T) {
 
 // 并发下每个窗口仍只放行一条，且被抑制的次数一条不丢。
 func TestFenceRejectLogConcurrentNoLostCount(t *testing.T) {
-	oldWindow := fenceRejectLogWindow
-	fenceRejectLogWindow = time.Hour
-	t.Cleanup(func() { fenceRejectLogWindow = oldWindow })
+	oldWindow := fenceRejectLogWindow()
+	setFenceRejectLogWindow(time.Hour)
+	t.Cleanup(func() { setFenceRejectLogWindow(oldWindow) })
 
 	f := newFixture(t, Config{})
 	const goroutines, per = 32, 50

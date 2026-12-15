@@ -12,6 +12,7 @@ package relay
 
 import (
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/stickland1101/bridge/internal/auth"
@@ -185,8 +186,17 @@ func (s *Server) fenceMatches(name string, f fence) (*agent, bool) {
 // 5 分钟窗口让首条真故障立即留痕，之后按窗口汇总“此前 N 次未记录”，
 // 既保可见性又把持续重试压到每后端每窗口最多一行。
 //
-// 是变量而非常量，测试用短窗口验证抑制与计数语义。
-var fenceRejectLogWindow = 5 * time.Minute
+// 是变量而非常量，测试用短窗口验证抑制与计数语义。用 atomic 保存
+// （同 relay.go 的 streamDropLogWindow），避免测试赋值与日志 goroutine 读取的竞争。
+var fenceRejectLogWindowNanos atomic.Int64
+
+func fenceRejectLogWindow() time.Duration {
+	return time.Duration(fenceRejectLogWindowNanos.Load())
+}
+
+func setFenceRejectLogWindow(d time.Duration) {
+	fenceRejectLogWindowNanos.Store(int64(d))
+}
 
 // fenceReject 记一条写回被拒日志，便于事后核对旧持有者是否还在尝试接管。
 //
@@ -197,7 +207,7 @@ var fenceRejectLogWindow = 5 * time.Minute
 func (s *Server) fenceReject(op, name string, f fence) {
 	v, _ := s.fenceRejectLog.LoadOrStore(op+"\x00"+name, &rateLog{})
 	rl := v.(*rateLog)
-	if !rl.allow(time.Now().Unix(), fenceRejectLogWindow) {
+	if !rl.allow(time.Now().Unix(), fenceRejectLogWindow()) {
 		return
 	}
 	cur, _, ok := s.Fence(name)

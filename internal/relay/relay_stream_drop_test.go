@@ -13,9 +13,9 @@ import (
 // 8 万多行。这类“正常关闭但流已作废”的日志按 backend 60 秒窗口抑制：
 // 首条立即记，窗口内只累加，下一次放行时带出“此前 N 次未记录”。
 func TestStreamDropNilErrRateLimited(t *testing.T) {
-	oldWindow := streamDropLogWindow
-	streamDropLogWindow = 60 * time.Second
-	t.Cleanup(func() { streamDropLogWindow = oldWindow })
+	oldWindow := streamDropLogWindow()
+	setStreamDropLogWindow(60 * time.Second)
+	t.Cleanup(func() { setStreamDropLogWindow(oldWindow) })
 
 	f := newFixture(t, Config{})
 	f.rs.streamDrop("kaggle-1", nil, "remote-rst", nil)
@@ -55,9 +55,9 @@ func TestStreamDropNilErrRateLimited(t *testing.T) {
 // err 非 nil 是真异常（隧道断开/流被复位），必须逐条可见，绝不进抑制窗口，
 // 也不能把 err=nil 的抑制计数带进异常行。
 func TestStreamDropRealErrNeverSuppressed(t *testing.T) {
-	oldWindow := streamDropLogWindow
-	streamDropLogWindow = time.Hour // 窗口够大：一旦被抑制就一定看得见
-	t.Cleanup(func() { streamDropLogWindow = oldWindow })
+	oldWindow := streamDropLogWindow()
+	setStreamDropLogWindow(time.Hour) // 窗口够大：一旦被抑制就一定看得见
+	t.Cleanup(func() { setStreamDropLogWindow(oldWindow) })
 
 	f := newFixture(t, Config{})
 	boom := errors.New("tunnel closed")
@@ -94,9 +94,9 @@ func TestStreamDropRealErrNeverSuppressed(t *testing.T) {
 
 // 不同 backend 各自独立计数：一个后端刷屏不能把另一个后端的第一条吞掉。
 func TestStreamDropPerBackendIndependent(t *testing.T) {
-	oldWindow := streamDropLogWindow
-	streamDropLogWindow = 60 * time.Second
-	t.Cleanup(func() { streamDropLogWindow = oldWindow })
+	oldWindow := streamDropLogWindow()
+	setStreamDropLogWindow(60 * time.Second)
+	t.Cleanup(func() { setStreamDropLogWindow(oldWindow) })
 
 	f := newFixture(t, Config{})
 	for i := 0; i < 40; i++ {
@@ -132,9 +132,9 @@ func TestStreamDropPerBackendIndependent(t *testing.T) {
 
 // 并发下每个 backend 每窗口仍只放行一条，抑制计数一条不丢。
 func TestStreamDropConcurrentNoLostCount(t *testing.T) {
-	oldWindow := streamDropLogWindow
-	streamDropLogWindow = time.Hour
-	t.Cleanup(func() { streamDropLogWindow = oldWindow })
+	oldWindow := streamDropLogWindow()
+	setStreamDropLogWindow(time.Hour)
+	t.Cleanup(func() { setStreamDropLogWindow(oldWindow) })
 
 	f := newFixture(t, Config{})
 	const goroutines, per = 16, 25
