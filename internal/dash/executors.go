@@ -1124,9 +1124,13 @@ func (c *Collector) collectServerCards(ctx context.Context, relay *RelayState, c
 		if probed {
 			declaredMax := card.MaxSessions
 			c.applyHealth(&card, h)
-			// 策略声明的会话上限是配置事实，优先于执行端动态容量
-			//（后者会随内存水位浮动）；没声明时才用实测值。
-			if declaredMax > 0 {
+			// 动态容量模式下 /v1/health.max_sessions 是按当前内存余量现算的
+			// 有效上限（会随 BRIDGE_SESSION_MEM_MB/水位浮动），必须优先于策略里
+			// 固定的 -max-sessions/声明值；只有固定容量或执行端未上报时才回退
+			// 到策略声明，保持旧部署兼容。
+			if strings.EqualFold(strings.TrimSpace(h.CapacityMode), "dynamic") && card.MaxSessions > 0 {
+				// 使用执行端实测的有效上限。
+			} else if declaredMax > 0 {
 				card.MaxSessions = declaredMax
 			}
 			card.Fresh = true

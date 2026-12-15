@@ -257,6 +257,9 @@ type Snapshot struct {
 	DevicesOn bool `json:"devices_on,omitempty"`
 	// Registry 是控制面注册表（executors.json）的对账/新鲜度视图。
 	Registry *RegistryState `json:"registry,omitempty"`
+	// Overview 是概览瓦片的聚合口径：覆盖全部池、隐藏排除、同 URL 别名去重、
+	// 探活失败标不完整；按池拆分之和恒等于总计（overview.go）。
+	Overview *OverviewSummary `json:"overview,omitempty"`
 }
 
 // SchedState 是面板用的调度快照。
@@ -653,6 +656,8 @@ func (c *Collector) Snapshot() Snapshot {
 			}
 		}
 	}
+	// 概览在隐藏/删除叠加之后计算，与卡片列表口径同源。
+	out.Overview = aggregateOverview(out.Backends)
 	return out
 }
 
