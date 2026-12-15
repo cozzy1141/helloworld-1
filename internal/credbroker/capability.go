@@ -828,13 +828,14 @@ func (c *Capability) remainingTokens(g *Grant) int64 {
 }
 
 // DefaultGrants is the保守 default pre-authorization: read everything in the
-// bound repo, write only lane branches (fix/*, feat/*), never integration
-// refs, never force, never delete.
+// bound repo, write only lane branches (fix/*, feat/*, investigate/*), never
+// integration refs, never force, never delete. Keep in sync with the git
+// entry policy default in normalizePolicy (keystore.go).
 func DefaultGrants(entry string) []Grant {
 	return []Grant{{
 		Entry:    entry,
 		Ops:      []string{OpFetch, OpPush},
-		RefAllow: []string{"refs/heads/fix/*", "refs/heads/feat/*"},
+		RefAllow: []string{"refs/heads/fix/*", "refs/heads/feat/*", "refs/heads/investigate/*"},
 		RefDeny:  []string{"refs/heads/main", "refs/heads/master", "refs/heads/beta"},
 		Force:    false,
 		Delete:   false,
