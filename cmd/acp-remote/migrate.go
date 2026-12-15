@@ -729,7 +729,10 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 	// API 还可达，从源端收获 /tmp/lane-* 等隔离目录的未提交工作，稍后
 	// 在目标租约恢复到同名路径。源不可达不阻断迁移：发 warn 事件并在
 	// 恢复提示里说明（migrate_preserve_source.go）。
-	isoHarvest := r.harvestSourceIsolation(r.ctx, src)
+	isoHarvest := &isolationHarvest{}
+	if res.ErrorCode == "stdin_offset_gap" || r.migrationOn() {
+		isoHarvest = r.harvestSourceIsolation(r.ctx, src)
+	}
 	defer isoHarvest.cleanup()
 	if isoHarvest.Unreachable {
 		r.migrateEvent("preserve-isolation-warn", srcName, "-", 0, unreachableIsoWarning(r.cfg.trace), true)

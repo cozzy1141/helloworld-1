@@ -619,7 +619,10 @@ func (r *acpRunner) harvestSourceIsolation(ctx context.Context, src *client.Clie
 	if src != nil {
 		srcI = src
 	}
-	h := harvestIsolation(ctx, srcI, trace, explicitPreserveDirs(r.envPairs), r.startedAt)
+	// 收获整体设限：源端半死（连得上不回话）不能吃掉迁移预算。
+	hctx, cancel := context.WithTimeout(ctx, 120*time.Second)
+	defer cancel()
+	h := harvestIsolation(hctx, srcI, trace, explicitPreserveDirs(r.envPairs), r.startedAt)
 	if h.Unreachable {
 		r.logf("MIGRATE-PRESERVE-ISO-UNREACHABLE trace=%s err=%v（旧租约隔离目录无法收获，将在恢复提示中告知）", trace, h.Err)
 	} else if len(h.Dirs) > 0 {
