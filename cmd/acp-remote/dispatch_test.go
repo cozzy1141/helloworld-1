@@ -128,6 +128,10 @@ func TestCheckStartupDispatch(t *testing.T) {
 	}
 
 	// 已完成有收据 → 复用退出 0，tasks.jsonl 记 receipt-reuse 相位。
+	// 独立 trace：tasklog.Read 按 trace 合并同 trace 的 start/end，复用
+	// 上面 duplicate 场景的 trace 会把两条终局相位并成一条（真实运行的
+	// trace 每 run 唯一，这里只是测试场景隔离）。
+	cfg.trace = "trace-startup-reuse"
 	tx := filepath.Join(dir, "t.jsonl")
 	if err := os.WriteFile(tx, []byte(
 		`{"k":"update","p":{"sessionUpdate":"tool_call","toolCallId":"tc-1"}}`+"\n"+
