@@ -283,7 +283,8 @@ ENTRYPOINT ["/usr/local/bin/entrypoint-a2a-server.sh"]
 #   alpine:3.22 自带 node 22.23.5，满足要求）、
 #   rsync + openssh-client（transcript-sync 要用；executor-link 用带自愈退避的 ssh；
 #   反向 tunnel service 已于 2026-12-02 删除，控制面不再需要 autossh/SSH -R）、
-#   bash + curl + procps（健康检查与 entrypoint 脚本要用）；
+#   bash + git + curl + procps（健康检查与 entrypoint 脚本要用；git 供控制面
+#   gitcred_guard/凭据 helper 与仓库操作使用）；
 # - 不带 systemd：每个 service 本身就是单进程，信号由 PID 1 直接处理；
 # - 不设 USER：compose 里各 service 用 user: "1000:1000"（collin）跑，
 #   与宿主 volume 的属主一致；镜像只保证 /home/bridge 属主是 1000，
@@ -296,7 +297,7 @@ LABEL org.opencontainers.image.title="bridge-control" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.description="bridge control-plane glue: relay, dash, mcp-relay, executor-link, transcript-sync"
 
-RUN apk add --no-cache ca-certificates tzdata bash python3 py3-yaml rsync openssh-client curl wget procps nodejs npm \
+RUN apk add --no-cache ca-certificates tzdata bash git python3 py3-yaml rsync openssh-client curl wget procps nodejs npm \
     && mkdir -p /home/bridge \
     && chown 1000:1000 /home/bridge \
     && addgroup -g 1000 collin \
@@ -367,7 +368,8 @@ RUN chmod 0755 /usr/local/bin/bridge /usr/local/bin/a2a-server /usr/local/bin/co
     && /usr/local/bin/cred-key --help >/dev/null 2>&1 \
     && /usr/local/bin/cred-broker --help >/dev/null 2>&1 \
     && /usr/local/bin/cred-lease --help >/dev/null 2>&1 \
-    && /usr/local/bin/acp-remote --help >/dev/null 2>&1
+    && /usr/local/bin/acp-remote --help >/dev/null 2>&1 \
+    && git --version >/dev/null 2>&1
 
 WORKDIR /home/bridge
 # 端口由 network_mode: host 直接用宿主网络，这里只作声明。
