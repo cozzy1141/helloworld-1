@@ -1072,6 +1072,11 @@ class LeaseManagerTest(unittest.TestCase):
             "CODEX_ACP_PACKAGE": self.cfg.codex_package,
             "CODEX_ENABLED": bool(self.cfg.codex_enabled),
             "CODEX_ACP_VERSION": el._codex_version_from_package(self.cfg.codex_package),
+            # Go 工具链占位符（EXECUTOR-GO-TOOLCHAIN-1808）：与 build_bootstrap 同值。
+            "GO_VERSION": self.cfg.go_version,
+            "GO_ENABLED": bool(self.cfg.go_enabled),
+            "GO_SHA256_AMD64": self.cfg.go_sha256_amd64,
+            "GO_SHA256_ARM64": self.cfg.go_sha256_arm64,
             "ARTIFACT_CACHE": manifest["cache_dir"],
             "ARTIFACT_MANIFEST": manifest["manifest_path"],
             "ARTIFACTS": manifest["artifacts"],
