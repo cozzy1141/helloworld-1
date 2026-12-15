@@ -1,0 +1,123 @@
+# 合入后删源分支协议（2026-12-16）
+
+状态：实现于 `internal/branchcleanup` + `bridge branch cleanup`，供所有
+merge lane（beta / 集成分支合入）在合入提交推送成功后调用。本协议只处理
+**远端源分支**；控制面本地旧分支/worktree 清理不在本工具范围，按结算报告
+清单交 supervisor 处理。
+
+## 强制流程
+
+合入提交已推送到目标分支后，merge lane 必须执行：
+
+```sh
+bridge branch cleanup \
+  -dir <merge-checkout> \
+  -remote origin \
+  -source <source-branch> \
+  -merged-into beta \
+  -json
+```
+
+等价的手工步骤（工具内部顺序，任一步失败都不得跳过后续复核）：
+
+1. **保护分支检查**：`main` / `master` / `beta`、`backup` / `backup/*` /
+   `backup-*`、`live` / `live/*` / `live-*`，以及 `-keep` 追加的名字/glob，
+   还有 `-merged-into` 目标本身，永不删除；命中时直接拒绝（exit 2），不调用
+   git。
+2. **预检**：`git ls-remote --heads <remote> refs/heads/<source>`；输出为空
+   表示分支已不存在，记为 `already-absent`（exit 0，无需删除）。
+3. **合入证明**：`git merge-base --is-ancestor refs/heads/<source>
+   <merged-into>`；未合入（exit 1）拒绝删除（exit 2），避免误删未合入历史。
+4. **删除**：`git push <remote> --delete refs/heads/<source>`；绝不使用
+   `--force` / `-f` / `+refspec`。
+5. **复核**：删除命令成功后再跑一次
+   `git ls-remote --heads <remote> refs/heads/<source>`；必须为空才记
+   `deleted` 且 `verified_absent=true`。`push` 返回 0 不等于删除成功，缺少
+   复核不得宣称已清理。
+
+## 状态、退出码与上报路径
+
+| 状态 | 退出码 | 含义 | 必须动作 |
+|---|---:|---|---|
+| `deleted` | 0 | 删除成功且 `ls-remote` 复核为空 | 在结算报告记录分支、删除命令、复核输出（空） |
+| `already-absent` | 0 | 预检 `ls-remote` 已不存在 | 在结算报告记录复核输出（空） |
+| `skipped-protected` | 2 | 受保护分支或源=合入目标 | 不删除；报告说明拒绝原因 |
+| `skipped-not-merged` | 2 | `merge-base --is-ancestor` 未通过 | 先合入；不得删除 |
+| `pending-delete-denied` | 4 | capability 只许新建/更新 ref、无 delete 权限（`delete-denied` / `protected-ref` / HTTP 403 / `delete-disabled`） | **不 force、不绕过策略**；按下面「无 delete 权限上报路径」处理 |
+| `delete-failed` | 1 | 非权限类删除失败（协议/网络/钩子等） | 立即 `lane_notify blocked`（marker `BRANCH-DELETE-FAILED ...`），不得标 done |
+| `verify-failed` | 1 | 删除后 `ls-remote` 仍显示该分支，或复核命令失败 | 立即 `lane_notify blocked`（marker `BRANCH-DELETE-FAILED ... code=verify-failed`），不得标 done |
+| `error` | 1 | 参数/预检/祖先检查基础设施失败 | 修复后重跑；持续失败则 `lane_notify blocked` |
+
+`-json` 输出字段包含 `status`、`source_ref`、`integration_ref`、
+`pre_delete_tip`、`post_delete_tip`、`deleted`、`verified_absent`、
+`denial_code`、`report_marker`、`report_action`；失败输出中的 URL userinfo
+与 token 形状已脱敏。
+
+## capability 只许新建 ref 不能 delete 时的处置/上报路径
+
+cred broker 的常规 lane capability（lease/dispatch 发放）不含 Delete grant，
+relay 对删除命令返回 `delete-denied`（protected ref 在部分路径返回
+`protected-ref`，HTTP 层表现为 403）。这是既定 fail-closed 策略，不是 merge
+失败：
+
+1. **保留分支**：不要改用 force push、不要改走静态 PAT、不要要求放宽
+   capability；`bridge branch cleanup` 已把 `status=pending-delete-denied`、
+   `denial_code`、删除输出和 `post_delete_tip`（`ls-remote` 证据）写入 JSON。
+2. **结算报告必填节**：在 merge 结算报告新增/填写 `## 合入后删源分支`，至少含：
+   - `source_ref`、`integration_ref`、合入提交 SHA（目标分支头）；
+   - `cleanup_status: pending-delete-denied`（或 `deleted` / `already-absent`）；
+   - `denial_code`（如 `delete-denied` / `protected-ref`）与脱敏后的删除输出；
+   - `ls-remote` 复核结果（仍存在时的 tip，或删除后的空输出）；
+   - `pending_cleanup: <source_ref>（控制面清理清单）`。
+3. **lane_notify**：立即发一条 `kind=milestone` 事件，`marker` 使用工具返回的
+   `BRANCH-DELETE-PENDING <ref> code=<denial>`，`summary` 写明「capability 无
+   delete 权限，分支保留，交控制面清理」。若该任务把「删源分支完成」列为
+   done 的硬门禁，则改发 `kind=blocked` 并在收到控制面清理确认前不写 done；
+   否则 merge 本身可结算，但 pending 条目必须保留在报告中。
+4. **控制面清理交接**：supervisor/控制面用具备删除权限的凭据（或 admin 流程）
+   先复核源分支 tip 已是合入目标的祖先，再执行删除并用 `ls-remote --heads`
+   复核不存在；受保护分支（`main`/`master`/`beta`/`backup*`/`live*`）一律排除。
+   本 lane 不直接操作控制面本地分支，只在结算报告列出待清理清单建议。
+
+## merge 结算报告模板（必填节）
+
+```markdown
+## 合入后删源分支
+
+- source_ref: refs/heads/fix/<topic>
+- integration_ref: refs/heads/beta
+- merged_commit: <目标分支合入后头 SHA>
+- cleanup_status: deleted | already-absent | pending-delete-denied
+- delete_command: git push <remote> --delete refs/heads/fix/<topic>
+- delete_result: <成功摘要，或 denial_code + 脱敏输出>
+- ls-remote_verify: <空输出（已验证不存在），或仍存在的 tip>
+- report_marker: BRANCH-DELETE-VERIFIED refs/heads/fix/<topic>
+  # 或 BRANCH-DELETE-PENDING refs/heads/fix/<topic> code=delete-denied
+- lane_notify: <kind=milestone/blocked 的时间与 marker；成功时可写 n/a>
+- pending_cleanup: <无，或控制面待删分支清单>
+```
+
+## 与 lanequeue / dispatch 的边界
+
+- `internal/lanequeue` 只保存/派发任务规格（`queued` → `granted` →
+  `dispatched` → `completed`），不持有 git 工作区，也不应尝试在派发完成时
+  自动删分支；`internal/dispatch` 是派发幂等 ledger/receipt，同样不感知远端
+  ref。合入后清理由 merge lane 在合入推送成功后显式调用本工具完成，结果写入
+  结算报告并走 `lane_notify`，避免队列/收据层越权改 git 历史。
+- 审计确认两处现有代码没有删源分支逻辑；本分支只新增
+  `internal/branchcleanup`、`cmd/bridge/branch.go` 与文档/测试，不改
+  lanequeue/dispatch 状态机，也不放宽 credbroker 的删除策略。
+
+## 验收与回归
+
+```sh
+go test ./internal/branchcleanup ./cmd/bridge -count=1
+go test ./internal/lanequeue ./internal/dispatch ./internal/credbroker -count=1
+CGO_ENABLED=0 go build ./cmd/bridge
+```
+
+单测覆盖：成功删除 + `ls-remote` 复核、分支本来不存在、保护分支
+（main/master/beta/backup/live/自定义 keep）、源=合入目标、未合入拒绝、
+`delete-denied`/`protected-ref`/403/`delete-disabled` 归类为可上报 pending、
+其他删除失败、删除后仍存在、复核命令失败、预检/祖先检查失败、非法分支名、
+输出脱敏，以及真实 git 裸仓端到端删除与保护分支不触碰远端。
