@@ -467,11 +467,17 @@ func TestWindowsInstallScriptContract(t *testing.T) {
 		// dash 的 Windows tab 一行命令只导出环境变量，脚本必须自己读。
 		"$env:BRIDGE_ENROLL_CODE",
 		"$env:BRIDGE_ENROLL_SERVER",
+		// 资产来源为已验证镜像（仓库无 GitHub release）。
+		`[string]$ReleaseBase = "https://code.stickland.top/dl"`,
+		`return "$base/$file"`,
 	}
 	for _, want := range checks {
 		if !strings.Contains(string(install), want) {
 			t.Fatalf("install-bridge.ps1 missing %q", want)
 		}
+	}
+	if strings.Contains(string(install), "github.com/stickland1101/bridge/releases") {
+		t.Fatal("install-bridge.ps1 must not point at the nonexistent GitHub release")
 	}
 	for _, b := range install {
 		if b > 0x7f {

@@ -78,11 +78,13 @@ Content-Type: application/json
 tab（生成时 profile 选 `windows`），形如：
 
 ```powershell
-$ErrorActionPreference='Stop'; $env:BRIDGE_ENROLL_CODE='brg1_xxx'; $env:BRIDGE_ENROLL_SERVER='https://code.stickland.top'; $p=Join-Path $env:TEMP 'install-bridge.ps1'; Invoke-WebRequest 'https://github.com/stickland1101/bridge/releases/latest/download/install-bridge.ps1' -OutFile $p -UseBasicParsing; & $p
+$ErrorActionPreference='Stop'; $env:BRIDGE_ENROLL_CODE='brg1_xxx'; $env:BRIDGE_ENROLL_SERVER='https://code.stickland.top'; $p=Join-Path $env:TEMP 'install-bridge.ps1'; Invoke-WebRequest 'https://code.stickland.top/dl/install-bridge.ps1' -OutFile $p -UseBasicParsing; & $p
 ```
 
 这一行做两件事：设置 `BRIDGE_ENROLL_CODE` / `BRIDGE_ENROLL_SERVER` 环境变量，
-然后下载并执行官方的 `install-bridge.ps1`（脚本读取这两个变量，等价于
+然后从已验证镜像 `https://code.stickland.top/dl/` 下载并执行 `install-bridge.ps1`
+（脚本读取这两个变量，且默认也从同一镜像下载 `bridge-windows-<arch>.exe` 与
+同名 `.sha256`；等价于
 `bridge.exe enroll -force` 的兑换/覆盖语义，但把 serve 安装/自启交给计划任务）。
 dash 在注册码绑定了 roots 时会再追加 `-Roots 'C:\work,C:\Windows\Temp'`，
 让 serve 的 `-roots` 与控制面策略完全一致（不追加时安装器默认把调用者的
@@ -92,23 +94,27 @@ dash 在注册码绑定了 roots 时会再追加 `-Roots 'C:\work,C:\Windows\Tem
 
 ```powershell
 $p = Join-Path $env:TEMP 'install-bridge.ps1'
-Invoke-WebRequest 'https://github.com/stickland1101/bridge/releases/latest/download/install-bridge.ps1' -OutFile $p -UseBasicParsing
+Invoke-WebRequest 'https://code.stickland.top/dl/install-bridge.ps1' -OutFile $p -UseBasicParsing
 & $p -EnrollCode 'brg1_xxx' -Server 'https://code.stickland.top'
 ```
 
-指定版本/名称/根目录：
+指定名称/根目录：
 
 ```powershell
-& $p -EnrollCode 'brg1_xxx' -Name 'win-desk-1' -Version 'windows-v1.2.3' `
+& $p -EnrollCode 'brg1_xxx' -Name 'win-desk-1' `
      -Roots 'D:\work,C:\Windows\Temp'
 ```
+
+默认镜像 `https://code.stickland.top/dl/` 是 flat 资产地址（不带 release tag），
+`-Version` 仅在显式使用 release-style（`-ReleaseBase .../releases`）布局时生效；
+自定义 flat 镜像可用 `-ReleaseBase` 或 `-DownloadUrl`。
 
 `install-bridge.ps1` 做的事：
 
 1. 校验管理员权限与 TLS 1.2；按 CPU 架构选 `bridge-windows-amd64.exe` 或
    `bridge-windows-arm64.exe`。
 2. 兑换 `POST /api/device/enroll`，拿到设备名/token/connect URL。
-3. 下载二进制 + `.sha256` sidecar，`Get-FileHash` 校验；**校验失败即中止**。
+3. 从同一镜像下载二进制 + `.sha256` sidecar（默认 `https://code.stickland.top/dl/bridge-windows-<arch>.exe`），`Get-FileHash` 校验；**校验失败即中止**。
 4. 安装到 `C:\ProgramData\bridge`，用 `icacls` 去掉继承，只授予
    `SYSTEM` 与 `Administrators` 完全控制（等价 Linux `0600` 的密钥文件）。
 5. 生成 `serve.cmd` 包装器：把 node/pi/claude 所在目录补进 PATH，
@@ -174,7 +180,9 @@ cmd /c echo bridge-windows-ok
 
 ```powershell
 $u = Join-Path $env:TEMP 'uninstall-bridge.ps1'
-Invoke-WebRequest 'https://github.com/stickland1101/bridge/releases/latest/download/uninstall-bridge.ps1' -OutFile $u
+# 当前镜像只验证了 install-bridge.ps1 与 bridge-windows-amd64.exe(+.sha256)；
+# uninstall-bridge.ps1 尚未上架 /dl/，从仓库 deploy/windows/uninstall-bridge.ps1 取得后执行：
+Copy-Item .\deploy\windows\uninstall-bridge.ps1 $u
 & $u
 ```
 
@@ -187,7 +195,7 @@ token（以及可选的二进制/日志/安装目录）。设备本身仍需在 
 | 现象 | 排查 |
 | --- | --- |
 | `POST .../api/device/enroll` 401/409 | 注册码过期/已用；用 `-Token` 或到 UI 删除设备后重新生成。dash 生成时 profile 必须选 `windows`（否则策略 roots/provider 是 Linux 语义） |
-| 下载 404 | `-Version` 与 release tag 不匹配；资产名应为 `bridge-windows-amd64.exe` / `bridge-windows-arm64.exe`，sidecar 同名 `.sha256` |
+| 下载 404 | 确认已验证镜像 `https://code.stickland.top/dl/` 已提供 `install-bridge.ps1` 与 `bridge-windows-<arch>.exe` + 同名 `.sha256`（仓库无 GitHub release）；自定义 `-ReleaseBase`/`-Version` 时检查地址布局 |
 | `SHA-256 mismatch` | 代理/镜像改写了二进制；重新下载，或显式 `-Sha256 <64hex>` |
 | 服务启动但注册失败 | 出站 443/DNS 被拦；检查系统代理（Go 读 `HTTPS_PROXY`，计划任务环境可能没有）；时间偏差导致 TLS 失败 |
 | `node not found` / `pi` 启动失败 | Node/pi 必须机器级安装；以 SYSTEM 运行 `where node` 验证；必要时改 `serve.cmd` 的 PATH 后重启任务 |
@@ -211,14 +219,16 @@ make windows-dist VERSION=windows-v1.2.3
 # ARCHES / WINDOWS_ARCHES 可只出 amd64（main 推送的构建链就是这一档）
 ```
 
-- 版本映射：release tag `windows-v<version>`；资产名固定
-  `bridge-windows-<arch>.exe`，校验和是同名 `.sha256`
-  （首字段为 sha256）。
+- 资产名固定 `bridge-windows-<arch>.exe`，校验和是同名 `.sha256`
+  （首字段为 sha256）。默认分发镜像 `https://code.stickland.top/dl/` 是 flat
+  地址（不带 release tag 路径）；仓库没有 GitHub release。
 - CI 模板：`.github/workflows/windows-build.yml`（main push 只出 amd64，
   `VERSION=7 位短 SHA`；`workflow_dispatch` / `windows-v*` tag 出
   amd64+arm64）与 `.cnb.yml` 的 `windows-exe-main-push` / 手动触发
   （上传仓库内网 CNB OCI 制品），都不创建 release、不推镜像、不对外发布。
-- 发布是人工步骤：上传两个 `.exe`、两个 `.sha256`、两个 `.ps1` 到 release。
+- 分发是人工步骤：把 `install-bridge.ps1`、`bridge-windows-<arch>.exe` 与同名
+  `.sha256` 同步到已验证镜像 `https://code.stickland.top/dl/`（当前已验证
+  amd64 与安装脚本 200；`uninstall-bridge.ps1` 尚未上架该镜像）。
 - 交叉编译命令（可手工复现）：
 
 ```bash
@@ -239,7 +249,8 @@ WSL2/Docker。`fix/dash-enroll-windows-command-20261214` 把下面的集成做�
    **Windows (PowerShell)** tab。profile=windows 时该 tab 排第一（默认选中），
    其它 profile 仍保持 linux/wsl2/docker 在前，Windows tab 殿后。
 3. 该 tab 就是 §4 的单行命令：导出 `BRIDGE_ENROLL_CODE` / `BRIDGE_ENROLL_SERVER`，
-   下载并执行官方 `install-bridge.ps1`（在其中下载 `bridge.exe` + `.sha256`
+   从已验证镜像 `https://code.stickland.top/dl/install-bridge.ps1` 下载并执行
+   `install-bridge.ps1`（在其中从同一镜像下载 `bridge.exe` + `.sha256`
    校验、兑换、写 ACL token、注册 `bridge-serve` 计划任务并启动）。
    code/server/roots 按 PowerShell 单引号字面量双写转义；命令末尾按注册码绑定的
    roots 追加 `-Roots '<roots>'`；WSL2 tab 的 note 改为指向 Windows tab，不再写
@@ -247,8 +258,9 @@ WSL2/Docker。`fix/dash-enroll-windows-command-20261214` 把下面的集成做�
 4. 兑换响应继续包含 `register_path` / `connect_url` / `token`（可缺省
    `connect_url`，安装器回退为 `<Server>/v1/tunnel/register-windows`）。
 
-发布前提：release 资产必须按 §9 上传 `install-bridge.ps1` / `uninstall-bridge.ps1`
-与两个 `.exe` + `.sha256`，否则 Windows tab 的第一跳（下载脚本）会 404。
+分发前提：镜像 `https://code.stickland.top/dl/` 必须按 §9 提供
+`install-bridge.ps1` 与 `bridge-windows-<arch>.exe` + `.sha256`，否则 Windows tab
+的第一跳（下载脚本）或脚本内下载会 404（仓库没有 GitHub release）。
 
 ## 11. 测试矩阵（本 lane 实际做了什么）
 

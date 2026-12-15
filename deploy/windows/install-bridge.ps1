@@ -61,7 +61,7 @@ param(
     [string]$Name = "",
     [string]$InstallDir = (Join-Path $env:ProgramData "bridge"),
     [string]$Version = "latest",
-    [string]$ReleaseBase = "https://github.com/stickland1101/bridge/releases",
+    [string]$ReleaseBase = "https://code.stickland.top/dl",
     [string]$Asset = "",
     [string]$Sha256 = "",
     [string]$DownloadUrl = "",
@@ -82,8 +82,8 @@ $ErrorActionPreference = "Stop"
 if (-not $EnrollCode -and $env:BRIDGE_ENROLL_CODE) { $EnrollCode = [string]$env:BRIDGE_ENROLL_CODE }
 if (-not $Name -and $env:BRIDGE_ENROLL_NAME) { $Name = [string]$env:BRIDGE_ENROLL_NAME }
 if (-not $PSBoundParameters.ContainsKey("Server") -and $env:BRIDGE_ENROLL_SERVER) { $Server = [string]$env:BRIDGE_ENROLL_SERVER }
-# Asset source can be an internal mirror (e.g. the CNB OCI build artifact) so
-# real-machine acceptance does not depend on an external release.
+# Default asset source is the verified mirror (https://code.stickland.top/dl).
+# BRIDGE_RELEASE_BASE / BRIDGE_DOWNLOAD_URL remain for alternate mirrors.
 if (-not $PSBoundParameters.ContainsKey("ReleaseBase") -and $env:BRIDGE_RELEASE_BASE) { $ReleaseBase = [string]$env:BRIDGE_RELEASE_BASE }
 if (-not $DownloadUrl -and $env:BRIDGE_DOWNLOAD_URL) { $DownloadUrl = [string]$env:BRIDGE_DOWNLOAD_URL }
 
@@ -160,10 +160,16 @@ function Resolve-DownloadUrl([string]$arch) {
     if ($DownloadUrl) { return $DownloadUrl }
     $file = $Asset
     if (-not $file) { $file = "bridge-windows-$arch.exe" }
-    if ($Version -eq "latest") {
-        return "$ReleaseBase/latest/download/$file"
+    $base = $ReleaseBase.TrimEnd("/")
+    # Legacy release-style layout (.../releases + version tag). The verified
+    # mirror at code.stickland.top/dl is flat and always serves the same asset.
+    if ($base -match "/releases$") {
+        if ($Version -eq "latest") {
+            return "$base/latest/download/$file"
+        }
+        return "$base/download/$Version/$file"
     }
-    return "$ReleaseBase/download/$Version/$file"
+    return "$base/$file"
 }
 
 function Get-ExpectedSha([string]$url) {

@@ -393,12 +393,16 @@ func TestEnrollWindowsCommandGeneration(t *testing.T) {
 	for _, want := range []string{
 		"$env:BRIDGE_ENROLL_CODE='" + code + "'",
 		"$env:BRIDGE_ENROLL_SERVER='https://code.example.test'",
+		"https://code.stickland.top/dl/install-bridge.ps1",
 		windowsInstallScriptURL,
 		"& $p -Roots 'C:\\work,C:\\Windows\\Temp'",
 	} {
 		if !strings.Contains(win, want) {
 			t.Fatalf("Windows 命令缺少 %q: %s", want, win)
 		}
+	}
+	if strings.Contains(win, "github.com/stickland1101/bridge/releases") {
+		t.Fatalf("Windows 命令不应再指向不存在的 GitHub release: %s", win)
 	}
 	if strings.Contains(win, "\n") || strings.Contains(win, "\r") {
 		t.Fatalf("Windows 命令必须是单行: %q", win)
