@@ -5554,10 +5554,14 @@ def main(argv: list[str] | None = None) -> int:
         session_count_provider = rotation_rescue_mod.make_session_count_provider()
         # Stop 前抢救：把旧 runtime 的工作区拉回控制面带时间戳目录；失败只记
         # 日志、绝不阻塞 Stop。bridge 二进制缺失时提供方内部跳过。
+        # 额外扫描 /work、/tmp 下的隔离工作目录（lane 自建目录不在仓库/会话
+        # CWD 清单里时，以前会随旧 runtime 整棵消失）；可用
+        # COLAB_RESCUE_ISOLATION_ROOTS 覆盖，空串关闭。
         pre_stop_rescue = rotation_rescue_mod.make_pre_stop_rescue(
             bridge_bin=app.bridge_bin,
             token_file=app.relay_token_file,
             dest_root=config.state_dir() / rotation_rescue_mod.RESCUE_DIRNAME,
+            isolation_roots=rotation_rescue_mod.isolation_roots_from_env(),
         )
         app.rotation_controller = rotation_controller_mod.RotationController(
             app.leases,

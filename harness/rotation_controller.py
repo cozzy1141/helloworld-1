@@ -1513,8 +1513,14 @@ def _derive_rescue_outcome(summary: dict[str, Any]) -> str:
     pi_bad = summary.get("pi_sessions_ok") is False
     ws_ok = bool(summary.get("ok"))
     ws_bad = bool(summary.get("failed")) or bool(summary.get("skipped"))
-    any_ok = pi_ok or ws_ok
-    any_bad = pi_bad or ws_bad
+    # 隔离目录（/work/<lane>、/tmp/lane-…）与工作区分开记账；旧 summary
+    # 没有这些键时两个 bool 都是 False，行为与以前完全一致。
+    iso_ok = bool(summary.get("isolation_ok"))
+    iso_bad = bool(summary.get("isolation_failed")) or bool(
+        summary.get("isolation_skipped")
+    )
+    any_ok = pi_ok or ws_ok or iso_ok
+    any_bad = pi_bad or ws_bad or iso_bad
     if any_ok and not any_bad:
         return "ok"
     if any_ok and any_bad:
@@ -5438,7 +5444,8 @@ class RotationController:
         self._record_rescue_outcome(lease_id, entry)
         logger.info(
             "rescue_outcome lease_id=%s trigger=%s outcome=%s dest=%s "
-            "pi_sessions_files=%s workspaces_ok=%s workspaces_failed=%s",
+            "pi_sessions_files=%s workspaces_ok=%s workspaces_failed=%s "
+            "isolation_ok=%s isolation_failed=%s",
             lease_id,
             trigger,
             outcome,
@@ -5446,6 +5453,8 @@ class RotationController:
             entry["pi_sessions_files"],
             ",".join(entry["workspaces_ok"]),
             ",".join(entry["workspaces_failed"]),
+            ",".join(entry["isolation_ok"]),
+            ",".join(entry["isolation_failed"]),
             extra=logging_setup.make_extra(event="rescue_outcome", lease_id=lease_id, **entry),
         )
 
@@ -5471,6 +5480,10 @@ class RotationController:
             "workspaces_ok": [str(x) for x in (summary.get("ok") or [])],
             "workspaces_failed": [str(x) for x in (summary.get("failed") or [])],
             "workspaces_skipped": [str(x) for x in (summary.get("skipped") or [])],
+            "isolation_ok": [str(x) for x in (summary.get("isolation_ok") or [])],
+            "isolation_failed": [str(x) for x in (summary.get("isolation_failed") or [])],
+            "isolation_skipped": [str(x) for x in (summary.get("isolation_skipped") or [])],
+            "isolation_source": str(summary.get("isolation_source") or ""),
             "cwd_source": str(summary.get("cwd_source") or ""),
         }
 

@@ -15,14 +15,17 @@
 
 2. ``make_pre_stop_rescue``：StopLease 之前的 best-effort 抢救。先拉旧运行时
    ``/tmp/.pi/agent/sessions`` 的 Pi 会话文件（``bridge sync pull``，不走准入），
-   再按活会话 CWD（``bridge session ps``，拿不到时回退到控制面仓库清单）把
-   ``/work/<dir>`` 的工作区拉回控制面 ``<dest_root>/<lease_id>/<UTC 时间戳>/``
-   （下含 ``pi-sessions/``、``workspaces/<dir>/``、``MANIFEST.json``）。任何失败
-   只记日志，绝不阻塞 Stop；只拉清单内的目录，不拉整个 runtime；有总超时上限。
-   sync pull 底层是流式 tar.gz，不是原子的：在途追加的 JSONL 可能截断尾行——
-   会话发现只读首行 header，不受影响；恢复最多丢在途尾行。
+   再拉隔离目录（``/work/<lane>``、``/tmp/lane-…`` 整棵，含 ``.git``），最后按
+   活会话 CWD（``bridge session ps``，拿不到时回退到控制面仓库清单）拉
+   ``/work/<dir>`` 工作区；落点 ``<dest_root>/<lease_id>/<UTC 时间戳>/``
+   （下含 ``pi-sessions/``、``isolation/<root>/<dir>/``、``workspaces/<dir>/``、
+   ``MANIFEST.json``）。隔离目录来源可叠加：显式路径、活会话 CWD、旧 runtime
+   只读扫描、以及扫描被 draining 拒绝时从 Pi 转录反查路径。任何失败只记日志，
+   绝不阻塞 Stop；只拉清单内的目录，不拉整个 runtime；有总超时上限。sync pull
+   底层是流式 tar.gz，不是原子的：在途追加的 JSONL 可能截断尾行——会话发现只
+   读首行 header，不受影响；恢复最多丢在途尾行。
 
-恢复（手动流程，预热自动化是 P2 的活）：先把工作区推回新 runtime，再把
+恢复（手动流程，预热自动化是 P2 的活）：先把工作区/隔离目录推回新 runtime，再把
 ``pi-sessions/*.jsonl`` 推到新 runtime ``/tmp/.pi/agent/sessions/``，校验每
 个 JSONL 首行能解析出 ``sessionId``，经 ``codeg_sessions.py resume`` 或 ACP
 ``session/load`` 续接；失败则走 P1 转录重建。
@@ -31,6 +34,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -67,6 +71,149 @@ MANIFEST_FILENAME = "MANIFEST.json"
 MAX_RESCUE_DIRS = 20
 #: `bridge session ps` 的单次超时；bridge 内部另有 10 秒上下文超时。
 SESSION_PS_TIMEOUT_S = 15.0
+
+#: 隔离工作目录：除了按活会话 CWD/控制面仓库清单拉 ``/work/<repo>``，还要
+#: 把 agent 自己创建的隔离目录（如 ``/work/lane-...``、``/tmp/lane-...``）
+#: 整棵拉回。否则轮转时这些目录不在任何仓库/Session CWD 清单里，会随旧
+#: runtime 一起消失。默认扫描 ``/work`` 与 ``/tmp``；可通过
+#: ``COLAB_RESCUE_ISOLATION_ROOTS``（冒号分隔）覆盖，设为空串即关闭。
+DEFAULT_ISOLATION_ROOTS = ("/work", "/tmp")
+ISOLATION_DIRNAME = "isolation"
+#: 单次抢救最多拉几个隔离目录；超了记 skipped（too-many-dirs）。
+MAX_ISOLATION_DIRS = 8
+#: 隔离目录扫描（在旧 runtime 上跑只读 python）的单次超时。
+ISOLATION_SCAN_TIMEOUT_S = 15.0
+#: 隔离目录扫描的“最近修改”窗口；租约 TTL 默认 6h，窗口留足一个租约。
+ISOLATION_RECENT_S = 6 * 3600.0
+#: 给工作区仓库保留的预算：隔离目录优先，但不能把仓库抢救全部饿死。
+WORKSPACE_RESERVE_S = 30.0
+
+_ISOLATION_SCAN_BEGIN = "__COLAB_LAB_ISOLATION_BEGIN__"
+_ISOLATION_SCAN_END = "__COLAB_LAB_ISOLATION_END__"
+#: 扫描/转录兜底共用的目录名规则：跳过基础设施与包缓存，只收工作目录。
+_ISOLATION_SKIP_NAMES = frozenset(
+    {
+        ".cache",
+        ".colab-lab",
+        ".config",
+        ".executor",
+        ".local",
+        ".npm",
+        ".pi",
+        ".venv",
+        "__pycache__",
+        "codexacp",
+        "codex-acp",
+        "dist-packages",
+        "node_modules",
+        "pi",
+        "pi-acp",
+        "pip-cache",
+        "site-packages",
+        "venv",
+    }
+)
+_ISOLATION_NAME_HINTS = (
+    "lane",
+    "colab-",
+    "okx-",
+    "share-bundle",
+    "betapush",
+    "migration",
+    "workspace",
+    "repo-",
+    "wip-",
+)
+#: 在旧 runtime 上跑的扫描器（只用标准库）。输出 JSON lines，再用起止标记
+#: 包住，避免 bridge/serve 的启动日志混进解析。只读；不创建/删除远端文件。
+_ISOLATION_SCAN_PY = r"""
+import json, os, stat, sys
+
+since = float(sys.argv[1])
+roots = sys.argv[2:]
+skip_names = {
+    ".cache", ".colab-lab", ".config", ".executor", ".local", ".npm", ".pi",
+    ".venv", "__pycache__", "codexacp", "codex-acp", "dist-packages",
+    "node_modules", "pi", "pi-acp", "pip-cache", "site-packages", "venv",
+}
+skip_prefixes = (
+    "hsperfdata_", "pulse-", "snap-", "systemd-private-",
+)
+hints = (
+    "lane", "colab-", "okx-", "share-bundle", "betapush", "migration",
+    "workspace", "repo-", "wip-",
+)
+
+def git_dirs(path):
+    if os.path.exists(os.path.join(path, ".git")):
+        return [""]
+    found = []
+    try:
+        with os.scandir(path) as it:
+            for entry in it:
+                if len(found) >= 4:
+                    break
+                try:
+                    if entry.is_dir(follow_symlinks=False) and os.path.exists(
+                        os.path.join(entry.path, ".git")
+                    ):
+                        found.append(entry.name)
+                except OSError:
+                    continue
+    except OSError:
+        return found
+    return found
+
+print("__COLAB_LAB_ISOLATION_BEGIN__")
+for root in roots:
+    if not os.path.isdir(root):
+        continue
+    try:
+        entries = sorted(os.scandir(root), key=lambda e: e.name)
+    except OSError:
+        continue
+    for entry in entries:
+        name = entry.name
+        if not name or name.startswith(".") or name in skip_names:
+            continue
+        if any(name.startswith(prefix) for prefix in skip_prefixes):
+            continue
+        try:
+            st = entry.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            continue
+        lowered = name.lower()
+        hinted = any(token in lowered for token in hints)
+        recent = st.st_mtime >= since
+        gits = git_dirs(entry.path)
+        # /work 是 agent 的根：所有非基础设施顶层目录都可能是未提交工作；
+        # /tmp 噪音多，只收名字像隔离目录、或带 git 仓库且最近改过的。
+        if root.rstrip("/") == "/work":
+            candidate = True
+        elif root.rstrip("/") == "/tmp":
+            candidate = hinted or (recent and bool(gits))
+        else:
+            candidate = hinted or recent
+        if not candidate:
+            continue
+        print(
+            json.dumps(
+                {
+                    "path": entry.path,
+                    "root": root.rstrip("/"),
+                    "name": name,
+                    "mtime": int(st.st_mtime),
+                    "recent": bool(recent),
+                    "hinted": bool(hinted),
+                    "git": gits,
+                },
+                ensure_ascii=False,
+            )
+        )
+print("__COLAB_LAB_ISOLATION_END__")
+"""
 
 
 # ── 后端名 → relay 端口 ────────────────────────────────────────────────────
@@ -254,14 +401,16 @@ def discover_workspace_repos(root: str | Path) -> list[str]:
 _PS_TAIL_RE = re.compile(r"(\d+/\d+)\s+(\d+)\s+(\S+)(?:\s+.*)?$")
 
 
-def parse_session_ps_cwds(text: str) -> list[str]:
-    """从 `bridge session ps` 的表格输出里取活会话的顶层 ``/work`` 目录。
+def parse_session_ps_dirs(text: str, roots: Iterable[str] = ("/work",)) -> list[str]:
+    """从 `bridge session ps` 的表格输出里取活会话 CWD 的顶层目录。
 
     只取 ``ACTIVE`` / ``SUSPENDED`` 会话的 CWD（STATE 在前三列，无空格）；
-    ``/work/one-agent/sub`` → ``one-agent``。去重、排序。``/work`` 之外的
-    CWD、表头、空表行、ERR 行一律跳过。
+    ``/work/one-agent/sub`` → ``/work/one-agent``，``/tmp/lane-x`` →
+    ``/tmp/lane-x``。去重、排序。不在给定根下的 CWD、表头、空表行、ERR 行
+    一律跳过。返回值是绝对路径，调用方据此决定拉工作区还是隔离目录。
     """
-    tops: set[str] = set()
+    allowed = tuple(str(root).rstrip("/") for root in roots if str(root).strip())
+    dirs: set[str] = set()
     for line in str(text or "").splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith("BACKEND"):
@@ -273,21 +422,33 @@ def parse_session_ps_cwds(text: str) -> list[str]:
         if match is None:
             continue
         cwd = match.group(3)
-        if not cwd.startswith("/work/"):
-            continue
-        top = cwd[len("/work/"):].split("/", 1)[0]
-        if top:
-            tops.add(top)
-    return sorted(tops)
+        for root in allowed:
+            prefix = root + "/"
+            if cwd.startswith(prefix):
+                top = cwd[len(prefix):].split("/", 1)[0]
+                if top:
+                    dirs.add(prefix + top)
+                break
+    return sorted(dirs)
 
 
-def _session_ps_cwds(
+def parse_session_ps_cwds(text: str) -> list[str]:
+    """兼容旧调用：只返回 ``/work`` 下活会话的顶层目录名（不含 ``/work/``）。"""
+    return [
+        path[len("/work/"):]
+        for path in parse_session_ps_dirs(text, ("/work",))
+        if path.startswith("/work/")
+    ]
+
+
+def _session_ps_dirs(
     *,
     run: Callable[..., Any],
     bridge_bin: str,
     cfg_path: Path,
     backend: str,
     timeout_s: float,
+    roots: Iterable[str] = ("/work", "/tmp"),
 ) -> list[str]:
     """跑 `bridge session ps` 取活会话 CWD 顶层目录；任何失败返回 []。
 
@@ -307,9 +468,32 @@ def _session_ps_cwds(
     raw = getattr(proc, "stdout", b"") or b""
     text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
     try:
-        return parse_session_ps_cwds(text)
+        return parse_session_ps_dirs(text, roots)
     except Exception:  # noqa: BLE001 — 解析失败也只回退
         return []
+
+
+def _session_ps_cwds(
+    *,
+    run: Callable[..., Any],
+    bridge_bin: str,
+    cfg_path: Path,
+    backend: str,
+    timeout_s: float,
+) -> list[str]:
+    """兼容旧调用：`_session_ps_dirs` 的 ``/work`` 版本，返回目录名。"""
+    return [
+        path[len("/work/"):]
+        for path in _session_ps_dirs(
+            run=run,
+            bridge_bin=bridge_bin,
+            cfg_path=cfg_path,
+            backend=backend,
+            timeout_s=timeout_s,
+            roots=("/work",),
+        )
+        if path.startswith("/work/")
+    ]
 
 
 def _sync_pull(
@@ -382,6 +566,251 @@ def _write_backend_config(path: Path, *, backend: str, port: int, token_file: st
     path.write_text(json.dumps(doc, ensure_ascii=False))
 
 
+# ── 隔离工作目录（/work/<lane>、/tmp/lane-…）─────────────────────────────
+
+
+def _normalize_isolation_path(
+    path: Any, roots: Iterable[str] | None = None
+) -> str | None:
+    """校验一个远端绝对目录路径；非法/根目录/越界返回 None。
+
+    只接受规范化的绝对 POSIX 路径，拒绝 ``..``、NUL/换行和根目录本身。
+    显式给出 ``roots`` 时还要求路径位于其中一个根之下（不是根本身）。
+    """
+    raw = str(path or "").strip()
+    if not raw.startswith("/") or any(ch in raw for ch in ("\x00", "\n", "\r")):
+        return None
+    # 必须在 normpath 之前查 ..：``/bad/../x`` 规范化后是 ``/x``，事后查不到。
+    if ".." in Path(raw).parts:
+        return None
+    norm = os.path.normpath(raw)
+    if norm in ("", "/"):
+        return None
+    if ".." in Path(norm).parts:
+        return None
+    if roots:
+        allowed = tuple(str(root).rstrip("/") for root in roots if str(root).strip())
+        if not any(norm.startswith(root + "/") for root in allowed):
+            return None
+    return norm
+
+
+def parse_isolation_scan(text: str, roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
+    """解析旧 runtime 扫描器的带标记 JSON lines。
+
+    只解析两个标记之间的行；标记外的 bridge/serve 日志、标记缺失、坏 JSON
+    全部忽略。路径做绝对路径/越界校验，按规范化路径去重，按 mtime 倒序。
+    """
+    records: dict[str, dict[str, Any]] = {}
+    inside = False
+    for line in str(text or "").splitlines():
+        stripped = line.strip()
+        if stripped == _ISOLATION_SCAN_BEGIN:
+            inside = True
+            continue
+        if stripped == _ISOLATION_SCAN_END:
+            break
+        if not inside or not stripped:
+            continue
+        try:
+            doc = json.loads(stripped)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(doc, dict):
+            continue
+        path = _normalize_isolation_path(doc.get("path"), roots)
+        if path is None:
+            continue
+        try:
+            mtime = float(doc.get("mtime") or 0)
+        except (TypeError, ValueError):
+            mtime = 0.0
+        gits = doc.get("git")
+        if not isinstance(gits, list):
+            gits = []
+        record = {
+            "path": path,
+            "source": "scan",
+            "mtime": mtime,
+            "git": [str(item) for item in gits if isinstance(item, str)][:4],
+        }
+        previous = records.get(path)
+        if previous is None or mtime >= float(previous.get("mtime") or 0):
+            records[path] = record
+    return sorted(records.values(), key=lambda rec: (-float(rec.get("mtime") or 0), rec["path"]))
+
+
+def isolation_roots_from_env(
+    default: Iterable[str] = DEFAULT_ISOLATION_ROOTS,
+    env: dict[str, str] | None = None,
+) -> tuple[str, ...]:
+    """读 ``COLAB_RESCUE_ISOLATION_ROOTS``（冒号分隔）；空串表示关闭。
+
+    未设置时用默认 ``/work:/tmp``。非法项（相对路径、根目录、越界）丢弃，
+    保留其余合法根；全非法等价于关闭，避免把整个 ``/`` 拉回来。
+    """
+    source = os.environ if env is None else env
+    raw = source.get("COLAB_RESCUE_ISOLATION_ROOTS")
+    if raw is None:
+        values = list(default)
+    elif not str(raw).strip():
+        return ()
+    else:
+        values = str(raw).split(":")
+    roots: list[str] = []
+    for value in values:
+        norm = _normalize_isolation_path(value)
+        if norm is not None and norm not in roots:
+            roots.append(norm)
+    return tuple(roots)
+
+
+def _scan_isolation_dirs(
+    *,
+    run: Callable[..., Any],
+    bridge_bin: str,
+    cfg_path: Path,
+    backend: str,
+    roots: Iterable[str],
+    since: float,
+    timeout_s: float,
+) -> list[dict[str, Any]]:
+    """在旧 runtime 上跑只读扫描器，返回候选隔离目录；任何失败返回 []。
+
+    走 ``bridge exec -backend <旧后端>`` 直连 old relay 端口，而不是代理
+    target（Stop 前代理已切到 warm）。扫描器只读目录元数据，不创建/删除
+    远端文件；``bridge exec`` 的准入失败（例如租约已 draining）也只回退，
+    不抛异常、不阻塞后续 sync pull。
+    """
+    root_list = [root for root in (str(x).rstrip("/") for x in roots) if root]
+    if not root_list or float(timeout_s) <= 0:
+        return []
+    timeout_i = int(max(1.0, min(float(timeout_s), 60.0)))
+    cmd = [
+        bridge_bin,
+        "exec",
+        "-config",
+        str(cfg_path),
+        "-backend",
+        backend,
+        "-cwd",
+        "/tmp",
+        "-timeout",
+        str(timeout_i),
+        "-tasks",
+        "off",
+        "--",
+        "python3",
+        "-c",
+        _ISOLATION_SCAN_PY,
+        str(float(since)),
+        *root_list,
+    ]
+    # 扫描是只读的抢救动作，必须能在 Stop 时还会话/租约已被标 draining 的旧
+    # runtime 上跑：把 bridge 的 leases.json 指到临时空文件，避免本地旧租约
+    # 的 draining 标志把这次 read-only exec 挡掉。健康/过期/内存等其它准入
+    # 仍由 bridge 照常判定；失败也只回退，不会写远端。
+    env = os.environ.copy()
+    env["BRIDGE_LEASES"] = str(cfg_path.with_name("scan-leases.json"))
+    try:
+        proc = run(
+            cmd,
+            capture_output=True,
+            timeout=max(1.0, float(timeout_s)),
+            env=env,
+        )
+    except Exception as exc:  # noqa: BLE001 — 扫描失败只回退，不阻塞抢救
+        logger.warning("rescue_scan_failed backend=%s error=%s", backend, type(exc).__name__)
+        return []
+    if int(getattr(proc, "returncode", 1)) != 0:
+        logger.warning(
+            "rescue_scan_failed backend=%s rc=%s",
+            backend,
+            int(getattr(proc, "returncode", 1)),
+        )
+        return []
+    raw = getattr(proc, "stdout", b"") or b""
+    text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+    try:
+        return parse_isolation_scan(text, root_list)
+    except Exception:  # noqa: BLE001 — 解析失败也只回退
+        return []
+
+
+def _isolation_top(path: str, roots: Iterable[str]) -> str | None:
+    """把转录里出现的任意深路径收成根下顶层目录；不像工作目录的返回 None。"""
+    norm = _normalize_isolation_path(path, roots)
+    if norm is None:
+        return None
+    for root in roots:
+        root = str(root).rstrip("/")
+        prefix = root + "/"
+        if not norm.startswith(prefix):
+            continue
+        name = norm[len(prefix):].split("/", 1)[0]
+        if (
+            not name
+            or name.startswith(".")
+            or name in _ISOLATION_SKIP_NAMES
+            or name.startswith(("hsperfdata_", "pulse-", "snap-", "systemd-private-"))
+        ):
+            return None
+        if root == "/tmp" and not any(token in name.lower() for token in _ISOLATION_NAME_HINTS):
+            return None
+        return prefix + name
+    return None
+
+
+def _transcript_isolation_candidates(
+    pi_root: Path,
+    roots: Iterable[str],
+    *,
+    max_files: int = 32,
+    max_bytes: int = 8 << 20,
+) -> list[str]:
+    """从已拉回的 Pi JSONL 转录里找 ``/work``/``/tmp`` 路径，作为扫描兜底。
+
+    Stop 时旧后端可能已进入 draining，``bridge exec`` 扫描会被准入拒绝；
+    但 Pi 转录在抢救第一步已经拉回本地。转录里出现过的隔离目录（agent
+    自己 ``mkdir``/``cd`` 的路径）通常就是它这一轮的工作目录，因此即使扫描
+    失败也能补拉。只做保守的顶层收敛：``/tmp`` 下必须名字像 lane/colab 等，
+    避免把测试 fixture 里的随机临时路径全拉回来；读取上限 32 个文件/8 MiB。
+    """
+    roots = tuple(str(root).rstrip("/") for root in roots if str(root).strip())
+    if not roots or max_files <= 0 or max_bytes <= 0:
+        return []
+    root = Path(pi_root)
+    if not root.is_dir():
+        return []
+    try:
+        files = sorted(root.rglob("*.jsonl"), key=lambda item: str(item))[:max_files]
+    except OSError:
+        return []
+    pattern = re.compile(r"/(?:work|tmp)/[A-Za-z0-9._-][A-Za-z0-9._/-]*")
+    found: set[str] = set()
+    budget = int(max_bytes)
+    for path in files:
+        if budget <= 0:
+            break
+        try:
+            with path.open("r", encoding="utf-8", errors="ignore") as handle:
+                text = handle.read(min(budget, 4 << 20))
+        except OSError:
+            continue
+        budget -= min(len(text.encode("utf-8", errors="ignore")), budget)
+        for match in pattern.finditer(text):
+            top = _isolation_top(match.group(0).rstrip("/"), roots)
+            if top is not None:
+                found.add(top)
+    return sorted(found)
+
+
+def _isolation_dest(dest: Path, source: str) -> Path:
+    """隔离目录落点：``<rescue>/isolation/work/lane-x``（保留根层级）。"""
+    parts = [part for part in source.split("/") if part]
+    return dest.joinpath(ISOLATION_DIRNAME, *parts)
+
+
 def rescue_workspace_before_stop(
     lease_id: str,
     backend: str,
@@ -392,21 +821,35 @@ def rescue_workspace_before_stop(
     dest_root: str | Path,
     repo_names: Iterable[str] | None = None,
     home_root: str | Path | None = None,
+    isolation_roots: Iterable[str] | None = None,
+    isolation_dirs: Iterable[str] | None = None,
+    isolation_since: float | None = None,
     timeout_s: float = DEFAULT_RESCUE_TIMEOUT_S,
     per_repo_timeout_s: float = DEFAULT_PER_REPO_TIMEOUT_S,
     run: Callable[..., Any] | None = None,
     clock: Callable[[], float] | None = None,
 ) -> dict[str, Any] | None:
-    """Stop 旧租约前，把旧 runtime 的 Pi 会话文件与工作区拉回控制面。
+    """Stop 旧租约前，把旧 runtime 的 Pi 会话、隔离目录与工作区拉回控制面。
 
-    执行顺序：Pi 会话文件先拉（体积小、价值最高），再拉工作区；共用同一个
+    执行顺序：Pi 会话文件（体积小、价值最高）→ 隔离目录（``/work/*`` 与
+    ``/tmp/*`` 里 agent 自建的 lane/工作目录）→ 已知工作区仓库；共用同一个
     总 deadline（``timeout_s``），到点即放弃余项。
 
     落点：``<dest_root>/<lease_id>/<UTC 时间戳>/``——**带租约 id 与时间戳的新
     目录，不写控制面在用的工作区**，因此绝不会覆盖控制面已有的（可能更新的）
     内容。下含 ``pi-sessions/``（``/tmp/.pi/agent/sessions`` 的原样拉取）、
-    ``workspaces/<dir>/``（每个工作区一个子目录）、``MANIFEST.json``（与
-    summary 同内容，供人工/后续工具直接读）。
+    ``isolation/<root>/<dir>/``（每个隔离目录整棵，含 ``.git``，未提交改动与
+    未推送 commit 都在里面）、``workspaces/<dir>/``（每个工作区一个子目录）、
+    ``MANIFEST.json``（与 summary 同内容，含隔离目录扫描/拉取结果）。
+
+    隔离目录来源（可叠加）：
+
+    * ``isolation_dirs`` 显式路径（调用方已知的 lane 目录，始终优先）；
+    * 活会话 CWD 的 ``/work``/``/tmp`` 顶层目录（``bridge session ps``）；
+    * 旧 runtime 上的只读扫描：``isolation_roots`` 下的顶层目录（``/work``
+      全收非基础设施目录；``/tmp`` 只收名字像 lane、或带 git 仓库且最近改过
+      的目录）。扫描用 ``bridge exec`` 直连旧后端端口，失败只回退到前两类，
+      绝不阻塞 Stop。
 
     工作区清单：``repo_names`` 显式给出时只用它（``cwd_source="explicit"``）；
     否则主路径是 ``bridge session ps`` 的活会话 CWD 顶层目录，与
@@ -414,14 +857,21 @@ def rescue_workspace_before_stop(
     ps 拿不到（失败、超时、空表）时回退到只用仓库清单（``cwd_source=
     "fallback-repos"``）。清单上限 20 个目录，超了记 ``skipped``（too-many-dirs）。
 
-    只拉清单内的目录，不拉整个 ``/work``。总预算 ``timeout_s``，单项
-    ``per_repo_timeout_s``，到点即放弃。任何失败（超时、目录过大、网络断、
+    只拉清单内的目录，不拉整个 ``/work`` 或整个 ``/tmp``。总预算 ``timeout_s``，
+    单项 ``per_repo_timeout_s``，到点即放弃。任何失败（超时、目录过大、网络断、
     远端没响应、bridge 二进制缺失）只记日志并继续下一个/直接返回，**绝不抛出**。
     返回的 summary 供控制器记 outcome；bridge 二进制缺失或整体异常时返回 None。
     """
     run = run or subprocess.run
     clock = clock or time.time
     dest_root = Path(dest_root).expanduser()
+    roots = tuple(
+        root
+        for root in (
+            _normalize_isolation_path(item) for item in (isolation_roots or ())
+        )
+        if root is not None
+    )
     summary: dict[str, Any] = {
         "ok": [],
         "failed": [],
@@ -432,6 +882,11 @@ def rescue_workspace_before_stop(
         "pi_sessions_status": "skipped",
         "pi_sessions_files": 0,
         "pi_sessions_bytes": 0,
+        "isolation_ok": [],
+        "isolation_failed": [],
+        "isolation_skipped": [],
+        "isolation_source": "",
+        "isolation_candidates": [],
     }
     tmpdir: Path | None = None
     try:
@@ -519,6 +974,8 @@ def rescue_workspace_before_stop(
                         )
 
         # ② 工作区清单：活会话 CWD 为主，控制面仓库清单为辅/回退。
+        ps_dirs: list[str] = []
+        ps_attempted = False
         if repo_names is not None:
             repos = [r for r in repo_names if r]
             summary["cwd_source"] = "explicit"
@@ -526,15 +983,17 @@ def rescue_workspace_before_stop(
             root = Path(home_root).expanduser() if home_root else Path.home()
             discovered = discover_workspace_repos(root)
             remaining = deadline - clock()
-            cwds: list[str] = []
             if remaining > 0:
-                cwds = _session_ps_cwds(
+                ps_dirs = _session_ps_dirs(
                     run=run,
                     bridge_bin=bridge_bin,
                     cfg_path=cfg_path,
                     backend=backend,
                     timeout_s=min(SESSION_PS_TIMEOUT_S, max(1.0, remaining)),
+                    roots=("/work", "/tmp"),
                 )
+                ps_attempted = True
+            cwds = [path[len("/work/"):] for path in ps_dirs if path.startswith("/work/")]
             if cwds:
                 summary["cwd_source"] = "session-ps"
                 repos = sorted(set(cwds) | set(discovered))
@@ -554,6 +1013,196 @@ def rescue_workspace_before_stop(
         if not repos:
             logger.info("rescue_skip lease_id=%s backend=%s reason=no-repos", lease_id, backend)
 
+        # ③ 隔离目录：显式路径 + 活会话 /tmp CWD + 旧 runtime 只读扫描。
+        # 这一步专门补“不在仓库/Session CWD 清单里、轮转后整棵消失”的
+        # /work/<lane> 与 /tmp 工作目录。
+        isolation_records: dict[str, dict[str, Any]] = {}
+        isolation_sources: set[str] = set()
+
+        def _add_isolation(
+            path: Any,
+            source: str,
+            *,
+            mtime: float = 0.0,
+            gits: Iterable[str] = (),
+        ) -> None:
+            norm = _normalize_isolation_path(path, roots or None)
+            if norm is None or norm in isolation_records:
+                return
+            isolation_records[norm] = {
+                "path": norm,
+                "source": source,
+                "mtime": float(mtime),
+                "git": [str(item) for item in gits][:4],
+            }
+            isolation_sources.add(source)
+
+        for path in isolation_dirs or ():
+            _add_isolation(path, "explicit")
+
+        if roots:
+            if not ps_attempted:
+                remaining = deadline - clock()
+                if remaining > 0:
+                    ps_dirs = _session_ps_dirs(
+                        run=run,
+                        bridge_bin=bridge_bin,
+                        cfg_path=cfg_path,
+                        backend=backend,
+                        timeout_s=min(SESSION_PS_TIMEOUT_S, max(1.0, remaining)),
+                        roots=roots,
+                    )
+            for path in ps_dirs:
+                if any(path == root or path.startswith(root + "/") for root in roots):
+                    _add_isolation(path, "session")
+
+            remaining = deadline - clock()
+            if remaining > 0:
+                since = (
+                    float(isolation_since)
+                    if isolation_since is not None
+                    else clock() - ISOLATION_RECENT_S
+                )
+                scanned = _scan_isolation_dirs(
+                    run=run,
+                    bridge_bin=bridge_bin,
+                    cfg_path=cfg_path,
+                    backend=backend,
+                    roots=roots,
+                    since=since,
+                    timeout_s=min(ISOLATION_SCAN_TIMEOUT_S, max(1.0, remaining)),
+                )
+                for record in scanned:
+                    _add_isolation(
+                        record.get("path"),
+                        "scan",
+                        mtime=float(record.get("mtime") or 0),
+                        gits=record.get("git") or (),
+                    )
+
+            # 扫描被 draining 拒绝时的兜底：从已拉回的 Pi 转录里找路径。
+            # 这一步不依赖旧 runtime 还在接 exec，Stop 后也仍可用。
+            try:
+                transcript_dirs = _transcript_isolation_candidates(pi_dest, roots)
+            except Exception:  # noqa: BLE001 — 转录解析失败只少一路来源
+                transcript_dirs = []
+            for path in transcript_dirs:
+                _add_isolation(path, "transcript")
+
+        # 已经在工作区清单里的 /work/<repo> 不重复拉：workspaces/ 下已有。
+        workspace_paths = {f"/work/{repo}" for repo in repos}
+        isolation_candidates = [
+            record
+            for path, record in isolation_records.items()
+            if path not in workspace_paths
+        ]
+        if len(isolation_candidates) > MAX_ISOLATION_DIRS:
+            excess = isolation_candidates[MAX_ISOLATION_DIRS:]
+            isolation_candidates = isolation_candidates[:MAX_ISOLATION_DIRS]
+            summary["isolation_skipped"].extend(record["path"] for record in excess)
+            logger.warning(
+                "rescue_skip lease_id=%s backend=%s item=isolation reason=too-many-dirs count=%s",
+                lease_id,
+                backend,
+                len(excess),
+            )
+        summary["isolation_source"] = "+".join(sorted(isolation_sources))
+        summary["isolation_candidates"] = isolation_candidates
+        if not isolation_candidates:
+            if roots:
+                logger.info(
+                    "rescue_skip lease_id=%s backend=%s item=isolation reason=no-candidates",
+                    lease_id,
+                    backend,
+                )
+        else:
+            logger.info(
+                "rescue_scan lease_id=%s backend=%s candidates=%s source=%s",
+                lease_id,
+                backend,
+                len(isolation_candidates),
+                summary["isolation_source"],
+            )
+
+        # 隔离目录优先，但给工作区仓库留一点预算，避免 lane 目录把常用仓库
+        # 抢救全部饿死。没有候选时不多取 clock()，保持旧路径行为不变。
+        isolation_deadline = deadline
+        if isolation_candidates and repos:
+            remaining = deadline - clock()
+            reserve = min(WORKSPACE_RESERVE_S, max(0.0, remaining * 0.25))
+            isolation_deadline = deadline - reserve
+
+        for record in isolation_candidates:
+            source_path = str(record["path"])
+            remaining = isolation_deadline - clock()
+            if remaining <= 0:
+                summary["isolation_skipped"].append(source_path)
+                logger.warning(
+                    "rescue_skip lease_id=%s backend=%s item=isolation path=%s reason=deadline",
+                    lease_id,
+                    backend,
+                    source_path,
+                )
+                continue
+            iso_dest = _isolation_dest(dest, source_path)
+            try:
+                iso_dest.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                summary["isolation_failed"].append(source_path)
+                logger.warning(
+                    "rescue_failed lease_id=%s backend=%s item=isolation path=%s stage=mkdir error=%s",
+                    lease_id,
+                    backend,
+                    source_path,
+                    type(exc).__name__,
+                )
+                continue
+            try:
+                rc = _sync_pull(
+                    run=run,
+                    bridge_bin=bridge_bin,
+                    dest=iso_dest,
+                    cfg_path=cfg_path,
+                    backend=backend,
+                    source=source_path,
+                    timeout_s=min(float(per_repo_timeout_s), max(1.0, remaining)),
+                )
+                if rc == 0:
+                    summary["isolation_ok"].append(source_path)
+                    logger.info(
+                        "rescue_ok lease_id=%s backend=%s item=isolation path=%s",
+                        lease_id,
+                        backend,
+                        source_path,
+                    )
+                else:
+                    summary["isolation_failed"].append(source_path)
+                    logger.warning(
+                        "rescue_failed lease_id=%s backend=%s item=isolation path=%s rc=%s",
+                        lease_id,
+                        backend,
+                        source_path,
+                        rc,
+                    )
+            except subprocess.TimeoutExpired:
+                summary["isolation_failed"].append(source_path)
+                logger.warning(
+                    "rescue_failed lease_id=%s backend=%s item=isolation path=%s reason=timeout",
+                    lease_id,
+                    backend,
+                    source_path,
+                )
+            except Exception as exc:  # noqa: BLE001 — 单目录失败不影响其余
+                summary["isolation_failed"].append(source_path)
+                logger.warning(
+                    "rescue_failed lease_id=%s backend=%s item=isolation path=%s error=%s",
+                    lease_id,
+                    backend,
+                    source_path,
+                    type(exc).__name__,
+                )
+
+        # ④ 工作区仓库：沿用原行为（活会话 CWD ∪ 控制面仓库清单）。
         for repo in repos:
             remaining = deadline - clock()
             if remaining <= 0:
@@ -649,14 +1298,19 @@ def make_pre_stop_rescue(
     timeout_s: float = DEFAULT_RESCUE_TIMEOUT_S,
     per_repo_timeout_s: float = DEFAULT_PER_REPO_TIMEOUT_S,
     rotation_config_path: str | Path | None = None,
+    isolation_roots: Iterable[str] | None = None,
+    isolation_dirs: Iterable[str] | None = None,
+    isolation_since: float | None = None,
     run: Callable[..., Any] | None = None,
 ) -> Callable[[str, str, str], dict[str, Any] | None]:
     """构造 ``pre_stop_rescue(lease_id, backend, account="") -> dict | None``，供控制器在 Stop 前调用。
 
     legacy 租约名（如 ``colab``）按 account 解析到 relay 端口（见
     ``resolve_backend_port``）。返回 ``rescue_workspace_before_stop`` 的
-    summary（原样，供控制器记录 outcome；含 Pi 会话文件拉取结果与工作区清单）；
-    未知后端/异常时返回 ``None``。
+    summary（原样，供控制器记录 outcome；含 Pi 会话文件拉取结果、隔离目录与
+    工作区清单）；未知后端/异常时返回 ``None``。``isolation_roots`` 默认不
+    扫描（空），生产在 ``admin_app`` 传 ``DEFAULT_ISOLATION_ROOTS``；也可用
+    ``isolation_dirs`` 显式给出已知 lane 目录。
 
     内部已做整体 try/except：任何异常只记日志。控制器侧还会再包一层，
     两道保险保证抢救失败不会阻塞 Stop。
@@ -680,6 +1334,9 @@ def make_pre_stop_rescue(
                 token_file=token_file,
                 port=port,
                 dest_root=dest_root,
+                isolation_roots=isolation_roots,
+                isolation_dirs=isolation_dirs,
+                isolation_since=isolation_since,
                 timeout_s=timeout_s,
                 per_repo_timeout_s=per_repo_timeout_s,
                 run=run,

@@ -205,6 +205,80 @@ class ParseSessionPsCwdsTest(unittest.TestCase):
         self.assertEqual(rr.parse_session_ps_cwds(None), [])
 
 
+class ParseSessionPsDirsTest(unittest.TestCase):
+    PS_TABLE = (
+        "BACKEND  ID      STATE      PID   AGE    ATTACH  DETAIL  OUT    STDIN  CWD  CMD\n"
+        "colab-c  abc123  ACTIVE     4242  5m03s  1       已连接  12/34  0      /work/one-agent/sub  pi\n"
+        "colab-c  def456  SUSPENDED  4243  2m00s  2       断线 30s  5/6    0      /tmp/lane-ps/sub  pi\n"
+        "colab-c  ghi789  ACTIVE     4244  1m00s  1       已连接  1/2    0      /tmp/other  pi\n"
+        "colab-c  jkl012  QUEUED     -     10s    0       排队第 3 位  0/0    0      /tmp/queued  pi\n"
+    )
+
+    def test_returns_absolute_tops_for_both_roots(self):
+        self.assertEqual(
+            rr.parse_session_ps_dirs(self.PS_TABLE, ("/work", "/tmp")),
+            ["/tmp/lane-ps", "/tmp/other", "/work/one-agent"],
+        )
+
+    def test_restricts_to_requested_roots(self):
+        self.assertEqual(rr.parse_session_ps_dirs(self.PS_TABLE, ("/tmp",)), ["/tmp/lane-ps", "/tmp/other"])
+        self.assertEqual(rr.parse_session_ps_dirs(self.PS_TABLE, ("/work",)), ["/work/one-agent"])
+
+
+class IsolationScanParseTest(unittest.TestCase):
+    def _scan(self, records):
+        lines = [rr._ISOLATION_SCAN_BEGIN]
+        lines.extend(json.dumps(rec, ensure_ascii=False) for rec in records)
+        lines.append(rr._ISOLATION_SCAN_END)
+        return "\n".join(lines)
+
+    def test_parses_only_marked_json_and_dedupes(self):
+        text = "\n".join(
+            [
+                "bridge exec: starting old runtime",
+                rr._ISOLATION_SCAN_BEGIN,
+                json.dumps(
+                    {"path": "/work/lane-b", "mtime": 200, "git": [""], "source": "evil"}
+                ),
+                "not json",
+                json.dumps({"path": "/work/lane-a", "mtime": 100}),
+                json.dumps({"path": "/work/lane-b/sub", "mtime": 50}),
+                json.dumps({"path": "relative/lane", "mtime": 300}),
+                json.dumps({"path": "/work/../etc", "mtime": 300}),
+                json.dumps({"path": "/", "mtime": 300}),
+                json.dumps({"path": "/work/lane-a", "mtime": 150}),  # 同一路径取较新
+                rr._ISOLATION_SCAN_END,
+                json.dumps({"path": "/work/after-marker"}),
+            ]
+        )
+        records = rr.parse_isolation_scan(text, ("/work", "/tmp"))
+        self.assertEqual(
+            [rec["path"] for rec in records],
+            ["/work/lane-b", "/work/lane-a", "/work/lane-b/sub"],
+        )
+        self.assertEqual(records[0]["git"], [""])
+        self.assertEqual(records[0]["source"], "scan")
+        self.assertEqual(records[1]["mtime"], 150.0)
+
+    def test_missing_markers_bad_json_and_out_of_root_return_empty(self):
+        self.assertEqual(rr.parse_isolation_scan("", ("/work",)), [])
+        self.assertEqual(rr.parse_isolation_scan("not json", ("/work",)), [])
+        text = self._scan([{"path": "/tmp/lane-x", "mtime": 1}])
+        self.assertEqual(rr.parse_isolation_scan(text, ("/work",)), [])
+
+    def test_isolation_roots_from_env(self):
+        self.assertEqual(
+            rr.isolation_roots_from_env(env={}), rr.DEFAULT_ISOLATION_ROOTS
+        )
+        self.assertEqual(rr.isolation_roots_from_env(env={"COLAB_RESCUE_ISOLATION_ROOTS": ""}), ())
+        self.assertEqual(
+            rr.isolation_roots_from_env(
+                env={"COLAB_RESCUE_ISOLATION_ROOTS": "/work:/tmp:/bad/../x:/"}
+            ),
+            ("/work", "/tmp"),
+        )
+
+
 class LoggerTest(unittest.TestCase):
     def test_logger_is_colab_lab_rotation(self):
         # 抢救日志必须进 rotation.jsonl：日志器是 colab_lab.rotation，
@@ -395,6 +469,276 @@ class RescueWorkspaceTest(unittest.TestCase):
         self.assertEqual(summary["skipped"], ["dir-20", "dir-21"])
         # pi pull + 20 个工作区 pull。
         self.assertEqual(len(calls), 21)
+
+    @staticmethod
+    def _scan_output(records):
+        lines = [rr._ISOLATION_SCAN_BEGIN]
+        lines.extend(json.dumps(rec, ensure_ascii=False) for rec in records)
+        lines.append(rr._ISOLATION_SCAN_END)
+        return ("\n".join(lines) + "\n").encode()
+
+    def test_isolation_explicit_session_and_scan_are_pulled(self):
+        calls: list[list[str]] = []
+        ps_table = (
+            "BACKEND  ID      STATE      PID   AGE    ATTACH  DETAIL  OUT    STDIN  CWD  CMD\n"
+            "colab-c  abc123  ACTIVE     4242  5m03s  1       已连接  12/34  0      /tmp/lane-ps/sub  pi\n"
+        )
+        scan = self._scan_output(
+            [
+                {"path": "/work/repo-a", "mtime": 400, "git": [""]},
+                {"path": "/work/lane-scan", "mtime": 300, "git": [""]},
+                {"path": "/tmp/lane-scan", "mtime": 200, "git": ["repo"]},
+            ]
+        )
+
+        def fake_run(cmd, **kw):
+            calls.append(list(cmd))
+            if cmd[1] == "session":
+                return _FakeProc(returncode=0, stdout=ps_table.encode())
+            if cmd[1] == "exec":
+                return _FakeProc(returncode=0, stdout=scan)
+            return _FakeProc(returncode=0)
+
+        summary = rr.rescue_workspace_before_stop(
+            "L1",
+            "colab-c",
+            bridge_bin="/usr/bin/bridge",
+            token_file=str(self.token),
+            port=19004,
+            dest_root=self.dest,
+            repo_names=["repo-a"],
+            isolation_roots=("/work", "/tmp"),
+            isolation_dirs=["/work/lane-explicit"],
+            run=fake_run,
+            clock=lambda: NOW,
+        )
+        self.assertIsNotNone(summary)
+        self.assertEqual(summary["ok"], ["repo-a"])
+        self.assertEqual(
+            summary["isolation_ok"],
+            [
+                "/work/lane-explicit",
+                "/tmp/lane-ps",
+                "/work/lane-scan",
+                "/tmp/lane-scan",
+            ],
+        )
+        self.assertEqual(summary["isolation_source"], "explicit+scan+session")
+        self.assertEqual(summary["isolation_failed"], [])
+        # /work/repo-a 已进工作区清单，不重复当隔离目录拉。
+        self.assertNotIn("/work/repo-a", summary["isolation_ok"])
+        stamp = rr._utc_stamp(NOW)
+        for rel in (
+            "isolation/work/lane-explicit",
+            "isolation/tmp/lane-ps",
+            "isolation/work/lane-scan",
+            "isolation/tmp/lane-scan",
+            "workspaces/repo-a",
+        ):
+            self.assertTrue((self.dest / "L1" / stamp / rel).is_dir(), rel)
+        pulls = [c for c in calls if c[1:3] == ["sync", "pull"]]
+        froms = [c[c.index("-from") + 1] for c in pulls]
+        self.assertEqual(
+            froms,
+            [
+                "/tmp/.pi/agent/sessions",
+                "/work/lane-explicit",
+                "/tmp/lane-ps",
+                "/work/lane-scan",
+                "/tmp/lane-scan",
+                "/work/repo-a",
+            ],
+        )
+        exec_calls = [c for c in calls if c[1] == "exec"]
+        self.assertEqual(len(exec_calls), 1)
+        self.assertIn("-backend", exec_calls[0])
+        self.assertEqual(exec_calls[0][exec_calls[0].index("-backend") + 1], "colab-c")
+        manifest = json.loads((self.dest / "L1" / stamp / "MANIFEST.json").read_text())
+        self.assertEqual(manifest["isolation_ok"], summary["isolation_ok"])
+        self.assertEqual(len(manifest["isolation_candidates"]), 4)
+        self.assertEqual(
+            [rec["git"] for rec in manifest["isolation_candidates"]],
+            [[], [], [""], ["repo"]],
+        )
+
+    def test_scan_failure_falls_back_to_pi_transcript_paths(self):
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **kw):
+            calls.append(list(cmd))
+            if cmd[1] == "session":
+                return _FakeProc(returncode=1)
+            if cmd[1] == "exec":
+                return _FakeProc(returncode=1, stderr=b"draining")
+            if cmd[cmd.index("-from") + 1] == "/tmp/.pi/agent/sessions":
+                dest = Path(cmd[3])
+                dest.mkdir(parents=True, exist_ok=True)
+                (dest / "2026-12-15T00-00-00-000Z_x.jsonl").write_text(
+                    json.dumps(
+                        {
+                            "type": "message",
+                            "text": "cd /tmp/lane-transcript/sub && echo ok; "
+                            "cd /tmp/random && ls; cd /work/lane-from-transcript",
+                        }
+                    )
+                )
+            return _FakeProc(returncode=0)
+
+        summary = rr.rescue_workspace_before_stop(
+            "L1",
+            "colab-c",
+            bridge_bin="/usr/bin/bridge",
+            token_file=str(self.token),
+            port=19004,
+            dest_root=self.dest,
+            repo_names=[],
+            isolation_roots=("/work", "/tmp"),
+            run=fake_run,
+            clock=lambda: NOW,
+        )
+        self.assertIsNotNone(summary)
+        self.assertEqual(summary["isolation_source"], "transcript")
+        self.assertEqual(
+            summary["isolation_ok"],
+            ["/tmp/lane-transcript", "/work/lane-from-transcript"],
+        )
+        pulls = [c for c in calls if c[1:3] == ["sync", "pull"]]
+        froms = [c[c.index("-from") + 1] for c in pulls]
+        self.assertEqual(
+            froms,
+            [
+                "/tmp/.pi/agent/sessions",
+                "/tmp/lane-transcript",
+                "/work/lane-from-transcript",
+            ],
+        )
+
+    def test_isolation_top_filters_tmp_noise(self):
+        self.assertEqual(rr._isolation_top("/tmp/lane-a/sub", ("/work", "/tmp")), "/tmp/lane-a")
+        self.assertEqual(rr._isolation_top("/work/foo/bar", ("/work", "/tmp")), "/work/foo")
+        self.assertIsNone(rr._isolation_top("/tmp/random", ("/work", "/tmp")))
+        self.assertIsNone(rr._isolation_top("/tmp/.pi/x", ("/work", "/tmp")))
+        self.assertIsNone(rr._isolation_top("/etc/passwd", ("/work", "/tmp")))
+
+    def test_scan_failure_keeps_explicit_and_workspace(self):
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **kw):
+            calls.append(list(cmd))
+            if cmd[1] == "session":
+                return _FakeProc(returncode=1)
+            if cmd[1] == "exec":
+                return _FakeProc(returncode=2, stderr=b"lease draining")
+            return _FakeProc(returncode=0)
+
+        summary = rr.rescue_workspace_before_stop(
+            "L1",
+            "colab-c",
+            bridge_bin="/usr/bin/bridge",
+            token_file=str(self.token),
+            port=19004,
+            dest_root=self.dest,
+            repo_names=["repo-a"],
+            isolation_roots=("/work", "/tmp"),
+            isolation_dirs=["/tmp/lane-exp"],
+            run=fake_run,
+            clock=lambda: NOW,
+        )
+        self.assertIsNotNone(summary)
+        self.assertEqual(summary["isolation_ok"], ["/tmp/lane-exp"])
+        self.assertEqual(summary["isolation_failed"], [])
+        self.assertEqual(summary["isolation_source"], "explicit")
+        self.assertEqual(summary["ok"], ["repo-a"])
+        # 扫描失败仍尝试了 ps，但没有候选时不会多拉。
+        self.assertEqual(len([c for c in calls if c[1] == "session"]), 1)
+        self.assertEqual(len([c for c in calls if c[1] == "exec"]), 1)
+
+    def test_isolation_pull_failure_marks_failed_but_workspace_continues(self):
+        scan = self._scan_output([{"path": "/tmp/lane-bad", "mtime": 100}])
+
+        def fake_run(cmd, **kw):
+            if cmd[1] == "session":
+                return _FakeProc(returncode=1)
+            if cmd[1] == "exec":
+                return _FakeProc(returncode=0, stdout=scan)
+            if cmd[cmd.index("-from") + 1] == "/tmp/lane-bad":
+                return _FakeProc(returncode=1)
+            return _FakeProc(returncode=0)
+
+        summary = rr.rescue_workspace_before_stop(
+            "L1",
+            "colab-c",
+            bridge_bin="/usr/bin/bridge",
+            token_file=str(self.token),
+            port=19004,
+            dest_root=self.dest,
+            repo_names=["repo-a"],
+            isolation_roots=("/tmp",),
+            run=fake_run,
+            clock=lambda: NOW,
+        )
+        self.assertIsNotNone(summary)
+        self.assertEqual(summary["isolation_failed"], ["/tmp/lane-bad"])
+        self.assertEqual(summary["isolation_ok"], [])
+        self.assertEqual(summary["ok"], ["repo-a"])
+
+    def test_workspace_repo_not_duplicated_as_isolation(self):
+        scan = self._scan_output([{"path": "/work/repo-a", "mtime": 100, "git": [""]}])
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **kw):
+            calls.append(list(cmd))
+            if cmd[1] == "session":
+                return _FakeProc(returncode=1)
+            if cmd[1] == "exec":
+                return _FakeProc(returncode=0, stdout=scan)
+            return _FakeProc(returncode=0)
+
+        summary = rr.rescue_workspace_before_stop(
+            "L1",
+            "colab-c",
+            bridge_bin="/usr/bin/bridge",
+            token_file=str(self.token),
+            port=19004,
+            dest_root=self.dest,
+            repo_names=["repo-a"],
+            isolation_roots=("/work",),
+            run=fake_run,
+            clock=lambda: NOW,
+        )
+        self.assertIsNotNone(summary)
+        self.assertEqual(summary["isolation_candidates"], [])
+        self.assertEqual(summary["isolation_ok"], [])
+        pulls = [c for c in calls if c[1:3] == ["sync", "pull"]]
+        self.assertEqual(
+            [c[c.index("-from") + 1] for c in pulls],
+            ["/tmp/.pi/agent/sessions", "/work/repo-a"],
+        )
+
+    def test_isolation_cap_skips_excess(self):
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **kw):
+            calls.append(list(cmd))
+            return _FakeProc(returncode=0)
+
+        dirs = [f"/tmp/lane-{i:02d}" for i in range(10)]
+        summary = rr.rescue_workspace_before_stop(
+            "L1",
+            "colab-c",
+            bridge_bin="/usr/bin/bridge",
+            token_file=str(self.token),
+            port=19004,
+            dest_root=self.dest,
+            repo_names=[],
+            isolation_dirs=dirs,
+            run=fake_run,
+            clock=lambda: NOW,
+        )
+        self.assertIsNotNone(summary)
+        self.assertEqual(summary["isolation_ok"], dirs[:8])
+        self.assertEqual(summary["isolation_skipped"], dirs[8:])
+        self.assertEqual(len(calls), 1 + 8)  # pi + 8 个隔离目录
 
     def test_no_bridge_bin_returns_none(self):
         summary = rr.rescue_workspace_before_stop(
