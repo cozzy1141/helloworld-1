@@ -39,7 +39,8 @@
 - 定向：`pytest -q tests/test_executor_lease.py -k "WorkspaceSource or source_missing or empty_shell or git_missing_source or note_skipped or WorkspaceSyncBackoff"` → `23 passed, 167 deselected`。
 - 目标模块：`pytest -q tests/test_executor_lease.py` → `190 passed, 23 subtests passed`。
 - `py_compile harness/executor_lease.py tests/test_executor_lease.py` 通过。
-- 相关套件复跑见结算补充（若与上不一致以补充为准）。
+- 相关套件（`test_executor_lease` + scheduler/cred/bootstrap/evidence/runtime-config/yaml-packaging/gitcred-capability/bridge-refresh/no-reclaim/rotation-controller 共 13 文件）：`568 passed, 23 subtests passed`。
+- 首提交 `5b5d48b` 已推 origin，本报告数字更新为其后第二提交；`ls-remote` 可核分支 head。
 
 ## 新问题
 
