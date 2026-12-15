@@ -140,7 +140,7 @@ func buildPreservationManifest(snap *gitSnapshot, trace, sid string, extraWarnin
 	}
 	if len(snap.Untracked) > 0 {
 		m.Warnings = append(m.Warnings, fmt.Sprintf(
-			"%d untracked file(s) inventoried in untracked.txt; their contents travel only via workspace sync inside the session cwd — anything outside remoteCwd (e.g. isolation dirs named by the old host) is not preserved by migration",
+			"%d untracked file(s) inventoried in untracked.txt; their contents travel only via workspace sync inside the session cwd — anything outside remoteCwd is covered separately by source-lease isolation harvest (migrate_preserve_source.go: preserve-isolation events + iso-manifest), not by this bundle",
 			len(snap.Untracked)))
 	}
 	if snap.UntrackedTruncated {
