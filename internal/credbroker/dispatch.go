@@ -50,7 +50,19 @@ type DispatchSpec struct {
 // ceilings; this layer additionally refuses declarations that ask for force or
 // deletion, because those are never part of a lane's pre-authorization and the
 // dispatch path must not become a way to widen the stage3 policy.
-func (s DispatchSpec) Validate() error {
+func (s DispatchSpec) Validate() error { return s.validate(false) }
+
+// ValidateLeaseGrants validates a declaration used with lease-mode derivation.
+//
+// A lease-derived capability is server-side narrowed to the parent lease, so a
+// declaration may describe the same integration scope as the lease it derives
+// from. In particular allow_integration is meaningful here: the broker still
+// requires the parent lease to carry that permission, and derivation can only
+// narrow it. In issue mode (Validate) the field remains forbidden because
+// there is no parent lease to inherit from.
+func (s DispatchSpec) ValidateLeaseGrants() error { return s.validate(true) }
+
+func (s DispatchSpec) validate(leaseDerivation bool) error {
 	if len(s.Grants) == 0 {
 		return fmt.Errorf("cred-dispatch: no grants declared")
 	}
@@ -71,8 +83,8 @@ func (s DispatchSpec) Validate() error {
 		if g.Delete {
 			return fmt.Errorf("cred-dispatch: grant[%d] requests delete; dispatch grants are never delete", i)
 		}
-		if g.AllowIntegration {
-			return fmt.Errorf("cred-dispatch: grant[%d] requests allow_integration; only lease bootstrap may grant integration refs", i)
+		if g.AllowIntegration && !leaseDerivation {
+			return fmt.Errorf("cred-dispatch: grant[%d] requests allow_integration; only lease bootstrap or lease derivation may grant integration refs", i)
 		}
 		if err := validateGrant(kind, g); err != nil {
 			return fmt.Errorf("cred-dispatch: grant[%d]: %w", i, err)
@@ -88,14 +100,18 @@ func (s DispatchSpec) Validate() error {
 				// Defense in depth: Authorize() already refuses these refs, but
 				// a declaration naming an integration branch should be rejected
 				// at issue time rather than producing a token whose only outcome
-				// is a later denial.
-				if protectedPush(pat) {
+				// is a later denial. Lease derivation may name one only when the
+				// declaration explicitly inherits allow_integration; the broker
+				// then checks it against the parent lease before minting.
+				if protectedPush(pat) && !(leaseDerivation && g.AllowIntegration) {
 					return fmt.Errorf("cred-dispatch: grant[%d] names protected branch %q", i, pat)
 				}
 			}
 		}
 	}
-	if kind == KindGit && strings.TrimSpace(s.Repo) == "" {
+	if kind == KindGit && !leaseDerivation && strings.TrimSpace(s.Repo) == "" {
+		// Lease derivation inherits the repo binding from the parent lease; a
+		// declaration is not allowed to widen or replace it.
 		return fmt.Errorf("cred-dispatch: git capability needs a repo binding")
 	}
 	ttl := s.TTL

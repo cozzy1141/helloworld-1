@@ -188,8 +188,11 @@ func parseCredDispatchConfig(getenv func(string) string) (credDispatchConfig, er
 	leaseTokenFile := strings.TrimSpace(getenv(envCredLeaseTokenFile))
 	if mode == credDispatchModeLease {
 		// Lease mode: grants are optional (empty inherits the lease's set).
+		// Validate against lease derivation (not standalone issue): a
+		// declaration may name allow_integration because the broker narrows it
+		// against the parent lease and refuses anything the parent lacks.
 		if len(decl.Grants) > 0 {
-			if err := spec.Validate(); err != nil {
+			if err := spec.ValidateLeaseGrants(); err != nil {
 				return credDispatchConfig{}, err
 			}
 		}

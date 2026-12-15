@@ -57,10 +57,16 @@ const (
 type Config struct {
 	// Enabled forces the gate on for every spawn. When false, Auto still
 	// activates the gate for credential-dispatch spawns (an acp-remote env
-	// file in argv, or BRIDGE_CRED_* in the request env).
+	// file in argv, or BRIDGE_CRED_* in the request env) unless AutoDisabled
+	// is set.
 	Enabled bool
 	// Disabled is the explicit kill switch (BRIDGE_CRED_SPAWN_GATE=off).
 	Disabled bool
+	// AutoDisabled suppresses auto activation when both credential-plane
+	// switches are off. NewFromEnv sets it during rollback so an ordinary
+	// acp-remote env file (which also carries model keys) is not mistaken for
+	// a credential-dispatch spawn and rejected for missing BRIDGE_CRED_*.
+	AutoDisabled bool
 
 	BridgeVersion   string // version of the currently running process
 	RequiredVersion string // version the on-disk bridge must report
@@ -287,6 +293,11 @@ func NewFromEnv(runningVersion string, logf func(string, ...any)) *Gate {
 		}
 	} else if envOn(getenv, "BRIDGE_CRED_CAPABILITY_ONLY") || envOn(getenv, "BRIDGE_CRED_DISPATCH") {
 		cfg.Enabled = true
+	} else {
+		// Both plane switches are off and there is no explicit spawn gate:
+		// stay inert even when the child argv names an acp env file. This is
+		// the single-lease canary rollback contract.
+		cfg.AutoDisabled = true
 	}
 	return New(cfg, Deps{Getenv: getenv, Logf: logf})
 }
@@ -399,8 +410,14 @@ func (g *Gate) PrepareSpawn(ctx context.Context, req SpawnRequest) (map[string]s
 		envFile = envFileFromArgv(req.Argv, g.cfg.EnvFileDir)
 	}
 	explicitEnv := credEnvFromMap(req.ExtraEnv)
-	active := g.cfg.Enabled || len(explicitEnv) > 0 || envFile != ""
+	autoActive := !g.cfg.AutoDisabled && (len(explicitEnv) > 0 || envFile != "")
+	active := g.cfg.Enabled || autoActive
 	if !active {
+		// Rollback path: the credential plane is off. An acp env file may still
+		// exist for model secrets; it is not credential-dispatch and must not be
+		// rejected for missing BRIDGE_CRED_* keys.
+		audit.Result = "skip"
+		audit.Reason = "cred_plane_disabled"
 		return nil, audit, nil
 	}
 

@@ -1272,27 +1272,31 @@ func sessionNewHook(logf func(format string, args ...any), fwd *pathrewrite.Mapp
 // acpFlags 是 acp-remote 的全部命令行参数。parseAcpFlags 只做解析，
 // 不读配置、不建连接，便于单测。
 type acpFlags struct {
-	backend         string
-	cfgPath         string
-	cwd             string
-	adapter         string
-	adapterArgs     []string
-	envKeys         string
-	sets            []string
-	verbose         bool
-	fallback        bool
-	waitMax         time.Duration
-	waitSet         bool // -wait 是否被显式指定（未指定时用连接期默认排队上限）
-	queuePriority   int
-	queueDeadline   time.Duration
-	syncMode        string
-	syncMaxMB       int64
-	syncIfMissing   bool
-	estMB           int64
-	traceFlag       string
-	tasksFlag       string
-	envFile         bool
-	envFrom         string
+	backend       string
+	cfgPath       string
+	cwd           string
+	adapter       string
+	adapterArgs   []string
+	envKeys       string
+	sets          []string
+	verbose       bool
+	fallback      bool
+	waitMax       time.Duration
+	waitSet       bool // -wait 是否被显式指定（未指定时用连接期默认排队上限）
+	queuePriority int
+	queueDeadline time.Duration
+	syncMode      string
+	syncMaxMB     int64
+	syncIfMissing bool
+	estMB         int64
+	traceFlag     string
+	tasksFlag     string
+	envFile       bool
+	envFrom       string
+	// fileEnv is the parsed -env-from file. It is the same source used for
+	// the lane environment, so credential-plane switches in that file are not
+	// silently ignored just because they are absent from the process env.
+	fileEnv         map[string]string
 	settingsPath    string
 	artifactsPath   string
 	configDir       string
@@ -1310,6 +1314,19 @@ type acpFlags struct {
 	pinLease    string
 	pinMode     string
 	pinAffinity string
+}
+
+// lookupEnv resolves a setting from the 0600 env file first, then the process
+// environment. The file is the documented rotation entry point; reading only
+// os.Getenv here would make BRIDGE_CRED_* file-only configuration invisible to
+// the dispatch/refresh/lease-end wiring.
+func (f *acpFlags) lookupEnv(key string) string {
+	if f != nil && f.fileEnv != nil {
+		if v, ok := f.fileEnv[key]; ok {
+			return v
+		}
+	}
+	return os.Getenv(key)
 }
 
 var errNoAdapter = errors.New("acp-remote: 缺少 -adapter")
@@ -1540,6 +1557,7 @@ func collectAcpEnv(f *acpFlags, trace string) ([]string, error) {
 	if ferr != nil {
 		return nil, fmt.Errorf("读取 %s 失败: %w", f.envFrom, ferr)
 	}
+	f.fileEnv = fileEnv
 	settingsEnv, serr := loadSettingsEnv(f.settingsPath)
 	if serr != nil {
 		fmt.Fprintf(os.Stderr, "[acp-remote] 读原配置 %s 失败（%v），模型变量退回 spec 值\n", f.settingsPath, serr)
@@ -1874,24 +1892,34 @@ func newAcpRunner(f *acpFlags, cfg *acpConfig, mgr *sched.Manager, envPairs []st
 		}
 	}
 	r.logf = func(format string, args ...any) {
-		if f.verbose {
+		// Credential-plane audit lines are operational state, not debug noise:
+		// keep them visible without -log so a skipped derive is never silent.
+		if f.verbose || strings.HasPrefix(format, "CRED-") {
 			// 远端 Meta 帧会带完整 argv（含环境变量）；日志必须脱敏。
 			fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s %s\n", cfg.trace, redactSecrets(fmt.Sprintf(format, args...)))
 		}
 	}
 	// Stage4 dispatch-time capability wiring. newCredDispatchIssuer returns nil
 	// when BRIDGE_CRED_DISPATCH is unset/off, so the default path is identical.
-	r.credRefresh = parseCredRefreshConfig(os.Getenv)
-	r.credDispatch = newCredDispatchIssuer(os.Getenv, f.envFile, r.logf)
-	if r.credDispatch != nil && r.credDispatch.err == nil {
+	// Credential-plane settings use the same env-file-first source as the lane
+	// environment; process-env-only lookup silently ignored production config.
+	r.credRefresh = parseCredRefreshConfig(f.lookupEnv)
+	r.credDispatch = newCredDispatchIssuer(f.lookupEnv, f.envFile, r.logf)
+	if r.credDispatch == nil {
+		if raw := strings.TrimSpace(f.lookupEnv(envCredDispatch)); raw != "" {
+			r.logf("CRED-DISPATCH-SKIP trace=%s reason=dispatch-%s", cfg.trace, raw)
+		}
+	} else if r.credDispatch.err == nil {
 		r.logf("CRED-DISPATCH-ENABLED trace=%s socket=%s mode=%s", cfg.trace, r.credDispatch.cfg.AdminSocket, r.credDispatch.cfg.Mode)
+	} else {
+		r.logf("CRED-DISPATCH-CONFIG-ERR trace=%s err=%v", cfg.trace, r.credDispatch.err)
 	}
 	// Stage7b lease-death hook. Off unless BRIDGE_CRED_LEASE_END=on.
-	if sup, lerr := newLeaseEndSupervisor(os.Getenv, r.logf); lerr != nil {
+	if sup, lerr := newLeaseEndSupervisor(f.lookupEnv, r.logf); lerr != nil {
 		r.logf("CRED-LEASE-END-OFF trace=%s err=%v", cfg.trace, lerr)
 	} else if sup != nil {
 		r.leaseEnd = sup
-		r.logf("CRED-LEASE-END-ENABLED trace=%s socket=%s", cfg.trace, os.Getenv(envCredAdminSocket))
+		r.logf("CRED-LEASE-END-ENABLED trace=%s socket=%s", cfg.trace, f.lookupEnv(envCredAdminSocket))
 	}
 	tlPath := cfg.tasksPath
 	r.appendTask = func(rec tasklog.Record) {
@@ -2212,11 +2240,14 @@ func runAcp(f *acpFlags) (code int, fatalMsg string) {
 	if err != nil {
 		return 1, err.Error()
 	}
-	if err := validateCapabilityOnlyEnv(os.Getenv); err != nil {
-		return 1, err.Error()
-	}
 	envPairs, err := collectAcpEnv(f, cfg.trace)
 	if err != nil {
+		return 1, err.Error()
+	}
+	// Validate after the env file is parsed: capability-only may live only in
+	// the 0600 file (the production rotation shape), so os.Getenv alone would
+	// silently bypass the fail-closed startup check.
+	if err := validateCapabilityOnlyEnv(f.lookupEnv); err != nil {
 		return 1, err.Error()
 	}
 	// A-v1 启动时 dispatch 检查（preflight 之前）：只有显式
