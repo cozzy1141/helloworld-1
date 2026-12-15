@@ -39,7 +39,19 @@ dash 的 Windows 安装命令实际指向已验证镜像 `code.stickland.top/dl`
 ```sh
 VERSION=<x.y.z> ARCHES=amd64 bash scripts/build-windows.sh
 TAG=v<x.y.z> DRY_RUN=1 bash scripts/sync-bridge-release.sh   # 只打印计划
+bash scripts/test-sync-bridge-release.sh                     # mock GitHub API 单元回测（本地，不发外网请求）
 ```
+
+mock 回测（`scripts/test-sync-bridge-release.sh`，假 token + 假 dist，
+`GITHUB_API_BASE` 指向 127.0.0.1 mock）覆盖：dry-run 无 token 零请求、
+无 secret 非 dry-run fail-closed 明确报错且零请求、sha256 不符网络前
+退出、release 不存在时创建并上传（字节逐一核对）、同名旧资产先删后传。
+
+GitHub 手动兜底（`release-publish.yml`）两条口径：checkout 固定为输入
+tag 本身（tag 须已存在于本仓，保证构建代码即被发布代码）；非 dry-run
+时第一步校验仓库 secret `BRIDGE_RELEASE_PAT`，缺失即 `::error::`
+退出（fail-closed），dry-run 只打印提示不要求 secret。CNB 主链路无
+此步、由同步脚本本身在无 token 时报错退出。
 
 ## 密钥（只引用名字，值不入仓）
 
