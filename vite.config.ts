@@ -10,6 +10,9 @@ import { defineConfig } from "vite";
  */
 export default defineConfig({
   esbuild: { jsx: "automatic" },
+  // The release script builds to an isolated temp directory; do not copy the
+  // whole existing public/ tree (including stale wave3-app entries) into it.
+  publicDir: false,
   build: {
     outDir: "public",
     emptyOutDir: false,

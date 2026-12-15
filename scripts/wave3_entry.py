@@ -10,6 +10,7 @@ src」这段逻辑抽出来，既能被 build 脚本复用，也能被 tests/ �
 用法：
   scripts/wave3_entry.py resolve --index public/index.html
   scripts/wave3_entry.py switch  --index public/index.html --entry wave3-app-abc123.js
+  scripts/wave3_entry.py select  --dir <fresh-build-assets-dir>
 
 退出码：0 成功；1 断言失败（0 个或多于 1 个模块入口、入口名不合法、文件缺失）。
 """
@@ -69,6 +70,32 @@ def cmd_resolve(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_select(args: argparse.Namespace) -> int:
+    directory = Path(args.dir)
+    if not directory.is_dir():
+        raise SystemExit(f"assets directory not found: {directory}")
+    marker = args.marker.encode("utf-8")
+    matches = []
+    for candidate in sorted(directory.iterdir()):
+        if not candidate.is_file():
+            continue
+        if not (candidate.name.startswith("wave3-app-") and candidate.name.endswith(".js")):
+            continue
+        if marker in candidate.read_bytes():
+            matches.append(candidate.name)
+    if not matches:
+        raise SystemExit(
+            f"no wave3-app bundle containing {args.marker!r} in {directory}"
+        )
+    if len(matches) != 1:
+        raise SystemExit(
+            f"expected exactly one wave3-app bundle containing {args.marker!r} "
+            f"in {directory}, found {len(matches)}: {', '.join(matches)}"
+        )
+    print(matches[0])
+    return 0
+
+
 def cmd_switch(args: argparse.Namespace) -> int:
     path = Path(args.index)
     entry = args.entry
@@ -101,6 +128,11 @@ def main(argv: list[str] | None = None) -> int:
     p_switch.add_argument("--index", default="public/index.html")
     p_switch.add_argument("--entry", required=True)
     p_switch.set_defaults(func=cmd_switch)
+
+    p_select = sub.add_parser("select", help="从本次构建目录选出唯一主 bundle")
+    p_select.add_argument("--dir", required=True)
+    p_select.add_argument("--marker", default="mcp-server-retry")
+    p_select.set_defaults(func=cmd_select)
 
     args = parser.parse_args(argv)
     return args.func(args)
