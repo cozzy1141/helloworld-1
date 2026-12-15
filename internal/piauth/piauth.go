@@ -75,6 +75,75 @@ func WithGatewayRetrySettings(raw []byte) ([]byte, bool) {
 	return out, true
 }
 
+// SanitizeNoneThinkingLevelMap 把 models.json 里 thinkingLevelMap 的 "none" 值改成 null，
+// 返回补丁后的内容与是否改动。
+//
+// 背景（2026-12-15）：控制面手维护的 models.json 给 muse-ember-1.1-free 配了
+// thinkingLevelMap {"off": "none"}。pi-ai openai-completions 在 thinkingLevel=off 时把
+// thinkingLevelMap.off 原样发成 reasoning_effort=none，网关直接 400
+// invalid_request_error: reasoning_effort 'none' is not supported for model
+// 'muse-ember-1.1-free'. Supported values: [minimal, low, medium, high, xhigh, max]，
+// pi auto-retry 耗尽后 lane 早死（12h 内 25 份转录中招）。
+//
+// 改成 null 后 pi 的 compat 语义是「隐藏 off 档」：getSupportedThinkingLevels 不再提供 off，
+// clampThinkingLevel 把请求的 off 钳制到下一档最小支持值（minimal），且 buildParams 在 off
+// 值为 null 时根本不发 reasoning_effort 参数——两条路都永不发出 "none"。
+// 同理 samplingParams 里若有人写 reasoning_effort=none 一并删除（省略参数）。
+//
+// 只在真有 "none" 时重新序列化；无改动/解析失败原样返回，绝不把一份能用的配置改坏。
+// 控制面原文件不回写：每次 Sync 现场钳制，重复 Sync 内容一致、不重复推送。
+func SanitizeNoneThinkingLevelMap(raw []byte) ([]byte, bool) {
+	var root map[string]any
+	if err := json.Unmarshal(raw, &root); err != nil {
+		return raw, false
+	}
+	if !sanitizeNoneThinkingLevelMap(root) {
+		return raw, false
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(root); err != nil {
+		return raw, false
+	}
+	return buf.Bytes(), true
+}
+
+func sanitizeNoneThinkingLevelMap(v any) bool {
+	changed := false
+	switch node := v.(type) {
+	case map[string]any:
+		if tlm, ok := node["thinkingLevelMap"].(map[string]any); ok {
+			for level, val := range tlm {
+				if s, ok := val.(string); ok && strings.EqualFold(strings.TrimSpace(s), "none") {
+					tlm[level] = nil
+					changed = true
+				}
+			}
+		}
+		for key, val := range node {
+			if key == "reasoning_effort" {
+				if s, ok := val.(string); ok && strings.EqualFold(strings.TrimSpace(s), "none") {
+					delete(node, key)
+					changed = true
+					continue
+				}
+			}
+			if sanitizeNoneThinkingLevelMap(val) {
+				changed = true
+			}
+		}
+	case []any:
+		for _, child := range node {
+			if sanitizeNoneThinkingLevelMap(child) {
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
 // RemoteAgentDir 按后端 health 算出远端 pi 配置目录。
 // 规则：BRIDGE_REMOTE_AGENT_DIR 环境变量 > health 自报的 PiAgentDir >
 // health 自报的 ChildHome 下 .pi/agent > /tmp/.pi/agent（Colab 默认）。
@@ -120,6 +189,16 @@ func Sync(ctx context.Context, c *client.Client, remoteDir string, logf func(for
 		data, err := os.ReadFile(filepath.Join(home, ".pi", "agent", name))
 		if err != nil {
 			continue
+		}
+		if name == "models.json" {
+			// thinkingLevelMap 里的 "none" 会被 pi 发成 reasoning_effort=none，
+			// 网关对 muse-ember 等模型直接 400（见 SanitizeNoneThinkingLevelMap）。
+			// 下发前钳制为 null（隐藏 off 档，pi 自动钳到 minimal 或省略参数），
+			// 控制面原文件保持不动，两边行为差异只在这一处且可重复计算、幂等。
+			if patched, ok := SanitizeNoneThinkingLevelMap(data); ok {
+				logf("AUTH-PUSH-MODELS-NONE-CLAMP thinkingLevelMap none->null（防 reasoning_effort=none 被网关 400）")
+				data = patched
+			}
 		}
 		if name == "settings.json" {
 			// L4：租约上的 pi 必须拿到足够的网关瞬断重试预算（控制面缺 retry
