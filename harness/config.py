@@ -287,6 +287,15 @@ def probe_degraded_at() -> int:
     return env_int("COLAB_LEASE_PROBE_DEGRADED_AT", 2, min=1)
 
 
+def kernel_dead_retire_after() -> int:
+    """连续明确 kernel 不存在失败达到该次数才退休租约。
+
+    默认与探活 degraded 阈值（2）同口径；下限 2，确保单次 404/瞬时错误
+    绝不触发退休。心跳与 OKX sweep 共享同一个连续失败计数。
+    """
+    return env_int("COLAB_LEASE_KERNEL_DEAD_RETIRE_AFTER", probe_degraded_at(), min=2)
+
+
 def probe_timeout_s() -> int:
     return env_int("COLAB_LEASE_PROBE_TIMEOUT_S", 30, min=1)
 

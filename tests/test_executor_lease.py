@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "harness"))
 
 import executor_lease as el  # noqa: E402
+import okx_hygiene  # noqa: E402
 import rotation as rot  # noqa: E402
 import scheduler as sch  # noqa: E402
 
@@ -2259,6 +2260,283 @@ class ExecuteHeartbeatTest(unittest.TestCase):
         self.assertTrue(cfg_mod.execute_heartbeat_enabled())
         self.assertEqual(cfg_mod.execute_heartbeat_interval_s(), 600.0)
         self.assertEqual(cfg_mod.execute_heartbeat_timeout_s(), 60)
+
+
+
+class KernelDeadRetireTest(unittest.TestCase):
+    """2026-12-15 inc：heartbeat/OKX sweep 连续明确 404 才退休租约。
+
+    现场：kernel 代理已死时维护面每秒刷 ``lease_heartbeat_failed`` /
+    ``okx_sweep_error``，租约却一直 ACTIVE，账号槽位被僵尸占住、rotation
+    看不到 lost 也就不会补位。约束：
+    - 单次 404 / 普通超时/断连绝不退休（默认 no-reclaim 契约）；
+    - 连续阈值与探活 degraded 同口径（默认 2），heartbeat 与 sweep 共享；
+    - 达到阈值才转 lost，写 reclaimed_at + reclaim_reason，释放槽位并标
+      successor_needed；不 unassign 仍然健康的 runtime；
+    - 退休后不再重试该 kernel，避免无限日志。
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+        self.store = sch.StateStore(self.base / "state.json")
+        self.rt = FakeRuntime()
+        self.cfg = el.LeaseConfig(
+            bridge_url="https://colab.example/dl/bridge/deadbeef",
+            bridge_sha256="deadbeef",
+            ttl_s=3600,
+            monitor_interval_s=0.02,
+            sync_workspace=False,
+            execute_heartbeat_interval_s=600.0,
+            execute_heartbeat_timeout_s=30,
+            okx_sweep=True,
+            okx_sweep_interval_s=60.0,
+        )
+        self.lease_id = "aabbccddeeff"
+        self.behavior: list[object] = []
+
+        def execute(proxy_url, proxy_token, kernel_id, code, *, timeout, access_token, endpoint):
+            mode = self.behavior.pop(0) if self.behavior else ("ok" if code == el.HEARTBEAT_CODE else "sweep_ok")
+            if code == el.HEARTBEAT_CODE:
+                self.exec_calls.append(code)
+            else:
+                self.exec_calls.append(code)
+            if isinstance(mode, Exception):
+                raise mode
+            if mode == "ok":
+                return "lease-heartbeat\n", "", 0
+            if mode == "sweep_ok":
+                marker = okx_hygiene.SWEEP_MARKER
+                return f'{marker} {{"trigger":"pressure","removed_count":0,"kept_count":0,"free_gib":30}}\n', "", 0
+            if isinstance(mode, tuple):
+                return mode
+            raise AssertionError(f"bad test mode {mode!r}")
+
+        self.exec_calls: list[str] = []
+        self.mgr = el.LeaseManager(
+            self.store,
+            token_for=lambda slug: TOKEN,
+            relay_token=RELAY_TOKEN,
+            config=self.cfg,
+            allocate=self.rt.allocate,
+            start_keepalive=self.rt.start_keepalive,
+            create_session=self.rt.create_session,
+            execute_code=execute,
+            unassign=self.rt.unassign,
+            allocate_existing=self.rt.allocate_existing,
+        )
+
+    def tearDown(self):
+        self.mgr.shutdown()
+        self._tmp.cleanup()
+
+    def _seed_active(self, *, started_age_s: float = 700.0):
+        now = time.time()
+        rec = {
+            "id": self.lease_id,
+            "account": "primary",
+            "status": el.LEASE_ACTIVE,
+            "accelerator": "CPU",
+            "name": "colab",
+            "role": "active",
+            "created": now - started_age_s - 60,
+            "started": now - started_age_s,
+            "updated": now - started_age_s,
+            "expires_at": now + 3600,
+            "endpoint": "m-s-test",
+            "last_probe_at": None,
+        }
+        self.store.add_lease(rec)
+        self.mgr._live[self.lease_id] = {
+            "token": TOKEN,
+            "endpoint": "m-s-test",
+            "proxy_url": "https://proxy.invalid",
+            "proxy_token": PROXY_TOKEN,
+            "kernel_id": "kernel-1",
+            "keepalive": None,
+        }
+        return self.mgr.get(self.lease_id)
+
+    def _wait_for(self, pred, timeout: float = 5.0) -> bool:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if pred():
+                return True
+            time.sleep(0.01)
+        return pred()
+
+    def _heartbeat(self, advance_s: float = 700.0) -> None:
+        rec = self.mgr.get(self.lease_id)
+        t = time.time() + advance_s
+        self.assertTrue(self.mgr._maybe_execute_heartbeat(rec, t))
+        self.assertTrue(
+            self._wait_for(lambda: self.mgr._heartbeating == set()),
+            "心跳 worker 未在超时内结束",
+        )
+
+    def _sweep(self, advance_s: float = 61.0) -> None:
+        rec = self.mgr.get(self.lease_id)
+        t = time.time() + advance_s
+        self.assertTrue(self.mgr._maybe_okx_sweep(rec, t))
+        self.assertTrue(
+            self._wait_for(lambda: self.mgr._sweeping == set()),
+            "sweep worker 未在超时内结束",
+        )
+
+    def test_single_404_does_not_retire(self):
+        self.behavior = [(None, "execute failed: websocket 404 not found", 1)]
+        self._seed_active()
+        self._heartbeat()
+        out = self.mgr.get(self.lease_id)
+        self.assertEqual(out["status"], el.LEASE_ACTIVE)
+        self.assertEqual(out.get("heartbeat_failures"), 1)
+        self.assertEqual(out.get("kernel_dead_streak"), 1)
+        self.assertIsNone(out.get("lost_reason"))
+        self.assertIsNone(out.get("reclaimed_at"))
+        self.assertIsNone(out.get("probe_failures"), "心跳失败不得碰探活状态")
+
+    def test_consecutive_404_retires_releases_slot_and_requests_successor(self):
+        self.behavior = [
+            (None, "execute failed: websocket 404 not found", 1),
+            (None, "execute failed: websocket 404 not found", 1),
+        ]
+        self._seed_active()
+        with self.assertLogs(el.logger, level="WARNING") as logs:
+            self._heartbeat()
+            self.assertEqual(self.mgr.get(self.lease_id)["status"], el.LEASE_ACTIVE)
+            self._heartbeat()
+        out = self.mgr.get(self.lease_id)
+        self.assertEqual(out["status"], el.LEASE_LOST)
+        self.assertTrue(out.get("successor_needed"))
+        self.assertGreater(float(out.get("successor_since") or 0), 0)
+        self.assertEqual(out.get("kernel_dead_streak"), 2)
+        self.assertIn("kernel_dead", str(out.get("lost_reason") or ""))
+        self.assertIn("404", str(out.get("lost_reason") or ""))
+        self.assertGreater(float(out.get("reclaimed_at") or 0), 0)
+        self.assertEqual(out.get("reclaim_reason"), out.get("lost_reason"))
+        self.assertEqual(out.get("heartbeat_failures"), 2)
+        self.assertEqual(self.mgr.holding_slugs(), set(), "退休后必须释放账号槽位")
+        self.assertEqual(self.rt.unassigns, [], "kernel 死不代表 runtime 死，不立即 unassign")
+        self.assertNotIn(self.lease_id, self.mgr._live)
+        self.assertTrue(any("lease_retired_kernel_dead" in line for line in logs.output))
+
+    def test_retired_lease_is_not_retried(self):
+        self.behavior = [
+            (None, "websocket 404 not found", 1),
+            (None, "websocket 404 not found", 1),
+        ]
+        self._seed_active()
+        self._heartbeat()
+        self._heartbeat()
+        self.assertEqual(self.mgr.get(self.lease_id)["status"], el.LEASE_LOST)
+        before = len(self.exec_calls)
+        rec = self.mgr.get(self.lease_id)
+        self.assertFalse(self.mgr._maybe_execute_heartbeat(rec, time.time() + 100000))
+        self.assertFalse(self.mgr._maybe_okx_sweep(rec, time.time() + 100000))
+        time.sleep(0.1)
+        self.assertEqual(len(self.exec_calls), before, "已退休租约不得再发心跳/sweep")
+
+    def test_transient_and_generic_errors_never_retire(self):
+        # 非明确 kernel 不存在证据：超时、连接关闭、普通 rc=1、普通异常。
+        self.behavior = [
+            (None, "execute timed out after 30s", 1),
+            (None, "websocket connection closed unexpectedly", 1),
+            Exception("RuntimeError: runtime temporary scheduler hiccup"),
+            (None, "execute timed out after 30s", 1),
+            (None, "websocket connection closed unexpectedly", 1),
+        ]
+        self._seed_active()
+        for _ in range(5):
+            self._heartbeat()
+        out = self.mgr.get(self.lease_id)
+        self.assertEqual(out["status"], el.LEASE_ACTIVE)
+        self.assertEqual(out.get("heartbeat_failures"), 5)
+        self.assertFalse(out.get("kernel_dead_streak"))
+        self.assertIsNone(out.get("reclaimed_at"))
+        self.assertIsNone(out.get("probe_failures"))
+        self.assertIsNone(out.get("error"))
+
+    def test_success_resets_kernel_dead_streak(self):
+        self.behavior = [
+            (None, "websocket 404 not found", 1),
+            "ok",
+            (None, "websocket 404 not found", 1),
+        ]
+        self._seed_active()
+        self._heartbeat()
+        self.assertEqual(self.mgr.get(self.lease_id).get("kernel_dead_streak"), 1)
+        self._heartbeat()
+        out = self.mgr.get(self.lease_id)
+        self.assertEqual(out["status"], el.LEASE_ACTIVE)
+        self.assertEqual(out.get("kernel_dead_streak"), 0)
+        self._heartbeat()
+        out = self.mgr.get(self.lease_id)
+        self.assertEqual(out["status"], el.LEASE_ACTIVE, "中间成功过，不能累计旧 404")
+        self.assertEqual(out.get("kernel_dead_streak"), 1)
+        self.assertIsNone(out.get("reclaimed_at"))
+
+    def test_okx_sweep_consecutive_404_retires(self):
+        self.behavior = [
+            (None, "execute failed: HTTP 404 kernel proxy gone", 1),
+            (None, "execute failed: HTTP 404 kernel proxy gone", 1),
+        ]
+        self._seed_active()
+        self._sweep()
+        self.assertEqual(self.mgr.get(self.lease_id)["status"], el.LEASE_ACTIVE)
+        self.assertEqual(self.mgr.get(self.lease_id).get("okx_sweep_failures"), 1)
+        self._sweep()
+        out = self.mgr.get(self.lease_id)
+        self.assertEqual(out["status"], el.LEASE_LOST)
+        self.assertGreater(float(out.get("reclaimed_at") or 0), 0)
+        self.assertIn("kernel_dead", str(out.get("reclaim_reason") or ""))
+        self.assertTrue(out.get("successor_needed"))
+        self.assertEqual(self.mgr.holding_slugs(), set())
+
+    def test_heartbeat_and_sweep_share_threshold(self):
+        self.behavior = [
+            (None, "websocket 404 not found", 1),
+            (None, "websocket 404 not found", 1),
+        ]
+        self._seed_active()
+        self._heartbeat()
+        self.assertEqual(self.mgr.get(self.lease_id)["status"], el.LEASE_ACTIVE)
+        self._sweep()
+        out = self.mgr.get(self.lease_id)
+        self.assertEqual(out["status"], el.LEASE_LOST)
+        self.assertEqual(out.get("kernel_dead_streak"), 2)
+        self.assertIn("404", str(out.get("lost_reason") or ""))
+
+    def test_kernel_missing_marker_retires(self):
+        self.behavior = [
+            (None, "Kernel is dead", 1),
+            (None, "Kernel is dead", 1),
+        ]
+        self._seed_active()
+        self._heartbeat()
+        self._heartbeat()
+        out = self.mgr.get(self.lease_id)
+        self.assertEqual(out["status"], el.LEASE_LOST)
+        self.assertEqual(out.get("lost_reason"), "kernel_dead")
+        self.assertGreater(float(out.get("reclaimed_at") or 0), 0)
+
+    def test_kernel_missing_classifier_conservative(self):
+        c = el.LeaseManager._kernel_missing_reason
+        self.assertEqual(c("GET returned 404"), "404")
+        self.assertEqual(c("Kernel is dead"), "kernel_missing")
+        self.assertEqual(c("runtime was released"), "runtime_released")
+        self.assertIsNone(c("execute timed out after 30s"))
+        self.assertIsNone(c("websocket connection closed unexpectedly"))
+        self.assertIsNone(c("RuntimeError: runtime temporary hiccup"))
+        self.assertIsNone(c(""))
+
+    def test_threshold_env_override_floor_is_two(self):
+        import config as cfg_mod
+
+        with mock.patch.dict(os.environ, {"COLAB_LEASE_KERNEL_DEAD_RETIRE_AFTER": "3"}):
+            self.assertEqual(cfg_mod.kernel_dead_retire_after(), 3)
+        with mock.patch.dict(os.environ, {"COLAB_LEASE_KERNEL_DEAD_RETIRE_AFTER": "1"}):
+            with self.assertRaises(ValueError):
+                cfg_mod.kernel_dead_retire_after()
 
 
 class BridgeMaintPolicyTest(unittest.TestCase):
