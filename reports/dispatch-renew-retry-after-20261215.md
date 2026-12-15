@@ -93,8 +93,11 @@ too-soon 回 `Retry-After`/`retry_after_s`，`LeaseSession.KeepAlive` 自适应
   （token-expired 单次返回、不重试）、
   `TestKeepAliveDuplicateWatcherRefusedWithoutRenewingOrRevoking`
   （第二 watcher 0 续期 0 End）。
-- 相关包：`go test ./internal/credbroker/ ./internal/credtools/ ./cmd/cred-lease/ -count=1`
-  —— 见结算报告（最终全量在推送前复跑）。
+- 相关包全量：`go test ./internal/credbroker/ ./internal/credtools/ ./cmd/cred-lease/ -count=1`
+  —— 三包全 PASS（credbroker 21.4s）。
+- `go test -race ./internal/credbroker/ -run 'TestKeepAlive|TestAdminClientRenewLease|TestLeaseRenewTooSoon' -count=2` —— PASS。
+- `go vet` 三包无输出；`GOOS=windows go build ./internal/credtools/` —— PASS。
+- `go test ./cmd/acp-remote/ -run TestCredDispatch -count=1` —— PASS（覆盖改过的 `cred_dispatch.go` 编译面）。
 
 ## 部署后回测路径（归 keeper）
 
