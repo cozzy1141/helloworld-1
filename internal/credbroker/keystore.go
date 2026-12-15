@@ -475,7 +475,7 @@ func normalizePolicy(kind, name string, p KeyPolicy) (KeyPolicy, error) {
 		if len(p.Refs) == 0 {
 			// Conservative default: lane branches only, same shape as
 			// DefaultGrants. Integration refs stay out.
-			p.Refs = []string{"refs/heads/fix/*", "refs/heads/feat/*"}
+			p.Refs = []string{"refs/heads/fix/*", "refs/heads/feat/*", "refs/heads/investigate/*"}
 		}
 		if containsOp(p.Ops, OpPush) && len(p.Refs) == 0 {
 			return p, fmt.Errorf("cred-keystore: %s: push needs refs", name)
