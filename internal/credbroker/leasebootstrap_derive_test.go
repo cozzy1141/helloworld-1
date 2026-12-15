@@ -279,3 +279,132 @@ func TestLeaseDeriveExpiredParentAndAudit(t *testing.T) {
 		}
 	}
 }
+
+func TestLeaseDeriveNarrowsWildcardRepoBinding(t *testing.T) {
+	f := newLeaseFixture(t, true)
+	spec := leaseTestSpec()
+	spec.Lane, spec.Lease = "lane-wild-parent", "lease-wild-parent"
+	spec.Repo = "stickland1101/*.git"
+	parent, err := f.client.Bootstrap(context.Background(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, isShared, err := f.client.Derive(context.Background(), parent.Token, DeriveSpec{
+		Trace: "tr-wild-narrow", Session: "sess-wild-narrow", Lane: "lane-wild-child",
+		TTL: time.Minute, Repo: "stickland1101/bridge.git",
+	})
+	if err != nil {
+		t.Fatalf("derive with covered repo binding: %v", err)
+	}
+	if isShared {
+		t.Fatal("repo narrowing on another lane must mint a child")
+	}
+	if child.Cap.Repo != "stickland1101/bridge.git" {
+		t.Fatalf("child repo binding = %q, want declared exact repo", child.Cap.Repo)
+	}
+	if _, d := f.store.Authorize(child.Token, "git/test", "stickland1101/bridge.git", OpPush, "refs/heads/fix/child"); d != nil {
+		t.Fatalf("narrowed child must push its declared repo: %+v", d)
+	}
+	if _, d := f.store.Authorize(child.Token, "git/test", "stickland1101/colab-lab.git", OpPush, "refs/heads/fix/child"); d == nil || d.Code != CodeRepoNotAllowed {
+		t.Fatalf("narrowed child reached sibling repo: %+v", d)
+	}
+
+	before := len(f.store.List())
+	if _, _, err := f.client.Derive(context.Background(), parent.Token, DeriveSpec{
+		Lane: "lane-outside", Repo: "someoneelse/bridge.git",
+	}); err == nil || !isClientCode(err, CodeLeaseScopeDenied) {
+		t.Fatalf("outside repo derive err = %v, want %s", err, CodeLeaseScopeDenied)
+	}
+	if after := len(f.store.List()); after != before {
+		t.Fatalf("refused derive minted records: %d -> %d", before, after)
+	}
+}
+
+func TestLeaseDeriveRefusesRepoOutsideExactParent(t *testing.T) {
+	f := newLeaseFixture(t, true)
+	spec := leaseTestSpec()
+	spec.Lane, spec.Lease = "lane-exact-parent", "lease-exact-parent"
+	spec.Repo = "stickland1101/bridge.git"
+	parent, err := f.client.Bootstrap(context.Background(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := len(f.store.List())
+	if _, _, err := f.client.Derive(context.Background(), parent.Token, DeriveSpec{
+		Trace: "tr-cross-repo", Session: "sess-cross-repo", Lane: "lane-other-repo",
+		Repo: "stickland1101/colab-lab.git",
+		Grants: []Grant{{
+			Entry: "git/test", Ops: []string{OpFetch, OpPush},
+			RefAllow: []string{"refs/heads/fix/*"},
+		}},
+	}); err == nil || !isClientCode(err, CodeLeaseScopeDenied) {
+		t.Fatalf("cross-repo derive err = %v, want %s", err, CodeLeaseScopeDenied)
+	}
+	if after := len(f.store.List()); after != before {
+		t.Fatalf("refused cross-repo derive minted records: %d -> %d", before, after)
+	}
+}
+
+func TestLeaseDeriveMergeRepoBindingMustBeExactAndCovered(t *testing.T) {
+	f := newLeaseFixture(t, true)
+	parentSpec := integrationLeaseSpec()
+	parent, err := f.client.Bootstrap(context.Background(), parentSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, _, err := f.client.Derive(context.Background(), parent.Token, DeriveSpec{
+		Lane: "lane-int-repo-child", Repo: parentSpec.Repo,
+		Grants: []Grant{{
+			Entry: "git/test", Ops: []string{OpFetch, OpPush},
+			RefAllow: []string{"refs/heads/beta"}, AllowIntegration: true,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("same-repo merge derive: %v", err)
+	}
+	if child.Cap.Repo != parentSpec.Repo {
+		t.Fatalf("merge child repo = %q, want %q", child.Cap.Repo, parentSpec.Repo)
+	}
+	if _, d := f.store.Authorize(child.Token, "git/test", parentSpec.Repo, OpPush, "refs/heads/beta"); d != nil {
+		t.Fatalf("merge child must push beta on its repo: %+v", d)
+	}
+	if _, d := f.store.Authorize(child.Token, "git/test", "stickland1101/colab-lab.git", OpPush, "refs/heads/beta"); d == nil || d.Code != CodeRepoNotAllowed {
+		t.Fatalf("merge child reached sibling repo: %+v", d)
+	}
+	if _, _, err := f.client.Derive(context.Background(), parent.Token, DeriveSpec{
+		Lane: "lane-int-repo-other", Repo: "stickland1101/colab-lab.git",
+		Grants: []Grant{{
+			Entry: "git/test", Ops: []string{OpFetch, OpPush},
+			RefAllow: []string{"refs/heads/beta"}, AllowIntegration: true,
+		}},
+	}); err == nil || !isClientCode(err, CodeLeaseScopeDenied) {
+		t.Fatalf("cross-repo merge derive err = %v, want %s", err, CodeLeaseScopeDenied)
+	}
+}
+
+func TestLeaseDeriveSameLaneNarrowedGrantsMintsChild(t *testing.T) {
+	f := newLeaseFixture(t, true)
+	parent, err := f.client.Bootstrap(context.Background(), leaseTestSpec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, isShared, err := f.client.Derive(context.Background(), parent.Token, DeriveSpec{
+		Lane: parent.Cap.Lane, TTL: time.Minute,
+		Grants: []Grant{{
+			Entry: "git/test", Ops: []string{OpFetch},
+			RefAllow: []string{"refs/heads/fix/narrow"},
+			RefDeny:  []string{"refs/heads/main", "refs/heads/beta"},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("same-lane narrowed derive: %v", err)
+	}
+	if isShared || child.Token == parent.Token {
+		t.Fatalf("same-lane narrowed derive shared the wider lease token: shared=%t", isShared)
+	}
+	if _, d := f.store.Authorize(child.Token, "git/test", parent.Cap.Repo, OpPush, "refs/heads/fix/narrow"); d == nil {
+		t.Fatal("narrowed child lost fetch/push scope unexpectedly")
+	} else if d.Code != CodeOpNotAuthorized {
+		t.Fatalf("narrowed child push denial code = %s, want %s", d.Code, CodeOpNotAuthorized)
+	}
+}
