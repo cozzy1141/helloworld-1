@@ -1,0 +1,11 @@
+== phase-stagger  (LEGACY, queue=5.0h, slots=5, busy=0.0) ==
+window 36.0h  online min/avg/max = 0/3.62/5  zero_online=10.0h  pushes=10  retires=10
+same-tick batch pushes = 2  min push gap = 0s (expected ~12240s)
+pushes per slot = {'0': 2, '1': 2, '2': 2, '3': 2, '4': 2}
+slot first-push phase (h) = {'0': 0.0, '1': 0.0, '2': 0.0, '3': 0.0, '4': 0.0}
+slot avg cycle (h) = {'0': 17.0, '1': 17.0, '2': 17.0, '3': 17.0, '4': 17.0}
+online timeline: 0h:5 3h:5 6h:0 9h:0 12h:5 15h:5 18h:5 21h:5 24h:0 27h:5 30h:5 33h:5 36h:5
+checks: {"min_online": {"ok": false, "value": 0, "required": 3}, "no_same_tick_batch_push": {"ok": false, "value": 2, "required": 0}, "push_gap_floor": {"ok": false, "value_s": 0, "required_min_s": 1800}, "phase_cycle": {"ok": true, "value_h": {"0": 17.0, "1": 17.0, "2": 17.0, "3": 17.0, "4": 17.0}, "expected_h": 17.0, "required_min_h": 16.15}, "phase_gap": {"ok": false, "value_s": 0, "required_min_s": 11628}}
+VERDICT: FAIL
+
+full-run (含预热) online min/avg = 0/3.44, same-tick batches = 3, zero_online=15.0h

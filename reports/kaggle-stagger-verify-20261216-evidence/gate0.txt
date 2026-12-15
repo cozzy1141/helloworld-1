@@ -1,0 +1,4 @@
+timestamp_utc=2026-12-15T20:59:37Z
+hostname=2e459e78e3e1
+work_exists=yes
+overlay             108G    1G      108G   1% /

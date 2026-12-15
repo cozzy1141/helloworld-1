@@ -1,0 +1,5 @@
+Prior host: b0b178d31afd (session host at 2026-12-15T20:44:32Z)
+Tool: codeg-mcp lane_notify
+Request: {"lane_id":"lane-re5355","kind":"milestone","seq":1,"external_id":"01a27b56-49aa-7109-a3d1-e08ba14b9202","trace":"9b0a9a29","branch":"fix/kaggle-stagger-verify-20261216","summary":"Gate0 pass on b0b178d31afd (105G free); branch fix/kaggle-stagger-verify-20261216 rebuilt from beta 21f5519 in /work/kaggle-stagger-verify-9b0a9a29. Targeted 199-test run and q3/q5/legacy sims in progress. Operational issues: MCP get_session_info for 5340/5355 fails with broker round-trip ENOENT; pytest --timeout plugin absent, using shell timeout. No product code defect found yet."}
+Result: {"ok": true, "lane_id": "lane-re5355", "external_id": "01a27b56-49aa-7109-a3d1-e08ba14b9202", "seq": 1, "kind": "milestone", "path": "/home/collin/.local/state/bridge/lane-inbox/lane-re5355/1-milestone-20261215T204432Z.json", "dedup": false}
+Idempotent retry: {"ok": true, "lane_id": "lane-re5355", "external_id": "01a27b56-49aa-7109-a3d1-e08ba14b9202", "seq": 1, "kind": "milestone", "path": "/home/collin/.local/state/bridge/lane-inbox/lane-re5355/1-milestone-20261215T204432Z.json", "dedup": true}

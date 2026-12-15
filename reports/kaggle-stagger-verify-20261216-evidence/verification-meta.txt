@@ -1,0 +1,11 @@
+timestamp_utc=2026-12-15T21:15:00Z
+hostname=2e459e78e3e1
+branch=fix/kaggle-stagger-verify-20261216
+base_beta=21f5519d9b7a1f794b799894e0009cf115808e73
+worktree=/work/kaggle-stagger-verify-9b0a9a29
+evidence_dir=/tmp/lane-re5355/evidence
+pytest_command=TMPDIR=/dev/shm/lane-re5355/tmp python3 -m pytest tests/test_kaggle_lead_stagger_20261215.py tests/test_kaggle_stagger.py tests/test_kaggle_stagger_sim.py tests/test_kaggle_lease.py tests/test_kaggle_successor_link.py tests/test_lease_no_reclaim_record_times_20261215.py tests/test_lease_params.py -q --durations=15
+pytest_result=199 passed in 390.37s (0:06:30), PYTEST_EXIT=0
+sim_q3_command=python3 harness/kaggle_stagger_sim.py --hours 72 --warmup-h 24 --queue-h 3 --tick-s 600 --json --workdir /dev/shm/lane-re5355/sim-q3
+sim_q5_command=python3 harness/kaggle_stagger_sim.py --hours 72 --warmup-h 24 --queue-h 5 --tick-s 600 --json --workdir /dev/shm/lane-re5355/sim-q5
+sim_legacy_command=python3 harness/kaggle_stagger_sim.py --hours 48 --warmup-h 12 --queue-h 5 --tick-s 600 --legacy --workdir /dev/shm/lane-re5355/sim-legacy

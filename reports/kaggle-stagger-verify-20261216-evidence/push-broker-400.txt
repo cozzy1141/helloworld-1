@@ -1,0 +1,13 @@
+timestamp_utc=2026-12-15T21:16:09Z
+repo=/work/kaggle-stagger-verify-9b0a9a29
+branch=fix/kaggle-stagger-verify-20261216
+command=git push -u origin fix/kaggle-stagger-verify-20261216
+failure=RPC failed; HTTP 400 curl 22 The requested URL returned error: 400
+probe_request=POST /v1/cred/v1/git/git/github/stickland1101/colab-lab.git/git-receive-pack
+probe_request_content_length=4
+probe_request_body=0000
+response_status=400
+response_content_length=108
+response_body={"code":"bad-request","entry":"git/github","hint":"empty receive-pack command list","op":"push","scope":""}
+workaround_command=git -c http.postBuffer=524288000 push -u origin fix/kaggle-stagger-verify-20261216
+workaround_result=* [new branch] fix/kaggle-stagger-verify-20261216 -> fix/kaggle-stagger-verify-20261216 (EXIT=0)

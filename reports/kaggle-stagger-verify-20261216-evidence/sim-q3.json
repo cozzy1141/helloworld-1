@@ -1,0 +1,145 @@
+{
+  "ok": true,
+  "window_h": 48.0,
+  "online_min": 3,
+  "online_avg": 3.6,
+  "online_max": 4,
+  "online_zero_hours": 0.0,
+  "pushes": 14,
+  "retires": 15,
+  "ticks_with_batch_push": 0,
+  "pushes_per_slot": {
+    "0": 3,
+    "1": 3,
+    "2": 2,
+    "3": 3,
+    "4": 3
+  },
+  "slot_first_push_phase_h": {
+    "0": 7.0,
+    "1": 10.0,
+    "2": 14.0,
+    "3": 0.0,
+    "4": 4.0
+  },
+  "slot_avg_cycle_h": {
+    "0": 16.5,
+    "1": 17.0,
+    "2": 16.0,
+    "3": 17.0,
+    "4": 16.5
+  },
+  "min_push_gap_s": 10800,
+  "expected_interval_s": 10800,
+  "checks": {
+    "min_online": {
+      "ok": true,
+      "value": 3,
+      "required": 3
+    },
+    "no_same_tick_batch_push": {
+      "ok": true,
+      "value": 0,
+      "required": 0
+    },
+    "push_gap_floor": {
+      "ok": true,
+      "value_s": 10800,
+      "required_min_s": 1800
+    },
+    "phase_cycle": {
+      "ok": true,
+      "value_h": {
+        "3": 17.0,
+        "4": 16.5,
+        "0": 16.5,
+        "1": 17.0,
+        "2": 16.0
+      },
+      "expected_h": 15.0,
+      "required_min_h": 14.25
+    },
+    "phase_gap": {
+      "ok": true,
+      "value_s": 10800,
+      "required_min_s": 10260
+    }
+  },
+  "full_window": {
+    "ok": false,
+    "window_h": 72.0,
+    "online_min": 0,
+    "online_avg": 3.25,
+    "online_max": 4,
+    "online_zero_hours": 3.0,
+    "pushes": 22,
+    "retires": 18,
+    "ticks_with_batch_push": 0,
+    "pushes_per_slot": {
+      "0": 5,
+      "1": 5,
+      "2": 4,
+      "3": 4,
+      "4": 4
+    },
+    "slot_first_push_phase_h": {
+      "0": 0.0,
+      "1": 3.0,
+      "2": 6.0,
+      "3": 10.0,
+      "4": 13.0
+    },
+    "slot_avg_cycle_h": {
+      "0": 16.5,
+      "1": 16.75,
+      "2": 16.67,
+      "3": 16.67,
+      "4": 16.67
+    },
+    "min_push_gap_s": 10800,
+    "expected_interval_s": 10800,
+    "checks": {
+      "min_online": {
+        "ok": false,
+        "value": 0,
+        "required": 3
+      },
+      "no_same_tick_batch_push": {
+        "ok": true,
+        "value": 0,
+        "required": 0
+      },
+      "push_gap_floor": {
+        "ok": true,
+        "value_s": 10800,
+        "required_min_s": 1800
+      },
+      "phase_cycle": {
+        "ok": true,
+        "value_h": {
+          "0": 16.5,
+          "1": 16.75,
+          "2": 16.67,
+          "3": 16.67,
+          "4": 16.67
+        },
+        "expected_h": 15.0,
+        "required_min_h": 14.25
+      },
+      "phase_gap": {
+        "ok": true,
+        "value_s": 10800,
+        "required_min_s": 10260
+      }
+    }
+  },
+  "config": {
+    "hours": 72.0,
+    "warmup_h": 24.0,
+    "queue_h": 3.0,
+    "slots": 5,
+    "busy_ratio": 0.0,
+    "legacy": false,
+    "cold_start_batch": false
+  }
+}
