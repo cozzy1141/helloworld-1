@@ -289,6 +289,11 @@ class EventParsingTest(unittest.TestCase):
         # "abnormal" 里含子串 "normal"：按子串匹配会把所有 1006 当计划内事件丢掉。
         is_abnormal = rc.RotationController._death_event_is_abnormal
         self.assertTrue(is_abnormal("abnormal: 1006 abnormal closure (unexpected EOF)"))
+        self.assertTrue(
+            is_abnormal(
+                "abnormal: read/write timeout (tunnel: pong timeout: no pong for 22s)"
+            )
+        )
         self.assertTrue(is_abnormal("tunnel reset"))
         self.assertTrue(is_abnormal(""))
 
@@ -555,6 +560,42 @@ class DeathEventToOneProbeLostTest(EventsFixture):
         final = mgr.get(rec["id"])
         self.assertEqual(final["status"], el.LEASE_LOST)
         self.assertEqual(self.rt.probe_calls, 1, "死亡事件之后只探一次就该判死")
+        # 2026-12-15 inc 同口径：lost 必须落 reclaim 字段并显式请求接班。
+        self.assertGreater(float(final.get("reclaimed_at") or 0), 0)
+        self.assertEqual(final.get("reclaim_reason"), final.get("lost_reason"))
+        self.assertTrue(final.get("successor_needed"))
+        self.assertGreater(float(final.get("successor_since") or 0), 0)
+        self.assertIsNone(mgr.find_by_name("colab-a"), "lost 后必须释放该 backend 的槽位")
+
+    def test_pong_timeout_death_event_retires_with_successor(self):
+        rec = self._active_lease()
+        mgr = self.mgr
+        ctl = self.controller(mgr)
+        self.write_events(
+            relay_line(
+                "colab-a",
+                NOW - 5,
+                reason="abnormal: read/write timeout (tunnel: pong timeout: no pong for 22s)",
+            )
+        )
+        ctl.tick(NOW)
+        after_event = mgr.get(rec["id"])
+        self.assertEqual(after_event["status"], el.LEASE_ACTIVE, "事件本身不直接判死")
+        self.assertEqual(after_event["probe_failures"], el.PROBE_FAIL_LIMIT - 1)
+        self.assertIn("pong timeout", after_event.get("death_event_reason") or "")
+        allocate_calls_before_probe = self.rt.allocate_calls
+        mgr._probe_active(mgr.get(rec["id"]), NOW)
+        final = mgr.get(rec["id"])
+        self.assertEqual(final["status"], el.LEASE_LOST)
+        self.assertEqual(final.get("lost_reason"), "probe_failed_4x")
+        self.assertGreater(float(final.get("reclaimed_at") or 0), 0)
+        self.assertEqual(final.get("reclaim_reason"), "probe_failed_4x")
+        self.assertTrue(final.get("successor_needed"))
+        self.assertGreater(float(final.get("successor_since") or 0), 0)
+        self.assertIsNone(mgr.find_by_name("colab-a"), "pong timeout 退休后必须释放槽位")
+        self.assertEqual(
+            self.rt.allocate_calls, allocate_calls_before_probe, "退休只查活，不新建 runtime"
+        )
 
     def test_monitor_wake_shortens_death_confirmation(self):
         rec = self._active_lease()
