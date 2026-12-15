@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -527,9 +528,19 @@ func writeDenial(w http.ResponseWriter, status int, d *Denial) {
 		// retrying with credentials.
 		w.Header().Set("WWW-Authenticate", `Basic realm="cred-broker"`)
 	}
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]string{
+	body := map[string]any{
 		"code": string(d.Code), "entry": d.Entry, "op": d.Op,
 		"scope": d.Scope, "hint": d.Hint,
-	})
+	}
+	if d.RetryAfter > 0 {
+		// Transient refusal (renew-too-soon): advertise the wait both as a
+		// standard Retry-After header (whole seconds, rounded up) and as a
+		// precise retry_after_s body field (milliseconds).
+		secs := int64((d.RetryAfter + time.Second - time.Nanosecond) / time.Second)
+		w.Header().Set("Retry-After", strconv.FormatInt(secs, 10))
+		ms := int64((d.RetryAfter + time.Millisecond - time.Nanosecond) / time.Millisecond)
+		body["retry_after_s"] = float64(ms) / 1000
+	}
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(body)
 }

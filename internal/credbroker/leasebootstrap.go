@@ -804,8 +804,12 @@ func (s *Store) RenewLease(token, lease, lane string, ttl time.Duration) (*Capab
 			last = c.IssuedAt
 		}
 		if interval := time.Duration(c.RenewIntervalS) * time.Second; now.Sub(last) < interval {
+			// Transient, not fatal: tell the caller exactly how long to wait
+			// (the remaining interval) so a watcher can back off and retry
+			// instead of treating a 429 as a dead lease.
 			return nil, &Denial{Code: CodeRenewTooSoon, Scope: interval.String(),
-				Hint: "renewal arrived before the lease renew interval elapsed"}
+				RetryAfter: interval - now.Sub(last),
+				Hint:       "renewal arrived before the lease renew interval elapsed"}
 		}
 	}
 	if c.MaxRenews > 0 && c.RenewCount >= c.MaxRenews {
