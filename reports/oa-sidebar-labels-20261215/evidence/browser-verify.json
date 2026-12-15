@@ -1,0 +1,146 @@
+{
+  "url": "http://127.0.0.1:8941/",
+  "generatedAt": "2026-12-15T00:48:54.529Z",
+  "total": 16,
+  "passed": 16,
+  "failed": 0,
+  "results": [
+    {
+      "name": "[desktop-1440] group label is short「最近」",
+      "ok": true,
+      "detail": "最近"
+    },
+    {
+      "name": "[desktop-1440] no「本机会话」word in sidebar",
+      "ok": true,
+      "detail": {
+        "hasGroupHtml": false
+      }
+    },
+    {
+      "name": "[desktop-1440] no「本机」badge or .oa-user-local node",
+      "ok": true,
+      "detail": {
+        "badgeExists": false,
+        "userRowText": "oastickland1101"
+      }
+    },
+    {
+      "name": "[desktop-1440] collapse button default name+title = 收起侧边栏",
+      "ok": true,
+      "detail": {
+        "ariaLabel": "收起侧边栏",
+        "title": "收起侧边栏",
+        "display": "flex",
+        "testid": "sidebar-collapse"
+      }
+    },
+    {
+      "name": "[desktop-1440] default layout has no horizontal overflow",
+      "ok": true,
+      "detail": {
+        "width": 1440,
+        "height": 900
+      }
+    },
+    {
+      "name": "[desktop-1440] collapsed state flips aria-label+title to 展开侧边栏",
+      "ok": true,
+      "detail": {
+        "collapsed": "true",
+        "collapse": {
+          "ariaLabel": "展开侧边栏",
+          "title": "展开侧边栏",
+          "display": "flex",
+          "testid": "sidebar-collapse"
+        }
+      }
+    },
+    {
+      "name": "[desktop-1440] collapsed layout has no horizontal overflow",
+      "ok": true,
+      "detail": {
+        "width": 1440,
+        "height": 900
+      }
+    },
+    {
+      "name": "[desktop-1440] re-expanded state returns aria-label+title to 收起侧边栏",
+      "ok": true,
+      "detail": {
+        "collapsed": "false",
+        "collapse": {
+          "ariaLabel": "收起侧边栏",
+          "title": "收起侧边栏",
+          "display": "flex",
+          "testid": "sidebar-collapse"
+        }
+      }
+    },
+    {
+      "name": "[narrow-540] group label is short「最近」",
+      "ok": true,
+      "detail": "最近"
+    },
+    {
+      "name": "[narrow-540] no「本机会话」word in sidebar",
+      "ok": true,
+      "detail": {
+        "hasGroupHtml": false
+      }
+    },
+    {
+      "name": "[narrow-540] no「本机」badge or .oa-user-local node",
+      "ok": true,
+      "detail": {
+        "badgeExists": false,
+        "userRowText": "oastickland1101"
+      }
+    },
+    {
+      "name": "[narrow-540] collapse button default name+title = 收起侧边栏",
+      "ok": true,
+      "detail": {
+        "ariaLabel": "收起侧边栏",
+        "title": "收起侧边栏",
+        "display": "none",
+        "testid": "sidebar-collapse"
+      }
+    },
+    {
+      "name": "[narrow-540] default layout has no horizontal overflow",
+      "ok": true,
+      "detail": {
+        "width": 540,
+        "height": 812
+      }
+    },
+    {
+      "name": "[narrow-540] drawer opens with no internal labels",
+      "ok": true,
+      "detail": {
+        "drawerOpen": "true",
+        "sidebarVisible": true,
+        "closeAria": "关闭侧边栏",
+        "bodyText": "one-agent 导入会话 JSONL＋ 新建任务最近未命名会话刚刚⋯ 删除会话未命名会话刚刚⋯ 删除会话oastickland1101",
+        "bodyOverflowX": false
+      }
+    },
+    {
+      "name": "[narrow-540] drawer layout has no horizontal overflow",
+      "ok": true,
+      "detail": {
+        "drawerOpen": "true",
+        "sidebarVisible": true,
+        "closeAria": "关闭侧边栏",
+        "bodyText": "one-agent 导入会话 JSONL＋ 新建任务最近未命名会话刚刚⋯ 删除会话未命名会话刚刚⋯ 删除会话oastickland1101",
+        "bodyOverflowX": false
+      }
+    },
+    {
+      "name": "no page errors",
+      "ok": true,
+      "detail": []
+    }
+  ]
+}
