@@ -975,6 +975,9 @@ body.modal-open .content{overflow:hidden}
 
 /* —— 会话生命周期 / 失败事件 —— */
 .sess-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:14px;align-items:start}
+.share-full{width:100%}
+.share-meta{display:flex;flex-wrap:wrap;gap:8px 20px}
+.share-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
 .sess-card{padding:0;overflow:hidden}
 .sess-card-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 14px;border-bottom:1px solid var(--line)}
 .sess-card-head .sid{font-family:var(--font-mono);font-size:12px;font-weight:600}
@@ -1273,6 +1276,12 @@ body.modal-open .content{overflow:hidden}
           <div class="place-targets" id="placeTargets"></div>
         </div>
         <div class="sess-grid" id="sessGrid"><div class="empty-state"><span class="spinner"></span><strong>加载会话…</strong></div></div>
+      </section>
+      <section class="view share-full" id="share" hidden>
+        <div class="section-bar"><h2>分享会话</h2><span id="sharesub"></span></div>
+        <div class="panel" style="margin-top:12px">
+          <div class="panel-body" id="shareBox"><div class="empty-state"><strong>尚未选择会话</strong><p>在会话卡片上点「分享」后，这里会显示全宽预览并可下载 bundle。</p></div></div>
+        </div>
       </section>
       <section class="view" id="failures" hidden>
         <div class="section-bar"><h2>失败事件</h2><span id="failsub"></span></div>
@@ -1692,7 +1701,7 @@ body.modal-open .content{overflow:hidden}
   var devModal=$('#devModal');
   var burger=$('#burger'), scrim=$('#scrim'), sidebar=$('#sidebar');
   var sections=Array.prototype.slice.call(document.querySelectorAll('section.view'));
-  var names={overview:'概览',backends:'后端',relay:'Relay 域',queue:'串行闸门',sessions:'会话',failures:'失败事件',tasks:'任务',logs:'日志',admin:'管理',settings:'设置',agents:'Agents',executor:'执行端安装'};
+  var names={overview:'概览',backends:'后端',relay:'Relay 域',queue:'串行闸门',sessions:'会话',share:'分享会话',failures:'失败事件',tasks:'任务',logs:'日志',admin:'管理',settings:'设置',agents:'Agents',executor:'执行端安装'};
   var ME={user:'',role:'',is_admin:false,admin_on:false,logs_on:false,sessions_on:false,placement_on:false,relay_on:false,settings_on:false,executor_on:false};
   var PINS={};
   var sectionsReady=false;
@@ -3193,7 +3202,7 @@ body.modal-open .content{overflow:hidden}
     if(s.duration_s!=null&&s.duration_s>0) bits.push('<span>持续 '+dur(s.duration_s)+'</span>');
     if(running&&s.last_active) bits.push('<span class="tl-live">活跃 '+fmtTime(s.last_active)+'</span>');
     bits.push('<span>开始 '+fmtTime(s.start)+'</span>');
-    var foot='<div class="sess-foot">'+bits.join('')+'</div>';
+    var foot='<div class="sess-foot">'+bits.join('')+(s.id?'<button class="btn small" type="button" data-share="'+esc(s.id)+'">分享</button>':'')+'</div>';
     var drag=(key&&ME.placement_on)?' draggable="true" data-key="'+esc(key)+'"':'';
     return '<article class="card sess-card'+(running?' sess-running':'')+'"'+drag+'>'+head+'<div class="sess-card-body">'+
       '<ul class="timeline">'+tl+'</ul>'+foot+'</div></article>';
@@ -3220,6 +3229,73 @@ body.modal-open .content{overflow:hidden}
       $('#sesssub').textContent=sub;
       renderSessions();
     }catch(e){box.innerHTML='<div class="empty-state"><strong>加载失败</strong><p>'+esc(e&&e.message?e.message:'网络错误')+'</p></div>'}
+  }
+
+  /* ---------- 会话分享（全宽分享页 + downloadBlob） ---------- */
+  function downloadBlob(blob,filename){
+    var url=URL.createObjectURL(blob);
+    var a=document.createElement('a');
+    a.href=url; a.download=filename||'share-bundle.json';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(function(){URL.revokeObjectURL(url)},1000);
+  }
+  function shareFilenameFromHeader(cd,id){
+    var fallback='share-bundle-'+id+'.json';
+    if(!cd) return fallback;
+    var star='filename*=';
+    var i=cd.indexOf(star);
+    if(i>=0){
+      var v=cd.slice(i+star.length);
+      var q=v.indexOf("'");
+      var q2=q>=0?v.indexOf("'",q+1):-1;
+      if(q2>=0){
+        try{return decodeURIComponent(v.slice(q2+1).split(';')[0])||fallback}catch(e){return fallback}
+      }
+    }
+    var plain='filename="';
+    i=cd.indexOf(plain);
+    if(i>=0){
+      var rest=cd.slice(i+plain.length);
+      var end=rest.indexOf('"');
+      if(end>0) return rest.slice(0,end);
+    }
+    var bare='filename=';
+    i=cd.indexOf(bare);
+    if(i>=0){
+      var b=cd.slice(i+bare.length).split(';')[0].trim();
+      if(b) return b;
+    }
+    return fallback;
+  }
+  async function openShare(id){
+    var sec=$('#share'), box=$('#shareBox');
+    if(!sec||!box||!id) return;
+    sec.hidden=false; refreshSections();
+    if(sec.scrollIntoView) sec.scrollIntoView({behavior:'smooth',block:'start'});
+    var subEl=$('#sharesub'); if(subEl) subEl.textContent='#'+sessionlogShort(id);
+    box.innerHTML='<div class="empty-state"><span class="spinner"></span><strong>加载分享…</strong></div>';
+    try{
+      var r=await fetch('api/share/'+encodeURIComponent(id),{cache:'no-store'});
+      var j=await r.json().catch(function(){return {}});
+      if(!r.ok||j.ok===false) throw new Error(j.error||('HTTP '+r.status));
+      var sh=j.share||{}, ss=sh.session||{};
+      box.innerHTML='<div class="share-meta">'+(ss.state?'<span>状态 <b>'+esc(stateLabel[ss.state]||ss.state)+'</b></span>':'')+(ss.backend?'<span>后端 <b>'+esc(ss.backend)+'</b></span>':'')+(ss.cwd?'<span>'+esc(ss.cwd)+'</span>':'')+'<span>事件 <b>'+esc(ss.events!=null?ss.events:'—')+'</b></span><span>文件 <b>'+esc(sh.filename||'')+'</b></span></div>'+'<div class="share-actions"><button class="btn small" type="button" data-share-download="'+esc(id)+'">下载分享 bundle</button>'+(sh.bundle_url?'<span class="tl-muted">'+esc(sh.bundle_url)+'</span>':'')+'</div>';
+    }catch(e){
+      box.innerHTML='<div class="empty-state"><strong>分享不可用</strong><p>'+esc(e&&e.message?e.message:'网络错误')+'</p></div>';
+      toast('分享加载失败：'+((e&&e.message)||e),'danger');
+    }
+  }
+  async function downloadShareBundle(id){
+    try{
+      var r=await fetch('api/sessions/'+encodeURIComponent(id)+'/share-bundle',{cache:'no-store'});
+      if(!r.ok){
+        var j=await r.json().catch(function(){return {}});
+        throw new Error(j.error||('HTTP '+r.status));
+      }
+      var blob=await r.blob();
+      downloadBlob(blob,shareFilenameFromHeader(r.headers.get('Content-Disposition'),id));
+      toast('分享 bundle 已下载','success');
+    }catch(e){toast('下载失败：'+((e&&e.message)||e),'danger')}
   }
 
   function renderFailures(){
@@ -3262,6 +3338,12 @@ body.modal-open .content{overflow:hidden}
 
   function bindSessionEvents(){
     if($('#sessReload')) $('#sessReload').addEventListener('click',loadSessions);
+    document.addEventListener('click',function(e){
+      var sb=e.target.closest('[data-share]');
+      if(sb){openShare(sb.getAttribute('data-share'));return}
+      var db=e.target.closest('[data-share-download]');
+      if(db) downloadShareBundle(db.getAttribute('data-share-download'));
+    });
 
     /* ---------- 会话放置：把卡片拖到目标后端 ---------- */
     document.addEventListener('dragstart',function(e){
