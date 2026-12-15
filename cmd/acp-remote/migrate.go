@@ -835,7 +835,19 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 		} else {
 			r.logf("MIGRATE-RESUME-SKIP trace=%s reason=tail_complete", r.cfg.trace)
 		}
-		r.applyGitSnapshot(r.ctx, c, tgtName)
+		// 未提交工作保留：导出补丁+未跟踪清单到新租约并尽量 apply。失败/降级
+		// 必须发事件告警（preserve-failed / preserve-warn），不许只记日志后
+		// 静默 resumed（5213 迁移丢隔离目录的教训，见 migrate_preserve.go）。
+		if pres, perr := r.applyGitSnapshot(r.ctx, c, tgtName); perr != nil {
+			r.logf("MIGRATE-PRESERVE-ERR trace=%s to=%s dir=%s err=%v", r.cfg.trace, tgtName, pres.Dir, perr)
+			r.migrateEvent("preserve-failed", curName, tgtName, time.Since(step), perr.Error(), true)
+		} else if len(pres.Warnings) > 0 {
+			warn := strings.Join(pres.Warnings, "; ")
+			r.logf("MIGRATE-PRESERVE-WARN trace=%s to=%s dir=%s warnings=%s", r.cfg.trace, tgtName, pres.Dir, warn)
+			r.migrateEvent("preserve-warn", curName, tgtName, time.Since(step), warn, true)
+		} else {
+			r.logf("MIGRATE-PRESERVE trace=%s to=%s dir=%s applied=%v", r.cfg.trace, tgtName, pres.Dir, pres.Applied)
+		}
 
 		// 同一租约上的加载重试循环（FI-FIX-20261206 缺陷 1）：一次 session/load
 		// 的 i/o timeout 只是目标端瞬时卡顿，不直接等于「这条租约作废」。
@@ -1044,53 +1056,9 @@ func (r *acpRunner) forcePushWorkspace(ctx context.Context, c *client.Client) er
 	return verifyRemoteWorkspace(ctx, c, r.cfg.remoteCwd, local)
 }
 
-// applyGitSnapshot 把控制面的 git 状态对齐到新租约。
-//
-// 工作区 tar 不带 .git（避免把历史推来推去），所以：
-//   - 新租约上已有同一 HEAD 的仓库（共享卷/已 clone）：把未提交 diff
-//     `git apply` 上去，保证未提交改动不丢；
-//   - 没有 .git：未提交内容已随 tar 到位，只记日志（历史不在本次范围）。
-func (r *acpRunner) applyGitSnapshot(ctx context.Context, c *client.Client, lease string) {
-	s := r.currentSyncer()
-	if s == nil {
-		return
-	}
-	s.mu.Lock()
-	snap := s.lastGit
-	s.mu.Unlock()
-	if snap == nil || snap.Head == "" {
-		return
-	}
-	hasGit := false
-	if code, err := c.Exec(ctx, client.ExecReq{
-		Argv: []string{"/bin/sh", "-c", `[ -d "$1/.git" ]`, "sh", r.cfg.remoteCwd},
-		Cwd:  "/tmp", TimeoutS: 15,
-	}, nil); err == nil && code == 0 {
-		hasGit = true
-	}
-	if !hasGit {
-		r.logf("MIGRATE-GIT-SKIP lease=%s head=%s dirty=%v（目标工作区无 .git，未提交内容已随工作区同步）",
-			lease, short12(snap.Head), snap.Dirty)
-		return
-	}
-	if snap.Diff != "" && !snap.Truncated {
-		dir := r.cfg.remoteCwd
-		path := fmt.Sprintf("/tmp/bridge-migrate-%s.patch", r.cfg.trace)
-		if err := c.PutFile(ctx, "/tmp", strings.TrimPrefix(path, "/tmp/"), []byte(snap.Diff), 0o600); err != nil {
-			r.logf("MIGRATE-GIT-PUSH-ERR lease=%s err=%v", lease, err)
-			return
-		}
-		code, err := c.Exec(ctx, client.ExecReq{
-			Argv: []string{"/bin/sh", "-c", `git -C "$1" apply --whitespace=nowarn "$2"`, "sh", dir, path},
-			Cwd:  "/tmp", TimeoutS: 60,
-		}, nil)
-		if err != nil || code != 0 {
-			r.logf("MIGRATE-GIT-APPLY-ERR lease=%s code=%d err=%v", lease, code, err)
-		} else {
-			r.logf("MIGRATE-GIT-APPLY lease=%s head=%s bytes=%d", lease, short12(snap.Head), len(snap.Diff))
-		}
-	}
-}
+// applyGitSnapshot 已移至 migrate_preserve.go（LEASE-MIGRATION-WORK-1808）：
+// 导出 work.patch+untracked.txt+manifest.json 到目标租约、HEAD 一致才
+// apply，失败/降级返回错误与告警由调用点发事件，不再静默只记日志。
 
 // migrationResume 是「迁移后是否需要补 continue prompt」的判定结果。
 type migrationResume struct {

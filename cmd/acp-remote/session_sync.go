@@ -24,6 +24,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -396,7 +397,13 @@ type gitSnapshot struct {
 	DiffStat  string `json:"diff_stat,omitempty"`
 	Diff      string `json:"diff,omitempty"`
 	Truncated bool   `json:"truncated,omitempty"`
-	At        int64  `json:"at"`
+	// Untracked 是未被忽略的未跟踪文件清单（LEASE-MIGRATION-WORK-1808）。
+	// `git diff HEAD` 看不到这类文件，以前快照对它们完全无声；迁移时要把
+	// 清单导出到新租约，未跟踪内容本身仍只随工作区同步（见
+	// migrate_preserve.go 文件头）。
+	Untracked          []string `json:"untracked,omitempty"`
+	UntrackedTruncated bool     `json:"untracked_truncated,omitempty"`
+	At                 int64    `json:"at"`
 }
 
 const gitSnapshotMaxDiff = 256 << 10
@@ -439,6 +446,15 @@ func captureGit(dir string) *gitSnapshot {
 		}
 		snap.Diff = diff
 	}
+	// 未跟踪清单：diff HEAD 不覆盖；用 ls-files --others --exclude-standard
+	// 按文件列出（status --porcelain 会把未跟踪目录折叠成一条，迁移侧
+	// 需要可核对的路径）。条数封顶防巨型仓库把快照撑爆。
+	if out, ok := gitOut("ls-files", "--others", "--exclude-standard"); ok {
+		snap.Untracked, snap.UntrackedTruncated = parseUntrackedOutput(out, maxPreservedUntracked)
+		if len(snap.Untracked) > 0 {
+			snap.Dirty = true
+		}
+	}
 	return snap
 }
 
@@ -458,7 +474,7 @@ func (s *sessionSyncer) gitSync(ctx context.Context, c *client.Client, reason st
 	prev := s.lastGit
 	s.lastGit = snap
 	s.mu.Unlock()
-	if prev != nil && prev.Head == snap.Head && prev.Dirty == snap.Dirty && prev.DiffStat == snap.DiffStat && prev.Diff == snap.Diff {
+	if prev != nil && prev.Head == snap.Head && prev.Dirty == snap.Dirty && prev.DiffStat == snap.DiffStat && prev.Diff == snap.Diff && slices.Equal(prev.Untracked, snap.Untracked) {
 		return
 	}
 	if prev == nil {
