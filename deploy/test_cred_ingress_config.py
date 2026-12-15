@@ -141,8 +141,9 @@ def _spec_errors(text):
         errors.append("spec needs at least one grant")
     for grant in spec["grants"]:
         for ref in grant.get("ref_allow", []):
-            if not (ref.startswith("refs/heads/fix/") or ref.startswith("refs/heads/feat/")):
-                errors.append("ref_allow outside fix/feat: %r" % ref)
+            if not (ref.startswith("refs/heads/fix/") or ref.startswith("refs/heads/feat/")
+                    or ref.startswith("refs/heads/investigate/")):
+                errors.append("ref_allow outside fix/feat/investigate: %r" % ref)
     return errors
 
 

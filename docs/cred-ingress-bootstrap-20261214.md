@@ -163,7 +163,10 @@ Start from `deploy/cred-lease.spec.example.json`. `entry` must name the broker
 keystore entry (for GitHub that is the `key_ref` entry, not an env/file
 fallback). Bounds: `ttl_s` 60..3600, `max_ttl_s` <= 28800 (8h),
 `renew_interval_s` in `[30, ttl)`, `max_renews` <= 48, refs only
-`refs/heads/fix/*` / `refs/heads/feat/*`.
+`refs/heads/fix/*` / `refs/heads/feat/*` / `refs/heads/investigate/*`
+(the DefaultGrants lane-prefix trio; live keystore entry policies and
+installed declarations must name `investigate/*` explicitly — see
+`reports/cred-investigate-refallow-20261216.md`).
 
 ```bash
 sudo -u collin install -d -m 0700 /home/collin/.config/bridge
