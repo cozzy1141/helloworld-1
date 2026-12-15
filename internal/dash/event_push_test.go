@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -111,7 +112,7 @@ func TestProbeTierCutsLowPrioritySampling(t *testing.T) {
 	// priority 0 → 低档 30s；三连采都在 30s 内。
 	rt := loadRouter(t, `{"name":"fake","url":"`+f.srv.URL+`","token":"`+testToken+`","priority":0}`)
 	pol := DefaultProbeTierPolicy()
-	c := New(rt, Config{History: 10, ProcsLimit: 4, ProbeTiers: &pol})
+	c := New(rt, Config{History: 10, ProcsLimit: 4, ProbeTiers: &pol, ProviderStatusDir: filepath.Join(t.TempDir(), "provider-status")})
 	for i := 0; i < 3; i++ {
 		c.Refresh(context.Background())
 	}

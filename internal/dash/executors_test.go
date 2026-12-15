@@ -64,6 +64,9 @@ func isolateColabStatePaths(t *testing.T, cfg *Config) {
 	if cfg.ColabHealthPath == "" {
 		cfg.ColabHealthPath = filepath.Join(dir, "colab-health.json")
 	}
+	if cfg.ProviderStatusDir == "" {
+		cfg.ProviderStatusDir = filepath.Join(dir, "provider-status")
+	}
 }
 
 func writeFile(t *testing.T, path, body string) {
@@ -102,14 +105,15 @@ func newColabFixture(t *testing.T, leaseJSON, controlJSON, healthJSON string, ur
 	writeFile(t, healthPath, healthJSON)
 	proxy := filepath.Join(dir, "colab-proxy-status.json")
 	cfg := Config{
-		History:          5,
-		SchedPolicyPath:  policy,
-		LeasesPath:       leases,
-		ColabLeasePath:   leasePath,
-		ColabControlPath: controlPath,
-		ColabHealthPath:  healthPath,
-		ProxyStatusPath:  proxy,
-		LeaseURL:         func(l sched.ColabLease) string { return urls[l.Backend] },
+		History:           5,
+		SchedPolicyPath:   policy,
+		LeasesPath:        leases,
+		ColabLeasePath:    leasePath,
+		ColabControlPath:  controlPath,
+		ColabHealthPath:   healthPath,
+		ProxyStatusPath:   proxy,
+		ProviderStatusDir: filepath.Join(dir, "provider-status"),
+		LeaseURL:          func(l sched.ColabLease) string { return urls[l.Backend] },
 	}
 	return colabFixture{cfg: cfg, proxy: proxy, leaseAt: leasePath}
 }

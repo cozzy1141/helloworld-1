@@ -17,14 +17,86 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
 
 // ProviderSessions 是契约里的 sessions:{active,max}。
+//
+// 冻结契约明确：max 在容量未知时可以为 null（不得以 0 冒充容量）。
+// 为兼容旧发布方（max 缺失或写 0），Max 保持 int 不变保证 typed decode
+// 不因字段类型变化整份文件失败；额外用 maxKnown 记录“显式正整数上限”，
+// 消费侧用 MaxKnown() 判断未知，避免把 null/0 静默当容量 0。
 type ProviderSessions struct {
 	Active int64 `json:"active"`
 	Max    int   `json:"max"`
+
+	maxKnown bool
+}
+
+// MaxKnown 表示 sessions.max 是否为已知正整数容量。
+// 手工构造 ProviderSessions{Max: n}（n>0）也视为已知。
+func (s ProviderSessions) MaxKnown() bool {
+	return s.maxKnown || s.Max > 0
+}
+
+func decodeProviderInt(raw json.RawMessage) (int64, bool) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return 0, false
+	}
+	var n int64
+	if err := json.Unmarshal(raw, &n); err == nil {
+		return n, true
+	}
+	var f float64
+	if err := json.Unmarshal(raw, &f); err == nil {
+		return int64(f), true
+	}
+	var str string
+	if err := json.Unmarshal(raw, &str); err == nil {
+		if v, err := strconv.ParseInt(strings.TrimSpace(str), 10, 64); err == nil {
+			return v, true
+		}
+	}
+	return 0, false
+}
+
+// UnmarshalJSON 容忍 max:null、缺失以及字符串数字，避免一个字段类型异常
+// 导致 loadProviderStatuses 丢掉整份 provider 文件。
+func (s *ProviderSessions) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		*s = ProviderSessions{}
+		return nil
+	}
+	var raw struct {
+		Active json.RawMessage `json:"active"`
+		Max    json.RawMessage `json:"max"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	active, _ := decodeProviderInt(raw.Active)
+	maxVal, maxOK := decodeProviderInt(raw.Max)
+	maxInt := int(maxVal)
+	s.Active = active
+	s.Max = maxInt
+	s.maxKnown = maxOK && maxInt > 0
+	return nil
+}
+
+// MarshalJSON 保留 null 语义：未知上限输出 null 而不是 0。
+func (s ProviderSessions) MarshalJSON() ([]byte, error) {
+	maxAny := any(nil)
+	if s.MaxKnown() {
+		maxAny = s.Max
+	}
+	return json.Marshal(struct {
+		Active int64 `json:"active"`
+		Max    any   `json:"max"`
+	}{Active: s.Active, Max: maxAny})
 }
 
 // ProviderLease 是契约里 leased backend 的 lease 对象（resident 为 null）。
@@ -79,17 +151,65 @@ type ProviderStatus struct {
 	Path string `json:"path,omitempty"`
 }
 
-// defaultProviderStatusDir 返回 discovery 目录：环境变量优先，
-// 否则 ~/.config/bridge/provider-status.d。空 HOME 时返回空字符串（不发现）。
-func defaultProviderStatusDir() string {
+// defaultProviderStatusDirs 返回 discovery 目录列表（靠前优先）。
+//
+// 同时兼容两条发布链路：
+//   - bridge/plug-ui 约定：BRIDGE_PROVIDER_STATUS_DIR 或
+//     ~/.config/bridge/provider-status.d；
+//   - 租约池发布器：COLAB_LAB_PROVIDER_STATUS_DIR、租约/状态文件同级
+//     provider-status/（~/.config/bridge/provider-status）以及状态目录下
+//     provider-status/。
+//
+// 显式环境变量只返回该目录，便于部署收口/测试隔离。
+func defaultProviderStatusDirs() []string {
 	if v := strings.TrimSpace(os.Getenv("BRIDGE_PROVIDER_STATUS_DIR")); v != "" {
-		return v
+		return []string{v}
 	}
-	h, err := os.UserHomeDir()
-	if err != nil || h == "" {
-		return ""
+	if v := strings.TrimSpace(os.Getenv("COLAB_LAB_PROVIDER_STATUS_DIR")); v != "" {
+		return []string{v}
 	}
-	return filepath.Join(h, ".config", "bridge", "provider-status.d")
+	var dirs []string
+	seen := map[string]bool{}
+	add := func(dir string) {
+		dir = strings.TrimSpace(dir)
+		if dir == "" || seen[dir] {
+			return
+		}
+		seen[dir] = true
+		dirs = append(dirs, dir)
+	}
+	home, _ := os.UserHomeDir()
+	if home != "" {
+		// 公开租约文件默认在 ~/.config/bridge/*-lease.json，发布器把
+		// provider-status/ 写在同级目录。
+		add(filepath.Join(home, ".config", "bridge", "provider-status"))
+	}
+	if stateDir := strings.TrimSpace(os.Getenv("COLAB_LAB_STATE")); stateDir != "" {
+		add(filepath.Join(stateDir, "provider-status"))
+	} else if home != "" {
+		add(filepath.Join(home, ".local", "state", "co"+"lab-lab", "provider-status"))
+	}
+	if home != "" {
+		// 旧 default 继续扫描，保证已有部署不需要改配置。
+		add(filepath.Join(home, ".config", "bridge", "provider-status.d"))
+	}
+	return dirs
+}
+
+// defaultProviderStatusDir 返回单个 discovery 目录：优先已存在的候选，
+// 都不存在时保留旧的默认路径（保证探测/展示行为向后兼容）。
+func defaultProviderStatusDir() string {
+	dirs := defaultProviderStatusDirs()
+	for _, dir := range dirs {
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			return dir
+		}
+	}
+	if len(dirs) > 0 {
+		// 旧默认路径放在最后；全部缺失时仍返回它，保持原契约。
+		return dirs[len(dirs)-1]
+	}
+	return ""
 }
 
 // providerStatusDirOf 解析 Config 里的目录；未配置时走默认目录。
@@ -100,6 +220,52 @@ func (c *Collector) providerStatusDirOf() string {
 	return defaultProviderStatusDir()
 }
 
+// providerStatusDirsForConfig 解析全部 discovery 目录：显式目录 >
+// 配置状态文件同级的 provider-status/（发布器按 state_file 父目录落盘）
+// > 默认目录列表。
+func providerStatusDirsForConfig(cfg Config) []string {
+	if d := strings.TrimSpace(cfg.ProviderStatusDir); d != "" {
+		return []string{d}
+	}
+	dirs := []string{}
+	seen := map[string]bool{}
+	add := func(dir string) {
+		dir = strings.TrimSpace(dir)
+		if dir == "" || seen[dir] {
+			return
+		}
+		seen[dir] = true
+		dirs = append(dirs, dir)
+	}
+	for _, p := range []string{cfg.ColabLeasePath, cfg.KaggleLeasePath, cfg.ModelScopeCNLeasePath, cfg.ModelScopeAILeasePath, cfg.LeasesPath} {
+		if strings.TrimSpace(p) != "" {
+			add(filepath.Join(filepath.Dir(p), "provider-status"))
+		}
+	}
+	for _, d := range defaultProviderStatusDirs() {
+		add(d)
+	}
+	return dirs
+}
+
+// providerStatusDirsOf 解析全部 discovery 目录。
+func (c *Collector) providerStatusDirsOf() []string {
+	if c == nil {
+		return defaultProviderStatusDirs()
+	}
+	return providerStatusDirsForConfig(c.cfg)
+}
+
+// providerStatusesOf 读取当前 Collector 对应的所有 provider status 文档。
+func (c *Collector) providerStatusesOf() []ProviderStatus {
+	return loadProviderStatusesDirs(c.providerStatusDirsOf())
+}
+
+// providerStatusesForConfig 读取 Config 对应的所有 provider status 文档。
+func providerStatusesForConfig(cfg Config) []ProviderStatus {
+	return loadProviderStatusesDirs(providerStatusDirsForConfig(cfg))
+}
+
 // loadProviderStatuses 扫描 dir 下的 *.json 并解析。目录缺失/文件损坏都只是
 // “少发现一个 provider”，绝不报错阻塞面板；返回顺序按文件名稳定排序。
 func loadProviderStatuses(dir string) []ProviderStatus {
@@ -107,42 +273,69 @@ func loadProviderStatuses(dir string) []ProviderStatus {
 	if dir == "" {
 		return nil
 	}
-	ents, err := os.ReadDir(dir)
-	if err != nil {
+	return loadProviderStatusesDirs([]string{dir})
+}
+
+func loadProviderStatusesDirs(dirs []string) []ProviderStatus {
+	byProvider := map[string]ProviderStatus{}
+	order := []string{}
+	for _, rawDir := range dirs {
+		dir := strings.TrimSpace(rawDir)
+		if dir == "" {
+			continue
+		}
+		ents, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		names := make([]string, 0, len(ents))
+		for _, e := range ents {
+			if e.IsDir() {
+				continue
+			}
+			if strings.EqualFold(filepath.Ext(e.Name()), ".json") {
+				names = append(names, e.Name())
+			}
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			path := filepath.Join(dir, name)
+			raw, err := os.ReadFile(path)
+			if err != nil || len(strings.TrimSpace(string(raw))) == 0 {
+				continue
+			}
+			var st ProviderStatus
+			if err := json.Unmarshal(raw, &st); err != nil {
+				continue
+			}
+			st.Provider = strings.TrimSpace(st.Provider)
+			if st.Provider == "" {
+				st.Provider = strings.TrimSuffix(name, filepath.Ext(name))
+			}
+			st.Kind = normalizeProviderKind(st.Kind, st.Backends)
+			st.Path = path
+			for i := range st.Backends {
+				st.Backends[i].Name = strings.TrimSpace(st.Backends[i].Name)
+				st.Backends[i].State = strings.ToLower(strings.TrimSpace(st.Backends[i].State))
+			}
+			key := strings.ToLower(st.Provider)
+			if prev, ok := byProvider[key]; ok {
+				// 同名 provider 多目录并存：updated_at 更新者胜；同时间靠前目录优先。
+				if st.UpdatedAt > prev.UpdatedAt {
+					byProvider[key] = st
+				}
+				continue
+			}
+			byProvider[key] = st
+			order = append(order, key)
+		}
+	}
+	if len(order) == 0 {
 		return nil
 	}
-	names := make([]string, 0, len(ents))
-	for _, e := range ents {
-		if e.IsDir() {
-			continue
-		}
-		if strings.EqualFold(filepath.Ext(e.Name()), ".json") {
-			names = append(names, e.Name())
-		}
-	}
-	sort.Strings(names)
-	var out []ProviderStatus
-	for _, name := range names {
-		path := filepath.Join(dir, name)
-		raw, err := os.ReadFile(path)
-		if err != nil || len(strings.TrimSpace(string(raw))) == 0 {
-			continue
-		}
-		var st ProviderStatus
-		if err := json.Unmarshal(raw, &st); err != nil {
-			continue
-		}
-		st.Provider = strings.TrimSpace(st.Provider)
-		if st.Provider == "" {
-			st.Provider = strings.TrimSuffix(name, filepath.Ext(name))
-		}
-		st.Kind = normalizeProviderKind(st.Kind, st.Backends)
-		st.Path = path
-		for i := range st.Backends {
-			st.Backends[i].Name = strings.TrimSpace(st.Backends[i].Name)
-			st.Backends[i].State = strings.ToLower(strings.TrimSpace(st.Backends[i].State))
-		}
-		out = append(out, st)
+	out := make([]ProviderStatus, 0, len(order))
+	for _, key := range order {
+		out = append(out, byProvider[key])
 	}
 	return out
 }
@@ -211,20 +404,21 @@ func providerCards(statuses []ProviderStatus, priorityByName map[string]int, now
 				continue
 			}
 			card := Backend{
-				Name:         b.Name,
-				Kind:         "provider",
-				Provider:     st.Provider,
-				ProviderKind: st.Kind,
-				Priority:     providerPriorityOf(b, priorityByName),
-				OK:           b.HealthOK,
-				Load1:        b.Load,
-				MemPct:       b.MemPct,
-				Sessions:     b.Sessions.Active,
-				MaxSessions:  b.Sessions.Max,
-				Status:       b.State,
-				Region:       b.Region,
-				Size:         b.Size,
-				InstanceID:   b.InstanceID,
+				Name:               b.Name,
+				Kind:               "provider",
+				Provider:           st.Provider,
+				ProviderKind:       st.Kind,
+				Priority:           providerPriorityOf(b, priorityByName),
+				OK:                 b.HealthOK,
+				Load1:              b.Load,
+				MemPct:             b.MemPct,
+				Sessions:           b.Sessions.Active,
+				MaxSessions:        b.Sessions.Max,
+				MaxSessionsUnknown: !b.Sessions.MaxKnown(),
+				Status:             b.State,
+				Region:             b.Region,
+				Size:               b.Size,
+				InstanceID:         b.InstanceID,
 			}
 			switch b.State {
 			case "healthy":

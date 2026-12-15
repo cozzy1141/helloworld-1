@@ -312,11 +312,7 @@ func collectThreePool(cfg Config, policyPath string, schedState *SchedState) *Th
 		paramsPath = defaultLeaseParamsPath()
 	}
 	params := loadLeaseParams(paramsPath)
-	statusDir := strings.TrimSpace(cfg.ProviderStatusDir)
-	if statusDir == "" {
-		statusDir = defaultProviderStatusDir()
-	}
-	statuses := loadProviderStatuses(statusDir)
+	statuses := providerStatusesForConfig(cfg)
 	knownKeys := make([]string, 0, len(srcs)+len(statuses))
 	for _, src := range srcs {
 		knownKeys = append(knownKeys, src.key)

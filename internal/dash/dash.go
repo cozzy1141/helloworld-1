@@ -46,20 +46,21 @@ type Sample struct {
 
 // Backend 是面板上的一张卡片。
 type Backend struct {
-	Name         string        `json:"name"`
-	URL          string        `json:"url"`
-	Local        bool          `json:"local"`
-	OK           bool          `json:"ok"`
-	LatencyMS    int64         `json:"latency_ms"`
-	Active       int64         `json:"active"`
-	MaxJobs      int           `json:"max_jobs"`
-	Sessions     int64         `json:"sessions"`
-	MaxSessions  int           `json:"max_sessions"`
-	SessionIdleS int           `json:"session_idle_s"`
-	Note         string        `json:"note"`
-	Err          string        `json:"err"`
-	Sys          proto.SysInfo `json:"sys"`
-	History      []Sample      `json:"history"`
+	Name               string        `json:"name"`
+	URL                string        `json:"url"`
+	Local              bool          `json:"local"`
+	OK                 bool          `json:"ok"`
+	LatencyMS          int64         `json:"latency_ms"`
+	Active             int64         `json:"active"`
+	MaxJobs            int           `json:"max_jobs"`
+	Sessions           int64         `json:"sessions"`
+	MaxSessions        int           `json:"max_sessions"`
+	MaxSessionsUnknown bool          `json:"max_sessions_unknown,omitempty"` // provider 契约 max=null/0（容量未知，不冒充 0）
+	SessionIdleS       int           `json:"session_idle_s"`
+	Note               string        `json:"note"`
+	Err                string        `json:"err"`
+	Sys                proto.SysInfo `json:"sys"`
+	History            []Sample      `json:"history"`
 
 	Procs      []proto.Proc `json:"procs"`
 	ProcsTotal int          `json:"procs_total"`
@@ -735,11 +736,12 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 	registry := c.reconcileState(relayState, time.Now())
 	proxy := loadProxyStatusReadOnly(c.cfg.ProxyStatusPath)
 	c.beginCardRound()
-	colabCards, colabNames := c.collectColabCards(ctx, schedState, proxy, relayState)
+	// discovery 视图先加载：Colab 租约卡在本地探活失败时用 Colab lane
+	// 发布的 provider-status 事实（health_ok/sessions）兜底，随后同一份
+	// provider 状态再展开成 discovery 卡片（同名不重复出卡）。
+	providerStatuses := c.providerStatusesOf()
+	colabCards, colabNames := c.collectColabCards(ctx, schedState, proxy, relayState, providerStatuses)
 	serverCards, serverNames := c.collectServerCards(ctx, relayState, colabNames, legacyProbed)
-	// discovery 视图：每 provider 一份 status 文件展开成卡片；同名已被
-	// 租约卡/服务器卡覆盖的 backend 不重复出卡（见下方 suppressed）。
-	providerStatuses := loadProviderStatuses(c.providerStatusDirOf())
 	priorityByName := map[string]int{}
 	for _, b := range ordered {
 		priorityByName[b.Name] = b.Priority
@@ -858,8 +860,14 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 	out.Backends = append(out.Backends, serverCards...)
 	// discovery 卡片最后追加（已在 providerCards 内按 priority 降序、
 	// 健康优先排好）；某 backend 已被租约/服务器卡覆盖时不重复出卡。
+	// 注意只看本轮真正生成的租约卡（terminated 租约仍在 colabNames 里，
+	// 但已不出卡，不能让它继续压掉 provider 状态里的同名 backend）。
+	colabCardNames := make(map[string]bool, len(colabCards))
+	for _, card := range colabCards {
+		colabCardNames[card.Name] = true
+	}
 	for _, pc := range providerCards {
-		if colabNames[pc.Name] || serverNames[pc.Name] {
+		if colabCardNames[pc.Name] || serverNames[pc.Name] {
 			continue
 		}
 		out.Backends = append(out.Backends, pc)

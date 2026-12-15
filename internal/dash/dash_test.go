@@ -145,7 +145,7 @@ func TestCheckOptions(t *testing.T) {
 func TestRefreshCollectsCapacityAndSysinfo(t *testing.T) {
 	f := newFakeBackend(t)
 	rt := loadRouter(t, `{"name":"fake","url":"`+f.srv.URL+`","token":"`+testToken+`","priority":10}`)
-	c := New(rt, Config{History: 10})
+	c := New(rt, Config{History: 10, ProviderStatusDir: filepath.Join(t.TempDir(), "provider-status")})
 
 	c.Refresh(context.Background())
 	snap := c.Snapshot()
@@ -233,7 +233,7 @@ func TestLocalBackendUsesInjectedCollector(t *testing.T) {
 func TestStateEndpointJSON(t *testing.T) {
 	f := newFakeBackend(t)
 	rt := loadRouter(t, `{"name":"fake","url":"`+f.srv.URL+`","token":"`+testToken+`","priority":10}`)
-	c := New(rt, Config{History: 10})
+	c := New(rt, Config{History: 10, ProviderStatusDir: filepath.Join(t.TempDir(), "provider-status")})
 	c.Refresh(context.Background())
 
 	srv := httptest.NewServer(c.Handler(""))

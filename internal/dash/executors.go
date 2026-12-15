@@ -677,7 +677,7 @@ func applyRelayState(card *Backend, bs RelayBackendState) {
 
 // collectColabCards 把 Sched.Colab.Leases 展开成一条租约一张卡。
 // 同时返回租约文件里出现过的 backend 名，供 Refresh 抑制重复的旧卡片。
-func (c *Collector) collectColabCards(ctx context.Context, st *SchedState, proxy *ProxyStatusFile, relay *RelayState) ([]Backend, map[string]bool) {
+func (c *Collector) collectColabCards(ctx context.Context, st *SchedState, proxy *ProxyStatusFile, relay *RelayState, extraStatuses ...[]ProviderStatus) ([]Backend, map[string]bool) {
 	names := colabLeaseNames(st)
 	if st == nil || st.Colab == nil {
 		return nil, names
@@ -819,6 +819,15 @@ func (c *Collector) collectColabCards(ctx context.Context, st *SchedState, proxy
 			}
 		}
 	}
+	// Colab lane 的 provider status 作为本地探活失败时的兜底事实源：
+	// 同一批租约里在线机器/会话数不再被误报成 0，且与 discovery 卡片同源。
+	var providerStatuses []ProviderStatus
+	if len(extraStatuses) > 0 {
+		providerStatuses = extraStatuses[0]
+	} else if c != nil {
+		providerStatuses = c.providerStatusesOf()
+	}
+	overlayColabProviderStatus(cards, providerStatuses)
 	// 只写第一帧字段，派生值不存。
 	if c.cfg.FirstFramePath != "" {
 		ff := make([]FirstFrameCard, 0, len(cards))

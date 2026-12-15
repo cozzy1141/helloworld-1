@@ -682,6 +682,7 @@ func (c *Collector) carryPrevCard(card *Backend) {
 	card.MaxJobs = prev.MaxJobs
 	card.Sessions = prev.Sessions
 	card.MaxSessions = prev.MaxSessions
+	card.MaxSessionsUnknown = prev.MaxSessionsUnknown
 	card.SessionIdleS = prev.SessionIdleS
 	card.Load1 = prev.Load1
 	card.CPU = prev.CPU
