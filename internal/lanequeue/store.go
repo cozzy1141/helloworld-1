@@ -391,6 +391,14 @@ func ticketDeadline(req EnqueueRequest, opts Options, now time.Time) (int64, err
 // Enqueue inserts a ticket. dispatch_id is the idempotency key: re-enqueueing
 // an existing dispatch_id returns the original ticket with Dedup=true.
 func (s *Store) Enqueue(ctx context.Context, req EnqueueRequest) (EnqueueResult, error) {
+	// Normalize before validation so the stored identifiers are exactly the
+	// ones the uniqueness/idempotency checks and dispatch headers use.
+	req.DispatchID = strings.TrimSpace(req.DispatchID)
+	req.AgentType = strings.TrimSpace(req.AgentType)
+	req.WorkingDir = strings.TrimSpace(req.WorkingDir)
+	req.PromptRef = strings.TrimSpace(req.PromptRef)
+	req.Model = strings.TrimSpace(req.Model)
+	req.RequestedBackend = strings.TrimSpace(req.RequestedBackend)
 	if err := validateEnqueue(req); err != nil {
 		return EnqueueResult{}, err
 	}

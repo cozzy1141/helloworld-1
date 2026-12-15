@@ -549,16 +549,6 @@ func (e *Engine) Tick(ctx context.Context) (TickResult, error) {
 			res.Requeued++
 			continue
 		}
-		if err := checkWorkingDir(t.WorkingDir); err != nil {
-			reason := "working_dir invalid at dispatch: " + err.Error()
-			if _, err := e.Store.Requeue(ctx, t.TicketID, reason, 0, true); err != nil {
-				return res, err
-			}
-			res.Failed++
-			res.Errors = append(res.Errors, reason)
-			continue
-		}
-
 		token := randomToken()
 		claimRes, claimErr := dispatch.Claim(ledger, dispatch.ClaimRequest{
 			DispatchID: t.DispatchID, ClaimToken: token, Agent: t.AgentType,
@@ -685,17 +675,6 @@ func (e *Engine) Run(ctx context.Context, interval time.Duration, logf func(stri
 			tick()
 		}
 	}
-}
-
-func checkWorkingDir(dir string) error {
-	fi, err := os.Stat(dir)
-	if err != nil {
-		return err
-	}
-	if !fi.IsDir() {
-		return fmt.Errorf("not a directory")
-	}
-	return nil
 }
 
 func randomToken() string {

@@ -1,0 +1,162 @@
+# Lane 持久派发队列 MVP（2026-12-16）
+
+状态：MVP，实现于 `internal/lanequeue` + `bridge laneq`。设计调查见
+`docs/lane-queue-internal-20261216.md`（报告分支
+`fix/bridge-lane-queue-internal-20261216`）。
+
+## 为什么需要它
+
+控制面原先的派发是“request → 立刻找后端 → 立刻开会话”。当所有会话槽位都满时，
+请求只能失败或由调用方自己重试，缺少：
+
+- 跨进程、跨重启的**排队**；
+- 可配置的**深度上限**和 TTL；
+- 以 `dispatch_id` 为键的**幂等**，避免同一任务被派发两次；
+- 对 429/5xx/超时的**明确失败语义**（尤其不能把“结果未知”当成可安全重试）。
+
+lane 队列只保存任务规格，**不保存凭据、不保存会话 transcript**。真正的会话由
+派发端点（`Dispatcher`）在收到请求时创建。
+
+## 组成
+
+| 层 | 位置 | 职责 |
+| --- | --- | --- |
+| 存储 | `internal/lanequeue/store.go` | SQLite 票据、状态机、TTL、深度、事件 |
+| 派发 seam | `internal/lanequeue/dispatcher.go` | `Dispatcher`/`Capacity` 接口、fail-closed 默认实现 |
+| HTTP 适配器 | 同上 | POST JSON、Bearer、`Idempotency-Key`、非 2xx 分类 |
+| 调度器 | 同上 `Engine` | 过期/恢复 → 探容量 → claim → 派发 → 记账 |
+| CLI | `cmd/bridge/laneq.go` | `enqueue` / `list` / `cancel` / `serve` |
+| dash | `internal/dash` | 只读 SQLite 视图，不参与调度或写操作 |
+
+SQLite 驱动是 `modernc.org/sqlite`（纯 Go，`CGO_ENABLED=0` 可构建）。写连接使用
+WAL、`busy_timeout`、`_txlock=immediate`、单连接，深度检查和 claim 在事务内完成。
+默认文件 `~/.local/state/bridge/lane-queue.db`（`0600`），可用
+`BRIDGE_LANE_QUEUE` 或 `BRIDGE_STATE_DIR` 覆盖。
+
+## 状态机
+
+```
+queued ──claim──> granted ──2xx──> dispatched ──complete──> completed
+  │                  │                 │
+  │                  ├─retryable──────> queued（带 backoff）
+  │                  ├─rejected/unknown/超次数──> failed / unknown
+  │                  └─grant lease 过期──> queued（账本无 started）或 unknown（有 started）
+  ├─cancel──> cancelled
+  └─TTL─────> expired
+```
+
+- **unknown**：派发结果可能已经到达端点（超时、连接中断、5xx/408、账本已有 started
+  但租约过期）。这类票据**绝不自动重试**，必须人工核对。
+- **failed**：端点明确拒绝（4xx，不含 408/429），或重试次数用尽。
+- **queued 重试**：仅用于可确定“未送达/未接受”的失败，按 `RetryBackoff` 退避。
+
+默认值：`max_depth=26`（2×目标并发 13），硬顶 `512`；TTL `45m`；grant lease
+`2m`；失败退避 `5s`；最大尝试 `5`。队列满返回 `QueueFullError`，CLI 退出码 `3`
+（429 语义）；`dispatch_id` 与未终结账本冲突返回 `4`；用法错误 `2`。
+
+## CLI
+
+```sh
+# 入队（dispatch_id 是幂等键，同一 ID 重复入队返回原票）
+bridge laneq enqueue \
+  -dispatch-id task-20261216-001 -agent pi -dir /work/repo \
+  -prompt '修复 ...' -priority 10 -ttl 45m
+
+bridge laneq list -state queued -limit 30
+bridge laneq list -json
+bridge laneq cancel task-20261216-001 -reason 'superseded'
+
+# 常驻派发器；默认 fail-closed：没有 URL/token 拒绝启动
+BRIDGE_LANE_DISPATCH_TOKEN=... \
+bridge laneq serve -config ~/.config/bridge/backends.json \
+  -dispatch-url https://control.example/v1/lane/dispatch -interval 3s
+
+# 验收/单次 tick
+bridge laneq serve -once -json ...
+```
+
+`-prompt-file` 读取大任务文本；也可以只写 `-prompt-ref` 让执行端按引用取任务书。
+正文上限 1 MiB。`-prompt` 和 `-prompt-file` 不能同时使用。
+
+## 派发端点契约
+
+`serve` 每 tick 先刷新 router 健康缓存，再用 `CandidatesFor` 找有会话能力且有空槽的
+后端，然后 POST 一个 JSON：
+
+```json
+{
+  "ticket_id": "lq-...",
+  "dispatch_id": "task-...",
+  "claim_token": "...",
+  "agent_type": "pi",
+  "working_dir": "/work/repo",
+  "prompt_ref": "...",
+  "prompt": "...",
+  "model": "...",
+  "backend": "colab-a",
+  "priority": 10,
+  "est_mb": 0
+}
+```
+
+请求头：
+
+- `Authorization: Bearer <BRIDGE_LANE_DISPATCH_TOKEN>`
+- `Idempotency-Key: <dispatch_id>`
+- `X-Bridge-Dispatch-ID: <dispatch_id>`
+- `X-Bridge-Ticket-ID: <ticket_id>`
+
+响应建议为 JSON：`{"external_id":"...","detail":"..."}`；`session_id` 可作为
+`external_id` 的别名。2xx 表示**已接受**；空响应或非 JSON 的 2xx 也按已接受处理
+（不会自动重发）。
+
+### 非 2xx 的 fail-closed 分类
+
+| 状态 | 处理 | 票据 |
+| --- | --- | --- |
+| 2xx | 成功，记 `external_id` | `dispatched` |
+| 429 | 读 `Retry-After` 作为退避；停止本 tick | `queued`（非永久） |
+| 408 / 5xx | 结果未知，不自动重试；停止本 tick | `unknown` |
+| 400/401/403/404/409/422 等 4xx | 明确拒绝；停止本 tick | `failed` |
+| 其他非 2xx | 结果未知 | `unknown` |
+| DNS/连接拒绝/证书错误 | 确定未送达，可重试 | `queued` |
+| 超时/连接重置/EOF | 可能已送达，不自动重试 | `unknown` |
+
+派发前还会尝试在 dispatch 账本写一条 started（`dispatch.Claim`）。账本写入失败是
+fail-open（只记录警告），但账本已有的未终结 started 会让票据直接失败，避免双派。
+
+## 运维与安全
+
+- token 只从环境变量读取（默认 `BRIDGE_LANE_DISPATCH_TOKEN`），不落盘、不打印、
+  不写日志；错误信息只包含变量名。
+- 队列文件权限 `0600`；数据库只存任务规格，不存 token 或完整会话。
+- `serve` 在 claim 任何票据之前先 `Dispatcher.Check()`；没有端点或 token 直接退出，
+  不会回退到本地执行。
+- `working_dir` 由派发端点在目标执行端解析；控制面不做本地 `stat`（控制面与执行端
+  可能不共享文件系统）。
+- dash 只打开 SQLite 的只读连接；队列不存在或不可读时显示错误/隐藏面板，不修改状态。
+
+## 验收冒烟
+
+```sh
+go test ./internal/lanequeue ./internal/dash ./cmd/bridge
+CGO_ENABLED=0 go build ./cmd/bridge
+
+tmp=$(mktemp -d)
+./bridge laneq -db "$tmp/q.db" enqueue -dispatch-id smoke-1 \
+  -agent pi -dir /work -prompt 'echo smoke'
+./bridge laneq -db "$tmp/q.db" list -json
+# 无端点时必须 fail-closed，退出码 2：
+./bridge laneq -db "$tmp/q.db" serve -once
+```
+
+## 已知边界（MVP）
+
+- 仓库内没有 codeg 的 prompt-send 客户端，因此本阶段提供 HTTP seam 适配器；
+  已有控制面网关可按上面的契约接入，后续可再加原生适配器。
+- 完成回执目前通过 `Store.Complete` 提供，尚未接入 receipt/session 自动回调；
+  MVP 只负责“派发许可/派发记录”。
+- `unknown` 票据不会自动恢复；需要人工核对账本和端点后，以新的 `dispatch_id` 重新
+  入队（或直接更新票据状态）。
+- 队列深度只统计 `queued`；`granted` 由 grant lease 恢复，`dispatched` 由完成回执
+  或人工处理。
