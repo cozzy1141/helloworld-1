@@ -2060,7 +2060,8 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
             type="button"
             className="oa-icon-btn oa-collapse-btn"
             data-testid="sidebar-collapse"
-            aria-label="收起侧边栏"
+            aria-label={sidebarCollapsed ? "展开侧边栏" : "收起侧边栏"}
+            title={sidebarCollapsed ? "展开侧边栏" : "收起侧边栏"}
             onClick={() => setSidebarCollapsed((value) => !value)}
           >
             <AppIcon name="panel" size={16} />
@@ -2080,7 +2081,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
           <button type="button" className="oa-new-task" data-testid="new-task" onClick={startNewSession}>
             <span className="oa-plus">＋</span> 新建任务
           </button>
-          <div className="oa-group-label">最近 · 本机会话</div>
+          <div className="oa-group-label">最近</div>
           {sessions.length === 0 ? (
             <p className="oa-empty-recent" data-testid="recent-empty">
               还没有会话。
@@ -2190,7 +2191,6 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
           <div className="oa-user-row" data-testid="user-row">
             <span className="oa-avatar" aria-hidden="true">oa</span>
             <span className="oa-user-name">stickland1101</span>
-            <span className="oa-user-local">本机</span>
           </div>
         </div>
       </aside>
@@ -3039,7 +3039,6 @@ const OA_SHELL_CSS = `
 .oa-user-row { display: flex; align-items: center; gap: 8px; padding: 4px 2px; }
 .oa-avatar { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: 50%; background: var(--oa-accent-bg,#e7eded); color: var(--oa-accent,#4f6f6a); font-size: 10px; font-weight: 700; }
 .oa-user-name { flex: 1; font-size: 13px; }
-.oa-user-local { color: var(--oa-text-muted,#5c5c5c); font-size: 11px; border: 1px solid var(--oa-border,#d9d9d9); border-radius: 999px; padding: 1px 7px; }
 
 .oa-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; min-height: 100vh; min-height: 100dvh; }
 .oa-center { flex: 1; width: 100%; max-width: 935px; margin: 0 auto; padding: 28px 32px 232px; }
@@ -3295,7 +3294,6 @@ const OA_SHELL_CSS = `
 .oa-inline-error { margin: 6px 0 0; font-size: 12px; color: var(--oa-error, #7c4a4a); }
 .oa-drawer-close { display: none; }
 .oa-user-name { flex: 0 0 auto; min-width: 0; white-space: nowrap; overflow-wrap: normal; font-size: 12px; }
-.oa-user-local { margin-left: auto; }
 .oa-empty-state {
   margin: 24px auto; max-width: 520px; padding: 18px 20px;
   border: 1px solid var(--oa-border, #d9d9d9); border-radius: var(--oa-radius-lg, 14px);
