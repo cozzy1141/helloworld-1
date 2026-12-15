@@ -1,0 +1,25 @@
+........................................................................ [ 36%]
+........................................................................ [ 72%]
+.......................................................                  [100%]
+============================= slowest 15 durations =============================
+132.94s call     tests/test_kaggle_lead_stagger_20261215.py::test_batch_20261215_timeline_successors_four_hours_before_drain_with_stagger
+93.02s call     tests/test_kaggle_stagger_sim.py::test_72h_simulation_min_online_three_and_no_batch_push
+37.78s call     tests/test_kaggle_stagger_sim.py::test_legacy_mode_reproduces_herd_for_contrast
+35.03s call     tests/test_kaggle_lead_stagger_20261215.py::test_sim_proactive_reclaim_steady_state_keeps_coverage_with_stagger
+32.59s call     tests/test_kaggle_successor_link.py::test_full_day_incident_stock_does_not_double_pipeline
+26.21s call     tests/test_kaggle_successor_link.py::test_full_day_synchronized_batch_stays_within_budget
+10.47s call     tests/test_kaggle_lease.py::test_lead_time_keeps_a_worker_active_through_48h
+4.68s call     tests/test_kaggle_lead_stagger_20261215.py::test_batch_proactive_reclaim_off_does_not_reclaim_or_push_healthy_leases
+1.02s call     tests/test_kaggle_lease.py::test_probe_relay_health_200_true_503_false
+0.76s call     tests/test_kaggle_successor_link.py::test_sync_batch_retire_recognizes_unlinked_queued_successors
+0.59s call     tests/test_kaggle_successor_link.py::test_unlinked_successor_stock_self_heals_to_max_concurrent
+0.52s call     tests/test_kaggle_lease.py::test_relay_health_probe_uses_relay_status_port
+0.49s call     tests/test_kaggle_successor_link.py::test_start_successors_gate_fills_only_to_cap
+0.47s call     tests/test_kaggle_successor_link.py::test_sync_batch_retire_without_successor_still_pushes
+0.42s call     tests/test_kaggle_successor_link.py::test_max_concurrent_revert_does_not_recount_or_burn_budget
+199 passed in 390.37s (0:06:30)
+
+real	6m33.468s
+user	1m39.146s
+sys	0m28.405s
+PYTEST_EXIT=0

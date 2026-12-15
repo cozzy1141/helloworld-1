@@ -1,0 +1,14 @@
+{
+  "v": 1,
+  "lane_id": "lane-re5355",
+  "external_id": "01a27b56-49aa-7109-a3d1-e08ba14b9202",
+  "seq": 2,
+  "kind": "done",
+  "marker": "KAGGLE-STAGGER-VERIFY-DONE",
+  "branch": "fix/kaggle-stagger-verify-20261216",
+  "commit": "21f5519d9b7a1f794b799894e0009cf115808e73",
+  "trace": "9b0a9a29",
+  "host": "2e459e78e3e1",
+  "ts": "2026-12-15T21:15:00Z",
+  "summary": "Verification PASS: 199 targeted tests passed (390.37s, exit 0); sim q3/q5 ok=true, legacy FAIL baseline reproduced. Report + evidence pushed to fix/kaggle-stagger-verify-20261216 (base beta 21f5519). Operational issues: codeg-mcp missing and WS 401 -> lane_notify blocked on current host; get_session_info ENOENT; overlayfs slowness."
+}
