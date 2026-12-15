@@ -165,3 +165,42 @@ func TestParseLeaseDenialRetryAfterSources(t *testing.T) {
 		t.Fatalf("error string must carry the hint for logs, got %q", le.Error())
 	}
 }
+
+func TestAdminClientDeriveFromLeaseSendsRepoBinding(t *testing.T) {
+	var gotRepo string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/lease/derive", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Repo string `json:"repo"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		gotRepo = req.Repo
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"token": "cbt_child_repo", "id": "cap-child-repo",
+			"expires_at":     time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+			"max_expires_at": time.Now().Add(2 * time.Hour).UTC().Format(time.RFC3339),
+			"repo":           req.Repo, "lane": "lane-b",
+			"lease": "lease-1", "backend": "colab", "derived_from": "cap-parent",
+		})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	c := newAdminClientForURL(srv.URL, nil)
+	h, err := c.DeriveFromLease(context.Background(), "cbt_parent", DispatchSpec{
+		Trace: "trace-1", Lane: "lane-b", Lease: "lease-1",
+		Repo: "stickland1101/colab-lab.git",
+	})
+	if err != nil {
+		t.Fatalf("DeriveFromLease: %v", err)
+	}
+	if gotRepo != "stickland1101/colab-lab.git" {
+		t.Fatalf("derive request repo = %q, want declared binding", gotRepo)
+	}
+	if h.Repo != "stickland1101/colab-lab.git" {
+		t.Fatalf("handle repo = %q, want declared binding", h.Repo)
+	}
+}

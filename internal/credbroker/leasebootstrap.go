@@ -501,6 +501,12 @@ type DeriveSpec struct {
 	Lane    string
 	TTL     time.Duration
 	Grants  []Grant
+	// Repo optionally narrows the lease's repository binding. Empty inherits
+	// the parent binding unchanged. A non-empty value must be covered by the
+	// parent binding and, when it narrows, names an exact owner/repo (a merge
+	// grant can only ride on an exact repository binding). A declaration that
+	// names another repository must never silently receive the parent's repo.
+	Repo string
 }
 
 // Derive turns one lease capability into the capability for one lane of that
@@ -545,7 +551,30 @@ func (l *LeaseIssuer) Derive(parentToken string, spec DeriveSpec) (string, *Capa
 		session = parent.Session
 	}
 
-	if strings.EqualFold(lane, parent.Lane) {
+	repo := strings.TrimSpace(parent.Repo)
+	requestedRepo := strings.TrimSpace(spec.Repo)
+	repoNarrowed := false
+	if requestedRepo != "" {
+		if err := validateRepoBinding(requestedRepo); err != nil {
+			return "", nil, false, &Denial{Code: CodeLeaseScopeDenied, Hint: err.Error()}
+		}
+		if !sameRepoBinding(parent.Repo, requestedRepo) {
+			if _, _, err := parseRepoBinding(requestedRepo, false); err != nil {
+				return "", nil, false, &Denial{Code: CodeLeaseScopeDenied,
+					Hint: "narrowed repo binding must be exact owner/repo: " + err.Error()}
+			}
+			if !matchRepoBinding(parent.Repo, requestedRepo) {
+				return "", nil, false, &Denial{Code: CodeLeaseScopeDenied,
+					Hint: fmt.Sprintf("repo binding %q is outside the lease binding %q", requestedRepo, parent.Repo)}
+			}
+			repo = requestedRepo
+			repoNarrowed = true
+		}
+	}
+	// Same lane shares the lease token only when the request does not narrow
+	// either the repository binding or the grants. A narrower declaration on
+	// the lease lane still gets its own derived child.
+	if strings.EqualFold(lane, parent.Lane) && len(spec.Grants) == 0 && !repoNarrowed {
 		// Same lane: hand back the lease capability itself. No new record, so a
 		// lease with N dispatches on its own lane holds exactly one token.
 		grantType, targetRef := parent.auditGrants()
@@ -567,6 +596,12 @@ func (l *LeaseIssuer) Derive(parentToken string, spec DeriveSpec) (string, *Capa
 			return "", nil, false, &Denial{Code: CodeLeaseScopeDenied, Hint: err.Error()}
 		}
 		grants = cloneGrants(spec.Grants)
+	}
+	if grantsHaveMerge(grants) {
+		if _, _, err := parseRepoBinding(repo, false); err != nil {
+			return "", nil, false, &Denial{Code: CodeLeaseScopeDenied,
+				Hint: "merge grant needs an exact repo binding: " + err.Error()}
+		}
 	}
 
 	hardLeft := parent.MaxExpiresAt.Sub(now)
@@ -591,7 +626,7 @@ func (l *LeaseIssuer) Derive(parentToken string, spec DeriveSpec) (string, *Capa
 
 	in := IssueInput{
 		Trace: trace, Session: session, Lane: lane,
-		Backend: parent.Backend, Lease: parent.Lease, Repo: parent.Repo,
+		Backend: parent.Backend, Lease: parent.Lease, Repo: repo,
 		Kind: parent.KindOrDefault(), Grants: grants,
 		TTL: ttl, MaxTTL: hardLeft,
 		// A child inherits the lease's renewal bounds, so it cannot be renewed
@@ -624,6 +659,25 @@ func (l *LeaseIssuer) Derive(parentToken string, spec DeriveSpec) (string, *Capa
 		return "", nil, false, fmt.Errorf("cred-lease: audit unavailable: %w", err)
 	}
 	return token, cap, false, nil
+}
+
+// sameRepoBinding compares two bindings by parsed owner/repo (case-insensitive,
+// optional .git ignored) so an equivalent spelling does not force a new record.
+func sameRepoBinding(a, b string) bool {
+	ao, ar, aerr := parseRepoBinding(a, true)
+	bo, br, berr := parseRepoBinding(b, true)
+	return aerr == nil && berr == nil && ao == bo && ar == br
+}
+
+// grantsHaveMerge reports whether any grant carries an explicit integration
+// target (merge_ref or legacy allow_integration bound to beta/crawl).
+func grantsHaveMerge(grants []Grant) bool {
+	for _, g := range grants {
+		if _, has, err := mergeGrantTarget(g); err != nil || has {
+			return true
+		}
+	}
+	return false
 }
 
 // grantsWithinParent refuses a derived grant set that is not a pure narrowing

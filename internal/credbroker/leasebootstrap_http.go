@@ -111,7 +111,7 @@ func (s *Server) handleLeaseDerive(w http.ResponseWriter, r *http.Request) {
 	}
 	token, cap, shared, err := s.Lease.Derive(req.Token, DeriveSpec{
 		Trace: req.Trace, Session: req.Session, Lane: req.Lane,
-		TTL: time.Duration(req.TTLSec) * time.Second, Grants: req.Grants,
+		TTL: time.Duration(req.TTLSec) * time.Second, Repo: req.Repo, Grants: req.Grants,
 	})
 	if err != nil {
 		s.writeLeaseError(w, err)

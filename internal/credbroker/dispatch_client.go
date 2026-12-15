@@ -164,10 +164,11 @@ func (c *AdminClient) DeriveFromLease(ctx context.Context, parentToken string, s
 		Session string  `json:"session,omitempty"`
 		Lane    string  `json:"lane"`
 		TTLSec  int     `json:"ttl_s,omitempty"`
+		Repo    string  `json:"repo,omitempty"`
 		Grants  []Grant `json:"grants,omitempty"`
 	}{
 		Token: parentToken, Trace: spec.Trace, Session: spec.Session, Lane: spec.Lane,
-		TTLSec: int(spec.TTL / time.Second), Grants: spec.Grants,
+		TTLSec: int(spec.TTL / time.Second), Repo: strings.TrimSpace(spec.Repo), Grants: spec.Grants,
 	}
 	var resp struct {
 		Token        string    `json:"token"`

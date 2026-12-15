@@ -266,6 +266,7 @@ type leaseDeriveRequest struct {
 	Session string  `json:"session,omitempty"`
 	Lane    string  `json:"lane"`
 	TTLSec  int     `json:"ttl_s,omitempty"`
+	Repo    string  `json:"repo,omitempty"`
 	Grants  []Grant `json:"grants,omitempty"`
 }
 
@@ -329,7 +330,8 @@ func (c *LeaseClient) Derive(ctx context.Context, parentToken string, spec Deriv
 	req := leaseDeriveRequest{
 		Token: parentToken, Trace: strings.TrimSpace(spec.Trace),
 		Session: strings.TrimSpace(spec.Session), Lane: strings.TrimSpace(spec.Lane),
-		TTLSec: int(spec.TTL / time.Second), Grants: cloneGrants(spec.Grants),
+		TTLSec: int(spec.TTL / time.Second), Repo: strings.TrimSpace(spec.Repo),
+		Grants: cloneGrants(spec.Grants),
 	}
 	var out leaseDeriveResponse
 	if err := c.post(ctx, "/v1/lease/derive", req, &out); err != nil {
