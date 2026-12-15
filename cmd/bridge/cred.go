@@ -57,6 +57,11 @@ func cmdCred(args []string) {
 const credUsage = `usage: bridge cred <command>
 
   git-helper [get|store|erase]   git credential helper; reads BRIDGE_CRED_TOKEN
+                                 A cbt_ token is broker-only: returned only for the
+                                 BRIDGE_CRED_URL host, never for github.com.
+                                 GitHub remotes reach the broker as
+                                 <BRIDGE_CRED_URL>/v1/git/git/github/<owner>/<repo>.git
+                                 (refresh-lane installs it as an insteadOf rewrite).
                                  (equivalent to the cred-git-helper binary)
   lease bootstrap|watch|renew|end  lease capability client
                                  (equivalent to the cred-lease binary)

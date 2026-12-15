@@ -48,8 +48,13 @@ func doctorFor(env map[string]string, helpers []string, gitVals []string) Doctor
 			}
 			return "", os.ErrNotExist
 		},
-		Stat:      okStat,
-		GitConfig: func(string) ([]string, error) { return gitVals, nil },
+		Stat: okStat,
+		GitConfig: func(key string) ([]string, error) {
+			if strings.Contains(key, "insteadOf") {
+				return []string{"https://github.com/", "git@github.com:"}, nil
+			}
+			return gitVals, nil
+		},
 	}
 }
 
@@ -337,7 +342,8 @@ func TestRunDoctorExitCodes(t *testing.T) {
 
 func TestGitHelperProtocol(t *testing.T) {
 	tok := "cbt_0123456789abcdef0123456789abcdef"
-	req := "protocol=https\nhost=github.com\n\n"
+	// cbt_ is broker-only: request host must be the BRIDGE_CRED_URL host.
+	req := "protocol=https\nhost=code.stickland.top\n\n"
 	cases := []struct {
 		name  string
 		args  []string
@@ -345,10 +351,10 @@ func TestGitHelperProtocol(t *testing.T) {
 		want  string
 		quiet bool
 	}{
-		{name: "get returns capability", args: []string{"get"}, env: map[string]string{"BRIDGE_CRED_TOKEN": tok},
+		{name: "get returns capability to broker host", args: []string{"get"}, env: map[string]string{"BRIDGE_CRED_TOKEN": tok, "BRIDGE_CRED_URL": "https://code.stickland.top/v1/cred"},
 			want: "username=x-access-token\npassword=" + tok + "\n"},
 		{name: "get honours username override", args: []string{"get"},
-			env:  map[string]string{"BRIDGE_CRED_TOKEN": tok, "BRIDGE_CRED_USERNAME": "bridge-bot"},
+			env:  map[string]string{"BRIDGE_CRED_TOKEN": tok, "BRIDGE_CRED_USERNAME": "bridge-bot", "BRIDGE_CRED_URL": "https://code.stickland.top/v1/cred"},
 			want: "username=bridge-bot\npassword=" + tok + "\n"},
 		{name: "get without token is silent", args: []string{"get"}, env: map[string]string{}, quiet: true},
 		{name: "store never persists", args: []string{"store"}, env: map[string]string{"BRIDGE_CRED_TOKEN": tok}, quiet: true},
