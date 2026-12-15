@@ -14,6 +14,22 @@ import (
 	"github.com/stickland1101/bridge/internal/credbroker"
 )
 
+// shortSocketDir returns a short directory for the fixture's unix socket. A
+// socket path must fit sockaddr_un.sun_path (107 bytes on Linux), but
+// t.TempDir() honours $TMPDIR, which may itself be longer than that —
+// net.Listen then fails (previously masked as a skip here). Regular files
+// (audit, watch env/token files) stay in t.TempDir(); only socket paths
+// need the short prefix.
+func shortSocketDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "b-sock-*")
+	if err != nil {
+		return t.TempDir()
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
 // cliFixture is one broker admin plane on a real 0600 unix socket, exactly the
 // way the lease bootstrap reaches it in production.
 type cliFixture struct {
@@ -40,7 +56,7 @@ func newCLIFixture(t *testing.T, enable bool) *cliFixture {
 	if enable {
 		srv.EnableLeaseBootstrap()
 	}
-	socket := filepath.Join(t.TempDir(), "admin.sock")
+	socket := filepath.Join(shortSocketDir(t), "admin.sock")
 	ln, err := net.Listen("unix", socket)
 	if err != nil {
 		t.Skipf("unix sockets unavailable: %v", err)
@@ -242,7 +258,7 @@ func TestRunWatchRemovesStaleFilesBeforeBootstrap(t *testing.T) {
 	// a dead lease as ready.
 	env := map[string]string{
 		credbroker.EnvLeaseBootstrap: "on",
-		"BRIDGE_CRED_ADMIN_SOCKET":   filepath.Join(dir, "missing.sock"),
+		"BRIDGE_CRED_ADMIN_SOCKET":   filepath.Join(shortSocketDir(t), "missing.sock"),
 		envLeaseSpec:                 filepath.Join(dir, "missing.json"),
 		envLeaseEnvFile:              envPath,
 		envLeaseTokenOut:             tokenPath,

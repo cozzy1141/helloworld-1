@@ -23,6 +23,23 @@ import (
 // Stage7 acceptance, runner side. Both wiring points are default-off, so every
 // test also pins the zero-behaviour path.
 
+// shortSocketDir returns a short directory for the broker's unix socket. A
+// socket path must fit sockaddr_un.sun_path (107 bytes on Linux), but
+// t.TempDir() honours $TMPDIR, which may itself be longer than that —
+// net.Listen then fails with "bind: invalid argument". Callers in the
+// stage7/8, lane-env and canary tests reuse the returned socket path, so
+// this is the single fix point for all of them. Regular files (audit)
+// stay in t.TempDir().
+func shortSocketDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "b-sock-*")
+	if err != nil {
+		return t.TempDir()
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
 func stage7Broker(t *testing.T) (*credbroker.Server, string, *credbroker.LeaseClient) {
 	t.Helper()
 	store, err := credbroker.OpenStore("")
@@ -39,7 +56,7 @@ func stage7Broker(t *testing.T) (*credbroker.Server, string, *credbroker.LeaseCl
 	srv := credbroker.NewServer(store, audit, entries)
 	srv.EnableLeaseBootstrap()
 
-	sock := filepath.Join(t.TempDir(), "admin.sock")
+	sock := filepath.Join(shortSocketDir(t), "admin.sock")
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
 		t.Fatal(err)

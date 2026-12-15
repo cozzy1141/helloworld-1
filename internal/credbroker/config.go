@@ -281,6 +281,9 @@ func (c *Config) Validate() error {
 	if !filepath.IsAbs(c.AdminSocket) {
 		return fmt.Errorf("cred-broker: admin_socket must be absolute")
 	}
+	if err := checkUnixSocketPath(c.AdminSocket); err != nil {
+		return fmt.Errorf("cred-broker: admin_socket %w", err)
+	}
 	if c.StateDir == "" {
 		return fmt.Errorf("cred-broker: state_dir is required")
 	}

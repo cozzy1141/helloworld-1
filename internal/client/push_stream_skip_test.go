@@ -15,11 +15,36 @@ import (
 	"github.com/stickland1101/bridge/internal/archive"
 )
 
+// shortSocketDir returns a short directory for a tree that contains a real
+// unix socket. The socket path must fit sockaddr_un.sun_path (107 bytes on
+// Linux), but t.TempDir() (used by writeTree) honours $TMPDIR, which may
+// itself be longer than that — net.Listen then fails with "bind: invalid
+// argument". The socket must live inside the pushed tree, so this test
+// builds its tree in a short directory instead of via writeTree.
+func shortSocketDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "b-sock-*")
+	if err != nil {
+		return t.TempDir()
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
 func TestPushDirStreamSkipsUnreadableNonRegularAndSystemdPrivate(t *testing.T) {
-	src := writeTree(t, map[string]string{
+	src := shortSocketDir(t)
+	for rel, content := range map[string]string{
 		"keep.txt": "keep",
 		"systemd-private-1234-systemd-logind.service-abc/secret": "systemd",
-	})
+	} {
+		p := filepath.Join(src, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
 	private := filepath.Join(src, "systemd-private-1234-systemd-logind.service-abc")
 	if err := os.Chmod(private, 0o700); err != nil {
 		t.Fatal(err)

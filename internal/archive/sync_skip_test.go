@@ -38,9 +38,24 @@ func tarEntryNames(t *testing.T, data []byte) map[string]bool {
 	return names
 }
 
+// shortSocketDir returns a short directory for a tree that contains a real
+// unix socket. The socket path must fit sockaddr_un.sun_path (107 bytes on
+// Linux), but t.TempDir() honours $TMPDIR, which may itself be longer than
+// that — net.Listen then fails with "bind: invalid argument". The socket
+// must live inside the walked tree, so the tree root itself is short here.
+func shortSocketDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "b-sock-*")
+	if err != nil {
+		return t.TempDir()
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
 func makeSyncSkipTree(t *testing.T) (root, locked, private string, opt Options) {
 	t.Helper()
-	root = t.TempDir()
+	root = shortSocketDir(t)
 	locked = filepath.Join(root, "locked.bin")
 	if err := os.WriteFile(locked, []byte("secret"), 0o000); err != nil {
 		t.Fatal(err)

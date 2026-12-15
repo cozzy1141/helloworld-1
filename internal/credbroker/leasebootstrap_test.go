@@ -683,8 +683,37 @@ func TestLeaseBootstrapBundleFlow(t *testing.T) {
 	}
 }
 
+// TestUnixSocketPathTooLongRefused pins the sun_path guard: a socket path
+// over 107 bytes can never be bound or dialed on Linux, so config
+// validation and the lease client must refuse it up front with a message
+// naming the limit, not surface an opaque bind/dial failure later. This is
+// the production counterpart of shortSocketDir in the tests.
+func TestUnixSocketPathTooLongRefused(t *testing.T) {
+	long := "/tmp/" + strings.Repeat("a", maxUnixSocketPathLen) + ".sock"
+	if err := checkUnixSocketPath(long); err == nil || !strings.Contains(err.Error(), "sun_path") {
+		t.Fatalf("over-long socket path must be refused naming sun_path, got %v", err)
+	}
+	atLimit := "/" + strings.Repeat("a", maxUnixSocketPathLen-1)
+	if err := checkUnixSocketPath(atLimit); err != nil {
+		t.Fatalf("path at the %d-byte limit must be accepted: %v", maxUnixSocketPathLen, err)
+	}
+	if _, err := NewLeaseClient(long); err == nil || !strings.Contains(err.Error(), "sun_path") {
+		t.Fatalf("NewLeaseClient must refuse an over-long path up front, got %v", err)
+	}
+	cfg := &Config{AdminSocket: long, StateDir: "/tmp/state"}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "sun_path") {
+		t.Fatalf("Config.Validate must refuse an over-long admin socket, got %v", err)
+	}
+	cfg.AdminSocket = "/tmp/a.sock"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("short admin socket must validate: %v", err)
+	}
+}
+
 func TestLeaseClientSocketChecks(t *testing.T) {
-	dir := t.TempDir()
+	// Short dir: the real socket below must fit sun_path even when $TMPDIR
+	// is too long for it (see shortSocketDir).
+	dir := shortSocketDir(t)
 
 	if _, err := NewLeaseClient(""); err == nil {
 		t.Fatal("empty socket must be refused")

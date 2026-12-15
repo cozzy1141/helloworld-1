@@ -565,8 +565,10 @@ func TestKeyStoreInjectionE2E(t *testing.T) {
 		Name: "git/upstream", Kind: KindGit, Upstream: upstream.URL,
 		Username: "x-access-token", KeyRef: "git/upstream",
 	}
+	// AdminSocket is validated but never bound here; a short socket dir
+	// keeps validation independent of a possibly very long $TMPDIR.
 	cfg := &Config{Keystore: true, KeyFile: f.master,
-		AdminSocket: filepath.Join(f.dir, "admin.sock"), StateDir: f.dir, Entries: []Entry{entry}}
+		AdminSocket: filepath.Join(shortSocketDir(t), "admin.sock"), StateDir: f.dir, Entries: []Entry{entry}}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("config validate: %v", err)
 	}
@@ -643,7 +645,7 @@ func TestKeyStoreOverReachDeniedAtIssue(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := &Config{Keystore: true, KeyFile: f.master,
-		AdminSocket: filepath.Join(f.dir, "admin2.sock"), StateDir: f.dir, Entries: []Entry{{
+		AdminSocket: filepath.Join(shortSocketDir(t), "admin2.sock"), StateDir: f.dir, Entries: []Entry{{
 			Name: "git/upstream", Kind: KindGit, Upstream: "https://github.com", KeyRef: "git/upstream",
 		}}}
 	if err := cfg.Validate(); err != nil {
