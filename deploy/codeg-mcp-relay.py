@@ -31,7 +31,101 @@ LOG_FILE = os.environ.get("CODEG_MCP_RELAY_LOG",
                           "/home/collin/.local/state/bridge/mcp-relay.log")
 MCP_BIN = os.environ.get("CODEG_MCP_BIN", "/home/collin/.local/bin/codeg-mcp-workspace")
 MAX_HEADER = 64 * 1024
-MAX_CONN = 24
+
+# 连接上限（MCP-RELAY-CONN-LIMIT-0100）：
+#   旧版写死 MAX_CONN=24，但准入按 threading.active_count() > MAX_CONN+2 判。
+#   每条连接占 2 个线程（handle + pump），主线程另占 1 个，所以真实上限只是
+#   1+2*N > 26 => N<=12（第 13 条即拒），与 18 路 lane 并发带完全错位——
+#   2026-12-15 19:09/22:08、12-16 00:49 三次 "too many connections" 爆发同源。
+#   改为显式连接槽位计数（见 ConnLimiter），不再以线程总数冒充连接数。
+#   默认 64 = 18 路并发 x 每会话 2 条（主连接 + 重连/迁移瞬时叠加）= 36，留 ~78% 余量；
+#   可用 CODEG_MCP_RELAY_MAX_CONN（别名 CODEG_MCP_RELAY_MAX_CONNS）覆盖，非法/非正回落 64。
+DEFAULT_MAX_CONN = 64
+MAX_CONN_HARD_CAP = 1024
+
+
+def parse_max_conn(raw, default=DEFAULT_MAX_CONN):
+    """解析连接上限配置：空/非法/非正 -> default；超过硬顶 -> 硬顶。"""
+    if raw is None:
+        return default
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+    if value <= 0:
+        return default
+    return min(value, MAX_CONN_HARD_CAP)
+
+
+def _env_max_conn():
+    raw = (os.environ.get("CODEG_MCP_RELAY_MAX_CONN") or
+           os.environ.get("CODEG_MCP_RELAY_MAX_CONNS") or "")
+    return parse_max_conn(raw if str(raw).strip() else None)
+
+
+MAX_CONN = _env_max_conn()
+
+
+class ConnLimiter:
+    """显式连接槽位：acquire 返回 token，release(token) 幂等回收。
+
+    以前用 active_count() 冒充连接数有两宗罪：一是每连接 2 线程导致有效上限
+    腰斩（见上）；二是 pump 线程在 handle 退出后滞留（conn.close() 唤不醒
+    阻塞在 recv 的 pump）会永久虚占名额。现在槽位只随连接生灭，handle 的
+    finally 里 shutdown(RDWR) 唤醒 pump 并有界 join 后回收槽位，杜绝泄漏。
+    token 机制保证重复 release 不会误放别人的槽位。
+    """
+
+    def __init__(self, limit):
+        if int(limit) <= 0:
+            raise ValueError("conn limit must be positive")
+        self._limit = int(limit)
+        self._active = 0
+        self._held = set()
+        self._lock = threading.Lock()
+
+    @property
+    def limit(self):
+        return self._limit
+
+    def acquire(self):
+        """占一个槽位并返回 token；已满返回 None（不阻塞）。"""
+        token = object()
+        with self._lock:
+            if self._active >= self._limit:
+                return None
+            self._held.add(token)
+            self._active += 1
+            return token
+
+    def release(self, token):
+        """回收 token 占的槽位。重复回收/未知 token/None 都是 no-op，返回 False。"""
+        if token is None:
+            return False
+        with self._lock:
+            if token not in self._held:
+                return False
+            self._held.discard(token)
+            self._active -= 1
+            return True
+
+    def snapshot(self):
+        with self._lock:
+            return (self._active, self._limit)
+
+
+def admit_connection(limiter, addr, conn):
+    """准入一条连接：占槽成功返回 token；满则带并发/上限打日志并关连接，返回 None。"""
+    token = limiter.acquire()
+    if token is not None:
+        return token
+    active, limit = limiter.snapshot()
+    log("reject %s: too many connections active=%d limit=%d" % (addr, active, limit))
+    try:
+        conn.close()
+    except Exception:
+        pass
+    return None
 
 # 工具过滤（2026-12-09 工具路由修复）：codeg-mcp 的 workspace_bash/workspace_sync
 # 在 codeg 沙箱文件系统执行（无 /work、非租约 host），pi-remote 会话误选后
@@ -691,8 +785,9 @@ def pump(conn, child, send_lock):
             pass
 
 
-def handle(conn, addr, errlog):
+def handle(conn, addr, errlog, limiter=None, slot=None):
     child = None
+    pump_thread = None
     label = "%s:%s" % addr[:2]
     try:
         conn.settimeout(15)
@@ -738,8 +833,8 @@ def handle(conn, addr, errlog):
             child.stdin.write(rest)
             child.stdin.flush()
         send_lock = threading.Lock()
-        t = threading.Thread(target=pump, args=(conn, child, send_lock), daemon=True)
-        t.start()
+        pump_thread = threading.Thread(target=pump, args=(conn, child, send_lock), daemon=True)
+        pump_thread.start()
         lf = LineFilter(lambda line: (filter_server_line(line), None))
         while True:
             b = child.stdout.read(65536)
@@ -757,10 +852,30 @@ def handle(conn, addr, errlog):
             conn.shutdown(socket.SHUT_WR)
         except Exception:
             pass
-        t.join(timeout=2)
+        pump_thread.join(timeout=2)
     except Exception as e:
         log("error %s: %s: %s" % (label, type(e).__name__, e))
     finally:
+        # 回收顺序（防泄漏，MCP-RELAY-CONN-LIMIT-0100）：关 child stdin、
+        # shutdown(RDWR) 唤醒阻塞在 recv 的 pump（单 close() 唤不醒它，旧版
+        # pump 滞留会虚占 active_count 名额）、有界 join pump、再收 child、
+        # 关连接，最后幂等释放槽位。早退路径（bad secret/args/executor）与
+        # 异常路径同样走这里，槽位必还。
+        if child is not None:
+            try:
+                child.stdin.close()
+            except Exception:
+                pass
+            try:
+                child.stdout.close()
+            except Exception:
+                pass
+        try:
+            conn.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+        if pump_thread is not None:
+            pump_thread.join(timeout=2)
         if child is not None:
             try:
                 child.wait(timeout=5)
@@ -775,6 +890,8 @@ def handle(conn, addr, errlog):
             conn.close()
         except Exception:
             pass
+        if limiter is not None:
+            limiter.release(slot)
 
 
 def main():
@@ -782,17 +899,26 @@ def main():
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind((host, int(port)))
-    srv.listen(16)
+    srv.listen(max(128, MAX_CONN))
     signal.signal(signal.SIGPIPE, signal.SIG_IGN)
-    log("listening %s (mcp=%s)" % (LISTEN, MCP_BIN))
+    limiter = ConnLimiter(MAX_CONN)
+    log("listening %s (mcp=%s) max_conn=%d" % (LISTEN, MCP_BIN, MAX_CONN))
     errlog = open(LOG_FILE + ".child", "ab", buffering=0)
     while True:
         conn, addr = srv.accept()
-        if threading.active_count() > MAX_CONN + 2:
-            log("reject %s: too many connections" % (addr,))
-            conn.close()
+        slot = admit_connection(limiter, addr, conn)
+        if slot is None:
             continue
-        threading.Thread(target=handle, args=(conn, addr, errlog), daemon=True).start()
+        try:
+            threading.Thread(target=handle, args=(conn, addr, errlog, limiter, slot),
+                             daemon=True).start()
+        except Exception as e:
+            limiter.release(slot)
+            log("reject %s: cannot start handler: %s" % (addr, e))
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":
