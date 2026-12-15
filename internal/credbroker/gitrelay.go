@@ -376,6 +376,15 @@ func (g *GitRelay) checkPushCommand(cap *Capability, rt *gitRoute, cmd pushComma
 // This is what catches `git push --force`: the client sends old == current tip
 // in that case, so comparing old with the tip is not enough.
 //
+// Smart-HTTP clients can send a thin pack even when the advertisement omits
+// thin-pack (git send-pack --stateless-rpc --thin). A thin pack's REF_DELTA
+// bases may be objects reachable from any advertised branch, not just the
+// updated ref, and may be historical objects outside a depth-1 snapshot. We
+// therefore index with --fix-thin and, if a base is still missing, add all
+// current heads (depth 1 first, then full history as a fallback) before
+// retrying. Policy checks run on the command list before this point and are
+// unchanged.
+//
 // Fail-closed: if the pack cannot be indexed or the walk cannot be completed,
 // the update is refused as non-fast-forward.
 func (g *GitRelay) checkAncestry(ctx context.Context, rt *gitRoute, cmds []pushCommand, pack []byte) *Denial {
@@ -434,8 +443,70 @@ func (g *GitRelay) checkAncestry(ctx context.Context, rt *gitRoute, cmds []pushC
 		}
 	}
 
+	fetchAllHeads := func(full bool) error {
+		args := []string{"fetch", "-q", "--no-tags"}
+		if !full {
+			args = append(args, "--depth=1")
+		}
+		args = append(args, upstream, "+refs/heads/*:refs/cred/base/*")
+		if _, err := g.runGit(ctx, tmp, env, nil, args...); err != nil {
+			// A fetch refspec matching nothing (empty upstream) returns an
+			// error in some git versions; distinguish it from a real failure.
+			if out, lerr := g.runGit(ctx, tmp, env, nil, "ls-remote", "--heads", upstream); lerr == nil && len(bytes.TrimSpace(out)) == 0 {
+				return nil
+			}
+			return err
+		}
+		return nil
+	}
+	resetMirror := func() error {
+		if err := os.RemoveAll(tmp); err != nil {
+			return err
+		}
+		if err := os.MkdirAll(tmp, 0700); err != nil {
+			return err
+		}
+		_, err := g.runGit(ctx, tmp, nil, nil, "init", "--bare", "-q")
+		return err
+	}
+	rebuildTips := func() {
+		tips = map[string]string{}
+		for _, ref := range uniqueRefs(cmds) {
+			local := "refs/cred/base/" + strings.TrimPrefix(ref, "refs/heads/")
+			if sha, err := g.runGit(ctx, tmp, nil, nil, "rev-parse", "--verify", local); err == nil {
+				tips[ref] = strings.TrimSpace(string(sha))
+			}
+		}
+	}
+	indexPack := func() error {
+		_, err := g.runGit(ctx, tmp, nil, bytes.NewReader(pack), "index-pack", "--stdin", "--fix-thin")
+		return err
+	}
+
 	if len(pack) > 0 {
-		if _, err := g.runGit(ctx, tmp, nil, bytes.NewReader(pack), "index-pack", "--stdin"); err != nil {
+		err := indexPack()
+		if err != nil {
+			// Bases may live on another branch's depth-1 snapshot (typical for
+			// a new lane branch based on beta/main).
+			if ferr := fetchAllHeads(false); ferr == nil {
+				err = indexPack()
+			}
+		}
+		if err != nil {
+			// Rare: a thin delta bases on an older historical object. Fall
+			// back to a complete mirror of all current heads.
+			if rerr := resetMirror(); rerr != nil {
+				return &Denial{Code: "upstream-error", Entry: rt.entryName, Op: OpPush,
+					Hint: "cannot reset mirror"}
+			}
+			if ferr := fetchAllHeads(true); ferr != nil {
+				return &Denial{Code: "upstream-error", Entry: rt.entryName, Op: OpPush,
+					Hint: "cannot fetch upstream objects"}
+			}
+			rebuildTips()
+			err = indexPack()
+		}
+		if err != nil {
 			return &Denial{Code: CodeNonFastForward, Entry: rt.entryName, Op: OpPush,
 				Hint: "received pack cannot be verified; refusing the update"}
 		}
@@ -632,6 +703,25 @@ func parsePushCommands(body []byte) ([]pushCommand, int, *Denial) {
 		}
 		payload := body[i+4 : i+n]
 		i += n
+		if len(out) == 0 {
+			// A push from a shallow clone may announce its shallow boundary
+			// before the command list. These lines are not commands and are
+			// forwarded to upstream untouched; accept only a well-formed oid.
+			line := bytes.TrimRight(payload, "\r\n")
+			boundary := false
+			for _, prefix := range []string{"shallow ", "unshallow "} {
+				if rest, ok := bytes.CutPrefix(line, []byte(prefix)); ok {
+					if !isHexOID(string(rest)) {
+						return nil, 0, &Denial{Code: CodeBadRequest, Hint: "malformed shallow boundary"}
+					}
+					boundary = true
+					break
+				}
+			}
+			if boundary {
+				continue
+			}
+		}
 		if j := bytes.IndexByte(payload, 0); j >= 0 {
 			payload = payload[:j] // first command carries capabilities after NUL
 		}
