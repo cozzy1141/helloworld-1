@@ -3075,6 +3075,80 @@ class WorkspaceSyncBackoffStateTest(unittest.TestCase):
         self.assertIsNone(el.workspace_source_missing_repos(RuntimeError("tar boom")))
         self.assertIsNone(el.workspace_source_missing_repos(RuntimeError("fetch rc=2")))
 
+    def test_state_persists_to_path_and_restores_after_restart(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / el.WORKSPACE_SYNC_BACKOFF_STATE_NAME
+            b1 = el.WorkspaceSyncBackoff(
+                initial_s=60, factor=2, max_s=1800, persist_path=path
+            )
+            first = b1.note_missing(("newapi",), 1000.0)
+            self.assertTrue(first["emit"])
+            second = b1.note_missing(("newapi",), 1060.0)
+            self.assertFalse(second["emit"])
+            self.assertEqual(second["next_check_s"], 120)
+            b1.note_deferred(1070.0)
+            self.assertTrue(path.is_file())
+            raw = json.loads(path.read_text())
+            self.assertEqual(raw["version"], 1)
+            self.assertEqual(raw["missing"], ["newapi"])
+            self.assertAlmostEqual(raw["repos"]["newapi"]["attempts"], 2.0)
+            self.assertAlmostEqual(raw["repos"]["newapi"]["next_at"], 1180.0)
+            self.assertAlmostEqual(raw["log"]["newapi"]["suppressed"], 1.0)
+            self.assertAlmostEqual(raw["log"]["newapi"]["deferred"], 1.0)
+
+            b2 = el.WorkspaceSyncBackoff(
+                initial_s=60, factor=2, max_s=1800, persist_path=path
+            )
+            snap = b2.snapshot()
+            self.assertEqual(snap["missing"], ("newapi",))
+            self.assertEqual(snap["repos"]["newapi"]["attempts"], 2)
+            self.assertAlmostEqual(snap["repos"]["newapi"]["next_at"], 1180.0)
+            self.assertFalse(b2.allows(1179.0), "重启后 next_check 必须继续生效")
+            self.assertTrue(b2.allows(1180.0))
+            info = b2.note_missing(("newapi",), 1180.0)
+            self.assertFalse(info["emit"])
+            self.assertEqual(info["next_check_s"], 240, "重启后 attempts 继续翻倍")
+            self.assertEqual(info["outage_s"], 180, "重启后 outage 仍从首次失败起算")
+            # 窗口到期时带出的 suppressed/deferred 必须包含重启前的计数。
+            info = b2.note_missing(("newapi",), 4600.0)
+            self.assertTrue(info["emit"])
+            self.assertEqual(info["suppressed"], 2)
+            self.assertEqual(info["deferred"], 1)
+            self.assertEqual(info["outage_s"], 3600)
+
+    def test_corrupt_or_missing_state_falls_back_and_recovers(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / el.WORKSPACE_SYNC_BACKOFF_STATE_NAME
+            b_missing = el.WorkspaceSyncBackoff(persist_path=path)
+            self.assertEqual(b_missing.snapshot()["missing"], ())
+            self.assertTrue(b_missing.allows(0.0))
+
+            path.write_text("{not-json")
+            with self.assertLogs(el.logger, level="WARNING") as logs:
+                b_corrupt = el.WorkspaceSyncBackoff(persist_path=path)
+            self.assertEqual(b_corrupt.snapshot()["missing"], ())
+            self.assertTrue(b_corrupt.allows(0.0), "损坏文件必须回退内存默认")
+            self.assertIn("workspace_sync_state_unreadable", "\n".join(logs.output))
+            self.assertTrue(
+                list(path.parent.glob(f"{el.WORKSPACE_SYNC_BACKOFF_STATE_NAME}.corrupt-*"))
+            )
+            self.assertTrue(b_corrupt.note_missing(("newapi",), 100.0)["emit"])
+            self.assertTrue(path.exists())
+            restored = el.WorkspaceSyncBackoff(persist_path=path)
+            self.assertEqual(restored.snapshot()["missing"], ("newapi",))
+
+    def test_persist_write_failure_does_not_block_sync_state(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / el.WORKSPACE_SYNC_BACKOFF_STATE_NAME
+            b = el.WorkspaceSyncBackoff(persist_path=path)
+            with mock.patch.object(el.os, "replace", side_effect=OSError("disk full")):
+                with self.assertLogs(el.logger, level="WARNING") as logs:
+                    info = b.note_missing(("newapi",), 10.0)
+            self.assertTrue(info["emit"])
+            self.assertEqual(info["next_check_s"], 60)
+            self.assertEqual(b.snapshot()["repos"]["newapi"]["attempts"], 1)
+            self.assertIn("workspace_sync_state_save_failed", "\n".join(logs.output))
+
 
 class WorkspaceSyncBackoffManagerTest(unittest.TestCase):
     """LeaseManager 接线：缺源被退避挡下、瞬时错误照旧重试、恢复后回归同步。"""
@@ -3173,6 +3247,19 @@ class WorkspaceSyncBackoffManagerTest(unittest.TestCase):
         self.assertEqual(len(recovery), 1)
         self.assertIn("repos=newapi", recovery[0])
         self.assertIn("outage_s=180", recovery[0])
+
+    def test_backoff_persists_in_store_state_dir(self):
+        self.mgr.workspace_fetch_file = self._missing_fetch
+        t0 = self.clock[0]
+        with self.assertLogs(el.logger, level="WARNING"):
+            self._deferred(t0)
+        state_path = self.base / el.WORKSPACE_SYNC_BACKOFF_STATE_NAME
+        self.assertTrue(state_path.is_file(), "退避状态应落到 state.json 同目录")
+        restored = el.WorkspaceSyncBackoff(persist_path=state_path)
+        snap = restored.snapshot()
+        self.assertEqual(snap["missing"], ("newapi",))
+        self.assertEqual(snap["repos"]["newapi"]["attempts"], 1)
+        self.assertAlmostEqual(snap["repos"]["newapi"]["next_at"], t0 + 60)
 
     def test_transient_fetch_error_keeps_retrying_every_tick(self):
         def boom():

@@ -257,6 +257,8 @@ WORKSPACE_SYNC_BACKOFF_INITIAL_S = 60.0
 WORKSPACE_SYNC_BACKOFF_FACTOR = 2.0
 WORKSPACE_SYNC_BACKOFF_MAX_S = 1800.0
 WORKSPACE_SYNC_LOG_WINDOW_S = 3600.0
+#: 缺源退避/抑制状态落盘文件名（与 state.json 同目录，原子替换写入）。
+WORKSPACE_SYNC_BACKOFF_STATE_NAME = "workspace-sync-backoff.json"
 
 
 class WorkspaceSourceMissing(RuntimeError):
@@ -312,11 +314,15 @@ class WorkspaceSyncBackoff:
         factor: float = WORKSPACE_SYNC_BACKOFF_FACTOR,
         max_s: float = WORKSPACE_SYNC_BACKOFF_MAX_S,
         log_window_s: float = WORKSPACE_SYNC_LOG_WINDOW_S,
+        persist_path: str | os.PathLike[str] | None = None,
     ) -> None:
         self.initial_s = max(0.0, float(initial_s))
         self.factor = max(1.0, float(factor))
         self.max_s = max(self.initial_s, float(max_s))
         self.log_window_s = max(0.0, float(log_window_s))
+        #: 可选落盘路径（LeaseManager 传 state.json 同目录下的状态文件）。
+        #: 缺失/损坏/读写失败都只回退内存默认，不阻塞同步。
+        self.persist_path = Path(persist_path) if persist_path is not None else None
         #: 同步 worker（多租约）与 monitor 线程会并发读写：状态机自持锁，
         #: 不让“check-then-act”/字典迭代撞上另一个线程的 pop。
         self._lock = threading.RLock()
@@ -326,6 +332,8 @@ class WorkspaceSyncBackoff:
         self._missing: tuple[str, ...] = ()
         #: 缺源集合 key -> {"window_at", "first_at", "suppressed", "deferred"}
         self._log: dict[str, dict[str, float]] = {}
+        if self.persist_path is not None:
+            self._load_state()
 
     # —— 退避 ——
 
@@ -346,6 +354,7 @@ class WorkspaceSyncBackoff:
         with self._lock:
             st = self._log_for(self._key(self._missing), now)
             st["deferred"] = float(st.get("deferred") or 0.0) + 1.0
+            self._persist_locked()
 
     def note_missing(
         self, repos: tuple[str, ...] | list[str] | set[str], now: float
@@ -407,6 +416,7 @@ class WorkspaceSyncBackoff:
             emit = True
         else:
             st["suppressed"] = float(st.get("suppressed") or 0.0) + 1.0
+        self._persist_locked()
         return {
             "repos": ordered,
             "emit": emit,
@@ -435,6 +445,7 @@ class WorkspaceSyncBackoff:
             self._repos.clear()
             self._missing = ()
             self._log.clear()
+            self._persist_locked()
             return summary
 
     def snapshot(self) -> dict[str, Any]:
@@ -456,6 +467,134 @@ class WorkspaceSyncBackoff:
     @staticmethod
     def _key(repos: tuple[str, ...]) -> str:
         return ",".join(repos) if repos else "unknown"
+
+    # —— 落盘（原子写；错误只记警告，不影响退避/同步） ——
+
+    def _load_state(self) -> None:
+        path = self.persist_path
+        if path is None:
+            return
+        try:
+            raw = path.read_text()
+            doc = json.loads(raw)
+            repos, missing, log = self._validate_state(doc)
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            logger.warning(
+                "workspace_sync_state_unreadable path=%s error=%s; using memory defaults",
+                path,
+                type(exc).__name__,
+            )
+            self._quarantine_state()
+            return
+        self._repos = repos
+        self._missing = missing
+        self._log = log
+
+    def _validate_state(
+        self, doc: Any
+    ) -> tuple[dict[str, dict[str, float]], tuple[str, ...], dict[str, dict[str, float]]]:
+        if not isinstance(doc, dict) or doc.get("version") != 1:
+            raise ValueError("bad workspace sync state header")
+        raw_missing = doc.get("missing")
+        if not isinstance(raw_missing, list) or any(
+            not isinstance(repo, str) or not repo for repo in raw_missing
+        ):
+            raise ValueError("bad missing")
+        missing = tuple(sorted(set(raw_missing)))
+        raw_repos = doc.get("repos")
+        if not isinstance(raw_repos, dict) or set(raw_repos) != set(missing):
+            raise ValueError("bad repos")
+        repos: dict[str, dict[str, float]] = {}
+        for repo, st in raw_repos.items():
+            if not isinstance(st, dict):
+                raise ValueError("bad repo state")
+            attempts = self._state_number(st.get("attempts"), "attempts")
+            repos[repo] = {
+                "attempts": attempts,
+                "first_at": self._state_number(st.get("first_at"), "first_at"),
+                "last_at": self._state_number(st.get("last_at"), "last_at"),
+                "next_at": self._state_number(st.get("next_at"), "next_at"),
+            }
+        raw_log = doc.get("log")
+        if not isinstance(raw_log, dict):
+            raise ValueError("bad log")
+        log: dict[str, dict[str, float]] = {}
+        for key, st in raw_log.items():
+            if not isinstance(key, str) or not key or not isinstance(st, dict):
+                raise ValueError("bad log entry")
+            log[key] = {
+                "window_at": self._state_number(st.get("window_at"), "window_at"),
+                "first_at": self._state_number(st.get("first_at"), "first_at"),
+                "suppressed": self._state_number(st.get("suppressed"), "suppressed"),
+                "deferred": self._state_number(st.get("deferred"), "deferred"),
+            }
+        if missing and self._key(missing) not in log:
+            raise ValueError("missing log state")
+        return repos, missing, log
+
+    @staticmethod
+    def _state_number(value: Any, name: str) -> float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"bad {name}")
+        num = float(value)
+        if not math.isfinite(num) or num < 0.0:
+            raise ValueError(f"bad {name}")
+        return num
+
+    def _quarantine_state(self) -> None:
+        path = self.persist_path
+        if path is None:
+            return
+        try:
+            backup = path.with_name(
+                f"{path.name}.corrupt-{int(time.time())}-{os.getpid()}"
+            )
+            os.replace(path, backup)
+        except OSError:
+            pass
+
+    def _state_doc_locked(self) -> dict[str, Any]:
+        return {
+            "version": 1,
+            "missing": list(self._missing),
+            "repos": {repo: dict(self._repos[repo]) for repo in sorted(self._repos)},
+            "log": {key: dict(self._log[key]) for key in sorted(self._log)},
+        }
+
+    def _persist_locked(self) -> None:
+        path = self.persist_path
+        if path is None:
+            return
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if path.parent != Path("."):
+                try:
+                    os.chmod(path.parent, 0o700)
+                except OSError:
+                    pass
+            tmp = path.with_name(
+                f".{path.name}.tmp{os.getpid()}-{threading.get_ident()}"
+            )
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                with os.fdopen(fd, "w") as f:
+                    json.dump(self._state_doc_locked(), f, ensure_ascii=False, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, path)
+            finally:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+        except Exception as exc:  # noqa: BLE001 — 状态落盘失败不能阻塞同步
+            logger.warning(
+                "workspace_sync_state_save_failed path=%s error=%s",
+                path,
+                type(exc).__name__,
+            )
 
     def _log_for(self, key: str, now: float) -> dict[str, float]:
         st = self._log.get(key)
@@ -1914,7 +2053,10 @@ class LeaseManager:
         #: sync_min_age_s 后重复 spawn 上传线程。
         self._syncing: set[str] = set()
         #: 缺源类 fetch 失败的长退避 + 日志抑制（按 repo 隔离；瞬时错误不经过）。
-        self._ws_backoff = WorkspaceSyncBackoff()
+        #: 状态落盘到 state.json 同目录，容器重部署后恢复退避/抑制/outage。
+        self._ws_backoff = WorkspaceSyncBackoff(
+            persist_path=Path(self.store.path).parent / WORKSPACE_SYNC_BACKOFF_STATE_NAME
+        )
         #: gitcred capability 注入失败日志限频（同 lease 同事件同错误只首报）。
         self._capability_log = CapabilityFailureLogLimiter()
         #: existing-lease cred refresh：在途单飞 / 每租约退避时间戳。
