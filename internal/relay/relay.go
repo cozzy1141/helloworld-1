@@ -1633,10 +1633,11 @@ var copyPool = sync.Pool{New: func() any {
 	return &b
 }}
 
-func copyBuf(dst io.Writer, src io.Reader) {
+func copyBuf(dst io.Writer, src io.Reader) error {
 	bp := copyPool.Get().(*[]byte)
-	_, _ = io.CopyBuffer(struct{ io.Writer }{dst}, struct{ io.Reader }{src}, *bp)
+	_, err := io.CopyBuffer(struct{ io.Writer }{dst}, struct{ io.Reader }{src}, *bp)
 	copyPool.Put(bp)
+	return err
 }
 
 // handleConn 把一条来自控制面的连接接到执行端的一条逻辑流上。
@@ -1678,44 +1679,107 @@ func (s *Server) handleConn(conn net.Conn, name string, f fence) {
 	}()
 
 	// 执行端 -> 控制面。
-	copyBuf(conn, st)
-	select {
-	case <-st.Done():
-		// 流被复位或隧道断了：两个方向都没有意义了，直接收尾（defer 关 conn 会叫醒上行）。
-		// 干净的半关闭（对端正常结束）走不到这里：remoteEOF 只会让 copyBuf
-		// 读到 EOF，不会关 doneCh。所以这一行只在“流异常死亡”时出现——
-		// 隧道/relay 一抖，同后端所有会话在同一秒各记一行，事后数行数
-		// 就能确认是不是集群断开、死了几个。
+	_ = copyBuf(conn, st)
+	// 按隧道层记下的终止原因分类（DoneReason），不再用非阻塞 select 抢
+	// st.Done()：那条路径靠时序猜——数据已全部送达后执行端随手 RST 与
+	// 隧道中途死亡都会落到同一行 err=<nil|muxErr>，事后分不清常态与真
+	// 故障（RELAY-STREAMDROP-1808）。原因非空 = 流已作废（对端 RST /
+	// 本端溢出 abort / 隧道关闭），两个方向都没意义了，直接收尾
+	//（defer 关 conn 会叫醒上行）。干净半关闭（仅对端 EOF）原因为空，
+	// 走下面的等待上行路径。
+	if reason := st.DoneReason(); reason != "" {
+		class, derr := streamDropClass(reason, ag.mux.Err())
 		s.streamDrops.Add(1)
-		s.streamDrop(name, conn.RemoteAddr(), ag.mux.Err())
+		s.streamDrop(name, conn.RemoteAddr(), class, derr)
 		return
-	default:
 	}
 	// 执行端只是半关闭：把 FIN 传给控制面，等它发完剩下的请求体或自己关闭。
 	if tc, ok := conn.(*net.TCPConn); ok {
 		_ = tc.CloseWrite()
 	}
+	// 等待必须有上限：过去无上限 select{upDone|st.Done}——执行端只 EOF
+	// 不 RST（如 hijack 后 CloseWrite 的流）而控制面 keep-alive 不关连接
+	// 时，handleConn 永远挂着，白占一个连接配额槽（半开泄漏）。响应已在
+	// EOF 时送完，上行再等超过 streamUpWaitTimeout 视为对端不再需要，
+	// 按 half-open-timeout 分类记日志并收尾（defer 关 conn + RST 流）。
+	timer := time.NewTimer(streamUpWaitTimeout)
+	defer timer.Stop()
 	select {
 	case <-upDone:
 	case <-st.Done():
+		// 响应已完整送达后对端全关（RST）是正常清理，保持原有静默；
+		// 隧道关闭 / 本端溢出 abort 在这个窗口里发生则还有上行数据在飞，
+		// 记为真 drop。
+		if reason := st.DoneReason(); reason == tunnel.TermRemoteRST {
+			return
+		} else {
+			class, derr := streamDropClass(reason, ag.mux.Err())
+			s.streamDrops.Add(1)
+			s.streamDrop(name, conn.RemoteAddr(), class, derr)
+		}
+	case <-timer.C:
+		s.streamDrops.Add(1)
+		s.streamDrop(name, conn.RemoteAddr(), "half-open-timeout", errStreamUpWaitTimeout)
 	}
 }
 
-// streamDropLogWindow 是 RELAY-STREAM-DROP(err=nil) 的抑制窗口，与
-// fenceRejectLogWindow 保持同一量级。5 分钟足够让真故障留痕，又不会把
+// streamDropLogWindow 是 RELAY-STREAM-DROP(class=remote-rst) 的抑制窗口，与
+// fenceRejectLogWindow 保持同一量级。5 分钟足够让常态留痕，又不会把
 // 探活/正常关闭的噪音按分钟写满日志（问题清单 #48）。
 //
 // 是变量而非常量，测试用短窗口验证抑制与计数语义。
 var streamDropLogWindow = 5 * time.Minute
 
-// streamDrop 记一条 RELAY-STREAM-DROP。
+// streamUpWaitTimeout 是 handleConn 在下行已干净半关闭后等待上行收尾的
+// 上限（见 handleConn 第二阶段）。120s 与执行端 http.Server IdleTimeout
+// 同量级：正常请求响应送完后上行早已 EOF，只有半开连接会耗满它。
+// 是变量而非常量，测试用短超时验证。
+var streamUpWaitTimeout = 120 * time.Second
+
+var errStreamUpWaitTimeout = errors.New("up-wait timeout: peer half-closed but control conn stayed open")
+
+// streamDropClass 把隧道层终止原因 + 隧道错误映射成日志分类 class 与日志 err：
 //
-// err 非 nil 表示隧道/流真异常，逐条可见，绝不抑制；err 为 nil 是执行端
-// 正常关闭后流被判作废（健康探活、请求结束的常态），按 backend 窗口抑制：
-// 首条立即记，窗口内只累加，下一次放行时带出“此前 N 次未记录”。
-func (s *Server) streamDrop(name string, remote net.Addr, err error) {
-	if err != nil {
-		s.cfg.Logf("RELAY-STREAM-DROP backend=%s remote=%s err=%v", name, remote, err)
+//   - remote-rst：对端 RST。执行端 http.Server handler 结束后关流的常态
+//     （数据在 RST 前已发完，缓冲先读完）。唯一可抑制的类别；err 恒 nil
+//     （哪怕此刻隧道恰好也死了——RST 已先发生，按先因归类，不重复报）。
+//   - tunnel-closed：整条隧道关闭带走所有流（对端断开/读超时/pong 超时），
+//     err 为隧道错误，逐条可见绝不抑制。
+//   - local-overflow：v2 接收缓冲超过窗口，本端慢消费者/对端无流控，
+//     本端复位保内存。真异常，逐条可见（过去与 remote-rst 同为 err=nil
+//     被抑制 5 分钟，根因不可见，这是本分类要修的遮蔽）。
+//   - local-abort / accept-backlog：本端主动作废。真异常，逐条可见。
+//   - unknown：原因未记录但隧道有错，保守按 tunnel-closed 逐条可见。
+func streamDropClass(reason tunnel.TermReason, muxErr error) (string, error) {
+	switch reason {
+	case tunnel.TermRemoteRST:
+		return "remote-rst", nil
+	case tunnel.TermTunnelClosed:
+		return "tunnel-closed", muxErr
+	case tunnel.TermLocalOverflow:
+		return "local-overflow", muxErr
+	case tunnel.TermLocalAbort, tunnel.TermAcceptBacklog:
+		return string(reason), muxErr
+	default:
+		if muxErr != nil {
+			return "tunnel-closed", muxErr
+		}
+		return "unknown", nil
+	}
+}
+
+// streamDropSuppressible 报告类别是否可进限频窗口：仅
+// remote-rst（执行端正常关流）可抑制，真异常类别一律逐条可见。
+func streamDropSuppressible(class string) bool { return class == "remote-rst" }
+
+// streamDrop 记一条 RELAY-STREAM-DROP（带 class 分类字段）。
+//
+// remote-rst 按 backend 窗口抑制：首条立即记，窗口内只累加，下一次
+// 放行时带出“此前 N 次未记录”。其余类别逐条记录，绝不抑制，也不
+// 冲刷 remote-rst 的抑制计数。
+func (s *Server) streamDrop(name string, remote net.Addr, class string, err error) {
+	if !streamDropSuppressible(class) {
+		s.cfg.Logf("RELAY-STREAM-DROP backend=%s remote=%s class=%s err=%v", name, remote, class, err)
 		return
 	}
 	v, _ := s.streamDropLog.LoadOrStore(name, &rateLog{})
@@ -1723,7 +1787,7 @@ func (s *Server) streamDrop(name string, remote net.Addr, err error) {
 	if !rl.allow(time.Now().Unix(), streamDropLogWindow) {
 		return
 	}
-	s.cfg.Logf("RELAY-STREAM-DROP backend=%s remote=%s err=%v%s", name, remote, err, rl.note())
+	s.cfg.Logf("RELAY-STREAM-DROP backend=%s remote=%s class=%s err=%v%s", name, remote, class, err, rl.note())
 }
 
 // rateLog 让一类周期性日志每个键每 window 最多记一行。

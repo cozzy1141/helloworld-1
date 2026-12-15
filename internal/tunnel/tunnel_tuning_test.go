@@ -9,7 +9,8 @@ import (
 )
 
 // 默认旗标/零值 Options 必须保持改前的窗口、心跳与早期授信行为；
-// pong 超时是新语义，默认等于心跳间隔（Chisel 模式）。
+// pong 超时默认 3× 心跳间隔（RELAY-STREAMDROP-1808：1× 时单次 PONG
+// 迟到即杀整条隧道，在被节流的共享机上持续制造 STREAM-DROP）。
 func TestOptionsDefaultsLockExistingBehavior(t *testing.T) {
 	o := Options{}.withDefaults()
 	if o.Window != DefaultWindow {
@@ -18,8 +19,8 @@ func TestOptionsDefaultsLockExistingBehavior(t *testing.T) {
 	if o.PingInterval != DefaultPingInterval {
 		t.Fatalf("默认心跳 %s，want %s", o.PingInterval, DefaultPingInterval)
 	}
-	if o.PongTimeout != DefaultPingInterval {
-		t.Fatalf("默认 pong 超时 %s，want 等于心跳 %s", o.PongTimeout, DefaultPingInterval)
+	if o.PongTimeout != DefaultPongTimeout {
+		t.Fatalf("默认 pong 超时 %s，want 3×心跳 %s", o.PongTimeout, 3*DefaultPingInterval)
 	}
 	if o.DisableEarlyWindowUpdate {
 		t.Fatal("默认必须开启早期 WindowUpdate（改前行为）")
@@ -29,8 +30,8 @@ func TestOptionsDefaultsLockExistingBehavior(t *testing.T) {
 	}
 
 	short := Options{PingInterval: 20 * time.Millisecond}.withDefaults()
-	if short.PongTimeout != 20*time.Millisecond {
-		t.Fatalf("pong 超时未跟随心跳：%s", short.PongTimeout)
+	if short.PongTimeout != 60*time.Millisecond {
+		t.Fatalf("pong 超时未跟随 3×心跳：%s，want 60ms", short.PongTimeout)
 	}
 
 	custom := Options{

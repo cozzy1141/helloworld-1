@@ -28,7 +28,7 @@ func addTunnelTuningFlags(fs *flag.FlagSet) tunnelTuningFlags {
 		pingInterval: fs.Duration("tunnel-ping-interval", tunnel.DefaultPingInterval,
 			"隧道心跳间隔（默认 15s，等于改前行为）"),
 		pongTimeout: fs.Duration("tunnel-pong-timeout", 0,
-			"v2 等待 PONG 的超时；0 取 -tunnel-ping-interval（Chisel 模式）"),
+			"v2 等待 PONG 的超时；0 取 3×-tunnel-ping-interval（容忍偶发迟到）"),
 		earlyUpdate: fs.Bool("tunnel-early-window-update", true,
 			"v2 读到半窗就提前回 WINDOW 授信；默认开，等于改前行为"),
 	}
