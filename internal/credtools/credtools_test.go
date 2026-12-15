@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -527,6 +528,64 @@ func TestMissingCredKeysOrderIsStable(t *testing.T) {
 	}
 }
 
+func TestSelfInstallResolvesSymlinkedBridgeAndShimExecs(t *testing.T) {
+	realDir := t.TempDir()
+	realBin := filepath.Join(realDir, "bridge")
+	// Stub bridge prints its argv so running the shim proves both the exec
+	// target and argument forwarding.
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\"\n"
+	if err := os.WriteFile(realBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkBin := filepath.Join(t.TempDir(), "bridge-link")
+	if err := os.Symlink(realBin, linkBin); err != nil {
+		t.Fatal(err)
+	}
+	installDir := t.TempDir()
+	var logs []string
+	if !SelfInstallWith(SelfInstallConfig{
+		Getenv: fakeEnv(map[string]string{"BRIDGE_CRED_DISPATCH": "on"}),
+		Exe:    linkBin,
+		Dirs:   []string{installDir},
+		Find:   func(string) string { return "" },
+		Logf:   func(f string, a ...any) { logs = append(logs, f) },
+	}) {
+		t.Fatalf("self-install failed for symlinked bridge: %v", logs)
+	}
+	real, err := filepath.EvalSymlinks(linkBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		args string
+		argv []string
+		want string
+	}{
+		{HelperName, "cred git-helper", []string{"get"}, "cred\ngit-helper\nget\n"},
+		{LeaseName, "cred lease", []string{"renew"}, "cred\nlease\nrenew\n"},
+	} {
+		shim := filepath.Join(installDir, tc.name)
+		body, err := os.ReadFile(shim)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := string(body), ShimContent(real, tc.args); got != want {
+			t.Fatalf("%s shim = %q, want %q", tc.name, got, want)
+		}
+		if strings.Contains(string(body), linkBin) {
+			t.Fatalf("%s shim kept symlink spelling instead of real binary: %q", tc.name, body)
+		}
+		out, err := exec.Command(shim, tc.argv...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("running %s shim: %v (%s)", tc.name, err, out)
+		}
+		if string(out) != tc.want {
+			t.Fatalf("%s shim argv = %q, want %q", tc.name, out, tc.want)
+		}
+	}
+}
+
 func TestSelfInstallGatingAndFallback(t *testing.T) {
 	dirs := []string{t.TempDir(), t.TempDir()}
 	bin := filepath.Join(t.TempDir(), "bridge")
@@ -557,12 +616,30 @@ func TestSelfInstallGatingAndFallback(t *testing.T) {
 	if !run(map[string]string{"BRIDGE_CRED_DISPATCH": "on"}, noTool, bin) {
 		t.Fatalf("self-install did not write the shims: %v", logs)
 	}
-	body, err := os.ReadFile(filepath.Join(dirs[0], HelperName))
+	// SelfInstall canonicalizes symlinks in the bridge path so the shim names
+	// the real binary. t.TempDir may itself live under a symlinked TMPDIR, so
+	// the expected path is the resolved one, not the raw Exe spelling.
+	wantBin, err := filepath.EvalSymlinks(bin)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("resolve bridge path: %v", err)
 	}
-	if !strings.Contains(string(body), bin) || !strings.Contains(string(body), "cred git-helper") {
-		t.Fatalf("helper shim = %q", body)
+	for _, tc := range []struct {
+		name string
+		args string
+	}{
+		{HelperName, "cred git-helper"},
+		{LeaseName, "cred lease"},
+	} {
+		body, err := os.ReadFile(filepath.Join(dirs[0], tc.name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := string(body), ShimContent(wantBin, tc.args); got != want {
+			t.Fatalf("%s shim = %q, want %q", tc.name, got, want)
+		}
+		if !strings.HasSuffix(string(body), " \"$@\"\n") {
+			t.Fatalf("%s shim does not forward args: %q", tc.name, body)
+		}
 	}
 
 	// 3. Tools already resolvable: nothing to do.
