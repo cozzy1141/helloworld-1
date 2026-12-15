@@ -117,6 +117,9 @@ type stateHeartbeat struct {
 	SchedLive *schedLive       `json:"sched_live,omitempty"`
 	RelayLive *relayLive       `json:"relay_live,omitempty"`
 	Probe     *ProbeStats      `json:"probe,omitempty"`
+	// Overview 是概览聚合（会话/任务槽按池拆分），每轮随曲线指标增量下发，
+	// 不进 stateSignature，避免会话数波动触发全量推送。
+	Overview *OverviewSummary `json:"overview,omitempty"`
 }
 
 // StatePushStats 是事件化推送的计数（合进 /api/dash/probe-stats）。
@@ -147,6 +150,7 @@ func (c *Collector) stateResponse(clientRev int64, force bool, me Viewer) (any, 
 		Backends:  metricsOf(snap),
 		Queue:     &snap.Queue,
 		Providers: snap.Providers,
+		Overview:  snap.Overview,
 	}
 	if snap.Sched != nil {
 		hb.SchedLive = &schedLive{
@@ -254,6 +258,7 @@ func stateSignature(s Snapshot) uint64 {
 	cp.TS, cp.Rev = 0, 0
 	cp.Me = Viewer{}
 	cp.Sessions, cp.Failures, cp.EventsErr = nil, nil, ""
+	cp.Overview = nil
 	cp.Queue = QueueState{}
 	cp.Providers = nil
 	cp.Backends = append([]Backend(nil), s.Backends...)

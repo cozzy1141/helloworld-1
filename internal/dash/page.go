@@ -457,6 +457,12 @@ code{font-family:var(--font-mono);font-size:.94em;padding:1px 4px;border-radius:
 .fact .sub{color:var(--muted);font-size:11px;line-height:1.45;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .fact.is-warn strong{color:var(--warning)}
 .fact.is-bad strong{color:var(--danger)}
+.pool-split{grid-column:1/-1;display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;padding:12px 20px 0;margin-top:12px;border-top:1px solid var(--line);font-size:12px;color:var(--muted)}
+.pool-split[hidden]{display:none}
+.pool-chip{display:inline-flex;align-items:baseline;gap:6px;padding:3px 9px;border:1px solid var(--line);border-radius:999px;background:var(--surface);white-space:nowrap}
+.pool-chip strong{color:var(--text);font-weight:600}
+.pool-chip.is-incomplete{border-color:color-mix(in srgb,var(--warning) 45%,var(--line))}
+.pool-chip .bad{color:var(--warning)}
 
 /* ---------- 后端卡片 ---------- */
 .grid{display:grid;grid-template-columns:1fr;gap:16px;align-items:start}
@@ -846,6 +852,7 @@ body.modal-open .content{overflow:hidden}
   .avail{padding:2px 16px 12px}
   .fact{padding:0 16px}
   .fact:nth-child(4){border-left:0}
+  .pool-split{padding:10px 16px 0}
   .fact strong{font-size:20px}
   .avail-frac strong{font-size:22px}
   .grid{grid-template-columns:minmax(0,1fr);gap:12px}
@@ -1216,6 +1223,7 @@ body.modal-open .content{overflow:hidden}
             <strong id="fSched">—</strong>
             <span class="sub" id="fSchedSub">调度未启用</span>
           </div>
+          <div class="pool-split" id="poolSplit" aria-label="按池拆分（任务槽与会话）" hidden></div>
         </section>
       </section>
       <section class="view" id="backends">
@@ -2298,20 +2306,31 @@ body.modal-open .content{overflow:hidden}
     // 收进离线折叠区，默认收起。原来只隐藏传统离线卡的规则随之退役。
     var online=all.filter(function(b){return b.ok});
     var offline=all.filter(function(b){return !b.ok});
-    // bs 只含在线卡片：概览计数、容量汇总、标题状态都按在线口径。
+    // bs 只含在线卡片：画像/内存/负载与卡片网格口径。
     var bs=online;
     var live=bs.filter(function(b){return b.sys&&b.sys.ok});
-    var okN=bs.length;
-    var total=all.length;
+    var ov=st&&st.overview;
+    // 概览优先用服务端口径（全部池 + 别名去重 + 隐藏排除 + 探活失败标不完整）；
+    // 老版本快照没有 overview 时退回前端对可见在线卡的汇总。
+    var okN=ov?Number(ov.online)||0:bs.length;
+    var total=ov?Number(ov.total)||0:all.length;
     var maxJobs=0,act=0,maxSess=0,sess=0;
-    bs.forEach(function(b){
-      maxJobs+=Number(b.max_jobs)||0;
-      act+=Number(b.active)||0;
-      maxSess+=Number(b.max_sessions)||0;
-      sess+=Number(b.sessions)||0;
-    });
+    if(ov){
+      maxJobs=Number(ov.max_jobs)||0;
+      act=Number(ov.active)||0;
+      maxSess=Number(ov.max_sessions)||0;
+      sess=Number(ov.sessions)||0;
+    }else{
+      bs.forEach(function(b){
+        maxJobs+=Number(b.max_jobs)||0;
+        act+=Number(b.active)||0;
+        maxSess+=Number(b.max_sessions)||0;
+        sess+=Number(b.sessions)||0;
+      });
+    }
     var jobPct=maxJobs?act/maxJobs*100:0;
     var sessPct=maxSess?sess/maxSess*100:0;
+    var dataWarn=(ov&&ov.incomplete)?' · 数据不完整':'';
     var memSum=0,memWorst=0,memWorstName='',loadSum=0,cores=0;
     live.forEach(function(b){
       var s=b.sys||{};
@@ -2327,21 +2346,54 @@ body.modal-open .content{overflow:hidden}
     var loadPct=cores?loadAvg/cores*100:0;
 
     avail.innerHTML='<strong>'+okN+'</strong><span>/ '+total+'</span>';
-    segbar.innerHTML=bs.length?bs.map(function(b){
-      return '<i class="ok" style="flex:1"></i>';
-    }).join(''):'<i class="none" style="flex:1"></i>';
+    var segN=Math.max(0,Math.min(80,okN));
+    var segs='';
+    for(var si=0;si<segN;si++) segs+='<i class="ok" style="flex:1"></i>';
+    segbar.innerHTML=segs||'<i class="none" style="flex:1"></i>';
 
+    // 池名/标签全部由服务端 overview.pools 下发（discovery 驱动，不写死
+    // provider 名单）；这里只建 key→label 查找表用于“数据不完整”提示。
+    var poolLabels={};
+    ((ov&&ov.pools)||[]).forEach(function(p){poolLabels[p.pool]=p.label||p.pool});
+    var incNames=[];
+    if(ov&&ov.incomplete){
+      incNames=(ov.incomplete_pools||[]).map(function(k){return poolLabels[k]||k});
+    }
     var caption='采集于 '+fmtTime(st&&st.ts)+' · 5s 自动刷新';
-    if(!total) caption='还没有配置后端 · 5s 自动刷新';
-    else if(!bs.length) caption='暂无在线执行端 · 5s 自动刷新';
+    if(!total) caption=(ov&&ov.hidden?('没有可见后端（隐藏 '+ov.hidden+'）'):'还没有配置后端')+' · 5s 自动刷新';
+    else if(!okN) caption='暂无在线执行端 · 5s 自动刷新';
+    if(ov&&ov.incomplete){
+      caption+=' · <span class="bad">数据不完整'+(incNames.length?('（'+esc(incNames.join('、'))+'）'):'')+'</span>';
+    }
     sub.innerHTML=caption;
+    var ps=$('#poolSplit');
+    if(ps){
+      var pools=(ov&&ov.pools)||[];
+      ps.hidden=!pools.length;
+      if(pools.length){
+        var ph=pools.map(function(p){
+          var label=p.label||p.pool;
+          var warn=p.incomplete?' <span class="bad" title="'+esc(p.incomplete_note||'探活失败')+'">数据不完整</span>':'';
+          return '<span class="pool-chip'+(p.incomplete?' is-incomplete':'')+'">'+
+            '<strong>'+esc(label)+'</strong>'+
+            '<span>槽 '+esc((Number(p.active)||0)+' / '+(Number(p.max_jobs)||0))+'</span>'+
+            '<span>会话 '+esc((Number(p.sessions)||0)+' / '+(Number(p.max_sessions)||0))+'</span>'+
+            '<span>在线 '+esc((Number(p.online)||0)+' / '+(Number(p.total)||0))+'</span>'+
+            warn+'</span>';
+        }).join('');
+        if(ps.__h!==ph){ps.innerHTML=ph;ps.__h=ph}
+      }else if(ps.__h!==''){ps.innerHTML='';ps.__h=''}
+    }
 
     var queuedN=Number((st&&st.queue&&st.queue.queued_n)||0);
     var runningQ=Number((st&&st.queue&&st.queue.running_n)||0);
     var jobSub=maxJobs?('占用 '+Math.round(jobPct)+'%'+(queuedN?' · 排队 '+queuedN:'')):
       (queuedN?('排队 '+queuedN+(runningQ?' · 运行 '+runningQ:'')):'未设置上限');
+    var sessSub=maxSess?('占用 '+Math.round(sessPct)+'%'):'未设置上限';
+    sessSub+=' · 活跃会话槽，与任务分开'+dataWarn;
+    jobSub+=dataWarn;
     setFact('Jobs',maxJobs?(act+' / '+maxJobs):'—',jobSub,(maxJobs||queuedN)?tone(queuedN?Math.min(100,jobPct+queuedN*20):jobPct):'');
-    setFact('Sess',maxSess?(sess+' / '+maxSess):'—',maxSess?('占用 '+Math.round(sessPct)+'%'):'未设置上限',maxSess?tone(sessPct):'');
+    setFact('Sess',maxSess?(sess+' / '+maxSess):'—',sessSub,maxSess?tone(sessPct):'');
     setFact('Mem',live.length?(Math.round(memAvg)+'%'):'—',
       live.length?(memWorstName?'峰值 '+memWorstName+' '+Math.round(memWorst)+'%':'峰值 —'):'等待画像',
       live.length?tone(memWorst):'');
@@ -2625,6 +2677,7 @@ body.modal-open .content{overflow:hidden}
     if(d.ts) s.ts=d.ts;
     if(d.queue) s.queue=d.queue;
     if(d.providers) s.providers=d.providers;
+    if(d.overview) s.overview=d.overview;
     if(d.sched_live&&s.sched){
       var sl=d.sched_live;
       ['working_mb','headroom_mb','mem_avail_mb','pressure_full10','local_cli','local_adapters'].forEach(function(k){
