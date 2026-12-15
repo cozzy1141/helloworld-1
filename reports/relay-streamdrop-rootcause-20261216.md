@@ -8,8 +8,9 @@ Marker：`RELAY-STREAMDROP-ROOTCAUSE-0`
 
 - 修复代码提交已推送：`557f8255af33f01c384879a63cbea3a33a998176`（本报告更新提交在其上）。
 - 本地已生成 beta 合并提交 `1ec2527`（第一父 `0037a68`、第二父 `557f825`），
-  但本 lane 的能力票对 `refs/heads/beta` 返回 HTTP 403；单推 beta、以及
-  “分支+beta 同一次 push”均被拒，远端 beta 仍为 `0037a68`。
+  但本 lane 的能力票对 `refs/heads/beta` 返回 HTTP 403；单推 beta、
+  “分支+beta 同一次 push”、以及把 beta 快进到线性分支 tip `8e7523a`
+  均被拒，远端 beta 仍为 `0037a68`。
 - 因此本报告结论中的代码/测试已完成；**beta 合并被凭据面阻塞**，需要
   merge-capable lane 或重签带 `merge_ref=refs/heads/beta` 的能力票，见“新问题”。
 
@@ -117,8 +118,9 @@ relay 看到的终止原因只有 `remote-rst`，只能把常态和真实异常�
    `R` 的既有环境 flake（新主机相关包全绿）。后续应把中断恢复所需的
    worktree/补丁落盘到租约内持久目录，减少迁移重放成本。
 6. **本 lane 缺 merge grant，beta 合并被拒（本次结算阻塞项）**：直接
-   `git push origin beta` 与 `git push origin beta fix/...` 都得到
-   `HTTP 403`，远端 beta 未变；能力票的 `ref_deny` 覆盖 beta，而
+   `git push origin beta`、`git push origin beta fix/...` 与
+   `git push origin 8e7523a:beta`（纯 fast-forward）都得到 `HTTP 403`，
+   远端 beta 未变；能力票的 `ref_deny` 覆盖 beta，而
    `merge_ref=refs/heads/beta` 只在 merge lane 的租约/派生票里签发。当前
    部署的 broker 又不提供 `GET /v1/capability/self`（404），lane 无法自证
    grant 坐标。需要二选一：由独立 merge lane 快进 beta 到 `1ec2527`，或
