@@ -116,12 +116,27 @@ func (g *GitRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case rt.op == OpPush:
 		g.handleReceivePack(w, r, rt, cap)
 	default:
-		// upload-pack POST bodies carry the want/have negotiation and must be
-		// forwarded verbatim.
+		// upload-pack POST bodies carry the want/have negotiation and are
+		// forwarded verbatim — with one exception: git gzip-compresses large
+		// bodies (Content-Encoding: gzip), which is exactly what a batch
+		// promisor fetch on checkout of a tree:0/blob:none partial clone
+		// produces (thousands of wants). upstreamRequest deliberately does
+		// not forward Content-Encoding, so forwarding the compressed bytes
+		// would make the upstream parse gzip as pkt-lines (HTTP 400,
+		// "expected 'packfile'" on the client; single-blob fetches are small
+		// enough to stay uncompressed and used to work). Decode here, the
+		// same way readPushBody already does for receive-pack, and refuse
+		// encodings we cannot decode instead of forwarding them blind.
 		body, err := io.ReadAll(io.LimitReader(r.Body, maxPushBody+1))
 		if err != nil || len(body) > maxPushBody {
 			g.deny(w, cap, &Denial{Code: CodeBadRequest, Entry: rt.entryName, Op: rt.op,
 				Hint: "request body unreadable or too large"}, r)
+			return
+		}
+		body, d = decodeRequestBody(body, r.Header.Get("Content-Encoding"), "upload-pack")
+		if d != nil {
+			d.Entry, d.Op = rt.entryName, rt.op
+			g.deny(w, cap, d, r)
 			return
 		}
 		if d := g.auditAllow(cap, rt, ""); d != nil {
@@ -306,6 +321,9 @@ func (g *GitRelay) forwardAdvertise(w http.ResponseWriter, r *http.Request, rt *
 
 // upstreamRequest builds the outbound request: upstream URL + injected Basic
 // credential, with only the protocol headers git needs forwarded.
+// Content-Encoding is intentionally absent from that set: callers must hand
+// over a decoded body (fetch via decodeRequestBody, push via readPushBody),
+// never compressed bytes paired with a stripped header.
 func (g *GitRelay) upstreamRequest(r *http.Request, rt *gitRoute, body []byte) (*http.Request, string, error) {
 	secret, err := rt.entry.Secret()
 	if err != nil {
@@ -825,6 +843,32 @@ func dropPktCapabilities(raw []byte, drop ...string) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
+// decodeRequestBody transparently gunzips a compressed request body.
+// `what` only flavours the denial hints ("push" / "upload-pack"). A body we
+// cannot decode is refused, never forwarded blind.
+func decodeRequestBody(raw []byte, encoding, what string) ([]byte, *Denial) {
+	switch strings.ToLower(strings.TrimSpace(encoding)) {
+	case "", "identity":
+		return raw, nil
+	case "gzip":
+		zr, err := gzip.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			return nil, &Denial{Code: CodeBadRequest, Hint: "gzip " + what + " body unreadable"}
+		}
+		defer zr.Close()
+		plain, err := io.ReadAll(io.LimitReader(zr, maxPushBody+1))
+		if err != nil {
+			return nil, &Denial{Code: CodeBadRequest, Hint: "gzip " + what + " body unreadable"}
+		}
+		if len(plain) > maxPushBody {
+			return nil, &Denial{Code: CodeBadRequest, Hint: "gzip " + what + " body exceeds the POC buffer limit"}
+		}
+		return plain, nil
+	default:
+		return nil, &Denial{Code: CodeBadRequest, Hint: "unsupported Content-Encoding"}
+	}
+}
+
 // readPushBody buffers the receive-pack request, transparently gunzipping a
 // compressed body so the pkt-line command section can be inspected. A body we
 // cannot inspect is refused, never forwarded blind.
@@ -836,23 +880,7 @@ func readPushBody(r *http.Request) ([]byte, *Denial) {
 	if len(raw) > maxPushBody {
 		return nil, &Denial{Code: CodeBadRequest, Hint: "push body exceeds the POC buffer limit"}
 	}
-	switch strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding"))) {
-	case "", "identity":
-		return raw, nil
-	case "gzip":
-		zr, err := gzip.NewReader(bytes.NewReader(raw))
-		if err != nil {
-			return nil, &Denial{Code: CodeBadRequest, Hint: "gzip push body unreadable"}
-		}
-		defer zr.Close()
-		plain, err := io.ReadAll(io.LimitReader(zr, maxPushBody+1))
-		if err != nil || len(plain) > maxPushBody {
-			return nil, &Denial{Code: CodeBadRequest, Hint: "gzip push body exceeds the POC buffer limit"}
-		}
-		return plain, nil
-	default:
-		return nil, &Denial{Code: CodeBadRequest, Hint: "unsupported Content-Encoding"}
-	}
+	return decodeRequestBody(raw, r.Header.Get("Content-Encoding"), "push")
 }
 
 // pushScope renders the refs of a push for the audit row.
