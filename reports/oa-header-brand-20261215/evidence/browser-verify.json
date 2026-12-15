@@ -1,0 +1,149 @@
+{
+  "url": "http://127.0.0.1:31778/",
+  "total": 28,
+  "passed": 28,
+  "failed": 0,
+  "results": [
+    {
+      "name": "desktop: header exists without duplicate title",
+      "pass": true,
+      "detail": "{\"h1\":false,\"titleClass\":false}"
+    },
+    {
+      "name": "desktop: header text carries no brand/copy",
+      "pass": true,
+      "detail": "text=\"\""
+    },
+    {
+      "name": "desktop: header fits viewport without overflow",
+      "pass": true,
+      "detail": "{\"actionsLeft\":1113.5,\"actionsRight\":1211.5,\"innerWidth\":1280,\"scrollW\":98,\"clientW\":98}"
+    },
+    {
+      "name": "desktop: expected header icon buttons visible",
+      "pass": true,
+      "detail": "visible=theme-toggle,global-search-open,right-toggle"
+    },
+    {
+      "name": "desktop: every visible header icon button is named, sized and clickable",
+      "pass": true,
+      "detail": "[{\"id\":\"theme-toggle\",\"aria\":\"切换到深色主题\",\"left\":1113.5,\"right\":1143.5,\"w\":30,\"h\":32,\"hit\":true,\"inViewport\":true,\"text\":\"\"},{\"id\":\"global-search-open\",\"aria\":\"全局搜索（⌘K）\",\"left\":1147.5,\"right\":1177.5,\"w\":30,\"h\":32,\"hit\":true,\"inViewport\":true,\"text\":\"\"},{\"id\":\"right-toggle\",\"aria\":\"打开设置面板\",\"left\":1181.5,\"right\":1211.5,\"w\":30,\"h\":32,\"hit\":true,\"inViewport\":true,\"text\":\"\"}]"
+    },
+    {
+      "name": "desktop: sidebar brand is the one one-agent mark",
+      "pass": true,
+      "detail": "{\"ok\":true,\"nameText\":\"one-agent\",\"nameW\":131,\"logoAria\":\"one-agent\",\"logoTitle\":\"one-agent\",\"logoW\":28,\"logoH\":28,\"logoLeft\":18,\"logoRight\":46,\"sidebarLeft\":0,\"sidebarRight\":280,\"innerWidth\":1280}"
+    },
+    {
+      "name": "desktop: sidebar brand stays in viewport",
+      "pass": true,
+      "detail": "{\"logoLeft\":18,\"logoRight\":46}"
+    },
+    {
+      "name": "desktop: theme toggle is pure icon button (no visible 深色/浅色)",
+      "pass": true,
+      "detail": "{\"theme\":\"light\",\"text\":\"\",\"aria\":\"切换到深色主题\",\"title\":\"切换到深色主题\",\"value\":\"light\",\"target\":\"dark\",\"icon\":\"dark\",\"svgIcon\":\"dark\",\"svgVisible\":true,\"headerText\":\"\",\"btnClass\":\"oa-icon-btn oa-theme-toggle\"}"
+    },
+    {
+      "name": "desktop: theme toggle exposes aria-label + tooltip + state",
+      "pass": true,
+      "detail": "{\"aria\":\"切换到深色主题\",\"title\":\"切换到深色主题\",\"value\":\"light\",\"target\":\"dark\",\"icon\":\"dark\"}"
+    },
+    {
+      "name": "desktop: theme toggle click switches + persists state",
+      "pass": true,
+      "detail": "{\"theme\":\"dark\",\"stored\":\"dark\",\"text\":\"\",\"aria\":\"切换到浅色主题\",\"title\":\"切换到浅色主题\",\"value\":\"dark\",\"target\":\"light\",\"icon\":\"light\",\"svgIcon\":\"light\"}"
+    },
+    {
+      "name": "desktop: search icon opens global search",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop: settings icon opens right panel",
+      "pass": true,
+      "detail": "data-right-open=true"
+    },
+    {
+      "name": "desktop: collapsed sidebar keeps visible/identifiable one-agent logo",
+      "pass": true,
+      "detail": "{\"ok\":true,\"collapsed\":\"true\",\"nameDisplay\":\"none\",\"logoDisplay\":\"flex\",\"logoVisibility\":\"visible\",\"logoW\":28,\"logoH\":28,\"logoAria\":\"one-agent\",\"logoTitle\":\"one-agent\",\"logoInsideSidebar\":true}"
+    },
+    {
+      "name": "desktop: no page errors",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow: header exists without duplicate title",
+      "pass": true,
+      "detail": "{\"h1\":false,\"titleClass\":false}"
+    },
+    {
+      "name": "narrow: header text carries no brand/copy",
+      "pass": true,
+      "detail": "text=\"\""
+    },
+    {
+      "name": "narrow: header fits viewport without overflow",
+      "pass": true,
+      "detail": "{\"actionsLeft\":392,\"actionsRight\":524,\"innerWidth\":540,\"scrollW\":132,\"clientW\":132}"
+    },
+    {
+      "name": "narrow: expected header icon buttons visible",
+      "pass": true,
+      "detail": "visible=theme-toggle,global-search-open,mobile-hamburger,right-toggle"
+    },
+    {
+      "name": "narrow: every visible header icon button is named, sized and clickable",
+      "pass": true,
+      "detail": "[{\"id\":\"theme-toggle\",\"aria\":\"切换到深色主题\",\"left\":392,\"right\":422,\"w\":30,\"h\":32,\"hit\":true,\"inViewport\":true,\"text\":\"\"},{\"id\":\"global-search-open\",\"aria\":\"全局搜索（⌘K）\",\"left\":426,\"right\":456,\"w\":30,\"h\":32,\"hit\":true,\"inViewport\":true,\"text\":\"\"},{\"id\":\"mobile-hamburger\",\"aria\":\"打开侧边栏\",\"left\":460,\"right\":490,\"w\":30,\"h\":32,\"hit\":true,\"inViewport\":true,\"text\":\"\"},{\"id\":\"right-toggle\",\"aria\":\"打开设置面板\",\"left\":494,\"right\":524,\"w\":30,\"h\":32,\"hit\":true,\"inViewport\":true,\"text\":\"\"}]"
+    },
+    {
+      "name": "narrow: sidebar brand is the one one-agent mark",
+      "pass": true,
+      "detail": "{\"ok\":true,\"nameText\":\"one-agent\",\"nameW\":141,\"logoAria\":\"one-agent\",\"logoTitle\":\"one-agent\",\"logoW\":28,\"logoH\":28,\"logoLeft\":52,\"logoRight\":80,\"sidebarLeft\":0,\"sidebarRight\":320,\"innerWidth\":540}"
+    },
+    {
+      "name": "narrow: sidebar brand stays in viewport",
+      "pass": true,
+      "detail": "{\"logoLeft\":52,\"logoRight\":80}"
+    },
+    {
+      "name": "narrow: theme toggle is pure icon button (no visible 深色/浅色)",
+      "pass": true,
+      "detail": "{\"theme\":\"light\",\"text\":\"\",\"aria\":\"切换到深色主题\",\"title\":\"切换到深色主题\",\"value\":\"light\",\"target\":\"dark\",\"icon\":\"dark\",\"svgIcon\":\"dark\",\"svgVisible\":true,\"headerText\":\"\",\"btnClass\":\"oa-icon-btn oa-theme-toggle\"}"
+    },
+    {
+      "name": "narrow: theme toggle exposes aria-label + tooltip + state",
+      "pass": true,
+      "detail": "{\"aria\":\"切换到深色主题\",\"title\":\"切换到深色主题\",\"value\":\"light\",\"target\":\"dark\",\"icon\":\"dark\"}"
+    },
+    {
+      "name": "narrow: theme toggle click switches + persists state",
+      "pass": true,
+      "detail": "{\"theme\":\"dark\",\"stored\":\"dark\",\"text\":\"\",\"aria\":\"切换到浅色主题\",\"title\":\"切换到浅色主题\",\"value\":\"dark\",\"target\":\"light\",\"icon\":\"light\",\"svgIcon\":\"light\"}"
+    },
+    {
+      "name": "narrow: search icon opens global search",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow: settings icon opens right panel",
+      "pass": true,
+      "detail": "data-right-open=true"
+    },
+    {
+      "name": "narrow: hamburger opens sidebar drawer",
+      "pass": true,
+      "detail": "data-drawer-open=true"
+    },
+    {
+      "name": "narrow: no page errors",
+      "pass": true,
+      "detail": ""
+    }
+  ],
+  "pageErrors": []
+}

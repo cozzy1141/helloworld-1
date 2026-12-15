@@ -299,7 +299,9 @@ test("SSR: shell renders with a light default and the theme toggle", async () =>
     assert.match(html, /data-theme-value="light"/);
     assert.ok(html.includes("--oa-bg: #0d1620"), "dark tokens present in style block");
     assert.ok(html.includes("--oa-bg: #f6f2e9"), "light tokens present in style block");
-    assert.ok(html.includes("深色"), "toggle offers dark in light theme");
+    assert.ok(html.includes('aria-label="切换到深色主题"'), "toggle offers dark in light theme via aria-label");
+    assert.ok(html.includes('data-icon="dark"'), "toggle renders the target theme icon");
+    assert.equal(/>深色</.test(html), false, "toggle is icon-only, no visible 深色 text");
   } finally {
     services.ticker.stop();
   }
@@ -318,7 +320,11 @@ test("UI: toggle switches, persists to localStorage, and survives remount (refre
     await react.act(async () => { root.render(react.createElement(Wave3App, { services })); });
     assert.equal(appEl()?.getAttribute("data-theme"), "dark", "initial follows system dark");
     assert.equal(dom.win.document.documentElement.dataset.theme, "dark");
-    assert.equal(toggle()?.textContent, "浅色");
+    assert.equal(toggle()?.textContent, "", "icon-only toggle has no visible text");
+    assert.equal(toggle()?.getAttribute("aria-label"), "切换到浅色主题");
+    assert.equal(toggle()?.getAttribute("title"), "切换到浅色主题");
+    assert.equal(toggle()?.getAttribute("data-icon"), "light");
+    assert.ok(toggle()?.querySelector('svg[data-icon="light"]'), "sun icon is rendered");
     assert.equal(dom.win.localStorage.getItem("oa-theme"), null, "system follow must not persist");
 
     await react.act(async () => {
@@ -327,7 +333,11 @@ test("UI: toggle switches, persists to localStorage, and survives remount (refre
     assert.equal(appEl()?.getAttribute("data-theme"), "light", "click switches to light");
     assert.equal(dom.win.localStorage.getItem("oa-theme"), "light", "choice persisted");
     assert.equal(dom.win.document.documentElement.dataset.theme, "light");
-    assert.equal(toggle()?.textContent, "深色");
+    assert.equal(toggle()?.textContent, "", "icon-only toggle has no visible text");
+    assert.equal(toggle()?.getAttribute("aria-label"), "切换到深色主题");
+    assert.equal(toggle()?.getAttribute("title"), "切换到深色主题");
+    assert.equal(toggle()?.getAttribute("data-icon"), "dark");
+    assert.ok(toggle()?.querySelector('svg[data-icon="dark"]'), "moon icon is rendered");
 
     await react.act(async () => { root.unmount(); });
     // Refresh: system flipped to light-side preference source would say dark
