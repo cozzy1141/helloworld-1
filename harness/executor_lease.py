@@ -34,6 +34,7 @@
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import hashlib
 import json
 import logging
@@ -1551,6 +1552,18 @@ class LeaseConfig:
     #: 发布给 bridge 调度器的公开租约文件（不含 token）。
     #: bridge 侧用 BRIDGE_COLAB_LEASE 指向同一个路径；空表示不发布。
     state_file: str = ""
+    #: provider-status 发布目录（目录本身，语义同 PoolPaths.provider_status_dir）。
+    #: 空 = env COLAB_LAB_PROVIDER_STATUS_DIR > state_file 同级 provider-status/
+    #: > 状态库同级 provider-status/。admin_app main 生产装配显式设为
+    #: config.state_dir()/provider-status（与 kaggle.json 同目录），发布端
+    #: 同时双写 state_file 同级 legacy 目录（COLAB-PROVIDER-STATUS-0042）。
+    provider_status_dir: str = ""
+    #: provider-status 发布时读执行端 /v1/health 的缓存 TTL（秒，0=不缓存）：
+    #: _publish 是热路径（每次租约更新都触发），无缓存会把探针放大到每拍。
+    provider_status_probe_ttl_s: float = 30.0
+    #: 周期 publish_provider_status 的最小间隔（秒）：monitor/rotation 每轮
+    #: 调用都受此节流；状态变更触发的 _publish 不受限。
+    provider_status_periodic_interval_s: float = 20.0
     #: 文件里的 backend 名；默认与 name 相同（也对应 backends.json 的 name）。
     state_backend: str = ""
 
@@ -2554,6 +2567,14 @@ class LeaseManager:
         #: 远端进程启动前/后看到它，不能把已停止的租约重新写成 active。
         self._cancel: dict[str, threading.Event] = {}
         self._publish_lock = threading.Lock()
+        #: provider-status 发布面（COLAB-PROVIDER-STATUS-0042）：执行端健康
+        #: 文档短缓存、发布失败签名节流与周期发布节流。失败只记
+        #: _provider_status_last_error 并打 warning，绝不静默、绝不拖垮租约。
+        self._provider_health_cache: dict[str, tuple[float, bool, dict[str, Any] | None]] = {}
+        self._provider_health_lock = threading.Lock()
+        self._provider_status_last_error: str = ""
+        self._provider_status_error_sig: str = ""
+        self._provider_status_last_periodic: float = 0.0
         self._stopping: set[str] = set()
         #: 终态租约收敛单飞：monitor 与启动 restore 可能同时扫，避免重复 unassign。
         self._converging: bool = False
@@ -2947,19 +2968,13 @@ class LeaseManager:
             except Exception:  # noqa: BLE001
                 pass
 
-    def _publish(self) -> None:
-        """把非敏感租约元数据原子写到 cfg.state_file。
+    def _lease_rows(self) -> list[dict[str, Any]]:
+        """公开视图行（state_file 与 provider-status 共用同一份快照）。
 
-        bridge 调度器据此判断"租约是否 active / 还剩多久 / 是否该排空"。
-        绝不写 token、proxy_token、OAuth 账号密码；异常也只影响这个只读视图，
-        不能让租约本身失败。
+        per-lease 发布（热轮转）：每行 backend 取租约自己的 name，
+        warm 和 active 各占一行；bridge 按 role/draining 区分。
+        旧记录没有 name 时退回全局 state_backend/cfg.name。
         """
-        path = str(getattr(self.cfg, "state_file", "") or "")
-        if not path:
-            return
-        # per-lease 发布（热轮转）：每行 backend 取租约自己的 name，
-        # warm 和 active 各占一行；bridge 按 role/draining 区分。
-        # 旧记录没有 name 时退回全局 state_backend/cfg.name。
         fallback_backend = str(getattr(self.cfg, "state_backend", "") or self.cfg.name)
         rows = []
         for rec in self.store.leases():
@@ -3002,6 +3017,23 @@ class LeaseManager:
                     "unassigned": bool(rec.get("unassigned")),
                 }
             )
+        return rows
+
+    def _publish(self) -> None:
+        """把非敏感租约元数据原子写到 cfg.state_file。
+
+        bridge 调度器据此判断"租约是否 active / 还剩多久 / 是否该排空"。
+        绝不写 token、proxy_token、OAuth 账号密码；异常也只影响这个只读视图，
+        不能让租约本身失败。state_file 为空只跳过公开文件，provider-status
+        发布（colab.json）与公开文件解耦、照常进行（COLAB-PROVIDER-STATUS-0042：
+        空池/未配 state_file 时 canonical 目录此前恒无 colab.json）。
+        """
+        path = str(getattr(self.cfg, "state_file", "") or "")
+        try:
+            rows = self._lease_rows()
+        except Exception as exc:  # noqa: BLE001 — 发布读不到快照只跳过本轮，绝不拖垮租约
+            self._record_provider_publish_error(f"rows:{type(exc).__name__}")
+            return
         now = self.now()
         doc = {
             "version": 1,
@@ -3011,59 +3043,283 @@ class LeaseManager:
             "gitcred_capability": self._gitcred_capability_failures.snapshot(now),
             "leases": rows,
         }
-        # _publish 会被 bootstrap / stop / probe 多个线程同时调用；共用
-        # pid-only 临时文件会让两次写互相截断，最终 replace 一份半截 JSON。
-        with self._publish_lock:
-            try:
-                target = Path(path).expanduser()
-                target.parent.mkdir(parents=True, exist_ok=True)
-                os.chmod(target.parent, 0o700)
-                tmp = target.with_name(f".{target.name}.tmp{os.getpid()}-{threading.get_ident()}")
-                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        if path:
+            # _publish 会被 bootstrap / stop / probe 多个线程同时调用；共用
+            # pid-only 临时文件会让两次写互相截断，最终 replace 一份半截 JSON。
+            with self._publish_lock:
                 try:
-                    with os.fdopen(fd, "w") as f:
-                        json.dump(doc, f, ensure_ascii=False, indent=2, allow_nan=False)
-                        f.flush()
-                        os.fsync(f.fileno())
-                    os.replace(tmp, target)
-                finally:
+                    target = Path(path).expanduser()
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    os.chmod(target.parent, 0o700)
+                    tmp = target.with_name(f".{target.name}.tmp{os.getpid()}-{threading.get_ident()}")
+                    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
                     try:
-                        tmp.unlink()
-                    except OSError:
-                        pass
-            except (OSError, ValueError):
-                # 公开视图写失败不能影响租约本身；ValueError 只会来自
-                # 非有限数（旧记录），宁可本轮不发布也不写坏契约文件。
-                pass
-            # 统一 provider 状态发布（冻结契约）：与公开视图同一拍、同一锁内
-            # 顺带写 provider-status/colab.json；事件由快照差分生成
-            # （onboard/register/drain/offboard/health），失败静默不影响租约。
+                        with os.fdopen(fd, "w") as f:
+                            json.dump(doc, f, ensure_ascii=False, indent=2, allow_nan=False)
+                            f.flush()
+                            os.fsync(f.fileno())
+                        os.replace(tmp, target)
+                    finally:
+                        try:
+                            tmp.unlink()
+                        except OSError:
+                            pass
+                except (OSError, ValueError):
+                    # 公开视图写失败不能影响租约本身；ValueError 只会来自
+                    # 非有限数（旧记录），宁可本轮不发布也不写坏契约文件。
+                    pass
+        # 统一 provider 状态发布（冻结契约）：与公开视图同一拍写
+        # provider-status/colab.json；事件由快照差分生成
+        # （onboard/register/drain/offboard/health）。发布在 _publish_lock
+        # 之外做探针（短超时+缓存），锁内只做原子写；失败记
+        # _provider_status_last_error + warning，不静默、不影响租约。
+        self._publish_provider_status(rows, float(now))
+
+    def _provider_status_targets(self) -> list[Path]:
+        """colab.json 发布目标目录（主目标 + legacy 双写，去重保序）。
+
+        优先级与 provider_status 的 env 契约一致：
+        env COLAB_LAB_PROVIDER_STATUS_DIR > cfg.provider_status_dir（生产
+        admin_app main 装配的 canonical 目录，与 kaggle.json 同目录）>
+        state_file 同级 provider-status/（历史落点；新版 bridge 的优先
+        扫描目录）> 状态库同级 provider-status/。任一消费者扫任一目录
+        都能读到新鲜文件；双写内容同一快照、同一 updated_at。
+        """
+        env_dir = str(os.environ.get(pstatus.ENV_STATUS_DIR) or "").strip()
+        state_file = str(getattr(self.cfg, "state_file", "") or "")
+        legacy: Path | None = None
+        if state_file:
+            legacy = Path(state_file).expanduser().parent / "provider-status"
+        if env_dir:
+            primary = Path(env_dir).expanduser()
+        elif getattr(self.cfg, "provider_status_dir", ""):
+            primary = Path(str(self.cfg.provider_status_dir)).expanduser()
+        elif legacy is not None:
+            primary = legacy
+        else:
+            store_path = getattr(self.store, "path", None)
+            base = (
+                Path(store_path).expanduser().parent
+                if store_path
+                else Path(config.state_dir())
+            )
+            primary = base / "provider-status"
+        targets = [primary]
+        if legacy is not None and legacy != primary:
+            targets.append(legacy)
+        return targets
+
+    def _provider_health_snapshot(
+        self, name: str, now: float
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """该后端执行端 /v1/health 快照：(serve 面已接线?, health 文档)。
+
+        与 _serve_health_doc 同口径，但发布走热路径：真探针用 2s 短超时
+        （_serve_health_doc 的 10s 是维护面口径），结果按
+        cfg.provider_status_probe_ttl_s 缓存，_publish 每拍调用也不会把
+        探针放大。接线面缺失返回 (False, None) 让调用方走合成回退。
+        """
+        ttl = float(getattr(self.cfg, "provider_status_probe_ttl_s", 30.0) or 0.0)
+        if ttl > 0:
+            with self._provider_health_lock:
+                hit = self._provider_health_cache.get(name)
+            if hit is not None and now - hit[0] < ttl:
+                return hit[1], hit[2]
+        if self.serve_health is not None:
             try:
-                pstatus.publish_status(
-                    "colab",
-                    kind="leased",
-                    backends=[
-                        {
-                            "name": row["backend"],
-                            "state": row["status"],
-                            "health_ok": not row["degraded"] and row["probe_failures"] == 0,
-                            "sessions": {"active": 0, "max": int(getattr(self.cfg, "max_sessions", 0) or 0)},
-                            "lease": {
-                                "role": row["role"],
-                                "expires_at": row["expires_at"],
-                                "activated_at": row["activated_at"],
-                                "reclaimed_at": row["reclaimed_at"],
-                            },
-                            "instance_id": row["id"],
-                        }
-                        for row in rows
-                    ],
-                    preferred=str(Path(path).expanduser().parent),
-                    now=float(self.now()),
-                    logger=logger,
-                )
-            except Exception:  # noqa: BLE001 — 状态发布失败不能影响租约本身
-                pass
+                doc = self.serve_health(name)
+                available: bool = True
+            except Exception:  # noqa: BLE001 — 面已接线但本次探不到 = 不可达
+                doc = None
+                available = True
+        else:
+            url = self._serve_base_url(name)
+            if url:
+                available = True
+                doc = serve_client.bridge_health(url, timeout_s=2.0)
+            else:
+                available = False
+                doc = None
+        if ttl > 0:
+            with self._provider_health_lock:
+                self._provider_health_cache[name] = (now, available, doc)
+        return available, doc
+
+    @staticmethod
+    def _provider_positive_int(value: Any) -> int | None:
+        """正整数容量；空/布尔/0/负数/非法一律 None（未知），不冒充容量。"""
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            out = int(float(value))
+        except (TypeError, ValueError):
+            return None
+        return out if out > 0 else None
+
+    def _build_provider_backends(
+        self, rows: list[dict[str, Any]], now: float
+    ) -> list[dict[str, Any]]:
+        """把公开视图行翻成冻结契约 backends（与 kaggle 产出端口径对齐）。
+
+        health_ok 三态：非 active → None（未知，由 state 说明）；active 且
+        在 draining → False；active 且 serve 面探到 /v1/health 文档 → True；
+        面已接线却探不到 → False；面未接线 → 回退旧合成口径
+        (not degraded and probe_failures==0)。sessions.active/max 同理取
+        执行端 /v1/health 真实值（解析口径与 rotation_rescue 一致），拿不
+        到时 max 退回 cfg.max_sessions 配置容量（serve 启动上限的真实来源），
+        再拿不到才写 null。
+        """
+        snaps: dict[str, tuple[bool, dict[str, Any] | None]] = {}
+        active_rows = [r for r in rows if r.get("status") == LEASE_ACTIVE]
+        if len(active_rows) == 1:
+            name = str(active_rows[0].get("backend") or "")
+            snaps[name] = self._provider_health_snapshot(name, now)
+        elif active_rows:
+            names = [str(r.get("backend") or "") for r in active_rows]
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(8, len(names))
+            ) as pool:
+                for name, snap in zip(names, pool.map(
+                    lambda n: self._provider_health_snapshot(n, now), names
+                )):
+                    snaps[name] = snap
+        try:
+            from rotation_rescue import parse_health_sessions
+        except Exception:  # noqa: BLE001 — 解析器缺失按未知处理（不猜 0）
+            parse_health_sessions = None  # type: ignore[assignment]
+        cfg_max = self._provider_positive_int(getattr(self.cfg, "max_sessions", None))
+        backends: list[dict[str, Any]] = []
+        for row in rows:
+            status = str(row.get("status") or "")
+            doc: dict[str, Any] | None = None
+            available = False
+            if status == LEASE_ACTIVE:
+                available, doc = snaps.get(str(row.get("backend") or ""), (False, None))
+            if status != LEASE_ACTIVE:
+                health_ok: bool | None = None
+            elif row.get("draining"):
+                health_ok = False
+            elif doc is not None:
+                health_ok = True
+            elif available:
+                health_ok = False
+            else:
+                health_ok = not row.get("degraded") and int(row.get("probe_failures") or 0) == 0
+            sessions_active: int | None = None
+            sessions_max: int | None = None
+            load: Any = None
+            mem_pct: Any = None
+            if isinstance(doc, dict):
+                if parse_health_sessions is not None:
+                    try:
+                        sessions_active = parse_health_sessions(doc)
+                    except Exception:  # noqa: BLE001
+                        sessions_active = None
+                for key in ("max_sessions", "max_sessions_cap"):
+                    sessions_max = self._provider_positive_int(doc.get(key))
+                    if sessions_max is not None:
+                        break
+                load = doc.get("load1")
+                mem_pct = doc.get("mem_pct")
+            if sessions_max is None:
+                sessions_max = cfg_max
+            expires_at = int(row.get("expires_at") or 0)
+            lease: dict[str, Any] = {
+                "role": row.get("role") or "",
+                "expires_at": expires_at,
+                "activated_at": row.get("activated_at") or 0,
+                "reclaimed_at": row.get("reclaimed_at") or 0,
+            }
+            if expires_at > 0:
+                lease["remaining_s"] = max(0, expires_at - int(now))
+            backend: dict[str, Any] = {
+                "name": row.get("backend") or "",
+                "state": status,
+                "health_ok": health_ok,
+                "sessions": {"active": sessions_active, "max": sessions_max},
+                "lease": lease,
+                "instance_id": row.get("id") or "",
+            }
+            if load is not None:
+                backend["load"] = load
+            if mem_pct is not None:
+                backend["mem_pct"] = mem_pct
+            backends.append(backend)
+        return backends
+
+    def _record_provider_publish_error(self, detail: str) -> None:
+        """发布失败不静默：记 _provider_status_last_error + warning（同因节流）。"""
+        self._provider_status_last_error = f"provider_status_publish_failed:{detail}"[:500]
+        if detail != self._provider_status_error_sig:
+            self._provider_status_error_sig = detail
+            logger.warning(
+                "provider_status_publish_failed provider=colab error=%s",
+                detail[:300],
+            )
+
+    def _publish_provider_status(self, rows: list[dict[str, Any]], now: float) -> None:
+        """统一发布 provider 状态 JSON（冻结契约）：best-effort，失败不影响租约。
+
+        与 kaggle/modelscope 同格式同契约（publish_status 原子写
+        tmp+fsync+rename、updated_at 心跳、事件随状态同文件滚动）；落点
+        见 _provider_status_targets（canonical 生产目录 + legacy 双写）。
+        写后文件缺失（disk_guard 降级内存态）也算失败、要告警。
+        """
+        self._provider_status_last_periodic = float(now)
+        try:
+            backends = self._build_provider_backends(rows, now)
+        except Exception as exc:  # noqa: BLE001 — 构造失败不能影响租约本身
+            self._record_provider_publish_error(f"build:{type(exc).__name__}")
+            return
+        targets = self._provider_status_targets()
+        errors: list[str] = []
+        with self._publish_lock:
+            for idx, target in enumerate(targets):
+                try:
+                    pstatus.publish_status(
+                        "colab",
+                        kind="leased",
+                        backends=backends,
+                        status_dir=target,
+                        now=float(now),
+                        emit_logs=idx == 0,
+                        logger=logger,
+                    )
+                    if not (target / "colab.json").is_file():
+                        errors.append(f"missing_after_write:{target}")
+                except Exception as exc:  # noqa: BLE001 — 单目标失败不拖垮其它目标
+                    errors.append(f"{type(exc).__name__}:{target}")
+        if errors and len(errors) == len(targets):
+            self._record_provider_publish_error(";".join(errors))
+        elif errors:
+            self._record_provider_publish_error("partial:" + ";".join(errors))
+        else:
+            self._provider_status_last_error = ""
+            self._provider_status_error_sig = ""
+
+    def publish_provider_status(self, *, force: bool = False) -> None:
+        """周期发布入口（rotation tick / monitor loop 调用）：空池也写新鲜文件。
+
+        无状态变更时 _publish 不被触发、colab.json 会缺失或超过 120s 被判
+        stale；本入口按 cfg.provider_status_periodic_interval_s 节流后用
+        当前租约快照重发（backends=[] 的空文件也是合法新鲜状态）。
+        发布失败已在 _publish_provider_status 内告警，这里只兜底不抛。
+        """
+        now = float(self.now())
+        interval = float(getattr(self.cfg, "provider_status_periodic_interval_s", 20.0) or 0.0)
+        if (
+            not force
+            and interval > 0
+            and self._provider_status_last_periodic
+            and now - self._provider_status_last_periodic < interval
+        ):
+            return
+        try:
+            rows = self._lease_rows()
+        except Exception as exc:  # noqa: BLE001 — 读不到快照不能让 monitor/tick 崩
+            self._record_provider_publish_error(f"rows:{type(exc).__name__}")
+            return
+        self._publish_provider_status(rows, now)
 
     # —— 创建 ——
 
@@ -6765,6 +7021,13 @@ class LeaseManager:
                     self._maybe_okx_sweep(rec, now)
                 except Exception:  # noqa: BLE001 — 卫生 sweep 失败不能拖垮监控
                     pass
+            # provider-status 周期心跳（COLAB-PROVIDER-STATUS-0042）：无租约
+            # 状态变更时 _publish 不触发，colab.json 会缺失/超过 120s stale
+            # 窗口被判降级。publish_provider_status 内部节流，失败已告警。
+            try:
+                self.publish_provider_status()
+            except Exception:  # noqa: BLE001 — 发布失败不能拖垮监控
+                pass
 
     def maybe_rotate(self, rec: dict[str, Any], now: float) -> bool:
         """到期前主动轮换。返回 True 表示已触发停旧建新，本轮跳过探活。
