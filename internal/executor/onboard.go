@@ -429,9 +429,22 @@ func WriteTokenFile(path string) error {
 }
 
 // WritePolicyFile 把策略写进目录（0600，原子替换 via 临时文件）。
+// 写前先归一化并做形状校验（roots 绝对路径/去重/危险根在内；不查
+// token 内容，所以 token 尚未落盘的流程也能写），校验不过不触盘；
+// 覆盖已有策略时先留一份带时间戳的 .bak（同 writeBackup 口径），
+// 备份命名含 .bak，LoadDir 会跳过、不会被当成策略读回。
 func WritePolicyFile(dir string, p Policy) error {
 	if dir == "" {
 		return fmt.Errorf("策略目录为空")
+	}
+	p.normalize()
+	roots, err := NormalizeRoots(p.Roots)
+	if err != nil {
+		return err
+	}
+	p.Roots = roots
+	if err := p.validateShape(); err != nil {
+		return err
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -449,11 +462,22 @@ func WritePolicyFile(dir string, p Policy) error {
 		}
 	}
 	path := filepath.Join(dir, p.Name+".json")
+	if err := writeBackup(path); err != nil {
+		return err
+	}
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, append(raw, '\n'), 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Chmod(tmp, 0o600); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // DeregisterBackend 从 backends.json 与 executors 状态文件摘掉一个后端。

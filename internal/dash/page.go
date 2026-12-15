@@ -1942,6 +1942,7 @@ body.modal-open .content{overflow:hidden}
     if(!ME.is_admin||!ME.devices_on||b.kind!=='server') return '';
     var op=b.device_op||{};
     var out='<div class="device-actions">';
+    out+='<button class="btn mini-btn" type="button" data-dev-roots="'+esc(b.name)+'" data-roots="'+esc((b.roots||[]).join(','))+'">挂载</button>';
     out+='<button class="btn mini-btn" type="button" title="只影响面板显示：设备仍在线并参与调度；删除才会注销" data-dev-hide="'+esc(b.name)+'" data-hidden="'+(b.hidden?'1':'0')+'">'+(b.hidden?'取消隐藏':'隐藏')+'</button>';
     if(!b.deletable) return out+'</div>';
     if(op.state==='needs_force'){
@@ -2933,7 +2934,9 @@ body.modal-open .content{overflow:hidden}
 
   /* ---------- 设备管理（添加 / 删除 / 隐藏） ---------- */
   var devLastFocus=null;
+  var devRootsName=null;
   function openDevModal(){
+    devRootsName=null;
     devLastFocus=document.activeElement;
     $('#devTitle').textContent='添加设备';
     $('#devBody').innerHTML=
@@ -2945,6 +2948,7 @@ body.modal-open .content{overflow:hidden}
       '<label>并发<input id="devConc" type="number" min="1" max="64" value="2"></label>'+
       '<label>agents<input id="devAgents" autocomplete="off" value="pi,claude,codex"></label>'+
       '<label>有效期（分钟）<input id="devTTL" type="number" min="1" max="60" value="15"></label>'+
+      '<label class="wide">挂载 roots<input id="devRoots" autocomplete="off" placeholder="绝对路径，逗号分隔（留空默认）"></label>'+
       '</div>';
     $('#devOk').textContent='生成注册码';
     $('#devOk').disabled=false;
@@ -2953,7 +2957,20 @@ body.modal-open .content{overflow:hidden}
     document.body.classList.add('modal-open');
     setTimeout(function(){var n=$('#devName');if(n)n.focus()},30);
   }
+  function openRootsModal(name,roots){
+    devLastFocus=document.activeElement;
+    devRootsName=name;
+    $('#devTitle').textContent=name;
+    $('#devBody').innerHTML='<div class="dev-form"><label class="wide">挂载 roots<input id="devRootsEdit" autocomplete="off" value="'+esc(roots||'')+'"></label></div>';
+    $('#devOk').textContent='保存';
+    $('#devOk').disabled=false;
+    $('#devOk').hidden=false;
+    devModal.hidden=false;
+    document.body.classList.add('modal-open');
+    setTimeout(function(){var n=$('#devRootsEdit');if(n){n.focus();n.select()}},30);
+  }
   function closeDevModal(){
+    devRootsName=null;
     devModal.hidden=true;
     document.body.classList.remove('modal-open');
     if(devLastFocus&&document.contains(devLastFocus)) devLastFocus.focus();
@@ -2962,6 +2979,7 @@ body.modal-open .content{overflow:hidden}
   function devicesOn(){return !!(ME.is_admin&&ME.devices_on)}
   var enrollStateLabel={fresh:'待兑换',used:'已使用',expired:'已过期',revoked:'已撤销'};
   async function openEnrollList(){
+    devRootsName=null;
     devLastFocus=document.activeElement;
     $('#devTitle').textContent='注册码';
     $('#devOk').hidden=true;
@@ -2976,7 +2994,7 @@ body.modal-open .content{overflow:hidden}
         var can=c.state==='fresh';
         return '<div class="src-row"><div><b>'+esc(c.name)+'</b> '+
           badge(enrollStateLabel[c.state]||c.state,can?'badge-ok':'badge-outline',false)+
-          '<div class="dialog-hint">'+esc(c.provider||'-')+' · '+esc(c.profile||'-')+' · 到期 '+esc(fmtTime(c.expires_at))+'</div></div>'+
+          '<div class="dialog-hint">'+esc(c.provider||'-')+' · '+esc(c.profile||'-')+' · 到期 '+esc(fmtTime(c.expires_at))+(c.roots&&c.roots.length?' · '+esc(c.roots.join(',')):'')+'</div></div>'+
           (can?'<button class="btn danger mini-btn" type="button" data-enroll-revoke="'+esc(c.id)+'" data-enroll-name="'+esc(c.name)+'">撤销</button>':'')+
           '</div>';
       }).join('');
@@ -3024,6 +3042,8 @@ body.modal-open .content{overflow:hidden}
       rv.disabled=false;
       return;
     }
+    var rb=e.target.closest('[data-dev-roots]');
+    if(rb){openRootsModal(rb.getAttribute('data-dev-roots'),rb.getAttribute('data-roots')||'');return}
     if(e.target.closest('#devCancel')||e.target.closest('#devClose')){closeDevModal();return}
     var tab=e.target.closest('[data-cmd-tab]');
     if(tab){
@@ -3073,13 +3093,27 @@ body.modal-open .content{overflow:hidden}
   $('#devOk').addEventListener('click',async function(){
     var ok=$('#devOk');
     if(ok.textContent==='完成'){closeDevModal();return}
+    if(devRootsName){
+      var rname=devRootsName;
+      var rroots=(($('#devRootsEdit')&&$('#devRootsEdit').value)||'').split(',').map(function(x){return x.trim()}).filter(Boolean);
+      if(!rroots.length){toast('至少填一个挂载路径','danger');return}
+      ok.disabled=true;ok.textContent='保存中…';
+      try{
+        var rr=await postDash('api/devices/roots',{name:rname,roots:rroots});
+        var rj=await rr.json();
+        if(rr.ok&&rj.ok){closeDevModal();toast('已保存','success');await refreshAll()}
+        else{toast(rj.error||'保存失败','danger');ok.disabled=false;ok.textContent='保存'}
+      }catch(err){toast('请求失败','danger');ok.disabled=false;ok.textContent='保存'}
+      return;
+    }
     var name=($('#devName')&&$('#devName').value||'').trim().toLowerCase();
     var provider=($('#devProvider')&&$('#devProvider').value||'').trim().toLowerCase();
     if(!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(name)){toast('设备名只允许小写字母、数字、-、_（不能以符号开头）','danger');return}
     if(provider&&!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(provider)){toast('provider 非法','danger');return}
     var body={name:name,provider:provider,profile:$('#devProfile').value,
       agents:($('#devAgents').value||'').split(',').map(function(x){return x.trim()}).filter(Boolean),
-      max_concurrent:Number($('#devConc').value)||0,ttl_minutes:Number($('#devTTL').value)||15};
+      max_concurrent:Number($('#devConc').value)||0,ttl_minutes:Number($('#devTTL').value)||15,
+      roots:($('#devRoots').value||'').split(',').map(function(x){return x.trim()}).filter(Boolean)};
     ok.disabled=true;ok.textContent='生成中…';
     try{
       var r=await postDash('api/devices/enroll',body);

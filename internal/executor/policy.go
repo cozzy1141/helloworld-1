@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"os"
 	"os/user"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -589,6 +590,11 @@ func (p *Policy) normalize() {
 	if len(p.Agents) == 0 {
 		p.Agents = []string{"pi"}
 	}
+	// roots 清洗/去重：读旧策略时容忍尾斜杠与重复（清洗后相同），
+	// 非法值保持原样交给 Validate 报错，不在 normalize 里静默吞掉。
+	if cleaned, err := NormalizeRoots(p.Roots); err == nil {
+		p.Roots = cleaned
+	}
 }
 
 var nameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
@@ -609,6 +615,121 @@ func isAbsPath(p string) bool {
 		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 	}
 	return strings.HasPrefix(p, `\\`)
+}
+
+// maxRoots 是一台设备可挂载根目录的数量上限：足够灵活，又防止把
+// 策略文件写成一份路径清单。
+const maxRoots = 32
+
+// dangerousUnixPrefixes 是禁止直接挂载的系统目录（含其下路径）：
+// 把 /etc 一类交给执行端读写等于整机交出。/tmp、/work、/content、
+// /opt 等工作区不在此列。
+var dangerousUnixPrefixes = []string{"/etc", "/proc", "/sys", "/dev", "/root", "/boot"}
+
+func isWindowsAbsPathForm(p string) bool {
+	if len(p) >= 3 && p[1] == ':' && (p[2] == '\\' || p[2] == '/') {
+		c := p[0]
+		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+	}
+	return strings.HasPrefix(p, `\\`)
+}
+
+// CleanRoot 清洗单个挂载根：必须是绝对路径（POSIX /…、Windows 盘符
+// C:\… 或 UNC \\server\share），不含 .. 段与控制字符，清洗后不落在
+// 危险根上。返回清洗后的规范形式（去尾斜杠、折叠 // 与 ./ 段；
+// Windows 形式统一为 \ 分隔）。
+func CleanRoot(r string) (string, error) {
+	r = strings.TrimSpace(r)
+	if r == "" {
+		return "", fmt.Errorf("roots 不能为空项")
+	}
+	if strings.ContainsAny(r, "\x00\r\n") {
+		return "", fmt.Errorf("root %q 含控制字符", r)
+	}
+	// .. 段（/ 或 \ 分隔）在任何平台形式下都拒绝：清洗不猜测意图。
+	for _, seg := range strings.FieldsFunc(r, func(c rune) bool { return c == '/' || c == '\\' }) {
+		if seg == ".." {
+			return "", fmt.Errorf("root %q 含 .. 段", r)
+		}
+	}
+	if isWindowsAbsPathForm(r) {
+		return cleanWindowsRoot(r)
+	}
+	if !strings.HasPrefix(r, "/") {
+		return "", fmt.Errorf("root %q 非法：必须是绝对路径", r)
+	}
+	cleaned := path.Clean(r)
+	if cleaned == "/" || cleaned == "/run" {
+		return "", fmt.Errorf("root %q 是危险根（不允许整机/系统目录挂载）", r)
+	}
+	for _, d := range dangerousUnixPrefixes {
+		if cleaned == d || strings.HasPrefix(cleaned, d+"/") {
+			return "", fmt.Errorf("root %q 是危险根（%s 不可挂载）", r, d)
+		}
+	}
+	return cleaned, nil
+}
+
+func cleanWindowsRoot(r string) (string, error) {
+	unified := strings.ReplaceAll(r, "/", `\`)
+	var head string
+	var rest string
+	if strings.HasPrefix(unified, `\\`) {
+		rest = strings.TrimPrefix(unified, `\\`)
+		head = `\\`
+	} else {
+		head = unified[:2] + `\` // 盘符根，如 C:\
+		rest = unified[2:]
+	}
+	segs := make([]string, 0)
+	for _, s := range strings.Split(rest, `\`) {
+		if s == "" || s == "." {
+			continue
+		}
+		segs = append(segs, s)
+	}
+	if head == `\\` {
+		if len(segs) < 2 {
+			return "", fmt.Errorf("root %q 非法：UNC 路径至少需要 \\\\server\\share", r)
+		}
+		return head + strings.Join(segs, `\`), nil
+	}
+	// 盘符根（C:\，无段）是整机挂载，拒绝；C:\Windows 与 System32 同理。
+	// 注意 C:\Windows\Temp 是 Windows 执行端的默认根之一，只拒绝精确匹配。
+	if len(segs) == 0 {
+		return "", fmt.Errorf("root %q 是危险根（不允许盘符根挂载）", r)
+	}
+	if len(segs) == 1 && strings.EqualFold(segs[0], "Windows") ||
+		len(segs) == 2 && strings.EqualFold(segs[0], "Windows") && strings.EqualFold(segs[1], "System32") {
+		return "", fmt.Errorf("root %q 是危险根（系统目录不可挂载）", r)
+	}
+	return head + strings.Join(segs, `\`), nil
+}
+
+// NormalizeRoots 清洗并去重一组 roots（保序，清洗后相同视为重复），
+// 任一项非法即整组拒绝。空输入返回空（调用方决定是否必填）。
+func NormalizeRoots(roots []string) ([]string, error) {
+	if len(roots) > maxRoots {
+		return nil, fmt.Errorf("roots 过多（最多 %d）", maxRoots)
+	}
+	out := make([]string, 0, len(roots))
+	seen := map[string]bool{}
+	for _, r := range roots {
+		cleaned, err := CleanRoot(r)
+		if err != nil {
+			return nil, err
+		}
+		key := cleaned
+		if isWindowsAbsPathForm(cleaned) {
+			key = strings.ToLower(cleaned)
+		}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, cleaned)
+	}
+	return out, nil
 }
 
 func (p Policy) validateShape() error { return p.validate(false) }
@@ -671,10 +792,20 @@ func (p Policy) validate(checkSecret bool) error {
 			return fmt.Errorf("端口 %d 越界", port)
 		}
 	}
+	seenRoots := map[string]bool{}
 	for _, r := range p.Roots {
-		if !isAbsPath(r) {
-			return fmt.Errorf("roots 必须是绝对路径，收到 %q", r)
+		cleaned, err := CleanRoot(r)
+		if err != nil {
+			return fmt.Errorf("roots 非法：%w", err)
 		}
+		key := cleaned
+		if isWindowsAbsPathForm(cleaned) {
+			key = strings.ToLower(cleaned) // Windows 路径大小写不敏感
+		}
+		if seenRoots[key] {
+			return fmt.Errorf("roots 重复（清洗后相同）：%q", r)
+		}
+		seenRoots[key] = true
 	}
 	for k, v := range p.PathMap {
 		if !isAbsPath(k) || !isAbsPath(v) {

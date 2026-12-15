@@ -21,6 +21,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/stickland1101/bridge/internal/executor"
 )
 
 const (
@@ -215,8 +217,6 @@ func ValidateParams(p Params) (Params, error) {
 	}
 	sort.Strings(out)
 	p.Agents = out
-	seenRoot := map[string]bool{}
-	roots := make([]string, 0, len(p.Roots))
 	for _, r := range p.Roots {
 		r = strings.TrimSpace(r)
 		if r == "" || strings.Contains(r, "..") || strings.ContainsAny(r, "\x00\r\n") {
@@ -230,10 +230,12 @@ func ValidateParams(p Params) (Params, error) {
 		} else if !strings.HasPrefix(r, "/") {
 			return p, fmt.Errorf("root %q 非法（必须是绝对路径且不含 ..）", r)
 		}
-		if !seenRoot[r] {
-			seenRoot[r] = true
-			roots = append(roots, r)
-		}
+	}
+	// 清洗/去重/危险根与策略面共用同一口径（executor.NormalizeRoots）：
+	// 注册时就拒绝将来写不进策略的 roots，避免兑换时才失败。
+	roots, err := executor.NormalizeRoots(p.Roots)
+	if err != nil {
+		return p, err
 	}
 	if len(roots) == 0 {
 		if p.Profile == ProfileWindows {

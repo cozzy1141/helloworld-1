@@ -71,7 +71,7 @@ func (c *Collector) handleEnrollGenerate(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, map[string]any{
 		"ok": true, "id": rec.ID, "code": code,
 		"name": rec.Name, "provider": rec.Provider, "profile": rec.Profile,
-		"agents": rec.Agents, "max_concurrent": rec.MaxConcurrent,
+		"agents": rec.Agents, "max_concurrent": rec.MaxConcurrent, "roots": rec.Roots,
 		"expires_at": rec.ExpiresAt,
 		"commands":   enrollCommands(base, code, rec.Profile, rec.Name, c.cfg.EnrollDockerImage, rec.Roots),
 		"note":       "注册码只显示这一次；兑换后即失效。",
@@ -97,6 +97,7 @@ func (c *Collector) handleEnrollList(w http.ResponseWriter, r *http.Request) {
 		Provider  string   `json:"provider"`
 		Profile   string   `json:"profile"`
 		Agents    []string `json:"agents,omitempty"`
+		Roots     []string `json:"roots,omitempty"`
 		CreatedAt int64    `json:"created_at"`
 		ExpiresAt int64    `json:"expires_at"`
 		UsedAt    int64    `json:"used_at,omitempty"`
@@ -107,7 +108,7 @@ func (c *Collector) handleEnrollList(w http.ResponseWriter, r *http.Request) {
 	out := make([]row, 0, len(codes))
 	for _, x := range codes {
 		out = append(out, row{ID: x.ID, Name: x.Name, Provider: x.Provider, Profile: x.Profile,
-			Agents: x.Agents, CreatedAt: x.CreatedAt, ExpiresAt: x.ExpiresAt,
+			Agents: x.Agents, Roots: x.Roots, CreatedAt: x.CreatedAt, ExpiresAt: x.ExpiresAt,
 			UsedAt: x.UsedAt, RevokedAt: x.RevokedAt, State: c.enroll.State(x)})
 	}
 	writeJSON(w, map[string]any{"ok": true, "codes": out})
