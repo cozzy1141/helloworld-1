@@ -532,6 +532,11 @@ def maintenance_code(
     )
 
 
+#: 默认 harness 路径（任务独占 colab-lab 克隆）与 bootstrap 预置的租约 staging。
+DEFAULT_HARNESS_DIR = "/work/colab-lab/harness"
+STAGED_HARNESS_DIR = "/work/.colab-lab/harness"
+
+
 def lane_instructions(
     lane_id: str,
     branch: str = "",
@@ -539,7 +544,7 @@ def lane_instructions(
     ref_root: str | Path = DEFAULT_REF_ROOT,
     lane_root: str | Path = DEFAULT_LANE_ROOT,
     lease_id: str = "",
-    harness_dir: str = "/work/colab-lab/harness",
+    harness_dir: str = DEFAULT_HARNESS_DIR,
 ) -> str:
     """OKX lane 任务书必贴的最小取码/收尾命令（唯一合法路径）。
 
@@ -550,6 +555,13 @@ def lane_instructions(
     """
     if not lane_id:
         raise ValueError("lane_id 必填")
+    # 新租约 bootstrap 已把 okx_hygiene 落到 staging 目录；未显式指定且
+    # 任务独占克隆不存在时优先用它，避免轮换后缺模块整轮 BLOCKED。
+    if (
+        harness_dir == DEFAULT_HARNESS_DIR
+        and os.path.isfile(os.path.join(STAGED_HARNESS_DIR, "okx_hygiene.py"))
+    ):
+        harness_dir = STAGED_HARNESS_DIR
     capability = bool(str(os.environ.get("BRIDGE_CRED_TOKEN", "")).strip())
     if capability:
         fetch_note = "# 远端分支若不在共享 mirror：定向 fetch，capability-only，不传 token：\n"

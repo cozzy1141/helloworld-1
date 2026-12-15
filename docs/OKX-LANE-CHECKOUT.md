@@ -41,6 +41,22 @@ git -C /work/.okx-lanes/okx-disk-root-20261211 \
   --harness-dir <本次任务独占 colab-lab 克隆>/harness [--lease-id <id>]`
 可直接生成上面这段必贴文本（含 CLI 等价命令），避免任务书手写漂移。
 
+## 新租约的 harness staging（2026-12-15）
+
+新租约 bootstrap 会把 `okx_hygiene.py` 预置到 `/work/.colab-lab/harness/`
+（无需先 clone colab-lab），并打印自检证据行：
+
+```text
+__BRIDGE_STAGING__ {"gitcred": {...}, "harness": {"dir": "/work/.colab-lab/harness", "modules": [...], ...}, "missing": [], "ready": true}
+```
+
+git 凭据同时要求 staged（`/work/gitcred-stage/.git-credentials`，ls-remote 成功）
+或 capability-only（`BRIDGE_CRED_*` 七值 + `cred-git-helper`）。任一缺失时
+bootstrap 打印 `STAGING-INCOMPLETE ...` 与 `__BRIDGE_STAGING__`（`ready=false`），
+以 `__BRIDGE_ERROR__` 失败退出，**不打印** `__BRIDGE_BOOTSTRAP__ ok`，避免带缺
+staging 的租约进入 lane 派发。若未找到任务独占 colab-lab 克隆，
+`lane-instructions` 默认会把 `harness_dir` 指向上述 staging 目录。
+
 ## 为什么这是唯一路径
 
 - `clone_lane()` 第一步 `check_free_space("/work")` 的 20 GiB 闸门只拦 OKX lane；

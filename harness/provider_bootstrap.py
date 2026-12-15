@@ -36,10 +36,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
+import staging_bundle
+
 from colab_templates import (
     _BRIDGE_CRED_SHIMS_TEMPLATE,
     _GIT_CRED_CAPABILITY_TEMPLATE,
     _GIT_CRED_STAGE_TEMPLATE,
+    _STAGING_BUNDLE_TEMPLATE,
 )
 
 # —— 共享契约常量（bridge 侧 lane 同一口径）——
@@ -757,7 +760,7 @@ def render_kernel_blocking(
         % (spec.provider, spec.name)
     )
     body = r'''
-import hashlib, json, os, shlex, shutil, subprocess, sys, tarfile, time, urllib.error, urllib.request
+import base64, hashlib, json, os, shlex, shutil, subprocess, sys, tarfile, time, urllib.error, urllib.request
 
 PROVIDER = @@PROVIDER@@
 NAME = @@NAME@@
@@ -779,11 +782,14 @@ CODEX_ACP_VERSION = @@CODEX_ACP_VERSION@@
 NODE_VERSION = @@NODE_VERSION@@
 ROOTS = @@ROOTS@@
 ARTIFACTS = @@ARTIFACTS@@
-''' + _GIT_CRED_STAGE_TEMPLATE + _GIT_CRED_CAPABILITY_TEMPLATE + _BRIDGE_CRED_SHIMS_TEMPLATE + r'''
+''' + _GIT_CRED_STAGE_TEMPLATE + _GIT_CRED_CAPABILITY_TEMPLATE + _BRIDGE_CRED_SHIMS_TEMPLATE + _STAGING_BUNDLE_TEMPLATE + r'''
 #: 渲染期覆盖 staging 根（空列表 = 不做 staging，见 BootstrapSpec.git_cred_stage_roots）。
 GIT_CRED_STAGE_ROOTS = @@GIT_CRED_STAGE_ROOTS@@
 #: capability-only 模式（默认关）：关时下面走旧 staging 路径。
 GIT_CRED_CAPABILITY = @@GIT_CRED_CAPABILITY@@
+#: 租约 harness staging（非秘密源码 + 目录）；自检缺失时不报 ready。
+HARNESS_STAGE_DIR = @@HARNESS_STAGE_DIR@@
+HARNESS_STAGE_SOURCES = @@HARNESS_STAGE_SOURCES@@
 
 
 def sha256_file(path):
@@ -1017,22 +1023,51 @@ def main():
     bridge_state = ensure_bridge()
     # git 凭证：capability 模式只校验 BRIDGE_CRED_* 七值、scrub 旧副本、把 helper
     # 指向 cred-git-helper（不落任何凭据文件）；默认关仍走旧 staging 路径。
+    gitcred_configured = bool(GIT_CRED_CAPABILITY or GIT_CRED_STAGE_ROOTS)
+    gitcred_error = None
     if GIT_CRED_CAPABILITY:
         try:
             gitcred_state = ensure_git_cred_capability()
         except Exception as exc:
-            print("__BRIDGE_GITCRED__ failed error=%s:%s" % (type(exc).__name__, exc), flush=True)
-            raise SystemExit(1)
-        print("__BRIDGE_GITCRED__", json.dumps(gitcred_state, sort_keys=True), flush=True)
+            gitcred_error = exc
+            gitcred_state = {"mode": "capability", "keys": [],
+                             "helper_found": False, "error": "%s: %s" % (
+                                 type(exc).__name__, exc)}
     elif GIT_CRED_STAGE_ROOTS:
         try:
             gitcred_state = ensure_git_credentials()
         except Exception as exc:
-            print("__BRIDGE_GITCRED__ failed error=%s:%s" % (type(exc).__name__, exc), flush=True)
-            raise SystemExit(1)
-        print("__BRIDGE_GITCRED__", json.dumps(gitcred_state, sort_keys=True), flush=True)
+            gitcred_error = exc
+            gitcred_state = {"mode": "staging", "src": "", "ls_remote_rc": None,
+                             "error": "%s: %s" % (type(exc).__name__, exc)}
     else:
+        gitcred_state = {"mode": "disabled"}
         print("__BRIDGE_GITCRED__ skipped (no stage roots configured)", flush=True)
+    if gitcred_configured:
+        if gitcred_error is not None:
+            print("__BRIDGE_GITCRED__ failed error=%s:%s" % (
+                type(gitcred_error).__name__, gitcred_error), flush=True)
+        else:
+            print("__BRIDGE_GITCRED__", json.dumps(gitcred_state, sort_keys=True), flush=True)
+    # 统一 staging：先落 harness 模块（okx_hygiene），再自检 harness + gitcred。
+    harness_staged = stage_harness_modules()
+    staging_state = staging_self_check(
+        harness_staged,
+        gitcred_state,
+        capability=bool(GIT_CRED_CAPABILITY),
+        gitcred_configured=gitcred_configured,
+    )
+    print(STAGING_MARKER, json.dumps(staging_state, sort_keys=True), flush=True)
+    if not staging_state["ready"]:
+        print(STAGING_INCOMPLETE_LOG, json.dumps({
+            "missing": staging_state["missing"],
+            "harness_missing": staging_state["harness"]["missing"],
+            "gitcred_ready": staging_state["gitcred"]["ready"],
+        }, sort_keys=True), flush=True)
+    if gitcred_error is not None:
+        raise SystemExit(1)
+    if not staging_state["ready"]:
+        raise SystemExit(1)
     node = ensure_node()
     artifact_state = ensure_artifacts()
     pi_version = ensure_pi(node)
@@ -1089,6 +1124,8 @@ if __name__ == "__main__":
         "ARTIFACTS": artifacts,
         "GIT_CRED_STAGE_ROOTS": [str(r) for r in spec.git_cred_stage_roots],
         "GIT_CRED_CAPABILITY": bool(spec.git_cred_capability),
+        "HARNESS_STAGE_DIR": staging_bundle.STAGE_DIR,
+        "HARNESS_STAGE_SOURCES": staging_bundle.stage_sources(),
     }
     out = body
     for key, value in values.items():
