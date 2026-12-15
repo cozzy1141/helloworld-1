@@ -227,9 +227,9 @@ type Server struct {
 
 	emptyLog sync.Map // 后端名 -> *rateLog，空载拒绝日志限频
 	// fenceRejectLog 记录 FENCE-REJECT 的限频状态，键是 "op\x00name"。
-	// 空载后端被探活方反复 forward 时，同一个 name 的 forward 拒绝会在
-	// 60 秒窗口内刷满日志（问题清单 #48）；按 (op,name) 抑制既能压掉这股
-	// 噪音，又不会把 close/unregister 这类真错误藏起来。
+	// 空载后端被探活方反复 forward 时，同一个 name 的拒绝曾经每 5 秒刷一行
+	// （问题清单 #48）；按 (op,name) 抑制 + 空载快速路径后，只有真 stale
+	// forward 会走到这里，仍保留首条与窗口汇总。
 	fenceRejectLog sync.Map
 	// streamDropLog 记录 RELAY-STREAM-DROP 的限频状态，键是 backend 名。
 	// 只用于 err=<nil> 的“正常关闭但流已作废”这一类：执行端处理完请求
@@ -1643,9 +1643,11 @@ func copyBuf(dst io.Writer, src io.Reader) {
 func (s *Server) handleConn(conn net.Conn, name string, f fence) {
 	defer conn.Close()
 
-	ag := s.agentForFence(name, f)
+	ag, empty := s.agentForFence(name, f)
 	if ag == nil {
-		s.logEmpty(name)
+		if empty {
+			s.logEmpty(name)
+		}
 		refuse(conn)
 		return
 	}
@@ -1700,17 +1702,17 @@ func (s *Server) handleConn(conn net.Conn, name string, f fence) {
 }
 
 // streamDropLogWindow 是 RELAY-STREAM-DROP(err=nil) 的抑制窗口，与
-// fenceRejectLogWindow 保持同一量级：60 秒足够让真故障留痕，又不会把
-// 探活/正常关闭的噪音写满日志。
+// fenceRejectLogWindow 保持同一量级。5 分钟足够让真故障留痕，又不会把
+// 探活/正常关闭的噪音按分钟写满日志（问题清单 #48）。
 //
 // 是变量而非常量，测试用短窗口验证抑制与计数语义。
-var streamDropLogWindow = 60 * time.Second
+var streamDropLogWindow = 5 * time.Minute
 
 // streamDrop 记一条 RELAY-STREAM-DROP。
 //
 // err 非 nil 表示隧道/流真异常，逐条可见，绝不抑制；err 为 nil 是执行端
-// 正常关闭后流被判作废（健康探活、请求结束的常态），按 backend 60 秒窗口
-// 抑制：首条立即记，窗口内只累加，下一次放行时带出“此前 N 次未记录”。
+// 正常关闭后流被判作废（健康探活、请求结束的常态），按 backend 窗口抑制：
+// 首条立即记，窗口内只累加，下一次放行时带出“此前 N 次未记录”。
 func (s *Server) streamDrop(name string, remote net.Addr, err error) {
 	if err != nil {
 		s.cfg.Logf("RELAY-STREAM-DROP backend=%s remote=%s err=%v", name, remote, err)
@@ -1754,10 +1756,17 @@ func (rl *rateLog) note() string {
 	return ""
 }
 
+// emptyLogWindow 是空载拒绝日志的抑制窗口。空载后端会被面板每 5 秒探活
+// 一次，30 秒窗口时 5+ 个空载后端仍能持续刷出每分钟数行。这里延长到 5
+// 分钟：首次空载立即记，之后按 backend 汇总“此前 N 次未记录”。
+//
+// 是变量而非常量，测试用短窗口验证抑制与计数语义。
+var emptyLogWindow = 5 * time.Minute
+
 func (s *Server) logEmpty(name string) {
 	v, _ := s.emptyLog.LoadOrStore(name, &rateLog{})
 	rl := v.(*rateLog)
-	if !rl.allow(time.Now().Unix(), 30*time.Second) {
+	if !rl.allow(time.Now().Unix(), emptyLogWindow) {
 		return
 	}
 	s.cfg.Logf("BACKEND %s 空载（无执行端挂载），拒绝连接%s", name, rl.note())
