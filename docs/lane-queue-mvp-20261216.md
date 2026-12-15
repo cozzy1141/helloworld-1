@@ -150,6 +150,16 @@ tmp=$(mktemp -d)
 ./bridge laneq -db "$tmp/q.db" serve -once
 ```
 
+## 合入后删源分支（队列边界）
+
+lane 队列只负责任务规格与派发状态，不持有 git 工作区，也不在票据完成时自动
+删除远端分支。merge lane 必须在合入提交推送成功后执行
+`bridge branch cleanup -source <branch> -merged-into <ref>`：删除源分支并用
+`ls-remote` 复核不存在（`main`/`master`/`beta`/`backup*`/`live*` 永不删除）。
+常规 lane capability 无 delete 权限时工具返回 `pending-delete-denied`（exit 4），
+按 `docs/merge-branch-cleanup-20261216.md` 在结算报告与 `lane_notify` 上报，
+交控制面清理；不得 force push 或绕过策略。
+
 ## 已知边界（MVP）
 
 - 仓库内没有 codeg 的 prompt-send 客户端，因此本阶段提供 HTTP seam 适配器；
