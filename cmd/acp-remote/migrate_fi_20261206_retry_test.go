@@ -124,11 +124,20 @@ func TestFISurfaceFatalRecoverableDistinguishesCode(t *testing.T) {
 // 旧实现里首次 load 失败即「这条租约作废」，三条冷却租约各烧一轮就到
 // exhausted（conv 3577，251s）。这里把加载阶段预算压到只够一次尝试，
 // 让失败必然落在租约级重试路径上。
+//
+// 时间尺度必须分离：预算=loadTimeout+100ms，失败后剩余 <300ms
+// （takeoverDelay 50ms + minLoadTimeout 200ms），fitsAfter/canAttempt
+// 必然拒绝在同轮内重试/降级，失败落在 LEASE-RETRY 路径——该性质只依赖
+// 参数算术，与调度无关。旧值 250ms/300ms 的问题是总预算与 adapter
+// 启动+initialize 握手同量级：整包负载下握手即可吃掉整个窗口，连第 3
+// 次（本应秒回的）load 都被裁到 i/o timeout，多得一次重试（实测重试=3，
+// 断言 ==2 flake）。1s 级预算给握手留 ~10x 余量，挂起的 load 仍由
+// adapter 的 sleep 5 保证必然超时，断言不变强也不变弱。
 func TestFILoadTimeoutRetriesOnSameLease(t *testing.T) {
-	t.Setenv("BRIDGE_MIGRATE_LOAD_TIMEOUT", "250ms")
-	t.Setenv("BRIDGE_MIGRATE_LOAD_RETRY_TIMEOUT", "250ms")
-	t.Setenv("BRIDGE_MIGRATE_LOAD_DEGRADED_TIMEOUT", "250ms")
-	t.Setenv("BRIDGE_MIGRATE_LOAD_BUDGET", "300ms")
+	t.Setenv("BRIDGE_MIGRATE_LOAD_TIMEOUT", "1s")
+	t.Setenv("BRIDGE_MIGRATE_LOAD_RETRY_TIMEOUT", "1s")
+	t.Setenv("BRIDGE_MIGRATE_LOAD_DEGRADED_TIMEOUT", "1s")
+	t.Setenv("BRIDGE_MIGRATE_LOAD_BUDGET", "1.1s")
 	t.Setenv("BRIDGE_SESSION_MIGRATE_TAKEOVER_DELAY", "50ms")
 	t.Setenv("BRIDGE_SESSION_MIGRATE_LEASE_RETRIES", "3")
 	// 前两次 session/load 不回包（i/o timeout），第三次成功。
