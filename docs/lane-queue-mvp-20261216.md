@@ -25,7 +25,7 @@ lane 队列只保存任务规格，**不保存凭据、不保存会话 transcrip
 | 派发 seam | `internal/lanequeue/dispatcher.go` | `Dispatcher`/`Capacity` 接口、fail-closed 默认实现 |
 | HTTP 适配器 | 同上 | POST JSON、Bearer、`Idempotency-Key`、非 2xx 分类 |
 | 调度器 | 同上 `Engine` | 过期/恢复 → 探容量 → claim → 派发 → 记账 |
-| CLI | `cmd/bridge/laneq.go` | `enqueue` / `list` / `cancel` / `serve` |
+| CLI | `cmd/bridge/laneq.go` | `enqueue` / `list` / `cancel` / `complete` / `serve` |
 | dash | `internal/dash` | 只读 SQLite 视图，不参与调度或写操作 |
 
 SQLite 驱动是 `modernc.org/sqlite`（纯 Go，`CGO_ENABLED=0` 可构建）。写连接使用
@@ -65,6 +65,7 @@ bridge laneq enqueue \
 bridge laneq list -state queued -limit 30
 bridge laneq list -json
 bridge laneq cancel task-20261216-001 -reason 'superseded'
+bridge laneq complete task-20261216-001 -detail 'receipt observed'
 
 # 常驻派发器；默认 fail-closed：没有 URL/token 拒绝启动
 BRIDGE_LANE_DISPATCH_TOKEN=... \
@@ -76,12 +77,22 @@ bridge laneq serve -once -json ...
 ```
 
 `-prompt-file` 读取大任务文本；也可以只写 `-prompt-ref` 让执行端按引用取任务书。
-正文上限 1 MiB。`-prompt` 和 `-prompt-file` 不能同时使用。
+正文上限 1 MiB。`-prompt` 和 `-prompt-file` 不能同时使用。`complete` 用于回执
+尚未自动接线时的显式收敛；它只更新队列票据，不伪造 dispatch 收据。
+
+`serve` 对同一队列文件加单实例锁（`<queue>.serve.lock`）；第二个进程直接退出，
+避免两个 tick 在写 inflight 预留之前重复探测同一个空位。
 
 ## 派发端点契约
 
 `serve` 每 tick 先刷新 router 健康缓存，再用 `CandidatesFor` 找有会话能力且有空槽的
-后端，然后 POST 一个 JSON：
+后端。tick 内按后端维护剩余空槽预算：首个容量快照扣掉已持久化的 inflight 预留，
+每次成功派发（`MarkDispatched`）再递减；可用空位总数是本 tick 的批量上限（`-max-batch` 只是硬顶），
+后端按轮转选择，不再重复使用 `eligible[0]`。派发前会调用 sched 的
+`ReserveInflightMB`（60s TTL），确定失败时释放，unknown 保留到 TTL 以便人工核对。
+选定票据后按 ticket_id 精确 claim，避免 `PeekNext`/`ClaimNext` 之间换票。
+
+然后 POST 一个 JSON：
 
 ```json
 {
@@ -154,9 +165,12 @@ tmp=$(mktemp -d)
 
 - 仓库内没有 codeg 的 prompt-send 客户端，因此本阶段提供 HTTP seam 适配器；
   已有控制面网关可按上面的契约接入，后续可再加原生适配器。
-- 完成回执目前通过 `Store.Complete` 提供，尚未接入 receipt/session 自动回调；
-  MVP 只负责“派发许可/派发记录”。
+- 完成回执通过 `bridge laneq complete` 接线，尚未接入 receipt/session 自动回调；
+  `dispatched` 超过 `-dispatched-ttl`（默认 45m）没有回执会转 `unknown`，并尽量在
+  dispatch 账本追加 unknown 事件；不会自动重发。
 - `unknown` 票据不会自动恢复；需要人工核对账本和端点后，以新的 `dispatch_id` 重新
   入队（或直接更新票据状态）。
-- 队列深度只统计 `queued`；`granted` 由 grant lease 恢复，`dispatched` 由完成回执
-  或人工处理。
+- 队列深度只统计 `queued`；`granted` 由 grant lease 恢复，`dispatched` 由
+  `complete`、回执或 `dispatched-ttl` 转 unknown 收敛。
+- 账本 claim 写入失败仍是 fail-open（只记 warning 后派发）；这是既有边界，改
+  fail-closed 需要单独的兼容性评审。

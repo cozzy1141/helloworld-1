@@ -311,6 +311,27 @@ type Slot struct {
 	Free    int    `json:"free"`
 }
 
+// DefaultInflightTTL is the best-effort reservation window used after a lane
+// ticket is claimed. It matches sched.InflightTTL without importing sched.
+const DefaultInflightTTL = 60 * time.Second
+
+// InflightState is the subset of sched.ColabRuntimeState that lanequeue needs
+// to share the persisted in-flight reservation file with other dispatchers.
+// The methods are implemented by *sched.ColabRuntimeState; keeping the
+// interface local avoids a lanequeue -> sched dependency.
+type InflightState interface {
+	InflightCounts(now time.Time) map[string]int
+	ReserveInflightMB(backend string, ttl time.Duration, now time.Time, estMB int64) error
+	ReleaseInflight(backend string) error
+}
+
+// InflightReserver is implemented by capacity sources that can persist a
+// reservation and release it again when a dispatch definitely did not happen.
+type InflightReserver interface {
+	ReserveInflight(ctx context.Context, backend string, estMB int64) error
+	ReleaseInflight(ctx context.Context, backend string) error
+}
+
 // CapacityRequest describes the ticket whose capacity is being queried.
 type CapacityRequest struct {
 	AgentType        string
@@ -349,6 +370,19 @@ func FreeSessions(h client.Health) int {
 // RouterCapacity adapts internal/router health probing to the queue.
 type RouterCapacity struct {
 	Router *router.Router
+	// Inflight optionally shares the sched in-flight file so a laneq grant is
+	// visible to other admission paths (and to the next laneq tick) before the
+	// execution endpoint has created the session health will report.
+	Inflight InflightState
+	// Now is injectable for tests; nil means time.Now.
+	Now func() time.Time
+}
+
+func (c *RouterCapacity) now() time.Time {
+	if c != nil && c.Now != nil {
+		return c.Now()
+	}
+	return time.Now()
 }
 
 // Refresh invalidates health caches and probes all configured backends once.
@@ -381,6 +415,9 @@ func (c *RouterCapacity) FreeSlots(ctx context.Context, req CapacityRequest) ([]
 			continue
 		}
 		free := FreeSessions(h)
+		if c.Inflight != nil {
+			free -= c.Inflight.InflightCounts(c.now())[b.Name]
+		}
 		if free <= 0 {
 			continue
 		}
@@ -389,22 +426,44 @@ func (c *RouterCapacity) FreeSlots(ctx context.Context, req CapacityRequest) ([]
 	return out, nil
 }
 
+// ReserveInflight records one in-flight slot for a claimed ticket. It is
+// best-effort: callers log the error but must not turn a reservation failure
+// into a double dispatch.
+func (c *RouterCapacity) ReserveInflight(ctx context.Context, backend string, estMB int64) error {
+	if c == nil || c.Inflight == nil {
+		return nil
+	}
+	return c.Inflight.ReserveInflightMB(backend, DefaultInflightTTL, c.now(), estMB)
+}
+
+// ReleaseInflight removes one earlier reservation after a definite failure.
+func (c *RouterCapacity) ReleaseInflight(ctx context.Context, backend string) error {
+	if c == nil || c.Inflight == nil {
+		return nil
+	}
+	return c.Inflight.ReleaseInflight(backend)
+}
+
 // Engine drives the queue: recover/expire, probe capacity, claim, dispatch.
 type Engine struct {
-	Store        *Store
-	Dispatcher   Dispatcher
-	Capacity     Capacity
-	LeaseTTL     time.Duration
-	RetryBackoff time.Duration
-	MaxAttempts  int
-	MaxBatch     int
-	Now          func() time.Time
+	Store      *Store
+	Dispatcher Dispatcher
+	Capacity   Capacity
+	// Reserver optionally overrides capacity-provided in-flight reservation.
+	Reserver      InflightReserver
+	LeaseTTL      time.Duration
+	DispatchedTTL time.Duration
+	RetryBackoff  time.Duration
+	MaxAttempts   int
+	MaxBatch      int
+	Now           func() time.Time
 }
 
 // TickResult summarizes one dispatcher tick.
 type TickResult struct {
 	TS         int64    `json:"ts_ms"`
 	Expired    int      `json:"expired"`
+	Reclaimed  int      `json:"reclaimed"`
 	Recovered  int      `json:"recovered"`
 	FreeSlots  int      `json:"free_slots"`
 	Attempted  int      `json:"attempted"`
@@ -426,6 +485,23 @@ func (e *Engine) leaseTTL() time.Duration {
 		return e.LeaseTTL
 	}
 	return DefaultGrantLease
+}
+
+func (e *Engine) dispatchedTTL() time.Duration {
+	if e.DispatchedTTL > 0 {
+		return e.DispatchedTTL
+	}
+	return DefaultDispatchedTTL
+}
+
+func (e *Engine) reserver() InflightReserver {
+	if e.Reserver != nil {
+		return e.Reserver
+	}
+	if r, ok := e.Capacity.(InflightReserver); ok {
+		return r
+	}
+	return nil
 }
 
 func (e *Engine) retryBackoff() time.Duration {
@@ -462,6 +538,11 @@ func (e *Engine) Tick(ctx context.Context) (TickResult, error) {
 		return res, err
 	}
 	res.Expired = len(expired)
+	reclaimed, err := e.Store.RecoverStaleDispatched(ctx, e.dispatchedTTL())
+	if err != nil {
+		return res, err
+	}
+	res.Reclaimed = len(reclaimed)
 	rec, err := e.Store.RecoverStale(ctx, e.leaseTTL())
 	if err != nil {
 		return res, err
@@ -490,6 +571,14 @@ func (e *Engine) Tick(ctx context.Context) (TickResult, error) {
 	}
 
 	ledger := e.Store.LedgerPath()
+	reserver := e.reserver()
+	// remaining is this tick's per-backend budget. The first health snapshot
+	// for a backend sets the budget; successful claims decrement it. A later
+	// capacity snapshot may already subtract the reservation we just wrote, so
+	// take the smaller value instead of double-counting it.
+	remaining := map[string]int{}
+	seen := map[string]bool{}
+	cursor := 0
 	for attempted := 0; attempted < e.maxBatch(); attempted++ {
 		if ctx.Err() != nil {
 			break
@@ -511,6 +600,7 @@ func (e *Engine) Tick(ctx context.Context) (TickResult, error) {
 			break
 		}
 		eligible := make([]Slot, 0, len(slots))
+		freeTotal := 0
 		for _, sl := range slots {
 			if sl.Free <= 0 {
 				continue
@@ -518,11 +608,19 @@ func (e *Engine) Tick(ctx context.Context) (TickResult, error) {
 			if next.RequestedBackend != "" && sl.Backend != next.RequestedBackend {
 				continue
 			}
-			eligible = append(eligible, sl)
-		}
-		freeTotal := 0
-		for _, sl := range eligible {
-			freeTotal += sl.Free
+			if !seen[sl.Backend] {
+				seen[sl.Backend] = true
+				remaining[sl.Backend] = sl.Free
+			} else if sl.Free < remaining[sl.Backend] {
+				// The capacity source already folded in a reservation made
+				// by this tick; never let the budget exceed the fresh view.
+				remaining[sl.Backend] = sl.Free
+			}
+			if remaining[sl.Backend] <= 0 {
+				continue
+			}
+			eligible = append(eligible, Slot{Backend: sl.Backend, Free: remaining[sl.Backend]})
+			freeTotal += remaining[sl.Backend]
 		}
 		if freeTotal > res.FreeSlots {
 			res.FreeSlots = freeTotal
@@ -530,25 +628,27 @@ func (e *Engine) Tick(ctx context.Context) (TickResult, error) {
 		if len(eligible) == 0 {
 			break
 		}
-		t, err := e.Store.ClaimNext(ctx)
+		// Claim the exact ticket whose capacity we just checked. ClaimNext
+		// could hand us a different ticket after PeekNext, making the slot
+		// decision describe the wrong agent/estimation.
+		t, err := e.Store.ClaimTicket(ctx, next.TicketID)
 		if err != nil {
 			return res, err
 		}
 		if t == nil {
-			break
+			continue // another dispatcher won the race; re-peek
 		}
 		res.Attempted++
-		slot := eligible[0]
-		// A concurrent claimer could hand us a different ticket; re-check its
-		// requested backend against the slot.
-		if t.RequestedBackend != "" && slot.Backend != t.RequestedBackend {
-			_, err = e.Store.Requeue(ctx, t.TicketID, "capacity order changed; requeued", 0, false)
-			if err != nil {
+		if t.AgentType != next.AgentType || t.WorkingDir != next.WorkingDir ||
+			t.EstMB != next.EstMB || t.RequestedBackend != next.RequestedBackend {
+			if _, err := e.Store.Requeue(ctx, t.TicketID, "ticket changed after claim; requeued", 0, false); err != nil {
 				return res, err
 			}
 			res.Requeued++
 			continue
 		}
+		slot, nextCursor := pickSlot(eligible, cursor)
+		cursor = nextCursor
 		token := randomToken()
 		claimRes, claimErr := dispatch.Claim(ledger, dispatch.ClaimRequest{
 			DispatchID: t.DispatchID, ClaimToken: token, Agent: t.AgentType,
@@ -569,6 +669,15 @@ func (e *Engine) Tick(ctx context.Context) (TickResult, error) {
 			continue
 		}
 
+		reserved := false
+		if reserver != nil {
+			if rerr := reserver.ReserveInflight(ctx, slot.Backend, t.EstMB); rerr != nil {
+				res.Errors = append(res.Errors, "inflight reserve warning: "+rerr.Error())
+			} else {
+				reserved = true
+			}
+		}
+
 		result, derr := disp.Dispatch(ctx, Request{
 			TicketID: t.TicketID, DispatchID: t.DispatchID, ClaimToken: token,
 			AgentType: t.AgentType, WorkingDir: t.WorkingDir, PromptRef: t.PromptRef,
@@ -585,6 +694,13 @@ func (e *Engine) Tick(ctx context.Context) (TickResult, error) {
 			if errors.As(derr, &rl) {
 				if rl.RetryAfter > 0 {
 					backoff = rl.RetryAfter
+				}
+			}
+			if !unknown && reserved {
+				// A definite failure did not consume the slot; unknown may
+				// still be running and is left to the reservation TTL.
+				if rerr := reserver.ReleaseInflight(ctx, slot.Backend); rerr != nil {
+					res.Errors = append(res.Errors, "inflight release warning: "+rerr.Error())
 				}
 			}
 			if unknown {
@@ -635,9 +751,22 @@ func (e *Engine) Tick(ctx context.Context) (TickResult, error) {
 			res.Errors = append(res.Errors, "mark dispatched failed: "+merr.Error())
 			break
 		}
+		remaining[slot.Backend]--
 		res.Dispatched = append(res.Dispatched, updated)
 	}
 	return res, nil
+}
+
+// pickSlot rotates through the eligible backends so one tick does not keep
+// selecting eligible[0] (the ROOTFIX-L3FIX5 batch-sharding failure).
+func pickSlot(eligible []Slot, cursor int) (Slot, int) {
+	if len(eligible) == 0 {
+		return Slot{}, 0
+	}
+	if cursor < 0 || cursor >= len(eligible) {
+		cursor = 0
+	}
+	return eligible[cursor], (cursor + 1) % len(eligible)
 }
 
 // Run ticks immediately then on interval until ctx is cancelled.
