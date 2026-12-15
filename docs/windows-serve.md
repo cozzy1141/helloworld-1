@@ -222,6 +222,8 @@ make windows-dist VERSION=windows-v1.2.3
 - 资产名固定 `bridge-windows-<arch>.exe`，校验和是同名 `.sha256`
   （首字段为 sha256）。默认分发镜像 `https://code.stickland.top/dl/` 是 flat
   地址（不带 release tag 路径）；仓库没有 GitHub release。
+- 公开仓 release 同步（tag 触发）与 GHCR 公开镜像的 CI 口径见
+  `docs/bridge-release-ci.md`（CNB 主链路 + `scripts/sync-bridge-release.sh`）。
 - CI 模板：`.github/workflows/windows-build.yml`（main push 只出 amd64，
   `VERSION=7 位短 SHA`；`workflow_dispatch` / `windows-v*` tag 出
   amd64+arm64）与 `.cnb.yml` 的 `windows-exe-main-push` / 手动触发
