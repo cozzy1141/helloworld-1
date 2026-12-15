@@ -867,7 +867,7 @@ func summarizeColabPool(cards []Backend) *ColabPoolSummary {
 		}
 		s.Online++
 		s.Load1 += b.Load1
-		s.Sessions += b.Sessions
+		s.Sessions += registryCardSessions(&b)
 		s.Active += b.Active
 		s.MaxSessions += b.MaxSessions
 		s.MaxJobs += b.MaxJobs
@@ -879,7 +879,7 @@ func summarizeColabPool(cards []Backend) *ColabPoolSummary {
 	if best >= 0 {
 		s.IdleBackend = cards[best].Name
 		s.IdleLoad1 = cards[best].Load1
-		s.IdleSessions = cards[best].Sessions
+		s.IdleSessions = registryCardSessions(&cards[best])
 	}
 	return s
 }

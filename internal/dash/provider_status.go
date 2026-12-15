@@ -318,6 +318,7 @@ func loadProviderStatusesDirs(dirs []string) []ProviderStatus {
 				st.Backends[i].Name = strings.TrimSpace(st.Backends[i].Name)
 				st.Backends[i].State = strings.ToLower(strings.TrimSpace(st.Backends[i].State))
 			}
+			st.Backends = dedupeProviderBackends(st.Backends)
 			key := strings.ToLower(st.Provider)
 			if prev, ok := byProvider[key]; ok {
 				// 同名 provider 多目录并存：updated_at 更新者胜；同时间靠前目录优先。
@@ -338,6 +339,54 @@ func loadProviderStatusesDirs(dirs []string) []ProviderStatus {
 		out = append(out, byProvider[key])
 	}
 	return out
+}
+
+// dedupeProviderBackends 在单份 provider 文件内按名字去重：同名历史条目
+// 可能重复出现（旧离线记录在前、真实在线条目在后）。保留顺序稳定，只在
+// 同名时留质量分高者（同分后出现者胜，与概览聚合一致），避免离线历史条目
+// 把 discovery 卡与租约 overlay 的会话信号压成 0。
+func dedupeProviderBackends(backends []ProviderBackendStatus) []ProviderBackendStatus {
+	if len(backends) < 2 {
+		return backends
+	}
+	out := make([]ProviderBackendStatus, 0, len(backends))
+	idx := make(map[string]int, len(backends))
+	for _, b := range backends {
+		key := strings.ToLower(strings.TrimSpace(b.Name))
+		if key == "" {
+			out = append(out, b)
+			continue
+		}
+		if pos, ok := idx[key]; ok {
+			if providerBackendScore(b) >= providerBackendScore(out[pos]) {
+				out[pos] = b
+			}
+			continue
+		}
+		idx[key] = len(out)
+		out = append(out, b)
+	}
+	return out
+}
+
+// providerBackendScore 给同名 provider 条目打分：健康在线 > 离线，带
+// registry 会话信号与已知上限者优先。sessions.active 是占用槽数口径。
+func providerBackendScore(b ProviderBackendStatus) int {
+	score := 0
+	state := strings.ToLower(strings.TrimSpace(b.State))
+	if b.HealthOK {
+		score += 8
+	}
+	if state != "offline" && state != "" {
+		score += 4
+	}
+	if b.Sessions.Active > 0 {
+		score += 2
+	}
+	if b.Sessions.MaxKnown() {
+		score += 1
+	}
+	return score
 }
 
 // normalizeProviderKind 把 kind 归一到 resident|leased；契约字段缺失时按

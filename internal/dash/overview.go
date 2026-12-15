@@ -13,14 +13,17 @@ import (
 //     不能只看到 backends.json 里的设备卡；
 //   - 任一池有探活失败的卡片时显式标 Incomplete，不能把未知容量静默当 0。
 //
-// 会话权威口径：执行端 /v1/health 的 sessions（当前占用会话槽的活跃会话数，
-// 上限 max_sessions 为执行端按 BRIDGE_SESSION_MEM_MB 现算的有效上限）。
-// exec 任务槽 active/max_jobs 是另一条口径，二者分开累计、不混算。
+// 会话权威口径：session registry 的占用槽数，即执行端 /v1/health 的
+// sessions（上限 max_sessions 为执行端按 BRIDGE_SESSION_MEM_MB 现算的
+// 有效上限）。exec 任务槽 health.active 是另一条口径（只数 exec 子进程，
+// 不计 ACP pi-remote 会话槽），二者分开累计、绝不混算。卡片 sessions 为 0
+// 但带有 registry 派生的 free_sessions（free = max - 已占槽）时，按
+// max-free 兜底反推占用（见 registryCardSessions）。
 // local 卡片的 sessions 来自本地活租约，max_sessions 来自调度策略
 // max_local_cli，这是本地合成健康检查的唯一等价口径。
 // /v1/health.resumable_sessions 含冻结/排队但仍保留的会话，不占当前槽位，
 // 不用作概览的“会话占用”分母/分子。
-const overviewSessionScope = "executor /v1/health sessions（活跃会话槽，动态上限取 max_sessions）；exec active/max_jobs 单列，不与会话混算"
+const overviewSessionScope = "session registry 占用（health sessions，动态上限取 max_sessions，缺失时 max-free_sessions 兜底）；exec active/max_jobs 单列，不与会话混算"
 
 const (
 	OverviewPoolColab  = "colab"
@@ -86,7 +89,8 @@ type OverviewSummary struct {
 // 入参必须已经叠加了隐藏标记与删除任务（Snapshot() 在读取时叠加）：
 //   - Hidden 卡不进入任何计数（与卡片列表默认视图一致）；
 //   - DeviceOp.state=="deleted" 的卡也不再进入（卡片列表 6 秒后移除它）；
-//   - 同一 URL（忽略大小写与末尾斜杠）只算一次，后出现的别名跳过；
+//   - 同 URL（忽略大小写与末尾斜杠）或同名只算一次：按质量分选代表卡
+//     （在线/provider_status/新鲜探活 > 离线历史），其余计 Deduplicated；
 //   - 每张卡只归属一个池，保证总计恒等于四池拆分之和。
 //
 // 探活失败（OK=false，包括 503/超时/连接拒绝/画像不可用）的卡不计入
@@ -106,7 +110,20 @@ func aggregateOverview(backends []Backend) *OverviewSummary {
 		})
 	}
 
-	seenURL := make(map[string]bool, len(backends))
+	// 去重别名：同一后端的历史卡可能在列表里出现任意多次（同 URL 的旧
+	// backends.json 卡、同名的 provider/discovery 卡、落盘历史展开的卡）。
+	// 只按 URL 先到先得会让排在最前面的离线历史卡把真实在线卡（同 URL 或
+	// 空 URL 的 no_port 卡）压掉，整池显示 0 在线、会话 0。故先按
+	// URL+名字选代表卡：质量分高者胜（在线/provider_status 事实/新鲜探活
+	// 优先于离线历史画像），同分后出现者胜（Refresh 把租约/provider 卡
+	// 追加在传统卡之后）；其余同名/同 URL 卡只计 Deduplicated，不进计数。
+	type overviewRep struct {
+		card    *Backend
+		deduped int
+	}
+	reps := make([]*overviewRep, 0, len(backends))
+	byURL := make(map[string]int)
+	byName := make(map[string]int)
 	for i := range backends {
 		b := &backends[i]
 		if b.Hidden {
@@ -116,17 +133,55 @@ func aggregateOverview(backends []Backend) *OverviewSummary {
 		if b.DeviceOp != nil && b.DeviceOp.State == "deleted" {
 			continue
 		}
+		nameKey := strings.ToLower(strings.TrimSpace(b.Name))
+		urlKey := overviewURLKey(b.URL)
+		idx, found := -1, false
+		if urlKey != "" {
+			idx, found = byURL[urlKey]
+		}
+		if !found && nameKey != "" {
+			idx, found = byName[nameKey]
+		}
+		if !found {
+			idx = len(reps)
+			reps = append(reps, &overviewRep{card: b})
+			if urlKey != "" {
+				byURL[urlKey] = idx
+			}
+			if nameKey != "" {
+				byName[nameKey] = idx
+			}
+			continue
+		}
+		rep := reps[idx]
+		rep.deduped++
+		if overviewCardScore(b) >= overviewCardScore(rep.card) {
+			// 新代表替换旧卡：旧键若仍指向本代表且与新键不同，先注销，
+			// 免得旧 URL/旧名字把无关卡误判成这张卡的别名。
+			oldName := strings.ToLower(strings.TrimSpace(rep.card.Name))
+			oldURL := overviewURLKey(rep.card.URL)
+			if oldURL != "" && oldURL != urlKey && byURL[oldURL] == idx {
+				delete(byURL, oldURL)
+			}
+			if oldName != "" && oldName != nameKey && byName[oldName] == idx {
+				delete(byName, oldName)
+			}
+			rep.card = b
+			if urlKey != "" {
+				byURL[urlKey] = idx
+			}
+			if nameKey != "" {
+				byName[nameKey] = idx
+			}
+		}
+	}
+
+	for _, rep := range reps {
+		b := rep.card
 		pool := overviewPoolOf(b)
 		p := &ov.Pools[poolIdx[pool]]
-		key := overviewURLKey(b.URL)
-		if key != "" {
-			if seenURL[key] {
-				ov.Deduplicated++
-				p.Deduplicated++
-				continue
-			}
-			seenURL[key] = true
-		}
+		p.Deduplicated += rep.deduped
+		ov.Deduplicated += rep.deduped
 
 		p.Total++
 		if !b.OK {
@@ -138,7 +193,7 @@ func aggregateOverview(backends []Backend) *OverviewSummary {
 		p.Online++
 		p.Active += b.Active
 		p.MaxJobs += b.MaxJobs
-		p.Sessions += b.Sessions
+		p.Sessions += registryCardSessions(b)
 		p.MaxSessions += b.MaxSessions
 		if b.MaxSessionsUnknown {
 			p.MaxSessionsUnknown = true
@@ -177,6 +232,50 @@ func aggregateOverview(backends []Backend) *OverviewSummary {
 		}
 	}
 	return ov
+}
+
+// overviewCardScore 给去重代表卡打分：分高者留作计数口径。在线与否是
+// 第一维度（离线历史卡不得代表在线事实），其次是事实来源质量与是否
+// 带 registry 会话信号；ProfileStale 的旧画像垫底。
+func overviewCardScore(b *Backend) int {
+	score := 0
+	if b == nil {
+		return 0
+	}
+	if b.OK {
+		score += 16
+	}
+	if b.OnlineSource == "provider_status" {
+		score += 8
+	}
+	if b.ProbeOK {
+		score += 4
+	}
+	if !b.ProfileStale {
+		score += 2
+	}
+	if registryCardSessions(b) > 0 {
+		score += 1
+	}
+	return score
+}
+
+// registryCardSessions 返回一张卡的会话占用（session registry 口径）。
+// 首选执行端/provider 直接上报的占用槽数 sessions；为 0 但 registry 派生
+// 的 free_sessions 与 max_sessions 同时在场且 free < max 时，按 max-free
+// 兜底反推（free 由执行端按 registry 计数算出，见 server free_sessions）。
+// health.active（exec 任务槽）在此永不参与：它不数 ACP 会话槽位。
+func registryCardSessions(b *Backend) int64 {
+	if b == nil {
+		return 0
+	}
+	if b.Sessions > 0 {
+		return b.Sessions
+	}
+	if b.MaxSessions > 0 && b.FreeSessions > 0 && b.FreeSessions < b.MaxSessions {
+		return int64(b.MaxSessions - b.FreeSessions)
+	}
+	return 0
 }
 
 // overviewURLKey 归一化用于别名去重的 URL：同 URL 只算一次。
