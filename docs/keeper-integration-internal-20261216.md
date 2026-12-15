@@ -242,7 +242,14 @@ $ git ls-remote origin refs/heads/beta refs/heads/main
 
 调查期间观察到 `beta` 由 `0037a6836293e1ce7ee80c4c5752295c625deb59` 前进到 `5743d0325a6fce5bff6d6edd5fddf7b0538687bb`（合并 laneq MVP）；本报告已基于新头重跑测试。
 
-> 推送后的分支头验证：见本分支最终提交后的 `git ls-remote origin refs/heads/fix/bridge-keeper-integration-internal-20261216` 输出（由交付消息/收件箱记录粘贴）；文档提交本身会使头继续前进，最终以远端 `ls-remote` 为准，不以本地 ref 代替。
+推送后（2026-12-15T21:29Z）实测：
+
+```text
+$ git ls-remote origin refs/heads/fix/bridge-keeper-integration-internal-20261216
+3b0144e251a28daedafb65354e57aa224ee09ff2	refs/heads/fix/bridge-keeper-integration-internal-20261216
+```
+
+该次远端头与本地提交 `3b0144e` 一致，确认报告已落分支。本次追加验证段落后会再产生一个文档提交，分支头会继续前进；最终头以推送后的 `ls-remote` 和交付记录为准，不以本地 ref 代替。
 
 ## 8. 新问题
 
