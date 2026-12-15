@@ -219,6 +219,10 @@ func LoadColabRuntimeStateFromSources(sources []LeaseSource, controlPath, health
 	return s
 }
 
+// Reload 从状态文件刷新租约/控制/健康快照（HealthPath 为空时保持内存
+// 健康账本不变，供测试注入）。迁移选路需要看到其他进程刚写入的冷却。
+func (s *ColabRuntimeState) Reload() { s.reload() }
+
 func (s *ColabRuntimeState) reload() {
 	if s == nil {
 		return
