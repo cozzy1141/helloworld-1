@@ -115,4 +115,15 @@ docker run --rm --name "$CTR" --user 0:0 --entrypoint sh "$CONTROL_IMAGE" -c '
     || { echo "acp-remote --help exited non-zero" >&2; exit 1; }
 ' || fail "acp-remote is missing the dispatch switch or is not runnable"
 
+echo "== 10. git present (cred-broker push needs it at runtime) =="
+# CRED-CONTROL-IMAGE-1838: the transitional broker image carried git only by
+# hand (bridge-control-git:sha-37f345c-git). The formal control stage must
+# apk-install git and smoke it at build time; assert the built image runs it
+# so a regression fails here instead of at broker-push time. Static pin:
+# deploy/test_dockerfile_control_git.py.
+docker run --rm --name "$CTR" --user 0:0 --entrypoint sh "$CONTROL_IMAGE" -c '
+  set -e
+  git --version
+' || fail "git missing or not runnable in control image (broker push needs it)"
+
 echo "CONTROL-CRED-SMOKE-OK: $CONTROL_IMAGE"
