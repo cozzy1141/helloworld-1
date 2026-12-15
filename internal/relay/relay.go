@@ -1705,8 +1705,23 @@ func (s *Server) handleConn(conn net.Conn, name string, f fence) {
 // fenceRejectLogWindow 保持同一量级。5 分钟足够让真故障留痕，又不会把
 // 探活/正常关闭的噪音按分钟写满日志（问题清单 #48）。
 //
-// 是变量而非常量，测试用短窗口验证抑制与计数语义。
-var streamDropLogWindow = 5 * time.Minute
+// 是变量而非常量，测试用短窗口验证抑制与计数语义。用 atomic 保存：
+// 服务 goroutine 在读写，本变量曾在测试赋值与 logEmpty 读取间构成数据竞争。
+var streamDropLogWindowNanos atomic.Int64
+
+func streamDropLogWindow() time.Duration {
+	return time.Duration(streamDropLogWindowNanos.Load())
+}
+
+func setStreamDropLogWindow(d time.Duration) {
+	streamDropLogWindowNanos.Store(int64(d))
+}
+
+func init() {
+	setStreamDropLogWindow(5 * time.Minute)
+	setEmptyLogWindow(5 * time.Minute)
+	setFenceRejectLogWindow(5 * time.Minute)
+}
 
 // streamDrop 记一条 RELAY-STREAM-DROP。
 //
@@ -1720,7 +1735,7 @@ func (s *Server) streamDrop(name string, remote net.Addr, err error) {
 	}
 	v, _ := s.streamDropLog.LoadOrStore(name, &rateLog{})
 	rl := v.(*rateLog)
-	if !rl.allow(time.Now().Unix(), streamDropLogWindow) {
+	if !rl.allow(time.Now().Unix(), streamDropLogWindow()) {
 		return
 	}
 	s.cfg.Logf("RELAY-STREAM-DROP backend=%s remote=%s err=%v%s", name, remote, err, rl.note())
@@ -1760,13 +1775,21 @@ func (rl *rateLog) note() string {
 // 一次，30 秒窗口时 5+ 个空载后端仍能持续刷出每分钟数行。这里延长到 5
 // 分钟：首次空载立即记，之后按 backend 汇总“此前 N 次未记录”。
 //
-// 是变量而非常量，测试用短窗口验证抑制与计数语义。
-var emptyLogWindow = 5 * time.Minute
+// 是变量而非常量，测试用短窗口验证抑制与计数语义。用 atomic 保存（同 streamDropLogWindow）。
+var emptyLogWindowNanos atomic.Int64
+
+func emptyLogWindow() time.Duration {
+	return time.Duration(emptyLogWindowNanos.Load())
+}
+
+func setEmptyLogWindow(d time.Duration) {
+	emptyLogWindowNanos.Store(int64(d))
+}
 
 func (s *Server) logEmpty(name string) {
 	v, _ := s.emptyLog.LoadOrStore(name, &rateLog{})
 	rl := v.(*rateLog)
-	if !rl.allow(time.Now().Unix(), emptyLogWindow) {
+	if !rl.allow(time.Now().Unix(), emptyLogWindow()) {
 		return
 	}
 	s.cfg.Logf("BACKEND %s 空载（无执行端挂载），拒绝连接%s", name, rl.note())

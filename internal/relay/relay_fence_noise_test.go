@@ -13,10 +13,14 @@ import (
 // FENCE-REJECT 逐条记录。空载不是 fencing 冲突，必须快速 503，且不能记
 // FENCE-REJECT / RELAY-STREAM-DROP。
 func TestEmptyBackendProbesDoNotLookLikeFenceRejects(t *testing.T) {
-	oldEmpty, oldFence, oldDrop := emptyLogWindow, fenceRejectLogWindow, streamDropLogWindow
-	emptyLogWindow, fenceRejectLogWindow, streamDropLogWindow = time.Minute, time.Minute, time.Minute
+	oldEmpty, oldFence, oldDrop := emptyLogWindow(), fenceRejectLogWindow(), streamDropLogWindow()
+	setEmptyLogWindow(time.Minute)
+	setFenceRejectLogWindow(time.Minute)
+	setStreamDropLogWindow(time.Minute)
 	t.Cleanup(func() {
-		emptyLogWindow, fenceRejectLogWindow, streamDropLogWindow = oldEmpty, oldFence, oldDrop
+		setEmptyLogWindow(oldEmpty)
+		setFenceRejectLogWindow(oldFence)
+		setStreamDropLogWindow(oldDrop)
 	})
 
 	f := newFixture(t, Config{})
@@ -42,9 +46,9 @@ func TestEmptyBackendProbesDoNotLookLikeFenceRejects(t *testing.T) {
 // 空载日志窗口内聚合，窗口过期才再记一条并带出抑制计数。5 个空载 backend
 // 持续探活时，日志量从每 backend 每分钟数行降到每 backend 每窗口一行。
 func TestEmptyLogAggregatesCountPerBackend(t *testing.T) {
-	oldWindow := emptyLogWindow
-	emptyLogWindow = 60 * time.Second
-	t.Cleanup(func() { emptyLogWindow = oldWindow })
+	oldWindow := emptyLogWindow()
+	setEmptyLogWindow(60 * time.Second)
+	t.Cleanup(func() { setEmptyLogWindow(oldWindow) })
 
 	f := newFixture(t, Config{})
 	for i := 0; i < 20; i++ {
@@ -81,9 +85,9 @@ func TestEmptyLogAggregatesCountPerBackend(t *testing.T) {
 // accept 时恰好没持有者、随后执行端注册上来：零 fence 表示“没有快照”，
 // 应使用当前持有者转发，而不是把自己伪装成 stale holder 记 FENCE-REJECT。
 func TestZeroFenceAdoptsCurrentHolder(t *testing.T) {
-	oldWindow := fenceRejectLogWindow
-	fenceRejectLogWindow = time.Minute
-	t.Cleanup(func() { fenceRejectLogWindow = oldWindow })
+	oldWindow := fenceRejectLogWindow()
+	setFenceRejectLogWindow(time.Minute)
+	t.Cleanup(func() { setFenceRejectLogWindow(oldWindow) })
 
 	f := newFixture(t, Config{})
 	f.executor(echoHandler())
