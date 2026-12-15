@@ -287,6 +287,147 @@ func TestWithGatewayRetrySettings(t *testing.T) {
 	}
 }
 
+// thinkingLevelMap 的 "none" 会被 pi 发成 reasoning_effort=none 并被网关 400
+// （muse-ember-1.1-free 实测，supported values 不含 none）。下发前必须钳制为 null，
+// pi 据此隐藏 off 档并把 off 请求钳到 minimal，或直接省略参数。
+func TestSanitizeNoneThinkingLevelMap(t *testing.T) {
+	raw := []byte(`{
+  "providers": {
+    "gptload": {
+      "baseUrl": "https://example.invalid/v1",
+      "api": "openai-completions",
+      "apiKey": "k",
+      "cacheRetention": "none",
+      "models": [
+        {"id": "muse-ember-1.1-free", "reasoning": true, "contextWindow": 256000,
+         "thinkingLevelMap": {"off": "none", "xhigh": "xhigh", "max": "max"},
+         "samplingParams": {"reasoning_effort": "none", "temperature": 0.5}},
+        {"id": "deepseek-v4.1-flash", "reasoning": true,
+         "thinkingLevelMap": {"off": "none", "max": "max"}},
+        {"id": "hy-4-flash", "reasoning": false,
+         "thinkingLevelMap": {"max": null, "off": "None", "xhigh": null}},
+        {"id": "subq-savant-1.4-free"}
+      ],
+      "modelOverrides": {
+        "some-model": {"thinkingLevelMap": {"off": " none "}}
+      }
+    }
+  }
+}`)
+	got, ok := SanitizeNoneThinkingLevelMap(raw)
+	if !ok {
+		t.Fatal("含 thinkingLevelMap none 时应补丁")
+	}
+	var doc struct {
+		Providers map[string]struct {
+			CacheRetention string `json:"cacheRetention"`
+			Models         []struct {
+				ID               string             `json:"id"`
+				ContextWindow    int                `json:"contextWindow"`
+				ThinkingLevelMap map[string]*string `json:"thinkingLevelMap"`
+				SamplingParams   map[string]any     `json:"samplingParams"`
+			} `json:"models"`
+			ModelOverrides map[string]struct {
+				ThinkingLevelMap map[string]*string `json:"thinkingLevelMap"`
+			} `json:"modelOverrides"`
+		} `json:"providers"`
+	}
+	if err := json.Unmarshal(got, &doc); err != nil {
+		t.Fatalf("补丁后不是合法 JSON: %v\n%s", err, got)
+	}
+	p := doc.Providers["gptload"]
+	// 与 reasoning 无关的 "none"（cacheRetention）不应被误伤。
+	if p.CacheRetention != "none" {
+		t.Fatalf("cacheRetention 被误伤: %q", p.CacheRetention)
+	}
+	byID := map[string]int{}
+	for i, m := range p.Models {
+		byID[m.ID] = i
+		for level, v := range m.ThinkingLevelMap {
+			if v != nil && strings.EqualFold(strings.TrimSpace(*v), "none") {
+				t.Fatalf("模型 %s thinkingLevelMap[%s] 仍为 none", m.ID, level)
+			}
+		}
+	}
+	ember := p.Models[byID["muse-ember-1.1-free"]]
+	if v, present := ember.ThinkingLevelMap["off"]; !present || v != nil {
+		t.Fatalf("ember off 应为 null（隐藏 off 档，请求钳到 minimal）: present=%v v=%v", present, v)
+	}
+	if ember.ThinkingLevelMap["max"] == nil || *ember.ThinkingLevelMap["max"] != "max" {
+		t.Fatalf("ember max 被改动: %v", ember.ThinkingLevelMap["max"])
+	}
+	if ember.ContextWindow != 256000 {
+		t.Fatalf("contextWindow 被改坏: %d", ember.ContextWindow)
+	}
+	if _, present := ember.SamplingParams["reasoning_effort"]; present {
+		t.Fatalf("samplingParams.reasoning_effort=none 应删除: %v", ember.SamplingParams)
+	}
+	if ov := p.ModelOverrides["some-model"].ThinkingLevelMap["off"]; ov != nil {
+		t.Fatalf("modelOverrides off 应为 null: %v", ov)
+	}
+	// 幂等：再钳一次不改。
+	again, ok := SanitizeNoneThinkingLevelMap(got)
+	if ok || string(again) != string(got) {
+		t.Fatalf("幂等失败: ok=%v\n%s", ok, again)
+	}
+	// 无 none：原样返回。
+	clean := []byte(`{"providers":{"gptload":{"models":[{"id":"m","thinkingLevelMap":{"off":null,"max":"max"}}]}}}`)
+	if got, ok := SanitizeNoneThinkingLevelMap(clean); ok || string(got) != string(clean) {
+		t.Fatalf("无 none 不应改: ok=%v %s", ok, got)
+	}
+	// 非 JSON / 非对象：原样返回，绝不改坏。
+	for _, src := range []string{"not json", "[]", ""} {
+		if got, ok := SanitizeNoneThinkingLevelMap([]byte(src)); ok || string(got) != src {
+			t.Fatalf("%q 不应被改: ok=%v %s", src, ok, got)
+		}
+	}
+}
+
+// Sync 推到租约的 models.json 必须已钳制 none，且重复 Sync 不重复推送。
+func TestSyncSanitizesNoneThinkingLevelMap(t *testing.T) {
+	c, root, agentDir := testEnv(t)
+	ctx := context.Background()
+	remoteDir := filepath.Join(root, ".pi", "agent")
+	fixture := []byte(`{"providers":{"gptload":{"models":[{"id":"muse-ember-1.1-free","reasoning":true,"thinkingLevelMap":{"off":"none","max":"max"}}]}}}`)
+	if err := os.WriteFile(filepath.Join(agentDir, "models.json"), fixture, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var logs []string
+	logf := func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+	Sync(ctx, c, remoteDir, logf)
+	got, err := c.GetFile(ctx, remoteDir+"/models.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(got), `"none"`) {
+		t.Fatalf("远端 models.json 仍含 none: %s", got)
+	}
+	var doc struct {
+		Providers map[string]struct {
+			Models []struct {
+				ThinkingLevelMap map[string]*string `json:"thinkingLevelMap"`
+			} `json:"models"`
+		} `json:"providers"`
+	}
+	if err := json.Unmarshal(got, &doc); err != nil {
+		t.Fatalf("远端 models.json 不是合法 JSON: %v", err)
+	}
+	if v, present := doc.Providers["gptload"].Models[0].ThinkingLevelMap["off"]; !present || v != nil {
+		t.Fatalf("远端 off 应为 null: present=%v", present)
+	}
+	before := len(logs)
+	Sync(ctx, c, remoteDir, logf)
+	got2, err := c.GetFile(ctx, remoteDir+"/models.json")
+	if err != nil || string(got2) != string(got) {
+		t.Fatalf("重复 Sync 改动了内容: %q %v", got2, err)
+	}
+	for _, l := range logs[before:] {
+		if strings.Contains(l, "AUTH-PUSH models.json") {
+			t.Fatalf("内容一致时不应重复推送: %v", logs[before:])
+		}
+	}
+}
+
 // L4：Sync 推给租约的 settings.json 自带 retry 预算，且重复 Sync 不会叠加。
 func TestSyncInjectsGatewayRetry(t *testing.T) {
 	c, root, _ := testEnv(t)
