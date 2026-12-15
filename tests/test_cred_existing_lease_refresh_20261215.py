@@ -77,6 +77,7 @@ class RefreshRuntime:
         self.refresh_ok = True
         self.mutate_on_refresh = True
         self.refresh_calls = 0
+        self.report_override: dict | None = None
 
     def allocate(self, token, accelerator, notebook_hash=None):
         self.allocate_calls.append((token, accelerator, notebook_hash))
@@ -117,20 +118,18 @@ class RefreshRuntime:
                 self.serve_doc["cred_helper"] = True
                 self.serve_doc["cred_lease"] = True
                 self.serve_doc["cred_plane"] = ["dispatch-env", "git-helper", "lease"]
+            report = {
+                "ok": True,
+                "bridge_version": EXPECTED_VERSION,
+                "bridge": {"state": "cached"},
+                "install": {"state": "installed"},
+                "helper_found": True,
+                "lease_found": True,
+            }
+            if self.report_override is not None:
+                report = dict(self.report_override)
             return (
-                REFRESH_MARKER
-                + " "
-                + json.dumps(
-                    {
-                        "ok": True,
-                        "bridge_version": EXPECTED_VERSION,
-                        "bridge": {"state": "cached"},
-                        "install": {"state": "installed"},
-                        "helper_found": True,
-                        "lease_found": True,
-                    },
-                    sort_keys=True,
-                ),
+                REFRESH_MARKER + " " + json.dumps(report, sort_keys=True),
                 "",
                 0,
             )
@@ -206,7 +205,12 @@ class CredExistingLeaseRefreshTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.base = Path(self._tmp.name)
-        tracked = (gc.CAPABILITY_ENV, gc.LEASE_ENV_FILE_ENV, *gc.CAPABILITY_KEYS)
+        tracked = (
+            gc.CAPABILITY_ENV,
+            gc.LEASE_ENV_FILE_ENV,
+            "BRIDGE_CRED_REQUIRED_VERSION",
+            *gc.CAPABILITY_KEYS,
+        )
         self._saved_env = {k: os.environ.get(k) for k in tracked}
         for key in tracked:
             os.environ.pop(key, None)
@@ -407,6 +411,119 @@ class CredExistingLeaseRefreshTest(unittest.TestCase):
         self.assertEqual(self.rt.unassigns, [])
         self.assertEqual(self.rt.allocate_calls, [])
         self.assertEqual(self.rt.refresh_calls, 0)
+
+
+    # —— trigger root-cause hardening (2026-12-15) ——
+
+    def test_expected_version_env_overrides_stale_config(self):
+        rec = self._create()
+        self.cfg.bridge_version = "old-local-version"
+        os.environ["BRIDGE_CRED_REQUIRED_VERSION"] = EXPECTED_VERSION
+        # Lane already at env-pinned version: must be treated as current, not
+        # forced to downgrade/restart to the stale local config version.
+        self.rt.serve_doc = healthy_doc(bridge_version=EXPECTED_VERSION)
+        res = self.mgr.refresh_lease_credentials(rec["id"], force=True)
+        self.assertEqual(res["result"], "noop")
+        self.assertEqual(self.rt.refresh_calls, 0)
+        # Lane at old local version must be stale relative to env pin.
+        self.rt.serve_doc = healthy_doc(bridge_version="old-local-version")
+        res = self.mgr.refresh_lease_credentials(rec["id"], force=True)
+        self.assertEqual(res["result"], "ok")
+        self.assertEqual(self.rt.refresh_calls, 1)
+
+    def test_unknown_expected_version_triggers_refresh_not_current(self):
+        rec = self._create()
+        self.cfg.bridge_version = ""
+        os.environ.pop("BRIDGE_CRED_REQUIRED_VERSION", None)
+        self.rt.serve_doc = healthy_doc(bridge_version=EXPECTED_VERSION)
+        res = self.mgr.refresh_lease_credentials(rec["id"], force=True)
+        self.assertEqual(res["result"], "ok")
+        self.assertEqual(self.rt.refresh_calls, 1)
+        self.assertIn("expected_version_unknown", res["stale_reason"])
+
+    def test_post_refresh_still_stale_fails_closed(self):
+        rec = self._create()
+        self.rt.serve_doc = healthy_doc(bridge_version="old-ver")
+        self.rt.mutate_on_refresh = False
+        with self.assertLogs(el.logger, level="INFO") as cm:
+            res = self.mgr.refresh_lease_credentials(rec["id"], force=True)
+        self.assertEqual(res["result"], "failed")
+        self.assertTrue(res["reason"].startswith("post_refresh_stale:"))
+        self.assertEqual(self.rt.refresh_calls, 1)
+        self.assertIn("post_refresh_stale", "\n".join(cm.output))
+        # Dispatch gate must also fail closed (not silently inject/fall through).
+        with self.assertLogs(el.logger, level="INFO") as cm2:
+            with self.assertRaises(el.GitCredCapabilityMissing):
+                self.mgr.prepare_lane_dispatch(rec["id"])
+        self.assertTrue(any("lease_cred_refresh" in line for line in cm2.output))
+
+    def test_refresh_report_degraded_old_bridge_fails_closed(self):
+        rec = self._create()
+        self.rt.serve_doc = healthy_doc(cred_helper=False, cred_lease=False)
+        self.rt.report_override = {
+            "ok": False,
+            "reason": "cred_install_cred-subcommand-unavailable",
+            "bridge_version": "30bf976",
+            "install": {"state": "degraded", "reason": "cred-subcommand-unavailable"},
+            "helper_found": False,
+            "lease_found": False,
+        }
+        res = self.mgr.refresh_lease_credentials(rec["id"], force=True)
+        self.assertEqual(res["result"], "failed")
+        self.assertIn("cred_install_cred-subcommand-unavailable", res["reason"])
+        self.assertFalse(res["injected"])
+
+    def test_prepare_dispatch_fails_closed_on_unreachable_or_bad_health(self):
+        rec = self._create()
+        # Injected health returns None -> unreachable; old code silently skipped
+        # stale check and injected anyway.
+        self.mgr.serve_health = lambda name: None
+        with self.assertLogs(el.logger, level="INFO") as cm:
+            with self.assertRaises(el.GitCredCapabilityMissing) as ctx:
+                self.mgr.prepare_lane_dispatch(rec["id"])
+        self.assertIn("serve_unreachable", str(ctx.exception))
+        self.assertTrue(any("serve_unreachable" in line for line in cm.output))
+        # Valid doc with ok=false -> fail closed too.
+        self.rt.serve_doc = healthy_doc(ok=False)
+        self.mgr.serve_health = lambda name: dict(self.rt.serve_doc)
+        with self.assertRaises(el.GitCredCapabilityMissing) as ctx2:
+            self.mgr.prepare_lane_dispatch(rec["id"])
+        self.assertIn("serve_not_ok", str(ctx2.exception))
+
+    def test_prepare_dispatch_fails_closed_when_health_surface_unavailable(self):
+        rec = self._create()
+        # serve_exec wired but no health source: _cred_serve_wired True while
+        # _serve_health_doc says unavailable.
+        self.mgr.serve_health = None
+        self.mgr.serve_url_for = None
+        self.mgr.serve_exec = lambda *a, **k: ("", "", 0)
+        with self.assertRaises(el.GitCredCapabilityMissing) as ctx:
+            self.mgr.prepare_lane_dispatch(rec["id"])
+        self.assertIn("serve_surface_unavailable", str(ctx.exception))
+        self.assertEqual(self.rt.refresh_calls, 0)
+
+    def test_refresh_active_disabled_returns_explicit_reason(self):
+        self._create()
+        os.environ[gc.CAPABILITY_ENV] = "0"
+        res = self.mgr.refresh_active_leases()
+        self.assertEqual(len(res), 1)
+        self.assertEqual(res[0]["result"], "skipped")
+        self.assertEqual(res[0]["reason"], "capability_disabled")
+        # No remote side effects in staged mode.
+        self.assertEqual(self.rt.refresh_calls, 0)
+        self.assertEqual(self.rt.injections, [])
+
+    def test_refresh_script_does_not_hardcode_ok_true(self):
+        code = gc.refresh_code(
+            bridge_url="https://colab.example/dl/bridge/deadbeef",
+            bridge_sha256="deadbeef",
+            expected_version=EXPECTED_VERSION,
+        )
+        compile(code, "<cred-refresh>", "exec")
+        self.assertNotIn('_report["ok"] = True', code)
+        self.assertIn('_report["ok"] = not _reason', code)
+        self.assertIn("cred_install_", code)
+        self.assertIn("bridge_version_mismatch", code)
 
 
 if __name__ == "__main__":

@@ -452,7 +452,23 @@ else:
         shutil.which("cred-lease")
         or ("/usr/local/bin/cred-lease" if os.path.isfile("/usr/local/bin/cred-lease") else "")
     )
-    _report["ok"] = True
+    _reason = ""
+    _install = _report.get("install") if isinstance(_report.get("install"), dict) else {}
+    if _report["bridge"].get("state") == "failed":
+        _reason = "bridge_update_failed"
+    elif _install.get("state") != "installed":
+        _reason = "cred_install_" + str(_install.get("reason") or _install.get("state") or "failed")
+    elif not _report["helper_found"]:
+        _reason = "cred_helper_missing"
+    elif not _report["lease_found"]:
+        _reason = "cred_lease_missing"
+    elif EXPECTED_VERSION and _report["bridge_version"] != EXPECTED_VERSION:
+        _reason = "bridge_version_mismatch:%s->%s" % (
+            _report["bridge_version"] or "missing",
+            EXPECTED_VERSION,
+        )
+    _report["reason"] = _reason
+    _report["ok"] = not _reason
 print("__CRED_REFRESH__ " + json.dumps(_report, sort_keys=True, default=str), flush=True)
 """
     )

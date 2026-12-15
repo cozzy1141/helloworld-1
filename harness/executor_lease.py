@@ -3471,10 +3471,13 @@ class LeaseManager:
 
     @staticmethod
     def _cred_refresh_expected_version(cfg: LeaseConfig | None = None) -> str:
-        value = str(getattr(cfg, "bridge_version", "") or "").strip()
-        if value:
-            return value
-        return str(os.environ.get("BRIDGE_CRED_REQUIRED_VERSION", "") or "").strip()
+        # 权威顺序：显式 env 覆盖 > 配置（admin 从受管 bridge 二进制探测）。
+        # env 放前面，control plane 才能在本地 --bridge-bin 仍旧时把期望版本
+        # 钉到发布版本，避免把旧 lane 的旧版本误判成 current。
+        env_value = str(os.environ.get("BRIDGE_CRED_REQUIRED_VERSION", "") or "").strip()
+        if env_value:
+            return env_value
+        return str(getattr(cfg, "bridge_version", "") or "").strip()
 
     @staticmethod
     def _cred_refresh_stale_state(
@@ -3494,6 +3497,11 @@ class LeaseManager:
         elif not old_version:
             reasons.append("bridge_version_missing")
             needs_restart = True
+        else:
+            # 有版本号但没有权威期望版本：不能当作 current（旧本地二进制会
+            # 把旧 lane 误判成最新）。标记待刷新/复核，post-health 再用刷新
+            # 脚本报告的实际二进制版本与 lane 健康字段对齐。
+            reasons.append("expected_version_unknown")
         raw_plane = doc.get("cred_plane")
         if isinstance(raw_plane, (list, tuple)):
             plane = [str(item) for item in raw_plane]
@@ -3688,6 +3696,13 @@ class LeaseManager:
                 result="skipped",
                 reason="serve_surface_unavailable",
             )
+            self._audit_cred_refresh(
+                lease_id,
+                action="check",
+                result="skipped",
+                reason="serve_surface_unavailable",
+                backend=backend_name,
+            )
             return result
         if not isinstance(doc, dict):
             result.update(
@@ -3695,9 +3710,23 @@ class LeaseManager:
                 result="skipped",
                 reason="serve_unreachable",
             )
+            self._audit_cred_refresh(
+                lease_id,
+                action="check",
+                result="skipped",
+                reason="serve_unreachable",
+                backend=backend_name,
+            )
             return result
         if doc.get("ok") is False:
             result.update(action="check", result="skipped", reason="serve_not_ok")
+            self._audit_cred_refresh(
+                lease_id,
+                action="check",
+                result="skipped",
+                reason="serve_not_ok",
+                backend=backend_name,
+            )
             return result
         stale, stale_reason, old_version, needs_restart = self._cred_refresh_stale_state(
             doc, cfg=eff_cfg
@@ -3903,14 +3932,70 @@ class LeaseManager:
         else:
             result["action"] = "refresh_shims"
 
-        _avail3, post_doc = self._serve_health_doc(backend_name)
-        new_version = ""
-        if isinstance(post_doc, dict):
-            new_version = str(post_doc.get("bridge_version") or "").strip()
+        post_available, post_doc = self._serve_health_doc(backend_name)
+        post_old = ""
+        post_reason = ""
+        if not post_available:
+            post_reason = "post_refresh_serve_surface_unavailable"
+        elif not isinstance(post_doc, dict):
+            post_reason = "post_refresh_serve_unreachable"
+        elif post_doc.get("ok") is False:
+            post_reason = "post_refresh_serve_not_ok"
+        else:
+            post_stale, post_stale_reason, post_old, _post_needs = (
+                self._cred_refresh_stale_state(post_doc, cfg=eff_cfg)
+            )
+            if post_stale:
+                report_version = str(
+                    (report or {}).get("bridge_version") or ""
+                ).strip()
+                report_helper = bool((report or {}).get("helper_found"))
+                report_lease = bool((report or {}).get("lease_found"))
+                if (
+                    post_stale_reason == "expected_version_unknown"
+                    and report_version
+                    and report_version == post_old
+                    and report_helper
+                    and report_lease
+                ):
+                    # 无权威期望版本时，刷新脚本刚装好的二进制版本与 health
+                    # 一致且凭据面字段齐全，才允许视为已复核。
+                    post_stale = False
+                else:
+                    post_reason = (
+                        "post_refresh_stale:"
+                        + (post_stale_reason or "unknown")
+                    )
+        if post_reason:
+            new_version = (
+                post_old
+                or str((report or {}).get("bridge_version") or "").strip()
+                or old_version
+            )
+            result.update(
+                result="failed",
+                reason=post_reason,
+                new_version=new_version,
+            )
+            self._audit_cred_refresh(
+                lease_id,
+                action=result["action"],
+                result="failed",
+                reason=post_reason,
+                old_version=old_version,
+                new_version=new_version,
+                stale_reason=stale_reason,
+                backend=backend_name,
+                token_fp=result.get("token_fp"),
+                attempted=True,
+                injected=bool(result.get("injected")),
+            )
+            return result
+        new_version = post_old or str(
+            (report or {}).get("bridge_version") or ""
+        ).strip()
         if not new_version:
-            new_version = str(
-                (report or {}).get("bridge_version") or (expected if needs_restart else old_version)
-            ).strip()
+            new_version = (expected if needs_restart else old_version)
         result.update(
             result="ok",
             reason="",
@@ -3947,7 +4032,21 @@ class LeaseManager:
     ) -> list[dict[str, Any]]:
         """ensure 循环每轮调用：幂等/限速地刷新所有 active 租约凭据面。"""
         if not gitcred_capability_enabled(self.cfg):
-            return []
+            # 开关关闭也要给出显式原因（绝不静默返回空列表），由调用方/审计
+            # 决定是否汇总；默认关部署不会发远端请求。
+            return [
+                {
+                    "lease_id": "",
+                    "action": "check",
+                    "result": "skipped",
+                    "reason": "capability_disabled",
+                    "old_version": "",
+                    "new_version": "",
+                    "stale_reason": "",
+                    "attempted": False,
+                    "injected": False,
+                }
+            ]
         limit_raw = (
             self.cfg.cred_refresh_max_per_round
             if max_refreshes is None
@@ -3963,10 +4062,21 @@ class LeaseManager:
         try:
             records = list(self.store.leases())
         except Exception as exc:  # noqa: BLE001 — 列表失败不能拖垮 ensure
-            logger.warning(
-                "lease_cred_refresh list failed: %s", _redact(type(exc).__name__)
-            )
-            return results
+            reason = f"list_failed:{_redact(type(exc).__name__)}"
+            logger.warning("lease_cred_refresh list failed: %s", _redact(type(exc).__name__))
+            return [
+                {
+                    "lease_id": "",
+                    "action": "check",
+                    "result": "failed",
+                    "reason": reason,
+                    "old_version": "",
+                    "new_version": "",
+                    "stale_reason": "",
+                    "attempted": False,
+                    "injected": False,
+                }
+            ]
         for rec in records:
             if rec.get("status") != LEASE_ACTIVE:
                 continue
@@ -4016,23 +4126,96 @@ class LeaseManager:
         refresh_result: dict[str, Any] | None = None
         if self._cred_serve_wired(backend_name):
             health_available, doc = self._serve_health_doc(backend_name)
-            if health_available and isinstance(doc, dict):
-                stale, _reason, _old, _needs_restart = self._cred_refresh_stale_state(
-                    doc, cfg=self._lease_cfg(rec)
+            if not health_available:
+                reason = "serve_surface_unavailable"
+                self._audit_cred_refresh(
+                    lease_id,
+                    action="dispatch_gate",
+                    result="failed",
+                    reason=reason,
+                    backend=backend_name,
+                    error_code=GitCredCapabilityMissing.default_code,
+                    injected=False,
                 )
-                if stale:
-                    refresh_result = self.refresh_lease_credentials(lease_id, force=True)
-                    if refresh_result.get("result") != "ok":
-                        code = str(
-                            refresh_result.get("error_code")
-                            or "git_credentials_capability_unavailable"
-                        )
-                        raise GitCredCapabilityMissing(
-                            f"租约 {lease_id} 凭据刷新失败，lane 分发 fail-closed："
-                            f"{refresh_result.get('reason') or 'unknown'}"
-                            "（capability-only 不回退 PAT）",
-                            code,
-                        )
+                raise GitCredCapabilityMissing(
+                    f"租约 {lease_id} 凭据门无法读取 serve 健康面（{reason}），"
+                    "lane 分发 fail-closed（capability-only 不回退 PAT）",
+                    GitCredCapabilityMissing.default_code,
+                )
+            if not isinstance(doc, dict):
+                reason = "serve_unreachable"
+                self._audit_cred_refresh(
+                    lease_id,
+                    action="dispatch_gate",
+                    result="failed",
+                    reason=reason,
+                    backend=backend_name,
+                    error_code=GitCredCapabilityMissing.default_code,
+                    injected=False,
+                )
+                raise GitCredCapabilityMissing(
+                    f"租约 {lease_id} 凭据门无法连接 serve 健康面（{reason}），"
+                    "lane 分发 fail-closed（capability-only 不回退 PAT）",
+                    GitCredCapabilityMissing.default_code,
+                )
+            if doc.get("ok") is False:
+                reason = "serve_not_ok"
+                self._audit_cred_refresh(
+                    lease_id,
+                    action="dispatch_gate",
+                    result="failed",
+                    reason=reason,
+                    backend=backend_name,
+                    error_code=GitCredCapabilityMissing.default_code,
+                    injected=False,
+                )
+                raise GitCredCapabilityMissing(
+                    f"租约 {lease_id} serve 健康面报 ok=false（{reason}），"
+                    "lane 分发 fail-closed（capability-only 不回退 PAT）",
+                    GitCredCapabilityMissing.default_code,
+                )
+            stale, stale_reason, _old, _needs_restart = self._cred_refresh_stale_state(
+                doc, cfg=self._lease_cfg(rec)
+            )
+            if stale:
+                refresh_result = self.refresh_lease_credentials(lease_id, force=True)
+                if refresh_result.get("result") != "ok":
+                    code = str(
+                        refresh_result.get("error_code")
+                        or "git_credentials_capability_unavailable"
+                    )
+                    reason = str(refresh_result.get("reason") or stale_reason or "unknown")
+                    self._audit_cred_refresh(
+                        lease_id,
+                        action="dispatch_gate",
+                        result="failed",
+                        reason=reason,
+                        old_version=str(refresh_result.get("old_version") or ""),
+                        new_version=str(refresh_result.get("new_version") or ""),
+                        stale_reason=stale_reason,
+                        backend=backend_name,
+                        error_code=code,
+                        token_fp=refresh_result.get("token_fp"),
+                        injected=False,
+                    )
+                    raise GitCredCapabilityMissing(
+                        f"租约 {lease_id} 凭据刷新失败，lane 分发 fail-closed："
+                        f"{reason}"
+                        "（capability-only 不回退 PAT）",
+                        code,
+                    )
+        else:
+            # 无 serve 健康/执行面时无法核对旧 bridge 版本；仍走 capability
+            # 注入（旧 bridge 缺 helper/shim 会在注入门禁 fail-closed），但
+            # 必须留下显式审计原因，禁止静默当作已校验。
+            self._audit_cred_refresh(
+                lease_id,
+                action="dispatch_gate",
+                result="skipped",
+                reason="serve_surface_unwired",
+                backend=backend_name,
+                injected=False,
+            )
         if not (refresh_result and refresh_result.get("injected")):
             try:
                 self._inject_gitcred_capability(
@@ -4181,6 +4364,14 @@ class LeaseManager:
                     prepared = self.prepare_lane_dispatch(lease_id)
                     refresh_summary = prepared.get("refresh")
                 else:
+                    self._audit_cred_refresh(
+                        lease_id,
+                        action="dispatch_gate",
+                        result="skipped",
+                        reason="serve_surface_unwired",
+                        backend=backend_name,
+                        injected=False,
+                    )
                     self._inject_gitcred_capability(
                         lease_id, live, backend_name=backend_name
                     )

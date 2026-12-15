@@ -242,6 +242,15 @@ class AdminLeaseRoutesTest(unittest.TestCase):
         self.assertEqual(code, 400)
         self.assertEqual(body["error_code"], "bad_ttl")
 
+    def test_refresh_bridge_sha_updates_required_version(self):
+        # 受管 bridge 二进制被替换后，sha/url/expected version 必须一起更新，
+        # 否则旧 expected 会把旧 lane 判成 current（refresh 永不触发）。
+        self.bridge.write_text("#!/bin/sh\necho bridge br-new-20261215\n")
+        self.bridge.chmod(0o755)
+        self.app._refresh_bridge_sha()
+        self.assertEqual(self.app.bridge_version, "br-new-20261215")
+        self.assertEqual(self.app.lease_config.bridge_version, "br-new-20261215")
+
     def test_app_ensure_lease_is_idempotent(self):
         rec, created = self.app.ensure_lease("primary")
         self.assertTrue(created)

@@ -655,6 +655,9 @@ class App:
             self.bridge_sha256 = ""
             self.lease_config.bridge_sha256 = ""
             self._bridge_sha_key = None
+            self.bridge_version = _detect_required_bridge_version(self.bridge_bin)
+            if getattr(self.lease_config, "bridge_version", "") != self.bridge_version:
+                self.lease_config.bridge_version = self.bridge_version
             return ""
         key = (st.st_mtime_ns, st.st_size)
         if key != self._bridge_sha_key:
@@ -665,10 +668,16 @@ class App:
             # sha 变了就同步改 URL，否则只修 sha 不修 URL 还是断。
             if "/dl/bridge/" in self.bridge_url:
                 self.bridge_url = self.bridge_url.rsplit("/", 1)[0] + "/" + self.bridge_sha256
+            # 期望版本必须跟受管二进制一起更新；否则替换成新 bridge 后
+            # refresh 仍拿旧版本作 expected，把旧 lane 判成 current（或把新
+            # lane 判成 stale 反向降级）。
+            self.bridge_version = _detect_required_bridge_version(self.bridge_bin)
         if self.lease_config.bridge_sha256 != self.bridge_sha256:
             self.lease_config.bridge_sha256 = self.bridge_sha256
         if getattr(self.lease_config, "bridge_url", "") != self.bridge_url:
             self.lease_config.bridge_url = self.bridge_url
+        if getattr(self.lease_config, "bridge_version", "") != self.bridge_version:
+            self.lease_config.bridge_version = self.bridge_version
         return self.bridge_sha256
 
     def bridge_download(self, sha: str) -> tuple[str, bytes]:
@@ -1110,6 +1119,12 @@ class App:
         fn = getattr(self.leases, "refresh_active_leases", None)
         if not callable(fn):
             return []
+        # 二进制/期望版本在运行期可能被替换：refresh 每轮先对齐当前字节，
+        # 避免 expected 仍停在启动时的旧版本。
+        try:
+            self._refresh_bridge_sha()
+        except Exception:  # noqa: BLE001 — 探测失败不能停 refresh/ensure
+            pass
         try:
             results = fn()
         except Exception as exc:  # noqa: BLE001 — 刷新失败不能停 ensure 循环
@@ -2663,6 +2678,17 @@ class App:
         )
         raise ApiError(_scrub(error[:300]), "gpu_run_failed")
 
+    def _needs_lease_ensure_thread(self) -> bool:
+        """是否启动后台 lease 循环。
+
+        即使没有配置 ``--ensure-lease`` 账号，只要 LeaseManager 支持
+        ``refresh_active_leases``，也必须运行 ensure 循环来定期刷新已有 active
+        租约的凭据面（旧 lane 的 bridge 升级/shim 安装不该依赖新认领开关）。
+        """
+        if self.ensure_leases:
+            return True
+        return callable(getattr(self.leases, "refresh_active_leases", None))
+
     def start_worker(self) -> None:
         if self._worker and self._worker.is_alive():
             return
@@ -2689,7 +2715,7 @@ class App:
                 )
         self._worker = threading.Thread(target=self._worker_loop, name="job-worker", daemon=True)
         self._worker.start()
-        if self.ensure_leases and (
+        if self._needs_lease_ensure_thread() and (
             self._ensure_thread is None or not self._ensure_thread.is_alive()
         ):
             self._ensure_thread = threading.Thread(
