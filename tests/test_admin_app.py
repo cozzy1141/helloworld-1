@@ -801,16 +801,52 @@ class AdminHTTPTest(unittest.TestCase):
                 or m.startswith(("mcp_server_colab_exec.", "google_auth_oauthlib."))
             }
 
+        # 可选依赖是否真的缺失，以独立探测为准（须在懒加载快照前完成，
+        # 避免探测本身的副作用污染 before/after 对比）。check_optional_deps
+        # 的语义是“缺失就报 missing、不阻止启动”，不是环境必装。
+        import importlib.util
+        import shutil
+
+        actually_missing = {
+            name
+            for name in ("google_auth_oauthlib", "mcp_server_colab_exec")
+            if importlib.util.find_spec(name) is None
+        }
+        if shutil.which("rclone") is None:
+            actually_missing.add("rclone")
+
         before = _oauth_mods()
         deps = aa.check_optional_deps()
+        # 懒加载是无条件不变量：无论依赖装没装，自检都不能新增 import。
+        self.assertEqual(before, _oauth_mods())
         self.assertIn("google_auth_oauthlib", deps)
         self.assertIn("mcp_server_colab_exec", deps)
         self.assertIn("rclone", deps)
-        # 本机三者都装了：自检应报版本而不是 missing。
+        self.assertEqual(set(deps), {"google_auth_oauthlib", "mcp_server_colab_exec", "rclone"})
+        # 状态必须与真实安装情况一致：真缺失才许报 missing，真装了必须报
+        # 版本（或模块在、发行元数据不在时的 "installed" 回退）。这样缺失
+        # 环境不误报失败，已装环境也不会被“报 missing”蒙混过关。
         for name, status in deps.items():
-            self.assertNotIn("missing", status, name)
-        self.assertTrue(deps["google_auth_oauthlib"].startswith("v"), deps["google_auth_oauthlib"])
-        self.assertEqual(before, _oauth_mods())
+            self.assertTrue(status, f"{name} 状态不应为空")
+            if name in actually_missing:
+                self.assertTrue(
+                    status.startswith("missing"), f"{name} 真缺失时应报 missing，实际 {status!r}"
+                )
+            else:
+                self.assertNotIn("missing", status, name)
+        for name in ("google_auth_oauthlib", "mcp_server_colab_exec"):
+            if name not in actually_missing:
+                status = deps[name]
+                self.assertTrue(
+                    status == "installed" or status.startswith("v"),
+                    f"{name} 已安装时应报版本，实际 {status!r}",
+                )
+        if actually_missing:
+            # 版本格式之外的不变量上面已验；缺可选依赖的环境里没有完整
+            # 版本状态可断言，明确 skip 而不是误报 FAIL。
+            self.skipTest(
+                f"可选依赖未安装，跳过完整版本状态断言: {sorted(actually_missing)}（deps={deps}）"
+            )
 
     def test_oauth_start_missing_dep_raises_actionable_error(self):
         blocked = (
