@@ -85,6 +85,13 @@ type Config struct {
 	// RewriteGitConfig, when non-nil, overrides the default `git config --file`
 	// rewrite (used by tests to stay hermetic).
 	RewriteGitConfig func(path string) error
+	// BrokerURL is the lane-reachable broker base (BRIDGE_CRED_URL form). When
+	// known, refresh also installs the GitHub -> broker remote rewrite
+	// (url.<broker>/v1/git/git/github/.insteadOf). Empty = derive from env /
+	// lane env file / per-spawn creds; unknown = skip.
+	BrokerURL string
+	// RewriteGitRemote overrides the default broker remote rewrite (tests).
+	RewriteGitRemote func(path string) error
 
 	MinInterval time.Duration
 	BackoffBase time.Duration
@@ -118,29 +125,31 @@ type Deps struct {
 // Audit is the structured, secret-free spawn gate event. Values are never
 // included: only key names/counts, versions, paths, booleans and error class.
 type Audit struct {
-	Event             string   `json:"event"`
-	Lease             string   `json:"lease,omitempty"`
-	Lane              string   `json:"lane,omitempty"`
-	Kind              string   `json:"kind,omitempty"`
-	Action            string   `json:"action"`
-	Result            string   `json:"result"`
-	Reason            string   `json:"reason,omitempty"`
-	KeyCount          int      `json:"key_count"`
-	KeyNames          []string `json:"key_names,omitempty"`
-	OldRunningVersion string   `json:"old_running_version,omitempty"`
-	DiskVersion       string   `json:"disk_version,omitempty"`
-	RequiredVersion   string   `json:"required_version,omitempty"`
-	RefreshAction     string   `json:"refresh_action,omitempty"`
-	ShimsInstalled    int      `json:"shims_installed,omitempty"`
-	ShimsOK           bool     `json:"shims_ok,omitempty"`
-	StagedScrubbed    int      `json:"staged_scrubbed,omitempty"`
-	StagedClean       bool     `json:"staged_clean,omitempty"`
-	GitConfigScrubbed int      `json:"gitconfig_scrubbed,omitempty"`
-	GitConfigOK       bool     `json:"gitconfig_ok,omitempty"`
-	UpdateMode        string   `json:"update_mode,omitempty"`
-	ServeRestart      string   `json:"serve_restart,omitempty"`
-	InFlightPreserved bool     `json:"in_flight_preserved,omitempty"`
-	ErrorClass        string   `json:"error_class,omitempty"`
+	Event              string   `json:"event"`
+	Lease              string   `json:"lease,omitempty"`
+	Lane               string   `json:"lane,omitempty"`
+	Kind               string   `json:"kind,omitempty"`
+	Action             string   `json:"action"`
+	Result             string   `json:"result"`
+	Reason             string   `json:"reason,omitempty"`
+	KeyCount           int      `json:"key_count"`
+	KeyNames           []string `json:"key_names,omitempty"`
+	OldRunningVersion  string   `json:"old_running_version,omitempty"`
+	DiskVersion        string   `json:"disk_version,omitempty"`
+	RequiredVersion    string   `json:"required_version,omitempty"`
+	RefreshAction      string   `json:"refresh_action,omitempty"`
+	ShimsInstalled     int      `json:"shims_installed,omitempty"`
+	ShimsOK            bool     `json:"shims_ok,omitempty"`
+	StagedScrubbed     int      `json:"staged_scrubbed,omitempty"`
+	StagedClean        bool     `json:"staged_clean,omitempty"`
+	GitConfigScrubbed  int      `json:"gitconfig_scrubbed,omitempty"`
+	GitConfigOK        bool     `json:"gitconfig_ok,omitempty"`
+	GitRemoteRewrite   int      `json:"git_remote_rewrite,omitempty"`
+	GitRemoteRewriteOK bool     `json:"git_remote_rewrite_ok,omitempty"`
+	UpdateMode         string   `json:"update_mode,omitempty"`
+	ServeRestart       string   `json:"serve_restart,omitempty"`
+	InFlightPreserved  bool     `json:"in_flight_preserved,omitempty"`
+	ErrorClass         string   `json:"error_class,omitempty"`
 }
 
 // SpawnRequest describes one actual spawn (session or one-shot exec).
@@ -232,6 +241,9 @@ func New(cfg Config, deps Deps) *Gate {
 	}
 	if cfg.BridgeURL == "" {
 		cfg.BridgeURL = strings.TrimSpace(d.Getenv(EnvBridgeURL))
+	}
+	if strings.TrimSpace(cfg.BrokerURL) == "" {
+		cfg.BrokerURL = strings.TrimSpace(d.Getenv(credbroker.EnvCredURL))
 	}
 	if cfg.BridgeSHA256 == "" {
 		cfg.BridgeSHA256 = strings.TrimSpace(d.Getenv(EnvBridgeSHA256))
@@ -343,6 +355,31 @@ func probeBridgeVersion(path string) string {
 	return fields[len(fields)-1]
 }
 
+// brokerURLForRewrite resolves the broker base for the git remote rewrite:
+// per-spawn hint / explicit config first, then lane env file (URL only, not
+// a secret), then the env fallback captured in New. Empty = skip.
+func (g *Gate) brokerURLForRewrite(hint string) string {
+	for _, cand := range []string{hint, g.cfg.BrokerURL} {
+		if u := strings.TrimSpace(cand); u != "" {
+			if _, ok := credtools.BrokerRemotePrefix(u); ok {
+				return u
+			}
+			return ""
+		}
+	}
+	if g.cfg.LaneEnvFile != "" {
+		if p, ok := g.safeEnvFile(g.cfg.LaneEnvFile); ok {
+			if raw, err := g.deps.ReadFile(p); err == nil && len(raw) <= 64<<10 {
+				u := strings.TrimSpace(parseEnvPairs(raw)[credbroker.EnvCredURL])
+				if _, ok := credtools.BrokerRemotePrefix(u); ok {
+					return u
+				}
+			}
+		}
+	}
+	return ""
+}
+
 func rewriteGitConfigCapability(path string) error {
 	if _, err := os.Stat(path); err != nil {
 		if os.IsNotExist(err) {
@@ -445,7 +482,7 @@ func (g *Gate) PrepareSpawn(ctx context.Context, req SpawnRequest) (map[string]s
 	refreshNeeded := st.lastSuccess.IsZero() || now.Sub(st.lastSuccess) >= g.cfg.MinInterval
 	refreshAction := "noop"
 	if refreshNeeded {
-		act, rerr := g.refreshLeaseLocked(ctx, &audit)
+		act, rerr := g.refreshLeaseLocked(ctx, &audit, explicitEnv[credbroker.EnvCredURL])
 		if rerr != nil {
 			st.failures++
 			st.lastFailure = now
@@ -496,7 +533,7 @@ func minInt(a, b int) int {
 
 // refreshLeaseLocked performs the actual lease-side repair. It is idempotent:
 // when tools/config/version are already current it records no changes.
-func (g *Gate) refreshLeaseLocked(ctx context.Context, audit *Audit) (string, error) {
+func (g *Gate) refreshLeaseLocked(ctx context.Context, audit *Audit, brokerHint string) (string, error) {
 	changed := false
 	// 1) Shim/helper presence.
 	helper := g.deps.FindTool(credtools.HelperName)
@@ -560,6 +597,37 @@ func (g *Gate) refreshLeaseLocked(ctx context.Context, audit *Audit) (string, er
 	if cfgScrubbed > 0 {
 		changed = true
 	}
+
+	// 3b) Install GitHub -> broker remote rewrite in the same configs.
+	// credential.helper alone sends a github.com clone to GitHub with a cbt_
+	// the host-gated helper rightly refuses; insteadOf makes it hit the
+	// broker: https://github.com/<o>/<r>.git ->
+	// <BRIDGE_CRED_URL>/v1/git/git/github/<o>/<r>.git. No secret written.
+	remoteRewritten := 0
+	remoteBrokerURL := g.brokerURLForRewrite(brokerHint)
+	if remoteBrokerURL != "" {
+		rewriteRemote := g.cfg.RewriteGitRemote
+		if rewriteRemote == nil {
+			rewriteRemote = func(path string) error {
+				return credtools.InstallBrokerRemoteRewrite(path, remoteBrokerURL)
+			}
+		}
+		for _, p := range g.cfg.GitConfigPaths {
+			if _, err := g.deps.Stat(p); err != nil {
+				continue
+			}
+			if err := rewriteRemote(p); err != nil {
+				audit.Reason = "gitremote_rewrite_failed"
+				return "refreshed", err
+			}
+			remoteRewritten++
+		}
+		if remoteRewritten > 0 {
+			changed = true
+		}
+	}
+	audit.GitRemoteRewrite = remoteRewritten
+	audit.GitRemoteRewriteOK = true
 
 	// 4) Version contract: probe the binary on disk. Never restart or signal
 	// the running serve or any in-flight pi: replace atomically if an updater
@@ -868,7 +936,7 @@ func (g *Gate) RefreshLocal(ctx context.Context) (Audit, error) {
 			return audit, fmt.Errorf("refresh_backoff")
 		}
 	}
-	act, err := g.refreshLeaseLocked(ctx, &audit)
+	act, err := g.refreshLeaseLocked(ctx, &audit, "")
 	audit.RefreshAction = act
 	audit.UpdateMode = "atomic_replace_no_restart"
 	audit.ServeRestart = "skipped"

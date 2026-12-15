@@ -19,6 +19,7 @@ func RunRefreshLane(args []string, runningVersion string, getenv func(string) st
 	installDir := fs.String("install-dir", "", "shim install dir")
 	stagedDir := fs.String("staged-dir", "", "legacy staged PAT dir to scrub")
 	required := fs.String("required-version", "", "required on-disk bridge version")
+	brokerURL := fs.String("broker-url", "", "broker base URL (BRIDGE_CRED_URL form) for GitHub->broker git remote rewrite; default: env")
 	url := fs.String("url", "", "bridge updater URL")
 	sha := fs.String("sha256", "", "bridge updater sha256")
 	jsonOut := fs.Bool("json", false, "emit JSON audit")
@@ -39,6 +40,7 @@ func RunRefreshLane(args []string, runningVersion string, getenv func(string) st
 		RequiredVersion: *required,
 		BridgeURL:       *url,
 		BridgeSHA256:    *sha,
+		BrokerURL:       *brokerURL,
 	}
 	if *stagedDir != "" {
 		cfg.StagedDirs = []string{*stagedDir}
@@ -48,9 +50,9 @@ func RunRefreshLane(args []string, runningVersion string, getenv func(string) st
 	if *jsonOut {
 		_ = json.NewEncoder(stdout).Encode(audit)
 	} else {
-		fmt.Fprintf(stdout, "CRED-REFRESH-LANE result=%s action=%s old=%s disk=%s required=%s err=%s\n",
+		fmt.Fprintf(stdout, "CRED-REFRESH-LANE result=%s action=%s old=%s disk=%s required=%s git_remote_rewrite=%d err=%s\n",
 			audit.Result, audit.RefreshAction, audit.OldRunningVersion, audit.DiskVersion,
-			audit.RequiredVersion, audit.ErrorClass)
+			audit.RequiredVersion, audit.GitRemoteRewrite, audit.ErrorClass)
 	}
 	if err != nil {
 		return 1

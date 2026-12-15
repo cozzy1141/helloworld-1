@@ -328,6 +328,18 @@ func Doctor(opts DoctorOptions) DoctorReport {
 		})
 	}
 
+	// 3b. Broker git remote rewrite: helper alone is not enough. Without the
+	// url.<broker>/v1/git/git/github/.insteadOf rewrite a github.com clone
+	// talks straight to GitHub and the host-gated helper rightly refuses the
+	// cbt_ — every clone fails while env/helpers/healthz look ready. This
+	// check makes that visible instead of a false ready (2248).
+	{
+		ok, detail := brokerRemoteRewriteOK(opts)
+		rep.Checks = append(rep.Checks, DoctorCheck{
+			Name: "broker-remote", OK: ok, Fatal: fatalIf(opts.CapabilityOnly), Detail: detail,
+		})
+	}
+
 	// 4. No static PAT may be relied on. Existence only.
 	var staged []string
 	for _, p := range stagedStorePaths(opts.getenv) {
@@ -396,6 +408,29 @@ func Doctor(opts DoctorOptions) DoctorReport {
 		}
 	}
 	return rep
+}
+
+// brokerRemoteRewriteOK reports whether effective global gitconfig rewrites
+// https://github.com/ to the broker git relay for BRIDGE_CRED_URL.
+func brokerRemoteRewriteOK(opts DoctorOptions) (bool, string) {
+	brokerURL := strings.TrimSpace(opts.getenv(EnvCredURL))
+	if brokerURL == "" {
+		return false, "no BRIDGE_CRED_URL; broker git remote form unknown"
+	}
+	prefix, ok := BrokerRemotePrefix(brokerURL)
+	if !ok {
+		return false, "BRIDGE_CRED_URL invalid for broker git remote"
+	}
+	vals, err := gitConfigValue(opts, "url."+prefix+".insteadOf")
+	if err != nil {
+		return false, "git config unreadable: " + RedactKeyish(err.Error())
+	}
+	for _, v := range vals {
+		if strings.TrimSpace(v) == gitHubURLPrefix {
+			return true, "url.<broker>" + BrokerGitEntryPath + "insteadOf -> https://github.com/ present"
+		}
+	}
+	return false, "broker git remote rewrite missing (want url.<broker>" + BrokerGitEntryPath + "insteadOf=https://github.com/; run: bridge cred refresh-lane)"
 }
 
 func staticVarDetail(vars []string) string {

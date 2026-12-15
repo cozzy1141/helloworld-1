@@ -1,0 +1,202 @@
+package credtools
+
+import (
+	"bytes"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// CRED-HELPER-CBT-2248: cbt_ reaches only the broker; GitHub remotes rewrite
+// to broker form; everything else gets silence. Fake token shapes only.
+
+const (
+	fakeCBT    = "cbt_0123456789abcdef0123456789abcdef"
+	fakeBroker = "https://code.stickland.top/v1/cred"
+	fakePrefix = "https://code.stickland.top/v1/cred/v1/git/git/github/"
+)
+
+func runHelper(t *testing.T, env map[string]string, req string) string {
+	t.Helper()
+	var out bytes.Buffer
+	if code := RunGitHelper([]string{"get"}, fakeEnv(env), strings.NewReader(req), &out); code != 0 {
+		t.Fatalf("helper exit = %d, want 0", code)
+	}
+	return out.String()
+}
+
+func TestBrokerGitRemoteForms(t *testing.T) {
+	cases := []struct{ name, broker, remote, want string }{
+		{"https", fakeBroker, "https://github.com/stickland1101/bridge.git", fakePrefix + "stickland1101/bridge.git"},
+		{"https no .git", fakeBroker, "https://github.com/stickland1101/bridge", fakePrefix + "stickland1101/bridge.git"},
+		{"http", fakeBroker, "http://github.com/stickland1101/bridge.git", fakePrefix + "stickland1101/bridge.git"},
+		{"scp ssh", fakeBroker, "git@github.com:stickland1101/bridge.git", fakePrefix + "stickland1101/bridge.git"},
+		{"ssh url", fakeBroker, "ssh://git@github.com/stickland1101/bridge.git", fakePrefix + "stickland1101/bridge.git"},
+		{"bare host", fakeBroker, "github.com/stickland1101/bridge.git", fakePrefix + "stickland1101/bridge.git"},
+		{"trailing slash", fakeBroker, "https://github.com/stickland1101/bridge.git/", fakePrefix + "stickland1101/bridge.git"},
+		{"broker trailing slash", fakeBroker + "/", "https://github.com/a/b.git", fakePrefix + "a/b.git"},
+		{"broker bare host", "https://code.stickland.top", "https://github.com/a/b.git", "https://code.stickland.top/v1/git/git/github/a/b.git"},
+		{"broker with port", "http://127.0.0.1:18996/v1/cred", "https://github.com/a/b.git", "http://127.0.0.1:18996/v1/cred/v1/git/git/github/a/b.git"},
+		{"already broker idempotent", fakeBroker, fakePrefix + "a/b.git", fakePrefix + "a/b.git"},
+		{"broker url already /v1/git", fakePrefix, "https://github.com/a/b.git", fakePrefix + "a/b.git"},
+		{"reject other host", fakeBroker, "https://gitlab.com/a/b.git", ""},
+		{"reject lookalike", fakeBroker, "https://github.com.evil.example/a/b.git", ""},
+		{"reject embedded creds", fakeBroker, "https://user:pass@github.com/a/b.git", ""},
+		{"reject extra segment", fakeBroker, "https://github.com/a/b/issues", ""},
+		{"reject missing repo", fakeBroker, "https://github.com/a", ""},
+		{"reject query", fakeBroker, "https://github.com/a/b.git?x=1", ""},
+		{"reject dotdot", fakeBroker, "https://github.com/../b.git", ""},
+		{"reject empty", fakeBroker, "", ""},
+		{"reject bad broker", "not a url", "https://github.com/a/b.git", ""},
+		{"reject broker userinfo", "https://user@code.stickland.top/v1/cred", "https://github.com/a/b.git", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := BrokerGitRemote(tc.broker, tc.remote)
+			if tc.want == "" {
+				if ok || got != "" {
+					t.Fatalf("= %q,%v want reject", got, ok)
+				}
+				return
+			}
+			if !ok || got != tc.want {
+				t.Fatalf("= %q,%v want %q,true", got, ok, tc.want)
+			}
+		})
+	}
+	if got, ok := BrokerRemotePrefix(fakeBroker); !ok || got != fakePrefix {
+		t.Fatalf("prefix = %q,%v want %q,true", got, ok, fakePrefix)
+	}
+}
+
+func TestCapabilityTokenNeverSentToGitHubOrOtherHosts(t *testing.T) {
+	env := map[string]string{"BRIDGE_CRED_TOKEN": fakeCBT, "BRIDGE_CRED_URL": fakeBroker}
+	denied := []string{
+		"protocol=https\nhost=github.com\npath=stickland1101/bridge.git\n\n",
+		"protocol=https\nhost=api.github.com\n\n",
+		"protocol=https\nhost=github.com.evil.example\n\n",
+		"protocol=https\nhost=example.com\n\n",
+		"protocol=https\nhost=code.stickland.top.evil.example\n\n",
+		"protocol=https\n\n",
+		"protocol=ssh\nhost=code.stickland.top\n\n",
+		"protocol=https\nhost=code.stickland.top:8443\n\n",
+	}
+	for _, req := range denied {
+		if out := runHelper(t, env, req); out != "" {
+			t.Fatalf("leaked credential for %q: %q", req, out)
+		}
+	}
+	allowed := []string{
+		"protocol=https\nhost=code.stickland.top\n\n",
+		"protocol=https\nhost=code.stickland.top:443\n\n",
+		"protocol=https\nhost=CODE.Stickland.TOP\n\n",
+		"url=https://code.stickland.top/v1/cred/v1/git/git/github/a/b.git\n\n",
+	}
+	for _, req := range allowed {
+		if out := runHelper(t, env, req); out != "username=x-access-token\npassword="+fakeCBT+"\n" {
+			t.Fatalf("broker request %q got %q", req, out)
+		}
+	}
+	// Broker on a non-default port: bare host (implicit 443) is a different
+	// origin and must be denied; the explicit broker port is allowed.
+	portEnv := map[string]string{"BRIDGE_CRED_TOKEN": fakeCBT, "BRIDGE_CRED_URL": "https://code.stickland.top:8443/v1/cred"}
+	if out := runHelper(t, portEnv, "protocol=https\nhost=code.stickland.top\n\n"); out != "" {
+		t.Fatalf("implicit-443 request leaked to :8443 broker token: %q", out)
+	}
+	if out := runHelper(t, portEnv, "protocol=https\nhost=code.stickland.top:8443\n\n"); out == "" {
+		t.Fatal("explicit broker port refused")
+	}
+	// No usable broker URL: capability token fails closed for any host.
+	for _, e := range []map[string]string{
+		{"BRIDGE_CRED_TOKEN": fakeCBT},
+		{"BRIDGE_CRED_TOKEN": fakeCBT, "BRIDGE_CRED_URL": ":::nope"},
+	} {
+		for _, req := range []string{"protocol=https\nhost=github.com\n\n", "protocol=https\nhost=code.stickland.top\n\n"} {
+			if out := runHelper(t, e, req); out != "" {
+				t.Fatalf("fail-closed leak: %q", out)
+			}
+		}
+	}
+}
+
+func TestLegacyDirectTokenCompatibility(t *testing.T) {
+	legacy := "ghp_fakelegacy0000000000000000000000"
+	env := map[string]string{"BRIDGE_CRED_TOKEN": legacy}
+	if out := runHelper(t, env, "protocol=https\nhost=github.com\n\n"); out != "username=x-access-token\npassword="+legacy+"\n" {
+		t.Fatalf("legacy direct token broken: %q", out)
+	}
+	envURL := map[string]string{"BRIDGE_CRED_TOKEN": legacy, "BRIDGE_CRED_URL": fakeBroker}
+	if out := runHelper(t, envURL, "protocol=https\nhost=github.com\n\n"); out != "" {
+		t.Fatalf("capability-plane lane leaked to github.com: %q", out)
+	}
+	if out := runHelper(t, envURL, "protocol=https\nhost=code.stickland.top\n\n"); out == "" {
+		t.Fatal("capability-plane lane refused broker host")
+	}
+}
+
+func TestInstallBrokerRemoteRewrite(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	path := filepath.Join(t.TempDir(), "gitconfig")
+	if err := os.WriteFile(path, []byte("[credential]\n\thelper = !cred-git-helper\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := InstallBrokerRemoteRewrite(path, fakeBroker); err != nil {
+		t.Fatal(err)
+	}
+	key := "url." + fakePrefix + ".insteadOf"
+	get := func() []string {
+		out, err := exec.Command("git", "config", "--file", path, "--get-all", key).Output()
+		if err != nil {
+			return nil
+		}
+		return strings.Fields(string(out))
+	}
+	if vals := get(); len(vals) != 2 || vals[0] != "https://github.com/" || vals[1] != "git@github.com:" {
+		t.Fatalf("insteadOf = %v", vals)
+	}
+	if err := InstallBrokerRemoteRewrite(path, fakeBroker); err != nil {
+		t.Fatal(err)
+	}
+	if vals := get(); len(vals) != 2 {
+		t.Fatalf("re-run not idempotent: %v", vals)
+	}
+	raw, _ := os.ReadFile(path)
+	if strings.Contains(string(raw), "cbt_") {
+		t.Fatal("gitconfig contains a capability token")
+	}
+	if err := InstallBrokerRemoteRewrite(filepath.Join(t.TempDir(), "absent"), fakeBroker); err != nil {
+		t.Fatalf("missing file should be no-op: %v", err)
+	}
+	if err := InstallBrokerRemoteRewrite(path, "not a url"); err == nil {
+		t.Fatal("invalid broker URL should error")
+	}
+}
+
+func TestDoctorBrokerRemoteCheck(t *testing.T) {
+	env := fullEnv(time.Now())
+	opts := doctorFor(env, []string{HelperName, LeaseName}, []string{"!cred-git-helper"})
+	opts.CapabilityOnly = true
+	rep := Doctor(opts)
+	c, found := checkByName(rep, "broker-remote")
+	if !found || !c.OK || !rep.Ready {
+		t.Fatalf("installed rewrite should be ready: found=%v check=%+v ready=%v", found, c, rep.Ready)
+	}
+	opts2 := doctorFor(env, []string{HelperName, LeaseName}, []string{"!cred-git-helper"})
+	opts2.CapabilityOnly = true
+	opts2.GitConfig = func(key string) ([]string, error) {
+		if strings.Contains(key, "insteadOf") {
+			return nil, nil
+		}
+		return []string{"!cred-git-helper"}, nil
+	}
+	rep2 := Doctor(opts2)
+	c2, _ := checkByName(rep2, "broker-remote")
+	if c2.OK || !c2.Fatal || rep2.OK || rep2.Ready {
+		t.Fatalf("missing rewrite must fail capability-only doctor: %+v ok=%v ready=%v", c2, rep2.OK, rep2.Ready)
+	}
+}

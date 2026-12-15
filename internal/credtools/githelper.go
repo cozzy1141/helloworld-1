@@ -14,31 +14,329 @@
 // printed on failure, so a missing token degrades to "no credential" instead
 // of a confusing interactive prompt.
 //
-// The same code backs cmd/cred-git-helper and `bridge cred-git-helper`.
+// Host gating (fix/cred-helper-cbt-remote-20261215): a capability token
+// (cbt_...) is a *broker* credential, not a GitHub credential. The broker
+// exchanges it for the scoped upstream secret server-side; GitHub rejects
+// cbt_ presented directly ("Invalid username or token"). The helper must
+// therefore never hand a capability token to github.com (or any other
+// non-broker host). It returns the token only when the request host matches
+// the broker host in BRIDGE_CRED_URL. A lane reaches the broker through the
+// rewritten remote form:
+//
+//	BRIDGE_CRED_URL=https://code.stickland.top/v1/cred
+//	github: https://github.com/<owner>/<repo>.git
+//	broker: https://code.stickland.top/v1/cred/v1/git/git/github/<owner>/<repo>.git
+//
+// The rewrite is installed in the lane's global gitconfig as a prefix
+// insteadOf (see InstallBrokerRemoteRewrite, driven by the spawn gate /
+// `bridge cred refresh-lane`):
+//
+//	url.<broker>/v1/git/git/github/.insteadOf = https://github.com/
+//	url.<broker>/v1/git/git/github/.insteadOf = git@github.com:
+//
+// so `git clone https://github.com/<owner>/<repo>.git` actually talks to the
+// broker, the helper sees the broker host, and the token never reaches
+// github.com. The broker still enforces repo/ref scope itself (403
+// repo-not-allowed / protected-ref / scope-exceeded); host gating here is
+// defence in depth, not a substitute for broker authorization.
+//
+// Legacy exception: a non-capability token (a direct PAT / installation
+// token for the standalone helper) with no BRIDGE_CRED_URL configured keeps
+// the historical behaviour (any host). As soon as BRIDGE_CRED_URL is set —
+// i.e. this is a capability-plane lane — every token is broker-host-only.
+//
+// The same code backs cmd/cred-git-helper and `bridge cred git-helper`.
 package credtools
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io"
+	"net"
+	"net/url"
+	"os"
+	"os/exec"
 	"strings"
+	"time"
 )
 
-// EnvCredToken is the capability token variable git's helper reads. It is the
-// same name the standalone binary has always used; never rename it.
+// EnvCredToken is the capability token variable git's helper reads; never rename it.
 const EnvCredToken = "BRIDGE_CRED_TOKEN"
-
-// EnvCredUsername optionally overrides the git username. Defaults to
-// "x-access-token", which GitHub accepts for installation tokens.
 const EnvCredUsername = "BRIDGE_CRED_USERNAME"
 
-// DefaultCredUsername is reported as the git username when the lane does not
-// override it.
+// EnvCredURL is the broker base URL; its host is the only host a cbt_ may be handed to.
+const EnvCredURL = "BRIDGE_CRED_URL"
+
+// DefaultCredUsername is reported when the lane does not override it.
 const DefaultCredUsername = "x-access-token"
 
-// RunGitHelper implements the git credential-helper protocol. args is the
-// helper's argv (args[0] is normally get|store|erase, supplied by git). It
-// never fails loudly: an empty token means "no credential".
+// GitHubHost is the upstream host a capability token must never be sent to.
+const GitHubHost = "github.com"
+
+// BrokerGitEntryPath is the broker git relay entry path: <BRIDGE_CRED_URL>/v1/git/git/github/<owner>/<repo>.git.
+const BrokerGitEntryPath = "/v1/git/git/github/"
+
+const (
+	gitHubURLPrefix = "https://github.com/"
+	gitHubSSHPrefix = "git@github.com:"
+)
+
+var capabilityTokenPrefixes = []string{"cbt_", "cbk_"}
+
+func isCapabilityToken(tok string) bool {
+	for _, p := range capabilityTokenPrefixes {
+		if strings.HasPrefix(tok, p) {
+			return true
+		}
+	}
+	return false
+}
+
+type gitCredRequest struct {
+	Protocol string
+	Host     string
+	Path     string
+	Username string
+}
+
+func hostnameOf(host string) string {
+	host = strings.TrimSpace(host)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		return h
+	}
+	return strings.TrimSuffix(host, "]")
+}
+
+func isGitHubHost(hostname string) bool {
+	h := strings.ToLower(strings.TrimSpace(hostname))
+	return h == GitHubHost || strings.HasSuffix(h, "."+GitHubHost)
+}
+
+func parseBrokerURL(raw string) (*url.URL, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return nil, false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return nil, false
+	}
+	return u, true
+}
+
+func brokerBasePrefix(brokerURL string) (string, bool) {
+	u, ok := parseBrokerURL(brokerURL)
+	if !ok {
+		return "", false
+	}
+	base := strings.TrimRight(u.Path, "/")
+	if i := strings.Index(base, "/v1/git/"); i >= 0 {
+		base = base[:i]
+	}
+	return u.Scheme + "://" + u.Host + base + BrokerGitEntryPath, true
+}
+
+// BrokerRemotePrefix returns the insteadOf replacement prefix for GitHub remotes.
+func BrokerRemotePrefix(brokerURL string) (string, bool) {
+	return brokerBasePrefix(brokerURL)
+}
+
+func validOwnerRepoPart(s string) bool {
+	if s == "" || s == "." || s == ".." || strings.Contains(s, "..") {
+		return false
+	}
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == '.' || r == '_' || r == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func parseGitHubRemote(remote string) (owner, repo string, ok bool) {
+	remote = strings.TrimSpace(remote)
+	if remote == "" || strings.ContainsAny(remote, " \t\r\n") {
+		return "", "", false
+	}
+	rest := ""
+	switch {
+	case strings.HasPrefix(remote, "git@"+GitHubHost+":"):
+		rest = strings.TrimPrefix(remote, "git@"+GitHubHost+":")
+	case strings.HasPrefix(remote, "ssh://git@"+GitHubHost+"/"):
+		rest = strings.TrimPrefix(remote, "ssh://git@"+GitHubHost+"/")
+	case strings.HasPrefix(remote, "https://"+GitHubHost+"/"), strings.HasPrefix(remote, "http://"+GitHubHost+"/"):
+		i := strings.Index(remote, "://")
+		rest = remote[i+3+len(GitHubHost)+1:]
+	case strings.HasPrefix(remote, GitHubHost+"/"):
+		rest = strings.TrimPrefix(remote, GitHubHost+"/")
+	default:
+		return "", "", false
+	}
+	if strings.ContainsAny(rest, "?#@") {
+		return "", "", false
+	}
+	rest = strings.TrimSuffix(rest, "/")
+	parts := strings.Split(rest, "/")
+	if len(parts) != 2 {
+		return "", "", false
+	}
+	owner, repo = parts[0], parts[1]
+	repo = strings.TrimSuffix(repo, ".git")
+	if repo == "" {
+		repo = parts[1]
+	}
+	if !validOwnerRepoPart(owner) || !validOwnerRepoPart(repo) {
+		return "", "", false
+	}
+	return owner, repo, true
+}
+
+// BrokerGitRemote rewrites a GitHub remote to broker form; idempotent for broker form; rejects non-GitHub/extra segments/embedded creds.
+func BrokerGitRemote(brokerURL, remote string) (string, bool) {
+	prefix, ok := brokerBasePrefix(brokerURL)
+	if !ok {
+		return "", false
+	}
+	if strings.HasPrefix(strings.TrimSpace(remote), prefix) {
+		if _, _, ok := parseGitHubRemote(brokerEntryToGitHub(strings.TrimSpace(remote), prefix)); ok {
+			return strings.TrimSpace(remote), true
+		}
+		return "", false
+	}
+	owner, repo, ok := parseGitHubRemote(remote)
+	if !ok {
+		return "", false
+	}
+	return prefix + owner + "/" + repo + ".git", true
+}
+
+func brokerEntryToGitHub(remote, prefix string) string {
+	return gitHubURLPrefix + strings.TrimPrefix(remote, prefix)
+}
+
+// InstallBrokerRemoteRewrite writes url.<prefix>.insteadOf = https://github.com/ (+ git@github.com:) into an existing gitconfig. No secret is written; missing file is a no-op.
+func InstallBrokerRemoteRewrite(gitconfigPath, brokerURL string) error {
+	prefix, ok := brokerBasePrefix(brokerURL)
+	if !ok {
+		return fmt.Errorf("credtools: invalid broker URL for git remote rewrite")
+	}
+	if _, err := os.Stat(gitconfigPath); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	key := "url." + prefix + ".insteadOf"
+	if err := gitConfigSet(gitconfigPath, "--replace-all", key, gitHubURLPrefix); err != nil {
+		return err
+	}
+	for _, v := range gitConfigValues(gitconfigPath, key) {
+		if v == gitHubSSHPrefix {
+			return nil
+		}
+	}
+	return gitConfigSet(gitconfigPath, "--add", key, gitHubSSHPrefix)
+}
+
+func gitConfigValues(path, key string) []string {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "git", "config", "--file", path, "--get-all", key).Output()
+	if err != nil {
+		return nil
+	}
+	var vals []string
+	for _, l := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		if l != "" {
+			vals = append(vals, l)
+		}
+	}
+	return vals
+}
+
+func gitConfigSet(path, op, key, value string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "config", "--file", path, op, key, value)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		_ = out
+		return fmt.Errorf("credtools: git config rewrite failed: %w", err)
+	}
+	return nil
+}
+
+func hostMatchesBroker(reqHost string, broker *url.URL, reqProtocol string) bool {
+	if broker == nil {
+		return false
+	}
+	reqHost = strings.TrimSpace(reqHost)
+	if reqHost == "" {
+		return false
+	}
+	reqName := strings.ToLower(hostnameOf(reqHost))
+	brokerName := strings.ToLower(broker.Hostname())
+	if reqName == "" || reqName != brokerName {
+		return false
+	}
+	// Effective ports must match exactly: a broker URL without a port means
+	// the scheme default (443/80), so host:8443 is a different origin and
+	// must not receive the token.
+	_, reqPort, _ := net.SplitHostPort(reqHost)
+	brokerPort := broker.Port()
+	if brokerPort == "" {
+		if broker.Scheme == "https" {
+			brokerPort = "443"
+		} else {
+			brokerPort = "80"
+		}
+	}
+	if reqPort == "" {
+		// git omits the port only when it is the scheme default.
+		switch reqProtocol {
+		case "http":
+			reqPort = "80"
+		case "https", "":
+			if broker.Scheme == "http" && reqProtocol == "" {
+				reqPort = "80"
+			} else {
+				reqPort = "443"
+			}
+		default:
+			reqPort = brokerPort
+		}
+	}
+	return reqPort == brokerPort
+}
+
+func tokenAllowedForRequest(token string, req gitCredRequest, brokerURL string) bool {
+	if token == "" {
+		return false
+	}
+	if req.Protocol != "" && req.Protocol != "https" && req.Protocol != "http" {
+		return false
+	}
+	broker, brokerOK := parseBrokerURL(brokerURL)
+	if brokerOK {
+		return hostMatchesBroker(req.Host, broker, req.Protocol)
+	}
+	if strings.TrimSpace(brokerURL) != "" {
+		return !isCapabilityToken(token)
+	}
+	if isCapabilityToken(token) {
+		return false
+	}
+	_ = isGitHubHost(hostnameOf(req.Host))
+	return true
+}
+
+// RunGitHelper implements the git credential-helper protocol; a token that must not go to the requesting host yields silence (exit 0).
 func RunGitHelper(args []string, getenv func(string) string, stdin io.Reader, stdout io.Writer) int {
 	op := ""
 	if len(args) > 0 {
@@ -49,26 +347,49 @@ func RunGitHelper(args []string, getenv func(string) string, stdin io.Reader, st
 	if user == "" {
 		user = DefaultCredUsername
 	}
-
-	// Consume the request (git writes "key=value" lines then a blank line) so
-	// git does not see a closed pipe.
+	var req gitCredRequest
 	if stdin != nil {
 		sc := bufio.NewScanner(stdin)
 		for sc.Scan() {
-			if strings.TrimSpace(sc.Text()) == "" {
+			line := strings.TrimSpace(sc.Text())
+			if line == "" {
 				break
+			}
+			k, v, ok := strings.Cut(line, "=")
+			if !ok {
+				continue
+			}
+			switch strings.TrimSpace(k) {
+			case "protocol":
+				req.Protocol = strings.TrimSpace(v)
+			case "host":
+				req.Host = strings.TrimSpace(v)
+			case "path":
+				req.Path = strings.TrimSpace(v)
+			case "username":
+				req.Username = strings.TrimSpace(v)
+			case "url":
+				if u, err := url.Parse(strings.TrimSpace(v)); err == nil && u.Host != "" {
+					if req.Protocol == "" {
+						req.Protocol = u.Scheme
+					}
+					if req.Host == "" {
+						req.Host = u.Host
+					}
+					if req.Path == "" {
+						req.Path = strings.TrimPrefix(u.Path, "/")
+					}
+				}
 			}
 		}
 	}
-
 	switch op {
 	case "get":
-		if token == "" {
+		if !tokenAllowedForRequest(token, req, getenv(EnvCredURL)) {
 			return 0
 		}
 		fmt.Fprintf(stdout, "username=%s\npassword=%s\n", user, token)
 	case "store", "erase":
-		// Nothing is persisted: the token lives in the environment only.
 	}
 	return 0
 }
