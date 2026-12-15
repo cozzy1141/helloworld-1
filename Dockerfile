@@ -72,11 +72,12 @@ RUN set -eu; arch="$(uname -m)"; \
       *) echo "unsupported arch: $arch" >&2; exit 1 ;; \
     esac; \
     tarball="go${GO_VERSION}.linux-${go_arch}.tar.gz"; \
-    curl -fsSL "https://go.dev/dl/${tarball}" -o "/tmp/${tarball}"; \
-    if [ -n "$go_sha" ]; then echo "$go_sha  /tmp/${tarball}" | sha256sum -c -; fi; \
+    tmpdir="$(mktemp -d)"; \
+    curl -fsSL "https://go.dev/dl/${tarball}" -o "${tmpdir}/${tarball}"; \
+    if [ -n "$go_sha" ]; then echo "$go_sha  ${tmpdir}/${tarball}" | sha256sum -c -; fi; \
     mkdir -p "/usr/local/lib/go${GO_VERSION}"; \
-    tar -xzf "/tmp/${tarball}" -C "/usr/local/lib/go${GO_VERSION}" --strip-components=1; \
-    rm -f "/tmp/${tarball}"; \
+    tar -xzf "${tmpdir}/${tarball}" -C "/usr/local/lib/go${GO_VERSION}" --strip-components=1; \
+    rm -rf "${tmpdir}"; \
     ln -sfn "/usr/local/lib/go${GO_VERSION}/bin/go" /usr/local/bin/go; \
     ln -sfn "/usr/local/lib/go${GO_VERSION}/bin/gofmt" /usr/local/bin/gofmt; \
     go version | grep -q "go${GO_VERSION}"
@@ -93,7 +94,11 @@ RUN pip install --no-cache-dir -r requirements.txt \
 COPY executor.yaml ./
 COPY harness/ ./harness/
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint
-RUN chmod 0755 /usr/local/bin/entrypoint
+# Go 自证脚本烘进镜像（EXECUTOR-GO-TOOLCHAIN-0118）：镜像里可直接
+# `verify-go-toolchain` 复验 which go / 版本 / temp-module go test，
+# 不必再从仓里挂载 scripts/ 出来。
+COPY scripts/verify_go_toolchain.sh /usr/local/bin/verify-go-toolchain
+RUN chmod 0755 /usr/local/bin/entrypoint /usr/local/bin/verify-go-toolchain
 
 USER colab
 EXPOSE 8790

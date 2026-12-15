@@ -77,9 +77,11 @@ DEFAULT_NODE_VERSION = "22.14.0"
 #: 20261210.md 租约本地实测 go1.27.5），此处 pin 该线已验证补丁 1.27.5。
 #: 两 arch 持官方 sha256（go.dev dl JSON 值，amd64 已按下载文件复核一致）。
 #: 防漂移契约：executor_lease.DEFAULT_GO_VERSION、根 Dockerfile 的
-#: ARG GO_VERSION、scripts/verify_go_toolchain.sh 的期望版本必须与此一致，
-#: tests/test_executor_go_toolchain_20261215.py 钉死四处；改版须同改四处
-#: 并更新两 arch sha（或传空 sha 经 build-arg/spec 关闭校验，不推荐）。
+#: ARG GO_VERSION、scripts/verify_go_toolchain.sh 的期望版本、
+#: kaggle/bootstrap.py 的 env 默认值（单文件不能 import harness，故默认值
+#: 同值镜像）必须与此一致，tests/test_executor_go_toolchain_20261215.py
+#: 与 _20261216.py 钉死；改版须同改全部落点并更新两 arch sha
+#: （或传空 sha 经 build-arg/spec 关闭校验，不推荐）。
 #: 取舍（详见 reports/executor-go-toolchain-20261215.md）：docker/root 镜像
 #: 走镜像层（+283MB 解压体积，换启动零时延、版本随 digest 不可变）；
 #: vm-systemd/kernel-blocking/Colab 租约没有可烘的镜像，走 bootstrap
@@ -827,12 +829,23 @@ def render_vm_systemd_install(
         "  if [ -n \"$sha\" ] && ! printf '%s  %s\\n' \"$sha\" \"$tmpdir/$tarball\" | sha256sum -c - >/dev/null; then",
         "    echo \"go toolchain: sha256 mismatch $tarball (degraded)\" >&2; rm -rf \"$tmpdir\"; return 0",
         "  fi",
-        "  mkdir -p \"/usr/local/lib/go${GO_VERSION}\"",
-        "  tar -xzf \"$tmpdir/$tarball\" -C \"/usr/local/lib/go${GO_VERSION}\" --strip-components=1",
+        "  mkdir -p /usr/local/lib",
+        "  stage=$(mktemp -d \"/usr/local/lib/.go${GO_VERSION}.staging.XXXXXX\")",
+        "  if ! tar -xzf \"$tmpdir/$tarball\" -C \"$stage\" --strip-components=1; then",
+        "    echo \"go toolchain: extract failed $tarball (degraded)\" >&2; rm -rf \"$tmpdir\" \"$stage\"; return 0",
+        "  fi",
         "  rm -rf \"$tmpdir\"",
+        "  if [ -x \"/usr/local/lib/go${GO_VERSION}/bin/go\" ] && [ \"$(/usr/local/lib/go${GO_VERSION}/bin/go version 2>/dev/null | awk '{print $3}')\" = \"go${GO_VERSION}\" ]; then",
+        "    rm -rf \"$stage\"",
+        "  else",
+        "    rm -rf \"/usr/local/lib/go${GO_VERSION}\"",
+        "    if ! mv \"$stage\" \"/usr/local/lib/go${GO_VERSION}\"; then",
+        "      echo \"go toolchain: install move failed (degraded)\" >&2; return 0",
+        "    fi",
+        "  fi",
         "  ln -sfn \"/usr/local/lib/go${GO_VERSION}/bin/go\" /usr/local/bin/go",
         "  ln -sfn \"/usr/local/lib/go${GO_VERSION}/bin/gofmt\" /usr/local/bin/gofmt",
-        "  echo \"go toolchain: installed $(go version)\"",
+        "  echo \"go toolchain: installed $(/usr/local/lib/go${GO_VERSION}/bin/go version 2>/dev/null || echo unavailable)\"",
         "}",
         "",
         "install_pi() {",
@@ -1068,7 +1081,7 @@ def render_kernel_blocking(
         % (spec.provider, spec.name)
     )
     body = r'''
-import base64, hashlib, json, os, shlex, shutil, subprocess, sys, tarfile, time, urllib.error, urllib.request
+import base64, hashlib, json, os, shlex, shutil, subprocess, sys, tarfile, tempfile, time, urllib.error, urllib.request
 
 PROVIDER = @@PROVIDER@@
 NAME = @@NAME@@
@@ -1198,13 +1211,17 @@ def ensure_go():
 
     版本命中 /usr/local/lib/go<ver>/bin/go 直接缓存复用不重下；下载或
     sha 校验失败只降级返回 unavailable:*，不拖垮 serve 与既有 units
-    （Go 不是 serve 运行依赖）。装好后 /usr/local/bin/go 软链 + 环境
-    GOTOOLCHAIN=local 防租约内静默换工具链版本漂移。
+    （Go 不是 serve 运行依赖）。下载落会话隔离 mkdtemp 目录（不再写
+    固定 /tmp/<tarball> 防并发覆写/半成品残留），解压到同父目录
+    staging 并校验 bin/go 版本后再 rename 进最终目录，中断不会留下
+    能被版本命中误判 cached 的半成品树。装好后 /usr/local/bin/go
+    软链 + 环境 GOTOOLCHAIN=local 防租约内静默换工具链版本漂移。
     """
     if not GO_ENABLED:
         return "disabled"
     want = GO_VERSION
-    install_bin = "/usr/local/lib/go%s/bin/go" % want
+    root = "/usr/local/lib/go%s" % want
+    install_bin = root + "/bin/go"
     for cand in (shutil.which("go"), "/usr/local/bin/go", install_bin):
         if cand and os.path.exists(cand) and _go_version_of(cand) == want:
             if not os.path.lexists("/usr/local/bin/go"):
@@ -1221,26 +1238,41 @@ def ensure_go():
     sha = GO_SHA256_AMD64 if arch == "amd64" else GO_SHA256_ARM64
     tarball = "go%s.linux-%s.tar.gz" % (want, arch)
     url = "https://go.dev/dl/" + tarball
-    tmp = "/tmp/" + tarball
+    dl_dir = tempfile.mkdtemp(prefix="bridge-go-%s-" % want)
+    staging = ""
     try:
+        tmp = os.path.join(dl_dir, tarball)
         got = download(url, tmp)
-        if sha and got != sha:
+        if sha and got != sha.lower():
             return "unavailable:sha-mismatch"
-        os.makedirs(install_bin.rsplit("/bin/", 1)[0], exist_ok=True)
+        parent = os.path.dirname(root) or "/usr/local/lib"
+        os.makedirs(parent, exist_ok=True)
+        staging = tempfile.mkdtemp(prefix=".go%s-staging-" % want, dir=parent)
         with tarfile.open(tmp, "r:gz") as tf:
             for m in tf.getmembers():
                 rel = m.name.split("/", 1)[1] if "/" in m.name else ""
-                if not rel or rel.startswith(".."):
+                if not rel:
+                    continue
+                dest = os.path.normpath(os.path.join(staging, rel))
+                if dest != staging and not dest.startswith(staging + os.sep):
                     continue
                 m.name = rel
-                tf.extract(m, install_bin.rsplit("/bin/", 1)[0])
+                tf.extract(m, staging)
+        if _go_version_of(os.path.join(staging, "bin", "go")) != want:
+            return "unavailable:version-mismatch"
+        if os.path.exists(install_bin) and _go_version_of(install_bin) == want:
+            pass  # 并发 bootstrap 已装好同一版本，丢弃 staging
+        else:
+            if os.path.lexists(root):
+                shutil.rmtree(root, ignore_errors=True)
+            os.rename(staging, root)
+            staging = ""
     except Exception as exc:
         return "unavailable:" + type(exc).__name__
     finally:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+        if staging:
+            shutil.rmtree(staging, ignore_errors=True)
+        shutil.rmtree(dl_dir, ignore_errors=True)
     if _go_version_of(install_bin) != want:
         return "unavailable:version-mismatch"
     try:
@@ -1559,11 +1591,12 @@ def render_docker(spec: BootstrapSpec) -> dict[str, str]:
             "aarch64|arm64) go_arch=arm64; go_sha=\"$GO_SHA256_ARM64\" ;; "
             "*) echo \"unsupported arch: $arch\" >&2; exit 1 ;; esac; "
             "tarball=\"go${GO_VERSION}.linux-${go_arch}.tar.gz\"; "
-            "curl -fsSL \"https://go.dev/dl/${tarball}\" -o \"/tmp/${tarball}\"; "
-            "if [ -n \"$go_sha\" ]; then echo \"$go_sha  /tmp/${tarball}\" | sha256sum -c -; fi; "
+            "tmpdir=$(mktemp -d); "
+            "curl -fsSL \"https://go.dev/dl/${tarball}\" -o \"$tmpdir/${tarball}\"; "
+            "if [ -n \"$go_sha\" ]; then echo \"$go_sha  $tmpdir/${tarball}\" | sha256sum -c -; fi; "
             "mkdir -p \"/usr/local/lib/go${GO_VERSION}\"; "
-            "tar -xzf \"/tmp/${tarball}\" -C \"/usr/local/lib/go${GO_VERSION}\" --strip-components=1; "
-            "rm -f \"/tmp/${tarball}\"; "
+            "tar -xzf \"$tmpdir/${tarball}\" -C \"/usr/local/lib/go${GO_VERSION}\" --strip-components=1; "
+            "rm -rf \"$tmpdir\"; "
             "ln -sfn \"/usr/local/lib/go${GO_VERSION}/bin/go\" /usr/local/bin/go; "
             "ln -sfn \"/usr/local/lib/go${GO_VERSION}/bin/gofmt\" /usr/local/bin/gofmt; "
             "go version | grep -q \"go${GO_VERSION}\"\n"

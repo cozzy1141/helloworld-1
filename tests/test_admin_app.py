@@ -814,6 +814,8 @@ class AdminHTTPTest(unittest.TestCase):
         }
         if shutil.which("rclone") is None:
             actually_missing.add("rclone")
+        if shutil.which("go") is None:
+            actually_missing.add("go")
 
         before = _oauth_mods()
         deps = aa.check_optional_deps()
@@ -822,7 +824,10 @@ class AdminHTTPTest(unittest.TestCase):
         self.assertIn("google_auth_oauthlib", deps)
         self.assertIn("mcp_server_colab_exec", deps)
         self.assertIn("rclone", deps)
-        self.assertEqual(set(deps), {"google_auth_oauthlib", "mcp_server_colab_exec", "rclone"})
+        self.assertIn("go", deps)
+        self.assertEqual(
+            set(deps), {"google_auth_oauthlib", "mcp_server_colab_exec", "rclone", "go"}
+        )
         # 状态必须与真实安装情况一致：真缺失才许报 missing，真装了必须报
         # 版本（或模块在、发行元数据不在时的 "installed" 回退）。这样缺失
         # 环境不误报失败，已装环境也不会被“报 missing”蒙混过关。

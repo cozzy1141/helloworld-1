@@ -582,7 +582,7 @@ def staging_self_check(harness_state=None, gitcred_state=None, capability=False,
 '''
 
 _BOOTSTRAP_TEMPLATE = r'''
-import base64, hashlib, io, json, os, re, shutil, signal, subprocess, sys, tarfile, time, urllib.request
+import base64, hashlib, io, json, os, re, shutil, signal, subprocess, sys, tarfile, tempfile, time, urllib.request
 
 BRIDGE_URL = @@BRIDGE_URL@@
 BRIDGE_SHA = @@BRIDGE_SHA@@
@@ -758,16 +758,21 @@ def _go_version_of(path):
 
 
 def ensure_go():
-    """Go 工具链预装（EXECUTOR-GO-TOOLCHAIN-1808；单点 GO_VERSION=1.27.5
+    """Go 工具链预装（EXECUTOR-GO-TOOLCHAIN-1808/0118；单点 GO_VERSION=1.27.5
     与 bridge go.mod 的 go 1.27 线对齐，版本/sha 由控制面渲染注入）。
 
     本地缓存 /usr/local/lib/go<ver>/bin/go 版本命中即跳过（同 VM 内
     bootstrap 重跑不重下 68MB）；下载走官方 go.dev/dl 并按渲染 sha 校验，
     失败只降级返回 unavailable:* 并继续启动 serve 与既有 units 装载——
     Go 不是 serve 运行依赖，绝不能因拉工具链失败拖垮整条租约。
-    装好后软链 /usr/local/bin/go(+gofmt) 并把本进程 env GOTOOLCHAIN=local
-    传给 serve 子进程：agent 在租约里跑 go test 不再静默换工具链漂移，
-    go.mod 高于 pin 时明确报错。
+    下载落会话隔离 mkdtemp 目录（不再写固定 /tmp/<tarball>，防同机并发
+    bootstrap 互相覆写、残留半成品被下次误读）；解压到最终根同父目录的
+    staging 目录，校验 staging/bin/go 版本后再 rename 进最终目录——
+    中途中断不会在最终位置留下能被版本命中误判 cached 的半成品树，
+    并发装好同一版本时直接丢弃 staging。装好后软链 /usr/local/bin/go
+    (+gofmt) 并把本进程 env GOTOOLCHAIN=local 传给 serve 子进程：
+    agent 在租约里跑 go test 不再静默换工具链漂移，go.mod 高于 pin
+    时明确报错。
     """
     if not GO_ENABLED:
         return "disabled"
@@ -789,8 +794,10 @@ def ensure_go():
         return "unavailable:unsupported-arch"
     sha = GO_SHA256_AMD64 if arch == "amd64" else GO_SHA256_ARM64
     tarball = "go%s.linux-%s.tar.gz" % (want, arch)
-    tmp = "/tmp/" + tarball
+    dl_dir = tempfile.mkdtemp(prefix="bridge-go-%s-" % want)
+    staging = ""
     try:
+        tmp = os.path.join(dl_dir, tarball)
         req = urllib.request.Request(
             "https://go.dev/dl/" + tarball,
             headers={"User-Agent": "bridge-executor/2.0"})
@@ -798,21 +805,34 @@ def ensure_go():
             shutil.copyfileobj(resp, f)
         if sha and sha256_file(tmp) != sha.lower():
             return "unavailable:sha-mismatch"
-        os.makedirs(root, exist_ok=True)
+        parent = os.path.dirname(root) or "/usr/local/lib"
+        os.makedirs(parent, exist_ok=True)
+        staging = tempfile.mkdtemp(prefix=".go%s-staging-" % want, dir=parent)
         with tarfile.open(tmp, "r:gz") as tf:
             for m in tf.getmembers():
                 rel = m.name.split("/", 1)[1] if "/" in m.name else ""
-                if not rel or rel.startswith(".."):
+                if not rel:
+                    continue
+                dest = os.path.normpath(os.path.join(staging, rel))
+                if dest != staging and not dest.startswith(staging + os.sep):
                     continue
                 m.name = rel
-                tf.extract(m, root)
+                tf.extract(m, staging)
+        if _go_version_of(os.path.join(staging, "bin", "go")) != want:
+            return "unavailable:version-mismatch"
+        if os.path.exists(install_bin) and _go_version_of(install_bin) == want:
+            pass  # 并发 bootstrap 已装好同一版本，丢弃 staging
+        else:
+            if os.path.lexists(root):
+                shutil.rmtree(root, ignore_errors=True)
+            os.rename(staging, root)
+            staging = ""
     except Exception as exc:
         return "unavailable:" + type(exc).__name__
     finally:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+        if staging:
+            shutil.rmtree(staging, ignore_errors=True)
+        shutil.rmtree(dl_dir, ignore_errors=True)
     if _go_version_of(install_bin) != want:
         return "unavailable:version-mismatch"
     try:

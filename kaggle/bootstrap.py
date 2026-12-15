@@ -33,6 +33,7 @@ nonce 配置来源（按优先级）
     __KAGGLE_REGISTER__ name=kaggle name_source=claim lease_source=claim
     __BRIDGE_PID__ 1234
     __BRIDGE_NODE__ 22.23.4
+    __BRIDGE_GO__ installed:1.27.5
     __BRIDGE_PI__ 1.8.0
     __BRIDGE_STATE__ downloaded
     __BRIDGE_ARTIFACTS__ {...}
@@ -57,6 +58,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -125,6 +127,26 @@ PI_ENABLED = os.environ.get("BRIDGE_PI", "1") not in ("0", "false", "off", "no")
 LEASE_TTL_S = int(float(os.environ.get("BRIDGE_LEASE_TTL_S", str(12 * 3600))))
 NODE_VERSION = os.environ.get("BRIDGE_NODE_VERSION", "22.23.4")
 NODE_SHA256 = os.environ.get("BRIDGE_NODE_SHA256", "").lower()
+#: Go 工具链 pin（EXECUTOR-GO-TOOLCHAIN-0118 补齐 kaggle 面）：与
+#: harness/provider_bootstrap.DEFAULT_GO_VERSION 单点同值（bridge go.mod
+#: 要求 go 1.27 线），本文件单文件独立运行不能 import harness，故 env
+#: 可覆盖 + 默认值同值镜像，由 tests/test_executor_go_toolchain_20261216.py
+#: 钉死防漂移。GO_PREFIX 供测试/本地模拟把安装根指向隔离前缀（默认
+#: /usr/local/lib 与 colab/kernel 路径同口径）。
+GO_VERSION = os.environ.get("BRIDGE_GO_VERSION", "1.27.5")
+GO_SHA256_AMD64 = os.environ.get(
+    "BRIDGE_GO_SHA256_AMD64",
+    "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91",
+).lower()
+GO_SHA256_ARM64 = os.environ.get(
+    "BRIDGE_GO_SHA256_ARM64",
+    "6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb",
+).lower()
+GO_ENABLED = os.environ.get("BRIDGE_GO", "1") not in ("0", "false", "off", "no")
+GO_PREFIX = os.environ.get("BRIDGE_GO_PREFIX", "/usr/local/lib")
+#: go/gofmt 软链目录（默认 /usr/local/bin 与 colab/kernel 同口径；测试/本地
+#: 模拟可用 BRIDGE_GO_LINK_DIR 指向隔离目录，避免覆写系统 go）。
+GO_LINK_DIR = os.environ.get("BRIDGE_GO_LINK_DIR", "/usr/local/bin")
 NODE_MIN = (22, 19)
 HEARTBEAT_S = int(float(os.environ.get("BRIDGE_HEARTBEAT_S", "60")))
 
@@ -824,6 +846,101 @@ def ensure_node() -> str:
     except OSError:
         pass
     return _link_node(os.path.join(extract_to, name, "bin"))
+
+
+def _go_version_of(path: str) -> str:
+    try:
+        r = subprocess.run([path, "version"], capture_output=True, text=True, timeout=30)
+    except Exception:
+        return ""
+    for tok in (r.stdout or "").split():
+        if tok.startswith("go") and tok[2:].replace(".", "").isdigit():
+            return tok[2:]
+    return ""
+
+
+def ensure_go() -> str:
+    """Go 工具链预装（与 colab/kernel 同口径，失败降级不拖垮租约）。
+
+    版本命中 ``<GO_PREFIX>/go<ver>/bin/go`` 直接缓存复用不重下 68MB；
+    下载走官方 go.dev/dl 并按 sha 校验，任何失败只返回 unavailable:*
+    继续启动（Go 不是 bridge serve 运行依赖，绝不能按致命错误处理）。下载落
+    会话隔离 mkdtemp 目录（不写固定 /tmp/<tarball> 防同机并发覆写），
+    解压到安装根同父目录的 staging、校验 bin/go 版本后再 rename 进
+    最终目录，中断不会留下能被版本命中误判 cached 的半成品树。装好后
+    软链 /usr/local/bin/go(+gofmt) 并把 GOTOOLCHAIN=local 写入本进程
+    env，start_bridge 的 env 拷贝随之继承（防租约内静默换工具链漂移）。
+    """
+    if not GO_ENABLED:
+        return "disabled"
+    want = GO_VERSION
+    root = os.path.join(GO_PREFIX, "go%s" % want)
+    install_bin = os.path.join(root, "bin", "go")
+    for cand in (shutil.which("go"), os.path.join(GO_LINK_DIR, "go"), install_bin):
+        if cand and os.path.exists(cand) and _go_version_of(cand) == want:
+            if not os.path.lexists(os.path.join(GO_LINK_DIR, "go")):
+                try:
+                    os.makedirs(GO_LINK_DIR, exist_ok=True)
+                    os.symlink(os.path.abspath(cand), os.path.join(GO_LINK_DIR, "go"))
+                except OSError:
+                    pass
+            os.environ["GOTOOLCHAIN"] = "local"
+            return "cached:" + want
+    arch = {"x86_64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(os.uname().machine, "")
+    if not arch:
+        return "unavailable:unsupported-arch"
+    sha = GO_SHA256_AMD64 if arch == "amd64" else GO_SHA256_ARM64
+    tarball = "go%s.linux-%s.tar.gz" % (want, arch)
+    url = "https://go.dev/dl/" + tarball
+    dl_dir = tempfile.mkdtemp(prefix="bridge-go-%s-" % want)
+    staging = ""
+    try:
+        tmp = os.path.join(dl_dir, tarball)
+        got = download(url, tmp, timeout=600)
+        if sha and got != sha.lower():
+            return "unavailable:sha-mismatch"
+        os.makedirs(GO_PREFIX, exist_ok=True)
+        staging = tempfile.mkdtemp(prefix=".go%s-staging-" % want, dir=GO_PREFIX)
+        with tarfile.open(tmp, "r:gz") as tf:
+            for m in tf.getmembers():
+                rel = m.name.split("/", 1)[1] if "/" in m.name else ""
+                if not rel:
+                    continue
+                dest = os.path.normpath(os.path.join(staging, rel))
+                if dest != staging and not dest.startswith(staging + os.sep):
+                    continue
+                m.name = rel
+                tf.extract(m, staging)
+        if _go_version_of(os.path.join(staging, "bin", "go")) != want:
+            return "unavailable:version-mismatch"
+        if os.path.exists(install_bin) and _go_version_of(install_bin) == want:
+            pass  # 并发 bootstrap 已装好同一版本，丢弃 staging
+        else:
+            if os.path.lexists(root):
+                shutil.rmtree(root, ignore_errors=True)
+            os.rename(staging, root)
+            staging = ""
+    except Exception as exc:
+        return "unavailable:" + type(exc).__name__
+    finally:
+        if staging:
+            shutil.rmtree(staging, ignore_errors=True)
+        shutil.rmtree(dl_dir, ignore_errors=True)
+    if _go_version_of(install_bin) != want:
+        return "unavailable:version-mismatch"
+    try:
+        os.makedirs(GO_LINK_DIR, exist_ok=True)
+        for tool in ("go", "gofmt"):
+            try:
+                link_tmp = os.path.join(GO_LINK_DIR, ".%s.tmp-go" % tool)
+                os.symlink(os.path.join(root, "bin", tool), link_tmp)
+                os.replace(link_tmp, os.path.join(GO_LINK_DIR, tool))
+            except OSError:
+                pass
+    except OSError:
+        pass
+    os.environ["GOTOOLCHAIN"] = "local"
+    return "installed:" + want
 
 
 def ensure_roots() -> None:
@@ -1724,6 +1841,7 @@ def main() -> int:
 
     node_version = ensure_node()
     emit("__BRIDGE_NODE__", node_version or "none")
+    emit("__BRIDGE_GO__", ensure_go())
 
     emit("__BRIDGE_STATE__", ensure_bridge())
     emit("__BRIDGE_ARTIFACTS__", json.dumps(ensure_artifacts(), sort_keys=True))
