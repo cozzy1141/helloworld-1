@@ -630,15 +630,18 @@ func (r *acpRunner) prepareMigrationLease(ctx context.Context, target preflight.
 	// 是全新执行端，没有 wrapper 二进制也没有 /tmp/.bridge-mcp.* 文件，
 	// 接管的 session/load 里就算带着 codeg-mcp 配置也起不来——恢复后的
 	// 工具清单缺 lane_notify（codeg-mcp 聚合器的工具）、模型落回 bash，
-	// done 再也写不进 inbox。失败与首次派发同语义：记日志继续接管。
+	// done 再也写不进 inbox。失败与首次派发同语义：显式失败（返回
+	// error，迁移循环换租约、耗尽后终局收场），绝不再「记日志继续接管」
+	// 成无 lane_notify 的降级会话（5268 fail-open 根因之一）。
 	if r.f != nil && r.f.mcpTunnel {
-		if eff, err := ensureMCPTunnel(ctx, c, r.f.mcpURL, r.f.mcpSecret, r.f.mcpWrapper, r.f.verbose); err != nil {
+		eff, err := ensureMCPTunnel(ctx, c, r.f.mcpURL, r.f.mcpSecret, r.f.mcpWrapper, r.f.verbose)
+		if err != nil {
 			r.mcpWrapperEffective.Store("")
-			r.logf("MIGRATE-MCP-TUNNEL-ERR trace=%s to=%s err=%v（继续接管，MCP 工具可能不可用）", r.cfg.trace, target.Lease.Backend, err)
-		} else {
-			r.mcpWrapperEffective.Store(eff)
-			r.logf("MIGRATE-MCP-TUNNEL-OK trace=%s to=%s eff=%s", r.cfg.trace, target.Lease.Backend, eff)
+			r.logf("MIGRATE-MCP-TUNNEL-ERR trace=%s to=%s err=%v", r.cfg.trace, target.Lease.Backend, err)
+			return c, nil, "", fmt.Errorf("mcp tunnel prepare: %w", err)
 		}
+		r.mcpWrapperEffective.Store(eff)
+		r.logf("MIGRATE-MCP-TUNNEL-OK trace=%s to=%s eff=%s", r.cfg.trace, target.Lease.Backend, eff)
 	}
 	if err := r.forcePushWorkspace(ctx, c); err != nil {
 		return c, nil, "", fmt.Errorf("workspace push: %w", err)
