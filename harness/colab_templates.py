@@ -1741,6 +1741,139 @@ def run_executor_units(node_version, warmup=None):
     return result
 
 
+# —— chromium deps 预装（Playwright chromium install-deps 同源清单，五落点同值，见 tests/test_chromium_deps.py）——
+CHROMIUM_DEPS_LIBS = (
+    "libasound.so.2",
+    "libatk-1.0.so.0",
+    "libatk-bridge-2.0.so.0",
+    "libatspi.so.0",
+    "libcairo.so.2",
+    "libcups.so.2",
+    "libdbus-1.so.3",
+    "libdrm.so.2",
+    "libgbm.so.1",
+    "libgio-2.0.so.0",
+    "libglib-2.0.so.0",
+    "libgobject-2.0.so.0",
+    "libnspr4.so",
+    "libnss3.so",
+    "libnssutil3.so",
+    "libpango-1.0.so.0",
+    "libsmime3.so",
+    "libssl3.so",
+    "libX11.so.6",
+    "libXcomposite.so.1",
+    "libXdamage.so.1",
+    "libXext.so.6",
+    "libXfixes.so.3",
+    "libXrandr.so.2",
+    "libxcb.so.1",
+    "libxkbcommon.so.0",
+)
+CHROMIUM_DEPS_PACKAGES = (
+    "libasound2",
+    "libatk-bridge2.0-0",
+    "libatk1.0-0",
+    "libatspi2.0-0",
+    "libcairo2",
+    "libcups2",
+    "libdbus-1-3",
+    "libdrm2",
+    "libgbm1",
+    "libglib2.0-0",
+    "libnspr4",
+    "libnss3",
+    "libpango-1.0-0",
+    "libx11-6",
+    "libxcb1",
+    "libxcomposite1",
+    "libxdamage1",
+    "libxext6",
+    "libxfixes3",
+    "libxkbcommon0",
+    "libxrandr2",
+)
+CHROMIUM_DEPS_PACKAGES_T64 = (
+    "libasound2t64",
+    "libatk-bridge2.0-0t64",
+    "libatk1.0-0t64",
+    "libatspi2.0-0t64",
+    "libcairo2",
+    "libcups2t64",
+    "libdbus-1-3",
+    "libdrm2",
+    "libgbm1",
+    "libglib2.0-0t64",
+    "libnspr4",
+    "libnss3",
+    "libpango-1.0-0",
+    "libx11-6",
+    "libxcb1",
+    "libxcomposite1",
+    "libxdamage1",
+    "libxext6",
+    "libxfixes3",
+    "libxkbcommon0",
+    "libxrandr2",
+)
+
+def _chromium_deps_missing_libs():
+    try:
+        r = subprocess.run(["ldconfig", "-p"], capture_output=True, text=True, timeout=60)
+        out = (r.stdout or "") + (r.stderr or "")
+    except Exception:
+        out = ""
+    return [lib for lib in CHROMIUM_DEPS_LIBS if lib not in out]
+
+
+def _chromium_deps_fingerprint():
+    joined = "".join(x + "\n" for x in CHROMIUM_DEPS_LIBS + CHROMIUM_DEPS_PACKAGES + CHROMIUM_DEPS_PACKAGES_T64)
+    return hashlib.sha256(joined.encode()).hexdigest()
+
+
+def _chromium_deps_write_cache():
+    path = os.environ.get("BRIDGE_CHROMIUM_DEPS_CACHE", "/tmp/chromium-deps.sha256")
+    try:
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(path, "w") as f:
+            f.write(_chromium_deps_fingerprint() + "\n")
+    except OSError:
+        pass
+
+
+def ensure_chromium_deps():
+    # BRIDGE_CHROMIUM_DEPS=0 可关；全在则零 apt；缺失才整表 apt（先旧名、失败换 -t64），
+    # 失败日志带 rc + 尾部错误，仍缺则明确 missing:<libs> 不静默。
+    if os.environ.get("BRIDGE_CHROMIUM_DEPS") == "0":
+        return "disabled"
+    if not _chromium_deps_missing_libs():
+        _chromium_deps_write_cache()
+        return "cached:all-libs-present"
+    for label, pkgs in (("base", CHROMIUM_DEPS_PACKAGES), ("t64", CHROMIUM_DEPS_PACKAGES_T64)):
+        ok = True
+        for argv in (["apt-get", "update"], ["apt-get", "install", "-y", "--no-install-recommends"] + list(pkgs)):
+            try:
+                r = subprocess.run(argv, capture_output=True, text=True, timeout=900)
+                rc = r.returncode
+                tail = ((r.stderr or "") + (r.stdout or ""))[-500:]
+            except Exception as exc:
+                rc = -1
+                tail = "%s: %s" % (type(exc).__name__, exc)
+            if rc != 0:
+                print("chromium-deps apt %s failed rc=%s tail=%s" % (label, rc, tail.replace("\n", " ")), flush=True)
+                ok = False
+                break
+        if ok:
+            break
+    missing = _chromium_deps_missing_libs()
+    if not missing:
+        _chromium_deps_write_cache()
+        return "installed:all-libs-present"
+    return "missing:" + ",".join(missing)
+
+
 def kill_old():
     # 列表形式调 pkill（不用 shell）：NAME 即便含元字符也不会被解释；
     # 另有 LeaseConfig.__post_init__ 的白名单做第一道防线。
@@ -1883,6 +2016,8 @@ reap_state = reap_orphans()
 # 默认 profile 只装 pi（+ 必需 pi-acp-pkg）；codex/其它 artifacts 不再 bootstrap
 # 全量安装。loader 自己打印 __EXECUTOR_UNITS__ 与各单元 marker。
 executor_state = run_executor_units(node_version)
+# install_codex_acp 后（codex-acp 经 executor units 的 npm-prefix installer 落盘）预装 chromium 系统库。
+print("__BRIDGE_CHROMIUM_DEPS__", ensure_chromium_deps(), flush=True)
 kill_old()
 pid = start_bridge()
 print("__BRIDGE_PID__", pid)
