@@ -749,6 +749,89 @@ func TestLeaseStatsNoTokenOnRefresh(t *testing.T) {
 	}
 }
 
+// TestLeaseRenewTooSoonRetryAfter is the broker half of the renew-too-soon
+// fix: a renewal inside the interval is refused 429 with the remaining
+// interval advertised (Retry-After header + retry_after_s body + the
+// client's LeaseClientError.RetryAfter), the capability is NOT revoked or
+// otherwise harmed, and a renewal after the interval succeeds well before
+// expiry. Store-side, the Denial itself must carry the same remaining time.
+func TestLeaseRenewTooSoonRetryAfter(t *testing.T) {
+	f := newLeaseFixture(t, true)
+	start := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	now := start
+	f.store.SetClock(func() time.Time { return now })
+	spec := leaseTestSpec()
+	spec.TTL = 10 * time.Minute
+	spec.MaxTTL = 30 * time.Minute
+	spec.RenewInterval = time.Minute // 60s
+	spec.MaxRenews = 4
+	sess, err := f.client.Bootstrap(context.Background(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 15s in: 45s of the interval remain. Store-side denial carries it.
+	now = start.Add(15 * time.Second)
+	_, derr := f.store.RenewLease(sess.Token, spec.Lease, spec.Lane, spec.TTL)
+	var denial *Denial
+	if !errors.As(derr, &denial) || denial.Code != CodeRenewTooSoon {
+		t.Fatalf("early store renew: %v", derr)
+	}
+	if denial.RetryAfter != 45*time.Second {
+		t.Fatalf("denial retry_after = %s, want 45s", denial.RetryAfter)
+	}
+
+	// Wire-side: 429 + Retry-After header + retry_after_s body.
+	resp, err := http.Post(f.admin.URL+"/v1/lease/renew", "application/json",
+		strings.NewReader(`{"token":"`+sess.Token+`","lease":"`+spec.Lease+`","lane":"`+spec.Lane+`","ttl_s":600}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("early HTTP renew status = %d, want 429", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Retry-After"); got != "45" {
+		t.Fatalf("Retry-After header = %q, want 45", got)
+	}
+	var body struct {
+		Code        string  `json:"code"`
+		RetryAfterS float64 `json:"retry_after_s"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if body.Code != string(CodeRenewTooSoon) || body.RetryAfterS != 45 {
+		t.Fatalf("early HTTP renew body = %+v, want code=%s retry_after_s=45", body, CodeRenewTooSoon)
+	}
+
+	// Client-side: the typed error carries RetryAfter and the capability is
+	// untouched (still active, same expiry) — too-soon revokes nothing.
+	err = sess.Renew(context.Background())
+	if !isClientCode(err, CodeRenewTooSoon) {
+		t.Fatalf("early client renew: %v", err)
+	}
+	var le *LeaseClientError
+	if !errors.As(err, &le) || le.RetryAfter != 45*time.Second {
+		t.Fatalf("client retry_after = %v, want 45s (err=%v)", le, err)
+	}
+	if rec, err := f.store.Lookup(sess.Token); err != nil || rec.Status != StatusActive {
+		t.Fatalf("capability after too-soon = %+v err=%v, want still active", rec, err)
+	}
+
+	// After the interval (and long before the 10m expiry) renewal succeeds.
+	now = start.Add(61 * time.Second)
+	if err := sess.Renew(context.Background()); err != nil {
+		t.Fatalf("renew after interval: %v", err)
+	}
+	if sess.Cap.RenewCount != 1 {
+		t.Fatalf("renew_count = %d, want 1", sess.Cap.RenewCount)
+	}
+	if !sess.Cap.ExpiresAt.After(now) || sess.Cap.ExpiresAt.Sub(now) != spec.TTL {
+		t.Fatalf("expiry after renew = %s (now %s), want now+ttl", sess.Cap.ExpiresAt, now)
+	}
+}
+
 // isDenialCode reports whether err is a *Denial with the given code.
 func isDenialCode(err error, code DenialCode) bool {
 	var d *Denial

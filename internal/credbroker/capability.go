@@ -106,6 +106,11 @@ type Denial struct {
 	Op    string
 	Scope string
 	Hint  string
+	// RetryAfter is set only for the transient renew-too-soon refusal: the
+	// remaining lease renew interval the caller must wait before a retry can
+	// succeed. It is surfaced on the wire as the Retry-After header and the
+	// retry_after_s body field (see writeDenial), never as a secret.
+	RetryAfter time.Duration
 }
 
 func (d *Denial) Error() string {

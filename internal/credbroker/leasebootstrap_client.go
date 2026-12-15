@@ -81,16 +81,37 @@ type LeaseClientError struct {
 	Status  int
 	Code    DenialCode
 	Message string
+	// RetryAfter is the broker-advertised wait before a retry can succeed.
+	// It is set only for the transient 429 renew-too-soon refusal (parsed
+	// from the Retry-After header / retry_after_s body field) and is zero
+	// for every fatal refusal.
+	RetryAfter time.Duration
 }
 
 func (e *LeaseClientError) Error() string {
+	var s string
 	if e.Code != "" && e.Message != "" {
-		return fmt.Sprintf("cred-lease: broker refused status=%d code=%s hint=%s", e.Status, e.Code, e.Message)
+		s = fmt.Sprintf("cred-lease: broker refused status=%d code=%s hint=%s", e.Status, e.Code, e.Message)
+	} else if e.Code != "" {
+		s = fmt.Sprintf("cred-lease: broker refused status=%d code=%s", e.Status, e.Code)
+	} else {
+		s = fmt.Sprintf("cred-lease: broker refused status=%d", e.Status)
 	}
-	if e.Code != "" {
-		return fmt.Sprintf("cred-lease: broker refused status=%d code=%s", e.Status, e.Code)
+	if e.RetryAfter > 0 {
+		s += fmt.Sprintf(" retry_after=%s", e.RetryAfter.Round(time.Millisecond))
 	}
-	return fmt.Sprintf("cred-lease: broker refused status=%d", e.Status)
+	return s
+}
+
+// IsRenewTooSoon reports whether err is the transient broker refusal
+// (429 / renew-too-soon): the renewal arrived before the lease renew
+// interval elapsed. It is retryable by waiting RetryAfter (or one renew
+// interval) and trying again; it must never be treated as a dead lease.
+// Every other refusal (expired, revoked, unknown token, lease/lane
+// mismatch, renewal cap, transport error) is fatal and returns false.
+func IsRenewTooSoon(err error) bool {
+	var le *LeaseClientError
+	return errors.As(err, &le) && le.Code == CodeRenewTooSoon
 }
 
 type leaseBootstrapRequest struct {
@@ -310,17 +331,30 @@ func (c *LeaseClient) Derive(ctx context.Context, parentToken string, spec Deriv
 }
 
 // KeepAlive renews every interval until ctx is done, then revokes the lease
-// capability. It returns nil on a clean lease end; a renewal refusal stops the
-// loop and is returned (the lease host must treat the lease as dead).
+// capability. It returns nil on a clean lease end; a fatal renewal refusal
+// (expired, revoked, unknown token, mismatch, renewal cap) stops the loop,
+// revokes the lease and is returned (the lease host must treat it as dead).
+//
+// A renew-too-soon refusal (429) is NOT fatal: the broker measures the
+// interval from its own issuance/last-renew timestamps, so this watcher's
+// ticker (started at process start, possibly by a restarted or duplicated
+// container, possibly racing a one-shot host renew, possibly skewed by a
+// few seconds of clock difference) can legitimately fire inside the
+// broker's window. The watcher therefore backs off for the broker-advertised
+// retry_after (falling back to the lease renew interval against an older
+// broker) and retries, without revoking. If the lease expires while
+// waiting, the next attempt fails with the true fatal code and the normal
+// revoke path runs.
 func (s *LeaseSession) KeepAlive(ctx context.Context, interval time.Duration, logf func(string, ...any)) error {
 	if interval <= 0 {
 		interval = DefaultLeaseRenewInterval
 	}
-	t := time.NewTicker(interval)
-	defer t.Stop()
+	delay := interval
 	for {
+		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			// Lease end: revoke regardless of why the lease stopped. Use a
 			// short detached context so a cancelled parent still reaches the
 			// broker.
@@ -334,33 +368,74 @@ func (s *LeaseSession) KeepAlive(ctx context.Context, interval time.Duration, lo
 				logf("cred-lease: lease ended, revoked=%d", n)
 			}
 			return nil
-		case <-t.C:
-			if err := s.Renew(ctx); err != nil {
+		case <-timer.C:
+		}
+		if err := s.Renew(ctx); err != nil {
+			if ctx.Err() != nil {
+				// Cancelled mid-renewal (lease end / shutdown): not a broker
+				// refusal. Loop back so the ctx.Done branch performs the
+				// normal lease-end revoke instead of a renewal-failure one.
+				continue
+			}
+			if IsRenewTooSoon(err) {
+				// Transient: back off and retry. Never revoke, never exit —
+				// the capability is still valid (that is precisely why the
+				// broker could measure elapsed time against it).
+				retry := renewTooSoonRetryAfter(err, s, interval)
 				if logf != nil {
-					logf("cred-lease: renewal refused: %v", err)
+					logf("cred-lease: renewal too soon, backing off retry_after=%s (lease kept): %v", retry, err)
 				}
-				// The watcher is about to stop, so the lease has no keeper.
-				// Revoke now instead of leaving the capability alive until
-				// max_expires_at; end is idempotent and uses a detached
-				// context so a refused renewal still reaches the broker.
-				endCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				n, eerr := s.End(endCtx, "lease-renew-failed")
-				cancel()
-				if logf != nil {
-					if eerr != nil {
-						logf("cred-lease: revoke after renewal failure: %v", eerr)
-					} else {
-						logf("cred-lease: revoked after renewal failure, revoked=%d", n)
-					}
-				}
-				return err
+				delay = retry
+				continue
 			}
 			if logf != nil {
-				logf("cred-lease: renewed id=%s renew_count=%d expires_at=%s",
-					s.Cap.ID, s.Cap.RenewCount, s.Cap.ExpiresAt.UTC().Format(time.RFC3339))
+				logf("cred-lease: renewal refused: %v", err)
 			}
+			// The watcher is about to stop, so the lease has no keeper.
+			// Revoke now instead of leaving the capability alive until
+			// max_expires_at; end is idempotent and uses a detached
+			// context so a refused renewal still reaches the broker.
+			endCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			n, eerr := s.End(endCtx, "lease-renew-failed")
+			cancel()
+			if logf != nil {
+				if eerr != nil {
+					logf("cred-lease: revoke after renewal failure: %v", eerr)
+				} else {
+					logf("cred-lease: revoked after renewal failure, revoked=%d", n)
+				}
+			}
+			return err
+		}
+		delay = interval
+		if logf != nil {
+			logf("cred-lease: renewed id=%s renew_count=%d expires_at=%s",
+				s.Cap.ID, s.Cap.RenewCount, s.Cap.ExpiresAt.UTC().Format(time.RFC3339))
 		}
 	}
+}
+
+// renewTooSoonRetryAfter picks the backoff before retrying a too-soon
+// renewal: the broker-advertised retry_after when present, otherwise the
+// lease's own renew interval (an older broker sends neither field),
+// otherwise the watcher's tick interval. A small margin avoids landing
+// exactly on the broker's boundary, and a floor keeps a misbehaving
+// broker from turning the watcher into a spin loop. The result is not
+// capped at the lease expiry: if the wait runs past expiry, the retry
+// fails with the true fatal code and KeepAlive revokes as designed.
+func renewTooSoonRetryAfter(err error, s *LeaseSession, interval time.Duration) time.Duration {
+	retry := interval
+	var le *LeaseClientError
+	if errors.As(err, &le) && le.RetryAfter > 0 {
+		retry = le.RetryAfter
+	} else if s != nil && s.Cap != nil && s.Cap.RenewIntervalS > 0 {
+		retry = time.Duration(s.Cap.RenewIntervalS) * time.Second
+	}
+	const floor = 10 * time.Millisecond
+	if retry < floor {
+		retry = floor
+	}
+	return retry + 10*time.Millisecond
 }
 
 // post sends one JSON request and decodes the response. Error bodies are
@@ -389,10 +464,26 @@ func (c *LeaseClient) post(ctx context.Context, path string, in, out any) error 
 		var d struct {
 			Code DenialCode `json:"code"`
 			Hint string     `json:"hint"`
+			// retry_after_s is the precise broker wait (fractional seconds);
+			// retry_after is accepted as an alias.
+			RetryAfterS *float64 `json:"retry_after_s"`
+			RetryAfter  *float64 `json:"retry_after"`
 		}
 		if json.Unmarshal(raw, &d) == nil {
 			le.Code = d.Code
 			le.Message = Sanitize(shortLine(d.Hint, 120))
+			if d.RetryAfterS != nil && *d.RetryAfterS > 0 {
+				le.RetryAfter = time.Duration(*d.RetryAfterS * float64(time.Second))
+			} else if d.RetryAfter != nil && *d.RetryAfter > 0 {
+				le.RetryAfter = time.Duration(*d.RetryAfter * float64(time.Second))
+			}
+		}
+		if le.RetryAfter <= 0 {
+			// Standard header fallback (whole seconds), e.g. from a broker
+			// that only sends Retry-After.
+			if secs, err := time.ParseDuration(resp.Header.Get("Retry-After") + "s"); err == nil && secs > 0 {
+				le.RetryAfter = secs
+			}
 		}
 		if le.Code == "" {
 			// The admin plane answers some refusals with a plain-text code or
