@@ -82,6 +82,215 @@ SERVICE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
+# —— chromium deps 预装（Playwright chromium install-deps 同源清单，五落点同值，见 tests/test_chromium_deps.py）——
+CHROMIUM_DEPS_LIBS = (
+    "libasound.so.2",
+    "libatk-1.0.so.0",
+    "libatk-bridge-2.0.so.0",
+    "libatspi.so.0",
+    "libcairo.so.2",
+    "libcups.so.2",
+    "libdbus-1.so.3",
+    "libdrm.so.2",
+    "libgbm.so.1",
+    "libgio-2.0.so.0",
+    "libglib-2.0.so.0",
+    "libgobject-2.0.so.0",
+    "libnspr4.so",
+    "libnss3.so",
+    "libnssutil3.so",
+    "libpango-1.0.so.0",
+    "libsmime3.so",
+    "libssl3.so",
+    "libX11.so.6",
+    "libXcomposite.so.1",
+    "libXdamage.so.1",
+    "libXext.so.6",
+    "libXfixes.so.3",
+    "libXrandr.so.2",
+    "libxcb.so.1",
+    "libxkbcommon.so.0",
+)
+CHROMIUM_DEPS_PACKAGES = (
+    "libasound2",
+    "libatk-bridge2.0-0",
+    "libatk1.0-0",
+    "libatspi2.0-0",
+    "libcairo2",
+    "libcups2",
+    "libdbus-1-3",
+    "libdrm2",
+    "libgbm1",
+    "libglib2.0-0",
+    "libnspr4",
+    "libnss3",
+    "libpango-1.0-0",
+    "libx11-6",
+    "libxcb1",
+    "libxcomposite1",
+    "libxdamage1",
+    "libxext6",
+    "libxfixes3",
+    "libxkbcommon0",
+    "libxrandr2",
+)
+CHROMIUM_DEPS_PACKAGES_T64 = (
+    "libasound2t64",
+    "libatk-bridge2.0-0t64",
+    "libatk1.0-0t64",
+    "libatspi2.0-0t64",
+    "libcairo2",
+    "libcups2t64",
+    "libdbus-1-3",
+    "libdrm2",
+    "libgbm1",
+    "libglib2.0-0t64",
+    "libnspr4",
+    "libnss3",
+    "libpango-1.0-0",
+    "libx11-6",
+    "libxcb1",
+    "libxcomposite1",
+    "libxdamage1",
+    "libxext6",
+    "libxfixes3",
+    "libxkbcommon0",
+    "libxrandr2",
+)
+
+_CHROMIUM_DEPS_PY_BODY = r'''
+def _chromium_deps_missing_libs():
+    try:
+        r = subprocess.run(["ldconfig", "-p"], capture_output=True, text=True, timeout=60)
+        out = (r.stdout or "") + (r.stderr or "")
+    except Exception:
+        out = ""
+    return [lib for lib in CHROMIUM_DEPS_LIBS if lib not in out]
+
+
+def _chromium_deps_fingerprint():
+    joined = "".join(x + "\n" for x in CHROMIUM_DEPS_LIBS + CHROMIUM_DEPS_PACKAGES + CHROMIUM_DEPS_PACKAGES_T64)
+    return hashlib.sha256(joined.encode()).hexdigest()
+
+
+def _chromium_deps_write_cache():
+    path = os.environ.get("BRIDGE_CHROMIUM_DEPS_CACHE", "/tmp/chromium-deps.sha256")
+    try:
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(path, "w") as f:
+            f.write(_chromium_deps_fingerprint() + "\n")
+    except OSError:
+        pass
+
+
+def ensure_chromium_deps():
+    # BRIDGE_CHROMIUM_DEPS=0 可关；全在则零 apt；缺失才整表 apt（先旧名、失败换 -t64），
+    # 失败日志带 rc + 尾部错误，仍缺则明确 missing:<libs> 不静默。
+    if os.environ.get("BRIDGE_CHROMIUM_DEPS") == "0":
+        return "disabled"
+    if not _chromium_deps_missing_libs():
+        _chromium_deps_write_cache()
+        return "cached:all-libs-present"
+    for label, pkgs in (("base", CHROMIUM_DEPS_PACKAGES), ("t64", CHROMIUM_DEPS_PACKAGES_T64)):
+        ok = True
+        for argv in (["apt-get", "update"], ["apt-get", "install", "-y", "--no-install-recommends"] + list(pkgs)):
+            try:
+                r = subprocess.run(argv, capture_output=True, text=True, timeout=900)
+                rc = r.returncode
+                tail = ((r.stderr or "") + (r.stdout or ""))[-500:]
+            except Exception as exc:
+                rc = -1
+                tail = "%s: %s" % (type(exc).__name__, exc)
+            if rc != 0:
+                print("chromium-deps apt %s failed rc=%s tail=%s" % (label, rc, tail.replace("\n", " ")), flush=True)
+                ok = False
+                break
+        if ok:
+            break
+    missing = _chromium_deps_missing_libs()
+    if not missing:
+        _chromium_deps_write_cache()
+        return "installed:all-libs-present"
+    return "missing:" + ",".join(missing)
+'''
+
+
+def _chromium_deps_python_block() -> str:
+    """生成 kernel-blocking 渲染内嵌的 ensure_chromium_deps python 块（与 colab/kaggle 同源）。"""
+    def _tup(name, vals):
+        return name + " = (\n" + "\n".join('    "%s",' % v for v in vals) + "\n)"
+    return (
+        "# —— chromium deps 预装（Playwright chromium install-deps 同源清单，五落点同值，见 tests/test_chromium_deps.py）——\n"
+        + _tup("CHROMIUM_DEPS_LIBS", CHROMIUM_DEPS_LIBS) + "\n"
+        + _tup("CHROMIUM_DEPS_PACKAGES", CHROMIUM_DEPS_PACKAGES) + "\n"
+        + _tup("CHROMIUM_DEPS_PACKAGES_T64", CHROMIUM_DEPS_PACKAGES_T64) + "\n"
+        + _CHROMIUM_DEPS_PY_BODY
+    )
+
+
+def _chromium_deps_bash_block() -> str:
+    """生成 vm-systemd 安装脚本内嵌的 bash 版 ensure_chromium_deps（清单取常量，禁手抄漂移）。"""
+    def _arr(name, vals):
+        return name + "=(\n" + "\n".join("'%s'" % v for v in vals) + "\n)"
+    return "\n".join([
+        "# __CHROMIUM_DEPS_BASH_BEGIN__",
+        _arr("CHROMIUM_DEPS_LIBS", CHROMIUM_DEPS_LIBS),
+        _arr("CHROMIUM_DEPS_PACKAGES", CHROMIUM_DEPS_PACKAGES),
+        _arr("CHROMIUM_DEPS_PACKAGES_T64", CHROMIUM_DEPS_PACKAGES_T64),
+        "ensure_chromium_deps() {",
+        '  if [ "${BRIDGE_CHROMIUM_DEPS:-1}" = "0" ]; then',
+        '    echo "__BRIDGE_CHROMIUM_DEPS__ disabled"',
+        "    return 0",
+        "  fi",
+        '  local _out _missing="" _lib _fp _cache _log _rc',
+        '  _cache="${BRIDGE_CHROMIUM_DEPS_CACHE:-/tmp/chromium-deps.sha256}"',
+        "  _out=$(ldconfig -p 2>/dev/null || true)",
+        '  for _lib in "${CHROMIUM_DEPS_LIBS[@]}"; do',
+        '    case "$_out" in',
+        '      *"$_lib"*) ;;',
+        '      *) _missing="${_missing:+$_missing,}$_lib" ;;',
+        "    esac",
+        "  done",
+        '  if [ -z "$_missing" ]; then',
+        "    _fp=$(printf '%s\\n' \"${CHROMIUM_DEPS_LIBS[@]}\" \"${CHROMIUM_DEPS_PACKAGES[@]}\" \"${CHROMIUM_DEPS_PACKAGES_T64[@]}\" | sha256sum | cut -d' ' -f1)",
+        '    mkdir -p "$(dirname "$_cache")"',
+        "    printf '%s\\n' \"$_fp\" > \"$_cache\" || true",
+        '    echo "__BRIDGE_CHROMIUM_DEPS__ cached:all-libs-present"',
+        "    return 0",
+        "  fi",
+        "  _log=$(mktemp)",
+        '  if apt-get update >>"$_log" 2>&1 && apt-get install -y --no-install-recommends "${CHROMIUM_DEPS_PACKAGES[@]}" >>"$_log" 2>&1; then',
+        "    :",
+        '  elif apt-get update >>"$_log" 2>&1 && apt-get install -y --no-install-recommends "${CHROMIUM_DEPS_PACKAGES_T64[@]}" >>"$_log" 2>&1; then',
+        "    :",
+        "  else",
+        "    _rc=$?",
+        "    echo \"chromium-deps apt failed rc=$_rc tail=$(tail -c 500 \"$_log\" | tr '\\n' ' ')\" >&2",
+        "  fi",
+        '  rm -f "$_log"',
+        "  _out=$(ldconfig -p 2>/dev/null || true)",
+        '  _missing=""',
+        '  for _lib in "${CHROMIUM_DEPS_LIBS[@]}"; do',
+        '    case "$_out" in',
+        '      *"$_lib"*) ;;',
+        '      *) _missing="${_missing:+$_missing,}$_lib" ;;',
+        "    esac",
+        "  done",
+        '  if [ -z "$_missing" ]; then',
+        "    _fp=$(printf '%s\\n' \"${CHROMIUM_DEPS_LIBS[@]}\" \"${CHROMIUM_DEPS_PACKAGES[@]}\" \"${CHROMIUM_DEPS_PACKAGES_T64[@]}\" | sha256sum | cut -d' ' -f1)",
+        '    mkdir -p "$(dirname "$_cache")"',
+        "    printf '%s\\n' \"$_fp\" > \"$_cache\" || true",
+        '    echo "__BRIDGE_CHROMIUM_DEPS__ installed:all-libs-present"',
+        "  else",
+        '    echo "__BRIDGE_CHROMIUM_DEPS__ missing:$_missing"',
+        "  fi",
+        "}",
+        "# __CHROMIUM_DEPS_BASH_END__",
+    ])
+
+
 def register_url(provider: str, base: str = DEFAULT_RELAY_BASE) -> str:
     """provider 的 relay 注册地址：``<base>/register-<provider>``。"""
     validate_provider_name(provider)
@@ -564,6 +773,8 @@ def render_vm_systemd_install(
         "  fi",
         "}",
         "",
+        _chromium_deps_bash_block(),
+        "",
         "ensure_bridge() {",
         "  local tmp rc",
         "  if [ -x \"$BRIDGE_BIN\" ] && [ -n \"$BRIDGE_SHA256\" ] && printf '%s  %s\\n' \"$BRIDGE_SHA256\" \"$BRIDGE_BIN\" | sha256sum -c - >/dev/null 2>&1; then",
@@ -698,6 +909,7 @@ def render_vm_systemd_install(
         "install_node",
         "install_pi",
         "install_codex_acp",
+        "ensure_chromium_deps",
         "ensure_bridge",
     ]
     for entry in _artifact_lines(manifest):
@@ -782,6 +994,7 @@ CODEX_ACP_VERSION = @@CODEX_ACP_VERSION@@
 NODE_VERSION = @@NODE_VERSION@@
 ROOTS = @@ROOTS@@
 ARTIFACTS = @@ARTIFACTS@@
+@@CHROMIUM_DEPS_BLOCK@@
 ''' + _GIT_CRED_STAGE_TEMPLATE + _GIT_CRED_CAPABILITY_TEMPLATE + _BRIDGE_CRED_SHIMS_TEMPLATE + _STAGING_BUNDLE_TEMPLATE + r'''
 #: 渲染期覆盖 staging 根（空列表 = 不做 staging，见 BootstrapSpec.git_cred_stage_roots）。
 GIT_CRED_STAGE_ROOTS = @@GIT_CRED_STAGE_ROOTS@@
@@ -1072,6 +1285,7 @@ def main():
     artifact_state = ensure_artifacts()
     pi_version = ensure_pi(node)
     codex_state = ensure_codex_acp(node)
+    print("__BRIDGE_CHROMIUM_DEPS__", ensure_chromium_deps(), flush=True)
     token, meta = load_token()
     if meta.get("tunnel"):
         for i, v in enumerate(ARGV):
@@ -1130,6 +1344,7 @@ if __name__ == "__main__":
     out = body
     for key, value in values.items():
         out = out.replace("@@%s@@" % key, repr(value))
+    out = out.replace("@@CHROMIUM_DEPS_BLOCK@@", _chromium_deps_python_block())
     return header + out.lstrip("\n")
 
 
@@ -1148,11 +1363,17 @@ def render_docker(spec: BootstrapSpec) -> dict[str, str]:
         if spec.codex_enabled
         else ""
     )
+    chromium_line = (
+        "RUN (apt-get update && apt-get install -y --no-install-recommends %s) "
+        "|| (apt-get update && apt-get install -y --no-install-recommends %s)\n"
+        % (" ".join(CHROMIUM_DEPS_PACKAGES), " ".join(CHROMIUM_DEPS_PACKAGES_T64))
+    )
     dockerfile = (
         "FROM node:%s-slim\n"
         "RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \\\n"
         " && rm -rf /var/lib/apt/lists/*\n"
         "RUN npm install -g --prefix /usr/local %s\n"
+        "%s"
         "%s"
         "COPY bridge /usr/local/bin/bridge\n"
         "RUN chmod 0755 /usr/local/bin/bridge && mkdir -p %s\n"
@@ -1162,6 +1383,7 @@ def render_docker(spec: BootstrapSpec) -> dict[str, str]:
     ) % (
         spec.node_version.split(".")[0],
         shlex.quote(spec.pi_package),
+        chromium_line,
         codex_line,
         " ".join(shlex.quote(r.strip()) for r in spec.roots.split(",") if r.strip()),
     )
