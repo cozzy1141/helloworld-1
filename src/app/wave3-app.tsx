@@ -1996,7 +1996,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
       ) : null}
 
       <aside className="oa-sidebar" aria-label="主侧边栏">
-        <div className="oa-brand-row">
+        <div className="oa-brand-row" data-testid="sidebar-brand" data-brand="one-agent">
           <button
             type="button"
             className="oa-icon-btn oa-hamburger"
@@ -2011,7 +2011,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
           >
             <AppIcon name="menu" size={18} />
           </button>
-          <span className="oa-logo" aria-hidden="true"><AppIcon name="spark" size={16} /></span>
+          <span className="oa-logo" role="img" aria-label="one-agent" title="one-agent"><AppIcon name="spark" size={16} /></span>
           <strong className="oa-brand-name">one-agent</strong>
           {/* Overflow (`⋯`) keeps occasional session actions out of the prime
               list area: JSONL import is user-facing (a saved session can be
@@ -2217,10 +2217,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
       <main className="oa-main">
         <div className="oa-center">
           <header className="oa-chat-header">
-            <div className="oa-chat-heading">
-              <h1 className="oa-chat-title">one-agent</h1>
-              {/* 会话 ID 是内部标识：不在 header 露出，只有开发者模式把它列在侧栏详情里。 */}
-            </div>
+            {/* 品牌只保留侧栏一处；header 只放动作按钮，窄屏不占宽。 */}
             <div className="oa-chat-actions">
               <ThemeToggle theme={theme} onToggle={toggleTheme} />
               <button
@@ -2958,8 +2955,11 @@ const OA_SHELL_CSS = `
 .oa-app[data-sidebar-collapsed="true"] .oa-sidebar .oa-tab,
 .oa-app[data-sidebar-collapsed="true"] .oa-sidebar .oa-tab-panel,
 .oa-app[data-sidebar-collapsed="true"] .oa-sidebar .oa-sidebar-bottom { display: none; }
+.oa-app[data-sidebar-collapsed="true"] .oa-sidebar .oa-brand-row { flex-direction: column; gap: 6px; }
+.oa-app[data-sidebar-collapsed="true"] .oa-sidebar .oa-brand-row .oa-overflow-wrap { display: none; }
 .oa-brand-row { display: flex; align-items: center; gap: 8px; min-height: 32px; }
 .oa-logo {
+  flex: none;
   display: inline-flex; align-items: center; justify-content: center;
   width: 28px; height: 28px; border-radius: 9px;
   background: var(--oa-accent,#4f6f6a); color: var(--oa-on-accent,#ffffff); font-weight: 800; font-size: 15px;
@@ -3060,9 +3060,7 @@ const OA_SHELL_CSS = `
 
 .oa-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; min-height: 100vh; min-height: 100dvh; }
 .oa-center { flex: 1; width: 100%; max-width: 935px; margin: 0 auto; padding: 28px 32px 232px; }
-.oa-chat-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 28px; }
-.oa-chat-heading { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-.oa-chat-title { font-size: 20px; font-weight: 700; letter-spacing: -.2px; }
+.oa-chat-header { display: flex; align-items: center; justify-content: flex-end; gap: 16px; margin-bottom: 28px; }
 .oa-chat-subtitle { color: var(--oa-text-muted,#5c5c5c); font-size: 11px; font-family: ui-monospace, monospace; }
 .oa-chat-actions { display: flex; gap: 4px; flex: none; }
 .oa-messages { display: flex; flex-direction: column; }
@@ -3175,7 +3173,7 @@ const OA_SHELL_CSS = `
 .oa-round-tool { width: 32px; height: 32px; border-radius: 50%; border: 1px solid var(--oa-border,#d9d9d9); background: var(--oa-surface,#ffffff); font-size: 18px; line-height: 1; }
 .oa-composer-hint { flex: 1; color: var(--oa-text-muted,#5c5c5c); font-size: 12px; }
 .oa-model-btn { border: 1px solid var(--oa-border,#d9d9d9); border-radius: 999px; background: var(--oa-surface,#ffffff); padding: 4px 10px; font-size: 12px; color: var(--oa-text-secondary,#3d3d3d); }
-.oa-theme-toggle { flex: none; border: 1px solid var(--oa-border,#d9d9d9); border-radius: 999px; background: var(--oa-surface,#ffffff); color: var(--oa-text-secondary,#3d3d3d); font-size: 12px; padding: 4px 10px; white-space: nowrap; }
+.oa-theme-toggle { flex: none; padding: 0; }
 .oa-plus-wrap, .oa-model-wrap { position: relative; }
 .oa-popover { position: absolute; bottom: calc(100% + 8px); z-index: 25; border: 1px solid var(--oa-border,#d9d9d9); border-radius: 12px; background: var(--oa-surface,#ffffff); box-shadow: 0 10px 30px rgba(0,0,0,.1); }
 .oa-plus-menu { left: 0; display: flex; flex-direction: column; min-width: 228px; padding: 6px; font-size: 13px; }
@@ -3221,13 +3219,14 @@ const OA_SHELL_CSS = `
   .oa-app[data-sidebar-collapsed="true"] .oa-sidebar .oa-tab,
   .oa-app[data-sidebar-collapsed="true"] .oa-sidebar .oa-tab-panel,
   .oa-app[data-sidebar-collapsed="true"] .oa-sidebar .oa-sidebar-bottom { display: revert; }
+  .oa-app[data-sidebar-collapsed="true"] .oa-sidebar .oa-brand-row { flex-direction: row; }
+  .oa-app[data-sidebar-collapsed="true"] .oa-sidebar .oa-brand-row .oa-overflow-wrap { display: flex; }
   .oa-hamburger, .oa-mobile-menu { display: inline-flex; }
   .oa-collapse-btn { display: none; }
   .oa-chat-header { min-height: 44px; align-items: center; }
   .oa-app[data-drawer-open="true"] .oa-backdrop { display: block; position: fixed; inset: 0; z-index: 55; border: 0; background: var(--oa-scrim,rgba(0,0,0,.38)); }
   .oa-main { width: 100%; }
   .oa-center { padding: 18px 16px 224px; }
-  .oa-chat-title { font-size: 18px; }
   .oa-chat-header { margin-bottom: 20px; }
   .oa-composer-dock { padding: 10px 12px 14px; }
   .oa-composer-shell { width: 100%; }
@@ -3302,12 +3301,9 @@ const OA_SHELL_CSS = `
 }
 .oa-app button:active { transform: translateY(1px); }
 .oa-app svg.oa-icon { flex: none; vertical-align: middle; }
-.oa-chat-title { font-size: 18px !important; font-weight: 700; white-space: nowrap; overflow-wrap: normal; }
 .oa-chat-subtitle { white-space: nowrap; }
-.oa-chat-actions [data-testid="theme-toggle"] {
-  padding: 5px 10px !important; font-size: 12px !important; white-space: nowrap !important;
-  line-height: 1.4 !important; display: inline-flex; align-items: center;
-}
+.oa-chat-actions { flex-wrap: nowrap; }
+.oa-chat-actions [data-testid="theme-toggle"] { padding: 0 !important; }
 .oa-readonly-banner { white-space: nowrap; overflow-wrap: normal; font-size: 12px; padding: 5px 12px; }
 .oa-inline-error { margin: 6px 0 0; font-size: 12px; color: var(--oa-error, #7c4a4a); }
 .oa-drawer-close { display: none; }
@@ -3434,7 +3430,6 @@ const OA_SHELL_CSS = `
   .oa-right-scrim { display: block; position: fixed; inset: 0; z-index: 69; border: 0; background: var(--oa-scrim, rgba(0,0,0,.38)); }
   .oa-right { z-index: 72; height: 54dvh; max-height: 54dvh; }
   .oa-app[data-right-full="true"] .oa-right { height: 72dvh; max-height: 72dvh; }
-  .oa-chat-title { font-size: 17px !important; }
   .oa-center { padding-bottom: 168px; }
   .oa-composer-hint { display: none; }
   .oa-model-btn { max-width: 168px; }
