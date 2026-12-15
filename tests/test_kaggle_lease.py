@@ -2251,7 +2251,13 @@ def test_lead_time_keeps_a_worker_active_through_48h(tmp_path):
                 "slot": 0,
                 "status": kl.LEASE_STOPPED,
                 "queue_latency_s": queue_s,
-                "created": T0 - 3600 - i,
+                # 历史样本必须曾完成排队（观测到 RUNNING）才进清洗后的样本池。
+                "queue_completed": True,
+                "queue_latency_censored": False,
+                "started": T0 - 3600 - i - queue_s,
+                "started_at": T0 - 3600 - i - queue_s,
+                "activated_at": T0 - 3600 - i - queue_s,
+                "created": T0 - 3600 - i - queue_s,
                 "updated": T0 - 3600 - i,
             }
         )
