@@ -389,7 +389,7 @@ func enrollCommands(base, code, profile, name, dockerImage string, roots []strin
 	win := map[string]string{
 		"id": "windows", "label": "Windows (PowerShell)",
 		"command": enrollWindowsCommand(base, code, roots),
-		"note":    "在「管理员 PowerShell」里粘一行即可：设置 BRIDGE_ENROLL_CODE/BRIDGE_ENROLL_SERVER → 从官方 release 下载 install-bridge.ps1 → 它再下载 bridge.exe 并用同名 .sha256 校验（不匹配即中止）→ 兑换注册码（等价 bridge enroll -force 的兑换/覆盖语义）→ 写 ACL 保护的 token → 注册计划任务 bridge-serve（AtStartup/SYSTEM）并启动 serve。日志：C:\\ProgramData\\bridge\\serve.log；已有 token 会复用，设备已在 UI 删除后重装请给脚本加 -ForceEnroll。",
+		"note":    "在「管理员 PowerShell」里粘一行即可：设置 BRIDGE_ENROLL_CODE/BRIDGE_ENROLL_SERVER → 从已验证镜像 code.stickland.top/dl 下载 install-bridge.ps1 → 它再下载 bridge.exe 并用同名 .sha256 校验（不匹配即中止）→ 兑换注册码（等价 bridge enroll -force 的兑换/覆盖语义）→ 写 ACL 保护的 token → 注册计划任务 bridge-serve（AtStartup/SYSTEM）并启动 serve。日志：C:\\ProgramData\\bridge\\serve.log；已有 token 会复用，设备已在 UI 删除后重装请给脚本加 -ForceEnroll。",
 	}
 	if profile == enroll.ProfileWindows {
 		return append([]map[string]string{win}, cmds...)
@@ -404,8 +404,8 @@ func dockerImageFor(img string) string {
 	return strings.TrimSpace(img)
 }
 
-// windowsInstallScriptURL 是 LANE-4841 发布的 Windows 安装脚本（官方 release 资产）。
-const windowsInstallScriptURL = "https://github.com/stickland1101/bridge/releases/latest/download/install-bridge.ps1"
+// windowsInstallScriptURL 是 Windows 安装脚本的已验证镜像地址（仓库无 GitHub release）。
+const windowsInstallScriptURL = "https://code.stickland.top/dl/install-bridge.ps1"
 
 // enrollWindowsCommand 生成一条可直接粘进「管理员 PowerShell」的单行命令：
 //
