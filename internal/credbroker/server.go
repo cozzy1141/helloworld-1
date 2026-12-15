@@ -269,12 +269,16 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 	for _, g := range cap.Grants {
 		entries = append(entries, g.Entry)
 	}
+	grantType, targetRef := cap.auditGrants()
 	if err := s.Audit.Write(Event{
 		Actor: "acp-remote", Event: "cap.issue", TokenID: cap.ID,
 		Trace: cap.Trace, Session: cap.Session, Lane: cap.Lane,
 		Backend: cap.Backend, Lease: cap.Lease,
 		Decision: "allow", Result: "ok",
-		Detail: fmt.Sprintf("kind=%s repo=%s entries=%s ttl=%s", cap.KindOrDefault(), cap.Repo, strings.Join(entries, ","), cap.ExpiresAt.Sub(cap.IssuedAt)),
+		GrantType: grantType, TargetRef: targetRef,
+		Detail: fmt.Sprintf("kind=%s repo=%s entries=%s grant_type=%s target_ref=%s ttl=%s",
+			cap.KindOrDefault(), cap.Repo, strings.Join(entries, ","), grantType, targetRef,
+			cap.ExpiresAt.Sub(cap.IssuedAt)),
 	}); err != nil {
 		// Fail closed: a token that cannot be accounted for is not issued.
 		_, _ = s.Store.Revoke(token, "audit-unavailable")
@@ -314,9 +318,11 @@ func (s *Server) handleRenew(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusForbidden)
 		return
 	}
+	grantType, targetRef := cap.auditGrants()
 	if err := s.Audit.Write(Event{
 		Actor: "acp-remote", Event: "cap.renew", TokenID: cap.ID, Trace: cap.Trace,
 		Lease: cap.Lease, Decision: "allow", Result: "ok",
+		GrantType: grantType, TargetRef: targetRef,
 		Detail: fmt.Sprintf("renew_count=%d expires_at=%s", cap.RenewCount, cap.ExpiresAt.Format(time.RFC3339)),
 	}); err != nil {
 		http.Error(w, "audit unavailable", http.StatusInternalServerError)

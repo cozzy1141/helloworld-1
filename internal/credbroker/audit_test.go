@@ -20,6 +20,7 @@ func TestAuditWriteRedactsSecrets(t *testing.T) {
 	err = a.Write(Event{
 		Actor: "lane", Event: "use.git", Entry: "git/test", TokenID: "abc123abc123",
 		Trace: "tr-1", Op: OpPush, Scope: "refs/heads/fix/x", Decision: "allow", Result: "ok",
+		GrantType: "merge", TargetRef: "refs/heads/beta",
 		Detail: "secret=" + secret + " token=" + testToken +
 			" url=https://user:pw@example.com/x repo=acme/demo",
 	})
@@ -39,6 +40,9 @@ func TestAuditWriteRedactsSecrets(t *testing.T) {
 	}
 	if !strings.Contains(s, `"token_id":"abc123abc123"`) {
 		t.Fatalf("audit lost the token id:\n%s", s)
+	}
+	if !strings.Contains(s, `"grant_type":"merge"`) || !strings.Contains(s, `"target_ref":"refs/heads/beta"`) {
+		t.Fatalf("audit lost the grant coordinate:\n%s", s)
 	}
 	if !strings.Contains(s, "[redacted]") {
 		t.Fatalf("audit has no redaction marker:\n%s", s)

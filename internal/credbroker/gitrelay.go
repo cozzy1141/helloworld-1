@@ -553,6 +553,18 @@ func (g *GitRelay) auditAllow(cap *Capability, rt *gitRoute, scope string) *Deni
 	ev.Entry = rt.entryName
 	ev.Op = rt.op
 	ev.Scope = scope
+	// Attribute the allow row to the basis actually used for this push: the
+	// merge binding only when pushing its exact bound ref, otherwise the
+	// ordinary ref_allow/policy path.
+	if rt.op == OpPush && scope != "" {
+		if ev.GrantType == "merge" && scope != ev.TargetRef {
+			ev.GrantType = "standard"
+		}
+		ev.TargetRef = scope
+	} else {
+		ev.GrantType = "standard"
+		ev.TargetRef = ""
+	}
 	ev.Decision = "allow"
 	ev.Result = "ok"
 	ev.Detail = "repo=" + rt.repo + " endpoint=" + rt.tail
@@ -569,6 +581,15 @@ func (g *GitRelay) deny(w http.ResponseWriter, cap *Capability, d *Denial, r *ht
 	ev.Entry = d.Entry
 	ev.Op = d.Op
 	ev.Scope = d.Scope
+	if d.Op == OpPush && d.Scope != "" {
+		if ev.GrantType == "merge" && d.Scope != ev.TargetRef {
+			ev.GrantType = "standard"
+		}
+		ev.TargetRef = d.Scope
+	} else {
+		ev.GrantType = "standard"
+		ev.TargetRef = ""
+	}
 	ev.Decision = "deny"
 	ev.Result = "denied"
 	ev.Code = string(d.Code)
@@ -589,6 +610,7 @@ func eventFor(cap *Capability) Event {
 	ev.Lane = cap.Lane
 	ev.Backend = cap.Backend
 	ev.Lease = cap.Lease
+	ev.GrantType, ev.TargetRef = cap.auditGrants()
 	return ev
 }
 

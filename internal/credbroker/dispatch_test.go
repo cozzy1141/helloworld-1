@@ -186,6 +186,28 @@ func TestDispatchDeclarationRestrictions(t *testing.T) {
 		"integration flag": func(s *DispatchSpec) {
 			s.Grants[0].AllowIntegration = true
 		},
+		"merge main": func(s *DispatchSpec) {
+			s.Grants[0].MergeRef = "refs/heads/main"
+		},
+		"merge master": func(s *DispatchSpec) {
+			s.Grants[0].MergeRef = "refs/heads/master"
+		},
+		"merge unbound ref": func(s *DispatchSpec) {
+			s.Grants[0].MergeRef = "refs/heads/release/x"
+		},
+		"merge wildcard repo": func(s *DispatchSpec) {
+			s.Grants[0].MergeRef = MergeRefBeta
+			s.Repo = "owner/*.git"
+		},
+		"merge without push": func(s *DispatchSpec) {
+			s.Grants[0].MergeRef = MergeRefBeta
+			s.Grants[0].RefAllow = nil
+			s.Grants[0].Ops = []string{OpFetch}
+		},
+		"merge with delete": func(s *DispatchSpec) {
+			s.Grants[0].MergeRef = MergeRefBeta
+			s.Grants[0].Delete = true
+		},
 		"24h cap": func(s *DispatchSpec) {
 			s.MaxTTL = 24 * time.Hour
 		},
@@ -292,4 +314,167 @@ func TestE2EDispatchIssuedCapability(t *testing.T) {
 		t.Fatal("lane env contains the upstream credential")
 	}
 	assertNoSecrets(t, e.auditFn, token, upstream)
+}
+
+// TestDispatchMergeGrantIssueAndAuthorize exercises the real admin socket for
+// the explicit merge grant: bound repo beta is writable, main/master, other
+// repos and unbound refs stay denied, and expiry/revocation still close it.
+func TestDispatchMergeGrantIssueAndAuthorize(t *testing.T) {
+	client, store, _, auditPath := newDispatchHarness(t)
+	spec := dispatchSpec()
+	spec.Grants = []Grant{{
+		Entry: "git/github", Ops: []string{OpFetch, OpPush},
+		RefAllow: []string{"refs/heads/fix/*"},
+		MergeRef: MergeRefBeta,
+	}}
+	h, err := client.Issue(context.Background(), spec)
+	if err != nil {
+		t.Fatalf("issue merge grant: %v", err)
+	}
+	cap, err := store.Lookup(h.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ref := range []string{"refs/heads/beta", "refs/heads/fix/x"} {
+		if d := cap.Authorize(time.Now(), "git/github", "owner/demo.git", OpPush, ref); d != nil {
+			t.Fatalf("merge grant should allow %s: %+v", ref, d)
+		}
+	}
+	for _, ref := range []string{"refs/heads/main", "refs/heads/master"} {
+		if d := cap.Authorize(time.Now(), "git/github", "owner/demo.git", OpPush, ref); d == nil || d.Code != CodeProtectedRef {
+			t.Fatalf("merge grant must deny %s: %+v", ref, d)
+		}
+	}
+	for _, ref := range []string{"refs/heads/crawl/full-20261126", "refs/heads/release/x"} {
+		if d := cap.Authorize(time.Now(), "git/github", "owner/demo.git", OpPush, ref); d == nil || d.Code != CodeScopeExceeded {
+			t.Fatalf("unbound ref %s must be scope-exceeded: %+v", ref, d)
+		}
+	}
+	if d := cap.Authorize(time.Now(), "git/github", "other/demo.git", OpPush, "refs/heads/beta"); d == nil || d.Code != CodeRepoNotAllowed {
+		t.Fatalf("other-repo beta must be repo-not-allowed: %+v", d)
+	}
+
+	// Merge-only grant (no normal ref_allow): beta works, fix/* is unbound.
+	specOnly := dispatchSpec()
+	specOnly.Grants = []Grant{{
+		Entry: "git/github", Ops: []string{OpPush}, MergeRef: MergeRefOKXCrawlFull,
+	}}
+	h2, err := client.Issue(context.Background(), specOnly)
+	if err != nil {
+		t.Fatalf("issue merge-only grant: %v", err)
+	}
+	cap2, _ := store.Lookup(h2.Token)
+	if d := cap2.Authorize(time.Now(), "git/github", "owner/demo.git", OpPush, MergeRefOKXCrawlFull); d != nil {
+		t.Fatalf("okx merge target must be allowed: %+v", d)
+	}
+	if d := cap2.Authorize(time.Now(), "git/github", "owner/demo.git", OpPush, MergeRefBeta); d == nil || d.Code != CodeProtectedRef {
+		t.Fatalf("beta on crawl-bound grant must be protected: %+v", d)
+	}
+	if d := cap2.Authorize(time.Now(), "git/github", "owner/demo.git", OpPush, "refs/heads/fix/x"); d == nil || d.Code != CodeScopeExceeded {
+		t.Fatalf("merge-only unbound fix must be scope-exceeded: %+v", d)
+	}
+
+	// Audit issue rows carry the grant coordinate and no plaintext token.
+	assertNoSecrets(t, auditPath, h.Token, h2.Token)
+	var sawBeta, sawOKX bool
+	for _, ev := range eventsAt(t, auditPath) {
+		if ev.Event != "cap.issue" {
+			continue
+		}
+		if ev.TokenID == h.ID {
+			sawBeta = ev.GrantType == "merge" && ev.TargetRef == MergeRefBeta
+		}
+		if ev.TokenID == h2.ID {
+			sawOKX = ev.GrantType == "merge" && ev.TargetRef == MergeRefOKXCrawlFull
+		}
+	}
+	if !sawBeta || !sawOKX {
+		t.Fatalf("audit missing merge grant coordinates: beta=%v okx=%v events=%+v", sawBeta, sawOKX, eventsAt(t, auditPath))
+	}
+
+	// Expiry and revocation apply to merge grants exactly as to normal ones.
+	base := time.Now()
+	store.SetClock(func() time.Time { return base.Add(2 * time.Hour) })
+	if _, d := store.Authorize(h.Token, "git/github", "owner/demo.git", OpPush, "refs/heads/beta"); d == nil || d.Code != CodeTokenExpired {
+		t.Fatalf("expired merge grant must be denied: %+v", d)
+	}
+	store.SetClock(time.Now)
+	if _, err := store.Revoke(h.Token, "merge-settle"); err != nil {
+		t.Fatal(err)
+	}
+	if _, d := store.Authorize(h.Token, "git/github", "owner/demo.git", OpPush, "refs/heads/beta"); d == nil || d.Code != CodeTokenRevoked {
+		t.Fatalf("revoked merge grant must be denied: %+v", d)
+	}
+}
+
+// TestE2EDispatchMergeGrant is the local-bare-upstream acceptance push: the
+// explicit merge grant fast-forwards beta, while main, force and delete stay
+// denied and audit records the merge coordinate without a plaintext secret.
+func TestE2EDispatchMergeGrant(t *testing.T) {
+	mergeGrants := []Grant{{
+		Entry: "git/test", Ops: []string{OpFetch, OpPush},
+		RefAllow: []string{"refs/heads/fix/*"},
+		MergeRef: MergeRefBeta,
+	}}
+	e := newE2E(t, mergeGrants)
+	work := e.clone("work-merge")
+	e.commit(work, "MERGE.md", "merge\n", "merge change")
+	if out, err := e.run(work, append(authArgs(e.token), "push", "-q", "origin", "HEAD:refs/heads/beta")...); err != nil {
+		t.Fatalf("merge grant beta push failed: %v\n%s", err, out)
+	}
+	betaTip := e.bareRev("refs/heads/beta")
+	if betaTip == "" {
+		t.Fatal("merge push did not update beta")
+	}
+
+	// main stays protected on the same bound repo.
+	e.commit(work, "MAIN.md", "main\n", "main change")
+	if out, err := e.run(work, append(authArgs(e.token), "push", "-q", "origin", "HEAD:refs/heads/main")...); err == nil {
+		t.Fatalf("merge grant main push must fail:\n%s", out)
+	}
+	if ev := e.lastDeny(); ev == nil || ev.Code != string(CodeProtectedRef) || ev.Scope != "refs/heads/main" {
+		t.Fatalf("main deny = %+v, want protected-ref on main", ev)
+	}
+
+	// Force and delete on beta stay denied.
+	e.mustRun(work, "reset", "-q", "--hard", "origin/main")
+	e.commit(work, "FORCED.md", "forced\n", "forced")
+	if out, err := e.run(work, append(authArgs(e.token), "push", "-q", "--force", "origin", "HEAD:refs/heads/beta")...); err == nil {
+		t.Fatalf("merge grant force beta push must fail:\n%s", out)
+	}
+	if got := e.bareRev("refs/heads/beta"); got != betaTip {
+		t.Fatalf("force moved beta: %s != %s", got, betaTip)
+	}
+	if ev := e.lastDeny(); ev == nil || ev.Code != string(CodeNonFastForward) || ev.Scope != "refs/heads/beta" {
+		t.Fatalf("force deny = %+v, want non-fast-forward on beta", ev)
+	}
+	if out, err := e.run(work, append(authArgs(e.token), "push", "-q", "origin", "--delete", "beta")...); err == nil {
+		t.Fatalf("merge grant delete beta must fail:\n%s", out)
+	}
+	if got := e.bareRev("refs/heads/beta"); got != betaTip {
+		t.Fatalf("delete moved beta: %q", got)
+	}
+	if ev := e.lastDeny(); ev == nil || ev.Code != string(CodeDeleteDenied) || ev.Scope != "refs/heads/beta" {
+		t.Fatalf("delete deny = %+v, want delete-denied on beta", ev)
+	}
+
+	// Other repo beta is refused at the authorization gate.
+	if d := e.cap.Authorize(time.Now(), "git/test", "other/demo.git", OpPush, "refs/heads/beta"); d == nil || d.Code != CodeRepoNotAllowed {
+		t.Fatalf("other-repo beta = %+v, want repo-not-allowed", d)
+	}
+
+	// Audit allow row carries grant_type=merge + target_ref=beta and no token.
+	var sawMergeAllow bool
+	for _, ev := range e.events() {
+		if ev.Event == "use.git" && ev.Decision == "allow" && ev.Op == OpPush && ev.Scope == "refs/heads/beta" {
+			if ev.GrantType != "merge" || ev.TargetRef != "refs/heads/beta" {
+				t.Fatalf("beta allow audit coordinate wrong: %+v", ev)
+			}
+			sawMergeAllow = true
+		}
+	}
+	if !sawMergeAllow {
+		t.Fatalf("audit missing merge beta allow row: %+v", e.events())
+	}
+	assertNoSecrets(t, e.auditFn, e.token, "upstream-secret-value-1234567890")
 }

@@ -24,41 +24,94 @@ func refPolicyCapability(allow []string, integration bool, deny []string) *Capab
 	}
 }
 
+func mergeRefPolicyCapability(repo string, allow []string, mergeRef string, legacy bool, deny []string) *Capability {
+	now := time.Now()
+	return &Capability{
+		ID: "refpolicy-merge", TokenSHA256: "sha-merge", Trace: "tr-ref-merge", Lane: "lane-ref",
+		Repo: repo, Status: StatusActive, Audience: "lane",
+		IssuedAt: now.Add(-time.Minute), ExpiresAt: now.Add(time.Hour),
+		MaxExpiresAt: now.Add(2 * time.Hour),
+		Grants: []Grant{{
+			Entry: "git/test", Ops: []string{OpFetch, OpPush},
+			RefAllow: allow, RefDeny: deny, MergeRef: mergeRef,
+			AllowIntegration: legacy,
+		}},
+	}
+}
+
 // TestIntegrationRefPolicyAuthorize pins the policy matrix at the gate itself:
-// without the flag every protected ref is refused; with the flag only the exact
-// refs named in ref_allow are admitted; ref_deny still wins.
+// without an explicit merge binding every protected ref is refused; a merge
+// binding admits only its one allowed integration ref (beta or crawl/full),
+// never main/master, never another repo, and ref_deny still wins.
 func TestIntegrationRefPolicyAuthorize(t *testing.T) {
 	now := time.Now()
 	plain := refPolicyCapability([]string{"refs/heads/fix/*"}, false, nil)
 	for _, ref := range []string{"refs/heads/beta", "refs/heads/main", "refs/heads/master"} {
 		if d := plain.Authorize(now, "git/test", "owner/demo.git", OpPush, ref); d == nil || d.Code != CodeProtectedRef {
-			t.Fatalf("%s without allow_integration = %+v, want protected-ref", ref, d)
+			t.Fatalf("%s without merge grant = %+v, want protected-ref", ref, d)
 		}
 	}
 	if d := plain.Authorize(now, "git/test", "owner/demo.git", OpPush, "refs/heads/fix/x"); d != nil {
 		t.Fatalf("fix/* must stay allowed: %+v", d)
 	}
 
-	wide := refPolicyCapability([]string{
-		"refs/heads/fix/*", "refs/heads/crawl/*", "refs/heads/investigate/*",
-		"refs/heads/beta", "refs/heads/main",
-	}, true, nil)
-	for _, ref := range []string{
-		"refs/heads/fix/x", "refs/heads/crawl/full-20261126",
-		"refs/heads/investigate/okx", "refs/heads/beta", "refs/heads/main",
-	} {
-		if d := wide.Authorize(now, "git/test", "owner/demo.git", OpPush, ref); d != nil {
-			t.Fatalf("%s with allow_integration = %+v, want allow", ref, d)
+	merge := mergeRefPolicyCapability("owner/demo.git", []string{"refs/heads/fix/*"}, MergeRefBeta, false, nil)
+	for _, ref := range []string{"refs/heads/fix/x", "refs/heads/beta"} {
+		if d := merge.Authorize(now, "git/test", "owner/demo.git", OpPush, ref); d != nil {
+			t.Fatalf("%s with merge beta = %+v, want allow", ref, d)
 		}
 	}
-	if d := wide.Authorize(now, "git/test", "owner/demo.git", OpPush, "refs/heads/master"); d == nil || d.Code != CodeProtectedRef {
-		t.Fatalf("master must stay protected even with the flag: %+v", d)
+	if d := merge.Authorize(now, "git/test", "owner/demo.git", OpPush, "refs/heads/main"); d == nil || d.Code != CodeProtectedRef {
+		t.Fatalf("main must stay protected even with a merge grant: %+v", d)
 	}
-	if d := wide.Authorize(now, "git/test", "owner/demo.git", OpPush, "refs/heads/release/x"); d == nil || d.Code != CodeScopeExceeded {
-		t.Fatalf("ref outside ref_allow must be scope-exceeded: %+v", d)
+	if d := merge.Authorize(now, "git/test", "owner/demo.git", OpPush, "refs/heads/master"); d == nil || d.Code != CodeProtectedRef {
+		t.Fatalf("master must stay protected even with a merge grant: %+v", d)
+	}
+	if d := merge.Authorize(now, "git/test", "other/demo.git", OpPush, "refs/heads/beta"); d == nil || d.Code != CodeRepoNotAllowed {
+		t.Fatalf("other repo beta = %+v, want repo-not-allowed", d)
+	}
+	if d := merge.Authorize(now, "git/test", "owner/demo.git", OpPush, "refs/heads/release/x"); d == nil || d.Code != CodeScopeExceeded {
+		t.Fatalf("unbound ref = %+v, want scope-exceeded", d)
 	}
 
-	// The flag alone is not enough: the protected ref must be an exact entry.
+	// Merge-only grant: no normal ref_allow, only the bound target is writable.
+	mergeOnly := mergeRefPolicyCapability("owner/demo.git", nil, MergeRefBeta, false, nil)
+	if d := mergeOnly.Authorize(now, "git/test", "owner/demo.git", OpPush, "refs/heads/beta"); d != nil {
+		t.Fatalf("merge-only beta must be allowed: %+v", d)
+	}
+	if d := mergeOnly.Authorize(now, "git/test", "owner/demo.git", OpPush, "refs/heads/fix/x"); d == nil || d.Code != CodeScopeExceeded {
+		t.Fatalf("merge-only unbound fix ref = %+v, want scope-exceeded", d)
+	}
+
+	// The okx integration ref is the other allowed explicit target.
+	okx := mergeRefPolicyCapability("owner/demo.git", nil, MergeRefOKXCrawlFull, false, nil)
+	if d := okx.Authorize(now, "git/test", "owner/demo.git", OpPush, MergeRefOKXCrawlFull); d != nil {
+		t.Fatalf("merge crawl/full must be allowed: %+v", d)
+	}
+	if d := okx.Authorize(now, "git/test", "owner/demo.git", OpPush, MergeRefBeta); d == nil || d.Code != CodeProtectedRef {
+		t.Fatalf("beta on crawl-bound grant = %+v, want protected-ref", d)
+	}
+
+	// A wildcard repo binding cannot carry a merge grant.
+	wild := mergeRefPolicyCapability("owner/*.git", nil, MergeRefBeta, false, nil)
+	if d := wild.Authorize(now, "git/test", "owner/demo.git", OpPush, "refs/heads/beta"); d == nil || d.Code != CodeRepoNotAllowed {
+		t.Fatalf("wildcard repo merge grant = %+v, want repo-not-allowed", d)
+	}
+
+	// legacy allow_integration is narrowed to the same single allowed target.
+	legacy := mergeRefPolicyCapability("owner/demo.git", []string{"refs/heads/fix/*", "refs/heads/beta"}, "", true, nil)
+	if d := legacy.Authorize(now, "git/test", "owner/demo.git", OpPush, "refs/heads/beta"); d != nil {
+		t.Fatalf("legacy beta merge must be allowed: %+v", d)
+	}
+	if d := legacy.Authorize(now, "git/test", "owner/demo.git", OpPush, "refs/heads/main"); d == nil || d.Code != CodeProtectedRef {
+		t.Fatalf("legacy main must be denied: %+v", d)
+	}
+	// A legacy flag with an exact main entry is an invalid binding and fails closed.
+	legacyMain := mergeRefPolicyCapability("owner/demo.git", []string{"refs/heads/main"}, "", true, nil)
+	if d := legacyMain.Authorize(now, "git/test", "owner/demo.git", OpPush, "refs/heads/main"); d == nil || d.Code != CodeProtectedRef {
+		t.Fatalf("legacy main binding must fail closed: %+v", d)
+	}
+	// The flag alone is not enough: no bound target means beta stays protected.
 	flagOnly := refPolicyCapability([]string{"refs/heads/fix/*"}, true, nil)
 	if d := flagOnly.Authorize(now, "git/test", "owner/demo.git", OpPush, "refs/heads/beta"); d == nil || d.Code != CodeProtectedRef {
 		t.Fatalf("allow_integration without an exact beta entry = %+v, want protected-ref", d)
@@ -69,7 +122,7 @@ func TestIntegrationRefPolicyAuthorize(t *testing.T) {
 		t.Fatalf("beta/* must not authorize beta itself: %+v", d)
 	}
 	// ref_deny still wins over the integration allow.
-	denied := refPolicyCapability([]string{"refs/heads/beta"}, true, []string{"refs/heads/beta"})
+	denied := mergeRefPolicyCapability("owner/demo.git", []string{"refs/heads/beta"}, MergeRefBeta, false, []string{"refs/heads/beta"})
 	if d := denied.Authorize(now, "git/test", "owner/demo.git", OpPush, "refs/heads/beta"); d == nil || d.Code != CodeProtectedRef {
 		t.Fatalf("ref_deny must still deny beta: %+v", d)
 	}
@@ -109,9 +162,12 @@ func TestAllowIntegrationOnlyFromLeaseBootstrap(t *testing.T) {
 	if len(cap.Grants) != 1 || !cap.Grants[0].AllowIntegration {
 		t.Fatalf("lease issue lost allow_integration: %+v", cap.Grants)
 	}
-	for _, ref := range []string{"refs/heads/beta", "refs/heads/main"} {
-		if _, d := store.Authorize(token, "git/test", "owner/demo.git", OpPush, ref); d != nil {
-			t.Fatalf("lease integration token must push %s: %+v", ref, d)
+	if _, d := store.Authorize(token, "git/test", "owner/demo.git", OpPush, "refs/heads/beta"); d != nil {
+		t.Fatalf("lease integration token must push beta: %+v", d)
+	}
+	for _, ref := range []string{"refs/heads/main", "refs/heads/master"} {
+		if _, d := store.Authorize(token, "git/test", "owner/demo.git", OpPush, ref); d == nil || d.Code != CodeProtectedRef {
+			t.Fatalf("lease integration token must not push %s: %+v", ref, d)
 		}
 	}
 }
@@ -169,7 +225,7 @@ func integrationLeaseSpec() LeaseSpec {
 	s.Lane, s.Backend, s.Lease = "lane-ref-integration", "colab-ref", "lease-ref-integration"
 	s.Grants[0].RefAllow = []string{
 		"refs/heads/fix/*", "refs/heads/crawl/*", "refs/heads/investigate/*",
-		"refs/heads/beta", "refs/heads/main",
+		"refs/heads/beta",
 	}
 	s.Grants[0].RefDeny = nil
 	s.Grants[0].AllowIntegration = true
@@ -212,10 +268,16 @@ func TestE2ERefPolicyIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, ref := range []string{"refs/heads/beta", "refs/heads/main"} {
-		if _, d := e.store.Authorize(intSess.Token, "git/test", integration.Repo, OpPush, ref); d != nil {
-			t.Fatalf("bootstrap token must authorize %s before the git round-trip: %+v", ref, d)
+	if _, d := e.store.Authorize(intSess.Token, "git/test", integration.Repo, OpPush, "refs/heads/beta"); d != nil {
+		t.Fatalf("bootstrap token must authorize beta before the git round-trip: %+v", d)
+	}
+	for _, ref := range []string{"refs/heads/main", "refs/heads/master"} {
+		if _, d := e.store.Authorize(intSess.Token, "git/test", integration.Repo, OpPush, ref); d == nil || d.Code != CodeProtectedRef {
+			t.Fatalf("bootstrap token must deny %s: %+v", ref, d)
 		}
+	}
+	if _, d := e.store.Authorize(intSess.Token, "git/test", "other/demo.git", OpPush, "refs/heads/beta"); d == nil || d.Code != CodeRepoNotAllowed {
+		t.Fatalf("bootstrap token must deny other-repo beta: %+v", d)
 	}
 
 	cloneWith := func(name, token string) string {
@@ -269,8 +331,11 @@ func TestE2ERefPolicyIntegration(t *testing.T) {
 	}
 	mainDir := cloneWith("main", intSess.Token)
 	e.commit(mainDir, "MAIN.md", "main\n", "main")
-	if out, err := pushRef(mainDir, intSess.Token, "refs/heads/main"); err != nil {
-		t.Fatalf("integration main push: %v\n%s", err, out)
+	if out, err := pushRef(mainDir, intSess.Token, "refs/heads/main"); err == nil {
+		t.Fatalf("integration main push must fail:\n%s", out)
+	}
+	if ev := e.lastDeny(); ev == nil || ev.Code != string(CodeProtectedRef) || ev.Scope != "refs/heads/main" {
+		t.Fatalf("integration main deny = %+v, want protected-ref on refs/heads/main", ev)
 	}
 
 	// Force a rewrite of beta to a non-descendant commit: still refused.
@@ -297,22 +362,36 @@ func TestE2ERefPolicyIntegration(t *testing.T) {
 		t.Fatalf("beta delete deny = %+v, want delete-denied on refs/heads/beta", ev)
 	}
 
-	// Audit allow rows carry the ref and decision for every integration push.
-	wantAllow := map[string]bool{
-		"refs/heads/crawl/full-20261126": false,
-		"refs/heads/investigate/okx":     false,
-		"refs/heads/beta":                false,
-		"refs/heads/main":                false,
+	// Audit allow rows carry the ref, decision and grant coordinate for every
+	// permitted push. The merge beta row is labelled merge with target_ref; the
+	// normal crawl/investigate rows are standard.
+	wantAllow := map[string]string{
+		"refs/heads/crawl/full-20261126": "standard",
+		"refs/heads/investigate/okx":     "standard",
+		"refs/heads/beta":                "merge",
 	}
+	seenAllow := map[string]bool{}
 	for _, ev := range e.events() {
 		if ev.Event == "use.git" && ev.Decision == "allow" && ev.Op == OpPush {
-			if _, ok := wantAllow[ev.Scope]; ok {
-				wantAllow[ev.Scope] = true
+			if wantType, ok := wantAllow[ev.Scope]; ok {
+				seenAllow[ev.Scope] = true
+				if ev.GrantType != wantType {
+					t.Fatalf("allow row for %s grant_type=%q, want %q: %+v", ev.Scope, ev.GrantType, wantType, ev)
+				}
+				if ev.TargetRef == "" {
+					t.Fatalf("allow row for %s missing target_ref: %+v", ev.Scope, ev)
+				}
+				if ev.Scope == "refs/heads/beta" && ev.TargetRef != "refs/heads/beta" {
+					t.Fatalf("beta allow target_ref=%q, want beta: %+v", ev.TargetRef, ev)
+				}
+			}
+			if ev.Scope == "refs/heads/main" {
+				t.Fatalf("main must never have an allow row: %+v", ev)
 			}
 		}
 	}
-	for ref, seen := range wantAllow {
-		if !seen {
+	for ref := range wantAllow {
+		if !seenAllow[ref] {
 			t.Fatalf("audit missing allow row for %s: %+v", ref, e.events())
 		}
 	}

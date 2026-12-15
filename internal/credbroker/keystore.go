@@ -869,6 +869,13 @@ func (k *KeyStore) CheckGrant(name, kind, repo string, g Grant) error {
 					Hint: "ref pattern is wider than the keystore entry policy"}
 			}
 		}
+		if target, has, err := mergeGrantTarget(g); err != nil {
+			return &Denial{Code: CodeProtectedRef, Entry: name, Op: OpPush,
+				Hint: "merge grant binding is not valid"}
+		} else if has && !patternCovered(entry.Policy.Refs, target) {
+			return &Denial{Code: CodeScopeExceeded, Entry: name, Op: OpPush, Scope: target,
+				Hint: "merge ref is wider than the keystore entry policy"}
+		}
 	case KindAPI:
 		for _, op := range g.Ops {
 			if !containsOp(entry.Policy.Ops, apiMethod(op)) {

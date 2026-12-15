@@ -14,23 +14,28 @@ import (
 // Event is one audit row. Field names follow the design doc §2.4. Every field
 // is a scalar string: no nested request data can sneak in.
 type Event struct {
-	TS       string `json:"ts"`
-	Actor    string `json:"actor"`
-	Event    string `json:"event"`
-	Entry    string `json:"entry,omitempty"`
-	Kind     string `json:"kind,omitempty"`
-	TokenID  string `json:"token_id,omitempty"`
-	Trace    string `json:"trace,omitempty"`
-	Session  string `json:"session,omitempty"`
-	Lane     string `json:"lane,omitempty"`
-	Backend  string `json:"backend,omitempty"`
-	Lease    string `json:"lease,omitempty"`
-	Op       string `json:"op,omitempty"`
-	Scope    string `json:"scope,omitempty"`
-	Decision string `json:"decision,omitempty"`
-	Code     string `json:"code,omitempty"`
-	Result   string `json:"result,omitempty"`
-	Detail   string `json:"detail,omitempty"`
+	TS      string `json:"ts"`
+	Actor   string `json:"actor"`
+	Event   string `json:"event"`
+	Entry   string `json:"entry,omitempty"`
+	Kind    string `json:"kind,omitempty"`
+	TokenID string `json:"token_id,omitempty"`
+	Trace   string `json:"trace,omitempty"`
+	Session string `json:"session,omitempty"`
+	Lane    string `json:"lane,omitempty"`
+	Backend string `json:"backend,omitempty"`
+	Lease   string `json:"lease,omitempty"`
+	Op      string `json:"op,omitempty"`
+	Scope   string `json:"scope,omitempty"`
+	// GrantType/TargetRef record the policy coordinate that authorized (or was
+	// requested for) an operation: "standard" for ordinary grants, "merge" for
+	// an explicit merge binding, plus the bound integration ref when present.
+	GrantType string `json:"grant_type,omitempty"`
+	TargetRef string `json:"target_ref,omitempty"`
+	Decision  string `json:"decision,omitempty"`
+	Code      string `json:"code,omitempty"`
+	Result    string `json:"result,omitempty"`
+	Detail    string `json:"detail,omitempty"`
 }
 
 // tokenPattern catches a plaintext capability token anywhere we are about to
@@ -119,6 +124,8 @@ func (a *AuditLog) Write(ev Event) error {
 	ev.Lease = a.clean(ev.Lease)
 	ev.Op = a.clean(ev.Op)
 	ev.Scope = a.clean(ev.Scope)
+	ev.GrantType = a.clean(ev.GrantType)
+	ev.TargetRef = a.clean(ev.TargetRef)
 	ev.Code = a.clean(ev.Code)
 	ev.Detail = a.clean(ev.Detail)
 	ev.Event = a.clean(ev.Event)
