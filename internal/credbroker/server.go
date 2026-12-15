@@ -112,6 +112,11 @@ func (s *Server) DataHandler() http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true}` + "\n"))
 	})
+	// Capability self-service (data plane): a lane reads its own grant
+	// coordinates with its own token. This is the one /v1/capability/*
+	// route on the data plane; issue/renew/revoke/list stay admin-only
+	// (see AdminHandler) and keep answering 404 here.
+	mux.HandleFunc("/v1/capability/self", s.handleCapabilitySelf)
 	mux.Handle("/v1/git/", s.Git)
 	mux.Handle("/v1/ai/", s.AI)
 	mux.Handle("/v1/api/", s.API)
