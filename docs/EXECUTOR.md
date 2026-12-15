@@ -391,7 +391,9 @@ bridge exec -backend colab -cwd /work -- 'node --version && pi --version'
 - 幂等：npm installer 先比版本，工件走 sha256 内容寻址；每个成功单元写
   `/work/.executor/units/<name>.sha256` marker，聚合状态在
   `/work/.executor/state.json`。bootstrap stdout 每轮输出一次
-  `__EXECUTOR_UNITS__ {...}` 证据行（只含单元名/状态/版本/摘要，不含凭据）。
+  `__EXECUTOR_UNITS__={...}` 证据行（含 profile、来源 image/runtime/fallback 与
+  单元名/状态/版本/摘要，不含凭据），同源 payload 写入 `evidence.json`，原始行
+  旁路落盘到同目录 `evidence.line`。
 - 失败语义：普通单元失败只 `degraded`；只有 `bootstrap_fatal: true` 的
   `pi` / `pi-acp-pkg` 失败会让 bootstrap 退出。原有 `install_pi()` 探活自愈
   入口已降格为通用 `npm_installer()` 的薄 wrapper。
@@ -562,7 +564,7 @@ docker exec <colab-lab-container> cat /app/executor.yaml \
 $EDITOR ~/.config/colab-lab/executor/executor.yaml    # default_profile: default → pi-plus
 
 # 3) 不改代码/不重启容器，直接起一条新租约；bootstrap 证据行应显示
-#    __EXECUTOR_PROFILE__ pi-plus 且 __EXECUTOR_UNITS__ 含 claude/qoder/codex/mcp/skill
+#    __EXECUTOR_PROFILE__ pi-plus 且 __EXECUTOR_UNITS__= 含 claude/qoder/codex/mcp/skill
 #    控制面日志应出现 executor_config_resolved source=config-dir
 #    且 path=…/.config/colab-lab/executor/executor.yaml
 
