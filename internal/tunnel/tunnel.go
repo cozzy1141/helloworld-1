@@ -13,10 +13,11 @@
 //	OPEN   (0x00) 新建流
 //	DATA   (0x01) 数据
 //	EOF    (0x02) 半关闭：本端不再发送
-//	RST    (0x03) 复位：流整体作废
+//	RST    (0x03) 复位：流整体作废（异常/强制中止）
 //	PING   (0x04) 保活探测（v2 负载为 8 字节纳秒时间戳）
 //	PONG   (0x05) 保活应答（仅 v2）
 //	WINDOW (0x06) 流控授信：负载 4 字节大端，表示接收方又消费了多少字节（仅 v2）
+//	FIN    (0x07) 正常整关闭：数据已发完且流正常结束（非故障）
 //
 // 协议版本：
 //
@@ -67,6 +68,10 @@ const (
 	framePing   byte = 0x04
 	framePong   byte = 0x05
 	frameWindow byte = 0x06
+	// frameFIN 是正常整关闭（区别于 frameRST 的异常/强制复位）。新端收到后
+	// 以 TermRemoteClose 收尾，不记作 STREAM-DROP；Close 同时补发一帧 RST
+	// 兼容不认识 FIN 的旧端（旧端忽略 FIN，仍按 RST 清理流表）。
+	frameFIN byte = 0x07
 )
 
 const (
@@ -452,6 +457,11 @@ func (m *Mux) readLoop() {
 			if s := m.lookup(id); s != nil {
 				s.remoteEOF()
 			}
+		case frameFIN:
+			if s := m.lookup(id); s != nil {
+				m.drop(id)
+				s.resetWith(TermRemoteClose)
+			}
 		case frameRST:
 			if s := m.lookup(id); s != nil {
 				m.drop(id)
@@ -678,14 +688,19 @@ type TermReason string
 const (
 	// TermNone 表示流尚未终止（至多对端半关闭 EOF）。
 	TermNone TermReason = ""
-	// TermRemoteRST 表示对端发来 RST。执行端 http.Server 在 handler
-	// 结束后 Close 流即走此路，数据通常已在 RST 前发完（缓冲先读完）。
+	// TermRemoteRST 表示对端发来 RST（异常/强制复位，或旧端对正常 Close
+	// 仍只发 RST）。数据通常已在 RST 前发完（缓冲先读完）；新端正常关闭
+	// 改走 TermRemoteClose，不再把每次正常请求结束都算成 drop。
 	TermRemoteRST TermReason = "remote-rst"
+	// TermRemoteClose 表示对端发来 FIN：正常整关闭。数据已发完，不是故障。
+	TermRemoteClose TermReason = "remote-close"
 	// TermTunnelClosed 表示整条隧道被关闭（对端断开/读超时/pong 超时/
 	// 本端 Close），流随隧道一起作废，具体错误看 Mux.Err()。
 	TermTunnelClosed TermReason = "tunnel-closed"
-	// TermLocalAbort 表示本端主动 abort（Close/RST）。
+	// TermLocalAbort 表示本端主动强制 abort（RST/溢出/积压拒绝）。
 	TermLocalAbort TermReason = "local-abort"
+	// TermLocalClose 表示本端正常 Close（发 FIN，不再制造远端 drop）。
+	TermLocalClose TermReason = "local-close"
 	// TermLocalOverflow 表示 v2 下接收缓冲超过窗口+一帧：对端无视流控
 	// 或本端消费者太慢把缓冲喂爆，本端复位保内存。这是真异常信号。
 	TermLocalOverflow TermReason = "local-overflow"
@@ -950,14 +965,26 @@ func (s *Stream) CloseWrite() error {
 // CloseEOF 是 CloseWrite 的旧名。
 func (s *Stream) CloseEOF() { _ = s.CloseWrite() }
 
-// Close 彻底关闭这条流（net.Conn 语义：读写都结束）并从隧道里移除。
-// 已发出的数据帧在 RST 之前，对端会先读完它们再看到 EOF。
+// Close 正常关闭这条流（net.Conn 语义：读写都结束）并从本端流表移除。
+// 与 RST 的区别是发送 FIN 而非仅 RST：新对端按 TermRemoteClose 正常收尾，
+// relay 不会把一次正常请求完成记成 RELAY-STREAM-DROP；同时补发 RST 兼容
+// 旧端（旧端忽略 FIN，仍按 RST 清理）。已发出的 DATA 在 FIN/RST 之前，
+// 对端会先读完缓冲再看到 EOF。
 func (s *Stream) Close() error {
-	s.abort()
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.mu.Unlock()
+	s.mux.drop(s.id)
+	s.resetWith(TermLocalClose)
+	_ = s.mux.send(frameFIN, s.id, nil)
+	_ = s.mux.send(frameRST, s.id, nil)
 	return nil
 }
 
-// RST 强制复位该流。与 Close 等价，保留旧名。
+// RST 强制复位该流（异常中止）。与 Close 不同，只发 RST，不伪装成正常关闭。
 func (s *Stream) RST() { s.abort() }
 
 // Done 在流作废（本端 Close 或对端 RST 或隧道关闭）时关闭。

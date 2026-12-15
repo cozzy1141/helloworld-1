@@ -132,7 +132,7 @@ v2 **只新增**：`GET /v1/fs/file`（单文件读取）与 health 里的能力
 | 失联检测 | 读 deadline 45s（任意帧续命）；写 deadline 15s；任一超时关闭整条隧道并唤醒所有流 |
 | 流控 | 每流接收窗口 256KB；`WINDOW(0x06)` 在消费过半时授信；发送方无授信即阻塞（可被 deadline/关闭唤醒）；越界即 RST |
 | 公平 | 单帧负载上限 32KB，大写入切片，交互会话不被大传输饿住 |
-| 生命周期 | `Close` = RST + 立即出表；`CloseWrite` = EOF 半关闭；未知 id 的数据帧丢弃；积压满回 RST |
+| 生命周期 | `Close` = FIN(0x07) 正常关闭 + 兼容旧端的 RST + 立即出表；`RST` = 异常复位；`CloseWrite` = EOF 半关闭；未知 id 的数据帧丢弃；积压满回 RST |
 | 分配 | 帧缓冲走 `sync.Pool`；接收缓冲排空后复用，涨大过则归还 GC |
 
 **版本协商**：注册 JSON 增加 `"mux":2`，relay 应答 `OK <name> mux=2`。旧 relay 忽略未知
