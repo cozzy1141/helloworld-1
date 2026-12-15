@@ -394,9 +394,11 @@ func TestWaitMCPReadyNoSessionEnv(t *testing.T) {
 	}
 }
 
-// wrapper 有意排除的钉死用例：mcpReadyGate 必须跳过 codeg-mcp 且打
-// MCP-READY-SKIP 日志，绝不探活它；原生 server 照常进探活名单
-// （本用例无活动执行端，故在 no-client 一步放行，只验跳过与日志）。
+// wrapper 无执行端时的钉死用例：mcpReadyGate 无远端可探时跳过
+// codeg-mcp 并打 MCP-READY-SKIP（probe=skipped-no-exec），不误报失败；
+// 有执行端时 wrapper 改走存在性/可执行探活（见 mcp_tunnel_failopen_test.go
+// 的 TestMCPReadyGateWrapperMissingFailsExplicitly）。原生 server 照常
+// 进探活名单（本用例在 no-client 一步放行，只验跳过与日志）。
 func TestMCPReadyGateSkipsWrapperLogsSkip(t *testing.T) {
 	line := []byte(`{"jsonrpc":"2.0","id":7,"method":"session/new","params":{"mcpServers":[{"name":"codeg-mcp","command":"codeg-mcp"},{"name":"linuxdo","command":"/work/.local/bin/linuxdo-mcp"}]}}`)
 	logf, logs := collectLogf()

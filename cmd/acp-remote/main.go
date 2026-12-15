@@ -530,16 +530,47 @@ func defaultMCPSecretPath() string {
 	return filepath.Join(home, ".local", "state", "bridge", "mcp-relay.secret")
 }
 
+// mcpWrapperFallbackPath 是主路径装不上时的回退安装路径。/work 归会话
+// 用户所有、必然可写；调用方把生效路径存进 mcpWrapperEffective 后，
+// session/new / session/load 里 codeg-mcp 的 command 会由 rewriteMCPServers
+// 按 basename 改写到这个路径。
+const mcpWrapperFallbackPath = "/work/.bridge/bin/codeg-mcp"
+
+// mcpTunnelOps 是 ensureMCPTunnel 对执行端的最小依赖（单测注入 fake）。
+type mcpTunnelOps struct {
+	putFile func(ctx context.Context, remoteDir, name string, data []byte, mode int64) error
+	exec    mcpExecFunc
+}
+
+func clientTunnelOps(c *client.Client) mcpTunnelOps {
+	return mcpTunnelOps{putFile: c.PutFile, exec: c.Exec}
+}
+
 // ensureMCPTunnel 把 WebSocket codeg-mcp 客户端装到执行端，并下发 URL/secret。
 //
 // 远端 /usr/local/bin 不在 bridge 的 roots 白名单里，所以客户端用一次 exec
 // 写入；secret/URL 仍走 fs/put（/tmp 在 roots 内）。
 //
-// 返回实际生效的 wrapper 路径：首选 wrapperPath；装不上时（agent 后端以
-// uid 10001 跑 exec、写不了 root 所有的 /usr/local/bin）回退到工作区下的
-// 可写路径，调用方把 session/new 里 MCP 服务的启动命令改过去。
-// 未配置密钥时返回 ("", nil)，保持旧行为。
+// 返回实际生效的 wrapper 路径：首选 wrapperPath；装不上、装完验不到
+// 可执行文件、或首选路径上已有非 bridge 客户端（不覆盖）时，回退到
+// 工作区下的可写路径并由调用方改写 mcpServers command 指向回退路径。
+// 首选与回退都失败时返回可诊断错误（两头路径与原因都带上），调用方
+// 必须显式失败、绝不静默降级成无 lane_notify 的会话——这正是
+// 5268「迁移租约上 wrapper 与 /tmp/.bridge-mcp.* 全缺、首派发只记日志
+// 继续会话」的 fail-open 整链。
+// 未配置本地密钥文件时返回 ("", nil)，保持旧行为（隧道未配置）；真
+// 配置了却上传/安装/校验失败则返回错误。
 func ensureMCPTunnel(ctx context.Context, c *client.Client, url, secretPath, wrapperPath string, verbose bool) (string, error) {
+	if c == nil {
+		return "", fmt.Errorf("MCP tunnel: no executor client")
+	}
+	return ensureMCPTunnelWithOps(ctx, clientTunnelOps(c), url, secretPath, wrapperPath, verbose)
+}
+
+func ensureMCPTunnelWithOps(ctx context.Context, ops mcpTunnelOps, url, secretPath, wrapperPath string, verbose bool) (string, error) {
+	if ops.putFile == nil || ops.exec == nil {
+		return "", fmt.Errorf("MCP tunnel: no executor client")
+	}
 	secret, err := os.ReadFile(secretPath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -551,43 +582,70 @@ func ensureMCPTunnel(ctx context.Context, c *client.Client, url, secretPath, wra
 	if len(secret) < 16 {
 		return "", fmt.Errorf("密钥 %s 太短", secretPath)
 	}
-	if err := c.PutFile(ctx, "/tmp", ".bridge-mcp.secret", append(secret, '\n'), 0o600); err != nil {
-		return "", fmt.Errorf("上传 secret: %w", err)
+	if err := ops.putFile(ctx, "/tmp", ".bridge-mcp.secret", append(secret, '\n'), 0o600); err != nil {
+		return "", fmt.Errorf("上传 secret (/tmp/.bridge-mcp.secret): %w", err)
 	}
-	if err := c.PutFile(ctx, "/tmp", ".bridge-mcp.url", []byte(url+"\n"), 0o600); err != nil {
-		return "", fmt.Errorf("上传 url: %w", err)
+	if err := ops.putFile(ctx, "/tmp", ".bridge-mcp.url", []byte(url+"\n"), 0o600); err != nil {
+		return "", fmt.Errorf("上传 url (/tmp/.bridge-mcp.url): %w", err)
 	}
 	for _, p := range []string{"/tmp/.bridge-mcp.secret", "/tmp/.bridge-mcp.url"} {
-		if err := chmodRemote(ctx, c, p, 0o600); err != nil {
+		if err := chmodRemoteWithExec(ctx, ops.exec, p, 0o600); err != nil {
 			return "", fmt.Errorf("收紧 %s 权限: %w", p, err)
 		}
 	}
-	// 不覆盖已有的非 bridge 客户端（例如用户自建的 codeg-mcp）。
-	// 注入面：脚本里只有固定代码；wrapperPath（-mcp-wrapper flag，运维可控）
-	// 两处出现都经 shQuote 转义，含空格/引号/分号也不会被 shell 解析。
-	check := `if [ -f ` + shQuote(wrapperPath) + ` ] && ! grep -q bridge-ws-mcp-client ` +
-		shQuote(wrapperPath) + `; then exit 3; fi`
-	if code, err := c.Exec(ctx, client.ExecReq{
-		Argv: []string{"/bin/sh", "-c", check}, Cwd: "/tmp", TimeoutS: 10,
-	}, nil); err == nil && code == 3 {
-		return "", fmt.Errorf("%s 已存在且不是 bridge 客户端，保留不覆盖", wrapperPath)
-	}
-	if err := installMCPWrapper(ctx, c, wrapperPath); err != nil {
-		// 回退到工作区下的可写路径（/work 归会话用户所有；回退目录是 bridge
-		// 专用的，不做“非 bridge 客户端”检查）。
-		fallback := "/work/.bridge/bin/codeg-mcp"
-		if err2 := installMCPWrapper(ctx, c, fallback); err2 != nil {
-			return "", fmt.Errorf("安装 %s 失败 (%v)；回退 %s 也失败: %v", wrapperPath, err, fallback, err2)
-		}
+	primaryErr := installVerifiedMCPWrapper(ctx, ops.exec, wrapperPath, true)
+	if primaryErr == nil {
 		if verbose {
-			fmt.Fprintf(os.Stderr, "[acp-remote] mcp 客户端回退安装到 %s（url=%s）\n", fallback, url)
+			fmt.Fprintf(os.Stderr, "[acp-remote] mcp 客户端已安装 %s（url=%s）\n", wrapperPath, url)
 		}
-		return fallback, nil
+		return wrapperPath, nil
+	}
+	if wrapperPath == mcpWrapperFallbackPath {
+		return "", fmt.Errorf("MCP tunnel wrapper unavailable: primary %s failed: %v (fallback path is the same path); lane_notify (codeg-mcp) tools would be missing, refusing silent degrade", wrapperPath, primaryErr)
+	}
+	// 回退到工作区下的可写路径（/work 归会话用户所有；回退目录是 bridge
+	// 专用的，不做“非 bridge 客户端”检查）。首选路径已有非 bridge 客
+	// 户端时也走这里：保留不覆盖原文件，改用回退路径并由调用方改写。
+	fallbackErr := installVerifiedMCPWrapper(ctx, ops.exec, mcpWrapperFallbackPath, false)
+	if fallbackErr != nil {
+		return "", fmt.Errorf("MCP tunnel wrapper unavailable: primary %s: %v; fallback %s: %v; lane_notify (codeg-mcp) tools would be missing, refusing silent degrade", wrapperPath, primaryErr, mcpWrapperFallbackPath, fallbackErr)
 	}
 	if verbose {
-		fmt.Fprintf(os.Stderr, "[acp-remote] mcp 客户端已安装 %s（url=%s）\n", wrapperPath, url)
+		fmt.Fprintf(os.Stderr, "[acp-remote] mcp 客户端回退安装到 %s（url=%s）\n", mcpWrapperFallbackPath, url)
 	}
-	return wrapperPath, nil
+	return mcpWrapperFallbackPath, nil
+}
+
+// installVerifiedMCPWrapper 安装 wrapper 并在远端验它真的存在且可执行。
+// 只看安装 exec 的退出码不够：迁移租约上「装成功」之后文件仍可能缺失
+// （5268 实测），生效路径存给调用方后 adapter 起来才发现起不了
+// codeg-mcp、会话无声降级。验不到即按失败处理，由上层回退或显式报错。
+func installVerifiedMCPWrapper(ctx context.Context, exec mcpExecFunc, wrapperPath string, checkNonBridge bool) error {
+	if checkNonBridge {
+		// 不覆盖已有的非 bridge 客户端（例如用户自建的 codeg-mcp）。
+		// 注入面：脚本里只有固定代码；wrapperPath（-mcp-wrapper flag，运维可控）
+		// 两处出现都经 shQuote 转义，含空格/引号/分号也不会被 shell 解析。
+		check := `if [ -f ` + shQuote(wrapperPath) + ` ] && ! grep -q bridge-ws-mcp-client ` +
+			shQuote(wrapperPath) + `; then exit 3; fi`
+		if code, err := exec(ctx, client.ExecReq{
+			Argv: []string{"/bin/sh", "-c", check}, Cwd: "/tmp", TimeoutS: 10,
+		}, nil); err == nil && code == 3 {
+			return fmt.Errorf("%s 已存在且不是 bridge 客户端，保留不覆盖", wrapperPath)
+		}
+	}
+	if err := installMCPWrapperWithExec(ctx, exec, wrapperPath); err != nil {
+		return err
+	}
+	code, err := exec(ctx, client.ExecReq{
+		Argv: []string{"/bin/sh", "-c", "test -x " + shQuote(wrapperPath)}, Cwd: "/tmp", TimeoutS: 10,
+	}, nil)
+	if err != nil {
+		return fmt.Errorf("验证 %s 可执行: %w", wrapperPath, err)
+	}
+	if code != 0 {
+		return fmt.Errorf("验证 %s 可执行: exit=%d (wrapper missing or not executable after install)", wrapperPath, code)
+	}
+	return nil
 }
 
 // installMCPWrapper 把 bridge-ws-mcp-client 脚本写到远端 path 并 chmod 755。
@@ -596,11 +654,15 @@ func ensureMCPTunnel(ctx context.Context, c *client.Client, url, secretPath, wra
 // 注入面：目录、base64 载荷、目标路径、chmod 目标一律经 shQuote 转义后才
 // 拼进 `sh -c`；base64 字母表本身不含 shell 元字符。禁止直接拼原始路径。
 func installMCPWrapper(ctx context.Context, c *client.Client, wrapperPath string) error {
+	return installMCPWrapperWithExec(ctx, c.Exec, wrapperPath)
+}
+
+func installMCPWrapperWithExec(ctx context.Context, exec mcpExecFunc, wrapperPath string) error {
 	script := mcpbridge.ClientScript()
 	b64 := base64.StdEncoding.EncodeToString(script)
 	cmd := `mkdir -p ` + shQuote(filepath.Dir(wrapperPath)) + `; printf %s ` + shQuote(b64) +
 		` | base64 -d > ` + shQuote(wrapperPath) + `; chmod 755 ` + shQuote(wrapperPath)
-	code, err := c.Exec(ctx, client.ExecReq{
+	code, err := exec(ctx, client.ExecReq{
 		Argv: []string{"/bin/sh", "-c", cmd}, Cwd: "/tmp", TimeoutS: 30,
 	}, nil)
 	if err != nil {
@@ -614,7 +676,11 @@ func installMCPWrapper(ctx context.Context, c *client.Client, wrapperPath string
 
 // chmodRemote 显式收紧远端文件权限（旧执行端的 fs/put 会按 0644 落盘）。
 func chmodRemote(ctx context.Context, c *client.Client, path string, mode os.FileMode) error {
-	code, err := c.Exec(ctx, client.ExecReq{
+	return chmodRemoteWithExec(ctx, c.Exec, path, mode)
+}
+
+func chmodRemoteWithExec(ctx context.Context, exec mcpExecFunc, path string, mode os.FileMode) error {
+	code, err := exec(ctx, client.ExecReq{
 		Argv: []string{"/bin/chmod", fmt.Sprintf("%04o", mode), path},
 		Cwd:  "/tmp", TimeoutS: 10,
 	}, nil)
@@ -1754,8 +1820,11 @@ type acpRunner struct {
 	activeClient        atomic.Pointer[client.Client]
 	mcpWrapperEffective atomic.Value
 	mcpCanonical        string
-	mcpPathMap          map[string]string
-	backend             string // 当前落点后端名（runSession 设置）
+	// mcpExecOverride 仅供测试注入：非 nil 时 mcpReadyGate 用它代替
+	// activeClient.Exec 做探活（wrapper 存在性 + 原生 initialize）。
+	mcpExecOverride mcpExecFunc
+	mcpPathMap      map[string]string
+	backend         string // 当前落点后端名（runSession 设置）
 	// Stage4：派发时能力票接线（默认关闭；见 cred_dispatch.go）。
 	credDispatch *credDispatchIssuer
 	// 派发路径上的租约凭据刷新（见 cred_refresh.go）。
@@ -2556,6 +2625,22 @@ var capabilityStep = stepSpec{
 	noLocalFallback: true,
 }
 
+// mcpTunnelStep 是派发前 MCP 隧道（codeg-mcp wrapper 安装/secret 下发/
+// 可执行校验）失败的处置。5268 起：这一步原先失败只记「会话继续」日志
+// 并把 eff 置空，远端 adapter 照常起会话却拿不到 lane_notify 等工具，
+// 整链静默降级成纯原生工具。改为与凭据面同款 fail-closed：当前租约
+// 不行就换租约（装不上多半是租约局部的写权限/落盘问题）、延迟绑定
+// 模式回排队、耗尽终局时 surfaceFatal 给 session/new 回显式可诊断
+// 错误。禁止本地回退：本地 adapter 虽能跑，但落点已变、且隧道仍坏，
+// 这正是要拒绝的静默降级。adapterStep 不把后端计成连续失败冷却。
+var mcpTunnelStep = stepSpec{
+	nextLabel:       "MCP 隧道准备失败",
+	localReason:     "mcp tunnel failed",
+	fatalFormat:     "MCP tunnel (codeg-mcp wrapper) prepare failed: %v (backend=%s trace=%s); refusing to start session without lane_notify tools (no silent degrade, no local fallback)",
+	adapterStep:     true,
+	noLocalFallback: true,
+}
+
 // handleStepError 是 artifacts/push/buildArgv 三步共用的失败处置：
 // 记一次远端失败；还有下一个远端就换端；否则本地回退（跑完即退出）；
 // 否则致命。调用方按返回值继续循环 / 退出 / 返回 fatal。
@@ -2676,14 +2761,16 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		}
 
 		if f.mcpTunnel {
-			if eff, err := ensureMCPTunnel(ctx, c, f.mcpURL, f.mcpSecret, f.mcpWrapper, f.verbose); err != nil {
+			eff, err := ensureMCPTunnel(ctx, c, f.mcpURL, f.mcpSecret, f.mcpWrapper, f.verbose)
+			if err != nil {
 				r.mcpWrapperEffective.Store("")
-				if f.verbose {
-					fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s mcp 隧道准备失败（会话继续）: %v\n", r.cfg.trace, err)
+				terr := fmt.Errorf("mcp tunnel prepare failed: %w", err)
+				if s := r.handleStepError(b.Name, terr, "mcp_tunnel_failed", i, len(targets), mcpTunnelStep); s.action != stepNext {
+					return s.code, s.fatal
 				}
-			} else {
-				r.mcpWrapperEffective.Store(eff)
+				continue
 			}
+			r.mcpWrapperEffective.Store(eff)
 		}
 
 		if err := r.maybePushWorkspace(ctx, c); err != nil {

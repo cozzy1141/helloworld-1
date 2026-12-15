@@ -13,10 +13,13 @@ package main
 //     exec 的 TimeoutS 兜底杀进程组，绝不留僵尸进程；
 //   - 不假设 MCP server 有 HTTP 健康端点。
 //
-// codeg-mcp 隧道 wrapper 不参与探活：它是一次性 exec 结构上不兼容的
-// 对象——stdin 关闭后 0.2s 就主动关闭 WS（client.py），而 initialize
-// 要 1.6–2.2s，一次性探活必然误报。wrapper 的安装/secret 下发已由
-// ensureMCPTunnel 负责，这里只探真正的原生 MCP server。
+// codeg-mcp 隧道 wrapper 不参与 initialize 握手探活（见上 stdin 不兼容），
+// 但必须做存在性/可执行探活：5268 起 wrapper 缺失时旧门直接跳过它、
+// 放行 session/new，会话无声降级为仅原生工具。wrapper 的安装/secret
+// 下发由 ensureMCPTunnel 负责（装不上含回退装到 /work/.bridge/bin），
+// 本门在放行前再用 test -x 验 command 在执行端真的存在且可执行，验
+// 不到即显式拒绝。无活动执行端（本地回退）时无法远端探活，仍放行并
+// 打 MCP-READY-SKIP（与原生 server 的 no-client 语义一致）。
 //
 // 重试节拍照既往核实：首次失败后等 2s、再等 4s（共 6s 重试周期），第三次
 // 仍失败就报明确错误（含 server 名与失败步骤），不静默退回 bash。
@@ -75,6 +78,9 @@ type mcpProbeError struct {
 }
 
 func (e *mcpProbeError) Error() string {
+	if e.Step == "wrapper" {
+		return fmt.Sprintf("MCP server %q wrapper probe failed at step=%s: %v", e.Server, e.Step, e.Err)
+	}
 	return fmt.Sprintf("MCP server %q initialize failed at step=%s: %v", e.Server, e.Step, e.Err)
 }
 
@@ -367,8 +373,64 @@ func probeableMCPServers(servers []mcpServerConfig, wrappers ...string) (probe, 
 	return probe, skipped
 }
 
+// probeBridgeWrapper 对 bridge wrapper 类 server 做存在性/可执行探活
+// （远端 test -x）。不做 initialize 握手：wrapper 的 stdin 语义与一次性
+// exec 不兼容（见文件头），验到「文件在且能执行」即放行到 adapter 真启动；
+// 验不到则返回 step=wrapper 的可诊断错误，调用方回显式 JSON-RPC 错误。
+// command 含 "/" 按路径验，相对名按执行端 PATH 用 command -v 解析后验。
+func probeBridgeWrapper(ctx context.Context, run mcpExecFunc, srv mcpServerConfig, defaultCwd string, timeout time.Duration) error {
+	name := srv.Name
+	if name == "" {
+		name = srv.Command
+	}
+	if run == nil {
+		return &mcpProbeError{Server: name, Step: "wrapper", Err: errors.New("no exec runner")}
+	}
+	cmd := strings.TrimSpace(srv.Command)
+	if cmd == "" {
+		return &mcpProbeError{Server: name, Step: "wrapper", Err: errors.New("empty command")}
+	}
+	if timeout <= 0 {
+		timeout = mcpProbeTimeout
+	}
+	var script string
+	if strings.Contains(cmd, "/") {
+		script = "test -x " + shQuote(cmd)
+	} else {
+		script = "p=$(command -v -- " + shQuote(cmd) + ") && test -n \"$p\" && test -x \"$p\""
+	}
+	cwd := srv.Cwd
+	if cwd == "" {
+		cwd = defaultCwd
+	}
+	timeoutS := int(timeout / time.Second)
+	if timeoutS < 1 {
+		timeoutS = 1
+	}
+	pctx, cancel := context.WithTimeout(ctx, timeout+2*time.Second)
+	defer cancel()
+	code, err := run(pctx, client.ExecReq{
+		Argv:     []string{"/bin/sh", "-c", script},
+		Cwd:      cwd,
+		Env:      srv.Env,
+		TimeoutS: timeoutS,
+	}, nil)
+	if err != nil && pctx.Err() == nil {
+		return &mcpProbeError{Server: name, Step: "wrapper", Err: fmt.Errorf("probe %s: %w", cmd, err)}
+	}
+	if pctx.Err() != nil && ctx.Err() == nil {
+		return &mcpProbeError{Server: name, Step: "wrapper", Err: fmt.Errorf("probe %s timed out after %s", cmd, timeout)}
+	}
+	if code != 0 {
+		return &mcpProbeError{Server: name, Step: "wrapper", Err: fmt.Errorf("wrapper %s missing or not executable on executor (exit=%d); MCP tunnel install did not prepare it on this lease (check primary/fallback wrapper path under /work/.bridge/bin and /tmp/.bridge-mcp.secret)", cmd, code)}
+	}
+	return nil
+}
+
 // mcpReadyGate 在放行一行 session/new（新建）或 session/load（恢复）之前做就绪探活；无 MCP server、
-// 已关闭门、或无活动执行端时放行（本地回退没有远端可探）。
+// 已关闭门、或无活动执行端时放行（本地回退没有远端可探）。有执行端时：
+// bridge wrapper 先过存在性/可执行探活（probeBridgeWrapper），原生 server
+// 再走 initialize 握手（waitMCPReady）；任一失败都回可诊断错误，绝不静默放行。
 func (r *acpRunner) mcpReadyGate(raw []byte) error {
 	if mcpReadyGateDisabled() {
 		return nil
@@ -379,30 +441,58 @@ func (r *acpRunner) mcpReadyGate(raw []byte) error {
 	}
 	eff, _ := r.mcpWrapperEffective.Load().(string)
 	probe, skipped := probeableMCPServers(servers, r.mcpCanonical, eff)
-	for _, s := range skipped {
-		if r.logf != nil {
-			r.logf("MCP-READY-SKIP server=%q reason=bridge-wrapper command=%s", s.Name, s.Command)
+	ctx := r.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	remoteCwd, trace := "", ""
+	if r.cfg != nil {
+		remoteCwd, trace = r.cfg.remoteCwd, r.cfg.trace
+	}
+	var execFn mcpExecFunc
+	if r.mcpExecOverride != nil {
+		execFn = r.mcpExecOverride
+	} else if c := r.activeClient.Load(); c != nil {
+		execFn = c.Exec
+	}
+	if execFn == nil {
+		for _, s := range skipped {
+			if r.logf != nil {
+				r.logf("MCP-READY-SKIP server=%q reason=bridge-wrapper probe=skipped-no-exec command=%s", s.Name, s.Command)
+			}
 		}
-	}
-	if len(probe) == 0 {
-		return nil
-	}
-	c := r.activeClient.Load()
-	if c == nil {
+		if len(probe) == 0 {
+			return nil
+		}
 		if r.logf != nil {
 			r.logf("MCP-READY-SKIP servers=%d reason=no active client", len(probe))
 		}
 		return nil
 	}
+	for _, s := range skipped {
+		if err := probeBridgeWrapper(ctx, execFn, s, remoteCwd, mcpProbeTimeout); err != nil {
+			if r.logf != nil {
+				r.logf("MCP-READY-FAIL server=%q step=%s err=%v", s.Name, mcpProbeStep(err), err)
+			}
+			fmt.Fprintf(os.Stderr, "[acp-remote] MCP-READY-FAIL trace=%s %v\n", trace, err)
+			return err
+		}
+		if r.logf != nil {
+			r.logf("MCP-READY-WRAPPER-OK server=%q command=%s", s.Name, s.Command)
+		}
+	}
+	if len(probe) == 0 {
+		return nil
+	}
 	cfg := mcpProbeConfig{
-		exec:       c.Exec,
-		cwd:        r.cfg.remoteCwd,
+		exec:       execFn,
+		cwd:        remoteCwd,
 		timeout:    mcpProbeTimeout,
 		sessionEnv: r.envPairs,
 		logf:       r.logf,
 	}
-	if err := waitMCPReady(r.ctx, probe, cfg); err != nil {
-		fmt.Fprintf(os.Stderr, "[acp-remote] MCP-READY-FAIL trace=%s %v\n", r.cfg.trace, err)
+	if err := waitMCPReady(ctx, probe, cfg); err != nil {
+		fmt.Fprintf(os.Stderr, "[acp-remote] MCP-READY-FAIL trace=%s %v\n", trace, err)
 		return err
 	}
 	return nil
