@@ -18,6 +18,7 @@ import (
 	"github.com/stickland1101/bridge/internal/enroll"
 	"github.com/stickland1101/bridge/internal/execstate"
 	"github.com/stickland1101/bridge/internal/executor"
+	"github.com/stickland1101/bridge/internal/lanequeue"
 	"github.com/stickland1101/bridge/internal/placement"
 	"github.com/stickland1101/bridge/internal/proto"
 	"github.com/stickland1101/bridge/internal/relayctl"
@@ -64,6 +65,7 @@ func cmdDash(args []string) {
 	tasksFile := fs.String("tasks", tasklog.DefaultPath(), "trace 级任务历史 JSONL（空表示不展示）")
 	tasksN := fs.Int("tasks-n", 50, "任务历史展示条数")
 	execQueueFile := fs.String("exec-queue", taskqueue.DefaultPath(), "bridge exec/acp-remote 跨进程排队票据文件（空表示不展示）")
+	laneQueueFile := fs.String("lane-queue", lanequeue.DefaultPath(), "bridge laneq 持久队列 SQLite 文件（空表示不展示）")
 	relayControl := fs.String("relay-control", relayctl.DefaultControlPath(), "relay 域控制文件（面板写入，relay 读取；空表示关闭启停视图）")
 	relayStatus := fs.String("relay-status", relayctl.DefaultStatusPath(), "relay 域状态文件（relay 写入，面板读取；空表示关闭启停视图）")
 	executorsState := fs.String("executors", executor.DefaultStatePath(), "executor apply 摘要文件 executors.json（面板只做对账清理 + 新鲜度展示，不再当卡片来源；空表示关闭对账）")
@@ -188,6 +190,7 @@ func cmdDash(args []string) {
 		TasksPath:             *tasksFile,
 		TasksN:                *tasksN,
 		ExecQueuePath:         *execQueueFile,
+		LaneQueuePath:         *laneQueueFile,
 		ProbeTiers:            probeTierPolicyOf(*probeTiers),
 		RelayControlPath:      *relayControl,
 		RelayStatusPath:       *relayStatus,
@@ -249,6 +252,9 @@ func cmdDash(args []string) {
 	}
 	if *queuePath != "" {
 		fmt.Printf("  串行闸门: %s\n", *queuePath)
+	}
+	if *laneQueueFile != "" {
+		fmt.Printf("  Lane 队列: %s\n", *laneQueueFile)
 	}
 	if n, auto := logStore.Stats(); n+auto > 0 {
 		fmt.Printf("  日志源: %d 配置 · %d 自动发现\n", n, auto)

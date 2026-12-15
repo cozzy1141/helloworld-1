@@ -63,6 +63,8 @@ func main() {
 		cmdDispatch(os.Args[2:])
 	case "queue":
 		cmdQueue(os.Args[2:])
+	case "laneq":
+		cmdLaneq(os.Args[2:])
 	case "mcp-bridge":
 		cmdMCPBridge(os.Args[2:])
 	case "ui-proxy":
@@ -116,6 +118,8 @@ func usage() {
   bridge exec     -cwd DIR [-timeout 300] [--why] [--fallback] [-wait 5m] -- <cmd> [args...]
   bridge artifacts list|ensure|gc [-backend colab]   # 幂等安装/校验/清理远端工件
   bridge tasks    list|show <trace> [-limit 20] [-json]   # trace 级任务历史
+  bridge queue    list [-json]                           # exec -wait 跨进程票据
+  bridge laneq    enqueue|list|cancel|serve ...          # lane 持久派发队列
   bridge dispatch show <dispatch_id> [-json]              # 派发幂等：ledger 事件 + 完成收据（只读）
   bridge queue    list [-json]                           # exec/acp-remote 排队票据
   bridge mcp-bridge [-listen :18995] [-target 127.0.0.1:18990]  # Colab ↔ codeg-mcp WebSocket 桥
