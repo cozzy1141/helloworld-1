@@ -42,6 +42,9 @@ STATE_FILE_NAME = "state.json"
 #: 那行 stdout 的 payload（profile + units）加装载现场元数据（配置实际读取路径/
 #: 来源、profile、时间戳、manifest 读取方式）。落盘只为复验：loader 从不读回它。
 EVIDENCE_FILE_NAME = "evidence.json"
+#: 原始证据行（``__EXECUTOR_UNITS__=...``）的旁路落盘文件，与 evidence.json 同目录，
+#: 供租约侧事后直接核对 bootstrap stdout 行本身（不依赖 cell 输出历史）。
+EVIDENCE_LINE_FILE_NAME = "evidence.line"
 EVIDENCE_VERSION = 1
 #: 配置**快照**文件名。刻意不叫 ``executor.yaml``：state 目录里的同名副本会被
 #: 事后审计误当成配置读取源（4883 核查踩过：副本无 foresight profile 却在读）。
@@ -774,6 +777,52 @@ def normalize_origin(origin: Any) -> dict[str, Any]:
     return {"path": text} if text else {}
 
 
+def units_evidence_payload(
+    profile: str, units: list[dict[str, Any]], origin: Any
+) -> dict[str, Any]:
+    """构造 ``__EXECUTOR_UNITS__=`` 行与 evidence.json 同源的 payload。
+
+    行内明确带配置来源（``source`` / ``source_kind`` / ``config_source``）与
+    ``profile``；回退时带 ``fallback`` 对象并把 ``source_kind`` 标成 ``fallback``。
+    只包含路径/状态/摘要等非秘密信息，不含任何凭据值。
+    """
+    norm = normalize_origin(origin)
+    source = str(norm.get("source") or "")
+    fallback = norm.get("fallback")
+    if fallback:
+        source_kind = "fallback"
+    elif source == "image":
+        source_kind = "image"
+    elif source:
+        source_kind = "runtime"
+    else:
+        source_kind = ""
+    payload: dict[str, Any] = {
+        "profile": str(profile),
+        "source": source,
+        "source_kind": source_kind,
+        "config_source": source,
+        "config_path": str(norm.get("path") or ""),
+        "units": units,
+        "unit_count": len(units),
+        "unit_names": [str(u.get("name") or "") for u in units],
+    }
+    if norm.get("overlay_root"):
+        payload["overlay_root"] = norm["overlay_root"]
+    if fallback:
+        payload["fallback"] = fallback
+    return payload
+
+
+def _persist_evidence_line(path: Path, line: str) -> bool:
+    """旁路落盘原始证据行；任何失败都不阻断 bootstrap（只返回 False）。"""
+    try:
+        _atomic_write_text(path, line + "\n")
+        return True
+    except Exception:  # noqa: BLE001 —— 证据旁路失败绝不冒泡
+        return False
+
+
 def _persist_evidence(
     path: Path, doc: dict[str, Any], *, emit: Callable[[str], None] = print
 ) -> tuple[bool, str]:
@@ -1120,6 +1169,13 @@ class ExecutorLoader:
         cache_stats = _merge_cache_stats(paths, cache_summary)
         # —— 证据落盘（与 state.json 同目录）：stdout 那行的 payload + 装载现场 ——
         evidence_path = state_file.parent / EVIDENCE_FILE_NAME
+        evidence_line_path = state_file.parent / EVIDENCE_LINE_FILE_NAME
+        evidence_line_payload = units_evidence_payload(
+            selected["name"], summaries, self.origin
+        )
+        evidence_line = EVIDENCE_MARKER + "=" + json.dumps(
+            evidence_line_payload, sort_keys=True
+        )
         evidence = self._evidence_doc(
             selected=selected,
             summaries=summaries,
@@ -1128,8 +1184,10 @@ class ExecutorLoader:
             warmup=warmup,
             config_snapshot=config_snapshot,
             legacy_copy_removed=legacy_copy_removed,
+            evidence_line=evidence_line,
         )
         evidence_ok, evidence_error = _persist_evidence(evidence_path, evidence, emit=emit)
+        evidence_line_ok = _persist_evidence_line(evidence_line_path, evidence_line)
         state = {
             "version": 1,
             "profile": selected["name"],
@@ -1147,13 +1205,13 @@ class ExecutorLoader:
             "config_source": str(self.origin.get("source") or ""),
             "evidence_path": str(evidence_path),
             "evidence_ok": bool(evidence_ok),
+            "evidence_line_path": str(evidence_line_path),
+            "evidence_line_ok": bool(evidence_line_ok),
         }
         if not evidence_ok:
             state["evidence_error"] = evidence_error
         _atomic_write_text(state_file, json.dumps(state, indent=2, sort_keys=True) + "\n")
-        emit(EVIDENCE_MARKER + " " + json.dumps(
-            {"profile": selected["name"], "units": summaries}, sort_keys=True
-        ))
+        emit(evidence_line)
         emit(CACHE_EVIDENCE_MARKER + " " + json.dumps(cache_summary, sort_keys=True))
         if warmup:
             emit(WARMUP_EVIDENCE_MARKER + " " + json.dumps(
@@ -1176,6 +1234,8 @@ class ExecutorLoader:
             "config_source": state["config_source"],
             "evidence_path": str(evidence_path),
             "evidence_ok": bool(evidence_ok),
+            "evidence_line_path": str(evidence_line_path),
+            "evidence_line_ok": bool(evidence_line_ok),
         }
 
     def _evidence_doc(
@@ -1188,6 +1248,7 @@ class ExecutorLoader:
         warmup: bool,
         config_snapshot: Path,
         legacy_copy_removed: bool,
+        evidence_line: str = "",
     ) -> dict[str, Any]:
         """证据文档：stdout ``__EXECUTOR_UNITS__`` 的 payload + 现场元数据。
 
@@ -1227,6 +1288,8 @@ class ExecutorLoader:
             # 快照是旁路产物，**不是**读取源：审计别再从它推断配置。
             "config_snapshot": str(config_snapshot),
             "config_snapshot_is_read_source": False,
+            "evidence_line": evidence_line,
+            "evidence_line_path": str(state_file.parent / EVIDENCE_LINE_FILE_NAME),
             "legacy_config_copy_removed": bool(legacy_copy_removed),
             "state_path": str(state_file),
             "cache_key": cache_key,
