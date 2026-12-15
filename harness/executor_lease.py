@@ -56,6 +56,7 @@ import gitcred_capability
 import okx_hygiene
 import provider_status as pstatus
 import serve_client
+import staging_bundle
 import survival_log
 from colab_templates import (
     _BLOCKING_BOOTSTRAP_SUFFIX,
@@ -2113,6 +2114,9 @@ def _executor_render_values(cfg: LeaseConfig) -> dict[str, Any]:
         "EXECUTOR_ARTIFACTS_ENABLED": bool(cfg.artifacts_enabled),
         # 配置实际读取源（路径 + 来源 + 回退原因），只供租约侧落证据。
         "EXECUTOR_CONFIG_ORIGIN": bundle["origin"],
+        # lease staging：bootstrap 自带的 harness 模块（非秘密源码）+ 目录。
+        "HARNESS_STAGE_DIR": staging_bundle.STAGE_DIR,
+        "HARNESS_STAGE_SOURCES": staging_bundle.stage_sources(),
     }
 
 

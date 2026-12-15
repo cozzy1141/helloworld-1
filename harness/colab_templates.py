@@ -406,8 +406,183 @@ def ensure_bridge_cred_shims(
     return result
 '''
 
+#: 租约 bootstrap 统一 staging 自检（2026-12-15）：新租约（尤其轮换后）没有
+#: colab-lab checkout，也没有外部 sync push 的窗口；bootstrap 自己把
+#: okx_hygiene 等 harness 模块落到 /work/.colab-lab/harness，并对
+#: harness 模块 + gitcred（staged 或 capability）做统一自检，打印
+#: __BRIDGE_STAGING__ 证据行。缺失时明确 STAGING-INCOMPLETE 且不报 ready。
+#: 只写模块源码/只 stat 凭据路径，不读取/不输出任何凭据值。
+_STAGING_BUNDLE_TEMPLATE = r'''
+
+#: 租约级 harness staging 目录：新租约无需先 clone colab-lab 即可取 okx_hygiene。
+HARNESS_STAGE_DIR = "/work/.colab-lab/harness"
+#: 渲染期注入的模块源码（文件名 -> base64 文本）；空表示未注入（旧渲染/单测）。
+HARNESS_STAGE_SOURCES = {}
+HARNESS_STAGE_ENCODING = "base64"
+#: 无论渲染是否成功注入源码，租约必须可用的模块集合（缺失即不 ready）。
+STAGING_REQUIRED_MODULES = ("okx_hygiene.py",)
+STAGING_MARKER = "__BRIDGE_STAGING__"
+STAGING_INCOMPLETE_LOG = "STAGING-INCOMPLETE"
+
+
+def _staging_sha256(data):
+    h = hashlib.sha256()
+    h.update(data)
+    return h.hexdigest()
+
+
+def stage_harness_modules(sources=None, stage_dir=None, writer=None, encoding=None):
+    """把随 bootstrap 下发的 harness 模块原子写入租约 staging 目录。
+
+    sources 默认取渲染期注入的 base64 映射；encoding="text" 可供离线单测直接
+    传源码。只写模块源码（非秘密）；返回 path/bytes/sha256/errors，绝不写
+    任何凭据值。writer 可注入用于离线单测。
+    """
+    srcs = dict(HARNESS_STAGE_SOURCES if sources is None else sources)
+    enc = encoding or HARNESS_STAGE_ENCODING
+    root = str(stage_dir or HARNESS_STAGE_DIR)
+    modules, errors = [], []
+    if srcs:
+        try:
+            os.makedirs(root, exist_ok=True)
+        except OSError as exc:
+            return {
+                "dir": root,
+                "modules": [],
+                "errors": [{"stage": "mkdir", "error": type(exc).__name__}],
+            }
+    for name in sorted(srcs):
+        text = srcs[name]
+        if not isinstance(text, str) or not text:
+            errors.append({"name": name, "error": "empty-source"})
+            continue
+        try:
+            if enc == "base64":
+                data = base64.b64decode(text.encode("ascii"), validate=True)
+            else:
+                data = text.encode("utf-8")
+        except Exception:
+            errors.append({"name": name, "error": "bad-encoding"})
+            continue
+        if not data:
+            errors.append({"name": name, "error": "empty-source"})
+            continue
+        dest = os.path.join(root, name)
+        try:
+            if writer is not None:
+                writer(dest, data)
+            else:
+                tmp = dest + ".tmp"
+                with open(tmp, "wb") as f:
+                    f.write(data)
+                os.chmod(tmp, 0o644)
+                os.replace(tmp, dest)
+            st = os.stat(dest)
+            modules.append({
+                "name": name,
+                "path": dest,
+                "bytes": int(st.st_size),
+                "sha256": _staging_sha256(data),
+            })
+        except OSError as exc:
+            errors.append({"name": name, "error": type(exc).__name__})
+    return {"dir": root, "modules": modules, "errors": errors}
+
+
+def staging_self_check(harness_state=None, gitcred_state=None, capability=False,
+                       gitcred_configured=True, module_names=None, stage_dir=None):
+    """统一 staging 自检：harness 模块 + gitcred（staged 或 capability）。
+
+    只检查存在性/元数据/既有结果，不读取、不输出任何凭据内容；返回
+    ``ready``/``missing`` 与证据字段，供 bootstrap 打 __BRIDGE_STAGING__。
+    """
+    harness_state = dict(harness_state or {})
+    gitcred_state = dict(gitcred_state or {})
+    root = str(harness_state.get("dir") or stage_dir or HARNESS_STAGE_DIR)
+    if module_names is not None:
+        names = list(module_names)
+    elif HARNESS_STAGE_SOURCES:
+        names = sorted(HARNESS_STAGE_SOURCES)
+    else:
+        names = sorted(STAGING_REQUIRED_MODULES)
+    reported = {
+        m.get("name"): m for m in (harness_state.get("modules") or [])
+        if isinstance(m, dict) and m.get("name")
+    }
+    harness_modules, harness_missing = [], []
+    for name in names:
+        path = os.path.join(root, name)
+        entry = dict(reported.get(name) or {"name": name, "path": path})
+        src = entry.get("source")
+        try:
+            st = os.stat(path)
+            ok = bool(st.st_size > 0)
+        except OSError:
+            st, ok = None, False
+        if not ok and int(entry.get("bytes") or 0) > 0:
+            ok = True
+        if ok:
+            if st is not None:
+                entry["path"] = path
+                entry["bytes"] = int(st.st_size)
+            harness_modules.append(entry)
+        else:
+            harness_missing.append(name)
+
+    if not gitcred_configured:
+        gitcred = {"mode": "disabled", "ready": True}
+    elif capability:
+        keys = list(gitcred_state.get("keys") or [])
+        helper = bool(gitcred_state.get("helper_found"))
+        ready = (
+            not gitcred_state.get("error")
+            and len(keys) == 7
+            and helper
+        )
+        gitcred = {
+            "mode": "capability",
+            "ready": bool(ready),
+            "keys": len(keys),
+            "helper_found": helper,
+        }
+        if gitcred_state.get("error"):
+            gitcred["error"] = str(gitcred_state.get("error"))
+    else:
+        rc = gitcred_state.get("ls_remote_rc")
+        ready = (
+            not gitcred_state.get("error")
+            and bool(gitcred_state.get("src"))
+            and rc == 0
+        )
+        gitcred = {
+            "mode": "staging",
+            "ready": bool(ready),
+            "ls_remote_rc": rc,
+            "staged": bool(gitcred_state.get("src")),
+        }
+        if gitcred_state.get("error"):
+            gitcred["error"] = str(gitcred_state.get("error"))
+
+    missing = []
+    if harness_missing:
+        missing.append("harness_modules")
+    if not gitcred["ready"]:
+        missing.append("gitcred")
+    return {
+        "ready": not missing,
+        "missing": missing,
+        "harness": {
+            "dir": root,
+            "modules": harness_modules,
+            "missing": harness_missing,
+            "errors": harness_state.get("errors") or [],
+        },
+        "gitcred": gitcred,
+    }
+'''
+
 _BOOTSTRAP_TEMPLATE = r'''
-import hashlib, io, json, os, re, shutil, signal, subprocess, sys, tarfile, time, urllib.request
+import base64, hashlib, io, json, os, re, shutil, signal, subprocess, sys, tarfile, time, urllib.request
 
 BRIDGE_URL = @@BRIDGE_URL@@
 BRIDGE_SHA = @@BRIDGE_SHA@@
@@ -461,7 +636,10 @@ MCP_PROXY_SOURCES = @@MCP_PROXY_SOURCES@@
 # 哨兵：bootstrap 也是 __main__，避免 loader 把自身 CLI 自检当成入口执行。
 EXECUTOR_EMBEDDED = True
 exec(compile(EXECUTOR_LOADER_SOURCE, "<executor_loader>", "exec"), globals())
-''' + _GIT_CRED_STAGE_TEMPLATE + _GIT_CRED_CAPABILITY_TEMPLATE + _BRIDGE_CRED_SHIMS_TEMPLATE + r'''
+''' + _GIT_CRED_STAGE_TEMPLATE + _GIT_CRED_CAPABILITY_TEMPLATE + _BRIDGE_CRED_SHIMS_TEMPLATE + _STAGING_BUNDLE_TEMPLATE + r'''
+#: 渲染期注入的租约 harness staging 参数（源码非秘密；缺失时自检不报 ready）。
+HARNESS_STAGE_DIR = @@HARNESS_STAGE_DIR@@
+HARNESS_STAGE_SOURCES = @@HARNESS_STAGE_SOURCES@@
 
 
 def sh(cmd, timeout=600):
@@ -1558,18 +1736,52 @@ bridge_state = ensure_bridge()
 ensure_roots()
 # git 凭据：capability 模式只校验 BRIDGE_CRED_* 七值、scrub 旧副本、把 helper
 # 指向 cred-git-helper（不落任何凭据文件）；默认关仍走旧 staging 路径，行为不变。
+# 失败也先落 staging 自检证据行再 fail，缺失时绝不打印 ready/__BRIDGE_BOOTSTRAP__ ok。
+gitcred_error = None
 try:
     if GIT_CRED_CAPABILITY:
         gitcred_state = ensure_git_cred_capability()
     else:
         gitcred_state = ensure_git_credentials()
 except Exception as exc:
+    gitcred_error = exc
+    gitcred_state = {
+        "mode": "capability" if GIT_CRED_CAPABILITY else "staging",
+        "keys": [],
+        "helper_found": False,
+        "src": "",
+        "ls_remote_rc": None,
+        "error": "%s: %s" % (type(exc).__name__, exc),
+    }
+if gitcred_error is not None:
+    print("__BRIDGE_GITCRED__ failed error=%s:%s" % (
+        type(gitcred_error).__name__, gitcred_error,
+    ))
+else:
+    print("__BRIDGE_GITCRED__", json.dumps(gitcred_state, sort_keys=True))
+# 统一 staging：先落 harness 模块（okx_hygiene），再自检 harness + gitcred。
+harness_staged = stage_harness_modules()
+staging_state = staging_self_check(
+    harness_staged,
+    gitcred_state,
+    capability=bool(GIT_CRED_CAPABILITY),
+    gitcred_configured=True,
+)
+print(STAGING_MARKER, json.dumps(staging_state, sort_keys=True))
+if not staging_state["ready"]:
+    print(STAGING_INCOMPLETE_LOG, json.dumps({
+        "missing": staging_state["missing"],
+        "harness_missing": staging_state["harness"]["missing"],
+        "gitcred_ready": staging_state["gitcred"]["ready"],
+    }, sort_keys=True))
+if gitcred_error is not None:
     fail("gitcred %s failed: %s: %s" % (
         "capability" if GIT_CRED_CAPABILITY else "staging",
-        type(exc).__name__,
-        exc,
+        type(gitcred_error).__name__,
+        gitcred_error,
     ))
-print("__BRIDGE_GITCRED__", json.dumps(gitcred_state, sort_keys=True))
+if not staging_state["ready"]:
+    fail("staging incomplete: " + ",".join(staging_state["missing"]))
 links_made = ensure_links()
 cleaned = cleanup_stale()
 reap_state = reap_orphans()
