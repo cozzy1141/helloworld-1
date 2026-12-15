@@ -97,18 +97,37 @@ DEFAULT_SUCCESSOR_BACKOFF_S = 30
 DEFAULT_SUCCESSOR_BACKOFF_MAX_S = 600
 #: 接班目标延迟（tick 间隔 + push 预算须落在此值内）。
 DEFAULT_SUCCESSOR_TARGET_S = 300
-#: 后继提前推送 lead time 下限（秒）。2026-12-13 问题 #45：接班只在退休后才 push，
-#: 而本批 queue_latency 实测 4.6–5.4h（p95 5.4h），4 个 active 在 21:57–22:51 集中到期
-#: 时只剩 1 个 successor in flight → 接续缺口。下限 6h = queue p95 5.4h + 启动余量。
-#: 配置值低于下限时按 6h 执行（永不更早于 6h 之外的“更保守”方向被调小）。
-SUCCESSOR_LEAD_MIN_S = 6 * 3600
+#: 后继提前推送 lead time（2026-12-15 改口径：以 **drain_at** 为锚）。
+#: 上一版（12-13/14）锚在 ``expires_at`` 且下限 6h，但生产这一批（12-15 09:00 扫描）：
+#: 06:25 drain 的批次 successors 只在 05:07–05:31 被 push（lead≈0.9h，queue 167–191min），
+#: 原因三条：
+#:   1) 5 槽 live 占满 max_concurrent → ``_start_lead_successors`` 的 live 门直接
+#:      ``at_max_concurrent`` 告警，直到前代 drain/退休才腾出票 → lead 被吞成 0；
+#:   2) 锚在 ``expires_at`` 而真正离场是 ``drain_at``（早 session_max-drain_at=1h），
+#:      窗口多算了 1h；
+#:   3) 5 槽若同 tick 触发 lead 推送会没有 pushed stagger → 同 started/同 expires，
+#:      下一轮继续整批。
+#: 新口径：``lead = max(下限, 近 7 天实测 queue_latency p95 + margin)``，锚在
+#: ``drain_at``：current queue p95≈3h + 1h margin → **4h**，即 drain 前 ≥4h 就 push。
+SUCCESSOR_LEAD_MIN_S = 4 * 3600
 DEFAULT_SUCCESSOR_LEAD_S = SUCCESSOR_LEAD_MIN_S
-#: lead 自适应余量（秒）：实测 queue p95 + 该余量 才是自适应 lead。
-DEFAULT_SUCCESSOR_LEAD_MARGIN_S = 900
+#: lead 自适应余量（秒）：实测 queue p95 + 该余量 才是自适应 lead（默认 1h）。
+DEFAULT_SUCCESSOR_LEAD_MARGIN_S = 3600
 #: 是否按实测 queue 数据自适应 lead（下限仍是 SUCCESSOR_LEAD_MIN_S）。
 DEFAULT_SUCCESSOR_LEAD_ADAPTIVE = True
 #: 同槽 lead 缺口告警的抑制窗口（秒）：同一 active 槽每小时最多一条 alert。
 DEFAULT_SUCCESSOR_LEAD_ALERT_S = 3600
+#: 告警视野（秒）：``drain_at - now < 4h`` 且同槽没有 starting/live 后继 → 告警，
+#: 并在状态文件里显式标 ``lead_short``（可判、可扫描）。
+DEFAULT_SUCCESSOR_LEAD_ALERT_HORIZON_S = 4 * 3600
+#: 同类 lead 交接（提前 drain 无会话空闲槽腾票）：仅在 ``proactive_reclaim`` 开启
+#: 且该槽**无会话**时生效（健康租约默认不回收的语义不变：proactive_reclaim 默认
+#: False 时此开关无效，只保留 at_max_concurrent 告警）。
+DEFAULT_SUCCESSOR_LEAD_HANDOVER = True
+#: 5 槽 pushed 强制最小间隔（秒）：相邻两次 kernel 提交**至少** 30min，
+#: 即使相位门因 expiry_override 放行也不得连推（本批 05:07–05:31 24min 内连推 5 台 →
+#: 同 started/同 expires，零 stagger）。仅在 stagger_enabled 且多槽账号生效。
+DEFAULT_STAGGER_MIN_PUSH_GAP_S = 1800
 #: queue_latency 自适应样本窗口（秒）与最少样本数：样本不足时只用配置值。
 QUEUE_LATENCY_SAMPLE_WINDOW_S = 7 * 24 * 3600
 QUEUE_LATENCY_MIN_SAMPLES = 3
@@ -281,10 +300,10 @@ def _as_bool_loose(value: Any, default: bool = False) -> bool:
 
 
 def clamp_successor_lead_s(value: Any, *, minimum: int = SUCCESSOR_LEAD_MIN_S) -> int:
-    """lead time 夹取：非数值/<=0 → 默认 6h；低于下限 → 下限。
+    """lead time 夹取：非数值/<=0 → 默认 4h；低于下限 → 下限。
 
     反向保护：配置写小了（例如历史 transient 的 3600）也不会退回到
-    “退休后才 push”的行为。上限取 ``queue_timeout_s`` 级（不超过 12h 会话）。
+    “退休后才 push”的行为（drain 前 ≥4h 是硬底线）。
     """
     try:
         out = int(float(value))
@@ -317,6 +336,10 @@ def adaptive_successor_lead_s(
     min_samples: int = QUEUE_LATENCY_MIN_SAMPLES,
 ) -> tuple[int, dict[str, Any]]:
     """lead = max(配置值, 下限, queue p95 + margin)；样本不足只用配置值/下限。
+
+    锚点是 ``drain_at``（不是 ``expires_at``）：lead 是「离场前多久必须 push」的
+    提前量，调用方按 ``drain_at - now <= lead`` 判定。默认 margin=1h，
+    queue p95≈3h → lead=4h（要求：drain 前 ≥4h push）。
 
     返回 ``(lead_s, detail)``，detail 供状态文件/报告核对（含 p95 与样本数）。
     """
@@ -510,7 +533,8 @@ class KaggleLeaseConfig:
     successor_backoff_s: int = DEFAULT_SUCCESSOR_BACKOFF_S
     successor_backoff_max_s: int = DEFAULT_SUCCESSOR_BACKOFF_MAX_S
     successor_target_s: int = DEFAULT_SUCCESSOR_TARGET_S
-    #: 后继提前推送 lead time（秒）。< SUCCESSOR_LEAD_MIN_S 时按 6h 执行。
+    #: 后继提前推送 lead time（秒）。< SUCCESSOR_LEAD_MIN_S 时按下限（4h）执行。
+    #: 锚点 = 前代 ``drain_at``（见 :meth:`_lead_anchor_at`）。
     successor_lead_s: int = DEFAULT_SUCCESSOR_LEAD_S
     successor_lead_min_s: int = SUCCESSOR_LEAD_MIN_S
     #: 自适应：lead = max(配置值, 下限, 近期 queue_latency p95 + margin)。
@@ -518,6 +542,12 @@ class KaggleLeaseConfig:
     successor_lead_margin_s: int = DEFAULT_SUCCESSOR_LEAD_MARGIN_S
     #: 同槽 lead 缺口告警的抑制窗口（秒）。
     successor_lead_alert_s: int = DEFAULT_SUCCESSOR_LEAD_ALERT_S
+    #: 告警视野（秒）：drain_at-now < 该值且同槽无 starting/live 后继 → ALERT。
+    successor_lead_alert_horizon_s: int = DEFAULT_SUCCESSOR_LEAD_ALERT_HORIZON_S
+    #: lead 交接：票满时允许提前 drain 无会话的空闲前代腾票（需 proactive_reclaim）。
+    successor_lead_handover: bool = DEFAULT_SUCCESSOR_LEAD_HANDOVER
+    #: 5 槽 pushed 强制最小间隔（秒）：相邻 kernel 提交 ≥30min（即便 expiry_override）。
+    stagger_min_push_gap_s: int = DEFAULT_STAGGER_MIN_PUSH_GAP_S
     #: 相位错峰：同账号相邻两次 kernel 提交至少间隔 (session_max_s+queue_est)/max_concurrent。
     stagger_enabled: bool = DEFAULT_STAGGER_ENABLED
     #: queue_est 覆盖（秒）；0 = 用状态文件里近 7 天实测 queue_latency 的滚动 p50。
@@ -649,6 +679,9 @@ _LEASE_CONFIG_KEYS = frozenset(
         "successor_lead_adaptive",
         "successor_lead_margin_s",
         "successor_lead_alert_s",
+        "successor_lead_alert_horizon_s",
+        "successor_lead_handover",
+        "stagger_min_push_gap_s",
         "stagger_enabled",
         "stagger_queue_est_s",
         "stagger_cold_start_batch",
@@ -709,6 +742,21 @@ def apply_lease_config_overrides(
         changes["successor_lead_alert_s"] = max(
             0, _as_int(overrides["successor_lead_alert_s"], DEFAULT_SUCCESSOR_LEAD_ALERT_S)
         )
+    if "successor_lead_alert_horizon_s" in overrides:
+        changes["successor_lead_alert_horizon_s"] = max(
+            0,
+            _as_int(
+                overrides["successor_lead_alert_horizon_s"],
+                DEFAULT_SUCCESSOR_LEAD_ALERT_HORIZON_S,
+            ),
+        )
+    if "successor_lead_handover" in overrides:
+        changes["successor_lead_handover"] = bool(overrides["successor_lead_handover"])
+    if "stagger_min_push_gap_s" in overrides:
+        changes["stagger_min_push_gap_s"] = max(
+            0,
+            _as_int(overrides["stagger_min_push_gap_s"], DEFAULT_STAGGER_MIN_PUSH_GAP_S),
+        )
     if "stagger_enabled" in overrides:
         changes["stagger_enabled"] = bool(overrides["stagger_enabled"])
     if "stagger_queue_est_s" in overrides:
@@ -758,6 +806,19 @@ def load_lease_config(
     env_desync = _env_flag_opt("KAGGLE_STAGGER_DESYNC")
     env_expiry_override = _env_flag_opt("KAGGLE_STAGGER_EXPIRY_OVERRIDE")
     env_queue_est = str(os.environ.get("KAGGLE_STAGGER_QUEUE_EST_S") or "").strip()
+    env_min_gap = str(os.environ.get("KAGGLE_STAGGER_MIN_PUSH_GAP_S") or "").strip()
+    env_horizon = str(os.environ.get("KAGGLE_SUCCESSOR_LEAD_ALERT_HORIZON_S") or "").strip()
+    env_handover = _env_flag_opt("KAGGLE_SUCCESSOR_LEAD_HANDOVER")
+    if env_min_gap:
+        changes["stagger_min_push_gap_s"] = max(
+            0, _as_int(env_min_gap, DEFAULT_STAGGER_MIN_PUSH_GAP_S)
+        )
+    if env_horizon:
+        changes["successor_lead_alert_horizon_s"] = max(
+            0, _as_int(env_horizon, DEFAULT_SUCCESSOR_LEAD_ALERT_HORIZON_S)
+        )
+    if env_handover is not None:
+        changes["successor_lead_handover"] = env_handover
     if env_stagger is not None:
         changes["stagger_enabled"] = env_stagger
     if env_cold_batch is not None:
@@ -2573,6 +2634,10 @@ class KaggleLeaseController:
            会丢覆盖」→ 放行（reason=expiry_override，见
            ``_stagger_expiry_override_detail``）：错峰只在不危及 lead/覆盖的前提下延迟。
         5. 其余：``now >= 最近一次提交 + interval`` 才放行，否则 phase_pace。
+        6. 硬底（2026-12-15）：不论 phase_due 还是 expiry_override，多槽账号
+           ``now - last_push < stagger_min_push_gap_s``（默认 30min）→ 不放行
+           （reason=min_push_gap），保证 5 槽 pushed 至少隔 30min（不同
+           started/不同 expires）。
 
         返回 ``(allowed, detail)``；detail 含 ``next_allowed_at`` 与槽位相位
         ``phase_s = slot * interval``，供状态快照/扫描核验。
@@ -2613,6 +2678,14 @@ class KaggleLeaseController:
             ]
         )
         next_at = last_push + interval
+        min_gap = max(
+            0,
+            _as_int(
+                getattr(self.cfg, "stagger_min_push_gap_s", DEFAULT_STAGGER_MIN_PUSH_GAP_S),
+                DEFAULT_STAGGER_MIN_PUSH_GAP_S,
+            ),
+        )
+        out["min_push_gap_s"] = int(min_gap)
         # 先仲裁“相位 vs 接班覆盖”（可选补槽的保留也要在 phase_due 之前生效：
         # 一旦推出去，相位就被占掉了）。
         override = self._stagger_expiry_override_detail(
@@ -2624,8 +2697,17 @@ class KaggleLeaseController:
         )
         if override is not None:
             out.update(override)
+            if bool(override.get("allowed", True)):
+                gap = self._min_push_gap_detail(last_push, min_gap, now)
+                if gap is not None:
+                    out.update(gap)
+                    return False, out
             return bool(override.get("allowed", True)), out
         if now + 1e-6 >= next_at:
+            gap = self._min_push_gap_detail(last_push, min_gap, now)
+            if gap is not None:
+                out.update(gap)
+                return False, out
             out.update({"allowed": True, "reason": "phase_due", "next_allowed_at": int(next_at)})
             return True, out
         out.update(
@@ -2637,6 +2719,29 @@ class KaggleLeaseController:
             }
         )
         return False, out
+
+    @staticmethod
+    def _min_push_gap_detail(
+        last_push: float, min_gap_s: int, now: float
+    ) -> dict[str, Any] | None:
+        """5 槽 pushed 强制最小间隔闸门（≥30min）：命不命中都返回阻塞明细或 None。
+
+        这是比相位间隔更硬的底线：即使 ``expiry_override`` 为保覆盖而破相位，
+        也不得在同一 30min 内连推两个槽（否则同 started/同 expires，零 stagger）。
+        """
+        if min_gap_s <= 0 or last_push <= 0:
+            return None
+        if now - last_push >= min_gap_s:
+            return None
+        next_gap_at = int(math.ceil(last_push + min_gap_s))
+        return {
+            "allowed": False,
+            "reason": "min_push_gap",
+            "next_allowed_at": next_gap_at,
+            "wait_s": int(math.ceil(last_push + min_gap_s - now)),
+            "min_push_gap_s": int(min_gap_s),
+            "last_push_at": int(last_push),
+        }
 
     def _stagger_coverage_deadline(
         self, expires_at: float, queue_est_s: Any
@@ -2680,7 +2785,8 @@ class KaggleLeaseController:
         “提前偷跑”来保住相位（否则 5 槽 steady state 的 min_push_gap 会破）：
 
         * 强制推送（lead successor，``discretionary=False``）：最晚提交时刻
-          ``deadline = expires - queue_est - margin``；若等到相位时刻 ``next_at``
+          ``deadline = anchor - queue_est - margin``（2026-12-15 起 anchor =
+          前代 ``drain_at``，旧版是 ``expires_at``）；若等到相位时刻 ``next_at``
           已晚于它 → 现在就用（reason=expiry_override），并把被跳过的相位时刻
           留给审计。
         * 可选推送（``_ensure_pool`` 补空槽，``discretionary=True``）：不抢相位。
@@ -2716,6 +2822,8 @@ class KaggleLeaseController:
                     "next_allowed_at": int(math.ceil(reserve_until)),
                     "wait_s": int(math.ceil(reserve_until - now)),
                     "interval_s": int(interval),
+                    "anchor": "drain_at",
+                    "anchor_at": int(expires_at),
                     "lead_deadline_at": int(deadline),
                     "lead_expires_at": int(expires_at),
                     "queue_est_s": int(queue_est),
@@ -2731,6 +2839,8 @@ class KaggleLeaseController:
             "next_allowed_at": int(now),
             # 本来会被推迟到的相位时刻 + 依据，供快照/扫描核验。
             "deferred_until_at": int(math.ceil(next_at)),
+            "anchor": "drain_at",
+            "anchor_at": int(expires_at),
             "expiry_override_at": int(expires_at),
             "lead_deadline_at": int(deadline),
             "coverage_deadline_at": int(deadline),
@@ -2766,15 +2876,16 @@ class KaggleLeaseController:
                 continue
             if rec.get("status") != LEASE_ACTIVE or rec.get("draining"):
                 continue
-            expires_at = _as_float(rec.get("expires_at"), 0.0)
-            if expires_at <= 0:
+            # 2026-12-15：锚点 = drain_at（真正离场时刻），不是 expires_at。
+            anchor = self._lead_anchor_at(rec)
+            if anchor <= 0:
                 continue
-            remaining = expires_at - now
+            remaining = anchor - now
             if remaining <= 0 or remaining > window:
                 continue
             if self._live_successor(rec, leases) is not None:
                 continue
-            urgent = expires_at if urgent is None else min(urgent, expires_at)
+            urgent = anchor if urgent is None else min(urgent, anchor)
         return urgent
 
     def _desync_sessions(self, rec: dict[str, Any], now: float) -> int | None:
@@ -2874,10 +2985,31 @@ class KaggleLeaseController:
                 break
         return marked
 
+    def _lead_anchor_at(self, rec: dict[str, Any]) -> float:
+        """前代真正离场的时刻（lead 锚点 = ``drain_at``）。
+
+        旧口径锚在 ``expires_at``，但生产 proactive_reclaim 下租约在
+        ``drain_at = started + 11h`` 就排空退场（比 ``expires_at`` 早 1h），
+        按 expires 算 lead 会把 1h 提前量白算进窗口（本批 06:25 drain 的批次
+        只提前 0.9h push）。缺 ``drain_at`` 的老记录回退为 ``expires_at -
+        (session_max_s - drain_at_s)``。
+        """
+        drain = _as_float(rec.get("drain_at"), 0.0)
+        if drain > 0:
+            return drain
+        expires = _as_float(rec.get("expires_at"), 0.0)
+        if expires > 0:
+            tail = max(0.0, float(self.cfg.session_max_s) - float(self.cfg.drain_at_s))
+            return expires - tail
+        return 0.0
+
     def _effective_successor_lead_s(
         self, now: float, leases: list[dict[str, Any]] | None = None
     ) -> tuple[int, dict[str, Any]]:
-        """本 tick 生效的 lead time（配置/下限/实测 queue p95 三者取大）。"""
+        """本 tick 生效的 lead time（配置/下限/实测 queue p95 三者取大）。
+
+        锚点恒为 ``drain_at``（见 :meth:`_lead_anchor_at`）。
+        """
         rows = self.store.all() if leases is None else leases
         cfg_lead = clamp_successor_lead_s(
             getattr(self.cfg, "successor_lead_s", DEFAULT_SUCCESSOR_LEAD_S),
@@ -2892,6 +3024,7 @@ class KaggleLeaseController:
                 "p95_s": None,
                 "adaptive": False,
                 "source": "config",
+                "anchor": "drain_at",
             }
         lead, detail = adaptive_successor_lead_s(
             cfg_lead,
@@ -2902,6 +3035,7 @@ class KaggleLeaseController:
             ),
             minimum_s=max(SUCCESSOR_LEAD_MIN_S, _as_int(getattr(self.cfg, "successor_lead_min_s", SUCCESSOR_LEAD_MIN_S))),
         )
+        detail = {**detail, "anchor": "drain_at"}
         return lead, detail
 
     def _alert_lead_short(
@@ -2914,8 +3048,8 @@ class KaggleLeaseController:
     ) -> bool:
         """同槽 lead 缺口告警；每槽每小时最多一条（状态文件持久抑制）。
 
-        触发条件：active 且 ``expires - now < lead`` 且同槽无 starting/ready
-        后继（由调用方先行校验）。返回是否真的打了这一条。
+        触发条件：active 且 ``drain_at - now < lead``（或告警视野 4h）且同槽无
+        starting/ready 后继（由调用方先行校验）。返回是否真的打了这一条。
         """
         window = max(0, _as_int(getattr(self.cfg, "successor_lead_alert_s", DEFAULT_SUCCESSOR_LEAD_ALERT_S)))
         last = _as_float(rec.get("successor_alert_at"), 0.0)
@@ -2937,38 +3071,148 @@ class KaggleLeaseController:
         )
         return True
 
+    def _can_lead_handover(
+        self,
+        account: KaggleAccount,
+        rec: dict[str, Any],
+        now: float,
+        rows: list[dict[str, Any]],
+    ) -> bool:
+        """票满时能否提前离场这个前代腾票：必须 proactive_reclaim + 该槽无会话。
+
+        2026-12-15 根因之一：5 槽 live 占满 ``max_concurrent`` 后
+        ``_start_lead_successors`` 的 live 门一直 ``at_max_concurrent`` 告警，
+        直到前代自己 drain/退休才腾出票 → lead 永远被吞成 0（本批 0.9h）。
+        这里允许在 lead 窗口内提前离场**无会话的空闲槽**把票让给 successor。
+
+        安全边界：
+        * ``proactive_reclaim`` 默认 **False** → 永远 False（健康租约默认不回收的
+          语义不变：票满只告警，不动租约）；
+        * ``successor_lead_handover`` 可单独关；
+        * 会话数必须实测 ``== 0``（``None`` 未知不动，有会话绝不动）；
+        * 距最近一次推送 < ``stagger_min_push_gap_s``（多槽账号）→ 先不腾票，
+          避免同 tick 连推破 stagger；
+        * ``skip_drain`` / 已 desync 标记过的槽不重复动。
+        """
+        if not bool(getattr(self.cfg, "proactive_reclaim", False)):
+            return False
+        if not bool(
+            getattr(self.cfg, "successor_lead_handover", DEFAULT_SUCCESSOR_LEAD_HANDOVER)
+        ):
+            return False
+        if rec.get("skip_drain") or rec.get("stagger_desync_at"):
+            return False
+        if (
+            bool(getattr(self.cfg, "stagger_enabled", DEFAULT_STAGGER_ENABLED))
+            and _as_int(account.max_concurrent, 1) > 1
+        ):
+            min_gap = max(
+                0,
+                _as_int(
+                    getattr(self.cfg, "stagger_min_push_gap_s", DEFAULT_STAGGER_MIN_PUSH_GAP_S),
+                    DEFAULT_STAGGER_MIN_PUSH_GAP_S,
+                ),
+            )
+            last_push = self._account_last_push_at(account, rows)
+            if min_gap > 0 and last_push > 0 and now - last_push < min_gap:
+                return False
+        try:
+            sessions = self._desync_sessions(rec, now)
+        except Exception:  # noqa: BLE001 — 会话数探不到就不动（保守）
+            sessions = None
+        return sessions == 0
+
+    def _lead_wave_pending(
+        self,
+        rec: dict[str, Any],
+        now: float,
+        leases: list[dict[str, Any]],
+        min_gap: int,
+    ) -> list[dict[str, Any]]:
+        """同一“离场波次”里还没有 in-flight 后继的槽（用于算 pushed 阶梯）。
+
+        同批 5 槽 ``drain_at`` 相近（相距 <= 2×min_gap）→ 一次 lead 窗口要推 5 个，
+        触发窗口必须额外提前 ``min_gap*(n-1)``：否则第一个槽在 drain-4h 触发，
+        第 5 个槽被 30min 间隔串行化到 drain-2h（违反“drain 前 ≥4h push”）。
+        稳态错峰后相邻 drain 相距一个相位（>2×min_gap）→ 波次=1 → 阶梯=0，
+        与单槽行为完全一致。
+        """
+        account = str(rec.get("account") or "")
+        anchor = self._lead_anchor_at(rec)
+        out: list[dict[str, Any]] = []
+        for other in leases:
+            if str(other.get("account") or "") != account:
+                continue
+            if other.get("status") != LEASE_ACTIVE or other.get("draining"):
+                continue
+            other_anchor = self._lead_anchor_at(other)
+            if other_anchor <= 0 or abs(other_anchor - anchor) > max(1, min_gap) * 2:
+                continue
+            if self._live_successor(other, leases) is not None:
+                continue
+            out.append(other)
+        return out
+
     def _start_lead_successors(self, now: float) -> int:
-        """active 进入 ``expires - now <= lead`` 时提前 push successor。
+        """前代进入 ``drain_at - now <= lead (+波次阶梯)`` 时提前 push successor。
+
+        2026-12-15 口径（修本批 06:25 drain 只提前 0.9h push 的根因）：
+
+        * **锚点 = ``drain_at``**（:meth:`_lead_anchor_at`），不是 ``expires_at``；
+        * **lead = max(下限 4h, 实测 queue p95 + margin 1h)**，可配置：
+          ``successor_lead_s / successor_lead_min_s / successor_lead_margin_s /
+          successor_lead_adaptive``（账号文件 lease 节或 env）；
+        * **票满交接**：live 占满 ``max_concurrent`` 时，若 ``proactive_reclaim`` 开、
+          该槽无会话、``successor_lead_handover`` 未关 → 提前离场这个空闲前代腾票，
+          同 tick 在其空出的槽 push successor（健康租约默认仍不回收：开关关闭时
+          只打 ``at_max_concurrent`` 告警）；
+        * **5 槽 pushed 阶梯 ≥30min**：同波次 n 个无后继槽时触发窗口再提前
+          ``min_gap*(n-1)``；推送本身仍被 ``_stagger_gate`` 的 min_push_gap 硬闸
+          串行化，保证相邻 pushed ≥30min 且每个都 ≥lead 前发出。
 
         约束（不得被提前推送打爆预算/并发）：
         * 同槽已有 live 后继（starting/active）→ **不重复推**；
-        * 账号 live 数 >= ``max_concurrent``（含 QUEUED）→ 不推，打告警；
+        * 账号 live 数 >= ``max_concurrent``（含 QUEUED）→ 先试无会话交接，否则告警；
         * 账号 starts 预算剩余 <= 0 → 不推，打告警；
         * 每 tick 最多 ``MAX_LEAD_SUCCESSOR_PUSHES_PER_TICK`` 个 push（防创建风暴）。
         推不出去不是静默降级：同槽每小时一条 ALERT，供 keeper/扫描发现。
         """
         leases = self.store.all()
         lead, _detail = self._effective_successor_lead_s(now, leases)
+        min_gap = max(
+            0,
+            _as_int(
+                getattr(self.cfg, "stagger_min_push_gap_s", DEFAULT_STAGGER_MIN_PUSH_GAP_S),
+                DEFAULT_STAGGER_MIN_PUSH_GAP_S,
+            ),
+        )
         started = 0
-        # 先处理最早到期的 active（同批多槽时优先级稳定）。
+        # 先处理最早离场的 active（同批多槽时优先级稳定）。
         actives = sorted(
             (
                 rec
                 for rec in leases
                 if rec.get("status") == LEASE_ACTIVE and not rec.get("draining")
             ),
-            key=lambda r: _as_float(r.get("expires_at"), float("inf")),
+            key=lambda r: (
+                self._lead_anchor_at(r),
+                _as_int(r.get("slot"), 0),
+                str(r.get("id") or ""),
+            ),
         )
         for rec in actives:
-            expires = _as_float(rec.get("expires_at"), 0.0)
-            if expires <= 0:
-                continue
-            remaining = expires - now
-            if remaining > lead:
+            anchor = self._lead_anchor_at(rec)
+            if anchor <= 0:
                 continue
             successor = self._live_successor(rec, self.store.all())
             if successor is not None:
                 # 已有 starting/ready 后继：同槽不重复推（starts 预算保护）。
+                continue
+            rows_now = self.store.all()
+            wave = self._lead_wave_pending(rec, now, rows_now, min_gap)
+            ladder = min_gap * max(0, len(wave) - 1)
+            remaining = anchor - now
+            if remaining > lead + ladder:
                 continue
             # push 失败退避：不能每 tick 都去推（会烧 creates/starts + 撞并发）。
             if now < _as_float(rec.get("lead_successor_next_at"), 0.0):
@@ -2976,21 +3220,35 @@ class KaggleLeaseController:
                 continue
             account = self._account(rec.get("account") or "")
             reason = ""
+            handover_needed = False
             if account is None or not account.enabled:
                 reason = "account_disabled"
             else:
-                rows = self.store.all()
-                if self._live_count(account, rows) >= max(1, account.max_concurrent):
-                    reason = "at_max_concurrent"
-                else:
-                    limit = account.max_starts_per_day or self.cfg.max_starts_per_day
-                    if self.budget.remaining(account.slug, now, limit) <= 0:
-                        reason = "budget_exhausted"
+                if self._live_count(account, rows_now) >= max(1, account.max_concurrent):
+                    if self._can_lead_handover(account, rec, now, rows_now):
+                        handover_needed = True
+                    else:
+                        reason = "at_max_concurrent"
+                limit = account.max_starts_per_day or self.cfg.max_starts_per_day
+                if not reason and self.budget.remaining(account.slug, now, limit) <= 0:
+                    reason = "budget_exhausted"
             if not reason and started >= MAX_LEAD_SUCCESSOR_PUSHES_PER_TICK:
                 reason = "push_rate_limited"
             if reason:
                 self._alert_lead_short(rec, now, remaining, lead, reason)
                 continue
+            if handover_needed:
+                # 票满但前代无会话且 proactive_reclaim 开着：提前离场腾票。
+                prev_drain = _as_float(rec.get("drain_at"), 0.0)
+                self._retire(rec, "lead_handover_drain", now, lost=False)
+                rec["lead_handover_at"] = int(now)
+                rec["lead_handover_prev_drain_at"] = int(prev_drain)
+                rec["updated"] = now
+                self.store.upsert(rec)
+                _log(
+                    f"lead_handover_drain account={account.slug} slot={rec.get('slot')} "
+                    f"id={rec.get('id')} prev_drain_at={int(prev_drain)} now={int(now)}"
+                )
             slot = 0
             while slot < account.max_concurrent and self._holding(account, slot) is not None:
                 slot += 1
@@ -2998,14 +3256,22 @@ class KaggleLeaseController:
                 self._alert_lead_short(rec, now, remaining, lead, "no_free_slot")
                 continue
             allowed, gate = self._stagger_gate(
-                account, slot, now, self.store.all(), expiry_override=expires
+                account, slot, now, self.store.all(), expiry_override=anchor
             )
             if not allowed:
-                # 相位节流（预期行为）：本相位已有别的提交，等下一个相位再推 lead successor。
-                rec["lead_successor_stagger_reason"] = str(gate.get("reason") or "")
-                rec["lead_successor_stagger_next_at"] = int(gate.get("next_allowed_at") or 0)
-                rec["updated"] = now
-                self.store.upsert(rec)
+                if str(gate.get("reason") or "") == "min_push_gap":
+                    # 5 槽 pushed 阶梯：等下一个 >=30min 窗口（不是失败，不烧 attempts）。
+                    rec["lead_successor_stagger_reason"] = "min_push_gap"
+                    rec["lead_successor_stagger_next_at"] = int(gate.get("next_allowed_at") or 0)
+                    rec["lead_successor_gap_wait_s"] = int(gate.get("wait_s") or 0)
+                    rec["updated"] = now
+                    self.store.upsert(rec)
+                else:
+                    # 相位节流（预期行为）：本相位已有别的提交，等下一个相位再推。
+                    rec["lead_successor_stagger_reason"] = str(gate.get("reason") or "")
+                    rec["lead_successor_stagger_next_at"] = int(gate.get("next_allowed_at") or 0)
+                    rec["updated"] = now
+                    self.store.upsert(rec)
                 self._stagger_log(
                     f"wait:lead_successor:{account.slug}:{slot}",
                     f"stagger_wait kind=lead_successor account={account.slug} slot={slot} "
@@ -3018,6 +3284,8 @@ class KaggleLeaseController:
                 # 相位门为保覆盖而让路：必须可审计（不静默破相位）。
                 rec["lead_successor_expiry_override_at"] = int(now)
                 rec["lead_successor_expiry_override"] = {
+                    "anchor": "drain_at",
+                    "anchor_at": int(gate.get("expiry_override_at") or 0),
                     "expires_at": int(gate.get("expiry_override_at") or 0),
                     "lead_deadline_at": int(gate.get("lead_deadline_at") or 0),
                     "coverage_deadline_at": int(gate.get("coverage_deadline_at") or 0),
@@ -3028,7 +3296,7 @@ class KaggleLeaseController:
                 self._stagger_log(
                     f"override:lead_successor:{account.slug}:{slot}",
                     f"stagger_expiry_override kind=lead_successor account={account.slug} "
-                    f"slot={slot} expires_at={gate.get('expiry_override_at')} "
+                    f"slot={slot} anchor_at={gate.get('expiry_override_at')} "
                     f"deferred_until_at={gate.get('deferred_until_at')} "
                     f"ready_if_deferred_at={gate.get('ready_if_deferred_at')} "
                     f"queue_est_s={gate.get('queue_est_s')}",
@@ -3044,10 +3312,14 @@ class KaggleLeaseController:
                 self.store.upsert(rec)
                 self._alert_lead_short(rec, now, remaining, lead, "push_failed")
                 continue
+            rec["successor_needed"] = False
+            rec["successor_ref"] = new["id"]
             rec["lead_successor_ref"] = new["id"]
             rec["lead_successor_at"] = int(now)
             rec["lead_successor_slot"] = slot
             rec["lead_lead_s"] = int(lead)
+            rec["lead_remaining_s"] = int(remaining)
+            rec["lead_wave_slots"] = len(wave)
             rec["lead_successor_attempts"] = 0
             rec["lead_successor_next_at"] = 0
             rec["updated"] = now
@@ -3055,7 +3327,8 @@ class KaggleLeaseController:
             started += 1
             _log(
                 f"lead_successor account={account.slug} slot={slot} id={new['id']} "
-                f"predecessor={rec.get('id')} remaining_s={int(remaining)} lead_s={int(lead)}"
+                f"predecessor={rec.get('id')} remaining_s={int(remaining)} lead_s={int(lead)} "
+                f"wave={len(wave)} handover={int(handover_needed)}"
             )
             survival_log.record(
                 "kaggle",
@@ -3066,6 +3339,55 @@ class KaggleLeaseController:
                 ts=now,
             )
         return started
+
+    def _alert_lead_horizon(self, now: float, leases: list[dict[str, Any]] | None = None) -> int:
+        """``drain_at - now < 4h`` 且同槽无 starting/live successor → ALERT（state 可判）。
+
+        与 lead 窗口独立：即使 lead 被抬到 6.4h（queue p95 + margin）或推送被
+        预算/并发挡住，只要离 drain 不足 ``successor_lead_alert_horizon_s``（默认 4h）
+        而该槽还没有在途后继，就必须告警并写状态（``lead_short=True`` +
+        ``successor_alert_reason="drain_horizon_no_successor"``）。每小时一条
+        （``successor_lead_alert_s`` 持久抑制，跨重启）。
+        """
+        rows = self.store.all() if leases is None else leases
+        horizon = max(
+            0,
+            _as_int(
+                getattr(
+                    self.cfg,
+                    "successor_lead_alert_horizon_s",
+                    DEFAULT_SUCCESSOR_LEAD_ALERT_HORIZON_S,
+                ),
+                DEFAULT_SUCCESSOR_LEAD_ALERT_HORIZON_S,
+            ),
+        )
+        if horizon <= 0:
+            return 0
+        lead, _detail = self._effective_successor_lead_s(now, rows)
+        fired = 0
+        for rec in sorted(
+            rows,
+            key=lambda r: (self._lead_anchor_at(r), _as_int(r.get("slot"), 0)),
+        ):
+            if rec.get("status") != LEASE_ACTIVE or rec.get("draining"):
+                continue
+            anchor = self._lead_anchor_at(rec)
+            if anchor <= 0:
+                continue
+            remaining = anchor - now
+            if remaining <= 0 or remaining >= horizon:
+                rec["lead_short"] = False
+                continue
+            if self._live_successor(rec, rows) is not None:
+                rec["lead_short"] = False
+                continue
+            rec["lead_short"] = True
+            rec["lead_short_horizon_s"] = int(horizon)
+            if self._alert_lead_short(
+                rec, now, remaining, lead, "drain_horizon_no_successor"
+            ):
+                fired += 1
+        return fired
 
     def _start_successors(self, now: float) -> int:
         started = 0
@@ -3449,6 +3771,11 @@ class KaggleLeaseController:
         # 顺序不能反：退休的槽刚空出来，必须先给待接班记录用。
         started += self._start_lead_successors(now)
         started += self._ensure_pool(now)
+        # 兜底告警（2026-12-15）：离 drain <4h 且同槽仍无在途后继 → ALERT + state。
+        try:
+            self._alert_lead_horizon(now)
+        except Exception as exc:  # noqa: BLE001 — 告警失败不影响租约主流程
+            self._last_error = _redact(f"lead_horizon_alert_failed:{type(exc).__name__}")
         try:
             self.store.publish(self.cfg.state_file, now)
         except (OSError, ValueError) as exc:  # noqa: BLE001 — 发布失败不影响租约
@@ -3464,6 +3791,20 @@ class KaggleLeaseController:
         rows = []
         for rec in leases:
             remaining = max(0, int(_as_float(rec.get("expires_at")) - now))
+            anchor = self._lead_anchor_at(rec)
+            drain_in = max(0, int(anchor - now)) if anchor > 0 else 0
+            alert_horizon = max(
+                0,
+                _as_int(
+                    getattr(
+                        self.cfg,
+                        "successor_lead_alert_horizon_s",
+                        DEFAULT_SUCCESSOR_LEAD_ALERT_HORIZON_S,
+                    ),
+                    DEFAULT_SUCCESSOR_LEAD_ALERT_HORIZON_S,
+                ),
+            )
+            has_live_successor = self._live_successor(rec, leases) is not None
             rows.append(
                 {
                     "backend": rec.get("backend"),
@@ -3480,14 +3821,29 @@ class KaggleLeaseController:
                     "successor_needed": bool(rec.get("successor_needed")),
                     "successor_ref": rec.get("successor_ref") or "",
                     "predecessor": rec.get("predecessor") or "",
-                    # lead 视野：active 是否已进入提前推送窗口 / 是否已有后继。
+                    # lead 视野（2026-12-15）：锚点 = drain_at，不是 expires_at。
+                    "drain_at": int(rec.get("drain_at") or 0),
+                    "drain_in_s": drain_in,
                     "in_lead_window": bool(
                         rec.get("status") == LEASE_ACTIVE
-                        and remaining > 0
-                        and remaining <= lead_s
+                        and not rec.get("draining")
+                        and anchor > 0
+                        and drain_in > 0
+                        and drain_in <= lead_s
                     ),
-                    "has_live_successor": self._live_successor(rec, leases) is not None,
+                    "has_live_successor": has_live_successor,
+                    # state 可判：drain 前 < horizon（默认 4h）且同槽无 in-flight 后继。
+                    "lead_short": bool(
+                        rec.get("status") == LEASE_ACTIVE
+                        and not rec.get("draining")
+                        and anchor > 0
+                        and 0 < drain_in < alert_horizon
+                        and not has_live_successor
+                    ),
                     "successor_alert_at": int(rec.get("successor_alert_at") or 0),
+                    "successor_alert_reason": rec.get("successor_alert_reason") or "",
+                    "lead_successor_at": int(rec.get("lead_successor_at") or 0),
+                    "lead_handover_at": int(rec.get("lead_handover_at") or 0),
                     # 相位错峰审计面：等待相位的原因/下次允许时刻/提前 drain 标记。
                     "stagger_wait_reason": rec.get("stagger_wait_reason")
                     or rec.get("lead_successor_stagger_reason")
@@ -3537,6 +3893,23 @@ class KaggleLeaseController:
             "successor_lead": {
                 "effective_s": int(lead_s),
                 "hours": round(lead_s / 3600.0, 2),
+                "anchor": "drain_at",
+                "trigger": "drain_at - (queue_p95 + margin)",
+                "alert_horizon_s": int(
+                    getattr(
+                        self.cfg,
+                        "successor_lead_alert_horizon_s",
+                        DEFAULT_SUCCESSOR_LEAD_ALERT_HORIZON_S,
+                    )
+                ),
+                "handover": bool(
+                    getattr(
+                        self.cfg, "proactive_reclaim", False
+                    )
+                    and getattr(
+                        self.cfg, "successor_lead_handover", DEFAULT_SUCCESSOR_LEAD_HANDOVER
+                    )
+                ),
                 **lead_detail,
             },
             # 相位错峰策略（部署后核验“不再整批提交”的直接依据）。
@@ -3557,6 +3930,16 @@ class KaggleLeaseController:
                 ),
                 "queue_est_override_s": int(getattr(self.cfg, "stagger_queue_est_s", 0) or 0),
                 "default_queue_est_s": int(DEFAULT_STAGGER_QUEUE_EST_S),
+                "min_push_gap_s": int(
+                    _as_int(
+                        getattr(
+                            self.cfg,
+                            "stagger_min_push_gap_s",
+                            DEFAULT_STAGGER_MIN_PUSH_GAP_S,
+                        ),
+                        DEFAULT_STAGGER_MIN_PUSH_GAP_S,
+                    )
+                ),
                 "accounts": accounts_stagger,
             },
         }

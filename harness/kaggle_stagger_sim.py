@@ -18,8 +18,11 @@
 
 1. 测量窗口内 ACTIVE 在线数 ``min >= --min-online``（默认 3）；
 2. 测量窗口内没有同一 tick 提交 ≥2 个 kernel（整批提交）；
-3. 相位间隔：测量窗口内相邻两次提交的间隔不显著小于
-   ``(session_max + queue_est) / max_concurrent``（默认允许 5% 抖动）。
+3. 提交硬闸：测量窗口内相邻两次提交间隔 ≥ ``stagger_min_push_gap_s``（默认 30min，
+   2026-12-15 起 lead 锚 ``drain_at`` + 1h 覆盖余量，允许个别提交为保覆盖从相位
+   时刻提前到 ``drain-lead``，所以不再要求每次间隔 ≥ 一个相位）；
+4. 提交频率：每个槽的平均提交周期不得小于 ``(session_max + queue)`` 的
+   ``1 - tolerance``（默认 5%）——lead/覆盖破相位只允许提前，不得推高频率。
 
 用法::
 
@@ -133,6 +136,8 @@ def build_controller(
     cold_start_batch: bool,
     clock: list[float],
     api: SimApi,
+    proactive_reclaim: bool = False,
+    lease_overrides: dict[str, Any] | None = None,
 ) -> kl.KaggleLeaseController:
     token = workdir / "token-sim"
     token.write_text("sim:not-a-real-key\n")
@@ -173,7 +178,12 @@ def build_controller(
         # 仿真里 queue_est 由 status 模型的实测 queue_latency 滚动 p50 得出来，
         # 但冷启动第一批还没有样本 → 用 --queue-h 作为覆盖值（等价于线上默认 5h）。
         stagger_queue_est_s=int(queue_s),
+        # 2026-12-15 场景（本批 06:25 drain / queue≈3h）：允许模拟 proactive_reclaim
+        # 开时的 lead 交接；默认仍 False（健康租约默认不回收的语义不变）。
+        proactive_reclaim=bool(proactive_reclaim),
     )
+    if lease_overrides:
+        cfg = kl.apply_lease_config_overrides(cfg, dict(lease_overrides))
     return kl.KaggleLeaseController(
         cfg,
         [account],
@@ -201,6 +211,8 @@ def run_sim(
     cold_start_batch: bool,
     tick_s: float = DEFAULT_TICK_S,
     start_ts: float = 1_800_000_000.0,
+    proactive_reclaim: bool = False,
+    lease_overrides: dict[str, Any] | None = None,
 ) -> SimResult:
     workdir = Path(tempfile.mkdtemp(prefix="kaggle-stagger-sim-"))
     clock = [start_ts]
@@ -215,6 +227,8 @@ def run_sim(
         cold_start_batch=cold_start_batch,
         clock=clock,
         api=api,
+        proactive_reclaim=proactive_reclaim,
+        lease_overrides=lease_overrides,
     )
     result = SimResult()
     seen_refs: set[str] = set()
@@ -271,6 +285,7 @@ def summarize(
     online_zero_s = sum(1 for n in online_values if n == 0) * tick_s
     gaps = [b[0] - a[0] for a, b in zip(win.pushes, win.pushes[1:], strict=False)]
     min_gap = min(gaps) if gaps else 0.0
+    expected_cycle_s = float(expected_interval_s) * max(1, slots)
     push_deltas_by_slot: dict[int, list[float]] = {}
     for ts, slot in win.pushes:
         push_deltas_by_slot.setdefault(slot, []).append(ts)
@@ -294,6 +309,24 @@ def summarize(
             "value": len(win.ticks_with_batch_push),
             "required": 0,
         },
+        "push_gap_floor": {
+            "ok": (not gaps) or min_gap >= kl.DEFAULT_STAGGER_MIN_PUSH_GAP_S,
+            "value_s": int(min_gap),
+            "required_min_s": int(kl.DEFAULT_STAGGER_MIN_PUSH_GAP_S),
+        },
+        "phase_cycle": {
+            # 只校验“不更快”：票数/相位联动可能把某个槽的周期拉长（如 queue 3h 时
+            # 5 票 + 相位 3h → 实测 ≈16.5h vs 理论 15h），但不得因 lead 覆盖而变快。
+            "ok": all(
+                cycle is not None
+                and cycle * 3600.0 >= expected_cycle_s * (1.0 - interval_tolerance)
+                for cycle in per_slot_cycle.values()
+            ),
+            "value_h": per_slot_cycle,
+            "expected_h": round(expected_cycle_s / 3600.0, 2),
+            "required_min_h": round(expected_cycle_s * (1.0 - interval_tolerance) / 3600.0, 2),
+        },
+        # 仅供参考：lead/覆盖 override 允许个别间隔短于一个相位（提前不推高频率）。
         "phase_gap": {
             "ok": (not gaps)
             or min_gap >= expected_interval_s * (1.0 - interval_tolerance),
@@ -301,8 +334,12 @@ def summarize(
             "required_min_s": int(expected_interval_s * (1.0 - interval_tolerance)),
         },
     }
+    ok = all(
+        checks[name]["ok"]
+        for name in ("min_online", "no_same_tick_batch_push", "push_gap_floor", "phase_cycle")
+    )
     return {
-        "ok": all(c["ok"] for c in checks.values()),
+        "ok": ok,
         "window_h": round((end - start) / 3600.0, 2),
         "online_min": online_min,
         "online_avg": round(online_avg, 2),
