@@ -757,6 +757,44 @@ def _strip_parent_pid(argv):
     return out
 
 
+def _strip_lane_feature(argv):
+    """Drop the bridge-only ``lane`` token from --features before
+    spawning the native codeg-mcp child (5262).
+
+    acp-remote now stamps ``lane`` into the spawned session's
+    --features (that stamp is how a new pi session's config records
+    that lane tools must be exposed). ``lane`` is not a native
+    codeg-mcp feature: forwarding it could make the child refuse to
+    start, which would take down every codeg tool *and* this
+    aggregator's lane_notify merge. So the token is consumed here:
+    removed from the --features value handed to the child (the flag
+    is dropped entirely if ``lane`` was its only value), both argv
+    forms handled, repeats processed. lane_notify itself is merged
+    into tools/list below unconditionally -- this override is the
+    provider and stays untouched."""
+    out = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--features" and i + 1 < len(argv):
+            kept = [p for p in argv[i + 1].split(",") if p.strip() and p.strip() != "lane"]
+            if kept:
+                out.append(a)
+                out.append(",".join(kept))
+            i += 2
+            continue
+        if a.startswith("--features="):
+            kept = [p for p in a[len("--features="):].split(",")
+                    if p.strip() and p.strip() != "lane"]
+            if kept:
+                out.append("--features=" + ",".join(kept))
+            i += 1
+            continue
+        out.append(a)
+        i += 1
+    return out
+
+
 CODEG_SERVER_BIN = "/usr/local/bin/codeg-server"
 
 
@@ -1021,6 +1059,7 @@ class Proxy:
         child_argv = _strip_parent_pid(sys.argv[1:])
         if len(child_argv) != len(sys.argv[1:]):
             log("stripped --parent-pid from codeg-mcp argv (host PID namespace)")
+        child_argv = _strip_lane_feature(child_argv)
         # Logs itself when it rewrites (or fails to find) a socket path.
         child_argv, _sock_diags = _rewrite_socket_path_with_diagnostic(child_argv)
         # Broker gate for check_user_feedback: remember the (possibly

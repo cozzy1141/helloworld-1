@@ -276,5 +276,32 @@ class RetiredToolsTest(unittest.TestCase):
         self.assertEqual(Path(p).read_text(), "hello\n")
 
 
+class LaneFeatureStripTest(unittest.TestCase):
+    """5262: acp-remote stamps bridge-only ``lane`` into --features;
+    the aggregator must consume it (never forward to native
+    codeg-mcp) while lane_notify stays in WORKSPACE_TOOLS."""
+
+    def test_lane_notify_provider_kept(self):
+        self.assertIn("lane_notify", mod.WORKSPACE_NAMES)
+
+    def test_strip_lane_both_forms(self):
+        base = "feedback,sessions,automations,taskboard"
+        self.assertEqual(
+            mod._strip_lane_feature(["--features", base + ",lane", "--token", "t"]),
+            ["--features", base, "--token", "t"])
+        self.assertEqual(
+            mod._strip_lane_feature(["--features=" + base + ",lane"]),
+            ["--features=" + base])
+
+    def test_only_lane_drops_flag(self):
+        self.assertEqual(mod._strip_lane_feature(["--features", "lane"]), [])
+        self.assertEqual(mod._strip_lane_feature(["--features=lane"]), [])
+
+    def test_no_lane_unchanged(self):
+        argv = ["--features", "feedback,sessions", "--parent-pid", "8"]
+        self.assertEqual(mod._strip_lane_feature(argv), argv)
+        self.assertEqual(mod._strip_lane_feature([]), [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
