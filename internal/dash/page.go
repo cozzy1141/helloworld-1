@@ -2211,6 +2211,46 @@ body.modal-open .content{overflow:hidden}
       '</div></section>';
   }
 
+  function laneQueuePanel(v){
+    if(!v) return '';
+    var s=v.stats||{};
+    var tickets=(v.tickets||[]).filter(function(t){
+      return t.state==='queued'||t.state==='granted'||t.state==='dispatched'||t.state==='unknown';
+    }).slice(0,12);
+    function toneFor(t){
+      if(t.state==='queued') return 'warning';
+      if(t.state==='granted'||t.state==='dispatched') return 'success';
+      return 'danger';
+    }
+    function when(ms){return ms?new Date(ms).toISOString().slice(11,19):'—'}
+    var rows=tickets.map(function(t){
+      var sub=esc(t.agent_type||'')+(t.backend?' → '+esc(t.backend):'')+
+        (t.last_error?' · '+esc(t.last_error):'');
+      return '<li class="qrow">'+badge(t.state||'?', 'badge-'+toneFor(t), true)+
+        '<span class="when mono">'+esc(when(t.enqueued_at_ms))+'</span>'+
+        '<span class="cmd" title="'+esc(t.dispatch_id||t.ticket_id||'')+'">'+esc(t.dispatch_id||t.ticket_id||'')+'</span>'+
+        '<span class="pid" title="'+sub+'">'+sub+'</span></li>';
+    }).join('');
+    return '<section class="panel"><header class="panel-head"><div><h2>Lane 队列</h2>'+
+      '<p>SQLite 持久票据 · 并发上限/深度 '+(s.depth||0)+' / '+(s.max_depth||0)+' · 只读</p></div>'+
+      '<span class="badge '+(s.failed||s.unknown?'badge-warning':'badge-success')+'"><span class="dot"></span>运行中</span></header>'+
+      '<div class="panel-body"><div class="qfacts">'+
+      '<div><span>排队</span><strong>'+esc(s.queued||0)+'</strong></div>'+
+      '<div><span>已派发</span><strong>'+esc(s.dispatched||0)+'</strong></div>'+
+      '<div><span>未知/失败</span><strong>'+esc((s.unknown||0)+'/'+(s.failed||0))+'</strong></div>'+
+      '</div>'+
+      (rows?'<ul class="qlist">'+rows+'</ul>':'<div class="empty-inline">当前没有活动 lane 票据</div>')+
+      (v.generated_ms?'<p class="q-ts">状态读取于 '+esc(when(v.generated_ms))+' UTC</p>':'')+
+      '</div></section>';
+  }
+
+  function laneQueueErr(err){
+    if(!err) return '';
+    return '<section class="panel"><header class="panel-head"><div><h2>Lane 队列</h2><p>SQLite 持久票据</p></div>'+
+      '<span class="badge badge-danger">不可读</span></header>'+
+      '<div class="panel-body"><div class="notice danger">'+IC.alert+'<span class="grow">'+esc(err)+'</span></div></div></section>';
+  }
+
   function emptyQueue(){return ''}
 
   // ---------- 执行端卡片：可见窗口式按需渲染 ----------
@@ -2447,8 +2487,11 @@ body.modal-open .content{overflow:hidden}
       var eq=(st&&st.exec_queue)||[];
       var eqTxt=eq.length?(' · 执行排队 '+eq.length):'';
       if(eq.length) schedTone='warn';
+      var lq=st&&st.lane_queue&&st.lane_queue.stats;
+      var lqTxt=lq?(' · lane 队列 '+(lq.queued||0)+'/'+(lq.max_depth||0)):'';
+      if(lq&&(lq.queued||0)>0) schedTone='warn';
       setFact('Sched',cliN+' / '+cliMax,
-        '余量 '+Math.round(headroom)+'MB · adapter '+adapterN+'/'+adapterMax+' · '+(sc.mode||'')+poolTxt+eqTxt,
+        '余量 '+Math.round(headroom)+'MB · adapter '+adapterN+'/'+adapterMax+' · '+(sc.mode||'')+poolTxt+eqTxt+lqTxt,
         schedTone);
     }else{sf.hidden=true}
 
@@ -2462,7 +2505,7 @@ body.modal-open .content{overflow:hidden}
     LAST_ONLINE=online; LAST_OFFLINE=offline; LAST_TOTAL=total;
     renderGrid();
 
-    var qhtml=queuePanel(st&&st.queue);
+    var qhtml=queuePanel(st&&st.queue)+laneQueuePanel(st&&st.lane_queue)+laneQueueErr(st&&st.lane_queue_err);
     patch(qbox,qhtml);
     var hasQueue=!!qhtml;
     $('#queue').style.display=hasQueue?'':'none';

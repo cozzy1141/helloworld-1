@@ -26,6 +26,7 @@ import (
 
 	"github.com/stickland1101/bridge/internal/client"
 	"github.com/stickland1101/bridge/internal/enroll"
+	"github.com/stickland1101/bridge/internal/lanequeue"
 	"github.com/stickland1101/bridge/internal/placement"
 	"github.com/stickland1101/bridge/internal/proto"
 	"github.com/stickland1101/bridge/internal/router"
@@ -252,6 +253,10 @@ type Snapshot struct {
 	// ExecQueueOn 表示面板配置了票据文件。
 	ExecQueueOn  bool   `json:"exec_queue_on,omitempty"`
 	ExecQueueErr string `json:"exec_queue_err,omitempty"`
+	// LaneQueue 是 lane 持久队列的只读视图（SQLite，bridge laneq 写）。
+	LaneQueue    *lanequeue.View `json:"lane_queue,omitempty"`
+	LaneQueueOn  bool            `json:"lane_queue_on,omitempty"`
+	LaneQueueErr string          `json:"lane_queue_err,omitempty"`
 	// DeviceOps 是异步删除任务（按设备名）。
 	DeviceOps map[string]DeviceOp `json:"device_ops,omitempty"`
 	// DevicesOn 表示服务端启用了设备管理（注册码/删除/隐藏）。
@@ -322,6 +327,10 @@ type Config struct {
 	// ExecQueuePath 是 taskqueue 的票据文件（bridge exec/acp-remote -wait）。
 	// 空表示不展示跨进程排队。
 	ExecQueuePath string
+
+	// LaneQueuePath 是 lanequeue 的 SQLite 数据库（bridge laneq）。
+	// 空表示不展示 lane 队列。
+	LaneQueuePath string
 
 	// BackendsPath 是后端配置文件（backends.json）：设置页保存后端后
 	// 调 Router.Reload() 热重载。空表示设置页不提供后端保存。
@@ -570,10 +579,17 @@ func (c *Collector) Snapshot() Snapshot {
 		ExecQueue:    append([]taskqueue.Ticket{}, c.snap.ExecQueue...),
 		ExecQueueOn:  c.snap.ExecQueueOn,
 		ExecQueueErr: c.snap.ExecQueueErr,
+		LaneQueueOn:  c.snap.LaneQueueOn,
+		LaneQueueErr: c.snap.LaneQueueErr,
 		Sessions:     append([]sessionlog.Session{}, c.snap.Sessions...),
 		Tasks:        append([]tasklog.Record{}, c.snap.Tasks...),
 		Failures:     append([]sessionlog.Event{}, c.snap.Failures...),
 		Backends:     make([]Backend, len(c.snap.Backends)),
+	}
+	if c.snap.LaneQueue != nil {
+		lv := *c.snap.LaneQueue
+		lv.Tickets = append([]lanequeue.Ticket{}, c.snap.LaneQueue.Tickets...)
+		out.LaneQueue = &lv
 	}
 	if c.snap.ThreePool != nil {
 		out.ThreePool = cloneThreePoolState(c.snap.ThreePool)
@@ -924,6 +940,17 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 			out.ExecQueueErr = "执行队列不可读: " + err.Error()
 		} else {
 			out.ExecQueue = tickets
+		}
+	}
+
+	// lane 持久队列（只读 SQLite 视图，不参与调度/写操作）。
+	out.LaneQueueOn = c.cfg.LaneQueuePath != ""
+	if c.cfg.LaneQueuePath != "" {
+		view, err := lanequeue.ReadView(c.cfg.LaneQueuePath, 100)
+		if err != nil {
+			out.LaneQueueErr = "lane 队列不可读: " + err.Error()
+		} else {
+			out.LaneQueue = view
 		}
 	}
 
