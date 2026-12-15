@@ -617,7 +617,15 @@ func TestMigrationDoesNotReplayCompletedTurn(t *testing.T) {
 	if !fx.out.waitFor(t, "from-home-lease-a", 20*time.Second) {
 		t.Fatalf("lease-a 没有输出: %s", fx.out.String())
 	}
-	time.Sleep(200 * time.Millisecond) // 让 prompt 响应/turn_end 落到 codeg 侧
+	// 让 prompt 响应/turn_end 落到 codeg 侧：等帧到达（有界条件等待，
+	// 不用固定 sleep 同步——高负载下 200ms 未必够，未落地的 turn 会被
+	// 误判 aborted tail 而注入 resume，本用例即以此 flake）。
+	if !fx.out.waitFor(t, `"stopReason":"end_turn"`, 20*time.Second) {
+		t.Fatalf("prompt 应先以 end_turn 完成再杀 lease-a: %s", fx.out.String())
+	}
+	if !fx.out.waitFor(t, `"id":3`, 20*time.Second) {
+		t.Fatalf("prompt 响应(id=3)应先落到 codeg 侧: %s", fx.out.String())
+	}
 	fx.leaseA.kill()
 	if !fx.lg.waitFor(t, "MIGRATE-TAKEOVER-OK", 40*time.Second) {
 		t.Fatalf("应在 lease-b 上重建: %v", fx.lg.lines)

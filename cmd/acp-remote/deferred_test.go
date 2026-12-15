@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -135,8 +136,13 @@ func (fx *deferredFixture) stop(t *testing.T) {
 func TestDeferredHandshakeBindsWhenLeaseAppears(t *testing.T) {
 	t.Setenv("BRIDGE_DISPATCH_WAIT", "20s")
 	adapter := deferredAdapterScript(t, t.TempDir())
+	// 准入由测试用原子闸门控制（开闸前恒无容量）。旧实现按 admit 调用次数
+	// 计门（call<15）+ sleep 150ms 证明 prompt 未应答：高负载下测试自身在
+	// 写 prompt 前被调度延迟，计数可已越过门限、租约提前绑定，prompt 的
+	// 「合法应答」被误判为排队期不应答——典型的计数门时序 flake。
+	var admitOpen atomic.Bool
 	fx := newDeferredFixture(t, adapter, func(call int, lease preflight.Target) []preflight.Target {
-		if call < 15 { // 前 14 次没有容量（serviceable=2 / min_serving_unmet）
+		if !admitOpen.Load() {
 			return nil
 		}
 		return []preflight.Target{lease}
@@ -159,12 +165,17 @@ func TestDeferredHandshakeBindsWhenLeaseAppears(t *testing.T) {
 	if sid == "" {
 		t.Fatal("runner 没有记住延迟 sid")
 	}
-	// 排队期 prompt：不能立刻应答（还没人跑）。
+	// 排队期 prompt：不能立刻应答（还没人跑）。同步信号：runner 记下
+	// DISPATCH-DEFER-PROMPT 即证明已排队；闸门未开时绑定不可能发生，
+	// 此刻断言无 id=7 应答是确定性的（不再 sleep 赌窗口）。
 	fx.write(t, `{"jsonrpc":"2.0","id":7,"method":"session/prompt","params":{"sessionId":"`+sid+`","prompt":[{"type":"text","text":"PROMPT-QUEUED"}]}}`)
-	time.Sleep(150 * time.Millisecond)
+	if !fx.lg.waitFor(t, "DISPATCH-DEFER-PROMPT", 10*time.Second) {
+		t.Fatalf("排队期 prompt 应被 runner 记录（等待 DEFER-PROMPT 超时）: %s | %v", fx.out.String(), fx.lg.lines)
+	}
 	if strings.Contains(fx.out.String(), `"id":7`) {
 		t.Fatalf("排队期 prompt 不该有应答: %s", fx.out.String())
 	}
+	admitOpen.Store(true) // 开闸：租约到位后才许绑定重放
 
 	// 租约到位后：绑定 + 重放，turn 正常结束，响应 id 还是 7。
 	if !fx.out.waitFor(t, "from-home-lease-a", 30*time.Second) {
@@ -423,8 +434,29 @@ func TestInflightKeepaliveHoldsReservation(t *testing.T) {
 
 	h := newInflightHold(mgr)
 	h.hold("lease-a")
-	// 睡过首笔 TTL 的 3 倍：续期若能工作，计数不会掉。
-	time.Sleep(200 * time.Millisecond)
+	// 同步到稳态信号：sched 按 Unix 秒粒度算过期（colab_pool.go
+	// InflightCounts 用 now.Unix()），60ms 首笔 TTL 的条目在首次续期 tick
+	// 前可能被读为未过期、跨秒界后又读为过期。须等 ≥3 个续期周期过去且
+	// 计数==1（此时必为续期/重记落地的满 TTL 条目），才进入窗口断言。
+	for wdeadline := time.Now().Add(2 * time.Second); ; {
+		got := mgr.Colab.InflightCounts(time.Now())
+		if time.Since(now) >= 3*inflightRenewEvery && got["lease-a"] == 1 {
+			break
+		}
+		if time.Now().After(wdeadline) {
+			t.Fatalf("续期未能建立稳定预留（等待 3 周期后计数==1 超时）: %v", got)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// 在首笔 TTL 的 3 倍窗口内轮询：续期若工作计数全程不掉；窗口内任一
+	// 时刻掉 0 即失败（比「睡完再查一次」更能抓住续期失效的瞬时过期，
+	// 全程有界）。
+	for deadline := now.Add(250 * time.Millisecond); time.Now().Before(deadline); {
+		if got := mgr.Colab.InflightCounts(time.Now()); got["lease-a"] != 1 {
+			t.Fatalf("续期窗口内预留掉落（now=%v 起始=%v）: %v", time.Now(), now, got)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	if got := mgr.Colab.InflightCounts(time.Now()); got["lease-a"] != 1 {
 		t.Fatalf("续期后应仍持有 1 笔，实得 %v", got)
 	}
@@ -437,8 +469,9 @@ func TestInflightKeepaliveHoldsReservation(t *testing.T) {
 	if got := mgr.Colab.InflightCounts(time.Now()); got["lease-a"] != 0 {
 		t.Fatalf("交还后应为 0，实得 %v", got)
 	}
-	// 交还后续期协程必须已退出：再等 3 个周期也不能把预留写回来。
-	time.Sleep(3 * inflightRenewEvery)
+	// 交还后续期协程必须已退出：release() 同步 wg.Wait() 等协程退出后才
+	// 交还记账（见 inflight.go release），故返回后计数为 0 是确定性事实，
+	// 不需要再 sleep 赌协程已停。
 	if got := mgr.Colab.InflightCounts(time.Now()); got["lease-a"] != 0 {
 		t.Fatalf("交还后被续期复活了: %v", got)
 	}

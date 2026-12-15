@@ -45,6 +45,25 @@ func ndjsonFrames(t *testing.T, raw string) []map[string]any {
 	return out
 }
 
+// waitCompleteFrame 等输出缓冲里出现以 '\n' 结尾的完整帧并返回快照。
+// writeUpstream 在锁内一次性写入「整帧+\n」（见 deferred.go），故尾随换行
+// 即整帧已落盘的确定信号；超时则返回当时快照，由调用方断言打出全量输出
+// （失败可观测）。不用固定 sleep 赌帧已写完——那是时序 flake 的来源。
+func waitCompleteFrame(t *testing.T, s *streamSink, timeout time.Duration) string {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		raw := s.String()
+		if strings.HasSuffix(raw, "\n") {
+			return raw
+		}
+		if time.Now().After(deadline) {
+			return raw
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // findResp 在第 n 帧里按 id 找应答。
 func findResp(frames []map[string]any, id float64) map[string]any {
 	for _, f := range frames {
@@ -109,9 +128,8 @@ func TestDeferredInitializeFrameIsSingleLineNDJSON(t *testing.T) {
 	if !fx.out.waitFor(t, `"agentCapabilities"`, 5*time.Second) {
 		t.Fatalf("排队期 initialize 应立即应答: %s | %v", fx.out.String(), fx.lg.lines)
 	}
-	// 等一会儿让整帧（至少一行）落盘，再按行解析。
-	time.Sleep(200 * time.Millisecond)
-	raw := fx.out.String()
+	// 等整帧（以换行结尾）落盘，再按行解析。
+	raw := waitCompleteFrame(t, fx.out, 5*time.Second)
 
 	// 断言 1：帧内不许有换行——writeUpstream 只追加一个 '\n' 作行尾。
 	if strings.Count(raw, "\n") != 1 {
@@ -166,8 +184,7 @@ func TestDeferredSessionNewFrameIsSingleLineNDJSON(t *testing.T) {
 	if !fx.out.waitFor(t, `"sessionId"`, 5*time.Second) {
 		t.Fatalf("排队期 session/new 应立即应答: %s", fx.out.String())
 	}
-	time.Sleep(200 * time.Millisecond)
-	raw := fx.out.String()
+	raw := waitCompleteFrame(t, fx.out, 5*time.Second)
 	frames := ndjsonFrames(t, raw)
 	resp := findResp(frames, 2)
 	if resp == nil {

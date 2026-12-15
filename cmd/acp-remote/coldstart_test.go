@@ -185,7 +185,12 @@ func TestColdStartSlowAdapterAnsweredLocallyOnce(t *testing.T) {
 	}
 
 	// 关键断言 2：adapter 迟到的 initialize 应答被丢弃 —— id=1 只有一条 result。
-	time.Sleep(300 * time.Millisecond)
+	// 同步信号用生产代码的丢弃日志 DUP-DROP（observeAdapterLine 在判定 dup
+	// 后、return keep=false 前打出）做有界条件等待，而不是固定 sleep 300ms
+	// 后赌 adapter 的迟到帧已被处理完——高负载下该赌注可能输。
+	if !fx.lg.waitFor(t, "DISPATCH-COLDSTART-INIT-DUP-DROP", 10*time.Second) {
+		t.Fatalf("adapter 迟到的 initialize 应答应被丢弃（等待 DUP-DROP 超时）: %s | %v", fx.out.String(), fx.lg.lines)
+	}
 	if n := countRequestID(fx.out.String(), "1"); n != 1 {
 		t.Fatalf("id=1 的应答必须恰好一条（本地应答 + adapter 迟到应答被丢弃），实际 %d 条: %s",
 			n, fx.out.String())
