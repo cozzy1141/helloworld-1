@@ -85,6 +85,26 @@ func TestValidateParamsRejectsInjection(t *testing.T) {
 	}
 }
 
+func TestValidateParamsRootsFlexMount(t *testing.T) {
+	// 自定义挂载：清洗去重后落码。
+	got, err := ValidateParams(Params{Name: "edge-1", Roots: []string{"/data/", "/data", "/mnt/big"}})
+	if err != nil {
+		t.Fatalf("自定义 roots 应被接受: %v", err)
+	}
+	if strings.Join(got.Roots, ",") != "/data,/mnt/big" {
+		t.Fatalf("roots 应清洗去重: %v", got.Roots)
+	}
+	// 危险根在兑换前（生成码阶段）就拒绝。
+	for _, roots := range [][]string{{"/"}, {"/etc"}, {"/etc/ssl"}, {"relative"}} {
+		if _, err := ValidateParams(Params{Name: "edge-1", Roots: roots}); err == nil {
+			t.Fatalf("应拒绝 roots=%q", roots)
+		}
+	}
+	if _, err := ValidateParams(Params{Name: "win-1", Profile: ProfileWindows, Roots: []string{`C:\`}}); err == nil {
+		t.Fatal("盘符根应拒绝")
+	}
+}
+
 func TestLimiter(t *testing.T) {
 	l := NewLimiter(2, 2)
 	now := time.Unix(1_800_000_000, 0)

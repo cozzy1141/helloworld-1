@@ -1067,6 +1067,8 @@ func (c *Collector) Handler(authSpec string) http.Handler {
 			c.handleDeviceHidden(w, r)
 		case strings.HasSuffix(p, "/api/devices/delete"):
 			c.handleDeviceDelete(w, r)
+		case strings.HasSuffix(p, "/api/devices/roots"):
+			c.handleDeviceRoots(w, r)
 		case strings.HasSuffix(p, "/api/device/enroll"):
 			c.handleDeviceRedeem(w, r)
 		case strings.HasSuffix(p, "/api/dash/probe-stats"):
