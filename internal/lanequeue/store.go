@@ -44,14 +44,18 @@ const (
 	DefaultHardMaxDepth = 512
 	DefaultTTL          = 45 * time.Minute
 	DefaultGrantLease   = 2 * time.Minute
-	DefaultRetryBackoff = 5 * time.Second
-	DefaultMaxAttempts  = 5
-	DefaultRetryAfter   = 5 * time.Second
-	maxPromptBytes      = 1 << 20 // 1 MiB safety bound; prompts belong in taskbooks
-	maxDispatchIDBytes  = 128
-	maxErrorDetailBytes = 2048
-	sqliteBusyTimeoutMS = 5000
-	sqliteReadBusyTOMS  = 2000
+	// DefaultDispatchedTTL bounds how long a ticket may sit in dispatched
+	// without a completion receipt before it is marked unknown for manual
+	// verification. It is deliberately not an automatic retry window.
+	DefaultDispatchedTTL = 45 * time.Minute
+	DefaultRetryBackoff  = 5 * time.Second
+	DefaultMaxAttempts   = 5
+	DefaultRetryAfter    = 5 * time.Second
+	maxPromptBytes       = 1 << 20 // 1 MiB safety bound; prompts belong in taskbooks
+	maxDispatchIDBytes   = 128
+	maxErrorDetailBytes  = 2048
+	sqliteBusyTimeoutMS  = 5000
+	sqliteReadBusyTOMS   = 2000
 )
 
 var (
@@ -737,6 +741,50 @@ func (s *Store) ClaimNext(ctx context.Context) (*Ticket, error) {
 	return &t, nil
 }
 
+// ClaimTicket atomically moves one specific eligible queued ticket to
+// granted. It is the exact-ticket counterpart to ClaimNext: the engine peeks
+// a ticket, probes capacity for that ticket's full shape, then claims by ID so
+// a concurrent claimer cannot substitute a different agent/EstMB/WorkingDir.
+// Returns (nil, nil) when the ticket is no longer eligible.
+func (s *Store) ClaimTicket(ctx context.Context, ticketID string) (*Ticket, error) {
+	ticketID = strings.TrimSpace(ticketID)
+	if ticketID == "" {
+		return nil, nil
+	}
+	now := s.nowMS()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("lanequeue: begin claim ticket: %w", err)
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `UPDATE tickets SET state=?, granted_at_ms=?, next_attempt_at_ms=0,
+		attempts=attempts+1, updated_at_ms=?, last_error='' WHERE ticket_id=? AND state=? AND deadline_ms > ?
+		AND (next_attempt_at_ms = 0 OR next_attempt_at_ms <= ?)`,
+		StateGranted, now, now, ticketID, StateQueued, now, now)
+	if err != nil {
+		return nil, fmt.Errorf("lanequeue: grant ticket: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, fmt.Errorf("lanequeue: grant ticket rows: %w", err)
+	}
+	if n == 0 {
+		return nil, nil
+	}
+	t, err := getTicketTx(ctx, tx, ticketID)
+	if err != nil {
+		return nil, err
+	}
+	if err := insertEventTx(ctx, tx, t.TicketID, t.DispatchID, "granted", now,
+		fmt.Sprintf("attempt=%d exact", t.Attempts)); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("lanequeue: commit claim ticket: %w", err)
+	}
+	return &t, nil
+}
+
 // MarkDispatched records a successful external dispatch for a granted ticket.
 func (s *Store) MarkDispatched(ctx context.Context, ticketID, backend, externalID, detail string) (Ticket, error) {
 	now := s.nowMS()
@@ -1037,6 +1085,81 @@ func (s *Store) RecoverStale(ctx context.Context, lease time.Duration) (int, err
 	return n, nil
 }
 
+// RecoverStaleDispatched marks dispatched tickets whose dispatch receipt has
+// not arrived within ttl as unknown. It never requeues them automatically: a
+// dispatched ticket may still be running, so the safe terminal state is
+// "verify before retry". A matching unfinished ledger row gets an unknown
+// event after the DB commit (best-effort, never blocks the queue update).
+func (s *Store) RecoverStaleDispatched(ctx context.Context, ttl time.Duration) ([]Ticket, error) {
+	if ttl <= 0 {
+		ttl = DefaultDispatchedTTL
+	}
+	nowMS := s.nowMS()
+	cutoff := nowMS - ttl.Milliseconds()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("lanequeue: begin recover dispatched: %w", err)
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `SELECT ticket_id FROM tickets
+		WHERE state=? AND dispatched_at_ms > 0 AND dispatched_at_ms <= ?
+		ORDER BY dispatched_at_ms ASC`, StateDispatched, cutoff)
+	if err != nil {
+		return nil, fmt.Errorf("lanequeue: select stale dispatched: %w", err)
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("lanequeue: scan stale dispatched: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("lanequeue: stale dispatched rows: %w", err)
+	}
+	out := make([]Ticket, 0, len(ids))
+	reason := fmt.Sprintf("unknown: dispatched receipt missing after %s; verify before retry", ttl)
+	for _, id := range ids {
+		t, err := getTicketTx(ctx, tx, id)
+		if err != nil {
+			return nil, err
+		}
+		res, err := tx.ExecContext(ctx, `UPDATE tickets SET state=?, finished_at_ms=?, updated_at_ms=?,
+			last_error=? WHERE ticket_id=? AND state=?`,
+			StateUnknown, nowMS, nowMS, reason, id, StateDispatched)
+		if err != nil {
+			return nil, fmt.Errorf("lanequeue: mark stale dispatched unknown: %w", err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return nil, fmt.Errorf("lanequeue: mark stale dispatched rows: %w", err)
+		}
+		if n == 0 {
+			continue
+		}
+		if err := insertEventTx(ctx, tx, t.TicketID, t.DispatchID, "unknown", nowMS, reason); err != nil {
+			return nil, err
+		}
+		t.State = StateUnknown
+		t.FinishedAtMS = nowMS
+		t.UpdatedAtMS = nowMS
+		t.LastError = reason
+		out = append(out, t)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("lanequeue: commit recover dispatched: %w", err)
+	}
+	for _, t := range out {
+		s.noteDispatchUnknown(t.DispatchID, reason)
+	}
+	return out, nil
+}
+
 // ledgerHasStarted checks events without PID liveness so a crashed dispatcher
 // still yields unknown instead of a blind retry.
 func ledgerHasStarted(ledgerPath, dispatchID string) bool {
@@ -1065,6 +1188,20 @@ func (s *Store) abandonLedger(dispatchID, reason string) {
 	}
 	_, _ = dispatch.AppendEvent(s.opts.LedgerPath, dispatch.Event{
 		DispatchID: dispatchID, Kind: dispatch.KindAbandoned,
+		Trace: ev.Trace, Agent: ev.Agent, WorkingDir: ev.WorkingDir,
+		Backend: ev.Backend, Detail: clip("lanequeue: "+reason, maxErrorDetailBytes),
+	})
+}
+
+// noteDispatchUnknown appends an audit unknown row for an ambiguous
+// dispatched ledger; it never changes a receipt and never requeues.
+func (s *Store) noteDispatchUnknown(dispatchID, reason string) {
+	ev, err := dispatch.UnfinishedStarted(s.opts.LedgerPath, dispatchID)
+	if err != nil || ev == nil {
+		return
+	}
+	_, _ = dispatch.AppendEvent(s.opts.LedgerPath, dispatch.Event{
+		DispatchID: dispatchID, Kind: dispatch.KindUnknown,
 		Trace: ev.Trace, Agent: ev.Agent, WorkingDir: ev.WorkingDir,
 		Backend: ev.Backend, Detail: clip("lanequeue: "+reason, maxErrorDetailBytes),
 	})
