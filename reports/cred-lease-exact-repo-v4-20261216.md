@@ -48,6 +48,7 @@ beta 重做并作为 v4 交付。
 | `2154f10` | fix(credbroker): fail loud on non-exact lease repo bindings |
 | `bc3f50c` | test(credbroker): exact repo binding and declaration subset regressions |
 | `4fa1a2b` | test(credbroker): pin production bridge exact-repo bootstrap and renew |
+| `89a6f98` | merge: origin/beta 6a4fd55 into fix/cred-lease-exact-repo-v4-20261216 (retest after concurrent beta move) |
 
 改动要点：
 
@@ -112,6 +113,32 @@ beta 重做并作为 v4 交付。
   返回的分支 tip sha 与本地 HEAD 一致（含本报告提交）；该 sha 见结算消息。
 - 未直推 `main`/`beta`，未部署、未重启、未改控制面配置（未动 `beta` 合并与 broker 配置）。
 
+## 并发 beta 移动与复测
+
+- 本分支首次推送（`4fa1a2b..d107166`）后复核 `git ls-remote origin refs/heads/beta`：beta 由
+  `2e4202e` 前进到 `6a4fd55`（MERGE-BRIDGE-BETA14-1148：合入 lane-notify-migrated-lease、
+  broker-investigate-ref-allow、check-user-feedback-oserror 等）。
+- `git fetch --filter=tree:0 --no-tags origin refs/heads/beta:refs/remotes/origin/beta`
+  后在隔离 worktree `merge --no-ff origin/beta`（无冲突）得 `89a6f98`，分支仍只推本分支。
+- 合并后复测发现一处与并发合入测试的文案交互：新 beta 的
+  `TestInvestigateMergeGrantMainAndWildcardRepoStillRefused` 断言通配 repo 的 merge 租约错误
+  需含 `exact repo binding`，而本分支 `ValidateExactRepoBinding` 的文案是
+  `exact single repo binding ...`。已将文案统一为
+  `repo binding %q uses a wildcard; exact repo binding required: exact single repo binding "owner/repo" (optional ".git" suffix)`
+  （同时包含 beta 断言 `exact repo binding` 与本分支断言 `exact single repo`，语义不变；
+  同步 `docs/cred-ingress-bootstrap-20261214.md`）。
+- 合并后复测：
+  - `go build ./...` exit 0。
+  - `go test -count=1 ./internal/credbroker/... ./internal/credtools/...` →
+    `ok internal/credbroker 46.261s`、`ok internal/credtools 0.189s`，exit 0。
+  - `go test -count=1 ./cmd/acp-remote` → 首次命中既有 flake
+    `TestDeferredSessionNewFrameIsSingleLineNDJSON`（`TempDir RemoveAll cleanup: ... directory not empty: .local/state/bridge`，
+    与 `reports/merge-bridge-beta10-1018-20261216.md`、`reports/migration-cooldown-attempts0-1010-20261216.md`
+    记录的 flake 同族，非本分支引入）；该用例单跑 PASS，整包 `-count=1` 重跑
+    `ok cmd/acp-remote 93.243s` exit 0。
+  - `python3 deploy/test_cred_ingress_config.py` → `Ran 6 tests ... OK`，exit 0。
+  - 定向 14 用例（含 `TestInvestigateMergeGrantMainAndWildcardRepoStillRefused`）全 PASS。
+
 ## 新问题
 
 - **v3 未推根因（流程面，非阻塞本次交付）**：v3 在远端/本地对象/beta 合并史均无痕迹，
@@ -125,10 +152,10 @@ beta 重做并作为 v4 交付。
   无法调用 `lane_notify` 工具。按 `docs/lane-notify-inbox.md` 契约，直接原子写
   `~/.local/state/bridge/lane-inbox/lane-credlease1103/`（一事件一文件、含
   `v/lane_id/external_id/seq/kind/marker/summary/trace/branch/commit/ts/host`）。
-- **既有 flake 观察（非阻塞）**：上一 turn 一次 `go test ./cmd/acp-remote/...` 整包
-  失败但未留日志；本轮 `-count=1` 整包两次均 PASS（171.9s/81.5s 量级），
-  与 beta10 报告的 `TestDeferredSessionNewFrameIsSingleLineNDJSON` 临时目录清理竞态
-  一致，建议后续单独加固。
+- **既有 flake（非阻塞，本轮复现一次）**：`cmd/acp-remote/TestDeferredSessionNewFrameIsSingleLineNDJSON`
+  在合并 beta 后首次整包跑中因 `TempDir RemoveAll cleanup`（目录非空）失败，单跑与整包
+  `-count=1` 重跑均 PASS；与 `reports/merge-bridge-beta10-1018-20261216.md` 记录同族，
+  建议后续单独加固该测试的临时目录清理/后台写入同步。
 - **live broker 侧 bootstrap 未直接实测（范围外）**：本机无 admin socket / 租约声明文件，
   `BRIDGE_CRED_LEASE_BOOTSTRAP` 未注入，且任务禁止改控制面配置；bootstrap/renew
   的“不被新 broker 拒”以 broker 侧单测（含原生 admin HTTP 路由）与示例/契约测试钉死，

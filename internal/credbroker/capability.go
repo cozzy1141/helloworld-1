@@ -472,7 +472,7 @@ func ValidateExactRepoBinding(binding string) error {
 		return fmt.Errorf("repo binding is empty")
 	}
 	if strings.ContainsAny(raw, "*?") {
-		return fmt.Errorf("repo binding %q uses a wildcard; exact single repo binding owner/repo is required", raw)
+		return fmt.Errorf("repo binding %q uses a wildcard; exact repo binding required: exact single repo binding \"owner/repo\" (optional \".git\" suffix)", raw)
 	}
 	if _, _, err := parseRepoBinding(raw, false); err != nil {
 		return fmt.Errorf("exact single repo binding required: %w", err)

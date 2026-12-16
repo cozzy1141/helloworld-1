@@ -166,7 +166,7 @@ fallback). Bounds: `ttl_s` 60..3600, `max_ttl_s` <= 28800 (8h),
 
 `repo` is a **single exact repository** (`owner/repo`, optional `.git`), never a
 wildcard. `cred-lease bootstrap` and `watch` now fail locally with
-`repo binding "owner/*.git" uses a wildcard; exact single repo binding owner/repo is required`
+`repo binding "owner/*.git" uses a wildcard; exact repo binding required: exact single repo binding "owner/repo" (optional ".git" suffix)`
 before calling the broker; the same rule is enforced on lease derive and on
 `acp-remote` declarations. The production ref_allow subset is
 `refs/heads/fix/*`, `refs/heads/feat/*`, `refs/heads/crawl/*`; `refs/heads/beta`
