@@ -2854,12 +2854,18 @@ body.modal-open .content{overflow:hidden}
         if(sl[k]!==undefined) s.sched[k]=sl[k];
       });
     }
-    if(d.relay_live&&s.relay){s.relay.updated=d.relay_live.updated;s.relay.stale=d.relay_live.stale}
+    if(d.relay_live&&s.relay){
+      var rl=d.relay_live;
+      s.relay.updated=rl.updated;s.relay.stale=rl.stale;
+      (s.relay.groups||[]).forEach(function(g){
+        if(rl.group_updated&&Object.hasOwn(rl.group_updated,g.id)) g.updated=rl.group_updated[g.id];
+      });
+    }
     var by={};(s.backends||[]).forEach(function(b){by[b.name]=b});
     (d.backends||[]).forEach(function(m){
       var b=by[m.name]; if(!b) return;
       ['ok','online','latency_ms','active','sessions','max_jobs','max_sessions','session_idle_s',
-       'note','err','probe_ok','free_sessions','serviceable','last_seen_at','offline_for_s',
+       'note','err','probe_ok','free_sessions','serviceable','last_seen_at','updated','offline_for_s',
        'state','state_text','probe_err','profile_age_s','load1','cpu','mem_total_mb',
        'mem_avail_mb','mem_pct','remaining_s','procs_total','probe_ts'].forEach(function(k){
         if(m[k]!==undefined) b[k]=m[k];
@@ -4454,8 +4460,8 @@ body.modal-open .content{overflow:hidden}
       return;
     }
     CRED.last=v; CRED.loaded=true;
-    box.innerHTML=credsRowsHTML(v.entries);
-    if(sub) sub.textContent=(v.entries||[]).length+' 条';
+    box.innerHTML=v.missing_store?'<tr><td colspan="8" class="tl-muted">密钥库尚未初始化</td></tr>':credsRowsHTML(v.entries);
+    if(sub) sub.textContent=v.missing_store?'':(v.entries||[]).length+' 条';
     if(paths) paths.textContent=v.store?('库文件：'+v.store):'';
   }
   async function loadCreds(){

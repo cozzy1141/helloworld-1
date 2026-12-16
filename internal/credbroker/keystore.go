@@ -205,6 +205,21 @@ type KeyStore struct {
 // the store memory-only (tests). An empty or wrong-length master key is a hard
 // error: the store never falls back to plaintext.
 func OpenKeyStore(path string, masterKey []byte, audit *AuditLog) (*KeyStore, error) {
+	return openKeyStore(path, masterKey, audit, true)
+}
+
+// ReadKeyEntries loads metadata without creating the keystore or audit sink,
+// and without returning a handle that can mutate the store. It reports
+// os.ErrNotExist for a not-yet-published keystore, distinct from zero entries.
+func ReadKeyEntries(path string, masterKey []byte) ([]KeyEntry, error) {
+	k, err := openKeyStore(path, masterKey, nil, false)
+	if err != nil {
+		return nil, err
+	}
+	return k.List(), nil
+}
+
+func openKeyStore(path string, masterKey []byte, audit *AuditLog, createDir bool) (*KeyStore, error) {
 	if len(masterKey) != KeyMasterBytes {
 		return nil, fmt.Errorf("%w: master key must be %d bytes, got %d", ErrKeyLocked, KeyMasterBytes, len(masterKey))
 	}
@@ -217,11 +232,13 @@ func OpenKeyStore(path string, masterKey []byte, audit *AuditLog) (*KeyStore, er
 	if path == "" {
 		return k, nil
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, fmt.Errorf("cred-keystore: state dir: %w", err)
+	if createDir {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return nil, fmt.Errorf("cred-keystore: state dir: %w", err)
+		}
 	}
 	fi, err := os.Stat(path)
-	if errors.Is(err, os.ErrNotExist) {
+	if errors.Is(err, os.ErrNotExist) && createDir {
 		return k, nil
 	}
 	if err != nil {
@@ -236,12 +253,15 @@ func OpenKeyStore(path string, masterKey []byte, audit *AuditLog) (*KeyStore, er
 	if err != nil {
 		return nil, fmt.Errorf("cred-keystore: read keystore: %w", err)
 	}
-	if len(raw) == 0 {
+	if len(raw) == 0 && createDir {
 		return k, nil
 	}
 	var f keyFile
 	if err := json.Unmarshal(raw, &f); err != nil {
 		return nil, fmt.Errorf("cred-keystore: parse keystore: %w", err)
+	}
+	if !createDir && (f.Version != 1 || f.Entries == nil) {
+		return nil, errors.New("cred-keystore: invalid keystore version or entries")
 	}
 	if f.Check != "" {
 		if subtle.ConstantTimeCompare([]byte(f.Check), []byte(k.keyCheck())) != 1 {

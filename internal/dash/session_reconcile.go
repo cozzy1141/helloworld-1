@@ -722,7 +722,7 @@ func buildSessionReconciliation(reg *SessionRegistry, registryErr string, relay 
 			relaySrc.Status = DataSourceStatusError
 			relaySrc.Error = relay.Error
 			relaySrc.Detail = "relay 状态读取失败"
-		} else if !relay.Reported && relay.Updated == 0 {
+		} else if !relay.Observed && !relay.Reported && relay.Updated == 0 {
 			relaySrc.Detail = "relay 状态文件尚未上报"
 		} else {
 			var total int64

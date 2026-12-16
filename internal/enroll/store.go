@@ -101,8 +101,14 @@ type storeFile struct {
 	Codes []Code `json:"codes"`
 }
 
-// Open 读取/初始化注册码文件。目录 0700、文件 0600。
-func Open(path string) (*Store, error) {
+// Open loads the store and repairs legacy file permissions.
+func Open(path string) (*Store, error) { return open(path, true) }
+
+// OpenPassive loads the store without changing permissions. Explicit
+// mutations still persist with private permissions, as with Open.
+func OpenPassive(path string) (*Store, error) { return open(path, false) }
+
+func open(path string, repairPermissions bool) (*Store, error) {
 	s := &Store{path: path, codes: map[string]Code{}, now: time.Now}
 	if path == "" {
 		return s, fmt.Errorf("注册码存储路径为空")
@@ -114,8 +120,9 @@ func Open(path string) (*Store, error) {
 		}
 		return nil, err
 	}
-	// 历史/误操作可能留下过宽权限：读入后立刻收紧到 0600。
-	_ = os.Chmod(path, 0o600)
+	if repairPermissions {
+		_ = os.Chmod(path, 0o600)
+	}
 	var f storeFile
 	if err := json.Unmarshal(raw, &f); err != nil {
 		return nil, fmt.Errorf("解析注册码文件: %w", err)

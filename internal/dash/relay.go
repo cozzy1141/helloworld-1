@@ -7,14 +7,17 @@ package dash
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/stickland1101/bridge/internal/bridgedb"
 	"github.com/stickland1101/bridge/internal/relayctl"
+	"github.com/stickland1101/bridge/internal/stateowner"
 )
 
 // RelayBackendState 是 relay 回报的单个后端端口状态（监听失败/最近被拒原因）。
@@ -62,6 +65,9 @@ type RelayState struct {
 	PID         int    `json:"pid,omitempty"`
 	Updated     int64  `json:"updated,omitempty"`
 	Stale       bool   `json:"stale,omitempty"`
+	Observed    bool   `json:"observed,omitempty"`
+	Source      string `json:"source,omitempty"`
+	Fallback    string `json:"fallback,omitempty"`
 	// Reported 表示状态文件确实上报过内容（有 groups）。面板据此决定是否
 	// 按 relay 成员合成服务器卡片；缺失时回落到 backends.json 的旧行为。
 	Reported bool         `json:"reported,omitempty"`
@@ -77,8 +83,8 @@ const relayStaleAfter = 30 * time.Second
 //
 // 缺失文件按空处理：控制文件缺失 = 全部启用；状态文件缺失 = 还没有 relay
 // 上报。损坏文件不阻塞面板，只把错误显示出来。
-func (c *Collector) collectRelay() *RelayState {
-	if c.cfg.RelayControlPath == "" && c.cfg.RelayStatusPath == "" && c.cfg.BridgeDBPath == "" {
+func (c *Collector) collectRelay(ctx context.Context) *RelayState {
+	if c.cfg.RelayControlPath == "" && c.cfg.RelayStatusPath == "" && c.cfg.BridgeDBPath == "" && c.cfg.BridgeDBSocket == "" {
 		return nil
 	}
 	now := time.Now()
@@ -96,28 +102,21 @@ func (c *Collector) collectRelay() *RelayState {
 		errs = append(errs, err.Error())
 		ctl = relayctl.NewControl()
 	}
-	var status *relayctl.StatusFile
-	usedUnified := false
-	if c.cfg.BridgeDBPath != "" && bridgedb.ReadEnabledFor(os.Getenv(bridgedb.ReadEnv), "relay") {
-		if us, uerr := relayctl.LoadUnifiedStatus(context.Background(), c.cfg.BridgeDBPath); uerr == nil {
-			status, err, usedUnified = us, nil, true
-		}
-	}
-	if !usedUnified {
-		status, err = relayctl.LoadStatus(c.cfg.RelayStatusPath)
-	}
+	status, source, fallback, err := c.observeRelayStatus(ctx, now)
 	if err != nil {
 		st.OK = false
 		errs = append(errs, err.Error())
-		status = &relayctl.StatusFile{Groups: []relayctl.GroupStatus{}}
+	}
+	st.Source, st.Fallback = source, fallback
+	st.Observed = status != nil
+	if status == nil {
+		status = &relayctl.StatusFile{}
 	}
 	st.PID = status.PID
 	st.Updated = status.Updated
-	staleAll := status.Updated == 0 || now.Sub(time.Unix(status.Updated, 0)) > relayStaleAfter
+	staleAll := relayStatusStale(status, now)
 	st.Stale = staleAll
-	// 只有拿到 status 错误以外的真实内容才算"上报过"；文件缺失时
-	// LoadStatus 返回空 groups + nil error，Reported 保持 false。
-	st.Reported = err == nil && len(status.Groups) > 0
+	st.Reported = st.Observed && len(status.Groups) > 0
 
 	groups := map[string]RelayGroup{}
 	for _, g := range status.Groups {
@@ -182,12 +181,95 @@ func (c *Collector) collectRelay() *RelayState {
 	return st
 }
 
+func relayStatusStale(st *relayctl.StatusFile, now time.Time) bool {
+	age := now.Sub(time.Unix(st.Updated, 0))
+	return st.Updated == 0 || age > relayStaleAfter || age < -30*time.Second
+}
+
+func (c *Collector) observeRelayStatus(ctx context.Context, now time.Time) (st *relayctl.StatusFile, source, fallback string, err error) {
+	switch {
+	case c.cfg.BridgeDBSocket != "":
+		source = "owner"
+		var observation bridgedb.RelayObservation
+		observation, err = stateowner.NewClient(c.cfg.BridgeDBSocket).ReadRelay(ctx)
+		if err == nil {
+			st = relayctl.StatusFromOwner(observation)
+		}
+	case c.cfg.BridgeDBPath != "" && bridgedb.ReadEnabledFor(os.Getenv(bridgedb.ReadEnv), "relay"):
+		source = "sqlite_compat"
+		if c.cfg.LegacySQLiteReads {
+			st, err = relayctl.LoadUnifiedStatus(ctx, c.cfg.BridgeDBPath)
+		} else {
+			err = passiveSQLiteStatus(c.cfg.BridgeDBPath)
+		}
+	}
+	if st != nil && !relayStatusStale(st, now) {
+		if source == "owner" {
+			// JSON commits first and remains authoritative during the pilot.
+			// Only borrow rich diagnostics (including bind addresses and reject
+			// reasons) when the legacy file corroborates the owner's observation.
+			legacy, legacyErr := relayctl.ObserveStatus(c.cfg.RelayStatusPath)
+			if legacyErr == nil && !relayStatusStale(legacy, now) && legacy.Updated >= st.Updated {
+				if legacy.Updated > st.Updated || !sameRelayProjection(st, legacy) {
+					return legacy, "legacy_json", "owner: behind_or_differs", nil
+				}
+				return legacy, source, "", nil
+			}
+		}
+		return st, source, "", nil
+	}
+	if source != "" {
+		switch {
+		case st != nil:
+			fallback = source + ": stale"
+		case errors.Is(err, bridgedb.ErrNotFound), source == "sqlite_compat" && errors.Is(err, os.ErrNotExist):
+			fallback = source + ": no_data"
+			err = nil
+		case err != nil:
+			fallback = source + ": unavailable"
+		}
+	}
+	legacy, legacyErr := relayctl.ObserveStatus(c.cfg.RelayStatusPath)
+	if legacyErr == nil {
+		return legacy, "legacy_json", fallback, nil
+	}
+	if !errors.Is(legacyErr, os.ErrNotExist) {
+		return nil, "legacy_json", fallback, legacyErr
+	}
+	return st, source, fallback, err
+}
+
+// sameRelayProjection compares only typed owner fields. Owner alias lists
+// are sorted; the legacy lists may be in policy order.
+func sameRelayProjection(owner, legacy *relayctl.StatusFile) bool {
+	if len(owner.Groups) != len(legacy.Groups) {
+		return false
+	}
+	byID := make(map[string]relayctl.GroupStatus, len(owner.Groups))
+	for _, g := range owner.Groups {
+		byID[g.ID] = g
+	}
+	equalNames := func(sorted, other []string) bool {
+		ordered := slices.Clone(other)
+		slices.Sort(ordered)
+		return slices.Equal(sorted, ordered)
+	}
+	for _, g := range legacy.Groups {
+		o, ok := byID[g.ID]
+		if !ok || o.Enabled != g.Enabled || o.Agents != g.Agents ||
+			!equalNames(o.Members, g.Members) || !equalNames(o.Backends, g.Backends) {
+			return false
+		}
+	}
+	return true
+}
+
 // handleRelayGroups 读取 relay 域状态，或写入某个域的启停期望。
 //
 // 写操作与 placement/kill 同一套门禁：X-Bridge-Dash CSRF 头；
 // 启用账号文件时还要求管理员。停用会断开该域已挂载的执行端，前端会二次确认。
 func (c *Collector) handleRelayGroups(w http.ResponseWriter, r *http.Request) {
-	if c.cfg.RelayControlPath == "" && c.cfg.RelayStatusPath == "" {
+	if c.cfg.RelayControlPath == "" && c.cfg.RelayStatusPath == "" && c.cfg.BridgeDBSocket == "" {
 		writeJSONStatus(w, http.StatusServiceUnavailable, map[string]any{
 			"ok": false, "error": "未配置 relay 控制/状态文件",
 		})
@@ -195,7 +277,7 @@ func (c *Collector) handleRelayGroups(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodGet:
-		writeJSON(w, c.collectRelay())
+		writeJSON(w, c.collectRelay(r.Context()))
 		return
 	case http.MethodPost:
 	default:
@@ -236,7 +318,7 @@ func (c *Collector) handleRelayGroups(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if cur := c.collectRelay(); cur != nil {
+	if cur := c.collectRelay(r.Context()); cur != nil {
 		known := false
 		for _, g := range cur.Groups {
 			if g.ID == req.ID {
@@ -268,5 +350,5 @@ func (c *Collector) handleRelayGroups(w http.ResponseWriter, r *http.Request) {
 		action = "disable"
 	}
 	c.audit(r, "relay-group", req.ID, true, action+" "+req.Reason)
-	writeJSON(w, c.collectRelay())
+	writeJSON(w, c.collectRelay(r.Context()))
 }

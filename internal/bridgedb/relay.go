@@ -104,6 +104,11 @@ func (s *Store) SyncRelayGroups(ctx context.Context, groups []RelayGroup, prune 
 		return fmt.Errorf("bridgedb: begin relay sync: %w", err)
 	}
 	defer tx.Rollback()
+	// A phase-1 partial mirror cannot preserve a complete owner watermark.
+	// Invalidate it transactionally when falling back to direct writers.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM source_observations WHERE source='relay'`); err != nil {
+		return fmt.Errorf("bridgedb: invalidate relay observation: %w", err)
+	}
 	if prune {
 		cutoff := now - 60_000
 		if len(normalized) == 0 {

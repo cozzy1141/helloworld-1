@@ -42,14 +42,21 @@ func ExportSnapshot(ctx context.Context, path string) (*Export, error) {
 	}
 	defer db.Close()
 	db.SetMaxOpenConns(1)
+	// Read-only DSN does not use BEGIN IMMEDIATE. Pin one WAL snapshot so
+	// ticket rows, metadata and corresponding audit events share a cut.
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
 	out := &Export{Path: abs, Tickets: []Ticket{}, Events: []Event{}}
 	out.Stats.MaxDepth = DefaultMaxDepth
 	var maxDepth int
-	if err := db.QueryRowContext(ctx,
+	if err := tx.QueryRowContext(ctx,
 		`SELECT CAST(value AS INTEGER) FROM meta WHERE key='max_depth'`).Scan(&maxDepth); err == nil && maxDepth > 0 {
 		out.Stats.MaxDepth = maxDepth
 	}
-	rows, err := db.QueryContext(ctx,
+	rows, err := tx.QueryContext(ctx,
 		`SELECT `+ticketCols+` FROM tickets ORDER BY enqueued_at_ms ASC, ticket_id ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("lanequeue: export tickets: %w", err)
@@ -67,7 +74,7 @@ func ExportSnapshot(ctx context.Context, path string) (*Export, error) {
 		return nil, fmt.Errorf("lanequeue: export ticket rows: %w", err)
 	}
 	out.Stats.Depth = out.Stats.Queued
-	erows, err := db.QueryContext(ctx,
+	erows, err := tx.QueryContext(ctx,
 		`SELECT id,ticket_id,dispatch_id,kind,ts_ms,detail FROM events ORDER BY id ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("lanequeue: export events: %w", err)

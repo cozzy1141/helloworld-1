@@ -926,7 +926,7 @@ func TestLaneQueueCorruptIsError(t *testing.T) {
 	if err := os.WriteFile(path, []byte("not a sqlite database\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	c := New(loadRouter(t, ""), Config{History: 10, LaneQueuePath: path})
+	c := New(loadRouter(t, ""), Config{History: 10, LaneQueuePath: path, LegacySQLiteReads: true})
 	c.Refresh(context.Background())
 	snap := c.Snapshot()
 	if snap.LaneQueue != nil || snap.LaneQueueErr == "" {

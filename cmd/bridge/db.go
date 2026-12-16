@@ -11,7 +11,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/stickland1101/bridge/internal/bridgedb"
@@ -19,11 +21,13 @@ import (
 	"github.com/stickland1101/bridge/internal/lanequeue"
 	"github.com/stickland1101/bridge/internal/providerstatus"
 	"github.com/stickland1101/bridge/internal/relayctl"
+	"github.com/stickland1101/bridge/internal/stateowner"
 )
 
 func cmdDB(args []string) {
 	fs := flag.NewFlagSet("db", flag.ExitOnError)
 	dbPath := fs.String("db", bridgedb.DefaultPath(), "统一 DB 文件")
+	socket := fs.String("socket", os.Getenv(stateowner.SocketEnv), "serve: 专用 Unix socket（父目录须为同 UID 私有目录）")
 	laneqPath := fs.String("laneq", lanequeue.DefaultPath(), "legacy lanequeue SQLite（只读）")
 	statusPath := fs.String("relay-status", relayctl.DefaultStatusPath(), "legacy relay-status.json（只读）")
 	providerStatusDir := fs.String("provider-status-dir", "", "provider-status JSON 目录（只读；空=按 dash 默认目录发现）")
@@ -50,6 +54,18 @@ func cmdDB(args []string) {
 		rest = rest[1:]
 	}
 	switch sub {
+	case "serve":
+		if len(rest) != 0 {
+			fmt.Fprintln(os.Stderr, "db serve 不接受位置参数")
+			os.Exit(2)
+		}
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		err := stateowner.Serve(ctx, *socket, bridgedb.Options{Path: *dbPath, Version: Version})
+		cancel()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "db serve: %v\n", err)
+			os.Exit(1)
+		}
 	case "health":
 		dbHealth(*dbPath, *jsonOut)
 	case "migrate":
@@ -82,9 +98,10 @@ func cmdDB(args []string) {
 }
 
 func dbUsage(w io.Writer) {
-	fmt.Fprint(w, `用法: bridge db <health|migrate|import-laneq|import-relay|import-provider-status|cred-events|cred-denials|prune-cred-events|prune-events> [flags]
+	fmt.Fprint(w, `用法: bridge db <serve|health|migrate|import-laneq|import-relay|import-provider-status|cred-events|cred-denials|prune-cred-events|prune-events> [flags]
 
-health                 [-db PATH] [-json]           只读打开并检查 schema/状态；不创建、不迁移
+serve                  [-db PATH] -socket PATH      前台运行单写者；v1 只接收 relay 状态镜像
+health                 [-db PATH] [-json]           SQLite 只读检查；不创建主 DB、不迁移
 migrate                [-db PATH] [-json]           创建/升级统一 DB（显式命令）
 import-laneq           [-db PATH] [-laneq PATH] [-dry-run] [-json]
                        从 legacy lanequeue 导入票据与事件元数据；不导入 prompt 正文/事件 detail

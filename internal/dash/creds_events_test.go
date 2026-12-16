@@ -69,6 +69,10 @@ func TestCredsEventsEndpointFiltersAndMissingDB(t *testing.T) {
 	}
 	_ = db.Close()
 
+	// The query/filter tests exercise the explicit SQLite compatibility path.
+	// A separate passive-reader test covers the default with a cold WAL DB.
+	c.cfg.LegacySQLiteReads = true
+
 	// Viewer forbidden.
 	if w := doReq(h, "GET", "/api/creds/events", "view", "vpw", ""); w.Code != http.StatusForbidden {
 		t.Fatalf("viewer events status = %d", w.Code)

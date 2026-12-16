@@ -204,10 +204,11 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(abs), 0o700); err != nil {
 		return nil, fmt.Errorf("credevents: create state dir: %w", err)
 	}
-	lock, err := fslock.SQLiteWriter(abs, false)
+	abs, lock, err := fslock.SQLiteWriter(abs, false)
 	if err != nil {
 		return nil, fmt.Errorf("credevents: %w", err)
 	}
+	opts.Path = abs
 	var keepLock bool
 	defer func() {
 		if !keepLock {

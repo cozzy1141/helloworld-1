@@ -1,0 +1,171 @@
+//go:build unix
+
+package stateowner
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"testing"
+	"time"
+
+	"github.com/stickland1101/bridge/internal/bridgedb"
+	"github.com/stickland1101/bridge/internal/credevents"
+	"github.com/stickland1101/bridge/internal/fslock"
+)
+
+func startOwner(t *testing.T, socket, db string) (*Client, func()) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	var serveErr error
+	go func() {
+		defer close(done)
+		serveErr = Serve(ctx, socket, bridgedb.Options{Path: db, NoRegister: true})
+	}()
+	stop := func() {
+		cancel()
+		select {
+		case <-done:
+			if serveErr != nil {
+				t.Errorf("owner: %v", serveErr)
+			}
+		case <-time.After(6 * time.Second):
+			t.Error("owner did not shut down")
+		}
+	}
+	t.Cleanup(stop)
+	c := NewClient(socket)
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		probe, end := context.WithTimeout(ctx, 100*time.Millisecond)
+		_, err := c.ReadRelay(probe)
+		end()
+		if err == nil || errors.Is(err, bridgedb.ErrNotFound) {
+			return c, stop
+		}
+		select {
+		case <-done:
+			t.Fatalf("owner startup: %v", serveErr)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	t.Fatal("owner startup timed out")
+	return nil, nil
+}
+
+func TestOwner(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path, socket := filepath.Join(dir, "state.db"), filepath.Join(dir, "owner.sock")
+	c, stop := startOwner(t, socket, path)
+	ctx := context.Background()
+	if fi, err := os.Stat(socket); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("private socket: %v, %v", fi, err)
+	}
+	if _, err := c.ReadRelay(ctx); !errors.Is(err, bridgedb.ErrNotFound) {
+		t.Fatalf("unpublished observation: %v", err)
+	}
+	alias := filepath.Join(dir, "alias.db")
+	if err := os.Symlink(path, alias); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := credevents.Open(ctx, credevents.Options{Path: alias}); !errors.Is(err, fslock.ErrSQLiteWriterBusy) {
+		if s != nil {
+			s.Close()
+		}
+		t.Fatalf("credential direct writer not fenced: %v", err)
+	}
+	if s, err := bridgedb.Open(ctx, bridgedb.Options{Path: path}); !errors.Is(err, fslock.ErrSQLiteWriterBusy) {
+		if s != nil {
+			s.Close()
+		}
+		t.Fatalf("unified direct writer not fenced: %v", err)
+	}
+	tryServe := func(socket, path string) error {
+		attempt, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		return Serve(attempt, socket, bridgedb.Options{Path: path})
+	}
+	if err := tryServe(filepath.Join(dir, "other.sock"), alias); !errors.Is(err, fslock.ErrSQLiteWriterBusy) {
+		t.Fatalf("second owner not fenced: %v", err)
+	}
+
+	at := time.Now().UnixMilli()
+	in := bridgedb.RelaySnapshot{ObservedAtMS: at, Groups: []bridgedb.ObservedRelayGroup{}}
+	publish := func(want int64) {
+		t.Helper()
+		if got, err := c.PublishRelay(ctx, in); err != nil || got != want {
+			t.Fatalf("publish: rev=%d, err=%v; want %d", got, err, want)
+		}
+	}
+	publish(1)
+	if got, err := c.ReadRelay(ctx); err != nil || !reflect.DeepEqual(got.RelaySnapshot, in) {
+		t.Fatalf("observed empty is not missing: %+v, %v", got, err)
+	}
+	publish(1) // exact retry
+	in.ObservedAtMS++
+	publish(1) // heartbeat
+	in.Groups = []bridgedb.ObservedRelayGroup{{Port: 18881, Agents: 1, Enabled: true, Members: []string{"good"}, Backends: []string{"good"}}}
+	if _, err := c.PublishRelay(ctx, in); !errors.Is(err, bridgedb.ErrConflict) {
+		t.Fatalf("same timestamp with different content: %v", err)
+	}
+	in.ObservedAtMS--
+	if _, err := c.PublishRelay(ctx, in); !errors.Is(err, bridgedb.ErrConflict) {
+		t.Fatalf("out of order publish: %v", err)
+	}
+	in.ObservedAtMS += 2
+	publish(2)
+	in.ObservedAtMS++
+	publish(2)
+	if _, err := c.PublishRelay(ctx, bridgedb.RelaySnapshot{ObservedAtMS: at + 4}); !errors.Is(err, bridgedb.ErrInvalid) {
+		t.Fatalf("null groups should not clear current: %v", err)
+	}
+	stop()
+	if _, err := os.Stat(socket); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("socket left behind: %v", err)
+	}
+
+	c, stop2 := startOwner(t, socket, path)
+	if got, err := c.ReadRelay(ctx); err != nil || got.Revision != 2 || !reflect.DeepEqual(got.RelaySnapshot, in) {
+		t.Fatalf("restart did not reload committed view: %+v, %v", got, err)
+	}
+	stop2()
+	store, err := bridgedb.Open(ctx, bridgedb.Options{Path: alias, NoRegister: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if store.Path() != path {
+		t.Fatalf("opening alias yielded %q", store.Path())
+	}
+	if evs, err := store.QueryEvents(ctx, bridgedb.EventQuery{Kind: "relay.snapshot_changed"}); err != nil || len(evs) != 2 {
+		t.Fatalf("want only two structural events, got %+v, %v", evs, err)
+	}
+	if err := tryServe(socket, path); !errors.Is(err, fslock.ErrSQLiteWriterBusy) {
+		t.Fatalf("legacy writer should block owner during rollback: %v", err)
+	}
+	if err := store.SyncRelayGroups(ctx, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ReadRelayObservation(ctx); !errors.Is(err, bridgedb.ErrNotFound) {
+		t.Fatalf("legacy write should invalidate owner coverage: %v", err)
+	}
+}
+
+func TestOwnerPrivateSocketDirectory(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "state.db")
+	if err := Serve(context.Background(), filepath.Join(dir, "owner.sock"), bridgedb.Options{Path: path}); err == nil {
+		t.Fatal("served from non-private directory")
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("invalid config touched DB: %v", err)
+	}
+}

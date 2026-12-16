@@ -26,7 +26,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/stickland1101/bridge/internal/bridgedb"
 	"github.com/stickland1101/bridge/internal/client"
 	"github.com/stickland1101/bridge/internal/credevents"
 	"github.com/stickland1101/bridge/internal/enroll"
@@ -339,6 +338,9 @@ type Config struct {
 	// LegacyStateWriter explicitly enables legacy history persistence and
 	// registry pruning. Leave false on observation-only dash instances.
 	LegacyStateWriter bool
+	// LegacySQLiteReads permits compatibility reads of live WAL databases.
+	// SQLite mode=ro may still create or touch WAL/SHM; passive is the default.
+	LegacySQLiteReads bool
 	QueuePath         string                // heavy-queue 状态文件，空表示不展示
 	LocalSys          func() proto.SysInfo  // local 后端画像（cmd 注入，避免依赖 server 包）
 	LocalProcs        func(int) proto.Procs // local 后端进程表
@@ -370,9 +372,10 @@ type Config struct {
 	// LaneQueuePath 是 lanequeue 的 SQLite 数据库（bridge laneq）。
 	// 空表示不展示 lane 队列。
 	LaneQueuePath string
-	// BridgeDBPath 是 phase-1 统一 DB（可选）。只读；仅在
-	// BRIDGE_DB_READ 显式列出 lane_queue 且统一视图非空时替代 LaneQueuePath。
+	// BridgeDBPath is the optional phase-1 (direct SQLite) compatibility path.
 	BridgeDBPath string
+	// BridgeDBSocket is the opt-in v1 owner reader for relay current state.
+	BridgeDBSocket string
 
 	// BackendsPath 是后端配置文件（backends.json）：设置页保存后端后
 	// 调 Router.Reload() 热重载。空表示设置页不提供后端保存。
@@ -833,7 +836,7 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 	schedState := c.collectSched()
 	// 动态执行端视图：colab 租约展开成一条一卡，服务器执行端一台一卡。
 	// 两者都在这里一次性算好，旧 backends.json 卡片只负责"没被展开的部分"。
-	relayState := c.collectRelay()
+	relayState := c.collectRelay(ctx)
 	var registry *RegistryState
 	if c.cfg.LegacyStateWriter {
 		registry = c.reconcileState(relayState, time.Now())
@@ -1099,23 +1102,11 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 		}
 	}
 
-	// lane 持久队列（只读 SQLite 视图，不参与调度/写操作）。
-	out.LaneQueueOn = c.cfg.LaneQueuePath != "" || c.cfg.BridgeDBPath != ""
-	if out.LaneQueueOn {
-		var view *lanequeue.View
-		var err error
-		usedUnified := false
-		if c.cfg.BridgeDBPath != "" && bridgedb.ReadEnabledFor(os.Getenv(bridgedb.ReadEnv), "lane_queue") {
-			if uv, uerr := lanequeue.ReadUnifiedView(context.Background(), c.cfg.BridgeDBPath, 100, 0); uerr == nil && uv.Stats.Total > 0 {
-				view, err, usedUnified = uv, nil, true
-			}
-		}
-		if !usedUnified && c.cfg.LaneQueuePath != "" {
-			view, err = lanequeue.ReadView(c.cfg.LaneQueuePath, 100)
-		}
+	if view, enabled, err := c.observeLaneQueue(ctx); enabled {
+		out.LaneQueueOn = true
 		if err != nil {
 			out.LaneQueueErr = "lane 队列不可读: " + err.Error()
-		} else if view != nil {
+		} else {
 			out.LaneQueue = view
 		}
 	}
@@ -1430,7 +1421,7 @@ func (c *Collector) viewerOf(r *http.Request) Viewer {
 	v.DevicesOn = c.cfg.EnrollStore != nil && c.cfg.DeviceStatePath != ""
 	v.HiddenCount = len(c.deviceState.list())
 	v.PlacementOn = c.cfg.Placement != nil
-	v.RelayOn = c.cfg.RelayControlPath != "" || c.cfg.RelayStatusPath != ""
+	v.RelayOn = c.cfg.RelayControlPath != "" || c.cfg.RelayStatusPath != "" || c.cfg.BridgeDBSocket != ""
 	v.SettingsOn = c.cfg.SchedPolicyPath != "" || c.cfg.BackendsPath != ""
 	v.AgentsOn = c.agentsEnabled()
 	v.CredsOn = c.credsEnabled()

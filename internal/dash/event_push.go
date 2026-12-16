@@ -38,7 +38,7 @@ import (
 
 // stateSignatureVersion 是指纹算法版本；改口径时一起改，避免新旧进程
 // 混跑时把不同口径的 rev 当成同一个。
-const stateSignatureVersion = 2
+const stateSignatureVersion = 3
 
 // backendMetric 是增量推送里的单个后端曲线指标（不含趋势数组）。
 //
@@ -64,7 +64,8 @@ type backendMetric struct {
 	ProbeOK      bool   `json:"probe_ok,omitempty"`
 	FreeSessions int    `json:"free_sessions,omitempty"`
 	Serviceable  bool   `json:"serviceable,omitempty"`
-	LastSeenAt   int64  `json:"last_seen_at,omitempty"`
+	LastSeenAt   int64  `json:"last_seen_at"`
+	Updated      int64  `json:"updated"`
 	OfflineForS  int64  `json:"offline_for_s,omitempty"`
 	// —— sysinfo 口径（传统卡片）——
 	SysOK      bool    `json:"sys_ok"`
@@ -103,8 +104,9 @@ type schedLive struct {
 
 // relayLive 是 relay 视图里每轮都在变的更新时间/过期标记。
 type relayLive struct {
-	Updated int64 `json:"updated"`
-	Stale   bool  `json:"stale"`
+	Updated      int64            `json:"updated"`
+	Stale        bool             `json:"stale"`
+	GroupUpdated map[string]int64 `json:"group_updated,omitempty"`
 }
 
 // stateHeartbeat 是“状态未变更”的增量响应。
@@ -177,7 +179,11 @@ func (c *Collector) stateResponse(clientRev int64, force bool, me Viewer) (any, 
 		}
 	}
 	if snap.Relay != nil {
-		hb.RelayLive = &relayLive{Updated: snap.Relay.Updated, Stale: snap.Relay.Stale}
+		hb.RelayLive = &relayLive{Updated: snap.Relay.Updated, Stale: snap.Relay.Stale,
+			GroupUpdated: make(map[string]int64, len(snap.Relay.Groups))}
+		for _, g := range snap.Relay.Groups {
+			hb.RelayLive.GroupUpdated[g.ID] = g.Updated
+		}
 	}
 	if st := c.ProbeStats(); st.Enabled {
 		hb.Probe = &st
@@ -219,6 +225,7 @@ func metricsOf(s Snapshot) []backendMetric {
 			FreeSessions: b.FreeSessions,
 			Serviceable:  b.Serviceable,
 			LastSeenAt:   b.LastSeenAt,
+			Updated:      b.Updated,
 			OfflineForS:  b.OfflineForS,
 			SysOK:        b.Sys.OK,
 			MemUsedP:     b.Sys.MemUsedP,
@@ -263,7 +270,7 @@ func (c *Collector) noteStateSignature(s Snapshot) (int64, bool) {
 //   - 后端曲线：LatencyMS/Active/Sessions/Sys/History/Procs/ProcsTotal/
 //     ProbeTS/Fresh；
 //   - queue 整体（elapsed_s 每秒都在变）、providers 整体、sched 水位、
-//     relay 的 Updated/Stale；
+//     relay 的 Updated/Stale、group Updated、卡片 Updated/LastSeenAt；
 //   - Sessions/Failures/EventsErr（页面本来就通过 /api/sessions、
 //     /api/failures 单独拉）；
 //   - TS/Rev/Me。
@@ -288,6 +295,7 @@ func stateSignature(s Snapshot) uint64 {
 		b.ProbeTS, b.Fresh = 0, false
 		b.Load1, b.CPU, b.MemTotalMB, b.MemAvailMB, b.MemPct = 0, 0, 0, 0, 0
 		b.RemainingS, b.OfflineForS, b.ProfileAgeS = 0, 0, 0
+		b.Updated, b.LastSeenAt = 0, 0
 		b.FreeSessions, b.Serviceable = 0, false
 	}
 	if cp.Sched != nil {
@@ -300,6 +308,10 @@ func stateSignature(s Snapshot) uint64 {
 	if cp.Relay != nil {
 		rl := *cp.Relay
 		rl.Updated, rl.Stale = 0, false
+		rl.Groups = append([]RelayGroup(nil), rl.Groups...)
+		for i := range rl.Groups {
+			rl.Groups[i].Updated = 0
+		}
 		cp.Relay = &rl
 	}
 	cp.Queue.Running, cp.Queue.Queued = nil, nil

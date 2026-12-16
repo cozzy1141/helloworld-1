@@ -28,6 +28,7 @@ import (
 	"github.com/stickland1101/bridge/internal/sched"
 	"github.com/stickland1101/bridge/internal/server"
 	"github.com/stickland1101/bridge/internal/sessionlog"
+	"github.com/stickland1101/bridge/internal/stateowner"
 	"github.com/stickland1101/bridge/internal/sysprobe"
 	"github.com/stickland1101/bridge/internal/tasklog"
 	"github.com/stickland1101/bridge/internal/taskqueue"
@@ -70,7 +71,9 @@ func cmdDash(args []string) {
 	tasksN := fs.Int("tasks-n", 50, "任务历史展示条数")
 	execQueueFile := fs.String("exec-queue", taskqueue.DefaultPath(), "bridge exec/acp-remote 跨进程排队票据文件（空表示不展示）")
 	laneQueueFile := fs.String("lane-queue", lanequeue.DefaultPath(), "bridge laneq 持久队列 SQLite 文件（空表示不展示）")
-	bridgeDBFile := fs.String("bridge-db", bridgedb.ConfiguredPath("dash"), "统一 DB（phase 1 可选；默认按 BRIDGE_DB_* 开关启用，空表示关闭）")
+	bridgeDBFile := fs.String("bridge-db", bridgedb.ConfiguredPath("dash"), "phase-1 SQLite 兼容来源（默认不直连）")
+	bridgeDBSocket := fs.String("bridge-db-socket", os.Getenv(stateowner.SocketEnv), "relay 状态单写者 Unix socket（空则读 legacy JSON）")
+	legacySQLiteReads := fs.Bool("legacy-sqlite-reads", false, "兼容读取 live SQLite；即便 mode=ro 也可能触碰 WAL/SHM，不满足纯读验收")
 	relayControl := fs.String("relay-control", relayctl.DefaultControlPath(), "relay 域控制文件（面板写入，relay 读取；空表示关闭启停视图）")
 	relayStatus := fs.String("relay-status", relayctl.DefaultStatusPath(), "relay 域状态文件（relay 写入，面板读取；空表示关闭启停视图）")
 	executorsState := fs.String("executors", executor.DefaultStatePath(), "executor apply 摘要文件 executors.json（面板只做对账清理 + 新鲜度展示，不再当卡片来源；空表示关闭对账）")
@@ -167,7 +170,7 @@ func cmdDash(args []string) {
 
 	var enrollStore *enroll.Store
 	if strings.TrimSpace(*enrollStorePath) != "" {
-		enrollStore, err = enroll.Open(*enrollStorePath)
+		enrollStore, err = enroll.OpenPassive(*enrollStorePath)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "注册码存储不可用: %v\n", err)
 			os.Exit(1)
@@ -224,6 +227,8 @@ func cmdDash(args []string) {
 		ExecQueuePath:         *execQueueFile,
 		LaneQueuePath:         *laneQueueFile,
 		BridgeDBPath:          *bridgeDBFile,
+		BridgeDBSocket:        *bridgeDBSocket,
+		LegacySQLiteReads:     *legacySQLiteReads,
 		ProbeTiers:            probeTierPolicyOf(*probeTiers),
 		RelayControlPath:      *relayControl,
 		RelayStatusPath:       *relayStatus,

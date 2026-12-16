@@ -344,24 +344,21 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 
 	// 5. relay。
 	{
-		expected := strings.TrimSpace(c.cfg.RelayControlPath) != "" || strings.TrimSpace(c.cfg.RelayStatusPath) != ""
-		observed := relay != nil && (relay.Reported || relay.Updated > 0)
+		expected := c.cfg.RelayControlPath != "" || c.cfg.RelayStatusPath != "" || c.cfg.BridgeDBSocket != "" || c.cfg.BridgeDBPath != ""
+		observed := relay != nil && relay.Observed
 		var err error
 		updated := int64(0)
 		detail := "未配置 relay 控制/状态文件"
 		if relay != nil {
 			updated = relay.Updated
-			if updated == 0 {
-				updated = latestUpdated(relay.ControlPath, relay.StatusPath)
-			}
-			if updated == 0 && observed {
-				updated = now
-			}
-			detail = fmt.Sprintf("reported=%t groups=%d stale=%t", relay.Reported, len(relay.Groups), relay.Stale)
+			detail = fmt.Sprintf("source=%s observed=%t stale=%t", relay.Source, observed, relay.Stale)
 			if relay.Error != "" {
 				err = errors.New(relay.Error)
 			} else if expected && !observed {
-				detail = "relay 状态文件尚未上报"
+				detail = "relay 状态尚未上报"
+			}
+			if relay.Fallback != "" {
+				detail += "; fallback=" + relay.Fallback
 			}
 		}
 		env := newDataSourceEnvelope(
@@ -382,7 +379,7 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 		var err error
 		updated := int64(0)
 		detail := "未采集 codeg 连接源"
-		scope := "codeg /api/acp_list_connections（按连接 UUID 去重）+ 新鲜转录 UUID 兜底；与 registry/relay 只对账不相加"
+		scope := "codeg /api/acp_list_connections（按连接 UUID 去重，不混入转录）；与 registry/relay 只对账不相加"
 		if cg != nil {
 			updated = cg.UpdatedAt
 			if cg.Scope != "" {
@@ -497,29 +494,34 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 
 	// 9. exec FIFO 队列。
 	{
-		expected := strings.TrimSpace(c.cfg.ExecQueuePath) != ""
-		observed := expected && out.ExecQueueErr == ""
-		appendEnv(fileSourceEnvelope(
-			"exec_queue", "执行队列", "taskqueue FIFO 票据文件只读快照",
-			c.cfg.ExecQueuePath, expected, now, out.ExecQueueErr, observed, 0,
-			fmt.Sprintf("tickets=%d", len(out.ExecQueue)),
-		))
+		expected := c.cfg.ExecQueuePath != ""
+		observed := out.ExecQueueStatus == DataSourceStatusOK
+		var err error
+		var updated int64
+		detail := "执行队列没有已发布快照"
+		if observed {
+			updated = fileUpdatedAt(c.cfg.ExecQueuePath)
+			detail = fmt.Sprintf("tickets=%d", len(out.ExecQueue))
+		} else if out.ExecQueueErr != "" {
+			err = errors.New(out.ExecQueueErr)
+		}
+		appendEnv(newDataSourceEnvelope("exec_queue", "执行队列", "taskqueue 票据文件只读快照", expected, observed, updated, now, err, detail))
 	}
 
 	// 10. lane 持久队列。
 	{
-		expected := strings.TrimSpace(c.cfg.LaneQueuePath) != ""
-		observed := expected && out.LaneQueueErr == ""
-		appendEnv(fileSourceEnvelope(
-			"lane_queue", "Lane 队列", "lanequeue SQLite 只读视图",
-			c.cfg.LaneQueuePath, expected, now, out.LaneQueueErr, observed, 0,
-			fmt.Sprintf("tickets=%d", func() int {
-				if out.LaneQueue == nil {
-					return 0
-				}
-				return len(out.LaneQueue.Tickets)
-			}()),
-		))
+		view := out.LaneQueue
+		observed := view != nil && !view.Missing
+		var err error
+		var updated int64
+		detail := "lane 队列尚未观测"
+		if observed {
+			updated = fileUpdatedAt(view.Path)
+			detail = fmt.Sprintf("tickets=%d", view.Stats.Total)
+		} else if out.LaneQueueErr != "" {
+			err = errors.New(out.LaneQueueErr)
+		}
+		appendEnv(newDataSourceEnvelope("lane_queue", "Lane 队列", "lanequeue SQLite 兼容视图", out.LaneQueueOn, observed, updated, now, err, detail))
 	}
 
 	return envs

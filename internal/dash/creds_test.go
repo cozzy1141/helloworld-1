@@ -291,7 +291,7 @@ func TestCredsUnifiedAuditEndpoints(t *testing.T) {
 		t.Fatal(err)
 	}
 	rt := loadRouter(t, "")
-	c := New(rt, Config{AdminStore: st, CredsDBPath: dbPath})
+	c := New(rt, Config{AdminStore: st, CredsDBPath: dbPath, LegacySQLiteReads: true})
 
 	now := time.Now().UTC()
 	db, err := credevents.Open(context.Background(), credevents.Options{Path: dbPath})

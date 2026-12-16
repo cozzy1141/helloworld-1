@@ -250,6 +250,33 @@ func LoadStatus(path string) (*StatusFile, error) {
 	return f, nil
 }
 
+// ObserveStatus reads only atomically published observations. A missing path
+// is not a zero; an existing blank/null/unsupported file is not an observation.
+func ObserveStatus(path string) (*StatusFile, error) {
+	if path == "" {
+		return nil, os.ErrNotExist
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var st StatusFile
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return nil, fmt.Errorf("解析 relay 状态文件 %s: %w", path, err)
+	}
+	if st.Version != Version || st.Groups == nil || st.Updated < 0 {
+		return nil, fmt.Errorf("%s: invalid relay status version, groups, or timestamp", path)
+	}
+	seen := make(map[string]bool, len(st.Groups))
+	for _, g := range st.Groups {
+		if g.ID == "" || seen[g.ID] || g.Agents < 0 {
+			return nil, fmt.Errorf("%s: invalid relay group", path)
+		}
+		seen[g.ID] = true
+	}
+	return &st, nil
+}
+
 // UpdateControl 在 flock 下做 read-modify-write，并原子替换。
 // 文件损坏时返回错误，绝不悄悄用空文件覆盖。
 func UpdateControl(path string, fn func(*ControlFile) error) error {

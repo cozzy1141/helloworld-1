@@ -38,8 +38,6 @@ func (s *deviceStateStore) load() {
 	if err != nil {
 		return
 	}
-	// 历史上可能留下过宽权限：成功读入后收紧到 0600。
-	_ = os.Chmod(s.path, 0o600)
 	var f deviceStateFile
 	if json.Unmarshal(raw, &f) != nil {
 		return
