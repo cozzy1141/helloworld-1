@@ -40,6 +40,7 @@ func testCredGate(t *testing.T) *credgate.Gate {
 		StagedFiles:      []string{filepath.Join(tmp, "no-cred")},
 		GitConfigPaths:   []string{filepath.Join(tmp, "no-gitconfig")},
 		RewriteGitConfig: func(string) error { return nil },
+		RewriteGitRemote: func(string) error { return nil },
 	}
 	deps := credgate.Deps{
 		Getenv:   func(string) string { return "" },

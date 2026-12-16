@@ -3,7 +3,9 @@ package credgate
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -45,7 +47,7 @@ func TestRefreshSkipsRemoteRewriteWithoutBrokerURL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if calls != 0 || audit.GitRemoteRewrite != 0 {
+	if calls != 0 || audit.GitRemoteRewrite != 0 || audit.GitRemoteRewriteOK {
 		t.Fatalf("calls=%d rewrite=%d want skip", calls, audit.GitRemoteRewrite)
 	}
 }
@@ -62,7 +64,90 @@ func TestRefreshRemoteRewriteFromSpawnEnvHint(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PrepareSpawn: %v audit=%+v", err, audit)
 	}
-	if len(remotePaths) != 1 {
+	if len(remotePaths) != 1 || !audit.GitRemoteRewriteOK {
 		t.Fatalf("spawn creds URL hint must drive rewrite: %v audit=%+v", remotePaths, audit)
+	}
+}
+
+func TestSpawnEnvFileBootstrapsCleanGitConfig(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("requires git")
+	}
+	g, _, cfg := newFakeGate(t, "installed")
+	home := filepath.Join(t.TempDir(), "clean-home")
+	p := filepath.Join(home, ".gitconfig")
+	g.cfg.GitConfigPaths = []string{p}
+	g.cfg.RewriteGitConfig = rewriteGitConfigCapability
+	g.cfg.RewriteGitRemote = nil
+	g.cfg.BrokerURL = "https://stale.example/cred"
+	fileValues := fakeCredMap()
+	fileValues["BRIDGE_CRED_URL"] = "https://fresh.example/cred"
+	path := writeEnvFile(t, cfg.EnvFileDir, "acp-fresh.env", fileValues)
+	req := SpawnRequest{Argv: []string{"/bin/sh", "-c", `. "$1"`, "acp-env", path}, ExtraEnv: fakeCredMap()}
+	creds, audit, err := g.PrepareSpawn(context.Background(), req)
+	if err != nil || creds["BRIDGE_CRED_URL"] != fileValues["BRIDGE_CRED_URL"] || !audit.GitConfigOK || !audit.GitRemoteRewriteOK || audit.GitRemoteRewrite != 1 {
+		t.Fatalf("file URL did not drive config bootstrap: audit=%+v err=%v", audit, err)
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil || strings.Contains(string(raw), fileValues["BRIDGE_CRED_TOKEN"]) || !strings.Contains(string(raw), "!cred-git-helper") {
+		t.Fatalf("missing helper or unexpected credential material: %v", err)
+	}
+	cmd := exec.Command("git", "ls-remote", "--get-url", "https://github.com/org/repo.git")
+	cmd.Dir = home
+	cmd.Env = append(os.Environ(), "HOME="+home, "XDG_CONFIG_HOME="+filepath.Join(home, ".config"),
+		"GIT_DIR="+os.DevNull, "GIT_CONFIG_GLOBAL="+p, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_COUNT=0", "GIT_CONFIG_PARAMETERS=")
+	if out, err := cmd.Output(); err != nil || strings.TrimSpace(string(out)) != "https://fresh.example/cred/v1/git/git/github/org/repo.git" {
+		t.Fatalf("fresh Git process did not find the sourced broker rewrite: %v", err)
+	}
+	fileValues["BRIDGE_CRED_URL"] = ""
+	writeEnvFile(t, cfg.EnvFileDir, "acp-fresh.env", fileValues)
+	if _, audit, err := g.PrepareSpawn(context.Background(), req); err == nil || !strings.HasPrefix(audit.ErrorClass, "missing_cred_env:") {
+		t.Fatalf("empty sourced URL must not fall back to request URL: audit=%+v err=%v", audit, err)
+	}
+}
+
+func TestSpawnRefreshesAfterLocalRefreshWithoutBroker(t *testing.T) {
+	g, _, _ := newFakeGate(t, "installed")
+	if audit, err := g.RefreshLocal(context.Background()); err != nil || audit.GitRemoteRewriteOK {
+		t.Fatalf("URL-less refresh must not claim rewrite success: audit=%+v err=%v", audit, err)
+	}
+	if _, audit, err := g.PrepareSpawn(context.Background(), SpawnRequest{ExtraEnv: fakeCredMap()}); err != nil || !audit.GitRemoteRewriteOK || audit.GitRemoteRewrite != 1 {
+		t.Fatalf("spawn skipped rewrite inside refresh interval: audit=%+v err=%v", audit, err)
+	}
+}
+
+func TestRefreshRemoteRewriteRequiresConfig(t *testing.T) {
+	for _, broker := range []string{"https://broker.example/cred", "https://broker.example/cred?"} {
+		g, _, _ := newFakeGate(t, "installed")
+		g.cfg.GitConfigPaths = nil
+		g.cfg.BrokerURL = broker
+		audit, err := g.RefreshLocal(context.Background())
+		if err == nil || audit.ErrorClass != "gitremote_rewrite_failed" || audit.GitRemoteRewriteOK {
+			t.Fatalf("refresh claimed a rewrite with no config: audit=%+v err=%v", audit, err)
+		}
+	}
+}
+
+func TestSpawnRejectsInvalidBrokerBeforeRefresh(t *testing.T) {
+	g, _, _ := newFakeGate(t, "installed")
+	g.cfg.RewriteGitRemote = func(string) error { t.Error("bad input touched Git config"); return nil }
+	m := fakeCredMap()
+	m["BRIDGE_CRED_URL"] = "https://user:pass@broker.example/cred"
+	if _, audit, err := g.PrepareSpawn(context.Background(), SpawnRequest{ExtraEnv: m}); err == nil || audit.ErrorClass != "cred_url_invalid" {
+		t.Fatalf("invalid broker was not rejected: audit=%+v err=%v", audit, err)
+	}
+}
+
+func TestNewFromEnvForHomeUsesChildGitConfig(t *testing.T) {
+	parent, child := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", parent)
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(parent, "global"))
+	g := NewFromEnvForHome("test", child, nil)
+	if len(g.cfg.GitConfigPaths) != 1 || g.cfg.GitConfigPaths[0] != filepath.Join(child, ".gitconfig") {
+		t.Fatalf("expected child HOME config, got %v", g.cfg.GitConfigPaths)
+	}
+	g = NewFromEnv("test", nil)
+	if len(g.cfg.GitConfigPaths) != 1 || g.cfg.GitConfigPaths[0] != filepath.Join(parent, "global") {
+		t.Fatalf("standalone refresh should honor GIT_CONFIG_GLOBAL, got %v", g.cfg.GitConfigPaths)
 	}
 }

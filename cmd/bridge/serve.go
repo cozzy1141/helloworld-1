@@ -183,7 +183,7 @@ func cmdServe(args []string) {
 		DestroyDryRun:   *destroyDryRun,
 		DestroyMaxPgids: *destroyMaxPgids,
 
-		CredGate: credgate.NewFromEnv(Version, log.Printf),
+		CredGate: credgate.NewFromEnvForHome(Version, *childHome, log.Printf),
 	}
 	srv := server.New(cfg)
 	// 凭据面自安装（CRED-DISPATCH-LANE-ENV）：单二进制 lane（Colab/Kaggle）

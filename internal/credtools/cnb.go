@@ -24,7 +24,7 @@ func brokerEntryPrefix(brokerURL, entryPath string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	base := strings.TrimRight(u.Path, "/")
+	base := strings.TrimRight(u.EscapedPath(), "/")
 	if i := strings.Index(base, "/v1/git/"); i >= 0 {
 		base = base[:i]
 	}
@@ -98,15 +98,16 @@ func BrokerCNBRemote(brokerURL, remote string) (string, bool) {
 // installInsteadOf writes one insteadOf key plus its SSH form, idempotently.
 func installInsteadOf(gitconfigPath, prefix, httpsValue, sshValue string) error {
 	key := "url." + prefix + ".insteadOf"
-	if err := gitConfigSet(gitconfigPath, "--replace-all", key, httpsValue); err != nil {
-		return err
-	}
-	for _, v := range gitConfigValues(gitconfigPath, key) {
-		if v == sshValue {
-			return nil
+	vals := gitConfigValues(gitconfigPath, key)
+	if len(vals) != 2 || !((vals[0] == httpsValue && vals[1] == sshValue) || (vals[0] == sshValue && vals[1] == httpsValue)) {
+		if err := gitConfigSet(gitconfigPath, "--replace-all", key, httpsValue); err != nil {
+			return err
+		}
+		if err := gitConfigSet(gitconfigPath, "--add", key, sshValue); err != nil {
+			return err
 		}
 	}
-	return gitConfigSet(gitconfigPath, "--add", key, sshValue)
+	return verifyInsteadOf(gitconfigPath, prefix, httpsValue, sshValue)
 }
 
 // installCNBRemoteRewrite is the CNB half of InstallBrokerRemoteRewrite.
