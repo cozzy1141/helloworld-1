@@ -75,8 +75,12 @@
 
 ## 合 beta 验证
 
-- 本分支基于 `origin/beta@f830afe`，`git merge-tree origin/beta HEAD` 试合无冲突
-  （见文末核头记录）；未直推 `beta`/`main`，只推本分支。
+- 本分支基于 `origin/beta@f830afe`；推送前 beta 已前进至 `a7e1e60`
+  （lanequeue control/refill 系列，含 `control.go` 与 dispatcher tick 重构）。
+  在 scratch worktree 以 `origin/beta@a7e1e60` 为基底实际 merge 本分支：
+  无冲突，`go test ./internal/bridgedb/... ./internal/lanequeue/...` 全绿、`go build ./...` 通过；
+  随后把 `a7e1e60` 合入本分支并复测后推送，故最终 HEAD 可直接合入当前 beta。
+  未直推 `beta`/`main`，只推本分支。
 
 ## 新问题 / 后续
 
