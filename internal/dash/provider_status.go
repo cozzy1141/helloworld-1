@@ -341,10 +341,11 @@ func loadProviderStatusesDirs(dirs []string) []ProviderStatus {
 	return out
 }
 
-// dedupeProviderBackends 在单份 provider 文件内按名字去重：同名历史条目
-// 可能重复出现（旧离线记录在前、真实在线条目在后）。保留顺序稳定，只在
-// 同名时留质量分高者（同分后出现者胜，与概览聚合一致），避免离线历史条目
-// 把 discovery 卡与租约 overlay 的会话信号压成 0。
+// dedupeProviderBackends 在单份 provider 文件里去重：当前态与历史条目
+// 可能混在同一个 backends 数组里（旧离线记录在前、真实在线条目在后）。
+// 身份键优先 instance_id（实例 UUID），只有旧数据缺少 instance_id 时才
+// 回退到小写 name；保留顺序稳定，冲突时留质量分高者（同分后出现者胜）。
+// 同一实例改名不会重复成两张卡；不同实例即使暂时重名也各自保留。
 func dedupeProviderBackends(backends []ProviderBackendStatus) []ProviderBackendStatus {
 	if len(backends) < 2 {
 		return backends
@@ -352,7 +353,7 @@ func dedupeProviderBackends(backends []ProviderBackendStatus) []ProviderBackendS
 	out := make([]ProviderBackendStatus, 0, len(backends))
 	idx := make(map[string]int, len(backends))
 	for _, b := range backends {
-		key := strings.ToLower(strings.TrimSpace(b.Name))
+		key := providerBackendDedupeKey(b)
 		if key == "" {
 			out = append(out, b)
 			continue
@@ -367,6 +368,29 @@ func dedupeProviderBackends(backends []ProviderBackendStatus) []ProviderBackendS
 		out = append(out, b)
 	}
 	return out
+}
+
+// providerBackendDedupeKey 是实例身份键：有 instance_id 用 UUID，绝不先按
+// name 合并；缺 UUID 的历史行才回退 name。
+func providerBackendDedupeKey(b ProviderBackendStatus) string {
+	if id := strings.ToLower(strings.TrimSpace(b.InstanceID)); id != "" {
+		return "instance:" + id
+	}
+	if name := strings.ToLower(strings.TrimSpace(b.Name)); name != "" {
+		return "name:" + name
+	}
+	return ""
+}
+
+// CurrentBackends 返回该 provider 的当前态后端视图（已按 instance_id 去重）。
+// events 是历史流，不参与当前态；调用方需要历史时显式用 HistoryEvents。
+func (st ProviderStatus) CurrentBackends() []ProviderBackendStatus {
+	return append([]ProviderBackendStatus(nil), st.Backends...)
+}
+
+// HistoryEvents 返回生命周期历史事件副本（按原顺序，不改写当前态）。
+func (st ProviderStatus) HistoryEvents() []ProviderEvent {
+	return append([]ProviderEvent(nil), st.Events...)
 }
 
 // providerBackendScore 给同名 provider 条目打分：健康在线 > 离线，带

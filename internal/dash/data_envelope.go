@@ -1,0 +1,415 @@
+package dash
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"strings"
+)
+
+// 数据源聚合信封（DASH-DATA-ENVELOPE P0）。
+//
+// 四规则在这里落地：
+//   - 缺失 ≠ 0：每个期望数据源都必须有显式 status；缺失是 no_data，读/解析
+//     失败是 error，只有真正观测到才是 ok。调用方不得把缺失源的数值字段
+//     当成可信的 0。
+//   - 数字带新鲜度与口径：观测到的源带 updated_at/age_s（秒）与 scope；
+//     年龄未知时 age_s 省略而不是伪造 0。
+//   - 期望清单独立于观测：核心源清单是常量，未配置/缺失也照样输出信封；
+//     可选源是否 expected 只由 Config 决定，不取决于文件是否碰巧存在。
+//   - 去重靠实例 UUID 不靠 name：provider-status/概览去重均优先 instance_id。
+const (
+	DataSourceStatusOK     = "ok"
+	DataSourceStatusNoData = "no_data"
+	DataSourceStatusError  = "error"
+)
+
+// DataSourceEnvelope 是单个数据源的聚合信封。
+type DataSourceEnvelope struct {
+	Source    string `json:"source"`
+	Label     string `json:"label,omitempty"`
+	Expected  bool   `json:"expected"`
+	Observed  bool   `json:"observed"`
+	Status    string `json:"status"` // ok | no_data | error
+	UpdatedAt int64  `json:"updated_at,omitempty"`
+	AgeS      *int64 `json:"age_s,omitempty"`
+	Error     string `json:"error,omitempty"`
+	Scope     string `json:"scope"`
+	Detail    string `json:"detail,omitempty"`
+}
+
+// dataSourceAge 计算数据年龄（秒）。时间戳缺失/为未来值时返回 nil 或 0：
+//   - updatedAt <= 0 或 now <= 0：未知，返回 nil（不是 0）；
+//   - updatedAt > now：时钟偏差，钳到 0。
+func dataSourceAge(now, updatedAt int64) *int64 {
+	if now <= 0 || updatedAt <= 0 {
+		return nil
+	}
+	age := now - updatedAt
+	if age < 0 {
+		age = 0
+	}
+	return &age
+}
+
+func newDataSourceEnvelope(source, label, scope string, expected, observed bool,
+	updatedAt, now int64, err error, detail string) DataSourceEnvelope {
+	env := DataSourceEnvelope{
+		Source:   source,
+		Label:    label,
+		Expected: expected,
+		Observed: observed,
+		Scope:    scope,
+		Detail:   detail,
+	}
+	if updatedAt > 0 {
+		env.UpdatedAt = updatedAt
+		env.AgeS = dataSourceAge(now, updatedAt)
+	}
+	if err != nil {
+		env.Status = DataSourceStatusError
+		env.Error = err.Error()
+		return env
+	}
+	if !observed {
+		env.Status = DataSourceStatusNoData
+		return env
+	}
+	env.Status = DataSourceStatusOK
+	return env
+}
+
+func fileUpdatedAt(path string) int64 {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return 0
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0
+	}
+	return info.ModTime().Unix()
+}
+
+func latestUpdated(paths ...string) int64 {
+	var max int64
+	for _, p := range paths {
+		if ts := fileUpdatedAt(p); ts > max {
+			max = ts
+		}
+	}
+	return max
+}
+
+func copyDataSources(in []DataSourceEnvelope) []DataSourceEnvelope {
+	if in == nil {
+		return nil
+	}
+	out := make([]DataSourceEnvelope, len(in))
+	for i := range in {
+		out[i] = in[i]
+		if in[i].AgeS != nil {
+			v := *in[i].AgeS
+			out[i].AgeS = &v
+		}
+	}
+	return out
+}
+
+// fileSourceEnvelope 统一处理“文件型数据源”：不存在=no_data，其它 stat/读取
+// 错误=error，读取成功=ok；age 来自文件 mtime 或调用方给的业务时间戳。
+func fileSourceEnvelope(source, label, scope, path string, expected bool, now int64,
+	readErr string, observed bool, updatedAt int64, detail string) DataSourceEnvelope {
+	path = strings.TrimSpace(path)
+	if !expected && path == "" {
+		return newDataSourceEnvelope(source, label, scope, false, false,
+			0, now, nil, detail)
+	}
+	if expected && path != "" {
+		if _, err := os.Stat(path); err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return newDataSourceEnvelope(source, label, scope, expected, false,
+					0, now, nil, "文件不存在: "+path)
+			}
+			return newDataSourceEnvelope(source, label, scope, expected, false,
+				0, now, fmt.Errorf("文件不可读: %w", err), path)
+		}
+	}
+	if readErr != "" {
+		return newDataSourceEnvelope(source, label, scope, expected, observed,
+			updatedAt, now, errors.New(readErr), detail)
+	}
+	if updatedAt <= 0 && path != "" {
+		updatedAt = fileUpdatedAt(path)
+	}
+	return newDataSourceEnvelope(source, label, scope, expected, observed,
+		updatedAt, now, nil, detail)
+}
+
+func providerStatusUpdatedAt(statuses []ProviderStatus) int64 {
+	var max int64
+	for _, st := range statuses {
+		ts := st.UpdatedAt
+		if ts <= 0 {
+			ts = fileUpdatedAt(st.Path)
+		}
+		if ts > max {
+			max = ts
+		}
+	}
+	return max
+}
+
+// buildDataSources 生成本轮采集的完整数据源信封清单。核心源固定输出，
+// 可选源按 Config 是否配置决定 expected；provider-status 与 three_pool 的
+// 每个实际源再各出一条明细信封。
+func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, relay *RelayState,
+	providers []ProviderStatus, threePool *ThreePoolState, probeCount int, now int64) []DataSourceEnvelope {
+
+	envs := make([]DataSourceEnvelope, 0, 24)
+	appendEnv := func(env DataSourceEnvelope) {
+		envs = append(envs, env)
+	}
+
+	// 1. router 探活（backends.json + 动态卡）。
+	appendEnv(newDataSourceEnvelope(
+		"backends_probe", "后端探活",
+		"router /v1/health 探活 + 本地画像；失败卡片不计入容量与会话，标 error/不完整而非 0",
+		true, true, now, now, nil,
+		fmt.Sprintf("本轮生成 %d 张卡（含动态租约/执行端/provider 卡）", probeCount),
+	))
+
+	// 2. provider-status discovery 聚合源。
+	{
+		observed := len(providers) > 0
+		updated := providerStatusUpdatedAt(providers)
+		detail := "未发现 provider-status/*.json"
+		if observed {
+			names := make([]string, 0, len(providers))
+			backends := 0
+			for _, st := range providers {
+				names = append(names, st.Provider)
+				backends += len(st.Backends)
+			}
+			detail = fmt.Sprintf("providers=%s backends=%d", strings.Join(names, ","), backends)
+			if updated == 0 {
+				updated = now
+			}
+		} else {
+			detail += "（目录: " + strings.Join(c.providerStatusDirsOf(), ", ") + "）"
+		}
+		appendEnv(newDataSourceEnvelope(
+			"provider_status", "provider 状态发现",
+			"provider-status/<provider>.json 冻结契约：backends 是当前态、events 是历史流；缺失=No Data，不按 0",
+			true, observed, updated, now, nil, detail,
+		))
+		for _, st := range providers {
+			updated := st.UpdatedAt
+			if updated <= 0 {
+				updated = fileUpdatedAt(st.Path)
+			}
+			if updated == 0 {
+				updated = now
+			}
+			appendEnv(newDataSourceEnvelope(
+				"provider_status."+strings.ToLower(st.Provider),
+				"provider:"+st.Provider,
+				"provider-status 单 provider 当前态（backends 去重按 instance_id，events 为历史不参与当前态）",
+				true, true, updated, now, nil,
+				fmt.Sprintf("kind=%s backends=%d events=%d path=%s",
+					st.Kind, len(st.Backends), len(st.Events), st.Path),
+			))
+		}
+	}
+
+	// 3. 会话 registry。
+	{
+		expected := strings.TrimSpace(c.cfg.SessionEventsPath) != ""
+		observed := out.SessionRegistry != nil && out.SessionRegistry.Known
+		detail := "未配置会话事件文件"
+		if expected {
+			detail = "事件文件不存在: " + c.cfg.SessionEventsPath
+			if out.SessionRegistry != nil {
+				detail = fmt.Sprintf("live=%d stale=%d", out.SessionRegistry.Live, out.SessionRegistry.Stale)
+			}
+		}
+		appendEnv(fileSourceEnvelope(
+			"session_registry", "会话 registry", overviewSessionScope,
+			c.cfg.SessionEventsPath, expected, now, out.EventsErr, observed,
+			0, detail,
+		))
+	}
+
+	// 4. 调度快照。
+	{
+		expected := strings.TrimSpace(c.cfg.SchedPolicyPath) != "" || strings.TrimSpace(c.cfg.LeasesPath) != ""
+		observed := schedState != nil
+		updated := latestUpdated(c.cfg.SchedPolicyPath, c.cfg.LeasesPath)
+		if observed && updated == 0 {
+			updated = now
+		}
+		detail := "未配置调度策略/租约文件"
+		if observed {
+			detail = fmt.Sprintf("leases=%d local_cli=%d max_local_cli=%d",
+				len(schedState.Leases), schedState.LocalCLI, schedState.MaxLocalCLI)
+		} else if expected {
+			detail = "调度状态不可用"
+		}
+		appendEnv(newDataSourceEnvelope(
+			"sched", "调度", "sched 策略 + 租约 + 本地水位只读快照",
+			expected, observed, updated, now, nil, detail,
+		))
+	}
+
+	// 5. relay。
+	{
+		expected := strings.TrimSpace(c.cfg.RelayControlPath) != "" || strings.TrimSpace(c.cfg.RelayStatusPath) != ""
+		observed := relay != nil && (relay.Reported || relay.Updated > 0)
+		var err error
+		updated := int64(0)
+		detail := "未配置 relay 控制/状态文件"
+		if relay != nil {
+			updated = relay.Updated
+			if updated == 0 {
+				updated = latestUpdated(relay.ControlPath, relay.StatusPath)
+			}
+			if updated == 0 && observed {
+				updated = now
+			}
+			detail = fmt.Sprintf("reported=%t groups=%d stale=%t", relay.Reported, len(relay.Groups), relay.Stale)
+			if relay.Error != "" {
+				err = errors.New(relay.Error)
+			} else if expected && !observed {
+				detail = "relay 状态文件尚未上报"
+			}
+		}
+		appendEnv(newDataSourceEnvelope(
+			"relay", "Relay", "relay 控制文件（期望）与状态文件（实际）合并视图；缺失/过期显式标记",
+			expected, observed, updated, now, err, detail,
+		))
+	}
+
+	// 6. 三池供给（+ 每源明细信封）。
+	{
+		observed := threePool != nil && (len(threePool.Sources) > 0 || len(threePool.Residents) > 0)
+		var err error
+		var updated int64
+		detail := "三池供给源为空"
+		if threePool != nil {
+			for _, src := range append(append([]SupplySource{}, threePool.Sources...), threePool.Residents...) {
+				ts := src.Updated
+				if ts <= 0 {
+					ts = fileUpdatedAt(src.Path)
+				}
+				if ts > updated {
+					updated = ts
+				}
+			}
+			if updated == 0 && observed && !threePool.Stale {
+				updated = now
+			}
+			detail = fmt.Sprintf("sources=%d residents=%d leases=%d stale=%t",
+				len(threePool.Sources), len(threePool.Residents), len(threePool.Leases), threePool.Stale)
+			if threePool.Error != "" {
+				err = errors.New(threePool.Error)
+			}
+		}
+		appendEnv(newDataSourceEnvelope(
+			"three_pool", "三池供给", "leased/resident 供给源状态文件只读观测；missing/empty=No Data，invalid=Error",
+			true, observed, updated, now, err, detail,
+		))
+		if threePool != nil {
+			all := make([]SupplySource, 0, len(threePool.Sources)+len(threePool.Residents))
+			all = append(all, threePool.Sources...)
+			all = append(all, threePool.Residents...)
+			for _, src := range all {
+				state := strings.ToLower(strings.TrimSpace(src.State))
+				obs := state == "observed"
+				upd := src.Updated
+				if upd <= 0 {
+					upd = fileUpdatedAt(src.Path)
+				}
+				if upd == 0 && obs && !threePool.Stale {
+					upd = now
+				}
+				var srcErr error
+				if state == "invalid" {
+					msg := src.Error
+					if msg == "" {
+						msg = "供给源格式无效"
+					}
+					srcErr = errors.New(msg)
+				} else if state != "missing" && state != "empty" && src.Error != "" {
+					srcErr = errors.New(src.Error)
+				}
+				label := src.Name
+				if label == "" {
+					label = src.Key
+				}
+				appendEnv(newDataSourceEnvelope(
+					"three_pool."+src.Key, label,
+					"three_pool SupplySource（租约/状态文件只读观测）",
+					true, obs, upd, now, srcErr,
+					fmt.Sprintf("state=%s total=%d serviceable=%d path=%s",
+						src.State, src.Total, src.Serviceable, src.Path),
+				))
+			}
+		}
+	}
+
+	// 7. heavy-queue。
+	{
+		expected := strings.TrimSpace(c.cfg.QueuePath) != ""
+		observed := out.Queue.Available
+		readErr := out.Queue.Err
+		if out.Queue.Missing {
+			readErr = ""
+		}
+		appendEnv(fileSourceEnvelope(
+			"queue", "任务队列", "heavy-queue 状态文件只读视图；缺失=No Data，解析/IO 错误=Error",
+			c.cfg.QueuePath, expected, now, readErr, observed, 0,
+			fmt.Sprintf("running=%d queued=%d", out.Queue.RunningN, out.Queue.QueuedN),
+		))
+	}
+
+	// 8. task 历史。
+	{
+		expected := strings.TrimSpace(c.cfg.TasksPath) != ""
+		observed := expected && out.TasksErr == ""
+		appendEnv(fileSourceEnvelope(
+			"tasks", "任务历史", "tasklog JSONL 最近 N 条只读视图",
+			c.cfg.TasksPath, expected, now, out.TasksErr, observed, 0,
+			fmt.Sprintf("records=%d", len(out.Tasks)),
+		))
+	}
+
+	// 9. exec FIFO 队列。
+	{
+		expected := strings.TrimSpace(c.cfg.ExecQueuePath) != ""
+		observed := expected && out.ExecQueueErr == ""
+		appendEnv(fileSourceEnvelope(
+			"exec_queue", "执行队列", "taskqueue FIFO 票据文件只读快照",
+			c.cfg.ExecQueuePath, expected, now, out.ExecQueueErr, observed, 0,
+			fmt.Sprintf("tickets=%d", len(out.ExecQueue)),
+		))
+	}
+
+	// 10. lane 持久队列。
+	{
+		expected := strings.TrimSpace(c.cfg.LaneQueuePath) != ""
+		observed := expected && out.LaneQueueErr == ""
+		appendEnv(fileSourceEnvelope(
+			"lane_queue", "Lane 队列", "lanequeue SQLite 只读视图",
+			c.cfg.LaneQueuePath, expected, now, out.LaneQueueErr, observed, 0,
+			fmt.Sprintf("tickets=%d", func() int {
+				if out.LaneQueue == nil {
+					return 0
+				}
+				return len(out.LaneQueue.Tickets)
+			}()),
+		))
+	}
+
+	return envs
+}

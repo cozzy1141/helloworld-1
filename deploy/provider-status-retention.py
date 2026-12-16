@@ -1,13 +1,15 @@
 #!/usr/bin/python3
 """Provider-status retention governor.
 
-Prunes only historical arrays inside provider-status JSON files:
+Separates provider-status current state from history and prunes only history:
   * events older than --retention-days (and caps the array at --max-events)
-  * duplicate backend rows (same name, keeps the best row)
+  * duplicate backend rows in the current-state array (same instance_id UUID,
+    falling back to same name only for legacy rows without instance_id; keeps
+    the best row)
 
 Dry-run is the default; --apply rewrites files atomically. Symlinks are never
 followed, files changed while being inspected are skipped, and current state
-outside events/backends is preserved.
+outside events/backends is preserved byte-for-byte in meaning.
 """
 import argparse
 import json
@@ -160,6 +162,19 @@ def backend_score(backend):
     return score
 
 
+def backend_identity(backend):
+    """Dedupe key: instance UUID first, legacy name fallback only when UUID absent."""
+    if not isinstance(backend, dict):
+        return ""
+    instance_id = str(backend.get("instance_id") or "").strip().lower()
+    if instance_id:
+        return "instance:" + instance_id
+    name = str(backend.get("name") or "").strip().lower()
+    if name:
+        return "name:" + name
+    return ""
+
+
 def dedupe_backends(backends):
     if not isinstance(backends, list) or len(backends) < 2:
         return backends, 0
@@ -167,17 +182,17 @@ def dedupe_backends(backends):
     index = {}
     dropped = 0
     for backend in backends:
-        name = str(backend.get("name") or "").strip().lower() if isinstance(backend, dict) else ""
-        if not name:
+        key = backend_identity(backend)
+        if not key:
             out.append(backend)
             continue
-        if name in index:
-            pos = index[name]
+        if key in index:
+            pos = index[key]
             if backend_score(backend) >= backend_score(out[pos]):
                 out[pos] = backend
             dropped += 1
             continue
-        index[name] = len(out)
+        index[key] = len(out)
         out.append(backend)
     return out, dropped
 

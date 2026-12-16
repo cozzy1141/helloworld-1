@@ -269,6 +269,9 @@ type Snapshot struct {
 	Overview *OverviewSummary `json:"overview,omitempty"`
 	// SessionRegistry 是 sessions.jsonl 连接态归并出的 live session 对账结果。
 	SessionRegistry *SessionRegistry `json:"session_registry,omitempty"`
+	// DataSources 是每个采集数据源的聚合信封（status/age/error/口径）；
+	// 期望清单独立于观测固定输出，缺失显式 no_data，读取失败显式 error。
+	DataSources []DataSourceEnvelope `json:"data_sources,omitempty"`
 }
 
 // SchedState 是面板用的调度快照。
@@ -590,6 +593,7 @@ func (c *Collector) Snapshot() Snapshot {
 		LaneQueueErr:    c.snap.LaneQueueErr,
 		Sessions:        append([]sessionlog.Session{}, c.snap.Sessions...),
 		SessionRegistry: cloneSessionRegistry(c.snap.SessionRegistry),
+		DataSources:     copyDataSources(c.snap.DataSources),
 		Tasks:           append([]tasklog.Record{}, c.snap.Tasks...),
 		Failures:        append([]sessionlog.Event{}, c.snap.Failures...),
 		Backends:        make([]Backend, len(c.snap.Backends)),
@@ -687,6 +691,8 @@ func (c *Collector) Snapshot() Snapshot {
 		Registry:                 c.snap.SessionRegistry,
 		Providers:                c.snap.Providers,
 		CheckColabProviderSource: true,
+		DataSources:              c.snap.DataSources,
+		Now:                      out.TS,
 	})
 	return out
 }
@@ -978,6 +984,10 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 			out.LaneQueue = view
 		}
 	}
+
+	// 聚合数据源信封：期望清单固定，缺失=no_data / 读取失败=error，
+	// 并带 age/口径；放在快照与概览上供接口与页面显式降级。
+	out.DataSources = c.buildDataSources(&out, schedState, relayState, providerStatuses, out.ThreePool, len(out.Backends), out.TS)
 
 	c.mu.Lock()
 	for i := range out.Backends {

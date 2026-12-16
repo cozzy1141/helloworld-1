@@ -108,6 +108,54 @@ class ProviderStatusRetentionTests(unittest.TestCase):
         self.assertTrue(out[1]["health_ok"])
         self.assertEqual(len(out), 3)
 
+
+    def test_dedupe_backends_uses_instance_uuid_not_name(self):
+        backends = [
+            {"name": "old-label", "instance_id": "uuid-1", "state": "offline",
+             "health_ok": False},
+            {"name": "new-label", "instance_id": "UUID-1", "state": "online",
+             "health_ok": True, "sessions": {"active": 1, "max": 4}},
+            # Same display name but different instance UUIDs are distinct instances.
+            {"name": "shared", "instance_id": "uuid-2", "state": "online",
+             "health_ok": True},
+            {"name": "SHARED", "instance_id": "uuid-3", "state": "online",
+             "health_ok": True},
+        ]
+        out, dropped = PSR.dedupe_backends(backends)
+        self.assertEqual(dropped, 1)
+        self.assertEqual([b["name"] for b in out], ["new-label", "shared", "SHARED"])
+        self.assertTrue(out[0]["health_ok"])
+        self.assertEqual(out[0]["instance_id"], "UUID-1")
+
+    def test_current_state_is_preserved_while_history_is_pruned(self):
+        path = os.path.join(self.root, "bridge.json")
+        write_json(path, {
+            "provider": "bridge",
+            "kind": "resident",
+            "updated_at": int(NOW),
+            "backends": [{
+                "name": "box-1", "instance_id": "uuid-9", "state": "healthy",
+                "health_ok": True, "sessions": {"active": 1, "max": 2},
+            }],
+            "events": [
+                {"ts": NOW - 30 * 86400, "event": "onboard"},
+                {"ts": NOW - 60, "event": "health"},
+            ],
+        })
+        summary, _ = self.run_retention(apply=True)
+        self.assertEqual(summary["events_pruned"], 1)
+        self.assertEqual(summary["backends_pruned"], 0)
+        doc = read_json(path)
+        # Current state is not rewritten or folded into history.
+        self.assertEqual(doc["provider"], "bridge")
+        self.assertEqual(doc["kind"], "resident")
+        self.assertEqual(doc["updated_at"], int(NOW))
+        self.assertEqual(len(doc["backends"]), 1)
+        self.assertEqual(doc["backends"][0]["instance_id"], "uuid-9")
+        self.assertEqual(doc["backends"][0]["sessions"], {"active": 1, "max": 2})
+        # History array only keeps the fresh event.
+        self.assertEqual([e["event"] for e in doc["events"]], ["health"])
+
     def test_dry_run_never_writes(self):
         path = os.path.join(self.root, "bridge.json")
         write_json(path, {"events": [{"ts": NOW - 20 * 86400}]})
