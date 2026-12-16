@@ -32,9 +32,9 @@ type LaneQueueStats struct {
 	OldestQueuedAt int64 `json:"oldest_queued_at,omitempty"`
 }
 
-// UpsertLaneTicket mirrors a legacy lanequeue row into the unified DB. It is
-// idempotent on ticket_id and refuses to move a row backwards in time, so a
-// repeated import (or a delayed shadow write) cannot regress a newer state.
+// UpsertLaneTicket writes only legacy mirror rows. A snapshot replaces the
+// whole row only if its (epoch, updated_at) is newer. A high wall timestamp
+// on an old epoch cannot overwrite a newer attempt's state or ownership.
 func (s *Store) UpsertLaneTicket(ctx context.Context, in LaneTicket) (LaneTicket, error) {
 	if s.degraded != "" {
 		return LaneTicket{}, fmt.Errorf("bridgedb: degraded: %s", s.degraded)
@@ -53,8 +53,8 @@ func (s *Store) UpsertLaneTicket(ctx context.Context, in LaneTicket) (LaneTicket
 	if in.MaxAttempts <= 0 {
 		in.MaxAttempts = defaultMaxAttempts
 	}
-	if in.EstMB < 0 {
-		return LaneTicket{}, fmt.Errorf("%w: est_mb must be >= 0", ErrInvalid)
+	if in.EstMB < 0 || in.Epoch < 0 {
+		return LaneTicket{}, fmt.Errorf("%w: est_mb and epoch must be >= 0", ErrInvalid)
 	}
 	payload, err := normalizeJSON(in.PayloadJSON, maxLanePayloadBytes)
 	if err != nil {
@@ -80,10 +80,9 @@ func (s *Store) UpsertLaneTicket(ctx context.Context, in LaneTicket) (LaneTicket
 	}
 	defer tx.Rollback()
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO lane_queue(ticket_id,dispatch_id,lane_id,agent_type,working_dir,prompt_ref,payload_json,priority,est_mb,state,backend,owner_instance_id,claim_token_hash,attempts,epoch,max_attempts,enqueued_at,updated_at,not_before_at,expires_at,granted_at,lease_expires_at,dispatched_at,finished_at,last_error)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		INSERT INTO lane_queue(ticket_id,dispatch_id,lane_id,agent_type,working_dir,prompt_ref,payload_json,priority,est_mb,state,backend,owner_instance_id,claim_token_hash,attempts,epoch,max_attempts,enqueued_at,updated_at,not_before_at,expires_at,granted_at,lease_expires_at,dispatched_at,finished_at,last_error,authority)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(ticket_id) DO UPDATE SET
-			dispatch_id=excluded.dispatch_id,
 			lane_id=excluded.lane_id,
 			agent_type=excluded.agent_type,
 			working_dir=excluded.working_dir,
@@ -93,12 +92,11 @@ func (s *Store) UpsertLaneTicket(ctx context.Context, in LaneTicket) (LaneTicket
 			est_mb=excluded.est_mb,
 			state=excluded.state,
 			backend=excluded.backend,
-			owner_instance_id=CASE WHEN excluded.owner_instance_id='' THEN lane_queue.owner_instance_id ELSE excluded.owner_instance_id END,
-			claim_token_hash=CASE WHEN excluded.claim_token_hash='' THEN lane_queue.claim_token_hash ELSE excluded.claim_token_hash END,
+			owner_instance_id=excluded.owner_instance_id,
+			claim_token_hash=CASE WHEN excluded.epoch=lane_queue.epoch AND excluded.claim_token_hash=''
+			                     THEN lane_queue.claim_token_hash ELSE excluded.claim_token_hash END,
 			attempts=excluded.attempts,
-				-- Fencing epoch only advances: a stale mirror/upsert must never
-			-- rewind epoch and un-fence a newer attempt.
-				epoch=MAX(lane_queue.epoch, excluded.epoch),
+			epoch=excluded.epoch,
 			max_attempts=excluded.max_attempts,
 			enqueued_at=excluded.enqueued_at,
 			updated_at=excluded.updated_at,
@@ -109,13 +107,15 @@ func (s *Store) UpsertLaneTicket(ctx context.Context, in LaneTicket) (LaneTicket
 			dispatched_at=excluded.dispatched_at,
 			finished_at=excluded.finished_at,
 			last_error=excluded.last_error
-		WHERE excluded.updated_at >= lane_queue.updated_at`,
+		WHERE lane_queue.authority=excluded.authority AND lane_queue.dispatch_id=excluded.dispatch_id
+		  AND (excluded.epoch > lane_queue.epoch OR
+		      (excluded.epoch=lane_queue.epoch AND excluded.updated_at > lane_queue.updated_at))`,
 		in.TicketID, in.DispatchID, in.LaneID, in.AgentType, in.WorkingDir,
 		in.PromptRef, payload, in.Priority, in.EstMB, in.State, in.Backend,
 		in.OwnerInstanceID, claimHash, in.Attempts, in.Epoch, in.MaxAttempts,
 		in.EnqueuedAt, in.UpdatedAt, in.NotBeforeAt, in.ExpiresAt,
 		in.GrantedAt, in.LeaseExpiresAt, in.DispatchedAt, in.FinishedAt,
-		in.LastError)
+		in.LastError, LaneAuthorityLegacyMirror)
 	if err != nil {
 		return LaneTicket{}, fmt.Errorf("bridgedb: upsert lane ticket: %w", err)
 	}
@@ -123,6 +123,9 @@ func (s *Store) UpsertLaneTicket(ctx context.Context, in LaneTicket) (LaneTicket
 		`SELECT `+laneTicketCols+` FROM lane_queue WHERE ticket_id=?`, in.TicketID))
 	if err != nil {
 		return LaneTicket{}, err
+	}
+	if t.Authority != LaneAuthorityLegacyMirror || t.DispatchID != in.DispatchID {
+		return LaneTicket{}, fmt.Errorf("%w: lane snapshot conflicts with row authority or dispatch identity", ErrConflict)
 	}
 	if err := tx.Commit(); err != nil {
 		return LaneTicket{}, fmt.Errorf("bridgedb: commit lane upsert: %w", err)

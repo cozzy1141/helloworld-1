@@ -36,7 +36,7 @@ const (
 	sqliteBusyTimeoutMS = 5000
 	sqliteReadBusyTOMS  = 2000
 	// CurrentSchemaVersion is the largest migration this binary understands.
-	CurrentSchemaVersion = 3
+	CurrentSchemaVersion = 4
 
 	defaultLaneTTL       = 45 * time.Minute
 	defaultGrantLease    = 2 * time.Minute
@@ -655,10 +655,18 @@ func (s *Store) QueryEvents(ctx context.Context, q EventQuery) ([]Event, error) 
 	return out, nil
 }
 
-// LaneTicket is one lane_queue row.
+const (
+	LaneAuthorityNative       = "native"
+	LaneAuthorityLegacyMirror = "legacy_mirror"
+)
+
+// LaneTicket is one lane_queue row. Only tickets enqueued natively in this
+// DB can be claimed here. Legacy mirrors and pre-v4 unclassified rows are
+// views, not an alternate admission authority.
 type LaneTicket struct {
 	TicketID        string `json:"ticket_id"`
 	DispatchID      string `json:"dispatch_id"`
+	Authority       string `json:"authority"`
 	LaneID          string `json:"lane_id,omitempty"`
 	AgentType       string `json:"agent_type,omitempty"`
 	WorkingDir      string `json:"working_dir,omitempty"`
@@ -701,7 +709,7 @@ type LaneEnqueueInput struct {
 	NotBeforeMS int64
 }
 
-const laneTicketCols = `ticket_id,dispatch_id,lane_id,agent_type,working_dir,prompt_ref,payload_json,priority,est_mb,state,backend,owner_instance_id,claim_token_hash,attempts,epoch,max_attempts,enqueued_at,updated_at,not_before_at,expires_at,granted_at,lease_expires_at,dispatched_at,finished_at,last_error`
+const laneTicketCols = `ticket_id,dispatch_id,lane_id,agent_type,working_dir,prompt_ref,payload_json,priority,est_mb,state,backend,owner_instance_id,claim_token_hash,attempts,epoch,max_attempts,enqueued_at,updated_at,not_before_at,expires_at,granted_at,lease_expires_at,dispatched_at,finished_at,last_error,authority`
 
 func scanLaneTicket(row interface{ Scan(...any) error }) (LaneTicket, error) {
 	var t LaneTicket
@@ -711,7 +719,7 @@ func scanLaneTicket(row interface{ Scan(...any) error }) (LaneTicket, error) {
 		&t.State, &t.Backend, &t.OwnerInstanceID, &claimHash, &t.Attempts, &t.Epoch,
 		&t.MaxAttempts, &t.EnqueuedAt, &t.UpdatedAt, &t.NotBeforeAt,
 		&t.ExpiresAt, &t.GrantedAt, &t.LeaseExpiresAt, &t.DispatchedAt,
-		&t.FinishedAt, &t.LastError)
+		&t.FinishedAt, &t.LastError, &t.Authority)
 	if errors.Is(err, sql.ErrNoRows) {
 		return LaneTicket{}, ErrNotFound
 	}
@@ -762,6 +770,9 @@ func (s *Store) EnqueueLane(ctx context.Context, in LaneEnqueueInput) (ticket La
 	existing, scanErr := scanLaneTicket(tx.QueryRowContext(ctx,
 		`SELECT `+laneTicketCols+` FROM lane_queue WHERE dispatch_id=?`, in.DispatchID))
 	if scanErr == nil {
+		if existing.Authority != LaneAuthorityNative {
+			return LaneTicket{}, false, fmt.Errorf("%w: dispatch_id is not native to this queue", ErrConflict)
+		}
 		if err := tx.Commit(); err != nil {
 			return LaneTicket{}, false, err
 		}
@@ -771,11 +782,11 @@ func (s *Store) EnqueueLane(ctx context.Context, in LaneEnqueueInput) (ticket La
 		return LaneTicket{}, false, scanErr
 	}
 	_, err = tx.ExecContext(ctx,
-		`INSERT INTO lane_queue(ticket_id,dispatch_id,lane_id,agent_type,working_dir,prompt_ref,payload_json,priority,est_mb,state,max_attempts,enqueued_at,updated_at,not_before_at,expires_at)
-		 VALUES(?,?,?,?,?,?,?,?,?,'queued',?,?,?,?,?)`,
+		`INSERT INTO lane_queue(ticket_id,dispatch_id,lane_id,agent_type,working_dir,prompt_ref,payload_json,priority,est_mb,state,max_attempts,enqueued_at,updated_at,not_before_at,expires_at,authority)
+		 VALUES(?,?,?,?,?,?,?,?,?,'queued',?,?,?,?,?,?)`,
 		ticketID, in.DispatchID, in.LaneID, in.AgentType, in.WorkingDir,
 		in.PromptRef, payload, in.Priority, in.EstMB, in.MaxAttempts,
-		now, now, in.NotBeforeMS, expiresAt)
+		now, now, in.NotBeforeMS, expiresAt, LaneAuthorityNative)
 	if err != nil {
 		return LaneTicket{}, false, fmt.Errorf("bridgedb: enqueue lane ticket: %w", err)
 	}
@@ -809,8 +820,9 @@ func (s *Store) ClaimLane(ctx context.Context, ownerInstanceID string, leaseTTL 
 	defer tx.Rollback()
 	t, err := scanLaneTicket(tx.QueryRowContext(ctx,
 		`SELECT `+laneTicketCols+` FROM lane_queue
-		 WHERE state='queued' AND (not_before_at=0 OR not_before_at<=?) AND (expires_at=0 OR expires_at>?)
-		 ORDER BY priority DESC, enqueued_at ASC, ticket_id ASC LIMIT 1`, now, now))
+		 WHERE authority=? AND state='queued' AND epoch<9223372036854775807
+		 AND (not_before_at=0 OR not_before_at<=?) AND (expires_at=0 OR expires_at>?)
+		 ORDER BY priority DESC, enqueued_at ASC, ticket_id ASC LIMIT 1`, LaneAuthorityNative, now, now))
 	if errors.Is(err, ErrNotFound) {
 		return LaneTicket{}, ErrNoTicket
 	}
@@ -821,8 +833,8 @@ func (s *Store) ClaimLane(ctx context.Context, ownerInstanceID string, leaseTTL 
 	leaseExpires := now + leaseTTL.Milliseconds()
 	res, err := tx.ExecContext(ctx,
 		`UPDATE lane_queue SET state='granted',owner_instance_id=?,claim_token_hash=?,attempts=attempts+1,epoch=epoch+1,granted_at=?,lease_expires_at=?,updated_at=?
-		 WHERE ticket_id=? AND state='queued'`,
-		ownerInstanceID, tokenHash(token), now, leaseExpires, now, t.TicketID)
+		 WHERE ticket_id=? AND authority=? AND state='queued' AND epoch=?`,
+		ownerInstanceID, tokenHash(token), now, leaseExpires, now, t.TicketID, LaneAuthorityNative, t.Epoch)
 	if err != nil {
 		return LaneTicket{}, fmt.Errorf("bridgedb: claim lane ticket: %w", err)
 	}
@@ -855,9 +867,21 @@ func ValidateAttemptEpoch(current, presented int64) error {
 	return nil
 }
 
+func nativeLaneEpochTx(ctx context.Context, tx *sql.Tx, ticketID string) (int64, error) {
+	var epoch int64
+	err := tx.QueryRowContext(ctx, `SELECT epoch FROM lane_queue WHERE ticket_id=? AND authority=?`, ticketID, LaneAuthorityNative).Scan(&epoch)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrConflict
+	}
+	if err != nil {
+		return 0, fmt.Errorf("bridgedb: read lane epoch: %w", err)
+	}
+	return epoch, nil
+}
+
 func (s *Store) currentLaneEpoch(ctx context.Context, ticketID string) (int64, error) {
 	var epoch int64
-	err := s.db.QueryRowContext(ctx, `SELECT epoch FROM lane_queue WHERE ticket_id=?`, ticketID).Scan(&epoch)
+	err := s.db.QueryRowContext(ctx, `SELECT epoch FROM lane_queue WHERE ticket_id=? AND authority=?`, ticketID, LaneAuthorityNative).Scan(&epoch)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, ErrConflict
 	}
@@ -896,20 +920,17 @@ func (s *Store) HeartbeatLaneFenced(ctx context.Context, ticketID, claimToken st
 		return fmt.Errorf("bridgedb: begin heartbeat lane ticket: %w", err)
 	}
 	defer tx.Rollback()
-	var current int64
-	if err := tx.QueryRowContext(ctx, `SELECT epoch FROM lane_queue WHERE ticket_id=?`, ticketID).Scan(&current); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrConflict
-		}
-		return fmt.Errorf("bridgedb: read lane epoch: %w", err)
+	current, err := nativeLaneEpochTx(ctx, tx, ticketID)
+	if err != nil {
+		return err
 	}
 	if err := ValidateAttemptEpoch(current, epoch); err != nil {
 		return err
 	}
 	res, err := tx.ExecContext(ctx,
 		`UPDATE lane_queue SET lease_expires_at=?, updated_at=?
-		 WHERE ticket_id=? AND state='granted' AND claim_token_hash=? AND lease_expires_at>=? AND epoch=?`,
-		now+ttl.Milliseconds(), now, ticketID, tokenHash(claimToken), now, epoch)
+		 WHERE ticket_id=? AND authority=? AND state='granted' AND claim_token_hash=? AND lease_expires_at>? AND epoch=?`,
+		now+ttl.Milliseconds(), now, ticketID, LaneAuthorityNative, tokenHash(claimToken), now, epoch)
 	if err != nil {
 		return fmt.Errorf("bridgedb: heartbeat lane ticket: %w", err)
 	}
@@ -955,20 +976,17 @@ func (s *Store) CompleteLaneFenced(ctx context.Context, ticketID, claimToken str
 		return fmt.Errorf("bridgedb: begin complete lane ticket: %w", err)
 	}
 	defer tx.Rollback()
-	var current int64
-	if err := tx.QueryRowContext(ctx, `SELECT epoch FROM lane_queue WHERE ticket_id=?`, ticketID).Scan(&current); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrConflict
-		}
-		return fmt.Errorf("bridgedb: read lane epoch: %w", err)
+	current, err := nativeLaneEpochTx(ctx, tx, ticketID)
+	if err != nil {
+		return err
 	}
 	if err := ValidateAttemptEpoch(current, epoch); err != nil {
 		return err
 	}
 	res, err := tx.ExecContext(ctx,
 		`UPDATE lane_queue SET state=?, finished_at=?, last_error=?, updated_at=?
-		 WHERE ticket_id=? AND claim_token_hash=? AND state IN ('granted','dispatched') AND epoch=?`,
-		state, now, lastError, now, ticketID, tokenHash(claimToken), epoch)
+		 WHERE ticket_id=? AND authority=? AND claim_token_hash=? AND state IN ('granted','dispatched') AND epoch=?`,
+		state, now, lastError, now, ticketID, LaneAuthorityNative, tokenHash(claimToken), epoch)
 	if err != nil {
 		return fmt.Errorf("bridgedb: complete lane ticket: %w", err)
 	}
