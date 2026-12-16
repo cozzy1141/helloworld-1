@@ -14,18 +14,33 @@ supervisor crons (and tests) share one interpretation:
   * duplicate seq (two files with the same seq) => keep the first, warn;
   * missing seq inside [1, max] => gap warning (a lost event);
   * unseen cursor lives in <lane_dir>/.keeper-seen.json (opt-in --commit);
-  * a `done` event is only a claim: it is downgraded to `unknown` when the
-    branch/commit fields are missing, and to `blocked` when tasks.jsonl has an
-    error_code / non-zero exit for the event's trace. Facts still come from
-    git ls-remote, receipts and tasks.jsonl — never from the summary text.
+  * a `done` event is only a claim: the writer (codeg-mcp-workspace.py)
+    refuses `done` without branch+commit+marker or with a commit that does
+    not look like a pushed head (7-40 hex, format only); this reader applies
+    the same gate to legacy/manual files and downgrades them to `unknown`.
+    `blocked` when tasks.jsonl has an error_code / non-zero exit for the
+    event's trace. Facts still come from git ls-remote, receipts and
+    tasks.jsonl — never from the summary text.
+  * settlement backfill: when a lane pushed its branch but turn_end ended
+    without a `done` inbox event, write one idempotently with
+    `--backfill-done` (same lane+commit done is deduped, no second file):
+
+        python3 deploy/lane_inbox.py --backfill-done --lane <lane_id> \
+            --done-branch <pushed branch> --done-commit <pushed head sha> \
+            --done-marker <DONE marker> [--summary ...] [--external-id ...]
+            [--trace ...]
+
+    (Or re-call lane_notify(kind='done', ...) with the same fields.)
 
 CLI:
 
     python3 deploy/lane_inbox.py                     # JSON report, no writes
     python3 deploy/lane_inbox.py --commit            # advance seen cursors
     python3 deploy/lane_inbox.py --lane my-lane --json
+    python3 deploy/lane_inbox.py --backfill-done ... # idempotent done补写
 """
 import argparse
+import fcntl
 import json
 import os
 import re
@@ -34,6 +49,9 @@ import time
 
 EVENT_RE = re.compile(r"^(\d+)-([a-z]+)-(\d{8}T\d{6}Z)\.json$")
 KINDS = ("start", "milestone", "done", "blocked")
+# done 门（与 codeg-mcp-workspace.py 保持同口径）：只做格式校验，不做网络。
+COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}$")
+LANE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 SEEN_FILE = ".keeper-seen.json"
 
 DEFAULT_ROOT = os.path.join(os.path.expanduser("~"), ".local", "state",
@@ -166,6 +184,32 @@ def load_tasks(path):
     return idx
 
 
+def validate_done_fields(branch, commit, marker):
+    """Problems with a done event's branch/commit/marker ([] == ok).
+
+    Format-only: branch/marker non-empty (branch without whitespace or a
+    leading '-') and commit looks like a pushed head (7-40 hex chars).
+    No network access; keeper still verifies with git ls-remote.
+    """
+    problems = []
+    branch = "" if branch is None else str(branch).strip()
+    if not branch:
+        problems.append("branch is required (non-empty)")
+    elif re.search(r"[\s\x00-\x1f\x7f]", branch) or branch.startswith("-"):
+        problems.append("branch %r is not a plausible ref name" % branch)
+    marker = "" if marker is None else str(marker).strip()
+    if not marker:
+        problems.append("marker is required (non-empty)")
+    commit_s = "" if commit is None else str(commit).strip().lower()
+    if not commit_s:
+        problems.append("commit is required (non-empty)")
+    elif not COMMIT_RE.match(commit_s):
+        problems.append(
+            "commit %r must look like a pushed head sha (7-40 hex chars)"
+            % (str(commit).strip(),))
+    return problems
+
+
 def classify(event, tasks=None):
     """Return (decision, reason). decision: board|done|blocked|unknown."""
     kind = event.get("kind")
@@ -178,8 +222,11 @@ def classify(event, tasks=None):
         return "unknown", "unknown kind %r" % (kind,)
     branch = event.get("branch") or ""
     commit = event.get("commit") or ""
-    if not branch or not commit:
-        return "unknown", "done event lacks branch/commit; verify with git ls-remote"
+    problems = validate_done_fields(branch, commit, event.get("marker") or "")
+    if problems:
+        return "unknown", ("done event lacks/invalid fields (%s); "
+                            "verify with git ls-remote"
+                            % "; ".join(problems))
     trace = event.get("trace") or ""
     rec = tasks.get(trace) if trace else None
     if rec:
@@ -245,6 +292,116 @@ def scan(root=None, lanes=None, tasks_path=None, commit=False):
     return report
 
 
+def _atomic_write_json(path, payload):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, sort_keys=True)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def write_done(root=None, lane_id=None, branch=None, commit=None, marker=None,
+               summary="", external_id="", trace="", seq=None):
+    """Idempotently补写 one `done` event (settlement-side backfill interface).
+
+    For lanes that pushed their branch but whose turn_end ended without a
+    done inbox event. Validates branch+commit+marker (format only, no
+    network) and raises ValueError with a readable message — writing
+    nothing — on any problem. Same lane+commit done already present =>
+    returns the existing event with dedup=True and writes nothing new.
+    Returns {ok, lane_id, seq, kind, path, dedup, ...}.
+    """
+    root = root or DEFAULT_ROOT
+    lane_id = str(lane_id or "").strip()
+    if not LANE_ID_RE.match(lane_id):
+        raise ValueError("invalid lane_id %r (must match %s)"
+                         % (lane_id, LANE_ID_RE.pattern))
+    branch = str(branch or "").strip()
+    marker = str(marker or "").strip()
+    commit = str(commit or "").strip().lower()
+    problems = validate_done_fields(branch, commit, marker)
+    if problems:
+        raise ValueError(
+            "done requires branch+commit+marker (commit must look like a "
+            "pushed head: 7-40 hex chars; format check only, no ls-remote): "
+            + "; ".join(problems)
+            + ". Nothing written; push the branch, then backfill with "
+              "--lane %s --done-branch <pushed branch> "
+              "--done-commit <pushed head sha> --done-marker <marker>."
+              % lane_id)
+    if seq is not None:
+        try:
+            seq = int(seq)
+        except (TypeError, ValueError):
+            raise ValueError("seq must be an integer >= 1")
+        if seq < 1:
+            raise ValueError("seq must be an integer >= 1")
+    lane_dir = os.path.join(root, lane_id)
+    os.makedirs(lane_dir, mode=0o700, exist_ok=True)
+    if os.path.islink(lane_dir) or os.path.realpath(lane_dir) != os.path.join(
+            os.path.realpath(root), lane_id):
+        raise ValueError("lane dir escapes inbox root (symlink/not a dir): %s"
+                         % lane_id)
+    try:
+        lock_fd = os.open(os.path.join(lane_dir, ".lock"),
+                          os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError as exc:
+        raise ValueError("unsafe lock file for %s: %s" % (lane_id, exc))
+    try:
+        with os.fdopen(lock_fd, "a+") as lockf:
+            fcntl.flock(lockf.fileno(), fcntl.LOCK_EX)
+            try:
+                if os.path.islink(lane_dir) or os.path.realpath(lane_dir) != os.path.join(
+                        os.path.realpath(root), lane_id):
+                    raise ValueError(
+                        "lane dir escapes inbox root (symlink): %s" % lane_id)
+                info = load_lane(root, lane_id)
+                for event in info["events"]:
+                    if (event.get("kind") == "done"
+                            and str(event.get("commit") or "").strip().lower() == commit):
+                        return {"ok": True, "lane_id": lane_id,
+                                "external_id": event.get("external_id") or "",
+                                "seq": event["seq"], "kind": "done",
+                                "path": event["_path"], "dedup": True,
+                                "dedup_reason": "same lane+commit done already recorded"}
+                taken = {e["seq"] for e in info["events"]}
+                if seq is None or seq in taken:
+                    seq = (max(taken) if taken else 0) + 1
+                now = time.time()
+                ts_compact = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now))
+                path = os.path.join(lane_dir, "%d-done-%s.json" % (seq, ts_compact))
+                payload = {
+                    "v": 1,
+                    "lane_id": lane_id,
+                    "external_id": (str(external_id or "").strip()
+                                    or lane_id),
+                    "seq": seq,
+                    "kind": "done",
+                    "marker": marker,
+                    "summary": str(summary or "")[:4000],
+                    "summary_truncated": len(str(summary or "")) > 4000,
+                    "trace": str(trace or "").strip(),
+                    "branch": branch,
+                    "commit": commit,
+                    "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+                    "ts_compact": ts_compact,
+                    "host": os.uname().nodename,
+                }
+                _atomic_write_json(path, payload)
+                return {"ok": True, "lane_id": lane_id,
+                        "external_id": payload["external_id"],
+                        "seq": seq, "kind": "done", "path": path,
+                        "dedup": False}
+            finally:
+                fcntl.flock(lockf.fileno(), fcntl.LOCK_UN)
+    except ValueError:
+        raise
+    except OSError as exc:
+        raise ValueError("unsafe lock file for %s: %s" % (lane_id, exc))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--root", default=DEFAULT_ROOT)
@@ -253,7 +410,36 @@ def main(argv=None):
     ap.add_argument("--commit", action="store_true",
                     help="advance .keeper-seen.json cursors")
     ap.add_argument("--json", action="store_true", default=True)
+    ap.add_argument("--backfill-done", action="store_true",
+                    help="idempotently write a done event for --lane "
+                         "(settlement backfill); requires --branch/--commit/--marker")
+    # NB: --commit 已被占用（advance seen cursors），故补写参数带 done- 前缀。
+    ap.add_argument("--done-branch", default="")
+    ap.add_argument("--done-commit", default="")
+    ap.add_argument("--done-marker", default="")
+    ap.add_argument("--summary", default="")
+    ap.add_argument("--external-id", default="")
+    ap.add_argument("--trace", default="")
+    ap.add_argument("--seq", type=int, default=None)
     args = ap.parse_args(argv)
+    if args.backfill_done:
+        if not args.lane or len(args.lane) != 1:
+            sys.stderr.write("lane_inbox: --backfill-done requires exactly "
+                             "one --lane <lane_id>\n")
+            return 2
+        try:
+            result = write_done(args.root, lane_id=args.lane[0],
+                                branch=args.done_branch,
+                                commit=args.done_commit,
+                                marker=args.done_marker, summary=args.summary,
+                                external_id=args.external_id,
+                                trace=args.trace, seq=args.seq)
+        except ValueError as exc:
+            sys.stdout.write(json.dumps(
+                {"ok": False, "error": str(exc)}, ensure_ascii=False) + "\n")
+            return 2
+        sys.stdout.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+        return 0
     report = scan(args.root, args.lane, args.tasks, args.commit)
     sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     return 0

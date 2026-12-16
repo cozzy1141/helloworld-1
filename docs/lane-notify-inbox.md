@@ -59,11 +59,15 @@
 
 ## 3. 去重与幂等
 
-* 去重键：`(lane_id, external_id, seq)`。
+* 去重键：`(lane_id, external_id, seq)`；`done` 另有补写去重键
+  `(lane_id, kind=done, commit)`（commit 比较大小写不敏感）。
 * 工具收到显式 `seq`（重试场景）时：
   * 同 `external_id` ⇒ **原地覆盖同一文件**，返回 `"dedup": true`，不新增事件；
   * 不同 `external_id` ⇒ 该序号已被占用，工具分配 `max(seq)+1`，绝不覆盖；
 * 不给 `seq` ⇒ 自动分配 `max(seq)+1`。
+* `done` 不给 `seq`（结算侧补写时常已不知 seq/external_id）：同 lane 已有同
+  `commit` 的 `done` ⇒ 复用那一份（原地覆盖），返回 `dedup: true` +
+  `dedup_reason: "same lane+commit done already recorded"`，不新增文件、不占限流配额。
 * 读者侧同样按 `(external_id, seq)` 去重：同一 seq 出现两个文件时只取排序第一个，
   其余记 `duplicate-seq` 告警，**不重复处理**。
 
@@ -81,14 +85,48 @@
 |---|---|---|
 | `start` | lane 开工，声明分支/任务 | 更新看板；登记 `external_id` |
 | `milestone` | 阶段进展 | 更新看板；不需要验分支 |
-| `done` | lane 自报完成（**claim**） | **先验**：`branch`+`commit` 必须存在；`trace` 对应 `tasks.jsonl` 不能有 `error_code`/非零 `exit_code`；再用 `git ls-remote` + 收据确认分支真的在 origin。任一步失败 ⇒ 按 `blocked/unknown` 处理 |
+| `done` | lane 自报完成（**claim**） | **写时门**：`lane_notify` 对 `branch`+`commit`+`marker` 非空、`commit` 形似已推 head（7–40 位 hex，**只做格式校验、不做网络 ls-remote**）才落盘，缺字段拒写并返回可读错误；**读时门**：读者对存量/手工文件同口径校验，不过 ⇒ `unknown`。再验：`trace` 对应 `tasks.jsonl` 不能有 `error_code`/非零 `exit_code`；最后用 `git ls-remote` + 收据确认分支真的在 origin。任一步失败 ⇒ 按 `blocked/unknown` 处理 |
 | `blocked` | lane 自报阻塞 | 立刻回报；附原因摘要，事实仍看 `tasks.jsonl`/转录 |
 
-`done` 的三重降级规则（参考读者已实现）：
+`done` 的降级规则（写时拒写 + 参考读者已实现）：
 
-1. 缺 `branch` 或 `commit` ⇒ `unknown`（不是 done）；
+0. 写时：缺 `branch`/`commit`/`marker` 或 `commit` 不是 7–40 位 hex ⇒
+   `lane_notify` 直接拒写（`isError`，错误文本点名缺/坏字段），一字不落；
+1. 读时（存量/手工文件）：缺 `branch`/`commit`/`marker` 或 `commit` 格式不对 ⇒
+   `unknown`（不是 done），`reason` 点名坏字段；
 2. `tasks.jsonl`（按 `trace` 取最后一条）有 `error_code` ⇒ `blocked`；
 3. `tasks.jsonl` 的 `phase=end` 且 `exit_code` 非 0 ⇒ `blocked`。
+
+### 5.1 结算侧补写 done（turn_end 漏写时）
+
+背景：多路 lane 已推分支但结算 `turn_end` 时没有 `done` inbox 事件，keeper 只能靠
+转录 + `ls-remote` 对账。补写是**幂等**的——同 lane 同 commit 重复补写只保留一份：
+
+首选（MCP 工具还在时）：
+
+```text
+lane_notify(kind="done", lane_id="<lane_id>",
+            branch="<已推分支>",          # 先 ls-remote 核到 head
+            commit="<该分支 head sha，7-40 位 hex>",
+            marker="<结尾 marker>", summary="<已推 origin/<branch> @ <sha>>",
+            external_id="<session id，可选>", trace="<BRIDGE_TRACE_ID，可选>")
+# seq 可省略：同 lane 同 commit 已有 done 时返回 dedup=true，不新增文件。
+```
+
+工具不可用时（控制面直写，同一套校验/命名/去重，锁内完成）：
+
+```bash
+python3 deploy/lane_inbox.py --backfill-done --lane <lane_id> \
+    --done-branch <已推分支> --done-commit <已推 head sha> \
+    --done-marker <结尾 marker> [--summary ...] [--external-id ...] [--trace ...]
+# 成功：JSON {"ok": true, "seq": N, "path": ".../<seq>-done-<ts>.json", "dedup": false}
+# 重复补写（同 lane 同 commit，大小写不敏感）：同上但 dedup=true、seq/path 不变。
+# 缺字段/坏 commit：JSON {"ok": false, "error": "done requires ..."}，退出码 2，一字不落。
+# 注：--commit 已占用为「推进 keeper 游标」，故补写参数带 done- 前缀。
+```
+
+补写仍只是 claim：keeper 必须照第 5 节用 `git ls-remote` 核分支 head == `commit`
+后才认 done。别在分支推成功前补写（格式校验拦不住「sha 形似但未推送」）。
 
 > 防伪造：inbox 只是**线索**。lane 能写控制面文件，也能写假摘要；因此任何
 > “完成/阻塞”事实都以分支、收据（`receipts.jsonl`）、`tasks.jsonl` 为准。
@@ -123,6 +161,8 @@
 
 `lane_id` 与 `external_id` 建议直接用任务书里的 lane id 和 codeg session id；
 `trace` 用 `BRIDGE_TRACE_ID`，这样读者能把它和 `tasks.jsonl` 对上。
+对 `done`：`branch`/`commit`（已推 head 的 sha）/`marker` 三者必填，缺一会被
+工具拒写（见 5.1 补写路径）。
 
 ### 7.1 lane 身份来源（核实结论）
 
