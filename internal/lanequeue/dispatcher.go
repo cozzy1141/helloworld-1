@@ -661,6 +661,18 @@ func (e *Engine) tick(ctx context.Context, requireTrigger bool) (TickResult, err
 		if ctx.Err() != nil {
 			break
 		}
+		// Re-check the pause switch on every iteration: an operator pause
+		// landing mid-tick (between slow endpoint dispatches) must stop new
+		// claims in this tick, not only at the next one. The in-flight ticket
+		// that triggered the pause is already dispatched and stays counted.
+		pauseNow, err := e.Store.Paused(ctx)
+		if err != nil {
+			return res, err
+		}
+		if pauseNow.Paused {
+			res.Paused = true
+			break
+		}
 		active, err := e.Store.ActiveSlots(ctx)
 		if err != nil {
 			return res, err
