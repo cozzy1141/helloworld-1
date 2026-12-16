@@ -61,12 +61,16 @@ func TestAuditSanitizePatterns(t *testing.T) {
 		"ghp_0123456789abcdefghijklmnopqrstuvwx",
 		"github_pat_11ABCDEFG0123456789_abcdefghijklmnop",
 		"sk-abcdefghijklmnopqrstuv",
+		"cnb_0123456789abcdef0123456789abcdef",
 		"https://x-access-token:deadbeef@github.com/o/r",
 	}
 	for _, c := range cases {
 		if got := Sanitize("prefix " + c + " suffix"); strings.Contains(got, c) {
 			t.Fatalf("Sanitize left %q in %q", c, got)
 		}
+	}
+	if got := Sanitize("cnb_0123456789abcdef0123456789abcdef"); got != "cnb_[redacted]" {
+		t.Fatalf("CNB token prefix not preserved: %q", got)
 	}
 	if got := Sanitize("plain detail repo=acme/demo ref=refs/heads/fix/x"); got != "plain detail repo=acme/demo ref=refs/heads/fix/x" {
 		t.Fatalf("Sanitize mangled a clean string: %q", got)

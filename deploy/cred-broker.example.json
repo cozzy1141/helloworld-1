@@ -22,6 +22,12 @@
       "key_ref": "git/github"
     },
     {
+      "name": "git/cnb",
+      "upstream": "https://cnb.cool",
+      "username": "cnb",
+      "key_ref": "git/cnb"
+    },
+    {
       "name": "ai/test",
       "kind": "ai",
       "upstream": "http://127.0.0.1:18899",

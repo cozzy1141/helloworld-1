@@ -30,11 +30,15 @@ main:
       runner:
         cpus: 2
       # CNB 官方：非新建分支的 push 支持 ifModify（对比 before/after）。
-      # 只列影响镜像的路径；.cnb.yml 自身变更需触发以验证流水线改动。
+      # 影响镜像的路径 + 纯文档提交（docs/reports，避免文档变更静默跳过 main 验证）；
+      # .cnb.yml 自身变更需触发以验证流水线改动。
       ifModify:
         - "deploy/**"
         - "cmd/**"
         - "internal/**"
+        - "scripts/**"
+        - "docs/**"
+        - "reports/**"
         - "go.mod"
         - "go.sum"
         - ".cnb.yml"
@@ -106,7 +110,9 @@ main:
         - "cmd/**"
         - "internal/**"
         - "deploy/windows/**"
-        - "scripts/build-windows.sh"
+        - "scripts/**"
+        - "docs/**"
+        - "reports/**"
         - "go.mod"
         - "go.sum"
         - ".cnb.yml"
@@ -154,9 +160,13 @@ main:
         - "deploy/**"
         - "cmd/**"
         - "internal/**"
+        - "scripts/**"
+        - "docs/**"
+        - "reports/**"
         - "go.mod"
         - "go.sum"
         - ".github/workflows/docker.yml"
+        - ".cnb.yml"
       services:
         - docker
       docker:
