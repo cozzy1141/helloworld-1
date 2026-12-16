@@ -542,8 +542,16 @@ CREATE TABLE IF NOT EXISTS advisory_locks (
 CREATE INDEX IF NOT EXISTS idx_advisory_locks_expires ON advisory_locks(expires_at);
 `
 
+// migrationV2 adds the per-ticket fencing epoch used by phase-1 attempt
+// fencing. Existing rows default to 0 and receive epoch=1 on their next claim;
+// schemaV1 stays byte-identical so deployed databases keep their checksum.
+const migrationV2 = `
+ALTER TABLE lane_queue ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0;
+`
+
 var migrations = []migration{
 	{Version: 1, Name: "initial_unified_schema", SQL: schemaV1},
+	{Version: 2, Name: "lane_queue_attempt_epoch", SQL: migrationV2},
 }
 
 const schemaMigrationsSQL = `

@@ -2,6 +2,7 @@ package lanequeue
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -85,6 +86,116 @@ func TestEnqueueDedupDepthAndView(t *testing.T) {
 	}
 	if view.Tickets[0].DispatchID != "d-b" {
 		t.Fatalf("view order = %s, want d-b", view.Tickets[0].DispatchID)
+	}
+}
+
+func TestAttemptEpochFencingRejectsOldAllowsCurrent(t *testing.T) {
+	s, _ := testStore(t, 4)
+	ctx := context.Background()
+	enq := enqueueTest(t, s, "epoch-ticket", 1)
+	if err := ValidateAttemptEpoch(1, 0); !errors.Is(err, ErrStaleEpoch) {
+		t.Fatalf("ValidateAttemptEpoch(1,0) err=%v want ErrStaleEpoch", err)
+	}
+	if err := ValidateAttemptEpoch(1, 1); err != nil {
+		t.Fatalf("ValidateAttemptEpoch(1,1) err=%v", err)
+	}
+	a1, err := s.ClaimTicket(ctx, enq.Ticket.TicketID)
+	if err != nil || a1 == nil {
+		t.Fatalf("claim 1: ticket=%+v err=%v", a1, err)
+	}
+	if a1.Attempts != 1 || a1.Epoch != 1 {
+		t.Fatalf("claim 1 = attempts:%d epoch:%d, want 1/1", a1.Attempts, a1.Epoch)
+	}
+	// Requeue with the captured epoch 1, then let attempt 2 claim epoch 2.
+	if _, err := s.RequeueFenced(ctx, a1.TicketID, a1.Epoch, "retry after transient", 0, false); err != nil {
+		t.Fatalf("requeue epoch 1: %v", err)
+	}
+	a2, err := s.ClaimTicket(ctx, enq.Ticket.TicketID)
+	if err != nil || a2 == nil {
+		t.Fatalf("claim 2: ticket=%+v err=%v", a2, err)
+	}
+	if a2.Attempts != 2 || a2.Epoch != 2 {
+		t.Fatalf("claim 2 = attempts:%d epoch:%d, want 2/2", a2.Attempts, a2.Epoch)
+	}
+
+	// Old epoch writes are rejected on every fenced transition.
+	if _, err := s.MarkDispatchedFenced(ctx, a2.TicketID, a1.Epoch, "b", "ext", "old"); !errors.Is(err, ErrStaleEpoch) {
+		t.Fatalf("old epoch mark dispatched err=%v want ErrStaleEpoch", err)
+	}
+	if _, err := s.RequeueFenced(ctx, a2.TicketID, a1.Epoch, "old requeue", 0, false); !errors.Is(err, ErrStaleEpoch) {
+		t.Fatalf("old epoch requeue err=%v want ErrStaleEpoch", err)
+	}
+	if _, err := s.CompleteFenced(ctx, a2.TicketID, a1.Epoch, "old complete"); !errors.Is(err, ErrStaleEpoch) {
+		t.Fatalf("old epoch complete err=%v want ErrStaleEpoch", err)
+	}
+
+	// Current epoch is allowed to mark dispatched and complete.
+	dispatched, err := s.MarkDispatchedFenced(ctx, a2.TicketID, a2.Epoch, "backend-a", "ext-2", "current")
+	if err != nil {
+		t.Fatalf("current epoch mark dispatched: %v", err)
+	}
+	if dispatched.State != StateDispatched || dispatched.Epoch != 2 {
+		t.Fatalf("dispatched=%+v", dispatched)
+	}
+	if _, err := s.CompleteFenced(ctx, a2.TicketID, a1.Epoch, "stale complete after dispatch"); !errors.Is(err, ErrStaleEpoch) {
+		t.Fatalf("old epoch complete after dispatch err=%v want ErrStaleEpoch", err)
+	}
+	done, err := s.CompleteFenced(ctx, a2.TicketID, a2.Epoch, "current complete")
+	if err != nil {
+		t.Fatalf("current epoch complete: %v", err)
+	}
+	if done.State != StateCompleted || done.Epoch != 2 {
+		t.Fatalf("completed=%+v", done)
+	}
+}
+
+func TestOpenMigratesLegacyTicketsWithoutEpoch(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "legacy.db")
+	ledger := filepath.Join(dir, "dispatches.jsonl")
+	s, err := Open(Options{Path: path, MaxDepth: 4, LedgerPath: ledger})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Enqueue(context.Background(), EnqueueRequest{
+		DispatchID: "legacy-ticket", AgentType: "pi", WorkingDir: "/work/x", Prompt: "p", TTL: time.Hour,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := sql.Open("sqlite", sqliteDSN(path, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`ALTER TABLE tickets DROP COLUMN epoch`); err != nil {
+		t.Fatalf("simulate pre-fencing schema: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Read-only dash must still open the pre-migration DB, reporting epoch=0.
+	view, err := ReadView(path, 10)
+	if err != nil {
+		t.Fatalf("ReadView legacy schema: %v", err)
+	}
+	if len(view.Tickets) != 1 || view.Tickets[0].Epoch != 0 {
+		t.Fatalf("legacy view tickets=%+v", view.Tickets)
+	}
+	// Open migrates forward, then the first claim allocates epoch 1.
+	s2, err := Open(Options{Path: path, MaxDepth: 4, LedgerPath: ledger})
+	if err != nil {
+		t.Fatalf("reopen legacy db: %v", err)
+	}
+	defer s2.Close()
+	ctx := context.Background()
+	t1, err := s2.ClaimNext(ctx)
+	if err != nil || t1 == nil {
+		t.Fatalf("claim migrated ticket=%+v err=%v", t1, err)
+	}
+	if t1.Epoch != 1 || t1.Attempts != 1 {
+		t.Fatalf("migrated claim attempts=%d epoch=%d, want 1/1", t1.Attempts, t1.Epoch)
 	}
 }
 
