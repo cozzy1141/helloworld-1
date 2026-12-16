@@ -1883,6 +1883,17 @@ func (r *acpRunner) runTakeover(tio sessionclient.TakeoverIO, initLine, mcpServe
 	if initTimeout <= 0 {
 		return fmt.Errorf("initialize: 加载预算已耗尽")
 	}
+	rewritten := r.takeoverMCP(mcpServers)
+	body, err := buildSessionLoadParams(sid, r.cfg.remoteCwd, rewritten)
+	if err != nil {
+		return err
+	}
+	// 先过迁移 MCP 门再写任何报文：目标租约 wrapper 缺失/不可执行，或
+	// 捕到的清单里丢了 codeg-mcp（lane_notify 提供方）时，必须在这里显式
+	// 失败，不能先 initialize/session/load 出一个工具集残缺的会话。
+	if err := r.mcpTakeoverGate(sessionNewLineWithMCPServers(rewritten)); err != nil {
+		return fmt.Errorf("MCP takeover not ready: %w", err)
+	}
 	if err := tio.WriteLine(initLine); err != nil {
 		return fmt.Errorf("initialize 写入失败: %w", err)
 	}
@@ -1891,10 +1902,6 @@ func (r *acpRunner) runTakeover(tio sessionclient.TakeoverIO, initLine, mcpServe
 	}
 	if err := tio.WriteLine([]byte(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)); err != nil {
 		return fmt.Errorf("notifications/initialized 写入失败: %w", err)
-	}
-	body, err := buildSessionLoadParams(sid, r.cfg.remoteCwd, r.takeoverMCP(mcpServers))
-	if err != nil {
-		return err
 	}
 	loadLeft := time.Until(deadline)
 	if loadLeft <= 0 {

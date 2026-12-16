@@ -179,6 +179,131 @@ func TestTakeoverMCPWithoutEffKeepsEntries(t *testing.T) {
 	}
 }
 
+// (2c) 回归：目标租约 wrapper 缺失/不可执行时，迁移接管必须在写 initialize
+// 之前 fail-closed，而不是先建出一个没有 lane_notify 的会话（5268/5461 类）。
+func TestRunTakeoverFailsClosedWhenTunnelWrapperMissing(t *testing.T) {
+	t.Setenv(mcpReadyGateEnv, "")
+	r := newMCPRunner(t, "/usr/local/bin/codeg-mcp")
+	r.f.mcpTunnel = true
+	r.cfg.agent = "pi"
+	r.cfg.remoteCwd = "/work/proj"
+	fe := &fakeGateExec{wrapperExit: 1}
+	r.mcpExecOverride = fe.run
+	init := []byte(`{"jsonrpc":"2.0","id":"bridge-migrate-init","method":"initialize","params":{"protocolVersion":1}}`)
+	mcp := json.RawMessage(`[{"name":"codeg-mcp","command":"/usr/local/bin/codeg-mcp"}]`)
+	f := &fakeTakeover{}
+	err := r.runTakeover(f, init, mcp, "sid-1", "", 30*time.Second, nil)
+	if err == nil || !strings.Contains(err.Error(), "missing or not executable") {
+		t.Fatalf("wrapper 缺失应显式失败，err=%v", err)
+	}
+	if len(f.written()) != 0 {
+		t.Fatalf("就绪门失败前不得写 initialize/session/load，实得 %v", f.written())
+	}
+}
+
+// (2c2) 回归：ensureMCPTunnel 没给出有效 wrapper（例如 secret 缺失时旧
+// 行为返回空路径），迁移接管必须显式失败，不能把控制面拼写的 command
+// 原样发给没有 wrapper 的新租约。
+func TestRunTakeoverFailsClosedWhenTunnelNotEffective(t *testing.T) {
+	t.Setenv(mcpReadyGateEnv, "")
+	r := newMCPRunner(t, "")
+	r.f.mcpTunnel = true
+	r.cfg.agent = "pi"
+	r.cfg.remoteCwd = "/work/proj"
+	fe := &fakeGateExec{}
+	r.mcpExecOverride = fe.run
+	mcp := json.RawMessage(`[{"name":"codeg-mcp","command":"/usr/local/bin/codeg-mcp"}]`)
+	f := &fakeTakeover{}
+	err := r.runTakeover(f, nil, mcp, "sid-1", "", 30*time.Second, nil)
+	if err == nil || !strings.Contains(err.Error(), "not effective") {
+		t.Fatalf("无有效 wrapper 路径应显式失败，err=%v", err)
+	}
+	if len(f.written()) != 0 {
+		t.Fatalf("门失败前不得写报文，实得 %v", f.written())
+	}
+}
+
+// (2d) 回归：接管清单里没有 codeg-mcp（lane_notify 提供方）时，空清单和
+// 只有原生 server 两种形态都必须显式失败，不能靠 mcpReadyGate 的「无
+// wrapper 可探」放行成静默降级会话。
+func TestRunTakeoverFailsClosedWhenLaneNotifyProviderMissing(t *testing.T) {
+	t.Setenv(mcpReadyGateEnv, "")
+	for _, tc := range []struct {
+		name string
+		mcp  string
+	}{
+		{"empty", `[]`},
+		{"native-only", `[{"name":"native","command":"/work/bin/native-mcp"}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newMCPRunner(t, "/usr/local/bin/codeg-mcp")
+			r.f.mcpTunnel = true
+			r.cfg.agent = "pi"
+			r.cfg.remoteCwd = "/work/proj"
+			fe := &fakeGateExec{}
+			r.mcpExecOverride = fe.run
+			f := &fakeTakeover{}
+			err := r.runTakeover(f, nil, json.RawMessage(tc.mcp), "sid-1", "", 30*time.Second, nil)
+			if err == nil || !strings.Contains(err.Error(), "lane_notify") {
+				t.Fatalf("缺 codeg-mcp 应显式失败并说明 lane_notify，err=%v", err)
+			}
+			if len(f.written()) != 0 {
+				t.Fatalf("门失败前不得写报文，实得 %v", f.written())
+			}
+			if len(fe.calls) != 0 {
+				t.Fatalf("缺提供方时不应再探活其它 server：%+v", fe.calls)
+			}
+		})
+	}
+}
+
+// (2e) 正向回归：迁移接管把捕到的 codeg-mcp 改写到目标租约 wrapper 后，
+// 先探活再下发 session/load；清单里保留 codeg-mcp 且 command 指向新租约。
+func TestRunTakeoverProbesRewrittenWrapperBeforeLoad(t *testing.T) {
+	t.Setenv(mcpReadyGateEnv, "")
+	r := newMCPRunner(t, "/work/.bridge/bin/codeg-mcp")
+	r.f.mcpTunnel = true
+	r.cfg.agent = "pi"
+	r.cfg.remoteCwd = "/work/proj"
+	fe := &fakeGateExec{}
+	r.mcpExecOverride = fe.run
+	init := []byte(`{"jsonrpc":"2.0","id":"bridge-migrate-init","method":"initialize","params":{"protocolVersion":1}}`)
+	mcp := json.RawMessage(`[{"name":"codeg-mcp","command":"/usr/local/bin/codeg-mcp","args":["--token","tok12345"]}]`)
+	f := &fakeTakeover{replies: [][]byte{
+		[]byte(`{"jsonrpc":"2.0","id":"bridge-migrate-init","result":{"protocolVersion":1}}`),
+		[]byte(`{"jsonrpc":"2.0","id":"bridge-migrate-load","result":{}}`),
+	}}
+	if err := r.runTakeover(f, init, mcp, "sid-1", "", 30*time.Second, nil); err != nil {
+		t.Fatalf("wrapper 就绪时接管应成功：%v", err)
+	}
+	w := f.written()
+	if len(w) != 3 {
+		t.Fatalf("应写 initialize/initialized/load 三行，实得 %d: %v", len(w), w)
+	}
+	var load struct {
+		Params struct {
+			McpServers []map[string]any `json:"mcpServers"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal([]byte(w[2]), &load); err != nil {
+		t.Fatalf("session/load 报文不合法：%v\n%s", err, w[2])
+	}
+	cg := findServer(load.Params.McpServers, "codeg-mcp")
+	if cg == nil || cg["command"] != "/work/.bridge/bin/codeg-mcp" {
+		t.Fatalf("session/load 的 codeg-mcp 应指向目标租约 wrapper：%v", cg)
+	}
+	foundProbe := false
+	for _, c := range fe.calls {
+		joined := strings.Join(c.Argv, " ")
+		if strings.Contains(joined, "/work/.bridge/bin/codeg-mcp") && strings.Contains(joined, "base64 -d") {
+			foundProbe = true
+		}
+	}
+	if !foundProbe {
+		t.Fatalf("应在下发 session/load 前探活改写后的 wrapper：%+v", fe.calls)
+	}
+}
+
 // (2c) 对象形态 mcpServers 在接管时归一化为数组，而不是被丢成 []。
 func TestRewriteMCPServerListObjectShapeNormalizes(t *testing.T) {
 	raw := json.RawMessage(`{"codeg-mcp":{"command":"/home/collin/bin/codeg-mcp","args":["--config=/home/collin/x"]}}`)

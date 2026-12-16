@@ -499,14 +499,13 @@ func (r *acpRunner) runDeferredSession(ctx context.Context, c *client.Client, ar
 	if eff, _ := r.mcpWrapperEffective.Load().(string); eff != "" || len(r.mcpPathMap) > 0 {
 		in.mcpServers, _ = rewriteMCPServersValue(in.mcpServers, r.mcpPathMap, r.mcpCanonical, eff, r.logf)
 	}
-	// 延迟绑定前同样过 MCP 就绪门：wrapper/原生 server 不可用时显式拒绝
-	// 绑定，不能把会话降级成只有原生工具的会话。
-	if line := sessionNewLineWithMCPServers(in.mcpServers); len(line) > 0 {
-		if err := r.mcpReadyGate(line); err != nil {
-			r.logf("DISPATCH-DEFER-MCP-FAIL trace=%s to=%s err=%v", r.cfg.trace, backend, err)
-			return sessionclient.Result{Code: 255, ErrorCode: "mcp_tunnel_unavailable",
-				Reason: "MCP 隧道/服务未就绪，拒绝降级绑定: " + err.Error()}, false
-		}
+	// 延迟绑定前同样过迁移 MCP 门：wrapper/原生 server 不可用、或清单里
+	// 丢了 codeg-mcp（lane_notify 提供方）时显式拒绝绑定，不能把会话降级
+	// 成只有原生工具的会话。空清单也要过门，由门判断是否本应带 wrapper。
+	if err := r.mcpTakeoverGate(sessionNewLineWithMCPServers(in.mcpServers)); err != nil {
+		r.logf("DISPATCH-DEFER-MCP-FAIL trace=%s to=%s err=%v", r.cfg.trace, backend, err)
+		return sessionclient.Result{Code: 255, ErrorCode: "mcp_tunnel_unavailable",
+			Reason: "MCP 隧道/服务未就绪，拒绝降级绑定: " + err.Error()}, false
 	}
 	s := r.currentSyncer()
 	if s == nil {
