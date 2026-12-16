@@ -78,13 +78,14 @@ Content-Type: application/json
 tab（生成时 profile 选 `windows`），形如：
 
 ```powershell
-$ErrorActionPreference='Stop'; $env:BRIDGE_ENROLL_CODE='brg1_xxx'; $env:BRIDGE_ENROLL_SERVER='https://code.stickland.top'; $p=Join-Path $env:TEMP 'install-bridge.ps1'; Invoke-WebRequest 'https://code.stickland.top/dl/install-bridge.ps1' -OutFile $p -UseBasicParsing; & $p
+Set-ExecutionPolicy -Scope Process Bypass -Force; $ErrorActionPreference='Stop'; $env:BRIDGE_ENROLL_CODE='brg1_xxx'; $env:BRIDGE_ENROLL_SERVER='https://code.stickland.top'; $p=Join-Path $env:TEMP 'install-bridge.ps1'; Invoke-WebRequest 'https://github.com/stickland1101/bridge-release/releases/download/v0.1.0/install-bridge.ps1' -OutFile $p -UseBasicParsing; $s=((Invoke-WebRequest 'https://github.com/stickland1101/bridge-release/releases/download/v0.1.0/bridge-windows-amd64.exe.sha256' -UseBasicParsing).Content -split '\s+')[0]; & $p -DownloadUrl 'https://github.com/stickland1101/bridge-release/releases/download/v0.1.0/bridge-windows-amd64.exe' -Sha256 $s
 ```
 
-这一行做两件事：设置 `BRIDGE_ENROLL_CODE` / `BRIDGE_ENROLL_SERVER` 环境变量，
-然后从已验证镜像 `https://code.stickland.top/dl/` 下载并执行 `install-bridge.ps1`
-（脚本读取这两个变量，且默认也从同一镜像下载 `bridge-windows-<arch>.exe` 与
-同名 `.sha256`；等价于
+这一行做两件事：设置进程级 `ExecutionPolicy=Bypass` 与
+`BRIDGE_ENROLL_CODE` / `BRIDGE_ENROLL_SERVER` 环境变量，然后从公开仓
+`stickland1101/bridge-release` 的 v0.1.0 Release 下载并执行 `install-bridge.ps1`
+（显式传入 `bridge-windows-amd64.exe` 与同名 `.sha256` sidecar，`-Sha256`
+校验失败即中止；等价于
 `bridge.exe enroll -force` 的兑换/覆盖语义，但把 serve 安装/自启交给计划任务）。
 dash 在注册码绑定了 roots 时会再追加 `-Roots 'C:\work,C:\Windows\Temp'`，
 让 serve 的 `-roots` 与控制面策略完全一致（不追加时安装器默认把调用者的
@@ -94,8 +95,9 @@ dash 在注册码绑定了 roots 时会再追加 `-Roots 'C:\work,C:\Windows\Tem
 
 ```powershell
 $p = Join-Path $env:TEMP 'install-bridge.ps1'
-Invoke-WebRequest 'https://code.stickland.top/dl/install-bridge.ps1' -OutFile $p -UseBasicParsing
-& $p -EnrollCode 'brg1_xxx' -Server 'https://code.stickland.top'
+Invoke-WebRequest 'https://github.com/stickland1101/bridge-release/releases/download/v0.1.0/install-bridge.ps1' -OutFile $p -UseBasicParsing
+$s = ((Invoke-WebRequest 'https://github.com/stickland1101/bridge-release/releases/download/v0.1.0/bridge-windows-amd64.exe.sha256' -UseBasicParsing).Content -split '\s+')[0]
+& $p -EnrollCode 'brg1_xxx' -Server 'https://code.stickland.top' -DownloadUrl 'https://github.com/stickland1101/bridge-release/releases/download/v0.1.0/bridge-windows-amd64.exe' -Sha256 $s
 ```
 
 指定名称/根目录：
@@ -105,9 +107,9 @@ Invoke-WebRequest 'https://code.stickland.top/dl/install-bridge.ps1' -OutFile $p
      -Roots 'D:\work,C:\Windows\Temp'
 ```
 
-默认镜像 `https://code.stickland.top/dl/` 是 flat 资产地址（不带 release tag），
-`-Version` 仅在显式使用 release-style（`-ReleaseBase .../releases`）布局时生效；
-自定义 flat 镜像可用 `-ReleaseBase` 或 `-DownloadUrl`。
+仓库内安装器默认镜像 `https://code.stickland.top/dl/` 是 flat 资产地址（不带
+release tag），`-Version` 仅在显式使用 release-style（`-ReleaseBase .../releases`）
+布局时生效；自定义 flat 镜像可用 `-ReleaseBase` 或 `-DownloadUrl`。
 
 `install-bridge.ps1` 做的事：
 
@@ -250,19 +252,21 @@ WSL2/Docker。`fix/dash-enroll-windows-command-20261214` 把下面的集成做�
 2. 生成注册码对话框的 profile 下拉新增 `windows`；命令面板新增
    **Windows (PowerShell)** tab。profile=windows 时该 tab 排第一（默认选中），
    其它 profile 仍保持 linux/wsl2/docker 在前，Windows tab 殿后。
-3. 该 tab 就是 §4 的单行命令：导出 `BRIDGE_ENROLL_CODE` / `BRIDGE_ENROLL_SERVER`，
-   从已验证镜像 `https://code.stickland.top/dl/install-bridge.ps1` 下载并执行
-   `install-bridge.ps1`（在其中从同一镜像下载 `bridge.exe` + `.sha256`
-   校验、兑换、写 ACL token、注册 `bridge-serve` 计划任务并启动）。
+3. 该 tab 就是 §4 的单行命令：设置进程级 ExecutionPolicy=Bypass，导出
+   `BRIDGE_ENROLL_CODE` / `BRIDGE_ENROLL_SERVER`，从公开仓
+   `stickland1101/bridge-release` v0.1.0 Release 下载并执行 `install-bridge.ps1`，
+   并显式传入 `bridge-windows-amd64.exe` 与 `.sha256`（校验、兑换、写 ACL token、
+   注册 `bridge-serve` 计划任务并启动）。
    code/server/roots 按 PowerShell 单引号字面量双写转义；命令末尾按注册码绑定的
    roots 追加 `-Roots '<roots>'`；WSL2 tab 的 note 改为指向 Windows tab，不再写
    “不要在 PowerShell 执行”。
 4. 兑换响应继续包含 `register_path` / `connect_url` / `token`（可缺省
    `connect_url`，安装器回退为 `<Server>/v1/tunnel/register-windows`）。
 
-分发前提：镜像 `https://code.stickland.top/dl/` 必须按 §9 提供
-`install-bridge.ps1` 与 `bridge-windows-<arch>.exe` + `.sha256`，否则 Windows tab
-的第一跳（下载脚本）或脚本内下载会 404（仓库没有 GitHub release）。
+分发前提：公开仓 `stickland1101/bridge-release` 的 v0.1.0 Release 必须提供
+`install-bridge.ps1`、`bridge-windows-amd64.exe` 与同名 `.sha256`（匿名可下载），
+否则 Windows tab 的第一跳（下载脚本）或脚本内下载会 404。仓库内安装器默认镜像
+`https://code.stickland.top/dl/` 仍需按 §9 提供同一资产集作为备用分发口。
 
 ## 11. 测试矩阵（本 lane 实际做了什么）
 

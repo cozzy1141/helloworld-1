@@ -7,8 +7,10 @@
 - 公开 GHCR 镜像 `ghcr.io/stickland1101/bridge-{control,relay,executor}`
   （匿名拉取已核实 200；`bridge-lane` 故意不推、保持私有，属部署动作）。
 
-dash 的 Windows 安装命令实际指向已验证镜像 `code.stickland.top/dl`（flat
-布局，bfc99bc 起显式固定 amd64 + Bypass），公开仓是同一资产集的对外分发口。
+dash 的 Windows 安装命令指向公开仓 `stickland1101/bridge-release` 的 v0.1.0
+Release（`install-bridge.ps1` + 显式固定 `bridge-windows-amd64.exe` 与同名
+`.sha256`，含 `Set-ExecutionPolicy -Scope Process Bypass` 与 `-DownloadUrl/-Sha256`）；
+已验证镜像 `code.stickland.top/dl` 仍是仓库内安装器的默认源/备用镜像。
 
 ## 触发矩阵（现状核实后选型）
 
