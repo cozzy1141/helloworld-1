@@ -46,6 +46,22 @@ func TestUnifiedShadowMirrorPromptFreeAndFallback(t *testing.T) {
 	if err != nil || claim == nil {
 		t.Fatalf("ClaimTicket: %+v err=%v", claim, err)
 	}
+	// A backend failure can echo the prompt in free-form detail. Keep it
+	// only in the authority; the mirror and export must both omit it.
+	echo, err := s.RequeueFenced(ctx, claim.TicketID, claim.Epoch, "backend echoed: "+secretPrompt, 0, false)
+	if err != nil || !strings.Contains(echo.LastError, secretPrompt) {
+		t.Fatalf("legacy requeue: %+v err=%v", echo, err)
+	}
+	if got := UnifiedLaneTicketForExport(echo); got.LastError != "" || strings.Contains(got.PayloadJSON, secretPrompt) {
+		t.Fatalf("exported backend detail: %+v", got)
+	}
+	if row, err := s.unified.GetLaneTicket(ctx, claim.TicketID); err != nil || row.LastError != "" || row.State != StateQueued {
+		t.Fatalf("mirrored backend detail or wrong state: %+v err=%v", row, err)
+	}
+	claim, err = s.ClaimTicket(ctx, res.Ticket.TicketID)
+	if err != nil || claim == nil {
+		t.Fatalf("ClaimTicket retry: %+v err=%v", claim, err)
+	}
 	// Same wall-clock millisecond, then a clock regression. Snapshot order
 	// must still advance on each same-epoch transition.
 	marked, err := s.MarkDispatched(ctx, res.Ticket.TicketID, "http", "ext-1", "shadow detail")
@@ -77,10 +93,9 @@ func TestUnifiedShadowMirrorPromptFreeAndFallback(t *testing.T) {
 	if ut.TicketID != "ticket-unified-1" || ut.State != StateCompleted {
 		t.Fatalf("unified ticket = %+v", ut)
 	}
-	// Fencing epoch must survive the lanequeue -> unified mirror round trip
-	// (attempt-epoch-fencing v2): the single claim allocated epoch 1.
-	if ut.Epoch != 1 {
-		t.Fatalf("unified ticket epoch=%d want 1", ut.Epoch)
+	// Fencing epoch must survive the lanequeue -> unified mirror round trip.
+	if ut.Epoch != 2 {
+		t.Fatalf("unified ticket epoch=%d want 2", ut.Epoch)
 	}
 	if ut.Prompt != "" || ut.PromptRef != "prompt://ref/1" {
 		t.Fatalf("unified ticket prompt/ref = %q/%q", ut.Prompt, ut.PromptRef)
@@ -119,8 +134,8 @@ func TestUnifiedShadowMirrorPromptFreeAndFallback(t *testing.T) {
 		t.Fatalf("export tickets=%d events=%d", len(exp.Tickets), len(exp.Events))
 	}
 	exported := UnifiedLaneTicketForExport(exp.Tickets[0])
-	if exported.Epoch != 1 {
-		t.Fatalf("exported epoch=%d want 1", exported.Epoch)
+	if exported.Epoch != 2 {
+		t.Fatalf("exported epoch=%d want 2", exported.Epoch)
 	}
 	if strings.Contains(exported.PayloadJSON, secretPrompt) ||
 		!strings.Contains(exported.PayloadJSON, `"prompt_sha256"`) {

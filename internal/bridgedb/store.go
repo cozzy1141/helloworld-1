@@ -842,7 +842,12 @@ func (s *Store) ClaimLane(ctx context.Context, ownerInstanceID string, leaseTTL 
 	if err != nil {
 		return LaneTicket{}, err
 	}
-	token := newUUID()
+	// A claim secret is not an identity: do not use newUUID's time fallback.
+	var secret [32]byte
+	if _, err := rand.Read(secret[:]); err != nil {
+		return LaneTicket{}, fmt.Errorf("bridgedb: generate claim token: %w", err)
+	}
+	token := hex.EncodeToString(secret[:])
 	leaseExpires := now + leaseTTL.Milliseconds()
 	res, err := tx.ExecContext(ctx,
 		`UPDATE lane_queue SET state='granted',owner_instance_id=?,claim_token_hash=?,attempts=attempts+1,epoch=epoch+1,granted_at=?,lease_expires_at=?,updated_at=?

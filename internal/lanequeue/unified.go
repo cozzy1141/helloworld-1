@@ -5,8 +5,9 @@ package lanequeue
 // Writes are shadow mirrors: legacy SQLite commits first and remains
 // authoritative; a unified error is recorded/logged but never fails the queue
 // operation. Reads are explicit and fall back to ReadView on any error or
-// degraded schema. Prompts are never stored in the unified DB: only prompt_ref
-// plus a one-way SHA-256 is mirrored in payload_json.
+// degraded schema. The mapper omits the raw prompt and free-form error
+// detail (which may echo the prompt). It mirrors the trusted prompt_ref and
+// a one-way SHA-256 in payload_json.
 
 import (
 	"context"
@@ -54,7 +55,7 @@ func ticketToUnified(t Ticket) bridgedb.LaneTicket {
 		EnqueuedAt: t.EnqueuedAtMS, UpdatedAt: t.UpdatedAtMS,
 		NotBeforeAt: t.NextAttemptAtMS, ExpiresAt: t.DeadlineMS,
 		GrantedAt: t.GrantedAtMS, DispatchedAt: t.DispatchedAtMS,
-		FinishedAt: t.FinishedAtMS, LastError: t.LastError,
+		FinishedAt: t.FinishedAtMS,
 	}
 }
 
