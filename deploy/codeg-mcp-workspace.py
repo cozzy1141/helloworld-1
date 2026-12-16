@@ -900,9 +900,33 @@ def _find_socket_via_proc(orig, proc_root):
                 return cand, ("socket name drift: %s -> %s (sole "
                               "delegation socket in pid=%d root)"
                               % (orig, cand, pid))
+    # Phase 4: no codeg-server-looking pid (or its rootfs path was not
+    # visible). Scan every pid root's socket directory, accepting a sole
+    # unique delegation socket across roots. Ambiguous candidates are
+    # never guessed.
+    candidates = []
+    seen = set()
+    for pid in all_pids:
+        cand_dir = os.path.join(proc_root, str(pid), "root") + sock_dir
+        try:
+            names = [n for n in os.listdir(cand_dir) if base_pat.match(n)]
+        except OSError:
+            continue
+        for name in names:
+            cand = os.path.join(cand_dir, name)
+            if os.path.exists(cand) and cand not in seen:
+                seen.add(cand)
+                candidates.append(cand)
+    if len(candidates) == 1:
+        return candidates[0], ("socket name drift fallback: %s -> %s "
+                               "(sole delegation socket across %d pid roots)"
+                               % (orig, candidates[0], len(all_pids)))
     diag = ("orig=%s proc_root=%s codeg-server_pids=%s searched_pids=%d "
             "no candidate socket found" % (orig, proc_root, server_pids,
                                            len(all_pids)))
+    if len(candidates) > 1:
+        diag += " (ambiguous %d delegation sockets: %s)" % (
+            len(candidates), ", ".join(candidates))
     return None, diag
 
 
@@ -965,8 +989,9 @@ def _rewrite_socket_path_with_diagnostic(argv):
             diagnostics.append(diag)
             return cand
         log("socket-path not found via %s (%s); keeping %s: broker "
-            "tools (e.g. check_user_feedback) will fail with os error 2 "
-            "until the delegation socket is reachable from here"
+            "tools (check_user_feedback, get_session_info) will fail "
+            "with os error 2 until the delegation socket is reachable "
+            "from here"
             % (proc_root, diag, orig))
         diagnostics.append(diag)
         return orig
@@ -1009,10 +1034,11 @@ def _extract_socket_path(argv):
 # Tools served by the real codeg-mcp that round-trip to the codeg
 # delegation broker over --socket-path. When that socket is missing
 # they would otherwise surface only "broker round-trip failed: ...
-# (os error 2)" (check_user_feedback, 2026-12-15) with no hint which
-# path was searched. Proxy answers these locally with a clear error
-# (see broker_unavailable) instead of forwarding them.
-BROKER_TOOLS = frozenset({"check_user_feedback"})
+# (os error 2)" (check_user_feedback, 2026-12-15; get_session_info,
+# 2026-12-16) with no hint which path was searched. Proxy answers these
+# locally with a clear error (see broker_unavailable) instead of
+# forwarding them.
+BROKER_TOOLS = frozenset({"check_user_feedback", "get_session_info"})
 
 
 def broker_unavailable(name, socket_path, diagnostic=""):
@@ -1062,8 +1088,9 @@ class Proxy:
         child_argv = _strip_lane_feature(child_argv)
         # Logs itself when it rewrites (or fails to find) a socket path.
         child_argv, _sock_diags = _rewrite_socket_path_with_diagnostic(child_argv)
-        # Broker gate for check_user_feedback: remember the (possibly
-        # rewritten) socket path + why, checked again at call time.
+        # Broker gate for broker-backed tools (check_user_feedback,
+        # get_session_info): remember the (possibly rewritten) socket
+        # path + why, checked again at call time.
         self.broker_socket = _extract_socket_path(child_argv)
         self.broker_diag = "; ".join(_sock_diags)
         self.child = subprocess.Popen(

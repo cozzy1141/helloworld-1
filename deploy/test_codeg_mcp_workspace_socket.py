@@ -269,6 +269,101 @@ class SocketRewriteTest(unittest.TestCase):
         finally:
             srv.close()
 
+    def test_get_session_info_broker_gate_clear_error(self):
+        # GET-SESSION-INFO-1018: get_session_info also round-trips via the
+        # delegation broker socket; a missing socket must not be forwarded
+        # to codeg-mcp to fail with opaque os error 2.
+        self.assertIn("get_session_info", mod.BROKER_TOOLS)
+        missing = self.direct
+        self.assertFalse(os.path.exists(missing))
+        res = mod.broker_unavailable("get_session_info", missing,
+                                     "orig=%s no candidate" % missing)
+        self.assertIsNotNone(res)
+        self.assertTrue(res.get("isError"), res)
+        text = res["content"][0]["text"]
+        self.assertIn("get_session_info", text)
+        self.assertIn("broker socket unavailable", text)
+        self.assertIn(missing, text)
+        self.assertIn("os error 2", text)
+
+    def test_get_session_info_roundtrip_nonstandard_codeg_path(self):
+        # Real round-trip shape for get_session_info after socket rewrite:
+        # unrewritten path is ENOENT, rewritten path reaches a mock UDS
+        # broker and returns session JSON with no os error 2.
+        orig = "/tmp/gsi-%s.sock" % self.root.name
+        self.assertFalse(os.path.exists(orig))
+        cand = self._fake_pid(4242, "/opt/codeg/codeg-server",
+                              orig, create_socket=True)
+        Path(cand).unlink()
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(cand)
+        srv.listen(1)
+        srv.settimeout(10)
+        received = {}
+
+        def serve():
+            try:
+                conn, _ = srv.accept()
+                with conn:
+                    data = conn.recv(4096)
+                    received["req"] = data
+                    conn.sendall(b'{"session":{"id":5436,"state":"in_progress"}}\n')
+            except OSError as e:
+                received["err"] = e
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        try:
+            argv, _diags = mod._rewrite_socket_path_with_diagnostic(
+                ["--socket-path", orig])
+            self.assertEqual(argv, ["--socket-path", cand])
+            self.assertIsNone(mod.broker_unavailable(
+                "get_session_info", cand))
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                with self.assertRaises(FileNotFoundError) as cm:
+                    probe.connect(orig)
+            self.assertEqual(cm.exception.errno, 2)
+            client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            client.settimeout(10)
+            client.connect(cand)
+            with client:
+                client.sendall(b'{"method":"get_session_info"}\n')
+                reply = client.recv(4096)
+            t.join(timeout=10)
+            self.assertNotIn("err", received)
+            self.assertIn(b"get_session_info", received.get("req", b""))
+            self.assertNotIn(b"os error 2", reply)
+            self.assertEqual(json.loads(reply),
+                             {"session": {"id": 5436,
+                                          "state": "in_progress"}})
+        finally:
+            srv.close()
+
+    def test_socket_name_drift_any_pid_fallback_single_candidate(self):
+        # Phase-4 fallback: server pid is not identifiable at all, but
+        # exactly one delegation socket exists across all pid roots.
+        self.assertFalse(os.path.exists(self.direct))
+        pid_dir = self.proc / "777"
+        self._fake_pid(777, "python3")
+        cand_dir = Path(str(pid_dir / "root") + os.path.dirname(self.direct))
+        cand_dir.mkdir(parents=True, exist_ok=True)
+        cand = cand_dir / "codeg-delegation-641.sock"
+        cand.touch()
+        argv = ["--socket-path", self.direct]
+        self.assertEqual(mod._rewrite_socket_path(argv),
+                         ["--socket-path", str(cand)])
+
+    def test_socket_name_drift_any_pid_fallback_ambiguous_keeps_original(self):
+        self.assertFalse(os.path.exists(self.direct))
+        for pid in (777, 778):
+            pid_dir = self.proc / str(pid)
+            self._fake_pid(pid, "python3")
+            cand_dir = Path(str(pid_dir / "root") + os.path.dirname(self.direct))
+            cand_dir.mkdir(parents=True, exist_ok=True)
+            (cand_dir / ("codeg-delegation-%d.sock" % pid)).touch()
+        argv = ["--socket-path", self.direct]
+        self.assertEqual(mod._rewrite_socket_path(argv), argv)
+
     def test_extract_socket_path_forms(self):
         self.assertEqual(mod._extract_socket_path([]), "")
         self.assertEqual(

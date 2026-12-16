@@ -571,6 +571,28 @@ func TestCmdStatus(t *testing.T) {
 	}
 }
 
+func TestCmdStatusMissingConfigDegradesGracefully(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing-backends.json")
+	out := captureStdout(t, func() {
+		cmdStatus([]string{"-config", missing})
+	})
+	if !strings.Contains(out, "no backend config found") ||
+		!strings.Contains(out, missing) {
+		t.Fatalf("missing config 应优雅降级并说明路径:\n%s", out)
+	}
+}
+
+func TestCmdStatusMissingEnvConfigDegradesGracefully(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing-backends.json")
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("BRIDGE_CONFIG", missing)
+	out := captureStdout(t, func() { cmdStatus(nil) })
+	if !strings.Contains(out, "no backend config found") ||
+		!strings.Contains(out, missing) {
+		t.Fatalf("BRIDGE_CONFIG 缺失应优雅降级并说明路径:\n%s", out)
+	}
+}
+
 func TestCmdStatusVerbose(t *testing.T) {
 	srv := artifactHealthServer(t, healthyColabHealth())
 	cfg := writeMixedBackends(t, srv.URL)
