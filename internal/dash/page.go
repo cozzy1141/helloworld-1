@@ -2436,18 +2436,23 @@ body.modal-open .content{overflow:hidden}
     // provider 名单）；这里只建 key→label 查找表用于“数据不完整”提示。
     var poolLabels={};
     ((ov&&ov.pools)||[]).forEach(function(p){poolLabels[p.pool]=p.label||p.pool});
-    var incNames=[], missNames=[];
+    var incNames=[], missNames=[], staleNames=[];
     if(ov&&ov.incomplete){
       incNames=(ov.incomplete_pools||[]).map(function(k){return poolLabels[k]||k});
     }
     if(ov&&ov.data_source_missing){
       missNames=(ov.data_source_missing_pools||[]).map(function(k){return poolLabels[k]||k});
     }
+    if(ov&&ov.data_source_stale){
+      staleNames=(ov.data_source_stale_pools||[]).map(function(k){return poolLabels[k]||k});
+    }
     var caption='采集于 '+fmtTime(st&&st.ts)+' · 10s 自动刷新';
     if(!total) caption=(ov&&ov.hidden?('没有可见后端（隐藏 '+ov.hidden+'）'):'还没有配置后端')+' · 10s 自动刷新';
     else if(!okN) caption='暂无在线执行端 · 10s 自动刷新';
     if(ov&&ov.data_source_missing){
       caption+=' · <span class="bad">数据源缺失/No Data'+(missNames.length?('（'+esc(missNames.join('、'))+'）'):'')+'</span>';
+    } else if(ov&&ov.data_source_stale){
+      caption+=' · <span class="bad">数据源过期/Stale'+(staleNames.length?('（'+esc(staleNames.join('、'))+'）'):'')+'</span>';
     } else if(ov&&ov.incomplete){
       caption+=' · <span class="bad">数据不完整'+(incNames.length?('（'+esc(incNames.join('、'))+'）'):'')+'</span>';
     }
@@ -2469,10 +2474,12 @@ body.modal-open .content{overflow:hidden}
           var sessStatus=p.sessions_status||'';
           var sessNoData=missing||sessStatus==='no_data';
           var sessErr=sessStatus==='error';
+          var sessStale=!!p.data_source_stale||sessStatus==='stale';
           var sessTitle=p.sessions_error||p.incomplete_note||'数据源缺失';
           if(p.sessions_age_s!=null) sessTitle+=' · age '+p.sessions_age_s+'s';
           var warn=(sessErr||sessNoData)?(' <span class="bad" title="'+esc(sessTitle)+'">'+(sessErr?'Error':'No Data')+'</span>'):
-            (p.incomplete?' <span class="bad" title="'+esc(p.incomplete_note||'探活失败')+'">数据不完整</span>':'');
+            (sessStale?' <span class="bad" title="'+esc(sessTitle)+'">Stale过期</span>':
+            (p.incomplete?' <span class="bad" title="'+esc(p.incomplete_note||'探活失败')+'">数据不完整</span>':''));
           var sessCell=sessErr?('<span class="bad" title="'+esc(sessTitle)+'">Error</span>'):
             sessNoData?('<span class="bad" title="'+esc(sessTitle)+'">No Data</span>'):
             esc((Number(p.sessions)||0)+' / '+(Number(p.max_sessions)?String(p.max_sessions):'—'));
@@ -2535,7 +2542,7 @@ body.modal-open .content{overflow:hidden}
     var sessSub=maxSess?('占用 '+Math.round(sessPct)+'%'):(maxSessUnknown?'上限未知（未按 0 计）':'未设置上限');
     sessSub+=' · registry+转录增长，与任务槽分开';
     if(ov&&ov.sessions_age_s!=null) sessSub+=' · age '+ov.sessions_age_s+'s';
-    sessSub+=dataWarn+(dataMissing?' · 数据源缺失':'')+(rec&&rec.summary?' · '+rec.summary:'');
+    sessSub+=dataWarn+(dataMissing?' · 数据源缺失':'')+((ov&&ov.data_source_stale)?' · 数据源过期/Stale':'')+(rec&&rec.summary?' · '+rec.summary:'');
     jobSub+=dataWarn;
     setFact('Jobs',maxJobs?(act+' / '+maxJobs):'—',jobSub,(maxJobs||queuedN)?tone(queuedN?Math.min(100,jobPct+queuedN*20):jobPct):'');
     var sessFactVal=(ovSessStatus==='error')?'Error':
