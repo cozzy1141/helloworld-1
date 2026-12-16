@@ -95,6 +95,15 @@ func cmdRelay(args []string) {
 	if *tokenPolicy && *tokenFile != "" {
 		log.Fatalf("-token-policy 与 -token-file 互斥：按名密钥来自策略各自的 token_file")
 	}
+	// 启动时先验证策略目录可读；运行期热加载失败仍保留现有后端，但启动阶段
+	// 不可读（如宿主 0700 目录被 uid 10001 挂载）必须立即失败退出，不能带着
+	// 空后端/单后端静默启动（2026-12-16 事故）。
+	if *policyDir != "" {
+		dir := normalizePolicyDir(*policyDir)
+		if err := validatePolicyDirStartup(dir); err != nil {
+			log.Fatalf("policy-dir=%q：%v（拒绝静默降级启动）", *policyDir, err)
+		}
+	}
 	var src func() string
 	var srcFor func(string) string
 	if *tokenPolicy {
@@ -263,6 +272,22 @@ func policyBackendsFor(dir string, relayPort int, tokenFile string) []relay.Back
 		})
 	}
 	return out
+}
+
+// validatePolicyDirStartup 确认显式配置的策略目录确实存在、是目录且当前用户可读。
+// 与热加载不同：启动阶段不允许把读取失败吞掉后继续运行。
+func validatePolicyDirStartup(dir string) error {
+	info, err := os.Stat(dir)
+	if err != nil {
+		return fmt.Errorf("无法访问策略目录: %w", err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("策略路径不是目录: %s", dir)
+	}
+	if _, err := executor.LoadDir(dir); err != nil {
+		return fmt.Errorf("读取策略目录失败: %w", err)
+	}
+	return nil
 }
 
 // normalizePolicyDir 展开 ~/ 前缀（relay 从 systemd 启动时 HOME 可能不是登录用户）。
