@@ -175,7 +175,7 @@ services:
     stop_grace_period: 15s
     entrypoint: ["/usr/local/bin/bridge"]
     command: >
-      dash -listen 127.0.0.1:8765 -interval 5 -history 90 -procs 12
+      dash -listen 127.0.0.1:8765 -interval ${BRIDGE_DASH_INTERVAL:-10} -history 90 -procs 12
       -state /home/bridge/.local/state/bridge/dash-history.jsonl -queue-state=
       -events-file /home/bridge/.local/state/bridge/sessions.jsonl
       -logs-file /home/bridge/.config/bridge/logsources.json

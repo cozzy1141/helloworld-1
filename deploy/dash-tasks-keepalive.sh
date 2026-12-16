@@ -61,7 +61,7 @@ fi
 # 只传文件路径：口令值不进 argv/ps（-auth 已废弃）。
 DASH_AUTH=()
 [ -s "$AUTH_FILE" ] && DASH_AUTH=(-auth-file "$AUTH_FILE")
-setsid nohup "$BRIDGE" dash -listen "$LISTEN" -interval 5 -procs 8 \
+setsid nohup "$BRIDGE" dash -listen "$LISTEN" -interval "${BRIDGE_DASH_INTERVAL:-10}" -procs 8 \
   -tasks "$STATE/tasks.jsonl" -exec-queue "$STATE/exec-queue.json" \
   -events-file "$STATE/sessions.jsonl" \
   -relay-control "$STATE/relay-control.json" -relay-status "$STATE/relay-status.json" \

@@ -686,10 +686,15 @@ func (c *Collector) Snapshot() Snapshot {
 	return out
 }
 
+// DefaultInterval 是采集/页面轮询默认间隔（第二部署内存优化：5s -> 10s，
+// 可用 -interval 或 BRIDGE_DASH_INTERVAL 覆盖回 5s）。降频减少采集与
+// 快照序列化频率，预计 dash 进程省 1-3MiB 峰值 RSS 并降低 CPU。
+const DefaultInterval = 10 * time.Second
+
 // Run 后台定时采集，直到 ctx 结束。首轮立即执行，页面不会先空一拍。
 func (c *Collector) Run(ctx context.Context, interval time.Duration) {
 	if interval <= 0 {
-		interval = 5 * time.Second
+		interval = DefaultInterval
 	}
 	// 采集间隔就是“最快刷新粒度”：-interval 被调得比 critical 档大时，
 	// 关键后端的变更→显示会退化到采集间隔。这里只说一声，不默默改配置。

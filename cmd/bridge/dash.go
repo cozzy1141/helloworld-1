@@ -39,7 +39,7 @@ func cmdDash(args []string) {
 	listen := fs.String("listen", "127.0.0.1:8765", "监听地址（默认仅回环）")
 	auth := fs.String("auth", "", "HTTP Basic 认证 user:pass（已废弃：口令会出现在 ps/argv，请改用 -auth-file）")
 	authFile := fs.String("auth-file", "", "HTTP Basic 凭据文件，内容 user:pass，权限必须 0600（优先于 -auth）")
-	interval := fs.Int("interval", 5, "采集间隔秒")
+	interval := fs.Int("interval", int(envInt64("BRIDGE_DASH_INTERVAL", int64(dash.DefaultInterval/time.Second))), "采集间隔秒（默认 10；env BRIDGE_DASH_INTERVAL）")
 	hist := fs.Int("history", 90, "每个后端保留的趋势点数")
 	procs := fs.Int("procs", 12, "每张卡片列出的进程数（0 表示不采集）")
 	probeTiers := fs.String("probe-tiers", "", "探活分级配置 JSON 文件（空=用内置默认分档：priority>=20 关键 5s / 10-19 普通 15s / 其余低 30s；off=关闭分级，退回每轮全量采集）")
