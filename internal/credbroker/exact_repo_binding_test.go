@@ -6,10 +6,11 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestExactRepoBindingRegression is the generation-side regression for
-// CRED-LEASE-EXACT-REPO-V2: wildcard repo bindings fail loud with a readable
+// CRED-LEASE-EXACT-REPO-V4: wildcard repo bindings fail loud with a readable
 // exact-single-repo error on both LeaseSpec and DispatchSpec validation, and
 // the broker admin route refuses a raw wildcard bootstrap without minting a
 // capability. Exact single-repo declarations keep working.
@@ -141,5 +142,63 @@ func TestLeaseDeclarationRefAllowSubsetValidation(t *testing.T) {
 	betaOK.Grants[0].AllowIntegration = true
 	if err := ValidateLeaseDeclaration(lease, betaOK); err != nil {
 		t.Fatalf("beta with allow_integration rejected: %v", err)
+	}
+}
+
+// TestLeaseProductionBridgeRefAllowBootstrapsAndRenews pins the production
+// bridge lease shape: one exact repo, the fix/feat/beta/crawl ref_allow subset
+// with allow_integration, a successful bootstrap and a successful renewal.
+func TestLeaseProductionBridgeRefAllowBootstrapsAndRenews(t *testing.T) {
+	f := newLeaseFixture(t, true)
+	now := time.Date(2026, 12, 16, 3, 0, 0, 0, time.UTC)
+	f.store.SetClock(func() time.Time { return now })
+
+	spec := leaseTestSpec()
+	spec.Trace, spec.Session = "tr-prod", "sess-prod"
+	spec.Lane, spec.Lease = "lane-cred-prod", "lease-cred-prod"
+	spec.Repo = "stickland1101/bridge.git"
+	spec.TTL = 2 * time.Minute
+	spec.MaxTTL = 6 * time.Minute
+	spec.RenewInterval = 30 * time.Second
+	spec.MaxRenews = 2
+	spec.Grants = []Grant{{
+		Entry:            "git/test",
+		Ops:              []string{OpFetch, OpPush},
+		RefAllow:         []string{"refs/heads/fix/*", "refs/heads/feat/*", "refs/heads/beta", "refs/heads/crawl/*"},
+		AllowIntegration: true,
+	}}
+	if err := spec.Validate(nil); err != nil {
+		t.Fatalf("production bridge lease spec must validate: %v", err)
+	}
+	sess, err := f.client.Bootstrap(context.Background(), spec)
+	if err != nil {
+		t.Fatalf("production bridge lease bootstrap rejected: %v", err)
+	}
+	if sess.Cap.Repo != "stickland1101/bridge.git" {
+		t.Fatalf("bootstrapped repo = %q, want exact bridge repo", sess.Cap.Repo)
+	}
+	decl := DispatchSpec{
+		Repo: "stickland1101/bridge.git",
+		Grants: []Grant{{
+			Entry:            "git/test",
+			Ops:              []string{OpFetch, OpPush},
+			RefAllow:         []string{"refs/heads/fix/*", "refs/heads/beta"},
+			AllowIntegration: true,
+		}},
+	}
+	if err := ValidateLeaseDeclaration(spec, decl); err != nil {
+		t.Fatalf("production bridge declaration subset rejected: %v", err)
+	}
+
+	now = now.Add(31 * time.Second)
+	if err := sess.Renew(context.Background()); err != nil {
+		t.Fatalf("production bridge lease renewal rejected: %v", err)
+	}
+	if sess.Cap.Repo != "stickland1101/bridge.git" {
+		t.Fatalf("renewed repo = %q, want exact bridge repo", sess.Cap.Repo)
+	}
+	if sess.Cap.RenewCount != 1 || !sess.Cap.ExpiresAt.Equal(now.Add(spec.TTL)) {
+		t.Fatalf("renew state count=%d expires=%s, want 1 / %s",
+			sess.Cap.RenewCount, sess.Cap.ExpiresAt, now.Add(spec.TTL))
 	}
 }
