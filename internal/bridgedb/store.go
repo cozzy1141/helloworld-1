@@ -1125,6 +1125,9 @@ type ProviderStatusInput struct {
 	LeaseID        string
 	InstanceID     string
 	PayloadJSON    string
+	// UpdatedAt is an optional publisher timestamp in Unix milliseconds. When
+	// zero the store clock is used; current + history rows share this value.
+	UpdatedAt int64
 }
 
 // UpsertProviderStatus writes current state and appends one history row.
@@ -1157,6 +1160,10 @@ func (s *Store) UpsertProviderStatus(ctx context.Context, in ProviderStatusInput
 		return ProviderStatus{}, err
 	}
 	now := s.nowMS()
+	updatedAt := in.UpdatedAt
+	if updatedAt <= 0 {
+		updatedAt = now
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return ProviderStatus{}, fmt.Errorf("bridgedb: begin provider status: %w", err)
@@ -1173,7 +1180,7 @@ func (s *Store) UpsertProviderStatus(ctx context.Context, in ProviderStatusInput
 		   updated_at=excluded.updated_at, payload_json=excluded.payload_json`,
 		in.Source, in.Provider, in.Backend, in.Kind, in.State, boolInt(in.HealthOK),
 		in.Load, in.MemPct, in.SessionsActive, in.SessionsMax, in.LeaseID,
-		in.InstanceID, now, payload)
+		in.InstanceID, updatedAt, payload)
 	if err != nil {
 		return ProviderStatus{}, fmt.Errorf("bridgedb: upsert provider status: %w", err)
 	}
@@ -1182,7 +1189,7 @@ func (s *Store) UpsertProviderStatus(ctx context.Context, in ProviderStatusInput
 		 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		in.Source, in.Provider, in.Backend, in.Kind, in.State, boolInt(in.HealthOK),
 		in.Load, in.MemPct, in.SessionsActive, in.SessionsMax, in.LeaseID,
-		in.InstanceID, now, payload); err != nil {
+		in.InstanceID, updatedAt, payload); err != nil {
 		return ProviderStatus{}, fmt.Errorf("bridgedb: append provider status history: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -1193,7 +1200,7 @@ func (s *Store) UpsertProviderStatus(ctx context.Context, in ProviderStatusInput
 		Kind: in.Kind, State: in.State, HealthOK: in.HealthOK, Load: in.Load,
 		MemPct: in.MemPct, SessionsActive: in.SessionsActive,
 		SessionsMax: in.SessionsMax, LeaseID: in.LeaseID,
-		InstanceID: in.InstanceID, UpdatedAt: now, PayloadJSON: payload,
+		InstanceID: in.InstanceID, UpdatedAt: updatedAt, PayloadJSON: payload,
 	}, nil
 }
 
