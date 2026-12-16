@@ -61,6 +61,36 @@ def promote_gate_checks(
     if not main_sha or not beta_sha:
         return checks, manifest
 
+    # A stale remote-tracking ref is how a promotion gate can lie: main may
+    # have moved after the last fetch.  Compare the refs we are about to use
+    # with ls-remote, and refuse to continue until the operator fetches.
+    if main_ref.startswith("origin/") or beta_ref.startswith("origin/"):
+        remote_out = git(
+            repo,
+            "ls-remote",
+            "origin",
+            "refs/heads/main",
+            "refs/heads/beta",
+            check=False,
+        )
+        remote: dict[str, str] = {}
+        for line in remote_out.splitlines():
+            if "\t" not in line:
+                continue
+            sha, ref = line.split("\t", 1)
+            if ref.startswith("refs/heads/"):
+                remote[ref[len("refs/heads/") :]] = sha
+        for name, ref, sha in (("main", main_ref, main_sha), ("beta", beta_ref, beta_sha)):
+            if not ref.startswith("origin/"):
+                continue
+            branch = ref[len("origin/") :]
+            actual = remote.get(branch)
+            checks.add(
+                f"{name}-ref-fresh",
+                bool(actual) and actual == sha,
+                f"local {ref}={sha} remote={actual or '?'}; run git fetch origin",
+            )
+
     if expect_beta:
         checks.add(
             "expected-beta",

@@ -116,6 +116,28 @@ class DeployChainTest(unittest.TestCase):
             checks, _ = promote_gate_checks(repo=repo, main_ref="main", beta_ref="beta")
             self.assertFalse(checks.ok())
 
+    def test_promote_gate_rejects_stale_remote_tracking_ref(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = make_repo(Path(td))
+            bare = Path(td) / "remote.git"
+            run(["git", "init", "--bare", "-q", str(bare)])
+            run(["git", "-C", str(repo), "remote", "add", "origin", str(bare)])
+            run(["git", "-C", str(repo), "push", "-q", "origin", "main", "beta"])
+            run(["git", "-C", str(repo), "fetch", "-q", "origin"])
+            checks, _ = promote_gate_checks(
+                repo=repo, main_ref="origin/main", beta_ref="origin/beta"
+            )
+            self.assertTrue(checks.ok(), checks.items)
+
+            stale = run(["git", "-C", str(repo), "rev-parse", "origin/main"]).stdout.strip()
+            run(["git", "-C", str(repo), "push", "-q", "origin", "beta:main"])
+            run(["git", "-C", str(repo), "update-ref", "refs/remotes/origin/main", stale])
+            checks, _ = promote_gate_checks(
+                repo=repo, main_ref="origin/main", beta_ref="origin/beta"
+            )
+            self.assertFalse(checks.ok())
+            self.assertTrue(any(c["name"] == "main-ref-fresh" and not c["ok"] for c in checks.items))
+
     def test_relay_contract_per_launch_path(self):
         with tempfile.TemporaryDirectory() as td:
             env = Path(td) / "relay.env"
