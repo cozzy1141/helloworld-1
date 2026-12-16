@@ -114,7 +114,8 @@ func TestFeatPushAuthorizationMatrix(t *testing.T) {
 	}
 
 	// Create and fast-forward update of feat/* are both authorized at the
-	// command gate; deletion stays delete-denied without a Delete grant.
+	// command gate; deletion of a feat/* source candidate passes to the
+	// ancestry gate, where an unmerged branch is refused as delete-denied.
 	rt := &gitRoute{entryName: "git/test", repo: "owner/demo.git"}
 	store, cap := mustIssueCap(t, []Grant{{
 		Entry: "git/test", Ops: []string{OpFetch, OpPush},
@@ -128,7 +129,7 @@ func TestFeatPushAuthorizationMatrix(t *testing.T) {
 	}{
 		{"create feat", pushCommand{Old: oidCreateOld, New: oidTipA, Ref: "refs/heads/feat/y"}, ""},
 		{"ff update feat", pushCommand{Old: oidTipA, New: oidTipB, Ref: "refs/heads/feat/y"}, ""},
-		{"delete feat no grant", pushCommand{Old: oidTipA, New: oidCreateOld, Ref: "refs/heads/feat/y"}, CodeDeleteDenied},
+		{"delete feat candidate reaches ancestry", pushCommand{Old: oidTipA, New: oidCreateOld, Ref: "refs/heads/feat/y"}, ""},
 		{"main denied", pushCommand{Old: oidCreateOld, New: oidTipA, Ref: "refs/heads/main"}, CodeProtectedRef},
 		{"release denied", pushCommand{Old: oidCreateOld, New: oidTipA, Ref: "refs/heads/release/x"}, CodeScopeExceeded},
 	} {

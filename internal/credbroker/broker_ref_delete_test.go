@@ -64,97 +64,163 @@ func TestDeleteGrantKeystoreAndIssuanceGates(t *testing.T) {
 }
 
 func TestE2EMergedSourceBranchDeleteAuthorization(t *testing.T) {
-	const srcRef = "refs/heads/fix/merged-source"
-
-	// setup creates fix/merged-source through the relay, merges it into beta
-	// directly in the bare repository (simulating the merge batch landing),
-	// and proves the source tip is an ancestor of beta.
-	setupMergedSource := func(t *testing.T, e *e2e) (work, srcTip string) {
+	// setupSource creates branch through the relay and optionally merges it
+	// into beta directly in the bare repository (simulating the merge batch
+	// landing). When merge is true it also proves the source tip is an
+	// ancestor of the live beta tip.
+	setupSource := func(t *testing.T, e *e2e, branch string, merge bool) (work, srcRef, srcTip string) {
 		t.Helper()
-		work = e.clone("work")
-		e.mustRun(work, "checkout", "-q", "-b", "fix/merged-source")
-		e.commit(work, "MERGED.md", "merged\n", "source for merge")
+		srcRef = "refs/heads/" + branch
+		work = e.clone("work-" + strings.ReplaceAll(branch, "/", "-"))
+		e.mustRun(work, "checkout", "-q", "-b", branch)
+		file := strings.ReplaceAll(branch, "/", "-") + ".md"
+		e.commit(work, file, branch+"\n", "source "+branch)
 		if out, err := e.run(work, append(authArgs(e.token), "push", "-q", "origin", "HEAD:"+srcRef)...); err != nil {
-			t.Fatalf("create source branch: %v\n%s", err, out)
+			t.Fatalf("create source branch %s: %v\n%s", branch, err, out)
 		}
 		srcTip = e.bareRev(srcRef)
 		if srcTip == "" {
-			t.Fatal("source branch missing after create")
+			t.Fatalf("source branch %s missing after create", branch)
 		}
-		e.mustRun(work, "checkout", "-q", "-b", "beta", "origin/main")
-		e.mustRun(work, "merge", "-q", "--no-ff", "-m", "merge source into beta", "fix/merged-source")
-		e.mustRun(work, "push", "-q", e.bare, "HEAD:refs/heads/beta")
-		betaTip := e.bareRev("refs/heads/beta")
-		if betaTip == "" {
-			t.Fatal("beta missing after direct merge setup")
+		if merge {
+			if e.bareRev("refs/heads/beta") == "" {
+				e.mustRun(work, "checkout", "-q", "-b", "beta", "origin/main")
+			} else {
+				e.mustRun(work, "fetch", "-q", e.bare, "refs/heads/beta:refs/heads/beta")
+				e.mustRun(work, "checkout", "-q", "beta")
+			}
+			e.mustRun(work, "merge", "-q", "--no-ff", "-m", "merge "+branch+" into beta", branch)
+			e.mustRun(work, "push", "-q", e.bare, "HEAD:refs/heads/beta")
+			betaTip := e.bareRev("refs/heads/beta")
+			if betaTip == "" {
+				t.Fatal("beta missing after direct merge setup")
+			}
+			if out, err := e.run(e.bare, "merge-base", "--is-ancestor", srcTip, betaTip); err != nil {
+				t.Fatalf("source tip %s is not merged into beta %s: %v\n%s", srcTip, betaTip, err, out)
+			}
 		}
-		if out, err := e.run(e.bare, "merge-base", "--is-ancestor", srcTip, betaTip); err != nil {
-			t.Fatalf("source tip %s is not merged into beta %s: %v\n%s", srcTip, betaTip, err, out)
-		}
-		return work, srcTip
+		return work, srcRef, srcTip
 	}
 
-	t.Run("default lane capability is delete-denied after merge", func(t *testing.T) {
+	t.Run("default capability deletes merged fix source without Delete grant", func(t *testing.T) {
 		e := newE2E(t, defaultE2EGrants())
-		work, srcTip := setupMergedSource(t, e)
-		out, err := e.run(work, append(authArgs(e.token), "push", "-q", "origin", "--delete", "fix/merged-source")...)
-		if err == nil {
-			t.Fatalf("merged source delete without Delete grant must fail:\n%s", out)
+		work, srcRef, _ := setupSource(t, e, "fix/merged-source", true)
+		if out, err := e.run(work, append(authArgs(e.token), "push", "-q", "origin", "--delete", "fix/merged-source")...); err != nil {
+			t.Fatalf("merged source delete with normal capability: %v\n%s", err, out)
 		}
-		if ev := e.lastDeny(); ev == nil || ev.Code != string(CodeDeleteDenied) || ev.Scope != srcRef {
-			t.Fatalf("want delete-denied on %s, got %+v", srcRef, ev)
+		if got := e.bareRev(srcRef); got != "" {
+			t.Fatalf("source ref still present after merged delete: %s", got)
 		}
-		if got := statusFor(CodeDeleteDenied); got != http.StatusForbidden {
-			t.Fatalf("delete-denied maps to HTTP %d, want 403", got)
+		allowed := false
+		for _, ev := range e.events() {
+			if ev.Event == "use.git" && ev.Decision == "allow" && ev.Op == OpPush && ev.Scope == srcRef {
+				allowed = true
+			}
 		}
-		if got := e.bareRev(srcRef); got != srcTip {
-			t.Fatalf("denied delete changed source ref: %s != %s", got, srcTip)
+		if !allowed {
+			t.Fatalf("merged source delete has no allow audit row for %s", srcRef)
 		}
 		assertNoSecrets(t, e.auditFn, e.token, os.Getenv("CREDBROKER_TEST_UPSTREAM_TOKEN"))
 	})
 
-	t.Run("Delete grant allows the merged source ref only", func(t *testing.T) {
+	t.Run("unmerged source branch is delete-denied even with Delete grant", func(t *testing.T) {
 		grants := defaultE2EGrants()
 		grants[0].Delete = true
 		e := newE2E(t, grants)
-		work, _ := setupMergedSource(t, e)
-		betaTip := e.bareRev("refs/heads/beta")
+		work, srcRef, srcTip := setupSource(t, e, "fix/unmerged-source", false)
+		if out, err := e.run(work, append(authArgs(e.token), "push", "-q", "origin", "--delete", "fix/unmerged-source")...); err == nil {
+			t.Fatalf("unmerged source delete must fail:\n%s", out)
+		}
+		if ev := e.lastDeny(); ev == nil || ev.Code != string(CodeDeleteDenied) || ev.Scope != srcRef {
+			t.Fatalf("want delete-denied on %s, got %+v", srcRef, ev)
+		}
+		if got := e.bareRev(srcRef); got != srcTip {
+			t.Fatalf("denied unmerged delete changed source ref: %s != %s", got, srcTip)
+		}
+		assertNoSecrets(t, e.auditFn, e.token, os.Getenv("CREDBROKER_TEST_UPSTREAM_TOKEN"))
+	})
 
-		// The merged, non-protected source branch inside ref_allow deletes.
-		out, err := e.run(work, append(authArgs(e.token), "push", "-q", "origin", "--delete", "fix/merged-source")...)
-		if err != nil {
-			t.Fatalf("merged source delete with Delete grant: %v\n%s", err, out)
+	t.Run("merged feat and investigate sources delete with plain capability", func(t *testing.T) {
+		e := newE2E(t, DefaultGrants("git/test"))
+		for _, branch := range []string{"feat/merged-feat", "investigate/merged-investigate"} {
+			work, srcRef, _ := setupSource(t, e, branch, true)
+			if out, err := e.run(work, append(authArgs(e.token), "push", "-q", "origin", "--delete", srcRef)...); err != nil {
+				t.Fatalf("merged %s delete with normal capability: %v\n%s", branch, err, out)
+			}
+			if got := e.bareRev(srcRef); got != "" {
+				t.Fatalf("source ref %s still present after merged delete: %s", srcRef, got)
+			}
 		}
-		if got := e.bareRev(srcRef); got != "" {
-			t.Fatalf("source ref still present after granted delete: %s", got)
+		assertNoSecrets(t, e.auditFn, e.token, os.Getenv("CREDBROKER_TEST_UPSTREAM_TOKEN"))
+	})
+
+	t.Run("main and beta stay protected with grant combinations", func(t *testing.T) {
+		e := newE2E(t, defaultE2EGrants())
+		work := e.clone("work")
+		mainTip := e.bareRev("refs/heads/main")
+		if out, err := e.run(work, append(authArgs(e.token), "push", "-q", "origin", "--delete", "refs/heads/main")...); err == nil {
+			t.Fatalf("delete main must fail:\n%s", out)
+		}
+		if ev := e.lastDeny(); ev == nil || ev.Code != string(CodeProtectedRef) || ev.Scope != "refs/heads/main" {
+			t.Fatalf("want protected-ref for delete main, got %+v", ev)
+		}
+		if got := e.bareRev("refs/heads/main"); got != mainTip {
+			t.Fatalf("main moved after refused delete: %s != %s", got, mainTip)
 		}
 
-		// Protected beta and out-of-scope refs remain refused even with the
-		// same Delete grant.
-		out, err = e.run(work, append(authArgs(e.token), "push", "-q", "origin", "--delete", "refs/heads/beta")...)
-		if err == nil {
-			t.Fatalf("beta deletion must fail:\n%s", out)
+		// Beta with an explicit merge binding plus Delete grant still cannot
+		// be deleted: checkPushCommand's protected-delete gate refuses it.
+		grants := defaultE2EGrants()
+		grants[0].Delete = true
+		grants[0].MergeRef = MergeRefBeta
+		eb := newE2E(t, grants)
+		wb, _, _ := setupSource(t, eb, "fix/seed-beta", true)
+		betaTip := eb.bareRev("refs/heads/beta")
+		if out, err := eb.run(wb, append(authArgs(eb.token), "push", "-q", "origin", "--delete", "refs/heads/beta")...); err == nil {
+			t.Fatalf("delete beta must fail:\n%s", out)
 		}
-		if ev := e.lastDeny(); ev == nil || ev.Code != string(CodeProtectedRef) {
-			t.Fatalf("want protected-ref for beta delete, got %+v", ev)
+		if ev := eb.lastDeny(); ev == nil || ev.Code != string(CodeDeleteDenied) || ev.Scope != "refs/heads/beta" {
+			t.Fatalf("want delete-denied for delete beta, got %+v", ev)
 		}
-		if got := e.bareRev("refs/heads/beta"); got != betaTip {
+		if got := eb.bareRev("refs/heads/beta"); got != betaTip {
 			t.Fatalf("beta moved after refused delete: %s != %s", got, betaTip)
 		}
+		assertNoSecrets(t, eb.auditFn, eb.token, os.Getenv("CREDBROKER_TEST_UPSTREAM_TOKEN"))
+	})
 
-		// Seed a branch outside ref_allow directly; deletion is refused by
-		// the ordinary scope gate before Delete can apply.
-		e.mustRun(work, "push", "-q", e.bare, "HEAD:refs/heads/release/keep")
-		keepTip := e.bareRev("refs/heads/release/keep")
-		out, err = e.run(work, append(authArgs(e.token), "push", "-q", "origin", "--delete", "refs/heads/release/keep")...)
-		if err == nil {
-			t.Fatalf("out-of-scope deletion must fail:\n%s", out)
+	t.Run("backup and live refs are never deletable even with wildcard Delete grant", func(t *testing.T) {
+		grants := defaultE2EGrants()
+		grants[0].RefAllow = []string{"refs/heads/*"}
+		grants[0].Delete = true
+		e := newE2E(t, grants)
+		work := e.clone("work")
+		// Git cannot store both "backup" and "backup/keep" in one repo; the
+		// exact-name patterns are covered by the unit matrix above, while
+		// this E2E list exercises slash and dash patterns together.
+		refs := []string{
+			"refs/heads/backup/keep", "refs/heads/backup-2026",
+			"refs/heads/live/keep", "refs/heads/live-2026",
+			"refs/heads/release/keep",
 		}
-		if ev := e.lastDeny(); ev == nil || ev.Code != string(CodeScopeExceeded) {
-			t.Fatalf("want scope-exceeded for out-of-scope delete, got %+v", ev)
+		args := []string{"push", "-q", e.bare}
+		for _, ref := range refs {
+			args = append(args, "HEAD:"+ref)
 		}
-		if got := e.bareRev("refs/heads/release/keep"); got != keepTip {
-			t.Fatalf("out-of-scope ref changed after denied delete: %s != %s", got, keepTip)
+		e.mustRun(work, args...)
+		for _, ref := range refs {
+			tip := e.bareRev(ref)
+			if tip == "" {
+				t.Fatalf("seed ref %s missing", ref)
+			}
+			if out, err := e.run(work, append(authArgs(e.token), "push", "-q", "origin", "--delete", ref)...); err == nil {
+				t.Fatalf("delete protected/non-source %s must fail:\n%s", ref, out)
+			}
+			if ev := e.lastDeny(); ev == nil || ev.Code != string(CodeDeleteDenied) || ev.Scope != ref {
+				t.Fatalf("want delete-denied for %s, got %+v", ref, ev)
+			}
+			if got := e.bareRev(ref); got != tip {
+				t.Fatalf("denied delete changed %s: %s != %s", ref, got, tip)
+			}
 		}
 		assertNoSecrets(t, e.auditFn, e.token, os.Getenv("CREDBROKER_TEST_UPSTREAM_TOKEN"))
 	})

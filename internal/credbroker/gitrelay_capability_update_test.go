@@ -52,11 +52,12 @@ func mustIssueCap(t *testing.T, grants []Grant) (*Store, *Capability) {
 
 // TestCheckPushCommandCreateUpdateMatrix pins the policy-level matrix:
 // create (old == zero) and update (old == tip) are both authorized for an
-// admitted lane ref; main/beta direct pushes are protected-ref; deletion is
-// delete-denied without a Delete grant, allowed with one on a lane ref, and
-// delete-denied on protected refs even then. Non-fast-forward/force is an
-// ancestry decision, not a policy one, and is covered end-to-end by
-// TestE2EDenyMatrix and TestE2EThinPackPushAncestry.
+// admitted lane ref; main/beta direct pushes are protected-ref. Deletion is
+// admitted at this static gate only for fix/feat/investigate source refs
+// (merge ancestry is checked next in checkAncestry), and protected/other
+// refs are delete-denied (or protected-ref when Authorize sees them first).
+// Non-fast-forward/force is an ancestry decision, not a policy one, and is
+// covered end-to-end by TestE2EDenyMatrix and TestE2EThinPackPushAncestry.
 func TestCheckPushCommandCreateUpdateMatrix(t *testing.T) {
 	rt := &gitRoute{entryName: "git/test", repo: "owner/demo.git"}
 
@@ -80,8 +81,11 @@ func TestCheckPushCommandCreateUpdateMatrix(t *testing.T) {
 		{"direct beta no grant", pushCommand{Old: oidTipA, New: oidTipB, Ref: "refs/heads/beta"}, CodeProtectedRef},
 		{"create main", pushCommand{Old: oidCreateOld, New: oidTipA, Ref: "refs/heads/main"}, CodeProtectedRef},
 		{"outside allow", pushCommand{Old: oidCreateOld, New: oidTipA, Ref: "refs/heads/release/v1"}, CodeScopeExceeded},
-		{"delete fix no grant", pushCommand{Old: oidTipA, New: oidCreateOld, Ref: "refs/heads/fix/x"}, CodeDeleteDenied},
+		{"delete fix candidate reaches ancestry", pushCommand{Old: oidTipA, New: oidCreateOld, Ref: "refs/heads/fix/x"}, ""},
+		{"delete feat candidate reaches ancestry", pushCommand{Old: oidTipA, New: oidCreateOld, Ref: "refs/heads/feat/y"}, ""},
+		{"delete investigate candidate reaches ancestry", pushCommand{Old: oidTipA, New: oidCreateOld, Ref: "refs/heads/investigate/z"}, ""},
 		{"delete main no grant", pushCommand{Old: oidTipA, New: oidCreateOld, Ref: "refs/heads/main"}, CodeProtectedRef},
+		{"delete crawl non-source", pushCommand{Old: oidTipA, New: oidCreateOld, Ref: "refs/heads/crawl/w"}, CodeDeleteDenied},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -95,9 +99,9 @@ func TestCheckPushCommandCreateUpdateMatrix(t *testing.T) {
 		})
 	}
 
-	// With an explicit Delete grant (keystore issuance also requires the
-	// entry policy to carry AllowDelete) a lane ref may be deleted, but a
-	// protected ref still may not — even when a merge grant admits beta.
+	// Delete grant no longer widens deletion beyond the merged-source rule:
+	// source refs still pass the static gate (ancestry proves the merge),
+	// while protected refs stay refused even when a merge grant admits beta.
 	// One grant per entry (Authorize resolves grant(entry)): the merge
 	// binding and the Delete flag ride on the same grant here.
 	_, capDel := mustIssueCap(t, []Grant{
@@ -113,6 +117,28 @@ func TestCheckPushCommandCreateUpdateMatrix(t *testing.T) {
 	}
 	if d := relayDel.checkPushCommand(capDel, rt, pushCommand{Old: oidTipA, New: oidCreateOld, Ref: "refs/heads/main"}); d == nil || d.Code != CodeProtectedRef {
 		t.Fatalf("delete main must be protected-ref, got %+v", d)
+	}
+
+	// Even a wildcard RefAllow + Delete grant cannot delete backup/live refs
+	// or non-source refs: only merged fix/feat/investigate sources qualify.
+	_, capWild := mustIssueCap(t, []Grant{{
+		Entry: "git/test", Ops: []string{OpFetch, OpPush},
+		RefAllow: []string{"refs/heads/*"}, Delete: true,
+	}})
+	relayWild := NewGitRelay(store, nil, nil)
+	for _, ref := range []string{
+		"refs/heads/backup", "refs/heads/backup/keep", "refs/heads/backup-2026",
+		"refs/heads/live", "refs/heads/live/keep", "refs/heads/live-2026",
+		"refs/heads/release/keep",
+	} {
+		if d := relayWild.checkPushCommand(capWild, rt, pushCommand{Old: oidTipA, New: oidCreateOld, Ref: ref}); d == nil || d.Code != CodeDeleteDenied {
+			t.Fatalf("delete %s with wildcard Delete grant must be delete-denied, got %+v", ref, d)
+		}
+	}
+	for _, ref := range []string{"refs/heads/fix/x", "refs/heads/feat/y", "refs/heads/investigate/z"} {
+		if d := relayWild.checkPushCommand(capWild, rt, pushCommand{Old: oidTipA, New: oidCreateOld, Ref: ref}); d != nil {
+			t.Fatalf("delete source %s must reach ancestry gate, got %+v", ref, d)
+		}
 	}
 }
 
@@ -168,12 +194,12 @@ func TestE2EMergeSecondParentFFUpdateToFixBranch(t *testing.T) {
 	}
 }
 
-// TestE2EDeletePolicy covers the relay delete policy end to end: without a
-// Delete grant deletion is delete-denied and the ref survives; with one, an
-// own lane ref can be deleted (the 5263 probe-branch cleanup case), while
-// protected refs stay refused.
+// TestE2EDeletePolicy covers the relay delete policy end to end: an unmerged
+// lane ref is delete-denied and survives even with a Delete grant; once
+// merged into beta the source branch deletes with a normal delete-less lane
+// capability; protected refs stay refused.
 func TestE2EDeletePolicy(t *testing.T) {
-	t.Run("no grant denies with delete-denied", func(t *testing.T) {
+	t.Run("unmerged source is delete-denied", func(t *testing.T) {
 		e := newE2E(t, defaultE2EGrants())
 		work := e.clone("work")
 		e.mustRun(work, "checkout", "-q", "-b", "fix/del-me")
@@ -192,7 +218,7 @@ func TestE2EDeletePolicy(t *testing.T) {
 		}
 	})
 
-	t.Run("delete grant allows own lane ref only", func(t *testing.T) {
+	t.Run("merged source deletes with normal capability; unmerged does not even with Delete grant", func(t *testing.T) {
 		grants := defaultE2EGrants()
 		grants[0].Delete = true
 		e := newE2E(t, grants)
@@ -209,12 +235,27 @@ func TestE2EDeletePolicy(t *testing.T) {
 		if ev := e.lastDeny(); ev == nil || ev.Code != string(CodeProtectedRef) {
 			t.Fatalf("want protected-ref for delete main, got %+v", ev)
 		}
-		// Own lane ref: allowed.
+		// Unmerged source stays refused even with a Delete grant.
+		if out, err := e.run(work, append(authArgs(e.token), "push", "-q", "origin", "--delete", "refs/heads/fix/del-me")...); err == nil {
+			t.Fatalf("unmerged source delete must fail:\n%s", out)
+		}
+		if ev := e.lastDeny(); ev == nil || ev.Code != string(CodeDeleteDenied) || ev.Scope != "refs/heads/fix/del-me" {
+			t.Fatalf("want delete-denied for unmerged source, got %+v", ev)
+		}
+		if e.bareRev("refs/heads/fix/del-me") == "" {
+			t.Fatal("unmerged ref deleted despite denial")
+		}
+		// Merge the source into beta directly in the bare repository, then
+		// the source delete is allowed (no Delete grant needed in production;
+		// this capability happens to carry one).
+		e.mustRun(work, "checkout", "-q", "-b", "beta", "origin/main")
+		e.mustRun(work, "merge", "-q", "--no-ff", "-m", "merge fix/del-me into beta", "fix/del-me")
+		e.mustRun(work, "push", "-q", e.bare, "HEAD:refs/heads/beta")
 		if out, err := e.run(work, append(authArgs(e.token), "push", "-q", "origin", "--delete", "refs/heads/fix/del-me")...); err != nil {
-			t.Fatalf("delete own fix ref with Delete grant: %v\n%s", err, out)
+			t.Fatalf("delete merged fix ref: %v\n%s", err, out)
 		}
 		if got := e.bareRev("refs/heads/fix/del-me"); got != "" {
-			t.Fatalf("upstream ref still at %s after granted delete", got)
+			t.Fatalf("upstream ref still at %s after merged delete", got)
 		}
 	})
 }

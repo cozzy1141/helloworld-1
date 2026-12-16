@@ -397,25 +397,25 @@ func copyResponseHeaders(dst, src http.Header) {
 // Authorize judges the ref name only, and checkAncestry judges the update
 // against the live upstream tip (never the client-sent old value), so an
 // authorized lane ref may be created and then advanced by fast-forward for
-// the life of the capability. Deletion is the one operation with no
-// fast-forward analogue, so it is gated separately: it needs Grant.Delete
-// (which the keystore only issues when the entry policy carries
-// AllowDelete) on top of the normal ref authorization, and protected refs
-// (main/master/beta) can never be deleted through the relay — not even with
-// a Delete grant or a merge grant. Without Grant.Delete the denial code is
-// always the explicit delete-denied, for lane refs and protected refs alike
-// (a protected target reached through a merge grant still gets
-// delete-denied; without one Authorize has already refused it as
-// protected-ref above).
+// the life of the capability.
+//
+// Deletion has a separate static gate: only source branches under
+// refs/heads/{fix,feat,investigate}/ may proceed, and protected refs
+// (main/master/beta plus backup/live keep patterns) are always refused as
+// delete-denied (main/master/beta without a matching grant still fail
+// Authorize as protected-ref first). The delete therefore does not need a
+// Grant.Delete: the merge lanes' normal capabilities can clean up merged
+// source branches. Proving that the deleted tip is an ancestor of the live
+// beta tip is checkAncestry's job; an unmerged source branch is refused
+// there before anything reaches upstream.
 func (g *GitRelay) checkPushCommand(cap *Capability, rt *gitRoute, cmd pushCommand) *Denial {
 	if d := cap.Authorize(g.store.now(), rt.entryName, rt.repo, OpPush, cmd.Ref); d != nil {
 		return d
 	}
 	if isZeroOID(cmd.New) {
-		gr := cap.grant(rt.entryName)
-		if protectedPush(cmd.Ref) || gr == nil || !gr.Delete {
+		if protectedDelete(cmd.Ref) || !deletableSourceRef(cmd.Ref) {
 			return &Denial{Code: CodeDeleteDenied, Entry: rt.entryName, Op: OpPush, Scope: cmd.Ref,
-				Hint: "ref deletion requires a delete grant on a non-protected ref"}
+				Hint: "ref deletion is limited to merged fix/feat/investigate source branches; protected refs are never deletable"}
 		}
 		return nil
 	}
@@ -495,11 +495,19 @@ const maxAncestryWalkCommits = 1 << 20
 // re-read with ls-remote on every push, so the cache can never make a
 // stale tip look current). Nothing is ever fetched for all heads at once.
 //
+// Deletions use the same walk in reverse: checkPushCommand only admits
+// fix/feat/investigate source refs, and this function proves the deleted
+// ref's live upstream tip is an ancestor of the live beta tip (walking from
+// beta, commit-only). Deletion has an empty pack, so the proof relies on the
+// bounded on-demand expansions; a disproven or inconclusive proof is refused
+// as delete-denied, never forwarded upstream.
+//
 // Fail-closed: if the pack cannot be indexed or the walk cannot be decided
 // after the bounded expansions above, the update is refused as
-// non-fast-forward — exactly the old gate's outcome for force/non-FF
-// pushes, which still fail step 4/5 against the complete graph. Policy
-// checks (checkPushCommand) run before this point and are unchanged.
+// non-fast-forward (or delete-denied for a deletion) — exactly the old
+// gate's outcome for force/non-FF pushes, which still fail step 4/5 against
+// the complete graph. Policy checks (checkPushCommand) run before this point
+// and are unchanged.
 func (g *GitRelay) checkAncestry(ctx context.Context, rt *gitRoute, cmds []pushCommand, pack []byte) *Denial {
 	if g.gitBin == "" {
 		return &Denial{Code: "upstream-error", Entry: rt.entryName, Op: OpPush,
@@ -540,14 +548,53 @@ func (g *GitRelay) checkAncestry(ctx context.Context, rt *gitRoute, cmds []pushC
 
 	type proof struct {
 		cmd      pushCommand
-		tip      string
+		tip      string // ancestor OID that must be reached
+		from     string // descendant OID to walk from
+		delete   bool
 		resolved walkOutcome
 		missing  []string
 	}
 	var proofs []*proof
+	var betaTip string
+	betaLoaded := false
+	loadBetaTip := func() (string, *Denial) {
+		if betaLoaded {
+			return betaTip, nil
+		}
+		tip, err := g.remoteTip(ctx, tmp, env, upstream, MergeRefBeta)
+		if err != nil {
+			return "", &Denial{Code: "upstream-error", Entry: rt.entryName, Op: OpPush,
+				Hint: "cannot read upstream refs"}
+		}
+		betaLoaded = true
+		betaTip = tip
+		return tip, nil
+	}
 	for _, cmd := range cmds {
 		if isZeroOID(cmd.New) {
-			continue // deletion: already refused by checkPushCommand
+			if protectedDelete(cmd.Ref) || !deletableSourceRef(cmd.Ref) {
+				return &Denial{Code: CodeDeleteDenied, Entry: rt.entryName, Op: OpPush, Scope: cmd.Ref,
+					Hint: "ref deletion is limited to merged fix/feat/investigate source branches; protected refs are never deletable"}
+			}
+			tip, err := g.remoteTip(ctx, tmp, env, upstream, cmd.Ref)
+			if err != nil {
+				return &Denial{Code: "upstream-error", Entry: rt.entryName, Op: OpPush,
+					Hint: "cannot read upstream refs"}
+			}
+			if tip == "" {
+				return &Denial{Code: CodeDeleteDenied, Entry: rt.entryName, Op: OpPush, Scope: cmd.Ref,
+					Hint: "source branch is not present upstream; cannot prove it is merged into beta"}
+			}
+			bt, d := loadBetaTip()
+			if d != nil {
+				return d
+			}
+			if bt == "" {
+				return &Denial{Code: CodeDeleteDenied, Entry: rt.entryName, Op: OpPush, Scope: cmd.Ref,
+					Hint: "beta ref is missing upstream; cannot prove source branch is merged"}
+			}
+			proofs = append(proofs, &proof{cmd: cmd, tip: tip, from: bt, delete: true, resolved: walkInconclusive})
+			continue
 		}
 		tip, err := g.remoteTip(ctx, tmp, env, upstream, cmd.Ref)
 		if err != nil {
@@ -557,7 +604,7 @@ func (g *GitRelay) checkAncestry(ctx context.Context, rt *gitRoute, cmds []pushC
 		if tip == "" || strings.EqualFold(tip, cmd.New) {
 			continue // creating the ref, or no-op update: nothing to prove
 		}
-		proofs = append(proofs, &proof{cmd: cmd, tip: tip, resolved: walkInconclusive})
+		proofs = append(proofs, &proof{cmd: cmd, tip: tip, from: cmd.New, resolved: walkInconclusive})
 	}
 	if len(proofs) == 0 {
 		return nil
@@ -606,7 +653,7 @@ func (g *GitRelay) checkAncestry(ctx context.Context, rt *gitRoute, cmds []pushC
 			if p.resolved == walkProven || p.resolved == walkDisproven {
 				continue
 			}
-			p.resolved, p.missing = g.walkIsAncestor(ctx, tmp, p.tip, p.cmd.New)
+			p.resolved, p.missing = g.walkIsAncestor(ctx, tmp, p.tip, p.from)
 		}
 	}
 	allProven := func() bool {
@@ -617,14 +664,21 @@ func (g *GitRelay) checkAncestry(ctx context.Context, rt *gitRoute, cmds []pushC
 		}
 		return true
 	}
+	disprovenDenial := func(p *proof) *Denial {
+		if p.delete {
+			return &Denial{Code: CodeDeleteDenied, Entry: rt.entryName, Op: OpPush, Scope: p.cmd.Ref,
+				Hint: "source branch is not merged into beta; refusing the delete"}
+		}
+		return &Denial{Code: CodeNonFastForward, Entry: rt.entryName, Op: OpPush, Scope: p.cmd.Ref,
+			Hint: "update is not a fast-forward of the current upstream tip"}
+	}
 	walkAll()
 	if allProven() {
 		return nil
 	}
 	for _, p := range proofs {
 		if p.resolved == walkDisproven {
-			return &Denial{Code: CodeNonFastForward, Entry: rt.entryName, Op: OpPush, Scope: p.cmd.Ref,
-				Hint: "update is not a fast-forward of the current upstream tip"}
+			return disprovenDenial(p)
 		}
 	}
 
@@ -651,21 +705,32 @@ func (g *GitRelay) checkAncestry(ctx context.Context, rt *gitRoute, cmds []pushC
 			return nil
 		}
 	}
-	// Expansion 2: commit-only history of the updated refs themselves.
+	// Expansion 2: commit-only history of the updated refs themselves (for
+	// a deletion, of beta, the ref whose history must contain the source tip).
 	fetchedRefs := map[string]string{}
 	for _, p := range proofs {
 		if p.resolved == walkProven {
 			continue
 		}
-		if _, ok := fetchedRefs[p.cmd.Ref]; ok {
+		ref := p.cmd.Ref
+		if p.delete {
+			ref = MergeRefBeta
+		}
+		if _, ok := fetchedRefs[ref]; ok {
 			continue
 		}
 		local := "refs/cred/tip"
-		if len(fetchedRefs) > 0 {
+		if p.delete {
+			// Key the cached ref by the live beta tip: the shared cache
+			// outlives one push, and fetchSingleRef treats an already-present
+			// local ref as done. A beta that advanced must fetch its new
+			// commits, not reuse the previous tip's ref name.
+			local = "refs/cred/beta-" + strings.ToLower(p.from)
+		} else if len(fetchedRefs) > 0 {
 			local = fmt.Sprintf("refs/cred/tip%d", len(fetchedRefs))
 		}
-		fetchedRefs[p.cmd.Ref] = local
-		g.fetchSingleRef(ctx, tmp, fetchDir, env, upstream, p.cmd.Ref, local, commitOnlyFetchVariants())
+		fetchedRefs[ref] = local
+		g.fetchSingleRef(ctx, tmp, fetchDir, env, upstream, ref, local, commitOnlyFetchVariants())
 	}
 	walkAll()
 	if allProven() {
@@ -700,16 +765,25 @@ func (g *GitRelay) checkAncestry(ctx context.Context, rt *gitRoute, cmds []pushC
 			}
 		}
 	}
-	// Final: a proven non-fast-forward anywhere dominates; anything still
-	// undecided after the bounded, on-demand expansions is refused closed.
+	// Final: a proven non-fast-forward (or unmerged deletion) anywhere
+	// dominates; anything still undecided after the bounded, on-demand
+	// expansions is refused closed.
 	for _, p := range proofs {
 		if p.resolved == walkDisproven {
-			return &Denial{Code: CodeNonFastForward, Entry: rt.entryName, Op: OpPush, Scope: p.cmd.Ref,
-				Hint: "update is not a fast-forward of the current upstream tip"}
+			return disprovenDenial(p)
 		}
 	}
-	return &Denial{Code: CodeNonFastForward, Entry: rt.entryName, Op: OpPush,
-		Hint: "fast-forward cannot be verified; refusing the update"}
+	for _, p := range proofs {
+		if p.resolved != walkProven {
+			if p.delete {
+				return &Denial{Code: CodeDeleteDenied, Entry: rt.entryName, Op: OpPush, Scope: p.cmd.Ref,
+					Hint: "source branch merge into beta cannot be verified; refusing the delete"}
+			}
+			return &Denial{Code: CodeNonFastForward, Entry: rt.entryName, Op: OpPush,
+				Hint: "fast-forward cannot be verified; refusing the update"}
+		}
+	}
+	return nil
 }
 
 // remoteTip returns the current OID of one ref, or "" if it does not exist.
