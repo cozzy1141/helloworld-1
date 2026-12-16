@@ -12,7 +12,8 @@
 #   3. 注释掉 crontab 里 4 条 bridge keepalive（offload、mcp-bridge、ui-proxy、
 #      dash-tasks），colab-lab 的 harness keepalive 不动；先备份 crontab。
 #   4. 构建 bridge-control:local 镜像，docker compose --env-file
-#      deploy/docker/control.env up -d（env 文件缺失则退出），自检端口。
+#      deploy/docker/control.env up -d，自检端口；relay 容器运行环境文件由
+#      compose 的 env_file 指定，两类 env 文件缺失都在停止旧服务前报错。
 #
 # 回滚：
 #   sudo docker compose -f deploy/docker/compose.control.yml down
@@ -22,18 +23,24 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 SUDO="sudo"
-$SUDO -v
 STATE="$HOME/.local/state/bridge"
-mkdir -p "$STATE"
 log() { echo "[$(date '+%F %T')] $*"; }
 
 # compose 插值变量文件固定从 control.env 读取，避免漏掉镜像/版本后悄悄回到
 # 旧镜像或默认值（reports/cred-enable-reaudit-20261214.md 要求 mandatory）。
 ENV_FILE="${BRIDGE_CONTROL_ENV_FILE:-deploy/docker/control.env}"
-if [ ! -f "$ENV_FILE" ]; then
-  log "ERROR: 缺少 compose 变量文件 $ENV_FILE；先 cp deploy/docker/control.env.example $ENV_FILE && chmod 600 $ENV_FILE"
+if [ ! -f "$ENV_FILE" ] || [ ! -r "$ENV_FILE" ]; then
+  log "ERROR: compose 变量文件缺失或不可读: $ENV_FILE；请参照 deploy/docker/control.env.example" >&2
   exit 2
 fi
+# 与 compose.control.yml 的 relay.env_file 一致，仅校验，不读取到 shell。
+RELAY_ENV_FILE=/home/collin/.config/bridge/relay.env
+if [ ! -f "$RELAY_ENV_FILE" ] || [ ! -r "$RELAY_ENV_FILE" ]; then
+  log "ERROR: relay env-file 缺失或不可读: $RELAY_ENV_FILE；未停止旧服务" >&2
+  exit 2
+fi
+$SUDO -v
+mkdir -p "$STATE"
 CONTROL_IMAGE=$(sed -n 's/^[[:space:]]*BRIDGE_CONTROL_IMAGE=//p' "$ENV_FILE" | tail -1)
 CONTROL_IMAGE="${CONTROL_IMAGE:-bridge-control:local}"
 CONTROL_VERSION=$(sed -n 's/^[[:space:]]*BRIDGE_VERSION=//p' "$ENV_FILE" | tail -1)

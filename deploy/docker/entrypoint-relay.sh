@@ -17,7 +17,7 @@ die() { log "ERROR: $*"; exit 1; }
 # 并让路，而不是静默降级。策略目录可由 RELAY_POLICY_DIR 覆盖；控制/状态
 # 文件路径可由 RELAY_CONTROL / RELAY_STATUS 覆盖。合并模式下密钥走各策略
 # 的 token_file，不需要 RELAY_TOKEN。
-POLICY_DIR="${RELAY_POLICY_DIR:-/home/bridge/.config/bridge/executors}"
+POLICY_DIR="${RELAY_POLICY_DIR:-${HOME:-/home/bridge}/.config/bridge/executors}"
 BIN="${BRIDGE_BIN:-/usr/local/bin/bridge}"
 
 # 2026-12-16 事故：镜像默认 uid 10001 读不了宿主 0700 策略目录，旧入口把
@@ -34,27 +34,36 @@ if [ -d "$POLICY_DIR" ]; then
   if [ ! -r "$POLICY_DIR" ] || [ ! -x "$POLICY_DIR" ] || ! ls -A "$POLICY_DIR" >/dev/null 2>&1; then
     fail_policy_dir "strategy executors directory is unreadable"
   fi
+  # 显式配置策略目录（控制面固定）即要求合并模式；由 Go 解析完整策略，
+  # 空目录/坏策略也不能回退成单后端。只有缺省路径才自动检测模式。
+  if [ -n "${RELAY_POLICY_DIR:-}" ]; then
+    merged=1
+  fi
   for f in "$POLICY_DIR"/*.json; do
-    [ -e "$f" ] || continue
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    case "${f##*/}" in *.bak*) continue ;; esac
+    [ ! -d "$f" ] || continue
     if [ ! -f "$f" ] || [ ! -r "$f" ]; then
       fail_policy_dir "policy file is unreadable: $f"
     fi
-    if grep -q '"relay"[[:space:]]*:[[:space:]]*[0-9]' "$f"; then
-      merged=1
-      break
+    if [ "$merged" -eq 0 ]; then
+      if grep -q '"relay"[[:space:]]*:[[:space:]]*[0-9]' "$f"; then
+        merged=1
+      elif [ "$?" -ne 1 ]; then
+        fail_policy_dir "cannot read policy file: $f"
+      fi
     fi
   done
-elif [ -e "$POLICY_DIR" ] || [ -L "$POLICY_DIR" ]; then
-  fail_policy_dir "RELAY_POLICY_DIR exists but is not a directory"
 else
-  # 不存在可以是合法的独立单后端部署；但父目录无权限时 [ -d ] 也会为假，
-  # 必须把权限错误与“真的不存在”区分开，避免又静默降级。
-  access_err=$(ls -ld "$POLICY_DIR" 2>&1 >/dev/null || true)
-  case "$access_err" in
-    *[Pp]ermission\ denied*) fail_policy_dir "cannot access policy directory: $access_err" ;;
-  esac
-  if [ -n "${RELAY_POLICY_DIR:-}" ]; then
-    fail_policy_dir "RELAY_POLICY_DIR is explicitly set but inaccessible: ${access_err:-no such directory}"
+  # [ -d ] 为假也可能是父目录不可遍历。仅允许真正缺失的默认路径回退。
+  access_err=$(LC_ALL=C ls -ld "$POLICY_DIR" 2>&1 >/dev/null || true)
+  if [ -z "${RELAY_POLICY_DIR:-}" ]; then
+    case "$access_err" in
+      *': No such file or directory') access_err=missing-default ;;
+    esac
+  fi
+  if [ "$access_err" != missing-default ]; then
+    fail_policy_dir "cannot access policy directory: ${access_err:-not a directory}"
   fi
 fi
 
@@ -65,7 +74,7 @@ if [ "$merged" -eq 1 ]; then
   if [ -n "${RELAY_MAX_CONNS:-}" ]; then
     set -- "$@" -max-conns "$RELAY_MAX_CONNS"
   fi
-  log "merged policies found in $POLICY_DIR, starting executor relay -all"
+  log "using policies in $POLICY_DIR, starting executor relay -all"
   exec "$BIN" "$@"
 fi
 

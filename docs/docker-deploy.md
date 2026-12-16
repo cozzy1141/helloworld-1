@@ -61,30 +61,26 @@ docker build --target executor --build-arg VERSION=2.0.0 -t bridge-executor:2.0.
 > 18881/19002-19005 全部消失。现在：Dockerfile `relay` 阶段默认
 > `USER 1000:1000` + `ENV HOME=/home/bridge`；`compose.relay.yml` 仍显式固定
 > `user: "1000:1000"`、`env_file: relay.env`、`HOME=/home/bridge`；
-> `compose.control.yml` 的 relay 也显式固定 `user: "1000:1000"`；
-> `entrypoint-relay.sh` 遇到不可读策略目录/文件直接报错退出，healthcheck
-> 也判不健康，不再静默降级。旧镜像手工 `docker run` 若仍漏掉
-> `--user 1000:1000` 会 fail-loud 而不是带病运行。
+> 控制面重建也必须显式用 `1000:1000`（包括旧镜像），并加载宿主
+> `/home/collin/.config/bridge/relay.env`。当前入口遇到不可读策略目录或
+> 策略文件会报路径和 uid 并退出，不再静默降级。不要依赖旧镜像的入口脚本。
 
 ---
 
 ## 2. 分发端（relay）
 
-> **控制面合并部署是唯一正确姿势**：本控制面的 relay 必须是单进程多 group
-> （bridge executor relay -all，见 deploy/docker/compose.control.yml /
-> run-control-docker.sh），当前托管的是 colab 组 18881/19002（以及 19003-19005）；
-> agent 组 18880/19001 随 `executors/agent.json` 删除已于 2026-11-28 停用（C6），
-> 显式恢复步骤见 docs/relay-groups.md 第 6 节。
-> compose.relay.yml 是独立单后端部署专用：它启动旧 bridge relay 入口，
-> 该入口会丢弃 Cmd、只起 agent 一个后端。2026-11-29 事故：用它重建
-> bridge-relay 后 19002-19005 与 18881 全灭，colab 通道断了数小时。
-> 入口脚本现已在检测到合并策略时自动切到 -all，但部署仍应走
-> compose.control.yml，不要用本文件重建控制面的 relay。
->
-> 2026-12-16 再次确认：若策略目录存在但当前 uid 不可读，入口与 healthcheck
-> 都必须 fail-loud；compose.relay.yml 已持久化 `user: "1000:1000"` +
-> `env_file: relay.env`，控制面脚本 `run-control-compose.sh` 强制读取
-> `deploy/docker/control.env`（`--env-file`），不再依赖临时命令行补丁。
+**重建控制面的 `bridge-relay`**：用 `python3 deploy/relay-spec-guard.py plan`
+先查看 canonical 计划，维护窗口内再通过同一入口的 `rebuild` 重建。计划和实际
+`docker run` 都固定 `--user 1000:1000 --env-file /home/collin/.config/bridge/relay.env`，
+并要求容器以 `/home/bridge/.config/bridge/executors` 的策略跑 `executor relay -all`
+（各组见 [relay-groups.md](relay-groups.md) 第 6 节）。宿主 `relay.env` 必须可读
+（建议权限 `0600`），不进 Git。缺失或不可读时，守卫在移除旧容器前退出。
+`docker inspect` 只显示生效的环境变量，**不记录** `--env-file` 来源，不能据此手抄重建命令。
+
+全栈部署的 `compose.control.yml` 也把这份宿主文件作为 relay 服务必需的 `env_file`；
+`run-control-compose.sh` 的 `--env-file deploy/docker/control.env` 只用于 Compose 插值，不能替代它。
+`run-control-docker.sh` 的 relay `docker run` 同样传入宿主文件。不要用下面的
+`compose.relay.yml` 重建控制面：它仅供独立 relay，使用项目目录内的 `relay.env`，没有控制面策略挂载。
 
 ### 2.1 启动
 

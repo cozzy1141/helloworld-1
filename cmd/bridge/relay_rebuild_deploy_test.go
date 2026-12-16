@@ -1,16 +1,12 @@
+//go:build linux
+
 package main
 
 // REGRESSION (2026-12-16 relay rebuild user incident):
 // A bridge-relay rebuild ran with the image default uid 10001, could not read the
 // host-mounted 0700 executors policy directory, and the entrypoint silently fell
-// back to single-backend mode.  These tests pin:
-//   - compose.relay.yml persists user "1000:1000", HOME and env_file: relay.env;
-//   - compose.control.yml / run-control-docker.sh keep --user 1000:1000 and
-//     run-control-compose.sh passes the control.env --env-file;
-//   - the relay entrypoint exits non-zero (never falls back to single-backend)
-//     when the policy directory or a policy file is unreadable;
-//   - readable merged policies still start `executor relay -all`, and a truly
-//     absent default policy dir still supports standalone single-backend mode.
+// back to single-backend mode. These tests exercise startup under Linux
+// permissions; relay_rebuild_deploy_static_test.go checks the rebuild defaults.
 
 import (
 	"os"
@@ -22,58 +18,15 @@ import (
 )
 
 const (
-	relayEntrypointPath    = "../../deploy/docker/entrypoint-relay.sh"
-	relayHealthcheckPath   = "../../deploy/docker/healthcheck-relay.sh"
-	relayComposePath       = "../../deploy/docker/compose.relay.yml"
-	relayDockerfilePath    = "../../deploy/docker/Dockerfile"
-	relayControlCompose    = "../../deploy/docker/compose.control.yml"
-	relayControlComposeSh  = "../../deploy/docker/run-control-compose.sh"
-	relayControlDockerSh   = "../../deploy/docker/run-control-docker.sh"
 	relayTestToken         = "0123456789abcdefghijklmnopqrstuv"
 	relayTestPolicyContent = `{"version":2,"name":"colab","listen":{"backend":19002,"relay":18881}}`
 )
 
-func readRelayDeployFile(t *testing.T, path string) []byte {
-	t.Helper()
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read %s: %v", path, err)
-	}
-	return raw
-}
-
-func relayComposeBlock(t *testing.T, src, name string) string {
-	t.Helper()
-	lines := strings.Split(src, "\n")
-	start := -1
-	for i, line := range lines {
-		if line == "  "+name+":" {
-			start = i
-			continue
-		}
-		if start >= 0 && strings.HasPrefix(line, "  ") && !strings.HasPrefix(line, "   ") &&
-			strings.HasSuffix(line, ":") {
-			return strings.Join(lines[start:i], "\n")
-		}
-	}
-	if start < 0 {
-		t.Fatalf("compose service %q not found", name)
-	}
-	return strings.Join(lines[start:], "\n")
-}
-
-// relayTestTempDir 必须位于所有 uid 都可遍历的路径下（t.TempDir 在 /tmp/.pi/...
-// 下，祖先 0700 会让 nobody 连测试脚本都打不开），并限制在任务临时目录内。
+// TMPDIR must be traversable by uid 10001 when root runs permission tests.
+// Unlike t.TempDir, this creates only one private directory below TMPDIR.
 func relayTestTempDir(t *testing.T) string {
 	t.Helper()
-	base := "/tmp/lane-relayuser0900"
-	if err := os.MkdirAll(base, 0o755); err != nil {
-		t.Fatalf("mkdir %s: %v", base, err)
-	}
-	if err := os.Chmod(base, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	dir, err := os.MkdirTemp(base, "relaytest-")
+	dir, err := os.MkdirTemp("", "relaytest-")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,76 +35,6 @@ func relayTestTempDir(t *testing.T) string {
 		_ = os.RemoveAll(dir)
 	})
 	return dir
-}
-
-func TestRelayDeployPinsUserAndEnvFile(t *testing.T) {
-	relayCompose := string(readRelayDeployFile(t, relayComposePath))
-	block := relayComposeBlock(t, relayCompose, "relay")
-	for _, want := range []string{
-		`user: "1000:1000"`,
-		"env_file:",
-		"- relay.env",
-		"HOME: /home/bridge",
-	} {
-		if !strings.Contains(block, want) {
-			t.Errorf("compose.relay.yml relay service missing %q (rebuild without --user would run as uid 10001)", want)
-		}
-	}
-
-	controlCompose := string(readRelayDeployFile(t, relayControlCompose))
-	controlRelay := relayComposeBlock(t, controlCompose, "relay")
-	for _, want := range []string{
-		`user: "1000:1000"`,
-		"executor relay -all",
-		"-dir /home/bridge/.config/bridge/executors",
-	} {
-		if !strings.Contains(controlRelay, want) {
-			t.Errorf("compose.control.yml relay service missing %q", want)
-		}
-	}
-
-	controlComposeSh := string(readRelayDeployFile(t, relayControlComposeSh))
-	for _, want := range []string{
-		"deploy/docker/control.env",
-		"--env-file",
-		"deploy/docker/compose.control.yml",
-	} {
-		if !strings.Contains(controlComposeSh, want) {
-			t.Errorf("run-control-compose.sh missing %q (compose env-file must be persisted)", want)
-		}
-	}
-
-	controlDockerSh := string(readRelayDeployFile(t, relayControlDockerSh))
-	if !strings.Contains(controlDockerSh, "--user 1000:1000") {
-		t.Error("run-control-docker.sh must keep --user 1000:1000")
-	}
-
-	dockerfile := string(readRelayDeployFile(t, relayDockerfilePath))
-	relayStage := relayDockerStage(t, dockerfile)
-	for _, want := range []string{
-		"USER 1000:1000",
-		"ENV HOME=/home/bridge",
-		"adduser -D -u 1000",
-		"chown -R collin:collin /home/bridge",
-	} {
-		if !strings.Contains(relayStage, want) {
-			t.Errorf("Dockerfile relay stage missing %q (image default would regress to uid 10001)", want)
-		}
-	}
-}
-
-func relayDockerStage(t *testing.T, dockerfile string) string {
-	t.Helper()
-	start := strings.Index(dockerfile, "FROM alpine:3.22 AS relay")
-	if start < 0 {
-		t.Fatal("Dockerfile relay stage not found")
-	}
-	rest := dockerfile[start:]
-	next := strings.Index(rest, "\nFROM ")
-	if next < 0 {
-		return rest
-	}
-	return rest[:next]
 }
 
 func TestRelayDeployScriptsSyntax(t *testing.T) {
@@ -180,7 +63,14 @@ func relayTestEnv(t *testing.T, root string) (script, fakeBin, argvFile string, 
 	if err := os.WriteFile(script, raw, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	argvFile = filepath.Join(root, "argv.txt")
+	record := filepath.Join(root, "record")
+	if err := os.Mkdir(record, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(record, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	argvFile = filepath.Join(record, "argv.txt")
 	fakeBin = filepath.Join(root, "fake-bridge")
 	fake := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$RELAY_TEST_ARGV\"\n"
 	if err := os.WriteFile(fakeBin, []byte(fake), 0o755); err != nil {
@@ -199,13 +89,13 @@ func relayTestEnv(t *testing.T, root string) (script, fakeBin, argvFile string, 
 	return script, fakeBin, argvFile, baseEnv
 }
 
-func runRelayEntrypoint(t *testing.T, script string, env []string, asNobody bool) (string, error) {
+func runRelayScript(t *testing.T, script string, env []string, asImageUser bool) (string, error) {
 	t.Helper()
 	cmd := exec.Command("sh", script)
 	cmd.Env = env
-	if asNobody && os.Geteuid() == 0 {
+	if asImageUser && os.Geteuid() == 0 {
 		cmd.SysProcAttr = &syscall.SysProcAttr{
-			Credential: &syscall.Credential{Uid: 65534, Gid: 65534},
+			Credential: &syscall.Credential{Uid: 10001, Gid: 10001},
 		}
 	}
 	out, err := cmd.CombinedOutput()
@@ -223,7 +113,7 @@ func requireRelayArgPair(t *testing.T, argv []string, flag, want string) {
 }
 
 func TestRelayEntrypointFailsLoudWhenPolicyDirUnreadable(t *testing.T) {
-	// 以 nobody 执行才能真实模拟 uid 10001 读不了宿主 0700 目录。
+	// Root drops to the legacy image uid; non-root tests remove owner permissions.
 	for _, tc := range []struct {
 		name string
 		make func(root string) string
@@ -250,13 +140,16 @@ func TestRelayEntrypointFailsLoudWhenPolicyDirUnreadable(t *testing.T) {
 			},
 		},
 		{
-			name: "file-permission",
+			name: "default-file-permission-after-relay-match",
 			make: func(root string) string {
-				dir := filepath.Join(root, "executors")
+				dir := filepath.Join(root, "home", ".config", "bridge", "executors")
 				if err := os.MkdirAll(dir, 0o755); err != nil {
 					t.Fatal(err)
 				}
-				file := filepath.Join(dir, "colab.json")
+				if err := os.WriteFile(filepath.Join(dir, "colab.json"), []byte(relayTestPolicyContent), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				file := filepath.Join(dir, "z-last.json")
 				if err := os.WriteFile(file, []byte(relayTestPolicyContent), 0o644); err != nil {
 					t.Fatal(err)
 				}
@@ -272,9 +165,9 @@ func TestRelayEntrypointFailsLoudWhenPolicyDirUnreadable(t *testing.T) {
 			},
 		},
 		{
-			name: "parent-permission",
+			name: "default-parent-permission",
 			make: func(root string) string {
-				parent := filepath.Join(root, "secret")
+				parent := filepath.Join(root, "home", ".config", "bridge")
 				dir := filepath.Join(parent, "executors")
 				if err := os.MkdirAll(dir, 0o755); err != nil {
 					t.Fatal(err)
@@ -296,26 +189,36 @@ func TestRelayEntrypointFailsLoudWhenPolicyDirUnreadable(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := relayTestTempDir(t)
-			if err := os.Chmod(root, 0o777); err != nil {
+			if err := os.Chmod(root, 0o755); err != nil {
 				t.Fatal(err)
 			}
 			script, _, argvFile, env := relayTestEnv(t, root)
 			policyDir := tc.make(root)
-			env = append(env,
-				"RELAY_POLICY_DIR="+policyDir,
-				"RELAY_TOKEN="+relayTestToken,
-				"RELAY_LISTEN=:0",
-			)
-			out, err := runRelayEntrypoint(t, script, env, true)
+			env = append(env, "RELAY_TOKEN="+relayTestToken, "RELAY_LISTEN=:0")
+			if !strings.HasPrefix(tc.name, "default-") {
+				env = append(env, "RELAY_POLICY_DIR="+policyDir)
+			}
+			out, err := runRelayScript(t, script, env, true)
 			if err == nil {
 				t.Fatalf("entrypoint exited 0 for unreadable policy dir (%s); silently degraded:\n%s", tc.name, out)
 			}
-			if !strings.Contains(out, "拒绝静默降级") || !strings.Contains(out, "uid=") {
+			if !strings.Contains(out, "拒绝静默降级") || !strings.Contains(out, "uid=") ||
+				!strings.Contains(out, policyDir) {
 				t.Errorf("error should explain permission/fail-loud reason, got:\n%s", out)
 			}
 			if _, statErr := os.Stat(argvFile); statErr == nil {
 				raw, _ := os.ReadFile(argvFile)
 				t.Errorf("fake bridge was invoked despite unreadable policy dir; argv:\n%s", raw)
+			}
+			if tc.name != "default-file-permission-after-relay-match" {
+				health := filepath.Join(root, "healthcheck")
+				if err := os.WriteFile(health, readRelayDeployFile(t, relayHealthcheckPath), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				out, err := runRelayScript(t, health, env, true)
+				if err == nil || !strings.Contains(out, "relay healthcheck: ERROR:") || !strings.Contains(out, policyDir) {
+					t.Errorf("healthcheck must reject inaccessible policies before probing ports: %v\n%s", err, out)
+				}
 			}
 		})
 	}
@@ -326,7 +229,7 @@ func TestRelayEntrypointFailsLoudWhenExplicitPolicyDirMissing(t *testing.T) {
 	script, _, argvFile, env := relayTestEnv(t, root)
 	missing := filepath.Join(root, "does-not-exist")
 	env = append(env, "RELAY_POLICY_DIR="+missing, "RELAY_TOKEN="+relayTestToken)
-	out, err := runRelayEntrypoint(t, script, env, false)
+	out, err := runRelayScript(t, script, env, false)
 	if err == nil {
 		t.Fatalf("entrypoint exited 0 for explicitly configured missing policy dir:\n%s", out)
 	}
@@ -341,7 +244,8 @@ func TestRelayEntrypointFailsLoudWhenExplicitPolicyDirMissing(t *testing.T) {
 func TestRelayEntrypointReadableMergedPolicyStartsAll(t *testing.T) {
 	root := relayTestTempDir(t)
 	script, _, argvFile, env := relayTestEnv(t, root)
-	policyDir := filepath.Join(root, "executors")
+	// Keep exercising auto-detection for callers that don't set RELAY_POLICY_DIR.
+	policyDir := filepath.Join(root, "home", ".config", "bridge", "executors")
 	if err := os.MkdirAll(policyDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -349,11 +253,10 @@ func TestRelayEntrypointReadableMergedPolicyStartsAll(t *testing.T) {
 		t.Fatal(err)
 	}
 	env = append(env,
-		"RELAY_POLICY_DIR="+policyDir,
 		"RELAY_CONTROL="+filepath.Join(root, "relay-control.json"),
 		"RELAY_STATUS="+filepath.Join(root, "relay-status.json"),
 	)
-	out, err := runRelayEntrypoint(t, script, env, false)
+	out, err := runRelayScript(t, script, env, false)
 	if err != nil {
 		t.Fatalf("entrypoint failed for readable merged policy dir: %v\n%s", err, out)
 	}
@@ -371,6 +274,33 @@ func TestRelayEntrypointReadableMergedPolicyStartsAll(t *testing.T) {
 	requireRelayArgPair(t, argv, "-dir", policyDir)
 }
 
+func TestRelayEntrypointExplicitPolicyDirDoesNotFallBackWithoutRelayMatch(t *testing.T) {
+	root := relayTestTempDir(t)
+	script, _, _, env := relayTestEnv(t, root)
+	policyDir := filepath.Join(root, "executors")
+	if err := os.Mkdir(policyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Model the executor loader rejecting an empty directory. Even with a usable
+	// standalone token the entrypoint must never retry as `bridge relay`.
+	fakeBin := filepath.Join(root, "fake-bridge")
+	fake := `#!/bin/sh
+if [ "$1 $2 $3" = 'executor relay -all' ]; then
+  echo 'no executor policies' >&2
+  exit 3
+fi
+exit 0
+`
+	if err := os.WriteFile(fakeBin, []byte(fake), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env = append(env, "RELAY_POLICY_DIR="+policyDir, "RELAY_TOKEN="+relayTestToken)
+	out, err := runRelayScript(t, script, env, false)
+	if exitErr, ok := err.(*exec.ExitError); !ok || exitErr.ExitCode() != 3 || !strings.Contains(out, "no executor policies") {
+		t.Fatalf("expected merged loader failure, no standalone retry: %v\n%s", err, out)
+	}
+}
+
 func TestRelayEntrypointMissingDefaultPolicyDirAllowsStandalone(t *testing.T) {
 	root := relayTestTempDir(t)
 	script, _, argvFile, env := relayTestEnv(t, root)
@@ -380,7 +310,7 @@ func TestRelayEntrypointMissingDefaultPolicyDirAllowsStandalone(t *testing.T) {
 		t.Fatal(err)
 	}
 	env = append(env, "RELAY_TOKEN="+relayTestToken, "RELAY_LISTEN=:8780")
-	out, err := runRelayEntrypoint(t, script, env, false)
+	out, err := runRelayScript(t, script, env, false)
 	if err != nil {
 		t.Fatalf("standalone entrypoint failed when default policy dir is absent: %v\n%s", err, out)
 	}
@@ -404,21 +334,4 @@ func relayHasExact(argv []string, want string) bool {
 		}
 	}
 	return false
-}
-
-func TestValidatePolicyDirStartupRejectsBadPaths(t *testing.T) {
-	root := relayTestTempDir(t)
-	if err := validatePolicyDirStartup(filepath.Join(root, "missing")); err == nil {
-		t.Fatal("missing policy dir should fail startup validation")
-	}
-	file := filepath.Join(root, "not-a-dir")
-	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := validatePolicyDirStartup(file); err == nil {
-		t.Fatal("non-directory policy path should fail startup validation")
-	}
-	if err := validatePolicyDirStartup(root); err != nil {
-		t.Fatalf("readable directory should pass startup validation: %v", err)
-	}
 }
