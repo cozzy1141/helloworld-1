@@ -53,6 +53,7 @@ var (
 	ErrInvalidTransition = errors.New("bridgedb: invalid lease transition")
 	ErrSchemaTooNew      = errors.New("bridgedb: database schema is newer than this binary")
 	ErrMigrationChanged  = errors.New("bridgedb: applied migration checksum changed")
+	ErrUnsupported       = errors.New("bridgedb: configuration not supported")
 )
 
 // Source values shared by colab-lab and bridge components.
@@ -112,6 +113,10 @@ type Options struct {
 	Hostname   string
 	PID        int
 	NoRegister bool
+	// ReadOnly opens an existing database without migrations, instance
+	// registration, or any write. Dash uses this so rendering never creates or
+	// mutates unified state.
+	ReadOnly bool
 }
 
 // Health is the non-fatal startup status returned by Health. A newer schema
@@ -191,6 +196,9 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 		return nil, fmt.Errorf("bridgedb: resolve path: %w", err)
 	}
 	opts.Path = abs
+	if opts.ReadOnly {
+		return openReadOnly(ctx, opts, abs)
+	}
 	if err := os.MkdirAll(filepath.Dir(abs), 0o700); err != nil {
 		return nil, fmt.Errorf("bridgedb: create state dir: %w", err)
 	}
@@ -221,6 +229,31 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 	if err := s.registerInstance(ctx); err != nil {
 		_ = db.Close()
 		return nil, err
+	}
+	return s, nil
+}
+
+// openReadOnly opens an existing unified DB without creating files or running
+// migrations. A newer on-disk schema remains readable but is reported as
+// degraded, which lets readers fall back to legacy JSON during a mixed-version
+// rollout.
+func openReadOnly(ctx context.Context, opts Options, abs string) (*Store, error) {
+	if _, err := os.Stat(abs); err != nil {
+		return nil, fmt.Errorf("bridgedb: open read-only: %w", err)
+	}
+	db, err := sql.Open("sqlite", sqliteDSN(abs, true))
+	if err != nil {
+		return nil, fmt.Errorf("bridgedb: open sqlite read-only: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	s := &Store{db: db, path: abs, opts: opts, instanceID: newUUID()}
+	var v sql.NullInt64
+	if err := db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&v); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("bridgedb: read schema version read-only: %w", err)
+	}
+	if v.Valid && v.Int64 > int64(CurrentSchemaVersion) {
+		s.degraded = "schema_newer"
 	}
 	return s, nil
 }

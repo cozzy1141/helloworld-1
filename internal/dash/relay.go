@@ -5,12 +5,15 @@ package dash
 // relay 也不需要为了一个开关再暴露一个管理端口。
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
+	"os"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/stickland1101/bridge/internal/bridgedb"
 	"github.com/stickland1101/bridge/internal/relayctl"
 )
 
@@ -75,7 +78,7 @@ const relayStaleAfter = 30 * time.Second
 // 缺失文件按空处理：控制文件缺失 = 全部启用；状态文件缺失 = 还没有 relay
 // 上报。损坏文件不阻塞面板，只把错误显示出来。
 func (c *Collector) collectRelay() *RelayState {
-	if c.cfg.RelayControlPath == "" && c.cfg.RelayStatusPath == "" {
+	if c.cfg.RelayControlPath == "" && c.cfg.RelayStatusPath == "" && c.cfg.BridgeDBPath == "" {
 		return nil
 	}
 	now := time.Now()
@@ -93,7 +96,16 @@ func (c *Collector) collectRelay() *RelayState {
 		errs = append(errs, err.Error())
 		ctl = relayctl.NewControl()
 	}
-	status, err := relayctl.LoadStatus(c.cfg.RelayStatusPath)
+	var status *relayctl.StatusFile
+	usedUnified := false
+	if c.cfg.BridgeDBPath != "" && bridgedb.ReadEnabledFor(os.Getenv(bridgedb.ReadEnv), "relay") {
+		if us, uerr := relayctl.LoadUnifiedStatus(context.Background(), c.cfg.BridgeDBPath); uerr == nil {
+			status, err, usedUnified = us, nil, true
+		}
+	}
+	if !usedUnified {
+		status, err = relayctl.LoadStatus(c.cfg.RelayStatusPath)
+	}
 	if err != nil {
 		st.OK = false
 		errs = append(errs, err.Error())
