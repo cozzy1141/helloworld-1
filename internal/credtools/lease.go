@@ -36,6 +36,7 @@ import (
 	"time"
 
 	"github.com/stickland1101/bridge/internal/credbroker"
+	"github.com/stickland1101/bridge/internal/credevents"
 )
 
 // EnvToken is the capability token variable (same value as EnvCredToken;
@@ -313,7 +314,32 @@ func cmdBootstrap(ctx context.Context, args []string, socket string, watch bool,
 		return 0
 	}
 	interval := time.Duration(sess.Cap.RenewIntervalS) * time.Second
-	logf := func(format string, a ...any) { fmt.Fprintf(stderr, format+"\n", a...) }
+	watchSink := openWatchLogSink()
+	logf := func(format string, a ...any) {
+		line := fmt.Sprintf(format, a...)
+		fmt.Fprintln(stderr, line)
+		if watchSink == nil {
+			return
+		}
+		// Renewal/lease-end watcher logs are also appended to the unified
+		// cred_events table (spooled locally if bridge.db is unavailable). The
+		// broker's own cap.renew allow/deny rows remain authoritative for
+		// policy accounting; these rows are the client-side operational trail
+		// that previously only reached stderr.
+		decision, result, code := classifyWatchLine(line)
+		wctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = watchSink.WriteEvent(wctx, credevents.Event{
+			Actor: "cred-lease", Event: "lease.watch",
+			Capability: sess.Cap.ID, Trace: sess.Cap.Trace, Session: sess.Cap.Session,
+			Lane: sess.Cap.Lane, Lease: sess.Cap.Lease, Backend: sess.Cap.Backend,
+			Repo: sess.Cap.Repo, Decision: decision, Code: code, Result: result,
+			Detail: line,
+		})
+	}
+	if watchSink != nil {
+		defer watchSink.Close()
+	}
 	err = sess.KeepAlive(ctx, interval, logf)
 	// The lease is over (clean signal, refusal or broker loss). Remove the
 	// local capability copies so a later reader fails closed instead of
@@ -411,6 +437,39 @@ func cmdEnd(ctx context.Context, args []string, socket string, stdout, stderr io
 	}
 	_ = json.NewEncoder(stdout).Encode(map[string]any{"revoked": n})
 	return 0
+}
+
+// openWatchLogSink opens the unified cred_events sink for client-side watcher
+// logs when a database is configured or already exists. It avoids creating a
+// stray default database in test/standalone environments that never opted in.
+func openWatchLogSink() *credevents.Sink {
+	path := credevents.DefaultPath()
+	if strings.TrimSpace(os.Getenv(credevents.DefaultPathEnv)) == "" && strings.TrimSpace(os.Getenv(credevents.DefaultStateDirEnv)) == "" {
+		if _, err := os.Stat(path); err != nil {
+			return nil
+		}
+	}
+	return credevents.OpenSink(credevents.Options{Path: path})
+}
+
+func classifyWatchLine(line string) (decision, result, code string) {
+	low := strings.ToLower(line)
+	switch {
+	case strings.Contains(low, "renewed"):
+		return "allow", "ok", "renewed"
+	case strings.Contains(low, "too soon"):
+		return "deny", "denied", "renew-too-soon"
+	case strings.Contains(low, "renewal refused"):
+		return "deny", "denied", "renew-refused"
+	case strings.Contains(low, "lease ended"):
+		return "allow", "ok", "lease-ended"
+	case strings.Contains(low, "revoked after renewal failure"):
+		return "allow", "ok", "revoked-after-failure"
+	case strings.Contains(low, "duplicate watcher"):
+		return "deny", "denied", "duplicate-watcher"
+	default:
+		return "info", "log", ""
+	}
 }
 
 // writeEnvFile writes KEY=VALUE lines with 0600 through a temp file + rename so

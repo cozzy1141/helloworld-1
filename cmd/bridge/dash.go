@@ -83,6 +83,7 @@ func cmdDash(args []string) {
 	credsStore := fs.String("creds-store", "", "凭据密钥库目录（含 keys.json；空=禁用密钥库视图）")
 	credsKey := fs.String("creds-key-file", "", "凭据密钥库主密钥文件（32 字节，0600；与 -creds-store 同时给出）")
 	credsAudit := fs.String("creds-audit", "", "凭据密钥库审计日志（空=<creds-store>/audit.jsonl）")
+	credsDB := fs.String("creds-db", "", "统一凭据事件库 bridge.db（空=BRIDGE_DB 或默认 ~/.local/state/bridge/bridge.db）")
 	enrollStorePath := fs.String("enroll-store", envOr("BRIDGE_ENROLL_STORE", filepath.Join(bridgeConfigDir(), "enroll-codes.json")), "一次性注册码存储文件（只存 SHA-256，0600；空表示关闭注册码）")
 	enrollServer := fs.String("enroll-server", envOr("BRIDGE_ENROLL_SERVER", "https://code.stickland.top"), "设备侧命令里的控制面地址")
 	enrollRelayHost := fs.String("enroll-relay-host", envOr("BRIDGE_ENROLL_RELAY_HOST", "code.stickland.top"), "设备 serve 连接的 relay 主机名")
@@ -234,6 +235,7 @@ func cmdDash(args []string) {
 		CredsStorePath:        *credsStore,
 		CredsKeyFile:          *credsKey,
 		CredsAuditPath:        *credsAudit,
+		CredsDBPath:           *credsDB,
 		EnrollStore:           enrollStore,
 		EnrollServerURL:       *enrollServer,
 		EnrollRelayHost:       *enrollRelayHost,

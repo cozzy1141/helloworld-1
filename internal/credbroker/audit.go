@@ -36,6 +36,15 @@ type Event struct {
 	Code      string `json:"code,omitempty"`
 	Result    string `json:"result,omitempty"`
 	Detail    string `json:"detail,omitempty"`
+	Repo      string `json:"repo,omitempty"`
+	Ref       string `json:"ref,omitempty"`
+}
+
+// AuditSink is the unified-DB transition hook. The JSONL file remains the
+// legacy audit trail while configured; the sink receives the same sanitized
+// event row for cred_events (and buffers locally when the DB is unreachable).
+type AuditSink interface {
+	WriteAuditEvent(Event) error
 }
 
 // tokenPattern catches a plaintext capability token anywhere we are about to
@@ -65,6 +74,9 @@ func Sanitize(s string) string {
 type AuditLog struct {
 	mu      sync.Mutex
 	path    string
+	fileOn  bool
+	fileSet bool
+	sink    AuditSink
 	secrets []string // exact credential values to scrub; never written
 }
 
@@ -82,7 +94,43 @@ func OpenAuditLog(path string) (*AuditLog, error) {
 	if err := f.Close(); err != nil {
 		return nil, fmt.Errorf("cred-broker: close audit log: %w", err)
 	}
-	return &AuditLog{path: path}, nil
+	return &AuditLog{path: path, fileOn: true}, nil
+}
+
+// SetSink attaches the unified cred_events sink. Safe to call before serving.
+func (a *AuditLog) SetSink(s AuditSink) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	a.sink = s
+	a.mu.Unlock()
+}
+
+// SetFileEnabled switches the legacy JSONL audit file on/off. Dual-write is
+// the default; once dash reads the unified DB, operators turn the file off via
+// config/env (BRIDGE_CRED_AUDIT_JSONL=off) without changing code paths.
+func (a *AuditLog) SetFileEnabled(on bool) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	a.fileOn = on
+	a.fileSet = true
+	a.mu.Unlock()
+}
+
+// FileEnabled reports whether JSONL audit writes are active.
+func (a *AuditLog) FileEnabled() bool {
+	if a == nil {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.fileSet {
+		return a.path != ""
+	}
+	return a.fileOn
 }
 
 // AddSecret registers a credential value to be scrubbed from every audit row.
@@ -131,28 +179,56 @@ func (a *AuditLog) Write(ev Event) error {
 	ev.Event = a.clean(ev.Event)
 	ev.Decision = a.clean(ev.Decision)
 	ev.Result = a.clean(ev.Result)
-
-	raw, err := json.Marshal(ev)
-	if err != nil {
-		return fmt.Errorf("cred-broker: marshal audit row: %w", err)
-	}
-	raw = append(raw, '\n')
+	ev.Repo = a.clean(ev.Repo)
+	ev.Ref = a.clean(ev.Ref)
 
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.path == "" {
+	fileOn := a.fileOn && (a.fileSet || a.path != "")
+	path := a.path
+	sink := a.sink
+	a.mu.Unlock()
+
+	var fileErr, sinkErr error
+	if fileOn && path != "" {
+		raw, err := json.Marshal(ev)
+		if err != nil {
+			fileErr = fmt.Errorf("cred-broker: marshal audit row: %w", err)
+		} else {
+			raw = append(raw, '\n')
+			a.mu.Lock()
+			f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+			if err != nil {
+				fileErr = fmt.Errorf("cred-broker: open audit log: %w", err)
+			} else {
+				if _, err = f.Write(raw); err != nil {
+					fileErr = fmt.Errorf("cred-broker: write audit row: %w", err)
+				} else if err = f.Sync(); err != nil {
+					fileErr = fmt.Errorf("cred-broker: sync audit row: %w", err)
+				}
+				if cerr := f.Close(); err == nil && cerr != nil {
+					fileErr = fmt.Errorf("cred-broker: close audit row: %w", cerr)
+				}
+			}
+			a.mu.Unlock()
+		}
+	}
+	if sink != nil {
+		sinkErr = sink.WriteAuditEvent(ev)
+	}
+	// Dual-write semantics: the JSONL file and the unified sink are two copies
+	// of the same audit row. While at least one copy succeeded the row is
+	// accounted for; fail closed only when every configured copy failed.
+	if !fileOn && sink == nil {
 		return nil
 	}
-	f, err := os.OpenFile(a.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		return fmt.Errorf("cred-broker: open audit log: %w", err)
+	if sink == nil {
+		return fileErr
 	}
-	defer f.Close()
-	if _, err := f.Write(raw); err != nil {
-		return fmt.Errorf("cred-broker: write audit row: %w", err)
+	if !fileOn || path == "" {
+		return sinkErr
 	}
-	if err := f.Sync(); err != nil {
-		return fmt.Errorf("cred-broker: sync audit row: %w", err)
+	if fileErr != nil && sinkErr != nil {
+		return fmt.Errorf("%v; %w", fileErr, sinkErr)
 	}
 	return nil
 }
