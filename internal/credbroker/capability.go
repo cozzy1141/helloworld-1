@@ -347,6 +347,55 @@ func protectedPush(ref string) bool {
 	return false
 }
 
+// deletableSourcePrefixes are the only branch namespaces whose refs may be
+// deleted through the git relay, and only after checkAncestry proves the
+// deleted tip is an ancestor of the live beta tip.
+var deletableSourcePrefixes = []string{
+	"refs/heads/fix/",
+	"refs/heads/feat/",
+	"refs/heads/investigate/",
+}
+
+// deletableSourceRef reports whether ref is a source branch candidate for
+// merged-branch deletion. Merge ancestry is checked separately in
+// checkAncestry; this is only the static namespace gate.
+func deletableSourceRef(ref string) bool {
+	for _, prefix := range deletableSourcePrefixes {
+		if rest, ok := strings.CutPrefix(ref, prefix); ok && rest != "" && !strings.HasSuffix(rest, "/") {
+			return true
+		}
+	}
+	return false
+}
+
+// protectedDeletePatterns are never deletable through the relay, even if a
+// capability's RefAllow would otherwise cover them. main/master/beta are the
+// protected push refs; backup/live mirror the branch-cleanup keep patterns so
+// cleanup tooling and the relay agree on what is protected.
+var protectedDeletePatterns = []string{
+	"backup", "backup/*", "backup-*",
+	"live", "live/*", "live-*",
+}
+
+func protectedDelete(ref string) bool {
+	if protectedPush(ref) {
+		return true
+	}
+	branch, ok := strings.CutPrefix(ref, "refs/heads/")
+	if !ok || branch == "" {
+		return true
+	}
+	for _, pattern := range protectedDeletePatterns {
+		if matched, err := path.Match(pattern, branch); err == nil && matched {
+			return true
+		}
+		if pattern == branch {
+			return true
+		}
+	}
+	return false
+}
+
 // exactRefIn reports whether ref is named literally in patterns. Integration
 // refs are never matched through a glob: allow_integration must spell out the
 // protected branch it intends to write.
