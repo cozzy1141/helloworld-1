@@ -1853,6 +1853,8 @@ type acpRunner struct {
 	sleepFn func(time.Duration) bool
 	// Stage4：派发时能力票接线（默认关闭；见 cred_dispatch.go）。
 	credDispatch *credDispatchIssuer
+	// 心跳驱动的滑动续期（与 credDispatch 同时创建；见 credHeartbeat）。
+	credRenew *credHeartbeat
 	// 派发路径上的租约凭据刷新（见 cred_refresh.go）。
 	credRefresh credRefreshConfig
 	// Stage7b：租约非正常死亡时的 cred-lease end 钩子（默认关闭；见
@@ -2011,6 +2013,11 @@ func newAcpRunner(f *acpFlags, cfg *acpConfig, mgr *sched.Manager, envPairs []st
 	// environment; process-env-only lookup silently ignored production config.
 	r.credRefresh = parseCredRefreshConfig(f.lookupEnv)
 	r.credDispatch = newCredDispatchIssuer(f.lookupEnv, f.envFile, r.logf)
+	if r.credDispatch != nil {
+		// Sliding renewal rides the session heartbeat (same ticker as ping):
+		// near-expiry only, single flight, broker retry_after backoff.
+		r.credRenew = newCredHeartbeat(r.activeDispatchCred, r.renewDispatchCredHandle, r.credDispatch.cfg.Spec.TTL, r.logf)
+	}
 	if r.credDispatch == nil {
 		if raw := strings.TrimSpace(f.lookupEnv(envCredDispatch)); raw != "" {
 			r.logf("CRED-DISPATCH-SKIP trace=%s reason=dispatch-%s", cfg.trace, raw)
@@ -3463,6 +3470,8 @@ func (r *acpRunner) runSession(ctx context.Context, c *client.Client, argv []str
 		// 0 = 关闭（保持旧的“立即让位”行为）。
 		StartRetryAttempts: atoiOrTolerant(envOr("BRIDGE_START_RETRY_ATTEMPTS", "10"), 10),
 		PingEvery:          25 * time.Second,
+		// 凭据滑动续期与心跳同节拍（默认关闭时 credRenew 为 nil，tick 无操作）。
+		OnHeartbeat: r.onCredHeartbeat,
 	})
 	close(stopSample)
 	if res.ErrorCode != "stdin_offset_gap" {
