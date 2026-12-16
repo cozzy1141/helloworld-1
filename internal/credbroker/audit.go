@@ -40,7 +40,7 @@ type Event struct {
 
 // tokenPattern catches a plaintext capability token anywhere we are about to
 // write. Tokens must only ever appear as their sha256 prefix.
-var tokenPattern = regexp.MustCompile(`(?:cbt|cbk|cba)_[A-Za-z0-9_-]{8,}`)
+var tokenPattern = regexp.MustCompile(`(cbt|cbk|cba|cnb)_[A-Za-z0-9_-]{8,}`)
 
 // secretishPattern catches classic credential shapes that must never reach the
 // audit file even if a caller passes them in Detail.
@@ -54,7 +54,7 @@ func Sanitize(s string) string {
 	if s == "" {
 		return s
 	}
-	s = tokenPattern.ReplaceAllString(s, "cbt_[redacted]")
+	s = tokenPattern.ReplaceAllString(s, "${1}_[redacted]")
 	s = secretishPattern.ReplaceAllString(s, "[redacted]")
 	return s
 }

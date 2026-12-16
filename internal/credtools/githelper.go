@@ -221,7 +221,8 @@ func brokerEntryToGitHub(remote, prefix string) string {
 	return gitHubURLPrefix + strings.TrimPrefix(remote, prefix)
 }
 
-// InstallBrokerRemoteRewrite writes url.<prefix>.insteadOf = https://github.com/ (+ git@github.com:) into an existing gitconfig. No secret is written; missing file is a no-op.
+// InstallBrokerRemoteRewrite writes url.<prefix>.insteadOf for GitHub and CNB
+// into an existing gitconfig. No secret is written; missing file is a no-op.
 func InstallBrokerRemoteRewrite(gitconfigPath, brokerURL string) error {
 	prefix, ok := brokerBasePrefix(brokerURL)
 	if !ok {
@@ -233,16 +234,10 @@ func InstallBrokerRemoteRewrite(gitconfigPath, brokerURL string) error {
 		}
 		return err
 	}
-	key := "url." + prefix + ".insteadOf"
-	if err := gitConfigSet(gitconfigPath, "--replace-all", key, gitHubURLPrefix); err != nil {
+	if err := installInsteadOf(gitconfigPath, prefix, gitHubURLPrefix, gitHubSSHPrefix); err != nil {
 		return err
 	}
-	for _, v := range gitConfigValues(gitconfigPath, key) {
-		if v == gitHubSSHPrefix {
-			return nil
-		}
-	}
-	return gitConfigSet(gitconfigPath, "--add", key, gitHubSSHPrefix)
+	return installCNBRemoteRewrite(gitconfigPath, brokerURL)
 }
 
 func gitConfigValues(path, key string) []string {
