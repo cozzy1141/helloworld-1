@@ -17,8 +17,8 @@
 #   mcp-relay 18990，mcp-bridge 18995，ui-proxy 18771，codeg 3080（宿主，不在 compose 里）。
 # - 全部 restart: unless-stopped，崩了由 Docker 拉起，不再靠 cron 每分钟轮询。
 # - codeg (3080) 不进 compose：它是宿主 systemd 服务，动它会断活跃会话。
-# - 密钥不在 env 里：mcp-relay.secret / ui-proxy.auth / dash-tasks.auth 仍是
-#   ~/.local/state/bridge 下的 0600 文件，经 state volume 以原路径挂进容器。
+# - mcp-relay.secret / ui-proxy.auth / dash-tasks.auth 仍是宿主 0600 文件，
+#   经 state volume 挂进容器；relay 有自己的宿主运行环境文件（见下）。
 # - 口令更不进 argv：dash-tasks 的凭据由 entrypoint 以 -auth-file <路径> 传入，
 #   ps/docker top 只能看到路径；-auth user:pass 已废弃，新部署不要再用。
 #   （mcp-bridge 的 -secret-file、a2a-server 的 -bearer-token-file 同理。）
@@ -82,8 +82,12 @@ services:
     # 显式重复固定 user 1000:1000（anchor 已设；避免 relay 单服务被覆盖回镜像
     # 默认 uid 10001 后读不了 0700 executors 策略目录而静默降级）。
     user: "1000:1000"
+    # 容器运行环境，和 compose 用于插值的 control.env 不同；缺文件即失败。
+    env_file:
+      - /home/collin/.config/bridge/relay.env
     environment:
       HOME: /home/bridge
+      RELAY_POLICY_DIR: /home/bridge/.config/bridge/executors
       # 18880 随 agent.json 删除已停用（2026-11-28 C6，线上只剩 18881）；恢复 agent.json 时改回 "18880,18881"。
       RELAY_HEALTH_PORTS: "18881"
     volumes:

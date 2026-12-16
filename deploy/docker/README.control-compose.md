@@ -18,7 +18,7 @@ executor-link 承担，不再复活旧转发。relay 和 dash 已经在 Docker �
 
 | service | 跑什么 | 端口 | 特殊点 |
 |---|---|---|---|
-| relay | `bridge executor relay -all` | 18881/19002/19003/19004/19005（18880/19001 随 agent.json 删除已停用，2026-11-28 C6） | 沿用 run-control-docker.sh 的命令 |
+| relay | `bridge executor relay -all` | 依策略；本 compose 的健康检查为 18881 | 需要宿主 `/home/collin/.config/bridge/relay.env` |
 | dash | `bridge dash` | 8765 | 必须 `pid: host`，否则 /proc 看不到宿主 |
 | dash-tasks | `bridge dash`（带 tasks） | 8767 | 凭据只传 `-auth-file`（0600 文件），口令不进 argv/ps |
 | mcp-relay | Python `codeg-mcp-relay` | 18990 | 必须 `pid: host` + 挂宿主 `/tmp` + `/usr/local/bin/codeg-mcp`；只读挂仓内 aggregator 单文件 |
@@ -115,7 +115,7 @@ sudo python3 deploy/check_mcp_relay_override.py --live
 
 ## 密钥
 
-不在 env 里。`mcp-relay.secret` / `ui-proxy.auth` / `dash-tasks.auth` 仍是
+`mcp-relay.secret` / `ui-proxy.auth` / `dash-tasks.auth` 仍是
 `~/.local/state/bridge` 下的 0600 文件，经 state volume 以原路径挂进容器。
 `control.env.example` 里只有镜像名、版本、执行端地址，不要往里面写密钥。
 
@@ -136,9 +136,17 @@ docker compose -f deploy/docker/compose.control.yml up -d --no-deps dash-tasks
 
 ## 上线
 
-先确认 `deploy/docker/control.env` 存在（从 `control.env.example` 复制并
-`chmod 600`）；脚本会强制用 `docker compose --env-file deploy/docker/control.env`，
-缺失时直接退出，避免漏掉镜像/版本变量后回到默认旧镜像。
+两类文件都必须存在且可读（建议权限 `0600`）：
+
+- `deploy/docker/control.env`：从 `control.env.example` 配置，脚本通过 Compose 的
+  `--env-file` 读取镜像名、版本等插值变量。
+- `/home/collin/.config/bridge/relay.env`：直接注入 relay 服务的环境（服务级
+  `env_file`），不是 Compose 插值文件。文件不进 Git，不要打印其内容。
+
+启动脚本会在停旧服务之前检查这两个文件。只重建生产 `bridge-relay` 请用
+`python3 deploy/relay-spec-guard.py plan` / `rebuild`，不要改用独立 `compose.relay.yml`。
+守卫固定 `--user 1000:1000 --env-file /home/collin/.config/bridge/relay.env`；
+`docker inspect` 无法显示注入环境变量的文件来源。
 
 ```bash
 cp deploy/docker/control.env.example deploy/docker/control.env
@@ -169,7 +177,8 @@ crontab ~/.local/state/bridge/crontab.bak-<日期>   # 恢复 cron
 ## 校验（不动现网）
 
 ```bash
-docker compose -f deploy/docker/compose.control.yml config   # 只解析，不启动
+docker compose -f deploy/docker/compose.control.yml config --quiet # 不打印展开的环境值
+python3 deploy/relay-spec-guard-regress.py                   # fake Docker/Curl，不启容器
 python3 deploy/test_mcp_relay_override_persist.py             # 静态回归
 python3 deploy/check_mcp_relay_override.py                    # 静态部署校验
 ```

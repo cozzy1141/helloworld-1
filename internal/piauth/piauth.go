@@ -90,14 +90,27 @@ func WithGatewayRetrySettings(raw []byte) ([]byte, bool) {
 // 值为 null 时根本不发 reasoning_effort 参数——两条路都永不发出 "none"。
 // 同理 samplingParams 里若有人写 reasoning_effort=none 一并删除（省略参数）。
 //
-// 只在真有 "none" 时重新序列化；无改动/解析失败原样返回，绝不把一份能用的配置改坏。
+// 2026-12-16 补缺档：只改已有 "none" 不够。pi 的 openai-responses / azure /
+// openrouter 等格式在 thinkingLevelMap 缺 off 键时用 `off ?? "none"` 自行合成
+// effort="none"（openai-completions 反而安全：off 非字符串即省略）。即 reasoning
+// 模型若没有 map、或 map 里没有 off 键，同样会被发成 reasoning_effort=none。
+// 故对 providers.*.models[] 与 modelOverrides.* 中 reasoning=true 或已带
+// thinkingLevelMap 的条目，off 缺位时补 off=null；非 reasoning 且无 map 的
+// 条目原样不动。显式非 none 的 off（如 "minimal"/"off" 低档映射）尊重不改，
+// max 等其它档位一律不改。
+//
+// 只在真有改动时重新序列化；无改动/解析失败原样返回，绝不把一份能用的配置改坏。
 // 控制面原文件不回写：每次 Sync 现场钳制，重复 Sync 内容一致、不重复推送。
 func SanitizeNoneThinkingLevelMap(raw []byte) ([]byte, bool) {
 	var root map[string]any
 	if err := json.Unmarshal(raw, &root); err != nil {
 		return raw, false
 	}
-	if !sanitizeNoneThinkingLevelMap(root) {
+	changed := sanitizeNoneThinkingLevelMap(root)
+	if ensureThinkingOffNull(root) {
+		changed = true
+	}
+	if !changed {
 		return raw, false
 	}
 	var buf bytes.Buffer
@@ -123,11 +136,22 @@ func sanitizeNoneThinkingLevelMap(v any) bool {
 			}
 		}
 		for key, val := range node {
-			if key == "reasoning_effort" {
+			// samplingParams 的线名可写 reasoning_effort，也可写驼峰 reasoningEffort
+			//（部分格式在组装请求时把驼峰重映射成 reasoning_effort），两者为 none 都删。
+			if key == "reasoning_effort" || key == "reasoningEffort" {
 				if s, ok := val.(string); ok && strings.EqualFold(strings.TrimSpace(s), "none") {
 					delete(node, key)
 					changed = true
 					continue
+				}
+			}
+			// openrouter 风格 samplingParams: {"reasoning": {"effort": "none"}} 同样删 effort。
+			if key == "reasoning" {
+				if rm, ok := val.(map[string]any); ok {
+					if s, ok := rm["effort"].(string); ok && strings.EqualFold(strings.TrimSpace(s), "none") {
+						delete(rm, "effort")
+						changed = true
+					}
 				}
 			}
 			if sanitizeNoneThinkingLevelMap(val) {
@@ -142,6 +166,71 @@ func sanitizeNoneThinkingLevelMap(v any) bool {
 		}
 	}
 	return changed
+}
+
+// ensureThinkingOffNull 给 reasoning 模型条目补 thinkingLevelMap.off=null（缺位时）。
+//
+// 按 pi 的 models.json schema 定位：providers.<id>.models[] 的每个模型对象、
+// 以及 providers.<id>.modelOverrides.<modelId> 的每个覆盖对象。条目 reasoning=true
+// 或已带 thinkingLevelMap 时适用：pi 在 off 缺位时可能自行合成 "none"
+// （openai-responses/azure/openrouter 格式的 `off ?? "none"`），故缺位必须显式
+// 写 null（隐藏 off 档并省略参数）。off 已存在（含显式低档映射或已被上面钳成
+// null）不覆盖；max 等其它档位不动。非 reasoning 且无 map 的条目（如纯文本
+// 模型）pi 本就不会发 reasoning_effort，原样不动，避免无谓重写整份文件。
+func ensureThinkingOffNull(root map[string]any) bool {
+	providers, ok := root["providers"].(map[string]any)
+	if !ok {
+		return false
+	}
+	changed := false
+	for _, pv := range providers {
+		pobj, ok := pv.(map[string]any)
+		if !ok {
+			continue
+		}
+		if models, ok := pobj["models"].([]any); ok {
+			for _, mv := range models {
+				if ensureModelOffNull(mv) {
+					changed = true
+				}
+			}
+		}
+		if overrides, ok := pobj["modelOverrides"].(map[string]any); ok {
+			for _, ov := range overrides {
+				if ensureModelOffNull(ov) {
+					changed = true
+				}
+			}
+		}
+	}
+	return changed
+}
+
+func ensureModelOffNull(v any) bool {
+	node, ok := v.(map[string]any)
+	if !ok {
+		return false
+	}
+	reasoning, _ := node["reasoning"].(bool)
+	tlmRaw, hasMap := node["thinkingLevelMap"]
+	if !reasoning && !hasMap {
+		return false
+	}
+	tlm, isMap := tlmRaw.(map[string]any)
+	if !isMap {
+		// reasoning 模型带 null map 等同缺位：补一个只含 off=null 的 map。
+		// 非对象非 null 的异常值留给 pi 的 schema 校验报错处理，这里不猜。
+		if reasoning && tlmRaw == nil {
+			node["thinkingLevelMap"] = map[string]any{"off": nil}
+			return true
+		}
+		return false
+	}
+	if _, present := tlm["off"]; present {
+		return false
+	}
+	tlm["off"] = nil
+	return true
 }
 
 // RemoteAgentDir 按后端 health 算出远端 pi 配置目录。
@@ -196,7 +285,7 @@ func Sync(ctx context.Context, c *client.Client, remoteDir string, logf func(for
 			// 下发前钳制为 null（隐藏 off 档，pi 自动钳到 minimal 或省略参数），
 			// 控制面原文件保持不动，两边行为差异只在这一处且可重复计算、幂等。
 			if patched, ok := SanitizeNoneThinkingLevelMap(data); ok {
-				logf("AUTH-PUSH-MODELS-NONE-CLAMP thinkingLevelMap none->null（防 reasoning_effort=none 被网关 400）")
+				logf("AUTH-PUSH-MODELS-NONE-CLAMP thinkingLevelMap none->null/缺off补null（防 reasoning_effort=none 被网关 400）")
 				data = patched
 			}
 		}

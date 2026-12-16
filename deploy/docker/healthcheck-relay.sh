@@ -7,7 +7,7 @@
 set -eu
 # 策略目录存在但当前 uid 不可读时直接判不健康（2026-12-16 静默降级事故）。
 # 独立单后端部署默认没有这个目录，不存在仍视为正常。
-POLICY_DIR="${RELAY_POLICY_DIR:-/home/bridge/.config/bridge/executors}"
+POLICY_DIR="${RELAY_POLICY_DIR:-${HOME:-/home/bridge}/.config/bridge/executors}"
 if [ -d "$POLICY_DIR" ]; then
 	if [ ! -r "$POLICY_DIR" ] || [ ! -x "$POLICY_DIR" ] || ! ls -A "$POLICY_DIR" >/dev/null 2>&1; then
 		echo "relay healthcheck: ERROR: policy dir unreadable: $POLICY_DIR (uid=$(id -u 2>/dev/null || echo '?'))" >&2
@@ -17,9 +17,10 @@ elif [ -n "${RELAY_POLICY_DIR:-}" ] || [ -e "$POLICY_DIR" ] || [ -L "$POLICY_DIR
 	echo "relay healthcheck: ERROR: RELAY_POLICY_DIR not a readable directory: $POLICY_DIR" >&2
 	exit 1
 else
-	access_err=$(ls -ld "$POLICY_DIR" 2>&1 >/dev/null || true)
+	access_err=$(LC_ALL=C ls -ld "$POLICY_DIR" 2>&1 >/dev/null || true)
 	case "$access_err" in
-		*[Pp]ermission\ denied*)
+		*': No such file or directory') ;;
+		*)
 			echo "relay healthcheck: ERROR: cannot access policy dir: $POLICY_DIR ($access_err)" >&2
 			exit 1 ;;
 	esac

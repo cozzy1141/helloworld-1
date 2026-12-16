@@ -22,6 +22,8 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SPEC = REPO_ROOT / "deploy" / "watchdog" / "canonical" / "relay-rebuild-spec.json"
 DEFAULT_EVIDENCE = REPO_ROOT / "reports" / "relay-spec-guard-20261211-evidence"
+RELAY_ENV_FILE = "/home/collin/.config/bridge/relay.env"
+RELAY_POLICY_DIR = "/home/bridge/.config/bridge/executors"
 
 DOCKER = os.environ.get("RELAY_SPEC_GUARD_DOCKER", "docker")
 CURL = os.environ.get("RELAY_SPEC_GUARD_CURL", "curl")
@@ -136,7 +138,11 @@ def expected_field_diffs(spec: dict[str, Any]) -> list[str]:
     check(health.get("start_period") == "5s", "runtime.healthcheck.start_period", "5s",
           health.get("start_period"))
 
+    check(spec.get("env_file") == RELAY_ENV_FILE,
+          "env_file", RELAY_ENV_FILE, spec.get("env_file"))
     env = spec.get("env") if isinstance(spec.get("env"), dict) else {}
+    check(env.get("RELAY_POLICY_DIR") == RELAY_POLICY_DIR,
+          "env.RELAY_POLICY_DIR", RELAY_POLICY_DIR, env.get("RELAY_POLICY_DIR"))
     check(env.get("HOME") == "/home/bridge", "env.HOME", "/home/bridge", env.get("HOME"))
     check(env.get("HOME") == runtime.get("home"),
           "env.HOME vs runtime.home", runtime.get("home"), env.get("HOME"))
@@ -220,6 +226,7 @@ def docker_run_args(spec: dict[str, Any]) -> list[str]:
         "run", "-d", "--name", spec["container"],
         "--network", rt["network"],
         "--user", rt["user"],
+        "--env-file", spec["env_file"],
         "--restart", rt["restart"],
     ]
     if rt["init"]:
@@ -289,6 +296,8 @@ def inspect_diffs(spec: dict[str, Any], raw: str) -> list[str]:
     cmp("HostConfig.StopTimeout", rt["stop_timeout"], host.get("StopTimeout"))
     cmp("Config.Entrypoint", as_list(spec["entrypoint"]), as_list(cfg.get("Entrypoint")))
     cmp("Config.Cmd", as_list(spec["cmd"]), as_list(cfg.get("Cmd")))
+    # Docker exposes the resulting Env, not the --env-file path. Assert the
+    # file in the spec and run argv, not by guessing from inspect.
     for key, want in spec["env"].items():
         cmp(f"Config.Env[{key}]", want, env.get(key))
     image = doc.get("Image") or cfg.get("Image") or ""
@@ -331,8 +340,17 @@ def make_snapshot(spec: dict[str, Any], evidence_dir: Path) -> list[Path]:
     paths: list[Path] = []
     rc, raw, stderr = inspect_container(spec["container"])
     p = base.with_name(base.name + "-inspect.json")
-    p.write_text(raw if rc == 0 else json.dumps({"inspect_rc": rc, "stderr": stderr}, ensure_ascii=False),
-                 encoding="utf-8")
+    snapshot: Any = {"inspect_rc": rc, "stderr": stderr} if rc else {}
+    if rc == 0:
+        try:
+            snapshot = json.loads(raw)
+            for container in snapshot if isinstance(snapshot, list) else [snapshot]:
+                for key in ("Config", "ContainerConfig"):
+                    if isinstance(container.get(key), dict):
+                        container[key].pop("Env", None)
+        except (ValueError, AttributeError):
+            snapshot = {"error": "unparseable docker inspect output (not retained)"}
+    p.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     paths.append(p)
     rc2, ps_out, ps_err = run([DOCKER, "ps", "-a", "--filter",
                               f"name={spec['container']}", "--format",
@@ -380,7 +398,20 @@ def probe_container(spec: dict[str, Any]) -> int:
     return 1 if failed else 0
 
 
+def check_rebuild_env_file(path: Path) -> None:
+    # Called before touching a running relay. Never source or log the file.
+    try:
+        if not path.is_file():
+            raise GuardError(f"ENV-FILE-FAIL: {path} is missing or not a regular file; relay not removed")
+        with path.open("rb"):
+            pass
+    except OSError as exc:
+        raise GuardError(f"ENV-FILE-FAIL: cannot read {path}: {exc.strerror}; relay not removed") from exc
+
+
 def do_rebuild(spec: dict[str, Any], evidence_dir: Path, reason: str | None) -> int:
+    check_rebuild_env_file(Path(spec["env_file"]))
+    args = [DOCKER] + docker_run_args(spec)
     if reason:
         err(f"MANUAL-BYPASS reason={reason!r} (explicit fallback marker recorded)")
     make_snapshot(spec, evidence_dir)
@@ -388,7 +419,6 @@ def do_rebuild(spec: dict[str, Any], evidence_dir: Path, reason: str | None) -> 
     if rc != 0:
         err(f"REBUILD-FAIL docker rm -f rc={rc} stderr={stderr.strip()[:200]!r}")
         return 2
-    args = [DOCKER] + docker_run_args(spec)
     out(f"REBUILD docker-run {shlex.join(args)}")
     rc, stdout, stderr = run(args)
     if rc != 0:
@@ -405,6 +435,7 @@ def cmd_plan(spec: dict[str, Any], args: argparse.Namespace) -> int:
     out("SPEC-TABLE")
     out(f"  container   = {spec['container']}")
     out(f"  image       = {resolved_image(spec)} (source={spec['image']['source']}, no local build)")
+    out(f"  env_file    = {spec['env_file']}")
     for k, v in spec["runtime"].items():
         out(f"  runtime.{k} = {v}")
     for k, v in spec["env"].items():
@@ -510,7 +541,11 @@ def main(argv: list[str] | None = None) -> int:
         "rebuild": cmd_rebuild,
         "guard": cmd_guard,
     }
-    return handlers[args.mode](spec, args)
+    try:
+        return handlers[args.mode](spec, args)
+    except GuardError as exc:
+        err(str(exc))
+        return 2
 
 
 if __name__ == "__main__":

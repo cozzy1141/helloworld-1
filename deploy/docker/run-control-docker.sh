@@ -8,10 +8,16 @@ IMG=${IMG:-bridge-control:2.1.0-relay-groups}
 #   sudo docker build -f deploy/docker/Dockerfile --target relay \
 #     --build-arg VERSION="$(./bridge version)" -t "$IMG" .
 SUDO="sudo"
+log(){ echo "[$(date '+%F %T')] $*"; }
+
+# 必须在停止任何旧服务前确认 relay 运行环境文件存在且可读；不要 source 它。
+RELAY_ENV_FILE=/home/collin/.config/bridge/relay.env
+if [ ! -f "$RELAY_ENV_FILE" ] || [ ! -r "$RELAY_ENV_FILE" ]; then
+  log "ERROR: relay env-file 缺失或不可读: $RELAY_ENV_FILE；未停止旧服务" >&2
+  exit 2
+fi
 # 预先认证（交互式；运行时按需提供 sudo 凭据）
 sudo -v
-
-log(){ echo "[$(date '+%F %T')] $*"; }
 
 # ---------- 停止旧拉起源 ----------
 log "=== 1. 停止旧的 systemd / user-systemd / cron 拉起源 ==="
@@ -58,7 +64,8 @@ log "=== 3. 启动合并后的 relay 容器 (18880+18881 / 19001+19002) ==="
 # 这些注释必须在命令外：行尾 `\` 续行里的 `#` 会提前结束 docker run。
 $SUDO docker run -d --name bridge-relay \
   --restart unless-stopped --init --network host \
-  --user 1000:1000 -e HOME=/home/bridge \
+  --user 1000:1000 --env-file "$RELAY_ENV_FILE" -e HOME=/home/bridge \
+  -e RELAY_POLICY_DIR=/home/bridge/.config/bridge/executors \
   -e RELAY_HEALTH_PORTS=18880,18881 \
   -v /home/collin/.config/bridge:/home/bridge/.config/bridge:ro \
   -v /home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw \

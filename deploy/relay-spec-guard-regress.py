@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,25 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 GUARD = ROOT / "deploy" / "relay-spec-guard.py"
 SPEC = ROOT / "deploy" / "watchdog" / "canonical" / "relay-rebuild-spec.json"
+RELAY_ENV_FILE = "/home/collin/.config/bridge/relay.env"
+POLICY_DIR_ENV = "RELAY_POLICY_DIR=/home/bridge/.config/bridge/executors"
+
+# Keep the exact canonical path in spec validation and Docker argv. Only the
+# host-file preflight reads the fixture, never /home/collin on the test host.
+TEST_GUARD = """
+import runpy, sys
+from pathlib import Path
+from unittest.mock import patch
+script, fixture = sys.argv[1:3]
+sys.argv = [script, *sys.argv[3:]]
+main = runpy.run_path(script)['main']
+check = main.__globals__['check_rebuild_env_file']
+def check_fixture(path):
+    assert path == Path('/home/collin/.config/bridge/relay.env'), path
+    check(Path(fixture))
+with patch.dict(main.__globals__, check_rebuild_env_file=check_fixture):
+    sys.exit(main())
+"""
 
 FAKE_DOCKER = r'''#!/bin/sh
 set -eu
@@ -35,6 +55,7 @@ case "$CMD" in
     ;;
   rm)
     [ "${2:-}" = "-f" ] && [ "${3:-}" = "bridge-relay" ] || { echo "unexpected rm" >&2; exit 90; }
+    /bin/echo "$*" >> "$TMP/rm-args.txt"
     /bin/echo '{"Config":{},"HostConfig":{},"Image":"","_exists":false,"_inspect_rc":1}' > "$STATE"
     ;;
   run)
@@ -44,6 +65,10 @@ case "$CMD" in
     while [ "$#" -gt 0 ]; do
       case "$1" in
         --user) user="$2"; shift 2 ;;
+        --env-file)
+          [ "$2" = /home/collin/.config/bridge/relay.env ] || exit 91
+          [ -r "$TMP/relay.env" ] || exit 92
+          shift 2 ;;
         --network) network="$2"; shift 2 ;;
         --restart) restart="$2"; shift 2 ;;
         --init) init=true; shift ;;
@@ -131,7 +156,7 @@ def good_state() -> dict[str, Any]:
     return {
         "Config": {
             "User": "1000:1000",
-            "Env": ["HOME=/home/bridge", "RELAY_HEALTH_PORTS=18880,18881,18882"],
+            "Env": ["HOME=/home/bridge", "RELAY_HEALTH_PORTS=18880,18881,18882", POLICY_DIR_ENV],
             "Entrypoint": ["/usr/local/bin/entrypoint"],
             "Cmd": ["relay"],
             "Labels": {},
@@ -164,7 +189,7 @@ def drift_state() -> dict[str, Any]:
     doc = good_state()
     # Reproduces the known bad rebuild shape: root, no HOME, compose-managed labels.
     doc["Config"]["User"] = "root"
-    doc["Config"]["Env"] = ["RELAY_HEALTH_PORTS=19000,19001"]
+    doc["Config"]["Env"] = ["RELAY_HEALTH_PORTS=19000,19001", "TEST_SECRET=fixture-secret-only"]
     doc["Config"]["Labels"] = {
         "com.docker.compose.project": "bridge",
         "com.docker.compose.service": "relay",
@@ -213,7 +238,7 @@ def invoke_guard(tmp: Path, mode: str, spec_override: Path | None = None,
 def capture_guard(tmp: Path, mode: str, spec_override: Path | None = None,
                   extra: list[str] | None = None,
                   manual: bool = False) -> tuple[int, str, str]:
-    cmd = [sys.executable, str(GUARD), mode]
+    cmd = [sys.executable, "-c", TEST_GUARD, str(GUARD), str(tmp / "relay.env"), mode]
     if spec_override is not None:
         cmd += ["--spec", str(spec_override)]
     cmd += ["--evidence-dir", str(tmp / "evidence")]
@@ -223,6 +248,15 @@ def capture_guard(tmp: Path, mode: str, spec_override: Path | None = None,
         env["RELAY_SPEC_GUARD_MANUAL_BYPASS"] = "1"
     proc = subprocess.run(cmd, text=True, capture_output=True, env=env, check=False)
     return proc.returncode, proc.stdout, proc.stderr
+
+
+def pinned_run_args(args: list[str]) -> bool:
+    def exactly_one_pair(flag: str, want: str) -> bool:
+        return args.count(flag) == 1 and args[args.index(flag) + 1:args.index(flag) + 2] == [want]
+
+    return (exactly_one_pair("--user", "1000:1000")
+            and exactly_one_pair("--env-file", RELAY_ENV_FILE)
+            and POLICY_DIR_ENV in args)
 
 
 def mutated_spec(tmp: Path, name: str, mutate, prefix: str = "bad") -> Path:
@@ -333,6 +367,9 @@ def main() -> int:
     cases = [
         ("missing_HOME", inject_missing_home, "env.HOME"),
         ("user_root", inject_root_user, "runtime.user"),
+        ("missing_env_file", lambda d: d.pop("env_file"), "env_file"),
+        ("wrong_env_file", lambda d: d.update(env_file="/etc/bridge/relay.env"), "env_file"),
+        ("missing_policy_dir", lambda d: d["env"].pop("RELAY_POLICY_DIR"), "env.RELAY_POLICY_DIR"),
         ("compose_path", inject_compose_path, "compose"),
         ("url_missing_port", inject_url_missing_port, "probes.health_urls"),
         ("url_extra_unknown", inject_url_extra_unknown, "probes.health_urls"),
@@ -363,6 +400,25 @@ def main() -> int:
         if not candidate_ok:
             bilateral_candidate_fail.add(name)
 
+    print("=== REBUILD PREFLIGHT ===")
+    set_state(tmp, drift_state())
+    for mode in ("rebuild", "guard"):
+        rc, stdout, stderr = capture_guard(tmp, mode)
+        line(f"{mode} refuses missing env-file before removing the old container",
+             rc == 2 and "ENV-FILE-FAIL" in stderr and str(tmp / "relay.env") in stderr
+             and not (tmp / "rm-args.txt").exists() and not run_args.exists(),
+             f"rc={rc} stderr={stderr.strip()[:200]}")
+    rc, stdout, stderr = capture_guard(tmp, "plan")
+    plan = next((s for s in stdout.splitlines() if s.startswith("DOCKER-RUN ")), "")
+    line("offline plan pins user, env-file and policy directory",
+         rc == 0 and pinned_run_args(shlex.split(plan)))
+    write_text(tmp / "relay.env", "TEST_SECRET=fixture-secret-only\n", 0o600)
+    rc, stdout, stderr = capture_guard(tmp, "rebuild")
+    line("explicit rebuild passes pinned argv without logging env values",
+         rc == 0 and pinned_run_args(shlex.split(run_args.read_text(encoding="utf-8")))
+         and "fixture-secret-only" not in stdout + stderr)
+    run_args.unlink()
+
     print("=== DRIFT SELF-HEAL ===")
     set_state(tmp, drift_state())
     rc, stdout, stderr = capture_guard(tmp, "guard")
@@ -371,6 +427,11 @@ def main() -> int:
     line("drift guard self-heals", rc == 0, f"rc={rc} stderr={stderr.strip()[:160]}")
     line("old inspect snapshot retained", bool(snapshots), f"snapshots={[p.name for p in snapshots]}")
     line("canonical docker run issued once", run_count == 1, f"run_count={run_count}")
+    line("self-heal uses pinned user, env-file and policy directory",
+         pinned_run_args(shlex.split(run_args.read_text(encoding="utf-8"))))
+    line("snapshot does not retain environment values", all(
+        "\"Env\"" not in p.read_text(encoding="utf-8")
+        and "fixture-secret-only" not in p.read_text(encoding="utf-8") for p in snapshots))
     line("compose path absent from run args",
          run_args.exists() and "compose.relay.yml" not in run_args.read_text(encoding="utf-8"))
 
@@ -387,7 +448,7 @@ def main() -> int:
     if run_args.exists():
         run_args.unlink()
     legacy = good_state()
-    legacy["Config"]["Env"] = ["HOME=/home/bridge", "RELAY_HEALTH_PORTS=18881"]
+    legacy["Config"]["Env"] = ["HOME=/home/bridge", "RELAY_HEALTH_PORTS=18881", POLICY_DIR_ENV]
     set_state(tmp, legacy)
     rc, stdout, stderr = capture_guard(tmp, "guard")
     run_count = len(run_args.read_text(encoding="utf-8").splitlines()) if run_args.exists() else 0
@@ -446,8 +507,10 @@ def main() -> int:
     )
     line("manual fallback rejected without marker", rc_no != 0 and "MANUAL-BYPASS-REJECT" in err_no,
          f"rc={rc_no}")
-    line("manual fallback accepted with explicit marker", rc_yes == 0 and "MANUAL-BYPASS-ACK" in err_yes,
-         f"rc={rc_yes}")
+    manual_plan = next((s for s in out_yes.splitlines() if s.startswith("DOCKER-RUN ")), "")
+    line("manual fallback accepted with explicit marker and pinned argv",
+         rc_yes == 0 and "MANUAL-BYPASS-ACK" in err_yes
+         and pinned_run_args(shlex.split(manual_plan)), f"rc={rc_yes}")
 
     baseline_rc = 1 if bilateral_baseline_fail else 0
     candidate_rc = 1 if bilateral_candidate_fail else 0
