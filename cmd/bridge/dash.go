@@ -46,7 +46,8 @@ func cmdDash(args []string) {
 	hist := fs.Int("history", 90, "每个后端保留的趋势点数")
 	procs := fs.Int("procs", 12, "每张卡片列出的进程数（0 表示不采集）")
 	probeTiers := fs.String("probe-tiers", "", "探活分级配置 JSON 文件（空=用内置默认分档：priority>=20 关键 5s / 10-19 普通 15s / 其余低 30s；off=关闭分级，退回每轮全量采集）")
-	state := fs.String("state", defaultStatePath(), "趋势落盘文件（空表示只留内存）")
+	state := fs.String("state", defaultStatePath(), "趋势历史读取路径（空表示只留内存）")
+	legacyStateWriter := fs.Bool("legacy-state-writer", false, "兼容旧版：落盘趋势/lease-params 并清理注册表（只可在单个指定写者启用）")
 	queuePath := fs.String("queue-state", defaultQueuePath(), "heavy-queue 状态文件（空表示不展示）")
 	cfg := fs.String("config", "", "后端配置文件")
 	adminFile := fs.String("admin-file", defaultDashAdminFile(), "管理员账号文件（空=仅用 -auth 单账号）")
@@ -201,6 +202,7 @@ func cmdDash(args []string) {
 		History:               *hist,
 		ProcsLimit:            *procs,
 		StatePath:             *state,
+		LegacyStateWriter:     *legacyStateWriter,
 		QueuePath:             *queuePath,
 		Version:               "v" + Version,
 		AdminStore:            adminStore,
@@ -267,9 +269,9 @@ func cmdDash(args []string) {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	go col.Run(ctx, opts.Interval)
-	// lease-params.json 生产者：dash 进程即消费者，顺带周期写出活租约的
-	// busy/S(H)/RUL（只读快照，不改调度）。间隔 30s 在 dash 的 producer 内。
-	col.StartLeaseParamsWriter(ctx)
+	if *legacyStateWriter {
+		col.StartLeaseParamsWriter(ctx)
+	}
 
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {
@@ -280,7 +282,7 @@ func cmdDash(args []string) {
 		displayAddr(ln.Addr().String()), *interval, *hist,
 		authMode(*trustProxy, adminStore, authSpec))
 	if *state != "" {
-		fmt.Printf("  趋势落盘: %s\n", *state)
+		fmt.Printf("  趋势历史: %s (legacy writer=%v)\n", *state, *legacyStateWriter)
 	}
 	if *queuePath != "" {
 		fmt.Printf("  串行闸门: %s\n", *queuePath)

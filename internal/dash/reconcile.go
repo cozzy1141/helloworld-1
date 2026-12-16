@@ -197,6 +197,25 @@ func (c *Collector) reconcileState(relay *RelayState, now time.Time) *RegistrySt
 	return st
 }
 
+// registryView describes the registry without creating locks, pruning state or
+// emitting an audit entry. The maintenance owner is separate from observers.
+func (c *Collector) registryView(now time.Time) *RegistryState {
+	path := strings.TrimSpace(c.cfg.ExecutorsPath)
+	if path == "" {
+		return nil
+	}
+	st := &RegistryState{Path: path}
+	updated, err := executorsStateUpdated(path)
+	if err != nil {
+		st.Err = err.Error()
+	} else if updated > 0 {
+		st.Updated = updated
+		st.AgeS = max(0, now.Unix()-updated)
+		st.Stale = st.AgeS > int64(registryStaleAfter.Seconds())
+	}
+	return st
+}
+
 // executorsStateUpdated 只读 executors.json 的 updated 字段（新鲜度）。
 func executorsStateUpdated(path string) (int64, error) {
 	raw, err := os.ReadFile(path)

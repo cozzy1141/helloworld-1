@@ -173,34 +173,36 @@ func TestMergeTranscriptsWithRegistryDedupesAndKeepsStaleExcluded(t *testing.T) 
 	}
 }
 
-func TestCodegConnectionsDedupeByUUIDAndTranscriptFallback(t *testing.T) {
+func TestCodegConnectionsDeduplicateAndDistinguishErrors(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	connID := "aaaaaaaa-1111-4111-8111-111111111111"
-	extraID := "bbbbbbbb-2222-4222-8222-222222222222"
 	api := &fakeCodegConns{conns: []sched.CodegConnection{
 		{ID: connID, AgentType: "pi-remote", Status: "connected"},
 		{ID: strings.ToUpper(connID), AgentType: "pi-remote", Status: "connected"},
-		{ID: "  ", AgentType: "pi-remote"},
 	}}
-	tr := &SessionTranscripts{
-		Known: true, Status: DataSourceStatusOK, Live: 2,
-		LiveIDs: []string{strings.ToUpper(connID), extraID},
-	}
-	cg := collectCodegConnections(context.Background(), api, tr, now.Unix())
+	cg := collectCodegConnections(context.Background(), api, now.Unix())
 	if !cg.Known || cg.Status != DataSourceStatusOK {
 		t.Fatalf("codeg 列表成功应为 ok: %+v", cg)
 	}
-	if cg.RawLive != 1 || cg.Deduped != 1 || cg.TranscriptExtra != 1 || cg.TranscriptOverlap != 1 || cg.Count != 2 {
-		t.Fatalf("codeg 连接按 UUID 去重 + 转录兜底计数不对: %+v", cg)
+	if cg.Count == nil || *cg.Count != 1 || cg.Deduped != 1 || cg.RawRows != 2 {
+		t.Fatalf("expected one unique connection from two API rows: %+v", cg)
 	}
 	if cg.AgeS == nil || *cg.AgeS != 0 {
 		t.Fatalf("新采集 codeg 连接年龄应为 0: %+v", cg)
 	}
 
 	// 调用失败 = Error，不伪装 0 连接。
-	failed := collectCodegConnections(context.Background(), &fakeCodegConns{err: errors.New("boom")}, tr, now.Unix())
-	if failed.Known || failed.Status != DataSourceStatusError || failed.Error != "boom" || failed.Count != 0 {
+	failed := collectCodegConnections(context.Background(), &fakeCodegConns{err: errors.New("boom")}, now.Unix())
+	if failed.Known || failed.Status != DataSourceStatusError || failed.Error != "boom" || failed.Count != nil || failed.AgeS != nil {
 		t.Fatalf("codeg 调用失败应为 error 保留原因: %+v", failed)
+	}
+	malformed := collectCodegConnections(context.Background(), &fakeCodegConns{conns: []sched.CodegConnection{{}}}, now.Unix())
+	if malformed.Status != DataSourceStatusError || malformed.Count != nil {
+		t.Fatalf("missing ID was treated as a count: %+v", malformed)
+	}
+	empty := collectCodegConnections(context.Background(), &fakeCodegConns{}, now.Unix())
+	if empty.Status != DataSourceStatusOK || empty.Count == nil || *empty.Count != 0 {
+		t.Fatalf("successful empty response should be observed zero: %+v", empty)
 	}
 }
 
@@ -218,10 +220,10 @@ func TestSessionReconciliationThreeSources(t *testing.T) {
 		Groups: []RelayGroup{{ID: "18881", Agents: 2}},
 	}
 	codegOK := &CodegConnections{
-		Known: true, Status: DataSourceStatusOK, Count: 2, UpdatedAt: now.Unix(), AgeS: ptr(0),
+		Known: true, Status: DataSourceStatusOK, Count: ptr(2), UpdatedAt: now.Unix(), AgeS: ptr(0),
 	}
 
-	rc := buildSessionReconciliation(reg, nil, relay, codegOK, now.Unix())
+	rc := buildSessionReconciliation(reg, "", relay, codegOK, now.Unix())
 	if rc == nil || !rc.OK || rc.Mismatch || rc.Degraded {
 		t.Fatalf("三源一致时不应失配/降级: %+v", rc)
 	}
@@ -233,8 +235,8 @@ func TestSessionReconciliationThreeSources(t *testing.T) {
 	}
 
 	// registry=2 vs codeg=0（codeg 源明确 ok）→ 数值失配必须显式 mismatch/红标。
-	codegZero := &CodegConnections{Known: true, Status: DataSourceStatusOK, Count: 0, UpdatedAt: now.Unix(), AgeS: ptr(0)}
-	rc = buildSessionReconciliation(reg, nil, relay, codegZero, now.Unix())
+	codegZero := &CodegConnections{Known: true, Status: DataSourceStatusOK, Count: ptr(0), UpdatedAt: now.Unix(), AgeS: ptr(0)}
+	rc = buildSessionReconciliation(reg, "", relay, codegZero, now.Unix())
 	if !rc.Mismatch || rc.OK {
 		t.Fatalf("registry≠codeg 应显式失配: %+v", rc)
 	}
@@ -244,7 +246,7 @@ func TestSessionReconciliationThreeSources(t *testing.T) {
 
 	// relay=0 但 registry/codeg 有会话 → 存在性失配（口径不同不混加）。
 	relayZero := &RelayState{Reported: true, Updated: now.Unix() - 1, Groups: []RelayGroup{{ID: "18881", Agents: 0}}}
-	rc = buildSessionReconciliation(reg, nil, relayZero, codegOK, now.Unix())
+	rc = buildSessionReconciliation(reg, "", relayZero, codegOK, now.Unix())
 	if !rc.Mismatch {
 		t.Fatalf("relay 与 registry 存在性应失配: %+v", rc)
 	}
@@ -254,7 +256,7 @@ func TestSessionReconciliationThreeSources(t *testing.T) {
 
 	// codeg 缺失 = No Data：Count 必须 nil（不是 0），检查降级且 UI 有据可标。
 	codegMissing := &CodegConnections{Status: DataSourceStatusNoData, Detail: "未配置 codeg API"}
-	rc = buildSessionReconciliation(reg, nil, relay, codegMissing, now.Unix())
+	rc = buildSessionReconciliation(reg, "", relay, codegMissing, now.Unix())
 	if !rc.Degraded || rc.OK || rc.Mismatch {
 		t.Fatalf("缺 codeg 源应为 degraded 而非可信一致/失配: %+v", rc)
 	}
@@ -266,7 +268,7 @@ func TestSessionReconciliationThreeSources(t *testing.T) {
 	}
 
 	// registry 缺失也不能当 0：Count=nil 且降级。
-	rc = buildSessionReconciliation(nil, &SessionTranscripts{Status: DataSourceStatusNoData}, nil, codegMissing, now.Unix())
+	rc = buildSessionReconciliation(nil, "", nil, codegMissing, now.Unix())
 	if rc.Sources[0].Count != nil || rc.Sources[0].Status != DataSourceStatusNoData {
 		t.Fatalf("缺 registry 必须以 No Data/nil 显示: %+v", rc.Sources[0])
 	}
@@ -276,7 +278,7 @@ func TestSessionReconciliationThreeSources(t *testing.T) {
 
 	// 过期 relay 即使数值在也降级。
 	relayStale := &RelayState{Reported: true, Updated: now.Unix() - 120, Stale: true, Groups: []RelayGroup{{ID: "18881", Agents: 2}}}
-	rc = buildSessionReconciliation(reg, nil, relayStale, codegOK, now.Unix())
+	rc = buildSessionReconciliation(reg, "", relayStale, codegOK, now.Unix())
 	if !rc.Degraded || !strings.Contains(rc.Summary, "过期") {
 		t.Fatalf("过期 relay 应降级并标过期: %+v", rc)
 	}
@@ -366,12 +368,15 @@ func TestRefreshReconcilesRegistryTranscriptsRelayAndCodeg(t *testing.T) {
 	if snap.SessionTranscripts == nil || !snap.SessionTranscripts.Known {
 		t.Fatalf("转录源应已知: %+v", snap.SessionTranscripts)
 	}
-	if snap.CodegConnections == nil || !snap.CodegConnections.Known || snap.CodegConnections.Count != 3 {
+	if snap.CodegConnections == nil || !snap.CodegConnections.Known || snap.CodegConnections.Count == nil || *snap.CodegConnections.Count != 3 {
 		t.Fatalf("codeg 连接按 UUID 去重后应 3: %+v", snap.CodegConnections)
 	}
-	if snap.SessionReconcile == nil || !snap.SessionReconcile.OK ||
-		snap.SessionReconcile.Mismatch || snap.SessionReconcile.Degraded {
-		t.Fatalf("三源一致应 ok: %+v", snap.SessionReconcile)
+	if snap.SessionReconcile == nil || snap.SessionReconcile.OK ||
+		!snap.SessionReconcile.Mismatch || snap.SessionReconcile.Degraded {
+		t.Fatalf("transcript-enriched overview agrees with Codeg but independent event count does not: %+v", snap.SessionReconcile)
+	}
+	if d := snap.SessionReconcile.Checks[0].Delta; d == nil || *d != -1 {
+		t.Fatalf("expected event count 2 - API count 3 = -1: %+v", snap.SessionReconcile.Checks[0])
 	}
 	if snap.Overview == nil || snap.Overview.SessionReconcile == nil {
 		t.Fatalf("overview 必须透传三源对账: %+v", snap.Overview)
@@ -392,7 +397,7 @@ func TestRefreshReconcilesRegistryTranscriptsRelayAndCodeg(t *testing.T) {
 		t.Fatalf("概览会话数必须带新鲜度 age_s: %+v", ov)
 	}
 
-	// 新数据源信封：转录/codeg 都 ok 且带口径；session_registry live 为并集值。
+	// The event envelope remains independent of the transcript union.
 	trEnv := envelopeBySource(t, snap.DataSources, "session_transcripts")
 	if trEnv.Status != DataSourceStatusOK || trEnv.Scope == "" || trEnv.AgeS == nil {
 		t.Fatalf("session_transcripts 信封应为 ok 带口径/年龄: %+v", trEnv)
@@ -402,8 +407,8 @@ func TestRefreshReconcilesRegistryTranscriptsRelayAndCodeg(t *testing.T) {
 		t.Fatalf("codeg_connections 信封应为 ok 带口径: %+v", cgEnv)
 	}
 	regEnv := envelopeBySource(t, snap.DataSources, "session_registry")
-	if regEnv.Status != DataSourceStatusOK || !strings.Contains(regEnv.Detail, "live=3") {
-		t.Fatalf("session_registry 信封应反映并集 live=3: %+v", regEnv)
+	if regEnv.Status != DataSourceStatusOK || !strings.Contains(regEnv.Detail, "event_live=2") {
+		t.Fatalf("session_registry envelope should describe 2 observed event sessions: %+v", regEnv)
 	}
 
 	// API/UI backtest：/api/state 带 session_reconcile，页面有渲染锚点。

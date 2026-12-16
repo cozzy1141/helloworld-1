@@ -465,6 +465,7 @@ func TestServerExecutorCardsMergeRelayAndPolicies(t *testing.T) {
 
 	cfg := Config{
 		History:           5,
+		LegacyStateWriter: true, // This fixture also checks persisted pruning.
 		SchedPolicyPath:   policy,
 		LeasesPath:        leases,
 		ColabLeasePath:    leasePath,

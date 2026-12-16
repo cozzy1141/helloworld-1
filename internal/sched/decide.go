@@ -1748,6 +1748,25 @@ func (m *Manager) Status() Status {
 		affPath = m.Affinity.Path()
 		affs, _ = m.Affinity.List()
 	}
+	return m.makeStatus(u, list, affs, affPath, ts)
+}
+
+// ObserveStatus is the read-only counterpart of Status for observers. The two
+// errors describe the lease and affinity files independently; a valid empty
+// file returns zero rows and a nil error.
+func (m *Manager) ObserveStatus() (Status, error, error) {
+	list, leaseErr := m.Store.Observe()
+	var affs []Affinity
+	var affErr error
+	var affPath string
+	if m.Affinity != nil {
+		affPath = m.Affinity.Path()
+		affs, affErr = m.Affinity.Observe()
+	}
+	return m.makeStatus(m.usage(), list, affs, affPath, time.Now().Unix()), leaseErr, affErr
+}
+
+func (m *Manager) makeStatus(u LocalUsage, list []Lease, affs []Affinity, affPath string, ts int64) Status {
 	return Status{
 		Policy:       m.Policy,
 		Usage:        u,

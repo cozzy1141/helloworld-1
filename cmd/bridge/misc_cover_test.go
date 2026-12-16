@@ -697,6 +697,13 @@ func TestCmdQueue(t *testing.T) {
 	}
 	empty := filepath.Join(t.TempDir(), "empty.json")
 	out = captureStdout(t, func() { cmdQueue([]string{"list", "-queue", empty}) })
+	if !strings.Contains(out, "No Data") {
+		t.Fatalf("未初始化的队列应提示 No Data:\n%s", out)
+	}
+	if err := taskqueue.Open(empty).Leave("unused"); err != nil {
+		t.Fatal(err)
+	}
+	out = captureStdout(t, func() { cmdQueue([]string{"list", "-queue", empty}) })
 	if !strings.Contains(out, "暂无等待任务") {
 		t.Fatalf("空队列应提示暂无等待:\n%s", out)
 	}

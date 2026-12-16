@@ -34,7 +34,7 @@ type DataSourceEnvelope struct {
 	Label     string `json:"label,omitempty"`
 	Expected  bool   `json:"expected"`
 	Observed  bool   `json:"observed"`
-	Status    string `json:"status"` // ok | no_data | error
+	Status    string `json:"status"` // ok | no_data | error | stale
 	UpdatedAt int64  `json:"updated_at,omitempty"`
 	AgeS      *int64 `json:"age_s,omitempty"`
 	Error     string `json:"error,omitempty"`
@@ -226,27 +226,24 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 		}
 	}
 
-	// 3. 会话 registry。
-	{
-		expected := strings.TrimSpace(c.cfg.SessionEventsPath) != ""
-		observed := out.SessionRegistry != nil && out.SessionRegistry.Known
-		detail := "未配置会话事件文件"
-		updated := int64(0)
-		if expected {
-			detail = "事件文件不存在: " + c.cfg.SessionEventsPath
-			if out.SessionRegistry != nil {
-				updated = out.SessionRegistry.UpdatedAt
-				detail = fmt.Sprintf("live=%d event_live=%d transcript_live=%d transcript_added=%d overlap=%d stale=%d",
-					out.SessionRegistry.Live, out.SessionRegistry.EventLive,
-					out.SessionRegistry.TranscriptLive, out.SessionRegistry.TranscriptAdded,
-					out.SessionRegistry.TranscriptOverlap, out.SessionRegistry.Stale)
-			}
-		}
-		appendEnv(fileSourceEnvelope(
-			"session_registry", "会话 registry", overviewSessionScope,
-			c.cfg.SessionEventsPath, expected, now, out.EventsErr, observed,
-			updated, detail,
-		))
+	// 3. Pure event registry status must not be replaced by the overview's
+	// transcript union or by a second stat of the path after collection.
+	if out.SessionReconcile != nil {
+		src := reconcileSourceByKey(out.SessionReconcile.Sources, "session_registry")
+		appendEnv(DataSourceEnvelope{
+			Source: src.Key, Label: src.Label, Scope: src.Scope,
+			Expected: strings.TrimSpace(c.cfg.SessionEventsPath) != "",
+			Observed: src.Count != nil, Status: src.Status,
+			UpdatedAt: src.UpdatedAt, AgeS: src.AgeS, Error: src.Error, Detail: src.Detail,
+		})
+	}
+	if out.ExecQueueOn {
+		appendEnv(DataSourceEnvelope{
+			Source: "exec_queue", Label: "执行队列",
+			Scope:    "legacy taskqueue: committed tickets before scheduler reaping",
+			Expected: true, Observed: out.ExecQueueStatus == DataSourceStatusOK,
+			Status: out.ExecQueueStatus, Error: out.ExecQueueErr,
+		})
 	}
 
 	// 3b. 磁盘转录增长（codeg acp-transcripts）：缺失/不可读显式 No Data/Error，
@@ -286,8 +283,11 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 		}
 		detail := "未配置调度策略/租约文件"
 		if observed {
-			detail = fmt.Sprintf("leases=%d local_cli=%d max_local_cli=%d",
-				len(schedState.Leases), schedState.LocalCLI, schedState.MaxLocalCLI)
+			detail = fmt.Sprintf("leases_status=%s local_cli=%d max_local_cli=%d",
+				schedState.LeasesStatus, schedState.LocalCLI, schedState.MaxLocalCLI)
+			if schedState.LeasesStatus == DataSourceStatusOK {
+				detail += fmt.Sprintf(" leases=%d", len(schedState.Leases))
+			}
 		} else if expected {
 			detail = "调度状态不可用"
 		}
@@ -364,10 +364,14 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 				detail = "relay 状态文件尚未上报"
 			}
 		}
-		appendEnv(newDataSourceEnvelope(
+		env := newDataSourceEnvelope(
 			"relay", "Relay", "relay 控制文件（期望）与状态文件（实际）合并视图；缺失/过期显式标记",
 			expected, observed, updated, now, err, detail,
-		))
+		)
+		if env.Status == DataSourceStatusOK && relay.Stale {
+			env.Status = DataSourceStatusStale
+		}
+		appendEnv(env)
 	}
 
 	// 5b. codeg 连接源（三源对账之一）。不可用/未配置=no_data，报错=error，

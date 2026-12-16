@@ -444,7 +444,7 @@ func TestHistoryPersistsAcrossRestart(t *testing.T) {
 	statePath := filepath.Join(t.TempDir(), "hist.jsonl")
 	rt := loadRouter(t, `{"name":"fake","url":"`+f.srv.URL+`","token":"`+testToken+`","priority":10}`)
 
-	c1 := New(rt, Config{History: 5, StatePath: statePath})
+	c1 := New(rt, Config{History: 5, StatePath: statePath, LegacyStateWriter: true})
 	for i := 0; i < 3; i++ {
 		f.memAvail = int64(100 + i)
 		c1.Refresh(context.Background())
@@ -475,7 +475,7 @@ func TestHistoryLoadRespectsCap(t *testing.T) {
 	statePath := filepath.Join(t.TempDir(), "hist.jsonl")
 	rt := loadRouter(t, `{"name":"fake","url":"`+f.srv.URL+`","token":"`+testToken+`","priority":10}`)
 
-	c1 := New(rt, Config{History: 10, StatePath: statePath})
+	c1 := New(rt, Config{History: 10, StatePath: statePath, LegacyStateWriter: true})
 	for i := 0; i < 6; i++ {
 		c1.Refresh(context.Background())
 	}

@@ -2504,7 +2504,7 @@ body.modal-open .content{overflow:hidden}
           '<div class="recon-grid">'+rec.sources.map(function(src){
             var bad=src.status!=='ok'||!!src.stale;
             var val=(src.status==='ok'&&src.count!=null)?String(src.count):
-              (src.status==='error'?'Error':'No Data');
+              (src.status==='error'?'Error':src.status==='stale'?'Stale':'No Data');
             var meta=[];
             if(src.age_s!=null) meta.push('age '+src.age_s+'s');
             if(src.stale) meta.push('stale');
@@ -2596,8 +2596,12 @@ body.modal-open .content{overflow:hidden}
       }
       if(poolWarn) schedTone='warn';
       var eq=(st&&st.exec_queue)||[];
-      var eqTxt=eq.length?(' · 执行排队 '+eq.length):'';
-      if(eq.length) schedTone='warn';
+      var eqTxt='';
+      if(st&&st.exec_queue_on){
+        var eqStatus=st.exec_queue_status;
+        eqTxt=' · 执行排队 '+(eqStatus==='ok'?eq.length:eqStatus==='error'?'Error':'No Data');
+        if(eq.length||eqStatus!=='ok') schedTone='warn';
+      }
       var lq=st&&st.lane_queue&&st.lane_queue.stats;
       var lqTxt=lq?(' · lane 队列 '+(lq.queued||0)+'/'+(lq.max_depth||0)):'';
       if(lq&&(lq.queued||0)>0) schedTone='warn';
@@ -2841,7 +2845,9 @@ body.modal-open .content{overflow:hidden}
     if(d.ts) s.ts=d.ts;
     if(d.queue) s.queue=d.queue;
     if(d.providers) s.providers=d.providers;
-    if(d.overview) s.overview=d.overview;
+    ['overview','data_sources','session_registry','session_transcripts','session_reconcile','codeg_connections'].forEach(function(k){
+      if(k in d) s[k]=d[k];
+    });
     if(d.sched_live&&s.sched){
       var sl=d.sched_live;
       ['working_mb','headroom_mb','mem_avail_mb','pressure_full10','local_cli','local_adapters'].forEach(function(k){

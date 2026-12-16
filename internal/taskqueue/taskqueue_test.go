@@ -130,8 +130,11 @@ func TestExpiredDeadlineReaped(t *testing.T) {
 	if _, err := q.Enqueue(Ticket{ID: "live", PID: os.Getpid(), StartTicks: SelfStartTicks()}); err != nil {
 		t.Fatal(err)
 	}
-	snap, err := q.Snapshot()
-	if err != nil || len(snap) != 1 || snap[0].ID != "live" {
-		t.Fatalf("snapshot=%+v err=%v", snap, err)
+	if snap, err := q.Snapshot(); err != nil || len(snap) != 2 {
+		t.Fatalf("readers should not reap; snapshot=%+v err=%v", snap, err)
+	}
+	_, _, total, err := q.Head("live")
+	if err != nil || total != 1 {
+		t.Fatalf("Head should reap; total=%d err=%v", total, err)
 	}
 }

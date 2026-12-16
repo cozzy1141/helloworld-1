@@ -38,7 +38,7 @@ import (
 
 // stateSignatureVersion 是指纹算法版本；改口径时一起改，避免新旧进程
 // 混跑时把不同口径的 rev 当成同一个。
-const stateSignatureVersion = 1
+const stateSignatureVersion = 2
 
 // backendMetric 是增量推送里的单个后端曲线指标（不含趋势数组）。
 //
@@ -121,7 +121,12 @@ type stateHeartbeat struct {
 	Probe     *ProbeStats      `json:"probe,omitempty"`
 	// Overview 是概览聚合（会话/任务槽按池拆分），每轮随曲线指标增量下发，
 	// 不进 stateSignature，避免会话数波动触发全量推送。
-	Overview *OverviewSummary `json:"overview,omitempty"`
+	Overview           *OverviewSummary       `json:"overview"`
+	DataSources        []DataSourceEnvelope   `json:"data_sources"`
+	SessionRegistry    *SessionRegistry       `json:"session_registry"`
+	SessionTranscripts *SessionTranscripts    `json:"session_transcripts"`
+	SessionReconcile   *SessionReconciliation `json:"session_reconcile"`
+	CodegConnections   *CodegConnections      `json:"codeg_connections"`
 }
 
 // StatePushStats 是事件化推送的计数（合进 /api/dash/probe-stats）。
@@ -145,14 +150,19 @@ func (c *Collector) stateResponse(clientRev int64, force bool, me Viewer) (any, 
 		return snap, true
 	}
 	hb := stateHeartbeat{
-		Rev:       snap.Rev,
-		TS:        time.Now().Unix(),
-		Unchanged: true,
-		Me:        me,
-		Backends:  metricsOf(snap),
-		Queue:     &snap.Queue,
-		Providers: snap.Providers,
-		Overview:  snap.Overview,
+		Rev:                snap.Rev,
+		TS:                 time.Now().Unix(),
+		Unchanged:          true,
+		Me:                 me,
+		Backends:           metricsOf(snap),
+		Queue:              &snap.Queue,
+		Providers:          snap.Providers,
+		Overview:           snap.Overview,
+		DataSources:        snap.DataSources,
+		SessionRegistry:    snap.SessionRegistry,
+		SessionTranscripts: snap.SessionTranscripts,
+		SessionReconcile:   snap.SessionReconcile,
+		CodegConnections:   snap.CodegConnections,
 	}
 	if snap.Sched != nil {
 		hb.SchedLive = &schedLive{
@@ -263,6 +273,7 @@ func stateSignature(s Snapshot) uint64 {
 	cp.Me = Viewer{}
 	cp.Sessions, cp.Failures, cp.EventsErr = nil, nil, ""
 	cp.Overview, cp.SessionRegistry, cp.DataSources = nil, nil, nil
+	cp.SessionTranscripts, cp.SessionReconcile, cp.CodegConnections = nil, nil, nil
 	cp.Queue = QueueState{}
 	cp.Providers = nil
 	cp.Backends = append([]Backend(nil), s.Backends...)

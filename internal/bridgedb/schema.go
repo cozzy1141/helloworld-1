@@ -682,10 +682,23 @@ const schemaV3 = `
 ALTER TABLE lane_queue ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0;
 `
 
+// schemaV4 distinguishes an observed empty set from an unseeded table. An
+// observation is current state, committed with the corresponding current rows.
+const schemaV4 = `
+CREATE TABLE source_observations (
+	source TEXT PRIMARY KEY,
+	revision INTEGER NOT NULL CHECK (revision > 0),
+	observed_at_ms INTEGER NOT NULL CHECK (observed_at_ms > 0),
+	row_count INTEGER NOT NULL CHECK (row_count >= 0),
+	fingerprint TEXT NOT NULL CHECK (length(fingerprint) = 64)
+);
+`
+
 var migrations = []migration{
 	{Version: 1, Name: "initial_unified_schema", SQL: schemaV1},
 	{Version: 2, Name: "cross_executor_mailbox_v1", SQL: schemaV2},
 	{Version: 3, Name: "lane_queue_attempt_epoch", SQL: schemaV3},
+	{Version: 4, Name: "source_observations", SQL: schemaV4},
 }
 
 const schemaMigrationsSQL = `

@@ -2,8 +2,10 @@ package credevents
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"os"
+	"path/filepath"
 	"time"
 )
 
@@ -22,22 +24,44 @@ func DBExists(path string) bool {
 	return err == nil
 }
 
-// OpenForQuery opens an existing DB for reading through the normal Store
-// (which applies idempotent domain migrations). A missing file returns
-// (nil, false, nil) and creates nothing.
+// OpenForQuery opens an existing DB with SQLite mode=ro, never migrating,
+// registering, or using the write DSN. A missing file returns (nil, false,
+// nil). An existing DB without the credential schema is not a valid zero.
 func OpenForQuery(ctx context.Context, opts Options) (*Store, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	opts = normalizeOptions(opts)
-	if _, err := os.Stat(opts.Path); err != nil {
+	abs, err := filepath.Abs(opts.Path)
+	if err != nil {
+		return nil, false, err
+	}
+	if _, err := os.Stat(abs); err != nil {
 		if os.IsNotExist(err) {
 			return nil, false, nil
 		}
 		return nil, false, fmt.Errorf("credevents: stat db: %w", err)
 	}
-	st, err := Open(ctx, opts)
+	opts.Path = abs
+	db, err := sql.Open("sqlite", sqliteDSN(abs, true))
 	if err != nil {
 		return nil, true, err
 	}
-	return st, true, nil
+	db.SetMaxOpenConns(1)
+	var version sql.NullInt64
+	if err = db.QueryRowContext(ctx, `SELECT MAX(version) FROM cred_schema_migrations`).Scan(&version); err == nil {
+		switch {
+		case !version.Valid || version.Int64 <= 0:
+			err = fmt.Errorf("credential schema has not been initialized")
+		case version.Int64 > CredSchemaVersion:
+			err = ErrSchemaTooNew
+		}
+	}
+	if err != nil {
+		_ = db.Close()
+		return nil, true, fmt.Errorf("credevents: read credential schema: %w", err)
+	}
+	return &Store{db: db, path: abs, opts: opts}, true, nil
 }
 
 // EmptyDenialStats is the fail-open empty-state payload for a missing DB:

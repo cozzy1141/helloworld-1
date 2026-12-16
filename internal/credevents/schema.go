@@ -31,6 +31,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/stickland1101/bridge/internal/fslock"
 	_ "modernc.org/sqlite"
 )
 
@@ -160,11 +161,13 @@ func normalizeOptions(o Options) Options {
 
 // Store is a process-local handle to the cred tables in bridge.db.
 type Store struct {
-	db       *sql.DB
-	path     string
-	opts     Options
-	degraded string
-	nowMu    sync.RWMutex
+	db         *sql.DB
+	path       string
+	opts       Options
+	degraded   string
+	writerLock *os.File
+	closeOnce  sync.Once
+	nowMu      sync.RWMutex
 }
 
 func sqliteDSN(path string, readOnly bool) string {
@@ -201,6 +204,16 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(abs), 0o700); err != nil {
 		return nil, fmt.Errorf("credevents: create state dir: %w", err)
 	}
+	lock, err := fslock.SQLiteWriter(abs, false)
+	if err != nil {
+		return nil, fmt.Errorf("credevents: %w", err)
+	}
+	var keepLock bool
+	defer func() {
+		if !keepLock {
+			_ = lock.Close()
+		}
+	}()
 	db, err := sql.Open("sqlite", sqliteDSN(abs, false))
 	if err != nil {
 		return nil, fmt.Errorf("credevents: open sqlite: %w", err)
@@ -224,6 +237,7 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 	_ = os.Chmod(abs, 0o600)
 	_ = os.Chmod(abs+"-wal", 0o600)
 	_ = os.Chmod(abs+"-shm", 0o600)
+	s.writerLock, keepLock = lock, true
 	return s, nil
 }
 
@@ -415,7 +429,14 @@ func (s *Store) Close() error {
 	if s == nil || s.db == nil {
 		return nil
 	}
-	return s.db.Close()
+	var err error
+	s.closeOnce.Do(func() {
+		err = s.db.Close()
+		if s.writerLock != nil {
+			err = errors.Join(err, s.writerLock.Close())
+		}
+	})
+	return err
 }
 
 // Path returns the resolved database path.

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -195,7 +196,7 @@ func printSchedStatus(policy sched.Policy, mgr *sched.Manager) {
 	fmt.Printf("admission:   enabled=%v ledger=%dMB plateau_adapters=%d projected=%s tokens=%.2f/%d gate=%dMB reserve=%dMB fallback=%d\n",
 		ad.Enabled, ad.LedgerMB, ad.PlateauAdapters, mbOrDash(ad.ProjectedMB),
 		ad.Tokens, ad.WakeBurst, ad.GateMB, ad.ReserveMB, ad.Fallback)
-	fmt.Printf("queue:       waiting=%d path=%s\n", schedQueueLen(), taskqueue.DefaultPath())
+	fmt.Printf("queue:       waiting=%s path=%s\n", schedQueueLen(), taskqueue.DefaultPath())
 	fmt.Printf("agents:      ")
 	keys := make([]string, 0, len(policy.Agents))
 	for k := range policy.Agents {
@@ -242,13 +243,16 @@ func printSchedStatus(policy sched.Policy, mgr *sched.Manager) {
 	}
 }
 
-// schedQueueLen 只读票据队列；读不到时返回 0（状态行不应因此失败）。
-func schedQueueLen() int {
+// schedQueueLen is an observation, not a queue maintenance operation.
+func schedQueueLen() string {
 	tickets, err := taskqueue.Open(taskqueue.DefaultPath()).Snapshot()
-	if err != nil {
-		return 0
+	if errors.Is(err, os.ErrNotExist) {
+		return "No Data"
 	}
-	return len(tickets)
+	if err != nil {
+		return "Error"
+	}
+	return fmt.Sprint(len(tickets))
 }
 
 func printSchedLeases(mgr *sched.Manager) {
