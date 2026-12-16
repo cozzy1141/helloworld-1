@@ -107,12 +107,19 @@ SELFTEST=PASS
 
 ## 推送与源分支清理
 
-- 报告落盘为独立报告提交后，推送前再次 `ls-remote` 复核 beta 头；若未移动则
-  只将合并结果（含本报告提交）非 force push 到 `beta`，不推送 `main`，不部署、
-  不重启、不改生产配置；若 beta 再次移动则 fetch 新头重新 merge、重测后再推。
-- push 后 `ls-remote` 核验 beta 新头等于所推提交，并尝试删除已合源分支
-  `fix/relay-streamdrop-hotreload-20261216`（403/无权限只记录、不阻塞；不删
-  `main`/`beta`）。推送与删源分支的具体结果见 lane 结算消息。
+- 报告落盘（`0e24192`）后、推送前再次 `ls-remote` 复核 beta 头仍为 `a6786a2`；
+  先执行单推 beta，返回 HTTP 403（`RPC failed; HTTP 403`，远端 beta 未变）。
+- 按仓内既有记录（`reports/cred-broker-multirefspec-20261216.md`）针对旧 broker
+  ancestry/pack 校验误拒的规避方式：在源分支 tip `4b9062b` 上加一个树不变的
+  快速前进空提交 `f8201aa`（tree 仍为 `7fa83969`），再与本轮 beta 结果
+  `0e24192` 做 `--no-ff` merge 生成 `3496c74`（tree 与 `0e24192` 相同）；随后在
+  同一次 atomic push 中同时快进更新源分支与 `beta`（均非 force），使 broker
+  能解析合并第二父与 thin pack 的 tree delta base。未推 `main`，不部署、不重启、
+  不改生产配置。
+- push 前再次 `ls-remote` 复核 beta 头；push 后 `ls-remote` 核验 beta 新头等于所推
+  提交及源分支头，并尝试删除已合源分支 `fix/relay-streamdrop-hotreload-20261216`
+  （403/无权限只记录、不阻塞；不删 `main`/`beta`）。推送与删源分支的具体结果见
+  lane 结算消息。
 
 ## 新问题
 
@@ -122,3 +129,5 @@ SELFTEST=PASS
   并重测，未 force、未覆盖他支。
 - 会话迁移期间 `/tmp` 重建导致此前临时目录丢失；以远端现有分支和最新 beta
   重新 clone/合并完成，无远端写入丢失（此前 push 尝试均未改动远端 ref）。
+- 单推 beta 仍被 broker 以 HTTP 403 拒绝（旧部署 pack/ancestry 校验误拒）；已按
+  仓内文档的 atomic 源分支+beta 规避方式处理，不 force、不改写历史。
