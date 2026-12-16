@@ -673,9 +673,19 @@ CREATE TABLE IF NOT EXISTS mailbox_cursors (
 CREATE INDEX IF NOT EXISTS idx_mailbox_cursors_channel ON mailbox_cursors(channel_key, lane_id);
 `
 
+// schemaV3 adds the per-ticket fencing epoch used by phase-1 attempt fencing.
+// It is version 3 (not 2 as on the original fencing branch) because beta
+// already shipped version 2 as the cross-executor mailbox migration above.
+// Existing rows default to 0 and receive epoch=1 on their next claim;
+// schemaV1/V2 stay byte-identical so deployed databases keep their checksums.
+const schemaV3 = `
+ALTER TABLE lane_queue ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0;
+`
+
 var migrations = []migration{
 	{Version: 1, Name: "initial_unified_schema", SQL: schemaV1},
 	{Version: 2, Name: "cross_executor_mailbox_v1", SQL: schemaV2},
+	{Version: 3, Name: "lane_queue_attempt_epoch", SQL: schemaV3},
 }
 
 const schemaMigrationsSQL = `

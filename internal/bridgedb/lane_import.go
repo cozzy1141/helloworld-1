@@ -80,8 +80,8 @@ func (s *Store) UpsertLaneTicket(ctx context.Context, in LaneTicket) (LaneTicket
 	}
 	defer tx.Rollback()
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO lane_queue(ticket_id,dispatch_id,lane_id,agent_type,working_dir,prompt_ref,payload_json,priority,est_mb,state,backend,owner_instance_id,claim_token_hash,attempts,max_attempts,enqueued_at,updated_at,not_before_at,expires_at,granted_at,lease_expires_at,dispatched_at,finished_at,last_error)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		INSERT INTO lane_queue(ticket_id,dispatch_id,lane_id,agent_type,working_dir,prompt_ref,payload_json,priority,est_mb,state,backend,owner_instance_id,claim_token_hash,attempts,epoch,max_attempts,enqueued_at,updated_at,not_before_at,expires_at,granted_at,lease_expires_at,dispatched_at,finished_at,last_error)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(ticket_id) DO UPDATE SET
 			dispatch_id=excluded.dispatch_id,
 			lane_id=excluded.lane_id,
@@ -96,6 +96,9 @@ func (s *Store) UpsertLaneTicket(ctx context.Context, in LaneTicket) (LaneTicket
 			owner_instance_id=CASE WHEN excluded.owner_instance_id='' THEN lane_queue.owner_instance_id ELSE excluded.owner_instance_id END,
 			claim_token_hash=CASE WHEN excluded.claim_token_hash='' THEN lane_queue.claim_token_hash ELSE excluded.claim_token_hash END,
 			attempts=excluded.attempts,
+				-- Fencing epoch only advances: a stale mirror/upsert must never
+			-- rewind epoch and un-fence a newer attempt.
+				epoch=MAX(lane_queue.epoch, excluded.epoch),
 			max_attempts=excluded.max_attempts,
 			enqueued_at=excluded.enqueued_at,
 			updated_at=excluded.updated_at,
@@ -109,7 +112,7 @@ func (s *Store) UpsertLaneTicket(ctx context.Context, in LaneTicket) (LaneTicket
 		WHERE excluded.updated_at >= lane_queue.updated_at`,
 		in.TicketID, in.DispatchID, in.LaneID, in.AgentType, in.WorkingDir,
 		in.PromptRef, payload, in.Priority, in.EstMB, in.State, in.Backend,
-		in.OwnerInstanceID, claimHash, in.Attempts, in.MaxAttempts,
+		in.OwnerInstanceID, claimHash, in.Attempts, in.Epoch, in.MaxAttempts,
 		in.EnqueuedAt, in.UpdatedAt, in.NotBeforeAt, in.ExpiresAt,
 		in.GrantedAt, in.LeaseExpiresAt, in.DispatchedAt, in.FinishedAt,
 		in.LastError)

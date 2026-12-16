@@ -36,7 +36,7 @@ const (
 	sqliteBusyTimeoutMS = 5000
 	sqliteReadBusyTOMS  = 2000
 	// CurrentSchemaVersion is the largest migration this binary understands.
-	CurrentSchemaVersion = 2
+	CurrentSchemaVersion = 3
 
 	defaultLaneTTL       = 45 * time.Minute
 	defaultGrantLease    = 2 * time.Minute
@@ -54,6 +54,9 @@ var (
 	ErrSchemaTooNew      = errors.New("bridgedb: database schema is newer than this binary")
 	ErrMigrationChanged  = errors.New("bridgedb: applied migration checksum changed")
 	ErrUnsupported       = errors.New("bridgedb: configuration not supported")
+	// ErrStaleEpoch rejects lane writes from an old attempt after a newer claim
+	// allocated a higher fencing epoch.
+	ErrStaleEpoch = errors.New("bridgedb: stale attempt epoch")
 )
 
 // Source values shared by colab-lab and bridge components.
@@ -658,6 +661,7 @@ type LaneTicket struct {
 	OwnerInstanceID string `json:"owner_instance_id,omitempty"`
 	ClaimToken      string `json:"claim_token,omitempty"`
 	Attempts        int    `json:"attempts"`
+	Epoch           int64  `json:"epoch,omitempty"`
 	MaxAttempts     int    `json:"max_attempts"`
 	EnqueuedAt      int64  `json:"enqueued_at"`
 	UpdatedAt       int64  `json:"updated_at"`
@@ -687,14 +691,14 @@ type LaneEnqueueInput struct {
 	NotBeforeMS int64
 }
 
-const laneTicketCols = `ticket_id,dispatch_id,lane_id,agent_type,working_dir,prompt_ref,payload_json,priority,est_mb,state,backend,owner_instance_id,claim_token_hash,attempts,max_attempts,enqueued_at,updated_at,not_before_at,expires_at,granted_at,lease_expires_at,dispatched_at,finished_at,last_error`
+const laneTicketCols = `ticket_id,dispatch_id,lane_id,agent_type,working_dir,prompt_ref,payload_json,priority,est_mb,state,backend,owner_instance_id,claim_token_hash,attempts,epoch,max_attempts,enqueued_at,updated_at,not_before_at,expires_at,granted_at,lease_expires_at,dispatched_at,finished_at,last_error`
 
 func scanLaneTicket(row interface{ Scan(...any) error }) (LaneTicket, error) {
 	var t LaneTicket
 	var claimHash string
 	err := row.Scan(&t.TicketID, &t.DispatchID, &t.LaneID, &t.AgentType,
 		&t.WorkingDir, &t.PromptRef, &t.PayloadJSON, &t.Priority, &t.EstMB,
-		&t.State, &t.Backend, &t.OwnerInstanceID, &claimHash, &t.Attempts,
+		&t.State, &t.Backend, &t.OwnerInstanceID, &claimHash, &t.Attempts, &t.Epoch,
 		&t.MaxAttempts, &t.EnqueuedAt, &t.UpdatedAt, &t.NotBeforeAt,
 		&t.ExpiresAt, &t.GrantedAt, &t.LeaseExpiresAt, &t.DispatchedAt,
 		&t.FinishedAt, &t.LastError)
@@ -806,7 +810,7 @@ func (s *Store) ClaimLane(ctx context.Context, ownerInstanceID string, leaseTTL 
 	token := newUUID()
 	leaseExpires := now + leaseTTL.Milliseconds()
 	res, err := tx.ExecContext(ctx,
-		`UPDATE lane_queue SET state='granted',owner_instance_id=?,claim_token_hash=?,attempts=attempts+1,granted_at=?,lease_expires_at=?,updated_at=?
+		`UPDATE lane_queue SET state='granted',owner_instance_id=?,claim_token_hash=?,attempts=attempts+1,epoch=epoch+1,granted_at=?,lease_expires_at=?,updated_at=?
 		 WHERE ticket_id=? AND state='queued'`,
 		ownerInstanceID, tokenHash(token), now, leaseExpires, now, t.TicketID)
 	if err != nil {
@@ -823,14 +827,53 @@ func (s *Store) ClaimLane(ctx context.Context, ownerInstanceID string, leaseTTL 
 	t.OwnerInstanceID = ownerInstanceID
 	t.ClaimToken = token
 	t.Attempts++
+	t.Epoch++
 	t.GrantedAt = now
 	t.LeaseExpiresAt = leaseExpires
 	t.UpdatedAt = now
 	return t, nil
 }
 
-// HeartbeatLane extends the claim lease for a granted ticket.
+// ValidateAttemptEpoch is the phase-1 resource-side fencing check for lane
+// writes. An old attempt (or a missing/unknown epoch) is rejected once a newer
+// claim has advanced the ticket epoch; warnings from a preempted spot lease
+// cannot be relied on, so the stored epoch is the authority.
+func ValidateAttemptEpoch(current, presented int64) error {
+	if presented <= 0 || presented != current {
+		return fmt.Errorf("%w: presented=%d current=%d", ErrStaleEpoch, presented, current)
+	}
+	return nil
+}
+
+func (s *Store) currentLaneEpoch(ctx context.Context, ticketID string) (int64, error) {
+	var epoch int64
+	err := s.db.QueryRowContext(ctx, `SELECT epoch FROM lane_queue WHERE ticket_id=?`, ticketID).Scan(&epoch)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrConflict
+	}
+	if err != nil {
+		return 0, fmt.Errorf("bridgedb: read lane epoch: %w", err)
+	}
+	return epoch, nil
+}
+
+// HeartbeatLane extends the claim lease for a granted ticket. Legacy callers
+// pass no epoch and use the currently observed epoch; workers should call
+// HeartbeatLaneFenced with the epoch captured at claim time.
 func (s *Store) HeartbeatLane(ctx context.Context, ticketID, claimToken string, ttl time.Duration) error {
+	if s.degraded != "" {
+		return fmt.Errorf("bridgedb: degraded: %s", s.degraded)
+	}
+	epoch, err := s.currentLaneEpoch(ctx, ticketID)
+	if err != nil {
+		return err
+	}
+	return s.HeartbeatLaneFenced(ctx, ticketID, claimToken, epoch, ttl)
+}
+
+// HeartbeatLaneFenced extends a claim lease only if epoch still matches the
+// ticket's current fencing epoch.
+func (s *Store) HeartbeatLaneFenced(ctx context.Context, ticketID, claimToken string, epoch int64, ttl time.Duration) error {
 	if s.degraded != "" {
 		return fmt.Errorf("bridgedb: degraded: %s", s.degraded)
 	}
@@ -838,10 +881,25 @@ func (s *Store) HeartbeatLane(ctx context.Context, ticketID, claimToken string, 
 		ttl = defaultGrantLease
 	}
 	now := s.nowMS()
-	res, err := s.db.ExecContext(ctx,
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("bridgedb: begin heartbeat lane ticket: %w", err)
+	}
+	defer tx.Rollback()
+	var current int64
+	if err := tx.QueryRowContext(ctx, `SELECT epoch FROM lane_queue WHERE ticket_id=?`, ticketID).Scan(&current); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrConflict
+		}
+		return fmt.Errorf("bridgedb: read lane epoch: %w", err)
+	}
+	if err := ValidateAttemptEpoch(current, epoch); err != nil {
+		return err
+	}
+	res, err := tx.ExecContext(ctx,
 		`UPDATE lane_queue SET lease_expires_at=?, updated_at=?
-		 WHERE ticket_id=? AND state='granted' AND claim_token_hash=? AND lease_expires_at>=?`,
-		now+ttl.Milliseconds(), now, ticketID, tokenHash(claimToken), now)
+		 WHERE ticket_id=? AND state='granted' AND claim_token_hash=? AND lease_expires_at>=? AND epoch=?`,
+		now+ttl.Milliseconds(), now, ticketID, tokenHash(claimToken), now, epoch)
 	if err != nil {
 		return fmt.Errorf("bridgedb: heartbeat lane ticket: %w", err)
 	}
@@ -849,11 +907,29 @@ func (s *Store) HeartbeatLane(ctx context.Context, ticketID, claimToken string, 
 	if n == 0 {
 		return ErrConflict
 	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("bridgedb: commit heartbeat lane ticket: %w", err)
+	}
 	return nil
 }
 
-// CompleteLane moves a granted/dispatched ticket to a terminal state.
+// CompleteLane moves a granted/dispatched ticket to a terminal state. Legacy
+// callers use the current epoch; workers should call CompleteLaneFenced with
+// their captured claim epoch.
 func (s *Store) CompleteLane(ctx context.Context, ticketID, claimToken, state, lastError string) error {
+	if s.degraded != "" {
+		return fmt.Errorf("bridgedb: degraded: %s", s.degraded)
+	}
+	epoch, err := s.currentLaneEpoch(ctx, ticketID)
+	if err != nil {
+		return err
+	}
+	return s.CompleteLaneFenced(ctx, ticketID, claimToken, epoch, state, lastError)
+}
+
+// CompleteLaneFenced completes/fails a ticket only if epoch still matches the
+// ticket's current fencing epoch.
+func (s *Store) CompleteLaneFenced(ctx context.Context, ticketID, claimToken string, epoch int64, state, lastError string) error {
 	if s.degraded != "" {
 		return fmt.Errorf("bridgedb: degraded: %s", s.degraded)
 	}
@@ -864,16 +940,34 @@ func (s *Store) CompleteLane(ctx context.Context, ticketID, claimToken, state, l
 		return fmt.Errorf("%w: last_error too long", ErrInvalid)
 	}
 	now := s.nowMS()
-	res, err := s.db.ExecContext(ctx,
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("bridgedb: begin complete lane ticket: %w", err)
+	}
+	defer tx.Rollback()
+	var current int64
+	if err := tx.QueryRowContext(ctx, `SELECT epoch FROM lane_queue WHERE ticket_id=?`, ticketID).Scan(&current); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrConflict
+		}
+		return fmt.Errorf("bridgedb: read lane epoch: %w", err)
+	}
+	if err := ValidateAttemptEpoch(current, epoch); err != nil {
+		return err
+	}
+	res, err := tx.ExecContext(ctx,
 		`UPDATE lane_queue SET state=?, finished_at=?, last_error=?, updated_at=?
-		 WHERE ticket_id=? AND claim_token_hash=? AND state IN ('granted','dispatched')`,
-		state, now, lastError, now, ticketID, tokenHash(claimToken))
+		 WHERE ticket_id=? AND claim_token_hash=? AND state IN ('granted','dispatched') AND epoch=?`,
+		state, now, lastError, now, ticketID, tokenHash(claimToken), epoch)
 	if err != nil {
 		return fmt.Errorf("bridgedb: complete lane ticket: %w", err)
 	}
 	n, _ := res.RowsAffected()
 	if n == 0 {
 		return ErrConflict
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("bridgedb: commit complete lane ticket: %w", err)
 	}
 	return nil
 }

@@ -668,7 +668,7 @@ func (e *Engine) Tick(ctx context.Context) (TickResult, error) {
 		if t.AgentType != next.AgentType || t.WorkingDir != next.WorkingDir ||
 			t.EnvTier != next.EnvTier || t.LaneID != next.LaneID ||
 			t.EstMB != next.EstMB || t.RequestedBackend != next.RequestedBackend {
-			if _, err := e.Store.Requeue(ctx, t.TicketID, "ticket changed after claim; requeued", 0, false); err != nil {
+			if _, err := e.Store.RequeueFenced(ctx, t.TicketID, t.Epoch, "ticket changed after claim; requeued", 0, false); err != nil {
 				return res, err
 			}
 			res.Requeued++
@@ -688,7 +688,7 @@ func (e *Engine) Tick(ctx context.Context) (TickResult, error) {
 			res.Errors = append(res.Errors, "ledger claim warning: "+claimErr.Error())
 		} else if claimRes.Status == dispatch.ClaimDuplicate || claimRes.Status == dispatch.ClaimAdopted {
 			reason := "dispatch ledger duplicate: " + t.DispatchID
-			if _, err := e.Store.Requeue(ctx, t.TicketID, reason, 0, true); err != nil {
+			if _, err := e.Store.RequeueFenced(ctx, t.TicketID, t.Epoch, reason, 0, true); err != nil {
 				return res, err
 			}
 			res.Failed++
@@ -736,7 +736,7 @@ func (e *Engine) Tick(ctx context.Context) (TickResult, error) {
 			if unknown {
 				permanent = true
 				reason := "unknown: " + derr.Error()
-				if _, err := e.Store.Requeue(ctx, t.TicketID, reason, 0, true); err != nil {
+				if _, err := e.Store.RequeueFenced(ctx, t.TicketID, t.Epoch, reason, 0, true); err != nil {
 					return res, err
 				}
 				res.Failed++
@@ -753,7 +753,7 @@ func (e *Engine) Tick(ctx context.Context) (TickResult, error) {
 			if !permanent {
 				reason = fmt.Sprintf("attempt %d/%d: %s", t.Attempts, e.maxAttempts(), derr.Error())
 			}
-			if _, err := e.Store.Requeue(ctx, t.TicketID, reason, backoff, permanent); err != nil {
+			if _, err := e.Store.RequeueFenced(ctx, t.TicketID, t.Epoch, reason, backoff, permanent); err != nil {
 				return res, err
 			}
 			if permanent {
@@ -776,7 +776,7 @@ func (e *Engine) Tick(ctx context.Context) (TickResult, error) {
 		}); lerr != nil {
 			res.Errors = append(res.Errors, "ledger accepted warning: "+lerr.Error())
 		}
-		updated, merr := e.Store.MarkDispatched(ctx, t.TicketID, slot.Backend, result.ExternalID, result.Detail)
+		updated, merr := e.Store.MarkDispatchedFenced(ctx, t.TicketID, t.Epoch, slot.Backend, result.ExternalID, result.Detail)
 		if merr != nil {
 			res.Errors = append(res.Errors, "mark dispatched failed: "+merr.Error())
 			break
