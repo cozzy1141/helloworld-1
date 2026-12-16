@@ -233,11 +233,13 @@ func leaseKey(t preflight.Target) string {
 	if t.Lease.ID != "" {
 		return "id:" + t.Lease.ID
 	}
-	if t.Health.RuntimeID != "" {
-		return "id:" + t.Health.RuntimeID
-	}
+	// Legacy recorded leases without an ID must compare the same before and
+	// after probing health. For unrecorded routes, the runtime ID is all we have.
 	if t.Lease.Backend != "" {
 		return "lease:" + t.Lease.Backend
+	}
+	if t.Health.RuntimeID != "" {
+		return "id:" + t.Health.RuntimeID
 	}
 	return "backend:" + t.Backend.Name
 }
@@ -870,8 +872,8 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 		if err != nil {
 			r.logf("MIGRATE-PREPARE-ERR trace=%s to=%s err=%v", r.cfg.trace, tgtName, err)
 			r.migrateEvent("prepare", curName, tgtName, time.Since(step), err.Error(), true)
+			r.inflight.releaseAll()
 			ledger.bumpLease()
-			cur, curName = c, tgtName
 			continue
 		}
 		// 会话文件是迁移的核心：先把它落到新租约的 sessions 根下，
