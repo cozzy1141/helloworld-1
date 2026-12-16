@@ -1,46 +1,14 @@
 #!/usr/bin/python3
-"""Verify mcp-relay carries repo-owned aggregator + BLOCKED_TOOLS.
+"""Verify the repo-owned mcp-relay override bind and BLOCKED_TOOLS.
 
-MCP-RELAY-OVERRIDE-PERSIST-20261216: lane_notify lives in
-deploy/codeg-mcp-workspace.py.  Rebuilding mcp-relay from repo docs must bake
-that file into the control image and point CODEG_MCP_BIN at it, with the
-relay's BLOCKED_TOOLS pinned in compose -- never depend on a host checkout or
-manual deploy-overrides mount.
-
-Usage:
-  python3 deploy/check_mcp_relay_override.py          # static repo checks
+  python3 deploy/check_mcp_relay_override.py          # static (PyYAML; no Docker)
   python3 deploy/check_mcp_relay_override.py --live   # + running container check
   python3 deploy/check_mcp_relay_override.py --live --container bridge-mcp-relay
 
-Static checks (CI-safe, no Docker daemon):
-  - Dockerfile control stage COPYs deploy/codeg-mcp-workspace.py to
-    /usr/local/bin/codeg-mcp-workspace, marks it executable, and grep-asserts
-    the lane_notify definition/handler + check_user_feedback broker gate
-    are in the baked file (build fails loud if they are gone);
-  - compose.control.yml mcp-relay sets CODEG_MCP_BIN to that baked path and
-    pins CODEG_MCP_RELAY_BLOCKED_TOOLS to the relay default trio;
-  - relay.py defaults CODEG_MCP_BIN to the baked path (not the host wrapper)
-    and its main() fail-loud startup gate (aggregator_problems) is present;
-    compose never sets CODEG_MCP_RELAY_SKIP_AGGREGATOR_CHECK;
-  - mcp-relay has no old host wrapper / single-file checkout / deploy-overrides
-    mount, but keeps /tmp, /usr/local/bin/codeg-mcp and the workspace mount;
-  - repo aggregator's WORKSPACE_NAMES contains lane_notify with a callable
-    handler, BROKER_TOOLS contains check_user_feedback, neither required
-    tool is retired, and relay default BLOCKED_TOOLS excludes both;
-  - run-control-compose.sh runs this static check before its destructive
-    steps and the --live check (fatal on failure) at the end;
-  - deploy/docker/README.control-compose.md documents the rebuild + check
-    commands.
-
---live additionally inspects the running container via docker:
-  - env CODEG_MCP_BIN / CODEG_MCP_RELAY_BLOCKED_TOOLS, and the aggregator
-    startup check is not skipped;
-  - no deploy-overrides / host codeg-mcp-workspace.py single-file mount;
-  - container's /usr/local/bin/codeg-mcp-workspace SHA256 equals repo file and
-    its WORKSPACE_NAMES contains lane_notify with a callable handler;
-  - container aggregator BROKER_TOOLS contains check_user_feedback;
-  - container's relay BLOCKED_TOOLS equals expected trio and excludes both
-    lane_notify and check_user_feedback.
+Static checks cover the Compose bind and env, the executable repo payload and
+its tool contract, the standalone image fallback, and deployment preflight
+and docs. --live checks the exact read-only bind from this checkout, payload
+hash and tools, and effective relay env/filters via docker inspect/exec.
 """
 import argparse
 import hashlib
@@ -56,7 +24,15 @@ EXPECTED_BLOCKED = ("workspace_bash", "workspace_sync", "workspace_control_bash"
 REQUIRED_TOOLS = ("lane_notify", "check_user_feedback")
 REQUIRED_BROKER_TOOLS = ("check_user_feedback",)
 BAKED_PATH = "/usr/local/bin/codeg-mcp-workspace"
-EXPECTED_COPY_SRC = "deploy/codeg-mcp-workspace.py"
+OVERRIDE_PATH = "/usr/local/bin/codeg-mcp-workspace-override"
+PAYLOAD = "deploy/codeg-mcp-workspace.py"
+COMPOSE_OVERRIDE_BIND = {
+    "type": "bind",
+    "source": "../codeg-mcp-workspace.py",
+    "target": OVERRIDE_PATH,
+    "read_only": True,
+    "bind": {"create_host_path": False},
+}
 README_REBUILD = "up -d --force-recreate mcp-relay"
 README_CHECK = "deploy/check_mcp_relay_override.py --live"
 
@@ -97,19 +73,65 @@ def _stage_text(text, name):
     return "\n".join(out)
 
 
-def _service_block(text, name):
-    m = re.search(r"(?ms)^  %s:\n(.*?)(?=^  \S|\Z)" % re.escape(name), text)
-    return m.group(0) if m else ""
+def _old_aggregator_mount(source, target):
+    return ("deploy-overrides" in source.split("/")
+            or Path(source).name in {"codeg-mcp-workspace", "codeg-mcp-workspace.py"}
+            or Path(target).name in {"codeg-mcp-workspace", "codeg-mcp-workspace.py"})
 
 
-def _env_value(block, key):
-    m = re.search(r"(?m)^\s+%s:\s*(.*?)\s*$" % re.escape(key), block)
-    if not m:
-        return None
-    value = m.group(1).strip()
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
-        value = value[1:-1]
-    return value
+def _compose_errors(path):
+    try:
+        import yaml
+    except ImportError:
+        return ["PyYAML is required to check compose.control.yml (install python3-yaml)"]
+    try:
+        relay = yaml.safe_load(path.read_text(encoding="utf-8"))["services"]["mcp-relay"]
+        env = relay["environment"]
+        volumes = relay["volumes"]
+        if not isinstance(env, dict) or not isinstance(volumes, list):
+            raise ValueError("mcp-relay environment must be a mapping and volumes a list")
+    except (OSError, yaml.YAMLError, KeyError, TypeError, ValueError) as exc:
+        return ["cannot read mcp-relay service in %s: %s" % (path, exc)]
+
+    errors = []
+    if env.get("CODEG_MCP_BIN") != OVERRIDE_PATH:
+        errors.append("mcp-relay CODEG_MCP_BIN=%r; expected bind target %r"
+                      % (env.get("CODEG_MCP_BIN"), OVERRIDE_PATH))
+    raw_blocked = env.get("CODEG_MCP_RELAY_BLOCKED_TOOLS")
+    if not isinstance(raw_blocked, str) or {
+            t.strip() for t in raw_blocked.split(",") if t.strip()} != set(EXPECTED_BLOCKED):
+        errors.append("mcp-relay CODEG_MCP_RELAY_BLOCKED_TOOLS=%r; must pin %r"
+                      % (raw_blocked, ",".join(EXPECTED_BLOCKED)))
+    if "CODEG_MCP_RELAY_SKIP_AGGREGATOR_CHECK" in env:
+        errors.append("mcp-relay must not set CODEG_MCP_RELAY_SKIP_AGGREGATOR_CHECK")
+    if relay.get("entrypoint") != ["python3", "/usr/local/bin/codeg-mcp-relay"]:
+        errors.append("mcp-relay entrypoint must run codeg-mcp-relay (including its startup gate)")
+
+    override_mounts = []
+    for vol in volumes:
+        if isinstance(vol, str):
+            source, sep, rest = vol.partition(":")
+            target = rest.split(":", 1)[0] if sep else source
+        elif isinstance(vol, dict):
+            source, target = str(vol.get("source", "")), str(vol.get("target", ""))
+        else:
+            errors.append("mcp-relay has invalid volume: %r" % (vol,))
+            continue
+        if target == OVERRIDE_PATH:
+            override_mounts.append(vol)
+        elif _old_aggregator_mount(source, target):
+            errors.append("mcp-relay still mounts host override/old aggregator: %s" % vol)
+    if override_mounts != [COMPOSE_OVERRIDE_BIND]:
+        errors.append("mcp-relay requires exactly one read-only repo override bind "
+                      "%s -> %s with create_host_path: false; got %r"
+                      % (COMPOSE_OVERRIDE_BIND["source"], OVERRIDE_PATH, override_mounts))
+    for required in (
+            "/tmp:/tmp",
+            "/usr/local/bin/codeg-mcp:/usr/local/bin/codeg-mcp:ro",
+            "/home/collin/bridge:/home/collin/bridge:rw"):
+        if required not in volumes:
+            errors.append("mcp-relay lost required mount: %s" % required)
+    return errors
 
 
 def _aggregator_facts(path):
@@ -181,7 +203,7 @@ def static_errors(repo_root=None):
     root = Path(repo_root) if repo_root else _repo_root()
     dockerfile_path = root / "deploy" / "docker" / "Dockerfile"
     compose_path = root / "deploy" / "docker" / "compose.control.yml"
-    ws_path = root / "deploy" / "codeg-mcp-workspace.py"
+    ws_path = root / PAYLOAD
     relay_path = root / "deploy" / "codeg-mcp-relay.py"
     readme_path = root / "deploy" / "docker" / "README.control-compose.md"
     run_script_path = root / "deploy" / "docker" / "run-control-compose.sh"
@@ -193,24 +215,28 @@ def static_errors(repo_root=None):
     if errors:
         return errors
 
+    if not os.access(ws_path, os.X_OK):
+        errors.append("repo override bind source is not executable: %s" % ws_path)
     dockerfile = dockerfile_path.read_text(encoding="utf-8")
     control = _stage_text(dockerfile, "control")
     if not control:
         errors.append("Dockerfile has no 'AS control' stage")
     else:
+        if OVERRIDE_PATH in control:
+            errors.append("control stage must not populate bind-only path %s" % OVERRIDE_PATH)
         copy_ok = False
         for line in control.splitlines():
             if not line.upper().startswith("COPY "):
                 continue
             args = [p for p in line.split()[1:] if not p.startswith("--")]
-            if len(args) >= 2 and args[-2] == EXPECTED_COPY_SRC \
+            if len(args) >= 2 and args[-2] == PAYLOAD \
                     and args[-1] == BAKED_PATH:
                 copy_ok = True
                 break
         if not copy_ok:
             errors.append(
                 "control stage does not COPY %s to %s"
-                % (EXPECTED_COPY_SRC, BAKED_PATH))
+                % (PAYLOAD, BAKED_PATH))
         chmod_targets = " ".join(re.findall(r"chmod\s+0755([^\n&|;]*)", control))
         if BAKED_PATH not in chmod_targets:
             errors.append(
@@ -228,48 +254,7 @@ def static_errors(repo_root=None):
                     "control stage lacks build-time grep assert for %r "
                     "in baked aggregator" % needle)
 
-    compose = compose_path.read_text(encoding="utf-8")
-    block = _service_block(compose, "mcp-relay")
-    if not block:
-        errors.append("compose.control.yml has no mcp-relay service")
-    else:
-        mcp_bin = _env_value(block, "CODEG_MCP_BIN")
-        if mcp_bin != BAKED_PATH:
-            errors.append(
-                "mcp-relay CODEG_MCP_BIN=%r; expected baked image path %r"
-                % (mcp_bin, BAKED_PATH))
-        raw_blocked = _env_value(block, "CODEG_MCP_RELAY_BLOCKED_TOOLS")
-        if raw_blocked is None:
-            errors.append(
-                "mcp-relay does not pin CODEG_MCP_RELAY_BLOCKED_TOOLS in compose")
-        else:
-            blocked = {t.strip() for t in raw_blocked.split(",") if t.strip()}
-            if blocked != set(EXPECTED_BLOCKED):
-                errors.append(
-                    "mcp-relay CODEG_MCP_RELAY_BLOCKED_TOOLS=%r; expected %r"
-                    % (raw_blocked, ",".join(EXPECTED_BLOCKED)))
-            if "lane_notify" in blocked:
-                errors.append("mcp-relay CODEG_MCP_RELAY_BLOCKED_TOOLS blocks lane_notify")
-
-        volumes = []
-        for line in block.splitlines():
-            stripped = line.strip()
-            if stripped.startswith("- "):
-                volumes.append(stripped[2:].strip())
-        for vol in volumes:
-            if "codeg-mcp-workspace" in vol or "deploy-overrides" in vol:
-                errors.append(
-                    "mcp-relay still mounts host override/old aggregator: %s" % vol)
-        if "CODEG_MCP_RELAY_SKIP_AGGREGATOR_CHECK" in block:
-            errors.append(
-                "mcp-relay sets CODEG_MCP_RELAY_SKIP_AGGREGATOR_CHECK; "
-                "the fail-loud startup gate must stay on in production")
-        for required in (
-                "/tmp:/tmp",
-                "/usr/local/bin/codeg-mcp:/usr/local/bin/codeg-mcp:ro",
-                "/home/collin/bridge:/home/collin/bridge:rw"):
-            if not any(required in vol for vol in volumes):
-                errors.append("mcp-relay lost required mount: %s" % required)
+    errors.extend(_compose_errors(compose_path))
 
     relay_text = relay_path.read_text(encoding="utf-8")
     mcp_bin_default = re.search(
@@ -389,13 +374,12 @@ def live_errors(container, repo_root=None):
         if isinstance(item, str) and "=" in item:
             key, value = item.split("=", 1)
             env[key] = value
-    if env.get("CODEG_MCP_BIN") != BAKED_PATH:
+    if env.get("CODEG_MCP_BIN") != OVERRIDE_PATH:
         errors.append("container CODEG_MCP_BIN=%r; expected %r"
-                      % (env.get("CODEG_MCP_BIN"), BAKED_PATH))
-    if env.get("CODEG_MCP_RELAY_SKIP_AGGREGATOR_CHECK") == "1":
-        errors.append(
-            "container CODEG_MCP_RELAY_SKIP_AGGREGATOR_CHECK=1; "
-            "fail-loud startup gate is disabled")
+                      % (env.get("CODEG_MCP_BIN"), OVERRIDE_PATH))
+    if "CODEG_MCP_RELAY_SKIP_AGGREGATOR_CHECK" in env:
+        errors.append("container sets CODEG_MCP_RELAY_SKIP_AGGREGATOR_CHECK; "
+                      "the fail-loud startup gate must stay on")
     raw_blocked = env.get("CODEG_MCP_RELAY_BLOCKED_TOOLS")
     if raw_blocked is None:
         errors.append("container has no CODEG_MCP_RELAY_BLOCKED_TOOLS env")
@@ -407,13 +391,27 @@ def live_errors(container, repo_root=None):
         if "lane_notify" in blocked:
             errors.append("container CODEG_MCP_RELAY_BLOCKED_TOOLS blocks lane_notify")
 
-    for mount in (doc.get("Mounts") or []):
+    repo_path = (root / PAYLOAD).resolve()
+    overrides = []
+    for mount in doc.get("Mounts") or []:
         src = str(mount.get("Source") or "")
-        if ("deploy-overrides" in src
-                or src.endswith("/deploy/codeg-mcp-workspace.py")
-                or src.endswith("/.local/bin/codeg-mcp-workspace")):
-            errors.append("container still mounts host override/old aggregator: %s"
-                          % src)
+        target = str(mount.get("Destination") or "")
+        if target == OVERRIDE_PATH:
+            overrides.append(mount)
+        elif _old_aggregator_mount(src, target):
+            errors.append("container still mounts host override/old aggregator: %s" % src)
+    if (len(overrides) != 1 or overrides[0].get("Type") != "bind"
+            or overrides[0].get("Source") != str(repo_path)
+            or overrides[0].get("RW") is not False):
+        errors.append("container requires a read-only repo override bind %s -> %s; got %r"
+                      % (repo_path, OVERRIDE_PATH, overrides))
+        return errors
+    if env.get("CODEG_MCP_BIN") != OVERRIDE_PATH:
+        return errors
+    try:
+        repo_sha = hashlib.sha256(repo_path.read_bytes()).hexdigest()
+    except OSError as exc:
+        return errors + ["cannot read repo override source %s: %s" % (repo_path, exc)]
 
     inner = r"""
 import hashlib, importlib.machinery, importlib.util, json, sys
@@ -424,9 +422,12 @@ def load(name, path):
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
     return mod
-ws_path = "/usr/local/bin/codeg-mcp-workspace"
-ws = load("ws_live_check", ws_path)
+ws_path = sys.argv[1]
 relay = load("relay_live_check", "/usr/local/bin/codeg-mcp-relay")
+problems = relay.aggregator_problems(ws_path)
+if problems:
+    sys.exit("; ".join(problems))
+ws = load("ws_live_check", ws_path)
 with open(ws_path, "rb") as fh:
     digest = hashlib.sha256(fh.read()).hexdigest()
 print(json.dumps({
@@ -438,7 +439,7 @@ print(json.dumps({
 }))
 """
     probe = _run(["docker", "exec", "-e", "PYTHONDONTWRITEBYTECODE=1",
-                  container, "python3", "-c", inner], timeout=90)
+                  container, "python3", "-c", inner, OVERRIDE_PATH], timeout=90)
     if probe.returncode != 0:
         detail = (probe.stderr or probe.stdout or "").strip()
         errors.append("docker exec probe failed: %s" % detail)
@@ -451,8 +452,6 @@ print(json.dumps({
             errors.append("cannot parse container probe output: %s (%r)"
                           % (exc, probe.stdout[-500:]))
         else:
-            repo_path = root / "deploy" / "codeg-mcp-workspace.py"
-            repo_sha = hashlib.sha256(repo_path.read_bytes()).hexdigest()
             if data.get("sha256") != repo_sha:
                 errors.append(
                     "container aggregator sha256=%s != repo %s"

@@ -184,22 +184,21 @@ cron 正文的最小改动（Muse 侧，本分支不改）：
 
 ## 10. 部署与回测
 
-工具在 `deploy/codeg-mcp-workspace.py`；control 镜像构建时把它 COPY 到
-`/usr/local/bin/codeg-mcp-workspace`，`compose.control.yml` 的
-`CODEG_MCP_BIN` 指向该路径，并显式固化 `CODEG_MCP_RELAY_BLOCKED_TOOLS`
-（`workspace_bash,workspace_sync,workspace_control_bash`，`lane_notify` 放行）。
-不再依赖宿主 `~/.local/bin` wrapper 或 `deploy-overrides` 手工单文件挂载。
+工具在 `deploy/codeg-mcp-workspace.py`；`compose.control.yml` 将它从同一
+checkout 只读挂到 `/usr/local/bin/codeg-mcp-workspace-override` 并设置
+`CODEG_MCP_BIN`，保留 `CODEG_MCP_RELAY_BLOCKED_TOOLS` 三件套（放行 `lane_notify`）。
+缺挂载或缺工具定义时拒绝监听，不再依赖旧 checkout 或手工 override。
 
-合入 beta 后在控制面 repo 根目录重建 mcp-relay：
+在包含本修复的 checkout 根目录重建 mcp-relay（前置条件见
+[`README.control-compose.md`](../deploy/docker/README.control-compose.md#mcp-relay-重建固化-lane_notify-override)）：
 
 ```bash
-sudo docker build -f deploy/docker/Dockerfile --target control \
-  --build-arg VERSION="$(./bridge version 2>/dev/null | awk '{print $NF}' || echo dev)" \
-  -t bridge-control:local .
-sudo docker compose -f deploy/docker/compose.control.yml up -d --force-recreate mcp-relay
+python3 deploy/check_mcp_relay_override.py
+sudo docker compose -f deploy/docker/compose.control.yml --env-file deploy/docker/control.env build mcp-relay
+sudo docker compose -f deploy/docker/compose.control.yml --env-file deploy/docker/control.env up -d --force-recreate mcp-relay
 
-# 自动校验：容器内文件哈希与仓内一致 + 工具表含 lane_notify + BLOCKED_TOOLS 不含它
-python3 deploy/check_mcp_relay_override.py --live
+# 自动校验：只读 bind 来源、容器内文件哈希、工具表、BLOCKED_TOOLS
+sudo python3 deploy/check_mcp_relay_override.py --live
 
 # 读者
 python3 deploy/lane_inbox.py --json

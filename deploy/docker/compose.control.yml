@@ -22,9 +22,9 @@
 # - 口令更不进 argv：dash-tasks 的凭据由 entrypoint 以 -auth-file <路径> 传入，
 #   ps/docker top 只能看到路径；-auth user:pass 已废弃，新部署不要再用。
 #   （mcp-bridge 的 -secret-file、a2a-server 的 -bearer-token-file 同理。）
-# - mcp-relay 的 aggregator 由 control 镜像烘入（/usr/local/bin/codeg-mcp-workspace，
-#   源文件 deploy/codeg-mcp-workspace.py），CODEG_MCP_BIN 指向该路径；重建镜像 +
-#   recreate 即自动带当前工具表（lane_notify）与 BLOCKED_TOOLS 配置。
+# - mcp-relay 从包含本 Compose 文件的 checkout 只读挂入 deploy/codeg-mcp-workspace.py；
+#   CODEG_MCP_BIN 指向独立挂载点，不能回退到镜像内或宿主旧 checkout 的聚合器。
+#   recreate 自动带上该 override 与 BLOCKED_TOOLS 配置。
 # - mcp-relay 必须 pid: host + 挂宿主 /tmp + 挂 /usr/local/bin/codeg-mcp：
 #   codeg 已容器化（不再是宿主 systemd 服务），其 delegation broker UDS 在
 #   codeg 容器私有的 /tmp 里（如 /tmp/codeg-delegation-8.sock，容器内 pid 8），
@@ -234,9 +234,8 @@ services:
       CODEG_MCP_RELAY_LISTEN: "127.0.0.1:18990"
       CODEG_MCP_RELAY_SECRET_FILE: /home/bridge/.local/state/bridge/mcp-relay.secret
       CODEG_MCP_RELAY_LOG: /home/bridge/.local/state/bridge/mcp-relay.log
-      # aggregator 由 control 镜像烘入（Dockerfile COPY deploy/codeg-mcp-workspace.py），
-      # 不再依赖宿主 ~/.local/bin wrapper、旧 checkout 单文件挂载或手工 deploy-overrides。
-      CODEG_MCP_BIN: /usr/local/bin/codeg-mcp-workspace
+      # 独立于镜像默认路径：丢失 bind 时启动自检报错，不会吃到旧镜像的副本。
+      CODEG_MCP_BIN: /usr/local/bin/codeg-mcp-workspace-override
       # 工具封禁名单固化在仓内（与 codeg-mcp-relay.py 默认一致）：三件套在 relay
       # 层摘除并拒绝，lane_notify 不在名单里（必须放行）；置空字符串关闭过滤。
       CODEG_MCP_RELAY_BLOCKED_TOOLS: "workspace_bash,workspace_sync,workspace_control_bash"
@@ -275,9 +274,14 @@ services:
       - /lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu:ro
       - /etc/ld.so.cache:/etc/ld.so.cache:ro
       - /home/collin/.config/bridge:/home/collin/.config/bridge:ro
-      # aggregator 已烘进镜像（见 CODEG_MCP_BIN）；不要再挂宿主旧 wrapper /
-      # deploy/codeg-mcp-workspace.py 单文件 / deploy-overrides，否则会重新盖住
-      # 镜像内版本，重建时还可能静默丢掉 lane_notify。
+      # 相对本 Compose 文件（deploy/docker），不是下方 /home/collin/bridge 工作区。
+      # 源文件缺失时让 Compose 报错，不能把它自动创建成目录。
+      - type: bind
+        source: ../codeg-mcp-workspace.py
+        target: /usr/local/bin/codeg-mcp-workspace-override
+        read_only: true
+        bind:
+          create_host_path: false
       # 控制面工作区（workspace_write 等已退役执行端推送、只写控制面本地；
       # 2026-12-06：未挂这些目录时 /home/collin/okx 不存在、bridge 只读
       # 骨架 EROFS，workspace_write 10/10 失败）。go 工具链只读挂入：
