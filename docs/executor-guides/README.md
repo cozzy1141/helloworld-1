@@ -28,6 +28,7 @@ workspace 里的计划草稿或任务书全文。
 | --- | --- |
 | `README.md` | 本说明：可见性边界、写作规则、bundle 消费方式 |
 | `execution-path-template.md` | 新执行路径指南的模板（复制后填写） |
+| `wip-checkpoint-template.md` | 修改类任务书模板：≤15min checkpoint 推 WIP 分支/等价持久化 + 迁移恢复步骤（校验见 `scripts/validate-wip-checkpoint-template.py`） |
 | `executor-docs-on-lease.md` | 示例：lane 在租约上读取/打包本目录 |
 
 文件名遵循 `executor-<主题>.md`；模板本身固定叫
@@ -77,6 +78,7 @@ executor-docs-stage/
 └── docs/executor-guides/
     ├── README.md
     ├── execution-path-template.md
+    ├── wip-checkpoint-template.md
     └── executor-docs-on-lease.md
 ```
 
