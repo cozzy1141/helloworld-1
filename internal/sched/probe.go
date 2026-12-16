@@ -43,13 +43,26 @@ type LocalUsage struct {
 // 是否读到由 Cgroup.Readable() 决定。读不到时 scanProcs 退回全机计数，
 // 准入退回宿主内存（见 HeadroomMB），两条路都不把"未知"当成"0"。
 func SnapshotLocal(cgroupPath string) LocalUsage {
+	return snapshotLocal(cgroupPath, false)
+}
+
+// SnapshotLocalAllProcs 采集本机账本，但强制扫描全机 /proc，不走 cgroup
+// 进程过滤。仅供 bridge-dash 等 pid:host 只读面板使用：dash 的 /proc 是
+// 宿主视图，而它自身容器 cgroup 里通常没有 codeg adapter，按 cgroup 过滤
+// 会把 adapter/平台期账本全部筛成 0。调度准入必须继续用 SnapshotLocal 的
+// 同 cgroup 口径，不能用此函数改变配额语义。
+func SnapshotLocalAllProcs(cgroupPath string) LocalUsage {
+	return snapshotLocal(cgroupPath, true)
+}
+
+func snapshotLocal(cgroupPath string, allProcs bool) LocalUsage {
 	u := LocalUsage{
 		Cgroup:     sysprobe.ReadCgroup(cgroupPath),
 		MemAvailMB: sysprobe.MemAvailableMB(),
 		Load1:      sysprobe.Load1(),
 		CPU:        runtime.NumCPU(),
 	}
-	scanProcs(&u, u.Cgroup)
+	scanProcsMode(&u, u.Cgroup, allProcs)
 	return u
 }
 
@@ -93,6 +106,10 @@ func (u LocalUsage) HeadroomMB(reserveMB int64) int64 {
 // 根 cgroup（"/"）与普通 cgroup 用同一个归一函数比较，避免 "/" vs ""
 // 的口径错位。
 func scanProcs(u *LocalUsage, cg sysprobe.CgroupStats) {
+	scanProcsMode(u, cg, false)
+}
+
+func scanProcsMode(u *LocalUsage, cg sysprobe.CgroupStats, forceAll bool) {
 	ents, err := os.ReadDir("/proc")
 	if err != nil {
 		u.ScanErr = err.Error()
@@ -101,10 +118,14 @@ func scanProcs(u *LocalUsage, cg sysprobe.CgroupStats) {
 	}
 	filter := ""
 	allProcs := false
-	if cg.Readable() {
+	switch {
+	case forceAll:
+		allProcs = true
+		u.ScanFilter = "全机（面板宿主口径）"
+	case cg.Readable():
 		filter = sysprobe.NormalizeCgroupPath(cg.Path)
 		u.ScanFilter = filter
-	} else {
+	default:
 		allProcs = true
 		u.ScanFilter = "全机（cgroup 未知：" + cg.Unknown + "）"
 		u.ScanErr = "cgroup 读不到，进程计数退回全机口径：" + cg.Unknown

@@ -2492,7 +2492,13 @@ body.modal-open .content{overflow:hidden}
       var headroom=(Number(sc.high_mb)>0)?Math.max(0,Number(sc.high_mb)-Number(sc.working_mb)):(Number(sc.headroom_mb)||0);
       var cliN=Number(sc.local_cli)||0, cliMax=Number(sc.max_local_cli)||0;
       var adapterN=Number(sc.local_adapters)||0, adapterMax=Number(sc.max_local_adapters)||0;
+      var adapterStatus=String(sc.adapters_status||'');
+      var adapterTxt=(adapterStatus==='error')?'adapter Error':
+        (adapterStatus==='no_data')?'adapter No Data':
+        (adapterStatus==='degraded')?('adapter '+adapterN+'/'+adapterMax+'（降级扫描）'):
+        ('adapter '+adapterN+'/'+adapterMax);
       var schedTone=cliMax>0&&cliN>=cliMax?'warn':tone(cliMax?cliN/cliMax*100:0);
+      if(adapterStatus==='error'||adapterStatus==='no_data'||adapterStatus==='degraded') schedTone='warn';
       // leased 池汇总：Sched 卡片展示池子在线台数、总负载与最闲的一台，
       // 而不是只贴第一条租约。租约细节在各自的卡片上。
       var poolTxt='', poolWarn=false;
@@ -2526,7 +2532,7 @@ body.modal-open .content{overflow:hidden}
       var lqTxt=lq?(' · lane 队列 '+(lq.queued||0)+'/'+(lq.max_depth||0)):'';
       if(lq&&(lq.queued||0)>0) schedTone='warn';
       setFact('Sched',cliN+' / '+cliMax,
-        '余量 '+Math.round(headroom)+'MB · adapter '+adapterN+'/'+adapterMax+' · '+(sc.mode||'')+poolTxt+eqTxt+lqTxt,
+        '余量 '+Math.round(headroom)+'MB · '+adapterTxt+' · '+(sc.mode||'')+poolTxt+eqTxt+lqTxt,
         schedTone);
     }else{sf.hidden=true}
 

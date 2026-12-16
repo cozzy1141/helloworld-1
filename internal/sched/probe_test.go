@@ -131,3 +131,17 @@ func TestScanProcsUnknownCgroupFallsBackToAllProcs(t *testing.T) {
 		t.Fatal("ScanErr 应说明退回原因")
 	}
 }
+
+// 面板宿主口径强制全机扫描，不再按 dash 容器 cgroup 过滤掉宿主 adapter。
+func TestSnapshotLocalAllProcsUsesHostWideScope(t *testing.T) {
+	u := SnapshotLocalAllProcs("")
+	if u.ScanFailed {
+		t.Fatalf("全机 /proc 扫描不应失败: %v", u.ScanErr)
+	}
+	if u.ScanFilter != "全机（面板宿主口径）" {
+		t.Fatalf("ScanFilter=%q，应为全机面板宿主口径", u.ScanFilter)
+	}
+	if u.ScanErr != "" {
+		t.Fatalf("全机口径不应带降级错误: %q", u.ScanErr)
+	}
+}

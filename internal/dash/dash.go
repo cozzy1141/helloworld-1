@@ -16,6 +16,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -277,21 +278,27 @@ type Snapshot struct {
 
 // SchedState 是面板用的调度快照。
 type SchedState struct {
-	Mode           string        `json:"mode"`
-	PolicyPath     string        `json:"policy_path"`
-	LeasesPath     string        `json:"leases_path"`
-	CgroupPath     string        `json:"cgroup_path"`
-	WorkingMB      int64         `json:"working_mb"`
-	HighMB         int64         `json:"high_mb"`
-	MaxMB          int64         `json:"max_mb"`
-	HeadroomMB     int64         `json:"headroom_mb"`
-	MemAvailMB     int64         `json:"mem_avail_mb"`
-	PressureFull10 float64       `json:"pressure_full10"`
-	LocalCLI       int           `json:"local_cli"`
-	LocalAdapters  int           `json:"local_adapters"`
-	MaxLocalCLI    int           `json:"max_local_cli"`
-	MaxAdapters    int           `json:"max_local_adapters"`
-	Leases         []sched.Lease `json:"leases"`
+	Mode           string  `json:"mode"`
+	PolicyPath     string  `json:"policy_path"`
+	LeasesPath     string  `json:"leases_path"`
+	CgroupPath     string  `json:"cgroup_path"`
+	WorkingMB      int64   `json:"working_mb"`
+	HighMB         int64   `json:"high_mb"`
+	MaxMB          int64   `json:"max_mb"`
+	HeadroomMB     int64   `json:"headroom_mb"`
+	MemAvailMB     int64   `json:"mem_avail_mb"`
+	PressureFull10 float64 `json:"pressure_full10"`
+	LocalCLI       int     `json:"local_cli"`
+	LocalAdapters  int     `json:"local_adapters"`
+	MaxLocalCLI    int     `json:"max_local_cli"`
+	MaxAdapters    int     `json:"max_local_adapters"`
+	// AdaptersStatus/Err/Scope 显式标注进程数据源状态：ok、no_data、
+	// error 或 degraded；缺失/失败不当成真实 0。
+	AdaptersStatus string                 `json:"adapters_status,omitempty"`
+	AdaptersErr    string                 `json:"adapters_err,omitempty"`
+	AdaptersScope  string                 `json:"adapters_scope,omitempty"`
+	Admission      *sched.AdmissionStatus `json:"admission,omitempty"`
+	Leases         []sched.Lease          `json:"leases"`
 	// Affinities 是跨 codeg 重启的落点记忆（只读展示，身份字段已脱敏）。
 	Affinities   []sched.Affinity `json:"affinities"`
 	AffinityPath string           `json:"affinity_path"`
@@ -459,6 +466,14 @@ type Collector struct {
 	// 磁盘版本（backends/sched），避免每次 GET 都无条件 Reload 健康缓存。
 	syncMu sync.Mutex
 	stamps map[string]fileStamp
+
+	// schedMu 保护复用的 Manager。sched admission 校准节流状态保存在
+	// Manager->AdmissionLedger 内；若每轮 Refresh 新建 Manager，lastRefresh
+	// 每次都是零值，calibrate_interval_s 会失效并每次采集都打一条校准日志。
+	schedMu     sync.Mutex
+	schedMgr    *sched.Manager
+	schedUsage  func() sched.LocalUsage // 测试注入；nil 时用全机 /proc 口径
+	schedLogger *slog.Logger            // 测试注入；nil 时用 logx.Default()
 
 	// profiles 缓存每个执行端最近一次成功的 Health（含时间）。动态卡片
 	// 探活失败时用它保鲜画像——数值继续展示、标注“画像为 Ns 前”。
@@ -1416,7 +1431,27 @@ func (c *Collector) collectSched() *SchedState {
 	if err != nil {
 		pol = sched.DefaultPolicy()
 	}
-	mgr := sched.NewManager(pol, sched.OpenStore(c.cfg.LeasesPath))
+	c.schedMu.Lock()
+	defer c.schedMu.Unlock()
+	if c.schedMgr == nil {
+		mgr := sched.NewManager(pol, sched.OpenStore(c.cfg.LeasesPath))
+		// dash 以 pid:host 运行，/proc 看到宿主进程；按 cgroup 过滤会把
+		// codeg 容器里的 adapter 全部筛掉。面板展示用全机 /proc 口径，
+		// 并复用同一 Manager 以保持校准节流。
+		mgr.Usage = func() sched.LocalUsage {
+			if c.schedUsage != nil {
+				return c.schedUsage()
+			}
+			return sched.SnapshotLocalAllProcs(mgr.Policy.Local.CgroupPath)
+		}
+		c.schedMgr = mgr
+	} else {
+		c.schedMgr.Policy = pol
+	}
+	if c.schedLogger != nil {
+		c.schedMgr.AdmissionLedger().Logger = c.schedLogger
+	}
+	mgr := c.schedMgr
 	st := mgr.Status()
 	leases := st.Leases
 	if leases == nil {
@@ -1436,6 +1471,7 @@ func (c *Collector) collectSched() *SchedState {
 		affs[i].SessionID = ""
 		affs[i].Key = redactAffinityKey(affs[i].Key)
 	}
+	adm := st.Admission
 	return &SchedState{
 		Mode:           pol.Mode,
 		PolicyPath:     c.cfg.SchedPolicyPath,
@@ -1451,6 +1487,10 @@ func (c *Collector) collectSched() *SchedState {
 		LocalAdapters:  st.Usage.AdapterCount,
 		MaxLocalCLI:    pol.Local.MaxLocalCLI,
 		MaxAdapters:    pol.Local.MaxLocalAdapters,
+		AdaptersStatus: adm.AdaptersStatus,
+		AdaptersErr:    adm.AdaptersErr,
+		AdaptersScope:  adm.ScanFilter,
+		Admission:      &adm,
 		Leases:         leases,
 		Affinities:     affs,
 		AffinityPath:   st.AffinityPath,
