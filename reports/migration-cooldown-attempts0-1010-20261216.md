@@ -95,7 +95,7 @@ Baseline: `beta` @ `a6786a2`（含 `edcaa13`/`d84b966` 的 MIGRATION-COOLDOWN-00
 | `go test ./cmd/acp-remote/ -run TestMigCool -count=1` | ok（3.27s，含 0018 旧测 + 0019 新测） |
 | 基线反证：临时禁用 0019 守卫后 `-run TestMigCoolFutileWaitFailsFastWithoutEatingBudget` | FAIL（`cooldown_waits=24 cooldown=9m59s attempts=0`）；恢复后 PASS |
 | `gofmt -l cmd/acp-remote/` / `go vet ./cmd/acp-remote/` | 空 / 通过 |
-| `go test ./cmd/acp-remote/ -count=1` | 首跑/带 `-json` 跑命中既有 flake `TestDeferredQueueWhenPreflightTargetsAllDraining`（单跑与 `-count=3` 复核通过）；整包复跑 ok（80.9s） |
+| `go test ./cmd/acp-remote/ -count=1` | 首跑/带 `-json` 跑命中既有 flake `TestDeferredQueueWhenPreflightTargetsAllDraining`（隔离单跑 3/3、`-count=3` 与 `-count=5` 均通过；整包负载下偶发）；整包隔离复跑 ok（80.9s） |
 | `go test ./... -count=1 -json`（全仓） | 唯一失败 `internal/server`：`TestSnapshotSessionTreeIncludesSelfGroupedDescendant`、`TestOrphanScanMaxKillsTruncates`（既有 flake 族；`-run` 3 连跑 ok 2.5s）；与本次改动无调用关系 |
 | `git ls-remote` 本分支 | 见收尾（推送后核验） |
 
