@@ -19,8 +19,10 @@ owner APIs. Do not point the pilot at a shared DB with live direct writers.
 Executable DDL and migration checks are in
 [`internal/bridgedb/schema.go`](../internal/bridgedb/schema.go): v1 base,
 v2 mailbox, v3 lane attempt epoch, v4 `source_observations(source PRIMARY KEY,
-revision, observed_at_ms, row_count, fingerprint)`. The credential metadata
-tables have a separate, forward-only ledger in
+revision, observed_at_ms, row_count, fingerprint)`, and v5 lane queue authority
+(`native`, `legacy_mirror`, or `unclassified`). v5 does not change relay
+observations or writer ownership; see the [fencing migration gates](attempt-epoch-fencing-gpt62sol-20261216.md#5-activation-and-rollback-gates).
+The credential metadata tables have a separate, forward-only ledger in
 [`internal/credevents/schema.go`](../internal/credevents/schema.go).
 
 | Domain / legacy authority | Current projection / stable key | History / verification | Candidate status |

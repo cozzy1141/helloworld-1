@@ -270,7 +270,7 @@ func laneqList(rest []string, dbPath, ledgerPath string, maxDepth int, unifiedDB
 	}
 	ctx := context.Background()
 	if unifiedDB != "" && bridgedb.ReadEnabledFor(os.Getenv(bridgedb.ReadEnv), "lane_queue") {
-		if view, uerr := lanequeue.ReadUnifiedView(ctx, unifiedDB, limit, maxDepth); uerr == nil && view.Stats.Total > 0 {
+		if view, uerr := lanequeue.ReadPreferredView(ctx, "", unifiedDB, limit, maxDepth); uerr == nil && !view.Missing {
 			tickets := laneqFilterTickets(view.Tickets, state)
 			if limit > 0 && len(tickets) > limit {
 				tickets = tickets[:limit]

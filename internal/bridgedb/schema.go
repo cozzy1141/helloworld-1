@@ -694,11 +694,22 @@ CREATE TABLE source_observations (
 );
 `
 
+const laneAuthoritySchemaVersion = 5
+
+// schemaV5 adds lane provenance after beta's source_observations migration.
+// Old rows remain readable but cannot be claimed or overwritten by a mirror
+// until an operator reconciles their authority.
+const schemaV5 = `
+ALTER TABLE lane_queue ADD COLUMN authority TEXT NOT NULL DEFAULT 'unclassified'
+	CHECK (authority IN ('unclassified','native','legacy_mirror'));
+`
+
 var migrations = []migration{
 	{Version: 1, Name: "initial_unified_schema", SQL: schemaV1},
 	{Version: 2, Name: "cross_executor_mailbox_v1", SQL: schemaV2},
 	{Version: 3, Name: "lane_queue_attempt_epoch", SQL: schemaV3},
 	{Version: 4, Name: "source_observations", SQL: schemaV4},
+	{Version: laneAuthoritySchemaVersion, Name: "lane_queue_authority", SQL: schemaV5},
 }
 
 const schemaMigrationsSQL = `
