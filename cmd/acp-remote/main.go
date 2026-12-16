@@ -1865,15 +1865,20 @@ type acpRunner struct {
 	dispatchMu         sync.Mutex
 	migrationInit      []byte
 	migrationMCP       json.RawMessage
-	dispatchID         string         // prompt 首行 [dispatch:id:token] 标记里的 id
-	dispatchToken      string         // 同标记里的 token（绑定派发脚本那次调用）
-	dispatchExternalID string         // session/new 的 sessionId（codeg external_id）
-	dispatchChecked    bool           // 首个 prompt 的 claim 已做
-	dispatchRefused    bool           // 已拒绝（duplicate/收据复用），进程即将退出
-	promptForwarded    bool           // 至少一个 session/prompt 已到达（accepted 判定用）
-	lastPromptText     string         // 最近一次 session/prompt 的文本（迁移后继续时给 agent 定位）
-	welcome            *proto.Welcome // 首个 Welcome（OnWelcome 存）
-	welcomeAccepted    bool           // Welcome accepted 行已写
+	dispatchID         string // prompt 首行 [dispatch:id:token] 标记里的 id
+	dispatchToken      string // 同标记里的 token（绑定派发脚本那次调用）
+	dispatchExternalID string // session/new 的 sessionId（codeg external_id）
+	// sessionCwd 是 codeg 在 session/new（或 session/load）里声明的真实工作区。
+	// 生产 -cwd 可能是 "/tmp" 占位符，因此它比 r.cfg.localCwd 更可信；
+	// 只在 repo 选择时使用，不改变工作区同步/路径映射。
+	sessionCwdMu    sync.Mutex
+	sessionCwd      string
+	dispatchChecked bool           // 首个 prompt 的 claim 已做
+	dispatchRefused bool           // 已拒绝（duplicate/收据复用），进程即将退出
+	promptForwarded bool           // 至少一个 session/prompt 已到达（accepted 判定用）
+	lastPromptText  string         // 最近一次 session/prompt 的文本（迁移后继续时给 agent 定位）
+	welcome         *proto.Welcome // 首个 Welcome（OnWelcome 存）
+	welcomeAccepted bool           // Welcome accepted 行已写
 
 	// —— ROOTFIX-L3：会话状态持续同步 + 跨租约迁移 ——
 	opts preflight.Options // 预检选项（迁移时复用它重新准入）
@@ -2136,6 +2141,11 @@ func (r *acpRunner) setupIO(stdin io.Reader, stdout io.Writer) {
 		}
 	})
 	rwReader.OnRawLine = func(line []byte) {
+		// 记录 codeg 声明的真实工作区，供 capability 的 per-task repo 选择。
+		// session/new 与 session/load 都带 cwd；进程 -cwd 可能只是占位符。
+		if cwd := sessionCwdFromLine(line); cwd != "" {
+			r.noteSessionCwd(cwd)
+		}
 		// ROOTFIX-L5R5-ITEM4：冷启动窗口内记录 codeg 的未应答请求（只读观测），
 		// 到预算点本地应答 initialize、超预算逐条回显式错误。
 		if r.cold != nil {
