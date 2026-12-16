@@ -19,6 +19,9 @@ Temp dir: `/tmp/lane-cnbcred0848`
   of `beta`, checkout `f8607c2 docs: record beta merge batch
   MERGE-BRIDGE-BETA4-0900-DONE`, then branch
   `fix/cnb-cred-broker-20261216`.
+- During this lane remote `beta` advanced to `964fb22`; `f8607c2` is an
+  ancestor (merge-base check passed), so the branch stays based on the lane's
+  starting beta and was not rebased.
 - Reachability verified with `git ls-remote` (no anonymous clone; broker
   credential helper supplied the capability). No `--unshallow`,
   `--no-filter`, `--find-object`, or bulk blob comparison was used.
@@ -81,8 +84,11 @@ working tree:
     `0600`, 3 valid JSONL rows remained.
 - `python3 deploy/test_cnb_ifmodify.py` → **PASS** (3 tests).
 - `python3 deploy/test_dockerfile_control_git.py` → **PASS** (8 tests).
-- Branch head verified after push with `git ls-remote origin
-  refs/heads/fix/cnb-cred-broker-20261216`.
+- Branch pushed and head verified after push with `git ls-remote origin
+  refs/heads/fix/cnb-cred-broker-20261216` (implementation commit `60e1400`;
+  the final report commit is pushed on top). The push used the non-shallow
+  fallback described in 新问题 5 because the original shallow checkout is
+  rejected by the broker's empty receive-pack preflight handling.
 
 ## Rotation recommendation list
 
@@ -135,3 +141,17 @@ No credential values are reproduced here. Run `audit-redact -in <audit.log>
    failed: No such file or directory (os error 2)`. Impact: live control-host
    state could not be inspected from the executor. Suggestion: repair the MCP
    broker transport and permit the audit scrub command on the control plane.
+5. **Shallow-clone pushes are rejected by the broker receive-pack relay.**
+   With a shallow checkout, Git 2.43 sends a preflight `POST
+   .../git-receive-pack` whose body is only the empty flush pkt-line
+   (`Content-Length: 4`, `0000`) before uploading the pack. The broker answers
+   HTTP 400 (`empty receive-pack command list`), so `git push` aborts and then
+   misleadingly prints `Everything up-to-date`. Evidence: `GIT_TRACE_CURL=1`
+   showed the `0000` POST and HTTP 400; `GIT_TRACE_PACKET=1` showed the full
+   66-ref advertisement and the subsequent `shallow`/update command was never
+   accepted. Pushing the identical commit from a non-shallow full-history
+   `--filter=tree:0` checkout succeeded; no `--unshallow`/`--no-filter` was
+   used. Impact: any lane with a shallow checkout cannot push through this
+   broker. Suggestion: accept and forward an empty `0000` receive-pack probe
+   (or return the upstream 200), add a regression test, and deploy the broker
+   fix; until then push from a non-shallow clone.

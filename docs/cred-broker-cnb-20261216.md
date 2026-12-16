@@ -159,3 +159,13 @@ No credential values are reproduced here. Rotate in this order, after running
    executor. Impact: verification of the live control-host file was not
    possible here. Suggestion: repair the control-plane MCP broker transport and
    allow the audit-redact command on the control host.
+5. **Broker rejects the empty receive-pack probe sent by shallow-clone pushes.**
+   Git 2.43 sends a first `POST .../git-receive-pack` with body `0000`
+   (`Content-Length: 4`) when the client repository is shallow, before the
+   real command/pack POST. The broker treats that as an empty command list and
+   returns HTTP 400, aborting the push (the client may still print
+   `Everything up-to-date`). Workaround for this lane: push the same commit
+   from a fresh non-shallow full-history `--filter=tree:0` checkout. Impact:
+   shallow checkouts cannot push through the broker. Suggestion: accept and
+   forward the flush-only probe upstream, add a regression test, and deploy the
+   broker fix.
