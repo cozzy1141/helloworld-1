@@ -15,7 +15,8 @@ package dash
 // 无凭据或凭据错误由外层返回 401（见 dash.go Handler）。分享链接不是
 // 公开链接，拿到 bundle 仍需要 dash 登录。
 //
-// 错误契约沿用现有 dash 口径（writeJSONStatus + {ok:false,error}）：
+// 错误契约沿用现有 dash 口径（writeJSONStatus + {ok:false,error}），
+// 错误文案为静态字符串（不回显请求 id 与内部错误细节）：
 //   - 会话功能未启用（SessionEventsPath 为空）：500
 //   - 会话不存在：404
 //   - 方法不符：405（http.Error 纯文本，与 handleSessions 一致）
@@ -108,13 +109,15 @@ func (c *Collector) lookupShareSession(w http.ResponseWriter, id string) (sessio
 		writeJSONStatus(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "会话功能未启用"})
 		return sessionlog.Session{}, false
 	}
+	// 错误体只回静态文案、不回显请求方给的 id：避免把任意输入（长度/字符）
+	// 原样反射给前端与日志，也与缺 id 分支的口径一致。前端只读 ok/error。
 	if id == "" || strings.Contains(id, "/") {
-		writeJSONStatus(w, http.StatusNotFound, map[string]any{"ok": false, "error": "session not found: " + id})
+		writeJSONStatus(w, http.StatusNotFound, map[string]any{"ok": false, "error": "session not found"})
 		return sessionlog.Session{}, false
 	}
 	s, ok := c.findSession(id)
 	if !ok {
-		writeJSONStatus(w, http.StatusNotFound, map[string]any{"ok": false, "error": "session not found: " + id})
+		writeJSONStatus(w, http.StatusNotFound, map[string]any{"ok": false, "error": "session not found"})
 		return sessionlog.Session{}, false
 	}
 	return s, true
@@ -153,7 +156,8 @@ func (c *Collector) handleShareBundle(w http.ResponseWriter, r *http.Request, p 
 		ExportedAt: time.Now().Unix(), Session: s, Events: events,
 	})
 	if err != nil {
-		writeJSONStatus(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		// 编码失败只回静态 500 文案，不把内部错误细节反射给客户端。
+		writeJSONStatus(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "share bundle encode failed"})
 		return
 	}
 	w.Header().Set("Content-Type", shareBundleContentType)
