@@ -4,7 +4,7 @@ Marker: `MERGE-BRIDGE-BETA18-1345-DONE`
 Date (UTC): 2026-12-16
 Repository: `stickland1101/bridge`
 Target branch: `beta`
-Initial observed beta at task start: `faf48f5` (advanced concurrently several times; final merge base `b79f2d5`).
+Initial observed beta at task start: `faf48f5` (advanced concurrently several times; merge base before lane commits `b79f2d5`, followed by a pre-push beta sync at `8d2e477`).
 `main` remained untouched at `ad49480`.
 
 ## 1. Gate0 / environment
@@ -50,7 +50,13 @@ initial `faf48f5`).
 4. `fix/mcp-relay-conn-limit-20261216` @ `bc76a00`
    - Already an ancestor of beta `b79f2d5`; no additional merge commit required.
 
-Merged beta tip before this report commit: `c64891b9e255c80328020433602f2f7668a0f190`.
+5. Concurrent beta sync (pre-push): `origin/beta` advanced `b79f2d5` -> `8d2e477`
+   (mailbox storage core / beta21-22 merge reports). Fetched and merged cleanly into the lane
+   HEAD (sync merge commit `09ac80c`); no source-branch conflict and no force.
+
+Merged code tip before the final report update commit: `09ac80ce84761fed1150fc92779b2ccbe54671c1`.
+The final pushed HEAD is the report commit containing this update; its first-parent chain
+includes `09ac80c` and base `8d2e477`.
 
 ## 4. Build and tests
 
@@ -58,8 +64,8 @@ Run on the merged worktree (all required checks passed):
 
 | Check | Result |
 | --- | --- |
-| `go build -p 2 ./...` | PASS (`rc=0`) |
-| `go test -count=1 ./internal/credbroker ./internal/credevents ./internal/credtools ./internal/dash ./internal/lanequeue ./internal/bridgedb ./internal/docbundle` | PASS — all 7 packages ok |
+| `go build -p 2 ./...` | PASS (`rc=0`, rerun after `8d2e477` sync) |
+| `go test -count=1 ./internal/credbroker ./internal/credevents ./internal/credtools ./internal/dash ./internal/lanequeue ./internal/bridgedb ./internal/docbundle ./internal/mailbox` | PASS — all 8 packages ok (rerun after `8d2e477` sync) |
 | `python3 -m pytest -q deploy/test_codeg_mcp_relay_lifecycle.py` | PASS — 12 passed |
 | `python3 -m pytest -q deploy/test_codeg_mcp_relay_conn_limit.py` | PASS — 15 passed |
 | `python3 deploy/test_codeg_mcp_relay_filter.py` | PASS — `FAILS: []` |
@@ -71,7 +77,7 @@ Run on the merged worktree (all required checks passed):
 
 ## 5. Push / verification
 
-- Single fast-forward beta update from `b79f2d5` to this report commit, pushed through the
+- Single fast-forward beta update from `8d2e477` to this report commit, pushed through the
   capability broker only; no force push, no push to `main`.
 - Because the worktree is a `tree:0` partial clone, normal push pack generation reused
   promisor delta bases and produced a thin pack that the broker refused
