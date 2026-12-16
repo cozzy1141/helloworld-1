@@ -21,7 +21,7 @@ executor-link 承担，不再复活旧转发。relay 和 dash 已经在 Docker �
 | relay | `bridge executor relay -all` | 18881/19002/19003/19004/19005（18880/19001 随 agent.json 删除已停用，2026-11-28 C6） | 沿用 run-control-docker.sh 的命令 |
 | dash | `bridge dash` | 8765 | 必须 `pid: host`，否则 /proc 看不到宿主 |
 | dash-tasks | `bridge dash`（带 tasks） | 8767 | 凭据只传 `-auth-file`（0600 文件），口令不进 argv/ps |
-| mcp-relay | Python `codeg-mcp-relay` | 18990 | 必须 `pid: host` + 挂宿主 `/tmp` + 挂 `/usr/local/bin/codeg-mcp` |
+| mcp-relay | Python `codeg-mcp-relay` | 18990 | 必须 `pid: host` + 挂宿主 `/tmp` + `/usr/local/bin/codeg-mcp`；aggregator 烘入 control 镜像 |
 | mcp-bridge | `bridge mcp-bridge` | 18995 | 依赖 mcp-relay healthy |
 | transcript-sync | Python `claude-transcript-sync` | — | 挂 `~/.claude` + state + `.ssh`（目录只读，仅 known_hosts 单文件可写） |
 | ui-proxy | `bridge ui-proxy` | 18771 | 入口先等 codeg 3080 就绪 |
@@ -78,12 +78,40 @@ curl -fsS -H "Authorization: Bearer $(cat ~/.local/state/bridge/a2a/bearer-token
 1. **mcp-relay 不能只挂端口。** 它 spawn 的 `codeg-mcp-workspace` 要连宿主
    `/tmp/codeg-delegation-<codeg-pid>.sock`，`--parent-pid` 必须是宿主 codeg 的
    真实 pid。容器隔离的 pid 命名空间 + 隔离的 /tmp 会让它直接失效，所以这个
-   service 必须 `pid: host`，并把宿主 `/tmp`、`/usr/local/bin/codeg-mcp`、
-   `codeg-mcp-workspace.py` 以原路径挂进去。
+   service 必须 `pid: host`，并把宿主 `/tmp`、`/usr/local/bin/codeg-mcp` 挂进去。
+   aggregator 本体由 control 镜像烘入 `/usr/local/bin/codeg-mcp-workspace`
+   （源 `deploy/codeg-mcp-workspace.py`），**不要**再挂宿主旧
+   `~/.local/bin/codeg-mcp-workspace` wrapper、旧 checkout 的
+   `deploy/codeg-mcp-workspace.py` 单文件或 `deploy-overrides/` 手工 override。
 2. **dash 的 cgroup 水位在 compose 里会变差。** `run-control-docker.sh` 用的
    `--cgroupns=host` 在 compose 文件里没有对应字段，dash 的 codeg.service
    cgroup 卡片可能读到容器的视图而不是宿主的。如果这块卡片对你很重要，
    dash 就别进 compose，继续用 `run-control-docker.sh` 的方式跑。
+
+## mcp-relay 重建（固化 lane_notify override）
+
+`deploy/codeg-mcp-workspace.py` 是 aggregator 唯一源；control 镜像构建时把它
+COPY 到 `/usr/local/bin/codeg-mcp-workspace`，`compose.control.yml` 的
+`CODEG_MCP_BIN` 指向该路径，并显式固化
+`CODEG_MCP_RELAY_BLOCKED_TOOLS=workspace_bash,workspace_sync,workspace_control_bash`
+（`lane_notify` 不在名单）。按仓内文档重建即可自动带 `lane_notify` 工具表与
+`BLOCKED_TOOLS` 配置，不再依赖宿主旧 checkout 或手工单文件挂载。
+
+只重建 mcp-relay（控制面 repo 根目录执行，需 sudo docker）：
+
+```bash
+sudo docker build -f deploy/docker/Dockerfile --target control \
+  --build-arg VERSION="$(./bridge version 2>/dev/null | awk '{print $NF}' || echo dev)" \
+  -t bridge-control:local .
+sudo docker compose -f deploy/docker/compose.control.yml up -d --force-recreate mcp-relay
+python3 deploy/check_mcp_relay_override.py --live
+```
+
+`check_mcp_relay_override.py` 默认做静态校验（Dockerfile/compose/仓内工具表）；
+加 `--live` 会进容器核对 `/usr/local/bin/codeg-mcp-workspace` 的 sha256 与仓内
+`deploy/codeg-mcp-workspace.py` 一致，且 `WORKSPACE_NAMES` 含 `lane_notify`、
+relay 的 `BLOCKED_TOOLS` 为三件套且不含 `lane_notify`。全栈重建仍用
+`bash deploy/docker/run-control-compose.sh`（末尾自动跑同一校验）。
 
 ## 密钥
 
@@ -134,6 +162,8 @@ crontab ~/.local/state/bridge/crontab.bak-<日期>   # 恢复 cron
 
 ```bash
 docker compose -f deploy/docker/compose.control.yml config   # 只解析，不启动
+python3 deploy/test_mcp_relay_override_persist.py             # 静态回归
+python3 deploy/check_mcp_relay_override.py                    # 静态部署校验
 ```
 
 `config` 能过只说明 YAML 和变量没错，不代表镜像能建成。构建要 sudo

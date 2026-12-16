@@ -79,4 +79,6 @@ for p in 18990 18995 18771 8765 8767 18881 19002; do
 done
 curl -fsS http://127.0.0.1:18995/healthz >/dev/null 2>&1 && log "  mcp-bridge /healthz OK" || log "  mcp-bridge /healthz FAIL"
 curl -fsS http://127.0.0.1:18881/v1/health >/dev/null 2>&1 && log "  relay 18881 /v1/health OK" || log "  relay 18881 /v1/health FAIL"
+log "=== 5. mcp-relay override 固化校验 ==="
+$SUDO python3 deploy/check_mcp_relay_override.py --live
 log "done. 日志：sudo docker compose -f deploy/docker/compose.control.yml logs -f <service>"
