@@ -71,8 +71,9 @@ $ go vet ./internal/sched ./cmd/acp-remote
 ## 分支
 
 - 分支：`fix/checkout-readiness-gate-v2-20261216`
-- 已推送远端；`ls-remote` 核头：
-  `3f7e92ccf2ec228668d6f1463ed0e8791d56ce76	refs/heads/fix/checkout-readiness-gate-v2-20261216`
+- 已推送远端；核头命令：
+  `git ls-remote --heads origin refs/heads/fix/checkout-readiness-gate-v2-20261216`
+- 代码提交 `3f7e92c`；本结算报告单独成提交，最终 head 以 `ls-remote` 输出为准。
 - 未合入 `beta`/`main`（按任务只推自己的 fix 分支）。
 
 ## 新问题
