@@ -20,7 +20,7 @@ func clearDBEnv(t *testing.T) {
 
 func TestPhase1ConfigSwitchesDefaultOffAndPrecedence(t *testing.T) {
 	clearDBEnv(t)
-	for _, d := range []string{"lane_queue", "relay", "dash"} {
+	for _, d := range []string{"lane_queue", "relay", "dash", "provider_status"} {
 		if EnabledFor(d) || WriteEnabledFor(d) || ReadRequestedFor(d) {
 			t.Fatalf("default %s must be disabled", d)
 		}
@@ -79,8 +79,8 @@ func TestPhase1ConfigSwitchesDefaultOffAndPrecedence(t *testing.T) {
 
 	t.Setenv(ReadEnv, "")
 	t.Setenv(EnableEnv, "all")
-	if !EnabledFor("lane_queue") || !EnabledFor("relay") {
-		t.Fatal("all should enable both domains")
+	if !EnabledFor("lane_queue") || !EnabledFor("relay") || !EnabledFor("provider_status") {
+		t.Fatal("all should enable all domains")
 	}
 	t.Setenv(EnableEnv, "")
 	t.Setenv(DualWriteEnv, "1")

@@ -145,6 +145,11 @@ func domainListed(list, domain string) bool {
 			if v == "relay" || v == "relaygroups" || v == "relay-groups" {
 				return true
 			}
+		case "provider_status":
+			if v == "provider_status" || v == "provider-status" || v == "provider" ||
+				v == "providers" || v == "provider-status.d" {
+				return true
+			}
 		}
 		if v == strings.ToLower(domain) {
 			return true
