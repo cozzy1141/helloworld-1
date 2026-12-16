@@ -7,6 +7,7 @@ Run:  python3 deploy/test_codeg_mcp_workspace_socket.py
 A fake proc tree is built in a temp dir and CODEG_PROC_ROOT points at it;
 the rewrite function reads that env var at call time.
 """
+import errno
 import importlib.util
 import json
 import os
@@ -16,6 +17,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 # Isolate ~ (STATE/log) before importing the module under test.
 _FAKE_HOME = tempfile.mkdtemp(prefix="ws-test-home-")
@@ -150,6 +152,7 @@ class SocketRewriteTest(unittest.TestCase):
         self.assertEqual(mod._rewrite_socket_path(argv), argv)
 
     def test_broker_gate_missing_socket_clear_error(self):
+        # Missing file: ENOENT degrades to a clear status, not os error 2.
         missing = self.direct
         self.assertFalse(os.path.exists(missing))
         res = mod.broker_unavailable("check_user_feedback", missing,
@@ -161,12 +164,48 @@ class SocketRewriteTest(unittest.TestCase):
         self.assertIn("broker socket unavailable", text)
         self.assertIn(missing, text)
         self.assertIn("os error 2", text)
+        # Missing directory: ENOTDIR/ENOENT parent also fails soft.
+        missing_dir = str(self.root / "gone" / "nested" / "codeg.sock")
+        res_dir = mod.broker_unavailable(
+            "check_user_feedback", missing_dir, "orig=%s" % missing_dir)
+        self.assertIsNotNone(res_dir)
+        self.assertTrue(res_dir.get("isError"), res_dir)
+        self.assertIn("does not exist", res_dir["content"][0]["text"])
         # Non-broker tools are never gated, and an existing socket
         # (broker back / recovered) lets the call through.
         self.assertIsNone(mod.broker_unavailable("workspace_read", missing))
         self.assertIsNone(mod.broker_unavailable("check_user_feedback", ""))
         Path(missing).touch()
         self.assertIsNone(mod.broker_unavailable("check_user_feedback", missing))
+
+    def test_broker_gate_permission_error_not_masked_as_missing(self):
+        # Third state: EACCES/EPERM must remain a permission error with
+        # the original detail; never be swallowed as "does not exist".
+        path = self.direct
+        denied = PermissionError(errno.EACCES, "Permission denied", path)
+        with mock.patch.object(mod.os, "stat", side_effect=denied):
+            res = mod.broker_unavailable(
+                "check_user_feedback", path, "orig=%s" % path)
+        self.assertIsNotNone(res)
+        self.assertTrue(res.get("isError"), res)
+        text = res["content"][0]["text"]
+        self.assertIn("check_user_feedback", text)
+        self.assertIn("permission denied", text)
+        self.assertIn("Permission denied", text)
+        self.assertIn("Not treated as a missing socket", text)
+        self.assertNotIn("does not exist", text)
+        self.assertNotIn("os error 2", text)
+
+    def test_broker_gate_other_oserror_preserves_detail(self):
+        path = self.direct
+        err = OSError(errno.EIO, "Input/output error", path)
+        with mock.patch.object(mod.os, "stat", side_effect=err):
+            res = mod.broker_unavailable("check_user_feedback", path)
+        self.assertIsNotNone(res)
+        self.assertTrue(res.get("isError"), res)
+        text = res["content"][0]["text"]
+        self.assertIn("Input/output error", text)
+        self.assertNotIn("does not exist", text)
 
     def test_mock_broker_roundtrip_over_rewritten_path(self):
         # Normal path: real UDS mock broker at the rewritten candidate;
