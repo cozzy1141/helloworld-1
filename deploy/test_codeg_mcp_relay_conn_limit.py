@@ -5,6 +5,8 @@
 拒绝日志带 active/limit、handle 早退（bad secret）回收槽位、以及泄漏场景——
 child 先退出而 client 保持连接不断开时，pump 必须被 shutdown 唤醒回收，
 槽位与线程都必须归零（旧版 close() 唤不醒阻塞 recv 的 pump，会虚占名额）。
+另覆盖 MAX_CONN=24 的连接口径边界：24 条不拒 / 第 25 条拒 / 断开回收后再准入，
+并证明无关线程数不影响准入（旧 active_count() 口径的回归锚点）。
 
 Run:  python3 deploy/test_codeg_mcp_relay_conn_limit.py
   or: python3 -m unittest discover -s deploy -p 'test_codeg_mcp_relay_conn_limit.py'
@@ -60,6 +62,42 @@ class ConnLimiterTest(unittest.TestCase):
         self.assertIsNone(lim.acquire())  # 第 4 条必须被拒
         self.assertEqual(lim.snapshot(), (3, 3))
         self.assertEqual(lim.limit, 3)
+
+    def test_boundary_24_connections_admitted_25th_rejected(self):
+        """MAX_CONN 语义是连接数：24 条不拒，第 25 条才拒。
+
+        旧线程口径下 1+2*N > 26 即拒，第 13 条就没了；本测试锁住新口径。
+        """
+        lim = m.ConnLimiter(24)
+        tokens = [lim.acquire() for _ in range(24)]
+        self.assertTrue(all(t is not None for t in tokens))
+        self.assertIsNone(lim.acquire())
+        st = lim.stats()
+        self.assertEqual((st["active"], st["limit"], st["denied_total"]),
+                         (24, 24, 1))
+        for t in tokens:
+            self.assertTrue(lim.release(t))
+        self.assertEqual(lim.snapshot(), (0, 24))
+
+    def test_disconnect_recycles_slot_at_24_boundary(self):
+        lim = m.ConnLimiter(24)
+        tokens = [lim.acquire() for _ in range(24)]
+        self.assertIsNone(lim.acquire())
+        dropped = tokens.pop(0)
+        self.assertTrue(lim.release(dropped))  # 客户端断开 -> handle finally 回收
+        self.assertEqual(lim.snapshot(), (23, 24))
+        replacement = lim.acquire()  # 断开后下一条立即可以准入
+        self.assertIsNotNone(replacement)
+        self.assertIsNone(lim.acquire())
+        for t in tokens + [replacement]:
+            lim.release(t)
+        self.assertEqual(lim.snapshot(), (0, 24))
+
+    def test_thread_budget_is_observability_only(self):
+        self.assertEqual(m.RELAY_BASE_THREADS, 1)
+        self.assertEqual(m.THREADS_PER_CONN, 2)
+        self.assertEqual(m.relay_thread_budget(24), 49)  # 1 + 2*24
+        self.assertEqual(m.relay_thread_budget(64), 129)  # 1 + 2*64
 
     def test_release_recycles_slot(self):
         lim = m.ConnLimiter(1)
@@ -124,6 +162,14 @@ class ConnLimiterTest(unittest.TestCase):
 
 
 class AdmitConnectionTest(unittest.TestCase):
+    def setUp(self):
+        # RelayMetrics 是模块级全局：每个用例前重置窗口/计数，避免上一个用例
+        # 触发的 too-many-connections 聚合窗口吞掉本用例的首条详打日志。
+        m.METRICS.reset()
+
+    def tearDown(self):
+        m.METRICS.reset()
+
     def test_reject_logs_active_and_limit_and_closes(self):
         lines = []
         orig_log = m.log
@@ -159,6 +205,72 @@ class AdmitConnectionTest(unittest.TestCase):
         finally:
             srv.close()
             cli.close()
+
+
+    def test_24_connections_admitted_25th_rejected_with_count_log(self):
+        lines = []
+        orig_log = m.log
+        m.log = lines.append
+        lim = m.ConnLimiter(24)
+        socks = []
+        tokens = []
+        try:
+            for i in range(24):
+                srv, cli = socket.socketpair()
+                socks.append((srv, cli))
+                tok = m.admit_connection(lim, ("127.0.0.1", 50000 + i), srv)
+                self.assertIsNotNone(tok, "第 %d 条连接不得被拒" % (i + 1))
+                tokens.append(tok)
+            srv, cli = socket.socketpair()
+            socks.append((srv, cli))
+            self.assertIsNone(m.admit_connection(lim, ("127.0.0.1", 59999), srv))
+            cli.settimeout(2)
+            self.assertEqual(cli.recv(16), b"")  # 被拒连接必须关闭
+        finally:
+            m.log = orig_log
+            for srv, cli in socks:
+                srv.close()
+                cli.close()
+            for t in tokens:
+                lim.release(t)
+        self.assertEqual(lim.snapshot(), (0, 24))
+        self.assertEqual(len(lines), 1)
+        self.assertIn("too many connections", lines[0])
+        self.assertIn("active=24", lines[0])
+        self.assertIn("limit=24", lines[0])
+        self.assertIn("thread_budget=49", lines[0])
+
+    def test_admission_counts_connections_not_unrelated_threads(self):
+        """起 40 个无关线程后仍恰好准入 24 条：准入不得看 active_count()。"""
+        lim = m.ConnLimiter(24)
+        stop = threading.Event()
+        noise = [threading.Thread(target=stop.wait, daemon=True)
+                 for _ in range(40)]
+        for th in noise:
+            th.start()
+        socks = []
+        tokens = []
+        try:
+            for i in range(24):
+                srv, cli = socket.socketpair()
+                socks.append((srv, cli))
+                tok = m.admit_connection(lim, ("127.0.0.1", 51000 + i), srv)
+                self.assertIsNotNone(
+                    tok, "第 %d 条不得因无关线程数被拒" % (i + 1))
+                tokens.append(tok)
+            srv, cli = socket.socketpair()
+            socks.append((srv, cli))
+            self.assertIsNone(m.admit_connection(lim, ("127.0.0.1", 51999), srv))
+        finally:
+            stop.set()
+            for th in noise:
+                th.join(2)
+            for srv, cli in socks:
+                srv.close()
+                cli.close()
+            for t in tokens:
+                lim.release(t)
+        self.assertEqual(lim.snapshot(), (0, 24))
 
 
 class _HandleFixture(unittest.TestCase):
