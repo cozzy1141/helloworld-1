@@ -63,7 +63,9 @@ func TestTaskClassDependsOnRoundTrip(t *testing.T) {
 		{DispatchID: "dispatch-bad-2", AgentType: "pi", WorkingDir: "/work/x", TTL: time.Hour, TaskClass: "-bad"},
 		{DispatchID: "dispatch-bad-3", AgentType: "pi", WorkingDir: "/work/x", TTL: time.Hour, DependsOn: []string{" "}},
 		{DispatchID: "dispatch-bad-4", AgentType: "pi", WorkingDir: "/work/x", TTL: time.Hour, DependsOn: []string{"dispatch-bad-4"}},
-		{DispatchID: "dispatch-bad-5", AgentType: "pi", WorkingDir: "/work/x", TTL: time.Hour, DependsOn: []string{"dep-1", "dep-1"}},
+		// Duplicate depends_on entries were ErrInvalid in subitem1's
+		// metadata model; subitem2's join model dedups them instead
+		// (covered in lanequeue_test.go TestDependsOn*), so no bad case here.
 	}
 	for i, req := range bad {
 		if _, err := s.Enqueue(ctx, req); !errors.Is(err, ErrInvalid) {
@@ -92,6 +94,25 @@ func (c staticCapacity) FreeSlots(ctx context.Context, req CapacityRequest) ([]S
 func TestEngineForwardsTaskClassAndDependsOn(t *testing.T) {
 	s, now := testStore(t, 10)
 	ctx := context.Background()
+	// Subitem2 join semantics: a depends_on reference blocks readiness
+	// until a ticket with that dispatch_id reaches completed (unknown
+	// references do NOT count as complete), so complete the predecessor
+	// first, then verify the dependent is forwarded with its metadata.
+	pre, err := s.Enqueue(ctx, EnqueueRequest{
+		DispatchID: "dispatch-pre-1", AgentType: "pi", WorkingDir: "/work/x", TTL: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ClaimTicket(ctx, pre.Ticket.TicketID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.MarkDispatched(ctx, pre.Ticket.TicketID, "fake", "ext-pre-1", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Complete(ctx, "dispatch-pre-1", "done"); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := s.Enqueue(ctx, EnqueueRequest{
 		DispatchID: "dispatch-engine-1", AgentType: "pi", WorkingDir: "/work/x",
 		TTL: time.Hour, TaskClass: "backtest.gate", DependsOn: []string{"dispatch-pre-1"},
