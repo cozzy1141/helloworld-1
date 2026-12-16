@@ -177,8 +177,9 @@ func preserveGitWork(ctx context.Context, c preserveTarget, remoteCwd string, sn
 	hasGit := false
 	probeErr := error(nil)
 	if snap != nil && snap.Head != "" {
+		// linked git worktree 的 .git 是文件（gitdir: ...），不是目录；两种都算有 .git。
 		_, code, err := execOutput(ctx, c,
-			[]string{"/bin/sh", "-c", `[ -d "$1/.git" ]`, "sh", remoteCwd}, "/tmp", 15)
+			[]string{"/bin/sh", "-c", `[ -d "$1/.git" ] || [ -f "$1/.git" ]`, "sh", remoteCwd}, "/tmp", 15)
 		switch {
 		case err != nil:
 			probeErr = fmt.Errorf("probe target .git: %w", err)

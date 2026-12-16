@@ -13,6 +13,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/stickland1101/bridge/internal/bridgedb"
 	"github.com/stickland1101/bridge/internal/dispatch"
 	"github.com/stickland1101/bridge/internal/fslock"
 	"github.com/stickland1101/bridge/internal/lanequeue"
@@ -32,6 +33,7 @@ import (
 func cmdLaneq(args []string) {
 	fs := flag.NewFlagSet("laneq", flag.ExitOnError)
 	dbPath := fs.String("db", lanequeue.DefaultPath(), "SQLite 队列文件")
+	unifiedDB := fs.String("unified-db", bridgedb.ConfiguredPath("laneq"), "统一 DB（phase 1 可选；写入需 BRIDGE_DB_WRITE/DUAL_WRITE，读取需 BRIDGE_DB_READ=lane_queue；空表示关闭，legacy SQLite 仍是权威）")
 	ledgerPath := fs.String("ledger", dispatch.DefaultLedgerPath(), "dispatch 幂等账本 JSONL")
 	maxDepth := fs.Int("max-depth", lanequeue.DefaultMaxDepth, "排队深度上限（默认 2×目标并发）")
 	maxAttempts := fs.Int("max-attempts", lanequeue.DefaultMaxAttempts, "单票最大派发尝试次数")
@@ -75,17 +77,17 @@ func cmdLaneq(args []string) {
 	}
 	switch sub {
 	case "enqueue":
-		laneqEnqueue(rest, *dbPath, *ledgerPath, *maxDepth, *agentType, *workingDir,
+		laneqEnqueue(rest, *dbPath, *ledgerPath, *maxDepth, *unifiedDB, *agentType, *workingDir,
 			*prompt, *promptFile, *promptRef, *dispatchID, *model, *priority, *estMB,
 			*requestedBackend, *ttl, *deadline, *jsonOut)
 	case "list":
-		laneqList(rest, *dbPath, *ledgerPath, *maxDepth, *state, *limit, *jsonOut)
+		laneqList(rest, *dbPath, *ledgerPath, *maxDepth, *unifiedDB, *state, *limit, *jsonOut)
 	case "cancel":
-		laneqCancel(rest, *dbPath, *ledgerPath, *maxDepth, *reason, *jsonOut)
+		laneqCancel(rest, *dbPath, *ledgerPath, *maxDepth, *unifiedDB, *reason, *jsonOut)
 	case "complete":
-		laneqComplete(rest, *dbPath, *ledgerPath, *maxDepth, *completeDetail, *jsonOut)
+		laneqComplete(rest, *dbPath, *ledgerPath, *maxDepth, *unifiedDB, *completeDetail, *jsonOut)
 	case "serve":
-		laneqServe(*dbPath, *ledgerPath, *maxDepth, *maxAttempts, *interval, *once,
+		laneqServe(*dbPath, *ledgerPath, *maxDepth, *maxAttempts, *unifiedDB, *interval, *once,
 			*dispatchURL, *tokenEnv, *dispatchTimeout, *grantLease, *dispatchedTTL,
 			*retryBackoff, *maxBatch, *configPath, *jsonOut, *quiet)
 	case "help", "-h", "--help":
@@ -114,7 +116,7 @@ serve    [-once] [-interval 3s] [-dispatch-url URL] [-dispatch-token-env ENV]
 `)
 }
 
-func laneqEnqueue(rest []string, dbPath, ledgerPath string, maxDepth int, agentType, workingDir,
+func laneqEnqueue(rest []string, dbPath, ledgerPath string, maxDepth int, unifiedDB, agentType, workingDir,
 	prompt, promptFile, promptRef, dispatchID, model string, priority int, estMB int64,
 	requestedBackend string, ttl time.Duration, deadlineRaw string, jsonOut bool) {
 	if len(rest) > 0 {
@@ -155,6 +157,7 @@ func laneqEnqueue(rest []string, dbPath, ledgerPath string, maxDepth int, agentT
 	}
 	store, err := lanequeue.Open(lanequeue.Options{
 		Path: dbPath, MaxDepth: maxDepth, LedgerPath: ledgerPath,
+		UnifiedPath: laneqUnifiedWritePath(unifiedDB), Logf: laneqLogf(false),
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "bridge laneq: %v\n", err)
@@ -199,18 +202,30 @@ func laneqEnqueue(rest []string, dbPath, ledgerPath string, maxDepth int, agentT
 	fmt.Printf("db: %s\n", store.Path())
 }
 
-func laneqList(rest []string, dbPath, ledgerPath string, maxDepth int, state string, limit int, jsonOut bool) {
+func laneqList(rest []string, dbPath, ledgerPath string, maxDepth int, unifiedDB, state string, limit int, jsonOut bool) {
 	if len(rest) > 0 {
 		fmt.Fprintln(os.Stderr, "用法: bridge laneq list [-state STATE] [-limit 30] [-json]")
 		os.Exit(2)
 	}
-	store, err := lanequeue.Open(lanequeue.Options{Path: dbPath, MaxDepth: maxDepth, LedgerPath: ledgerPath})
+	ctx := context.Background()
+	if unifiedDB != "" && bridgedb.ReadEnabledFor(os.Getenv(bridgedb.ReadEnv), "lane_queue") {
+		if view, uerr := lanequeue.ReadUnifiedView(ctx, unifiedDB, limit, maxDepth); uerr == nil && view.Stats.Total > 0 {
+			tickets := laneqFilterTickets(view.Tickets, state)
+			if limit > 0 && len(tickets) > limit {
+				tickets = tickets[:limit]
+			}
+			laneqRenderList(view.Path, view.Stats, tickets, jsonOut)
+			return
+		}
+	}
+	store, err := lanequeue.Open(lanequeue.Options{
+		Path: dbPath, MaxDepth: maxDepth, LedgerPath: ledgerPath, Logf: laneqLogf(false),
+	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "bridge laneq list: %v\n", err)
 		os.Exit(1)
 	}
 	defer store.Close()
-	ctx := context.Background()
 	tickets, err := store.List(ctx, state, limit)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "bridge laneq list: %v\n", err)
@@ -221,13 +236,31 @@ func laneqList(rest []string, dbPath, ledgerPath string, maxDepth int, state str
 		fmt.Fprintf(os.Stderr, "bridge laneq list: %v\n", err)
 		os.Exit(1)
 	}
+	laneqRenderList(store.Path(), stats, tickets, jsonOut)
+}
+
+func laneqFilterTickets(in []lanequeue.Ticket, state string) []lanequeue.Ticket {
+	state = strings.TrimSpace(state)
+	if state == "" {
+		return in
+	}
+	out := make([]lanequeue.Ticket, 0, len(in))
+	for _, t := range in {
+		if t.State == state {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func laneqRenderList(path string, stats lanequeue.Stats, tickets []lanequeue.Ticket, jsonOut bool) {
 	if jsonOut {
 		writeJSON(os.Stdout, map[string]any{
-			"ok": true, "path": store.Path(), "stats": stats, "tickets": tickets,
+			"ok": true, "path": path, "stats": stats, "tickets": tickets,
 		})
 		return
 	}
-	fmt.Printf("db: %s\n", store.Path())
+	fmt.Printf("db: %s\n", path)
 	fmt.Printf("depth: %d/%d  queued=%d granted=%d dispatched=%d failed=%d unknown=%d expired=%d\n",
 		stats.Depth, stats.MaxDepth, stats.Queued, stats.Granted, stats.Dispatched,
 		stats.Failed, stats.Unknown, stats.Expired)
@@ -245,12 +278,13 @@ func laneqList(rest []string, dbPath, ledgerPath string, maxDepth int, state str
 	_ = tw.Flush()
 }
 
-func laneqCancel(rest []string, dbPath, ledgerPath string, maxDepth int, reason string, jsonOut bool) {
+func laneqCancel(rest []string, dbPath, ledgerPath string, maxDepth int, unifiedDB, reason string, jsonOut bool) {
 	if len(rest) != 1 {
 		fmt.Fprintln(os.Stderr, "用法: bridge laneq cancel <ticket_id|dispatch_id> [-reason TEXT]")
 		os.Exit(2)
 	}
-	store, err := lanequeue.Open(lanequeue.Options{Path: dbPath, MaxDepth: maxDepth, LedgerPath: ledgerPath})
+	store, err := lanequeue.Open(lanequeue.Options{Path: dbPath, MaxDepth: maxDepth, LedgerPath: ledgerPath,
+		UnifiedPath: laneqUnifiedWritePath(unifiedDB), Logf: laneqLogf(false)})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "bridge laneq cancel: %v\n", err)
 		os.Exit(1)
@@ -268,12 +302,13 @@ func laneqCancel(rest []string, dbPath, ledgerPath string, maxDepth int, reason 
 	fmt.Printf("cancelled: %s state=%s dispatch_id=%s\n", t.TicketID, t.State, t.DispatchID)
 }
 
-func laneqComplete(rest []string, dbPath, ledgerPath string, maxDepth int, detail string, jsonOut bool) {
+func laneqComplete(rest []string, dbPath, ledgerPath string, maxDepth int, unifiedDB, detail string, jsonOut bool) {
 	if len(rest) != 1 {
 		fmt.Fprintln(os.Stderr, "用法: bridge laneq complete <ticket_id|dispatch_id> [-detail TEXT]")
 		os.Exit(2)
 	}
-	store, err := lanequeue.Open(lanequeue.Options{Path: dbPath, MaxDepth: maxDepth, LedgerPath: ledgerPath})
+	store, err := lanequeue.Open(lanequeue.Options{Path: dbPath, MaxDepth: maxDepth, LedgerPath: ledgerPath,
+		UnifiedPath: laneqUnifiedWritePath(unifiedDB), Logf: laneqLogf(false)})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "bridge laneq complete: %v\n", err)
 		os.Exit(1)
@@ -291,11 +326,13 @@ func laneqComplete(rest []string, dbPath, ledgerPath string, maxDepth int, detai
 	fmt.Printf("completed: %s state=%s dispatch_id=%s\n", t.TicketID, t.State, t.DispatchID)
 }
 
-func laneqServe(dbPath, ledgerPath string, maxDepth, maxAttempts int, interval time.Duration, once bool,
+func laneqServe(dbPath, ledgerPath string, maxDepth, maxAttempts int, unifiedDB string, interval time.Duration, once bool,
 	dispatchURL, tokenEnv string, dispatchTimeout, grantLease, dispatchedTTL, retryBackoff time.Duration,
 	maxBatch int, configPath string, jsonOut, quiet bool) {
+	logf := laneqLogf(quiet)
 	store, err := lanequeue.Open(lanequeue.Options{
 		Path: dbPath, MaxDepth: maxDepth, LedgerPath: ledgerPath,
+		UnifiedPath: laneqUnifiedWritePath(unifiedDB), Logf: logf,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "bridge laneq serve: %v\n", err)
@@ -341,12 +378,6 @@ func laneqServe(dbPath, ledgerPath string, maxDepth, maxAttempts int, interval t
 		LeaseTTL: grantLease, DispatchedTTL: dispatchedTTL, RetryBackoff: retryBackoff,
 		MaxAttempts: maxAttempts, MaxBatch: maxBatch,
 	}
-	logf := func(format string, args ...any) {
-		if quiet {
-			return
-		}
-		fmt.Fprintf(os.Stderr, "%s laneq: %s\n", time.Now().UTC().Format(time.RFC3339), fmt.Sprintf(format, args...))
-	}
 	if !quiet {
 		fmt.Fprintf(os.Stderr, "%s laneq: db=%s config=%s dispatch=%s interval=%s\n",
 			time.Now().UTC().Format(time.RFC3339), store.Path(), used, disp.Endpoint(), interval)
@@ -374,6 +405,22 @@ func laneqServe(dbPath, ledgerPath string, maxDepth, maxAttempts int, interval t
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	engine.Run(ctx, interval, logf)
+}
+
+func laneqUnifiedWritePath(path string) string {
+	if path == "" || !bridgedb.WriteEnabledFor("lane_queue") {
+		return ""
+	}
+	return path
+}
+
+func laneqLogf(quiet bool) func(format string, args ...any) {
+	return func(format string, args ...any) {
+		if quiet {
+			return
+		}
+		fmt.Fprintf(os.Stderr, "%s laneq: %s\n", time.Now().UTC().Format(time.RFC3339), fmt.Sprintf(format, args...))
+	}
 }
 
 // writeJSON is defined in tasks.go; laneq uses its indented output.

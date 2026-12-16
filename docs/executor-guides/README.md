@@ -41,7 +41,8 @@ workspace 里的计划草稿或任务书全文。
    检查 `/work`、磁盘余量、executor 状态/任务环境，并说明失败时零写入 +
    `lane_notify(blocked)`。
 3. **隔离路径写全**：clone 目录、会话临时目录、凭据来源（capability broker /
-   helper）和“禁匿名克隆私仓”的约束。
+   helper）和“禁匿名克隆私仓”的约束。隔离 worktree 要写 **WIP checkpoint**
+   约定：小步提交并推自己的分支，或至少显式声明 `BRIDGE_PRESERVE_DIRS`。
 4. **步骤可复制**：命令用代码块；分支、基线、验收命令写具体值；不要写
    “按需处理”这类不可验收的句子。
 5. **验收与回滚**：相关测试、可复现证据、推送后 `ls-remote` 核头、失败时的

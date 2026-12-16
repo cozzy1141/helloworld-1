@@ -23,6 +23,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
+	"github.com/stickland1101/bridge/internal/bridgedb"
 	"github.com/stickland1101/bridge/internal/dispatch"
 )
 
@@ -92,6 +93,11 @@ type Options struct {
 	DefaultTTL   time.Duration
 	LedgerPath   string
 	Now          func() time.Time
+	// UnifiedPath enables a best-effort shadow mirror into the unified DB.
+	// Empty keeps phase-1 behavior unchanged; legacy SQLite stays authoritative.
+	UnifiedPath string
+	// Logf reports non-fatal unified-mirror open/write failures.
+	Logf func(format string, args ...any)
 }
 
 // DefaultPath returns BRIDGE_LANE_QUEUE or ~/.local/state/bridge/lane-queue.db.
@@ -208,10 +214,13 @@ type EnqueueResult struct {
 
 // Store is a SQLite-backed lane queue.
 type Store struct {
-	db       *sql.DB
-	opts     Options
-	path     string
-	closeOne sync.Once
+	db        *sql.DB
+	opts      Options
+	path      string
+	closeOne  sync.Once
+	unified   *bridgedb.Store
+	mirrorMu  sync.Mutex
+	mirrorErr error
 }
 
 // Open opens (and initializes) the queue database. Mutations use BEGIN
@@ -245,6 +254,19 @@ func Open(opts Options) (*Store, error) {
 	_ = os.Chmod(abs, 0o600)
 	_ = os.Chmod(abs+"-wal", 0o600)
 	_ = os.Chmod(abs+"-shm", 0o600)
+	if opts.UnifiedPath != "" {
+		u, uerr := bridgedb.Open(context.Background(), bridgedb.Options{
+			Path: opts.UnifiedPath, Role: "laneq",
+		})
+		if uerr != nil {
+			opts.logf("lanequeue: unified mirror disabled: %v", uerr)
+		} else if h := u.Health(context.Background()); h.Status != "ok" {
+			opts.logf("lanequeue: unified mirror disabled: %s", h.DegradedReason)
+			_ = u.Close()
+		} else {
+			s.unified = u
+		}
+	}
 	return s, nil
 }
 
@@ -364,7 +386,14 @@ func isSQLiteBusy(err error) bool {
 // Close closes the underlying database.
 func (s *Store) Close() error {
 	var err error
-	s.closeOne.Do(func() { err = s.db.Close() })
+	s.closeOne.Do(func() {
+		err = s.db.Close()
+		if s.unified != nil {
+			if uerr := s.unified.Close(); err == nil {
+				err = uerr
+			}
+		}
+	})
 	return err
 }
 
@@ -375,6 +404,12 @@ func (s *Store) Path() string { return s.path }
 func (s *Store) MaxDepth() int { return s.opts.MaxDepth }
 
 func (s *Store) nowMS() int64 { return s.opts.Now().UnixMilli() }
+
+func (o Options) logf(format string, args ...any) {
+	if o.Logf != nil {
+		o.Logf(format, args...)
+	}
+}
 
 func newTicketID() string {
 	var b [8]byte
@@ -479,6 +514,7 @@ func (s *Store) Enqueue(ctx context.Context, req EnqueueRequest) (EnqueueResult,
 		if err := tx.Commit(); err != nil {
 			return EnqueueResult{}, fmt.Errorf("lanequeue: commit dedup: %w", err)
 		}
+		s.mirrorTicket(ctx, t)
 		return EnqueueResult{Ticket: t, Dedup: true, Position: pos, Depth: depth}, nil
 	}
 	if err != sql.ErrNoRows {
@@ -523,6 +559,7 @@ func (s *Store) Enqueue(ctx context.Context, req EnqueueRequest) (EnqueueResult,
 	if err := tx.Commit(); err != nil {
 		return EnqueueResult{}, fmt.Errorf("lanequeue: commit enqueue: %w", err)
 	}
+	s.mirrorTicket(ctx, t)
 	return EnqueueResult{Ticket: t, Dedup: false, Position: pos, Depth: newDepth}, nil
 }
 
@@ -779,6 +816,7 @@ func (s *Store) ClaimNext(ctx context.Context) (*Ticket, error) {
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("lanequeue: commit claim: %w", err)
 	}
+	s.mirrorTicket(ctx, t)
 	return &t, nil
 }
 
@@ -823,6 +861,7 @@ func (s *Store) ClaimTicket(ctx context.Context, ticketID string) (*Ticket, erro
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("lanequeue: commit claim ticket: %w", err)
 	}
+	s.mirrorTicket(ctx, t)
 	return &t, nil
 }
 
@@ -857,6 +896,7 @@ func (s *Store) MarkDispatched(ctx context.Context, ticketID, backend, externalI
 	if err := tx.Commit(); err != nil {
 		return Ticket{}, fmt.Errorf("lanequeue: commit dispatched: %w", err)
 	}
+	s.mirrorTicket(ctx, t)
 	return t, nil
 }
 
@@ -913,6 +953,7 @@ func (s *Store) Requeue(ctx context.Context, ticketID, reason string, backoff ti
 	if err := tx.Commit(); err != nil {
 		return Ticket{}, fmt.Errorf("lanequeue: commit requeue: %w", err)
 	}
+	s.mirrorTicket(ctx, t)
 	return t, nil
 }
 
@@ -954,6 +995,7 @@ func (s *Store) Complete(ctx context.Context, ref, detail string) (Ticket, error
 	if err := tx.Commit(); err != nil {
 		return Ticket{}, fmt.Errorf("lanequeue: commit complete: %w", err)
 	}
+	s.mirrorTicket(ctx, t)
 	return t, nil
 }
 
@@ -997,6 +1039,7 @@ func (s *Store) Cancel(ctx context.Context, ref, reason string) (Ticket, error) 
 		return Ticket{}, fmt.Errorf("lanequeue: commit cancel: %w", err)
 	}
 	s.abandonLedger(t.DispatchID, "cancelled: "+reason)
+	s.mirrorTicket(ctx, t)
 	return t, nil
 }
 
@@ -1052,6 +1095,7 @@ func (s *Store) Expire(ctx context.Context) ([]Ticket, error) {
 	}
 	for _, t := range out {
 		s.abandonLedger(t.DispatchID, "expired: ttl")
+		s.mirrorTicket(ctx, t)
 	}
 	return out, nil
 }
@@ -1092,36 +1136,52 @@ func (s *Store) RecoverStale(ctx context.Context, lease time.Duration) (int, err
 		return 0, fmt.Errorf("lanequeue: stale rows: %w", err)
 	}
 	n := 0
+	updated := make([]Ticket, 0, len(ids))
 	for _, id := range ids {
 		t, err := getTicketTx(ctx, tx, id)
 		if err != nil {
 			return 0, err
 		}
-		if ledgerHasStarted(s.opts.LedgerPath, t.DispatchID) {
+		started := ledgerHasStarted(s.opts.LedgerPath, t.DispatchID)
+		if started {
+			const reason = "unknown: grant lease expired with started ledger row; verify before retry"
 			if _, err := tx.ExecContext(ctx, `UPDATE tickets SET state=?, finished_at_ms=?, updated_at_ms=?,
 				last_error=? WHERE ticket_id=?`,
-				StateUnknown, nowMS, nowMS, "unknown: grant lease expired with started ledger row; verify before retry", id); err != nil {
+				StateUnknown, nowMS, nowMS, reason, id); err != nil {
 				return 0, fmt.Errorf("lanequeue: mark unknown: %w", err)
 			}
 			if err := insertEventTx(ctx, tx, t.TicketID, t.DispatchID, "unknown", nowMS,
 				"grant lease expired with unfinished ledger started"); err != nil {
 				return 0, err
 			}
+			t.State = StateUnknown
+			t.FinishedAtMS = nowMS
+			t.UpdatedAtMS = nowMS
+			t.LastError = reason
 		} else {
+			const reason = "grant lease expired; requeued"
 			if _, err := tx.ExecContext(ctx, `UPDATE tickets SET state=?, granted_at_ms=0, updated_at_ms=?,
 				last_error=? WHERE ticket_id=?`,
-				StateQueued, nowMS, "grant lease expired; requeued", id); err != nil {
+				StateQueued, nowMS, reason, id); err != nil {
 				return 0, fmt.Errorf("lanequeue: requeue stale: %w", err)
 			}
 			if err := insertEventTx(ctx, tx, t.TicketID, t.DispatchID, "requeued", nowMS,
 				"grant lease expired"); err != nil {
 				return 0, err
 			}
+			t.State = StateQueued
+			t.GrantedAtMS = 0
+			t.UpdatedAtMS = nowMS
+			t.LastError = reason
 		}
+		updated = append(updated, t)
 		n++
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, fmt.Errorf("lanequeue: commit recover: %w", err)
+	}
+	for _, t := range updated {
+		s.mirrorTicket(ctx, t)
 	}
 	return n, nil
 }
@@ -1197,6 +1257,7 @@ func (s *Store) RecoverStaleDispatched(ctx context.Context, ttl time.Duration) (
 	}
 	for _, t := range out {
 		s.noteDispatchUnknown(t.DispatchID, reason)
+		s.mirrorTicket(ctx, t)
 	}
 	return out, nil
 }

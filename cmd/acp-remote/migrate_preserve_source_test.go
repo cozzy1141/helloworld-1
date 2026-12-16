@@ -9,6 +9,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"path"
@@ -62,8 +63,9 @@ func (f *fakeIsoSource) GetTar(_ context.Context, _ string) (io.ReadCloser, erro
 }
 
 type fakeIsoTarget struct {
-	statusCount int
-	putErr      error
+	statusCount  int
+	gitProbeFail bool
+	putErr       error
 
 	tars  map[string][]byte
 	files map[string][]byte
@@ -77,6 +79,9 @@ func newFakeIsoTarget() *fakeIsoTarget {
 func (f *fakeIsoTarget) Exec(_ context.Context, r client.ExecReq, onEvent func(client.Event)) (int, error) {
 	joined := strings.Join(r.Argv, " ")
 	f.execs = append(f.execs, joined)
+	if f.gitProbeFail && strings.Contains(joined, "is-inside-work-tree") {
+		return 3, nil
+	}
 	if strings.Contains(joined, "wc -l") && onEvent != nil {
 		onEvent(client.Event{D: fmt.Sprintf("%d\n", f.statusCount)})
 	}
@@ -261,5 +266,75 @@ func TestExplicitPreserveDirsEnv(t *testing.T) {
 	got := explicitPreserveDirs([]string{"A=1", "BRIDGE_PRESERVE_DIRS=/tmp/lane-a:/work/share/../etc:/work/share-bundle-1"})
 	if len(got) != 2 || got[0] != "/tmp/lane-a" || got[1] != "/work/share-bundle-1" {
 		t.Fatalf("got=%v", got)
+	}
+}
+
+// V3-1248：发现脚本必须覆盖 /work/bridge-<lane>-uniq 这类隔离 worktree，
+// 不能只扫 /tmp/lane-* 与 /work/lane-*（修前红：旧脚本无 /work/bridge-*）。
+func TestIsolationDiscoveryCoversBridgeWorktreeDirs(t *testing.T) {
+	const wt = "/work/bridge-migwork1248-uniq"
+	now := time.Now().Unix()
+	src := isoTestSource(4096, " M main.go\n?? new.txt\n")
+	src.discovery = fmt.Sprintf("DIR\t%s\t%d\t%d\n", wt, now, 4096)
+	src.repos = "REPO\t" + wt + "\tworktree\n"
+	src.repoInfo = "@HEAD\n" + testHead + "\n@BRANCH\nfix/x\n@STATUS\n M main.go\n?? new.txt\n" +
+		"@UNTRACKED\nnew.txt\n@GITDIR\n/work/bridge/.git/worktrees/bridge-migwork1248-uniq\n@ENDMULTI\n"
+	h := harvestIsolation(context.Background(), src, "1248", nil, time.Now())
+	defer h.cleanup()
+	if h.Unreachable || len(h.Dirs) != 1 || h.Dirs[0].Path != wt {
+		t.Fatalf("harvest=%+v err=%v", h.Dirs, h.Err)
+	}
+	if len(h.Dirs[0].Repos) != 1 || !h.Dirs[0].Repos[0].dirty() {
+		t.Fatalf("worktree repo not harvested: %+v", h.Dirs[0].Repos)
+	}
+	if len(src.execs) == 0 || !strings.Contains(src.execs[0], "/work/bridge-*") || !strings.Contains(src.execs[0], "/work/*-*") {
+		t.Fatalf("discovery script must scan /work/bridge-* and /work/*-*: %q", src.execs)
+	}
+}
+
+// V3-1248：模拟迁移丢 linked worktree（tar 不含 .git 元数据）后探针失败，
+// 必须 fail-loud 告警 + 导出 WIP 恢复包 + 把恢复指引写进 resume note。
+func TestHarvestWorktreeProbeFailExportsRecoveryCheckpoint(t *testing.T) {
+	const wt = "/work/bridge-migwork1248-uniq"
+	now := time.Now().Unix()
+	src := isoTestSource(4096, " M main.go\n?? new.txt\n")
+	src.discovery = fmt.Sprintf("DIR\t%s\t%d\t%d\n", wt, now, 4096)
+	src.repos = "REPO\t" + wt + "\tworktree\n"
+	src.repoInfo = "@HEAD\n" + testHead + "\n@BRANCH\nfix/x\n@STATUS\n M main.go\n?? new.txt\n" +
+		"@UNTRACKED\nnew.txt\n@GITDIR\n/work/bridge/.git/worktrees/bridge-migwork1248-uniq\n@ENDMULTI\n"
+	tgt := newFakeIsoTarget()
+	tgt.gitProbeFail = true
+	h := harvestIsolation(context.Background(), src, "tr-wt", nil, time.Now())
+	defer h.cleanup()
+	res, err := restoreIsolationWork(context.Background(), tgt, h, "tr-wt")
+	if err != nil {
+		t.Fatalf("restore err=%v", err)
+	}
+	warn := strings.Join(res.Warnings, " ")
+	if !strings.Contains(warn, "worktree") {
+		t.Fatalf("worktree probe failure must be explicit: warnings=%v", res.Warnings)
+	}
+	if !strings.Contains(res.Note, ".bridge-preserve") || !strings.Contains(res.Note, "恢复指引") || !strings.Contains(res.Note, "worktree") {
+		t.Fatalf("resume note must include recovery guidance: %q", res.Note)
+	}
+	dir := wt + "/.bridge-preserve/tr-wt"
+	if got := string(tgt.files[dir+"/work-0.patch"]); !strings.Contains(got, "diff --git") {
+		t.Fatalf("work-0.patch = %q files=%v", got, tgt.files)
+	}
+	if got := string(tgt.files[dir+"/untracked-0.txt"]); !strings.Contains(got, "new.txt") {
+		t.Fatalf("untracked-0.txt = %q", got)
+	}
+	var man isoManifest
+	if err := json.Unmarshal(tgt.files[dir+"/iso-manifest.json"], &man); err != nil {
+		t.Fatalf("manifest parse: %v", err)
+	}
+	if man.Mode != "restored-wip-checkpoint" || len(man.Repos) != 1 {
+		t.Fatalf("manifest = %+v", man)
+	}
+	if !strings.Contains(string(tgt.files[dir+"/iso-manifest.json"]), `"is_worktree": true`) {
+		t.Fatalf("manifest missing worktree marker: %s", tgt.files[dir+"/iso-manifest.json"])
+	}
+	if !strings.Contains(string(tgt.files[dir+"/recovery.txt"]), "worktree") {
+		t.Fatalf("recovery.txt missing: %v", tgt.files)
 	}
 }
