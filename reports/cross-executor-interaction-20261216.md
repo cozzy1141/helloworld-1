@@ -78,7 +78,9 @@
 ## 6. 执行记录
 
 - 设计文档推送后 `ls-remote`：`e542e10e39840fb97a8d3fdd9b95ddc2929a984c refs/heads/fix/cross-executor-interaction-20261216`（已核实分支存在）。
-- 报告提交与最终 head：见本分支最终提交后的 `git ls-remote --heads origin fix/cross-executor-interaction-20261216` 输出（结算时复核）。
+- 报告提交 `8f7e35706b349330eef814e6bf45819bdcf0fc68` 推送后 `ls-remote`：`8f7e35706b349330eef814e6bf45819bdcf0fc68 refs/heads/fix/cross-executor-interaction-20261216`（已核实快进推送成功）。
+- 本记录补丁提交后最终 head：以结算回复中的 `git ls-remote --heads origin refs/heads/fix/cross-executor-interaction-20261216` 输出为准（分支只做普通 fast-forward 推送，未 force-push）。
+- `lane_notify` 待补写事件保存在执行端 `/tmp/lane-xexec-1037/lane-notify-pending-done.json`；控制面 inbox 未写入（原因见 §4.8、§5）。
 - 未执行：任何 `main` 推送、`beta` 合并、部署、服务重启、数据库迁移。
 
 ---
