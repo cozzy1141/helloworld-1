@@ -12,7 +12,9 @@
 import hashlib
 import hmac
 import json
+import math
 import os
+import select
 import signal
 import socket
 import subprocess
@@ -114,6 +116,66 @@ IO_BUF = parse_io_buf(os.environ.get("CODEG_MCP_RELAY_IO_BUF"))
 THREAD_STACK = parse_thread_stack(os.environ.get("CODEG_MCP_RELAY_THREAD_STACK"))
 LAZY_SPAWN = parse_bool_flag(os.environ.get("CODEG_MCP_RELAY_LAZY_SPAWN"), True)
 
+# 连接生命周期/回收（MCP-RELAY-CONN-LIMIT-1303）：
+#   e26bfab 已做显式槽位 + 退出回收，但半开连接、迁移后旧连接、子进程不响应
+#   stdin EOF/工具过滤异常仍可永久占槽。这里给每条路径加有界超时与可观测：
+#   - HEADER_TIMEOUT：读 JSON 头的累计 deadline（旧版每次 recv 重置 15s）；
+#   - FIRST_FRAME_TIMEOUT：懒 spawn 等首帧超时（旧版无超时永久占槽）；
+#   - IDLE_TIMEOUT / MAX_AGE：静默/超龄连接主动回收（0 关闭）；
+#   - EOF_GRACE：客户端 EOF 后等子进程自然退出，超时强制回收；
+#   - SEND_TIMEOUT：对端不读时 send 不得永久阻塞；
+#   - STATS_INTERVAL / REJECT_LOG_INTERVAL：周期快照与按原因日志聚合防刷屏。
+DEFAULT_HEADER_TIMEOUT = 15.0
+DEFAULT_FIRST_FRAME_TIMEOUT = 30.0
+DEFAULT_IDLE_TIMEOUT = 1800.0
+DEFAULT_MAX_AGE = 12 * 3600.0
+DEFAULT_EOF_GRACE = 5.0
+DEFAULT_SEND_TIMEOUT = 10.0
+DEFAULT_STATS_INTERVAL = 300.0
+DEFAULT_REJECT_LOG_INTERVAL = 60.0
+TIMEOUT_HARD_CAP = 7 * 24 * 3600.0
+
+
+def parse_seconds(raw, default, allow_zero=False, lo=0.05, hi=TIMEOUT_HARD_CAP):
+    """解析秒级配置：空/非法/负数/NaN/inf -> default；0 仅在 allow_zero 时有效。"""
+    if raw is None:
+        return default
+    s = str(raw).strip()
+    if not s:
+        return default
+    try:
+        value = float(s)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(value) or value < 0:
+        return default
+    if value == 0:
+        return 0.0 if allow_zero else default
+    return max(lo, min(value, hi))
+
+
+HEADER_TIMEOUT = parse_seconds(
+    os.environ.get("CODEG_MCP_RELAY_HEADER_TIMEOUT"), DEFAULT_HEADER_TIMEOUT)
+FIRST_FRAME_TIMEOUT = parse_seconds(
+    os.environ.get("CODEG_MCP_RELAY_FIRST_FRAME_TIMEOUT"),
+    DEFAULT_FIRST_FRAME_TIMEOUT)
+IDLE_TIMEOUT = parse_seconds(
+    os.environ.get("CODEG_MCP_RELAY_IDLE_TIMEOUT"), DEFAULT_IDLE_TIMEOUT,
+    allow_zero=True)
+MAX_AGE = parse_seconds(
+    os.environ.get("CODEG_MCP_RELAY_MAX_AGE"), DEFAULT_MAX_AGE, allow_zero=True)
+EOF_GRACE = parse_seconds(
+    os.environ.get("CODEG_MCP_RELAY_EOF_GRACE"), DEFAULT_EOF_GRACE,
+    allow_zero=True)
+SEND_TIMEOUT = parse_seconds(
+    os.environ.get("CODEG_MCP_RELAY_SEND_TIMEOUT"), DEFAULT_SEND_TIMEOUT)
+STATS_INTERVAL = parse_seconds(
+    os.environ.get("CODEG_MCP_RELAY_STATS_INTERVAL"), DEFAULT_STATS_INTERVAL,
+    allow_zero=True, lo=0.1)
+REJECT_LOG_INTERVAL = parse_seconds(
+    os.environ.get("CODEG_MCP_RELAY_REJECT_LOG_INTERVAL"),
+    DEFAULT_REJECT_LOG_INTERVAL, allow_zero=True, lo=0.1)
+
 
 class ConnLimiter:
     """显式连接槽位：acquire 返回 token，release(token) 幂等回收。
@@ -123,6 +185,8 @@ class ConnLimiter:
     阻塞在 recv 的 pump）会永久虚占名额。现在槽位只随连接生灭，handle 的
     finally 里 shutdown(RDWR) 唤醒 pump 并有界 join 后回收槽位，杜绝泄漏。
     token 机制保证重复 release 不会误放别人的槽位。
+    MCP-RELAY-CONN-LIMIT-1303 追加：peak/acquired/released/denied 计数供峰值
+    口径与拒绝归因（stats 快照），不改变锁与 token 语义。
     """
 
     def __init__(self, limit):
@@ -130,6 +194,10 @@ class ConnLimiter:
             raise ValueError("conn limit must be positive")
         self._limit = int(limit)
         self._active = 0
+        self._peak = 0
+        self._acquired_total = 0
+        self._released_total = 0
+        self._denied_total = 0
         self._held = set()
         self._lock = threading.Lock()
 
@@ -142,9 +210,13 @@ class ConnLimiter:
         token = object()
         with self._lock:
             if self._active >= self._limit:
+                self._denied_total += 1
                 return None
             self._held.add(token)
             self._active += 1
+            if self._active > self._peak:
+                self._peak = self._active
+            self._acquired_total += 1
             return token
 
     def release(self, token):
@@ -156,20 +228,173 @@ class ConnLimiter:
                 return False
             self._held.discard(token)
             self._active -= 1
+            self._released_total += 1
             return True
 
     def snapshot(self):
         with self._lock:
             return (self._active, self._limit)
 
+    def stats(self):
+        with self._lock:
+            return {"active": self._active, "limit": self._limit,
+                    "peak": self._peak,
+                    "acquired_total": self._acquired_total,
+                    "released_total": self._released_total,
+                    "denied_total": self._denied_total}
+
+
+class RelayMetrics:
+    """按原因计数 + 时间窗日志聚合：拒绝/回收日志每条原因每窗口只详打一行。
+
+    原始 per-connection reject/reclaim 日志在大量异常/旧连接迁移时会刷屏并
+    淹没原因归因。这里：总数与按原因总数精确累加；每原因窗口内首条详打，
+    其余只累加 suppressed；窗口结束（下一条事件或周期 flush_due）补一行
+    "<kind>-summary reason=... count=... suppressed=... last=..."。
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.window = 60.0
+        self._reset_locked()
+
+    def _reset_locked(self):
+        self.accepted_total = 0
+        self.rejected_total = 0
+        self.reclaimed_total = 0
+        self.log_suppressed_total = 0
+        self.rejects_by_reason = {}
+        self.reclaims_by_reason = {}
+        self._reject_state = {}
+        self._reclaim_state = {}
+
+    def reset(self, window=None):
+        with self._lock:
+            if window is not None:
+                self.window = float(window)
+            self._reset_locked()
+
+    def record_accept(self):
+        with self._lock:
+            self.accepted_total += 1
+
+    def _record(self, kind, reason, msg, now, out):
+        if kind == "reject":
+            self.rejected_total += 1
+            totals = self.rejects_by_reason
+            states = self._reject_state
+        else:
+            self.reclaimed_total += 1
+            totals = self.reclaims_by_reason
+            states = self._reclaim_state
+        totals[reason] = totals.get(reason, 0) + 1
+        if now is None:
+            now = time.time()
+        st = states.get(reason)
+        if st is not None and now - st["start"] >= self.window:
+            if st["suppressed"] > 0:
+                out.append(self._summary_line(kind, reason, st))
+            st = None
+        if st is None:
+            states[reason] = {"start": now, "last": now, "count": 1,
+                              "suppressed": 0, "last_msg": msg}
+            out.append(msg)
+        else:
+            st["count"] += 1
+            st["suppressed"] += 1
+            st["last"] = now
+            st["last_msg"] = msg
+            self.log_suppressed_total += 1
+
+    def record_reject(self, reason, msg, now=None):
+        out = []
+        with self._lock:
+            self._record("reject", reason, msg, now, out)
+        for line in out:
+            log(line)
+
+    def record_reclaim(self, reason, msg, now=None):
+        out = []
+        with self._lock:
+            self._record("reclaim", reason, msg, now, out)
+        for line in out:
+            log(line)
+
+    def _summary_line(self, kind, reason, st):
+        fmt = "%Y-%m-%dT%H:%M:%S"
+        return ("%s-summary reason=%s count=%d suppressed=%d window=%.1fs "
+                "first=%s last=%s last_msg=%s" % (
+                    kind, reason, st["count"], st["suppressed"],
+                    self.window,
+                    time.strftime(fmt, time.localtime(st["start"])),
+                    time.strftime(fmt, time.localtime(st["last"])),
+                    st["last_msg"]))
+
+    def flush_due(self, now=None):
+        if now is None:
+            now = time.time()
+        out = []
+        with self._lock:
+            for kind, states in (("reject", self._reject_state),
+                                 ("reclaim", self._reclaim_state)):
+                for reason in list(states):
+                    st = states[reason]
+                    if now - st["start"] < self.window:
+                        continue
+                    if st["suppressed"] > 0:
+                        out.append(self._summary_line(kind, reason, st))
+                    del states[reason]
+        for line in out:
+            log(line)
+        return len(out)
+
+    def snapshot(self):
+        with self._lock:
+            return {
+                "accepted_total": self.accepted_total,
+                "rejected_total": self.rejected_total,
+                "reclaimed_total": self.reclaimed_total,
+                "rejects_by_reason": dict(self.rejects_by_reason),
+                "reclaims_by_reason": dict(self.reclaims_by_reason),
+                "log_suppressed_total": self.log_suppressed_total,
+            }
+
+
+METRICS = RelayMetrics()
+
+
+def log_reject(reason, msg, now=None):
+    METRICS.record_reject(reason, msg, now=now)
+
+
+def log_reclaim(reason, msg, now=None):
+    METRICS.record_reclaim(reason, msg, now=now)
+
+
+def format_metrics(limiter):
+    st = limiter.stats()
+    snap = METRICS.snapshot()
+    return ("stats active=%d limit=%d peak=%d acquired=%d released=%d "
+            "denied=%d accepted=%d rejected=%d reclaimed=%d suppressed=%d "
+            "rejects=%s reclaims=%s" % (
+                st["active"], st["limit"], st["peak"], st["acquired_total"],
+                st["released_total"], st["denied_total"],
+                snap["accepted_total"], snap["rejected_total"],
+                snap["reclaimed_total"], snap["log_suppressed_total"],
+                json.dumps(snap["rejects_by_reason"], sort_keys=True),
+                json.dumps(snap["reclaims_by_reason"], sort_keys=True)))
+
 
 def admit_connection(limiter, addr, conn):
     """准入一条连接：占槽成功返回 token；满则带并发/上限打日志并关连接，返回 None。"""
     token = limiter.acquire()
     if token is not None:
+        METRICS.record_accept()
         return token
-    active, limit = limiter.snapshot()
-    log("reject %s: too many connections active=%d limit=%d" % (addr, active, limit))
+    st = limiter.stats()
+    log_reject("too-many-connections",
+               "reject %s: too many connections active=%d peak=%d limit=%d"
+               % (addr, st["active"], st["peak"], st["limit"]))
     try:
         conn.close()
     except Exception:
@@ -751,17 +976,74 @@ def log(msg):
         pass
 
 
-def read_header(conn):
+def enable_keepalive(conn):
+    """尽力开启 TCP keepalive：探测半开/迁移后失联对端（仅支持的系统生效）。"""
+    try:
+        conn.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    except Exception:
+        pass
+    for name, value in (("TCP_KEEPIDLE", 60), ("TCP_KEEPINTVL", 15),
+                        ("TCP_KEEPCNT", 4)):
+        opt = getattr(socket, name, None)
+        if opt is None:
+            continue
+        try:
+            conn.setsockopt(socket.IPPROTO_TCP, opt, value)
+        except Exception:
+            pass
+
+
+def send_all(conn, data, timeout=None):
+    """有界发送：对端不读时不能永久卡在 sendall（socket 可阻塞或非阻塞）。"""
+    if timeout is None:
+        timeout = SEND_TIMEOUT
+    view = memoryview(data)
+    sent = 0
+    deadline = (time.monotonic() + timeout) if timeout and timeout > 0 else None
+    while sent < len(view):
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("send timeout")
+            try:
+                _r, writable, _e = select.select([], [conn], [], remaining)
+            except Exception as exc:
+                raise ConnectionError("send select failed: %s" % exc)
+            if not writable:
+                raise TimeoutError("send timeout")
+        try:
+            n = conn.send(view[sent:])
+        except (BlockingIOError, InterruptedError):
+            time.sleep(0.01)
+            continue
+        if n <= 0:
+            raise ConnectionError("connection closed during send")
+        sent += n
+
+
+def read_header(conn, timeout=None):
+    """读一行 JSON 头。timeout 是整头累计 deadline，防止慢速分块重置超时。"""
+    if timeout is None:
+        timeout = HEADER_TIMEOUT
+    deadline = (time.monotonic() + timeout) if timeout and timeout > 0 else None
     buf = b""
     while b"\n" not in buf:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("header timeout")
+            conn.settimeout(remaining)
         chunk = conn.recv(4096)
         if not chunk:
-            raise ValueError("eof before header")
+            raise EOFError("eof before header")
         buf += chunk
         if len(buf) > MAX_HEADER:
             raise ValueError("header too large")
     line, rest = buf.split(b"\n", 1)
-    return json.loads(line.decode("utf-8")), rest
+    try:
+        return json.loads(line.decode("utf-8")), rest
+    except Exception as exc:
+        raise ValueError("bad header: %s" % exc)
 
 
 def validate_args(args):
@@ -804,30 +1086,49 @@ def read_secret():
         return f.read().strip()
 
 
-def pump(conn, child, send_lock):
+def pump(conn, child, send_lock, state=None):
     lf = LineFilter(filter_client_line)
     try:
         while True:
-            b = conn.recv(IO_BUF)
+            try:
+                readable, _w, _e = select.select([conn], [], [], 0.25)
+            except Exception:
+                break
+            if not readable:
+                continue
+            try:
+                b = conn.recv(IO_BUF)
+            except (BlockingIOError, InterruptedError):
+                continue
+            except Exception as exc:
+                if state is not None:
+                    state["pump_error"] = "%s: %s" % (type(exc).__name__, exc)
+                break
             if not b:
                 break
+            if state is not None:
+                state["last_activity"] = time.monotonic()
             for fwd, reply in lf.feed(b):
                 if fwd:
                     child.stdin.write(fwd)
                     child.stdin.flush()
                 if reply:
                     with send_lock:
-                        conn.sendall(reply)
+                        send_all(conn, reply)
         for fwd, reply in lf.flush():
             if fwd:
                 child.stdin.write(fwd)
                 child.stdin.flush()
             if reply:
                 with send_lock:
-                    conn.sendall(reply)
-    except Exception:
-        pass
+                    send_all(conn, reply)
+    except Exception as exc:
+        if state is not None:
+            state["pump_error"] = "%s: %s" % (type(exc).__name__, exc)
     finally:
+        if state is not None:
+            state["client_done_at"] = time.monotonic()
+            state["client_done"].set()
         try:
             child.stdin.close()
         except Exception:
@@ -838,41 +1139,72 @@ def handle(conn, addr, errlog, limiter=None, slot=None):
     child = None
     pump_thread = None
     label = "%s:%s" % addr[:2]
+    state = None
+    reclaim_reason = None
     try:
-        conn.settimeout(15)
-        header, rest = read_header(conn)
+        enable_keepalive(conn)
+        conn.settimeout(HEADER_TIMEOUT)
+        try:
+            header, rest = read_header(conn, HEADER_TIMEOUT)
+        except TimeoutError:
+            log_reject("header-timeout", "reject %s: header timeout" % label)
+            return
+        except EOFError:
+            log_reject("header-eof", "reject %s: eof before header" % label)
+            return
+        except ValueError as exc:
+            reason = "header-too-large" if "too large" in str(exc) else "bad-header"
+            log_reject(reason, "reject %s: %s" % (label, exc))
+            return
         conn.settimeout(None)
         secret = header.get("secret") if isinstance(header, dict) else None
         if not isinstance(secret, str) or not hmac.compare_digest(secret, read_secret()):
-            log("reject %s: bad secret" % label)
+            log_reject("bad-secret", "reject %s: bad secret" % label)
             return
         args = header.get("args")
         if not validate_args(args):
-            log("reject %s: bad args" % label)
+            log_reject("bad-args", "reject %s: bad args" % label)
             return
         cwd = header.get("cwd", "") if isinstance(header, dict) else ""
         home = header.get("home", "") if isinstance(header, dict) else ""
         if not isinstance(cwd, str) or (cwd and (not cwd.startswith("/") or len(cwd) > 4096 or "\n" in cwd)):
-            log("reject %s: bad cwd" % label)
+            log_reject("bad-cwd", "reject %s: bad cwd" % label)
             return
         if not isinstance(home, str) or (home and (not home.startswith("/") or len(home) > 4096 or "\n" in home)):
-            log("reject %s: bad home" % label)
+            log_reject("bad-home", "reject %s: bad home" % label)
             return
         if LAZY_SPAWN and not rest:
             # 懒 spawn（第二部署内存优化）：MCP 由客户端先发 initialize，
-            # 收到首帧（或 EOF）前不占子进程。EOF 直接回收槽位。
+            # 收到首帧（或 EOF）前不占子进程。首帧必须受 FIRST_FRAME_TIMEOUT
+            # 约束：此前 settimeout(None) 会让半开客户端永久占槽。
             try:
+                conn.settimeout(FIRST_FRAME_TIMEOUT)
                 rest = conn.recv(IO_BUF)
-            except Exception:
-                rest = b""
+            except socket.timeout:
+                log_reject("first-frame-timeout",
+                           "reject %s: first frame timeout" % label)
+                return
+            except Exception as exc:
+                log_reject("first-frame-error",
+                           "reject %s: first frame error: %s: %s"
+                           % (label, type(exc).__name__, exc))
+                return
+            finally:
+                try:
+                    conn.settimeout(None)
+                except Exception:
+                    pass
             if not rest:
-                log("skip %s: client closed before first frame (lazy spawn)" % label)
+                log_reject("first-frame-eof",
+                           "skip %s: client closed before first frame (lazy spawn)"
+                           % label)
                 return
         log("spawn %s cwd=%s %s" % (label, cwd or "-", redact(args)))
         executor = resolve_executor()
         if executor is None:
             # fail-closed：配置非法，拒绝 spawn（不带着半截配置继续）。
-            log("reject %s: executor config invalid" % label)
+            log_reject("executor-config-invalid",
+                       "reject %s: executor config invalid" % label)
             return
         env = {"HOME": "/home/collin", "PATH": "/usr/local/bin:/usr/bin:/bin",
                "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
@@ -891,53 +1223,95 @@ def handle(conn, addr, errlog, limiter=None, slot=None):
         if rest:
             child.stdin.write(rest)
             child.stdin.flush()
+        # 之后 socket 用非阻塞 recv/send：select 循环里可随时检查 idle/max-age/
+        # client EOF 宽限，写死对端也不会在 sendall 上永久卡住。
+        try:
+            conn.setblocking(False)
+        except Exception:
+            pass
+        now = time.monotonic()
+        state = {"last_activity": now, "spawn_started": now,
+                 "client_done": threading.Event(), "client_done_at": None}
         send_lock = threading.Lock()
-        pump_thread = threading.Thread(target=pump, args=(conn, child, send_lock), daemon=True)
+        pump_thread = threading.Thread(
+            target=pump, args=(conn, child, send_lock, state), daemon=True)
         pump_thread.start()
         lf = LineFilter(lambda line: (filter_server_line(line), None))
         while True:
+            now = time.monotonic()
+            if IDLE_TIMEOUT > 0 and now - state["last_activity"] >= IDLE_TIMEOUT:
+                reclaim_reason = "idle-timeout"
+                break
+            if MAX_AGE > 0 and now - state["spawn_started"] >= MAX_AGE:
+                reclaim_reason = "max-age"
+                break
+            done_at = state.get("client_done_at")
+            if done_at is not None and now - done_at >= EOF_GRACE:
+                reclaim_reason = ("pump-error" if state.get("pump_error")
+                                  else "client-eof-grace")
+                break
+            try:
+                readable, _w, _e = select.select([child.stdout], [], [], 0.25)
+            except Exception:
+                reclaim_reason = "stdout-select-error"
+                break
+            if not readable:
+                continue
             b = child.stdout.read(IO_BUF)
             if not b:
                 break
-            for fwd, _reply in lf.feed(b):
-                if fwd:
+            state["last_activity"] = time.monotonic()
+            items = lf.feed(b) + lf.flush()
+            for fwd, _reply in items:
+                if not fwd:
+                    continue
+                try:
                     with send_lock:
-                        conn.sendall(fwd)
-        for fwd, _reply in lf.flush():
-            if fwd:
-                with send_lock:
-                    conn.sendall(fwd)
-        try:
-            conn.shutdown(socket.SHUT_WR)
-        except Exception:
-            pass
-        pump_thread.join(timeout=2)
+                        send_all(conn, fwd)
+                except Exception:
+                    reclaim_reason = "client-send-failed"
+                    break
+            if reclaim_reason:
+                break
+        if reclaim_reason:
+            log_reclaim(reclaim_reason,
+                        "reclaim %s: reason=%s" % (label, reclaim_reason))
     except Exception as e:
+        if reclaim_reason is None:
+            reclaim_reason = "handler-error"
+        log_reclaim(reclaim_reason,
+                    "reclaim %s: reason=%s detail=%s: %s"
+                    % (label, reclaim_reason, type(e).__name__, e))
         log("error %s: %s: %s" % (label, type(e).__name__, e))
     finally:
-        # 回收顺序（防泄漏，MCP-RELAY-CONN-LIMIT-0100）：关 child stdin、
-        # shutdown(RDWR) 唤醒阻塞在 recv 的 pump（单 close() 唤不醒它，旧版
-        # pump 滞留会虚占 active_count 名额）、有界 join pump、再收 child、
-        # 关连接，最后幂等释放槽位。早退路径（bad secret/args/executor）与
-        # 异常路径同样走这里，槽位必还。
+        # 回收顺序（防泄漏，MCP-RELAY-CONN-LIMIT-0100/1303）：关 child stdin、
+        # 需回收时 terminate child、shutdown(RDWR) 唤醒 select/recv 中的 pump、
+        # 关 child stdout、有界 join pump、有界 wait child（超时 kill）、关连接，
+        # 最后幂等释放槽位。早退/异常路径同样走这里，槽位必还。
         if child is not None:
             try:
                 child.stdin.close()
             except Exception:
                 pass
-            try:
-                child.stdout.close()
-            except Exception:
-                pass
+            if reclaim_reason:
+                try:
+                    child.terminate()
+                except Exception:
+                    pass
         try:
             conn.shutdown(socket.SHUT_RDWR)
         except Exception:
             pass
+        if child is not None:
+            try:
+                child.stdout.close()
+            except Exception:
+                pass
         if pump_thread is not None:
             pump_thread.join(timeout=2)
         if child is not None:
             try:
-                child.wait(timeout=5)
+                child.wait(timeout=1 if reclaim_reason else 5)
             except Exception:
                 try:
                     child.kill()
@@ -963,12 +1337,45 @@ def main():
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind((host, int(port)))
     srv.listen(max(128, MAX_CONN))
+    srv.settimeout(1.0)
     signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+    dump_flag = threading.Event()
+
+    def _on_usr1(_signum, _frame):
+        dump_flag.set()
+
+    try:
+        signal.signal(signal.SIGUSR1, _on_usr1)
+    except Exception:
+        pass
     limiter = ConnLimiter(MAX_CONN)
-    log("listening %s (mcp=%s) max_conn=%d" % (LISTEN, MCP_BIN, MAX_CONN))
+    log("listening %s (mcp=%s) max_conn=%d header_timeout=%.1f "
+        "first_frame_timeout=%.1f idle_timeout=%.1f max_age=%.1f "
+        "eof_grace=%.1f send_timeout=%.1f stats_interval=%.1f "
+        "reject_log_interval=%.1f" % (
+            LISTEN, MCP_BIN, MAX_CONN, HEADER_TIMEOUT, FIRST_FRAME_TIMEOUT,
+            IDLE_TIMEOUT, MAX_AGE, EOF_GRACE, SEND_TIMEOUT, STATS_INTERVAL,
+            REJECT_LOG_INTERVAL))
     errlog = open(LOG_FILE + ".child", "ab", buffering=0)
+    last_stats = time.monotonic()
     while True:
-        conn, addr = srv.accept()
+        now_mono = time.monotonic()
+        if dump_flag.is_set():
+            dump_flag.clear()
+            log("signal SIGUSR1 %s" % format_metrics(limiter))
+        if STATS_INTERVAL > 0 and now_mono - last_stats >= STATS_INTERVAL:
+            last_stats = now_mono
+            if limiter.snapshot()[0] > 0:
+                log(format_metrics(limiter))
+        METRICS.flush_due(now=time.time())
+        try:
+            conn, addr = srv.accept()
+        except (socket.timeout, InterruptedError):
+            continue
+        except Exception as e:
+            log("accept error: %s: %s" % (type(e).__name__, e))
+            time.sleep(0.1)
+            continue
         slot = admit_connection(limiter, addr, conn)
         if slot is None:
             continue
@@ -977,7 +1384,8 @@ def main():
                              daemon=True).start()
         except Exception as e:
             limiter.release(slot)
-            log("reject %s: cannot start handler: %s" % (addr, e))
+            log_reject("cannot-start-handler",
+                       "reject %s: cannot start handler: %s" % (addr, e))
             try:
                 conn.close()
             except Exception:
