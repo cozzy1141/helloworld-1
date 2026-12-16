@@ -207,15 +207,16 @@ func setFenceRejectLogWindow(d time.Duration) {
 func (s *Server) fenceReject(op, name string, f fence) {
 	v, _ := s.fenceRejectLog.LoadOrStore(op+"\x00"+name, &rateLog{})
 	rl := v.(*rateLog)
-	if !rl.allow(time.Now().Unix(), fenceRejectLogWindow()) {
+	ok, note := rl.allow(time.Now().Unix(), fenceRejectLogWindow())
+	if !ok {
 		return
 	}
-	cur, _, ok := s.Fence(name)
+	cur, _, hasHolder := s.Fence(name)
 	current := fmt.Sprintf("gen=%d", cur)
-	if !ok {
+	if !hasHolder {
 		current = "none"
 	}
-	s.cfg.Logf("FENCE-REJECT op=%s name=%s %s current=%s%s", op, name, f.String(), current, rl.note())
+	s.cfg.Logf("FENCE-REJECT op=%s name=%s %s current=%s%s", op, name, f.String(), current, note)
 }
 
 // CloseTunnel 只有持有当前 (generation, token) 的一方可以关闭隧道。

@@ -2064,41 +2064,42 @@ func (s *Server) streamDrop(name string, remote net.Addr, class string, err erro
 	}
 	v, _ := s.streamDropLog.LoadOrStore(name, &rateLog{})
 	rl := v.(*rateLog)
-	if !rl.allow(time.Now().Unix(), streamDropLogWindow()) {
+	ok, note := rl.allow(time.Now().Unix(), streamDropLogWindow())
+	if !ok {
 		s.streamDropSuppressed.Add(1)
 		return
 	}
-	s.cfg.Logf("RELAY-STREAM-DROP backend=%s remote=%s class=%s err=%v%s", name, remote, class, err, rl.note())
+	s.cfg.Logf("RELAY-STREAM-DROP backend=%s remote=%s class=%s err=%v%s", name, remote, class, err, note)
 }
 
 // rateLog 让一类周期性日志每个键每 window 最多记一行。
 // dash 每 5 秒探测一次，不限频的话空载期间日志全是这一句。
 type rateLog struct {
+	// mu 串行化放行判定与 skipped 清零。否则放行者判定成功后、调用方
+	// note 之前到达的并发 suppressed 会被提前抽走，既有行抢先带出本应
+	// 属于下一窗口的计数，又会让最终 skipped 少算。
+	mu      sync.Mutex
 	last    atomic.Int64 // 上次放行的 Unix 秒
 	skipped atomic.Int64 // 窗口内被抑制的次数
 }
 
 // allow 报告本次是否应记日志；不应记时把 skipped 加一。
-// now-last < window 时抑制；window 已过但 CAS 失败（别的 goroutine 抢先
-// 放行）同样算抑制，保证并发下每个窗口最多一条。
-func (rl *rateLog) allow(now int64, window time.Duration) bool {
-	last := rl.last.Load()
-	if now-last < int64(window/time.Second) || !rl.last.CompareAndSwap(last, now) {
+// now-last < window 时抑制，保证并发下每个窗口最多一条。放行时在同一把
+// 锁内取走此前窗口累计的 skipped 并生成注记后缀，未被抑制的调用不会
+// 把并发新增的 skipped 卷进当前日志行。
+func (rl *rateLog) allow(now int64, window time.Duration) (bool, string) {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	if now-rl.last.Load() < int64(window/time.Second) {
 		rl.skipped.Add(1)
-		return false
+		return false, ""
 	}
-	return true
-}
-
-// drainSkipped 返回并清零被抑制的次数。
-func (rl *rateLog) drainSkipped() int64 { return rl.skipped.Swap(0) }
-
-// note 返回“此前 N 次未记录”后缀，N 为 0 时返回空串。
-func (rl *rateLog) note() string {
-	if n := rl.drainSkipped(); n > 0 {
-		return fmt.Sprintf("（此前 %d 次未记录）", n)
+	rl.last.Store(now)
+	n := rl.skipped.Swap(0)
+	if n > 0 {
+		return true, fmt.Sprintf("（此前 %d 次未记录）", n)
 	}
-	return ""
+	return true, ""
 }
 
 // emptyLogWindow 是空载拒绝日志的抑制窗口。空载后端会被面板每 5 秒探活
@@ -2119,8 +2120,9 @@ func setEmptyLogWindow(d time.Duration) {
 func (s *Server) logEmpty(name string) {
 	v, _ := s.emptyLog.LoadOrStore(name, &rateLog{})
 	rl := v.(*rateLog)
-	if !rl.allow(time.Now().Unix(), emptyLogWindow()) {
+	ok, note := rl.allow(time.Now().Unix(), emptyLogWindow())
+	if !ok {
 		return
 	}
-	s.cfg.Logf("BACKEND %s 空载（无执行端挂载），拒绝连接%s", name, rl.note())
+	s.cfg.Logf("BACKEND %s 空载（无执行端挂载），拒绝连接%s", name, note)
 }
