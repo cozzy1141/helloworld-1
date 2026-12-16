@@ -36,7 +36,7 @@ const (
 	sqliteBusyTimeoutMS = 5000
 	sqliteReadBusyTOMS  = 2000
 	// CurrentSchemaVersion is the largest migration this binary understands.
-	CurrentSchemaVersion = 1
+	CurrentSchemaVersion = 2
 
 	defaultLaneTTL       = 45 * time.Minute
 	defaultGrantLease    = 2 * time.Minute
@@ -364,6 +364,41 @@ func (s *Store) Path() string { return s.path }
 
 // InstanceID returns the UUID generated for this process, not a hostname/name.
 func (s *Store) InstanceID() string { return s.instanceID }
+
+// SQL exposes the unified DB handle to sibling domain stores (for example
+// internal/mailbox) so they use the exact same file, pragmas, and migration
+// history. Callers must not retain the handle after Close, and must use WithTx
+// for writes so BEGIN IMMEDIATE/one-writer rules are preserved.
+func (s *Store) SQL() *sql.DB { return s.db }
+
+// WithTx runs fn in a single BEGIN IMMEDIATE transaction on the unified DB.
+// A degraded (read-only/newer-schema) store rejects writes explicitly.
+func (s *Store) WithTx(ctx context.Context, fn func(*sql.Tx) error) error {
+	if s.degraded != "" {
+		return fmt.Errorf("bridgedb: degraded: %s", s.degraded)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("bridgedb: begin tx: %w", err)
+	}
+	defer tx.Rollback()
+	if err := fn(tx); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("bridgedb: commit tx: %w", err)
+	}
+	return nil
+}
+
+// DegradedReason reports why the store is read-only/degraded, or "".
+func (s *Store) DegradedReason() string { return s.degraded }
+
+// NowMS returns the store's clock in Unix milliseconds.
+func (s *Store) NowMS() int64 { return s.nowMS() }
 
 func (s *Store) nowMS() int64 { return s.opts.Now().UTC().UnixMilli() }
 
@@ -1125,6 +1160,9 @@ type ProviderStatusInput struct {
 	LeaseID        string
 	InstanceID     string
 	PayloadJSON    string
+	// UpdatedAt is an optional publisher timestamp in Unix milliseconds. When
+	// zero the store clock is used; current + history rows share this value.
+	UpdatedAt int64
 }
 
 // UpsertProviderStatus writes current state and appends one history row.
@@ -1157,6 +1195,10 @@ func (s *Store) UpsertProviderStatus(ctx context.Context, in ProviderStatusInput
 		return ProviderStatus{}, err
 	}
 	now := s.nowMS()
+	updatedAt := in.UpdatedAt
+	if updatedAt <= 0 {
+		updatedAt = now
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return ProviderStatus{}, fmt.Errorf("bridgedb: begin provider status: %w", err)
@@ -1173,7 +1215,7 @@ func (s *Store) UpsertProviderStatus(ctx context.Context, in ProviderStatusInput
 		   updated_at=excluded.updated_at, payload_json=excluded.payload_json`,
 		in.Source, in.Provider, in.Backend, in.Kind, in.State, boolInt(in.HealthOK),
 		in.Load, in.MemPct, in.SessionsActive, in.SessionsMax, in.LeaseID,
-		in.InstanceID, now, payload)
+		in.InstanceID, updatedAt, payload)
 	if err != nil {
 		return ProviderStatus{}, fmt.Errorf("bridgedb: upsert provider status: %w", err)
 	}
@@ -1182,7 +1224,7 @@ func (s *Store) UpsertProviderStatus(ctx context.Context, in ProviderStatusInput
 		 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		in.Source, in.Provider, in.Backend, in.Kind, in.State, boolInt(in.HealthOK),
 		in.Load, in.MemPct, in.SessionsActive, in.SessionsMax, in.LeaseID,
-		in.InstanceID, now, payload); err != nil {
+		in.InstanceID, updatedAt, payload); err != nil {
 		return ProviderStatus{}, fmt.Errorf("bridgedb: append provider status history: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -1193,7 +1235,7 @@ func (s *Store) UpsertProviderStatus(ctx context.Context, in ProviderStatusInput
 		Kind: in.Kind, State: in.State, HealthOK: in.HealthOK, Load: in.Load,
 		MemPct: in.MemPct, SessionsActive: in.SessionsActive,
 		SessionsMax: in.SessionsMax, LeaseID: in.LeaseID,
-		InstanceID: in.InstanceID, UpdatedAt: now, PayloadJSON: payload,
+		InstanceID: in.InstanceID, UpdatedAt: updatedAt, PayloadJSON: payload,
 	}, nil
 }
 

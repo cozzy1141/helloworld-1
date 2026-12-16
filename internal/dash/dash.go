@@ -16,6 +16,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -26,6 +27,7 @@ import (
 
 	"github.com/stickland1101/bridge/internal/bridgedb"
 	"github.com/stickland1101/bridge/internal/client"
+	"github.com/stickland1101/bridge/internal/credevents"
 	"github.com/stickland1101/bridge/internal/enroll"
 	"github.com/stickland1101/bridge/internal/keepersnap"
 	"github.com/stickland1101/bridge/internal/lanequeue"
@@ -268,8 +270,15 @@ type Snapshot struct {
 	// Overview 是概览瓦片的聚合口径：覆盖全部池、隐藏排除、同 URL 别名去重、
 	// 探活失败标不完整；按池拆分之和恒等于总计（overview.go）。
 	Overview *OverviewSummary `json:"overview,omitempty"`
-	// SessionRegistry 是 sessions.jsonl 连接态归并出的 live session 对账结果。
+	// SessionRegistry 是 sessions.jsonl 连接态归并 + 转录增长并集出的
+	// live session 对账结果（按池拆分、UUID 去重）。
 	SessionRegistry *SessionRegistry `json:"session_registry,omitempty"`
+	// SessionTranscripts 是磁盘转录（.jsonl）live 统计。
+	SessionTranscripts *SessionTranscripts `json:"session_transcripts,omitempty"`
+	// CodegConnections 是 codeg 连接源（UUID 去重 + 转录兜底）。
+	CodegConnections *CodegConnections `json:"codeg_connections,omitempty"`
+	// SessionReconcile 是 registry / relay agents / codeg connections 三源对账。
+	SessionReconcile *SessionReconciliation `json:"session_reconcile,omitempty"`
 	// DataSources 是每个采集数据源的聚合信封（status/age/error/口径）；
 	// 期望清单独立于观测固定输出，缺失显式 no_data，读取失败显式 error。
 	DataSources []DataSourceEnvelope `json:"data_sources,omitempty"`
@@ -277,21 +286,27 @@ type Snapshot struct {
 
 // SchedState 是面板用的调度快照。
 type SchedState struct {
-	Mode           string        `json:"mode"`
-	PolicyPath     string        `json:"policy_path"`
-	LeasesPath     string        `json:"leases_path"`
-	CgroupPath     string        `json:"cgroup_path"`
-	WorkingMB      int64         `json:"working_mb"`
-	HighMB         int64         `json:"high_mb"`
-	MaxMB          int64         `json:"max_mb"`
-	HeadroomMB     int64         `json:"headroom_mb"`
-	MemAvailMB     int64         `json:"mem_avail_mb"`
-	PressureFull10 float64       `json:"pressure_full10"`
-	LocalCLI       int           `json:"local_cli"`
-	LocalAdapters  int           `json:"local_adapters"`
-	MaxLocalCLI    int           `json:"max_local_cli"`
-	MaxAdapters    int           `json:"max_local_adapters"`
-	Leases         []sched.Lease `json:"leases"`
+	Mode           string  `json:"mode"`
+	PolicyPath     string  `json:"policy_path"`
+	LeasesPath     string  `json:"leases_path"`
+	CgroupPath     string  `json:"cgroup_path"`
+	WorkingMB      int64   `json:"working_mb"`
+	HighMB         int64   `json:"high_mb"`
+	MaxMB          int64   `json:"max_mb"`
+	HeadroomMB     int64   `json:"headroom_mb"`
+	MemAvailMB     int64   `json:"mem_avail_mb"`
+	PressureFull10 float64 `json:"pressure_full10"`
+	LocalCLI       int     `json:"local_cli"`
+	LocalAdapters  int     `json:"local_adapters"`
+	MaxLocalCLI    int     `json:"max_local_cli"`
+	MaxAdapters    int     `json:"max_local_adapters"`
+	// AdaptersStatus/Err/Scope 显式标注进程数据源状态：ok、no_data、
+	// error 或 degraded；缺失/失败不当成真实 0。
+	AdaptersStatus string                 `json:"adapters_status,omitempty"`
+	AdaptersErr    string                 `json:"adapters_err,omitempty"`
+	AdaptersScope  string                 `json:"adapters_scope,omitempty"`
+	Admission      *sched.AdmissionStatus `json:"admission,omitempty"`
+	Leases         []sched.Lease          `json:"leases"`
 	// Affinities 是跨 codeg 重启的落点记忆（只读展示，身份字段已脱敏）。
 	Affinities   []sched.Affinity `json:"affinities"`
 	AffinityPath string           `json:"affinity_path"`
@@ -325,6 +340,13 @@ type Config struct {
 	// SessionEventsPath 会话生命周期事件文件（shim 写）。空表示不展示会话视图。
 	SessionEventsPath string
 	SessionEventsN    int // 读取的事件条数上限，<=0 用默认 500
+	// TranscriptsDir 是 codeg acp-transcripts 根目录（递归扫描每个 agent
+	// 子目录下的 .jsonl）。空则用 KeeperSnapshot.TranscriptsPath / 环境变量 /
+	// 默认 ~/.local/share/codeg/acp-transcripts。
+	TranscriptsDir       string
+	TranscriptStaleAfter time.Duration
+	// CodegAPI 可注入 codeg 连接源（单测用）。nil 时按本机环境发现。
+	CodegAPI sched.CodegConnectionAPI
 
 	// TasksPath 是 tasklog 的 JSONL（bridge exec / acp-remote 写）。
 	// 空表示不展示任务历史。
@@ -416,6 +438,10 @@ type Config struct {
 	CredsKeyFile string
 	// CredsAuditPath 是密钥库审计日志路径（空=<store>/audit.jsonl）。
 	CredsAuditPath string
+	// CredsDBPath 是统一凭据事件库路径（bridge.db；空=BRIDGE_DB/默认）。
+	// 凭据事件与当前态元数据写入 cred_events/cred_capabilities 表，
+	// audit.jsonl 仅保留为双写过渡（BRIDGE_CRED_AUDIT_JSONL=off 后停写）。
+	CredsDBPath string
 
 	// FirstFramePath 是首帧快照落盘路径。空表示不启用首帧旧值回填。
 	FirstFramePath string
@@ -460,6 +486,14 @@ type Collector struct {
 	syncMu sync.Mutex
 	stamps map[string]fileStamp
 
+	// schedMu 保护复用的 Manager。sched admission 校准节流状态保存在
+	// Manager->AdmissionLedger 内；若每轮 Refresh 新建 Manager，lastRefresh
+	// 每次都是零值，calibrate_interval_s 会失效并每次采集都打一条校准日志。
+	schedMu     sync.Mutex
+	schedMgr    *sched.Manager
+	schedUsage  func() sched.LocalUsage // 测试注入；nil 时用全机 /proc 口径
+	schedLogger *slog.Logger            // 测试注入；nil 时用 logx.Default()
+
 	// profiles 缓存每个执行端最近一次成功的 Health（含时间）。动态卡片
 	// 探活失败时用它保鲜画像——数值继续展示、标注“画像为 Ns 前”。
 	// 与 hist 的分工：hist/ring 是给传统卡片的趋势采样（SysInfo，落盘），
@@ -478,6 +512,10 @@ type Collector struct {
 	threePoolCachedAt time.Time
 	threePoolNow      func() time.Time
 	threePoolCollect  func() (*ThreePoolState, error)
+
+	// 凭据事件库共享写句柄（惰性打开；Open 失败时内部降级到本地 spool）。
+	credsSinkOnce sync.Once
+	credsSink     *credevents.Sink
 
 	// gate 是探活分级门（probe_tier.go）；nil 表示未启用分级。
 	gate *probeGate
@@ -582,25 +620,28 @@ func (c *Collector) Snapshot() Snapshot {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	out := Snapshot{
-		TS:              c.snap.TS,
-		Rev:             c.snap.Rev,
-		Version:         c.snap.Version,
-		HistoryErr:      c.snap.HistoryErr,
-		Queue:           c.snap.Queue,
-		EventsErr:       c.snap.EventsErr,
-		TasksErr:        c.snap.TasksErr,
-		TasksOn:         c.snap.TasksOn,
-		ExecQueue:       append([]taskqueue.Ticket{}, c.snap.ExecQueue...),
-		ExecQueueOn:     c.snap.ExecQueueOn,
-		ExecQueueErr:    c.snap.ExecQueueErr,
-		LaneQueueOn:     c.snap.LaneQueueOn,
-		LaneQueueErr:    c.snap.LaneQueueErr,
-		Sessions:        append([]sessionlog.Session{}, c.snap.Sessions...),
-		SessionRegistry: cloneSessionRegistry(c.snap.SessionRegistry),
-		DataSources:     copyDataSources(c.snap.DataSources),
-		Tasks:           append([]tasklog.Record{}, c.snap.Tasks...),
-		Failures:        append([]sessionlog.Event{}, c.snap.Failures...),
-		Backends:        make([]Backend, len(c.snap.Backends)),
+		TS:                 c.snap.TS,
+		Rev:                c.snap.Rev,
+		Version:            c.snap.Version,
+		HistoryErr:         c.snap.HistoryErr,
+		Queue:              c.snap.Queue,
+		EventsErr:          c.snap.EventsErr,
+		TasksErr:           c.snap.TasksErr,
+		TasksOn:            c.snap.TasksOn,
+		ExecQueue:          append([]taskqueue.Ticket{}, c.snap.ExecQueue...),
+		ExecQueueOn:        c.snap.ExecQueueOn,
+		ExecQueueErr:       c.snap.ExecQueueErr,
+		LaneQueueOn:        c.snap.LaneQueueOn,
+		LaneQueueErr:       c.snap.LaneQueueErr,
+		Sessions:           append([]sessionlog.Session{}, c.snap.Sessions...),
+		SessionRegistry:    cloneSessionRegistry(c.snap.SessionRegistry),
+		SessionTranscripts: cloneSessionTranscripts(c.snap.SessionTranscripts),
+		CodegConnections:   cloneCodegConnections(c.snap.CodegConnections),
+		SessionReconcile:   cloneSessionReconciliation(c.snap.SessionReconcile),
+		DataSources:        copyDataSources(c.snap.DataSources),
+		Tasks:              append([]tasklog.Record{}, c.snap.Tasks...),
+		Failures:           append([]sessionlog.Event{}, c.snap.Failures...),
+		Backends:           make([]Backend, len(c.snap.Backends)),
 	}
 	if c.snap.LaneQueue != nil {
 		lv := *c.snap.LaneQueue
@@ -696,6 +737,7 @@ func (c *Collector) Snapshot() Snapshot {
 		Providers:                c.snap.Providers,
 		CheckColabProviderSource: true,
 		DataSources:              c.snap.DataSources,
+		Reconcile:                c.snap.SessionReconcile,
 		Now:                      out.TS,
 	})
 	return out
@@ -933,6 +975,11 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 	out.Sessions = []sessionlog.Session{}
 	out.Failures = []sessionlog.Event{}
 	out.SessionRegistry = nil
+	out.SessionTranscripts = nil
+	out.CodegConnections = nil
+	out.SessionReconcile = nil
+	sidPool := map[string]string{}
+	var liveReg *SessionRegistry
 	if c.cfg.SessionEventsPath != "" {
 		n := c.cfg.SessionEventsN
 		if n <= 0 {
@@ -945,11 +992,58 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 			now := time.Now()
 			out.Sessions = sessionlog.BuildSessionsAt(events, now, sessionlog.ShimAlive)
 			out.Failures = sessionlog.FailureEvents(events)
-			reg := buildSessionRegistry(events, now, sessionlog.ShimAlive)
-			reg.Source = c.cfg.SessionEventsPath
-			out.SessionRegistry = reg
+			liveReg = buildSessionRegistry(events, now, sessionlog.ShimAlive)
+			liveReg.Source = c.cfg.SessionEventsPath
+			updated := fileUpdatedAt(c.cfg.SessionEventsPath)
+			if updated == 0 {
+				updated = out.TS
+			}
+			liveReg.UpdatedAt = updated
+			liveReg.AgeS = dataSourceAge(out.TS, updated)
+			for i := range events {
+				e := &events[i]
+				if e.Backend == "" {
+					continue
+				}
+				pool := overviewPoolOf(&Backend{Name: e.Backend, Provider: e.Backend, RuntimeKind: e.Backend})
+				for _, id := range []string{e.SID, e.Trace} {
+					if key := normalizeSessionID(id); key != "" {
+						sidPool[key] = pool
+					}
+				}
+			}
 		}
 	}
+	// 磁盘转录增长口径：与事件流并集（按 UUID 去重），只把 mtime 新鲜且
+	// 尾部不是 turn_end/仅 usage_update 的 .jsonl 当 live；写不进去/缺失
+	// 显示 No Data/Error，不静默当 0。
+	staleAfter := c.cfg.TranscriptStaleAfter
+	if staleAfter <= 0 {
+		staleAfter = transcriptFreshAfter
+	}
+	staleIDs := map[string]bool{}
+	if liveReg != nil {
+		for _, sid := range liveReg.StaleSIDs {
+			if key := normalizeSessionID(sid); key != "" {
+				staleIDs[key] = true
+			}
+		}
+	}
+	tr := scanTranscriptSessions(c.transcriptDir(), time.Unix(out.TS, 0), staleAfter, sidPool, staleIDs)
+	out.SessionTranscripts = tr
+	liveReg = mergeTranscriptsIntoRegistry(liveReg, tr, out.TS)
+	if liveReg != nil {
+		if liveReg.Source == "" {
+			liveReg.Source = c.transcriptDir()
+		}
+		if liveReg.UpdatedAt == 0 {
+			liveReg.UpdatedAt = out.TS
+		}
+		liveReg.AgeS = dataSourceAge(out.TS, liveReg.UpdatedAt)
+	}
+	out.SessionRegistry = liveReg
+	out.CodegConnections = collectCodegConnections(ctx, c.cfg.CodegAPI, tr, out.TS)
+	out.SessionReconcile = buildSessionReconciliation(liveReg, tr, relayState, out.CodegConnections, out.TS)
 
 	// trace 级任务历史：bridge exec / acp-remote 每 10s 内写入 start/end。
 	out.Tasks = []tasklog.Record{}
@@ -1183,6 +1277,12 @@ func (c *Collector) Handler(authSpec string) http.Handler {
 			c.handleExecutorImport(w, r)
 		case strings.HasSuffix(p, "/api/agents"):
 			c.handleAgents(w, r)
+		case strings.HasSuffix(p, "/api/creds/audit"):
+			c.handleCredsAudit(w, r)
+		case strings.HasSuffix(p, "/api/creds/denials"):
+			c.handleCredsDenials(w, r)
+		case strings.HasSuffix(p, "/api/creds/renewals"):
+			c.handleCredsRenewals(w, r)
 		case strings.HasSuffix(p, "/api/creds"):
 			c.handleCreds(w, r)
 		case strings.HasSuffix(p, "/api/failures"):
@@ -1416,7 +1516,27 @@ func (c *Collector) collectSched() *SchedState {
 	if err != nil {
 		pol = sched.DefaultPolicy()
 	}
-	mgr := sched.NewManager(pol, sched.OpenStore(c.cfg.LeasesPath))
+	c.schedMu.Lock()
+	defer c.schedMu.Unlock()
+	if c.schedMgr == nil {
+		mgr := sched.NewManager(pol, sched.OpenStore(c.cfg.LeasesPath))
+		// dash 以 pid:host 运行，/proc 看到宿主进程；按 cgroup 过滤会把
+		// codeg 容器里的 adapter 全部筛掉。面板展示用全机 /proc 口径，
+		// 并复用同一 Manager 以保持校准节流。
+		mgr.Usage = func() sched.LocalUsage {
+			if c.schedUsage != nil {
+				return c.schedUsage()
+			}
+			return sched.SnapshotLocalAllProcs(mgr.Policy.Local.CgroupPath)
+		}
+		c.schedMgr = mgr
+	} else {
+		c.schedMgr.Policy = pol
+	}
+	if c.schedLogger != nil {
+		c.schedMgr.AdmissionLedger().Logger = c.schedLogger
+	}
+	mgr := c.schedMgr
 	st := mgr.Status()
 	leases := st.Leases
 	if leases == nil {
@@ -1436,6 +1556,7 @@ func (c *Collector) collectSched() *SchedState {
 		affs[i].SessionID = ""
 		affs[i].Key = redactAffinityKey(affs[i].Key)
 	}
+	adm := st.Admission
 	return &SchedState{
 		Mode:           pol.Mode,
 		PolicyPath:     c.cfg.SchedPolicyPath,
@@ -1451,6 +1572,10 @@ func (c *Collector) collectSched() *SchedState {
 		LocalAdapters:  st.Usage.AdapterCount,
 		MaxLocalCLI:    pol.Local.MaxLocalCLI,
 		MaxAdapters:    pol.Local.MaxLocalAdapters,
+		AdaptersStatus: adm.AdaptersStatus,
+		AdaptersErr:    adm.AdaptersErr,
+		AdaptersScope:  adm.ScanFilter,
+		Admission:      &adm,
 		Leases:         leases,
 		Affinities:     affs,
 		AffinityPath:   st.AffinityPath,

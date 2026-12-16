@@ -1321,6 +1321,10 @@ func (g *GitRelay) auditAllow(cap *Capability, rt *gitRoute, scope string) *Deni
 		ev.GrantType = "standard"
 		ev.TargetRef = ""
 	}
+	ev.Repo = rt.repo
+	if rt.op == OpPush {
+		ev.Ref = scope
+	}
 	ev.Decision = "allow"
 	ev.Result = "ok"
 	ev.Detail = "repo=" + rt.repo + " endpoint=" + rt.tail
@@ -1349,6 +1353,9 @@ func (g *GitRelay) deny(w http.ResponseWriter, cap *Capability, d *Denial, r *ht
 	ev.Decision = "deny"
 	ev.Result = "denied"
 	ev.Code = string(d.Code)
+	if d.Op == OpPush {
+		ev.Ref = d.Scope
+	}
 	ev.Detail = "method=" + r.Method + " path=" + r.URL.Path
 	// An audit failure must not turn a denial into an allow.
 	_ = g.audit.Write(ev)
@@ -1366,6 +1373,7 @@ func eventFor(cap *Capability) Event {
 	ev.Lane = cap.Lane
 	ev.Backend = cap.Backend
 	ev.Lease = cap.Lease
+	ev.Repo = cap.Repo
 	ev.GrantType, ev.TargetRef = cap.auditGrants()
 	return ev
 }

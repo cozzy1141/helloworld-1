@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -224,6 +226,141 @@ func TestSharePathParsing(t *testing.T) {
 	}
 	if id, ok := shareSessionID("/api/share/s1"); !ok || id != "s1" {
 		t.Fatalf("share 解析异常: %q %v", id, ok)
+	}
+}
+
+// proxyAuth（TrustProxy + X-Forwarded-User）链下 share 端点必须同样 fail-closed：
+// 仅回环来源且转发用户被账号文件认可才可读；未认证/非回环伪造头 401、未知用户 403，
+// 响应体与响应头均不得泄露会话内容或下载头。
+func TestShareBundleProxyAuth401NoLeak(t *testing.T) {
+	col, _, dir := newTestCollector(t)
+	evPath := filepath.Join(dir, "sessions.jsonl")
+	events := "{\"ts\":1000,\"id\":\"s1\",\"kind\":\"START\"}\n" +
+		"{\"ts\":1001,\"id\":\"s1\",\"kind\":\"ROUTE\",\"backend\":\"agent-b\"}\n"
+	if err := os.WriteFile(evPath, []byte(events), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	col.cfg.SessionEventsPath = evPath
+	col.cfg.TrustProxy = true
+	col.Refresh(context.Background())
+	h := col.Handler("")
+	proxyReq := func(path, forwardedUser, remote string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.RemoteAddr = remote
+		if forwardedUser != "" {
+			req.Header.Set("X-Forwarded-User", forwardedUser)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+	leakMarkers := []string{"agent-b", `"events"`, `"session"`, "START", "ROUTE"}
+	for _, tc := range []struct{ path, user, remote string }{
+		{"/api/sessions/s1/share-bundle", "", "127.0.0.1:12345"},
+		{"/api/share/s1", "", "127.0.0.1:12345"},
+		{"/api/sessions/s1/share-bundle", "view", "192.0.2.1:12345"},
+		{"/api/share/s1", "view", "192.0.2.1:12345"},
+	} {
+		w := proxyReq(tc.path, tc.user, tc.remote)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("proxyAuth %s user=%q remote=%s 应 401, got %d: %s", tc.path, tc.user, tc.remote, w.Code, w.Body.String())
+		}
+		for _, m := range leakMarkers {
+			if strings.Contains(w.Body.String(), m) {
+				t.Fatalf("proxyAuth 401 泄露会话内容标记 %q: %s", m, w.Body.String())
+			}
+		}
+		if cd := w.Header().Get("Content-Disposition"); cd != "" {
+			t.Fatalf("proxyAuth 401 不应带下载头, got %q", cd)
+		}
+	}
+	for _, path := range []string{"/api/sessions/s1/share-bundle", "/api/share/s1"} {
+		w := proxyReq(path, "ghost", "127.0.0.1:12345")
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("proxyAuth 未知用户 %s 应 403, got %d: %s", path, w.Code, w.Body.String())
+		}
+		for _, m := range leakMarkers {
+			if strings.Contains(w.Body.String(), m) {
+				t.Fatalf("proxyAuth 403 泄露会话内容标记 %q: %s", m, w.Body.String())
+			}
+		}
+	}
+	for _, path := range []string{"/api/sessions/s1/share-bundle", "/api/share/s1"} {
+		w := proxyReq(path, "view", "127.0.0.1:12345")
+		if w.Code != http.StatusOK {
+			t.Fatalf("proxyAuth viewer %s 应 200, got %d: %s", path, w.Code, w.Body.String())
+		}
+	}
+}
+
+// 元数据端点同样只接受 GET，并保持 JSON/no-store 头；畸形 session 路径 404 不回显。
+func TestShareMetadataMethodAndCacheContract(t *testing.T) {
+	_, h := shareTestCollector(t)
+	w := doReq(h, http.MethodPost, "/api/share/s1", "admin", "apw", `{}`)
+	if w.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /api/share/s1 应 405, got %d: %s", w.Code, w.Body.String())
+	}
+	w = doReq(h, http.MethodGet, "/dash/api/share/s1", "view", "vpw", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("带前缀元数据应 200, got %d: %s", w.Code, w.Body.String())
+	}
+	if ct := w.Header().Get("Content-Type"); ct != "application/json; charset=utf-8" {
+		t.Fatalf("元数据 Content-Type 异常: %q", ct)
+	}
+	if cc := w.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("元数据 Cache-Control 异常: %q", cc)
+	}
+	if cd := w.Header().Get("Content-Disposition"); cd != "" {
+		t.Fatalf("元数据不应带下载头, got %q", cd)
+	}
+	w = doReq(h, http.MethodGet, "/api/sessions/share-bundle", "view", "vpw", "")
+	if w.Code != http.StatusNotFound || strings.Contains(w.Body.String(), "share-bundle") {
+		t.Fatalf("空 id 下载路径应 404 且不回显路径, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+// 路由层验证：含引号的会话 ID 经 URL 转义后可下载，Content-Disposition 文件名仍
+// 经过清洗，且元数据 bundle_url 对 ID 做路径转义。
+func TestShareBundleRouteFilenameSanitized(t *testing.T) {
+	col, _, dir := newTestCollector(t)
+	id := `a"b`
+	evPath := filepath.Join(dir, "sessions.jsonl")
+	quoted, err := json.Marshal(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := "{\"ts\":1000,\"id\":" + string(quoted) + ",\"kind\":\"START\"}\n"
+	if err := os.WriteFile(evPath, []byte(events), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	col.cfg.SessionEventsPath = evPath
+	col.Refresh(context.Background())
+	h := col.Handler("")
+	escaped := url.PathEscape(id)
+	w := doReq(h, http.MethodGet, "/api/sessions/"+escaped+"/share-bundle", "view", "vpw", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("转义 ID 下载应 200, got %d: %s", w.Code, w.Body.String())
+	}
+	if cd := w.Header().Get("Content-Disposition"); cd != `attachment; filename="share-bundle-a-b.json"` {
+		t.Fatalf("路由下载文件名未清洗: %q", cd)
+	}
+	w = doReq(h, http.MethodGet, "/api/share/"+escaped, "view", "vpw", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("转义 ID 元数据应 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		OK    bool `json:"ok"`
+		Share struct {
+			Filename  string `json:"filename"`
+			BundleURL string `json:"bundle_url"`
+		} `json:"share"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.OK || resp.Share.Filename != "share-bundle-a-b.json" ||
+		resp.Share.BundleURL != "api/sessions/"+escaped+"/share-bundle" {
+		t.Fatalf("转义 ID 元数据异常: %+v", resp.Share)
 	}
 }
 

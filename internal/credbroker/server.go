@@ -279,7 +279,8 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 	if err := s.Audit.Write(Event{
 		Actor: "acp-remote", Event: "cap.issue", TokenID: cap.ID,
 		Trace: cap.Trace, Session: cap.Session, Lane: cap.Lane,
-		Backend: cap.Backend, Lease: cap.Lease,
+		Backend: cap.Backend, Lease: cap.Lease, Repo: cap.Repo,
+		Kind: cap.KindOrDefault(), Entry: strings.Join(entries, ","),
 		Decision: "allow", Result: "ok",
 		GrantType: grantType, TargetRef: targetRef,
 		Detail: fmt.Sprintf("kind=%s repo=%s entries=%s grant_type=%s target_ref=%s ttl=%s",
@@ -319,15 +320,22 @@ func (s *Server) handleRenew(w http.ResponseWriter, r *http.Request) {
 		if errors.As(err, &d) {
 			code = string(d.Code)
 		}
-		_ = s.Audit.Write(Event{Actor: "acp-remote", Event: "cap.renew", Decision: "deny",
-			Result: "denied", Code: code, Detail: err.Error()})
+		ev := Event{Actor: "acp-remote", Event: "cap.renew", Decision: "deny",
+			Result: "denied", Code: code, Detail: err.Error()}
+		if c, lerr := s.Store.Lookup(req.Token); lerr == nil && c != nil {
+			ev.Kind = c.KindOrDefault()
+			ev.Trace, ev.Session, ev.Lane = c.Trace, c.Session, c.Lane
+			ev.Backend, ev.Lease, ev.Repo = c.Backend, c.Lease, c.Repo
+		}
+		_ = s.Audit.Write(ev)
 		http.Error(w, err.Error(), http.StatusForbidden)
 		return
 	}
 	grantType, targetRef := cap.auditGrants()
 	if err := s.Audit.Write(Event{
 		Actor: "acp-remote", Event: "cap.renew", TokenID: cap.ID, Trace: cap.Trace,
-		Lease: cap.Lease, Decision: "allow", Result: "ok",
+		Session: cap.Session, Lane: cap.Lane, Backend: cap.Backend, Lease: cap.Lease,
+		Repo: cap.Repo, Kind: cap.KindOrDefault(), Decision: "allow", Result: "ok",
 		GrantType: grantType, TargetRef: targetRef,
 		Detail: fmt.Sprintf("renew_count=%d expires_at=%s", cap.RenewCount, cap.ExpiresAt.Format(time.RFC3339)),
 	}); err != nil {
@@ -364,7 +372,8 @@ func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = s.Audit.Write(Event{Actor: "admin", Event: "cap.revoke", TokenID: cap.ID,
-			Trace: cap.Trace, Lease: cap.Lease, Decision: "allow", Result: "ok",
+			Trace: cap.Trace, Session: cap.Session, Lane: cap.Lane, Lease: cap.Lease,
+			Repo: cap.Repo, Kind: cap.KindOrDefault(), Decision: "allow", Result: "ok",
 			Detail: "reason=" + reasonOr(req.Reason, "admin")})
 		writeJSON(w, http.StatusOK, map[string]any{"revoked": 1})
 	case req.Trace != "":

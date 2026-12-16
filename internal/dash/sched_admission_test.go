@@ -1,0 +1,142 @@
+package dash
+
+import (
+	"bytes"
+	"context"
+	"log/slog"
+	"strings"
+	"testing"
+
+	"github.com/stickland1101/bridge/internal/logx"
+	"github.com/stickland1101/bridge/internal/sched"
+)
+
+func captureDashLogger() (*slog.Logger, *bytes.Buffer) {
+	var buf bytes.Buffer
+	return logx.New(&buf, slog.LevelDebug), &buf
+}
+
+func newSchedAdmissionCollector(t *testing.T) (*Collector, string) {
+	t.Helper()
+	dir := t.TempDir()
+	policy, leases := writeSchedBase(t, dir)
+	writeFile(t, policy, `{"mode":"observe","plateau":{"calibrate_interval_s":15}}`)
+	cfg := Config{History: 5, SchedPolicyPath: policy, LeasesPath: leases}
+	isolateColabStatePaths(t, &cfg)
+	c := New(loadRouter(t, ""), cfg)
+	return c, dir
+}
+
+// 复用同一个 Manager：连续多次 Refresh 只应触发一次 15s 校准，且
+// adapters/ledger_mb 来自真实非零样本而不是 0。
+func TestCollectSchedReusesCalibrationAndNonZero(t *testing.T) {
+	c, _ := newSchedAdmissionCollector(t)
+	logger, buf := captureDashLogger()
+	c.schedLogger = logger
+	calls := 0
+	c.schedUsage = func() sched.LocalUsage {
+		calls++
+		return sched.LocalUsage{
+			MemAvailMB:   1200,
+			ScanFilter:   "全机（测试）",
+			AdapterCount: 1,
+			Adapters: []sched.AdapterProc{
+				{PID: 4242, StartTicks: 7, AgeS: 20, RSSMB: 90},
+			},
+		}
+	}
+	for i := 0; i < 3; i++ {
+		c.Refresh(context.Background())
+		if i == 0 {
+			first := c.Snapshot().Sched
+			if first == nil || first.LocalAdapters != 1 || first.AdaptersStatus != "ok" ||
+				first.AdaptersScope != "全机（测试）" || first.Admission == nil ||
+				first.Admission.LedgerMB != 90 {
+				t.Fatalf("首轮调度账本应为非零实测 90: %+v", first)
+			}
+		}
+	}
+	if calls != 3 {
+		t.Fatalf("三轮 Refresh 应调用 usage 3 次，实际 %d", calls)
+	}
+	snap := c.Snapshot()
+	st := snap.Sched
+	if st == nil || st.LocalAdapters != 1 || st.AdaptersStatus != "ok" ||
+		st.AdaptersScope != "全机（测试）" || st.Admission == nil || st.Admission.LedgerMB <= 0 {
+		t.Fatalf("调度账本应非零且数据源 ok: %+v", st)
+	}
+	if st.LocalCLI != 0 || st.Admission.MemStatus != "ok" {
+		t.Fatalf("无用源字段不符: %+v", st)
+	}
+	if got := strings.Count(buf.String(), `"event":"sched_admission_calibrate"`); got != 1 {
+		t.Fatalf("3 轮 Refresh 应只校准 1 次，实际 %d 次:\n%s", got, buf.String())
+	}
+	line := buf.String()
+	for _, want := range []string{
+		`"interval_s":15`, `"adapters":1`, `"ledger_mb":90`,
+		`"source_status":"ok"`, `"source":"proc"`,
+	} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("校准日志缺少 %s: %s", want, line)
+		}
+	}
+}
+
+// 缺省路径必须接全机 /proc（pid:host），而不是 dash 容器自己的 cgroup。
+func TestCollectSchedDefaultSourceIsHostWide(t *testing.T) {
+	c, _ := newSchedAdmissionCollector(t)
+	logger, _ := captureDashLogger()
+	c.schedLogger = logger
+	c.Refresh(context.Background())
+	st := c.Snapshot().Sched
+	if st == nil {
+		t.Fatal("sched 未采集")
+	}
+	if st.AdaptersScope != "全机（面板宿主口径）" || st.AdaptersStatus != "ok" {
+		t.Fatalf("默认 adapter 源应为全机 /proc: scope=%q status=%q err=%q",
+			st.AdaptersScope, st.AdaptersStatus, st.AdaptersErr)
+	}
+	if st.Admission == nil || st.Admission.AdaptersStatus != "ok" || st.Admission.MemStatus != "ok" {
+		t.Fatalf("admission 源状态不符: %+v", st.Admission)
+	}
+	env := envelopeBySource(t, c.Snapshot().DataSources, "sched_adapters")
+	if env.Status != DataSourceStatusOK || !env.Observed || !strings.Contains(env.Scope, "全机") {
+		t.Fatalf("sched_adapters 信封应为 ok 且带全机口径: %+v", env)
+	}
+}
+
+// 扫描失败/内存未知时显式 Error/No Data，不把缺失伪装成真实 0。
+func TestCollectSchedExplicitDegradation(t *testing.T) {
+	c, _ := newSchedAdmissionCollector(t)
+	logger, buf := captureDashLogger()
+	c.schedLogger = logger
+	c.schedUsage = func() sched.LocalUsage {
+		return sched.LocalUsage{ScanFailed: true, ScanErr: "proc unavailable"}
+	}
+	c.Refresh(context.Background())
+	st := c.Snapshot().Sched
+	if st == nil {
+		t.Fatal("sched 未采集")
+	}
+	if st.LocalAdapters != 0 || st.AdaptersStatus != "error" ||
+		!strings.Contains(st.AdaptersErr, "proc unavailable") {
+		t.Fatalf("扫描失败应显式 error: %+v", st)
+	}
+	if st.Admission == nil || st.Admission.AdaptersStatus != "error" ||
+		st.Admission.MemStatus != "no_data" || st.Admission.ProjectedMB != -1 {
+		t.Fatalf("admission 降级状态不符: %+v", st.Admission)
+	}
+	line := buf.String()
+	for _, want := range []string{
+		`"fallback":"book"`, `"source_status":"error"`,
+		`"mem_status":"no_data"`, `"interval_s":15`,
+	} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("降级日志缺少 %s: %s", want, line)
+		}
+	}
+	env := envelopeBySource(t, c.Snapshot().DataSources, "sched_adapters")
+	if env.Status != DataSourceStatusError || !strings.Contains(env.Error, "proc unavailable") {
+		t.Fatalf("sched_adapters 扫描失败应显式 error: %+v", env)
+	}
+}

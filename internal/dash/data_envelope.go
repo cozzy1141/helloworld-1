@@ -228,16 +228,48 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 		expected := strings.TrimSpace(c.cfg.SessionEventsPath) != ""
 		observed := out.SessionRegistry != nil && out.SessionRegistry.Known
 		detail := "未配置会话事件文件"
+		updated := int64(0)
 		if expected {
 			detail = "事件文件不存在: " + c.cfg.SessionEventsPath
 			if out.SessionRegistry != nil {
-				detail = fmt.Sprintf("live=%d stale=%d", out.SessionRegistry.Live, out.SessionRegistry.Stale)
+				updated = out.SessionRegistry.UpdatedAt
+				detail = fmt.Sprintf("live=%d event_live=%d transcript_live=%d transcript_added=%d overlap=%d stale=%d",
+					out.SessionRegistry.Live, out.SessionRegistry.EventLive,
+					out.SessionRegistry.TranscriptLive, out.SessionRegistry.TranscriptAdded,
+					out.SessionRegistry.TranscriptOverlap, out.SessionRegistry.Stale)
 			}
 		}
 		appendEnv(fileSourceEnvelope(
 			"session_registry", "会话 registry", overviewSessionScope,
 			c.cfg.SessionEventsPath, expected, now, out.EventsErr, observed,
-			0, detail,
+			updated, detail,
+		))
+	}
+
+	// 3b. 磁盘转录增长（codeg acp-transcripts）：缺失/不可读显式 No Data/Error，
+	// 归档 .jsonl.gz 只计 archive_skipped，永不作为 live。
+	{
+		tr := out.SessionTranscripts
+		observed := tr != nil && tr.Known
+		var err error
+		updated := int64(0)
+		detail := "未扫描转录"
+		scope := "codeg acp-transcripts 磁盘转录（递归 .jsonl；按会话 UUID/文件名去重；mtime 新鲜且尾部非 turn_end/仅 usage_update；.jsonl.gz 归档永不计数）"
+		if tr != nil {
+			updated = tr.UpdatedAt
+			if tr.Scope != "" {
+				scope = tr.Scope
+			}
+			if tr.Detail != "" {
+				detail = tr.Detail
+			}
+			if tr.Status == DataSourceStatusError {
+				err = errors.New(tr.Error)
+			}
+		}
+		appendEnv(newDataSourceEnvelope(
+			"session_transcripts", "会话转录增长", scope,
+			true, observed, updated, now, err, detail,
 		))
 	}
 
@@ -259,6 +291,51 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 		appendEnv(newDataSourceEnvelope(
 			"sched", "调度", "sched 策略 + 租约 + 本地水位只读快照",
 			expected, observed, updated, now, nil, detail,
+		))
+
+		// 4b. 本地进程/adapter 扫描源：dash 以 pid:host 读宿主 /proc，
+		// 不能把“扫描失败/未接通”伪装成真实的 local_adapters=0。
+		scope := "全机 /proc（面板宿主口径）"
+		adaptersStatus := ""
+		adaptersErr := ""
+		adaptersN := 0
+		if schedState != nil {
+			if schedState.AdaptersScope != "" {
+				scope = schedState.AdaptersScope
+			}
+			adaptersStatus = schedState.AdaptersStatus
+			adaptersErr = schedState.AdaptersErr
+			adaptersN = schedState.LocalAdapters
+		}
+		adaptersDetail := fmt.Sprintf("status=%s adapters=%d scope=%s",
+			adaptersStatus, adaptersN, scope)
+		var adaptersObserved bool
+		var adaptersErrObj error
+		switch adaptersStatus {
+		case "ok", "degraded":
+			adaptersObserved = true
+			if adaptersStatus == "degraded" {
+				if adaptersErr == "" {
+					adaptersErr = "进程扫描降级"
+				}
+				adaptersErrObj = errors.New(adaptersErr)
+			}
+		case "error":
+			if adaptersErr == "" {
+				adaptersErr = "进程扫描失败"
+			}
+			adaptersErrObj = errors.New(adaptersErr)
+		case "no_data":
+			adaptersDetail += "（数据源未接通/无数据）"
+		default:
+			if schedState == nil {
+				adaptersStatus = "no_data"
+				adaptersDetail = "调度状态不可用"
+			}
+		}
+		appendEnv(newDataSourceEnvelope(
+			"sched_adapters", "调度进程/adapter 扫描", scope,
+			true, adaptersObserved, now, now, adaptersErrObj, adaptersDetail,
 		))
 	}
 
@@ -287,6 +364,33 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 		appendEnv(newDataSourceEnvelope(
 			"relay", "Relay", "relay 控制文件（期望）与状态文件（实际）合并视图；缺失/过期显式标记",
 			expected, observed, updated, now, err, detail,
+		))
+	}
+
+	// 5b. codeg 连接源（三源对账之一）。不可用/未配置=no_data，报错=error，
+	// 不把缺失的连接列表当成 0 条连接。
+	{
+		cg := out.CodegConnections
+		observed := cg != nil && cg.Known
+		var err error
+		updated := int64(0)
+		detail := "未采集 codeg 连接源"
+		scope := "codeg /api/acp_list_connections（按连接 UUID 去重）+ 新鲜转录 UUID 兜底；与 registry/relay 只对账不相加"
+		if cg != nil {
+			updated = cg.UpdatedAt
+			if cg.Scope != "" {
+				scope = cg.Scope
+			}
+			if cg.Detail != "" {
+				detail = cg.Detail
+			}
+			if cg.Status == DataSourceStatusError {
+				err = errors.New(cg.Error)
+			}
+		}
+		appendEnv(newDataSourceEnvelope(
+			"codeg_connections", "Codeg 连接", scope,
+			true, observed, updated, now, err, detail,
 		))
 	}
 

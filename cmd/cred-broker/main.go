@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/stickland1101/bridge/internal/credbroker"
+	"github.com/stickland1101/bridge/internal/credevents"
 	"github.com/stickland1101/bridge/internal/memtune"
 )
 
@@ -73,6 +74,25 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Unified credential event/current-state store (cred_events and
+	// cred_capabilities in bridge.db). Open never fails broker startup: if the
+	// database is unavailable the sink buffers rows in a local 0600 spool and
+	// replays them when a writable DB peer appears.
+	credSink := credevents.OpenSink(credevents.Options{})
+	defer credSink.Close()
+	audit.SetSink(credevents.NewBrokerAuditSink(credSink))
+	store.SetCapabilitySink(credevents.NewBrokerCapabilitySink(credSink))
+	// JSONL remains a dual-write transition until operators flip dash to read
+	// the unified DB and set BRIDGE_CRED_AUDIT_JSONL=off.
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("BRIDGE_CRED_AUDIT_JSONL"))); v == "off" || v == "0" || v == "false" || v == "no" {
+		audit.SetFileEnabled(false)
+		log.Printf("cred-broker: legacy audit.jsonl disabled; unified cred_events is authoritative")
+	}
+	if err := store.SyncCapabilities(); err != nil {
+		log.Printf("cred-broker: capability unified-db sync deferred to spool: %v", err)
+	}
+	log.Printf("cred-broker: unified cred events sink %v", credSink.Health())
+
 	entries := cfg.EntryMap()
 	srv := credbroker.NewServer(store, audit, entries)
 	if cfg.BundlePush {
@@ -96,6 +116,7 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	credSink.StartReplay(ctx, 15*time.Second)
 
 	// Encrypted entry keystore (opt-in). When off, nothing below changes: no key
 	// file is read, no keys.json is created, key_ref entries were already

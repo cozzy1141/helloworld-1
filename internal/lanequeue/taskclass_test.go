@@ -240,8 +240,10 @@ func TestLegacyV1MigrationAndReadOnlyCompat(t *testing.T) {
 	if err := store.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key='schema_version'`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != "2" {
-		t.Fatalf("schema_version = %q, want 2", version)
+	// Merged schema: v2 task-metadata migration plus v3 env-tier migration
+	// (backtest env separation) top out at version 3 (never downgraded).
+	if version != "3" {
+		t.Fatalf("schema_version = %q, want 3", version)
 	}
 	old, err := store.Get(ctx, "dispatch-legacy")
 	if err != nil {

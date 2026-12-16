@@ -20,7 +20,7 @@ func clearDBEnv(t *testing.T) {
 
 func TestPhase1ConfigSwitchesDefaultOffAndPrecedence(t *testing.T) {
 	clearDBEnv(t)
-	for _, d := range []string{"lane_queue", "relay", "dash"} {
+	for _, d := range []string{"lane_queue", "relay", "dash", "provider_status"} {
 		if EnabledFor(d) || WriteEnabledFor(d) || ReadRequestedFor(d) {
 			t.Fatalf("default %s must be disabled", d)
 		}
@@ -79,8 +79,8 @@ func TestPhase1ConfigSwitchesDefaultOffAndPrecedence(t *testing.T) {
 
 	t.Setenv(ReadEnv, "")
 	t.Setenv(EnableEnv, "all")
-	if !EnabledFor("lane_queue") || !EnabledFor("relay") {
-		t.Fatal("all should enable both domains")
+	if !EnabledFor("lane_queue") || !EnabledFor("relay") || !EnabledFor("provider_status") {
+		t.Fatal("all should enable all domains")
 	}
 	t.Setenv(EnableEnv, "")
 	t.Setenv(DualWriteEnv, "1")
@@ -172,7 +172,7 @@ func TestNewerSchemaDegradesReadersAndWriters(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := w.db.Exec(`INSERT INTO schema_migrations(version,name,checksum,applied_at,applied_by)
-		VALUES(2,'future_migration','deadbeef',1,'test')`); err != nil {
+		VALUES((SELECT MAX(version)+1 FROM schema_migrations),'future_migration','deadbeef',1,'test')`); err != nil {
 		t.Fatal(err)
 	}
 	_ = w.Close()
@@ -182,7 +182,7 @@ func TestNewerSchemaDegradesReadersAndWriters(t *testing.T) {
 		t.Fatalf("newer read-only open should succeed degraded: %v", err)
 	}
 	h := ro.Health(context.Background())
-	if h.Status != "degraded" || h.DegradedReason != "schema_newer" || h.SchemaVersion != 2 {
+	if h.Status != "degraded" || h.DegradedReason != "schema_newer" || h.SchemaVersion != CurrentSchemaVersion+1 {
 		t.Fatalf("health=%+v", h)
 	}
 	if _, err := ro.UpsertLaneTicket(context.Background(), LaneTicket{TicketID: "x", DispatchID: "x", State: "queued"}); err == nil {

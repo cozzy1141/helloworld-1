@@ -21,7 +21,7 @@ REGRESS_ENV := $(TEST_ENV) RELAY_PORT=$(RELAY_PORT) BACKEND_PORT=$(BACKEND_PORT)
 	docker-smoke docker-smoke-lane docker-smoke-control-cred \
 	lint vuln dist specs sec-check test-lane-notify test-lane-image test-control-image test-transcript-retention \
 	test-mcp-relay-override test-provider-status-retention test-disk-memory-governance \
-	test-relay-streamdrop-backtest \
+	test-relay-streamdrop-backtest test-wip-checkpoint \
 	windows-dist
 
 all: build
@@ -46,6 +46,11 @@ test:
 # lane 收件箱：lane_notify 工具 + 参考读者的单测（不需要控制面）
 test-lane-notify:
 	python3 deploy/test_lane_notify_inbox.py
+
+# WIP checkpoint 任务书模板校验（≤15min 推送/等价持久化 + 恢复步骤）。
+test-wip-checkpoint:
+	python3 scripts/validate-wip-checkpoint-template.py docs/executor-guides/wip-checkpoint-template.md
+	python3 tests/test_wip_checkpoint_template.py
 
 # 转录保留治理：活跃不碰/双判稳定/过期 gzip/dry-run 零写/配置回退（docs/transcript-retention.md）。
 test-transcript-retention:
