@@ -44,6 +44,48 @@ func TestExampleConfigHasCNBKeystoreEntry(t *testing.T) {
 	}
 }
 
+// The deploy lease template is the in-repo declaration copy. Every shipped
+// git grant must keep the lane-prefix allow set from DefaultGrants and the
+// keystore default: fix/*, feat/*, investigate/*. Integration refs (beta,
+// crawl/*) are allowed only with explicit allow_integration; protected
+// main/master refs must never appear in this template.
+func TestExampleLeaseGrantsKeepRefAllowSync(t *testing.T) {
+	path := filepath.Join("..", "..", "deploy", "cred-lease.spec.example.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read lease example: %v", err)
+	}
+	var spec struct {
+		Grants []struct {
+			Entry    string   `json:"entry"`
+			RefAllow []string `json:"ref_allow"`
+		} `json:"grants"`
+	}
+	if err := json.Unmarshal(raw, &spec); err != nil {
+		t.Fatalf("parse lease example: %v", err)
+	}
+	if len(spec.Grants) == 0 {
+		t.Fatal("lease example has no grants")
+	}
+	want := DefaultGrants("git/github")[0].RefAllow
+	for _, g := range spec.Grants {
+		have := make(map[string]bool, len(g.RefAllow))
+		for _, ref := range g.RefAllow {
+			have[ref] = true
+		}
+		for _, ref := range want {
+			if !have[ref] {
+				t.Errorf("lease example grant %q RefAllow = %v, missing DefaultGrants lane prefix %q", g.Entry, g.RefAllow, ref)
+			}
+		}
+		for _, protected := range []string{"refs/heads/main", "refs/heads/master"} {
+			if have[protected] {
+				t.Errorf("lease example grant %q RefAllow = %v, must not include protected ref %q", g.Entry, g.RefAllow, protected)
+			}
+		}
+	}
+}
+
 func TestExampleLeaseGrantNamesCNBEntry(t *testing.T) {
 	path := filepath.Join("..", "..", "deploy", "cred-lease.spec.example.json")
 	raw, err := os.ReadFile(path)
