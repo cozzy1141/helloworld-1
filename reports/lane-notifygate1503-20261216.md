@@ -92,18 +92,47 @@ done 门）；篡改用例改为断言 writer 拒写 + 手工存量文件被读�
 - CLI 冒烟：临时 inbox 下 backfill 首写 `dedup=false`、重写（大写 sha）
   `dedup=true` 同文件、坏 commit exit 2，扫描判 `done`。
 
+## 复核补充（第二会话，2026-12-16T07:29Z）
+
+本 lane 存在同任务重复派发：另一 pi 会话（07:23:42 启动）与本会话
+（07:24:07 启动）被分配同一 `lane_id`、同一隔离目录
+`/tmp/lane-lane-notifygate1503/repo`、同一 fix 分支，且先行者已完成实现、
+推送 `4dfa26c` 并写 `done`（inbox seq 5）。本会话发现时共享仓文件正被
+对方修改（07:25 本会话未编辑时 `git status` 已现修改），遂未写共享仓，
+转入会话唯一克隆 `/tmp/lane-lane-notifygate1503/repo-afa3/clone` 独立
+复核：不 force 覆盖对方 head、不重复实现，在其 head 上快进补记本节。
+
+独立复核结果（在其 head `4dfa26c` 上重跑，非引用先行者结论）：
+
+- `python3 deploy/test_lane_notify_inbox.py`：19 tests OK（含新增的
+  缺字段拒写/合法落盘/同 commit 去重/补写接口/存量降级）。
+- `python3 deploy/test_codeg_mcp_workspace_socket.py`：28 tests OK；
+  `python3 deploy/test_mcp_relay_override_persist.py`：17 tests OK。
+- `go test ./cmd/acp-remote/ -run 'LaneNotify|RewriteSessionLoad|RunTakeover' -count=1` OK；
+  `go build ./...` exit 0（本次未改 Go）。
+- CLI 冒烟（临时 inbox）：`--backfill-done` 首写 `dedup=false`、同 commit
+  （大写 sha）重写 `dedup=true` 同 seq、坏 commit exit 2 且不落盘，
+  扫描判 `done`，仅一份 done 文件。
+
 ## 新问题
 
-无（未决阻塞性新问题）。
-
-存量观察（非本次引入、不阻塞）：docs §9 的 acp-remote marker tap 仍未实现，
-即「lane 忘了调工具」时仍靠本补写路径兜底；自动 tap 需先有可信 lane 身份
-来源，留作单独 lane，本 lane 不越界。
+1. **同 lane 重复派发并发同仓（已协调处理，无未决阻塞）**：现象见上
+   「复核补充」；影响是共享 worktree 编辑/提交/push 竞态，后到会话若
+   force-push 会覆盖先到 head。证据：本会话 `lane_notify milestone`
+   seq 4（marker `LANE-NOTIFY-DONE-GATE-DUPSESSION`）已上报；两会话
+   `start` seq 1/2 先后抵达。建议 executor 段：派发侧为同 lane 重派
+   生成会话唯一子目录（如 `repo-<session 后缀>`，任务书示例路径不足
+   以隔离重复派发），后续会话 push 前必须 `ls-remote` 核分支 head，
+   已被先到会话推送时基于该 head 快进补缺、禁止 force。
+2. 存量观察（非本次引入、不阻塞）：docs §9 的 acp-remote marker tap
+   仍未实现，即「lane 忘了调工具」时仍靠本补写路径兜底；自动 tap 需
+   先有可信 lane 身份来源，留作单独 lane，本 lane 不越界。
 
 ## 边界
 
 只动 bridge 仓的 `deploy/{codeg-mcp-workspace.py,lane_inbox.py,
-test_lane_notify_inbox.py}`、`docs/lane-notify-inbox.md` 与本报告；
+test_lane_notify_inbox.py}`、`docs/lane-notify-inbox.md` 与本报告
+（第二会话补充提交仅改本报告）；
 未碰 colab-lab、未直推 main、未部署/重启/改配置。合入 beta 并重建
 mcp-relay/control 后由 keeper/supervisor 回测（旧控制面容器在回测前
 仍是无 done 门的 writer，补写 CLI 在控制面 repo 更新后即可用）。
