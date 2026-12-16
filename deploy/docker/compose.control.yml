@@ -79,6 +79,9 @@ services:
   relay:
     <<: *control-image
     container_name: bridge-relay
+    # 显式重复固定 user 1000:1000（anchor 已设；避免 relay 单服务被覆盖回镜像
+    # 默认 uid 10001 后读不了 0700 executors 策略目录而静默降级）。
+    user: "1000:1000"
     environment:
       HOME: /home/bridge
       # 18880 随 agent.json 删除已停用（2026-11-28 C6，线上只剩 18881）；恢复 agent.json 时改回 "18880,18881"。

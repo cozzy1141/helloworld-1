@@ -48,11 +48,23 @@ docker build --target executor --build-arg VERSION=2.0.0 -t bridge-executor:2.0.
 两个最终镜像都：
 
 - 静态二进制（`CGO_ENABLED=0`），运行时不依赖 Go/libc；
-- 以非 root 用户 `bridge`（uid/gid 10001）运行；
+- 以非 root 用户运行：`relay` 固定 `collin`（uid/gid 1000，与宿主策略/状态
+  目录属主一致），`executor` 固定 `bridge`（uid/gid 10001）；
 - 只读根文件系统可正常工作（`read_only: true`）；
 - 支持 `*_TOKEN_FILE`，可接 Docker secret；
 - 不包含 pi/claude/node/python，执行端镜像只提供 bridge 守护进程和基础工具
   （bash/git/ssh/curl），需要时自行扩展（见 §6）。
+
+> **2026-12-16 relay 重建事故（uid 10001 读不了策略目录）**：旧 relay 镜像默认
+> uid 是 10001，而宿主 `~/.config/bridge/executors` 是 `0700`（属主 collin
+> 1000）。直接重建后入口读策略目录失败，旧逻辑会静默退化为单后端，导致
+> 18881/19002-19005 全部消失。现在：Dockerfile `relay` 阶段默认
+> `USER 1000:1000` + `ENV HOME=/home/bridge`；`compose.relay.yml` 仍显式固定
+> `user: "1000:1000"`、`env_file: relay.env`、`HOME=/home/bridge`；
+> `compose.control.yml` 的 relay 也显式固定 `user: "1000:1000"`；
+> `entrypoint-relay.sh` 遇到不可读策略目录/文件直接报错退出，healthcheck
+> 也判不健康，不再静默降级。旧镜像手工 `docker run` 若仍漏掉
+> `--user 1000:1000` 会 fail-loud 而不是带病运行。
 
 ---
 
@@ -68,6 +80,11 @@ docker build --target executor --build-arg VERSION=2.0.0 -t bridge-executor:2.0.
 > bridge-relay 后 19002-19005 与 18881 全灭，colab 通道断了数小时。
 > 入口脚本现已在检测到合并策略时自动切到 -all，但部署仍应走
 > compose.control.yml，不要用本文件重建控制面的 relay。
+>
+> 2026-12-16 再次确认：若策略目录存在但当前 uid 不可读，入口与 healthcheck
+> 都必须 fail-loud；compose.relay.yml 已持久化 `user: "1000:1000"` +
+> `env_file: relay.env`，控制面脚本 `run-control-compose.sh` 强制读取
+> `deploy/docker/control.env`（`--env-file`），不再依赖临时命令行补丁。
 
 ### 2.1 启动
 

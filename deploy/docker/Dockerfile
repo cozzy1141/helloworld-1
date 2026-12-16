@@ -13,7 +13,9 @@
 #
 # 各最终阶段都：
 #   - 静态链接（CGO_ENABLED=0），运行时不依赖 libc/Go 工具链；
-#   - 以非 root 用户 (uid/gid 10001) 运行；
+#   - 以非 root 用户运行：relay 固定 collin(1000:1000) 以读宿主 0700 策略/
+#     状态目录（2026-12-16 事故）；executor/lane 为 bridge(10001)，control 为
+#     collin(1000)，a2a-server 为 bridge(10001)；
 #   - 入口脚本支持 *_TOKEN_FILE，便于用 Docker secret 注入密钥；
 #   - 不带 systemd：relay/serve 本身就是单进程，信号由 PID 1 直接处理。
 
@@ -75,16 +77,22 @@ LABEL org.opencontainers.image.title="bridge-relay" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.description="bridge reverse-tunnel relay (control plane)"
 
+# 2026-12-16 事故：旧镜像默认 uid 10001，读不了宿主 0700 的 executors 策略
+# 目录，入口又静默降级为单后端。镜像默认也固定为宿主属主 collin(1000:1000)，
+# 并把 HOME 写进镜像默认值；deploy scripts/compose 仍显式传 user 作为冗余。
 RUN apk add --no-cache ca-certificates tzdata \
-    && addgroup -g 10001 bridge \
-    && adduser -D -u 10001 -G bridge -h /home/bridge -s /sbin/nologin bridge
+    && addgroup -g 1000 collin \
+    && adduser -D -u 1000 -G collin -h /home/bridge -s /sbin/nologin collin \
+    && mkdir -p /home/bridge/.local/state \
+    && chown -R collin:collin /home/bridge
 
 COPY --from=build /out/bridge /usr/local/bin/bridge
 COPY deploy/docker/entrypoint-relay.sh /usr/local/bin/entrypoint
 COPY deploy/docker/healthcheck-relay.sh /usr/local/bin/healthcheck
 RUN chmod 0755 /usr/local/bin/bridge /usr/local/bin/entrypoint /usr/local/bin/healthcheck
 
-USER bridge
+ENV HOME=/home/bridge
+USER 1000:1000
 WORKDIR /home/bridge
 # 8780: 注册端点（执行端主动连）；19001: 默认后端端口（本机 shim 连）。
 EXPOSE 8780 19001

@@ -11,7 +11,8 @@
 #      dash-tasks / mcp-relay / transcript-sync / tunnel 进程。
 #   3. 注释掉 crontab 里 4 条 bridge keepalive（offload、mcp-bridge、ui-proxy、
 #      dash-tasks），colab-lab 的 harness keepalive 不动；先备份 crontab。
-#   4. 构建 bridge-control:local 镜像，docker compose up -d，自检端口。
+#   4. 构建 bridge-control:local 镜像，docker compose --env-file
+#      deploy/docker/control.env up -d（env 文件缺失则退出），自检端口。
 #
 # 回滚：
 #   sudo docker compose -f deploy/docker/compose.control.yml down
@@ -25,6 +26,18 @@ $SUDO -v
 STATE="$HOME/.local/state/bridge"
 mkdir -p "$STATE"
 log() { echo "[$(date '+%F %T')] $*"; }
+
+# compose 插值变量文件固定从 control.env 读取，避免漏掉镜像/版本后悄悄回到
+# 旧镜像或默认值（reports/cred-enable-reaudit-20261214.md 要求 mandatory）。
+ENV_FILE="${BRIDGE_CONTROL_ENV_FILE:-deploy/docker/control.env}"
+if [ ! -f "$ENV_FILE" ]; then
+  log "ERROR: 缺少 compose 变量文件 $ENV_FILE；先 cp deploy/docker/control.env.example $ENV_FILE && chmod 600 $ENV_FILE"
+  exit 2
+fi
+CONTROL_IMAGE=$(sed -n 's/^[[:space:]]*BRIDGE_CONTROL_IMAGE=//p' "$ENV_FILE" | tail -1)
+CONTROL_IMAGE="${CONTROL_IMAGE:-bridge-control:local}"
+CONTROL_VERSION=$(sed -n 's/^[[:space:]]*BRIDGE_VERSION=//p' "$ENV_FILE" | tail -1)
+CONTROL_VERSION="${CONTROL_VERSION:-dev}"
 
 log "=== 0. 当前会话（切之前先看一眼）==="
 ~/.local/bin/bridge sched leases 2>&1 | head -15 || true
@@ -63,15 +76,15 @@ crontab -l 2>/dev/null | sed \
   | crontab -
 crontab -l | grep -E "keepalive" || log "  no keepalive cron left (colab harness untouched above)"
 
-log "=== 3. 构建镜像并启动 ==="
+log "=== 3. 构建镜像并启动（--env-file $ENV_FILE）==="
 $SUDO docker build -f deploy/docker/Dockerfile --target control \
-  --build-arg VERSION="$(./bridge version 2>/dev/null | awk '{print $NF}' || echo dev)" \
-  -t bridge-control:local .
-$SUDO docker compose -f deploy/docker/compose.control.yml up -d
+  --build-arg VERSION="$CONTROL_VERSION" \
+  -t "$CONTROL_IMAGE" .
+$SUDO docker compose -f deploy/docker/compose.control.yml --env-file "$ENV_FILE" up -d
 
 log "=== 4. 自检 ==="
 sleep 10
-$SUDO docker compose -f deploy/docker/compose.control.yml ps
+$SUDO docker compose -f deploy/docker/compose.control.yml --env-file "$ENV_FILE" ps
 # 端口自检只看 C6 后仍应存在的组：18881/19002（agent 组 18880/19001 已随
 # agent.json 删除停用，2026-11-28 C6；显式恢复 agent 组时把它们加回本列表）。
 for p in 18990 18995 18771 8765 8767 18881 19002; do

@@ -136,13 +136,21 @@ docker compose -f deploy/docker/compose.control.yml up -d --no-deps dash-tasks
 
 ## 上线
 
+先确认 `deploy/docker/control.env` 存在（从 `control.env.example` 复制并
+`chmod 600`）；脚本会强制用 `docker compose --env-file deploy/docker/control.env`，
+缺失时直接退出，避免漏掉镜像/版本变量后回到默认旧镜像。
+
 ```bash
+cp deploy/docker/control.env.example deploy/docker/control.env
+chmod 600 deploy/docker/control.env
 bash deploy/docker/run-control-compose.sh
 ```
 
 它会先打 `bridge sched leases` 让你看一眼当前会话，停掉旧拉起源，注释掉
 4 条 bridge keepalive cron（colab-lab 的 harness 不动），构建镜像，`up -d`，
-最后自检 9 个端口 + 两个 health 端点。
+最后自检 9 个端口 + 两个 health 端点。relay 服务在 compose 中固定
+`user: "1000:1000"`（读宿主 0700 executors 策略目录）；若策略目录不可读，
+入口会直接失败退出且 healthcheck 报不健康，不会静默降级为单后端。
 
 **切的时机：** 隧道和 relay 重启会有约 30 秒的 MCP / relay 闪断，正在跑的
 会话的 MCP 调用会断一下。等主任务 Phase 4 验证完、没有活跃会话时再切，

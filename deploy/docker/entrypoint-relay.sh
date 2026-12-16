@@ -18,7 +18,47 @@ die() { log "ERROR: $*"; exit 1; }
 # 文件路径可由 RELAY_CONTROL / RELAY_STATUS 覆盖。合并模式下密钥走各策略
 # 的 token_file，不需要 RELAY_TOKEN。
 POLICY_DIR="${RELAY_POLICY_DIR:-/home/bridge/.config/bridge/executors}"
-if [ -d "$POLICY_DIR" ] && grep -rq '"relay"[[:space:]]*:[[:space:]]*[0-9]' "$POLICY_DIR"/*.json 2>/dev/null; then
+BIN="${BRIDGE_BIN:-/usr/local/bin/bridge}"
+
+# 2026-12-16 事故：镜像默认 uid 10001 读不了宿主 0700 策略目录，旧入口把
+# 目录访问错误吞掉（grep 2>/dev/null）后静默降级为单后端。只要策略目录
+# 存在/被显式指定，就必须可读且可遍历；文件不可读也必须立即失败退出，
+# 绝不能继续走下面的单后端分支。
+fail_policy_dir() {
+  uid=$(id -u 2>/dev/null || echo '?')
+  die "$*（policy_dir=$POLICY_DIR uid=$uid）；拒绝静默降级为单后端。合并部署请保持 user 1000:1000（compose.control.yml 已固定）"
+}
+
+merged=0
+if [ -d "$POLICY_DIR" ]; then
+  if [ ! -r "$POLICY_DIR" ] || [ ! -x "$POLICY_DIR" ] || ! ls -A "$POLICY_DIR" >/dev/null 2>&1; then
+    fail_policy_dir "strategy executors directory is unreadable"
+  fi
+  for f in "$POLICY_DIR"/*.json; do
+    [ -e "$f" ] || continue
+    if [ ! -f "$f" ] || [ ! -r "$f" ]; then
+      fail_policy_dir "policy file is unreadable: $f"
+    fi
+    if grep -q '"relay"[[:space:]]*:[[:space:]]*[0-9]' "$f"; then
+      merged=1
+      break
+    fi
+  done
+elif [ -e "$POLICY_DIR" ] || [ -L "$POLICY_DIR" ]; then
+  fail_policy_dir "RELAY_POLICY_DIR exists but is not a directory"
+else
+  # 不存在可以是合法的独立单后端部署；但父目录无权限时 [ -d ] 也会为假，
+  # 必须把权限错误与“真的不存在”区分开，避免又静默降级。
+  access_err=$(ls -ld "$POLICY_DIR" 2>&1 >/dev/null || true)
+  case "$access_err" in
+    *[Pp]ermission\ denied*) fail_policy_dir "cannot access policy directory: $access_err" ;;
+  esac
+  if [ -n "${RELAY_POLICY_DIR:-}" ]; then
+    fail_policy_dir "RELAY_POLICY_DIR is explicitly set but inaccessible: ${access_err:-no such directory}"
+  fi
+fi
+
+if [ "$merged" -eq 1 ]; then
   CONTROL="${RELAY_CONTROL:-/home/bridge/.local/state/bridge/relay-control.json}"
   STATUS="${RELAY_STATUS:-/home/bridge/.local/state/bridge/relay-status.json}"
   set -- executor relay -all -dir "$POLICY_DIR" -control "$CONTROL" -status "$STATUS"
@@ -26,7 +66,7 @@ if [ -d "$POLICY_DIR" ] && grep -rq '"relay"[[:space:]]*:[[:space:]]*[0-9]' "$PO
     set -- "$@" -max-conns "$RELAY_MAX_CONNS"
   fi
   log "merged policies found in $POLICY_DIR, starting executor relay -all"
-  exec /usr/local/bin/bridge "$@"
+  exec "$BIN" "$@"
 fi
 
 token="${RELAY_TOKEN:-}"
@@ -63,4 +103,4 @@ IFS=$old_ifs
 [ "$count" -gt 0 ] || die "RELAY_BACKENDS is empty"
 
 log "starting listen=$listen backends=$count max_conns=${RELAY_MAX_CONNS:-default} token_len=${#token}"
-exec /usr/local/bin/bridge "$@"
+exec "$BIN" "$@"
