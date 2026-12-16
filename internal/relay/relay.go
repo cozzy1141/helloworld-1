@@ -1678,15 +1678,14 @@ func (s *Server) ServeBackend(ln net.Listener, name string) {
 			return
 		}
 		backend := s.backendForListener(ln, name)
-		// 转发必须带 token + generation：在 accept 时快照当前持有者的凭证，
-		// handleConn 在 Open 流前原子比对；旧持有者的连接不得写回新隧道。
-		var f fence
-		s.mu.RLock()
-		if ag := s.agents[backend]; ag != nil {
-			f = ag.fence
-		}
-		s.mu.RUnlock()
-		go s.handleConn(conn, backend, f)
+		// 生产路径不快照 fence（传零凭证）：连接是控制面打到“后端名”端口的，
+		// 不是旧持有者写的回；accept 与 handleConn 之间若发生同名顶替，
+		// 快照凭证会被误判 stale 而 503（RELAY-STREAMDROP-BACKTEST-1433：
+		// gen=1 vs current=gen=2，现有 TestRelayDisconnectLogsLiveStreams
+		// 在重注册风暴后偶发同类 503 flake）。零凭证让 handleConn 在 Open
+		// 时原子采用当前持有者，与 agentForFence 既有的零凭证语义一致；
+		// 显式 fence 的严格拒绝仍只适用于直接调用 handleConn 的路径。
+		go s.handleConn(conn, backend, fence{})
 	}
 }
 
