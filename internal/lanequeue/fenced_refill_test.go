@@ -3,6 +3,8 @@ package lanequeue
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -137,9 +139,96 @@ func TestFencedRefillLatencyHarness(t *testing.T) {
 	if countDeferred == 0 {
 		t.Fatal("rate-limit path was not exercised")
 	}
+	checkRefillP95(t, "modeled", latencies)
+}
+
+// Optional 60s+ local pilot with real 30s windows, persistent SQLite, and
+// monotonic wall timing. Start/verify are in-process; no service is started.
+func TestFencedRefillWallClockPilot(t *testing.T) {
+	if os.Getenv("BRIDGE_TEST_WALL_REFILL") != "1" {
+		t.Skip("set BRIDGE_TEST_WALL_REFILL=1 for the real-time local pilot")
+	}
+	const batch, rounds = 12, 2
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	dir := t.TempDir()
+	s, err := Open(Options{Path: filepath.Join(dir, "queue.db"), LedgerPath: filepath.Join(dir, "dispatch.jsonl"), MaxDepth: batch * (rounds + 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var ids []string
+	for i := 0; i < batch*(rounds+1); i++ {
+		ids = append(ids, enqueueTest(t, s, fmt.Sprintf("wall-refill-%02d", i), 1).Ticket.TicketID)
+	}
+	var latencies []time.Duration
+	acceptBatch := func(round int, verified []time.Time) []DispatchStart {
+		t.Helper()
+		starts := make([]DispatchStart, batch)
+		for i := range starts {
+			start := claimStart(t, s, ids[round*batch+i], fmt.Sprintf("repo:refs/heads/lane-%d", i), fmt.Sprintf("root:%d", i))
+			acceptFresh(t, s, start)
+			if verified != nil {
+				// Measure after acknowledged commit, not the event's precommit timestamp.
+				latencies = append(latencies, time.Since(verified[i]))
+			}
+			if d, err := s.AcceptDispatchStart(ctx, start); err != nil || d != (DispatchStartDecision{}) {
+				t.Fatalf("replacement replay admitted a second start: %+v err=%v", d, err)
+			}
+			starts[i] = start
+		}
+		return starts
+	}
+	if err := s.RequestRefill(ctx, "initial pilot refill"); err != nil {
+		t.Fatal(err)
+	}
+	if d, err := s.ClaimRefillTrigger(ctx, time.Time{}, DefaultRefillRate); err != nil || !d.Triggered {
+		t.Fatalf("initial batch trigger: %+v err=%v", d, err)
+	}
+	active := acceptBatch(0, nil)
+	for round := 1; round <= rounds; round++ {
+		verified := make([]time.Time, batch)
+		for i, start := range active {
+			verify := verifyStartFunc(func(_ context.Context, got DispatchStart) (string, error) {
+				if got != start {
+					return "", ErrUnverifiedCompletion
+				}
+				verified[i] = time.Now()
+				return "receipt:" + start.DispatchID, nil
+			})
+			if _, err := s.SettleDispatchStart(ctx, start, verify); err != nil {
+				t.Fatal(err)
+			}
+		}
+		ticker := time.NewTicker(3 * time.Second)
+		due := false
+		for !due {
+			d, err := s.ClaimRefillTrigger(ctx, time.Time{}, DefaultRefillRate)
+			if err != nil || (!d.Triggered && (!d.Pending || !d.RateLimited)) {
+				ticker.Stop()
+				t.Fatalf("round %d lost refill: %+v err=%v", round, d, err)
+			}
+			due = d.Triggered
+			if !due {
+				select {
+				case <-ticker.C:
+				case <-ctx.Done():
+					ticker.Stop()
+					t.Fatalf("round %d missed acceptance: %v", round, ctx.Err())
+				}
+			}
+		}
+		ticker.Stop()
+		active = acceptBatch(round, verified)
+	}
+	checkRefillP95(t, "local wall-clock pilot", latencies)
+}
+
+func checkRefillP95(t *testing.T, label string, latencies []time.Duration) {
+	t.Helper()
 	slices.Sort(latencies)
 	p95 := latencies[(95*len(latencies)+99)/100-1] // nearest rank
-	t.Logf("modeled verified-done -> durable replacement acceptance: n=%d p95=%s max=%s", len(latencies), p95, latencies[len(latencies)-1])
+	t.Logf("%s verified-done -> durable replacement acceptance: n=%d p95=%s max=%s", label, len(latencies), p95, latencies[len(latencies)-1])
 	if p95 >= time.Minute {
 		t.Fatalf("p95=%s, want <60s", p95)
 	}
