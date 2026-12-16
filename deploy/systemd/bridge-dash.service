@@ -25,6 +25,11 @@ ExecStart=%h/.local/bin/bridge dash \
 # cron 最多空窗 60s 且挂了没人知道；Restart=always 立即重启且状态可查。
 Restart=always
 RestartSec=2
+# 第二部署内存护栏（user systemd 的 cgroup v2）：MemoryHigh 节流、MemoryMax 兜底。
+# 调整/回滚：systemctl --user edit bridge-dash 写 drop-in 覆盖，或删掉本节。
+MemoryAccounting=yes
+MemoryHigh=256M
+MemoryMax=384M
 # dash 只读 /proc 与本机状态文件，不需要特权。
 NoNewPrivileges=yes
 PrivateTmp=yes

@@ -474,12 +474,13 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleMetrics 返回进程内计数器快照（JSON，免签，仅 GET）。
+// handleMetrics 返回进程内计数器与内存快照（JSON，免签，仅 GET）。
 //
-// 免签取舍与 /v1/health 同款：只读计数器（会话数、回收数、探活数），
-// 不含 token、不含主机画像、不含任何写操作；执行端只跑在反向隧道上，
-// 调用方是同一内网的 relay/控制面。不要在这里加高基数标签或主机画像，
-// 否则免签的前提就不再成立。
+// 免签取舍与 /v1/health 同款：只读计数器（会话数、回收数、探活数）与
+// 当前进程的 Go runtime/cgroup 水位，不含 token、不含主机画像、不含任何
+// 写操作；执行端只跑在反向隧道上，调用方是同一内网的 relay/控制面。
+// 不要在这里加高基数标签或主机画像（cgroup 路径也不输出），否则免签的
+// 前提就不再成立。
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -499,6 +500,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		"reaps_zombie":        snap.ReapsZombie,
 		"reaps_remote_idle":   snap.ReapsRemoteIdle,
 		"relay_health_checks": snap.RelayHealthChecks,
+		"memory":              metrics.MemorySnapshot(),
 	})
 }
 

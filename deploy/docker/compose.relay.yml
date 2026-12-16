@@ -38,6 +38,8 @@ services:
       - "${RELAY_BIND:-0.0.0.0}:${RELAY_PUBLISH_PORT:-8780}:8780"
       - "127.0.0.1:${RELAY_BACKEND_PORT:-19001}:19001"
     read_only: true
+    # 第二部署 cgroup 内存护栏；覆盖变量放 .env 或 shell（不是 relay.env）。
+    mem_limit: "${BRIDGE_RELAY_MEM_LIMIT:-512m}"
     tmpfs:
       - /tmp
     cap_drop:

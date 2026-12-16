@@ -30,6 +30,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/stickland1101/bridge/internal/auth"
+	"github.com/stickland1101/bridge/internal/metrics"
 	"github.com/stickland1101/bridge/internal/tunnel"
 )
 
@@ -208,6 +209,7 @@ type Reject struct {
 // Server 持有已注册的执行端并负责转发。
 type Server struct {
 	cfg      Config
+	started  time.Time
 	enabled  atomic.Bool // 面板/控制文件可以停用一个 group；false 时拒绝新注册
 	allowed  map[string]bool
 	replay   *auth.ReplayCache
@@ -1072,6 +1074,7 @@ func New(cfg Config) *Server {
 	}
 	s := &Server{
 		cfg:           cfg,
+		started:       time.Now(),
 		allowed:       make(map[string]bool, len(cfg.Backends)),
 		replay:        auth.NewReplayCache(),
 		agents:        make(map[string]*agent),
@@ -1170,6 +1173,7 @@ func (s *Server) Handler() http.Handler {
 	})
 	mux.HandleFunc("/v1/agents", s.handleAgents)
 	mux.HandleFunc("/v1/health", s.handleHealth)
+	mux.HandleFunc("/metrics", s.handleMetrics)
 	return mux
 }
 
@@ -1505,6 +1509,29 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	s.mu.RUnlock()
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "role": "relay", "agents": n, "enabled": s.Enabled()})
+}
+
+// handleMetrics 返回 relay 进程内存与只读状态（JSON，免签，仅 GET）。
+//
+// 与 /v1/health 同一取舍：只读、无写操作、不含 token 与主机画像。
+// relay 是控制面常驻进程，抓这里的内存/cgroup 水位用于第二部署优化回测。
+func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	s.mu.RLock()
+	n := len(s.agents)
+	s.mu.RUnlock()
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"name":     "relay",
+		"uptime_s": int(time.Since(s.started).Seconds()),
+		"agents":   n,
+		"enabled":  s.Enabled(),
+		"memory":   metrics.MemorySnapshot(),
+	})
 }
 
 // ServeBackend 在 ln 上接受连接并转发给执行端，直到 ln 关闭。

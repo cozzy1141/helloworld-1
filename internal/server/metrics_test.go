@@ -48,10 +48,24 @@ func TestMetricsEndpoint(t *testing.T) {
 	}
 	for _, k := range []string{"sessions_current", "sessions_total", "reaps_queued",
 		"reaps_zombie", "reaps_remote_idle", "relay_health_checks",
-		"name", "uptime_s", "sessions", "max_sessions"} {
+		"name", "uptime_s", "sessions", "max_sessions", "memory"} {
 		if _, ok := m[k]; !ok {
 			t.Errorf("metrics 缺字段 %q: %v", k, m)
 		}
+	}
+	mem, ok := m["memory"].(map[string]any)
+	if !ok {
+		t.Fatalf("metrics.memory 不是对象: %v", m["memory"])
+	}
+	for _, k := range []string{"rss_mb", "heap_alloc_bytes", "gomemlimit_bytes",
+		"gogc_percent", "cgroup_readable", "cgroup_current_mb",
+		"cgroup_working_mb", "cgroup_high_mb", "cgroup_max_mb"} {
+		if _, ok := mem[k]; !ok {
+			t.Errorf("metrics.memory 缺字段 %q: %v", k, mem)
+		}
+	}
+	if _, ok := mem["cgroup_path"]; ok {
+		t.Errorf("metrics.memory 不应输出 cgroup_path: %v", mem)
 	}
 	if m["relay_health_checks"].(float64) < 1 {
 		t.Errorf("relay_health_checks 应 >= 1: %v", m)

@@ -64,7 +64,7 @@ $SUDO docker run -d --name bridge-relay \
   -v /home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw \
   --read-only --tmpfs /tmp \
   --cap-drop ALL --security-opt no-new-privileges:true \
-  --pids-limit 256 --stop-timeout 15 \
+  --pids-limit 256 --memory "${BRIDGE_RELAY_MEM_LIMIT:-512m}" --stop-timeout 15 \
   --health-cmd '/usr/local/bin/healthcheck' --health-interval 15s \
   --health-timeout 3s --health-retries 3 --health-start-period 5s \
   --entrypoint /usr/local/bin/bridge "$IMG" \
@@ -108,7 +108,7 @@ $SUDO docker run -d --name bridge-dash \
   ${DASH_LOG_MOUNTS[@]+"${DASH_LOG_MOUNTS[@]}"} \
   --read-only --tmpfs /tmp \
   --cap-drop ALL --security-opt no-new-privileges:true \
-  --pids-limit 256 --stop-timeout 15 \
+  --pids-limit 256 --memory "${BRIDGE_DASH_MEM_LIMIT:-512m}" --stop-timeout 15 \
   --entrypoint /usr/local/bin/bridge "$IMG" \
   dash -listen 127.0.0.1:8765 -interval ${BRIDGE_DASH_INTERVAL:-10} -history 90 -procs 12 \
     -state /home/bridge/.local/state/bridge/dash-history.jsonl \
