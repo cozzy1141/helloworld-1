@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -169,11 +170,69 @@ func TestInstallBrokerRemoteRewrite(t *testing.T) {
 	if strings.Contains(string(raw), "cbt_") {
 		t.Fatal("gitconfig contains a capability token")
 	}
-	if err := InstallBrokerRemoteRewrite(filepath.Join(t.TempDir(), "absent"), fakeBroker); err != nil {
-		t.Fatalf("missing file should be no-op: %v", err)
-	}
 	if err := InstallBrokerRemoteRewrite(path, "not a url"); err == nil {
 		t.Fatal("invalid broker URL should error")
+	}
+}
+
+// A fresh process in an initially missing HOME must see the persisted rules
+// without GIT_CONFIG_GLOBAL or per-command Git configuration.
+func TestInstallBrokerRemoteRewriteCleanHome(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("requires git")
+	}
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	path := filepath.Join(home, ".gitconfig")
+	for range 2 {
+		if err := InstallBrokerRemoteRewrite(path, fakeBroker); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if runtime.GOOS != "windows" {
+		for p, want := range map[string]os.FileMode{home: 0o700, path: 0o600} {
+			fi, err := os.Stat(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if fi.Mode().Perm() != want {
+				t.Fatalf("mode of %s = %o, want %o", p, fi.Mode().Perm(), want)
+			}
+		}
+	}
+	env := []string{"HOME=" + home, "USERPROFILE=" + home, "XDG_CONFIG_HOME=" + filepath.Join(home, ".config"), "GIT_CONFIG_NOSYSTEM=1"}
+	for _, v := range os.Environ() {
+		k, _, _ := strings.Cut(strings.ToUpper(v), "=")
+		if k == "PATH" || k == "SYSTEMROOT" {
+			env = append(env, v)
+		}
+	}
+	const suffix = "org/repo.git"
+	const cnbPrefix = fakeBroker + "/v1/git/git/cnb/"
+	for remote, want := range map[string]string{
+		"https://github.com/" + suffix: fakePrefix + suffix,
+		"git@github.com:" + suffix:     fakePrefix + suffix,
+		"https://cnb.cool/" + suffix:   cnbPrefix + suffix,
+		"git@cnb.cool:" + suffix:       cnbPrefix + suffix,
+	} {
+		cmd := exec.Command("git", "ls-remote", "--get-url", remote)
+		cmd.Env, cmd.Dir = env, root
+		if out, err := cmd.Output(); err != nil || strings.TrimSpace(string(out)) != want {
+			t.Fatalf("persisted expansion for %s did not match the broker: %v", remote, err)
+		}
+	}
+}
+
+func TestInstallBrokerRemoteRewriteFailsOnConflictingExpansion(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("requires git")
+	}
+	p := filepath.Join(t.TempDir(), ".gitconfig")
+	if err := os.WriteFile(p, []byte("[url \"https://other.example/\"]\n\tinsteadOf = https://github.com/\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := InstallBrokerRemoteRewrite(p, fakeBroker); err == nil || !strings.Contains(err.Error(), "did not resolve") {
+		t.Fatalf("conflicting expansion must not be reported successful: %v", err)
 	}
 }
 

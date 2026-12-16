@@ -51,14 +51,17 @@ package credtools
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // EnvCredToken is the capability token variable git's helper reads; never rename it.
@@ -115,11 +118,11 @@ func isGitHubHost(hostname string) bool {
 
 func parseBrokerURL(raw string) (*url.URL, bool) {
 	raw = strings.TrimSpace(raw)
-	if raw == "" {
+	if raw == "" || strings.ContainsRune(raw, '#') || hasURLWhitespace(raw) {
 		return nil, false
 	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+	if err != nil || u.Hostname() == "" || u.User != nil || u.ForceQuery || u.RawQuery != "" || hasURLWhitespace(u.Path) {
 		return nil, false
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
@@ -128,16 +131,12 @@ func parseBrokerURL(raw string) (*url.URL, bool) {
 	return u, true
 }
 
+func hasURLWhitespace(s string) bool {
+	return strings.IndexFunc(s, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0
+}
+
 func brokerBasePrefix(brokerURL string) (string, bool) {
-	u, ok := parseBrokerURL(brokerURL)
-	if !ok {
-		return "", false
-	}
-	base := strings.TrimRight(u.Path, "/")
-	if i := strings.Index(base, "/v1/git/"); i >= 0 {
-		base = base[:i]
-	}
-	return u.Scheme + "://" + u.Host + base + BrokerGitEntryPath, true
+	return brokerEntryPrefix(brokerURL, BrokerGitEntryPath)
 }
 
 // BrokerRemotePrefix returns the insteadOf replacement prefix for GitHub remotes.
@@ -221,23 +220,72 @@ func brokerEntryToGitHub(remote, prefix string) string {
 	return gitHubURLPrefix + strings.TrimPrefix(remote, prefix)
 }
 
-// InstallBrokerRemoteRewrite writes url.<prefix>.insteadOf for GitHub and CNB
-// into an existing gitconfig. No secret is written; missing file is a no-op.
+// EnsureGitConfig bootstraps the file before Git writes it. Git's lock-and-rename
+// preserves an existing file's mode. Never truncate, chmod, or follow a symlink
+// at the target path; concurrent initializers can safely reuse the new file.
+func EnsureGitConfig(path string) error {
+	check := func() error {
+		fi, err := os.Lstat(path)
+		if err == nil && !fi.Mode().IsRegular() {
+			return errors.New("credtools: Git config must be a regular file")
+		}
+		return err
+	}
+	if err := check(); !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if os.IsExist(err) {
+		return check()
+	}
+	if err != nil {
+		return err
+	}
+	return f.Close()
+}
+
+// InstallBrokerRemoteRewrite bootstraps and verifies GitHub and CNB insteadOf
+// rules in gitconfigPath. It never writes a credential.
 func InstallBrokerRemoteRewrite(gitconfigPath, brokerURL string) error {
 	prefix, ok := brokerBasePrefix(brokerURL)
 	if !ok {
 		return fmt.Errorf("credtools: invalid broker URL for git remote rewrite")
 	}
-	if _, err := os.Stat(gitconfigPath); err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
+	if err := EnsureGitConfig(gitconfigPath); err != nil {
 		return err
 	}
 	if err := installInsteadOf(gitconfigPath, prefix, gitHubURLPrefix, gitHubSSHPrefix); err != nil {
 		return err
 	}
 	return installCNBRemoteRewrite(gitconfigPath, brokerURL)
+}
+
+// verifyInsteadOf asks a fresh Git process to expand each remote offline.
+// Isolate it from local, system, and injected config so only persisted rules
+// can satisfy the audit. Do not report Git output (it can contain credentials).
+func verifyInsteadOf(path, prefix string, upstreams ...string) error {
+	const suffix = "bridge-rewrite-check/repository.git"
+	env := make([]string, 0)
+	for _, v := range os.Environ() {
+		if !strings.HasPrefix(strings.ToUpper(v), "GIT_") {
+			env = append(env, v)
+		}
+	}
+	env = append(env, "GIT_CONFIG_GLOBAL="+path, "GIT_CONFIG_NOSYSTEM=1", "GIT_DIR="+os.DevNull)
+	for _, upstream := range upstreams {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		cmd := exec.CommandContext(ctx, "git", "ls-remote", "--get-url", upstream+suffix)
+		cmd.Env = env
+		out, err := cmd.Output()
+		cancel()
+		if err != nil || strings.TrimSpace(string(out)) != prefix+suffix {
+			return errors.New("credtools: Git insteadOf rewrite did not resolve to the broker")
+		}
+	}
+	return nil
 }
 
 func gitConfigValues(path, key string) []string {

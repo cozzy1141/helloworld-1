@@ -76,6 +76,7 @@ func newFakeGate(t *testing.T, mode string) (*Gate, *fakeHost, Config) {
 		BackoffBase:      40 * time.Millisecond,
 		BackoffMax:       80 * time.Millisecond,
 		RewriteGitConfig: func(string) error { host.cfgRewrites++; return nil },
+		RewriteGitRemote: func(string) error { return nil },
 	}
 	deps := Deps{
 		Getenv:   func(string) string { return "" },
@@ -199,6 +200,34 @@ func TestPrepareSpawnFailClosedMissingCreds(t *testing.T) {
 	creds, _, err = g.PrepareSpawn(context.Background(), SpawnRequest{Kind: "session", Lane: "empty", Argv: []string{"/bin/sh", "-c", "x", "acp-env", emptyFile}})
 	if err == nil || len(creds) != 0 {
 		t.Fatalf("expected 0/7 env to be rejected: creds=%v err=%v", creds, err)
+	}
+}
+
+func TestMaintenanceDoesNotReadUploadedEnvFile(t *testing.T) {
+	g, _, cfg := newFakeGate(t, "missing")
+	g.cfg.Enabled = false
+	p := writeEnvFile(t, cfg.EnvFileDir, "acp-upload.env", fakeCredMap())
+	if err := os.Chmod(p, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, argv := range [][]string{{"chmod", "600", p}, {"rm", "-f", p}} {
+		if _, audit, err := g.PrepareSpawn(context.Background(), SpawnRequest{Argv: argv}); err != nil || audit.Result != "skip" {
+			t.Fatalf("maintenance activated auto-gating: audit=%+v err=%v", audit, err)
+		}
+	}
+	launch := SpawnRequest{Argv: []string{"/bin/sh", "-c", `. "$1"`, "acp-env", p}, ExtraEnv: fakeCredMap()}
+	if _, audit, err := g.PrepareSpawn(context.Background(), launch); err == nil || audit.ErrorClass != "cred_source_error" {
+		t.Fatalf("unsafe launch was not rejected: audit=%+v err=%v", audit, err)
+	}
+	g.cfg.Enabled = true
+	if _, audit, err := g.PrepareSpawn(context.Background(), SpawnRequest{Argv: []string{"chmod", "600", p}}); err == nil || !strings.HasPrefix(audit.ErrorClass, "missing_cred_env:") {
+		t.Fatalf("forced gating was bypassed: audit=%+v err=%v", audit, err)
+	}
+	if err := os.Chmod(p, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, audit, err := g.PrepareSpawn(context.Background(), launch); err != nil || !audit.GitRemoteRewriteOK {
+		t.Fatalf("previous bad input poisoned the lease refresh: audit=%+v err=%v", audit, err)
 	}
 }
 

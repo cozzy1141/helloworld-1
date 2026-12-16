@@ -49,6 +49,7 @@ func newCanaryGate(t *testing.T, install func(map[string]string) error) (*Gate, 
 	g.cfg.StagedFiles = []string{filepath.Join(tmp, "staged-credentials")}
 	g.cfg.GitConfigPaths = []string{filepath.Join(tmp, "gitconfig")}
 	g.cfg.RewriteGitConfig = func(string) error { return nil }
+	g.cfg.RewriteGitRemote = func(string) error { return nil }
 	g.cfg.MinInterval = time.Millisecond
 	g.deps.Stat = os.Stat
 	g.deps.FindTool = func(name string) string { return host.tools[name] }
