@@ -111,14 +111,12 @@ func TestLeaseDeriveChildIsNarrowAndBound(t *testing.T) {
 	}
 }
 
-// seedLegacyWildcardLease mints a pre-fix wildcard parent straight through the
-// store so derive tests can exercise legacy records that cannot be created by
-// the current bootstrap path anymore.
+// seedLegacyWildcardLease simulates a loaded pre-fix record. The current
+// issuance path cannot mint wildcard bindings.
 func seedLegacyWildcardLease(t *testing.T, f *leaseFixture, repo string) (string, *Capability) {
 	t.Helper()
 	spec := leaseTestSpec()
 	spec.Lane, spec.Lease = "lane-wild-parent", "lease-wild-parent"
-	spec.Repo = repo
 	in := IssueInput{
 		Trace: spec.Trace, Session: spec.Session, Lane: spec.Lane, Backend: spec.Backend,
 		Lease: spec.Lease, Repo: spec.Repo, Kind: spec.Kind,
@@ -130,6 +128,10 @@ func seedLegacyWildcardLease(t *testing.T, f *leaseFixture, repo string) (string
 	if err != nil {
 		t.Fatalf("seed legacy wildcard lease: %v", err)
 	}
+	f.store.mu.Lock()
+	f.store.caps[cap.TokenSHA256].Repo = repo
+	f.store.mu.Unlock()
+	cap.Repo = repo
 	return token, cap
 }
 
@@ -147,12 +149,18 @@ func TestLeaseDeriveRejectsWildcardRepoBinding(t *testing.T) {
 
 	// A legacy wildcard parent may not mint a new wildcard child by omitting
 	// the repo, but it can still narrow to an exact repo (covered below).
-	token, _ := seedLegacyWildcardLease(t, f, spec.Repo)
+	token, parent := seedLegacyWildcardLease(t, f, spec.Repo)
 	before := len(f.store.List())
-	_, _, err := f.client.Derive(context.Background(), token,
-		DeriveSpec{Trace: "tr-wild", Session: "sess-wild", Lane: "lane-wild", TTL: time.Minute})
-	if err == nil || !isClientCode(err, CodeLeaseScopeDenied) || !strings.Contains(err.Error(), "exact single repo") {
-		t.Fatalf("wildcard derive err = %v, want %s with exact single repo hint", err, CodeLeaseScopeDenied)
+	for _, lane := range []string{parent.Lane, "lane-wild-child"} {
+		_, _, err := f.client.Derive(context.Background(), token, DeriveSpec{Lane: lane})
+		if !isClientCode(err, CodeRepoNotAllowed) || !strings.Contains(err.Error(), "exact single repo") {
+			t.Fatalf("wildcard derive err = %v, want %s with exact single repo hint", err, CodeRepoNotAllowed)
+		}
+	}
+	for _, op := range []string{OpFetch, OpPush} {
+		if _, d := f.store.Authorize(token, "git/test", "stickland1101/bridge.git", op, "refs/heads/fix/x"); d == nil || d.Code != CodeRepoNotAllowed {
+			t.Fatalf("legacy parent redeemed for %s: %v", op, d)
+		}
 	}
 	if after := len(f.store.List()); after != before {
 		t.Fatalf("refused derive minted records: %d -> %d", before, after)
@@ -305,14 +313,14 @@ func TestLeaseDeriveNarrowsWildcardRepoBinding(t *testing.T) {
 	f := newLeaseFixture(t, true)
 	parentToken, parentCap := seedLegacyWildcardLease(t, f, "stickland1101/*.git")
 	child, isShared, err := f.client.Derive(context.Background(), parentToken, DeriveSpec{
-		Trace: "tr-wild-narrow", Session: "sess-wild-narrow", Lane: "lane-wild-child",
-		TTL: time.Minute, Repo: "stickland1101/bridge.git",
+		Lane: parentCap.Lane,
+		TTL:  time.Minute, Repo: "stickland1101/bridge.git",
 	})
 	if err != nil {
 		t.Fatalf("derive with covered repo binding: %v", err)
 	}
 	if isShared {
-		t.Fatal("repo narrowing on another lane must mint a child")
+		t.Fatal("repo narrowing on the same lane must mint a child, not share the wildcard")
 	}
 	if child.Cap.Repo != "stickland1101/bridge.git" {
 		t.Fatalf("child repo binding = %q, want declared exact repo", child.Cap.Repo)
@@ -327,13 +335,13 @@ func TestLeaseDeriveNarrowsWildcardRepoBinding(t *testing.T) {
 	before := len(f.store.List())
 	if _, _, err := f.client.Derive(context.Background(), parentToken, DeriveSpec{
 		Lane: "lane-outside", Repo: "someoneelse/bridge.git",
-	}); err == nil || !isClientCode(err, CodeLeaseScopeDenied) {
-		t.Fatalf("outside repo derive err = %v, want %s", err, CodeLeaseScopeDenied)
+	}); !isClientCode(err, CodeRepoNotAllowed) {
+		t.Fatalf("outside repo derive err = %v, want %s", err, CodeRepoNotAllowed)
 	}
 	if _, _, err := f.client.Derive(context.Background(), parentToken, DeriveSpec{
 		Lane: "lane-wild-again", Repo: "stickland1101/*.git",
-	}); err == nil || !isClientCode(err, CodeLeaseScopeDenied) || !strings.Contains(err.Error(), "exact single repo") {
-		t.Fatalf("wildcard narrowing derive err = %v, want %s exact single repo", err, CodeLeaseScopeDenied)
+	}); !isClientCode(err, CodeRepoNotAllowed) || !strings.Contains(err.Error(), "exact single repo") {
+		t.Fatalf("wildcard narrowing derive err = %v, want %s exact single repo", err, CodeRepoNotAllowed)
 	}
 	if parentCap.Repo != "stickland1101/*.git" {
 		t.Fatalf("legacy parent repo mutated: %q", parentCap.Repo)
@@ -360,8 +368,8 @@ func TestLeaseDeriveRefusesRepoOutsideExactParent(t *testing.T) {
 			Entry: "git/test", Ops: []string{OpFetch, OpPush},
 			RefAllow: []string{"refs/heads/fix/*"},
 		}},
-	}); err == nil || !isClientCode(err, CodeLeaseScopeDenied) {
-		t.Fatalf("cross-repo derive err = %v, want %s", err, CodeLeaseScopeDenied)
+	}); !isClientCode(err, CodeRepoNotAllowed) {
+		t.Fatalf("cross-repo derive err = %v, want %s", err, CodeRepoNotAllowed)
 	}
 	if after := len(f.store.List()); after != before {
 		t.Fatalf("refused cross-repo derive minted records: %d -> %d", before, after)
@@ -400,8 +408,8 @@ func TestLeaseDeriveMergeRepoBindingMustBeExactAndCovered(t *testing.T) {
 			Entry: "git/test", Ops: []string{OpFetch, OpPush},
 			RefAllow: []string{"refs/heads/beta"}, AllowIntegration: true,
 		}},
-	}); err == nil || !isClientCode(err, CodeLeaseScopeDenied) {
-		t.Fatalf("cross-repo merge derive err = %v, want %s", err, CodeLeaseScopeDenied)
+	}); !isClientCode(err, CodeRepoNotAllowed) {
+		t.Fatalf("cross-repo merge derive err = %v, want %s", err, CodeRepoNotAllowed)
 	}
 }
 

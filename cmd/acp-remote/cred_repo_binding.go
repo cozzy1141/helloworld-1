@@ -133,12 +133,16 @@ func selectDispatchRepo(ctx context.Context, sessionCwd, localCwd, declared stri
 		if ok {
 			return repo, source, nil
 		}
+		if multiRepo && strings.TrimSpace(sessionCwd) != "" {
+			// An unresolved, known workspace cannot inherit the runner's repo.
+			break
+		}
+	}
+	if multiRepo {
+		return "", "", fmt.Errorf("cannot resolve task target repository (session cwd %q, process cwd %q); refusing to fall back to declaration %q in a multi-repo deployment",
+			strings.TrimSpace(sessionCwd), strings.TrimSpace(localCwd), declared)
 	}
 	if declared != "" {
-		if multiRepo {
-			return "", "", fmt.Errorf("cannot resolve task target repository from session cwd %q or process cwd %q; refusing to fall back to declaration %q in a multi-repo deployment",
-				strings.TrimSpace(sessionCwd), strings.TrimSpace(localCwd), declared)
-		}
 		return declared, dispatchRepoSourceDeclaration, nil
 	}
 	return "", "", nil

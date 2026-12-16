@@ -507,7 +507,7 @@ func globMatch(p, s string) bool {
 	return pi == len(p)
 }
 
-// validateRepoBinding checks a capability's repo binding. A binding is
+// validateRepoBinding checks the legacy repo binding format. A binding is
 // exactly "owner/repo" (one non-empty segment each); the optional ".git"
 // suffix is ignored, and '*' is allowed only in the repo segment, where it
 // matches any run of characters inside that segment. Traversal, empty
@@ -677,7 +677,7 @@ func (c *Capability) AuthorizeOp(now time.Time, entry, repo, op string) *Denial 
 	if !containsOp(g.Ops, op) {
 		return &Denial{Code: CodeOpNotAuthorized, Entry: entry, Op: op, Hint: "operation is not granted for this entry"}
 	}
-	if repo != "" && c.Repo != "" && !matchRepoBinding(c.Repo, repo) {
+	if !sameRepoBinding(c.Repo, repo) {
 		return &Denial{Code: CodeRepoNotAllowed, Entry: entry, Op: op, Scope: repo,
 			Hint: "capability is bound to a different repository"}
 	}
@@ -708,14 +708,6 @@ func (c *Capability) Authorize(now time.Time, entry, repo, op, ref string) *Deni
 	if protectedPush(ref) && !boundMerge {
 		return &Denial{Code: CodeProtectedRef, Entry: entry, Op: op, Scope: ref,
 			Hint: "integration branch is protected"}
-	}
-	if boundMerge {
-		// A merge grant is bound to one exact repository, never a wildcard
-		// binding. Re-check here so a malformed/old record cannot widen it.
-		if _, _, err := parseRepoBinding(c.Repo, false); err != nil {
-			return &Denial{Code: CodeRepoNotAllowed, Entry: entry, Op: op, Scope: repo,
-				Hint: "merge grant requires an exact repository binding"}
-		}
 	}
 	for _, pat := range g.RefDeny {
 		if matchRef(pat, ref) {

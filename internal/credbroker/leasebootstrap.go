@@ -562,16 +562,33 @@ func (l *LeaseIssuer) Derive(parentToken string, spec DeriveSpec) (string, *Capa
 	repoNarrowed := false
 	if requestedRepo != "" {
 		if err := ValidateExactRepoBinding(requestedRepo); err != nil {
-			return "", nil, false, &Denial{Code: CodeLeaseScopeDenied, Hint: err.Error()}
+			return "", nil, false, &Denial{Code: CodeRepoNotAllowed, Hint: err.Error()}
 		}
 		if !sameRepoBinding(parent.Repo, requestedRepo) {
 			if !matchRepoBinding(parent.Repo, requestedRepo) {
-				return "", nil, false, &Denial{Code: CodeLeaseScopeDenied,
-					Hint: fmt.Sprintf("repo binding %q is outside the lease binding %q", requestedRepo, parent.Repo)}
+				return "", nil, false, &Denial{Code: CodeRepoNotAllowed,
+					Hint: "capability is bound to a different repository"}
 			}
 			repo = requestedRepo
 			repoNarrowed = true
 		}
+	}
+	// Legacy records remain loadable so they can be revoked or explicitly
+	// narrowed, but they must never be shared or redeemed as Git tokens.
+	if parent.KindOrDefault() == KindGit {
+		if err := ValidateExactRepoBinding(repo); err != nil {
+			return "", nil, false, &Denial{Code: CodeRepoNotAllowed, Hint: err.Error()}
+		}
+	}
+	grants := parent.Grants
+	if len(spec.Grants) > 0 {
+		if err := grantsWithinParent(spec.Grants, parent.Grants); err != nil {
+			return "", nil, false, &Denial{Code: CodeLeaseScopeDenied, Hint: err.Error()}
+		}
+		grants = spec.Grants
+	}
+	if err := l.checkKeyGrants(repo, grants); err != nil {
+		return "", nil, false, err
 	}
 	// Same lane shares the lease token only when the request does not narrow
 	// either the repository binding or the grants. A narrower declaration on
@@ -590,21 +607,6 @@ func (l *LeaseIssuer) Derive(parentToken string, spec DeriveSpec) (string, *Capa
 			return "", nil, false, fmt.Errorf("cred-lease: audit unavailable: %w", err)
 		}
 		return parentToken, parent.Clone(), true, nil
-	}
-
-	grants := cloneGrants(parent.Grants)
-	if len(spec.Grants) > 0 {
-		if err := grantsWithinParent(spec.Grants, parent.Grants); err != nil {
-			return "", nil, false, &Denial{Code: CodeLeaseScopeDenied, Hint: err.Error()}
-		}
-		grants = cloneGrants(spec.Grants)
-	}
-	if err := ValidateExactRepoBinding(repo); err != nil {
-		hint := err.Error()
-		if grantsHaveMerge(grants) {
-			hint = "merge grant needs an exact repo binding: " + hint
-		}
-		return "", nil, false, &Denial{Code: CodeLeaseScopeDenied, Hint: hint}
 	}
 
 	hardLeft := parent.MaxExpiresAt.Sub(now)
@@ -667,8 +669,8 @@ func (l *LeaseIssuer) Derive(parentToken string, spec DeriveSpec) (string, *Capa
 // sameRepoBinding compares two bindings by parsed owner/repo (case-insensitive,
 // optional .git ignored) so an equivalent spelling does not force a new record.
 func sameRepoBinding(a, b string) bool {
-	ao, ar, aerr := parseRepoBinding(a, true)
-	bo, br, berr := parseRepoBinding(b, true)
+	ao, ar, aerr := parseRepoBinding(a, false)
+	bo, br, berr := parseRepoBinding(b, false)
 	return aerr == nil && berr == nil && ao == bo && ar == br
 }
 
@@ -707,17 +709,6 @@ func ValidateLeaseDeclaration(lease LeaseSpec, decl DispatchSpec) error {
 		return fmt.Errorf("cred-lease-declaration: %w", err)
 	}
 	return nil
-}
-
-// grantsHaveMerge reports whether any grant carries an explicit integration
-// target (merge_ref or legacy allow_integration bound to beta/crawl).
-func grantsHaveMerge(grants []Grant) bool {
-	for _, g := range grants {
-		if _, has, err := mergeGrantTarget(g); err != nil || has {
-			return true
-		}
-	}
-	return false
 }
 
 // grantsWithinParent refuses a derived grant set that is not a pure narrowing

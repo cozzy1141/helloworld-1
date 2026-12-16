@@ -142,7 +142,12 @@ func (s *Store) Issue(in IssueInput) (string, *Capability, error) {
 	if err != nil {
 		return "", nil, err
 	}
-	hasMergeGrant := false
+	repo := strings.TrimSpace(in.Repo)
+	if kind == KindGit {
+		if err := ValidateExactRepoBinding(repo); err != nil {
+			return "", nil, &Denial{Code: CodeRepoNotAllowed, Op: "issue", Hint: err.Error()}
+		}
+	}
 	for _, g := range in.Grants {
 		if strings.TrimSpace(g.Entry) == "" || len(g.Ops) == 0 {
 			return "", nil, fmt.Errorf("cred-broker: grant needs entry and ops")
@@ -160,31 +165,6 @@ func (s *Store) Issue(in IssueInput) (string, *Capability, error) {
 		}
 		if err := validateGrant(kind, g); err != nil {
 			return "", nil, err
-		}
-		if kind == KindGit {
-			_, has, err := mergeGrantTarget(g)
-			if err != nil {
-				return "", nil, fmt.Errorf("cred-broker: %w", err)
-			}
-			if has {
-				hasMergeGrant = true
-			}
-		}
-	}
-	repo := strings.TrimSpace(in.Repo)
-	if kind == KindGit {
-		if repo != "" {
-			if err := validateRepoBinding(repo); err != nil {
-				return "", nil, fmt.Errorf("cred-broker: %w", err)
-			}
-		}
-		if hasMergeGrant {
-			if repo == "" {
-				return "", nil, fmt.Errorf("cred-broker: merge grant needs a repo binding")
-			}
-			if _, _, err := parseRepoBinding(repo, false); err != nil {
-				return "", nil, fmt.Errorf("cred-broker: merge grant needs an exact repo binding: %w", err)
-			}
 		}
 	}
 	// An AI virtual key is per-lane by construction; without a lane the
@@ -245,7 +225,7 @@ func (s *Store) Issue(in IssueInput) (string, *Capability, error) {
 		Lane:         in.Lane,
 		Backend:      in.Backend,
 		Lease:        in.Lease,
-		Repo:         strings.TrimPrefix(strings.TrimSpace(in.Repo), "/"),
+		Repo:         repo,
 		Grants:       cloneGrants(in.Grants),
 		IssuedAt:     now,
 		ExpiresAt:    now.Add(ttl),

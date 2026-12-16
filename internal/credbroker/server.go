@@ -276,7 +276,7 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 		Grants: req.Grants,
 	})
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		s.writeLeaseError(w, err)
 		return
 	}
 	entries := make([]string, 0, len(cap.Grants))
