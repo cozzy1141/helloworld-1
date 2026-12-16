@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/stickland1101/bridge/internal/agents"
+	"github.com/stickland1101/bridge/internal/bridgedb"
 	"github.com/stickland1101/bridge/internal/dash"
 	"github.com/stickland1101/bridge/internal/enroll"
 	"github.com/stickland1101/bridge/internal/execstate"
@@ -67,6 +68,7 @@ func cmdDash(args []string) {
 	tasksN := fs.Int("tasks-n", 50, "任务历史展示条数")
 	execQueueFile := fs.String("exec-queue", taskqueue.DefaultPath(), "bridge exec/acp-remote 跨进程排队票据文件（空表示不展示）")
 	laneQueueFile := fs.String("lane-queue", lanequeue.DefaultPath(), "bridge laneq 持久队列 SQLite 文件（空表示不展示）")
+	bridgeDBFile := fs.String("bridge-db", bridgedb.ConfiguredPath("dash"), "统一 DB（phase 1 可选；默认按 BRIDGE_DB_* 开关启用，空表示关闭）")
 	relayControl := fs.String("relay-control", relayctl.DefaultControlPath(), "relay 域控制文件（面板写入，relay 读取；空表示关闭启停视图）")
 	relayStatus := fs.String("relay-status", relayctl.DefaultStatusPath(), "relay 域状态文件（relay 写入，面板读取；空表示关闭启停视图）")
 	executorsState := fs.String("executors", executor.DefaultStatePath(), "executor apply 摘要文件 executors.json（面板只做对账清理 + 新鲜度展示，不再当卡片来源；空表示关闭对账）")
@@ -216,6 +218,7 @@ func cmdDash(args []string) {
 		TasksN:                *tasksN,
 		ExecQueuePath:         *execQueueFile,
 		LaneQueuePath:         *laneQueueFile,
+		BridgeDBPath:          *bridgeDBFile,
 		ProbeTiers:            probeTierPolicyOf(*probeTiers),
 		RelayControlPath:      *relayControl,
 		RelayStatusPath:       *relayStatus,

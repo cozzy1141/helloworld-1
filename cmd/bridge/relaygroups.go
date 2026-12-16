@@ -23,6 +23,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/stickland1101/bridge/internal/bridgedb"
 	"github.com/stickland1101/bridge/internal/execstate"
 	"github.com/stickland1101/bridge/internal/executor"
 	"github.com/stickland1101/bridge/internal/relay"
@@ -373,9 +374,11 @@ func (g *relayGroup) close() {
 
 // relayGroupOptions 是 runRelayGroups 的参数。
 type relayGroupOptions struct {
-	PolicyDir     string
-	ControlPath   string
-	StatusPath    string
+	PolicyDir   string
+	ControlPath string
+	StatusPath  string
+	// BridgeDBPath 非空时把状态镜像到统一 DB；失败只记日志，JSON 仍权威。
+	BridgeDBPath  string
 	MaxConns      int
 	PolicyRefresh time.Duration
 	// EventsPath/DeadPath 是 ROOTFIX-L2 死亡信号的落盘路径（空取默认）。
@@ -418,6 +421,23 @@ func runRelayGroups(pols []executor.Policy, opt relayGroupOptions) {
 		control = relayctl.NewControl()
 	}
 
+	var unified *bridgedb.Store
+	if opt.BridgeDBPath != "" {
+		u, uerr := bridgedb.Open(context.Background(), bridgedb.Options{
+			Path: opt.BridgeDBPath, Role: "relay", Version: Version,
+		})
+		if uerr != nil {
+			log.Printf("relay 统一 DB 镜像已禁用（JSON 保持权威）：%v", uerr)
+		} else if h := u.Health(context.Background()); h.Status != "ok" {
+			log.Printf("relay 统一 DB 镜像已禁用（degraded=%s，JSON 保持权威）", h.DegradedReason)
+			_ = u.Close()
+		} else {
+			unified = u
+			defer unified.Close()
+			log.Printf("relay 统一 DB 镜像启用：%s（JSON 仍是权威）", opt.BridgeDBPath)
+		}
+	}
+
 	sink := opt.deathReporter()
 	locks := opt.AddrLocks
 	if locks == nil {
@@ -444,6 +464,14 @@ func runRelayGroups(pols []executor.Policy, opt relayGroupOptions) {
 		}
 		if err := relayctl.WriteStatus(opt.StatusPath, st); err != nil {
 			log.Printf("relay 状态文件写入失败：%v", err)
+		}
+		if unified != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			err := relayctl.WriteUnifiedStatus(ctx, unified, st)
+			cancel()
+			if err != nil {
+				log.Printf("relay 统一 DB 镜像写入失败（JSON 保持权威）：%v", err)
+			}
 		}
 	}
 	writeStatus()

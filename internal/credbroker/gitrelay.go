@@ -487,8 +487,10 @@ const maxAncestryWalkCommits = 1 << 20
 //     (--filter=tree:0, no trees/blobs), then other heads one at a time
 //     (refs from ls-remote, objects commit-only), re-walking after each
 //     stage and stopping as soon as the outcome is decided. A
-//     depth-1 snapshot of a single head is the last resort for thin-pack
-//     bases when the upstream refuses OID wants.
+//     depth-1 snapshot of a single head, fetched into a fresh repo so
+//     cached commit-only objects cannot suppress tree/blob transfer, is
+//     the last resort for thin-pack bases when the upstream refuses OID
+//     wants.
 //
 // Fetched objects land in a per-upstream-repo cache bare repo shared by
 // later pushes on this relay (objects are immutable by OID; tips are
@@ -730,7 +732,12 @@ func (g *GitRelay) checkAncestry(ctx context.Context, rt *gitRoute, cmds []pushC
 			local = fmt.Sprintf("refs/cred/tip%d", len(fetchedRefs))
 		}
 		fetchedRefs[ref] = local
-		g.fetchSingleRef(ctx, tmp, fetchDir, env, upstream, ref, local, commitOnlyFetchVariants())
+		wantTip := p.tip
+		if p.delete {
+			// Expansion 2 fetches beta for a deletion; prove beta's tip.
+			wantTip = p.from
+		}
+		g.fetchSingleRefAt(ctx, tmp, fetchDir, env, upstream, ref, wantTip, local, commitOnlyFetchVariants())
 	}
 	walkAll()
 	if allProven() {
@@ -739,10 +746,10 @@ func (g *GitRelay) checkAncestry(ctx context.Context, rt *gitRoute, cmds []pushC
 	// Expansion 3: other heads, one at a time, commit-only, stopping as
 	// soon as every proof is decided. Head refs come from ls-remote
 	// (metadata only); objects are fetched for a single head per step.
-	heads, herr := g.remoteHeads(ctx, tmp, env, upstream)
+	heads, herr := g.remoteHeadsDetailed(ctx, tmp, env, upstream)
 	if herr == nil {
 		for i, head := range heads {
-			if _, done := fetchedRefs[head]; done {
+			if _, done := fetchedRefs[head.ref]; done {
 				continue
 			}
 			// A disproof needs no more fetching once reached; check
@@ -757,8 +764,8 @@ func (g *GitRelay) checkAncestry(ctx context.Context, rt *gitRoute, cmds []pushC
 				break
 			}
 			local := fmt.Sprintf("refs/cred/head%d", i)
-			fetchedRefs[head] = local
-			g.fetchSingleRef(ctx, tmp, fetchDir, env, upstream, head, local, commitOnlyFetchVariants())
+			fetchedRefs[head.ref] = local
+			g.fetchSingleRefAt(ctx, tmp, fetchDir, env, upstream, head.ref, head.oid, local, commitOnlyFetchVariants())
 			walkAll()
 			if allProven() {
 				return nil
@@ -801,16 +808,35 @@ func (g *GitRelay) remoteTip(ctx context.Context, dir string, env []string, upst
 	return "", nil
 }
 
-// remoteHeads lists every head ref -> OID. Metadata only; no objects move.
+type remoteHead struct {
+	ref string
+	oid string
+}
+
+// remoteHeads lists every head ref. Metadata only; no objects move.
 func (g *GitRelay) remoteHeads(ctx context.Context, dir string, env []string, upstream string) ([]string, error) {
+	heads, err := g.remoteHeadsDetailed(ctx, dir, env, upstream)
+	if err != nil {
+		return nil, err
+	}
+	refs := make([]string, 0, len(heads))
+	for _, h := range heads {
+		refs = append(refs, h.ref)
+	}
+	return refs, nil
+}
+
+// remoteHeadsDetailed lists every head ref -> OID. Metadata only; no
+// objects move.
+func (g *GitRelay) remoteHeadsDetailed(ctx context.Context, dir string, env []string, upstream string) ([]remoteHead, error) {
 	out, err := g.runGitTimeout(ctx, ancestryLSRemoteTimeout, dir, env, nil, "ls-remote", "--heads", upstream)
 	if err != nil {
 		return nil, err
 	}
-	var refs []string
+	var refs []remoteHead
 	for _, line := range strings.Split(string(out), "\n") {
 		if f := strings.Fields(line); len(f) == 2 {
-			refs = append(refs, f[1])
+			refs = append(refs, remoteHead{ref: f[1], oid: f[0]})
 		}
 	}
 	return refs, nil
@@ -924,11 +950,23 @@ func (g *GitRelay) fetchOIDs(ctx context.Context, mirror, fetchDir string, env [
 	return anyNow
 }
 
-// fetchSingleRef fetches one ref (exactly one refspec) into fetchDir under
-// localRef, trying each variant's extra args in order until the ref
-// resolves to a commit in mirror. Returns whether it resolved.
+// fetchSingleRef keeps the original signature/behavior (presence judged by
+// localRef); callers that know the current remote tip use fetchSingleRefAt.
 func (g *GitRelay) fetchSingleRef(ctx context.Context, mirror, fetchDir string, env []string, upstream, ref, localRef string, variants [][]string) bool {
+	return g.fetchSingleRefAt(ctx, mirror, fetchDir, env, upstream, ref, "", localRef, variants)
+}
+
+// fetchSingleRefAt fetches one ref (exactly one refspec) into fetchDir under
+// localRef, trying each variant's extra args in order until wantTip is
+// present in mirror. Presence is judged by the current remote tip OID, not
+// by whatever commit localRef happens to name: localRef names are reused
+// across pushes in the shared cache, and a stale ref must never make the
+// broker skip fetching the real tip. Returns whether wantTip is present.
+func (g *GitRelay) fetchSingleRefAt(ctx context.Context, mirror, fetchDir string, env []string, upstream, ref, wantTip, localRef string, variants [][]string) bool {
 	present := func() bool {
+		if wantTip != "" {
+			return g.objectPresent(ctx, mirror, wantTip)
+		}
 		// The ref lives in fetchDir (the cache or the mirror) while the
 		// objects are judged in mirror, which sees the cache only through
 		// alternates and does not share its refs.
@@ -954,11 +992,59 @@ func (g *GitRelay) fetchSingleRef(ctx context.Context, mirror, fetchDir string, 
 	return present()
 }
 
+// appendAlternate adds objectsDir to mirror's alternates so index-pack and
+// the walker can see objects fetched into an isolated snapshot repository.
+func appendAlternate(mirror, objectsDir string) error {
+	infoDir := filepath.Join(mirror, "objects", "info")
+	if err := os.MkdirAll(infoDir, 0o700); err != nil {
+		return err
+	}
+	altFile := filepath.Join(infoDir, "alternates")
+	existing, _ := os.ReadFile(altFile)
+	for _, line := range strings.Split(string(existing), "\n") {
+		if strings.TrimSpace(line) == objectsDir {
+			return nil
+		}
+	}
+	var b strings.Builder
+	b.Write(existing)
+	if len(existing) > 0 && !bytes.HasSuffix(existing, []byte("\n")) {
+		b.WriteByte('\n')
+	}
+	b.WriteString(objectsDir + "\n")
+	return os.WriteFile(altFile, []byte(b.String()), 0o600)
+}
+
+// fetchRefSnapshot fetches one head's depth-1 snapshot into a fresh bare
+// repository (with no local refs or objects) and adds its object store as an
+// alternate of mirror. The fresh repo is essential: fetching into the shared
+// cache can skip trees/blobs when the tip commit is already present from an
+// earlier commit-only (tree:0) fetch, because the server assumes a "have"
+// commit implies its full tree. It also avoids stale refs/cred/baseN names.
+func (g *GitRelay) fetchRefSnapshot(ctx context.Context, mirror string, env []string, upstream, ref string, idx int) bool {
+	snap := filepath.Join(mirror, "snap", strconv.Itoa(idx))
+	if err := os.MkdirAll(snap, 0o700); err != nil {
+		return false
+	}
+	if _, err := g.runGitTimeout(ctx, ancestryLocalTimeout, snap, nil, nil, "init", "--bare", "-q"); err != nil {
+		return false
+	}
+	if _, err := g.runGitTimeout(ctx, ancestryFetchTimeout, snap, env, nil,
+		"fetch", "-q", "--no-tags", "--depth=1", upstream, "+"+ref+":refs/cred/snap"); err != nil {
+		return false
+	}
+	return appendAlternate(mirror, filepath.Join(snap, "objects")) == nil
+}
+
 // resolvePackBySingleHeads retries indexPack after fetching one head's
 // depth-1 snapshot at a time (updated refs first, then the rest in
-// ls-remote order). It exists only for upstreams that refuse OID wants;
-// the normal path never reaches it. Returns true if the pack indexed.
+// ls-remote order). Each snapshot is fetched into a fresh repository so
+// trees/blobs omitted by earlier commit-only fetches are actually
+// transferred; its objects are exposed to mirror via alternates. It exists
+// only for upstreams that refuse OID wants; the normal path never reaches
+// it. Returns true if the pack indexed.
 func (g *GitRelay) resolvePackBySingleHeads(ctx context.Context, mirror, fetchDir string, env []string, upstream string, cmds []pushCommand, indexPack func() error) bool {
+	_ = fetchDir // snapshots intentionally bypass the shared cache
 	heads, err := g.remoteHeads(ctx, mirror, env, upstream)
 	if err != nil {
 		return false
@@ -978,8 +1064,7 @@ func (g *GitRelay) resolvePackBySingleHeads(ctx context.Context, mirror, fetchDi
 		}
 	}
 	for i, ref := range ordered {
-		local := fmt.Sprintf("refs/cred/base%d", i)
-		if !g.fetchSingleRef(ctx, mirror, fetchDir, env, upstream, ref, local, [][]string{{"--depth=1"}}) {
+		if !g.fetchRefSnapshot(ctx, mirror, env, upstream, ref, i) {
 			continue
 		}
 		if err := indexPack(); err == nil {
