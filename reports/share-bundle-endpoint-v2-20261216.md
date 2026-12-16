@@ -28,6 +28,7 @@ Gate0 正面核验通过：
 - `6103caa`：新增 `/api/sessions/<id>/share-bundle` 下载与 `/api/share/<id>` 元数据端点、全宽分享页与 `downloadBlob`。
 - `f3afadd`：硬化错误响应（404/500 只回静态文案、不回显请求 id/内部错误）并补 401/500/文件名注入测试。
 - 合入：`9d8c7388`（merge `fix/share-bundle-backend-20261216` into beta）。
+- 收尾核对：远端 `beta` 在本 lane 期间已前进到 `dc272ca1`（新增合并批次未改 `internal/dash/share_bundle.go`/`page.go`；`git merge-tree --write-tree` 对当前分支与最新 beta 返回无冲突树）。
 
 逐项审计结果（当前与前端 `page.go` 的相对路径契约一致）：
 
