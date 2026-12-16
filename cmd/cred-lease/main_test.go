@@ -384,10 +384,6 @@ func TestRunWatchDuplicateLeavesOwnerFilesAlone(t *testing.T) {
 		credbroker.EnvLeaseBootstrap: "on",
 		"BRIDGE_CRED_ADMIN_SOCKET":   f.socket,
 	}), &out, &errb)
-	cancel()
-	if err := <-ownerDone; err != nil {
-		t.Fatalf("owner KeepAlive: %v", err)
-	}
 
 	if code != 1 {
 		t.Fatalf("duplicate watch exit = %d, want 1 (stderr=%s)", code, errb.String())
@@ -395,10 +391,28 @@ func TestRunWatchDuplicateLeavesOwnerFilesAlone(t *testing.T) {
 	if !strings.Contains(errb.String(), "duplicate watcher") || !strings.Contains(errb.String(), "lease-cli") {
 		t.Fatalf("stderr %q does not name the duplicate watcher reason", errb.String())
 	}
+	// The rival token is revoked by token, not by lease: the owner (still
+	// running) keeps its active capability.
+	var active, revoked int
+	for _, cap := range f.store.List() {
+		switch cap.Status {
+		case credbroker.StatusActive:
+			active++
+		case credbroker.StatusRevoked:
+			revoked++
+		}
+	}
+	if active != 1 || revoked != 1 {
+		t.Fatalf("caps active/revoked = %d/%d, want 1/1 (owner active, rival revoked)", active, revoked)
+	}
 	for _, p := range []string{env2, tok2} {
 		if _, err := os.Stat(p); !os.IsNotExist(err) {
 			t.Fatalf("duplicate watcher wrote/kept %s (it must leave the owner's files alone)", p)
 		}
+	}
+	cancel()
+	if err := <-ownerDone; err != nil {
+		t.Fatalf("owner KeepAlive: %v", err)
 	}
 }
 

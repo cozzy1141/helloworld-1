@@ -267,9 +267,12 @@ func cmdBootstrap(ctx context.Context, args []string, socket string, watch bool,
 	if watch && credbroker.LeaseWatcherRunning(sess) {
 		// Another watcher in this process already owns this lease/lane. Do not
 		// write the env/token files (and do not remove them later): they may
-		// still be the owner's. This invocation only minted a rival capability
-		// that no one renews; ending it here would revoke the owner's lease too
-		// (/v1/lease/end is lease-wide), so leave it to its TTL and exit.
+		// still be the owner's. Revoke only the rival capability this
+		// invocation just minted (EndLease would revoke the owner's too) and
+		// exit with the reason.
+		if rerr := client.RevokeToken(ctx, sess.Token, "duplicate-watcher"); rerr != nil {
+			fmt.Fprintf(stderr, "cred-lease: duplicate watcher cleanup: %v\n", rerr)
+		}
 		fmt.Fprintf(stderr, "cred-lease: duplicate watcher for lease=%s lane=%s already running in this process; exiting without touching its env/token files\n",
 			sess.Cap.Lease, sess.Cap.Lane)
 		return 1
@@ -355,8 +358,12 @@ func cmdBootstrap(ctx context.Context, args []string, socket string, watch bool,
 	if errors.Is(err, credbroker.ErrDuplicateLeaseWatcher) {
 		// Another watcher in this process owns this lease/lane. This one never
 		// renewed and never ended the lease, so the env/token files may still
-		// be the owner's: removing them would break the live watcher. Exit and
-		// say why instead of the unconditional cleanup below.
+		// be the owner's: removing them would break the live watcher. Revoke
+		// only our own rival token and exit, saying why, instead of the
+		// unconditional cleanup below.
+		if rerr := client.RevokeToken(ctx, sess.Token, "duplicate-watcher"); rerr != nil {
+			fmt.Fprintf(stderr, "cred-lease: duplicate watcher cleanup: %v\n", rerr)
+		}
 		fmt.Fprintf(stderr, "cred-lease: duplicate watcher for lease=%s lane=%s already running in this process; exiting without removing its env/token files\n",
 			sess.Cap.Lease, sess.Cap.Lane)
 		return 1

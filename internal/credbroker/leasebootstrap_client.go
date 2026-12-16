@@ -295,6 +295,26 @@ func (s *LeaseSession) End(ctx context.Context, reason string) (int, error) {
 	return s.Client.EndLease(ctx, s.Cap.Lease, s.Cap.Lane, reason)
 }
 
+// RevokeToken revokes exactly one capability by its token (the broker's
+// token form of /v1/capability/revoke). Unlike EndLease it cannot touch the
+// lease's other capabilities, so a duplicate watcher can clean up the rival
+// capability it just minted without killing the owner's.
+func (c *LeaseClient) RevokeToken(ctx context.Context, token, reason string) error {
+	if c == nil {
+		return fmt.Errorf("cred-lease: client is required")
+	}
+	if strings.TrimSpace(token) == "" {
+		return fmt.Errorf("cred-lease: token is required")
+	}
+	var out struct {
+		Revoked int `json:"revoked"`
+	}
+	return c.post(ctx, "/v1/capability/revoke", struct {
+		Token  string `json:"token"`
+		Reason string `json:"reason,omitempty"`
+	}{Token: token, Reason: reason}, &out)
+}
+
 // EndLease revokes every capability of a lease without needing the session (or
 // its token). It is what a supervisor calls when it sees a lease die: the
 // call is idempotent, so a watchdog that fires twice reports revoked=0 the
