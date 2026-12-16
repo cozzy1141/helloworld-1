@@ -79,8 +79,8 @@ test-lane-image:
 test-control-image:
 	python3 deploy/test_dockerfile_control_cred_image.py
 
-# mcp-relay override 固化：control 镜像烘入 aggregator、compose 指向镜像路径并固化
-# BLOCKED_TOOLS、仓内工具表含 lane_notify；运行时校验见 deploy/check_mcp_relay_override.py --live。
+# mcp-relay override：验证 Compose 只读单文件 bind、BLOCKED_TOOLS 与启动自检。
+# 需要 PyYAML；运行中容器的校验见 deploy/check_mcp_relay_override.py --live。
 test-mcp-relay-override:
 	python3 deploy/test_mcp_relay_override_persist.py
 

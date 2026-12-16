@@ -343,13 +343,8 @@ COPY --from=build /out/acp-remote /usr/local/bin/acp-remote
 COPY --from=executor /opt/bridge/acp-bun /opt/bridge/acp-bun
 COPY deploy/codeg-mcp-relay.py /usr/local/bin/codeg-mcp-relay
 COPY deploy/claude-transcript-sync.py /usr/local/bin/claude-transcript-sync
-# MCP-RELAY-OVERRIDE-PERSIST-20261216：aggregator 必须从仓内烘进镜像，compose
-# 的 CODEG_MCP_BIN 直接指向 /usr/local/bin/codeg-mcp-workspace。此前线上靠手工
-# 单文件挂载 deploy-overrides/codeg-mcp-workspace.py 才能拿到 lane_notify；按仓
-# 内文档重建 mcp-relay 时该挂载丢失，lane_notify 会静默消失。烘进镜像后重建
-# control 镜像 + recreate mcp-relay 自动带仓库当前工具表（含 lane_notify）。
-# 下方 chmod RUN 再 grep 断言 lane_notify 定义/handler 与 check_user_feedback
-# broker 门在镜像内（MCP-RELAY-NOTIFY-OVERRIDE-V2），缺失直接构建失败。
+# 保留非 Compose 的默认 aggregator 副本及其构建期校验。Compose 的 mcp-relay
+# 使用独立的只读单文件 bind；不要把 override 目标路径烘入镜像，否则缺挂载会静默回退。
 COPY deploy/codeg-mcp-workspace.py /usr/local/bin/codeg-mcp-workspace
 # 上述两个脚本都 `import executor_target`（配置驱动的执行端目标解析）；脚本以
 # /usr/local/bin/<script> 运行时 sys.path 含脚本目录，模块必须安装在同一目录，
