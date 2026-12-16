@@ -184,20 +184,26 @@ cron 正文的最小改动（Muse 侧，本分支不改）：
 
 ## 10. 部署与回测
 
-工具改的是 `deploy/codeg-mcp-workspace.py`；线上实际执行的是
-`CODEG_MCP_BIN=/home/collin/.local/bin/codeg-mcp-workspace`（见
-`deploy/docker/compose.control.yml`）。合入 beta 后需要**人工**：
+工具在 `deploy/codeg-mcp-workspace.py`；control 镜像构建时把它 COPY 到
+`/usr/local/bin/codeg-mcp-workspace`，`compose.control.yml` 的
+`CODEG_MCP_BIN` 指向该路径，并显式固化 `CODEG_MCP_RELAY_BLOCKED_TOOLS`
+（`workspace_bash,workspace_sync,workspace_control_bash`，`lane_notify` 放行）。
+不再依赖宿主 `~/.local/bin` wrapper 或 `deploy-overrides` 手工单文件挂载。
+
+合入 beta 后在控制面 repo 根目录重建 mcp-relay：
 
 ```bash
-# 1) 同步脚本并触发聚合器重载（会杀旧进程，relay/client 自动重连）
-install -m 0755 deploy/codeg-mcp-workspace.py ~/.local/bin/codeg-mcp-workspace
-touch ~/.local/state/bridge/workspace-mcp.reload
+sudo docker build -f deploy/docker/Dockerfile --target control \
+  --build-arg VERSION="$(./bridge version 2>/dev/null | awk '{print $NF}' || echo dev)" \
+  -t bridge-control:local .
+sudo docker compose -f deploy/docker/compose.control.yml up -d --force-recreate mcp-relay
 
-# 2) 裸 MCP 握手确认工具出现在 tools/list
-#    期望看到 lane_notify；再用一次 start 事件验证落盘与幂等
+# 自动校验：容器内文件哈希与仓内一致 + 工具表含 lane_notify + BLOCKED_TOOLS 不含它
+python3 deploy/check_mcp_relay_override.py --live
 
-# 3) 读者
+# 读者
 python3 deploy/lane_inbox.py --json
 ```
 
+全栈重建用 `bash deploy/docker/run-control-compose.sh`（末尾自动跑同一校验）。
 回测清单见 `reports/lane-notify-inbox-20261212.md`。
