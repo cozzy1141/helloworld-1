@@ -12,15 +12,18 @@ package dash
 //     指纹）与 dash 的管理员审计（谁在哪个 IP 做的）。
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/stickland1101/bridge/internal/credbroker"
+	"github.com/stickland1101/bridge/internal/credevents"
 )
 
 // credsEntryView 是面板可见的条目元数据。它刻意不是 KeyEntry：值之外，
@@ -85,7 +88,38 @@ func (c *Collector) credsEnabled() bool {
 	return strings.TrimSpace(c.cfg.CredsStorePath) != "" && strings.TrimSpace(c.cfg.CredsKeyFile) != ""
 }
 
+// credsDBPath resolves the unified credential-event database path.
+func (c *Collector) credsDBPath() string {
+	if p := strings.TrimSpace(c.cfg.CredsDBPath); p != "" {
+		return p
+	}
+	return credevents.DefaultPath()
+}
+
+// credsAuditJSONLDisabled mirrors the broker switch: once dash has cut over to
+// reading cred_events, operators set BRIDGE_CRED_AUDIT_JSONL=off and dash stops
+// creating/appending audit.jsonl (unified DB remains the audit trail).
+func credsAuditJSONLDisabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("BRIDGE_CRED_AUDIT_JSONL"))) {
+	case "off", "0", "false", "no":
+		return true
+	}
+	return false
+}
+
+// credsUnifiedSink lazily opens one process-shared unified sink so concurrent
+// dash requests do not race each other's spool replay.
+func (c *Collector) credsUnifiedSink() *credevents.Sink {
+	c.credsSinkOnce.Do(func() {
+		c.credsSink = credevents.OpenSink(credevents.Options{Path: c.credsDBPath()})
+	})
+	return c.credsSink
+}
+
 // openCreds 打开密钥库。主密钥缺失/权限不对时返回错误而不是降级为明文。
+// Keystore audit rows dual-write to audit.jsonl (transition) and cred_events
+// in bridge.db; when BRIDGE_CRED_AUDIT_JSONL=off the JSONL copy is not even
+// created.
 func (c *Collector) openCreds() (*credbroker.KeyStore, error) {
 	if !c.credsEnabled() {
 		return nil, fmt.Errorf("密钥库未启用（需 -creds-store 与 -creds-key-file）")
@@ -94,15 +128,133 @@ func (c *Collector) openCreds() (*credbroker.KeyStore, error) {
 	if err != nil {
 		return nil, err
 	}
+	jsonlOff := credsAuditJSONLDisabled()
 	auditPath := c.cfg.CredsAuditPath
-	if auditPath == "" {
+	if jsonlOff {
+		auditPath = ""
+	} else if auditPath == "" {
 		auditPath = filepath.Join(c.cfg.CredsStorePath, "audit.jsonl")
 	}
 	audit, err := credbroker.OpenAuditLog(auditPath)
 	if err != nil {
 		return nil, err
 	}
+	if sink := c.credsUnifiedSink(); sink != nil {
+		audit.SetSink(credevents.NewBrokerAuditSink(sink))
+		if jsonlOff {
+			audit.SetFileEnabled(false)
+		}
+	}
 	return credbroker.OpenKeyStore(c.credsStorePath(), master, audit)
+}
+
+// handleCredsAudit serves GET /api/creds/audit: unified denial distribution and
+// renewal health from bridge.db (admin only; no credential values exist here).
+func (c *Collector) handleCredsAudit(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "GET only", http.StatusMethodNotAllowed)
+		return
+	}
+	if !c.requireAdminRole(w, r, "creds.audit", "") {
+		return
+	}
+	nowMS := time.Now().UTC().UnixMilli()
+	sinceMS := queryDurationMS(r, "since_s", 24*time.Hour, nowMS)
+	windowMS := queryWindowMS(r, "window_s", time.Hour)
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	st, err := credevents.Open(ctx, credevents.Options{Path: c.credsDBPath()})
+	if err != nil {
+		writeJSONStatus(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	defer st.Close()
+	writeJSON(w, st.Overview(ctx, sinceMS, nowMS, windowMS))
+}
+
+// handleCredsDenials serves GET /api/creds/denials (denial distribution).
+func (c *Collector) handleCredsDenials(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "GET only", http.StatusMethodNotAllowed)
+		return
+	}
+	if !c.requireAdminRole(w, r, "creds.denials", "") {
+		return
+	}
+	nowMS := time.Now().UTC().UnixMilli()
+	sinceMS := queryDurationMS(r, "since_s", 24*time.Hour, nowMS)
+	limit, _ := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("limit")))
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	st, err := credevents.Open(ctx, credevents.Options{Path: c.credsDBPath()})
+	if err != nil {
+		writeJSONStatus(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	defer st.Close()
+	d, err := st.DenialStats(ctx, sinceMS, limit)
+	if err != nil {
+		writeJSONStatus(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "db_path": st.Path(), "denials": d})
+}
+
+// handleCredsRenewals serves GET /api/creds/renewals (renewal health).
+func (c *Collector) handleCredsRenewals(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "GET only", http.StatusMethodNotAllowed)
+		return
+	}
+	if !c.requireAdminRole(w, r, "creds.renewals", "") {
+		return
+	}
+	nowMS := time.Now().UTC().UnixMilli()
+	windowMS := queryWindowMS(r, "window_s", time.Hour)
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	st, err := credevents.Open(ctx, credevents.Options{Path: c.credsDBPath()})
+	if err != nil {
+		writeJSONStatus(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	defer st.Close()
+	h, err := st.RenewalHealth(ctx, nowMS, windowMS)
+	if err != nil {
+		writeJSONStatus(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "db_path": st.Path(), "renewals": h})
+}
+
+func queryWindowMS(r *http.Request, key string, def time.Duration) int64 {
+	q := r.URL.Query()
+	if raw := strings.TrimSpace(q.Get(strings.TrimSuffix(key, "_s") + "_ms")); raw != "" {
+		if v, err := strconv.ParseInt(raw, 10, 64); err == nil && v > 0 {
+			return v
+		}
+	}
+	if raw := strings.TrimSpace(q.Get(key)); raw != "" {
+		if sec, err := strconv.ParseInt(raw, 10, 64); err == nil && sec > 0 {
+			return sec * 1000
+		}
+	}
+	return int64(def / time.Millisecond)
+}
+
+func queryDurationMS(r *http.Request, key string, def time.Duration, nowMS int64) int64 {
+	q := r.URL.Query()
+	if raw := strings.TrimSpace(q.Get(strings.TrimSuffix(key, "_s") + "_ms")); raw != "" {
+		if v, err := strconv.ParseInt(raw, 10, 64); err == nil && v > 0 {
+			return v
+		}
+	}
+	if raw := strings.TrimSpace(q.Get(key)); raw != "" {
+		if sec, err := strconv.ParseInt(raw, 10, 64); err == nil && sec > 0 {
+			return nowMS - sec*1000
+		}
+	}
+	return nowMS - int64(def/time.Millisecond)
 }
 
 func (c *Collector) credsViewList() credsView {

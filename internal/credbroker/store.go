@@ -64,12 +64,13 @@ var ErrNotFound = errors.New("cred-broker: not found")
 // atomic-replace discipline as the existing claim/nonce stores. The POC is a
 // single process, so the mutex is the only concurrency control needed.
 type Store struct {
-	mu    sync.Mutex
-	nowMu sync.RWMutex
-	path  string
-	now   func() time.Time
-	caps  map[string]*Capability // token sha256 -> record
-	dirty bool
+	mu      sync.Mutex
+	nowMu   sync.RWMutex
+	path    string
+	now     func() time.Time
+	caps    map[string]*Capability // token sha256 -> record
+	dirty   bool
+	capSink CapabilitySink
 }
 
 type storeFile struct {
@@ -267,6 +268,7 @@ func (s *Store) Issue(in IssueInput) (string, *Capability, error) {
 		delete(s.caps, sum)
 		return "", nil, err
 	}
+	s.notifyCapabilityLocked(c)
 	return token, c.Clone(), nil
 }
 
@@ -505,6 +507,7 @@ func (s *Store) Revoke(token, reason string) (*Capability, error) {
 	if err := s.saveLocked(); err != nil {
 		return nil, err
 	}
+	s.notifyCapabilityLocked(c)
 	return c.Clone(), nil
 }
 
@@ -526,11 +529,13 @@ func (s *Store) revokeMatching(reason string, match func(*Capability) bool) (int
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n := 0
+	var changed []*Capability
 	for _, c := range s.caps {
 		if c.Status == StatusRevoked || !match(c) {
 			continue
 		}
 		s.revokeLocked(c, reason)
+		changed = append(changed, c)
 		n++
 	}
 	if n == 0 {
@@ -538,6 +543,9 @@ func (s *Store) revokeMatching(reason string, match func(*Capability) bool) (int
 	}
 	if err := s.saveLocked(); err != nil {
 		return 0, err
+	}
+	for _, c := range changed {
+		s.notifyCapabilityLocked(c)
 	}
 	return n, nil
 }
@@ -734,6 +742,7 @@ func (s *Store) Renew(token string, ttl time.Duration) (*Capability, error) {
 	if err := s.saveLocked(); err != nil {
 		return nil, err
 	}
+	s.notifyCapabilityLocked(c)
 	return c.Clone(), nil
 }
 

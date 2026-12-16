@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/stickland1101/bridge/internal/client"
+	"github.com/stickland1101/bridge/internal/credevents"
 	"github.com/stickland1101/bridge/internal/enroll"
 	"github.com/stickland1101/bridge/internal/keepersnap"
 	"github.com/stickland1101/bridge/internal/lanequeue"
@@ -412,6 +413,10 @@ type Config struct {
 	CredsKeyFile string
 	// CredsAuditPath 是密钥库审计日志路径（空=<store>/audit.jsonl）。
 	CredsAuditPath string
+	// CredsDBPath 是统一凭据事件库路径（bridge.db；空=BRIDGE_DB/默认）。
+	// 凭据事件与当前态元数据写入 cred_events/cred_capabilities 表，
+	// audit.jsonl 仅保留为双写过渡（BRIDGE_CRED_AUDIT_JSONL=off 后停写）。
+	CredsDBPath string
 
 	// FirstFramePath 是首帧快照落盘路径。空表示不启用首帧旧值回填。
 	FirstFramePath string
@@ -474,6 +479,10 @@ type Collector struct {
 	threePoolCachedAt time.Time
 	threePoolNow      func() time.Time
 	threePoolCollect  func() (*ThreePoolState, error)
+
+	// 凭据事件库共享写句柄（惰性打开；Open 失败时内部降级到本地 spool）。
+	credsSinkOnce sync.Once
+	credsSink     *credevents.Sink
 
 	// gate 是探活分级门（probe_tier.go）；nil 表示未启用分级。
 	gate *probeGate
@@ -1169,6 +1178,12 @@ func (c *Collector) Handler(authSpec string) http.Handler {
 			c.handleExecutorImport(w, r)
 		case strings.HasSuffix(p, "/api/agents"):
 			c.handleAgents(w, r)
+		case strings.HasSuffix(p, "/api/creds/audit"):
+			c.handleCredsAudit(w, r)
+		case strings.HasSuffix(p, "/api/creds/denials"):
+			c.handleCredsDenials(w, r)
+		case strings.HasSuffix(p, "/api/creds/renewals"):
+			c.handleCredsRenewals(w, r)
 		case strings.HasSuffix(p, "/api/creds"):
 			c.handleCreds(w, r)
 		case strings.HasSuffix(p, "/api/failures"):

@@ -413,7 +413,8 @@ func (l *LeaseIssuer) Bootstrap(spec LeaseSpec) (string, *Capability, error) {
 	if err := l.Audit.Write(Event{
 		Actor: "lease-host", Event: "cap.bootstrap", TokenID: cap.ID,
 		Trace: cap.Trace, Session: cap.Session, Lane: cap.Lane, Backend: cap.Backend,
-		Lease: cap.Lease, Kind: cap.KindOrDefault(), Decision: "allow", Result: "ok",
+		Lease: cap.Lease, Repo: cap.Repo, Kind: cap.KindOrDefault(),
+		Entry: strings.Join(entries, ","), Decision: "allow", Result: "ok",
 		GrantType: grantType, TargetRef: targetRef,
 		Detail: fmt.Sprintf("kind=%s repo=%s entries=%s grant_type=%s target_ref=%s ttl=%s max_ttl=%s renew_s=%d max_renews=%d",
 			cap.KindOrDefault(), cap.Repo, strings.Join(entries, ","), grantType, targetRef,
@@ -437,9 +438,14 @@ func (l *LeaseIssuer) Renew(token, lease, lane string, ttl time.Duration) (*Capa
 		if errors.As(err, &d) {
 			code = string(d.Code)
 		}
-		_ = l.Audit.Write(Event{Actor: "lease-host", Event: "cap.renew",
+		ev := Event{Actor: "lease-host", Event: "cap.renew",
 			Lease: lease, Lane: lane, Decision: "deny", Result: "denied",
-			Code: code, Detail: "renew refused"})
+			Code: code, Detail: "renew refused"}
+		if c, lerr := l.Store.Lookup(token); lerr == nil && c != nil {
+			ev.Kind = c.KindOrDefault()
+			ev.Trace, ev.Session, ev.Backend, ev.Repo = c.Trace, c.Session, c.Backend, c.Repo
+		}
+		_ = l.Audit.Write(ev)
 		return nil, err
 	}
 	grantType, targetRef := cap.auditGrants()
@@ -881,6 +887,7 @@ func (s *Store) RenewLease(token, lease, lane string, ttl time.Duration) (*Capab
 	if err := s.saveLocked(); err != nil {
 		return nil, err
 	}
+	s.notifyCapabilityLocked(c)
 	return c.Clone(), nil
 }
 

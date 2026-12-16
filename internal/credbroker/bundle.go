@@ -548,6 +548,8 @@ func (b *BundlePush) auditAllow(cap *Capability, entry, repo, ref string, size i
 	ev.Entry = entry
 	ev.Op = OpPush
 	ev.Scope = ref
+	ev.Repo = repo
+	ev.Ref = ref
 	ev.Decision = "allow"
 	ev.Result = "ok"
 	ev.Detail = fmt.Sprintf("repo=%s old=%s new=%s bytes=%d", repo, shortOID(old), shortOID(new), size)
@@ -564,6 +566,9 @@ func (b *BundlePush) deny(w http.ResponseWriter, cap *Capability, d *Denial, r *
 	ev.Entry = d.Entry
 	ev.Op = d.Op
 	ev.Scope = d.Scope
+	if d.Op == OpPush {
+		ev.Ref = d.Scope
+	}
 	ev.Decision = "deny"
 	ev.Result = "denied"
 	ev.Code = string(d.Code)

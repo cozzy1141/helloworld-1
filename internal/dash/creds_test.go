@@ -2,6 +2,7 @@ package dash
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -10,7 +11,10 @@ import (
 	"strings"
 	"testing"
 
+	"time"
+
 	"github.com/stickland1101/bridge/internal/credbroker"
+	"github.com/stickland1101/bridge/internal/credevents"
 )
 
 const dashFakeSecret = "ghs_dashfake_0123456789abcdefghij"
@@ -48,6 +52,7 @@ func setupCredsDash(t *testing.T, withKey bool) (*Collector, string, string) {
 		AdminStore:     st,
 		CredsStorePath: storeDir,
 		CredsKeyFile:   keyFile,
+		CredsDBPath:    filepath.Join(dir, "bridge.db"),
 	})
 	return c, storeDir, keyFile
 }
@@ -267,5 +272,193 @@ func TestCredsRequiresCSRFHeader(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(storeDir, credbroker.KeystoreFile)); !os.IsNotExist(err) {
 		t.Fatal("CSRF-less POST wrote the keystore")
+	}
+}
+
+func TestCredsUnifiedAuditEndpoints(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "bridge.db")
+	af := filepath.Join(dir, "admins.json")
+	ap := filepath.Join(dir, "dash-audit.jsonl")
+	st, err := NewAdminStore(af, ap, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertUser("admin", "apw", RoleAdmin); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertUser("view", "vpw", RoleViewer); err != nil {
+		t.Fatal(err)
+	}
+	rt := loadRouter(t, "")
+	c := New(rt, Config{AdminStore: st, CredsDBPath: dbPath})
+
+	now := time.Now().UTC()
+	db, err := credevents.Open(context.Background(), credevents.Options{Path: dbPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := "cbt" + "_UnifiedDash_0123456789"
+	for _, e := range []credevents.Event{
+		{TS: now.Add(-2 * time.Minute).UnixMilli(), Actor: "lane", Event: "use.git", Entry: "gh",
+			Lane: "lane-a", Repo: "acme/repo", Ref: "refs/heads/fix/x", Op: "push",
+			Decision: "deny", Code: "ref-denied", Result: "denied", Detail: "token=" + secret},
+		{TS: now.Add(-time.Minute).UnixMilli(), Actor: "lane", Event: "use.git", Entry: "gh",
+			Lane: "lane-a", Repo: "acme/repo", Decision: "allow", Result: "ok"},
+		{TS: now.Add(-time.Minute).UnixMilli(), Actor: "lease-host", Event: "cap.renew",
+			Lane: "lane-a", Lease: "lease-a", Repo: "acme/repo", Decision: "deny",
+			Code: "renew-too-soon", Result: "denied"},
+	} {
+		if _, err := db.AppendEvent(context.Background(), e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.UpsertCapability(context.Background(), credevents.CapabilityRecord{
+		ID: "aaaaaaaaaaaa", Status: "active", Kind: "git", Repo: "acme/repo", Lease: "lease-a",
+		Lane: "lane-a", IssuedAtMS: now.Add(-time.Hour).UnixMilli(),
+		ExpiresAtMS: now.Add(5 * time.Minute).UnixMilli(), RenewCount: 2, MaxRenews: 2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpsertCapability(context.Background(), credevents.CapabilityRecord{
+		ID: "bbbbbbbbbbbb", Status: "revoked", Kind: "git", Repo: "acme/repo",
+		IssuedAtMS: now.Add(-2 * time.Hour).UnixMilli(), ExpiresAtMS: now.Add(time.Hour).UnixMilli(),
+		RevokedAtMS: now.Add(-time.Minute).UnixMilli(), RevokeReason: "lease-end",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	h := c.Handler("")
+	// Viewer cannot read the audit summary.
+	if w := doReq(h, "GET", "/api/creds/audit", "view", "vpw", ""); w.Code != http.StatusForbidden {
+		t.Fatalf("viewer audit status = %d", w.Code)
+	}
+	// Unified overview endpoint.
+	w := doReq(h, "GET", "/api/creds/audit?since_s=3600&window_s=600", "admin", "apw", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("audit status = %d body=%s", w.Code, w.Body.String())
+	}
+	if bytes.Contains(w.Body.Bytes(), []byte(secret)) {
+		t.Fatal("audit endpoint leaked token")
+	}
+	var ov credevents.Overview
+	if err := json.Unmarshal(w.Body.Bytes(), &ov); err != nil {
+		t.Fatalf("parse overview: %v body=%s", err, w.Body.String())
+	}
+	if !ov.OK || ov.Denials.Denied != 2 || ov.Denials.Allowed != 1 {
+		t.Fatalf("overview denials = %+v", ov.Denials)
+	}
+	if !bucketHas(ov.Denials.ByCode, "ref-denied", 1) || !bucketHas(ov.Denials.ByCode, "renew-too-soon", 1) {
+		t.Fatalf("overview codes = %+v", ov.Denials.ByCode)
+	}
+	if ov.Renewals.Total != 2 || ov.Renewals.Active != 1 || ov.Renewals.Revoked != 1 ||
+		ov.Renewals.ExpiringSoon != 1 || ov.Renewals.NearMaxRenews != 1 || ov.Renewals.FailedRenews != 1 {
+		t.Fatalf("overview renewals = %+v", ov.Renewals)
+	}
+	if ov.Renewals.LastRenewAtMS != 0 {
+		t.Fatalf("unexpected last renew: %+v", ov.Renewals)
+	}
+
+	// Dedicated denial distribution endpoint.
+	w = doReq(h, "GET", "/api/creds/denials?since_s=3600", "admin", "apw", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("denials status = %d body=%s", w.Code, w.Body.String())
+	}
+	var dr struct {
+		OK      bool                   `json:"ok"`
+		DBPath  string                 `json:"db_path"`
+		Denials credevents.DenialStats `json:"denials"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &dr); err != nil || !dr.OK || dr.DBPath != dbPath || dr.Denials.Denied != 2 {
+		t.Fatalf("denials response = %s err=%v", w.Body.String(), err)
+	}
+	if !bucketHas(dr.Denials.ByEntry, "gh", 1) || !bucketHas(dr.Denials.ByRepo, "acme/repo", 2) {
+		t.Fatalf("denials buckets = %+v", dr.Denials)
+	}
+
+	// Dedicated renewal health endpoint with a 10-minute window.
+	w = doReq(h, "GET", "/api/creds/renewals?window_s=600", "admin", "apw", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("renewals status = %d body=%s", w.Code, w.Body.String())
+	}
+	var rr struct {
+		OK       bool                     `json:"ok"`
+		Renewals credevents.RenewalHealth `json:"renewals"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &rr); err != nil || !rr.OK {
+		t.Fatalf("renewals response = %s err=%v", w.Body.String(), err)
+	}
+	if rr.Renewals.WindowMS != int64(600*time.Second/time.Millisecond) ||
+		rr.Renewals.ExpiringSoon != 1 || rr.Renewals.NearMaxRenews != 1 {
+		t.Fatalf("renewals health = %+v", rr.Renewals)
+	}
+
+	// Old since window excludes the seeded denial rows.
+	w = doReq(h, "GET", "/api/creds/denials?since_s=1", "admin", "apw", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("recent denials status = %d", w.Code)
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &dr); err != nil || dr.Denials.Denied != 0 {
+		t.Fatalf("since window did not filter: %s", w.Body.String())
+	}
+}
+
+func bucketHas(bs []credevents.Bucket, key string, count int64) bool {
+	for _, b := range bs {
+		if b.Key == key && b.Count == count {
+			return true
+		}
+	}
+	return false
+}
+
+func TestCredsCutoverStopsAuditJSONL(t *testing.T) {
+	t.Setenv("BRIDGE_CRED_AUDIT_JSONL", "off")
+	c, storeDir, _ := setupCredsDash(t, true)
+	h := c.Handler("")
+	body := credsBody(t, map[string]any{
+		"op": "import", "name": "git/github", "kind": "git",
+		"username": "x-access-token", "upstream": "https://github.com",
+		"ops": []string{"fetch"}, "repos": []string{"acme/demo"},
+		"secret": dashFakeSecret,
+	})
+	w := doReq(h, "POST", "/api/creds", "admin", "apw", body)
+	if w.Code != http.StatusOK {
+		t.Fatalf("import status = %d body=%s", w.Code, w.Body.String())
+	}
+	if bytes.Contains(w.Body.Bytes(), []byte(dashFakeSecret)) {
+		t.Fatal("response leaked secret")
+	}
+	// Once cut over, audit.jsonl is not created or written.
+	if _, err := os.Stat(filepath.Join(storeDir, "audit.jsonl")); !os.IsNotExist(err) {
+		t.Fatalf("audit.jsonl exists/was created after cutover: %v", err)
+	}
+	// Keystore audit events are in cred_events in the unified DB, sans secret.
+	dbPath := filepath.Join(filepath.Dir(storeDir), "bridge.db")
+	db, err := credevents.Open(context.Background(), credevents.Options{Path: dbPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	evs, err := db.QueryEvents(context.Background(), credevents.EventQuery{Limit: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, ev := range evs {
+		if ev.Event == "key.import" {
+			found = true
+		}
+		if strings.Contains(ev.Detail, dashFakeSecret) || strings.Contains(ev.Reason, dashFakeSecret) {
+			t.Fatalf("unified event leaked secret: %+v", ev)
+		}
+	}
+	if !found {
+		t.Fatalf("key.import event missing from unified DB: %+v", evs)
+	}
+	raw, _ := os.ReadFile(dbPath)
+	if bytes.Contains(raw, []byte(dashFakeSecret)) {
+		t.Fatal("bridge.db contains plaintext keystore secret")
 	}
 }

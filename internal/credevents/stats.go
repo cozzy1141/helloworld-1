@@ -3,7 +3,6 @@ package credevents
 import (
 	"context"
 	"fmt"
-	"strings"
 	"time"
 )
 
@@ -195,10 +194,4 @@ func (s *Store) Overview(ctx context.Context, sinceMS, nowMS, windowMS int64) Ov
 	out.Denials = d
 	out.Renewals = r
 	return out
-}
-
-// NormalizeLimit is used by callers that pass a textual limit.
-func NormalizeLimit(raw string, def int) int {
-	_ = strings.TrimSpace(raw)
-	return def
 }

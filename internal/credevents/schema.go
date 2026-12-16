@@ -328,9 +328,10 @@ CREATE INDEX IF NOT EXISTS idx_cred_cap_lane ON cred_capabilities(lane_id, statu
 	},
 }
 
-// init applies forward-only domain migrations inside BEGIN IMMEDIATE. It reads
-// PRAGMA user_version for diagnostics but never overwrites a core schema value:
-// the unified file can be owned/migrated by bridgedb at the same time.
+// init applies forward-only domain migrations inside BEGIN IMMEDIATE. The
+// unified file can be owned/migrated by bridgedb at the same time, so domain
+// state is authoritative in cred_schema_migrations; PRAGMA user_version is only
+// seeded when still unset (0) and never overwrites another package's value.
 func (s *Store) init(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, credMigrationsSQL); err != nil {
 		return fmt.Errorf("credevents: init migration table: %w", err)
@@ -377,6 +378,16 @@ func (s *Store) init(ctx context.Context) error {
 			`INSERT INTO cred_schema_migrations(version,name,checksum,applied_at,applied_by) VALUES(?,?,?,?,?)`,
 			m.Version, m.Name, sum, s.nowMS(), s.opts.Role); err != nil {
 			return fmt.Errorf("credevents: record migration %d: %w", m.Version, err)
+		}
+	}
+	// Track the domain revision in SQLite's user_version too, but only when the
+	// shared file has no file-wide version yet: core bridgedb or another domain
+	// package may own the PRAGMA on the same physical bridge.db. Applied
+	// migrations/checksums stay authoritative in cred_schema_migrations.
+	var userVersion int
+	if err := tx.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&userVersion); err == nil && userVersion == 0 {
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, CredSchemaVersion)); err != nil {
+			return fmt.Errorf("credevents: set user_version: %w", err)
 		}
 	}
 	if err := tx.Commit(); err != nil {
