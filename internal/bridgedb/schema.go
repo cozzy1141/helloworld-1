@@ -542,8 +542,140 @@ CREATE TABLE IF NOT EXISTS advisory_locks (
 CREATE INDEX IF NOT EXISTS idx_advisory_locks_expires ON advisory_locks(expires_at);
 `
 
+// schemaV2 adds the cross-executor mailbox (phase 1 storage core) on top of
+// the unified DB. It is a separate forward-only migration so databases created
+// by the phase-1 unified DB implementation keep their schema v1 checksum and
+// upgrade in place. No network/API or point-to-point transport is introduced
+// here: the control plane owns these tables and lanes interact only through the
+// mailbox store/API in later phases.
+const schemaV2 = `
+CREATE TABLE IF NOT EXISTS lane_bindings (
+	lane_id TEXT PRIMARY KEY,
+	lease_id TEXT NOT NULL,
+	lease_epoch INTEGER NOT NULL DEFAULT 1 CHECK (lease_epoch >= 1),
+	session_id TEXT NOT NULL DEFAULT '',
+	trace TEXT NOT NULL DEFAULT '',
+	capability_id TEXT NOT NULL DEFAULT '',
+	updated_at_ms INTEGER NOT NULL,
+	CHECK (length(lane_id) BETWEEN 1 AND 128),
+	CHECK (length(lease_id) BETWEEN 1 AND 256),
+	CHECK (length(session_id) <= 256),
+	CHECK (length(trace) <= 256),
+	CHECK (length(capability_id) <= 256)
+);
+CREATE INDEX IF NOT EXISTS idx_lane_bindings_lease ON lane_bindings(lease_id, lease_epoch);
+
+CREATE TABLE IF NOT EXISTS messages (
+	id TEXT PRIMARY KEY,
+	idempotency_key TEXT NOT NULL,
+	from_lane TEXT NOT NULL,
+	to_lane TEXT,
+	topic TEXT,
+	channel_key TEXT NOT NULL,
+	kind TEXT NOT NULL CHECK (kind IN ('request','response','event','control','handoff')),
+	correlation_id TEXT NOT NULL DEFAULT '',
+	reply_to TEXT NOT NULL DEFAULT '',
+	payload_ref TEXT NOT NULL DEFAULT '',
+	body TEXT NOT NULL DEFAULT '',
+	body_bytes INTEGER NOT NULL DEFAULT 0 CHECK (body_bytes >= 0 AND body_bytes <= 4096),
+	seq INTEGER NOT NULL CHECK (seq >= 1),
+	created_at_ms INTEGER NOT NULL,
+	expires_at_ms INTEGER NOT NULL DEFAULT 0,
+	ack_required INTEGER NOT NULL DEFAULT 1 CHECK (ack_required IN (0,1)),
+	trace TEXT NOT NULL DEFAULT '',
+	metadata_json TEXT NOT NULL DEFAULT '{}',
+	dead_letter INTEGER NOT NULL DEFAULT 0 CHECK (dead_letter IN (0,1)),
+	dead_letter_reason TEXT NOT NULL DEFAULT '',
+	dead_letter_at_ms INTEGER NOT NULL DEFAULT 0,
+	CHECK ((to_lane IS NOT NULL) <> (topic IS NOT NULL)),
+	CHECK (length(from_lane) BETWEEN 1 AND 128),
+	CHECK (to_lane IS NULL OR length(to_lane) BETWEEN 1 AND 128),
+	CHECK (topic IS NULL OR length(topic) BETWEEN 1 AND 128),
+	CHECK (length(channel_key) BETWEEN 1 AND 160),
+	CHECK (length(idempotency_key) BETWEEN 1 AND 512),
+	CHECK (length(kind) BETWEEN 1 AND 32),
+	CHECK (length(correlation_id) <= 256),
+	CHECK (length(reply_to) <= 256),
+	CHECK (length(payload_ref) <= 512),
+	CHECK (length(body) <= 4096),
+	CHECK (length(trace) <= 256),
+	CHECK (length(metadata_json) <= 16384),
+	CHECK (length(dead_letter_reason) <= 1024),
+	UNIQUE (from_lane, idempotency_key),
+	UNIQUE (from_lane, channel_key, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_messages_due ON messages(expires_at_ms, created_at_ms) WHERE expires_at_ms > 0;
+CREATE INDEX IF NOT EXISTS idx_messages_topic ON messages(topic, created_at_ms) WHERE topic IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_messages_rate ON messages(from_lane, created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_messages_dead_letter ON messages(dead_letter, dead_letter_at_ms) WHERE dead_letter = 1;
+
+CREATE TABLE IF NOT EXISTS message_deliveries (
+	message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+	lane_id TEXT NOT NULL,
+	state TEXT NOT NULL CHECK (state IN ('pending','sent','acked','expired','dead')),
+	lease_id TEXT NOT NULL DEFAULT '',
+	lease_epoch INTEGER NOT NULL DEFAULT 0 CHECK (lease_epoch >= 0),
+	attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+	next_attempt_at_ms INTEGER NOT NULL DEFAULT 0,
+	first_sent_at_ms INTEGER NOT NULL DEFAULT 0,
+	acked_at_ms INTEGER NOT NULL DEFAULT 0,
+	last_error TEXT NOT NULL DEFAULT '',
+	dead_letter INTEGER NOT NULL DEFAULT 0 CHECK (dead_letter IN (0,1)),
+	dead_letter_at_ms INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (message_id, lane_id),
+	CHECK (length(lane_id) BETWEEN 1 AND 128),
+	CHECK (length(lease_id) <= 256),
+	CHECK (length(last_error) <= 1024)
+);
+CREATE INDEX IF NOT EXISTS idx_deliveries_due ON message_deliveries(state, next_attempt_at_ms, lane_id);
+CREATE INDEX IF NOT EXISTS idx_deliveries_lane_state ON message_deliveries(lane_id, state, message_id);
+CREATE INDEX IF NOT EXISTS idx_deliveries_lease_epoch ON message_deliveries(lane_id, lease_epoch, state);
+
+CREATE TABLE IF NOT EXISTS message_acks (
+	message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+	lane_id TEXT NOT NULL,
+	lease_id TEXT NOT NULL,
+	lease_epoch INTEGER NOT NULL CHECK (lease_epoch >= 1),
+	acked_at_ms INTEGER NOT NULL,
+	result TEXT NOT NULL DEFAULT 'ok'
+		CHECK (result IN ('accepted','done','rejected','failed','ok')),
+	detail_ref TEXT NOT NULL DEFAULT '',
+	PRIMARY KEY (message_id, lane_id),
+	CHECK (length(lane_id) BETWEEN 1 AND 128),
+	CHECK (length(lease_id) BETWEEN 1 AND 256),
+	CHECK (length(detail_ref) <= 512)
+);
+CREATE INDEX IF NOT EXISTS idx_message_acks_lane_time ON message_acks(lane_id, acked_at_ms);
+
+CREATE TABLE IF NOT EXISTS topic_subscriptions (
+	lane_id TEXT NOT NULL,
+	topic TEXT NOT NULL,
+	capability_id TEXT NOT NULL DEFAULT '',
+	created_at_ms INTEGER NOT NULL,
+	last_seq INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (lane_id, topic),
+	CHECK (length(lane_id) BETWEEN 1 AND 128),
+	CHECK (length(topic) BETWEEN 1 AND 128),
+	CHECK (length(capability_id) <= 256)
+);
+CREATE INDEX IF NOT EXISTS idx_topic_subscriptions_topic ON topic_subscriptions(topic, lane_id);
+
+CREATE TABLE IF NOT EXISTS mailbox_cursors (
+	lane_id TEXT NOT NULL,
+	channel_key TEXT NOT NULL,
+	last_seq_seen INTEGER NOT NULL DEFAULT 0 CHECK (last_seq_seen >= 0),
+	last_seq_acked INTEGER NOT NULL DEFAULT 0 CHECK (last_seq_acked >= 0),
+	updated_at_ms INTEGER NOT NULL,
+	PRIMARY KEY (lane_id, channel_key),
+	CHECK (length(lane_id) BETWEEN 1 AND 128),
+	CHECK (length(channel_key) BETWEEN 1 AND 160)
+);
+CREATE INDEX IF NOT EXISTS idx_mailbox_cursors_channel ON mailbox_cursors(channel_key, lane_id);
+`
+
 var migrations = []migration{
 	{Version: 1, Name: "initial_unified_schema", SQL: schemaV1},
+	{Version: 2, Name: "cross_executor_mailbox_v1", SQL: schemaV2},
 }
 
 const schemaMigrationsSQL = `
