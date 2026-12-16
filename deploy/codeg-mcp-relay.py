@@ -1086,8 +1086,9 @@ def read_secret():
         return f.read().strip()
 
 
-def pump(conn, child, send_lock, state=None):
-    lf = LineFilter(filter_client_line)
+def pump(conn, child, send_lock, state=None, lf=None):
+    if lf is None:
+        lf = LineFilter(filter_client_line)
     try:
         while True:
             try:
@@ -1220,9 +1221,19 @@ def handle(conn, addr, errlog, limiter=None, slot=None):
             bufsize=0, close_fds=True, cwd="/home/collin",
             env=env,
         )
+        # 头部同包携带的 rest 也必须过 LineFilter：直接写 child.stdin 会绕过
+        # tools/call 过滤；且半行 rest 若绕过缓冲，续行会被当独立行检查，破坏
+        # 行边界。这里的 lf 继续交给 pump 复用，半行缓冲跨 rest/后续 chunk。
+        send_lock = threading.Lock()
+        client_lf = LineFilter(filter_client_line)
         if rest:
-            child.stdin.write(rest)
-            child.stdin.flush()
+            for fwd, reply in client_lf.feed(rest):
+                if fwd:
+                    child.stdin.write(fwd)
+                    child.stdin.flush()
+                if reply:
+                    with send_lock:
+                        send_all(conn, reply)
         # 之后 socket 用非阻塞 recv/send：select 循环里可随时检查 idle/max-age/
         # client EOF 宽限，写死对端也不会在 sendall 上永久卡住。
         try:
@@ -1232,9 +1243,8 @@ def handle(conn, addr, errlog, limiter=None, slot=None):
         now = time.monotonic()
         state = {"last_activity": now, "spawn_started": now,
                  "client_done": threading.Event(), "client_done_at": None}
-        send_lock = threading.Lock()
         pump_thread = threading.Thread(
-            target=pump, args=(conn, child, send_lock, state), daemon=True)
+            target=pump, args=(conn, child, send_lock, state, client_lf), daemon=True)
         pump_thread.start()
         lf = LineFilter(lambda line: (filter_server_line(line), None))
         while True:

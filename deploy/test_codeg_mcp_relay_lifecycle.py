@@ -332,13 +332,18 @@ class LeakPathReclaimTest(_RelayFixture):
         m.EOF_GRACE = 0.2
         self._fake_mcp("import time\ntime.sleep(60)\n")
 
-        def boom(_line):
-            raise RuntimeError("filter boom")
+        orig_filter = m.filter_client_line
+
+        def boom(line):
+            if b"hello" in line:
+                raise RuntimeError("filter boom")
+            return orig_filter(line)
 
         m.filter_client_line = boom
         cli, _srv, lim, th = self._start_handle()
         try:
-            # 首帧走 lazy-spawn 直写路径；后续帧才经过 pump 的 filter_client_line。
+            # 首帧（含 header 同包 rest）也经过 filter_client_line；
+            # 后续帧 hello 触发过滤异常，必须由 pump 上报并回收槽位。
             cli.sendall(json.dumps(VALID_HEADER).encode() + b"\ninit\n")
             time.sleep(0.15)
             cli.sendall(b"hello\n")
