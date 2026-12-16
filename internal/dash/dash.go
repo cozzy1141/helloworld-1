@@ -269,8 +269,15 @@ type Snapshot struct {
 	// Overview 是概览瓦片的聚合口径：覆盖全部池、隐藏排除、同 URL 别名去重、
 	// 探活失败标不完整；按池拆分之和恒等于总计（overview.go）。
 	Overview *OverviewSummary `json:"overview,omitempty"`
-	// SessionRegistry 是 sessions.jsonl 连接态归并出的 live session 对账结果。
+	// SessionRegistry 是 sessions.jsonl 连接态归并 + 转录增长并集出的
+	// live session 对账结果（按池拆分、UUID 去重）。
 	SessionRegistry *SessionRegistry `json:"session_registry,omitempty"`
+	// SessionTranscripts 是磁盘转录（.jsonl）live 统计。
+	SessionTranscripts *SessionTranscripts `json:"session_transcripts,omitempty"`
+	// CodegConnections 是 codeg 连接源（UUID 去重 + 转录兜底）。
+	CodegConnections *CodegConnections `json:"codeg_connections,omitempty"`
+	// SessionReconcile 是 registry / relay agents / codeg connections 三源对账。
+	SessionReconcile *SessionReconciliation `json:"session_reconcile,omitempty"`
 	// DataSources 是每个采集数据源的聚合信封（status/age/error/口径）；
 	// 期望清单独立于观测固定输出，缺失显式 no_data，读取失败显式 error。
 	DataSources []DataSourceEnvelope `json:"data_sources,omitempty"`
@@ -332,6 +339,13 @@ type Config struct {
 	// SessionEventsPath 会话生命周期事件文件（shim 写）。空表示不展示会话视图。
 	SessionEventsPath string
 	SessionEventsN    int // 读取的事件条数上限，<=0 用默认 500
+	// TranscriptsDir 是 codeg acp-transcripts 根目录（递归扫描每个 agent
+	// 子目录下的 .jsonl）。空则用 KeeperSnapshot.TranscriptsPath / 环境变量 /
+	// 默认 ~/.local/share/codeg/acp-transcripts。
+	TranscriptsDir       string
+	TranscriptStaleAfter time.Duration
+	// CodegAPI 可注入 codeg 连接源（单测用）。nil 时按本机环境发现。
+	CodegAPI sched.CodegConnectionAPI
 
 	// TasksPath 是 tasklog 的 JSONL（bridge exec / acp-remote 写）。
 	// 空表示不展示任务历史。
@@ -597,25 +611,28 @@ func (c *Collector) Snapshot() Snapshot {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	out := Snapshot{
-		TS:              c.snap.TS,
-		Rev:             c.snap.Rev,
-		Version:         c.snap.Version,
-		HistoryErr:      c.snap.HistoryErr,
-		Queue:           c.snap.Queue,
-		EventsErr:       c.snap.EventsErr,
-		TasksErr:        c.snap.TasksErr,
-		TasksOn:         c.snap.TasksOn,
-		ExecQueue:       append([]taskqueue.Ticket{}, c.snap.ExecQueue...),
-		ExecQueueOn:     c.snap.ExecQueueOn,
-		ExecQueueErr:    c.snap.ExecQueueErr,
-		LaneQueueOn:     c.snap.LaneQueueOn,
-		LaneQueueErr:    c.snap.LaneQueueErr,
-		Sessions:        append([]sessionlog.Session{}, c.snap.Sessions...),
-		SessionRegistry: cloneSessionRegistry(c.snap.SessionRegistry),
-		DataSources:     copyDataSources(c.snap.DataSources),
-		Tasks:           append([]tasklog.Record{}, c.snap.Tasks...),
-		Failures:        append([]sessionlog.Event{}, c.snap.Failures...),
-		Backends:        make([]Backend, len(c.snap.Backends)),
+		TS:                 c.snap.TS,
+		Rev:                c.snap.Rev,
+		Version:            c.snap.Version,
+		HistoryErr:         c.snap.HistoryErr,
+		Queue:              c.snap.Queue,
+		EventsErr:          c.snap.EventsErr,
+		TasksErr:           c.snap.TasksErr,
+		TasksOn:            c.snap.TasksOn,
+		ExecQueue:          append([]taskqueue.Ticket{}, c.snap.ExecQueue...),
+		ExecQueueOn:        c.snap.ExecQueueOn,
+		ExecQueueErr:       c.snap.ExecQueueErr,
+		LaneQueueOn:        c.snap.LaneQueueOn,
+		LaneQueueErr:       c.snap.LaneQueueErr,
+		Sessions:           append([]sessionlog.Session{}, c.snap.Sessions...),
+		SessionRegistry:    cloneSessionRegistry(c.snap.SessionRegistry),
+		SessionTranscripts: cloneSessionTranscripts(c.snap.SessionTranscripts),
+		CodegConnections:   cloneCodegConnections(c.snap.CodegConnections),
+		SessionReconcile:   cloneSessionReconciliation(c.snap.SessionReconcile),
+		DataSources:        copyDataSources(c.snap.DataSources),
+		Tasks:              append([]tasklog.Record{}, c.snap.Tasks...),
+		Failures:           append([]sessionlog.Event{}, c.snap.Failures...),
+		Backends:           make([]Backend, len(c.snap.Backends)),
 	}
 	if c.snap.LaneQueue != nil {
 		lv := *c.snap.LaneQueue
@@ -711,6 +728,7 @@ func (c *Collector) Snapshot() Snapshot {
 		Providers:                c.snap.Providers,
 		CheckColabProviderSource: true,
 		DataSources:              c.snap.DataSources,
+		Reconcile:                c.snap.SessionReconcile,
 		Now:                      out.TS,
 	})
 	return out
@@ -948,6 +966,11 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 	out.Sessions = []sessionlog.Session{}
 	out.Failures = []sessionlog.Event{}
 	out.SessionRegistry = nil
+	out.SessionTranscripts = nil
+	out.CodegConnections = nil
+	out.SessionReconcile = nil
+	sidPool := map[string]string{}
+	var liveReg *SessionRegistry
 	if c.cfg.SessionEventsPath != "" {
 		n := c.cfg.SessionEventsN
 		if n <= 0 {
@@ -960,11 +983,58 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 			now := time.Now()
 			out.Sessions = sessionlog.BuildSessionsAt(events, now, sessionlog.ShimAlive)
 			out.Failures = sessionlog.FailureEvents(events)
-			reg := buildSessionRegistry(events, now, sessionlog.ShimAlive)
-			reg.Source = c.cfg.SessionEventsPath
-			out.SessionRegistry = reg
+			liveReg = buildSessionRegistry(events, now, sessionlog.ShimAlive)
+			liveReg.Source = c.cfg.SessionEventsPath
+			updated := fileUpdatedAt(c.cfg.SessionEventsPath)
+			if updated == 0 {
+				updated = out.TS
+			}
+			liveReg.UpdatedAt = updated
+			liveReg.AgeS = dataSourceAge(out.TS, updated)
+			for i := range events {
+				e := &events[i]
+				if e.Backend == "" {
+					continue
+				}
+				pool := overviewPoolOf(&Backend{Name: e.Backend, Provider: e.Backend, RuntimeKind: e.Backend})
+				for _, id := range []string{e.SID, e.Trace} {
+					if key := normalizeSessionID(id); key != "" {
+						sidPool[key] = pool
+					}
+				}
+			}
 		}
 	}
+	// 磁盘转录增长口径：与事件流并集（按 UUID 去重），只把 mtime 新鲜且
+	// 尾部不是 turn_end/仅 usage_update 的 .jsonl 当 live；写不进去/缺失
+	// 显示 No Data/Error，不静默当 0。
+	staleAfter := c.cfg.TranscriptStaleAfter
+	if staleAfter <= 0 {
+		staleAfter = transcriptFreshAfter
+	}
+	staleIDs := map[string]bool{}
+	if liveReg != nil {
+		for _, sid := range liveReg.StaleSIDs {
+			if key := normalizeSessionID(sid); key != "" {
+				staleIDs[key] = true
+			}
+		}
+	}
+	tr := scanTranscriptSessions(c.transcriptDir(), time.Unix(out.TS, 0), staleAfter, sidPool, staleIDs)
+	out.SessionTranscripts = tr
+	liveReg = mergeTranscriptsIntoRegistry(liveReg, tr, out.TS)
+	if liveReg != nil {
+		if liveReg.Source == "" {
+			liveReg.Source = c.transcriptDir()
+		}
+		if liveReg.UpdatedAt == 0 {
+			liveReg.UpdatedAt = out.TS
+		}
+		liveReg.AgeS = dataSourceAge(out.TS, liveReg.UpdatedAt)
+	}
+	out.SessionRegistry = liveReg
+	out.CodegConnections = collectCodegConnections(ctx, c.cfg.CodegAPI, tr, out.TS)
+	out.SessionReconcile = buildSessionReconciliation(liveReg, tr, relayState, out.CodegConnections, out.TS)
 
 	// trace 级任务历史：bridge exec / acp-remote 每 10s 内写入 start/end。
 	out.Tasks = []tasklog.Record{}

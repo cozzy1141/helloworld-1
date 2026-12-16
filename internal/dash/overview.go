@@ -24,7 +24,7 @@ import (
 // max_sessions 来自调度策略 max_local_cli 或租约/providers 上报。
 // /v1/health.resumable_sessions 含冻结/排队但仍保留的会话，不占当前槽位，
 // 不用作概览的“会话占用”分母/分子。
-const overviewSessionScope = "live session registry（sessions.jsonl 按 SID/连接态归并，排除 DISCONNECT/RETRY/MIGRATE 淘汰的旧 SID；不可读时回退 health sessions/max-free_sessions）；exec active/max_jobs 单列，不与会话混算"
+const overviewSessionScope = "live session 口径：sessions.jsonl 按 SID/连接态归并 + 磁盘转录增长（mtime 新鲜且尾部非 turn_end/仅 usage_update，按 UUID 去重）并集，排除 DISCONNECT/RETRY/MIGRATE 淘汰的旧 SID；按池 Colab/Kaggle/本地拆分；exec active/max_jobs 单列，不与会话混算"
 
 const (
 	OverviewPoolColab  = "colab"
@@ -93,10 +93,11 @@ type OverviewSummary struct {
 	SessionScope           string         `json:"session_scope"`
 	// SessionsStatus/AgeS/Error 是总览会话聚合信封；DataSources 是每个
 	// 采集数据源的完整信封（status/age/error/口径），期望清单固定输出。
-	SessionsStatus string               `json:"sessions_status,omitempty"`
-	SessionsAgeS   *int64               `json:"sessions_age_s,omitempty"`
-	SessionsError  string               `json:"sessions_error,omitempty"`
-	DataSources    []DataSourceEnvelope `json:"data_sources,omitempty"`
+	SessionsStatus   string                 `json:"sessions_status,omitempty"`
+	SessionsAgeS     *int64                 `json:"sessions_age_s,omitempty"`
+	SessionsError    string                 `json:"sessions_error,omitempty"`
+	DataSources      []DataSourceEnvelope   `json:"data_sources,omitempty"`
+	SessionReconcile *SessionReconciliation `json:"session_reconcile,omitempty"`
 }
 
 // aggregateOverview 从 Snapshot 的最终卡片列表计算概览。
@@ -123,14 +124,16 @@ type overviewSources struct {
 	Providers                []ProviderStatus
 	CheckColabProviderSource bool
 	DataSources              []DataSourceEnvelope
+	Reconcile                *SessionReconciliation
 	Now                      int64
 }
 
 func aggregateOverviewWith(backends []Backend, src overviewSources) *OverviewSummary {
 	ov := &OverviewSummary{
-		Pools:        make([]OverviewPool, 0, len(overviewPoolOrder)),
-		SessionScope: overviewSessionScope,
-		DataSources:  copyDataSources(src.DataSources),
+		Pools:            make([]OverviewPool, 0, len(overviewPoolOrder)),
+		SessionScope:     overviewSessionScope,
+		DataSources:      copyDataSources(src.DataSources),
+		SessionReconcile: cloneSessionReconciliation(src.Reconcile),
 	}
 	poolIdx := make(map[string]int, len(overviewPoolOrder))
 	for _, key := range overviewPoolOrder {
@@ -305,6 +308,10 @@ func aggregateOverviewWith(backends []Backend, src overviewSources) *OverviewSum
 				p.SessionsAgeS = dataSourceAge(now, updated)
 			}
 		}
+		if p.SessionsAgeS == nil && src.Registry != nil && src.Registry.Known && src.Registry.AgeS != nil {
+			v := *src.Registry.AgeS
+			p.SessionsAgeS = &v
+		}
 	}
 
 	// 总计从拆分回加，结构上保证 Total = sum(Pools)。
@@ -358,10 +365,14 @@ func aggregateOverviewWith(backends []Backend, src overviewSources) *OverviewSum
 		}
 	}
 	for i := range ov.Pools {
-		if ov.Pools[i].Pool == OverviewPoolColab && ov.Pools[i].SessionsAgeS != nil && ov.SessionsAgeS == nil {
+		if ov.Pools[i].SessionsAgeS != nil && ov.SessionsAgeS == nil {
 			v := *ov.Pools[i].SessionsAgeS
 			ov.SessionsAgeS = &v
 		}
+	}
+	if ov.SessionsAgeS == nil && src.Registry != nil && src.Registry.Known && src.Registry.AgeS != nil {
+		v := *src.Registry.AgeS
+		ov.SessionsAgeS = &v
 	}
 	return ov
 }
