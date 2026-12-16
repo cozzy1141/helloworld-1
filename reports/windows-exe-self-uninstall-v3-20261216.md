@@ -87,20 +87,67 @@ go build ./...
 
 日志：`/tmp/lane-lane-windowsv31103/build-linux.log`
 
-### 3.3 Race 与 Windows 交叉构建
+### 3.3 定向 race 测试（PASS）
 
-待补充（报告与分支会随验证结果更新）。
+```bash
+go test -race ./internal/selfuninstall ./internal/relay -count=1
+# ok github.com/stickland1101/bridge/internal/selfuninstall 1.074s
+# ok github.com/stickland1101/bridge/internal/relay         5.851s
+# RACE_QUICK_EXIT=0
+```
+
+日志：`/tmp/lane-lane-windowsv31103/test-race-quick.log`
+（不做整个 `cmd/bridge` 的 `-race`，避免重复编译大型 sqlite 依赖及既有非本分支
+race 抖动；`cmd/bridge` 由 §3.1 全包非 race 测试与 §3.2 Linux 构建覆盖。）
+
+### 3.4 Windows amd64 交叉构建/静态检查（生产包 PASS；既有测试文件阻塞）
+
+```bash
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./cmd/bridge ./internal/selfuninstall
+# WIN_BUILD_EXIT=0
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o /tmp/lane-lane-windowsv31103/bridge-win-amd64.exe ./cmd/bridge
+# WIN_BUILD_BIN_EXIT=0
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet ./internal/selfuninstall ./internal/relay
+# WIN_VET_INTERNAL_EXIT=0
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go test -c -o /tmp/lane-lane-windowsv31103/selfuninstall.test.exe ./internal/selfuninstall
+# WIN_TEST_SELF_EXIT=0
+```
+
+日志：`/tmp/lane-lane-windowsv31103/build-windows-pass.log`、
+`build-windows.log`。
+
+已知阻塞（既有 beta 测试，非本分支 diff）：
+
+```bash
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet ./cmd/bridge
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go test -c -o /tmp/lane-lane-windowsv31103/cmd-bridge.test.exe ./cmd/bridge
+# 均失败：cmd/bridge/relay_rebuild_deploy_test.go:208: undefined: syscall.Credential
+# / unknown field Credential in struct literal of type syscall.SysProcAttr
+```
+
+该文件不在本分支 diff 中，基线 `origin/beta` 已存在，属于 Windows 平台测试
+可移植性问题；已通过 `lane_notify` milestone 上报（见 §4）。边界：以上均为
+Linux 上交叉编译/vet/测试编译，未在真实 Windows 上运行测试，上线前仍需按
+v2 报告 §5 真机验收。
 
 ## 4. 新问题
 
-1. **既有测试竞态（非本分支改动引入）**：
+1. **既有 Windows 测试编译问题（非本分支改动引入）**：
+   `cmd/bridge/relay_rebuild_deploy_test.go:208` 使用 `syscall.Credential` /
+   `SysProcAttr.Credential`，在 `GOOS=windows` 下 `go vet ./cmd/bridge` 与
+   `go test -c ./cmd/bridge` 编译失败；基线 `origin/beta` 已存在该文件，本分支
+   未修改它。影响仅限 Windows 目标下的 cmd/bridge 测试/vet 编译，不影响本分支
+   Linux 测试与 Windows 生产二进制构建。建议后续任务用 build tag/平台 stub
+   修复该测试（或仅在 Linux 跑该用例）。已通过 `lane_notify` milestone 上报
+   （`/tmp/.local/state/bridge/lane-inbox/lane-windowsv31103/1-milestone-20261216T051348Z.json`）。
+2. **既有测试竞态（非本分支改动引入）**：
    `internal/relay/relay_fencing_test.go:367` 的
    `TestFenceRejectLogConcurrentNoLostCount` 在 beta 基线上用
    `-race -count=10` 运行会偶发丢计数（一次复现 want 1599 got 1112，
    首条 drain 竞态）；此前会话已通过 `lane_notify` milestone 上报。本分支未改
    该测试与相关 fencing 逻辑；建议另开任务修复测试/首条 drain 竞态。验收改用
    定向 race + 非 race 相关包全量测试，避免把该既有抖动误判为本分支回归。
-2. 本分支未发现其他新问题。
+3. 本分支未发现其他新问题。
 
 ## 5. 部署后真机验收与回滚
 
