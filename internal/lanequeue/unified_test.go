@@ -16,8 +16,10 @@ func TestUnifiedShadowMirrorPromptFreeAndFallback(t *testing.T) {
 	dir := t.TempDir()
 	legacyPath := filepath.Join(dir, "lane-queue.db")
 	unifiedPath := filepath.Join(dir, "bridge.db")
+	now := time.Unix(1700000000, 0)
 	s, err := Open(Options{
 		Path: legacyPath, MaxDepth: 4, UnifiedPath: unifiedPath,
+		Now: func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -40,15 +42,26 @@ func TestUnifiedShadowMirrorPromptFreeAndFallback(t *testing.T) {
 	if err := s.MirrorError(); err != nil {
 		t.Fatalf("MirrorError after enqueue: %v", err)
 	}
-	if _, err := s.ClaimTicket(ctx, res.Ticket.TicketID); err != nil {
-		t.Fatalf("ClaimTicket: %v", err)
+	claim, err := s.ClaimTicket(ctx, res.Ticket.TicketID)
+	if err != nil || claim == nil {
+		t.Fatalf("ClaimTicket: %+v err=%v", claim, err)
 	}
-	if _, err := s.MarkDispatched(ctx, res.Ticket.TicketID, "http", "ext-1", "shadow detail"); err != nil {
+	// Same wall-clock millisecond, then a clock regression. Snapshot order
+	// must still advance on each same-epoch transition.
+	marked, err := s.MarkDispatched(ctx, res.Ticket.TicketID, "http", "ext-1", "shadow detail")
+	if err != nil {
 		t.Fatalf("MarkDispatched: %v", err)
 	}
-	if _, err := s.Complete(ctx, res.Ticket.TicketID, "done"); err != nil {
+	now = now.Add(-time.Second)
+	done, err := s.Complete(ctx, res.Ticket.TicketID, "done")
+	if err != nil {
 		t.Fatalf("Complete: %v", err)
 	}
+	if !(res.Ticket.UpdatedAtMS < claim.UpdatedAtMS && claim.UpdatedAtMS < marked.UpdatedAtMS && marked.UpdatedAtMS < done.UpdatedAtMS) {
+		t.Fatalf("snapshot ordering: enqueue=%d claim=%d mark=%d done=%d", res.Ticket.UpdatedAtMS, claim.UpdatedAtMS, marked.UpdatedAtMS, done.UpdatedAtMS)
+	}
+	// A mirror delivered out of order cannot change that result.
+	s.mirrorTicket(ctx, marked)
 	if err := s.MirrorError(); err != nil {
 		t.Fatalf("MirrorError after complete: %v", err)
 	}
@@ -85,6 +98,9 @@ func TestUnifiedShadowMirrorPromptFreeAndFallback(t *testing.T) {
 		t.Fatalf("GetLaneTicket: %v", err)
 	}
 	_ = ro.Close()
+	if row.Authority != bridgedb.LaneAuthorityLegacyMirror || row.UpdatedAt != done.UpdatedAtMS {
+		t.Fatalf("mirror authority=%q updated=%d want legacy_mirror/%d", row.Authority, row.UpdatedAt, done.UpdatedAtMS)
+	}
 	if strings.Contains(row.PayloadJSON, secretPrompt) {
 		t.Fatalf("unified payload copied raw prompt: %s", row.PayloadJSON)
 	}

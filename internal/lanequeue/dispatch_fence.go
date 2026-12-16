@@ -168,9 +168,17 @@ func (s *Store) SettleDispatchStart(ctx context.Context, start DispatchStart, ve
 	if t.State != StateGranted && t.State != StateDispatched && t.State != StateUnknown {
 		return Ticket{}, ErrNotCompletable
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE dispatch_starts SET terminal_receipt_ref=?
-		 WHERE dispatch_id=? AND epoch=? AND terminal_receipt_ref=''`, receipt, start.DispatchID, start.Epoch); err != nil {
+	res, err := tx.ExecContext(ctx, `UPDATE dispatch_starts SET terminal_receipt_ref=?
+		 WHERE dispatch_id=? AND epoch=? AND terminal_receipt_ref=''`, receipt, start.DispatchID, start.Epoch)
+	if err != nil {
 		return Ticket{}, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return Ticket{}, err
+	}
+	if n != 1 {
+		return Ticket{}, ErrDispatchStartConflict
 	}
 	if err := completeTicketTx(ctx, tx, t, s.nowMS(), "verified dispatch receipt"); err != nil {
 		return Ticket{}, err

@@ -33,8 +33,9 @@ type LaneQueueStats struct {
 }
 
 // UpsertLaneTicket writes only legacy mirror rows. A snapshot replaces the
-// whole row only if its (epoch, updated_at) is newer. A high wall timestamp
-// on an old epoch cannot overwrite a newer attempt's state or ownership.
+// row only if its (epoch, updated_at) is newer (an omitted token hash is
+// retained within the same epoch). A high timestamp on an old epoch cannot
+// overwrite a newer attempt's state or ownership.
 func (s *Store) UpsertLaneTicket(ctx context.Context, in LaneTicket) (LaneTicket, error) {
 	if s.degraded != "" {
 		return LaneTicket{}, fmt.Errorf("bridgedb: degraded: %s", s.degraded)
@@ -109,7 +110,8 @@ func (s *Store) UpsertLaneTicket(ctx context.Context, in LaneTicket) (LaneTicket
 			last_error=excluded.last_error
 		WHERE lane_queue.authority=excluded.authority AND lane_queue.dispatch_id=excluded.dispatch_id
 		  AND (excluded.epoch > lane_queue.epoch OR
-		      (excluded.epoch=lane_queue.epoch AND excluded.updated_at > lane_queue.updated_at))`,
+		      (excluded.epoch=lane_queue.epoch AND excluded.updated_at > lane_queue.updated_at))
+		ON CONFLICT(dispatch_id) DO NOTHING`,
 		in.TicketID, in.DispatchID, in.LaneID, in.AgentType, in.WorkingDir,
 		in.PromptRef, payload, in.Priority, in.EstMB, in.State, in.Backend,
 		in.OwnerInstanceID, claimHash, in.Attempts, in.Epoch, in.MaxAttempts,
@@ -121,11 +123,11 @@ func (s *Store) UpsertLaneTicket(ctx context.Context, in LaneTicket) (LaneTicket
 	}
 	t, err := scanLaneTicket(tx.QueryRowContext(ctx,
 		`SELECT `+laneTicketCols+` FROM lane_queue WHERE ticket_id=?`, in.TicketID))
+	if errors.Is(err, ErrNotFound) || (err == nil && (t.Authority != LaneAuthorityLegacyMirror || t.DispatchID != in.DispatchID)) {
+		return LaneTicket{}, fmt.Errorf("%w: lane snapshot conflicts with row authority or dispatch identity", ErrConflict)
+	}
 	if err != nil {
 		return LaneTicket{}, err
-	}
-	if t.Authority != LaneAuthorityLegacyMirror || t.DispatchID != in.DispatchID {
-		return LaneTicket{}, fmt.Errorf("%w: lane snapshot conflicts with row authority or dispatch identity", ErrConflict)
 	}
 	if err := tx.Commit(); err != nil {
 		return LaneTicket{}, fmt.Errorf("bridgedb: commit lane upsert: %w", err)
@@ -151,7 +153,7 @@ func (s *Store) QueryLaneQueue(ctx context.Context, q LaneQueueQuery) ([]LaneTic
 	if limit > 1000 {
 		limit = 1000
 	}
-	sqlText := `SELECT ` + laneTicketCols + ` FROM lane_queue`
+	sqlText := `SELECT ` + s.laneTicketReadCols() + ` FROM lane_queue`
 	args := []any{}
 	if q.State != "" {
 		sqlText += ` WHERE state=?`
@@ -184,7 +186,7 @@ func (s *Store) QueryLaneQueue(ctx context.Context, q LaneQueueQuery) ([]LaneTic
 // GetLaneTicket looks up one current row by ticket_id or dispatch_id.
 func (s *Store) GetLaneTicket(ctx context.Context, ref string) (LaneTicket, error) {
 	t, err := scanLaneTicket(s.db.QueryRowContext(ctx,
-		`SELECT `+laneTicketCols+` FROM lane_queue WHERE ticket_id=? OR dispatch_id=?
+		`SELECT `+s.laneTicketReadCols()+` FROM lane_queue WHERE ticket_id=? OR dispatch_id=?
 		 ORDER BY CASE WHEN ticket_id=? THEN 0 ELSE 1 END LIMIT 1`, ref, ref, ref))
 	if errors.Is(err, sql.ErrNoRows) {
 		return LaneTicket{}, ErrNotFound
