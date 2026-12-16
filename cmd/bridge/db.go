@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/stickland1101/bridge/internal/bridgedb"
+	"github.com/stickland1101/bridge/internal/credevents"
 	"github.com/stickland1101/bridge/internal/lanequeue"
 	"github.com/stickland1101/bridge/internal/providerstatus"
 	"github.com/stickland1101/bridge/internal/relayctl"
@@ -27,7 +28,18 @@ func cmdDB(args []string) {
 	statusPath := fs.String("relay-status", relayctl.DefaultStatusPath(), "legacy relay-status.json（只读）")
 	providerStatusDir := fs.String("provider-status-dir", "", "provider-status JSON 目录（只读；空=按 dash 默认目录发现）")
 	jsonOut := fs.Bool("json", false, "输出 JSON")
-	dryRun := fs.Bool("dry-run", false, "import: 只统计，不写统一 DB")
+	dryRun := fs.Bool("dry-run", false, "import/prune: 只统计，不写统一 DB")
+	credLane := fs.String("lane", "", "cred-events/cred-denials: lane 过滤")
+	credRepo := fs.String("repo", "", "cred-events/cred-denials: repo 过滤")
+	credRef := fs.String("ref", "", "cred-events/cred-denials: ref 过滤")
+	credDecision := fs.String("decision", "", "cred-events: allow|deny 过滤")
+	credCode := fs.String("code", "", "cred-events: code 过滤")
+	credEntry := fs.String("entry", "", "cred-events/cred-denials: entry 过滤")
+	credSinceMS := fs.Int64("since-ms", 0, "cred-events/cred-denials: 起始 epoch ms（0=不限/默认窗口见子命令）")
+	credUntilMS := fs.Int64("until-ms", 0, "cred-events/cred-denials: 结束 epoch ms（0=不限）")
+	credLimit := fs.Int("limit", 0, "cred-events/cred-denials: 行数上限（默认 200，clamp 2000）")
+	pruneMaxAgeDays := fs.Int64("max-age-days", 0, "prune-cred-events: 最大保留天数（0=默认 90 天）")
+	pruneMaxRows := fs.Int64("max-rows", 0, "prune-cred-events: 最大保留行数（0=默认 1000000）")
 
 	flagArgs, rest := splitFlags(args, "json", "dry-run")
 	fs.Parse(flagArgs)
@@ -47,6 +59,12 @@ func cmdDB(args []string) {
 		dbImportRelay(*dbPath, *statusPath, *jsonOut, *dryRun)
 	case "import-provider-status":
 		dbImportProviderStatus(*dbPath, *providerStatusDir, *jsonOut, *dryRun)
+	case "cred-events":
+		dbCredEvents(*dbPath, *credLane, *credRepo, *credRef, *credDecision, *credCode, *credEntry, *credSinceMS, *credUntilMS, *credLimit, *jsonOut)
+	case "cred-denials":
+		dbCredDenials(*dbPath, *credLane, *credRepo, *credRef, *credEntry, *credSinceMS, *credUntilMS, *credLimit, *jsonOut)
+	case "prune-cred-events":
+		dbPruneCredEvents(*dbPath, *pruneMaxAgeDays, *pruneMaxRows, *dryRun, *jsonOut)
 	case "help", "-h", "--help":
 		dbUsage(os.Stdout)
 	default:
@@ -54,14 +72,14 @@ func cmdDB(args []string) {
 		dbUsage(os.Stderr)
 		os.Exit(2)
 	}
-	if len(rest) > 0 && sub != "health" && sub != "migrate" && sub != "import-laneq" && sub != "import-relay" && sub != "import-provider-status" {
+	if len(rest) > 0 && sub != "health" && sub != "migrate" && sub != "import-laneq" && sub != "import-relay" && sub != "import-provider-status" && sub != "cred-events" && sub != "cred-denials" && sub != "prune-cred-events" {
 		fmt.Fprintf(os.Stderr, "db %s 不接受位置参数: %s\n", sub, strings.Join(rest, " "))
 		os.Exit(2)
 	}
 }
 
 func dbUsage(w io.Writer) {
-	fmt.Fprint(w, `用法: bridge db <health|migrate|import-laneq|import-relay|import-provider-status> [flags]
+	fmt.Fprint(w, `用法: bridge db <health|migrate|import-laneq|import-relay|import-provider-status|cred-events|cred-denials|prune-cred-events> [flags]
 
 health                 [-db PATH] [-json]           只读打开并检查 schema/状态；不创建、不迁移
 migrate                [-db PATH] [-json]           创建/升级统一 DB（显式命令）
@@ -71,6 +89,13 @@ import-relay           [-db PATH] [-relay-status PATH] [-dry-run] [-json]
                        从 relay-status.json 导入 group 当前状态（JSON 仍是权威）
 import-provider-status [-db PATH] [-provider-status-dir DIR] [-dry-run] [-json]
                        从 provider-status JSON 目录回填当前状态/历史/事件（JSON 仍是权威）
+cred-events            [-db PATH] [-lane X] [-repo X] [-ref X] [-decision allow|deny] [-code X] [-entry X]
+                       [-since-ms N] [-until-ms N] [-limit N] [-json]
+                       只读查询 cred_events（缺失 DB=空态，不建库）
+cred-denials           [-db PATH] [-lane X] [-repo X] [-ref X] [-entry X] [-since-ms N] [-until-ms N] [-limit N] [-json]
+                       只读拒绝分布聚合 by code/reason/entry/lane/repo/ref（缺失 DB=空态）
+prune-cred-events      [-db PATH] [-max-age-days N] [-max-rows N] [-dry-run] [-json]
+                       双限保留清理：先删超龄（默认 90 天），再删超行数最旧行（默认 1000000 行）
 
 默认 DB: `+bridgedb.DefaultPath()+`
 phase 1 默认全部关闭：组件只在 BRIDGE_DB_ENABLE/BRIDGE_DB_DUAL_WRITE/BRIDGE_DB
@@ -361,6 +386,146 @@ func dbImportProviderStatus(dbPath, statusDir string, jsonOut, dryRun bool) {
 	}
 	fmt.Printf("source: %s\ntarget: %s\nimported backends: %d\nhistory rows: %d\nevents: %d (state changes: %d)\n",
 		source, store.Path(), total.Backends, total.History, total.Events, total.StateEvents)
+}
+
+// dbCredQueryStore opens an existing DB for cred query/prune subcommands.
+// A missing file is empty state: callers render missing_db=true and exit 0
+// without creating anything (fail-open, impl3 contract).
+func dbCredQueryStore(sub, dbPath string, jsonOut bool) (*credevents.Store, bool) {
+	st, existed, err := credevents.OpenForQuery(context.Background(), credevents.Options{Path: dbPath, Role: "db-cli"})
+	if err != nil {
+		dbImportErr(sub, err, jsonOut)
+	}
+	return st, !existed
+}
+
+func dbCredEvents(dbPath, lane, repo, ref, decision, code, entry string, sinceMS, untilMS int64, limit int, jsonOut bool) {
+	decision = strings.ToLower(strings.TrimSpace(decision))
+	if decision != "" && decision != "allow" && decision != "deny" {
+		dbImportErr("cred-events", fmt.Errorf("decision must be allow|deny"), jsonOut)
+	}
+	st, missing := dbCredQueryStore("cred-events", dbPath, jsonOut)
+	if missing {
+		result := map[string]any{"ok": true, "db_path": dbPath, "missing_db": true, "count": 0, "events": []credevents.Event{}}
+		if jsonOut {
+			writeJSON(os.Stdout, result)
+		} else {
+			fmt.Printf("db: %s (missing: empty state, nothing created)\ncount: 0\n", dbPath)
+		}
+		return
+	}
+	defer st.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	events, err := st.QueryEvents(ctx, credevents.EventQuery{
+		SinceMS: sinceMS, UntilMS: untilMS, Decision: decision, Code: strings.TrimSpace(code),
+		Entry: strings.TrimSpace(entry), Lane: strings.TrimSpace(lane), Repo: strings.TrimSpace(repo),
+		Ref: strings.TrimSpace(ref), Limit: limit,
+	})
+	if err != nil {
+		dbImportErr("cred-events", err, jsonOut)
+	}
+	if events == nil {
+		events = []credevents.Event{}
+	}
+	if jsonOut {
+		writeJSON(os.Stdout, map[string]any{"ok": true, "db_path": st.Path(), "missing_db": false, "count": len(events), "events": events})
+		return
+	}
+	fmt.Printf("db: %s\ncount: %d\n", st.Path(), len(events))
+	for _, e := range events {
+		fmt.Printf("%d %s %s decision=%s code=%s lane=%s repo=%s ref=%s entry=%s\n",
+			e.TS, e.EventID, e.Event, e.Decision, e.Code, e.Lane, e.Repo, e.Ref, e.Entry)
+	}
+}
+
+func dbCredDenials(dbPath, lane, repo, ref, entry string, sinceMS, untilMS int64, limit int, jsonOut bool) {
+	st, missing := dbCredQueryStore("cred-denials", dbPath, jsonOut)
+	if missing {
+		since := sinceMS
+		if since <= 0 {
+			since = time.Now().Add(-24 * time.Hour).UnixMilli()
+		}
+		result := map[string]any{"ok": true, "db_path": dbPath, "missing_db": true, "denials": credevents.EmptyDenialStats(since, untilMS)}
+		if jsonOut {
+			writeJSON(os.Stdout, result)
+		} else {
+			fmt.Printf("db: %s (missing: empty state, nothing created)\ntotal=0 allowed=0 denied=0\n", dbPath)
+		}
+		return
+	}
+	defer st.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	// CLI window: since-ms=0 means all time (0 bound), unlike the dash
+	// default 24h window inside DenialStatsFor when explicitly composing
+	// there. Pass through: DenialStatsFor defaults 0->now-24h, so resolve
+	// all-time here to epoch 1 when the operator gave no bound.
+	since := sinceMS
+	if since <= 0 {
+		since = 1
+	}
+	d, err := st.DenialStatsFor(ctx, credevents.DenialQuery{
+		SinceMS: since, UntilMS: untilMS, RecentLimit: limit,
+		Lane: strings.TrimSpace(lane), Repo: strings.TrimSpace(repo),
+		Ref: strings.TrimSpace(ref), Entry: strings.TrimSpace(entry),
+	})
+	if err != nil {
+		dbImportErr("cred-denials", err, jsonOut)
+	}
+	if jsonOut {
+		writeJSON(os.Stdout, map[string]any{"ok": true, "db_path": st.Path(), "missing_db": false, "denials": d})
+		return
+	}
+	fmt.Printf("db: %s since=%d until=%d\ntotal=%d allowed=%d denied=%d\n", st.Path(), d.SinceMS, d.UntilMS, d.Total, d.Allowed, d.Denied)
+	for _, dim := range []struct {
+		name string
+		bs   []credevents.Bucket
+	}{
+		{"by_code", d.ByCode}, {"by_reason", d.ByReason}, {"by_entry", d.ByEntry},
+		{"by_lane", d.ByLane}, {"by_repo", d.ByRepo}, {"by_ref", d.ByRef},
+	} {
+		for _, b := range dim.bs {
+			fmt.Printf("%s %s=%d\n", dim.name, b.Key, b.Count)
+		}
+	}
+}
+
+func dbPruneCredEvents(dbPath string, maxAgeDays, maxRows int64, dryRun, jsonOut bool) {
+	if maxAgeDays < 0 || maxRows < 0 {
+		dbImportErr("prune-cred-events", fmt.Errorf("max-age-days/max-rows must be >= 0"), jsonOut)
+	}
+	maxAgeMS := credevents.DefaultRetentionMaxAgeMS
+	if maxAgeDays > 0 {
+		maxAgeMS = maxAgeDays * int64(24*time.Hour/time.Millisecond)
+	}
+	if maxRows == 0 {
+		maxRows = credevents.DefaultRetentionMaxRows
+	}
+	policy := credevents.RetentionPolicy{MaxAgeMS: maxAgeMS, MaxRows: maxRows, DryRun: dryRun}
+	st, missing := dbCredQueryStore("prune-cred-events", dbPath, jsonOut)
+	if missing {
+		result := map[string]any{"ok": true, "db_path": dbPath, "missing_db": true, "deleted_by_age": 0, "deleted_by_cap": 0, "deleted_total": 0, "remaining": 0, "max_age_ms": maxAgeMS, "max_rows": maxRows, "dry_run": dryRun}
+		if jsonOut {
+			writeJSON(os.Stdout, result)
+		} else {
+			fmt.Printf("db: %s (missing: empty state, nothing created)\ndeleted: 0 remaining: 0\n", dbPath)
+		}
+		return
+	}
+	defer st.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	res, err := st.PruneEvents(ctx, policy)
+	if err != nil {
+		dbImportErr("prune-cred-events", err, jsonOut)
+	}
+	if jsonOut {
+		writeJSON(os.Stdout, map[string]any{"ok": true, "db_path": st.Path(), "missing_db": false, "prune": res})
+		return
+	}
+	fmt.Printf("db: %s cutoff=%d max_age_ms=%d max_rows=%d dry-run=%v\ndeleted_by_age=%d deleted_by_cap=%d deleted_total=%d remaining=%d\n",
+		st.Path(), res.CutoffMS, res.MaxAgeMS, res.MaxRows, res.DryRun, res.DeletedByAge, res.DeletedByCap, res.DeletedTotal, res.Remaining)
 }
 
 func dbImportErr(sub string, err error, jsonOut bool) {
