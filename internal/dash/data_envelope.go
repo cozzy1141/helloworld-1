@@ -260,6 +260,51 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 			"sched", "调度", "sched 策略 + 租约 + 本地水位只读快照",
 			expected, observed, updated, now, nil, detail,
 		))
+
+		// 4b. 本地进程/adapter 扫描源：dash 以 pid:host 读宿主 /proc，
+		// 不能把“扫描失败/未接通”伪装成真实的 local_adapters=0。
+		scope := "全机 /proc（面板宿主口径）"
+		adaptersStatus := ""
+		adaptersErr := ""
+		adaptersN := 0
+		if schedState != nil {
+			if schedState.AdaptersScope != "" {
+				scope = schedState.AdaptersScope
+			}
+			adaptersStatus = schedState.AdaptersStatus
+			adaptersErr = schedState.AdaptersErr
+			adaptersN = schedState.LocalAdapters
+		}
+		adaptersDetail := fmt.Sprintf("status=%s adapters=%d scope=%s",
+			adaptersStatus, adaptersN, scope)
+		var adaptersObserved bool
+		var adaptersErrObj error
+		switch adaptersStatus {
+		case "ok", "degraded":
+			adaptersObserved = true
+			if adaptersStatus == "degraded" {
+				if adaptersErr == "" {
+					adaptersErr = "进程扫描降级"
+				}
+				adaptersErrObj = errors.New(adaptersErr)
+			}
+		case "error":
+			if adaptersErr == "" {
+				adaptersErr = "进程扫描失败"
+			}
+			adaptersErrObj = errors.New(adaptersErr)
+		case "no_data":
+			adaptersDetail += "（数据源未接通/无数据）"
+		default:
+			if schedState == nil {
+				adaptersStatus = "no_data"
+				adaptersDetail = "调度状态不可用"
+			}
+		}
+		appendEnv(newDataSourceEnvelope(
+			"sched_adapters", "调度进程/adapter 扫描", scope,
+			true, adaptersObserved, now, now, adaptersErrObj, adaptersDetail,
+		))
 	}
 
 	// 5. relay。

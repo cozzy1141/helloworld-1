@@ -34,7 +34,7 @@ func captureLogger() (*slog.Logger, *bytes.Buffer) {
 }
 
 func ledgerUsage(memAvail int64, adapters ...AdapterProc) LocalUsage {
-	return LocalUsage{MemAvailMB: memAvail, Adapters: adapters}
+	return LocalUsage{MemAvailMB: memAvail, Adapters: adapters, ScanFilter: "test-cgroup"}
 }
 
 // 179s/180s/181s：年龄 < W 才算平台期，180s 整必须已进入稳态。
@@ -392,5 +392,118 @@ func TestPlateauAdmissionStatus(t *testing.T) {
 	// 配置 JSON 可完整序列化（不落盘、不改 generator 输出）。
 	if _, err := json.Marshal(st); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPlateauCalibrationIntervalDedupAndNonZero(t *testing.T) {
+	p := plateauTestPolicy()
+	logger, buf := captureLogger()
+	l := NewAdmissionLedger("", p)
+	l.Logger = logger
+	now := time.Unix(1_800_000_000, 0)
+	usage := ledgerUsage(2000, AdapterProc{PID: 1, StartTicks: 1, AgeS: 10, RSSMB: 90})
+
+	for _, dt := range []time.Duration{0, 5 * time.Second, 14 * time.Second} {
+		st := l.Status(usage, 150, now.Add(dt))
+		// 节流窗口内只有首次采信实测 RSS=90，窗口内按年龄→成本记 100；
+		// 两者都必须是非零真实值，且不能每轮都触发校准日志。
+		wantLedger := int64(100)
+		if dt == 0 {
+			wantLedger = 90
+		}
+		if st.LedgerMB != wantLedger || st.Adapters != 1 || st.PlateauAdapters != 1 {
+			t.Fatalf("dt=%s 账本应保留非零值: %+v", dt, st)
+		}
+		if st.AdaptersStatus != "ok" || st.ScanFilter != "test-cgroup" || st.MemStatus != "ok" {
+			t.Fatalf("dt=%s 数据源状态不符: %+v", dt, st)
+		}
+	}
+	if got := strings.Count(buf.String(), `"event":"sched_admission_calibrate"`); got != 1 {
+		t.Fatalf("15s 窗口内应只校准 1 次，实际 %d 次:\n%s", got, buf.String())
+	}
+	line := buf.String()
+	for _, want := range []string{
+		`"source_status":"ok"`, `"scan_filter":"test-cgroup"`,
+		`"interval_s":15`, `"adapters":1`, `"plateau_adapters":1`,
+		`"ledger_mb":90`, `"mem_status":"ok"`,
+	} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("校准日志缺少 %s: %s", want, line)
+		}
+	}
+
+	// 到点后必须再校准一次（证明节流不是永不校准）。
+	st := l.Status(usage, 150, now.Add(15*time.Second))
+	if st.LedgerMB != 90 {
+		t.Fatalf("到点校准后账本不符: %+v", st)
+	}
+	if got := strings.Count(buf.String(), `"event":"sched_admission_calibrate"`); got != 2 {
+		t.Fatalf("到 15s 应累计 2 次校准，实际 %d 次:\n%s", got, buf.String())
+	}
+}
+
+func TestPlateauCalibrationFailLoudSourceStatus(t *testing.T) {
+	p := plateauTestPolicy()
+	logger, buf := captureLogger()
+	l := NewAdmissionLedger("", p)
+	l.Logger = logger
+	now := time.Unix(1_800_000_000, 0)
+	good := ledgerUsage(2000, AdapterProc{PID: 1, StartTicks: 1, AgeS: 10, RSSMB: 90})
+	if st := l.Status(good, 150, now); st.LedgerMB != 90 {
+		t.Fatalf("初始校准失败: %+v", st)
+	}
+
+	// 整机扫描失败：保留上次在途账本并显式 error，不把 adapters/ledger 清零。
+	broken := ledgerUsage(2000, AdapterProc{PID: 1, StartTicks: 1, AgeS: 16})
+	broken.ScanFailed = true
+	broken.ScanErr = "read /proc: permission denied"
+	st := l.Status(broken, 150, now.Add(16*time.Second))
+	if st.LedgerMB != 100 || st.Adapters != 1 || st.Fallback != 1 ||
+		st.AdaptersStatus != "error" || !strings.Contains(st.AdaptersErr, "permission denied") {
+		t.Fatalf("扫描失败应保留账本并显式报错: %+v", st)
+	}
+	line := buf.String()
+	for _, want := range []string{
+		`"fallback":"book"`, `"source_status":"error"`,
+		`"source_err":"read /proc: permission denied"`, `"interval_s":15`,
+		`"adapters":1`, `"ledger_mb":100`,
+	} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("扫描失败日志缺少 %s: %s", want, line)
+		}
+	}
+
+	// 数据源未接通（零值 LocalUsage）：不能伪装成正常 0，也不能清空账本。
+	st = l.Status(LocalUsage{MemAvailMB: 2000}, 150, now.Add(32*time.Second))
+	if st.AdaptersStatus != "no_data" || !strings.Contains(st.AdaptersErr, "not attached") ||
+		st.LedgerMB != 100 || st.Adapters != 1 {
+		t.Fatalf("未接通数据源应显式 no_data 且保留账本: %+v", st)
+	}
+	if !strings.Contains(buf.String(), `"fallback":"no_data"`) ||
+		!strings.Contains(buf.String(), `"source_status":"no_data"`) {
+		t.Fatalf("缺少 no_data 显式日志: %s", buf.String())
+	}
+
+	// cgroup 未知退回全机是降级而非静默正常。
+	degraded := ledgerUsage(2000, AdapterProc{PID: 1, StartTicks: 1, AgeS: 10, RSSMB: 80})
+	degraded.ScanErr = "cgroup 读不到，进程计数退回全机口径"
+	degraded.ScanFilter = "全机（cgroup 未知）"
+	st = l.Status(degraded, 150, now.Add(48*time.Second))
+	if st.AdaptersStatus != "degraded" || st.LedgerMB != 80 {
+		t.Fatalf("降级源状态不符: %+v", st)
+	}
+	if !strings.Contains(buf.String(), `"source_status":"degraded"`) ||
+		!strings.Contains(buf.String(), `"fallback":"all_procs"`) {
+		t.Fatalf("缺少降级显式日志: %s", buf.String())
+	}
+
+	// 内存读不到：显式 no_data / -1，绝不当成有余量。
+	noMem := ledgerUsage(0, AdapterProc{PID: 1, StartTicks: 1, AgeS: 10, RSSMB: 80})
+	st = l.Status(noMem, 150, now.Add(64*time.Second))
+	if st.MemStatus != "no_data" || st.HeadroomMB != -1 || st.ProjectedMB != -1 {
+		t.Fatalf("未知内存应显式 no_data/-1: %+v", st)
+	}
+	if !strings.Contains(buf.String(), `"mem_status":"no_data"`) {
+		t.Fatalf("缺少 mem_status=no_data 日志: %s", buf.String())
 	}
 }
