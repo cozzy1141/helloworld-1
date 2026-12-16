@@ -45,7 +45,7 @@ const (
 	// track their own applied migrations in cred_schema_migrations so two
 	// independent domain packages can migrate the same physical file without
 	// fighting over one integer.
-	CredSchemaVersion = 1
+	CredSchemaVersion = 2
 
 	sqliteBusyTimeoutMS = 5000
 	sqliteReadBusyTOMS  = 2000
@@ -326,6 +326,18 @@ CREATE INDEX IF NOT EXISTS idx_cred_cap_lease ON cred_capabilities(lease_id, sta
 CREATE INDEX IF NOT EXISTS idx_cred_cap_lane ON cred_capabilities(lane_id, status);
 `,
 	},
+	{
+		// v2: query surface indexes for the lane/repo/ref denial-distribution
+		// reads served to dash (impl3). Index-only; no column changes, safe on
+		// existing files (IF NOT EXISTS, applied idempotently in init).
+		Version: 2,
+		Name:    "cred_events_ref_indexes",
+		SQL: `
+CREATE INDEX IF NOT EXISTS idx_cred_events_ref ON cred_events(ref, ts);
+CREATE INDEX IF NOT EXISTS idx_cred_events_repo_ref ON cred_events(repo, ref, ts);
+CREATE INDEX IF NOT EXISTS idx_cred_events_lane_decision ON cred_events(lane_id, decision, ts);
+`,
+	},
 }
 
 // init applies forward-only domain migrations inside BEGIN IMMEDIATE. The
@@ -573,11 +585,18 @@ type EventQuery struct {
 	Lane       string
 	Lease      string
 	Repo       string
+	Ref        string
 	Capability string
 	Limit      int
 }
 
 func (s *Store) QueryEvents(ctx context.Context, q EventQuery) ([]Event, error) {
+	if s == nil || s.db == nil {
+		return nil, fmt.Errorf("%w: nil store", ErrInvalid)
+	}
+	if q.SinceMS > 0 && q.UntilMS > 0 && q.UntilMS < q.SinceMS {
+		return nil, fmt.Errorf("%w: until_ms < since_ms", ErrInvalid)
+	}
 	var b strings.Builder
 	b.WriteString(`SELECT id,event_id,ts,actor,event,entry,kind,capability_id,trace,session_id,lane_id,lease_id,backend,repo,ref,op,scope,grant_type,target_ref,decision,code,result,reason,detail,metadata_json FROM cred_events WHERE 1=1`)
 	args := make([]any, 0, 12)
@@ -614,6 +633,9 @@ func (s *Store) QueryEvents(ctx context.Context, q EventQuery) ([]Event, error) 
 	}
 	if v := strings.TrimSpace(q.Repo); v != "" {
 		add(` AND repo = ?`, v)
+	}
+	if v := strings.TrimSpace(q.Ref); v != "" {
+		add(` AND ref = ?`, v)
 	}
 	if v := strings.TrimSpace(q.Capability); v != "" {
 		add(` AND capability_id = ?`, v)

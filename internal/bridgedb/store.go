@@ -583,6 +583,8 @@ type EventQuery struct {
 	Level    string
 	Kind     string
 	Trace    string
+	LaneID   string
+	LeaseID  string
 	SinceMS  int64
 	UntilMS  int64
 	Limit    int
@@ -615,6 +617,14 @@ func (s *Store) QueryEvents(ctx context.Context, q EventQuery) ([]Event, error) 
 	if q.Trace != "" {
 		sqlText += ` AND trace=?`
 		args = append(args, q.Trace)
+	}
+	if q.LaneID != "" {
+		sqlText += ` AND lane_id=?`
+		args = append(args, q.LaneID)
+	}
+	if q.LeaseID != "" {
+		sqlText += ` AND lease_id=?`
+		args = append(args, q.LeaseID)
 	}
 	if q.SinceMS > 0 {
 		sqlText += ` AND occurred_at>=?`
