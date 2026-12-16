@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -81,6 +82,64 @@ func TestStreamDropLocalOverflowNeverSuppressed(t *testing.T) {
 	}
 }
 
+// 计数透出（回测可观测面）：/v1/stats 必须给出与 StreamDrops 一致的总数、
+// class 分项、被限频吞掉的日志条数，以及热加载轮次。日志行数不能单独当口径。
+func TestStreamDropStatsSnapshotAndStatsEndpoint(t *testing.T) {
+	oldWindow := streamDropLogWindow()
+	setStreamDropLogWindow(time.Hour)
+	t.Cleanup(func() { setStreamDropLogWindow(oldWindow) })
+
+	f := newFixture(t, Config{BackendsSource: func() []BackendSpec { return nil }})
+	// 两次 remote-rst：首条放行，第二条被 5 分钟窗口抑制（计入 LogSuppressed）。
+	for i := 0; i < 2; i++ {
+		f.rs.noteStreamDrop("remote-rst")
+		f.rs.streamDrop("agent", nil, "remote-rst", nil)
+	}
+	f.rs.noteStreamDrop("tunnel-closed")
+	f.rs.streamDrop("agent", nil, "tunnel-closed", io.ErrUnexpectedEOF)
+
+	// 一次读不到真相源的 SyncBackends：轮询计数增长，并记 source_unavailable。
+	f.rs.SyncBackends()
+
+	resp, err := f.client().Get(f.httpURL + "/v1/stats")
+	if err != nil {
+		t.Fatalf("GET /v1/stats: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("/v1/stats status=%d", resp.StatusCode)
+	}
+	var got StatsView
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatalf("解析 /v1/stats: %v", err)
+	}
+	if !got.OK || got.Role != "relay" || got.PID <= 0 {
+		t.Fatalf("stats 基本字段异常：%+v", got)
+	}
+	if got.StreamDrops.Total != 3 {
+		t.Fatalf("stream_drops.total=%d want 3", got.StreamDrops.Total)
+	}
+	if got.StreamDrops.ByClass["remote-rst"] != 2 || got.StreamDrops.ByClass["tunnel-closed"] != 1 {
+		t.Fatalf("stream_drops.by_class=%v", got.StreamDrops.ByClass)
+	}
+	if got.StreamDrops.LogSuppressed != 1 {
+		t.Fatalf("log_suppressed=%d want 1", got.StreamDrops.LogSuppressed)
+	}
+	if got.StreamDrops.LastAt == 0 {
+		t.Fatal("stream_drops.last_at 应非 0")
+	}
+	if got.HotReload.Syncs != 1 || got.HotReload.SourceUnavailable != 1 {
+		t.Fatalf("hot_reload=%+v", got.HotReload)
+	}
+	if len(got.Backends) != 1 || got.Backends[0] != "agent" {
+		t.Fatalf("stats backends=%v", got.Backends)
+	}
+	// 日志行只有 remote-rst 首条 + tunnel-closed；计数总数仍是 3。
+	if n := f.logs.count("RELAY-STREAM-DROP"); n != 2 {
+		t.Fatalf("日志行数=%d want 2\n%s", n, f.logs.dump())
+	}
+}
+
 func waitLogClass(t *testing.T, f *fixture, sub string, want int) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
@@ -157,6 +216,10 @@ func TestStreamDropTunnelClosedPerStream(t *testing.T) {
 	waitLogClass(t, f, "class=tunnel-closed", 2)
 	if f.rs.StreamDrops() < 2 {
 		t.Fatalf("两条被杀的流应计数 ≥2，实际 %d\n%s", f.rs.StreamDrops(), f.logs.dump())
+	}
+	st := f.rs.StreamDropStats()
+	if st.Total < 2 || st.ByClass["tunnel-closed"] < 2 {
+		t.Fatalf("计数分项未透出 tunnel-closed：%+v\n%s", st, f.logs.dump())
 	}
 }
 

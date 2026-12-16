@@ -49,6 +49,24 @@ type BackendsFileOptions struct {
 	Now func() time.Time
 }
 
+// BackendsFileStats 是 backends.json 热加载源的累计计数快照。
+// 它是 /v1/stats 的 backends_file 段，回测时用来确认“文件变更被看见”、
+// “坏配置被拒绝但旧表还在”，而不是只能翻日志。
+type BackendsFileStats struct {
+	Path         string `json:"path"`
+	DebounceMS   int64  `json:"debounce_ms"`
+	Cached       bool   `json:"cached"`
+	Backends     int    `json:"backends"`
+	Updates      uint64 `json:"updates"`
+	Rejected     uint64 `json:"rejected"`
+	ReadErrors   uint64 `json:"read_errors"`
+	Pending      bool   `json:"pending,omitempty"`
+	PendingSince int64  `json:"pending_since,omitempty"`
+	LastUpdateAt int64  `json:"last_update_at,omitempty"`
+	LastErrorAt  int64  `json:"last_error_at,omitempty"`
+	LastError    string `json:"last_error,omitempty"`
+}
+
 // BackendsFileSource 把一份 backends.json 变成并发安全的动态后端源。
 // Specs 的签名与 Config.BackendsSource 一致，可直接赋值。
 type BackendsFileSource struct {
@@ -68,6 +86,15 @@ type BackendsFileSource struct {
 	hasBad       bool
 	lastErr      error
 	lastReadErr  string // 上次读文件失败的错误串（同错不重复刷日志）
+
+	// 可观测计数：Updates 是采纳的不同合法内容版本数；Rejected 是不同坏内容
+	// 版本数；ReadErrors 是读文件失败次数；LastErrorAt 在成功前保留最后一次
+	// 失败时间，便于回测区分“曾经坏过又恢复”和“从未坏过”。
+	updates      uint64
+	rejected     uint64
+	readErrors   uint64
+	lastUpdateAt int64
+	lastErrorAt  int64
 }
 
 // NewBackendsFileSource 构造一份 backends.json 源。path 为空时 Specs 恒
@@ -98,6 +125,31 @@ func (s *BackendsFileSource) LastError() error {
 	return s.lastErr
 }
 
+// Stats 返回热加载计数快照（并发安全）。
+func (s *BackendsFileSource) Stats() BackendsFileStats {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := BackendsFileStats{
+		Path:         s.path,
+		DebounceMS:   s.debounce.Milliseconds(),
+		Cached:       s.hasCached,
+		Backends:     len(s.cached),
+		Updates:      s.updates,
+		Rejected:     s.rejected,
+		ReadErrors:   s.readErrors,
+		Pending:      s.hasPending,
+		LastUpdateAt: s.lastUpdateAt,
+		LastErrorAt:  s.lastErrorAt,
+	}
+	if s.hasPending {
+		out.PendingSince = s.pendingSince.Unix()
+	}
+	if s.lastErr != nil {
+		out.LastError = s.lastErr.Error()
+	}
+	return out
+}
+
 // Specs 返回当前应生效的后端表（副本，调用方改动不影响内部缓存）。
 // 语义见文件头：无成功表时 nil；有表时坏文件也返回旧表。
 func (s *BackendsFileSource) Specs() []BackendSpec { return s.load(false) }
@@ -117,6 +169,8 @@ func (s *BackendsFileSource) load(force bool) []BackendSpec {
 	if err != nil {
 		s.hasPending = false
 		s.lastErr = err
+		s.readErrors++
+		s.lastErrorAt = s.now().Unix()
 		if s.lastReadErr != err.Error() {
 			s.lastReadErr = err.Error()
 			s.logf("backends.json 热加载不可用（保留旧表）path=%s err=%v", s.path, err)
@@ -153,6 +207,8 @@ func (s *BackendsFileSource) load(force bool) []BackendSpec {
 		s.badHash = sum
 		s.hasBad = true
 		s.lastErr = perr
+		s.rejected++
+		s.lastErrorAt = now.Unix()
 		s.logf("backends.json 热加载拒绝坏配置（保留旧表）path=%s err=%v", s.path, perr)
 		return s.copyLocked()
 	}
@@ -161,6 +217,8 @@ func (s *BackendsFileSource) load(force bool) []BackendSpec {
 	s.goodHash = sum
 	s.hasBad = false
 	s.lastErr = nil
+	s.updates++
+	s.lastUpdateAt = now.Unix()
 	names := make([]string, 0, len(specs))
 	for _, sp := range specs {
 		names = append(names, sp.Name)

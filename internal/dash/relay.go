@@ -45,6 +45,10 @@ type RelayGroup struct {
 	Reject        string              `json:"reject,omitempty"`
 	RejectName    string              `json:"reject_name,omitempty"`
 	RejectAt      int64               `json:"reject_at,omitempty"`
+	// StreamDrops/HotReload 透传 relay 进程的累计计数，供面板与回测脚本
+	// 判断“日志行少了”是否真的对应计数下降。
+	StreamDrops *relayctl.StreamDropStats `json:"stream_drops,omitempty"`
+	HotReload   *relayctl.HotReloadStatus `json:"hot_reload,omitempty"`
 }
 
 // RelayState 是 /api/state 与 /api/relay/groups 的下发结构。
@@ -106,19 +110,21 @@ func (c *Collector) collectRelay() *RelayState {
 	groups := map[string]RelayGroup{}
 	for _, g := range status.Groups {
 		groups[g.ID] = RelayGroup{
-			ID:         g.ID,
-			Listen:     g.Listen,
-			Desired:    true,
-			Enabled:    g.Enabled,
-			Stale:      staleAll,
-			Agents:     g.Agents,
-			Members:    append([]string(nil), g.Members...),
-			Backends:   append([]string(nil), g.Backends...),
-			Error:      g.Error,
-			Updated:    g.Updated,
-			Reject:     g.Reject,
-			RejectName: g.RejectName,
-			RejectAt:   g.RejectAt,
+			ID:          g.ID,
+			Listen:      g.Listen,
+			Desired:     true,
+			Enabled:     g.Enabled,
+			Stale:       staleAll,
+			Agents:      g.Agents,
+			Members:     append([]string(nil), g.Members...),
+			Backends:    append([]string(nil), g.Backends...),
+			Error:       g.Error,
+			Updated:     g.Updated,
+			Reject:      g.Reject,
+			RejectName:  g.RejectName,
+			RejectAt:    g.RejectAt,
+			StreamDrops: g.StreamDrops,
+			HotReload:   g.HotReload,
 		}
 		rg := groups[g.ID]
 		for _, bs := range g.BackendStates {

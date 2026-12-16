@@ -63,6 +63,10 @@ type Config struct {
 	// 返回 nil 的语义是“这一轮读不到真相源”（目录暂时不可读/解析失败）：
 	// SyncBackends 会保持现状不动。要表示“一个后端都没有”，请返回非 nil 空切片。
 	BackendsSource func() []BackendSpec
+	// BackendsFileStatsSource 返回 backends.json 热加载源的计数快照（单 relay
+	// 直配模式用；nil 表示该模式没有文件源）。只用于 /v1/stats 可观测性，
+	// 不参与后端集合决策。
+	BackendsFileStatsSource func() BackendsFileStats
 	// MaxConns 是每个后端的并发连接上限；<=0 取 DefaultMaxConns。
 	MaxConns int
 	// Tunnel 调整隧道参数（测试用来缩短心跳）；V2 字段由握手协商决定，这里的值被忽略。
@@ -173,6 +177,78 @@ type BackendStatus struct {
 	RejectAt int64  `json:"reject_at,omitempty"`
 }
 
+// StreamDropStats 是 RELAY-STREAM-DROP 的累计口径（进程内单调递增，重启清零）。
+//
+// 与日志口径分开：remote-rst 的日志按 backend 限频（5 分钟一行），
+// Total/ByClass 仍是每一次计数，LogSuppressed 记录被限频吞掉的日志条数。
+// 回测时日志行数用于和 727-916 行/4h 基线对比，本结构用于确认计数没有被
+// 日志抑制掩盖。
+type StreamDropStats struct {
+	Total         uint64            `json:"total"`
+	ByClass       map[string]uint64 `json:"by_class,omitempty"`
+	LogSuppressed uint64            `json:"log_suppressed,omitempty"`
+	LastAt        int64             `json:"last_at,omitempty"`
+}
+
+// HotReloadStats 是 SyncBackends 热加载路径的累计口径。
+// LastAdded/LastRemoved 只保留最近一次产生变更的结果；Syncs 每轮都会增长，
+// 用来区分“轮询停了”和“轮询正常但后端没变”。
+type HotReloadStats struct {
+	Syncs             uint64   `json:"syncs"`
+	Added             uint64   `json:"added"`
+	Removed           uint64   `json:"removed"`
+	SourceUnavailable uint64   `json:"source_unavailable,omitempty"`
+	LastSyncAt        int64    `json:"last_sync_at,omitempty"`
+	LastChangeAt      int64    `json:"last_change_at,omitempty"`
+	LastAdded         []string `json:"last_added,omitempty"`
+	LastRemoved       []string `json:"last_removed,omitempty"`
+}
+
+// hotReloadCounters 是 HotReloadStats 的内部累加器。计数用 atomic，
+// 最近变更列表用短锁：SyncBackends 可能同时被轮询、REGISTER 兜底和
+// SIGHUP 触发。
+type hotReloadCounters struct {
+	syncs             atomic.Uint64
+	added             atomic.Uint64
+	removed           atomic.Uint64
+	sourceUnavailable atomic.Uint64
+	lastSyncUnix      atomic.Int64
+	lastChangeUnix    atomic.Int64
+
+	mu          sync.Mutex
+	lastAdded   []string
+	lastRemoved []string
+}
+
+func (h *hotReloadCounters) noteChange(added, removed []string) {
+	if len(added) == 0 && len(removed) == 0 {
+		return
+	}
+	h.added.Add(uint64(len(added)))
+	h.removed.Add(uint64(len(removed)))
+	h.lastChangeUnix.Store(time.Now().Unix())
+	h.mu.Lock()
+	h.lastAdded = append([]string(nil), added...)
+	h.lastRemoved = append([]string(nil), removed...)
+	h.mu.Unlock()
+}
+
+func (h *hotReloadCounters) snapshot() HotReloadStats {
+	out := HotReloadStats{
+		Syncs:             h.syncs.Load(),
+		Added:             h.added.Load(),
+		Removed:           h.removed.Load(),
+		SourceUnavailable: h.sourceUnavailable.Load(),
+		LastSyncAt:        h.lastSyncUnix.Load(),
+		LastChangeAt:      h.lastChangeUnix.Load(),
+	}
+	h.mu.Lock()
+	out.LastAdded = append([]string(nil), h.lastAdded...)
+	out.LastRemoved = append([]string(nil), h.lastRemoved...)
+	h.mu.Unlock()
+	return out
+}
+
 // Reject 是最近一次 REGISTER 被拒的外部视图。
 type Reject struct {
 	Name   string
@@ -199,6 +275,17 @@ type Server struct {
 	// 期间被杀的流，测试用它区分“drain”与“RST”。
 	nextGeneration atomic.Uint64
 	streamDrops    atomic.Uint64
+
+	// STREAM-DROP 可观测口径：按 class 累计、被限频吞掉的日志条数、
+	// 最近一次计数时间。与 streamDrops 总量一起进 /v1/stats 与
+	// relay-status.json，回测不再只能靠 grep 日志。
+	streamDropClasses    sync.Map // class -> *atomic.Uint64
+	streamDropSuppressed atomic.Uint64
+	streamDropLastUnix   atomic.Int64
+
+	// 动态后端热加载计数：每轮 SyncBackends 自增，新增/移除累计，
+	// 最近一次变更列表供 enroll 回测确认“免重启认新 backend”。
+	hotReload hotReloadCounters
 
 	// 关闭屏障：closing 置位后拒绝新注册；Close 会等所有注册处理器退出才
 	// 返回。否则进程/测试退出时处理器还在异步写死亡标记（events.jsonl 等），
@@ -378,9 +465,12 @@ func (s *Server) SyncBackends() (added, removed []string) {
 		return nil, nil
 	}
 	items := s.cfg.BackendsSource()
+	s.hotReload.syncs.Add(1)
+	s.hotReload.lastSyncUnix.Store(time.Now().Unix())
 	if items == nil {
 		// nil 表示“这次读不到真相源”（目录暂时不可读/解析失败）：
 		// 保持现有后端不动，不能因为一次瞬时错误把所有在线执行端踢下线。
+		s.hotReload.sourceUnavailable.Add(1)
 		return nil, nil
 	}
 	want := make(map[string]string)
@@ -519,6 +609,7 @@ func (s *Server) SyncBackends() (added, removed []string) {
 	}
 	sort.Strings(added)
 	sort.Strings(removed)
+	s.hotReload.noteChange(added, removed)
 	return added, removed
 }
 
@@ -1132,6 +1223,7 @@ func (s *Server) Handler() http.Handler {
 	})
 	mux.HandleFunc("/v1/agents", s.handleAgents)
 	mux.HandleFunc("/v1/health", s.handleHealth)
+	mux.HandleFunc("/v1/stats", s.handleStats)
 	return mux
 }
 
@@ -1469,6 +1561,43 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "role": "relay", "agents": n, "enabled": s.Enabled()})
 }
 
+// StatsView 是 /v1/stats 的只读快照。字段命名与 relay-status 的
+// stream_drops/hot_reload 对齐，回测脚本可以两处共用同一套解析。
+type StatsView struct {
+	OK            bool               `json:"ok"`
+	Role          string             `json:"role"`
+	PID           int                `json:"pid"`
+	Enabled       bool               `json:"enabled"`
+	Agents        int                `json:"agents"`
+	Backends      []string           `json:"backends"`
+	BackendStates []BackendStatus    `json:"backend_states,omitempty"`
+	StreamDrops   StreamDropStats    `json:"stream_drops"`
+	HotReload     HotReloadStats     `json:"hot_reload"`
+	BackendsFile  *BackendsFileStats `json:"backends_file,omitempty"`
+}
+
+// handleStats 暴露回测需要的累计计数。只读、无鉴权，与 /v1/health、
+// /v1/agents 同级；不包含 token 或流内容。
+func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
+	view := StatsView{
+		OK:            true,
+		Role:          "relay",
+		PID:           os.Getpid(),
+		Enabled:       s.Enabled(),
+		Agents:        len(s.Agents()),
+		Backends:      s.BackendNames(),
+		BackendStates: s.BackendStatuses(),
+		StreamDrops:   s.StreamDropStats(),
+		HotReload:     s.HotReloadStats(),
+	}
+	if s.cfg.BackendsFileStatsSource != nil {
+		st := s.cfg.BackendsFileStatsSource()
+		view.BackendsFile = &st
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(view)
+}
+
 // ServeBackend 在 ln 上接受连接并转发给执行端，直到 ln 关闭。
 //
 // name 只是启动时的名义持有者：同一端口可能被多个后端复用
@@ -1582,6 +1711,45 @@ func (s *Server) closeAllWith(reason string, includeDraining bool) {
 // 健康隧道顶替必须是 drain，这个计数在顶替前后都不应增长。
 func (s *Server) StreamDrops() uint64 { return s.streamDrops.Load() }
 
+// StreamDropStats 返回按 class 拆分的 STREAM-DROP 累计快照。
+func (s *Server) StreamDropStats() StreamDropStats {
+	out := StreamDropStats{
+		Total:         s.streamDrops.Load(),
+		LogSuppressed: s.streamDropSuppressed.Load(),
+		LastAt:        s.streamDropLastUnix.Load(),
+	}
+	s.streamDropClasses.Range(func(key, value any) bool {
+		class, ok := key.(string)
+		if !ok || class == "" {
+			return true
+		}
+		counter, ok := value.(*atomic.Uint64)
+		if !ok {
+			return true
+		}
+		if out.ByClass == nil {
+			out.ByClass = make(map[string]uint64)
+		}
+		out.ByClass[class] = counter.Load()
+		return true
+	})
+	return out
+}
+
+// noteStreamDrop 记一次 STREAM-DROP 计数；class 同时进分项表。
+// 日志与计数分开：streamDrop 可能被限频，计数不能。
+func (s *Server) noteStreamDrop(class string) {
+	s.streamDrops.Add(1)
+	if class != "" {
+		v, _ := s.streamDropClasses.LoadOrStore(class, &atomic.Uint64{})
+		v.(*atomic.Uint64).Add(1)
+	}
+	s.streamDropLastUnix.Store(time.Now().Unix())
+}
+
+// HotReloadStats 返回动态后端热加载计数快照。
+func (s *Server) HotReloadStats() HotReloadStats { return s.hotReload.snapshot() }
+
 const unavailable = "HTTP/1.1 503 Service Unavailable\r\n" +
 	"Content-Type: text/plain; charset=utf-8\r\n" +
 	"Cache-Control: no-store\r\n" +
@@ -1693,7 +1861,7 @@ func (s *Server) handleConn(conn net.Conn, name string, f fence) {
 			return
 		}
 		class, derr := streamDropClass(reason, ag.mux.Err())
-		s.streamDrops.Add(1)
+		s.noteStreamDrop(class)
 		s.streamDrop(name, conn.RemoteAddr(), class, derr)
 		return
 	}
@@ -1718,11 +1886,11 @@ func (s *Server) handleConn(conn net.Conn, name string, f fence) {
 			return
 		} else {
 			class, derr := streamDropClass(reason, ag.mux.Err())
-			s.streamDrops.Add(1)
+			s.noteStreamDrop(class)
 			s.streamDrop(name, conn.RemoteAddr(), class, derr)
 		}
 	case <-timer.C:
-		s.streamDrops.Add(1)
+		s.noteStreamDrop("half-open-timeout")
 		s.streamDrop(name, conn.RemoteAddr(), "half-open-timeout", errStreamUpWaitTimeout)
 	}
 }
@@ -1811,6 +1979,7 @@ func (s *Server) streamDrop(name string, remote net.Addr, class string, err erro
 	v, _ := s.streamDropLog.LoadOrStore(name, &rateLog{})
 	rl := v.(*rateLog)
 	if !rl.allow(time.Now().Unix(), streamDropLogWindow()) {
+		s.streamDropSuppressed.Add(1)
 		return
 	}
 	s.cfg.Logf("RELAY-STREAM-DROP backend=%s remote=%s class=%s err=%v%s", name, remote, class, err, rl.note())

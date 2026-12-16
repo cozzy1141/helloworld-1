@@ -108,6 +108,65 @@ func TestBackendsFileSourceDebounceAndLoad(t *testing.T) {
 	}
 }
 
+// 源级计数：读失败、采纳、拒绝坏内容、恢复都要能看见。回测脚本用
+// /v1/stats.backends_file 判断“文件变更是否被源看见”，而不是只看日志。
+func TestBackendsFileSourceStats(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "backends.json")
+	clk := &fakeClock{t: time.Unix(1_700_000_000, 0)}
+	src := NewBackendsFileSource(path, BackendsFileOptions{
+		Debounce: -1, Now: clk.now, Logf: func(string, ...any) {},
+	})
+
+	// 文件不存在：从未成功加载，读失败计数增长。
+	_ = src.Specs()
+	st := src.Stats()
+	if st.Cached || st.Backends != 0 || st.ReadErrors != 1 || st.LastError == "" || st.LastErrorAt == 0 {
+		t.Fatalf("缺失文件统计异常：%+v", st)
+	}
+
+	writeBackendsFile(t, path, []map[string]any{
+		{"name": "agent", "url": "http://127.0.0.1:19001"},
+	})
+	_ = src.Specs()
+	st = src.Stats()
+	if !st.Cached || st.Backends != 1 || st.Updates != 1 || st.LastUpdateAt != clk.t.Unix() || st.LastError != "" {
+		t.Fatalf("首次采纳统计异常：%+v", st)
+	}
+
+	// 同一内容不重复计“更新”。
+	_ = src.Specs()
+	if again := src.Stats(); again.Updates != 1 {
+		t.Fatalf("同一内容不应重复计更新：%+v", again)
+	}
+
+	// 坏内容：拒绝计数增长，旧表仍在。
+	if err := os.WriteFile(path, []byte("{bad"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = src.Specs()
+	st = src.Stats()
+	if st.Rejected != 1 || st.Backends != 1 || st.LastError == "" || st.LastErrorAt != clk.t.Unix() {
+		t.Fatalf("坏内容统计异常：%+v", st)
+	}
+
+	// 同一份坏内容不重复计拒绝。
+	_ = src.Specs()
+	if again := src.Stats(); again.Rejected != 1 {
+		t.Fatalf("同一坏内容不应重复计拒绝：%+v", again)
+	}
+
+	clk.advance(time.Second)
+	writeBackendsFile(t, path, []map[string]any{
+		{"name": "agent", "url": "http://127.0.0.1:19001"},
+		{"name": "fixed", "url": "http://127.0.0.1:19002"},
+	})
+	_ = src.Specs()
+	st = src.Stats()
+	if st.Backends != 2 || st.Updates != 2 || st.LastError != "" || st.LastUpdateAt != clk.t.Unix() {
+		t.Fatalf("恢复后统计异常：%+v", st)
+	}
+}
+
 func TestBackendsFileSourceInvalidKeepsOldTable(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "backends.json")
 	logs := &logBuf{}
@@ -252,6 +311,10 @@ func TestBackendsFileHotloadRegisterPath(t *testing.T) {
 	if !tryRegister("windows-dev") {
 		t.Fatal("新增 backend 免重启应可注册")
 	}
+	hr := rs.HotReloadStats()
+	if hr.Syncs == 0 || hr.Added != 1 || hr.LastChangeAt == 0 || len(hr.LastAdded) != 1 || hr.LastAdded[0] != "windows-dev" {
+		t.Fatalf("热加载新增未透出：%+v", hr)
+	}
 
 	// 写坏文件：旧表保留，注册仍可（老执行端重连不被误踢）。
 	if err := os.WriteFile(path, []byte("{\"backends\": ["), 0o600); err != nil {
@@ -277,6 +340,10 @@ func TestBackendsFileHotloadRegisterPath(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("删条目应移除 windows-dev，removed=%v", removed)
+	}
+	hr = rs.HotReloadStats()
+	if hr.Removed != 1 || len(hr.LastRemoved) != 1 || hr.LastRemoved[0] != "windows-dev" || len(hr.LastAdded) != 0 {
+		t.Fatalf("热加载移除未透出：%+v", hr)
 	}
 	if rs.allowedName("windows-dev") {
 		t.Fatal("删掉的后端名不应继续放行")

@@ -197,3 +197,35 @@ curl -s -X POST http://127.0.0.1:8765/api/relay/groups \
   -H 'X-Bridge-Dash: 1' -H 'Content-Type: application/json' \
   -d '{"id":"18881","enabled":true,"reason":"test"}'
 ```
+
+## 9. STREAM-DROP / 热加载回测可观测面
+
+relay 的 `STREAM-DROP` 日志会按 backend 对 `remote-rst` 限频（5 分钟一行），
+所以**日志行数不能单独当计数**。当前进程同时暴露真实累计值：
+
+```bash
+# 单 relay / group 都在这个只读端点里（与 /v1/health 同级，无鉴权）
+curl -s http://127.0.0.1:18881/v1/stats | python3 -m json.tool
+# stream_drops.total / by_class / log_suppressed
+# hot_reload.syncs / added / removed / last_added / source_unavailable
+# backends_file（仅 -backends-file 直配模式）
+```
+
+`relay-status.json` 的每个 group 也带同名的 `stream_drops` 与 `hot_reload`
+字段（字段形状一致，dash `/api/state` 原样透传）。回测工具：
+
+```bash
+# 4h 日志行数对比 727-916 行/4h 基线；同时核对计数、正常关闭类别与坏行
+scripts/relay-streamdrop-backtest.py streamdrop \
+  --log /tmp/relay-4h.log --stats http://127.0.0.1:18881/v1/stats --require-stats
+
+# 观察 enroll 写入后新 backend 免重启出现；--require-new 要求初始快照没有它
+scripts/relay-streamdrop-backtest.py hotreload \
+  --source http://127.0.0.1:18881/v1/stats --backend windows-dev \
+  --timeout 30 --require-new
+```
+
+判据：`streamdrop` 退出码 0=PASS（<727 行且计数自洽）、2=WARN（仍在
+727-916 基线内，未证明改善）、1=FAIL；`hotreload` 退出码 0 要求后端出现且
+relay PID 不变，否则说明是重启而不是热加载。工具自检：
+`make test-relay-streamdrop-backtest`。
