@@ -136,7 +136,7 @@ ANTHROPIC_DEFAULT_{FABLE,OPUS,SONNET,HAIKU}_MODEL=deepseek-flash
 ```sh
 install -m 0755 deploy/codeg-mcp-relay.py ~/.local/bin/codeg-mcp-relay
 install -m 0755 deploy/claude-transcript-sync.py ~/.local/bin/claude-transcript-sync
-# 旧宿主部署（现行 compose 部署已改为把 aggregator 烘进 control 镜像，
+# 旧宿主部署（现行 Compose 从同一 checkout 只读单文件挂载 aggregator，
 # 见 deploy/docker/README.control-compose.md）：安装入口只是 runpy 包装，
 # 始终执行仓库里的 deploy/codeg-mcp-workspace.py。
 install -m 0755 deploy/codeg-mcp-workspace.py ~/.local/bin/codeg-mcp-workspace  # 首次
@@ -419,11 +419,10 @@ transcript 12.5MB 存在，远端 CLI 正常拉起。
 - `workspace_bash` 的控制面拼写在命令里自动翻译成执行端拼写，输出再翻译回来；
   `workspace_control_bash` 反向翻译；
 - 慢命令在线程池里跑，不阻塞 MCP 心跳；
-- 容器部署（现行 compose）：`deploy/codeg-mcp-workspace.py` 由 control 镜像
-  烘入 `/usr/local/bin/codeg-mcp-workspace`，`CODEG_MCP_BIN` 指向它；改仓库后
-  重建 control 镜像并 `up -d --force-recreate mcp-relay`（命令与自动校验见
-  `deploy/docker/README.control-compose.md`）。不要挂宿主旧 wrapper 或
-  `deploy-overrides/` 单文件 override。
+- 容器部署（现行 Compose）：同一 checkout 的 `deploy/codeg-mcp-workspace.py`
+  只读单文件挂到 `/usr/local/bin/codeg-mcp-workspace-override`，`CODEG_MCP_BIN`
+  指向它；文件更新后重新创建容器以刷新 bind（命令与自动校验见
+  `deploy/docker/README.control-compose.md`）。不要叠加旧 wrapper 或手工 override。
 - 旧宿主部署：仓库更新不需要重装，`~/.local/bin/codeg-mcp-workspace` 只是
   `runpy.run_path(repo/deploy/codeg-mcp-workspace.py)`，新连接自动用新代码。
   需要让现有连接立即换代码：`touch ~/.local/state/bridge/workspace-mcp.reload`

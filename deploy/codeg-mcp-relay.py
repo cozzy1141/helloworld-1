@@ -9,6 +9,7 @@
   {"secret":"...","args":["--parent-connection-id",...]}
 只监听 127.0.0.1，必须带共享密钥；参数按白名单校验，绝不过 shell。
 """
+import ast
 import hashlib
 import hmac
 import json
@@ -31,10 +32,8 @@ SECRET_FILE = os.environ.get("CODEG_MCP_RELAY_SECRET_FILE",
                              "/home/collin/.local/state/bridge/mcp-relay.secret")
 LOG_FILE = os.environ.get("CODEG_MCP_RELAY_LOG",
                           "/home/collin/.local/state/bridge/mcp-relay.log")
-# MCP-RELAY-NOTIFY-OVERRIDE-V2: 默认指向 control 镜像内烘入的 aggregator，
-# 不再回落到宿主 ~/.local/bin wrapper / 控制面旧 checkout 单文件挂载。
-# compose.control.yml 仍显式设置同一路径；宿主裸跑（offload-keepalive 历史
-# 路径）必须显式 CODEG_MCP_BIN=/home/collin/.local/bin/codeg-mcp-workspace。
+# 非 Compose 的默认值仍指向镜像内副本；Compose 显式选择不烘入镜像的
+# override 路径，所以该 bind 不见时不会回退。宿主裸跑仍须显式设置 CODEG_MCP_BIN。
 MCP_BIN = os.environ.get("CODEG_MCP_BIN", "/usr/local/bin/codeg-mcp-workspace")
 MAX_HEADER = 64 * 1024
 
@@ -437,16 +436,9 @@ BLOCKED_TOOLS = frozenset(
 )
 MAX_LINE = 16 * 1024 * 1024
 
-# --- 启动 fail-loud 门（MCP-RELAY-NOTIFY-OVERRIDE-V2）---
-# 此前 relay 不校验 aggregator 就直接 listen：镜像缺文件/旧 override 盖住
-# 工具表时 TCP 健康检查照样绿、lane_notify 静默消失，lane 只在事后发现
-# 工具不存在。现在 main() 先过 aggregator_problems()，有问题打日志并退出
-# （容器反复重启 -> 不健康），绝不带残缺工具表对外服务。
-# check_user_feedback 的定义在原生 codeg-mcp 子进程里（relay 子进程
-# CODEG_MCP_BIN=/usr/local/bin/codeg-mcp 挂载），aggregator 侧的契约是
-# BROKER_TOOLS 含它（socket 缺失时本地清晰报错而非 os error 2 静默透传），
-# 且 relay BLOCKED_TOOLS 不得封它。显式 CODEG_MCP_RELAY_SKIP_AGGREGATOR_CHECK=1
-# 仅供假 bin 单测/本地调试；compose.control.yml 禁止设置它（静态校验把关）。
+# 监听前校验挂载的 aggregator；缺文件或工具表残缺时退出，不让 TCP 健康检查误报。
+# check_user_feedback 由原生 codeg-mcp 提供，aggregator 需把它列入 BROKER_TOOLS
+# 以便 socket 缺失时明确报错。跳过自检仅供本地调试；生产 Compose 禁止设置。
 SKIP_AGGREGATOR_CHECK_ENV = "CODEG_MCP_RELAY_SKIP_AGGREGATOR_CHECK"
 REQUIRED_TOOLS = ("lane_notify", "check_user_feedback")
 
@@ -454,11 +446,9 @@ REQUIRED_TOOLS = ("lane_notify", "check_user_feedback")
 def aggregator_problems(mcp_bin=None, blocked=None):
     """Return startup-blocking problems with MCP_BIN/BLOCKED_TOOLS ([] = OK).
 
-    Pure text/stat inspection: never executes the aggregator, so it is
-    safe (and cheap) before every listen and in unit tests with temp
-    fixture files.
+    Inspect Python definitions without importing/executing the aggregator.
+    Comments and docstrings mentioning lane_notify do not count.
     """
-    import re
     path = MCP_BIN if mcp_bin is None else mcp_bin
     blocked_set = BLOCKED_TOOLS if blocked is None else frozenset(blocked)
     problems = []
@@ -470,30 +460,59 @@ def aggregator_problems(mcp_bin=None, blocked=None):
                 % (tool, ",".join(sorted(blocked_set))))
     if not path or not os.path.isfile(path):
         problems.append(
-            "CODEG_MCP_BIN=%r does not exist; rebuild the control image "
-            "(Dockerfile COPYs deploy/codeg-mcp-workspace.py to "
-            "/usr/local/bin/codeg-mcp-workspace) and recreate mcp-relay"
-            % (path,))
+            "CODEG_MCP_BIN=%r does not exist or is not a regular file; "
+            "check the Compose bind of deploy/codeg-mcp-workspace.py" % path)
         return problems
     if not os.access(path, os.X_OK):
-        problems.append("CODEG_MCP_BIN=%r is not executable" % (path,))
+        problems.append("CODEG_MCP_BIN=%r is not executable" % path)
+    source_limit = 4 * 1024 * 1024
     try:
-        with open(path, "r", encoding="utf-8", errors="ignore") as fh:
-            text = fh.read(4 * 1024 * 1024)
+        with open(path, "rb") as fh:
+            source = fh.read(source_limit + 1)
     except OSError as exc:
         problems.append("cannot read CODEG_MCP_BIN=%r: %s" % (path, exc))
         return problems
-    if not re.search(r'"name"\s*:\s*"lane_notify"', text):
-        problems.append(
-            "aggregator %s lacks lane_notify tool definition "
-            '("name": "lane_notify" in WORKSPACE_TOOLS)' % path)
-    if not re.search(r"def\s+lane_notify\s*\(", text):
+    if len(source) > source_limit:
+        problems.append("aggregator %s exceeds the %d-byte startup check limit"
+                        % (path, source_limit))
+        return problems
+    try:
+        module = ast.parse(source, filename=str(path))
+    except (SyntaxError, ValueError, RecursionError) as exc:
+        problems.append("cannot parse aggregator %s: %s" % (path, exc))
+        return problems
+
+    def assignment(name):
+        return next((node.value for node in module.body if isinstance(node, ast.Assign)
+                     and any(isinstance(t, ast.Name) and t.id == name
+                             for t in node.targets)), None)
+
+    def is_string(node, value):
+        return isinstance(node, ast.Constant) and node.value == value
+
+    tools = assignment("WORKSPACE_TOOLS")
+    if not isinstance(tools, (ast.List, ast.Tuple)) or not any(
+            isinstance(entry, ast.Dict) and any(
+                is_string(k, "name") and is_string(v, "lane_notify")
+                for k, v in zip(entry.keys, entry.values)) for entry in tools.elts):
+        problems.append("aggregator %s lacks lane_notify tool definition in WORKSPACE_TOOLS"
+                        % path)
+    functions = {node.name: node for node in module.body if isinstance(node, ast.FunctionDef)}
+    if "lane_notify" not in functions:
         problems.append("aggregator %s lacks lane_notify handler (def lane_notify)" % path)
-    if not re.search(r'name\s*==\s*[\'"]lane_notify[\'"]', text):
-        problems.append(
-            "aggregator %s lacks lane_notify dispatch (name == \"lane_notify\")" % path)
-    broker = re.search(r"BROKER_TOOLS\s*=\s*(?:frozenset\s*\()?\{([^}]*)\}", text)
-    if not broker or "check_user_feedback" not in broker.group(1):
+    dispatch = functions.get("handle_workspace_tool")
+    if dispatch is None or not any(
+            isinstance(node, ast.Compare) and isinstance(node.left, ast.Name)
+            and node.left.id == "name" and len(node.ops) == 1
+            and isinstance(node.ops[0], ast.Eq) and is_string(node.comparators[0], "lane_notify")
+            for node in ast.walk(dispatch)):
+        problems.append("aggregator %s lacks lane_notify dispatch (name == \"lane_notify\")" % path)
+    broker = assignment("BROKER_TOOLS")
+    if (isinstance(broker, ast.Call) and isinstance(broker.func, ast.Name)
+            and broker.func.id == "frozenset" and len(broker.args) == 1):
+        broker = broker.args[0]
+    if not isinstance(broker, (ast.Set, ast.List, ast.Tuple)) or not any(
+            is_string(entry, "check_user_feedback") for entry in broker.elts):
         problems.append(
             "aggregator %s BROKER_TOOLS lacks check_user_feedback "
             "(broker-tool gate definition)" % path)
@@ -1432,7 +1451,7 @@ def main():
             for problem in problems:
                 log("ERROR: mcp-relay aggregator check failed: %s" % problem)
             log("refusing to listen with an incomplete aggregator; "
-                "rebuild control image + recreate mcp-relay "
+                "verify the repo override bind and recreate mcp-relay "
                 "(see deploy/docker/README.control-compose.md)")
             return 1
     try:

@@ -22,8 +22,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-SUDO="sudo"
-STATE="$HOME/.local/state/bridge"
 log() { echo "[$(date '+%F %T')] $*"; }
 
 # compose 插值变量文件固定从 control.env 读取，避免漏掉镜像/版本后悄悄回到
@@ -39,17 +37,19 @@ if [ ! -f "$RELAY_ENV_FILE" ] || [ ! -r "$RELAY_ENV_FILE" ]; then
   log "ERROR: relay env-file 缺失或不可读: $RELAY_ENV_FILE；未停止旧服务" >&2
   exit 2
 fi
-$SUDO -v
-mkdir -p "$STATE"
 CONTROL_IMAGE=$(sed -n 's/^[[:space:]]*BRIDGE_CONTROL_IMAGE=//p' "$ENV_FILE" | tail -1)
 CONTROL_IMAGE="${CONTROL_IMAGE:-bridge-control:local}"
 CONTROL_VERSION=$(sed -n 's/^[[:space:]]*BRIDGE_VERSION=//p' "$ENV_FILE" | tail -1)
 CONTROL_VERSION="${CONTROL_VERSION:-dev}"
 
-# MCP-RELAY-NOTIFY-OVERRIDE-V2: 静态校验必须在停旧进程/注释 cron 等破坏性
-# 步骤之前 fail-loud；此前只有末尾 --live，校验失败时旧服务已被拆掉。
+# 先确认仓内 override 源文件、Compose bind 与 BLOCKED_TOOLS，再动现有服务。
 log "=== 0a. mcp-relay override 静态校验（破坏性步骤之前）==="
 python3 deploy/check_mcp_relay_override.py
+
+SUDO="sudo"
+$SUDO -v
+STATE="$HOME/.local/state/bridge"
+mkdir -p "$STATE"
 
 log "=== 0. 当前会话（切之前先看一眼）==="
 ~/.local/bin/bridge sched leases 2>&1 | head -15 || true
@@ -106,7 +106,7 @@ curl -fsS http://127.0.0.1:18995/healthz >/dev/null 2>&1 && log "  mcp-bridge /h
 curl -fsS http://127.0.0.1:18881/v1/health >/dev/null 2>&1 && log "  relay 18881 /v1/health OK" || log "  relay 18881 /v1/health FAIL"
 log "=== 5. mcp-relay override 固化校验（失败即整脚本失败）==="
 $SUDO python3 deploy/check_mcp_relay_override.py --live || {
-  log "ERROR: mcp-relay override --live 校验失败；lane_notify/check_user_feedback 工具表不完整，拒绝静默降级，请按 README 重建后重试"
+  log "ERROR: mcp-relay override --live 校验失败；检查只读 bind、工具表与 BLOCKED_TOOLS，请按 README 重建后重试"
   exit 1
 }
 log "done. 日志：sudo docker compose -f deploy/docker/compose.control.yml logs -f <service>"

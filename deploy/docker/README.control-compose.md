@@ -21,7 +21,7 @@ executor-link 承担，不再复活旧转发。relay 和 dash 已经在 Docker �
 | relay | `bridge executor relay -all` | 依策略；本 compose 的健康检查为 18881 | 需要宿主 `/home/collin/.config/bridge/relay.env` |
 | dash | `bridge dash` | 8765 | 必须 `pid: host`，否则 /proc 看不到宿主 |
 | dash-tasks | `bridge dash`（带 tasks） | 8767 | 凭据只传 `-auth-file`（0600 文件），口令不进 argv/ps |
-| mcp-relay | Python `codeg-mcp-relay` | 18990 | 必须 `pid: host` + 挂宿主 `/tmp` + `/usr/local/bin/codeg-mcp`；aggregator 烘入 control 镜像 |
+| mcp-relay | Python `codeg-mcp-relay` | 18990 | 必须 `pid: host` + 挂宿主 `/tmp` + `/usr/local/bin/codeg-mcp`；只读挂仓内 aggregator 单文件 |
 | mcp-bridge | `bridge mcp-bridge` | 18995 | 依赖 mcp-relay healthy |
 | transcript-sync | Python `claude-transcript-sync` | — | 挂 `~/.claude` + state + `.ssh`（目录只读，仅 known_hosts 单文件可写） |
 | ui-proxy | `bridge ui-proxy` | 18771 | 入口先等 codeg 3080 就绪 |
@@ -79,10 +79,8 @@ curl -fsS -H "Authorization: Bearer $(cat ~/.local/state/bridge/a2a/bearer-token
    `/tmp/codeg-delegation-<codeg-pid>.sock`，`--parent-pid` 必须是宿主 codeg 的
    真实 pid。容器隔离的 pid 命名空间 + 隔离的 /tmp 会让它直接失效，所以这个
    service 必须 `pid: host`，并把宿主 `/tmp`、`/usr/local/bin/codeg-mcp` 挂进去。
-   aggregator 本体由 control 镜像烘入 `/usr/local/bin/codeg-mcp-workspace`
-   （源 `deploy/codeg-mcp-workspace.py`），**不要**再挂宿主旧
-   `~/.local/bin/codeg-mcp-workspace` wrapper、旧 checkout 的
-   `deploy/codeg-mcp-workspace.py` 单文件或 `deploy-overrides/` 手工 override。
+   aggregator 由 Compose 从同一 checkout 单文件挂入。**不要**再叠加宿主旧
+   `~/.local/bin` wrapper、旧 checkout 或 `deploy-overrides/` 手工挂载。
 2. **dash 的 cgroup 水位在 compose 里会变差。** `run-control-docker.sh` 用的
    `--cgroupns=host` 在 compose 文件里没有对应字段，dash 的 codeg.service
    cgroup 卡片可能读到容器的视图而不是宿主的。如果这块卡片对你很重要，
@@ -90,37 +88,30 @@ curl -fsS -H "Authorization: Bearer $(cat ~/.local/state/bridge/a2a/bearer-token
 
 ## mcp-relay 重建（固化 lane_notify override）
 
-`deploy/codeg-mcp-workspace.py` 是 aggregator 唯一源；control 镜像构建时把它
-COPY 到 `/usr/local/bin/codeg-mcp-workspace`，`compose.control.yml` 的
-`CODEG_MCP_BIN` 指向该路径，并显式固化
+`compose.control.yml` 把同一 checkout 的 `deploy/codeg-mcp-workspace.py`
+只读挂到 `/usr/local/bin/codeg-mcp-workspace-override`（源路径相对 Compose 文件，
+不走 `/home/collin/bridge` 工作区挂载）。`CODEG_MCP_BIN` 指向该挂载点，且显式固化
 `CODEG_MCP_RELAY_BLOCKED_TOOLS=workspace_bash,workspace_sync,workspace_control_bash`
-（`lane_notify` 不在名单）。按仓内文档重建即可自动带 `lane_notify` 工具表与
-`BLOCKED_TOOLS` 配置，不再依赖宿主旧 checkout 或手工单文件挂载。
+（放行 `lane_notify`）。此目标不烘入镜像，缺挂载不会回落到镜像副本。
 
-只重建 mcp-relay（控制面 repo 根目录执行，需 sudo docker）：
+只重建 mcp-relay（在包含本修复的 checkout 根目录执行；需 Docker Compose v2、
+`deploy/docker/control.env` 及系统 Python 的 PyYAML，例如 `python3-yaml`）：
 
 ```bash
-sudo docker build -f deploy/docker/Dockerfile --target control \
-  --build-arg VERSION="$(./bridge version 2>/dev/null | awk '{print $NF}' || echo dev)" \
-  -t bridge-control:local .
-sudo docker compose -f deploy/docker/compose.control.yml up -d --force-recreate mcp-relay
-python3 deploy/check_mcp_relay_override.py --live
+python3 deploy/check_mcp_relay_override.py
+sudo docker compose -f deploy/docker/compose.control.yml --env-file deploy/docker/control.env build mcp-relay
+sudo docker compose -f deploy/docker/compose.control.yml --env-file deploy/docker/control.env up -d --force-recreate mcp-relay
+sudo python3 deploy/check_mcp_relay_override.py --live
 ```
 
-`check_mcp_relay_override.py` 默认做静态校验（Dockerfile/compose/仓内工具表）；
-加 `--live` 会进容器核对 `/usr/local/bin/codeg-mcp-workspace` 的 sha256 与仓内
-`deploy/codeg-mcp-workspace.py` 一致，且 `WORKSPACE_NAMES` 含 `lane_notify`、
-relay 的 `BLOCKED_TOOLS` 为三件套且不含 `lane_notify`。全栈重建仍用
-`bash deploy/docker/run-control-compose.sh`（先静态预检、末尾自动跑同一 `--live`
-校验，失败即整脚本失败）。
+静态校验检查源文件、Compose 挂载/env 与工具定义。`--live` 还用 Docker 核对
+容器的只读 bind 来源、文件 SHA256、实际工具表与 `BLOCKED_TOOLS`。全栈重建仍用
+`bash deploy/docker/run-control-compose.sh`：先预检，末尾 `--live`，失败即退出。
 
-缺失时 fail-loud（MCP-RELAY-NOTIFY-OVERRIDE-V2）：Dockerfile 构建期 grep 断言
-镜像内 aggregator 含 `lane_notify` 定义/handler 与 `check_user_feedback` 的
-`BROKER_TOOLS` 门；relay 本身默认 `CODEG_MCP_BIN` 即镜像内路径，启动时
-`aggregator_problems()` 校验缺失/不可执行/缺 handler/broker 门/`BLOCKED_TOOLS`
-封禁必备工具，任一命中即打日志退出不监听（不再是 TCP 健康检查绿但工具静默
-消失）。`CODEG_MCP_RELAY_SKIP_AGGREGATOR_CHECK=1` 是显式测试/调试逃生口，
-生产 compose 禁止设置（静态校验会拦）。
+缺失时 fail-loud：bind 使用 `create_host_path: false`，源文件不存在时 Docker
+报错，不创建目录；漏挂、挂入不可执行文件、缺 `lane_notify` 定义/handler/dispatch、
+缺 `check_user_feedback` 的 broker 门或封禁必备工具时，relay 在监听前报错退出。
+`CODEG_MCP_RELAY_SKIP_AGGREGATOR_CHECK=1` 仅供本地调试，生产 Compose 禁止设置。
 
 ## 密钥
 
