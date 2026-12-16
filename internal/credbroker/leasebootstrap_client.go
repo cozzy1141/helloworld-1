@@ -428,6 +428,19 @@ func releaseLeaseWatcher(key string) {
 	delete(keepAliveOwners.active, key)
 }
 
+// LeaseWatcherRunning reports whether an in-process KeepAlive already owns the
+// watcher slot for this session's lease/lane. A caller that would otherwise
+// write or remove the watcher's env/token files (cmd/cred-lease) checks this
+// first; KeepAlive keeps the final say so a race still ends in the duplicate
+// refusal rather than two renewers.
+func LeaseWatcherRunning(s *LeaseSession) bool {
+	key := leaseWatcherKey(s)
+	keepAliveOwners.Lock()
+	defer keepAliveOwners.Unlock()
+	_, ok := keepAliveOwners.active[key]
+	return ok
+}
+
 func (s *LeaseSession) KeepAlive(ctx context.Context, interval time.Duration, logf func(string, ...any)) error {
 	key := leaseWatcherKey(s)
 	if !claimLeaseWatcher(key) {
