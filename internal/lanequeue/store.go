@@ -71,6 +71,10 @@ var (
 	ErrNotCompletable   = errors.New("lanequeue: ticket is not completable")
 	ErrInvalid          = errors.New("lanequeue: invalid request")
 	ErrDispatchConflict = errors.New("lanequeue: dispatch_id already has an unfinished dispatch in ledger")
+	// ErrStaleEpoch rejects a write from an older attempt after a newer claim
+	// fenced the ticket (spot/preempted lease has no warning; resource-side
+	// epoch validation is the authority).
+	ErrStaleEpoch = errors.New("lanequeue: stale attempt epoch")
 )
 
 // QueueFullError carries backpressure details (429 semantics at the CLI/API edge).
@@ -175,6 +179,7 @@ type Ticket struct {
 	Backend          string `json:"backend,omitempty"`
 	ExternalID       string `json:"external_id,omitempty"`
 	Attempts         int    `json:"attempts"`
+	Epoch            int64  `json:"epoch,omitempty"`
 	EnqueuedAtMS     int64  `json:"enqueued_at_ms"`
 	DeadlineMS       int64  `json:"deadline_ms"`
 	GrantedAtMS      int64  `json:"granted_at_ms,omitempty"`
@@ -334,6 +339,7 @@ CREATE TABLE IF NOT EXISTS tickets (
 	backend TEXT NOT NULL DEFAULT '',
 	external_id TEXT NOT NULL DEFAULT '',
 	attempts INTEGER NOT NULL DEFAULT 0,
+	epoch INTEGER NOT NULL DEFAULT 0,
 	enqueued_at_ms INTEGER NOT NULL,
 	deadline_ms INTEGER NOT NULL,
 	granted_at_ms INTEGER NOT NULL DEFAULT 0,
@@ -378,6 +384,10 @@ func (s *Store) init(ctx context.Context) error {
 	// reference branch fix/backtest-check-gate-post-20261216 owns the
 	// independent v2 task_class/depends_on migration; both migrations are
 	// additive, and this upsert never downgrades a newer version.
+	// The fencing epoch column is added by the same additive
+	// migrateTicketColumns step (existing rows keep epoch=0 until their next
+	// claim allocates a fresh fencing epoch), so it must not overwrite the
+	// env-tier or other beta columns.
 	if _, err := s.db.ExecContext(ctx, `INSERT OR REPLACE INTO meta(key,value) VALUES
 		('max_depth',?),
 		('default_ttl_ms',?)`,
@@ -405,6 +415,31 @@ func (s *Store) init(ctx context.Context) error {
 		return fmt.Errorf("lanequeue: init schema_version: %w", err)
 	}
 	return nil
+}
+
+// tableHasColumn reports whether table already has column. The table name is
+// a caller-supplied constant (PRAGMA cannot bind identifiers).
+func tableHasColumn(ctx context.Context, q interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, table, column string) (bool, error) {
+	rows, err := q.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, typ string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+			return false, err
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 // initWithRetry serializes first-use schema creation when several laneq
@@ -478,6 +513,11 @@ func (s *Store) migrateTicketColumns(ctx context.Context) error {
 		{"max_cpu_pct", `ALTER TABLE tickets ADD COLUMN max_cpu_pct INTEGER NOT NULL DEFAULT 0`},
 		{"max_disk_mb", `ALTER TABLE tickets ADD COLUMN max_disk_mb INTEGER NOT NULL DEFAULT 0`},
 		{"max_runtime_s", `ALTER TABLE tickets ADD COLUMN max_runtime_s INTEGER NOT NULL DEFAULT 0`},
+		// Fencing epoch (attempt-epoch-fencing): additive; old rows keep 0
+		// until their next claim allocates epoch=1. Kept in this shared list
+		// so beta columns (env_tier etc.) and future heartbeat columns are
+		// never overwritten by the fencing migration.
+		{"epoch", `ALTER TABLE tickets ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0`},
 	}
 	for _, c := range cols {
 		if have[c.name] {
@@ -720,9 +760,18 @@ func (s *Store) CheckLedgerConflict(dispatchID string) error {
 const ticketCols = `ticket_id, dispatch_id, agent_type, env_tier, lane_id, working_dir,
 	session_tmp, max_mem_mb, max_cpu_pct, max_disk_mb, max_runtime_s,
 	prompt_ref, prompt, model,
-	priority, est_mb, requested_backend, state, backend, external_id, attempts,
+	priority, est_mb, requested_backend, state, backend, external_id, attempts, epoch,
 	enqueued_at_ms, deadline_ms, granted_at_ms, dispatched_at_ms, finished_at_ms,
 	next_attempt_at_ms, last_error, updated_at_ms`
+
+// legacyTicketCols lets read-only dash open a pre-fencing database before its
+// owner migrates it, presenting epoch=0 instead of failing on a missing column.
+func ticketColumns(hasEpoch bool) string {
+	if hasEpoch {
+		return ticketCols
+	}
+	return strings.Replace(ticketCols, "attempts, epoch,", "attempts, 0 AS epoch,", 1)
+}
 
 type rowScanner interface {
 	Scan(dest ...any) error
@@ -734,7 +783,7 @@ func scanTicket(sc rowScanner) (Ticket, error) {
 		&t.TicketID, &t.DispatchID, &t.AgentType, &t.EnvTier, &t.LaneID, &t.WorkingDir,
 		&t.SessionTmp, &t.MaxMemMB, &t.MaxCPUPct, &t.MaxDiskMB, &t.MaxRuntimeS,
 		&t.PromptRef, &t.Prompt, &t.Model, &t.Priority, &t.EstMB, &t.RequestedBackend,
-		&t.State, &t.Backend, &t.ExternalID, &t.Attempts, &t.EnqueuedAtMS, &t.DeadlineMS,
+		&t.State, &t.Backend, &t.ExternalID, &t.Attempts, &t.Epoch, &t.EnqueuedAtMS, &t.DeadlineMS,
 		&t.GrantedAtMS, &t.DispatchedAtMS, &t.FinishedAtMS, &t.NextAttemptAtMS,
 		&t.LastError, &t.UpdatedAtMS,
 	)
@@ -1001,7 +1050,7 @@ func (s *Store) ClaimNext(ctx context.Context) (*Ticket, error) {
 		return nil, fmt.Errorf("lanequeue: select next: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE tickets SET state=?, granted_at_ms=?, next_attempt_at_ms=0,
-		attempts=attempts+1, updated_at_ms=?, last_error='' WHERE ticket_id=? AND state=?`,
+		attempts=attempts+1, epoch=epoch+1, updated_at_ms=?, last_error='' WHERE ticket_id=? AND state=?`,
 		StateGranted, now, now, id, StateQueued); err != nil {
 		return nil, fmt.Errorf("lanequeue: grant: %w", err)
 	}
@@ -1010,7 +1059,7 @@ func (s *Store) ClaimNext(ctx context.Context) (*Ticket, error) {
 		return nil, err
 	}
 	if err := insertEventTx(ctx, tx, t.TicketID, t.DispatchID, "granted", now,
-		fmt.Sprintf("attempt=%d", t.Attempts)); err != nil {
+		fmt.Sprintf("attempt=%d epoch=%d", t.Attempts, t.Epoch)); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -1037,7 +1086,7 @@ func (s *Store) ClaimTicket(ctx context.Context, ticketID string) (*Ticket, erro
 	}
 	defer tx.Rollback()
 	res, err := tx.ExecContext(ctx, `UPDATE tickets SET state=?, granted_at_ms=?, next_attempt_at_ms=0,
-		attempts=attempts+1, updated_at_ms=?, last_error='' WHERE ticket_id=? AND state=? AND deadline_ms > ?
+		attempts=attempts+1, epoch=epoch+1, updated_at_ms=?, last_error='' WHERE ticket_id=? AND state=? AND deadline_ms > ?
 		AND (next_attempt_at_ms = 0 OR next_attempt_at_ms <= ?)`,
 		StateGranted, now, now, ticketID, StateQueued, now, now)
 	if err != nil {
@@ -1055,7 +1104,7 @@ func (s *Store) ClaimTicket(ctx context.Context, ticketID string) (*Ticket, erro
 		return nil, err
 	}
 	if err := insertEventTx(ctx, tx, t.TicketID, t.DispatchID, "granted", now,
-		fmt.Sprintf("attempt=%d exact", t.Attempts)); err != nil {
+		fmt.Sprintf("attempt=%d epoch=%d exact", t.Attempts, t.Epoch)); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -1065,8 +1114,30 @@ func (s *Store) ClaimTicket(ctx context.Context, ticketID string) (*Ticket, erro
 	return &t, nil
 }
 
+// ValidateAttemptEpoch is the phase-1 resource-side fencing check. A write
+// must present the epoch allocated by the current claim; older (and unknown
+// future) epochs are rejected instead of silently mutating a fenced ticket.
+func ValidateAttemptEpoch(current, presented int64) error {
+	if presented <= 0 || presented != current {
+		return fmt.Errorf("%w: presented=%d current=%d", ErrStaleEpoch, presented, current)
+	}
+	return nil
+}
+
 // MarkDispatched records a successful external dispatch for a granted ticket.
+// It reads the current epoch and delegates to MarkDispatchedFenced; workers
+// that captured a claim should call MarkDispatchedFenced directly.
 func (s *Store) MarkDispatched(ctx context.Context, ticketID, backend, externalID, detail string) (Ticket, error) {
+	t, err := s.Get(ctx, ticketID)
+	if err != nil {
+		return Ticket{}, err
+	}
+	return s.MarkDispatchedFenced(ctx, t.TicketID, t.Epoch, backend, externalID, detail)
+}
+
+// MarkDispatchedFenced records dispatch only if epoch still matches the
+// ticket's current fencing epoch.
+func (s *Store) MarkDispatchedFenced(ctx context.Context, ticketID string, epoch int64, backend, externalID, detail string) (Ticket, error) {
 	now := s.nowMS()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1080,13 +1151,20 @@ func (s *Store) MarkDispatched(ctx context.Context, ticketID, backend, externalI
 	if t.State != StateGranted {
 		return Ticket{}, fmt.Errorf("%w: ticket %s state=%s", ErrInvalid, ticketID, t.State)
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE tickets SET state=?, backend=?, external_id=?,
-		dispatched_at_ms=?, updated_at_ms=?, last_error='' WHERE ticket_id=?`,
-		StateDispatched, backend, externalID, now, now, ticketID); err != nil {
+	if err := ValidateAttemptEpoch(t.Epoch, epoch); err != nil {
+		return Ticket{}, err
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE tickets SET state=?, backend=?, external_id=?,
+		dispatched_at_ms=?, updated_at_ms=?, last_error='' WHERE ticket_id=? AND state=? AND epoch=?`,
+		StateDispatched, backend, externalID, now, now, ticketID, StateGranted, epoch)
+	if err != nil {
 		return Ticket{}, fmt.Errorf("lanequeue: mark dispatched: %w", err)
 	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return Ticket{}, fmt.Errorf("%w: ticket=%s epoch=%d", ErrStaleEpoch, ticketID, epoch)
+	}
 	if err := insertEventTx(ctx, tx, t.TicketID, t.DispatchID, "dispatched", now,
-		fmt.Sprintf("backend=%s external_id=%s %s", backend, externalID, detail)); err != nil {
+		fmt.Sprintf("epoch=%d backend=%s external_id=%s %s", epoch, backend, externalID, detail)); err != nil {
 		return Ticket{}, err
 	}
 	t, err = getTicketTx(ctx, tx, ticketID)
@@ -1101,8 +1179,21 @@ func (s *Store) MarkDispatched(ctx context.Context, ticketID, backend, externalI
 }
 
 // Requeue releases a granted ticket after a dispatch failure. permanent marks
-// it failed instead of queued. backoff delays the next claim attempt.
+// it failed instead of queued. backoff delays the next claim attempt. Like
+// MarkDispatched, this legacy form delegates to RequeueFenced using the
+// currently observed epoch; callers holding a claim must pass their captured
+// epoch to RequeueFenced so a stale attempt cannot requeue/fail a newer one.
 func (s *Store) Requeue(ctx context.Context, ticketID, reason string, backoff time.Duration, permanent bool) (Ticket, error) {
+	t, err := s.Get(ctx, ticketID)
+	if err != nil {
+		return Ticket{}, err
+	}
+	return s.RequeueFenced(ctx, t.TicketID, t.Epoch, reason, backoff, permanent)
+}
+
+// RequeueFenced requeues or fails a ticket only when epoch matches the
+// current fencing epoch.
+func (s *Store) RequeueFenced(ctx context.Context, ticketID string, epoch int64, reason string, backoff time.Duration, permanent bool) (Ticket, error) {
 	now := s.opts.Now()
 	nowMS := now.UnixMilli()
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -1117,6 +1208,9 @@ func (s *Store) Requeue(ctx context.Context, ticketID, reason string, backoff ti
 	if t.State != StateGranted && t.State != StateDispatched {
 		return Ticket{}, fmt.Errorf("%w: ticket %s state=%s", ErrInvalid, ticketID, t.State)
 	}
+	if err := ValidateAttemptEpoch(t.Epoch, epoch); err != nil {
+		return Ticket{}, err
+	}
 	reason = clip(reason, maxErrorDetailBytes)
 	if permanent {
 		state := StateFailed
@@ -1124,11 +1218,16 @@ func (s *Store) Requeue(ctx context.Context, ticketID, reason string, backoff ti
 		if strings.Contains(lower, "unknown") || strings.Contains(lower, "outcome") {
 			state = StateUnknown
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE tickets SET state=?, granted_at_ms=0, finished_at_ms=?,
-			updated_at_ms=?, last_error=? WHERE ticket_id=?`, state, nowMS, nowMS, reason, ticketID); err != nil {
+		res, err := tx.ExecContext(ctx, `UPDATE tickets SET state=?, granted_at_ms=0, finished_at_ms=?,
+			updated_at_ms=?, last_error=? WHERE ticket_id=? AND epoch=?`, state, nowMS, nowMS, reason, ticketID, epoch)
+		if err != nil {
 			return Ticket{}, fmt.Errorf("lanequeue: mark failed: %w", err)
 		}
-		if err := insertEventTx(ctx, tx, t.TicketID, t.DispatchID, state, nowMS, reason); err != nil {
+		if n, _ := res.RowsAffected(); n == 0 {
+			return Ticket{}, fmt.Errorf("%w: ticket=%s epoch=%d", ErrStaleEpoch, ticketID, epoch)
+		}
+		if err := insertEventTx(ctx, tx, t.TicketID, t.DispatchID, state, nowMS,
+			fmt.Sprintf("epoch=%d %s", epoch, reason)); err != nil {
 			return Ticket{}, err
 		}
 	} else {
@@ -1136,13 +1235,17 @@ func (s *Store) Requeue(ctx context.Context, ticketID, reason string, backoff ti
 			backoff = 0
 		}
 		next := now.Add(backoff).UnixMilli()
-		if _, err := tx.ExecContext(ctx, `UPDATE tickets SET state=?, granted_at_ms=0,
-			next_attempt_at_ms=?, updated_at_ms=?, last_error=? WHERE ticket_id=?`,
-			StateQueued, next, nowMS, reason, ticketID); err != nil {
+		res, err := tx.ExecContext(ctx, `UPDATE tickets SET state=?, granted_at_ms=0,
+			next_attempt_at_ms=?, updated_at_ms=?, last_error=? WHERE ticket_id=? AND epoch=?`,
+			StateQueued, next, nowMS, reason, ticketID, epoch)
+		if err != nil {
 			return Ticket{}, fmt.Errorf("lanequeue: requeue: %w", err)
 		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return Ticket{}, fmt.Errorf("%w: ticket=%s epoch=%d", ErrStaleEpoch, ticketID, epoch)
+		}
 		if err := insertEventTx(ctx, tx, t.TicketID, t.DispatchID, "requeued", nowMS,
-			fmt.Sprintf("backoff_ms=%d %s", backoff.Milliseconds(), reason)); err != nil {
+			fmt.Sprintf("epoch=%d backoff_ms=%d %s", epoch, backoff.Milliseconds(), reason)); err != nil {
 			return Ticket{}, err
 		}
 	}
@@ -1157,8 +1260,20 @@ func (s *Store) Requeue(ctx context.Context, ticketID, reason string, backoff ti
 	return t, nil
 }
 
-// Complete marks a dispatched (or granted) ticket completed.
+// Complete marks a dispatched (or granted) ticket completed. Legacy callers
+// without a captured epoch delegate to CompleteFenced at the current epoch;
+// workers must use CompleteFenced with the epoch from their claim.
 func (s *Store) Complete(ctx context.Context, ref, detail string) (Ticket, error) {
+	t, err := s.Get(ctx, ref)
+	if err != nil {
+		return Ticket{}, err
+	}
+	return s.CompleteFenced(ctx, t.TicketID, t.Epoch, detail)
+}
+
+// CompleteFenced completes a ticket only when epoch still matches the
+// current fencing epoch.
+func (s *Store) CompleteFenced(ctx context.Context, ref string, epoch int64, detail string) (Ticket, error) {
 	nowMS := s.nowMS()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1181,11 +1296,19 @@ func (s *Store) Complete(ctx context.Context, ref, detail string) (Ticket, error
 	if t.State != StateDispatched && t.State != StateGranted {
 		return Ticket{}, fmt.Errorf("%w: ticket %s state=%s", ErrNotCompletable, id, t.State)
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE tickets SET state=?, finished_at_ms=?, updated_at_ms=? WHERE ticket_id=?`,
-		StateCompleted, nowMS, nowMS, id); err != nil {
+	if err := ValidateAttemptEpoch(t.Epoch, epoch); err != nil {
+		return Ticket{}, err
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE tickets SET state=?, finished_at_ms=?, updated_at_ms=? WHERE ticket_id=? AND epoch=?`,
+		StateCompleted, nowMS, nowMS, id, epoch)
+	if err != nil {
 		return Ticket{}, fmt.Errorf("lanequeue: complete: %w", err)
 	}
-	if err := insertEventTx(ctx, tx, t.TicketID, t.DispatchID, "completed", nowMS, detail); err != nil {
+	if n, _ := res.RowsAffected(); n == 0 {
+		return Ticket{}, fmt.Errorf("%w: ticket=%s epoch=%d", ErrStaleEpoch, id, epoch)
+	}
+	if err := insertEventTx(ctx, tx, t.TicketID, t.DispatchID, "completed", nowMS,
+		fmt.Sprintf("epoch=%d %s", epoch, detail)); err != nil {
 		return Ticket{}, err
 	}
 	// Completion is the done event that asks the dispatcher to backfill the
@@ -1622,7 +1745,11 @@ func ReadView(path string, limit int) (*View, error) {
 	if limit <= 0 {
 		limit = 100
 	}
-	trows, err := db.Query(`SELECT `+ticketCols+` FROM tickets ORDER BY CASE state
+	hasEpoch, err := tableHasColumn(context.Background(), db, "tickets", "epoch")
+	if err != nil {
+		return nil, fmt.Errorf("read lane queue schema: %w", err)
+	}
+	trows, err := db.Query(`SELECT `+ticketColumns(hasEpoch)+` FROM tickets ORDER BY CASE state
 		WHEN 'queued' THEN 0 WHEN 'granted' THEN 1 WHEN 'dispatched' THEN 2
 		WHEN 'unknown' THEN 3 ELSE 4 END, priority DESC, enqueued_at_ms ASC, ticket_id ASC LIMIT ?`, limit)
 	if err != nil {

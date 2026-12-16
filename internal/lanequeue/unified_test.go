@@ -64,6 +64,11 @@ func TestUnifiedShadowMirrorPromptFreeAndFallback(t *testing.T) {
 	if ut.TicketID != "ticket-unified-1" || ut.State != StateCompleted {
 		t.Fatalf("unified ticket = %+v", ut)
 	}
+	// Fencing epoch must survive the lanequeue -> unified mirror round trip
+	// (attempt-epoch-fencing v2): the single claim allocated epoch 1.
+	if ut.Epoch != 1 {
+		t.Fatalf("unified ticket epoch=%d want 1", ut.Epoch)
+	}
 	if ut.Prompt != "" || ut.PromptRef != "prompt://ref/1" {
 		t.Fatalf("unified ticket prompt/ref = %q/%q", ut.Prompt, ut.PromptRef)
 	}
@@ -98,6 +103,9 @@ func TestUnifiedShadowMirrorPromptFreeAndFallback(t *testing.T) {
 		t.Fatalf("export tickets=%d events=%d", len(exp.Tickets), len(exp.Events))
 	}
 	exported := UnifiedLaneTicketForExport(exp.Tickets[0])
+	if exported.Epoch != 1 {
+		t.Fatalf("exported epoch=%d want 1", exported.Epoch)
+	}
 	if strings.Contains(exported.PayloadJSON, secretPrompt) ||
 		!strings.Contains(exported.PayloadJSON, `"prompt_sha256"`) {
 		t.Fatalf("export mapping not prompt-free: %s", exported.PayloadJSON)

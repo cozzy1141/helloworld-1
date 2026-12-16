@@ -65,18 +65,18 @@ func TestStandaloneInitIdempotentAndAllTables(t *testing.T) {
 			if h2 := s2.Health(ctx); h2.Status != "ok" || h2.SchemaVersion != CurrentSchemaVersion {
 				t.Fatalf("reopen health=%+v", h2)
 			}
-			var instances, migrations int
+			var instances, migrationCount int
 			if err := s2.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM instances`).Scan(&instances); err != nil {
 				t.Fatal(err)
 			}
 			if instances != 2 {
 				t.Fatalf("instances=%d want 2", instances)
 			}
-			if err := s2.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&migrations); err != nil {
+			if err := s2.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&migrationCount); err != nil {
 				t.Fatal(err)
 			}
-			if migrations != 2 {
-				t.Fatalf("schema_migrations=%d want 2", migrations)
+			if migrationCount != len(migrations) {
+				t.Fatalf("schema_migrations=%d want %d", migrationCount, len(migrations))
 			}
 			st, err := os.Stat(filepath.Join(dir, "bridge.db"))
 			if err != nil {
@@ -242,6 +242,116 @@ func TestLaneQueueClaimHeartbeatComplete(t *testing.T) {
 	}
 	if _, err := s.ClaimLane(ctx, "worker-3", time.Minute); !errors.Is(err, ErrNoTicket) {
 		t.Fatalf("expired/future claim err=%v", err)
+	}
+}
+
+func TestLaneQueueAttemptEpochFencing(t *testing.T) {
+	dir := t.TempDir()
+	s := openTest(t, dir, "laneq", SourceBridge)
+	ctx := context.Background()
+
+	if err := ValidateAttemptEpoch(1, 0); !errors.Is(err, ErrStaleEpoch) {
+		t.Fatalf("ValidateAttemptEpoch(1,0) err=%v want ErrStaleEpoch", err)
+	}
+	if err := ValidateAttemptEpoch(1, 1); err != nil {
+		t.Fatalf("ValidateAttemptEpoch(1,1) err=%v", err)
+	}
+
+	enq, _, err := s.EnqueueLane(ctx, LaneEnqueueInput{DispatchID: "epoch-1", AgentType: "pi", WorkingDir: "/work"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a1, err := s.ClaimLane(ctx, "worker-1", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a1.TicketID != enq.TicketID || a1.Attempts != 1 || a1.Epoch != 1 {
+		t.Fatalf("first claim=%+v want attempts=1 epoch=1", a1)
+	}
+	// No epoch / old epoch cannot heartbeat the fenced ticket.
+	if err := s.HeartbeatLaneFenced(ctx, a1.TicketID, a1.ClaimToken, 0, time.Minute); !errors.Is(err, ErrStaleEpoch) {
+		t.Fatalf("epoch 0 heartbeat err=%v want ErrStaleEpoch", err)
+	}
+
+	// Simulate the ticket returning to queued and being claimed again: the
+	// second claim advances epoch to 2 (phase-2 requeue API will do this).
+	if _, err := s.db.ExecContext(ctx, `UPDATE lane_queue SET state='queued',owner_instance_id='',claim_token_hash='',granted_at=0,lease_expires_at=0,finished_at=0 WHERE ticket_id=?`, a1.TicketID); err != nil {
+		t.Fatal(err)
+	}
+	a2, err := s.ClaimLane(ctx, "worker-2", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a2.TicketID != a1.TicketID || a2.Attempts != 2 || a2.Epoch != 2 {
+		t.Fatalf("second claim=%+v want attempts=2 epoch=2", a2)
+	}
+
+	// A stale attempt (epoch 1) is rejected on every fenced write path.
+	if err := s.HeartbeatLaneFenced(ctx, a2.TicketID, a2.ClaimToken, 1, time.Minute); !errors.Is(err, ErrStaleEpoch) {
+		t.Fatalf("old epoch heartbeat err=%v want ErrStaleEpoch", err)
+	}
+	if err := s.CompleteLaneFenced(ctx, a2.TicketID, a2.ClaimToken, 1, "completed", ""); !errors.Is(err, ErrStaleEpoch) {
+		t.Fatalf("old epoch complete err=%v want ErrStaleEpoch", err)
+	}
+	// The current epoch (2) is accepted.
+	if err := s.HeartbeatLaneFenced(ctx, a2.TicketID, a2.ClaimToken, a2.Epoch, time.Minute); err != nil {
+		t.Fatalf("current epoch heartbeat: %v", err)
+	}
+	if err := s.CompleteLaneFenced(ctx, a2.TicketID, a2.ClaimToken, a2.Epoch, "completed", ""); err != nil {
+		t.Fatalf("current epoch complete: %v", err)
+	}
+	var state string
+	var epoch int64
+	if err := s.db.QueryRowContext(ctx, `SELECT state,epoch FROM lane_queue WHERE ticket_id=?`, a2.TicketID).Scan(&state, &epoch); err != nil {
+		t.Fatal(err)
+	}
+	if state != "completed" || epoch != 2 {
+		t.Fatalf("final state=%q epoch=%d want completed/2", state, epoch)
+	}
+}
+
+// TestUpsertLaneTicketEpochNeverRewinds is the v2 regression for the
+// unified-mirror path: a stale mirror carrying an older epoch must not
+// rewind lane_queue.epoch and un-fence a newer attempt, while a forward
+// mirror still advances it.
+func TestUpsertLaneTicketEpochNeverRewinds(t *testing.T) {
+	s, err := Open(context.Background(), Options{Path: filepath.Join(t.TempDir(), "bridge.db"), Role: "laneq"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	base := LaneTicket{
+		TicketID: "epoch-mirror", DispatchID: "epoch-mirror-d", AgentType: "pi",
+		WorkingDir: "/work/x", State: "granted", Epoch: 2,
+		EnqueuedAt: 1000, UpdatedAt: 2000,
+	}
+	got, err := s.UpsertLaneTicket(ctx, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Epoch != 2 {
+		t.Fatalf("first upsert epoch=%d want 2", got.Epoch)
+	}
+	stale := base
+	stale.Epoch = 1
+	stale.UpdatedAt = 3000 // newer row timestamp, older fencing epoch
+	got, err = s.UpsertLaneTicket(ctx, stale)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Epoch != 2 {
+		t.Fatalf("stale mirror rewound epoch to %d want 2", got.Epoch)
+	}
+	forward := base
+	forward.Epoch = 3
+	forward.UpdatedAt = 4000
+	got, err = s.UpsertLaneTicket(ctx, forward)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Epoch != 3 {
+		t.Fatalf("forward mirror epoch=%d want 3", got.Epoch)
 	}
 }
 

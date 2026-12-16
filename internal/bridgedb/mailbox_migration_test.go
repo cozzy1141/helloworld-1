@@ -10,8 +10,9 @@ import (
 )
 
 // TestMailboxMigrationUpgradesSchemaV1InPlace ensures an existing unified DB
-// created by the phase-1 implementation (schema v1) upgrades to schema v2 with
-// the mailbox tables while preserving existing rows and migration checksums.
+// created by the phase-1 implementation (schema v1) upgrades through schema v2
+// (mailbox tables) and schema v3 (lane_queue fencing epoch) while preserving
+// existing rows and migration checksums.
 func TestMailboxMigrationUpgradesSchemaV1InPlace(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "bridge.db")
@@ -44,7 +45,7 @@ func TestMailboxMigrationUpgradesSchemaV1InPlace(t *testing.T) {
 	}
 	defer s.Close()
 	h := s.Health(context.Background())
-	if h.Status != "ok" || h.SchemaVersion != 2 || h.BinarySchemaVersion != 2 {
+	if h.Status != "ok" || h.SchemaVersion != CurrentSchemaVersion || h.BinarySchemaVersion != CurrentSchemaVersion {
 		t.Fatalf("health=%+v", h)
 	}
 	var preserved int
@@ -54,12 +55,17 @@ func TestMailboxMigrationUpgradesSchemaV1InPlace(t *testing.T) {
 	if preserved != 1 {
 		t.Fatalf("old instance rows=%d want 1", preserved)
 	}
-	var migrations int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&migrations); err != nil {
+	var migrationCount int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&migrationCount); err != nil {
 		t.Fatal(err)
 	}
-	if migrations != 2 {
-		t.Fatalf("schema_migrations=%d want 2", migrations)
+	if migrationCount != len(migrations) {
+		t.Fatalf("schema_migrations=%d want %d", migrationCount, len(migrations))
+	}
+	// Schema v3 must have added lane_queue.epoch in the same upgrade.
+	var epochRows int
+	if err := s.db.QueryRow(`SELECT COUNT(epoch) FROM lane_queue`).Scan(&epochRows); err != nil {
+		t.Fatalf("lane_queue.epoch missing after upgrade: %v", err)
 	}
 	for _, table := range []string{
 		"lane_bindings", "messages", "message_deliveries", "message_acks",
