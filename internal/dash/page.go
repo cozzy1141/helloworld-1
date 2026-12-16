@@ -463,6 +463,24 @@ code{font-family:var(--font-mono);font-size:.94em;padding:1px 4px;border-radius:
 .pool-chip strong{color:var(--text);font-weight:600}
 .pool-chip.is-incomplete{border-color:color-mix(in srgb,var(--warning) 45%,var(--line))}
 .pool-chip .bad{color:var(--warning)}
+.pool-chip .is-bad{color:var(--danger)}
+.recon{grid-column:1/-1;display:grid;gap:10px;padding:12px 20px 0;margin-top:12px;border-top:1px solid var(--line);font-size:12px;color:var(--muted)}
+.recon[hidden]{display:none}
+.recon-head{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px}
+.recon-head strong{color:var(--text);font-weight:600}
+.recon-head .bad{color:var(--danger)}
+.recon-head .ok{color:var(--muted)}
+.recon-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.recon-src{display:flex;flex-direction:column;gap:3px;min-width:0;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--surface)}
+.recon-src.is-bad{border-color:color-mix(in srgb,var(--danger) 45%,var(--line))}
+.recon-src.is-bad strong{color:var(--danger)}
+.recon-src strong{font-size:18px;line-height:1.1;color:var(--text);font-variant-numeric:tabular-nums}
+.recon-label{color:var(--text);font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.recon-meta,.recon-unit{color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.recon-checks{display:flex;flex-wrap:wrap;gap:6px 12px}
+.recon-check{color:var(--muted)}
+.recon-check.is-bad{color:var(--danger)}
+@media (max-width:760px){.recon{padding:10px 16px 0}.recon-grid{grid-template-columns:1fr}}
 
 /* ---------- 后端卡片 ---------- */
 .grid{display:grid;grid-template-columns:1fr;gap:16px;align-items:start}
@@ -1227,6 +1245,7 @@ body.modal-open .content{overflow:hidden}
             <span class="sub" id="fSchedSub">调度未启用</span>
           </div>
           <div class="pool-split" id="poolSplit" aria-label="按池拆分（任务槽与会话）" hidden></div>
+          <div class="recon" id="sessionRecon" aria-label="会话三源对账" hidden></div>
         </section>
       </section>
       <section class="view" id="backends">
@@ -2451,6 +2470,7 @@ body.modal-open .content{overflow:hidden}
           var sessNoData=missing||sessStatus==='no_data';
           var sessErr=sessStatus==='error';
           var sessTitle=p.sessions_error||p.incomplete_note||'数据源缺失';
+          if(p.sessions_age_s!=null) sessTitle+=' · age '+p.sessions_age_s+'s';
           var warn=(sessErr||sessNoData)?(' <span class="bad" title="'+esc(sessTitle)+'">'+(sessErr?'Error':'No Data')+'</span>'):
             (p.incomplete?' <span class="bad" title="'+esc(p.incomplete_note||'探活失败')+'">数据不完整</span>':'');
           var sessCell=sessErr?('<span class="bad" title="'+esc(sessTitle)+'">Error</span>'):
@@ -2466,19 +2486,62 @@ body.modal-open .content{overflow:hidden}
         if(ps.__h!==ph){ps.innerHTML=ph;ps.__h=ph}
       }else if(ps.__h!==''){ps.innerHTML='';ps.__h=''}
     }
+    var rcEl=$('#sessionRecon');
+    var rec=(ov&&ov.session_reconcile)||(st&&st.session_reconcile)||null;
+    if(rcEl){
+      if(rec&&rec.sources&&rec.sources.length){
+        var rbad=!!(rec.mismatch||rec.degraded);
+        var rh='<div class="recon-head"><strong>会话三源对账</strong>'+
+          '<span class="'+(rbad?'bad':'ok')+'" title="'+esc(rec.scope||'')+'">'+esc(rec.summary||'')+'</span>'+
+          (rec.age_s!=null?'<span>age '+esc(rec.age_s)+'s</span>':'')+'</div>'+
+          '<div class="recon-grid">'+rec.sources.map(function(src){
+            var bad=src.status!=='ok'||!!src.stale;
+            var val=(src.status==='ok'&&src.count!=null)?String(src.count):
+              (src.status==='error'?'Error':'No Data');
+            var meta=[];
+            if(src.age_s!=null) meta.push('age '+src.age_s+'s');
+            if(src.stale) meta.push('stale');
+            if(src.by_pool){
+              Object.keys(src.by_pool).sort().forEach(function(k){
+                meta.push(k+' '+Number(src.by_pool[k]||0));
+              });
+            }
+            var tip=(src.scope||'')+(src.detail?(' · '+src.detail):'')+(src.error?(' · '+src.error):'');
+            return '<div class="recon-src'+(bad?' is-bad':'')+'" title="'+esc(tip)+'">'+
+              '<span class="recon-label">'+esc(src.label||src.key)+'</span>'+
+              '<strong>'+esc(val)+'</strong>'+
+              '<span class="recon-unit">'+esc(src.unit||'')+'</span>'+
+              (meta.length?'<span class="recon-meta">'+esc(meta.join(' · '))+'</span>':'')+
+              '</div>';
+          }).join('')+'</div>';
+        if(rec.checks&&rec.checks.length){
+          rh+='<div class="recon-checks">'+rec.checks.map(function(c){
+            return '<span class="recon-check'+(c.status!=='ok'?' is-bad':'')+'" title="'+esc(c.message||'')+'">'+esc(c.message||c.key)+'</span>';
+          }).join('')+'</div>';
+        }
+        rcEl.hidden=false;
+        if(rcEl.__h!==rh){rcEl.innerHTML=rh;rcEl.__h=rh}
+      }else{
+        rcEl.hidden=true;
+        if(rcEl.__h!==''){rcEl.innerHTML='';rcEl.__h=''}
+      }
+    }
 
     var queuedN=Number((st&&st.queue&&st.queue.queued_n)||0);
     var runningQ=Number((st&&st.queue&&st.queue.running_n)||0);
     var jobSub=maxJobs?('占用 '+Math.round(jobPct)+'%'+(queuedN?' · 排队 '+queuedN:'')):
       (queuedN?('排队 '+queuedN+(runningQ?' · 运行 '+runningQ:'')):'未设置上限');
+    var recMismatch=!!(rec&&(rec.mismatch||rec.degraded));
     var sessSub=maxSess?('占用 '+Math.round(sessPct)+'%'):(maxSessUnknown?'上限未知（未按 0 计）':'未设置上限');
-    sessSub+=' · 活跃会话槽，与任务分开'+dataWarn+(dataMissing?' · 数据源缺失':'');
+    sessSub+=' · registry+转录增长，与任务槽分开';
+    if(ov&&ov.sessions_age_s!=null) sessSub+=' · age '+ov.sessions_age_s+'s';
+    sessSub+=dataWarn+(dataMissing?' · 数据源缺失':'')+(rec&&rec.summary?' · '+rec.summary:'');
     jobSub+=dataWarn;
     setFact('Jobs',maxJobs?(act+' / '+maxJobs):'—',jobSub,(maxJobs||queuedN)?tone(queuedN?Math.min(100,jobPct+queuedN*20):jobPct):'');
     var sessFactVal=(ovSessStatus==='error')?'Error':
       ((ovSessStatus==='no_data'||(dataMissing&&!sess&&!maxSess))?'No Data':
       (maxSess?(sess+' / '+maxSess):(maxSessUnknown?(sess+' / —'):'—')));
-    setFact('Sess',sessFactVal,sessSub,maxSess?tone(sessPct):((dataMissing||ovSessStatus==='error')?'is-bad':''));
+    setFact('Sess',sessFactVal,sessSub,(recMismatch||dataMissing||ovSessStatus==='error')?'bad':(maxSess?tone(sessPct):''));
     setFact('Mem',live.length?(Math.round(memAvg)+'%'):'—',
       live.length?(memWorstName?'峰值 '+memWorstName+' '+Math.round(memWorst)+'%':'峰值 —'):'等待画像',
       live.length?tone(memWorst):'');

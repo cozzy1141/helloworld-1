@@ -1,6 +1,7 @@
 package dash
 
 import (
+	"strings"
 	"time"
 
 	"github.com/stickland1101/bridge/internal/sessionlog"
@@ -17,6 +18,17 @@ type SessionRegistry struct {
 	LiveByPool    map[string]int64 `json:"live_by_pool,omitempty"`
 	LiveByBackend map[string]int64 `json:"live_by_backend,omitempty"`
 	StaleSIDs     []string         `json:"stale_sids,omitempty"`
+	LiveIDs       []string         `json:"live_ids,omitempty"`
+	// EventLive 是纯事件流口径的 live 数；TranscriptLive 是磁盘转录
+	// live 数；TranscriptAdded 是经 UUID 去重后新增补入的会话数。
+	// 最终 Live = EventLive + TranscriptAdded（重叠只计一次）。
+	EventLive         int64    `json:"event_live,omitempty"`
+	TranscriptLive    int64    `json:"transcript_live,omitempty"`
+	TranscriptAdded   int64    `json:"transcript_added,omitempty"`
+	TranscriptOverlap int64    `json:"transcript_overlap,omitempty"`
+	UpdatedAt         int64    `json:"updated_at,omitempty"`
+	AgeS              *int64   `json:"age_s,omitempty"`
+	seenIDs           []string // SID/Trace/Key 归一化，仅用于与转录 UUID 去重
 }
 
 // buildSessionRegistry 把事件流按逻辑会话（SID/trace/id）归并成每池 live 计数。
@@ -53,7 +65,20 @@ func buildSessionRegistry(events []sessionlog.Event, now time.Time, alive func(i
 		reg.Live++
 		reg.LiveByPool[pool]++
 		reg.LiveByBackend[backend]++
+		id := s.SID
+		if id == "" {
+			id = s.Key
+		}
+		if id != "" {
+			reg.LiveIDs = append(reg.LiveIDs, id)
+		}
+		for _, candidate := range []string{s.SID, s.Trace, s.Key} {
+			if c := normalizeSessionID(candidate); c != "" {
+				reg.seenIDs = append(reg.seenIDs, c)
+			}
+		}
 	}
+	reg.EventLive = reg.Live
 	return reg
 }
 
@@ -75,5 +100,15 @@ func cloneSessionRegistry(reg *SessionRegistry) *SessionRegistry {
 		}
 	}
 	out.StaleSIDs = append([]string{}, reg.StaleSIDs...)
+	out.LiveIDs = append([]string{}, reg.LiveIDs...)
+	out.seenIDs = append([]string{}, reg.seenIDs...)
+	if reg.AgeS != nil {
+		v := *reg.AgeS
+		out.AgeS = &v
+	}
 	return &out
+}
+
+func normalizeSessionID(raw string) string {
+	return strings.ToLower(strings.TrimSpace(raw))
 }

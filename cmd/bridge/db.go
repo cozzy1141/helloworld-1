@@ -16,6 +16,7 @@ import (
 
 	"github.com/stickland1101/bridge/internal/bridgedb"
 	"github.com/stickland1101/bridge/internal/lanequeue"
+	"github.com/stickland1101/bridge/internal/providerstatus"
 	"github.com/stickland1101/bridge/internal/relayctl"
 )
 
@@ -24,6 +25,7 @@ func cmdDB(args []string) {
 	dbPath := fs.String("db", bridgedb.DefaultPath(), "统一 DB 文件")
 	laneqPath := fs.String("laneq", lanequeue.DefaultPath(), "legacy lanequeue SQLite（只读）")
 	statusPath := fs.String("relay-status", relayctl.DefaultStatusPath(), "legacy relay-status.json（只读）")
+	providerStatusDir := fs.String("provider-status-dir", "", "provider-status JSON 目录（只读；空=按 dash 默认目录发现）")
 	jsonOut := fs.Bool("json", false, "输出 JSON")
 	dryRun := fs.Bool("dry-run", false, "import: 只统计，不写统一 DB")
 
@@ -43,6 +45,8 @@ func cmdDB(args []string) {
 		dbImportLaneq(*dbPath, *laneqPath, *jsonOut, *dryRun)
 	case "import-relay":
 		dbImportRelay(*dbPath, *statusPath, *jsonOut, *dryRun)
+	case "import-provider-status":
+		dbImportProviderStatus(*dbPath, *providerStatusDir, *jsonOut, *dryRun)
 	case "help", "-h", "--help":
 		dbUsage(os.Stdout)
 	default:
@@ -50,21 +54,23 @@ func cmdDB(args []string) {
 		dbUsage(os.Stderr)
 		os.Exit(2)
 	}
-	if len(rest) > 0 && sub != "health" && sub != "migrate" && sub != "import-laneq" && sub != "import-relay" {
+	if len(rest) > 0 && sub != "health" && sub != "migrate" && sub != "import-laneq" && sub != "import-relay" && sub != "import-provider-status" {
 		fmt.Fprintf(os.Stderr, "db %s 不接受位置参数: %s\n", sub, strings.Join(rest, " "))
 		os.Exit(2)
 	}
 }
 
 func dbUsage(w io.Writer) {
-	fmt.Fprint(w, `用法: bridge db <health|migrate|import-laneq|import-relay> [flags]
+	fmt.Fprint(w, `用法: bridge db <health|migrate|import-laneq|import-relay|import-provider-status> [flags]
 
-health        [-db PATH] [-json]           只读打开并检查 schema/状态；不创建、不迁移
-migrate       [-db PATH] [-json]           创建/升级统一 DB（显式命令）
-import-laneq  [-db PATH] [-laneq PATH] [-dry-run] [-json]
-             从 legacy lanequeue 导入票据与事件元数据；不导入 prompt 正文/事件 detail
-import-relay  [-db PATH] [-relay-status PATH] [-dry-run] [-json]
-             从 relay-status.json 导入 group 当前状态（JSON 仍是权威）
+health                 [-db PATH] [-json]           只读打开并检查 schema/状态；不创建、不迁移
+migrate                [-db PATH] [-json]           创建/升级统一 DB（显式命令）
+import-laneq           [-db PATH] [-laneq PATH] [-dry-run] [-json]
+                       从 legacy lanequeue 导入票据与事件元数据；不导入 prompt 正文/事件 detail
+import-relay           [-db PATH] [-relay-status PATH] [-dry-run] [-json]
+                       从 relay-status.json 导入 group 当前状态（JSON 仍是权威）
+import-provider-status [-db PATH] [-provider-status-dir DIR] [-dry-run] [-json]
+                       从 provider-status JSON 目录回填当前状态/历史/事件（JSON 仍是权威）
 
 默认 DB: `+bridgedb.DefaultPath()+`
 phase 1 默认全部关闭：组件只在 BRIDGE_DB_ENABLE/BRIDGE_DB_DUAL_WRITE/BRIDGE_DB
@@ -96,6 +102,9 @@ func dbHealth(path string, jsonOut bool) {
 		if rg, err := store.ListRelayGroups(ctx); err == nil {
 			stats["relay_groups"] = len(rg)
 		}
+		if ps, err := store.ListProviderStatus(ctx, ""); err == nil {
+			stats["provider_status"] = len(ps)
+		}
 	}
 	ok := h.Status == "ok"
 	if jsonOut {
@@ -112,6 +121,9 @@ func dbHealth(path string, jsonOut bool) {
 		}
 		if n, ok := stats["relay_groups"].(int); ok {
 			fmt.Printf("relay_groups: %d\n", n)
+		}
+		if n, ok := stats["provider_status"].(int); ok {
+			fmt.Printf("provider_status: %d backend rows\n", n)
 		}
 	}
 	if !ok {
@@ -258,6 +270,97 @@ func dbImportRelay(dbPath, statusPath string, jsonOut, dryRun bool) {
 		return
 	}
 	fmt.Printf("source: %s\ntarget: %s\nimported groups: %d\n", statusPath, store.Path(), len(rows))
+}
+
+func dbImportProviderStatus(dbPath, statusDir string, jsonOut, dryRun bool) {
+	if strings.EqualFold(strings.TrimSpace(os.Getenv(bridgedb.ModeEnv)), "service") {
+		fmt.Fprintln(os.Stderr, "bridge db import-provider-status: BRIDGE_DB_MODE=service 在 phase 1 未实现")
+		os.Exit(2)
+	}
+	dirs := []string{strings.TrimSpace(statusDir)}
+	if dirs[0] == "" {
+		dirs = providerstatus.DefaultDirs()
+	}
+	// Mirror dash discovery precedence: first directory wins per provider,
+	// with newer updated_at preferred when the same provider appears twice.
+	byProvider := map[string]providerstatus.Status{}
+	order := []string{}
+	for _, dir := range dirs {
+		list, err := providerstatus.LoadDir(dir)
+		if err != nil {
+			dbImportErr("import-provider-status", err, jsonOut)
+		}
+		for _, st := range list {
+			old, seen := byProvider[st.Provider]
+			if !seen {
+				order = append(order, st.Provider)
+				byProvider[st.Provider] = st
+				continue
+			}
+			if st.UpdatedAt > old.UpdatedAt {
+				byProvider[st.Provider] = st
+			}
+		}
+	}
+	if len(order) == 0 {
+		dbImportErr("import-provider-status", fmt.Errorf("目录 %s 没有 provider-status JSON，拒绝空导入", strings.Join(dirs, ":")), jsonOut)
+	}
+	statuses := make([]providerstatus.Status, 0, len(order))
+	backends := 0
+	for _, provider := range order {
+		st := byProvider[provider]
+		statuses = append(statuses, st)
+		backends += len(st.Backends)
+	}
+	source := statusDir
+	if source == "" {
+		source = strings.Join(dirs, string(os.PathListSeparator))
+	}
+	result := map[string]any{
+		"ok": true, "source": source, "providers": len(statuses),
+		"backends": backends, "dry_run": dryRun,
+	}
+	if dryRun {
+		if jsonOut {
+			writeJSON(os.Stdout, result)
+		} else {
+			fmt.Printf("source: %s\nproviders: %d\nbackends: %d\ndry-run: 未写入\n",
+				source, len(statuses), backends)
+		}
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	store, err := bridgedb.Open(ctx, bridgedb.Options{Path: dbPath, Role: "db-cli"})
+	if err != nil {
+		dbImportErr("import-provider-status", err, jsonOut)
+	}
+	defer store.Close()
+	if h := store.Health(ctx); h.Status != "ok" {
+		dbImportErr("import-provider-status", fmt.Errorf("统一 DB degraded=%s，拒绝部分导入", h.DegradedReason), jsonOut)
+	}
+	total := providerstatus.MirrorStats{}
+	for _, st := range statuses {
+		stats, err := providerstatus.Mirror(ctx, store, st, providerstatus.MirrorOptions{})
+		if err != nil {
+			dbImportErr("import-provider-status", fmt.Errorf("provider %s: %w", st.Provider, err), jsonOut)
+		}
+		total.Backends += stats.Backends
+		total.History += stats.History
+		total.Events += stats.Events
+		total.StateEvents += stats.StateEvents
+	}
+	result["target"] = store.Path()
+	result["imported_backends"] = total.Backends
+	result["history_rows"] = total.History
+	result["events"] = total.Events
+	result["state_events"] = total.StateEvents
+	if jsonOut {
+		writeJSON(os.Stdout, result)
+		return
+	}
+	fmt.Printf("source: %s\ntarget: %s\nimported backends: %d\nhistory rows: %d\nevents: %d (state changes: %d)\n",
+		source, store.Path(), total.Backends, total.History, total.Events, total.StateEvents)
 }
 
 func dbImportErr(sub string, err error, jsonOut bool) {

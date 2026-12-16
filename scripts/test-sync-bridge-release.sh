@@ -4,9 +4,10 @@
 # 起一个只监听 127.0.0.1 的 python mock（实现同步脚本用到的 API 子集：
 # 按 tag 查 release、创建 release、列资产、删同名资产、上传资产），用假的
 # fixture dist 目录（dummy exe + 真实 sha256 sidecar + ps1）跑同步脚本，
-# 断言请求顺序/上传字节/鉴权头，以及三条 fail-closed 路径：
+# 断言请求顺序/上传字节/鉴权头，以及四条 fail-closed 路径：
 #   - DRY_RUN=1 无 token：只打印计划、零请求、退出 0；
 #   - 无 token 非 dry-run：明确报错退出、零请求（不得静默跳过）；
+#   - 只有 GHCR_PAT、缺 BRIDGE_RELEASE_PAT：明确报错退出、零请求（不回退）；
 #   - sha256 校验不符：任何网络写操作之前本地退出、零请求。
 # 再覆盖两条发布路径：release 不存在→创建后上传；同名旧资产存在→先删后传。
 #
@@ -166,8 +167,16 @@ stop_mock
 start_mock create "$WORK/log2" "$WORK/up2"
 run_sync BRIDGE_RELEASE_PAT= GHCR_PAT=
 [ "$RC" -ne 0 ] && ok "missing secret fails closed (nonzero exit)" || bad "missing secret fails closed (nonzero exit)"
-check "missing secret error is explicit" grep -q 'no token env set' "$ERR"
+check "missing secret error names BRIDGE_RELEASE_PAT" grep -q 'BRIDGE_RELEASE_PAT is not set' "$ERR"
 check "missing secret sends zero requests" test ! -s "$WORK/log2"
+stop_mock
+
+# ---------- 2b. fail-closed：缺 BRIDGE_RELEASE_PAT 时不得静默回退 GHCR_PAT ----------
+start_mock create "$WORK/log2b" "$WORK/up2b"
+run_sync BRIDGE_RELEASE_PAT= GHCR_PAT="$FAKE_TOKEN"
+[ "$RC" -ne 0 ] && ok "missing BRIDGE_RELEASE_PAT fails closed even with GHCR_PAT" || bad "missing BRIDGE_RELEASE_PAT fails closed even with GHCR_PAT"
+check "missing BRIDGE_RELEASE_PAT error is explicit" grep -q 'no silent GHCR_PAT fallback' "$ERR"
+check "missing BRIDGE_RELEASE_PAT sends zero requests" test ! -s "$WORK/log2b"
 stop_mock
 
 # ---------- 3. sha256 不符 → 网络前本地退出、零请求 ----------
