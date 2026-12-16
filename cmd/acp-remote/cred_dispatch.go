@@ -51,6 +51,11 @@ const (
 	// selector use four exact leases instead of widening any lease to a
 	// wildcard repo.
 	envCredLeaseTokenMap = "BRIDGE_CRED_LEASE_TOKEN_MAP"
+	// envCredFolderRepoMap maps non-git workspaces to an exact repository so a
+	// task folder without a git origin (newapi on the control plane) still
+	// mints its own repo-bound capability instead of falling back to bridge.
+	// Inline JSON: {"version":1,"folders":{"/abs/folder":"owner/repo.git"}}.
+	envCredFolderRepoMap = "BRIDGE_CRED_FOLDER_REPO_MAP"
 
 	// Stage8: fail-closed capability-only mode. When on, the runner refuses
 	// to start (or to dispatch) unless a capability could be issued; it never
@@ -90,6 +95,9 @@ type credDispatchConfig struct {
 	// 0600 parent-lease token file. It is empty unless
 	// BRIDGE_CRED_LEASE_TOKEN_MAP is configured.
 	LeaseTokenFiles map[string]string
+	// FolderRepos maps an absolute non-git workspace folder to its exact
+	// repository. It is parsed from BRIDGE_CRED_FOLDER_REPO_MAP at startup.
+	FolderRepos map[string]string
 	// RepoPinned is true when BRIDGE_CRED_REPO explicitly names the repository.
 	// An explicit pin wins over the folder's origin; otherwise the declaration
 	// is only the fallback for non-git folders.
@@ -190,6 +198,10 @@ func parseCredDispatchConfig(getenv func(string) string) (credDispatchConfig, er
 		Repo: repo, Kind: strings.TrimSpace(decl.Kind),
 		TTL: ttl, MaxTTL: maxTTL, Grants: decl.Grants,
 	}
+	folderRepos, err := parseFolderRepoMap(getenv(envCredFolderRepoMap))
+	if err != nil {
+		return credDispatchConfig{}, fmt.Errorf("%s: %w", envCredFolderRepoMap, err)
+	}
 
 	mode := strings.ToLower(strings.TrimSpace(getenv(envCredDispatchMode)))
 	switch mode {
@@ -275,7 +287,8 @@ func parseCredDispatchConfig(getenv func(string) string) (credDispatchConfig, er
 	return credDispatchConfig{
 		AdminSocket: socket, BrokerURL: brokerURL, Spec: spec,
 		Mode: mode, LeaseTokenFile: leaseTokenFile, LeaseTokenFiles: leaseTokenFiles,
-		RepoPinned: repoPinned, CapabilityOnly: capabilityOnly,
+		FolderRepos: folderRepos,
+		RepoPinned:  repoPinned, CapabilityOnly: capabilityOnly,
 		LaneVersion: laneVersion,
 	}, nil
 }
@@ -533,19 +546,23 @@ func (r *acpRunner) issueDispatchCredentialHandle(ctx context.Context, target pr
 	// is an explicit operator pin. A failed resolution is never papered over
 	// with the declaration's token: that would turn a folder bug into an
 	// opaque broker 403.
-	selectedRepo, repoSource, rerr := selectDispatchRepo(ctx, r.cfg.localCwd, spec.Repo, d.cfg.RepoPinned)
+	sessionCwd := r.currentSessionCwd()
+	// A per-repo lease map or folder map makes the declaration an unsafe
+	// fallback: an unresolved workspace must not silently mint bridge.
+	multiRepo := len(d.cfg.LeaseTokenFiles) > 0 || len(d.cfg.FolderRepos) > 0
+	selectedRepo, repoSource, rerr := selectDispatchRepo(ctx, sessionCwd, r.cfg.localCwd, spec.Repo, d.cfg.RepoPinned, d.cfg.FolderRepos, multiRepo)
 	if rerr != nil {
-		d.logf("CRED-DISPATCH-REPO-ERR trace=%s folder=%s declared=%s err=%v",
-			r.cfg.trace, r.cfg.localCwd, spec.Repo, rerr)
+		d.logf("CRED-DISPATCH-REPO-ERR trace=%s session=%s folder=%s declared=%s err=%v",
+			r.cfg.trace, sessionCwd, r.cfg.localCwd, spec.Repo, rerr)
 		if capabilityOnly {
 			return nil, nil, fmt.Errorf("capability-only: repo binding failed: %w", rerr)
 		}
 		return baseEnv, nil, nil
 	}
 	if selectedRepo != "" {
-		if repoSource == dispatchRepoSourceFolder {
-			d.logf("CRED-DISPATCH-REPO trace=%s folder=%s declared=%s selected=%s",
-				r.cfg.trace, r.cfg.localCwd, spec.Repo, selectedRepo)
+		if repoSource != dispatchRepoSourceDeclaration {
+			d.logf("CRED-DISPATCH-REPO trace=%s session=%s folder=%s declared=%s selected=%s binding=%s",
+				r.cfg.trace, sessionCwd, r.cfg.localCwd, spec.Repo, selectedRepo, repoSource)
 		}
 		spec.Repo = selectedRepo
 	}
