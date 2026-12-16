@@ -133,6 +133,7 @@ func cmdRelay(args []string) {
 	}
 	var policySource func() []relay.BackendSpec
 	var fileSource *relay.BackendsFileSource
+	var fileStats func() relay.BackendsFileStats
 	if *policyDir != "" {
 		dir := normalizePolicyDir(*policyDir)
 		port := *policyRelayPort
@@ -141,12 +142,14 @@ func cmdRelay(args []string) {
 		// backends.json 直配模式：文件是真相源，防抖+坏文件保旧表全在源里。
 		fileSource = relay.NewBackendsFileSource(*backendsFile, relay.BackendsFileOptions{Logf: log.Printf})
 		policySource = fileSource.Specs
+		fileStats = fileSource.Stats
 	}
 	rs := relay.New(relay.Config{
 		TokenSource: src, TokenSourceFor: srcFor, Backends: names, MaxConns: *maxConns,
 		CopyBufferSize: *copyBuf, WSBufferSize: *wsBuf,
-		BackendsSource: policySource, RegisterPaths: splitComma(*registerPaths),
-		Tunnel: tunnelFlags.options(),
+		BackendsSource: policySource, BackendsFileStatsSource: fileStats,
+		RegisterPaths: splitComma(*registerPaths),
+		Tunnel:        tunnelFlags.options(),
 		// 单 relay 生产接线同样走纯 JSON 生命周期通道（flags=0，无时间戳
 		// 前缀）：与多 group 接线一致保证行首即 {。Provider 此路径无策略组
 		// 语义、留空（dash 侧按 backend 已知映射补齐），不冒充组厂商。
@@ -218,7 +221,7 @@ func cmdRelay(args []string) {
 					log.Printf("relay SIGHUP: 策略无变化")
 				}
 			} else {
-				log.Printf("relay SIGHUP: 未配置 -policy-dir，静态后端保持不变")
+				log.Printf("relay SIGHUP: 未配置动态后端源（-policy-dir/-backends-file），静态后端保持不变")
 			}
 			continue
 		}

@@ -95,6 +95,17 @@ func TestRelayGroupsCrossGroupBackendPortNotRebound(t *testing.T) {
 	if st := groupBackendStatus(t, g2, "agent"); !st.Listen {
 		t.Fatalf("接管后应正常监听：%+v", st)
 	}
+
+	// 状态文件的可观测面：热加载计数与最近变更必须随 group.status() 落盘，
+	// 回测脚本才能不依赖日志行确认“新 backend 免重启被认出”。
+	st := g2.status()
+	if st.StreamDrops == nil || st.HotReload == nil {
+		t.Fatalf("status 缺少 stream_drops/hot_reload：%+v", st)
+	}
+	if st.HotReload.Syncs == 0 || st.HotReload.Added != 1 ||
+		len(st.HotReload.LastAdded) != 1 || st.HotReload.LastAdded[0] != "agent" {
+		t.Fatalf("热加载状态未落盘：%+v", st.HotReload)
+	}
 }
 
 func groupBackendStatus(t *testing.T, g *relayGroup, name string) relay.BackendStatus {

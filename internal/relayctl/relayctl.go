@@ -115,6 +115,28 @@ type BackendStatus struct {
 	RejectAt int64  `json:"reject_at,omitempty"`
 }
 
+// StreamDropStats 是 relay 进程上报的 STREAM-DROP 累计口径。
+// 与 internal/relay.StreamDropStats 的 JSON 形状一致；relay-status 与
+// /v1/stats 两处用同一套字段名，回测脚本无需分支解析。
+type StreamDropStats struct {
+	Total         uint64            `json:"total"`
+	ByClass       map[string]uint64 `json:"by_class,omitempty"`
+	LogSuppressed uint64            `json:"log_suppressed,omitempty"`
+	LastAt        int64             `json:"last_at,omitempty"`
+}
+
+// HotReloadStatus 是 relay 进程上报的动态后端热加载计数。
+type HotReloadStatus struct {
+	Syncs             uint64   `json:"syncs"`
+	Added             uint64   `json:"added"`
+	Removed           uint64   `json:"removed"`
+	SourceUnavailable uint64   `json:"source_unavailable,omitempty"`
+	LastSyncAt        int64    `json:"last_sync_at,omitempty"`
+	LastChangeAt      int64    `json:"last_change_at,omitempty"`
+	LastAdded         []string `json:"last_added,omitempty"`
+	LastRemoved       []string `json:"last_removed,omitempty"`
+}
+
 // GroupStatus 是 relay 进程回报的某个 group 的实际状态。
 type GroupStatus struct {
 	ID       string   `json:"id"`
@@ -131,6 +153,10 @@ type GroupStatus struct {
 	Reject        string          `json:"reject,omitempty"`
 	RejectName    string          `json:"reject_name,omitempty"`
 	RejectAt      int64           `json:"reject_at,omitempty"`
+	// StreamDrops/HotReload 是回测可观测面：日志行会被 remote-rst 限频，
+	// 这里保留真实累计计数与最近一次热加载变更，避免“日志少了=好了”的误判。
+	StreamDrops *StreamDropStats `json:"stream_drops,omitempty"`
+	HotReload   *HotReloadStatus `json:"hot_reload,omitempty"`
 }
 
 // StatusFile 是 relay-status.json 的磁盘格式。

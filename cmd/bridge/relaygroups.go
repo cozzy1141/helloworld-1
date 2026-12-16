@@ -325,7 +325,37 @@ func (g *relayGroup) status() relayctl.GroupStatus {
 		st.Reject = r.Reason
 		st.RejectAt = r.At.Unix()
 	}
+	// 回测可观测面：真实计数与热加载变更。日志可能被限频，状态文件不丢。
+	sd := g.rs.StreamDropStats()
+	st.StreamDrops = &relayctl.StreamDropStats{
+		Total:         sd.Total,
+		ByClass:       copyUint64Map(sd.ByClass),
+		LogSuppressed: sd.LogSuppressed,
+		LastAt:        sd.LastAt,
+	}
+	hr := g.rs.HotReloadStats()
+	st.HotReload = &relayctl.HotReloadStatus{
+		Syncs:             hr.Syncs,
+		Added:             hr.Added,
+		Removed:           hr.Removed,
+		SourceUnavailable: hr.SourceUnavailable,
+		LastSyncAt:        hr.LastSyncAt,
+		LastChangeAt:      hr.LastChangeAt,
+		LastAdded:         append([]string(nil), hr.LastAdded...),
+		LastRemoved:       append([]string(nil), hr.LastRemoved...),
+	}
 	return st
+}
+
+func copyUint64Map(in map[string]uint64) map[string]uint64 {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]uint64, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
 }
 
 func (g *relayGroup) close() {
