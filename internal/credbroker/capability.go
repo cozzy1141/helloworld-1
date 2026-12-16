@@ -442,6 +442,28 @@ func parseRepoBinding(raw string, allowWildcard bool) (owner, repo string, err e
 	return owner, repo, nil
 }
 
+// NormalizeRepoBinding validates an exact repository binding and returns its
+// canonical lower-case owner/repo.git form. Wildcards are refused: callers use
+// this when a concrete repository was selected (for example from a workspace).
+func NormalizeRepoBinding(raw string) (string, error) {
+	owner, repo, err := parseRepoBinding(raw, false)
+	if err != nil {
+		return "", err
+	}
+	return owner + "/" + repo + ".git", nil
+}
+
+// RepoBindingOwner returns the lower-case owner segment of a repository
+// binding. The repository segment may be exact or contain a '*' wildcard, so
+// callers can compare a concrete folder repository with a wildcard lease.
+func RepoBindingOwner(raw string) (string, error) {
+	owner, _, err := parseRepoBinding(raw, true)
+	if err != nil {
+		return "", err
+	}
+	return owner, nil
+}
+
 func validRepoBindingComponent(s string, allowWildcard bool) bool {
 	if s == "" || s == "." || s == ".." {
 		return false

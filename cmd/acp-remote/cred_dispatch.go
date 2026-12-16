@@ -46,6 +46,11 @@ const (
 	// own lane, one-hop derive for another lane).
 	envCredDispatchMode   = "BRIDGE_CRED_DISPATCH_MODE"
 	envCredLeaseTokenFile = "BRIDGE_CRED_LEASE_TOKEN_FILE"
+	// envCredLeaseTokenMap optionally maps exact repositories to the 0600
+	// token file of the parent lease that covers each one. It lets the folder
+	// selector use four exact leases instead of widening any lease to a
+	// wildcard repo.
+	envCredLeaseTokenMap = "BRIDGE_CRED_LEASE_TOKEN_MAP"
 
 	// Stage8: fail-closed capability-only mode. When on, the runner refuses
 	// to start (or to dispatch) unless a capability could be issued; it never
@@ -78,8 +83,17 @@ type credDispatchConfig struct {
 	Mode string
 	// LeaseTokenFile is the 0600 file holding the parent lease capability when
 	// Mode is "lease". It is re-read on every dispatch so a rotated lease
-	// token takes effect without restarting the runner.
+	// token takes effect without restarting the runner. When LeaseTokenFiles
+	// has an entry for the selected repo, that entry takes precedence.
 	LeaseTokenFile string
+	// LeaseTokenFiles maps a canonical exact repo (owner/repo.git) to its own
+	// 0600 parent-lease token file. It is empty unless
+	// BRIDGE_CRED_LEASE_TOKEN_MAP is configured.
+	LeaseTokenFiles map[string]string
+	// RepoPinned is true when BRIDGE_CRED_REPO explicitly names the repository.
+	// An explicit pin wins over the folder's origin; otherwise the declaration
+	// is only the fallback for non-git folders.
+	RepoPinned bool
 	// CapabilityOnly makes a failed issuance fatal for the lane instead of
 	// continuing with the base environment (which may still point at the
 	// image's static PAT). It also strips static-PAT git env pointers.
@@ -168,6 +182,7 @@ func parseCredDispatchConfig(getenv func(string) string) (credDispatchConfig, er
 		return credDispatchConfig{}, err
 	}
 	repo := strings.TrimSpace(getenv(envCredRepo))
+	repoPinned := repo != ""
 	if repo == "" {
 		repo = strings.TrimSpace(decl.Repo)
 	}
@@ -186,6 +201,8 @@ func parseCredDispatchConfig(getenv func(string) string) (credDispatchConfig, er
 			envCredDispatchMode, credDispatchModeIssue, credDispatchModeLease, mode)
 	}
 	leaseTokenFile := strings.TrimSpace(getenv(envCredLeaseTokenFile))
+	leaseTokenMapPath := strings.TrimSpace(getenv(envCredLeaseTokenMap))
+	var leaseTokenFiles map[string]string
 	if mode == credDispatchModeLease {
 		// Lease mode: grants are optional (empty inherits the lease's set).
 		// Validate against lease derivation (not standalone issue): a
@@ -196,21 +213,34 @@ func parseCredDispatchConfig(getenv func(string) string) (credDispatchConfig, er
 				return credDispatchConfig{}, err
 			}
 		}
-		if leaseTokenFile == "" {
-			return credDispatchConfig{}, fmt.Errorf("%s=%s but %s is empty",
-				envCredDispatchMode, credDispatchModeLease, envCredLeaseTokenFile)
+		if leaseTokenMapPath != "" {
+			if !filepath.IsAbs(leaseTokenMapPath) {
+				return credDispatchConfig{}, fmt.Errorf("%s must be an absolute path", envCredLeaseTokenMap)
+			}
+			var merr error
+			leaseTokenFiles, merr = parseLeaseTokenMapFile(leaseTokenMapPath)
+			if merr != nil {
+				return credDispatchConfig{}, fmt.Errorf("%s: %w", envCredLeaseTokenMap, merr)
+			}
 		}
-		if !filepath.IsAbs(leaseTokenFile) {
-			return credDispatchConfig{}, fmt.Errorf("%s must be an absolute path", envCredLeaseTokenFile)
+		if leaseTokenFile == "" && len(leaseTokenFiles) == 0 {
+			return credDispatchConfig{}, fmt.Errorf("%s=%s but both %s and %s are empty",
+				envCredDispatchMode, credDispatchModeLease, envCredLeaseTokenFile, envCredLeaseTokenMap)
 		}
-		// Validate the file now so a misconfigured runner fails before the
-		// first dispatch; the token itself is re-read per dispatch.
-		if _, err := readLeaseTokenFile(leaseTokenFile); err != nil {
-			return credDispatchConfig{}, err
+		if leaseTokenFile != "" {
+			if !filepath.IsAbs(leaseTokenFile) {
+				return credDispatchConfig{}, fmt.Errorf("%s must be an absolute path", envCredLeaseTokenFile)
+			}
+			// Validate the file now so a misconfigured runner fails before the
+			// first dispatch; the token itself is re-read per dispatch. Mapped
+			// token files are validated lazily for the selected repo.
+			if _, err := readLeaseTokenFile(leaseTokenFile); err != nil {
+				return credDispatchConfig{}, err
+			}
 		}
-	} else if leaseTokenFile != "" {
-		return credDispatchConfig{}, fmt.Errorf("%s is only valid with %s=%s",
-			envCredLeaseTokenFile, envCredDispatchMode, credDispatchModeLease)
+	} else if leaseTokenFile != "" || leaseTokenMapPath != "" {
+		return credDispatchConfig{}, fmt.Errorf("%s and %s are only valid with %s=%s",
+			envCredLeaseTokenFile, envCredLeaseTokenMap, envCredDispatchMode, credDispatchModeLease)
 	} else if err := spec.Validate(); err != nil {
 		return credDispatchConfig{}, err
 	}
@@ -225,7 +255,8 @@ func parseCredDispatchConfig(getenv func(string) string) (credDispatchConfig, er
 	}
 	return credDispatchConfig{
 		AdminSocket: socket, BrokerURL: brokerURL, Spec: spec,
-		Mode: mode, LeaseTokenFile: leaseTokenFile, CapabilityOnly: capabilityOnly,
+		Mode: mode, LeaseTokenFile: leaseTokenFile, LeaseTokenFiles: leaseTokenFiles,
+		RepoPinned: repoPinned, CapabilityOnly: capabilityOnly,
 		LaneVersion: laneVersion,
 	}, nil
 }
@@ -478,6 +509,28 @@ func (r *acpRunner) issueDispatchCredentialHandle(ctx context.Context, target pr
 	}
 	spec.Session = r.currentDispatchExternalID()
 
+	// Bind the capability to the repository of the folder being dispatched.
+	// The declaration is only a fallback for non-git folders; BRIDGE_CRED_REPO
+	// is an explicit operator pin. A failed resolution is never papered over
+	// with the declaration's token: that would turn a folder bug into an
+	// opaque broker 403.
+	selectedRepo, repoSource, rerr := selectDispatchRepo(ctx, r.cfg.localCwd, spec.Repo, d.cfg.RepoPinned)
+	if rerr != nil {
+		d.logf("CRED-DISPATCH-REPO-ERR trace=%s folder=%s declared=%s err=%v",
+			r.cfg.trace, r.cfg.localCwd, spec.Repo, rerr)
+		if capabilityOnly {
+			return nil, nil, fmt.Errorf("capability-only: repo binding failed: %w", rerr)
+		}
+		return baseEnv, nil, nil
+	}
+	if selectedRepo != "" {
+		if repoSource == dispatchRepoSourceFolder {
+			d.logf("CRED-DISPATCH-REPO trace=%s folder=%s declared=%s selected=%s",
+				r.cfg.trace, r.cfg.localCwd, spec.Repo, selectedRepo)
+		}
+		spec.Repo = selectedRepo
+	}
+
 	var (
 		h   *credbroker.DispatchHandle
 		err error
@@ -485,16 +538,23 @@ func (r *acpRunner) issueDispatchCredentialHandle(ctx context.Context, target pr
 	if d.cfg.credDispatchLeaseMode() {
 		// Stage7: reuse the lease capability instead of minting a new one.
 		// Same lane ⇒ the lease token itself; other lane ⇒ one-hop child.
-		parent, perr := readLeaseTokenFile(d.cfg.LeaseTokenFile)
+		tokenPath, perr := d.cfg.leaseTokenFileForRepo(spec.Repo, repoSource)
+		if perr == nil {
+			parent, rerr := readLeaseTokenFile(tokenPath)
+			if rerr != nil {
+				perr = rerr
+			} else {
+				h, err = d.client.DeriveFromLease(ctx, parent, spec)
+			}
+		}
 		if perr != nil {
-			d.logf("CRED-DISPATCH-LEASE-ERR trace=%s backend=%s lease=%s err=%v",
-				r.cfg.trace, spec.Backend, spec.Lease, perr)
+			d.logf("CRED-DISPATCH-LEASE-ERR trace=%s backend=%s lease=%s repo=%s err=%v",
+				r.cfg.trace, spec.Backend, spec.Lease, spec.Repo, perr)
 			if capabilityOnly {
 				return nil, nil, fmt.Errorf("capability-only: lease capability unavailable: %w", perr)
 			}
 			return baseEnv, nil, nil
 		}
-		h, err = d.client.DeriveFromLease(ctx, parent, spec)
 	} else {
 		h, err = d.client.Issue(ctx, spec)
 	}
@@ -523,8 +583,8 @@ func (r *acpRunner) issueDispatchCredentialHandle(ctx context.Context, target pr
 		}
 	}
 	if d.cfg.credDispatchLeaseMode() {
-		d.logf("CRED-DISPATCH-LEASE trace=%s id=%s shared=%t derived_from=%s lane=%s backend=%s lease=%s expires=%s max_expires=%s",
-			r.cfg.trace, h.ID, h.Shared, h.DerivedFrom, h.Lane, h.Backend, h.Lease,
+		d.logf("CRED-DISPATCH-LEASE trace=%s id=%s shared=%t derived_from=%s lane=%s backend=%s lease=%s repo=%s binding=%s expires=%s max_expires=%s",
+			r.cfg.trace, h.ID, h.Shared, h.DerivedFrom, h.Lane, h.Backend, h.Lease, h.Repo, repoSource,
 			h.ExpiresAt.Format(time.RFC3339), h.MaxExpiresAt.Format(time.RFC3339))
 		return out, h, nil
 	}
