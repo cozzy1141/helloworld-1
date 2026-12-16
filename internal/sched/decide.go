@@ -300,6 +300,9 @@ type Manager struct {
 	// Lifecyclef 接收生命周期日志（排空/恢复等，schema 见 lifecycle.go）；
 	// nil 表示不发（默认，行为与从前一致）。由 CLI 层接日志通道。
 	Lifecyclef func(LifecycleLog)
+	// WarmPool 是可选的 warm pool 复用门禁（PLAN P1）；nil 表示不启用，
+	// 既有租约默认回收/轮转策略保持不变。
+	WarmPool *WarmPool
 
 	admissionOnce sync.Once
 	admission     *AdmissionLedger
