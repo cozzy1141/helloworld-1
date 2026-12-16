@@ -124,7 +124,7 @@ func TestMigrateSessionStartsOnSecondTargetWhenFirstDead(t *testing.T) {
 	r.admitFn = func(preflight.Options) []preflight.Target {
 		return []preflight.Target{dead, alive}
 	}
-	_, _, fatal := r.migrateSession(nil, migrateResult(), []preflight.Target{dead}, 0)
+	_, _, _, fatal := r.migrateSession(nil, migrateResult(), []preflight.Target{dead}, 0)
 	if fatal == nil {
 		t.Fatal("prepare 全失败应 fatal")
 	}
@@ -170,7 +170,7 @@ func TestMigrateSessionAllDeadExhaustedWithReason(t *testing.T) {
 		return []preflight.Target{dead}
 	}
 	start := time.Now()
-	_, _, fatal := r.migrateSession(nil, migrateResult(), []preflight.Target{dead}, 0)
+	_, _, _, fatal := r.migrateSession(nil, migrateResult(), []preflight.Target{dead}, 0)
 	if fatal == nil {
 		t.Fatal("无可换租约应 fatal")
 	}
@@ -210,7 +210,7 @@ func TestMigrateExhaustionSurfacesACPFrames(t *testing.T) {
 	r.notePromptRequest([]byte(`{"jsonrpc":"2.0","id":"prompt-7","method":"session/prompt","params":{"sessionId":"sess-7"}}`))
 	dead := migrateTargetFixture("colab-e", sched.ColabLease{Status: "lost"}, "")
 	r.admitFn = func(preflight.Options) []preflight.Target { return []preflight.Target{dead} }
-	_, _, fatal := r.migrateSession(nil, migrateResult(), []preflight.Target{dead}, 0)
+	_, _, _, fatal := r.migrateSession(nil, migrateResult(), []preflight.Target{dead}, 0)
 	if fatal == nil {
 		t.Fatal("expected migration exhaustion")
 	}

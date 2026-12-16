@@ -26,7 +26,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -114,74 +113,11 @@ func cooldownReserve(cool time.Duration) time.Duration {
 	return minCooldownMargin
 }
 
-// 预检拒绝文案里的剩余冷却（sched shortDuration 形式：1s / 12m / 2h05m）。
-var cooldownLeftRe = regexp.MustCompile(`cooldown:?\s+([0-9]+h(?:[0-9]+m)?|[0-9]+m(?:[0-9]+s)?|[0-9]+s)\s+left`)
-var cooldownUntilRe = regexp.MustCompile(`cooldown until\s+([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]+(?:Z|[+-][0-9:]+))`)
-
-// shortestCooldownInText 从拒绝/原因文案里解析最短的剩余冷却。
-func shortestCooldownInText(text string, now time.Time) time.Duration {
-	var best time.Duration
-	consider := func(d time.Duration) {
-		if d > 0 && (best == 0 || d < best) {
-			best = d
-		}
-	}
-	for _, m := range cooldownLeftRe.FindAllStringSubmatch(text, -1) {
-		if d, err := time.ParseDuration(m[1]); err == nil {
-			consider(d)
-		}
-	}
-	for _, m := range cooldownUntilRe.FindAllStringSubmatch(text, -1) {
-		if t, err := time.Parse(time.RFC3339, m[1]); err == nil {
-			consider(t.Sub(now))
-		}
-	}
-	return best
-}
-
-type namedCooldown struct {
-	name string
-	left time.Duration
-}
-
-// cooldownProgress 跟踪「正在等的这条冷却」的绝对解冻点。正常冷却只会
-// 随时间缩短；同一来源的解冻点反而后移，说明它被别的失败反复刷新，
-// 再等下去也换不来尝试窗口。
+// cooldownProgress tracks an absolute thaw time, so a repeatedly extended
+// cooldown cannot keep a migration waiting without making progress.
 type cooldownProgress struct {
-	source   string
-	deadline time.Time
-	waited   time.Duration
-}
-
-// migrationHealthCooldowns 刷新并返回健康账本里仍在冷却的后端（按剩余
-// 时长升序）。线上预检用的是每次现开的 Manager 读盘健康快照，冷却候选
-// 根本不会出现在 targets 里，runner 自带 mgr 的内存快照又可能过期——
-// 两边不一致正是 5294「候选全冷却只剩 1s 却判耗尽」的根因之一。
-//
-// exclude 是明确不再可能承接迁移的名字（源租约等）：它们的冷却与本次
-// 迁移无关，等它们只会把预算睡光（PI-110：attempts=0 却被无关冷却吃满）。
-func (r *acpRunner) migrationHealthCooldowns(now time.Time, exclude map[string]bool) []namedCooldown {
-	if r == nil || r.mgr == nil || r.mgr.Colab == nil {
-		return nil
-	}
-	r.mgr.Colab.Reload()
-	var out []namedCooldown
-	for name, h := range r.mgr.Colab.Health {
-		if exclude[name] {
-			continue
-		}
-		if h.CooldownUntil <= now.Unix() {
-			continue
-		}
-		out = append(out, namedCooldown{name, time.Duration(h.CooldownUntil-now.Unix()) * time.Second})
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].left != out[j].left {
-			return out[i].left < out[j].left
-		}
-		return out[i].name < out[j].name
-	})
-	return out
+	until  int64
+	waited time.Duration
 }
 
 // migrationDeadline 是 L5 判据：迁移总时长（含死亡确认）≤ 120s。
@@ -307,12 +243,13 @@ func leaseKey(t preflight.Target) string {
 }
 
 type leaseGeneration struct {
-	identity string
-	started  int64
+	identity   string
+	started    int64
+	generation int64
 }
 
 func migrationLeaseGeneration(t preflight.Target) leaseGeneration {
-	return leaseGeneration{identity: leaseKey(t), started: t.Lease.Started}
+	return leaseGeneration{identity: leaseKey(t), started: t.Lease.Started, generation: t.Lease.Generation}
 }
 
 // migrationTried tracks attempts within one observed candidate set. The source
@@ -321,23 +258,11 @@ type migrationTried struct {
 	source   leaseGeneration
 	attempts map[leaseGeneration]bool
 	previous map[leaseGeneration]bool
-	// excluded 是源租约的别名集合：健康账本里的这些冷却不再驱动等待。
-	excluded map[string]bool
 }
 
 // newMigrationTried 构造一份以 source 为已排除源租约的 tried-set。
 func newMigrationTried(source preflight.Target) *migrationTried {
-	t := &migrationTried{source: migrationLeaseGeneration(source)}
-	for _, name := range []string{source.Backend.Name, source.Lease.Backend} {
-		if name == "" {
-			continue
-		}
-		if t.excluded == nil {
-			t.excluded = make(map[string]bool)
-		}
-		t.excluded[name] = true
-	}
-	return t
+	return &migrationTried{source: migrationLeaseGeneration(source)}
 }
 
 func (t *migrationTried) mark(target preflight.Target) {
@@ -353,9 +278,6 @@ func (t *migrationTried) refresh(current map[leaseGeneration]bool) {
 		newHealth, isPresent := current[t.source]
 		if wasPresent && isPresent && oldHealth != newHealth {
 			t.source = leaseGeneration{}
-			// 源租约 generation 已翻新，同名后端可能是新的可迁移租约，
-			// 不再把它的冷却排除在等待之外。
-			t.excluded = nil
 		}
 		membershipChanged := len(t.previous) != len(current)
 		for lease := range current {
@@ -401,13 +323,10 @@ func (r *acpRunner) migrationLeaseDead(t preflight.Target, now time.Time) string
 	}
 	// 被 kill 的租约在租约文件里可能还写着 active，但 relay 的死亡信号是
 	// 秒级到的：直接排除，不等下一轮健康探测把候选标成 unhealthy。
-	for _, name := range []string{t.Backend.Name, l.Backend} {
-		if name == "" {
-			continue
-		}
-		if mark, dead := r.mgr.ExecutorDead(name, now); dead {
-			return sched.DeadReason(mark)
-		}
+	// A generic router row may have a stale mark for its previous binding.
+	// Preflight gates the row; the bound runtime's mark gates the takeover.
+	if mark, dead := r.mgr.ExecutorDead(migrationTargetName(t), now); dead {
+		return sched.DeadReason(mark)
 	}
 	return ""
 }
@@ -477,23 +396,15 @@ func (l *migrationLedger) text() string {
 // 冷却中的租约「不是已经试过」，只是「还没到点」：选路必须能把它和
 // 失败区分开，否则一边烧名额一边假装在尝试（FI-FIX-20261206 根因之一）。
 func (r *acpRunner) migrationCooldownLeft(t preflight.Target, now time.Time) time.Duration {
+	until := r.migrationCooldownUntil(t)
+	return max(0, time.Unix(until, 0).Sub(now))
+}
+
+func (r *acpRunner) migrationCooldownUntil(t preflight.Target) int64 {
 	if r == nil || r.mgr == nil || r.mgr.Colab == nil {
 		return 0
 	}
-	var left time.Duration
-	for _, name := range []string{t.Backend.Name, t.Lease.Backend} {
-		if name == "" {
-			continue
-		}
-		h := r.mgr.Colab.Health[name]
-		if h.CooldownUntil <= now.Unix() {
-			continue
-		}
-		if d := time.Duration(h.CooldownUntil-now.Unix()) * time.Second; d > left {
-			left = d
-		}
-	}
-	return left
+	return r.mgr.Colab.Health[migrationTargetName(t)].CooldownUntil
 }
 
 func migrationTargetName(t preflight.Target) string {
@@ -591,231 +502,192 @@ func (r *acpRunner) migrationTargetLedger(deadline time.Time, tried *migrationTr
 	opts := r.opts
 	opts.Want = ""
 	lastWhy := ""
-	var coolProgress cooldownProgress
+	minLoad := migrationConfigFromEnv().minLoadTimeout
+	coolProgress := make(map[string]cooldownProgress)
 	for {
 		if r.ctx.Err() != nil || !r.migrationOn() || !r.migrationNow().Before(deadline) {
 			return preflight.Target{}, false, lastWhy
 		}
-		var targets []preflight.Target
-		rejected := ""
-		if r.admitFn != nil {
-			targets = r.admitFn(opts)
-		} else {
-			targets, rejected = remoteTargets(r.cfg.rt, r.ctx, "", opts, true, r.cfg.trace)
-		}
+		ctx, cancel := context.WithTimeout(r.ctx, deadline.Sub(r.migrationNow()))
+		plan := r.migrationPreflight(ctx, opts, tried)
+		cancel()
 		now := r.migrationNow()
-		candidates := make(map[leaseGeneration]int, len(targets))
-		health := make(map[leaseGeneration]bool, len(targets))
-		dead := make([]string, len(targets))
-		for i, target := range targets {
-			lease := migrationLeaseGeneration(target)
-			dead[i] = r.migrationLeaseDead(target, now)
-			// Stage7: a terminal lease death ends that lease's capabilities
-			// (no-op when BRIDGE_CRED_LEASE_END is off).
-			r.noteDeadLeaseCred(target, dead[i])
-			if previous, duplicate := candidates[lease]; duplicate {
-				prefer := dead[previous] != "" && dead[i] == "" ||
-					dead[previous] == "" && dead[i] == "" && targets[previous].Inflight == "" && target.Inflight != ""
-				if !prefer {
-					continue
-				}
+		eligible := make(map[leaseGeneration]int, len(plan.Ordered))
+		shouldRecheck := len(plan.Ordered) == 0
+		var skipped []string
+		for i, target := range plan.Ordered {
+			gen := migrationLeaseGeneration(target)
+			if dead := r.migrationLeaseDead(target, now); dead != "" {
+				r.noteDeadLeaseCred(target, dead)
+				shouldRecheck = shouldRecheck || tried.attempts[gen]
+				skipped = append(skipped, migrationTargetName(target)+": "+dead)
+				continue
 			}
-			candidates[lease] = i
-			health[lease] = dead[i] == ""
-		}
-		tried.refresh(health)
-		var coolWait time.Duration
-		var earliestCool time.Duration
-		earliestCoolName := ""
-		// coolBlocking 表示「本次选不到是因为候选在冷却」（targets 里未试过的
-		// 冷却候选，或线上预检把冷却候选全过滤掉后 targets 为空）。只有
-		// 这种情形才适用下方的「冷却等不起就立刻收场」；「候选都已试过、
-		// 只是 recheck 等新租约入池」不是冷却阻塞，不得提前终止。
-		coolBlocking := len(targets) == 0
-		if len(targets) > 0 {
-			sel := -1
-			shouldRecheck := false
-			var skipped []string
-			// cooling 是「活着但还在健康冷却」的候选：它们既不是已试过，
-			// 也不是死的，只能等；等到点必须重选，而不是当成失败烧名额。
-			var cooling []string
-			for i, target := range targets {
-				lease := migrationLeaseGeneration(target)
-				if candidates[lease] != i {
-					continue
-				}
-				if dead[i] != "" {
-					shouldRecheck = shouldRecheck || tried.attempts[lease]
-					skipped = append(skipped, migrationTargetName(target)+": "+dead[i])
-					continue
-				}
-				shouldRecheck = true
-				if tried.contains(lease) {
-					skipped = append(skipped, migrationTargetName(target)+": 已试过")
-					continue
-				}
-				if left := r.migrationCooldownLeft(target, now); left > 0 {
-					cooling = append(cooling, fmt.Sprintf("%s: cooldown %s left", migrationTargetName(target), left.Round(time.Second)))
-					if earliestCool == 0 || left < earliestCool {
-						earliestCool = left
-						earliestCoolName = migrationTargetName(target)
+			shouldRecheck = true
+			if tried.contains(gen) {
+				skipped = append(skipped, migrationTargetName(target)+": 已试过")
+				continue
+			}
+			if r.admitFn != nil {
+				// Test-injected targets have not passed scheduler admission.
+				if until := r.migrationCooldownUntil(target); until > now.Unix() {
+					if plan.Cooldowns == nil {
+						plan.Cooldowns = make(map[string]int64)
 					}
+					plan.Cooldowns[migrationTargetName(target)] = until
 					continue
 				}
+			}
+			// Cached pool aliases do not own a second claim. Prefer the
+			// original claim holder when the same generation appears twice.
+			if prev, ok := eligible[gen]; !ok || (plan.Ordered[prev].Inflight == "" && target.Inflight != "") {
+				eligible[gen] = i
+			}
+		}
+		sel := -1
+		for _, i := range eligible {
+			if sel < 0 || i < sel {
 				sel = i
-				break
 			}
-			// ROOTFIX-L3FIX2：本次 Choose 最多记一笔预留，只有被选中的落点
-			// 能承接它；其余（已被试过的租约、死租约、或直接被拒的排列）
-			// 一律交还，不能把预留挂在弃用的目标上靠 TTL 兜底。
-			released := make(map[string]bool)
-			for _, target := range targets {
-				id := target.Inflight
-				if id != "" && !released[id] && (sel < 0 || id != targets[sel].Inflight) {
-					r.discardInflight(id)
-					released[id] = true
-				}
+		}
+		// Only the chosen target inherits a reservation. Release every other
+		// claim, including claims acquired just before cancellation/expiry.
+		if r.ctx.Err() != nil || !now.Before(deadline) {
+			sel = -1
+			shouldRecheck = false
+		}
+		released := make(map[string]bool)
+		for _, target := range plan.Ordered {
+			id := target.Inflight
+			if id != "" && !released[id] && (sel < 0 || id != plan.Ordered[sel].Inflight) {
+				r.discardInflight(id)
+				released[id] = true
 			}
-			if sel >= 0 {
-				return targets[sel], true, ""
+		}
+		if sel >= 0 {
+			return plan.Ordered[sel], true, ""
+		}
+
+		names := make([]string, 0, len(plan.Cooldowns))
+		for name := range plan.Cooldowns {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		var thawName string
+		var thaw int64
+		var rolled string
+		for _, name := range names {
+			until := plan.Cooldowns[name]
+			left := time.Unix(until, 0).Sub(now)
+			skipped = append(skipped, fmt.Sprintf("%s: cooldown %s left", name, max(0, left).Round(time.Millisecond)))
+			if p, ok := coolProgress[name]; ok && until > p.until {
+				rolled = fmt.Sprintf("冷却没有随等待缩短: %s 已等 %s，解冻点后移；继续等只会吃满预算", name, p.waited.Round(time.Millisecond))
+				continue
 			}
-			switch {
-			case len(cooling) > 0 && len(skipped) == 0:
-				lastWhy = "全部候选在冷却: " + strings.Join(cooling, "; ")
-			case len(cooling) > 0:
-				lastWhy = "全部候选不可用: " + strings.Join(append(skipped, cooling...), "; ")
-			default:
-				lastWhy = "全部候选不可用: " + strings.Join(skipped, "; ")
+			if thaw == 0 || until < thaw {
+				thaw, thawName = until, name
 			}
-			if !shouldRecheck {
+		}
+		lastWhy = plan.RejectedText()
+		if len(skipped) > 0 {
+			if lastWhy != "" {
+				lastWhy += "; "
+			}
+			lastWhy += "全部候选不可用: " + strings.Join(skipped, "; ")
+		}
+		if lastWhy == "" {
+			lastWhy = "预检无可用目标"
+		}
+		if !shouldRecheck && len(names) == 0 {
+			return preflight.Target{}, false, lastWhy
+		}
+		if r.ctx.Err() != nil || !now.Before(deadline) {
+			return preflight.Target{}, false, lastWhy
+		}
+
+		wait := recheck
+		if thaw != 0 {
+			// Only preflight-qualified thaws count. An unrelated scheduler
+			// entry or a rounded error string cannot keep this loop alive.
+			left := max(0, time.Unix(thaw, 0).Sub(now))
+			reserve := max(cooldownReserve(left), minLoad)
+			if grace := deadline.Sub(now) - left; grace < reserve {
+				return preflight.Target{}, false, fmt.Sprintf("%s; 冷却等不起: %s 解冻后只剩 %s，需 ≥ %s 才算一次有效尝试",
+					lastWhy, thawName, max(0, grace).Round(time.Millisecond), reserve)
+			}
+			wait = min(left, maxMigrationCooldownWait)
+			p := coolProgress[thawName]
+			p.until, p.waited = thaw, p.waited+wait
+			coolProgress[thawName] = p
+			r.logf("MIGRATE-COOLDOWN-WAIT trace=%s lease=%s wait=%s reason=%s", r.cfg.trace, thawName, wait.Round(time.Millisecond), lastWhy)
+			if ledger != nil && wait > 0 {
+				ledger.bumpCooldown(wait)
+			}
+		} else if rolled != "" {
+			return preflight.Target{}, false, lastWhy + "; " + rolled
+		} else {
+			if now.Add(wait).After(deadline) {
 				return preflight.Target{}, false, lastWhy
 			}
-			// 未试过的冷却候选先记下最早解冻点，统一在下方按最短冷却
-			// 退避等待（MIGRATION-COOLDOWN-0018），而不是只覆盖这条路径。
-			coolWait = earliestCool
-			coolBlocking = len(cooling) > 0
-		} else {
-			if rejected == "" {
-				rejected = "预检无可用目标"
-			}
-			lastWhy = rejected
-		}
-		// 统一冷却等待（MIGRATION-COOLDOWN-0018）：线上预检会把冷却候选
-		// 直接过滤掉（targets 为空），旧代码只等 targets 里未试过的冷却
-		// 候选，于是落到 recheck 空转，并在 now+recheck>deadline 时把
-		// 「只剩 1s 就解冻」的候选判耗尽（5294/5300）。现在从三处取最短
-		// 剩余冷却：targets 里的最早解冻、拒绝文案、刷新后的健康账本；
-		// 在预算内按它退避（单次上限 maxMigrationCooldownWait），日志与
-		// 终局原因都带候选名与剩余冷却。冷却等不起时才落回 recheck 路径，
-		// 真无候选仍由墙钟预算终止。
-		{
-			// 只有 targets 为空（预检把冷却候选全过滤掉）时才让健康账本
-			// 驱动等待。targets 非空但都已试过/已死时，账本里其他后端的冷却
-			// 与本次迁移无关，等它只会吃满预算（PI-110 回归）。
-			var healthCool []namedCooldown
-			if len(targets) == 0 {
-				healthCool = r.migrationHealthCooldowns(now, tried.excluded)
-			}
-			if len(targets) == 0 && len(healthCool) > 0 && !strings.Contains(lastWhy, "cooldown") {
-				parts := make([]string, len(healthCool))
-				for i, c := range healthCool {
-					parts[i] = fmt.Sprintf("%s: cooldown %s left", c.name, c.left.Round(time.Second))
-				}
-				lastWhy = "全部候选在冷却: " + strings.Join(parts, "; ")
-			}
-			if coolWait == 0 {
-				coolWait = shortestCooldownInText(lastWhy, now)
-			}
-			if len(healthCool) > 0 && (coolWait == 0 || healthCool[0].left < coolWait) {
-				coolWait = healthCool[0].left
-			}
-			if coolWait > 0 {
-				// 冷却来源必须可追踪：同一来源的绝对解冻点只会随时间前移而
-				// 不变（Unix 秒取整误差 ≤1s）。若它在等待后反而后移，说明
-				// 冷却被其他失败反复刷新，继续睡不会换来尝试窗口
-				// （PI-110：pi 1.10 启动失败使冷却滚动，attempts=0 吃满预算）。
-				coolSource := ""
-				if earliestCoolName != "" && coolWait == earliestCool {
-					coolSource = "lease:" + earliestCoolName
-				} else if len(healthCool) > 0 && coolWait == healthCool[0].left {
-					coolSource = "health:" + healthCool[0].name
-				}
-				if coolSource != "" {
-					expected := now.Add(coolWait)
-					if coolProgress.source == coolSource && expected.After(coolProgress.deadline) {
-						futile := fmt.Sprintf("冷却没有随等待缩短: %s 已等 %s，解冻点反而后移到剩余 %s；继续等只会吃满预算",
-							strings.TrimPrefix(coolSource, "lease:"), coolProgress.waited.Round(time.Second), coolWait.Round(time.Second))
-						if strings.TrimSpace(lastWhy) == "" {
-							lastWhy = futile
-						} else {
-							lastWhy += "; " + futile
-						}
-						return preflight.Target{}, false, lastWhy
-					}
-					if coolProgress.source != coolSource {
-						coolProgress = cooldownProgress{source: coolSource, deadline: expected}
-					}
-				}
-				// MIGRATION-COOLDOWN-0019：先判「等得值不值」。冷却解冻后
-				// 若剩不下 cooldownReserve 的尝试窗口，这一次尝试注定被裁成
-				// 几秒而失败，继续睡只会把整段预算耗光（线上 efe75720：
-				// cooldown 9m50 吃掉 9m50/10m，attempts=0）。这种冷却立即按
-				// 明细终止，让上层尽早收场/降级，而不是干等到 deadline。
-				reserve := cooldownReserve(coolWait)
-				left := deadline.Sub(now)
-				if coolBlocking && coolWait+reserve > left {
-					grace := left - coolWait
-					if grace < 0 {
-						grace = 0
-					}
-					futile := fmt.Sprintf("冷却等不起: 最短解冻后只剩 %s，需 ≥ %s 才算一次有效尝试",
-						grace.Round(time.Millisecond), reserve)
-					if strings.TrimSpace(lastWhy) == "" {
-						lastWhy = futile
-					} else {
-						lastWhy += "; " + futile
-					}
-					return preflight.Target{}, false, lastWhy
-				}
-				wait := coolWait
-				if wait > maxMigrationCooldownWait {
-					wait = maxMigrationCooldownWait
-				}
-				if budget := left - reserve; budget < wait {
-					wait = budget
-				}
-				if wait > 0 {
-					if r.cfg.rt != nil {
-						for _, b := range r.cfg.rt.Config().Backends {
-							r.cfg.rt.Invalidate(b.Name)
-						}
-					}
-					r.logf("MIGRATE-COOLDOWN-WAIT trace=%s 等待冷却租约 %s（最早解冻，上限 %s），原因: %s",
-						r.cfg.trace, wait.Round(time.Millisecond), maxMigrationCooldownWait, lastWhy)
-					if ledger != nil {
-						ledger.bumpCooldown(wait)
-					}
-					if !r.migrationSleep(wait) {
-						return preflight.Target{}, false, lastWhy
-					}
-					coolProgress.waited += wait
-					continue
-				}
-			}
+			r.logf("MIGRATE-ADMIT-WAIT trace=%s 无健康租约，%s 后重试: %s", r.cfg.trace, wait, lastWhy)
 		}
 		if r.cfg.rt != nil {
 			for _, b := range r.cfg.rt.Config().Backends {
 				r.cfg.rt.Invalidate(b.Name)
 			}
 		}
-		if r.migrationNow().Add(recheck).After(deadline) {
-			return preflight.Target{}, false, lastWhy
-		}
-		r.logf("MIGRATE-ADMIT-WAIT trace=%s 无健康租约，%s 后重试: %s", r.cfg.trace, recheck, lastWhy)
-		if !r.migrationSleep(recheck) {
+		if !r.migrationSleep(wait) {
 			return preflight.Target{}, false, lastWhy
 		}
 	}
+}
+
+// migrationPreflight excludes the source and attempted generations before pool
+// ranking/claiming. Observe the full probe set, not just the winner, so a loser
+// or a cooled lease disappearing from Ordered doesn't reset the tried set.
+func (r *acpRunner) migrationPreflight(ctx context.Context, opts preflight.Options, tried *migrationTried) preflight.Plan {
+	health := make(map[leaseGeneration]bool)
+	now := r.migrationNow()
+	if r.admitFn != nil {
+		targets := r.admitFn(opts)
+		for _, t := range targets {
+			gen := migrationLeaseGeneration(t)
+			health[gen] = health[gen] || r.migrationLeaseDead(t, now) == ""
+		}
+		tried.refresh(health)
+		return preflight.Plan{Ordered: targets}
+	}
+	pol := acpPolicy()
+	mgr := sched.NewManager(pol, sched.OpenStore(""))
+	if opts.Routing == nil {
+		opts.Routing = &pol.Routing
+	}
+	opts.Now = now
+	opts.ObserveTarget = func(t preflight.Target) {
+		gen := migrationLeaseGeneration(t)
+		dead := r.migrationLeaseDead(t, now)
+		r.noteDeadLeaseCred(t, dead)
+		health[gen] = health[gen] || (dead == "" && t.Health.OK)
+	}
+	opts.RejectTarget = func(t preflight.Target) string {
+		if dead := r.migrationLeaseDead(t, now); dead != "" {
+			return dead
+		}
+		gen := migrationLeaseGeneration(t)
+		// A directly observed recovery is eligible in this pass. Other
+		// membership transitions take effect on the next recheck.
+		previous, observed := tried.previous[gen]
+		if tried.contains(gen) && !(observed && !previous && health[gen]) {
+			return "已试过"
+		}
+		return ""
+	}
+	plan, err := preflight.Choose(ctx, r.cfg.rt, mgr, opts)
+	tried.refresh(health)
+	if err != nil {
+		plan.Rejected = map[string]string{"preflight": err.Error()}
+	}
+	return plan
 }
 
 // prepareMigrationLease 把新租约准备到「可以建会话」：目录、工作区、认证、
@@ -889,9 +761,9 @@ func (r *acpRunner) prepareMigrationLease(ctx context.Context, target preflight.
 
 // migrateSession 在租约级传输死亡后把会话迁到健康租约继续跑。
 //
-// 返回 (最终结果, 最终 client, fatal)。fatal 非空表示预算耗尽——此时任务
-// 记录已写、调用方直接返回 fatal 文案。
-func (r *acpRunner) migrateSession(src *client.Client, res sessionclient.Result, targets []preflight.Target, i int) (sessionclient.Result, *client.Client, *stepResult) {
+// 返回 (最终结果, 最终 client, 最终租约, fatal)。fatal 非空表示预算耗尽——
+// 此时任务记录已写、调用方直接返回 fatal 文案。
+func (r *acpRunner) migrateSession(src *client.Client, res sessionclient.Result, targets []preflight.Target, i int) (sessionclient.Result, *client.Client, preflight.Target, *stepResult) {
 	var source preflight.Target
 	if i >= 0 && i < len(targets) {
 		source = targets[i]
@@ -900,7 +772,7 @@ func (r *acpRunner) migrateSession(src *client.Client, res sessionclient.Result,
 		mres, mc, nextSource, fatal := r.migrateSessionRound(src, res, source, r.currentBackend(targets, i))
 		if fatal != nil || mres.Exited || !mres.Migratable || r.ctx.Err() != nil ||
 			(mres.ErrorCode != "stdin_offset_gap" && !r.migrationOn()) {
-			return mres, mc, fatal
+			return mres, mc, nextSource, fatal
 		}
 		// A successful takeover ended the previous interruption. Time spent
 		// running on the replacement and its later failure starts a new round.
@@ -912,13 +784,12 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 	cfg := migrationConfigFromEnv()
 	start := time.Now()
 	deadline := start.Add(cfg.total)
-	// rebase 对账：2939 侧把旧实现拆成 migrateSession/migrateSessionRound，
-	// tried-set 仍是 map[string]bool（按名字别名）；2951 侧改成按「租约身份+generation」
-	// 跟踪。这里保留 2939 的函数切分与 srcName 日志语义，只把 tried-set 换成
-	// 2951 的 migrationTried：源租约按 source 的 generation 排除（generation 变了
-	// 就不再排除），旧签名里的 targets/i 在本轮已由调用方折算成 source/srcName。
 	tried := newMigrationTried(source)
-	r.mgr.NoteRemoteFailure(srcName, res.Reason)
+	// srcName is a routing/log label. A generic pool row can serve many
+	// leases; cooling that row would also reject its healthy peers.
+	if name := migrationTargetName(source); name != "" {
+		r.mgr.NoteRemoteFailure(name, res.Reason)
+	}
 	r.logf("MIGRATE-START trace=%s from=%s reason=%s code=%s budget=%s leases=%d",
 		r.cfg.trace, srcName, res.Reason, res.ErrorCode, cfg.total, cfg.maxLeases)
 	// phase=start 的 to=/dur= 不能在选到租约之前写：L5R3 的验收日志里
@@ -1139,15 +1010,13 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 			}
 			wait, why := cfg.takeoverDelay, "backoff"
 			if left := r.migrationCooldownLeft(target, time.Now()); left > 0 {
-				wait, why = left, "cooldown"
-				// 秒级冷却不再要求完整的 loadTimeout 余量（0018）：接管预算
-				// 本就会被 deadline 裁短，固定大余量只会把 1s 解冻判死并烧名额。
-				if budget := time.Until(deadline) - cooldownReserve(left) - cfg.minLoadTimeout; budget < wait {
-					wait = budget
-				}
-				if wait <= 0 {
+				// An unfit or long cooldown belongs to reselection: a peer may
+				// already be ready. Don't sleep until just before the deadline
+				// only to retry the same still-cooling lease.
+				if left > maxMigrationCooldownWait || time.Until(deadline)-left < max(cooldownReserve(left), cfg.minLoadTimeout) {
 					break
 				}
+				wait, why = left, "cooldown"
 				ledger.bumpCooldown(wait)
 			} else {
 				ledger.bumpRetry()
@@ -1164,7 +1033,8 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 
 		if att.ok {
 			// session/load 真的成功了：会话已在新租约上重建，这才是 resumed。
-			r.mgr.NoteRemoteSuccess(tgtName)
+			// The final result settles the new lease, or the next round charges
+			// its transport failure. Don't clear failure history before that.
 			result := "resumed"
 			if att.degraded {
 				result = "degraded_replay"

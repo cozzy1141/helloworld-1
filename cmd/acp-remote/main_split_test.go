@@ -460,7 +460,7 @@ func TestRunnerEndAttemptFillsErrorFromStderrTail(t *testing.T) {
 func TestHandleStepError(t *testing.T) {
 	// 还有下一个远端：换端。
 	r, tasksFile := testRunner(t, nil)
-	s := r.handleStepError("agent", errors.New("boom"), "artifact_failed", 0, 2, artifactStep)
+	s := r.handleStepError(stepTarget("agent"), errors.New("boom"), "artifact_failed", 0, 2, artifactStep)
 	if s.action != stepNext {
 		t.Fatalf("action = %v, want stepNext", s.action)
 	}
@@ -470,7 +470,7 @@ func TestHandleStepError(t *testing.T) {
 	}
 	// 最后一个远端、无本地回退：致命。
 	r2, tasksFile2 := testRunner(t, nil)
-	s = r2.handleStepError("agent", errors.New("boom"), "artifact_failed", 0, 1, artifactStep)
+	s = r2.handleStepError(stepTarget("agent"), errors.New("boom"), "artifact_failed", 0, 1, artifactStep)
 	if s.action != stepFatal || !strings.Contains(s.fatal, "远端工件准备失败") {
 		t.Fatalf("action/fatal = %v/%q", s.action, s.fatal)
 	}
@@ -482,7 +482,7 @@ func TestHandleStepError(t *testing.T) {
 	script := fakeLocalAdapter(t, 5)
 	f := &acpFlags{adapter: "/work/x", syncMode: "none", localAdapter: script}
 	r3, _ := testRunner(t, f)
-	s = r3.handleStepError("agent", errors.New("boom"), "sync_failed", 0, 1, pushStep)
+	s = r3.handleStepError(stepTarget("agent"), errors.New("boom"), "sync_failed", 0, 1, pushStep)
 	if s.action != stepExit || s.code != 5 {
 		t.Fatalf("action/code = %v/%d, want stepExit/5", s.action, s.code)
 	}
@@ -494,7 +494,7 @@ func TestHandleStepError(t *testing.T) {
 	script4 := fakeLocalAdapter(t, 9)
 	f4 := &acpFlags{adapter: "/work/x", syncMode: "none", localAdapter: script4}
 	r4, _ := testRunner(t, f4)
-	s = r4.handleStepError("agent", errors.New("wrapper install failed"), "mcp_tunnel_failed", 0, 1, mcpTunnelStep)
+	s = r4.handleStepError(stepTarget("agent"), errors.New("wrapper install failed"), "mcp_tunnel_failed", 0, 1, mcpTunnelStep)
 	if s.action != stepFatal || !strings.Contains(s.fatal, "MCP tunnel (codeg-mcp wrapper) prepare failed") || !strings.Contains(s.fatal, "refusing to start session without lane_notify tools") {
 		t.Fatalf("action/fatal = %v/%q", s.action, s.fatal)
 	}

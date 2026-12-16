@@ -64,6 +64,13 @@ type Options struct {
 	PinLease    sched.PinLease
 	PinMode     string
 	PinAffinity float64
+	// RejectTarget is an optional caller-specific filter (e.g. generations
+	// already tried during migration). A non-empty reason excludes the
+	// target from selection and cooldown hints, before any pool reservation.
+	RejectTarget func(Target) string
+	// ObserveTarget, if set, sees candidate identities and probe health
+	// before selection or exclusion, including probed pool losers.
+	ObserveTarget func(Target)
 	// Now 便于测试注入。
 	Now time.Time
 }
@@ -114,6 +121,9 @@ type Plan struct {
 	// 只有码能确定的拒绝才填：内存/负载合查（ResourceFits）拆不开，不填；
 	// Colab 准入的码直接取 ColabAdmission.Code。
 	RejectedCode map[string]string
+	// Cooldowns maps otherwise eligible rejected leases to their absolute
+	// scheduler thaw times (Unix seconds). Never inferred from reason text.
+	Cooldowns map[string]int64
 	// Waited 是 Wait() 为等容量实际花的时间；TimedOut 表示等到超时仍没有目标。
 	// 两者只在 Wait() 里设置，Choose() 保持零值。
 	Waited   time.Duration
@@ -176,6 +186,12 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 		if code != "" {
 			plan.RejectedCode[name] = code
 		}
+	}
+	noteCooldown := func(name string, until int64) {
+		if plan.Cooldowns == nil {
+			plan.Cooldowns = make(map[string]int64)
+		}
+		plan.Cooldowns[name] = max(plan.Cooldowns[name], until)
 	}
 	if rt == nil {
 		return plan, errors.New("router 未初始化")
@@ -266,9 +282,19 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 					plan.Ordered = append(plan.Ordered, *pt)
 				} else {
 					reject(b.Name, rejReason, rejCode)
+					for name, until := range cache.cooldowns {
+						noteCooldown(name, until)
+					}
 				}
 				continue
 			}
+		}
+		if opts.ObserveTarget != nil && !row.OK {
+			t := Target{Backend: b, Health: h}
+			if kind != "" && mgr != nil && mgr.Colab != nil {
+				t.Lease, _ = mgr.Colab.LeaseForKind(kind, b.Name, h.RuntimeID)
+			}
+			opts.ObserveTarget(t)
 		}
 		// PIN-1 strict 单租约路径：候选过滤为指定租约——后端名不是 pin 目标
 		// 直接拒（带 pin 原因码），不进入硬门评估。池感知例外（PIN-1 Kaggle
@@ -333,6 +359,9 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 			target.Lease = adm.Lease
 			target.RemainingS = adm.RemainingS
 			if !adm.Admitted {
+				if opts.ObserveTarget != nil {
+					opts.ObserveTarget(target)
+				}
 				reason, code := adm.Reason, adm.Code
 				// PIN-1：硬门不过时等待/失败原因仍带 pin 原因，便于排队与超时诊断。
 				if opts.pinActive() {
@@ -342,6 +371,19 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 					}
 				}
 				reject(b.Name, reason, code)
+				if adm.CooldownUntil > 0 {
+					if opts.pinActive() && opts.PinMode == sched.PinModeStrict {
+						lease, ok, _ := pinLeaseForSampledRow(mgr, kind, b.Name, h, adm.Lease, opts.PinLease, now)
+						// Don't advertise the sampled lease's cooldown for a
+						// different, pinned lease that hasn't passed these gates.
+						if !ok || lease != adm.Lease {
+							continue
+						}
+					}
+					if opts.RejectTarget == nil || opts.RejectTarget(target) == "" {
+						noteCooldown(target.Lease.Backend, adm.CooldownUntil)
+					}
+				}
 				continue
 			}
 			// PIN-1 代次校验（单租约路径）：pin 命中后端但租约代次已变，pin 失效。
@@ -370,6 +412,15 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 			}
 			if adm.Reason != "" {
 				target.Reason = adm.Reason
+			}
+		}
+		if opts.ObserveTarget != nil {
+			opts.ObserveTarget(target)
+		}
+		if opts.RejectTarget != nil {
+			if reason := opts.RejectTarget(target); reason != "" {
+				reject(b.Name, reason, "")
+				continue
 			}
 		}
 		plan.Ordered = append(plan.Ordered, target)
@@ -676,6 +727,7 @@ type poolCache struct {
 	target    *Target // nil 且 done 为 true 表示“全部拒绝”
 	rejReason string
 	rejCode   string
+	cooldowns map[string]int64
 }
 
 // leasedPoolTarget 对某类别 leased-runtime 后端做池内准入：把该类别的全部活
@@ -788,6 +840,9 @@ func leasedPoolTarget(ctx context.Context, rt *router.Router, mgr *sched.Manager
 	for _, l := range leases {
 		if mark, dead := mgr.ExecutorDead(l.Backend, now); dead {
 			rejects = append(rejects, fmt.Sprintf("%s: %s", l.Backend, sched.DeadReason(mark)))
+			if opts.ObserveTarget != nil {
+				opts.ObserveTarget(Target{Backend: b, Lease: l})
+			}
 			continue
 		}
 		live = append(live, l)
@@ -809,24 +864,36 @@ func leasedPoolTarget(ctx context.Context, rt *router.Router, mgr *sched.Manager
 			pctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 			defer cancel()
 			hh := client.New(client.Backend{Name: l.Backend, URL: url}).Health(pctx)
-			if !hh.OK {
-				return
-			}
 			probes[i] = probe{lease: l, h: hh}
 		}(i, l)
 	}
 	wg.Wait()
 
 	var cands []sched.Candidate
+	var excluded bool
 	var healthByLease = map[string]client.Health{}
 	for _, pr := range probes {
 		if pr.lease.Backend == "" {
+			continue
+		}
+		t := Target{Backend: b, Health: pr.h, Lease: pr.lease}
+		if opts.ObserveTarget != nil {
+			opts.ObserveTarget(t)
+		}
+		if !pr.h.OK {
 			continue
 		}
 		if !rt.ResourceFits(pr.h, req) {
 			rejects = append(rejects, fmt.Sprintf("%s: insufficient memory/load for EstMB=%d",
 				pr.lease.Backend, opts.EstMB))
 			continue
+		}
+		if opts.RejectTarget != nil {
+			if reason := opts.RejectTarget(t); reason != "" {
+				rejects = append(rejects, pr.lease.Backend+": "+reason)
+				excluded = true
+				continue
+			}
 		}
 		cand := leaseCandidate(b, pr.h, pr.lease, tierByLease[pr.lease.Backend])
 		// PIN-1 prefer：命中 pin 的候选带上亲和奖励（成本项，不改候选集）。
@@ -842,7 +909,9 @@ func leasedPoolTarget(ctx context.Context, rt *router.Router, mgr *sched.Manager
 		// 直探全败或全被 EstMB 挡住：池路径给不出结论，退回单租约老路径
 		// （采样健康仍可能可用）。但如果是因为 EstMB 全被拒，明确拒绝
 		// 更有用：老路径的 ResourceFits 同样会拒，没必要再探一次。
-		if len(rejects) > 0 {
+		// If the caller excluded the probed candidates, the sampled path
+		// may still know about a different lease without a direct port.
+		if len(rejects) > 0 && !excluded {
 			return nil, true, kind + " pool: " + strings.Join(rejects, "; "), ""
 		}
 		return nil, false, "", ""
@@ -865,10 +934,14 @@ func leasedPoolTarget(ctx context.Context, rt *router.Router, mgr *sched.Manager
 	adm, inflight := mgr.ColabAdmissionForPoolClaimPinMem(cands, now, opts.NeedSession, pinPtr, opts.PinMode, opts.pinAffinityOf(), estMB)
 	if !adm.Admitted {
 		// 拒绝不记账（ColabAdmissionForPoolClaim 返回值里的句柄必为空）。
-		if cache != nil {
-			*cache = poolCache{done: true, rejReason: adm.Reason, rejCode: adm.Code}
+		reason := adm.Reason
+		if excluded {
+			reason += "; " + strings.Join(rejects, "; ")
 		}
-		return nil, true, adm.Reason, adm.Code
+		if cache != nil {
+			*cache = poolCache{done: true, rejReason: reason, rejCode: adm.Code, cooldowns: adm.PoolCooldowns}
+		}
+		return nil, true, reason, adm.Code
 	}
 	winner := adm.Lease.Backend
 	wh, ok := healthByLease[winner]

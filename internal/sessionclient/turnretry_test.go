@@ -1544,7 +1544,7 @@ func TestTurnRetrierFreeblockNoticeSurfacesVisibleFatal(t *testing.T) {
 func TestTurnRetrierBillingSurfacesVisibleFatal(t *testing.T) {
 	for _, tc := range []struct{ name, errText string }{
 		{"402 计费", "API Error: 402 Payment Required"},
-		{"403 权限", "API Error: 403 Forbidden"},
+		{"403 明确配额不足", "API Error: 403 Forbidden: insufficient_quota"},
 		{"401 凭据", "API Error: 401 Unauthorized"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1607,9 +1607,13 @@ func TestClassifyProviderFatal(t *testing.T) {
 		{"当前客户端不支持该模型，请升级客户端后再试。", ProviderFatalFreeblock},
 		{`{"id":"chatcmpl-freeblock-9","model":"notice"}`, ProviderFatalFreeblock},
 		{"API Error: 402 Payment Required", ProviderFatalBilling},
-		{"API Error: 403 Forbidden", ProviderFatalBilling},
 		{"API Error: 401 Unauthorized", ProviderFatalBilling},
 		{`{"status":402,"error":{"message":"insufficient_quota"}}`, ProviderFatalBilling},
+		{`{"status_code":403,"error":{"code":"insufficient_quota"}}`, ProviderFatalBilling},
+		{"API Error: 403 Forbidden", ""},
+		{"credential broker: 403 repo-not-allowed", ""},
+		{`{"status":403,"error":{"code":"repo-not-allowed","message":"cannot access repo billing-disabled"}}`, ""},
+		{"API Error: 403 Forbidden: permission denied (billing access required)", ""},
 		{"Done. Crawl is running in the background.", ""},
 		{"we returned 403 rows from the API", ""},
 		{"API Error: 504 Gateway time-out", ""},
@@ -1619,6 +1623,56 @@ func TestClassifyProviderFatal(t *testing.T) {
 		got, ok := ClassifyProviderFatal(c.text)
 		if got != c.want || ok != (c.want != "") {
 			t.Errorf("ClassifyProviderFatal(%q) = (%q,%v), want (%q)", c.text, got, ok, c.want)
+		}
+	}
+}
+
+// A broker/policy denial is a normal, non-retryable error, not a fatal
+// provider notice. Check the streamed and structured error paths separately.
+func TestTurnRetrierPermission403PassesThrough(t *testing.T) {
+	for _, attempts := range []int{0, 3} {
+		for _, tc := range []struct {
+			name  string
+			lines [][]byte
+		}{
+			{"broker chunk", [][]byte{chunkTextLine("credential broker: 403 Forbidden repo-not-allowed"), []byte(rejected7)}},
+			{"permission chunk", [][]byte{chunkTextLine("API Error: 403 Forbidden: permission denied"), []byte(rejected7)}},
+			{"bare 403", [][]byte{chunkTextLine("API Error: 403 Forbidden"), []byte(rejected7)}},
+			{"structured broker error", [][]byte{[]byte(`{"jsonrpc":"2.0","id":7,"error":{"code":-32603,"message":"Forbidden","data":{"status":403,"reason":"repo-not-allowed"}}}` + "\n")}},
+		} {
+			t.Run(fmt.Sprintf("attempts=%d/%s", attempts, tc.name), func(t *testing.T) {
+				h := newRetryHarness(t, attempts)
+				h.tr.ObserveClientLine([]byte(promptReq))
+				for _, line := range tc.lines {
+					if got := h.tr.ObserveServerLine(line); !bytes.Equal(got, line) {
+						t.Fatalf("403 response must pass through unchanged: got %q, want %q", got, line)
+					}
+				}
+				if h.hasLog("TURN-RETRY-VISIBLE-ERROR") || h.hasLog("TURN-RETRY-SCHEDULED") {
+					t.Fatalf("403 triggered fatal handling or a retry: %v", h.logs)
+				}
+				// A later prompt on the same session can still complete normally.
+				h.tr.ObserveClientLine([]byte(promptReq))
+				line := chunkTextLine("The session is still working.")
+				if got := h.tr.ObserveServerLine(line); !bytes.Equal(got, line) {
+					t.Fatalf("next prompt text changed: %q", got)
+				}
+				end := []byte("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"stopReason\":\"end_turn\"}}\n")
+				if got := h.tr.ObserveServerLine(end); !bytes.Equal(got, end) {
+					t.Fatalf("next prompt did not complete: %q", got)
+				}
+			})
+		}
+	}
+}
+
+func TestTurnRetrierBillingVisibleWhenRetryDisabled(t *testing.T) {
+	for _, status := range []string{"401 Unauthorized", "402 Payment Required"} {
+		tr := NewTurnRetrier(TurnRetryConfig{Attempts: 0}, nil, nil)
+		line := chunkTextLine("API Error: " + status)
+		got := tr.ObserveServerLine(line)
+		if !bytes.Contains(got, []byte(ProviderFatalBilling)) || !bytes.HasSuffix(got, line) {
+			t.Fatalf("%s should still surface a billing notice: %q", status, got)
 		}
 	}
 }

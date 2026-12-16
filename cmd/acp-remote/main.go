@@ -2745,9 +2745,10 @@ var mcpTunnelStep = stepSpec{
 // handleStepError 是 artifacts/push/buildArgv 三步共用的失败处置：
 // 记一次远端失败；还有下一个远端就换端；否则本地回退（跑完即退出）；
 // 否则致命。调用方按返回值继续循环 / 退出 / 返回 fatal。
-func (r *acpRunner) handleStepError(backend string, err error, errCode string, i, ntargets int, spec stepSpec) stepResult {
+func (r *acpRunner) handleStepError(target preflight.Target, err error, errCode string, i, ntargets int, spec stepSpec) stepResult {
+	backend := target.Backend.Name
 	if !spec.adapterStep {
-		r.mgr.NoteRemoteFailure(backend, err.Error())
+		r.mgr.NoteRemoteFailure(migrationTargetName(target), err.Error())
 	}
 	// ROOTFIX-L3FIX5：延迟绑定模式下既不能本地回退（codeg 已经拿到我们生成
 	// 的 sid，本地 adapter 对不上），也不能直接终局（租约还会再来）。建会话
@@ -2836,7 +2837,7 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		if f.ensure {
 			if err := ensureArtifacts(ctx, c, f.artifactsPath, f.adapter,
 				envValue(r.envPairs, "CLAUDE_CODE_EXECUTABLE"), f.verbose); err != nil {
-				if s := r.handleStepError(b.Name, err, "artifact_failed", i, len(targets), artifactStep); s.action != stepNext {
+				if s := r.handleStepError(target, err, "artifact_failed", i, len(targets), artifactStep); s.action != stepNext {
 					return s.code, s.fatal
 				}
 				continue
@@ -2845,7 +2846,7 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 
 		if f.configDir != "" {
 			if err := ensureAgentConfig(ctx, c, f.configDir, f.configManifest); err != nil {
-				if s := r.handleStepError(b.Name, err, "agent_config_invalid", i, len(targets), configStep); s.action != stepNext {
+				if s := r.handleStepError(target, err, "agent_config_invalid", i, len(targets), configStep); s.action != stepNext {
 					return s.code, s.fatal
 				}
 				continue
@@ -2854,7 +2855,7 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 
 		if drv, ok := driverForAdapter(f.adapter); ok && len(drv.Probe.Argv) > 0 {
 			if err := runAgentProbe(ctx, c, f.adapter, drv.Probe); err != nil {
-				if s := r.handleStepError(b.Name, err, "agent_probe_failed", i, len(targets), probeStep); s.action != stepNext {
+				if s := r.handleStepError(target, err, "agent_probe_failed", i, len(targets), probeStep); s.action != stepNext {
 					return s.code, s.fatal
 				}
 				continue
@@ -2867,7 +2868,7 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 				r.mcpWrapperEffective.Store("")
 				fmt.Fprintf(os.Stderr, "[acp-remote] MCP-TUNNEL-FAIL trace=%s %v\n", r.cfg.trace, err)
 				terr := fmt.Errorf("mcp tunnel prepare failed: %w", err)
-				if s := r.handleStepError(b.Name, terr, "mcp_tunnel_failed", i, len(targets), mcpTunnelStep); s.action != stepNext {
+				if s := r.handleStepError(target, terr, "mcp_tunnel_failed", i, len(targets), mcpTunnelStep); s.action != stepNext {
 					return s.code, s.fatal
 				}
 				continue
@@ -2880,7 +2881,7 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 			if archive.IsUnreadableFile(err) {
 				errCode = "workspace_unreadable"
 			}
-			if s := r.handleStepError(b.Name, err, errCode, i, len(targets), pushStep); s.action != stepNext {
+			if s := r.handleStepError(target, err, errCode, i, len(targets), pushStep); s.action != stepNext {
 				return s.code, s.fatal
 			}
 			continue
@@ -2898,7 +2899,7 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 				r.inflight.releaseAll()
 				continue
 			}
-			if s := r.handleStepError(b.Name, err, "sync_failed", i, len(targets), pushStep); s.action != stepNext {
+			if s := r.handleStepError(target, err, "sync_failed", i, len(targets), pushStep); s.action != stepNext {
 				return s.code, s.fatal
 			}
 			continue
@@ -2923,7 +2924,7 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 				// 不再裸 return 1：单租约凭据面坏先换租约（旧二进制/无 updater
 				// 是租约局部的），全部用完才显式终局（任务记录 + 回给 codeg
 				// 的可诊断错误）；延迟绑定模式回排队等预算耗尽显式收场。
-				if s := r.handleStepError(b.Name, rerr, "cred_refresh_failed", i, len(targets), credRefreshStep); s.action != stepNext {
+				if s := r.handleStepError(target, rerr, "cred_refresh_failed", i, len(targets), credRefreshStep); s.action != stepNext {
 					return s.code, s.fatal
 				}
 				continue
@@ -2931,7 +2932,7 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 			if !applyRefreshedLaneHealth(&target, rep, r.credRefresh.RequiredVersion) {
 				r.revokeDispatchCred("cred-refresh-unverified", false)
 				uerr := fmt.Errorf("credential refresh did not verify lane readiness (disk_version=%q required=%q shims_ok=%t staged_clean=%t)", rep.DiskVersion, r.credRefresh.RequiredVersion, rep.ShimsOK, rep.StagedClean)
-				if s := r.handleStepError(b.Name, uerr, "cred_refresh_unverified", i, len(targets), credRefreshStep); s.action != stepNext {
+				if s := r.handleStepError(target, uerr, "cred_refresh_unverified", i, len(targets), credRefreshStep); s.action != stepNext {
 					return s.code, s.fatal
 				}
 				continue
@@ -2948,7 +2949,7 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 			r.logf("CRED-DISPATCH-CAPABILITY-ONLY-REFUSE trace=%s err=%v", r.cfg.trace, cerr)
 			// 同上：lane-stale/lease-token 问题是租约局部的，先换租约；
 			// broker 全局故障则逐条试完后显式终局，不静默 EOF 成空壳 cancelled。
-			if s := r.handleStepError(b.Name, cerr, "capability_unavailable", i, len(targets), capabilityStep); s.action != stepNext {
+			if s := r.handleStepError(target, cerr, "capability_unavailable", i, len(targets), capabilityStep); s.action != stepNext {
 				return s.code, s.fatal
 			}
 			continue
@@ -2956,7 +2957,7 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		argv, envPath, err := buildArgv(ctx, c, f.adapter, f.adapterArgs, envPairs, f.envFile, r.cfg.trace)
 		if err != nil {
 			r.revokeDispatchCred("env-upload-failed", false)
-			if s := r.handleStepError(b.Name, err, "env_upload_failed", i, len(targets), argvStep); s.action != stepNext {
+			if s := r.handleStepError(target, err, "env_upload_failed", i, len(targets), argvStep); s.action != stepNext {
 				return s.code, s.fatal
 			}
 			continue
@@ -3017,13 +3018,14 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 				}
 				break
 			}
-			mres, mc, fatal := r.migrateSession(c, res, targets, i)
+			mres, mc, bound, fatal := r.migrateSession(c, res, targets, i)
 			r.revokeDispatchCred("migration-settled", r.ctx.Err() != nil)
 			if fatal != nil {
 				return fatal.code, fatal.fatal
 			}
 			c, res = mc, mres
-			b = client.Backend{Name: r.currentBackend(targets, i)}
+			// Settle health and results on the replacement, not the startup lease.
+			targets[i] = bound
 			r.migrated.Add(1)
 		}
 	}
@@ -3528,18 +3530,16 @@ func (r *acpRunner) recordStepNext(prev string, nextIndex int, targets []preflig
 // 这种情况下换后端/本地重跑不会重复副作用；否则只能报错。
 func (r *acpRunner) handleSessionResult(c *client.Client, res sessionclient.Result, i int, targets []preflight.Target) stepResult {
 	b := targets[i].Backend
+	healthName := migrationTargetName(targets[i])
 	if res.Exited {
-		r.mgr.NoteRemoteSuccess(b.Name)
+		r.mgr.NoteRemoteSuccess(healthName)
 		r.pullWorkspace(c)
 		r.emitEnd(res.Code, res.Reason, res.Code != 0)
 		r.endTask(res.Code, "")
 		return stepResult{action: stepExit, code: res.Code}
 	}
-	if res.NeverConnected {
-		r.mgr.NoteRemoteFailure(b.Name, res.Reason)
-	} else {
-		r.mgr.NoteRemoteSuccess(b.Name)
-	}
+	// Migration charges the source once per interruption. Do not clear its
+	// previous failures just because the broken transport had connected.
 	// 租约级传输死亡（1006 预算耗尽 / resume_expired）：不判死，先迁移。
 	// 会话文件已在控制面持续同步，换一条健康租约 session/load 就能续跑；
 	// codeg 侧的 ACP 会话不中断（acp-remote 不退出）。
@@ -3549,6 +3549,11 @@ func (r *acpRunner) handleSessionResult(c *client.Client, res sessionclient.Resu
 				b.Name, r.cfg.trace, res.ErrorCode, res.Reason)
 		}
 		return stepResult{action: stepMigrate}
+	}
+	if res.NeverConnected || res.Migratable {
+		r.mgr.NoteRemoteFailure(healthName, res.Reason)
+	} else {
+		r.mgr.NoteRemoteSuccess(healthName)
 	}
 	if res.Fallback && i < len(targets)-1 {
 		r.recordStepNext(b.Name, i+1, targets, res.Code, res.Reason, res.ErrorCode)

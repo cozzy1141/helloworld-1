@@ -357,7 +357,7 @@ func TestMCPTunnelFailureStepsToNextLease(t *testing.T) {
 	var out bytes.Buffer
 	r, recs := credFailRunner(t, &out)
 	err := errors.New("MCP tunnel wrapper unavailable: primary /usr/local/bin/codeg-mcp: exit=1; fallback /work/.bridge/bin/codeg-mcp: exit=1")
-	s := r.handleStepError("colab-a", err, "mcp_tunnel_failed", 0, 2, mcpTunnelStep)
+	s := r.handleStepError(stepTarget("colab-a"), err, "mcp_tunnel_failed", 0, 2, mcpTunnelStep)
 	if s.action != stepNext {
 		t.Fatalf("非最后一租约隧道失败应换租约，got %+v", s)
 	}
@@ -375,7 +375,7 @@ func TestMCPTunnelFailureTerminalExplicitNoLocalFallback(t *testing.T) {
 	r.cold.observeClientLine([]byte(`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/work/x","mcpServers":[{"name":"codeg-mcp","command":"/usr/local/bin/codeg-mcp"}]}}`))
 
 	err := errors.New("MCP tunnel wrapper unavailable: primary /usr/local/bin/codeg-mcp: exit=1; fallback /work/.bridge/bin/codeg-mcp: dial refused")
-	s := r.handleStepError("colab-a", err, "mcp_tunnel_failed", 0, 1, mcpTunnelStep)
+	s := r.handleStepError(stepTarget("colab-a"), err, "mcp_tunnel_failed", 0, 1, mcpTunnelStep)
 	if s.action != stepFatal {
 		t.Fatalf("最后一租约隧道失败应显式终局（不许本地回退/静默降级），got %+v", s)
 	}

@@ -48,7 +48,7 @@ func TestCredRefreshFailureStepsToNextLease(t *testing.T) {
 	var out bytes.Buffer
 	r, recs := credFailRunner(t, &out)
 	err := errors.New("lane refresh failed: version_stale_no_updater")
-	s := r.handleStepError("colab-a", err, "cred_refresh_failed", 0, 2, credRefreshStep)
+	s := r.handleStepError(stepTarget("colab-a"), err, "cred_refresh_failed", 0, 2, credRefreshStep)
 	if s.action != stepNext {
 		t.Fatalf("非最后一租约刷新失败应换租约，got %+v", s)
 	}
@@ -70,7 +70,7 @@ func TestCredRefreshFailureTerminalNoLocalFallback(t *testing.T) {
 	r.cold.observeClientLine([]byte(`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/work/x"}}`))
 
 	err := errors.New("lane refresh failed: bridge_subcommand_missing")
-	s := r.handleStepError("colab-a", err, "cred_refresh_failed", 0, 1, credRefreshStep)
+	s := r.handleStepError(stepTarget("colab-a"), err, "cred_refresh_failed", 0, 1, credRefreshStep)
 	if s.action != stepFatal {
 		t.Fatalf("最后一租约刷新失败应显式终局（不许本地回退绕过 fail-closed），got %+v", s)
 	}
@@ -119,7 +119,7 @@ func TestCapabilityFailureTerminalNoLocalFallback(t *testing.T) {
 	var out bytes.Buffer
 	r, recs := credFailRunner(t, &out)
 	err := errors.New("capability-only: capability issuance failed: cred-dispatch: admin socket: dial refused")
-	s := r.handleStepError("colab-a", err, "capability_unavailable", 0, 1, capabilityStep)
+	s := r.handleStepError(stepTarget("colab-a"), err, "capability_unavailable", 0, 1, capabilityStep)
 	if s.action != stepFatal {
 		t.Fatalf("最后一租约 capability 失败应显式终局，got %+v", s)
 	}
@@ -144,11 +144,11 @@ func TestCredFailureInDeferredModeRequeues(t *testing.T) {
 	err := errors.New("lane refresh failed: version_stale_no_updater")
 	// 延迟绑定模式：即便只剩最后一条租约，也只能回排队（预算耗尽由
 	// queueExhausted 回显式错误），绝不能像旧裸 return 那样静默退出。
-	s := r.handleStepError("colab-a", err, "cred_refresh_failed", 0, 1, credRefreshStep)
+	s := r.handleStepError(stepTarget("colab-a"), err, "cred_refresh_failed", 0, 1, credRefreshStep)
 	if s.action != stepNext {
 		t.Fatalf("deferred 模式凭据失败应回排队（stepNext），got %+v", s)
 	}
-	s = r.handleStepError("colab-a", err, "capability_unavailable", 0, 1, capabilityStep)
+	s = r.handleStepError(stepTarget("colab-a"), err, "capability_unavailable", 0, 1, capabilityStep)
 	if s.action != stepNext {
 		t.Fatalf("deferred 模式 capability 失败应回排队（stepNext），got %+v", s)
 	}
