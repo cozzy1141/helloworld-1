@@ -71,6 +71,17 @@ def _env_max_conn():
 
 MAX_CONN = _env_max_conn()
 
+# MAX_CONN 的语义是“并发连接数”，不是线程数。每条已建立的 MCP 连接固定占
+# 2 个 relay 线程（handle + pump），另加 1 个主线程；下面只用于日志口径换算
+# 与排查（旧版曾把 active_count() 当连接数，导致有效上限腰斩），绝不参与准入。
+THREADS_PER_CONN = 2
+RELAY_BASE_THREADS = 1
+
+
+def relay_thread_budget(limit):
+    """连接上限对应的 relay 线程预算（仅口径说明/观测，不作为准入条件）。"""
+    return RELAY_BASE_THREADS + THREADS_PER_CONN * int(limit)
+
 # 第二部署容器内存优化（每项 env 可覆盖，独立回滚）：
 #   - IO_BUF：每条连接转发缓冲，默认 32768（原 65536），省 ~64KiB/连接。
 #   - THREAD_STACK：handle/pump 线程栈，默认 512KiB（原系统默认 8MiB 虚拟），
@@ -380,11 +391,12 @@ def format_metrics(limiter):
     snap = METRICS.snapshot()
     return ("stats active=%d limit=%d peak=%d acquired=%d released=%d "
             "denied=%d accepted=%d rejected=%d reclaimed=%d suppressed=%d "
-            "rejects=%s reclaims=%s" % (
+            "threads=%d thread_budget=%d rejects=%s reclaims=%s" % (
                 st["active"], st["limit"], st["peak"], st["acquired_total"],
                 st["released_total"], st["denied_total"],
                 snap["accepted_total"], snap["rejected_total"],
                 snap["reclaimed_total"], snap["log_suppressed_total"],
+                threading.active_count(), relay_thread_budget(st["limit"]),
                 json.dumps(snap["rejects_by_reason"], sort_keys=True),
                 json.dumps(snap["reclaims_by_reason"], sort_keys=True)))
 
@@ -396,9 +408,12 @@ def admit_connection(limiter, addr, conn):
         METRICS.record_accept()
         return token
     st = limiter.stats()
+    # threads/thread_budget 仅作口径对照：拒绝由连接槽位决定，与线程数无关。
     log_reject("too-many-connections",
-               "reject %s: too many connections active=%d peak=%d limit=%d"
-               % (addr, st["active"], st["peak"], st["limit"]))
+               "reject %s: too many connections active=%d peak=%d limit=%d "
+               "threads=%d thread_budget=%d"
+               % (addr, st["active"], st["peak"], st["limit"],
+                  threading.active_count(), relay_thread_budget(st["limit"])))
     try:
         conn.close()
     except Exception:
@@ -1441,13 +1456,15 @@ def main():
     except Exception:
         pass
     limiter = ConnLimiter(MAX_CONN)
-    log("listening %s (mcp=%s) max_conn=%d header_timeout=%.1f "
+    log("listening %s (mcp=%s) max_conn=%d (connections, not threads; "
+        "thread_budget=%d = %d base + %d per conn) header_timeout=%.1f "
         "first_frame_timeout=%.1f idle_timeout=%.1f max_age=%.1f "
         "eof_grace=%.1f send_timeout=%.1f stats_interval=%.1f "
         "reject_log_interval=%.1f" % (
-            LISTEN, MCP_BIN, MAX_CONN, HEADER_TIMEOUT, FIRST_FRAME_TIMEOUT,
-            IDLE_TIMEOUT, MAX_AGE, EOF_GRACE, SEND_TIMEOUT, STATS_INTERVAL,
-            REJECT_LOG_INTERVAL))
+            LISTEN, MCP_BIN, MAX_CONN, relay_thread_budget(MAX_CONN),
+            RELAY_BASE_THREADS, THREADS_PER_CONN, HEADER_TIMEOUT,
+            FIRST_FRAME_TIMEOUT, IDLE_TIMEOUT, MAX_AGE, EOF_GRACE,
+            SEND_TIMEOUT, STATS_INTERVAL, REJECT_LOG_INTERVAL))
     errlog = open(LOG_FILE + ".child", "ab", buffering=0)
     last_stats = time.monotonic()
     while True:
