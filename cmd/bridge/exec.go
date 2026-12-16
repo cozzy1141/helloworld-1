@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -695,7 +696,20 @@ func cmdStatus(args []string) {
 	verbose := fs.Bool("v", false, "附加各后端主机画像（内存/Swap/负载/磁盘）")
 	fs.Parse(args)
 
-	rt := mustRouter(*cfg)
+	rt, used, err := loadRouterConfig(*cfg)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			// status is a read-only health view; a missing backends.json
+			// (e.g. HOME=/tmp on an executor with no config) is an empty
+			// state, not a fatal error. Keep the exit code 0 and explain
+			// where we looked / how to point at a config.
+			fmt.Printf("no backend config found: %s\n", used)
+			fmt.Println("status: no backends configured (missing backends.json; set BRIDGE_CONFIG or pass -config)")
+			return
+		}
+		fmt.Fprintf(os.Stderr, "加载配置 %s 失败: %v\n", used, err)
+		os.Exit(1)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	rows := rt.All(ctx)
