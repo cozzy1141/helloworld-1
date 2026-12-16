@@ -148,6 +148,106 @@ func (c *Collector) openCreds() (*credbroker.KeyStore, error) {
 	return credbroker.OpenKeyStore(c.credsStorePath(), master, audit)
 }
 
+// openCredsQueryStore opens the unified DB for read queries without creating
+// it: a missing DB is empty state (missing=true, store=nil), fail-open.
+func (c *Collector) openCredsQueryStore(ctx context.Context) (*credevents.Store, bool, error) {
+	// OpenForQuery reports existed; invert to this helper's missing semantics.
+	st, existed, err := credevents.OpenForQuery(ctx, credevents.Options{Path: c.credsDBPath()})
+	return st, !existed, err
+}
+
+// handleCredsEvents serves GET /api/creds/events: cred_events filtered by
+// lane/repo/ref/decision(allow|deny)/code/entry and time window (admin only).
+// Params: lane= repo= ref= decision= code= entry= since_s=<seconds ago>
+// since_ms=<epoch ms> until_ms=<epoch ms> until_s=<epoch s> limit=<n>.
+// No since bound means all time. Missing DB renders an empty list (200,
+// missing_db=true) and creates no file. Rows come from the sanitized-at-
+// write audit table; no credential values exist in this surface.
+func (c *Collector) handleCredsEvents(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "GET only", http.StatusMethodNotAllowed)
+		return
+	}
+	if !c.requireAdminRole(w, r, "creds.events", "") {
+		return
+	}
+	q := r.URL.Query()
+	decision := strings.ToLower(strings.TrimSpace(q.Get("decision")))
+	if decision != "" && decision != "allow" && decision != "deny" {
+		writeJSONStatus(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "decision must be allow|deny"})
+		return
+	}
+	nowMS := time.Now().UTC().UnixMilli()
+	sinceMS := int64(0)
+	if raw := strings.TrimSpace(q.Get("since_ms")); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v < 0 {
+			writeJSONStatus(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad since_ms"})
+			return
+		}
+		sinceMS = v
+	} else if raw := strings.TrimSpace(q.Get("since_s")); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v < 0 {
+			writeJSONStatus(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad since_s"})
+			return
+		}
+		if v > 0 {
+			sinceMS = nowMS - v*1000
+		}
+	}
+	untilMS := int64(0)
+	if raw := strings.TrimSpace(q.Get("until_ms")); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v < 0 {
+			writeJSONStatus(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad until_ms"})
+			return
+		}
+		untilMS = v
+	} else if raw := strings.TrimSpace(q.Get("until_s")); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v < 0 {
+			writeJSONStatus(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad until_s"})
+			return
+		}
+		if v > 0 {
+			untilMS = v * 1000
+		}
+	}
+	if sinceMS > 0 && untilMS > 0 && untilMS < sinceMS {
+		writeJSONStatus(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "until before since"})
+		return
+	}
+	limit, _ := strconv.Atoi(strings.TrimSpace(q.Get("limit")))
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	st, missing, err := c.openCredsQueryStore(ctx)
+	if err != nil {
+		writeJSONStatus(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	if missing {
+		writeJSON(w, map[string]any{"ok": true, "db_path": c.credsDBPath(), "missing_db": true, "count": 0, "events": []credevents.Event{}})
+		return
+	}
+	defer st.Close()
+	events, err := st.QueryEvents(ctx, credevents.EventQuery{
+		SinceMS: sinceMS, UntilMS: untilMS, Decision: decision,
+		Code: strings.TrimSpace(q.Get("code")), Entry: strings.TrimSpace(q.Get("entry")),
+		Lane: strings.TrimSpace(q.Get("lane")), Repo: strings.TrimSpace(q.Get("repo")),
+		Ref: strings.TrimSpace(q.Get("ref")), Trace: strings.TrimSpace(q.Get("trace")),
+		Limit: limit,
+	})
+	if err != nil {
+		writeJSONStatus(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	if events == nil {
+		events = []credevents.Event{}
+	}
+	writeJSON(w, map[string]any{"ok": true, "db_path": st.Path(), "missing_db": false, "count": len(events), "events": events})
+}
+
 // handleCredsAudit serves GET /api/creds/audit: unified denial distribution and
 // renewal health from bridge.db (admin only; no credential values exist here).
 func (c *Collector) handleCredsAudit(w http.ResponseWriter, r *http.Request) {
@@ -163,9 +263,17 @@ func (c *Collector) handleCredsAudit(w http.ResponseWriter, r *http.Request) {
 	windowMS := queryWindowMS(r, "window_s", time.Hour)
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	st, err := credevents.Open(ctx, credevents.Options{Path: c.credsDBPath()})
+	st, missing, err := c.openCredsQueryStore(ctx)
 	if err != nil {
 		writeJSONStatus(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	if missing {
+		writeJSON(w, credevents.Overview{
+			OK: true, DBPath: c.credsDBPath(), GeneratedMS: nowMS,
+			Denials:  credevents.EmptyDenialStats(sinceMS, 0),
+			Renewals: credevents.RenewalHealth{NowMS: nowMS, WindowMS: windowMS, FailedRenewCodes: []credevents.Bucket{}},
+		})
 		return
 	}
 	defer st.Close()
@@ -184,20 +292,38 @@ func (c *Collector) handleCredsDenials(w http.ResponseWriter, r *http.Request) {
 	nowMS := time.Now().UTC().UnixMilli()
 	sinceMS := queryDurationMS(r, "since_s", 24*time.Hour, nowMS)
 	limit, _ := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("limit")))
+	q := r.URL.Query()
+	var untilMS int64
+	if raw := strings.TrimSpace(q.Get("until_ms")); raw != "" {
+		v, perr := strconv.ParseInt(raw, 10, 64)
+		if perr != nil || v < 0 {
+			writeJSONStatus(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad until_ms"})
+			return
+		}
+		untilMS = v
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	st, err := credevents.Open(ctx, credevents.Options{Path: c.credsDBPath()})
+	st, missing, err := c.openCredsQueryStore(ctx)
 	if err != nil {
 		writeJSONStatus(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	if missing {
+		writeJSON(w, map[string]any{"ok": true, "db_path": c.credsDBPath(), "missing_db": true, "denials": credevents.EmptyDenialStats(sinceMS, untilMS)})
 		return
 	}
 	defer st.Close()
-	d, err := st.DenialStats(ctx, sinceMS, limit)
+	d, err := st.DenialStatsFor(ctx, credevents.DenialQuery{
+		SinceMS: sinceMS, UntilMS: untilMS, RecentLimit: limit,
+		Lane: strings.TrimSpace(q.Get("lane")), Repo: strings.TrimSpace(q.Get("repo")),
+		Ref: strings.TrimSpace(q.Get("ref")), Entry: strings.TrimSpace(q.Get("entry")),
+	})
 	if err != nil {
 		writeJSONStatus(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	writeJSON(w, map[string]any{"ok": true, "db_path": st.Path(), "denials": d})
+	writeJSON(w, map[string]any{"ok": true, "db_path": st.Path(), "missing_db": false, "denials": d})
 }
 
 // handleCredsRenewals serves GET /api/creds/renewals (renewal health).
@@ -213,9 +339,13 @@ func (c *Collector) handleCredsRenewals(w http.ResponseWriter, r *http.Request) 
 	windowMS := queryWindowMS(r, "window_s", time.Hour)
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	st, err := credevents.Open(ctx, credevents.Options{Path: c.credsDBPath()})
+	st, missing, err := c.openCredsQueryStore(ctx)
 	if err != nil {
 		writeJSONStatus(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	if missing {
+		writeJSON(w, map[string]any{"ok": true, "db_path": c.credsDBPath(), "missing_db": true, "renewals": credevents.RenewalHealth{NowMS: nowMS, WindowMS: windowMS, FailedRenewCodes: []credevents.Bucket{}}})
 		return
 	}
 	defer st.Close()
@@ -224,7 +354,7 @@ func (c *Collector) handleCredsRenewals(w http.ResponseWriter, r *http.Request) 
 		writeJSONStatus(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	writeJSON(w, map[string]any{"ok": true, "db_path": st.Path(), "renewals": h})
+	writeJSON(w, map[string]any{"ok": true, "db_path": st.Path(), "missing_db": false, "renewals": h})
 }
 
 func queryWindowMS(r *http.Request, key string, def time.Duration) int64 {

@@ -1277,6 +1277,8 @@ func (c *Collector) Handler(authSpec string) http.Handler {
 			c.handleExecutorImport(w, r)
 		case strings.HasSuffix(p, "/api/agents"):
 			c.handleAgents(w, r)
+		case strings.HasSuffix(p, "/api/creds/events"):
+			c.handleCredsEvents(w, r)
 		case strings.HasSuffix(p, "/api/creds/audit"):
 			c.handleCredsAudit(w, r)
 		case strings.HasSuffix(p, "/api/creds/denials"):
