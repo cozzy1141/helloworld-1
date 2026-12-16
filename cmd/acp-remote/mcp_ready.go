@@ -41,6 +41,7 @@ import (
 	"time"
 
 	"github.com/stickland1101/bridge/internal/client"
+	"github.com/stickland1101/bridge/internal/sched"
 )
 
 // mcpInitializeRequest 是探活用的最小 initialize 请求；协议版本取广泛
@@ -513,6 +514,39 @@ func probeBridgeWrapper(ctx context.Context, run mcpExecFunc, srv mcpServerConfi
 		return &mcpProbeError{Server: name, Step: "wrapper", Err: fmt.Errorf("wrapper %s missing or not executable on executor (exit=%d); MCP tunnel install did not prepare it on this lease (check primary/fallback wrapper path under /work/.bridge/bin and /tmp/.bridge-mcp.secret)", cmd, code)}
 	}
 	return nil
+}
+
+// mcpTakeoverGate 是迁移/延迟绑定接管 session/load 前的最后一道门。
+//
+// 为什么不能只复用 mcpReadyGate：那一层对「mcpServers 为空」或「清单里
+// 没有 codeg-mcp 条目」直接放行（没有可探的 wrapper），于是迁移时即使
+// 目标租约没装 wrapper、或捕到的清单丢了 codeg-mcp，也会静默 session/load
+// 成功，恢复后的工具集只剩原生 server，lane_notify 消失、模型落回 bash。
+// 对声明了隧道（默认 -mcp-tunnel=true）的 Pi 会话，codeg-mcp 是 lane_notify
+// 的唯一提供方，必须在下发前确认条目仍在；条目在时再交给 mcpReadyGate 做
+// 目标租约上的存在性/可执行/initialize 探活。
+func (r *acpRunner) mcpTakeoverGate(raw []byte) error {
+	if mcpReadyGateDisabled() {
+		return nil
+	}
+	if r == nil {
+		return nil
+	}
+	if r.f == nil || !r.f.mcpTunnel || r.cfg == nil || sched.Class(r.cfg.agent) != "pi" {
+		return r.mcpReadyGate(raw)
+	}
+	servers := parseMCPServers(raw)
+	eff, _ := r.mcpWrapperEffective.Load().(string)
+	_, skipped := probeableMCPServers(servers, r.mcpCanonical, eff)
+	if len(skipped) == 0 {
+		err := fmt.Errorf("MCP tunnel wrapper (codeg-mcp) missing from takeover mcpServers (%d servers); refusing session/load without lane_notify provider", len(servers))
+		if r.logf != nil {
+			r.logf("MIGRATE-TAKEOVER-MCP-FAIL trace=%s %v", r.cfg.trace, err)
+		}
+		fmt.Fprintf(os.Stderr, "[acp-remote] MIGRATE-TAKEOVER-MCP-FAIL trace=%s %v\n", r.cfg.trace, err)
+		return err
+	}
+	return r.mcpReadyGate(raw)
 }
 
 // mcpReadyGate 在放行一行 session/new（新建）或 session/load（恢复）之前做就绪探活；无 MCP server、

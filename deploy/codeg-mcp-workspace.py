@@ -27,6 +27,7 @@
                      单测可指向伪造 proc 树）
   WORKSPACE_ALLOW_CONTROL_BASH=1 才暴露 workspace_control_bash
 """
+import errno
 import fcntl
 import json
 import os
@@ -1041,17 +1042,59 @@ def _extract_socket_path(argv):
 BROKER_TOOLS = frozenset({"check_user_feedback", "get_session_info"})
 
 
+def _broker_socket_state(socket_path):
+    """Classify a broker socket path without collapsing error causes.
+
+    Returns (state, detail):
+      "present" -- path resolves; the call may proceed.
+      "missing" -- ENOENT/ENOTDIR; fail soft with a clear unavailable
+                   status instead of letting os error 2 bubble.
+      "denied"  -- EACCES/EPERM; preserve it as a real permission error
+                   (never disguise it as a missing socket).
+      "error"   -- any other OSError; preserve the original detail.
+    """
+    try:
+        os.stat(socket_path)
+    except OSError as e:
+        if isinstance(e, PermissionError) or e.errno in (
+                errno.EACCES, errno.EPERM):
+            return "denied", str(e)
+        if e.errno in (errno.ENOENT, errno.ENOTDIR):
+            return "missing", str(e)
+        return "error", str(e)
+    return "present", ""
+
+
 def broker_unavailable(name, socket_path, diagnostic=""):
     """Clear local error for a broker tool whose socket is missing.
 
     Returns None when the call may proceed (tool is not a broker tool,
     no socket was configured, or the socket path exists at call time
     -- so a broker that comes back later recovers automatically).
+
+    Missing file/directory (ENOENT/ENOTDIR) degrades to an explicit
+    unavailable result rather than forwarding and bubbling os error 2.
+    Permission errors (EACCES/EPERM) stay permission errors: they are
+    surfaced with the original detail and never reported as "does not
+    exist".
     """
     if name not in BROKER_TOOLS or not socket_path:
         return None
-    if os.path.exists(socket_path):
+    state, stat_detail = _broker_socket_state(socket_path)
+    if state == "present":
         return None
+    if state == "denied":
+        return text_result(
+            "%s unavailable: cannot check broker socket %s: permission "
+            "denied (%s). Not treated as a missing socket; fix ownership/"
+            "permissions for the delegation socket so mcp-relay can "
+            "stat/connect, then retry."
+            % (name, socket_path, stat_detail), True)
+    if state == "error":
+        return text_result(
+            "%s unavailable: cannot check broker socket %s: %s. "
+            "Original filesystem error preserved; fix it, then retry."
+            % (name, socket_path, stat_detail), True)
     detail = (": %s" % diagnostic) if diagnostic else ""
     return text_result(
         "%s unavailable: broker socket unavailable: %s does not exist "
