@@ -301,15 +301,22 @@ func TestSanitizeNoneThinkingLevelMap(t *testing.T) {
       "models": [
         {"id": "muse-ember-1.1-free", "reasoning": true, "contextWindow": 256000,
          "thinkingLevelMap": {"off": "none", "xhigh": "xhigh", "max": "max"},
-         "samplingParams": {"reasoning_effort": "none", "temperature": 0.5}},
+         "samplingParams": {"reasoning_effort": "none", "reasoningEffort": "none", "reasoning": {"effort": "none"}, "temperature": 0.5}},
         {"id": "deepseek-v4.1-flash", "reasoning": true,
          "thinkingLevelMap": {"off": "none", "max": "max"}},
+        {"id": "gpt-5.6-free", "reasoning": true},
+        {"id": "deepseek-v4.1-pro", "reasoning": true,
+         "thinkingLevelMap": {"xhigh": "xhigh", "max": "max"}},
         {"id": "hy-4-flash", "reasoning": false,
          "thinkingLevelMap": {"max": null, "off": "None", "xhigh": null}},
+        {"id": "hy-4-flash-pro", "reasoning": false,
+         "thinkingLevelMap": {"max": "max"}},
         {"id": "subq-savant-1.4-free"}
       ],
       "modelOverrides": {
-        "some-model": {"thinkingLevelMap": {"off": " none "}}
+        "some-model": {"thinkingLevelMap": {"off": " none "}},
+        "gpt-override": {"reasoning": true},
+        "low-model": {"thinkingLevelMap": {"off": "minimal", "max": "max"}}
       }
     }
   }
@@ -362,8 +369,44 @@ func TestSanitizeNoneThinkingLevelMap(t *testing.T) {
 	if _, present := ember.SamplingParams["reasoning_effort"]; present {
 		t.Fatalf("samplingParams.reasoning_effort=none 应删除: %v", ember.SamplingParams)
 	}
+	if _, present := ember.SamplingParams["reasoningEffort"]; present {
+		t.Fatalf("samplingParams.reasoningEffort=none 应删除: %v", ember.SamplingParams)
+	}
+	if rm, ok := ember.SamplingParams["reasoning"].(map[string]any); ok {
+		if _, present := rm["effort"]; present {
+			t.Fatalf("samplingParams.reasoning.effort=none 应删除: %v", rm)
+		}
+	}
+	if ember.SamplingParams["temperature"] != 0.5 {
+		t.Fatalf("无关 samplingParams 被误伤: %v", ember.SamplingParams)
+	}
+	// reasoning 模型缺 map / 缺 off 键：pi 在 responses/openrouter 格式下会用
+	// `off ?? "none"` 自行合成 effort=none，必须补 off=null（max 不变）。
+	for _, id := range []string{"gpt-5.6-free", "deepseek-v4.1-pro", "hy-4-flash-pro"} {
+		m := p.Models[byID[id]]
+		if v, present := m.ThinkingLevelMap["off"]; !present || v != nil {
+			t.Fatalf("模型 %s off 应补为 null: present=%v v=%v map=%v", id, present, v, m.ThinkingLevelMap)
+		}
+	}
+	if v := p.Models[byID["deepseek-v4.1-pro"]].ThinkingLevelMap["max"]; v == nil || *v != "max" {
+		t.Fatalf("deepseek-v4.1-pro max 被改动: %v", v)
+	}
+	if v := p.Models[byID["hy-4-flash-pro"]].ThinkingLevelMap["max"]; v == nil || *v != "max" {
+		t.Fatalf("hy-4-flash-pro max 被改动: %v", v)
+	}
+	// 非 reasoning 且无 map：原样不动，不无谓注入。
+	if m := p.Models[byID["subq-savant-1.4-free"]]; len(m.ThinkingLevelMap) != 0 {
+		t.Fatalf("subq 无 map 条目不应被注入: %v", m.ThinkingLevelMap)
+	}
 	if ov := p.ModelOverrides["some-model"].ThinkingLevelMap["off"]; ov != nil {
 		t.Fatalf("modelOverrides off 应为 null: %v", ov)
+	}
+	if ov, present := p.ModelOverrides["gpt-override"].ThinkingLevelMap["off"]; !present || ov != nil {
+		t.Fatalf("modelOverrides reasoning 条目 off 应补 null: present=%v", present)
+	}
+	// 显式低档 off 映射（非 none）尊重不改。
+	if ov := p.ModelOverrides["low-model"].ThinkingLevelMap["off"]; ov == nil || *ov != "minimal" {
+		t.Fatalf("modelOverrides 显式 off=minimal 不应被改: %v", ov)
 	}
 	// 幂等：再钳一次不改。
 	again, ok := SanitizeNoneThinkingLevelMap(got)
@@ -388,7 +431,7 @@ func TestSyncSanitizesNoneThinkingLevelMap(t *testing.T) {
 	c, root, agentDir := testEnv(t)
 	ctx := context.Background()
 	remoteDir := filepath.Join(root, ".pi", "agent")
-	fixture := []byte(`{"providers":{"gptload":{"models":[{"id":"muse-ember-1.1-free","reasoning":true,"thinkingLevelMap":{"off":"none","max":"max"}}]}}}`)
+	fixture := []byte(`{"providers":{"gptload":{"models":[{"id":"muse-ember-1.1-free","reasoning":true,"thinkingLevelMap":{"off":"none","max":"max"}},{"id":"deepseek-v4.1-flash","reasoning":true},{"id":"gpt-5.6-free","reasoning":true,"thinkingLevelMap":{"max":"max"}},{"id":"hy-4-flash","reasoning":false,"thinkingLevelMap":{"off":"None","max":"max"}}]}}}`)
 	if err := os.WriteFile(filepath.Join(agentDir, "models.json"), fixture, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -405,6 +448,7 @@ func TestSyncSanitizesNoneThinkingLevelMap(t *testing.T) {
 	var doc struct {
 		Providers map[string]struct {
 			Models []struct {
+				ID               string             `json:"id"`
 				ThinkingLevelMap map[string]*string `json:"thinkingLevelMap"`
 			} `json:"models"`
 		} `json:"providers"`
@@ -412,8 +456,15 @@ func TestSyncSanitizesNoneThinkingLevelMap(t *testing.T) {
 	if err := json.Unmarshal(got, &doc); err != nil {
 		t.Fatalf("远端 models.json 不是合法 JSON: %v", err)
 	}
-	if v, present := doc.Providers["gptload"].Models[0].ThinkingLevelMap["off"]; !present || v != nil {
-		t.Fatalf("远端 off 应为 null: present=%v", present)
+	for _, m := range doc.Providers["gptload"].Models {
+		if v, present := m.ThinkingLevelMap["off"]; !present || v != nil {
+			t.Fatalf("远端模型 %s off 应为 null(present): present=%v map=%v", m.ID, present, m.ThinkingLevelMap)
+		}
+		if _, hasMax := m.ThinkingLevelMap["max"]; hasMax {
+			if v := m.ThinkingLevelMap["max"]; v == nil || *v != "max" {
+				t.Fatalf("远端 max 映射被改动: %v", m.ThinkingLevelMap)
+			}
+		}
 	}
 	before := len(logs)
 	Sync(ctx, c, remoteDir, logf)
