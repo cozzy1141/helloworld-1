@@ -10,7 +10,7 @@ package main
 // 的分支，只能按 15s recheck 空转，并在 now+recheck>deadline 时把
 // 「1s 后就解冻」的候选判耗尽。固定 5s 余量同样会把秒级冷却挡在门外。
 //
-// 本组测试模拟预检过滤（冷却中返回 nil、解冻后返回目标），覆盖：
+// 本组测试覆盖真实预检和显式候选的冷却等待：
 //   1. 1s cooldown 场景（recheck 大于剩余预算也不能直接判耗尽）；
 //   2. 全冷却时等最短冷却解冻后成功（不长睡、不烧租约名额）；
 //   3. 预算边缘（剩 3s、冷却 1s）仍等解冻重试；
@@ -25,38 +25,33 @@ import (
 	"github.com/stickland1101/bridge/internal/sched"
 )
 
-// preflightLikeAdmit 模拟线上预检：健康冷却中的候选不在返回列表里。
-func preflightLikeAdmit(r *acpRunner, targets []preflight.Target) func(preflight.Options) []preflight.Target {
-	return func(preflight.Options) []preflight.Target {
-		now := time.Now()
-		var out []preflight.Target
-		for _, t := range targets {
-			if r.migrationCooldownLeft(t, now) > 0 {
-				continue
-			}
-			out = append(out, t)
-		}
-		return out
-	}
+// Keep test candidates explicit even when cooling. Production gets exact
+// candidate cooldowns from the preflight plan, not a global health scan.
+func fixtureAdmit(targets ...preflight.Target) func(preflight.Options) []preflight.Target {
+	return func(preflight.Options) []preflight.Target { return targets }
 }
 
 // 1s cooldown + recheck(15s) 大于剩余预算：必须等 1s 解冻后选中，
 // 不得像旧代码那样因 now+recheck>deadline 立即判 no_alternative_lease。
 func TestMigCool1sCooldownNearRecheckEdgeWaitedNotExhausted(t *testing.T) {
-	r, lg := coolingRunner(t, map[string]time.Duration{"colab-g": 1 * time.Second})
-	target := migrateTargetFixture("colab-g", sched.ColabLease{Status: "active"}, "http://127.0.0.1:1")
-	r.admitFn = preflightLikeAdmit(r, []preflight.Target{target})
-	ledger := newMigrationLedger(time.Now(), migrationConfig{total: 5 * time.Second, maxLeases: 3, leaseRetries: 3})
-	start := time.Now()
-	got, ok, why := r.migrationTargetLedger(time.Now().Add(5*time.Second), &migrationTried{}, 15*time.Second, ledger)
-	elapsed := time.Since(start)
-	if !ok || got.Backend.Name != "colab-g" {
-		t.Fatalf("1s 冷却解冻后应选中 colab-g，得到 ok=%v got=%+v why=%s elapsed=%s", ok, got, why, elapsed)
+	c := newVClock()
+	r, _, _ := migrationPoolRunner(t, "colab", c.now(), "colab-g")
+	r.nowFn, r.sleepFn = c.now, c.sleep
+	lg := &logRecorder{}
+	r.logf = lg.logf
+	if err := r.mgr.Colab.NoteFailure("colab-g", "cooling", c.now(), 1, 1); err != nil {
+		t.Fatal(err)
 	}
-	if elapsed < 400*time.Millisecond || elapsed > 4*time.Second {
-		t.Fatalf("应等约 1s 冷却而非立刻选中或耗尽，耗时 %s", elapsed)
+	ledger := newMigrationLedger(c.now(), migrationConfig{total: 3 * time.Second, maxLeases: 3, leaseRetries: 3})
+	got, ok, why := r.migrationTargetLedger(ledger.deadline, &migrationTried{}, 15*time.Second, ledger)
+	r.inflight.holdTarget(got)
+	if !ok || got.Lease.Backend != "colab-g" || got.Inflight != "colab-g" {
+		t.Fatalf("1s 冷却解冻后应选中并认领 colab-g，得到 ok=%v got=%+v why=%s", ok, got, why)
 	}
-	if ledger.cooldownWaits == 0 || ledger.attempts != 0 {
+	if elapsed := c.waited(); elapsed != time.Second {
+		t.Fatalf("应等到 1s 的解冻点，耗时 %s", elapsed)
+	}
+	if ledger.cooldownWaits != 1 || ledger.attempts != 0 {
 		t.Fatalf("冷却等待不得烧租约名额: %+v", ledger)
 	}
 	if !lg.has("MIGRATE-COOLDOWN-WAIT") || !lg.has("colab-g") || !lg.has("cooldown") {
@@ -73,7 +68,7 @@ func TestMigCoolAllCoolingWaitsShortestThenSucceeds(t *testing.T) {
 	})
 	a := migrateTargetFixture("colab-a", sched.ColabLease{Status: "active"}, "http://127.0.0.1:1")
 	b := migrateTargetFixture("colab-b", sched.ColabLease{Status: "active"}, "http://127.0.0.1:2")
-	r.admitFn = preflightLikeAdmit(r, []preflight.Target{a, b})
+	r.admitFn = fixtureAdmit(a, b)
 	ledger := newMigrationLedger(time.Now(), migrationConfig{total: 10 * time.Second, maxLeases: 3, leaseRetries: 3})
 	start := time.Now()
 	got, ok, why := r.migrationTargetLedger(time.Now().Add(9*time.Second), &migrationTried{}, 15*time.Second, ledger)
@@ -97,7 +92,7 @@ func TestMigCoolAllCoolingWaitsShortestThenSucceeds(t *testing.T) {
 func TestMigCool1sCooldownAtBudgetEdgeWaited(t *testing.T) {
 	r, _ := coolingRunner(t, map[string]time.Duration{"colab-g": 1 * time.Second})
 	target := migrateTargetFixture("colab-g", sched.ColabLease{Status: "active"}, "http://127.0.0.1:1")
-	r.admitFn = preflightLikeAdmit(r, []preflight.Target{target})
+	r.admitFn = fixtureAdmit(target)
 	ledger := newMigrationLedger(time.Now(), migrationConfig{total: 3 * time.Second, maxLeases: 3, leaseRetries: 3})
 	got, ok, why := r.migrationTargetLedger(time.Now().Add(3*time.Second), &migrationTried{}, 15*time.Second, ledger)
 	if !ok || got.Backend.Name != "colab-g" {
@@ -133,7 +128,7 @@ func TestMigCoolTrueNoCandidateTerminatesByBudget(t *testing.T) {
 func TestMigCoolCooldownBeyondBudgetTerminatesWithDetail(t *testing.T) {
 	r, _ := coolingRunner(t, map[string]time.Duration{"colab-x": 60 * time.Second})
 	target := migrateTargetFixture("colab-x", sched.ColabLease{Status: "active"}, "http://127.0.0.1:1")
-	r.admitFn = preflightLikeAdmit(r, []preflight.Target{target})
+	r.admitFn = fixtureAdmit(target)
 	start := time.Now()
 	_, ok, why := r.migrationTargetLedger(time.Now().Add(500*time.Millisecond), &migrationTried{}, 50*time.Millisecond, nil)
 	elapsed := time.Since(start)
@@ -148,17 +143,12 @@ func TestMigCoolCooldownBeyondBudgetTerminatesWithDetail(t *testing.T) {
 	}
 }
 
-// 余量缩放 + 拒绝文案解析的纯逻辑钉子。
+// 余量缩放的纯逻辑钉子。
 func TestMigCoolReserveScalesForSecondLevelCooldown(t *testing.T) {
 	if got := cooldownReserve(1 * time.Second); got != 1*time.Second {
 		t.Fatalf("1s 冷却余量应缩放为 1s，得到 %s", got)
 	}
 	if got := cooldownReserve(30 * time.Second); got != minCooldownMargin {
 		t.Fatalf("长冷却余量应保持 %s，得到 %s", minCooldownMargin, got)
-	}
-	now := time.Now()
-	text := "colab-a cooldown: 2m left; colab-g cooldown: 1s left; colab-c cooldown 2h05m left"
-	if got := shortestCooldownInText(text, now); got != 1*time.Second {
-		t.Fatalf("应解析出最短剩余冷却 1s，得到 %s（text=%q）", got, text)
 	}
 }

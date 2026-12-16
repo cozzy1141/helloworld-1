@@ -23,7 +23,7 @@ func TestMigCoolSourceCooldownDoesNotDriveWait(t *testing.T) {
 	c := newVClock()
 	r, _ := vclockRunner(t, c, map[string]time.Duration{"colab-src": 9*time.Minute + 50*time.Second})
 	source := migrateTargetFixture("colab-src", sched.ColabLease{Status: "active"}, "http://127.0.0.1:1")
-	r.admitFn = func(preflight.Options) []preflight.Target { return nil }
+	r.admitFn = fixtureAdmit(source)
 
 	cfg := migrationConfig{total: 10 * time.Minute, maxLeases: 3, leaseRetries: 3, recheck: 15 * time.Second}
 	start := c.now()
@@ -75,7 +75,7 @@ func TestMigCoolRollingCooldownStopsBeforeEatingBudget(t *testing.T) {
 		"colab-h": 9*time.Minute + 50*time.Second,
 		"colab-x": 2 * time.Second,
 	})
-	r.admitFn = func(preflight.Options) []preflight.Target { return nil }
+	r.admitFn = fixtureAdmit(migrateTargetFixture("colab-x", sched.ColabLease{Status: "active"}, "http://127.0.0.1:1"))
 	// 模拟另一个失败会话每次等待都把 colab-x 的冷却又推后 2s。
 	r.sleepFn = func(d time.Duration) bool {
 		if !c.sleep(d) {

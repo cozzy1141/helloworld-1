@@ -469,7 +469,7 @@ func TestMigrateSessionBudgetExhaustedIsFatal(t *testing.T) {
 	r.ctx = context.Background()
 	r.admitFn = func(preflight.Options) []preflight.Target { return nil }
 	deadline := time.Now().Add(3 * time.Second)
-	_, _, fatal := r.migrateSession(nil, sessionclient.Result{
+	_, _, _, fatal := r.migrateSession(nil, sessionclient.Result{
 		Reason: "abnormal close (1006)", ErrorCode: "transport_abnormal_close", Migratable: true,
 	}, twoTargets(), 0)
 	if fatal == nil || fatal.action != stepFatal {

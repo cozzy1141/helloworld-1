@@ -294,12 +294,12 @@ var (
 )
 
 // 扩容 B（12-04 证据）：两类「上游明确不让继续」的失败——freeblock 通知与
-// billing 类 401/402/403。它们以前都会被归成「不可重试」然后静默放行，
+// billing 类 401/402 或明确的计费/配额失败。它们以前都会被归成「不可重试」然后静默放行，
 // codeg 只看到 turn 正常结束（end_turn/empty），会话就死了。
 const (
 	// ProviderFatalFreeblock：网关 freeblock 通知（HTTP 200 正常返回）。
 	ProviderFatalFreeblock = "provider_freeblock"
-	// ProviderFatalBilling：计费/凭据/权限类确定性失败（401/402/403）。
+	// ProviderFatalBilling：上游鉴权或计费/配额类确定性失败。
 	ProviderFatalBilling = "provider_billing_blocked"
 )
 
@@ -309,12 +309,13 @@ var (
 	//   - model=notice（通知型号，不是真模型）；
 	//   - 正文「当前客户端不支持…」。
 	freeblockNoticeRe = regexp.MustCompile(`(?i)chatcmpl-freeblock|"model"\s*:\s*"notice"|当前客户端不支持`)
-	// billingStatusRe：错误形状下的 401/402/403（计费/凭据/权限类）。只在
-	// 「像错误」的上下文里认：API Error: 前缀、status/status_code=、或状态码
-	// 后紧跟标准原因词，避开正常回复里讨论 HTTP 403 的误判。
-	billingStatusRe = regexp.MustCompile(`(?i)(?:api\s+error\s*:\s*|status(?:_code)?["']?\s*[:=]\s*)(401|402|403)\b|\b(401|402|403)\s+(?:unauthorized|payment\s+required|forbidden)\b`)
-	// billingKeywordRe：不带状态码的计费/配额类确定性失败语义。
-	billingKeywordRe = regexp.MustCompile(`(?i)insufficient[_-]?quota|insufficient[_-]?credits?|payment\s+required|\bbilling\b[^.\n]{0,40}\b(?:required|blocked|disabled|error|failed|issue|exhausted)\b`)
+	// An HTTP 403 is not billing evidence. Some providers use it for quota
+	// failures, but it is also the credential broker's authorization response.
+	billingStatusRe    = regexp.MustCompile(`(?i)(?:api\s+error\s*:\s*|status(?:_code)?["']?\s*[:=]\s*)(401|402)\b|\b(?:401\s+unauthorized|402\s+payment\s+required)\b`)
+	billingKeywordRe   = regexp.MustCompile(`(?i)insufficient[_-]?quota|insufficient[_-]?credits?|payment\s+required|\bbilling\b[^.\n]{0,40}\b(?:required|blocked|disabled|error|failed|issue|exhausted)\b`)
+	repoNotAllowedRe   = regexp.MustCompile(`(?i)\brepo[-_]not[-_]allowed\b`)
+	forbiddenStatusRe  = regexp.MustCompile(`\b403\b`)
+	permissionDeniedRe = regexp.MustCompile(`(?i)\b(?:(?:permission|access)[_ -]denied|insufficient[_ -](?:permissions?|scope)|not[_ -]authorized|scope[_ -]exceeded|protected[_ -]ref)\b`)
 )
 
 // ClassifyProviderFatal 判断一段文本是否属于「可见 fatal」类上游失败，返回
@@ -327,7 +328,13 @@ func ClassifyProviderFatal(text string) (string, bool) {
 	if freeblockNoticeRe.MatchString(text) {
 		return ProviderFatalFreeblock, true
 	}
-	if billingStatusRe.MatchString(text) || billingKeywordRe.MatchString(text) {
+	if billingStatusRe.MatchString(text) {
+		return ProviderFatalBilling, true
+	}
+	// A permission denial can mention billing (e.g. denied access to billing
+	// settings). Keep the original error instead of synthesizing a fatal notice.
+	if billingKeywordRe.MatchString(text) && !repoNotAllowedRe.MatchString(text) &&
+		!(forbiddenStatusRe.MatchString(text) && permissionDeniedRe.MatchString(text)) {
 		return ProviderFatalBilling, true
 	}
 	return "", false
@@ -340,7 +347,7 @@ func providerFatalNotice(sessionID, code string) []byte {
 	case ProviderFatalFreeblock:
 		reason = "上游网关 freeblock（HTTP 200 通知：model=notice / chatcmpl-freeblock / 当前客户端不支持），本回合无法继续；请更换模型或升级客户端后重发"
 	case ProviderFatalBilling:
-		reason = "上游计费/凭据/权限类失败（401/402/403），自动重试无意义且可能继续扣费；请检查凭据、余额或配额后重发"
+		reason = "上游鉴权或计费/配额失败，自动重试无意义且可能继续扣费；请检查凭据、余额或配额后重发"
 	}
 	return AgentMessageChunk(sessionID, fmt.Sprintf("会话中断 (error_code=%s): %s", code, reason))
 }
@@ -1121,7 +1128,7 @@ func (t *TurnRetrier) surfaceProviderFatalDisabled(line []byte) []byte {
 }
 
 // detectProviderFatalLocked 识别这一行是否带「可见 fatal」信号（扩容 B）：
-// freeblock 通知或 billing 类 401/402/403。首次命中时返回要写给 codeg 的
+// freeblock 通知或鉴权/计费/配额失败。首次命中时返回要写给 codeg 的
 // 可见错误文本（可能带上已扣住的响应，避免 codeg 等不到响应）并在内部
 // 停掉重试循环；其余情况返回 nil。调用方持有 t.mu。
 func (t *TurnRetrier) detectProviderFatalLocked(raw []byte, text string) []byte {

@@ -523,12 +523,12 @@ type migrationFixture struct {
 
 func newMigrationFixture(t *testing.T, adapter string) *migrationFixture {
 	t.Helper()
-	return newMigrationFixtureWithTargets(t, adapter, func(b *fakeLease) []preflight.Target {
+	return newMigrationFixtureWithTargets(t, adapter, nil, func(b *fakeLease) []preflight.Target {
 		return []preflight.Target{b.target}
 	})
 }
 
-func newMigrationFixtureWithTargets(t *testing.T, adapter string, targets func(*fakeLease) []preflight.Target) *migrationFixture {
+func newMigrationFixtureWithTargets(t *testing.T, adapter string, mgr *sched.Manager, targets func(*fakeLease) []preflight.Target) *migrationFixture {
 	t.Helper()
 	t.Setenv("BRIDGE_SESSION_MIGRATE", "1")
 	t.Setenv("BRIDGE_ABNORMAL_CLOSE_RETRIES", "0")
@@ -553,7 +553,7 @@ func newMigrationFixtureWithTargets(t *testing.T, adapter string, targets func(*
 		remoteCwd: remote, localCwd: local, estMB: 200,
 	}
 	f := &acpFlags{adapter: adapter, syncMode: "none", verbose: false}
-	r := newAcpRunner(f, cfg, nil, nil, time.Time{}, nil)
+	r := newAcpRunner(f, cfg, mgr, nil, time.Time{}, nil)
 	lg := &logRecorder{}
 	r.logf = lg.logf
 	out := &streamSink{}
@@ -686,10 +686,15 @@ func TestMigrationGetsFreshBudgetAfterSecondLeaseDies(t *testing.T) {
 			t.Fatalf("BRIDGE_TEST_MIGRATION_UPTIME must exceed 10m: %q", value)
 		}
 	}
-	var leaseC *fakeLease
-	fx := newMigrationFixtureWithTargets(t, adapterScript(t, t.TempDir()), func(b *fakeLease) []preflight.Target {
-		leaseC = newFakeLease(t, "lease-c", filepath.Dir(b.home))
-		return []preflight.Target{b.target, leaseC.target}
+	mgr := inflightTestManager(t)
+	if err := mgr.Colab.NoteFailure("lease-c", "previous disconnect", time.Now(), 2, 300); err != nil {
+		t.Fatal(err)
+	}
+	fx := newMigrationFixtureWithTargets(t, adapterScript(t, t.TempDir()), mgr, func(b *fakeLease) []preflight.Target {
+		leaseC := newFakeLease(t, "lease-c", filepath.Dir(b.home))
+		bTarget, cTarget := b.target, leaseC.target
+		bTarget.Backend.Name, cTarget.Backend.Name = "colab", "colab"
+		return []preflight.Target{bTarget, cTarget}
 	})
 	t.Cleanup(func() { _ = fx.inW.Close() })
 	sid := "sid-resume"
@@ -720,6 +725,11 @@ func TestMigrationGetsFreshBudgetAfterSecondLeaseDies(t *testing.T) {
 	case <-fx.done:
 	case <-time.After(10 * time.Second):
 		t.Fatal("runner did not exit after stdin closed")
+	}
+	h := readColabHealth(t, mgr.Colab.HealthPath)
+	if h["lease-a"].ConsecutiveFailures != 1 || h["lease-b"].ConsecutiveFailures != 1 ||
+		h["colab"].ConsecutiveFailures != 0 || h["lease-c"].ConsecutiveFailures != 0 {
+		t.Fatalf("account for each interrupted lease once and settle only the final lease: %+v", h)
 	}
 }
 

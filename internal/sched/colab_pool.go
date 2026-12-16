@@ -552,6 +552,7 @@ type poolOutcome struct {
 	admitted   []poolScored
 	rejects    []string
 	rejectCode string
+	cooldowns  map[string]int64
 	// pinNote 是 PIN-1 pin 判定记录（strict 过滤/代次失效/prefer 降级/probe
 	// 观测），由调用方打日志；不参与准入与排序。
 	pinNote string
@@ -583,9 +584,10 @@ func (o poolOutcome) rejection(n int) ColabAdmission {
 		reason = o.pinNote + "；" + reason
 	}
 	return ColabAdmission{
-		Admitted: false,
-		Reason:   reason,
-		Code:     code,
+		Admitted:      false,
+		Reason:        reason,
+		Code:          code,
+		PoolCooldowns: o.cooldowns,
 	}
 }
 
@@ -694,6 +696,12 @@ func (m *Manager) poolDecidePinMem(cands []Candidate, inflight map[string]int, r
 		adm := m.colabAdmissionMem(adj, now, sessionSlots, estMB, rmb)
 		if !adm.Admitted {
 			out.rejects = append(out.rejects, fmt.Sprintf("%s: %s", c.Name, adm.Reason))
+			if adm.CooldownUntil > 0 {
+				if out.cooldowns == nil {
+					out.cooldowns = make(map[string]int64)
+				}
+				out.cooldowns[adm.Lease.Backend] = adm.CooldownUntil
+			}
 			if out.rejectCode == "" && adm.Code != "" {
 				out.rejectCode = adm.Code
 			}

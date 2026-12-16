@@ -113,13 +113,7 @@ func TestMigCoolAttempts0TraceWaitsOutCooldownThenSelects(t *testing.T) {
 	r, lg := vclockRunner(t, c, map[string]time.Duration{"colab-h": cool})
 	target := migrateTargetFixture("colab-h", sched.ColabLease{Status: "active"}, "http://127.0.0.1:1")
 
-	// 线上预检会把冷却中的候选直接过滤掉：targets 为空，只剩健康账本。
-	r.admitFn = func(preflight.Options) []preflight.Target {
-		if r.migrationCooldownLeft(target, r.migrationNow()) > 0 {
-			return nil
-		}
-		return []preflight.Target{target}
-	}
+	r.admitFn = fixtureAdmit(target)
 	cfg := migrationConfig{total: 10 * time.Minute, maxLeases: 3, leaseRetries: 3, recheck: 15 * time.Second}
 	start := c.now()
 	ledger := newMigrationLedger(start, cfg)
@@ -155,12 +149,7 @@ func TestMigCoolSingleWaitNeverExceedsChunkCap(t *testing.T) {
 	c := newVClock()
 	r, _ := vclockRunner(t, c, map[string]time.Duration{"colab-h": 9*time.Minute + 50*time.Second})
 	target := migrateTargetFixture("colab-h", sched.ColabLease{Status: "active"}, "http://127.0.0.1:1")
-	r.admitFn = func(preflight.Options) []preflight.Target {
-		if r.migrationCooldownLeft(target, r.migrationNow()) > 0 {
-			return nil
-		}
-		return []preflight.Target{target}
-	}
+	r.admitFn = fixtureAdmit(target)
 	cfg := migrationConfig{total: 10 * time.Minute, maxLeases: 3, leaseRetries: 3, recheck: 15 * time.Second}
 	start := c.now()
 	ledger := newMigrationLedger(start, cfg)
@@ -181,7 +170,7 @@ func TestMigCoolFutileWaitFailsFastWithoutEatingBudget(t *testing.T) {
 	c := newVClock()
 	cool := 9*time.Minute + 59*time.Second + 500*time.Millisecond
 	r, _ := vclockRunner(t, c, map[string]time.Duration{"colab-h": cool})
-	r.admitFn = func(preflight.Options) []preflight.Target { return nil }
+	r.admitFn = fixtureAdmit(migrateTargetFixture("colab-h", sched.ColabLease{Status: "active"}, "http://127.0.0.1:1"))
 	cfg := migrationConfig{total: 10 * time.Minute, maxLeases: 3, leaseRetries: 3, recheck: 15 * time.Second}
 	start := c.now()
 	ledger := newMigrationLedger(start, cfg)
@@ -209,12 +198,7 @@ func TestMigCoolWaitJustFitsReserveStillWaits(t *testing.T) {
 	c := newVClock()
 	r, _ := vclockRunner(t, c, map[string]time.Duration{"colab-h": 9*time.Minute + 55*time.Second})
 	target := migrateTargetFixture("colab-h", sched.ColabLease{Status: "active"}, "http://127.0.0.1:1")
-	r.admitFn = func(preflight.Options) []preflight.Target {
-		if r.migrationCooldownLeft(target, r.migrationNow()) > 0 {
-			return nil
-		}
-		return []preflight.Target{target}
-	}
+	r.admitFn = fixtureAdmit(target)
 	cfg := migrationConfig{total: 10 * time.Minute, maxLeases: 3, leaseRetries: 3, recheck: 15 * time.Second}
 	start := c.now()
 	ledger := newMigrationLedger(start, cfg)

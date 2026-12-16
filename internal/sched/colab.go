@@ -473,6 +473,12 @@ type ColabAdmission struct {
 	Lease   ColabLease
 	Drain   ColabControl
 	Health  ColabHealth
+	// CooldownUntil is the exact thaw time (Unix seconds) when cooldown
+	// is the only gate blocking this candidate.
+	CooldownUntil int64
+	// PoolCooldowns holds those thaw times by concrete lease when no lease
+	// in the pool can be admitted.
+	PoolCooldowns map[string]int64
 	// —— MEM-1 投影准入的结构化字段（判定日志与验收对账用） ——
 	MemEstMB       int64 // 本次会话采用的 est（画像 p90 与声明值取大）
 	MemReservedMB  int64 // 该后端在途预留的 est_mb 合计
@@ -650,13 +656,18 @@ func (m *Manager) colabAdmissionMem(c Candidate, now time.Time, sessionSlots boo
 		ctl = m.Colab.Control[c.Name]
 		health = m.Colab.Health[c.Name]
 		// 通用类别名（colab）上的候选可能实际落到具名租约（colab-a）：
-		// 隔离记在真实租约名下，只合并隔离字段，冷却/失败计数仍以
-		// 候选名为准（PENDING_EDITS 的设计）。
+		// 合并真实租约的隔离字段；冷却在最终确定落点后单独检查。
 		mergeCheckoutQuarantine(&health, m.Colab.Health[lease.Backend])
 	}
 	adm := ColabAdmission{Lease: lease, Drain: ctl, Health: health, RemainingS: -1}
+	var cooldownReason string
 	reject := func(code, reason string) ColabAdmission {
 		adm.Admitted = false
+		// Keep cooldown's rejection precedence, but only publish a thaw time
+		// if the other gates pass as well.
+		if cooldownReason != "" {
+			code, reason = WaitReasonCooldown, cooldownReason
+		}
 		adm.Code = code
 		adm.Reason = reason
 		return adm
@@ -793,8 +804,13 @@ func (m *Manager) colabAdmissionMem(c Candidate, now time.Time, sessionSlots boo
 		return reject(WaitReasonCheckoutNotReady, reason)
 	}
 
-	if health.CooldownUntil > now.Unix() {
-		return reject(WaitReasonCooldown, label+" cooldown: "+shortDuration(health.CooldownUntil-now.Unix())+" left")
+	// A proxy row can serve a different, concrete lease. Also honor failures
+	// recorded under that lease's name, not just those under the routing row.
+	if m.Colab != nil && lease.Backend != c.Name {
+		adm.Health.CooldownUntil = max(adm.Health.CooldownUntil, m.Colab.Health[lease.Backend].CooldownUntil)
+	}
+	if until := adm.Health.CooldownUntil; until > now.Unix() {
+		cooldownReason = label + " cooldown: " + shortDuration(until-now.Unix()) + " left"
 	}
 
 	if sessionSlots && c.MaxSessions > 0 {
@@ -820,19 +836,24 @@ func (m *Manager) colabAdmissionMem(c Candidate, now time.Time, sessionSlots boo
 		limit := int64(float64(c.MemTotalMB) * pol.MaxMemUsedPct / 100)
 		adm.MemEstMB, adm.MemReservedMB = estMB, reservedMB
 		adm.MemProjectedMB, adm.MemLimitMB = projected, limit
+		if cooldownReason == "" {
+			logMemAdmit(c.Name, label, projected <= limit, used, reservedMB, estMB, projected, limit, c.MemTotalMB, pol.MaxMemUsedPct)
+		}
 		if projected > limit {
-			logMemAdmit(c.Name, label, false, used, reservedMB, estMB, projected, limit, c.MemTotalMB, pol.MaxMemUsedPct)
 			return reject(WaitReasonResourcePressureMem, fmt.Sprintf(
 				"%s memory projected %dMB (used %d + reserved %d + est %d) > limit %dMB (%.0f%% of %dMB)",
 				label, projected, used, reservedMB, estMB, limit, pol.MaxMemUsedPct, c.MemTotalMB))
 		}
-		logMemAdmit(c.Name, label, true, used, reservedMB, estMB, projected, limit, c.MemTotalMB, pol.MaxMemUsedPct)
 	}
 	if c.CPU > 0 && c.Load1 > float64(c.CPU)*pol.MaxLoadPerCPU {
 		return reject(WaitReasonResourcePressureCPU, fmt.Sprintf("%s load %.2f > %.2f", label, c.Load1,
 			float64(c.CPU)*pol.MaxLoadPerCPU))
 	}
 
+	if cooldownReason != "" {
+		adm.CooldownUntil = adm.Health.CooldownUntil
+		return reject(WaitReasonCooldown, cooldownReason)
+	}
 	adm.Admitted = true
 	adm.Code = WaitReasonOK
 	switch {

@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/stickland1101/bridge/internal/client"
+	"github.com/stickland1101/bridge/internal/preflight"
 	"github.com/stickland1101/bridge/internal/sched"
 	"github.com/stickland1101/bridge/internal/tasklog"
 )
@@ -42,6 +44,10 @@ func readColabHealth(t *testing.T, path string) map[string]sched.ColabHealth {
 	return f.Backends
 }
 
+func stepTarget(name string) preflight.Target {
+	return preflight.Target{Backend: client.Backend{Name: name}}
+}
+
 // adapter 缺失 / 清单未声明属于工件类错误，不能把整个 Colab 后端指数冷却：
 // 冷却期间所有 agent 的新拨号都会被 preflight 0ms 拒掉。
 func TestAdapterStepErrorDoesNotCoolBackend(t *testing.T) {
@@ -49,8 +55,10 @@ func TestAdapterStepErrorDoesNotCoolBackend(t *testing.T) {
 	health := filepath.Join(dir, "health.json")
 	r := runnerWithColabState(t, health)
 
+	target := stepTarget("colab")
+	target.Lease.Backend = "colab-a"
 	err := fmt.Errorf("远端 adapter /work/bin/pi 不存在，且清单 builtin 未声明它")
-	s := r.handleStepError("colab-a", err, "artifact_failed", 0, 1, artifactStep)
+	s := r.handleStepError(target, err, "artifact_failed", 0, 1, artifactStep)
 	if s.action != stepFatal {
 		t.Fatalf("无本地回退时应致命，得到 action=%v", s.action)
 	}
@@ -59,9 +67,13 @@ func TestAdapterStepErrorDoesNotCoolBackend(t *testing.T) {
 	}
 
 	// 对照：真正的连通类步骤（workspace push）失败仍应累计并冷却。
-	_ = r.handleStepError("colab-a", fmt.Errorf("dial tcp 10.0.0.1:443: connection refused"),
+	_ = r.handleStepError(target, fmt.Errorf("dial tcp 10.0.0.1:443: connection refused"),
 		"push_failed", 0, 1, pushStep)
-	be, ok := readColabHealth(t, health)["colab-a"]
+	ledger := readColabHealth(t, health)
+	if _, ok := ledger["colab"]; ok {
+		t.Fatal("a preparation failure must not cool the router alias")
+	}
+	be, ok := ledger["colab-a"]
 	if !ok {
 		t.Fatal("连通类错误应记录 backend 失败")
 	}
