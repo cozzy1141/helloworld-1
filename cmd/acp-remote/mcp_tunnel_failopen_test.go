@@ -329,11 +329,17 @@ func TestMCPReadyGateWrapperPresentPassesAndNativeStillProbed(t *testing.T) {
 	if !strings.Contains(joined, `MCP-READY-OK server="linuxdo"`) {
 		t.Fatalf("原生 server 应照常 initialize 探活：%v", *logs)
 	}
-	// wrapper 只做 test -x，不发 initialize（stdin 语义不兼容，防误报回归）。
+	// wrapper 现在也做 initialize 握手；必须经 shell 管道保持 stdin 打开，
+	// 不能把 wrapper 直接当 argv[0]（stdin 立即关闭会误报）。
+	foundWrapperShell := false
 	for _, c := range fe.calls {
-		if len(c.Argv) > 0 && c.Argv[0] == failFallbackWrapper {
-			t.Fatalf("wrapper 绝不能被 initialize 探活：%+v", c)
+		joined := strings.Join(c.Argv, " ")
+		if len(c.Argv) > 0 && c.Argv[0] != failFallbackWrapper && strings.Contains(joined, "base64 -d") && strings.Contains(joined, failFallbackWrapper) {
+			foundWrapperShell = true
 		}
+	}
+	if !foundWrapperShell {
+		t.Fatalf("wrapper 应经保持 stdin 的 shell 管道做 initialize 探活：%+v", fe.calls)
 	}
 }
 

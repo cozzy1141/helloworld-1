@@ -494,6 +494,20 @@ func (r *acpRunner) runDeferredSession(ctx context.Context, c *client.Client, ar
 	if err := r.mkdirRemote(ctx, r.cfg.remoteCwd); err != nil {
 		r.logf("DISPATCH-DEFER-MKDIR-ERR cwd=%s err=%v（继续绑定）", r.cfg.remoteCwd, err)
 	}
+	// 延迟绑定绕过 setupIO 里 session/new 的 Transform：这里补做同一套
+	// MCP 路径/wrapper 改写，否则隧道 wrapper 不会生效。
+	if eff, _ := r.mcpWrapperEffective.Load().(string); eff != "" || len(r.mcpPathMap) > 0 {
+		in.mcpServers, _ = rewriteMCPServersValue(in.mcpServers, r.mcpPathMap, r.mcpCanonical, eff, r.logf)
+	}
+	// 延迟绑定前同样过 MCP 就绪门：wrapper/原生 server 不可用时显式拒绝
+	// 绑定，不能把会话降级成只有原生工具的会话。
+	if line := sessionNewLineWithMCPServers(in.mcpServers); len(line) > 0 {
+		if err := r.mcpReadyGate(line); err != nil {
+			r.logf("DISPATCH-DEFER-MCP-FAIL trace=%s to=%s err=%v", r.cfg.trace, backend, err)
+			return sessionclient.Result{Code: 255, ErrorCode: "mcp_tunnel_unavailable",
+				Reason: "MCP 隧道/服务未就绪，拒绝降级绑定: " + err.Error()}, false
+		}
+	}
 	s := r.currentSyncer()
 	if s == nil {
 		r.logf("DISPATCH-DEFER-NO-SYNCER trace=%s sid=%s", r.cfg.trace, sid)
