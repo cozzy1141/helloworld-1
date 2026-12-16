@@ -88,6 +88,126 @@ func TestEnqueueDedupDepthAndView(t *testing.T) {
 	}
 }
 
+func TestReadViewMissingDatabaseIsEmpty(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state", "lane-queue.db")
+	view, err := ReadView(path, 10)
+	if err != nil {
+		t.Fatalf("ReadView(missing): %v", err)
+	}
+	if view == nil || !view.Missing {
+		t.Fatalf("view = %+v, want Missing=true", view)
+	}
+	if view.Stats.Total != 0 || view.Stats.Queued != 0 || len(view.Tickets) != 0 || len(view.Events) != 0 {
+		t.Fatalf("missing db should be an empty view: %+v", view)
+	}
+	if view.GeneratedMS == 0 {
+		t.Fatal("missing db view has no generated_ms")
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ReadView must not create the db: stat err=%v", err)
+	}
+}
+
+func TestReadViewCorruptDatabaseReturnsError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "lane-queue.db")
+	if err := os.WriteFile(path, []byte("this is not a sqlite database\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	view, err := ReadView(path, 10)
+	if err == nil {
+		t.Fatalf("ReadView(corrupt) = %+v, want error", view)
+	}
+	if !strings.Contains(err.Error(), "read lane queue") {
+		t.Fatalf("corrupt db error = %v, want read context", err)
+	}
+}
+
+func TestOpenInitializesMissingDatabaseIdempotently(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "nested", "state", "lane-queue.db")
+	opts := Options{
+		Path: path, MaxDepth: 7,
+		LedgerPath: filepath.Join(dir, "dispatches.jsonl"),
+	}
+	for i := 0; i < 2; i++ {
+		s, err := Open(opts)
+		if err != nil {
+			t.Fatalf("Open #%d: %v", i+1, err)
+		}
+		stats, err := s.Stats(context.Background())
+		if err != nil {
+			s.Close()
+			t.Fatalf("Stats #%d: %v", i+1, err)
+		}
+		if stats.MaxDepth != 7 || stats.Total != 0 {
+			s.Close()
+			t.Fatalf("stats #%d = %+v", i+1, stats)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatalf("Close #%d: %v", i+1, err)
+		}
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("Open did not create db: %v", err)
+	}
+	view, err := ReadView(path, 10)
+	if err != nil {
+		t.Fatalf("ReadView after init: %v", err)
+	}
+	if view.Missing || view.Stats.MaxDepth != 7 {
+		t.Fatalf("initialized view = %+v", view)
+	}
+}
+
+func TestOpenConcurrentMissingDatabase(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "shared", "lane-queue.db")
+	const workers = 8
+	type result struct {
+		store *Store
+		err   error
+	}
+	results := make(chan result, workers)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			s, err := Open(Options{Path: path, LedgerPath: filepath.Join(dir, "dispatches.jsonl")})
+			results <- result{store: s, err: err}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+	var stores []*Store
+	for r := range results {
+		if r.err != nil {
+			for _, s := range stores {
+				_ = s.Close()
+			}
+			t.Fatalf("concurrent Open: %v", r.err)
+		}
+		stores = append(stores, r.store)
+	}
+	for _, s := range stores {
+		if _, err := s.Stats(context.Background()); err != nil {
+			t.Errorf("Stats after concurrent Open: %v", err)
+		}
+		_ = s.Close()
+	}
+	view, err := ReadView(path, 10)
+	if err != nil {
+		t.Fatalf("ReadView after concurrent init: %v", err)
+	}
+	if view.Missing || view.Stats.Total != 0 {
+		t.Fatalf("view after concurrent init = %+v", view)
+	}
+}
+
 func TestClaimRequeueExpireCancel(t *testing.T) {
 	s, now := testStore(t, 10)
 	ctx := context.Background()

@@ -238,7 +238,7 @@ func Open(opts Options) (*Store, error) {
 	// SQLite + busy_timeout handles cross-process contention.
 	db.SetMaxOpenConns(1)
 	s := &Store{db: db, opts: opts, path: abs}
-	if err := s.init(context.Background()); err != nil {
+	if err := s.initWithRetry(context.Background()); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -318,6 +318,47 @@ func (s *Store) init(ctx context.Context) error {
 		return fmt.Errorf("lanequeue: init meta: %w", err)
 	}
 	return nil
+}
+
+// initWithRetry serializes first-use schema creation when several laneq
+// processes discover the same missing database at once. SQLite returns
+// SQLITE_BUSY/LOCKED for the WAL/schema lock even with busy_timeout, so retry
+// the idempotent init with a short bounded backoff instead of failing startup.
+func (s *Store) initWithRetry(ctx context.Context) error {
+	const maxAttempts = 8
+	delay := 10 * time.Millisecond
+	for attempt := 1; ; attempt++ {
+		err := s.init(ctx)
+		if err == nil {
+			return nil
+		}
+		if !isSQLiteBusy(err) || attempt >= maxAttempts {
+			return err
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		if delay < 500*time.Millisecond {
+			delay *= 2
+		}
+	}
+}
+
+func isSQLiteBusy(err error) bool {
+	var coded interface{ Code() int }
+	if !errors.As(err, &coded) {
+		return false
+	}
+	switch coded.Code() & 0xff {
+	case 5, 6: // SQLITE_BUSY, SQLITE_LOCKED
+		return true
+	default:
+		return false
+	}
 }
 
 // Close closes the underlying database.
@@ -1223,11 +1264,16 @@ type View struct {
 	Tickets     []Ticket `json:"tickets"`
 	Events      []Event  `json:"events,omitempty"`
 	GeneratedMS int64    `json:"generated_ms"`
+	// Missing marks a queue file that does not exist yet. Dash renders this as
+	// "not initialized" instead of a read error; ReadView never creates it.
+	Missing bool `json:"missing,omitempty"`
 }
 
 // ReadView opens the DB read-only (dash never mutates queue state). A missing
-// database is reported as an error so the panel can distinguish "not
-// initialized" from "empty".
+// database file is an ordinary uninitialized state, not a read error: it
+// returns an empty View with Missing=true. Corrupt or unreadable files still
+// return an error so the panel can distinguish "not initialized" from
+// "broken".
 func ReadView(path string, limit int) (*View, error) {
 	if path == "" {
 		path = DefaultPath()
@@ -1237,7 +1283,15 @@ func ReadView(path string, limit int) (*View, error) {
 		return nil, err
 	}
 	if _, err := os.Stat(abs); err != nil {
-		return nil, err
+		if errors.Is(err, os.ErrNotExist) {
+			return &View{
+				Path:        abs,
+				Tickets:     []Ticket{},
+				GeneratedMS: time.Now().UnixMilli(),
+				Missing:     true,
+			}, nil
+		}
+		return nil, fmt.Errorf("stat lane queue: %w", err)
 	}
 	db, err := sql.Open("sqlite", sqliteDSN(abs, true))
 	if err != nil {

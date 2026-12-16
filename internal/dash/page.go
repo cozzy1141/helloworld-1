@@ -2213,6 +2213,12 @@ body.modal-open .content{overflow:hidden}
 
   function laneQueuePanel(v){
     if(!v) return '';
+    if(v.missing){
+      return '<section class="panel"><header class="panel-head"><div><h2>Lane 队列</h2>'+
+        '<p>SQLite 持久票据 · 只读</p></div>'+
+        '<span class="badge badge-outline"><span class="dot"></span>未启用</span></header>'+
+        '<div class="panel-body"><div class="empty-inline">尚未创建 lane 队列；bridge laneq 首次运行时会自动初始化。</div></div></section>';
+    }
     var s=v.stats||{};
     var tickets=(v.tickets||[]).filter(function(t){
       return t.state==='queued'||t.state==='granted'||t.state==='dispatched'||t.state==='unknown';
