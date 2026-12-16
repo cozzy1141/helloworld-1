@@ -1469,8 +1469,19 @@ func uniqueRefs(cmds []pushCommand) []string {
 
 // parsePushCommands reads the pkt-line command section of a receive-pack
 // request and returns the commands plus the offset where the pack starts.
+//
+// When the client negotiated the push-options capability and actually sent
+// options (`git push -o k=v`), those options occupy their own pkt-line
+// section between the command-list flush and the pack. That section must be
+// skipped to find the pack: treating the option lines as pack bytes makes
+// index-pack fail and every such fast-forward update is refused as
+// non-fast-forward. A push without options sends the pack (or nothing, for
+// a pure deletion) immediately after the command flush even when the
+// capability was negotiated, so the section is only consumed when the bytes
+// after the flush are not the PACK signature.
 func parsePushCommands(body []byte) ([]pushCommand, int, *Denial) {
 	var out []pushCommand
+	hasPushOptions := false
 	i := 0
 	for {
 		if i+4 > len(body) {
@@ -1509,6 +1520,13 @@ func parsePushCommands(body []byte) ([]pushCommand, int, *Denial) {
 			}
 		}
 		if j := bytes.IndexByte(payload, 0); j >= 0 {
+			if len(out) == 0 {
+				for _, c := range strings.Fields(string(payload[j+1:])) {
+					if c == "push-options" {
+						hasPushOptions = true
+					}
+				}
+			}
 			payload = payload[:j] // first command carries capabilities after NUL
 		}
 		payload = bytes.TrimRight(payload, "\n")
@@ -1524,6 +1542,28 @@ func parsePushCommands(body []byte) ([]pushCommand, int, *Denial) {
 	}
 	if len(out) == 0 {
 		return nil, 0, &Denial{Code: CodeBadRequest, Hint: "empty receive-pack command list"}
+	}
+	if hasPushOptions && i+4 <= len(body) && !bytes.Equal(body[i:i+4], []byte("PACK")) {
+		// Push-options section: pkt-lines terminated by a flush, then the
+		// pack (absent for a pure deletion). Anything malformed here fails
+		// closed exactly like a malformed command list.
+		for {
+			if i+4 > len(body) {
+				return nil, 0, &Denial{Code: CodeBadRequest, Hint: "truncated push-options section"}
+			}
+			var n int
+			if _, err := fmt.Sscanf(string(body[i:i+4]), "%04x", &n); err != nil {
+				return nil, 0, &Denial{Code: CodeBadRequest, Hint: "malformed push-options length"}
+			}
+			if n == 0 {
+				i += 4
+				break
+			}
+			if n < 4 || n > maxPktLine || i+n > len(body) {
+				return nil, 0, &Denial{Code: CodeBadRequest, Hint: "push-options length out of range"}
+			}
+			i += n
+		}
 	}
 	return out, i, nil
 }

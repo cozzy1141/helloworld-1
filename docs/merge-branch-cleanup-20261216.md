@@ -43,7 +43,7 @@ bridge branch cleanup \
 | `already-absent` | 0 | 预检 `ls-remote` 已不存在 | 在结算报告记录复核输出（空） |
 | `skipped-protected` | 2 | 受保护分支或源=合入目标 | 不删除；报告说明拒绝原因 |
 | `skipped-not-merged` | 2 | `merge-base --is-ancestor` 未通过 | 先合入；不得删除 |
-| `pending-delete-denied` | 4 | capability 只许新建/更新 ref、无 delete 权限（`delete-denied` / `protected-ref` / HTTP 403 / `delete-disabled`） | **不 force、不绕过策略**；按下面「无 delete 权限上报路径」处理 |
+| `pending-delete-denied` | 4 | 删除被拒：源namespace不符/受保护/未合入beta/无法证明（`delete-denied` / `protected-ref` / HTTP 403 / `delete-disabled`） | **不 force、不绕过策略**；按下面「删除被拒处置/上报路径」处理 |
 | `delete-failed` | 1 | 非权限类删除失败（协议/网络/钩子等） | 立即 `lane_notify blocked`（marker `BRANCH-DELETE-FAILED ...`），不得标 done |
 | `verify-failed` | 1 | 删除后 `ls-remote` 仍显示该分支，或复核命令失败 | 立即 `lane_notify blocked`（marker `BRANCH-DELETE-FAILED ... code=verify-failed`），不得标 done |
 | `error` | 1 | 参数/预检/祖先检查基础设施失败 | 修复后重跑；持续失败则 `lane_notify blocked` |
@@ -53,12 +53,15 @@ bridge branch cleanup \
 `denial_code`、`report_marker`、`report_action`；失败输出中的 URL userinfo
 与 token 形状已脱敏。
 
-## capability 只许新建 ref 不能 delete 时的处置/上报路径
+## 删除被拒（pending-delete-denied）时的处置/上报路径
 
 cred broker 的常规 lane capability（lease/dispatch 发放）不含 Delete grant，
-relay 对删除命令返回 `delete-denied`（protected ref 在部分路径返回
-`protected-ref`，HTTP 层表现为 403）。这是既定 fail-closed 策略，不是 merge
-失败：
+但删除merged源分支不以该 grant 为门：relay（及 bundle 面）允许删除
+`fix/*`、`feat/*`、`investigate/*` 源分支，前提是其live tip被证明为live
+`beta` tip的祖先（capability的ref_allow/受保护ref校验照常）。此时
+`delete-denied` 只剩 fail-closed 的情形：源namespace不符、受保护ref、未合入
+beta 或合入无法证明（protected ref在部分路径返回 `protected-ref`，HTTP层
+表现为403）。这不是 merge 失败，处置如下：
 
 1. **保留分支**：不要改用 force push、不要改走静态 PAT、不要要求放宽
    capability；`bridge branch cleanup` 已把 `status=pending-delete-denied`、
