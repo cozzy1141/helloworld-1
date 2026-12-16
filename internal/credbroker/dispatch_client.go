@@ -121,33 +121,22 @@ func (c *AdminClient) Issue(ctx context.Context, spec DispatchSpec) (*DispatchHa
 		return nil, fmt.Errorf("cred-dispatch: admin returned an empty capability")
 	}
 	h := &DispatchHandle{
-		Token: resp.Token, ID: resp.ID, Trace: in.Trace, Lane: in.Lane,
-		Backend: in.Backend, Lease: in.Lease, Repo: resp.Repo,
-		Grants: respGrants(in.Grants), ExpiresAt: resp.ExpiresAt, MaxExpiresAt: resp.MaxExpiry,
+		Token: resp.Token, ID: resp.ID, Trace: in.Trace, Lane: resp.Lane,
+		Backend: resp.Backend, Lease: resp.Lease, Repo: resp.Repo, Kind: resp.Kind,
+		Grants: cloneGrants(in.Grants), ExpiresAt: resp.ExpiresAt, MaxExpiresAt: resp.MaxExpiry,
+	}
+	if err := h.CheckBinding(spec); err != nil {
+		_ = c.revoke(resp.Token, "issue-binding-mismatch")
+		return nil, err
 	}
 	h.revoke = func(reason string) error { return c.revoke(resp.Token, reason) }
 	h.renew = func(ttl time.Duration) (Renewed, error) { return c.renew(ctx, resp.Token, ttl) }
 	return h, nil
 }
 
-func respGrants(in []Grant) []Grant {
-	out := make([]Grant, len(in))
-	for i := range in {
-		out[i] = in[i]
-		out[i].Ops = append([]string(nil), in[i].Ops...)
-		out[i].RefAllow = append([]string(nil), in[i].RefAllow...)
-		out[i].RefDeny = append([]string(nil), in[i].RefDeny...)
-		out[i].Models = append([]string(nil), in[i].Models...)
-		out[i].Hosts = append([]string(nil), in[i].Hosts...)
-	}
-	return out
-}
-
 // DeriveFromLease builds the lane capability from an existing lease token.
-// The lease's own lane shares the lease token (no new record, and settling does
-// not revoke the lease); any other lane gets a child bound to the same lease
-// whose grants may only narrow the lease's and whose hard deadline is the
-// lease's. Empty grants inherit the lease's grants unchanged.
+// Only the same lane and unchanged scope can share the lease token. A child
+// can only narrow the lease's grants and cannot extend its hard deadline.
 func (c *AdminClient) DeriveFromLease(ctx context.Context, parentToken string, spec DispatchSpec) (*DispatchHandle, error) {
 	if strings.TrimSpace(parentToken) == "" {
 		return nil, fmt.Errorf("cred-dispatch: parent lease token is required")
@@ -155,44 +144,35 @@ func (c *AdminClient) DeriveFromLease(ctx context.Context, parentToken string, s
 	if strings.TrimSpace(spec.Trace) == "" {
 		return nil, fmt.Errorf("cred-dispatch: trace binding is required")
 	}
-	if strings.TrimSpace(spec.Lane) == "" {
-		return nil, fmt.Errorf("cred-dispatch: lane binding is required")
+	if err := checkAdmittedBinding(spec.Lease, spec.Backend, spec.Lane); err != nil {
+		return nil, err
 	}
-	req := struct {
-		Token   string  `json:"token"`
-		Trace   string  `json:"trace"`
-		Session string  `json:"session,omitempty"`
-		Lane    string  `json:"lane"`
-		TTLSec  int     `json:"ttl_s,omitempty"`
-		Repo    string  `json:"repo,omitempty"`
-		Grants  []Grant `json:"grants,omitempty"`
-	}{
-		Token: parentToken, Trace: spec.Trace, Session: spec.Session, Lane: spec.Lane,
-		TTLSec: int(spec.TTL / time.Second), Repo: strings.TrimSpace(spec.Repo), Grants: spec.Grants,
+	binding, err := spec.binding()
+	if err != nil {
+		return nil, err
 	}
-	var resp struct {
-		Token        string    `json:"token"`
-		ID           string    `json:"id"`
-		ExpiresAt    time.Time `json:"expires_at"`
-		MaxExpiresAt time.Time `json:"max_expires_at"`
-		Repo         string    `json:"repo"`
-		Lane         string    `json:"lane"`
-		Lease        string    `json:"lease"`
-		Backend      string    `json:"backend"`
-		DerivedFrom  string    `json:"derived_from"`
-		Shared       bool      `json:"shared"`
-	}
+	req := (DeriveSpec{
+		Trace: spec.Trace, Session: spec.Session, Lane: spec.Lane, Lease: spec.Lease, Backend: spec.Backend,
+		Repo: spec.Repo, Kind: binding.Kind, Grants: spec.Grants, TTL: spec.TTL,
+	}).request(parentToken)
+	var resp leaseDeriveResponse
 	if err := c.post(ctx, "/v1/lease/derive", req, &resp); err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(resp.Token) == "" {
-		return nil, fmt.Errorf("cred-dispatch: admin returned an empty capability")
-	}
 	h := &DispatchHandle{
 		Token: resp.Token, ID: resp.ID, Trace: spec.Trace, Lane: resp.Lane,
-		Backend: resp.Backend, Lease: resp.Lease, Repo: resp.Repo,
-		Grants: respGrants(spec.Grants), ExpiresAt: resp.ExpiresAt,
+		Backend: resp.Backend, Lease: resp.Lease, Repo: resp.Repo, Kind: resp.Kind,
+		Grants: cloneGrants(spec.Grants), ExpiresAt: resp.ExpiresAt,
 		MaxExpiresAt: resp.MaxExpiresAt, Shared: resp.Shared, DerivedFrom: resp.DerivedFrom,
+	}
+	if err = resp.validate(req); err == nil {
+		err = h.CheckBinding(spec)
+	}
+	if err != nil {
+		if resp.ownsChild(parentToken) {
+			_ = c.revoke(resp.Token, "derive-binding-mismatch")
+		}
+		return nil, err
 	}
 	if resp.Shared {
 		// The lease token is not ours to revoke: the lease host still owns it.

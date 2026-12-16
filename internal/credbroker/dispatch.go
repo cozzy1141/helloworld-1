@@ -153,10 +153,30 @@ func (s DispatchSpec) Normalize() (IssueInput, error) {
 		maxTTL = DefaultMaxTTL
 	}
 	return IssueInput{
-		Trace: s.Trace, Session: s.Session, Lane: s.Lane,
-		Backend: s.Backend, Lease: s.Lease, Repo: s.Repo,
+		Trace: s.Trace, Session: s.Session, Lane: strings.TrimSpace(s.Lane),
+		Backend: strings.TrimSpace(s.Backend), Lease: strings.TrimSpace(s.Lease), Repo: strings.TrimSpace(s.Repo),
 		TTL: ttl, MaxTTL: maxTTL, Kind: s.Kind, Grants: s.Grants,
 	}, nil
+}
+
+// binding resolves the task's expected capability kind. Git is the default
+// even for the empty-grant lease declaration; other inherited kinds must be
+// declared explicitly.
+func (s DispatchSpec) binding() (capabilityBinding, error) {
+	kind := strings.ToLower(strings.TrimSpace(s.Kind))
+	if len(s.Grants) > 0 || kind == "" {
+		var err error
+		kind, err = issueKind(kind, s.Grants)
+		if err != nil {
+			return capabilityBinding{}, err
+		}
+	}
+	if kind == KindGit {
+		if err := ValidateExactRepoBinding(s.Repo); err != nil {
+			return capabilityBinding{}, &Denial{Code: CodeRepoNotAllowed, Hint: err.Error()}
+		}
+	}
+	return capabilityBinding{Repo: s.Repo, Lane: s.Lane, Lease: s.Lease, Backend: s.Backend, Kind: kind}, nil
 }
 
 // DispatchEnv returns the lane-facing environment. It deliberately contains
@@ -214,6 +234,7 @@ type DispatchHandle struct {
 	Backend      string
 	Lease        string
 	Repo         string
+	Kind         string
 	Grants       []Grant
 	ExpiresAt    time.Time
 	MaxExpiresAt time.Time
@@ -233,6 +254,33 @@ type DispatchHandle struct {
 	// heartbeat racing a one-shot caller) so they cannot both spend a
 	// broker renewal or race each other's result.
 	renewMu sync.Mutex
+}
+
+// CheckBinding verifies a candidate before a fresh handoff, not a transport
+// resume. The task's declaration is resolved independently of the token.
+func (h *DispatchHandle) CheckBinding(spec DispatchSpec) error {
+	if h == nil || strings.TrimSpace(h.Token) == "" || h.ID == "" {
+		return fmt.Errorf("cred-dispatch: no dispatch capability")
+	}
+	want, err := spec.binding()
+	if err != nil {
+		return err
+	}
+	got := capabilityBinding{Repo: h.Repo, Lane: h.Lane, Lease: h.Lease, Backend: h.Backend, Kind: h.Kind}
+	if err := got.check(want, false); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	closed := h.closed
+	h.mu.Unlock()
+	if closed {
+		return &Denial{Code: CodeTokenRevoked, Hint: "dispatch capability has been settled"}
+	}
+	now := time.Now()
+	if !now.Before(h.ExpiresAt) || !now.Before(h.MaxExpiresAt) || h.ExpiresAt.After(h.MaxExpiresAt) {
+		return &Denial{Code: CodeTokenExpired, Hint: "dispatch capability has no usable expiry window"}
+	}
+	return nil
 }
 
 // Renew slides the expiry forward. It is capped server-side by the immutable

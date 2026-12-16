@@ -225,7 +225,7 @@ type issueResponse struct {
 	ID        string    `json:"id"`
 	ExpiresAt time.Time `json:"expires_at"`
 	MaxExpiry time.Time `json:"max_expires_at"`
-	Repo      string    `json:"repo"`
+	capabilityBinding
 }
 
 func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
@@ -302,7 +302,7 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, issueResponse{
 		Token: token, ID: cap.ID, ExpiresAt: cap.ExpiresAt,
-		MaxExpiry: cap.MaxExpiresAt, Repo: cap.Repo,
+		MaxExpiry: cap.MaxExpiresAt, capabilityBinding: cap.binding(),
 	})
 }
 

@@ -454,6 +454,9 @@ type DeriveSpec struct {
 	Trace   string
 	Session string
 	Lane    string
+	Lease   string // admitted lease, not inferred from the token
+	Backend string // admitted backend, not inferred from the token
+	Kind    string // optional for callers inheriting grants
 	TTL     time.Duration
 	Grants  []Grant
 	// Repo optionally narrows the lease's repository binding. Empty inherits
@@ -470,10 +473,11 @@ type DeriveSpec struct {
 // dispatch path asks for a lane capability that shares the lease's scope. It
 // never mints a token for a lease it cannot prove is alive:
 //
-//   - the parent must be a lease-bootstrap token (Lease set, DerivedFrom empty)
-//     and it must still be active;
-//   - lane == the parent's lane returns the parent token itself ("share");
-//   - any other lane gets a child bound to the same lease/backend/repo, with
+//   - the parent must be an active, renewable lease-bootstrap token bound
+//     to the admitted lease and backend;
+//   - only an unchanged binding and inherited grants on the parent's lane
+//     can share the parent token;
+//   - otherwise the request gets a child bound to the same lease/backend, with
 //     grants that may only narrow the parent's, an expiry clamped to the
 //     parent's hard deadline, and DerivedFrom set. A derived token cannot be
 //     derived again, so the fan-out is one hop.
@@ -481,22 +485,26 @@ type DeriveSpec struct {
 // Because the child carries the same Lease, LeaseIssuer.End revokes it together
 // with the parent: ending the lease still ends every lane capability.
 func (l *LeaseIssuer) Derive(parentToken string, spec DeriveSpec) (string, *Capability, bool, error) {
-	parent, err := l.Store.Lookup(parentToken)
-	if err != nil {
-		return "", nil, false, ErrNotFound
+	if err := checkAdmittedBinding(spec.Lease, spec.Backend, spec.Lane); err != nil {
+		return "", nil, false, err
 	}
-	if parent.Lease == "" || parent.DerivedFrom != "" {
+	parentHash := tokenSHA256(parentToken)
+	parent, err := l.Store.activeParent(parentHash)
+	if err != nil {
+		return "", nil, false, err
+	}
+	if parent.DerivedFrom != "" || parent.RenewIntervalS <= 0 || parent.MaxRenews <= 0 {
 		return "", nil, false, &Denial{Code: CodeLeaseMismatch,
 			Hint: "capability was not minted by the lease plane, or is already derived"}
 	}
-	now := l.Store.clock().UTC()
-	if d := parent.active(now); d != nil {
-		return "", nil, false, d
+	if parent.Lease != strings.TrimSpace(spec.Lease) || parent.Backend != strings.TrimSpace(spec.Backend) {
+		return "", nil, false, &Denial{Code: CodeLeaseMismatch,
+			Hint: "capability is not bound to the admitted lease and backend"}
+	}
+	if kind := strings.ToLower(strings.TrimSpace(spec.Kind)); kind != "" && kind != parent.KindOrDefault() {
+		return "", nil, false, &Denial{Code: CodeLeaseScopeDenied, Hint: "capability kind does not match the declaration"}
 	}
 	lane := strings.TrimSpace(spec.Lane)
-	if lane == "" {
-		return "", nil, false, &Denial{Code: CodeBadRequest, Hint: "lane binding is required"}
-	}
 	trace := strings.TrimSpace(spec.Trace)
 	if trace == "" {
 		trace = parent.Trace
@@ -563,10 +571,16 @@ func (l *LeaseIssuer) Derive(parentToken string, spec DeriveSpec) (string, *Capa
 		}); err != nil {
 			return "", nil, false, fmt.Errorf("cred-lease: audit unavailable: %w", err)
 		}
-		return parentToken, parent.Clone(), true, nil
+		// Recheck after grant/keystore validation and audit. A concurrent lease
+		// end must not hand back the now-revoked parent as a usable capability.
+		active, err := l.Store.activeParent(parentHash)
+		if err != nil {
+			return "", nil, false, err
+		}
+		return parentToken, active, true, nil
 	}
 
-	hardLeft := parent.MaxExpiresAt.Sub(now)
+	hardLeft := parent.MaxExpiresAt.Sub(l.Store.clock().UTC())
 	if hardLeft < MinTokenTTL+time.Second {
 		return "", nil, false, &Denial{Code: CodeLeaseScopeDenied,
 			Hint: "lease hard deadline is too close to derive a lane capability"}
@@ -598,6 +612,7 @@ func (l *LeaseIssuer) Derive(parentToken string, spec DeriveSpec) (string, *Capa
 		DerivedFrom:          parent.ID,
 		AbsoluteMaxExpiresAt: parent.MaxExpiresAt,
 		leaseBootstrap:       true,
+		parentHash:           parentHash,
 	}
 	token, cap, err := l.Store.Issue(in)
 	if err != nil {

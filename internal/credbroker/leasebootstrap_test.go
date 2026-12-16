@@ -28,7 +28,12 @@ type leaseFixture struct {
 
 func newLeaseFixture(t *testing.T, enable bool) *leaseFixture {
 	t.Helper()
-	store, err := OpenStore("")
+	return newLeaseFixtureFrom(t, enable, "")
+}
+
+func newLeaseFixtureFrom(t *testing.T, enable bool, storePath string) *leaseFixture {
+	t.Helper()
+	store, err := OpenStore(storePath)
 	if err != nil {
 		t.Fatal(err)
 	}

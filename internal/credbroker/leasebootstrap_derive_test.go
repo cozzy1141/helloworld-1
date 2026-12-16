@@ -2,9 +2,12 @@ package credbroker
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -37,7 +40,7 @@ func TestLeaseDeriveShareOnLeaseLane(t *testing.T) {
 		t.Fatal(err)
 	}
 	shared, isShared, err := f.client.Derive(context.Background(), sess.Token,
-		DeriveSpec{Trace: "tr-lease", Session: "sess-lease", Lane: sess.Cap.Lane})
+		DeriveSpec{Trace: "tr-lease", Session: "sess-lease", Lane: sess.Cap.Lane, Lease: sess.Cap.Lease, Backend: sess.Cap.Backend})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +62,7 @@ func TestLeaseDeriveChildIsNarrowAndBound(t *testing.T) {
 		t.Fatal(err)
 	}
 	child, isShared, err := f.client.Derive(context.Background(), sess.Token,
-		DeriveSpec{Trace: "tr-lease", Session: "sess-child", Lane: "lane-7", TTL: time.Minute})
+		DeriveSpec{Trace: "tr-lease", Session: "sess-child", Lane: "lane-7", Lease: sess.Cap.Lease, Backend: sess.Cap.Backend, TTL: time.Minute})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +116,7 @@ func TestLeaseDeriveChildIsNarrowAndBound(t *testing.T) {
 
 // seedLegacyWildcardLease simulates a loaded pre-fix record. The current
 // issuance path cannot mint wildcard bindings.
-func seedLegacyWildcardLease(t *testing.T, f *leaseFixture, repo string) (string, *Capability) {
+func seedLegacyWildcardLease(t *testing.T, repo string) (*leaseFixture, string, *Capability) {
 	t.Helper()
 	spec := leaseTestSpec()
 	spec.Lane, spec.Lease = "lane-wild-parent", "lease-wild-parent"
@@ -124,15 +127,20 @@ func seedLegacyWildcardLease(t *testing.T, f *leaseFixture, repo string) (string
 		LeaseRenewInterval: spec.RenewInterval, LeaseMaxRenews: spec.MaxRenews,
 		leaseBootstrap: true,
 	}
-	token, cap, err := f.store.Issue(in)
+	token, cap, err := newTestStore(t).Issue(in)
 	if err != nil {
 		t.Fatalf("seed legacy wildcard lease: %v", err)
 	}
-	f.store.mu.Lock()
-	f.store.caps[cap.TokenSHA256].Repo = repo
-	f.store.mu.Unlock()
 	cap.Repo = repo
-	return token, cap
+	state, err := json.Marshal(storeFile{Version: 1, Capabilities: []*Capability{cap}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "legacy.json")
+	if err := os.WriteFile(file, state, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return newLeaseFixtureFrom(t, true, file), token, cap
 }
 
 func TestLeaseDeriveRejectsWildcardRepoBinding(t *testing.T) {
@@ -149,10 +157,10 @@ func TestLeaseDeriveRejectsWildcardRepoBinding(t *testing.T) {
 
 	// A legacy wildcard parent may not mint a new wildcard child by omitting
 	// the repo, but it can still narrow to an exact repo (covered below).
-	token, parent := seedLegacyWildcardLease(t, f, spec.Repo)
+	f, token, parent := seedLegacyWildcardLease(t, spec.Repo)
 	before := len(f.store.List())
 	for _, lane := range []string{parent.Lane, "lane-wild-child"} {
-		_, _, err := f.client.Derive(context.Background(), token, DeriveSpec{Lane: lane})
+		_, _, err := f.client.Derive(context.Background(), token, DeriveSpec{Lane: lane, Lease: parent.Lease, Backend: parent.Backend})
 		if !isClientCode(err, CodeRepoNotAllowed) || !strings.Contains(err.Error(), "exact single repo") {
 			t.Fatalf("wildcard derive err = %v, want %s with exact single repo hint", err, CodeRepoNotAllowed)
 		}
@@ -164,6 +172,76 @@ func TestLeaseDeriveRejectsWildcardRepoBinding(t *testing.T) {
 	}
 	if after := len(f.store.List()); after != before {
 		t.Fatalf("refused derive minted records: %d -> %d", before, after)
+	}
+}
+
+func TestLeaseDeriveRequiresAdmittedCoordinates(t *testing.T) {
+	f := newLeaseFixture(t, true)
+	ctx := context.Background()
+	admitted := leaseTestSpec()
+	parent, err := f.client.Bootstrap(ctx, admitted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct{ lease, backend, lane string }{
+		{"", admitted.Backend, admitted.Lane},
+		{admitted.Lease, "", admitted.Lane},
+		{admitted.Lease, admitted.Backend, ""},
+		{"previous-lease", admitted.Backend, admitted.Lane},
+		{admitted.Lease, "other-executor", admitted.Lane},
+		{admitted.Lease, "other-executor", "child-lane"},
+	} {
+		s, shared, err := f.client.Derive(ctx, parent.Token, DeriveSpec{
+			Lane: test.lane, Lease: test.lease, Backend: test.backend, Repo: admitted.Repo,
+		})
+		if !isClientCode(err, CodeLeaseMismatch) || s != nil || shared {
+			t.Fatalf("derive with %+v: shared=%t err=%v, want lease-mismatch", test, shared, err)
+		}
+	}
+	if records := f.store.List(); len(records) != 1 || records[0].Status != StatusActive {
+		t.Fatal("binding refusal must neither mint a child nor revoke the parent")
+	}
+}
+
+func TestLeaseDeriveParentMustBeActiveAtCommit(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want DenialCode
+	}{
+		{"expires before child commit", CodeTokenExpired},
+		{"lease ends during derive", CodeTokenRevoked},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newLeaseFixture(t, true)
+			ctx := context.Background()
+			spec := leaseTestSpec()
+			now := time.Now()
+			f.store.SetClock(func() time.Time { return now })
+			parent, err := f.client.Bootstrap(ctx, spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var calls atomic.Int64
+			var endErr error
+			f.store.SetClock(func() time.Time {
+				call := calls.Add(1)
+				if tc.want == CodeTokenRevoked && call == 2 {
+					// The hard-deadline calculation is outside the store lock,
+					// after the initial active-parent snapshot but before Issue.
+					_, endErr = f.srv.Lease.End(spec.Lease, "", "test-race")
+				}
+				if tc.want == CodeTokenExpired && call >= 3 {
+					return now.Add(spec.TTL + time.Second)
+				}
+				return now
+			})
+			token, cap, shared, err := f.srv.Lease.Derive(parent.Token, DeriveSpec{
+				Lane: "lane-child", Lease: spec.Lease, Backend: spec.Backend, Repo: spec.Repo,
+			})
+			if endErr != nil || !isDenialCode(err, tc.want) || token != "" || cap != nil || shared || len(f.store.List()) != 1 {
+				t.Fatalf("racing derive: shared=%t err=%v endErr=%v, want %s without minting", shared, err, endErr, tc.want)
+			}
+		})
 	}
 }
 
@@ -185,7 +263,7 @@ func TestLeaseDeriveRefusesWidening(t *testing.T) {
 	}
 	for _, tc := range cases {
 		_, _, err := f.client.Derive(context.Background(), sess.Token,
-			DeriveSpec{Lane: "lane-8", Grants: []Grant{tc.grant}})
+			DeriveSpec{Lane: "lane-8", Lease: sess.Cap.Lease, Backend: sess.Cap.Backend, Grants: []Grant{tc.grant}})
 		if err == nil {
 			t.Fatalf("%s: widening was accepted", tc.name)
 		}
@@ -201,7 +279,7 @@ func TestLeaseDeriveRefusesWidening(t *testing.T) {
 	narrow := Grant{Entry: "git/test", Ops: []string{OpFetch}, RefAllow: []string{"refs/heads/fix/mock-*"},
 		RefDeny: []string{"refs/heads/main", "refs/heads/beta"}}
 	if _, _, err := f.client.Derive(context.Background(), sess.Token,
-		DeriveSpec{Lane: "lane-9", Grants: []Grant{narrow}}); err != nil {
+		DeriveSpec{Lane: "lane-9", Lease: sess.Cap.Lease, Backend: sess.Cap.Backend, Grants: []Grant{narrow}}); err != nil {
 		t.Fatalf("narrowing refused: %v", err)
 	}
 	_ = parentGrants
@@ -213,25 +291,25 @@ func TestLeaseDeriveOneHopOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	child, _, err := f.client.Derive(context.Background(), sess.Token, DeriveSpec{Lane: "lane-7"})
+	child, _, err := f.client.Derive(context.Background(), sess.Token, DeriveSpec{Lane: "lane-7", Lease: sess.Cap.Lease, Backend: sess.Cap.Backend})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := f.client.Derive(context.Background(), child.Token, DeriveSpec{Lane: "lane-9"}); err == nil {
+	if _, _, err := f.client.Derive(context.Background(), child.Token, DeriveSpec{Lane: "lane-9", Lease: sess.Cap.Lease, Backend: sess.Cap.Backend}); err == nil {
 		t.Fatal("a derived capability must not derive again")
 	} else if !isClientCode(err, CodeLeaseMismatch) {
 		t.Fatalf("got %v, want %s", err, CodeLeaseMismatch)
 	}
 	// A Stage1-5 (non-lease) capability is not a derivable parent either.
 	plain, _, err := f.store.Issue(IssueInput{
-		Trace: "tr-plain", Session: "s", Lane: "lane-plain", Backend: "b", Repo: "owner/demo.git",
+		Trace: "tr-plain", Session: "s", Lane: "lane-plain", Backend: sess.Cap.Backend, Lease: sess.Cap.Lease, Repo: "owner/demo.git",
 		Kind: KindGit, TTL: time.Minute, MaxTTL: time.Minute,
 		Grants: []Grant{{Entry: "git/test", Ops: []string{OpFetch}}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := f.client.Derive(context.Background(), plain, DeriveSpec{Lane: "lane-x"}); err == nil {
+	if _, _, err := f.client.Derive(context.Background(), plain, DeriveSpec{Lane: "lane-x", Lease: sess.Cap.Lease, Backend: sess.Cap.Backend}); err == nil {
 		t.Fatal("a non-lease capability must not derive")
 	} else if !isClientCode(err, CodeLeaseMismatch) {
 		t.Fatalf("got %v, want %s", err, CodeLeaseMismatch)
@@ -244,7 +322,7 @@ func TestLeaseDeriveEndRevokesParentAndChildren(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	child, _, err := f.client.Derive(context.Background(), sess.Token, DeriveSpec{Lane: "lane-7"})
+	child, _, err := f.client.Derive(context.Background(), sess.Token, DeriveSpec{Lane: "lane-7", Lease: sess.Cap.Lease, Backend: sess.Cap.Backend})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -278,17 +356,18 @@ func TestLeaseDeriveExpiredParentAndAudit(t *testing.T) {
 	}
 	// One shared derivation first: that is the audited path.
 	if _, shared, err := f.client.Derive(context.Background(), sess.Token,
-		DeriveSpec{Lane: sess.Cap.Lane}); err != nil || !shared {
+		DeriveSpec{Lane: sess.Cap.Lane, Lease: sess.Cap.Lease, Backend: sess.Cap.Backend}); err != nil || !shared {
 		t.Fatalf("share: shared=%t err=%v", shared, err)
 	}
+	request := DeriveSpec{Lane: "lane-7", Lease: sess.Cap.Lease, Backend: sess.Cap.Backend}
 	now = now.Add(11 * time.Minute) // past the parent ttl, inside its hard deadline
-	if _, _, err := f.client.Derive(context.Background(), sess.Token, DeriveSpec{Lane: "lane-7"}); err == nil {
+	if _, _, err := f.client.Derive(context.Background(), sess.Token, request); err == nil {
 		t.Fatal("expired lease capability must not derive")
 	} else if !isClientCode(err, CodeTokenExpired) {
 		t.Fatalf("got %v, want %s", err, CodeTokenExpired)
 	}
 	now = now.Add(30 * time.Minute) // past the hard deadline too
-	if _, _, err := f.client.Derive(context.Background(), sess.Token, DeriveSpec{Lane: "lane-7"}); err == nil {
+	if _, _, err := f.client.Derive(context.Background(), sess.Token, request); err == nil {
 		t.Fatal("hard-expired lease capability must not derive")
 	}
 
@@ -310,11 +389,10 @@ func TestLeaseDeriveExpiredParentAndAudit(t *testing.T) {
 }
 
 func TestLeaseDeriveNarrowsWildcardRepoBinding(t *testing.T) {
-	f := newLeaseFixture(t, true)
-	parentToken, parentCap := seedLegacyWildcardLease(t, f, "stickland1101/*.git")
+	f, parentToken, parentCap := seedLegacyWildcardLease(t, "stickland1101/*.git")
 	child, isShared, err := f.client.Derive(context.Background(), parentToken, DeriveSpec{
-		Lane: parentCap.Lane,
-		TTL:  time.Minute, Repo: "stickland1101/bridge.git",
+		Lane: parentCap.Lane, Lease: parentCap.Lease, Backend: parentCap.Backend,
+		TTL: time.Minute, Repo: "stickland1101/bridge.git",
 	})
 	if err != nil {
 		t.Fatalf("derive with covered repo binding: %v", err)
@@ -334,12 +412,12 @@ func TestLeaseDeriveNarrowsWildcardRepoBinding(t *testing.T) {
 
 	before := len(f.store.List())
 	if _, _, err := f.client.Derive(context.Background(), parentToken, DeriveSpec{
-		Lane: "lane-outside", Repo: "someoneelse/bridge.git",
+		Lane: "lane-outside", Lease: parentCap.Lease, Backend: parentCap.Backend, Repo: "someoneelse/bridge.git",
 	}); !isClientCode(err, CodeRepoNotAllowed) {
 		t.Fatalf("outside repo derive err = %v, want %s", err, CodeRepoNotAllowed)
 	}
 	if _, _, err := f.client.Derive(context.Background(), parentToken, DeriveSpec{
-		Lane: "lane-wild-again", Repo: "stickland1101/*.git",
+		Lane: "lane-wild-again", Lease: parentCap.Lease, Backend: parentCap.Backend, Repo: "stickland1101/*.git",
 	}); !isClientCode(err, CodeRepoNotAllowed) || !strings.Contains(err.Error(), "exact single repo") {
 		t.Fatalf("wildcard narrowing derive err = %v, want %s exact single repo", err, CodeRepoNotAllowed)
 	}
@@ -362,7 +440,7 @@ func TestLeaseDeriveRefusesRepoOutsideExactParent(t *testing.T) {
 	}
 	before := len(f.store.List())
 	if _, _, err := f.client.Derive(context.Background(), parent.Token, DeriveSpec{
-		Trace: "tr-cross-repo", Session: "sess-cross-repo", Lane: "lane-other-repo",
+		Trace: "tr-cross-repo", Session: "sess-cross-repo", Lane: "lane-other-repo", Lease: spec.Lease, Backend: spec.Backend,
 		Repo: "stickland1101/colab-lab.git",
 		Grants: []Grant{{
 			Entry: "git/test", Ops: []string{OpFetch, OpPush},
@@ -384,7 +462,7 @@ func TestLeaseDeriveMergeRepoBindingMustBeExactAndCovered(t *testing.T) {
 		t.Fatal(err)
 	}
 	child, _, err := f.client.Derive(context.Background(), parent.Token, DeriveSpec{
-		Lane: "lane-int-repo-child", Repo: parentSpec.Repo,
+		Lane: "lane-int-repo-child", Lease: parentSpec.Lease, Backend: parentSpec.Backend, Repo: parentSpec.Repo,
 		Grants: []Grant{{
 			Entry: "git/test", Ops: []string{OpFetch, OpPush},
 			RefAllow: []string{"refs/heads/beta"}, AllowIntegration: true,
@@ -403,7 +481,7 @@ func TestLeaseDeriveMergeRepoBindingMustBeExactAndCovered(t *testing.T) {
 		t.Fatalf("merge child reached sibling repo: %+v", d)
 	}
 	if _, _, err := f.client.Derive(context.Background(), parent.Token, DeriveSpec{
-		Lane: "lane-int-repo-other", Repo: "stickland1101/colab-lab.git",
+		Lane: "lane-int-repo-other", Lease: parentSpec.Lease, Backend: parentSpec.Backend, Repo: "stickland1101/colab-lab.git",
 		Grants: []Grant{{
 			Entry: "git/test", Ops: []string{OpFetch, OpPush},
 			RefAllow: []string{"refs/heads/beta"}, AllowIntegration: true,
@@ -420,7 +498,7 @@ func TestLeaseDeriveSameLaneNarrowedGrantsMintsChild(t *testing.T) {
 		t.Fatal(err)
 	}
 	child, isShared, err := f.client.Derive(context.Background(), parent.Token, DeriveSpec{
-		Lane: parent.Cap.Lane, TTL: time.Minute,
+		Lane: parent.Cap.Lane, Lease: parent.Cap.Lease, Backend: parent.Cap.Backend, TTL: time.Minute,
 		Grants: []Grant{{
 			Entry: "git/test", Ops: []string{OpFetch},
 			RefAllow: []string{"refs/heads/fix/narrow"},

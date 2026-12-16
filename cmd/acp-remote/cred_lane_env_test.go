@@ -189,7 +189,7 @@ func TestDispatchEnvCarriesSevenKeys(t *testing.T) {
 		"GIT_CONFIG_VALUE_0=store --file=/work/gitcred-stage/.git-credentials",
 		"GITHUB_TOKEN=ghp_thisisnotarealtoken",
 	}
-	env, h, err := r.issueDispatchCredentialHandle(context.Background(), stage7Target("lease-seven"), base)
+	env, h, err := r.issueDispatchCredentialHandle(context.Background(), stage7Target(parent.Cap.Lease), base)
 	if err != nil {
 		t.Fatalf("capability-only dispatch failed on a healthy lane: %v", err)
 	}

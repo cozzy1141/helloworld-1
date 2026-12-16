@@ -53,6 +53,7 @@ type IssueInput struct {
 	// paths can set it, so allow_integration cannot be minted by a dispatch or a
 	// hand-written /v1/capability request.
 	leaseBootstrap bool
+	parentHash     string // only set by Derive; recheck under the issue lock
 }
 
 // ErrNotFound is returned by Lookup/Revoke when the token or binding is unknown.
@@ -195,13 +196,20 @@ func (s *Store) Issue(in IssueInput) (string, *Capability, error) {
 			return "", nil, err
 		}
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	now := s.clock().UTC()
+	if in.parentHash != "" {
+		if _, err := s.activeParentLocked(in.parentHash, now); err != nil {
+			return "", nil, err
+		}
+	}
 	maxExpires := now.Add(maxTTL)
 	if abs := in.AbsoluteMaxExpiresAt; !abs.IsZero() {
 		// A derived capability's hard deadline is the parent lease's. It may
-		// only shorten the window, never extend it. One second of slack covers
-		// the caller having computed the deadline just before this call.
-		if abs.Before(now.Add(ttl - time.Second)) {
+		// only shorten the window, never extend it. Derive has already
+		// reserved slack, but a delay before taking this lock can exhaust it.
+		if abs.Before(now.Add(ttl)) {
 			return "", nil, fmt.Errorf("cred-broker: absolute hard deadline is inside ttl %s", ttl)
 		}
 		if abs.Before(maxExpires) {
@@ -233,8 +241,6 @@ func (s *Store) Issue(in IssueInput) (string, *Capability, error) {
 		c.MaxRenews = in.LeaseMaxRenews
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.caps[sum] = c
 	if err := s.saveLocked(); err != nil {
 		delete(s.caps, sum)
@@ -242,6 +248,29 @@ func (s *Store) Issue(in IssueInput) (string, *Capability, error) {
 	}
 	s.notifyCapabilityLocked(c)
 	return token, c.Clone(), nil
+}
+
+// activeParent snapshots an active derivation parent. The same check runs
+// under the issue lock, so End cannot miss a child inserted after revocation.
+func (s *Store) activeParent(hash string) (*Capability, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, err := s.activeParentLocked(hash, s.clock().UTC())
+	if err != nil {
+		return nil, err
+	}
+	return c.Clone(), nil
+}
+
+func (s *Store) activeParentLocked(hash string, now time.Time) (*Capability, error) {
+	c := s.caps[hash]
+	if c == nil {
+		return nil, ErrNotFound
+	}
+	if d := c.active(now); d != nil {
+		return nil, d
+	}
+	return c, nil
 }
 
 // issueKind resolves the capability kind. An unspecified kind is inferred from

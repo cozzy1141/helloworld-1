@@ -186,7 +186,7 @@ func TestLeaseDeriveIntegrationCannotWiden(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, _, err := f.client.Derive(context.Background(), parent.Token, DeriveSpec{
-		Lane: "lane-child-plain",
+		Lane: "lane-child-plain", Lease: plainSpec.Lease, Backend: plainSpec.Backend,
 		Grants: []Grant{{
 			Entry: "git/test", Ops: []string{OpPush},
 			RefAllow: []string{"refs/heads/beta"}, AllowIntegration: true,
@@ -202,7 +202,7 @@ func TestLeaseDeriveIntegrationCannotWiden(t *testing.T) {
 		t.Fatal(err)
 	}
 	child, _, err := f.client.Derive(context.Background(), integrationParent.Token, DeriveSpec{
-		Lane: "lane-int-child",
+		Lane: "lane-int-child", Lease: integrationSpec.Lease, Backend: integrationSpec.Backend,
 		Grants: []Grant{{
 			Entry: "git/test", Ops: []string{OpPush},
 			RefAllow: []string{"refs/heads/beta"}, AllowIntegration: true,

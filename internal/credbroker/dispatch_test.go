@@ -244,7 +244,7 @@ func TestDispatchDeclarationRestrictions(t *testing.T) {
 	}
 	for name, mutate := range cases {
 		spec := base
-		spec.Grants = respGrants(base.Grants)
+		spec.Grants = cloneGrants(base.Grants)
 		mutate(&spec)
 		if err := spec.Validate(); err == nil {
 			t.Errorf("%s: expected validation error", name)
