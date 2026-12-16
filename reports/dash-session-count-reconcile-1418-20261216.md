@@ -3,7 +3,7 @@
 - lane：`lane-dashsess1418`（branch suffix `lane-dashsess1418`）
 - marker：`DASH-SESSION-COUNT-RECONCILE-1418-DONE`
 - 分支：`fix/dash-session-count-reconcile-20261216`（只推此分支；不推 `main`/`beta`）
-- 基线：`origin/beta` @ `b79f2d5b4b4ae3ee4d5171cd619d27da47e5d7c8`
+- 基线：`origin/beta` @ `b79f2d5b4b4ae3ee4d5171cd619d27da47e5d7c8`；收尾时 `origin/beta` 已前进到 `8d2e477`（含其他 lane 已合入的 mailbox 等），已合并进本分支，本分支相对 `origin/beta` 仅改本报告所述 8 个文件
 - 隔离 worktree：`/work/bridge-lane-dashsess1418`
 - 会话临时目录：`/tmp/lane-dashsess1418/`
 - 范围：在既有 `internal/dash/data_envelope.go` 聚合信封与 dash 三态口径之上扩展；补磁盘转录增长口径、按池三拆、三源对账与红标；未重建聚合信封、未部署、未重启控制面、未改生产配置、未推 `beta`/`main`。
