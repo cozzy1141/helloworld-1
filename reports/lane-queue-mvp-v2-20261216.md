@@ -3,7 +3,7 @@
 - Marker: `BRIDGE-LANE-QUEUE-MVP-V2-DONE`
 - Lane: `lane-laneqmvp1427`
 - 分支: `fix/bridge-lane-queue-mvp-v2-20261216`
-- 基线: `origin/beta` @ `f90ea98`（工作树 `/work/bridge-laneqmvp-880c0035`）
+- 基线: `origin/beta` @ `f90ea98`，合入 beta 前已同步最新 `origin/beta` @ `f830afe`（工作树 `/work/bridge-laneqmvp-880c0035`）
 - 范围: 审计 beta 现有 `internal/lanequeue`，实现最关键缺口切片并补单测
 
 ## 1. 验收项逐条审计（缺口表）
