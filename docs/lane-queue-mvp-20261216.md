@@ -33,6 +33,10 @@ WAL、`busy_timeout`、`_txlock=immediate`、单连接，深度检查和 claim �
 默认文件 `~/.local/state/bridge/lane-queue.db`（`0600`），可用
 `BRIDGE_LANE_QUEUE` 或 `BRIDGE_STATE_DIR` 覆盖。
 
+`bridge laneq` 的所有子命令（包括 `serve`）都通过 `lanequeue.Open` 启动：它会
+自动创建父目录、数据库文件、WAL 和 schema（`CREATE TABLE IF NOT EXISTS`），
+重复/并发启动是幂等的；部署不依赖预先存在的 `lane-queue.db`。
+
 ## 状态机
 
 ```
@@ -145,7 +149,9 @@ fail-open（只记录警告），但账本已有的未终结 started 会让票�
   不会回退到本地执行。
 - `working_dir` 由派发端点在目标执行端解析；控制面不做本地 `stat`（控制面与执行端
   可能不共享文件系统）。
-- dash 只打开 SQLite 的只读连接；队列不存在或不可读时显示错误/隐藏面板，不修改状态。
+- dash 只打开 SQLite 的只读连接，不创建、不修改队列文件。数据库文件不存在时按
+  “未初始化”的空队列展示（`missing=true`，面板显示未启用），不是读取错误；
+  文件损坏或不可读仍显示错误，二者不混淆。
 
 ## 验收冒烟
 

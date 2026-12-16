@@ -898,6 +898,45 @@ func TestExecQueueVisible(t *testing.T) {
 	}
 }
 
+func TestLaneQueueMissingIsEmptyNotError(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "lane-queue.db")
+	c := New(loadRouter(t, ""), Config{History: 10, LaneQueuePath: path})
+	c.Refresh(context.Background())
+	snap := c.Snapshot()
+	if !snap.LaneQueueOn {
+		t.Fatal("configured lane queue should be marked on")
+	}
+	if snap.LaneQueueErr != "" {
+		t.Fatalf("missing db should not be an error: %q", snap.LaneQueueErr)
+	}
+	if snap.LaneQueue == nil || !snap.LaneQueue.Missing {
+		t.Fatalf("lane queue = %+v, want Missing=true", snap.LaneQueue)
+	}
+	if snap.LaneQueue.Stats.Total != 0 || len(snap.LaneQueue.Tickets) != 0 {
+		t.Fatalf("missing db should be empty: %+v", snap.LaneQueue)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("dash must not create the lane queue db: stat err=%v", err)
+	}
+}
+
+func TestLaneQueueCorruptIsError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "lane-queue.db")
+	if err := os.WriteFile(path, []byte("not a sqlite database\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := New(loadRouter(t, ""), Config{History: 10, LaneQueuePath: path})
+	c.Refresh(context.Background())
+	snap := c.Snapshot()
+	if snap.LaneQueue != nil || snap.LaneQueueErr == "" {
+		t.Fatalf("corrupt db should surface an error: view=%+v err=%q", snap.LaneQueue, snap.LaneQueueErr)
+	}
+	if !strings.Contains(snap.LaneQueueErr, "lane 队列不可读") {
+		t.Fatalf("error = %q", snap.LaneQueueErr)
+	}
+}
+
 func TestSchedEndpointDisabled(t *testing.T) {
 	c := New(loadRouter(t, ""), Config{History: 10})
 	c.Refresh(context.Background())
