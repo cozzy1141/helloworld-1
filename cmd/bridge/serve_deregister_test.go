@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -124,5 +125,73 @@ func TestRunReverseTransientKeepsBackoff(t *testing.T) {
 	}
 	if got := cleanupCalls.Load(); got != 0 {
 		t.Fatalf("transient failure must not trigger cleanup, calls=%d", got)
+	}
+}
+
+// 在线后被删卡/offboard：relay 移除后端并断开旧隧道，执行端重连收到
+// ERR deregistered 后调用 cleanup 一次并退出 0，不再无限退避。
+func TestRunReverseOnlineThenOffboardCleansUp(t *testing.T) {
+	goodToken := strings.Repeat("t", 32)
+	var mu sync.Mutex
+	specs := []relay.BackendSpec{{Name: "agent", Addr: "127.0.0.1:0"}}
+	src := func() []relay.BackendSpec {
+		mu.Lock()
+		defer mu.Unlock()
+		out := make([]relay.BackendSpec, 0, len(specs))
+		return append(out, specs...)
+	}
+	rs := relay.New(relay.Config{Token: goodToken, BackendsSource: src, Logf: func(string, ...any) {}})
+	defer rs.CloseBackends()
+	if added, removed := rs.SyncBackends(); len(added) != 1 || added[0] != "agent" || len(removed) != 0 {
+		t.Fatalf("初始同步应新增 agent: +%v -%v", added, removed)
+	}
+	srv := httptest.NewServer(rs.Handler())
+	defer srv.Close()
+	url := "ws" + strings.TrimPrefix(srv.URL, "http") + relay.RegisterPath
+
+	sig := make(chan os.Signal, 1)
+	var cleanupCalls atomic.Int32
+	done := make(chan int, 1)
+	go func() {
+		done <- runReverseWithCleanup(url, "agent", goodToken, "", http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}),
+			time.Second, 0, sig, nil, func() error {
+				cleanupCalls.Add(1)
+				return nil
+			})
+	}()
+
+	// 先确认在线。
+	online := false
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(rs.Agents()) == 1 {
+			online = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !online {
+		t.Fatal("执行端未能先注册在线")
+	}
+
+	// 删卡：真相源移除 agent，relay 断开在线隧道。
+	mu.Lock()
+	specs = specs[:0]
+	mu.Unlock()
+	added, removed := rs.SyncBackends()
+	if len(added) != 0 || len(removed) != 1 || removed[0] != "agent" {
+		t.Fatalf("删卡同步应移除 agent: +%v -%v", added, removed)
+	}
+
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("删卡后应退出 0，got %d", code)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("删卡后执行端未在重连时停止并退出")
+	}
+	if got := cleanupCalls.Load(); got != 1 {
+		t.Fatalf("cleanup calls = %d, want 1", got)
 	}
 }

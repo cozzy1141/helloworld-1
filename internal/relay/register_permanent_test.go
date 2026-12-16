@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -177,4 +178,69 @@ func rawRegisterAt(t *testing.T, url, name, token, ts string) (string, error) {
 	_ = ws.SetReadDeadline(time.Now().Add(3 * time.Second))
 	_, data, err := ws.ReadMessage()
 	return string(data), err
+}
+
+// v3 冲突回归：beta 侧热加载计数（hotReload/SyncBackends）与修复侧永久拒绝
+// （backendsReady/ERR）必须同时生效。真相源删掉在线后端后，旧执行端重连
+// 得到 ERR deregistered；真相源短暂读不到时仍保持瞬时语义，不发 ERR。
+func TestHotReloadRemovalCoexistsWithPermanentRejectAndStats(t *testing.T) {
+	token := strings.Repeat("t", 32)
+	var mu sync.Mutex
+	specs := []BackendSpec{{Name: "agent", Addr: "127.0.0.1:0"}}
+	unavailable := false
+	src := func() []BackendSpec {
+		mu.Lock()
+		defer mu.Unlock()
+		if unavailable {
+			return nil
+		}
+		out := make([]BackendSpec, 0, len(specs))
+		return append(out, specs...)
+	}
+	rs := New(Config{Token: token, BackendsSource: src, Logf: func(string, ...any) {}})
+	defer rs.CloseBackends()
+	srv := httptest.NewServer(rs.Handler())
+	defer srv.Close()
+	url := "ws" + strings.TrimPrefix(srv.URL, "http") + RegisterPath
+
+	if added, removed := rs.SyncBackends(); len(added) != 1 || added[0] != "agent" || len(removed) != 0 {
+		t.Fatalf("首次同步应新增 agent: +%v -%v", added, removed)
+	}
+	if ack, err := rawRegisterAt(t, url, "agent", token, strconv.FormatInt(time.Now().Unix(), 10)); err != nil || !strings.HasPrefix(ack, "OK agent") {
+		t.Fatalf("策略内 agent 应可注册: ack=%q err=%v", ack, err)
+	}
+
+	// dash 删卡/offboard：真相源变成非 nil 空表。
+	mu.Lock()
+	specs = specs[:0]
+	mu.Unlock()
+	if added, removed := rs.SyncBackends(); len(added) != 0 || len(removed) != 1 || removed[0] != "agent" {
+		t.Fatalf("删卡同步应移除 agent: +%v -%v", added, removed)
+	}
+	ack, err := rawRegisterAt(t, url, "agent", token, strconv.FormatInt(time.Now().Unix()+1, 10))
+	if err != nil {
+		t.Fatalf("读取永久拒绝应答失败: %v", err)
+	}
+	if ack != "ERR deregistered" {
+		t.Fatalf("删卡后注册应答 = %q, want ERR deregistered", ack)
+	}
+	hr := rs.HotReloadStats()
+	if hr.Syncs < 2 || hr.Added != 1 || hr.Removed != 1 || hr.SourceUnavailable != 0 {
+		t.Fatalf("热加载计数异常（beta 侧统计不能因冲突丢失）: %+v", hr)
+	}
+
+	// 真相源短暂读不到：保持瞬时语义，且 source_unavailable 计数照常增长。
+	mu.Lock()
+	unavailable = true
+	mu.Unlock()
+	if added, removed := rs.SyncBackends(); len(added) != 0 || len(removed) != 0 {
+		t.Fatalf("真相源不可用不应产生变更: +%v -%v", added, removed)
+	}
+	hr = rs.HotReloadStats()
+	if hr.Syncs < 3 || hr.SourceUnavailable != 1 {
+		t.Fatalf("source_unavailable 计数应+1: %+v", hr)
+	}
+	if ack, err := rawRegisterAt(t, url, "agent", token, strconv.FormatInt(time.Now().Unix()+2, 10)); err == nil && strings.HasPrefix(ack, "ERR ") {
+		t.Fatalf("真相源不可用时不能发永久拒绝 ERR: ack=%q", ack)
+	}
 }
