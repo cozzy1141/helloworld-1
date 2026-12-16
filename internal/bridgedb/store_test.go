@@ -62,7 +62,7 @@ func TestStandaloneInitIdempotentAndAllTables(t *testing.T) {
 				t.Fatalf("close: %v", err)
 			}
 			s2 := openTest(t, dir, tc.role, tc.source)
-			if h2 := s2.Health(ctx); h2.Status != "ok" || h2.SchemaVersion != 1 {
+			if h2 := s2.Health(ctx); h2.Status != "ok" || h2.SchemaVersion != CurrentSchemaVersion {
 				t.Fatalf("reopen health=%+v", h2)
 			}
 			var instances, migrations int
@@ -75,8 +75,8 @@ func TestStandaloneInitIdempotentAndAllTables(t *testing.T) {
 			if err := s2.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&migrations); err != nil {
 				t.Fatal(err)
 			}
-			if migrations != 1 {
-				t.Fatalf("schema_migrations=%d want 1", migrations)
+			if migrations != 2 {
+				t.Fatalf("schema_migrations=%d want 2", migrations)
 			}
 			st, err := os.Stat(filepath.Join(dir, "bridge.db"))
 			if err != nil {
@@ -101,6 +101,8 @@ func TestSchemaHasRequiredTablesAndNoCredentialColumns(t *testing.T) {
 		"schema_migrations", "instances", "outbox", "idempotency_keys",
 		"advisory_locks", "affinity", "placement_pins", "tasks", "dispatches",
 		"receipts", "lane_inbox", "agent_ops", "runtime_state",
+		"lane_bindings", "messages", "message_deliveries", "message_acks",
+		"topic_subscriptions", "mailbox_cursors",
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'`)
 	if err != nil {
@@ -152,7 +154,8 @@ func TestNewerSchemaStartsDegraded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.db.Exec(`INSERT INTO schema_migrations(version,name,checksum,applied_at,applied_by) VALUES(2,'future','x',1,'test')`); err != nil {
+	if _, err := s.db.Exec(`INSERT INTO schema_migrations(version,name,checksum,applied_at,applied_by)
+		VALUES((SELECT MAX(version)+1 FROM schema_migrations),'future','x',1,'test')`); err != nil {
 		t.Fatal(err)
 	}
 	_ = s.Close()
@@ -164,7 +167,7 @@ func TestNewerSchemaStartsDegraded(t *testing.T) {
 	}
 	defer s2.Close()
 	h := s2.Health(context.Background())
-	if h.Status != "degraded" || h.DegradedReason != "schema_newer" || h.SchemaVersion != 2 {
+	if h.Status != "degraded" || h.DegradedReason != "schema_newer" || h.SchemaVersion != CurrentSchemaVersion+1 {
 		t.Fatalf("health=%+v", h)
 	}
 	if _, err := s2.AppendEvent(context.Background(), EventInput{Kind: "test"}); err == nil {
