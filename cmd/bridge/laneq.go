@@ -15,6 +15,7 @@ import (
 
 	"github.com/stickland1101/bridge/internal/bridgedb"
 	"github.com/stickland1101/bridge/internal/dispatch"
+	"github.com/stickland1101/bridge/internal/envsep"
 	"github.com/stickland1101/bridge/internal/fslock"
 	"github.com/stickland1101/bridge/internal/lanequeue"
 	"github.com/stickland1101/bridge/internal/sched"
@@ -36,11 +37,14 @@ func cmdLaneq(args []string) {
 	unifiedDB := fs.String("unified-db", bridgedb.ConfiguredPath("laneq"), "统一 DB（phase 1 可选；写入需 BRIDGE_DB_WRITE/DUAL_WRITE，读取需 BRIDGE_DB_READ=lane_queue；空表示关闭，legacy SQLite 仍是权威）")
 	ledgerPath := fs.String("ledger", dispatch.DefaultLedgerPath(), "dispatch 幂等账本 JSONL")
 	maxDepth := fs.Int("max-depth", lanequeue.DefaultMaxDepth, "排队深度上限（默认 2×目标并发）")
+	maxBacktestDepth := fs.Int("max-backtest-depth", lanequeue.DefaultMaxBacktestDepth, "回测队列独立深度上限（不占普通 lane 槽位）")
 	maxAttempts := fs.Int("max-attempts", lanequeue.DefaultMaxAttempts, "单票最大派发尝试次数")
 	jsonOut := fs.Bool("json", false, "输出 JSON")
 	quiet := fs.Bool("quiet", false, "serve 时只输出错误")
 
 	agentType := fs.String("agent", "", "enqueue: agent 类型（如 pi / claude_code）")
+	envTier := fs.String("env-tier", strings.TrimSpace(os.Getenv("BRIDGE_ENV_TIER")), "enqueue: 环境分级 prod|staging|backtest（默认 prod）")
+	laneID := fs.String("lane-id", strings.TrimSpace(os.Getenv("BRIDGE_LANE_ID")), "enqueue: lane 标识（backtest 必填，用于工作区与 /tmp 隔离）")
 	workingDir := fs.String("dir", "", "enqueue: 工作目录")
 	prompt := fs.String("prompt", "", "enqueue: 任务文本（<=1MiB；大任务请用 -prompt-file/-prompt-ref）")
 	promptFile := fs.String("prompt-file", "", "enqueue: 从文件读取任务文本")
@@ -77,7 +81,7 @@ func cmdLaneq(args []string) {
 	}
 	switch sub {
 	case "enqueue":
-		laneqEnqueue(rest, *dbPath, *ledgerPath, *maxDepth, *unifiedDB, *agentType, *workingDir,
+		laneqEnqueue(rest, *dbPath, *ledgerPath, *maxDepth, *maxBacktestDepth, *unifiedDB, *agentType, *envTier, *laneID, *workingDir,
 			*prompt, *promptFile, *promptRef, *dispatchID, *model, *priority, *estMB,
 			*requestedBackend, *ttl, *deadline, *jsonOut)
 	case "list":
@@ -87,7 +91,7 @@ func cmdLaneq(args []string) {
 	case "complete":
 		laneqComplete(rest, *dbPath, *ledgerPath, *maxDepth, *unifiedDB, *completeDetail, *jsonOut)
 	case "serve":
-		laneqServe(*dbPath, *ledgerPath, *maxDepth, *maxAttempts, *unifiedDB, *interval, *once,
+		laneqServe(*dbPath, *ledgerPath, *maxDepth, *maxBacktestDepth, *maxAttempts, *unifiedDB, *interval, *once,
 			*dispatchURL, *tokenEnv, *dispatchTimeout, *grantLease, *dispatchedTTL,
 			*retryBackoff, *maxBatch, *configPath, *jsonOut, *quiet)
 	case "help", "-h", "--help":
@@ -103,12 +107,14 @@ func laneqUsage(w io.Writer) {
 	fmt.Fprint(w, `用法: bridge laneq <enqueue|list|cancel|complete|serve> [flags]
 
 enqueue  -dispatch-id ID -agent TYPE -dir DIR [-prompt TEXT|-prompt-file F|-prompt-ref REF]
+         [-env-tier prod|staging|backtest] [-lane-id ID]
          [-model M] [-priority N] [-est-mb N] [-backend NAME] [-ttl 45m] [-deadline RFC3339]
 list     [-state STATE] [-limit 30] [-json]
 cancel   <ticket_id|dispatch_id> [-reason TEXT] [-json]
 complete <ticket_id|dispatch_id> [-detail TEXT] [-json]
 serve    [-once] [-interval 3s] [-dispatch-url URL] [-dispatch-token-env ENV]
-         [-config backends.json] [-max-depth 26] [-max-batch 64] [-dispatched-ttl 45m] [-json] [-quiet]
+         [-config backends.json] [-max-depth 26] [-max-backtest-depth 4]
+         [-max-batch 64] [-dispatched-ttl 45m] [-json] [-quiet]
 
 默认文件: `+lanequeue.DefaultPath()+`
 派发 token 只从环境变量读取，不落盘、不打印。serve 默认 fail-closed：
@@ -116,7 +122,7 @@ serve    [-once] [-interval 3s] [-dispatch-url URL] [-dispatch-token-env ENV]
 `)
 }
 
-func laneqEnqueue(rest []string, dbPath, ledgerPath string, maxDepth int, unifiedDB, agentType, workingDir,
+func laneqEnqueue(rest []string, dbPath, ledgerPath string, maxDepth, maxBacktestDepth int, unifiedDB, agentType, envTier, laneID, workingDir,
 	prompt, promptFile, promptRef, dispatchID, model string, priority int, estMB int64,
 	requestedBackend string, ttl time.Duration, deadlineRaw string, jsonOut bool) {
 	if len(rest) > 0 {
@@ -156,7 +162,8 @@ func laneqEnqueue(rest []string, dbPath, ledgerPath string, maxDepth int, unifie
 		os.Exit(2)
 	}
 	store, err := lanequeue.Open(lanequeue.Options{
-		Path: dbPath, MaxDepth: maxDepth, LedgerPath: ledgerPath,
+		Path: dbPath, MaxDepth: maxDepth, MaxBacktestDepth: maxBacktestDepth,
+		LedgerPath: ledgerPath, EnvPolicy: envsep.PolicyFromEnv(),
 		UnifiedPath: laneqUnifiedWritePath(unifiedDB), Logf: laneqLogf(false),
 	})
 	if err != nil {
@@ -166,7 +173,8 @@ func laneqEnqueue(rest []string, dbPath, ledgerPath string, maxDepth int, unifie
 	defer store.Close()
 	ctx := context.Background()
 	res, err := store.Enqueue(ctx, lanequeue.EnqueueRequest{
-		DispatchID: dispatchID, AgentType: agentType, WorkingDir: workingDir,
+		DispatchID: dispatchID, AgentType: agentType, EnvTier: envTier,
+		LaneID: laneID, WorkingDir: workingDir,
 		Prompt: prompt, PromptRef: strings.TrimSpace(promptRef), Model: model,
 		Priority: priority, EstMB: estMB, RequestedBackend: requestedBackend,
 		TTL: ttl, DeadlineMS: deadlineMS,
@@ -326,12 +334,13 @@ func laneqComplete(rest []string, dbPath, ledgerPath string, maxDepth int, unifi
 	fmt.Printf("completed: %s state=%s dispatch_id=%s\n", t.TicketID, t.State, t.DispatchID)
 }
 
-func laneqServe(dbPath, ledgerPath string, maxDepth, maxAttempts int, unifiedDB string, interval time.Duration, once bool,
+func laneqServe(dbPath, ledgerPath string, maxDepth, maxBacktestDepth, maxAttempts int, unifiedDB string, interval time.Duration, once bool,
 	dispatchURL, tokenEnv string, dispatchTimeout, grantLease, dispatchedTTL, retryBackoff time.Duration,
 	maxBatch int, configPath string, jsonOut, quiet bool) {
 	logf := laneqLogf(quiet)
 	store, err := lanequeue.Open(lanequeue.Options{
-		Path: dbPath, MaxDepth: maxDepth, LedgerPath: ledgerPath,
+		Path: dbPath, MaxDepth: maxDepth, MaxBacktestDepth: maxBacktestDepth,
+		LedgerPath: ledgerPath, EnvPolicy: envsep.PolicyFromEnv(),
 		UnifiedPath: laneqUnifiedWritePath(unifiedDB), Logf: logf,
 	})
 	if err != nil {
