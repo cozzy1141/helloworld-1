@@ -337,6 +337,41 @@ func tunnelHost(raw string) string {
 	return u.Host
 }
 
+// Windows 安装脚本、二进制与校验和均来自公开仓 stickland1101/bridge-release
+// v0.1.0 的 GitHub Release（匿名可下载；只发布 amd64 资产）。生成命令显式固定
+// amd64 资产并带 -DownloadUrl/-Sha256，不依赖仓库内安装器的默认镜像源。
+const (
+	windowsReleaseBaseURL   = "https://github.com/stickland1101/bridge-release/releases/download/v0.1.0"
+	windowsInstallScriptURL = windowsReleaseBaseURL + "/install-bridge.ps1"
+	windowsBinaryURL        = windowsReleaseBaseURL + "/bridge-windows-amd64.exe"
+	windowsBinarySHA256URL  = windowsBinaryURL + ".sha256"
+)
+
+// psSingleQuote 把任意字符串包成 PowerShell 单引号字面量（内部单引号双写），
+// 避免设备名/roots/server 闭引号注入额外语句。
+func psSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
+// windowsBootstrapCommand 生成与 dash Windows tab 同形态的管理员 PowerShell
+// 单行安装命令：Bypass 进程级策略 → 导出 code/server → 从公开仓下载 ps1 →
+// 取同名 .sha256 sidecar → 显式传 -DownloadUrl/-Sha256 执行。
+func windowsBootstrapCommand(server, name string, roots []string) string {
+	cmd := "Set-ExecutionPolicy -Scope Process Bypass -Force; " +
+		"$ErrorActionPreference='Stop'; " +
+		"$env:BRIDGE_ENROLL_CODE='brg1_...'; " +
+		"$env:BRIDGE_ENROLL_SERVER=" + psSingleQuote(server) + "; " +
+		"$p=Join-Path $env:TEMP 'install-bridge.ps1'; " +
+		"Invoke-WebRequest " + psSingleQuote(windowsInstallScriptURL) + " -OutFile $p -UseBasicParsing; " +
+		"$s=((Invoke-WebRequest " + psSingleQuote(windowsBinarySHA256URL) + " -UseBasicParsing).Content -split '\\s+')[0]; " +
+		"& $p -Name " + psSingleQuote(name) +
+		" -DownloadUrl " + psSingleQuote(windowsBinaryURL) + " -Sha256 $s"
+	if len(roots) > 0 {
+		cmd += " -Roots " + psSingleQuote(strings.Join(roots, ","))
+	}
+	return cmd
+}
+
 // RenderBootstrapPackage 按 bootstrap.profile 渲染启动包：serve 命令、
 // 托管形态（systemd unit / 阻塞脚本 / docker）与 artifacts 安装列表。
 func RenderBootstrapPackage(p Policy) string {
@@ -353,17 +388,19 @@ func RenderBootstrapPackage(p Policy) string {
 	fmt.Fprintf(&b, "# serve 命令（token 只走环境变量或 0600/ACL 文件，不回显）：\n%s\n\n", ServeCommand(p))
 	switch profile {
 	case BootstrapWindows:
+		server := "https://" + tunnelHost(tunnel)
+		winCmd := windowsBootstrapCommand(server, p.Name, p.Roots)
 		fmt.Fprintf(&b, "# Windows 原生（管理员 PowerShell；无需 WSL2 / Docker）：\n")
 		fmt.Fprintf(&b, "#   1) 在 dash 设备页生成 profile=windows 的一次性注册码（brg1_...）\n")
-		fmt.Fprintf(&b, "#   2) 下载并运行 deploy/windows/install-bridge.ps1：\n")
-		fmt.Fprintf(&b, "#      .\\install-bridge.ps1 -EnrollCode 'brg1_...' -Server https://code.stickland.top -Name %s\n", p.Name)
+		fmt.Fprintf(&b, "#   2) 从公开仓 stickland1101/bridge-release v0.1.0 下载 install-bridge.ps1 并运行（把 brg1_... 换成注册码）：\n")
+		fmt.Fprintf(&b, "#      %s\n", winCmd)
 		fmt.Fprintf(&b, "#   脚本会：兑换 POST /api/device/enroll -> 下载 bridge-windows-amd64.exe 并校验 SHA-256\n")
 		fmt.Fprintf(&b, "#           -> 写 C:\\ProgramData\\bridge\\bridge.token（仅 SYSTEM/Administrators）\n")
 		fmt.Fprintf(&b, "#           -> 注册计划任务 bridge-serve（AtStartup，SYSTEM，失败重启）并启动 serve\n")
 		fmt.Fprintf(&b, "#   日志：C:\\ProgramData\\bridge\\serve.log\n")
 		fmt.Fprintf(&b, "#   出站防火墙：只需允许 TCP 443 到 relay（%s），不监听任何入站端口\n\n", tunnelHost(tunnel))
 		fmt.Fprintf(&b, "# 手动排查用 serve 命令：\n%s\n\n", ServeCommand(p))
-		fmt.Fprintf(&b, "# 卸载：deploy/windows/uninstall-bridge.ps1（停任务、删自启、删 token）；再到 UI 删除设备吊销\n\n")
+		fmt.Fprintf(&b, "# 卸载：从仓库 deploy/windows/uninstall-bridge.ps1 取得并执行（停任务、删自启、删 token）；再到 UI 删除设备吊销\n\n")
 	case BootstrapDocker:
 		ver := p.Bootstrap.PiVersion
 		if ver == "" {
