@@ -18,8 +18,9 @@ owner APIs. Do not point the pilot at a shared DB with live direct writers.
 
 Executable DDL and migration checks are in
 [`internal/bridgedb/schema.go`](../internal/bridgedb/schema.go): v1 base,
-v2 mailbox, v3 lane attempt epoch, v4 `source_observations`. The credential
-metadata tables have a separate, forward-only ledger in
+v2 mailbox, v3 lane attempt epoch, v4 `source_observations(source PRIMARY KEY,
+revision, observed_at_ms, row_count, fingerprint)`. The credential metadata
+tables have a separate, forward-only ledger in
 [`internal/credevents/schema.go`](../internal/credevents/schema.go).
 
 | Domain / legacy authority | Current projection / stable key | History / verification | Candidate status |
@@ -30,7 +31,7 @@ metadata tables have a separate, forward-only ledger in
 | Executors: `executors.json`, dead-state and executor event files | `executors(executor_id)` with state, backend, last seen | Lifecycle in `events`; compare membership and staleness | Passive registry view; pruning belongs to an explicit maintenance actor. |
 | Providers: `provider-status/*.json` and lease publishers | `provider_status(source,provider,backend)` with health, load, age, lease | `provider_status_history` samples + transition `events` | Phase-1 import, no owner ingestion; legacy publication wins. |
 | Lane inbox: `lane-inbox/<lane>/<seq>-<kind>-<ts>.json` | `lanes(lane_id)`; proposed per-consumer cursor, not a GET side effect | `lane_inbox(lane_id,seq)`, dedupe by stable source identity; retain read/unread separately | File inbox still authoritative. Lane **queue** is separate: `lane_queue(ticket_id)`, audit `events`, legacy SQLite first. |
-| Scheduler: leases, admission, affinity, placement, exec queue | `leases(lease_id)`, `lease_queue`, `affinity`, `placement_pins`, typed/allowlisted `runtime_state(namespace,key)`; exec tickets via `lane_queue(queue_kind='exec')` later | `lease_transitions`, structural events; no history row for each poll | Passive file reads for exec queue, leases and affinity. Reaping/claims remain writer duties. |
+| Scheduler: leases, admission, affinity, placement, exec queue | `leases(lease_id)`, `lease_queue`, `affinity`, `placement_pins`, typed/allowlisted `runtime_state(namespace,state_key)`; exec tickets via `lane_queue(queue_kind='exec')` later | `lease_transitions`, structural events; no history row for each poll | Passive file reads for exec queue, leases and affinity. Reaping/claims remain writer duties. |
 | Credentials: broker/keystore and broker audit | Public `cred_capabilities(capability_id)` metadata only | `cred_events` sanitized audit (base schema also has `cred_audit`) | Metadata GET without opening a writer. Live audit DB queries require compatibility opt-in; no credential socket API. |
 
 Use stable IDs and source-scoped de-duplication; names are labels except where
@@ -101,8 +102,11 @@ remain external and the DB does not distribute deployment policy.
    different UIDs; resolve that boundary (or implement separate authenticated
    reader/publisher endpoints) before enabling. Do not widen socket permissions
    or grant observation processes DB-volume write access as a workaround.
-2. Set `-bridge-db-socket` (or `BRIDGE_DB_SOCKET`) for the relay and, separately,
-   dash. Relay commits the complete JSON first, then calls the socket; JSON
+2. Set `-bridge-db-socket` (or `BRIDGE_DB_SOCKET`) on the single
+   `bridge executor relay -all` publisher and, separately, `bridge dash`.
+   Do not share the socket across single-group publishers: each observation
+   replaces the entire set. Check policy alias limits before enabling.
+   Relay commits the complete JSON first, then calls the socket; JSON
    failure skips the mirror, socket failure leaves JSON authoritative and
    doesn't trigger embedded SQLite fallback. Next full heartbeat self-heals
    the mirror; no backfill or empty seeding is needed. `db import-relay` is
@@ -176,9 +180,25 @@ retention, rollups and quota enforcement are not in the pilot.
   delta; equality is not identity proof. Relay presence is a separate check
   (agents are not sessions); never sum these counts. Tests cover 0 vs 0 and
   event 2 vs API 3 (delta -1) even when transcript enrichment displays 3.
-- Focused Go tests passed for owner, DB, credentials, dash, enrollment,
-  locking, lane queue, relay, scheduler, sessions, exec queue and CLI. New
-  issues for rollout: cold `mode=ro` creates sidecars, read-side permission
-  repairs and audit/store initialization needed removal, mixed UIDs and
-  unfenced writers block shared deployment, lane shadow has no completeness
-  proof. No service deployment, restart or `main`/`beta` push.
+### Verification receipt
+
+Code under test: `b1e809bee31fcf38d1efa71f518924d475b5db3a` (feature ref
+verified after push). The earlier passive-reader commit is `56863ae`.
+
+| Check | Result |
+|---|---|
+| `go test -p 3 ./internal/{stateowner,bridgedb,credbroker,credevents,dash,enroll,fslock,lanequeue,relayctl,sched,sessionlog,taskqueue} ./cmd/bridge` | Pass |
+| `go test -v ./internal/dash -run 'TestTwoPassiveDashboards\|TestRelayPilot' -count=1` | Pass; zero mutations in the accelerated fixture above |
+| `go test -race` on selected owner, relay snapshot, dash acceptance and session reconciliation tests | Pass |
+| `GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./cmd/bridge` | Pass (cross-build; socket owner is Unix-only) |
+| `go test -p 4 ./...` | Nonzero: `cmd/acp-remote` `TestDeferredSessionNewFrameIsSingleLineNDJSON`, `TempDir RemoveAll cleanup: directory not empty`. Reproduced with `-count=20` on both the candidate and beta base `96719f0`. |
+| Windows vet including `./cmd/bridge` | Nonzero: unchanged `cmd/bridge/relay_rebuild_deploy_test.go:208:25: undefined: syscall.Credential`. |
+
+New issues reported to lane `unified-db-gpt62sol-20261216`: cold `mode=ro`
+creates sidecars (seq 6/7); mixed UIDs and incomplete lane shadow/CLI fallback
+(seq 9); read-side enrollment/device permission repairs and credential store/
+audit initialization (seq 10, removed from passive paths); baseline test/vet
+failures (seq 11). Unsupported live lane/credential readers, same-UID socket
+access, and unfenced writers remain rollout gates. No production resources
+were measured and no service was deployed or restarted. Only the feature ref
+is a beta candidate; `main` and `beta` were not pushed.
