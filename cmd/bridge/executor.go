@@ -31,6 +31,7 @@ import (
 	"github.com/stickland1101/bridge/internal/execstate"
 	"github.com/stickland1101/bridge/internal/executor"
 	"github.com/stickland1101/bridge/internal/relayctl"
+	"github.com/stickland1101/bridge/internal/stateowner"
 )
 
 func cmdExecutor(args []string) {
@@ -53,6 +54,7 @@ func cmdExecutor(args []string) {
 	controlPath := fs.String("control", relayctl.DefaultControlPath(), "relay group 控制文件（面板写入，relay 读取）")
 	statusPath := fs.String("status", relayctl.DefaultStatusPath(), "relay group 状态文件（relay 写入，面板读取）")
 	bridgeDB := fs.String("bridge-db", bridgedb.WriteConfiguredPath("relay"), "统一 DB 路径（phase 1 可选镜像；空表示关闭，JSON 仍是权威）")
+	bridgeDBSocket := fs.String("bridge-db-socket", os.Getenv(stateowner.SocketEnv), "单写者 Unix socket（非空则不直连 SQLite；JSON 仍是权威）")
 	maxConns := fs.Int("max-conns", 0, "每个后端端口的并发连接上限（0 取默认值）")
 	policyRefresh := fs.Duration("policy-refresh", 2*time.Second, "策略目录重扫间隔；0 只在启动与注册时扫")
 	eventsPath := fs.String("executor-events", execstate.DefaultEventsPath(), "执行端死亡事件流（JSONL，异常断开时追加）")
@@ -205,15 +207,16 @@ func cmdExecutor(args []string) {
 		}
 		// 直接进多 group 主循环：参数全部来自策略，命令行里不再有端口/密钥。
 		runRelayGroups(selected, relayGroupOptions{
-			PolicyDir:     polDir,
-			ControlPath:   *controlPath,
-			StatusPath:    *statusPath,
-			BridgeDBPath:  *bridgeDB,
-			MaxConns:      *maxConns,
-			PolicyRefresh: *policyRefresh,
-			EventsPath:    *eventsPath,
-			DeadPath:      *deadPath,
-			Tunnel:        tunnelFlags.options(),
+			PolicyDir:      polDir,
+			ControlPath:    *controlPath,
+			StatusPath:     *statusPath,
+			BridgeDBPath:   *bridgeDB,
+			BridgeDBSocket: *bridgeDBSocket,
+			MaxConns:       *maxConns,
+			PolicyRefresh:  *policyRefresh,
+			EventsPath:     *eventsPath,
+			DeadPath:       *deadPath,
+			Tunnel:         tunnelFlags.options(),
 		})
 	default:
 		fmt.Fprintln(os.Stderr, usage)

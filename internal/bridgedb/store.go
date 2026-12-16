@@ -24,6 +24,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/stickland1101/bridge/internal/fslock"
 	_ "modernc.org/sqlite"
 )
 
@@ -36,7 +37,7 @@ const (
 	sqliteBusyTimeoutMS = 5000
 	sqliteReadBusyTOMS  = 2000
 	// CurrentSchemaVersion is the largest migration this binary understands.
-	CurrentSchemaVersion = 3
+	CurrentSchemaVersion = 4
 
 	defaultLaneTTL       = 45 * time.Minute
 	defaultGrantLease    = 2 * time.Minute
@@ -116,10 +117,13 @@ type Options struct {
 	Hostname   string
 	PID        int
 	NoRegister bool
-	// ReadOnly opens an existing database without migrations, instance
-	// registration, or any write. Dash uses this so rendering never creates or
-	// mutates unified state.
+	// ReadOnly opens an existing main DB without migrations or instance
+	// registration. SQLite can still create or touch WAL/SHM sidecars; strict
+	// observers must use an owner's read API instead.
 	ReadOnly bool
+	// ExclusiveWriter is for the owner service. Direct writers from this
+	// release take a shared lock and cannot open while the owner is active.
+	ExclusiveWriter bool
 }
 
 // Health is the non-fatal startup status returned by Health. A newer schema
@@ -142,6 +146,7 @@ type Store struct {
 	opts       Options
 	instanceID string
 	degraded   string
+	writerLock *os.File
 	closeOnce  sync.Once
 }
 
@@ -205,6 +210,17 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(abs), 0o700); err != nil {
 		return nil, fmt.Errorf("bridgedb: create state dir: %w", err)
 	}
+	abs, lock, err := fslock.SQLiteWriter(abs, opts.ExclusiveWriter)
+	if err != nil {
+		return nil, fmt.Errorf("bridgedb: %w", err)
+	}
+	opts.Path = abs
+	var keepLock bool
+	defer func() {
+		if !keepLock {
+			_ = lock.Close()
+		}
+	}()
 	db, err := sql.Open("sqlite", sqliteDSN(abs, false))
 	if err != nil {
 		return nil, fmt.Errorf("bridgedb: open sqlite: %w", err)
@@ -233,11 +249,12 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	s.writerLock, keepLock = lock, true
 	return s, nil
 }
 
-// openReadOnly opens an existing unified DB without creating files or running
-// migrations. A newer on-disk schema remains readable but is reported as
+// openReadOnly opens an existing unified main DB without running migrations.
+// WAL/SHM may still be touched. A newer schema is reported as
 // degraded, which lets readers fall back to legacy JSON during a mixed-version
 // rollout.
 func openReadOnly(ctx context.Context, opts Options, abs string) (*Store, error) {
@@ -358,7 +375,12 @@ func (s *Store) Close() error {
 		return nil
 	}
 	var err error
-	s.closeOnce.Do(func() { err = s.db.Close() })
+	s.closeOnce.Do(func() {
+		err = s.db.Close()
+		if s.writerLock != nil {
+			err = errors.Join(err, s.writerLock.Close())
+		}
+	})
 	return err
 }
 

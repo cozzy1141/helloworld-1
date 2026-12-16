@@ -134,6 +134,26 @@ func (s *AffinityStore) List() ([]Affinity, error) {
 	if err != nil {
 		return nil, err
 	}
+	return sortedAffinities(af), nil
+}
+
+// Observe reads the last published affinity snapshot with no filesystem writes.
+func (s *AffinityStore) Observe() ([]Affinity, error) {
+	raw, err := os.ReadFile(s.path)
+	if err != nil {
+		return nil, err
+	}
+	var af affinityFile
+	if err := json.Unmarshal(raw, &af); err != nil {
+		return nil, fmt.Errorf("decode affinities: %w", err)
+	}
+	if af.Version != 1 || af.Entries == nil {
+		return nil, fmt.Errorf("invalid affinity version or missing entries map")
+	}
+	return sortedAffinities(&af), nil
+}
+
+func sortedAffinities(af *affinityFile) []Affinity {
 	out := make([]Affinity, 0, len(af.Entries))
 	for _, a := range af.Entries {
 		out = append(out, a)
@@ -144,7 +164,7 @@ func (s *AffinityStore) List() ([]Affinity, error) {
 		}
 		return out[i].Key < out[j].Key
 	})
-	return out, nil
+	return out
 }
 
 // UpsertCAS 带版本校验地写入：a.Revision 是决策时看到的版本。若记录已被

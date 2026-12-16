@@ -14,6 +14,7 @@ package dash
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -66,12 +67,13 @@ func credsEntryViews(entries []credbroker.KeyEntry, now time.Time) []credsEntryV
 
 // credsView 是 /api/creds 的返回体。
 type credsView struct {
-	OK      bool             `json:"ok"`
-	Enabled bool             `json:"enabled"`
-	Entries []credsEntryView `json:"entries"`
-	Kinds   []string         `json:"kinds"`
-	Store   string           `json:"store,omitempty"`
-	Error   string           `json:"error,omitempty"`
+	OK           bool             `json:"ok"`
+	Enabled      bool             `json:"enabled"`
+	Entries      []credsEntryView `json:"entries"`
+	Kinds        []string         `json:"kinds"`
+	Store        string           `json:"store,omitempty"`
+	MissingStore bool             `json:"missing_store,omitempty"`
+	Error        string           `json:"error,omitempty"`
 }
 
 // credsStorePath 返回 keys.json 的生效路径。
@@ -148,11 +150,19 @@ func (c *Collector) openCreds() (*credbroker.KeyStore, error) {
 	return credbroker.OpenKeyStore(c.credsStorePath(), master, audit)
 }
 
-// openCredsQueryStore opens the unified DB for read queries without creating
-// it: a missing DB is empty state (missing=true, store=nil), fail-open.
+// openCredsQueryStore keeps missing separate from initialized empty audit
+// results. Direct SQLite is only available in the explicit compatibility mode.
 func (c *Collector) openCredsQueryStore(ctx context.Context) (*credevents.Store, bool, error) {
+	path := c.credsDBPath()
+	if !c.cfg.LegacySQLiteReads {
+		err := passiveSQLiteStatus(path)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, true, nil
+		}
+		return nil, false, err
+	}
 	// OpenForQuery reports existed; invert to this helper's missing semantics.
-	st, existed, err := credevents.OpenForQuery(ctx, credevents.Options{Path: c.credsDBPath()})
+	st, existed, err := credevents.OpenForQuery(ctx, credevents.Options{Path: path})
 	return st, !existed, err
 }
 
@@ -270,7 +280,7 @@ func (c *Collector) handleCredsAudit(w http.ResponseWriter, r *http.Request) {
 	}
 	if missing {
 		writeJSON(w, credevents.Overview{
-			OK: true, DBPath: c.credsDBPath(), GeneratedMS: nowMS,
+			OK: true, DBPath: c.credsDBPath(), GeneratedMS: nowMS, MissingDB: true,
 			Denials:  credevents.EmptyDenialStats(sinceMS, 0),
 			Renewals: credevents.RenewalHealth{NowMS: nowMS, WindowMS: windowMS, FailedRenewCodes: []credevents.Bucket{}},
 		})
@@ -395,13 +405,22 @@ func (c *Collector) credsViewList() credsView {
 		return v
 	}
 	v.Store = c.credsStorePath()
-	ks, err := c.openCreds()
+	master, err := credbroker.LoadKeyMaster(c.cfg.CredsKeyFile)
+	if err == nil {
+		var entries []credbroker.KeyEntry
+		entries, err = credbroker.ReadKeyEntries(v.Store, master)
+		if errors.Is(err, os.ErrNotExist) {
+			v.MissingStore = true
+			return v
+		}
+		if err == nil {
+			v.Entries = credsEntryViews(entries, time.Now())
+		}
+	}
 	if err != nil {
 		v.OK = false
 		v.Error = err.Error()
-		return v
 	}
-	v.Entries = credsEntryViews(ks.List(), time.Now())
 	return v
 }
 

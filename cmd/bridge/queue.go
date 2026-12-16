@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -31,13 +32,21 @@ func cmdQueue(args []string) {
 		os.Exit(2)
 	}
 	tickets, err := taskqueue.Open(*path).Snapshot()
+	if errors.Is(err, os.ErrNotExist) {
+		if *jsonOut {
+			writeJSON(os.Stdout, map[string]any{"path": *path, "status": "no_data"})
+		} else {
+			fmt.Printf("queue: %s\nNo Data\n", *path)
+		}
+		return
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "bridge queue: %v\n", err)
 		os.Exit(1)
 	}
 	if *jsonOut {
 		writeJSON(os.Stdout, map[string]any{
-			"path": *path, "total": len(tickets), "waiters": tickets,
+			"path": *path, "status": "ok", "total": len(tickets), "waiters": tickets,
 		})
 		return
 	}

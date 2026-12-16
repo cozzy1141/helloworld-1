@@ -282,6 +282,7 @@ func TestRegistryStaleExpiry(t *testing.T) {
 // TestRegistryPruneAudited：对账删除必须进审计日志（谁删的、为什么）。
 func TestRegistryPruneAudited(t *testing.T) {
 	f := newServerFixture(t)
+	f.cfg.LegacyStateWriter = true
 	auditPath := filepath.Join(f.dir, "audit.jsonl")
 	store, err := NewAdminStore("", auditPath, "admin", "pw")
 	if err != nil {
@@ -326,6 +327,7 @@ func TestRegistryPruneAudited(t *testing.T) {
 // 并且摘要条目被对账清掉——不靠手工删文件。
 func TestRemovedExecutorNoGhostCard(t *testing.T) {
 	f := newServerFixture(t)
+	f.cfg.LegacyStateWriter = true
 	// 19021 已被 kaggle-balsercamps-3 复用。
 	other := newIdentityHealthServer(t, "kaggle-balsercamps-3", "kaggle", "rt-3", "host-3")
 	writePolicy(t, f.polDir, "kaggle-balsercamps-3", `{"name":"kaggle-balsercamps-3","kind":"kaggle","listen":{"backend":19021}}`)

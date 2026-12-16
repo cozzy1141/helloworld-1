@@ -2504,7 +2504,7 @@ body.modal-open .content{overflow:hidden}
           '<div class="recon-grid">'+rec.sources.map(function(src){
             var bad=src.status!=='ok'||!!src.stale;
             var val=(src.status==='ok'&&src.count!=null)?String(src.count):
-              (src.status==='error'?'Error':'No Data');
+              (src.status==='error'?'Error':src.status==='stale'?'Stale':'No Data');
             var meta=[];
             if(src.age_s!=null) meta.push('age '+src.age_s+'s');
             if(src.stale) meta.push('stale');
@@ -2596,8 +2596,12 @@ body.modal-open .content{overflow:hidden}
       }
       if(poolWarn) schedTone='warn';
       var eq=(st&&st.exec_queue)||[];
-      var eqTxt=eq.length?(' · 执行排队 '+eq.length):'';
-      if(eq.length) schedTone='warn';
+      var eqTxt='';
+      if(st&&st.exec_queue_on){
+        var eqStatus=st.exec_queue_status;
+        eqTxt=' · 执行排队 '+(eqStatus==='ok'?eq.length:eqStatus==='error'?'Error':'No Data');
+        if(eq.length||eqStatus!=='ok') schedTone='warn';
+      }
       var lq=st&&st.lane_queue&&st.lane_queue.stats;
       var lqTxt=lq?(' · lane 队列 '+(lq.queued||0)+'/'+(lq.max_depth||0)):'';
       if(lq&&(lq.queued||0)>0) schedTone='warn';
@@ -2841,19 +2845,27 @@ body.modal-open .content{overflow:hidden}
     if(d.ts) s.ts=d.ts;
     if(d.queue) s.queue=d.queue;
     if(d.providers) s.providers=d.providers;
-    if(d.overview) s.overview=d.overview;
+    ['overview','data_sources','session_registry','session_transcripts','session_reconcile','codeg_connections'].forEach(function(k){
+      if(k in d) s[k]=d[k];
+    });
     if(d.sched_live&&s.sched){
       var sl=d.sched_live;
       ['working_mb','headroom_mb','mem_avail_mb','pressure_full10','local_cli','local_adapters'].forEach(function(k){
         if(sl[k]!==undefined) s.sched[k]=sl[k];
       });
     }
-    if(d.relay_live&&s.relay){s.relay.updated=d.relay_live.updated;s.relay.stale=d.relay_live.stale}
+    if(d.relay_live&&s.relay){
+      var rl=d.relay_live;
+      s.relay.updated=rl.updated;s.relay.stale=rl.stale;
+      (s.relay.groups||[]).forEach(function(g){
+        if(rl.group_updated&&Object.hasOwn(rl.group_updated,g.id)) g.updated=rl.group_updated[g.id];
+      });
+    }
     var by={};(s.backends||[]).forEach(function(b){by[b.name]=b});
     (d.backends||[]).forEach(function(m){
       var b=by[m.name]; if(!b) return;
       ['ok','online','latency_ms','active','sessions','max_jobs','max_sessions','session_idle_s',
-       'note','err','probe_ok','free_sessions','serviceable','last_seen_at','offline_for_s',
+       'note','err','probe_ok','free_sessions','serviceable','last_seen_at','updated','offline_for_s',
        'state','state_text','probe_err','profile_age_s','load1','cpu','mem_total_mb',
        'mem_avail_mb','mem_pct','remaining_s','procs_total','probe_ts'].forEach(function(k){
         if(m[k]!==undefined) b[k]=m[k];
@@ -4448,8 +4460,8 @@ body.modal-open .content{overflow:hidden}
       return;
     }
     CRED.last=v; CRED.loaded=true;
-    box.innerHTML=credsRowsHTML(v.entries);
-    if(sub) sub.textContent=(v.entries||[]).length+' 条';
+    box.innerHTML=v.missing_store?'<tr><td colspan="8" class="tl-muted">密钥库尚未初始化</td></tr>':credsRowsHTML(v.entries);
+    if(sub) sub.textContent=v.missing_store?'':(v.entries||[]).length+' 条';
     if(paths) paths.textContent=v.store?('库文件：'+v.store):'';
   }
   async function loadCreds(){

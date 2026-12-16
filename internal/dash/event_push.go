@@ -38,7 +38,7 @@ import (
 
 // stateSignatureVersion 是指纹算法版本；改口径时一起改，避免新旧进程
 // 混跑时把不同口径的 rev 当成同一个。
-const stateSignatureVersion = 1
+const stateSignatureVersion = 3
 
 // backendMetric 是增量推送里的单个后端曲线指标（不含趋势数组）。
 //
@@ -64,7 +64,8 @@ type backendMetric struct {
 	ProbeOK      bool   `json:"probe_ok,omitempty"`
 	FreeSessions int    `json:"free_sessions,omitempty"`
 	Serviceable  bool   `json:"serviceable,omitempty"`
-	LastSeenAt   int64  `json:"last_seen_at,omitempty"`
+	LastSeenAt   int64  `json:"last_seen_at"`
+	Updated      int64  `json:"updated"`
 	OfflineForS  int64  `json:"offline_for_s,omitempty"`
 	// —— sysinfo 口径（传统卡片）——
 	SysOK      bool    `json:"sys_ok"`
@@ -103,8 +104,9 @@ type schedLive struct {
 
 // relayLive 是 relay 视图里每轮都在变的更新时间/过期标记。
 type relayLive struct {
-	Updated int64 `json:"updated"`
-	Stale   bool  `json:"stale"`
+	Updated      int64            `json:"updated"`
+	Stale        bool             `json:"stale"`
+	GroupUpdated map[string]int64 `json:"group_updated,omitempty"`
 }
 
 // stateHeartbeat 是“状态未变更”的增量响应。
@@ -121,7 +123,12 @@ type stateHeartbeat struct {
 	Probe     *ProbeStats      `json:"probe,omitempty"`
 	// Overview 是概览聚合（会话/任务槽按池拆分），每轮随曲线指标增量下发，
 	// 不进 stateSignature，避免会话数波动触发全量推送。
-	Overview *OverviewSummary `json:"overview,omitempty"`
+	Overview           *OverviewSummary       `json:"overview"`
+	DataSources        []DataSourceEnvelope   `json:"data_sources"`
+	SessionRegistry    *SessionRegistry       `json:"session_registry"`
+	SessionTranscripts *SessionTranscripts    `json:"session_transcripts"`
+	SessionReconcile   *SessionReconciliation `json:"session_reconcile"`
+	CodegConnections   *CodegConnections      `json:"codeg_connections"`
 }
 
 // StatePushStats 是事件化推送的计数（合进 /api/dash/probe-stats）。
@@ -145,14 +152,19 @@ func (c *Collector) stateResponse(clientRev int64, force bool, me Viewer) (any, 
 		return snap, true
 	}
 	hb := stateHeartbeat{
-		Rev:       snap.Rev,
-		TS:        time.Now().Unix(),
-		Unchanged: true,
-		Me:        me,
-		Backends:  metricsOf(snap),
-		Queue:     &snap.Queue,
-		Providers: snap.Providers,
-		Overview:  snap.Overview,
+		Rev:                snap.Rev,
+		TS:                 time.Now().Unix(),
+		Unchanged:          true,
+		Me:                 me,
+		Backends:           metricsOf(snap),
+		Queue:              &snap.Queue,
+		Providers:          snap.Providers,
+		Overview:           snap.Overview,
+		DataSources:        snap.DataSources,
+		SessionRegistry:    snap.SessionRegistry,
+		SessionTranscripts: snap.SessionTranscripts,
+		SessionReconcile:   snap.SessionReconcile,
+		CodegConnections:   snap.CodegConnections,
 	}
 	if snap.Sched != nil {
 		hb.SchedLive = &schedLive{
@@ -167,7 +179,11 @@ func (c *Collector) stateResponse(clientRev int64, force bool, me Viewer) (any, 
 		}
 	}
 	if snap.Relay != nil {
-		hb.RelayLive = &relayLive{Updated: snap.Relay.Updated, Stale: snap.Relay.Stale}
+		hb.RelayLive = &relayLive{Updated: snap.Relay.Updated, Stale: snap.Relay.Stale,
+			GroupUpdated: make(map[string]int64, len(snap.Relay.Groups))}
+		for _, g := range snap.Relay.Groups {
+			hb.RelayLive.GroupUpdated[g.ID] = g.Updated
+		}
 	}
 	if st := c.ProbeStats(); st.Enabled {
 		hb.Probe = &st
@@ -209,6 +225,7 @@ func metricsOf(s Snapshot) []backendMetric {
 			FreeSessions: b.FreeSessions,
 			Serviceable:  b.Serviceable,
 			LastSeenAt:   b.LastSeenAt,
+			Updated:      b.Updated,
 			OfflineForS:  b.OfflineForS,
 			SysOK:        b.Sys.OK,
 			MemUsedP:     b.Sys.MemUsedP,
@@ -253,7 +270,7 @@ func (c *Collector) noteStateSignature(s Snapshot) (int64, bool) {
 //   - 后端曲线：LatencyMS/Active/Sessions/Sys/History/Procs/ProcsTotal/
 //     ProbeTS/Fresh；
 //   - queue 整体（elapsed_s 每秒都在变）、providers 整体、sched 水位、
-//     relay 的 Updated/Stale；
+//     relay 的 Updated/Stale、group Updated、卡片 Updated/LastSeenAt；
 //   - Sessions/Failures/EventsErr（页面本来就通过 /api/sessions、
 //     /api/failures 单独拉）；
 //   - TS/Rev/Me。
@@ -263,6 +280,7 @@ func stateSignature(s Snapshot) uint64 {
 	cp.Me = Viewer{}
 	cp.Sessions, cp.Failures, cp.EventsErr = nil, nil, ""
 	cp.Overview, cp.SessionRegistry, cp.DataSources = nil, nil, nil
+	cp.SessionTranscripts, cp.SessionReconcile, cp.CodegConnections = nil, nil, nil
 	cp.Queue = QueueState{}
 	cp.Providers = nil
 	cp.Backends = append([]Backend(nil), s.Backends...)
@@ -277,6 +295,7 @@ func stateSignature(s Snapshot) uint64 {
 		b.ProbeTS, b.Fresh = 0, false
 		b.Load1, b.CPU, b.MemTotalMB, b.MemAvailMB, b.MemPct = 0, 0, 0, 0, 0
 		b.RemainingS, b.OfflineForS, b.ProfileAgeS = 0, 0, 0
+		b.Updated, b.LastSeenAt = 0, 0
 		b.FreeSessions, b.Serviceable = 0, false
 	}
 	if cp.Sched != nil {
@@ -289,6 +308,10 @@ func stateSignature(s Snapshot) uint64 {
 	if cp.Relay != nil {
 		rl := *cp.Relay
 		rl.Updated, rl.Stale = 0, false
+		rl.Groups = append([]RelayGroup(nil), rl.Groups...)
+		for i := range rl.Groups {
+			rl.Groups[i].Updated = 0
+		}
 		cp.Relay = &rl
 	}
 	cp.Queue.Running, cp.Queue.Queued = nil, nil

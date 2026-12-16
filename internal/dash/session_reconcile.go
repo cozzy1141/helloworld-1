@@ -19,7 +19,9 @@ const (
 	// transcriptFreshAfter 与 cmd/bridge/agent.go 的 -stale-after 默认值一致：
 	// 只有最近仍在增长（mtime 在窗口内）且尾部不是 turn_end 的转录才算 live。
 	transcriptFreshAfter = 15 * time.Minute
-	reconcileScope       = "三源对账：会话 registry+转录增长、Relay 执行端 agents、Codeg ACP 连接（按 UUID 去重）；只比较存在性/一致，不相加；缺失=No Data 不按 0"
+	registryEventScope   = "sessions.jsonl 有界事件尾部 + shim 存活判断（逻辑会话；不含转录）"
+	codegConnectionScope = "codeg /api/acp_list_connections（按连接 ID 去重；不含转录）"
+	reconcileScope       = "独立观测：事件 registry、Relay 执行端 agents、Codeg ACP 连接；只比较计数/存在性，不证明身份一致，不相加；缺失不按 0"
 )
 
 // SessionTranscripts 是磁盘转录（codeg acp-transcripts）的 live 统计。
@@ -48,25 +50,22 @@ type SessionTranscripts struct {
 	Detail         string `json:"detail,omitempty"`
 }
 
-// CodegConnections 是 codeg /api/acp_list_connections 的结果，并用新鲜
-// 转录按 UUID 去重兜底（acp_list_connections 偶发漏报尚未断开的连接）。
+// CodegConnections is an API observation, never supplemented by transcripts.
 type CodegConnections struct {
-	Known             bool   `json:"known"`
-	Status            string `json:"status,omitempty"`
-	Count             int64  `json:"count"`
-	RawLive           int64  `json:"raw_live,omitempty"`
-	TranscriptExtra   int64  `json:"transcript_extra,omitempty"`
-	TranscriptOverlap int64  `json:"transcript_overlap,omitempty"`
-	Deduped           int64  `json:"deduped,omitempty"`
-	UpdatedAt         int64  `json:"updated_at,omitempty"`
-	AgeS              *int64 `json:"age_s,omitempty"`
-	Error             string `json:"error,omitempty"`
-	Scope             string `json:"scope"`
-	Detail            string `json:"detail,omitempty"`
+	Known     bool   `json:"known"`
+	Status    string `json:"status"`
+	Count     *int64 `json:"count,omitempty"`
+	RawRows   int64  `json:"raw_rows,omitempty"`
+	Deduped   int64  `json:"deduped,omitempty"`
+	UpdatedAt int64  `json:"updated_at,omitempty"`
+	AgeS      *int64 `json:"age_s,omitempty"`
+	Error     string `json:"error,omitempty"`
+	Scope     string `json:"scope"`
+	Detail    string `json:"detail,omitempty"`
 }
 
-// ReconcileSource 是三源对账中的一列。Count 仅当 Status=="ok" 时有效；
-// No Data/Error 时 Count==nil，前端必须显示 No Data/Error 而不是 0。
+// ReconcileSource contains a current count for ok, a last known count for
+// stale, and no count for no_data/error.
 type ReconcileSource struct {
 	Key       string           `json:"key"`
 	Label     string           `json:"label"`
@@ -140,6 +139,9 @@ func cloneCodegConnections(c *CodegConnections) *CodegConnections {
 		return nil
 	}
 	out := *c
+	if c.Count != nil {
+		out.Count = ptrInt64(*c.Count)
+	}
 	if c.AgeS != nil {
 		v := *c.AgeS
 		out.AgeS = &v
@@ -530,17 +532,9 @@ func mergeTranscriptsIntoRegistry(reg *SessionRegistry, tr *SessionTranscripts, 
 	return reg
 }
 
-// collectCodegConnections 读取 codeg 连接列表并按连接 UUID 去重；
-// 再用新鲜转录按 UUID 去重兜底。源不可用/未配置为 no_data，不按 0。
-func collectCodegConnections(ctx context.Context, api sched.CodegConnectionAPI, tr *SessionTranscripts, now int64) *CodegConnections {
-	out := &CodegConnections{
-		Status:    DataSourceStatusNoData,
-		UpdatedAt: now,
-		Scope:     "codeg /api/acp_list_connections（按连接 UUID 去重）+ 新鲜转录 UUID 兜底；与 registry/relay 只对账不相加",
-	}
-	if now > 0 {
-		out.AgeS = dataSourceAge(now, now)
-	}
+// collectCodegConnections reads only the API and deduplicates connection IDs.
+func collectCodegConnections(ctx context.Context, api sched.CodegConnectionAPI, now int64) *CodegConnections {
+	out := &CodegConnections{Status: DataSourceStatusNoData, Scope: codegConnectionScope}
 	if api == nil {
 		home, err := os.UserHomeDir()
 		if err == nil && home != "" {
@@ -557,10 +551,6 @@ func collectCodegConnections(ctx context.Context, api sched.CodegConnectionAPI, 
 		}
 	}
 	if api == nil {
-		// 即便 codeg 连接源缺失，也把新鲜转录作为降级说明（但不清零为 0）。
-		if tr != nil && tr.Known && tr.Live > 0 {
-			out.Detail = strings.TrimSpace(out.Detail + fmt.Sprintf("；转录发现活会话 %d（codeg 连接源 No Data，仅作兜底说明）", tr.Live))
-		}
 		if out.Detail == "" {
 			out.Detail = "codeg 连接 API 不可用"
 		}
@@ -578,40 +568,24 @@ func collectCodegConnections(ctx context.Context, api sched.CodegConnectionAPI, 
 		out.Detail = "codeg /api/acp_list_connections 调用失败"
 		return out
 	}
-	ids := map[string]bool{}
-	var raw int64
+	ids := make(map[string]struct{}, len(conns))
 	for _, c := range conns {
-		key := strings.ToLower(strings.TrimSpace(c.ID))
+		key := normalizeSessionID(c.ID)
 		if key == "" {
-			continue
+			out.Status = DataSourceStatusError
+			out.Error = "codeg connection without an ID"
+			return out
 		}
-		raw++
-		if ids[key] {
-			out.Deduped++
-			continue
-		}
-		ids[key] = true
+		ids[key] = struct{}{}
 	}
 	out.Known = true
 	out.Status = DataSourceStatusOK
-	out.RawLive = int64(len(ids))
-	out.Count = int64(len(ids))
-	if tr != nil && tr.Known {
-		for _, id := range tr.LiveIDs {
-			key := strings.ToLower(strings.TrimSpace(id))
-			if key == "" {
-				continue
-			}
-			if ids[key] {
-				out.TranscriptOverlap++
-				continue
-			}
-			ids[key] = true
-			out.TranscriptExtra++
-			out.Count++
-		}
-	}
-	out.Detail = fmt.Sprintf("connections=%d raw=%d transcript_extra=%d transcript_overlap=%d deduped=%d", out.Count, raw, out.TranscriptExtra, out.TranscriptOverlap, out.Deduped)
+	out.UpdatedAt = now
+	out.AgeS = dataSourceAge(now, now)
+	out.Count = ptrInt64(int64(len(ids)))
+	out.RawRows = int64(len(conns))
+	out.Deduped = out.RawRows - *out.Count
+	out.Detail = fmt.Sprintf("connections=%d raw_rows=%d deduped=%d", *out.Count, out.RawRows, out.Deduped)
 	return out
 }
 
@@ -629,7 +603,7 @@ func reconcileSourceByKey(sources []ReconcileSource, key string) ReconcileSource
 func labelForReconcileKey(key string) string {
 	switch key {
 	case "session_registry":
-		return "会话 registry+转录"
+		return "会话事件 registry"
 	case "relay_agents":
 		return "Relay 执行端"
 	case "codeg_connections":
@@ -645,6 +619,8 @@ func statusTextForReconcile(status string) string {
 		return "OK"
 	case DataSourceStatusError:
 		return "Error"
+	case DataSourceStatusStale:
+		return "Stale"
 	default:
 		return "No Data"
 	}
@@ -693,14 +669,10 @@ func buildCheck(key string, left, right ReconcileSource, kind string) ReconcileC
 	return c
 }
 
-// buildSessionReconciliation 构造三源对账。三源：
-//  1. session_registry：sessions.jsonl 注册表 + 新鲜转录增长并集（UUID 去重）；
-//  2. relay_agents：relay-status.json 各 group 的 Agents 上报（执行端视角）；
-//  3. codeg_connections：codeg 连接 UUID 去重 + 转录 UUID 兜底。
-//
-// registry 与 codeg 做数值对账；relay 是不同口径（执行端/unified 计数），
-// 只做存在性对账，绝不把三者相加。
-func buildSessionReconciliation(reg *SessionRegistry, tr *SessionTranscripts, relay *RelayState, codeg *CodegConnections, now int64) *SessionReconciliation {
+// buildSessionReconciliation compares independent observations. Count equality
+// between the registry and Codeg is a diagnostic, not an identity match. Relay
+// counts registrations, not sessions, so comparisons with Relay are presence-only.
+func buildSessionReconciliation(reg *SessionRegistry, registryErr string, relay *RelayState, codeg *CodegConnections, now int64) *SessionReconciliation {
 	rc := &SessionReconciliation{
 		Scope:     reconcileScope,
 		UpdatedAt: now,
@@ -715,9 +687,12 @@ func buildSessionReconciliation(reg *SessionRegistry, tr *SessionTranscripts, re
 		Label:  labelForReconcileKey("session_registry"),
 		Status: DataSourceStatusNoData,
 		Unit:   "live 会话",
-		Scope:  overviewSessionScope,
+		Scope:  registryEventScope,
 	}
-	if reg != nil && reg.Known {
+	if registryErr != "" {
+		registry.Status = DataSourceStatusError
+		registry.Error = registryErr
+	} else if reg != nil && reg.Known {
 		registry.Status = DataSourceStatusOK
 		registry.Count = ptrInt64(reg.Live)
 		registry.ByPool = make(map[string]int64, len(reg.LiveByPool))
@@ -729,17 +704,9 @@ func buildSessionReconciliation(reg *SessionRegistry, tr *SessionTranscripts, re
 			v := *reg.AgeS
 			registry.AgeS = &v
 		}
-		registry.Detail = fmt.Sprintf("event_live=%d transcript_live=%d transcript_added=%d transcript_overlap=%d stale_sids=%d",
-			reg.EventLive, reg.TranscriptLive, reg.TranscriptAdded, reg.TranscriptOverlap, len(reg.StaleSIDs))
-		if tr != nil && tr.Status != "" && tr.Status != DataSourceStatusOK {
-			registry.Detail += "；转录=" + statusTextForReconcile(tr.Status)
-		}
-	} else if tr != nil && tr.Status == DataSourceStatusError {
-		registry.Status = DataSourceStatusError
-		registry.Error = tr.Error
-		registry.Detail = "session registry 不可读且转录扫描失败"
+		registry.Detail = fmt.Sprintf("event_live=%d stale_sids=%d source=%s", reg.Live, len(reg.StaleSIDs), reg.Source)
 	} else {
-		registry.Detail = "sessions.jsonl 无数据/不可读，且无可用转录"
+		registry.Detail = "sessions.jsonl 未配置或不存在"
 	}
 	rc.Sources = append(rc.Sources, registry)
 
@@ -755,7 +722,7 @@ func buildSessionReconciliation(reg *SessionRegistry, tr *SessionTranscripts, re
 			relaySrc.Status = DataSourceStatusError
 			relaySrc.Error = relay.Error
 			relaySrc.Detail = "relay 状态读取失败"
-		} else if !relay.Reported && relay.Updated == 0 {
+		} else if !relay.Observed && !relay.Reported && relay.Updated == 0 {
 			relaySrc.Detail = "relay 状态文件尚未上报"
 		} else {
 			var total int64
@@ -769,6 +736,9 @@ func buildSessionReconciliation(reg *SessionRegistry, tr *SessionTranscripts, re
 				relaySrc.AgeS = dataSourceAge(now, relay.Updated)
 			}
 			relaySrc.Stale = relay.Stale
+			if relay.Stale {
+				relaySrc.Status = DataSourceStatusStale
+			}
 			relaySrc.Detail = fmt.Sprintf("groups=%d agents=%d stale=%t", len(relay.Groups), total, relay.Stale)
 		}
 	} else {
@@ -781,15 +751,15 @@ func buildSessionReconciliation(reg *SessionRegistry, tr *SessionTranscripts, re
 		Label:  labelForReconcileKey("codeg_connections"),
 		Status: DataSourceStatusNoData,
 		Unit:   "ACP 连接",
-		Scope:  "codeg /api/acp_list_connections 按连接 UUID 去重 + 新鲜转录 UUID 兜底（与 registry 数值对账）",
+		Scope:  codegConnectionScope,
 	}
 	if codeg != nil {
 		codegSrc.Status = codeg.Status
 		if codegSrc.Status == "" {
 			codegSrc.Status = DataSourceStatusNoData
 		}
-		if codegSrc.Status == DataSourceStatusOK {
-			codegSrc.Count = ptrInt64(codeg.Count)
+		if codegSrc.Status == DataSourceStatusOK && codeg.Count != nil {
+			codegSrc.Count = ptrInt64(*codeg.Count)
 			codegSrc.UpdatedAt = codeg.UpdatedAt
 			codegSrc.AgeS = codeg.AgeS
 			codegSrc.Detail = codeg.Detail
@@ -834,10 +804,10 @@ func buildSessionReconciliation(reg *SessionRegistry, tr *SessionTranscripts, re
 	for _, s := range rc.Sources {
 		if s.Status == DataSourceStatusError {
 			missing = append(missing, s.Label+" Error")
+		} else if s.Status == DataSourceStatusStale || s.Stale {
+			missing = append(missing, s.Label+" 过期")
 		} else if s.Status != DataSourceStatusOK {
 			missing = append(missing, s.Label+" No Data")
-		} else if s.Stale {
-			missing = append(missing, s.Label+" 过期")
 		}
 	}
 	switch {
@@ -853,7 +823,7 @@ func buildSessionReconciliation(reg *SessionRegistry, tr *SessionTranscripts, re
 			rc.Summary = "对账降级"
 		}
 	default:
-		rc.Summary = "三源一致"
+		rc.Summary = "计数检查通过（不代表身份一致）"
 	}
 	return rc
 }

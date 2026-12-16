@@ -12,7 +12,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -233,20 +232,47 @@ func rotate(path string) {
 // 会持续增长到 8MB 才裁剪，dash 每 5s 采集一次；全量读取会让大文件下 UI
 // 明显变慢。这里用 Seek 从尾部按 64KB 递增读取，凑够 max 条即停。
 func ReadTail(path string, max int) []Event {
-	if path == "" || max <= 0 {
+	events, _, _ := readTail(path, max, false)
+	if events == nil {
 		return []Event{}
+	}
+	return events
+}
+
+// ReadTailChecked is for observers that must distinguish an empty journal from
+// missing data, an I/O failure or invalid records in the requested tail.
+// The returned mtime is from the opened inode, not a second path lookup.
+func ReadTailChecked(path string, max int) ([]Event, time.Time, error) {
+	return readTail(path, max, true)
+}
+
+func readTail(path string, max int, strict bool) ([]Event, time.Time, error) {
+	if max <= 0 {
+		return nil, time.Time{}, fmt.Errorf("sessionlog: positive tail size required")
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return []Event{}
+		return nil, time.Time{}, err
 	}
 	defer f.Close()
 
 	st, err := f.Stat()
-	if err != nil || st.Size() == 0 {
-		return []Event{}
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, time.Time{}, fmt.Errorf("sessionlog: journal is not a regular file")
 	}
 	size := st.Size()
+	if size == 0 {
+		return []Event{}, st.ModTime(), nil
+	}
+	// Bound memory even on a shelf full of invalid/oversized records.
+	const tailLimit = 8 << 20
+	if max > 4096 {
+		max = 4096
+	}
+	limit := min(size, tailLimit)
 
 	// 从尾部按块读，直到凑够 max 条有效事件或读到文件头。
 	// 单条事件上限远小于 64KB，按 max 估算需要的字节数并留足冗余。
@@ -255,20 +281,16 @@ func ReadTail(path string, max int) []Event {
 	if want < chunk {
 		want = chunk
 	}
-	if want > size {
-		want = size
-	}
+	want = min(want, limit)
 
 	var data []byte
+	var start int64
 	for {
 		// 读取窗口 [start, size)，长度 want，起始偏移 start=size-want。
-		start := size - want
-		if start < 0 {
-			start = 0
-		}
+		start = size - want
 		buf := make([]byte, want)
-		if _, err := f.ReadAt(buf, start); err != nil && err != io.EOF {
-			return []Event{}
+		if _, err := f.ReadAt(buf, start); err != nil {
+			return nil, time.Time{}, fmt.Errorf("sessionlog: read tail: %w", err)
 		}
 		data = buf
 		// 丢掉可能不完整的首行（起点不是文件头时）。
@@ -281,16 +303,10 @@ func ReadTail(path string, max int) []Event {
 		}
 		// 粗数有效行数，够用就停；不够再往前扩一块。
 		lines := bytes.Count(data, []byte("\n"))
-		if lines >= max || start == 0 {
+		if lines >= max || want == limit {
 			break
 		}
-		if want >= size {
-			break
-		}
-		want += chunk
-		if want > size {
-			want = size
-		}
+		want = min(want*2, limit)
 	}
 
 	lines := bytes.Split(data, []byte("\n"))
@@ -301,16 +317,22 @@ func ReadTail(path string, max int) []Event {
 			continue
 		}
 		var e Event
-		if err := json.Unmarshal(line, &e); err != nil {
+		if err := json.Unmarshal(line, &e); err != nil || (strict && (e.ID == "" || e.Kind == "" || e.TS <= 0)) {
+			if strict {
+				return nil, time.Time{}, fmt.Errorf("sessionlog: invalid event at tail line %d", len(lines)-i)
+			}
 			continue
 		}
 		out = append(out, e)
+	}
+	if strict && start > 0 && len(out) < max {
+		return nil, time.Time{}, fmt.Errorf("sessionlog: incomplete bounded tail (%d of %d events)", len(out), max)
 	}
 	// 反转为时间正序。
 	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
 		out[i], out[j] = out[j], out[i]
 	}
-	return out
+	return out, st.ModTime(), nil
 }
 
 // Session 是一次会话（按 ID 聚合）的生命周期视图。

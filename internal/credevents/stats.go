@@ -67,6 +67,7 @@ type Overview struct {
 	OK          bool          `json:"ok"`
 	Degraded    string        `json:"degraded_reason,omitempty"`
 	DBPath      string        `json:"db_path,omitempty"`
+	MissingDB   bool          `json:"missing_db,omitempty"`
 	Denials     DenialStats   `json:"denials"`
 	Renewals    RenewalHealth `json:"renewals"`
 	GeneratedMS int64         `json:"generated_ms"`

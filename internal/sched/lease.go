@@ -94,12 +94,38 @@ func (s *Store) Snapshot() ([]Lease, int64, error) {
 	if err != nil {
 		return nil, 0, err
 	}
+	return sortedLeases(lf), time.Now().Unix(), nil
+}
+
+// Observe reads an atomically published lease snapshot without creating a
+// lockfile or applying the writer's recovery policy to a corrupt document.
+func (s *Store) Observe() ([]Lease, error) {
+	raw, err := os.ReadFile(s.path)
+	if err != nil {
+		return nil, err
+	}
+	var lf leasesFile
+	if err := json.Unmarshal(raw, &lf); err != nil {
+		return nil, fmt.Errorf("decode leases: %w", err)
+	}
+	if lf.Version != 1 || lf.Leases == nil {
+		return nil, fmt.Errorf("invalid leases version or missing leases map")
+	}
+	return sortedLeases(&lf), nil
+}
+
+func sortedLeases(lf *leasesFile) []Lease {
 	out := make([]Lease, 0, len(lf.Leases))
 	for _, l := range lf.Leases {
 		out = append(out, l)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt > out[j].CreatedAt })
-	return out, time.Now().Unix(), nil
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt != out[j].CreatedAt {
+			return out[i].CreatedAt > out[j].CreatedAt
+		}
+		return out[i].Key < out[j].Key
+	})
+	return out
 }
 
 // errNoWrite 用于“只读决策”（observe/queue/fail）：不落盘。

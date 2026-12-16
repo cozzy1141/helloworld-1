@@ -13,7 +13,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/stickland1101/bridge/internal/bridgedb"
@@ -101,9 +103,36 @@ func (s *Store) MirrorError() error {
 	return s.mirrorErr
 }
 
-// ReadUnifiedView reads the lane-queue current state from the unified DB
-// without creating or mutating it. Any error (missing file, degraded schema,
-// corrupt/unreadable rows) is returned so dash can fall back to ReadView.
+// ReadPreferredView implements the phase-1 compatibility fallback. An empty
+// shadow table has no coverage watermark and is uninitialized, not zero. Only
+// a successful legacy view (which may be empty) can supply a known zero here.
+// If neither produced data, retain an actual read error rather than masking
+// it with a missing legacy file.
+func ReadPreferredView(ctx context.Context, legacy, unified string, limit, maxDepth int) (*View, error) {
+	var shadowErr error
+	if unified != "" {
+		v, err := ReadUnifiedView(ctx, unified, limit, maxDepth)
+		if err == nil && v.Stats.Total > 0 {
+			return v, nil
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			shadowErr = err
+		}
+	}
+	if legacy != "" {
+		v, err := ReadView(legacy, limit)
+		if err != nil || !v.Missing || shadowErr == nil {
+			return v, err
+		}
+	}
+	if shadowErr != nil {
+		return nil, shadowErr
+	}
+	return &View{Path: unified, Missing: true, Tickets: []Ticket{}}, nil
+}
+
+// ReadUnifiedView reads the phase-1 shadow via mode=ro. SQLite may still
+// maintain WAL sidecars. Missing, degraded, and unreadable state are errors.
 func ReadUnifiedView(ctx context.Context, path string, limit, maxDepth int) (*View, error) {
 	if ctx == nil {
 		ctx = context.Background()

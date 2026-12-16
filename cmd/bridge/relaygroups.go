@@ -28,6 +28,7 @@ import (
 	"github.com/stickland1101/bridge/internal/executor"
 	"github.com/stickland1101/bridge/internal/relay"
 	"github.com/stickland1101/bridge/internal/relayctl"
+	"github.com/stickland1101/bridge/internal/stateowner"
 	"github.com/stickland1101/bridge/internal/tunnel"
 )
 
@@ -378,9 +379,10 @@ type relayGroupOptions struct {
 	ControlPath string
 	StatusPath  string
 	// BridgeDBPath 非空时把状态镜像到统一 DB；失败只记日志，JSON 仍权威。
-	BridgeDBPath  string
-	MaxConns      int
-	PolicyRefresh time.Duration
+	BridgeDBPath   string
+	BridgeDBSocket string // When set, never fall back to a direct DB writer.
+	MaxConns       int
+	PolicyRefresh  time.Duration
 	// EventsPath/DeadPath 是 ROOTFIX-L2 死亡信号的落盘路径（空取默认）。
 	EventsPath string
 	DeadPath   string
@@ -422,7 +424,10 @@ func runRelayGroups(pols []executor.Policy, opt relayGroupOptions) {
 	}
 
 	var unified *bridgedb.Store
-	if opt.BridgeDBPath != "" {
+	var owner *stateowner.Client
+	if opt.BridgeDBSocket != "" {
+		owner = stateowner.NewClient(opt.BridgeDBSocket)
+	} else if opt.BridgeDBPath != "" {
 		u, uerr := bridgedb.Open(context.Background(), bridgedb.Options{
 			Path: opt.BridgeDBPath, Role: "relay", Version: Version,
 		})
@@ -458,14 +463,23 @@ func runRelayGroups(pols []executor.Policy, opt relayGroupOptions) {
 	}
 
 	writeStatus := func() {
-		st := &relayctl.StatusFile{PID: os.Getpid(), Updated: time.Now().Unix()}
+		now := time.Now()
+		st := &relayctl.StatusFile{PID: os.Getpid(), Updated: now.Unix()}
 		for _, g := range groups {
 			st.Groups = append(st.Groups, g.status())
 		}
 		if err := relayctl.WriteStatus(opt.StatusPath, st); err != nil {
 			log.Printf("relay 状态文件写入失败：%v", err)
+			return // The mirror must not lead the authoritative legacy file.
 		}
-		if unified != nil {
+		if owner != nil && opt.StatusPath != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_, err := owner.PublishRelay(ctx, relayctl.OwnerSnapshot(st, now.UnixMilli()))
+			cancel()
+			if err != nil {
+				log.Printf("relay 单写者状态镜像失败（JSON 保持权威）：%v", err)
+			}
+		} else if unified != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			err := relayctl.WriteUnifiedStatus(ctx, unified, st)
 			cancel()

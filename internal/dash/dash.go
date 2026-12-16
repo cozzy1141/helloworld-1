@@ -15,6 +15,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -25,7 +26,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/stickland1101/bridge/internal/bridgedb"
 	"github.com/stickland1101/bridge/internal/client"
 	"github.com/stickland1101/bridge/internal/credevents"
 	"github.com/stickland1101/bridge/internal/enroll"
@@ -256,8 +256,9 @@ type Snapshot struct {
 	// ExecQueue 是 bridge exec/acp-remote 的跨进程 FIFO 票据队列。
 	ExecQueue []taskqueue.Ticket `json:"exec_queue,omitempty"`
 	// ExecQueueOn 表示面板配置了票据文件。
-	ExecQueueOn  bool   `json:"exec_queue_on,omitempty"`
-	ExecQueueErr string `json:"exec_queue_err,omitempty"`
+	ExecQueueOn     bool   `json:"exec_queue_on,omitempty"`
+	ExecQueueStatus string `json:"exec_queue_status,omitempty"`
+	ExecQueueErr    string `json:"exec_queue_err,omitempty"`
 	// LaneQueue 是 lane 持久队列的只读视图（SQLite，bridge laneq 写）。
 	LaneQueue    *lanequeue.View `json:"lane_queue,omitempty"`
 	LaneQueueOn  bool            `json:"lane_queue_on,omitempty"`
@@ -276,7 +277,7 @@ type Snapshot struct {
 	SessionRegistry *SessionRegistry `json:"session_registry,omitempty"`
 	// SessionTranscripts 是磁盘转录（.jsonl）live 统计。
 	SessionTranscripts *SessionTranscripts `json:"session_transcripts,omitempty"`
-	// CodegConnections 是 codeg 连接源（UUID 去重 + 转录兜底）。
+	// CodegConnections is the independent Codeg API observation.
 	CodegConnections *CodegConnections `json:"codeg_connections,omitempty"`
 	// SessionReconcile 是 registry / relay agents / codeg connections 三源对账。
 	SessionReconcile *SessionReconciliation `json:"session_reconcile,omitempty"`
@@ -308,9 +309,13 @@ type SchedState struct {
 	AdaptersScope  string                 `json:"adapters_scope,omitempty"`
 	Admission      *sched.AdmissionStatus `json:"admission,omitempty"`
 	Leases         []sched.Lease          `json:"leases"`
+	LeasesStatus   string                 `json:"leases_status"`
+	LeasesError    string                 `json:"leases_error,omitempty"`
 	// Affinities 是跨 codeg 重启的落点记忆（只读展示，身份字段已脱敏）。
-	Affinities   []sched.Affinity `json:"affinities"`
-	AffinityPath string           `json:"affinity_path"`
+	Affinities       []sched.Affinity `json:"affinities"`
+	AffinityPath     string           `json:"affinity_path"`
+	AffinitiesStatus string           `json:"affinities_status"`
+	AffinitiesError  string           `json:"affinities_error,omitempty"`
 	// Colab 是临时执行端的租约/排空/失败冷却视图。没有配置/没有文件时为 nil。
 	Colab *ColabState `json:"colab,omitempty"`
 	// ColabPool 是租约池汇总（在线台数、总负载、最闲的一台），
@@ -327,13 +332,19 @@ type ColabState struct {
 
 // Config 是采集器参数。
 type Config struct {
-	History    int                   // 每个后端保留的样本数（默认 90）
-	ProcsLimit int                   // 每张卡片列多少进程（默认 12，0 表示不采集）
-	StatePath  string                // 趋势落盘路径，空表示只留内存
-	QueuePath  string                // heavy-queue 状态文件，空表示不展示
-	LocalSys   func() proto.SysInfo  // local 后端画像（cmd 注入，避免依赖 server 包）
-	LocalProcs func(int) proto.Procs // local 后端进程表
-	Version    string                // 版本号，显示在页脚
+	History    int    // 每个后端保留的样本数（默认 90）
+	ProcsLimit int    // 每张卡片列多少进程（默认 12，0 表示不采集）
+	StatePath  string // legacy history to replay, empty for memory only
+	// LegacyStateWriter explicitly enables legacy history persistence and
+	// registry pruning. Leave false on observation-only dash instances.
+	LegacyStateWriter bool
+	// LegacySQLiteReads permits compatibility reads of live WAL databases.
+	// SQLite mode=ro may still create or touch WAL/SHM; passive is the default.
+	LegacySQLiteReads bool
+	QueuePath         string                // heavy-queue 状态文件，空表示不展示
+	LocalSys          func() proto.SysInfo  // local 后端画像（cmd 注入，避免依赖 server 包）
+	LocalProcs        func(int) proto.Procs // local 后端进程表
+	Version           string                // 版本号，显示在页脚
 
 	AdminStore *AdminStore // 管理员/审计（可选，nil 表示不启用写接口鉴权增强）
 	LogStore   *LogStore   // 日志源（可选，nil 表示不启用日志页）
@@ -361,9 +372,10 @@ type Config struct {
 	// LaneQueuePath 是 lanequeue 的 SQLite 数据库（bridge laneq）。
 	// 空表示不展示 lane 队列。
 	LaneQueuePath string
-	// BridgeDBPath 是 phase-1 统一 DB（可选）。只读；仅在
-	// BRIDGE_DB_READ 显式列出 lane_queue 且统一视图非空时替代 LaneQueuePath。
+	// BridgeDBPath is the optional phase-1 (direct SQLite) compatibility path.
 	BridgeDBPath string
+	// BridgeDBSocket is the opt-in v1 owner reader for relay current state.
+	BridgeDBSocket string
 
 	// BackendsPath 是后端配置文件（backends.json）：设置页保存后端后
 	// 调 Router.Reload() 热重载。空表示设置页不提供后端保存。
@@ -636,6 +648,7 @@ func (c *Collector) Snapshot() Snapshot {
 		TasksOn:            c.snap.TasksOn,
 		ExecQueue:          append([]taskqueue.Ticket{}, c.snap.ExecQueue...),
 		ExecQueueOn:        c.snap.ExecQueueOn,
+		ExecQueueStatus:    c.snap.ExecQueueStatus,
 		ExecQueueErr:       c.snap.ExecQueueErr,
 		LaneQueueOn:        c.snap.LaneQueueOn,
 		LaneQueueErr:       c.snap.LaneQueueErr,
@@ -823,10 +836,13 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 	schedState := c.collectSched()
 	// 动态执行端视图：colab 租约展开成一条一卡，服务器执行端一台一卡。
 	// 两者都在这里一次性算好，旧 backends.json 卡片只负责"没被展开的部分"。
-	relayState := c.collectRelay()
-	// 注册表对账（DASH-IDENTITY-A/B）：executors.json / relay-control /
-	// executor-dead 的残留清理 + 摘要新鲜度，走代码路径并记审计。
-	registry := c.reconcileState(relayState, time.Now())
+	relayState := c.collectRelay(ctx)
+	var registry *RegistryState
+	if c.cfg.LegacyStateWriter {
+		registry = c.reconcileState(relayState, time.Now())
+	} else {
+		registry = c.registryView(time.Now())
+	}
 	proxy := loadProxyStatusReadOnly(c.cfg.ProxyStatusPath)
 	c.beginCardRound()
 	// discovery 视图先加载：Colab 租约卡在本地探活失败时用 Colab lane
@@ -986,27 +1002,27 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 	out.CodegConnections = nil
 	out.SessionReconcile = nil
 	sidPool := map[string]string{}
-	var liveReg *SessionRegistry
+	var eventReg *SessionRegistry
+	var registryReadError string
 	if c.cfg.SessionEventsPath != "" {
 		n := c.cfg.SessionEventsN
 		if n <= 0 {
 			n = 500
 		}
-		if _, err := os.Stat(c.cfg.SessionEventsPath); err != nil {
+		events, updated, err := sessionlog.ReadTailChecked(c.cfg.SessionEventsPath, n)
+		if err != nil {
 			out.EventsErr = "事件文件不可读: " + err.Error()
+			if !errors.Is(err, os.ErrNotExist) {
+				registryReadError = out.EventsErr
+			}
 		} else {
-			events := sessionlog.ReadTail(c.cfg.SessionEventsPath, n)
 			now := time.Now()
 			out.Sessions = sessionlog.BuildSessionsAt(events, now, sessionlog.ShimAlive)
 			out.Failures = sessionlog.FailureEvents(events)
-			liveReg = buildSessionRegistry(events, now, sessionlog.ShimAlive)
-			liveReg.Source = c.cfg.SessionEventsPath
-			updated := fileUpdatedAt(c.cfg.SessionEventsPath)
-			if updated == 0 {
-				updated = out.TS
-			}
-			liveReg.UpdatedAt = updated
-			liveReg.AgeS = dataSourceAge(out.TS, updated)
+			eventReg = buildSessionRegistry(events, now, sessionlog.ShimAlive)
+			eventReg.Source = c.cfg.SessionEventsPath
+			eventReg.UpdatedAt = updated.Unix()
+			eventReg.AgeS = dataSourceAge(out.TS, eventReg.UpdatedAt)
 			for i := range events {
 				e := &events[i]
 				if e.Backend == "" {
@@ -1029,8 +1045,8 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 		staleAfter = transcriptFreshAfter
 	}
 	staleIDs := map[string]bool{}
-	if liveReg != nil {
-		for _, sid := range liveReg.StaleSIDs {
+	if eventReg != nil {
+		for _, sid := range eventReg.StaleSIDs {
 			if key := normalizeSessionID(sid); key != "" {
 				staleIDs[key] = true
 			}
@@ -1038,7 +1054,9 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 	}
 	tr := scanTranscriptSessions(c.transcriptDir(), time.Unix(out.TS, 0), staleAfter, sidPool, staleIDs)
 	out.SessionTranscripts = tr
-	liveReg = mergeTranscriptsIntoRegistry(liveReg, tr, out.TS)
+	// Preserve the transcript-enriched overview, but never reuse it as an
+	// independent observation in reconciliation.
+	liveReg := mergeTranscriptsIntoRegistry(cloneSessionRegistry(eventReg), tr, out.TS)
 	if liveReg != nil {
 		if liveReg.Source == "" {
 			liveReg.Source = c.transcriptDir()
@@ -1049,8 +1067,8 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 		liveReg.AgeS = dataSourceAge(out.TS, liveReg.UpdatedAt)
 	}
 	out.SessionRegistry = liveReg
-	out.CodegConnections = collectCodegConnections(ctx, c.cfg.CodegAPI, tr, out.TS)
-	out.SessionReconcile = buildSessionReconciliation(liveReg, tr, relayState, out.CodegConnections, out.TS)
+	out.CodegConnections = collectCodegConnections(ctx, c.cfg.CodegAPI, out.TS)
+	out.SessionReconcile = buildSessionReconciliation(eventReg, registryReadError, relayState, out.CodegConnections, out.TS)
 
 	// trace 级任务历史：bridge exec / acp-remote 每 10s 内写入 start/end。
 	out.Tasks = []tasklog.Record{}
@@ -1072,30 +1090,23 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 	out.ExecQueueOn = c.cfg.ExecQueuePath != ""
 	if c.cfg.ExecQueuePath != "" {
 		tickets, err := taskqueue.Open(c.cfg.ExecQueuePath).Snapshot()
-		if err != nil {
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			out.ExecQueueStatus = DataSourceStatusNoData
+		case err != nil:
+			out.ExecQueueStatus = DataSourceStatusError
 			out.ExecQueueErr = "执行队列不可读: " + err.Error()
-		} else {
+		default:
+			out.ExecQueueStatus = DataSourceStatusOK
 			out.ExecQueue = tickets
 		}
 	}
 
-	// lane 持久队列（只读 SQLite 视图，不参与调度/写操作）。
-	out.LaneQueueOn = c.cfg.LaneQueuePath != "" || c.cfg.BridgeDBPath != ""
-	if out.LaneQueueOn {
-		var view *lanequeue.View
-		var err error
-		usedUnified := false
-		if c.cfg.BridgeDBPath != "" && bridgedb.ReadEnabledFor(os.Getenv(bridgedb.ReadEnv), "lane_queue") {
-			if uv, uerr := lanequeue.ReadUnifiedView(context.Background(), c.cfg.BridgeDBPath, 100, 0); uerr == nil && uv.Stats.Total > 0 {
-				view, err, usedUnified = uv, nil, true
-			}
-		}
-		if !usedUnified && c.cfg.LaneQueuePath != "" {
-			view, err = lanequeue.ReadView(c.cfg.LaneQueuePath, 100)
-		}
+	if view, enabled, err := c.observeLaneQueue(ctx); enabled {
+		out.LaneQueueOn = true
 		if err != nil {
 			out.LaneQueueErr = "lane 队列不可读: " + err.Error()
-		} else if view != nil {
+		} else {
 			out.LaneQueue = view
 		}
 	}
@@ -1117,12 +1128,14 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 				h = h[len(h)-c.cfg.History:]
 			}
 			c.ring[e.Name] = h
-			c.hist.append(e.Name, s)
+			if c.cfg.LegacyStateWriter {
+				c.hist.append(e.Name, s)
+			}
 		}
 		// 用空切片而非 nil：JSON 里给前端 [] 比 null 好处理。
 		e.History = append([]Sample{}, c.ring[e.Name]...)
 	}
-	if c.hist.shouldCompact() {
+	if c.cfg.LegacyStateWriter && c.hist.shouldCompact() {
 		c.hist.compact(c.ring)
 	}
 	out.HistoryErr = c.hist.errText()
@@ -1408,7 +1421,7 @@ func (c *Collector) viewerOf(r *http.Request) Viewer {
 	v.DevicesOn = c.cfg.EnrollStore != nil && c.cfg.DeviceStatePath != ""
 	v.HiddenCount = len(c.deviceState.list())
 	v.PlacementOn = c.cfg.Placement != nil
-	v.RelayOn = c.cfg.RelayControlPath != "" || c.cfg.RelayStatusPath != ""
+	v.RelayOn = c.cfg.RelayControlPath != "" || c.cfg.RelayStatusPath != "" || c.cfg.BridgeDBSocket != ""
 	v.SettingsOn = c.cfg.SchedPolicyPath != "" || c.cfg.BackendsPath != ""
 	v.AgentsOn = c.agentsEnabled()
 	v.CredsOn = c.credsEnabled()
@@ -1518,7 +1531,8 @@ func redactAffinityKey(key string) string {
 	return "sid:…"
 }
 
-// collectSched 采集资源调度视图：本地 cgroup 水位 + 租约 + 策略。// 只读；任何文件缺失都返回可展示的零值，不影响面板其余部分。
+// collectSched observes cgroup and published scheduler snapshots without
+// creating lockfiles, reserving resources, or exposing resume credentials.
 func (c *Collector) collectSched() *SchedState {
 	if c.cfg.SchedPolicyPath == "" && c.cfg.LeasesPath == "" {
 		return nil
@@ -1548,10 +1562,12 @@ func (c *Collector) collectSched() *SchedState {
 		c.schedMgr.AdmissionLedger().Logger = c.schedLogger
 	}
 	mgr := c.schedMgr
-	st := mgr.Status()
+	st, leaseErr, affErr := mgr.ObserveStatus()
 	leases := st.Leases
-	if leases == nil {
-		leases = []sched.Lease{}
+	leaseStatus, leaseError := observationStatus(leaseErr)
+	affStatus, affError := observationStatus(affErr)
+	if st.AffinityPath == "" {
+		affStatus = DataSourceStatusNoData
 	}
 	// 面板只读展示，绝不下发 resume token；session id 也按接近凭据处理。
 	for i := range leases {
@@ -1559,9 +1575,6 @@ func (c *Collector) collectSched() *SchedState {
 		leases[i].SessionID = ""
 	}
 	affs := st.Affinities
-	if affs == nil {
-		affs = []sched.Affinity{}
-	}
 	for i := range affs {
 		affs[i].ResumeToken = ""
 		affs[i].SessionID = ""
@@ -1569,28 +1582,43 @@ func (c *Collector) collectSched() *SchedState {
 	}
 	adm := st.Admission
 	return &SchedState{
-		Mode:           pol.Mode,
-		PolicyPath:     c.cfg.SchedPolicyPath,
-		LeasesPath:     c.cfg.LeasesPath,
-		CgroupPath:     st.Usage.Cgroup.Path,
-		WorkingMB:      st.Usage.Cgroup.WorkingMB,
-		HighMB:         st.Usage.Cgroup.HighMB,
-		MaxMB:          st.Usage.Cgroup.MaxMB,
-		HeadroomMB:     st.HeadroomMB,
-		MemAvailMB:     st.Usage.MemAvailMB,
-		PressureFull10: st.Usage.Cgroup.PressureFull10,
-		LocalCLI:       st.Usage.CLICount,
-		LocalAdapters:  st.Usage.AdapterCount,
-		MaxLocalCLI:    pol.Local.MaxLocalCLI,
-		MaxAdapters:    pol.Local.MaxLocalAdapters,
-		AdaptersStatus: adm.AdaptersStatus,
-		AdaptersErr:    adm.AdaptersErr,
-		AdaptersScope:  adm.ScanFilter,
-		Admission:      &adm,
-		Leases:         leases,
-		Affinities:     affs,
-		AffinityPath:   st.AffinityPath,
-		Colab:          collectColab(c.cfg),
+		Mode:             pol.Mode,
+		PolicyPath:       c.cfg.SchedPolicyPath,
+		LeasesPath:       c.cfg.LeasesPath,
+		CgroupPath:       st.Usage.Cgroup.Path,
+		WorkingMB:        st.Usage.Cgroup.WorkingMB,
+		HighMB:           st.Usage.Cgroup.HighMB,
+		MaxMB:            st.Usage.Cgroup.MaxMB,
+		HeadroomMB:       st.HeadroomMB,
+		MemAvailMB:       st.Usage.MemAvailMB,
+		PressureFull10:   st.Usage.Cgroup.PressureFull10,
+		LocalCLI:         st.Usage.CLICount,
+		LocalAdapters:    st.Usage.AdapterCount,
+		MaxLocalCLI:      pol.Local.MaxLocalCLI,
+		MaxAdapters:      pol.Local.MaxLocalAdapters,
+		AdaptersStatus:   adm.AdaptersStatus,
+		AdaptersErr:      adm.AdaptersErr,
+		AdaptersScope:    adm.ScanFilter,
+		Admission:        &adm,
+		Leases:           leases,
+		LeasesStatus:     leaseStatus,
+		LeasesError:      leaseError,
+		Affinities:       affs,
+		AffinityPath:     st.AffinityPath,
+		AffinitiesStatus: affStatus,
+		AffinitiesError:  affError,
+		Colab:            collectColab(c.cfg),
+	}
+}
+
+func observationStatus(err error) (status, detail string) {
+	switch {
+	case err == nil:
+		return DataSourceStatusOK, ""
+	case errors.Is(err, os.ErrNotExist):
+		return DataSourceStatusNoData, ""
+	default:
+		return DataSourceStatusError, err.Error()
 	}
 }
 

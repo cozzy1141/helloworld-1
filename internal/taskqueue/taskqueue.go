@@ -152,15 +152,29 @@ func (s *Store) Leave(id string) error {
 	})
 }
 
-// Snapshot 返回当前队列（已回收死票据）。
+// Snapshot reads the last published queue. Writers publish by atomic rename,
+// so it needs no lockfile, and must not reap tickets using the reader's PID
+// namespace. Only Head (the scheduler path) reaps dead/expired tickets.
+// An initialized empty queue is [], not a missing file or a decode error.
 func (s *Store) Snapshot() ([]Ticket, error) {
-	var out []Ticket
-	err := s.update(func(f *fileFormat) error {
-		f.Waiters = reap(f.Waiters, time.Now())
-		out = append([]Ticket(nil), f.Waiters...)
-		return nil
-	})
-	return out, err
+	raw, err := os.ReadFile(s.path)
+	if err != nil {
+		return nil, err
+	}
+	var f fileFormat
+	if err := json.Unmarshal(raw, &f); err != nil {
+		return nil, fmt.Errorf("taskqueue: decode snapshot: %w", err)
+	}
+	if f.Version != 1 || f.Waiters == nil {
+		return nil, errors.New("taskqueue: invalid snapshot version or missing waiters array")
+	}
+	for _, t := range f.Waiters {
+		if t.ID == "" || t.PID <= 0 || t.EnqueuedAt <= 0 {
+			return nil, errors.New("taskqueue: invalid ticket in snapshot")
+		}
+	}
+	sortTickets(f.Waiters)
+	return f.Waiters, nil
 }
 
 // reap 清掉 PID 已死/starttime 不匹配的票据；超过 24h 的也清掉，防止

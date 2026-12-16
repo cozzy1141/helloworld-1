@@ -135,7 +135,14 @@ func (c *CodegHTTPAPI) post(ctx context.Context, path string, body any, out any)
 		return fmt.Errorf("codeg api %s: %w", path, err)
 	}
 	defer resp.Body.Close()
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	const maxResponse = 1 << 20
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
+	if err != nil {
+		return fmt.Errorf("read codeg api %s: %w", path, err)
+	}
+	if len(data) > maxResponse {
+		return fmt.Errorf("codeg api %s: response too large", path)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("codeg api %s: HTTP %d: %s", path, resp.StatusCode, strings.TrimSpace(string(data)))
 	}
@@ -153,6 +160,9 @@ func (c *CodegHTTPAPI) ListConnections(ctx context.Context) ([]CodegConnection, 
 	var out []CodegConnection
 	if err := c.post(ctx, "acp_list_connections", struct{}{}, &out); err != nil {
 		return nil, fmt.Errorf("list codeg connections: %w", err)
+	}
+	if out == nil {
+		return nil, fmt.Errorf("list codeg connections: expected JSON array, not an empty or null response")
 	}
 	return out, nil
 }
