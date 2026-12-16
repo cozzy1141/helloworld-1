@@ -152,16 +152,8 @@ func (s *Store) Issue(in IssueInput) (string, *Capability, error) {
 		if strings.TrimSpace(g.Entry) == "" || len(g.Ops) == 0 {
 			return "", nil, fmt.Errorf("cred-broker: grant needs entry and ops")
 		}
-		if g.AllowIntegration {
-			if !in.leaseBootstrap {
-				return "", nil, fmt.Errorf("cred-broker: allow_integration is only available through lease bootstrap")
-			}
-			if !containsOp(g.Ops, OpPush) {
-				return "", nil, fmt.Errorf("cred-broker: allow_integration needs a push grant")
-			}
-		}
-		if strings.TrimSpace(g.MergeRef) != "" && !containsOp(g.Ops, OpPush) {
-			return "", nil, fmt.Errorf("cred-broker: merge_ref needs a push grant")
+		if g.AllowIntegration && !in.leaseBootstrap {
+			return "", nil, fmt.Errorf("cred-broker: allow_integration is only available through lease bootstrap")
 		}
 		if err := validateGrant(kind, g); err != nil {
 			return "", nil, err
@@ -345,15 +337,30 @@ func validateGrant(kind string, g Grant) error {
 	if len(g.Models) > 0 || g.QuotaRequests > 0 || g.QuotaTokens > 0 {
 		return fmt.Errorf("cred-broker: git grant for %q must not carry AI scope", g.Entry)
 	}
-	if _, hasMerge, err := mergeGrantTarget(g); err != nil {
-		return fmt.Errorf("cred-broker: grant for %q: %w", g.Entry, err)
-	} else if hasMerge && !containsOp(g.Ops, OpPush) {
-		return fmt.Errorf("cred-broker: merge grant for %q needs push", g.Entry)
+	push := containsOp(g.Ops, OpPush)
+	if g.AllowIntegration && !push {
+		return fmt.Errorf("cred-broker: allow_integration needs push")
 	}
-	if containsOp(g.Ops, OpPush) && !g.Force && len(g.RefAllow) == 0 && strings.TrimSpace(g.MergeRef) == "" {
-		// push without ref_allow/merge_ref would authorize nothing; fail at
-		// issue time instead of at push time.
+	target, hasMerge, err := mergeGrantTarget(g)
+	if err != nil {
+		return fmt.Errorf("cred-broker: grant for %q: %w", g.Entry, err)
+	}
+	if g.AllowIntegration && !hasMerge {
+		return fmt.Errorf("cred-broker: allow_integration needs an exact integration ref")
+	}
+	if hasMerge && (!push || g.Force || g.Delete) {
+		return fmt.Errorf("cred-broker: merge grant for %q needs push and cannot grant force or delete", g.Entry)
+	}
+	if push && len(g.RefAllow) == 0 && !hasMerge {
 		return fmt.Errorf("cred-broker: push grant for %q needs ref_allow or merge_ref", g.Entry)
+	}
+	if g.Delete && !push {
+		return fmt.Errorf("cred-broker: delete grant for %q needs push", g.Entry)
+	}
+	for _, pat := range g.RefAllow {
+		if err := laneBranchPattern(pat, target); err != nil {
+			return fmt.Errorf("cred-broker: grant for %q: %w", g.Entry, err)
+		}
 	}
 	return nil
 }

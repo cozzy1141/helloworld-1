@@ -146,14 +146,18 @@ func (b *BundlePush) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// A bundle cannot carry a deletion, so a credential-less lane expresses
 	// one as an empty-body request with X-Cred-Delete set. It is judged by
-	// exactly the relay's deletion policy (capability scope above, protected
-	// and source-namespace gates, merged-into-beta ancestry proof in
+	// exactly the relay's deletion policy (capability scope above, explicit
+	// delete and source-namespace gates, merged-into-beta ancestry proof in
 	// deleteRef) — never by the bundle bytes, which are not even read. Any
 	// value other than "false"/"0" counts as a delete request, matching the
 	// header's long-standing trigger semantics.
 	isDelete := false
 	if v := strings.TrimSpace(r.Header.Get(bundleHeaderDelete)); v != "" && !strings.EqualFold(v, "false") && v != "0" {
 		isDelete = true
+		if d := cap.checkDeleteGrant(entryName, ref); d != nil {
+			b.deny(w, cap, d, r)
+			return
+		}
 	}
 
 	// Serialize per capability: two bundles for the same token must not race the
@@ -546,7 +550,7 @@ func (b *BundlePush) deleteRef(ctx context.Context, entry Entry, repo, ref, expe
 	}
 	if protectedDelete(ref) || !deletableSourceRef(ref) {
 		return "", &Denial{Code: CodeDeleteDenied, Scope: ref,
-			Hint: "ref deletion is limited to merged fix/feat/investigate source branches; protected refs are never deletable"}
+			Hint: "ref deletion is limited to merged fix/feat source branches; protected refs are never deletable"}
 	}
 	secret, err := entry.Secret()
 	if err != nil {

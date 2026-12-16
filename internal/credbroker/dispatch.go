@@ -72,7 +72,6 @@ func (s DispatchSpec) validate(leaseDerivation bool) error {
 	if err != nil {
 		return err
 	}
-	hasMerge := false
 	for i, g := range s.Grants {
 		if strings.TrimSpace(g.Entry) == "" {
 			return fmt.Errorf("cred-dispatch: grant[%d] has no entry", i)
@@ -89,58 +88,14 @@ func (s DispatchSpec) validate(leaseDerivation bool) error {
 		if g.AllowIntegration && !leaseDerivation {
 			return fmt.Errorf("cred-dispatch: grant[%d] requests allow_integration; only lease bootstrap or lease derivation may grant integration refs", i)
 		}
-		target, mergeBound, mergeErr := mergeGrantTarget(g)
-		if mergeErr != nil {
-			return fmt.Errorf("cred-dispatch: grant[%d]: %w", i, mergeErr)
-		}
-		if mergeBound {
-			if !containsOp(g.Ops, OpPush) {
-				return fmt.Errorf("cred-dispatch: grant[%d] merge_ref needs push", i)
-			}
-			hasMerge = true
-		}
 		if err := validateGrant(kind, g); err != nil {
 			return fmt.Errorf("cred-dispatch: grant[%d]: %w", i, err)
-		}
-		if containsOp(g.Ops, OpPush) {
-			if len(g.RefAllow) == 0 && !mergeBound {
-				return fmt.Errorf("cred-dispatch: push grant[%d] needs an explicit branch pattern", i)
-			}
-			for _, pat := range g.RefAllow {
-				if !strings.HasPrefix(pat, "refs/") {
-					return fmt.Errorf("cred-dispatch: grant[%d] branch pattern %q is not a full ref", i, pat)
-				}
-				// Defense in depth: Authorize() already refuses these refs. A
-				// protected branch may only be named when it is the grant's
-				// single explicit merge target (beta, never main/master).
-				if protectedPush(pat) && !(mergeBound && strings.TrimSpace(pat) == target) {
-					return fmt.Errorf("cred-dispatch: grant[%d] names protected branch %q", i, pat)
-				}
-				if leaseDerivation {
-					// A lease-derived declaration may only name refs inside the
-					// lease vocabulary: exact branch or single-segment prefix
-					// wildcard. Full wildcards and multi-segment prefixes fail
-					// locally instead of waiting for the broker's subset check.
-					allowProtected := mergeBound && strings.TrimSpace(pat) == target
-					if err := leaseBranchPattern(pat, allowProtected); err != nil {
-						return fmt.Errorf("cred-dispatch: grant[%d]: %w", i, err)
-					}
-				}
-			}
 		}
 	}
 	repo := strings.TrimSpace(s.Repo)
 	if repo != "" {
 		if err := ValidateExactRepoBinding(repo); err != nil {
 			return fmt.Errorf("cred-dispatch: %w", err)
-		}
-	}
-	if hasMerge {
-		if repo == "" {
-			return fmt.Errorf("cred-dispatch: merge grant needs a repo binding")
-		}
-		if _, _, err := parseRepoBinding(repo, false); err != nil {
-			return fmt.Errorf("cred-dispatch: merge grant needs an exact repo binding: %w", err)
 		}
 	}
 	if kind == KindGit && !leaseDerivation && repo == "" {

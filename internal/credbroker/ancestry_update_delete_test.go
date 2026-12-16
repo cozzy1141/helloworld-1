@@ -109,7 +109,7 @@ func TestE2EPushOptionsFFUpdateAndNonFFDenied(t *testing.T) {
 // all keep working through the expansion fallbacks.
 func TestE2EStrictUpstreamCreateFFDelete(t *testing.T) {
 	grants := defaultE2EGrants()
-	grants[0].MergeRef = MergeRefBeta
+	grants[0].Delete = true
 	e := newE2E(t, grants)
 	e.mustRun(e.bare, "config", "uploadpack.allowAnySHA1InWant", "false")
 	e.mustRun(e.bare, "config", "uploadpack.allowTipSHA1InWant", "false")
@@ -201,6 +201,12 @@ func bundleDelete(t *testing.T, f *bundleE2E, ref string, extra map[string]strin
 	return status, body
 }
 
+func deleteBundleGrants() []Grant {
+	grants := defaultBundleGrants()
+	grants[0].Delete = true
+	return grants
+}
+
 func TestBundleDeleteMergedSource(t *testing.T) {
 	f := newBundleE2E(t, DefaultBundleMaxBytes, defaultBundleGrants())
 	bundle := f.makeBundle(t, "fix/topic", "one")
@@ -208,8 +214,27 @@ func TestBundleDeleteMergedSource(t *testing.T) {
 		t.Fatalf("create via bundle: %d %s", status, body)
 	}
 	mergeBundleTopicIntoBeta(t, f, "fix/topic")
-
-	status, body := bundleDelete(t, f, "refs/heads/fix/topic", nil)
+	ref := "refs/heads/fix/topic"
+	tip := f.upstreamHead(ref)
+	for _, tc := range []struct {
+		name   string
+		grants []Grant
+		code   DenialCode
+	}{
+		{"missing delete", defaultBundleGrants(), CodeDeleteDenied},
+		{"delete on another entry", append(defaultBundleGrants(), Grant{Entry: "git/other", Ops: []string{OpPush}, RefAllow: []string{ref}, Delete: true}), CodeDeleteDenied},
+		{"delete outside scope", []Grant{{Entry: "git/test", Ops: []string{OpPush}, RefAllow: []string{"refs/heads/fix/other"}, Delete: true}}, CodeScopeExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			token := f.issue(t, "lane-bundle", tc.grants)
+			status, body, _ := f.push(token, ref, nil, map[string]string{bundleHeaderDelete: "true"})
+			if status != http.StatusForbidden || bundleDenialCode(t, body) != tc.code || f.upstreamHead(ref) != tip {
+				t.Fatalf("want %s and unchanged ref, got %d %s", tc.code, status, body)
+			}
+		})
+	}
+	f.token = f.issue(t, "lane-bundle", deleteBundleGrants())
+	status, body := bundleDelete(t, f, ref, nil)
 	if status != http.StatusOK {
 		t.Fatalf("delete merged source: %d %s", status, body)
 	}
@@ -219,24 +244,28 @@ func TestBundleDeleteMergedSource(t *testing.T) {
 }
 
 func TestBundleDeleteUnmergedDenied(t *testing.T) {
-	f := newBundleE2E(t, DefaultBundleMaxBytes, defaultBundleGrants())
+	f := newBundleE2E(t, DefaultBundleMaxBytes, deleteBundleGrants())
 	bundle := f.makeBundle(t, "fix/topic", "one")
 	if status, body, _ := f.push(f.token, "refs/heads/fix/topic", bundle, nil); status != http.StatusOK {
 		t.Fatalf("create via bundle: %d %s", status, body)
 	}
-	before := f.upstreamRefs()
-
-	status, body := bundleDelete(t, f, "refs/heads/fix/topic", nil)
-	if status != http.StatusForbidden || bundleDenialCode(t, body) != CodeDeleteDenied {
-		t.Fatalf("delete unmerged source: want 403 delete-denied, got %d %s", status, body)
-	}
-	if got := f.upstreamRefs(); got != before {
-		t.Fatalf("unmerged delete changed upstream:\nbefore=%s\nafter=%s", before, got)
+	for _, wantHint := range []string{"beta ref is missing", "source branch is not merged"} {
+		if wantHint == "source branch is not merged" {
+			f.mustRun(f.bare, "update-ref", MergeRefBeta, f.upstreamHead("refs/heads/main"))
+		}
+		before := f.upstreamRefs()
+		status, body := bundleDelete(t, f, "refs/heads/fix/topic", nil)
+		if status != http.StatusForbidden || bundleDenialCode(t, body) != CodeDeleteDenied || !strings.Contains(string(body), wantHint) {
+			t.Fatalf("want delete-denied (%s), got %d %s", wantHint, status, body)
+		}
+		if got := f.upstreamRefs(); got != before {
+			t.Fatalf("unmerged delete changed upstream:\nbefore=%s\nafter=%s", before, got)
+		}
 	}
 }
 
 func TestBundleDeleteDenials(t *testing.T) {
-	f := newBundleE2E(t, DefaultBundleMaxBytes, defaultBundleGrants())
+	f := newBundleE2E(t, DefaultBundleMaxBytes, deleteBundleGrants())
 	bundle := f.makeBundle(t, "fix/topic", "one")
 	if status, body, _ := f.push(f.token, "refs/heads/fix/topic", bundle, nil); status != http.StatusOK {
 		t.Fatalf("create via bundle: %d %s", status, body)
@@ -288,12 +317,13 @@ func TestBundleDeleteDenials(t *testing.T) {
 
 // TestBundleDeleteNamespaceGate pins plane parity with the relay: even when
 // the grant's ref_allow covers crawl/* and the branch is proven merged into
-// beta, deletion stays limited to fix/feat/investigate source branches.
+// beta, deletion stays limited to fix/feat source branches.
 func TestBundleDeleteNamespaceGate(t *testing.T) {
 	grants := []Grant{{
 		Entry:    "git/test",
 		Ops:      []string{OpFetch, OpPush},
 		RefAllow: []string{"refs/heads/fix/*", "refs/heads/crawl/*"},
+		Delete:   true,
 	}}
 	f := newBundleE2E(t, DefaultBundleMaxBytes, grants)
 	bundle := f.makeBundle(t, "crawl/topic", "one")

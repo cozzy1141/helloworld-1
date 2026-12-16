@@ -877,7 +877,10 @@ func (k *KeyStore) CheckGrant(name, kind, repo string, g Grant) error {
 					Hint: "op is outside the keystore entry policy"}
 			}
 		}
-		if repo != "" && len(entry.Policy.Repos) > 0 && !matchAnyRepo(entry.Policy.Repos, repo) {
+		if err := ValidateExactRepoBinding(repo); err != nil {
+			return &Denial{Code: CodeRepoNotAllowed, Entry: name, Op: "issue", Hint: err.Error()}
+		}
+		if len(entry.Policy.Repos) > 0 && !matchAnyRepo(entry.Policy.Repos, repo) {
 			return &Denial{Code: CodeRepoNotAllowed, Entry: name, Op: OpFetch, Scope: repo,
 				Hint: "repo is outside the keystore entry policy"}
 		}
@@ -889,8 +892,11 @@ func (k *KeyStore) CheckGrant(name, kind, repo string, g Grant) error {
 			return &Denial{Code: CodeDeleteDenied, Entry: name, Op: OpPush,
 				Hint: "delete is not allowed by the keystore entry policy"}
 		}
+		if err := validateGrant(KindGit, g); err != nil {
+			return err
+		}
 		for _, pat := range g.RefAllow {
-			if !patternCovered(entry.Policy.Refs, pat) {
+			if !refPatternCovered(pat, entry.Policy.Refs) {
 				return &Denial{Code: CodeScopeExceeded, Entry: name, Op: OpPush, Scope: pat,
 					Hint: "ref pattern is wider than the keystore entry policy"}
 			}
@@ -898,7 +904,7 @@ func (k *KeyStore) CheckGrant(name, kind, repo string, g Grant) error {
 		if target, has, err := mergeGrantTarget(g); err != nil {
 			return &Denial{Code: CodeProtectedRef, Entry: name, Op: OpPush,
 				Hint: "merge grant binding is not valid"}
-		} else if has && !patternCovered(entry.Policy.Refs, target) {
+		} else if has && !refPatternCovered(target, entry.Policy.Refs) {
 			return &Denial{Code: CodeScopeExceeded, Entry: name, Op: OpPush, Scope: target,
 				Hint: "merge ref is wider than the keystore entry policy"}
 		}
@@ -935,20 +941,10 @@ func (k *KeyStore) CheckGrant(name, kind, repo string, g Grant) error {
 // ValidateLaneRefSync is the startup fail-loud check that the persisted
 // keystore entry ceilings still cover the code lane policy.
 //
-// CheckGrant compares every declared grant pattern against the entry's
-// Policy.Refs at mint time, so an explicitly scoped entry written before
-// investigate/* joined the lane set (fix/*, feat/*, beta, main, crawl/*)
-// refuses every investigate/* declaration with a bare 403 scope-exceeded
-// at first lane mint, while the broker itself looks healthy. This check
-// turns that silent, lane-facing drift into an operator-facing startup
-// failure naming the entry, the missing patterns and the stored refs.
+// Only the ordinary topic defaults (fix/*, feat/*) are required. Privileged
+// beta/crawl coverage is checked per grant, not required at startup.
 //
 // Scope is deliberately narrow:
-//   - Only git entries are checked, and only the DefaultLaneRefAllow
-//     patterns (fix/*, feat/*, investigate/*) must be covered. A lane-only
-//     entry (e.g. the CNB entry) legitimately lacks beta/crawl/* and must
-//     still pass; beta/crawl coverage is a declaration/merge-grant concern
-//     already enforced per-grant by CheckGrant's merge-target check.
 //   - A ceiling that also names extra refs (beta, crawl/*, even main)
 //     passes: coverage, not equality, is the sync invariant. Extra refs
 //     grant nothing by themselves — protectedPushRefs and the closed
@@ -992,13 +988,13 @@ func (k *KeyStore) ValidateLaneRefSync(names ...string) error {
 		}
 		var missing []string
 		for _, pat := range want {
-			if !patternCovered(e.Policy.Refs, pat) {
+			if !refPatternCovered(pat, e.Policy.Refs) {
 				missing = append(missing, pat)
 			}
 		}
 		if len(missing) > 0 {
 			drift = append(drift, fmt.Sprintf(
-				"entry %q ref ceiling out of sync with code lane policy: missing %s (stored refs %v, must cover %v); widen the entry policy refs to cover the missing patterns (e.g. cred-key update -refs ...) or investigate/* lanes will fail mint with 403 scope-exceeded",
+				"entry %q ref ceiling out of sync with code lane policy: missing %s (stored refs %v, must cover %v); update the entry policy refs to cover the missing lane defaults (e.g. cred-key update -refs ...)",
 				e.Name, strings.Join(missing, ","), e.Policy.Refs, want))
 		}
 	}
@@ -1012,9 +1008,9 @@ func (k *KeyStore) ValidateLaneRefSync(names ...string) error {
 // is optional on both sides because the relay's repo form carries it and an
 // operator usually writes the plain name.
 func matchAnyRepo(patterns []string, repo string) bool {
-	repo = strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(repo), "/"), ".git")
+	repo = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(repo)), ".git")
 	for _, p := range patterns {
-		p = strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(p), "/"), ".git")
+		p = strings.TrimSuffix(strings.TrimPrefix(strings.ToLower(strings.TrimSpace(p)), "/"), ".git")
 		if p == "" {
 			continue
 		}

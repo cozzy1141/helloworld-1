@@ -237,14 +237,22 @@ func TestPushRefPolicy(t *testing.T) {
 	}
 }
 
-func TestProtectedRefSurvivesAnOverbroadGrant(t *testing.T) {
-	// Defence in depth: even a grant that allows everything must not reach main.
+func TestLegacyOverbroadGrantCannotAuthorizePush(t *testing.T) {
 	s := newTestStore(t)
-	tok, _ := issue(t, s, IssueInput{Trace: "tr", Repo: "acme/demo",
-		Grants: []Grant{{Entry: "git/test", Ops: []string{OpPush},
-			RefAllow: []string{"*"}, Force: true, Delete: true}}})
-	if _, d := s.Authorize(tok, "git/test", "acme/demo", OpPush, "refs/heads/beta"); d == nil || d.Code != CodeProtectedRef {
-		t.Fatalf("beta push denial = %v", d)
+	g := Grant{Entry: "git/test", Ops: []string{OpPush}, RefAllow: []string{"refs/heads/*"}, Force: true, Delete: true}
+	if _, _, err := s.Issue(IssueInput{Trace: "tr", Repo: "acme/demo", Grants: []Grant{g}}); err == nil {
+		t.Fatal("overbroad grant passed issuance")
+	}
+	// A capability that predates validation is still subject to redemption policy.
+	cap := refPolicyCapability(g.RefAllow, false, nil)
+	for ref, want := range map[string]DenialCode{
+		MergeRefBeta: CodeProtectedRef, MergeRefOKXCrawlFull: CodeProtectedRef,
+		"refs/heads/main": CodeProtectedRef, "refs/heads/master": CodeProtectedRef,
+		"refs/heads/investigate/test": CodeScopeExceeded, "refs/heads/crawl/test": CodeScopeExceeded,
+	} {
+		if d := cap.Authorize(time.Now(), "git/test", cap.Repo, OpPush, ref); d == nil || d.Code != want {
+			t.Fatalf("push %s: got %v, want %s", ref, d, want)
+		}
 	}
 }
 

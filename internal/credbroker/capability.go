@@ -253,55 +253,21 @@ func allowedMergeRef(ref string) bool {
 	return ref == MergeRefBeta || ref == MergeRefOKXCrawlFull
 }
 
-// defaultLaneRefAllow is the single source of truth for the lane-branch
-// ref_allow set: fix/*, feat/* and investigate/*.
-//
-// Three places used to spell this list out as independent literals and
-// drifted apart: DefaultGrants (the capability declaration default),
-// normalizePolicy's git entry default (the keystore ceiling a fresh entry
-// is minted under), and the production lease declaration shape. The drift
-// was invisible until a lane minted or pushed investigate/* and got a 403
-// scope-exceeded: the persisted production entry ceiling named
-// fix/feat/beta/main/crawl/* but not investigate/*.
-//
-// Everything that needs the lane set derives it from here:
-//   - DefaultGrants and normalizePolicy call DefaultLaneRefAllow();
-//   - deletableSourcePrefixes is derived from it (delete stays exactly
-//     these namespaces, ancestry-proven, never crawl/* or integration refs);
-//   - BridgeLeaseRefAllow extends it with the integration refs a bridge
-//     lease declaration may name under allow_integration;
-//   - KeyStore.ValidateLaneRefSync requires a broker-referenced git
-//     entry's persisted ceiling to cover every pattern here, so a stale
-//     entry fails broker startup loudly instead of at first lane mint.
-//
-// Integration refs (beta, crawl/*) are deliberately NOT in this set: a
-// default grant carries no merge binding, and beta/crawl/full are only
-// writable through the closed merge-grant gate above. main/master are
-// never in any allow set here.
-var defaultLaneRefAllow = []string{
-	"refs/heads/fix/*",
-	"refs/heads/feat/*",
-	"refs/heads/investigate/*",
-}
+// Ordinary lane writes only cover topic branches. The ceiling additionally
+// permits explicitly scoped beta and crawl grants; it is not a default grant.
+var defaultLaneRefAllow = []string{"refs/heads/fix/*", "refs/heads/feat/*"}
+var laneRefPolicy = append(DefaultLaneRefAllow(), MergeRefBeta, "refs/heads/crawl/*")
 
-// DefaultLaneRefAllow returns a copy of the canonical lane-branch
-// ref_allow set (fix/*, feat/*, investigate/*). Callers may mutate the
-// result without affecting the shared definition.
+// DefaultLaneRefAllow returns a copy of the ordinary write scope.
 func DefaultLaneRefAllow() []string {
 	return append([]string(nil), defaultLaneRefAllow...)
 }
 
-// BridgeLeaseRefAllow returns the full ref_allow a production bridge lease
-// declaration names: the lane prefixes plus the integration refs allowed
-// under an explicit allow_integration/merge binding (beta and crawl/*).
-// It is the declaration-side view of the same single source, matching
-// deploy/cred-lease.spec.example.json. main/master never appear here;
-// widening a declaration to this set still cannot move main, because
-// protectedPushRefs and the closed allowedMergeRef set gate it at mint
-// and at push time independently of ref_allow.
+// BridgeLeaseRefAllow returns a copy of the ceiling for an explicitly
+// privileged lease declaration. Beta and the closed crawl integration ref
+// still require their single-target merge bindings.
 func BridgeLeaseRefAllow() []string {
-	out := DefaultLaneRefAllow()
-	return append(out, MergeRefBeta, "refs/heads/crawl/*")
+	return append([]string(nil), laneRefPolicy...)
 }
 
 // mergeGrantTarget resolves the single integration ref a grant is explicitly
@@ -403,7 +369,7 @@ func protectedPush(ref string) bool {
 // deleted tip is an ancestor of the live beta tip.
 // deletableSourcePrefixes is derived from the single-source lane set so
 // the delete namespace cannot drift from the push allow set. It stays
-// exactly fix/, feat/ and investigate/: crawl/* and integration refs are
+// exactly fix/ and feat/: crawl/* and integration refs are
 // not deletable through the relay, and ancestry is still proven separately.
 var deletableSourcePrefixes = func() []string {
 	out := make([]string, 0, len(defaultLaneRefAllow))
@@ -705,9 +671,9 @@ func (c *Capability) Authorize(now time.Time, entry, repo, op, ref string) *Deni
 			Hint: "invalid merge grant binding"}
 	}
 	boundMerge := hasMerge && ref == target && allowedMergeRef(ref)
-	if protectedPush(ref) && !boundMerge {
+	if (protectedPush(ref) || allowedMergeRef(ref)) && !boundMerge {
 		return &Denial{Code: CodeProtectedRef, Entry: entry, Op: op, Scope: ref,
-			Hint: "integration branch is protected"}
+			Hint: "integration branch requires an explicit merge grant"}
 	}
 	for _, pat := range g.RefDeny {
 		if matchRef(pat, ref) {
@@ -718,11 +684,31 @@ func (c *Capability) Authorize(now time.Time, entry, repo, op, ref string) *Deni
 	if boundMerge {
 		return nil
 	}
-	if !matchAnyRef(g.RefAllow, ref) {
-		return &Denial{Code: CodeScopeExceeded, Entry: entry, Op: op, Scope: ref,
-			Hint: "ref is outside ref_allow"}
+	for _, pat := range g.RefAllow {
+		// A persisted pre-policy pattern must not grant writes beyond the
+		// ceiling (or grant crawl via a repo-wide wildcard).
+		if matchRef(pat, ref) && laneBranchPattern(pat, target) == nil {
+			return nil
+		}
 	}
-	return nil
+	return &Denial{Code: CodeScopeExceeded, Entry: entry, Op: op, Scope: ref,
+		Hint: "ref is outside ref_allow or the lane policy"}
+}
+
+// checkDeleteGrant is used by both relays after scoped push authorization.
+// It uses the same entry grant, not an unrelated grant's delete flag. The
+// callers must additionally prove ancestry against the live beta tip.
+func (c *Capability) checkDeleteGrant(entry, ref string) *Denial {
+	if protectedDelete(ref) || !deletableSourceRef(ref) {
+		return &Denial{Code: CodeDeleteDenied, Entry: entry, Op: OpPush, Scope: ref,
+			Hint: "ref deletion is limited to merged fix/feat source branches; protected refs are never deletable"}
+	}
+	g := c.grant(entry)
+	if g != nil && g.Delete && matchAnyRef(g.RefAllow, ref) {
+		return nil
+	}
+	return &Denial{Code: CodeDeleteDenied, Entry: entry, Op: OpPush, Scope: ref,
+		Hint: "ref deletion requires an explicit delete grant for this push"}
 }
 
 func matchAnyRef(patterns []string, ref string) bool {

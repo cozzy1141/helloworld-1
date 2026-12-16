@@ -53,8 +53,8 @@ func mustIssueCap(t *testing.T, grants []Grant) (*Store, *Capability) {
 // TestCheckPushCommandCreateUpdateMatrix pins the policy-level matrix:
 // create (old == zero) and update (old == tip) are both authorized for an
 // admitted lane ref; main/beta direct pushes are protected-ref. Deletion is
-// admitted at this static gate only for fix/feat/investigate source refs
-// (merge ancestry is checked next in checkAncestry), and protected/other
+// admitted at this static gate only with a delete grant for fix/feat source
+// refs (merge ancestry is checked next in checkAncestry), and protected/other
 // refs are delete-denied (or protected-ref when Authorize sees them first).
 // Non-fast-forward/force is an ancestry decision, not a policy one, and is
 // covered end-to-end by TestE2EDenyMatrix and TestE2EThinPackPushAncestry.
@@ -63,7 +63,7 @@ func TestCheckPushCommandCreateUpdateMatrix(t *testing.T) {
 
 	store, cap := mustIssueCap(t, []Grant{{
 		Entry: "git/test", Ops: []string{OpFetch, OpPush},
-		RefAllow: []string{"refs/heads/fix/*", "refs/heads/feat/*", "refs/heads/investigate/*", "refs/heads/crawl/*"},
+		RefAllow: []string{"refs/heads/fix/*", "refs/heads/feat/*", "refs/heads/crawl/*"},
 	}})
 	relay := NewGitRelay(store, nil, nil)
 
@@ -75,15 +75,16 @@ func TestCheckPushCommandCreateUpdateMatrix(t *testing.T) {
 		{"create fix", pushCommand{Old: oidCreateOld, New: oidTipA, Ref: "refs/heads/fix/x"}, ""},
 		{"ff update fix", pushCommand{Old: oidTipA, New: oidTipB, Ref: "refs/heads/fix/x"}, ""},
 		{"create feat", pushCommand{Old: oidCreateOld, New: oidTipA, Ref: "refs/heads/feat/y"}, ""},
-		{"ff update investigate", pushCommand{Old: oidTipA, New: oidTipB, Ref: "refs/heads/investigate/z"}, ""},
+		{"investigate denied", pushCommand{Old: oidTipA, New: oidTipB, Ref: "refs/heads/investigate/z"}, CodeScopeExceeded},
+		{"crawl integration requires merge", pushCommand{Old: oidTipA, New: oidTipB, Ref: MergeRefOKXCrawlFull}, CodeProtectedRef},
 		{"create crawl", pushCommand{Old: oidCreateOld, New: oidTipA, Ref: "refs/heads/crawl/w"}, ""},
 		{"direct main", pushCommand{Old: oidTipA, New: oidTipB, Ref: "refs/heads/main"}, CodeProtectedRef},
 		{"direct beta no grant", pushCommand{Old: oidTipA, New: oidTipB, Ref: "refs/heads/beta"}, CodeProtectedRef},
 		{"create main", pushCommand{Old: oidCreateOld, New: oidTipA, Ref: "refs/heads/main"}, CodeProtectedRef},
 		{"outside allow", pushCommand{Old: oidCreateOld, New: oidTipA, Ref: "refs/heads/release/v1"}, CodeScopeExceeded},
-		{"delete fix candidate reaches ancestry", pushCommand{Old: oidTipA, New: oidCreateOld, Ref: "refs/heads/fix/x"}, ""},
-		{"delete feat candidate reaches ancestry", pushCommand{Old: oidTipA, New: oidCreateOld, Ref: "refs/heads/feat/y"}, ""},
-		{"delete investigate candidate reaches ancestry", pushCommand{Old: oidTipA, New: oidCreateOld, Ref: "refs/heads/investigate/z"}, ""},
+		{"delete fix without grant", pushCommand{Old: oidTipA, New: oidCreateOld, Ref: "refs/heads/fix/x"}, CodeDeleteDenied},
+		{"delete feat without grant", pushCommand{Old: oidTipA, New: oidCreateOld, Ref: "refs/heads/feat/y"}, CodeDeleteDenied},
+		{"delete investigate denied", pushCommand{Old: oidTipA, New: oidCreateOld, Ref: "refs/heads/investigate/z"}, CodeScopeExceeded},
 		{"delete main no grant", pushCommand{Old: oidTipA, New: oidCreateOld, Ref: "refs/heads/main"}, CodeProtectedRef},
 		{"delete crawl non-source", pushCommand{Old: oidTipA, New: oidCreateOld, Ref: "refs/heads/crawl/w"}, CodeDeleteDenied},
 	}
@@ -99,45 +100,16 @@ func TestCheckPushCommandCreateUpdateMatrix(t *testing.T) {
 		})
 	}
 
-	// Delete grant no longer widens deletion beyond the merged-source rule:
-	// source refs still pass the static gate (ancestry proves the merge),
-	// while protected refs stay refused even when a merge grant admits beta.
-	// One grant per entry (Authorize resolves grant(entry)): the merge
-	// binding and the Delete flag ride on the same grant here.
-	_, capDel := mustIssueCap(t, []Grant{
-		{Entry: "git/test", Ops: []string{OpFetch, OpPush},
-			RefAllow: []string{"refs/heads/fix/*"}, MergeRef: MergeRefBeta, Delete: true},
-	})
-	relayDel := NewGitRelay(store, nil, nil)
-	if d := relayDel.checkPushCommand(capDel, rt, pushCommand{Old: oidTipA, New: oidCreateOld, Ref: "refs/heads/fix/x"}); d != nil {
-		t.Fatalf("delete fix with Delete grant must be allowed, got %+v", d)
-	}
-	if d := relayDel.checkPushCommand(capDel, rt, pushCommand{Old: oidTipA, New: oidCreateOld, Ref: "refs/heads/beta"}); d == nil || d.Code != CodeDeleteDenied {
-		t.Fatalf("delete beta with Delete+merge grants must be delete-denied, got %+v", d)
-	}
-	if d := relayDel.checkPushCommand(capDel, rt, pushCommand{Old: oidTipA, New: oidCreateOld, Ref: "refs/heads/main"}); d == nil || d.Code != CodeProtectedRef {
-		t.Fatalf("delete main must be protected-ref, got %+v", d)
-	}
-
-	// Even a wildcard RefAllow + Delete grant cannot delete backup/live refs
-	// or non-source refs: only merged fix/feat/investigate sources qualify.
-	_, capWild := mustIssueCap(t, []Grant{{
-		Entry: "git/test", Ops: []string{OpFetch, OpPush},
-		RefAllow: []string{"refs/heads/*"}, Delete: true,
-	}})
-	relayWild := NewGitRelay(store, nil, nil)
-	for _, ref := range []string{
-		"refs/heads/backup", "refs/heads/backup/keep", "refs/heads/backup-2026",
-		"refs/heads/live", "refs/heads/live/keep", "refs/heads/live-2026",
-		"refs/heads/release/keep",
+	_, capDel := mustIssueCap(t, []Grant{{Entry: "git/test", Ops: []string{OpPush},
+		RefAllow: []string{"refs/heads/fix/*", "refs/heads/crawl/*"}, Delete: true}})
+	for ref, want := range map[string]DenialCode{
+		"refs/heads/fix/x": "", "refs/heads/feat/y": CodeScopeExceeded,
+		"refs/heads/crawl/w": CodeDeleteDenied, "refs/heads/main": CodeProtectedRef,
+		"refs/heads/backup/keep": CodeScopeExceeded, "refs/heads/live/keep": CodeScopeExceeded,
 	} {
-		if d := relayWild.checkPushCommand(capWild, rt, pushCommand{Old: oidTipA, New: oidCreateOld, Ref: ref}); d == nil || d.Code != CodeDeleteDenied {
-			t.Fatalf("delete %s with wildcard Delete grant must be delete-denied, got %+v", ref, d)
-		}
-	}
-	for _, ref := range []string{"refs/heads/fix/x", "refs/heads/feat/y", "refs/heads/investigate/z"} {
-		if d := relayWild.checkPushCommand(capWild, rt, pushCommand{Old: oidTipA, New: oidCreateOld, Ref: ref}); d != nil {
-			t.Fatalf("delete source %s must reach ancestry gate, got %+v", ref, d)
+		d := relay.checkPushCommand(capDel, rt, pushCommand{Old: oidTipA, New: oidCreateOld, Ref: ref})
+		if (want == "" && d != nil) || (want != "" && (d == nil || d.Code != want)) {
+			t.Fatalf("delete %s: got %v, want %s", ref, d, want)
 		}
 	}
 }

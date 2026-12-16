@@ -22,7 +22,7 @@ func TestFeatDefaultRefAllowAndEntryCeiling(t *testing.T) {
 		t.Fatalf("DefaultGrants returned %d grants, want 1", len(grants))
 	}
 	g := grants[0]
-	want := []string{"refs/heads/fix/*", "refs/heads/feat/*", "refs/heads/investigate/*"}
+	want := []string{"refs/heads/fix/*", "refs/heads/feat/*"}
 	if !reflect.DeepEqual(g.RefAllow, want) {
 		t.Fatalf("DefaultGrants RefAllow = %v, want %v", g.RefAllow, want)
 	}
@@ -129,7 +129,7 @@ func TestFeatPushAuthorizationMatrix(t *testing.T) {
 	}{
 		{"create feat", pushCommand{Old: oidCreateOld, New: oidTipA, Ref: "refs/heads/feat/y"}, ""},
 		{"ff update feat", pushCommand{Old: oidTipA, New: oidTipB, Ref: "refs/heads/feat/y"}, ""},
-		{"delete feat candidate reaches ancestry", pushCommand{Old: oidTipA, New: oidCreateOld, Ref: "refs/heads/feat/y"}, ""},
+		{"delete feat needs grant", pushCommand{Old: oidTipA, New: oidCreateOld, Ref: "refs/heads/feat/y"}, CodeDeleteDenied},
 		{"main denied", pushCommand{Old: oidCreateOld, New: oidTipA, Ref: "refs/heads/main"}, CodeProtectedRef},
 		{"release denied", pushCommand{Old: oidCreateOld, New: oidTipA, Ref: "refs/heads/release/x"}, CodeScopeExceeded},
 	} {

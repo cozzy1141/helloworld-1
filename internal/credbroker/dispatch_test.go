@@ -364,9 +364,9 @@ func TestDispatchMergeGrantIssueAndAuthorize(t *testing.T) {
 			t.Fatalf("merge grant must deny %s: %+v", ref, d)
 		}
 	}
-	for _, ref := range []string{"refs/heads/crawl/full-20261126", "refs/heads/release/x"} {
-		if d := cap.Authorize(time.Now(), "git/github", "owner/demo.git", OpPush, ref); d == nil || d.Code != CodeScopeExceeded {
-			t.Fatalf("unbound ref %s must be scope-exceeded: %+v", ref, d)
+	for ref, want := range map[string]DenialCode{MergeRefOKXCrawlFull: CodeProtectedRef, "refs/heads/release/x": CodeScopeExceeded} {
+		if d := cap.Authorize(time.Now(), "git/github", "owner/demo.git", OpPush, ref); d == nil || d.Code != want {
+			t.Fatalf("unbound ref %s must be %s: %+v", ref, want, d)
 		}
 	}
 	if d := cap.Authorize(time.Now(), "git/github", "other/demo.git", OpPush, "refs/heads/beta"); d == nil || d.Code != CodeRepoNotAllowed {

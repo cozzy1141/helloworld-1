@@ -124,9 +124,8 @@ func (s LeaseSpec) withDefaults() LeaseSpec {
 // would never serve.
 //
 // Everything Stage4 refuses is refused here too (force, delete), plus the
-// lease-specific shape: identity binding is mandatory, ref_allow is limited to
-// exact branches or single-segment wildcard prefixes, integration refs need an
-// explicit allow_integration, and the renewal knobs are bounded.
+// lease-specific shape: identity binding is mandatory and the renewal knobs
+// are bounded. The shared Git grant validator enforces the ref policy.
 func (s LeaseSpec) Validate(entries map[string]Entry) error {
 	s = s.withDefaults()
 	if strings.TrimSpace(s.Lease) == "" {
@@ -167,7 +166,6 @@ func (s LeaseSpec) Validate(entries map[string]Entry) error {
 		return fmt.Errorf("cred-lease: git capability needs a repo binding")
 	}
 
-	hasMerge := false
 	seen := map[string]bool{}
 	for i, g := range s.Grants {
 		entry := strings.TrimSpace(g.Entry)
@@ -187,19 +185,6 @@ func (s LeaseSpec) Validate(entries map[string]Entry) error {
 		if g.Delete {
 			return fmt.Errorf("cred-lease: grant[%d] requests delete; lease grants are never delete", i)
 		}
-		if g.AllowIntegration && !containsOp(g.Ops, OpPush) {
-			return fmt.Errorf("cred-lease: grant[%d] sets allow_integration without push", i)
-		}
-		if strings.TrimSpace(g.MergeRef) != "" && !containsOp(g.Ops, OpPush) {
-			return fmt.Errorf("cred-lease: grant[%d] sets merge_ref without push", i)
-		}
-		mergeTarget, mergeBound, mergeErr := mergeGrantTarget(g)
-		if mergeErr != nil {
-			return fmt.Errorf("cred-lease: grant[%d]: %w", i, mergeErr)
-		}
-		if mergeBound {
-			hasMerge = true
-		}
 		if err := validateGrant(kind, g); err != nil {
 			return fmt.Errorf("cred-lease: grant[%d]: %w", i, err)
 		}
@@ -212,30 +197,6 @@ func (s LeaseSpec) Validate(entries map[string]Entry) error {
 				return fmt.Errorf("cred-lease: grant[%d] entry %q is a %s entry, capability is %s",
 					i, entry, e.KindOrDefault(), kind)
 			}
-		}
-		if !containsOp(g.Ops, OpPush) {
-			continue
-		}
-		if len(g.RefAllow) == 0 && !mergeBound {
-			return fmt.Errorf("cred-lease: push grant[%d] needs an explicit branch pattern", i)
-		}
-		for _, pat := range g.RefAllow {
-			allowProtected := mergeBound && strings.TrimSpace(pat) == mergeTarget
-			if err := leaseBranchPattern(pat, allowProtected); err != nil {
-				return fmt.Errorf("cred-lease: grant[%d]: %w", i, err)
-			}
-		}
-		// ref_deny may only narrow. Naming an integration branch here is
-		// redundant (protectedPush refuses it anyway) but harmless; what must
-		// not happen is a ref_deny pattern being the only guard, which is why
-		// the ref_allow check above is unconditional.
-	}
-	if hasMerge {
-		if repo == "" {
-			return fmt.Errorf("cred-lease: merge grant needs a repo binding")
-		}
-		if _, _, err := parseRepoBinding(repo, false); err != nil {
-			return fmt.Errorf("cred-lease: merge grant needs an exact repo binding: %w", err)
 		}
 	}
 	if s.TTL < MinTokenTTL || s.TTL > MaxTokenTTL {
@@ -259,42 +220,30 @@ func (s LeaseSpec) Validate(entries map[string]Entry) error {
 	return nil
 }
 
-// leaseBranchPattern accepts an exact branch ref or a wildcard under a
-// single-segment prefix (refs/heads/fix/*, refs/heads/crawl/*, ...). A full
-// wildcard (refs/heads/*), a multi-segment prefix and malformed glob shapes are
-// refused: the pattern is the lease's write scope, not a repository-wide grant.
-// Protected integration refs (beta/main/master) are refused unless this exact
-// ref is the grant's validated merge target.
-func leaseBranchPattern(pat string, allowProtected bool) error {
+// laneBranchPattern proves that an exact ref or a simple trailing-star
+// prefix stays under the lane policy. The two integration targets require
+// an explicit binding even when a crawl/* grant covers the target by name.
+func laneBranchPattern(pat, mergeTarget string) error {
 	p := strings.TrimSpace(pat)
-	if p == "" {
-		return fmt.Errorf("empty branch pattern")
-	}
-	if !strings.HasPrefix(p, "refs/heads/") {
+	name, ok := strings.CutPrefix(p, "refs/heads/")
+	if !ok {
 		return fmt.Errorf("branch pattern %q must start with refs/heads/", p)
 	}
-	rest := strings.TrimPrefix(p, "refs/heads/")
-	if rest == "" {
-		return fmt.Errorf("branch pattern %q has no branch name", p)
+	if name == "*" {
+		return fmt.Errorf("branch pattern %q is a full wildcard; name a topic prefix", p)
 	}
-	if strings.ContainsAny(p, "*?") {
-		if strings.Contains(p, "?") || strings.Count(p, "*") != 1 || !strings.HasSuffix(p, "/*") {
-			return fmt.Errorf("branch pattern %q must be an exact ref or refs/heads/<prefix>/*", p)
-		}
-		prefix := strings.TrimSuffix(rest, "/*")
-		if prefix == "" || rest == "*" {
-			return fmt.Errorf("branch pattern %q is a full wildcard; name a topic prefix", p)
-		}
-		if strings.Contains(prefix, "/") || !validBranchRefName(prefix) {
-			return fmt.Errorf("branch pattern %q must use a single-segment prefix", p)
-		}
-		return nil
+	if prefix, star := strings.CutSuffix(name, "*"); star {
+		name = prefix + "x"
 	}
-	if !validBranchRefName(rest) {
-		return fmt.Errorf("branch pattern %q is not a valid branch ref", p)
+	if !validBranchRefName(name) {
+		return fmt.Errorf("branch pattern %q must be a valid branch ref or trailing-star prefix", p)
 	}
-	if protectedPush(p) && !allowProtected {
-		return fmt.Errorf("branch pattern %q names a protected branch", p)
+	if (protectedPush(p) || allowedMergeRef(p)) && p != mergeTarget {
+		return &Denial{Code: CodeProtectedRef, Op: OpPush, Scope: p, Hint: "branch pattern names a protected branch"}
+	}
+	if !refPatternCovered(p, laneRefPolicy) {
+		return &Denial{Code: CodeScopeExceeded, Op: OpPush, Scope: p,
+			Hint: "ref_allow is outside the fix/*, feat/*, beta and crawl/* lane policy"}
 	}
 	return nil
 }
@@ -587,6 +536,14 @@ func (l *LeaseIssuer) Derive(parentToken string, spec DeriveSpec) (string, *Capa
 		}
 		grants = spec.Grants
 	}
+	for _, grant := range grants {
+		if grant.Force || grant.Delete {
+			return "", nil, false, &Denial{Code: CodeLeaseScopeDenied, Hint: "lease grants cannot grant force or delete"}
+		}
+		if err := validateGrant(parent.KindOrDefault(), grant); err != nil {
+			return "", nil, false, &Denial{Code: CodeLeaseScopeDenied, Hint: err.Error()}
+		}
+	}
 	if err := l.checkKeyGrants(repo, grants); err != nil {
 		return "", nil, false, err
 	}
@@ -817,20 +774,12 @@ func globSubsumes(parent, child string) bool {
 	if p == c {
 		return true
 	}
-	if !strings.HasSuffix(p, "*") {
-		return false
+	if !strings.ContainsAny(c, "*?") {
+		return matchRef(p, c)
 	}
-	prefix := strings.TrimSuffix(p, "*")
-	if strings.ContainsAny(c, "?") {
-		return false
-	}
-	if strings.HasSuffix(c, "*") {
-		return strings.HasPrefix(strings.TrimSuffix(c, "*"), prefix)
-	}
-	if strings.ContainsAny(c, "*") {
-		return false
-	}
-	return strings.HasPrefix(c, prefix)
+	pp, ps := strings.CutSuffix(p, "*")
+	cp, cs := strings.CutSuffix(c, "*")
+	return ps && cs && !strings.ContainsAny(pp, "*?") && !strings.ContainsAny(cp, "*?") && strings.HasPrefix(cp, pp)
 }
 
 func denyPatternKept(pat string, child []string) bool {

@@ -7,23 +7,8 @@ import (
 	"testing"
 )
 
-// The lane ref_allow set used to be spelled out as independent literals in
-// DefaultGrants, normalizePolicy's git entry default, the deletable-source
-// prefixes and the production lease declaration shape. They drifted: the
-// persisted production entry ceiling (fix/feat/beta/main/crawl/*) never
-// gained investigate/*, so mint refused investigate lanes with 403 while
-// the code defaults claimed to allow them.
-//
-// DefaultLaneRefAllow is now the single source every one of those derives
-// from, BridgeLeaseRefAllow is its declaration-side extension, and
-// KeyStore.ValidateLaneRefSync fails a broker startup whose referenced git
-// entry ceilings no longer cover the lane set. These tests pin all three
-// layers plus the boundaries the sync must not move: main is never in an
-// allow set or a merge grant, and delete stays limited to the lane
-// namespaces (never crawl/* or integration refs).
-
 func TestLaneRefAllowSingleSource(t *testing.T) {
-	wantLane := []string{"refs/heads/fix/*", "refs/heads/feat/*", "refs/heads/investigate/*"}
+	wantLane := []string{"refs/heads/fix/*", "refs/heads/feat/*"}
 
 	if got := DefaultLaneRefAllow(); !reflect.DeepEqual(got, wantLane) {
 		t.Fatalf("DefaultLaneRefAllow = %v, want %v", got, wantLane)
@@ -45,18 +30,16 @@ func TestLaneRefAllowSingleSource(t *testing.T) {
 	}
 
 	// The deletable-source namespace is derived from the lane set exactly:
-	// fix/feat/investigate are candidates (ancestry is still proven
-	// separately), crawl/* and integration refs never become deletable by
-	// being added to a lease declaration.
+	// Only fix/feat are candidates. Grant and ancestry are checked separately.
 	for _, ref := range []string{
-		"refs/heads/fix/x", "refs/heads/feat/x", "refs/heads/investigate/x",
+		"refs/heads/fix/x", "refs/heads/feat/x",
 	} {
 		if !deletableSourceRef(ref) {
 			t.Fatalf("%q must be a deletable source candidate", ref)
 		}
 	}
 	for _, ref := range []string{
-		"refs/heads/crawl/x", "refs/heads/crawl/full-20261126",
+		"refs/heads/investigate/x", "refs/heads/crawl/x", MergeRefOKXCrawlFull,
 		"refs/heads/beta", "refs/heads/main", "refs/heads/master",
 	} {
 		if deletableSourceRef(ref) {
@@ -77,7 +60,7 @@ func TestLaneRefAllowSingleSource(t *testing.T) {
 
 func TestBridgeLeaseRefAllowIsLanePlusIntegrationOnly(t *testing.T) {
 	want := []string{
-		"refs/heads/fix/*", "refs/heads/feat/*", "refs/heads/investigate/*",
+		"refs/heads/fix/*", "refs/heads/feat/*",
 		"refs/heads/beta", "refs/heads/crawl/*",
 	}
 	if got := BridgeLeaseRefAllow(); !reflect.DeepEqual(got, want) {
@@ -100,91 +83,31 @@ func TestBridgeLeaseRefAllowIsLanePlusIntegrationOnly(t *testing.T) {
 	}
 }
 
-// TestValidateLaneRefSyncFailsLoudOnStaleCeiling is the acceptance core:
-// the live-shaped entry ceiling (fix/feat/beta/main/crawl/*, no
-// investigate/*) must be reported by name with the missing pattern, both
-// when named explicitly (the cred-broker startup path) and when every git
-// entry is checked. Widening the ceiling with investigate/* — and only
-// that — must clear it, with main still refused as a push and as a merge
-// target by the independent gates.
 func TestValidateLaneRefSyncFailsLoudOnStaleCeiling(t *testing.T) {
 	f := newKeyFixture(t)
-	f.put(KeyInput{Name: "git/github-legacy", Kind: KindGit, Secret: "ghs_sync_legacy_fake_0123456789ab",
-		Policy: KeyPolicy{Ops: []string{OpFetch, OpPush}, Refs: liveEntryRefs()}})
-
-	err := f.ks.ValidateLaneRefSync("git/github-legacy")
-	if err == nil {
-		t.Fatal("stale entry ceiling without investigate/* must fail the sync check")
-	}
-	for _, want := range []string{"git/github-legacy", "refs/heads/investigate/*", "ref policy sync"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Fatalf("sync error %q must mention %q", err, want)
+	entry := KeyInput{Name: "git/github-legacy", Kind: KindGit, Secret: "ghs_sync_legacy_fake_0123456789ab",
+		Policy: KeyPolicy{Refs: []string{"refs/heads/fix/*", MergeRefBeta, "refs/heads/main"}}}
+	f.put(entry)
+	for _, names := range [][]string{nil, {entry.Name}} {
+		err := f.ks.ValidateLaneRefSync(names...)
+		for _, want := range []string{entry.Name, "refs/heads/feat/*", "ref policy sync"} {
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("sync error %v must mention %q", err, want)
+			}
 		}
 	}
-	if err := f.ks.ValidateLaneRefSync(); err == nil ||
-		!strings.Contains(err.Error(), "refs/heads/investigate/*") {
-		t.Fatalf("all-entries sync check must fail on the missing pattern, got %v", err)
+	entry.Policy.Refs = append(entry.Policy.Refs, "refs/heads/feat/*")
+	if _, err := f.ks.Put("admin", entry, true); err != nil {
+		t.Fatal(err)
 	}
-
-	// Control: a fix/*-only declaration shape still mints against the stale
-	// ceiling (CheckGrant), proving the sync failure is the investigate gap
-	// and not a broken store; investigate still mints-refused there.
-	fixGrant := Grant{Entry: "git/github-legacy", Ops: []string{OpFetch, OpPush},
-		RefAllow: []string{"refs/heads/fix/*"}}
-	if err := f.ks.CheckGrant("git/github-legacy", KindGit, "stickland1101/bridge.git", fixGrant); err != nil {
-		t.Fatalf("fix grant against stale ceiling must still pass CheckGrant: %v", err)
-	}
-	invGrant := Grant{Entry: "git/github-legacy", Ops: []string{OpFetch, OpPush},
-		RefAllow: []string{"refs/heads/investigate/*"}}
-	if err := f.ks.CheckGrant("git/github-legacy", KindGit, "stickland1101/bridge.git", invGrant); err == nil {
-		t.Fatal("investigate grant against stale ceiling must stay scope-exceeded at mint")
-	}
-
-	// Repair: add investigate/* to the stored ceiling, keeping the rest.
-	// cred-key update is the operator tool for this; Put(replace) exercises
-	// the same normalizePolicy path without silently widening anything else.
-	widened := append(liveEntryRefs(), "refs/heads/investigate/*")
-	if _, err := f.ks.Put("admin", KeyInput{
-		Name: "git/github-legacy", Kind: KindGit, Secret: "ghs_sync_legacy_fake_0123456789ab",
-		Policy: KeyPolicy{Ops: []string{OpFetch, OpPush}, Refs: widened},
-	}, true); err != nil {
-		t.Fatalf("widen entry: %v", err)
-	}
-	if err := f.ks.ValidateLaneRefSync("git/github-legacy"); err != nil {
-		t.Fatalf("widened ceiling must pass the sync check: %v", err)
-	}
-	if err := f.ks.ValidateLaneRefSync(); err != nil {
-		t.Fatalf("all-entries sync check must pass after widening: %v", err)
-	}
-	if err := f.ks.CheckGrant("git/github-legacy", KindGit, "stickland1101/bridge.git", invGrant); err != nil {
-		t.Fatalf("investigate grant against widened ceiling must pass: %v", err)
-	}
-
-	// The widening must not move the main boundaries. CheckGrant is a
-	// coverage-only ceiling check (a main pattern it covers is still not a
-	// grant): the protected-ref and closed-merge-set gates sit in grant
-	// validation and push authorization, and they still refuse main here.
-	// (End-to-end push-time refusal is pinned in
-	// refallow_investigate_mint_test.go.)
-	if !protectedPush("refs/heads/main") || allowedMergeRef("refs/heads/main") {
-		t.Fatal("main must stay a protected, non-mergeable ref")
-	}
-	mainMerge := Grant{Entry: "git/github-legacy", Ops: []string{OpFetch, OpPush},
-		RefAllow: []string{"refs/heads/investigate/*"}, MergeRef: "refs/heads/main"}
-	if _, _, err := mergeGrantTarget(mainMerge); err == nil {
-		t.Fatal("a main merge binding must be refused even after the widening")
-	}
-	if err := validateGrant(KindGit, mainMerge); err == nil {
-		t.Fatal("validateGrant must refuse a main merge binding")
-	}
-	if err := f.ks.CheckGrant("git/github-legacy", KindGit, "stickland1101/bridge.git", mainMerge); err == nil {
-		t.Fatal("CheckGrant must refuse a main merge binding")
+	if err := f.ks.ValidateLaneRefSync(entry.Name); err != nil {
+		t.Fatalf("explicitly repaired ceiling must pass: %v", err)
 	}
 }
 
 // TestValidateLaneRefSyncScope pins what the startup check deliberately
-// does not require: a lane-only git entry (the CNB shape: fix/feat/
-// investigate, no beta/crawl) passes, non-git entries are skipped even
+// does not require: a lane-only git entry (fix/feat, no beta/crawl)
+// passes, non-git entries are skipped even
 // when named, and an unknown entry name is an error rather than a silent
 // pass (a typo'd key_ref must not disable the check).
 func TestValidateLaneRefSyncScope(t *testing.T) {

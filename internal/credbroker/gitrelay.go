@@ -399,25 +399,15 @@ func copyResponseHeaders(dst, src http.Header) {
 // authorized lane ref may be created and then advanced by fast-forward for
 // the life of the capability.
 //
-// Deletion has a separate static gate: only source branches under
-// refs/heads/{fix,feat,investigate}/ may proceed, and protected refs
-// (main/master/beta plus backup/live keep patterns) are always refused as
-// delete-denied (main/master/beta without a matching grant still fail
-// Authorize as protected-ref first). The delete therefore does not need a
-// Grant.Delete: the merge lanes' normal capabilities can clean up merged
-// source branches. Proving that the deleted tip is an ancestor of the live
-// beta tip is checkAncestry's job; an unmerged source branch is refused
-// there before anything reaches upstream.
+// A zero new OID requires an explicit Delete grant for this entry and ref.
+// checkAncestry additionally proves that the live source tip is merged into
+// the live beta tip before anything is sent upstream.
 func (g *GitRelay) checkPushCommand(cap *Capability, rt *gitRoute, cmd pushCommand) *Denial {
 	if d := cap.Authorize(g.store.now(), rt.entryName, rt.repo, OpPush, cmd.Ref); d != nil {
 		return d
 	}
 	if isZeroOID(cmd.New) {
-		if protectedDelete(cmd.Ref) || !deletableSourceRef(cmd.Ref) {
-			return &Denial{Code: CodeDeleteDenied, Entry: rt.entryName, Op: OpPush, Scope: cmd.Ref,
-				Hint: "ref deletion is limited to merged fix/feat/investigate source branches; protected refs are never deletable"}
-		}
-		return nil
+		return cap.checkDeleteGrant(rt.entryName, cmd.Ref)
 	}
 	return nil
 }
@@ -576,7 +566,7 @@ func (g *GitRelay) checkAncestry(ctx context.Context, rt *gitRoute, cmds []pushC
 		if isZeroOID(cmd.New) {
 			if protectedDelete(cmd.Ref) || !deletableSourceRef(cmd.Ref) {
 				return &Denial{Code: CodeDeleteDenied, Entry: rt.entryName, Op: OpPush, Scope: cmd.Ref,
-					Hint: "ref deletion is limited to merged fix/feat/investigate source branches; protected refs are never deletable"}
+					Hint: "ref deletion is limited to merged fix/feat source branches; protected refs are never deletable"}
 			}
 			tip, err := g.remoteTip(ctx, tmp, env, upstream, cmd.Ref)
 			if err != nil {
