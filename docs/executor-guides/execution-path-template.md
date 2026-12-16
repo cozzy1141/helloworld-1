@@ -43,6 +43,26 @@ git switch -c <fix-branch>
 - 只推 `<fix-branch>`，不直推 main/beta。
 - 工作区、临时文件、证据都放 `$ISO` 和 `$SESS`，不要复用其他 lane 的 checkout。
 
+### 3.1 WIP checkpoint（防租约迁移丢 worktree / 未提交改动）
+
+租约轮换可能换主机，隔离 worktree 与未提交改动有丢失风险；不要等任务收尾才提交：
+
+```bash
+# 每完成一小步就把 WIP 入仓并推到自己的分支（不会污染 beta/main）：
+git -C "$ISO/repo" add -A
+git -C "$ISO/repo" commit -m "wip: <step> (lane checkpoint)"
+git -C "$ISO/repo" push -u origin <fix-branch>
+```
+
+- 若暂时不能提交，至少把隔离目录写进会话环境 `BRIDGE_PRESERVE_DIRS=/abs/path1:/abs/path2`
+  （冒号分隔），迁移时 bridge 会按显式目录优先收获；默认范围还包含
+  `/tmp/lane-*`、`/work/lane-*`、`/work/bridge-*`、`/work/*-*`。
+- linked git worktree 的 `.git` 是文件，迁移 tar 不携带 `.git` 元数据；恢复后
+  bridge 会把 `work-*.patch`、`untracked-*.txt`、`iso-manifest.json` 导出到
+  同名目录 `.bridge-preserve/<trace>/` 并发出 `preserve-isolation-warn`。
+  看到告警/恢复提示时先按它恢复，不要假设 `git status` 直接可用。
+- 验收/交付前确认分支头在远端可见：`git ls-remote origin refs/heads/<fix-branch>`。
+
 ## 4. 执行步骤
 
 1. <步骤；命令>
