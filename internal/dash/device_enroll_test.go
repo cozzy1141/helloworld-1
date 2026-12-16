@@ -394,13 +394,13 @@ func TestEnrollWindowsCommandGeneration(t *testing.T) {
 		"$env:BRIDGE_ENROLL_CODE='" + code + "'",
 		"$env:BRIDGE_ENROLL_SERVER='https://code.example.test'",
 		"Set-ExecutionPolicy -Scope Process Bypass",
-		"https://code.stickland.top/dl/install-bridge.ps1",
+		"https://github.com/stickland1101/bridge-release/releases/download/v0.1.0/install-bridge.ps1",
 		windowsInstallScriptURL,
-		"https://code.stickland.top/dl/bridge-windows-amd64.exe",
+		"https://github.com/stickland1101/bridge-release/releases/download/v0.1.0/bridge-windows-amd64.exe",
 		windowsBinaryURL,
-		"https://code.stickland.top/dl/bridge-windows-amd64.exe.sha256",
+		"https://github.com/stickland1101/bridge-release/releases/download/v0.1.0/bridge-windows-amd64.exe.sha256",
 		windowsBinarySHA256URL,
-		"-DownloadUrl 'https://code.stickland.top/dl/bridge-windows-amd64.exe'",
+		"-DownloadUrl 'https://github.com/stickland1101/bridge-release/releases/download/v0.1.0/bridge-windows-amd64.exe'",
 		"-Sha256 $s",
 		"-Roots 'C:\\work,C:\\Windows\\Temp'",
 	} {
@@ -409,10 +409,13 @@ func TestEnrollWindowsCommandGeneration(t *testing.T) {
 		}
 	}
 	if strings.Contains(win, "github.com/stickland1101/bridge/releases") {
-		t.Fatalf("Windows 命令不应再指向不存在的 GitHub release: %s", win)
+		t.Fatalf("Windows 命令不应再指向不存在的私有 GitHub release: %s", win)
+	}
+	if strings.Contains(win, "code.stickland.top/dl") {
+		t.Fatalf("Windows 命令不应再指向 /dl/ 镜像: %s", win)
 	}
 	if strings.Contains(win, "arm64") {
-		t.Fatalf("Windows 命令不应引用镜像上 404 的 arm64 资产: %s", win)
+		t.Fatalf("Windows 命令不应引用公开仓未发布的 arm64 资产: %s", win)
 	}
 	if strings.Contains(win, "\n") || strings.Contains(win, "\r") {
 		t.Fatalf("Windows 命令必须是单行: %q", win)

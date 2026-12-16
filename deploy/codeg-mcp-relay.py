@@ -65,6 +65,55 @@ def _env_max_conn():
 
 MAX_CONN = _env_max_conn()
 
+# 第二部署容器内存优化（每项 env 可覆盖，独立回滚）：
+#   - IO_BUF：每条连接转发缓冲，默认 32768（原 65536），省 ~64KiB/连接。
+#   - THREAD_STACK：handle/pump 线程栈，默认 512KiB（原系统默认 8MiB 虚拟），
+#     实际 RSS 节省有限但可避免每线程栈预留过大；范围 128KiB..8MiB。
+#   - LAZY_SPAWN：默认开。收到并校验元数据后先等客户端首帧再 spawn
+#     codeg-mcp 子进程；未初始化的空闲连接不再占一个子进程（预计每连接省
+#     数 MiB RSS）。风险：若客户端等待服务端先说话会卡住；MCP 是客户端先发
+#     initialize，且可用 CODEG_MCP_RELAY_LAZY_SPAWN=0 回滚旧行为。
+DEFAULT_IO_BUF = 32 * 1024
+IO_BUF_HARD_CAP = 1024 * 1024
+DEFAULT_THREAD_STACK = 512 * 1024
+THREAD_STACK_HARD_CAP = 8 * 1024 * 1024
+
+
+def parse_io_buf(raw, default=DEFAULT_IO_BUF):
+    return _parse_bounded_int(raw, default, 4096, IO_BUF_HARD_CAP)
+
+
+def parse_thread_stack(raw, default=DEFAULT_THREAD_STACK):
+    return _parse_bounded_int(raw, default, 128 * 1024, THREAD_STACK_HARD_CAP)
+
+
+def _parse_bounded_int(raw, default, lo, hi):
+    if raw is None:
+        return default
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+    if value <= 0:
+        return default
+    return max(lo, min(value, hi))
+
+
+def parse_bool_flag(raw, default):
+    if raw is None or str(raw).strip() == "":
+        return default
+    v = str(raw).strip().lower()
+    if v in ("1", "true", "yes", "on"):
+        return True
+    if v in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+IO_BUF = parse_io_buf(os.environ.get("CODEG_MCP_RELAY_IO_BUF"))
+THREAD_STACK = parse_thread_stack(os.environ.get("CODEG_MCP_RELAY_THREAD_STACK"))
+LAZY_SPAWN = parse_bool_flag(os.environ.get("CODEG_MCP_RELAY_LAZY_SPAWN"), True)
+
 
 class ConnLimiter:
     """显式连接槽位：acquire 返回 token，release(token) 幂等回收。
@@ -759,7 +808,7 @@ def pump(conn, child, send_lock):
     lf = LineFilter(filter_client_line)
     try:
         while True:
-            b = conn.recv(65536)
+            b = conn.recv(IO_BUF)
             if not b:
                 break
             for fwd, reply in lf.feed(b):
@@ -809,6 +858,16 @@ def handle(conn, addr, errlog, limiter=None, slot=None):
         if not isinstance(home, str) or (home and (not home.startswith("/") or len(home) > 4096 or "\n" in home)):
             log("reject %s: bad home" % label)
             return
+        if LAZY_SPAWN and not rest:
+            # 懒 spawn（第二部署内存优化）：MCP 由客户端先发 initialize，
+            # 收到首帧（或 EOF）前不占子进程。EOF 直接回收槽位。
+            try:
+                rest = conn.recv(IO_BUF)
+            except Exception:
+                rest = b""
+            if not rest:
+                log("skip %s: client closed before first frame (lazy spawn)" % label)
+                return
         log("spawn %s cwd=%s %s" % (label, cwd or "-", redact(args)))
         executor = resolve_executor()
         if executor is None:
@@ -837,7 +896,7 @@ def handle(conn, addr, errlog, limiter=None, slot=None):
         pump_thread.start()
         lf = LineFilter(lambda line: (filter_server_line(line), None))
         while True:
-            b = child.stdout.read(65536)
+            b = child.stdout.read(IO_BUF)
             if not b:
                 break
             for fwd, _reply in lf.feed(b):
@@ -895,6 +954,10 @@ def handle(conn, addr, errlog, limiter=None, slot=None):
 
 
 def main():
+    try:
+        threading.stack_size(THREAD_STACK)
+    except (ValueError, RuntimeError):
+        pass
     host, port = LISTEN.rsplit(":", 1)
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

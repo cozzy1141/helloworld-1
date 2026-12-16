@@ -43,6 +43,7 @@ import (
 	"github.com/stickland1101/bridge/internal/client"
 	"github.com/stickland1101/bridge/internal/dispatch"
 	"github.com/stickland1101/bridge/internal/mcpbridge"
+	"github.com/stickland1101/bridge/internal/memtune"
 	"github.com/stickland1101/bridge/internal/pathmap"
 	"github.com/stickland1101/bridge/internal/pathrewrite"
 	"github.com/stickland1101/bridge/internal/piauth"
@@ -574,6 +575,12 @@ func ensureMCPTunnelWithOps(ctx context.Context, ops mcpTunnelOps, url, secretPa
 	secret, err := os.ReadFile(secretPath)
 	if err != nil {
 		if os.IsNotExist(err) {
+			// 未配置隧道 secret：不在这里报错（允许显式 -mcp-tunnel=false
+			// 或会话本身不用 wrapper），但必须留信号；调用方在 wrapper
+			// 真正被请求时由 mcpReadyGate fail-closed。
+			if verbose {
+				fmt.Fprintf(os.Stderr, "[acp-remote] MCP-TUNNEL-SKIP reason=secret-missing secret=%s\n", secretPath)
+			}
 			return "", nil // 未配置 MCP 隧道，保持旧行为
 		}
 		return "", err
@@ -1528,6 +1535,10 @@ func resolvePinOptions(f *acpFlags) (lease sched.PinLease, mode string, affinity
 }
 
 func main() {
+	// 第二部署容器内存优化（可单项回滚）：acp-remote 通常由 agent spec 注入
+	// GOMEMLIMIT=64MiB，此处不覆盖；仅补 GOGC 默认值。预计每路省 1-2MiB RSS，
+	// 风险：长上下文导出时 GC 更频繁，env GOGC 可覆盖。
+	memtune.Apply(memtune.Defaults{MemoryLimit: "64MiB", GCPercent: 75})
 	f, err := parseAcpFlags(os.Args[1:])
 	if err != nil {
 		if errors.Is(err, errNoAdapter) {
@@ -2833,6 +2844,7 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 			eff, err := ensureMCPTunnel(ctx, c, f.mcpURL, f.mcpSecret, f.mcpWrapper, f.verbose)
 			if err != nil {
 				r.mcpWrapperEffective.Store("")
+				fmt.Fprintf(os.Stderr, "[acp-remote] MCP-TUNNEL-FAIL trace=%s %v\n", r.cfg.trace, err)
 				terr := fmt.Errorf("mcp tunnel prepare failed: %w", err)
 				if s := r.handleStepError(b.Name, terr, "mcp_tunnel_failed", i, len(targets), mcpTunnelStep); s.action != stepNext {
 					return s.code, s.fatal

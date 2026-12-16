@@ -20,7 +20,9 @@ REGRESS_ENV := $(TEST_ENV) RELAY_PORT=$(RELAY_PORT) BACKEND_PORT=$(BACKEND_PORT)
 	docker-build docker-relay docker-executor docker-lane docker-control \
 	docker-smoke docker-smoke-lane docker-smoke-control-cred \
 	lint vuln dist specs sec-check test-lane-notify test-lane-image test-control-image test-transcript-retention \
-	test-relay-streamdrop-backtest windows-dist
+	test-mcp-relay-override \
+	test-relay-streamdrop-backtest \
+	windows-dist
 
 all: build
 
@@ -63,6 +65,11 @@ test-lane-image:
 # 不需要 Docker daemon（运行时验证见 docker-smoke-control-cred）。
 test-control-image:
 	python3 deploy/test_dockerfile_control_cred_image.py
+
+# mcp-relay override 固化：control 镜像烘入 aggregator、compose 指向镜像路径并固化
+# BLOCKED_TOOLS、仓内工具表含 lane_notify；运行时校验见 deploy/check_mcp_relay_override.py --live。
+test-mcp-relay-override:
+	python3 deploy/test_mcp_relay_override_persist.py
 
 # 安全加固结构回归（tunnel/.ssh/allowed_roots/relay 租约/config-guard）。
 sec-check:

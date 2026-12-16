@@ -2,8 +2,9 @@
 
 - lane：`lane-relayhot0833`（任务 `ef3b03c2`）
 - 分支：`fix/relay-streamdrop-hotreload-20261216`（只推此分支；不推 `beta`/`main`）
-- 基线：`bridge` `beta`/`main` @ `ad49480697706b20f1150f2c763bb04e6232259e`（= `ad49480`）
-- 前置修复：`e1aedd0397198d23cb7aec2b5215815c001ebe5b`（`fix/relay-streamdrop-rootcause-20261216`）已是基线祖先
+- 初始 clone 基线：`bridge` `beta` @ `ad49480697706b20f1150f2c763bb04e6232259e`（= `ad49480`）；`main` 仍是 `ad49480`
+- 推送前基线：`beta` 已前进到 `86a7669d985dc0d249612ce12863545ff44f8296`（`MERGE-BRIDGE-BETA2-0848-DONE`，含 keeper snapshot / 容器内存等 8 个提交）；分支用合并提交带入该基线（不使用 force-push）
+- 前置修复：`e1aedd0397198d23cb7aec2b5215815c001ebe5b`（`fix/relay-streamdrop-rootcause-20261216`）仍是 `86a7669` 的祖先
 - marker：`RELAY-STREAMDROP-HOTRELOAD-0833-DONE`
 - 范围：查清 STREAM-DROP 计数口径与 `backends.json` 热加载路径；补可观测计数/回测脚本/验收判据；修能修的残余问题。**未部署、未重启容器、未改生产配置、未推 beta/main。**
 - 隔离：`/work/bridge-lane-relayhot0833`；临时文件仅 `/tmp/lane-relayhot0833/`。未触碰 `/work/bridge` 和 `/work/bridge-lane-mergebridge0833`。
@@ -28,12 +29,18 @@ git clone --filter=blob:none --branch beta --single-branch <cred-url>/stickland1
   /work/bridge-lane-relayhot0833
 ```
 
-- clone 后 HEAD：`ad49480`，`beta...origin/beta` 干净。
-- `git ls-remote` 核验：`beta` = `main` = `ad49480`；目标分支
+- clone 后 HEAD：`ad49480`，`beta...origin/beta` 干净；本 lane 代码提交为 `b3c3909`。
+- 开发期间 `beta` 被其他 lane 前进到 `86a7669`（01:05Z，含 `2bdbe46` keeper
+  snapshot 等 8 个提交）；推送前用单分支 `tree:0` fetch 复核，并以合并提交
+  把 `86a7669` 带入分支（远端分支保护不接受 force-push；合并后正常
+  fast-forward 推送）。冲突只在 `Makefile`、`cmd/bridge/relay.go`、
+  `internal/relay/relay.go` 的相邻改动，已手动合并（保留 beta 的 buffer/env
+  选项 + 本 lane 的计数注入）。
+- `git ls-remote` 初始核验：`beta` = `main` = `ad49480`；目标分支
   `fix/relay-streamdrop-hotreload-20261216` 推送前不存在（符合预期）。
 - 远端另有 `fix/relay-streamdrop-rootcause-20261216`（`e1aedd0`）与
   `fix/keeper-snapshot-integration-20261216`（`2bdbe46`）；未改动它们。
-- `git merge-base --is-ancestor e1aedd0 HEAD` 通过，确认根因修复已在基线内。
+- `git merge-base --is-ancestor e1aedd0 HEAD` 通过，确认根因修复仍在基线内。
 - 未使用 `--no-filter` / `--unshallow` / `--find-object`，未做批量 blob 比对。
 
 ## 2. 现状与残余问题
@@ -227,7 +234,7 @@ curl -s http://127.0.0.1:18881/v1/stats | python3 -m json.tool | grep -A12 backe
 ### 5.4 回归
 
 部署后除回测外，按既有发布流程跑相关 `go test` 或镜像 smoke；本 lane 的
-`go test ./...` 已在基线 `ad49480` + 本分支改动上通过。
+`go test ./...` 已在合并 `86a7669` 后的分支上通过。
 
 ## 6. 逐项结论
 
@@ -241,7 +248,7 @@ curl -s http://127.0.0.1:18881/v1/stats | python3 -m json.tool | grep -A12 backe
 | 残余根因 | **无可改代码根因** | `e1aedd0` 已在基线；本次只补观测面 |
 | 相关 go test | **PASS** | `go test ./... -count=1`；`-race` relay/relayctl |
 | 部署后 4h 回测 | **待 supervisor** | 分支未部署；步骤与判据见第 5 节 |
-| 分支范围 | **PASS** | 单个提交，基于 `ad49480`；推送仅 `fix/relay-streamdrop-hotreload-20261216`，不含 beta/main |
+| 分支范围 | **PASS** | 代码提交 `b3c3909` + 合并 `86a7669`；推送仅 `fix/relay-streamdrop-hotreload-20261216`，不含 beta/main |
 
 ## 7. 新问题
 

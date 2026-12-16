@@ -16,12 +16,18 @@ package main
 import (
 	"fmt"
 	"os"
+
+	"github.com/stickland1101/bridge/internal/memtune"
 )
 
 // Version 由构建参数注入。
 var Version = "dev"
 
 func main() {
+	// 第二部署容器内存优化（可单项回滚）：GOMEMLIMIT/GOGC 默认值，env 显式设置优先。
+	// 预计：常驻 ~40MiB 进程省 2-5MiB RSS；风险：突发堆变高时 GC 更频繁，
+	// 可在 env 文件设 GOMEMLIMIT/GOGC 覆盖。
+	memtune.Apply(memtune.Defaults{MemoryLimit: "96MiB", GCPercent: 75})
 	if len(os.Args) < 2 {
 		usage()
 		os.Exit(2)
@@ -77,6 +83,8 @@ func main() {
 		cmdStatus(os.Args[2:])
 	case "dash":
 		cmdDash(os.Args[2:])
+	case "snapshot":
+		cmdSnapshot(os.Args[2:])
 	case "enroll":
 		cmdEnroll(os.Args[2:])
 	case "sync":
@@ -132,6 +140,7 @@ func usage() {
   bridge ui-proxy  [-listen 127.0.0.1:18771] [-target http://127.0.0.1:3080]  # 本地 codeg UI ACP 视图补丁代理
   bridge status  [-v]
   bridge dash    -listen 127.0.0.1:8765 [-auth-file PATH]  # 凭据 0600 文件；-auth 已废弃
+  bridge snapshot [-json] [-transcripts DIR] [-inbox DIR]  # keeper 只读复合快照（磁盘/内存/锁/转录/inbox）
   bridge sync     push|pull <local-dir>
   bridge session  ps|kill <id>|list|status   # 会话生命周期：逐条状态 / 按 id 销毁 / 容量 / 韧性配置
   bridge sched    status|leases|why <key>|reap  # 资源调度：本地水位 / 租约 / 解释放置 / 回收 codeg 残留

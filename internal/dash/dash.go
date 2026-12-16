@@ -26,6 +26,7 @@ import (
 
 	"github.com/stickland1101/bridge/internal/client"
 	"github.com/stickland1101/bridge/internal/enroll"
+	"github.com/stickland1101/bridge/internal/keepersnap"
 	"github.com/stickland1101/bridge/internal/lanequeue"
 	"github.com/stickland1101/bridge/internal/placement"
 	"github.com/stickland1101/bridge/internal/proto"
@@ -430,6 +431,10 @@ type Config struct {
 	DeviceStatePath    string // 隐藏状态文件，空表示不持久化
 	DeleteDrainTimeout time.Duration
 	DeleteWaitTimeout  time.Duration
+
+	// KeeperSnapshot 是只读复合快照的采集路径配置（nil 使用默认路径）。
+	// 每次 GET /api/keeper/snapshot 现场采集，不缓存、不写文件。
+	KeeperSnapshot *keepersnap.Config
 }
 
 // Collector 定时采集并保留环形历史。
@@ -686,10 +691,15 @@ func (c *Collector) Snapshot() Snapshot {
 	return out
 }
 
+// DefaultInterval 是采集/页面轮询默认间隔（第二部署内存优化：5s -> 10s，
+// 可用 -interval 或 BRIDGE_DASH_INTERVAL 覆盖回 5s）。降频减少采集与
+// 快照序列化频率，预计 dash 进程省 1-3MiB 峰值 RSS 并降低 CPU。
+const DefaultInterval = 10 * time.Second
+
 // Run 后台定时采集，直到 ctx 结束。首轮立即执行，页面不会先空一拍。
 func (c *Collector) Run(ctx context.Context, interval time.Duration) {
 	if interval <= 0 {
-		interval = 5 * time.Second
+		interval = DefaultInterval
 	}
 	// 采集间隔就是“最快刷新粒度”：-interval 被调得比 critical 档大时，
 	// 关键后端的变更→显示会退化到采集间隔。这里只说一声，不默默改配置。
@@ -1082,6 +1092,8 @@ func (c *Collector) Handler(authSpec string) http.Handler {
 		raw := r.URL.Path
 		p := strings.TrimSuffix(raw, "/")
 		switch {
+		case strings.HasSuffix(p, "/api/keeper/snapshot") || strings.HasSuffix(p, "/api/snapshot"):
+			c.handleKeeperSnapshot(w, r)
 		case strings.HasSuffix(p, "/api/state"):
 			// 事件化推送：带上一轮 rev 且状态未变时只回增量（heartbeat），
 			// 首屏/rev 不匹配/?full=1 时回全量。见 event_push.go。

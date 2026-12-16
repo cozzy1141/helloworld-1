@@ -18,6 +18,7 @@ import (
 	"github.com/stickland1101/bridge/internal/enroll"
 	"github.com/stickland1101/bridge/internal/execstate"
 	"github.com/stickland1101/bridge/internal/executor"
+	"github.com/stickland1101/bridge/internal/keepersnap"
 	"github.com/stickland1101/bridge/internal/lanequeue"
 	"github.com/stickland1101/bridge/internal/placement"
 	"github.com/stickland1101/bridge/internal/proto"
@@ -39,7 +40,7 @@ func cmdDash(args []string) {
 	listen := fs.String("listen", "127.0.0.1:8765", "监听地址（默认仅回环）")
 	auth := fs.String("auth", "", "HTTP Basic 认证 user:pass（已废弃：口令会出现在 ps/argv，请改用 -auth-file）")
 	authFile := fs.String("auth-file", "", "HTTP Basic 凭据文件，内容 user:pass，权限必须 0600（优先于 -auth）")
-	interval := fs.Int("interval", 5, "采集间隔秒")
+	interval := fs.Int("interval", int(envInt64("BRIDGE_DASH_INTERVAL", int64(dash.DefaultInterval/time.Second))), "采集间隔秒（默认 10；env BRIDGE_DASH_INTERVAL）")
 	hist := fs.Int("history", 90, "每个后端保留的趋势点数")
 	procs := fs.Int("procs", 12, "每张卡片列出的进程数（0 表示不采集）")
 	probeTiers := fs.String("probe-tiers", "", "探活分级配置 JSON 文件（空=用内置默认分档：priority>=20 关键 5s / 10-19 普通 15s / 其余低 30s；off=关闭分级，退回每轮全量采集）")
@@ -86,6 +87,11 @@ func cmdDash(args []string) {
 	enrollTokenDir := fs.String("enroll-token-dir", envOr("BRIDGE_ENROLL_TOKEN_DIR", bridgeConfigDir()), "设备 token 落盘目录")
 	enrollDockerImage := fs.String("enroll-docker-image", envOr("BRIDGE_ENROLL_DOCKER_IMAGE", "bridge-executor:latest"), "Docker tab 命令里的执行端镜像")
 	executorPolicyDir := fs.String("executor-policy-dir", "", "执行端策略目录（默认 ~/.config/bridge/executors）")
+	snapDisk := fs.String("snapshot-disk", "", "keeper 快照磁盘路径（空=默认 /）")
+	snapMeminfo := fs.String("snapshot-meminfo", "", "keeper 快照 meminfo 路径（空=默认 /proc/meminfo）")
+	snapStateDir := fs.String("snapshot-state-dir", "", "keeper 快照锁文件状态目录（空=BRIDGE_STATE_DIR 或 ~/.local/state/bridge）")
+	snapTranscripts := fs.String("snapshot-transcripts", "", "keeper 快照转录目录（空=CODEG_ACP_TRANSCRIPTS 或 ~/.local/share/codeg/acp-transcripts）")
+	snapInbox := fs.String("snapshot-inbox", "", "keeper 快照 lane inbox 目录（空=<state-dir>/lane-inbox）")
 	deviceStatePath := fs.String("device-state", envOr("BRIDGE_DEVICE_STATE", filepath.Join(bridgeConfigDir(), "devices.json")), "设备隐藏状态文件（0600；空表示不持久化隐藏）")
 	deleteDrain := fs.Duration("device-delete-drain", 30*time.Second, "删除设备时停止新会话的排空窗口")
 	deleteWait := fs.Duration("device-delete-wait", 15*time.Second, "删除设备时等待会话归零的上限")
@@ -166,7 +172,26 @@ func cmdDash(args []string) {
 	if polDir == "" {
 		polDir = executor.DefaultDir()
 	}
+	ksCfg := keepersnap.DefaultConfig()
+	if *snapDisk != "" {
+		ksCfg.DiskPath = *snapDisk
+	}
+	if *snapMeminfo != "" {
+		ksCfg.MeminfoPath = *snapMeminfo
+	}
+	if *snapStateDir != "" {
+		ksCfg.StateDir = *snapStateDir
+	}
+	if *snapTranscripts != "" {
+		ksCfg.TranscriptsPath = *snapTranscripts
+	}
+	if *snapInbox != "" {
+		ksCfg.InboxPath = *snapInbox
+	} else if *snapStateDir != "" {
+		ksCfg.InboxPath = filepath.Join(*snapStateDir, "lane-inbox")
+	}
 	col := dash.New(rt, dash.Config{
+		KeeperSnapshot:        &ksCfg,
 		Placement:             placeStore,
 		History:               *hist,
 		ProcsLimit:            *procs,

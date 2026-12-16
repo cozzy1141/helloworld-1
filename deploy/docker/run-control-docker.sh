@@ -110,7 +110,7 @@ $SUDO docker run -d --name bridge-dash \
   --cap-drop ALL --security-opt no-new-privileges:true \
   --pids-limit 256 --stop-timeout 15 \
   --entrypoint /usr/local/bin/bridge "$IMG" \
-  dash -listen 127.0.0.1:8765 -interval 5 -history 90 -procs 12 \
+  dash -listen 127.0.0.1:8765 -interval ${BRIDGE_DASH_INTERVAL:-10} -history 90 -procs 12 \
     -state /home/bridge/.local/state/bridge/dash-history.jsonl \
     -queue-state= \
     -events-file /home/bridge/.local/state/bridge/sessions.jsonl \

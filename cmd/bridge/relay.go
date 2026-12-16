@@ -69,7 +69,9 @@ func cmdRelay(args []string) {
 	listen := fs.String("listen", ":8780", "注册端点监听地址（WS，执行端主动连这里）")
 	tokenEnv := fs.String("token-env", "RELAY_TOKEN", "共享密钥环境变量名（与执行端 BRIDGE_TOKEN 一致）")
 	tokenFile := fs.String("token-file", "", "共享密钥文件（优先于 -token-env）：每轮验签前重读，跟住 token 轮换")
-	maxConns := fs.Int("max-conns", relay.DefaultMaxConns, "每个后端端口的并发连接上限，超出回 503")
+	maxConns := fs.Int("max-conns", int(envInt64("BRIDGE_RELAY_MAX_CONNS", relay.DefaultMaxConns)), "每个后端端口的并发连接上限，超出回 503（env BRIDGE_RELAY_MAX_CONNS）")
+	copyBuf := fs.Int("relay-copy-buffer", int(envInt64("BRIDGE_RELAY_COPY_BUFFER", int64(relay.DefaultCopyBufferSize))), "每条逻辑流每方向转发缓冲字节（默认 16KiB，env BRIDGE_RELAY_COPY_BUFFER；第二部署内存优化）")
+	wsBuf := fs.Int("relay-ws-buffer", int(envInt64("BRIDGE_RELAY_WS_BUFFER", int64(relay.DefaultWSBufferSize))), "注册 WS 读写缓冲字节（默认 16KiB，env BRIDGE_RELAY_WS_BUFFER；第二部署内存优化）")
 	policyDir := fs.String("policy-dir", "", "执行端策略目录（热加载）：每份策略自动成为一条后端，加账号不用重启 relay")
 	backendsFile := fs.String("backends-file", os.Getenv("BRIDGE_CONFIG"), "backends.json 文件（热加载，与 -policy-dir 二选一）：文件变更防抖后同步后端表，加/删后端不用重启 relay；缺省取 BRIDGE_CONFIG")
 	policyRelayPort := fs.Int("policy-relay-port", 0, "只加载 listen.relay 等于该端口的策略：一条隧道一个 relay 进程")
@@ -135,6 +137,7 @@ func cmdRelay(args []string) {
 	}
 	rs := relay.New(relay.Config{
 		TokenSource: src, TokenSourceFor: srcFor, Backends: names, MaxConns: *maxConns,
+		CopyBufferSize: *copyBuf, WSBufferSize: *wsBuf,
 		BackendsSource: policySource, BackendsFileStatsSource: fileStats,
 		RegisterPaths: splitComma(*registerPaths),
 		Tunnel:        tunnelFlags.options(),

@@ -21,9 +21,13 @@ import (
 	"time"
 
 	"github.com/stickland1101/bridge/internal/credbroker"
+	"github.com/stickland1101/bridge/internal/memtune"
 )
 
 func main() {
+	// 第二部署容器内存优化（可单项回滚）：GOMEMLIMIT/GOGC 默认值，env 显式设置优先。
+	// 预计省 2-6MiB RSS；风险：大策略/keystore 加载时 GC 更频繁，env 可覆盖。
+	memtune.Apply(memtune.Defaults{MemoryLimit: "64MiB", GCPercent: 75})
 	cfgPath := flag.String("config", "", "path to cred-broker JSON config (required)")
 	dataAddr := flag.String("data-addr", "", "override data plane address (must be loopback)")
 	adminSock := flag.String("admin-socket", "", "override admin unix socket path")
