@@ -70,18 +70,22 @@
     断开才记，dry-run 与断开失败不记；
   - `relay_health_checks`：`/v1/health` 访问次数——relay 的健康探活
     就是调它，所以这个数同时是 relay 探活次数。
-- 端点：`GET /metrics`（非 GET 返回 405），JSON 输出。真实采样：
+- 端点：`GET /metrics`（非 GET 返回 405），JSON 输出。执行端返回计数器 +
+  嵌套 `memory`（Go runtime / 当前进程 cgroup v2 水位）；relay 也提供
+  `GET /metrics`（`name/uptime_s/agents/enabled/memory`）。`memory` 口径与
+  字段见 `docs/container-memory-limits.md`。真实采样：
 
 ```json
-{"max_sessions":2,"name":"bridge","reaps_queued":1,"reaps_remote_idle":1,"reaps_zombie":0,"relay_health_checks":2,"sessions":0,"sessions_current":0,"sessions_total":1,"uptime_s":0}
+{"max_sessions":2,"name":"bridge","reaps_queued":1,"reaps_remote_idle":1,"reaps_zombie":0,"relay_health_checks":2,"sessions":0,"sessions_current":0,"sessions_total":1,"uptime_s":0,"memory":{"rss_mb":12,"cgroup_readable":true,"gomemlimit_bytes":67108864}}
 ```
 
   其中 `sessions` / `max_sessions` 是 server 自身的槽位计数，
   `sessions_current` 是 metrics 的会话计数（两者应一致，可互相校验）。
-- **免签取舍（与 `/v1/health` 同款）**：只读计数器，不含 token、
-  不含主机画像、不含任何写操作；执行端只跑在反向隧道上，调用方是
-  同一内网的 relay/控制面。不要在这里加高基数标签或主机画像，
-  否则免签的前提不再成立。
+  `memory.cgroup_readable=false` 时 cgroup 数字不可信，不能当成 0 使用。
+- **免签取舍（与 `/v1/health` 同款）**：只读计数器与当前进程内存水位，不含
+  token、不含主机画像（不输出 cgroup 路径/主机名/环境）、不含任何写操作；
+  执行端只跑在反向隧道上，调用方是同一内网的 relay/控制面。不要在这里加
+  高基数标签或主机画像，否则免签的前提不再成立。
 
 ## 4. `/v1/health` 免签取舍（显式记录）
 

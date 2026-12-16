@@ -43,6 +43,9 @@ services:
     security_opt:
       - no-new-privileges:true
     pids_limit: 1024
+    # 执行端默认不写死硬顶（0=unlimited），按 cgroup/宿主 MemAvailable 动态准入。
+    # 需要安全边界时在 shell 或 /opt/bridge/docker/.env 设 BRIDGE_MEM_LIMIT=2g。
+    mem_limit: "${BRIDGE_MEM_LIMIT:-0}"
     cpus: "2.0"
     stop_grace_period: 30s
     healthcheck:

@@ -29,5 +29,11 @@ ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=3
 
+# 第二部署内存护栏（cgroup v2）：MemoryHigh 先节流、MemoryMax 兜底防拖垮控制面。
+# 需要调整或回滚：systemctl edit bridge-relay 写 drop-in 覆盖，或删掉本节。
+MemoryAccounting=yes
+MemoryHigh=384M
+MemoryMax=512M
+
 [Install]
 WantedBy=multi-user.target

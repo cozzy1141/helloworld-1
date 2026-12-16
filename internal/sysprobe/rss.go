@@ -58,6 +58,16 @@ func GroupRSSMB(pgids []int) int64 {
 	return totalKB / 1024
 }
 
+// SelfRSSMB 返回当前进程的常驻内存（MiB）。读不到 /proc/self/statm 时
+// 返回 -1（与 GroupRSSMB 一样区分“测不到”和“0MB”）。
+func SelfRSSMB() int64 {
+	pages, ok := readRSSPages(os.Getpid())
+	if !ok {
+		return -1
+	}
+	return pages * int64(os.Getpagesize()) / (1 << 20)
+}
+
 // readPgrpState 从 /proc/<pid>/stat 读 (pgrp, state)。
 // comm 字段可能含空格与右括号，必须从最后一个 ')' 之后切。
 func readPgrpState(pid int) (pgrp int, state byte, ok bool) {

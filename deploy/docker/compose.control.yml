@@ -89,6 +89,7 @@ services:
     tmpfs:
       - /tmp
     pids_limit: 256
+    mem_limit: "${BRIDGE_RELAY_MEM_LIMIT:-512m}"
     stop_grace_period: 15s
     entrypoint: ["/usr/local/bin/bridge"]
     command: >
@@ -138,6 +139,7 @@ services:
     tmpfs:
       - /tmp
     pids_limit: 256
+    mem_limit: "${BRIDGE_A2A_MEM_LIMIT:-1g}"
     stop_grace_period: 15s
     entrypoint: ["/usr/local/bin/entrypoint-a2a-server.sh"]
     command: >
@@ -175,6 +177,7 @@ services:
     tmpfs:
       - /tmp
     pids_limit: 256
+    mem_limit: "${BRIDGE_DASH_MEM_LIMIT:-512m}"
     stop_grace_period: 15s
     entrypoint: ["/usr/local/bin/bridge"]
     command: >
@@ -209,6 +212,7 @@ services:
     tmpfs:
       - /tmp
     pids_limit: 256
+    mem_limit: "${BRIDGE_DASH_TASKS_MEM_LIMIT:-384m}"
     entrypoint: ["/usr/local/bin/entrypoint-dash-tasks.sh"]
     healthcheck:
       test: ["CMD", "/usr/local/bin/healthcheck-tcp", "127.0.0.1", "8767"]
@@ -284,6 +288,7 @@ services:
     # 每条连接 = handle+pump 2 线程 + codeg-mcp 子进程（及其子进程）；64 上限下
     # 256 会先于连接上限触发，抬到 512 与 CODEG_MCP_RELAY_MAX_CONN=64 对齐。
     pids_limit: 512
+    mem_limit: "${BRIDGE_MCP_RELAY_MEM_LIMIT:-2g}"
     entrypoint: ["python3", "/usr/local/bin/codeg-mcp-relay"]
     healthcheck:
       test: ["CMD", "/usr/local/bin/healthcheck-tcp", "127.0.0.1", "18990"]
@@ -304,6 +309,7 @@ services:
     tmpfs:
       - /tmp
     pids_limit: 256
+    mem_limit: "${BRIDGE_MCP_BRIDGE_MEM_LIMIT:-128m}"
     entrypoint: ["/usr/local/bin/bridge"]
     command: >
       mcp-bridge -listen 127.0.0.1:18995 -target 127.0.0.1:18990
@@ -338,6 +344,7 @@ services:
     tmpfs:
       - /tmp
     pids_limit: 64
+    mem_limit: "${BRIDGE_TRANSCRIPT_SYNC_MEM_LIMIT:-256m}"
     entrypoint: ["python3", "/usr/local/bin/claude-transcript-sync"]
     healthcheck:
       test:
@@ -359,6 +366,7 @@ services:
     tmpfs:
       - /tmp
     pids_limit: 256
+    mem_limit: "${BRIDGE_UI_PROXY_MEM_LIMIT:-128m}"
     entrypoint: ["/usr/local/bin/entrypoint-ui-proxy.sh"]
     healthcheck:
       test: ["CMD", "/usr/local/bin/healthcheck-tcp", "127.0.0.1", "18771"]
@@ -392,6 +400,7 @@ services:
     tmpfs:
       - /tmp
     pids_limit: 64
+    mem_limit: "${BRIDGE_CRED_BROKER_MEM_LIMIT:-256m}"
     stop_grace_period: 10s
     entrypoint: ["/usr/local/bin/cred-broker"]
     command: ["-config", "/home/bridge/.config/bridge/cred-broker.json"]
@@ -437,6 +446,7 @@ services:
     tmpfs:
       - /tmp
     pids_limit: 32
+    mem_limit: "${BRIDGE_CRED_LEASE_MEM_LIMIT:-128m}"
     stop_grace_period: 20s
     entrypoint: ["/usr/local/bin/cred-lease"]
     # 路径全部来自上面的 BRIDGE_CRED_LEASE_* 环境变量；argv 里不出现 token。
@@ -460,6 +470,7 @@ services:
     tmpfs:
       - /tmp
     pids_limit: 64
+    mem_limit: "${BRIDGE_EXECUTOR_LINK_MEM_LIMIT:-128m}"
     entrypoint: ["/usr/local/bin/entrypoint-executor-link.sh"]
     healthcheck:
       test: ["CMD", "/bin/sh", "-c", "pgrep -f 'executor-link run' >/dev/null"]

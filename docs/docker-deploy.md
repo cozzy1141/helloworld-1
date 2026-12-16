@@ -223,16 +223,20 @@ curl -s http://<relay-host>:8780/v1/agents
 
 `compose.executor.yml` 默认：
 
-- 不写死 `mem_limit`：执行端按容器 cgroup 余量/宿主 `MemAvailable` 动态计算
-  可接会话数（`BRIDGE_SESSION_MEM_MB`，见 `executor.env.example`）。
+- `mem_limit: "${BRIDGE_MEM_LIMIT:-0}"`：默认 `0`（不设硬顶），执行端按容器
+  cgroup 余量/宿主 `MemAvailable` 动态计算可接会话数（`BRIDGE_SESSION_MEM_MB`，
+  见 `executor.env.example`）。
 - `cpus: 2.0`（`BRIDGE_CPUS`）
-- `pids_limit: 512`
-- `read_only: true` + `/tmp` tmpfs + `cap_drop: ALL`
+- `pids_limit: 1024`
+- `cap_drop: ALL` + `no-new-privileges:true`
 
-需要给容器留内存安全边界时，取消 compose 里的 `mem_limit` 注释并设置
+需要给容器留内存安全边界时，在 shell 或 `/opt/bridge/docker/.env` 设置
 `BRIDGE_MEM_LIMIT`（如 `2g`）；它会被当作 cgroup 硬顶参与动态准入。
 执行端每个 claude 会话约 300-450MB，pi 会话更小；`BRIDGE_SESSION_MEM_MB`
 要覆盖 CLI 子进程、MCP client 和会话缓冲。
+
+控制面 compose、独立 relay compose、systemd relay/dash 的 cgroup 内存默认值、
+覆盖变量、回滚方式与 `/metrics` 内存字段见 `docs/container-memory-limits.md`。
 
 ### 3.4 工作区语义
 
