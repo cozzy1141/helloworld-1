@@ -5,10 +5,10 @@
 入站端口，不需要 WSL2、Docker、Hyper-V 或公网 IP。
 
 > **验证边界（必须如实引用）**
-> 本仓库只在 Linux 上做了 `GOOS=windows` 交叉编译、Windows 目标 `go vet`、
-> Go 单元测试和 PowerShell 语法解析；**没有在真实 Windows 上运行过**。
-> 上线前必须按文末「真实机器验收清单」在目标云桌面上走一遍。
-> 本文不构成「已在 Windows 验证」的结论。
+> Windows 真机验收已通过（2026-12-16 记录；公开仓 `stickland1101/bridge-release`
+> v0.1.0 已发布 `ps1`+`exe`+`sha256`，匿名可下载）。本仓库 CI 仍覆盖 Linux 上
+> `GOOS=windows` 交叉编译、Windows 目标 `go vet`、Go 单元测试和脚本检查；
+> 部署新环境时建议按文末「真实机器验收清单」在目标云桌面复核。
 
 ## 1. 拓扑与依赖
 
@@ -30,7 +30,7 @@ Windows 云桌面                        控制面
 
 | 项 | 要求 |
 | --- | --- |
-| 系统 | Windows 10 1809+ / Windows Server 2019+，x64；ARM64 用 arm64 资产 |
+| 系统 | Windows 10 1809+ / Windows Server 2019+，x64（公开仓 v0.1.0 只发布 amd64 资产；ARM64 需自建或镜像 arm64 资产） |
 | PowerShell | 5.1（系统自带），**管理员**运行；脚本为纯 ASCII，避免 5.1 把无 BOM UTF-8 当 ANSI |
 | Node | Node.js 18+，**机器级安装**（`C:\Program Files\nodejs`），计划任务以 SYSTEM 运行，用户级 PATH 不可见 |
 | agent CLI | `pi` / `claude` 等能在 SYSTEM PATH 中找到；npm 的 `.cmd` shim 由 serve 自动经 `cmd.exe` 解析 |
@@ -107,16 +107,20 @@ $s = ((Invoke-WebRequest 'https://github.com/stickland1101/bridge-release/releas
      -Roots 'D:\work,C:\Windows\Temp'
 ```
 
-仓库内安装器默认镜像 `https://code.stickland.top/dl/` 是 flat 资产地址（不带
-release tag），`-Version` 仅在显式使用 release-style（`-ReleaseBase .../releases`）
-布局时生效；自定义 flat 镜像可用 `-ReleaseBase` 或 `-DownloadUrl`。
+dash 命令与上面的手写形式都显式传公开仓 `stickland1101/bridge-release` v0.1.0 的
+`-DownloadUrl` 与 `-Sha256`，因此不依赖仓库内安装器的默认源。安装器默认
+`-ReleaseBase` 仍是 flat 备用镜像 `https://code.stickland.top/dl/`（不带 release tag），
+`-Version` 仅在显式使用 release-style（`-ReleaseBase .../releases`）布局时生效；
+自定义 flat 镜像可用 `-ReleaseBase` 或 `-DownloadUrl`。
 
 `install-bridge.ps1` 做的事：
 
-1. 校验管理员权限与 TLS 1.2；按 CPU 架构选 `bridge-windows-amd64.exe` 或
-   `bridge-windows-arm64.exe`。
+1. 校验管理员权限与 TLS 1.2；按 CPU 架构选 `bridge-windows-<arch>.exe`（dash/生成命令
+   显式固定并传入公开仓已发布的 amd64 资产）。
 2. 兑换 `POST /api/device/enroll`，拿到设备名/token/connect URL。
-3. 从同一镜像下载二进制 + `.sha256` sidecar（默认 `https://code.stickland.top/dl/bridge-windows-<arch>.exe`），`Get-FileHash` 校验；**校验失败即中止**。
+3. 下载二进制 + `.sha256` sidecar（显式 `-Sha256` 时直接使用；否则取 `-DownloadUrl`
+   同名 `.sha256`；仓库内安装器未显式传参时默认备用镜像
+   `https://code.stickland.top/dl/bridge-windows-<arch>.exe`），`Get-FileHash` 校验；**校验失败即中止**。
 4. 安装到 `C:\ProgramData\bridge`，用 `icacls` 去掉继承，只授予
    `SYSTEM` 与 `Administrators` 完全控制（等价 Linux `0600` 的密钥文件）。
 5. 生成 `serve.cmd` 包装器：把 node/pi/claude 所在目录补进 PATH，
@@ -182,8 +186,9 @@ cmd /c echo bridge-windows-ok
 
 ```powershell
 $u = Join-Path $env:TEMP 'uninstall-bridge.ps1'
-# 当前镜像只验证了 install-bridge.ps1 与 bridge-windows-amd64.exe(+.sha256)；
-# uninstall-bridge.ps1 尚未上架 /dl/，从仓库 deploy/windows/uninstall-bridge.ps1 取得后执行：
+# 公开仓 v0.1.0 只发布 install-bridge.ps1 + bridge-windows-amd64.exe(+.sha256)；
+# 未随附 uninstall-bridge.ps1 时从仓库 deploy/windows/uninstall-bridge.ps1 取得后执行
+# （后续 release 若同步了同名资产也可直接从公开仓下载）：
 Copy-Item .\deploy\windows\uninstall-bridge.ps1 $u
 & $u
 ```
@@ -197,7 +202,7 @@ token（以及可选的二进制/日志/安装目录）。设备本身仍需在 
 | 现象 | 排查 |
 | --- | --- |
 | `POST .../api/device/enroll` 401/409 | 注册码过期/已用；用 `-Token` 或到 UI 删除设备后重新生成。dash 生成时 profile 必须选 `windows`（否则策略 roots/provider 是 Linux 语义） |
-| 下载 404 | 确认已验证镜像 `https://code.stickland.top/dl/` 已提供 `install-bridge.ps1` 与 `bridge-windows-<arch>.exe` + 同名 `.sha256`（仓库无 GitHub release）；自定义 `-ReleaseBase`/`-Version` 时检查地址布局 |
+| 下载 404 | 确认公开仓 `stickland1101/bridge-release` 的 v0.1.0 Release 仍提供 `install-bridge.ps1`、`bridge-windows-amd64.exe` 与同名 `.sha256`（匿名可下载）；自定义 `-ReleaseBase`/`-Version` 或备用镜像 `https://code.stickland.top/dl/` 时检查地址布局 |
 | `SHA-256 mismatch` | 代理/镜像改写了二进制；重新下载，或显式 `-Sha256 <64hex>` |
 | 服务启动但注册失败 | 出站 443/DNS 被拦；检查系统代理（Go 读 `HTTPS_PROXY`，计划任务环境可能没有）；时间偏差导致 TLS 失败 |
 | `node not found` / `pi` 启动失败 | Node/pi 必须机器级安装；以 SYSTEM 运行 `where node` 验证；必要时改 `serve.cmd` 的 PATH 后重启任务 |
@@ -222,17 +227,23 @@ make windows-dist VERSION=windows-v1.2.3
 ```
 
 - 资产名固定 `bridge-windows-<arch>.exe`，校验和是同名 `.sha256`
-  （首字段为 sha256）。默认分发镜像 `https://code.stickland.top/dl/` 是 flat
-  地址（不带 release tag 路径）；仓库没有 GitHub release。
+  （首字段为 sha256）。对外主分发面是公开仓 `stickland1101/bridge-release`
+  的 GitHub Release（v0.1.0 已有 amd64 exe + `.sha256` + `install-bridge.ps1`，
+  匿名可下载）；仓库内安装器默认 `https://code.stickland.top/dl/` 仍是 flat
+  备用镜像（不带 release tag 路径），dash/bootstrap 生成命令显式传公开仓 URL。
 - 公开仓 release 同步（tag 触发）与 GHCR 公开镜像的 CI 口径见
   `docs/bridge-release-ci.md`（CNB 主链路 + `scripts/sync-bridge-release.sh`）。
+  tag 流水线在首步校验 `BRIDGE_RELEASE_PAT`，缺失即 fail-closed 报错退出
+  （不静默回退 `GHCR_PAT`）；该 secret 由用户配置，本仓只点名不写值。
 - CI 模板：`.github/workflows/windows-build.yml`（main push 只出 amd64，
   `VERSION=7 位短 SHA`；`workflow_dispatch` / `windows-v*` tag 出
   amd64+arm64）与 `.cnb.yml` 的 `windows-exe-main-push` / 手动触发
-  （上传仓库内网 CNB OCI 制品），都不创建 release、不推镜像、不对外发布。
-- 分发是人工步骤：把 `install-bridge.ps1`、`bridge-windows-<arch>.exe` 与同名
-  `.sha256` 同步到已验证镜像 `https://code.stickland.top/dl/`（当前已验证
-  amd64 与安装脚本 200；`uninstall-bridge.ps1` 尚未上架该镜像）。
+  （上传仓库内网 CNB OCI 制品）只构建、不创建 release、不推镜像；
+  tag 触发的 `windows-release-tag-push` / `windows-release-tag-push-win`
+  负责同步公开仓 release，发布兜底见 `.github/workflows/release-publish.yml`
+  （手动触发、`dry_run` 默认 true）。
+- 备用镜像 `https://code.stickland.top/dl/` 可按需人工同步同一资产集；
+  `uninstall-bridge.ps1` 当前从仓库 `deploy/windows/uninstall-bridge.ps1` 取得。
 - 交叉编译命令（可手工复现）：
 
 ```bash
@@ -266,7 +277,8 @@ WSL2/Docker。`fix/dash-enroll-windows-command-20261214` 把下面的集成做�
 分发前提：公开仓 `stickland1101/bridge-release` 的 v0.1.0 Release 必须提供
 `install-bridge.ps1`、`bridge-windows-amd64.exe` 与同名 `.sha256`（匿名可下载），
 否则 Windows tab 的第一跳（下载脚本）或脚本内下载会 404。仓库内安装器默认镜像
-`https://code.stickland.top/dl/` 仍需按 §9 提供同一资产集作为备用分发口。
+`https://code.stickland.top/dl/` 作为备用分发口，仅在自定义 `-ReleaseBase` 或未显式
+传 `-DownloadUrl` 时使用；dash 命令与 bootstrap 包渲染的 Windows 命令均显式指向公开仓。
 
 ## 11. 测试矩阵（本 lane 实际做了什么）
 
@@ -280,7 +292,7 @@ WSL2/Docker。`fix/dash-enroll-windows-command-20261214` 把下面的集成做�
 | Windows 目标测试编译 | `go vet` 已覆盖；未在 Windows 执行 |
 | PowerShell 语法解析 | 用 PowerShell 7.7.1（Linux）`Parser::ParseFile` 通过；**未用 Windows PowerShell 5.1 执行** |
 | 脚本 ASCII 检查 | Go 测试逐字节检查 `install-bridge.ps1` |
-| 真实 Windows 运行 | **未做**，见下 |
+| 真实 Windows 运行 | 已通过（2026-12-16 真机验收；非本仓 Linux CI 执行） |
 
 ## 12. 真实机器验收清单（必须在目标云桌面执行）
 

@@ -7,8 +7,7 @@
 # bridge 构建只需要 GHCR_PAT；本文件不写任何真实值。
 # windows-release tag 流水线另引用 BRIDGE_RELEASE_PAT（公开仓发布专用，
 # 仅变量名）：该名须先由 executor 加入 cnb-keys 的 envs.yaml 后才生效；
-# 加入前 scripts/sync-bridge-release.sh 回退到 GHCR_PAT（前提是其 scopes
-# 含对 stickland1101/bridge-release 的写权限，未核实）。
+# 未配置时流水线首步 fail-closed 报错退出（不回退 GHCR_PAT，不静默跳过）。
 #
 # 未核实（迁移时未实测，按 GitHub 行为做近似，不要当成已证实）：
 #   - PR 事件检出源分支还是合并结果：CNB 文档描述 pull_request 为预合并结果，但本迁移未实测核实。
@@ -297,7 +296,7 @@ main:
     # v* tag：构建 windows amd64 exe+ps1+sha256，同步到公开仓
     # stickland1101/bridge-release 的同名 GitHub Release（资产集与 v0.1.0
     # 一致）。同步脚本见 scripts/sync-bridge-release.sh；token 只引用
-    # 变量名 BRIDGE_RELEASE_PAT（回退 GHCR_PAT），不写值。GHCR 镜像由
+    # 变量名 BRIDGE_RELEASE_PAT（缺失即 fail-closed，不回退），不写值。GHCR 镜像由
     # 上面的 docker-images-tag-push 推送；包可见性（公开）为包级一次性
     # 设置，不能由 push 配置，见 docs/bridge-release-ci.md。
     - name: windows-release-tag-push
@@ -316,6 +315,14 @@ main:
         cancel-in-progress: true
         cancel-in-wait: true
       stages:
+        - name: require BRIDGE_RELEASE_PAT (fail-closed)
+          timeout: 5m
+          script: |
+            set -eu
+            if [ -z "${BRIDGE_RELEASE_PAT:-}" ]; then
+              echo "ERROR: BRIDGE_RELEASE_PAT is not set in this pipeline; cross-repo release sync to stickland1101/bridge-release requires it. Add it to the cnb-keys envs.yaml allowlist (name only; value injected by CI secret). Aborting fail-closed (no GHCR_PAT fallback)." >&2
+              exit 1
+            fi
         - name: build windows/amd64 exe + sha256 (tag)
           timeout: 30m
           script: |
@@ -352,6 +359,14 @@ main:
         cancel-in-progress: true
         cancel-in-wait: true
       stages:
+        - name: require BRIDGE_RELEASE_PAT (fail-closed)
+          timeout: 5m
+          script: |
+            set -eu
+            if [ -z "${BRIDGE_RELEASE_PAT:-}" ]; then
+              echo "ERROR: BRIDGE_RELEASE_PAT is not set in this pipeline; cross-repo release sync to stickland1101/bridge-release requires it. Add it to the cnb-keys envs.yaml allowlist (name only; value injected by CI secret). Aborting fail-closed (no GHCR_PAT fallback)." >&2
+              exit 1
+            fi
         - name: build windows/amd64 exe + sha256 (tag)
           timeout: 30m
           script: |

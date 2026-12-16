@@ -413,9 +413,25 @@ func TestWindowsBootstrapRenderAndServeCommand(t *testing.T) {
 		"SHA-256",
 		"uninstall-bridge.ps1",
 		"TCP 443",
+		"Set-ExecutionPolicy -Scope Process Bypass",
+		"https://github.com/stickland1101/bridge-release/releases/download/v0.1.0/install-bridge.ps1",
+		"https://github.com/stickland1101/bridge-release/releases/download/v0.1.0/bridge-windows-amd64.exe",
+		"https://github.com/stickland1101/bridge-release/releases/download/v0.1.0/bridge-windows-amd64.exe.sha256",
+		"-DownloadUrl 'https://github.com/stickland1101/bridge-release/releases/download/v0.1.0/bridge-windows-amd64.exe'",
+		"-Sha256 $s",
+		"-Roots 'D:\\work,C:\\Windows\\Temp'",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("windows bootstrap missing %q:\n%s", want, out)
+		}
+	}
+	for _, unwanted := range []string{
+		"github.com/stickland1101/bridge/releases",
+		"code.stickland.top/dl",
+		"arm64",
+	} {
+		if strings.Contains(out, unwanted) {
+			t.Fatalf("windows bootstrap must not contain %q:\n%s", unwanted, out)
 		}
 	}
 }
@@ -467,7 +483,7 @@ func TestWindowsInstallScriptContract(t *testing.T) {
 		// dash 的 Windows tab 一行命令只导出环境变量，脚本必须自己读。
 		"$env:BRIDGE_ENROLL_CODE",
 		"$env:BRIDGE_ENROLL_SERVER",
-		// 资产来源为已验证镜像（仓库无 GitHub release）。
+		// 仓库内安装器默认源仍是 flat 备用镜像（dash/bootstrap 命令显式传公开仓 URL）。
 		`[string]$ReleaseBase = "https://code.stickland.top/dl"`,
 		`return "$base/$file"`,
 	}

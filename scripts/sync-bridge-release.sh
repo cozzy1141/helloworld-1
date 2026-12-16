@@ -13,9 +13,9 @@
 #   TARGET_REPO         默认 stickland1101/bridge-release
 #   DRY_RUN             =1 时只做本地校验并打印计划动作，不发任何请求、
 #                       不需要 token、不创建/修改/删除任何 release 资产
-#   BRIDGE_RELEASE_PAT  首选 token 名（对 bridge-release 有 Contents 写权限的 PAT）
-#   GHCR_PAT            备选 token 名（CNB cnb-keys 现有变量；需对
-#                       bridge-release 有写权限才可用，见 docs/bridge-release-ci.md）
+#   BRIDGE_RELEASE_PAT  必填（非 dry-run）：对 bridge-release 有 Contents 写权限的 PAT
+#                       缺失即 fail-loud 退出；不再静默回退 GHCR_PAT（GHCR_PAT 只
+#                       用于 GHCR 镜像推送，不用于跨仓 release 同步）
 #   GITHUB_API_BASE     默认 https://api.github.com（仅本地 mock 回测覆盖）
 #
 # 行为（非 dry-run，幂等替换）：按 TAG 找 release，不存在则创建（非 draft）；
@@ -82,8 +82,8 @@ if [ "$DRY_RUN" = "1" ]; then
   exit 0
 fi
 
-TOKEN="${BRIDGE_RELEASE_PAT:-${GHCR_PAT:-}}"
-[ -n "$TOKEN" ] || die "no token env set: set BRIDGE_RELEASE_PAT (preferred) or GHCR_PAT secret (name only; value injected by CI)"
+TOKEN="${BRIDGE_RELEASE_PAT:-}"
+[ -n "$TOKEN" ] || die "BRIDGE_RELEASE_PAT is not set: cross-repo release sync needs a PAT with Contents write access to stickland1101/bridge-release (configure the secret / add it to the cnb-keys envs.yaml allowlist; name only, value injected by CI; no silent GHCR_PAT fallback)"
 command -v python3 >/dev/null 2>&1 || die "python3 required for JSON parsing in non-dry-run mode"
 command -v curl >/dev/null 2>&1 || die "curl required"
 
@@ -106,9 +106,9 @@ if [ "$CODE" = "404" ]; then
   python3 -c 'import json,sys; json.dump({"tag_name":sys.argv[1],"name":"bridge executor "+sys.argv[1],"draft":False,"prerelease":sys.argv[2]=="true"}, open(sys.argv[3],"w"))' "$TAG" "$PRERELEASE" "$CREATE_BODY"
   CODE="$(api POST "$API_BASE/repos/$TARGET_REPO/releases" -H "Content-Type: application/json" --data @"$CREATE_BODY")"
   rm -f "$CREATE_BODY"
-  [ "$CODE" = "201" ] || die "create release failed http=$CODE body=$(cat "$TMP_BODY")"
+  [ "$CODE" = "201" ] || die "create release failed http=$CODE body=$(cat "$TMP_BODY") (check BRIDGE_RELEASE_PAT can write $TARGET_REPO)"
 elif [ "$CODE" != "200" ]; then
-  die "get release http=$CODE body=$(cat "$TMP_BODY")"
+  die "get release http=$CODE body=$(cat "$TMP_BODY") (check BRIDGE_RELEASE_PAT can read/write $TARGET_REPO)"
 else
   info "release $TAG exists"
 fi
