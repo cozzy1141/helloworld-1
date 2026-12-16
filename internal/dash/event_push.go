@@ -97,6 +97,8 @@ type schedLive struct {
 	PressureFull10 float64 `json:"pressure_full10"`
 	LocalCLI       int     `json:"local_cli"`
 	LocalAdapters  int     `json:"local_adapters"`
+	AdaptersStatus string  `json:"adapters_status,omitempty"`
+	AdaptersErr    string  `json:"adapters_err,omitempty"`
 }
 
 // relayLive 是 relay 视图里每轮都在变的更新时间/过期标记。
@@ -160,6 +162,8 @@ func (c *Collector) stateResponse(clientRev int64, force bool, me Viewer) (any, 
 			PressureFull10: snap.Sched.PressureFull10,
 			LocalCLI:       snap.Sched.LocalCLI,
 			LocalAdapters:  snap.Sched.LocalAdapters,
+			AdaptersStatus: snap.Sched.AdaptersStatus,
+			AdaptersErr:    snap.Sched.AdaptersErr,
 		}
 	}
 	if snap.Relay != nil {
@@ -279,6 +283,7 @@ func stateSignature(s Snapshot) uint64 {
 		sd := *cp.Sched
 		sd.WorkingMB, sd.HeadroomMB, sd.MemAvailMB = 0, 0, 0
 		sd.PressureFull10, sd.LocalCLI, sd.LocalAdapters = 0, 0, 0
+		sd.Admission = nil
 		cp.Sched = &sd
 	}
 	if cp.Relay != nil {

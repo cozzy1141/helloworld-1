@@ -294,9 +294,11 @@ func (l *AdmissionLedger) Refresh(usage LocalUsage, now time.Time) LedgerSnapsho
 	if calibrate {
 		l.lastRefresh = now
 	}
-	if usage.ScanFailed {
-		// 整机扫描失败：保留上一次账本，但年龄前进、成本回到记账值。
-		l.sampleErr = usage.ScanErr
+	sourceStatus, sourceErr := adapterSourceStatus(usage)
+	if sourceStatus == "error" || sourceStatus == "no_data" {
+		// 扫描失败或数据源根本没接通：保留上一次账本，但年龄前进、成本回到
+		// 记账值。缺失不是 0，不能因为本次没扫到就清空在途 adapter。
+		l.sampleErr = sourceErr
 		for k, pt := range l.points {
 			pt.Age = now.Sub(pt.StartedAt)
 			pt.CostMB = p.CostForAge(pt.Age)
@@ -306,11 +308,11 @@ func (l *AdmissionLedger) Refresh(usage LocalUsage, now time.Time) LedgerSnapsho
 		}
 		l.fallback = len(l.points)
 		if calibrate {
-			l.logCalibrate(now, true)
+			l.logCalibrate(now, usage)
 		}
 		return l.snapshotLocked(now, calibrate)
 	}
-	l.sampleErr = ""
+	l.sampleErr = usage.ScanErr
 	l.fallback = 0
 	next := make(map[string]ledgerPoint, len(usage.Adapters))
 	for _, a := range usage.Adapters {
@@ -341,7 +343,7 @@ func (l *AdmissionLedger) Refresh(usage LocalUsage, now time.Time) LedgerSnapsho
 	}
 	l.points = next
 	if calibrate {
-		l.logCalibrate(now, l.fallback > 0)
+		l.logCalibrate(now, usage)
 	}
 	return l.snapshotLocked(now, calibrate)
 }
@@ -358,20 +360,75 @@ func (l *AdmissionLedger) snapshotLocked(now time.Time, calibrated bool) LedgerS
 	return s
 }
 
-func (l *AdmissionLedger) logCalibrate(now time.Time, fallback bool) {
+// adapterSourceStatus 把进程扫描口径归一成显式三态（外加降级态），
+// 避免把“数据源没有接上”或“扫描失败”伪装成真实的 adapters=0。
+func adapterSourceStatus(usage LocalUsage) (status, errText string) {
+	if usage.ScanFailed {
+		if strings.TrimSpace(usage.ScanErr) == "" {
+			return "error", "process scan failed"
+		}
+		return "error", usage.ScanErr
+	}
+	if strings.TrimSpace(usage.ScanErr) != "" {
+		return "degraded", usage.ScanErr
+	}
+	if strings.TrimSpace(usage.ScanFilter) == "" {
+		if len(usage.Adapters) > 0 || usage.AdapterCount > 0 || usage.AdapterMB > 0 {
+			return "ok", ""
+		}
+		return "no_data", "adapter process scan source not attached"
+	}
+	return "ok", ""
+}
+
+func memSourceStatus(usage LocalUsage) (status, errText string) {
+	if usage.MemAvailMB > 0 {
+		return "ok", ""
+	}
+	return "no_data", "mem_available unavailable"
+}
+
+func (l *AdmissionLedger) calibrateFields(usage LocalUsage, s LedgerSnapshot, now time.Time) []any {
+	sourceStatus, sourceErr := adapterSourceStatus(usage)
+	memStatus, memErr := memSourceStatus(usage)
+	if l.sampleErr != "" && sourceErr == "" {
+		sourceErr = l.sampleErr
+	}
+	if memErr == "" && memStatus != "ok" {
+		memErr = "mem_available unavailable"
+	}
+	return []any{
+		"event", "sched_admission_calibrate",
+		"source", "proc", "source_status", sourceStatus, "source_err", sourceErr,
+		"scan_filter", usage.ScanFilter,
+		"adapters", s.Adapters, "plateau_adapters", s.PlateauN,
+		"ledger_mb", s.TotalMB, "sample_failures", l.fallback,
+		"sample_err", l.sampleErr,
+		"mem_avail_mb", usage.MemAvailMB, "mem_status", memStatus, "mem_err", memErr,
+		"interval_s", int(l.Policy.calibrateEvery().Seconds()), "at", now.Unix(),
+	}
+}
+
+func (l *AdmissionLedger) logCalibrate(now time.Time, usage LocalUsage) {
 	s := l.snapshotLocked(now, true)
-	if fallback || l.fallback > 0 {
-		l.logger().Warn("sched admission ledger fallback to book value",
-			"event", "sched_admission_calibrate", "fallback", "book",
-			"adapters", s.Adapters, "plateau_adapters", s.PlateauN,
-			"ledger_mb", s.TotalMB, "sample_failures", l.fallback,
-			"sample_err", l.sampleErr, "at", now.Unix())
+	sourceStatus, _ := adapterSourceStatus(usage)
+	fields := l.calibrateFields(usage, s, now)
+	if sourceStatus == "no_data" {
+		l.logger().Warn("sched admission ledger calibration source unavailable",
+			append([]any{"fallback", "no_data"}, fields...)...)
 		return
 	}
-	l.logger().Info("sched admission ledger calibrated",
-		"event", "sched_admission_calibrate", "adapters", s.Adapters,
-		"plateau_adapters", s.PlateauN, "ledger_mb", s.TotalMB,
-		"interval_s", int(l.Policy.calibrateEvery().Seconds()), "at", now.Unix())
+	if sourceStatus == "error" || l.fallback > 0 {
+		l.logger().Warn("sched admission ledger fallback to book value",
+			append([]any{"fallback", "book"}, fields...)...)
+		return
+	}
+	if sourceStatus == "degraded" {
+		l.logger().Warn("sched admission ledger calibration degraded source",
+			append([]any{"fallback", "all_procs"}, fields...)...)
+		return
+	}
+	l.logger().Info("sched admission ledger calibrated", fields...)
 }
 
 // Admit 执行一次派发/唤醒准入。
@@ -455,21 +512,27 @@ func (l *AdmissionLedger) reject(res AdmitResult, req AdmitRequest, now time.Tim
 
 // AdmissionStatus 是 sched status 的账本视图。
 type AdmissionStatus struct {
-	Enabled         bool
-	Adapters        int
-	PlateauAdapters int
-	LedgerMB        int64
-	MemAvailMB      int64
-	ReserveMB       int64
-	ProjectedMB     int64
-	HeadroomMB      int64
-	GateMB          int64
-	Tokens          float64
-	WakeBurst       int
-	WakeRateS       int
-	LedgerPath      string
-	SampleErr       string
-	Fallback        int
+	Enabled         bool    `json:"enabled"`
+	Adapters        int     `json:"adapters"`
+	PlateauAdapters int     `json:"plateau_adapters"`
+	LedgerMB        int64   `json:"ledger_mb"`
+	MemAvailMB      int64   `json:"mem_avail_mb"`
+	ReserveMB       int64   `json:"reserve_mb"`
+	ProjectedMB     int64   `json:"projected_mb"`
+	HeadroomMB      int64   `json:"headroom_mb"`
+	GateMB          int64   `json:"gate_mb"`
+	Tokens          float64 `json:"tokens"`
+	WakeBurst       int     `json:"wake_burst"`
+	WakeRateS       int     `json:"wake_rate_s"`
+	LedgerPath      string  `json:"ledger_path,omitempty"`
+	SampleErr       string  `json:"sample_err,omitempty"`
+	Fallback        int     `json:"fallback"`
+	// AdaptersStatus 显式区分真实 0、数据源未接通（no_data）、扫描失败
+	// （error）和 cgroup 未知退回全机（degraded）；缺失/失败不当 0。
+	AdaptersStatus string `json:"adapters_status"`
+	AdaptersErr    string `json:"adapters_err,omitempty"`
+	ScanFilter     string `json:"scan_filter,omitempty"`
+	MemStatus      string `json:"mem_status"`
 }
 
 // Status 返回账本状态（只读，不消费令牌）。
@@ -477,12 +540,16 @@ func (l *AdmissionLedger) Status(usage LocalUsage, reserveMB int64, now time.Tim
 	snap := l.Refresh(usage, now)
 	p := l.currentPolicy()
 	resMB, resPlateau, resN := l.reservationStatus(now, snap.Adapters)
+	adaptersStatus, adaptersErr := adapterSourceStatus(usage)
+	memStatus, _ := memSourceStatus(usage)
 	st := AdmissionStatus{
 		Enabled: p.IsEnabled(), Adapters: snap.Adapters + resN, PlateauAdapters: snap.PlateauN + resPlateau,
 		LedgerMB: snap.TotalMB + resMB, MemAvailMB: usage.MemAvailMB, ReserveMB: reserveMB,
 		GateMB: p.gateMB(), Tokens: l.bucketStatus(now), WakeBurst: p.wakeBurst(),
 		WakeRateS: int(p.wakeRate().Seconds()), LedgerPath: l.Path,
 		SampleErr: snap.SampleErr, Fallback: snap.Fallback,
+		AdaptersStatus: adaptersStatus, AdaptersErr: adaptersErr,
+		ScanFilter: usage.ScanFilter, MemStatus: memStatus,
 	}
 	if usage.MemAvailMB > 0 {
 		st.HeadroomMB = usage.MemAvailMB - reserveMB
