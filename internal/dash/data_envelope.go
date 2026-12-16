@@ -23,6 +23,9 @@ const (
 	DataSourceStatusOK     = "ok"
 	DataSourceStatusNoData = "no_data"
 	DataSourceStatusError  = "error"
+	// DataSourceStatusStale 表示已观测到数据源，但其 updated_at 超过新鲜窗口：
+	// 数值是最后已知值，不得当作当前可信值，前端显示 Stale 而不是可信数字。
+	DataSourceStatusStale = "stale"
 )
 
 // DataSourceEnvelope 是单个数据源的聚合信封。
