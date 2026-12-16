@@ -557,7 +557,7 @@ func (r *acpRunner) migrationTargetLedger(deadline time.Time, tried *migrationTr
 	opts.Want = ""
 	lastWhy := ""
 	for {
-		if r.ctx.Err() != nil || !r.migrationOn() || !time.Now().Before(deadline) {
+		if r.ctx.Err() != nil || !r.migrationOn() || !r.migrationNow().Before(deadline) {
 			return preflight.Target{}, false, lastWhy
 		}
 		var targets []preflight.Target
@@ -567,7 +567,7 @@ func (r *acpRunner) migrationTargetLedger(deadline time.Time, tried *migrationTr
 		} else {
 			targets, rejected = remoteTargets(r.cfg.rt, r.ctx, "", opts, true, r.cfg.trace)
 		}
-		now := time.Now()
+		now := r.migrationNow()
 		candidates := make(map[leaseGeneration]int, len(targets))
 		health := make(map[leaseGeneration]bool, len(targets))
 		dead := make([]string, len(targets))
@@ -589,6 +589,11 @@ func (r *acpRunner) migrationTargetLedger(deadline time.Time, tried *migrationTr
 		}
 		tried.refresh(health)
 		var coolWait time.Duration
+		// coolBlocking 表示「本次选不到是因为候选在冷却」（targets 里未试过的
+		// 冷却候选，或线上预检把冷却候选全过滤掉后 targets 为空）。只有
+		// 这种情形才适用下方的「冷却等不起就立刻收场」；「候选都已试过、
+		// 只是 recheck 等新租约入池」不是冷却阻塞，不得提前终止。
+		coolBlocking := len(targets) == 0
 		if len(targets) > 0 {
 			sel := -1
 			shouldRecheck := false
@@ -650,6 +655,7 @@ func (r *acpRunner) migrationTargetLedger(deadline time.Time, tried *migrationTr
 			// 未试过的冷却候选先记下最早解冻点，统一在下方按最短冷却
 			// 退避等待（MIGRATION-COOLDOWN-0018），而不是只覆盖这条路径。
 			coolWait = earliestCool
+			coolBlocking = len(cooling) > 0
 		} else {
 			if rejected == "" {
 				rejected = "预检无可用目标"
@@ -680,11 +686,32 @@ func (r *acpRunner) migrationTargetLedger(deadline time.Time, tried *migrationTr
 				coolWait = healthCool[0].left
 			}
 			if coolWait > 0 {
+				// MIGRATION-COOLDOWN-0019：先判「等得值不值」。冷却解冻后
+				// 若剩不下 cooldownReserve 的尝试窗口，这一次尝试注定被裁成
+				// 几秒而失败，继续睡只会把整段预算耗光（线上 efe75720：
+				// cooldown 9m50 吃掉 9m50/10m，attempts=0）。这种冷却立即按
+				// 明细终止，让上层尽早收场/降级，而不是干等到 deadline。
+				reserve := cooldownReserve(coolWait)
+				left := deadline.Sub(now)
+				if coolBlocking && coolWait+reserve > left {
+					grace := left - coolWait
+					if grace < 0 {
+						grace = 0
+					}
+					futile := fmt.Sprintf("冷却等不起: 最短解冻后只剩 %s，需 ≥ %s 才算一次有效尝试",
+						grace.Round(time.Millisecond), reserve)
+					if strings.TrimSpace(lastWhy) == "" {
+						lastWhy = futile
+					} else {
+						lastWhy += "; " + futile
+					}
+					return preflight.Target{}, false, lastWhy
+				}
 				wait := coolWait
 				if wait > maxMigrationCooldownWait {
 					wait = maxMigrationCooldownWait
 				}
-				if budget := time.Until(deadline) - cooldownReserve(wait); budget < wait {
+				if budget := left - reserve; budget < wait {
 					wait = budget
 				}
 				if wait > 0 {
@@ -698,10 +725,8 @@ func (r *acpRunner) migrationTargetLedger(deadline time.Time, tried *migrationTr
 					if ledger != nil {
 						ledger.bumpCooldown(wait)
 					}
-					select {
-					case <-r.ctx.Done():
+					if !r.migrationSleep(wait) {
 						return preflight.Target{}, false, lastWhy
-					case <-time.After(wait):
 					}
 					continue
 				}
@@ -712,14 +737,12 @@ func (r *acpRunner) migrationTargetLedger(deadline time.Time, tried *migrationTr
 				r.cfg.rt.Invalidate(b.Name)
 			}
 		}
-		if time.Now().Add(recheck).After(deadline) {
+		if r.migrationNow().Add(recheck).After(deadline) {
 			return preflight.Target{}, false, lastWhy
 		}
 		r.logf("MIGRATE-ADMIT-WAIT trace=%s 无健康租约，%s 后重试: %s", r.cfg.trace, recheck, lastWhy)
-		select {
-		case <-r.ctx.Done():
+		if !r.migrationSleep(recheck) {
 			return preflight.Target{}, false, lastWhy
-		case <-time.After(recheck):
 		}
 	}
 }
@@ -1148,6 +1171,26 @@ func sleepWithin(ctx context.Context, d time.Duration) bool {
 	case <-t.C:
 		return true
 	}
+}
+
+// migrationNow / migrationSleep 是选路循环的时间源与等待实现。默认就是
+// time.Now / sleepWithin；单测注入虚拟时钟后，「10 分钟预算被冷却等待吃
+// 掉」这类分钟级场景能在毫秒内确定性复现（MIGRATION-COOLDOWN-0019）。
+func (r *acpRunner) migrationNow() time.Time {
+	if r != nil && r.nowFn != nil {
+		return r.nowFn()
+	}
+	return time.Now()
+}
+
+func (r *acpRunner) migrationSleep(d time.Duration) bool {
+	if r != nil && r.sleepFn != nil {
+		return r.sleepFn(d)
+	}
+	if r == nil {
+		return true
+	}
+	return sleepWithin(r.ctx, d)
 }
 
 // teardownExhausted 在迁移耗尽后拆掉半开的会话/连接（FI-FIX-20261206 缺陷 2）。

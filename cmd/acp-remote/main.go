@@ -1847,6 +1847,10 @@ type acpRunner struct {
 	mcpExecOverride mcpExecFunc
 	mcpPathMap      map[string]string
 	backend         string // 当前落点后端名（runSession 设置）
+	// nowFn/sleepFn 仅供测试注入虚拟时钟（nil = time.Now / 真实等待）。
+	// 迁移选路的分钟级冷却预算场景需要它才能确定性复现（见 migrate.go）。
+	nowFn   func() time.Time
+	sleepFn func(time.Duration) bool
 	// Stage4：派发时能力票接线（默认关闭；见 cred_dispatch.go）。
 	credDispatch *credDispatchIssuer
 	// 派发路径上的租约凭据刷新（见 cred_refresh.go）。
