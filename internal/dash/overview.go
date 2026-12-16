@@ -3,6 +3,7 @@ package dash
 import (
 	"strconv"
 	"strings"
+	"time"
 )
 
 // OverviewSummary 是概览瓦片的服务端口径汇总。
@@ -60,10 +61,15 @@ type OverviewPool struct {
 	MaxSessions        int    `json:"max_sessions"`
 	MaxSessionsUnknown bool   `json:"max_sessions_unknown,omitempty"`
 	DataSourceMissing  bool   `json:"data_source_missing,omitempty"`
-	Incomplete         bool   `json:"incomplete"`
-	IncompleteNote     string `json:"incomplete_note,omitempty"`
-	Failed             int    `json:"failed,omitempty"`
-	Deduplicated       int    `json:"deduplicated,omitempty"`
+	// SessionsStatus/AgeS/Error 是该池会话数据源的聚合信封字段：
+	// ok / no_data / error；缺失或探活全失败时前端显示 No Data/Error 而非 0。
+	SessionsStatus string `json:"sessions_status,omitempty"`
+	SessionsAgeS   *int64 `json:"sessions_age_s,omitempty"`
+	SessionsError  string `json:"sessions_error,omitempty"`
+	Incomplete     bool   `json:"incomplete"`
+	IncompleteNote string `json:"incomplete_note,omitempty"`
+	Failed         int    `json:"failed,omitempty"`
+	Deduplicated   int    `json:"deduplicated,omitempty"`
 }
 
 // OverviewSummary 是概览所有瓦片与按池拆分的数据源；Total/各计数恒等于
@@ -85,6 +91,12 @@ type OverviewSummary struct {
 	IncompletePools        []string       `json:"incomplete_pools,omitempty"`
 	DataSourceMissingPools []string       `json:"data_source_missing_pools,omitempty"`
 	SessionScope           string         `json:"session_scope"`
+	// SessionsStatus/AgeS/Error 是总览会话聚合信封；DataSources 是每个
+	// 采集数据源的完整信封（status/age/error/口径），期望清单固定输出。
+	SessionsStatus string               `json:"sessions_status,omitempty"`
+	SessionsAgeS   *int64               `json:"sessions_age_s,omitempty"`
+	SessionsError  string               `json:"sessions_error,omitempty"`
+	DataSources    []DataSourceEnvelope `json:"data_sources,omitempty"`
 }
 
 // aggregateOverview 从 Snapshot 的最终卡片列表计算概览。
@@ -110,19 +122,23 @@ type overviewSources struct {
 	Registry                 *SessionRegistry
 	Providers                []ProviderStatus
 	CheckColabProviderSource bool
+	DataSources              []DataSourceEnvelope
+	Now                      int64
 }
 
 func aggregateOverviewWith(backends []Backend, src overviewSources) *OverviewSummary {
 	ov := &OverviewSummary{
 		Pools:        make([]OverviewPool, 0, len(overviewPoolOrder)),
 		SessionScope: overviewSessionScope,
+		DataSources:  copyDataSources(src.DataSources),
 	}
 	poolIdx := make(map[string]int, len(overviewPoolOrder))
 	for _, key := range overviewPoolOrder {
 		poolIdx[key] = len(ov.Pools)
 		ov.Pools = append(ov.Pools, OverviewPool{
-			Pool:  key,
-			Label: overviewPoolLabels[key],
+			Pool:           key,
+			Label:          overviewPoolLabels[key],
+			SessionsStatus: DataSourceStatusOK,
 		})
 	}
 
@@ -138,6 +154,7 @@ func aggregateOverviewWith(backends []Backend, src overviewSources) *OverviewSum
 		deduped int
 	}
 	reps := make([]*overviewRep, 0, len(backends))
+	byInstance := make(map[string]int)
 	byURL := make(map[string]int)
 	byName := make(map[string]int)
 	for i := range backends {
@@ -151,8 +168,12 @@ func aggregateOverviewWith(backends []Backend, src overviewSources) *OverviewSum
 		}
 		nameKey := strings.ToLower(strings.TrimSpace(b.Name))
 		urlKey := overviewURLKey(b.URL)
+		instanceKey := strings.ToLower(strings.TrimSpace(b.InstanceID))
 		idx, found := -1, false
-		if urlKey != "" {
+		if instanceKey != "" {
+			idx, found = byInstance[instanceKey]
+		}
+		if !found && urlKey != "" {
 			idx, found = byURL[urlKey]
 		}
 		if !found && nameKey != "" {
@@ -161,6 +182,9 @@ func aggregateOverviewWith(backends []Backend, src overviewSources) *OverviewSum
 		if !found {
 			idx = len(reps)
 			reps = append(reps, &overviewRep{card: b})
+			if instanceKey != "" {
+				byInstance[instanceKey] = idx
+			}
 			if urlKey != "" {
 				byURL[urlKey] = idx
 			}
@@ -176,6 +200,10 @@ func aggregateOverviewWith(backends []Backend, src overviewSources) *OverviewSum
 			// 免得旧 URL/旧名字把无关卡误判成这张卡的别名。
 			oldName := strings.ToLower(strings.TrimSpace(rep.card.Name))
 			oldURL := overviewURLKey(rep.card.URL)
+			oldInstance := strings.ToLower(strings.TrimSpace(rep.card.InstanceID))
+			if oldInstance != "" && oldInstance != instanceKey && byInstance[oldInstance] == idx {
+				delete(byInstance, oldInstance)
+			}
 			if oldURL != "" && oldURL != urlKey && byURL[oldURL] == idx {
 				delete(byURL, oldURL)
 			}
@@ -183,6 +211,9 @@ func aggregateOverviewWith(backends []Backend, src overviewSources) *OverviewSum
 				delete(byName, oldName)
 			}
 			rep.card = b
+			if instanceKey != "" {
+				byInstance[instanceKey] = idx
+			}
 			if urlKey != "" {
 				byURL[urlKey] = idx
 			}
@@ -226,12 +257,53 @@ func aggregateOverviewWith(backends []Backend, src overviewSources) *OverviewSum
 	}
 
 	// provider-status 的 colab.json 是本面板 Colab 会话/容量的数据源。
-	// 文件缺失时不能静默显示 0，必须在池上显式标“数据源缺失”。
+	// 文件缺失时不能静默显示 0，必须在池上显式标“数据源缺失”与
+	// sessions_status=no_data（前端据此显示 No Data 而不是 0）。
 	if src.CheckColabProviderSource && !hasColabProviderStatus(src.Providers) {
 		p := &ov.Pools[poolIdx[OverviewPoolColab]]
 		if p.Sessions == 0 {
 			p.DataSourceMissing = true
 			p.Incomplete = true
+			p.SessionsStatus = DataSourceStatusNoData
+			p.SessionsError = "provider-status/colab.json 不存在，Colab 会话数未知"
+		}
+	}
+	// 每池会话数据源的新鲜度与降级状态：
+	//   - 有在线卡且来自 colab provider status 时，age 取该文件 updated_at；
+	//   - 整池探活失败（online=0 且 failed>0）时是 error 而不是可信的 0；
+	//   - 只有 colab 缺源且没有任何会话信号时才是 no_data。
+	now := src.Now
+	if now <= 0 {
+		now = time.Now().Unix()
+	}
+	for i := range ov.Pools {
+		p := &ov.Pools[i]
+		if p.SessionsStatus == "" {
+			p.SessionsStatus = DataSourceStatusOK
+		}
+		if p.Failed > 0 && p.Online == 0 && p.SessionsStatus == DataSourceStatusOK {
+			p.SessionsStatus = DataSourceStatusError
+			if p.SessionsError == "" {
+				p.SessionsError = "探活失败 " + strconv.Itoa(p.Failed) + " 张卡，会话数未知"
+			}
+		}
+		if p.Pool == OverviewPoolColab && p.SessionsStatus == DataSourceStatusOK {
+			var updated int64
+			for _, st := range src.Providers {
+				if !isKindOrProvider(st.Provider, "colab") && !strings.HasSuffix(strings.ToLower(st.Path), "colab.json") {
+					continue
+				}
+				ts := st.UpdatedAt
+				if ts <= 0 {
+					ts = fileUpdatedAt(st.Path)
+				}
+				if ts > updated {
+					updated = ts
+				}
+			}
+			if updated > 0 {
+				p.SessionsAgeS = dataSourceAge(now, updated)
+			}
 		}
 	}
 
@@ -253,6 +325,10 @@ func aggregateOverviewWith(backends []Backend, src overviewSources) *OverviewSum
 			ov.DataSourceMissing = true
 			ov.DataSourceMissingPools = append(ov.DataSourceMissingPools, p.Pool)
 		}
+		if p.SessionsStatus == DataSourceStatusError && ov.SessionsStatus == "" {
+			ov.SessionsStatus = DataSourceStatusError
+			ov.SessionsError = p.SessionsError
+		}
 		if p.Incomplete {
 			ov.Incomplete = true
 			ov.IncompletePools = append(ov.IncompletePools, p.Pool)
@@ -271,6 +347,20 @@ func aggregateOverviewWith(backends []Backend, src overviewSources) *OverviewSum
 			} else {
 				p.IncompleteNote = "数据不完整"
 			}
+		}
+	}
+	if ov.SessionsStatus == "" {
+		if ov.DataSourceMissing {
+			ov.SessionsStatus = DataSourceStatusNoData
+			ov.SessionsError = "provider-status/colab.json 不存在，Colab 会话数未知"
+		} else {
+			ov.SessionsStatus = DataSourceStatusOK
+		}
+	}
+	for i := range ov.Pools {
+		if ov.Pools[i].Pool == OverviewPoolColab && ov.Pools[i].SessionsAgeS != nil && ov.SessionsAgeS == nil {
+			v := *ov.Pools[i].SessionsAgeS
+			ov.SessionsAgeS = &v
 		}
 	}
 	return ov

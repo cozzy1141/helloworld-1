@@ -2382,6 +2382,11 @@ body.modal-open .content{overflow:hidden}
     var sessPct=maxSess?sess/maxSess*100:0;
     var dataWarn=(ov&&ov.incomplete)?' · 数据不完整':'';
     var dataMissing=!!(ov&&ov.data_source_missing);
+    var ovSessStatus=(ov&&ov.sessions_status)||'';
+    var badSources=((ov&&ov.data_sources)||[]).filter(function(s){
+      return s&&s.expected&&s.status!=='ok';
+    });
+    var badSourceNames=badSources.map(function(s){return s.label||s.source});
     var memSum=0,memWorst=0,memWorstName='',loadSum=0,cores=0;
     live.forEach(function(b){
       var s=b.sys||{};
@@ -2417,9 +2422,15 @@ body.modal-open .content{overflow:hidden}
     if(!total) caption=(ov&&ov.hidden?('没有可见后端（隐藏 '+ov.hidden+'）'):'还没有配置后端')+' · 10s 自动刷新';
     else if(!okN) caption='暂无在线执行端 · 10s 自动刷新';
     if(ov&&ov.data_source_missing){
-      caption+=' · <span class="bad">数据源缺失'+(missNames.length?('（'+esc(missNames.join('、'))+'）'):'')+'</span>';
+      caption+=' · <span class="bad">数据源缺失/No Data'+(missNames.length?('（'+esc(missNames.join('、'))+'）'):'')+'</span>';
     } else if(ov&&ov.incomplete){
       caption+=' · <span class="bad">数据不完整'+(incNames.length?('（'+esc(incNames.join('、'))+'）'):'')+'</span>';
+    }
+    if(badSourceNames.length){
+      caption+=' · <span class="bad" title="'+esc(badSources.map(function(s){
+        return (s.label||s.source)+': '+(s.status==='error'?'Error':'No Data')+
+          (s.error?(' - '+s.error):'')+(s.age_s!=null?(' · '+s.age_s+'s'):'');
+      }).join('\n'))+'">No Data/Error '+badSources.length+' 源</span>';
     }
     sub.innerHTML=caption;
     var ps=$('#poolSplit');
@@ -2430,9 +2441,14 @@ body.modal-open .content{overflow:hidden}
         var ph=pools.map(function(p){
           var label=p.label||p.pool;
           var missing=!!p.data_source_missing;
-          var warn=missing?(' <span class="bad" title="'+esc(p.incomplete_note||'数据源缺失')+'">数据源缺失</span>'):
+          var sessStatus=p.sessions_status||'';
+          var sessNoData=missing||sessStatus==='no_data';
+          var sessErr=sessStatus==='error';
+          var sessTitle=p.sessions_error||p.incomplete_note||'数据源缺失';
+          var warn=(sessErr||sessNoData)?(' <span class="bad" title="'+esc(sessTitle)+'">'+(sessErr?'Error':'No Data')+'</span>'):
             (p.incomplete?' <span class="bad" title="'+esc(p.incomplete_note||'探活失败')+'">数据不完整</span>':'');
-          var sessCell=missing?('<span class="bad" title="'+esc(p.incomplete_note||'数据源缺失')+'">数据源缺失</span>'):
+          var sessCell=sessErr?('<span class="bad" title="'+esc(sessTitle)+'">Error</span>'):
+            sessNoData?('<span class="bad" title="'+esc(sessTitle)+'">No Data</span>'):
             esc((Number(p.sessions)||0)+' / '+(Number(p.max_sessions)?String(p.max_sessions):'—'));
           return '<span class="pool-chip'+(p.incomplete?' is-incomplete':'')+'">'+
             '<strong>'+esc(label)+'</strong>'+
@@ -2453,8 +2469,10 @@ body.modal-open .content{overflow:hidden}
     sessSub+=' · 活跃会话槽，与任务分开'+dataWarn+(dataMissing?' · 数据源缺失':'');
     jobSub+=dataWarn;
     setFact('Jobs',maxJobs?(act+' / '+maxJobs):'—',jobSub,(maxJobs||queuedN)?tone(queuedN?Math.min(100,jobPct+queuedN*20):jobPct):'');
-    var sessFactVal=(dataMissing&&!sess&&!maxSess)?'数据源缺失':(maxSess?(sess+' / '+maxSess):(maxSessUnknown?(sess+' / —'):'—'));
-    setFact('Sess',sessFactVal,sessSub,maxSess?tone(sessPct):(dataMissing?'is-bad':''));
+    var sessFactVal=(ovSessStatus==='error')?'Error':
+      ((ovSessStatus==='no_data'||(dataMissing&&!sess&&!maxSess))?'No Data':
+      (maxSess?(sess+' / '+maxSess):(maxSessUnknown?(sess+' / —'):'—')));
+    setFact('Sess',sessFactVal,sessSub,maxSess?tone(sessPct):((dataMissing||ovSessStatus==='error')?'is-bad':''));
     setFact('Mem',live.length?(Math.round(memAvg)+'%'):'—',
       live.length?(memWorstName?'峰值 '+memWorstName+' '+Math.round(memWorst)+'%':'峰值 —'):'等待画像',
       live.length?tone(memWorst):'');
