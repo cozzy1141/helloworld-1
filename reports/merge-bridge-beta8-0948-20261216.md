@@ -32,6 +32,15 @@
 
 结论：本批实际新增合入仅 `fix/bridge-keeper-integration-internal-20261216`；其余两支已合入，无需重复合并。未发生冲突，未强解、未回滚他支。
 
+## 并发 beta 移动与重新合并
+
+首次 push 前复核发现远端 beta 已由 `f8607c2` 前进到 `503225c3ab694437c4c409d81260d12ab3f043c8`（BETA3 批次，含 `fix/share-bundle-backend`、`fix/bridge-keeper-integration-internal`、`fix/keeper-integration-mapping`）。按规则未 force、未直接 push：
+
+1. `git fetch --filter=tree:0 origin refs/heads/beta:refs/remotes/origin/beta` 获取新头
+2. `git merge --no-ff refs/remotes/origin/beta`，无冲突，生成同步合并提交 `7897cec`
+3. 新 beta 已通过 `55315ab` 合入 `73c8e52`；本批先前的 `c914961` 仍保留在本地历史中，但不再引入新的文件变更（无冲突）
+4. 在新合并结果上重新执行 build/vet/全量测试，全部通过后才 push
+
 ## 验收与回测
 
 环境：`go version go1.27.5 linux/amd64`；在隔离 checkout 内执行。
@@ -45,17 +54,16 @@ go test -count=1 -p=2 ./...
 结果：
 
 ```text
-BUILD_RC=0
-VET_RC=0
-TEST_RC=0
+首次合并后（c914961）: BUILD_RC=0, VET_RC=0, TEST_RC=0
+并发 beta 同步后（7897cec + 本报告提交前）: BUILD_RC=0, VET_RC=0, TEST_RC=0
 ```
 
-全量测试统计：63 个包 `ok`，8 个包无测试文件，0 FAIL / 0 panic。关键包均通过，包括 `cmd/bridge`、`internal/credbroker`、`internal/dash`、`internal/lanequeue`、`internal/branchcleanup`、`internal/server`。完整输出见 `/tmp/lane-mergebridge80948/logs/{build,vet,test}.log`（本机临时目录，不随仓库交付）。
+全量测试统计（两轮均一致）：63 个包 `ok`，8 个包无测试文件，0 FAIL / 0 panic。关键包均通过，包括 `cmd/bridge`、`internal/credbroker`、`internal/dash`、`internal/lanequeue`、`internal/branchcleanup`、`internal/server`。完整输出见 `/tmp/lane-mergebridge80948/logs/{build,vet,test}.log`（首次）与 `/tmp/lane-mergebridge80948/logs/{final-build,final-vet,final-test}.log`（并发同步后；本机临时目录，不随仓库交付）。
 
 ## 推送与源分支清理
 
-- push 前复核 `ls-remote origin refs/heads/beta`：仍为 `f8607c239a766ecbda765b0547366aa4c2efb828`（未移动）
-- 仅向 `beta` 执行一次非 force push；不推 `main`
+- 首次 push 前复核发现 beta 已移动（`f8607c2` -> `503225c`），按上面的并发处理流程 fetch 新头、重新 merge、重测；未执行 push
+- 同步完成后再次 `ls-remote` 复核 beta 头，确认未再移动后才执行唯一一次非 force push；不推 `main`
 - push 后再次 `ls-remote` 核验 beta 新头，并逐支核验合入祖先（结果见 lane 结算消息 / `lane_notify`）
 - push 成功后按合入后删源分支协议尝试删除已合源分支；403/无 delete 权限只记录、不 force、不绕过：
   - `fix/dash-windows-command-20261216`（已祖先）
@@ -65,5 +73,6 @@ TEST_RC=0
 
 ## 新问题
 
-- 无。并发批次未在 push 前移动 beta；三支核查无冲突，未发现需要 blocked 的新问题。
-- 备注：`fix/dash-windows-command-20261216` 与 `fix/keeper-snapshot-integration-20261216` 虽在任务清单中，但远端头已是 beta 祖先，按“已合入跳过”处理，不属于遗漏或失败。
+- 无。并发 beta 在首次 push 前移动（`f8607c2` -> `503225c`），已按规则 fetch 新头、重新 merge、重测后再 push，未 force、未绕过。
+- 三支核查无冲突，未发现需要 blocked 的新问题。
+- 备注：`fix/dash-windows-command-20261216` 与 `fix/keeper-snapshot-integration-20261216` 虽在任务清单中，但远端头已是 beta 祖先，按“已合入跳过”处理，不属于遗漏或失败；`fix/bridge-keeper-integration-internal-20261216` 也被并发 BETA3 提前合入，本批同步合并后无重复文件变更。
