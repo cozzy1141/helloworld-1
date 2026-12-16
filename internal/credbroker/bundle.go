@@ -34,8 +34,12 @@ import (
 //   - the bundle must carry exactly one head and it must be the requested ref;
 //   - the bundle must verify (git bundle verify) inside a trusted mirror, so a
 //     corrupted or prerequisite-less bundle is refused before any push;
-//   - deletion is not expressible at all (a bundle cannot delete a ref) and an
-//     explicit delete request is refused;
+//   - deletion is expressible only as an explicit empty-body delete request
+//     (X-Cred-Delete), under the same policy as the smart-HTTP plane: the ref
+//     must be an authorized, non-protected fix/feat/investigate source
+//     branch whose live tip is proven to be an ancestor of the live beta
+//     tip (and equal to X-Cred-Expect when one is given); anything else is
+//     refused as delete-denied before upstream is touched;
 //   - non-fast-forward is refused by an ancestry walk, so force is impossible
 //     even if the lane rewrites its own history;
 //   - the pushed head must equal the bundle head after the push, otherwise the
@@ -134,19 +138,22 @@ func (b *BundlePush) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Hint: "capability is bound to a different lane"}, r)
 		return
 	}
-	// Deletion has no representation in a bundle, but a client ported from the
-	// smart-HTTP plane may still try to express one. Name the refusal instead
-	// of failing mysteriously.
-	if v := strings.TrimSpace(r.Header.Get(bundleHeaderDelete)); v != "" && !strings.EqualFold(v, "false") {
-		b.deny(w, cap, &Denial{Code: CodeDeleteDenied, Entry: entryName, Op: OpPush, Scope: ref,
-			Hint: "ref deletion is not allowed"}, r)
-		return
-	}
 	expect := strings.TrimSpace(r.Header.Get(bundleHeaderExpect))
 	if expect != "" && !isZeroOID(expect) && !isHexOID(expect) {
 		b.deny(w, cap, &Denial{Code: CodeBadRequest, Entry: entryName, Op: OpPush, Scope: ref,
 			Hint: bundleHeaderExpect + " must be an object id or zero"}, r)
 		return
+	}
+	// A bundle cannot carry a deletion, so a credential-less lane expresses
+	// one as an empty-body request with X-Cred-Delete set. It is judged by
+	// exactly the relay's deletion policy (capability scope above, protected
+	// and source-namespace gates, merged-into-beta ancestry proof in
+	// deleteRef) — never by the bundle bytes, which are not even read. Any
+	// value other than "false"/"0" counts as a delete request, matching the
+	// header's long-standing trigger semantics.
+	isDelete := false
+	if v := strings.TrimSpace(r.Header.Get(bundleHeaderDelete)); v != "" && !strings.EqualFold(v, "false") && v != "0" {
+		isDelete = true
 	}
 
 	// Serialize per capability: two bundles for the same token must not race the
@@ -161,6 +168,23 @@ func (b *BundlePush) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer os.RemoveAll(tmp)
+
+	if isDelete {
+		ready := func(old, new string) *Denial {
+			return b.auditAllow(cap, entryName, repo, ref, 0, old, new)
+		}
+		old, d := b.deleteRef(r.Context(), entry, repo, ref, expect, tmp, ready)
+		if d != nil {
+			d.Entry, d.Op = entryName, OpPush
+			b.deny(w, cap, d, r)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok": true, "entry": entryName, "repo": repo, "ref": ref,
+			"old": old, "new": zeroOIDFor(old), "deleted": true, "bytes": 0,
+		})
+		return
+	}
 
 	path := filepath.Join(tmp, "push.bundle")
 	size, d := b.saveBundle(r, path)
@@ -495,6 +519,138 @@ func (b *BundlePush) pushBundle(ctx context.Context, entry Entry, repo, ref, hea
 			Hint: "upstream head does not match the pushed bundle head"}
 	}
 	return tip, nil
+}
+
+// deleteRef is the trusted half of a bundle-plane deletion: it mirrors the
+// relay's merged-source-branch policy on this plane, where a bundle payload
+// cannot express a delete at all.
+//
+// Gates, in order, all fail-closed before upstream is touched:
+//   - protected refs and refs outside the fix/feat/investigate source
+//     namespaces are refused as delete-denied (capability scope has already
+//     been judged by Authorize in ServeHTTP);
+//   - the source ref must exist upstream, and beta must exist;
+//   - a non-zero X-Cred-Expect must equal the live source tip
+//     (CodeStaleBase otherwise); a zero expect asserts the ref is absent,
+//     which contradicts a deletion and is likewise stale-base;
+//   - the live source tip must be an ancestor of the live beta tip,
+//     proven with merge-base in a mirror holding both commit graphs
+//     (delete-denied when disproven or when the graph cannot be read).
+//
+// Only then is the audit allow-row written and exactly one non-forced
+// refspec deletion pushed upstream; the ref's absence is re-read with
+// ls-remote before success is reported.
+func (b *BundlePush) deleteRef(ctx context.Context, entry Entry, repo, ref, expect, dir string, ready func(old, new string) *Denial) (string, *Denial) {
+	if b.gitBin == "" {
+		return "", &Denial{Code: CodeUpstreamError, Hint: "git binary unavailable"}
+	}
+	if protectedDelete(ref) || !deletableSourceRef(ref) {
+		return "", &Denial{Code: CodeDeleteDenied, Scope: ref,
+			Hint: "ref deletion is limited to merged fix/feat/investigate source branches; protected refs are never deletable"}
+	}
+	secret, err := entry.Secret()
+	if err != nil {
+		return "", &Denial{Code: CodeUpstreamError, Hint: "upstream credential unavailable"}
+	}
+	user := entry.Username
+	if user == "" {
+		user = "x-access-token"
+	}
+	basic := base64.StdEncoding.EncodeToString([]byte(user + ":" + secret))
+	env := append(os.Environ(),
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_ASKPASS=",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_COUNT=1",
+		"GIT_CONFIG_KEY_0=http.extraHeader",
+		"GIT_CONFIG_VALUE_0=Authorization: Basic "+basic,
+	)
+	upstream := strings.TrimSuffix(entry.Upstream, "/") + "/" + repo
+
+	mirror := filepath.Join(dir, "mirror.git")
+	if _, err := b.runGit(ctx, dir, nil, nil, "init", "--bare", "-q", mirror); err != nil {
+		return "", &Denial{Code: CodeUpstreamError, Hint: "cannot init the verification mirror"}
+	}
+
+	tip, d := b.remoteHead(ctx, mirror, env, upstream, ref)
+	if d != nil {
+		return "", d
+	}
+	if tip == "" {
+		return "", &Denial{Code: CodeDeleteDenied, Scope: ref,
+			Hint: "source branch is not present upstream; cannot prove it is merged into beta"}
+	}
+	if expect != "" {
+		if isZeroOID(expect) {
+			return tip, &Denial{Code: CodeStaleBase, Scope: ref,
+				Hint: "ref exists upstream; " + bundleHeaderExpect + "=zero asserts it is absent"}
+		}
+		if !strings.EqualFold(expect, tip) {
+			return tip, &Denial{Code: CodeStaleBase, Scope: ref,
+				Hint: "upstream tip moved past the expected base"}
+		}
+	}
+	betaTip, d := b.remoteHead(ctx, mirror, env, upstream, MergeRefBeta)
+	if d != nil {
+		return tip, d
+	}
+	if betaTip == "" {
+		return tip, &Denial{Code: CodeDeleteDenied, Scope: ref,
+			Hint: "beta ref is missing upstream; cannot prove source branch is merged"}
+	}
+
+	// Commit graphs only: every filter variant carries the full ancestor
+	// commit graph merge-base needs; fall back to a plain fetch when the
+	// upstream does not implement filters.
+	for _, fr := range [][2]string{{ref, "refs/upstream/source"}, {MergeRefBeta, "refs/upstream/beta"}} {
+		fetched := false
+		for _, filter := range []string{"--filter=tree:0", "--filter=blob:none"} {
+			if _, err := b.runGit(ctx, mirror, env, nil, "fetch", "-q", "--no-tags", filter,
+				upstream, "+"+fr[0]+":"+fr[1]); err == nil {
+				fetched = true
+				break
+			}
+		}
+		if !fetched {
+			if _, err := b.runGit(ctx, mirror, env, nil, "fetch", "-q", "--no-tags",
+				upstream, "+"+fr[0]+":"+fr[1]); err != nil {
+				return tip, &Denial{Code: CodeDeleteDenied, Scope: ref,
+					Hint: "source branch merge into beta cannot be verified; refusing the delete"}
+			}
+		}
+	}
+	if _, err := b.runGit(ctx, mirror, nil, nil, "merge-base", "--is-ancestor", tip, betaTip); err != nil {
+		return tip, &Denial{Code: CodeDeleteDenied, Scope: ref,
+			Hint: "source branch is not merged into beta; refusing the delete"}
+	}
+
+	if ready != nil {
+		if d := ready(tip, zeroOIDFor(tip)); d != nil {
+			return tip, d
+		}
+	}
+	if _, err := b.runGit(ctx, mirror, env, nil, "push", "--porcelain", "--no-force", "--no-follow-tags",
+		upstream, ":"+ref); err != nil {
+		return tip, &Denial{Code: CodeUpstreamError, Scope: ref, Hint: "upstream refused the delete"}
+	}
+	after, d := b.remoteHead(ctx, mirror, env, upstream, ref)
+	if d != nil {
+		return tip, d
+	}
+	if after != "" {
+		return tip, &Denial{Code: CodeUpstreamError, Scope: ref,
+			Hint: "upstream ref still present after the delete"}
+	}
+	return tip, nil
+}
+
+// zeroOIDFor renders the all-zero object id at the same width as oid
+// (40 for SHA-1 repositories, 64 for SHA-256).
+func zeroOIDFor(oid string) string {
+	if len(oid) == 64 {
+		return strings.Repeat("0", 64)
+	}
+	return strings.Repeat("0", 40)
 }
 
 // remoteHead reads one branch head with ls-remote. An absent ref yields "".
