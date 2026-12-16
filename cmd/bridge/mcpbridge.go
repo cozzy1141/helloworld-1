@@ -40,6 +40,7 @@ func cmdMCPBridge(args []string) {
 	target := fs.String("target", "127.0.0.1:18990", "控制面 codeg-mcp-relay TCP 地址")
 	secretFile := fs.String("secret-file", defaultMCPRelaySecretPath(), "共享密钥文件（0600）")
 	path := fs.String("path", "/v1/mcp", "WebSocket 路径")
+	bufSize := fs.Int("buffer", int(envInt64("BRIDGE_MCP_BUFFER_SIZE", int64(defaultMCPBridgeBufferSize))), "WS/TCP 转发缓冲字节（默认 16KiB，env BRIDGE_MCP_BUFFER_SIZE；第二部署内存优化）")
 	fs.Parse(args)
 
 	secret, err := loadOrCreateMCPSecret(*secretFile)
@@ -47,7 +48,7 @@ func cmdMCPBridge(args []string) {
 		fmt.Fprintf(os.Stderr, "mcp-bridge: 读取密钥 %s: %v\n", *secretFile, err)
 		os.Exit(1)
 	}
-	mux := newMCPBridgeHandler(*target, secret, *path)
+	mux := newMCPBridgeHandlerWithBuffer(*target, secret, *path, *bufSize)
 	log.Printf("mcp-bridge listen=%s target=%s secret=%s", *listen, *target, *secretFile)
 	if err := http.ListenAndServe(*listen, mux); err != nil {
 		log.Fatalf("mcp-bridge: %v", err)
@@ -108,12 +109,37 @@ func loadOrCreateMCPSecret(path string) ([]byte, error) {
 	return secret, nil
 }
 
+// 第二部署容器内存优化：每会话 MCP 转发缓冲从 32KiB 降到 16KiB。
+// 预计每条活跃 MCP 会话省 32KiB（WS 读 + TCP 读缓冲），20 会话约 0.6MiB。
+// 风险：大 JSON-RPC 帧拷贝次数增加，吞吐影响 <5%；可用 -buffer 或
+// BRIDGE_MCP_BUFFER_SIZE 覆盖，范围 4KiB..1MiB。
+const defaultMCPBridgeBufferSize = 16 << 10
+
+func clampMCPBridgeBuffer(n int) int {
+	if n <= 0 {
+		return defaultMCPBridgeBufferSize
+	}
+	if n < 4<<10 {
+		return 4 << 10
+	}
+	if n > 1<<20 {
+		return 1 << 20
+	}
+	return n
+}
+
 // newMCPBridgeHandler 构造可测试的 HTTP 处理器。secret 由调用方读取/生成。
 func newMCPBridgeHandler(target string, secret []byte, path string) *http.ServeMux {
+	return newMCPBridgeHandlerWithBuffer(target, secret, path,
+		int(envInt64("BRIDGE_MCP_BUFFER_SIZE", int64(defaultMCPBridgeBufferSize))))
+}
+
+func newMCPBridgeHandlerWithBuffer(target string, secret []byte, path string, bufferSize int) *http.ServeMux {
+	bufferSize = clampMCPBridgeBuffer(bufferSize)
 	upgrader := websocket.Upgrader{
 		CheckOrigin:     func(*http.Request) bool { return true },
-		ReadBufferSize:  32 << 10,
-		WriteBufferSize: 32 << 10,
+		ReadBufferSize:  bufferSize,
+		WriteBufferSize: bufferSize,
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -181,7 +207,7 @@ func newMCPBridgeHandler(target string, secret []byte, path string) *http.ServeM
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			buf := make([]byte, 32<<10)
+			buf := make([]byte, bufferSize)
 			for {
 				n, err := tcp.Read(buf)
 				if n > 0 {

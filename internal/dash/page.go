@@ -1141,7 +1141,7 @@ body.modal-open .content{overflow:hidden}
       </div>
       <div class="side-meta">
         <span id="ver">bridge</span>
-        <span>5s 刷新</span>
+        <span>10s 刷新</span>
       </div>
     </div>
   </aside>
@@ -1738,7 +1738,7 @@ body.modal-open .content{overflow:hidden}
   // ---------- 按需渲染：分页 / 可见窗口 ----------
   // 长列表（任务历史…）不再一次性把全部行列写进 DOM：页码和
   // 每一步的切片只在这里算，渲染时只输出当前页；翻页走事件委托，与
-  // 5s 自动刷新互不干扰（刷新不会把用户踢回第一页）。
+  // 10s 自动刷新互不干扰（刷新不会把用户踢回第一页）。
   var LAZY={}, RERENDER={};
   function lazyState(key,per){
     var st=LAZY[key]||(LAZY[key]={page:0,per:per||10});
@@ -1903,7 +1903,7 @@ body.modal-open .content{overflow:hidden}
       '</div>';
   }
   // ---------- 卡片默认折叠 + 懒构建 ----------
-  // CARD_OPEN 是展开态的内存；5s 刷新重渲染后仍保持。卡体只在展开时才
+  // CARD_OPEN 是展开态的内存；10s 刷新重渲染后仍保持。卡体只在展开时才
   // 拼字符串（进程表、系统画像、仪表），折叠态只有头部，DOM 里不留垃圾。
   var CARD_OPEN={};
   function cardOpen(b){return !!CARD_OPEN[b.name]}
@@ -2260,7 +2260,7 @@ body.modal-open .content{overflow:hidden}
   // 离线卡片不分页：它们默认收在折叠区里，不点开根本不进 DOM。
   var CARD_BATCH=6, gridLimit=CARD_BATCH, gridObs=null;
   var LAST_ONLINE=[], LAST_OFFLINE=[], LAST_TOTAL=0;
-  // OFFLINE_OPEN 是折叠区的展开态：默认收起（只露区头），5s 刷新不重置。
+  // OFFLINE_OPEN 是折叠区的展开态：默认收起（只露区头），10s 刷新不重置。
   var OFFLINE_OPEN=false;
   function offlineGroupHtml(offline){
     if(!offline.length) return '';
@@ -2413,9 +2413,9 @@ body.modal-open .content{overflow:hidden}
     if(ov&&ov.data_source_missing){
       missNames=(ov.data_source_missing_pools||[]).map(function(k){return poolLabels[k]||k});
     }
-    var caption='采集于 '+fmtTime(st&&st.ts)+' · 5s 自动刷新';
-    if(!total) caption=(ov&&ov.hidden?('没有可见后端（隐藏 '+ov.hidden+'）'):'还没有配置后端')+' · 5s 自动刷新';
-    else if(!okN) caption='暂无在线执行端 · 5s 自动刷新';
+    var caption='采集于 '+fmtTime(st&&st.ts)+' · 10s 自动刷新';
+    if(!total) caption=(ov&&ov.hidden?('没有可见后端（隐藏 '+ov.hidden+'）'):'还没有配置后端')+' · 10s 自动刷新';
+    else if(!okN) caption='暂无在线执行端 · 10s 自动刷新';
     if(ov&&ov.data_source_missing){
       caption+=' · <span class="bad">数据源缺失'+(missNames.length?('（'+esc(missNames.join('、'))+'）'):'')+'</span>';
     } else if(ov&&ov.incomplete){
@@ -2809,15 +2809,15 @@ body.modal-open .content{overflow:hidden}
       else if(activeSec==='admin'){loadAdmin();loadAudit()}
       else if(activeSec==='settings') loadSettings();
       else if(activeSec==='executor') loadExecutor();
-      schedule(5000);
+      schedule(10000);
     }catch(e){
       fails++;
       if(fails>1){
         notice.hidden=false;
         noticeText.textContent='拉取面板数据失败：'+(e&&e.message?e.message:'网络错误')+'（已重试 '+fails+' 次）';
-        foot.innerHTML='<span>bridge dash</span><span class="bad">拉取失败 · 5s 后重试</span>';
+        foot.innerHTML='<span>bridge dash</span><span class="bad">拉取失败 · 10s 后重试</span>';
       }
-      schedule(fails===1?1200:5000);
+      schedule(fails===1?1200:10000);
     }finally{
       inflight=false;
       if(btn){btn.disabled=false;btn.classList.remove('spin')}

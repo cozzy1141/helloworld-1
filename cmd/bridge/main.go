@@ -16,12 +16,18 @@ package main
 import (
 	"fmt"
 	"os"
+
+	"github.com/stickland1101/bridge/internal/memtune"
 )
 
 // Version 由构建参数注入。
 var Version = "dev"
 
 func main() {
+	// 第二部署容器内存优化（可单项回滚）：GOMEMLIMIT/GOGC 默认值，env 显式设置优先。
+	// 预计：常驻 ~40MiB 进程省 2-5MiB RSS；风险：突发堆变高时 GC 更频繁，
+	// 可在 env 文件设 GOMEMLIMIT/GOGC 覆盖。
+	memtune.Apply(memtune.Defaults{MemoryLimit: "96MiB", GCPercent: 75})
 	if len(os.Args) < 2 {
 		usage()
 		os.Exit(2)

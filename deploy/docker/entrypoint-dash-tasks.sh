@@ -8,7 +8,7 @@ STATE="${BRIDGE_STATE_DIR:-/home/bridge/.local/state/bridge}"
 CONFIG="${BRIDGE_CONFIG:-/home/bridge/.config/bridge/backends.json}"
 auth_file="${BRIDGE_DASH_AUTH_FILE:-$STATE/dash-tasks.auth}"
 
-set -- dash -listen 127.0.0.1:8767 -interval 5 -procs 8 \
+set -- dash -listen 127.0.0.1:8767 -interval "${BRIDGE_DASH_INTERVAL:-10}" -procs 8 \
   -tasks "$STATE/tasks.jsonl" \
   -exec-queue "$STATE/exec-queue.json" \
   -events-file "$STATE/sessions.jsonl" \

@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -37,7 +38,24 @@ const RegisterPath = "/v1/tunnel/register"
 
 // DefaultMaxConns 是每个后端端口允许的并发连接数上限。
 // 正常负载是个位数（几条会话 + dash 的 keep-alive）；上限只为挡住失控的调用方。
+// 可用环境变量 BRIDGE_RELAY_MAX_CONNS 或 -max-conns 覆盖。
 const DefaultMaxConns = 256
+
+// 转发缓冲默认值（第二部署容器内存优化，可独立回滚）：
+//   - CopyBufferSize 是每条逻辑流每个方向 io.Copy 的缓冲，原为 32KiB；
+//     降到 16KiB，每条活跃连接双向省 32KiB 堆。预计 20 条并发省 ~0.6MiB，
+//     峰值更多。风险：大流量时拷贝次数增加，吞吐影响 <5%。
+//   - WSBufferSize 是注册 WS 连接的读写缓冲，原为 32KiB；降到 16KiB。
+//     预计每执行端省 32KiB。风险：注册帧很小，无实质影响。
+//
+// 两者均可用 BRIDGE_RELAY_COPY_BUFFER / BRIDGE_RELAY_WS_BUFFER 或旗标覆盖，
+// 上下限 4KiB..1MiB。
+const (
+	DefaultCopyBufferSize = 16 << 10
+	DefaultWSBufferSize   = 16 << 10
+	MinRelayBufferSize    = 4 << 10
+	MaxRelayBufferSize    = 1 << 20
+)
 
 // nextAddrOwner 给没有显式 AddrOwner 的 Server 分配进程内唯一身份。
 var nextAddrOwner atomic.Uint64
@@ -63,8 +81,15 @@ type Config struct {
 	// 返回 nil 的语义是“这一轮读不到真相源”（目录暂时不可读/解析失败）：
 	// SyncBackends 会保持现状不动。要表示“一个后端都没有”，请返回非 nil 空切片。
 	BackendsSource func() []BackendSpec
-	// MaxConns 是每个后端的并发连接上限；<=0 取 DefaultMaxConns。
+	// MaxConns 是每个后端的并发连接上限；<=0 取 BRIDGE_RELAY_MAX_CONNS
+	// 或 DefaultMaxConns。
 	MaxConns int
+	// CopyBufferSize 是每条逻辑流每方向转发缓冲；<=0 取环境变量
+	// BRIDGE_RELAY_COPY_BUFFER 或 DefaultCopyBufferSize，范围 4KiB..1MiB。
+	CopyBufferSize int
+	// WSBufferSize 是注册 WS 的读写缓冲；<=0 取环境变量
+	// BRIDGE_RELAY_WS_BUFFER 或 DefaultWSBufferSize，范围 4KiB..1MiB。
+	WSBufferSize int
 	// Tunnel 调整隧道参数（测试用来缩短心跳）；V2 字段由握手协商决定，这里的值被忽略。
 	Tunnel tunnel.Options
 	// GroupKind 是本 relay group 的类型："colab"/"kaggle"/"modelscope" 或 "agent"
@@ -187,6 +212,7 @@ type Server struct {
 	allowed  map[string]bool
 	replay   *auth.ReplayCache
 	upgrader websocket.Upgrader
+	copyPool sync.Pool
 
 	mu      sync.RWMutex
 	agents  map[string]*agent
@@ -1019,8 +1045,16 @@ func TokenSourceFromFile(path string) func() string {
 // New 构造 relay。
 func New(cfg Config) *Server {
 	if cfg.MaxConns <= 0 {
-		cfg.MaxConns = DefaultMaxConns
+		cfg.MaxConns = envPositiveInt("BRIDGE_RELAY_MAX_CONNS", DefaultMaxConns)
 	}
+	if cfg.CopyBufferSize <= 0 {
+		cfg.CopyBufferSize = envPositiveInt("BRIDGE_RELAY_COPY_BUFFER", DefaultCopyBufferSize)
+	}
+	cfg.CopyBufferSize = normalizeBufferSize(cfg.CopyBufferSize, DefaultCopyBufferSize)
+	if cfg.WSBufferSize <= 0 {
+		cfg.WSBufferSize = envPositiveInt("BRIDGE_RELAY_WS_BUFFER", DefaultWSBufferSize)
+	}
+	cfg.WSBufferSize = normalizeBufferSize(cfg.WSBufferSize, DefaultWSBufferSize)
 	if cfg.Logf == nil {
 		cfg.Logf = log.Printf
 	}
@@ -1055,10 +1089,14 @@ func New(cfg Config) *Server {
 		addrLabel:     label,
 		addrConflicts: make(map[string]addrConflict),
 		upgrader: websocket.Upgrader{
-			ReadBufferSize:  32 << 10,
-			WriteBufferSize: 32 << 10,
+			ReadBufferSize:  cfg.WSBufferSize,
+			WriteBufferSize: cfg.WSBufferSize,
 			CheckOrigin:     func(*http.Request) bool { return true }, // 非浏览器客户端，靠 HMAC 鉴权
 		},
+	}
+	s.copyPool.New = func() any {
+		b := make([]byte, cfg.CopyBufferSize)
+		return &b
 	}
 	s.seedDeadFromSink()
 	for _, name := range cfg.Backends {
@@ -1628,15 +1666,36 @@ func readRequestHead(conn net.Conn) {
 	}
 }
 
-var copyPool = sync.Pool{New: func() any {
-	b := make([]byte, 32<<10)
-	return &b
-}}
+// normalizeBufferSize 把配置夹到安全区间；<=0 回落到 def。
+func normalizeBufferSize(n, def int) int {
+	if n <= 0 {
+		n = def
+	}
+	if n < MinRelayBufferSize {
+		return MinRelayBufferSize
+	}
+	if n > MaxRelayBufferSize {
+		return MaxRelayBufferSize
+	}
+	return n
+}
 
-func copyBuf(dst io.Writer, src io.Reader) error {
-	bp := copyPool.Get().(*[]byte)
+func envPositiveInt(key string, def int) int {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return def
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return def
+	}
+	return n
+}
+
+func (s *Server) copyBuf(dst io.Writer, src io.Reader) error {
+	bp := s.copyPool.Get().(*[]byte)
 	_, err := io.CopyBuffer(struct{ io.Writer }{dst}, struct{ io.Reader }{src}, *bp)
-	copyPool.Put(bp)
+	s.copyPool.Put(bp)
 	return err
 }
 
@@ -1674,12 +1733,12 @@ func (s *Server) handleConn(conn net.Conn, name string, f fence) {
 	upDone := make(chan struct{})
 	go func() {
 		defer close(upDone)
-		copyBuf(st, conn)
+		s.copyBuf(st, conn)
 		_ = st.CloseWrite()
 	}()
 
 	// 执行端 -> 控制面。
-	_ = copyBuf(conn, st)
+	_ = s.copyBuf(conn, st)
 	// 按隧道层记下的终止原因分类（DoneReason），不再用非阻塞 select 抢
 	// st.Done()：那条路径靠时序猜——数据已全部送达后执行端随手 RST 与
 	// 隧道中途死亡都会落到同一行 err=<nil|muxErr>，事后分不清常态与真
