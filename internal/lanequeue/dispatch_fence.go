@@ -68,12 +68,12 @@ func (s *Store) AcceptDispatchStart(ctx context.Context, start DispatchStart) (D
 	if err := ValidateAttemptEpoch(t.Epoch, start.Epoch); err != nil {
 		return decision, err
 	}
-	stored, receipt, err := loadDispatchStart(ctx, tx, start.DispatchID)
+	stored, status, err := loadDispatchStart(ctx, tx, start.DispatchID)
 	if err == nil {
 		if stored != start {
 			return decision, ErrDispatchStartConflict
 		}
-		return DispatchStartDecision{Settled: receipt != ""}, nil
+		return DispatchStartDecision{Settled: status.TerminalReceiptRef != ""}, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return decision, err
@@ -109,6 +109,31 @@ func (s *Store) AcceptDispatchStart(ctx context.Context, start DispatchStart) (D
 		return decision, err // do not grant permission on an uncertain commit
 	}
 	return DispatchStartDecision{Fresh: true}, nil
+}
+
+// DispatchStartStatus is an observation of the authority's latch, not a
+// live-session check. A nonempty receipt denotes durable settlement.
+// Neither this status nor its absence authorizes starting or resuming work.
+type DispatchStartStatus struct {
+	AcceptedAtMS       int64
+	TerminalReceiptRef string
+}
+
+// GetDispatchStartStatus reads the latch bound to start, without admitting a
+// start or consuming a grant. It is intended for the authenticated receiver
+// and reconciler, not callers presenting arbitrary resource keys.
+func (s *Store) GetDispatchStartStatus(ctx context.Context, start DispatchStart) (DispatchStartStatus, error) {
+	stored, status, err := loadDispatchStart(ctx, s.db, start.DispatchID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return DispatchStartStatus{}, ErrNotFound
+	}
+	if err != nil {
+		return DispatchStartStatus{}, err
+	}
+	if stored != start {
+		return DispatchStartStatus{}, ErrDispatchStartConflict
+	}
+	return status, nil
 }
 
 // DispatchCompletionVerifier is supplied by the trusted receiver/reconciler,
@@ -152,13 +177,14 @@ func (s *Store) SettleDispatchStart(ctx context.Context, start DispatchStart, ve
 	if err := ValidateAttemptEpoch(t.Epoch, start.Epoch); err != nil {
 		return Ticket{}, err
 	}
-	stored, settled, err := loadDispatchStart(ctx, tx, start.DispatchID)
+	stored, status, err := loadDispatchStart(ctx, tx, start.DispatchID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Ticket{}, ErrNotCompletable
 	}
 	if err != nil {
 		return Ticket{}, err
 	}
+	settled := status.TerminalReceiptRef
 	if stored != start || (settled != "" && settled != receipt) {
 		return Ticket{}, ErrDispatchStartConflict
 	}
@@ -198,12 +224,15 @@ func validEvidenceRef(ref string) bool {
 	return ref != "" && len(ref) <= 512 && strings.TrimSpace(ref) == ref
 }
 
-func loadDispatchStart(ctx context.Context, tx *sql.Tx, dispatchID string) (DispatchStart, string, error) {
+func loadDispatchStart(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, dispatchID string) (DispatchStart, DispatchStartStatus, error) {
 	var st DispatchStart
-	var receipt string
-	err := tx.QueryRowContext(ctx, `SELECT ticket_id,dispatch_id,epoch,resource_key,worktree_key,terminal_receipt_ref
-		FROM dispatch_starts WHERE dispatch_id=?`, dispatchID).Scan(&st.TicketID, &st.DispatchID, &st.Epoch, &st.ResourceKey, &st.WorktreeKey, &receipt)
-	return st, receipt, err
+	var status DispatchStartStatus
+	err := db.QueryRowContext(ctx, `SELECT ticket_id,dispatch_id,epoch,resource_key,worktree_key,accepted_at_ms,terminal_receipt_ref
+		FROM dispatch_starts WHERE dispatch_id=?`, dispatchID).Scan(&st.TicketID, &st.DispatchID, &st.Epoch, &st.ResourceKey,
+		&st.WorktreeKey, &status.AcceptedAtMS, &status.TerminalReceiptRef)
+	return st, status, err
 }
 
 func hasDispatchStartTx(ctx context.Context, tx *sql.Tx, ticketID string) (bool, error) {

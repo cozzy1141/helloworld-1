@@ -118,6 +118,9 @@ func TestDispatchStartOneFreshAcrossHandlesAndReopen(t *testing.T) {
 	}
 	defer other.Close()
 	start := claimStart(t, s, enqueueTest(t, s, "concurrent-start", 1).Ticket.TicketID, "repo:refs/heads/main", "root:1")
+	if _, err := s.GetDispatchStartStatus(ctx, start); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unstarted status = %v want not found", err)
+	}
 	gate := make(chan struct{})
 	var wg sync.WaitGroup
 	var decisions [12]DispatchStartDecision
@@ -162,12 +165,18 @@ func TestDispatchStartOneFreshAcrossHandlesAndReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.Close()
+	if status, err := reopened.GetDispatchStartStatus(ctx, start); err != nil || status.AcceptedAtMS != reopened.nowMS() || status.TerminalReceiptRef != "" {
+		t.Fatalf("status after reopen: %+v err=%v", status, err)
+	}
 	if d, err := reopened.AcceptDispatchStart(ctx, start); d != (DispatchStartDecision{}) || err != nil {
 		t.Fatalf("durable replay must not launch: %+v err=%v", d, err)
 	}
 	changed := start
 	changed.ResourceKey += "-different"
 	startRejected(t, reopened, changed, ErrDispatchStartConflict)
+	if _, err := reopened.GetDispatchStartStatus(ctx, changed); !errors.Is(err, ErrDispatchStartConflict) {
+		t.Fatalf("read status of conflicting binding: %v", err)
+	}
 }
 
 func TestDispatchStartSerializesWithRecoverStale(t *testing.T) {
@@ -298,6 +307,9 @@ func TestDispatchStartQuarantineAndVerifiedSettlement(t *testing.T) {
 	}
 	if d, err := s.AcceptDispatchStart(ctx, start); d != (DispatchStartDecision{Settled: true}) || err != nil {
 		t.Fatalf("settled replay: %+v err=%v", d, err)
+	}
+	if status, err := s.GetDispatchStartStatus(ctx, start); err != nil || status.TerminalReceiptRef != "receipt:verified-1" {
+		t.Fatalf("status after settlement: %+v err=%v", status, err)
 	}
 	startRejected(t, s, byRef, ErrDispatchNotGrantable)
 	if _, err := s.Resume(ctx, "rollback pause"); err != nil {

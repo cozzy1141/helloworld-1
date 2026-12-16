@@ -5,6 +5,8 @@
   （分支 `fix/attempt-epoch-fencing-v2-20261216`，引入 `eb1db30` 并解与 beta 的冲突，见
   `reports/attempt-epoch-v2-20261216.md`）
 - 范围：`internal/lanequeue` 与 `internal/bridgedb` 的 lane/attempt 模型；不改部署配置
+- 二期候选的 receiver latch、v4 authority、回收与补位协议见
+  [Attempt epoch phase 2](attempt-epoch-fencing-gpt62sol-20261216.md)；下文记录一期基线。
 
 ## 背景与威胁假设
 
