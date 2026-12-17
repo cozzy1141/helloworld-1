@@ -19,7 +19,10 @@ owner APIs. Do not point the pilot at a shared DB with live direct writers.
 Executable DDL and migration checks are in
 [`internal/bridgedb/schema.go`](../internal/bridgedb/schema.go): v1 base,
 v2 mailbox, v3 lane attempt epoch, v4 `source_observations(source PRIMARY KEY,
-revision, observed_at_ms, row_count, fingerprint)`. The credential metadata
+revision, observed_at_ms, row_count, fingerprint)`, v5
+`deploy_canary_results(run_id PRIMARY KEY, observed_at_ms, tag, sha256,
+overall, checks_json, rollback_json, alarm_json)` with bounded JSON checks and
+the owner route `GET/POST /v1/deploy-canary`. The credential metadata
 tables have a separate, forward-only ledger in
 [`internal/credevents/schema.go`](../internal/credevents/schema.go).
 
@@ -33,6 +36,7 @@ tables have a separate, forward-only ledger in
 | Lane inbox: `lane-inbox/<lane>/<seq>-<kind>-<ts>.json` | `lanes(lane_id)`; proposed per-consumer cursor, not a GET side effect | `lane_inbox(lane_id,seq)`, dedupe by stable source identity; retain read/unread separately | File inbox still authoritative. Lane **queue** is separate: `lane_queue(ticket_id)`, audit `events`, legacy SQLite first. |
 | Scheduler: leases, admission, affinity, placement, exec queue | `leases(lease_id)`, `lease_queue`, `affinity`, `placement_pins`, typed/allowlisted `runtime_state(namespace,state_key)`; exec tickets via `lane_queue(queue_kind='exec')` later | `lease_transitions`, structural events; no history row for each poll | Passive file reads for exec queue, leases and affinity. Reaping/claims remain writer duties. |
 | Credentials: broker/keystore and broker audit | Public `cred_capabilities(capability_id)` metadata only | `cred_events` sanitized audit (base schema also has `cred_audit`) | Metadata GET without opening a writer. Live audit DB queries require compatibility opt-in; no credential socket API. |
+| Deploy canary | `deploy_canary_results(run_id)` with four probe verdicts, rollback and alarm | Bounded JSON columns, no credential/transcript bodies | Owner GET/POST `/v1/deploy-canary`; CLI record/list. |
 
 Use stable IDs and source-scoped de-duplication; names are labels except where
 legacy projection identity is defined by them (relay port/provider alias).

@@ -694,11 +694,38 @@ CREATE TABLE source_observations (
 );
 `
 
+// schemaV5 stores one row per completed deploy-canary gate run. JSON columns
+// carry only bounded verdict/rollback/alarm metadata (never credentials), and
+// current deploy canaries no longer overload generic events rows.
+const schemaV5 = `
+CREATE TABLE deploy_canary_results (
+	run_id TEXT PRIMARY KEY,
+	observed_at_ms INTEGER NOT NULL CHECK (observed_at_ms > 0),
+	created_at_ms INTEGER NOT NULL,
+	tag TEXT NOT NULL CHECK (length(tag) BETWEEN 1 AND 256),
+	sha256 TEXT NOT NULL CHECK (length(sha256) = 64),
+	image_before TEXT NOT NULL DEFAULT '',
+	image_after TEXT NOT NULL DEFAULT '',
+	overall TEXT NOT NULL CHECK (overall IN ('pass','fail')),
+	checks_json TEXT NOT NULL CHECK (json_valid(checks_json)),
+	rollback_json TEXT NOT NULL CHECK (json_valid(rollback_json)),
+	alarm_json TEXT NOT NULL CHECK (json_valid(alarm_json)),
+	CHECK (length(run_id) BETWEEN 1 AND 256),
+	CHECK (length(image_before) <= 512),
+	CHECK (length(image_after) <= 512),
+	CHECK (length(checks_json) <= 16384),
+	CHECK (length(rollback_json) <= 16384),
+	CHECK (length(alarm_json) <= 16384)
+);
+CREATE INDEX idx_deploy_canary_observed ON deploy_canary_results(observed_at_ms DESC, run_id DESC);
+`
+
 var migrations = []migration{
 	{Version: 1, Name: "initial_unified_schema", SQL: schemaV1},
 	{Version: 2, Name: "cross_executor_mailbox_v1", SQL: schemaV2},
 	{Version: 3, Name: "lane_queue_attempt_epoch", SQL: schemaV3},
 	{Version: 4, Name: "source_observations", SQL: schemaV4},
+	{Version: 5, Name: "deploy_canary_results", SQL: schemaV5},
 }
 
 const schemaMigrationsSQL = `
