@@ -732,12 +732,125 @@ CREATE INDEX IF NOT EXISTS idx_executor_telemetry_history_observed
 	ON executor_telemetry_history(observed_at_ms);
 `
 
+// schemaV6 expands lanes into the realtime lane ledger truth source and adds
+// the automatic settlement evaluation table. The old lanes state CHECK was too
+// narrow for the ledger state machine, so the table is rebuilt in place while
+// preserving every legacy column/value. Only additive ledger columns are
+// introduced; existing column semantics stay unchanged.
+// Renumbered from V5 to V6 during INFRA2 integration because executor telemetry
+// already owns V5.
+const schemaV6 = `
+DROP INDEX IF EXISTS idx_lanes_external;
+DROP INDEX IF EXISTS idx_lanes_state_updated;
+ALTER TABLE lanes RENAME TO lanes_v4_legacy;
+CREATE TABLE lanes (
+	lane_id TEXT PRIMARY KEY,
+	state TEXT NOT NULL DEFAULT 'queued' CHECK (state IN (
+		'queued','dispatching','running','stalled','blocked','settled','merged','deployed','abandoned',
+		'active','draining','completed','failed','cancelled','unknown'
+	)),
+	external_id TEXT NOT NULL DEFAULT '',
+	source TEXT NOT NULL CHECK (source IN ('bridge','colab-lab','kaggle','modelscope','external')),
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL,
+	metadata_json TEXT NOT NULL DEFAULT '{}',
+	branch TEXT NOT NULL DEFAULT '',
+	marker TEXT NOT NULL DEFAULT '',
+	repo TEXT NOT NULL DEFAULT '',
+	folder TEXT NOT NULL DEFAULT '',
+	model TEXT NOT NULL DEFAULT '',
+	task_class TEXT NOT NULL DEFAULT '',
+	ticket_id TEXT NOT NULL DEFAULT '',
+	dispatch_id TEXT NOT NULL DEFAULT '',
+	session_id TEXT NOT NULL DEFAULT '',
+	transcript_path TEXT NOT NULL DEFAULT '',
+	queued_at INTEGER NOT NULL DEFAULT 0,
+	dispatched_at INTEGER NOT NULL DEFAULT 0,
+	finished_at INTEGER NOT NULL DEFAULT 0,
+	settled_at INTEGER NOT NULL DEFAULT 0,
+	evaluated_at INTEGER NOT NULL DEFAULT 0,
+	lease_expires_at INTEGER NOT NULL DEFAULT 0,
+	heartbeat_bytes INTEGER NOT NULL DEFAULT 0,
+	heartbeat_mtime INTEGER NOT NULL DEFAULT 0,
+	heartbeat_at INTEGER NOT NULL DEFAULT 0,
+	heartbeat_live INTEGER NOT NULL DEFAULT 0,
+	last_progress_at INTEGER NOT NULL DEFAULT 0,
+	context_peak INTEGER NOT NULL DEFAULT 0,
+	checkpoint_count INTEGER NOT NULL DEFAULT 0,
+	head_commit TEXT NOT NULL DEFAULT '',
+	failure_class TEXT NOT NULL DEFAULT '',
+	last_error TEXT NOT NULL DEFAULT '',
+	evidence_json TEXT NOT NULL DEFAULT '{}',
+	CHECK (length(lane_id) BETWEEN 1 AND 128),
+	CHECK (length(external_id) <= 256),
+	CHECK (length(metadata_json) <= 8192),
+	CHECK (length(branch) <= 512),
+	CHECK (length(marker) <= 1024),
+	CHECK (length(repo) <= 2048),
+	CHECK (length(folder) <= 2048),
+	CHECK (length(model) <= 256),
+	CHECK (length(task_class) <= 128),
+	CHECK (length(transcript_path) <= 2048),
+	CHECK (length(head_commit) <= 128),
+	CHECK (length(failure_class) <= 64),
+	CHECK (length(last_error) <= 4096),
+	CHECK (length(evidence_json) <= 8192)
+);
+INSERT INTO lanes(lane_id,state,external_id,source,created_at,updated_at,metadata_json)
+SELECT lane_id,state,external_id,source,created_at,updated_at,metadata_json FROM lanes_v4_legacy;
+DROP TABLE lanes_v4_legacy;
+CREATE INDEX idx_lanes_external ON lanes(source, external_id);
+CREATE INDEX idx_lanes_state_updated ON lanes(state, updated_at);
+CREATE INDEX idx_lanes_updated ON lanes(updated_at);
+CREATE INDEX idx_lanes_transcript ON lanes(transcript_path);
+CREATE INDEX idx_lanes_dispatch ON lanes(dispatch_id);
+CREATE INDEX idx_lanes_ticket ON lanes(ticket_id);
+
+CREATE TABLE lane_evaluations (
+	lane_id TEXT PRIMARY KEY,
+	branch TEXT NOT NULL DEFAULT '',
+	marker TEXT NOT NULL DEFAULT '',
+	head_commit TEXT NOT NULL DEFAULT '',
+	model TEXT NOT NULL DEFAULT '',
+	task_class TEXT NOT NULL DEFAULT '',
+	verdict TEXT NOT NULL DEFAULT 'warn' CHECK (verdict IN ('pass','warn','fail')),
+	score INTEGER NOT NULL DEFAULT 0 CHECK (score BETWEEN 0 AND 100),
+	duration_ms INTEGER NOT NULL DEFAULT 0,
+	transcript_bytes INTEGER NOT NULL DEFAULT 0,
+	transcript_mb REAL NOT NULL DEFAULT 0,
+	context_peak INTEGER NOT NULL DEFAULT 0,
+	checkpoint_count INTEGER NOT NULL DEFAULT 0,
+	test_evidence TEXT NOT NULL DEFAULT '[]',
+	delivery_json TEXT NOT NULL DEFAULT '{}',
+	efficiency_json TEXT NOT NULL DEFAULT '{}',
+	quality_json TEXT NOT NULL DEFAULT '{}',
+	failure_class TEXT NOT NULL DEFAULT 'none',
+	failure_detail TEXT NOT NULL DEFAULT '',
+	conclusion TEXT NOT NULL DEFAULT '',
+	settle_evidence_json TEXT NOT NULL DEFAULT '{}',
+	evaluated_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL,
+	CHECK (length(lane_id) BETWEEN 1 AND 128),
+	CHECK (length(conclusion) <= 1024),
+	CHECK (length(failure_detail) <= 2048),
+	CHECK (length(test_evidence) <= 8192),
+	CHECK (length(delivery_json) <= 8192),
+	CHECK (length(efficiency_json) <= 8192),
+	CHECK (length(quality_json) <= 8192),
+	CHECK (length(settle_evidence_json) <= 16384)
+);
+CREATE INDEX idx_lane_evaluations_verdict ON lane_evaluations(verdict, evaluated_at);
+CREATE INDEX idx_lane_evaluations_model ON lane_evaluations(model, task_class);
+CREATE INDEX idx_lane_evaluations_failure ON lane_evaluations(failure_class, evaluated_at);
+`
+
 var migrations = []migration{
 	{Version: 1, Name: "initial_unified_schema", SQL: schemaV1},
 	{Version: 2, Name: "cross_executor_mailbox_v1", SQL: schemaV2},
 	{Version: 3, Name: "lane_queue_attempt_epoch", SQL: schemaV3},
 	{Version: 4, Name: "source_observations", SQL: schemaV4},
 	{Version: 5, Name: "executor_memory_telemetry", SQL: schemaV5},
+	{Version: 6, Name: "lane_ledger_evaluations", SQL: schemaV6},
 }
 
 const schemaMigrationsSQL = `
