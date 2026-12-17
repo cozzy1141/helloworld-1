@@ -42,8 +42,8 @@ SCRUB_MARKER = "__GITCRED_SCRUB__"
 CRED_ENV = {
     "BRIDGE_CRED_URL": "https://cred.invalid/broker",
     "BRIDGE_CRED_TOKEN": "cbt_placeholder-refresh-not-real-0001",
-    "BRIDGE_CRED_EXPIRES": "2026-12-15T12:00:00Z",
-    "BRIDGE_CRED_MAX_EXPIRES": "2026-12-15T20:00:00Z",
+    "BRIDGE_CRED_EXPIRES": "2099-01-01T12:00:00Z",
+    "BRIDGE_CRED_MAX_EXPIRES": "2099-01-01T20:00:00Z",
     "BRIDGE_CRED_ID": "cap-refresh-1",
     "BRIDGE_CRED_LANE": "lane-refresh",
     "BRIDGE_CRED_LEASE": "lease-refresh",

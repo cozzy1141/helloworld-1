@@ -41,8 +41,8 @@ OK_STDOUT = (
 CRED_ENV = {
     "BRIDGE_CRED_URL": "https://cred.invalid/broker",
     "BRIDGE_CRED_TOKEN": "cbt_placeholder-not-a-real-token-0001",
-    "BRIDGE_CRED_EXPIRES": "2026-12-14T12:00:00Z",
-    "BRIDGE_CRED_MAX_EXPIRES": "2026-12-14T20:00:00Z",
+    "BRIDGE_CRED_EXPIRES": "2099-01-01T12:00:00Z",
+    "BRIDGE_CRED_MAX_EXPIRES": "2099-01-01T20:00:00Z",
     "BRIDGE_CRED_ID": "cap-placeholder-1",
     "BRIDGE_CRED_LANE": "lane-placeholder",
     "BRIDGE_CRED_LEASE": "lease-placeholder",
@@ -487,7 +487,7 @@ class LeaseEnvFileCollectTest(unittest.TestCase):
         first = gc.collect()
         renewed = dict(CRED_ENV)
         renewed["BRIDGE_CRED_TOKEN"] = "cbt_renewed-after-watch-0002"
-        renewed["BRIDGE_CRED_EXPIRES"] = "2026-12-14T13:00:00Z"
+        renewed["BRIDGE_CRED_EXPIRES"] = "2099-01-01T13:00:00Z"
         self._write(renewed)
         second = gc.collect()
         self.assertEqual(first["BRIDGE_CRED_TOKEN"], CRED_ENV["BRIDGE_CRED_TOKEN"])
@@ -619,7 +619,7 @@ class RemoteFragmentTest(unittest.TestCase):
 
     def test_validate_rejects_max_before_expires(self):
         bad = dict(CRED_ENV)
-        bad["BRIDGE_CRED_MAX_EXPIRES"] = "2026-12-14T11:00:00Z"
+        bad["BRIDGE_CRED_MAX_EXPIRES"] = "2099-01-01T11:00:00Z"
         with self.assertRaises(gc.CapabilityUnavailable):
             gc.validate(bad)
 

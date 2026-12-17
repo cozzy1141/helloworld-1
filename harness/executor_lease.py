@@ -3374,7 +3374,12 @@ class LeaseManager:
         # 缺失即 fail-closed（不 allocate、不回退 PAT）。
         if gitcred_capability_enabled(self.cfg):
             try:
-                gitcred_capability.collect()
+                gitcred_capability.ensure_fresh(
+                    bridge_bin=str(
+                        getattr(self.cfg, "bridge_install_path", "") or ""
+                    ),
+                    now=self.now(),
+                )
             except gitcred_capability.CapabilityUnavailable as exc:
                 missing = _capability_error(exc)
                 self._note_gitcred_capability_bootstrap_failure(
@@ -4385,7 +4390,13 @@ class LeaseManager:
             pass
 
     def _inject_gitcred_capability(
-        self, lease_id: str, live: dict, *, backend_name: str = ""
+        self,
+        lease_id: str,
+        live: dict,
+        *,
+        backend_name: str = "",
+        pairs: dict[str, str] | None = None,
+        ensure_fresh_capability: bool = True,
     ) -> bool:
         """capability-only：透传 BRIDGE_CRED_* 七值并 scrub/改 helper（不落盘）。
 
@@ -4402,11 +4413,47 @@ class LeaseManager:
         * 日志/返回只含键名、路径、指纹与 helper 动作，无明文。
         """
         try:
-            pairs = gitcred_capability.collect()
+            if pairs is not None:
+                pairs = gitcred_capability.validate(pairs)
+            elif ensure_fresh_capability:
+                fresh = gitcred_capability.ensure_fresh(
+                    bridge_bin=str(
+                        getattr(self.cfg, "bridge_install_path", "") or ""
+                    ),
+                    now=self.now(),
+                )
+                pairs = fresh["pairs"]
+                if fresh.get("renewed") or fresh.get("updated"):
+                    fields = gitcred_capability.audit_fields(pairs)
+                    fields.update(
+                        {
+                            "lease_id": lease_id,
+                            "renew_action": fresh.get("action"),
+                            "expiry_state": fresh.get("state"),
+                        }
+                    )
+                    event = (
+                        "gitcred_capability_renewed"
+                        if fresh.get("renewed")
+                        else "gitcred_capability_lane_env"
+                    )
+                    gitcred_capability.log_audit(event, fields)
+            else:
+                pairs = gitcred_capability.collect()
         except gitcred_capability.CapabilityUnavailable as exc:
-            self._log_gitcred_capability_failure(
-                lease_id, "gitcred_capability_missing", str(exc)
+            renew_failed = isinstance(exc, gitcred_capability.CapabilityRenewFailed)
+            event = (
+                "gitcred_capability_renew_failed"
+                if renew_failed
+                else "gitcred_capability_missing"
             )
+            self._log_gitcred_capability_failure(lease_id, event, str(exc))
+            if renew_failed:
+                logger.error(
+                    "gitcred_capability_rotation_required lease_id=%s reason=%s",
+                    lease_id,
+                    _redact(str(exc), self.relay_token),
+                )
             self._mark_gitcred_capability_fail_closed(
                 lease_id, _capability_error(exc)
             )
@@ -4785,9 +4832,86 @@ class LeaseManager:
                 backend=backend_name,
             )
             return result
+        # refresh/bootstrap 前先过 capability 新鲜度门：过期/临期先经既有
+        # bridge cred lease renew（失败回退 bootstrap）续期/重签，再跑
+        # install+doctor；失败明确报错并退避，不静默放行到 doctor。
+        try:
+            fresh_cap = gitcred_capability.ensure_fresh(
+                bridge_bin=str(
+                    getattr(self.cfg, "bridge_install_path", "") or ""
+                ),
+                now=now,
+            )
+        except gitcred_capability.CapabilityUnavailable as exc:
+            renew_failed = isinstance(
+                exc, gitcred_capability.CapabilityRenewFailed
+            )
+            event = (
+                "gitcred_capability_renew_failed"
+                if renew_failed
+                else "gitcred_capability_missing"
+            )
+            self._log_gitcred_capability_failure(lease_id, event, str(exc))
+            reason = _redact(str(exc), self.relay_token)
+            if renew_failed:
+                logger.error(
+                    "gitcred_capability_rotation_required lease_id=%s reason=%s",
+                    lease_id,
+                    reason,
+                )
+            error_code = (
+                getattr(exc, "error_code", None)
+                or gitcred_capability.CAPABILITY_MISSING_CODE
+            )
+            action = "renew" if renew_failed else "refresh"
+            old_version = str(doc.get("bridge_version") or "")
+            result.update(
+                action=action,
+                result="failed",
+                reason=reason,
+                error_code=error_code,
+                old_version=old_version,
+                new_version=old_version,
+                attempted=True,
+            )
+            self._audit_cred_refresh(
+                lease_id,
+                action=action,
+                result="failed",
+                reason=reason,
+                old_version=old_version,
+                new_version=old_version,
+                stale_reason="",
+                backend=backend_name,
+                error_code=error_code,
+                attempted=True,
+                injected=False,
+            )
+            return result
+
+        pairs = fresh_cap["pairs"]
+        renewed = bool(fresh_cap.get("renewed") or fresh_cap.get("updated"))
         stale, stale_reason, old_version, needs_restart = self._cred_refresh_stale_state(
             doc, cfg=eff_cfg
         )
+        if renewed:
+            stale = True
+            tag = f"capability_{fresh_cap.get('action') or 'renewed'}"
+            stale_reason = f"{stale_reason},{tag}" if stale_reason else tag
+            fields = gitcred_capability.audit_fields(pairs)
+            fields.update(
+                {
+                    "lease_id": lease_id,
+                    "renew_action": fresh_cap.get("action"),
+                    "expiry_state": fresh_cap.get("state"),
+                }
+            )
+            event = (
+                "lease_cred_capability_renewed"
+                if fresh_cap.get("renewed")
+                else "lease_cred_capability_lane_env"
+            )
+            gitcred_capability.log_audit(event, fields)
         result["old_version"] = old_version
         result["new_version"] = old_version
         result["stale_reason"] = stale_reason
@@ -4817,33 +4941,42 @@ class LeaseManager:
             )
             return result
 
-        try:
-            pairs = gitcred_capability.collect()
-        except gitcred_capability.CapabilityUnavailable as exc:
-            result.update(
-                action="refresh",
-                result="failed",
-                reason=str(exc),
-                error_code=getattr(exc, "error_code", None)
-                or gitcred_capability.CAPABILITY_MISSING_CODE,
-            )
-            self._log_gitcred_capability_failure(
-                lease_id, "gitcred_capability_missing", str(exc)
-            )
-            self._audit_cred_refresh(
-                lease_id,
-                action=result["action"],
-                result=result["result"],
-                reason=result["reason"],
-                old_version=old_version,
-                new_version=old_version,
-                stale_reason=stale_reason,
-                backend=backend_name,
-                error_code=result["error_code"],
-                attempted=True,
-                injected=False,
-            )
-            return result
+        # 续期/重签得到的新七值必须先注入租约 kernel 再跑 install+doctor；
+        # 否则 refresh 脚本里的 doctor 仍读旧过期 env，必然 expiry=expired。
+        if renewed:
+            try:
+                self._inject_gitcred_capability(
+                    lease_id,
+                    live,
+                    backend_name=backend_name,
+                    pairs=pairs,
+                    ensure_fresh_capability=False,
+                )
+                result["injected"] = True
+            except GitCredCapabilityMissing as exc:
+                reason = _redact(str(exc), self.relay_token)
+                result.update(
+                    action="renew",
+                    result="failed",
+                    reason=reason,
+                    error_code=exc.error_code,
+                    old_version=old_version,
+                    new_version=old_version,
+                )
+                self._audit_cred_refresh(
+                    lease_id,
+                    action="renew",
+                    result="failed",
+                    reason=reason,
+                    old_version=old_version,
+                    new_version=old_version,
+                    stale_reason=stale_reason,
+                    backend=backend_name,
+                    error_code=exc.error_code,
+                    attempted=True,
+                    injected=False,
+                )
+                return result
 
         result["token_fp"] = gitcred_capability.token_fingerprint(
             pairs.get("BRIDGE_CRED_TOKEN") or ""
@@ -4926,21 +5059,26 @@ class LeaseManager:
 
         try:
             self._inject_gitcred_capability(
-                lease_id, live, backend_name=backend_name
+                lease_id,
+                live,
+                backend_name=backend_name,
+                pairs=pairs,
+                ensure_fresh_capability=False,
             )
             result["injected"] = True
         except GitCredCapabilityMissing as exc:
+            reason = _redact(str(exc), self.relay_token)
             result.update(
                 action="refresh",
                 result="failed",
-                reason=str(exc),
+                reason=reason,
                 error_code=exc.error_code,
             )
             self._audit_cred_refresh(
                 lease_id,
                 action=result["action"],
                 result=result["result"],
-                reason=str(exc),
+                reason=reason,
                 old_version=old_version,
                 new_version=old_version,
                 stale_reason=stale_reason,
@@ -6231,7 +6369,12 @@ class LeaseManager:
             # 改为复核七值（缺失同样在 allocate 前 fail-closed）。
             if gitcred_capability_enabled(self.cfg):
                 try:
-                    gitcred_capability.collect()
+                    gitcred_capability.ensure_fresh(
+                        bridge_bin=str(
+                            getattr(self.cfg, "bridge_install_path", "") or ""
+                        ),
+                        now=self.now(),
+                    )
                 except gitcred_capability.CapabilityUnavailable as exc:
                     raise _capability_error(exc) from None
             else:
@@ -7786,15 +7929,47 @@ class LeaseManager:
         旧 PAT 预同步路径。
         """
         try:
-            pairs = gitcred_capability.collect()
-        except gitcred_capability.CapabilityUnavailable as exc:
-            self._log_gitcred_capability_failure(
-                lease_id, "gitcred_capability_missing", str(exc)
+            fresh = gitcred_capability.ensure_fresh(
+                bridge_bin=str(
+                    getattr(self.cfg, "bridge_install_path", "") or ""
+                ),
+                now=self.now(),
             )
+            pairs = fresh["pairs"]
+            if fresh.get("renewed") or fresh.get("updated"):
+                fields = gitcred_capability.audit_fields(pairs)
+                fields.update(
+                    {
+                        "lease_id": lease_id,
+                        "renew_action": fresh.get("action"),
+                        "expiry_state": fresh.get("state"),
+                    }
+                )
+                event = (
+                    "gitcred_capability_renewed"
+                    if fresh.get("renewed")
+                    else "gitcred_capability_lane_env"
+                )
+                gitcred_capability.log_audit(event, fields)
+        except gitcred_capability.CapabilityUnavailable as exc:
+            renew_failed = isinstance(
+                exc, gitcred_capability.CapabilityRenewFailed
+            )
+            event = (
+                "gitcred_capability_renew_failed"
+                if renew_failed
+                else "gitcred_capability_missing"
+            )
+            self._log_gitcred_capability_failure(lease_id, event, str(exc))
             self._scrub_gitcred_after_capability_failure(
                 lease_id, live, backend_name
             )
-            return False, "capability_missing:" + _redact(str(exc))
+            prefix = (
+                "capability_renew_failed:"
+                if renew_failed
+                else "capability_missing:"
+            )
+            return False, prefix + _redact(str(exc), self.relay_token)
         kernel_id = str(live.get("kernel_id") or "")
         if not kernel_id:
             self._log_gitcred_capability_failure(

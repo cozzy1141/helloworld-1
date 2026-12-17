@@ -29,8 +29,11 @@ import json
 import logging
 import os
 import re
+import shutil
+import subprocess
+import threading
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -96,6 +99,29 @@ STALE_HELPER_PREFIXES = ("store --file=",)
 #: 稳定错误码：admin 层原样返回给调用方（不回退 PAT）。
 CAPABILITY_MISSING_CODE = "git_credentials_capability_missing"
 CAPABILITY_INVALID_CODE = "git_credentials_capability_invalid"
+CAPABILITY_RENEW_FAILED_CODE = "git_credentials_capability_renew_failed"
+
+#: refresh/bootstrap 前 capability 新鲜度门限：临期/过期触发续期或重签。
+RENEW_MARGIN_S = 300.0
+#: 同一 capability 续期/重签失败后的退避窗口，避免全池同时 fail-closed 风暴。
+RENEW_FAILURE_BACKOFF_S = 30.0
+RENEW_SUBPROCESS_TIMEOUT_S = 45
+#: 既有 bridge cred-lease 声明文件/开关（不新增配置源）。
+LEASE_SPEC_ENVS = ("BRIDGE_CRED_DECLARATION_FILE", "BRIDGE_CRED_LEASE_SPEC")
+LEASE_BOOTSTRAP_ENV = "BRIDGE_CRED_LEASE_BOOTSTRAP"
+
+#: 脱敏任何已知/未知 token 形态（只留标记，绝不进入日志/异常）。
+_TOKEN_VALUE_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:"
+    r"cb[tak]_[A-Za-z0-9_-]{4,}"
+    r"|gh[pousr]_[A-Za-z0-9]{8,}"
+    r"|github_pat_[A-Za-z0-9_]{8,}"
+    r"|ya29\.[A-Za-z0-9._-]{4,}"
+    r"|sk-[A-Za-z0-9_-]{4,}"
+    r")"
+)
+_RENEW_BACKOFF_LOCK = threading.RLock()
+_RENEW_BACKOFF: dict[str, tuple[float, str]] = {}
 
 
 class CapabilityUnavailable(RuntimeError):
@@ -108,6 +134,14 @@ class CapabilityUnavailable(RuntimeError):
         super().__init__(message)
         self.error_code = error_code
         self.missing: tuple[str, ...] = ()
+
+
+class CapabilityRenewFailed(CapabilityUnavailable):
+    """capability 已过期/临期，且既有 renew/bootstrap 通路续期/重签失败。"""
+
+    def __init__(self, message: str, *, reason: str = "") -> None:
+        super().__init__(message, CAPABILITY_RENEW_FAILED_CODE)
+        self.reason = reason or message
 
 
 def enabled(cfg: Any = None, environ: Mapping[str, str] | None = None) -> bool:
@@ -292,19 +326,44 @@ def _read_lease_env(env: Mapping[str, str]) -> tuple[dict[str, str], list[str]]:
     return {}, errors
 
 
-def collect(environ: Mapping[str, str] | None = None) -> dict[str, str]:
-    """取七值并校验；进程 env 不全时 fresh 读 lane.env 补齐。
+def _newer_capability_file(
+    loaded: Mapping[str, str], process_pairs: Mapping[str, str]
+) -> bool:
+    """lane.env 七值完整且 EXPIRES 严格晚于进程 env 时才覆盖静态 dispatch env。
 
-    进程 env 已齐全时行为不变（不读文件）。缺任一值时按显式
-    ``BRIDGE_CRED_LEASE_ENV_FILE`` → 默认租约宿主路径读取，进程 env 的非空值
-    优先于文件。文件不存在/不可读则 fail-closed（``CapabilityUnavailable``），
-    绝不回退 PAT。每次调用都重新读文件，控制面续租写出的新 token 立即生效。
+    进程 env 通常是 bridge dispatch 时注入的旧快照；控制面 cred-lease watch
+    续期后会更新 lane.env。若只比较“进程 env 是否齐全”，旧快照会永远遮蔽
+    续期结果。仅比较 EXPIRES，避免用陈旧/不完整文件覆盖更新的进程 env。
+    """
+    if not all(str(loaded.get(k) or "").strip() for k in CAPABILITY_KEYS):
+        return False
+    try:
+        loaded_exp = _parse_rfc3339(
+            "BRIDGE_CRED_EXPIRES", str(loaded.get("BRIDGE_CRED_EXPIRES") or "")
+        )
+        process_exp = _parse_rfc3339(
+            "BRIDGE_CRED_EXPIRES", str(process_pairs.get("BRIDGE_CRED_EXPIRES") or "")
+        )
+    except CapabilityUnavailable:
+        return False
+    return loaded_exp > process_exp
+
+
+def collect(environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    """取七值并校验；fresh 读 lane.env 补齐/接续控制面续期。
+
+    * 进程 env 不全时：按显式 ``BRIDGE_CRED_LEASE_ENV_FILE`` → 默认租约宿主
+      路径读取，进程 env 的非空值优先于文件；文件不存在/不可读则 fail-closed。
+    * 进程 env 齐全时：仍 fresh 读 lane.env；只有当 lane.env 七值完整且 EXPIRES
+      晚于进程 env 时才采用文件值（控制面 watch 续期覆盖静态 dispatch env），
+      否则进程 env 优先。
+    * 每次调用都重新读文件，不缓存；绝不回退 PAT。
     """
     env = os.environ if environ is None else environ
     pairs = {k: str(env.get(k) or "") for k in CAPABILITY_KEYS}
     missing = [k for k in CAPABILITY_KEYS if not pairs[k].strip()]
+    loaded, errors = _read_lease_env(env)
     if missing:
-        loaded, errors = _read_lease_env(env)
         if not loaded and errors:
             exc = CapabilityUnavailable(
                 "git 凭据 capability 缺失（按 capability-only 契约 fail-closed，"
@@ -320,6 +379,8 @@ def collect(environ: Mapping[str, str] | None = None) -> dict[str, str]:
             if value:
                 merged[key] = value
         pairs = merged
+    elif loaded and _newer_capability_file(loaded, pairs):
+        pairs = {k: str(loaded.get(k) or "") for k in CAPABILITY_KEYS}
     return validate({k: pairs.get(k, "") for k in CAPABILITY_KEYS})
 
 
@@ -540,6 +601,447 @@ print("__CRED_REFRESH__ " + json.dumps(_report, sort_keys=True, default=str), fl
     )
 
 
+
+
+def _expiry_datetime(pairs: Mapping[str, str]) -> datetime:
+    return _parse_rfc3339(
+        "BRIDGE_CRED_EXPIRES", str(pairs.get("BRIDGE_CRED_EXPIRES") or "")
+    )
+
+
+def _coerce_now(now: datetime | float | int | None = None) -> datetime:
+    if now is None:
+        return datetime.now(timezone.utc)
+    if isinstance(now, datetime):
+        parsed = now
+    elif isinstance(now, (int, float)):
+        parsed = datetime.fromtimestamp(float(now), tz=timezone.utc)
+    else:
+        return datetime.now(timezone.utc)
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def freshness(
+    pairs: Mapping[str, str],
+    *,
+    now: datetime | float | int | None = None,
+    margin_s: float = RENEW_MARGIN_S,
+) -> str:
+    """返回 ``fresh`` / ``near_expiry`` / ``expired``（非法时间按 expired 处理）。"""
+    try:
+        expires = _expiry_datetime(pairs).astimezone(timezone.utc)
+    except CapabilityUnavailable:
+        return "expired"
+    current = _coerce_now(now)
+    if current >= expires:
+        return "expired"
+    margin = timedelta(seconds=max(0.0, float(margin_s)))
+    if expires - current <= margin:
+        return "near_expiry"
+    return "fresh"
+
+
+def _redact_text(text: Any, secrets: tuple[str, ...] | list[str] = ()) -> str:
+    out = str(text or "")
+    for secret in sorted(
+        {str(s) for s in secrets if s and len(str(s)) >= 4},
+        key=len,
+        reverse=True,
+    ):
+        out = out.replace(secret, "[REDACTED]")
+    out = _TOKEN_VALUE_RE.sub("[REDACTED]", out)
+    return out[:400]
+
+
+def _renew_backoff_key(env: Mapping[str, str], pairs: Mapping[str, str]) -> str:
+    for key in ("BRIDGE_CRED_ID", "BRIDGE_CRED_LEASE", "BRIDGE_CRED_LANE"):
+        value = str(pairs.get(key) or env.get(key) or "").strip()
+        if value:
+            return f"{key}:{value}"
+    return "default"
+
+
+def reset_renew_backoff() -> None:
+    """测试辅助：清空续期失败退避表。"""
+    with _RENEW_BACKOFF_LOCK:
+        _RENEW_BACKOFF.clear()
+
+
+def _resolve_bridge_bin(bridge_bin: str = "") -> str:
+    candidate = str(bridge_bin or "").strip()
+    if candidate:
+        return candidate
+    found = shutil.which("bridge")
+    if found:
+        return found
+    default = "/usr/local/bin/bridge"
+    return default if os.path.isfile(default) else "bridge"
+
+
+def _bridge_child_env(
+    env: Mapping[str, str], pairs: Mapping[str, str]
+) -> dict[str, str]:
+    """子进程环境：继承父 env，透传映射，七值以当前 pairs 为准（token 不进 argv）。"""
+    child = dict(os.environ)
+    for key, value in env.items():
+        if isinstance(key, str) and isinstance(value, str):
+            child[key] = value
+    for key in CAPABILITY_KEYS:
+        value = str(pairs.get(key) or "").strip()
+        if value:
+            child[key] = value
+    # 既有 bridge CLI 默认关闭 lease 子命令；若调用方未显式关闭则启用。
+    if LEASE_BOOTSTRAP_ENV not in child:
+        child[LEASE_BOOTSTRAP_ENV] = "1"
+    return child
+
+
+def _run_bridge_cli(
+    argv: list[str],
+    *,
+    env: Mapping[str, str],
+    timeout: int = RENEW_SUBPROCESS_TIMEOUT_S,
+) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            argv,
+            env=dict(env),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except FileNotFoundError:
+        raise CapabilityRenewFailed(
+            f"bridge CLI 不存在：{argv[0]}", reason="bridge_cli_missing"
+        ) from None
+    except subprocess.TimeoutExpired:
+        raise CapabilityRenewFailed(
+            f"bridge CLI 超时（{timeout}s）：{argv[1:4]}",
+            reason="bridge_cli_timeout",
+        ) from None
+    except OSError as exc:
+        raise CapabilityRenewFailed(
+            f"bridge CLI 执行失败：{type(exc).__name__}",
+            reason=f"bridge_cli_oserror:{type(exc).__name__}",
+        ) from None
+    return int(proc.returncode), proc.stdout or "", proc.stderr or ""
+
+
+def _parse_renew_json(stdout: str) -> dict[str, Any] | None:
+    for raw_line in reversed(str(stdout or "").splitlines()):
+        line = raw_line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            data = json.loads(line)
+        except (ValueError, TypeError):
+            continue
+        if isinstance(data, dict) and (
+            "expires_at" in data or "expires" in data or "max_expires_at" in data
+        ):
+            return data
+    # 兼容既有 bridge 的人类可读行（如 renew_count=.. expires_at=..）。
+    expires_match = re.search(r"expires_at=([0-9TZ:+\-.]+)", str(stdout or ""))
+    if expires_match:
+        data: dict[str, Any] = {"expires_at": expires_match.group(1)}
+        max_match = re.search(
+            r"max_expires_at=([0-9TZ:+\-.]+)", str(stdout or "")
+        )
+        if max_match:
+            data["max_expires_at"] = max_match.group(1)
+        return data
+    return None
+
+
+def _parse_rfc3339_failure(exc: BaseException) -> CapabilityRenewFailed:
+    return CapabilityRenewFailed(str(exc), reason=str(exc))
+
+
+def _renew_via_cli(
+    bridge: str,
+    env: Mapping[str, str],
+    pairs: Mapping[str, str],
+) -> dict[str, str]:
+    lease = str(pairs.get("BRIDGE_CRED_LEASE") or "").strip()
+    lane = str(pairs.get("BRIDGE_CRED_LANE") or "").strip()
+    if not lease or not lane:
+        raise CapabilityRenewFailed(
+            "renew 缺少 BRIDGE_CRED_LEASE/BRIDGE_CRED_LANE",
+            reason="renew_binding_missing",
+        )
+    argv = [
+        bridge,
+        "cred",
+        "lease",
+        "renew",
+        "-lease",
+        lease,
+        "-lane",
+        lane,
+    ]
+    rc, stdout, stderr = _run_bridge_cli(argv, env=env)
+    redacted = _redact_text(
+        stderr or stdout or "renew failed",
+        (str(pairs.get("BRIDGE_CRED_TOKEN") or ""),),
+    )
+    if rc != 0:
+        raise CapabilityRenewFailed(
+            f"renew rc={rc}: {redacted}", reason=f"renew_failed_rc={rc}"
+        )
+    data = _parse_renew_json(stdout)
+    if data is None:
+        raise CapabilityRenewFailed(
+            "renew stdout 缺少 expires_at JSON", reason="renew_missing_expires"
+        )
+    expires = str(data.get("expires_at") or data.get("expires") or "").strip()
+    if not expires:
+        raise CapabilityRenewFailed(
+            "renew 响应缺少 expires_at", reason="renew_missing_expires"
+        )
+    updated = dict(pairs)
+    updated["BRIDGE_CRED_EXPIRES"] = expires
+    max_expires = str(
+        data.get("max_expires_at") or data.get("max_expires") or ""
+    ).strip()
+    if max_expires:
+        updated["BRIDGE_CRED_MAX_EXPIRES"] = max_expires
+    cap_id = str(
+        data.get("capability_id") or data.get("id") or ""
+    ).strip()
+    if cap_id:
+        updated["BRIDGE_CRED_ID"] = cap_id
+    token = str(data.get("token") or "").strip()
+    if token:
+        updated["BRIDGE_CRED_TOKEN"] = token
+    url = str(data.get("url") or "").strip()
+    if url:
+        updated["BRIDGE_CRED_URL"] = url
+    try:
+        return validate(updated)
+    except CapabilityUnavailable as exc:
+        raise _parse_rfc3339_failure(exc) from None
+
+
+def _declaration_spec(env: Mapping[str, str]) -> tuple[Path | None, str]:
+    for key in LEASE_SPEC_ENVS:
+        raw = str(env.get(key) or "").strip()
+        if not raw:
+            continue
+        path = Path(raw).expanduser()
+        if path.is_file():
+            return path, ""
+        return None, f"declaration_file_missing ({key}: {path.name})"
+    return None, "declaration_file_missing"
+
+
+def _parse_print_env(stdout: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for raw_line in str(stdout or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("{") or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].lstrip()
+        key, sep, value = line.partition("=")
+        key = key.strip()
+        if not sep or key not in CAPABILITY_KEYS:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        if value:
+            out[key] = value
+    return out
+
+
+def _bootstrap_via_cli(
+    bridge: str,
+    env: Mapping[str, str],
+    pairs: Mapping[str, str],
+) -> dict[str, str]:
+    spec_path, spec_error = _declaration_spec(env)
+    if spec_path is None:
+        raise CapabilityRenewFailed(
+            f"bootstrap: {spec_error}", reason=f"bootstrap_{spec_error}"
+        )
+    cred_url = resolve_cred_url(
+        env, url=str(pairs.get("BRIDGE_CRED_URL") or "")
+    )
+    argv = [
+        bridge,
+        "cred",
+        "lease",
+        "bootstrap",
+        "-spec",
+        str(spec_path),
+        "-broker-url",
+        cred_url,
+        "-print-env",
+    ]
+    rc, stdout, stderr = _run_bridge_cli(argv, env=env)
+    redacted = _redact_text(
+        stderr or stdout or "bootstrap failed",
+        (str(pairs.get("BRIDGE_CRED_TOKEN") or ""),),
+    )
+    if rc != 0:
+        raise CapabilityRenewFailed(
+            f"bootstrap rc={rc}: {redacted}",
+            reason=f"bootstrap_failed_rc={rc}",
+        )
+    new_pairs = _parse_print_env(stdout)
+    missing = [
+        k
+        for k in CAPABILITY_KEYS
+        if not str(new_pairs.get(k) or "").strip()
+    ]
+    if missing:
+        raise CapabilityRenewFailed(
+            "bootstrap print-env 缺少 " + ", ".join(missing),
+            reason="bootstrap_missing_keys",
+        )
+    try:
+        return validate(new_pairs)
+    except CapabilityUnavailable as exc:
+        raise _parse_rfc3339_failure(exc) from None
+
+
+def _renew_failure_message(
+    state: str,
+    pairs: Mapping[str, str],
+    details: list[str],
+) -> str:
+    detail = _redact_text("; ".join(details))
+    expires = str(pairs.get("BRIDGE_CRED_EXPIRES") or "")
+    return (
+        f"git 凭据 capability {state}（expires={expires}），"
+        "既有 renew/重签失败，需要控制面轮换/新租约并更新 lane.env："
+        + (detail or "unknown")
+    )
+
+
+def ensure_fresh(
+    environ: Mapping[str, str] | None = None,
+    *,
+    bridge_bin: str = "",
+    now: datetime | float | int | None = None,
+    margin_s: float = RENEW_MARGIN_S,
+    backoff_s: float = RENEW_FAILURE_BACKOFF_S,
+) -> dict[str, Any]:
+    """refresh/bootstrap 前的 capability 新鲜度门：过期/临期先续期或重签七值。
+
+    * fresh：不调用任何 bridge CLI；若 lane.env 比进程 env 更新则采用并更新
+      进程 env（``action="lane_env"``）。
+    * near_expiry / expired：复用既有 ``bridge cred lease renew``；失败时若
+      存在既有 declaration spec 则回退 ``bridge cred lease bootstrap`` 重新
+      签发七值；仍失败或退避窗口内则抛 ``CapabilityRenewFailed``（明确脱敏
+      reason，不静默 drain 全池）。
+    * 成功：返回新七值并更新 ``os.environ``（生产进程 env），供后续注入与
+      doctor 使用；token 只经 env 传给子进程，绝不进入 argv/日志。
+    """
+    env = os.environ if environ is None else environ
+    process_pairs = {k: str(env.get(k) or "") for k in CAPABILITY_KEYS}
+    pairs = collect(env)
+    lane_env_changed = pairs != process_pairs
+    current = _coerce_now(now)
+    state = freshness(pairs, now=current, margin_s=margin_s)
+    result: dict[str, Any] = {
+        "pairs": pairs,
+        "action": "lane_env" if lane_env_changed else "none",
+        "renewed": False,
+        "updated": lane_env_changed,
+        "state": state,
+        "expires": pairs.get("BRIDGE_CRED_EXPIRES", ""),
+    }
+    if state == "fresh":
+        if lane_env_changed and (env is os.environ or environ is None):
+            os.environ.update(pairs)
+        return result
+
+    key = _renew_backoff_key(env, pairs)
+    secrets = tuple(
+        str(v)
+        for k, v in pairs.items()
+        if k != "BRIDGE_CRED_URL" and str(v or "")
+    )
+    with _RENEW_BACKOFF_LOCK:
+        entry = _RENEW_BACKOFF.get(key)
+        if entry and current.timestamp() < entry[0]:
+            retry_in = max(1, int(round(entry[0] - current.timestamp())))
+            reason = entry[1]
+            msg = (
+                f"git 凭据 capability {state}，续期/重签退避中"
+                f"（retry_in={retry_in}s）：{_redact_text(reason, secrets)}"
+            )
+            raise CapabilityRenewFailed(msg, reason=msg)
+
+    bridge = _resolve_bridge_bin(bridge_bin)
+    child_env = _bridge_child_env(env, pairs)
+    details: list[str] = []
+    new_pairs: dict[str, str] | None = None
+    action = ""
+    try:
+        renewed = _renew_via_cli(bridge, child_env, pairs)
+        renewed_state = freshness(renewed, now=current, margin_s=margin_s)
+        if renewed_state != "fresh":
+            raise CapabilityRenewFailed(
+                f"renew 后仍 {renewed_state}（expires="
+                f"{renewed.get('BRIDGE_CRED_EXPIRES', '')}）",
+                reason=f"renew_not_fresh_{renewed_state}",
+            )
+        new_pairs = renewed
+        action = "renew"
+    except CapabilityUnavailable as exc:
+        details.append(_redact_text(str(exc), secrets))
+
+    if new_pairs is None:
+        try:
+            bootstrapped = _bootstrap_via_cli(bridge, child_env, pairs)
+            boot_state = freshness(bootstrapped, now=current, margin_s=margin_s)
+            if boot_state != "fresh":
+                raise CapabilityRenewFailed(
+                    f"bootstrap 后仍 {boot_state}（expires="
+                    f"{bootstrapped.get('BRIDGE_CRED_EXPIRES', '')}）",
+                    reason=f"bootstrap_not_fresh_{boot_state}",
+                )
+            new_pairs = bootstrapped
+            action = "bootstrap"
+        except CapabilityUnavailable as exc:
+            details.append(_redact_text(str(exc), secrets))
+
+    if new_pairs is None:
+        reason = _redact_text(
+            _renew_failure_message(state, pairs, details), secrets
+        )
+        with _RENEW_BACKOFF_LOCK:
+            _RENEW_BACKOFF[key] = (
+                current.timestamp() + max(0.0, float(backoff_s)),
+                reason,
+            )
+        raise CapabilityRenewFailed(reason, reason=reason)
+
+    validated = validate(new_pairs)
+    with _RENEW_BACKOFF_LOCK:
+        _RENEW_BACKOFF.pop(key, None)
+    target = os.environ if environ is None else environ
+    if target is os.environ or isinstance(target, dict):
+        try:
+            target.update(validated)
+        except Exception:  # noqa: BLE001 — 映射不可写不影响返回
+            pass
+    result.update(
+        {
+            "pairs": validated,
+            "action": action,
+            "renewed": True,
+            "updated": True,
+            "state": "fresh",
+            "expires": validated.get("BRIDGE_CRED_EXPIRES", ""),
+        }
+    )
+    return result
 
 
 def log_audit(event: str, fields: Mapping[str, Any]) -> None:
