@@ -53,6 +53,7 @@ from typing import Any
 
 import config
 import executor_loader
+import executor_telemetry
 import gitcred_capability
 import logging_setup
 import okx_hygiene
@@ -3232,8 +3233,14 @@ class LeaseManager:
                 health_ok = not row.get("degraded") and int(row.get("probe_failures") or 0) == 0
             sessions_active: int | None = None
             sessions_max: int | None = None
-            load: Any = None
-            mem_pct: Any = None
+            # 执行端遥测（对齐 bridge internal/telemetry）：优先读 /v1/health
+            # 嵌套 telemetry（raw memory + captured_at_ms/source），旧扁平报文
+            # 退回 legacy。缺失字段保持 None/null（绝不伪造 0）；显式 0 保留。
+            snapshot = executor_telemetry.parse_health_telemetry(
+                str(row.get("backend") or ""), doc if isinstance(doc, dict) else None
+            )
+            load: Any = snapshot.get("load1")
+            mem_pct: Any = executor_telemetry.derive_mem_pct(snapshot)
             if isinstance(doc, dict):
                 if parse_health_sessions is not None:
                     try:
@@ -3244,8 +3251,18 @@ class LeaseManager:
                     sessions_max = self._provider_positive_int(doc.get(key))
                     if sessions_max is not None:
                         break
-                load = doc.get("load1")
-                mem_pct = doc.get("mem_pct")
+                if mem_pct is None:
+                    raw_mem_pct = doc.get("mem_pct")
+                    if (
+                        raw_mem_pct is not None
+                        and not isinstance(raw_mem_pct, bool)
+                    ):
+                        try:
+                            parsed_mem_pct = float(raw_mem_pct)
+                        except (TypeError, ValueError):
+                            parsed_mem_pct = None
+                        if parsed_mem_pct is not None and math.isfinite(parsed_mem_pct):
+                            mem_pct = parsed_mem_pct
             if sessions_max is None:
                 sessions_max = cfg_max
             expires_at = int(row.get("expires_at") or 0)
@@ -3269,6 +3286,9 @@ class LeaseManager:
                 backend["load"] = load
             if mem_pct is not None:
                 backend["mem_pct"] = mem_pct
+            # 可选遥测快照扩展（读侧按 captured_at_ms 评估 stale，不持久化
+            # stale 布尔；bridge 解析忽略未知字段，向后兼容）。
+            backend["telemetry"] = snapshot
             backends.append(backend)
         return backends
 
