@@ -247,6 +247,25 @@ func EnsureGitConfig(path string) error {
 	return f.Close()
 }
 
+// InstallCredentialHelperRewrite ensures gitconfigPath selects the capability
+// credential helper and does not retain a staged credential store. Existing
+// accepted spellings are preserved; it never writes a credential.
+func InstallCredentialHelperRewrite(gitconfigPath string) error {
+	if err := EnsureGitConfig(gitconfigPath); err != nil {
+		return err
+	}
+	const key = "credential.helper"
+	if ok, _ := gitHelperOK(gitConfigValues(gitconfigPath, key)); !ok {
+		if err := gitConfigSet(gitconfigPath, "--replace-all", key, "!"+HelperName); err != nil {
+			return err
+		}
+	}
+	if ok, detail := gitHelperOK(gitConfigValues(gitconfigPath, key)); !ok {
+		return fmt.Errorf("credtools: credential helper rewrite failed: %s", detail)
+	}
+	return nil
+}
+
 // InstallBrokerRemoteRewrite bootstraps and verifies GitHub and CNB insteadOf
 // rules in gitconfigPath. It never writes a credential.
 func InstallBrokerRemoteRewrite(gitconfigPath, brokerURL string) error {
