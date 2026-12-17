@@ -365,3 +365,51 @@ func TestManifestReadAndValidationFromSchemaShape(t *testing.T) {
 		t.Fatalf("manifest mismatch: %+v", got)
 	}
 }
+
+func TestRelayConstraintViolationStopsBeforeAnyMutation(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	mb := newMock()
+	mb.current.Relay.User = "0:0"
+	_, err := Run(sampleManifest(t), mb, Options{StatePath: statePath})
+	if err == nil {
+		t.Fatal("expected relay constraint rejection")
+	}
+	if len(mb.ops) != 0 {
+		t.Fatalf("relay constraint violation must not mutate backend: %v", mb.ops)
+	}
+	if _, statErr := os.Stat(statePath); !os.IsNotExist(statErr) {
+		t.Fatalf("relay constraint violation wrote state: %v", statErr)
+	}
+}
+
+func TestManifestRejectsWrongVersionAndUnknownFields(t *testing.T) {
+	dir := t.TempDir()
+	raw, err := json.Marshal(sampleManifest(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		t.Fatal(err)
+	}
+	obj["version"] = 2
+	badVersion, _ := json.Marshal(obj)
+	path := filepath.Join(dir, "v2.json")
+	if err := os.WriteFile(path, badVersion, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadManifest(path); err == nil {
+		t.Fatal("version=2 manifest accepted")
+	}
+	obj["version"] = 1
+	obj["extra_field"] = true
+	extra, _ := json.Marshal(obj)
+	extraPath := filepath.Join(dir, "extra.json")
+	if err := os.WriteFile(extraPath, extra, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadManifest(extraPath); err == nil {
+		t.Fatal("unknown field manifest accepted")
+	}
+}
