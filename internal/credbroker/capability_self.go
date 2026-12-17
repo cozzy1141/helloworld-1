@@ -113,6 +113,7 @@ func capabilitySelfToken(r *http.Request) string {
 func (s *Server) handleCapabilitySelf(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
+		w.Header().Set("Cache-Control", "no-store")
 		http.Error(w, "GET only", http.StatusMethodNotAllowed)
 		return
 	}

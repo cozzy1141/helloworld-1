@@ -318,3 +318,89 @@ func TestCapabilitySelfAIKeyViaXAPIKeyNoStoreNoSecrets(t *testing.T) {
 		t.Fatalf("Basic response leaks token/hash: %s", body)
 	}
 }
+
+func TestCapabilitySelfContractRepoRefAllowDeleteNoSecrets(t *testing.T) {
+	store := newTestStore(t)
+	const repo = "stickland1101/bridge.git"
+	wantAllow := []string{"refs/heads/fix/*", "refs/heads/feat/*"}
+	tok, cap := issue(t, store, IssueInput{
+		Trace: "tr-self-delete", Lane: "lane-delete", Lease: "lease-delete",
+		Repo: repo, TTL: time.Hour,
+		Grants: []Grant{{
+			Entry: "git/test", Ops: []string{OpFetch, OpPush},
+			RefAllow: wantAllow,
+			RefDeny:  []string{"refs/heads/main"},
+			Delete:   true,
+		}},
+	})
+	srv := capabilitySelfServer(t, store)
+
+	for _, path := range []string{
+		"/v1/capability/self",
+		DataPathPrefix + "/v1/capability/self",
+	} {
+		code, body := capabilitySelfGet(t, srv.URL+path, "Bearer "+tok)
+		if code != http.StatusOK {
+			t.Fatalf("%s = %d %s, want 200", path, code, body)
+		}
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(body), &raw); err != nil {
+			t.Fatalf("%s decode raw: %v (%s)", path, err, body)
+		}
+		if _, leaked := raw["token_sha256"]; leaked {
+			t.Fatalf("%s exposes token_sha256: %s", path, body)
+		}
+		if _, leaked := raw["token"]; leaked {
+			t.Fatalf("%s exposes token: %s", path, body)
+		}
+		var resp capabilitySelfResponse
+		if err := json.Unmarshal([]byte(body), &resp); err != nil {
+			t.Fatalf("%s decode: %v (%s)", path, err, body)
+		}
+		if resp.Repo != repo {
+			t.Fatalf("%s repo = %q, want %q", path, resp.Repo, repo)
+		}
+		if len(resp.Grants) != 1 {
+			t.Fatalf("%s grants = %+v, want 1", path, resp.Grants)
+		}
+		g := resp.Grants[0]
+		if !g.Delete {
+			t.Fatalf("%s delete grant not surfaced: %+v", path, g)
+		}
+		if len(g.RefAllow) != len(wantAllow) {
+			t.Fatalf("%s ref_allow = %v, want %v", path, g.RefAllow, wantAllow)
+		}
+		for i := range wantAllow {
+			if g.RefAllow[i] != wantAllow[i] {
+				t.Fatalf("%s ref_allow = %v, want %v", path, g.RefAllow, wantAllow)
+			}
+		}
+		for _, forbidden := range []string{
+			tok, cap.TokenSHA256, "token_sha256",
+			capabilitySelfSecretSentinel, "CAPABILITY_SELF_UPSTREAM_SECRET",
+		} {
+			if strings.Contains(body, forbidden) {
+				t.Fatalf("%s body leaks %q: %s", path, forbidden, body)
+			}
+		}
+	}
+
+	// A rejected method is still a response from this endpoint and must not be
+	// cacheable, just like success and auth denials.
+	req, err := http.NewRequest(http.MethodPost, srv.URL+"/v1/capability/self", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /v1/capability/self = %d, want 405", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("405 Cache-Control = %q, want no-store", got)
+	}
+}
