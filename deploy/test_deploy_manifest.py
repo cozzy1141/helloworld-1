@@ -196,6 +196,34 @@ class DeployManifestTests(unittest.TestCase):
         self.assertEqual(comp["version"], "lease-v1")
         self.assertEqual(comp["sha256"], DM.hash_path(lease))
 
+    def test_present_artifact_missing_version_is_unknown(self):
+        obs = make_observe_dir(self.root, present=["local_bin"])
+        os.unlink(os.path.join(obs, "local_bin.version"))
+        m = DM.build_manifest(
+            release_id="rel-nover-01",
+            created_at="2026-12-18T00:00:00Z",
+            observe_dir=obs,
+        )
+        comp = m["components"]["local_bin"]
+        self.assertEqual(comp["sha256"], sha_bytes(b"local_bin-bytes"))
+        self.assertEqual(comp["version"], "UNKNOWN")
+        self.assertEqual(DM.overall_status(m), "UNKNOWN")
+
+    def test_all_missing_emits_manifest_with_unknowns(self):
+        obs = make_observe_dir(self.root, present=[])
+        out = os.path.join(self.root, "manifest.json")
+        proc = self.run_cli([
+            "--observe-dir", obs, "--release-id", "rel-empty-01",
+            "--created-at", "2026-12-18T00:00:00Z", "--out", out,
+        ])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        with open(out, encoding="utf-8") as fh:
+            m = json.load(fh)
+        self.assertEqual(DM.overall_status(m), "UNKNOWN")
+        for name in COMPONENTS:
+            self.assertEqual(m["components"][name]["sha256"], "UNKNOWN")
+        self.assertNotIn("PASS", json.dumps(m))
+
     def test_cli_stdout_json_without_out_file(self):
         obs = make_observe_dir(self.root)
         proc = self.run_cli([
