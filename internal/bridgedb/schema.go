@@ -706,7 +706,7 @@ CREATE TABLE deploy_canary_results (
 	sha256 TEXT NOT NULL CHECK (length(sha256) = 64),
 	image_before TEXT NOT NULL DEFAULT '',
 	image_after TEXT NOT NULL DEFAULT '',
-	overall TEXT NOT NULL CHECK (overall IN ('pass','fail')),
+	overall TEXT NOT NULL CHECK (overall IN ('pass','fail','unknown')),
 	checks_json TEXT NOT NULL CHECK (json_valid(checks_json)),
 	rollback_json TEXT NOT NULL CHECK (json_valid(rollback_json)),
 	alarm_json TEXT NOT NULL CHECK (json_valid(alarm_json)),

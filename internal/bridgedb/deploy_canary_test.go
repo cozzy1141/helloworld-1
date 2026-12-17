@@ -137,3 +137,58 @@ func TestRecordDeployCanaryResultRejectsLyingVerdicts(t *testing.T) {
 		t.Fatalf("rejected records persisted: %+v, %v", items, err)
 	}
 }
+
+func TestRecordDeployCanaryResultUnknownStopsWithoutRollback(t *testing.T) {
+	ctx := context.Background()
+	s := openTest(t, t.TempDir(), "db-cli", SourceBridge)
+	base := canaryFixture("run-unknown")
+	with := func(mut func(*DeployCanaryResult)) DeployCanaryResult {
+		x := base
+		x.Checks = map[string]DeployCanaryCheck{}
+		for k, v := range base.Checks {
+			x.Checks[k] = v
+		}
+		mut(&x)
+		return x
+	}
+	unknown := with(func(x *DeployCanaryResult) {
+		x.Overall = DeployCanaryUnknown
+		x.Checks["four_repo_read"] = DeployCanaryCheck{OK: false, Unknown: true, Reason: "UNKNOWN: relay unavailable"}
+	})
+	got, err := s.RecordDeployCanaryResult(ctx, unknown)
+	if err != nil || got.Overall != DeployCanaryUnknown || got.Rollback.Attempted {
+		t.Fatalf("record unknown: %+v, %v", got, err)
+	}
+	items, err := s.GetDeployCanaryResult(ctx, "run-unknown")
+	if err != nil || items.Overall != DeployCanaryUnknown {
+		t.Fatalf("get unknown: %+v, %v", items, err)
+	}
+	badCases := []struct {
+		name string
+		in   DeployCanaryResult
+	}{
+		{"unknown with rollback", with(func(x *DeployCanaryResult) {
+			x.Overall = DeployCanaryUnknown
+			x.Checks["four_repo_read"] = DeployCanaryCheck{OK: false, Unknown: true, Reason: "unknown"}
+			x.Rollback.Attempted = true
+		})},
+		{"unknown all pass", with(func(x *DeployCanaryResult) { x.Overall = DeployCanaryUnknown })},
+		{"unknown with definite failure", with(func(x *DeployCanaryResult) {
+			x.Overall = DeployCanaryUnknown
+			x.Checks["four_repo_read"] = DeployCanaryCheck{OK: false, Unknown: true, Reason: "unknown"}
+			x.Checks["spawn"] = DeployCanaryCheck{OK: false, Reason: "bad"}
+		})},
+		{"unknown check claims ok", with(func(x *DeployCanaryResult) {
+			x.Overall = DeployCanaryUnknown
+			x.Checks["four_repo_read"] = DeployCanaryCheck{OK: true, Unknown: true, Reason: "bad"}
+		})},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.in.RunID = "run-bad-" + strings.ReplaceAll(tc.name, " ", "-")
+			if _, err := s.RecordDeployCanaryResult(ctx, tc.in); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("want ErrInvalid, got %v", err)
+			}
+		})
+	}
+}

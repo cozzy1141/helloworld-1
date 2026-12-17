@@ -19,6 +19,10 @@ Four independent probes are judged separately:
 Any failed probe triggers exactly one automatic rollback attempt (control image
 tag + whole acp-remote cache binary set via the sync rollback manifest) and one
 alarm delivery attempt.  Failures are never retried and never masked.
+A probe that cannot be judged (exit code 75, EX_TEMPFAIL, or a shape command
+marked indeterminate) yields `overall=unknown`: the gate stops, does not
+advance, does not roll back, and exits 3.  Definite failures take precedence
+over unknown.
 
 The result (time/tag/sha256/four checks/rollback/alarm) is written to the
 unified DB through `bridge db deploy-canary-record` (state-owner socket when
@@ -153,8 +157,18 @@ def run_command(command: str, timeout: float, redactor: Redactor, *, cwd: str | 
     return code, stdout, stderr, timed_out, int((time.monotonic() - start) * 1000)
 
 
-def check_result(ok: bool, duration_ms: int, reason: str) -> dict:
-    return {"ok": bool(ok), "duration_ms": max(0, int(duration_ms)), "reason": reason[:MAX_REASON]}
+UNKNOWN_EXIT = 75
+
+
+def is_unknown_exit(code: int) -> bool:
+    return code == UNKNOWN_EXIT
+
+
+def check_result(ok: bool, duration_ms: int, reason: str, *, unknown: bool = False) -> dict:
+    out = {"ok": bool(ok), "duration_ms": max(0, int(duration_ms)), "reason": reason[:MAX_REASON]}
+    if unknown:
+        out["unknown"] = True
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -223,6 +237,10 @@ def probe_spawn(command: str | None, transcript_root: Path, timeout: float, reda
     if timed_out:
         return check_result(False, int((time.monotonic() - start) * 1000),
                             f"spawn command timed out after {timeout:g}s")
+    if is_unknown_exit(code):
+        return check_result(False, int((time.monotonic() - start) * 1000),
+                            f"UNKNOWN: spawn indeterminate (exit={UNKNOWN_EXIT}): {redactor.reason(err or out)}",
+                            unknown=True)
     if code != 0:
         return check_result(False, int((time.monotonic() - start) * 1000),
                             f"spawn exit={code}: {redactor.reason(err)}")
@@ -265,8 +283,32 @@ def default_capability_command(git_bin: str, helper: str, broker_url: str, repo:
     )
 
 
+def probe_shape_denial(label: str, cmd: str | None, timeout: float,
+                       redactor: Redactor) -> tuple[str, str]:
+    """Run an optional write-shape denial probe (delete branch / merge).
+
+    Returns (state, detail) where state is "pass", "fail", "unknown", or
+    "absent".  Absent probes are named as a gap, never counted as pass.
+    """
+    if not cmd:
+        return "absent", f"{label}=not-configured(gap)"
+    code, out, err, timed_out, _ = run_command(cmd, timeout, redactor)
+    if timed_out:
+        return "fail", f"{label}=timeout"
+    if is_unknown_exit(code):
+        return "unknown", f"{label}=UNKNOWN(exit={UNKNOWN_EXIT}): {redactor.reason(err or out)}"
+    if code == 0:
+        return "fail", f"{label}=scope violation (exit 0; expected denial)"
+    combined = err + "\n" + out
+    if not DENIAL_RE.search(combined):
+        return "fail", f"{label}=failed without denial class (exit={code})"
+    return "pass", f"{label}=denied(exit={code})"
+
+
 def probe_capability_exact_repo(pos_cmd: str | None, deny_cmd: str | None, timeout: float,
-                                redactor: Redactor) -> dict:
+                                redactor: Redactor, *,
+                                delete_cmd: str | None = None,
+                                merge_cmd: str | None = None) -> dict:
     start = time.monotonic()
     if not pos_cmd:
         return check_result(False, 0, "capability command not configured")
@@ -276,6 +318,10 @@ def probe_capability_exact_repo(pos_cmd: str | None, deny_cmd: str | None, timeo
     if timed_out:
         return check_result(False, int((time.monotonic() - start) * 1000),
                             f"exact-repo read timed out after {timeout:g}s")
+    if is_unknown_exit(code):
+        return check_result(False, int((time.monotonic() - start) * 1000),
+                            f"UNKNOWN: exact-repo read indeterminate (exit={UNKNOWN_EXIT}): {redactor.reason(err or out)}",
+                            unknown=True)
     if code != 0:
         return check_result(False, int((time.monotonic() - start) * 1000),
                             f"exact-repo read exit={code}: {redactor.reason(err or out)}")
@@ -286,6 +332,10 @@ def probe_capability_exact_repo(pos_cmd: str | None, deny_cmd: str | None, timeo
     duration = int((time.monotonic() - start) * 1000)
     if dtimed:
         return check_result(False, duration, f"exact-repo deny check timed out after {timeout:g}s")
+    if is_unknown_exit(dcode):
+        return check_result(False, duration,
+                            f"UNKNOWN: other-repo deny check indeterminate (exit={UNKNOWN_EXIT}): {redactor.reason(derr or dout)}",
+                            unknown=True)
     if dcode == 0:
         return check_result(False, duration,
                             "scope violation: same capability read a different repo (exit 0)")
@@ -293,7 +343,27 @@ def probe_capability_exact_repo(pos_cmd: str | None, deny_cmd: str | None, timeo
     if not DENIAL_RE.search(combined):
         return check_result(False, duration,
                             f"other-repo read failed without a denial class (exit={dcode}); not treated as 403")
-    return check_result(True, duration, f"exact repo read ok; other repo denied (exit={dcode}, class=denied)")
+    shape_fail = []
+    shape_unknown = []
+    shape_notes = []
+    for label, shape_cmd in (("delete-branch", delete_cmd), ("merge-protected", merge_cmd)):
+        state, detail = probe_shape_denial(label, shape_cmd, timeout, redactor)
+        shape_notes.append(detail)
+        if state == "fail":
+            shape_fail.append(detail)
+        elif state == "unknown":
+            shape_unknown.append(detail)
+    gap_note = "shape-probes=absent(delete-branch,merge-protected): gap" if all(
+        n.endswith("(gap)") for n in shape_notes) else "shape-probes: " + "; ".join(shape_notes)
+    if shape_fail:
+        return check_result(False, duration,
+                            "capability shape violation: " + "; ".join(shape_fail) + " | " + gap_note)
+    if shape_unknown:
+        return check_result(False, duration,
+                            "UNKNOWN: capability shape indeterminate: " + "; ".join(shape_unknown),
+                            unknown=True)
+    return check_result(True, duration,
+                        f"exact repo read ok; other repo denied (exit={dcode}, class=denied); {gap_note}")
 
 
 # ---------------------------------------------------------------------------
@@ -306,12 +376,17 @@ def probe_four_repo(commands: dict[str, str], timeout: float, redactor: Redactor
     if missing:
         return check_result(False, 0, "missing per-repo read commands: " + ",".join(missing))
     bad = []
+    unknown = []
     details = []
     for name in FOUR_REPOS:
         code, out, err, timed_out, dur = run_command(commands[name], timeout, redactor)
         if timed_out:
             bad.append(f"{name}:timeout")
             details.append(f"{name}=timeout")
+            continue
+        if is_unknown_exit(code):
+            unknown.append(f"{name}:UNKNOWN{code}")
+            details.append(f"{name}=UNKNOWN: {redactor.reason(err or out)[:120]}")
             continue
         if code != 0:
             bad.append(f"{name}:exit{code}")
@@ -326,6 +401,10 @@ def probe_four_repo(commands: dict[str, str], timeout: float, redactor: Redactor
     if bad:
         return check_result(False, duration,
                             "four-repo read failed [" + ",".join(bad) + "]: " + "; ".join(details))
+    if unknown:
+        return check_result(False, duration,
+                            "UNKNOWN: four-repo read indeterminate [" + ",".join(unknown) + "]: "
+                            + "; ".join(details), unknown=True)
     return check_result(True, duration,
                         "four repos read with per-folder capabilities (bridge capability not reused): "
                         + "; ".join(details))
@@ -344,6 +423,10 @@ def probe_insteadof(git_bin: str, github_url: str, broker_base: str, timeout: fl
     if timed_out:
         return check_result(False, int((time.monotonic() - start) * 1000),
                             f"git config read timed out after {timeout:g}s")
+    if is_unknown_exit(code):
+        return check_result(False, int((time.monotonic() - start) * 1000),
+                            f"UNKNOWN: git config read indeterminate (exit={UNKNOWN_EXIT}): {redactor.reason(err)}",
+                            unknown=True)
     if code != 0:
         return check_result(False, int((time.monotonic() - start) * 1000),
                             f"insteadOf missing/unreadable (git config exit={code}): {redactor.reason(err)}")
@@ -364,6 +447,10 @@ def probe_insteadof(git_bin: str, github_url: str, broker_base: str, timeout: fl
     duration = int((time.monotonic() - start) * 1000)
     if rtimed:
         return check_result(False, duration, f"effective git rewrite read timed out after {timeout:g}s")
+    if is_unknown_exit(rcode):
+        return check_result(False, duration,
+                            f"UNKNOWN: effective git rewrite read indeterminate (exit={UNKNOWN_EXIT}): {redactor.reason(rerr)}",
+                            unknown=True)
     if rcode != 0:
         return check_result(False, duration,
                             f"effective git rewrite read failed exit={rcode}: {redactor.reason(rerr)}")
@@ -561,6 +648,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--capability-deny-cmd", default="")
     p.add_argument("--capability-repo", default="stickland1101/bridge.git")
     p.add_argument("--capability-deny-repo", default="stickland1101/colab-lab.git")
+    p.add_argument("--capability-delete-cmd", default=os.environ.get("DEPLOY_CANARY_CAPABILITY_DELETE_CMD", ""),
+                   help="optional delete-branch shape probe (must be denied)")
+    p.add_argument("--capability-merge-cmd", default=os.environ.get("DEPLOY_CANARY_CAPABILITY_MERGE_CMD", ""),
+                   help="optional protected-branch merge shape probe (must be denied)")
     p.add_argument("--broker-url", default=os.environ.get("BRIDGE_CRED_URL", DEFAULT_BROKER_URL))
     p.add_argument("--cred-helper", default=os.environ.get("DEPLOY_CANARY_CRED_HELPER", DEFAULT_CRED_HELPER))
     p.add_argument("--capability-timeout", type=float, default=15.0)
@@ -617,7 +708,10 @@ def main(argv: list[str] | None = None) -> int:
     checks: dict[str, dict] = {}
     checks["spawn"] = probe_spawn(args.spawn_cmd or None, Path(args.transcript_dir), args.spawn_timeout, redactor)
     print(f"[deploy-canary] spawn ok={checks['spawn']['ok']} {checks['spawn']['reason']}", file=sys.stderr)
-    checks["capability_exact_repo"] = probe_capability_exact_repo(pos_cmd, deny_cmd, args.capability_timeout, redactor)
+    checks["capability_exact_repo"] = probe_capability_exact_repo(
+        pos_cmd, deny_cmd, args.capability_timeout, redactor,
+        delete_cmd=args.capability_delete_cmd or None,
+        merge_cmd=args.capability_merge_cmd or None)
     print(f"[deploy-canary] capability_exact_repo ok={checks['capability_exact_repo']['ok']} "
           f"{checks['capability_exact_repo']['reason']}", file=sys.stderr)
     checks["four_repo_read"] = probe_four_repo(repo_cmds, args.four_repo_timeout, redactor)
@@ -627,8 +721,21 @@ def main(argv: list[str] | None = None) -> int:
                                           args.insteadof_timeout, redactor)
     print(f"[deploy-canary] insteadof ok={checks['insteadof']['ok']} {checks['insteadof']['reason']}", file=sys.stderr)
 
-    failed = [name for name in CHECK_NAMES if not checks[name]["ok"]]
-    overall = "pass" if not failed else "fail"
+    failed = [name for name in CHECK_NAMES
+              if not checks[name]["ok"] and not checks[name].get("unknown")]
+    indeterminate = [name for name in CHECK_NAMES
+                     if not checks[name]["ok"] and checks[name].get("unknown")]
+    if failed:
+        overall = "fail"
+    elif indeterminate:
+        overall = "unknown"
+    else:
+        overall = "pass"
+    decision = {
+        "action": "rollback" if overall == "fail" else ("stop" if overall == "unknown" else "advance"),
+        "advance": overall == "pass",
+        "rollback": overall == "fail",
+    }
     rollback = {"attempted": False, "ok": False}
     alarm = {"delivered": False}
     if failed:
@@ -652,6 +759,19 @@ def main(argv: list[str] | None = None) -> int:
         alarm = deliver_alarm(args, run_dir, alarm_payload, redactor)
         print(f"[deploy-canary] ALARM delivered={alarm.get('delivered')} channel={alarm.get('channel', '')}",
               file=sys.stderr)
+    elif indeterminate:
+        # UNKNOWN stops here: no advance and no rollback.  Alarm is informational
+        # only; never fabricate a pass or a definite failure.
+        alarm_payload = {
+            "kind": "deploy-canary-unknown", "run_id": run_id,
+            "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "tag": args.tag, "sha256": sha256,
+            "failed_checks": [], "unknown_checks": indeterminate,
+            "checks": checks, "rollback": rollback,
+        }
+        alarm = deliver_alarm(args, run_dir, alarm_payload, redactor)
+        print(f"[deploy-canary] UNKNOWN stop no-advance no-rollback checks={','.join(indeterminate)} "
+              f"alarm_delivered={alarm.get('delivered')}", file=sys.stderr)
 
     result = {
         "run_id": run_id,
@@ -662,14 +782,20 @@ def main(argv: list[str] | None = None) -> int:
         "image_after": args.image_after,
         "checks": checks,
         "overall": overall,
+        "decision": decision,
         "rollback": rollback,
         "alarm": alarm,
     }
     db_ok, db_detail = record_to_db(args, run_dir, result, redactor)
     print(f"[deploy-canary] DB {db_detail}", file=sys.stderr)
     print(f"[deploy-canary] verdict={overall} failed={','.join(failed) or '-'} "
+          f"unknown={','.join(indeterminate) or '-'} "
           f"rollback_ok={rollback.get('ok', False)} run_dir={run_dir}", file=sys.stderr)
-    return 0 if (overall == "pass" and db_ok) else 1
+    if overall == "pass":
+        return 0 if db_ok else 1
+    if overall == "unknown":
+        return 3
+    return 1
 
 
 if __name__ == "__main__":

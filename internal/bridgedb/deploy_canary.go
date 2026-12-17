@@ -14,8 +14,9 @@ import (
 // no rollback attempt; a fail requires at least one failed probe and a recorded
 // rollback attempt, so the persisted row cannot claim a lying verdict shape.
 const (
-	DeployCanaryPass = "pass"
-	DeployCanaryFail = "fail"
+	DeployCanaryPass    = "pass"
+	DeployCanaryFail    = "fail"
+	DeployCanaryUnknown = "unknown"
 
 	maxDeployCanaryJSON = 16384
 )
@@ -46,6 +47,7 @@ type DeployCanaryResult struct {
 // DeployCanaryCheck is one independently judged post-deploy probe.
 type DeployCanaryCheck struct {
 	OK         bool   `json:"ok"`
+	Unknown    bool   `json:"unknown,omitempty"`
 	DurationMS int64  `json:"duration_ms"`
 	Reason     string `json:"reason"`
 }
@@ -126,8 +128,8 @@ func normalizeDeployCanaryResult(in DeployCanaryResult, now int64) (DeployCanary
 	switch in.Overall {
 	case DeployCanaryPass:
 		for _, name := range deployCanaryRequiredChecks {
-			if !checks[name].OK {
-				return DeployCanaryResult{}, fmt.Errorf("%w: passing canary has failed check %q", ErrInvalid, name)
+			if !checks[name].OK || checks[name].Unknown {
+				return DeployCanaryResult{}, fmt.Errorf("%w: passing canary has failed/unknown check %q", ErrInvalid, name)
 			}
 		}
 		if in.Rollback.Attempted {
@@ -136,7 +138,7 @@ func normalizeDeployCanaryResult(in DeployCanaryResult, now int64) (DeployCanary
 	case DeployCanaryFail:
 		failed := false
 		for _, name := range deployCanaryRequiredChecks {
-			if !checks[name].OK {
+			if !checks[name].OK && !checks[name].Unknown {
 				failed = true
 				break
 			}
@@ -147,8 +149,27 @@ func normalizeDeployCanaryResult(in DeployCanaryResult, now int64) (DeployCanary
 		if !in.Rollback.Attempted {
 			return DeployCanaryResult{}, fmt.Errorf("%w: failing canary requires rollback attempt", ErrInvalid)
 		}
+	case DeployCanaryUnknown:
+		indeterminate := false
+		for _, name := range deployCanaryRequiredChecks {
+			if checks[name].Unknown {
+				indeterminate = true
+				if checks[name].OK {
+					return DeployCanaryResult{}, fmt.Errorf("%w: unknown check %q must not claim ok", ErrInvalid, name)
+				}
+			}
+			if !checks[name].OK && !checks[name].Unknown {
+				return DeployCanaryResult{}, fmt.Errorf("%w: unknown canary has definite failure %q", ErrInvalid, name)
+			}
+		}
+		if !indeterminate {
+			return DeployCanaryResult{}, fmt.Errorf("%w: unknown canary requires an unknown check", ErrInvalid)
+		}
+		if in.Rollback.Attempted {
+			return DeployCanaryResult{}, fmt.Errorf("%w: unknown canary must not attempt rollback", ErrInvalid)
+		}
 	default:
-		return DeployCanaryResult{}, fmt.Errorf("%w: deploy canary overall must be pass or fail", ErrInvalid)
+		return DeployCanaryResult{}, fmt.Errorf("%w: deploy canary overall must be pass, fail or unknown", ErrInvalid)
 	}
 	return in, nil
 }

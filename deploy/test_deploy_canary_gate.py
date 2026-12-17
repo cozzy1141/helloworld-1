@@ -283,6 +283,71 @@ class CanaryGateTest(unittest.TestCase):
         self.assertFalse(result["checks"]["spawn"]["ok"])
         self.assertTrue(all(result["checks"][n]["ok"] for n in ("capability_exact_repo", "four_repo_read", "insteadof")))
 
+    def test_normal_pass_reason_names_absent_delete_merge_shape_gap(self) -> None:
+        code, result, _ = self.run_gate()
+        self.assertEqual(code, 0, result)
+        reason = result["checks"]["capability_exact_repo"]["reason"]
+        self.assertIn("shape-probes=absent(delete-branch,merge-protected): gap", reason)
+
+    def test_delete_and_merge_shape_probes_configured_denied_pass(self) -> None:
+        args = self.base_args() + [
+            "--capability-delete-cmd", f"python3 {self.cap_deny}",
+            "--capability-merge-cmd", f"python3 {self.cap_deny}",
+        ]
+        code, result, request = self.run_gate(args)
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result["overall"], "pass")
+        reason = result["checks"]["capability_exact_repo"]["reason"]
+        self.assertIn("delete-branch=denied", reason)
+        self.assertIn("merge-protected=denied", reason)
+        self.assertFalse(request)
+
+    def test_delete_shape_scope_violation_fails_and_rolls_back(self) -> None:
+        args = self.base_args() + ["--capability-delete-cmd", f"python3 {self.cap_pos}"]
+        result = self._assert_bad_case(args, "capability_exact_repo")
+        self.assertIn("delete-branch=scope violation", result["checks"]["capability_exact_repo"]["reason"])
+
+    def test_unknown_probe_stops_without_advance_or_rollback(self) -> None:
+        args = self.base_args() + [
+            "--repo-cmd", "colab-lab=sh -c 'echo relay temporarily unavailable >&2; exit 75'",
+        ]
+        code, result, request = self.run_gate(args)
+        self.assertEqual(code, 3, result)
+        self.assertEqual(result["overall"], "unknown")
+        self.assertEqual(result["decision"], {"action": "stop", "advance": False, "rollback": False})
+        self.assertFalse(result["checks"]["four_repo_read"]["ok"])
+        self.assertTrue(result["checks"]["four_repo_read"].get("unknown"))
+        self.assertFalse(result["rollback"]["attempted"])
+        self.assertFalse(request)
+        self.assertFalse(self.rollback_log.exists())
+        recorded = json.loads(self.db_capture.read_text())
+        self.assertEqual(recorded["overall"], "unknown")
+        self.assertFalse(recorded["rollback"]["attempted"])
+        self.assertEqual(recorded["decision"]["action"], "stop")
+
+    def test_unknown_shape_probe_stops_without_rollback(self) -> None:
+        args = self.base_args() + [
+            "--capability-delete-cmd", "sh -c 'echo broker unavailable >&2; exit 75'",
+        ]
+        code, result, request = self.run_gate(args)
+        self.assertEqual(code, 3, result)
+        self.assertEqual(result["overall"], "unknown")
+        self.assertTrue(result["checks"]["capability_exact_repo"].get("unknown"))
+        self.assertFalse(result["rollback"]["attempted"])
+        self.assertFalse(self.rollback_log.exists())
+        self.assertFalse(request)
+
+    def test_definite_failure_takes_precedence_over_unknown(self) -> None:
+        args = self.base_args(spawn_mode="placeholder") + [
+            "--repo-cmd", "colab-lab=sh -c 'echo relay temporarily unavailable >&2; exit 75'",
+        ]
+        code, result, _ = self.run_gate(args)
+        self.assertEqual(code, 1, result)
+        self.assertEqual(result["overall"], "fail")
+        self.assertEqual(result["decision"]["action"], "rollback")
+        self.assertTrue(result["rollback"]["attempted"])
+        self.assertTrue(self.rollback_log.exists())
+
     def test_missing_manifest_rollback_is_attempted_and_recorded_not_silent(self) -> None:
         args = self.base_args(spawn_mode="placeholder")
         idx = args.index("--rollback-manifest")
