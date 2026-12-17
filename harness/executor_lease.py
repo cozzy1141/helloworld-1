@@ -211,6 +211,9 @@ if PROBE_DEGRADED_AT > PROBE_FAIL_LIMIT:
 #: degraded_at 同口径（2 次，且下限 2）：单次 404/超时绝不判死。心跳与
 #: OKX sweep 共用同一 streak，避免两条维护路径各自累计、把阈值放大一倍。
 KERNEL_DEAD_RETIRE_AFTER = config.kernel_dead_retire_after()
+#: 已记录明确 kernel-dead 证据后，心跳/OKX sweep 不再向同一 kernel 重发
+#: 维护 cell；只按该退避间隔用已落盘证据推进退休判定（达到阈值即退休）。
+KERNEL_DEAD_RECHECK_S = 5.0
 #: execute_code 心跳（实验：kernel 活动 vs 上游 idle 回收）：active 租约的
 #: kernel 默认每 600s 收一个 trivial cell（print），消除 bootstrap cell 结束
 #: 后 20 分钟级的纯 idle 窗口——probe_failed_4x 实证 900-1200s 零死亡、
@@ -1536,6 +1539,8 @@ class LeaseConfig:
     #: 心跳/OKX sweep 共享计数；达到后租约转 lost、释放账号槽位并标记
     #: successor_needed，由 rotation controller 下一 tick 补位。
     kernel_dead_retire_after: int = KERNEL_DEAD_RETIRE_AFTER
+    #: kernel-dead 证据落盘后，再次评估退休判定的最小间隔（不重发网络请求）。
+    kernel_dead_recheck_s: float = KERNEL_DEAD_RECHECK_S
     #: 到期前轮换阈值（秒）：见 maybe_rotate。
     rotate_before_s: int = ROTATE_BEFORE_S
     rotate_grace_s: int = ROTATE_GRACE_S
@@ -5879,6 +5884,94 @@ class LeaseManager:
         # 契约：单次瞬时错误不得退休；阈值至少 2。
         return max(2, limit)
 
+    def _maintenance_lease_state(
+        self, lease_id: str
+    ) -> tuple[str, int, str, str, float]:
+        """读维护面需要的当前状态：心跳/sweep 不得用 monitor 快照做最终门。"""
+        with self._kernel_dead_lock:
+            cur = self.store.find_lease(lease_id) or {}
+            status = str(cur.get("status") or "")
+            try:
+                streak = int(cur.get("kernel_dead_streak") or 0)
+            except (TypeError, ValueError):
+                streak = 0
+            evidence = str(cur.get("kernel_dead_reason") or "kernel_missing")
+            source = str(cur.get("kernel_dead_source") or "kernel_dead")
+            try:
+                last_at = float(cur.get("kernel_dead_last_at") or 0.0)
+            except (TypeError, ValueError):
+                last_at = 0.0
+            return status, streak, evidence, source, last_at
+
+    def _maybe_recheck_kernel_dead(
+        self,
+        lease_id: str,
+        now: float,
+        evidence: str,
+        source: str,
+        last_at: float,
+        inflight: set[str],
+    ) -> bool:
+        """证据已落盘后只推进退休判定，不再向同一 kernel 重发维护 cell。"""
+        backoff = max(
+            1.0,
+            float(
+                getattr(self.cfg, "kernel_dead_recheck_s", KERNEL_DEAD_RECHECK_S)
+                or KERNEL_DEAD_RECHECK_S
+            ),
+        )
+        if last_at and now - last_at < backoff:
+            return False
+        with self._lock:
+            if lease_id in self._heartbeating or lease_id in self._sweeping:
+                return False
+            if lease_id in self._restarting_serve:
+                return False
+            inflight.add(lease_id)
+        self._spawn(
+            self._kernel_dead_recheck_worker, lease_id, source, evidence
+        )
+        return True
+
+    def _kernel_dead_recheck_worker(
+        self, lease_id: str, source: str, evidence: str
+    ) -> None:
+        """用已落盘的 404/kernel-missing 证据累计下一次 strike（零网络请求）。"""
+        try:
+            self._note_kernel_dead_failure(
+                lease_id,
+                source=source or "kernel_dead_recheck",
+                evidence=evidence or "kernel_missing",
+            )
+        except Exception as exc:  # noqa: BLE001 — 重评估失败不能吞清理
+            logger.warning(
+                "kernel_dead_recheck_error lease_id=%s error=%s",
+                lease_id,
+                type(exc).__name__,
+            )
+        finally:
+            with self._lock:
+                self._heartbeating.discard(lease_id)
+                self._sweeping.discard(lease_id)
+            self._forget(threading.current_thread())
+
+    def _maintenance_request_allowed(
+        self, lease_id: str, live: dict[str, Any]
+    ) -> bool:
+        """网络请求前最后一次状态门：已退休/换 kernel/已有 dead 证据都跳过。"""
+        status, streak, _evidence, _source, _last_at = self._maintenance_lease_state(
+            lease_id
+        )
+        if status != LEASE_ACTIVE or streak > 0:
+            return False
+        with self._lock:
+            cur_live = self._live.get(lease_id) or {}
+            if not cur_live or cur_live.get("kernel_id") != live.get("kernel_id"):
+                return False
+            if lease_id in self._restarting_serve:
+                return False
+        return True
+
     def _note_kernel_alive(self, lease_id: str, *, source: str) -> None:
         """一次成功执行证明 kernel 还活着：清零连续 404/kernel-dead 计数。"""
         now = self.now()
@@ -5948,11 +6041,12 @@ class LeaseManager:
             if updated is not None:
                 logger.warning(
                     "lease_kernel_dead_pending lease_id=%s source=%s evidence=%s "
-                    "streak=%d/%d (retire_at_threshold=1)",
+                    "streak=%d/%d (retire_at_threshold=%d)",
                     lease_id,
                     source,
                     evidence,
                     streak,
+                    limit,
                     limit,
                 )
             return False
@@ -6041,7 +6135,7 @@ class LeaseManager:
     def _maybe_execute_heartbeat(self, rec: dict[str, Any], now: float) -> bool:
         """monitor 每轮调：到间隔就给活 kernel 发一个 trivial execute_code 心跳。
 
-        返回是否真的排了一个心跳 worker（供监控/测试观测，monitor 忽略返回值）。
+        返回是否真的排了维护 worker（供监控/测试观测，monitor 忽略返回值）。
         目标：消除 kernel 20 分钟级的纯 idle 窗口（上游 Colab 按 region 回收
         idle runtime，probe_failed_4x 实证 900-1200s 零死亡、1200-1500s 占
         66%；bootstrap_blocking=False 下 kernel 从第 3 分钟起就 idle）。约束：
@@ -6050,12 +6144,25 @@ class LeaseManager:
           普通超时/断连只记日志，不碰探活计数/恢复/error 字段；
         - 连续明确 kernel 不存在（404/kernel not found）达到共享阈值时，才由
           worker 退休租约（见 _note_kernel_dead_failure），单次错误绝不判死；
-        - 单飞：同一租约在途心跳未返回前不重复发。
+        - 单飞：同一租约在途心跳/sweep 未返回前不重复发；
+        - 已落盘 kernel-dead 证据后不再重发网络请求，只用证据推进退休判定。
         """
         if rec.get("status") != LEASE_ACTIVE:
             return False
         if not bool(getattr(self.cfg, "execute_heartbeat", EXECUTE_HEARTBEAT_ENABLED)):
             return False
+        lease_id = str(rec.get("id") or "")
+        if not lease_id:
+            return False
+        status, streak, evidence, source, last_at = self._maintenance_lease_state(
+            lease_id
+        )
+        if status != LEASE_ACTIVE:
+            return False
+        if streak > 0:
+            return self._maybe_recheck_kernel_dead(
+                lease_id, now, evidence, source, last_at, self._heartbeating
+            )
         interval = float(
             getattr(
                 self.cfg,
@@ -6071,21 +6178,17 @@ class LeaseManager:
         )
         if now - last < interval:
             return False
-        lease_id = str(rec.get("id") or "")
-        if not lease_id or lease_id in self._heartbeating:
+        if lease_id in self._heartbeating or lease_id in self._sweeping:
             return False
         with self._lock:
-            if lease_id in self._heartbeating:
+            if lease_id in self._heartbeating or lease_id in self._sweeping:
                 return False
             live = dict(self._live.get(lease_id) or {})
-        # 没有 kernel 就没有可保活的对象：probe/恢复路径自理，这里不掺和。
-        if not live or not live.get("kernel_id"):
-            return False
-        if lease_id in self._restarting_serve:
-            return False  # 原地重启在途，别往同 kernel 再排 cell
-        with self._lock:
-            if lease_id in self._heartbeating:
+            # 没有 kernel 就没有可保活的对象：probe/恢复路径自理，这里不掺和。
+            if not live or not live.get("kernel_id"):
                 return False
+            if lease_id in self._restarting_serve:
+                return False  # 原地重启在途，别往同 kernel 再排 cell
             self._heartbeating.add(lease_id)
         self._spawn(self._execute_heartbeat_worker, lease_id, live)
         return True
@@ -6099,6 +6202,7 @@ class LeaseManager:
         读-改-写，单飞保证同租约无并发心跳。
         """
         ok = False
+        attempted = False
         failure_detail = ""
         try:
             proxy_url = live.get("proxy_url") or ""
@@ -6108,6 +6212,9 @@ class LeaseManager:
             endpoint = live.get("endpoint") or ""
             if not (proxy_url and kernel_id):
                 return  # live 信息不完整，等下一轮
+            if not self._maintenance_request_allowed(lease_id, live):
+                return  # 已退休/换 kernel/已有 dead 证据：状态门拦下
+            attempted = True
             timeout = int(
                 getattr(
                     self.cfg,
@@ -6142,30 +6249,31 @@ class LeaseManager:
                     lease_id,
                     _redact(f"{type(exc).__name__}: {exc}"),
                 )
-            cur = self.store.find_lease(lease_id) or {}
-            attempts = int(cur.get("heartbeats") or 0) + 1
-            failures = int(cur.get("heartbeat_failures") or 0) + (0 if ok else 1)
-            self._update_if(
-                lease_id,
-                LEASE_ACTIVE,
-                last_heartbeat_at=self.now(),
-                heartbeats=attempts,
-                heartbeat_failures=failures,
-            )
-            if ok:
-                self._note_kernel_alive(lease_id, source="heartbeat")
-                logger.info(
-                    "lease_heartbeat_ok lease_id=%s attempts=%d interval_s=%s",
+            if attempted:
+                cur = self.store.find_lease(lease_id) or {}
+                attempts = int(cur.get("heartbeats") or 0) + 1
+                failures = int(cur.get("heartbeat_failures") or 0) + (0 if ok else 1)
+                self._update_if(
                     lease_id,
-                    attempts,
-                    int(getattr(self.cfg, "execute_heartbeat_interval_s", 0) or 0),
+                    LEASE_ACTIVE,
+                    last_heartbeat_at=self.now(),
+                    heartbeats=attempts,
+                    heartbeat_failures=failures,
                 )
-            else:
-                evidence = self._kernel_missing_reason(failure_detail)
-                if evidence:
-                    self._note_kernel_dead_failure(
-                        lease_id, source="heartbeat", evidence=evidence
+                if ok:
+                    self._note_kernel_alive(lease_id, source="heartbeat")
+                    logger.info(
+                        "lease_heartbeat_ok lease_id=%s attempts=%d interval_s=%s",
+                        lease_id,
+                        attempts,
+                        int(getattr(self.cfg, "execute_heartbeat_interval_s", 0) or 0),
                     )
+                else:
+                    evidence = self._kernel_missing_reason(failure_detail)
+                    if evidence:
+                        self._note_kernel_dead_failure(
+                            lease_id, source="heartbeat", evidence=evidence
+                        )
         except Exception as exc:  # noqa: BLE001 — 单次心跳失败不影响监控
             logger.warning(
                 "lease_heartbeat_error lease_id=%s error=%s",
@@ -6183,12 +6291,25 @@ class LeaseManager:
         与心跳同构：worker 线程执行、单飞、超时短；普通失败只记日志，不碰探活
         计数或恢复路径。``maintenance_code()`` 在租约侧读 /work 余量，低于
         25 GiB 时当轮立即触发压力 sweep，因此“定期”同时覆盖了压力触发。
-        连续明确 kernel 不存在时与心跳共享计数并走同一退休路径。
+        连续明确 kernel 不存在时与心跳共享计数并走同一退休路径；已退休或已
+        落盘 dead 证据的租约不再发新 cell（证据推进判定，退避/去重）。
         """
         if rec.get("status") != LEASE_ACTIVE:
             return False
         if not bool(getattr(self.cfg, "okx_sweep", OKX_SWEEP_ENABLED)):
             return False
+        lease_id = str(rec.get("id") or "")
+        if not lease_id:
+            return False
+        status, streak, evidence, source, last_at = self._maintenance_lease_state(
+            lease_id
+        )
+        if status != LEASE_ACTIVE:
+            return False
+        if streak > 0:
+            return self._maybe_recheck_kernel_dead(
+                lease_id, now, evidence, source, last_at, self._sweeping
+            )
         interval = max(
             1.0,
             float(
@@ -6201,19 +6322,15 @@ class LeaseManager:
         )
         if now - last < interval:
             return False
-        lease_id = str(rec.get("id") or "")
-        if not lease_id or lease_id in self._sweeping:
+        if lease_id in self._sweeping or lease_id in self._heartbeating:
             return False
         with self._lock:
-            if lease_id in self._sweeping:
+            if lease_id in self._sweeping or lease_id in self._heartbeating:
                 return False
             live = dict(self._live.get(lease_id) or {})
-        if not live or not live.get("kernel_id"):
-            return False
-        if lease_id in self._restarting_serve:
-            return False
-        with self._lock:
-            if lease_id in self._sweeping:
+            if not live or not live.get("kernel_id"):
+                return False
+            if lease_id in self._restarting_serve:
                 return False
             self._sweeping.add(lease_id)
         self._spawn(
@@ -6226,6 +6343,7 @@ class LeaseManager:
     ) -> None:
         """卫生 sweep worker：解析远端 marker，记回收/释放/余量/告警日志。"""
         ok = False
+        attempted = False
         report: dict[str, Any] = {}
         failure_detail = ""
         try:
@@ -6236,6 +6354,9 @@ class LeaseManager:
             endpoint = live.get("endpoint") or ""
             if not (proxy_url and kernel_id):
                 return  # live 信息不完整，等下一轮
+            if not self._maintenance_request_allowed(lease_id, live):
+                return  # 已退休/换 kernel/已有 dead 证据：状态门拦下
+            attempted = True
             code = okx_hygiene.maintenance_code(
                 pressure_free_gib=float(
                     getattr(
@@ -6305,34 +6426,37 @@ class LeaseManager:
                 _redact(f"{type(exc).__name__}: {exc}"),
             )
         finally:
-            try:
-                cur = self.store.find_lease(lease_id) or {}
-                attempts = int(cur.get("okx_sweeps") or 0) + 1
-                failures = int(cur.get("okx_sweep_failures") or 0) + (0 if ok else 1)
-                self._update_if(
-                    lease_id,
-                    LEASE_ACTIVE,
-                    last_okx_sweep_at=self.now(),
-                    okx_sweeps=attempts,
-                    okx_sweep_failures=failures,
-                )
-            except Exception as exc:  # noqa: BLE001 — 计数失败不影响租约
-                logger.warning("okx_sweep_state_error lease_id=%s error=%s", lease_id, exc)
-            try:
-                if ok:
-                    self._note_kernel_alive(lease_id, source="okx_sweep")
-                elif failure_detail:
-                    evidence = self._kernel_missing_reason(failure_detail)
-                    if evidence:
-                        self._note_kernel_dead_failure(
-                            lease_id, source="okx_sweep", evidence=evidence
-                        )
-            except Exception as exc:  # noqa: BLE001 — 退休判定失败不吞 finally 清理
-                logger.warning(
-                    "okx_sweep_kernel_dead_check_error lease_id=%s error=%s",
-                    lease_id,
-                    type(exc).__name__,
-                )
+            if attempted:
+                try:
+                    cur = self.store.find_lease(lease_id) or {}
+                    attempts = int(cur.get("okx_sweeps") or 0) + 1
+                    failures = int(cur.get("okx_sweep_failures") or 0) + (0 if ok else 1)
+                    self._update_if(
+                        lease_id,
+                        LEASE_ACTIVE,
+                        last_okx_sweep_at=self.now(),
+                        okx_sweeps=attempts,
+                        okx_sweep_failures=failures,
+                    )
+                except Exception as exc:  # noqa: BLE001 — 计数失败不影响租约
+                    logger.warning(
+                        "okx_sweep_state_error lease_id=%s error=%s", lease_id, exc
+                    )
+                try:
+                    if ok:
+                        self._note_kernel_alive(lease_id, source="okx_sweep")
+                    elif failure_detail:
+                        evidence = self._kernel_missing_reason(failure_detail)
+                        if evidence:
+                            self._note_kernel_dead_failure(
+                                lease_id, source="okx_sweep", evidence=evidence
+                            )
+                except Exception as exc:  # noqa: BLE001 — 退休判定失败不吞 finally 清理
+                    logger.warning(
+                        "okx_sweep_kernel_dead_check_error lease_id=%s error=%s",
+                        lease_id,
+                        type(exc).__name__,
+                    )
             with self._lock:
                 self._sweeping.discard(lease_id)
             self._forget(threading.current_thread())
