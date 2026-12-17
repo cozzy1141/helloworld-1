@@ -292,15 +292,23 @@ func pickRemote(rt *router.Router, ctx context.Context, want string,
 	if opts.Routing == nil {
 		opts.Routing = &pol.Routing
 	}
+	if isAutoBackend(want) {
+		if strings.EqualFold(strings.TrimSpace(want), "auto") {
+			opts.Want = ""
+		}
+		want = ""
+	}
 	if want != "" {
 		plan, err := preflight.PreflightOne(ctx, rt, mgr, want, opts)
 		if err != nil {
 			return client.Backend{}, preflight.Target{}, err
 		}
 		if plan.OK() {
+			logDispatchDecision(trace, plan)
 			return plan.Target.Backend, plan.Target, nil
 		}
 		if !fallback {
+			logDispatchDecision(trace, plan)
 			return client.Backend{}, preflight.Target{}, fmt.Errorf(
 				"%s 未通过预检：%s（trace=%s）", want, plan.Rejected[want], trace)
 		}
@@ -311,20 +319,33 @@ func pickRemote(rt *router.Router, ctx context.Context, want string,
 			if aerr != nil {
 				reason = aerr.Error()
 			}
+			logDispatchDecision(trace, plan)
 			return client.Backend{}, preflight.Target{}, fmt.Errorf(
 				"%s 不可用（%s），且没有可回退的远端（trace=%s）", want, reason, trace)
 		}
+		logDispatchDecision(trace, alt)
 		return alt.Target.Backend, alt.Target, nil
 	}
 	plan, err := preflight.Choose(ctx, rt, mgr, opts)
 	if err != nil {
 		return client.Backend{}, preflight.Target{}, err
 	}
+	logDispatchDecision(trace, plan)
 	if !plan.OK() {
 		return client.Backend{}, preflight.Target{}, fmt.Errorf(
 			"无可用远端后端：%s（trace=%s）", plan.RejectedText(), trace)
 	}
 	return plan.Target.Backend, plan.Target, nil
+}
+
+// isAutoBackend 识别 -backend 自动模式（空或 "auto"）。
+func isAutoBackend(backend string) bool {
+	b := strings.TrimSpace(backend)
+	return b == "" || strings.EqualFold(b, "auto")
+}
+
+func logDispatchDecision(trace string, plan preflight.Plan) {
+	fmt.Fprintf(os.Stderr, "[acp-remote] %s\n", plan.DecisionLine(trace))
 }
 
 func acpPolicy() sched.Policy {
@@ -1509,7 +1530,7 @@ func parseAcpFlags(args []string) (*acpFlags, error) {
 	fs := flag.NewFlagSet("acp-remote", flag.ContinueOnError)
 	var usage bytes.Buffer
 	fs.SetOutput(&usage)
-	backend := fs.String("backend", "", "远端后端名（必填或由路由选择）")
+	backend := fs.String("backend", "", "远端后端名；auto 或空=合并候选按 resident>colab>kaggle 选择")
 	cfgPath := fs.String("config", "", "backends.json 路径")
 	cwd := fs.String("cwd", "", "本地工作目录（会按 path_map 映射到远端）")
 	adapter := fs.String("adapter", "", "远端 adapter 可执行文件路径")
@@ -3854,7 +3875,7 @@ func (r *acpRunner) handleSessionResult(c *client.Client, res sessionclient.Resu
 	return stepResult{action: stepFatal, code: 1, fatal: msg}
 }
 
-// remoteTargets 返回按预检顺序排列的可用远端；Want 为空时返回全部可用项。
+// remoteTargets 返回按预检顺序排列的可用远端；Want 为空或 "auto" 时合并全部候选。
 // 显式 -backend 只有在 -fallback 时才追加其它远端。
 func remoteTargets(rt *router.Router, ctx context.Context, want string,
 	opts preflight.Options, fallback bool, trace string) ([]preflight.Target, string) {
@@ -3862,6 +3883,14 @@ func remoteTargets(rt *router.Router, ctx context.Context, want string,
 	mgr := sched.NewManager(pol, sched.OpenStore(""))
 	if opts.Routing == nil {
 		opts.Routing = &pol.Routing
+	}
+	if isAutoBackend(want) {
+		// -backend auto：合并全部候选并按 resident > colab > kaggle 严格分层；
+		// 控制平面在 Choose 内硬排除。
+		if strings.EqualFold(strings.TrimSpace(want), "auto") {
+			opts.Want = ""
+		}
+		want = ""
 	}
 	if want != "" {
 		plan, err := preflight.PreflightOne(ctx, rt, mgr, want, opts)
@@ -3886,6 +3915,15 @@ func remoteTargets(rt *router.Router, ctx context.Context, want string,
 					rejected = alt.RejectedText()
 				}
 			}
+			if len(out) > 0 && (aerr != nil || len(alt.Ordered) == 0) {
+				logDispatchDecision(trace, plan)
+			} else if aerr == nil {
+				logDispatchDecision(trace, alt)
+			} else {
+				logDispatchDecision(trace, plan)
+			}
+		} else {
+			logDispatchDecision(trace, plan)
 		}
 		return out, rejected
 	}
@@ -3893,6 +3931,7 @@ func remoteTargets(rt *router.Router, ctx context.Context, want string,
 	if err != nil {
 		return nil, err.Error()
 	}
+	logDispatchDecision(trace, plan)
 	return plan.Ordered, plan.RejectedText()
 }
 
