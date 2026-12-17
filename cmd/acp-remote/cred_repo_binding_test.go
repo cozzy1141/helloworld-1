@@ -345,37 +345,52 @@ func TestSessionCwdFromSessionFrames(t *testing.T) {
 func TestSelectDispatchRepoPerTaskTargets(t *testing.T) {
 	root := t.TempDir()
 	declared := "stickland1101/bridge.git"
+	// Production codeg folder ids and their workdirs; the dispatch workdir
+	// passed by codeg is the same path as the folder name under /work.
+	folderCases := []struct {
+		folderID string
+		name     string
+	}{
+		{"74", "bridge"},
+		{"91", "colab-lab"},
+		{"30", "newapi"},
+		{"31", "one-agent"},
+		{"62", "okx"},
+	}
 	folders := map[string]string{}
-	for _, name := range []string{"bridge", "colab-lab", "one-agent", "okx"} {
-		dir := filepath.Join(root, name)
-		initGitRepoWithOrigin(t, dir, "https://github.com/stickland1101/"+name+".git")
-		folders[name] = dir
+	for _, fc := range folderCases {
+		dir := filepath.Join(root, fc.name)
+		if fc.name == "newapi" {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			initGitRepoWithOrigin(t, dir, "https://github.com/stickland1101/"+fc.name+".git")
+		}
+		folders[fc.name] = dir
 	}
-	newapi := filepath.Join(root, "newapi")
-	if err := os.MkdirAll(newapi, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	folders["newapi"] = newapi
+	newapi := folders["newapi"]
 	folderRepos := map[string]string{newapi: "stickland1101/newapi.git"}
 
-	for name, dir := range folders {
+	for _, fc := range folderCases {
+		name, dir := fc.name, folders[fc.name]
 		want := "stickland1101/" + name + ".git"
 		repo, source, err := selectDispatchRepo(context.Background(), dir, "/tmp", declared, false, folderRepos, true)
 		if err != nil {
-			t.Fatalf("%s: %v", name, err)
+			t.Fatalf("folder%s %s: %v", fc.folderID, name, err)
 		}
 		if repo != want {
-			t.Fatalf("%s bound to %q, want %q", name, repo, want)
+			t.Fatalf("folder%s %s bound to %q, want %q", fc.folderID, name, repo, want)
 		}
 		wantSource := dispatchRepoSourceFolder
 		if name == "newapi" {
 			wantSource = dispatchRepoSourceFolderMap
 		}
 		if source != wantSource {
-			t.Fatalf("%s source = %q, want %q", name, source, wantSource)
+			t.Fatalf("folder%s %s source = %q, want %q", fc.folderID, name, source, wantSource)
 		}
 		if strings.Contains(repo, "*") {
-			t.Fatalf("%s produced a wildcard binding %q", name, repo)
+			t.Fatalf("folder%s %s produced a wildcard binding %q", fc.folderID, name, repo)
 		}
 	}
 	// Subdirectory of a mapped non-git folder resolves by prefix.

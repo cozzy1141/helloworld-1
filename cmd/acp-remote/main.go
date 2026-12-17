@@ -1925,6 +1925,11 @@ type acpRunner struct {
 	// cold 非空表示本次派发有可准入租约、按「冷启动预算 + 就绪 deadline」
 	// 处理 adapter 慢启动（见 coldstart.go）。
 	cold *coldStart
+	// preBind 非空表示多仓派发时进程 cwd 无法解析任务仓（例如 /tmp 占位符），
+	// 且真实 workspace 只会在 codeg 的 session/new/load 里到达：先本地应答
+	// initialize，等真实 cwd 后再签发 capability 并启动 adapter（见
+	// dispatch_cwd_gate.go）。默认关闭，不影响单仓/进程 cwd 可解析的部署。
+	preBind *dispatchCwdGate
 	// cancelRun 取消根 ctx：冷启动预算耗尽时用它让 sessionclient 立刻
 	// 回收远端会话，而不是把会话挂在槽上等 codeg 60s 超时。
 	cancelRun context.CancelFunc
@@ -2105,6 +2110,9 @@ func newAcpRunner(f *acpFlags, cfg *acpConfig, mgr *sched.Manager, envPairs []st
 // stdin/stdout 以参数传入（生产传 os.Stdin/os.Stdout），便于单测。
 func (r *acpRunner) setupIO(stdin io.Reader, stdout io.Writer) {
 	f := r.f
+	// 多仓 + 进程 cwd 无法解析任务仓：在 feed 之前装好 cwd 门，确保
+	// initialize 可以本地应答，而 capability 签发等 session/new 的真实 cwd。
+	r.enableDispatchCwdGateIfNeeded(r.ctx)
 	// stdin 只能有一个读者：跨候选/本地回退共用同一份可重放输入。
 	r.in = sessionclient.NewInput(8 << 20)
 	// session/new 钩子：拦截 codeg -> 远端方向的 session/new，在转发前
@@ -2146,6 +2154,11 @@ func (r *acpRunner) setupIO(stdin io.Reader, stdout io.Writer) {
 		// 到预算点本地应答 initialize、超预算逐条回显式错误。
 		if r.cold != nil {
 			r.cold.observeClientLine(line)
+		}
+		// 多仓 cwd 门：进程 cwd 无法解析任务仓时，本地替远端应答 initialize，
+		// 让 codeg 继续发 session/new；session/new 本身仍原样留给 adapter。
+		if r.preBind != nil {
+			r.preBind.observeClientLine(line)
 		}
 		// ROOTFIX-L3FIX5：排队期先在本地替远端应答握手（initialize /
 		// session/new），并把 prompt id 记下来（预算耗尽时回显式错误）。
@@ -2252,6 +2265,11 @@ func (r *acpRunner) setupIO(stdin io.Reader, stdout io.Writer) {
 	// ROOTFIX-L5R5-ITEM4：冷启动重复 initialize 应答抑制放在 tap 之下、真实
 	// stdout 之上：tap 先看到 adapter 的原帧（仍然缓存真实 profile），再由
 	// 冷启动过滤器决定是否丢弃「已被本地应答过的 id」的重复应答。
+	var preBindW *dispatchCwdWriter
+	if r.preBind != nil {
+		preBindW = newDispatchCwdWriter(inner, r.preBind)
+		inner = preBindW
+	}
 	var coldW *coldStartWriter
 	if r.cold != nil {
 		coldW = newColdStartWriter(inner, r.cold)
@@ -2269,6 +2287,11 @@ func (r *acpRunner) setupIO(stdin io.Reader, stdout io.Writer) {
 		}
 		if coldW != nil {
 			if err := coldW.Flush(); err != nil {
+				return err
+			}
+		}
+		if preBindW != nil {
+			if err := preBindW.Flush(); err != nil {
 				return err
 			}
 		}
@@ -2785,6 +2808,9 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 	defer r.inflight.releaseAll()
 	// ROOTFIX-L5R5-ITEM4：冷启动看门狗随本次运行结束一起收掉。
 	defer r.stopColdStart()
+	// 多仓真实 workspace：等 codeg 的 session/new/load 把 cwd 送到后再签发
+	// capability；超时/取消仍按原来的显式拒绝报错，绝不猜仓或回退声明。
+	r.awaitDispatchCwd()
 	f := r.f
 	ctx := r.ctx
 	for i, target := range targets {
