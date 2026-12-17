@@ -18,9 +18,8 @@
 
 1. 测量窗口内 ACTIVE 在线数 ``min >= --min-online``（默认 3）；
 2. 测量窗口内没有同一 tick 提交 ≥2 个 kernel（整批提交）；
-3. 提交硬闸：测量窗口内相邻两次提交间隔 ≥ ``stagger_min_push_gap_s``（默认 30min，
-   2026-12-15 起 lead 锚 ``drain_at`` + 1h 覆盖余量，允许个别提交为保覆盖从相位
-   时刻提前到 ``drain-lead``，所以不再要求每次间隔 ≥ 一个相位）；
+3. 提交硬闸：测量窗口内相邻两次提交间隔 ≥ ``stagger_min_push_gap_s``（PLAN
+   提交整形 ≤1 台/4h，默认 14400s；lead 锚 ``drain_at``、下限 5.2h）；
 4. 提交频率：每个槽的平均提交周期不得小于 ``(session_max + queue)`` 的
    ``1 - tolerance``（默认 5%）——lead/覆盖破相位只允许提前，不得推高频率。
 
