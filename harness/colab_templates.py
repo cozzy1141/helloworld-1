@@ -275,18 +275,114 @@ def ensure_git_cred_capability(homes=None, helper=None, require_helper=True):
 # bridge 二进制更新/校验之后统一调用：用 bridge 自带 credtools 生成
 # cred-git-helper / cred-lease shim，并校验 capability readiness。旧 bridge
 # 没有 cred 子命令时只记降级日志，不硬失败；fail-closed 留给 gitcred 注入门禁。
-_BRIDGE_CRED_SHIMS_TEMPLATE = r'''
-BRIDGE_CRED_INSTALL_DIR = "/usr/local/bin"
+_BRIDGE_CRED_SHIMS_TEMPLATE = r'''BRIDGE_CRED_INSTALL_DIR = "/usr/local/bin"
+#: 公开 broker 基址（与 docs/gitcred-envfile-20261214.md canonical 同值）；
+#: 优先由调用方/渲染期从 BRIDGE_CRED_URL env 或 lane.env 注入，缺失时才回退。
+DEFAULT_BRIDGE_CRED_URL = "https://code.stickland.top/v1/cred"
+BRIDGE_CRED_DOCTOR_OUTPUT_MAX_BYTES = 2048
 
 
-def _bridge_cred_subprocess(bridge_bin, args, timeout=60):
-    """跑 bridge cred 子命令；输出只用于分类，绝不回显（可能含环境信息）。"""
+def _valid_bridge_cred_url(raw):
+    import re as _re
+    text = str(raw or "").strip()
+    if not text or any(ch.isspace() for ch in text):
+        return ""
+    m = _re.match(r"^(https?)://([^/?#]+)(?:[/?#].*)?$", text)
+    if not m:
+        return ""
+    if "@" in m.group(2):
+        return ""
+    host = m.group(2).split(":")[0]
+    return text if host else ""
+
+
+def _bridge_cred_broker_url(cred_url=None):
+    """公开 broker URL：显式参数 > 渲染全局 > 进程 env > 既有 canonical。"""
+    for raw in (
+        cred_url,
+        globals().get("BRIDGE_CRED_URL"),
+        os.environ.get("BRIDGE_CRED_URL"),
+    ):
+        good = _valid_bridge_cred_url(raw)
+        if good:
+            return good
+    return DEFAULT_BRIDGE_CRED_URL
+
+
+def _truncate_bridge_text(text, limit):
+    raw = str(text or "")
+    try:
+        max_bytes = max(64, int(limit))
+    except Exception:
+        max_bytes = 2048
+    encoded = raw.encode("utf-8", "replace")
+    if len(encoded) <= max_bytes:
+        return raw
+    suffix = "\n...[truncated]"
+    keep = max_bytes - len(suffix.encode("utf-8"))
+    if keep <= 0:
+        return suffix[:max_bytes]
+    return encoded[:keep].decode("utf-8", "ignore") + suffix
+
+
+def _sanitize_bridge_cred_output(text, limit=BRIDGE_CRED_DOCTOR_OUTPUT_MAX_BYTES):
+    """脱敏 doctor/诊断输出：token/capability/authorization 形态 + 截断。"""
+    import re as _re
+    raw = str(text or "")
+    # 先粗截断防超长输出拖慢正则；最终输出仍按 limit 截断。
+    try:
+        _cap = max(8192, int(limit) * 4)
+    except Exception:
+        _cap = 8192
+    raw = _truncate_bridge_text(raw, _cap)
+    secret = str(os.environ.get("BRIDGE_CRED_TOKEN") or "").strip()
+    if len(secret) >= 6:
+        raw = raw.replace(secret, "[REDACTED]")
+    patterns = (
+        (
+            r"(?i)\b(authorization)\b(\s*[:=]\s*)(?:(?:bearer|basic|token)\s+)?[^\s,;\"']+",
+            r"\1\2[REDACTED]",
+        ),
+        (
+            r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}",
+            r"\1 [REDACTED]",
+        ),
+        (
+            r"""(?i)(\b["']?[A-Za-z0-9_-]{0,64}(?:token|secret|capability|password|authorization|credential|lease)[A-Za-z0-9_-]{0,64}["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)""",
+            r"\1[REDACTED]",
+        ),
+        (r"\bcb[tak]_[A-Za-z0-9_-]{8,}\b", "[REDACTED]"),
+        (
+            r"\b(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}|ya29\.[A-Za-z0-9._-]{8,}|sk-[A-Za-z0-9_-]{8,})\b",
+            "[REDACTED]",
+        ),
+    )
+    for pattern, replacement in patterns:
+        raw = _re.sub(pattern, replacement, raw)
+    return _truncate_bridge_text(raw, limit)
+
+
+def _bridge_cred_subprocess(
+    bridge_bin, args, timeout=60, cred_url=None, home=None, extra_env=None
+):
+    """跑 bridge cred 子命令；显式传 BRIDGE_CRED_URL/HOME，输出只做脱敏诊断。"""
+    env = os.environ.copy()
+    url = _bridge_cred_broker_url(cred_url)
+    if url:
+        env["BRIDGE_CRED_URL"] = url
+    if home is not None and str(home).strip():
+        env["HOME"] = str(home).strip()
+    if isinstance(extra_env, dict):
+        for key, value in extra_env.items():
+            if value is not None:
+                env[str(key)] = str(value)
     try:
         res = subprocess.run(
             [str(bridge_bin)] + list(args),
             capture_output=True,
             text=True,
             timeout=timeout,
+            env=env,
         )
         rc = int(getattr(res, "returncode", 1))
         out = "%s\n%s" % (
@@ -312,47 +408,108 @@ def bridge_cred_helper_available(which=None, helper_path=None):
     return ""
 
 
+def _bridge_cred_install_home_reason(output, exc_name):
+    lowered = str(output or "").lower()
+    if "unknown command" in lowered or "unknown cred command" in lowered:
+        return "cred-subcommand-unavailable"
+    if "exists with different content" in lowered:
+        return "shim-conflict"
+    if exc_name:
+        return exc_name
+    return "nonzero-exit"
+
+
 def ensure_bridge_cred_shims(
     bridge_bin=None,
     install_dir=None,
     capability=None,
     which=None,
     helper_path=None,
+    cred_url=None,
+    homes=None,
 ):
     bridge_bin = str(bridge_bin or BRIDGE_BIN)
     install_dir = str(install_dir or BRIDGE_CRED_INSTALL_DIR)
-    rc, output, exc_name = _bridge_cred_subprocess(
-        bridge_bin, ["cred", "install", "-dir", install_dir]
+    url = _bridge_cred_broker_url(cred_url)
+    default_homes = globals().get("GIT_CRED_SESSION_HOMES") or ("/root", "/tmp")
+    home_list = tuple(
+        str(h).strip()
+        for h in (homes if homes is not None else default_homes)
+        if str(h).strip()
     )
-    if rc == 0:
+    if not home_list:
+        home_list = ("/root", "/tmp")
+
+    per_home_install = {}
+    failed_install_homes = []
+    first_install_rc = 0
+    first_install_reason = ""
+    for home in home_list:
+        home_cfg = os.path.join(home, ".gitconfig")
+        try:
+            pre_stat = os.stat(home_cfg)
+        except OSError:
+            pre_stat = None
+        rc, output, exc_name = _bridge_cred_subprocess(
+            bridge_bin,
+            ["cred", "install", "-dir", install_dir],
+            cred_url=url,
+            home=home,
+        )
+        # lane HOME（/tmp）既有 .gitconfig 的 mode/owner 不因 install 改写而漂移。
+        if pre_stat is not None:
+            try:
+                os.chmod(home_cfg, pre_stat.st_mode & 0o7777)
+            except OSError:
+                pass
+            try:
+                if hasattr(os, "chown"):
+                    os.chown(home_cfg, pre_stat.st_uid, pre_stat.st_gid)
+            except OSError:
+                pass
+        if rc == 0:
+            per_home_install[home] = {"state": "installed", "rc": 0}
+            continue
+        reason = _bridge_cred_install_home_reason(output, exc_name)
+        per_home_install[home] = {
+            "state": "degraded",
+            "rc": rc,
+            "reason": reason,
+        }
+        if not failed_install_homes:
+            first_install_rc = rc
+            first_install_reason = reason
+        failed_install_homes.append(home)
+
+    if not failed_install_homes:
         install_state = {
             "state": "installed",
             "rc": 0,
             "bridge_bin": bridge_bin,
             "dir": install_dir,
+            "homes": per_home_install,
         }
     else:
-        lowered = output.lower()
-        if "unknown command" in lowered or "unknown cred command" in lowered:
-            reason = "cred-subcommand-unavailable"
-        elif "exists with different content" in lowered:
-            reason = "shim-conflict"
-        elif exc_name:
-            reason = exc_name
-        else:
-            reason = "nonzero-exit"
         install_state = {
             "state": "degraded",
-            "rc": rc,
-            "reason": reason,
+            "rc": first_install_rc,
+            "reason": first_install_reason or "nonzero-exit",
             "bridge_bin": bridge_bin,
             "dir": install_dir,
+            "homes": per_home_install,
+            "failed_home": failed_install_homes[0],
+            "failed_homes": failed_install_homes,
         }
     print("__BRIDGE_CRED_INSTALL__", json.dumps(install_state, sort_keys=True), flush=True)
     if install_state["state"] != "installed":
         print(
-            "bridge cred install degraded: %s rc=%s (continuing; bridge may predate credtools)"
-            % (install_state.get("reason"), install_state.get("rc")),
+            "bridge cred install degraded: %s rc=%s homes=%s "
+            "(continuing; bridge may predate credtools)"
+            % (
+                install_state.get("reason"),
+                install_state.get("rc"),
+                ",".join(failed_install_homes),
+            ),
             flush=True,
         )
 
@@ -384,28 +541,72 @@ def ensure_bridge_cred_shims(
     print("__BRIDGE_CRED_READINESS__", json.dumps(readiness, sort_keys=True), flush=True)
     result["readiness"] = readiness
 
-    drc, _dout, dexc = _bridge_cred_subprocess(
-        bridge_bin, ["cred", "doctor", "-capability-only", "-no-broker"]
-    )
+    per_home_doctor = {}
+    failed_doctor_homes = []
+    first_doctor_rc = 0
+    first_doctor_reason = ""
+    failed_outputs = []
+    ok_outputs = []
+    for home in home_list:
+        drc, dout, dexc = _bridge_cred_subprocess(
+            bridge_bin,
+            ["cred", "doctor", "-capability-only", "-no-broker"],
+            cred_url=url,
+            home=home,
+        )
+        home_doc = {
+            "ok": drc == 0,
+            "state": "ok" if drc == 0 else "failed",
+            "rc": drc,
+        }
+        if dexc:
+            home_doc["reason"] = dexc
+        safe = _sanitize_bridge_cred_output(dout, BRIDGE_CRED_DOCTOR_OUTPUT_MAX_BYTES)
+        if safe:
+            home_doc["output"] = safe[:512] if drc == 0 else safe[:1024]
+        per_home_doctor[home] = home_doc
+        if drc == 0:
+            if safe:
+                ok_outputs.append("[%s] %s" % (home, safe))
+            continue
+        if not failed_doctor_homes:
+            first_doctor_rc = drc
+            first_doctor_reason = dexc or ""
+        failed_doctor_homes.append(home)
+        failed_outputs.append("[%s] %s" % (home, dout or dexc or ""))
+
     doctor = {
-        "ok": drc == 0,
-        "state": "ok" if drc == 0 else "failed",
-        "rc": drc,
+        "ok": not failed_doctor_homes,
+        "state": "ok" if not failed_doctor_homes else "failed",
+        "rc": 0 if not failed_doctor_homes else first_doctor_rc,
+        "homes": per_home_doctor,
     }
-    if dexc:
-        doctor["reason"] = dexc
+    if failed_doctor_homes:
+        doctor["failed_home"] = failed_doctor_homes[0]
+        doctor["failed_homes"] = failed_doctor_homes
+        if first_doctor_reason:
+            doctor["reason"] = first_doctor_reason
+        doctor["output"] = _sanitize_bridge_cred_output(
+            "\n".join(failed_outputs), BRIDGE_CRED_DOCTOR_OUTPUT_MAX_BYTES
+        )
+    elif ok_outputs:
+        doctor["output"] = _sanitize_bridge_cred_output("\n".join(ok_outputs), 512)
     if not doctor["ok"]:
         print(
-            "gitcred capability doctor failed: rc=%s reason=%s "
+            "gitcred capability doctor failed: rc=%s homes=%s reason=%s output=%s "
             "(logged once per bootstrap tick; gitcred injection remains fail-closed)"
-            % (doctor.get("rc"), doctor.get("reason") or "nonzero-exit"),
+            % (
+                doctor.get("rc"),
+                ",".join(failed_doctor_homes),
+                doctor.get("reason") or "nonzero-exit",
+                doctor.get("output") or "",
+            ),
             flush=True,
         )
     print("__BRIDGE_CRED_DOCTOR__", json.dumps(doctor, sort_keys=True), flush=True)
     result["doctor"] = doctor
     return result
 '''
-
 #: 租约 bootstrap 统一 staging 自检（2026-12-15）：新租约（尤其轮换后）没有
 #: colab-lab checkout，也没有外部 sync push 的窗口；bootstrap 自己把
 #: okx_hygiene 等 harness 模块落到 /work/.colab-lab/harness，并对
@@ -622,6 +823,8 @@ REAP_MIN_AGE = @@REAP_MIN_AGE@@
 OKX_LANE_TTL_S = @@OKX_LANE_TTL_S@@
 #: git 凭据 capability-only 模式（默认关；关时下面走旧 staging 路径）。
 GIT_CRED_CAPABILITY = @@GIT_CRED_CAPABILITY@@
+#: 公开 cred-broker URL（渲染期从现有 env/lane.env 解析；缺失回退既有 canonical）。
+BRIDGE_CRED_URL = @@BRIDGE_CRED_URL@@
 # —— 执行端二次装载（Phase 1）——
 # loader 本体 + 配置 + 全部 manifest 由控制面渲染时嵌入：租约侧没有仓库 checkout。
 # 框架层只认 installer id，不认 agent/mcp/skill 的名字；名字/版本/sha 全在清单里。
@@ -877,7 +1080,7 @@ def ensure_bridge():
         os.replace(tmp, BRIDGE_BIN)
         state = "downloaded"
     # bridge 校验/落盘后必须生成 credtools shim（旧二进制缺 cred 子命令只降级）。
-    ensure_bridge_cred_shims()
+    ensure_bridge_cred_shims(cred_url=BRIDGE_CRED_URL)
     return state
 
 

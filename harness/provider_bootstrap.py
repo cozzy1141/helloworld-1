@@ -72,6 +72,14 @@ DEFAULT_CODEX_ACP_PACKAGE = "@agentclientprotocol/codex-acp@2.12.0"
 DEFAULT_CODEX_ACP_PREFIX = "/work/codexacp"
 DEFAULT_NODE_VERSION = "22.14.0"
 
+
+def resolve_cred_url() -> str:
+    """公开 cred-broker URL：复用 control-plane env/lane.env 解析（无值回退 canonical）。"""
+    import gitcred_capability
+
+    return gitcred_capability.resolve_cred_url()
+
+
 #: Go 工具链单点定义（2026-12-15 EXECUTOR-GO-TOOLCHAIN-1808）：与 bridge 的
 #: go.mod 对齐——bridge 要求 go 1.27（见 reports/kaggle-register-name-fix-
 #: 20261210.md 租约本地实测 go1.27.5），此处 pin 该线已验证补丁 1.27.5。
@@ -749,6 +757,7 @@ def render_vm_systemd_install(
         f"BRIDGE_URL={q(spec.bridge_url)}",
         f"BRIDGE_SHA256={q(spec.bridge_sha256)}",
         f"BRIDGE_BIN={q(spec.bridge_bin)}",
+        f"BRIDGE_CRED_URL={q(resolve_cred_url())}",
         f"NODE_VERSION={q(spec.node_version)}",
         f"NODE_SHA256={q(spec.node_sha256)}",
         f"GO_VERSION={q(spec.go_version)}",
@@ -901,22 +910,27 @@ def render_vm_systemd_install(
         "    chmod 0755 \"$tmp\"",
         "    mv \"$tmp\" \"$BRIDGE_BIN\"",
         "  fi",
-        "  if \"$BRIDGE_BIN\" cred install -dir /usr/local/bin >/dev/null 2>&1; then",
-        "    echo \"bridge cred install: installed shims in /usr/local/bin\"",
-        "  else",
-        "    rc=$?",
-        "    echo \"bridge cred install degraded rc=$rc (continuing; bridge may predate credtools)\" >&2",
-        "  fi",
+        "  local cred_home rc",
+        "  for cred_home in /root /tmp; do",
+        "    if HOME=\"$cred_home\" BRIDGE_CRED_URL=\"$BRIDGE_CRED_URL\" \"$BRIDGE_BIN\" cred install -dir /usr/local/bin >/dev/null 2>&1; then",
+        "      echo \"bridge cred install: installed shims in /usr/local/bin (HOME=$cred_home)\"",
+        "    else",
+        "      rc=$?",
+        "      echo \"bridge cred install degraded rc=$rc HOME=$cred_home (continuing; bridge may predate credtools)\" >&2",
+        "    fi",
+        "  done",
         "  if [ \"${GIT_CRED_CAPABILITY:-0}\" = \"1\" ] || [ \"${COLAB_LEASE_GITCRED_CAPABILITY:-0}\" = \"1\" ]; then",
         "    if ! command -v cred-git-helper >/dev/null 2>&1 && [ ! -f /usr/local/bin/cred-git-helper ]; then",
         "      echo \"gitcred capability readiness failed: missing cred-git-helper (PATH or /usr/local/bin/cred-git-helper)\" >&2",
         "    fi",
-        "    if \"$BRIDGE_BIN\" cred doctor -capability-only -no-broker >/dev/null 2>&1; then",
-        "      echo \"gitcred capability doctor: ok\"",
-        "    else",
-        "      rc=$?",
-        "      echo \"gitcred capability doctor failed rc=$rc (continuing; gitcred injection remains fail-closed)\" >&2",
-        "    fi",
+        "    for cred_home in /root /tmp; do",
+        "      if HOME=\"$cred_home\" BRIDGE_CRED_URL=\"$BRIDGE_CRED_URL\" \"$BRIDGE_BIN\" cred doctor -capability-only -no-broker >/dev/null 2>&1; then",
+        "        echo \"gitcred capability doctor: ok (HOME=$cred_home)\"",
+        "      else",
+        "        rc=$?",
+        "        echo \"gitcred capability doctor failed rc=$rc HOME=$cred_home (continuing; gitcred injection remains fail-closed)\" >&2",
+        "      fi",
+        "    done",
         "  fi",
         "}",
         "",
@@ -1094,6 +1108,7 @@ CLAIM_BACKEND = @@CLAIM_BACKEND@@
 BRIDGE_URL = @@BRIDGE_URL@@
 BRIDGE_SHA = @@BRIDGE_SHA@@
 BRIDGE_BIN = @@BRIDGE_BIN@@
+BRIDGE_CRED_URL = @@BRIDGE_CRED_URL@@
 PI_PACKAGE = @@PI_PACKAGE@@
 PI_ENABLED = @@PI_ENABLED@@
 PI_VERSION = @@PI_VERSION@@
@@ -1339,7 +1354,7 @@ def ensure_bridge():
         os.replace(BRIDGE_BIN + ".tmp", BRIDGE_BIN)
         state = "downloaded"
     # bridge 校验/落盘后必须生成 credtools shim（旧二进制缺 cred 子命令只降级）。
-    ensure_bridge_cred_shims()
+    ensure_bridge_cred_shims(cred_url=BRIDGE_CRED_URL)
     return state
 
 
@@ -1551,6 +1566,7 @@ if __name__ == "__main__":
         "ARTIFACTS": artifacts,
         "GIT_CRED_STAGE_ROOTS": [str(r) for r in spec.git_cred_stage_roots],
         "GIT_CRED_CAPABILITY": bool(spec.git_cred_capability),
+        "BRIDGE_CRED_URL": resolve_cred_url(),
         "HARNESS_STAGE_DIR": staging_bundle.STAGE_DIR,
         "HARNESS_STAGE_SOURCES": staging_bundle.stage_sources(),
     }

@@ -158,8 +158,13 @@ def test_ensure_bridge_runs_cred_install_after_verification(
     assert bridge_bin.read_bytes() == payload
     install_calls = [c for c in fake.calls if "install" in c["argv"]]
     assert [c["argv"] for c in install_calls] == [
-        [str(bridge_bin), "cred", "install", "-dir", "/usr/local/bin"]
+        [str(bridge_bin), "cred", "install", "-dir", "/usr/local/bin"],
+        [str(bridge_bin), "cred", "install", "-dir", "/usr/local/bin"],
     ]
+    assert [c["kwargs"]["env"]["HOME"] for c in install_calls] == ["/root", "/tmp"]
+    for call in install_calls:
+        env = call["kwargs"]["env"]
+        assert env.get("BRIDGE_CRED_URL", "").startswith("http")
     out = capsys.readouterr().out
     state = _marker(out, "__BRIDGE_CRED_INSTALL__")
     assert state["state"] == "installed" and state["rc"] == 0
@@ -182,9 +187,14 @@ def test_colab_ensure_bridge_also_runs_cred_install_after_cached(
 
     assert ns["ensure_bridge"]() == "cached"
     assert [c["argv"] for c in fake.calls] == [
-        [path, "cred", "install", "-dir", "/usr/local/bin"]
+        [path, "cred", "install", "-dir", "/usr/local/bin"],
+        [path, "cred", "install", "-dir", "/usr/local/bin"],
     ]
-    assert _marker(capsys.readouterr().out, "__BRIDGE_CRED_INSTALL__")["state"] == "installed"
+    assert [c["kwargs"]["env"]["HOME"] for c in fake.calls] == ["/root", "/tmp"]
+    state = _marker(capsys.readouterr().out, "__BRIDGE_CRED_INSTALL__")
+    assert state["state"] == "installed"
+    assert state["homes"]["/root"]["state"] == "installed"
+    assert state["homes"]["/tmp"]["state"] == "installed"
 
 
 # —— 2) 旧二进制无 cred 子命令：降级不硬失败；helper 缺失 fail-closed ——
@@ -227,14 +237,24 @@ def test_old_bridge_without_cred_subcommand_degrades_and_doctor_logs(
     assert "needs cred-git-helper" in readiness["error"]
     assert "gitcred capability readiness failed" in out
     doctor = _marker(out, "__BRIDGE_CRED_DOCTOR__")
-    assert doctor == {"ok": False, "state": "failed", "rc": 2}
+    assert doctor["ok"] is False and doctor["state"] == "failed" and doctor["rc"] == 2
+    assert doctor["failed_home"] == "/root"
+    assert doctor["failed_homes"] == ["/root", "/tmp"]
     assert "gitcred capability doctor failed" in out
     assert [c["argv"] for c in fake.calls] == [
         [path, "cred", "install", "-dir", "/usr/local/bin"],
+        [path, "cred", "install", "-dir", "/usr/local/bin"],
+        [path, "cred", "doctor", "-capability-only", "-no-broker"],
         [path, "cred", "doctor", "-capability-only", "-no-broker"],
     ]
-    # 旧二进制失败原因输出不回显、不泄漏。
-    assert "unknown command" not in out
+    assert [c["kwargs"]["env"]["HOME"] for c in fake.calls] == [
+        "/root",
+        "/tmp",
+        "/root",
+        "/tmp",
+    ]
+    # 2026-12-17: doctor 失败需带脱敏诊断输出（不再整段吞掉）。
+    assert "unknown command" in doctor["output"]
 
     # helper 缺失时 gitcred 注入本身仍 fail-closed（不回退 PAT）。
     for key, value in CRED_ENV.items():
