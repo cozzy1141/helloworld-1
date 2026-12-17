@@ -2614,6 +2614,164 @@ class KernelDeadRetireTest(unittest.TestCase):
                 cfg_mod.kernel_dead_retire_after()
 
 
+
+class WorkspaceProvisionMaintenanceTest(unittest.TestCase):
+    """存量 active 租约 provisioning 兜底：monitor 补跑同一内嵌模块。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+        self.store = sch.StateStore(self.base / "state.json")
+        self.rt = FakeRuntime()
+        self.cfg = el.LeaseConfig(
+            bridge_url="https://colab.example/dl/bridge/deadbeef",
+            bridge_sha256="deadbeef",
+            ttl_s=3600,
+            monitor_interval_s=60,
+            sync_workspace=False,
+            workspace_src_root=str(self.base),
+        )
+        self.mgr = el.LeaseManager(
+            self.store,
+            token_for=lambda slug: TOKEN,
+            relay_token=RELAY_TOKEN,
+            config=self.cfg,
+            allocate=self.rt.allocate,
+            start_keepalive=self.rt.start_keepalive,
+            create_session=self.rt.create_session,
+            execute_code=self.rt.execute_code,
+            unassign=self.rt.unassign,
+            allocate_existing=self.rt.allocate_existing,
+        )
+        self.lease_id = "aabbccddeeff"
+
+    def tearDown(self):
+        self.mgr.shutdown()
+        self._tmp.cleanup()
+
+    def _seed_active(self):
+        now = time.time()
+        rec = {
+            "id": self.lease_id,
+            "account": "primary",
+            "status": el.LEASE_ACTIVE,
+            "accelerator": "CPU",
+            "name": "colab",
+            "role": "active",
+            "created": now - 120,
+            "started": now - 60,
+            "updated": now - 60,
+            "expires_at": now + 3600,
+            "endpoint": "m-s-test",
+            "last_probe_at": None,
+        }
+        self.store.add_lease(rec)
+        self.mgr._live[self.lease_id] = {
+            "token": TOKEN,
+            "endpoint": "m-s-test",
+            "proxy_url": "https://proxy.invalid",
+            "proxy_token": PROXY_TOKEN,
+            "kernel_id": "kernel-1",
+            "keepalive": None,
+        }
+        return rec
+
+    def _state_stdout(self, *, complete: bool, degraded: bool, failed: list[str]):
+        doc = {
+            "work_root": "/work",
+            "repos": {name: {"status": "failed" if name in failed else "provisioned"}
+                      for name in ("bridge", "colab-lab", "newapi", "one-agent")},
+            "provisioned": [] if failed else ["bridge", "colab-lab", "newapi", "one-agent"],
+            "existing": [],
+            "failed": failed,
+            "ok": [n for n in ("bridge", "colab-lab", "newapi", "one-agent")
+                   if n not in failed],
+            "degraded": degraded,
+            "complete": complete,
+        }
+        return (
+            el.WORKSPACE_PROVISION_STATE_MARKER + " "
+            + json.dumps(doc, sort_keys=True) + "\n"
+        )
+
+    def _wait_for(self, pred, timeout: float = 5.0) -> bool:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if pred():
+                return True
+            time.sleep(0.01)
+        return pred()
+
+    def test_old_active_lease_runs_embedded_provisioning_once(self):
+        self.rt.exec_stdout = self._state_stdout(
+            complete=True, degraded=False, failed=[]
+        )
+        rec = self._seed_active()
+        self.assertTrue(self.mgr._maybe_workspace_provision(rec, time.time()))
+        self.assertTrue(self._wait_for(
+            lambda: (self.mgr.get(self.lease_id) or {}).get(
+                "workspace_provision_complete"
+            ) is True
+        ))
+        self.assertTrue(self._wait_for(lambda: self.mgr._provisioning == set()))
+        prov_execs = [
+            e for e in self.rt.execs
+            if el.WORKSPACE_PROVISION_STATE_MARKER in e["code"]
+        ]
+        self.assertEqual(len(prov_execs), 1)
+        self.assertIn("__BRIDGE_WORKSPACE_PROVISION__", prov_execs[0]["code"])
+        self.assertEqual(prov_execs[0]["timeout"], 900)
+        out = self.mgr.get(self.lease_id)
+        self.assertTrue(out.get("workspace_provision_complete"))
+        self.assertFalse(out.get("workspace_provision_degraded"))
+        self.assertEqual(out.get("workspace_provision_attempts"), 1)
+        self.assertEqual(out.get("workspace_provision_failures"), 0)
+        self.assertEqual(out.get("workspace_provision_failed"), [])
+        # complete 后即使过了 interval 也不再补跑。
+        self.assertFalse(
+            self.mgr._maybe_workspace_provision(out, time.time() + 100000)
+        )
+
+    def test_degraded_provisioning_waits_interval_before_retry(self):
+        self.rt.exec_stdout = self._state_stdout(
+            complete=False, degraded=True, failed=["bridge", "newapi", "one-agent"]
+        )
+        rec = self._seed_active()
+        now = time.time()
+        self.assertTrue(self.mgr._maybe_workspace_provision(rec, now))
+        self.assertTrue(self._wait_for(
+            lambda: (self.mgr.get(self.lease_id) or {}).get(
+                "workspace_provision_degraded"
+            ) is True
+        ))
+        self.assertTrue(self._wait_for(lambda: self.mgr._provisioning == set()))
+        out = self.mgr.get(self.lease_id)
+        self.assertFalse(out.get("workspace_provision_complete"))
+        self.assertEqual(
+            out.get("workspace_provision_failed"),
+            ["bridge", "newapi", "one-agent"],
+        )
+        last = float(out.get("last_workspace_provision_at") or 0)
+        self.assertFalse(self.mgr._maybe_workspace_provision(out, last + 10))
+        self.assertTrue(
+            self.mgr._maybe_workspace_provision(out, last + 3601)
+        )
+        self.assertTrue(self._wait_for(lambda: self.mgr._provisioning == set()))
+
+    def test_bootstrap_state_marker_is_parsed_into_metadata(self):
+        stdout = self._state_stdout(
+            complete=False, degraded=True, failed=["newapi"]
+        )
+        parsed = el._workspace_provision_result(stdout)
+        self.assertIsNotNone(parsed)
+        fields = el._workspace_provision_state_fields(parsed, 123.0)
+        self.assertEqual(fields["workspace_provisioned_at"], 123.0)
+        self.assertFalse(fields["workspace_provision_complete"])
+        self.assertTrue(fields["workspace_provision_degraded"])
+        self.assertEqual(fields["workspace_provision_failed"], ["newapi"])
+        self.assertEqual(fields["workspace_provision_repo_count"], 4)
+
+
 class BridgeMaintPolicyTest(unittest.TestCase):
     """blocking 开时维护面不得经同 kernel cell 队列（AB 饿死修复）。
 

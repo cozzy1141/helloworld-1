@@ -299,3 +299,26 @@ def test_embedded_template_runs_and_degrades_with_marker_output(tmp_path: Path):
         assert (work / name / ".git").exists()
     state = json.loads((work / ".colab-lab" / "workspace-provision.json").read_text())
     assert state["failed"] == ["one-agent"]
+
+
+def test_active_lease_maintenance_code_prints_state_marker_and_lands_repos(tmp_path: Path):
+    local = {name: _make_bare_repo(tmp_path, name) for name in REPO_NAMES}
+    cfg = _global_config_rewriting_github(tmp_path, local)
+    work = tmp_path / "work"
+    code = ct.workspace_provision_code(work_root=str(work))
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        text=True,
+        capture_output=True,
+        env=_env_with_config(cfg),
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    marker = ct.WORKSPACE_PROVISION_STATE_MARKER + " "
+    line = next(line for line in proc.stdout.splitlines() if line.startswith(marker))
+    result = json.loads(line[len(marker):])
+    assert result["complete"] is True
+    assert result["degraded"] is False
+    assert (work / ".colab-lab" / "workspace-provision.json").exists()
+    for name in REPO_NAMES:
+        assert (work / name / ".git").exists(), f"{name} missing .git"

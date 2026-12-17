@@ -849,6 +849,22 @@ def run_workspace_provision(work_root="/work", **kwargs):
 
 
 _WORKSPACE_PROVISION_TEMPLATE = _build_workspace_provision_template()
+WORKSPACE_PROVISION_STATE_MARKER = "__BRIDGE_WORKSPACE_PROVISION_STATE__"
+
+
+def workspace_provision_code(work_root: str = "/work") -> str:
+    """生成 active 租约维护 cell：复用同一份内嵌 provisioning 模块。
+
+    与 bootstrap 的 provisioning 段同源（``_WORKSPACE_PROVISION_TEMPLATE``），
+    只在末尾补一个 marker 输出供维护侧解析落盘结果。
+    """
+    root = str(work_root or "/work")
+    return _WORKSPACE_PROVISION_TEMPLATE + (
+        "\nworkspace_provision_state = run_workspace_provision(work_root=%r)\n"
+        "print(%r, _wp_json.dumps(workspace_provision_state, sort_keys=True), flush=True)\n"
+        % (root, WORKSPACE_PROVISION_STATE_MARKER)
+    )
+
 
 _BOOTSTRAP_TEMPLATE = r'''
 import base64, hashlib, io, json, os, re, shutil, signal, subprocess, sys, tarfile, tempfile, time, urllib.request
