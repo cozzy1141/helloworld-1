@@ -68,6 +68,8 @@ from colab_templates import (
     _KILL_TEMPLATE,
     _PI_PROBE_TEMPLATE,
     _PROBE_TEMPLATE,
+    WORKSPACE_PROVISION_STATE_MARKER,
+    workspace_provision_code,
 )
 
 #: 结构化日志进 admin 日志（admin 用 logging_setup 配根日志器）。
@@ -234,6 +236,13 @@ OKX_SWEEP_ENABLED = True
 OKX_SWEEP_INTERVAL_S = 60.0
 OKX_SWEEP_TIMEOUT_S = 45
 OKX_SWEEP_PRESSURE_FREE_GIB = float(okx_hygiene.DEFAULT_PRESSURE_FREE_GIB)
+#: 四仓 provisioning 兜底：存量 active 租约（bootstrap 早于代码部署）不会
+#: 再跑 bootstrap，由 monitor 按此间隔补跑同一份内嵌模块；成功（含按仓
+#: degrade）后按 interval 复检，无 marker/调用失败按较短 retry 退避。
+WORKSPACE_PROVISION_ENABLED = True
+WORKSPACE_PROVISION_INTERVAL_S = 3600.0
+WORKSPACE_PROVISION_RETRY_S = 300.0
+WORKSPACE_PROVISION_TIMEOUT_S = 900
 #: 到期前主动轮换：剩余时间低于 ROTATE_BEFORE_S 时标记 rotation=scheduled；
 #: 低于 ROTATE_GRACE_S 时停旧建新（单 runtime 槽位，无法双租约并行）。
 ROTATE_BEFORE_S = 1800
@@ -1526,6 +1535,12 @@ class LeaseConfig:
     okx_sweep_interval_s: float = OKX_SWEEP_INTERVAL_S
     okx_sweep_timeout_s: int = OKX_SWEEP_TIMEOUT_S
     okx_sweep_pressure_free_gib: float = OKX_SWEEP_PRESSURE_FREE_GIB
+    #: 存量 active 租约四仓 provisioning 兜底（monitor 维护 cell）。
+    workspace_provision: bool = WORKSPACE_PROVISION_ENABLED
+    workspace_provision_interval_s: float = WORKSPACE_PROVISION_INTERVAL_S
+    workspace_provision_retry_s: float = WORKSPACE_PROVISION_RETRY_S
+    workspace_provision_timeout_s: int = WORKSPACE_PROVISION_TIMEOUT_S
+    workspace_provision_root: str = "/work"
     #: git 凭据 capability-only 模式（bridge cred-broker）。默认关：旧 staged
     #: PAT 路径逐字节不变。开启（或 env COLAB_LEASE_GITCRED_CAPABILITY=1）后
     #: 不写任何 ``.git-credentials`` 副本、不设 store helper，只透传/校验
@@ -2123,6 +2138,35 @@ def _safe_json(raw: Any) -> Any:
         return None
 
 
+def _workspace_provision_result(stdout: Any) -> dict[str, Any] | None:
+    """解析维护 cell 的 ``__BRIDGE_WORKSPACE_PROVISION_STATE__ <json>``。"""
+    marker = WORKSPACE_PROVISION_STATE_MARKER
+    for line in str(stdout or "").splitlines():
+        if not line.startswith(marker + " "):
+            continue
+        raw = _safe_json(line.split(" ", 1)[1])
+        return raw if isinstance(raw, dict) else None
+    return None
+
+
+def _workspace_provision_state_fields(result: Any, now: float) -> dict[str, Any]:
+    """把 provisioning 结果压成 lease 记录里的元数据（不含仓库内容/凭据）。"""
+    if not isinstance(result, dict):
+        return {}
+    repos = result.get("repos")
+    failed = [str(x) for x in (result.get("failed") or []) if str(x)][:10]
+    ok_repos = [str(x) for x in (result.get("ok") or []) if str(x)][:10]
+    return {
+        "workspace_provisioned_at": now,
+        "last_workspace_provision_at": now,
+        "workspace_provision_complete": bool(result.get("complete")),
+        "workspace_provision_degraded": bool(result.get("degraded")),
+        "workspace_provision_failed": failed,
+        "workspace_provision_ok": ok_repos,
+        "workspace_provision_repo_count": len(repos) if isinstance(repos, dict) else 0,
+    }
+
+
 #: 同 kernel 排队超时（3701 原文 "Timed out waiting for kernel execution"）：
 #: cell 排在阻塞 wait cell 之后、根本没在 kernel 上执行过。这与「kernel 通、
 #: serve 死」是两回事——前者同 kernel 重启只会继续排队，后者才适合原地重启。
@@ -2662,6 +2706,8 @@ class LeaseManager:
         self._heartbeating: set[str] = set()
         #: OKX 卫生 sweep 在途的租约（单飞，避免 monitor 每 tick 堆 cell）。
         self._sweeping: set[str] = set()
+        #: 存量 active 租约 provisioning 兜底单飞。
+        self._provisioning: set[str] = set()
         #: kernel-dead 连续计数/退休串行化：心跳与 sweep 是两个 worker，
         #: 必须共享同一个 read-modify-write 临界区，否则两次并发 404 会
         #: 各自读到 0 -> 1，永远达不到阈值（或重复退休）。
@@ -6669,6 +6715,186 @@ class LeaseManager:
                 self._sweeping.discard(lease_id)
             self._forget(threading.current_thread())
 
+    def _maybe_workspace_provision(self, rec: dict[str, Any], now: float) -> bool:
+        """monitor 每轮调：存量 active 租约补跑四仓 provisioning。
+
+        新租约的 bootstrap 已执行同一份内嵌模块；这里覆盖部署前已 active、
+        不会重跑 bootstrap 的租约。bootstrap 结果 marker 会写入元数据，
+        complete 后永不再发，degraded 按 interval 复检，失败按 retry 退避。
+        """
+        if rec.get("status") != LEASE_ACTIVE:
+            return False
+        if not bool(
+            getattr(self.cfg, "workspace_provision", WORKSPACE_PROVISION_ENABLED)
+        ):
+            return False
+        if rec.get("workspace_provision_complete"):
+            return False
+        lease_id = str(rec.get("id") or "")
+        if not lease_id:
+            return False
+        status, streak, _evidence, _source, _last_at = self._maintenance_lease_state(
+            lease_id
+        )
+        if status != LEASE_ACTIVE or streak > 0:
+            return False
+        last = float(rec.get("last_workspace_provision_at") or 0.0)
+        if last > 0:
+            if rec.get("workspace_provision_degraded"):
+                interval = float(
+                    getattr(
+                        self.cfg,
+                        "workspace_provision_interval_s",
+                        WORKSPACE_PROVISION_INTERVAL_S,
+                    )
+                    or WORKSPACE_PROVISION_INTERVAL_S
+                )
+            else:
+                interval = float(
+                    getattr(
+                        self.cfg,
+                        "workspace_provision_retry_s",
+                        WORKSPACE_PROVISION_RETRY_S,
+                    )
+                    or WORKSPACE_PROVISION_RETRY_S
+                )
+            if now - last < max(1.0, interval):
+                return False
+        if lease_id in self._provisioning or lease_id in self._restarting_serve:
+            return False
+        with self._lock:
+            if lease_id in self._provisioning or lease_id in self._restarting_serve:
+                return False
+            live = dict(self._live.get(lease_id) or {})
+            if not live or not live.get("kernel_id"):
+                return False
+            self._provisioning.add(lease_id)
+        self._spawn(
+            self._workspace_provision_worker,
+            lease_id,
+            str(rec.get("name") or self.cfg.name),
+            live,
+        )
+        return True
+
+    def _workspace_provision_worker(
+        self, lease_id: str, name: str, live: dict[str, Any]
+    ) -> None:
+        """provisioning 兜底 worker：解析 marker 并更新租约元数据。"""
+        result: dict[str, Any] | None = None
+        attempted = False
+        failure_detail = ""
+        try:
+            proxy_url = live.get("proxy_url") or ""
+            proxy_token = live.get("proxy_token") or ""
+            kernel_id = live.get("kernel_id") or ""
+            token = live.get("token") or ""
+            endpoint = live.get("endpoint") or ""
+            if not (proxy_url and kernel_id):
+                return
+            if not self._maintenance_request_allowed(lease_id, live):
+                return
+            attempted = True
+            code = workspace_provision_code(
+                work_root=str(
+                    getattr(self.cfg, "workspace_provision_root", "/work") or "/work"
+                )
+            )
+            out, err, rc = self._maint_execute_code(
+                name,
+                proxy_url,
+                proxy_token,
+                kernel_id,
+                code,
+                timeout=int(
+                    getattr(
+                        self.cfg,
+                        "workspace_provision_timeout_s",
+                        WORKSPACE_PROVISION_TIMEOUT_S,
+                    )
+                    or WORKSPACE_PROVISION_TIMEOUT_S
+                ),
+                access_token=token,
+                endpoint=endpoint,
+            )
+            result = _workspace_provision_result(out)
+            if result is not None:
+                logger.info(
+                    "workspace_provision_ok lease_id=%s rc=%s complete=%s"
+                    " degraded=%s ok=%s failed=%s",
+                    lease_id,
+                    rc,
+                    bool(result.get("complete")),
+                    bool(result.get("degraded")),
+                    ",".join(result.get("ok") or []),
+                    ",".join(result.get("failed") or []),
+                )
+                if result.get("degraded"):
+                    logger.warning(
+                        "workspace_provision_degraded lease_id=%s failed=%s",
+                        lease_id,
+                        ",".join(result.get("failed") or []),
+                    )
+            else:
+                failure_detail = f"rc={rc} {err or ''}\n{out or ''}"[-400:]
+                logger.warning(
+                    "workspace_provision_failed lease_id=%s rc=%s stderr=%s",
+                    lease_id,
+                    rc,
+                    _redact((err or "")[-200:]),
+                )
+        except Exception as exc:  # noqa: BLE001 — 补跑失败不触发恢复
+            failure_detail = f"{type(exc).__name__}: {exc}"
+            logger.warning(
+                "workspace_provision_error lease_id=%s error=%s",
+                lease_id,
+                _redact(f"{type(exc).__name__}: {exc}"),
+            )
+        finally:
+            if attempted:
+                try:
+                    now = self.now()
+                    cur = self.store.find_lease(lease_id) or {}
+                    attempts = int(cur.get("workspace_provision_attempts") or 0) + 1
+                    failures = int(
+                        cur.get("workspace_provision_failures") or 0
+                    ) + (0 if result is not None else 1)
+                    fields: dict[str, Any] = {
+                        "last_workspace_provision_at": now,
+                        "workspace_provision_attempts": attempts,
+                        "workspace_provision_failures": failures,
+                    }
+                    if result is not None:
+                        fields.update(
+                            _workspace_provision_state_fields(result, now)
+                        )
+                    else:
+                        fields["workspace_provision_error"] = _redact(
+                            failure_detail[-200:]
+                        )
+                    self._update_if(lease_id, LEASE_ACTIVE, **fields)
+                    if result is not None:
+                        self._note_kernel_alive(
+                            lease_id, source="workspace_provision"
+                        )
+                    elif failure_detail:
+                        evidence = self._kernel_missing_reason(failure_detail)
+                        if evidence:
+                            self._note_kernel_dead_failure(
+                                lease_id,
+                                source="workspace_provision",
+                                evidence=evidence,
+                            )
+                except Exception as exc:  # noqa: BLE001 — 状态写失败不吞清理
+                    logger.warning(
+                        "workspace_provision_state_error lease_id=%s error=%s",
+                        lease_id,
+                        type(exc).__name__,
+                    )
+            with self._lock:
+                self._provisioning.discard(lease_id)
+            self._forget(threading.current_thread())
+
     def _sync_workspace_worker(self, lease_id: str) -> None:
         try:
             self.sync_workspace(lease_id)
@@ -6800,6 +7026,12 @@ class LeaseManager:
                     + _bootstrap_error_excerpt(stdout, stderr, token, self.relay_token)
                 )
             now = self.now()
+            wp_state = _workspace_provision_result(stdout)
+            wp_fields = (
+                _workspace_provision_state_fields(wp_state, now)
+                if wp_state is not None
+                else {}
+            )
             # compare-and-set：stop 若已把状态改成 stopping/stopped，这里必须失败，
             # 不能把租约“复活”成 active。远端 serve 已经起来，补一刀 kill。
             updated = self._update_if(
@@ -6815,6 +7047,7 @@ class LeaseManager:
                 go_version=_marker(stdout or "", "__BRIDGE_GO__"),
                 pi_version=_marker(stdout or "", "__BRIDGE_PI__"),
                 error=None,
+                **wp_fields,
             )
             if updated is None:
                 self._kill_remote(
@@ -7549,6 +7782,10 @@ class LeaseManager:
                 try:
                     self._maybe_okx_sweep(rec, now)
                 except Exception:  # noqa: BLE001 — 卫生 sweep 失败不能拖垮监控
+                    pass
+                try:
+                    self._maybe_workspace_provision(rec, now)
+                except Exception:  # noqa: BLE001 — provisioning 补跑失败不能拖垮监控
                     pass
             # provider-status 周期心跳（COLAB-PROVIDER-STATUS-0042）：无租约
             # 状态变更时 _publish 不触发，colab.json 会缺失/超过 120s stale
