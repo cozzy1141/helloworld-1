@@ -24,6 +24,9 @@ Phase 0 搭了骨架；Phase D 补齐 runner、参考解、回归门与页面载
 # 参考解基线（可解性证明）：Tier A 10/10、Tier B 40/40
 node eval/runner.mjs --mode reference
 
+# 不写仓库（CI / 集成 lane）：报告写到 --out，未给 --out 时写到 os.tmpdir() 新目录
+node eval/runner.mjs --mode reference --no-write
+
 # 交付态基线（按原样）：Tier A 0/10、Tier B 0/40（bug/stub 预期失败）
 node eval/runner.mjs --mode buggy
 
@@ -35,6 +38,11 @@ node eval/runner.mjs --mode patch --dir /path/to/patches --metrics /path/to/metr
 ```
 
 runner 每次在 `os.tmpdir()` 下建临时副本、覆盖后 `node --test`，跑完即删；不写仓库大文件。
+
+**写回行为**：默认（兼容旧用法）仍把报告写回 `eval/report.<mode>.json` 与 `eval/last-report.json`，
+供页面「载入报告」使用；跑完 `git status` 会变脏。加 `--no-write` 后不写仓库任何报告文件，
+报告改写到 `--out <file>`（给了的话）或 `os.tmpdir()` 下的新目录，路径会打印在输出里。
+CI / 集成 lane 应使用 `--no-write` 保持工作树干净。
 
 ## 报告与回归门
 

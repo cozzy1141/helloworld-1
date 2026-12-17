@@ -14,6 +14,12 @@
 //   --metrics <file>   JSON map id -> { tokens, cost, turns } merged into results
 //                      (populate from a real agent run; deterministic modes use 0).
 //   --out <file>       also write the report here.
+//   --no-write         keep the repo tree clean: do not write eval/report.<mode>.json
+//                      or eval/last-report.json. The report goes to --out when
+//                      given, otherwise to a fresh directory under os.tmpdir().
+//                      The default stays the legacy repo write for back-compat
+//                      (the browser page can load those files); CI / integration
+//                      runs should pass --no-write.
 //
 // The report schema matches eval/app.js (`EvalHarness.getReport()`), plus a
 // `gate` block; the browser page can load it (see app.js "Load report").
@@ -33,13 +39,14 @@ const TIER_A_REQUIRED = 10;
 const TIER_B_REQUIRED = 40;
 
 function parseArgs(argv) {
-  const args = { mode: "reference", dir: null, out: null, metrics: null };
+  const args = { mode: "reference", dir: null, out: null, metrics: null, noWrite: false };
   for (let i = 0; i < argv.length; i++) {
     const key = argv[i];
     if (key === "--mode") args.mode = argv[++i];
     else if (key === "--dir") args.dir = argv[++i];
     else if (key === "--out") args.out = argv[++i];
     else if (key === "--metrics") args.metrics = argv[++i];
+    else if (key === "--no-write") args.noWrite = true;
   }
   return args;
 }
@@ -160,16 +167,28 @@ function main() {
     results,
   };
 
-  const reportPath = join(HERE, `report.${args.mode}.json`);
-  writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`);
-  writeFileSync(join(HERE, "last-report.json"), `${JSON.stringify(report, null, 2)}\n`);
-  if (args.out) writeFileSync(args.out, `${JSON.stringify(report, null, 2)}\n`);
+  const payload = `${JSON.stringify(report, null, 2)}\n`;
+  let reportPath;
+  if (args.noWrite) {
+    // Never touch the repo in this mode. --out is the explicit destination;
+    // without it, keep the report in a fresh temp dir and print that path.
+    const dir = args.out ? null : mkdtempSync(join(tmpdir(), `oa-eval-${args.mode}-`));
+    reportPath = args.out || join(dir, `report.${args.mode}.json`);
+    writeFileSync(reportPath, payload);
+    if (dir) writeFileSync(join(dir, "last-report.json"), payload);
+  } else {
+    reportPath = join(HERE, `report.${args.mode}.json`);
+    writeFileSync(reportPath, payload);
+    writeFileSync(join(HERE, "last-report.json"), payload);
+    if (args.out) writeFileSync(args.out, payload);
+  }
 
   console.log(`mode=${args.mode}  total=${totals.total}  pass=${totals.pass}  fail=${totals.fail}`);
   console.log(`Tier A: ${passA}/${tierA.length}   Tier B: ${passB}/${tierB.length}`);
   const failing = results.filter((row) => row.status !== "pass").map((row) => row.id);
   if (failing.length) console.log(`failing: ${failing.join(", ")}`);
   console.log(`report: ${reportPath}`);
+  if (args.noWrite) console.log("no-write: repo report files untouched");
   console.log(
     `regression gate (Tier A ${TIER_A_REQUIRED}/${tierA.length} + Tier B ${TIER_B_REQUIRED}/${tierB.length}): ${
       gate.tierA.ok && gate.tierB.ok ? "PASS" : "FAIL"
