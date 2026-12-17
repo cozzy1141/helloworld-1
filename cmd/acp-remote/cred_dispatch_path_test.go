@@ -96,12 +96,7 @@ func TestDispatchProofRequiredBeforeIssuerContact(t *testing.T) {
 							refreshes.Add(1)
 							writeTestExec(w, report)
 						case len(ex.Argv) >= 3 && ex.Argv[2] == checkoutProbeScript:
-							// New main's pre-placement checkout gate treats an
-							// existing empty workspace as ready-to-degrade; the
-							// earlier checkout probe fixture returned "ready",
-							// which parses as a missing directory and quarantines
-							// the target before the credential gate runs.
-							writeTestExec(w, []byte("exists=1\n"))
+							writeTestExec(w, []byte("exists=1\ngitdir=1\nhead=1\norigin=https://github.com/owner/demo.git\n"))
 						default:
 							writeTestExec(w, nil)
 						}

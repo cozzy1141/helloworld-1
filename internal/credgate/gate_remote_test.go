@@ -151,3 +151,85 @@ func TestNewFromEnvForHomeUsesChildGitConfig(t *testing.T) {
 		t.Fatalf("standalone refresh should honor GIT_CONFIG_GLOBAL, got %v", g.cfg.GitConfigPaths)
 	}
 }
+
+func TestRefreshRepairsAllGitConfigStates(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("requires git")
+	}
+	const broker = "https://code.stickland.top/v1/cred"
+	const prefix = "https://code.stickland.top/v1/cred/v1/git/git/github/"
+	const key = "url." + prefix + ".insteadOf"
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, path string)
+	}{
+		{"absent", func(t *testing.T, path string) {
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"empty", func(t *testing.T, path string) {
+			if err := os.WriteFile(path, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"helper-only", func(t *testing.T, path string) {
+			if err := os.WriteFile(path, []byte("[credential]\n\thelper = !cred-git-helper\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"wrong-target", func(t *testing.T, path string) {
+			raw := "[credential]\n\thelper = !cred-git-helper\n[url \"" + prefix + "\"]\n\tinsteadOf = https://wrong.example/\n"
+			if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			g, _, _ := newFakeGate(t, "installed")
+			path := filepath.Join(t.TempDir(), ".gitconfig")
+			tc.setup(t, path)
+			g.cfg.GitConfigPaths = []string{path}
+			g.cfg.BrokerURL = broker
+			g.cfg.RewriteGitConfig = func(string) error { return nil }
+			g.cfg.RewriteGitRemote = nil // exercise the real persisted rewrite
+			audit, err := g.RefreshLocal(context.Background())
+			if err != nil {
+				t.Fatalf("refresh: %v audit=%+v", err, audit)
+			}
+			if !audit.GitRemoteRewriteOK || audit.GitRemoteRewrite != 1 || audit.Reason != "" {
+				t.Fatalf("unexpected audit: %+v", audit)
+			}
+			if audit.GitRewriteProof != BrokerRewriteProof(broker) {
+				t.Fatalf("proof = %q, want %q", audit.GitRewriteProof, BrokerRewriteProof(broker))
+			}
+			out, err := exec.Command("git", "config", "--file", path, "--get-all", key).Output()
+			if err != nil {
+				t.Fatalf("git config get-all: %v", err)
+			}
+			got := strings.Fields(string(out))
+			if len(got) != 2 || !((got[0] == "https://github.com/" && got[1] == "git@github.com:") || (got[0] == "git@github.com:" && got[1] == "https://github.com/")) {
+				t.Fatalf("insteadOf = %v", got)
+			}
+		})
+	}
+}
+
+func TestRefreshBrokerRewriteFailureIsStructured(t *testing.T) {
+	g, _, _ := newFakeGate(t, "installed")
+	// A directory at the config path is not a regular file; rewrite must fail
+	// loudly with the stable class and never report success.
+	path := filepath.Join(t.TempDir(), "gitconfig-is-a-dir")
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	g.cfg.GitConfigPaths = []string{path}
+	g.cfg.BrokerURL = "https://code.stickland.top/v1/cred"
+	g.cfg.RewriteGitConfig = func(string) error { return nil }
+	g.cfg.RewriteGitRemote = nil
+	audit, err := g.RefreshLocal(context.Background())
+	if err == nil || audit.Reason != "gitremote_rewrite_failed" || audit.GitRemoteRewriteOK || audit.GitRemoteRewrite != 0 {
+		t.Fatalf("failure was silent or misclassified: err=%v audit=%+v", err, audit)
+	}
+}

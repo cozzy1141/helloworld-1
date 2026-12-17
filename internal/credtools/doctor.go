@@ -425,10 +425,21 @@ func brokerRemoteRewriteOK(opts DoctorOptions) (bool, string) {
 	if err != nil {
 		return false, "git config unreadable: " + RedactKeyish(err.Error())
 	}
+	sawTarget := false
 	for _, v := range vals {
-		if strings.TrimSpace(v) == gitHubURLPrefix {
-			return true, "url.<broker>" + BrokerGitEntryPath + "insteadOf -> https://github.com/ present"
+		switch strings.TrimSpace(v) {
+		case gitHubURLPrefix:
+			sawTarget = true
+		case gitHubSSHPrefix:
+		default:
+			return false, "broker git remote rewrite wrong target (want url.<broker>" + BrokerGitEntryPath + "insteadOf=https://github.com/; run: bridge cred refresh-lane)"
 		}
+	}
+	if sawTarget {
+		return true, "url.<broker>" + BrokerGitEntryPath + "insteadOf -> https://github.com/ present"
+	}
+	if len(vals) > 0 {
+		return false, "broker git remote rewrite wrong target (want url.<broker>" + BrokerGitEntryPath + "insteadOf=https://github.com/; run: bridge cred refresh-lane)"
 	}
 	return false, "broker git remote rewrite missing (want url.<broker>" + BrokerGitEntryPath + "insteadOf=https://github.com/; run: bridge cred refresh-lane)"
 }

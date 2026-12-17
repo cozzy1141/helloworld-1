@@ -557,6 +557,7 @@ func (r *acpRunner) issueDispatchCredentialHandle(ctx context.Context, target pr
 	if d == nil {
 		return baseEnv, nil, nil
 	}
+	baseEnv = withoutDispatchEnv(baseEnv)
 	mode := "credential dispatch"
 	if d.cfg.credDispatchCapabilityOnly() {
 		mode = "capability-only"
@@ -573,7 +574,6 @@ func (r *acpRunner) issueDispatchCredentialHandle(ctx context.Context, target pr
 			return nil, nil, fmt.Errorf("%s: %w", mode, err)
 		}
 	}
-	baseEnv = withoutDispatchEnv(baseEnv)
 	baseEnv, removed := stripStaticCredentialEnv(baseEnv)
 	if removed > 0 {
 		d.logf("CRED-DISPATCH trace=%s stripped_static_env=%d", r.cfg.trace, removed)

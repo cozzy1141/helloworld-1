@@ -233,13 +233,11 @@ func leaseKey(t preflight.Target) string {
 	if t.Lease.ID != "" {
 		return "id:" + t.Lease.ID
 	}
-	// Legacy recorded leases without an ID must compare the same before and
-	// after probing health. For unrecorded routes, the runtime ID is all we have.
-	if t.Lease.Backend != "" {
-		return "lease:" + t.Lease.Backend
-	}
 	if t.Health.RuntimeID != "" {
 		return "id:" + t.Health.RuntimeID
+	}
+	if t.Lease.Backend != "" {
+		return "lease:" + t.Lease.Backend
 	}
 	return "backend:" + t.Backend.Name
 }
@@ -695,10 +693,14 @@ func (r *acpRunner) migrationPreflight(ctx context.Context, opts preflight.Optio
 // prepareMigrationLease 把新租约准备到「可以建会话」：目录、工作区、认证、
 // 环境下发。与 runTargets 的候选准备保持同一套动作，只是不重跑探针。
 func (r *acpRunner) prepareMigrationLease(ctx context.Context, target preflight.Target) (*client.Client, []string, string, error) {
-	c, err := r.placementClient(ctx, &target)
-	if err != nil {
-		return c, nil, "", fmt.Errorf("executor_affinity_failed: %w", err)
+	b := target.Backend
+	if direct, ok := leaseDirectURL(r.f.cfgPath, target.Lease.Backend); ok && direct != b.URL {
+		b.URL = direct
+		b.FallbackURL = ""
 	}
+	c := client.New(b)
+	c.StickyTrace = envFileTrace(r.cfg.trace)
+	r.activeClient.Store(c)
 	if err := ensureRemoteDir(ctx, c, r.cfg.remoteCwd); err != nil {
 		return c, nil, "", fmt.Errorf("mkdir remote cwd: %w", err)
 	}
@@ -872,8 +874,8 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 		if err != nil {
 			r.logf("MIGRATE-PREPARE-ERR trace=%s to=%s err=%v", r.cfg.trace, tgtName, err)
 			r.migrateEvent("prepare", curName, tgtName, time.Since(step), err.Error(), true)
-			r.inflight.releaseAll()
 			ledger.bumpLease()
+			cur, curName = c, tgtName
 			continue
 		}
 		// 会话文件是迁移的核心：先把它落到新租约的 sessions 根下，

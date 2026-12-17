@@ -1818,15 +1818,15 @@ func waitForTargets(rt *router.Router, ctx context.Context, f *acpFlags, opts pr
 	queueStarted := time.Now()
 	queue := taskqueue.Open("")
 	waitFor := effectiveWait(waitMax, f.queueDeadline)
-	waitCtx, cancel := context.WithTimeout(ctx, waitFor)
-	defer cancel()
 	recheck := dispatchRecheck()
 	ticket := taskqueue.Ticket{
 		ID: trace, PID: os.Getpid(), StartTicks: taskqueue.SelfStartTicks(),
 		EstMB: estMB, Want: f.backend, Agent: agent,
 		Priority: f.queuePriority,
 	}
-	ticket.DeadlineMS = queueStarted.Add(waitFor).UnixMilli()
+	if f.queueDeadline > 0 {
+		ticket.DeadlineMS = queueStarted.Add(f.queueDeadline).UnixMilli()
+	}
 	queued := false
 	if _, qerr := queue.Enqueue(ticket); qerr != nil {
 		if f.verbose {
@@ -1840,20 +1840,13 @@ func waitForTargets(rt *router.Router, ctx context.Context, f *acpFlags, opts pr
 				trace, rejected, waitFor.String(), f.queuePriority)
 		}
 	}
+	deadline := time.Now().Add(waitFor)
 	tick := time.NewTicker(2 * time.Second)
 	defer tick.Stop()
 	lastPos := -2
 	lastAdmit := time.Now().Add(-recheck)
-waitLoop:
-	for len(targets) == 0 {
-		select {
-		case <-waitCtx.Done():
-			break waitLoop
-		case <-tick.C:
-		}
-		if waitCtx.Err() != nil {
-			break
-		}
+	for len(targets) == 0 && time.Now().Before(deadline) {
+		<-tick.C
 		if queued {
 			head, pos, total, herr := queue.Head(trace)
 			if herr != nil {
@@ -1881,14 +1874,12 @@ waitLoop:
 		for _, b := range rt.Config().Backends {
 			rt.Invalidate(b.Name)
 		}
-		targets, rejected = remoteTargets(rt, waitCtx, f.backend, opts, f.fallback, trace)
-		if waitCtx.Err() != nil {
-			releaseUnusedClaims(sched.NewManager(acpPolicy(), sched.OpenStore("")), targets, nil)
-			targets = nil
-			break
+		targets, rejected = remoteTargets(rt, ctx, f.backend, opts, f.fallback, trace)
+		if len(targets) > 0 && queued {
+			_ = queue.Leave(trace)
 		}
 	}
-	if queued {
+	if queued && len(targets) == 0 {
 		_ = queue.Leave(trace)
 	}
 	if len(targets) > 0 && f.verbose {
@@ -1965,9 +1956,7 @@ type acpRunner struct {
 	welcomeAccepted bool           // Welcome accepted 行已写
 
 	// —— ROOTFIX-L3：会话状态持续同步 + 跨租约迁移 ——
-	opts                  preflight.Options // reused for readmission and migration
-	dispatchTried         map[leaseGeneration]bool
-	dispatchResidentTried map[string]bool
+	opts preflight.Options // 预检选项（迁移时复用它重新准入）
 	// —— ROOTFIX-L3FIX2：池内在途预留 ——
 	// 一次派发最多持有一笔（preflight 保证一次 Choose 只记一笔）；
 	// 绑定成功/失败/换端/迁移/退出都交还，不能只靠 60s TTL。
@@ -2580,9 +2569,7 @@ func runAcp(f *acpFlags) (code int, fatalMsg string) {
 	// 旧实现只在 len(targets)==0 时才启延迟绑定，于是「targets 非空但一条
 	// 都不能用」会走老路静默排队，codeg 60s 后得到 external_id=NULL 的空壳。
 	// 这里按真实可准入性过滤，并把被剔除的原因追加到 rejected（旧文案不动）。
-	admitted, deferQueue, dropped := dispatchPlan(targets, dispatchDeferEnabled(), dispatchWaitBudget(f), time.Now())
-	releaseUnusedClaims(mgr, targets, admitted)
-	targets = admitted
+	targets, deferQueue, dropped := dispatchPlan(targets, dispatchDeferEnabled(), dispatchWaitBudget(f), time.Now())
 	if dropped != "" {
 		if rejected == "" {
 			rejected = dropped
@@ -2624,7 +2611,7 @@ func runAcp(f *acpFlags) (code int, fatalMsg string) {
 		// （waitForTargets / BRIDGE_DISPATCH_RECHECK），只是握手已提前完成。
 		return r.runQueuedDispatch(targets, rejected)
 	}
-	queueStarted, targets, rejected := waitForTargets(cfg.rt, r.ctx, f, opts, cfg.agent, cfg.estMB, cfg.trace, targets, rejected, r.waitBudget(f))
+	queueStarted, targets, rejected := waitForTargets(cfg.rt, ctx, f, opts, cfg.agent, cfg.estMB, cfg.trace, targets, rejected, r.waitBudget(f))
 	r.setQueueStarted(queueStarted)
 	return r.runTargets(targets, rejected)
 }
@@ -2774,13 +2761,6 @@ type stepSpec struct {
 	// 起会话——这正是 Stage8 要拒绝的。保留原裸返回的拒绝语义，但把
 	// 「拒绝」从静默退出改成换租约重试 + 显式终局错误（见 credRefreshStep）。
 	noLocalFallback bool
-}
-
-var placementStep = stepSpec{
-	nextLabel:   "租约身份校验失败",
-	localReason: "executor affinity failed",
-	fatalFormat: "executor affinity failed: %v (backend=%s trace=%s)",
-	adapterStep: true, // a different proxy sample need not mean the lease is unhealthy
 }
 
 var artifactStep = stepSpec{
@@ -2933,49 +2913,46 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 	r.awaitDispatchCwd()
 	f := r.f
 	ctx := r.ctx
-	targets = r.distinctDispatchTargets(targets)
-	next := 0
-	defer func() { releaseUnusedClaims(r.mgr, targets[next:], nil) }()
-	for i := 0; i < len(targets); i++ {
-		if ctx.Err() != nil {
-			break
-		}
-		target := targets[i]
-		next = i + 1
+	for i, target := range targets {
+		// 接手本轮落点自带的预留（一次 Choose 最多一笔），并交还上一轮的：
+		// 换端/重选不得在交还前重复记账。绑定成功后会在首个 Welcome 处
+		// 提前交还（会话已由执行端的 sessions 计数）。
+		r.inflight.releaseAll()
 		r.inflight.holdTarget(target)
-		r.markDispatchAttempt(target)
-		if r.rec.Phase == "end" || r.rec.Backend != target.Backend.Name {
-			r.recordStepStart(r.rec.Backend, target)
-		}
 		b := target.Backend
-		readmit := func() {
-			r.inflight.releaseAll()
-			if next == len(targets) {
-				targets = append(targets, r.readmitDispatch()...)
-			}
-		}
-		stepError := func(err error, code string, spec stepSpec) stepResult {
-			readmit()
-			return r.handleStepError(target, err, code, i, len(targets), spec)
-		}
 		if f.verbose {
 			// reason 可能包含租约剩余时间；不打印 argv，避免环境变量泄漏。
 			fmt.Fprintf(os.Stderr, "[acp-remote] preflight trace=%s backend=%s reason=%s est_mb=%d\n",
 				r.cfg.trace, b.Name, target.Reason, r.cfg.estMB)
 		}
-		c, err := r.placementClient(ctx, &target)
-		if err != nil {
-			if s := stepError(err, "executor_affinity_failed", placementStep); s.action != stepNext {
-				return s.code, s.fatal
+		// 租约直连：准入已把本次运行绑定到具体租约（target.Lease.Backend，
+		// 如 colab-d），把它解析到该租约的 relay 直连端口，本次运行的
+		// 全部远端调用（env 文件下发、工作区推送、会话）都走这一个地址，
+		// 不再经 colab_proxy（:19000）按连接独立选路——否则 PUT 与
+		// session/new 可能落到不同租约，adapter 找不到 env 文件而 exit 2。
+		// 解析失败时退回代理行为（旧路径），只记日志，不阻塞建会话。
+		if direct, ok := leaseDirectURL(r.f.cfgPath, target.Lease.Backend); ok && direct != b.URL {
+			if f.verbose {
+				fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s backend=%s 租约直连 %s -> %s\n",
+					r.cfg.trace, b.Name, target.Lease.Backend, direct)
 			}
-			continue
+			b.URL = direct
+			// 直连已是确定租约：不再静默回退到共享的 19002（colab 与
+			// colab-a 共用该端口，回退会重新引入“PUT 与会话落不同租约”的分裂）。
+			b.FallbackURL = ""
 		}
+		c := client.New(b)
+		// 粘性：同一派发的 env PUT 与 session/new 经 proxy 落同一租约。
+		// trace 即 env 文件名里的 acp-<trace>（envFileTrace 已清洗为
+		// 请求头安全字符）；代理以该头为键 pin 租约。直连时该头无用
+		// （直连本就是确定租约），但带上也无害。
+		c.StickyTrace = envFileTrace(r.cfg.trace)
 		r.activeClient.Store(c)
 
 		if f.ensure {
 			if err := ensureArtifacts(ctx, c, f.artifactsPath, f.adapter,
 				envValue(r.envPairs, "CLAUDE_CODE_EXECUTABLE"), f.verbose); err != nil {
-				if s := stepError(err, "artifact_failed", artifactStep); s.action != stepNext {
+				if s := r.handleStepError(target, err, "artifact_failed", i, len(targets), artifactStep); s.action != stepNext {
 					return s.code, s.fatal
 				}
 				continue
@@ -2984,7 +2961,7 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 
 		if f.configDir != "" {
 			if err := ensureAgentConfig(ctx, c, f.configDir, f.configManifest); err != nil {
-				if s := stepError(err, "agent_config_invalid", configStep); s.action != stepNext {
+				if s := r.handleStepError(target, err, "agent_config_invalid", i, len(targets), configStep); s.action != stepNext {
 					return s.code, s.fatal
 				}
 				continue
@@ -2993,7 +2970,7 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 
 		if drv, ok := driverForAdapter(f.adapter); ok && len(drv.Probe.Argv) > 0 {
 			if err := runAgentProbe(ctx, c, f.adapter, drv.Probe); err != nil {
-				if s := stepError(err, "agent_probe_failed", probeStep); s.action != stepNext {
+				if s := r.handleStepError(target, err, "agent_probe_failed", i, len(targets), probeStep); s.action != stepNext {
 					return s.code, s.fatal
 				}
 				continue
@@ -3006,7 +2983,7 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 				r.mcpWrapperEffective.Store("")
 				fmt.Fprintf(os.Stderr, "[acp-remote] MCP-TUNNEL-FAIL trace=%s %v\n", r.cfg.trace, err)
 				terr := fmt.Errorf("mcp tunnel prepare failed: %w", err)
-				if s := stepError(terr, "mcp_tunnel_failed", mcpTunnelStep); s.action != stepNext {
+				if s := r.handleStepError(target, terr, "mcp_tunnel_failed", i, len(targets), mcpTunnelStep); s.action != stepNext {
 					return s.code, s.fatal
 				}
 				continue
@@ -3019,7 +2996,7 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 			if archive.IsUnreadableFile(err) {
 				errCode = "workspace_unreadable"
 			}
-			if s := stepError(err, errCode, pushStep); s.action != stepNext {
+			if s := r.handleStepError(target, err, errCode, i, len(targets), pushStep); s.action != stepNext {
 				return s.code, s.fatal
 			}
 			continue
@@ -3034,10 +3011,10 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 				r.logf("DISPATCH-CHECKOUT-NEXT trace=%s backend=%s reason=%s",
 					r.cfg.trace, b.Name, err)
 				r.endAttempt(1, err.Error(), "checkout_not_ready")
-				readmit()
+				r.inflight.releaseAll()
 				continue
 			}
-			if s := stepError(err, "sync_failed", pushStep); s.action != stepNext {
+			if s := r.handleStepError(target, err, "sync_failed", i, len(targets), pushStep); s.action != stepNext {
 				return s.code, s.fatal
 			}
 			continue
@@ -3055,7 +3032,7 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		// fail-closed (never falls back to a staged PAT).
 		if errCode, err := r.refreshBeforeDispatch(ctx, c, &target); err != nil {
 			r.revokeDispatchCred("cred-refresh-failed", false)
-			if s := stepError(err, errCode, credRefreshStep); s.action != stepNext {
+			if s := r.handleStepError(target, err, errCode, i, len(targets), credRefreshStep); s.action != stepNext {
 				return s.code, s.fatal
 			}
 			continue
@@ -3071,7 +3048,7 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 			r.logf("CRED-DISPATCH-REFUSE trace=%s err=%v", r.cfg.trace, cerr)
 			// 同上：lane-stale/lease-token 问题是租约局部的，先换租约；
 			// broker 全局故障则逐条试完后显式终局，不静默 EOF 成空壳 cancelled。
-			if s := stepError(cerr, "capability_unavailable", capabilityStep); s.action != stepNext {
+			if s := r.handleStepError(target, cerr, "capability_unavailable", i, len(targets), capabilityStep); s.action != stepNext {
 				return s.code, s.fatal
 			}
 			continue
@@ -3079,7 +3056,7 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		argv, envPath, err := buildArgv(ctx, c, f.adapter, f.adapterArgs, envPairs, f.envFile, r.cfg.trace)
 		if err != nil {
 			r.revokeDispatchCred("env-upload-failed", false)
-			if s := stepError(err, "env_upload_failed", argvStep); s.action != stepNext {
+			if s := r.handleStepError(target, err, "env_upload_failed", i, len(targets), argvStep); s.action != stepNext {
 				return s.code, s.fatal
 			}
 			continue
@@ -3136,9 +3113,6 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		// 到此使命结束，失败/取消同样交还。
 		r.inflight.releaseAll()
 		for {
-			if !res.Exited && res.Fallback && !r.shouldMigrate(res) {
-				readmit()
-			}
 			s := r.handleSessionResult(c, res, i, targets)
 			if s.action != stepMigrate {
 				if s.action != stepNext {
@@ -3771,13 +3745,12 @@ func (r *acpRunner) recordStepNext(prev string, nextIndex int, targets []preflig
 		code = 1
 	}
 	r.endAttempt(code, reason, errCode)
+	r.rec.Backend = ""
+	r.rec.Reason = ""
 	if nextIndex >= 0 && nextIndex < len(targets) {
-		r.recordStepStart(prev, targets[nextIndex])
+		r.rec.Backend = targets[nextIndex].Backend.Name
+		r.rec.Reason = targets[nextIndex].Reason
 	}
-}
-
-func (r *acpRunner) recordStepStart(prev string, target preflight.Target) {
-	setAcpTaskTarget(&r.rec, target)
 	r.rec.Mode = "remote"
 	r.rec.FallbackFrom = prev
 	r.rec.Phase = "start"
@@ -3821,7 +3794,7 @@ func (r *acpRunner) handleSessionResult(c *client.Client, res sessionclient.Resu
 	// 租约级传输死亡（1006 预算耗尽 / resume_expired）：不判死，先迁移。
 	// 会话文件已在控制面持续同步，换一条健康租约 session/load 就能续跑；
 	// codeg 侧的 ACP 会话不中断（acp-remote 不退出）。
-	if r.shouldMigrate(res) {
+	if res.Migratable && (res.ErrorCode == "stdin_offset_gap" || r.migrationOn()) {
 		if r.f.verbose {
 			fmt.Fprintf(os.Stderr, "[acp-remote] %s 租约死亡，转入会话迁移 (trace=%s code=%s): %s\n",
 				b.Name, r.cfg.trace, res.ErrorCode, res.Reason)
@@ -3887,18 +3860,16 @@ func remoteTargets(rt *router.Router, ctx context.Context, want string,
 		var out []preflight.Target
 		if plan.OK() {
 			out = append(out, plan.Target)
-			if hasLease(plan.Target.Lease) {
-				// Don't claim a same-pool backup. Release this claim first,
-				// then admit another generation if the attempt fails.
-				return out, rejected
-			}
 		}
 		if fallback {
 			opts.Want = ""
-			opts.SkipBackend = want
 			alt, aerr := preflight.Choose(ctx, rt, mgr, opts)
 			if aerr == nil {
-				out = append(out, alt.Ordered...)
+				for _, t := range alt.Ordered {
+					if t.Backend.Name != want {
+						out = append(out, t)
+					}
+				}
 				if len(out) == 0 {
 					rejected = alt.RejectedText()
 				}
