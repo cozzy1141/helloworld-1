@@ -508,14 +508,24 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 		appendEnv(newDataSourceEnvelope("exec_queue", "执行队列", "taskqueue 票据文件只读快照", expected, observed, updated, now, err, detail))
 	}
 
-	// 10. lane 持久队列。
+	// 10. lane 持久队列。缺失是已观测到的空态（no_data，不是 0），
+	// 保留路径标注供接口/页面区分“未初始化”和“没有票据”。
 	{
 		view := out.LaneQueue
 		observed := view != nil && !view.Missing
 		var err error
 		var updated int64
 		detail := "lane 队列尚未观测"
-		if observed {
+		if view != nil && view.Missing {
+			missingPath := strings.TrimSpace(view.Path)
+			if missingPath == "" {
+				missingPath = strings.TrimSpace(c.cfg.LaneQueuePath)
+			}
+			detail = "lane 队列尚未初始化（文件不存在）"
+			if missingPath != "" {
+				detail += ": " + missingPath
+			}
+		} else if observed {
 			updated = fileUpdatedAt(view.Path)
 			detail = fmt.Sprintf("tickets=%d", view.Stats.Total)
 		} else if out.LaneQueueErr != "" {

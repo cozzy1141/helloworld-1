@@ -2159,6 +2159,29 @@ type View struct {
 	Missing bool `json:"missing,omitempty"`
 }
 
+// MissingView returns the canonical empty state for a lane queue database
+// that has not been initialized yet. It never touches the filesystem so both
+// passive dash observation and compatibility readers expose the same shape:
+// absolute path, generated_ms, max_depth and a non-null empty ticket list.
+func MissingView(path string, maxDepth int) *View {
+	if path == "" {
+		path = DefaultPath()
+	}
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
+	if maxDepth <= 0 {
+		maxDepth = DefaultMaxDepth
+	}
+	return &View{
+		Path:        path,
+		Stats:       Stats{MaxDepth: maxDepth},
+		Tickets:     []Ticket{},
+		GeneratedMS: time.Now().UnixMilli(),
+		Missing:     true,
+	}
+}
+
 // ReadView opens the DB read-only (dash never mutates queue state). A missing
 // database file is an ordinary uninitialized state, not a read error: it
 // returns an empty View with Missing=true. Corrupt or unreadable files still
@@ -2174,12 +2197,7 @@ func ReadView(path string, limit int) (*View, error) {
 	}
 	if _, err := os.Stat(abs); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return &View{
-				Path:        abs,
-				Tickets:     []Ticket{},
-				GeneratedMS: time.Now().UnixMilli(),
-				Missing:     true,
-			}, nil
+			return MissingView(abs, 0), nil
 		}
 		return nil, fmt.Errorf("stat lane queue: %w", err)
 	}
