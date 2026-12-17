@@ -147,9 +147,54 @@ func (c *AdminClient) Issue(ctx context.Context, spec DispatchSpec) (*DispatchHa
 	return h, nil
 }
 
+// LeaseBinding is the broker-recorded binding of one capability. It is read
+// from /v1/capability/self, never inferred from a caller's request.
+type LeaseBinding struct {
+	Repo    string
+	Lane    string
+	Lease   string
+	Backend string
+	Kind    string
+}
+
+// ParentBinding reads the binding of a presented capability from the broker.
+// The admin socket is the only transport; no token is minted or changed.
+func (c *AdminClient) ParentBinding(ctx context.Context, token string) (LeaseBinding, error) {
+	if strings.TrimSpace(token) == "" {
+		return LeaseBinding{}, fmt.Errorf("cred-dispatch: parent lease token is required")
+	}
+	var resp capabilitySelfResponse
+	if err := c.request(ctx, http.MethodGet, "/v1/capability/self", token, nil, &resp); err != nil {
+		return LeaseBinding{}, err
+	}
+	return LeaseBinding{Repo: resp.Repo, Lane: resp.Lane, Lease: resp.Lease, Backend: resp.Backend, Kind: resp.Kind}, nil
+}
+
+// checkParentBinding proves that the parent capability is the credential
+// lease the dispatch expects: same exact repository, same kind, and a lease
+// that is actually bound. Lane is deliberately not compared: a child derive
+// legitimately asks for a different lane.
+func (b LeaseBinding) checkParentBinding(want capabilityBinding) error {
+	if strings.TrimSpace(b.Lease) == "" {
+		return &Denial{Code: CodeLeaseMismatch, Hint: "parent capability is not bound to a lease"}
+	}
+	if want.Kind != "" && b.Kind != want.Kind {
+		return &Denial{Code: CodeLeaseScopeDenied, Hint: "parent capability kind does not match the declaration"}
+	}
+	if want.Repo != "" && !sameRepoBinding(b.Repo, want.Repo) {
+		return &Denial{Code: CodeRepoNotAllowed, Hint: "parent capability is bound to a different repository"}
+	}
+	return nil
+}
+
 // DeriveFromLease builds the lane capability from an existing lease token.
 // Only the same lane and unchanged scope can share the lease token. A child
 // can only narrow the lease's grants and cannot extend its hard deadline.
+//
+// When the caller has not named the lease/backend, they are read from the
+// parent capability itself (never from the scheduler's colab-lab lease, which
+// is a different namespace). Explicit values are still checked against the
+// parent before any derive request is sent.
 func (c *AdminClient) DeriveFromLease(ctx context.Context, parentToken string, spec DispatchSpec) (*DispatchHandle, error) {
 	if strings.TrimSpace(parentToken) == "" {
 		return nil, fmt.Errorf("cred-dispatch: parent lease token is required")
@@ -157,16 +202,33 @@ func (c *AdminClient) DeriveFromLease(ctx context.Context, parentToken string, s
 	if strings.TrimSpace(spec.Trace) == "" {
 		return nil, fmt.Errorf("cred-dispatch: trace binding is required")
 	}
-	if err := checkAdmittedBinding(spec.Lease, spec.Backend, spec.Lane); err != nil {
-		return nil, err
-	}
 	binding, err := spec.binding()
 	if err != nil {
 		return nil, err
 	}
+	resolved := spec
+	if strings.TrimSpace(resolved.Lease) == "" || strings.TrimSpace(resolved.Backend) == "" {
+		parent, perr := c.ParentBinding(ctx, parentToken)
+		if perr != nil {
+			return nil, fmt.Errorf("cred-dispatch: resolve parent lease binding: %w", perr)
+		}
+		if err := parent.checkParentBinding(binding); err != nil {
+			return nil, err
+		}
+		if resolved.Lease != "" && resolved.Lease != parent.Lease {
+			return nil, &Denial{Code: CodeLeaseMismatch, Hint: "capability is not bound to the admitted lease and backend"}
+		}
+		if resolved.Backend != "" && resolved.Backend != parent.Backend {
+			return nil, &Denial{Code: CodeLeaseMismatch, Hint: "capability is not bound to the admitted lease and backend"}
+		}
+		resolved.Lease, resolved.Backend = parent.Lease, parent.Backend
+	}
+	if err := checkAdmittedBinding(resolved.Lease, resolved.Backend, resolved.Lane); err != nil {
+		return nil, err
+	}
 	req := (DeriveSpec{
-		Trace: spec.Trace, Session: spec.Session, Lane: spec.Lane, Lease: spec.Lease, Backend: spec.Backend,
-		Repo: spec.Repo, Kind: binding.Kind, Grants: spec.Grants, TTL: spec.TTL,
+		Trace: resolved.Trace, Session: resolved.Session, Lane: resolved.Lane, Lease: resolved.Lease, Backend: resolved.Backend,
+		Repo: resolved.Repo, Kind: binding.Kind, Grants: resolved.Grants, TTL: resolved.TTL,
 	}).request(parentToken)
 	var resp leaseDeriveResponse
 	if err := c.post(ctx, "/v1/lease/derive", req, &resp); err != nil {
@@ -179,7 +241,7 @@ func (c *AdminClient) DeriveFromLease(ctx context.Context, parentToken string, s
 		MaxExpiresAt: resp.MaxExpiresAt, Shared: resp.Shared, DerivedFrom: resp.DerivedFrom,
 	}
 	if err = resp.validate(req); err == nil {
-		err = h.CheckBinding(spec)
+		err = h.CheckBinding(resolved)
 	}
 	if err != nil {
 		if resp.ownsChild(parentToken) {

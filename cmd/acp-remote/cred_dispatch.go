@@ -480,8 +480,11 @@ func (r *acpRunner) currentDispatchExternalID() string {
 }
 
 // dispatchCredentialSpec resolves the expected binding without looking at any
-// token or taking an identity from /healthz. Only admission names the lease
-// and its executor; the pool/backend name is a routing label.
+// token or taking an identity from /healthz. In lease mode the parent lease
+// capability is the binding; preflight.Target.Lease is the scheduler's
+// colab-lab lease (id + executor name) and belongs to a different namespace,
+// so it must never be copied into DeriveSpec. In issue mode the target is the
+// only admission coordinate available and keeps its legacy behaviour.
 func (r *acpRunner) dispatchCredentialSpec(ctx context.Context, target preflight.Target) (credbroker.DispatchSpec, string, error) {
 	d := r.credDispatch
 	spec := d.cfg.Spec
@@ -490,14 +493,16 @@ func (r *acpRunner) dispatchCredentialSpec(ctx context.Context, target preflight
 	if spec.Lane == "" {
 		spec.Lane = r.cfg.trace
 	}
-	spec.Lease = strings.TrimSpace(target.Lease.ID)
-	spec.Backend = strings.TrimSpace(target.Lease.Backend)
-	if spec.Lease == "" || spec.Backend == "" {
-		if spec.Lease == "" && spec.Backend == "" && !d.cfg.credDispatchLeaseMode() && !d.cfg.credDispatchCapabilityOnly() {
-			// The legacy per-dispatch issue path also serves non-lease backends.
-			spec.Backend = target.Backend.Name
-		} else {
-			return spec, "", &credbroker.Denial{Code: credbroker.CodeLeaseMismatch, Hint: "admitted lease and backend are required"}
+	if !d.cfg.credDispatchLeaseMode() {
+		spec.Lease = strings.TrimSpace(target.Lease.ID)
+		spec.Backend = strings.TrimSpace(target.Lease.Backend)
+		if spec.Lease == "" || spec.Backend == "" {
+			if spec.Lease == "" && spec.Backend == "" && !d.cfg.credDispatchCapabilityOnly() {
+				// The legacy per-dispatch issue path also serves non-lease backends.
+				spec.Backend = target.Backend.Name
+			} else {
+				return spec, "", &credbroker.Denial{Code: credbroker.CodeLeaseMismatch, Hint: "admitted lease and backend are required"}
+			}
 		}
 	}
 	spec.Session = r.currentDispatchExternalID()

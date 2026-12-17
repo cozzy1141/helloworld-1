@@ -166,6 +166,56 @@ func TestParseLeaseDenialRetryAfterSources(t *testing.T) {
 	}
 }
 
+func TestAdminClientDeriveFromLeaseUsesParentBinding(t *testing.T) {
+	parent := capabilityBinding{Repo: "stickland1101/bridge.git", Lane: "lane-parent", Lease: "lease-cred-prod", Backend: "pi-remote", Kind: KindGit}
+	var derives atomic.Int64
+	requests := make(chan leaseDeriveRequest, 2)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/capability/self", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(capabilitySelfResponse{
+			ID: "cap-parent", Kind: parent.Kind, Repo: parent.Repo, Lane: parent.Lane,
+			Lease: parent.Lease, Backend: parent.Backend, Status: StatusActive,
+		})
+	})
+	mux.HandleFunc("/v1/lease/derive", func(w http.ResponseWriter, r *http.Request) {
+		derives.Add(1)
+		var req leaseDeriveRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		requests <- req
+		_ = json.NewEncoder(w).Encode(leaseDeriveResponse{
+			Token: "cbt_child", ID: "cap-child", ExpiresAt: time.Now().Add(time.Hour),
+			MaxExpiresAt: time.Now().Add(2 * time.Hour), DerivedFrom: "cap-parent",
+			capabilityBinding: capabilityBinding{Repo: req.Repo, Lane: req.Lane, Lease: parent.Lease, Backend: parent.Backend, Kind: KindGit},
+		})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	c := newAdminClientForURL(srv.URL, nil)
+	if _, err := c.DeriveFromLease(context.Background(), "cbt_parent", DispatchSpec{
+		Trace: "tr-1", Lane: "lane-child", Repo: parent.Repo,
+	}); err != nil {
+		t.Fatalf("DeriveFromLease with an empty lease/backend: %v", err)
+	}
+	if got := <-requests; got.Lease != parent.Lease || got.Backend != parent.Backend {
+		t.Fatalf("derive request did not use the parent binding: %+v", got)
+	}
+
+	// A partially declared mismatch is refused locally, before any derive.
+	_, err := c.DeriveFromLease(context.Background(), "cbt_parent", DispatchSpec{
+		Trace: "tr-2", Lane: "lane-child", Repo: parent.Repo, Lease: "other-lease",
+	})
+	if !isDenialCode(err, CodeLeaseMismatch) {
+		t.Fatalf("partial lease mismatch = %v, want %s", err, CodeLeaseMismatch)
+	}
+	if n := derives.Load(); n != 1 {
+		t.Fatalf("derive calls = %d, want 1 (mismatch must not reach the broker)", n)
+	}
+}
+
 func TestAdminClientDeriveFromLeaseSendsRepoBinding(t *testing.T) {
 	requests := make(chan leaseDeriveRequest, 1)
 	mux := http.NewServeMux()

@@ -175,6 +175,9 @@ func TestLeaseDeriveRejectsWildcardRepoBinding(t *testing.T) {
 	}
 }
 
+// Explicit coordinates stay strict even though dispatch now resolves them from
+// the parent capability: a caller that names a lease/backend must name the
+// parent's, and an unbound derive is still refused.
 func TestLeaseDeriveRequiresAdmittedCoordinates(t *testing.T) {
 	f := newLeaseFixture(t, true)
 	ctx := context.Background()
