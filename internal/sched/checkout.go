@@ -158,6 +158,9 @@ func checkoutQuarantineUntil(h ColabHealth) int64 {
 	if h.CheckoutUntil > 0 {
 		return h.CheckoutUntil
 	}
+	if h.CheckoutExpiresAt > 0 {
+		return h.CheckoutExpiresAt
+	}
 	// 兼容旧版本写下的记录（只有 since/updated_at，没有 until）：按首次
 	// 隔离时间 + TTL 推导，保证已存在的 stale quarantine 也能到期复探。
 	base := h.CheckoutSince
@@ -181,34 +184,178 @@ func CheckoutQuarantineExpired(h ColabHealth, now time.Time) bool {
 	return until > 0 && now.Unix() >= until
 }
 
+// normalizeRepoPath compares repo/workspace paths by cleaned absolute spelling.
+func normalizeRepoPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	return filepath.Clean(p)
+}
+
+// checkoutQuarantineRecordExpiresAt returns the effective expiry for a scoped
+// record. Explicit per-record TTLs (QuarantineCheckoutFor) win; records loaded
+// from legacy/top-level data fall back to since + DefaultCheckoutQuarantineTTL
+// so 6040 stale-quarantine reprobe also covers old health files.
+func checkoutQuarantineRecordExpiresAt(rec CheckoutQuarantineRecord) int64 {
+	if rec.ExpiresAt > 0 {
+		return rec.ExpiresAt
+	}
+	if rec.Since > 0 {
+		return rec.Since + int64(DefaultCheckoutQuarantineTTL/time.Second)
+	}
+	return 0
+}
+
+// healthQuarantineRecords returns the scoped records plus a synthesized
+// top-level record (for legacy files / in-memory fixtures).
+func healthQuarantineRecords(h ColabHealth) []CheckoutQuarantineRecord {
+	records := append([]CheckoutQuarantineRecord(nil), h.CheckoutQuarantines...)
+	if h.CheckoutQuarantined {
+		top := recordFromTopLevel(h)
+		if !ValidCheckoutQuarantinePath(top.Repo) {
+			top.Repo = strings.TrimSpace(h.CheckoutPath)
+		}
+		dup := false
+		for _, rec := range records {
+			if normalizeRepoPath(rec.Repo) == normalizeRepoPath(top.Repo) &&
+				strings.TrimSpace(rec.InstanceID) == strings.TrimSpace(top.InstanceID) &&
+				(rec.Since == top.Since || rec.Since == 0 || top.Since == 0) {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			records = append(records, top)
+		}
+	}
+	return records
+}
+
+// CheckoutQuarantineExpiredFor reports whether a quarantine record matching
+// (instanceID, repo) exists and has reached its TTL reprobe time. It only
+// inspects matching-instance records and never modifies state.
+func CheckoutQuarantineExpiredFor(h ColabHealth, instanceID, repo string, now time.Time) bool {
+	instanceID = strings.TrimSpace(instanceID)
+	repo = normalizeRepoPath(repo)
+	if instanceID != "" && repo == "" {
+		return false
+	}
+	for _, rec := range healthQuarantineRecords(h) {
+		if !ValidCheckoutQuarantinePath(rec.Repo) {
+			continue
+		}
+		if !HealthMatchesInstance(rec.InstanceID, instanceID) {
+			continue
+		}
+		if repo != "" && normalizeRepoPath(rec.Repo) != repo {
+			continue
+		}
+		if until := checkoutQuarantineRecordExpiresAt(rec); until > 0 && now.Unix() >= until {
+			return true
+		}
+	}
+	return false
+}
+
 // mergeCheckoutQuarantine 把真实租约名下的隔离字段合并到候选名的健康账本上。
 // 只合并隔离字段：冷却/连续失败计数仍以候选名为准，不能让另一个名字的
 // 冷却拖累候选，也不能让候选的冷却被隔离覆盖。
 func mergeCheckoutQuarantine(dst *ColabHealth, src ColabHealth) {
-	if dst == nil || !src.CheckoutQuarantined || dst.CheckoutQuarantined {
+	if dst == nil {
 		return
 	}
-	if !ValidCheckoutQuarantinePath(src.CheckoutPath) {
-		return
+	records := healthQuarantineRecords(src)
+	for _, rec := range records {
+		if !ValidCheckoutQuarantinePath(rec.Repo) {
+			continue
+		}
+		dup := false
+		for _, existing := range dst.CheckoutQuarantines {
+			if normalizeRepoPath(existing.Repo) == normalizeRepoPath(rec.Repo) &&
+				strings.TrimSpace(existing.InstanceID) == strings.TrimSpace(rec.InstanceID) &&
+				existing.Since == rec.Since {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			dst.CheckoutQuarantines = append(dst.CheckoutQuarantines, rec)
+		}
+		if !dst.CheckoutQuarantined {
+			mirrorCheckoutQuarantine(dst, rec)
+		}
 	}
-	dst.CheckoutQuarantined = true
-	dst.CheckoutPath = src.CheckoutPath
-	dst.CheckoutReason = src.CheckoutReason
-	dst.CheckoutSince = src.CheckoutSince
-	dst.CheckoutUntil = src.CheckoutUntil
-	dst.CheckoutCheckedAt = src.CheckoutCheckedAt
 }
 
-// QuarantineCheckout 把一条租约标记为“checkout 未就绪”，写进
-// colab-health.json。隔离带 TTL（CheckoutUntil = now + DefaultCheckoutQuarantineTTL），
-// 到期后由放置前的只读复探决定清除或续期；不会因为一次普通成功而消失。
+// ActiveCheckoutQuarantine returns an active quarantine record relevant to
+// (instanceID, repo). Identity-less legacy callers may be blocked by UNKNOWN
+// records; concrete instances only match their own instance and repo. A
+// concrete instance with unknown repo (admission/preflight) is never blocked
+// backend-wide; the placement gate enforces the repo-scoped record.
+func ActiveCheckoutQuarantine(h ColabHealth, instanceID, repo string, now time.Time) (CheckoutQuarantineRecord, bool) {
+	instanceID = strings.TrimSpace(instanceID)
+	repo = normalizeRepoPath(repo)
+	if instanceID != "" && repo == "" {
+		return CheckoutQuarantineRecord{}, false
+	}
+	for _, rec := range healthQuarantineRecords(h) {
+		if !ValidCheckoutQuarantinePath(rec.Repo) {
+			continue
+		}
+		if !HealthMatchesInstance(rec.InstanceID, instanceID) {
+			continue
+		}
+		if until := checkoutQuarantineRecordExpiresAt(rec); until > 0 && now.Unix() >= until {
+			// TTL elapsed: placement gate re-probes/self-heals.
+			continue
+		}
+		if repo != "" && normalizeRepoPath(rec.Repo) != repo {
+			continue
+		}
+		return rec, true
+	}
+	return CheckoutQuarantineRecord{}, false
+}
+
+func checkoutQuarantineReason(label string, rec CheckoutQuarantineRecord) string {
+	reason := label + " checkout not ready"
+	if rec.Repo != "" {
+		reason += ": " + rec.Repo
+	}
+	if rec.Reason != "" {
+		reason += "（" + rec.Reason + "）"
+	}
+	return reason
+}
+
+// QuarantineCheckout 是兼容旧调用方的入口：没有实例身份（wildcard），
+// 按 repo 独立记录，不再覆盖其他 repo；到期时间按 6040 默认 TTL 推导。
 func (s *ColabRuntimeState) QuarantineCheckout(backend, path, reason string, now time.Time) error {
+	return s.quarantineCheckout(backend, "", path, reason, now, 0)
+}
+
+// QuarantineCheckoutFor records an instance+repo-scoped quarantine with TTL.
+// Other repos and other instances remain admissible.
+func (s *ColabRuntimeState) QuarantineCheckoutFor(backend, instanceID, path, reason string, now time.Time) error {
+	return s.quarantineCheckout(backend, strings.TrimSpace(instanceID), path, reason, now, CheckoutQuarantineTTL)
+}
+
+func (s *ColabRuntimeState) quarantineCheckout(backend, instanceID, path, reason string, now time.Time, ttl time.Duration) error {
 	if s == nil || backend == "" || s.HealthPath == "" {
 		return nil
 	}
 	path = strings.TrimSpace(path)
 	if !ValidCheckoutQuarantinePath(path) {
 		return nil
+	}
+	reason = strings.TrimSpace(reason)
+	if len(reason) > 300 {
+		reason = reason[:300]
+	}
+	expiresAt := int64(0)
+	if ttl > 0 {
+		expiresAt = now.Add(ttl).Unix()
 	}
 	err := updateJSON(s.HealthPath, &colabHealthFile{Version: 1, Backends: map[string]ColabHealth{}},
 		func(v any) error {
@@ -218,16 +365,31 @@ func (s *ColabRuntimeState) QuarantineCheckout(backend, path, reason string, now
 			}
 			sanitizeColabHealthBackends(f.Backends)
 			h := f.Backends[backend]
-			h.CheckoutQuarantined = true
-			h.CheckoutPath = path
-			h.CheckoutReason = strings.TrimSpace(reason)
-			if len(h.CheckoutReason) > 300 {
-				h.CheckoutReason = h.CheckoutReason[:300]
+			records := healthQuarantineRecords(h)
+			rec := CheckoutQuarantineRecord{
+				Repo:       path,
+				Reason:     reason,
+				Since:      now.Unix(),
+				InstanceID: instanceID,
+				ExpiresAt:  expiresAt,
 			}
-			if h.CheckoutSince == 0 {
-				h.CheckoutSince = now.Unix()
+			kept := make([]CheckoutQuarantineRecord, 0, len(records)+1)
+			replaced := false
+			for _, old := range records {
+				if normalizeRepoPath(old.Repo) == normalizeRepoPath(path) &&
+					strings.TrimSpace(old.InstanceID) == strings.TrimSpace(instanceID) {
+					kept = append(kept, rec)
+					replaced = true
+					continue
+				}
+				kept = append(kept, old)
 			}
-			h.CheckoutUntil = now.Add(DefaultCheckoutQuarantineTTL).Unix()
+			if !replaced {
+				kept = append(kept, rec)
+			}
+			h.CheckoutQuarantines = kept
+			mirrorCheckoutQuarantine(&h, rec)
+			h.CheckoutCheckedAt = 0
 			h.UpdatedAt = now.Unix()
 			f.Backends[backend] = h
 			return nil
@@ -238,26 +400,64 @@ func (s *ColabRuntimeState) QuarantineCheckout(backend, path, reason string, now
 	return err
 }
 
-// RenewCheckoutQuarantine 在 TTL 到期后的只读复探仍不可达时续期：
-// 滚动 CheckoutUntil/CheckedAt/UpdatedAt，保留 CheckoutReason/CheckoutPath/
-// CheckoutSince，且绝不触碰 CooldownUntil/ConsecutiveFailures/LastError。
+// RenewCheckoutQuarantine renews the active quarantine record(s) for backend
+// (legacy wrapper without explicit instance/repo scoping).
 func (s *ColabRuntimeState) RenewCheckoutQuarantine(backend string, now time.Time) error {
+	return s.RenewCheckoutQuarantineFor(backend, "", "", now)
+}
+
+// RenewCheckoutQuarantineFor 在 TTL 到期后的只读复探仍不可达时续期：
+// 只滚动匹配 (instance, repo) 记录的 TTL/复探时间，保留原 reason/path/since，
+// 且绝不触碰 CooldownUntil/ConsecutiveFailures/LastError。
+func (s *ColabRuntimeState) RenewCheckoutQuarantineFor(backend, instanceID, path string, now time.Time) error {
 	if s == nil || backend == "" || s.HealthPath == "" {
 		return nil
 	}
+	instanceID = strings.TrimSpace(instanceID)
+	repo := normalizeRepoPath(path)
 	err := updateJSON(s.HealthPath, &colabHealthFile{Version: 1, Backends: map[string]ColabHealth{}},
 		func(v any) error {
 			f := v.(*colabHealthFile)
 			sanitized := sanitizeColabHealthBackends(f.Backends)
 			h, ok := f.Backends[backend]
-			if !ok || !h.CheckoutQuarantined || !ValidCheckoutQuarantinePath(h.CheckoutPath) {
+			if !ok {
 				if sanitized {
 					return nil
 				}
 				return errNoWrite
 			}
-			// 保留原 reason/path/since，只延长 TTL 并记录复探证据时间。
-			h.CheckoutUntil = now.Add(DefaultCheckoutQuarantineTTL).Unix()
+			records := healthQuarantineRecords(h)
+			kept := make([]CheckoutQuarantineRecord, 0, len(records))
+			updated := false
+			var renewed CheckoutQuarantineRecord
+			for _, rec := range records {
+				if !ValidCheckoutQuarantinePath(rec.Repo) {
+					continue
+				}
+				match := true
+				if repo != "" && normalizeRepoPath(rec.Repo) != repo {
+					match = false
+				}
+				if match && instanceID != "" && !HealthMatchesInstance(rec.InstanceID, instanceID) {
+					match = false
+				}
+				if match {
+					rec.ExpiresAt = now.Add(DefaultCheckoutQuarantineTTL).Unix()
+					updated = true
+					renewed = rec
+				}
+				kept = append(kept, rec)
+			}
+			if !updated {
+				if sanitized {
+					return nil
+				}
+				return errNoWrite
+			}
+			h.CheckoutQuarantines = kept
+			mirrorCheckoutQuarantine(&h, renewed)
+			h.CheckoutUntil = renewed.ExpiresAt
+			h.CheckoutExpiresAt = renewed.ExpiresAt
 			h.CheckoutCheckedAt = now.Unix()
 			h.UpdatedAt = now.Unix()
 			f.Backends[backend] = h
@@ -269,31 +469,69 @@ func (s *ColabRuntimeState) RenewCheckoutQuarantine(backend string, now time.Tim
 	return err
 }
 
-// ClearCheckoutQuarantine 清除隔离标记。只应在一次就绪探测之后调用：
-// 隔离不会因为一次无关的成功而自动消失（到期后也必须先经过只读复探）。
+// ClearCheckoutQuarantine 清除该后端全部隔离标记（兼容旧入口）。只应在一次
+// 就绪探测之后调用：隔离不会因为一次无关的成功而自动消失（到期后也必须先
+// 经过只读复探）。
 func (s *ColabRuntimeState) ClearCheckoutQuarantine(backend string) error {
+	return s.clearCheckoutQuarantine(backend, "", "")
+}
+
+// ClearCheckoutQuarantineFor clears only the given repo's quarantine record
+// (and any legacy record for that repo), preserving quarantines for other
+// repos on the same backend/instance.
+func (s *ColabRuntimeState) ClearCheckoutQuarantineFor(backend, instanceID, path string) error {
+	return s.clearCheckoutQuarantine(backend, instanceID, path)
+}
+
+func (s *ColabRuntimeState) clearCheckoutQuarantine(backend, instanceID, path string) error {
 	if s == nil || backend == "" || s.HealthPath == "" {
 		return nil
 	}
+	repo := normalizeRepoPath(path)
 	err := updateJSON(s.HealthPath, &colabHealthFile{Version: 1, Backends: map[string]ColabHealth{}},
 		func(v any) error {
 			f := v.(*colabHealthFile)
+			if f.Backends == nil {
+				return errNoWrite
+			}
 			sanitized := sanitizeColabHealthBackends(f.Backends)
 			h, ok := f.Backends[backend]
-			if !ok || !h.CheckoutQuarantined {
+			if !ok {
 				if sanitized {
 					return nil
 				}
 				return errNoWrite
 			}
-			h.CheckoutQuarantined = false
-			h.CheckoutPath = ""
-			h.CheckoutReason = ""
-			h.CheckoutSince = 0
-			h.CheckoutUntil = 0
-			h.CheckoutCheckedAt = 0
-			if h.ConsecutiveFailures == 0 && h.CooldownUntil == 0 &&
-				h.LastError == "" && h.UpdatedAt == 0 {
+			records := healthQuarantineRecords(h)
+			kept := make([]CheckoutQuarantineRecord, 0, len(records))
+			removed := false
+			for _, rec := range records {
+				if repo != "" && normalizeRepoPath(rec.Repo) != repo {
+					kept = append(kept, rec)
+					continue
+				}
+				// repo == "" clears all; matching repo clears any instance
+				// record for that repo (including legacy/old-instance records).
+				_ = instanceID
+				removed = true
+			}
+			if !removed {
+				if sanitized {
+					return nil
+				}
+				return errNoWrite
+			}
+			if len(kept) > 0 {
+				h.CheckoutQuarantines = kept
+				mirrorCheckoutQuarantine(&h, kept[len(kept)-1])
+				h.CheckoutCheckedAt = 0
+			} else {
+				h.CheckoutQuarantines = nil
+				clearTopLevelCheckoutQuarantine(&h)
+			}
+			if !h.CheckoutQuarantined && len(h.CheckoutQuarantines) == 0 &&
+				h.ConsecutiveFailures == 0 && h.CooldownUntil == 0 &&
+				strings.TrimSpace(h.LastError) == "" && h.UpdatedAt == 0 {
 				delete(f.Backends, backend)
 			} else {
 				f.Backends[backend] = h

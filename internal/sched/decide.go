@@ -229,6 +229,10 @@ type Candidate struct {
 	// 但已有会话的接续不受影响。由 buildSchedCandidates 从租约文件打上；
 	// 准入本身仍以 ColabAdmission 读 lease 文件为准，这里只做展示/排障。
 	Draining bool
+	// Repo is the requested workspace/repo path for this dispatch. Checkout
+	// quarantine is repo-scoped, so a bad repo never blocks other repos on the
+	// same backend/instance. Empty during identity-less preflight.
+	Repo string
 }
 
 // Request 是一次放置请求。
@@ -517,6 +521,18 @@ type decideState struct {
 func newDecideState(m *Manager, lf *leasesFile, req Request, usage LocalUsage, aff Affinity, hasAff bool) *decideState {
 	pol := m.Policy
 	now := req.Now
+	// Propagate the dispatch repo/cwd onto a copy of candidates so repo-scoped
+	// checkout quarantines only block the damaged repo, not the whole backend.
+	if strings.TrimSpace(req.Cwd) != "" && len(req.Candidates) > 0 {
+		cs := make([]Candidate, len(req.Candidates))
+		copy(cs, req.Candidates)
+		for i := range cs {
+			if strings.TrimSpace(cs[i].Repo) == "" {
+				cs[i].Repo = req.Cwd
+			}
+		}
+		req.Candidates = cs
+	}
 	reap(lf, now)
 
 	cls := Class(req.Agent)
