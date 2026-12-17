@@ -200,6 +200,24 @@ PY
   fi
 fi
 
+# ——— Kaggle 租约控制器自启/看门狗 ———
+# 宿主机重启后 admin/relay 能靠本脚本恢复，但 Kaggle 租约控制器原先没有任何
+# 自启编排（裸进程），进程一没 kaggle.json 就停更，所有 Kaggle 槽位丢光。
+# 唯一机制：cron -> keepalive.sh -> kaggle_autostart.py。
+#   * 进程缺失 -> ALERT + 拉起（不依赖租约是否过期）
+#   * 文件 mtime 陈旧 >15min -> ALERT + 回收重启
+#   * 拉起失败按 60/120/300/600/900s 退避，健康后重置；不关闭/修改错峰参数
+# 9>&-：绝不把 keepalive 的 flock fd 继承给控制器（否则后续 cron 全被锁死）。
+KAGGLE_LEASE_FILE="${KAGGLE_LEASE_FILE:-$HOME/.config/bridge/kaggle-lease.json}"
+if ! python3 "$ROOT/harness/kaggle_autostart.py" \
+    --root "$ROOT" \
+    --lease-file "$KAGGLE_LEASE_FILE" \
+    --state-dir "$STATE" \
+    --log "$LOG_DIR/kaggle-controller.log" \
+    >>"$LOG" 2>&1 9>&-; then
+  echo "$(ts) kaggle autostart guard failed (see $LOG)" >>"$LOG"
+fi
+
 if ! pgrep -f "[c]loudflared tunnel --no-autoupdate --metrics 127.0.0.1:20242" >/dev/null; then
   TOK=$(cd "$ROOT" && timeout 40 python3 -I - 9>&- <<'PY' 2>/dev/null
 import sys
