@@ -84,18 +84,231 @@ type colabControlFile struct {
 	Backends map[string]ColabControl `json:"backends"`
 }
 
+const (
+	// CheckoutQuarantineInstanceUnknown marks a legacy backend-name-keyed
+	// record loaded from an old health file. It is not evidence against any
+	// concrete instance, but can still block identity-less legacy callers.
+	CheckoutQuarantineInstanceUnknown = "UNKNOWN"
+	// CheckoutQuarantineTTL bounds how long an instance+repo quarantine can
+	// block before the placement gate re-probes and self-heals it.
+	CheckoutQuarantineTTL = 30 * time.Minute
+	// healthKeyVersionCurrent identifies records written with instance/repo
+	// keying. Version 0 files are legacy backend-name-keyed health files.
+	healthKeyVersionCurrent = 2
+)
+
+// CheckoutQuarantineRecord is one repo-scoped checkout quarantine entry.
+type CheckoutQuarantineRecord struct {
+	Repo       string `json:"repo,omitempty"`
+	Reason     string `json:"reason,omitempty"`
+	Since      int64  `json:"since,omitempty"`
+	InstanceID string `json:"instance_id,omitempty"`
+	ExpiresAt  int64  `json:"expires_at,omitempty"`
+	Note       string `json:"note,omitempty"`
+}
+
+// UnmarshalJSON accepts both the canonical record keys and common legacy
+// aliases (checkout_path/checkout_instance_id/checkout_until) so old-format
+// fixtures and new scoped records can be read by the same code.
+func (r *CheckoutQuarantineRecord) UnmarshalJSON(data []byte) error {
+	type alias CheckoutQuarantineRecord
+	var a alias
+	if err := json.Unmarshal(data, &a); err != nil {
+		return err
+	}
+	*r = CheckoutQuarantineRecord(a)
+	var raw map[string]json.RawMessage
+	if json.Unmarshal(data, &raw) != nil {
+		return nil
+	}
+	str := func(keys ...string) string {
+		for _, k := range keys {
+			if b, ok := raw[k]; ok {
+				var v string
+				if json.Unmarshal(b, &v) == nil && strings.TrimSpace(v) != "" {
+					return v
+				}
+			}
+		}
+		return ""
+	}
+	num := func(keys ...string) int64 {
+		for _, k := range keys {
+			if b, ok := raw[k]; ok {
+				var v int64
+				if json.Unmarshal(b, &v) == nil && v != 0 {
+					return v
+				}
+			}
+		}
+		return 0
+	}
+	if r.Repo == "" {
+		r.Repo = str("checkout_repo", "checkout_path", "path", "workspace")
+	}
+	if r.Reason == "" {
+		r.Reason = str("checkout_reason", "reasons")
+	}
+	if r.Since == 0 {
+		r.Since = num("checkout_since", "time", "quarantined_at")
+	}
+	if r.InstanceID == "" {
+		r.InstanceID = str("checkout_instance_id", "checkout_instance", "quarantine_instance_id", "instance")
+	}
+	if r.ExpiresAt == 0 {
+		r.ExpiresAt = num("checkout_expires_at", "checkout_until", "quarantine_until", "expires_at", "ttl_until")
+	}
+	if r.Note == "" {
+		r.Note = str("checkout_note", "legacy_note", "note")
+	}
+	return nil
+}
+
 // ColabHealth 是执行端的连续失败/冷却状态。
+//
+// Failure/cooldown records are instance-keyed via InstanceID; checkout
+// quarantines are keyed by (instance_id, repo) in CheckoutQuarantines, with
+// the legacy top-level Checkout* fields kept as a mirrored view for existing
+// consumers/tests.
 type ColabHealth struct {
 	ConsecutiveFailures int    `json:"consecutive_failures"`
 	CooldownUntil       int64  `json:"cooldown_until"`
 	LastError           string `json:"last_error,omitempty"`
 	UpdatedAt           int64  `json:"updated_at"`
-	// 放置前 checkout 就绪门的隔离标记。与冷却不同，它没有到期时间：
-	// 只能由一次就绪探测后的 ClearCheckoutQuarantine 清除。
+	// InstanceID identifies which runtime instance the failure/cooldown record
+	// belongs to. Empty in legacy/in-memory fixtures; UNKNOWN on migrated old
+	// health files (ignored for concrete instances).
+	InstanceID   string `json:"instance_id,omitempty"`
+	HealthKeyVer int    `json:"health_key_version,omitempty"`
+	LegacyNote   string `json:"legacy_note,omitempty"`
+	// Top-level mirror of the latest checkout quarantine record.
 	CheckoutQuarantined bool   `json:"checkout_quarantined,omitempty"`
 	CheckoutPath        string `json:"checkout_path,omitempty"`
 	CheckoutReason      string `json:"checkout_reason,omitempty"`
 	CheckoutSince       int64  `json:"checkout_since,omitempty"`
+	CheckoutInstanceID  string `json:"checkout_instance_id,omitempty"`
+	CheckoutRepo        string `json:"checkout_repo,omitempty"`
+	CheckoutExpiresAt   int64  `json:"checkout_expires_at,omitempty"`
+	CheckoutNote        string `json:"checkout_note,omitempty"`
+	CheckoutKeyVersion  int    `json:"checkout_key_version,omitempty"`
+	// Full per-(instance,repo) quarantine set. Top-level fields mirror the
+	// most recently written entry.
+	CheckoutQuarantines []CheckoutQuarantineRecord `json:"checkout_quarantines,omitempty"`
+}
+
+// UnmarshalJSON also accepts common alias spellings for legacy fixtures.
+func (h *ColabHealth) UnmarshalJSON(data []byte) error {
+	type alias ColabHealth
+	var a alias
+	if err := json.Unmarshal(data, &a); err != nil {
+		return err
+	}
+	*h = ColabHealth(a)
+	var raw map[string]json.RawMessage
+	if json.Unmarshal(data, &raw) != nil {
+		return nil
+	}
+	str := func(keys ...string) string {
+		for _, k := range keys {
+			if b, ok := raw[k]; ok {
+				var v string
+				if json.Unmarshal(b, &v) == nil && strings.TrimSpace(v) != "" {
+					return v
+				}
+			}
+		}
+		return ""
+	}
+	num := func(keys ...string) int64 {
+		for _, k := range keys {
+			if b, ok := raw[k]; ok {
+				var v int64
+				if json.Unmarshal(b, &v) == nil && v != 0 {
+					return v
+				}
+			}
+		}
+		return 0
+	}
+	if h.InstanceID == "" {
+		h.InstanceID = str("cooldown_instance_id", "health_instance_id")
+	}
+	if h.CheckoutInstanceID == "" {
+		h.CheckoutInstanceID = str("checkout_instance", "quarantine_instance_id", "quarantine_instance")
+	}
+	if h.CheckoutRepo == "" {
+		h.CheckoutRepo = str("repo", "checkout_workspace", "quarantine_repo")
+	}
+	if h.CheckoutExpiresAt == 0 {
+		h.CheckoutExpiresAt = num("checkout_until", "quarantine_until", "expires_at")
+	}
+	if h.CheckoutNote == "" {
+		h.CheckoutNote = str("legacy_note", "note")
+	}
+	if len(h.CheckoutQuarantines) == 0 {
+		for _, k := range []string{"quarantines", "checkout_quarantine"} {
+			b, ok := raw[k]
+			if !ok {
+				continue
+			}
+			var list []CheckoutQuarantineRecord
+			if json.Unmarshal(b, &list) == nil {
+				h.CheckoutQuarantines = list
+				break
+			}
+			var one CheckoutQuarantineRecord
+			if json.Unmarshal(b, &one) == nil && (one.Repo != "" || one.InstanceID != "" || one.Reason != "") {
+				h.CheckoutQuarantines = []CheckoutQuarantineRecord{one}
+				break
+			}
+		}
+	}
+	return nil
+}
+
+// HealthMatchesInstance reports whether a health record keyed by recordInst
+// applies to actualInst. Empty record instance is legacy/wildcard for
+// in-memory callers; UNKNOWN only matches identity-less callers (UNKNOWN != PASS
+// for a concrete new instance).
+func HealthMatchesInstance(recordInst, actualInst string) bool {
+	recordInst = strings.TrimSpace(recordInst)
+	actualInst = strings.TrimSpace(actualInst)
+	if actualInst == "" {
+		return true
+	}
+	if recordInst == "" {
+		return true
+	}
+	if strings.EqualFold(recordInst, CheckoutQuarantineInstanceUnknown) {
+		return false
+	}
+	return recordInst == actualInst
+}
+
+// filterHealthForInstance drops failure/cooldown and checkout fields that
+// belong to another (old) instance, while preserving wildcard/legacy records
+// for identity-less callers. It does not mutate the stored state.
+func filterHealthForInstance(h ColabHealth, instanceID string) ColabHealth {
+	if !HealthMatchesInstance(h.InstanceID, instanceID) {
+		h.ConsecutiveFailures = 0
+		h.CooldownUntil = 0
+		h.LastError = ""
+		h.LegacyNote = ""
+	}
+	if h.CheckoutQuarantined && !HealthMatchesInstance(h.CheckoutInstanceID, instanceID) {
+		clearTopLevelCheckoutQuarantine(&h)
+	}
+	if len(h.CheckoutQuarantines) > 0 {
+		kept := make([]CheckoutQuarantineRecord, 0, len(h.CheckoutQuarantines))
+		for _, rec := range h.CheckoutQuarantines {
+			if !HealthMatchesInstance(rec.InstanceID, instanceID) {
+				continue
+			}
+			kept = append(kept, rec)
+		}
+		h.CheckoutQuarantines = kept
+	}
+	return h
 }
 
 type colabHealthFile struct {
@@ -103,28 +316,153 @@ type colabHealthFile struct {
 	Backends map[string]ColabHealth `json:"backends"`
 }
 
-// sanitizeColabHealthBackends 丢弃旧的非法/unsafe-root 隔离标记（例如旧版
-// 把 -cwd /tmp 误判后写下的 checkout_quarantined）。合法的隔离原样保留；
-// 返回是否发生了改动，供 reload 自愈写回。
+// sanitizeColabHealthBackends drops invalid/unsafe-root quarantine paths,
+// merges old top-level quarantine records into the scoped list, and marks
+// legacy backend-name-keyed records UNKNOWN with a note so they cannot keep
+// falsely blocking a new concrete instance. It returns whether a write-back
+// is needed.
 func sanitizeColabHealthBackends(backends map[string]ColabHealth) bool {
 	changed := false
 	for name, h := range backends {
-		if !h.CheckoutQuarantined || ValidCheckoutQuarantinePath(h.CheckoutPath) {
+		entryChanged := false
+		// Normalize scoped list: drop invalid paths and mark records with no
+		// instance identity as legacy UNKNOWN.
+		if len(h.CheckoutQuarantines) > 0 {
+			kept := make([]CheckoutQuarantineRecord, 0, len(h.CheckoutQuarantines))
+			for _, rec := range h.CheckoutQuarantines {
+				if !ValidCheckoutQuarantinePath(rec.Repo) {
+					entryChanged = true
+					continue
+				}
+				if strings.TrimSpace(rec.InstanceID) == "" {
+					rec.InstanceID = CheckoutQuarantineInstanceUnknown
+					if rec.Note == "" {
+						rec.Note = "legacy backend-keyed checkout quarantine: instance UNKNOWN; ignored for concrete instances"
+					}
+					entryChanged = true
+				}
+				kept = append(kept, rec)
+			}
+			h.CheckoutQuarantines = kept
+			if len(kept) == 0 {
+				h.CheckoutQuarantines = nil
+			}
+		}
+
+		// Top-level legacy quarantine mirror.
+		if h.CheckoutQuarantined {
+			path := strings.TrimSpace(h.CheckoutRepo)
+			if path == "" {
+				path = strings.TrimSpace(h.CheckoutPath)
+			}
+			if !ValidCheckoutQuarantinePath(path) {
+				h.CheckoutQuarantined = false
+				h.CheckoutPath = ""
+				h.CheckoutReason = ""
+				h.CheckoutSince = 0
+				h.CheckoutRepo = ""
+				h.CheckoutInstanceID = ""
+				h.CheckoutExpiresAt = 0
+				h.CheckoutNote = ""
+				h.CheckoutKeyVersion = 0
+				entryChanged = true
+			} else {
+				if h.CheckoutPath == "" {
+					h.CheckoutPath = path
+					entryChanged = true
+				}
+				if h.CheckoutRepo == "" {
+					h.CheckoutRepo = path
+					entryChanged = true
+				}
+				if strings.TrimSpace(h.CheckoutInstanceID) == "" && h.CheckoutKeyVersion < healthKeyVersionCurrent {
+					h.CheckoutInstanceID = CheckoutQuarantineInstanceUnknown
+					if h.CheckoutNote == "" {
+						h.CheckoutNote = "legacy backend-keyed checkout quarantine: instance UNKNOWN; ignored for concrete instances"
+					}
+					entryChanged = true
+				}
+				if strings.EqualFold(h.CheckoutInstanceID, CheckoutQuarantineInstanceUnknown) && h.CheckoutNote == "" {
+					h.CheckoutNote = "legacy backend-keyed checkout quarantine: instance UNKNOWN; ignored for concrete instances"
+					entryChanged = true
+				}
+				// If the list is empty, materialize this record into it once.
+				if len(h.CheckoutQuarantines) == 0 {
+					h.CheckoutQuarantines = []CheckoutQuarantineRecord{recordFromTopLevel(h)}
+					entryChanged = true
+				}
+			}
+		}
+
+		// Legacy cooldown/failure record: mark UNKNOWN so old-name cooldown
+		// does not kill a queued session on a new instance.
+		if h.ConsecutiveFailures > 0 || h.CooldownUntil != 0 || strings.TrimSpace(h.LastError) != "" {
+			if strings.TrimSpace(h.InstanceID) == "" && h.HealthKeyVer < healthKeyVersionCurrent {
+				h.InstanceID = CheckoutQuarantineInstanceUnknown
+				if h.LegacyNote == "" {
+					h.LegacyNote = "legacy backend-keyed failure/cooldown record: instance UNKNOWN; ignored for concrete instances"
+				}
+				entryChanged = true
+			}
+		}
+
+		if entryChanged {
+			changed = true
+		}
+		if !h.CheckoutQuarantined && len(h.CheckoutQuarantines) == 0 && h.ConsecutiveFailures == 0 && h.CooldownUntil == 0 &&
+			strings.TrimSpace(h.LastError) == "" && h.UpdatedAt == 0 {
+			if _, ok := backends[name]; ok {
+				delete(backends, name)
+				changed = true
+			}
 			continue
 		}
-		h.CheckoutQuarantined = false
-		h.CheckoutPath = ""
-		h.CheckoutReason = ""
-		h.CheckoutSince = 0
-		if h.ConsecutiveFailures == 0 && h.CooldownUntil == 0 &&
-			strings.TrimSpace(h.LastError) == "" && h.UpdatedAt == 0 {
-			delete(backends, name)
-		} else {
-			backends[name] = h
-		}
-		changed = true
+		backends[name] = h
 	}
 	return changed
+}
+
+func recordFromTopLevel(h ColabHealth) CheckoutQuarantineRecord {
+	repo := strings.TrimSpace(h.CheckoutRepo)
+	if repo == "" {
+		repo = strings.TrimSpace(h.CheckoutPath)
+	}
+	inst := strings.TrimSpace(h.CheckoutInstanceID)
+	if inst == "" && h.CheckoutKeyVersion < healthKeyVersionCurrent {
+		inst = CheckoutQuarantineInstanceUnknown
+	}
+	return CheckoutQuarantineRecord{
+		Repo:       repo,
+		Reason:     h.CheckoutReason,
+		Since:      h.CheckoutSince,
+		InstanceID: inst,
+		ExpiresAt:  h.CheckoutExpiresAt,
+		Note:       h.CheckoutNote,
+	}
+}
+
+func mirrorCheckoutQuarantine(h *ColabHealth, rec CheckoutQuarantineRecord) {
+	h.CheckoutQuarantined = true
+	h.CheckoutPath = rec.Repo
+	h.CheckoutReason = rec.Reason
+	h.CheckoutSince = rec.Since
+	h.CheckoutInstanceID = rec.InstanceID
+	h.CheckoutRepo = rec.Repo
+	h.CheckoutExpiresAt = rec.ExpiresAt
+	h.CheckoutNote = rec.Note
+	h.CheckoutKeyVersion = healthKeyVersionCurrent
+}
+
+func clearTopLevelCheckoutQuarantine(h *ColabHealth) {
+	h.CheckoutQuarantined = false
+	h.CheckoutPath = ""
+	h.CheckoutReason = ""
+	h.CheckoutSince = 0
+	h.CheckoutInstanceID = ""
+	h.CheckoutRepo = ""
+	h.CheckoutExpiresAt = 0
+	h.CheckoutNote = ""
+	h.CheckoutKeyVersion = 0
 }
 
 func persistSanitizedColabHealth(path string) {
@@ -691,6 +1029,12 @@ func (m *Manager) colabAdmissionMem(c Candidate, now time.Time, sessionSlots boo
 		Accelerator: c.Accelerator,
 		ExpiresAt:   c.LeaseExpiresAt,
 	}
+	instanceIDFor := func(l ColabLease) string {
+		if id := strings.TrimSpace(c.RuntimeID); id != "" {
+			return id
+		}
+		return strings.TrimSpace(l.ID)
+	}
 	var ctl ColabControl
 	var health ColabHealth
 	if m.Colab != nil {
@@ -698,10 +1042,12 @@ func (m *Manager) colabAdmissionMem(c Candidate, now time.Time, sessionSlots boo
 			lease = l
 		}
 		ctl = m.Colab.Control[c.Name]
-		health = m.Colab.Health[c.Name]
+		instanceID := instanceIDFor(lease)
+		health = filterHealthForInstance(m.Colab.Health[c.Name], instanceID)
 		// 通用类别名（colab）上的候选可能实际落到具名租约（colab-a）：
 		// 合并真实租约的隔离字段；冷却在最终确定落点后单独检查。
-		mergeCheckoutQuarantine(&health, m.Colab.Health[lease.Backend])
+		leaseHealth := filterHealthForInstance(m.Colab.Health[lease.Backend], instanceID)
+		mergeCheckoutQuarantine(&health, leaseHealth)
 		if health.CheckoutQuarantined && !ValidCheckoutQuarantinePath(health.CheckoutPath) {
 			health.CheckoutQuarantined = false
 			health.CheckoutPath = ""
@@ -843,21 +1189,17 @@ func (m *Manager) colabAdmissionMem(c Candidate, now time.Time, sessionSlots boo
 			shortDuration(ctl.DrainUntil-now.Unix())+" left）")
 	}
 
-	if health.CheckoutQuarantined && ValidCheckoutQuarantinePath(health.CheckoutPath) {
-		reason := label + " checkout not ready"
-		if health.CheckoutPath != "" {
-			reason += ": " + health.CheckoutPath
-		}
-		if health.CheckoutReason != "" {
-			reason += "（" + health.CheckoutReason + "）"
-		}
-		return reject(WaitReasonCheckoutNotReady, reason)
+	instanceID := instanceIDFor(lease)
+	if rec, blocked := ActiveCheckoutQuarantine(health, instanceID, c.Repo, now); blocked {
+		return reject(WaitReasonCheckoutNotReady, checkoutQuarantineReason(label, rec))
 	}
 
 	// A proxy row can serve a different, concrete lease. Also honor failures
-	// recorded under that lease's name, not just those under the routing row.
+	// recorded under that lease's name for the same instance, not just those
+	// under the routing row; an old instance's cooldown is ignored.
 	if m.Colab != nil && lease.Backend != c.Name {
-		adm.Health.CooldownUntil = max(adm.Health.CooldownUntil, m.Colab.Health[lease.Backend].CooldownUntil)
+		leaseHealth := filterHealthForInstance(m.Colab.Health[lease.Backend], instanceIDFor(lease))
+		adm.Health.CooldownUntil = max(adm.Health.CooldownUntil, leaseHealth.CooldownUntil)
 	}
 	if until := adm.Health.CooldownUntil; until > now.Unix() {
 		cooldownReason = label + " cooldown: " + shortDuration(until-now.Unix()) + " left"
@@ -945,19 +1287,38 @@ func shortDuration(sec int64) string {
 
 // —— 写入口（shim / CLI）——
 
-// NoteFailure 记录一次"连不上/无法启动"的失败。达到策略阈值后进入指数冷却。
+// currentInstanceID returns the lease ID currently published for backend,
+// used by legacy callers that do not carry an explicit target instance.
+func (s *ColabRuntimeState) currentInstanceID(backend string) string {
+	if s == nil {
+		return ""
+	}
+	return strings.TrimSpace(s.Leases[backend].ID)
+}
+
+// NoteFailure records a connect/start failure for the currently published
+// instance of backend (legacy entrypoint).
 func (s *ColabRuntimeState) NoteFailure(backend, reason string, now time.Time,
+	threshold, baseCooldownS int) error {
+	return s.NoteFailureFor(backend, s.currentInstanceID(backend), reason, now, threshold, baseCooldownS)
+}
+
+// NoteFailureFor records an instance-keyed failure. When the instance changes
+// the old instance's failure/cooldown counters are reset before counting the
+// new failure, so an old instance cannot cool down a new one.
+func (s *ColabRuntimeState) NoteFailureFor(backend, instanceID, reason string, now time.Time,
 	threshold, baseCooldownS int) error {
 	if s == nil || backend == "" || s.HealthPath == "" {
 		return nil
 	}
+	instanceID = strings.TrimSpace(instanceID)
 	if threshold <= 0 {
 		threshold = 2
 	}
 	if baseCooldownS <= 0 {
 		baseCooldownS = 300
 	}
-	return updateJSON(s.HealthPath, &colabHealthFile{Version: 1, Backends: map[string]ColabHealth{}},
+	err := updateJSON(s.HealthPath, &colabHealthFile{Version: 1, Backends: map[string]ColabHealth{}},
 		func(v any) error {
 			f := v.(*colabHealthFile)
 			if f.Backends == nil {
@@ -965,6 +1326,17 @@ func (s *ColabRuntimeState) NoteFailure(backend, reason string, now time.Time,
 			}
 			sanitizeColabHealthBackends(f.Backends)
 			h := f.Backends[backend]
+			if instanceID != "" && !HealthMatchesInstance(h.InstanceID, instanceID) {
+				// New instance: old backend-name cooldown/failures auto-invalidate.
+				h.ConsecutiveFailures = 0
+				h.CooldownUntil = 0
+				h.LastError = ""
+				h.LegacyNote = ""
+			}
+			if instanceID != "" {
+				h.InstanceID = instanceID
+			}
+			h.HealthKeyVer = healthKeyVersionCurrent
 			h.ConsecutiveFailures++
 			h.LastError = strings.TrimSpace(reason)
 			if len(h.LastError) > 300 {
@@ -982,38 +1354,72 @@ func (s *ColabRuntimeState) NoteFailure(backend, reason string, now time.Time,
 			f.Backends[backend] = h
 			return nil
 		})
+	if err == nil {
+		s.Reload()
+	}
+	return err
 }
 
-// NoteSuccess 清零连续失败。
+// NoteSuccess clears a successful connection's failure/cooldown state for the
+// currently published instance (legacy entrypoint).
 func (s *ColabRuntimeState) NoteSuccess(backend string) error {
+	return s.NoteSuccessFor(backend, s.currentInstanceID(backend))
+}
+
+// NoteSuccessFor clears failure/cooldown for the matching instance while
+// preserving repo-scoped checkout quarantines.
+func (s *ColabRuntimeState) NoteSuccessFor(backend, instanceID string) error {
 	if s == nil || backend == "" || s.HealthPath == "" {
 		return nil
 	}
-	return updateJSON(s.HealthPath, &colabHealthFile{Version: 1, Backends: map[string]ColabHealth{}},
+	instanceID = strings.TrimSpace(instanceID)
+	err := updateJSON(s.HealthPath, &colabHealthFile{Version: 1, Backends: map[string]ColabHealth{}},
 		func(v any) error {
 			f := v.(*colabHealthFile)
 			if f.Backends == nil {
 				f.Backends = map[string]ColabHealth{}
 			}
 			sanitized := sanitizeColabHealthBackends(f.Backends)
-			if _, ok := f.Backends[backend]; !ok {
+			h, ok := f.Backends[backend]
+			if !ok {
 				if sanitized {
 					return nil
 				}
 				return errNoWrite
 			}
-			h := f.Backends[backend]
-			// 隔离不能因为一次成功就消失：它只由就绪探测清除。
-			if h.CheckoutQuarantined {
-				h.ConsecutiveFailures = 0
-				h.CooldownUntil = 0
-				h.LastError = ""
+			// A success from an old instance must not clear a new instance's
+			// cooldown (and vice versa); wildcard/UNKNOWN legacy records clear.
+			if instanceID != "" && strings.TrimSpace(h.InstanceID) != "" &&
+				!strings.EqualFold(h.InstanceID, CheckoutQuarantineInstanceUnknown) &&
+				h.InstanceID != instanceID {
+				if sanitized {
+					return nil
+				}
+				return errNoWrite
+			}
+			h.ConsecutiveFailures = 0
+			h.CooldownUntil = 0
+			h.LastError = ""
+			h.LegacyNote = ""
+			if instanceID != "" {
+				h.InstanceID = instanceID
+				h.HealthKeyVer = healthKeyVersionCurrent
+			}
+			// 隔离不能因为一次成功就消失：它只由就绪探测按 repo 清除。
+			if h.CheckoutQuarantined || len(h.CheckoutQuarantines) > 0 {
 				f.Backends[backend] = h
+				return nil
+			}
+			if sanitized {
 				return nil
 			}
 			delete(f.Backends, backend)
 			return nil
 		})
+	if err == nil {
+		s.Reload()
+	}
+	return err
 }
 
 // SetDrain 设置排空截止时间；until 为零/过去表示立即恢复。不动正在跑的会话。
@@ -1089,12 +1495,22 @@ func (m *Manager) NoteRemoteFailure(backend, reason string) {
 	if m == nil || m.Colab == nil || backend == "" {
 		return
 	}
+	m.NoteRemoteFailureFor(backend, m.Colab.currentInstanceID(backend), reason)
+}
+
+// NoteRemoteFailureFor records a failure for an explicit instance. Callers
+// that hold a preflight.Target should pass its lease/runtime instance id so a
+// new instance is never blocked by an old instance's cooldown.
+func (m *Manager) NoteRemoteFailureFor(backend, instanceID, reason string) {
+	if m == nil || m.Colab == nil || backend == "" {
+		return
+	}
 	kind := LeaseKindColab
 	if l, ok := m.Colab.Leases[backend]; ok {
 		kind = l.LeaseKind()
 	}
 	pol := m.Policy.LeasedRuntime(kind)
-	_ = m.Colab.NoteFailure(backend, reason, time.Now(),
+	_ = m.Colab.NoteFailureFor(backend, instanceID, reason, time.Now(),
 		pol.FailureThreshold, pol.FailureCooldownS)
 	m.Colab.reload()
 }
@@ -1103,7 +1519,15 @@ func (m *Manager) NoteRemoteSuccess(backend string) {
 	if m == nil || m.Colab == nil || backend == "" {
 		return
 	}
-	_ = m.Colab.NoteSuccess(backend)
+	m.NoteRemoteSuccessFor(backend, m.Colab.currentInstanceID(backend))
+}
+
+// NoteRemoteSuccessFor clears failure/cooldown for an explicit instance.
+func (m *Manager) NoteRemoteSuccessFor(backend, instanceID string) {
+	if m == nil || m.Colab == nil || backend == "" {
+		return
+	}
+	_ = m.Colab.NoteSuccessFor(backend, instanceID)
 	m.Colab.reload()
 }
 
