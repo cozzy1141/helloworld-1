@@ -3241,6 +3241,7 @@ class RotationController:
             logger.warning(
                 "rotation eligibility account=%s backend=%s eligible=%s reason=%s "
                 "blockers=%s blocked_by=%s tier=%s tier_samples=%s probe_eligible=%s "
+                "cooldown_tier=%s cooldown_state=%s cooldown_reason=%s half_open_probe=%s "
                 "remaining_s=%d starts_24h=%s/%s hours_24h=%.2f/%.2f "
                 "failures=%s cooldown_s=%d backoff_s=%d death_backoff_s=%d short_claim_s=%d",
                 row.get("slug") or "",
@@ -3252,6 +3253,10 @@ class RotationController:
                 row.get("tier") or "-",
                 row.get("tier_samples") if row.get("tier_samples") is not None else "-",
                 "true" if row.get("probe_eligible") else "false",
+                row.get("cooldown_tier") or "-",
+                row.get("cooldown_state") or "-",
+                row.get("cooldown_reason") or "-",
+                "true" if row.get("half_open_probe") else "false",
                 max(
                     _rem(row.get("cooldown_until")),
                     _rem(row.get("backoff_until")),
@@ -4137,6 +4142,26 @@ class RotationController:
         if isinstance(expires_at, (int, float)) and not isinstance(expires_at, bool):
             return float(expires_at) <= now
         return False
+
+    def _lease_row_for(self, lease_id: str) -> dict[str, Any] | None:
+        """按 id 取租约当前行（复审是否已死用）；manager 不支持时返回 None。"""
+        if not lease_id:
+            return None
+        find = getattr(self.lease_manager, "find_lease", None)
+        if callable(find):
+            try:
+                row = find(lease_id)
+            except Exception:  # noqa: BLE001 — 查询失败不阻断原复审
+                row = None
+            if isinstance(row, dict):
+                return row
+        try:
+            for row in self.lease_manager.list():
+                if str(row.get("id") or "") == str(lease_id):
+                    return dict(row)
+        except Exception:  # noqa: BLE001 — 同上
+            return None
+        return None
 
     def _prune_dead_proxy_targets(self, rows: list[dict[str, Any]], now: float) -> None:
         """死租约不等 load 探测，立刻从 proxy targets 摘掉。
@@ -5046,6 +5071,16 @@ class RotationController:
         cached = self._dispatch_gate_cache.get(key)
         if cached is not None and cached[0] == now:
             return cached[1], cached[2], cached[3]
+        row = self._lease_row_for(key)
+        if row is not None and self._lease_is_dead(row, now):
+            # retired/lost/expired 的租约不再进 staging/gitcred 复审：否则会每
+            # tick 对同一死 kernel 重发注入/scrub（2026-12-17 116x2 WS404）。
+            if backend:
+                self._staging_blocked.pop(str(backend), None)
+                self._reach_blocked.pop(str(backend), None)
+            result = (False, "lease_dead", "dead")
+            self._dispatch_gate_cache[key] = (now, *result)
+            return result
         staged, why = self._ensure_takeover_staging(lease_id, backend)
         kind = "ok" if staged else "staging"
         if staged:
@@ -5092,6 +5127,17 @@ class RotationController:
                 )
                 self._staging_blocked.pop(backend, None)
                 self._reach_blocked.pop(backend, None)
+                continue
+            if kind == "dead":
+                # 租约已 retired/lost/expired：复审无意义，直接摘掉并只记一条
+                # info（不是每 tick 的 WS404 告警）。
+                self._staging_blocked.pop(backend, None)
+                self._reach_blocked.pop(backend, None)
+                logger.info(
+                    "rotation staging gate dropped dead lease backend=%s lease_id=%s",
+                    backend,
+                    lease_id,
+                )
                 continue
             self._record_alert(
                 "successor_staging_failed" if kind == "staging" else "successor_unreachable",

@@ -53,6 +53,7 @@ from typing import Any
 
 import config
 import executor_loader
+import executor_telemetry
 import gitcred_capability
 import logging_setup
 import okx_hygiene
@@ -211,6 +212,9 @@ if PROBE_DEGRADED_AT > PROBE_FAIL_LIMIT:
 #: degraded_at 同口径（2 次，且下限 2）：单次 404/超时绝不判死。心跳与
 #: OKX sweep 共用同一 streak，避免两条维护路径各自累计、把阈值放大一倍。
 KERNEL_DEAD_RETIRE_AFTER = config.kernel_dead_retire_after()
+#: 已记录明确 kernel-dead 证据后，心跳/OKX sweep 不再向同一 kernel 重发
+#: 维护 cell；只按该退避间隔用已落盘证据推进退休判定（达到阈值即退休）。
+KERNEL_DEAD_RECHECK_S = 5.0
 #: execute_code 心跳（实验：kernel 活动 vs 上游 idle 回收）：active 租约的
 #: kernel 默认每 600s 收一个 trivial cell（print），消除 bootstrap cell 结束
 #: 后 20 分钟级的纯 idle 窗口——probe_failed_4x 实证 900-1200s 零死亡、
@@ -949,6 +953,15 @@ class WorkspaceSyncBackoff:
 #: 仍每次执行 fail-closed（抛 GitCredCapabilityMissing），只是日志不刷屏。
 CAPABILITY_FAILURE_LOG_WINDOW_S = 3600.0
 
+#: gitcred 远端注入/scrub 的 dead-lease 熔断：租约已 retired/lost/stopped 时
+#: 零远端请求；同一 (lease_id, kernel_id) 收到 404/kernel-missing 后指数退避，
+#: 避免 retired 租约在 rotation 复审里每 tick 重刷 WS404。键含 kernel_id（实例），
+#: 同名新租约（不同 lease_id）或同租约换 kernel 立即恢复；租约复活
+#: （terminal→active）也会清掉终态记录。
+GITCRED_DEAD_BACKOFF_S = 300.0
+GITCRED_DEAD_BACKOFF_MAX_S = 1800.0
+GITCRED_DEAD_BACKOFF_FACTOR = 2.0
+
 
 #: capability 失败告警窗口（秒）：state/health 里 ``failures_1h`` 的口径。
 #: 只统计 **lease bootstrap 被 capability 检查/注入阻断** 的尝试（含 create
@@ -1536,6 +1549,8 @@ class LeaseConfig:
     #: 心跳/OKX sweep 共享计数；达到后租约转 lost、释放账号槽位并标记
     #: successor_needed，由 rotation controller 下一 tick 补位。
     kernel_dead_retire_after: int = KERNEL_DEAD_RETIRE_AFTER
+    #: kernel-dead 证据落盘后，再次评估退休判定的最小间隔（不重发网络请求）。
+    kernel_dead_recheck_s: float = KERNEL_DEAD_RECHECK_S
     #: 到期前轮换阈值（秒）：见 maybe_rotate。
     rotate_before_s: int = ROTATE_BEFORE_S
     rotate_grace_s: int = ROTATE_GRACE_S
@@ -2628,6 +2643,9 @@ class LeaseManager:
         )
         #: gitcred capability 注入失败日志限频（同 lease 同事件同错误只首报）。
         self._capability_log = CapabilityFailureLogLimiter()
+        #: gitcred 远端熔断：lease_id -> {kernel_id, reason, failures, until,
+        #: suppressed, last_at}。终态租约 until=inf；404 按实例指数退避。
+        self._gitcred_remote_state: dict[str, dict[str, Any]] = {}
         #: capability bootstrap 失败近 1h 计数（state/health 告警面；可跨重启恢复）。
         self._gitcred_capability_failures = GitCredCapabilityFailureWindow()
         try:
@@ -3227,8 +3245,14 @@ class LeaseManager:
                 health_ok = not row.get("degraded") and int(row.get("probe_failures") or 0) == 0
             sessions_active: int | None = None
             sessions_max: int | None = None
-            load: Any = None
-            mem_pct: Any = None
+            # 执行端遥测（对齐 bridge internal/telemetry）：优先读 /v1/health
+            # 嵌套 telemetry（raw memory + captured_at_ms/source），旧扁平报文
+            # 退回 legacy。缺失字段保持 None/null（绝不伪造 0）；显式 0 保留。
+            snapshot = executor_telemetry.parse_health_telemetry(
+                str(row.get("backend") or ""), doc if isinstance(doc, dict) else None
+            )
+            load: Any = snapshot.get("load1")
+            mem_pct: Any = executor_telemetry.derive_mem_pct(snapshot)
             if isinstance(doc, dict):
                 if parse_health_sessions is not None:
                     try:
@@ -3239,8 +3263,18 @@ class LeaseManager:
                     sessions_max = self._provider_positive_int(doc.get(key))
                     if sessions_max is not None:
                         break
-                load = doc.get("load1")
-                mem_pct = doc.get("mem_pct")
+                if mem_pct is None:
+                    raw_mem_pct = doc.get("mem_pct")
+                    if (
+                        raw_mem_pct is not None
+                        and not isinstance(raw_mem_pct, bool)
+                    ):
+                        try:
+                            parsed_mem_pct = float(raw_mem_pct)
+                        except (TypeError, ValueError):
+                            parsed_mem_pct = None
+                        if parsed_mem_pct is not None and math.isfinite(parsed_mem_pct):
+                            mem_pct = parsed_mem_pct
             if sessions_max is None:
                 sessions_max = cfg_max
             expires_at = int(row.get("expires_at") or 0)
@@ -3264,6 +3298,9 @@ class LeaseManager:
                 backend["load"] = load
             if mem_pct is not None:
                 backend["mem_pct"] = mem_pct
+            # 可选遥测快照扩展（读侧按 captured_at_ms 评估 stale，不持久化
+            # stale 布尔；bridge 解析忽略未知字段，向后兼容）。
+            backend["telemetry"] = snapshot
             backends.append(backend)
         return backends
 
@@ -3374,7 +3411,12 @@ class LeaseManager:
         # 缺失即 fail-closed（不 allocate、不回退 PAT）。
         if gitcred_capability_enabled(self.cfg):
             try:
-                gitcred_capability.collect()
+                gitcred_capability.ensure_fresh(
+                    bridge_bin=str(
+                        getattr(self.cfg, "bridge_install_path", "") or ""
+                    ),
+                    now=self.now(),
+                )
             except gitcred_capability.CapabilityUnavailable as exc:
                 missing = _capability_error(exc)
                 self._note_gitcred_capability_bootstrap_failure(
@@ -4259,6 +4301,142 @@ class LeaseManager:
         logger.info("gitcred_synced lease_id=%s bytes=%d", lease_id, len(raw))
         return True
 
+    def _gitcred_remote_skip(
+        self, lease_id: str, live: dict[str, Any], *, allow_stopping: bool = False
+    ) -> str:
+        """gitcred 注入/scrub 前的状态门：终态零请求，同 kernel 404 退避。
+
+        只读状态库与进程内熔断表，不发任何远端请求。返回空串=放行；否则为
+        ``lease_terminal:<status>`` 或 ``backoff:<evidence>``。实例键控：同一
+        lease 换 kernel（重启/复活）或同名新 lease（不同 lease_id）都不会继承
+        旧的 404 退避；terminal→active 复活时旧终态记录作废。
+        ``allow_stopping=True`` 只给回收前的 scrub 用：stopping 是正常清理窗口，
+        不是死租约；但已有 404 退避仍优先跳过，不重刷 WS404。
+        """
+        kernel_id = str((live or {}).get("kernel_id") or "")
+        now = self.now()
+        try:
+            rec = self.store.find_lease(lease_id)
+        except Exception:  # noqa: BLE001 — 状态库暂时读不到时不额外拦
+            rec = None
+        status = str((rec or {}).get("status") or "")
+        # 只有**存在且明确终态**才熔断；记录缺失（老测试/纯 helper 调用）保持原行为。
+        allowed = (LEASE_ACTIVE, LEASE_STARTING)
+        if allow_stopping:
+            allowed += (LEASE_STOPPING,)
+        terminal = bool(rec is not None and status not in allowed)
+        log_terminal = ""
+        with self._lock:
+            entry = self._gitcred_remote_state.get(lease_id)
+            if entry is not None:
+                old_kernel = str(entry.get("kernel_id") or "")
+                if kernel_id and old_kernel and kernel_id != old_kernel:
+                    # 同租约换 kernel = 新实例：旧 404/终态证据立即作废。
+                    self._gitcred_remote_state.pop(lease_id, None)
+                    entry = None
+            if terminal:
+                reason = f"lease_terminal:{status}"
+                if entry is None or not str(entry.get("reason") or "").startswith(
+                    "lease_terminal:"
+                ):
+                    self._gitcred_remote_state[lease_id] = {
+                        "kernel_id": kernel_id,
+                        "reason": reason,
+                        "failures": 0,
+                        "until": float("inf"),
+                        "suppressed": 0,
+                        "last_at": now,
+                    }
+                    log_terminal = reason
+                else:
+                    entry["suppressed"] = int(entry.get("suppressed") or 0) + 1
+                skip = reason
+            elif entry is not None and str(entry.get("reason") or "").startswith(
+                "lease_terminal:"
+            ):
+                if status in (LEASE_ACTIVE, LEASE_STARTING):
+                    # 租约复活（terminal→active）：旧终态记录作废，不误杀。
+                    self._gitcred_remote_state.pop(lease_id, None)
+                    logger.info(
+                        "gitcred_remote_lease_revived lease_id=%s status=%s",
+                        lease_id,
+                        status or "-",
+                    )
+                # stopping 清理窗口：本次放行，但保留历史终态记录不改写。
+                skip = ""
+            elif entry is not None and now < float(entry.get("until") or 0.0):
+                entry["suppressed"] = int(entry.get("suppressed") or 0) + 1
+                skip = f"backoff:{entry.get('reason') or 'kernel_missing'}"
+            else:
+                skip = ""
+        if log_terminal:
+            logger.warning(
+                "gitcred_remote_skip lease_id=%s kernel_id=%s reason=%s",
+                lease_id,
+                kernel_id or "-",
+                log_terminal,
+            )
+        return skip
+
+    def _note_gitcred_remote_failure(
+        self, lease_id: str, live: dict[str, Any], error: str
+    ) -> None:
+        """明确 404/kernel-missing 后按 (lease, kernel) 记指数退避。
+
+        普通超时/断连/helper 缺失不进入熔断，仍走原日志限频与 fail-closed；
+        只有 ``_kernel_missing_reason`` 认出的明确证据才算 dead，避免把瞬时
+        故障误判成 kernel 已死。
+        """
+        evidence = self._kernel_missing_reason(error)
+        if not evidence:
+            return
+        kernel_id = str((live or {}).get("kernel_id") or "")
+        now = self.now()
+        with self._lock:
+            entry = self._gitcred_remote_state.get(lease_id)
+            same = entry is not None and str(entry.get("kernel_id") or "") == kernel_id
+            failures = (int(entry.get("failures") or 0) + 1) if same else 1
+            delay = min(
+                GITCRED_DEAD_BACKOFF_MAX_S,
+                GITCRED_DEAD_BACKOFF_S
+                * (GITCRED_DEAD_BACKOFF_FACTOR ** (failures - 1)),
+            )
+            suppressed = int(entry.get("suppressed") or 0) if same else 0
+            self._gitcred_remote_state[lease_id] = {
+                "kernel_id": kernel_id,
+                "reason": evidence,
+                "failures": failures,
+                "until": now + delay,
+                "suppressed": suppressed,
+                "last_at": now,
+            }
+        logger.warning(
+            "gitcred_remote_dead_backoff lease_id=%s kernel_id=%s evidence=%s "
+            "failures=%d retry_in_s=%.0f suppressed=%d",
+            lease_id,
+            kernel_id or "-",
+            evidence,
+            failures,
+            delay,
+            suppressed,
+        )
+
+    def _note_gitcred_remote_ok(self, lease_id: str) -> None:
+        """一次成功注入/scrub：清掉该租约的 404 退避与抑制计数。"""
+        with self._lock:
+            entry = self._gitcred_remote_state.pop(lease_id, None)
+        if entry is not None and not str(entry.get("reason") or "").startswith(
+            "lease_terminal:"
+        ):
+            logger.info(
+                "gitcred_remote_recovered lease_id=%s kernel_id=%s failures=%s "
+                "suppressed=%s",
+                lease_id,
+                entry.get("kernel_id") or "-",
+                entry.get("failures") or 0,
+                entry.get("suppressed") or 0,
+            )
+
     def _log_gitcred_capability_failure(
         self, lease_id: str, event: str, error: str
     ) -> None:
@@ -4385,7 +4563,13 @@ class LeaseManager:
             pass
 
     def _inject_gitcred_capability(
-        self, lease_id: str, live: dict, *, backend_name: str = ""
+        self,
+        lease_id: str,
+        live: dict,
+        *,
+        backend_name: str = "",
+        pairs: dict[str, str] | None = None,
+        ensure_fresh_capability: bool = True,
     ) -> bool:
         """capability-only：透传 BRIDGE_CRED_* 七值并 scrub/改 helper（不落盘）。
 
@@ -4401,12 +4585,50 @@ class LeaseManager:
           ``GitCredCapabilityMissing``，绝不回退 staged PAT。
         * 日志/返回只含键名、路径、指纹与 helper 动作，无明文。
         """
+        if self._gitcred_remote_skip(lease_id, live):
+            return False
         try:
-            pairs = gitcred_capability.collect()
+            if pairs is not None:
+                pairs = gitcred_capability.validate(pairs)
+            elif ensure_fresh_capability:
+                fresh = gitcred_capability.ensure_fresh(
+                    bridge_bin=str(
+                        getattr(self.cfg, "bridge_install_path", "") or ""
+                    ),
+                    now=self.now(),
+                )
+                pairs = fresh["pairs"]
+                if fresh.get("renewed") or fresh.get("updated"):
+                    fields = gitcred_capability.audit_fields(pairs)
+                    fields.update(
+                        {
+                            "lease_id": lease_id,
+                            "renew_action": fresh.get("action"),
+                            "expiry_state": fresh.get("state"),
+                        }
+                    )
+                    event = (
+                        "gitcred_capability_renewed"
+                        if fresh.get("renewed")
+                        else "gitcred_capability_lane_env"
+                    )
+                    gitcred_capability.log_audit(event, fields)
+            else:
+                pairs = gitcred_capability.collect()
         except gitcred_capability.CapabilityUnavailable as exc:
-            self._log_gitcred_capability_failure(
-                lease_id, "gitcred_capability_missing", str(exc)
+            renew_failed = isinstance(exc, gitcred_capability.CapabilityRenewFailed)
+            event = (
+                "gitcred_capability_renew_failed"
+                if renew_failed
+                else "gitcred_capability_missing"
             )
+            self._log_gitcred_capability_failure(lease_id, event, str(exc))
+            if renew_failed:
+                logger.error(
+                    "gitcred_capability_rotation_required lease_id=%s reason=%s",
+                    lease_id,
+                    _redact(str(exc), self.relay_token),
+                )
             self._mark_gitcred_capability_fail_closed(
                 lease_id, _capability_error(exc)
             )
@@ -4454,10 +4676,12 @@ class LeaseManager:
                 raise RuntimeError(f"capability rc={rc} {(_e_or(stderr, stdout))[-200:]}")
             raw = _marker(stdout or "", LEASE_CAPABILITY_MARKER)
         except Exception as exc:  # noqa: BLE001
+            text = f"{type(exc).__name__}: {exc}"
+            self._note_gitcred_remote_failure(lease_id, live, text)
             self._log_gitcred_capability_failure(
                 lease_id,
                 "gitcred_capability_failed",
-                f"{type(exc).__name__}: {exc}",
+                text,
             )
             wrapped = GitCredCapabilityMissing(
                 f"租约 {lease_id} 注入 git 凭据 capability 失败"
@@ -4472,6 +4696,7 @@ class LeaseManager:
         fields = gitcred_capability.audit_fields(pairs)
         fields.update({"lease_id": lease_id, "remote": _safe_json(raw)})
         gitcred_capability.log_audit("gitcred_capability_injected", fields)
+        self._note_gitcred_remote_ok(lease_id)
         self._note_gitcred_capability_ok(lease_id)
         return True
 
@@ -4491,6 +4716,14 @@ class LeaseManager:
         kernel_id = current.get("kernel_id") or ""
         if not kernel_id:
             return {"ok": False, "mode": gitcred_capability.MODE_CAPABILITY, "reason": "no-kernel"}
+        skip = self._gitcred_remote_skip(lease_id, current, allow_stopping=True)
+        if skip:
+            return {
+                "ok": False,
+                "mode": gitcred_capability.MODE_CAPABILITY,
+                "skipped": True,
+                "reason": skip,
+            }
         try:
             stdout, stderr, rc = self._maint_execute_code(
                 backend_name,
@@ -4511,8 +4744,12 @@ class LeaseManager:
                 lease_id,
                 json.dumps(report, sort_keys=True, default=str),
             )
+            self._note_gitcred_remote_ok(lease_id)
             return {"ok": True, "mode": gitcred_capability.MODE_CAPABILITY, "remote": report}
         except Exception as exc:  # noqa: BLE001
+            self._note_gitcred_remote_failure(
+                lease_id, current, f"{type(exc).__name__}: {exc}"
+            )
             logger.warning(
                 "gitcred_staging_scrub_failed lease_id=%s error=%s",
                 lease_id,
@@ -4785,9 +5022,86 @@ class LeaseManager:
                 backend=backend_name,
             )
             return result
+        # refresh/bootstrap 前先过 capability 新鲜度门：过期/临期先经既有
+        # bridge cred lease renew（失败回退 bootstrap）续期/重签，再跑
+        # install+doctor；失败明确报错并退避，不静默放行到 doctor。
+        try:
+            fresh_cap = gitcred_capability.ensure_fresh(
+                bridge_bin=str(
+                    getattr(self.cfg, "bridge_install_path", "") or ""
+                ),
+                now=now,
+            )
+        except gitcred_capability.CapabilityUnavailable as exc:
+            renew_failed = isinstance(
+                exc, gitcred_capability.CapabilityRenewFailed
+            )
+            event = (
+                "gitcred_capability_renew_failed"
+                if renew_failed
+                else "gitcred_capability_missing"
+            )
+            self._log_gitcred_capability_failure(lease_id, event, str(exc))
+            reason = _redact(str(exc), self.relay_token)
+            if renew_failed:
+                logger.error(
+                    "gitcred_capability_rotation_required lease_id=%s reason=%s",
+                    lease_id,
+                    reason,
+                )
+            error_code = (
+                getattr(exc, "error_code", None)
+                or gitcred_capability.CAPABILITY_MISSING_CODE
+            )
+            action = "renew" if renew_failed else "refresh"
+            old_version = str(doc.get("bridge_version") or "")
+            result.update(
+                action=action,
+                result="failed",
+                reason=reason,
+                error_code=error_code,
+                old_version=old_version,
+                new_version=old_version,
+                attempted=True,
+            )
+            self._audit_cred_refresh(
+                lease_id,
+                action=action,
+                result="failed",
+                reason=reason,
+                old_version=old_version,
+                new_version=old_version,
+                stale_reason="",
+                backend=backend_name,
+                error_code=error_code,
+                attempted=True,
+                injected=False,
+            )
+            return result
+
+        pairs = fresh_cap["pairs"]
+        renewed = bool(fresh_cap.get("renewed") or fresh_cap.get("updated"))
         stale, stale_reason, old_version, needs_restart = self._cred_refresh_stale_state(
             doc, cfg=eff_cfg
         )
+        if renewed:
+            stale = True
+            tag = f"capability_{fresh_cap.get('action') or 'renewed'}"
+            stale_reason = f"{stale_reason},{tag}" if stale_reason else tag
+            fields = gitcred_capability.audit_fields(pairs)
+            fields.update(
+                {
+                    "lease_id": lease_id,
+                    "renew_action": fresh_cap.get("action"),
+                    "expiry_state": fresh_cap.get("state"),
+                }
+            )
+            event = (
+                "lease_cred_capability_renewed"
+                if fresh_cap.get("renewed")
+                else "lease_cred_capability_lane_env"
+            )
+            gitcred_capability.log_audit(event, fields)
         result["old_version"] = old_version
         result["new_version"] = old_version
         result["stale_reason"] = stale_reason
@@ -4817,33 +5131,42 @@ class LeaseManager:
             )
             return result
 
-        try:
-            pairs = gitcred_capability.collect()
-        except gitcred_capability.CapabilityUnavailable as exc:
-            result.update(
-                action="refresh",
-                result="failed",
-                reason=str(exc),
-                error_code=getattr(exc, "error_code", None)
-                or gitcred_capability.CAPABILITY_MISSING_CODE,
-            )
-            self._log_gitcred_capability_failure(
-                lease_id, "gitcred_capability_missing", str(exc)
-            )
-            self._audit_cred_refresh(
-                lease_id,
-                action=result["action"],
-                result=result["result"],
-                reason=result["reason"],
-                old_version=old_version,
-                new_version=old_version,
-                stale_reason=stale_reason,
-                backend=backend_name,
-                error_code=result["error_code"],
-                attempted=True,
-                injected=False,
-            )
-            return result
+        # 续期/重签得到的新七值必须先注入租约 kernel 再跑 install+doctor；
+        # 否则 refresh 脚本里的 doctor 仍读旧过期 env，必然 expiry=expired。
+        if renewed:
+            try:
+                self._inject_gitcred_capability(
+                    lease_id,
+                    live,
+                    backend_name=backend_name,
+                    pairs=pairs,
+                    ensure_fresh_capability=False,
+                )
+                result["injected"] = True
+            except GitCredCapabilityMissing as exc:
+                reason = _redact(str(exc), self.relay_token)
+                result.update(
+                    action="renew",
+                    result="failed",
+                    reason=reason,
+                    error_code=exc.error_code,
+                    old_version=old_version,
+                    new_version=old_version,
+                )
+                self._audit_cred_refresh(
+                    lease_id,
+                    action="renew",
+                    result="failed",
+                    reason=reason,
+                    old_version=old_version,
+                    new_version=old_version,
+                    stale_reason=stale_reason,
+                    backend=backend_name,
+                    error_code=exc.error_code,
+                    attempted=True,
+                    injected=False,
+                )
+                return result
 
         result["token_fp"] = gitcred_capability.token_fingerprint(
             pairs.get("BRIDGE_CRED_TOKEN") or ""
@@ -4926,21 +5249,26 @@ class LeaseManager:
 
         try:
             self._inject_gitcred_capability(
-                lease_id, live, backend_name=backend_name
+                lease_id,
+                live,
+                backend_name=backend_name,
+                pairs=pairs,
+                ensure_fresh_capability=False,
             )
             result["injected"] = True
         except GitCredCapabilityMissing as exc:
+            reason = _redact(str(exc), self.relay_token)
             result.update(
                 action="refresh",
                 result="failed",
-                reason=str(exc),
+                reason=reason,
                 error_code=exc.error_code,
             )
             self._audit_cred_refresh(
                 lease_id,
                 action=result["action"],
                 result=result["result"],
-                reason=str(exc),
+                reason=reason,
                 old_version=old_version,
                 new_version=old_version,
                 stale_reason=stale_reason,
@@ -5309,7 +5637,7 @@ class LeaseManager:
             )
         if not (refresh_result and refresh_result.get("injected")):
             try:
-                self._inject_gitcred_capability(
+                injected = self._inject_gitcred_capability(
                     lease_id, live, backend_name=backend_name
                 )
             except GitCredCapabilityMissing as exc:
@@ -5324,6 +5652,24 @@ class LeaseManager:
                         injected=False,
                     )
                 raise
+            if not injected:
+                # 终态/kernel 404 退避：不再向同一 kernel 发新 cell，但分发门
+                # 必须 fail-closed，不能把“跳过”当“注入成功”。
+                reason = "gitcred_remote_skipped"
+                self._audit_cred_refresh(
+                    lease_id,
+                    action="dispatch_gate",
+                    result="failed",
+                    reason=reason,
+                    backend=backend_name,
+                    error_code="git_credentials_capability_skipped",
+                    injected=False,
+                )
+                raise GitCredCapabilityMissing(
+                    f"租约 {lease_id} gitcred 注入被状态门跳过（终态或 kernel 404 "
+                    "退避中），lane 分发 fail-closed（capability-only 不回退 PAT）",
+                    "git_credentials_capability_skipped",
+                )
         return {
             "lease_id": lease_id,
             "mode": gitcred_capability.MODE_CAPABILITY,
@@ -5463,9 +5809,14 @@ class LeaseManager:
                         backend=backend_name,
                         injected=False,
                     )
-                    self._inject_gitcred_capability(
+                    if not self._inject_gitcred_capability(
                         lease_id, live, backend_name=backend_name
-                    )
+                    ):
+                        raise GitCredCapabilityMissing(
+                            f"租约 {lease_id} gitcred 注入被状态门跳过"
+                            "（终态或 kernel 404 退避中）",
+                            "git_credentials_capability_skipped",
+                        )
             except GitCredCapabilityMissing as exc:
                 # 兜底：_inject_gitcred_capability 内已标 degraded+draining，
                 # 这里再调一次（幂等），覆盖注入方法被替换/提前抛出的情形。
@@ -5741,6 +6092,94 @@ class LeaseManager:
         # 契约：单次瞬时错误不得退休；阈值至少 2。
         return max(2, limit)
 
+    def _maintenance_lease_state(
+        self, lease_id: str
+    ) -> tuple[str, int, str, str, float]:
+        """读维护面需要的当前状态：心跳/sweep 不得用 monitor 快照做最终门。"""
+        with self._kernel_dead_lock:
+            cur = self.store.find_lease(lease_id) or {}
+            status = str(cur.get("status") or "")
+            try:
+                streak = int(cur.get("kernel_dead_streak") or 0)
+            except (TypeError, ValueError):
+                streak = 0
+            evidence = str(cur.get("kernel_dead_reason") or "kernel_missing")
+            source = str(cur.get("kernel_dead_source") or "kernel_dead")
+            try:
+                last_at = float(cur.get("kernel_dead_last_at") or 0.0)
+            except (TypeError, ValueError):
+                last_at = 0.0
+            return status, streak, evidence, source, last_at
+
+    def _maybe_recheck_kernel_dead(
+        self,
+        lease_id: str,
+        now: float,
+        evidence: str,
+        source: str,
+        last_at: float,
+        inflight: set[str],
+    ) -> bool:
+        """证据已落盘后只推进退休判定，不再向同一 kernel 重发维护 cell。"""
+        backoff = max(
+            1.0,
+            float(
+                getattr(self.cfg, "kernel_dead_recheck_s", KERNEL_DEAD_RECHECK_S)
+                or KERNEL_DEAD_RECHECK_S
+            ),
+        )
+        if last_at and now - last_at < backoff:
+            return False
+        with self._lock:
+            if lease_id in self._heartbeating or lease_id in self._sweeping:
+                return False
+            if lease_id in self._restarting_serve:
+                return False
+            inflight.add(lease_id)
+        self._spawn(
+            self._kernel_dead_recheck_worker, lease_id, source, evidence
+        )
+        return True
+
+    def _kernel_dead_recheck_worker(
+        self, lease_id: str, source: str, evidence: str
+    ) -> None:
+        """用已落盘的 404/kernel-missing 证据累计下一次 strike（零网络请求）。"""
+        try:
+            self._note_kernel_dead_failure(
+                lease_id,
+                source=source or "kernel_dead_recheck",
+                evidence=evidence or "kernel_missing",
+            )
+        except Exception as exc:  # noqa: BLE001 — 重评估失败不能吞清理
+            logger.warning(
+                "kernel_dead_recheck_error lease_id=%s error=%s",
+                lease_id,
+                type(exc).__name__,
+            )
+        finally:
+            with self._lock:
+                self._heartbeating.discard(lease_id)
+                self._sweeping.discard(lease_id)
+            self._forget(threading.current_thread())
+
+    def _maintenance_request_allowed(
+        self, lease_id: str, live: dict[str, Any]
+    ) -> bool:
+        """网络请求前最后一次状态门：已退休/换 kernel/已有 dead 证据都跳过。"""
+        status, streak, _evidence, _source, _last_at = self._maintenance_lease_state(
+            lease_id
+        )
+        if status != LEASE_ACTIVE or streak > 0:
+            return False
+        with self._lock:
+            cur_live = self._live.get(lease_id) or {}
+            if not cur_live or cur_live.get("kernel_id") != live.get("kernel_id"):
+                return False
+            if lease_id in self._restarting_serve:
+                return False
+        return True
+
     def _note_kernel_alive(self, lease_id: str, *, source: str) -> None:
         """一次成功执行证明 kernel 还活着：清零连续 404/kernel-dead 计数。"""
         now = self.now()
@@ -5810,11 +6249,12 @@ class LeaseManager:
             if updated is not None:
                 logger.warning(
                     "lease_kernel_dead_pending lease_id=%s source=%s evidence=%s "
-                    "streak=%d/%d (retire_at_threshold=1)",
+                    "streak=%d/%d (retire_at_threshold=%d)",
                     lease_id,
                     source,
                     evidence,
                     streak,
+                    limit,
                     limit,
                 )
             return False
@@ -5903,7 +6343,7 @@ class LeaseManager:
     def _maybe_execute_heartbeat(self, rec: dict[str, Any], now: float) -> bool:
         """monitor 每轮调：到间隔就给活 kernel 发一个 trivial execute_code 心跳。
 
-        返回是否真的排了一个心跳 worker（供监控/测试观测，monitor 忽略返回值）。
+        返回是否真的排了维护 worker（供监控/测试观测，monitor 忽略返回值）。
         目标：消除 kernel 20 分钟级的纯 idle 窗口（上游 Colab 按 region 回收
         idle runtime，probe_failed_4x 实证 900-1200s 零死亡、1200-1500s 占
         66%；bootstrap_blocking=False 下 kernel 从第 3 分钟起就 idle）。约束：
@@ -5912,12 +6352,25 @@ class LeaseManager:
           普通超时/断连只记日志，不碰探活计数/恢复/error 字段；
         - 连续明确 kernel 不存在（404/kernel not found）达到共享阈值时，才由
           worker 退休租约（见 _note_kernel_dead_failure），单次错误绝不判死；
-        - 单飞：同一租约在途心跳未返回前不重复发。
+        - 单飞：同一租约在途心跳/sweep 未返回前不重复发；
+        - 已落盘 kernel-dead 证据后不再重发网络请求，只用证据推进退休判定。
         """
         if rec.get("status") != LEASE_ACTIVE:
             return False
         if not bool(getattr(self.cfg, "execute_heartbeat", EXECUTE_HEARTBEAT_ENABLED)):
             return False
+        lease_id = str(rec.get("id") or "")
+        if not lease_id:
+            return False
+        status, streak, evidence, source, last_at = self._maintenance_lease_state(
+            lease_id
+        )
+        if status != LEASE_ACTIVE:
+            return False
+        if streak > 0:
+            return self._maybe_recheck_kernel_dead(
+                lease_id, now, evidence, source, last_at, self._heartbeating
+            )
         interval = float(
             getattr(
                 self.cfg,
@@ -5933,21 +6386,17 @@ class LeaseManager:
         )
         if now - last < interval:
             return False
-        lease_id = str(rec.get("id") or "")
-        if not lease_id or lease_id in self._heartbeating:
+        if lease_id in self._heartbeating or lease_id in self._sweeping:
             return False
         with self._lock:
-            if lease_id in self._heartbeating:
+            if lease_id in self._heartbeating or lease_id in self._sweeping:
                 return False
             live = dict(self._live.get(lease_id) or {})
-        # 没有 kernel 就没有可保活的对象：probe/恢复路径自理，这里不掺和。
-        if not live or not live.get("kernel_id"):
-            return False
-        if lease_id in self._restarting_serve:
-            return False  # 原地重启在途，别往同 kernel 再排 cell
-        with self._lock:
-            if lease_id in self._heartbeating:
+            # 没有 kernel 就没有可保活的对象：probe/恢复路径自理，这里不掺和。
+            if not live or not live.get("kernel_id"):
                 return False
+            if lease_id in self._restarting_serve:
+                return False  # 原地重启在途，别往同 kernel 再排 cell
             self._heartbeating.add(lease_id)
         self._spawn(self._execute_heartbeat_worker, lease_id, live)
         return True
@@ -5961,6 +6410,7 @@ class LeaseManager:
         读-改-写，单飞保证同租约无并发心跳。
         """
         ok = False
+        attempted = False
         failure_detail = ""
         try:
             proxy_url = live.get("proxy_url") or ""
@@ -5970,6 +6420,9 @@ class LeaseManager:
             endpoint = live.get("endpoint") or ""
             if not (proxy_url and kernel_id):
                 return  # live 信息不完整，等下一轮
+            if not self._maintenance_request_allowed(lease_id, live):
+                return  # 已退休/换 kernel/已有 dead 证据：状态门拦下
+            attempted = True
             timeout = int(
                 getattr(
                     self.cfg,
@@ -6004,30 +6457,31 @@ class LeaseManager:
                     lease_id,
                     _redact(f"{type(exc).__name__}: {exc}"),
                 )
-            cur = self.store.find_lease(lease_id) or {}
-            attempts = int(cur.get("heartbeats") or 0) + 1
-            failures = int(cur.get("heartbeat_failures") or 0) + (0 if ok else 1)
-            self._update_if(
-                lease_id,
-                LEASE_ACTIVE,
-                last_heartbeat_at=self.now(),
-                heartbeats=attempts,
-                heartbeat_failures=failures,
-            )
-            if ok:
-                self._note_kernel_alive(lease_id, source="heartbeat")
-                logger.info(
-                    "lease_heartbeat_ok lease_id=%s attempts=%d interval_s=%s",
+            if attempted:
+                cur = self.store.find_lease(lease_id) or {}
+                attempts = int(cur.get("heartbeats") or 0) + 1
+                failures = int(cur.get("heartbeat_failures") or 0) + (0 if ok else 1)
+                self._update_if(
                     lease_id,
-                    attempts,
-                    int(getattr(self.cfg, "execute_heartbeat_interval_s", 0) or 0),
+                    LEASE_ACTIVE,
+                    last_heartbeat_at=self.now(),
+                    heartbeats=attempts,
+                    heartbeat_failures=failures,
                 )
-            else:
-                evidence = self._kernel_missing_reason(failure_detail)
-                if evidence:
-                    self._note_kernel_dead_failure(
-                        lease_id, source="heartbeat", evidence=evidence
+                if ok:
+                    self._note_kernel_alive(lease_id, source="heartbeat")
+                    logger.info(
+                        "lease_heartbeat_ok lease_id=%s attempts=%d interval_s=%s",
+                        lease_id,
+                        attempts,
+                        int(getattr(self.cfg, "execute_heartbeat_interval_s", 0) or 0),
                     )
+                else:
+                    evidence = self._kernel_missing_reason(failure_detail)
+                    if evidence:
+                        self._note_kernel_dead_failure(
+                            lease_id, source="heartbeat", evidence=evidence
+                        )
         except Exception as exc:  # noqa: BLE001 — 单次心跳失败不影响监控
             logger.warning(
                 "lease_heartbeat_error lease_id=%s error=%s",
@@ -6045,12 +6499,25 @@ class LeaseManager:
         与心跳同构：worker 线程执行、单飞、超时短；普通失败只记日志，不碰探活
         计数或恢复路径。``maintenance_code()`` 在租约侧读 /work 余量，低于
         25 GiB 时当轮立即触发压力 sweep，因此“定期”同时覆盖了压力触发。
-        连续明确 kernel 不存在时与心跳共享计数并走同一退休路径。
+        连续明确 kernel 不存在时与心跳共享计数并走同一退休路径；已退休或已
+        落盘 dead 证据的租约不再发新 cell（证据推进判定，退避/去重）。
         """
         if rec.get("status") != LEASE_ACTIVE:
             return False
         if not bool(getattr(self.cfg, "okx_sweep", OKX_SWEEP_ENABLED)):
             return False
+        lease_id = str(rec.get("id") or "")
+        if not lease_id:
+            return False
+        status, streak, evidence, source, last_at = self._maintenance_lease_state(
+            lease_id
+        )
+        if status != LEASE_ACTIVE:
+            return False
+        if streak > 0:
+            return self._maybe_recheck_kernel_dead(
+                lease_id, now, evidence, source, last_at, self._sweeping
+            )
         interval = max(
             1.0,
             float(
@@ -6063,19 +6530,15 @@ class LeaseManager:
         )
         if now - last < interval:
             return False
-        lease_id = str(rec.get("id") or "")
-        if not lease_id or lease_id in self._sweeping:
+        if lease_id in self._sweeping or lease_id in self._heartbeating:
             return False
         with self._lock:
-            if lease_id in self._sweeping:
+            if lease_id in self._sweeping or lease_id in self._heartbeating:
                 return False
             live = dict(self._live.get(lease_id) or {})
-        if not live or not live.get("kernel_id"):
-            return False
-        if lease_id in self._restarting_serve:
-            return False
-        with self._lock:
-            if lease_id in self._sweeping:
+            if not live or not live.get("kernel_id"):
+                return False
+            if lease_id in self._restarting_serve:
                 return False
             self._sweeping.add(lease_id)
         self._spawn(
@@ -6088,6 +6551,7 @@ class LeaseManager:
     ) -> None:
         """卫生 sweep worker：解析远端 marker，记回收/释放/余量/告警日志。"""
         ok = False
+        attempted = False
         report: dict[str, Any] = {}
         failure_detail = ""
         try:
@@ -6098,6 +6562,9 @@ class LeaseManager:
             endpoint = live.get("endpoint") or ""
             if not (proxy_url and kernel_id):
                 return  # live 信息不完整，等下一轮
+            if not self._maintenance_request_allowed(lease_id, live):
+                return  # 已退休/换 kernel/已有 dead 证据：状态门拦下
+            attempted = True
             code = okx_hygiene.maintenance_code(
                 pressure_free_gib=float(
                     getattr(
@@ -6167,34 +6634,37 @@ class LeaseManager:
                 _redact(f"{type(exc).__name__}: {exc}"),
             )
         finally:
-            try:
-                cur = self.store.find_lease(lease_id) or {}
-                attempts = int(cur.get("okx_sweeps") or 0) + 1
-                failures = int(cur.get("okx_sweep_failures") or 0) + (0 if ok else 1)
-                self._update_if(
-                    lease_id,
-                    LEASE_ACTIVE,
-                    last_okx_sweep_at=self.now(),
-                    okx_sweeps=attempts,
-                    okx_sweep_failures=failures,
-                )
-            except Exception as exc:  # noqa: BLE001 — 计数失败不影响租约
-                logger.warning("okx_sweep_state_error lease_id=%s error=%s", lease_id, exc)
-            try:
-                if ok:
-                    self._note_kernel_alive(lease_id, source="okx_sweep")
-                elif failure_detail:
-                    evidence = self._kernel_missing_reason(failure_detail)
-                    if evidence:
-                        self._note_kernel_dead_failure(
-                            lease_id, source="okx_sweep", evidence=evidence
-                        )
-            except Exception as exc:  # noqa: BLE001 — 退休判定失败不吞 finally 清理
-                logger.warning(
-                    "okx_sweep_kernel_dead_check_error lease_id=%s error=%s",
-                    lease_id,
-                    type(exc).__name__,
-                )
+            if attempted:
+                try:
+                    cur = self.store.find_lease(lease_id) or {}
+                    attempts = int(cur.get("okx_sweeps") or 0) + 1
+                    failures = int(cur.get("okx_sweep_failures") or 0) + (0 if ok else 1)
+                    self._update_if(
+                        lease_id,
+                        LEASE_ACTIVE,
+                        last_okx_sweep_at=self.now(),
+                        okx_sweeps=attempts,
+                        okx_sweep_failures=failures,
+                    )
+                except Exception as exc:  # noqa: BLE001 — 计数失败不影响租约
+                    logger.warning(
+                        "okx_sweep_state_error lease_id=%s error=%s", lease_id, exc
+                    )
+                try:
+                    if ok:
+                        self._note_kernel_alive(lease_id, source="okx_sweep")
+                    elif failure_detail:
+                        evidence = self._kernel_missing_reason(failure_detail)
+                        if evidence:
+                            self._note_kernel_dead_failure(
+                                lease_id, source="okx_sweep", evidence=evidence
+                            )
+                except Exception as exc:  # noqa: BLE001 — 退休判定失败不吞 finally 清理
+                    logger.warning(
+                        "okx_sweep_kernel_dead_check_error lease_id=%s error=%s",
+                        lease_id,
+                        type(exc).__name__,
+                    )
             with self._lock:
                 self._sweeping.discard(lease_id)
             self._forget(threading.current_thread())
@@ -6231,7 +6701,12 @@ class LeaseManager:
             # 改为复核七值（缺失同样在 allocate 前 fail-closed）。
             if gitcred_capability_enabled(self.cfg):
                 try:
-                    gitcred_capability.collect()
+                    gitcred_capability.ensure_fresh(
+                        bridge_bin=str(
+                            getattr(self.cfg, "bridge_install_path", "") or ""
+                        ),
+                        now=self.now(),
+                    )
                 except gitcred_capability.CapabilityUnavailable as exc:
                     raise _capability_error(exc) from None
             else:
@@ -7786,15 +8261,47 @@ class LeaseManager:
         旧 PAT 预同步路径。
         """
         try:
-            pairs = gitcred_capability.collect()
-        except gitcred_capability.CapabilityUnavailable as exc:
-            self._log_gitcred_capability_failure(
-                lease_id, "gitcred_capability_missing", str(exc)
+            fresh = gitcred_capability.ensure_fresh(
+                bridge_bin=str(
+                    getattr(self.cfg, "bridge_install_path", "") or ""
+                ),
+                now=self.now(),
             )
+            pairs = fresh["pairs"]
+            if fresh.get("renewed") or fresh.get("updated"):
+                fields = gitcred_capability.audit_fields(pairs)
+                fields.update(
+                    {
+                        "lease_id": lease_id,
+                        "renew_action": fresh.get("action"),
+                        "expiry_state": fresh.get("state"),
+                    }
+                )
+                event = (
+                    "gitcred_capability_renewed"
+                    if fresh.get("renewed")
+                    else "gitcred_capability_lane_env"
+                )
+                gitcred_capability.log_audit(event, fields)
+        except gitcred_capability.CapabilityUnavailable as exc:
+            renew_failed = isinstance(
+                exc, gitcred_capability.CapabilityRenewFailed
+            )
+            event = (
+                "gitcred_capability_renew_failed"
+                if renew_failed
+                else "gitcred_capability_missing"
+            )
+            self._log_gitcred_capability_failure(lease_id, event, str(exc))
             self._scrub_gitcred_after_capability_failure(
                 lease_id, live, backend_name
             )
-            return False, "capability_missing:" + _redact(str(exc))
+            prefix = (
+                "capability_renew_failed:"
+                if renew_failed
+                else "capability_missing:"
+            )
+            return False, prefix + _redact(str(exc), self.relay_token)
         kernel_id = str(live.get("kernel_id") or "")
         if not kernel_id:
             self._log_gitcred_capability_failure(

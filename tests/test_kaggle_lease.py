@@ -2033,21 +2033,20 @@ def test_five_slots_publish_unique_names_and_per_slot_health(tmp_path, capsys):
 
 
 def test_successor_lead_default_is_four_hours_and_cannot_go_below():
-    """2026-12-15 改口径：锚 drain_at、lead = max(4h 下限, queue p95 + 1h margin)。"""
+    """PLAN 口径：锚 drain_at、lead = max(5.2h 下限, queue p95 + 1h margin)；提交整形 4h。"""
     cfg = kl.KaggleLeaseConfig()
-    assert kl.SUCCESSOR_LEAD_MIN_S == 4 * 3600
-    assert kl.DEFAULT_SUCCESSOR_LEAD_S == 4 * 3600
+    assert kl.SUCCESSOR_LEAD_MIN_S == int(5.2 * 3600)
+    assert kl.DEFAULT_SUCCESSOR_LEAD_S == int(5.2 * 3600)
     assert kl.DEFAULT_SUCCESSOR_LEAD_MARGIN_S == 3600
-    assert cfg.successor_lead_s == 4 * 3600
+    assert cfg.successor_lead_s == int(5.2 * 3600)
     assert cfg.successor_lead_margin_s == 3600
     assert cfg.successor_lead_alert_s == 3600
-    assert cfg.successor_lead_alert_horizon_s == 4 * 3600
-    assert cfg.stagger_min_push_gap_s == 1800
-    # 配置写小了（历史 0.9h / 1h / 6h 之前的 3600）也按 4h 下限执行，绝不退回
-    # “退休后才推”；写大了（8h）尊重配置。
-    assert kl.clamp_successor_lead_s(3600) == 4 * 3600
-    assert kl.clamp_successor_lead_s(0) == 4 * 3600
-    assert kl.clamp_successor_lead_s("bogus") == 4 * 3600
+    assert cfg.successor_lead_alert_horizon_s == int(5.2 * 3600)
+    assert cfg.stagger_min_push_gap_s == kl.DEFAULT_STAGGER_MIN_INTERVAL_S == 4 * 3600
+    # 配置写小了也按 5.2h 下限执行；写大了（8h）尊重配置。
+    assert kl.clamp_successor_lead_s(3600) == int(5.2 * 3600)
+    assert kl.clamp_successor_lead_s(0) == int(5.2 * 3600)
+    assert kl.clamp_successor_lead_s("bogus") == int(5.2 * 3600)
     assert kl.clamp_successor_lead_s(10 * 3600) == 10 * 3600
 
 
@@ -2057,34 +2056,34 @@ def test_successor_lead_configurable_via_accounts_file_and_env(tmp_path, monkeyp
         json.dumps({"lease": {"successor_lead_s": 3600, "successor_lead_adaptive": False}})
     )
     cfg = kl.load_lease_config(path)
-    assert cfg.successor_lead_s == 4 * 3600, "低于下限应被夹到 4h"
+    assert cfg.successor_lead_s == int(5.2 * 3600), "低于下限应被夹到 5.2h"
     assert cfg.successor_lead_adaptive is False
     path.write_text(json.dumps({"lease": {"successor_lead_s": 28800}}))
     assert kl.load_lease_config(path).successor_lead_s == 28800
     # 仓内账号配置显式带 lease 旋钮（部署默认值可核对；先于 env 断言，避免 env 污染）。
     repo = kl.load_lease_config(ROOT / "harness" / "kaggle-accounts.json")
-    assert repo.successor_lead_s == 4 * 3600
+    assert repo.successor_lead_s == int(5.2 * 3600)
     assert repo.successor_lead_margin_s == 3600
-    assert repo.successor_lead_alert_horizon_s == 4 * 3600
-    assert repo.stagger_min_push_gap_s == 1800
+    assert repo.successor_lead_alert_horizon_s == int(5.2 * 3600)
+    assert repo.stagger_min_push_gap_s == 4 * 3600
     monkeypatch.setenv("KAGGLE_SUCCESSOR_LEAD_S", "32400")
     assert kl.load_lease_config(path).successor_lead_s == 32400
 
 
 def test_adaptive_lead_uses_queue_p95_but_never_below_four_hours():
-    # 本批口径：queue p95≈3h + margin 1h = 4h（等于 4h 下限，source=config）。
+    # PLAN 口径：queue p95≈3h + margin 1h = 4h < 5.2h 下限，按下限 5.2h，source=config。
     lead, detail = kl.adaptive_successor_lead_s(4 * 3600, [int(3 * 3600)] * 5)
-    assert lead == 4 * 3600
+    assert lead == int(5.2 * 3600)
     assert detail["p95_s"] == int(3 * 3600)
     assert detail["source"] == "config"
-    # p95 涨到 5.4h：自适应抬到 5.4h + 1h margin，仍不低于 4h。
+    # p95 涨到 5.4h：自适应抬到 5.4h + 1h margin（高于 5.2h 下限）。
     lead, detail = kl.adaptive_successor_lead_s(4 * 3600, [int(5.4 * 3600)] * 5)
     assert lead == int(5.4 * 3600) + kl.DEFAULT_SUCCESSOR_LEAD_MARGIN_S
     assert detail["adaptive"] is True
     assert detail["source"] == "queue_p95"
     # 样本不足：只用配置值/下限。
     lead, detail = kl.adaptive_successor_lead_s(4 * 3600, [int(7 * 3600)])
-    assert lead == 4 * 3600 and detail["samples"] == 1
+    assert lead == int(5.2 * 3600) and detail["samples"] == 1
 
 
 def test_lead_successor_pushed_four_hours_before_drain(tmp_path):
@@ -2099,13 +2098,13 @@ def test_lead_successor_pushed_four_hours_before_drain(tmp_path):
     rec = _active_lease_in_slot(ctrl, 0)
     anchor = rec["drain_at"]
     pushes = len(api.pushed)
-    # 距离 drain 还有 4h+1min：不在窗口，不 push。
-    ctrl.reconcile(now=anchor - 4 * 3600 - 60)
+    # 距离 drain 还有 5.2h+1min：不在窗口，不 push。
+    ctrl.reconcile(now=anchor - kl.SUCCESSOR_LEAD_MIN_S - 60)
     assert len(api.pushed) == pushes
-    # 进入 4h 窗口：2 槽 → 相位 8.5h，等到下一相位（T0+8.5h）才推会让后继
+    # 进入 5.2h 窗口：2 槽 → 相位 8.5h，等到下一相位（T0+8.5h）才推会让后继
     # ready（8.5h+5h）晚于前代离场 → 覆盖会丢，相位门必须让路（expiry_override）。
     interval = kl.stagger_interval_s(2, ctrl.cfg.session_max_s, kl.DEFAULT_STAGGER_QUEUE_EST_S)
-    now = anchor - 4 * 3600 + 1
+    now = anchor - kl.SUCCESSOR_LEAD_MIN_S + 1
     ctrl.reconcile(now=now)
     assert len(api.pushed) == pushes + 1, "lead 窗口内的首 tick 就要 push（覆盖优先）"
     pred = ctrl.store.get(rec["id"])
@@ -2130,7 +2129,7 @@ def test_lead_successor_pushed_four_hours_before_drain(tmp_path):
     assert succ["slot"] == 1, "提前推送使用空闲槽，不抢 active 的槽"
     # 快照暴露 lead 策略（锚 drain_at）+ 每槽窗口状态，供部署后扫描核验 gate。
     snap = ctrl.snapshot(now=now)
-    assert snap["successor_lead"]["effective_s"] == 4 * 3600
+    assert snap["successor_lead"]["effective_s"] == kl.SUCCESSOR_LEAD_MIN_S
     assert snap["successor_lead"]["anchor"] == "drain_at"
     row = [r for r in snap["leases"] if r["id"] == pred["id"]][0]
     assert row["in_lead_window"] is True
@@ -2152,7 +2151,7 @@ def test_lead_successor_keeps_phase_when_queue_has_slack(tmp_path):
     rec = _active_lease_in_slot(ctrl, 0)
     anchor = rec["drain_at"]
     pushes = len(api.pushed)
-    ctrl.reconcile(now=anchor - 4 * 3600 + 1)
+    ctrl.reconcile(now=anchor - kl.SUCCESSOR_LEAD_MIN_S + 1)
     assert len(api.pushed) == pushes, "queue 有富余：相位优先，不提前偷跑"
     pred = ctrl.store.get(rec["id"])
     assert pred.get("lead_successor_ref") in (None, "")
@@ -2173,7 +2172,7 @@ def test_lead_successor_keeps_phase_when_queue_has_slack(tmp_path):
     ctrl2.cfg.stagger_expiry_override = False
     rec2 = _active_lease_in_slot(ctrl2, 0)
     pushes2 = len(api2.pushed)
-    ctrl2.reconcile(now=rec2["drain_at"] - 4 * 3600 + 1)
+    ctrl2.reconcile(now=rec2["drain_at"] - kl.SUCCESSOR_LEAD_MIN_S + 1)
     assert len(api2.pushed) == pushes2
     assert ctrl2.store.get(rec2["id"])["lead_successor_stagger_reason"] == "phase_pace"
 
@@ -2187,7 +2186,7 @@ def test_lead_successor_not_repeated_when_slot_already_has_starting_successor(tm
     succ = ctrl._start_lease(acct, T0 - 60, slot=1, predecessor=rec)
     assert succ is not None and succ["status"] == kl.LEASE_STARTING
     pushes = len(api.pushed)
-    now = rec["drain_at"] - 4 * 3600 + 1
+    now = rec["drain_at"] - kl.SUCCESSOR_LEAD_MIN_S + 1
     ctrl.reconcile(now=now)
     assert len(api.pushed) == pushes, "已有 starting successor 不得重复推"
     # 退休时同样不重复推：接班直接复用已启动的后继。
@@ -2206,7 +2205,7 @@ def test_lead_alert_fires_once_per_slot_per_hour(tmp_path, capsys):
     ctrl.cfg.provisioning = False
     rec = _active_lease_in_slot(ctrl, 0)
     pushes = len(api.pushed)
-    now = rec["drain_at"] - 4 * 3600 + 1
+    now = rec["drain_at"] - kl.SUCCESSOR_LEAD_MIN_S + 1
     ctrl.reconcile(now=now)
     err = capsys.readouterr().err
     assert "ALERT successor_lead_short" in err
@@ -2291,7 +2290,7 @@ def test_lead_push_respects_starts_budget(tmp_path, capsys):
     ctrl.cfg.provisioning = False
     rec = _active_lease_in_slot(ctrl, 0)  # 用掉当天唯一 starts 配额
     pushes = len(api.pushed)
-    ctrl.reconcile(now=rec["drain_at"] - 4 * 3600 + 1)
+    ctrl.reconcile(now=rec["drain_at"] - kl.SUCCESSOR_LEAD_MIN_S + 1)
     assert len(api.pushed) == pushes, "starts 预算耗尽不得提前 push"
     err = capsys.readouterr().err
     assert "ALERT successor_lead_short" in err and "reason=budget_exhausted" in err

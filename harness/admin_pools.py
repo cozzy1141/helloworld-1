@@ -27,6 +27,7 @@ HARNESS_DIR = Path(__file__).resolve().parent
 if str(HARNESS_DIR) not in sys.path:
     sys.path.insert(0, str(HARNESS_DIR))
 
+import executor_telemetry  # noqa: E402
 import provider_status as pstatus  # noqa: E402
 
 PROVIDERS = ("kaggle", "modelscope", "survival")
@@ -657,12 +658,19 @@ def _card_from_backend(
         "degraded": bool(backend.get("degraded")),
         "kind": doc.get("kind") or "leased",
     }
-    return build_card(
+    card = build_card(
         str(doc.get("provider") or ""), rec, marker,
         {"day": "", "accounts": {}}, paths, now,
         kind=str(doc.get("kind") or "leased"),
         controls={"stop": False, "takeover": False, "sentinel": False},
     )
+    # 读侧显式陈旧标注：按当前时钟重算（不信任文件里可能过期的 stale 字段）。
+    raw_telemetry = backend.get("telemetry")
+    if isinstance(raw_telemetry, dict):
+        view = executor_telemetry.evaluate_telemetry(raw_telemetry, now=now)
+        view["backend"] = str(backend.get("name") or view.get("backend") or "")
+        card["telemetry"] = view
+    return card
 
 
 def discovered_snapshot(doc: dict[str, Any], paths: PoolPaths, now: float) -> dict[str, Any]:

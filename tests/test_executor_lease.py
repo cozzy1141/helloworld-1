@@ -2426,7 +2426,8 @@ class KernelDeadRetireTest(unittest.TestCase):
         self.assertIn("404", str(out.get("lost_reason") or ""))
         self.assertGreater(float(out.get("reclaimed_at") or 0), 0)
         self.assertEqual(out.get("reclaim_reason"), out.get("lost_reason"))
-        self.assertEqual(out.get("heartbeat_failures"), 2)
+        self.assertEqual(out.get("heartbeat_failures"), 1, "第二次 strike 用已落盘证据，不再发请求")
+        self.assertEqual(len(self.exec_calls), 1, "WS404 一次证据后不得重复打同一 kernel")
         self.assertEqual(self.mgr.holding_slugs(), set(), "退休后必须释放账号槽位")
         self.assertEqual(self.rt.unassigns, [], "kernel 死不代表 runtime 死，不立即 unassign")
         self.assertNotIn(self.lease_id, self.mgr._live)
@@ -2472,20 +2473,82 @@ class KernelDeadRetireTest(unittest.TestCase):
         self.behavior = [
             (None, "websocket 404 not found", 1),
             "ok",
-            (None, "websocket 404 not found", 1),
         ]
         self._seed_active()
         self._heartbeat()
         self.assertEqual(self.mgr.get(self.lease_id).get("kernel_dead_streak"), 1)
+        # 明确成功（例如探活/外部成功证据）可清掉 pending 证据，随后恢复常规心跳。
+        self.mgr._note_kernel_alive(self.lease_id, source="probe")
+        self.assertEqual(self.mgr.get(self.lease_id).get("kernel_dead_streak"), 0)
         self._heartbeat()
         out = self.mgr.get(self.lease_id)
         self.assertEqual(out["status"], el.LEASE_ACTIVE)
         self.assertEqual(out.get("kernel_dead_streak"), 0)
+        self.assertEqual(len(self.exec_calls), 2)
+        self.assertIsNone(out.get("reclaimed_at"))
+
+    def test_sweep_ws404_logs_once_and_retires_from_persisted_evidence(self):
+        # 现场 okx_sweep_error 同租约刷两次（2/2 strike 各打一次 WS404）。
+        # 新约束：同租约只发一次请求，第二次用已落盘 404 证据退休。
+        self.behavior = [Exception("websocket 404 not found")]
+        self._seed_active()
+        with self.assertLogs(el.logger, level="WARNING") as logs:
+            self._sweep()
+            rec = self.mgr.get(self.lease_id)
+            self.assertEqual(rec["status"], el.LEASE_ACTIVE)
+            self.assertEqual(rec.get("kernel_dead_streak"), 1)
+            self.assertEqual(len(self.exec_calls), 1)
+            # 退避窗口内不重评估、不重发请求。
+            self.assertFalse(
+                self.mgr._maybe_okx_sweep(rec, time.time() + 1.0)
+            )
+            self.assertEqual(len(self.exec_calls), 1)
+            self._sweep(advance_s=61.0)
+        out = self.mgr.get(self.lease_id)
+        self.assertEqual(out["status"], el.LEASE_LOST)
+        self.assertEqual(out.get("kernel_dead_streak"), 2)
+        self.assertTrue(out.get("successor_needed"))
+        self.assertEqual(len(self.exec_calls), 1, "同租约不得再发第二次 WS404")
+        self.assertEqual(
+            sum("okx_sweep_error" in line for line in logs.output),
+            1,
+            "okx_sweep_error 同租约不得复现",
+        )
+        self.assertEqual(out.get("okx_sweeps"), 1)
+        self.assertEqual(out.get("okx_sweep_failures"), 1)
+
+    def test_healthy_lease_keeps_sweeping_and_heartbeating(self):
+        self.behavior = ["sweep_ok", "sweep_ok", "ok", "ok"]
+        self._seed_active()
+        self._sweep()
+        self._sweep()
+        self._heartbeat()
         self._heartbeat()
         out = self.mgr.get(self.lease_id)
-        self.assertEqual(out["status"], el.LEASE_ACTIVE, "中间成功过，不能累计旧 404")
-        self.assertEqual(out.get("kernel_dead_streak"), 1)
-        self.assertIsNone(out.get("reclaimed_at"))
+        self.assertEqual(out["status"], el.LEASE_ACTIVE)
+        self.assertFalse(out.get("kernel_dead_streak"))
+        self.assertEqual(len(self.exec_calls), 4, "健康租约心跳/sweep 应照常重复执行")
+        self.assertEqual(out.get("okx_sweeps"), 2)
+        self.assertEqual(out.get("heartbeats"), 2)
+
+    def test_worker_state_gate_skips_retired_lease(self):
+        self._seed_active()
+        live = dict(self.mgr._live[self.lease_id])
+        now = time.time()
+        self.assertIsNotNone(
+            self.mgr._update_if(
+                self.lease_id,
+                el.LEASE_ACTIVE,
+                status=el.LEASE_LOST,
+                finished=now,
+                updated=now,
+                lost_reason="test_retired",
+            )
+        )
+        self.mgr._sweeping.add(self.lease_id)
+        self.mgr._okx_sweep_worker(self.lease_id, "colab", live)
+        self.assertEqual(self.exec_calls, [], "已退休租约在 worker 状态门被拦下")
+        self.assertNotIn(self.lease_id, self.mgr._sweeping)
 
     def test_okx_sweep_consecutive_404_retires(self):
         self.behavior = [

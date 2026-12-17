@@ -196,9 +196,57 @@ bridge exec -cwd /home/collin/colab-lab -- pwd   # 实际落点：local 打印�
    远端手改会被静默覆盖。
 5. 失败即回滚：把 `backend` 改回原值（或恢复步骤 1 的备份文件），再跑一次步骤 3。
 
+## Kaggle 租约控制器自启/看门狗（2026-12-17）
+
+宿主机重启后 Colab 的 admin/relay 由 `harness/keepalive.sh` 恢复，但 Kaggle
+租约控制器此前是裸进程、未进任何自启编排：进程消失后
+`~/.config/bridge/kaggle-lease.json` 不再更新，所有 Kaggle 槽位丢光。现在把
+它纳入**同一条** cron/keepalive 路径（不新增第二套守护机制）：
+
+* `harness/keepalive.sh` 每分钟调用一次 `harness/kaggle_autostart.py`。
+* 控制器进程缺失：写 `ALERT controller_missing ...` 并拉起
+  `python3 -u -m harness kaggle-lease run --interval 60`（日志：
+  `$COLAB_LAB_STATE/logs/kaggle-controller.log`，0600）。
+* 控制器进程还在，但 `kaggle-lease.json` 的 mtime 超过 15 分钟未更新：
+  写 `ALERT lease_stale ...`，先 SIGTERM（超时 SIGKILL）回收旧进程再拉起。
+  终止失败时不拉起第二个副本，只告警交由人工处理。
+* 拉起失败/立即又挂：按 60/120/300/600/900 秒退避（状态文件
+  `$COLAB_LAB_STATE/kaggle-autostart.json`，0600），恢复健康（进程在且租约
+  新鲜）后自动清零。
+* 不修改、不关闭任何错峰参数；子进程 `close_fds` + `start_new_session`，不
+  继承 keepalive 的 flock fd 9。命令、日志、状态均不含 token 内容。
+
+部署侧同步清单（控制面/宿主机，代码合并后才算部署完成，勿把本仓库改动当成
+已经上线）：
+
+1. 宿主机部署仓库切到包含本改动的提交（`/home/collin/colab-lab` 或实际
+   `$ROOT`），保留宿主机现有的 `harness/kaggle-accounts.json` / relay 策略
+   映射文件，不要用仓库模板覆盖线上账号与端口配置。
+2. 确认 crontab 仍只有一条 keepalive 入口且指向该 `$ROOT`：
+   `* * * * * /home/collin/colab-lab/harness/keepalive.sh`（按实际路径）。
+3. 确认没有被 legacy systemd/supervisor/手工 `kaggle_lease.py run` 同时拉起
+   的第二个控制器；本仓库不添加第二套机制，若宿主机有旧 unit 应先停用。
+4. 确认 `kaggle-lease.json` 实际路径；如不是默认
+   `~/.config/bridge/kaggle-lease.json`，给 cron 环境设置 `KAGGLE_LEASE_FILE`
+   （以及账号文件非仓库默认时的 `KAGGLE_ACCOUNTS_FILE`）。
+5. 手动跑一次并验证无副作用：
+   `python3 harness/kaggle_autostart.py --dry-run --json`；
+   再跑真实 keepalive：`bash harness/keepalive.sh`；检查
+   `pgrep -af 'kaggle-lease run'` 恰好 1 个、`keepalive.log` 无报错、租约文件
+   mtime 在 2 分钟内更新。
+6. 重启演练：`sudo reboot` 后 2 分钟内检查（a）`pgrep -af 'kaggle-lease run'`
+   只有 1 个进程；（b）`stat -c '%y' ~/.config/bridge/kaggle-lease.json` 在
+   5 分钟内且 `updated` 持续刷新；（c）`keepalive.log` 出现
+   `ALERT controller_missing`（或 `lease_stale`）与
+   `action=launched/recycled`；（d）5 个 Kaggle 槽位不是同一秒批量启动，
+   相邻 push 仍满足既有相位/30min 硬底错峰；（e）控制器日志无 token 泄漏。
+7. 回滚：仅回退宿主机部署仓库到前一提交并保留状态/租约文件；不要删
+   `kaggle-autostart.json`，不要执行 `pkill kaggle-lease` 后不拉起。
+
 ## 已知限制
 
 * `run_lab.sh` 用 `setsid nohup` 脱离父进程组（否则父 shell 退出会把常驻进程一起带走），但机器重启仍不会自启。要长期跑就写 systemd user unit（`Restart=always`）。
+* Kaggle 租约控制器的自启依赖 cron 调用 `harness/keepalive.sh`（见上一节）；若 cron 本身没装/没跑，不会自启。
 * 逐请求访问日志、任务生命周期和审计事件都在结构化日志里（页面「日志」或
   `~/.local/state/colab-lab/logs/*.jsonl`）；流量分析仍建议看 Cloudflare 面板。
 * GPU 仍是单 worker 串行任务队列；CPU 是独立的本地池（默认 1 worker），两者互不阻塞。

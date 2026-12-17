@@ -617,3 +617,66 @@ docker exec <bridge-dash-container> ls -l "$BRIDGE_EXECUTOR_CONFIG_DIR/executor.
   `~/.config/colab-lab/executor/manifests/` 即完全回到镜像内配置；
 - 或设 `COLAB_LEASE_EXECUTOR_CONFIG=/app/executor.yaml` 强制走镜像配置
   （显式路径优先级最高）。
+
+### 11.8 控制面 loader 源码同步（`evidence.line` 部署缺口）
+
+`executor_lease._executor_bundle()` 每次 `build_bootstrap()` 都会重新读
+`Path(executor_loader.__file__).read_text(encoding="utf-8")`，没有进程级缓存。
+因此，若**控制面正在使用的** `executor_loader.py` 落后于 beta（例如缺少
+`703a323` 的 `__EXECUTOR_UNITS__` / `evidence.line` 落盘），即使 beta 已有代码，
+新租约仍会嵌入旧 loader，表现为 `/work/.executor/evidence.json` 存在但没有
+`evidence.line`、也没有 `evidence_line*` 字段。
+
+同步工具：`harness/sync_executor_loader.py`。它会先用空 profile 跑一次
+`ExecutorLoader.install()` 行为探针（要求 stdout 一行 `__EXECUTOR_UNITS__=`、
+同目录 `evidence.line`、`evidence.json.evidence_line*`、`state.json.evidence_line_ok=true`），
+探针不通过绝不覆盖；覆盖前备份到
+`/tmp/executor_loader.py.bak-<旧sha12>-<UTC>-<pid>`，原子替换并保留 mode/owner，
+替换后再探针一次，失败自动还原；支持 `--rollback`。
+
+**先在一个已合入修复的 beta checkout 里运行**（工具默认的 `--source` 就是同目录的
+`executor_loader.py`，不要从旧 checkout 运行）：
+
+```bash
+# 1) 准备 beta 源码（示例；也可用已有 beta 工作区）
+git -C /home/collin/colab-lab fetch origin beta
+git -C /home/collin/colab-lab worktree add /tmp/colab-lab-beta origin/beta
+cd /tmp/colab-lab-beta
+
+# 2) 找到控制面 bootstrap 实际读取的 loader 文件
+#    - 控制面直接跑宿主 checkout：
+TARGET=/home/collin/colab-lab/harness/executor_loader.py
+#    - 控制面跑容器（通过运行中容器的 root 写 /app；先确认 PID）：
+#      PID=$(pgrep -f 'harness admin' | head -1)
+#      TARGET=/proc/$PID/root/app/harness/executor_loader.py
+#    - 不确定时在控制面进程/容器内确认：
+#      python3 -c 'import harness.executor_loader as m; print(m.__file__)'
+
+# 3) 只读检查（默认模式）
+python3 harness/sync_executor_loader.py --check --target "$TARGET"
+
+# 4) 同步（会打印 backup 路径；无需重启控制面）
+python3 harness/sync_executor_loader.py --apply --target "$TARGET"
+
+# 5) 再检查应为 UP_TO_DATE
+python3 harness/sync_executor_loader.py --check --target "$TARGET"
+
+# 回滚
+python3 harness/sync_executor_loader.py --rollback --target "$TARGET" \
+  --backup /tmp/executor_loader.py.bak-<...>
+```
+
+- 生效时机：`_executor_bundle()` 每次新租约认领 / `restart_serve` 重新读盘，
+  替换后**下一条新租约**即嵌入新 loader，无需重启；已在运行的租约不受影响。
+- 若目标已经能产出 `evidence.line` 但字节与候选不同，`--apply` 默认拒绝覆盖
+  （防止降级），确认候选更新后才加 `--force`。
+- 本工具只同步 loader 取源文件；控制面其他 Python 模块（`executor_lease.py` 等）
+  仍按原部署流程更新。若 `executor_lease.py` 本身落后到没有调用 loader 证据落盘
+  的路径，应同步升级控制面镜像/checkout，而不是只替换 loader。
+- 通过 `/proc/<pid>/root/app/...` 热替换只对**当前容器可写层**生效；容器从旧镜像
+  重建会恢复旧 `/app/harness/executor_loader.py`。长期仍需把修复合入发镜像分支
+  并重建镜像（本仓 `.github/workflows/docker.yml` 仅 push `main` / `v*` 构建），
+  重建后重跑 `--check`。
+- 部署后在线复核（本仓库 lane 不在控制面执行，见报告）：触发一条新租约后检查
+  `/work/.executor/evidence.line` 与 `/work/.executor/evidence.json` 的
+  `evidence_line` / `evidence_line_path` / `evidence_line_ok`。

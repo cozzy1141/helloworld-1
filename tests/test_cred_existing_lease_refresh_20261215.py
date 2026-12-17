@@ -30,8 +30,8 @@ EXPECTED_VERSION = "br-20261215"
 CRED_ENV = {
     "BRIDGE_CRED_URL": "https://cred.invalid/broker",
     "BRIDGE_CRED_TOKEN": "cbt_placeholder-not-a-real-token-0001",
-    "BRIDGE_CRED_EXPIRES": "2026-12-14T12:00:00Z",
-    "BRIDGE_CRED_MAX_EXPIRES": "2026-12-14T20:00:00Z",
+    "BRIDGE_CRED_EXPIRES": "2099-01-01T12:00:00Z",
+    "BRIDGE_CRED_MAX_EXPIRES": "2099-01-01T20:00:00Z",
     "BRIDGE_CRED_ID": "cap-placeholder-1",
     "BRIDGE_CRED_LANE": "lane-placeholder",
     "BRIDGE_CRED_LEASE": "lease-placeholder",
@@ -208,10 +208,16 @@ class CredExistingLeaseRefreshTest(unittest.TestCase):
         tracked = (
             gc.CAPABILITY_ENV,
             gc.LEASE_ENV_FILE_ENV,
+            gc.LEASE_BOOTSTRAP_ENV,
+            *gc.LEASE_SPEC_ENVS,
             "BRIDGE_CRED_REQUIRED_VERSION",
+            "FAKE_BRIDGE_CFG",
+            "FAKE_BRIDGE_LOG",
+            "FAKE_HOME_MAP",
             *gc.CAPABILITY_KEYS,
         )
         self._saved_env = {k: os.environ.get(k) for k in tracked}
+        self._saved_path = os.environ.get("PATH")
         for key in tracked:
             os.environ.pop(key, None)
         os.environ[gc.CAPABILITY_ENV] = "1"
@@ -255,7 +261,25 @@ class CredExistingLeaseRefreshTest(unittest.TestCase):
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
+        if self._saved_path is not None:
+            os.environ["PATH"] = self._saved_path
+        gc.reset_renew_backoff()
         self._tmp.cleanup()
+
+    def _fake_bridge(self, cfg=None):
+        from test_cred_refresh_resign_20261217 import FakeBridge
+
+        fake = FakeBridge(self.base / "fakebridge", cfg or {})
+        fake.save_env()
+        self.cfg.bridge_install_path = str(fake.bridge)
+        return fake
+
+    def _expire_environ(self):
+        os.environ["BRIDGE_CRED_TOKEN"] = "cbt_old-expired-token-0001"
+        os.environ["BRIDGE_CRED_EXPIRES"] = "2020-01-01T00:00:00Z"
+        os.environ["BRIDGE_CRED_MAX_EXPIRES"] = "2020-01-01T06:00:00Z"
+        os.environ["BRIDGE_CRED_ID"] = "cap-old-expired-1"
+        gc.reset_renew_backoff()
 
     def _create(self):
         rec = self.mgr.create("primary", async_=False)
@@ -572,6 +596,141 @@ class CredExistingLeaseRefreshTest(unittest.TestCase):
         self.assertIn('_report["ok"] = not _reason', code)
         self.assertIn("cred_install_", code)
         self.assertIn("bridge_version_mismatch", code)
+
+    def test_expired_capability_renews_injects_then_refreshes(self):
+        rec = self._create()
+        fake = self._fake_bridge({})
+        self._expire_environ()
+        self.rt.serve_doc = healthy_doc(cred_helper=False, cred_lease=False)
+        self.rt.execs.clear()
+        res = self.mgr.refresh_lease_credentials(rec["id"], force=True)
+        self.assertEqual(res["result"], "ok", res)
+        self.assertEqual(res["action"], "refresh_shims")
+        self.assertIn("capability_renew", res.get("stale_reason", ""))
+        self.assertEqual(len(fake.calls(["cred", "lease", "renew"])), 1)
+        pre_idxs = [
+            i
+            for i, code in enumerate(self.rt.execs)
+            if CAPABILITY_MARKER in code
+        ]
+        refresh_idxs = [
+            i
+            for i, code in enumerate(self.rt.execs)
+            if "ensure_bridge_cred_shims" in code and REFRESH_MARKER in code
+        ]
+        self.assertTrue(pre_idxs and refresh_idxs, self.rt.execs)
+        self.assertLess(pre_idxs[0], refresh_idxs[0])
+        self.assertIn("2099-01-01T00:00:00Z", self.rt.injections[-1])
+        self.assertEqual(self.rt.refresh_calls, 1)
+        self.assertNotIn(os.environ["BRIDGE_CRED_TOKEN"], self.rt.refresh_codes[-1])
+        self.assertNotIn("cbt_old-expired-token-0001", self.rt.refresh_codes[-1])
+
+    def test_expired_capability_renews_during_create_precheck(self):
+        fake = self._fake_bridge({})
+        self._expire_environ()
+        rec = self.mgr.create("primary", async_=False)
+        self.assertEqual(rec["status"], el.LEASE_ACTIVE)
+        self.assertEqual(len(fake.calls(["cred", "lease", "renew"])), 1)
+        self.assertGreaterEqual(len(self.rt.injections), 1)
+        self.assertIn("2099-01-01T00:00:00Z", self.rt.injections[-1])
+
+    def test_expired_capability_renew_failure_fails_closed_clear_reason(self):
+        rec = self._create()
+        fake = self._fake_bridge(
+            {
+                "renew_rc": 2,
+                "renew_stderr": "cred-lease: renewal refused token="
+                + "cbt_old-expired-token-0001",
+            }
+        )
+        self._expire_environ()
+        self.rt.serve_doc = healthy_doc(cred_helper=False, cred_lease=False)
+        with self.assertLogs(el.logger, level="INFO") as cm:
+            res = self.mgr.refresh_lease_credentials(rec["id"], force=True)
+        self.assertEqual(res["result"], "failed")
+        self.assertEqual(res["action"], "renew")
+        self.assertEqual(res["error_code"], gc.CAPABILITY_RENEW_FAILED_CODE)
+        self.assertIn("renewal refused", res["reason"])
+        self.assertIn("[REDACTED]", res["reason"])
+        self.assertNotIn("cbt_old-expired-token-0001", res["reason"])
+        self.assertEqual(self.rt.refresh_calls, 0)
+        joined = "\n".join(cm.output)
+        self.assertIn("gitcred_capability_rotation_required", joined)
+        self.assertNotIn("cbt_old-expired-token-0001", joined)
+        # 30s 退避窗口内强制刷新也不重复打 renew，明确返回退避原因。
+        res2 = self.mgr.refresh_lease_credentials(rec["id"], force=True)
+        self.assertEqual(res2["result"], "failed")
+        self.assertEqual(res2["action"], "renew")
+        self.assertIn("退避中", res2["reason"])
+        self.assertEqual(len(fake.calls(["cred", "lease", "renew"])), 1)
+        # 切回未过期 capability：不受失败退避影响，直接 noop 不重签。
+        os.environ.update(CRED_ENV)
+        gc.reset_renew_backoff()
+        self.rt.serve_doc = healthy_doc()
+        res3 = self.mgr.refresh_lease_credentials(rec["id"], force=True)
+        self.assertEqual(res3["result"], "noop")
+        self.assertFalse(res3.get("attempted", False))
+        self.assertEqual(len(fake.calls(["cred", "lease", "renew"])), 1)
+
+    def test_expired_capability_renew_failure_does_not_affect_fresh_lease(self):
+        rec = self._create()
+        fake = self._fake_bridge(
+            {"renew_rc": 2, "renew_stderr": "cred-lease: renewal refused"}
+        )
+        self._expire_environ()
+        failed = self.mgr.refresh_lease_credentials(rec["id"], force=True)
+        self.assertEqual(failed["result"], "failed")
+        self.assertEqual(failed["action"], "renew")
+        os.environ.update(CRED_ENV)
+        gc.reset_renew_backoff()
+        self.rt.serve_doc = healthy_doc()
+        ok = self.mgr.refresh_active_leases()
+        self.assertEqual(len(ok), 1)
+        self.assertEqual(ok[0]["result"], "noop")
+        self.assertFalse(ok[0].get("attempted", False))
+        self.assertEqual(len(fake.calls(["cred", "lease", "renew"])), 1)
+
+    def test_missing_capability_still_fails_closed_without_renew(self):
+        rec = self._create()
+        fake = self._fake_bridge({})
+        for key in gc.CAPABILITY_KEYS:
+            os.environ.pop(key, None)
+        self.rt.serve_doc = healthy_doc(cred_helper=False, cred_lease=False)
+        res = self.mgr.refresh_lease_credentials(rec["id"], force=True)
+        self.assertEqual(res["result"], "failed")
+        self.assertEqual(res.get("error_code"), gc.CAPABILITY_MISSING_CODE)
+        self.assertIn("BRIDGE_CRED_TOKEN", res["reason"])
+        self.assertIn("fail-closed", res["reason"])
+        self.assertEqual(fake.calls(["cred", "lease", "renew"]), [])
+        self.assertEqual(self.rt.refresh_calls, 0)
+
+    def test_lane_env_updated_by_control_plane_refreshes_without_renew(self):
+        rec = self._create()
+        fake = self._fake_bridge({})
+        lane_env = self.base / "lane-renewed.env"
+        pairs = {
+            "BRIDGE_CRED_URL": CRED_ENV["BRIDGE_CRED_URL"],
+            "BRIDGE_CRED_TOKEN": "cbt_laneenv-renewed-token-0002",
+            "BRIDGE_CRED_EXPIRES": "2099-01-02T00:00:00Z",
+            "BRIDGE_CRED_MAX_EXPIRES": "2099-01-02T06:00:00Z",
+            "BRIDGE_CRED_ID": CRED_ENV["BRIDGE_CRED_ID"],
+            "BRIDGE_CRED_LANE": CRED_ENV["BRIDGE_CRED_LANE"],
+            "BRIDGE_CRED_LEASE": CRED_ENV["BRIDGE_CRED_LEASE"],
+        }
+        lane_env.write_text(
+            "\n".join(f"{k}={v}" for k, v in pairs.items()) + "\n",
+            encoding="utf-8",
+        )
+        os.environ[gc.LEASE_ENV_FILE_ENV] = str(lane_env)
+        self.rt.serve_doc = healthy_doc(cred_helper=False, cred_lease=False)
+        with self.assertLogs("gitcred_capability", level="INFO") as cm:
+            res = self.mgr.refresh_lease_credentials(rec["id"], force=True)
+        self.assertEqual(res["result"], "ok", res)
+        self.assertIn("capability_lane_env", res.get("stale_reason", ""))
+        self.assertEqual(fake.calls(["cred", "lease", "renew"]), [])
+        self.assertIn("2099-01-02T00:00:00Z", self.rt.injections[-1])
+        self.assertIn("lease_cred_capability_lane_env", "\n".join(cm.output))
+
 
 
 if __name__ == "__main__":

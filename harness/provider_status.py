@@ -18,8 +18,10 @@
 
   可选扩展字段（向后兼容，bridge 解析时应忽略未知字段）：
   ``backends[].migration_gate``（resident 迁移门布尔值）、
-  ``backends[].degraded`` / 顶层 ``stale`` / ``degraded``（聚合时由 admin
-  标注，发布方不写）。事件行可带 ``instance_id``：发布方给出 lease/slot
+  ``backends[].telemetry``（executor 遥测快照扩展：nullable 原始字段 +
+  source/synthetic/captured_at_ms；陈旧由读侧按 captured_at_ms 评估，
+  发布方不持久化 stale 布尔）、``backends[].degraded`` / 顶层 ``stale`` /
+  ``degraded``（聚合时由 admin 标注，发布方不写）。事件行可带 ``instance_id``：发布方给出 lease/slot
   唯一标识后，同名 backend（例如多个槽位都注册为裸 ``kaggle``）也能逐个
   追踪；``backend`` 字段始终只是展示名。health 事件行还可带 ``suppressed``
   （被抑制未记录的重复观测次数），仅在 ``health_ok`` 值未变时累计。
@@ -253,6 +255,16 @@ def normalize_backend(raw: Any, *, now: float | None = None) -> dict[str, Any] |
     migration_gate = _bool_or_none(raw.get("migration_gate"))
     if migration_gate is not None:
         out["migration_gate"] = migration_gate
+    # 可选扩展：executor 遥测快照（bridge 忽略未知字段；这里保留归一化
+    # 形态，缺失值恒为 null，不把缺失伪造成 0）。
+    telemetry_raw = raw.get("telemetry")
+    if isinstance(telemetry_raw, dict):
+        try:
+            import executor_telemetry
+
+            out["telemetry"] = executor_telemetry.normalize_snapshot(telemetry_raw)
+        except Exception:  # noqa: BLE001 — 扩展解析失败不影响冻结契约字段
+            pass
     return out
 
 
