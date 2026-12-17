@@ -83,6 +83,7 @@ func TestCheckPushCommandCreateUpdateMatrix(t *testing.T) {
 		{"create main", pushCommand{Old: oidCreateOld, New: oidTipA, Ref: "refs/heads/main"}, CodeProtectedRef},
 		{"outside allow", pushCommand{Old: oidCreateOld, New: oidTipA, Ref: "refs/heads/release/v1"}, CodeScopeExceeded},
 		{"delete fix without grant", pushCommand{Old: oidTipA, New: oidCreateOld, Ref: "refs/heads/fix/x"}, CodeDeleteDenied},
+		{"delete feat with explicit delete=false", pushCommand{Old: oidTipA, New: oidCreateOld, Ref: "refs/heads/feat/y"}, CodeDeleteDenied},
 		{"delete feat without grant", pushCommand{Old: oidTipA, New: oidCreateOld, Ref: "refs/heads/feat/y"}, CodeDeleteDenied},
 		{"delete investigate denied", pushCommand{Old: oidTipA, New: oidCreateOld, Ref: "refs/heads/investigate/z"}, CodeScopeExceeded},
 		{"delete main no grant", pushCommand{Old: oidTipA, New: oidCreateOld, Ref: "refs/heads/main"}, CodeProtectedRef},

@@ -222,6 +222,7 @@ func TestBundleDeleteMergedSource(t *testing.T) {
 		code   DenialCode
 	}{
 		{"missing delete", defaultBundleGrants(), CodeDeleteDenied},
+		{"explicit delete=false", []Grant{{Entry: "git/test", Ops: []string{OpPush}, RefAllow: DefaultLaneRefAllow(), Delete: false}}, CodeDeleteDenied},
 		{"delete on another entry", append(defaultBundleGrants(), Grant{Entry: "git/other", Ops: []string{OpPush}, RefAllow: []string{ref}, Delete: true}), CodeDeleteDenied},
 		{"delete outside scope", []Grant{{Entry: "git/test", Ops: []string{OpPush}, RefAllow: []string{"refs/heads/fix/other"}, Delete: true}}, CodeScopeExceeded},
 	} {

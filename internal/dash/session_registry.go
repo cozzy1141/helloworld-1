@@ -31,9 +31,46 @@ type SessionRegistry struct {
 	seenIDs           []string // SID/Trace/Key 归一化，仅用于与转录 UUID 去重
 }
 
+// backendPoolKey 归一化 backend 名，供事件/转录归池查表。
+func backendPoolKey(name string) string {
+	return strings.ToLower(strings.TrimSpace(name))
+}
+
+// backendPoolsOf 从最终卡片列表建立 backend 名→池映射。
+// 卡片带有 Local/Kind/Provider/RuntimeKind 元数据，不能只靠 backend 名前缀猜池：
+// 例如名为 gpu-1 但配置 kind=colab 的后端必须归 colab，名为 workstation 的
+// local 后端必须归 local。
+func backendPoolsOf(cards []Backend) map[string]string {
+	pools := make(map[string]string, len(cards))
+	for i := range cards {
+		key := backendPoolKey(cards[i].Name)
+		if key == "" {
+			continue
+		}
+		pools[key] = overviewPoolOf(&cards[i])
+	}
+	return pools
+}
+
+// poolOfBackend 优先用卡片/配置元数据推导的映射；未知 backend 再按旧名称
+// 前缀规则兜底（兼容没有配置卡的历史事件）。
+func poolOfBackend(backend string, pools map[string]string) string {
+	if key := backendPoolKey(backend); key != "" {
+		if pool := pools[key]; pool != "" {
+			return pool
+		}
+	}
+	return overviewPoolOf(&Backend{Name: backend})
+}
+
 // buildSessionRegistry 把事件流按逻辑会话（SID/trace/id）归并成每池 live 计数。
 // 只统计 State=="running" 的逻辑会话；stale/ended/fallback/lost 均不计入。
-func buildSessionRegistry(events []sessionlog.Event, now time.Time, alive func(id string) (bool, bool)) *SessionRegistry {
+// pools 可选：传入时按配置/卡片的元数据归池，未命中才回落名称前缀推断。
+func buildSessionRegistry(events []sessionlog.Event, now time.Time, alive func(id string) (bool, bool), pools ...map[string]string) *SessionRegistry {
+	var poolByBackend map[string]string
+	if len(pools) > 0 {
+		poolByBackend = pools[0]
+	}
 	reg := &SessionRegistry{
 		Known:         true,
 		LiveByPool:    map[string]int64{},
@@ -61,7 +98,7 @@ func buildSessionRegistry(events []sessionlog.Event, now time.Time, alive func(i
 		if backend == "" {
 			backend = "local"
 		}
-		pool := overviewPoolOf(&Backend{Name: backend})
+		pool := poolOfBackend(backend, poolByBackend)
 		reg.Live++
 		reg.LiveByPool[pool]++
 		reg.LiveByBackend[backend]++

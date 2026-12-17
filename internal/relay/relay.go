@@ -378,6 +378,9 @@ type agent struct {
 	// lease 是注册时绑定的租约标识（RequireLease 组非空）。租约轮换后
 	// 旧 lease 的注册失效，新 lease 注册接管旧隧道。
 	lease string
+	// closeFIN 表示注册方声明正常关流会先发 FIN（新执行端）。只有这类
+	// 对端发来的 RST 才能判定为真异常；旧执行端正常 Close 也只发 RST。
+	closeFIN bool
 
 	// retiring 标记这条隧道已被同名新注册顶替、正在 drain 旧流。
 	// handleConn 取到旧 agent 时会重新解析到当前 agent，避免顶替竞态里
@@ -1449,6 +1452,9 @@ type registerMsg struct {
 	Sig   string `json:"sig"`
 	Mux   int    `json:"mux,omitempty"`
 	Lease string `json:"lease,omitempty"`
+	// CloseFIN 声明本端正常关流先发 FIN 再补兼容 RST（旧执行端不发）。
+	// relay 据此区分“旧端正常关闭的 RST 噪音”和“新端异常复位”。
+	CloseFIN bool `json:"close_fin,omitempty"`
 
 	// 阶段 3 新增（老执行端不发，行为保持旧语义）：RunID 是 frp 风格实例
 	// 身份，同一实例重连才允许顶替同名隧道；IDKey 是 NATS 风格幂等键，
@@ -1620,14 +1626,15 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	opt := s.cfg.Tunnel
 	opt.V2 = v2
 	ag := &agent{
-		name:   msg.Name,
-		mux:    tunnel.NewWithOptions(ws, false, opt), // relay 侧主动 Open 流
-		remote: ws.RemoteAddr().String(),
-		since:  now,
-		fence:  f,
-		runID:  msg.RunID,
-		idKey:  msg.IDKey,
-		lease:  msg.Lease,
+		name:     msg.Name,
+		mux:      tunnel.NewWithOptions(ws, false, opt), // relay 侧主动 Open 流
+		remote:   ws.RemoteAddr().String(),
+		since:    now,
+		fence:    f,
+		runID:    msg.RunID,
+		idKey:    msg.IDKey,
+		lease:    msg.Lease,
+		closeFIN: msg.CloseFIN,
 	}
 	old, ok := s.commitRegister(msg.Name, msg.RunID, msg.IDKey, now, f, ag)
 	if !ok {
@@ -1670,7 +1677,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		s.logLifecycle("register", "warn", msg.Name, "previous tunnel superseded by re-registration; draining old streams")
 		s.retireAgent(old)
 	}
-	s.cfg.Logf("REGISTER OK name=%s remote=%s mux=v%d", msg.Name, ag.remote, muxVer(v2))
+	s.cfg.Logf("REGISTER OK name=%s remote=%s mux=v%d close_fin=%v", msg.Name, ag.remote, muxVer(v2), msg.CloseFIN)
 	s.logLifecycle("register", "info", msg.Name, fmt.Sprintf("tunnel registered from %s mux=v%d", ag.remote, muxVer(v2)))
 	// agent 组（18880）的执行端 2026-11-28 已下线：此时仍有人用共享 token 注册
 	// 成功，极可能是误配或伪造，打告警以便被抓出来核查。token 校验不变。
@@ -1731,6 +1738,7 @@ type AgentView struct {
 	Since    string `json:"since"`
 	UptimeS  int64  `json:"uptime_s"`
 	Mux      int    `json:"mux"`
+	CloseFIN bool   `json:"close_fin"`
 	Streams  int    `json:"streams"`
 	Opened   uint64 `json:"opened"`
 	RTTMs    int64  `json:"rtt_ms"`
@@ -1748,7 +1756,7 @@ func (s *Server) Agents() []AgentView {
 			Name: a.name, Remote: a.remote,
 			Since:   a.since.Format(time.RFC3339),
 			UptimeS: int64(time.Since(a.since).Seconds()),
-			Mux:     muxVer(st.V2), Streams: st.Streams, Opened: st.Opened,
+			Mux:     muxVer(st.V2), CloseFIN: a.closeFIN, Streams: st.Streams, Opened: st.Opened,
 			RTTMs:   st.RTT.Milliseconds(),
 			BytesIn: st.BytesIn, BytesOut: st.BytesOut,
 		})
@@ -2119,7 +2127,7 @@ func (s *Server) handleConn(conn net.Conn, name string, f fence) {
 		if reason == tunnel.TermRemoteClose {
 			return
 		}
-		class, derr := streamDropClass(reason, ag.mux.Err())
+		class, derr := streamDropClassForPeer(reason, ag.mux.Err(), ag.closeFIN)
 		s.noteStreamDrop(class)
 		s.streamDrop(name, conn.RemoteAddr(), class, derr)
 		return
@@ -2138,16 +2146,18 @@ func (s *Server) handleConn(conn net.Conn, name string, f fence) {
 	select {
 	case <-upDone:
 	case <-st.Done():
-		// 响应已完整送达后对端全关（RST；新端为 FIN）是正常清理，保持静默；
+		// 响应已完整送达后对端正常整关闭（FIN）是正常清理，保持静默。
+		// 只有不支持 FIN 的旧端，TermRemoteRST 才按旧语义视为正常清理；
+		// FIN-capable 对端发 RST 仍是异常（它本应先发 FIN）。
 		// 隧道关闭 / 本端溢出 abort 在这个窗口里发生则还有上行数据在飞，
 		// 记为真 drop。
-		if reason := st.DoneReason(); reason == tunnel.TermRemoteRST || reason == tunnel.TermRemoteClose {
+		reason := st.DoneReason()
+		if reason == tunnel.TermRemoteClose || (reason == tunnel.TermRemoteRST && !ag.closeFIN) {
 			return
-		} else {
-			class, derr := streamDropClass(reason, ag.mux.Err())
-			s.noteStreamDrop(class)
-			s.streamDrop(name, conn.RemoteAddr(), class, derr)
 		}
+		class, derr := streamDropClassForPeer(reason, ag.mux.Err(), ag.closeFIN)
+		s.noteStreamDrop(class)
+		s.streamDrop(name, conn.RemoteAddr(), class, derr)
 	case <-timer.C:
 		s.noteStreamDrop("half-open-timeout")
 		s.streamDrop(name, conn.RemoteAddr(), "half-open-timeout", errStreamUpWaitTimeout)
@@ -2220,6 +2230,21 @@ func streamDropClass(reason tunnel.TermReason, muxErr error) (string, error) {
 		}
 		return "unknown", nil
 	}
+}
+
+// errRemoteResetAfterFIN 是 FIN-capable 对端仍直接发 RST 时的分类错误。
+// 新执行端正常 Close 先发 FIN，对端收到后流已以 TermRemoteClose 收尾；
+// 还能看到 TermRemoteRST 只可能是 abort/溢出/积压拒绝等真异常，不能
+// 继续套用旧端 RST 的 5 分钟限频把它藏掉。
+var errRemoteResetAfterFIN = errors.New("peer sent RST despite close_fin capability (abnormal reset)")
+
+// streamDropClassForPeer 在通用分类前加上对端能力维度：只有声明了
+// CloseFIN 的对端，其 RST 才确定是异常；旧端 RST 保留 remote-rst 兼容语义。
+func streamDropClassForPeer(reason tunnel.TermReason, muxErr error, peerFIN bool) (string, error) {
+	if peerFIN && reason == tunnel.TermRemoteRST {
+		return "remote-reset", errRemoteResetAfterFIN
+	}
+	return streamDropClass(reason, muxErr)
 }
 
 // streamDropSuppressible 报告类别是否可进限频窗口：仅

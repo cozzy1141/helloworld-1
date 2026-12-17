@@ -46,6 +46,12 @@ func (f *fixture) executorIdentity(id Identity) *tunnel.Mux {
 // registerRaw 发一次带身份的首帧并读回 ack。调用方负责关闭返回的 WS。
 func registerRaw(t *testing.T, f *fixture, runID, idKey string) (string, *websocket.Conn) {
 	t.Helper()
+	return registerRawCloseFIN(t, f, runID, idKey, false)
+}
+
+// registerRawCloseFIN 与 registerRaw 相同，可显式声明对端是否 FIN-capable。
+func registerRawCloseFIN(t *testing.T, f *fixture, runID, idKey string, closeFIN bool) (string, *websocket.Conn) {
+	t.Helper()
 	ws, _, err := websocket.DefaultDialer.Dial(f.regURL, nil)
 	if err != nil {
 		t.Fatalf("dial register: %v", err)
@@ -54,8 +60,8 @@ func registerRaw(t *testing.T, f *fixture, runID, idKey string) (string, *websoc
 	ts := strconv.FormatInt(time.Now().Unix(), 10)
 	msg, _ := json.Marshal(registerMsg{
 		Name: "agent", TS: ts, Nonce: nonce,
-		Sig:   auth.Sign(testToken, ts, nonce, "REGISTER", "agent", "", ""),
-		Mux:   2,
+		Sig: auth.Sign(testToken, ts, nonce, "REGISTER", "agent", "", ""),
+		Mux: 2, CloseFIN: closeFIN,
 		RunID: runID, IDKey: idKey,
 	})
 	_ = ws.SetWriteDeadline(time.Now().Add(2 * time.Second))
