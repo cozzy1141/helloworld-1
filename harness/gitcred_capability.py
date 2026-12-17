@@ -109,6 +109,26 @@ RENEW_SUBPROCESS_TIMEOUT_S = 45
 #: 既有 bridge cred-lease 声明文件/开关（不新增配置源）。
 LEASE_SPEC_ENVS = ("BRIDGE_CRED_DECLARATION_FILE", "BRIDGE_CRED_LEASE_SPEC")
 LEASE_BOOTSTRAP_ENV = "BRIDGE_CRED_LEASE_BOOTSTRAP"
+#: 租约宿主上 cred-broker admin socket 的既有默认候选（colab/collin 两个
+#: HOME；live 容器 dispatch 未注入 BRIDGE_CRED_ADMIN_SOCKET 时自动发现）。
+ADMIN_SOCKET_ENV = "BRIDGE_CRED_ADMIN_SOCKET"
+ADMIN_SOCKET_DEFAULT_PATHS = (
+    "/home/colab/.local/state/bridge/cred-broker/admin.sock",
+    "/home/collin/.local/state/bridge/cred-broker/admin.sock",
+)
+#: 兼容别名：调用方/测试可按候选语义引用。
+ADMIN_SOCKET_CANDIDATES = ADMIN_SOCKET_DEFAULT_PATHS
+#: bridge CLI 既有安装路径候选（live 容器只有 /opt/bridge-bin/bridge）。
+BRIDGE_BIN_CANDIDATES = (
+    "/opt/bridge-bin/bridge",
+    "/usr/local/bin/bridge",
+)
+#: cred-lease 声明文件默认候选（未设置环境变量时按宿主 HOME 查找）。
+DECLARATION_SPEC_DEFAULT_PATHS = (
+    "/home/colab/.config/bridge/cred-lease.json",
+    "/home/collin/.config/bridge/cred-lease.json",
+)
+LEASE_SPEC_DEFAULT_PATHS = DECLARATION_SPEC_DEFAULT_PATHS
 
 #: 脱敏任何已知/未知 token 形态（只留标记，绝不进入日志/异常）。
 _TOKEN_VALUE_RE = re.compile(
@@ -671,13 +691,45 @@ def reset_renew_backoff() -> None:
 
 def _resolve_bridge_bin(bridge_bin: str = "") -> str:
     candidate = str(bridge_bin or "").strip()
-    if candidate:
+    if candidate and os.path.isfile(candidate):
         return candidate
+    # live 容器实际只带 /opt/bridge-bin/bridge；优先于 which（宿主
+    # /usr/local/bin/bridge 可能不存在或为旧版本）。配置显式给了不存在的
+    # 旧路径时继续回退，不直接报 CLI missing。
+    for path in BRIDGE_BIN_CANDIDATES:
+        if path and os.path.isfile(path):
+            return path
     found = shutil.which("bridge")
     if found:
         return found
-    default = "/usr/local/bin/bridge"
-    return default if os.path.isfile(default) else "bridge"
+    if candidate:
+        return candidate
+    for path in BRIDGE_BIN_CANDIDATES:
+        if path:
+            return path
+    return "bridge"
+
+
+def _resolve_admin_socket(env: Mapping[str, str]) -> str:
+    """解析 cred-broker admin socket：显式 env 优先，再试默认候选路径。
+
+    只返回实际存在的路径（socket 节点不是普通文件，用 ``exists`` 判断）；
+    都没有时返回空串，argv 不追加 ``-socket``。日志/错误只允许出现路径。
+    """
+    candidates: list[str] = []
+    raw = str(env.get(ADMIN_SOCKET_ENV) or "").strip()
+    if raw:
+        candidates.append(str(Path(raw).expanduser()))
+    for path in ADMIN_SOCKET_DEFAULT_PATHS:
+        if path and path not in candidates:
+            candidates.append(str(path))
+    for path in candidates:
+        try:
+            if os.path.exists(path):
+                return path
+        except OSError:
+            continue
+    return ""
 
 
 def _bridge_child_env(
@@ -695,6 +747,9 @@ def _bridge_child_env(
     # 既有 bridge CLI 默认关闭 lease 子命令；若调用方未显式关闭则启用。
     if LEASE_BOOTSTRAP_ENV not in child:
         child[LEASE_BOOTSTRAP_ENV] = "1"
+    socket_path = _resolve_admin_socket(env)
+    if socket_path and not str(child.get(ADMIN_SOCKET_ENV) or "").strip():
+        child[ADMIN_SOCKET_ENV] = socket_path
     return child
 
 
@@ -782,6 +837,9 @@ def _renew_via_cli(
         "-lane",
         lane,
     ]
+    socket_path = _resolve_admin_socket(env)
+    if socket_path:
+        argv += ["-socket", socket_path]
     rc, stdout, stderr = _run_bridge_cli(argv, env=env)
     redacted = _redact_text(
         stderr or stdout or "renew failed",
@@ -834,6 +892,11 @@ def _declaration_spec(env: Mapping[str, str]) -> tuple[Path | None, str]:
         if path.is_file():
             return path, ""
         return None, f"declaration_file_missing ({key}: {path.name})"
+    # live 容器未注入 spec 环境变量：按 colab/collin 既有 HOME 默认路径查找。
+    for raw in DECLARATION_SPEC_DEFAULT_PATHS:
+        path = Path(str(raw)).expanduser()
+        if path.is_file():
+            return path, ""
     return None, "declaration_file_missing"
 
 
@@ -879,8 +942,11 @@ def _bootstrap_via_cli(
         str(spec_path),
         "-broker-url",
         cred_url,
-        "-print-env",
     ]
+    socket_path = _resolve_admin_socket(env)
+    if socket_path:
+        argv += ["-socket", socket_path]
+    argv.append("-print-env")
     rc, stdout, stderr = _run_bridge_cli(argv, env=env)
     redacted = _redact_text(
         stderr or stdout or "bootstrap failed",

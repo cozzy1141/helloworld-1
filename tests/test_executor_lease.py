@@ -2771,6 +2771,75 @@ class WorkspaceProvisionMaintenanceTest(unittest.TestCase):
         self.assertEqual(fields["workspace_provision_failed"], ["newapi"])
         self.assertEqual(fields["workspace_provision_repo_count"], 4)
 
+    def test_degraded_provisioning_retries_until_complete_not_permanent_partial(self):
+        self.rt.exec_stdout = self._state_stdout(
+            complete=False, degraded=True, failed=["bridge", "newapi", "one-agent"]
+        )
+        rec = self._seed_active()
+        now = time.time()
+        self.assertTrue(self.mgr._maybe_workspace_provision(rec, now))
+        self.assertTrue(self._wait_for(
+            lambda: (self.mgr.get(self.lease_id) or {}).get(
+                "workspace_provision_degraded"
+            ) is True
+        ))
+        self.assertTrue(self._wait_for(lambda: self.mgr._provisioning == set()))
+        out = self.mgr.get(self.lease_id)
+        last = float(out.get("last_workspace_provision_at") or 0)
+        self.assertFalse(out.get("workspace_provision_complete"))
+        # 下一次补跑恢复成功：complete 置真、failed 清空，不再永久 PARTIAL。
+        self.rt.exec_stdout = self._state_stdout(
+            complete=True, degraded=False, failed=[]
+        )
+        self.assertTrue(self.mgr._maybe_workspace_provision(out, last + 3601))
+        self.assertTrue(self._wait_for(
+            lambda: (self.mgr.get(self.lease_id) or {}).get(
+                "workspace_provision_complete"
+            ) is True
+        ))
+        self.assertTrue(self._wait_for(lambda: self.mgr._provisioning == set()))
+        final = self.mgr.get(self.lease_id)
+        self.assertFalse(final.get("workspace_provision_degraded"))
+        self.assertEqual(final.get("workspace_provision_failed"), [])
+        self.assertEqual(final.get("workspace_provision_attempts"), 2)
+        self.assertEqual(final.get("workspace_provision_failures"), 0)
+
+    def test_capability_mode_worker_injects_fresh_env_and_helper_before_provisioning(self):
+        cred_env = {
+            "COLAB_LEASE_GITCRED_CAPABILITY": "1",
+            "BRIDGE_CRED_URL": "https://cred.invalid/broker",
+            "BRIDGE_CRED_TOKEN": "cbt_fixture-worker-token-0001",
+            "BRIDGE_CRED_EXPIRES": "2099-01-01T00:00:00Z",
+            "BRIDGE_CRED_MAX_EXPIRES": "2099-01-02T00:00:00Z",
+            "BRIDGE_CRED_ID": "cap-worker-1",
+            "BRIDGE_CRED_LANE": "lane-worker",
+            "BRIDGE_CRED_LEASE": "lease-worker",
+        }
+        self.rt.exec_stdout = self._state_stdout(
+            complete=True, degraded=False, failed=[]
+        )
+        rec = self._seed_active()
+        with mock.patch.dict(os.environ, cred_env, clear=False):
+            self.assertTrue(self.mgr._maybe_workspace_provision(rec, time.time()))
+            self.assertTrue(self._wait_for(
+                lambda: (self.mgr.get(self.lease_id) or {}).get(
+                    "workspace_provision_complete"
+                ) is True
+            ))
+            self.assertTrue(self._wait_for(lambda: self.mgr._provisioning == set()))
+        inject = [
+            i for i, e in enumerate(self.rt.execs)
+            if "__GITCRED_CAPABILITY__" in e["code"]
+        ]
+        prov = [
+            i for i, e in enumerate(self.rt.execs)
+            if el.WORKSPACE_PROVISION_STATE_MARKER in e["code"]
+        ]
+        self.assertEqual(len(inject), 1)
+        self.assertEqual(len(prov), 1)
+        self.assertLess(inject[0], prov[0])
+        self.assertIn("cred-git-helper", self.rt.execs[inject[0]]["code"])
+
 
 class BridgeMaintPolicyTest(unittest.TestCase):
     """blocking 开时维护面不得经同 kernel cell 队列（AB 饿死修复）。

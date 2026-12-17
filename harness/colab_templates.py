@@ -253,6 +253,11 @@ def ensure_git_cred_capability(homes=None, helper=None, require_helper=True):
         )
     scrub = scrub_git_cred_staging()
     written = []
+    rewritten = []
+    cred_url = str(pairs.get("BRIDGE_CRED_URL") or "").strip().rstrip("/")
+    rewrite_prefix = ""
+    if cred_url and "://" in cred_url and "@" not in cred_url.split("://", 1)[1].split("/", 1)[0]:
+        rewrite_prefix = cred_url + "/v1/git/git/github/"
     for home in tuple(homes if homes is not None else GIT_CRED_SESSION_HOMES):
         if not home or not os.path.isdir(home):
             continue
@@ -262,12 +267,28 @@ def ensure_git_cred_capability(homes=None, helper=None, require_helper=True):
             check=True, capture_output=True, timeout=30,
         )
         written.append(cfg)
+        # capability helper 只负责取票；clone 前还必须有 broker rewrite，
+        # 否则 git 仍直连 github 被 403。与 helper 同一份 .gitconfig 写入。
+        if rewrite_prefix:
+            try:
+                subprocess.run(
+                    [
+                        "git", "config", "--file", cfg,
+                        "url.%s.insteadOf" % rewrite_prefix,
+                        "https://github.com/",
+                    ],
+                    check=True, capture_output=True, timeout=30,
+                )
+                rewritten.append(cfg)
+            except (OSError, subprocess.SubprocessError):
+                pass
     return {
         "mode": "capability",
         "keys": sorted(pairs),
         "helper": helper,
         "helper_found": bool(found),
         "configs": written,
+        "rewrite_configs": rewritten,
         "scrub": scrub,
     }
 '''
