@@ -473,6 +473,54 @@ class CredExistingLeaseRefreshTest(unittest.TestCase):
         self.assertIn("cred_install_cred-subcommand-unavailable", res["reason"])
         self.assertFalse(res["injected"])
 
+    def test_refresh_report_doctor_and_install_output_visible_redacted(self):
+        rec = self._create()
+        self.rt.serve_doc = healthy_doc(cred_helper=False, cred_lease=False)
+        fake_token = CRED_ENV["BRIDGE_CRED_TOKEN"]
+        doctor_output = (
+            "[FAIL] env 1/7 keys missing=BRIDGE_CRED_TOKEN token=" + fake_token
+        )
+        self.rt.report_override = {
+            "ok": False,
+            "reason": "cred_doctor_failed",
+            "doctor": {"ok": False, "output": doctor_output},
+            "install": {"state": "installed"},
+            "helper_found": False,
+            "lease_found": False,
+        }
+        with self.assertLogs(el.logger, level="INFO") as cm:
+            res = self.mgr.refresh_lease_credentials(rec["id"], force=True)
+        self.assertEqual(res["result"], "failed")
+        self.assertIn("env 1/7 keys missing=BRIDGE_CRED_TOKEN", res["reason"])
+        self.assertNotIn(fake_token, res["reason"])
+        joined = "\n".join(cm.output)
+        self.assertIn("env 1/7 keys missing=BRIDGE_CRED_TOKEN", joined)
+        self.assertNotIn(fake_token, joined)
+        self.assertIn("lease_cred_refresh_doctor_output", joined)
+
+        self.rt.serve_doc = healthy_doc(cred_helper=False, cred_lease=False)
+        install_output = "[FAIL] install shim conflict token=" + fake_token
+        self.rt.report_override = {
+            "ok": False,
+            "reason": "cred_install_cred-subcommand-unavailable",
+            "install": {
+                "state": "degraded",
+                "reason": "cred-subcommand-unavailable",
+                "output": install_output,
+            },
+            "helper_found": False,
+            "lease_found": False,
+        }
+        with self.assertLogs(el.logger, level="INFO") as cm2:
+            res2 = self.mgr.refresh_lease_credentials(rec["id"], force=True)
+        self.assertEqual(res2["result"], "failed")
+        self.assertIn("cred_install_cred-subcommand-unavailable", res2["reason"])
+        self.assertIn("[FAIL] install shim conflict", res2["reason"])
+        self.assertNotIn(fake_token, res2["reason"])
+        joined2 = "\n".join(cm2.output)
+        self.assertNotIn(fake_token, joined2)
+        self.assertIn("lease_cred_refresh_install_output", joined2)
+
     def test_prepare_dispatch_fails_closed_on_unreachable_or_bad_health(self):
         rec = self._create()
         # Injected health returns None -> unreachable; old code silently skipped
