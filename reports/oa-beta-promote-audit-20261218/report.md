@@ -1,6 +1,7 @@
 # one-agent beta 提升前审计与回测准备（2026-12-18）
 
 - 分支：`fix/one-agent-beta-promote-audit-20261218`
+- marker：`ONE-AGENT-BETA-AUDIT-DONE`
 - 基线：`origin/beta` = `22a797461eb02b7d22862b738a3a4bb1173c4ba7`（隔离 clone，仅本分支可写）
 - Gate0：hostname=`d9a64b261e39`（≠ `hcss-ecs-47d5`），`/work` 存在，`df` 可用 107G（≥20G），PASS。
 - 通路：`credential.helper=!cred-git-helper` 未改；`insteadOf` 已自动注入 github 规则；`/work/one-agent/.git` 缺失按已知空仓处理，未作为阻塞。未读取/回显任何 token/密钥。
@@ -42,11 +43,12 @@
 `package.json` scripts 原文：`test` 是占位失败脚本（`echo "Error: no test specified" && exit 1`），不是测试入口；仓库实际测试门以 `tests/run_oa_wave3_full_suite.sh` 与 CI 为准。
 
 - `npm run typecheck:app`：`tsc -p tsconfig.app.json`，**RC=0**（无输出错误）。
-- `bash tests/run_oa_wave3_full_suite.sh`：**RC=0**，原文汇总：
-  - `# tests 676`
-  - `# pass 675`
+- `bash tests/run_oa_wave3_full_suite.sh`（加入本支回归后复跑）：**RC=0**，原文汇总：
+  - `# tests 679`
+  - `# pass 678`
   - `# fail 0`
   - `# skipped 1`
+  - 基线 beta 首次运行为 676 tests / 675 pass / 0 fail / 1 skipped；新增 3 项金库移除回归全过。
 - `node eval/runner.mjs --mode reference`：**RC=0**，原文：
   - `mode=reference  total=50  pass=50  fail=0`
   - `Tier A: 10/10   Tier B: 40/40`
