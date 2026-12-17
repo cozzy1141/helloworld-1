@@ -688,6 +688,7 @@ func (c *Collector) carryPrevCard(card *Backend) {
 	card.CPU = prev.CPU
 	card.MemTotalMB = prev.MemTotalMB
 	card.MemAvailMB = prev.MemAvailMB
+	card.Telemetry = prev.Telemetry
 	card.FreeSessions = prev.FreeSessions
 	card.Serviceable = prev.Serviceable
 	card.Err = prev.Err

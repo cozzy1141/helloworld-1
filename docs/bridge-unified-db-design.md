@@ -22,8 +22,11 @@ v2 mailbox, v3 lane attempt epoch, v4 `source_observations(source PRIMARY KEY,
 revision, observed_at_ms, row_count, fingerprint)`, v5
 `deploy_canary_results(run_id PRIMARY KEY, observed_at_ms, tag, sha256,
 overall, checks_json, rollback_json, alarm_json)` with bounded JSON checks and
-the owner route `GET/POST /v1/deploy-canary`. The credential metadata
-tables have a separate, forward-only ledger in
+the owner route `GET/POST /v1/deploy-canary`, v6 executor memory telemetry,
+v7 lane ledger evaluations, and v8 lane queue authority
+(`native`, `legacy_mirror`, or `unclassified`). v8 does not change relay
+observations or writer ownership; see the [fencing migration gates](attempt-epoch-fencing-gpt62sol-20261216.md#5-activation-and-rollback-gates).
+The credential metadata tables have a separate, forward-only ledger in
 [`internal/credevents/schema.go`](../internal/credevents/schema.go).
 
 | Domain / legacy authority | Current projection / stable key | History / verification | Candidate status |

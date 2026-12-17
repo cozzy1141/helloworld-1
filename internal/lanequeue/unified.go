@@ -5,8 +5,9 @@ package lanequeue
 // Writes are shadow mirrors: legacy SQLite commits first and remains
 // authoritative; a unified error is recorded/logged but never fails the queue
 // operation. Reads are explicit and fall back to ReadView on any error or
-// degraded schema. Prompts are never stored in the unified DB: only prompt_ref
-// plus a one-way SHA-256 is mirrored in payload_json.
+// degraded schema. The mapper omits the raw prompt and free-form error
+// detail (which may echo the prompt). It mirrors the trusted prompt_ref and
+// a one-way SHA-256 in payload_json.
 
 import (
 	"context"
@@ -56,7 +57,7 @@ func ticketToUnified(t Ticket) bridgedb.LaneTicket {
 		EnqueuedAt: t.EnqueuedAtMS, UpdatedAt: t.UpdatedAtMS,
 		NotBeforeAt: t.NextAttemptAtMS, ExpiresAt: t.DeadlineMS,
 		GrantedAt: t.GrantedAtMS, DispatchedAt: t.DispatchedAtMS,
-		FinishedAt: t.FinishedAtMS, LastError: t.LastError,
+		FinishedAt: t.FinishedAtMS,
 	}
 }
 
@@ -103,15 +104,16 @@ func (s *Store) MirrorError() error {
 	return s.mirrorErr
 }
 
-// ReadPreferredView implements the phase-1 compatibility fallback. An empty
-// shadow table has no coverage watermark and is uninitialized, not zero. Only
-// a successful legacy view (which may be empty) can supply a known zero here.
-// If neither produced data, retain an actual read error rather than masking
-// it with a missing legacy file.
+// ReadPreferredView prefers a nonempty legacy shadow. Native and unclassified
+// rows are not a legacy shadow: pre-v5 rows are frozen on migration, and even
+// a few fresh mirrors do not make a mixed view safe to prefer. Explicit unified
+// inspection can still see those rows. An empty shadow has no coverage watermark
+// and is uninitialized, not zero. Retain an actual read error if neither source
+// produced data.
 func ReadPreferredView(ctx context.Context, legacy, unified string, limit, maxDepth int) (*View, error) {
 	var shadowErr error
 	if unified != "" {
-		v, err := ReadUnifiedView(ctx, unified, limit, maxDepth)
+		v, err := readUnifiedView(ctx, unified, limit, maxDepth, true)
 		if err == nil && v.Stats.Total > 0 {
 			return v, nil
 		}
@@ -131,9 +133,14 @@ func ReadPreferredView(ctx context.Context, legacy, unified string, limit, maxDe
 	return &View{Path: unified, Missing: true, Tickets: []Ticket{}}, nil
 }
 
-// ReadUnifiedView reads the phase-1 shadow via mode=ro. SQLite may still
-// maintain WAL sidecars. Missing, degraded, and unreadable state are errors.
+// ReadUnifiedView explicitly inspects all unified queue rows via mode=ro.
+// SQLite may still maintain WAL sidecars. Missing, degraded, and unreadable
+// state are errors. Use ReadPreferredView when reading a legacy shadow.
 func ReadUnifiedView(ctx context.Context, path string, limit, maxDepth int) (*View, error) {
+	return readUnifiedView(ctx, path, limit, maxDepth, false)
+}
+
+func readUnifiedView(ctx context.Context, path string, limit, maxDepth int, shadowOnly bool) (*View, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -150,6 +157,9 @@ func ReadUnifiedView(ctx context.Context, path string, limit, maxDepth int) (*Vi
 	stats, err := store.LaneQueueStats(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if shadowOnly && stats.Total != stats.LegacyMirrors {
+		return &View{Path: store.Path(), Missing: true, Tickets: []Ticket{}}, nil
 	}
 	rows, err := store.QueryLaneQueue(ctx, bridgedb.LaneQueueQuery{Limit: limit})
 	if err != nil {
@@ -176,6 +186,10 @@ func ReadUnifiedView(ctx context.Context, path string, limit, maxDepth int) (*Vi
 	v.Stats.Depth = stats.Depth
 	v.Stats.OldestQueuedMS = stats.OldestQueuedAt
 	for _, row := range rows {
+		// A writer may have added a non-shadow row since the stats query.
+		if shadowOnly && row.Authority != bridgedb.LaneAuthorityLegacyMirror {
+			return &View{Path: store.Path(), Missing: true, Tickets: []Ticket{}}, nil
+		}
 		v.Tickets = append(v.Tickets, unifiedToTicket(row))
 	}
 	return v, nil

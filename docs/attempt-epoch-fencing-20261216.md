@@ -5,6 +5,8 @@
   （分支 `fix/attempt-epoch-fencing-v2-20261216`，引入 `eb1db30` 并解与 beta 的冲突，见
   `reports/attempt-epoch-v2-20261216.md`）
 - 范围：`internal/lanequeue` 与 `internal/bridgedb` 的 lane/attempt 模型；不改部署配置
+- 二期候选的 receiver latch、v4 authority、回收与补位协议见
+  [Attempt epoch phase 2](attempt-epoch-fencing-gpt62sol-20261216.md)；下文记录一期基线。
 
 ## 背景与威胁假设
 
@@ -35,12 +37,16 @@ requeue、完成）在 epoch 已推进后必须被拒绝。
 - `internal/bridgedb`：forward-only migration **v3**
   `lane_queue_attempt_epoch` 执行 `ALTER TABLE lane_queue ADD COLUMN epoch INTEGER
   NOT NULL DEFAULT 0`（原分支的 v2 在 beta 已被 mailbox 迁移占用，故改号 v3）；
-  `schemaV1`/`schemaV2` 保持字节不变，旧库 checksum 不受影响，
-  `CurrentSchemaVersion=3`。unified 镜像 `UpsertLaneTicket` 只进不退
-  （`epoch=MAX(lane_queue.epoch, excluded.epoch)`），防止过期镜像解 fencing。
+  `schemaV1`/`schemaV2` 保持字节不变，旧库 checksum 不受影响。二期对齐 beta 后，
+  v4 仍为 `source_observations`；集成批E再顺延为 **v8**：
+  v5=deploy_canary_results、v6=executor_memory_telemetry、
+  v7=lane_ledger_evaluations、v8=lane_queue_authority；v1–v5 校验和不变。
+  unified 镜像 `UpsertLaneTicket` 只更新同一 dispatch 的 `legacy_mirror` 行，
+  且整个快照按 `(epoch, updated_at)` 严格前进。
 
-旧行默认 `epoch=0`；下一次 claim 原子递增为 `1`，因此未 claim 的旧行无法通过
-`ValidateAttemptEpoch`（缺少有效 epoch），claim 后才有可用的 fencing token。
+旧行在 epoch 迁移中默认 `epoch=0`；可领取的行在下一次 claim 时原子递增至 `1`。
+Unified v8（原 beta 对齐分支 v5）不猜测旧行来源：迁移前的行归为 `unclassified`，只读可见，既不能被领取
+也不能被镜像覆盖。只有 `native` 行可以走 unified DB 的 claim 和 worker 写入路径。
 
 ## 校验与写入路径
 
@@ -74,6 +80,6 @@ requeue、完成）在 epoch 已推进后必须被拒绝。
 
 ## 后续（不在本分支）
 
-- 二期可把 lease/attempt fencing 扩展到真实派发 token 校验、lease 回收路径及
-  bridgedb requeue API；本分支只提供字段、迁移和校验骨架。
+- [二期存储骨架与启用门禁](attempt-epoch-fencing-gpt62sol-20261216.md)提供 receiver
+  latch 和确证补位；真实 receiver/keeper 的接线和 unified requeue API 不在此次范围内。
 - 不改部署配置、不重启服务。

@@ -26,6 +26,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/stickland1101/bridge/internal/bridgedb"
 	"github.com/stickland1101/bridge/internal/client"
 	"github.com/stickland1101/bridge/internal/credevents"
 	"github.com/stickland1101/bridge/internal/enroll"
@@ -39,6 +40,7 @@ import (
 	"github.com/stickland1101/bridge/internal/sessionlog"
 	"github.com/stickland1101/bridge/internal/tasklog"
 	"github.com/stickland1101/bridge/internal/taskqueue"
+	"github.com/stickland1101/bridge/internal/telemetry"
 )
 
 // Sample 是一个时间点的趋势样本（只存画曲线要用的几个数，省内存）。
@@ -122,6 +124,11 @@ type Backend struct {
 	CPU        int     `json:"cpu,omitempty"`
 	MemTotalMB int64   `json:"mem_total_mb,omitempty"`
 	MemAvailMB int64   `json:"mem_avail_mb,omitempty"`
+	// Telemetry is the read-only executor memory telemetry projection with
+	// nullable fields, explicit source/synthetic markers and staleness derived
+	// from captured_at_ms. It reserves dash/placement fields only and never
+	// participates in scheduling or placement decisions.
+	Telemetry *telemetry.View `json:"telemetry,omitempty"`
 
 	// —— 探活语义（ROOTFIX-DASHFIX）——
 	// State 是机器可读的探活/监听状态：online/starting/unmounted/recycled/
@@ -374,6 +381,13 @@ type Config struct {
 	LaneQueuePath string
 	// BridgeDBPath is the optional phase-1 (direct SQLite) compatibility path.
 	BridgeDBPath string
+	// ExecutorTelemetryDBPath enables best-effort persistence of executor
+	// memory telemetry into the unified DB. Empty preserves legacy behavior;
+	// JSON/health remains authoritative and write failures never break probes.
+	ExecutorTelemetryDBPath string
+	// LaneLedgerPath is the unified DB read by /api/lane-ledger* (default:
+	// BridgeDBPath, then bridgedb.DefaultPath()). Missing file => empty state.
+	LaneLedgerPath string
 	// BridgeDBSocket is the opt-in v1 owner reader for relay current state.
 	BridgeDBSocket string
 
@@ -534,6 +548,10 @@ type Collector struct {
 	// 凭据事件库共享写句柄（惰性打开；Open 失败时内部降级到本地 spool）。
 	credsSinkOnce sync.Once
 	credsSink     *credevents.Sink
+
+	// executor telemetry 统一 DB 写句柄（惰性打开；失败只降级为不落库）。
+	telemetryDBOnce sync.Once
+	telemetryDB     *bridgedb.Store
 
 	// gate 是探活分级门（probe_tier.go）；nil 表示未启用分级。
 	gate *probeGate
@@ -902,9 +920,12 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 		isFresh := freshRow(b.Name)
 		sys, sysAt, sysFresh := c.sampleSys(ctx, row, isFresh)
 		e := Backend{
-			Name:         b.Name,
-			URL:          b.URL,
-			Local:        b.Local,
+			Name:  b.Name,
+			URL:   b.URL,
+			Local: b.Local,
+			// 保留配置里的运行时/厂商归属：归池与概览不能只看 backend 名。
+			RuntimeKind:  normalizeRuntimeKind(b.Kind),
+			Provider:     b.Provider,
 			OK:           row.OK,
 			LatencyMS:    row.Health.LatencyM,
 			Active:       row.Health.Active,
@@ -993,6 +1014,27 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 	out.Registry = registry
 	out.ThreePool = c.cachedThreePool()
 
+	// backend 名→池的权威映射：以最终卡片（租约/provider/server/legacy）为准，
+	// 再补 backends.json 配置里的归属（被动态卡抑制/未出卡的 backend 也能命中）。
+	backendPools := backendPoolsOf(out.Backends)
+	if c.rt != nil {
+		for _, b := range c.rt.Config().Backends {
+			key := backendPoolKey(b.Name)
+			if key == "" {
+				continue
+			}
+			pool := overviewPoolOf(&Backend{
+				Name:        b.Name,
+				Local:       b.Local,
+				RuntimeKind: normalizeRuntimeKind(b.Kind),
+				Provider:    b.Provider,
+			})
+			if cur := backendPools[key]; cur == "" || (cur == OverviewPoolDevice && pool != OverviewPoolDevice) {
+				backendPools[key] = pool
+			}
+		}
+	}
+
 	// 会话生命周期事件：从 shim 写的 JSONL 读尾部，聚合成会话与失败列表，
 	// 并从同一批事件归并 live session registry（供概览 live 会话数口径）。
 	out.Sessions = []sessionlog.Session{}
@@ -1019,7 +1061,7 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 			now := time.Now()
 			out.Sessions = sessionlog.BuildSessionsAt(events, now, sessionlog.ShimAlive)
 			out.Failures = sessionlog.FailureEvents(events)
-			eventReg = buildSessionRegistry(events, now, sessionlog.ShimAlive)
+			eventReg = buildSessionRegistry(events, now, sessionlog.ShimAlive, backendPools)
 			eventReg.Source = c.cfg.SessionEventsPath
 			eventReg.UpdatedAt = updated.Unix()
 			eventReg.AgeS = dataSourceAge(out.TS, eventReg.UpdatedAt)
@@ -1028,7 +1070,7 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 				if e.Backend == "" {
 					continue
 				}
-				pool := overviewPoolOf(&Backend{Name: e.Backend, Provider: e.Backend, RuntimeKind: e.Backend})
+				pool := poolOfBackend(e.Backend, backendPools)
 				for _, id := range []string{e.SID, e.Trace} {
 					if key := normalizeSessionID(id); key != "" {
 						sidPool[key] = pool
@@ -1234,6 +1276,11 @@ func (c *Collector) Handler(authSpec string) http.Handler {
 			c.handleKeeperInboxWake(w, r)
 		case strings.HasSuffix(p, "/api/keeper/snapshot") || strings.HasSuffix(p, "/api/snapshot"):
 			c.handleKeeperSnapshot(w, r)
+		case strings.HasSuffix(p, "/api/lane-ledger") || strings.HasSuffix(p, "/api/lane-ledger/snapshot") ||
+			strings.HasSuffix(p, "/api/lane-ledger/lanes") || strings.Contains(p, "/api/lane-ledger/lanes/") ||
+			strings.HasSuffix(p, "/api/lane-ledger/evaluations") || strings.HasSuffix(p, "/api/lane-ledger/evals") ||
+			strings.HasSuffix(p, "/api/lane-ledger/lane"):
+			c.handleLaneLedger(w, r)
 		case strings.HasSuffix(p, "/api/state"):
 			// 事件化推送：带上一轮 rev 且状态未变时只回增量（heartbeat），
 			// 首屏/rev 不匹配/?full=1 时回全量。见 event_push.go。

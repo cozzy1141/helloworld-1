@@ -449,7 +449,9 @@ func (l *LeaseIssuer) End(lease, lane, reason string) (int, error) {
 
 // DeriveSpec is a dispatch-side request to reuse a lease capability for one
 // lane: the lane that is about to be started plus an optional, possibly
-// narrower, grant set. Empty grants inherit the lease's set unchanged.
+// narrower, grant set. Empty grants inherit the lease's entries and operations
+// but are clamped to the ordinary lane ref policy (fix/feat only); merge
+// bindings, integration refs and force/delete flags are never inherited.
 type DeriveSpec struct {
 	Trace   string
 	Session string
@@ -475,10 +477,11 @@ type DeriveSpec struct {
 //
 //   - the parent must be an active, renewable lease-bootstrap token bound
 //     to the admitted lease and backend;
-//   - only an unchanged binding and inherited grants on the parent's lane
-//     can share the parent token;
+//   - only an unchanged binding and inherited grants that stay within the
+//     ordinary lane policy on the parent's lane can share the parent token;
 //   - otherwise the request gets a child bound to the same lease/backend, with
-//     grants that may only narrow the parent's, an expiry clamped to the
+//     grants that may only narrow the parent's (empty grants are clamped to
+//     the ordinary fix/feat lane policy), an expiry clamped to the
 //     parent's hard deadline, and DerivedFrom set. A derived token cannot be
 //     derived again, so the fan-out is one hop.
 //
@@ -538,11 +541,25 @@ func (l *LeaseIssuer) Derive(parentToken string, spec DeriveSpec) (string, *Capa
 		}
 	}
 	grants := parent.Grants
+	inheritedNarrowed := false
 	if len(spec.Grants) > 0 {
 		if err := grantsWithinParent(spec.Grants, parent.Grants); err != nil {
 			return "", nil, false, &Denial{Code: CodeLeaseScopeDenied, Hint: err.Error()}
 		}
 		grants = spec.Grants
+	} else if parent.KindOrDefault() == KindGit {
+		// Empty grants are not a wildcard for the lease's full scope. They
+		// inherit the lease's entries and operations narrowed to the ordinary
+		// fix/feat lane policy; integration bindings (beta/crawl), widenings
+		// and force/delete flags never ride along. If nothing survives the
+		// clamp the derive fails closed rather than minting an empty/wide set.
+		var narrowed bool
+		grants, narrowed = minimalInheritedGrants(parent.Grants)
+		if len(grants) == 0 {
+			return "", nil, false, &Denial{Code: CodeLeaseScopeDenied,
+				Hint: "lease has no ordinary lane grant that empty grants can inherit"}
+		}
+		inheritedNarrowed = narrowed
 	}
 	for _, grant := range grants {
 		if grant.Force || grant.Delete {
@@ -558,7 +575,7 @@ func (l *LeaseIssuer) Derive(parentToken string, spec DeriveSpec) (string, *Capa
 	// Same lane shares the lease token only when the request does not narrow
 	// either the repository binding or the grants. A narrower declaration on
 	// the lease lane still gets its own derived child.
-	if strings.EqualFold(lane, parent.Lane) && len(spec.Grants) == 0 && !repoNarrowed {
+	if strings.EqualFold(lane, parent.Lane) && len(spec.Grants) == 0 && !repoNarrowed && !inheritedNarrowed {
 		// Same lane: hand back the lease capability itself. No new record, so a
 		// lease with N dispatches on its own lane holds exactly one token.
 		grantType, targetRef := parent.auditGrants()
@@ -638,6 +655,57 @@ func (l *LeaseIssuer) Derive(parentToken string, spec DeriveSpec) (string, *Capa
 	return token, cap, false, nil
 }
 
+// minimalInheritedGrants clamps a parent lease's git grants to the ordinary
+// lane policy for empty-grant derives. Entries, ops the parent held, ref_deny
+// and resource limits are kept; merge/integration bindings and ref_allow
+// patterns outside fix/feat are dropped. It reports whether anything was
+// narrowed so the caller does not share the wider parent token on the same
+// lane.
+func minimalInheritedGrants(parent []Grant) ([]Grant, bool) {
+	out := make([]Grant, 0, len(parent))
+	narrowed := false
+	for _, pg := range parent {
+		g := pg
+		g.Ops = append([]string(nil), pg.Ops...)
+		g.RefAllow = append([]string(nil), pg.RefAllow...)
+		g.RefDeny = append([]string(nil), pg.RefDeny...)
+		if g.Force || g.Delete || g.AllowIntegration || strings.TrimSpace(g.MergeRef) != "" {
+			g.Force, g.Delete, g.AllowIntegration, g.MergeRef = false, false, false, ""
+			narrowed = true
+		}
+		if len(g.RefAllow) > 0 {
+			kept := make([]string, 0, len(g.RefAllow))
+			for _, pat := range g.RefAllow {
+				if refPatternCovered(pat, defaultLaneRefAllow) {
+					kept = append(kept, pat)
+				} else {
+					narrowed = true
+				}
+			}
+			g.RefAllow = kept
+		}
+		if containsOp(g.Ops, OpPush) && len(g.RefAllow) == 0 {
+			ops := make([]string, 0, len(g.Ops))
+			for _, op := range g.Ops {
+				if op != OpPush {
+					ops = append(ops, op)
+				}
+			}
+			g.Ops = ops
+			narrowed = true
+		}
+		if len(g.Ops) == 0 {
+			narrowed = true
+			continue
+		}
+		out = append(out, g)
+	}
+	if len(out) == 0 {
+		narrowed = true
+	}
+	return out, narrowed
+}
+
 // sameRepoBinding compares two bindings by parsed owner/repo (case-insensitive,
 // optional .git ignored) so an equivalent spelling does not force a new record.
 func sameRepoBinding(a, b string) bool {
@@ -651,7 +719,8 @@ func sameRepoBinding(a, b string) bool {
 // exact single-repo binding and ref_allow/ref_deny subset rules the broker
 // applies on derive, so a mis-generated declaration fails locally with a
 // readable error before any capability is requested. Empty declaration grants
-// are valid and mean "inherit the lease's grants unchanged".
+// are valid and mean "inherit the lease's entries and operations clamped to
+// the ordinary lane policy" (the broker narrows them on derive).
 func ValidateLeaseDeclaration(lease LeaseSpec, decl DispatchSpec) error {
 	if err := lease.Validate(nil); err != nil {
 		return fmt.Errorf("cred-lease-declaration: lease spec: %w", err)

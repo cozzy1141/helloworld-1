@@ -492,6 +492,7 @@ func providerCards(statuses []ProviderStatus, priorityByName map[string]int, now
 				Region:             b.Region,
 				Size:               b.Size,
 				InstanceID:         b.InstanceID,
+				Telemetry:          providerTelemetryView(b.Name, st.UpdatedAt, b.Load, b.MemPct, now),
 			}
 			switch b.State {
 			case "healthy":

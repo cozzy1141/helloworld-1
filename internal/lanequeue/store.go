@@ -194,7 +194,9 @@ type Ticket struct {
 	FinishedAtMS     int64    `json:"finished_at_ms,omitempty"`
 	NextAttemptAtMS  int64    `json:"next_attempt_at_ms,omitempty"`
 	LastError        string   `json:"last_error,omitempty"`
-	UpdatedAtMS      int64    `json:"updated_at_ms"`
+	// UpdatedAtMS advances monotonically per row for shadow ordering. Use
+	// events for physical timing, not this field (ties advance by 1ms).
+	UpdatedAtMS int64 `json:"updated_at_ms"`
 }
 
 // Event is an append-only audit row in the queue DB.
@@ -328,7 +330,9 @@ func sqliteDSN(path string, readOnly bool) string {
 	} else {
 		q.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", sqliteBusyTimeoutMS))
 		q.Add("_pragma", "journal_mode(WAL)")
-		q.Add("_pragma", "synchronous(NORMAL)")
+		// A receiver may launch after a commit. Losing that commit on host
+		// failure could reopen the latch, so require durable WAL commits.
+		q.Add("_pragma", "synchronous(FULL)")
 		q.Add("_pragma", "foreign_keys(1)")
 		q.Set("_txlock", "immediate")
 	}
@@ -390,6 +394,20 @@ CREATE TABLE IF NOT EXISTS events (
 	detail TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_lane_events_ticket ON events(ticket_id, id);
+-- Phase-2 receiver skeleton; ordinary laneq serve does not use this latch.
+CREATE TABLE IF NOT EXISTS dispatch_starts (
+	dispatch_id TEXT PRIMARY KEY REFERENCES tickets(dispatch_id),
+	ticket_id TEXT NOT NULL UNIQUE REFERENCES tickets(ticket_id),
+	epoch INTEGER NOT NULL CHECK (epoch > 0),
+	resource_key TEXT NOT NULL,
+	worktree_key TEXT NOT NULL,
+	accepted_at_ms INTEGER NOT NULL,
+	terminal_receipt_ref TEXT NOT NULL DEFAULT ''
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_live_dispatch_ref ON dispatch_starts(resource_key)
+	WHERE terminal_receipt_ref = '';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_live_dispatch_worktree ON dispatch_starts(worktree_key)
+	WHERE terminal_receipt_ref = '';
 CREATE TABLE IF NOT EXISTS meta (
 	key TEXT PRIMARY KEY,
 	value TEXT NOT NULL
@@ -1546,7 +1564,7 @@ func (s *Store) ClaimNext(ctx context.Context) (*Ticket, error) {
 		return nil, fmt.Errorf("lanequeue: select next: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE tickets SET state=?, granted_at_ms=?, next_attempt_at_ms=0,
-		attempts=attempts+1, epoch=epoch+1, updated_at_ms=?, last_error='' WHERE ticket_id=? AND state=?`,
+		attempts=attempts+1, epoch=epoch+1, updated_at_ms=MAX(updated_at_ms+1,?), last_error='' WHERE ticket_id=? AND state=?`,
 		StateGranted, now, now, id, StateQueued); err != nil {
 		return nil, fmt.Errorf("lanequeue: grant: %w", err)
 	}
@@ -1582,7 +1600,7 @@ func (s *Store) ClaimTicket(ctx context.Context, ticketID string) (*Ticket, erro
 	}
 	defer tx.Rollback()
 	res, err := tx.ExecContext(ctx, `UPDATE tickets SET state=?, granted_at_ms=?, next_attempt_at_ms=0,
-		attempts=attempts+1, epoch=epoch+1, updated_at_ms=?, last_error='' WHERE ticket_id=? AND state=? AND deadline_ms > ?
+		attempts=attempts+1, epoch=epoch+1, updated_at_ms=MAX(updated_at_ms+1,?), last_error='' WHERE ticket_id=? AND state=? AND deadline_ms > ?
 		AND (next_attempt_at_ms = 0 OR next_attempt_at_ms <= ?)
 		AND `+readyDependencyClause("tickets"),
 		StateGranted, now, now, ticketID, StateQueued, now, now, StateCompleted)
@@ -1652,7 +1670,7 @@ func (s *Store) MarkDispatchedFenced(ctx context.Context, ticketID string, epoch
 		return Ticket{}, err
 	}
 	res, err := tx.ExecContext(ctx, `UPDATE tickets SET state=?, backend=?, external_id=?,
-		dispatched_at_ms=?, updated_at_ms=?, last_error='' WHERE ticket_id=? AND state=? AND epoch=?`,
+		dispatched_at_ms=?, updated_at_ms=MAX(updated_at_ms+1,?), last_error='' WHERE ticket_id=? AND state=? AND epoch=?`,
 		StateDispatched, backend, externalID, now, now, ticketID, StateGranted, epoch)
 	if err != nil {
 		return Ticket{}, fmt.Errorf("lanequeue: mark dispatched: %w", err)
@@ -1708,6 +1726,11 @@ func (s *Store) RequeueFenced(ctx context.Context, ticketID string, epoch int64,
 	if err := ValidateAttemptEpoch(t.Epoch, epoch); err != nil {
 		return Ticket{}, err
 	}
+	if started, err := hasDispatchStartTx(ctx, tx, ticketID); err != nil {
+		return Ticket{}, err
+	} else if started {
+		return Ticket{}, ErrDispatchStartHeld
+	}
 	reason = clip(reason, maxErrorDetailBytes)
 	if permanent {
 		state := StateFailed
@@ -1716,7 +1739,7 @@ func (s *Store) RequeueFenced(ctx context.Context, ticketID string, epoch int64,
 			state = StateUnknown
 		}
 		res, err := tx.ExecContext(ctx, `UPDATE tickets SET state=?, granted_at_ms=0, finished_at_ms=?,
-			updated_at_ms=?, last_error=? WHERE ticket_id=? AND epoch=?`, state, nowMS, nowMS, reason, ticketID, epoch)
+			updated_at_ms=MAX(updated_at_ms+1,?), last_error=? WHERE ticket_id=? AND epoch=?`, state, nowMS, nowMS, reason, ticketID, epoch)
 		if err != nil {
 			return Ticket{}, fmt.Errorf("lanequeue: mark failed: %w", err)
 		}
@@ -1733,7 +1756,7 @@ func (s *Store) RequeueFenced(ctx context.Context, ticketID string, epoch int64,
 		}
 		next := now.Add(backoff).UnixMilli()
 		res, err := tx.ExecContext(ctx, `UPDATE tickets SET state=?, granted_at_ms=0,
-			next_attempt_at_ms=?, updated_at_ms=?, last_error=? WHERE ticket_id=? AND epoch=?`,
+			next_attempt_at_ms=?, updated_at_ms=MAX(updated_at_ms+1,?), last_error=? WHERE ticket_id=? AND epoch=?`,
 			StateQueued, next, nowMS, reason, ticketID, epoch)
 		if err != nil {
 			return Ticket{}, fmt.Errorf("lanequeue: requeue: %w", err)
@@ -1796,25 +1819,12 @@ func (s *Store) CompleteFenced(ctx context.Context, ref string, epoch int64, det
 	if err := ValidateAttemptEpoch(t.Epoch, epoch); err != nil {
 		return Ticket{}, err
 	}
-	res, err := tx.ExecContext(ctx, `UPDATE tickets SET state=?, finished_at_ms=?, updated_at_ms=? WHERE ticket_id=? AND epoch=?`,
-		StateCompleted, nowMS, nowMS, id, epoch)
-	if err != nil {
-		return Ticket{}, fmt.Errorf("lanequeue: complete: %w", err)
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return Ticket{}, fmt.Errorf("%w: ticket=%s epoch=%d", ErrStaleEpoch, id, epoch)
-	}
-	if err := insertEventTx(ctx, tx, t.TicketID, t.DispatchID, "completed", nowMS,
-		fmt.Sprintf("epoch=%d %s", epoch, detail)); err != nil {
+	if started, err := hasDispatchStartTx(ctx, tx, id); err != nil {
 		return Ticket{}, err
+	} else if started {
+		return Ticket{}, ErrDispatchStartHeld
 	}
-	// Completion is the done event that asks the dispatcher to backfill the
-	// freed slot. Queue the trigger atomically with the state transition; the
-	// Engine applies the 30s refill rate guard when consuming it.
-	if err := markRefillPendingTx(ctx, tx, nowMS); err != nil {
-		return Ticket{}, err
-	}
-	if err := insertEventTx(ctx, tx, t.TicketID, t.DispatchID, "done", nowMS, "refill trigger queued"); err != nil {
+	if err := completeTicketTx(ctx, tx, t, nowMS, detail); err != nil {
 		return Ticket{}, err
 	}
 	t, err = getTicketTx(ctx, tx, id)
@@ -1826,6 +1836,31 @@ func (s *Store) CompleteFenced(ctx context.Context, ref string, epoch int64, det
 	}
 	s.mirrorTicket(ctx, t)
 	return t, nil
+}
+
+func completeTicketTx(ctx context.Context, tx *sql.Tx, t Ticket, nowMS int64, detail string) error {
+	id, epoch := t.TicketID, t.Epoch
+	res, err := tx.ExecContext(ctx, `UPDATE tickets SET state=?, finished_at_ms=?, updated_at_ms=MAX(updated_at_ms+1,?) WHERE ticket_id=? AND epoch=? AND state=?`,
+		StateCompleted, nowMS, nowMS, id, epoch, t.State)
+	if err != nil {
+		return fmt.Errorf("lanequeue: complete: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return fmt.Errorf("%w: ticket=%s epoch=%d", ErrStaleEpoch, id, epoch)
+	}
+	if err := insertEventTx(ctx, tx, id, t.DispatchID, "completed", nowMS,
+		fmt.Sprintf("epoch=%d %s", epoch, detail)); err != nil {
+		return err
+	}
+	// The state transition and its one refill trigger commit together.
+	if err := markRefillPendingTx(ctx, tx, nowMS); err != nil {
+		return err
+	}
+	return insertEventTx(ctx, tx, id, t.DispatchID, "done", nowMS, "refill trigger queued")
 }
 
 // Cancel removes a queued or granted ticket and writes abandoned to the
@@ -1853,7 +1888,12 @@ func (s *Store) Cancel(ctx context.Context, ref, reason string) (Ticket, error) 
 	if t.State != StateQueued && t.State != StateGranted {
 		return Ticket{}, fmt.Errorf("%w: ticket %s state=%s", ErrNotCancellable, id, t.State)
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE tickets SET state=?, finished_at_ms=?, updated_at_ms=?,
+	if started, err := hasDispatchStartTx(ctx, tx, id); err != nil {
+		return Ticket{}, err
+	} else if started {
+		return Ticket{}, fmt.Errorf("%w: %w", ErrNotCancellable, ErrDispatchStartHeld)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE tickets SET state=?, finished_at_ms=?, updated_at_ms=MAX(updated_at_ms+1,?),
 		last_error=? WHERE ticket_id=?`, StateCancelled, nowMS, nowMS, clip(reason, maxErrorDetailBytes), id); err != nil {
 		return Ticket{}, fmt.Errorf("lanequeue: cancel: %w", err)
 	}
@@ -1872,7 +1912,8 @@ func (s *Store) Cancel(ctx context.Context, ref, reason string) (Ticket, error) 
 	return t, nil
 }
 
-// Expire moves queued/granted tickets past deadline_ms to expired.
+// Expire moves queued/granted tickets past deadline_ms to expired only before
+// a fenced receiver accepted a start. A queueing deadline is not a stop proof.
 func (s *Store) Expire(ctx context.Context) ([]Ticket, error) {
 	nowMS := s.nowMS()
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -1880,8 +1921,10 @@ func (s *Store) Expire(ctx context.Context) ([]Ticket, error) {
 		return nil, fmt.Errorf("lanequeue: begin expire: %w", err)
 	}
 	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, `SELECT ticket_id FROM tickets WHERE state IN (?,?) AND deadline_ms <= ? ORDER BY enqueued_at_ms ASC`,
-		StateQueued, StateGranted, nowMS)
+	rows, err := tx.QueryContext(ctx, `SELECT t.ticket_id FROM tickets t
+		WHERE t.state IN (?,?) AND t.deadline_ms <= ?
+		AND NOT EXISTS (SELECT 1 FROM dispatch_starts a WHERE a.ticket_id=t.ticket_id)
+		ORDER BY t.enqueued_at_ms ASC`, StateQueued, StateGranted, nowMS)
 	if err != nil {
 		return nil, fmt.Errorf("lanequeue: select expired: %w", err)
 	}
@@ -1906,7 +1949,7 @@ func (s *Store) Expire(ctx context.Context) ([]Ticket, error) {
 		if err != nil {
 			return nil, err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE tickets SET state=?, finished_at_ms=?, updated_at_ms=?,
+		if _, err := tx.ExecContext(ctx, `UPDATE tickets SET state=?, finished_at_ms=?, updated_at_ms=MAX(updated_at_ms+1,?),
 			last_error='ttl expired' WHERE ticket_id=?`, StateExpired, nowMS, nowMS, id); err != nil {
 			return nil, fmt.Errorf("lanequeue: expire ticket: %w", err)
 		}
@@ -1915,7 +1958,7 @@ func (s *Store) Expire(ctx context.Context) ([]Ticket, error) {
 		}
 		t.State = StateExpired
 		t.FinishedAtMS = nowMS
-		t.UpdatedAtMS = nowMS
+		t.UpdatedAtMS = max(t.UpdatedAtMS+1, nowMS)
 		t.LastError = "ttl expired"
 		out = append(out, t)
 	}
@@ -1929,10 +1972,9 @@ func (s *Store) Expire(ctx context.Context) ([]Ticket, error) {
 	return out, nil
 }
 
-// RecoverStale handles granted tickets whose dispatcher grant lease expired.
-// If the ledger has a started row for the dispatch (regardless of PID), the
-// outcome is unknown and the ticket is marked unknown rather than re-dispatched.
-// Otherwise the ticket returns to queued.
+// RecoverStale requeues expired grants only if there is no accepted receiver
+// start or legacy delivery evidence. It serializes with AcceptDispatchStart
+// on the queue DB; an unknown ticket with a start still holds its resources.
 func (s *Store) RecoverStale(ctx context.Context, lease time.Duration) (int, error) {
 	if lease <= 0 {
 		lease = DefaultGrantLease
@@ -1971,25 +2013,27 @@ func (s *Store) RecoverStale(ctx context.Context, lease time.Duration) (int, err
 		if err != nil {
 			return 0, err
 		}
-		started := ledgerHasStarted(s.opts.LedgerPath, t.DispatchID)
-		if started {
-			const reason = "unknown: grant lease expired with started ledger row; verify before retry"
-			if _, err := tx.ExecContext(ctx, `UPDATE tickets SET state=?, finished_at_ms=?, updated_at_ms=?,
+		started, err := hasDispatchStartTx(ctx, tx, id)
+		if err != nil {
+			return 0, err
+		}
+		if started || ledgerMayHaveDelivered(s.opts.LedgerPath, t.DispatchID) {
+			const reason = "unknown: grant lease expired after possible dispatch; reconcile before retry"
+			if _, err := tx.ExecContext(ctx, `UPDATE tickets SET state=?, finished_at_ms=?, updated_at_ms=MAX(updated_at_ms+1,?),
 				last_error=? WHERE ticket_id=?`,
 				StateUnknown, nowMS, nowMS, reason, id); err != nil {
 				return 0, fmt.Errorf("lanequeue: mark unknown: %w", err)
 			}
-			if err := insertEventTx(ctx, tx, t.TicketID, t.DispatchID, "unknown", nowMS,
-				"grant lease expired with unfinished ledger started"); err != nil {
+			if err := insertEventTx(ctx, tx, t.TicketID, t.DispatchID, "unknown", nowMS, reason); err != nil {
 				return 0, err
 			}
 			t.State = StateUnknown
 			t.FinishedAtMS = nowMS
-			t.UpdatedAtMS = nowMS
+			t.UpdatedAtMS = max(t.UpdatedAtMS+1, nowMS)
 			t.LastError = reason
 		} else {
 			const reason = "grant lease expired; requeued"
-			if _, err := tx.ExecContext(ctx, `UPDATE tickets SET state=?, granted_at_ms=0, updated_at_ms=?,
+			if _, err := tx.ExecContext(ctx, `UPDATE tickets SET state=?, granted_at_ms=0, updated_at_ms=MAX(updated_at_ms+1,?),
 				last_error=? WHERE ticket_id=?`,
 				StateQueued, nowMS, reason, id); err != nil {
 				return 0, fmt.Errorf("lanequeue: requeue stale: %w", err)
@@ -2000,7 +2044,7 @@ func (s *Store) RecoverStale(ctx context.Context, lease time.Duration) (int, err
 			}
 			t.State = StateQueued
 			t.GrantedAtMS = 0
-			t.UpdatedAtMS = nowMS
+			t.UpdatedAtMS = max(t.UpdatedAtMS+1, nowMS)
 			t.LastError = reason
 		}
 		updated = append(updated, t)
@@ -2059,7 +2103,7 @@ func (s *Store) RecoverStaleDispatched(ctx context.Context, ttl time.Duration) (
 		if err != nil {
 			return nil, err
 		}
-		res, err := tx.ExecContext(ctx, `UPDATE tickets SET state=?, finished_at_ms=?, updated_at_ms=?,
+		res, err := tx.ExecContext(ctx, `UPDATE tickets SET state=?, finished_at_ms=?, updated_at_ms=MAX(updated_at_ms+1,?),
 			last_error=? WHERE ticket_id=? AND state=?`,
 			StateUnknown, nowMS, nowMS, reason, id, StateDispatched)
 		if err != nil {
@@ -2077,7 +2121,7 @@ func (s *Store) RecoverStaleDispatched(ctx context.Context, ttl time.Duration) (
 		}
 		t.State = StateUnknown
 		t.FinishedAtMS = nowMS
-		t.UpdatedAtMS = nowMS
+		t.UpdatedAtMS = max(t.UpdatedAtMS+1, nowMS)
 		t.LastError = reason
 		out = append(out, t)
 	}
@@ -2091,25 +2135,21 @@ func (s *Store) RecoverStaleDispatched(ctx context.Context, ttl time.Duration) (
 	return out, nil
 }
 
-// ledgerHasStarted checks events without PID liveness so a crashed dispatcher
-// still yields unknown instead of a blind retry.
-func ledgerHasStarted(ledgerPath, dispatchID string) bool {
+// A legacy ledger cannot prove non-delivery. Any send evidence (even with
+// abandoned appended later) or a read error requires reconciliation; absence
+// is used only for legacy compatibility. A fenced receiver uses the DB latch.
+func ledgerMayHaveDelivered(ledgerPath, dispatchID string) bool {
 	events, err := dispatch.ReadEvents(ledgerPath, dispatchID)
 	if err != nil {
-		return false
+		return true
 	}
-	lastStarted, lastAbandon := -1, -1
-	for i, e := range events {
+	for _, e := range events {
 		switch e.Kind {
-		case dispatch.KindReceipt:
-			return false
-		case dispatch.KindStarted:
-			lastStarted = i
-		case dispatch.KindAbandoned:
-			lastAbandon = i
+		case dispatch.KindStarted, dispatch.KindAccepted, dispatch.KindUnknown, dispatch.KindTurnEnd, dispatch.KindReceipt:
+			return true
 		}
 	}
-	return lastStarted > lastAbandon
+	return false
 }
 
 func (s *Store) abandonLedger(dispatchID, reason string) {

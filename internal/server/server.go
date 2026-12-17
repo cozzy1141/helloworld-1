@@ -31,6 +31,7 @@ import (
 	"github.com/stickland1101/bridge/internal/proto"
 	lifecycle "github.com/stickland1101/bridge/internal/session"
 	"github.com/stickland1101/bridge/internal/sysprobe"
+	"github.com/stickland1101/bridge/internal/telemetry"
 )
 
 // Config 是执行端配置。执行端只跑在反向隧道上，自身不监听端口、不用证书。
@@ -409,9 +410,13 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if free < 0 {
 		free = 0
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	json.NewEncoder(w).Encode(map[string]any{
+	tel := sysprobe.ReadExecutorTelemetry()
+	now := time.Now()
+	capturedAtMS := now.UnixMilli()
+	snap := telemetry.NewMeasured(s.cfg.Name, capturedAtMS,
+		tel.MemTotalMB, tel.MemTotalOK, tel.MemAvailMB, tel.MemAvailOK,
+		tel.Load1, tel.Load1OK, sessions, true)
+	body := map[string]any{
 		"ok":                      true,
 		"name":                    s.cfg.Name,
 		"uptime_s":                int(time.Since(s.started).Seconds()),
@@ -455,8 +460,6 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"os":             runtime.GOOS,
 
 		// —— 资源水位：调度器/路由的准入依据（旧客户端忽略）——
-		"mem_total_mb": sysprobe.MemTotalMB(),
-		"mem_avail_mb": sysprobe.MemAvailableMB(),
 		// cgroup_readable=false 时下面四个 mem_*_mb 不可信（执行端容器里
 		// 路径解析失败/旧内核），控制面展示要写 "-"，准入退回宿主内存。
 		"cgroup_readable": cg.Readable(),
@@ -469,7 +472,6 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"mem_oom_kills":   cg.OOMKills,
 		"pressure_some10": cg.PressureSome10,
 		"pressure_full10": cg.PressureFull10,
-		"load1":           sysprobe.Load1(),
 		"cpu":             runtime.NumCPU(),
 
 		// —— 凭据面就绪度：控制面用它在 dispatch 前判定“这条租约够不够新”——
@@ -488,7 +490,25 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"lease_status":     rt.Status,
 		"lease_expires_at": rt.ExpiresAt,
 		"accelerator":      rt.Accelerator,
-	})
+
+		// —— 执行端内存遥测（只读、可空；旧客户端忽略）——
+		// missing/无法读取的值用 null 表示，绝不写成 0；显式来源与
+		// 采集时间戳让读侧能区分 measured 与 synthetic/stale。
+		"telemetry_ts": capturedAtMS,
+		"telemetry":    snap,
+	}
+	if tel.MemTotalOK {
+		body["mem_total_mb"] = tel.MemTotalMB
+	}
+	if tel.MemAvailOK {
+		body["mem_avail_mb"] = tel.MemAvailMB
+	}
+	if tel.Load1OK {
+		body["load1"] = tel.Load1
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	json.NewEncoder(w).Encode(body)
 }
 
 // handleMetrics 返回进程内计数器与内存快照（JSON，免签，仅 GET）。
