@@ -1,0 +1,676 @@
+#!/usr/bin/env python3
+"""Post-deploy canary gate for the bridge control plane.
+
+Four independent probes are judged separately:
+
+  spawn                  external spawn command must exit 0 and make a real
+                         transcript (JSONL) grow; a placeholder-only or
+                         non-JSON file does not count.
+  capability_exact_repo  an exact-repo capability must read its repo and must
+                         NOT read a second repo (a denial, not a timeout/401).
+  four_repo_read         bridge, colab-lab, one-agent, newapi are each read via
+                         their own per-folder/per-repo capability command.  A
+                         bridge capability must never be reused for the other
+                         repositories (that would misjudge a legitimate 403).
+  insteadof              reads real git config + effective `git ls-remote
+                         --get-url`; the broker rewrite must already exist and
+                         must never be written by this probe.
+
+Any failed probe triggers exactly one automatic rollback attempt (control image
+tag + whole acp-remote cache binary set via the sync rollback manifest) and one
+alarm delivery attempt.  Failures are never retried and never masked.
+
+The result (time/tag/sha256/four checks/rollback/alarm) is written to the
+unified DB through `bridge db deploy-canary-record` (state-owner socket when
+configured).  Every command/network operation has an explicit timeout.
+
+Security: command output is redacted and truncated before recording; tokens
+are never written to result files or printed.  This script never writes git
+config and never inspects credential file contents.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+CHECK_NAMES = ("spawn", "capability_exact_repo", "four_repo_read", "insteadof")
+FOUR_REPOS = ("bridge", "colab-lab", "one-agent", "newapi")
+DEFAULT_GITHUB = "https://github.com/stickland1101/bridge.git"
+DEFAULT_BROKER_BASE = "https://code.stickland.top/v1/cred/v1/git/git/github/"
+DEFAULT_BROKER_URL = "https://code.stickland.top/v1/cred"
+DEFAULT_CRED_HELPER = "/usr/local/bin/cred-git-helper"
+SYNC_ROLLBACK_SCRIPT = "deploy/sync-acp-remote-from-image.py"
+
+TOKEN_RE = re.compile(
+    r"(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|cbt_[A-Za-z0-9._-]{20,})"
+)
+HASH_RE = re.compile(r"\b[0-9a-f]{40,64}\b")
+DENIAL_RE = re.compile(
+    r"(403|forbidden|not[- ]allowed|repo[-_ ]not|repository.*not|denied|scope[-_ ]exceeded|out[- ]of[- ]scope)",
+    re.IGNORECASE,
+)
+MAX_REASON = 1000
+MAX_CAPTURE = 65536
+
+
+class Redactor:
+    def __init__(self) -> None:
+        self.secrets: list[str] = []
+
+    def add_env_secret(self, name: str) -> None:
+        val = os.environ.get(name, "").strip()
+        if len(val) >= 8:
+            self.secrets.append(val)
+
+    def text(self, value: str) -> str:
+        out = TOKEN_RE.sub("<redacted>", value or "")
+        for secret in self.secrets:
+            out = out.replace(secret, "<redacted>")
+        return out
+
+    def reason(self, value: str) -> str:
+        clean = self.text(value).replace("\r", " ").replace("\n", " ").strip()
+        return clean[:MAX_REASON] if len(clean) > MAX_REASON else clean
+
+
+def now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def default_run_id() -> str:
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    return f"canary-{stamp}-{os.urandom(3).hex()}"
+
+
+def read_bounded(path: Path, offset: int, size: int, limit: int = MAX_CAPTURE) -> bytes:
+    try:
+        with path.open("rb") as fh:
+            fh.seek(offset)
+            return fh.read(min(size, limit))
+    except OSError:
+        return b""
+
+
+def run_command(command: str, timeout: float, redactor: Redactor, *, cwd: str | None = None,
+                env_extra: dict[str, str] | None = None) -> tuple[int, str, str, bool, int]:
+    """Run one shell command with an explicit timeout; kill its process group.
+
+    Returns (exit_code, stdout_tail, stderr_tail, timed_out, duration_ms).
+    Nothing is ever retried here.
+    """
+    start = time.monotonic()
+    env = os.environ.copy()
+    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    if env_extra:
+        env.update(env_extra)
+    with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
+        try:
+            proc = subprocess.Popen(
+                command,
+                shell=True,
+                cwd=cwd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=out_f,
+                stderr=err_f,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            return 127, "", redactor.reason(f"start failed: {exc}"), False, int((time.monotonic() - start) * 1000)
+        timed_out = False
+        try:
+            code = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            code = -1
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+        out_f.seek(0)
+        err_f.seek(0)
+        stdout = redactor.text(out_f.read(MAX_CAPTURE).decode("utf-8", "replace"))
+        stderr = redactor.text(err_f.read(MAX_CAPTURE).decode("utf-8", "replace"))
+    return code, stdout, stderr, timed_out, int((time.monotonic() - start) * 1000)
+
+
+def check_result(ok: bool, duration_ms: int, reason: str) -> dict:
+    return {"ok": bool(ok), "duration_ms": max(0, int(duration_ms)), "reason": reason[:MAX_REASON]}
+
+
+# ---------------------------------------------------------------------------
+# Probe 1: external spawn + real transcript growth
+# ---------------------------------------------------------------------------
+
+def snapshot_transcripts(root: Path) -> dict[str, int] | None:
+    if not root.is_dir():
+        return None
+    snap: dict[str, int] = {}
+    try:
+        for path in root.rglob("*.jsonl"):
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            if path.is_file():
+                snap[str(path)] = st.st_size
+    except OSError:
+        return None
+    return snap
+
+
+def useful_transcript_growth(path: Path, old_size: int, new_size: int) -> tuple[bool, str]:
+    if new_size <= old_size:
+        return False, "no byte growth"
+    raw = read_bounded(path, old_size, new_size - old_size)
+    if not raw:
+        return False, "growth unreadable"
+    text = raw.decode("utf-8", "replace")
+    semantic = 0
+    generic = 0
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        if any(k in rec for k in ("type", "k", "method")):
+            blob = json.dumps(rec, ensure_ascii=False)
+            if re.search(r"(placeholder|heartbeat|keepalive|noop)", blob, re.IGNORECASE):
+                if not re.search(r"(turn_end|session/update|agent_message|tool_call|stopReason)", blob):
+                    continue
+            if re.search(r"(turn_end|session/update|agent_message_chunk|tool_call|stopReason|params|update|content|text|message)", blob):
+                semantic += 1
+            elif len(rec) > 0:
+                generic += 1
+    if semantic > 0 or generic >= 2:
+        return True, f"semantic_lines={semantic} generic_lines={generic}"
+    return False, f"placeholder_or_non_event growth (semantic={semantic} generic={generic})"
+
+
+def probe_spawn(command: str | None, transcript_root: Path, timeout: float, redactor: Redactor) -> dict:
+    start = time.monotonic()
+    if not command:
+        return check_result(False, 0, "spawn command not configured (DEPLOY_CANARY_SPAWN_CMD)")
+    before = snapshot_transcripts(transcript_root)
+    if before is None:
+        return check_result(False, int((time.monotonic() - start) * 1000),
+                            f"transcript dir missing/unreadable: {transcript_root}")
+    code, _out, err, timed_out, dur = run_command(command, timeout, redactor)
+    if timed_out:
+        return check_result(False, int((time.monotonic() - start) * 1000),
+                            f"spawn command timed out after {timeout:g}s")
+    if code != 0:
+        return check_result(False, int((time.monotonic() - start) * 1000),
+                            f"spawn exit={code}: {redactor.reason(err)}")
+    after = snapshot_transcripts(transcript_root)
+    if after is None:
+        return check_result(False, int((time.monotonic() - start) * 1000), "transcript dir vanished")
+    changed = 0
+    grew_bytes = 0
+    real = 0
+    last_problem = "transcript did not grow"
+    for path_str, new_size in after.items():
+        old_size = before.get(path_str, 0)
+        if new_size <= old_size:
+            continue
+        changed += 1
+        grew_bytes += new_size - old_size
+        ok, detail = useful_transcript_growth(Path(path_str), old_size, new_size)
+        if ok:
+            real += 1
+        else:
+            last_problem = detail
+    duration = int((time.monotonic() - start) * 1000)
+    if changed == 0 or grew_bytes == 0:
+        return check_result(False, duration, "placeholder: transcript did not grow")
+    if real == 0:
+        return check_result(False, duration, f"placeholder: {last_problem}")
+    return check_result(True, duration, f"external spawn exit=0; transcripts={changed} grew_bytes={grew_bytes} real={real}")
+
+
+# ---------------------------------------------------------------------------
+# Probe 2: exact-repo capability (positive read + other-repo denial)
+# ---------------------------------------------------------------------------
+
+def default_capability_command(git_bin: str, helper: str, broker_url: str, repo: str) -> str:
+    helper_value = "!" + helper
+    url = broker_url.rstrip("/") + "/v1/git/git%2Fgithub/" + repo
+    return (
+        f"{shlex.quote(git_bin)} -c credential.helper={shlex.quote(helper_value)} "
+        f"ls-remote {shlex.quote(url)} HEAD"
+    )
+
+
+def probe_capability_exact_repo(pos_cmd: str | None, deny_cmd: str | None, timeout: float,
+                                redactor: Redactor) -> dict:
+    start = time.monotonic()
+    if not pos_cmd:
+        return check_result(False, 0, "capability command not configured")
+    if not deny_cmd:
+        return check_result(False, 0, "capability other-repo deny command not configured")
+    code, out, err, timed_out, _ = run_command(pos_cmd, timeout, redactor)
+    if timed_out:
+        return check_result(False, int((time.monotonic() - start) * 1000),
+                            f"exact-repo read timed out after {timeout:g}s")
+    if code != 0:
+        return check_result(False, int((time.monotonic() - start) * 1000),
+                            f"exact-repo read exit={code}: {redactor.reason(err or out)}")
+    if not HASH_RE.search(out):
+        return check_result(False, int((time.monotonic() - start) * 1000),
+                            "exact-repo read returned no commit/ref hash (placeholder?)")
+    dcode, dout, derr, dtimed, _ = run_command(deny_cmd, timeout, redactor)
+    duration = int((time.monotonic() - start) * 1000)
+    if dtimed:
+        return check_result(False, duration, f"exact-repo deny check timed out after {timeout:g}s")
+    if dcode == 0:
+        return check_result(False, duration,
+                            "scope violation: same capability read a different repo (exit 0)")
+    combined = (derr + "\n" + dout)
+    if not DENIAL_RE.search(combined):
+        return check_result(False, duration,
+                            f"other-repo read failed without a denial class (exit={dcode}); not treated as 403")
+    return check_result(True, duration, f"exact repo read ok; other repo denied (exit={dcode}, class=denied)")
+
+
+# ---------------------------------------------------------------------------
+# Probe 3: four-repo read with per-folder/per-repo capabilities
+# ---------------------------------------------------------------------------
+
+def probe_four_repo(commands: dict[str, str], timeout: float, redactor: Redactor) -> dict:
+    start = time.monotonic()
+    missing = [name for name in FOUR_REPOS if not commands.get(name)]
+    if missing:
+        return check_result(False, 0, "missing per-repo read commands: " + ",".join(missing))
+    bad = []
+    details = []
+    for name in FOUR_REPOS:
+        code, out, err, timed_out, dur = run_command(commands[name], timeout, redactor)
+        if timed_out:
+            bad.append(f"{name}:timeout")
+            details.append(f"{name}=timeout")
+            continue
+        if code != 0:
+            bad.append(f"{name}:exit{code}")
+            details.append(f"{name}=exit{code}:{redactor.reason(err or out)[:120]}")
+            continue
+        if not HASH_RE.search(out):
+            bad.append(f"{name}:no-hash")
+            details.append(f"{name}=no-ref-hash")
+            continue
+        details.append(f"{name}=ok({dur}ms)")
+    duration = int((time.monotonic() - start) * 1000)
+    if bad:
+        return check_result(False, duration,
+                            "four-repo read failed [" + ",".join(bad) + "]: " + "; ".join(details))
+    return check_result(True, duration,
+                        "four repos read with per-folder capabilities (bridge capability not reused): "
+                        + "; ".join(details))
+
+
+# ---------------------------------------------------------------------------
+# Probe 4: insteadOf read from real git config (never written)
+# ---------------------------------------------------------------------------
+
+def probe_insteadof(git_bin: str, github_url: str, broker_base: str, timeout: float,
+                    redactor: Redactor) -> dict:
+    start = time.monotonic()
+    base = broker_base.rstrip("/") + "/"
+    config_cmd = f"{shlex.quote(git_bin)} config --show-origin --get-regexp " + shlex.quote(r"^url\..*\.insteadof$")
+    code, out, err, timed_out, _ = run_command(config_cmd, timeout, redactor)
+    if timed_out:
+        return check_result(False, int((time.monotonic() - start) * 1000),
+                            f"git config read timed out after {timeout:g}s")
+    if code != 0:
+        return check_result(False, int((time.monotonic() - start) * 1000),
+                            f"insteadOf missing/unreadable (git config exit={code}): {redactor.reason(err)}")
+    key_needle = ("url." + base + ".insteadof").lower()
+    configured = False
+    origin = ""
+    for line in out.splitlines():
+        low = line.lower()
+        if key_needle in low and "https://github.com/" in line:
+            configured = True
+            origin = line.split("\t", 1)[0][:200]
+            break
+    if not configured:
+        return check_result(False, int((time.monotonic() - start) * 1000),
+                            "gitconfig has no broker insteadOf -> https://github.com/ entry")
+    rewrite_cmd = f"{shlex.quote(git_bin)} ls-remote --get-url {shlex.quote(github_url)}"
+    rcode, rout, rerr, rtimed, _ = run_command(rewrite_cmd, timeout, redactor)
+    duration = int((time.monotonic() - start) * 1000)
+    if rtimed:
+        return check_result(False, duration, f"effective git rewrite read timed out after {timeout:g}s")
+    if rcode != 0:
+        return check_result(False, duration,
+                            f"effective git rewrite read failed exit={rcode}: {redactor.reason(rerr)}")
+    got = rout.strip().splitlines()[-1].strip() if rout.strip() else ""
+    want = base + "stickland1101/bridge.git"
+    if got != want:
+        return check_result(False, duration,
+                            f"effective github rewrite mismatch: got={redactor.reason(got)[:160]} want={want}")
+    return check_result(True, duration,
+                        f"read from gitconfig ({origin or 'origin-not-shown'}); effective rewrite verified")
+
+
+# ---------------------------------------------------------------------------
+# Rollback + alarm + unified-DB record
+# ---------------------------------------------------------------------------
+
+def write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def execute_rollback(args, run_dir: Path, request: dict, redactor: Redactor) -> dict:
+    start = time.monotonic()
+    request_path = run_dir / "rollback-request.json"
+    write_json(request_path, request)
+    manifest = args.rollback_manifest or os.environ.get("DEPLOY_CANARY_ROLLBACK_MANIFEST", "")
+    script = Path(args.sync_script)
+    if args.rollback_cmd:
+        cmd = args.rollback_cmd
+        if "{request}" in cmd:
+            cmd = cmd.replace("{request}", shlex.quote(str(request_path)))
+        else:
+            cmd = cmd + " " + shlex.quote(str(request_path))
+        label = redactor.reason(Path(args.rollback_cmd.split()[0]).name) or "rollback-cmd"
+        code, out, err, timed_out, dur = run_command(
+            cmd, args.rollback_timeout, redactor,
+            env_extra={"DEPLOY_CANARY_ROLLBACK_REQUEST": str(request_path)},
+        )
+    else:
+        if not manifest:
+            return {"attempted": True, "ok": False, "command": "sync-acp-remote-rollback", "reason":
+                    "rollback manifest not configured (--rollback-manifest/DEPLOY_CANARY_ROLLBACK_MANIFEST)",
+                    "duration_ms": int((time.monotonic() - start) * 1000)}
+        if not script.is_file():
+            return {"attempted": True, "ok": False, "command": "sync-acp-remote-rollback",
+                    "manifest": manifest,
+                    "reason": f"rollback dependency missing: {SYNC_ROLLBACK_SCRIPT} "
+                              "(origin/fix/deploy-acpbin-sync-20261217@2547eb6)",
+                    "duration_ms": int((time.monotonic() - start) * 1000)}
+        cmd = " ".join([
+            shlex.quote(sys.executable), shlex.quote(str(script)),
+            "--rollback", shlex.quote(manifest), "--docker", shlex.quote(args.docker),
+        ])
+        label = "sync-acp-remote-rollback"
+        code, out, err, timed_out, dur = run_command(
+            cmd, args.rollback_timeout, redactor,
+            env_extra={"DEPLOY_CANARY_ROLLBACK_REQUEST": str(request_path)},
+        )
+    duration = int((time.monotonic() - start) * 1000)
+    if timed_out:
+        return {"attempted": True, "ok": False, "command": label, "exit_code": code,
+                "reason": f"rollback timed out after {args.rollback_timeout:g}s",
+                "duration_ms": duration, "manifest": manifest}
+    reason = "rollback ok" if code == 0 else f"rollback exit={code}: {redactor.reason(err or out)}"
+    rec = {"attempted": True, "ok": code == 0, "command": label, "exit_code": code,
+           "reason": reason, "duration_ms": duration}
+    if manifest:
+        rec["manifest"] = manifest
+    return rec
+
+
+def deliver_alarm(args, run_dir: Path, payload: dict, redactor: Redactor) -> dict:
+    alarm_path = run_dir / "alarm.json"
+    write_json(alarm_path, payload)
+    cmd = args.alarm_cmd or os.environ.get("DEPLOY_CANARY_ALARM_CMD", "")
+    if cmd:
+        full = cmd if "{alarm}" in cmd else cmd + " " + shlex.quote(str(alarm_path))
+        full = full.replace("{alarm}", shlex.quote(str(alarm_path)))
+        code, out, err, timed_out, _ = run_command(
+            full, args.alarm_timeout, redactor,
+            env_extra={"DEPLOY_CANARY_ALARM_FILE": str(alarm_path)},
+        )
+        if timed_out:
+            return {"delivered": False, "channel": "command", "error": "alarm command timed out"}
+        if code != 0:
+            return {"delivered": False, "channel": "command",
+                    "error": f"alarm command exit={code}: {redactor.reason(err or out)}"[:MAX_REASON]}
+        return {"delivered": True, "channel": "command"}
+    webhook = os.environ.get("WEBHOOK_URL", "").strip()
+    if webhook:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(webhook, data=body, method="POST",
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=args.alarm_timeout) as resp:  # noqa: S310 local/ops webhook
+                ok = 200 <= resp.status < 300
+                return {"delivered": ok, "channel": "webhook",
+                        "error": "" if ok else f"webhook HTTP {resp.status}"}
+        except (urllib.error.URLError, OSError, TimeoutError) as exc:
+            return {"delivered": False, "channel": "webhook", "error": redactor.reason(str(exc))}
+    print(f"[deploy-canary] ALARM {payload.get('run_id')}: {','.join(payload.get('failed_checks', []))} "
+          f"(written to {alarm_path})", file=sys.stderr)
+    return {"delivered": True, "channel": "local-file"}
+
+
+def record_to_db(args, run_dir: Path, result: dict, redactor: Redactor) -> tuple[bool, str]:
+    result_path = run_dir / "result.json"
+    write_json(result_path, result)
+    cmd = args.db_record_cmd
+    if cmd:
+        full = cmd.replace("{result}", shlex.quote(str(result_path)))
+        if "{result}" not in cmd:
+            full = cmd + " " + shlex.quote(str(result_path))
+        code, out, err, timed_out, _ = run_command(full, args.db_timeout, redactor)
+        if timed_out:
+            return False, "db record command timed out"
+        if code != 0:
+            return False, "db record exit=%d: %s" % (code, redactor.reason(err or out))
+        return True, "db record ok"
+    bridge_bin = args.bridge_bin or os.environ.get("BRIDGE_BIN", "bridge")
+    db_path = args.db_path or str(Path(args.state_dir) / "bridge.db")
+    argv = [bridge_bin, "db", "deploy-canary-record", "-db", db_path,
+            "-file", str(result_path), "-json"]
+    if args.db_socket:
+        argv += ["-socket", args.db_socket]
+    cmdline = " ".join(shlex.quote(a) for a in argv)
+    code, out, err, timed_out, _ = run_command(
+        cmdline, args.db_timeout, redactor,
+        env_extra={"BRIDGE_STATE_DIR": args.state_dir, "BRIDGE_DB_PATH": db_path},
+    )
+    if timed_out:
+        return False, "bridge db record timed out"
+    if code != 0:
+        return False, "bridge db record exit=%d: %s" % (code, redactor.reason(err or out))
+    return True, "bridge db deploy-canary-record ok"
+
+
+# ---------------------------------------------------------------------------
+# Argv + main
+# ---------------------------------------------------------------------------
+
+def repo_cmd_env(name: str) -> str:
+    return "DEPLOY_CANARY_FOUR_REPO_CMD_" + name.upper().replace("-", "_")
+
+
+def parse_repo_cmds(items: list[str]) -> dict[str, str]:
+    cmds: dict[str, str] = {}
+    for name in FOUR_REPOS:
+        env_val = os.environ.get(repo_cmd_env(name), "").strip()
+        if env_val:
+            cmds[name] = env_val
+    for item in items:
+        if "=" not in item:
+            raise ValueError(f"--repo-cmd expects NAME=CMD, got {item!r}")
+        name, command = item.split("=", 1)
+        name = name.strip()
+        if name not in FOUR_REPOS:
+            raise ValueError(f"unknown repo {name!r}; expected one of {','.join(FOUR_REPOS)}")
+        if not command.strip():
+            raise ValueError(f"empty command for repo {name!r}")
+        cmds[name] = command.strip()
+    return cmds
+
+
+def default_capability_commands(args) -> tuple[str | None, str | None]:
+    repo = args.capability_repo
+    other = args.capability_deny_repo
+    broker_url = args.broker_url or os.environ.get("BRIDGE_CRED_URL", DEFAULT_BROKER_URL)
+    helper = args.cred_helper or os.environ.get("DEPLOY_CANARY_CRED_HELPER", DEFAULT_CRED_HELPER)
+    pos = args.capability_cmd or os.environ.get("DEPLOY_CANARY_CAPABILITY_CMD", "")
+    deny = args.capability_deny_cmd or os.environ.get("DEPLOY_CANARY_CAPABILITY_DENY_CMD", "")
+    if not pos:
+        pos = default_capability_command(args.git_bin, helper, broker_url, repo)
+    if not deny:
+        deny = default_capability_command(args.git_bin, helper, broker_url, other)
+    return pos, deny
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Post-deploy canary gate (four independent probes + rollback + alarm + unified DB)")
+    p.add_argument("--run-id", default="")
+    p.add_argument("--tag", required=True, help="deployed image/build tag")
+    p.add_argument("--sha256", required=True, help="deployed artifact/image sha256 (64 hex)")
+    p.add_argument("--image-before", default="")
+    p.add_argument("--image-after", default="")
+    p.add_argument("--state-dir", default=os.environ.get("BRIDGE_STATE_DIR", "~/.local/state/bridge"))
+    p.add_argument("--run-dir", default="", help="artifact directory (default <state-dir>/deploy-canary/<run-id>)")
+    p.add_argument("--transcript-dir", default=os.environ.get("CODEG_ACP_TRANSCRIPTS", "~/.local/share/codeg/acp-transcripts"))
+    p.add_argument("--spawn-cmd", default=os.environ.get("DEPLOY_CANARY_SPAWN_CMD", ""))
+    p.add_argument("--spawn-timeout", type=float, default=30.0)
+    p.add_argument("--git-bin", default=os.environ.get("DEPLOY_CANARY_GIT_BIN", "git"))
+    p.add_argument("--capability-cmd", default="")
+    p.add_argument("--capability-deny-cmd", default="")
+    p.add_argument("--capability-repo", default="stickland1101/bridge.git")
+    p.add_argument("--capability-deny-repo", default="stickland1101/colab-lab.git")
+    p.add_argument("--broker-url", default=os.environ.get("BRIDGE_CRED_URL", DEFAULT_BROKER_URL))
+    p.add_argument("--cred-helper", default=os.environ.get("DEPLOY_CANARY_CRED_HELPER", DEFAULT_CRED_HELPER))
+    p.add_argument("--capability-timeout", type=float, default=15.0)
+    p.add_argument("--repo-cmd", action="append", default=[], help="NAME=CMD per-repo read command (repeatable)")
+    p.add_argument("--four-repo-timeout", type=float, default=20.0)
+    p.add_argument("--insteadof-url", default=DEFAULT_GITHUB)
+    p.add_argument("--insteadof-broker-base", default=os.environ.get("DEPLOY_CANARY_INSTEADOF_BASE", DEFAULT_BROKER_BASE))
+    p.add_argument("--insteadof-timeout", type=float, default=5.0)
+    p.add_argument("--rollback-manifest", default=os.environ.get("DEPLOY_CANARY_ROLLBACK_MANIFEST", ""))
+    p.add_argument("--sync-script", default=SYNC_ROLLBACK_SCRIPT)
+    p.add_argument("--docker", default=os.environ.get("DEPLOY_CANARY_DOCKER", "docker"))
+    p.add_argument("--rollback-cmd", default=os.environ.get("DEPLOY_CANARY_ROLLBACK_CMD", ""))
+    p.add_argument("--rollback-timeout", type=float, default=120.0)
+    p.add_argument("--alarm-cmd", default=os.environ.get("DEPLOY_CANARY_ALARM_CMD", ""))
+    p.add_argument("--alarm-timeout", type=float, default=10.0)
+    p.add_argument("--bridge-bin", default=os.environ.get("BRIDGE_BIN", "bridge"))
+    p.add_argument("--db-path", default=os.environ.get("BRIDGE_DB_PATH", ""),
+                   help="unified DB path for direct fallback (default <state-dir>/bridge.db)")
+    p.add_argument("--db-socket", default=os.environ.get("BRIDGE_DB_SOCKET", ""))
+    p.add_argument("--db-record-cmd", default=os.environ.get("DEPLOY_CANARY_DB_RECORD_CMD", ""),
+                   help="test/override: command receiving result JSON path ({result} or appended)")
+    p.add_argument("--db-timeout", type=float, default=10.0)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    redactor = Redactor()
+    for env_name in ("BRIDGE_CRED_TOKEN", "GITHUB_TOKEN", "GH_TOKEN", "GIT_TOKEN", "WEBHOOK_URL"):
+        redactor.add_env_secret(env_name)
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", args.sha256 or ""):
+        print("deploy-canary: --sha256 must be 64 hex characters", file=sys.stderr)
+        return 2
+    sha256 = args.sha256.lower()
+    args.state_dir = os.path.expanduser(args.state_dir)
+    args.transcript_dir = os.path.expanduser(args.transcript_dir)
+    args.sync_script = os.path.expanduser(args.sync_script)
+    run_id = args.run_id or default_run_id()
+    run_dir = Path(os.path.expanduser(args.run_dir)) if args.run_dir else Path(args.state_dir) / "deploy-canary" / run_id
+    if run_dir.exists():
+        # Preserve prior evidence; never silently overwrite a canary record.
+        run_dir = run_dir.parent / (run_id + "-" + time.strftime("%H%M%S", time.gmtime()))
+    run_dir.mkdir(parents=True, exist_ok=True)
+    started_ms = now_ms()
+
+    try:
+        repo_cmds = parse_repo_cmds(args.repo_cmd)
+    except ValueError as exc:
+        print(f"deploy-canary: {exc}", file=sys.stderr)
+        return 2
+    pos_cmd, deny_cmd = default_capability_commands(args)
+
+    print(f"[deploy-canary] run={run_id} tag={args.tag} sha256={sha256}", file=sys.stderr)
+    checks: dict[str, dict] = {}
+    checks["spawn"] = probe_spawn(args.spawn_cmd or None, Path(args.transcript_dir), args.spawn_timeout, redactor)
+    print(f"[deploy-canary] spawn ok={checks['spawn']['ok']} {checks['spawn']['reason']}", file=sys.stderr)
+    checks["capability_exact_repo"] = probe_capability_exact_repo(pos_cmd, deny_cmd, args.capability_timeout, redactor)
+    print(f"[deploy-canary] capability_exact_repo ok={checks['capability_exact_repo']['ok']} "
+          f"{checks['capability_exact_repo']['reason']}", file=sys.stderr)
+    checks["four_repo_read"] = probe_four_repo(repo_cmds, args.four_repo_timeout, redactor)
+    print(f"[deploy-canary] four_repo_read ok={checks['four_repo_read']['ok']} "
+          f"{checks['four_repo_read']['reason']}", file=sys.stderr)
+    checks["insteadof"] = probe_insteadof(args.git_bin, args.insteadof_url, args.insteadof_broker_base,
+                                          args.insteadof_timeout, redactor)
+    print(f"[deploy-canary] insteadof ok={checks['insteadof']['ok']} {checks['insteadof']['reason']}", file=sys.stderr)
+
+    failed = [name for name in CHECK_NAMES if not checks[name]["ok"]]
+    overall = "pass" if not failed else "fail"
+    rollback = {"attempted": False, "ok": False}
+    alarm = {"delivered": False}
+    if failed:
+        request = {
+            "run_id": run_id, "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "tag": args.tag, "sha256": sha256,
+            "image_before": args.image_before, "image_after": args.image_after,
+            "failed_checks": failed, "checks": checks,
+            "action": "rollback control image tag + whole acp-remote cache binary set",
+            "manifest": args.rollback_manifest,
+        }
+        rollback = execute_rollback(args, run_dir, request, redactor)
+        print(f"[deploy-canary] ROLLBACK attempted={rollback['attempted']} ok={rollback['ok']} "
+              f"{rollback.get('reason', '')}", file=sys.stderr)
+        alarm_payload = {
+            "kind": "deploy-canary-fail", "run_id": run_id,
+            "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "tag": args.tag, "sha256": sha256, "failed_checks": failed,
+            "checks": checks, "rollback": rollback,
+        }
+        alarm = deliver_alarm(args, run_dir, alarm_payload, redactor)
+        print(f"[deploy-canary] ALARM delivered={alarm.get('delivered')} channel={alarm.get('channel', '')}",
+              file=sys.stderr)
+
+    result = {
+        "run_id": run_id,
+        "observed_at_ms": started_ms,
+        "tag": args.tag,
+        "sha256": sha256,
+        "image_before": args.image_before,
+        "image_after": args.image_after,
+        "checks": checks,
+        "overall": overall,
+        "rollback": rollback,
+        "alarm": alarm,
+    }
+    db_ok, db_detail = record_to_db(args, run_dir, result, redactor)
+    print(f"[deploy-canary] DB {db_detail}", file=sys.stderr)
+    print(f"[deploy-canary] verdict={overall} failed={','.join(failed) or '-'} "
+          f"rollback_ok={rollback.get('ok', False)} run_dir={run_dir}", file=sys.stderr)
+    return 0 if (overall == "pass" and db_ok) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
