@@ -99,6 +99,9 @@ func TestCollectSchedDefaultSourceIsHostWide(t *testing.T) {
 	if st.Admission == nil || st.Admission.AdaptersStatus != "ok" || st.Admission.MemStatus != "ok" {
 		t.Fatalf("admission 源状态不符: %+v", st.Admission)
 	}
+	t.Logf("real host smoke: local_adapters=%d shims=%d plateau=%d ledger_mb=%d shim_mb=%d scope=%q status=%q mem_avail_mb=%d",
+		st.LocalAdapters, st.Admission.Shims, st.Admission.PlateauAdapters, st.Admission.LedgerMB,
+		st.Admission.ShimMB, st.AdaptersScope, st.AdaptersStatus, st.MemAvailMB)
 	env := envelopeBySource(t, c.Snapshot().DataSources, "sched_adapters")
 	if env.Status != DataSourceStatusOK || !env.Observed || !strings.Contains(env.Scope, "全机") {
 		t.Fatalf("sched_adapters 信封应为 ok 且带全机口径: %+v", env)
@@ -181,5 +184,42 @@ func TestCollectSchedMissingAdapterDetailFailsLoud(t *testing.T) {
 		if !strings.Contains(buf.String(), want) {
 			t.Fatalf("no_data 校准日志缺少 %s: %s", want, buf.String())
 		}
+	}
+}
+
+// 只有 shim（远端会话在控制面的常驻部分）时，admission 不能是全 0：
+// shim 的实测 RSS 必须进账本，数据源仍为 ok。
+func TestCollectSchedShimOnlyIsNotZero(t *testing.T) {
+	c, _ := newSchedAdmissionCollector(t)
+	logger, buf := captureDashLogger()
+	c.schedLogger = logger
+	c.schedUsage = func() sched.LocalUsage {
+		return sched.LocalUsage{
+			MemAvailMB: 1200,
+			ScanFilter: "全机（测试）",
+			AdapterMB:  80,
+			Adapters: []sched.AdapterProc{
+				{PID: 9001, StartTicks: 3, AgeS: 600, RSSMB: 80, Shim: true},
+			},
+		}
+	}
+	c.Refresh(context.Background())
+	st := c.Snapshot().Sched
+	if st == nil || st.Admission == nil {
+		t.Fatal("sched 未采集")
+	}
+	if st.LocalAdapters != 0 {
+		t.Fatalf("shim 不应占 node adapter 名额: %+v", st)
+	}
+	if st.AdaptersStatus != "ok" || st.Admission.Shims != 1 ||
+		st.Admission.ShimMB != 80 || st.Admission.LedgerMB != 80 {
+		t.Fatalf("shim-only admission 应为 ok 且非零: status=%+v admission=%+v",
+			st, st.Admission)
+	}
+	t.Logf("shim-only smoke: node_adapters=%d shims=%d plateau=%d ledger_mb=%d shim_mb=%d status=%q",
+		st.LocalAdapters, st.Admission.Shims, st.Admission.PlateauAdapters,
+		st.Admission.LedgerMB, st.Admission.ShimMB, st.AdaptersStatus)
+	if !strings.Contains(buf.String(), `"shims":1`) || !strings.Contains(buf.String(), `"shim_mb":80`) {
+		t.Fatalf("校准日志缺少 shim 字段: %s", buf.String())
 	}
 }

@@ -167,6 +167,9 @@ type AdapterProc struct {
 	StartTicks uint64
 	AgeS       float64
 	RSSMB      int64
+	// Shim 表示这是 bridge shim（远端会话在控制面的常驻部分），不是
+	// 启动期的 adapter。它按实测 RSS 记账，不套平台期突发成本。
+	Shim bool
 }
 
 // ledgerPoint 是账本里的一条在途 adapter。
@@ -179,13 +182,16 @@ type ledgerPoint struct {
 	CostMB     int64
 	Plateau    bool
 	Measured   bool
+	Shim       bool
 }
 
 // LedgerSnapshot 是某一时刻的账本视图。
 type LedgerSnapshot struct {
 	Adapters   int
+	Shims      int
 	PlateauN   int
 	TotalMB    int64
+	ShimMB     int64
 	SnapshotAt time.Time
 	Calibrated bool
 	SampleErr  string
@@ -242,6 +248,13 @@ type AdmissionLedger struct {
 	sampleErr   string
 	fallback    int
 
+	// 校准日志抑制（mu 保护）：同一稳定状态只打首条 + 一条计数汇总，
+	// 状态变化时恢复完整日志并带出被抑制的次数。
+	lastCalKey    string
+	lastCalAt     time.Time
+	calSuppressed int
+	calSummary    bool
+
 	// Path 为空时的进程内令牌/预留状态（测试/单进程调用）。
 	stateMu   sync.Mutex
 	memState  ledgerFile
@@ -289,6 +302,10 @@ func (l *AdmissionLedger) SetPolicy(p PlateauPolicy) {
 func (l *AdmissionLedger) Refresh(usage LocalUsage, now time.Time) LedgerSnapshot {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if now.IsZero() {
+		// 零时间戳会让 lastRefresh 永远保持零值，15s 节流形同虚设。
+		now = l.now()
+	}
 	p := l.Policy
 	calibrate := l.lastRefresh.IsZero() || now.Sub(l.lastRefresh) >= p.calibrateEvery()
 	if calibrate {
@@ -320,9 +337,28 @@ func (l *AdmissionLedger) Refresh(usage LocalUsage, now time.Time) LedgerSnapsho
 		if age < 0 {
 			age = 0
 		}
-		key := fmt.Sprintf("%d:%d", a.PID, a.StartTicks)
+		kind := "a"
+		if a.Shim {
+			kind = "s"
+		}
+		key := fmt.Sprintf("%s:%d:%d", kind, a.PID, a.StartTicks)
 		if a.PID <= 0 && a.StartTicks == 0 {
-			key = fmt.Sprintf("anon:%d", len(next))
+			key = fmt.Sprintf("%s:anon:%d", kind, len(next))
+		}
+		if a.Shim {
+			// shim 是稳定的常驻代理，不是启动期 adapter：直接按本轮
+			// 实测 RSS 记账，不参与平台期突发成本。
+			cost := a.RSSMB
+			if cost <= 0 {
+				cost = p.steadyMB()
+				l.fallback++
+			}
+			next[key] = ledgerPoint{
+				PID: a.PID, StartTicks: a.StartTicks, StartedAt: now.Add(-age),
+				Age: age, RSSMB: a.RSSMB, CostMB: cost,
+				Measured: a.RSSMB > 0, Shim: true,
+			}
+			continue
 		}
 		book := p.CostForAge(age)
 		cost := book
@@ -349,10 +385,16 @@ func (l *AdmissionLedger) Refresh(usage LocalUsage, now time.Time) LedgerSnapsho
 }
 
 func (l *AdmissionLedger) snapshotLocked(now time.Time, calibrated bool) LedgerSnapshot {
-	s := LedgerSnapshot{Adapters: len(l.points), SnapshotAt: now,
+	s := LedgerSnapshot{SnapshotAt: now,
 		Calibrated: calibrated, SampleErr: l.sampleErr, Fallback: l.fallback}
 	for _, pt := range l.points {
 		s.TotalMB += pt.CostMB
+		if pt.Shim {
+			s.Shims++
+			s.ShimMB += pt.CostMB
+			continue
+		}
+		s.Adapters++
 		if pt.Plateau {
 			s.PlateauN++
 		}
@@ -372,9 +414,20 @@ func adapterSourceStatus(usage LocalUsage) (status, errText string) {
 	if strings.TrimSpace(usage.ScanErr) != "" {
 		return "degraded", usage.ScanErr
 	}
-	// 只有聚合数量、没有逐进程明细时无法算年龄/RSS，不能当成 ok/0。
-	if usage.AdapterCount > 0 && len(usage.Adapters) == 0 {
+	// 只有聚合数量/内存、没有逐进程明细时无法算年龄/RSS，不能当成
+	// ok/0。shim 也走同一份明细；只有 AdapterMB（例如仅 shim 的聚合
+	// 内存）同样必须显式 no_data。
+	adapterDetail := 0
+	for _, a := range usage.Adapters {
+		if !a.Shim {
+			adapterDetail++
+		}
+	}
+	if usage.AdapterCount > 0 && adapterDetail == 0 {
 		return "no_data", "adapter process detail not attached"
+	}
+	if usage.AdapterMB > 0 && len(usage.Adapters) == 0 {
+		return "no_data", "adapter/shim process detail not attached"
 	}
 	if strings.TrimSpace(usage.ScanFilter) == "" {
 		if len(usage.Adapters) > 0 || usage.AdapterCount > 0 || usage.AdapterMB > 0 {
@@ -405,18 +458,59 @@ func (l *AdmissionLedger) calibrateFields(usage LocalUsage, s LedgerSnapshot, no
 		"event", "sched_admission_calibrate",
 		"source", "proc", "source_status", sourceStatus, "source_err", sourceErr,
 		"scan_filter", usage.ScanFilter,
-		"adapters", s.Adapters, "plateau_adapters", s.PlateauN,
-		"ledger_mb", s.TotalMB, "sample_failures", l.fallback,
+		"adapters", s.Adapters, "shims", s.Shims,
+		"plateau_adapters", s.PlateauN,
+		"ledger_mb", s.TotalMB, "shim_mb", s.ShimMB, "sample_failures", l.fallback,
 		"sample_err", l.sampleErr,
 		"mem_avail_mb", usage.MemAvailMB, "mem_status", memStatus, "mem_err", memErr,
 		"interval_s", int(l.Policy.calibrateEvery().Seconds()), "at", now.Unix(),
 	}
 }
 
+// calibrateLogKey 是“同一状态”的判定键：只取稳定语义字段，不含
+// mem_available_mb/at 这类每轮都会变的数值，否则抑制永远不生效。
+func (l *AdmissionLedger) calibrateLogKey(usage LocalUsage, s LedgerSnapshot) string {
+	sourceStatus, sourceErr := adapterSourceStatus(usage)
+	memStatus, memErr := memSourceStatus(usage)
+	return fmt.Sprintf("%s|%s|%s|%s|%s|%s|%d|%d|%d|%d|%d|%d",
+		sourceStatus, sourceErr, memStatus, memErr, l.sampleErr, usage.ScanFilter,
+		s.Adapters, s.Shims, s.PlateauN, s.TotalMB, s.Fallback,
+		int(l.Policy.calibrateEvery().Seconds()))
+}
+
 func (l *AdmissionLedger) logCalibrate(now time.Time, usage LocalUsage) {
 	s := l.snapshotLocked(now, true)
 	sourceStatus, _ := adapterSourceStatus(usage)
+	key := l.calibrateLogKey(usage, s)
+	if key == l.lastCalKey {
+		l.calSuppressed++
+		if !l.calSummary && now.Sub(l.lastCalAt) >= l.Policy.calibrateEvery() {
+			l.calSummary = true
+			l.logCalibrateSummary(now, usage, s, sourceStatus)
+		}
+		return
+	}
+	suppressed := l.calSuppressed
+	l.lastCalKey = key
+	l.lastCalAt = now
+	l.calSuppressed = 0
+	l.calSummary = false
 	fields := l.calibrateFields(usage, s, now)
+	if suppressed > 0 {
+		fields = append(fields, "suppressed", suppressed)
+	}
+	l.logCalibrateFields("sched admission ledger calibrated", sourceStatus, fields)
+}
+
+// logCalibrateSummary 每个未变化状态最多打一条，保留错误原文与计数，
+// 避免“抑制”变成彻底静音。
+func (l *AdmissionLedger) logCalibrateSummary(now time.Time, usage LocalUsage, s LedgerSnapshot, sourceStatus string) {
+	fields := l.calibrateFields(usage, s, now)
+	fields = append(fields, "summary", true, "suppressed", l.calSuppressed, "since", l.lastCalAt.Unix())
+	l.logCalibrateFields("sched admission ledger calibration unchanged", sourceStatus, fields)
+}
+
+func (l *AdmissionLedger) logCalibrateFields(msg, sourceStatus string, fields []any) {
 	if sourceStatus == "no_data" {
 		l.logger().Warn("sched admission ledger calibration source unavailable",
 			append([]any{"fallback", "no_data"}, fields...)...)
@@ -432,7 +526,7 @@ func (l *AdmissionLedger) logCalibrate(now time.Time, usage LocalUsage) {
 			append([]any{"fallback", "all_procs"}, fields...)...)
 		return
 	}
-	l.logger().Info("sched admission ledger calibrated", fields...)
+	l.logger().Info(msg, fields...)
 }
 
 // Admit 执行一次派发/唤醒准入。
@@ -518,8 +612,10 @@ func (l *AdmissionLedger) reject(res AdmitResult, req AdmitRequest, now time.Tim
 type AdmissionStatus struct {
 	Enabled         bool    `json:"enabled"`
 	Adapters        int     `json:"adapters"`
+	Shims           int     `json:"shims"`
 	PlateauAdapters int     `json:"plateau_adapters"`
 	LedgerMB        int64   `json:"ledger_mb"`
+	ShimMB          int64   `json:"shim_mb"`
 	MemAvailMB      int64   `json:"mem_avail_mb"`
 	ReserveMB       int64   `json:"reserve_mb"`
 	ProjectedMB     int64   `json:"projected_mb"`
@@ -547,8 +643,9 @@ func (l *AdmissionLedger) Status(usage LocalUsage, reserveMB int64, now time.Tim
 	adaptersStatus, adaptersErr := adapterSourceStatus(usage)
 	memStatus, _ := memSourceStatus(usage)
 	st := AdmissionStatus{
-		Enabled: p.IsEnabled(), Adapters: snap.Adapters + resN, PlateauAdapters: snap.PlateauN + resPlateau,
-		LedgerMB: snap.TotalMB + resMB, MemAvailMB: usage.MemAvailMB, ReserveMB: reserveMB,
+		Enabled: p.IsEnabled(), Adapters: snap.Adapters + resN, Shims: snap.Shims,
+		PlateauAdapters: snap.PlateauN + resPlateau,
+		LedgerMB:        snap.TotalMB + resMB, ShimMB: snap.ShimMB, MemAvailMB: usage.MemAvailMB, ReserveMB: reserveMB,
 		GateMB: p.gateMB(), Tokens: l.bucketStatus(now), WakeBurst: p.wakeBurst(),
 		WakeRateS: int(p.wakeRate().Seconds()), LedgerPath: l.Path,
 		SampleErr: snap.SampleErr, Fallback: snap.Fallback,

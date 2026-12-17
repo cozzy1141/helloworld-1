@@ -3,6 +3,10 @@ package sched
 import (
 	"bytes"
 	"log/slog"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -21,7 +25,11 @@ func TestAdapterArgvRecognizesPackagedPiAndNativeAdapters(t *testing.T) {
 		argv []string
 	}{
 		{"packaged pi cjs", []string{"node", "/work/pi-acp-pkg.cjs"}},
+		{"packaged pi cjs with node flags", []string{"node", "--no-warnings", "/work/pi-acp-pkg.cjs"}},
 		{"codex acp node entry", []string{"node", "/work/codexacp/node_modules/@agentclientprotocol/codex-acp/dist/index.js"}},
+		{"codex acp with loader flag", []string{"node", "--experimental-strip-types", "/work/codexacp/node_modules/@agentclientprotocol/codex-acp/dist/index.js"}},
+		{"antigravity par via python flags", []string{"python3", "-u", "/work/antigravity/agy_acp_server.par"}},
+		{"env wrapped node adapter", []string{"env", "FOO=1", "node", "--no-warnings", "/work/pi-acp-pkg.cjs"}},
 		{"codebuddy native", []string{"/work/codebuddy/node_modules/.bin/codebuddy"}},
 		{"command-code native", []string{"/work/commandcode/node_modules/.bin/command-code"}},
 		{"antigravity par", []string{"/work/antigravity/agy_acp_server.par"}},
@@ -92,5 +100,118 @@ func TestAdmissionMissingAdapterDetailIsNoDataAndPreservesLedger(t *testing.T) {
 	}
 	if fresh.snapshotLocked(t0, true).Adapters != 0 {
 		t.Fatal("test setup: fresh ledger should have no points")
+	}
+}
+
+// DASH-SCHED-ADMISSION-ADAPTERS regression: a bridge shim is the local
+// resident part of a remote (e.g. colab) session. It must reach the ledger as
+// its own measured-RSS point instead of only bumping the aggregate AdapterMB,
+// otherwise an active remote fleet shows adapters=0 / plateau=0 / ledger_mb=0.
+func TestAdmissionShimDetailCountsTowardLedger(t *testing.T) {
+	t0 := time.Unix(1_800_000_000, 0)
+	p := DefaultPolicy().plateau()
+	l := NewAdmissionLedger("", p)
+	l.Logger = logx.New(&bytes.Buffer{}, slog.LevelDebug)
+	usage := LocalUsage{
+		MemAvailMB: 1200,
+		ScanFilter: "全机（测试）",
+		AdapterMB:  80,
+		Adapters: []AdapterProc{
+			{PID: 9001, StartTicks: 3, AgeS: 600, RSSMB: 80, Shim: true},
+		},
+	}
+	snap := l.Refresh(usage, t0)
+	if snap.Adapters != 0 || snap.Shims != 1 || snap.PlateauN != 0 ||
+		snap.ShimMB != 80 || snap.TotalMB != 80 {
+		t.Fatalf("shim must be a non-zero non-plateau ledger point: %+v", snap)
+	}
+	st := l.Status(usage, 0, t0.Add(time.Second))
+	if st.AdaptersStatus != "ok" || st.LedgerMB != 80 ||
+		st.Shims != 1 || st.ShimMB != 80 || st.PlateauAdapters != 0 {
+		t.Fatalf("shim-only source must stay ok with non-zero ledger: %+v", st)
+	}
+}
+
+// Aggregate adapter/shim memory without per-process detail is still missing
+// data, not a healthy zero.
+func TestAdmissionAggregateAdapterMBWithoutDetailIsNoData(t *testing.T) {
+	t0 := time.Unix(1_800_000_000, 0)
+	p := DefaultPolicy().plateau()
+	l := NewAdmissionLedger("", p)
+	l.Logger = logx.New(&bytes.Buffer{}, slog.LevelDebug)
+	usage := LocalUsage{MemAvailMB: 1200, ScanFilter: "全机（测试）", AdapterMB: 80}
+	st := l.Status(usage, 0, t0)
+	if st.AdaptersStatus != "no_data" || !strings.Contains(st.AdaptersErr, "detail") {
+		t.Fatalf("aggregate-only adapter MB must fail loud: %+v", st)
+	}
+}
+
+// 辅助进程：被父测试以 `bridge shim ...` 的 argv 拉起，常驻到被杀。
+func TestBridgeShimHelperProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_BRIDGE_SHIM_HELPER") != "1" {
+		return
+	}
+	for {
+		time.Sleep(time.Hour)
+	}
+}
+
+// DASH-SCHED-ADMISSION-ADAPTERS regression: a real shim-shaped process must
+// appear in Adapters as Shim=true (with RSS), not just in AdapterMB. Uses a
+// symlink named "bridge" to the test binary plus a helper process.
+func TestScanCountsBridgeShimDetail(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("uses /proc and a bridge-named process")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "bridge")
+	if err := os.Symlink(exe, link); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(link, "-test.run=^TestBridgeShimHelperProcess$", "shim")
+	cmd.Env = append(os.Environ(), "GO_WANT_BRIDGE_SHIM_HELPER=1")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		u := SnapshotLocalAllProcs("")
+		var got *AdapterProc
+		nonShim := 0
+		for i := range u.Adapters {
+			a := &u.Adapters[i]
+			if a.Shim {
+				if a.PID == cmd.Process.Pid {
+					got = a
+				}
+				continue
+			}
+			nonShim++
+		}
+		if got != nil {
+			if got.RSSMB <= 0 || u.AdapterMB <= 0 {
+				t.Fatalf("shim detail must carry RSS: proc=%+v usage_mb=%d", *got, u.AdapterMB)
+			}
+			if u.AdapterCount != nonShim {
+				t.Fatalf("shim must not inflate AdapterCount: count=%d non_shim_detail=%d",
+					u.AdapterCount, nonShim)
+			}
+			t.Logf("bridge shim pid=%d rss_mb=%d adapter_mb=%d adapter_count=%d non_shim_detail=%d",
+				got.PID, got.RSSMB, u.AdapterMB, u.AdapterCount, nonShim)
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("bridge shim pid %d not found in adapter detail: %+v",
+				cmd.Process.Pid, u.Adapters)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }

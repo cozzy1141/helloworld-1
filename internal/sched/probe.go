@@ -32,8 +32,8 @@ type LocalUsage struct {
 	ScanErr    string
 	// ScanFailed 仅表示 /proc 扫描本身失败（不是 cgroup 口径回退的提醒）。
 	ScanFailed bool
-	// Adapters 是本次扫描到的 adapter 进程明细（年龄 + RSS），供平台期
-	// 账本使用；AdapterCount/AdapterMB 的旧口径不变。
+	// Adapters 是本次扫描到的 adapter/shim 进程明细（年龄 + RSS），供
+	// 平台期账本使用；AdapterCount/AdapterMB 的旧口径不变。
 	Adapters []AdapterProc
 }
 
@@ -155,8 +155,15 @@ func scanProcsMode(u *LocalUsage, cg sysprobe.CgroupStats, forceAll bool) {
 				PID: pid, StartTicks: ticks, AgeS: procAgeSeconds(pid, ticks), RSSMB: rss,
 			})
 		case isShimArgv(argv):
-			// shim 是远端会话在本地的常驻部分，计入 adapter 预算。
+			// shim 是远端会话在本地的常驻部分，计入 adapter 预算。它也要
+			// 带逐进程明细：只加 AdapterMB 会让账本把它当成 0，出现
+			// “colab 活跃但 adapters/ledger_mb 全 0”。
 			u.AdapterMB += rss
+			ticks, _ := procStartTicks(pid)
+			u.Adapters = append(u.Adapters, AdapterProc{
+				PID: pid, StartTicks: ticks, AgeS: procAgeSeconds(pid, ticks), RSSMB: rss,
+				Shim: true,
+			})
 		case agentCLIClass(argv[0]) != "":
 			cls := agentCLIClass(argv[0])
 			u.CLICount++
@@ -182,7 +189,18 @@ func (u LocalUsage) CLIFor(agent string) int {
 // 按整条 cmd 匹配会把 CLI 误记成 adapter。acp-remote 是远端 adapter 的
 // 本地代理进程，同样计为 adapter（进清理分组、计入 adapter 预算）。
 func isAdapterArgv(argv []string) bool {
-	for i := 0; i < len(argv) && i < 2; i++ {
+	argv = stripEnvPrefix(argv)
+	if len(argv) == 0 {
+		return false
+	}
+	// 解释器入口常见的实际形态是 `node --flag /work/pi-acp-pkg.cjs`；
+	// 只看前两个参数会漏掉带 flag 的部署。对解释器放开整条 argv，
+	// 其它可执行文件仍只看前两个，避免把普通参数路径误判成 adapter。
+	limit := 2
+	if isScriptInterpreter(filepath.Base(argv[0])) {
+		limit = len(argv)
+	}
+	for i := 0; i < len(argv) && i < limit; i++ {
 		arg := argv[i]
 		base := filepath.Base(arg)
 		switch base {
@@ -202,6 +220,27 @@ func isAdapterArgv(argv []string) bool {
 		}
 	}
 	return false
+}
+
+// stripEnvPrefix 剥掉 `env [VAR=val|-flag]...` 前缀，让
+// `env FOO=1 node --flag adapter.js` 仍按 node 解释器识别。
+func stripEnvPrefix(argv []string) []string {
+	if len(argv) == 0 || filepath.Base(argv[0]) != "env" {
+		return argv
+	}
+	j := 1
+	for j < len(argv) && (strings.HasPrefix(argv[j], "-") || strings.Contains(argv[j], "=")) {
+		j++
+	}
+	return argv[j:]
+}
+
+func isScriptInterpreter(base string) bool {
+	switch base {
+	case "node", "nodejs", "bun", "deno":
+		return true
+	}
+	return base == "python" || strings.HasPrefix(base, "python3") || base == "pypy3"
 }
 
 func isShimArgv(argv []string) bool {
