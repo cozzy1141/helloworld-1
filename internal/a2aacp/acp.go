@@ -7,7 +7,9 @@
 //   - CancelTurn: session/cancel
 //
 // One adapter subprocess is kept per ACP session. Secrets are read from an
-// optional 0600 env file and are never logged or included in errors.
+// optional 0600 env file and are never logged or included in errors in clear
+// text; adapter stderr is captured through a redacting, length-bounded tail so
+// Initialize/session failures remain diagnosable without leaking credentials.
 package a2aacp
 
 import (
@@ -28,6 +30,7 @@ import (
 	"time"
 
 	"github.com/stickland1101/bridge/internal/a2aserver"
+	"github.com/stickland1101/bridge/internal/tasklog"
 )
 
 // Config configures the ACP adapter client.
@@ -53,6 +56,9 @@ type Config struct {
 	PermissionPolicy string
 	// Timeout bounds each individual ACP call (default 5m).
 	Timeout time.Duration
+	// Stderr, when set, receives redacted adapter stderr lines for operational
+	// logs. The last 4 KiB (redacted) is always retained for failure diagnostics.
+	Stderr io.Writer
 }
 
 var envNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -143,6 +149,9 @@ type session struct {
 	cmd    *exec.Cmd
 	stdin  io.WriteCloser
 	reader *bufio.Reader
+	// stderrTail captures the adapter's last stderr bytes (redacted on output).
+	stderrTail     *tasklog.TailBuffer
+	stderrFlushers []*tasklog.RedactingWriter
 	// readMu serializes full response reads (only one in-flight request per
 	// session). writeMu is separate so session/cancel can be sent while a
 	// prompt stream is blocked reading updates.
@@ -171,19 +180,73 @@ func (r *Runner) start(ctx context.Context, cwd string) (*session, error) {
 		_ = stdin.Close()
 		return nil, fmt.Errorf("a2aacp: stdout pipe: %w", err)
 	}
-	// Adapter stderr is intentionally discarded: third-party agents can print
-	// request headers and credentials there.
-	cmd.Stderr = io.Discard
-	if err := cmd.Start(); err != nil {
-		_ = stdin.Close()
-		return nil, fmt.Errorf("a2aacp: start adapter: %w", err)
+	// Adapter stderr used to be discarded outright because third-party agents
+	// can print request headers and credentials there. Keep a redacted,
+	// length-bounded tail instead: without it an Initialize failure is only
+	// "adapter closed stdout" and the actual stderr error is lost.
+	tail := tasklog.NewTail(4096)
+	tailRed := tasklog.NewRedactingWriter(tail)
+	flushers := []*tasklog.RedactingWriter{tailRed}
+	var stderrDst io.Writer = tailRed
+	if r.cfg.Stderr != nil {
+		cfgRed := tasklog.NewRedactingWriter(r.cfg.Stderr)
+		flushers = append(flushers, cfgRed)
+		stderrDst = io.MultiWriter(tailRed, cfgRed)
 	}
-	s := &session{cmd: cmd, stdin: stdin, reader: bufio.NewReader(stdout)}
+	cmd.Stderr = stderrDst
+	if err := cmd.Start(); err != nil {
+		// cmd.Start failed before spawn: no stderr produced. Classify exec
+		// errors (missing binary/PATH/env) so callers get a stable code too.
+		_ = stdin.Close()
+		msg := err.Error()
+		code := tasklog.ClassifyStderr(msg)
+		if code == "" {
+			code = "adapter_start_failed"
+		}
+		return nil, fmt.Errorf("a2aacp: start adapter: %w [error_code=%s]", err, code)
+	}
+	s := &session{cmd: cmd, stdin: stdin, reader: bufio.NewReader(stdout), stderrTail: tail, stderrFlushers: flushers}
 	if err := s.initialize(ctx, r); err != nil {
 		_ = s.close()
-		return nil, err
+		return nil, s.annotate(err)
 	}
 	return s, nil
+}
+
+func (s *session) flushStderr() {
+	for _, f := range s.stderrFlushers {
+		if f != nil {
+			_ = f.Flush()
+		}
+	}
+}
+
+func (s *session) stderrDiagnostic() string {
+	if s == nil {
+		return ""
+	}
+	s.flushStderr()
+	tail := ""
+	if s.stderrTail != nil {
+		tail = tasklog.TailText(tasklog.RedactSecrets(s.stderrTail.String()), 4096)
+	}
+	tail = strings.TrimSpace(tail)
+	if tail == "" {
+		return ""
+	}
+	code := tasklog.ClassifyStderr(tail)
+	if code == "" {
+		code = "adapter_failed"
+	}
+	return fmt.Sprintf(" [error_code=%s stderr=%s]", code, tail)
+}
+
+func (s *session) annotate(err error) error {
+	diag := s.stderrDiagnostic()
+	if diag == "" {
+		return err
+	}
+	return fmt.Errorf("%w%s", err, diag)
 }
 
 func (s *session) initialize(ctx context.Context, r *Runner) error {
@@ -223,7 +286,7 @@ func (r *Runner) EnsureSession(ctx context.Context, req a2aserver.SessionRequest
 		params := map[string]any{"sessionId": req.ResumeSessionID, "cwd": firstNonEmpty(req.Cwd, r.cfg.Cwd), "mcpServers": []any{}}
 		if _, err := s.call(ctx, r.cfg.Timeout, "session/load", params); err != nil {
 			_ = s.close()
-			return "", fmt.Errorf("a2aacp: session/load: %w", err)
+			return "", s.annotate(fmt.Errorf("a2aacp: session/load: %w", err))
 		}
 		// A reloaded session does not inherit the client-side model choice;
 		// re-apply it so a resumed turn uses the same adapter configuration.
@@ -231,7 +294,7 @@ func (r *Runner) EnsureSession(ctx context.Context, req a2aserver.SessionRequest
 			mp := map[string]any{"sessionId": req.ResumeSessionID, "configId": "model", "value": r.cfg.ModelOption}
 			if _, err := s.call(ctx, r.cfg.Timeout, "session/set_config_option", mp); err != nil {
 				_ = s.close()
-				return "", fmt.Errorf("a2aacp: session/set_config_option (resume): %w", err)
+				return "", s.annotate(fmt.Errorf("a2aacp: session/set_config_option (resume): %w", err))
 			}
 		}
 		r.sessions[req.ResumeSessionID] = s
@@ -246,20 +309,20 @@ func (r *Runner) EnsureSession(ctx context.Context, req a2aserver.SessionRequest
 	raw, err := s.call(ctx, r.cfg.Timeout, "session/new", params)
 	if err != nil {
 		_ = s.close()
-		return "", fmt.Errorf("a2aacp: session/new: %w", err)
+		return "", s.annotate(fmt.Errorf("a2aacp: session/new: %w", err))
 	}
 	var result struct {
 		SessionID string `json:"sessionId"`
 	}
 	if err := json.Unmarshal(raw, &result); err != nil || result.SessionID == "" {
 		_ = s.close()
-		return "", errors.New("a2aacp: session/new returned no sessionId")
+		return "", s.annotate(errors.New("a2aacp: session/new returned no sessionId"))
 	}
 	if r.cfg.ModelOption != "" {
 		mp := map[string]any{"sessionId": result.SessionID, "configId": "model", "value": r.cfg.ModelOption}
 		if _, err := s.call(ctx, r.cfg.Timeout, "session/set_config_option", mp); err != nil {
 			_ = s.close()
-			return "", fmt.Errorf("a2aacp: session/set_config_option: %w", err)
+			return "", s.annotate(fmt.Errorf("a2aacp: session/set_config_option: %w", err))
 		}
 	}
 	r.sessions[result.SessionID] = s
@@ -412,6 +475,7 @@ func (s *session) close() error {
 	}
 	_ = s.stdin.Close()
 	_ = s.cmd.Wait()
+	s.flushStderr()
 	return nil
 }
 

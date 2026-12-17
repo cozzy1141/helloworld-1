@@ -24,7 +24,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"sort"
 	"strings"
@@ -1619,7 +1618,7 @@ func (r *acpRunner) runMigratedSession(ctx context.Context, c *client.Client, ar
 		Backend: backend,
 		Input:   r.in,
 		Stdout:  r.outWriter,
-		Stderr:  io.MultiWriter(os.Stderr, r.errTail),
+		Stderr:  r.stderrSink(),
 		Logf:    r.logf,
 		Event:   r.sessionEvent,
 		OnMeta: func(pid int) {

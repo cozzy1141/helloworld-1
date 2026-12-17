@@ -1905,6 +1905,7 @@ type acpRunner struct {
 	peakRSS             atomic.Int64
 	remotePID           atomic.Int64
 	errTail             *tasklog.TailBuffer
+	stderrRedactor      *tasklog.RedactingWriter
 	queueStarted        time.Time
 	in                  *sessionclient.Input
 	outWriter           io.Writer
@@ -2071,6 +2072,7 @@ func newAcpRunner(f *acpFlags, cfg *acpConfig, mgr *sched.Manager, envPairs []st
 		resumeStore: newResumeStore(""),
 		resumeSID:   resumeSessionIDFromEnv(),
 	}
+	r.stderrRedactor = tasklog.NewRedactingWriter(io.MultiWriter(os.Stderr, r.errTail))
 	r.resumeSettled = make(chan struct{})
 	if r.resumeSID != "" {
 		if rec, err := r.resumeStore.load(r.resumeSID); err == nil && rec != nil {
@@ -2404,19 +2406,72 @@ func (r *acpRunner) mkdirRemote(ctx context.Context, remoteCwd string) error {
 	return ensureRemoteDir(ctx, r.activeClient.Load(), remoteCwd)
 }
 
+// stderrSink returns the shared redacted sink for subprocess/session stderr.
+// It tees into os.Stderr (live logs) and r.errTail (tasks.jsonl stderr_tail).
+func (r *acpRunner) stderrSink() io.Writer {
+	if r.errTail == nil {
+		r.errTail = tasklog.NewTail(4096)
+	}
+	if r.stderrRedactor == nil {
+		r.stderrRedactor = tasklog.NewRedactingWriter(io.MultiWriter(os.Stderr, r.errTail))
+	}
+	return r.stderrRedactor
+}
+
+func (r *acpRunner) flushStderr() {
+	if r.stderrRedactor != nil {
+		_ = r.stderrRedactor.Flush()
+	}
+}
+
+func (r *acpRunner) stderrTailText() string {
+	r.flushStderr()
+	if r.errTail == nil {
+		return ""
+	}
+	return tasklog.TailText(tasklog.RedactSecrets(r.errTail.String()), 4096)
+}
+
+func (r *acpRunner) mergeStderrTail(tail string) {
+	if r.errTail == nil {
+		r.errTail = tasklog.NewTail(4096)
+	}
+	if strings.TrimSpace(r.stderrTailText()) == "" && tail != "" {
+		_, _ = r.errTail.Write([]byte(tail))
+	}
+}
+
 // endAttempt 结束当前落点但允许继续换端。
 func (r *acpRunner) endAttempt(code int, errText, errCode string) {
+	r.flushStderr()
+	tail := r.stderrTailText()
+	// 所有非 0 终局都必须带稳定 error_code：即使调用方没显式分类，也从
+	// stderr/errText 推断 model_503 / path_env / adapter_exited 等。
+	if errCode == "" && code != 0 {
+		errCode = sessionclient.ClassifyExitError(code, tail+"\n"+errText)
+	}
+	cleanErr := tasklog.RedactSecrets(errText)
 	r.rec.Phase = "end"
 	r.rec.EndedAt = tasklog.NowMS()
 	r.rec.DurMS = time.Since(r.startedAt).Milliseconds()
 	r.rec.ExitCode = code
-	r.rec.Error = errText
+	r.rec.Error = cleanErr
 	r.rec.ErrorCode = errCode
 	r.rec.PeakRSSMB = r.peakRSS.Load()
 	r.rec.RemotePID = int(r.remotePID.Load())
-	r.rec.StderrTail = r.errTail.String()
-	if errText == "" && code != 0 && r.rec.StderrTail != "" {
-		r.rec.Error = "exit=" + strconv.Itoa(code) + " stderr: " + r.rec.StderrTail
+	r.rec.StderrTail = tail
+	if cleanErr == "" && code != 0 && tail != "" {
+		r.rec.Error = "exit=" + strconv.Itoa(code) + " stderr: " + tail
+	}
+	if code != 0 || errCode != "" {
+		trace := ""
+		if r.cfg != nil {
+			trace = r.cfg.trace
+		}
+		// 直接错误日志（不受 -log 门控）：Initialize/退出失败时控制面日志里
+		// 必须有一行能直接看到 error_code 和 stderr 尾部。
+		fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s SESSION-END error_code=%s exit=%d stderr=%s\n",
+			trace, errCode, code, strings.TrimSpace(tail))
 	}
 	r.appendTask(r.rec)
 }
@@ -2723,7 +2778,7 @@ func (r *acpRunner) noTargets(rejected string) (int, string) {
 				rejected, r.cfg.trace, f.localAdapter)
 		}
 		r.markLocal("remote unavailable")
-		code := runLocalFallback(f.localAdapter, r.cfg.localCwd, f.adapterArgs, r.envPairs, r.in, r.cfg.trace)
+		code := r.runLocalFallbackCaptured()
 		r.endTask(code, "")
 		return code, ""
 	}
@@ -2900,7 +2955,7 @@ func (r *acpRunner) handleStepError(target preflight.Target, err error, errCode 
 			fmt.Fprintf(os.Stderr, "[acp-remote] %s (trace=%s)\n", spec.localLog, r.cfg.trace)
 		}
 		r.markLocal(spec.localReason)
-		code := runLocalFallback(r.f.localAdapter, r.cfg.localCwd, r.f.adapterArgs, r.envPairs, r.in, r.cfg.trace)
+		code := r.runLocalFallbackCaptured()
 		r.endTask(code, "")
 		return stepResult{action: stepExit, code: code}
 	}
@@ -3658,7 +3713,7 @@ func (r *acpRunner) runSession(ctx context.Context, c *client.Client, argv []str
 		Backend:    backend,
 		Input:      r.in,
 		Stdout:     r.outWriter,
-		Stderr:     io.MultiWriter(os.Stderr, r.errTail),
+		Stderr:     r.stderrSink(),
 		Logf:       r.logf,
 		// 会话生命周期事件：迁移/同步排障与 dash 都看这些。
 		Event: r.sessionEvent,
@@ -3790,7 +3845,17 @@ func (r *acpRunner) handleSessionResult(c *client.Client, res sessionclient.Resu
 	if res.Exited {
 		r.mgr.NoteRemoteSuccess(healthName)
 		r.pullWorkspace(c)
-		r.emitEnd(res.Code, res.Reason, res.Code != 0)
+		r.mergeStderrTail(res.StderrTail)
+		if res.Code != 0 {
+			errCode := res.ErrorCode
+			if errCode == "" {
+				errCode = sessionclient.ClassifyExitError(res.Code, r.stderrTailText()+"\n"+res.StderrTail+"\n"+res.Reason)
+			}
+			r.emitEnd(res.Code, res.Reason, true)
+			r.endTaskWithCode(res.Code, res.Reason, errCode)
+			return stepResult{action: stepExit, code: res.Code}
+		}
+		r.emitEnd(res.Code, res.Reason, false)
 		r.endTask(res.Code, "")
 		return stepResult{action: stepExit, code: res.Code}
 	}
@@ -3832,7 +3897,7 @@ func (r *acpRunner) handleSessionResult(c *client.Client, res sessionclient.Resu
 				b.Name, r.cfg.trace, res.ErrorCode, res.Reason)
 		}
 		r.markLocal("session start failed: " + res.ErrorCode)
-		code := runLocalFallback(r.f.localAdapter, r.cfg.localCwd, r.f.adapterArgs, r.envPairs, r.in, r.cfg.trace)
+		code := r.runLocalFallbackCaptured()
 		r.emitEndOnce(code, "local", "local fallback: "+res.ErrorCode, code != 0)
 		r.endTask(code, "")
 		return stepResult{action: stepExit, code: code}
@@ -4347,6 +4412,31 @@ func cleanupEnvFile(c *client.Client, path string) {
 // 输出时调用方才会走到这里（sessionclient.Result.Fallback）。
 func runLocalFallback(localAdapter, localCwd string, adapterArgs, envPairs []string,
 	in *sessionclient.Input, trace string) int {
+	rw := tasklog.NewRedactingWriter(os.Stderr)
+	code := runLocalFallbackTo(localAdapter, localCwd, adapterArgs, envPairs, in, trace, rw)
+	_ = rw.Flush()
+	return code
+}
+
+// runLocalFallbackCaptured 是 runner 用的版本：stderr 同时进入统一脱敏 sink
+// （os.Stderr + errTail），退出码非 0 时 endAttempt 据此写 error_code。
+func (r *acpRunner) runLocalFallbackCaptured() int {
+	capTail := tasklog.NewTail(4096)
+	capRed := tasklog.NewRedactingWriter(capTail)
+	sink := r.stderrSink()
+	code := runLocalFallbackTo(r.f.localAdapter, r.cfg.localCwd, r.f.adapterArgs, r.envPairs,
+		r.in, r.cfg.trace, io.MultiWriter(sink, capRed))
+	r.flushStderr()
+	_ = capRed.Flush()
+	r.mergeStderrTail(capTail.String())
+	return code
+}
+
+func runLocalFallbackTo(localAdapter, localCwd string, adapterArgs, envPairs []string,
+	in *sessionclient.Input, trace string, stderr io.Writer) int {
+	if stderr == nil {
+		stderr = io.Discard
+	}
 	if in == nil {
 		in = sessionclient.NewInput(8 << 20)
 		go in.Feed(os.Stdin)
@@ -4354,18 +4444,18 @@ func runLocalFallback(localAdapter, localCwd string, adapterArgs, envPairs []str
 	cmd := exec.Command(localAdapter, adapterArgs...)
 	cmd.Dir = localCwd
 	cmd.Env = append(os.Environ(), envPairs...)
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	cmd.Stdout, cmd.Stderr = os.Stdout, stderr
 	// adapter 的本进程就是 codeg 的 ACP 端。本地回退子进程如果继承了 stdout，
 	// acp-remote 被 kill 后它会继续持有 codeg 的管道，导致 acp-conn 僵尸线程。
 	// Pdeathsig 保证父进程一死子进程就被内核回收。
 	cmd.SysProcAttr = procutil.ChildSysProcAttr()
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "acp-remote: 本地回退 stdin: %v (trace=%s)\n", err, trace)
+		fmt.Fprintf(stderr, "acp-remote: 本地回退 stdin: %v (trace=%s)\n", err, trace)
 		return 1
 	}
 	if err := cmd.Start(); err != nil {
-		fmt.Fprintf(os.Stderr, "acp-remote: 本地回退启动 %s: %v (trace=%s)\n", localAdapter, err, trace)
+		fmt.Fprintf(stderr, "acp-remote: 本地回退启动 %s: %v (trace=%s)\n", localAdapter, err, trace)
 		return 1
 	}
 	procutil.AttachJob(cmd)
@@ -4380,7 +4470,7 @@ func runLocalFallback(localAdapter, localCwd string, adapterArgs, envPairs []str
 	if ee, ok := err.(*exec.ExitError); ok {
 		return ee.ExitCode()
 	}
-	fmt.Fprintf(os.Stderr, "acp-remote: 本地回退失败: %v (trace=%s)\n", err, trace)
+	fmt.Fprintf(stderr, "acp-remote: 本地回退失败: %v (trace=%s)\n", err, trace)
 	return 1
 }
 
