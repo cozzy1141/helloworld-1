@@ -54,6 +54,7 @@ from typing import Any
 import config
 import executor_loader
 import gitcred_capability
+import logging_setup
 import okx_hygiene
 import provider_status as pstatus
 import serve_client
@@ -2006,6 +2007,17 @@ def _redact_limit(text: Any, limit: int, *secrets: str) -> str:
     if len(out) <= limit:
         return out
     return out[:limit] + f"…[head-only, +{len(out) - limit} chars omitted]"
+
+
+#: cred doctor/bootstrap 诊断输出上限（≈2KB）；复用全局脱敏 + token 形态脱敏。
+CRED_DIAGNOSTIC_LIMIT = 2048
+
+
+def _safe_cred_diagnostic(text: Any, secrets: tuple[str, ...] = (), *, limit: int = CRED_DIAGNOSTIC_LIMIT) -> str:
+    if not text:
+        return ""
+    safe = logging_setup.redact_text(str(text), limit=limit * 4)
+    return _redact_limit(safe, limit, *[s for s in secrets if s])
 
 
 _EXC_SIGNATURE_RE = re.compile(
@@ -7505,7 +7517,12 @@ class LeaseManager:
                 _record("failed", "bad_execute_code_result")
                 return False
             if rc != 0 or _marker(stdout or "", "__BRIDGE_BOOTSTRAP__") != "ok":
-                _record("failed", f"bootstrap_rc={rc}")
+                _record(
+                    "failed",
+                    self._bootstrap_failure_reason(
+                        stdout or "", stderr or "", rc, token
+                    ),
+                )
                 return False
             with self._lock:
                 self._last_restart_stdout[lease_id] = str(stdout or "")
@@ -7563,6 +7580,21 @@ class LeaseManager:
                 endpoint=live.get("endpoint") or rec.get("endpoint") or "",
             )
             if rc != 0 or _marker(stdout or "", "__BRIDGE_BOOTSTRAP__") != "ok":
+                failure = self._bootstrap_failure_reason(
+                    stdout or "", _stderr or "", rc, token
+                )
+                now = self.now()
+                try:
+                    self._update_if(
+                        lease_id,
+                        LEASE_ACTIVE,
+                        restart_serve_state="failed",
+                        restart_serve_finished_at=now,
+                        restart_serve_error=failure,
+                        updated=now,
+                    )
+                except Exception:  # noqa: BLE001 — 状态写失败不掩盖原失败
+                    pass
                 return False
             with self._lock:
                 self._last_restart_stdout[lease_id] = str(stdout or "")
@@ -7766,6 +7798,39 @@ class LeaseManager:
         gitcred_capability.log_audit("gitcred_capability_refresh_primed", fields)
         return True, ""
 
+    def _cred_diagnostic_secrets(self, *extra: str) -> tuple[str, ...]:
+        """脱敏用已知秘密值（relay/lease token + capability 七值中的非 URL 值）。"""
+        secrets = [s for s in (self.relay_token, *extra) if s]
+        try:
+            pairs = gitcred_capability.collect()
+        except Exception:  # noqa: BLE001 — 诊断脱敏不得反过来阻断失败报告
+            pairs = {}
+        for key, value in pairs.items():
+            if key != "BRIDGE_CRED_URL" and str(value or ""):
+                secrets.append(str(value))
+        return tuple(secrets)
+
+    def _bootstrap_failure_reason(
+        self, stdout: str, stderr: str, rc: int, *extra: str
+    ) -> str:
+        """bootstrap 失败原因：保留 rc 前缀并带出脱敏截断诊断（优先 doctor 原文）。"""
+        reason = f"bootstrap_rc={rc}"
+        doctor = _safe_json(_marker(stdout or "", "__BRIDGE_CRED_DOCTOR__"))
+        detail = ""
+        if isinstance(doctor, dict):
+            detail = str(doctor.get("output") or "")
+        secrets = self._cred_diagnostic_secrets(*extra)
+        if detail:
+            safe = _safe_cred_diagnostic(detail, secrets)
+            if safe:
+                return reason + ":doctor=" + safe
+        raw = _e_or(stderr, stdout)
+        if raw:
+            safe_raw = _safe_cred_diagnostic(raw[-CRED_DIAGNOSTIC_LIMIT:], secrets)
+            if safe_raw:
+                return reason + ":output=" + safe_raw
+        return reason
+
     def _verify_bridge_refresh_stdout(self, stdout: str) -> str:
         """capability 模式下校验刷新 bootstrap 的 cred 安装/就绪/doctor marker。
 
@@ -7786,6 +7851,13 @@ class LeaseManager:
             return "cred_readiness_failed"
         doctor = _safe_json(_marker(stdout or "", "__BRIDGE_CRED_DOCTOR__"))
         if isinstance(doctor, dict) and doctor.get("ok") is False:
+            detail = str(doctor.get("output") or "")
+            if detail:
+                safe = _safe_cred_diagnostic(
+                    detail, self._cred_diagnostic_secrets()
+                )
+                if safe:
+                    return "cred_doctor_failed:doctor=" + safe
             return "cred_doctor_failed"
         gitcred = _safe_json(_marker(stdout or "", "__BRIDGE_GITCRED__"))
         if (

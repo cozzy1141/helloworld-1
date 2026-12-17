@@ -637,3 +637,232 @@ def test_refresh_single_flight_skips_when_restart_in_progress(tmp_path: Path):
         assert not any("__BRIDGE_BOOTSTRAP__" in c for c in rt.execs)
     finally:
         mgr.shutdown()
+
+
+# —— 2026-12-17 cred doctor 原文回传回归（红先行）——
+
+DOCTOR_ENV_FAIL = (
+    "[FAIL] env 1/7 keys missing=BRIDGE_CRED_TOKEN,BRIDGE_CRED_EXPIRES,"
+    "BRIDGE_CRED_MAX_EXPIRES,BRIDGE_CRED_ID,BRIDGE_CRED_LANE,"
+    "BRIDGE_CRED_LEASE (required)"
+)
+
+
+def _doctor_failure_marker(output: object = None, *, include_output: bool = True) -> dict:
+    doctor = {
+        "ok": False,
+        "state": "failed",
+        "rc": 2,
+        "homes": {
+            "/root": {"ok": False, "state": "failed", "rc": 2},
+            "/tmp": {"ok": False, "state": "failed", "rc": 2},
+        },
+        "failed_home": "/root",
+        "failed_homes": ["/root", "/tmp"],
+        "reason": "",
+    }
+    if include_output:
+        doctor["output"] = DOCTOR_ENV_FAIL if output is None else output
+        doctor["homes"]["/root"]["output"] = doctor["output"]
+        doctor["homes"]["/tmp"]["output"] = doctor["output"]
+    return doctor
+
+
+def _boot_stdout_with_doctor(doctor: dict) -> str:
+    return OK_STDOUT + (
+        "__BRIDGE_CRED_INSTALL__ "
+        + json.dumps(
+            {
+                "state": "installed",
+                "rc": 0,
+                "bridge_bin": "/usr/local/bin/bridge",
+                "dir": "/usr/local/bin",
+            },
+            sort_keys=True,
+        )
+        + "\n"
+        "__BRIDGE_CRED_READINESS__ "
+        + json.dumps(
+            {
+                "mode": "capability",
+                "helper_found": True,
+                "helper_path": "/usr/local/bin/cred-git-helper",
+                "ready": True,
+            },
+            sort_keys=True,
+        )
+        + "\n"
+        "__BRIDGE_CRED_DOCTOR__ "
+        + json.dumps(doctor, sort_keys=True)
+        + "\n"
+        "__BRIDGE_GITCRED__ "
+        + json.dumps({"mode": "capability", "helper_found": True}, sort_keys=True)
+        + "\n"
+    )
+
+
+def test_bootstrap_doctor_failure_output_visible_in_reason_logs_and_report(
+    tmp_path: Path, clean_capability_env, caplog
+):
+    rt = FakeRuntime()
+    health = [None]
+    mgr, store = _make_mgr(
+        tmp_path, rt, capability=True, serve_health=lambda name: health[0]
+    )
+    try:
+        rec = mgr.create("primary", async_=False)
+        health[0] = _capable_doc(rec)
+        rt.bootstrap_stdout = _boot_stdout_with_doctor(_doctor_failure_marker())
+        mgr.cfg.bridge_sha256 = NEW_SHA
+
+        with caplog.at_level("WARNING", logger=el.logger.name):
+            assert mgr._maybe_refresh_bridge(mgr.get(rec["id"]), time.time() + 1000) is True
+
+        why = mgr._verify_bridge_refresh_stdout(rt.bootstrap_stdout)
+        assert why.startswith("cred_doctor_failed")
+        assert DOCTOR_ENV_FAIL in why
+
+        out = mgr.get(rec["id"])
+        assert out["bridge_refresh_state"] == "failed"
+        assert out["degraded"] is True and out["draining"] is True
+        assert out["bridge_refresh_error"].startswith("cred_doctor_failed")
+        assert DOCTOR_ENV_FAIL in out["bridge_refresh_error"]
+        assert DOCTOR_ENV_FAIL in (out.get("error") or "")
+        logs = "\n".join(r.getMessage() for r in caplog.records)
+        assert DOCTOR_ENV_FAIL in logs
+    finally:
+        mgr.shutdown()
+
+
+def test_bootstrap_doctor_failure_redacts_token_and_truncates(
+    tmp_path: Path, clean_capability_env, caplog
+):
+    fake_token = CRED_ENV["BRIDGE_CRED_TOKEN"]
+    shape_token = "cbt_doctor-leak-marker-0001"
+    detail = (
+        DOCTOR_ENV_FAIL
+        + " Authorization: Bearer "
+        + shape_token
+        + " token="
+        + fake_token
+        + " "
+        + ("padding-" * 600)
+    )
+    rt = FakeRuntime()
+    health = [None]
+    mgr, store = _make_mgr(
+        tmp_path, rt, capability=True, serve_health=lambda name: health[0]
+    )
+    try:
+        rec = mgr.create("primary", async_=False)
+        health[0] = _capable_doc(rec)
+        rt.bootstrap_stdout = _boot_stdout_with_doctor(
+            _doctor_failure_marker(detail)
+        )
+        mgr.cfg.bridge_sha256 = NEW_SHA
+
+        with caplog.at_level("WARNING", logger=el.logger.name):
+            assert mgr._maybe_refresh_bridge(mgr.get(rec["id"]), time.time() + 1000) is True
+
+        out = mgr.get(rec["id"])
+        err = out["bridge_refresh_error"]
+        logs = "\n".join(r.getMessage() for r in caplog.records)
+        assert DOCTOR_ENV_FAIL in err
+        assert fake_token not in err
+        assert shape_token not in err
+        assert fake_token not in logs
+        assert shape_token not in logs
+        assert fake_token not in json.dumps(out, ensure_ascii=False)
+        assert shape_token not in json.dumps(out, ensure_ascii=False)
+        assert "[REDACTED]" in err or "…" in err
+        assert "…[head-only" in err or "...[truncated]" in err
+        assert len(err) < 3000
+    finally:
+        mgr.shutdown()
+
+
+def test_bootstrap_doctor_marker_missing_output_and_success_unchanged(
+    tmp_path: Path, clean_capability_env
+):
+    rt = FakeRuntime()
+    mgr, store = _make_mgr(tmp_path, rt, capability=True)
+    try:
+        assert mgr._verify_bridge_refresh_stdout(NEW_BOOT_STDOUT) == ""
+        legacy = _boot_stdout_with_doctor(_doctor_failure_marker(include_output=False))
+        assert mgr._verify_bridge_refresh_stdout(legacy) == "cred_doctor_failed"
+        no_doctor = (
+            OK_STDOUT
+            + "__BRIDGE_CRED_INSTALL__ "
+            + json.dumps({"state": "installed", "rc": 0}, sort_keys=True)
+            + "\n__BRIDGE_CRED_READINESS__ "
+            + json.dumps({"mode": "capability", "ready": True}, sort_keys=True)
+            + "\n"
+        )
+        assert mgr._verify_bridge_refresh_stdout(no_doctor) == ""
+        assert mgr._verify_bridge_refresh_stdout("") == ""
+    finally:
+        mgr.shutdown()
+
+
+def test_bootstrap_rc_nonzero_carries_redacted_doctor_output(
+    tmp_path: Path, clean_capability_env, caplog
+):
+    fake_token = CRED_ENV["BRIDGE_CRED_TOKEN"]
+    detail = DOCTOR_ENV_FAIL + " token=" + fake_token
+    rt = FakeRuntime()
+    health = [None]
+    mgr, store = _make_mgr(
+        tmp_path, rt, capability=True, serve_health=lambda name: health[0]
+    )
+    try:
+        rec = mgr.create("primary", async_=False)
+        health[0] = _capable_doc(rec)
+        rt.bootstrap_stdout = _boot_stdout_with_doctor(
+            _doctor_failure_marker(detail)
+        )
+        rt.bootstrap_rc = 1
+        mgr.cfg.bridge_sha256 = NEW_SHA
+
+        with caplog.at_level("WARNING", logger=el.logger.name):
+            assert mgr._maybe_refresh_bridge(mgr.get(rec["id"]), time.time() + 1000) is True
+
+        out = mgr.get(rec["id"])
+        err = out["bridge_refresh_error"]
+        logs = "\n".join(r.getMessage() for r in caplog.records)
+        assert "bootstrap_rc=1" in err
+        assert DOCTOR_ENV_FAIL in err
+        assert fake_token not in err
+        assert fake_token not in logs
+        assert DOCTOR_ENV_FAIL in logs
+    finally:
+        mgr.shutdown()
+
+
+def test_bridge_policy_bootstrap_rc_nonzero_carries_doctor_output(
+    tmp_path: Path, clean_capability_env, caplog
+):
+    rt = FakeRuntime()
+    health = [None]
+    mgr, store = _make_mgr(
+        tmp_path, rt, capability=True, serve_health=lambda name: health[0]
+    )
+    try:
+        rec = mgr.create("primary", async_=False)
+        health[0] = _capable_doc(rec)
+        rt.bootstrap_stdout = _boot_stdout_with_doctor(_doctor_failure_marker())
+        rt.bootstrap_rc = 1
+        mgr.cfg.bridge_sha256 = NEW_SHA
+        mgr.cfg.bootstrap_blocking = True
+        mgr.cfg.blocking_maintenance_policy = "bridge"
+
+        with caplog.at_level("WARNING", logger=el.logger.name):
+            assert mgr._maybe_refresh_bridge(mgr.get(rec["id"]), time.time() + 1000) is True
+
+        out = mgr.get(rec["id"])
+        err = out["bridge_refresh_error"]
+        logs = "\n".join(r.getMessage() for r in caplog.records)
+        assert "bootstrap_rc=1" in err
+        assert DOCTOR_ENV_FAIL in err
+        assert DOCTOR_ENV_FAIL in logs
+    finally:
+        mgr.shutdown()
