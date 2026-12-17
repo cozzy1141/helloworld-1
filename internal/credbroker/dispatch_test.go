@@ -191,6 +191,39 @@ func TestDispatchExpiryAndRenewCap(t *testing.T) {
 	}
 }
 
+func TestVerifyDispatchChecksLiveBinding(t *testing.T) {
+	client, store, _, _ := newDispatchHarness(t)
+	ctx := context.Background()
+	spec := dispatchSpec()
+	h, err := client.Issue(ctx, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.VerifyDispatch(ctx, h, spec); err != nil {
+		t.Fatalf("verify fresh capability: %v", err)
+	}
+	wrong := spec
+	wrong.Repo = "owner/other"
+	if err := client.VerifyDispatch(ctx, h, wrong); !isDenialCode(err, CodeRepoNotAllowed) {
+		t.Fatalf("verify wrong repository: %v", err)
+	}
+	store.SetClock(func() time.Time { return h.ExpiresAt.Add(time.Second) })
+	if err := client.VerifyDispatch(ctx, h, spec); !isClientCode(err, CodeTokenExpired) {
+		t.Fatalf("verify broker-expired capability: %v", err)
+	}
+	store.SetClock(time.Now)
+	// Revoke through the broker, leaving the runner's candidate metadata intact.
+	if err := client.Revoke(h.Token, "test-lease-end"); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.CheckBinding(spec); err != nil {
+		t.Fatalf("local coordinates should still look valid: %v", err)
+	}
+	if err := client.VerifyDispatch(ctx, h, spec); !isClientCode(err, CodeTokenRevoked) {
+		t.Fatalf("verify broker-revoked capability: %v", err)
+	}
+}
+
 func TestDispatchDeclarationRestrictions(t *testing.T) {
 	base := dispatchSpec()
 	cases := map[string]func(*DispatchSpec){

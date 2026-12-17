@@ -276,8 +276,11 @@ func (h *DispatchHandle) CheckBinding(spec DispatchSpec) error {
 	if closed {
 		return &Denial{Code: CodeTokenRevoked, Hint: "dispatch capability has been settled"}
 	}
-	now := time.Now()
-	if !now.Before(h.ExpiresAt) || !now.Before(h.MaxExpiresAt) || h.ExpiresAt.After(h.MaxExpiresAt) {
+	return checkDispatchExpiry(h.ExpiresAt, h.MaxExpiresAt)
+}
+
+func checkDispatchExpiry(expiresAt, maxExpiresAt time.Time) error {
+	if !time.Now().Before(expiresAt) || expiresAt.After(maxExpiresAt) {
 		return &Denial{Code: CodeTokenExpired, Hint: "dispatch capability has no usable expiry window"}
 	}
 	return nil

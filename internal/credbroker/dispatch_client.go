@@ -15,7 +15,7 @@ import (
 
 // AdminClient is the acp-remote side of the dispatch-time issuance wiring. It
 // talks to the broker's 0600 unix socket only; no capability is ever minted
-// over TCP. The client is intentionally small: issue, renew, revoke.
+// over TCP. It issues, inspects, renews and revokes dispatch capabilities.
 type AdminClient struct {
 	socket string
 	base   string // "http://unix" in production (transport dials the socket)
@@ -55,6 +55,10 @@ func (c *AdminClient) endpoint(path string) string {
 }
 
 func (c *AdminClient) post(ctx context.Context, path string, in, out any) error {
+	return c.request(ctx, http.MethodPost, path, "", in, out)
+}
+
+func (c *AdminClient) request(ctx context.Context, method, path, bearer string, in, out any) error {
 	if c == nil || strings.TrimSpace(c.socket) == "" {
 		return fmt.Errorf("cred-dispatch: admin socket is not configured")
 	}
@@ -63,15 +67,24 @@ func (c *AdminClient) post(ctx context.Context, path string, in, out any) error 
 	if err := checkUnixSocketPath(c.socket); err != nil {
 		return fmt.Errorf("cred-dispatch: %w", err)
 	}
-	raw, err := json.Marshal(in)
-	if err != nil {
-		return fmt.Errorf("cred-dispatch: marshal request: %w", err)
+	var payload io.Reader
+	if in != nil {
+		raw, err := json.Marshal(in)
+		if err != nil {
+			return fmt.Errorf("cred-dispatch: marshal request: %w", err)
+		}
+		payload = bytes.NewReader(raw)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint(path), bytes.NewReader(raw))
+	req, err := http.NewRequestWithContext(ctx, method, c.endpoint(path), payload)
 	if err != nil {
 		return fmt.Errorf("cred-dispatch: build request: %w", err)
 	}
-	req.Header.Set("Content-Type", "application/json")
+	if in != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
 	resp, err := c.hc.Do(req)
 	if err != nil {
 		return fmt.Errorf("cred-dispatch: admin socket: %w", err)
@@ -186,6 +199,30 @@ func (c *AdminClient) DeriveFromLease(ctx context.Context, parentToken string, s
 		return c.renewLease(ctx, resp.Token, resp.Lease, resp.Lane, ttl)
 	}
 	return h, nil
+}
+
+// VerifyDispatch checks both local coordinates and the current broker record:
+// a valid local expiry cannot detect revocation or lease end during handoff.
+func (c *AdminClient) VerifyDispatch(ctx context.Context, h *DispatchHandle, spec DispatchSpec) error {
+	if err := h.CheckBinding(spec); err != nil {
+		return err
+	}
+	want, err := spec.binding()
+	if err != nil {
+		return err
+	}
+	var resp capabilitySelfResponse
+	if err := c.request(ctx, http.MethodGet, "/v1/capability/self", h.Token, nil, &resp); err != nil {
+		return err
+	}
+	if resp.ID != h.ID || resp.Status != StatusActive {
+		return fmt.Errorf("cred-dispatch: broker did not verify the active capability")
+	}
+	got := capabilityBinding{Repo: resp.Repo, Lane: resp.Lane, Lease: resp.Lease, Backend: resp.Backend, Kind: resp.Kind}
+	if err := got.check(want, false); err != nil {
+		return err
+	}
+	return checkDispatchExpiry(resp.ExpiresAt, resp.MaxExpiresAt)
 }
 
 // maxLeaseRenewTooSoonRetries bounds how many broker-advertised too-soon

@@ -189,6 +189,9 @@ func (s *Server) AdminHandler() http.Handler {
 		_, _ = w.Write([]byte(`{"ok":true}` + "\n"))
 	})
 	mux.HandleFunc("/v1/capability", s.handleIssue)
+	// The runner verifies fresh handoffs locally through the admin socket.
+	// This is the same token-authenticated inspection as on the data plane.
+	mux.HandleFunc("/v1/capability/self", s.handleCapabilitySelf)
 	mux.HandleFunc("/v1/capability/renew", s.handleRenew)
 	mux.HandleFunc("/v1/capability/revoke", s.handleRevoke)
 	mux.HandleFunc("/v1/capability/list", s.handleList)
