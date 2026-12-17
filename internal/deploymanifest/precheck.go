@@ -14,7 +14,7 @@ type State string
 const (
 	PASS    State = "PASS"
 	FAIL    State = "FAIL"
-	UNKNOWN State = "UNKNOWN"
+	UNKNOWN State = UnknownValue
 )
 
 // Check is one component or config key comparison in a precheck report.
@@ -107,6 +107,18 @@ func checkComponent(observeDir, name string, expected Component) Check {
 		return check
 	}
 	check.Actual = fmt.Sprintf("%s@%s", actualVersion, actualSHA)
+	if wantVersion == UnknownValue || expected.SHA256 == UnknownValue {
+		check.State = UNKNOWN
+		var reasons []string
+		if wantVersion == UnknownValue {
+			reasons = append(reasons, "expected version/tag UNKNOWN")
+		}
+		if expected.SHA256 == UnknownValue {
+			reasons = append(reasons, "expected sha256 UNKNOWN")
+		}
+		check.Reason = strings.Join(reasons, "; ")
+		return check
+	}
 	if actualVersion != wantVersion && actualSHA != expected.SHA256 {
 		check.State = FAIL
 		check.Reason = "version/tag and sha256 mismatch"
@@ -160,6 +172,19 @@ func checkConfig(observeDir string, expectedKeys []ConfigKey, getenv func(string
 			Name:     "config:" + k.Name,
 			Kind:     "config",
 			Expected: k.Source + "#" + k.Hash,
+		}
+		if k.Source == UnknownValue || k.Hash == UnknownValue {
+			check.State = UNKNOWN
+			var reasons []string
+			if k.Source == UnknownValue {
+				reasons = append(reasons, "expected source UNKNOWN")
+			}
+			if k.Hash == UnknownValue {
+				reasons = append(reasons, "expected hash UNKNOWN")
+			}
+			check.Reason = strings.Join(reasons, "; ")
+			checks = append(checks, check)
+			continue
 		}
 		cur, ok := current[k.Name]
 		if !ok {

@@ -198,6 +198,14 @@ func TestSchemaRejectsOldAndBadJSON(t *testing.T) {
 		{"bad sha256", mutateJSON(t, valid, func(m map[string]any) {
 			m["components"].(map[string]any)["lease_bin"].(map[string]any)["sha256"] = "abc"
 		})},
+		{"empty sha256", mutateJSON(t, valid, func(m map[string]any) {
+			m["components"].(map[string]any)["lease_bin"].(map[string]any)["sha256"] = ""
+		})},
+		{"bad config hash", mutateJSON(t, valid, func(m map[string]any) {
+			cfg := m["config"].(map[string]any)
+			keys := cfg["keys"].([]any)
+			keys[0].(map[string]any)["hash"] = "abc"
+		})},
 		{"old shape no rollback", mutateJSON(t, valid, func(m map[string]any) { delete(m, "rollback") })},
 		{"missing known_good field", mutateJSON(t, valid, func(m map[string]any) { delete(m, "known_good") })},
 		{"truncated json", string(validRaw[:len(validRaw)/2])},
@@ -456,5 +464,58 @@ func TestBuildUsesCurrentTimestampWhenOmitted(t *testing.T) {
 	}
 	if ts.Before(before) || ts.After(time.Now().UTC().Add(2*time.Second)) {
 		t.Fatalf("created_at out of range: %s", m.CreatedAt)
+	}
+}
+
+func TestSchemaAcceptsUnknownAndPrecheckParks(t *testing.T) {
+	f := newFixture(t)
+	path, m := f.build(t)
+	unknown := deploymanifest.UnknownValue
+	m.Components.BridgeImage = deploymanifest.Component{Tag: unknown, SHA256: unknown}
+	m.Components.AcpRemote = deploymanifest.Component{Version: unknown, SHA256: unknown}
+	m.Components.LeaseBin = deploymanifest.Component{Version: unknown, SHA256: unknown}
+	m.Components.LocalBin = deploymanifest.Component{Version: unknown, SHA256: unknown}
+	m.Components.ColabHarness = deploymanifest.Component{Tag: unknown, SHA256: unknown}
+	for i := range m.Config.Keys {
+		m.Config.Keys[i].Source = unknown
+		m.Config.Keys[i].Hash = unknown
+	}
+	if err := deploymanifest.Validate(m); err != nil {
+		t.Fatalf("schema must accept UNKNOWN: %v", err)
+	}
+	if err := deploymanifest.WriteFile(path, m); err != nil {
+		t.Fatalf("WriteFile with UNKNOWN: %v", err)
+	}
+	if _, err := deploymanifest.ReadFile(path); err != nil {
+		t.Fatalf("ReadFile with UNKNOWN: %v", err)
+	}
+
+	r, err := deploymanifest.Precheck(path, f.obs, f.env())
+	if err != nil {
+		t.Fatalf("Precheck: %v", err)
+	}
+	if r.Status != deploymanifest.UNKNOWN {
+		t.Fatalf("UNKNOWN expected values must park at UNKNOWN, got %s: %+v", r.Status, r.Checks)
+	}
+	for _, name := range []string{
+		"bridge_image", "acp_remote", "lease_bin", "local_bin", "colab_harness",
+		"config:BRIDGE_TOKEN", "config:BRIDGE_MODE",
+	} {
+		if c, ok := hasCheck(r, name, deploymanifest.UNKNOWN); !ok {
+			t.Fatalf("%s must be UNKNOWN (parked, not FAIL/PASS): %+v", name, c)
+		}
+	}
+
+	var stdout, stderr bytes.Buffer
+	if code := deploymanifest.Run([]string{"validate", "--manifest", path}, &stdout, &stderr); code != 0 {
+		t.Fatalf("validate UNKNOWN exit=%d out=%s err=%s", code, stdout.String(), stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := deploymanifest.Run([]string{"precheck", "--manifest", path, "--observe-dir", f.obs}, &stdout, &stderr); code != 2 {
+		t.Fatalf("precheck UNKNOWN exit=%d out=%s err=%s", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "PRECHECK UNKNOWN") {
+		t.Fatalf("precheck output must show tri-state UNKNOWN: %s", stdout.String())
 	}
 }

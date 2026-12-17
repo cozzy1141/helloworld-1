@@ -23,6 +23,11 @@ import (
 
 const SchemaVersion = 1
 
+// UnknownValue marks a manifest field that could not be observed. The schema
+// accepts it, but precheck always grades it UNKNOWN: parked, with no advance
+// and no rollback.
+const UnknownValue = "UNKNOWN"
+
 var (
 	sha256Re = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	// Manifest files are tiny. Reject oversized input instead of reading it all.
@@ -126,8 +131,8 @@ func Validate(m *Manifest) error {
 		if strings.TrimSpace(k.Source) == "" {
 			return fmt.Errorf("config key %q: source is required", k.Name)
 		}
-		if !sha256Re.MatchString(k.Hash) {
-			return fmt.Errorf("config key %q: hash must be 64 lowercase hex characters", k.Name)
+		if !hashOrUnknown(k.Hash) {
+			return fmt.Errorf("config key %q: hash must be 64 lowercase hex characters or UNKNOWN", k.Name)
 		}
 		if seen[k.Name] {
 			return fmt.Errorf("config key %q duplicated", k.Name)
@@ -137,9 +142,13 @@ func Validate(m *Manifest) error {
 	return nil
 }
 
+func hashOrUnknown(value string) bool {
+	return value == UnknownValue || sha256Re.MatchString(value)
+}
+
 func validateComponent(name string, c Component) error {
-	if !sha256Re.MatchString(c.SHA256) {
-		return fmt.Errorf("component %s: sha256 must be 64 lowercase hex characters", name)
+	if !hashOrUnknown(c.SHA256) {
+		return fmt.Errorf("component %s: sha256 must be 64 lowercase hex characters or UNKNOWN", name)
 	}
 	if isTagComponent(name) {
 		if strings.TrimSpace(c.Tag) == "" {
