@@ -61,7 +61,10 @@ bridge cred doctor [-json] [-strict] [-capability-only] [-no-broker] [-require-v
 
 * shim 写法与 git/bootstap 里既有的 `!cred-git-helper` 完全兼容，
   所以**现有 colab 模板不用改**就指向了可用的实现。
-* `bridge cred install` 幂等、只写 0755 脚本、不写任何凭据材料、不改 git config；
+* `bridge cred install` 幂等、只写 0755 脚本、不写任何凭据材料；
+  未设置 `BRIDGE_CRED_URL` 时不改 git config，设置后同时在全局 gitconfig 写入
+  `credential.helper = !cred-git-helper` 与 broker `insteadOf` 重写
+  （`InstallBrokerRemoteRewrite`，覆盖 GitHub HTTPS/SSH 与 CNB）。
   目标位置已存在**真实**二进制时拒绝覆盖（除非 `-force`）。
 * git helper 的约定不变：只读 `BRIDGE_CRED_TOKEN`，`store`/`erase` 不落盘，
   没 token 时静默返回（git 会 fail-closed 而不是弹交互提示）。

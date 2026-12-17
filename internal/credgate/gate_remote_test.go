@@ -1,12 +1,15 @@
 package credgate
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/stickland1101/bridge/internal/credtools"
 )
 
 // CRED-HELPER-CBT-2248: spawn gate / refresh-lane must install the
@@ -213,6 +216,48 @@ func TestRefreshRepairsAllGitConfigStates(t *testing.T) {
 				t.Fatalf("insteadOf = %v", got)
 			}
 		})
+	}
+}
+
+func TestInstallWrittenRewriteMatchesRefreshProof(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("requires git")
+	}
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	gitconfig := filepath.Join(home, ".gitconfig")
+	bridge := filepath.Join(root, "bridge")
+	if err := os.WriteFile(bridge, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const broker = "https://code.stickland.top/v1/cred"
+	t.Setenv("HOME", home)
+	t.Setenv("GIT_CONFIG_GLOBAL", gitconfig)
+	t.Setenv("BRIDGE_CRED_URL", broker)
+	var out, errOut bytes.Buffer
+	if code := credtools.RunInstall([]string{"-bridge", bridge, "-dir", filepath.Join(root, "bin")}, &out, &errOut); code != 0 {
+		t.Fatalf("cred install = %d stdout=%q stderr=%q", code, out.String(), errOut.String())
+	}
+
+	// Refresh/bootstrap must observe the exact rewrite install wrote and emit
+	// the broker-specific proof acp-remote dispatch validates.
+	g, _, _ := newFakeGate(t, "installed")
+	g.cfg.GitConfigPaths = []string{gitconfig}
+	g.cfg.BrokerURL = broker
+	g.cfg.RewriteGitConfig = rewriteGitConfigCapability
+	g.cfg.RewriteGitRemote = nil
+	audit, err := g.RefreshLocal(context.Background())
+	if err != nil {
+		t.Fatalf("refresh after install: %v audit=%+v", err, audit)
+	}
+	if !audit.GitRemoteRewriteOK || audit.GitRemoteRewrite != 1 || audit.GitRewriteProof != BrokerRewriteProof(broker) {
+		t.Fatalf("proof mismatch after install: audit=%+v want=%q", audit, BrokerRewriteProof(broker))
+	}
+	if _, ok := credtools.BrokerRemotePrefix(broker); !ok {
+		t.Fatal("install broker prefix became invalid")
 	}
 }
 

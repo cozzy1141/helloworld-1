@@ -14,8 +14,11 @@
 //	#!/bin/sh
 //	exec '/usr/local/bin/bridge' cred git-helper "$@"
 //
-// It writes no credential material, never edits git config (the bootstrap does
-// that, and `bridge cred doctor` checks it) and is idempotent.
+// It writes no credential material. Without BRIDGE_CRED_URL it leaves git
+// config untouched (the historical behavior); when BRIDGE_CRED_URL is set it
+// also points the global git config at the capability helper and installs the
+// broker insteadOf rewrite via InstallBrokerRemoteRewrite, so a clean HOME is
+// ready for capability-only git after one `bridge cred install`.
 package credtools
 
 import (
@@ -23,6 +26,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -115,6 +119,31 @@ func InstallShims(bridgePath, dir string, overwrite bool) ([]string, error) {
 
 // RunInstall is the CLI entry point for `bridge cred install`.
 func RunInstall(args []string, stdout, stderr io.Writer) int {
+	return runInstall(args, os.LookupEnv, os.Getenv, stdout, stderr)
+}
+
+// installGitConfigPath resolves the global gitconfig Git will read for the
+// current HOME, matching credgate.gitConfigForEnv. GIT_CONFIG_GLOBAL set to an
+// empty or relative value disables the normal global lookup, so there is no
+// safe path to repair.
+func installGitConfigPath(lookup func(string) (string, bool)) string {
+	if p, set := lookup("GIT_CONFIG_GLOBAL"); set {
+		if filepath.IsAbs(p) {
+			return p
+		}
+		return ""
+	}
+	home, _ := lookup("HOME")
+	if home == "" && runtime.GOOS == "windows" {
+		home, _ = lookup("USERPROFILE")
+	}
+	if filepath.IsAbs(home) {
+		return filepath.Join(home, ".gitconfig")
+	}
+	return ""
+}
+
+func runInstall(args []string, lookup func(string) (string, bool), getenv func(string) string, stdout, stderr io.Writer) int {
 	dir := DefaultInstallDir
 	bridgePath := ""
 	overwrite := false
@@ -152,6 +181,19 @@ func RunInstall(args []string, stdout, stderr io.Writer) int {
 		}
 		bridgePath = exe
 	}
+	brokerURL := strings.TrimSpace(getenv(EnvCredURL))
+	gitConfigPath := ""
+	if brokerURL != "" {
+		if _, ok := BrokerRemotePrefix(brokerURL); !ok {
+			fmt.Fprintln(stderr, "cred install: invalid BRIDGE_CRED_URL for broker git remote rewrite")
+			return 1
+		}
+		gitConfigPath = installGitConfigPath(lookup)
+		if gitConfigPath == "" {
+			fmt.Fprintln(stderr, "cred install: BRIDGE_CRED_URL is set but no absolute global git config path is available")
+			return 1
+		}
+	}
 	wrote, err := InstallShims(bridgePath, dir, overwrite)
 	for _, p := range wrote {
 		fmt.Fprintf(stdout, "installed %s\n", p)
@@ -159,6 +201,16 @@ func RunInstall(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintf(stderr, "cred install: %v\n", err)
 		return 1
+	}
+	if brokerURL != "" {
+		if err := InstallCredentialHelperRewrite(gitConfigPath); err != nil {
+			fmt.Fprintf(stderr, "cred install: %v\n", err)
+			return 1
+		}
+		if err := InstallBrokerRemoteRewrite(gitConfigPath, brokerURL); err != nil {
+			fmt.Fprintf(stderr, "cred install: %v\n", err)
+			return 1
+		}
 	}
 	if len(wrote) == 0 {
 		fmt.Fprintf(stdout, "cred install: %s already current\n", dir)
@@ -281,5 +333,7 @@ const installUsage = `usage: bridge cred install [-dir /usr/local/bin] [-bridge 
 
   Writes cred-git-helper and cred-lease shims that exec this bridge binary,
   so a lane that only ever received ` + "`bridge`" + ` has the whole credential
-  plane. Writes no credential material and does not touch git config.
+  plane. Writes no credential material. When BRIDGE_CRED_URL is set, also
+  configures credential.helper and the broker insteadOf remote rewrite in
+  the global gitconfig; without it, git config is left untouched.
 `
