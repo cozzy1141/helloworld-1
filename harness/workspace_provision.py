@@ -29,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -50,6 +51,44 @@ DEFAULT_DEPTH = 1
 DEFAULT_TIMEOUT_S = 300
 ERROR_TEXT_LIMIT = 300
 MARKER = "__BRIDGE_WORKSPACE_PROVISION__"
+
+#: bridge cred-broker 七值（与 harness/gitcred_capability.py 同源）。provisioning
+#: 内嵌进租约 bootstrap，不能依赖控制面模块，故这里保留同一份最小解析/续期。
+CAPABILITY_KEYS = (
+    "BRIDGE_CRED_URL",
+    "BRIDGE_CRED_TOKEN",
+    "BRIDGE_CRED_EXPIRES",
+    "BRIDGE_CRED_MAX_EXPIRES",
+    "BRIDGE_CRED_ID",
+    "BRIDGE_CRED_LANE",
+    "BRIDGE_CRED_LEASE",
+)
+LEASE_ENV_FILE_ENV = "BRIDGE_CRED_LEASE_ENV_FILE"
+LEASE_ENV_DEFAULT_PATHS = (
+    "/home/colab/.local/state/bridge/cred-broker/lane.env",
+    "/home/collin/.local/state/bridge/cred-broker/lane.env",
+)
+ADMIN_SOCKET_ENV = "BRIDGE_CRED_ADMIN_SOCKET"
+ADMIN_SOCKET_DEFAULT_PATHS = (
+    "/home/colab/.local/state/bridge/cred-broker/admin.sock",
+    "/home/collin/.local/state/bridge/cred-broker/admin.sock",
+)
+ADMIN_SOCKET_CANDIDATES = ADMIN_SOCKET_DEFAULT_PATHS
+BRIDGE_BIN_CANDIDATES = (
+    "/opt/bridge-bin/bridge",
+    "/usr/local/bin/bridge",
+)
+DECLARATION_SPEC_ENVS = ("BRIDGE_CRED_DECLARATION_FILE", "BRIDGE_CRED_LEASE_SPEC")
+DECLARATION_SPEC_DEFAULT_PATHS = (
+    "/home/colab/.config/bridge/cred-lease.json",
+    "/home/collin/.config/bridge/cred-lease.json",
+)
+LEASE_SPEC_DEFAULT_PATHS = DECLARATION_SPEC_DEFAULT_PATHS
+CAPABILITY_HELPER = "!cred-git-helper"
+CAPABILITY_HELPER_PATH = "/usr/local/bin/cred-git-helper"
+CAPABILITY_ENV_FILE = "COLAB_LEASE_GITCRED_CAPABILITY"
+CAPABILITY_RENEW_MARGIN_S = 300.0
+CAPABILITY_CLI_TIMEOUT_S = 45
 
 _SECRET_PATTERNS = (
     # URL userinfo: https://user:pass@host -> https://[REDACTED]@host
@@ -88,6 +127,382 @@ def _default_env(env: dict[str, str] | None = None) -> dict[str, str]:
     # 禁止交互式用户名/密码提示；保留既有 credential.helper / insteadOf / HOME。
     out["GIT_TERMINAL_PROMPT"] = "0"
     return out
+
+
+def _parse_iso_time(raw: Any) -> datetime | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _parse_lane_env_text(text: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for raw_line in str(text or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].lstrip()
+        key, sep, value = line.partition("=")
+        key = key.strip()
+        if not sep or key not in CAPABILITY_KEYS:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        if value:
+            out[key] = value
+    return out
+
+
+def _read_lane_env(env: dict[str, str]) -> dict[str, str]:
+    raw = env.get(LEASE_ENV_FILE_ENV)
+    if raw is None and env is not os.environ:
+        raw = os.environ.get(LEASE_ENV_FILE_ENV)
+    if raw is not None and str(raw).strip():
+        candidates = [str(raw).strip()]
+    else:
+        candidates = list(LEASE_ENV_DEFAULT_PATHS)
+    for path_str in candidates:
+        try:
+            path = Path(path_str).expanduser()
+            return _parse_lane_env_text(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError):
+            continue
+    return {}
+
+
+def _select_capability_pairs(env: dict[str, str]) -> tuple[dict[str, str] | None, dict[str, Any]]:
+    proc = {k: str(env.get(k) or "").strip() for k in CAPABILITY_KEYS}
+    loaded = _read_lane_env(env)
+    any_present = any(proc.values()) or bool(loaded)
+    if not any_present:
+        return None, {"active": False}
+    pairs = dict(proc)
+    if any(not pairs[k] for k in CAPABILITY_KEYS):
+        merged = dict(loaded)
+        for key in CAPABILITY_KEYS:
+            if proc[key]:
+                merged[key] = proc[key]
+        pairs = merged
+    else:
+        loaded_complete = all(str(loaded.get(k) or "").strip() for k in CAPABILITY_KEYS)
+        if loaded_complete:
+            loaded_exp = _parse_iso_time(loaded.get("BRIDGE_CRED_EXPIRES"))
+            proc_exp = _parse_iso_time(proc.get("BRIDGE_CRED_EXPIRES"))
+            if loaded_exp and proc_exp and loaded_exp > proc_exp:
+                pairs = {k: str(loaded.get(k) or "").strip() for k in CAPABILITY_KEYS}
+    missing = [k for k in CAPABILITY_KEYS if not str(pairs.get(k) or "").strip()]
+    if missing:
+        return None, {"active": True, "keys": 0, "missing": missing}
+    return {k: str(pairs[k]) for k in CAPABILITY_KEYS}, {"active": True, "keys": 7}
+
+
+def _capability_freshness(
+    pairs: dict[str, str], *, now: float | None = None, margin_s: float = CAPABILITY_RENEW_MARGIN_S
+) -> str:
+    expires = _parse_iso_time(pairs.get("BRIDGE_CRED_EXPIRES"))
+    if expires is None:
+        return "expired"
+    current = datetime.fromtimestamp(
+        time.time() if now is None else float(now), tz=timezone.utc
+    )
+    if current >= expires:
+        return "expired"
+    if expires - current <= timedelta(seconds=max(0.0, float(margin_s))):
+        return "near_expiry"
+    return "fresh"
+
+
+def _which_in_env(name: str, env: dict[str, str]) -> str:
+    path = env.get("PATH") or os.environ.get("PATH") or ""
+    try:
+        return shutil.which(name, path=path) or ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _resolve_bridge_bin(env: dict[str, str], bridge_bin: str = "") -> str:
+    candidates: list[str] = []
+    explicit = str(
+        bridge_bin or env.get("BRIDGE_BIN") or env.get("BRIDGE_BIN_PATH") or ""
+    ).strip()
+    if explicit:
+        candidates.append(explicit)
+    candidates.append("/opt/bridge-bin/bridge")
+    found = _which_in_env("bridge", env)
+    if found:
+        candidates.append(found)
+    candidates.append("/usr/local/bin/bridge")
+    for item in candidates:
+        if item and os.path.isfile(item):
+            return item
+    if explicit:
+        return explicit
+    for item in BRIDGE_BIN_CANDIDATES:
+        if item:
+            return item
+    return "bridge"
+
+
+def _resolve_admin_socket(env: dict[str, str]) -> str:
+    raw = env.get(ADMIN_SOCKET_ENV)
+    if raw is None and env is not os.environ:
+        raw = os.environ.get(ADMIN_SOCKET_ENV)
+    candidates: list[str] = []
+    if raw is not None and str(raw).strip():
+        candidates.append(str(Path(str(raw).strip()).expanduser()))
+    for path in ADMIN_SOCKET_DEFAULT_PATHS:
+        if path and path not in candidates:
+            candidates.append(str(path))
+    for item in candidates:
+        try:
+            if os.path.exists(item):
+                return item
+        except OSError:
+            continue
+    return ""
+
+
+def _resolve_declaration_spec(env: dict[str, str]) -> Path | None:
+    for key in DECLARATION_SPEC_ENVS:
+        raw = str(env.get(key) or "").strip()
+        if raw:
+            path = Path(raw).expanduser()
+            return path if path.is_file() else None
+    for raw in DECLARATION_SPEC_DEFAULT_PATHS:
+        path = Path(str(raw)).expanduser()
+        if path.is_file():
+            return path
+    return None
+
+
+def _parse_capability_json(stdout: str) -> dict[str, Any] | None:
+    for raw_line in reversed(str(stdout or "").splitlines()):
+        line = raw_line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            data = json.loads(line)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(data, dict) and (
+            "expires_at" in data or "expires" in data or "max_expires_at" in data
+        ):
+            return data
+    return None
+
+
+def _parse_print_env(stdout: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for raw_line in str(stdout or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("{") or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].lstrip()
+        key, sep, value = line.partition("=")
+        key = key.strip()
+        if not sep or key not in CAPABILITY_KEYS:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        if value:
+            out[key] = value
+    return out
+
+
+def _run_capability_cli(
+    argv: list[str], env: dict[str, str]
+) -> tuple[int, str, str] | None:
+    try:
+        proc = subprocess.run(
+            argv,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=CAPABILITY_CLI_TIMEOUT_S,
+            check=False,
+        )
+        return int(proc.returncode), proc.stdout or "", proc.stderr or ""
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _refresh_capability_env(
+    pairs: dict[str, str], env: dict[str, str]
+) -> tuple[dict[str, str] | None, str, str]:
+    """过期/临期时复用既有 bridge cred lease renew/bootstrap 刷新七值。
+
+    仅返回脱敏 reason；token 只经子进程 env 传递，不进 argv/结果/证据。
+    """
+    bridge = _resolve_bridge_bin(env)
+    child = dict(env)
+    child.update(pairs)
+    if "BRIDGE_CRED_LEASE_BOOTSTRAP" not in child:
+        child["BRIDGE_CRED_LEASE_BOOTSTRAP"] = "1"
+    socket_path = _resolve_admin_socket(child)
+    if socket_path and not str(child.get(ADMIN_SOCKET_ENV) or "").strip():
+        child[ADMIN_SOCKET_ENV] = socket_path
+    lease = str(pairs.get("BRIDGE_CRED_LEASE") or "").strip()
+    lane = str(pairs.get("BRIDGE_CRED_LANE") or "").strip()
+    renew_argv = [
+        bridge, "cred", "lease", "renew", "-lease", lease, "-lane", lane,
+    ]
+    if socket_path:
+        renew_argv += ["-socket", socket_path]
+    renew_reason = "renew_skipped"
+    if lease and lane:
+        res = _run_capability_cli(renew_argv, child)
+        if res is None:
+            renew_reason = "bridge_cli_error"
+        else:
+            rc, out, err = res
+            if rc == 0:
+                data = _parse_capability_json(out)
+                if data is not None:
+                    updated = dict(pairs)
+                    expires = str(data.get("expires_at") or data.get("expires") or "").strip()
+                    if expires:
+                        updated["BRIDGE_CRED_EXPIRES"] = expires
+                    max_expires = str(
+                        data.get("max_expires_at") or data.get("max_expires") or ""
+                    ).strip()
+                    if max_expires:
+                        updated["BRIDGE_CRED_MAX_EXPIRES"] = max_expires
+                    cap_id = str(data.get("capability_id") or data.get("id") or "").strip()
+                    if cap_id:
+                        updated["BRIDGE_CRED_ID"] = cap_id
+                    token = str(data.get("token") or "").strip()
+                    if token:
+                        updated["BRIDGE_CRED_TOKEN"] = token
+                    url = str(data.get("url") or "").strip()
+                    if url:
+                        updated["BRIDGE_CRED_URL"] = url
+                    if _capability_freshness(updated) == "fresh":
+                        return updated, "renew", ""
+                    renew_reason = "renew_not_fresh"
+                else:
+                    renew_reason = "renew_missing_expires"
+            else:
+                renew_reason = "renew_rc=%s:%s" % (
+                    rc, sanitize_text(err or out or "", 160).strip()
+                )
+    spec = _resolve_declaration_spec(child)
+    if spec is not None:
+        bootstrap_argv = [
+            bridge,
+            "cred",
+            "lease",
+            "bootstrap",
+            "-spec",
+            str(spec),
+            "-broker-url",
+            str(pairs.get("BRIDGE_CRED_URL") or ""),
+        ]
+        if socket_path:
+            bootstrap_argv += ["-socket", socket_path]
+        bootstrap_argv.append("-print-env")
+        res = _run_capability_cli(bootstrap_argv, child)
+        if res is not None:
+            rc, out, err = res
+            if rc == 0:
+                new_pairs = _parse_print_env(out)
+                if all(str(new_pairs.get(k) or "").strip() for k in CAPABILITY_KEYS):
+                    if _capability_freshness(new_pairs) == "fresh":
+                        return new_pairs, "bootstrap", ""
+                return None, "", "bootstrap_incomplete_or_stale"
+            return None, "", "bootstrap_rc=%s:%s" % (
+                rc, sanitize_text(err or out or "", 160).strip()
+            )
+        return None, "", "bootstrap_cli_error"
+    return None, "", renew_reason + ";declaration_file_missing"
+
+
+def _prepare_capability_env(
+    env: dict[str, str]
+) -> tuple[dict[str, str], dict[str, Any]]:
+    """为 clone 准备 fresh capability 七值 + 独立于 HOME .gitconfig 的 helper。
+
+    读取 lane.env（比进程 env 新则采用）→ 过期/临期走 renew/bootstrap →
+    把七值放进 clone 子进程 env → 通过 GIT_CONFIG_COUNT 追加
+    credential.helper=!cred-git-helper 与 broker insteadOf。返回元数据只含
+    键数/动作/状态/路径，不含任何凭据值。
+    """
+    pairs, meta = _select_capability_pairs(env)
+    if pairs is None:
+        return env, meta
+    state = _capability_freshness(pairs)
+    action = "none"
+    refresh_error = ""
+    if state != "fresh":
+        new_pairs, act, reason = _refresh_capability_env(pairs, env)
+        if new_pairs is not None:
+            pairs = new_pairs
+            state = "fresh"
+            action = act
+        else:
+            refresh_error = sanitize_text(reason, 160)
+    run_env = dict(env)
+    run_env.update(pairs)
+    helper = CAPABILITY_HELPER
+    helper_found = _which_in_env("cred-git-helper", run_env)
+    if not helper_found and os.path.isfile(CAPABILITY_HELPER_PATH):
+        helper_found = CAPABILITY_HELPER_PATH
+    helper_dir = os.path.dirname(helper_found) if helper_found else os.path.dirname(CAPABILITY_HELPER_PATH)
+    if not helper_found:
+        helper = CAPABILITY_HELPER
+    path_parts = [p for p in str(run_env.get("PATH") or "").split(os.pathsep) if p]
+    if helper_dir and helper_dir not in path_parts:
+        run_env["PATH"] = os.pathsep.join([helper_dir, *path_parts])
+    socket_path = _resolve_admin_socket(run_env)
+    if socket_path and not str(run_env.get(ADMIN_SOCKET_ENV) or "").strip():
+        run_env[ADMIN_SOCKET_ENV] = socket_path
+    entries = [("credential.helper", helper)]
+    cred_url = str(pairs.get("BRIDGE_CRED_URL") or "").strip().rstrip("/")
+    if (
+        cred_url
+        and "://" in cred_url
+        and "@" not in cred_url.split("://", 1)[1].split("/", 1)[0]
+    ):
+        entries.append(
+            (
+                "url.%s/v1/git/git/github/.insteadOf" % cred_url,
+                "https://github.com/",
+            )
+        )
+    try:
+        cfg_idx = max(0, int(str(run_env.get("GIT_CONFIG_COUNT") or "0")))
+    except (TypeError, ValueError):
+        cfg_idx = 0
+    for key, value in entries:
+        run_env["GIT_CONFIG_KEY_%d" % cfg_idx] = key
+        run_env["GIT_CONFIG_VALUE_%d" % cfg_idx] = value
+        cfg_idx += 1
+    run_env["GIT_CONFIG_COUNT"] = str(cfg_idx)
+    meta.update(
+        {
+            "active": True,
+            "keys": 7,
+            "state": state,
+            "action": action,
+            "helper": helper,
+            "helper_found": bool(helper_found),
+            "helper_path": helper_found,
+            "socket_argv": bool(_resolve_admin_socket(run_env)),
+        }
+    )
+    if refresh_error:
+        meta["refresh_error"] = refresh_error
+    return run_env, meta
 
 
 def _run(
@@ -240,6 +655,7 @@ def provision_workspaces(
         else str(root / DEFAULT_STATE_REL)
     )
     run_env = _default_env(env)
+    run_env, capability_meta = _prepare_capability_env(run_env)
     try:
         depth_i = max(1, int(depth))
     except (TypeError, ValueError):
@@ -261,6 +677,8 @@ def provision_workspaces(
         "depth": depth_i,
         "timestamp": int(time.time()),
     }
+    if capability_meta.get("active"):
+        result["capability"] = capability_meta
     try:
         root.mkdir(parents=True, exist_ok=True)
     except OSError as exc:

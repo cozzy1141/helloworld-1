@@ -6795,6 +6795,16 @@ class LeaseManager:
             if not self._maintenance_request_allowed(lease_id, live):
                 return
             attempted = True
+            # capability 模式：补跑 provisioning 前先把 fresh 七值 + helper
+            # （含 broker insteadOf）重新注入 kernel；否则沿用旧过期 env 或
+            # 缺 helper 会让四仓 clone 永远 auth_or_403，degraded 重试也没意义。
+            if gitcred_capability_enabled(self.cfg):
+                injected = self._inject_gitcred_capability(
+                    lease_id, live, backend_name=name
+                )
+                if not injected:
+                    failure_detail = "gitcred_capability_unavailable"
+                    return
             code = workspace_provision_code(
                 work_root=str(
                     getattr(self.cfg, "workspace_provision_root", "/work") or "/work"
