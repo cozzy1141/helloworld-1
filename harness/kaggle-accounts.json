@@ -10,7 +10,7 @@
     "successor_lead_alert_s": 3600,
     "successor_lead_alert_horizon_s": 18720,
     "successor_lead_handover": true,
-    "stagger_min_push_gap_s": 14400
+    "stagger_min_push_gap_s": 1800
   },
   "accounts": [
     {

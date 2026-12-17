@@ -124,13 +124,16 @@ DEFAULT_SUCCESSOR_LEAD_ALERT_HORIZON_S = SUCCESSOR_LEAD_MIN_S
 #: 且该槽**无会话**时生效（健康租约默认不回收的语义不变：proactive_reclaim 默认
 #: False 时此开关无效，只保留 at_max_concurrent 告警）。
 DEFAULT_SUCCESSOR_LEAD_HANDOVER = True
-#: 5 槽 pushed 强制最小间隔（秒）：2026-12-18 PLAN 对账目标
-#: **提交整形 ≤1 台/4h**，故硬底从 30min 抬到 4h（14400s），连 expiry_override
-#: 也不得在 4h 内连推第二台。相位间隔同样以该 4h 为下限（见
-#: :func:`stagger_interval_s`）。仅在 stagger_enabled 且多槽账号生效。
-DEFAULT_STAGGER_MIN_PUSH_GAP_S = 4 * 3600
-#: 相位间隔下限（秒）：与提交整形 4h 目标一致。
-DEFAULT_STAGGER_MIN_INTERVAL_S = 4 * 3600
+#: 5 槽 pushed 强制最小间隔（秒）：仅作为 expiry_override 破相后的防连推硬底，
+#: 不能高于 min online 可达间隔上限（DRAIN_AT_S / DEFAULT_ONLINE_TARGET = 3h40m）。
+#: 2026-12-18 冲突修正：4h 硬底（14400s）> 3h40m，会让 5 槽/在线目标 3 时
+#: 稳态在线均值上限跌到 5*11/20=2.75（min online 必为 2），因此回调到 30min；
+#: 常态提交间距仍由相位门 ``(12h+5h)/5=3.4h`` 保证。仅在 stagger_enabled
+#: 且多槽账号生效。
+DEFAULT_STAGGER_MIN_PUSH_GAP_S = 30 * 60
+#: 相位间隔下限（秒）：0 表示不设额外硬下限，相位完全由生命周期/槽数导出；
+#: 不能再设 4h（见上：与 min online>=3 数学冲突）。
+DEFAULT_STAGGER_MIN_INTERVAL_S = 0
 #: queue_latency 样本只收**已完成排队**（观测到 RUNNING/ACTIVE）的租约：
 #: 仍在排队的租约每个 tick 都把 elapsed 写进 queue_latency_s，那是删失下界
 #: 而非实测排队时长；排队超时退休的样本被 28800s 截断、真实值未知。两者进
@@ -428,10 +431,11 @@ def rolling_queue_est(
 
 
 def stagger_interval_s(max_concurrent: Any, session_max_s: Any, queue_est_s: Any) -> float:
-    """每槽目标相位间隔 = max((session_max_s + queue_est) / max_concurrent, 4h)（秒）。
+    """每槽目标相位间隔 = max((session_max_s + queue_est) / max_concurrent, 下限)。
 
-    2026-12-18 PLAN：提交整形 ≤1 台/4h，因此 5 槽 queue≈5h 时
-    (12h+5h)/5=3.4h 被 4h 下限托住，不会超过每 4h 一台的提交速率。
+    2026-12-18 冲突修正：5 槽 queue≈5h 时相位 = (12h+5h)/5 = 3.4h (<3h40m)，
+    稳态 active 均值 = 11h/3.4h ≈ 3.2、min>=3；4h 整形硬底会让均值上限
+    跌到 2.75，已移除（``DEFAULT_STAGGER_MIN_INTERVAL_S=0``）。
     """
     slots = max(1, _as_int(max_concurrent, 1))
     cycle = max(1.0, _as_float(session_max_s, float(SESSION_MAX_S))) + max(
@@ -2931,9 +2935,9 @@ class KaggleLeaseController:
           相位，remaining 的间距逐代拉开、同步波被打破，并留被跳过的相位
           时刻给审计。
         * 可选推送（``_ensure_pool`` 补空槽，``discretionary=True``）：不抢相位。
-          若一个待接班的 active 的最晚提交时刻落在``现在~下一个相位``之间，
-          就置 ``lead_reserved``把本相位让给 lead 推送（推进槽位，但相位间隔不被
-          破；正因如此才能同时满足 48h 无空窗与相位 min_gap）。
+          仅当 live 数已达 resident 目标（5 槽 online target=3）时，才看本相位内
+          将进入 lead 窗口的前代并置 ``lead_reserved`` 让相位；未达目标时不得
+          预留，否则空槽（第 5 槽）会被长期饿死。
 
         ``expiry_override is None``（``_start_successors`` 等非 lead 路径）或
         开关关闭 → 返回 ``None``，保持纯相位语义。
@@ -3733,9 +3737,21 @@ class KaggleLeaseController:
             cold_start = self._live_count(account, self.store.all()) == 0
             # 强制推送（lead successor）的最晚提交时刻优先占相位：可选补槽让路。
             # lookahead 一个相位：本相位内会进入 lead 窗口的前代也算“应急”。
+            # 2026-12-18 冲突修正：保留量为在线目标留底 —— live 数未达 resident
+            # 目标（5 槽 online target=3）时不得 lead_reserved，否则空槽会被长期
+            # 饿死（只轮转 4 槽，第 5 槽永不启用）。达到目标后才让相位给 lead。
+            resident_floor = min(
+                DEFAULT_ONLINE_TARGET,
+                max(1, account.max_concurrent - DEFAULT_SUCCESSOR_SLOTS),
+            )
             _interval, _gate_detail = self._stagger_interval(account, now, self.store.all())
-            lead_expiry = self._lead_urgent_expiry(
-                account, now, self.store.all(), lookahead_s=_interval
+            live_now = self._live_count(account, self.store.all())
+            lead_expiry = (
+                self._lead_urgent_expiry(
+                    account, now, self.store.all(), lookahead_s=_interval
+                )
+                if live_now >= resident_floor
+                else None
             )
             batch_override = bool(
                 cold_start
