@@ -37,6 +37,12 @@ const (
 	FeatureLease       = "lease"        // cred-lease bootstrap/watch/renew/end
 )
 
+// Doctor environment grading modes.
+const (
+	DoctorModeBootstrap = "bootstrap"
+	DoctorModeFull      = "full"
+)
+
 // HelperName / LeaseName are the historical union paths of the credential
 // plane. `bridge cred install` writes thin shims under exactly these names.
 const (
@@ -131,8 +137,14 @@ type DoctorOptions struct {
 	RequireVersion string
 	// CapabilityOnly makes env/helper/gitconfig/lease failures fatal, matching
 	// BRIDGE_CRED_CAPABILITY_ONLY=on (no static-PAT fallback allowed).
+	// It does NOT disable bootstrap grading: bootstrap itself runs with this
+	// switch on before any capability exists.
 	CapabilityOnly bool
-	// Strict makes every check fatal.
+	// RequireCapability disables bootstrap grading and requires the seven-key
+	// capability contract. Fail-closed callers (dispatch/proof self-checks)
+	// must use this so a URL-only/bootstrap environment cannot satisfy them.
+	RequireCapability bool
+	// Strict makes every check fatal and implies RequireCapability.
 	Strict bool
 	// SkipBroker disables the broker /healthz probe (the only network call).
 	SkipBroker bool
@@ -173,10 +185,11 @@ func (o DoctorOptions) stat(path string) (os.FileInfo, error) {
 
 // DoctorCheck is one line of the report. Detail never contains a value.
 type DoctorCheck struct {
-	Name   string `json:"name"`
-	OK     bool   `json:"ok"`
-	Fatal  bool   `json:"fatal"`
-	Detail string `json:"detail,omitempty"`
+	Name    string `json:"name"`
+	OK      bool   `json:"ok"`
+	Fatal   bool   `json:"fatal"`
+	Skipped bool   `json:"skipped,omitempty"`
+	Detail  string `json:"detail,omitempty"`
 }
 
 // DoctorReport is the machine-readable lane self-check.
@@ -185,7 +198,10 @@ type DoctorReport struct {
 	OK bool `json:"ok"`
 	// Ready is "every check passed", including the warnings. A capability-only
 	// lane must be Ready; a lane that is merely reporting can be OK without it.
-	Ready         bool          `json:"ready"`
+	Ready bool `json:"ready"`
+	// Mode is "bootstrap" (all six capability values absent; URL may be set)
+	// or "full" (at least one capability value present, or RequireCapability).
+	Mode          string        `json:"mode"`
 	Version       string        `json:"version"`
 	Features      []string      `json:"features"`
 	Checks        []DoctorCheck `json:"checks"`
@@ -247,10 +263,31 @@ func stagedStorePaths(getenv func(string) string) []string {
 // Doctor runs the lane self-check and returns the report. It never reads a
 // credential value and never writes anything.
 func Doctor(opts DoctorOptions) DoctorReport {
-	rep := DoctorReport{Version: opts.Version, Features: Features(), OK: true}
+	// Grading rule (single source of truth):
+	//   - all six capability values (everything except BRIDGE_CRED_URL) absent,
+	//     and RequireCapability not set => bootstrap mode, env check skipped;
+	//   - any capability value present (or RequireCapability/Strict) => full
+	//     mode, all seven keys required. Partial capability is an injection
+	//     failure and is always fatal, never downgraded to bootstrap.
+	capKeys := []string{
+		credbroker.EnvCredToken, credbroker.EnvCredExpires,
+		credbroker.EnvCredMaxExpires, credbroker.EnvCredID,
+		credbroker.EnvCredLane, credbroker.EnvCredLease,
+	}
+	capPresent := 0
+	for _, k := range capKeys {
+		if strings.TrimSpace(opts.getenv(k)) != "" {
+			capPresent++
+		}
+	}
+	mode := DoctorModeFull
+	if capPresent == 0 && !opts.RequireCapability && !opts.Strict {
+		mode = DoctorModeBootstrap
+	}
+	rep := DoctorReport{Version: opts.Version, Mode: mode, Features: Features(), OK: true}
 	fatalIf := func(cond bool) bool { return cond || opts.Strict }
 
-	// 1. The seven-key contract.
+	// 1. The seven-key contract, graded by mode.
 	pairs := make([]string, 0, 8)
 	for _, k := range CredKeys() {
 		if v := opts.getenv(k); strings.TrimSpace(v) != "" {
@@ -259,32 +296,54 @@ func Doctor(opts DoctorOptions) DoctorReport {
 	}
 	missing := MissingCredKeys(pairs)
 	rep.MissingKeys = missing
-	envOK := len(missing) == 0
-	envDetail := fmt.Sprintf("%d/%d keys", len(CredKeys())-len(missing), len(CredKeys()))
-	if !envOK {
-		envDetail += " missing=" + strings.Join(missing, ",")
-	}
-	if envOK {
-		if bad := tokenShapeProblem(opts.getenv(credbroker.EnvCredToken)); bad != "" {
-			envOK = false
-			envDetail += " token=" + bad
+	if mode == DoctorModeBootstrap {
+		presentTotal := len(CredKeys()) - len(missing)
+		detail := "skipped: bootstrap: no capability yet"
+		if presentTotal > 0 {
+			detail += fmt.Sprintf(" (%d/%d keys present, capability values absent)", presentTotal, len(CredKeys()))
 		}
-		if bad := expiryProblem(opts.getenv(credbroker.EnvCredExpires), opts.getenv(credbroker.EnvCredMaxExpires)); bad != "" {
-			envOK = false
-			envDetail += " expiry=" + bad
+		rep.Checks = append(rep.Checks, DoctorCheck{
+			Name: "env", OK: true, Fatal: false, Skipped: true, Detail: detail,
+		})
+	} else {
+		envOK := len(missing) == 0
+		envDetail := fmt.Sprintf("%d/%d keys", len(CredKeys())-len(missing), len(CredKeys()))
+		if !envOK {
+			envDetail += " missing=" + strings.Join(missing, ",")
 		}
-		if u := strings.TrimSpace(opts.getenv(credbroker.EnvCredURL)); u != "" {
-			if h := urlHost(u); h != "" {
-				rep.BrokerURLHost = h
-			} else {
+		if envOK {
+			if bad := tokenShapeProblem(opts.getenv(credbroker.EnvCredToken)); bad != "" {
 				envOK = false
-				envDetail += " url=not-http(s)"
+				envDetail += " token=" + bad
+			}
+			if bad := expiryProblem(opts.getenv(credbroker.EnvCredExpires), opts.getenv(credbroker.EnvCredMaxExpires)); bad != "" {
+				envOK = false
+				envDetail += " expiry=" + bad
+			}
+			if u := strings.TrimSpace(opts.getenv(credbroker.EnvCredURL)); u != "" {
+				if h := urlHost(u); h != "" {
+					rep.BrokerURLHost = h
+				} else {
+					envOK = false
+					envDetail += " url=not-http(s)"
+				}
 			}
 		}
+		// A full-mode lane with missing keys is partial/broken injection:
+		// always fatal. With all seven present, legacy fatal semantics apply.
+		envFatal := fatalIf(opts.CapabilityOnly) || len(missing) > 0
+		rep.Checks = append(rep.Checks, DoctorCheck{
+			Name: "env", OK: envOK, Fatal: envFatal, Detail: envDetail,
+		})
 	}
-	rep.Checks = append(rep.Checks, DoctorCheck{
-		Name: "env", OK: envOK, Fatal: fatalIf(opts.CapabilityOnly), Detail: envDetail,
-	})
+
+	// Bootstrap with an active URL (or -capability-only) is a real preflight:
+	// helper/gitconfig/rewrite failures must fail the command. A completely
+	// unconfigured legacy lane (no URL, no credential plane) stays report-only
+	// unless capability-only/strict was requested.
+	bootstrapActive := mode == DoctorModeBootstrap &&
+		(opts.CapabilityOnly || opts.Strict || strings.TrimSpace(opts.getenv(credbroker.EnvCredURL)) != "")
+	coreFatal := fatalIf(opts.CapabilityOnly || bootstrapActive)
 
 	// 2. Helper + lease availability. A shim, the standalone binary or
 	// `bridge cred ...` all count: what matters is that git and the bootstrap
@@ -305,7 +364,7 @@ func Doctor(opts DoctorOptions) DoctorReport {
 		toolDetail = strings.Join(b, ", ") + " (run: bridge cred install)"
 	}
 	rep.Checks = append(rep.Checks, DoctorCheck{
-		Name: "helpers", OK: toolOK, Fatal: fatalIf(opts.CapabilityOnly), Detail: toolDetail,
+		Name: "helpers", OK: toolOK, Fatal: coreFatal, Detail: toolDetail,
 	})
 
 	// 3. git's global credential helper must be the capability helper, not a
@@ -313,7 +372,7 @@ func Doctor(opts DoctorOptions) DoctorReport {
 	helpers, gerr := gitConfigValue(opts, "credential.helper")
 	if gerr != nil {
 		rep.Checks = append(rep.Checks, DoctorCheck{
-			Name: "gitconfig", OK: false, Fatal: fatalIf(opts.CapabilityOnly),
+			Name: "gitconfig", OK: false, Fatal: coreFatal,
 			Detail: "git config unreadable: " + RedactKeyish(gerr.Error()),
 		})
 	} else {
@@ -324,7 +383,7 @@ func Doctor(opts DoctorOptions) DoctorReport {
 		rep.GitHelpers = safe
 		ok, detail := gitHelperOK(helpers)
 		rep.Checks = append(rep.Checks, DoctorCheck{
-			Name: "gitconfig", OK: ok, Fatal: fatalIf(opts.CapabilityOnly), Detail: detail,
+			Name: "gitconfig", OK: ok, Fatal: coreFatal, Detail: detail,
 		})
 	}
 
@@ -336,7 +395,7 @@ func Doctor(opts DoctorOptions) DoctorReport {
 	{
 		ok, detail := brokerRemoteRewriteOK(opts)
 		rep.Checks = append(rep.Checks, DoctorCheck{
-			Name: "broker-remote", OK: ok, Fatal: fatalIf(opts.CapabilityOnly), Detail: detail,
+			Name: "broker-remote", OK: ok, Fatal: coreFatal, Detail: detail,
 		})
 	}
 
@@ -607,11 +666,12 @@ func probeBroker(opts DoctorOptions, brokerURL string) DoctorCheck {
 // RunDoctor is the CLI entry point for `bridge cred doctor`.
 func RunDoctor(args []string, version string, getenv func(string) string, stdout, stderr io.Writer) int {
 	var (
-		asJSON    bool
-		strict    bool
-		capOnly   bool
-		skipBroke bool
-		reqVer    string
+		asJSON     bool
+		strict     bool
+		requireCap bool
+		capOnly    bool
+		skipBroke  bool
+		reqVer     string
 	)
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -620,6 +680,8 @@ func RunDoctor(args []string, version string, getenv func(string) string, stdout
 			asJSON = true
 		case "-strict", "--strict":
 			strict = true
+		case "-require-capability", "--require-capability":
+			requireCap = true
 		case "-capability-only", "--capability-only":
 			capOnly = true
 		case "-no-broker", "--no-broker":
@@ -648,7 +710,8 @@ func RunDoctor(args []string, version string, getenv func(string) string, stdout
 	rep := Doctor(DoctorOptions{
 		Version: version, RequireVersion: reqVer,
 		CapabilityOnly: capOnly, Strict: strict,
-		SkipBroker: skipBroke, Getenv: getenv,
+		RequireCapability: requireCap || strict,
+		SkipBroker:        skipBroke, Getenv: getenv,
 	})
 	if asJSON {
 		enc := json.NewEncoder(stdout)
@@ -658,11 +721,13 @@ func RunDoctor(args []string, version string, getenv func(string) string, stdout
 			return 1
 		}
 	} else {
-		fmt.Fprintf(stdout, "bridge %s credential plane (ready=%t)\n", orDash(rep.Version), rep.Ready)
+		fmt.Fprintf(stdout, "bridge %s credential plane mode=%s (ready=%t)\n", orDash(rep.Version), rep.Mode, rep.Ready)
 		fmt.Fprintf(stdout, "  features: %s\n", strings.Join(rep.Features, ","))
 		for _, c := range rep.Checks {
 			mark := "ok  "
-			if !c.OK {
+			if c.Skipped {
+				mark = "skip"
+			} else if !c.OK {
 				mark = "FAIL"
 			}
 			fatal := ""
@@ -685,12 +750,18 @@ func orDash(s string) string {
 	return s
 }
 
-const doctorUsage = `usage: bridge cred doctor [-json] [-strict] [-capability-only] [-no-broker] [-require-version V]
+const doctorUsage = `usage: bridge cred doctor [-json] [-strict] [-require-capability] [-capability-only] [-no-broker] [-require-version V]
 
   Reports whether this lane can do capability-only git right now:
   the seven BRIDGE_CRED_* keys, the credential helper + lease tools,
-  git's global credential.helper, any leftover staged PAT, the build
-  version and (optionally) the broker health endpoint.
+  git's global credential.helper, broker insteadOf rewrite, any leftover
+  staged PAT, the build version and (optionally) the broker health endpoint.
+
+  Modes: bootstrap (all six capability values absent, URL optional) checks
+  helper/gitconfig/broker-remote and marks env skipped; full (any capability
+  value present) requires all seven keys. Partial capability always fails.
+  -require-capability (implied by -strict) disables bootstrap grading and
+  requires the full seven-key contract.
 
   Exit 0 = ready, 1 = a required check failed, 2 = usage error.
   It never prints a credential value, only key names and paths.
