@@ -239,6 +239,25 @@ type SelfInstallConfig struct {
 	Logf func(string, ...any)
 }
 
+func shimsReplaceableByGenerated(exe, dir string) bool {
+	mismatch := false
+	for _, s := range shimSpecs() {
+		dst := filepath.Join(dir, s.Name)
+		cur, err := os.ReadFile(dst)
+		if err != nil {
+			continue // missing file is installed normally
+		}
+		if string(cur) == ShimContent(exe, s.Args) {
+			continue
+		}
+		if !strings.Contains(string(cur), shimGeneratedMarker) {
+			return false // standalone binary / foreign file: keep-existing
+		}
+		mismatch = true
+	}
+	return mismatch
+}
+
 // SelfInstall makes a lane that only ever received the single `bridge` binary
 // able to serve capability-only git without any extra provisioning step.
 //
@@ -266,6 +285,7 @@ func SelfInstallWith(cfg SelfInstallConfig) bool {
 		logf = func(string, ...any) {}
 	}
 	find := cfg.Find
+	findInjected := find != nil
 	if find == nil {
 		find = FindTool
 	}
@@ -273,12 +293,6 @@ func SelfInstallWith(cfg SelfInstallConfig) bool {
 		return false
 	}
 	out := func(f string, a ...any) { logf("CRED-SELF-INSTALL "+f, a...) }
-	if p := find(HelperName); p != "" {
-		if q := find(LeaseName); q != "" {
-			out("already-ok helper=%s lease=%s", p, q)
-			return false
-		}
-	}
 	exe := cfg.Exe
 	if exe == "" {
 		if p, err := os.Executable(); err == nil {
@@ -294,12 +308,36 @@ func SelfInstallWith(cfg SelfInstallConfig) bool {
 	if real, err := filepath.EvalSymlinks(exe); err == nil && real != "" {
 		exe = real
 	}
+	// alreadyOK reads the resolved files, not just Find()'s non-empty path: a
+	// stale generated shim pointing at an old bridge is repaired instead of
+	// being logged already-ok. Injected Find resolvers in tests may describe a
+	// virtual tool with no physical file; production FindTool only returns
+	// paths that exist, so a missing read there is treated as not-ok.
+	alreadyOK := func(name, path string) bool {
+		if path == "" {
+			return false
+		}
+		body, err := os.ReadFile(path)
+		if err != nil {
+			return findInjected && os.IsNotExist(err)
+		}
+		return VerifyCredentialToolBody(name, path, body, exe, os.Stat) == nil
+	}
+	if p := find(HelperName); p != "" {
+		if q := find(LeaseName); q != "" && alreadyOK(HelperName, p) && alreadyOK(LeaseName, q) {
+			out("already-ok helper=%s lease=%s", p, q)
+			return false
+		}
+	}
 	dirs := cfg.Dirs
 	if len(dirs) == 0 {
 		dirs = []string{DefaultInstallDir, filepath.Dir(exe)}
 	}
 	for _, dir := range dirs {
-		wrote, err := InstallShims(exe, dir, false)
+		// Generated shims are safe to refresh (they are ours); a real
+		// standalone binary remains authoritative and is never overwritten.
+		overwrite := shimsReplaceableByGenerated(exe, dir)
+		wrote, err := InstallShims(exe, dir, overwrite)
 		if err == nil {
 			out("ok dir=%s bridge=%s shims=%d", dir, exe, len(wrote))
 			return len(wrote) > 0

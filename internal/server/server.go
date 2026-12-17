@@ -381,6 +381,17 @@ func capacityMode(sc sessionCapacity) string {
 	return "fixed"
 }
 
+// credToolReady reads the resolved credential entry point; existence on PATH
+// alone is not readiness (a stale generated shim pointing at a missing bridge
+// must not make health advertise cred_helper/cred_lease).
+func credToolReady(name string) bool {
+	p := credtools.FindTool(name)
+	if p == "" {
+		return false
+	}
+	return credtools.ReadAndVerifyCredentialTool(name, p, "", os.ReadFile, os.Stat) == nil
+}
+
 // handleHealth 免签：只读健康信息。
 //
 // 取舍：该端点泄露会话数/容量/内存水位等只读信息，但不含 token、不含
@@ -467,8 +478,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		// 不包含任何 token、密钥指纹或主机画像（免签端点的前提不变）。
 		"bridge_version":  s.cfg.BridgeVersion,
 		"cred_plane":      credtools.Features(),
-		"cred_helper":     credtools.FindTool(credtools.HelperName) != "",
-		"cred_lease":      credtools.FindTool(credtools.LeaseName) != "",
+		"cred_helper":     credToolReady(credtools.HelperName),
+		"cred_lease":      credToolReady(credtools.LeaseName),
 		"cred_spawn_gate": s.cfg.CredGate != nil,
 
 		// —— 运行时租约：Colab 等"临时执行端"由启动器注入环境变量 ——

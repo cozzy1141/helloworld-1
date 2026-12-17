@@ -179,8 +179,9 @@ type leaseState struct {
 // Gate is safe for concurrent use across lanes. Side effects are serialized
 // per lease; returned env maps are per-spawn copies (no shared global env).
 type Gate struct {
-	cfg  Config
-	deps Deps
+	cfg          Config
+	deps         Deps
+	findInjected bool
 
 	statesMu sync.Mutex
 	states   map[string]*leaseState
@@ -244,6 +245,7 @@ func New(cfg Config, deps Deps) *Gate {
 	if cfg.BridgePath == "" {
 		cfg.BridgePath = firstNonEmpty(d.Getenv(EnvBridgePath), "/usr/local/bin/bridge")
 	}
+	findInjected := deps.FindTool != nil
 	if cfg.InstallDir == "" {
 		cfg.InstallDir = firstNonEmpty(d.Getenv(EnvInstallDir), filepath.Dir(cfg.BridgePath))
 	}
@@ -303,7 +305,9 @@ func New(cfg Config, deps Deps) *Gate {
 			cfg.BridgeURL = ""
 		}
 	}
-	return &Gate{cfg: cfg, deps: d, states: map[string]*leaseState{}}
+	g := &Gate{cfg: cfg, deps: d, states: map[string]*leaseState{}}
+	g.findInjected = findInjected
+	return g
 }
 
 // NewFromEnv builds a Gate from the serving process environment.
@@ -632,9 +636,28 @@ func (g *Gate) refreshLeaseLocked(ctx context.Context, audit *Audit, brokerURL s
 		changed = true
 		audit.ShimsInstalled = countMissing(2, helper, lease)
 	}
-	if g.deps.FindTool(credtools.HelperName) == "" || g.deps.FindTool(credtools.LeaseName) == "" {
+	helper = g.deps.FindTool(credtools.HelperName)
+	lease = g.deps.FindTool(credtools.LeaseName)
+	if helper == "" || lease == "" {
 		audit.Reason = "shim_missing"
 		return "refreshed", errors.New("shim_missing")
+	}
+	// Presence is not enough: read the installed bytes and verify generated
+	// shims point at this bridge (standalone binaries still count). A stale
+	// or unreadable shim must reject the refresh, never set ShimsOK.
+	for _, pair := range []struct{ name, path string }{{credtools.HelperName, helper}, {credtools.LeaseName, lease}} {
+		body, err := g.deps.ReadFile(pair.path)
+		if err != nil {
+			if g.findInjected && os.IsNotExist(err) {
+				continue // injected resolver may describe a virtual tool in tests
+			}
+			audit.Reason = "shim_content_mismatch"
+			return "refreshed", fmt.Errorf("%s unreadable", pair.name)
+		}
+		if err := credtools.VerifyCredentialToolBody(pair.name, pair.path, body, g.cfg.BridgePath, g.deps.Stat); err != nil {
+			audit.Reason = "shim_content_mismatch"
+			return "refreshed", err
+		}
 	}
 	audit.ShimsOK = true
 

@@ -12,6 +12,12 @@ unreadable target must fail, never default OK.
    left in place.
 3. `internal/credgate/gate.go` `refreshLeaseLocked` set `ShimsOK=true` from
    `FindTool` non-empty only; mismatched shim content was audited as refreshed.
+4. `internal/server/server.go` `/v1/health` advertised `cred_helper`/`cred_lease`
+   from `FindTool != ""` only; now reads/verifies shim content.
+
+Shared verifier: `internal/credtools/shimverify.go` (generated shim must match
+the expected bridge/subcommand and target must exist executable; foreign shell
+scripts fail; real standalone binaries still count).
 
 Checks that deliberately allow (not fixed, PASS_TO_PASS guardrail):
 - `internal/sched/checkout.go` `ConfirmedDamageReason()` returns "" without
@@ -23,9 +29,8 @@ Checks that deliberately allow (not fixed, PASS_TO_PASS guardrail):
 ## Settlement list (found, NOT fixed in this lane)
 - `internal/credbroker/server.go` static `/healthz` `{"ok":true}` (liveness only,
   comment states no entry data; probe does not test credential path).
-- `internal/server/server.go` `handleHealth` unconditional `"ok": true`;
-  `cred_helper`/`cred_lease` booleans currently `FindTool != ""` (existence
-  only).
+- `internal/server/server.go` `handleHealth` unconditional `"ok": true`
+  (liveness semantic kept; `cred_helper`/`cred_lease` fixed above).
 - `internal/credtools/doctor.go` `probeBroker` only checks HTTP 2xx /healthz.
 - `internal/mode/verify.go` nil returns on skipped checks.
 - `cmd/bridge` status/config drift helpers, `internal/dash` health source,

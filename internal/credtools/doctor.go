@@ -363,6 +363,31 @@ func Doctor(opts DoctorOptions) DoctorReport {
 		}
 		toolDetail = strings.Join(b, ", ") + " (run: bridge cred install)"
 	}
+	// Existence on PATH is not enough: a stale generated shim pointing at an
+	// old/missing bridge, an unreadable file, or a foreign shell script must
+	// not be audited as a ready credential plane. ReadFile is injected in unit
+	// tests; RunDoctor wires os.ReadFile so the CLI always reads target state.
+	if toolOK && opts.ReadFile != nil {
+		// Injected Stat fakes in unit tests may not know the real target file;
+		// fall back to the host stat on error so a readable valid shim whose
+		// bridge target exists is still accepted, while a missing target fails.
+		statFn := opts.stat
+		if opts.Stat != nil {
+			statFn = func(p string) (os.FileInfo, error) {
+				if fi, err := opts.Stat(p); err == nil {
+					return fi, nil
+				}
+				return os.Stat(p)
+			}
+		}
+		for _, pair := range []struct{ name, path string }{{HelperName, helper}, {LeaseName, lease}} {
+			if err := ReadAndVerifyCredentialTool(pair.name, pair.path, "", opts.ReadFile, statFn); err != nil {
+				toolOK = false
+				toolDetail = err.Error() + " (run: bridge cred install)"
+				break
+			}
+		}
+	}
 	rep.Checks = append(rep.Checks, DoctorCheck{
 		Name: "helpers", OK: toolOK, Fatal: coreFatal, Detail: toolDetail,
 	})
@@ -712,6 +737,7 @@ func RunDoctor(args []string, version string, getenv func(string) string, stdout
 		CapabilityOnly: capOnly, Strict: strict,
 		RequireCapability: requireCap || strict,
 		SkipBroker:        skipBroke, Getenv: getenv,
+		ReadFile: os.ReadFile, Stat: os.Stat,
 	})
 	if asJSON {
 		enc := json.NewEncoder(stdout)
