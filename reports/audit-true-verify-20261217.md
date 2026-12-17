@@ -35,3 +35,13 @@ Checks that deliberately allow (not fixed, PASS_TO_PASS guardrail):
 - `internal/mode/verify.go` nil returns on skipped checks.
 - `cmd/bridge` status/config drift helpers, `internal/dash` health source,
   `internal/relay/health_view.go` (UI/status aggregation, not dispatch gates).
+
+## Pre-fix failure evidence (sanitized)
+- Doctor: `stale shim falsely reported OK: check={Name:helpers OK:true ... Detail:helper+lease present} ready=true`; `unreadable helper falsely reported OK`.
+- SelfInstall: `SelfInstall kept stale generated shim: logs=[CRED-SELF-INSTALL already-ok ...]`.
+- credgate: `stale shim reported refreshed OK: audit={... ShimsOK:true ... Result:ok}`.
+- server health: `stale shims advertised ready: helper=true lease=true`.
+- Post-fix: targeted + package suites green (`go test ./internal/credtools/... ./internal/credgate/... ./internal/server/... ./internal/sched/... ./cmd/acp-remote/...`).
+- Full `go test ./...` retried for cmd/acp-remote: unrelated tmp-dir cleanup flake `TestDeferredSessionNewFrameIsSingleLineNDJSON` passed in isolation (`-run ... -count=1`).
+
+LANE-AUDIT-TRUE-VERIFY-DONE
