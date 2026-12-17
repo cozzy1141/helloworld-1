@@ -92,10 +92,12 @@ const (
 	// bound to one (lease, lane) pair for its whole life; renewal and end are
 	// only accepted from that pair, renewals are rate-limited and counted, and
 	// the sliding window can never pass the hard cap.
-	CodeLeaseMismatch    DenialCode = "lease-mismatch"
-	CodeRenewTooSoon     DenialCode = "renew-too-soon"
-	CodeRenewCapReached  DenialCode = "renew-cap-reached"
-	CodeLeaseScopeDenied DenialCode = "lease-scope-denied"
+	CodeLeaseMismatch     DenialCode = "lease-mismatch"
+	CodeRenewTooSoon      DenialCode = "renew-too-soon"
+	CodeRenewCapReached   DenialCode = "renew-cap-reached"
+	CodeLeaseScopeDenied  DenialCode = "lease-scope-denied"
+	CodeDuplicateWatcher  DenialCode = "duplicate-watcher"
+	CodeWatcherSuperseded DenialCode = "watcher-superseded"
 )
 
 // Denial is a policy refusal. It carries no secret and no request body, only

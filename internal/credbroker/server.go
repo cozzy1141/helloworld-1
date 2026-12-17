@@ -202,6 +202,7 @@ func (s *Server) AdminHandler() http.Handler {
 		// disabling it removes the routes, not just the handlers.
 		mux.HandleFunc("/v1/lease/bootstrap", s.handleLeaseBootstrap)
 		mux.HandleFunc("/v1/lease/renew", s.handleLeaseRenew)
+		mux.HandleFunc("/v1/lease/watch", s.handleLeaseWatch)
 		mux.HandleFunc("/v1/lease/end", s.handleLeaseEnd)
 		// Stage7: the dispatch/bootstrap path reuses a lease capability here
 		// (share for the lease's own lane, one-hop derive for another lane).
