@@ -107,9 +107,9 @@ DEFAULT_SUCCESSOR_TARGET_S = 300
 #:      窗口多算了 1h；
 #:   3) 5 槽若同 tick 触发 lead 推送会没有 pushed stagger → 同 started/同 expires，
 #:      下一轮继续整批。
-#: 新口径：``lead = max(下限, 近 7 天实测 queue_latency p95 + margin)``，锚在
-#: ``drain_at``：current queue p95≈3h + 1h margin → **4h**，即 drain 前 ≥4h 就 push。
-SUCCESSOR_LEAD_MIN_S = 4 * 3600
+#: 2026-12-18 PLAN 对账：successor lead 目标 **5.2h**（18720s），锚仍在
+#: ``drain_at``；``lead = max(下限 5.2h, 近 7 天实测 queue_latency p95 + margin)``。
+SUCCESSOR_LEAD_MIN_S = int(5.2 * 3600)
 DEFAULT_SUCCESSOR_LEAD_S = SUCCESSOR_LEAD_MIN_S
 #: lead 自适应余量（秒）：实测 queue p95 + 该余量 才是自适应 lead（默认 1h）。
 DEFAULT_SUCCESSOR_LEAD_MARGIN_S = 3600
@@ -117,21 +117,20 @@ DEFAULT_SUCCESSOR_LEAD_MARGIN_S = 3600
 DEFAULT_SUCCESSOR_LEAD_ADAPTIVE = True
 #: 同槽 lead 缺口告警的抑制窗口（秒）：同一 active 槽每小时最多一条 alert。
 DEFAULT_SUCCESSOR_LEAD_ALERT_S = 3600
-#: 告警视野（秒）：``drain_at - now < 4h`` 且同槽没有 starting/live 后继 → 告警，
+#: 告警视野（秒）：``drain_at - now < 5.2h`` 且同槽没有 starting/live 后继 → 告警，
 #: 并在状态文件里显式标 ``lead_short``（可判、可扫描）。
-DEFAULT_SUCCESSOR_LEAD_ALERT_HORIZON_S = 4 * 3600
+DEFAULT_SUCCESSOR_LEAD_ALERT_HORIZON_S = SUCCESSOR_LEAD_MIN_S
 #: 同类 lead 交接（提前 drain 无会话空闲槽腾票）：仅在 ``proactive_reclaim`` 开启
 #: 且该槽**无会话**时生效（健康租约默认不回收的语义不变：proactive_reclaim 默认
 #: False 时此开关无效，只保留 at_max_concurrent 告警）。
 DEFAULT_SUCCESSOR_LEAD_HANDOVER = True
-#: 5 槽 pushed 强制最小间隔（秒）：相邻两次 kernel 提交的**硬底** 30min，
-#: 即使相位门因 expiry_override 在覆盖截止时刻放行也不得连推（本批
-#: 05:07–05:31 24min 内连推 5 台 → 同 started/同 expires，零 stagger）。
-#: 注意（2026-12-15 相位修复）：30min 只是紧急放行时的硬底，**不是**波次
-#: 阶梯间距——lead 波次与常态提交的相位间距是周期/槽数（见
-#: :func:`stagger_interval_s`，5 槽 queue≈5h 时 ≈3.4h）。仅在
-#: stagger_enabled 且多槽账号生效。
-DEFAULT_STAGGER_MIN_PUSH_GAP_S = 1800
+#: 5 槽 pushed 强制最小间隔（秒）：2026-12-18 PLAN 对账目标
+#: **提交整形 ≤1 台/4h**，故硬底从 30min 抬到 4h（14400s），连 expiry_override
+#: 也不得在 4h 内连推第二台。相位间隔同样以该 4h 为下限（见
+#: :func:`stagger_interval_s`）。仅在 stagger_enabled 且多槽账号生效。
+DEFAULT_STAGGER_MIN_PUSH_GAP_S = 4 * 3600
+#: 相位间隔下限（秒）：与提交整形 4h 目标一致。
+DEFAULT_STAGGER_MIN_INTERVAL_S = 4 * 3600
 #: queue_latency 样本只收**已完成排队**（观测到 RUNNING/ACTIVE）的租约：
 #: 仍在排队的租约每个 tick 都把 elapsed 写进 queue_latency_s，那是删失下界
 #: 而非实测排队时长；排队超时退休的样本被 28800s 截断、真实值未知。两者进
@@ -204,8 +203,11 @@ DEFAULT_CLAIM_URL = "https://colab.uglycat.cc/v1/executor/claim"
 DEFAULT_CLAIM_BACKEND = "kaggle"
 #: claim nonce TTL：队列 28800 + 注册 1800 + 余量 1800 = 32400（2026-12-08 attempt4）。
 DEFAULT_CLAIM_TTL_S = 32400
-#: 账号默认并发票数：Kaggle batch CPU 并发上限 5（含 QUEUED），占满最大化准入机会。
-DEFAULT_MAX_CONCURRENT = 5
+#: PLAN 2026-12-18：在线目标 3 台 + 2 槽接班（3 online + 2 successor slots）
+#: = 总并发票数 5（Kaggle batch CPU 并发上限，含 QUEUED）。
+DEFAULT_ONLINE_TARGET = 3
+DEFAULT_SUCCESSOR_SLOTS = 2
+DEFAULT_MAX_CONCURRENT = DEFAULT_ONLINE_TARGET + DEFAULT_SUCCESSOR_SLOTS
 NONCE_DATASET_PREFIX = "bridge-nonce-"
 #: 每次启动使用唯一 nonce dataset slug，避免多代 kernel 复用同一 slot 的 dataset ref
 #: （固定 slug 会让退役时的 datasets delete 波及仍在排队的同 slug 前代 kernel）。
@@ -308,10 +310,10 @@ def _as_bool_loose(value: Any, default: bool = False) -> bool:
 
 
 def clamp_successor_lead_s(value: Any, *, minimum: int = SUCCESSOR_LEAD_MIN_S) -> int:
-    """lead time 夹取：非数值/<=0 → 默认 4h；低于下限 → 下限。
+    """lead time 夹取：非数值/<=0 → 默认 5.2h；低于下限 → 下限。
 
-    反向保护：配置写小了（例如历史 transient 的 3600）也不会退回到
-    “退休后才 push”的行为（drain 前 ≥4h 是硬底线）。
+    反向保护：配置写小了（例如历史 4h/1h）也不会退回到
+    “退休后才 push”的行为（drain 前 ≥5.2h 是硬底线）。
     """
     try:
         out = int(float(value))
@@ -347,7 +349,7 @@ def adaptive_successor_lead_s(
 
     锚点是 ``drain_at``（不是 ``expires_at``）：lead 是「离场前多久必须 push」的
     提前量，调用方按 ``drain_at - now <= lead`` 判定。默认 margin=1h，
-    queue p95≈3h → lead=4h（要求：drain 前 ≥4h push）。
+    queue p95≈3h → lead=5.2h（要求：drain 前 ≥5.2h push）。
 
     返回 ``(lead_s, detail)``，detail 供状态文件/报告核对（含 p95 与样本数）。
     """
@@ -426,12 +428,16 @@ def rolling_queue_est(
 
 
 def stagger_interval_s(max_concurrent: Any, session_max_s: Any, queue_est_s: Any) -> float:
-    """每槽目标相位间隔 = (session_max_s + queue_est) / max_concurrent（秒）。"""
+    """每槽目标相位间隔 = max((session_max_s + queue_est) / max_concurrent, 4h)（秒）。
+
+    2026-12-18 PLAN：提交整形 ≤1 台/4h，因此 5 槽 queue≈5h 时
+    (12h+5h)/5=3.4h 被 4h 下限托住，不会超过每 4h 一台的提交速率。
+    """
     slots = max(1, _as_int(max_concurrent, 1))
     cycle = max(1.0, _as_float(session_max_s, float(SESSION_MAX_S))) + max(
         0.0, _as_float(queue_est_s, 0.0)
     )
-    return cycle / slots
+    return max(float(DEFAULT_STAGGER_MIN_INTERVAL_S), cycle / slots)
 
 
 def utc_day(now: float) -> str:
@@ -541,7 +547,7 @@ class KaggleLeaseConfig:
     successor_backoff_s: int = DEFAULT_SUCCESSOR_BACKOFF_S
     successor_backoff_max_s: int = DEFAULT_SUCCESSOR_BACKOFF_MAX_S
     successor_target_s: int = DEFAULT_SUCCESSOR_TARGET_S
-    #: 后继提前推送 lead time（秒）。< SUCCESSOR_LEAD_MIN_S 时按下限（4h）执行。
+    #: 后继提前推送 lead time（秒）。< SUCCESSOR_LEAD_MIN_S 时按下限（5.2h）执行。
     #: 锚点 = 前代 ``drain_at``（见 :meth:`_lead_anchor_at`）。
     successor_lead_s: int = DEFAULT_SUCCESSOR_LEAD_S
     successor_lead_min_s: int = SUCCESSOR_LEAD_MIN_S

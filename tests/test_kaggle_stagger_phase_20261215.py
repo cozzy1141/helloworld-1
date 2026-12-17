@@ -138,7 +138,7 @@ def test_lead_wave_ladder_triggers_one_phase_earlier_per_pending_slot(tmp_path):
     rows = ctrl.store.all()
     spacing = ctrl._lead_wave_spacing_s(acct, T0 + 60, rows)
     interval5, _ = ctrl._stagger_interval(acct, T0 + 60, rows)
-    assert spacing == interval5 == (12 * 3600 + 5 * 3600) / 5
+    assert spacing == interval5 == kl.DEFAULT_STAGGER_MIN_INTERVAL_S == 14400
     lead, _d = ctrl._effective_successor_lead_s(T0 + 60, rows)
     trigger = anchor - lead - spacing * 2
     pushes = len(api.pushed)
@@ -161,13 +161,13 @@ def test_lead_wave_ladder_triggers_one_phase_earlier_per_pending_slot(tmp_path):
 
 def test_override_window_blocks_second_break_within_one_phase(tmp_path):
     """最近一次提交本身是 override 时，同波次其余槽不得再连续破相位。"""
-    acct = base.make_account(tmp_path, max_concurrent=5)
+    acct = base.make_account(tmp_path, max_concurrent=2)  # 相位 8.5h > 4h shaping 硬底
     ctrl, _api, _ = base.make_ctrl(tmp_path, [acct])
     ctrl.cfg.provisioning = False
     last = ctrl._start_lease(acct, T0, slot=0)
     assert last is not None
-    anchor = int(T0 + 7 * 3600)  # deadline = anchor - 5h(queue_est默认) - 1h = T0+1h
-    now = T0 + 2 * 3600  # 已过 deadline、未满一个相位（3.4h）、已过 30min 硬底
+    anchor = int(T0 + 10 * 3600)  # deadline = anchor - 5h(queue_est默认) - 1h = T0+4h
+    now = T0 + 4 * 3600  # 已过 deadline、已满 4h 硬底、未满一个相位（8.5h）
     # 无 override 痕迹：deadline 后紧急放行。
     allowed, gate = ctrl._stagger_gate(acct, 1, now, ctrl.store.all(), expiry_override=anchor)
     assert allowed and gate["reason"] == "expiry_override", gate
@@ -178,7 +178,7 @@ def test_override_window_blocks_second_break_within_one_phase(tmp_path):
     assert not allowed and gate["reason"] == "phase_pace", gate
     assert gate["next_allowed_at"] > now
     # 相位到了照常放行（phase_due 路径不受一次窗口限制）。
-    later = T0 + kl.stagger_interval_s(5, kl.SESSION_MAX_S, kl.DEFAULT_STAGGER_QUEUE_EST_S) + 60
+    later = T0 + kl.stagger_interval_s(2, kl.SESSION_MAX_S, kl.DEFAULT_STAGGER_QUEUE_EST_S) + 60
     allowed, gate = ctrl._stagger_gate(acct, 1, later, ctrl.store.all(), expiry_override=anchor)
     assert allowed, gate
 
@@ -197,7 +197,7 @@ def test_handover_retire_happens_only_after_gate_allows(tmp_path):
     rec = base._active_lease_in_slot(ctrl, 0, started=T0)
     other = base._active_lease_in_slot(ctrl, 1, started=T0)
     assert other is not None
-    trigger = int(rec["drain_at"] - 4 * 3600)
+    trigger = int(rec["drain_at"] - kl.SUCCESSOR_LEAD_MIN_S)
     recent = ctrl._start_lease(acct, trigger - 600, slot=0)
     assert recent is not None
     ctrl.store.upsert(rec)
