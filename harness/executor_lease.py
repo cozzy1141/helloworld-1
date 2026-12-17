@@ -2387,6 +2387,9 @@ def build_bootstrap(
             # 默认关：False 与旧渲染唯一差异是 GIT_CRED_CAPABILITY 字面量
             # 与分支判断；旧 staging 路径逐字不变。
             "GIT_CRED_CAPABILITY": gitcred_capability_enabled(cfg),
+            # 公开 cred-broker URL：从现有 env/lane.env 解析后显式渲染给
+            # cred install/doctor 子进程（仅公开 URL，绝无 token/capability）。
+            "BRIDGE_CRED_URL": gitcred_capability.resolve_cred_url(),
             **_executor_render_values(cfg),
             "BOOTSTRAP_BLOCKING_DEFAULT": bool(cfg.bootstrap_blocking),
             "RUNTIME_ID": lease_id,
@@ -4835,6 +4838,7 @@ class LeaseManager:
             bridge_install_path=eff_cfg.bridge_install_path,
             install_dir="/usr/local/bin",
             expected_version=expected,
+            cred_url=str(pairs.get("BRIDGE_CRED_URL") or ""),
         )
         timeout_s = int(getattr(self.cfg, "cred_refresh_timeout_s", 120) or 120)
         try:
@@ -4851,6 +4855,28 @@ class LeaseManager:
                     reason += ":no_marker"
                 elif stderr:
                     reason += ":" + _redact(str(stderr)[-160:], self.relay_token)
+                if isinstance(report, dict) and not report.get("ok"):
+                    _doctor = report.get("doctor")
+                    _detail = (
+                        _doctor.get("output")
+                        if isinstance(_doctor, dict) and _doctor.get("output")
+                        else ""
+                    )
+                    if _detail:
+                        _pair_secrets = [
+                            str(v)
+                            for k, v in pairs.items()
+                            if k != "BRIDGE_CRED_URL" and str(v or "")
+                        ]
+                        _safe_detail = _redact_limit(
+                            str(_detail), 2048, self.relay_token, *_pair_secrets
+                        )
+                        reason += ":doctor=" + _safe_detail
+                        logger.warning(
+                            "lease_cred_refresh_doctor_output lease_id=%s output=%s",
+                            lease_id,
+                            _safe_detail,
+                        )
                 raise RuntimeError(reason)
         except Exception as exc:  # noqa: BLE001 — 刷新失败落审计，绝不回退 PAT
             reason = _redact(f"{type(exc).__name__}: {exc}", self.relay_token)

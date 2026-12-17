@@ -54,6 +54,9 @@ CAPABILITY_KEYS = (
     "BRIDGE_CRED_LANE",
     "BRIDGE_CRED_LEASE",
 )
+#: 公开 cred-broker URL 的既有 canonical（docs/gitcred-envfile-20261214.md）。
+#: 仅当现有 admin/env/lane.env 均无有效公开 URL 时告警回退，不是新增配置源。
+DEFAULT_CRED_BROKER_URL = "https://code.stickland.top/v1/cred"
 #: capability token 前缀：cbt_（git）/cbk_（AI）/cba_（API）。PAT（ghp_ 等）
 #: 一律不匹配——这是“绝不回退静态凭据”的结构性保证。
 CAPABILITY_TOKEN_RE = re.compile(r"^cb[tak]_[A-Za-z0-9_-]{8,}$")
@@ -122,6 +125,49 @@ def enabled(cfg: Any = None, environ: Mapping[str, str] | None = None) -> bool:
 
 def mode(cfg: Any = None, environ: Mapping[str, str] | None = None) -> str:
     return MODE_CAPABILITY if enabled(cfg, environ) else MODE_STAGED
+
+
+def _valid_cred_url(raw: Any) -> str:
+    """公开 broker URL 校验：http(s) + host + 禁止 userinfo；不打印原值。"""
+    text = str(raw or "").strip()
+    if not text or any(ch.isspace() for ch in text):
+        return ""
+    try:
+        parsed = urlparse(text)
+    except ValueError:
+        return ""
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return ""
+    if parsed.username or parsed.password:
+        return ""
+    return text
+
+
+def resolve_cred_url(
+    environ: Mapping[str, str] | None = None, *, url: str = ""
+) -> str:
+    """从现有 admin/env 或 lane.env 取公开 ``BRIDGE_CRED_URL``（绝不回传值日志）。
+
+    优先级：显式调用值（已校验的 lane 配置）→ 进程/admin env →
+    ``BRIDGE_CRED_LEASE_ENV_FILE``/默认 lane.env → 既有 canonical。缺失或非法
+    时只记录告警（键名/host 来源，不打印原值），并回退官方 canonical。
+    """
+    env = os.environ if environ is None else environ
+    explicit = _valid_cred_url(url)
+    if explicit:
+        return explicit
+    from_env = _valid_cred_url(env.get("BRIDGE_CRED_URL"))
+    if from_env:
+        return from_env
+    loaded, _errors = _read_lease_env(env)
+    from_file = _valid_cred_url(loaded.get("BRIDGE_CRED_URL"))
+    if from_file:
+        return from_file
+    logger.warning(
+        "BRIDGE_CRED_URL 未从 env/lane.env 解析到有效公开 URL；回退既有 canonical=%s",
+        DEFAULT_CRED_BROKER_URL,
+    )
+    return DEFAULT_CRED_BROKER_URL
 
 
 def _parse_rfc3339(name: str, raw: str) -> datetime:
@@ -345,13 +391,19 @@ def refresh_code(
     bridge_install_path: str = "/usr/local/bin/bridge",
     install_dir: str = "/usr/local/bin",
     expected_version: str = "",
+    cred_url: str = "",
 ) -> str:
     """生成远端 existing-lease 刷新脚本：更新 bridge 二进制 → cred install → scrub。
 
-    脚本只含公开 URL/sha/路径/期望版本，不含任何 BRIDGE_CRED_* 值；marker
-    line 为 ``__CRED_REFRESH__ <json>``。缺省旧 bridge 没有 ``cred`` 子命令时
-    ensure_bridge_cred_shims 会降级记录，不伪报安装成功，由门禁按健康字段复核。
+    仅含公开 URL（bridge 下载 URL + 显式传给 cred install/doctor 的
+    ``BRIDGE_CRED_URL``，取自现有 env/lane.env，缺失回退既有 canonical）、
+    sha/路径/期望版本，绝不含 token/capability 等其余 BRIDGE_CRED_* 值。
+    cred install/doctor 对 ``/root``、``/tmp`` 两个 HOME 逐一显式传
+    ``BRIDGE_CRED_URL`` 执行；doctor 失败时返回脱敏截断（约 2KB）输出并报出
+    失败 HOME。marker line 为 ``__CRED_REFRESH__ <json>``。缺省旧 bridge
+    没有 ``cred`` 子命令时 ensure_bridge_cred_shims 会降级记录，不伪报安装成功。
     """
+    resolved_cred_url = resolve_cred_url(url=cred_url)
     return (
         "import hashlib, json, os, shutil, subprocess, tempfile, urllib.request\n"
         f"BRIDGE_URL = {str(bridge_url or '')!r}\n"
@@ -359,6 +411,7 @@ def refresh_code(
         f"BRIDGE_BIN = {str(bridge_install_path or '/usr/local/bin/bridge')!r}\n"
         f"INSTALL_DIR = {str(install_dir or '/usr/local/bin')!r}\n"
         f"EXPECTED_VERSION = {str(expected_version or '').strip()!r}\n"
+        f"BRIDGE_CRED_URL = {resolved_cred_url!r}\n"
         "GIT_CRED_CAPABILITY = True\n"
         + _GIT_CRED_CAPABILITY_TEMPLATE
         + _BRIDGE_CRED_SHIMS_TEMPLATE
@@ -438,7 +491,10 @@ if _report["bridge"].get("state") == "failed":
 else:
     try:
         _shims = ensure_bridge_cred_shims(
-            bridge_bin=str(BRIDGE_BIN), install_dir=str(INSTALL_DIR), capability=True
+            bridge_bin=str(BRIDGE_BIN),
+            install_dir=str(INSTALL_DIR),
+            capability=True,
+            cred_url=str(BRIDGE_CRED_URL),
         )
     except Exception as exc:
         _shims = {"install": {"state": "degraded", "reason": type(exc).__name__}}
@@ -454,10 +510,20 @@ else:
     )
     _reason = ""
     _install = _report.get("install") if isinstance(_report.get("install"), dict) else {}
+    _doctor = _report.get("doctor") if isinstance(_report.get("doctor"), dict) else {}
+    _failed_homes = []
+    for _part in (_install, _doctor):
+        for _home in _part.get("failed_homes") or []:
+            if _home not in _failed_homes:
+                _failed_homes.append(_home)
+    if _failed_homes:
+        _report["failed_homes"] = _failed_homes
     if _report["bridge"].get("state") == "failed":
         _reason = "bridge_update_failed"
     elif _install.get("state") != "installed":
         _reason = "cred_install_" + str(_install.get("reason") or _install.get("state") or "failed")
+    elif _doctor and not _doctor.get("ok"):
+        _reason = "cred_doctor_failed"
     elif not _report["helper_found"]:
         _reason = "cred_helper_missing"
     elif not _report["lease_found"]:
