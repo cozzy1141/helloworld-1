@@ -2013,7 +2013,12 @@ def _redact_limit(text: Any, limit: int, *secrets: str) -> str:
 CRED_DIAGNOSTIC_LIMIT = 2048
 
 
-def _safe_cred_diagnostic(text: Any, secrets: tuple[str, ...] = (), *, limit: int = CRED_DIAGNOSTIC_LIMIT) -> str:
+def _safe_cred_diagnostic(
+    text: Any,
+    secrets: tuple[str, ...] = (),
+    *,
+    limit: int = CRED_DIAGNOSTIC_LIMIT,
+) -> str:
     if not text:
         return ""
     safe = logging_setup.redact_text(str(text), limit=limit * 4)
@@ -4869,23 +4874,34 @@ class LeaseManager:
                     reason += ":" + _redact(str(stderr)[-160:], self.relay_token)
                 if isinstance(report, dict) and not report.get("ok"):
                     _doctor = report.get("doctor")
-                    _detail = (
-                        _doctor.get("output")
-                        if isinstance(_doctor, dict) and _doctor.get("output")
-                        else ""
-                    )
+                    _install = report.get("install")
+                    _detail = ""
+                    _detail_kind = ""
+                    _report_reason = str(report.get("reason") or "")
+                    if _report_reason.startswith("cred_install") and isinstance(
+                        _install, dict
+                    ) and _install.get("output"):
+                        _detail = str(_install.get("output"))
+                        _detail_kind = "install"
+                    elif isinstance(_doctor, dict) and _doctor.get("output"):
+                        _detail = str(_doctor.get("output"))
+                        _detail_kind = "doctor"
+                    elif isinstance(_install, dict) and _install.get("output"):
+                        _detail = str(_install.get("output"))
+                        _detail_kind = "install"
                     if _detail:
                         _pair_secrets = [
                             str(v)
                             for k, v in pairs.items()
                             if k != "BRIDGE_CRED_URL" and str(v or "")
                         ]
-                        _safe_detail = _redact_limit(
-                            str(_detail), 2048, self.relay_token, *_pair_secrets
+                        _safe_detail = _safe_cred_diagnostic(
+                            _detail, (self.relay_token, *_pair_secrets)
                         )
-                        reason += ":doctor=" + _safe_detail
+                        reason += f":{_detail_kind}=" + _safe_detail
                         logger.warning(
-                            "lease_cred_refresh_doctor_output lease_id=%s output=%s",
+                            f"lease_cred_refresh_{_detail_kind}_output "
+                            "lease_id=%s output=%s",
                             lease_id,
                             _safe_detail,
                         )
@@ -7539,7 +7555,11 @@ class LeaseManager:
             if alive:
                 _record("succeeded")
                 return True
-            _record("failed", _redact(err or "probe_after_restart_failed", token, self.relay_token))
+            probe_error = _redact(
+                err or "probe_after_restart_failed", token, self.relay_token
+            )
+            probe_error += self._cred_doctor_failure_suffix(stdout or "", token)
+            _record("failed", probe_error)
             return False
         except Exception as exc:  # noqa: BLE001 — 重启失败只影响本次探活
             try:
@@ -7609,6 +7629,24 @@ class LeaseManager:
                 account=rec.get("account") or "",
             )
             if not alive:
+                probe_error = _redact(
+                    _err or "probe_after_restart_failed", token, self.relay_token
+                )
+                probe_error += self._cred_doctor_failure_suffix(
+                    stdout or "", token
+                )
+                now = self.now()
+                try:
+                    self._update_if(
+                        lease_id,
+                        LEASE_ACTIVE,
+                        restart_serve_state="failed",
+                        restart_serve_finished_at=now,
+                        restart_serve_error=probe_error,
+                        updated=now,
+                    )
+                except Exception:  # noqa: BLE001 — 状态写失败不掩盖原失败
+                    pass
                 return False
             self._spawn(
                 self._blocking_wait_worker,
@@ -7810,22 +7848,30 @@ class LeaseManager:
                 secrets.append(str(value))
         return tuple(secrets)
 
+    def _cred_doctor_failure_suffix(self, stdout: str, *extra: str) -> str:
+        """从 bootstrap stdout 提取失败的 doctor.output，返回 ``:doctor=<safe>``。"""
+        doctor = _safe_json(_marker(stdout or "", "__BRIDGE_CRED_DOCTOR__"))
+        if not isinstance(doctor, dict) or doctor.get("ok") is not False:
+            return ""
+        detail = str(doctor.get("output") or "")
+        if not detail:
+            return ""
+        safe = _safe_cred_diagnostic(
+            detail, self._cred_diagnostic_secrets(*extra)
+        )
+        return ":doctor=" + safe if safe else ""
+
     def _bootstrap_failure_reason(
         self, stdout: str, stderr: str, rc: int, *extra: str
     ) -> str:
         """bootstrap 失败原因：保留 rc 前缀并带出脱敏截断诊断（优先 doctor 原文）。"""
         reason = f"bootstrap_rc={rc}"
-        doctor = _safe_json(_marker(stdout or "", "__BRIDGE_CRED_DOCTOR__"))
-        detail = ""
-        if isinstance(doctor, dict):
-            detail = str(doctor.get("output") or "")
-        secrets = self._cred_diagnostic_secrets(*extra)
-        if detail:
-            safe = _safe_cred_diagnostic(detail, secrets)
-            if safe:
-                return reason + ":doctor=" + safe
+        suffix = self._cred_doctor_failure_suffix(stdout, *extra)
+        if suffix:
+            return reason + suffix
         raw = _e_or(stderr, stdout)
         if raw:
+            secrets = self._cred_diagnostic_secrets(*extra)
             safe_raw = _safe_cred_diagnostic(raw[-CRED_DIAGNOSTIC_LIMIT:], secrets)
             if safe_raw:
                 return reason + ":output=" + safe_raw
@@ -7843,21 +7889,25 @@ class LeaseManager:
         if isinstance(install, dict):
             state = str(install.get("state") or "")
             if state != "installed":
-                return "cred_install_degraded:" + str(
+                base = "cred_install_degraded:" + str(
                     install.get("reason") or install.get("rc") or "unknown"
                 )
+                detail = str(install.get("output") or "")
+                if detail:
+                    safe = _safe_cred_diagnostic(
+                        detail, self._cred_diagnostic_secrets()
+                    )
+                    if safe:
+                        return base + ":output=" + safe
+                return base
         readiness = _safe_json(_marker(stdout or "", "__BRIDGE_CRED_READINESS__"))
         if isinstance(readiness, dict) and readiness.get("ready") is False:
             return "cred_readiness_failed"
         doctor = _safe_json(_marker(stdout or "", "__BRIDGE_CRED_DOCTOR__"))
         if isinstance(doctor, dict) and doctor.get("ok") is False:
-            detail = str(doctor.get("output") or "")
-            if detail:
-                safe = _safe_cred_diagnostic(
-                    detail, self._cred_diagnostic_secrets()
-                )
-                if safe:
-                    return "cred_doctor_failed:doctor=" + safe
+            suffix = self._cred_doctor_failure_suffix(stdout)
+            if suffix:
+                return "cred_doctor_failed" + suffix
             return "cred_doctor_failed"
         gitcred = _safe_json(_marker(stdout or "", "__BRIDGE_GITCRED__"))
         if (

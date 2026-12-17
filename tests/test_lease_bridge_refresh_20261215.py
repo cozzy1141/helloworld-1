@@ -866,3 +866,33 @@ def test_bridge_policy_bootstrap_rc_nonzero_carries_doctor_output(
         assert DOCTOR_ENV_FAIL in logs
     finally:
         mgr.shutdown()
+
+
+def test_bootstrap_install_degraded_output_visible_and_redacted(
+    tmp_path: Path, clean_capability_env
+):
+    fake_token = CRED_ENV["BRIDGE_CRED_TOKEN"]
+    detail = "[FAIL] install output missing helper token=" + fake_token
+    install = {
+        "state": "degraded",
+        "rc": 1,
+        "reason": "shim-conflict",
+        "bridge_bin": "/usr/local/bin/bridge",
+        "dir": "/usr/local/bin",
+        "homes": {"/root": {"state": "degraded", "rc": 1, "reason": "shim-conflict"}},
+        "failed_home": "/root",
+        "failed_homes": ["/root"],
+        "output": detail,
+    }
+    stdout = OK_STDOUT + (
+        "__BRIDGE_CRED_INSTALL__ " + json.dumps(install, sort_keys=True) + "\n"
+    )
+    rt = FakeRuntime()
+    mgr, store = _make_mgr(tmp_path, rt, capability=True)
+    try:
+        why = mgr._verify_bridge_refresh_stdout(stdout)
+        assert why.startswith("cred_install_degraded:shim-conflict")
+        assert "[FAIL] install output missing helper" in why
+        assert fake_token not in why
+    finally:
+        mgr.shutdown()

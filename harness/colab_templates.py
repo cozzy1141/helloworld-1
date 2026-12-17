@@ -444,6 +444,7 @@ def ensure_bridge_cred_shims(
     failed_install_homes = []
     first_install_rc = 0
     first_install_reason = ""
+    first_install_output = ""
     for home in home_list:
         home_cfg = os.path.join(home, ".gitconfig")
         try:
@@ -471,14 +472,19 @@ def ensure_bridge_cred_shims(
             per_home_install[home] = {"state": "installed", "rc": 0}
             continue
         reason = _bridge_cred_install_home_reason(output, exc_name)
-        per_home_install[home] = {
+        home_doc = {
             "state": "degraded",
             "rc": rc,
             "reason": reason,
         }
+        safe_out = _sanitize_bridge_cred_output(output, 1024)
+        if safe_out:
+            home_doc["output"] = safe_out
+        per_home_install[home] = home_doc
         if not failed_install_homes:
             first_install_rc = rc
             first_install_reason = reason
+            first_install_output = safe_out
         failed_install_homes.append(home)
 
     if not failed_install_homes:
@@ -500,6 +506,8 @@ def ensure_bridge_cred_shims(
             "failed_home": failed_install_homes[0],
             "failed_homes": failed_install_homes,
         }
+        if first_install_output:
+            install_state["output"] = first_install_output
     print("__BRIDGE_CRED_INSTALL__", json.dumps(install_state, sort_keys=True), flush=True)
     if install_state["state"] != "installed":
         print(
