@@ -52,6 +52,9 @@ func (r *acpRunner) noteSessionCwd(cwd string) {
 	r.sessionCwdMu.Lock()
 	r.sessionCwd = cwd
 	r.sessionCwdMu.Unlock()
+	if r.preBind != nil {
+		r.preBind.noteCwd(cwd)
+	}
 }
 
 func (r *acpRunner) currentSessionCwd() string {

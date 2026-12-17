@@ -411,6 +411,34 @@ func (c *coldStart) observeAdapterLine(line []byte) (keep bool) {
 	return true
 }
 
+// markLocalInitAnswered records an initialize id answered by the dispatch cwd
+// gate before the adapter started. Cold-start must not answer the same id
+// again on its own budget, and must drop the adapter's matching response.
+func (c *coldStart) markLocalInitAnswered(key string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stopped || c.initSeen {
+		return
+	}
+	if c.localInitIDs == nil {
+		c.localInitIDs = map[string]bool{}
+	}
+	c.localInitIDs[key] = true
+	if _, ok := c.pending[key]; ok {
+		delete(c.pending, key)
+		out := c.order[:0]
+		for _, id := range c.order {
+			if id != key {
+				out = append(out, id)
+			}
+		}
+		c.order = out
+	}
+}
+
 func (c *coldStart) stop() {
 	c.mu.Lock()
 	c.stopped = true
