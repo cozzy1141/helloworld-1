@@ -120,6 +120,13 @@ marker_exists=yes
 old_exists=no new_exists=yes
 ```
 
+## beta 合入前置与推送
+
+- 推送分支前 `origin/beta` 前进到 `094f646`（仅新增无关报告
+  `reports/dash-overview-colab-backtest-20261218.md`）；将 `origin/beta` 合入本分支
+  无冲突，合并后复跑 `make test-session-backups-retention` 仍 12 例 OK。
+- 仅推本分支并 fast-forward 合入 `beta`，不 force、不直推 `main`。
+
 ## 部署提示
 
 控制面部署后先跑 dry-run（门关闭也安全，只报候选）；确认已结算会话已迁移/归档后，
