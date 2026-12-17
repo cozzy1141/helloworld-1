@@ -450,3 +450,123 @@ func TestRefreshReconcilesRegistryTranscriptsRelayAndCodeg(t *testing.T) {
 		t.Fatalf("overview 也必须透传 mismatch 供红标: %+v", snap2.Overview)
 	}
 }
+
+func TestBackendPoolAttributionUsesMetadataNotNamePrefix(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	idColab := "11111111-1111-4111-8111-111111111111"
+	idKaggle := "22222222-2222-4222-8222-222222222222"
+	idLocal := "33333333-3333-4333-8333-333333333333"
+	events := []sessionlog.Event{
+		{TS: now.Unix() - 30, ID: "s1", Kind: sessionlog.KindStart, Trace: "tr1"},
+		{TS: now.Unix() - 29, ID: "s1", Kind: sessionlog.KindConnect, Backend: "gpu-x", SID: idColab, Trace: "tr1"},
+		{TS: now.Unix() - 2, ID: "s1", Kind: sessionlog.KindHeartbeat, Backend: "gpu-x", SID: idColab, Trace: "tr1"},
+		{TS: now.Unix() - 28, ID: "s2", Kind: sessionlog.KindStart, Trace: "tr2"},
+		{TS: now.Unix() - 27, ID: "s2", Kind: sessionlog.KindConnect, Backend: "gpu-y", SID: idKaggle, Trace: "tr2"},
+		{TS: now.Unix() - 2, ID: "s2", Kind: sessionlog.KindHeartbeat, Backend: "gpu-y", SID: idKaggle, Trace: "tr2"},
+		{TS: now.Unix() - 26, ID: "s3", Kind: sessionlog.KindStart, Trace: "tr3"},
+		{TS: now.Unix() - 25, ID: "s3", Kind: sessionlog.KindConnect, Backend: "workstation", SID: idLocal, Trace: "tr3"},
+		{TS: now.Unix() - 2, ID: "s3", Kind: sessionlog.KindHeartbeat, Backend: "workstation", SID: idLocal, Trace: "tr3"},
+	}
+
+	// 这些 backend 名都不含 colab/kaggle 前缀：必须按配置/卡片元数据归池。
+	cards := []Backend{
+		{Name: "gpu-x", RuntimeKind: "colab"},
+		{Name: "gpu-y", Provider: "kaggle"},
+		{Name: "workstation", Local: true},
+	}
+	pools := backendPoolsOf(cards)
+	reg := buildSessionRegistry(events, now, nil, pools)
+	if reg.Live != 3 {
+		t.Fatalf("应归并 3 条 live: %+v", reg)
+	}
+	if reg.LiveByPool[OverviewPoolColab] != 1 || reg.LiveByPool[OverviewPoolKaggle] != 1 ||
+		reg.LiveByPool[OverviewPoolLocal] != 1 || reg.LiveByPool[OverviewPoolDevice] != 0 {
+		t.Fatalf("按元数据归池错位: %+v", reg.LiveByPool)
+	}
+	if got := poolOfBackend("GPU-X", pools); got != OverviewPoolColab {
+		t.Fatalf("backend 名大小写/映射异常: %q", got)
+	}
+
+	// 事件 SID → 池映射同样走元数据，不靠 backend 名猜。
+	sidPool := map[string]string{}
+	for _, e := range events {
+		if e.Backend == "" {
+			continue
+		}
+		p := poolOfBackend(e.Backend, pools)
+		for _, id := range []string{e.SID, e.Trace} {
+			if key := normalizeSessionID(id); key != "" {
+				sidPool[key] = p
+			}
+		}
+	}
+	dir := t.TempDir()
+	writeTranscriptFile(t, filepath.Join(dir, "pi", idColab+".jsonl"), now.Add(-time.Minute),
+		`{"k":"update","p":{"sessionUpdate":"agent_message_chunk"}}`)
+	tr := scanTranscriptSessions(dir, now, time.Hour, sidPool)
+	if tr.Live != 1 || tr.LiveByPool[OverviewPoolColab] != 1 || tr.poolIDs[strings.ToLower(idColab)] != OverviewPoolColab {
+		t.Fatalf("转录应继承事件 backend 元数据归 colab 池: %+v poolIDs=%+v", tr, tr.poolIDs)
+	}
+}
+
+func TestRefreshRegistryPoolAttributionFromConfiguredBackends(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/health" {
+			_, _ = w.Write([]byte(`{"ok":true,"max_jobs":4,"max_sessions":4}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	policy, leases := writeSchedBase(t, dir)
+	now := time.Now()
+	nowUnix := now.Unix()
+	evPath := filepath.Join(dir, "sessions.jsonl")
+	idColab := "44444444-4444-4444-8444-444444444444"
+	idKaggle := "55555555-5555-4555-8555-555555555555"
+	idLocal := "66666666-6666-4666-8666-666666666666"
+	writeSessionEvents(t, evPath, []sessionlog.Event{
+		{TS: nowUnix - 30, ID: "s1", Kind: sessionlog.KindStart, Trace: "tr1"},
+		{TS: nowUnix - 29, ID: "s1", Kind: sessionlog.KindConnect, Backend: "gpu-x", SID: idColab, Trace: "tr1"},
+		{TS: nowUnix - 2, ID: "s1", Kind: sessionlog.KindHeartbeat, Backend: "gpu-x", SID: idColab, Trace: "tr1"},
+		{TS: nowUnix - 28, ID: "s2", Kind: sessionlog.KindStart, Trace: "tr2"},
+		{TS: nowUnix - 27, ID: "s2", Kind: sessionlog.KindConnect, Backend: "gpu-y", SID: idKaggle, Trace: "tr2"},
+		{TS: nowUnix - 2, ID: "s2", Kind: sessionlog.KindHeartbeat, Backend: "gpu-y", SID: idKaggle, Trace: "tr2"},
+		{TS: nowUnix - 26, ID: "s3", Kind: sessionlog.KindStart, Trace: "tr3"},
+		{TS: nowUnix - 25, ID: "s3", Kind: sessionlog.KindConnect, Backend: "workstation", SID: idLocal, Trace: "tr3"},
+		{TS: nowUnix - 2, ID: "s3", Kind: sessionlog.KindHeartbeat, Backend: "workstation", SID: idLocal, Trace: "tr3"},
+	})
+	backends := fmt.Sprintf(
+		`{"name":"gpu-x","url":%q,"kind":"colab","session":true,"exec":true},`+
+			`{"name":"gpu-y","url":%q,"provider":"kaggle","session":true,"exec":true},`+
+			`{"name":"workstation","local":true,"session":true,"exec":true}`, srv.URL, srv.URL)
+	cfg := Config{
+		History:           5,
+		SchedPolicyPath:   policy,
+		LeasesPath:        leases,
+		SessionEventsPath: evPath,
+		TranscriptsDir:    filepath.Join(dir, "no-transcripts"),
+	}
+	isolateColabStatePaths(t, &cfg)
+	c := New(loadRouter(t, backends), cfg)
+	snap := c.Refresh(context.Background())
+	if snap.SessionRegistry == nil || snap.SessionRegistry.Live != 3 {
+		t.Fatalf("registry 应归并 3 条 live: %+v", snap.SessionRegistry)
+	}
+	if got := snap.SessionRegistry.LiveByPool; got[OverviewPoolColab] != 1 ||
+		got[OverviewPoolKaggle] != 1 || got[OverviewPoolLocal] != 1 || got[OverviewPoolDevice] != 0 {
+		t.Fatalf("配置 backend 名不含前缀时必须按 kind/provider/local 归池: %+v", got)
+	}
+	if snap.Overview == nil {
+		t.Fatal("Refresh 应生成 overview")
+	}
+	for pool, want := range map[string]int64{
+		OverviewPoolColab: 1, OverviewPoolKaggle: 1, OverviewPoolLocal: 1,
+	} {
+		if p := overviewPoolByName(t, snap.Overview, pool); p.Sessions != want {
+			t.Fatalf("overview 池 %s sessions=%d 期望 %d", pool, p.Sessions, want)
+		}
+	}
+}
