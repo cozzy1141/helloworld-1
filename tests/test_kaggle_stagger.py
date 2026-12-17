@@ -43,7 +43,7 @@ def test_pool_fills_at_most_one_slot_per_phase(tmp_path):
     acct = base.make_account(tmp_path, max_concurrent=5)
     ctrl, api, _ = base.make_ctrl(tmp_path, [acct])
     iv = interval_for(5)
-    assert iv == 12240  # (12h + 5h) / 5
+    assert iv == kl.DEFAULT_STAGGER_MIN_INTERVAL_S == 14400  # 3.4h 被 4h shaping 下限托住
 
     assert ctrl._ensure_pool(T0) == 1, "冷启动第一次提交"
     assert len(api.pushed) == 1
@@ -272,9 +272,16 @@ def test_phase_interval_follows_state_p50(tmp_path):
     value, detail = ctrl._queue_est(T0 + 60, ctrl.store.all())
     assert (value, detail["source"]) == (3 * 3600, "state_p50")
     interval, plan = ctrl._stagger_interval(acct, T0 + 60, ctrl.store.all())
-    assert interval == pytest.approx((12 * 3600 + 3 * 3600) / 5)
+    # PLAN：提交整形 ≤1 台/4h，故 (12h+3h)/5=3h 仍被 4h 下限托住。
+    assert interval == kl.DEFAULT_STAGGER_MIN_INTERVAL_S
     assert plan["queue_est_s"] == 3 * 3600
     assert plan["cycle_s"] == 15 * 3600
+    # queue p50 足够大时公式项才主导（(12h+10h)/5=4.4h > 4h）。
+    for rec in ctrl.store.all():
+        rec["queue_latency_s"] = 10 * 3600
+        ctrl.store.upsert(rec)
+    interval2, _ = ctrl._stagger_interval(acct, T0 + 60, ctrl.store.all())
+    assert interval2 == pytest.approx((12 * 3600 + 10 * 3600) / 5)
 
     # 滚动窗口外的旧样本不参与（7 天前）
     for rec in ctrl.store.all():
@@ -360,7 +367,8 @@ def test_snapshot_exposes_stagger_plan(tmp_path):
     assert plan["interval_s"] == int(interval_for(5))
     assert plan["cycle_s"] == int(12 * 3600 + QUEUE_EST_S)
     assert plan["queue_est"]["source"] == "default"
-    assert plan["slot_phase_s"] == [0, 12240, 24480, 36720, 48960]
+    iv = int(interval_for(5))
+    assert plan["slot_phase_s"] == [slot * iv for slot in range(5)]
     assert plan["push_allowed"] is False
     assert plan["gate_reason"] == "phase_pace"
     assert plan["next_push_at"] == int(T0 + interval_for(5))
