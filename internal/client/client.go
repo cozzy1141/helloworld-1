@@ -329,6 +329,14 @@ func (e *HTTPStatusError) Error() string {
 	return e.Status + ": " + e.Body
 }
 
+// IsCredSpawnRejected distinguishes the pre-stream credential gate from a
+// generic 503 (a busy backend or an empty relay).
+func IsCredSpawnRejected(err error) bool {
+	var e *HTTPStatusError
+	return errors.As(err, &e) && e.Code == http.StatusServiceUnavailable &&
+		strings.HasPrefix(e.Body, proto.CredSpawnRejected+":")
+}
+
 // FailureOf 把一次客户端错误的失败分类归到 Health.Failure 常量。
 // 逐后端展示（agent status / reconcile）用它把“超时”与“HTTP 503”分开标，
 // 单个后端失败只影响它自己那一行。
@@ -605,12 +613,15 @@ type ExecReq struct {
 	// Trace 是控制面生成的短 id；作为 X-Bridge-Trace 头发送，服务端会在
 	// meta/exit 事件和日志里回显，失败时便于定位具体执行端/进程。
 	Trace string `json:"trace,omitempty"`
+	// SkipBackendEnv uses the session's env defaults for maintenance Execs.
+	// Only affects client-side assembly; it is not part of the wire request.
+	SkipBackendEnv bool `json:"-"`
 }
 
 // Exec 提交一次性任务并逐条回调事件；返回退出码。
 func (c *Client) Exec(ctx context.Context, r ExecReq, onEvent func(Event)) (int, error) {
 	// 合并后端声明的环境变量；请求里显式给的 env 优先级更高。
-	if len(c.B.Env) > 0 {
+	if !r.SkipBackendEnv && len(c.B.Env) > 0 {
 		merged := make(map[string]string, len(c.B.Env)+len(r.Env))
 		for k, v := range c.B.Env {
 			merged[k] = v
@@ -639,7 +650,7 @@ func (c *Client) Exec(ctx context.Context, r ExecReq, onEvent func(Event)) (int,
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return -1, fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(msg)))
+		return -1, &HTTPStatusError{Status: resp.Status, Code: resp.StatusCode, Body: strings.TrimSpace(string(msg))}
 	}
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(make([]byte, 64<<10), 16<<20)

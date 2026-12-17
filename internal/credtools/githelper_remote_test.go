@@ -259,3 +259,138 @@ func TestDoctorBrokerRemoteCheck(t *testing.T) {
 		t.Fatalf("missing rewrite must fail capability-only doctor: %+v ok=%v ready=%v", c2, rep2.OK, rep2.Ready)
 	}
 }
+
+// New-lease regression across the four gitconfig states the field hits:
+// missing file, empty file, helper-only file, and an existing wrong target.
+func TestInstallBrokerRemoteRewriteRepairsAllConfigStates(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("requires git")
+	}
+	const broker = "https://code.stickland.top/v1/cred"
+	const prefix = "https://code.stickland.top/v1/cred/v1/git/git/github/"
+	const key = "url." + prefix + ".insteadOf"
+	cases := []struct {
+		name       string
+		setup      func(t *testing.T, path string)
+		wantHelper bool
+	}{
+		{"absent", func(t *testing.T, path string) {
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}, false},
+		{"empty", func(t *testing.T, path string) {
+			if err := os.WriteFile(path, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, false},
+		{"helper-only", func(t *testing.T, path string) {
+			if err := os.WriteFile(path, []byte("[credential]\n\thelper = !cred-git-helper\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, true},
+		{"wrong-target", func(t *testing.T, path string) {
+			raw := "[credential]\n\thelper = !cred-git-helper\n[url \"" + prefix + "\"]\n\tinsteadOf = https://wrong.example/\n"
+			if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			home := filepath.Join(root, "home")
+			path := filepath.Join(home, ".gitconfig")
+			if err := os.MkdirAll(home, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			tc.setup(t, path)
+			if err := InstallBrokerRemoteRewrite(path, broker); err != nil {
+				t.Fatalf("install rewrite: %v", err)
+			}
+			out, err := exec.Command("git", "config", "--file", path, "--get-all", key).Output()
+			if err != nil {
+				t.Fatalf("git config get-all: %v", err)
+			}
+			got := strings.Fields(string(out))
+			if len(got) != 2 || !((got[0] == "https://github.com/" && got[1] == "git@github.com:") || (got[0] == "git@github.com:" && got[1] == "https://github.com/")) {
+				t.Fatalf("insteadOf values = %v, want https://github.com/ + git@github.com:", got)
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantHelper && !strings.Contains(string(raw), "!cred-git-helper") {
+				t.Fatalf("existing helper was lost: %s", raw)
+			}
+			if strings.Contains(string(raw), "cbt_") || strings.Contains(string(raw), "wrong.example") {
+				t.Fatalf("unexpected stale/secret content: %s", raw)
+			}
+			if runtime.GOOS != "windows" {
+				fi, err := os.Stat(path)
+				if err != nil || fi.Mode().Perm() != 0o600 {
+					t.Fatalf("gitconfig mode = %v err=%v, want 0600", fi, err)
+				}
+			}
+			// A fresh Git process must expand both upstreams to the exact broker prefix.
+			env := []string{"HOME=" + home, "XDG_CONFIG_HOME=" + filepath.Join(home, ".config"), "GIT_CONFIG_NOSYSTEM=1", "GIT_DIR=" + os.DevNull}
+			for _, v := range os.Environ() {
+				k, _, _ := strings.Cut(strings.ToUpper(v), "=")
+				if k == "PATH" || k == "SYSTEMROOT" {
+					env = append(env, v)
+				}
+			}
+			for remote, want := range map[string]string{
+				"https://github.com/org/repo.git": prefix + "org/repo.git",
+				"git@github.com:org/repo.git":     prefix + "org/repo.git",
+			} {
+				cmd := exec.Command("git", "ls-remote", "--get-url", remote)
+				cmd.Dir, cmd.Env = root, env
+				gotURL, err := cmd.Output()
+				if err != nil || strings.TrimSpace(string(gotURL)) != want {
+					t.Fatalf("fresh git expansion of %s = %q,%v want %q", remote, strings.TrimSpace(string(gotURL)), err, want)
+				}
+			}
+		})
+	}
+}
+
+func TestDoctorBrokerRemoteFalseOKStates(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		vals []string
+		want string
+	}{
+		{"helper-present-but-insteadOf-missing", nil, "broker git remote rewrite missing"},
+		{"wrong-target", []string{"https://wrong.example/"}, "broker git remote rewrite wrong target"},
+		{"mixed-wrong-target", []string{"https://github.com/", "https://wrong.example/"}, "broker git remote rewrite wrong target"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := fullEnv(time.Now())
+			opts := doctorFor(env, []string{HelperName, LeaseName}, []string{"!cred-git-helper"})
+			opts.GitConfig = func(key string) ([]string, error) {
+				if strings.Contains(key, "insteadOf") {
+					return tc.vals, nil
+				}
+				return []string{"!cred-git-helper"}, nil
+			}
+			rep := Doctor(opts)
+			c, found := checkByName(rep, "broker-remote")
+			if !found || c.OK || rep.Ready || !strings.Contains(c.Detail, tc.want) {
+				t.Fatalf("false-ready: found=%v check=%+v ready=%v ok=%v", found, c, rep.Ready, rep.OK)
+			}
+			// Helper check itself is still healthy: only the rewrite check fails.
+			gh, _ := checkByName(rep, "gitconfig")
+			if !gh.OK {
+				t.Fatalf("helper check unexpectedly failed: %+v", gh)
+			}
+			// Capability-only makes it fatal and exits non-OK.
+			opts.CapabilityOnly = true
+			repFatal := Doctor(opts)
+			cf, _ := checkByName(repFatal, "broker-remote")
+			if cf.OK || !cf.Fatal || repFatal.OK || repFatal.Ready {
+				t.Fatalf("capability-only false-ready: check=%+v ok=%v ready=%v", cf, repFatal.OK, repFatal.Ready)
+			}
+		})
+	}
+}

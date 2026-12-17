@@ -13,6 +13,7 @@ import (
 
 	"github.com/stickland1101/bridge/internal/client"
 	"github.com/stickland1101/bridge/internal/credbroker"
+	"github.com/stickland1101/bridge/internal/credgate"
 	"github.com/stickland1101/bridge/internal/credtools"
 	"github.com/stickland1101/bridge/internal/pathrewrite"
 	"github.com/stickland1101/bridge/internal/preflight"
@@ -92,16 +93,37 @@ func TestDispatchWaitsForSessionCwdBeforeRepoBinding(t *testing.T) {
 				t.Fatal(err)
 			}
 			tokenMap := writeLeaseTokenMap(t, string(mapBody), 0o600)
+			// Configured credential dispatch now requires a verified lane refresh.
+			// Drive the real refresh script against a fake bridge that emits the
+			// exact broker rewrite proof; repo binding remains the subject here.
+			const testBrokerURL = "https://cred.example/v1"
+			report, err := json.Marshal(credRefreshReport{
+				OK: boolPtr(true), Result: "ok", DiskVersion: testLaneVersion,
+				ShimsOK: true, StagedClean: true, GitConfigOK: true,
+				GitRemoteRewriteOK: true, GitRemoteRewrite: 1,
+				GitRewriteProof: credgate.BrokerRewriteProof(testBrokerURL),
+				UpdateMode:      "none", ServeRestart: "skipped",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			fakeBridge := filepath.Join(root, "fake-bridge")
+			fakeScript := "#!/bin/sh\ncase \"$*\" in\n  --version) echo \"bridge " + testLaneVersion + "\" ;;\n  \"cred refresh-lane -h\") exit 0 ;;\n  *) printf '%s\\n' '" + string(report) + "' ;;\nesac\n"
+			if err := os.WriteFile(fakeBridge, []byte(fakeScript), 0o755); err != nil {
+				t.Fatal(err)
+			}
 			envFile := map[string]string{
-				envCredDispatch:       "on",
-				envCredAdminSocket:    sock,
-				envCredBrokerURL:      "https://cred.example/v1",
-				envCredDispatchMode:   credDispatchModeLease,
-				envCredCapabilityOnly: "on",
-				envCredDeclaration:    `{"repo":"stickland1101/bridge.git"}`,
-				envCredLeaseTokenMap:  tokenMap,
-				envCredLaneVersion:    testLaneVersion,
-				envCredRefresh:        "off",
+				envCredDispatch:        "on",
+				envCredAdminSocket:     sock,
+				envCredBrokerURL:       testBrokerURL,
+				envCredDispatchMode:    credDispatchModeLease,
+				envCredCapabilityOnly:  "on",
+				envCredDeclaration:     `{"repo":"stickland1101/bridge.git"}`,
+				envCredLeaseTokenMap:   tokenMap,
+				envCredLaneVersion:     testLaneVersion,
+				envCredRefresh:         "on",
+				credgate.EnvBridgePath: fakeBridge,
+				credgate.EnvInstallDir: filepath.Join(root, "bin"),
 			}
 			if !tc.gitInit {
 				folderBody, err := json.Marshal(map[string]any{
