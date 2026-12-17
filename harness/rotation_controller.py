@@ -3241,6 +3241,7 @@ class RotationController:
             logger.warning(
                 "rotation eligibility account=%s backend=%s eligible=%s reason=%s "
                 "blockers=%s blocked_by=%s tier=%s tier_samples=%s probe_eligible=%s "
+                "cooldown_tier=%s cooldown_state=%s cooldown_reason=%s half_open_probe=%s "
                 "remaining_s=%d starts_24h=%s/%s hours_24h=%.2f/%.2f "
                 "failures=%s cooldown_s=%d backoff_s=%d death_backoff_s=%d short_claim_s=%d",
                 row.get("slug") or "",
@@ -3252,6 +3253,10 @@ class RotationController:
                 row.get("tier") or "-",
                 row.get("tier_samples") if row.get("tier_samples") is not None else "-",
                 "true" if row.get("probe_eligible") else "false",
+                row.get("cooldown_tier") or "-",
+                row.get("cooldown_state") or "-",
+                row.get("cooldown_reason") or "-",
+                "true" if row.get("half_open_probe") else "false",
                 max(
                     _rem(row.get("cooldown_until")),
                     _rem(row.get("backoff_until")),
