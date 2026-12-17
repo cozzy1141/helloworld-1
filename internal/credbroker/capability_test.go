@@ -120,14 +120,11 @@ func TestAuthorizeDimensions(t *testing.T) {
 	}
 }
 
-func TestAuthorizeWildcardRepoBinding(t *testing.T) {
+func TestAuthorizeExactRepoBinding(t *testing.T) {
 	s := newTestStore(t)
-	tok, cap := issue(t, s, IssueInput{Trace: "tr-wild", Repo: "stickland1101/*.git",
+	tok, _ := issue(t, s, IssueInput{Trace: "tr-exact", Repo: "stickland1101/bridge.git",
 		Grants: []Grant{{Entry: "git/test", Ops: []string{OpFetch, OpPush},
 			RefAllow: []string{"refs/heads/fix/*"}}}})
-	if cap.Repo != "stickland1101/*.git" {
-		t.Fatalf("binding not preserved: %q", cap.Repo)
-	}
 	cases := []struct {
 		name  string
 		repo  string
@@ -135,7 +132,9 @@ func TestAuthorizeWildcardRepoBinding(t *testing.T) {
 	}{
 		{"matching repo", "stickland1101/bridge.git", true},
 		{"matching repo without git suffix", "stickland1101/bridge", true},
-		{"sibling repo", "stickland1101/other.git", true},
+		{"sibling repo", "stickland1101/other.git", false},
+		{"empty repo", "", false},
+		{"wildcard request", "stickland1101/*.git", false},
 		{"case folded", "Stickland1101/Bridge.GIT", true},
 		{"different owner", "someoneelse/bridge.git", false},
 		{"extra segment", "stickland1101/team/bridge.git", false},
@@ -157,16 +156,14 @@ func TestAuthorizeWildcardRepoBinding(t *testing.T) {
 		})
 	}
 	if _, d := s.Authorize(tok, "git/test", "stickland1101/bridge.git", OpPush, "refs/heads/fix/x"); d != nil {
-		t.Fatalf("push through wildcard binding denied: %v", d)
+		t.Fatalf("push through exact binding denied: %v", d)
 	}
-
-	concrete, _ := issue(t, s, IssueInput{Trace: "tr-concrete", Repo: "stickland1101/bridge.git",
-		Grants: []Grant{{Entry: "git/test", Ops: []string{OpFetch}}}})
-	if _, d := s.Authorize(concrete, "git/test", "stickland1101/bridge.git", OpFetch, ""); d != nil {
-		t.Fatalf("concrete binding denied exact repo: %v", d)
-	}
-	if _, d := s.Authorize(concrete, "git/test", "stickland1101/other.git", OpFetch, ""); d == nil || d.Code != CodeRepoNotAllowed {
-		t.Fatalf("concrete binding allowed another repo: %v", d)
+	for _, repo := range []string{"", "stickland1101/*.git"} {
+		_, _, err := s.Issue(IssueInput{Repo: repo, Grants: []Grant{{Entry: "git/test", Ops: []string{OpFetch}}}})
+		d, ok := err.(*Denial)
+		if !ok || d.Code != CodeRepoNotAllowed {
+			t.Fatalf("fetch-only issue for %q = %v, want %s", repo, err, CodeRepoNotAllowed)
+		}
 	}
 }
 
@@ -240,14 +237,22 @@ func TestPushRefPolicy(t *testing.T) {
 	}
 }
 
-func TestProtectedRefSurvivesAnOverbroadGrant(t *testing.T) {
-	// Defence in depth: even a grant that allows everything must not reach main.
+func TestLegacyOverbroadGrantCannotAuthorizePush(t *testing.T) {
 	s := newTestStore(t)
-	tok, _ := issue(t, s, IssueInput{Trace: "tr", Repo: "acme/demo",
-		Grants: []Grant{{Entry: "git/test", Ops: []string{OpPush},
-			RefAllow: []string{"*"}, Force: true, Delete: true}}})
-	if _, d := s.Authorize(tok, "git/test", "acme/demo", OpPush, "refs/heads/beta"); d == nil || d.Code != CodeProtectedRef {
-		t.Fatalf("beta push denial = %v", d)
+	g := Grant{Entry: "git/test", Ops: []string{OpPush}, RefAllow: []string{"refs/heads/*"}, Force: true, Delete: true}
+	if _, _, err := s.Issue(IssueInput{Trace: "tr", Repo: "acme/demo", Grants: []Grant{g}}); err == nil {
+		t.Fatal("overbroad grant passed issuance")
+	}
+	// A capability that predates validation is still subject to redemption policy.
+	cap := refPolicyCapability(g.RefAllow, false, nil)
+	for ref, want := range map[string]DenialCode{
+		MergeRefBeta: CodeProtectedRef, MergeRefOKXCrawlFull: CodeProtectedRef,
+		"refs/heads/main": CodeProtectedRef, "refs/heads/master": CodeProtectedRef,
+		"refs/heads/investigate/test": CodeScopeExceeded, "refs/heads/crawl/test": CodeScopeExceeded,
+	} {
+		if d := cap.Authorize(time.Now(), "git/test", cap.Repo, OpPush, ref); d == nil || d.Code != want {
+			t.Fatalf("push %s: got %v, want %s", ref, d, want)
+		}
 	}
 }
 

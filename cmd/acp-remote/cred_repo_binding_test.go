@@ -397,7 +397,9 @@ func TestSelectDispatchRepoPerTaskTargets(t *testing.T) {
 func TestSelectDispatchRepoMultiRepoRefusesDeclarationFallback(t *testing.T) {
 	plain := t.TempDir()
 	declared := "stickland1101/bridge.git"
-	if _, _, err := selectDispatchRepo(context.Background(), plain, "/tmp", declared, false, nil, true); err == nil ||
+	process := t.TempDir()
+	initGitRepoWithOrigin(t, process, "https://github.com/"+declared)
+	if _, _, err := selectDispatchRepo(context.Background(), plain, process, declared, false, nil, true); err == nil ||
 		!strings.Contains(err.Error(), plain) || !strings.Contains(err.Error(), declared) {
 		t.Fatalf("multi-repo unresolved workspace err = %v, want refusal naming folder and declaration", err)
 	}
@@ -550,7 +552,7 @@ func TestIssueDispatchCrossRepoLeaseRejected(t *testing.T) {
 	if err == nil || h != nil {
 		t.Fatalf("cross-repo lease minted a capability: h=%+v err=%v", h, err)
 	}
-	if !strings.Contains(err.Error(), "outside the lease binding") {
-		t.Fatalf("cross-repo error = %v, want outside the lease binding", err)
+	if !strings.Contains(err.Error(), "code=repo-not-allowed") {
+		t.Fatalf("cross-repo error = %v, want repo-not-allowed", err)
 	}
 }

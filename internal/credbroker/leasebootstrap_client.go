@@ -147,16 +147,13 @@ type leaseBootstrapRequest struct {
 }
 
 type leaseBootstrapResponse struct {
-	Token            string    `json:"token"`
-	ID               string    `json:"id"`
-	ExpiresAt        time.Time `json:"expires_at"`
-	MaxExpiresAt     time.Time `json:"max_expires_at"`
-	Repo             string    `json:"repo"`
-	Lane             string    `json:"lane"`
-	Lease            string    `json:"lease"`
-	Kind             string    `json:"kind"`
-	RenewIntervalSec int       `json:"renew_interval_s"`
-	MaxRenews        int       `json:"max_renews"`
+	Token        string    `json:"token"`
+	ID           string    `json:"id"`
+	ExpiresAt    time.Time `json:"expires_at"`
+	MaxExpiresAt time.Time `json:"max_expires_at"`
+	capabilityBinding
+	RenewIntervalSec int `json:"renew_interval_s"`
+	MaxRenews        int `json:"max_renews"`
 }
 
 // LeaseSession is the lane host's handle on one bootstrapped capability. It
@@ -193,9 +190,16 @@ func (c *LeaseClient) Bootstrap(ctx context.Context, spec LeaseSpec) (*LeaseSess
 	if out.Token == "" {
 		return nil, fmt.Errorf("cred-lease: broker returned no token")
 	}
+	kind, _ := issueKind(s.Kind, s.Grants) // already validated
+	if err := out.capabilityBinding.check(capabilityBinding{
+		Repo: s.Repo, Lane: s.Lane, Lease: s.Lease, Backend: s.Backend, Kind: kind,
+	}, false); err != nil {
+		c.discardToken(out.Token, "bootstrap-binding-mismatch")
+		return nil, err
+	}
 	cap := &Capability{
 		ID: out.ID, TokenSHA256: tokenSHA256(out.Token), Kind: out.Kind,
-		Trace: s.Trace, Session: s.Session, Lane: out.Lane, Backend: s.Backend,
+		Trace: s.Trace, Session: s.Session, Lane: out.Lane, Backend: out.Backend,
 		Lease: out.Lease, Repo: out.Repo, Grants: cloneGrants(s.Grants),
 		IssuedAt: time.Now().UTC(), ExpiresAt: out.ExpiresAt, MaxExpiresAt: out.MaxExpiresAt,
 		RenewIntervalS: out.RenewIntervalSec, MaxRenews: out.MaxRenews,
@@ -265,25 +269,53 @@ type leaseDeriveRequest struct {
 	Trace   string  `json:"trace,omitempty"`
 	Session string  `json:"session,omitempty"`
 	Lane    string  `json:"lane"`
+	Lease   string  `json:"lease"`
+	Backend string  `json:"backend"`
+	Kind    string  `json:"kind,omitempty"`
 	TTLSec  int     `json:"ttl_s,omitempty"`
 	Repo    string  `json:"repo,omitempty"`
 	Grants  []Grant `json:"grants,omitempty"`
 }
 
+func (s DeriveSpec) request(token string) leaseDeriveRequest {
+	return leaseDeriveRequest{
+		Token: token, Trace: strings.TrimSpace(s.Trace), Session: strings.TrimSpace(s.Session),
+		Lane: strings.TrimSpace(s.Lane), Lease: strings.TrimSpace(s.Lease), Backend: strings.TrimSpace(s.Backend),
+		Kind: strings.ToLower(strings.TrimSpace(s.Kind)), TTLSec: int(s.TTL / time.Second),
+		Repo: strings.TrimSpace(s.Repo), Grants: s.Grants,
+	}
+}
+
 type leaseDeriveResponse struct {
-	Token            string    `json:"token"`
-	ID               string    `json:"id"`
-	ExpiresAt        time.Time `json:"expires_at"`
-	MaxExpiresAt     time.Time `json:"max_expires_at"`
-	Repo             string    `json:"repo"`
-	Lane             string    `json:"lane"`
-	Lease            string    `json:"lease"`
-	Backend          string    `json:"backend"`
-	Kind             string    `json:"kind"`
-	RenewIntervalSec int       `json:"renew_interval_s"`
-	MaxRenews        int       `json:"max_renews"`
-	DerivedFrom      string    `json:"derived_from,omitempty"`
-	Shared           bool      `json:"shared"`
+	Token        string    `json:"token"`
+	ID           string    `json:"id"`
+	ExpiresAt    time.Time `json:"expires_at"`
+	MaxExpiresAt time.Time `json:"max_expires_at"`
+	capabilityBinding
+	RenewIntervalSec int    `json:"renew_interval_s"`
+	MaxRenews        int    `json:"max_renews"`
+	DerivedFrom      string `json:"derived_from,omitempty"`
+	Shared           bool   `json:"shared"`
+}
+
+func (out leaseDeriveResponse) validate(req leaseDeriveRequest) error {
+	if strings.TrimSpace(out.Token) == "" || out.Shared != (out.Token == req.Token) ||
+		out.Shared != (out.DerivedFrom == "") || (out.Shared && len(req.Grants) > 0) {
+		return fmt.Errorf("cred-lease: broker returned an inconsistent derived capability")
+	}
+	if err := checkAdmittedBinding(req.Lease, req.Backend, req.Lane); err != nil {
+		return err
+	}
+	return out.capabilityBinding.check(capabilityBinding{
+		Repo: req.Repo, Lane: req.Lane, Lease: req.Lease, Backend: req.Backend, Kind: req.Kind,
+	}, true)
+}
+
+// ownsChild is deliberately conservative for a malformed response. Never
+// revoke the supplied parent or a response that could be a shared token.
+func (out leaseDeriveResponse) ownsChild(parent string) bool {
+	token := strings.TrimSpace(out.Token)
+	return !out.Shared && out.DerivedFrom != "" && token != "" && token != strings.TrimSpace(parent)
 }
 
 // End revokes every capability of the lease (the session's lane narrows the
@@ -315,6 +347,12 @@ func (c *LeaseClient) RevokeToken(ctx context.Context, token, reason string) err
 	}{Token: token, Reason: reason}, &out)
 }
 
+func (c *LeaseClient) discardToken(token, reason string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = c.RevokeToken(ctx, token, reason)
+}
+
 // EndLease revokes every capability of a lease without needing the session (or
 // its token). It is what a supervisor calls when it sees a lease die: the
 // call is idempotent, so a watchdog that fires twice reports revoked=0 the
@@ -336,9 +374,8 @@ func (c *LeaseClient) EndLease(ctx context.Context, lease, lane, reason string) 
 	return out.Revoked, nil
 }
 
-// Derive asks the broker for the capability of one more lane of a lease. lane
-// equal to the parent's lane returns the parent token itself (shared=true);
-// any other lane gets a child bound to the same lease (shared=false). See
+// Derive asks the broker for the capability of one lane of an admitted lease.
+// Only the same lane and unchanged scope can share the parent token. See
 // LeaseIssuer.Derive for the narrowing rules.
 func (c *LeaseClient) Derive(ctx context.Context, parentToken string, spec DeriveSpec) (*LeaseSession, bool, error) {
 	if c == nil {
@@ -347,18 +384,23 @@ func (c *LeaseClient) Derive(ctx context.Context, parentToken string, spec Deriv
 	if strings.TrimSpace(parentToken) == "" {
 		return nil, false, fmt.Errorf("cred-lease: parent lease token is required")
 	}
-	req := leaseDeriveRequest{
-		Token: parentToken, Trace: strings.TrimSpace(spec.Trace),
-		Session: strings.TrimSpace(spec.Session), Lane: strings.TrimSpace(spec.Lane),
-		TTLSec: int(spec.TTL / time.Second), Repo: strings.TrimSpace(spec.Repo),
-		Grants: cloneGrants(spec.Grants),
+	req := spec.request(parentToken)
+	if req.Kind == "" && len(req.Grants) > 0 {
+		kind, err := issueKind("", req.Grants)
+		if err != nil {
+			return nil, false, err
+		}
+		req.Kind = kind
 	}
 	var out leaseDeriveResponse
 	if err := c.post(ctx, "/v1/lease/derive", req, &out); err != nil {
 		return nil, false, err
 	}
-	if out.Token == "" {
-		return nil, false, fmt.Errorf("cred-lease: broker returned no token")
+	if err := out.validate(req); err != nil {
+		if out.ownsChild(parentToken) {
+			c.discardToken(out.Token, "derive-binding-mismatch")
+		}
+		return nil, false, err
 	}
 	cap := &Capability{
 		ID: out.ID, TokenSHA256: tokenSHA256(out.Token), Kind: out.Kind,

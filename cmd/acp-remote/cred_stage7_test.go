@@ -117,13 +117,13 @@ func mustAdminClient(cfg credDispatchConfig) *credbroker.AdminClient {
 
 func stage7Target(lease string) preflight.Target {
 	return preflight.Target{
-		Backend: client.Backend{Name: "colab-7"},
+		Backend: client.Backend{Name: "colab-pool"},
 		Lease:   sched.ColabLease{ID: lease, Backend: "colab-7", Status: "active"},
 		// A capability-only lane is gated on this plane report before any
 		// capability is dispatched (CRED-DISPATCH-LANE-ENV). Tests that are
 		// not about staleness describe a healthy, current lane.
 		Health: client.Health{
-			Name:          "colab-7",
+			Name:          "health-label",
 			BridgeVersion: testLaneVersion,
 			CredPlane:     credtools.Features(),
 			CredHelper:    true,
@@ -266,7 +266,7 @@ func TestCredDispatchLeaseModeSharesAndDerives(t *testing.T) {
 	if err := h.Settle("session-settled"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := lc.Derive(context.Background(), parent.Token, credbroker.DeriveSpec{Lane: "lane-a"}); err != nil {
+	if _, _, err := lc.Derive(context.Background(), parent.Token, credbroker.DeriveSpec{Lane: "lane-a", Lease: parent.Cap.Lease, Backend: parent.Cap.Backend}); err != nil {
 		t.Fatalf("settling a shared dispatch revoked the lease: %v", err)
 	}
 
@@ -411,7 +411,7 @@ func TestLeaseEndSupervisorEndsRealBrokerLease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	child, _, err := lc.Derive(context.Background(), parent.Token, credbroker.DeriveSpec{Lane: "lane-b"})
+	child, _, err := lc.Derive(context.Background(), parent.Token, credbroker.DeriveSpec{Lane: "lane-b", Lease: parent.Cap.Lease, Backend: parent.Cap.Backend})
 	if err != nil {
 		t.Fatal(err)
 	}

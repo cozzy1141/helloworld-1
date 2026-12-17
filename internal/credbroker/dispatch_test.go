@@ -191,6 +191,39 @@ func TestDispatchExpiryAndRenewCap(t *testing.T) {
 	}
 }
 
+func TestVerifyDispatchChecksLiveBinding(t *testing.T) {
+	client, store, _, _ := newDispatchHarness(t)
+	ctx := context.Background()
+	spec := dispatchSpec()
+	h, err := client.Issue(ctx, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.VerifyDispatch(ctx, h, spec); err != nil {
+		t.Fatalf("verify fresh capability: %v", err)
+	}
+	wrong := spec
+	wrong.Repo = "owner/other"
+	if err := client.VerifyDispatch(ctx, h, wrong); !isDenialCode(err, CodeRepoNotAllowed) {
+		t.Fatalf("verify wrong repository: %v", err)
+	}
+	store.SetClock(func() time.Time { return h.ExpiresAt.Add(time.Second) })
+	if err := client.VerifyDispatch(ctx, h, spec); !isClientCode(err, CodeTokenExpired) {
+		t.Fatalf("verify broker-expired capability: %v", err)
+	}
+	store.SetClock(time.Now)
+	// Revoke through the broker, leaving the runner's candidate metadata intact.
+	if err := client.Revoke(h.Token, "test-lease-end"); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.CheckBinding(spec); err != nil {
+		t.Fatalf("local coordinates should still look valid: %v", err)
+	}
+	if err := client.VerifyDispatch(ctx, h, spec); !isClientCode(err, CodeTokenRevoked) {
+		t.Fatalf("verify broker-revoked capability: %v", err)
+	}
+}
+
 func TestDispatchDeclarationRestrictions(t *testing.T) {
 	base := dispatchSpec()
 	cases := map[string]func(*DispatchSpec){
@@ -244,7 +277,7 @@ func TestDispatchDeclarationRestrictions(t *testing.T) {
 	}
 	for name, mutate := range cases {
 		spec := base
-		spec.Grants = respGrants(base.Grants)
+		spec.Grants = cloneGrants(base.Grants)
 		mutate(&spec)
 		if err := spec.Validate(); err == nil {
 			t.Errorf("%s: expected validation error", name)
@@ -364,9 +397,9 @@ func TestDispatchMergeGrantIssueAndAuthorize(t *testing.T) {
 			t.Fatalf("merge grant must deny %s: %+v", ref, d)
 		}
 	}
-	for _, ref := range []string{"refs/heads/crawl/full-20261126", "refs/heads/release/x"} {
-		if d := cap.Authorize(time.Now(), "git/github", "owner/demo.git", OpPush, ref); d == nil || d.Code != CodeScopeExceeded {
-			t.Fatalf("unbound ref %s must be scope-exceeded: %+v", ref, d)
+	for ref, want := range map[string]DenialCode{MergeRefOKXCrawlFull: CodeProtectedRef, "refs/heads/release/x": CodeScopeExceeded} {
+		if d := cap.Authorize(time.Now(), "git/github", "owner/demo.git", OpPush, ref); d == nil || d.Code != want {
+			t.Fatalf("unbound ref %s must be %s: %+v", ref, want, d)
 		}
 	}
 	if d := cap.Authorize(time.Now(), "git/github", "other/demo.git", OpPush, "refs/heads/beta"); d == nil || d.Code != CodeRepoNotAllowed {

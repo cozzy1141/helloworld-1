@@ -19,7 +19,6 @@
       "ref_allow": [
         "refs/heads/fix/*",
         "refs/heads/feat/*",
-        "refs/heads/investigate/*",
         "refs/heads/beta",
         "refs/heads/crawl/*"
       ],
@@ -34,7 +33,6 @@
       "ref_allow": [
         "refs/heads/fix/*",
         "refs/heads/feat/*",
-        "refs/heads/investigate/*",
         "refs/heads/beta",
         "refs/heads/crawl/*"
       ],

@@ -35,7 +35,8 @@ func TestParseLeaseSpecExactRepoAndSubset(t *testing.T) {
 		t.Fatalf("wildcard repo err = %v, want readable exact single repo error", err)
 	}
 
-	fullWildcard := leaseSpecJSON("stickland1101/bridge.git", `"refs/heads/*"`)
+	fullWildcard := strings.Replace(leaseSpecJSON("stickland1101/bridge.git", `"refs/heads/*"`),
+		`"allow_integration":true`, `"allow_integration":false`, 1)
 	if _, err := ParseLeaseSpec([]byte(fullWildcard)); err == nil ||
 		!strings.Contains(err.Error(), "full wildcard") {
 		t.Fatalf("full wildcard ref_allow err = %v, want full wildcard", err)

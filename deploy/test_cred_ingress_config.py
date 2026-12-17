@@ -21,8 +21,8 @@ Checks (no nginx/docker daemon needed):
   6. ``deploy/cred-lease.spec.example.json`` parses, names exactly one repo
      (never a wildcard), respects the lease bounds (ttl 1m..1h, max_ttl <= 8h,
      renew in [30s,ttl)), keeps ref_allow inside the
-     fix/feat/investigate/beta/crawl subset (beta requires allow_integration),
-     and includes the fix/feat/investigate lane prefixes.
+     fix/feat/beta/crawl subset with an explicit integration target,
+     and includes the fix/feat lane prefixes.
 """
 import json
 import re
@@ -175,32 +175,33 @@ def _spec_errors(text):
     lane_refs = {
         "refs/heads/fix/*",
         "refs/heads/feat/*",
-        "refs/heads/investigate/*",
     }
-    topics = ("fix", "feat", "investigate", "crawl")
+    topics = ("fix", "feat", "crawl")
+    merge_targets = {"refs/heads/beta", "refs/heads/crawl/full-20261126"}
     for grant in spec["grants"]:
         refs = grant.get("ref_allow", [])
         if not lane_refs.issubset(set(refs)):
             errors.append(
-                "grant %r ref_allow must include fix/feat/investigate lane prefixes, got %r"
+                "grant %r ref_allow must include fix/feat lane prefixes, got %r"
                 % (grant.get("entry"), refs)
             )
+        targets = {grant["merge_ref"]} if grant.get("merge_ref") else set()
+        if grant.get("allow_integration"):
+            targets.update(merge_targets.intersection(refs))
+        if targets and (len(targets) != 1 or not targets.issubset(merge_targets)):
+            errors.append("merge grant must name one supported integration target")
+        if grant.get("allow_integration") and not targets:
+            errors.append("allow_integration requires an exact integration target")
         for ref in refs:
-            if ref == "refs/heads/beta":
-                if not grant.get("allow_integration"):
-                    errors.append("beta ref_allow requires allow_integration: %r" % ref)
+            if ref in merge_targets:
+                if ref not in targets:
+                    errors.append("ref_allow requires an explicit merge binding: %r" % ref)
                 continue
-            if not any(ref == "refs/heads/" + topic or ref.startswith("refs/heads/" + topic + "/")
-                       for topic in topics):
-                errors.append("ref_allow outside fix/feat/investigate/beta/crawl subset: %r" % ref)
+            if not any(ref.startswith("refs/heads/" + topic + "/") for topic in topics):
+                errors.append("ref_allow outside fix/feat/beta/crawl subset: %r" % ref)
                 continue
-            pattern = ref[len("refs/heads/"):]
-            if pattern.endswith("/*"):
-                prefix = pattern[:-2]
-                if not prefix or "/" in prefix or "*" in prefix or "?" in prefix:
-                    errors.append("ref_allow must be exact ref or single-segment prefix wildcard: %r" % ref)
-            elif "*" in pattern or "?" in pattern:
-                errors.append("ref_allow wildcard must be a trailing /* prefix: %r" % ref)
+            if "*" in ref.rstrip("*") or ref.count("*") > 1 or "?" in ref:
+                errors.append("ref_allow wildcard must be a single trailing star: %r" % ref)
     return errors
 
 
@@ -244,8 +245,10 @@ class CredIngressConfigTest(unittest.TestCase):
         for label, old, new in (
             ("wildcard repo", '"owner/repo.git"', '"owner/*.git"'),
             ("out of subset ref", '"refs/heads/crawl/*"', '"refs/heads/release/*"'),
-            ("missing investigate lane prefix", '"refs/heads/investigate/*"', '"refs/heads/feat/*"'),
+            ("investigate outside policy", '"refs/heads/crawl/*"', '"refs/heads/investigate/*"'),
+            ("missing feat lane prefix", '"refs/heads/feat/*"', '"refs/heads/fix/*"'),
             ("beta without allow_integration", '"allow_integration": true', '"allow_integration": false'),
+            ("main merge grant", '"allow_integration": true', '"merge_ref": "refs/heads/main"'),
         ):
             with self.subTest(mutation=label):
                 self.assertIn(old, text)

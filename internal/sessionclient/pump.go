@@ -36,6 +36,10 @@ type Config struct {
 	// Dial 建立一条到执行端 /v1/session 的 WebSocket。Resume 为真时调用方
 	// 应带上 resume=1。
 	Dial func(ctx context.Context) (*websocket.Conn, error)
+	// DialFresh, when set, prepares and dials a new process, including
+	// retries after start_failed. Dial still handles persisted attach and
+	// redials of a known session. Both may use resume=1 on the wire.
+	DialFresh func(ctx context.Context) (*websocket.Conn, error)
 	// Resume 表示执行端声明支持可恢复会话（health.session_resume）。
 	// 为假时走旧式直通：不握手、不重连。
 	Resume bool
@@ -93,6 +97,9 @@ type Config struct {
 	// accepted 行（A §3.4：Welcome 收到即 accepted）。legacy 直通
 	// 没有 Welcome，不调用。
 	OnWelcome func(wel proto.Welcome)
+	// OnReady runs once for a new session, after a successful handshake
+	// (including legacy Meta) and any Takeover, before forwarding stdin.
+	OnReady func()
 
 	// 重连预算：连续失败 MaxAttempts 次或累计等待超过 MaxTotalWait 即放弃。
 	// 每次成功接回后清零——长会话不会因为一天里零星抖动几十次而被判死。
@@ -548,7 +555,11 @@ func Run(ctx context.Context, cfg Config) Result {
 		}
 		var out outcome
 		p.establishedBefore = p.established
-		conn, err := cfg.Dial(ctx)
+		dial := cfg.Dial
+		if cfg.DialFresh != nil && !(cfg.Resume && p.established) {
+			dial = cfg.DialFresh
+		}
+		conn, err := dial(ctx)
 		if err != nil {
 			// 拨号失败本身不记死因：只有在会话建立过、并且之前已经看到过
 			// 传输层死亡（transportDeath）时，它才说明“租约没了”。
@@ -764,6 +775,9 @@ func (p *pump) serve(ctx context.Context, ws *websocket.Conn) (out outcome) {
 		alive() // takeover reads use their own shorter deadlines
 		cfg.Logf("SESSION-TAKEOVER-OK %s", p.logPrefix())
 	}
+	if cfg.OnReady != nil && !p.establishedBefore {
+		cfg.OnReady()
+	}
 	p.startStdinSender(&bg, done, c, ws, stdinOff)
 	p.startKeepalive(&bg, done, ctx, c, ws, seqMode, appHeartbeat, ackMode)
 	out = p.readLoop(c, ws, seqMode, ackMode, alive)
@@ -789,6 +803,11 @@ func (p *pump) serveHandshake(c *conn) (seqMode, ackMode bool, stdinOff uint64, 
 			return false, false, stdinOff, outcome{kind: outRetry, err: err}, false
 		}
 		if legacy {
+			if cfg.DialFresh != nil && p.established {
+				// An attach dial need not supply a launch command. Never
+				// accept a new legacy process in place of the old session.
+				return false, false, stdinOff, outcome{kind: outFatal, err: fatalError{"unknown_session: attach requires a resumable executor"}}, false
+			}
 			// 对端没走可恢复路径（未配置 grace，或是不认识 resume=1 的旧版本）。
 			p.legacy = true
 			cfg.Logf("SESSION-LEGACY server answered without handshake; resume disabled for this session")

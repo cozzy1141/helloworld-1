@@ -186,7 +186,7 @@ func TestLeaseDeriveIntegrationCannotWiden(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, _, err := f.client.Derive(context.Background(), parent.Token, DeriveSpec{
-		Lane: "lane-child-plain",
+		Lane: "lane-child-plain", Lease: plainSpec.Lease, Backend: plainSpec.Backend,
 		Grants: []Grant{{
 			Entry: "git/test", Ops: []string{OpPush},
 			RefAllow: []string{"refs/heads/beta"}, AllowIntegration: true,
@@ -202,7 +202,7 @@ func TestLeaseDeriveIntegrationCannotWiden(t *testing.T) {
 		t.Fatal(err)
 	}
 	child, _, err := f.client.Derive(context.Background(), integrationParent.Token, DeriveSpec{
-		Lane: "lane-int-child",
+		Lane: "lane-int-child", Lease: integrationSpec.Lease, Backend: integrationSpec.Backend,
 		Grants: []Grant{{
 			Entry: "git/test", Ops: []string{OpPush},
 			RefAllow: []string{"refs/heads/beta"}, AllowIntegration: true,
@@ -224,7 +224,7 @@ func integrationLeaseSpec() LeaseSpec {
 	s.Trace, s.Session = "tr-ref-integration", "sess-ref-integration"
 	s.Lane, s.Backend, s.Lease = "lane-ref-integration", "colab-ref", "lease-ref-integration"
 	s.Grants[0].RefAllow = []string{
-		"refs/heads/fix/*", "refs/heads/crawl/*", "refs/heads/investigate/*",
+		"refs/heads/fix/*", "refs/heads/feat/*", "refs/heads/crawl/*",
 		"refs/heads/beta",
 	}
 	s.Grants[0].RefDeny = nil
@@ -233,8 +233,8 @@ func integrationLeaseSpec() LeaseSpec {
 }
 
 // TestE2ERefPolicyIntegration is the mock full-chain matrix: declaration
-// refusal without the flag, crawl/investigate and integration pushes with it,
-// and force/delete still refused on an integration branch.
+// refusal without an explicit target, separate beta/crawl integration
+// bindings, and force/delete still refused on integration branches.
 func TestE2ERefPolicyIntegration(t *testing.T) {
 	e := newE2E(t, defaultE2EGrants())
 	e.server.EnableLeaseBootstrap()
@@ -303,22 +303,29 @@ func TestE2ERefPolicyIntegration(t *testing.T) {
 	if out, err := pushRef(noFlagDir, noFlagSess.Token, "refs/heads/crawl/full-20261126"); err == nil {
 		t.Fatalf("no-flag crawl push must fail:\n%s", out)
 	}
-	if ev := e.lastDeny(); ev == nil || ev.Code != string(CodeScopeExceeded) {
-		t.Fatalf("no-flag crawl deny = %+v, want scope-exceeded", ev)
+	if ev := e.lastDeny(); ev == nil || ev.Code != string(CodeProtectedRef) {
+		t.Fatalf("no-flag crawl deny = %+v, want protected-ref", ev)
 	}
 
-	// One fresh clone per ref keeps every fixture push a single fast-forward
-	// onto the upstream tip the broker can see. This is also how a lane is
-	// expected to work: branch once, push once.
 	crawlDir := cloneWith("crawl", intSess.Token)
 	e.commit(crawlDir, "CRAWL.md", "crawl\n", "crawl")
-	if out, err := pushRef(crawlDir, intSess.Token, "refs/heads/crawl/full-20261126"); err != nil {
-		t.Fatalf("integration crawl push: %v\n%s", err, out)
+	if out, err := pushRef(crawlDir, intSess.Token, MergeRefOKXCrawlFull); err == nil {
+		t.Fatalf("beta-bound lease with crawl/* must not move crawl integration ref: %s", out)
 	}
-	investigateDir := cloneWith("investigate", intSess.Token)
-	e.commit(investigateDir, "INVESTIGATE.md", "investigate\n", "investigate")
-	if out, err := pushRef(investigateDir, intSess.Token, "refs/heads/investigate/okx"); err != nil {
-		t.Fatalf("integration investigate push: %v\n%s", err, out)
+	if ev := e.lastDeny(); ev == nil || ev.Code != string(CodeProtectedRef) || ev.Scope != MergeRefOKXCrawlFull {
+		t.Fatalf("crawl target without its merge binding = %+v", ev)
+	}
+	crawlSpec := integrationLeaseSpec()
+	crawlSpec.Lease, crawlSpec.Lane = "lease-crawl", "lane-crawl"
+	crawlSpec.Grants[0].RefAllow = nil
+	crawlSpec.Grants[0].AllowIntegration = false
+	crawlSpec.Grants[0].MergeRef = MergeRefOKXCrawlFull
+	crawlSess, err := lc.Bootstrap(ctx, crawlSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := pushRef(crawlDir, crawlSess.Token, MergeRefOKXCrawlFull); err != nil {
+		t.Fatalf("explicit crawl merge push: %v\n%s", err, out)
 	}
 	betaDir := cloneWith("beta", intSess.Token)
 	e.commit(betaDir, "BETA.md", "beta\n", "beta")
@@ -362,14 +369,8 @@ func TestE2ERefPolicyIntegration(t *testing.T) {
 		t.Fatalf("beta delete deny = %+v, want delete-denied on refs/heads/beta", ev)
 	}
 
-	// Audit allow rows carry the ref, decision and grant coordinate for every
-	// permitted push. The merge beta row is labelled merge with target_ref; the
-	// normal crawl/investigate rows are standard.
-	wantAllow := map[string]string{
-		"refs/heads/crawl/full-20261126": "standard",
-		"refs/heads/investigate/okx":     "standard",
-		"refs/heads/beta":                "merge",
-	}
+	// Each integration push is audited against its explicit target.
+	wantAllow := map[string]string{MergeRefOKXCrawlFull: "merge", MergeRefBeta: "merge"}
 	seenAllow := map[string]bool{}
 	for _, ev := range e.events() {
 		if ev.Event == "use.git" && ev.Decision == "allow" && ev.Op == OpPush {
@@ -378,11 +379,8 @@ func TestE2ERefPolicyIntegration(t *testing.T) {
 				if ev.GrantType != wantType {
 					t.Fatalf("allow row for %s grant_type=%q, want %q: %+v", ev.Scope, ev.GrantType, wantType, ev)
 				}
-				if ev.TargetRef == "" {
-					t.Fatalf("allow row for %s missing target_ref: %+v", ev.Scope, ev)
-				}
-				if ev.Scope == "refs/heads/beta" && ev.TargetRef != "refs/heads/beta" {
-					t.Fatalf("beta allow target_ref=%q, want beta: %+v", ev.TargetRef, ev)
+				if ev.TargetRef != ev.Scope {
+					t.Fatalf("allow row for %s has wrong target_ref: %+v", ev.Scope, ev)
 				}
 			}
 			if ev.Scope == "refs/heads/main" {

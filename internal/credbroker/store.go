@@ -53,6 +53,7 @@ type IssueInput struct {
 	// paths can set it, so allow_integration cannot be minted by a dispatch or a
 	// hand-written /v1/capability request.
 	leaseBootstrap bool
+	parentHash     string // only set by Derive; recheck under the issue lock
 }
 
 // ErrNotFound is returned by Lookup/Revoke when the token or binding is unknown.
@@ -142,49 +143,21 @@ func (s *Store) Issue(in IssueInput) (string, *Capability, error) {
 	if err != nil {
 		return "", nil, err
 	}
-	hasMergeGrant := false
+	repo := strings.TrimSpace(in.Repo)
+	if kind == KindGit {
+		if err := ValidateExactRepoBinding(repo); err != nil {
+			return "", nil, &Denial{Code: CodeRepoNotAllowed, Op: "issue", Hint: err.Error()}
+		}
+	}
 	for _, g := range in.Grants {
 		if strings.TrimSpace(g.Entry) == "" || len(g.Ops) == 0 {
 			return "", nil, fmt.Errorf("cred-broker: grant needs entry and ops")
 		}
-		if g.AllowIntegration {
-			if !in.leaseBootstrap {
-				return "", nil, fmt.Errorf("cred-broker: allow_integration is only available through lease bootstrap")
-			}
-			if !containsOp(g.Ops, OpPush) {
-				return "", nil, fmt.Errorf("cred-broker: allow_integration needs a push grant")
-			}
-		}
-		if strings.TrimSpace(g.MergeRef) != "" && !containsOp(g.Ops, OpPush) {
-			return "", nil, fmt.Errorf("cred-broker: merge_ref needs a push grant")
+		if g.AllowIntegration && !in.leaseBootstrap {
+			return "", nil, fmt.Errorf("cred-broker: allow_integration is only available through lease bootstrap")
 		}
 		if err := validateGrant(kind, g); err != nil {
 			return "", nil, err
-		}
-		if kind == KindGit {
-			_, has, err := mergeGrantTarget(g)
-			if err != nil {
-				return "", nil, fmt.Errorf("cred-broker: %w", err)
-			}
-			if has {
-				hasMergeGrant = true
-			}
-		}
-	}
-	repo := strings.TrimSpace(in.Repo)
-	if kind == KindGit {
-		if repo != "" {
-			if err := validateRepoBinding(repo); err != nil {
-				return "", nil, fmt.Errorf("cred-broker: %w", err)
-			}
-		}
-		if hasMergeGrant {
-			if repo == "" {
-				return "", nil, fmt.Errorf("cred-broker: merge grant needs a repo binding")
-			}
-			if _, _, err := parseRepoBinding(repo, false); err != nil {
-				return "", nil, fmt.Errorf("cred-broker: merge grant needs an exact repo binding: %w", err)
-			}
 		}
 	}
 	// An AI virtual key is per-lane by construction; without a lane the
@@ -223,13 +196,20 @@ func (s *Store) Issue(in IssueInput) (string, *Capability, error) {
 			return "", nil, err
 		}
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	now := s.clock().UTC()
+	if in.parentHash != "" {
+		if _, err := s.activeParentLocked(in.parentHash, now); err != nil {
+			return "", nil, err
+		}
+	}
 	maxExpires := now.Add(maxTTL)
 	if abs := in.AbsoluteMaxExpiresAt; !abs.IsZero() {
 		// A derived capability's hard deadline is the parent lease's. It may
-		// only shorten the window, never extend it. One second of slack covers
-		// the caller having computed the deadline just before this call.
-		if abs.Before(now.Add(ttl - time.Second)) {
+		// only shorten the window, never extend it. Derive has already
+		// reserved slack, but a delay before taking this lock can exhaust it.
+		if abs.Before(now.Add(ttl)) {
 			return "", nil, fmt.Errorf("cred-broker: absolute hard deadline is inside ttl %s", ttl)
 		}
 		if abs.Before(maxExpires) {
@@ -245,7 +225,7 @@ func (s *Store) Issue(in IssueInput) (string, *Capability, error) {
 		Lane:         in.Lane,
 		Backend:      in.Backend,
 		Lease:        in.Lease,
-		Repo:         strings.TrimPrefix(strings.TrimSpace(in.Repo), "/"),
+		Repo:         repo,
 		Grants:       cloneGrants(in.Grants),
 		IssuedAt:     now,
 		ExpiresAt:    now.Add(ttl),
@@ -261,8 +241,6 @@ func (s *Store) Issue(in IssueInput) (string, *Capability, error) {
 		c.MaxRenews = in.LeaseMaxRenews
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.caps[sum] = c
 	if err := s.saveLocked(); err != nil {
 		delete(s.caps, sum)
@@ -270,6 +248,29 @@ func (s *Store) Issue(in IssueInput) (string, *Capability, error) {
 	}
 	s.notifyCapabilityLocked(c)
 	return token, c.Clone(), nil
+}
+
+// activeParent snapshots an active derivation parent. The same check runs
+// under the issue lock, so End cannot miss a child inserted after revocation.
+func (s *Store) activeParent(hash string) (*Capability, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, err := s.activeParentLocked(hash, s.clock().UTC())
+	if err != nil {
+		return nil, err
+	}
+	return c.Clone(), nil
+}
+
+func (s *Store) activeParentLocked(hash string, now time.Time) (*Capability, error) {
+	c := s.caps[hash]
+	if c == nil {
+		return nil, ErrNotFound
+	}
+	if d := c.active(now); d != nil {
+		return nil, d
+	}
+	return c, nil
 }
 
 // issueKind resolves the capability kind. An unspecified kind is inferred from
@@ -365,15 +366,30 @@ func validateGrant(kind string, g Grant) error {
 	if len(g.Models) > 0 || g.QuotaRequests > 0 || g.QuotaTokens > 0 {
 		return fmt.Errorf("cred-broker: git grant for %q must not carry AI scope", g.Entry)
 	}
-	if _, hasMerge, err := mergeGrantTarget(g); err != nil {
-		return fmt.Errorf("cred-broker: grant for %q: %w", g.Entry, err)
-	} else if hasMerge && !containsOp(g.Ops, OpPush) {
-		return fmt.Errorf("cred-broker: merge grant for %q needs push", g.Entry)
+	push := containsOp(g.Ops, OpPush)
+	if g.AllowIntegration && !push {
+		return fmt.Errorf("cred-broker: allow_integration needs push")
 	}
-	if containsOp(g.Ops, OpPush) && !g.Force && len(g.RefAllow) == 0 && strings.TrimSpace(g.MergeRef) == "" {
-		// push without ref_allow/merge_ref would authorize nothing; fail at
-		// issue time instead of at push time.
+	target, hasMerge, err := mergeGrantTarget(g)
+	if err != nil {
+		return fmt.Errorf("cred-broker: grant for %q: %w", g.Entry, err)
+	}
+	if g.AllowIntegration && !hasMerge {
+		return fmt.Errorf("cred-broker: allow_integration needs an exact integration ref")
+	}
+	if hasMerge && (!push || g.Force || g.Delete) {
+		return fmt.Errorf("cred-broker: merge grant for %q needs push and cannot grant force or delete", g.Entry)
+	}
+	if push && len(g.RefAllow) == 0 && !hasMerge {
 		return fmt.Errorf("cred-broker: push grant for %q needs ref_allow or merge_ref", g.Entry)
+	}
+	if g.Delete && !push {
+		return fmt.Errorf("cred-broker: delete grant for %q needs push", g.Entry)
+	}
+	for _, pat := range g.RefAllow {
+		if err := laneBranchPattern(pat, target); err != nil {
+			return fmt.Errorf("cred-broker: grant for %q: %w", g.Entry, err)
+		}
 	}
 	return nil
 }

@@ -213,7 +213,7 @@ func TestFeatDeriveCannotWidenParent(t *testing.T) {
 		// would widen the child, which is exactly what Derive refuses.
 		RefDeny: []string{"refs/heads/main", "refs/heads/master"},
 	}}
-	childTok, childCap, shared, err := issuer.Derive(parentTok, DeriveSpec{Lane: "lane-feat-child", Grants: childGrants})
+	childTok, childCap, shared, err := issuer.Derive(parentTok, DeriveSpec{Lane: "lane-feat-child", Lease: parent.Lease, Backend: parent.Backend, Grants: childGrants})
 	if err != nil {
 		t.Fatalf("derive inside the parent lease must succeed: %v", err)
 	}
@@ -230,6 +230,6 @@ func TestFeatDeriveCannotWidenParent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("no-feat parent lease must mint: %v", err)
 	}
-	_, _, _, err = issuer.Derive(noFeatTok, DeriveSpec{Lane: "lane-feat-widen", Grants: childGrants})
+	_, _, _, err = issuer.Derive(noFeatTok, DeriveSpec{Lane: "lane-feat-widen", Lease: noFeatParent.Lease, Backend: noFeatParent.Backend, Grants: childGrants})
 	assertFeatDenial(t, err, CodeLeaseScopeDenied, "")
 }

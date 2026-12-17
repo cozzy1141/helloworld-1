@@ -362,7 +362,7 @@ func TestAPIDenyMatrix(t *testing.T) {
 
 	// A capability for the git plane must not open the generic plane.
 	gitToken, _, err := h.store.Issue(IssueInput{
-		Trace: "trace-stage3", Lane: "lane-a", TTL: time.Minute,
+		Trace: "trace-stage3", Lane: "lane-a", TTL: time.Minute, Repo: "owner/demo.git",
 		Grants: []Grant{{Entry: "git/other", Ops: []string{OpFetch}}},
 	})
 	if err != nil {

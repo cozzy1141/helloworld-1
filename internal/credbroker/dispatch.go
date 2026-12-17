@@ -72,7 +72,6 @@ func (s DispatchSpec) validate(leaseDerivation bool) error {
 	if err != nil {
 		return err
 	}
-	hasMerge := false
 	for i, g := range s.Grants {
 		if strings.TrimSpace(g.Entry) == "" {
 			return fmt.Errorf("cred-dispatch: grant[%d] has no entry", i)
@@ -89,58 +88,14 @@ func (s DispatchSpec) validate(leaseDerivation bool) error {
 		if g.AllowIntegration && !leaseDerivation {
 			return fmt.Errorf("cred-dispatch: grant[%d] requests allow_integration; only lease bootstrap or lease derivation may grant integration refs", i)
 		}
-		target, mergeBound, mergeErr := mergeGrantTarget(g)
-		if mergeErr != nil {
-			return fmt.Errorf("cred-dispatch: grant[%d]: %w", i, mergeErr)
-		}
-		if mergeBound {
-			if !containsOp(g.Ops, OpPush) {
-				return fmt.Errorf("cred-dispatch: grant[%d] merge_ref needs push", i)
-			}
-			hasMerge = true
-		}
 		if err := validateGrant(kind, g); err != nil {
 			return fmt.Errorf("cred-dispatch: grant[%d]: %w", i, err)
-		}
-		if containsOp(g.Ops, OpPush) {
-			if len(g.RefAllow) == 0 && !mergeBound {
-				return fmt.Errorf("cred-dispatch: push grant[%d] needs an explicit branch pattern", i)
-			}
-			for _, pat := range g.RefAllow {
-				if !strings.HasPrefix(pat, "refs/") {
-					return fmt.Errorf("cred-dispatch: grant[%d] branch pattern %q is not a full ref", i, pat)
-				}
-				// Defense in depth: Authorize() already refuses these refs. A
-				// protected branch may only be named when it is the grant's
-				// single explicit merge target (beta, never main/master).
-				if protectedPush(pat) && !(mergeBound && strings.TrimSpace(pat) == target) {
-					return fmt.Errorf("cred-dispatch: grant[%d] names protected branch %q", i, pat)
-				}
-				if leaseDerivation {
-					// A lease-derived declaration may only name refs inside the
-					// lease vocabulary: exact branch or single-segment prefix
-					// wildcard. Full wildcards and multi-segment prefixes fail
-					// locally instead of waiting for the broker's subset check.
-					allowProtected := mergeBound && strings.TrimSpace(pat) == target
-					if err := leaseBranchPattern(pat, allowProtected); err != nil {
-						return fmt.Errorf("cred-dispatch: grant[%d]: %w", i, err)
-					}
-				}
-			}
 		}
 	}
 	repo := strings.TrimSpace(s.Repo)
 	if repo != "" {
 		if err := ValidateExactRepoBinding(repo); err != nil {
 			return fmt.Errorf("cred-dispatch: %w", err)
-		}
-	}
-	if hasMerge {
-		if repo == "" {
-			return fmt.Errorf("cred-dispatch: merge grant needs a repo binding")
-		}
-		if _, _, err := parseRepoBinding(repo, false); err != nil {
-			return fmt.Errorf("cred-dispatch: merge grant needs an exact repo binding: %w", err)
 		}
 	}
 	if kind == KindGit && !leaseDerivation && repo == "" {
@@ -198,10 +153,30 @@ func (s DispatchSpec) Normalize() (IssueInput, error) {
 		maxTTL = DefaultMaxTTL
 	}
 	return IssueInput{
-		Trace: s.Trace, Session: s.Session, Lane: s.Lane,
-		Backend: s.Backend, Lease: s.Lease, Repo: s.Repo,
+		Trace: s.Trace, Session: s.Session, Lane: strings.TrimSpace(s.Lane),
+		Backend: strings.TrimSpace(s.Backend), Lease: strings.TrimSpace(s.Lease), Repo: strings.TrimSpace(s.Repo),
 		TTL: ttl, MaxTTL: maxTTL, Kind: s.Kind, Grants: s.Grants,
 	}, nil
+}
+
+// binding resolves the task's expected capability kind. Git is the default
+// even for the empty-grant lease declaration; other inherited kinds must be
+// declared explicitly.
+func (s DispatchSpec) binding() (capabilityBinding, error) {
+	kind := strings.ToLower(strings.TrimSpace(s.Kind))
+	if len(s.Grants) > 0 || kind == "" {
+		var err error
+		kind, err = issueKind(kind, s.Grants)
+		if err != nil {
+			return capabilityBinding{}, err
+		}
+	}
+	if kind == KindGit {
+		if err := ValidateExactRepoBinding(s.Repo); err != nil {
+			return capabilityBinding{}, &Denial{Code: CodeRepoNotAllowed, Hint: err.Error()}
+		}
+	}
+	return capabilityBinding{Repo: s.Repo, Lane: s.Lane, Lease: s.Lease, Backend: s.Backend, Kind: kind}, nil
 }
 
 // DispatchEnv returns the lane-facing environment. It deliberately contains
@@ -259,6 +234,7 @@ type DispatchHandle struct {
 	Backend      string
 	Lease        string
 	Repo         string
+	Kind         string
 	Grants       []Grant
 	ExpiresAt    time.Time
 	MaxExpiresAt time.Time
@@ -278,6 +254,36 @@ type DispatchHandle struct {
 	// heartbeat racing a one-shot caller) so they cannot both spend a
 	// broker renewal or race each other's result.
 	renewMu sync.Mutex
+}
+
+// CheckBinding verifies a candidate before a fresh handoff, not a transport
+// resume. The task's declaration is resolved independently of the token.
+func (h *DispatchHandle) CheckBinding(spec DispatchSpec) error {
+	if h == nil || strings.TrimSpace(h.Token) == "" || h.ID == "" {
+		return fmt.Errorf("cred-dispatch: no dispatch capability")
+	}
+	want, err := spec.binding()
+	if err != nil {
+		return err
+	}
+	got := capabilityBinding{Repo: h.Repo, Lane: h.Lane, Lease: h.Lease, Backend: h.Backend, Kind: h.Kind}
+	if err := got.check(want, false); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	closed := h.closed
+	h.mu.Unlock()
+	if closed {
+		return &Denial{Code: CodeTokenRevoked, Hint: "dispatch capability has been settled"}
+	}
+	return checkDispatchExpiry(h.ExpiresAt, h.MaxExpiresAt)
+}
+
+func checkDispatchExpiry(expiresAt, maxExpiresAt time.Time) error {
+	if !time.Now().Before(expiresAt) || expiresAt.After(maxExpiresAt) {
+		return &Denial{Code: CodeTokenExpired, Hint: "dispatch capability has no usable expiry window"}
+	}
+	return nil
 }
 
 // Renew slides the expiry forward. It is capped server-side by the immutable

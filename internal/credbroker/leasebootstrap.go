@@ -124,9 +124,8 @@ func (s LeaseSpec) withDefaults() LeaseSpec {
 // would never serve.
 //
 // Everything Stage4 refuses is refused here too (force, delete), plus the
-// lease-specific shape: identity binding is mandatory, ref_allow is limited to
-// exact branches or single-segment wildcard prefixes, integration refs need an
-// explicit allow_integration, and the renewal knobs are bounded.
+// lease-specific shape: identity binding is mandatory and the renewal knobs
+// are bounded. The shared Git grant validator enforces the ref policy.
 func (s LeaseSpec) Validate(entries map[string]Entry) error {
 	s = s.withDefaults()
 	if strings.TrimSpace(s.Lease) == "" {
@@ -167,7 +166,6 @@ func (s LeaseSpec) Validate(entries map[string]Entry) error {
 		return fmt.Errorf("cred-lease: git capability needs a repo binding")
 	}
 
-	hasMerge := false
 	seen := map[string]bool{}
 	for i, g := range s.Grants {
 		entry := strings.TrimSpace(g.Entry)
@@ -187,19 +185,6 @@ func (s LeaseSpec) Validate(entries map[string]Entry) error {
 		if g.Delete {
 			return fmt.Errorf("cred-lease: grant[%d] requests delete; lease grants are never delete", i)
 		}
-		if g.AllowIntegration && !containsOp(g.Ops, OpPush) {
-			return fmt.Errorf("cred-lease: grant[%d] sets allow_integration without push", i)
-		}
-		if strings.TrimSpace(g.MergeRef) != "" && !containsOp(g.Ops, OpPush) {
-			return fmt.Errorf("cred-lease: grant[%d] sets merge_ref without push", i)
-		}
-		mergeTarget, mergeBound, mergeErr := mergeGrantTarget(g)
-		if mergeErr != nil {
-			return fmt.Errorf("cred-lease: grant[%d]: %w", i, mergeErr)
-		}
-		if mergeBound {
-			hasMerge = true
-		}
 		if err := validateGrant(kind, g); err != nil {
 			return fmt.Errorf("cred-lease: grant[%d]: %w", i, err)
 		}
@@ -212,30 +197,6 @@ func (s LeaseSpec) Validate(entries map[string]Entry) error {
 				return fmt.Errorf("cred-lease: grant[%d] entry %q is a %s entry, capability is %s",
 					i, entry, e.KindOrDefault(), kind)
 			}
-		}
-		if !containsOp(g.Ops, OpPush) {
-			continue
-		}
-		if len(g.RefAllow) == 0 && !mergeBound {
-			return fmt.Errorf("cred-lease: push grant[%d] needs an explicit branch pattern", i)
-		}
-		for _, pat := range g.RefAllow {
-			allowProtected := mergeBound && strings.TrimSpace(pat) == mergeTarget
-			if err := leaseBranchPattern(pat, allowProtected); err != nil {
-				return fmt.Errorf("cred-lease: grant[%d]: %w", i, err)
-			}
-		}
-		// ref_deny may only narrow. Naming an integration branch here is
-		// redundant (protectedPush refuses it anyway) but harmless; what must
-		// not happen is a ref_deny pattern being the only guard, which is why
-		// the ref_allow check above is unconditional.
-	}
-	if hasMerge {
-		if repo == "" {
-			return fmt.Errorf("cred-lease: merge grant needs a repo binding")
-		}
-		if _, _, err := parseRepoBinding(repo, false); err != nil {
-			return fmt.Errorf("cred-lease: merge grant needs an exact repo binding: %w", err)
 		}
 	}
 	if s.TTL < MinTokenTTL || s.TTL > MaxTokenTTL {
@@ -259,42 +220,30 @@ func (s LeaseSpec) Validate(entries map[string]Entry) error {
 	return nil
 }
 
-// leaseBranchPattern accepts an exact branch ref or a wildcard under a
-// single-segment prefix (refs/heads/fix/*, refs/heads/crawl/*, ...). A full
-// wildcard (refs/heads/*), a multi-segment prefix and malformed glob shapes are
-// refused: the pattern is the lease's write scope, not a repository-wide grant.
-// Protected integration refs (beta/main/master) are refused unless this exact
-// ref is the grant's validated merge target.
-func leaseBranchPattern(pat string, allowProtected bool) error {
+// laneBranchPattern proves that an exact ref or a simple trailing-star
+// prefix stays under the lane policy. The two integration targets require
+// an explicit binding even when a crawl/* grant covers the target by name.
+func laneBranchPattern(pat, mergeTarget string) error {
 	p := strings.TrimSpace(pat)
-	if p == "" {
-		return fmt.Errorf("empty branch pattern")
-	}
-	if !strings.HasPrefix(p, "refs/heads/") {
+	name, ok := strings.CutPrefix(p, "refs/heads/")
+	if !ok {
 		return fmt.Errorf("branch pattern %q must start with refs/heads/", p)
 	}
-	rest := strings.TrimPrefix(p, "refs/heads/")
-	if rest == "" {
-		return fmt.Errorf("branch pattern %q has no branch name", p)
+	if name == "*" {
+		return fmt.Errorf("branch pattern %q is a full wildcard; name a topic prefix", p)
 	}
-	if strings.ContainsAny(p, "*?") {
-		if strings.Contains(p, "?") || strings.Count(p, "*") != 1 || !strings.HasSuffix(p, "/*") {
-			return fmt.Errorf("branch pattern %q must be an exact ref or refs/heads/<prefix>/*", p)
-		}
-		prefix := strings.TrimSuffix(rest, "/*")
-		if prefix == "" || rest == "*" {
-			return fmt.Errorf("branch pattern %q is a full wildcard; name a topic prefix", p)
-		}
-		if strings.Contains(prefix, "/") || !validBranchRefName(prefix) {
-			return fmt.Errorf("branch pattern %q must use a single-segment prefix", p)
-		}
-		return nil
+	if prefix, star := strings.CutSuffix(name, "*"); star {
+		name = prefix + "x"
 	}
-	if !validBranchRefName(rest) {
-		return fmt.Errorf("branch pattern %q is not a valid branch ref", p)
+	if !validBranchRefName(name) {
+		return fmt.Errorf("branch pattern %q must be a valid branch ref or trailing-star prefix", p)
 	}
-	if protectedPush(p) && !allowProtected {
-		return fmt.Errorf("branch pattern %q names a protected branch", p)
+	if (protectedPush(p) || allowedMergeRef(p)) && p != mergeTarget {
+		return &Denial{Code: CodeProtectedRef, Op: OpPush, Scope: p, Hint: "branch pattern names a protected branch"}
+	}
+	if !refPatternCovered(p, laneRefPolicy) {
+		return &Denial{Code: CodeScopeExceeded, Op: OpPush, Scope: p,
+			Hint: "ref_allow is outside the fix/*, feat/*, beta and crawl/* lane policy"}
 	}
 	return nil
 }
@@ -505,6 +454,9 @@ type DeriveSpec struct {
 	Trace   string
 	Session string
 	Lane    string
+	Lease   string // admitted lease, not inferred from the token
+	Backend string // admitted backend, not inferred from the token
+	Kind    string // optional for callers inheriting grants
 	TTL     time.Duration
 	Grants  []Grant
 	// Repo optionally narrows the lease's repository binding. Empty inherits
@@ -521,10 +473,11 @@ type DeriveSpec struct {
 // dispatch path asks for a lane capability that shares the lease's scope. It
 // never mints a token for a lease it cannot prove is alive:
 //
-//   - the parent must be a lease-bootstrap token (Lease set, DerivedFrom empty)
-//     and it must still be active;
-//   - lane == the parent's lane returns the parent token itself ("share");
-//   - any other lane gets a child bound to the same lease/backend/repo, with
+//   - the parent must be an active, renewable lease-bootstrap token bound
+//     to the admitted lease and backend;
+//   - only an unchanged binding and inherited grants on the parent's lane
+//     can share the parent token;
+//   - otherwise the request gets a child bound to the same lease/backend, with
 //     grants that may only narrow the parent's, an expiry clamped to the
 //     parent's hard deadline, and DerivedFrom set. A derived token cannot be
 //     derived again, so the fan-out is one hop.
@@ -532,22 +485,26 @@ type DeriveSpec struct {
 // Because the child carries the same Lease, LeaseIssuer.End revokes it together
 // with the parent: ending the lease still ends every lane capability.
 func (l *LeaseIssuer) Derive(parentToken string, spec DeriveSpec) (string, *Capability, bool, error) {
-	parent, err := l.Store.Lookup(parentToken)
-	if err != nil {
-		return "", nil, false, ErrNotFound
+	if err := checkAdmittedBinding(spec.Lease, spec.Backend, spec.Lane); err != nil {
+		return "", nil, false, err
 	}
-	if parent.Lease == "" || parent.DerivedFrom != "" {
+	parentHash := tokenSHA256(parentToken)
+	parent, err := l.Store.activeParent(parentHash)
+	if err != nil {
+		return "", nil, false, err
+	}
+	if parent.DerivedFrom != "" || parent.RenewIntervalS <= 0 || parent.MaxRenews <= 0 {
 		return "", nil, false, &Denial{Code: CodeLeaseMismatch,
 			Hint: "capability was not minted by the lease plane, or is already derived"}
 	}
-	now := l.Store.clock().UTC()
-	if d := parent.active(now); d != nil {
-		return "", nil, false, d
+	if parent.Lease != strings.TrimSpace(spec.Lease) || parent.Backend != strings.TrimSpace(spec.Backend) {
+		return "", nil, false, &Denial{Code: CodeLeaseMismatch,
+			Hint: "capability is not bound to the admitted lease and backend"}
+	}
+	if kind := strings.ToLower(strings.TrimSpace(spec.Kind)); kind != "" && kind != parent.KindOrDefault() {
+		return "", nil, false, &Denial{Code: CodeLeaseScopeDenied, Hint: "capability kind does not match the declaration"}
 	}
 	lane := strings.TrimSpace(spec.Lane)
-	if lane == "" {
-		return "", nil, false, &Denial{Code: CodeBadRequest, Hint: "lane binding is required"}
-	}
 	trace := strings.TrimSpace(spec.Trace)
 	if trace == "" {
 		trace = parent.Trace
@@ -562,16 +519,41 @@ func (l *LeaseIssuer) Derive(parentToken string, spec DeriveSpec) (string, *Capa
 	repoNarrowed := false
 	if requestedRepo != "" {
 		if err := ValidateExactRepoBinding(requestedRepo); err != nil {
-			return "", nil, false, &Denial{Code: CodeLeaseScopeDenied, Hint: err.Error()}
+			return "", nil, false, &Denial{Code: CodeRepoNotAllowed, Hint: err.Error()}
 		}
 		if !sameRepoBinding(parent.Repo, requestedRepo) {
 			if !matchRepoBinding(parent.Repo, requestedRepo) {
-				return "", nil, false, &Denial{Code: CodeLeaseScopeDenied,
-					Hint: fmt.Sprintf("repo binding %q is outside the lease binding %q", requestedRepo, parent.Repo)}
+				return "", nil, false, &Denial{Code: CodeRepoNotAllowed,
+					Hint: "capability is bound to a different repository"}
 			}
 			repo = requestedRepo
 			repoNarrowed = true
 		}
+	}
+	// Legacy records remain loadable so they can be revoked or explicitly
+	// narrowed, but they must never be shared or redeemed as Git tokens.
+	if parent.KindOrDefault() == KindGit {
+		if err := ValidateExactRepoBinding(repo); err != nil {
+			return "", nil, false, &Denial{Code: CodeRepoNotAllowed, Hint: err.Error()}
+		}
+	}
+	grants := parent.Grants
+	if len(spec.Grants) > 0 {
+		if err := grantsWithinParent(spec.Grants, parent.Grants); err != nil {
+			return "", nil, false, &Denial{Code: CodeLeaseScopeDenied, Hint: err.Error()}
+		}
+		grants = spec.Grants
+	}
+	for _, grant := range grants {
+		if grant.Force || grant.Delete {
+			return "", nil, false, &Denial{Code: CodeLeaseScopeDenied, Hint: "lease grants cannot grant force or delete"}
+		}
+		if err := validateGrant(parent.KindOrDefault(), grant); err != nil {
+			return "", nil, false, &Denial{Code: CodeLeaseScopeDenied, Hint: err.Error()}
+		}
+	}
+	if err := l.checkKeyGrants(repo, grants); err != nil {
+		return "", nil, false, err
 	}
 	// Same lane shares the lease token only when the request does not narrow
 	// either the repository binding or the grants. A narrower declaration on
@@ -589,25 +571,16 @@ func (l *LeaseIssuer) Derive(parentToken string, spec DeriveSpec) (string, *Capa
 		}); err != nil {
 			return "", nil, false, fmt.Errorf("cred-lease: audit unavailable: %w", err)
 		}
-		return parentToken, parent.Clone(), true, nil
+		// Recheck after grant/keystore validation and audit. A concurrent lease
+		// end must not hand back the now-revoked parent as a usable capability.
+		active, err := l.Store.activeParent(parentHash)
+		if err != nil {
+			return "", nil, false, err
+		}
+		return parentToken, active, true, nil
 	}
 
-	grants := cloneGrants(parent.Grants)
-	if len(spec.Grants) > 0 {
-		if err := grantsWithinParent(spec.Grants, parent.Grants); err != nil {
-			return "", nil, false, &Denial{Code: CodeLeaseScopeDenied, Hint: err.Error()}
-		}
-		grants = cloneGrants(spec.Grants)
-	}
-	if err := ValidateExactRepoBinding(repo); err != nil {
-		hint := err.Error()
-		if grantsHaveMerge(grants) {
-			hint = "merge grant needs an exact repo binding: " + hint
-		}
-		return "", nil, false, &Denial{Code: CodeLeaseScopeDenied, Hint: hint}
-	}
-
-	hardLeft := parent.MaxExpiresAt.Sub(now)
+	hardLeft := parent.MaxExpiresAt.Sub(l.Store.clock().UTC())
 	if hardLeft < MinTokenTTL+time.Second {
 		return "", nil, false, &Denial{Code: CodeLeaseScopeDenied,
 			Hint: "lease hard deadline is too close to derive a lane capability"}
@@ -639,6 +612,7 @@ func (l *LeaseIssuer) Derive(parentToken string, spec DeriveSpec) (string, *Capa
 		DerivedFrom:          parent.ID,
 		AbsoluteMaxExpiresAt: parent.MaxExpiresAt,
 		leaseBootstrap:       true,
+		parentHash:           parentHash,
 	}
 	token, cap, err := l.Store.Issue(in)
 	if err != nil {
@@ -667,8 +641,8 @@ func (l *LeaseIssuer) Derive(parentToken string, spec DeriveSpec) (string, *Capa
 // sameRepoBinding compares two bindings by parsed owner/repo (case-insensitive,
 // optional .git ignored) so an equivalent spelling does not force a new record.
 func sameRepoBinding(a, b string) bool {
-	ao, ar, aerr := parseRepoBinding(a, true)
-	bo, br, berr := parseRepoBinding(b, true)
+	ao, ar, aerr := parseRepoBinding(a, false)
+	bo, br, berr := parseRepoBinding(b, false)
 	return aerr == nil && berr == nil && ao == bo && ar == br
 }
 
@@ -707,17 +681,6 @@ func ValidateLeaseDeclaration(lease LeaseSpec, decl DispatchSpec) error {
 		return fmt.Errorf("cred-lease-declaration: %w", err)
 	}
 	return nil
-}
-
-// grantsHaveMerge reports whether any grant carries an explicit integration
-// target (merge_ref or legacy allow_integration bound to beta/crawl).
-func grantsHaveMerge(grants []Grant) bool {
-	for _, g := range grants {
-		if _, has, err := mergeGrantTarget(g); err != nil || has {
-			return true
-		}
-	}
-	return false
 }
 
 // grantsWithinParent refuses a derived grant set that is not a pure narrowing
@@ -826,20 +789,12 @@ func globSubsumes(parent, child string) bool {
 	if p == c {
 		return true
 	}
-	if !strings.HasSuffix(p, "*") {
-		return false
+	if !strings.ContainsAny(c, "*?") {
+		return matchRef(p, c)
 	}
-	prefix := strings.TrimSuffix(p, "*")
-	if strings.ContainsAny(c, "?") {
-		return false
-	}
-	if strings.HasSuffix(c, "*") {
-		return strings.HasPrefix(strings.TrimSuffix(c, "*"), prefix)
-	}
-	if strings.ContainsAny(c, "*") {
-		return false
-	}
-	return strings.HasPrefix(c, prefix)
+	pp, ps := strings.CutSuffix(p, "*")
+	cp, cs := strings.CutSuffix(c, "*")
+	return ps && cs && !strings.ContainsAny(pp, "*?") && !strings.ContainsAny(cp, "*?") && strings.HasPrefix(cp, pp)
 }
 
 func denyPatternKept(pat string, child []string) bool {

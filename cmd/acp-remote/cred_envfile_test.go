@@ -25,6 +25,7 @@ func TestEnvFileCredentialPlaneTriggersLeaseDerive(t *testing.T) {
 	parentSpec.Lease = "lease-cred-prod"
 	parentSpec.Repo = "stickland1101/bridge.git"
 	parentSpec.Grants[0].AllowIntegration = true
+	parentSpec.Grants[0].RefAllow = append(parentSpec.Grants[0].RefAllow, "refs/heads/beta")
 	// Mirror the production declaration shape, which does not carry ref_deny.
 	parentSpec.Grants[0].RefDeny = nil
 	parent, err := lc.Bootstrap(context.Background(), parentSpec)
@@ -34,7 +35,7 @@ func TestEnvFileCredentialPlaneTriggersLeaseDerive(t *testing.T) {
 	tokenFile := writeLeaseTokenFile(t, parent.Token)
 
 	declPath := filepath.Join(t.TempDir(), "lease-dispatch.json")
-	decl := `{"repo":"stickland1101/bridge.git","grants":[{"entry":"git/test","ops":["fetch","push"],"ref_allow":["refs/heads/fix/*"],"allow_integration":true}]}`
+	decl := `{"repo":"stickland1101/bridge.git","grants":[{"entry":"git/test","ops":["fetch","push"],"ref_allow":["refs/heads/fix/*","refs/heads/beta"],"allow_integration":true}]}`
 	if err := os.WriteFile(declPath, []byte(decl), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -125,9 +126,9 @@ func TestCredDispatchLeaseModeAcceptsIntegrationDeclaration(t *testing.T) {
 		return m
 	}
 
-	// Production declaration shape: allow_integration + exact single repo + fix/*.
+	// An integration declaration must name an exact target.
 	m := base(credDispatchModeLease)
-	m[envCredDeclaration] = `{"repo":"stickland1101/bridge.git","grants":[{"entry":"git/test","ops":["fetch","push"],"ref_allow":["refs/heads/fix/*"],"allow_integration":true}]}`
+	m[envCredDeclaration] = `{"repo":"stickland1101/bridge.git","grants":[{"entry":"git/test","ops":["fetch","push"],"ref_allow":["refs/heads/fix/*","refs/heads/beta"],"allow_integration":true}]}`
 	cfg, err := parseCredDispatchConfig(envMap(m))
 	if err != nil {
 		t.Fatalf("lease derivation rejected production declaration: %v", err)
@@ -239,8 +240,8 @@ func TestCredDispatchGenerationRejectsWildcardAndOutOfSubset(t *testing.T) {
 	m = base(credDispatchModeLease)
 	m[envCredDeclaration] = outside
 	m["BRIDGE_CRED_LEASE_SPEC"] = leaseSpecPath
-	if _, err := parseCredDispatchConfig(envMap(m)); err == nil || !strings.Contains(err.Error(), "outside the lease scope") {
-		t.Fatalf("out-of-subset ref_allow err = %v, want outside the lease scope", err)
+	if _, err := parseCredDispatchConfig(envMap(m)); err == nil || !strings.Contains(err.Error(), "outside the fix/*") {
+		t.Fatalf("out-of-policy ref_allow err = %v, want lane policy denial", err)
 	}
 
 	fullWildcard := `{"repo":"stickland1101/bridge.git","grants":[{"entry":"git/test","ops":["fetch","push"],"ref_allow":["refs/heads/*"]}]}`

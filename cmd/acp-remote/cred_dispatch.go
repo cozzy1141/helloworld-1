@@ -479,6 +479,59 @@ func (r *acpRunner) currentDispatchExternalID() string {
 	return strings.TrimSpace(r.dispatchExternalID)
 }
 
+// dispatchCredentialSpec resolves the expected binding without looking at any
+// token or taking an identity from /healthz. Only admission names the lease
+// and its executor; the pool/backend name is a routing label.
+func (r *acpRunner) dispatchCredentialSpec(ctx context.Context, target preflight.Target) (credbroker.DispatchSpec, string, error) {
+	d := r.credDispatch
+	spec := d.cfg.Spec
+	spec.Trace = r.cfg.trace
+	spec.Lane = strings.TrimSpace(r.cfg.lane)
+	if spec.Lane == "" {
+		spec.Lane = r.cfg.trace
+	}
+	spec.Lease = strings.TrimSpace(target.Lease.ID)
+	spec.Backend = strings.TrimSpace(target.Lease.Backend)
+	if spec.Lease == "" || spec.Backend == "" {
+		if spec.Lease == "" && spec.Backend == "" && !d.cfg.credDispatchLeaseMode() && !d.cfg.credDispatchCapabilityOnly() {
+			// The legacy per-dispatch issue path also serves non-lease backends.
+			spec.Backend = target.Backend.Name
+		} else {
+			return spec, "", &credbroker.Denial{Code: credbroker.CodeLeaseMismatch, Hint: "admitted lease and backend are required"}
+		}
+	}
+	spec.Session = r.currentDispatchExternalID()
+
+	// A per-repo lease map or folder map makes the declaration an unsafe
+	// fallback: an unresolved workspace must not silently mint bridge.
+	sessionCwd := r.currentSessionCwd()
+	multiRepo := len(d.cfg.LeaseTokenFiles) > 0 || len(d.cfg.FolderRepos) > 0
+	repo, source, err := selectDispatchRepo(ctx, sessionCwd, r.cfg.localCwd, spec.Repo, d.cfg.RepoPinned, d.cfg.FolderRepos, multiRepo)
+	if err != nil {
+		return spec, source, fmt.Errorf("repo binding failed: %w", err)
+	}
+	if repo != "" {
+		spec.Repo = repo
+	}
+	return spec, source, nil
+}
+
+// withoutDispatchEnv strips only the managed keys, including a preexisting
+// capability that otherwise could leak through a best-effort failure.
+func withoutDispatchEnv(base []string) []string {
+	out := make([]string, 0, len(base))
+	for _, pair := range base {
+		key, _, _ := strings.Cut(pair, "=")
+		switch key {
+		case credbroker.EnvCredURL, credbroker.EnvCredToken, credbroker.EnvCredExpires, credbroker.EnvCredMaxExpires,
+			credbroker.EnvCredID, credbroker.EnvCredLane, credbroker.EnvCredLease:
+		default:
+			out = append(out, pair)
+		}
+	}
+	return out
+}
+
 // issueDispatchCredential returns baseEnv with BRIDGE_CRED_* appended. A
 // broker/declaration failure is logged and the session continues without a
 // capability in the default mode, matching the design's "issuance failure
@@ -505,6 +558,7 @@ func (r *acpRunner) issueDispatchCredentialHandle(ctx context.Context, target pr
 	if d == nil {
 		return baseEnv, nil, nil
 	}
+	baseEnv = withoutDispatchEnv(baseEnv)
 	capabilityOnly := d.cfg.credDispatchCapabilityOnly()
 	if capabilityOnly {
 		var removed int
@@ -528,43 +582,18 @@ func (r *acpRunner) issueDispatchCredentialHandle(ctx context.Context, target pr
 		}
 		return baseEnv, nil, nil
 	}
-	spec := d.cfg.Spec
-	spec.Trace = r.cfg.trace
-	spec.Lane = strings.TrimSpace(r.cfg.lane)
-	if spec.Lane == "" {
-		spec.Lane = r.cfg.trace
-	}
-	spec.Backend = target.Backend.Name
-	spec.Lease = strings.TrimSpace(target.Lease.ID)
-	if spec.Lease == "" {
-		spec.Lease = strings.TrimSpace(target.Lease.Backend)
-	}
-	spec.Session = r.currentDispatchExternalID()
-
-	// Bind the capability to the repository of the folder being dispatched.
-	// The declaration is only a fallback for non-git folders; BRIDGE_CRED_REPO
-	// is an explicit operator pin. A failed resolution is never papered over
-	// with the declaration's token: that would turn a folder bug into an
-	// opaque broker 403.
-	sessionCwd := r.currentSessionCwd()
-	// A per-repo lease map or folder map makes the declaration an unsafe
-	// fallback: an unresolved workspace must not silently mint bridge.
-	multiRepo := len(d.cfg.LeaseTokenFiles) > 0 || len(d.cfg.FolderRepos) > 0
-	selectedRepo, repoSource, rerr := selectDispatchRepo(ctx, sessionCwd, r.cfg.localCwd, spec.Repo, d.cfg.RepoPinned, d.cfg.FolderRepos, multiRepo)
-	if rerr != nil {
-		d.logf("CRED-DISPATCH-REPO-ERR trace=%s session=%s folder=%s declared=%s err=%v",
-			r.cfg.trace, sessionCwd, r.cfg.localCwd, spec.Repo, rerr)
+	spec, repoSource, bindingErr := r.dispatchCredentialSpec(ctx, target)
+	if bindingErr != nil {
+		d.logf("CRED-DISPATCH-BINDING-ERR trace=%s backend=%s lease=%s err=%v",
+			r.cfg.trace, spec.Backend, spec.Lease, bindingErr)
 		if capabilityOnly {
-			return nil, nil, fmt.Errorf("capability-only: repo binding failed: %w", rerr)
+			return nil, nil, fmt.Errorf("capability-only: %w", bindingErr)
 		}
 		return baseEnv, nil, nil
 	}
-	if selectedRepo != "" {
-		if repoSource != dispatchRepoSourceDeclaration {
-			d.logf("CRED-DISPATCH-REPO trace=%s session=%s folder=%s declared=%s selected=%s binding=%s",
-				r.cfg.trace, sessionCwd, r.cfg.localCwd, spec.Repo, selectedRepo, repoSource)
-		}
-		spec.Repo = selectedRepo
+	if spec.Repo != "" && repoSource != dispatchRepoSourceDeclaration {
+		d.logf("CRED-DISPATCH-REPO trace=%s session=%s folder=%s declared=%s selected=%s binding=%s",
+			r.cfg.trace, r.currentSessionCwd(), r.cfg.localCwd, d.cfg.Spec.Repo, spec.Repo, repoSource)
 	}
 
 	var (

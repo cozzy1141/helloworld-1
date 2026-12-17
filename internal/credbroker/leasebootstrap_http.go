@@ -42,8 +42,8 @@ func (s *Server) handleLeaseBootstrap(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, leaseBootstrapResponse{
 		Token: token, ID: cap.ID, ExpiresAt: cap.ExpiresAt, MaxExpiresAt: cap.MaxExpiresAt,
-		Repo: cap.Repo, Lane: cap.Lane, Lease: cap.Lease, Kind: cap.KindOrDefault(),
-		RenewIntervalSec: cap.RenewIntervalS, MaxRenews: cap.MaxRenews,
+		capabilityBinding: cap.binding(),
+		RenewIntervalSec:  cap.RenewIntervalS, MaxRenews: cap.MaxRenews,
 	})
 }
 
@@ -111,6 +111,7 @@ func (s *Server) handleLeaseDerive(w http.ResponseWriter, r *http.Request) {
 	}
 	token, cap, shared, err := s.Lease.Derive(req.Token, DeriveSpec{
 		Trace: req.Trace, Session: req.Session, Lane: req.Lane,
+		Lease: req.Lease, Backend: req.Backend, Kind: req.Kind,
 		TTL: time.Duration(req.TTLSec) * time.Second, Repo: req.Repo, Grants: req.Grants,
 	})
 	if err != nil {
@@ -119,8 +120,7 @@ func (s *Server) handleLeaseDerive(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, leaseDeriveResponse{
 		Token: token, ID: cap.ID, ExpiresAt: cap.ExpiresAt, MaxExpiresAt: cap.MaxExpiresAt,
-		Repo: cap.Repo, Lane: cap.Lane, Lease: cap.Lease, Backend: cap.Backend,
-		Kind: cap.KindOrDefault(), RenewIntervalSec: cap.RenewIntervalS,
+		capabilityBinding: cap.binding(), RenewIntervalSec: cap.RenewIntervalS,
 		MaxRenews: cap.MaxRenews, DerivedFrom: cap.DerivedFrom, Shared: shared,
 	})
 }

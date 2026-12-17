@@ -28,7 +28,12 @@ type leaseFixture struct {
 
 func newLeaseFixture(t *testing.T, enable bool) *leaseFixture {
 	t.Helper()
-	store, err := OpenStore("")
+	return newLeaseFixtureFrom(t, enable, "")
+}
+
+func newLeaseFixtureFrom(t *testing.T, enable bool, storePath string) *leaseFixture {
+	t.Helper()
+	store, err := OpenStore(storePath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,13 +181,16 @@ func TestLeaseSpecValidation(t *testing.T) {
 		{"integration-branch", func(s *LeaseSpec) { s.Grants[0].RefAllow = []string{"refs/heads/beta"} }, "protected branch"},
 		{"main-branch", func(s *LeaseSpec) { s.Grants[0].RefAllow = []string{"refs/heads/main"} }, "protected branch"},
 		{"full-wildcard", func(s *LeaseSpec) { s.Grants[0].RefAllow = []string{"refs/heads/*"} }, "full wildcard"},
-		{"multi-segment-prefix", func(s *LeaseSpec) { s.Grants[0].RefAllow = []string{"refs/heads/release/team/*"} }, "single-segment"},
+		{"outside-prefix", func(s *LeaseSpec) { s.Grants[0].RefAllow = []string{"refs/heads/release/team/*"} }, "scope-exceeded"},
+		{"investigate-prefix", func(s *LeaseSpec) { s.Grants[0].RefAllow = []string{"refs/heads/investigate/*"} }, "scope-exceeded"},
+		{"unbound-crawl-target", func(s *LeaseSpec) { s.Grants[0].RefAllow = []string{MergeRefOKXCrawlFull} }, "protected branch"},
 		{"short-pattern", func(s *LeaseSpec) { s.Grants[0].RefAllow = []string{"fix/*"} }, "must start with"},
-		{"embedded-star", func(s *LeaseSpec) { s.Grants[0].RefAllow = []string{"refs/heads/fix*"} }, "exact ref or"},
-		{"double-star", func(s *LeaseSpec) { s.Grants[0].RefAllow = []string{"refs/heads/fix/**"} }, "exact ref or"},
-		{"question-glob", func(s *LeaseSpec) { s.Grants[0].RefAllow = []string{"refs/heads/fix/?"} }, "exact ref or"},
-		{"empty-component", func(s *LeaseSpec) { s.Grants[0].RefAllow = []string{"refs/heads/fix//x"} }, "not a valid branch"},
-		{"traversal-ref", func(s *LeaseSpec) { s.Grants[0].RefAllow = []string{"refs/heads/fix/../main"} }, "not a valid branch"},
+		{"overbroad-prefix", func(s *LeaseSpec) { s.Grants[0].RefAllow = []string{"refs/heads/fix*"} }, "scope-exceeded"},
+		{"embedded-star", func(s *LeaseSpec) { s.Grants[0].RefAllow = []string{"refs/heads/fix/*/x"} }, "valid branch"},
+		{"double-star", func(s *LeaseSpec) { s.Grants[0].RefAllow = []string{"refs/heads/fix/**"} }, "valid branch"},
+		{"question-glob", func(s *LeaseSpec) { s.Grants[0].RefAllow = []string{"refs/heads/fix/?"} }, "valid branch"},
+		{"empty-component", func(s *LeaseSpec) { s.Grants[0].RefAllow = []string{"refs/heads/fix//x"} }, "valid branch"},
+		{"traversal-ref", func(s *LeaseSpec) { s.Grants[0].RefAllow = []string{"refs/heads/fix/../main"} }, "valid branch"},
 		{"deny-extra", func(s *LeaseSpec) { s.Grants[0].RefDeny = append(s.Grants[0].RefDeny, "refs/heads/fix/never") }, ""},
 		{"ttl-small", func(s *LeaseSpec) { s.TTL = 30 * time.Second }, "ttl"},
 		{"ttl-large", func(s *LeaseSpec) { s.TTL = 5 * time.Hour }, "ttl"},
@@ -221,17 +229,17 @@ func TestLeaseSpecValidation(t *testing.T) {
 	if err := good.Validate(entries); err != nil {
 		t.Fatalf("baseline spec must validate: %v", err)
 	}
-	// Widened topic prefixes and exact non-protected branches all validate.
+	// Exact and narrower topic patterns are accepted, as is explicit crawl scope.
 	for _, allow := range [][]string{
-		{"refs/heads/crawl/*", "refs/heads/investigate/*", "refs/heads/docs/*", "refs/heads/chore/*"},
-		{"refs/heads/release/*"},
-		{"refs/heads/fix"},
-		{"refs/heads/crawl/full-20261126"},
+		{"refs/heads/crawl/*", "refs/heads/fix/*", "refs/heads/feat/*"},
+		{"refs/heads/fix/team/*"},
+		{"refs/heads/fix/mock-*"},
+		{"refs/heads/feat/new"},
 	} {
 		s := base()
 		s.Grants[0].RefAllow = allow
 		if err := s.Validate(entries); err != nil {
-			t.Fatalf("widened ref_allow %v must validate: %v", allow, err)
+			t.Fatalf("in-scope ref_allow %v must validate: %v", allow, err)
 		}
 	}
 	// Integration refs are accepted only through one explicit allowed target
@@ -307,7 +315,7 @@ func TestLeaseSpecValidation(t *testing.T) {
 	s.Grants[0].AllowIntegration = true
 	s.Grants[0].Ops = []string{OpFetch}
 	s.Grants[0].RefAllow = nil
-	if err := s.Validate(entries); err == nil || !strings.Contains(err.Error(), "without push") {
+	if err := s.Validate(entries); err == nil || !strings.Contains(err.Error(), "needs push") {
 		t.Fatalf("allow_integration without push err = %v", err)
 	}
 	// Naming an integration branch in ref_deny is redundant but explicitly
