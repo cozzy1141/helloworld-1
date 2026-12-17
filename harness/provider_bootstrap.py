@@ -43,6 +43,7 @@ from colab_templates import (
     _GIT_CRED_CAPABILITY_TEMPLATE,
     _GIT_CRED_STAGE_TEMPLATE,
     _STAGING_BUNDLE_TEMPLATE,
+    _WORKSPACE_PROVISION_TEMPLATE,
 )
 
 # —— 共享契约常量（bridge 侧 lane 同一口径）——
@@ -1123,7 +1124,7 @@ GO_SHA256_ARM64 = @@GO_SHA256_ARM64@@
 ROOTS = @@ROOTS@@
 ARTIFACTS = @@ARTIFACTS@@
 @@CHROMIUM_DEPS_BLOCK@@
-''' + _GIT_CRED_STAGE_TEMPLATE + _GIT_CRED_CAPABILITY_TEMPLATE + _BRIDGE_CRED_SHIMS_TEMPLATE + _STAGING_BUNDLE_TEMPLATE + r'''
+''' + _GIT_CRED_STAGE_TEMPLATE + _GIT_CRED_CAPABILITY_TEMPLATE + _BRIDGE_CRED_SHIMS_TEMPLATE + _STAGING_BUNDLE_TEMPLATE + _WORKSPACE_PROVISION_TEMPLATE + r'''
 #: 渲染期覆盖 staging 根（空列表 = 不做 staging，见 BootstrapSpec.git_cred_stage_roots）。
 GIT_CRED_STAGE_ROOTS = @@GIT_CRED_STAGE_ROOTS@@
 #: capability-only 模式（默认关）：关时下面走旧 staging 路径。
@@ -1510,6 +1511,9 @@ def main():
     pi_version = ensure_pi(node)
     codex_state = ensure_codex_acp(node)
     print("__BRIDGE_CHROMIUM_DEPS__", ensure_chromium_deps(), flush=True)
+    # 四仓 bootstrap provisioning（git 凭据已就绪后、bridge 启动前）：幂等浅克隆 + 单仓失败降级。
+    workspace_provision_state = run_workspace_provision(work_root="/work")
+    print("__BRIDGE_WORKSPACE_PROVISION_STATE__", json.dumps(workspace_provision_state, sort_keys=True), flush=True)
     token, meta = load_token()
     if meta.get("tunnel"):
         for i, v in enumerate(ARGV):

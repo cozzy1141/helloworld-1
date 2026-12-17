@@ -116,7 +116,8 @@ def test_clean_work_root_provisions_four_repos_with_git_and_shallow_head(tmp_pat
         assert (target / ".git").exists(), f"{name} missing .git"
         head = _git("rev-parse", "--verify", "HEAD", cwd=target)
         assert head.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", head.stdout.strip())
-        assert _git("remote", "get-url", "origin", cwd=target).stdout.strip() == (
+        # raw config value (remote get-url applies global insteadOf rewrite)
+        assert _git("config", "--get", "remote.origin.url", cwd=target).stdout.strip() == (
             f"https://github.com/stickland1101/{name}.git"
         )
         # shallow clone: bounded depth 1 (source had 2 commits).
@@ -261,7 +262,7 @@ def test_bootstrap_entry_points_embed_same_provisioning_before_bridge_start():
     assert "__BRIDGE_WORKSPACE_PROVISION__" in code
     assert "run_workspace_provision" in code
     idx_staging = code.index("STAGING_MARKER, json.dumps(staging_state")
-    idx_prov = code.index("run_workspace_provision")
+    idx_prov = code.index('workspace_provision_state = run_workspace_provision(work_root="/work")')
     idx_start = code.index("pid = start_bridge()")
     assert idx_staging < idx_prov < idx_start
     # Degrade (did not hard-fail / did not add a second fail gate before start).
@@ -278,3 +279,23 @@ def test_bootstrap_entry_points_embed_same_provisioning_before_bridge_start():
     ns = _load_template_ns()
     assert callable(ns["provision_workspaces"])
     assert callable(ns["run_workspace_provision"])
+
+
+def test_embedded_template_runs_and_degrades_with_marker_output(tmp_path: Path):
+    ns = _load_template_ns()
+    local = {name: _make_bare_repo(tmp_path, name) for name in REPO_NAMES if name != "one-agent"}
+    cfg = _global_config_rewriting_github(tmp_path, local)
+    cfg.write_text(
+        cfg.read_text()
+        + '[url "file://%s"]\n\tinsteadOf = https://github.com/stickland1101/one-agent.git\n'
+        % (tmp_path / "missing-one-agent.git")
+    )
+    env = _env_with_config(cfg)
+    work = tmp_path / "work"
+    result = ns["run_workspace_provision"](work_root=str(work), env=env)
+    assert result["degraded"] is True
+    assert result["failed"] == ["one-agent"]
+    for name in ("bridge", "colab-lab", "newapi"):
+        assert (work / name / ".git").exists()
+    state = json.loads((work / ".colab-lab" / "workspace-provision.json").read_text())
+    assert state["failed"] == ["one-agent"]
