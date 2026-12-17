@@ -902,9 +902,12 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 		isFresh := freshRow(b.Name)
 		sys, sysAt, sysFresh := c.sampleSys(ctx, row, isFresh)
 		e := Backend{
-			Name:         b.Name,
-			URL:          b.URL,
-			Local:        b.Local,
+			Name:  b.Name,
+			URL:   b.URL,
+			Local: b.Local,
+			// 保留配置里的运行时/厂商归属：归池与概览不能只看 backend 名。
+			RuntimeKind:  normalizeRuntimeKind(b.Kind),
+			Provider:     b.Provider,
 			OK:           row.OK,
 			LatencyMS:    row.Health.LatencyM,
 			Active:       row.Health.Active,
@@ -993,6 +996,27 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 	out.Registry = registry
 	out.ThreePool = c.cachedThreePool()
 
+	// backend 名→池的权威映射：以最终卡片（租约/provider/server/legacy）为准，
+	// 再补 backends.json 配置里的归属（被动态卡抑制/未出卡的 backend 也能命中）。
+	backendPools := backendPoolsOf(out.Backends)
+	if c.rt != nil {
+		for _, b := range c.rt.Config().Backends {
+			key := backendPoolKey(b.Name)
+			if key == "" {
+				continue
+			}
+			pool := overviewPoolOf(&Backend{
+				Name:        b.Name,
+				Local:       b.Local,
+				RuntimeKind: normalizeRuntimeKind(b.Kind),
+				Provider:    b.Provider,
+			})
+			if cur := backendPools[key]; cur == "" || (cur == OverviewPoolDevice && pool != OverviewPoolDevice) {
+				backendPools[key] = pool
+			}
+		}
+	}
+
 	// 会话生命周期事件：从 shim 写的 JSONL 读尾部，聚合成会话与失败列表，
 	// 并从同一批事件归并 live session registry（供概览 live 会话数口径）。
 	out.Sessions = []sessionlog.Session{}
@@ -1019,7 +1043,7 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 			now := time.Now()
 			out.Sessions = sessionlog.BuildSessionsAt(events, now, sessionlog.ShimAlive)
 			out.Failures = sessionlog.FailureEvents(events)
-			eventReg = buildSessionRegistry(events, now, sessionlog.ShimAlive)
+			eventReg = buildSessionRegistry(events, now, sessionlog.ShimAlive, backendPools)
 			eventReg.Source = c.cfg.SessionEventsPath
 			eventReg.UpdatedAt = updated.Unix()
 			eventReg.AgeS = dataSourceAge(out.TS, eventReg.UpdatedAt)
@@ -1028,7 +1052,7 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 				if e.Backend == "" {
 					continue
 				}
-				pool := overviewPoolOf(&Backend{Name: e.Backend, Provider: e.Backend, RuntimeKind: e.Backend})
+				pool := poolOfBackend(e.Backend, backendPools)
 				for _, id := range []string{e.SID, e.Trace} {
 					if key := normalizeSessionID(id); key != "" {
 						sidPool[key] = pool
