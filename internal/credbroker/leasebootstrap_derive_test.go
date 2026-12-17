@@ -520,3 +520,118 @@ func TestLeaseDeriveSameLaneNarrowedGrantsMintsChild(t *testing.T) {
 		t.Fatalf("narrowed child push denial code = %s, want %s", d.Code, CodeOpNotAuthorized)
 	}
 }
+
+// TestLeaseDeriveEmptyGrantsClampedToOrdinaryLanePolicy pins the empty-grants
+// contract: an undeclared grant list inherits the lease entries/ops but is
+// clamped to the ordinary fix/feat lane policy. Integration bindings (beta or
+// crawl/full) and investigate/crawl write scopes never ride along, and same-lane
+// derives do not share the wider parent token.
+func TestLeaseDeriveEmptyGrantsClampedToOrdinaryLanePolicy(t *testing.T) {
+	wantRefs := "refs/heads/fix/*,refs/heads/feat/*"
+	cases := []struct {
+		name        string
+		spec        func() LeaseSpec
+		parentRef   string
+		deniedRef   string
+		scopeDenied string
+	}{
+		{
+			name:        "legacy beta integration parent",
+			spec:        integrationLeaseSpec,
+			parentRef:   "refs/heads/beta",
+			deniedRef:   "refs/heads/beta",
+			scopeDenied: "refs/heads/crawl/other",
+		},
+		{
+			name: "explicit crawl full merge parent",
+			spec: func() LeaseSpec {
+				s := leaseTestSpec()
+				s.Grants[0].RefAllow = []string{
+					"refs/heads/fix/*", "refs/heads/feat/*", MergeRefOKXCrawlFull,
+				}
+				s.Grants[0].MergeRef = MergeRefOKXCrawlFull
+				return s
+			},
+			parentRef:   MergeRefOKXCrawlFull,
+			deniedRef:   MergeRefOKXCrawlFull,
+			scopeDenied: "refs/heads/crawl/other",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newLeaseFixture(t, true)
+			ctx := context.Background()
+			parent, err := f.client.Bootstrap(ctx, tc.spec())
+			if err != nil {
+				t.Fatalf("bootstrap broad parent: %v", err)
+			}
+			if _, d := f.store.Authorize(parent.Token, "git/test", parent.Cap.Repo, OpPush, tc.parentRef); d != nil {
+				t.Fatalf("parent lost its explicit integration ref %s: %+v", tc.parentRef, d)
+			}
+
+			child, isShared, err := f.client.Derive(ctx, parent.Token, DeriveSpec{
+				Lane: "lane-empty-child", Lease: parent.Cap.Lease, Backend: parent.Cap.Backend,
+			})
+			if err != nil {
+				t.Fatalf("empty-grant derive: %v", err)
+			}
+			if isShared || child.Token == parent.Token {
+				t.Fatal("empty grants shared the wider parent token instead of clamping")
+			}
+			rec, err := f.store.Lookup(child.Token)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rec.Grants) != 1 {
+				t.Fatalf("child grants = %+v, want one clamped grant", rec.Grants)
+			}
+			g := rec.Grants[0]
+			if g.Force || g.Delete || g.AllowIntegration || g.MergeRef != "" {
+				t.Fatalf("child inherited a non-ordinary privilege: %+v", g)
+			}
+			if got := strings.Join(g.RefAllow, ","); got != wantRefs {
+				t.Fatalf("child ref_allow = %q, want %q", got, wantRefs)
+			}
+
+			for _, ref := range []string{"refs/heads/fix/child", "refs/heads/feat/child"} {
+				if _, d := f.store.Authorize(child.Token, "git/test", rec.Repo, OpPush, ref); d != nil {
+					t.Fatalf("clamped child lost ordinary lane push %s: %+v", ref, d)
+				}
+			}
+			if d := rec.checkDeleteGrant("git/test", "refs/heads/fix/child"); d == nil || d.Code != CodeDeleteDenied {
+				t.Fatalf("clamped child delete grant = %+v, want %s", d, CodeDeleteDenied)
+			}
+			if _, d := f.store.Authorize(child.Token, "git/test", rec.Repo, OpPush, tc.deniedRef); d == nil || d.Code != CodeProtectedRef {
+				t.Fatalf("child push to parent integration ref %s = %+v, want %s", tc.deniedRef, d, CodeProtectedRef)
+			}
+			if _, d := f.store.Authorize(child.Token, "git/test", rec.Repo, OpPush, "refs/heads/investigate/x"); d == nil || d.Code != CodeScopeExceeded {
+				t.Fatalf("child investigate push = %+v, want %s", d, CodeScopeExceeded)
+			}
+			if _, d := f.store.Authorize(child.Token, "git/test", rec.Repo, OpPush, tc.scopeDenied); d == nil || d.Code != CodeScopeExceeded {
+				t.Fatalf("child push outside lane %s = %+v, want %s", tc.scopeDenied, d, CodeScopeExceeded)
+			}
+
+			// Same-lane empty derive must not share the wider parent either.
+			same, sameShared, err := f.client.Derive(ctx, parent.Token, DeriveSpec{
+				Lane: parent.Cap.Lane, Lease: parent.Cap.Lease, Backend: parent.Cap.Backend,
+			})
+			if err != nil {
+				t.Fatalf("same-lane empty derive: %v", err)
+			}
+			if sameShared || same.Token == parent.Token {
+				t.Fatal("same-lane empty derive shared the wider parent")
+			}
+			sameRec, err := f.store.Lookup(same.Token)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(sameRec.Grants) != 1 || strings.Join(sameRec.Grants[0].RefAllow, ",") != wantRefs ||
+				sameRec.Grants[0].AllowIntegration || sameRec.Grants[0].MergeRef != "" {
+				t.Fatalf("same-lane clamped grants = %+v", sameRec.Grants)
+			}
+			if _, d := f.store.Authorize(same.Token, "git/test", sameRec.Repo, OpPush, tc.deniedRef); d == nil || d.Code != CodeProtectedRef {
+				t.Fatalf("same-lane child push to integration = %+v, want %s", d, CodeProtectedRef)
+			}
+		})
+	}
+}
