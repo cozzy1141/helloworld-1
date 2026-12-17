@@ -384,3 +384,77 @@ func TestKeepAliveRivalWatcherOnSameLeaseRefused(t *testing.T) {
 		t.Fatal("owner KeepAlive did not stop after cancel")
 	}
 }
+
+// TestKeepAliveRenewWritebackRetriesWithBackoff pins the env-file writeback
+// contract on renewal: a persistence failure is logged explicitly and retried
+// with backoff without revoking the lease or stopping the renewal loop.
+func TestKeepAliveRenewWritebackRetriesWithBackoff(t *testing.T) {
+	var renews, ends atomic.Int64
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/lease/renew", func(w http.ResponseWriter, _ *http.Request) {
+		n := renews.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": "cap-1", "expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+			"max_expires_at": time.Now().Add(2 * time.Hour).UTC().Format(time.RFC3339),
+			"renew_count":    n, "max_renews": 8,
+		})
+	})
+	mux.HandleFunc("/v1/lease/end", func(w http.ResponseWriter, _ *http.Request) {
+		ends.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]int{"revoked": 1})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	sess := &LeaseSession{
+		Client: newLeaseClientForURL(srv.URL, nil),
+		Token:  "cbt_test", TTL: time.Minute,
+		Cap: &Capability{ID: "cap-1", Lease: "lease-1", Lane: "lane-1",
+			ExpiresAt: time.Now().Add(time.Minute)},
+	}
+	var calls atomic.Int64
+	logs := &logCollector{}
+	onRenew := func() error {
+		if calls.Add(1) <= 2 {
+			return errors.New("disk full")
+		}
+		return nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- sess.KeepAliveWithRenew(ctx, 10*time.Millisecond, logs.logf, onRenew) }()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for calls.Load() < 3 {
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatalf("writeback retries = %d, want at least 3 (logs=%v)", calls.Load(), logs.logs)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("clean lease end: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("KeepAlive did not stop after cancel")
+	}
+	if got := ends.Load(); got != 1 {
+		t.Fatalf("end calls = %d, want 1", got)
+	}
+	if got := renews.Load(); got < 2 {
+		t.Fatalf("renews = %d, want renewal loop to continue during writeback retries", got)
+	}
+	if !logs.contains("env writeback failed: disk full (retrying in") {
+		t.Fatalf("expected explicit writeback failure+backoff log, got %v", logs.logs)
+	}
+	if !logs.contains("env writeback recovered") {
+		t.Fatalf("expected writeback recovery log, got %v", logs.logs)
+	}
+	if logs.contains("revoked after renewal failure") {
+		t.Fatalf("writeback failure must not revoke the lease, got %v", logs.logs)
+	}
+}

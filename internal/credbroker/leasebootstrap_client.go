@@ -210,7 +210,24 @@ func (c *LeaseClient) Bootstrap(ctx context.Context, spec LeaseSpec) (*LeaseSess
 
 // Environment returns the BRIDGE_CRED_* pairs for the lane. Nothing else.
 func (s *LeaseSession) Environment(brokerURL string) ([]string, error) {
-	return LaneEnvironment(brokerURL, s.Token, s.Cap)
+	env, _, err := s.LeaseOutputs(brokerURL)
+	return env, err
+}
+
+// LeaseOutputs returns a consistent snapshot of the lane environment and the
+// capability token. Renew and token rotation mutate the session under mu, so
+// the watcher uses this one snapshot when writing lane.env + lease.token.
+func (s *LeaseSession) LeaseOutputs(brokerURL string) ([]string, string, error) {
+	if s == nil {
+		return nil, "", fmt.Errorf("cred-lease: session is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	env, err := LaneEnvironment(brokerURL, s.Token, s.Cap)
+	if err != nil {
+		return nil, "", err
+	}
+	return env, s.Token, nil
 }
 
 type leaseRenewRequest struct {
@@ -226,6 +243,9 @@ type leaseRenewResponse struct {
 	MaxExpiresAt time.Time `json:"max_expires_at"`
 	RenewCount   int       `json:"renew_count"`
 	MaxRenews    int       `json:"max_renews"`
+	// Token is optional: a broker may rotate the capability on renewal. When
+	// present the client adopts it and the watcher rewrites lane.env/token-out.
+	Token string `json:"token,omitempty"`
 }
 
 // Renew slides the capability. A refusal (revoked, expired, wrong lease, too
@@ -249,6 +269,10 @@ func (s *LeaseSession) Renew(ctx context.Context) error {
 	s.Cap.MaxExpiresAt = out.MaxExpiresAt
 	s.Cap.RenewCount = out.RenewCount
 	s.Cap.MaxRenews = out.MaxRenews
+	if tok := strings.TrimSpace(out.Token); tok != "" && tok != s.Token {
+		s.Token = tok
+		s.Cap.TokenSHA256 = tokenSHA256(tok)
+	}
 	return nil
 }
 
@@ -504,6 +528,16 @@ func LeaseWatcherRunning(s *LeaseSession) bool {
 }
 
 func (s *LeaseSession) KeepAlive(ctx context.Context, interval time.Duration, logf func(string, ...any)) error {
+	return s.KeepAliveWithRenew(ctx, interval, logf, nil)
+}
+
+// KeepAliveWithRenew is KeepAlive with an optional post-renew persistence hook.
+// onRenew runs after every successful renewal (and is retried with backoff if
+// it fails) so the lane env/token files always follow the session's updated
+// expiry and rotated token. A persistence failure never revokes the lease and
+// never blocks the next renewal tick: the watcher logs it explicitly and retries
+// on a capped exponential backoff until it succeeds or the lease ends.
+func (s *LeaseSession) KeepAliveWithRenew(ctx context.Context, interval time.Duration, logf func(string, ...any), onRenew func() error) error {
 	key := leaseWatcherKey(s)
 	if !claimLeaseWatcher(key) {
 		lease, lane := "", ""
@@ -519,12 +553,14 @@ func (s *LeaseSession) KeepAlive(ctx context.Context, interval time.Duration, lo
 	if interval <= 0 {
 		interval = DefaultLeaseRenewInterval
 	}
-	delay := interval
+	nextRenew := time.Now().Add(interval)
+	var (
+		persistPending bool
+		persistAt      time.Time
+		persistBackoff time.Duration
+	)
 	for {
-		timer := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
+		if ctx.Err() != nil {
 			// Lease end: revoke regardless of why the lease stopped. Use a
 			// short detached context so a cancelled parent still reaches the
 			// broker.
@@ -538,7 +574,41 @@ func (s *LeaseSession) KeepAlive(ctx context.Context, interval time.Duration, lo
 				logf("cred-lease: lease ended, revoked=%d", n)
 			}
 			return nil
+		}
+		wait := time.Until(nextRenew)
+		if persistPending {
+			if d := time.Until(persistAt); d < wait {
+				wait = d
+			}
+		}
+		if wait < 0 {
+			wait = 0
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			continue
 		case <-timer.C:
+		}
+		now := time.Now()
+		if persistPending && !now.Before(persistAt) {
+			if err := onRenew(); err != nil {
+				persistBackoff = nextPersistBackoff(persistBackoff)
+				persistAt = time.Now().Add(persistBackoff)
+				if logf != nil {
+					logf("cred-lease: env writeback failed: %v (retrying in %s)", err, persistBackoff)
+				}
+			} else {
+				persistPending = false
+				persistBackoff = 0
+				if logf != nil {
+					logf("cred-lease: env writeback recovered")
+				}
+			}
+		}
+		if time.Now().Before(nextRenew) {
+			continue
 		}
 		if err := s.Renew(ctx); err != nil {
 			if ctx.Err() != nil {
@@ -555,7 +625,7 @@ func (s *LeaseSession) KeepAlive(ctx context.Context, interval time.Duration, lo
 				if logf != nil {
 					logf("cred-lease: renewal too soon, backing off retry_after=%s (lease kept): %v", retry, err)
 				}
-				delay = retry
+				nextRenew = time.Now().Add(retry)
 				continue
 			}
 			if logf != nil {
@@ -577,12 +647,44 @@ func (s *LeaseSession) KeepAlive(ctx context.Context, interval time.Duration, lo
 			}
 			return err
 		}
-		delay = interval
+		nextRenew = time.Now().Add(interval)
 		if logf != nil {
 			logf("cred-lease: renewed id=%s renew_count=%d expires_at=%s",
 				s.Cap.ID, s.Cap.RenewCount, s.Cap.ExpiresAt.UTC().Format(time.RFC3339))
 		}
+		if onRenew != nil {
+			hadPending := persistPending
+			if err := onRenew(); err != nil {
+				persistPending = true
+				persistBackoff = nextPersistBackoff(persistBackoff)
+				persistAt = time.Now().Add(persistBackoff)
+				if logf != nil {
+					logf("cred-lease: env writeback failed: %v (retrying in %s)", err, persistBackoff)
+				}
+			} else {
+				persistPending = false
+				persistBackoff = 0
+				if hadPending && logf != nil {
+					logf("cred-lease: env writeback recovered")
+				}
+			}
+		}
 	}
+}
+
+func nextPersistBackoff(current time.Duration) time.Duration {
+	const (
+		initial = 100 * time.Millisecond
+		max     = 30 * time.Second
+	)
+	if current <= 0 {
+		return initial
+	}
+	current *= 2
+	if current > max {
+		current = max
+	}
+	return current
 }
 
 // renewTooSoonRetryAfter picks the backoff before retrying a too-soon
