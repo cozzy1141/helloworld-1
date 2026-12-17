@@ -95,14 +95,17 @@ func TestDoctorMissingKeysAreReportedByNameOnly(t *testing.T) {
 	delete(env, "BRIDGE_CRED_LEASE")
 	delete(env, "BRIDGE_CRED_MAX_EXPIRES")
 	rep := Doctor(doctorFor(env, []string{HelperName, LeaseName}, []string{"!cred-git-helper"}))
-	// env is fatal only under -strict / capability-only; the report still
-	// shows it as failed.
-	if rep.Ready {
-		t.Fatal("missing keys must not report ready")
+	// Any capability value present makes this full mode; a partial set is a
+	// broken injection and must fail even without -strict / -capability-only.
+	if rep.Ready || rep.OK {
+		t.Fatalf("partial capability must not report ready/ok: %+v", rep)
+	}
+	if rep.Mode != DoctorModeFull {
+		t.Fatalf("mode = %q, want %q", rep.Mode, DoctorModeFull)
 	}
 	c, _ := checkByName(rep, "env")
-	if c.OK {
-		t.Fatal("env check passed with two keys missing")
+	if c.OK || !c.Fatal {
+		t.Fatalf("env check with two capability keys missing = %+v, want failed+fatal", c)
 	}
 	got := strings.Join(rep.MissingKeys, ",")
 	if got != "BRIDGE_CRED_MAX_EXPIRES,BRIDGE_CRED_LEASE" {
@@ -184,14 +187,22 @@ func TestDoctorRedactsTokenShapedGitConfig(t *testing.T) {
 }
 
 func TestDoctorCapabilityOnlyIsFatal(t *testing.T) {
-	// No keys, no helper: in capability-only mode that is a hard failure.
+	// No capability values, no helper: bootstrap grading skips env but the
+	// bootstrap-critical helper/gitconfig checks stay fatal in capability-only.
 	opts := doctorFor(map[string]string{}, nil, nil)
 	opts.CapabilityOnly = true
 	rep := Doctor(opts)
 	if rep.OK {
 		t.Fatal("capability-only lane with no plane reported ok")
 	}
-	for _, name := range []string{"env", "helpers", "gitconfig"} {
+	if rep.Mode != DoctorModeBootstrap {
+		t.Fatalf("mode = %q, want bootstrap", rep.Mode)
+	}
+	env, _ := checkByName(rep, "env")
+	if !env.OK || env.Fatal || !env.Skipped {
+		t.Fatalf("bootstrap env check = %+v, want skipped ok non-fatal", env)
+	}
+	for _, name := range []string{"helpers", "gitconfig"} {
 		c, _ := checkByName(rep, name)
 		if !c.Fatal {
 			t.Fatalf("check %q must be fatal in capability-only mode", name)
@@ -203,8 +214,8 @@ func TestDoctorCapabilityOnlyIsFatal(t *testing.T) {
 		t.Fatal("non-capability-only lane must not hard-fail on an absent plane")
 	} else {
 		c, _ := checkByName(rep, "env")
-		if c.OK {
-			t.Fatal("env check should still report not-ok")
+		if !c.OK || !c.Skipped {
+			t.Fatalf("bootstrap env check = %+v, want skipped ok", c)
 		}
 	}
 }
