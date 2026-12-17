@@ -307,6 +307,11 @@ func (t *TailBuffer) String() string {
 // desensitizes with the same rule.
 var secretKV = regexp.MustCompile(`(?i)([A-Z0-9_]*(?:TOKEN|KEY|SECRET|PASSWORD|AUTH)[A-Z0-9_]*=)[^\s",\\]+`)
 
+// HasSecretKV reports whether s contains a KEY=VALUE secret token.
+func HasSecretKV(s string) bool {
+	return secretKV.MatchString(s)
+}
+
 // RedactSecrets replaces KEY=VALUE secret values with <redacted>.
 func RedactSecrets(s string) string {
 	return secretKV.ReplaceAllString(s, "${1}<redacted>")

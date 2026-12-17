@@ -60,10 +60,8 @@ import (
 	"github.com/stickland1101/bridge/internal/taskqueue"
 )
 
-var secretKV = regexp.MustCompile(`(?i)([A-Z0-9_]*(?:TOKEN|KEY|SECRET|PASSWORD|AUTH)[A-Z0-9_]*=)[^\s",\\]+`)
-
 func redactSecrets(s string) string {
-	return secretKV.ReplaceAllString(s, "${1}<redacted>")
+	return tasklog.RedactSecrets(s)
 }
 
 var envNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -71,7 +69,7 @@ var envNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 // hasSecretEnv 判断一组 KEY=VALUE 里是否有需要避开 argv 的敏感项。
 func hasSecretEnv(pairs []string) bool {
 	for _, p := range pairs {
-		if secretKV.MatchString(p) {
+		if tasklog.HasSecretKV(p) {
 			return true
 		}
 	}
