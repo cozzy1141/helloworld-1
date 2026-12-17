@@ -199,6 +199,7 @@ func TestSchemaRejectsOldAndBadJSON(t *testing.T) {
 			m["components"].(map[string]any)["lease_bin"].(map[string]any)["sha256"] = "abc"
 		})},
 		{"old shape no rollback", mutateJSON(t, valid, func(m map[string]any) { delete(m, "rollback") })},
+		{"missing known_good field", mutateJSON(t, valid, func(m map[string]any) { delete(m, "known_good") })},
 		{"truncated json", string(validRaw[:len(validRaw)/2])},
 		{"trailing garbage", string(validRaw) + "{}"},
 	}
@@ -271,6 +272,28 @@ func TestPrecheckDriftMissingConfigChange(t *testing.T) {
 			},
 			wantStatus: deploymanifest.UNKNOWN,
 			wantDetail: "lease_bin",
+		},
+		{
+			name: "component version file missing",
+			mutate: func(t *testing.T, f *fixture) {
+				if err := os.Remove(filepath.Join(f.obs, "lease_bin.version")); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantStatus: deploymanifest.UNKNOWN,
+			wantDetail: "lease_bin",
+		},
+		{
+			name: "config key removed from index",
+			mutate: func(t *testing.T, f *fixture) {
+				keys := []map[string]string{
+					{"name": "BRIDGE_TOKEN", "source": "env:DEPLOY_MANIFEST_TEST_TOKEN"},
+				}
+				raw, _ := json.Marshal(keys)
+				writeFile(t, filepath.Join(f.obs, "config-keys.json"), string(raw))
+			},
+			wantStatus: deploymanifest.UNKNOWN,
+			wantDetail: "config:BRIDGE_MODE",
 		},
 		{
 			name: "config key value changed",
@@ -347,7 +370,7 @@ func TestPrecheckReadOnlyZeroWrite(t *testing.T) {
 			t.Fatalf("file disappeared during precheck: %s", p)
 		}
 		if a != b {
-			t.Fatalf("file modified during precheck: %s\nbefore=%s\nafter=%s", p, b, a)
+			t.Fatalf("file modified during precheck: %s\nbefore=%+v\nafter=%+v", p, b, a)
 		}
 	}
 }
@@ -388,6 +411,7 @@ func snapshotTree(t *testing.T, root string) map[string]fileState {
 }
 
 func TestPrecheckCLIExitCodes(t *testing.T) {
+	t.Setenv("DEPLOY_MANIFEST_TEST_TOKEN", fakeToken)
 	f := newFixture(t)
 	path, _ := f.build(t)
 	var stdout, stderr bytes.Buffer
@@ -403,6 +427,7 @@ func TestPrecheckCLIExitCodes(t *testing.T) {
 	if !strings.Contains(stdout.String()+stderr.String(), "local_bin") {
 		t.Fatalf("FAIL output should name local_bin: %s %s", stdout.String(), stderr.String())
 	}
+	writeFile(t, filepath.Join(f.obs, "local_bin"), "local-bridge-old")
 	if err := os.Remove(filepath.Join(f.obs, "colab_harness")); err != nil {
 		t.Fatal(err)
 	}
