@@ -790,6 +790,66 @@ def staging_self_check(harness_state=None, gitcred_state=None, capability=False,
     }
 '''
 
+
+def _build_workspace_provision_template() -> str:
+    """把四仓 provisioning 模块源码 base64 内嵌进 bootstrap 模板。
+
+    单一实现来源 harness/workspace_provision.py：控制面单测与租约 exec 的是
+    同一份代码；base64 避免模板里出现模块内部维护字符串（如磁盘探测字样）。
+    """
+    import base64
+    from pathlib import Path
+
+    src = (Path(__file__).resolve().parent / "workspace_provision.py").read_bytes()
+    b64 = base64.b64encode(src).decode("ascii")
+    chunks = [b64[i:i + 100] for i in range(0, len(b64), 100)]
+    literal = "\n".join('    "%s"' % chunk for chunk in chunks)
+    return r"""
+import base64 as _wp_b64, json as _wp_json
+
+#: 四仓 provisioning 模块源码（base64，单一来源 harness/workspace_provision.py）。
+_WORKSPACE_PROVISION_SOURCE_B64 = (
+@@B64@@
+)
+_WORKSPACE_PROVISION_NS = {"__name__": "workspace_provision"}
+exec(compile(_wp_b64.b64decode(_WORKSPACE_PROVISION_SOURCE_B64).decode("utf-8"),
+             "<workspace_provision>", "exec"), _WORKSPACE_PROVISION_NS)
+WORKSPACE_PROVISION_MARKER = "__BRIDGE_WORKSPACE_PROVISION__"
+WORKSPACE_PROVISION_STATE = "/work/.colab-lab/workspace-provision.json"
+
+
+def provision_workspaces(work_root="/work", repos=None, runner=None, state_path=None, **kwargs):
+    return _WORKSPACE_PROVISION_NS["provision_workspaces"](
+        work_root=work_root, repos=repos, runner=runner,
+        state_path=state_path, **kwargs
+    )
+
+
+def run_workspace_provision(work_root="/work", **kwargs):
+    # bootstrap 入口：四仓浅克隆 + 证据行；任何失败只降级不 fail bootstrap。
+    try:
+        result = provision_workspaces(work_root=work_root, **kwargs)
+    except Exception as exc:
+        sanitize = _WORKSPACE_PROVISION_NS.get("sanitize_text", lambda v, _n=300: str(v)[:_n])
+        result = {
+            "work_root": str(work_root), "repos": {}, "provisioned": [],
+            "existing": [], "failed": [], "ok": [], "degraded": True,
+            "complete": False,
+            "error": sanitize("%s: %s" % (type(exc).__name__, exc)),
+        }
+    print(WORKSPACE_PROVISION_MARKER, _wp_json.dumps(result, sort_keys=True), flush=True)
+    if result.get("degraded"):
+        print(
+            "workspace-provision degraded failed=%s (non-fatal; bootstrap continues)"
+            % ",".join(result.get("failed") or []),
+            flush=True,
+        )
+    return result
+""".replace("@@B64@@", literal)
+
+
+_WORKSPACE_PROVISION_TEMPLATE = _build_workspace_provision_template()
+
 _BOOTSTRAP_TEMPLATE = r'''
 import base64, hashlib, io, json, os, re, shutil, signal, subprocess, sys, tarfile, tempfile, time, urllib.request
 
@@ -851,7 +911,7 @@ MCP_PROXY_SOURCES = @@MCP_PROXY_SOURCES@@
 # 哨兵：bootstrap 也是 __main__，避免 loader 把自身 CLI 自检当成入口执行。
 EXECUTOR_EMBEDDED = True
 exec(compile(EXECUTOR_LOADER_SOURCE, "<executor_loader>", "exec"), globals())
-''' + _GIT_CRED_STAGE_TEMPLATE + _GIT_CRED_CAPABILITY_TEMPLATE + _BRIDGE_CRED_SHIMS_TEMPLATE + _STAGING_BUNDLE_TEMPLATE + r'''
+''' + _GIT_CRED_STAGE_TEMPLATE + _GIT_CRED_CAPABILITY_TEMPLATE + _BRIDGE_CRED_SHIMS_TEMPLATE + _STAGING_BUNDLE_TEMPLATE + _WORKSPACE_PROVISION_TEMPLATE + r'''
 #: 渲染期注入的租约 harness staging 参数（源码非秘密；缺失时自检不报 ready）。
 HARNESS_STAGE_DIR = @@HARNESS_STAGE_DIR@@
 HARNESS_STAGE_SOURCES = @@HARNESS_STAGE_SOURCES@@
@@ -2249,6 +2309,9 @@ reap_state = reap_orphans()
 executor_state = run_executor_units(node_version)
 # install_codex_acp 后（codex-acp 经 executor units 的 npm-prefix installer 落盘）预装 chromium 系统库。
 print("__BRIDGE_CHROMIUM_DEPS__", ensure_chromium_deps(), flush=True)
+# 四仓 bootstrap provisioning（git 凭据已就绪后、bridge 启动前）：幂等浅克隆 + 单仓失败降级。
+workspace_provision_state = run_workspace_provision(work_root="/work")
+print("__BRIDGE_WORKSPACE_PROVISION_STATE__", json.dumps(workspace_provision_state, sort_keys=True), flush=True)
 kill_old()
 pid = start_bridge()
 print("__BRIDGE_PID__", pid)
