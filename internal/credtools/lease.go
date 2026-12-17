@@ -277,7 +277,7 @@ func cmdBootstrap(ctx context.Context, args []string, socket string, watch bool,
 			sess.Cap.Lease, sess.Cap.Lane)
 		return 1
 	}
-	env, err := sess.Environment(*brokerURL)
+	env, token, err := sess.LeaseOutputs(*brokerURL)
 	if err != nil {
 		fmt.Fprintf(stderr, "cred-lease: %v\n", err)
 		_, _ = sess.End(context.Background(), "bootstrap-abort")
@@ -297,7 +297,7 @@ func cmdBootstrap(ctx context.Context, args []string, socket string, watch bool,
 	if strings.TrimSpace(*tokenOut) != "" {
 		// A single-token file is what acp-remote reads per dispatch. It is
 		// derived from the bootstrap response, never from a log line.
-		if err := WriteSecretFile(*tokenOut, sess.Token); err != nil {
+		if err := WriteSecretFile(*tokenOut, token); err != nil {
 			fmt.Fprintf(stderr, "cred-lease: %v\n", err)
 			if !*printEnv {
 				RemoveSecretFile(*envOut)
@@ -354,7 +354,18 @@ func cmdBootstrap(ctx context.Context, args []string, socket string, watch bool,
 	if watchSink != nil {
 		defer watchSink.Close()
 	}
-	err = sess.KeepAlive(ctx, interval, logf)
+	var onRenew func() error
+	if !*printEnv || strings.TrimSpace(*tokenOut) != "" {
+		// A successful renewal slides the capability expiry; rewrite the full
+		// seven-value lane env atomically (and token-out when it rotates) so
+		// readers never keep judging the lease expired from a stale bootstrap
+		// timestamp. KeepAliveWithRenew retries failures with explicit logs
+		// and backoff instead of dropping the writeback silently.
+		onRenew = func() error {
+			return writeLaneOutputs(*envOut, *tokenOut, *brokerURL, sess, !*printEnv)
+		}
+	}
+	err = sess.KeepAliveWithRenew(ctx, interval, logf, onRenew)
 	if errors.Is(err, credbroker.ErrDuplicateLeaseWatcher) {
 		// Another watcher in this process owns this lease/lane. This one never
 		// renewed and never ended the lease, so the env/token files may still
@@ -380,6 +391,31 @@ func cmdBootstrap(ctx context.Context, args []string, socket string, watch bool,
 		return 1
 	}
 	return 0
+}
+
+// writeLaneOutputs atomically rewrites the watcher-owned env file (all seven
+// BRIDGE_CRED_* values, 0600) and token file from the session's latest
+// snapshot. writeEnv is false for -print-env watchers that only own a token
+// file. Each file is written via temp+rename, so concurrent readers see either
+// the old or the new complete file.
+func writeLaneOutputs(envOut, tokenOut, brokerURL string, sess *credbroker.LeaseSession, writeEnv bool) error {
+	env, token, err := sess.LeaseOutputs(brokerURL)
+	if err != nil {
+		return err
+	}
+	// Token first: when acp-remote sees the rotated env token, token-out is
+	// already the matching value (both files are replaced atomically).
+	if strings.TrimSpace(tokenOut) != "" {
+		if err := WriteSecretFile(tokenOut, token); err != nil {
+			return err
+		}
+	}
+	if writeEnv {
+		if err := WriteEnvFile(envOut, env); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // watchLockPath derives the single-watcher lock path for a watch invocation:
