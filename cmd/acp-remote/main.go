@@ -463,6 +463,89 @@ func unsafeWorkspaceRoot(local string) bool {
 	return sched.UnsafeWorkspaceRoot(local)
 }
 
+// workspaceSyncSource 是一次工作区同步的「本地源 -> 远端目标」解析结果。
+// session/new 的 cwd 可能是控制面拼写（/home/collin/bridge），也可能是
+// 执行端租约拼写（/work/bridge）。后者在本机只是控制面镜像/占位，不能
+// 当作权威同步源去覆盖租约上已 provision 的 checkout；只做反向映射用于
+// 日志诊断，明确跳过推送。映射复用既有 pathrewrite reverse（同一个
+// path_map），不另抄一份映射表。
+type workspaceSyncSource struct {
+	Raw            string
+	Local          string
+	Remote         string
+	DeclaredRemote bool
+}
+
+func (r *acpRunner) resolveWorkspaceSyncSource(raw, forcedRemote string) workspaceSyncSource {
+	raw = filepath.Clean(strings.TrimSpace(raw))
+	src := workspaceSyncSource{Raw: raw}
+	if raw == "" || raw == "." || raw == string(filepath.Separator) {
+		return src
+	}
+	if r != nil && r.cfg != nil && r.cfg.rev != nil {
+		if mapped, ok := r.cfg.rev.Path(raw); ok {
+			src.Local = filepath.Clean(mapped)
+			src.Remote = raw
+			src.DeclaredRemote = true
+			return src
+		}
+	}
+	src.Local = raw
+	src.Remote = raw
+	if r != nil && r.cfg != nil {
+		if r.cfg.fwd != nil {
+			if mapped, ok := r.cfg.fwd.Path(raw); ok {
+				src.Remote = filepath.Clean(mapped)
+			}
+		} else if r.cfg.rt != nil {
+			src.Remote = filepath.Clean(pathmap.Map(raw, r.cfg.rt.Config().PathMap))
+		}
+	}
+	if forced := strings.TrimSpace(forcedRemote); forced != "" {
+		src.Remote = filepath.Clean(forced)
+	}
+	return src
+}
+
+// workspaceSyncSourceSkipReason 返回跳过推送的结构化原因；空串表示本地源
+// 存在且可作为权威源推送。远端拼写（/work/...）一律非权威：租约 checkout
+// 由 provisioning/cred clone 那一跳负责，绝不用控制面可能陈旧/partial 的
+// checkout 盲推覆盖。
+func (r *acpRunner) workspaceSyncSourceSkipReason(src workspaceSyncSource) string {
+	if src.Local == "" || src.Local == "." {
+		return "no-local-source"
+	}
+	if unsafeWorkspaceRoot(src.Local) {
+		return "unsafe-root"
+	}
+	if src.DeclaredRemote {
+		return "remote-spelled-non-authoritative"
+	}
+	fi, err := os.Stat(src.Local)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "local-source-missing"
+		}
+		return "local-source-unreadable"
+	}
+	if !fi.IsDir() {
+		return "local-source-not-dir"
+	}
+	return ""
+}
+
+func (r *acpRunner) logWorkspaceSyncSkip(stage, reason string, src workspaceSyncSource, extra string) {
+	trace := ""
+	if r != nil && r.cfg != nil {
+		trace = r.cfg.trace
+	}
+	if extra != "" && !strings.HasPrefix(extra, " ") {
+		extra = " " + extra
+	}
+	fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s WORKSPACE-SYNC-SKIP stage=%s reason=%s raw=%s local=%s remote=%s declared_remote=%t%s\n",
+		trace, stage, reason, src.Raw, src.Local, src.Remote, src.DeclaredRemote, extra)
+}
+
 // localDirSize 统计待推送目录大小（排除 syncSkipDir）。
 // 2026-12-03：不可读目录/非常规文件同样只跳过，不能因为 walk 的 EACCES
 // 在 tar 之前就把整次预同步 abort 掉。
@@ -3077,11 +3160,16 @@ func (r *acpRunner) maybePushWorkspace(ctx context.Context, c workspaceSyncClien
 			r.cfg.trace, r.cfg.localCwd)
 		return nil
 	}
+	src := r.resolveWorkspaceSyncSource(r.cfg.localCwd, r.cfg.remoteCwd)
+	if reason := r.workspaceSyncSourceSkipReason(src); reason != "" {
+		r.logWorkspaceSyncSkip("pre-sync", reason, src, "")
+		return nil
+	}
 	pushWorkspace := syncOn(r.f.syncMode, "push")
 	manifestMode := r.f.syncMode == syncModePushIfManifestMismatch
 	var local *archive.WorkspaceManifest
 	if !pushWorkspace && (r.f.syncIfMissing || manifestMode) {
-		need, lman, reason, merr := workspaceNeedsSync(ctx, c, r.cfg.localCwd, r.cfg.remoteCwd)
+		need, lman, reason, merr := workspaceNeedsSync(ctx, c, src.Local, src.Remote)
 		switch {
 		case merr != nil:
 			// 权限类错误必须显式失败：静默 fail-open 会让唤醒路径反复重建
@@ -3096,7 +3184,7 @@ func (r *acpRunner) maybePushWorkspace(ctx context.Context, c workspaceSyncClien
 			pushWorkspace, local = true, lman
 			if r.f.verbose {
 				fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s 需要预同步（%s）：%s -> %s\n",
-					r.cfg.trace, reason, r.cfg.localCwd, r.cfg.remoteCwd)
+					r.cfg.trace, reason, src.Local, src.Remote)
 			}
 		case r.f.verbose:
 			fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s 跳过预同步（%s）\n", r.cfg.trace, reason)
@@ -3105,14 +3193,19 @@ func (r *acpRunner) maybePushWorkspace(ctx context.Context, c workspaceSyncClien
 	if !pushWorkspace {
 		return nil
 	}
-	return r.pushWorkspaceNow(ctx, c, local)
+	return r.pushWorkspaceNowFrom(ctx, c, src.Local, src.Remote, local)
 }
 
 // pushWorkspaceNow 无条件把本地工作区推到远端并核对（调用方已经决定要推）。
 // 放置前 checkout 就绪门的“修复一次”也复用它：manifest 一致也可能缺
 // .git，只有真跑一次推送才能确认修不好。
 func (r *acpRunner) pushWorkspaceNow(ctx context.Context, c workspaceSyncClient, local *archive.WorkspaceManifest) error {
-	return r.pushWorkspaceNowFrom(ctx, c, r.cfg.localCwd, r.cfg.remoteCwd, local)
+	src := r.resolveWorkspaceSyncSource(r.cfg.localCwd, r.cfg.remoteCwd)
+	if reason := r.workspaceSyncSourceSkipReason(src); reason != "" {
+		r.logWorkspaceSyncSkip("push-now", reason, src, "")
+		return nil
+	}
+	return r.pushWorkspaceNowFrom(ctx, c, src.Local, src.Remote, local)
 }
 
 // pushWorkspaceNowFrom 以显式 local/remote 推送：checkout 门拿到的真实
@@ -3122,6 +3215,21 @@ func (r *acpRunner) pushWorkspaceNowFrom(ctx context.Context, c workspaceSyncCli
 	localCwd, remoteCwd string, local *archive.WorkspaceManifest) error {
 	localCwd = filepath.Clean(strings.TrimSpace(localCwd))
 	remoteCwd = filepath.Clean(strings.TrimSpace(remoteCwd))
+	if unsafeWorkspaceRoot(localCwd) {
+		r.logWorkspaceSyncSkip("push-now", "unsafe-root", workspaceSyncSource{Local: localCwd, Remote: remoteCwd, Raw: localCwd}, "")
+		return nil
+	}
+	if fi, err := os.Stat(localCwd); err != nil {
+		reason := "local-source-unreadable"
+		if os.IsNotExist(err) {
+			reason = "local-source-missing"
+		}
+		r.logWorkspaceSyncSkip("push-now", reason, workspaceSyncSource{Local: localCwd, Remote: remoteCwd, Raw: localCwd}, "")
+		return nil
+	} else if !fi.IsDir() {
+		r.logWorkspaceSyncSkip("push-now", "local-source-not-dir", workspaceSyncSource{Local: localCwd, Remote: remoteCwd, Raw: localCwd}, "")
+		return nil
+	}
 	if local == nil {
 		lman, err := buildLocalWorkspaceManifest(localCwd)
 		if err != nil {
@@ -3318,48 +3426,39 @@ func (r *acpRunner) checkoutOriginReachable(ctx context.Context, c workspaceSync
 // 优先使用 codeg 在 session/new（或 load）里声明的 session cwd，并映射为
 // 远端路径；进程 -cwd 常是 /tmp 占位符，绝不能用它探测或隔离。拿不到
 // 可信路径（或落在 unsafe-root）就跳过本门并留日志，不 quarantine。
-func (r *acpRunner) checkoutGateTargets(fallbackRemote string) (string, string, bool) {
+func (r *acpRunner) checkoutGateTargets(fallbackRemote string) (workspaceSyncSource, bool) {
 	if r == nil || r.cfg == nil {
-		return "", "", false
+		return workspaceSyncSource{}, false
 	}
 	session := ""
 	if cur := strings.TrimSpace(r.currentSessionCwd()); cur != "" {
 		session = filepath.Clean(cur)
 	}
-	local := session
-	if local == "" || local == "." {
-		local = filepath.Clean(strings.TrimSpace(r.cfg.localCwd))
-	}
-	if local == "" || local == "." {
-		r.logf("DISPATCH-CHECKOUT-SKIP trace=%s backend-path-missing reason=no-local-cwd", r.cfg.trace)
-		return "", "", false
-	}
-	if unsafeWorkspaceRoot(local) {
-		r.logf("DISPATCH-CHECKOUT-SKIP trace=%s local=%s reason=unsafe-root（不检查也不隔离）",
-			r.cfg.trace, local)
-		return "", "", false
-	}
-	remote := ""
-	switch {
-	case session != "" && r.cfg.fwd != nil:
-		remote, _ = r.cfg.fwd.Path(local)
-	case session != "" && r.cfg.rt != nil:
-		remote = pathmap.Map(local, r.cfg.rt.Config().PathMap)
-	case session != "":
-		remote = local
-	default:
-		remote = strings.TrimSpace(fallbackRemote)
-		if remote == "" && r.cfg.rt != nil {
-			remote = pathmap.Map(local, r.cfg.rt.Config().PathMap)
+	raw := session
+	forcedRemote := ""
+	if raw == "" || raw == "." {
+		raw = filepath.Clean(strings.TrimSpace(r.cfg.localCwd))
+		forcedRemote = strings.TrimSpace(fallbackRemote)
+		if forcedRemote == "" {
+			forcedRemote = filepath.Clean(strings.TrimSpace(r.cfg.remoteCwd))
 		}
 	}
-	remote = strings.TrimSpace(remote)
-	if remote == "" || unsafeWorkspaceRoot(remote) || !sched.ValidCheckoutQuarantinePath(remote) {
-		r.logf("DISPATCH-CHECKOUT-SKIP trace=%s local=%s remote=%s reason=invalid-mapped-path（不检查也不隔离）",
-			r.cfg.trace, local, remote)
-		return "", "", false
+	if raw == "" || raw == "." {
+		r.logf("DISPATCH-CHECKOUT-SKIP trace=%s backend-path-missing reason=no-local-cwd", r.cfg.trace)
+		return workspaceSyncSource{}, false
 	}
-	return local, remote, true
+	src := r.resolveWorkspaceSyncSource(raw, forcedRemote)
+	if unsafeWorkspaceRoot(src.Local) {
+		r.logf("DISPATCH-CHECKOUT-SKIP trace=%s local=%s reason=unsafe-root（不检查也不隔离）",
+			r.cfg.trace, src.Local)
+		return workspaceSyncSource{}, false
+	}
+	if src.Remote == "" || unsafeWorkspaceRoot(src.Remote) || !sched.ValidCheckoutQuarantinePath(src.Remote) {
+		r.logf("DISPATCH-CHECKOUT-SKIP trace=%s local=%s remote=%s reason=invalid-mapped-path（不检查也不隔离）",
+			r.cfg.trace, src.Local, src.Remote)
+		return workspaceSyncSource{}, false
+	}
+	return src, true
 }
 
 // checkoutDamageReason 返回可进行重推/隔离的确证原因；空工作区或无法
@@ -3374,31 +3473,36 @@ func checkoutDamageReason(p sched.CheckoutProbe) string {
 
 // repairCheckout 做一次无条件重推（manifest 一致也可能缺 .git，不能只信
 // 清单）；用 gate 的真实 local/remote，避免推错占位目录。
-func (r *acpRunner) repairCheckout(ctx context.Context, c workspaceSyncClient, localCwd, remoteCwd string) error {
-	if unsafeWorkspaceRoot(localCwd) || !sched.ValidCheckoutQuarantinePath(remoteCwd) {
-		return nil
+func (r *acpRunner) repairCheckout(ctx context.Context, c workspaceSyncClient, src workspaceSyncSource) (bool, error) {
+	if !sched.ValidCheckoutQuarantinePath(src.Remote) {
+		return true, nil
 	}
-	local, err := buildLocalWorkspaceManifest(localCwd)
+	if reason := r.workspaceSyncSourceSkipReason(src); reason != "" {
+		r.logWorkspaceSyncSkip("checkout-repair", reason, src, "")
+		return true, nil
+	}
+	local, err := buildLocalWorkspaceManifest(src.Local)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if len(local.Manifest) == 0 {
-		return nil
+		return false, nil
 	}
-	if err := r.pushWorkspaceNowFrom(ctx, c, localCwd, remoteCwd, local); err != nil {
-		return fmt.Errorf("checkout 修复重推失败: %w", err)
+	if err := r.pushWorkspaceNowFrom(ctx, c, src.Local, src.Remote, local); err != nil {
+		return false, fmt.Errorf("checkout 修复重推失败: %w", err)
 	}
-	return nil
+	return false, nil
 }
 
 // ensureCheckoutReady 是放置前门：就绪放行；空工作区/无法确证损坏降级放行
 // 并留日志（不写隔离）；只有正确路径且确证损坏才先重推一次修复，仍坏才
 // 写隔离标记并返回 errCheckoutQuarantined。修复重推失败按普通推送失败返回。
 func (r *acpRunner) ensureCheckoutReady(ctx context.Context, c workspaceSyncClient, backend, remoteCwd string) error {
-	localCwd, gateRemote, ok := r.checkoutGateTargets(remoteCwd)
+	src, ok := r.checkoutGateTargets(remoteCwd)
 	if !ok {
 		return nil
 	}
+	gateRemote := src.Remote
 	probe := r.probeCheckout(ctx, c, gateRemote)
 	if probe.Ready() {
 		r.clearCheckoutQuarantine(backend)
@@ -3420,7 +3524,15 @@ func (r *acpRunner) ensureCheckoutReady(ctx context.Context, c workspaceSyncClie
 		r.cfg.trace, backend, gateRemote, reason)
 
 	// 一次修复：无条件重推（manifest 一致也可能缺 .git，不能只信清单）。
-	if err := r.repairCheckout(ctx, c, localCwd, gateRemote); err != nil {
+	// 本地同步源缺失/非权威时明确跳过并放行：checkout 由租约 provisioning /
+	// cred clone 负责，不能因本地镜像不可用杀 spawn 或反复同因重试。
+	skipped, err := r.repairCheckout(ctx, c, src)
+	if skipped {
+		r.logf("DISPATCH-CHECKOUT-ALLOW-SKIP trace=%s backend=%s path=%s reason=sync-source-skipped（本地源不可用作权威重推源，按 provisioning 职责放行）",
+			r.cfg.trace, backend, gateRemote)
+		return nil
+	}
+	if err != nil {
 		return err
 	}
 
