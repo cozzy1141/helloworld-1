@@ -1,6 +1,8 @@
 package sched
 
 import (
+	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -76,12 +78,16 @@ func TestCheckoutProbeReady(t *testing.T) {
 
 func TestDecideCheckoutRepair(t *testing.T) {
 	ready := CheckoutProbe{Exists: true, GitDir: true, HeadOK: true, Origin: "https://example.test/r.git", OriginReachable: true}
-	bad := CheckoutProbe{Exists: true}
+	empty := CheckoutProbe{Exists: true}
+	bad := CheckoutProbe{Exists: true, HasEntries: true}
 	if got := DecideCheckoutRepair(ready, false); got != CheckoutAllow {
 		t.Fatalf("就绪应放行，got %s", got)
 	}
+	if got := DecideCheckoutRepair(empty, false); got != CheckoutAllow {
+		t.Fatalf("空工作区缺 .git 应降级放行，got %s", got)
+	}
 	if got := DecideCheckoutRepair(bad, false); got != CheckoutRepair {
-		t.Fatalf("首次未就绪应先修复，got %s", got)
+		t.Fatalf("有内容但缺 .git 的首次损坏应先修复，got %s", got)
 	}
 	if got := DecideCheckoutRepair(bad, true); got != CheckoutQuarantine {
 		t.Fatalf("修复后仍坏应隔离，got %s", got)
@@ -188,5 +194,84 @@ func TestCheckoutQuarantineSurvivesNoteSuccess(t *testing.T) {
 	}
 	if h.ConsecutiveFailures != 0 || h.CooldownUntil != 0 {
 		t.Fatalf("NoteSuccess 应清失败计数/冷却，got %+v", h)
+	}
+}
+
+func TestValidCheckoutQuarantinePath(t *testing.T) {
+	valid := []string{"/work/bridge", "/work/ready", "/srv/repo"}
+	invalid := []string{"", "relative/path", "/", "/tmp", "/var/tmp", "/home", "/root"}
+	for _, p := range valid {
+		if !ValidCheckoutQuarantinePath(p) {
+			t.Fatalf("路径 %q 应合法", p)
+		}
+	}
+	for _, p := range invalid {
+		if ValidCheckoutQuarantinePath(p) {
+			t.Fatalf("路径 %q 不应作为隔离依据", p)
+		}
+	}
+}
+
+// 旧版本把 -cwd /tmp 误写成隔离：读取健康账本时必须丢弃并写回自愈，
+// 不能继续拦住健康租约；合法的 /work 隔离仍保留。
+func TestCheckoutQuarantineDropsInvalidUnsafePathOnReload(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	st := newCheckoutTestState(t)
+	raw, err := json.Marshal(colabHealthFile{Version: 1, Backends: map[string]ColabHealth{
+		"colab-tmp": {
+			CheckoutQuarantined: true, CheckoutPath: "/tmp", CheckoutReason: "缺 .git",
+			CheckoutSince: now.Unix(), UpdatedAt: now.Unix(),
+		},
+		"colab-work": {
+			CheckoutQuarantined: true, CheckoutPath: "/work/bridge", CheckoutReason: "origin 不可达",
+			CheckoutSince: now.Unix(), UpdatedAt: now.Unix(),
+		},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(st.HealthPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st.Reload()
+	if h := st.Health["colab-tmp"]; h.CheckoutQuarantined || h.CheckoutPath != "" {
+		t.Fatalf("旧 /tmp 隔离应在读取时丢弃：%+v", h)
+	}
+	if h := st.Health["colab-work"]; !h.CheckoutQuarantined {
+		t.Fatalf("合法路径的隔离不应被丢弃：%+v", h)
+	}
+	// 写回自愈：文件里也不应再留下 /tmp 隔离。
+	diskRaw, err := os.ReadFile(st.HealthPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var disk colabHealthFile
+	if err := json.Unmarshal(diskRaw, &disk); err != nil {
+		t.Fatal(err)
+	}
+	if h := disk.Backends["colab-tmp"]; h.CheckoutQuarantined {
+		t.Fatalf("健康文件应写回已清理的 /tmp 隔离：%+v", h)
+	}
+
+	m := &Manager{Policy: testPolicy(), Colab: st}
+	adm := m.ColabAdmission(checkoutTestCandidate("colab-tmp", now), now)
+	if !adm.Admitted {
+		t.Fatalf("旧 /tmp 隔离自愈后应允许放置：code=%s reason=%s", adm.Code, adm.Reason)
+	}
+	adm = m.ColabAdmission(checkoutTestCandidate("colab-work", now), now)
+	if adm.Admitted || adm.Code != WaitReasonCheckoutNotReady {
+		t.Fatalf("合法 /work 隔离仍应拦截：admitted=%v code=%s", adm.Admitted, adm.Code)
+	}
+}
+
+// 防御：即使调用方传入 /tmp，QuarantineCheckout 也不落非法隔离。
+func TestQuarantineCheckoutRefusesUnsafePath(t *testing.T) {
+	st := newCheckoutTestState(t)
+	if err := st.QuarantineCheckout("colab-a", "/tmp", "缺 .git", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	st.Reload()
+	if h := st.Health["colab-a"]; h.CheckoutQuarantined {
+		t.Fatalf("不应为 /tmp 写隔离：%+v", h)
 	}
 }

@@ -1,6 +1,8 @@
 package sched
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -22,6 +24,10 @@ type CheckoutProbe struct {
 	// OriginReachable 表示一次短超时的 `git ls-remote --heads origin`
 	// 成功。网络/凭据问题都按不可达处理（保守：宁可换租约，不静默落空仓）。
 	OriginReachable bool
+	// HasEntries 表示目录里至少有一个条目（含隐藏文件）。缺 .git 时用它
+	// 区分“真正空的工作区”和“有内容但不是 git checkout”：前者降级放行，
+	// 后者才是已证实损坏、可以隔离。
+	HasEntries bool
 	// Detail 是探测过程中的诊断信息（脚本错误、git 输出等），只用于日志。
 	Detail string
 }
@@ -47,6 +53,58 @@ func (p CheckoutProbe) NotReadyReason() string {
 		return "origin 不可达"
 	}
 	return ""
+}
+
+// EmptyWorkspace 报告目标是否是一个存在的空目录（没有任何条目，也没有
+// .git/HEAD/origin）。空工作区缺 .git 不是损坏：不能因此隔离健康租约。
+func (p CheckoutProbe) EmptyWorkspace() bool {
+	return p.Exists && !p.GitDir && !p.HasEntries &&
+		!p.HeadOK && strings.TrimSpace(p.Origin) == ""
+}
+
+// ConfirmedDamageReason 只返回“已证实损坏”的原因；空工作区或缺 .git 但
+// 没有条目证据的情况返回 ""，调用方应降级放行而不是隔离。
+func (p CheckoutProbe) ConfirmedDamageReason() string {
+	if p.Ready() || p.EmptyWorkspace() {
+		return ""
+	}
+	if p.Exists && !p.GitDir && !p.HasEntries {
+		// 没有条目证据时无法证实损坏：按空工作区处理，宁可放行不隔离。
+		return ""
+	}
+	return p.NotReadyReason()
+}
+
+// UnsafeWorkspaceRoot 与 acp-remote 的 WORKSPACE-SYNC-SKIP/unsafe-root 判据
+// 完全一致：这些系统目录（以及 HOME 根）不是可同步工作区。
+func UnsafeWorkspaceRoot(p string) bool {
+	clean := filepath.Clean(strings.TrimSpace(p))
+	if clean == "" || clean == "." {
+		return false
+	}
+	switch clean {
+	case "/", "/tmp", "/var/tmp", "/home", "/root", "/usr", "/etc", "/var":
+		return true
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" && clean == filepath.Clean(home) {
+		return true
+	}
+	return false
+}
+
+// ValidCheckoutQuarantinePath 判断隔离标记记录的路径能否作为隔离依据。
+// 旧版本曾把 /tmp 等 unsafe-root 写成隔离：这类标记必须丢弃自愈，不能
+// 继续拦截健康租约。
+func ValidCheckoutQuarantinePath(p string) bool {
+	p = strings.TrimSpace(p)
+	if p == "" || !filepath.IsAbs(p) {
+		return false
+	}
+	clean := filepath.Clean(p)
+	if clean == "." || clean == "/" {
+		return false
+	}
+	return !UnsafeWorkspaceRoot(clean)
 }
 
 // CheckoutAction 是放置前对一条租约 checkout 的处置决定。
@@ -78,7 +136,11 @@ func (a CheckoutAction) String() string {
 // 修复机会（重跑 workspace_sync），修复后仍坏才隔离。repairTried 由调用方
 // 在真正重推之后置 true 再判一次。
 func DecideCheckoutRepair(p CheckoutProbe, repairTried bool) CheckoutAction {
-	if p.Ready() {
+	if p.Ready() || p.EmptyWorkspace() {
+		return CheckoutAllow
+	}
+	if p.ConfirmedDamageReason() == "" {
+		// 不能证实损坏的探测结果不进入隔离，降级放行并交由调用方留日志。
 		return CheckoutAllow
 	}
 	if !repairTried {
@@ -94,6 +156,9 @@ func mergeCheckoutQuarantine(dst *ColabHealth, src ColabHealth) {
 	if dst == nil || !src.CheckoutQuarantined || dst.CheckoutQuarantined {
 		return
 	}
+	if !ValidCheckoutQuarantinePath(src.CheckoutPath) {
+		return
+	}
 	dst.CheckoutQuarantined = true
 	dst.CheckoutPath = src.CheckoutPath
 	dst.CheckoutReason = src.CheckoutReason
@@ -107,15 +172,20 @@ func (s *ColabRuntimeState) QuarantineCheckout(backend, path, reason string, now
 	if s == nil || backend == "" || s.HealthPath == "" {
 		return nil
 	}
+	path = strings.TrimSpace(path)
+	if !ValidCheckoutQuarantinePath(path) {
+		return nil
+	}
 	err := updateJSON(s.HealthPath, &colabHealthFile{Version: 1, Backends: map[string]ColabHealth{}},
 		func(v any) error {
 			f := v.(*colabHealthFile)
 			if f.Backends == nil {
 				f.Backends = map[string]ColabHealth{}
 			}
+			sanitizeColabHealthBackends(f.Backends)
 			h := f.Backends[backend]
 			h.CheckoutQuarantined = true
-			h.CheckoutPath = strings.TrimSpace(path)
+			h.CheckoutPath = path
 			h.CheckoutReason = strings.TrimSpace(reason)
 			if len(h.CheckoutReason) > 300 {
 				h.CheckoutReason = h.CheckoutReason[:300]
@@ -142,8 +212,12 @@ func (s *ColabRuntimeState) ClearCheckoutQuarantine(backend string) error {
 	err := updateJSON(s.HealthPath, &colabHealthFile{Version: 1, Backends: map[string]ColabHealth{}},
 		func(v any) error {
 			f := v.(*colabHealthFile)
+			sanitized := sanitizeColabHealthBackends(f.Backends)
 			h, ok := f.Backends[backend]
 			if !ok || !h.CheckoutQuarantined {
+				if sanitized {
+					return nil
+				}
 				return errNoWrite
 			}
 			h.CheckoutQuarantined = false
