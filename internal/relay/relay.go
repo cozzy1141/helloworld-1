@@ -346,6 +346,10 @@ type Server struct {
 	addrConflicts map[string]addrConflict // 后端名 -> 被同进程哪个 group 占住
 
 	emptyLog sync.Map // 后端名 -> *rateLog，空载拒绝日志限频
+	// leaseRejectLog 记录 REGISTER lease reject 的限频状态，键是
+	// "name\x00lease"。租约轮换后旧执行端会用旧 lease 标识反复重试，
+	// 按 backend+旧标识 60s 抑制，窗口内只留首条并在下一次放行时带出计数。
+	leaseRejectLog sync.Map
 	// fenceRejectLog 记录 FENCE-REJECT 的限频状态，键是 "op\x00name"。
 	// 空载后端被探活方反复 forward 时，同一个 name 的拒绝曾经每 5 秒刷一行
 	// （问题清单 #48）；按 (op,name) 抑制 + 空载快速路径后，只有真 stale
@@ -371,6 +375,9 @@ type agent struct {
 	// idKey 是 NATS 风格幂等键，2 分钟内重复请求按去重处理。
 	runID string
 	idKey string
+	// lease 是注册时绑定的租约标识（RequireLease 组非空）。租约轮换后
+	// 旧 lease 的注册失效，新 lease 注册接管旧隧道。
+	lease string
 
 	// retiring 标记这条隧道已被同名新注册顶替、正在 drain 旧流。
 	// handleConn 取到旧 agent 时会重新解析到当前 agent，避免顶替竞态里
@@ -982,6 +989,133 @@ func (s *Server) verifyLeaseInFiles(name, lease string, files []string, requireB
 	return "无活跃租约"
 }
 
+// leaseRejectLogWindow 是 REGISTER lease reject 的抑制窗口。租约轮换后旧
+// 执行端会带着旧 lease 标识持续重试，不抑制会按重试频率刷屏；默认 60s。
+// 与其它限频窗口一样用 atomic 保存，测试可缩短窗口验证计数语义。
+var leaseRejectLogWindowNanos atomic.Int64
+
+func leaseRejectLogWindow() time.Duration {
+	return time.Duration(leaseRejectLogWindowNanos.Load())
+}
+
+func setLeaseRejectLogWindow(d time.Duration) {
+	leaseRejectLogWindowNanos.Store(int64(d))
+}
+
+func leaseLogValue(v string) string {
+	if v == "" {
+		return `"missing"`
+	}
+	if len(v) > 80 {
+		v = v[:80] + "..."
+	}
+	return strconv.Quote(v)
+}
+
+// expectedLeaseSummary 返回当前租约文件里该注册名期望的活跃 lease id 摘要，
+// 仅用于拒绝日志的 expected/actual 对照，不参与校验判定。
+func (s *Server) expectedLeaseSummary(name string) string {
+	now := time.Now().Unix()
+	var files []string
+	requireBackend := true
+	if len(s.cfg.LeaseFilesByName) > 0 {
+		if bound, ok := s.cfg.LeaseFilesByName[name]; ok && len(bound) > 0 {
+			files = bound
+			requireBackend = false
+		} else {
+			files = s.leaseFilesUnion()
+		}
+	} else if len(s.cfg.LeaseFiles) > 0 {
+		files = s.cfg.LeaseFiles
+	} else if s.cfg.LeaseFile != "" {
+		files = []string{s.cfg.LeaseFile}
+	}
+	seen := map[string]bool{}
+	for _, file := range files {
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			continue
+		}
+		var doc leaseFileDoc
+		if json.Unmarshal(raw, &doc) != nil {
+			continue
+		}
+		for _, l := range doc.Leases {
+			if !l.leaseActive(now) || l.ID == "" {
+				continue
+			}
+			if requireBackend {
+				if l.Backend != name {
+					continue
+				}
+			} else if !isLegacySharedTunnelName(name) && l.Backend != name {
+				continue
+			}
+			seen[l.ID] = true
+		}
+	}
+	if len(seen) == 0 {
+		return "none"
+	}
+	ids := make([]string, 0, len(seen))
+	for id := range seen {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return strings.Join(ids, ",")
+}
+
+// logLeaseReject 记录一次 lease 校验拒绝：同 backend+旧 lease 标识 60s 内
+// 只记首条，窗口结束时把此前抑制次数一并带出；文本日志与生命周期日志共用
+// 同一个放行判定，避免只压住其中一路。日志带 expected/actual 摘要便于直接
+// 对照“期望哪个租约、实际带了哪个”。
+func (s *Server) logLeaseReject(name, lease, reason string) {
+	v, _ := s.leaseRejectLog.LoadOrStore(name+"\x00"+lease, &rateLog{})
+	rl := v.(*rateLog)
+	ok, note := rl.allow(time.Now().Unix(), leaseRejectLogWindow())
+	if !ok {
+		return
+	}
+	expected := leaseLogValue(s.expectedLeaseSummary(name))
+	actual := leaseLogValue(lease)
+	s.cfg.Logf("REGISTER lease reject name=%s lease=%s expected=%s actual=%s: %s%s",
+		name, actual, expected, actual, reason, note)
+	s.logLifecycle("error", "error", name, fmt.Sprintf(
+		"registration rejected: lease check failed: expected=%s actual=%s: %s%s",
+		expected, actual, reason, note))
+}
+
+// invalidateStaleLeaseRegistration 在旧 lease 重试被拒时清理仍挂在同一
+// backend 上的旧注册：若当前隧道绑定的 lease 已经不在活跃租约文件里，说明
+// 租约已轮换，旧注册立即失效并断开。只关闭确认失活/不符的旧 lease 注册；
+// 新 lease 注册（当前 agent lease 仍有效）不受旧重试影响。
+func (s *Server) invalidateStaleLeaseRegistration(name, presented string) {
+	if !s.cfg.RequireLease {
+		return
+	}
+	s.mu.RLock()
+	ag := s.agents[name]
+	s.mu.RUnlock()
+	if ag == nil || ag.lease == "" {
+		return
+	}
+	reason := s.verifyLease(name, ag.lease)
+	if reason != "lease 标识与活跃租约不符" && reason != "无活跃租约" {
+		return
+	}
+	s.mu.Lock()
+	if s.agents[name] != ag {
+		s.mu.Unlock()
+		return
+	}
+	delete(s.agents, name)
+	delete(s.regs, name)
+	s.mu.Unlock()
+	s.cfg.Logf("REGISTER lease invalidated name=%s old_lease=%s presented=%s reason=rotated",
+		name, leaseLogValue(ag.lease), leaseLogValue(presented))
+	s.closeDetached(ag, "lease-rotated")
+}
+
 // Enabled 报告这个 relay group 当前是否接受新注册。
 func (s *Server) Enabled() bool { return s.enabled.Load() }
 
@@ -1412,9 +1546,9 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	// "持有活跃租约"）。无活跃租约或 lease 标识不符一律拒绝并记日志。
 	if s.cfg.RequireLease {
 		if reason := s.verifyLease(msg.Name, msg.Lease); reason != "" {
+			s.invalidateStaleLeaseRegistration(msg.Name, msg.Lease)
 			s.noteReject(msg.Name, reason)
-			s.cfg.Logf("REGISTER lease reject name=%s lease=%q: %s", msg.Name, msg.Lease, reason)
-			s.logLifecycle("error", "error", msg.Name, "registration rejected: lease check failed: "+reason)
+			s.logLeaseReject(msg.Name, msg.Lease, reason)
 			ws.Close()
 			return
 		}
@@ -1436,7 +1570,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		ws.Close()
 		return
 	}
-	d := s.admitRegister(msg.Name, msg.RunID, msg.IDKey, now, f)
+	d := s.admitRegister(msg.Name, msg.RunID, msg.IDKey, msg.Lease, now, f)
 	switch d.action {
 	case registerDedupe:
 		ack += fmt.Sprintf(" gen=%d dedupe=1 noop=1", d.gen)
@@ -1493,6 +1627,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		fence:  f,
 		runID:  msg.RunID,
 		idKey:  msg.IDKey,
+		lease:  msg.Lease,
 	}
 	old, ok := s.commitRegister(msg.Name, msg.RunID, msg.IDKey, now, f, ag)
 	if !ok {
@@ -1510,7 +1645,13 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		s.cfg.Logf("REGISTER-REPLACE name=%s old_runid=%s new_runid=%s gen=%d",
 			msg.Name, d.prev.runID, msg.RunID, f.generation)
 	}
-	if old != nil {
+	if old != nil && s.cfg.RequireLease && old.lease != ag.lease {
+		// 租约轮换：新 lease 已通过活跃性校验并接管，旧 lease 的注册失效，
+		// 立即断开旧隧道（这是租约轮换而非同租约网络抖动重连）。
+		s.cfg.Logf("REGISTER-LEASE-ROTATE name=%s old_lease=%s new_lease=%s action=invalidate",
+			msg.Name, leaseLogValue(old.lease), leaseLogValue(ag.lease))
+		s.closeDetached(old, "lease-rotated")
+	} else if old != nil {
 		// 同名重连：新隧道接管新连接，但**不再无条件关掉旧隧道**。
 		// 旧注册方可能只是网络抖动后重连，旧隧道上的会话还活着；
 		// 直接 close 会给每条流发 RST，制造“一次重注册杀 N 条会话”的
@@ -2033,6 +2174,7 @@ func init() {
 	setStreamDropLogWindow(5 * time.Minute)
 	setEmptyLogWindow(5 * time.Minute)
 	setFenceRejectLogWindow(5 * time.Minute)
+	setLeaseRejectLogWindow(60 * time.Second)
 }
 
 // streamUpWaitTimeout 是 handleConn 在下行已干净半关闭后等待上行收尾的
