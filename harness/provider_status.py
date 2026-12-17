@@ -245,7 +245,9 @@ def normalize_backend(raw: Any, *, now: float | None = None) -> dict[str, Any] |
         "health_ok": health_ok,
         "load": _float_or_none(raw.get("load")),
         "mem_pct": _float_or_none(raw.get("mem_pct")),
-        "sessions": {"active": active or 0, "max": smax},
+        # 缺失/未知的 active 保持 null（no_data），绝不用 0 冒充真实会话数；
+        # 显式 0 仍原样保留。
+        "sessions": {"active": active, "max": smax},
         "lease": lease,
         "balance": balance,
         "region": str(raw.get("region") or ""),
@@ -345,9 +347,11 @@ def resident_readiness(backend: Any) -> dict[str, Any]:
     """
     row = backend if isinstance(backend, dict) else {}
     sessions = row.get("sessions") if isinstance(row.get("sessions"), dict) else {}
+    active = sessions.get("active")
+    real_session: bool | None = None if active is None else int(_number(active, 0)) > 0
     return {
         "health_200": _bool_or_none(row.get("health_ok")),
-        "real_session": int(_number(sessions.get("active"), 0)) > 0,
+        "real_session": real_session,
         "migration_gate": _bool_or_none(row.get("migration_gate")),
     }
 
