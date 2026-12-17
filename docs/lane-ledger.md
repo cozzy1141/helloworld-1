@@ -1,6 +1,6 @@
 # Lane ledger（实时 lane 账本 + 结算自动评估）
 
-真相源是统一 DB `lanes` / `lane_evaluations` / `lane_inbox`（bridge.db，schema V6）。
+真相源是统一 DB `lanes` / `lane_evaluations` / `lane_inbox`（bridge.db，schema V6；集成批2最终 schema 为 V7）。
 `internal/lanelledger` 只依赖 unified DB，不修改旧 schema V1-V4；V6 重建 `lanes`
 以扩宽状态 CHECK（兼容旧值 active/draining/completed/failed/cancelled/unknown，
 经 `CanonicalState` 归一到 queued/dispatching/running/stalled/blocked/settled/merged/

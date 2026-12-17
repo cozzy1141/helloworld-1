@@ -844,6 +844,18 @@ CREATE INDEX idx_lane_evaluations_model ON lane_evaluations(model, task_class);
 CREATE INDEX idx_lane_evaluations_failure ON lane_evaluations(failure_class, evaluated_at);
 `
 
+const laneAuthoritySchemaVersion = 7
+
+// schemaV7 adds lane provenance after beta's source_observations migration.
+// Renumbered from V5 to V7 during INFRA2 integration: V5 is executor telemetry
+// and V6 is lane ledger evaluations.
+// Old rows remain readable but cannot be claimed or overwritten by a mirror
+// until an operator reconciles their authority.
+const schemaV7 = `
+ALTER TABLE lane_queue ADD COLUMN authority TEXT NOT NULL DEFAULT 'unclassified'
+	CHECK (authority IN ('unclassified','native','legacy_mirror'));
+`
+
 var migrations = []migration{
 	{Version: 1, Name: "initial_unified_schema", SQL: schemaV1},
 	{Version: 2, Name: "cross_executor_mailbox_v1", SQL: schemaV2},
@@ -851,6 +863,7 @@ var migrations = []migration{
 	{Version: 4, Name: "source_observations", SQL: schemaV4},
 	{Version: 5, Name: "executor_memory_telemetry", SQL: schemaV5},
 	{Version: 6, Name: "lane_ledger_evaluations", SQL: schemaV6},
+	{Version: laneAuthoritySchemaVersion, Name: "lane_queue_authority", SQL: schemaV7},
 }
 
 const schemaMigrationsSQL = `
