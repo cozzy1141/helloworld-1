@@ -226,6 +226,8 @@ test("real DOM: list / restore / delete work against the history layer when the 
       const victimKey = `${HISTORY_KEY_PREFIX}hist-b`;
       assert.ok(dom.win.localStorage.getItem(victimKey), "precondition: payload exists");
       await app.click(`[data-testid="recent-delete-${victim.index}"]`);
+      assert.equal(recentRows(dom.win).some((row) => row.id === "hist-b"), true, "first click asks for confirmation");
+      await app.click(`[data-testid="recent-delete-confirm-${victim.index}"]`);
       assert.equal(recentRows(dom.win).some((row) => row.id === "hist-b"), false, "row disappears");
       assert.equal(dom.win.localStorage.getItem(victimKey), null, "payload really deleted");
       const index = JSON.parse(dom.win.localStorage.getItem(HISTORY_INDEX_KEY) ?? "[]") as Array<{ id: string }>;

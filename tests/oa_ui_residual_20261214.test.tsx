@@ -134,6 +134,8 @@ test("deleting the open session never auto-creates a row or fires 「已新建�
     assert.ok(activeIndex >= 0, "active session is in the list");
     await react.act(async () => {
       click(dom.win, `[data-testid="recent-delete-${activeIndex}"]`);
+      await tick(40);
+      click(dom.win, `[data-testid="recent-delete-confirm-${activeIndex}"]`);
       await tick(80);
     });
 
@@ -156,6 +158,8 @@ test("deleting the open session never auto-creates a row or fires 「已新建�
     // delete/undo toast is expected; the forbidden one is 「已新建任务」.
     await react.act(async () => {
       click(dom.win, '[data-testid="recent-delete-0"]');
+      await tick(40);
+      click(dom.win, '[data-testid="recent-delete-confirm-0"]');
       await tick(80);
     });
     await waitFor(() => recentIds(dom.win).length === 0, "no session row is auto-created");

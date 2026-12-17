@@ -1526,6 +1526,14 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
   // is room below the trigger (otherwise the last row's menu is clipped away).
   const [rowMenu, setRowMenu] = useState<{ id: string; dir: "up" | "down" } | null>(null);
   const rowMenuId = rowMenu?.id ?? null;
+  // OA-DELETE-CONFIRM: a row delete is destructive, so the menu first swaps to
+  // an explicit 确认删除 / 取消 step instead of deleting on the first click.
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  // Closing the row menu (outside click, Escape, another row) drops a pending
+  // confirmation so it cannot reappear later on a stale row.
+  useEffect(() => {
+    if (!rowMenuId) setConfirmDeleteId(null);
+  }, [rowMenuId]);
   // The empty state offers one concrete example; clicking it seeds the composer.
   const [composerSeed, setComposerSeed] = useState<{ text: string; nonce: number } | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -2131,8 +2139,10 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
                         onClick={(event) => {
                           if (rowMenuId === session.id) {
                             setRowMenu(null);
+                            setConfirmDeleteId(null);
                             return;
                           }
+                          setConfirmDeleteId(null);
                           // Room below = the menu fits inside the scrolling list; else flip up.
                           const trigger = event.currentTarget.getBoundingClientRect();
                           const scroller = event.currentTarget.closest(".oa-tab-panel")?.getBoundingClientRect();
@@ -2164,18 +2174,47 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
                             <AppIcon name="download" size={15} /> 导出 JSONL
                           </button>
                         ) : null}
-                        <button
-                          type="button"
-                          className="oa-menu-item oa-menu-danger"
-                          role="menuitem"
-                          data-testid={`recent-delete-${index}`}
-                          onClick={() => {
-                            setRowMenu(null);
-                            deleteSession(session.id);
-                          }}
-                        >
-                          <AppIcon name="trash" size={15} /> 删除会话
-                        </button>
+                        {confirmDeleteId === session.id ? (
+                          <>
+                            <button
+                              type="button"
+                              className="oa-menu-item oa-menu-danger"
+                              role="menuitem"
+                              data-testid={`recent-delete-confirm-${index}`}
+                              onClick={() => {
+                                setRowMenu(null);
+                                setConfirmDeleteId(null);
+                                deleteSession(session.id);
+                              }}
+                            >
+                              <AppIcon name="trash" size={15} /> 确认删除
+                            </button>
+                            <button
+                              type="button"
+                              className="oa-menu-item"
+                              role="menuitem"
+                              data-testid={`recent-delete-cancel-${index}`}
+                              onClick={() => {
+                                setRowMenu(null);
+                                setConfirmDeleteId(null);
+                              }}
+                            >
+                              取消
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            className="oa-menu-item oa-menu-danger"
+                            role="menuitem"
+                            data-testid={`recent-delete-${index}`}
+                            onClick={() => {
+                              setConfirmDeleteId(session.id);
+                            }}
+                          >
+                            <AppIcon name="trash" size={15} /> 删除会话
+                          </button>
+                        )}
                       </div>
                     </div>
                   </div>
