@@ -11,9 +11,10 @@
 package tasklog
 
 import (
-	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -124,54 +125,211 @@ func Append(path string, rec Record) error {
 	return err
 }
 
+// readState 是单个 tasklog 文件的增量读取游标。Append 只追加，因此
+// 只需读取新增字节；文件被替换/轮转/覆盖时通过 inode、长度、首尾指纹
+// 发现并重置。pending 保存尚未遇到换行符的尾片段，避免把半行当完整行。
+type readState struct {
+	info    os.FileInfo
+	offset  int64
+	head    []byte
+	tail    []byte
+	pending []byte
+	byTrace map[string]Record
+	order   []string
+}
+
+const readFingerprintBytes = 64
+
+var (
+	readCacheMu sync.Mutex
+	readCaches  = map[string]*readState{}
+)
+
 // Read 读取并合并任务记录。同一 trace 的 end 覆盖 start；只有 start 的记录
 // 表示任务还在跑或进程被强杀（没有机会写 end）。按开始时间倒序，limit<=0
 // 表示不限。
+//
+// Read 是纯读路径：不写文件、不建锁/旁路文件，并在同一进程内复用每路径
+// 的增量游标，追加一条新记录不会全量重扫历史 JSONL。
 func Read(path string, limit int) ([]Record, error) {
 	if path == "" {
 		path = DefaultPath()
 	}
-	raw, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
-		return nil, nil
+	readCacheMu.Lock()
+	defer readCacheMu.Unlock()
+
+	st := readCaches[path]
+	if st == nil {
+		st = &readState{}
 	}
+	f, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			delete(readCaches, path)
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
 	if err != nil {
 		return nil, err
 	}
-	byTrace := map[string]Record{}
-	var order []string
-	sc := bufio.NewScanner(strings.NewReader(string(raw)))
-	sc.Buffer(make([]byte, 0, 64<<10), 4<<20)
-	for sc.Scan() {
-		var rec Record
-		if err := json.Unmarshal(sc.Bytes(), &rec); err != nil || rec.Trace == "" {
-			continue
+
+	if st.info != nil && os.SameFile(st.info, info) {
+		if info.Size() < st.offset || !st.fingerprintsMatch(f) {
+			st.reset()
 		}
-		old, ok := byTrace[rec.Trace]
-		if !ok {
-			order = append(order, rec.Trace)
-			byTrace[rec.Trace] = rec
-			continue
+	} else {
+		st.reset()
+	}
+
+	if info.Size() > st.offset {
+		if err := st.consumeFrom(f, info.Size()); err != nil {
+			return nil, err
 		}
-		// 换端重试：上一次已经 end，这一次是新的 start。保留首次开始时间/
-		// 排队耗时，其余上下文用新尝试覆盖（否则旧错误会粘到成功记录上）。
-		if rec.Phase == "start" && old.Phase == "end" {
-			if rec.StartedAt == 0 {
-				rec.StartedAt = old.StartedAt
-			}
-			if rec.QueuedMS == 0 {
-				rec.QueuedMS = old.QueuedMS
-			}
-			byTrace[rec.Trace] = rec
-			continue
+	}
+	st.info = info
+	readCaches[path] = st
+	return st.result(limit), nil
+}
+
+func (st *readState) reset() {
+	st.info = nil
+	st.offset = 0
+	st.head = nil
+	st.tail = nil
+	st.pending = nil
+	st.byTrace = nil
+	st.order = nil
+}
+
+func (st *readState) fingerprintsMatch(f *os.File) bool {
+	if st.offset == 0 {
+		return true
+	}
+	if len(st.head) > 0 {
+		buf := make([]byte, len(st.head))
+		n, err := f.ReadAt(buf, 0)
+		if err != nil && err != io.EOF {
+			return false
 		}
-		if rec.Phase == "end" || old.Phase != "end" {
-			byTrace[rec.Trace] = merge(old, rec)
+		if n != len(buf) || !bytes.Equal(buf, st.head) {
+			return false
 		}
+	}
+	if len(st.tail) > 0 {
+		off := st.offset - int64(len(st.tail))
+		if off < 0 {
+			return false
+		}
+		buf := make([]byte, len(st.tail))
+		n, err := f.ReadAt(buf, off)
+		if err != nil && err != io.EOF {
+			return false
+		}
+		if n != len(buf) || !bytes.Equal(buf, st.tail) {
+			return false
+		}
+	}
+	return true
+}
+
+func (st *readState) consumeFrom(f *os.File, size int64) error {
+	if _, err := f.Seek(st.offset, io.SeekStart); err != nil {
+		return err
+	}
+	newData, err := io.ReadAll(io.LimitReader(f, size-st.offset))
+	if err != nil {
+		return err
+	}
+	data := newData
+	if len(st.pending) > 0 {
+		data = make([]byte, 0, len(st.pending)+len(newData))
+		data = append(data, st.pending...)
+		data = append(data, newData...)
+	}
+	start := 0
+	for i, b := range data {
+		if b == '\n' {
+			st.applyLine(data[start:i])
+			start = i + 1
+		}
+	}
+	st.pending = append([]byte(nil), data[start:]...)
+	st.offset += int64(len(newData))
+	if len(st.head) < readFingerprintBytes && len(newData) > 0 {
+		take := readFingerprintBytes - len(st.head)
+		if take > len(newData) {
+			take = len(newData)
+		}
+		st.head = append(append([]byte(nil), st.head...), newData[:take]...)
+	}
+	if len(newData) > 0 {
+		tail := make([]byte, 0, len(st.tail)+len(newData))
+		tail = append(tail, st.tail...)
+		tail = append(tail, newData...)
+		if len(tail) > readFingerprintBytes {
+			tail = tail[len(tail)-readFingerprintBytes:]
+		}
+		st.tail = append([]byte(nil), tail...)
+	}
+	return nil
+}
+
+const maxTasklogLine = 4 << 20
+
+func (st *readState) applyLine(line []byte) {
+	line = bytes.TrimSuffix(line, []byte("\r"))
+	if len(line) == 0 || len(line) > maxTasklogLine {
+		return
+	}
+	var rec Record
+	if err := json.Unmarshal(line, &rec); err != nil || rec.Trace == "" {
+		return
+	}
+	if st.byTrace == nil {
+		st.byTrace = map[string]Record{}
+	}
+	old, ok := st.byTrace[rec.Trace]
+	if !ok {
+		st.order = append(st.order, rec.Trace)
+		st.byTrace[rec.Trace] = rec
+		return
+	}
+	if rec.Phase == "start" && old.Phase == "end" {
+		if rec.StartedAt == 0 {
+			rec.StartedAt = old.StartedAt
+		}
+		if rec.QueuedMS == 0 {
+			rec.QueuedMS = old.QueuedMS
+		}
+		st.byTrace[rec.Trace] = rec
+		return
+	}
+	if rec.Phase == "end" || old.Phase != "end" {
+		st.byTrace[rec.Trace] = merge(old, rec)
+	}
+}
+
+func (st *readState) result(limit int) []Record {
+	byTrace := st.byTrace
+	order := st.order
+	if len(st.pending) > 0 {
+		byTrace = make(map[string]Record, len(st.byTrace))
+		for k, v := range st.byTrace {
+			byTrace[k] = cloneRecord(v)
+		}
+		order = append([]string(nil), st.order...)
+		tmp := readState{byTrace: byTrace, order: order}
+		tmp.applyLine(st.pending)
+		byTrace, order = tmp.byTrace, tmp.order
 	}
 	out := make([]Record, 0, len(order))
 	for _, tr := range order {
-		out = append(out, byTrace[tr])
+		if rec, ok := byTrace[tr]; ok {
+			out = append(out, cloneRecord(rec))
+		}
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		return out[i].StartedAt > out[j].StartedAt
@@ -179,7 +337,18 @@ func Read(path string, limit int) ([]Record, error) {
 	if limit > 0 && len(out) > limit {
 		out = out[:limit]
 	}
-	return out, nil
+	return out
+}
+
+func cloneRecord(rec Record) Record {
+	if rec.RejectedCode != nil {
+		m := make(map[string]string, len(rec.RejectedCode))
+		for k, v := range rec.RejectedCode {
+			m[k] = v
+		}
+		rec.RejectedCode = m
+	}
+	return rec
 }
 
 // merge 保留 start 里的上下文，用 end 的非零字段覆盖。
