@@ -1194,6 +1194,50 @@ def budget_exhausted_reason(
     return None
 
 
+#: 冷却分级阈值（秒）：短冷却可快速探活，中/长冷却需明确交代原因。
+COOLDOWN_SHORT_MAX_S = 60.0
+COOLDOWN_MEDIUM_MAX_S = 300.0
+
+
+def cooldown_tier(remaining_s: float) -> str:
+    """把冷却剩余时间映射为稳定档位（none/short/medium/long）。"""
+    if remaining_s <= 0:
+        return "none"
+    if remaining_s <= COOLDOWN_SHORT_MAX_S:
+        return "short"
+    if remaining_s <= COOLDOWN_MEDIUM_MAX_S:
+        return "medium"
+    return "long"
+
+
+def cooldown_info(acc: "AccountView", now: float) -> dict[str, Any]:
+    """单一机制的结构化冷却视图（供候选表 / 资格日志共用）。
+
+    ``cooldown_until`` 未到 = ``open``；到期后仍有连续失败记录、尚未成功
+    清零 = ``half-open``（允许一次探活，失败会重新进入 open）。
+    """
+    until = float(acc.cooldown_until or 0.0)
+    failures = int(acc.consecutive_failures or 0)
+    reason = f"consecutive_failures={failures}" if failures else "cooldown_until"
+    if until > now:
+        left = until - now
+        return {
+            "state": "open",
+            "left_s": max(0, int(left)),
+            "tier": cooldown_tier(left),
+            "reason": reason,
+        }
+    if until > 0 and failures > 0:
+        span = min(60.0 * (2 ** max(0, failures - 1)), 3600.0)
+        return {
+            "state": "half-open",
+            "left_s": 0,
+            "tier": cooldown_tier(span),
+            "reason": reason,
+        }
+    return {"state": "none", "left_s": 0, "tier": "none", "reason": "none"}
+
+
 def claim_remaining_s(expires_at: Any, now: float) -> float | None:
     """认领后由 expires_at 算剩余寿命；缺失/非数字/非有限值返回 None（未知）。
 
@@ -1238,7 +1282,11 @@ def _eligibility(
     if acc.slug in holding:
         return False, "占用中：该号还有一个 runtime"
     if acc.cooldown_until > now:
-        return False, f"冷却中：还剩 {int(acc.cooldown_until - now)} 秒"
+        ci = cooldown_info(acc, now)
+        return False, (
+            f"冷却中：还剩 {ci['left_s']} 秒"
+            f"（tier={ci['tier']} state={ci['state']} reason={ci['reason']}）"
+        )
     if acc.backoff_until > now:
         return False, f"启动失败退避中：还剩 {int(acc.backoff_until - now)} 秒"
     if acc.death_backoff_until > now:
@@ -1286,7 +1334,10 @@ def _eligibility_blockers(
     if acc.slug in holding:
         blockers.append("slot_held")
     if acc.cooldown_until > now:
-        blockers.append(f"cooldown:{int(acc.cooldown_until - now)}s")
+        ci = cooldown_info(acc, now)
+        blockers.append(
+            f"cooldown:{ci['left_s']}s:tier={ci['tier']}:state={ci['state']}:reason={ci['reason']}"
+        )
     if acc.backoff_until > now:
         blockers.append(f"backoff:{int(acc.backoff_until - now)}s")
     if acc.death_backoff_until > now:
@@ -1497,6 +1548,12 @@ def pick_account(
         grant = _granted_window(acc, cfg)
         if ok and grant is None:
             ok, reason = False, "预算不足（24h/7d 可服务时长不够）"
+        cool = cooldown_info(acc, now)
+        if ok and cool["state"] == "half-open":
+            reason = (
+                f"半开探活：冷却已到（tier={cool['tier']} state=half-open "
+                f"reason={cool['reason']}）"
+            )
         blockers = (
             []
             if ok
@@ -1525,6 +1582,11 @@ def pick_account(
                 "granted_s": grant[1] if grant else 0.0,
                 "consecutive_failures": acc.consecutive_failures,
                 "cooldown_until": acc.cooldown_until,
+                "cooldown_left_s": cool["left_s"],
+                "cooldown_tier": cool["tier"],
+                "cooldown_state": cool["state"],
+                "cooldown_reason": cool["reason"],
+                "half_open_probe": cool["state"] == "half-open",
                 "backoff_until": acc.backoff_until,
                 "backoff_failures": acc.backoff_failures,
                 "death_backoff_until": acc.death_backoff_until,
@@ -1601,6 +1663,7 @@ def pick_account(
         key=lambda a: (
             tier_rank(a),
             _region_preference(a),
+            1 if cooldown_info(a, now)["state"] == "half-open" else 0,
             a.backoff_failures,
             _starts_pressure(a),
             a.consecutive_failures,
