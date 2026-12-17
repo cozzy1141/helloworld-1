@@ -416,9 +416,14 @@ func migrationTargetName(t preflight.Target) string {
 
 // exhaustedReason 给 phase=exhausted 一个能看懂的 result：有明确的
 // 「无可换租约」原因时带上原因；否则保持旧文案 budget_exhausted。
+// 全冷却原因已带 migration_cooldown 结构化前缀，不再套 no_alternative_lease。
 func exhaustedReason(noAlt string) string {
-	if strings.TrimSpace(noAlt) == "" {
+	noAlt = strings.TrimSpace(noAlt)
+	if noAlt == "" {
 		return "budget_exhausted"
+	}
+	if strings.HasPrefix(noAlt, migrationCooldownCode+":") {
+		return noAlt
 	}
 	return "no_alternative_lease: " + noAlt
 }
@@ -515,17 +520,21 @@ func (r *acpRunner) migrationTargetLedger(deadline time.Time, tried *migrationTr
 		eligible := make(map[leaseGeneration]int, len(plan.Ordered))
 		shouldRecheck := len(plan.Ordered) == 0
 		var skipped []string
+		otherSkipped, coolSkipped := 0, 0
+		coolByIndex := make(map[int]migrationCooldown, len(plan.Ordered))
 		for i, target := range plan.Ordered {
 			gen := migrationLeaseGeneration(target)
 			if dead := r.migrationLeaseDead(target, now); dead != "" {
 				r.noteDeadLeaseCred(target, dead)
 				shouldRecheck = shouldRecheck || tried.attempts[gen]
 				skipped = append(skipped, migrationTargetName(target)+": "+dead)
+				otherSkipped++
 				continue
 			}
 			shouldRecheck = true
 			if tried.contains(gen) {
 				skipped = append(skipped, migrationTargetName(target)+": 已试过")
+				otherSkipped++
 				continue
 			}
 			if r.admitFn != nil {
@@ -538,17 +547,28 @@ func (r *acpRunner) migrationTargetLedger(deadline time.Time, tried *migrationTr
 					continue
 				}
 			}
+			coolByIndex[i] = r.migrationCooldownFor(target, now)
 			// Cached pool aliases do not own a second claim. Prefer the
 			// original claim holder when the same generation appears twice.
 			if prev, ok := eligible[gen]; !ok || (plan.Ordered[prev].Inflight == "" && target.Inflight != "") {
 				eligible[gen] = i
 			}
 		}
-		sel := -1
+		// 健康候选优先；只有没有健康候选时才用 half-open 探活候选。
+		sel, probeSel := -1, -1
 		for _, i := range eligible {
+			if coolByIndex[i].State == "half-open" {
+				if probeSel < 0 || i < probeSel {
+					probeSel = i
+				}
+				continue
+			}
 			if sel < 0 || i < sel {
 				sel = i
 			}
+		}
+		if sel < 0 {
+			sel = probeSel
 		}
 		// Only the chosen target inherits a reservation. Release every other
 		// claim, including claims acquired just before cancellation/expiry.
@@ -565,6 +585,10 @@ func (r *acpRunner) migrationTargetLedger(deadline time.Time, tried *migrationTr
 			}
 		}
 		if sel >= 0 {
+			if c := coolByIndex[sel]; c.State == "half-open" {
+				r.logf("MIGRATE-HALF-OPEN trace=%s lease=%s tier=%s state=half-open reason=%s probe=true",
+					r.cfg.trace, migrationTargetName(plan.Ordered[sel]), c.Tier, c.Reason)
+			}
 			return plan.Ordered[sel], true, ""
 		}
 
@@ -578,8 +602,9 @@ func (r *acpRunner) migrationTargetLedger(deadline time.Time, tried *migrationTr
 		var rolled string
 		for _, name := range names {
 			until := plan.Cooldowns[name]
-			left := time.Unix(until, 0).Sub(now)
-			skipped = append(skipped, fmt.Sprintf("%s: cooldown %s left", name, max(0, left).Round(time.Millisecond)))
+			cool := r.migrationCooldownByName(name, until, now)
+			skipped = append(skipped, cool.blocker(name))
+			coolSkipped++
 			if p, ok := coolProgress[name]; ok && until > p.until {
 				rolled = fmt.Sprintf("冷却没有随等待缩短: %s 已等 %s，解冻点后移；继续等只会吃满预算", name, p.waited.Round(time.Millisecond))
 				continue
@@ -597,6 +622,9 @@ func (r *acpRunner) migrationTargetLedger(deadline time.Time, tried *migrationTr
 		}
 		if lastWhy == "" {
 			lastWhy = "预检无可用目标"
+		}
+		if coolSkipped > 0 && otherSkipped == 0 && migrationOnlyCooldownRejects(plan) {
+			lastWhy = migrationCooldownCode + ": " + lastWhy
 		}
 		if !shouldRecheck && len(names) == 0 {
 			return preflight.Target{}, false, lastWhy
@@ -1078,10 +1106,7 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 	msg := fmt.Sprintf("会话迁移预算耗尽（%s/最多 %d 条租约）：%s (error_code=%s backend=%s trace=%s reason=%s; attempts=%d retries=%d cooldown_waits=%d wall=%s recoverable=%v)",
 		cfg.total, cfg.maxLeases, last.Reason, last.ErrorCode, exhaustedTo, r.cfg.trace, reason,
 		ledger.attempts, ledger.retries, ledger.cooldownWaits, ledger.wall().Round(time.Second), recoverable)
-	code := "migration_exhausted"
-	if noAlt != "" {
-		code = "no_alternative_lease"
-	}
+	code := exhaustedCode(noAlt)
 	// 耗尽后必须拆掉半开会话/连接（FI-2）：否则后续 resume 落到废弃的会话泵上
 	// 静默 no-op，要人工 acp_cancel+acp_disconnect 才能重新发起迁移。
 	r.teardownExhausted(cur, lastTo != "" && lastTo != srcName)
