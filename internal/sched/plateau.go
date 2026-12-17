@@ -372,6 +372,10 @@ func adapterSourceStatus(usage LocalUsage) (status, errText string) {
 	if strings.TrimSpace(usage.ScanErr) != "" {
 		return "degraded", usage.ScanErr
 	}
+	// 只有聚合数量、没有逐进程明细时无法算年龄/RSS，不能当成 ok/0。
+	if usage.AdapterCount > 0 && len(usage.Adapters) == 0 {
+		return "no_data", "adapter process detail not attached"
+	}
 	if strings.TrimSpace(usage.ScanFilter) == "" {
 		if len(usage.Adapters) > 0 || usage.AdapterCount > 0 || usage.AdapterMB > 0 {
 			return "ok", ""

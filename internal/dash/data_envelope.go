@@ -330,6 +330,9 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 			adaptersErrObj = errors.New(adaptersErr)
 		case "no_data":
 			adaptersDetail += "（数据源未接通/无数据）"
+			if adaptersErr != "" {
+				adaptersDetail += ": " + adaptersErr
+			}
 		default:
 			if schedState == nil {
 				adaptersStatus = "no_data"

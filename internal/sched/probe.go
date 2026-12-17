@@ -183,9 +183,22 @@ func (u LocalUsage) CLIFor(agent string) int {
 // 本地代理进程，同样计为 adapter（进清理分组、计入 adapter 预算）。
 func isAdapterArgv(argv []string) bool {
 	for i := 0; i < len(argv) && i < 2; i++ {
-		switch filepath.Base(argv[i]) {
-		case "claude-agent-acp", "pi-acp", "acp-remote":
+		arg := argv[i]
+		base := filepath.Base(arg)
+		switch base {
+		case "claude-agent-acp", "pi-acp", "pi-acp-pkg.cjs", "pi-acpinator",
+			"acp-remote", "codex-acp", "codebuddy", "command-code",
+			"agy_acp_server.par", "opencode":
 			return true
+		}
+		// codex-acp 是可执行节点脚本（#!/usr/bin/env node），进程 cmdline 是
+		// `node .../node_modules/@agentclientprotocol/codex-acp/dist/index.js`，
+		// 基线 index.js 太宽，必须同时限定包路径，避免把任意 node 脚本算进来。
+		if base == "index.js" {
+			slash := filepath.ToSlash(arg)
+			if strings.Contains(slash, "@agentclientprotocol/codex-acp/") {
+				return true
+			}
 		}
 	}
 	return false

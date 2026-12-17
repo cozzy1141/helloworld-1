@@ -140,3 +140,46 @@ func TestCollectSchedExplicitDegradation(t *testing.T) {
 		t.Fatalf("sched_adapters 扫描失败应显式 error: %+v", env)
 	}
 }
+
+// 只有聚合 adapter 数、没有逐进程明细时不能报 ok/0；必须显式 no_data，
+// 并保持校准日志按 15s 节流只输出一次。
+func TestCollectSchedMissingAdapterDetailFailsLoud(t *testing.T) {
+	c, _ := newSchedAdmissionCollector(t)
+	logger, buf := captureDashLogger()
+	c.schedLogger = logger
+	c.schedUsage = func() sched.LocalUsage {
+		return sched.LocalUsage{
+			MemAvailMB:   1200,
+			ScanFilter:   "全机（测试）",
+			AdapterCount: 2,
+		}
+	}
+	for i := 0; i < 3; i++ {
+		c.Refresh(context.Background())
+	}
+	st := c.Snapshot().Sched
+	if st == nil {
+		t.Fatal("sched 未采集")
+	}
+	if st.AdaptersStatus != "no_data" || !strings.Contains(st.AdaptersErr, "detail") {
+		t.Fatalf("缺逐进程明细应显式 no_data: %+v", st)
+	}
+	if st.Admission == nil || st.Admission.AdaptersStatus != "no_data" ||
+		!strings.Contains(st.Admission.AdaptersErr, "detail") {
+		t.Fatalf("admission 也应显式 no_data: %+v", st.Admission)
+	}
+	env := envelopeBySource(t, c.Snapshot().DataSources, "sched_adapters")
+	if env.Status != DataSourceStatusNoData || !env.Expected {
+		t.Fatalf("sched_adapters 信封应为显式 no_data: %+v", env)
+	}
+	if got := strings.Count(buf.String(), `"event":"sched_admission_calibrate"`); got != 1 {
+		t.Fatalf("3 轮 Refresh 应只校准 1 次，实际 %d 次:\n%s", got, buf.String())
+	}
+	for _, want := range []string{
+		`"fallback":"no_data"`, `"source_status":"no_data"`, `"interval_s":15`,
+	} {
+		if !strings.Contains(buf.String(), want) {
+			t.Fatalf("no_data 校准日志缺少 %s: %s", want, buf.String())
+		}
+	}
+}
