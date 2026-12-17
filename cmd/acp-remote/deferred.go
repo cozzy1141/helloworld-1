@@ -471,6 +471,7 @@ func (r *acpRunner) queueExhausted(rejected string) (int, string) {
 	}
 	r.emitEnd(1, "queue exhausted: "+msg, true)
 	r.stopSessionSync()
+	r.decisionf("spawn", "fail", "dispatch_queue_exhausted", "reason=%s", msg)
 	r.endAttempt(1, msg, "dispatch_queue_exhausted")
 	return 1, msg
 }

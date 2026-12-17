@@ -1085,11 +1085,13 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 	// 耗尽后必须拆掉半开会话/连接（FI-2）：否则后续 resume 落到废弃的会话泵上
 	// 静默 no-op，要人工 acp_cancel+acp_disconnect 才能重新发起迁移。
 	r.teardownExhausted(cur, lastTo != "" && lastTo != srcName)
+	finalCode := code
 	if recoverable {
-		r.rec.ErrorCode = code + "_recoverable"
+		finalCode = code + "_recoverable"
 	}
+	r.decisionf("spawn", "fail", finalCode, "backend=%s recoverable=%v reason=%s", exhaustedTo, recoverable, reason)
 	r.surfaceFatalRecoverable(code, curName, msg, recoverable)
-	r.endTask(1, msg)
+	r.endTaskWithCode(1, msg, finalCode)
 	return last, cur, preflight.Target{}, &stepResult{action: stepFatal, code: 1, fatal: msg}
 }
 
