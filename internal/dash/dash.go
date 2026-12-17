@@ -26,6 +26,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/stickland1101/bridge/internal/bridgedb"
 	"github.com/stickland1101/bridge/internal/client"
 	"github.com/stickland1101/bridge/internal/credevents"
 	"github.com/stickland1101/bridge/internal/enroll"
@@ -39,6 +40,7 @@ import (
 	"github.com/stickland1101/bridge/internal/sessionlog"
 	"github.com/stickland1101/bridge/internal/tasklog"
 	"github.com/stickland1101/bridge/internal/taskqueue"
+	"github.com/stickland1101/bridge/internal/telemetry"
 )
 
 // Sample 是一个时间点的趋势样本（只存画曲线要用的几个数，省内存）。
@@ -122,6 +124,11 @@ type Backend struct {
 	CPU        int     `json:"cpu,omitempty"`
 	MemTotalMB int64   `json:"mem_total_mb,omitempty"`
 	MemAvailMB int64   `json:"mem_avail_mb,omitempty"`
+	// Telemetry is the read-only executor memory telemetry projection with
+	// nullable fields, explicit source/synthetic markers and staleness derived
+	// from captured_at_ms. It reserves dash/placement fields only and never
+	// participates in scheduling or placement decisions.
+	Telemetry *telemetry.View `json:"telemetry,omitempty"`
 
 	// —— 探活语义（ROOTFIX-DASHFIX）——
 	// State 是机器可读的探活/监听状态：online/starting/unmounted/recycled/
@@ -374,6 +381,10 @@ type Config struct {
 	LaneQueuePath string
 	// BridgeDBPath is the optional phase-1 (direct SQLite) compatibility path.
 	BridgeDBPath string
+	// ExecutorTelemetryDBPath enables best-effort persistence of executor
+	// memory telemetry into the unified DB. Empty preserves legacy behavior;
+	// JSON/health remains authoritative and write failures never break probes.
+	ExecutorTelemetryDBPath string
 	// BridgeDBSocket is the opt-in v1 owner reader for relay current state.
 	BridgeDBSocket string
 
@@ -534,6 +545,10 @@ type Collector struct {
 	// 凭据事件库共享写句柄（惰性打开；Open 失败时内部降级到本地 spool）。
 	credsSinkOnce sync.Once
 	credsSink     *credevents.Sink
+
+	// executor telemetry 统一 DB 写句柄（惰性打开；失败只降级为不落库）。
+	telemetryDBOnce sync.Once
+	telemetryDB     *bridgedb.Store
 
 	// gate 是探活分级门（probe_tier.go）；nil 表示未启用分级。
 	gate *probeGate

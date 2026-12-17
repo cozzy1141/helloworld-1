@@ -1,6 +1,9 @@
 package dash
 
-import "strings"
+import (
+	"strings"
+	"time"
+)
 
 // applyColabProviderProviderStatus 把 Colab lane 发布的 provider status 事实
 // 合并进同一台 backend 的租约卡。租约文件只声明槽位/角色/期限，不携带
@@ -11,11 +14,15 @@ import "strings"
 // 优先级：本轮 lease_probe 成功（Fresh && ProbeOK && OK）> provider status
 // 的 health_ok/sessions；provider status 的 sessions.max=null（未知容量）
 // 标到 MaxSessionsUnknown，绝不当成可信的 0。
-func overlayColabProviderStatus(cards []Backend, statuses []ProviderStatus) {
+func overlayColabProviderStatus(cards []Backend, statuses []ProviderStatus, now time.Time) {
 	if len(cards) == 0 || len(statuses) == 0 {
 		return
 	}
-	idx := make(map[string]ProviderBackendStatus)
+	type indexedStatus struct {
+		backend   ProviderBackendStatus
+		updatedAt int64
+	}
+	idx := make(map[string]indexedStatus)
 	for _, st := range statuses {
 		for _, b := range st.Backends {
 			name := strings.ToLower(strings.TrimSpace(b.Name))
@@ -24,8 +31,8 @@ func overlayColabProviderStatus(cards []Backend, statuses []ProviderStatus) {
 			}
 			// 同名条目不先到先得：离线历史条目排在前时不能压掉后面的
 			// 在线条目（会话信号随之变 0）。质量分高者胜，同分后者胜。
-			if prev, exists := idx[name]; !exists || providerBackendScore(b) >= providerBackendScore(prev) {
-				idx[name] = b
+			if prev, exists := idx[name]; !exists || providerBackendScore(b) >= providerBackendScore(prev.backend) {
+				idx[name] = indexedStatus{backend: b, updatedAt: st.UpdatedAt}
 			}
 		}
 	}
@@ -33,11 +40,11 @@ func overlayColabProviderStatus(cards []Backend, statuses []ProviderStatus) {
 		if cards[i].IdentityMismatch {
 			continue // 端口上应答的是另一台设备：不得用状态文件粉饰在线
 		}
-		b, ok := idx[strings.ToLower(strings.TrimSpace(cards[i].Name))]
+		entry, ok := idx[strings.ToLower(strings.TrimSpace(cards[i].Name))]
 		if !ok {
 			continue
 		}
-		applyColabProviderStatus(&cards[i], b)
+		applyColabProviderStatus(&cards[i], entry.backend, entry.updatedAt, now)
 	}
 }
 
@@ -46,7 +53,7 @@ func providerBackendOnline(b ProviderBackendStatus) bool {
 	return b.HealthOK && state != "offline"
 }
 
-func applyColabProviderStatus(card *Backend, b ProviderBackendStatus) {
+func applyColabProviderStatus(card *Backend, b ProviderBackendStatus, updatedAtSec int64, now time.Time) {
 	if card == nil {
 		return
 	}
@@ -133,6 +140,7 @@ func applyColabProviderStatus(card *Backend, b ProviderBackendStatus) {
 	if b.MemPct > 0 {
 		card.MemPct = b.MemPct
 	}
+	card.Telemetry = providerTelemetryView(card.Name, updatedAtSec, b.Load, b.MemPct, now)
 	if card.Region == "" {
 		card.Region = b.Region
 	}

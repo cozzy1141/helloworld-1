@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/stickland1101/bridge/internal/proto"
+	"github.com/stickland1101/bridge/internal/telemetry"
 
 	"github.com/gorilla/websocket"
 
@@ -294,6 +295,12 @@ type Health struct {
 	LeaseExpiresAt int64  `json:"lease_expires_at,omitempty"`
 	Accelerator    string `json:"accelerator,omitempty"`
 
+	// Telemetry is the normalized executor memory telemetry parsed from the
+	// same /v1/health response. It is nil only when the response could not be
+	// parsed at all; old backends get a legacy+missing snapshot rather than
+	// an invented fresh measurement.
+	Telemetry *telemetry.Snapshot `json:"-"`
+
 	ErrText  string `json:"-"`
 	LatencyM int64  `json:"-"`
 
@@ -398,10 +405,20 @@ func (c *Client) Health(ctx context.Context) Health {
 		return Health{ErrText: text, StatusCode: resp.StatusCode, Failure: FailHTTP,
 			LatencyM: time.Since(start).Milliseconds()}
 	}
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if readErr != nil {
+		return Health{ErrText: readErr.Error(), Failure: FailDecode}
+	}
 	var h Health
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&h); err != nil {
+	if err := json.Unmarshal(raw, &h); err != nil {
 		return Health{ErrText: err.Error(), Failure: FailDecode}
 	}
+	name := strings.TrimSpace(h.Name)
+	if name == "" {
+		name = c.B.Name
+	}
+	snap, _ := telemetry.ParseHealthJSON(name, raw)
+	h.Telemetry = &snap
 	h.LatencyM = time.Since(start).Milliseconds()
 	return h
 }

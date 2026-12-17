@@ -694,11 +694,50 @@ CREATE TABLE source_observations (
 );
 `
 
+// schemaV5 persists executor-reported memory telemetry. Nullable measurement
+// columns are intentional: SQL NULL preserves "missing/unknown" and is never
+// coerced to a measured zero. Source/synthetic are stored separately so an
+// estimate cannot masquerade as a measured value. Staleness is evaluated by
+// readers from captured_at_ms (a stored timestamp alone would go stale).
+const schemaV5 = `
+CREATE TABLE IF NOT EXISTS executor_telemetry_current (
+	backend TEXT PRIMARY KEY,
+	observed_at_ms INTEGER NOT NULL CHECK (observed_at_ms > 0),
+	captured_at_ms INTEGER CHECK (captured_at_ms IS NULL OR captured_at_ms > 0),
+	source TEXT NOT NULL CHECK (source IN ('measured','synthetic','legacy','provider_status','missing')),
+	synthetic INTEGER NOT NULL DEFAULT 0 CHECK (synthetic IN (0,1)),
+	mem_total_mb INTEGER CHECK (mem_total_mb IS NULL OR mem_total_mb >= 0),
+	mem_avail_mb INTEGER CHECK (mem_avail_mb IS NULL OR mem_avail_mb >= 0),
+	load1 REAL CHECK (load1 IS NULL OR load1 >= 0),
+	acp_sessions INTEGER CHECK (acp_sessions IS NULL OR acp_sessions >= 0),
+	estimated_mem_mb INTEGER CHECK (estimated_mem_mb IS NULL OR estimated_mem_mb > 0)
+);
+CREATE TABLE IF NOT EXISTS executor_telemetry_history (
+	history_id INTEGER PRIMARY KEY AUTOINCREMENT,
+	backend TEXT NOT NULL,
+	observed_at_ms INTEGER NOT NULL CHECK (observed_at_ms > 0),
+	captured_at_ms INTEGER CHECK (captured_at_ms IS NULL OR captured_at_ms > 0),
+	source TEXT NOT NULL CHECK (source IN ('measured','synthetic','legacy','provider_status','missing')),
+	synthetic INTEGER NOT NULL DEFAULT 0 CHECK (synthetic IN (0,1)),
+	mem_total_mb INTEGER CHECK (mem_total_mb IS NULL OR mem_total_mb >= 0),
+	mem_avail_mb INTEGER CHECK (mem_avail_mb IS NULL OR mem_avail_mb >= 0),
+	load1 REAL CHECK (load1 IS NULL OR load1 >= 0),
+	acp_sessions INTEGER CHECK (acp_sessions IS NULL OR acp_sessions >= 0),
+	estimated_mem_mb INTEGER CHECK (estimated_mem_mb IS NULL OR estimated_mem_mb > 0),
+	CHECK (length(backend) BETWEEN 1 AND 256)
+);
+CREATE INDEX IF NOT EXISTS idx_executor_telemetry_history_backend
+	ON executor_telemetry_history(backend, history_id DESC);
+CREATE INDEX IF NOT EXISTS idx_executor_telemetry_history_observed
+	ON executor_telemetry_history(observed_at_ms);
+`
+
 var migrations = []migration{
 	{Version: 1, Name: "initial_unified_schema", SQL: schemaV1},
 	{Version: 2, Name: "cross_executor_mailbox_v1", SQL: schemaV2},
 	{Version: 3, Name: "lane_queue_attempt_epoch", SQL: schemaV3},
 	{Version: 4, Name: "source_observations", SQL: schemaV4},
+	{Version: 5, Name: "executor_memory_telemetry", SQL: schemaV5},
 }
 
 const schemaMigrationsSQL = `
