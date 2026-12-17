@@ -72,6 +72,7 @@ func cmdDash(args []string) {
 	execQueueFile := fs.String("exec-queue", taskqueue.DefaultPath(), "bridge exec/acp-remote 跨进程排队票据文件（空表示不展示）")
 	laneQueueFile := fs.String("lane-queue", lanequeue.DefaultPath(), "bridge laneq 持久队列 SQLite 文件（空表示不展示）")
 	bridgeDBFile := fs.String("bridge-db", bridgedb.ConfiguredPath("dash"), "phase-1 SQLite 兼容来源（默认不直连）")
+	laneLedgerFile := fs.String("lane-ledger-db", "", "lane 账本统一 DB 路径（/api/lane-ledger*；空=>bridge-db 或默认统一 DB）")
 	bridgeDBSocket := fs.String("bridge-db-socket", os.Getenv(stateowner.SocketEnv), "relay 状态单写者 Unix socket（空则读 legacy JSON）")
 	legacySQLiteReads := fs.Bool("legacy-sqlite-reads", false, "兼容读取 live SQLite；即便 mode=ro 也可能触碰 WAL/SHM，不满足纯读验收")
 	relayControl := fs.String("relay-control", relayctl.DefaultControlPath(), "relay 域控制文件（面板写入，relay 读取；空表示关闭启停视图）")
@@ -227,6 +228,7 @@ func cmdDash(args []string) {
 		ExecQueuePath:         *execQueueFile,
 		LaneQueuePath:         *laneQueueFile,
 		BridgeDBPath:          *bridgeDBFile,
+		LaneLedgerPath:        *laneLedgerFile,
 		BridgeDBSocket:        *bridgeDBSocket,
 		LegacySQLiteReads:     *legacySQLiteReads,
 		ProbeTiers:            probeTierPolicyOf(*probeTiers),

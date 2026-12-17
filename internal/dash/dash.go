@@ -374,6 +374,9 @@ type Config struct {
 	LaneQueuePath string
 	// BridgeDBPath is the optional phase-1 (direct SQLite) compatibility path.
 	BridgeDBPath string
+	// LaneLedgerPath is the unified DB read by /api/lane-ledger* (default:
+	// BridgeDBPath, then bridgedb.DefaultPath()). Missing file => empty state.
+	LaneLedgerPath string
 	// BridgeDBSocket is the opt-in v1 owner reader for relay current state.
 	BridgeDBSocket string
 
@@ -1234,6 +1237,11 @@ func (c *Collector) Handler(authSpec string) http.Handler {
 			c.handleKeeperInboxWake(w, r)
 		case strings.HasSuffix(p, "/api/keeper/snapshot") || strings.HasSuffix(p, "/api/snapshot"):
 			c.handleKeeperSnapshot(w, r)
+		case strings.HasSuffix(p, "/api/lane-ledger") || strings.HasSuffix(p, "/api/lane-ledger/snapshot") ||
+			strings.HasSuffix(p, "/api/lane-ledger/lanes") || strings.Contains(p, "/api/lane-ledger/lanes/") ||
+			strings.HasSuffix(p, "/api/lane-ledger/evaluations") || strings.HasSuffix(p, "/api/lane-ledger/evals") ||
+			strings.HasSuffix(p, "/api/lane-ledger/lane"):
+			c.handleLaneLedger(w, r)
 		case strings.HasSuffix(p, "/api/state"):
 			// 事件化推送：带上一轮 rev 且状态未变时只回增量（heartbeat），
 			// 首屏/rev 不匹配/?full=1 时回全量。见 event_push.go。
