@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/stickland1101/bridge/internal/client"
+	"github.com/stickland1101/bridge/internal/pathrewrite"
 	"github.com/stickland1101/bridge/internal/sched"
 )
 
@@ -22,6 +23,7 @@ type checkoutGateClient struct {
 	probeOut  string
 	reachable bool
 	pushed    int
+	probedDir string
 	files     map[string][]byte
 }
 
@@ -58,6 +60,9 @@ func (f *checkoutGateClient) Exec(_ context.Context, req client.ExecReq, onEvent
 	}
 	switch script {
 	case checkoutProbeScript:
+		if len(req.Argv) >= 5 {
+			f.probedDir = req.Argv[4]
+		}
 		if onEvent != nil && f.probeOut != "" {
 			onEvent(client.Event{T: "out", D: base64.StdEncoding.EncodeToString([]byte(f.probeOut))})
 		}
@@ -120,16 +125,36 @@ func TestCheckoutGateAllowsReadyLease(t *testing.T) {
 	}
 }
 
-// 空仓租约被隔离：先重推一次修复，仍缺 .git 就写隔离标记并拒绝绑定。
-func TestCheckoutGateQuarantinesEmptyLease(t *testing.T) {
+// 空工作区（缺 .git 且没有条目）降级放行，不重推也不隔离健康租约。
+func TestCheckoutGateAllowsEmptyWorkspace(t *testing.T) {
 	local := writeWorkspace(t, map[string]string{"go.mod": "module x\n"})
 	remote := "/work/empty"
 	st := checkoutGateState(t)
 	fc := &checkoutGateClient{probeOut: "exists=1\n"}
 	r := checkoutGateRunner(t, local, remote, st)
+	if err := r.ensureCheckoutReady(context.Background(), fc, "colab-a", remote); err != nil {
+		t.Fatalf("空工作区应放行：%v", err)
+	}
+	if fc.pushed != 0 {
+		t.Fatalf("空工作区不应重推，pushed=%d", fc.pushed)
+	}
+	st.Reload()
+	if h := st.Health["colab-a"]; h.CheckoutQuarantined {
+		t.Fatalf("空工作区不应隔离健康租约：%+v", h)
+	}
+}
+
+// 有内容但缺 .git 是非 git 工作区（已证实损坏）：先重推一次修复，仍坏
+// 才写隔离标记并拒绝绑定。
+func TestCheckoutGateQuarantinesDamagedNonGitDirectory(t *testing.T) {
+	local := writeWorkspace(t, map[string]string{"go.mod": "module x\n"})
+	remote := "/work/not-git"
+	st := checkoutGateState(t)
+	fc := &checkoutGateClient{probeOut: "exists=1\nentries=1\n"}
+	r := checkoutGateRunner(t, local, remote, st)
 	err := r.ensureCheckoutReady(context.Background(), fc, "colab-a", remote)
 	if !errors.Is(err, errCheckoutQuarantined) {
-		t.Fatalf("空仓租约应返回隔离错误，got %v", err)
+		t.Fatalf("损坏的非 git 工作区应返回隔离错误，got %v", err)
 	}
 	if fc.pushed != 1 {
 		t.Fatalf("隔离前应重推一次修复，pushed=%d", fc.pushed)
@@ -163,5 +188,63 @@ func TestCheckoutGateQuarantinesUnreachableOrigin(t *testing.T) {
 	st.Reload()
 	if h := st.Health["colab-a"]; !strings.Contains(h.CheckoutReason, "不可达") {
 		t.Fatalf("原因应说明 origin 不可达：%+v", h)
+	}
+}
+
+// (i) -cwd /tmp 不误检、不隔离：unsafe-root 直接跳过 checkout 门。
+func TestCheckoutGateSkipsUnsafeRootCwd(t *testing.T) {
+	st := checkoutGateState(t)
+	fc := &checkoutGateClient{
+		probeOut: "exists=1\nentries=1\n",
+	}
+	r := &acpRunner{
+		f:   &acpFlags{},
+		cfg: &acpConfig{localCwd: "/tmp", remoteCwd: "/tmp", trace: "t-checkout-skip"},
+		mgr: &sched.Manager{Colab: st},
+		logf: func(format string, args ...any) {
+			t.Logf(format, args...)
+		},
+	}
+	if err := r.ensureCheckoutReady(context.Background(), fc, "colab-a", "/tmp"); err != nil {
+		t.Fatalf("-cwd /tmp 应跳过而不是报错：%v", err)
+	}
+	if fc.pushed != 0 || fc.probedDir != "" {
+		t.Fatalf("unsafe-root 不应探测或重推：pushed=%d probedDir=%q", fc.pushed, fc.probedDir)
+	}
+	st.Reload()
+	if h := st.Health["colab-a"]; h.CheckoutQuarantined {
+		t.Fatalf("unsafe-root 不应 quarantine 健康租约：%+v", h)
+	}
+}
+
+// session cwd 优先：进程 -cwd 是 /tmp 占位符时，用 session/new 声明的真实
+// 工作区经 path_map 映射后的路径做探测。
+func TestCheckoutGateUsesMappedSessionCwd(t *testing.T) {
+	st := checkoutGateState(t)
+	fc := &checkoutGateClient{
+		probeOut:  "exists=1\ngitdir=1\nhead=1\norigin=https://example.test/bridge.git\nentries=1\n",
+		reachable: true,
+	}
+	r := &acpRunner{
+		f: &acpFlags{},
+		cfg: &acpConfig{
+			localCwd:  "/tmp",
+			remoteCwd: "/tmp",
+			fwd:       pathrewrite.New(map[string]string{"/work": "/remote"}, false),
+			trace:     "t-checkout-session-cwd",
+		},
+		mgr:  &sched.Manager{Colab: st},
+		logf: t.Logf,
+	}
+	r.noteSessionCwd("/work/bridge")
+	if err := r.ensureCheckoutReady(context.Background(), fc, "colab-a", "/tmp"); err != nil {
+		t.Fatalf("映射后的 session cwd 就绪应放行：%v", err)
+	}
+	if fc.probedDir != "/remote/bridge" {
+		t.Fatalf("应探测映射后的 session cwd /remote/bridge，got %q", fc.probedDir)
+	}
+	st.Reload()
+	if h := st.Health["colab-a"]; h.CheckoutQuarantined {
+		t.Fatalf("就绪 session cwd 不应被隔离：%+v", h)
 	}
 }

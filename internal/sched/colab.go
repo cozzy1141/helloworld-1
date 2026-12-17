@@ -103,6 +103,44 @@ type colabHealthFile struct {
 	Backends map[string]ColabHealth `json:"backends"`
 }
 
+// sanitizeColabHealthBackends 丢弃旧的非法/unsafe-root 隔离标记（例如旧版
+// 把 -cwd /tmp 误判后写下的 checkout_quarantined）。合法的隔离原样保留；
+// 返回是否发生了改动，供 reload 自愈写回。
+func sanitizeColabHealthBackends(backends map[string]ColabHealth) bool {
+	changed := false
+	for name, h := range backends {
+		if !h.CheckoutQuarantined || ValidCheckoutQuarantinePath(h.CheckoutPath) {
+			continue
+		}
+		h.CheckoutQuarantined = false
+		h.CheckoutPath = ""
+		h.CheckoutReason = ""
+		h.CheckoutSince = 0
+		if h.ConsecutiveFailures == 0 && h.CooldownUntil == 0 &&
+			strings.TrimSpace(h.LastError) == "" && h.UpdatedAt == 0 {
+			delete(backends, name)
+		} else {
+			backends[name] = h
+		}
+		changed = true
+	}
+	return changed
+}
+
+func persistSanitizedColabHealth(path string) {
+	if path == "" {
+		return
+	}
+	_ = updateJSON(path, &colabHealthFile{Version: 1, Backends: map[string]ColabHealth{}},
+		func(v any) error {
+			f := v.(*colabHealthFile)
+			if f.Backends == nil || !sanitizeColabHealthBackends(f.Backends) {
+				return errNoWrite
+			}
+			return nil
+		})
+}
+
 // DefaultColabLeasePath 返回 admin 发布的租约文件路径。
 // BRIDGE_COLAB_LEASE 可覆盖；空字符串表示不读文件（只信执行端自报）。
 func DefaultColabLeasePath() string {
@@ -278,6 +316,12 @@ func (s *ColabRuntimeState) reload() {
 		var f colabHealthFile
 		if readJSON(s.HealthPath, &f) == nil {
 			s.Health = f.Backends
+			if s.Health == nil {
+				s.Health = map[string]ColabHealth{}
+			}
+			if sanitizeColabHealthBackends(s.Health) {
+				persistSanitizedColabHealth(s.HealthPath)
+			}
 		}
 	}
 	if s.Control == nil {
@@ -658,6 +702,12 @@ func (m *Manager) colabAdmissionMem(c Candidate, now time.Time, sessionSlots boo
 		// 通用类别名（colab）上的候选可能实际落到具名租约（colab-a）：
 		// 合并真实租约的隔离字段；冷却在最终确定落点后单独检查。
 		mergeCheckoutQuarantine(&health, m.Colab.Health[lease.Backend])
+		if health.CheckoutQuarantined && !ValidCheckoutQuarantinePath(health.CheckoutPath) {
+			health.CheckoutQuarantined = false
+			health.CheckoutPath = ""
+			health.CheckoutReason = ""
+			health.CheckoutSince = 0
+		}
 	}
 	adm := ColabAdmission{Lease: lease, Drain: ctl, Health: health, RemainingS: -1}
 	var cooldownReason string
@@ -793,7 +843,7 @@ func (m *Manager) colabAdmissionMem(c Candidate, now time.Time, sessionSlots boo
 			shortDuration(ctl.DrainUntil-now.Unix())+" left）")
 	}
 
-	if health.CheckoutQuarantined {
+	if health.CheckoutQuarantined && ValidCheckoutQuarantinePath(health.CheckoutPath) {
 		reason := label + " checkout not ready"
 		if health.CheckoutPath != "" {
 			reason += ": " + health.CheckoutPath
@@ -913,6 +963,7 @@ func (s *ColabRuntimeState) NoteFailure(backend, reason string, now time.Time,
 			if f.Backends == nil {
 				f.Backends = map[string]ColabHealth{}
 			}
+			sanitizeColabHealthBackends(f.Backends)
 			h := f.Backends[backend]
 			h.ConsecutiveFailures++
 			h.LastError = strings.TrimSpace(reason)
@@ -944,7 +995,11 @@ func (s *ColabRuntimeState) NoteSuccess(backend string) error {
 			if f.Backends == nil {
 				f.Backends = map[string]ColabHealth{}
 			}
+			sanitized := sanitizeColabHealthBackends(f.Backends)
 			if _, ok := f.Backends[backend]; !ok {
+				if sanitized {
+					return nil
+				}
 				return errNoWrite
 			}
 			h := f.Backends[backend]

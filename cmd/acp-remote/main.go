@@ -460,18 +460,7 @@ func syncSkipDir(name string) bool {
 // 只拦明确的系统根：/、/tmp、/var/tmp、/home、/root 和用户家目录本身；
 // 家目录下的真实项目不受影响。
 func unsafeWorkspaceRoot(local string) bool {
-	clean := filepath.Clean(strings.TrimSpace(local))
-	if clean == "" || clean == "." {
-		return false
-	}
-	switch clean {
-	case "/", "/tmp", "/var/tmp", "/home", "/root", "/usr", "/etc", "/var":
-		return true
-	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" && clean == filepath.Clean(home) {
-		return true
-	}
-	return false
+	return sched.UnsafeWorkspaceRoot(local)
 }
 
 // localDirSize 统计待推送目录大小（排除 syncSkipDir）。
@@ -3097,15 +3086,25 @@ func (r *acpRunner) maybePushWorkspace(ctx context.Context, c workspaceSyncClien
 // 放置前 checkout 就绪门的“修复一次”也复用它：manifest 一致也可能缺
 // .git，只有真跑一次推送才能确认修不好。
 func (r *acpRunner) pushWorkspaceNow(ctx context.Context, c workspaceSyncClient, local *archive.WorkspaceManifest) error {
+	return r.pushWorkspaceNowFrom(ctx, c, r.cfg.localCwd, r.cfg.remoteCwd, local)
+}
+
+// pushWorkspaceNowFrom 以显式 local/remote 推送：checkout 门拿到的真实
+// session cwd 可能不同于进程 -cwd（后者常是 /tmp 占位符），修复重推必须
+// 推真实工作区，不能用占位目录。
+func (r *acpRunner) pushWorkspaceNowFrom(ctx context.Context, c workspaceSyncClient,
+	localCwd, remoteCwd string, local *archive.WorkspaceManifest) error {
+	localCwd = filepath.Clean(strings.TrimSpace(localCwd))
+	remoteCwd = filepath.Clean(strings.TrimSpace(remoteCwd))
 	if local == nil {
-		lman, err := buildLocalWorkspaceManifest(r.cfg.localCwd)
+		lman, err := buildLocalWorkspaceManifest(localCwd)
 		if err != nil {
 			return err
 		}
 		local = lman
 	}
 	// localDirSize 返回 bytes；-sync-max-mb 是 MB，必须换算后再比较。
-	sizeBytes, szErr := localDirSize(r.cfg.localCwd)
+	sizeBytes, szErr := localDirSize(localCwd)
 	var max int64
 	if r.f.syncMaxMB > 0 {
 		max = r.f.syncMaxMB << 20
@@ -3117,27 +3116,27 @@ func (r *acpRunner) pushWorkspaceNow(ctx context.Context, c workspaceSyncClient,
 	if szErr == nil {
 		sctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 		fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s WORKSPACE-SYNC-START local=%s remote=%s bytes=%d max=%d\n",
-			r.cfg.trace, r.cfg.localCwd, r.cfg.remoteCwd, sizeBytes, max)
-		_, szErr = c.PushDirStream(sctx, r.cfg.localCwd, r.cfg.remoteCwd, max)
+			r.cfg.trace, localCwd, remoteCwd, sizeBytes, max)
+		_, szErr = c.PushDirStream(sctx, localCwd, remoteCwd, max)
 		cancel()
 		if szErr != nil {
-			szErr = fmt.Errorf("预同步 %s -> %s 失败: %w", r.cfg.localCwd, r.cfg.remoteCwd, szErr)
+			szErr = fmt.Errorf("预同步 %s -> %s 失败: %w", localCwd, remoteCwd, szErr)
 		} else {
 			fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s WORKSPACE-SYNC-OK local=%s bytes=%d\n",
-				r.cfg.trace, r.cfg.localCwd, sizeBytes)
+				r.cfg.trace, localCwd, sizeBytes)
 		}
 	}
 	if szErr != nil {
 		return szErr
 	}
-	if err := publishWorkspaceManifest(ctx, c, r.cfg.remoteCwd, local); err != nil {
+	if err := publishWorkspaceManifest(ctx, c, remoteCwd, local); err != nil {
 		return err
 	}
-	if err := verifyRemoteWorkspace(ctx, c, r.cfg.remoteCwd, local); err != nil {
+	if err := verifyRemoteWorkspace(ctx, c, remoteCwd, local); err != nil {
 		return err
 	}
 	if r.f.verbose {
-		fmt.Fprintf(os.Stderr, "[acp-remote] workspace pushed -> %s (trace=%s)\n", r.cfg.remoteCwd, r.cfg.trace)
+		fmt.Fprintf(os.Stderr, "[acp-remote] workspace pushed -> %s (trace=%s)\n", remoteCwd, r.cfg.trace)
 	}
 	return nil
 }
@@ -3212,6 +3211,9 @@ const checkoutProbeScript = `dir=$1
 if [ ! -d "$dir" ]; then echo exists=0; exit 0; fi
 echo exists=1
 if [ -e "$dir/.git" ]; then echo gitdir=1; fi
+# 忽略 bridge/agent 自己写入的元数据；只有项目内容才算非空，避免把
+# 空工作区上发布过 manifest 误判成“已证实损坏”。
+if ls -A "$dir" 2>/dev/null | grep -v -E '^(\.pi|\.bridge-workspace-manifest\.json)$' | grep -q .; then echo entries=1; fi
 if git -C "$dir" rev-parse --verify HEAD >/dev/null 2>&1; then echo head=1; fi
 origin=$(git -C "$dir" config --local --get remote.origin.url 2>/dev/null)
 if [ -n "$origin" ]; then printf 'origin=%s\n' "$origin"; fi
@@ -3236,6 +3238,8 @@ func parseCheckoutProbe(out string) sched.CheckoutProbe {
 			p.Exists = v == "1"
 		case "gitdir":
 			p.GitDir = v == "1"
+		case "entries":
+			p.HasEntries = v == "1"
 		case "head":
 			p.HeadOK = v == "1"
 		case "origin":
@@ -3284,52 +3288,146 @@ func (r *acpRunner) checkoutOriginReachable(ctx context.Context, c workspaceSync
 	return err == nil && code == 0
 }
 
-// ensureCheckoutReady 是放置前门：就绪放行；未就绪先重推一次修复，仍坏
-// 则写隔离标记并返回 errCheckoutQuarantined。修复重推失败按普通推送失败
-// 返回（调用方阻断绑定并换端/终局）。
+// checkoutGateTargets 解析 checkout 门要检查的真实工作区：
+// 优先使用 codeg 在 session/new（或 load）里声明的 session cwd，并映射为
+// 远端路径；进程 -cwd 常是 /tmp 占位符，绝不能用它探测或隔离。拿不到
+// 可信路径（或落在 unsafe-root）就跳过本门并留日志，不 quarantine。
+func (r *acpRunner) checkoutGateTargets(fallbackRemote string) (string, string, bool) {
+	if r == nil || r.cfg == nil {
+		return "", "", false
+	}
+	session := ""
+	if cur := strings.TrimSpace(r.currentSessionCwd()); cur != "" {
+		session = filepath.Clean(cur)
+	}
+	local := session
+	if local == "" || local == "." {
+		local = filepath.Clean(strings.TrimSpace(r.cfg.localCwd))
+	}
+	if local == "" || local == "." {
+		r.logf("DISPATCH-CHECKOUT-SKIP trace=%s backend-path-missing reason=no-local-cwd", r.cfg.trace)
+		return "", "", false
+	}
+	if unsafeWorkspaceRoot(local) {
+		r.logf("DISPATCH-CHECKOUT-SKIP trace=%s local=%s reason=unsafe-root（不检查也不隔离）",
+			r.cfg.trace, local)
+		return "", "", false
+	}
+	remote := ""
+	switch {
+	case session != "" && r.cfg.fwd != nil:
+		remote, _ = r.cfg.fwd.Path(local)
+	case session != "" && r.cfg.rt != nil:
+		remote = pathmap.Map(local, r.cfg.rt.Config().PathMap)
+	case session != "":
+		remote = local
+	default:
+		remote = strings.TrimSpace(fallbackRemote)
+		if remote == "" && r.cfg.rt != nil {
+			remote = pathmap.Map(local, r.cfg.rt.Config().PathMap)
+		}
+	}
+	remote = strings.TrimSpace(remote)
+	if remote == "" || unsafeWorkspaceRoot(remote) || !sched.ValidCheckoutQuarantinePath(remote) {
+		r.logf("DISPATCH-CHECKOUT-SKIP trace=%s local=%s remote=%s reason=invalid-mapped-path（不检查也不隔离）",
+			r.cfg.trace, local, remote)
+		return "", "", false
+	}
+	return local, remote, true
+}
+
+// checkoutDamageReason 返回可进行重推/隔离的确证原因；空工作区或无法
+// 证实损坏时返回 ""，调用方降级放行。
+func checkoutDamageReason(p sched.CheckoutProbe) string {
+	reason := p.ConfirmedDamageReason()
+	if reason != "" && p.Detail != "" {
+		reason += ": " + p.Detail
+	}
+	return reason
+}
+
+// repairCheckout 做一次无条件重推（manifest 一致也可能缺 .git，不能只信
+// 清单）；用 gate 的真实 local/remote，避免推错占位目录。
+func (r *acpRunner) repairCheckout(ctx context.Context, c workspaceSyncClient, localCwd, remoteCwd string) error {
+	if unsafeWorkspaceRoot(localCwd) || !sched.ValidCheckoutQuarantinePath(remoteCwd) {
+		return nil
+	}
+	local, err := buildLocalWorkspaceManifest(localCwd)
+	if err != nil {
+		return err
+	}
+	if len(local.Manifest) == 0 {
+		return nil
+	}
+	if err := r.pushWorkspaceNowFrom(ctx, c, localCwd, remoteCwd, local); err != nil {
+		return fmt.Errorf("checkout 修复重推失败: %w", err)
+	}
+	return nil
+}
+
+// ensureCheckoutReady 是放置前门：就绪放行；空工作区/无法确证损坏降级放行
+// 并留日志（不写隔离）；只有正确路径且确证损坏才先重推一次修复，仍坏才
+// 写隔离标记并返回 errCheckoutQuarantined。修复重推失败按普通推送失败返回。
 func (r *acpRunner) ensureCheckoutReady(ctx context.Context, c workspaceSyncClient, backend, remoteCwd string) error {
-	probe := r.probeCheckout(ctx, c, remoteCwd)
-	if sched.DecideCheckoutRepair(probe, false) == sched.CheckoutAllow {
+	localCwd, gateRemote, ok := r.checkoutGateTargets(remoteCwd)
+	if !ok {
+		return nil
+	}
+	probe := r.probeCheckout(ctx, c, gateRemote)
+	if probe.Ready() {
 		r.clearCheckoutQuarantine(backend)
 		return nil
 	}
-	reason := probe.NotReadyReason()
-	if probe.Detail != "" {
-		reason += ": " + probe.Detail
+	if probe.EmptyWorkspace() {
+		r.clearCheckoutQuarantine(backend)
+		r.logf("DISPATCH-CHECKOUT-ALLOW-EMPTY trace=%s backend=%s path=%s（空工作区缺 .git，降级放行）",
+			r.cfg.trace, backend, gateRemote)
+		return nil
+	}
+	reason := checkoutDamageReason(probe)
+	if reason == "" {
+		r.logf("DISPATCH-CHECKOUT-SKIP trace=%s backend=%s path=%s reason=not-confirmed-damage（不隔离）",
+			r.cfg.trace, backend, gateRemote)
+		return nil
 	}
 	r.logf("DISPATCH-CHECKOUT-NOT-READY trace=%s backend=%s path=%s reason=%s",
-		r.cfg.trace, backend, remoteCwd, reason)
+		r.cfg.trace, backend, gateRemote, reason)
 
 	// 一次修复：无条件重推（manifest 一致也可能缺 .git，不能只信清单）。
-	if !unsafeWorkspaceRoot(r.cfg.localCwd) {
-		local, err := buildLocalWorkspaceManifest(r.cfg.localCwd)
-		if err != nil {
-			return err
-		}
-		if len(local.Manifest) > 0 {
-			if err := r.pushWorkspaceNow(ctx, c, local); err != nil {
-				return fmt.Errorf("checkout 修复重推失败: %w", err)
-			}
-		}
+	if err := r.repairCheckout(ctx, c, localCwd, gateRemote); err != nil {
+		return err
 	}
 
-	probe = r.probeCheckout(ctx, c, remoteCwd)
-	if sched.DecideCheckoutRepair(probe, true) == sched.CheckoutAllow {
+	probe = r.probeCheckout(ctx, c, gateRemote)
+	if probe.Ready() {
 		r.clearCheckoutQuarantine(backend)
 		return nil
 	}
-	reason = probe.NotReadyReason()
-	if probe.Detail != "" {
-		reason += ": " + probe.Detail
+	if probe.EmptyWorkspace() {
+		r.clearCheckoutQuarantine(backend)
+		r.logf("DISPATCH-CHECKOUT-ALLOW-EMPTY trace=%s backend=%s path=%s（修复后为空工作区，降级放行）",
+			r.cfg.trace, backend, gateRemote)
+		return nil
+	}
+	reason = checkoutDamageReason(probe)
+	if reason == "" {
+		r.logf("DISPATCH-CHECKOUT-SKIP trace=%s backend=%s path=%s reason=not-confirmed-damage（不隔离）",
+			r.cfg.trace, backend, gateRemote)
+		return nil
+	}
+	if !sched.ValidCheckoutQuarantinePath(gateRemote) {
+		r.logf("DISPATCH-CHECKOUT-SKIP trace=%s backend=%s path=%s reason=unsafe-path（不隔离）",
+			r.cfg.trace, backend, gateRemote)
+		return nil
 	}
 	if st := r.colabState(); st != nil {
-		if err := st.QuarantineCheckout(backend, remoteCwd, reason, time.Now()); err != nil {
+		if err := st.QuarantineCheckout(backend, gateRemote, reason, time.Now()); err != nil {
 			r.logf("DISPATCH-CHECKOUT-QUARANTINE-WRITE-ERR trace=%s backend=%s err=%v",
 				r.cfg.trace, backend, err)
 		}
 	}
 	r.logf("DISPATCH-CHECKOUT-QUARANTINE trace=%s backend=%s path=%s reason=%s",
-		r.cfg.trace, backend, remoteCwd, reason)
+		r.cfg.trace, backend, gateRemote, reason)
 	return fmt.Errorf("%w: %s", errCheckoutQuarantined, reason)
 }
 
