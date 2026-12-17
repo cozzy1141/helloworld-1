@@ -242,6 +242,13 @@ type AdmissionLedger struct {
 	sampleErr   string
 	fallback    int
 
+	// 校准日志抑制（由 mu 保护）：同一状态只打首条 + 一条计数汇总，
+	// 状态变化时恢复完整日志并带出此前 suppressed 次数。
+	lastCalLogKey    string
+	lastCalLogAt     time.Time
+	calLogSuppressed int
+	calLogSummary    bool
+
 	// Path 为空时的进程内令牌/预留状态（测试/单进程调用）。
 	stateMu   sync.Mutex
 	memState  ledgerFile
@@ -289,6 +296,10 @@ func (l *AdmissionLedger) SetPolicy(p PlateauPolicy) {
 func (l *AdmissionLedger) Refresh(usage LocalUsage, now time.Time) LedgerSnapshot {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if now.IsZero() {
+		// 零时间戳会让 lastRefresh 永远保持零值，节流形同虚设。
+		now = l.now()
+	}
 	p := l.Policy
 	calibrate := l.lastRefresh.IsZero() || now.Sub(l.lastRefresh) >= p.calibrateEvery()
 	if calibrate {
@@ -409,10 +420,60 @@ func (l *AdmissionLedger) calibrateFields(usage LocalUsage, s LedgerSnapshot, no
 	}
 }
 
+// calibrateLogKey 是“同一状态”的判定键：只取稳定语义字段，不含
+// mem_available_mb/at 这类每轮都会变的数值，否则抑制永远不生效。
+func (l *AdmissionLedger) calibrateLogKey(usage LocalUsage, s LedgerSnapshot) string {
+	sourceStatus, sourceErr := adapterSourceStatus(usage)
+	memStatus, memErr := memSourceStatus(usage)
+	return fmt.Sprintf("%s|%s|%s|%s|%s|%s|%d|%d|%d|%d|%d",
+		sourceStatus, sourceErr, memStatus, memErr, l.sampleErr, usage.ScanFilter,
+		s.Adapters, s.PlateauN, s.TotalMB, s.Fallback, int(l.Policy.calibrateEvery().Seconds()))
+}
+
+// logCalibrateSummary 每个未变化状态最多打一条，保留错误原文与计数，
+// 避免“抑制”变成彻底静音。
+func (l *AdmissionLedger) logCalibrateSummary(now time.Time, usage LocalUsage, s LedgerSnapshot) {
+	sourceStatus, sourceErr := adapterSourceStatus(usage)
+	memStatus, _ := memSourceStatus(usage)
+	fields := []any{
+		"event", "sched_admission_calibrate", "summary", true,
+		"suppressed", l.calLogSuppressed, "since", l.lastCalLogAt.Unix(),
+		"source", "proc", "source_status", sourceStatus, "source_err", sourceErr,
+		"scan_filter", usage.ScanFilter,
+		"adapters", s.Adapters, "plateau_adapters", s.PlateauN,
+		"ledger_mb", s.TotalMB, "sample_failures", s.Fallback,
+		"sample_err", l.sampleErr, "mem_status", memStatus,
+		"interval_s", int(l.Policy.calibrateEvery().Seconds()), "at", now.Unix(),
+	}
+	msg := "sched admission ledger calibration unchanged"
+	if sourceStatus != "ok" || s.Fallback > 0 {
+		l.logger().Warn(msg, fields...)
+		return
+	}
+	l.logger().Info(msg, fields...)
+}
+
 func (l *AdmissionLedger) logCalibrate(now time.Time, usage LocalUsage) {
 	s := l.snapshotLocked(now, true)
 	sourceStatus, _ := adapterSourceStatus(usage)
+	key := l.calibrateLogKey(usage, s)
+	if key == l.lastCalLogKey {
+		l.calLogSuppressed++
+		if !l.calLogSummary && now.Sub(l.lastCalLogAt) >= l.Policy.calibrateEvery() {
+			l.calLogSummary = true
+			l.logCalibrateSummary(now, usage, s)
+		}
+		return
+	}
+	suppressed := l.calLogSuppressed
+	l.lastCalLogKey = key
+	l.lastCalLogAt = now
+	l.calLogSuppressed = 0
+	l.calLogSummary = false
 	fields := l.calibrateFields(usage, s, now)
+	if suppressed > 0 {
+		fields = append(fields, "suppressed", suppressed)
+	}
 	if sourceStatus == "no_data" {
 		l.logger().Warn("sched admission ledger calibration source unavailable",
 			append([]any{"fallback", "no_data"}, fields...)...)

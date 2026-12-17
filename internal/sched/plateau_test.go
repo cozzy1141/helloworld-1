@@ -507,3 +507,57 @@ func TestPlateauCalibrationFailLoudSourceStatus(t *testing.T) {
 		t.Fatalf("缺少 mem_status=no_data 日志: %s", buf.String())
 	}
 }
+
+// 同状态重复校准只保留首条 + 一条计数汇总；状态变化必须重新打。
+func TestPlateauCalibrationLogSuppressesRepeatedState(t *testing.T) {
+	p := plateauTestPolicy()
+	logger, buf := captureLogger()
+	l := NewAdmissionLedger("", p)
+	l.Logger = logger
+	now := time.Unix(1_800_000_000, 0)
+	usage := ledgerUsage(2000, AdapterProc{PID: 1, StartTicks: 1, AgeS: 10, RSSMB: 90})
+
+	for i := 0; i < 100; i++ {
+		l.Status(usage, 150, now.Add(time.Duration(i)*p.calibrateEvery()))
+	}
+	if got := strings.Count(buf.String(), `"event":"sched_admission_calibrate"`); got > 2 {
+		t.Fatalf("同状态重复 100 次应 ≤2 行校准日志，实际 %d 行:\n%s", got, buf.String())
+	}
+	before := strings.Count(buf.String(), `"event":"sched_admission_calibrate"`)
+
+	changed := ledgerUsage(2000, AdapterProc{PID: 1, StartTicks: 1, AgeS: 10, RSSMB: 140})
+	l.Status(changed, 150, now.Add(100*p.calibrateEvery()))
+	after := strings.Count(buf.String(), `"event":"sched_admission_calibrate"`)
+	if after <= before {
+		t.Fatalf("状态变化必须再打日志: before=%d after=%d\n%s", before, after, buf.String())
+	}
+}
+
+// 错误首条不能吞；同错误重复时最多一条汇总，且汇总仍带错误原文。
+func TestPlateauCalibrationErrorSummaryNotSwallowed(t *testing.T) {
+	p := plateauTestPolicy()
+	logger, buf := captureLogger()
+	l := NewAdmissionLedger("", p)
+	l.Logger = logger
+	now := time.Unix(1_800_000_000, 0)
+	broken := ledgerUsage(2000, AdapterProc{PID: 1, StartTicks: 1, AgeS: 16})
+	broken.ScanFailed = true
+	broken.ScanErr = "read /proc: permission denied"
+
+	for i := 0; i < 100; i++ {
+		l.Status(broken, 150, now.Add(time.Duration(i)*p.calibrateEvery()))
+	}
+	if !strings.Contains(buf.String(), `"source_status":"error"`) ||
+		!strings.Contains(buf.String(), `"source_err":"read /proc: permission denied"`) {
+		t.Fatalf("错误首条被吞:\n%s", buf.String())
+	}
+	if got := strings.Count(buf.String(), `"source_status":"error"`); got > 2 {
+		t.Fatalf("同错误重复 100 次应 ≤2 行，实际 %d 行:\n%s", got, buf.String())
+	}
+	before := strings.Count(buf.String(), `"event":"sched_admission_calibrate"`)
+	good := ledgerUsage(2000, AdapterProc{PID: 1, StartTicks: 1, AgeS: 10, RSSMB: 90})
+	l.Status(good, 150, now.Add(100*p.calibrateEvery()))
+	if after := strings.Count(buf.String(), `"event":"sched_admission_calibrate"`); after <= before {
+		t.Fatalf("错误恢复必须再打日志: before=%d after=%d\n%s", before, after, buf.String())
+	}
+}
