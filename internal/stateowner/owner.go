@@ -12,8 +12,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -22,8 +24,12 @@ import (
 )
 
 const (
-	SocketEnv = "BRIDGE_DB_SOCKET"
-	relayPath = "/v1/relay"
+	SocketEnv        = "BRIDGE_DB_SOCKET"
+	relayPath        = "/v1/relay"
+	deployCanaryPath = "/v1/deploy-canary"
+	maxCanaryBody    = 64 << 10
+	maxCanaryReply   = 1 << 20
+	maxCanaryList    = 8 << 20
 )
 
 // Serve runs the database owner until ctx is canceled. It accepts one trusted
@@ -111,7 +117,18 @@ func (h *ownerHandler) publish(ctx context.Context, in bridgedb.RelaySnapshot) (
 
 func (h *ownerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if r.URL.Path != relayPath || r.URL.RawQuery != "" {
+	switch r.URL.Path {
+	case relayPath:
+		h.serveRelay(w, r)
+	case deployCanaryPath:
+		h.serveDeployCanary(w, r)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (h *ownerHandler) serveRelay(w http.ResponseWriter, r *http.Request) {
+	if r.URL.RawQuery != "" {
 		http.NotFound(w, r)
 		return
 	}
@@ -156,6 +173,91 @@ func (h *ownerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Allow", "GET, PUT")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
+}
+
+func (h *ownerHandler) recordCanary(ctx context.Context, in bridgedb.DeployCanaryResult) (bridgedb.DeployCanaryResult, error) {
+	select {
+	case h.writer <- struct{}{}:
+		defer func() { <-h.writer }()
+	case <-ctx.Done():
+		return bridgedb.DeployCanaryResult{}, ctx.Err()
+	}
+	return h.store.RecordDeployCanaryResult(ctx, in)
+}
+
+func (h *ownerHandler) serveDeployCanary(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		values, err := url.ParseQuery(r.URL.RawQuery)
+		if err != nil {
+			http.Error(w, "invalid query", http.StatusBadRequest)
+			return
+		}
+		limit := 20
+		for key := range values {
+			if key != "limit" {
+				http.Error(w, "unknown query parameter", http.StatusBadRequest)
+				return
+			}
+		}
+		if raw := values.Get("limit"); raw != "" {
+			limit, err = strconv.Atoi(raw)
+			if err != nil || limit < 1 || limit > 200 {
+				http.Error(w, "limit must be 1..200", http.StatusBadRequest)
+				return
+			}
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		defer cancel()
+		items, err := h.store.ListDeployCanaryResults(ctx, limit)
+		if err != nil {
+			http.Error(w, "deploy canary read unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if items == nil {
+			items = []bridgedb.DeployCanaryResult{}
+		}
+		writeJSON(w, canaryListResult{Results: items})
+	case http.MethodPost:
+		if r.URL.RawQuery != "" {
+			http.Error(w, "unexpected query", http.StatusBadRequest)
+			return
+		}
+		if r.Header.Get("Content-Type") != "application/json" {
+			http.Error(w, "expected application/json", http.StatusUnsupportedMediaType)
+			return
+		}
+		var in bridgedb.DeployCanaryResult
+		if err := decodeJSON(http.MaxBytesReader(w, r.Body, maxCanaryBody), &in); err != nil {
+			code := http.StatusBadRequest
+			var size *http.MaxBytesError
+			if errors.As(err, &size) {
+				code = http.StatusRequestEntityTooLarge
+			}
+			http.Error(w, "invalid deploy canary request", code)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		defer cancel()
+		out, err := h.recordCanary(ctx, in)
+		switch {
+		case errors.Is(err, bridgedb.ErrInvalid):
+			http.Error(w, "invalid deploy canary result", http.StatusBadRequest)
+		case errors.Is(err, bridgedb.ErrConflict):
+			http.Error(w, "deploy canary run_id conflict", http.StatusConflict)
+		case err != nil:
+			http.Error(w, "deploy canary write unavailable", http.StatusServiceUnavailable)
+		default:
+			writeJSON(w, out)
+		}
+	default:
+		w.Header().Set("Allow", "GET, POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+type canaryListResult struct {
+	Results []bridgedb.DeployCanaryResult `json:"results"`
 }
 
 func decodeJSON(r io.Reader, dst any) error {
@@ -203,7 +305,7 @@ func NewClient(socket string) *Client {
 
 func (c *Client) ReadRelay(ctx context.Context) (bridgedb.RelayObservation, error) {
 	var result bridgedb.RelayObservation
-	err := c.call(ctx, http.MethodGet, nil, &result)
+	err := c.call(ctx, http.MethodGet, relayPath, nil, &result, bridgedb.MaxRelaySnapshotBytes)
 	if err == nil && (result.ObservedAtMS <= 0 || result.Groups == nil || result.Revision <= 0) {
 		err = errors.New("state owner: invalid relay observation")
 	}
@@ -212,26 +314,59 @@ func (c *Client) ReadRelay(ctx context.Context) (bridgedb.RelayObservation, erro
 
 func (c *Client) PublishRelay(ctx context.Context, in bridgedb.RelaySnapshot) (int64, error) {
 	var result publishResult
-	err := c.call(ctx, http.MethodPut, &in, &result)
+	err := c.call(ctx, http.MethodPut, relayPath, &in, &result, bridgedb.MaxRelaySnapshotBytes)
 	if err == nil && result.Revision <= 0 {
 		err = errors.New("state owner: missing relay write acknowledgement")
 	}
 	return result.Revision, err
 }
 
-func (c *Client) call(ctx context.Context, method string, in *bridgedb.RelaySnapshot, out any) error {
+// RecordDeployCanary writes one deploy canary result through the single-writer
+// owner. The owner validates verdict consistency and is idempotent by run_id.
+func (c *Client) RecordDeployCanary(ctx context.Context, in bridgedb.DeployCanaryResult) (bridgedb.DeployCanaryResult, error) {
+	var out bridgedb.DeployCanaryResult
+	err := c.call(ctx, http.MethodPost, deployCanaryPath, &in, &out, maxCanaryReply)
+	if err == nil && out.RunID == "" {
+		err = errors.New("state owner: missing deploy canary acknowledgement")
+	}
+	return out, err
+}
+
+// ListDeployCanary reads recent deploy canary results from the owner.
+func (c *Client) ListDeployCanary(ctx context.Context, limit int) ([]bridgedb.DeployCanaryResult, error) {
+	if limit < 0 || limit > 200 {
+		return nil, bridgedb.ErrInvalid
+	}
+	path := deployCanaryPath
+	if limit > 0 {
+		path += "?limit=" + strconv.Itoa(limit)
+	}
+	var envelope canaryListResult
+	if err := c.call(ctx, http.MethodGet, path, nil, &envelope, maxCanaryList); err != nil {
+		return nil, err
+	}
+	if envelope.Results == nil {
+		envelope.Results = []bridgedb.DeployCanaryResult{}
+	}
+	return envelope.Results, nil
+}
+
+func (c *Client) call(ctx context.Context, method, path string, in, out any, maxResponse int64) error {
 	var body io.Reader
 	if in != nil {
 		raw, err := json.Marshal(in)
 		if err != nil {
 			return err
 		}
-		if len(raw) > bridgedb.MaxRelaySnapshotBytes {
+		if len(raw) > maxCanaryBody && path == deployCanaryPath {
+			return bridgedb.ErrInvalid
+		}
+		if len(raw) > bridgedb.MaxRelaySnapshotBytes && path == relayPath {
 			return bridgedb.ErrInvalid
 		}
 		body = bytes.NewReader(raw)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, "http://state-owner"+relayPath, body)
+	req, err := http.NewRequestWithContext(ctx, method, "http://state-owner"+path, body)
 	if err != nil {
 		return err
 	}
@@ -245,11 +380,14 @@ func (c *Client) call(ctx context.Context, method string, in *bridgedb.RelaySnap
 	defer resp.Body.Close()
 	switch resp.StatusCode {
 	case http.StatusOK:
-		raw, err := io.ReadAll(io.LimitReader(resp.Body, bridgedb.MaxRelaySnapshotBytes+1))
+		if maxResponse <= 0 {
+			maxResponse = bridgedb.MaxRelaySnapshotBytes
+		}
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
 		if err != nil {
 			return err
 		}
-		if len(raw) > bridgedb.MaxRelaySnapshotBytes {
+		if int64(len(raw)) > maxResponse {
 			return errors.New("state owner: oversized response")
 		}
 		return decodeJSON(bytes.NewReader(raw), out)
