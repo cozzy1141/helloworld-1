@@ -22,7 +22,7 @@ REGRESS_ENV := $(TEST_ENV) RELAY_PORT=$(RELAY_PORT) BACKEND_PORT=$(BACKEND_PORT)
 	lint vuln dist specs sec-check test-lane-notify test-lane-image test-control-image test-transcript-retention \
 	test-session-backups-retention test-mcp-relay-override test-provider-status-retention test-disk-memory-governance \
 	test-disk-memory-audit \
-	test-relay-streamdrop-backtest test-wip-checkpoint \
+	test-relay-streamdrop-backtest test-wip-checkpoint test-live-shape-gate \
 	windows-dist
 
 all: build
@@ -52,6 +52,11 @@ test-lane-notify:
 test-wip-checkpoint:
 	python3 scripts/validate-wip-checkpoint-template.py docs/executor-guides/wip-checkpoint-template.md
 	python3 tests/test_wip_checkpoint_template.py
+
+# 现网形态门模板校验（必填段齐全 + 未标注 UNKNOWN 零容忍）。
+test-live-shape-gate:
+	python3 scripts/validate-live-shape-gate-template.py docs/executor-guides/live-shape-gate-template.md
+	python3 tests/test_live_shape_gate_template.py
 
 # 转录保留治理：活跃不碰/双判稳定/过期 gzip/dry-run 零写/配置回退（docs/transcript-retention.md）。
 test-transcript-retention:

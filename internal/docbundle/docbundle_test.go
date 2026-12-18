@@ -166,6 +166,7 @@ func TestRepositoryGuideBundle(t *testing.T) {
 	for _, want := range []string{
 		DefaultPrefix + "/README.md",
 		DefaultPrefix + "/execution-path-template.md",
+		DefaultPrefix + "/live-shape-gate-template.md",
 		DefaultPrefix + "/wip-checkpoint-template.md",
 		DefaultPrefix + "/executor-docs-on-lease.md",
 	} {
