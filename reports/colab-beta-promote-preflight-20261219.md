@@ -238,8 +238,8 @@ beta 无 main 独有内容，所有改动已合入且有测试证据。作废会
 | autostart 真实入口 | `python3 harness/kaggle_autostart.py --dry-run --json` | rc=0；`"action": "would_launch"`（沙箱无 controller，预期） |
 | 五槽仿真（短窗粗 tick） | `python3 harness/kaggle_stagger_sim.py --hours 24 --tick-s 300 --slots 5 --queue-h 5 --json` | rc=1；`min_online/no_same_tick/push_gap/4h/same_tick` 均 true，`phase_cycle=false`（300s tick 量化误差，非验收口径） |
 | 接班流水线（短窗） | `python3 scripts/kaggle_pipeline_backtest_20261218.py --hours 24 --tick-s 300 --json` | rc=1；`measured_h=0`（24h 等于默认 warmup 24h），非验收口径 |
-| 五槽仿真 72h 全量 | `python3 harness/kaggle_stagger_sim.py --hours 72 --json` | 默认 tick 下 300s 超时未出结果；pytest 的 72h 仿真用例已通过（含在上述 164） |
-| 接班流水线 72h 全量 | `python3 scripts/kaggle_pipeline_backtest_20261218.py --hours 72 --json` | 见结算前更新（后台运行） |
+| 五槽仿真 72h 全量 | `python3 harness/kaggle_stagger_sim.py --hours 72 --json` | `ok=true`，7/7 checks（`min_online`、`no_same_tick_batch_push`、`push_gap_floor`、`submit_at_most_one_per_4h`、`same_tick_replacement_at_most_one`、`phase_cycle`、`phase_gap`）全 true；`max_pushes_in_rolling_4h=1`、`max_same_tick_slot_replacements=0`、`min_push_gap_s=14400` |
+| 接班流水线 72h 全量 | `python3 scripts/kaggle_pipeline_backtest_20261218.py --hours 72 --json` | `ok=true`，9/9 checks 全 true（`measured_h=48`、`tick_s=300`、`min_online=2` 为脚本默认，非生产口径） |
 
 说明：短窗粗 tick 的 rc=1 是因为参数不是验收口径，不是产品回归；验收以
 72h 默认 tick 或 pytest 仿真用例为准。okx provisioning 的真实网络克隆路径
@@ -251,7 +251,7 @@ beta 无 main 独有内容，所有改动已合入且有测试证据。作废会
 
 1. 任务背景的 beta 头（`7a203a2`）已过时，在飞合并会继续移动 beta 头；
    提升必须以当次 `ls-remote` 为准，勿按旧 SHA 操作。
-2. 默认 tick 的 72h 仿真 CLI 运行时间较长（>5 分钟），CI/人工验收需留足
-   超时；不是功能缺陷。
+2. 默认 tick 的 72h 仿真 CLI 本次约 14 分钟、接班流水线约 5 分钟，CI/人工
+   验收需留足超时；不是功能缺陷。
 3. 短窗粗 tick 仿真会因相位量化返回 rc=1，建议验收脚本只认 72h 默认口径，
    避免误判。
