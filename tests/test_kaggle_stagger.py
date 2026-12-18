@@ -240,6 +240,54 @@ def test_desync_drain_makes_reconcile_retire_session_free_slot(tmp_path):
     assert not busy.get("stagger_desync_at")
 
 
+def test_proactive_reclaim_defers_drain_below_online_floor_until_successor_ready(
+    tmp_path,
+):
+    """5 槽账号在线=3 时，11h 主动排空不得退休前代制造缺口（旧行为 min=2）。
+
+    在线=4 时才允许回收一个旧租约，且回收后仍保持 3 个 ACTIVE。
+    """
+    acct = base.make_account(tmp_path, max_concurrent=5)
+    ctrl, _, _ = base.make_ctrl(
+        tmp_path,
+        [acct],
+        session_count=lambda rec: 0,
+        proactive_reclaim=True,
+    )
+    ctrl.cfg.provisioning = False
+    ctrl.cfg.stagger_desync = False
+    recs = [
+        base._active_lease_in_slot(ctrl, slot, started=T0)
+        for slot in range(3)
+    ]
+    at_drain = int(T0 + 11 * 3600 + 60)
+    ctrl.reconcile(now=at_drain)
+    for rec in recs:
+        row = ctrl.store.get(rec["id"])
+        assert row["status"] == kl.LEASE_ACTIVE, "在线=3 时不得提前回收"
+        assert not row.get("draining"), "在线=3 时不得进入 draining"
+
+    # successor 就绪（第 4 个 ACTIVE）后，旧口径恢复：只回收一个，仍保持 3 在线。
+    successor = base._active_lease_in_slot(
+        ctrl, 3, started=at_drain - 6 * 3600
+    )
+    ctrl.reconcile(now=at_drain + 60)
+    rows = [ctrl.store.get(r["id"]) for r in recs]
+    stopped = [r for r in rows if r["status"] == kl.LEASE_STOPPED]
+    assert len(stopped) == 1, "在线=4 时仅允许回收一个旧租约"
+    assert stopped[0]["reclaim_reason"] == "drained"
+    assert sum(1 for r in rows if r["status"] == kl.LEASE_ACTIVE) == 2
+    assert ctrl.store.get(successor["id"])["status"] == kl.LEASE_ACTIVE
+    assert (
+        sum(
+            1
+            for r in ctrl.store.all()
+            if r["account"] == acct.slug and r["status"] == kl.LEASE_ACTIVE
+        )
+        == 3
+    )
+
+
 # ── 4. queue_est = 滚动 p50 ─────────────────────────────────────────────
 
 

@@ -2463,6 +2463,7 @@ class KaggleLeaseController:
             bool(getattr(self.cfg, "proactive_reclaim", False))
             and now >= _as_float(rec.get("drain_at"))
             and not rec.get("skip_drain")
+            and self._proactive_reclaim_keeps_online(account)
         ):
             if not rec.get("draining"):
                 rec["draining"] = True
@@ -2479,6 +2480,29 @@ class KaggleLeaseController:
                 self._retire(rec, "drained", now, lost=False)
                 return
         self.store.upsert(rec)
+
+    def _proactive_reclaim_keeps_online(self, account: KaggleAccount) -> bool:
+        """主动排空不得把仍有 shaping 容量的账号打到 ``min_online`` 以下。
+
+        4h push gap + 滚动 4h 提交上限下，5 槽账号稳态恰好 3 个在线。旧口径在
+        ``drain_at``（激活后 11h）就回收前代，会制造 1h 在线缺口（min=2）；此时
+        应保留前代直到 successor 接班或 ``expires_at`` 自然到期。容量本身不足
+        ``DEFAULT_ONLINE_TARGET`` 的账号（如 1/2 槽回归夹具）不套用该下限。
+        """
+        if not bool(getattr(self.cfg, "stagger_enabled", DEFAULT_STAGGER_ENABLED)):
+            return True
+        floor = int(DEFAULT_ONLINE_TARGET)
+        capacity = _as_int(getattr(account, "max_concurrent", 0), 0)
+        if capacity < floor:
+            return True
+        active = sum(
+            1
+            for row in self.store.all()
+            if row.get("account") == account.slug
+            and row.get("status") == LEASE_ACTIVE
+            and not row.get("lost_reason")
+        )
+        return active > floor
 
     # —— 接班 ——
 

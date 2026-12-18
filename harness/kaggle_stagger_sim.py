@@ -455,6 +455,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="冷启动整批（显式 override，仅用于对照；正常运行应保持关闭）",
     )
+    p.add_argument(
+        "--proactive-reclaim",
+        action="store_true",
+        help="开启 proactive_reclaim（11h 主动排空；默认关闭，仅用于验证冲突场景）",
+    )
     p.add_argument("--json", action="store_true", help="只输出 JSON 摘要")
     p.add_argument("--workdir", default="", help="保留工作目录（默认临时目录自动清理）")
     args = p.parse_args(argv)
@@ -475,6 +480,7 @@ def main(argv: list[str] | None = None) -> int:
         legacy=args.legacy,
         cold_start_batch=args.cold_start_batch,
         tick_s=sim_tick,
+        proactive_reclaim=args.proactive_reclaim,
     )
     end = start_ts + args.hours * 3600.0
     measure_start = start_ts + args.warmup_h * 3600.0
@@ -511,6 +517,7 @@ def main(argv: list[str] | None = None) -> int:
         "busy_ratio": args.busy_ratio,
         "legacy": bool(args.legacy),
         "cold_start_batch": bool(args.cold_start_batch),
+        "proactive_reclaim": bool(args.proactive_reclaim),
     }
     if args.json:
         print(json.dumps(summary, ensure_ascii=False, indent=2))
