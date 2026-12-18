@@ -56,6 +56,15 @@ func TestPickRemoteRejectsAgentWithoutCapability(t *testing.T) {
 	}
 }
 
+func TestHasPiCredEnv(t *testing.T) {
+	if !hasPiCredEnv([]string{"PI_CRED_KEY_85F73AE7AC428A2E=value"}) {
+		t.Fatal("PI_CRED_KEY_* must be recognized as a pi cred env")
+	}
+	if hasPiCredEnv([]string{"HOME=/tmp"}) {
+		t.Fatal("HOME is not a pi cred env")
+	}
+}
+
 func TestRenderEnvFileEscapesAndRejectsInjection(t *testing.T) {
 	if !hasSecretEnv([]string{"ANTHROPIC_AUTH_TOKEN=sk-x"}) {
 		t.Fatal("ANTHROPIC_AUTH_TOKEN 应判定为敏感")

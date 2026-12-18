@@ -112,6 +112,7 @@ func buildSchedCandidates(ctx context.Context, rt *router.Router, agent string, 
 			LeaseStatus:    h.LeaseStatus,
 			LeaseExpiresAt: h.LeaseExpiresAt,
 			Tier:           tiers[row.Backend.Name],
+			RuntimeTier:    sched.RuntimeTierOfKind(row.Backend.Kind, h.RuntimeKind),
 			Accelerator:    h.Accelerator,
 		}
 		// 热轮转排空标志只存在租约文件里，执行端自报没有：按 backend 名 +

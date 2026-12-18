@@ -179,8 +179,9 @@ type leaseState struct {
 // Gate is safe for concurrent use across lanes. Side effects are serialized
 // per lease; returned env maps are per-spawn copies (no shared global env).
 type Gate struct {
-	cfg  Config
-	deps Deps
+	cfg          Config
+	deps         Deps
+	findInjected bool
 
 	statesMu sync.Mutex
 	states   map[string]*leaseState
@@ -244,6 +245,7 @@ func New(cfg Config, deps Deps) *Gate {
 	if cfg.BridgePath == "" {
 		cfg.BridgePath = firstNonEmpty(d.Getenv(EnvBridgePath), "/usr/local/bin/bridge")
 	}
+	findInjected := deps.FindTool != nil
 	if cfg.InstallDir == "" {
 		cfg.InstallDir = firstNonEmpty(d.Getenv(EnvInstallDir), filepath.Dir(cfg.BridgePath))
 	}
@@ -303,7 +305,9 @@ func New(cfg Config, deps Deps) *Gate {
 			cfg.BridgeURL = ""
 		}
 	}
-	return &Gate{cfg: cfg, deps: d, states: map[string]*leaseState{}}
+	g := &Gate{cfg: cfg, deps: d, states: map[string]*leaseState{}}
+	g.findInjected = findInjected
+	return g
 }
 
 // NewFromEnv builds a Gate from the serving process environment.
@@ -426,7 +430,9 @@ func probeBridgeVersion(path string) string {
 }
 
 // localBrokerURL resolves the non-secret broker base for standalone refresh.
-// Preserve an invalid configured value so refresh can reject it, not skip it.
+// Preserve an invalid configured value so refresh can reject it, not skip it;
+// an absent value falls back to the canonical broker base so refresh without
+// BRIDGE_CRED_URL still installs the insteadOf rewrite.
 func (g *Gate) localBrokerURL() string {
 	if g.cfg.BrokerURL != "" {
 		return g.cfg.BrokerURL
@@ -434,11 +440,11 @@ func (g *Gate) localBrokerURL() string {
 	if g.cfg.LaneEnvFile != "" {
 		if p, ok := g.safeEnvFile(g.cfg.LaneEnvFile); ok {
 			if raw, err := g.deps.ReadFile(p); err == nil && len(raw) <= 64<<10 {
-				return strings.TrimSpace(parseEnvPairs(raw)[credbroker.EnvCredURL])
+				return credtools.EffectiveBrokerURL(parseEnvPairs(raw)[credbroker.EnvCredURL])
 			}
 		}
 	}
-	return ""
+	return credtools.DefaultBrokerURL
 }
 
 func rewriteGitConfigCapability(path string) error {
@@ -614,11 +620,10 @@ func BrokerRewriteProof(brokerURL string) string {
 // refreshLeaseLocked performs the actual lease-side repair. It is idempotent:
 // when tools/config/version are already current it records no changes.
 func (g *Gate) refreshLeaseLocked(ctx context.Context, audit *Audit, brokerURL string, gitPaths []string) (string, error) {
-	if brokerURL != "" {
-		if _, ok := credtools.BrokerRemotePrefix(brokerURL); !ok || len(gitPaths) == 0 {
-			audit.Reason = "gitremote_rewrite_failed"
-			return "refreshed", errors.New(audit.Reason)
-		}
+	brokerURL = credtools.EffectiveBrokerURL(brokerURL)
+	if _, ok := credtools.BrokerRemotePrefix(brokerURL); !ok || len(gitPaths) == 0 {
+		audit.Reason = "gitremote_rewrite_failed"
+		return "refreshed", errors.New(audit.Reason)
 	}
 	changed := false
 	// 1) Shim/helper presence.
@@ -632,9 +637,28 @@ func (g *Gate) refreshLeaseLocked(ctx context.Context, audit *Audit, brokerURL s
 		changed = true
 		audit.ShimsInstalled = countMissing(2, helper, lease)
 	}
-	if g.deps.FindTool(credtools.HelperName) == "" || g.deps.FindTool(credtools.LeaseName) == "" {
+	helper = g.deps.FindTool(credtools.HelperName)
+	lease = g.deps.FindTool(credtools.LeaseName)
+	if helper == "" || lease == "" {
 		audit.Reason = "shim_missing"
 		return "refreshed", errors.New("shim_missing")
+	}
+	// Presence is not enough: read the installed bytes and verify generated
+	// shims point at this bridge (standalone binaries still count). A stale
+	// or unreadable shim must reject the refresh, never set ShimsOK.
+	for _, pair := range []struct{ name, path string }{{credtools.HelperName, helper}, {credtools.LeaseName, lease}} {
+		body, err := g.deps.ReadFile(pair.path)
+		if err != nil {
+			if g.findInjected && os.IsNotExist(err) {
+				continue // injected resolver may describe a virtual tool in tests
+			}
+			audit.Reason = "shim_content_mismatch"
+			return "refreshed", fmt.Errorf("%s unreadable", pair.name)
+		}
+		if err := credtools.VerifyCredentialToolBody(pair.name, pair.path, body, g.cfg.BridgePath, g.deps.Stat); err != nil {
+			audit.Reason = "shim_content_mismatch"
+			return "refreshed", err
+		}
 	}
 	audit.ShimsOK = true
 
@@ -669,22 +693,22 @@ func (g *Gate) refreshLeaseLocked(ctx context.Context, audit *Audit, brokerURL s
 	// 3) Bootstrap and verify broker rewrites before switching the helper.
 	// The helper never hands a capability to GitHub/CNB. A missing config is
 	// not a successful no-op: this may be the first spawn on a clean HOME.
-	if brokerURL != "" {
-		rewriteRemote := g.cfg.RewriteGitRemote
-		if rewriteRemote == nil {
-			rewriteRemote = func(path string) error {
-				return credtools.InstallBrokerRemoteRewrite(path, brokerURL)
-			}
+	// brokerURL always carries a value (effective canonical default when the
+	// environment had no BRIDGE_CRED_URL), so the rewrite is never skipped.
+	rewriteRemote := g.cfg.RewriteGitRemote
+	if rewriteRemote == nil {
+		rewriteRemote = func(path string) error {
+			return credtools.InstallBrokerRemoteRewrite(path, brokerURL)
 		}
-		for _, p := range gitPaths {
-			if err := rewriteRemote(p); err != nil {
-				audit.Reason = "gitremote_rewrite_failed"
-				return "refreshed", err
-			}
-			audit.GitRemoteRewrite++
-		}
-		audit.GitRemoteRewriteOK = audit.GitRemoteRewrite > 0
 	}
+	for _, p := range gitPaths {
+		if err := rewriteRemote(p); err != nil {
+			audit.Reason = "gitremote_rewrite_failed"
+			return "refreshed", err
+		}
+		audit.GitRemoteRewrite++
+	}
+	audit.GitRemoteRewriteOK = audit.GitRemoteRewrite > 0
 	for _, p := range gitPaths {
 		if err := g.cfg.RewriteGitConfig(p); err != nil {
 			audit.Reason = "gitconfig_rewrite_failed"

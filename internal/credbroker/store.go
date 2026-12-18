@@ -72,6 +72,27 @@ type Store struct {
 	caps    map[string]*Capability // token sha256 -> record
 	dirty   bool
 	capSink CapabilitySink
+
+	// leaseWatchers is the broker-side single-owner slot per lease+lane. It is
+	// deliberately not persisted and not part of Capability: it is a short
+	// lived coordination lease for watcher processes (including other hosts),
+	// not credential state. A broker restart clears it and lets watchers
+	// re-claim.
+	leaseWatchers map[string]*leaseWatcherSlot
+	leaseEpoch    int64
+}
+
+// leaseWatcherSlot records the current watcher owner of one lease+lane. Epoch
+// increases monotonically on every claim/takeover so a superseded owner can be
+// refused on its next renewal instead of continuing to burn MaxRenews.
+type leaseWatcherSlot struct {
+	Lease     string
+	Lane      string
+	Owner     string
+	Epoch     int64
+	ClaimedAt time.Time
+	ExpiresAt time.Time
+	TTL       time.Duration
 }
 
 type storeFile struct {
@@ -82,7 +103,8 @@ type storeFile struct {
 // OpenStore loads (or creates) the capability file. An empty path keeps the
 // store memory-only, which is what the tests use.
 func OpenStore(path string) (*Store, error) {
-	s := &Store{path: path, now: time.Now, caps: map[string]*Capability{}}
+	s := &Store{path: path, now: time.Now, caps: map[string]*Capability{},
+		leaseWatchers: map[string]*leaseWatcherSlot{}}
 	if path == "" {
 		return s, nil
 	}

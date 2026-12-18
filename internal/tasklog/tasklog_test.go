@@ -3,6 +3,7 @@ package tasklog
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -137,5 +138,115 @@ func TestReadMergesFallbackAttempts(t *testing.T) {
 	}
 	if got.DurMS != 200 || got.RemotePID != 0 || got.PeakRSSMB != 0 {
 		t.Fatalf("最终尝试字段错误: %+v", got)
+	}
+}
+
+func TestReadIncrementalHandlesOverwriteRotationAndPartialLine(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "tasks.jsonl")
+	lineA := "{\"phase\":\"start\",\"trace\":\"aa\",\"started_at\":1}\n"
+	lineB := strings.Replace(lineA, "\"aa\"", "\"bb\"", 1)
+	if len(lineA) != len(lineB) {
+		t.Fatalf("fixture lines must have same size")
+	}
+	if err := os.WriteFile(path, []byte(lineA), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if recs, err := Read(path, 0); err != nil || len(recs) != 1 || recs[0].Trace != "aa" {
+		t.Fatalf("Read A=%+v err=%v", recs, err)
+	}
+	if err := os.WriteFile(path, []byte(lineB), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if recs, err := Read(path, 0); err != nil || len(recs) != 1 || recs[0].Trace != "bb" {
+		t.Fatalf("Read overwritten=%+v err=%v", recs, err)
+	}
+	if err := os.Rename(path, path+".1"); err != nil {
+		t.Fatal(err)
+	}
+	lineC := "{\"phase\":\"start\",\"trace\":\"rot\",\"started_at\":3}\n"
+	if err := os.WriteFile(path, []byte(lineC), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if recs, err := Read(path, 0); err != nil || len(recs) != 1 || recs[0].Trace != "rot" {
+		t.Fatalf("Read rotated=%+v err=%v", recs, err)
+	}
+	lineD := "{\"phase\":\"start\",\"trace\":\"d\",\"started_at\":4}\n"
+	if err := os.WriteFile(path, []byte(lineD), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if recs, err := Read(path, 0); err != nil || len(recs) != 1 || recs[0].Trace != "d" {
+		t.Fatalf("Read truncated=%+v err=%v", recs, err)
+	}
+	line := `{"phase":"end","trace":"d","exit_code":9,"ended_at":5}`
+	half := len(line) / 2
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(line[:half]); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if recs, err := Read(path, 0); err != nil || len(recs) != 1 || recs[0].ExitCode != 0 {
+		t.Fatalf("partial line applied: %+v err=%v", recs, err)
+	}
+	f, err = os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(line[half:] + "\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if recs, err := Read(path, 0); err != nil || len(recs) != 1 || recs[0].ExitCode != 9 {
+		t.Fatalf("completed line Read=%+v err=%v", recs, err)
+	}
+}
+
+func TestReadIsReadOnlyNoSidecars(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "tasks.jsonl")
+	fixture := []byte("{\"phase\":\"start\",\"trace\":\"r\",\"started_at\":1}\n")
+	if err := os.WriteFile(path, fixture, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	beforeInfo, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 10; i++ {
+		if _, err := Read(path, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	afterBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterInfo, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterBytes) != string(fixture) || !beforeInfo.ModTime().Equal(afterInfo.ModTime()) {
+		t.Fatalf("Read mutated tasks file")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "tasks.jsonl" {
+		t.Fatalf("Read created sidecars: %v", entries)
+	}
+	missing := filepath.Join(dir, "missing.jsonl")
+	if recs, err := Read(missing, 0); err != nil || len(recs) != 0 {
+		t.Fatalf("missing Read=%+v err=%v", recs, err)
+	}
+	if _, err := os.Stat(missing); !os.IsNotExist(err) {
+		t.Fatalf("Read created missing file: %v", err)
 	}
 }

@@ -120,22 +120,62 @@ func (s *Store) Enqueue(t Ticket) (Ticket, error) {
 	return out, err
 }
 
-// Head 返回当前票据的位置（0=队首）和队列长度。会先回收死票据。
+// Head 返回当前票据的位置（0=队首）和队列长度。会回收死票据/过期票据，
+// 但队列没有可回收项时走纯读快路径：不取写锁、不创建 .lock、不写文件。
 func (s *Store) Head(id string) (head bool, pos, total int, err error) {
-	pos = -1
-	err = s.update(func(f *fileFormat) error {
-		f.Waiters = reap(f.Waiters, time.Now())
-		total = len(f.Waiters)
-		for i := range f.Waiters {
-			if f.Waiters[i].ID == id {
-				pos = i
-				head = i == 0
-				return nil
-			}
+	if s.path == "" {
+		return false, -1, 0, errors.New("taskqueue: 未配置路径")
+	}
+	raw, err := os.ReadFile(s.path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, -1, 0, fmt.Errorf("ticket %q 不在队列中", id)
 		}
-		return fmt.Errorf("ticket %q 不在队列中", id)
+		return false, -1, 0, err
+	}
+	var f fileFormat
+	if err := json.Unmarshal(raw, &f); err != nil || f.Version != 1 || f.Waiters == nil {
+		// 与旧路径一致：损坏文件按空队列处理，Head 找不到票据且不写回。
+		return false, -1, 0, fmt.Errorf("ticket %q 不在队列中", id)
+	}
+	now := time.Now()
+	reaped := reap(append([]Ticket(nil), f.Waiters...), now)
+	sortTickets(reaped)
+	if len(reaped) == len(f.Waiters) {
+		return locateTicket(reaped, id)
+	}
+
+	// 确有可回收项：在 flock 内重新加载并只在实际发生变化时写回。
+	var resHead bool
+	var resPos, resTotal int
+	var resErr error
+	err = s.updateChanged(func(g *fileFormat) (bool, error) {
+		before := len(g.Waiters)
+		g.Waiters = reap(g.Waiters, now)
+		sortTickets(g.Waiters)
+		resHead, resPos, resTotal, resErr = locateTicket(g.Waiters, id)
+		return len(g.Waiters) != before, nil
 	})
-	return head, pos, total, err
+	if err != nil {
+		return false, -1, 0, err
+	}
+	if resErr != nil {
+		return false, -1, 0, resErr
+	}
+	return resHead, resPos, resTotal, nil
+}
+
+func locateTicket(waiters []Ticket, id string) (head bool, pos, total int, err error) {
+	pos = -1
+	total = len(waiters)
+	for i := range waiters {
+		if waiters[i].ID == id {
+			pos = i
+			head = i == 0
+			return head, pos, total, nil
+		}
+	}
+	return false, -1, total, fmt.Errorf("ticket %q 不在队列中", id)
 }
 
 // Leave 移除票据；不存在视为成功。
@@ -211,6 +251,12 @@ func sortTickets(list []Ticket) {
 }
 
 func (s *Store) update(fn func(*fileFormat) error) error {
+	return s.updateChanged(func(f *fileFormat) (bool, error) {
+		return true, fn(f)
+	})
+}
+
+func (s *Store) updateChanged(fn func(*fileFormat) (bool, error)) error {
 	if s.path == "" {
 		return errors.New("taskqueue: 未配置路径")
 	}
@@ -238,8 +284,12 @@ func (s *Store) update(fn func(*fileFormat) error) error {
 	if f.Waiters == nil {
 		f.Waiters = []Ticket{}
 	}
-	if err := fn(&f); err != nil {
+	changed, err := fn(&f)
+	if err != nil {
 		return err
+	}
+	if !changed {
+		return nil
 	}
 	sortTickets(f.Waiters)
 	f.Version = 1

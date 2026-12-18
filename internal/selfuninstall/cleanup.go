@@ -237,7 +237,9 @@ func deferredCleanupScript(exe, installDir, task string) string {
 	return fmt.Sprintf(`Start-Sleep -Seconds 3
 $t = Get-ScheduledTask -TaskName %s -ErrorAction SilentlyContinue
 if ($t) { Unregister-ScheduledTask -TaskName %s -Confirm:$false -ErrorAction SilentlyContinue }
+$svc = Get-Service -Name %s -ErrorAction SilentlyContinue
+if ($svc) { & sc.exe stop %s | Out-Null; & sc.exe delete %s | Out-Null }
 $files = @(%s)
 foreach ($f in $files) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
-`, psQuote(task), psQuote(task), strings.Join(quoted, ", "))
+`, psQuote(task), psQuote(task), psQuote(task), psQuote(task), psQuote(task), strings.Join(quoted, ", "))
 }

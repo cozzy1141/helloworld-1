@@ -71,7 +71,7 @@ type MigrateOptions struct {
 type MigrateReport struct {
 	Entry       string       `json:"entry"`
 	Version     int          `json:"version"`
-	Fingerprint string       `json:"fingerprint"`
+	Fingerprint string       `json:"-"`
 	Username    string       `json:"username"`
 	Upstream    string       `json:"upstream"`
 	Usable      bool         `json:"usable"`

@@ -42,6 +42,7 @@ import (
 	"github.com/stickland1101/bridge/internal/artifact"
 	"github.com/stickland1101/bridge/internal/client"
 	"github.com/stickland1101/bridge/internal/dispatch"
+	"github.com/stickland1101/bridge/internal/laneinbox"
 	"github.com/stickland1101/bridge/internal/mcpbridge"
 	"github.com/stickland1101/bridge/internal/memtune"
 	"github.com/stickland1101/bridge/internal/pathmap"
@@ -60,10 +61,8 @@ import (
 	"github.com/stickland1101/bridge/internal/taskqueue"
 )
 
-var secretKV = regexp.MustCompile(`(?i)([A-Z0-9_]*(?:TOKEN|KEY|SECRET|PASSWORD|AUTH)[A-Z0-9_]*=)[^\s",\\]+`)
-
 func redactSecrets(s string) string {
-	return secretKV.ReplaceAllString(s, "${1}<redacted>")
+	return tasklog.RedactSecrets(s)
 }
 
 var envNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -71,7 +70,7 @@ var envNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 // hasSecretEnv 判断一组 KEY=VALUE 里是否有需要避开 argv 的敏感项。
 func hasSecretEnv(pairs []string) bool {
 	for _, p := range pairs {
-		if secretKV.MatchString(p) {
+		if tasklog.HasSecretKV(p) {
 			return true
 		}
 	}
@@ -292,15 +291,23 @@ func pickRemote(rt *router.Router, ctx context.Context, want string,
 	if opts.Routing == nil {
 		opts.Routing = &pol.Routing
 	}
+	if isAutoBackend(want) {
+		if strings.EqualFold(strings.TrimSpace(want), "auto") {
+			opts.Want = ""
+		}
+		want = ""
+	}
 	if want != "" {
 		plan, err := preflight.PreflightOne(ctx, rt, mgr, want, opts)
 		if err != nil {
 			return client.Backend{}, preflight.Target{}, err
 		}
 		if plan.OK() {
+			logDispatchDecision(trace, plan)
 			return plan.Target.Backend, plan.Target, nil
 		}
 		if !fallback {
+			logDispatchDecision(trace, plan)
 			return client.Backend{}, preflight.Target{}, fmt.Errorf(
 				"%s 未通过预检：%s（trace=%s）", want, plan.Rejected[want], trace)
 		}
@@ -311,20 +318,33 @@ func pickRemote(rt *router.Router, ctx context.Context, want string,
 			if aerr != nil {
 				reason = aerr.Error()
 			}
+			logDispatchDecision(trace, plan)
 			return client.Backend{}, preflight.Target{}, fmt.Errorf(
 				"%s 不可用（%s），且没有可回退的远端（trace=%s）", want, reason, trace)
 		}
+		logDispatchDecision(trace, alt)
 		return alt.Target.Backend, alt.Target, nil
 	}
 	plan, err := preflight.Choose(ctx, rt, mgr, opts)
 	if err != nil {
 		return client.Backend{}, preflight.Target{}, err
 	}
+	logDispatchDecision(trace, plan)
 	if !plan.OK() {
 		return client.Backend{}, preflight.Target{}, fmt.Errorf(
 			"无可用远端后端：%s（trace=%s）", plan.RejectedText(), trace)
 	}
 	return plan.Target.Backend, plan.Target, nil
+}
+
+// isAutoBackend 识别 -backend 自动模式（空或 "auto"）。
+func isAutoBackend(backend string) bool {
+	b := strings.TrimSpace(backend)
+	return b == "" || strings.EqualFold(b, "auto")
+}
+
+func logDispatchDecision(trace string, plan preflight.Plan) {
+	fmt.Fprintf(os.Stderr, "[acp-remote] %s\n", plan.DecisionLine(trace))
 }
 
 func acpPolicy() sched.Policy {
@@ -544,6 +564,10 @@ func (r *acpRunner) logWorkspaceSyncSkip(stage, reason string, src workspaceSync
 	}
 	fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s WORKSPACE-SYNC-SKIP stage=%s reason=%s raw=%s local=%s remote=%s declared_remote=%t%s\n",
 		trace, stage, reason, src.Raw, src.Local, src.Remote, src.DeclaredRemote, extra)
+	if r != nil {
+		r.decisionf("sync", "skip", "-", "stage=%s reason=%s raw=%s local=%s remote=%s declared_remote=%t%s",
+			stage, reason, src.Raw, src.Local, src.Remote, src.DeclaredRemote, extra)
+	}
 }
 
 // localDirSize 统计待推送目录大小（排除 syncSkipDir）。
@@ -1182,6 +1206,7 @@ func (r *acpRunner) refuseDispatch(reason string) {
 	r.rec.ExitCode = 2
 	r.rec.Error = reason
 	r.rec.ErrorCode = "dispatch_duplicate"
+	r.decisionf("spawn", "refuse", "dispatch_duplicate", "reason=%s", reason)
 	r.appendTask(r.rec)
 	fmt.Fprintf(os.Stderr, "acp-remote: 拒绝派发：%s（trace=%s）\n", reason, r.cfg.trace)
 	os.Exit(2)
@@ -1509,7 +1534,7 @@ func parseAcpFlags(args []string) (*acpFlags, error) {
 	fs := flag.NewFlagSet("acp-remote", flag.ContinueOnError)
 	var usage bytes.Buffer
 	fs.SetOutput(&usage)
-	backend := fs.String("backend", "", "远端后端名（必填或由路由选择）")
+	backend := fs.String("backend", "", "远端后端名；auto 或空=合并候选按 resident>colab>kaggle 选择")
 	cfgPath := fs.String("config", "", "backends.json 路径")
 	cwd := fs.String("cwd", "", "本地工作目录（会按 path_map 映射到远端）")
 	adapter := fs.String("adapter", "", "远端 adapter 可执行文件路径")
@@ -1893,18 +1918,23 @@ func waitForTargets(rt *router.Router, ctx context.Context, f *acpFlags, opts pr
 // 任务记录、可重放输入与远端会话句柄。runTargets 的各步骤是它的方法，
 // 共享同一份任务记录与日志，避免 main 里层层传参。
 type acpRunner struct {
-	f                   *acpFlags
-	cfg                 *acpConfig
-	ctx                 context.Context
-	mgr                 *sched.Manager
-	envPairs            []string
+	f        *acpFlags
+	cfg      *acpConfig
+	ctx      context.Context
+	mgr      *sched.Manager
+	envPairs []string
+	// piCredEnv 是本次同步从 cred:// 引用解出的密钥环境变量（只进 0600
+	// env 文件 / 子进程环境，不写配置、不进日志）。
+	piCredEnv           []string
 	logf                func(format string, args ...any)
+	decision            *dispatchDecisionLog
 	appendTask          func(tasklog.Record)
 	rec                 tasklog.Record
 	startedAt           time.Time
 	peakRSS             atomic.Int64
 	remotePID           atomic.Int64
 	errTail             *tasklog.TailBuffer
+	stderrRedactor      *tasklog.RedactingWriter
 	queueStarted        time.Time
 	in                  *sessionclient.Input
 	outWriter           io.Writer
@@ -1926,6 +1956,13 @@ type acpRunner struct {
 	// Stage4：派发时能力票接线（默认关闭；见 cred_dispatch.go）。
 	credDispatch     *credDispatchIssuer
 	credSpawnRefused bool // do not downgrade after an executor credential rejection
+	// 派发能力票的仓绑定探测（见 cred_repo_probe.go）：adapter spawn 后对
+	// 目标仓 info/refs 做一次真实探测，失败按结构化 blocked 终局。
+	credRepoProbeMu      sync.Mutex
+	credRepoProbeTarget  *credRepoProbeTarget
+	credRepoProbeDone    string
+	credRepoProbeFailure *credRepoProbeFailure
+	repoProbeFn          credRepoProbeFunc
 	// 心跳驱动的滑动续期（与 credDispatch 同时创建；见 credHeartbeat）。
 	credRenew *credHeartbeat
 	// 派发路径上的租约凭据刷新（见 cred_refresh.go）。
@@ -2071,6 +2108,10 @@ func newAcpRunner(f *acpFlags, cfg *acpConfig, mgr *sched.Manager, envPairs []st
 		resumeStore: newResumeStore(""),
 		resumeSID:   resumeSessionIDFromEnv(),
 	}
+	r.stderrRedactor = tasklog.NewRedactingWriter(io.MultiWriter(os.Stderr, r.errTail))
+	if cfg != nil {
+		r.decision = openDispatchDecisionLog(cfg.tasksPath, cfg.trace)
+	}
 	r.resumeSettled = make(chan struct{})
 	if r.resumeSID != "" {
 		if rec, err := r.resumeStore.load(r.resumeSID); err == nil && rec != nil {
@@ -2150,6 +2191,24 @@ func newAcpRunner(f *acpFlags, cfg *acpConfig, mgr *sched.Manager, envPairs []st
 	)
 	// 决策日志带 run 级 trace=，便于按 run 归因（F §4.3(a)）。
 	r.turnRetry.SetTraceID(cfg.trace)
+	// 静默 length：控制面会话文件尾确认（本机 ~/.pi/agent/sessions/--tmp--/）。
+	r.turnRetry.SetLocalCwd(cfg.localCwd)
+	r.turnRetry.SetOnSilentLengthBlocked(func(sessionID, detail string) {
+		lane := strings.TrimSpace(cfg.lane)
+		if lane == "" {
+			r.logf("TURN-RETRY-INBOX-SKIP no BRIDGE_LANE session=%s detail=%s", sessionID, detail)
+			return
+		}
+		ext := strings.TrimSpace(os.Getenv("CODEG_SESSION_ID"))
+		if ext == "" {
+			ext = strings.TrimSpace(cfg.trace)
+		}
+		if _, err := laneinbox.NotifyBlocked("", lane, ext, detail, cfg.trace, "", ""); err != nil {
+			r.logf("TURN-RETRY-INBOX-ERR lane=%s err=%v", lane, err)
+			return
+		}
+		r.logf("TURN-RETRY-INBOX-BLOCKED lane=%s session=%s", lane, sessionID)
+	})
 	// A-v1：注入前查收据（已有收据不注入）与注入后落盘 turn_retry 事件。
 	// 回调在 TurnRetrier 状态机锁内调用，只读 ledger/receipts 文件，
 	// 不再调 TurnRetrier 的方法；读失败时 fail-open（允许注入）。
@@ -2404,19 +2463,73 @@ func (r *acpRunner) mkdirRemote(ctx context.Context, remoteCwd string) error {
 	return ensureRemoteDir(ctx, r.activeClient.Load(), remoteCwd)
 }
 
+// stderrSink returns the shared redacted sink for subprocess/session stderr.
+// It tees into os.Stderr (live logs) and r.errTail (tasks.jsonl stderr_tail).
+func (r *acpRunner) stderrSink() io.Writer {
+	if r.errTail == nil {
+		r.errTail = tasklog.NewTail(4096)
+	}
+	if r.stderrRedactor == nil {
+		r.stderrRedactor = tasklog.NewRedactingWriter(io.MultiWriter(os.Stderr, r.errTail))
+	}
+	return r.stderrRedactor
+}
+
+func (r *acpRunner) flushStderr() {
+	if r.stderrRedactor != nil {
+		_ = r.stderrRedactor.Flush()
+	}
+}
+
+func (r *acpRunner) stderrTailText() string {
+	r.flushStderr()
+	if r.errTail == nil {
+		return ""
+	}
+	return tasklog.TailText(tasklog.RedactSecrets(r.errTail.String()), 4096)
+}
+
+func (r *acpRunner) mergeStderrTail(tail string) {
+	if r.errTail == nil {
+		r.errTail = tasklog.NewTail(4096)
+	}
+	if strings.TrimSpace(r.stderrTailText()) == "" && tail != "" {
+		_, _ = r.errTail.Write([]byte(tail))
+	}
+}
+
 // endAttempt 结束当前落点但允许继续换端。
 func (r *acpRunner) endAttempt(code int, errText, errCode string) {
+	r.flushStderr()
+	tail := r.stderrTailText()
+	// 所有非 0 终局都必须带稳定 error_code：即使调用方没显式分类，也从
+	// stderr/errText 推断 model_503 / path_env / adapter_exited 等。
+	if errCode == "" && code != 0 {
+		errCode = sessionclient.ClassifyExitError(code, tail+"\n"+errText)
+	}
+	cleanErr := tasklog.RedactSecrets(errText)
 	r.rec.Phase = "end"
 	r.rec.EndedAt = tasklog.NowMS()
 	r.rec.DurMS = time.Since(r.startedAt).Milliseconds()
 	r.rec.ExitCode = code
-	r.rec.Error = errText
+	errCode = normalizeFailureCode(code, errCode, r.rec.Backend)
+	r.rec.Error = cleanErr
 	r.rec.ErrorCode = errCode
 	r.rec.PeakRSSMB = r.peakRSS.Load()
 	r.rec.RemotePID = int(r.remotePID.Load())
-	r.rec.StderrTail = r.errTail.String()
-	if errText == "" && code != 0 && r.rec.StderrTail != "" {
-		r.rec.Error = "exit=" + strconv.Itoa(code) + " stderr: " + r.rec.StderrTail
+	r.rec.StderrTail = tail
+	if cleanErr == "" && code != 0 && tail != "" {
+		r.rec.Error = "exit=" + strconv.Itoa(code) + " stderr: " + tail
+	}
+	if code != 0 || errCode != "" {
+		trace := ""
+		if r.cfg != nil {
+			trace = r.cfg.trace
+		}
+		// 直接错误日志（不受 -log 门控）：Initialize/退出失败时控制面日志里
+		// 必须有一行能直接看到 error_code 和 stderr 尾部。
+		fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s SESSION-END error_code=%s exit=%d stderr=%s\n",
+			trace, errCode, code, strings.TrimSpace(tail))
 	}
 	r.appendTask(r.rec)
 }
@@ -2503,6 +2616,12 @@ func recordEarlySpawnFailure(f *acpFlags, cfg *acpConfig, errCode string, exitCo
 	if trace == "" {
 		trace = preflight.NewTraceID()
 	}
+	errCode = strings.TrimSpace(errCode)
+	if errCode == "" {
+		errCode = "spawn_gate_failed"
+	}
+	openDispatchDecisionLog(tasksPath, trace).recordf("spawn", "fail", errCode,
+		"backend=spawn exit=%d err=%s", exitCode, redactSecrets(err.Error()))
 	now := tasklog.NowMS()
 	rec := tasklog.Record{
 		Phase: "end", Trace: trace, Kind: "acp", Agent: agent, Cwd: cwd,
@@ -2718,15 +2837,17 @@ func (r *acpRunner) allowLocalFallback() bool {
 func (r *acpRunner) noTargets(rejected string) (int, string) {
 	f := r.f
 	if r.allowLocalFallback() {
+		r.decisionf("spawn", "local_fallback", "no_available_backend", "reason=%s adapter=%s", rejected, f.localAdapter)
 		if f.verbose {
 			fmt.Fprintf(os.Stderr, "[acp-remote] remote unavailable (%s); local fallback trace=%s adapter=%s\n",
 				rejected, r.cfg.trace, f.localAdapter)
 		}
 		r.markLocal("remote unavailable")
-		code := runLocalFallback(f.localAdapter, r.cfg.localCwd, f.adapterArgs, r.envPairs, r.in, r.cfg.trace)
+		code := r.runLocalFallbackCaptured()
 		r.endTask(code, "")
 		return code, ""
 	}
+	r.decisionf("spawn", "fail", "no_available_backend", "reason=%s", rejected)
 	msg := fmt.Sprintf("无可用远端后端：%s（trace=%s）", rejected, r.cfg.trace)
 	// 与 handleStepError 终局同款落盘（5245 补齐凭据面时漏了这条）：回给
 	// codeg 显式错误帧（含冷启动窗口未答握手请求的 drain）、任务记录带
@@ -2759,6 +2880,7 @@ type stepResult struct {
 
 // stepSpec 描述 artifacts/push/buildArgv 三步各自的失败文案。
 type stepSpec struct {
+	stage       string // 决策日志阶段：spawn/capability/sync
 	nextLabel   string // 换下一个远端时的日志标签
 	localReason string // 本地回退时记到任务记录里的原因
 	localLog    string // 本地回退时的 stderr 日志（空=不打）
@@ -2776,6 +2898,7 @@ type stepSpec struct {
 }
 
 var artifactStep = stepSpec{
+	stage:       "spawn",
 	nextLabel:   "工件准备失败",
 	localReason: "artifact ensure failed",
 	localLog:    "工件准备失败；本地回退",
@@ -2784,6 +2907,7 @@ var artifactStep = stepSpec{
 }
 
 var configStep = stepSpec{
+	stage:       "spawn",
 	nextLabel:   "配置推送失败",
 	localReason: "agent config failed",
 	localLog:    "agent 配置校验/推送失败；本地回退",
@@ -2792,6 +2916,7 @@ var configStep = stepSpec{
 }
 
 var probeStep = stepSpec{
+	stage:       "spawn",
 	nextLabel:   "功能探针失败",
 	localReason: "agent probe failed",
 	localLog:    "agent 功能探针失败；本地回退",
@@ -2800,12 +2925,14 @@ var probeStep = stepSpec{
 }
 
 var pushStep = stepSpec{
+	stage:       "sync",
 	nextLabel:   "workspace push 失败",
 	localReason: "workspace push failed",
 	fatalFormat: "workspace push 失败: %v (backend=%s trace=%s)",
 }
 
 var argvStep = stepSpec{
+	stage:       "spawn",
 	nextLabel:   "环境下发失败",
 	localReason: "env upload failed",
 	fatalFormat: "下发环境变量失败: %v (backend=%s trace=%s)",
@@ -2824,6 +2951,7 @@ var argvStep = stepSpec{
 // 回退（fail-closed 语义不变），都算 adapterStep（broker 全局故障不应
 // 把每个后端都计成连续失败冷却）。
 var credRefreshStep = stepSpec{
+	stage:           "capability",
 	nextLabel:       "凭据刷新失败",
 	localReason:     "credential refresh failed",
 	fatalFormat:     "credential refresh failed: %v (backend=%s trace=%s); refusing static-PAT fallback",
@@ -2832,6 +2960,7 @@ var credRefreshStep = stepSpec{
 }
 
 var capabilityStep = stepSpec{
+	stage:           "capability",
 	nextLabel:       "capability 下发失败",
 	localReason:     "capability unavailable",
 	fatalFormat:     "no capability could be issued: %v (backend=%s trace=%s); refusing static-PAT fallback",
@@ -2840,6 +2969,7 @@ var capabilityStep = stepSpec{
 }
 
 var credSpawnStep = stepSpec{
+	stage:           "capability",
 	nextLabel:       "执行端拒绝凭据",
 	fatalFormat:     "executor credential spawn rejected: %v (backend=%s trace=%s); refusing static-PAT fallback",
 	adapterStep:     true,
@@ -2855,6 +2985,7 @@ var credSpawnStep = stepSpec{
 // 错误。禁止本地回退：本地 adapter 虽能跑，但落点已变、且隧道仍坏，
 // 这正是要拒绝的静默降级。adapterStep 不把后端计成连续失败冷却。
 var mcpTunnelStep = stepSpec{
+	stage:           "spawn",
 	nextLabel:       "MCP 隧道准备失败",
 	localReason:     "mcp tunnel failed",
 	fatalFormat:     "MCP tunnel (codeg-mcp wrapper) prepare failed: %v (backend=%s trace=%s); refusing to start session without lane_notify tools (no silent degrade, no local fallback)",
@@ -2871,14 +3002,22 @@ func (r *acpRunner) handleStepError(target preflight.Target, err error, errCode 
 		r.credSpawnRefused = true
 		errCode, spec = proto.CredSpawnRejected, credSpawnStep
 	}
+	if strings.TrimSpace(errCode) == "" {
+		errCode = "dispatch_step_failed"
+	}
+	stage := spec.stage
+	if stage == "" {
+		stage = "spawn"
+	}
 	if !spec.adapterStep {
-		r.mgr.NoteRemoteFailure(migrationTargetName(target), err.Error())
+		r.mgr.NoteRemoteFailureFor(migrationTargetName(target), targetInstanceID(target), err.Error())
 	}
 	// ROOTFIX-L3FIX5：延迟绑定模式下既不能本地回退（codeg 已经拿到我们生成
 	// 的 sid，本地 adapter 对不上），也不能直接终局（租约还会再来）。建会话
 	// 之前的任一步失败都只是「这条租约不行」，交回排队态继续等，直到预算
 	// 耗尽才由 queueExhausted 显式收场。
 	if r.deferHandshakeOn() {
+		r.decisionf(stage, "next", errCode, "backend=%s step=%s err=%v", backend, spec.nextLabel, err)
 		r.endAttempt(1, err.Error(), errCode)
 		if r.f.verbose {
 			fmt.Fprintf(os.Stderr, "[acp-remote] %s %s：%v；换下一个远端 (trace=%s)\n",
@@ -2888,6 +3027,7 @@ func (r *acpRunner) handleStepError(target preflight.Target, err error, errCode 
 		return stepResult{action: stepNext}
 	}
 	if i < ntargets-1 {
+		r.decisionf(stage, "next", errCode, "backend=%s step=%s err=%v", backend, spec.nextLabel, err)
 		r.endAttempt(1, err.Error(), errCode)
 		if r.f.verbose {
 			fmt.Fprintf(os.Stderr, "[acp-remote] %s %s：%v；换下一个远端 (trace=%s)\n",
@@ -2896,18 +3036,40 @@ func (r *acpRunner) handleStepError(target preflight.Target, err error, errCode 
 		return stepResult{action: stepNext}
 	}
 	if !spec.noLocalFallback && r.allowLocalFallback() {
+		r.decisionf(stage, "local_fallback", errCode, "backend=%s step=%s reason=%s err=%v",
+			backend, spec.nextLabel, spec.localReason, err)
 		if spec.localLog != "" && r.f.verbose {
 			fmt.Fprintf(os.Stderr, "[acp-remote] %s (trace=%s)\n", spec.localLog, r.cfg.trace)
 		}
 		r.markLocal(spec.localReason)
-		code := runLocalFallback(r.f.localAdapter, r.cfg.localCwd, r.f.adapterArgs, r.envPairs, r.in, r.cfg.trace)
+		code := r.runLocalFallbackCaptured()
 		r.endTask(code, "")
 		return stepResult{action: stepExit, code: code}
 	}
+	r.decisionf(stage, "fatal", errCode, "backend=%s step=%s err=%v", backend, spec.nextLabel, err)
 	msg := fmt.Sprintf(spec.fatalFormat, err, backend, r.cfg.trace)
 	r.surfaceFatal(errCode, backend, msg)
 	r.endTaskWithCode(1, msg, errCode)
 	return stepResult{action: stepFatal, code: 1, fatal: msg}
+}
+
+// syncPiCredRefs synchronizes pi configs and resolves any cred:// provider
+// key references. It is a no-op outside pi sessions / when SyncPiAuth is off.
+// Failures are fail-closed: the caller must not start a session whose remote
+// models.json still expects a key env var that was never delivered.
+func (r *acpRunner) syncPiCredRefs(ctx context.Context, c *client.Client, h client.Health) ([]string, error) {
+	if r.cfg.rt == nil || !r.cfg.rt.Config().SyncPiAuth || sched.Class(r.cfg.agent) != "pi" {
+		return nil, nil
+	}
+	env, err := piauth.SyncAllWithLookup(ctx, c, piauth.RemoteAgentDir(h), "", r.f.lookupEnv, r.logf)
+	if err != nil {
+		r.logf("CRED-PI-REF-REFUSE trace=%s err=%v", r.cfg.trace, err)
+		return nil, err
+	}
+	if len(env) > 0 {
+		r.logf("CRED-PI-REF-INJECT trace=%s refs=%d", r.cfg.trace, len(env))
+	}
+	return env, nil
 }
 
 // runTargets 按预检顺序尝试各远端；返回 (退出码, fatal 文案)。
@@ -2932,6 +3094,8 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		r.inflight.releaseAll()
 		r.inflight.holdTarget(target)
 		b := target.Backend
+		r.decisionf("spawn", "select", "-", "backend=%s est_mb=%d reason=%s",
+			b.Name, r.cfg.estMB, target.Reason)
 		if f.verbose {
 			// reason 可能包含租约剩余时间；不打印 argv，避免环境变量泄漏。
 			fmt.Fprintf(os.Stderr, "[acp-remote] preflight trace=%s backend=%s reason=%s est_mb=%d\n",
@@ -3018,10 +3182,11 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		// 目录是可用 checkout。空仓/缺 origin/HEAD 无效/origin 不可达时不
 		// 绑定，先重推一次修复；仍坏就隔离该租约并换下一个。推送失败仍走
 		// 上面的 handleStepError，绑定被阻断。
-		if err := r.ensureCheckoutReady(ctx, c, b.Name, r.cfg.remoteCwd); err != nil {
+		if err := r.ensureCheckoutReadyFor(ctx, c, b.Name, targetInstanceID(target), r.cfg.remoteCwd); err != nil {
 			if errors.Is(err, errCheckoutQuarantined) {
 				r.logf("DISPATCH-CHECKOUT-NEXT trace=%s backend=%s reason=%s",
 					r.cfg.trace, b.Name, err)
+				r.decisionf("checkout", "next", "checkout_not_ready", "backend=%s reason=%s", b.Name, err)
 				r.endAttempt(1, err.Error(), "checkout_not_ready")
 				r.inflight.releaseAll()
 				continue
@@ -3034,10 +3199,18 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 
 		// ACP 会话不走 shim：轮转后的全新运行时上没有 pi 认证时，建会话前
 		// 在这里同步一次，否则 Pi 在 session/new 报 authRequired 起不来。
-		// 与 shim 的 prepareBackend 同款门控；失败只记日志、不阻塞建会话。
-		if r.cfg.rt != nil && r.cfg.rt.Config().SyncPiAuth && sched.Class(r.cfg.agent) == "pi" {
-			piauth.SyncAll(ctx, c, piauth.RemoteAgentDir(target.Health), "", r.logf)
+		// 与 shim 的 prepareBackend 同款门控。cred:// 引用解析/审计失败
+		// 必须 fail-closed（绝不带着未解析的占位符或明文回退起会话）。
+		r.piCredEnv = nil
+		piCredEnv, piCredErr := r.syncPiCredRefs(ctx, c, target.Health)
+		if piCredErr != nil {
+			r.revokeDispatchCred("pi-cred-ref-failed", false)
+			if s := r.handleStepError(target, piCredErr, "pi_cred_ref_failed", i, len(targets), credRefreshStep); s.action != stepNext {
+				return s.code, s.fatal
+			}
+			continue
 		}
+		r.piCredEnv = piCredEnv
 
 		// Real dispatch-path refresh: verify/repair the lease credential
 		// plane before building/uploading the per-lane env file. Failure is
@@ -3048,8 +3221,10 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 				return s.code, s.fatal
 			}
 			continue
+		} else if r.credRefresh.Enabled || r.credDispatch != nil {
+			r.decisionf("capability", "refresh_ok", "-", "backend=%s lease=%s", b.Name, target.Lease.ID)
 		}
-		envPairs := r.envPairsForSessionTmp(ctx, c, target.Health)
+		envPairs := piauth.MergeEnvPairs(r.envPairsForSessionTmp(ctx, c, target.Health), piCredEnv)
 		// Stage4: issue right before the env file is uploaded. The token only
 		// exists in the 0600 env file (and later the adapter's environment).
 		// Configured dispatch refuses any issuance failure rather than passing
@@ -3058,6 +3233,8 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		if cerr != nil {
 			r.revokeDispatchCred("capability-unavailable", false)
 			r.logf("CRED-DISPATCH-REFUSE trace=%s err=%v", r.cfg.trace, cerr)
+			r.decisionf("capability", "refuse", "capability_unavailable", "backend=%s lease=%s err=%v",
+				b.Name, target.Lease.ID, cerr)
 			// 同上：lane-stale/lease-token 问题是租约局部的，先换租约；
 			// broker 全局故障则逐条试完后显式终局，不静默 EOF 成空壳 cancelled。
 			if s := r.handleStepError(target, cerr, "capability_unavailable", i, len(targets), capabilityStep); s.action != stepNext {
@@ -3065,6 +3242,7 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 			}
 			continue
 		}
+		r.decisionf("capability", "ok", "-", "backend=%s lease=%s", b.Name, target.Lease.ID)
 		argv, envPath, err := buildArgv(ctx, c, f.adapter, f.adapterArgs, envPairs, f.envFile, r.cfg.trace)
 		if err != nil {
 			r.revokeDispatchCred("env-upload-failed", false)
@@ -3088,19 +3266,29 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 			// cleanup runs (unbound lease, bind failure). Delete the env file
 			// explicitly so a capability never survives on the remote disk.
 			cleanupEnvFile(c, envPath)
+			if pf := r.takeRepoProbeFailure(); pf != nil {
+				s := r.repoProbeBlockedResult(pf, b.Name)
+				return s.code, s.fatal
+			}
 			if !bound {
 				// 这条租约上根本没建起会话：换下一条；全部用完就回排队态。
 				// 不本地回退（codeg 已经拿到我们生成的 sid，本地 adapter
 				// 对不上），也不判死（租约还会再来）。
 				r.revokeDispatchCred("deferred-unbound", false)
+				errCode := resultErrorCode(res)
 				r.logf("DISPATCH-DEFER-NEXT trace=%s backend=%s code=%s reason=%s",
-					r.cfg.trace, b.Name, res.ErrorCode, res.Reason)
-				r.recordStepNext(b.Name, i+1, targets, res.Code, res.Reason, res.ErrorCode)
+					r.cfg.trace, b.Name, errCode, res.Reason)
+				r.decisionf("spawn", "next", errCode, "backend=%s step=deferred_bind reason=%s", b.Name, res.Reason)
+				r.recordStepNext(b.Name, i+1, targets, res.Code, res.Reason, errCode)
 				r.inflight.releaseAll()
 				continue
 			}
 		} else {
 			res = r.runSession(ctx, c, argv, envPath, b.Name)
+		}
+		if pf := r.takeRepoProbeFailure(); pf != nil {
+			s := r.repoProbeBlockedResult(pf, b.Name)
+			return s.code, s.fatal
 		}
 		// A migratable transport interruption is not settlement. Keep the
 		// source handle until destination prep succeeds or migration finishes.
@@ -3117,6 +3305,7 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 			if r.flushOut != nil {
 				_ = r.flushOut()
 			}
+			r.decisionf("spawn", "fail", "coldstart_timeout", "backend=%s reason=%s", b.Name, msg)
 			r.endAttempt(1, msg, "coldstart_timeout")
 			r.logf("DISPATCH-COLDSTART-TERMINAL trace=%s backend=%s", r.cfg.trace, b.Name)
 			return 1, msg
@@ -3154,6 +3343,7 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 	}
 	// 防御性终局（正常路径各步已在循环内显式终局）：与 noTargets 同款，
 	// surfaceFatal 回错误帧 + endTaskWithCode 带码落盘，不静默 EOF。
+	r.decisionf("spawn", "fail", "all_backends_unavailable", "reason=%s", msg)
 	r.surfaceFatal("all_backends_unavailable", "", msg)
 	r.endTaskWithCode(1, msg, "all_backends_unavailable")
 	return 1, msg
@@ -3174,6 +3364,8 @@ func (r *acpRunner) maybePushWorkspace(ctx context.Context, c workspaceSyncClien
 	if unsafeWorkspaceRoot(r.cfg.localCwd) {
 		fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s WORKSPACE-SYNC-SKIP unsafe-root local=%s（预同步源不是工作区）\n",
 			r.cfg.trace, r.cfg.localCwd)
+		r.decisionf("sync", "skip", "-", "stage=pre-sync reason=unsafe-root local=%s remote=%s",
+			r.cfg.localCwd, r.cfg.remoteCwd)
 		return nil
 	}
 	src := r.resolveWorkspaceSyncSource(r.cfg.localCwd, r.cfg.remoteCwd)
@@ -3191,25 +3383,41 @@ func (r *acpRunner) maybePushWorkspace(ctx context.Context, c workspaceSyncClien
 			// 权限类错误必须显式失败：静默 fail-open 会让唤醒路径反复重建
 			// 清单/换后端，最后只剩一个没有路径的 420s 超时。
 			if archive.IsUnreadableFile(merr) {
+				r.decisionf("sync", "fail", "workspace_unreadable", "stage=probe local=%s remote=%s err=%v",
+					src.Local, src.Remote, merr)
 				return merr
 			}
+			r.decisionf("sync", "fail", "sync_probe_failed", "stage=probe local=%s remote=%s err=%v",
+				src.Local, src.Remote, merr)
 			if r.f.verbose {
 				fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s 探测远端工作区失败: %v\n", r.cfg.trace, merr)
 			}
 		case need:
 			pushWorkspace, local = true, lman
+			r.decisionf("sync", "need", "-", "reason=%s local=%s remote=%s", reason, src.Local, src.Remote)
 			if r.f.verbose {
 				fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s 需要预同步（%s）：%s -> %s\n",
 					r.cfg.trace, reason, src.Local, src.Remote)
 			}
-		case r.f.verbose:
-			fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s 跳过预同步（%s）\n", r.cfg.trace, reason)
+		default:
+			r.decisionf("sync", "skip", "-", "reason=%s local=%s remote=%s", reason, src.Local, src.Remote)
+			if r.f.verbose {
+				fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s 跳过预同步（%s）\n", r.cfg.trace, reason)
+			}
 		}
 	}
 	if !pushWorkspace {
 		return nil
 	}
-	return r.pushWorkspaceNowFrom(ctx, c, src.Local, src.Remote, local)
+	err := r.pushWorkspaceNowFrom(ctx, c, src.Local, src.Remote, local)
+	if err != nil {
+		errCode := "sync_failed"
+		if archive.IsUnreadableFile(err) {
+			errCode = "workspace_unreadable"
+		}
+		r.decisionf("sync", "fail", errCode, "local=%s remote=%s err=%v", src.Local, src.Remote, err)
+	}
+	return err
 }
 
 // pushWorkspaceNow 无条件把本地工作区推到远端并核对（调用方已经决定要推）。
@@ -3265,6 +3473,7 @@ func (r *acpRunner) pushWorkspaceNowFrom(ctx context.Context, c workspaceSyncCli
 	}
 	if szErr == nil {
 		sctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+		r.decisionf("sync", "start", "-", "local=%s remote=%s bytes=%d max=%d", localCwd, remoteCwd, sizeBytes, max)
 		fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s WORKSPACE-SYNC-START local=%s remote=%s bytes=%d max=%d\n",
 			r.cfg.trace, localCwd, remoteCwd, sizeBytes, max)
 		_, szErr = c.PushDirStream(sctx, localCwd, remoteCwd, max)
@@ -3277,14 +3486,18 @@ func (r *acpRunner) pushWorkspaceNowFrom(ctx context.Context, c workspaceSyncCli
 		}
 	}
 	if szErr != nil {
+		r.decisionf("sync", "fail", "sync_failed", "local=%s remote=%s err=%v", localCwd, remoteCwd, szErr)
 		return szErr
 	}
 	if err := publishWorkspaceManifest(ctx, c, remoteCwd, local); err != nil {
+		r.decisionf("sync", "fail", "sync_failed", "local=%s remote=%s stage=manifest err=%v", localCwd, remoteCwd, err)
 		return err
 	}
 	if err := verifyRemoteWorkspace(ctx, c, remoteCwd, local); err != nil {
+		r.decisionf("sync", "fail", "sync_failed", "local=%s remote=%s stage=verify err=%v", localCwd, remoteCwd, err)
 		return err
 	}
+	r.decisionf("sync", "ok", "-", "local=%s remote=%s bytes=%d", localCwd, remoteCwd, sizeBytes)
 	if r.f.verbose {
 		fmt.Fprintf(os.Stderr, "[acp-remote] workspace pushed -> %s (trace=%s)\n", remoteCwd, r.cfg.trace)
 	}
@@ -3461,17 +3674,20 @@ func (r *acpRunner) checkoutGateTargets(fallbackRemote string) (workspaceSyncSou
 	}
 	if raw == "" || raw == "." {
 		r.logf("DISPATCH-CHECKOUT-SKIP trace=%s backend-path-missing reason=no-local-cwd", r.cfg.trace)
+		r.decisionf("checkout", "skip", "-", "reason=no-local-cwd")
 		return workspaceSyncSource{}, false
 	}
 	src := r.resolveWorkspaceSyncSource(raw, forcedRemote)
 	if unsafeWorkspaceRoot(src.Local) {
 		r.logf("DISPATCH-CHECKOUT-SKIP trace=%s local=%s reason=unsafe-root（不检查也不隔离）",
 			r.cfg.trace, src.Local)
+		r.decisionf("checkout", "skip", "-", "local=%s reason=unsafe-root", src.Local)
 		return workspaceSyncSource{}, false
 	}
 	if src.Remote == "" || unsafeWorkspaceRoot(src.Remote) || !sched.ValidCheckoutQuarantinePath(src.Remote) {
 		r.logf("DISPATCH-CHECKOUT-SKIP trace=%s local=%s remote=%s reason=invalid-mapped-path（不检查也不隔离）",
 			r.cfg.trace, src.Local, src.Remote)
+		r.decisionf("checkout", "skip", "-", "local=%s remote=%s reason=invalid-mapped-path", src.Local, src.Remote)
 		return workspaceSyncSource{}, false
 	}
 	return src, true
@@ -3513,29 +3729,94 @@ func (r *acpRunner) repairCheckout(ctx context.Context, c workspaceSyncClient, s
 // ensureCheckoutReady 是放置前门：就绪放行；空工作区/无法确证损坏降级放行
 // 并留日志（不写隔离）；只有正确路径且确证损坏才先重推一次修复，仍坏才
 // 写隔离标记并返回 errCheckoutQuarantined。修复重推失败按普通推送失败返回。
+func targetInstanceID(t preflight.Target) string {
+	if id := strings.TrimSpace(t.Health.RuntimeID); id != "" {
+		return id
+	}
+	return strings.TrimSpace(t.Lease.ID)
+}
+
+// ensureCheckoutReady is the legacy wrapper without an explicit instance id.
 func (r *acpRunner) ensureCheckoutReady(ctx context.Context, c workspaceSyncClient, backend, remoteCwd string) error {
+	instanceID := ""
+	if st := r.colabState(); st != nil {
+		if l, ok := st.Leases[backend]; ok {
+			instanceID = strings.TrimSpace(l.ID)
+		}
+	}
+	return r.ensureCheckoutReadyFor(ctx, c, backend, instanceID, remoteCwd)
+}
+
+// ensureCheckoutReadyFor is the pre-placement checkout gate keyed by
+// (backend instance, repo). A quarantine for this instance+repo blocks while
+// its TTL is active; after TTL expiry the gate re-probes/repairs and clears
+// only this repo's record when ready. Other repos/instances are untouched.
+func (r *acpRunner) ensureCheckoutReadyFor(ctx context.Context, c workspaceSyncClient, backend, instanceID, remoteCwd string) error {
 	src, ok := r.checkoutGateTargets(remoteCwd)
 	if !ok {
 		return nil
 	}
 	gateRemote := src.Remote
+	instanceID = strings.TrimSpace(instanceID)
+	now := time.Now()
+	expiredReprobe := false
+	if st := r.colabState(); st != nil {
+		if h, ok := st.Health[backend]; ok {
+			if instanceID != "" {
+				if rec, blocked := sched.ActiveCheckoutQuarantine(h, instanceID, gateRemote, now); blocked {
+					r.logf("DISPATCH-CHECKOUT-QUARANTINED trace=%s backend=%s instance=%s path=%s reason=%s",
+						r.cfg.trace, backend, instanceID, gateRemote, rec.Reason)
+					return fmt.Errorf("%w: %s", errCheckoutQuarantined, rec.Reason)
+				}
+			}
+			expiredReprobe = sched.CheckoutQuarantineExpiredFor(h, instanceID, gateRemote, now)
+		}
+	}
 	probe := r.probeCheckout(ctx, c, gateRemote)
 	if probe.Ready() {
-		r.clearCheckoutQuarantine(backend)
+		r.decisionf("checkout", "ok", "-", "backend=%s path=%s", backend, gateRemote)
+		r.clearCheckoutQuarantineFor(backend, instanceID, gateRemote)
+		if expiredReprobe {
+			r.logf("DISPATCH-CHECKOUT-REPROBE-CLEARED trace=%s backend=%s path=%s（TTL 到期只读复探：origin 可达，解除隔离）",
+				r.cfg.trace, backend, gateRemote)
+		}
 		return nil
 	}
+	// TTL 到期后的复探严格只读：不再重推修复；仍不可达就续期并继续隔离。
+	// 续期只滚动 TTL/复探时间，保留原 reason/since，且绝不触碰 cooldown。
+	if expiredReprobe {
+		reason := checkoutDamageReason(probe)
+		if reason == "" {
+			reason = probe.NotReadyReason()
+		}
+		if reason == "" {
+			reason = "checkout still not ready"
+		}
+		if st := r.colabState(); st != nil {
+			if err := st.RenewCheckoutQuarantineFor(backend, instanceID, gateRemote, now); err != nil {
+				r.logf("DISPATCH-CHECKOUT-REPROBE-RENEW-ERR trace=%s backend=%s err=%v",
+					r.cfg.trace, backend, err)
+			}
+		}
+		r.logf("DISPATCH-CHECKOUT-REPROBE-RENEWED trace=%s backend=%s path=%s reason=%s（TTL 到期只读复探仍不可达，续期隔离）",
+			r.cfg.trace, backend, gateRemote, reason)
+		return fmt.Errorf("%w: %s", errCheckoutQuarantined, reason)
+	}
 	if probe.EmptyWorkspace() {
-		r.clearCheckoutQuarantine(backend)
+		r.clearCheckoutQuarantineFor(backend, instanceID, gateRemote)
+		r.decisionf("checkout", "allow_empty", "-", "backend=%s path=%s", backend, gateRemote)
 		r.logf("DISPATCH-CHECKOUT-ALLOW-EMPTY trace=%s backend=%s path=%s（空工作区缺 .git，降级放行）",
 			r.cfg.trace, backend, gateRemote)
 		return nil
 	}
 	reason := checkoutDamageReason(probe)
 	if reason == "" {
+		r.decisionf("checkout", "skip", "-", "backend=%s path=%s reason=not-confirmed-damage", backend, gateRemote)
 		r.logf("DISPATCH-CHECKOUT-SKIP trace=%s backend=%s path=%s reason=not-confirmed-damage（不隔离）",
 			r.cfg.trace, backend, gateRemote)
 		return nil
 	}
+	r.decisionf("checkout", "not_ready", "checkout_not_ready", "backend=%s path=%s reason=%s", backend, gateRemote, reason)
 	r.logf("DISPATCH-CHECKOUT-NOT-READY trace=%s backend=%s path=%s reason=%s",
 		r.cfg.trace, backend, gateRemote, reason)
 
@@ -3544,44 +3825,53 @@ func (r *acpRunner) ensureCheckoutReady(ctx context.Context, c workspaceSyncClie
 	// cred clone 负责，不能因本地镜像不可用杀 spawn 或反复同因重试。
 	skipped, err := r.repairCheckout(ctx, c, src)
 	if skipped {
+		r.decisionf("checkout", "allow_skip", "-", "backend=%s path=%s reason=sync-source-skipped", backend, gateRemote)
 		r.logf("DISPATCH-CHECKOUT-ALLOW-SKIP trace=%s backend=%s path=%s reason=sync-source-skipped（本地源不可用作权威重推源，按 provisioning 职责放行）",
 			r.cfg.trace, backend, gateRemote)
 		return nil
 	}
 	if err != nil {
+		r.decisionf("checkout", "fail", "sync_failed", "backend=%s path=%s stage=repair err=%v", backend, gateRemote, err)
 		return err
 	}
 
 	probe = r.probeCheckout(ctx, c, gateRemote)
 	if probe.Ready() {
-		r.clearCheckoutQuarantine(backend)
+		r.decisionf("checkout", "ok", "-", "backend=%s path=%s stage=after_repair", backend, gateRemote)
+		r.clearCheckoutQuarantineFor(backend, instanceID, gateRemote)
 		return nil
 	}
 	if probe.EmptyWorkspace() {
-		r.clearCheckoutQuarantine(backend)
+		r.clearCheckoutQuarantineFor(backend, instanceID, gateRemote)
+		r.decisionf("checkout", "allow_empty", "-", "backend=%s path=%s stage=after_repair", backend, gateRemote)
 		r.logf("DISPATCH-CHECKOUT-ALLOW-EMPTY trace=%s backend=%s path=%s（修复后为空工作区，降级放行）",
 			r.cfg.trace, backend, gateRemote)
 		return nil
 	}
 	reason = checkoutDamageReason(probe)
 	if reason == "" {
+		r.decisionf("checkout", "skip", "-", "backend=%s path=%s stage=after_repair reason=not-confirmed-damage", backend, gateRemote)
 		r.logf("DISPATCH-CHECKOUT-SKIP trace=%s backend=%s path=%s reason=not-confirmed-damage（不隔离）",
 			r.cfg.trace, backend, gateRemote)
 		return nil
 	}
 	if !sched.ValidCheckoutQuarantinePath(gateRemote) {
+		r.decisionf("checkout", "skip", "-", "backend=%s path=%s reason=unsafe-path", backend, gateRemote)
 		r.logf("DISPATCH-CHECKOUT-SKIP trace=%s backend=%s path=%s reason=unsafe-path（不隔离）",
 			r.cfg.trace, backend, gateRemote)
 		return nil
 	}
 	if st := r.colabState(); st != nil {
-		if err := st.QuarantineCheckout(backend, gateRemote, reason, time.Now()); err != nil {
+		if err := st.QuarantineCheckoutFor(backend, instanceID, gateRemote, reason, time.Now()); err != nil {
+			r.decisionf("checkout", "quarantine_write_err", "checkout_quarantine_write_failed",
+				"backend=%s path=%s err=%v", backend, gateRemote, err)
 			r.logf("DISPATCH-CHECKOUT-QUARANTINE-WRITE-ERR trace=%s backend=%s err=%v",
 				r.cfg.trace, backend, err)
 		}
 	}
-	r.logf("DISPATCH-CHECKOUT-QUARANTINE trace=%s backend=%s path=%s reason=%s",
-		r.cfg.trace, backend, gateRemote, reason)
+	r.decisionf("checkout", "quarantine", "checkout_not_ready", "backend=%s path=%s reason=%s", backend, gateRemote, reason)
+	r.logf("DISPATCH-CHECKOUT-QUARANTINE trace=%s backend=%s instance=%s path=%s reason=%s",
+		r.cfg.trace, backend, instanceID, gateRemote, reason)
 	return fmt.Errorf("%w: %s", errCheckoutQuarantined, reason)
 }
 
@@ -3593,22 +3883,24 @@ func (r *acpRunner) colabState() *sched.ColabRuntimeState {
 	return r.mgr.Colab
 }
 
-// clearCheckoutQuarantine 只在探测就绪后清隔离；标记不存在时不写盘。
-func (r *acpRunner) clearCheckoutQuarantine(backend string) {
+// clearCheckoutQuarantineFor only clears the ready repo's quarantine; other
+// repo records on the same backend/instance remain blocked.
+func (r *acpRunner) clearCheckoutQuarantineFor(backend, instanceID, path string) {
 	st := r.colabState()
 	if st == nil {
 		return
 	}
 	h, ok := st.Health[backend]
-	if !ok || !h.CheckoutQuarantined {
+	if !ok || (!h.CheckoutQuarantined && len(h.CheckoutQuarantines) == 0) {
 		return
 	}
-	if err := st.ClearCheckoutQuarantine(backend); err != nil {
-		r.logf("DISPATCH-CHECKOUT-CLEAR-ERR trace=%s backend=%s err=%v",
-			r.cfg.trace, backend, err)
+	if err := st.ClearCheckoutQuarantineFor(backend, instanceID, path); err != nil {
+		r.logf("DISPATCH-CHECKOUT-CLEAR-ERR trace=%s backend=%s path=%s err=%v",
+			r.cfg.trace, backend, path, err)
 		return
 	}
-	r.logf("DISPATCH-CHECKOUT-CLEARED trace=%s backend=%s", r.cfg.trace, backend)
+	r.logf("DISPATCH-CHECKOUT-CLEARED trace=%s backend=%s instance=%s path=%s",
+		r.cfg.trace, backend, instanceID, path)
 }
 
 // runSession 启动一次远端会话并返回其结果；采样与 env 文件清理在此收尾。
@@ -3658,7 +3950,7 @@ func (r *acpRunner) runSession(ctx context.Context, c *client.Client, argv []str
 		Backend:    backend,
 		Input:      r.in,
 		Stdout:     r.outWriter,
-		Stderr:     io.MultiWriter(os.Stderr, r.errTail),
+		Stderr:     r.stderrSink(),
 		Logf:       r.logf,
 		// 会话生命周期事件：迁移/同步排障与 dash 都看这些。
 		Event: r.sessionEvent,
@@ -3679,6 +3971,10 @@ func (r *acpRunner) runSession(ctx context.Context, c *client.Client, argv []str
 		// 才知道 dispatch_id，所以 Welcome 比 prompt 先到时只存下来，
 		// 等 claim 时再写；prompt 已先到时在这里直接写）。
 		OnWelcome: func(wel proto.Welcome) {
+			// After spawn, verify the capability is actually allowed to reach
+			// the exact repository bound into this dispatch. Failure cancels
+			// the run and is surfaced as structured blocked by runTargets.
+			r.verifyDispatchRepoAccess(r.ctx, backend)
 			// HIB-WAKE-FIX：把执行端会话凭据写到进程外，下一次 acp_connect
 			// 才能用 ResumeFrom 真正 attach（而不是新建会话）。
 			r.resumeAttached.Store(wel.Resumed)
@@ -3756,6 +4052,9 @@ func (r *acpRunner) recordStepNext(prev string, nextIndex int, targets []preflig
 	if code <= 0 {
 		code = 1
 	}
+	if strings.TrimSpace(errCode) == "" {
+		errCode = remoteFailureFallback
+	}
 	r.endAttempt(code, reason, errCode)
 	r.rec.Backend = ""
 	r.rec.Reason = ""
@@ -3778,6 +4077,18 @@ func (r *acpRunner) shouldMigrate(res sessionclient.Result) bool {
 	return res.Migratable && (res.ErrorCode == "stdin_offset_gap" || r.migrationOn())
 }
 
+// resultErrorCode 保证会话结果带稳定错误码：优先用 pump 分类，缺失时用
+// ClassifyError 兜底，始终非空。
+func resultErrorCode(res sessionclient.Result) string {
+	if c := strings.TrimSpace(res.ErrorCode); c != "" {
+		return c
+	}
+	if reason := strings.TrimSpace(res.Reason); reason != "" {
+		return sessionclient.ClassifyError(reason, res.NeverConnected)
+	}
+	return remoteFailureFallback
+}
+
 // handleSessionResult 处理一次 sessionclient.Run 的结果：
 // 成功退出 -> stepExit；可换端 -> stepNext；可本地回退 -> stepExit；
 // 否则 endAttempt + fatal 文案。
@@ -3787,13 +4098,35 @@ func (r *acpRunner) shouldMigrate(res sessionclient.Result) bool {
 func (r *acpRunner) handleSessionResult(c *client.Client, res sessionclient.Result, i int, targets []preflight.Target) stepResult {
 	b := targets[i].Backend
 	healthName := migrationTargetName(targets[i])
+	instanceID := targetInstanceID(targets[i])
 	if res.Exited {
-		r.mgr.NoteRemoteSuccess(healthName)
+		errCode := strings.TrimSpace(res.ErrorCode)
+		if res.Code != 0 {
+			if errCode == "" {
+				errCode = sessionclient.ClassifyExitError(res.Code, r.stderrTailText()+"\n"+res.StderrTail+"\n"+res.Reason)
+			}
+			errCode = normalizeFailureCode(res.Code, errCode, r.rec.Backend)
+		} else {
+			errCode = "-"
+		}
+		r.decisionf("spawn", "exit", errCode, "backend=%s exit=%d reason=%s", b.Name, res.Code, res.Reason)
+		r.mgr.NoteRemoteSuccessFor(healthName, instanceID)
 		r.pullWorkspace(c)
-		r.emitEnd(res.Code, res.Reason, res.Code != 0)
+		r.mergeStderrTail(res.StderrTail)
+		if res.Code != 0 {
+			errCode := res.ErrorCode
+			if errCode == "" {
+				errCode = sessionclient.ClassifyExitError(res.Code, r.stderrTailText()+"\n"+res.StderrTail+"\n"+res.Reason)
+			}
+			r.emitEnd(res.Code, res.Reason, true)
+			r.endTaskWithCode(res.Code, res.Reason, errCode)
+			return stepResult{action: stepExit, code: res.Code}
+		}
+		r.emitEnd(res.Code, res.Reason, false)
 		r.endTask(res.Code, "")
 		return stepResult{action: stepExit, code: res.Code}
 	}
+	errCode := resultErrorCode(res)
 	// Migration charges the source once per interruption. Do not clear its
 	// previous failures just because the broken transport had connected.
 	if res.ErrorCode == proto.CredSpawnRejected {
@@ -3807,33 +4140,51 @@ func (r *acpRunner) handleSessionResult(c *client.Client, res sessionclient.Resu
 	// 会话文件已在控制面持续同步，换一条健康租约 session/load 就能续跑；
 	// codeg 侧的 ACP 会话不中断（acp-remote 不退出）。
 	if res.Migratable && (res.ErrorCode == "stdin_offset_gap" || r.migrationOn()) {
+		// 已正常结算（turn_end/end_turn + 转录停长 + 无在飞 prompt）的会话
+		// 不进入迁移候选：否则会白烧预算并刷 no_alternative_lease 噪音。
+		if settled, reason := r.migrationSettledSkipReason(); settled {
+			from := migrationTargetName(targets[i])
+			r.migrateEvent("skip", from, "-", 0, reason, false)
+			r.logf("MIGRATE-SKIP trace=%s from=%s reason=%s", r.cfg.trace, from, reason)
+			r.revokeDispatchCred("settled-migration-skip", r.ctx.Err() != nil)
+			r.mgr.NoteRemoteSuccess(healthName)
+			if c != nil {
+				r.pullWorkspace(c)
+			}
+			r.emitEnd(0, "settled transcript: "+reason, false)
+			r.endTask(0, "")
+			return stepResult{action: stepExit, code: 0}
+		}
+		r.decisionf("spawn", "migrate", errCode, "backend=%s reason=%s", b.Name, res.Reason)
 		if r.f.verbose {
 			fmt.Fprintf(os.Stderr, "[acp-remote] %s 租约死亡，转入会话迁移 (trace=%s code=%s): %s\n",
-				b.Name, r.cfg.trace, res.ErrorCode, res.Reason)
+				b.Name, r.cfg.trace, errCode, res.Reason)
 		}
 		return stepResult{action: stepMigrate}
 	}
 	if res.NeverConnected || res.Migratable {
-		r.mgr.NoteRemoteFailure(healthName, res.Reason)
+		r.mgr.NoteRemoteFailureFor(healthName, instanceID, res.Reason)
 	} else {
-		r.mgr.NoteRemoteSuccess(healthName)
+		r.mgr.NoteRemoteSuccessFor(healthName, instanceID)
 	}
 	if res.Fallback && i < len(targets)-1 {
-		r.recordStepNext(b.Name, i+1, targets, res.Code, res.Reason, res.ErrorCode)
+		r.decisionf("spawn", "next", errCode, "backend=%s reason=%s", b.Name, res.Reason)
+		r.recordStepNext(b.Name, i+1, targets, res.Code, res.Reason, errCode)
 		if r.f.verbose {
 			fmt.Fprintf(os.Stderr, "[acp-remote] %s 未建立/未产出，换下一个远端 (trace=%s code=%s): %s\n",
-				b.Name, r.cfg.trace, res.ErrorCode, res.Reason)
+				b.Name, r.cfg.trace, errCode, res.Reason)
 		}
 		return stepResult{action: stepNext}
 	}
 	if res.Fallback && r.allowLocalFallback() {
+		r.decisionf("spawn", "local_fallback", errCode, "backend=%s reason=%s", b.Name, res.Reason)
 		if r.f.verbose {
 			fmt.Fprintf(os.Stderr, "[acp-remote] %s 不可用；本地回退 (trace=%s code=%s): %s\n",
-				b.Name, r.cfg.trace, res.ErrorCode, res.Reason)
+				b.Name, r.cfg.trace, errCode, res.Reason)
 		}
-		r.markLocal("session start failed: " + res.ErrorCode)
-		code := runLocalFallback(r.f.localAdapter, r.cfg.localCwd, r.f.adapterArgs, r.envPairs, r.in, r.cfg.trace)
-		r.emitEndOnce(code, "local", "local fallback: "+res.ErrorCode, code != 0)
+		r.markLocal("session start failed: " + errCode)
+		code := r.runLocalFallbackCaptured()
+		r.emitEndOnce(code, "local", "local fallback: "+errCode, code != 0)
 		r.endTask(code, "")
 		return stepResult{action: stepExit, code: code}
 	}
@@ -3847,14 +4198,15 @@ func (r *acpRunner) handleSessionResult(c *client.Client, res sessionclient.Resu
 	// 传输死亡/重连耗尽（含不可回退的异常结束）：END 记 code=1、fail=true
 	//（res.Code 此时是 pump 的未知哨兵 255，不进 END 的 code 字段）。
 	r.emitEnd(1, res.Reason, true)
-	r.endAttempt(res.Code, res.Reason, res.ErrorCode)
+	r.decisionf("spawn", "fatal", errCode, "backend=%s reason=%s", b.Name, res.Reason)
+	r.endAttempt(res.Code, res.Reason, errCode)
 	msg := fmt.Sprintf("远端会话异常结束: %s (error_code=%s code=%d backend=%s trace=%s)",
-		res.Reason, res.ErrorCode, res.Code, b.Name, r.cfg.trace)
-	r.surfaceFatal(res.ErrorCode, r.currentBackend(targets, i), msg)
+		res.Reason, errCode, res.Code, b.Name, r.cfg.trace)
+	r.surfaceFatal(errCode, r.currentBackend(targets, i), msg)
 	return stepResult{action: stepFatal, code: 1, fatal: msg}
 }
 
-// remoteTargets 返回按预检顺序排列的可用远端；Want 为空时返回全部可用项。
+// remoteTargets 返回按预检顺序排列的可用远端；Want 为空或 "auto" 时合并全部候选。
 // 显式 -backend 只有在 -fallback 时才追加其它远端。
 func remoteTargets(rt *router.Router, ctx context.Context, want string,
 	opts preflight.Options, fallback bool, trace string) ([]preflight.Target, string) {
@@ -3862,6 +4214,14 @@ func remoteTargets(rt *router.Router, ctx context.Context, want string,
 	mgr := sched.NewManager(pol, sched.OpenStore(""))
 	if opts.Routing == nil {
 		opts.Routing = &pol.Routing
+	}
+	if isAutoBackend(want) {
+		// -backend auto：合并全部候选并按 resident > colab > kaggle 严格分层；
+		// 控制平面在 Choose 内硬排除。
+		if strings.EqualFold(strings.TrimSpace(want), "auto") {
+			opts.Want = ""
+		}
+		want = ""
 	}
 	if want != "" {
 		plan, err := preflight.PreflightOne(ctx, rt, mgr, want, opts)
@@ -3886,6 +4246,15 @@ func remoteTargets(rt *router.Router, ctx context.Context, want string,
 					rejected = alt.RejectedText()
 				}
 			}
+			if len(out) > 0 && (aerr != nil || len(alt.Ordered) == 0) {
+				logDispatchDecision(trace, plan)
+			} else if aerr == nil {
+				logDispatchDecision(trace, alt)
+			} else {
+				logDispatchDecision(trace, plan)
+			}
+		} else {
+			logDispatchDecision(trace, plan)
 		}
 		return out, rejected
 	}
@@ -3893,6 +4262,7 @@ func remoteTargets(rt *router.Router, ctx context.Context, want string,
 	if err != nil {
 		return nil, err.Error()
 	}
+	logDispatchDecision(trace, plan)
 	return plan.Ordered, plan.RejectedText()
 }
 
@@ -4220,7 +4590,9 @@ func readExecutorPolicy(path string) (executorPolicy, error) {
 // 让 tar 名穿越出 /tmp/.acp-env。
 func buildArgv(ctx context.Context, c *client.Client, adapter string, adapterArgs, envPairs []string,
 	envFile bool, trace string) (argv []string, envPath string, err error) {
-	if envFile && hasSecretEnv(envPairs) {
+	// cred:// provider keys must never fall back to export-in-argv even when
+	// the operator disabled -env-file for other variables.
+	if (envFile || hasPiCredEnv(envPairs)) && hasSecretEnv(envPairs) {
 		remoteDir := "/tmp/.acp-env"
 		name := "acp-" + envFileTrace(trace) + ".env"
 		payload, rerr := renderEnvFile(envPairs)
@@ -4257,6 +4629,18 @@ func buildArgv(ctx context.Context, c *client.Client, adapter string, adapterArg
 	argv = append(argv, "/bin/sh", "-c", script, "acp-env", adapter)
 	argv = append(argv, adapterArgs...)
 	return argv, "", nil
+}
+
+// hasPiCredEnv reports whether envPairs carries a resolved cred:// provider
+// key injected by piauth (PI_CRED_KEY_*). These always go through the 0600
+// remote env file.
+func hasPiCredEnv(pairs []string) bool {
+	for _, p := range pairs {
+		if strings.HasPrefix(p, "PI_CRED_KEY_") {
+			return true
+		}
+	}
+	return false
 }
 
 // envPairsForSessionTmp 把 TMPDIR 指向当前落点的会话专属目录。
@@ -4347,6 +4731,32 @@ func cleanupEnvFile(c *client.Client, path string) {
 // 输出时调用方才会走到这里（sessionclient.Result.Fallback）。
 func runLocalFallback(localAdapter, localCwd string, adapterArgs, envPairs []string,
 	in *sessionclient.Input, trace string) int {
+	rw := tasklog.NewRedactingWriter(os.Stderr)
+	code := runLocalFallbackTo(localAdapter, localCwd, adapterArgs, envPairs, in, trace, rw)
+	_ = rw.Flush()
+	return code
+}
+
+// runLocalFallbackCaptured 是 runner 用的版本：stderr 同时进入统一脱敏 sink
+// （os.Stderr + errTail），退出码非 0 时 endAttempt 据此写 error_code。
+func (r *acpRunner) runLocalFallbackCaptured() int {
+	capTail := tasklog.NewTail(4096)
+	capRed := tasklog.NewRedactingWriter(capTail)
+	sink := r.stderrSink()
+	code := runLocalFallbackTo(r.f.localAdapter, r.cfg.localCwd, r.f.adapterArgs,
+		piauth.MergeEnvPairs(r.envPairs, r.piCredEnv),
+		r.in, r.cfg.trace, io.MultiWriter(sink, capRed))
+	r.flushStderr()
+	_ = capRed.Flush()
+	r.mergeStderrTail(capTail.String())
+	return code
+}
+
+func runLocalFallbackTo(localAdapter, localCwd string, adapterArgs, envPairs []string,
+	in *sessionclient.Input, trace string, stderr io.Writer) int {
+	if stderr == nil {
+		stderr = io.Discard
+	}
 	if in == nil {
 		in = sessionclient.NewInput(8 << 20)
 		go in.Feed(os.Stdin)
@@ -4354,18 +4764,18 @@ func runLocalFallback(localAdapter, localCwd string, adapterArgs, envPairs []str
 	cmd := exec.Command(localAdapter, adapterArgs...)
 	cmd.Dir = localCwd
 	cmd.Env = append(os.Environ(), envPairs...)
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	cmd.Stdout, cmd.Stderr = os.Stdout, stderr
 	// adapter 的本进程就是 codeg 的 ACP 端。本地回退子进程如果继承了 stdout，
 	// acp-remote 被 kill 后它会继续持有 codeg 的管道，导致 acp-conn 僵尸线程。
 	// Pdeathsig 保证父进程一死子进程就被内核回收。
 	cmd.SysProcAttr = procutil.ChildSysProcAttr()
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "acp-remote: 本地回退 stdin: %v (trace=%s)\n", err, trace)
+		fmt.Fprintf(stderr, "acp-remote: 本地回退 stdin: %v (trace=%s)\n", err, trace)
 		return 1
 	}
 	if err := cmd.Start(); err != nil {
-		fmt.Fprintf(os.Stderr, "acp-remote: 本地回退启动 %s: %v (trace=%s)\n", localAdapter, err, trace)
+		fmt.Fprintf(stderr, "acp-remote: 本地回退启动 %s: %v (trace=%s)\n", localAdapter, err, trace)
 		return 1
 	}
 	procutil.AttachJob(cmd)
@@ -4380,7 +4790,7 @@ func runLocalFallback(localAdapter, localCwd string, adapterArgs, envPairs []str
 	if ee, ok := err.(*exec.ExitError); ok {
 		return ee.ExitCode()
 	}
-	fmt.Fprintf(os.Stderr, "acp-remote: 本地回退失败: %v (trace=%s)\n", err, trace)
+	fmt.Fprintf(stderr, "acp-remote: 本地回退失败: %v (trace=%s)\n", err, trace)
 	return 1
 }
 

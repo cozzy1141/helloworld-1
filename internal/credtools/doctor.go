@@ -363,6 +363,31 @@ func Doctor(opts DoctorOptions) DoctorReport {
 		}
 		toolDetail = strings.Join(b, ", ") + " (run: bridge cred install)"
 	}
+	// Existence on PATH is not enough: a stale generated shim pointing at an
+	// old/missing bridge, an unreadable file, or a foreign shell script must
+	// not be audited as a ready credential plane. ReadFile is injected in unit
+	// tests; RunDoctor wires os.ReadFile so the CLI always reads target state.
+	if toolOK && opts.ReadFile != nil {
+		// Injected Stat fakes in unit tests may not know the real target file;
+		// fall back to the host stat on error so a readable valid shim whose
+		// bridge target exists is still accepted, while a missing target fails.
+		statFn := opts.stat
+		if opts.Stat != nil {
+			statFn = func(p string) (os.FileInfo, error) {
+				if fi, err := opts.Stat(p); err == nil {
+					return fi, nil
+				}
+				return os.Stat(p)
+			}
+		}
+		for _, pair := range []struct{ name, path string }{{HelperName, helper}, {LeaseName, lease}} {
+			if err := ReadAndVerifyCredentialTool(pair.name, pair.path, "", opts.ReadFile, statFn); err != nil {
+				toolOK = false
+				toolDetail = err.Error() + " (run: bridge cred install)"
+				break
+			}
+		}
+	}
 	rep.Checks = append(rep.Checks, DoctorCheck{
 		Name: "helpers", OK: toolOK, Fatal: coreFatal, Detail: toolDetail,
 	})
@@ -472,10 +497,7 @@ func Doctor(opts DoctorOptions) DoctorReport {
 // brokerRemoteRewriteOK reports whether effective global gitconfig rewrites
 // https://github.com/ to the broker git relay for BRIDGE_CRED_URL.
 func brokerRemoteRewriteOK(opts DoctorOptions) (bool, string) {
-	brokerURL := strings.TrimSpace(opts.getenv(EnvCredURL))
-	if brokerURL == "" {
-		return false, "no BRIDGE_CRED_URL; broker git remote form unknown"
-	}
+	brokerURL := EffectiveBrokerURL(opts.getenv(EnvCredURL))
 	prefix, ok := BrokerRemotePrefix(brokerURL)
 	if !ok {
 		return false, "BRIDGE_CRED_URL invalid for broker git remote"
@@ -632,6 +654,25 @@ func brokerHealthURLs(brokerURL string) []string {
 	return out
 }
 
+// brokerLivenessOK grades the healthz body, not just the HTTP status. An SPA
+// fallback (or any proxy) can answer 200 with HTML for unknown paths; only a
+// JSON object with the boolean field "ok":true is broker liveness.
+func brokerLivenessOK(body []byte) (bool, string) {
+	var v struct {
+		OK *bool `json:"ok"`
+	}
+	if err := json.Unmarshal(body, &v); err != nil {
+		return false, "body is not JSON {ok:true}"
+	}
+	if v.OK == nil {
+		return false, "JSON missing boolean ok"
+	}
+	if !*v.OK {
+		return false, "JSON ok=false"
+	}
+	return true, ""
+}
+
 func probeBroker(opts DoctorOptions, brokerURL string) DoctorCheck {
 	targets := brokerHealthURLs(brokerURL)
 	if len(targets) == 0 {
@@ -653,12 +694,17 @@ func probeBroker(opts DoctorOptions, brokerURL string) DoctorCheck {
 			last = "unreachable: " + RedactKeyish(err.Error())
 			continue
 		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		resp.Body.Close()
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			return DoctorCheck{Name: "broker", OK: true, Detail: "healthz HTTP " + fmt.Sprint(resp.StatusCode)}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			last = fmt.Sprintf("healthz HTTP %d", resp.StatusCode)
+			continue
 		}
-		last = fmt.Sprintf("healthz HTTP %d", resp.StatusCode)
+		if ok, why := brokerLivenessOK(body); !ok {
+			last = fmt.Sprintf("healthz HTTP %d %s", resp.StatusCode, why)
+			continue
+		}
+		return DoctorCheck{Name: "broker", OK: true, Detail: fmt.Sprintf("healthz HTTP %d JSON ok=true", resp.StatusCode)}
 	}
 	return DoctorCheck{Name: "broker", OK: false, Detail: last}
 }
@@ -712,6 +758,7 @@ func RunDoctor(args []string, version string, getenv func(string) string, stdout
 		CapabilityOnly: capOnly, Strict: strict,
 		RequireCapability: requireCap || strict,
 		SkipBroker:        skipBroke, Getenv: getenv,
+		ReadFile: os.ReadFile, Stat: os.Stat,
 	})
 	if asJSON {
 		enc := json.NewEncoder(stdout)

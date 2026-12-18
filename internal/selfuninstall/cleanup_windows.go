@@ -147,13 +147,28 @@ func removeWindowsService(name string, logf func(string, ...any)) error {
 // because -InstallDir can point at a shared directory.
 func scheduleSelfDelete(exe, installDir, task string, logf func(string, ...any)) error {
 	script := deferredCleanupScript(exe, installDir, task)
-	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script)
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		HideWindow:    true,
-		CreationFlags: windows.DETACHED_PROCESS | windows.CREATE_NEW_PROCESS_GROUP,
+	// Task Scheduler runs serve.cmd/bridge.exe inside a job object. Without
+	// CREATE_BREAKAWAY_FROM_JOB the detached helper can be killed as soon as
+	// the task's root process exits, leaving bridge.exe behind. Try breakaway
+	// first; some hardened jobs deny it (ACCESS_DENIED), so fall back to the
+	// plain detached flags and rely on MoveFileEx delete-on-reboot.
+	start := func(flags uint32) (*exec.Cmd, error) {
+		cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script)
+		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: flags}
+		err := cmd.Start()
+		return cmd, err
 	}
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("selfuninstall: start deferred cleanup: %w", err)
+	const createBreakawayFromJob = 0x01000000
+	baseFlags := uint32(windows.DETACHED_PROCESS | windows.CREATE_NEW_PROCESS_GROUP)
+	cmd, err := start(baseFlags | createBreakawayFromJob)
+	if err != nil {
+		if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			return fmt.Errorf("selfuninstall: start deferred cleanup: %w", err)
+		}
+		cmd, err = start(baseFlags)
+		if err != nil {
+			return fmt.Errorf("selfuninstall: start deferred cleanup (no breakaway): %w", err)
+		}
 	}
 	go func() { _ = cmd.Wait() }()
 	logf("self-uninstall: deferred file cleanup started (pid=%d)", cmd.Process.Pid)

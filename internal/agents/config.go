@@ -182,7 +182,30 @@ func isEnvRef(s string) bool {
 	if strings.HasPrefix(s, "$") && len(s) > 1 {
 		return true
 	}
-	return strings.HasPrefix(s, "{env:") && strings.HasSuffix(s, "}") && len(s) > len("{env:}")
+	if strings.HasPrefix(s, "{env:") && strings.HasSuffix(s, "}") && len(s) > len("{env:}") {
+		return true
+	}
+	// cred://<entry>（或 {cred:entry}）由控制面启动时经密钥库解析，值只经
+	// 进程环境/0600 临时 env 文件注入；配置文件里永远不落明文密钥。
+	if strings.HasPrefix(s, "cred://") && len(s) > len("cred://") {
+		return isCredEntryName(strings.TrimPrefix(s, "cred://"))
+	}
+	if strings.HasPrefix(s, "{cred:") && strings.HasSuffix(s, "}") && len(s) > len("{cred:}") {
+		return isCredEntryName(strings.TrimSuffix(strings.TrimPrefix(s, "{cred:"), "}"))
+	}
+	return false
+}
+
+func isCredEntryName(entry string) bool {
+	if entry == "" || entry != strings.TrimSpace(entry) {
+		return false
+	}
+	for _, r := range entry {
+		if r <= 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 // ---- command-code ----
@@ -290,6 +313,12 @@ func validatePiModels(raw []byte) error {
 	if _, ok := gp["models"].([]any); !ok {
 		return fmt.Errorf("providers.gptload.models 必须是数组（pi schema）")
 	}
+	if v, exists := gp["apiKey"]; exists {
+		key, ok := v.(string)
+		if !ok || !isEnvRef(key) {
+			return fmt.Errorf("providers.gptload.apiKey 必须是 $ENV_VAR、{env:VAR} 或 cred://ENTRY 引用，不能是裸密钥")
+		}
+	}
 	headers, ok := jsonObject(gp, "headers")
 	if !ok {
 		return fmt.Errorf("providers.gptload.headers 必须是对象")
@@ -320,6 +349,22 @@ func validatePiAuth(raw []byte) error {
 	}
 	if len(root) == 0 {
 		return fmt.Errorf("auth.json 至少需要一个 provider 条目")
+	}
+	for name, raw := range root {
+		prov, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		for _, field := range []string{"key", "apiKey", "token"} {
+			v, exists := prov[field]
+			if !exists {
+				continue
+			}
+			key, ok := v.(string)
+			if !ok || !isEnvRef(key) {
+				return fmt.Errorf("auth.json[%s].%s 必须是 $ENV_VAR、{env:VAR} 或 cred://ENTRY 引用，不能是裸密钥", name, field)
+			}
+		}
 	}
 	return nil
 }

@@ -105,13 +105,16 @@ func (s *Server) checkKeyGrant(repo string, grants []Grant) error {
 
 // DataHandler is what binds to 127.0.0.1:18996 (and via the tunnel to
 // colab.uglycat.cc/v1/cred/*).
+func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	// Liveness only: no entry count, no entry names.
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write([]byte(`{"ok":true}` + "\n"))
+}
+
 func (s *Server) DataHandler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		// Liveness only: no entry count, no entry names.
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"ok":true}` + "\n"))
-	})
+	mux.HandleFunc("/healthz", s.handleHealthz)
 	// Capability self-service (data plane): a lane reads its own grant
 	// coordinates with its own token. This is the one /v1/capability/*
 	// route on the data plane; issue/renew/revoke/list stay admin-only
@@ -185,9 +188,7 @@ func stripDataPrefix(h http.Handler) http.Handler {
 // AdminHandler is mounted on a 0600 unix socket only.
 func (s *Server) AdminHandler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"ok":true}` + "\n"))
-	})
+	mux.HandleFunc("/healthz", s.handleHealthz)
 	mux.HandleFunc("/v1/capability", s.handleIssue)
 	// The runner verifies fresh handoffs locally through the admin socket.
 	// This is the same token-authenticated inspection as on the data plane.
@@ -202,6 +203,7 @@ func (s *Server) AdminHandler() http.Handler {
 		// disabling it removes the routes, not just the handlers.
 		mux.HandleFunc("/v1/lease/bootstrap", s.handleLeaseBootstrap)
 		mux.HandleFunc("/v1/lease/renew", s.handleLeaseRenew)
+		mux.HandleFunc("/v1/lease/watch", s.handleLeaseWatch)
 		mux.HandleFunc("/v1/lease/end", s.handleLeaseEnd)
 		// Stage7: the dispatch/bootstrap path reuses a lease capability here
 		// (share for the lease's own lane, one-hop derive for another lane).

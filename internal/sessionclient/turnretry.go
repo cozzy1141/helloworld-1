@@ -70,6 +70,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/stickland1101/bridge/internal/sessionfile"
 )
 
 // TurnRetryConfig 是 turn 级重试的预算。Attempts<=0 表示关闭。
@@ -623,6 +625,32 @@ func continuePromptText(cause string) string {
 	return fmt.Sprintf("上一个 turn 因网关错误（%s）未能完成。请从停下的地方继续完成任务，不要从头重做已完成的工作；已写入磁盘的内容以磁盘现状为准。", cause)
 }
 
+// silentLengthCause is the retry cause used when a silent end_turn is
+// confirmed by the pi session-file tail as stopReason=length.
+const silentLengthCause = "silent_length_end_turn"
+
+// silentLengthContinuePromptText is the one-shot self-heal prompt for a
+// silent length end_turn: checkpoint existing work first, forbid whole-file
+// reads, and split the remaining work into small pieces.
+func silentLengthContinuePromptText() string {
+	return "上一个 turn 因输出上限被截断（stopReason=length），没有产生任何实质回复。请按以下顺序继续，不要从头重做：\n" +
+		"1. 先 checkpoint-push 已有工作：检查 git status，提交并推送当前分支上已完成的改动（不要丢弃任何已有改动）；\n" +
+		"2. 禁止整文件读取（不要 cat/read 整个大文件；用 rg 定位 + sed 小片段读取）；\n" +
+		"3. 把剩余工作拆成小块，一步一步完成，每完成一小块就 checkpoint，避免再次撑爆上下文/输出上限。"
+}
+
+func silentLengthBlockedText(info sessionfile.TailAssistantInfo, streak int) string {
+	return fmt.Sprintf("会话中断 (error_code=silent_length_end_turn): 连续 %d 次收到 end_turn 但最后一条 assistant 无实质文本，且会话文件尾确认 stopReason=length（output_tokens=%d）。已停止自动继续；请先压缩上下文或降低推理档，保存并 checkpoint-push 已完成后重发。",
+		streak, info.OutputTokens)
+}
+
+func silentLengthTailUnknownText(reason string) string {
+	if strings.TrimSpace(reason) == "" {
+		reason = "unknown"
+	}
+	return fmt.Sprintf("会话提示 (error_code=silent_length_tail_unknown): end_turn 后没有实质文本，但无法读取 pi 会话文件尾确认 stopReason（%s）；按 UNKNOWN 处理，不自动继续、不当作正常完成。", reason)
+}
+
 // UnknownNoticeText 是 unknown 通知（A §3.6）：上一次执行在传输中断时
 // 丢失联系，以下命令可能已经执行、结果未知。无清单时返回 ""，
 // 调用方此时用 continuePromptText 的原有文案，不做任何改动（防回归）。
@@ -820,7 +848,12 @@ type TurnRetrier struct {
 	evidence                 strings.Builder // 本 turn 命中的供应商瞬断证据片段（429/502/503/504/overloaded/重试标记）
 	sawToolCall              bool            // 本 turn 是否出现过 tool_call（实质产出）
 	sawText                  bool            // 本 turn 是否出现过实质 agent 文本（实质产出）
+	sawTextAfterTool         bool            // 最后一次 tool_call 之后是否出现过实质 agent 文本
 	sawAgentText             bool
+	silentLengthStreak       int // 本轮 prompt 连续确认 silent length 的次数
+	localCwd                 string
+	silentLengthProbe        func(sessionID string) (sessionfile.TailAssistantInfo, string, string)
+	onSilentLengthBlocked    func(sessionID, detail string)
 	usageSession             string
 	contextUsed, contextSize int64
 	attempts                 int    // 当前 prompt 已注入的重试次数
@@ -918,6 +951,39 @@ func (t *TurnRetrier) SetTraceID(id string) {
 	}
 	t.mu.Lock()
 	t.traceID = id
+	t.mu.Unlock()
+}
+
+// SetLocalCwd points the silent-length tail probe at the control-plane
+// session directory for this workspace.
+func (t *TurnRetrier) SetLocalCwd(cwd string) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.localCwd = cwd
+	t.mu.Unlock()
+}
+
+// SetSilentLengthTailProbe overrides the tail probe (tests/special callers).
+// fn returns (info, state, reason) where state is "ok", "length", or "unknown".
+func (t *TurnRetrier) SetSilentLengthTailProbe(fn func(sessionID string) (sessionfile.TailAssistantInfo, string, string)) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.silentLengthProbe = fn
+	t.mu.Unlock()
+}
+
+// SetOnSilentLengthBlocked registers the lane-inbox/fatal hook invoked when
+// the second consecutive silent length end_turn is confirmed.
+func (t *TurnRetrier) SetOnSilentLengthBlocked(fn func(sessionID, detail string)) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.onSilentLengthBlocked = fn
 	t.mu.Unlock()
 }
 
@@ -1060,6 +1126,7 @@ func (t *TurnRetrier) resetTurnStateLocked() {
 	t.evidence.Reset()
 	t.sawToolCall = false
 	t.sawText = false
+	t.sawTextAfterTool = false
 	t.sawAgentText = false
 	t.sawPiRetryMeta = false
 	t.providerFatal = ""
@@ -1186,8 +1253,11 @@ func (t *TurnRetrier) observeTurnStateLocked(line []byte) {
 			t.contextUsed, t.contextSize = msg.Params.Update.Used, msg.Params.Update.Size
 		}
 	}
-	if !t.sawToolCall && (bytes.Contains(line, []byte(`"tool_call"`)) || bytes.Contains(line, []byte(`"tool_call_update"`))) {
+	if bytes.Contains(line, []byte(`"tool_call"`)) || bytes.Contains(line, []byte(`"tool_call_update"`)) {
 		t.sawToolCall = true
+		// A tool event ends the previous assistant text segment; only text
+		// emitted after the last tool completion counts as the wrap-up.
+		t.sawTextAfterTool = false
 	}
 	// settle 宽限层证据：_meta.piAcp 里的重试字段（适配器版本不同，字段名
 	// 不固定，见 piAcpHasRetry）。判定须在 errTextCap 早退之前做：证据行
@@ -1231,6 +1301,7 @@ func (t *TurnRetrier) ObserveClientLine(line []byte) []byte {
 				// 新的 turn：清掉上一 turn 的显形状态（扩容 B）。
 				t.providerFatal = ""
 				t.fatalNoticeSent = false
+				t.silentLengthStreak = 0
 				if req.sessionID != "" {
 					t.sessionID = req.sessionID
 				}
@@ -1276,6 +1347,7 @@ func (t *TurnRetrier) ObserveClientLine(line []byte) []byte {
 		t.errText.Reset()
 		t.resetTurnStateLocked()
 		t.attempts = 0
+		t.silentLengthStreak = 0
 		t.retryCause = ""
 		t.pendingMethod[req.id] = "session/prompt"
 		sid := t.sessionID
@@ -1293,6 +1365,34 @@ func (t *TurnRetrier) ObserveClientLine(line []byte) []byte {
 		t.logf("TURN-RETRY-TRACK method=session/new id=%s session=%s", req.id, sid)
 	}
 	return nil
+}
+
+// probeSilentLengthLocked checks the local pi session file tail for the
+// current session. state is "length" only when the last assistant message is
+// confirmed stopReason=length; unreadable/missing/no-assistant tails return
+// "unknown" with a reason (never false-positive as length, never fake OK).
+func (t *TurnRetrier) probeSilentLengthLocked(sessionID string) (sessionfile.TailAssistantInfo, string, string) {
+	if t.silentLengthProbe != nil {
+		return t.silentLengthProbe(sessionID)
+	}
+	if sessionID == "" {
+		return sessionfile.TailAssistantInfo{}, "unknown", "no_session_id"
+	}
+	path := sessionfile.FindByID(sessionID, t.localCwd, "", true)
+	if path == "" {
+		return sessionfile.TailAssistantInfo{}, "unknown", "session_file_not_found"
+	}
+	info, err := sessionfile.ReadTailAssistantFile(path)
+	if err != nil {
+		return sessionfile.TailAssistantInfo{}, "unknown", "read_error:" + err.Error()
+	}
+	if !info.Found {
+		return info, "unknown", "no_assistant_tail"
+	}
+	if strings.EqualFold(info.StopReason, "length") || strings.EqualFold(info.StopReason, "max_tokens") {
+		return info, "length", "stopReason=" + info.StopReason
+	}
+	return info, "ok", "stopReason=" + info.StopReason
 }
 
 // ObserveServerLine 处理一行服务端回来的原始行。返回要写给 codeg 的字节：
@@ -1338,6 +1438,7 @@ func (t *TurnRetrier) ObserveServerLine(line []byte) (out []byte) {
 		t.observeTurnStateLocked(line)
 		if isSubstantiveAgentText(text) {
 			t.sawText = true
+			t.sawTextAfterTool = true
 		}
 		// 扩容 B：agent 文本里出现 freeblock 通知 / billing 类确定性
 		// 失败时立即显形，并停掉重试循环（不再扣响应、不再注入）。
@@ -1518,16 +1619,84 @@ func (t *TurnRetrier) ObserveServerLine(line []byte) (out []byte) {
 	form := "rejected"
 	// emptyInPiBackoff：本回合 empty 是否落在 Pi 自动重试退避窗口内（扩容 A）。
 	emptyInPiBackoff := false
-	if stopReason == "end_turn" {
-		if isEndTurn504Text(t.errText.String()) {
+	if stopReason == "end_turn" || stopReason == "max_tokens" {
+		if stopReason == "end_turn" && isEndTurn504Text(t.errText.String()) {
 			dec = turnRetryDecision{retry: true, rule: "end_turn_text_504", cause: "HTTP 504"}
 			form = "end_turn_text_504"
-		} else if !t.sawToolCall && !t.sawText {
-			// L4：零产出 turn。只有真的出现瞬断证据才重试；证据为空时
-			// 保持旧行为（not-failed，正常放行），不打扰正常的空 turn。
-			dec = decideSilentEndTurnRetry(t.errText.String(), t.evidence.String())
-			if dec.retry {
-				form = "end_turn_silent_gateway_error"
+		} else if !t.sawTextAfterTool {
+			// 静默 length 嫌疑：end_turn + 最后一次工具完成后没有实质
+			// agent 文本（完全没有工具时即零文本）。动作前读 pi 会话
+			// 文件尾确认 stopReason=length；UNKNOWN 不误报也不装正常。
+			info, state, reason := t.probeSilentLengthLocked(t.sessionID)
+			switch state {
+			case "length":
+				t.silentLengthStreak++
+				if t.silentLengthStreak >= 2 {
+					notice := AgentMessageChunk(t.sessionID, silentLengthBlockedText(info, t.silentLengthStreak))
+					trace := ""
+					if t.traceID != "" {
+						trace = " trace=" + t.traceID
+					}
+					t.logf("TURN-RETRY-VISIBLE-ERROR code=silent_length_end_turn attempts=%d session=%s output_tokens=%d streak=%d%s",
+						t.attempts, t.sessionID, info.OutputTokens, t.silentLengthStreak, trace)
+					if t.onSilentLengthBlocked != nil {
+						detail := fmt.Sprintf("session=%s streak=%d output_tokens=%d stopReason=length trace=%s", t.sessionID, t.silentLengthStreak, info.OutputTokens, t.traceID)
+						t.onSilentLengthBlocked(t.sessionID, detail)
+					}
+					if injected && t.promptID != "" {
+						if rw := rewriteResponseID(line, resp.id, t.promptID); rw != nil {
+							return append(notice, rw...)
+						}
+					}
+					return append(notice, line...)
+				}
+				dec = turnRetryDecision{retry: true, rule: "end_turn_silent_length", cause: silentLengthCause}
+				form = "end_turn_silent_length"
+				trace := ""
+				if t.traceID != "" {
+					trace = " trace=" + t.traceID
+				}
+				t.logf("TURN-RETRY-SILENT-LENGTH session=%s streak=%d output_tokens=%d state=%s%s",
+					t.sessionID, t.silentLengthStreak, info.OutputTokens, reason, trace)
+			case "unknown":
+				trace := ""
+				if t.traceID != "" {
+					trace = " trace=" + t.traceID
+				}
+				// 既有的零产出+L4 证据路径和已注入重试的收尾路径保持原行为：
+				// 该重试继续重试，不因拿不到会话文件而拦死。
+				if !t.sawToolCall && !t.sawText {
+					dec = decideSilentEndTurnRetry(t.errText.String(), t.evidence.String())
+					if dec.retry {
+						form = "end_turn_silent_gateway_error"
+						break
+					}
+				}
+				if injected || (!t.sawToolCall && !t.sawText) {
+					dec = turnRetryDecision{rule: "not-failed"}
+					break
+				}
+				// 有工具调用、最后一次工具后无实质文本，但会话文件不可读：
+				// 不误判为 length，也不假装正常完成，显形说明降级。
+				notice := AgentMessageChunk(t.sessionID, silentLengthTailUnknownText(reason))
+				t.logf("TURN-RETRY-UNKNOWN rule=end_turn_silent_length_tail_unknown reason=%s session=%s%s",
+					reason, t.sessionID, trace)
+				if injected && t.promptID != "" {
+					if rw := rewriteResponseID(line, resp.id, t.promptID); rw != nil {
+						return append(notice, rw...)
+					}
+				}
+				return append(notice, line...)
+			default:
+				if !t.sawToolCall && !t.sawText {
+					// 旧 L4：零产出 + 瞬断证据。
+					dec = decideSilentEndTurnRetry(t.errText.String(), t.evidence.String())
+					if dec.retry {
+						form = "end_turn_silent_gateway_error"
+					}
+				} else {
+					dec = turnRetryDecision{rule: "not-failed"}
+				}
 			}
 		} else {
 			dec = turnRetryDecision{rule: "not-failed"}
@@ -1754,7 +1923,14 @@ func (t *TurnRetrier) fireRetry(gen int) {
 	id := turnRetryIDPrefix + strconv.Itoa(attempt)
 	t.pendingMethod[strconv.Quote(id)] = "session/prompt"
 	t.mu.Unlock()
-	line := buildContinuePrompt(id, sid, ContinuePromptTextWithUnknown(cause, unknown))
+	promptText := ContinuePromptTextWithUnknown(cause, unknown)
+	if cause == silentLengthCause {
+		promptText = silentLengthContinuePromptText()
+		if len(unknown) > 0 {
+			promptText = UnknownNoticeText(unknown) + "\n\n" + promptText
+		}
+	}
+	line := buildContinuePrompt(id, sid, promptText)
 	t.logf("TURN-RETRY-INJECT attempt=%d session=%s cause=%s%s", attempt, sid, cause, traceSuffix)
 	if t.inject != nil {
 		t.inject(line)

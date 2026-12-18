@@ -201,7 +201,10 @@ token（以及可选的二进制/日志/安装目录）。设备本身仍需在 
 
 relay 在“策略/后端被删”或“注册签名不匹配（token 已吊销/轮换）”时，会在
 关闭注册 WS 前回一行机器可读的 `ERR deregistered` / `ERR unauthorized`。
-新 `bridge.exe` 收到后不再进入退避重连，而是：
+新 `bridge.exe` 收到后不再进入退避重连。CLI `bridge executor offboard` 在删除
+最后一份共用策略后会把 relay group 置为 disabled；relay 停用状态下仍会读策略
+真相源：若该设备确实已被删除仍回 `ERR deregistered`，而运维临时停组（策略仍
+存在）只普通断开、不发永久拒绝，避免误卸载。收到永久拒绝后：
 
 1. 停止并注销 `bridge-serve` 计划任务（若历史/自建同名 SCM 服务存在，也执行
    `sc.exe stop/delete`）；

@@ -207,6 +207,49 @@ class SocketRewriteTest(unittest.TestCase):
         self.assertIn("Input/output error", text)
         self.assertNotIn("does not exist", text)
 
+    def test_broker_gate_enotdir_and_eperm_classification(self):
+        # ENOTDIR (a path component is a regular file) is still a
+        # missing-socket state, not a permission/other error.
+        blocker = self.root / "not-a-dir"
+        blocker.write_text("x")
+        enotdir = str(blocker / "codeg-delegation-8.sock")
+        res = mod.broker_unavailable("check_user_feedback", enotdir)
+        self.assertIsNotNone(res)
+        text = res["content"][0]["text"]
+        self.assertIn("does not exist", text)
+        self.assertNotIn("permission denied", text)
+        # EPERM is the second permission errno; it must be preserved
+        # exactly like EACCES, never relabelled as a missing socket.
+        err = PermissionError(errno.EPERM, "Operation not permitted",
+                             self.direct)
+        with mock.patch.object(mod.os, "stat", side_effect=err):
+            res = mod.broker_unavailable("check_user_feedback", self.direct)
+        self.assertIsNotNone(res)
+        self.assertTrue(res.get("isError"), res)
+        text = res["content"][0]["text"]
+        self.assertIn("permission denied", text)
+        self.assertIn("Operation not permitted", text)
+        self.assertNotIn("does not exist", text)
+
+    def test_broker_gate_rearms_when_configured_socket_disappears(self):
+        # The path checked is the one configured via --socket-path (both
+        # forms). A socket that appears lets the call through, and one
+        # that disappears again re-arms the gate instead of caching
+        # "present".
+        for argv in (["--socket-path", self.direct],
+                     ["--x", "--socket-path=%s" % self.direct]):
+            path = mod._extract_socket_path(argv)
+            self.assertEqual(path, self.direct)
+            res = mod.broker_unavailable("check_user_feedback", path)
+            self.assertIsNotNone(res)
+            self.assertIn(self.direct, res["content"][0]["text"])
+            Path(self.direct).touch()
+            self.assertIsNone(
+                mod.broker_unavailable("check_user_feedback", path))
+            Path(self.direct).unlink()
+            self.assertIsNotNone(
+                mod.broker_unavailable("check_user_feedback", path))
+
     def test_mock_broker_roundtrip_over_rewritten_path(self):
         # Normal path: real UDS mock broker at the rewritten candidate;
         # rewrite must point there and a round-trip must succeed.

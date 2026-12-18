@@ -18,6 +18,7 @@ import (
 	"github.com/stickland1101/bridge/internal/proto"
 	"github.com/stickland1101/bridge/internal/session"
 	"github.com/stickland1101/bridge/internal/sessionlog"
+	"github.com/stickland1101/bridge/internal/tasklog"
 )
 
 // ResumeState 是一条可跨进程恢复的执行端会话凭据。
@@ -202,6 +203,10 @@ type Result struct {
 	// ErrorCode 是 Reason 的稳定机器可读分类，供 codeg/UI 与日志聚合。
 	// 例如 adapter_start_failed / resume_expired / backend_busy / queue_timeout。
 	ErrorCode string
+	// StderrTail 是执行端转发的 stderr 尾部（已脱敏、限长）。退出/Initialize
+	// 失败时由调用方写进 tasks.jsonl，避免第三方 adapter 只往 stderr 报错时
+	// 控制面完全看不到原因。
+	StderrTail string
 	// RemotePID 是执行端 Meta 帧里的进程 PID（拿不到时为 0）。
 	RemotePID int
 	// Migratable 表示这次失败属于“执行端/租约级传输死亡”：会话已经建立
@@ -259,6 +264,45 @@ func ClassifyError(reason string, neverConnected bool) string {
 		return "connect_failed"
 	}
 	return "remote_error"
+}
+
+// ClassifyErrorWithStderr 在 reason 之外结合子进程 stderr 做分类：
+// 模型 503 / PATH 环境问题常常只出现在 stderr，reason 本身只有 exit code。
+func ClassifyErrorWithStderr(reason string, neverConnected bool, stderr string) string {
+	base := ClassifyError(reason, neverConnected)
+	switch base {
+	case "adapter_start_failed", proto.CredSpawnRejected, "resume_expired",
+		"duplicate_session", "already_exited", "migration_takeover_failed",
+		"replay_gap", "transport_abnormal_close", "queue_timeout",
+		"backend_busy", "cancelled":
+		// These are explicit protocol/executor classes already decided by the
+		// reason; keep them stable (missing adapter executable stays
+		// adapter_start_failed, not path_env).
+		return base
+	}
+	if c := tasklog.ClassifyStderr(reason); c != "" {
+		return c
+	}
+	if c := tasklog.ClassifyStderr(stderr); c != "" {
+		return c
+	}
+	return base
+}
+
+// ClassifyExitError 给收到 exit 帧但非 0 的会话一个稳定 error_code。
+// detail 可传 stderr 尾部、reason 或错误文本；识别不出具体类别时回退
+// adapter_exited，绝不返回空串。
+func ClassifyExitError(code int, detail string) string {
+	if code == 0 {
+		return ""
+	}
+	if c := tasklog.ClassifyStderr(detail); c != "" {
+		return c
+	}
+	if c := ClassifyError(detail, false); c != "remote_error" {
+		return c
+	}
+	return "adapter_exited"
 }
 
 // hasStandaloneCode 判断 code 是否作为独立数字出现在 s 中。
@@ -419,6 +463,23 @@ type pump struct {
 	// 生命周期存活、跨重连保留累积状态；重连重放已被 seq 去重挡住，
 	// 不会重复累积。仅 readLoop/Run 收尾的同一 goroutine 访问。
 	termDisp *termDisplay
+
+	// stderrTail 捕获远端转发的 stderr 尾部，用于退出故障分类与 tasks.jsonl。
+	stderrTail *tasklog.TailBuffer
+}
+
+func (p *pump) captureStderr(data []byte) {
+	if p.stderrTail == nil {
+		p.stderrTail = tasklog.NewTail(4096)
+	}
+	_, _ = p.stderrTail.Write(data)
+}
+
+func (p *pump) stderrTailString() string {
+	if p.stderrTail == nil {
+		return ""
+	}
+	return tasklog.TailText(tasklog.RedactSecrets(p.stderrTail.String()), 4096)
 }
 
 // termDisplayTransformer 取（懒建）本 pump 的显示归一化器。
@@ -538,7 +599,7 @@ func randHex(n int) string {
 // ctx 取消表示调用方要走了（shim 收到终止信号）：会通知执行端立即回收会话，
 // 而不是让远端进程空等一个 detach 宽限期。
 func Run(ctx context.Context, cfg Config) Result {
-	p := &pump{cfg: cfg.withDefaults(), id: randHex(8), token: randHex(16)}
+	p := &pump{cfg: cfg.withDefaults(), id: randHex(8), token: randHex(16), stderrTail: tasklog.NewTail(4096)}
 	cfg = p.cfg
 	if rf := cfg.ResumeFrom; rf != nil && rf.SessionID != "" && rf.ResumeToken != "" {
 		// 跨进程唤醒：从持久状态恢复身份，首帧即按 attach 走。
@@ -575,7 +636,7 @@ func Run(ctx context.Context, cfg Config) Result {
 
 		switch out.kind {
 		case outExit:
-			return Result{Code: out.code, Exited: true, RemotePID: p.remotePID}
+			return p.exitResult(out.code)
 		case outReload:
 			p.flushTermDisplay()
 			cfg.Logf("SESSION-RELOAD %v", out.err)
@@ -694,6 +755,16 @@ func (p *pump) result(reason string) Result { return p.resultWith(reason, false)
 // 只看本次原因，不把早先的传输抖动当成可迁移的依据。
 func (p *pump) resultTerminal(reason string) Result { return p.resultWith(reason, true) }
 
+func (p *pump) exitResult(code int) Result {
+	tail := p.stderrTailString()
+	res := Result{Code: code, Exited: true, RemotePID: p.remotePID, StderrTail: tail}
+	if code != 0 {
+		res.Reason = fmt.Sprintf("adapter exited with code %d", code)
+		res.ErrorCode = ClassifyExitError(code, tail)
+	}
+	return res
+}
+
 func (p *pump) resultWith(reason string, terminal bool) Result {
 	// 收尾冲刷未拼完的显示归一化半行，绝不丢行（重连重试期不走这里）。
 	p.flushTermDisplay()
@@ -705,7 +776,8 @@ func (p *pump) resultWith(reason string, terminal bool) Result {
 		Fallback: !p.hasOutput && p.cfg.Input.Base() == 0 && (!p.established || !p.legacy),
 		Reason:   reason,
 	}
-	res.ErrorCode = ClassifyError(reason, res.NeverConnected)
+	res.StderrTail = p.stderrTailString()
+	res.ErrorCode = ClassifyErrorWithStderr(reason, res.NeverConnected, res.StderrTail)
 	res.RemotePID = p.remotePID
 	// 只有“会话建立过 + 没有 exit 帧 + 传输类死因”才可迁移：agent 正常
 	// 退出、协议错误、从未连上都保持原有处置（换后端/本地回落/致命）。
@@ -1040,6 +1112,7 @@ func (p *pump) readLoop(c *conn, ws *websocket.Conn, seqMode, ackMode bool, aliv
 			}
 			w := cfg.Stdout
 			if f.Type == proto.TypeStderr {
+				p.captureStderr(f.Data)
 				w = cfg.Stderr
 				_, _ = w.Write(f.Data)
 			} else {

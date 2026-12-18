@@ -92,10 +92,12 @@ const (
 	// bound to one (lease, lane) pair for its whole life; renewal and end are
 	// only accepted from that pair, renewals are rate-limited and counted, and
 	// the sliding window can never pass the hard cap.
-	CodeLeaseMismatch    DenialCode = "lease-mismatch"
-	CodeRenewTooSoon     DenialCode = "renew-too-soon"
-	CodeRenewCapReached  DenialCode = "renew-cap-reached"
-	CodeLeaseScopeDenied DenialCode = "lease-scope-denied"
+	CodeLeaseMismatch     DenialCode = "lease-mismatch"
+	CodeRenewTooSoon      DenialCode = "renew-too-soon"
+	CodeRenewCapReached   DenialCode = "renew-cap-reached"
+	CodeLeaseScopeDenied  DenialCode = "lease-scope-denied"
+	CodeDuplicateWatcher  DenialCode = "duplicate-watcher"
+	CodeWatcherSuperseded DenialCode = "watcher-superseded"
 )
 
 // Denial is a policy refusal. It carries no secret and no request body, only
@@ -958,7 +960,7 @@ func (c *Capability) remainingTokens(g *Grant) int64 {
 }
 
 // DefaultGrants is the保守 default pre-authorization: read everything in the
-// bound repo, write only lane branches (fix/*, feat/*, investigate/*), never
+// bound repo, write only lane branches (fix/*, feat/*), never
 // integration refs, never force, never delete. The ref set comes from
 // DefaultLaneRefAllow, the same single source normalizePolicy's git entry
 // default and ValidateLaneRefSync use, so the three cannot drift apart.

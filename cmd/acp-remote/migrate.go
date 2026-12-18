@@ -24,7 +24,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"sort"
 	"strings"
@@ -404,7 +403,11 @@ func (r *acpRunner) migrationCooldownUntil(t preflight.Target) int64 {
 	if r == nil || r.mgr == nil || r.mgr.Colab == nil {
 		return 0
 	}
-	return r.mgr.Colab.Health[migrationTargetName(t)].CooldownUntil
+	h := r.mgr.Colab.Health[migrationTargetName(t)]
+	if id := targetInstanceID(t); id != "" && !sched.HealthMatchesInstance(h.InstanceID, id) {
+		return 0
+	}
+	return h.CooldownUntil
 }
 
 func migrationTargetName(t preflight.Target) string {
@@ -416,9 +419,14 @@ func migrationTargetName(t preflight.Target) string {
 
 // exhaustedReason 给 phase=exhausted 一个能看懂的 result：有明确的
 // 「无可换租约」原因时带上原因；否则保持旧文案 budget_exhausted。
+// 全冷却原因已带 migration_cooldown 结构化前缀，不再套 no_alternative_lease。
 func exhaustedReason(noAlt string) string {
-	if strings.TrimSpace(noAlt) == "" {
+	noAlt = strings.TrimSpace(noAlt)
+	if noAlt == "" {
 		return "budget_exhausted"
+	}
+	if strings.HasPrefix(noAlt, migrationCooldownCode+":") {
+		return noAlt
 	}
 	return "no_alternative_lease: " + noAlt
 }
@@ -515,17 +523,21 @@ func (r *acpRunner) migrationTargetLedger(deadline time.Time, tried *migrationTr
 		eligible := make(map[leaseGeneration]int, len(plan.Ordered))
 		shouldRecheck := len(plan.Ordered) == 0
 		var skipped []string
+		otherSkipped, coolSkipped := 0, 0
+		coolByIndex := make(map[int]migrationCooldown, len(plan.Ordered))
 		for i, target := range plan.Ordered {
 			gen := migrationLeaseGeneration(target)
 			if dead := r.migrationLeaseDead(target, now); dead != "" {
 				r.noteDeadLeaseCred(target, dead)
 				shouldRecheck = shouldRecheck || tried.attempts[gen]
 				skipped = append(skipped, migrationTargetName(target)+": "+dead)
+				otherSkipped++
 				continue
 			}
 			shouldRecheck = true
 			if tried.contains(gen) {
 				skipped = append(skipped, migrationTargetName(target)+": 已试过")
+				otherSkipped++
 				continue
 			}
 			if r.admitFn != nil {
@@ -538,17 +550,28 @@ func (r *acpRunner) migrationTargetLedger(deadline time.Time, tried *migrationTr
 					continue
 				}
 			}
+			coolByIndex[i] = r.migrationCooldownFor(target, now)
 			// Cached pool aliases do not own a second claim. Prefer the
 			// original claim holder when the same generation appears twice.
 			if prev, ok := eligible[gen]; !ok || (plan.Ordered[prev].Inflight == "" && target.Inflight != "") {
 				eligible[gen] = i
 			}
 		}
-		sel := -1
+		// 健康候选优先；只有没有健康候选时才用 half-open 探活候选。
+		sel, probeSel := -1, -1
 		for _, i := range eligible {
+			if coolByIndex[i].State == "half-open" {
+				if probeSel < 0 || i < probeSel {
+					probeSel = i
+				}
+				continue
+			}
 			if sel < 0 || i < sel {
 				sel = i
 			}
+		}
+		if sel < 0 {
+			sel = probeSel
 		}
 		// Only the chosen target inherits a reservation. Release every other
 		// claim, including claims acquired just before cancellation/expiry.
@@ -565,6 +588,10 @@ func (r *acpRunner) migrationTargetLedger(deadline time.Time, tried *migrationTr
 			}
 		}
 		if sel >= 0 {
+			if c := coolByIndex[sel]; c.State == "half-open" {
+				r.logf("MIGRATE-HALF-OPEN trace=%s lease=%s tier=%s state=half-open reason=%s probe=true",
+					r.cfg.trace, migrationTargetName(plan.Ordered[sel]), c.Tier, c.Reason)
+			}
 			return plan.Ordered[sel], true, ""
 		}
 
@@ -578,8 +605,9 @@ func (r *acpRunner) migrationTargetLedger(deadline time.Time, tried *migrationTr
 		var rolled string
 		for _, name := range names {
 			until := plan.Cooldowns[name]
-			left := time.Unix(until, 0).Sub(now)
-			skipped = append(skipped, fmt.Sprintf("%s: cooldown %s left", name, max(0, left).Round(time.Millisecond)))
+			cool := r.migrationCooldownByName(name, until, now)
+			skipped = append(skipped, cool.blocker(name))
+			coolSkipped++
 			if p, ok := coolProgress[name]; ok && until > p.until {
 				rolled = fmt.Sprintf("冷却没有随等待缩短: %s 已等 %s，解冻点后移；继续等只会吃满预算", name, p.waited.Round(time.Millisecond))
 				continue
@@ -597,6 +625,9 @@ func (r *acpRunner) migrationTargetLedger(deadline time.Time, tried *migrationTr
 		}
 		if lastWhy == "" {
 			lastWhy = "预检无可用目标"
+		}
+		if coolSkipped > 0 && otherSkipped == 0 && migrationOnlyCooldownRejects(plan) {
+			lastWhy = migrationCooldownCode + ": " + lastWhy
 		}
 		if !shouldRecheck && len(names) == 0 {
 			return preflight.Target{}, false, lastWhy
@@ -724,13 +755,15 @@ func (r *acpRunner) prepareMigrationLease(ctx context.Context, target preflight.
 	if err := r.forcePushWorkspace(ctx, c); err != nil {
 		return c, nil, "", fmt.Errorf("workspace push: %w", err)
 	}
-	if r.cfg.rt != nil && r.cfg.rt.Config().SyncPiAuth && sched.Class(r.cfg.agent) == "pi" {
-		piauth.SyncAll(ctx, c, piauth.RemoteAgentDir(target.Health), "", r.logf)
+	piCredEnv, piCredErr := r.syncPiCredRefs(ctx, c, target.Health)
+	if piCredErr != nil {
+		return c, nil, "", fmt.Errorf("pi_cred_ref_failed: %w", piCredErr)
 	}
+	r.piCredEnv = piCredEnv
 	if errCode, err := r.refreshBeforeDispatch(ctx, c, &target); err != nil {
 		return c, nil, "", fmt.Errorf("%s: %w", errCode, err)
 	}
-	envPairs := r.envPairsForSessionTmp(ctx, c, target.Health)
+	envPairs := piauth.MergeEnvPairs(r.envPairsForSessionTmp(ctx, c, target.Health), piCredEnv)
 	// Stage4: a migration is a new lease, so it needs its own capability
 	// bound to that lease. Do not replace the active handle until the new env
 	// file is uploaded: a failed attempt must leave the serving lease's
@@ -747,6 +780,7 @@ func (r *acpRunner) prepareMigrationLease(ctx context.Context, target preflight.
 	}
 	if newHandle != nil {
 		r.credDispatch.replace(newHandle, r.credDispatch.logf, r.cfg.trace)
+		r.armDispatchRepoProbe(newHandle, target.Backend.Name)
 	}
 	return c, argv, envPath, nil
 }
@@ -780,7 +814,7 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 	// srcName is a routing/log label. A generic pool row can serve many
 	// leases; cooling that row would also reject its healthy peers.
 	if name := migrationTargetName(source); name != "" {
-		r.mgr.NoteRemoteFailure(name, res.Reason)
+		r.mgr.NoteRemoteFailureFor(name, targetInstanceID(source), res.Reason)
 	}
 	r.logf("MIGRATE-START trace=%s from=%s reason=%s code=%s budget=%s leases=%d",
 		r.cfg.trace, srcName, res.Reason, res.ErrorCode, cfg.total, cfg.maxLeases)
@@ -832,6 +866,7 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 	// 读游标只认目标端回执；本轮从 0 起算，任何进度都要靠 confirm() 换来。
 	cursor := session.ReadCursor{}
 	redrives := 0
+	noAltWait := 0
 	for {
 		if !ledger.slotsLeft() {
 			// 名额用完 / 无可换租约：先把待处理 prompt 自动重驱一次（FI-2）。
@@ -857,8 +892,41 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 		r.inflight.releaseAll()
 		target, ok, why := r.migrationTargetLedger(deadline, tried, cfg.recheck, ledger)
 		if !ok {
-			noAlt = why
-			break
+			// A recheck can cross the deadline at the ledger boundary and return
+			// an empty why; keep the last concrete no-alt reason so the terminal
+			// blocked frame reports no_alternative_lease instead of a generic
+			// budget_exhausted.
+			if why != "" {
+				noAlt = why
+			}
+			// 没有一条可换的租约（全死/全冷却/预检空）时，选路器可能立即返回。
+			// 迁移不是终局：在墙钟预算内按有界退避继续观察新租约，替代租约出现
+			// 就重新进入选路并 resume 原会话；只有预算耗尽才 surface blocked。
+			now := time.Now()
+			remaining := time.Until(deadline)
+			if ledger.wallExhausted(now) || r.ctx.Err() != nil || remaining <= 0 {
+				break
+			}
+			wait := migrationNoAltBackoff(cfg.recheck, noAltWait)
+			if wait > remaining/2 {
+				wait = remaining / 2
+			}
+			if wait <= 0 {
+				break
+			}
+			noAltWait++
+			r.logf("MIGRATE-NOALT-WAIT trace=%s wait=%s n=%d reason=%s",
+				r.cfg.trace, wait.Round(time.Millisecond), noAltWait, why)
+			r.migrateEvent("noalt-wait", srcName, "-", wait, why, false)
+			if r.cfg.rt != nil {
+				for _, b := range r.cfg.rt.Config().Backends {
+					r.cfg.rt.Invalidate(b.Name)
+				}
+			}
+			if !r.migrationSleep(wait) {
+				break
+			}
+			continue
 		}
 		// 接手新租约的预留：绑定成功（OnWelcome）/失败/再改选都会交还。
 		r.inflight.holdTarget(target)
@@ -1022,6 +1090,10 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 			}
 		}
 		cleanupEnvFile(c, envPath)
+		if pf := r.takeRepoProbeFailure(); pf != nil {
+			s := r.repoProbeBlockedResult(pf, tgtName)
+			return mres, mc, target, &s
+		}
 
 		if att.ok {
 			// session/load 真的成功了：会话已在新租约上重建，这才是 resumed。
@@ -1053,7 +1125,7 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 			r.cfg.trace, tgtName, att.degraded, loadErr)
 		r.migrateEvent("load-failed", curName, tgtName, time.Since(step), loadErr, true)
 		if mres.ErrorCode != proto.CredSpawnRejected {
-			r.mgr.NoteRemoteFailure(tgtName, loadErr)
+			r.mgr.NoteRemoteFailureFor(tgtName, targetInstanceID(target), loadErr)
 		}
 		// 该租约确实不可用（瞬时重试已用尽）：这时才占用一条租约名额。
 		ledger.bumpLease()
@@ -1071,25 +1143,28 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 		exhaustedTo = "-"
 	}
 	reason := exhaustedReason(noAlt)
-	// 可恢复性（FI-FIX-20261206 缺陷 3）：墙钟还有剩余，或还有在途 prompt 时，
-	// 这是「可重试类」结束——不能与鉴权/永久失败共用一个可判读标记。
-	recoverable := !ledger.wallExhausted(time.Now()) || r.promptInFlight()
+	// 可恢复性（FI-FIX-20261206 缺陷 3）：只有墙钟还有剩余才可恢复。
+	// 预算已耗尽（包括还有在途 prompt 的情况）不得再标 *_recoverable 后
+	// 被下游当成 auth_required 终局；按结构化 blocked 结束并通知 lane inbox。
+	recoverable := !ledger.wallExhausted(time.Now())
 	r.migrateEvent("exhausted", srcName, exhaustedTo, time.Since(start), fmt.Sprintf("%s recoverable=%v ledger=%s", reason, recoverable, ledger.text()), true)
 	msg := fmt.Sprintf("会话迁移预算耗尽（%s/最多 %d 条租约）：%s (error_code=%s backend=%s trace=%s reason=%s; attempts=%d retries=%d cooldown_waits=%d wall=%s recoverable=%v)",
 		cfg.total, cfg.maxLeases, last.Reason, last.ErrorCode, exhaustedTo, r.cfg.trace, reason,
 		ledger.attempts, ledger.retries, ledger.cooldownWaits, ledger.wall().Round(time.Second), recoverable)
-	code := "migration_exhausted"
-	if noAlt != "" {
-		code = "no_alternative_lease"
-	}
+	code := exhaustedCode(noAlt)
 	// 耗尽后必须拆掉半开会话/连接（FI-2）：否则后续 resume 落到废弃的会话泵上
 	// 静默 no-op，要人工 acp_cancel+acp_disconnect 才能重新发起迁移。
 	r.teardownExhausted(cur, lastTo != "" && lastTo != srcName)
+	finalCode := code
 	if recoverable {
-		r.rec.ErrorCode = code + "_recoverable"
+		finalCode = code + "_recoverable"
 	}
-	r.surfaceFatalRecoverable(code, curName, msg, recoverable)
-	r.endTask(1, msg)
+	r.decisionf("spawn", "fail", finalCode, "backend=%s recoverable=%v reason=%s", exhaustedTo, recoverable, reason)
+	r.surfaceFatalExhausted(code, curName, msg, recoverable)
+	if !recoverable {
+		r.noteMigrationBlocked(code, reason, msg)
+	}
+	r.endTaskWithCode(1, msg, finalCode)
 	return last, cur, preflight.Target{}, &stepResult{action: stepFatal, code: 1, fatal: msg}
 }
 
@@ -1116,6 +1191,32 @@ func (r *acpRunner) migrationNow() time.Time {
 		return r.nowFn()
 	}
 	return time.Now()
+}
+
+// migrationNoAltBackoff 是有界退避：从 250ms 起翻倍，上限取 recheck 与 30s
+// 的较小值（至少 100ms，避免测试里的极小 recheck 空转）。
+func migrationNoAltBackoff(recheck time.Duration, attempt int) time.Duration {
+	capWait := recheck
+	if capWait <= 0 {
+		capWait = 15 * time.Second
+	}
+	if capWait > maxMigrationCooldownWait {
+		capWait = maxMigrationCooldownWait
+	}
+	if capWait < 100*time.Millisecond {
+		capWait = 100 * time.Millisecond
+	}
+	wait := 250 * time.Millisecond
+	if wait > capWait {
+		wait = capWait
+	}
+	for i := 0; i < attempt && wait < capWait; i++ {
+		wait *= 2
+		if wait > capWait {
+			wait = capWait
+		}
+	}
+	return wait
 }
 
 func (r *acpRunner) migrationSleep(d time.Duration) bool {
@@ -1437,6 +1538,13 @@ func (r *acpRunner) takeoverLease(c *client.Client, argv []string, envPath, back
 		// 投递回执在 runTakeover 收到 session/load result 的当下确认，
 		// 不等整个会话结束；att.cursorGap 由 Takeover 闭包写回。
 		mres, mc, att := r.runMigratedSession(r.ctx, c, argv, envPath, backend, in, resume, clampTimeout(budget, loadDeadline), p)
+		if r.hasRepoProbeFailure() {
+			att.ok = false
+			if att.err == nil {
+				att.err = fmt.Errorf("%s: repo probe failed", credRepoProbeBlockedCode)
+			}
+			return mres, mc, att
+		}
 		if att.cursorGap {
 			r.migrateEvent("cursor-gap", "", backend, time.Since(began), shortErr(att.err), true)
 		}
@@ -1445,6 +1553,9 @@ func (r *acpRunner) takeoverLease(c *client.Client, argv []string, envPath, back
 
 	// 1) 首次 session/load（用全部预算，但不能超过 loadTimeout）。
 	mres, mc, att := attempt(cfg.loadTimeout, proof)
+	if r.hasRepoProbeFailure() {
+		return att, mres, mc
+	}
 	if att.ok {
 		return att, mres, mc
 	}
@@ -1464,6 +1575,9 @@ func (r *acpRunner) takeoverLease(c *client.Client, argv []string, envPath, back
 		}
 		proof = refreshed
 		mres, mc, att = attempt(cfg.loadRetryTimeout, proof)
+		if r.hasRepoProbeFailure() {
+			return att, mres, mc
+		}
 		if att.ok || att.cursorGap {
 			return att, mres, mc
 		}
@@ -1478,6 +1592,9 @@ func (r *acpRunner) takeoverLease(c *client.Client, argv []string, envPath, back
 		r.logf("MIGRATE-TAKEOVER-RETRY trace=%s to=%s reason=%s", r.cfg.trace, backend, shortErr(att.err))
 		r.migrateEvent("takeover-retry", "", backend, time.Since(began), "retry: "+shortErr(att.err), false)
 		mres, mc, att = attempt(cfg.loadRetryTimeout, proof)
+		if r.hasRepoProbeFailure() {
+			return att, mres, mc
+		}
 		if att.ok || att.cursorGap {
 			return att, mres, mc
 		}
@@ -1619,7 +1736,7 @@ func (r *acpRunner) runMigratedSession(ctx context.Context, c *client.Client, ar
 		Backend: backend,
 		Input:   r.in,
 		Stdout:  r.outWriter,
-		Stderr:  io.MultiWriter(os.Stderr, r.errTail),
+		Stderr:  r.stderrSink(),
 		Logf:    r.logf,
 		Event:   r.sessionEvent,
 		OnMeta: func(pid int) {
@@ -1631,6 +1748,9 @@ func (r *acpRunner) runMigratedSession(ctx context.Context, c *client.Client, ar
 		},
 		OnResume: func() { r.onResume("migrated") },
 		OnWelcome: func(wel proto.Welcome) {
+			// After the replacement session spawns, probe the newly bound repo
+			// with the replacement capability before forwarding any prompt.
+			r.verifyDispatchRepoAccess(ctx, backend)
 			// ROOTFIX-L3FIX2：迁移后新租约绑定成功，交还本次改选的预留。
 			r.inflight.releaseAll()
 			r.dispatchMu.Lock()

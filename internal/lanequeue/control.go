@@ -352,14 +352,10 @@ func (s *Store) ClaimRefillTrigger(ctx context.Context, now time.Time, rate time
 	return dec, nil
 }
 
-// RequestRefill records a pending done-triggered refill without completing
-// any ticket. It is the seam for the lane-inbox wake watcher: a done/blocked
-// inbox event frees a slot exactly like a Complete does, so it marks the same
-// pending trigger (still subject to the refill rate guard in
-// ClaimRefillTrigger) and leaves an audit event. Like Complete, the trigger
-// enqueue is atomic with the event row. Requesting a refill while one is
-// already pending simply coalesces (same pending flag, refreshed request
-// time). Storage errors are returned; wake callers treat them as warnings.
+// RequestRefill asks the dispatcher to check for free slots without
+// completing a ticket or releasing a slot. A done/blocked inbox hint can
+// wake the dispatcher, but is not terminal evidence. The request and audit
+// event commit together; ClaimRefillTrigger applies the same rate guard.
 func (s *Store) RequestRefill(ctx context.Context, reason string) error {
 	reason = clip(strings.TrimSpace(reason), 300)
 	if reason == "" {
@@ -383,20 +379,29 @@ func (s *Store) RequestRefill(ctx context.Context, reason string) error {
 	return nil
 }
 
-// markRefillPendingTx records a done event for Complete inside its existing
-// transaction so completion and trigger enqueue are atomic.
+// markRefillPendingTx preserves the first pending request's timestamp.
+// Later completions or hints cannot hide time spent waiting in this batch.
 func markRefillPendingTx(ctx context.Context, tx *sql.Tx, nowMS int64) error {
+	pending, err := metaTx(ctx, tx, metaRefillPending)
+	if err != nil {
+		return err
+	}
+	if pending == "1" {
+		return nil
+	}
 	if err := setMetaTx(ctx, tx, metaRefillPending, "1"); err != nil {
 		return err
 	}
 	return setMetaTx(ctx, tx, metaRefillRequestedAt, strconv.FormatInt(nowMS, 10))
 }
 
-// ActiveSlots counts tickets currently occupying a dispatch slot.
+// ActiveSlots also counts an unresolved receiver start in quarantine. A
+// stale lease does not prove that the remote session stopped using its slot.
 func (s *Store) ActiveSlots(ctx context.Context) (int, error) {
 	var n int
 	if err := s.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM tickets WHERE state IN (?,?)`,
+		`SELECT COUNT(*) FROM tickets t WHERE t.state IN (?,?) OR EXISTS
+		 (SELECT 1 FROM dispatch_starts a WHERE a.ticket_id=t.ticket_id AND a.terminal_receipt_ref='')`,
 		StateGranted, StateDispatched).Scan(&n); err != nil {
 		return 0, fmt.Errorf("lanequeue: count active slots: %w", err)
 	}

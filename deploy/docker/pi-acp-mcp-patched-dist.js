@@ -959,6 +959,10 @@ var PiAcpSession = class {
   // it into the JSON-RPC error message it throws for a failed turn.
   lastTurnError = null;
   turnEmpty = false;
+  // pi stopReason "length" means the model hit the output token cap
+  // (often all reasoning, zero text). Preserve that signal as ACP
+  // max_tokens instead of masking it as a normal end_turn.
+  turnLength = false;
   // pi auto-retry lifecycle (piAcp.retryLifecycle): pi pauses the run for
   // the backoff window, so the turn must not be reported as finished while a
   // retry is pending, and a give-up must be reported as a failure.
@@ -1224,8 +1228,9 @@ var PiAcpSession = class {
       await this.flushEmits();
       this.pendingTurn?.resolve("error");
     } else {
-      const reason = this.cancelRequested ? "cancelled" : this.turnEmpty ? "empty" : "end_turn";
+      const reason = this.cancelRequested ? "cancelled" : this.turnEmpty ? "empty" : this.turnLength ? "max_tokens" : "end_turn";
       this.pendingTurn?.resolve(reason);
+      this.turnLength = false;
     }
     this.pendingTurn = null;
     this.inAgentLoop = false;
@@ -1282,6 +1287,7 @@ var PiAcpSession = class {
     this.cancelRequested = false;
     this.turnError = null;
     this.turnEmpty = false;
+    this.turnLength = false;
     this.inAgentLoop = false;
     this.pendingTurn = { title: t.title, resolve: t.resolve, reject: t.reject };
     void this.maybeAutoTitle(t.title);
@@ -1598,6 +1604,7 @@ var PiAcpSession = class {
         // error and succeed).
         const msg = ev.message;
         this.turnEmpty = msg?.role === "assistant" && msg?.stopReason === "empty";
+        this.turnLength = msg?.role === "assistant" && (msg?.stopReason === "length" || msg?.stopReason === "max_tokens");
         if (msg?.role === "assistant" && msg?.stopReason === "error") {
           this.turnError = typeof msg.errorMessage === "string" && msg.errorMessage
             ? msg.errorMessage

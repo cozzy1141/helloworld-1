@@ -235,3 +235,26 @@ func TestAntigravitySettingsGateway(t *testing.T) {
 		t.Fatal("非 gateway auth.type 应被拒绝")
 	}
 }
+
+func TestPiCredRefRefsAcceptedAndPlaintextRejected(t *testing.T) {
+	modelsCred := []byte(`{"providers":{"gptload":{"apiKey":"cred://ai/gptload","models":[{"id":"` + gatewayFlashModel + `"}],"headers":{"x-opencode-session":"x"}}}}`)
+	if err := validatePiModels(modelsCred); err != nil {
+		t.Fatalf("cred:// apiKey 应被接受: %v", err)
+	}
+	modelsPlain := []byte(`{"providers":{"gptload":{"apiKey":"sk-plain-secret","models":[{"id":"` + gatewayFlashModel + `"}],"headers":{"x-opencode-session":"x"}}}}`)
+	if err := validatePiModels(modelsPlain); err == nil {
+		t.Fatal("models.json 裸密钥 apiKey 应被拒绝")
+	} else if strings.Contains(err.Error(), "sk-plain-secret") {
+		t.Fatalf("错误泄漏明文: %v", err)
+	}
+	authCred := []byte(`{"gptload":{"type":"api_key","key":"cred://ai/gptload"}}`)
+	if err := validatePiAuth(authCred); err != nil {
+		t.Fatalf("auth.json cred:// key 应被接受: %v", err)
+	}
+	authPlain := []byte(`{"gptload":{"type":"api_key","key":"sk-plain-secret"}}`)
+	if err := validatePiAuth(authPlain); err == nil {
+		t.Fatal("auth.json 裸密钥 key 应被拒绝")
+	} else if strings.Contains(err.Error(), "sk-plain-secret") {
+		t.Fatalf("错误泄漏明文: %v", err)
+	}
+}
