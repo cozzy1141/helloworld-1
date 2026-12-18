@@ -6,6 +6,9 @@
   `bridge-windows-amd64.exe` + `.exe.sha256` + `install-bridge.ps1`，匿名可下载）。
 - 公开 GHCR 镜像 `ghcr.io/stickland1101/bridge-{control,relay,executor}`
   （匿名拉取已核实 200；`bridge-lane` 故意不推、保持私有，属部署动作）。
+  P0 起 CNB 自动链路只构建/推送 `control`/`relay`；`executor` 仅作为 Dockerfile
+  stage 供 `control` 复制 `acp-bun`，不再推新镜像（`bridge-executor` 现有包保留，
+  GitHub Actions 手动兜底矩阵仍含 `executor`/`lane`）。
 
 dash 与 onboard bootstrap 包生成的 Windows 安装命令指向公开仓
 `stickland1101/bridge-release` 的 v0.1.0 Release（`install-bridge.ps1` + 显式固定
@@ -21,9 +24,9 @@ dash 与 onboard bootstrap 包生成的 Windows 安装命令指向公开仓
 
 | 事件 | CNB（`.cnb.yml`） | GitHub Actions |
 | --- | --- | --- |
-| `v*` tag 推送 | docker 推 GHCR（control/relay/executor，tag=`<version>`/`latest`/`sha-<short7>`）+ windows 构建并同步公开仓 release | `docker.yml` 推 GHCR；`release-publish.yml` 不自动触发 |
+| `v*` tag 推送 | docker 推 GHCR（control/relay，tag=`<version>`/`latest`/`sha-<short7>`；executor 只作 stage 不推）+ windows 构建并同步公开仓 release | `docker.yml` 推 GHCR；`release-publish.yml` 不自动触发 |
 | `windows-v*` tag 推送 | windows 构建并同步公开仓 release（归一为 `vX.Y.Z`）；不推 GHCR | `windows-build.yml` 仅构建存 artifact，不发布 |
-| 提升到 `main`（beta 合入 main） | docker 推 GHCR（`latest`/`sha-<short7>`）；windows 仅传 CNB OCI 内网制品 | `docker.yml` 推 GHCR；`windows-build.yml` 仅构建 |
+| 提升到 `main`（beta 合入 main） | docker 推 GHCR（control/relay，`latest`/`sha-<short7>`；executor 只作 stage 不推）；windows 仅传 CNB OCI 内网制品（仅 Windows 相关路径变更时自动触发，可手动） | `docker.yml` 推 GHCR；`windows-build.yml` 仅构建 |
 | 手动 | web/api_trigger windows 构建仅传 OCI 内网 | `release-publish.yml` 手动兜底（`dry_run` 默认 true） |
 
 提升口径：镜像与资产都随「合入 `main`」和「打 tag」发布，beta 分支本身

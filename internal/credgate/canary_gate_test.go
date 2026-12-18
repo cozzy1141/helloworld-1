@@ -53,6 +53,7 @@ func newCanaryGate(t *testing.T, install func(map[string]string) error) (*Gate, 
 	g.cfg.MinInterval = time.Millisecond
 	g.deps.Stat = os.Stat
 	g.deps.FindTool = func(name string) string { return host.tools[name] }
+	g.findInjected = true // injected resolver may describe virtual tool paths
 	g.deps.InstallShims = func(bridgePath, dir string, overwrite bool) ([]string, error) {
 		host.shimCalls++
 		if host.install != nil {

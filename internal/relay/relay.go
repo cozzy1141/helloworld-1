@@ -346,6 +346,10 @@ type Server struct {
 	addrConflicts map[string]addrConflict // 后端名 -> 被同进程哪个 group 占住
 
 	emptyLog sync.Map // 后端名 -> *rateLog，空载拒绝日志限频
+	// leaseRejectLog 记录 REGISTER lease reject 的限频状态，键是
+	// "name\x00lease"。租约轮换后旧执行端会用旧 lease 标识反复重试，
+	// 按 backend+旧标识 60s 抑制，窗口内只留首条并在下一次放行时带出计数。
+	leaseRejectLog sync.Map
 	// fenceRejectLog 记录 FENCE-REJECT 的限频状态，键是 "op\x00name"。
 	// 空载后端被探活方反复 forward 时，同一个 name 的拒绝曾经每 5 秒刷一行
 	// （问题清单 #48）；按 (op,name) 抑制 + 空载快速路径后，只有真 stale
@@ -371,6 +375,12 @@ type agent struct {
 	// idKey 是 NATS 风格幂等键，2 分钟内重复请求按去重处理。
 	runID string
 	idKey string
+	// lease 是注册时绑定的租约标识（RequireLease 组非空）。租约轮换后
+	// 旧 lease 的注册失效，新 lease 注册接管旧隧道。
+	lease string
+	// closeFIN 表示注册方声明正常关流会先发 FIN（新执行端）。只有这类
+	// 对端发来的 RST 才能判定为真异常；旧执行端正常 Close 也只发 RST。
+	closeFIN bool
 
 	// retiring 标记这条隧道已被同名新注册顶替、正在 drain 旧流。
 	// handleConn 取到旧 agent 时会重新解析到当前 agent，避免顶替竞态里
@@ -982,6 +992,145 @@ func (s *Server) verifyLeaseInFiles(name, lease string, files []string, requireB
 	return "无活跃租约"
 }
 
+// leaseRejectLogWindow 是 REGISTER lease reject 的抑制窗口。租约轮换后旧
+// 执行端会带着旧 lease 标识持续重试，不抑制会按重试频率刷屏；默认 60s。
+// 与其它限频窗口一样用 atomic 保存，测试可缩短窗口验证计数语义。
+var leaseRejectLogWindowNanos atomic.Int64
+
+func leaseRejectLogWindow() time.Duration {
+	return time.Duration(leaseRejectLogWindowNanos.Load())
+}
+
+func setLeaseRejectLogWindow(d time.Duration) {
+	leaseRejectLogWindowNanos.Store(int64(d))
+}
+
+func leaseLogValue(v string) string {
+	if v == "" {
+		return `"missing"`
+	}
+	if len(v) > 80 {
+		v = v[:80] + "..."
+	}
+	return strconv.Quote(v)
+}
+
+// expectedLeaseSummary 返回当前租约文件里该注册名期望的活跃 lease id 摘要，
+// 仅用于拒绝日志的 expected/actual 对照，不参与校验判定。
+func (s *Server) expectedLeaseSummary(name string) string {
+	now := time.Now().Unix()
+	var files []string
+	requireBackend := true
+	if len(s.cfg.LeaseFilesByName) > 0 {
+		if bound, ok := s.cfg.LeaseFilesByName[name]; ok && len(bound) > 0 {
+			files = bound
+			requireBackend = false
+		} else {
+			files = s.leaseFilesUnion()
+		}
+	} else if len(s.cfg.LeaseFiles) > 0 {
+		files = s.cfg.LeaseFiles
+	} else if s.cfg.LeaseFile != "" {
+		files = []string{s.cfg.LeaseFile}
+	}
+	seen := map[string]bool{}
+	for _, file := range files {
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			continue
+		}
+		var doc leaseFileDoc
+		if json.Unmarshal(raw, &doc) != nil {
+			continue
+		}
+		for _, l := range doc.Leases {
+			if !l.leaseActive(now) || l.ID == "" {
+				continue
+			}
+			if requireBackend {
+				if l.Backend != name {
+					continue
+				}
+			} else if !isLegacySharedTunnelName(name) && l.Backend != name {
+				continue
+			}
+			seen[l.ID] = true
+		}
+	}
+	if len(seen) == 0 {
+		return "none"
+	}
+	ids := make([]string, 0, len(seen))
+	for id := range seen {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return strings.Join(ids, ",")
+}
+
+// logLeaseReject 记录一次 lease 校验拒绝：同 backend+旧 lease 标识 60s 内
+// 只记首条，窗口结束时把此前抑制次数一并带出；文本日志与生命周期日志共用
+// 同一个放行判定，避免只压住其中一路。日志带 expected/actual 摘要便于直接
+// 对照“期望哪个租约、实际带了哪个”。
+func (s *Server) logLeaseReject(name, lease, reason string) {
+	v, _ := s.leaseRejectLog.LoadOrStore(name+"\x00"+lease, &rateLog{})
+	rl := v.(*rateLog)
+	ok, note := rl.allow(time.Now().Unix(), leaseRejectLogWindow())
+	if !ok {
+		return
+	}
+	expected := leaseLogValue(s.expectedLeaseSummary(name))
+	actual := leaseLogValue(lease)
+	s.cfg.Logf("REGISTER lease reject name=%s lease=%s expected=%s actual=%s: %s%s",
+		name, actual, expected, actual, reason, note)
+	s.logLifecycle("error", "error", name, fmt.Sprintf(
+		"registration rejected: lease check failed: expected=%s actual=%s: %s%s",
+		expected, actual, reason, note))
+}
+
+// invalidateStaleLeaseRegistration 在旧 lease 重试被拒时摘掉仍挂在同一
+// backend 上的旧注册：若当前隧道绑定的 lease 已经不在活跃租约文件里，说明
+// 租约已轮换，旧注册不再接收新控制面连接。但**不能立刻关闭旧隧道**：它
+// 上面还有在途流，直接 Close 会把每条流变成 tunnel-closed（STREAM-DROP）。
+// 与同名顶替一致，摘牌后 drain，等在途流自然结束后再关。只处理确认失活/
+// 不符的旧 lease 注册；新 lease 注册（当前 agent lease 仍有效）不受旧重试
+// 影响。
+func (s *Server) invalidateStaleLeaseRegistration(name, presented string) {
+	if !s.cfg.RequireLease {
+		return
+	}
+	s.mu.RLock()
+	ag := s.agents[name]
+	s.mu.RUnlock()
+	if ag == nil || ag.lease == "" {
+		return
+	}
+	reason := s.verifyLease(name, ag.lease)
+	if reason != "lease 标识与活跃租约不符" && reason != "无活跃租约" {
+		return
+	}
+	s.mu.Lock()
+	if s.agents[name] != ag {
+		s.mu.Unlock()
+		return
+	}
+	delete(s.agents, name)
+	delete(s.regs, name)
+	if s.detached == nil {
+		s.detached = make(map[*agent]struct{})
+	}
+	s.detached[ag] = struct{}{}
+	ag.retiring.Store(true)
+	if ag.closed == "" {
+		ag.closed = "lease-rotated"
+	}
+	st := ag.mux.Stats()
+	s.mu.Unlock()
+	s.cfg.Logf("REGISTER lease invalidated name=%s old_lease=%s presented=%s old_streams=%d reason=rotated action=drain",
+		name, leaseLogValue(ag.lease), leaseLogValue(presented), st.Streams)
+	s.retireAgent(ag)
+}
+
 // Enabled 报告这个 relay group 当前是否接受新注册。
 func (s *Server) Enabled() bool { return s.enabled.Load() }
 
@@ -1315,12 +1464,36 @@ type registerMsg struct {
 	Sig   string `json:"sig"`
 	Mux   int    `json:"mux,omitempty"`
 	Lease string `json:"lease,omitempty"`
+	// CloseFIN 声明本端正常关流先发 FIN 再补兼容 RST（旧执行端不发）。
+	// relay 据此区分“旧端正常关闭的 RST 噪音”和“新端异常复位”。
+	CloseFIN bool `json:"close_fin,omitempty"`
 
 	// 阶段 3 新增（老执行端不发，行为保持旧语义）：RunID 是 frp 风格实例
 	// 身份，同一实例重连才允许顶替同名隧道；IDKey 是 NATS 风格幂等键，
 	// 2 分钟内同键请求去重为无操作。
 	RunID string `json:"run_id,omitempty"`
 	IDKey string `json:"id_key,omitempty"`
+}
+
+// sourceRemovedName 在 group 停用状态下直接读一次真相源，判断该设备是否
+// 已被 offboard 删除。只有成功读到非 nil 表且表里确实没有该名字时才返回
+// true；真相源瞬时读不到（nil）或带租约的动态组一律保守返回 false。
+func (s *Server) sourceRemovedName(name string) bool {
+	if name == "" || s.cfg.BackendsSource == nil || s.cfg.RequireLease {
+		return false
+	}
+	items := s.cfg.BackendsSource()
+	if items == nil {
+		s.backendsReady.Store(false)
+		return false
+	}
+	s.backendsReady.Store(true)
+	for _, spec := range items {
+		if spec.Name == name && spec.Addr != "" {
+			return false
+		}
+	}
+	return true
 }
 
 // rejectRegister 给注册被永久拒绝的执行端一个明确的机器可读应答，再关闭 WS。
@@ -1339,7 +1512,8 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.endHandler()
-	if !s.Enabled() {
+	disabled := !s.Enabled()
+	if disabled && (s.cfg.BackendsSource == nil || !websocket.IsWebSocketUpgrade(r)) {
 		s.noteReject("", "relay group disabled")
 		http.Error(w, "relay group disabled", http.StatusServiceUnavailable)
 		return
@@ -1367,6 +1541,24 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		s.cfg.Logf("REGISTER bad json from %s", ws.RemoteAddr())
 		s.logLifecycle("error", "error", "", "registration rejected: bad register json")
 		ws.Close()
+		return
+	}
+	if disabled {
+		// 停用中的 group 仍要区分两种情况：
+		//   - offboard 后策略已删（真相源为空/不含该名字）：回永久 ERR，
+		//     执行端才能停止退避并自卸载，而不是永久吃 HTTP 503；
+		//   - 运维临时停组但策略仍在：只普通断开，绝不误触发卸载。
+		if s.sourceRemovedName(msg.Name) {
+			s.noteReject(msg.Name, "relay group disabled; backend removed")
+			s.cfg.Logf("REGISTER reject name=%q: relay group disabled and backend removed (offboard)", msg.Name)
+			s.logLifecycle("error", "error", msg.Name, "registration rejected: backend removed after offboard")
+			rejectRegister(ws, "deregistered")
+		} else {
+			s.noteReject(msg.Name, "relay group disabled")
+			s.cfg.Logf("REGISTER reject name=%q: relay group disabled (maintenance)", msg.Name)
+			s.logLifecycle("error", "error", msg.Name, "registration rejected: relay group disabled")
+			ws.Close()
+		}
 		return
 	}
 	if !s.allowedName(msg.Name) {
@@ -1412,9 +1604,9 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	// "持有活跃租约"）。无活跃租约或 lease 标识不符一律拒绝并记日志。
 	if s.cfg.RequireLease {
 		if reason := s.verifyLease(msg.Name, msg.Lease); reason != "" {
+			s.invalidateStaleLeaseRegistration(msg.Name, msg.Lease)
 			s.noteReject(msg.Name, reason)
-			s.cfg.Logf("REGISTER lease reject name=%s lease=%q: %s", msg.Name, msg.Lease, reason)
-			s.logLifecycle("error", "error", msg.Name, "registration rejected: lease check failed: "+reason)
+			s.logLeaseReject(msg.Name, msg.Lease, reason)
 			ws.Close()
 			return
 		}
@@ -1436,7 +1628,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		ws.Close()
 		return
 	}
-	d := s.admitRegister(msg.Name, msg.RunID, msg.IDKey, now, f)
+	d := s.admitRegister(msg.Name, msg.RunID, msg.IDKey, msg.Lease, now, f)
 	switch d.action {
 	case registerDedupe:
 		ack += fmt.Sprintf(" gen=%d dedupe=1 noop=1", d.gen)
@@ -1486,13 +1678,15 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	opt := s.cfg.Tunnel
 	opt.V2 = v2
 	ag := &agent{
-		name:   msg.Name,
-		mux:    tunnel.NewWithOptions(ws, false, opt), // relay 侧主动 Open 流
-		remote: ws.RemoteAddr().String(),
-		since:  now,
-		fence:  f,
-		runID:  msg.RunID,
-		idKey:  msg.IDKey,
+		name:     msg.Name,
+		mux:      tunnel.NewWithOptions(ws, false, opt), // relay 侧主动 Open 流
+		remote:   ws.RemoteAddr().String(),
+		since:    now,
+		fence:    f,
+		runID:    msg.RunID,
+		idKey:    msg.IDKey,
+		lease:    msg.Lease,
+		closeFIN: msg.CloseFIN,
 	}
 	old, ok := s.commitRegister(msg.Name, msg.RunID, msg.IDKey, now, f, ag)
 	if !ok {
@@ -1510,7 +1704,21 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		s.cfg.Logf("REGISTER-REPLACE name=%s old_runid=%s new_runid=%s gen=%d",
 			msg.Name, d.prev.runID, msg.RunID, f.generation)
 	}
-	if old != nil {
+	if old != nil && s.cfg.RequireLease && old.lease != ag.lease {
+		// 租约轮换：新 lease 已通过活跃性校验并接管，旧 lease 的注册失效、
+		// 不再接新流；但旧隧道上仍有在途流，必须同样 drain 后再关，不能
+		// 直接 Close 制造一次轮换杀 N 条会话的 tunnel-closed。commitRegister
+		// 已把旧 agent 置 retiring 并挂进 detached。
+		st := old.mux.Stats()
+		s.mu.Lock()
+		if old.closed == "" {
+			old.closed = "lease-rotated"
+		}
+		s.mu.Unlock()
+		s.cfg.Logf("REGISTER-LEASE-ROTATE name=%s old_lease=%s new_lease=%s old_streams=%d action=drain",
+			msg.Name, leaseLogValue(old.lease), leaseLogValue(ag.lease), st.Streams)
+		s.retireAgent(old)
+	} else if old != nil {
 		// 同名重连：新隧道接管新连接，但**不再无条件关掉旧隧道**。
 		// 旧注册方可能只是网络抖动后重连，旧隧道上的会话还活着；
 		// 直接 close 会给每条流发 RST，制造“一次重注册杀 N 条会话”的
@@ -1529,7 +1737,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		s.logLifecycle("register", "warn", msg.Name, "previous tunnel superseded by re-registration; draining old streams")
 		s.retireAgent(old)
 	}
-	s.cfg.Logf("REGISTER OK name=%s remote=%s mux=v%d", msg.Name, ag.remote, muxVer(v2))
+	s.cfg.Logf("REGISTER OK name=%s remote=%s mux=v%d close_fin=%v", msg.Name, ag.remote, muxVer(v2), msg.CloseFIN)
 	s.logLifecycle("register", "info", msg.Name, fmt.Sprintf("tunnel registered from %s mux=v%d", ag.remote, muxVer(v2)))
 	// agent 组（18880）的执行端 2026-11-28 已下线：此时仍有人用共享 token 注册
 	// 成功，极可能是误配或伪造，打告警以便被抓出来核查。token 校验不变。
@@ -1590,6 +1798,7 @@ type AgentView struct {
 	Since    string `json:"since"`
 	UptimeS  int64  `json:"uptime_s"`
 	Mux      int    `json:"mux"`
+	CloseFIN bool   `json:"close_fin"`
 	Streams  int    `json:"streams"`
 	Opened   uint64 `json:"opened"`
 	RTTMs    int64  `json:"rtt_ms"`
@@ -1607,7 +1816,7 @@ func (s *Server) Agents() []AgentView {
 			Name: a.name, Remote: a.remote,
 			Since:   a.since.Format(time.RFC3339),
 			UptimeS: int64(time.Since(a.since).Seconds()),
-			Mux:     muxVer(st.V2), Streams: st.Streams, Opened: st.Opened,
+			Mux:     muxVer(st.V2), CloseFIN: a.closeFIN, Streams: st.Streams, Opened: st.Opened,
 			RTTMs:   st.RTT.Milliseconds(),
 			BytesIn: st.BytesIn, BytesOut: st.BytesOut,
 		})
@@ -1978,7 +2187,7 @@ func (s *Server) handleConn(conn net.Conn, name string, f fence) {
 		if reason == tunnel.TermRemoteClose {
 			return
 		}
-		class, derr := streamDropClass(reason, ag.mux.Err())
+		class, derr := streamDropClassForPeer(reason, ag.mux.Err(), ag.closeFIN)
 		s.noteStreamDrop(class)
 		s.streamDrop(name, conn.RemoteAddr(), class, derr)
 		return
@@ -1997,16 +2206,18 @@ func (s *Server) handleConn(conn net.Conn, name string, f fence) {
 	select {
 	case <-upDone:
 	case <-st.Done():
-		// 响应已完整送达后对端全关（RST；新端为 FIN）是正常清理，保持静默；
+		// 响应已完整送达后对端正常整关闭（FIN）是正常清理，保持静默。
+		// 只有不支持 FIN 的旧端，TermRemoteRST 才按旧语义视为正常清理；
+		// FIN-capable 对端发 RST 仍是异常（它本应先发 FIN）。
 		// 隧道关闭 / 本端溢出 abort 在这个窗口里发生则还有上行数据在飞，
 		// 记为真 drop。
-		if reason := st.DoneReason(); reason == tunnel.TermRemoteRST || reason == tunnel.TermRemoteClose {
+		reason := st.DoneReason()
+		if reason == tunnel.TermRemoteClose || (reason == tunnel.TermRemoteRST && !ag.closeFIN) {
 			return
-		} else {
-			class, derr := streamDropClass(reason, ag.mux.Err())
-			s.noteStreamDrop(class)
-			s.streamDrop(name, conn.RemoteAddr(), class, derr)
 		}
+		class, derr := streamDropClassForPeer(reason, ag.mux.Err(), ag.closeFIN)
+		s.noteStreamDrop(class)
+		s.streamDrop(name, conn.RemoteAddr(), class, derr)
 	case <-timer.C:
 		s.noteStreamDrop("half-open-timeout")
 		s.streamDrop(name, conn.RemoteAddr(), "half-open-timeout", errStreamUpWaitTimeout)
@@ -2033,6 +2244,7 @@ func init() {
 	setStreamDropLogWindow(5 * time.Minute)
 	setEmptyLogWindow(5 * time.Minute)
 	setFenceRejectLogWindow(5 * time.Minute)
+	setLeaseRejectLogWindow(60 * time.Second)
 }
 
 // streamUpWaitTimeout 是 handleConn 在下行已干净半关闭后等待上行收尾的
@@ -2078,6 +2290,21 @@ func streamDropClass(reason tunnel.TermReason, muxErr error) (string, error) {
 		}
 		return "unknown", nil
 	}
+}
+
+// errRemoteResetAfterFIN 是 FIN-capable 对端仍直接发 RST 时的分类错误。
+// 新执行端正常 Close 先发 FIN，对端收到后流已以 TermRemoteClose 收尾；
+// 还能看到 TermRemoteRST 只可能是 abort/溢出/积压拒绝等真异常，不能
+// 继续套用旧端 RST 的 5 分钟限频把它藏掉。
+var errRemoteResetAfterFIN = errors.New("peer sent RST despite close_fin capability (abnormal reset)")
+
+// streamDropClassForPeer 在通用分类前加上对端能力维度：只有声明了
+// CloseFIN 的对端，其 RST 才确定是异常；旧端 RST 保留 remote-rst 兼容语义。
+func streamDropClassForPeer(reason tunnel.TermReason, muxErr error, peerFIN bool) (string, error) {
+	if peerFIN && reason == tunnel.TermRemoteRST {
+		return "remote-reset", errRemoteResetAfterFIN
+	}
+	return streamDropClass(reason, muxErr)
 }
 
 // streamDropSuppressible 报告类别是否可进限频窗口：仅

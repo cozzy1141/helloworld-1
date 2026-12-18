@@ -129,7 +129,8 @@ func (s *Server) handleFSGet(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/gzip")
 	w.Header().Set("Cache-Control", "no-store")
-	if err := archive.TarGz(w, src, archive.Options{MaxFileSize: 256 << 20}); err != nil {
+	includeGit := r.URL.Query().Get("include_git") == "1"
+	if err := archive.TarGz(w, src, archive.Options{MaxFileSize: 256 << 20, IncludeGit: includeGit}); err != nil {
 		logf("fs get %s: %v", src, err)
 	}
 }

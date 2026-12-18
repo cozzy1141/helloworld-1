@@ -682,20 +682,31 @@ func (r *shimRun) finishRemoteSession(b client.Backend, c *client.Client, res se
 		r.logf.event(sessionlog.KindEnd, b.Name, res.Reason, 1, true)
 		return 1, true
 	}
+	overflow := sched.IsOverflowFailure(res.Reason, res.Code, res.StderrTail, res.ErrorCode)
+	overflowReason := func() string {
+		reason := fmt.Sprintf("exit_code=%d memory_overflow: %s %s", res.Code, res.Reason, res.StderrTail)
+		return reason
+	}
 	if res.NeverConnected && gotSignalOrNil(r.sigDone, &r.gotSignal) == nil {
 		// 这个后端压根没接上：换下一个。输入一个字节都没丢（仍从 0 保留）。
 		r.logf.Printf("DIAL-FAIL backend=%s err=%s%s", b.Name, res.Reason, remoteOwnershipHintText(res.Reason))
-		if isColabBackend(r.rt, b) {
+		if isColabBackend(r.rt, b) || overflow {
 			// 临时执行端连不上往往不是“这一条会话的问题”：记录连续失败，
 			// 冷却期内不再把新会话送给它，避免每次重试都白等一轮。
-			r.schedMgr.NoteRemoteFailure(b.Name, res.Reason)
-			r.logf.Printf("COLAB-FAIL backend=%s reason=%s", b.Name, res.Reason)
+			reason := res.Reason
+			if overflow {
+				reason = overflowReason()
+			}
+			r.schedMgr.NoteRemoteFailureFor(b.Name, "", reason)
+			r.logf.Printf("COLAB-FAIL backend=%s reason=%s", b.Name, reason)
 		}
 		r.rt.Invalidate(b.Name)
 		return 0, false
 	}
-	if !res.NeverConnected {
-		// 至少成功建立过会话：清掉该后端的连续失败冷却。
+	if overflow {
+		r.schedMgr.NoteRemoteFailureFor(b.Name, "", overflowReason())
+	} else if !res.NeverConnected {
+		// 至少成功建立过会话且非溢出失败：清掉该后端的连续失败冷却。
 		r.schedMgr.NoteRemoteSuccess(b.Name)
 	}
 	if sessionRemotePath != "" {

@@ -18,6 +18,7 @@ import (
 	"github.com/stickland1101/bridge/internal/envsep"
 	"github.com/stickland1101/bridge/internal/fslock"
 	"github.com/stickland1101/bridge/internal/laneinbox"
+	"github.com/stickland1101/bridge/internal/lanelledger"
 	"github.com/stickland1101/bridge/internal/lanequeue"
 	"github.com/stickland1101/bridge/internal/sched"
 )
@@ -54,6 +55,10 @@ func (f *dependsOnFlag) Set(v string) error {
 // 队列只保存任务规格；会话由 Dispatcher 在派发时创建。serve 默认
 // fail-closed：没配置 -dispatch-url/token 时拒绝启动，不会静默改成别的派发方式。
 func cmdLaneq(args []string) {
+	if len(args) > 0 && args[0] == "ledger" {
+		cmdLaneLedger(args[1:])
+		return
+	}
 	fs := flag.NewFlagSet("laneq", flag.ExitOnError)
 	dbPath := fs.String("db", lanequeue.DefaultPath(), "SQLite 队列文件")
 	unifiedDB := fs.String("unified-db", bridgedb.ConfiguredPath("laneq"), "统一 DB（phase 1 可选；写入需 BRIDGE_DB_WRITE/DUAL_WRITE，读取需 BRIDGE_DB_READ=lane_queue；空表示关闭，legacy SQLite 仍是权威）")
@@ -270,7 +275,7 @@ func laneqList(rest []string, dbPath, ledgerPath string, maxDepth int, unifiedDB
 	}
 	ctx := context.Background()
 	if unifiedDB != "" && bridgedb.ReadEnabledFor(os.Getenv(bridgedb.ReadEnv), "lane_queue") {
-		if view, uerr := lanequeue.ReadUnifiedView(ctx, unifiedDB, limit, maxDepth); uerr == nil && view.Stats.Total > 0 {
+		if view, uerr := lanequeue.ReadPreferredView(ctx, "", unifiedDB, limit, maxDepth); uerr == nil && !view.Missing {
 			tickets := laneqFilterTickets(view.Tickets, state)
 			if limit > 0 && len(tickets) > limit {
 				tickets = tickets[:limit]
@@ -506,7 +511,49 @@ func laneqServe(dbPath, ledgerPath string, maxDepth, maxBacktestDepth, maxAttemp
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if u := laneqUnifiedWritePath(unifiedDB); u != "" {
+		go runLedgerScanLoop(ctx, u, inboxRoot, interval, logf)
+	}
 	engine.Run(ctx, interval, logf)
+}
+
+// runLedgerScanLoop periodically ingests inbox events, refreshes transcript
+// heartbeats, auto-settles completed turns and evaluates settled lanes.
+// Fail-open: a broken/missing ledger only logs, never stops lane dispatch.
+func runLedgerScanLoop(ctx context.Context, dbPath, inboxRoot string, interval time.Duration, logf func(string, ...any)) {
+	if interval <= 0 {
+		interval = 3 * time.Second
+	}
+	l, err := lanelledger.Open(ctx, lanelledger.Options{Path: dbPath, Role: "laneq-serve"})
+	if err != nil {
+		logf("lane-ledger scan disabled: %v", err)
+		return
+	}
+	defer l.Close()
+	scan := func() {
+		res, err := l.Scan(ctx, lanelledger.ScanOptions{InboxRoot: inboxRoot})
+		if err != nil {
+			if ctx.Err() == nil {
+				logf("lane-ledger scan error: %v", err)
+			}
+			return
+		}
+		if res.Transcripts.Stalled > 0 || res.SettledN > 0 || res.Evaluated > 0 || len(res.Errors) > 0 {
+			logf("lane-ledger scan: live=%d stalled=%d settled=%d evaluated=%d errors=%d",
+				res.Transcripts.Live, res.Transcripts.Stalled, res.SettledN, res.Evaluated, len(res.Errors))
+		}
+	}
+	scan()
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			scan()
+		}
+	}
 }
 
 // laneqInboxWatcher builds the serve-loop inbox watcher, or nil when the

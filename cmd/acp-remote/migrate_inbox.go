@@ -13,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/stickland1101/bridge/internal/fslock"
 	"github.com/stickland1101/bridge/internal/laneinbox"
@@ -33,14 +32,6 @@ func laneInboxLaneID() string {
 		}
 	}
 	return ""
-}
-
-func clipRunes(s string, limit int) string {
-	if limit <= 0 || utf8.RuneCountInString(s) <= limit {
-		return s
-	}
-	r := []rune(s)
-	return string(r[:limit])
 }
 
 func (r *acpRunner) noteMigrationBlocked(code, detail, msg string) {

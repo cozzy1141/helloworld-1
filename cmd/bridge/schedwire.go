@@ -103,6 +103,7 @@ func buildSchedCandidates(ctx context.Context, rt *router.Router, agent string, 
 			Sessions:       h.Sessions,
 			MaxSessions:    h.MaxSessions,
 			PressureFull10: h.PressureFull10,
+			MemOOMKills:    h.MemOOMKills,
 
 			// 临时运行时元信息：Kind 来自 backends.json，其余由执行端自报。
 			Kind:           row.Backend.Kind,
@@ -112,6 +113,7 @@ func buildSchedCandidates(ctx context.Context, rt *router.Router, agent string, 
 			LeaseStatus:    h.LeaseStatus,
 			LeaseExpiresAt: h.LeaseExpiresAt,
 			Tier:           tiers[row.Backend.Name],
+			RuntimeTier:    sched.RuntimeTierOfKind(row.Backend.Kind, h.RuntimeKind),
 			Accelerator:    h.Accelerator,
 		}
 		// 热轮转排空标志只存在租约文件里，执行端自报没有：按 backend 名 +

@@ -408,3 +408,20 @@ func TestRelayGroupSyncListAndPrune(t *testing.T) {
 		t.Fatalf("bad state err=%v", err)
 	}
 }
+
+func TestDashConfiguredPathIncludesCollectionDomains(t *testing.T) {
+	clearDBEnv(t)
+	if got := ConfiguredPath("dash"); got != "" {
+		t.Fatalf("default dash path=%q want empty", got)
+	}
+	for _, domain := range []string{"components", "leases", "sessions", "events"} {
+		t.Setenv(ReadEnv, domain)
+		if got := ConfiguredPath("dash"); got == "" {
+			t.Fatalf("dash path empty when %s is requested", domain)
+		}
+	}
+	t.Setenv(ReadEnv, "provider_status")
+	if got := ConfiguredPath("dash"); got != "" {
+		t.Fatalf("provider_status must not activate the dash DB path, got %q", got)
+	}
+}

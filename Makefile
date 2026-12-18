@@ -20,8 +20,9 @@ REGRESS_ENV := $(TEST_ENV) RELAY_PORT=$(RELAY_PORT) BACKEND_PORT=$(BACKEND_PORT)
 	docker-build docker-relay docker-executor docker-lane docker-control \
 	docker-smoke docker-smoke-lane docker-smoke-control-cred \
 	lint vuln dist specs sec-check test-lane-notify test-lane-image test-control-image test-transcript-retention \
-	test-mcp-relay-override test-provider-status-retention test-disk-memory-governance \
-	test-relay-streamdrop-backtest test-wip-checkpoint \
+	test-session-backups-retention test-mcp-relay-override test-provider-status-retention test-disk-memory-governance \
+	test-disk-memory-audit \
+	test-relay-streamdrop-backtest test-wip-checkpoint test-live-shape-gate \
 	windows-dist
 
 all: build
@@ -52,9 +53,18 @@ test-wip-checkpoint:
 	python3 scripts/validate-wip-checkpoint-template.py docs/executor-guides/wip-checkpoint-template.md
 	python3 tests/test_wip_checkpoint_template.py
 
+# 现网形态门模板校验（必填段齐全 + 未标注 UNKNOWN 零容忍）。
+test-live-shape-gate:
+	python3 scripts/validate-live-shape-gate-template.py docs/executor-guides/live-shape-gate-template.md
+	python3 tests/test_live_shape_gate_template.py
+
 # 转录保留治理：活跃不碰/双判稳定/过期 gzip/dry-run 零写/配置回退（docs/transcript-retention.md）。
 test-transcript-retention:
 	python3 deploy/test_transcript_retention.py
+
+# session-backups 保留治理：限份数/限龄/总字节、迁移门 fail-closed、dry-run 零写、只删根内目录、单行日志。
+test-session-backups-retention:
+	python3 deploy/test_session_backups_retention.py
 
 # provider-status 历史保留期：events 过期/上限、重复 backends 去重、原子写、并发跳过。
 test-provider-status-retention:
@@ -63,6 +73,10 @@ test-provider-status-retention:
 # 磁盘/内存触发线：12/8 GiB、512/256 MiB、内存压力不触发压缩、固定动作不含 --apply-delete。
 test-disk-memory-governance:
 	python3 deploy/test_disk_memory_governance.py
+
+# 磁盘/内存只读审计：目录构成、镜像 running/rollback/regenerable 分类、缺失 UNKNOWN 三态。
+test-disk-memory-audit:
+	python3 deploy/test_disk_memory_audit.py
 
 # relay STREAM-DROP / 热加载回测工具的内置 fixture 自检（不需要 relay 进程）。
 test-relay-streamdrop-backtest:

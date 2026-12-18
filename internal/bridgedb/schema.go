@@ -694,11 +694,203 @@ CREATE TABLE source_observations (
 );
 `
 
+// schemaV5 stores one row per completed deploy-canary gate run. JSON columns
+// carry only bounded verdict/rollback/alarm metadata (never credentials), and
+// current deploy canaries no longer overload generic events rows.
+const schemaV5 = `
+CREATE TABLE deploy_canary_results (
+	run_id TEXT PRIMARY KEY,
+	observed_at_ms INTEGER NOT NULL CHECK (observed_at_ms > 0),
+	created_at_ms INTEGER NOT NULL,
+	tag TEXT NOT NULL CHECK (length(tag) BETWEEN 1 AND 256),
+	sha256 TEXT NOT NULL CHECK (length(sha256) = 64),
+	image_before TEXT NOT NULL DEFAULT '',
+	image_after TEXT NOT NULL DEFAULT '',
+	overall TEXT NOT NULL CHECK (overall IN ('pass','fail','unknown')),
+	checks_json TEXT NOT NULL CHECK (json_valid(checks_json)),
+	rollback_json TEXT NOT NULL CHECK (json_valid(rollback_json)),
+	alarm_json TEXT NOT NULL CHECK (json_valid(alarm_json)),
+	CHECK (length(run_id) BETWEEN 1 AND 256),
+	CHECK (length(image_before) <= 512),
+	CHECK (length(image_after) <= 512),
+	CHECK (length(checks_json) <= 16384),
+	CHECK (length(rollback_json) <= 16384),
+	CHECK (length(alarm_json) <= 16384)
+);
+CREATE INDEX idx_deploy_canary_observed ON deploy_canary_results(observed_at_ms DESC, run_id DESC);
+`
+
+// schemaV6 persists executor-reported memory telemetry. Nullable measurement
+// columns are intentional: SQL NULL preserves "missing/unknown" and is never
+// coerced to a measured zero. Source/synthetic are stored separately so an
+// estimate cannot masquerade as a measured value. Staleness is evaluated by
+// readers from captured_at_ms (a stored timestamp alone would go stale).
+const schemaV6 = `
+CREATE TABLE IF NOT EXISTS executor_telemetry_current (
+	backend TEXT PRIMARY KEY,
+	observed_at_ms INTEGER NOT NULL CHECK (observed_at_ms > 0),
+	captured_at_ms INTEGER CHECK (captured_at_ms IS NULL OR captured_at_ms > 0),
+	source TEXT NOT NULL CHECK (source IN ('measured','synthetic','legacy','provider_status','missing')),
+	synthetic INTEGER NOT NULL DEFAULT 0 CHECK (synthetic IN (0,1)),
+	mem_total_mb INTEGER CHECK (mem_total_mb IS NULL OR mem_total_mb >= 0),
+	mem_avail_mb INTEGER CHECK (mem_avail_mb IS NULL OR mem_avail_mb >= 0),
+	load1 REAL CHECK (load1 IS NULL OR load1 >= 0),
+	acp_sessions INTEGER CHECK (acp_sessions IS NULL OR acp_sessions >= 0),
+	estimated_mem_mb INTEGER CHECK (estimated_mem_mb IS NULL OR estimated_mem_mb > 0)
+);
+CREATE TABLE IF NOT EXISTS executor_telemetry_history (
+	history_id INTEGER PRIMARY KEY AUTOINCREMENT,
+	backend TEXT NOT NULL,
+	observed_at_ms INTEGER NOT NULL CHECK (observed_at_ms > 0),
+	captured_at_ms INTEGER CHECK (captured_at_ms IS NULL OR captured_at_ms > 0),
+	source TEXT NOT NULL CHECK (source IN ('measured','synthetic','legacy','provider_status','missing')),
+	synthetic INTEGER NOT NULL DEFAULT 0 CHECK (synthetic IN (0,1)),
+	mem_total_mb INTEGER CHECK (mem_total_mb IS NULL OR mem_total_mb >= 0),
+	mem_avail_mb INTEGER CHECK (mem_avail_mb IS NULL OR mem_avail_mb >= 0),
+	load1 REAL CHECK (load1 IS NULL OR load1 >= 0),
+	acp_sessions INTEGER CHECK (acp_sessions IS NULL OR acp_sessions >= 0),
+	estimated_mem_mb INTEGER CHECK (estimated_mem_mb IS NULL OR estimated_mem_mb > 0),
+	CHECK (length(backend) BETWEEN 1 AND 256)
+);
+CREATE INDEX IF NOT EXISTS idx_executor_telemetry_history_backend
+	ON executor_telemetry_history(backend, history_id DESC);
+CREATE INDEX IF NOT EXISTS idx_executor_telemetry_history_observed
+	ON executor_telemetry_history(observed_at_ms);
+`
+
+// schemaV7 expands lanes into the realtime lane ledger truth source and adds
+// the automatic settlement evaluation table. The old lanes state CHECK was too
+// narrow for the ledger state machine, so the table is rebuilt in place while
+// preserving every legacy column/value. Only additive ledger columns are
+// introduced; existing column semantics stay unchanged.
+// Renumbered from V5 to V7 during batch-E integration: V5 is deploy canary
+// results and V6 is executor memory telemetry.
+const schemaV7 = `
+DROP INDEX IF EXISTS idx_lanes_external;
+DROP INDEX IF EXISTS idx_lanes_state_updated;
+ALTER TABLE lanes RENAME TO lanes_v4_legacy;
+CREATE TABLE lanes (
+	lane_id TEXT PRIMARY KEY,
+	state TEXT NOT NULL DEFAULT 'queued' CHECK (state IN (
+		'queued','dispatching','running','stalled','blocked','settled','merged','deployed','abandoned',
+		'active','draining','completed','failed','cancelled','unknown'
+	)),
+	external_id TEXT NOT NULL DEFAULT '',
+	source TEXT NOT NULL CHECK (source IN ('bridge','colab-lab','kaggle','modelscope','external')),
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL,
+	metadata_json TEXT NOT NULL DEFAULT '{}',
+	branch TEXT NOT NULL DEFAULT '',
+	marker TEXT NOT NULL DEFAULT '',
+	repo TEXT NOT NULL DEFAULT '',
+	folder TEXT NOT NULL DEFAULT '',
+	model TEXT NOT NULL DEFAULT '',
+	task_class TEXT NOT NULL DEFAULT '',
+	ticket_id TEXT NOT NULL DEFAULT '',
+	dispatch_id TEXT NOT NULL DEFAULT '',
+	session_id TEXT NOT NULL DEFAULT '',
+	transcript_path TEXT NOT NULL DEFAULT '',
+	queued_at INTEGER NOT NULL DEFAULT 0,
+	dispatched_at INTEGER NOT NULL DEFAULT 0,
+	finished_at INTEGER NOT NULL DEFAULT 0,
+	settled_at INTEGER NOT NULL DEFAULT 0,
+	evaluated_at INTEGER NOT NULL DEFAULT 0,
+	lease_expires_at INTEGER NOT NULL DEFAULT 0,
+	heartbeat_bytes INTEGER NOT NULL DEFAULT 0,
+	heartbeat_mtime INTEGER NOT NULL DEFAULT 0,
+	heartbeat_at INTEGER NOT NULL DEFAULT 0,
+	heartbeat_live INTEGER NOT NULL DEFAULT 0,
+	last_progress_at INTEGER NOT NULL DEFAULT 0,
+	context_peak INTEGER NOT NULL DEFAULT 0,
+	checkpoint_count INTEGER NOT NULL DEFAULT 0,
+	head_commit TEXT NOT NULL DEFAULT '',
+	failure_class TEXT NOT NULL DEFAULT '',
+	last_error TEXT NOT NULL DEFAULT '',
+	evidence_json TEXT NOT NULL DEFAULT '{}',
+	CHECK (length(lane_id) BETWEEN 1 AND 128),
+	CHECK (length(external_id) <= 256),
+	CHECK (length(metadata_json) <= 8192),
+	CHECK (length(branch) <= 512),
+	CHECK (length(marker) <= 1024),
+	CHECK (length(repo) <= 2048),
+	CHECK (length(folder) <= 2048),
+	CHECK (length(model) <= 256),
+	CHECK (length(task_class) <= 128),
+	CHECK (length(transcript_path) <= 2048),
+	CHECK (length(head_commit) <= 128),
+	CHECK (length(failure_class) <= 64),
+	CHECK (length(last_error) <= 4096),
+	CHECK (length(evidence_json) <= 8192)
+);
+INSERT INTO lanes(lane_id,state,external_id,source,created_at,updated_at,metadata_json)
+SELECT lane_id,state,external_id,source,created_at,updated_at,metadata_json FROM lanes_v4_legacy;
+DROP TABLE lanes_v4_legacy;
+CREATE INDEX idx_lanes_external ON lanes(source, external_id);
+CREATE INDEX idx_lanes_state_updated ON lanes(state, updated_at);
+CREATE INDEX idx_lanes_updated ON lanes(updated_at);
+CREATE INDEX idx_lanes_transcript ON lanes(transcript_path);
+CREATE INDEX idx_lanes_dispatch ON lanes(dispatch_id);
+CREATE INDEX idx_lanes_ticket ON lanes(ticket_id);
+
+CREATE TABLE lane_evaluations (
+	lane_id TEXT PRIMARY KEY,
+	branch TEXT NOT NULL DEFAULT '',
+	marker TEXT NOT NULL DEFAULT '',
+	head_commit TEXT NOT NULL DEFAULT '',
+	model TEXT NOT NULL DEFAULT '',
+	task_class TEXT NOT NULL DEFAULT '',
+	verdict TEXT NOT NULL DEFAULT 'warn' CHECK (verdict IN ('pass','warn','fail')),
+	score INTEGER NOT NULL DEFAULT 0 CHECK (score BETWEEN 0 AND 100),
+	duration_ms INTEGER NOT NULL DEFAULT 0,
+	transcript_bytes INTEGER NOT NULL DEFAULT 0,
+	transcript_mb REAL NOT NULL DEFAULT 0,
+	context_peak INTEGER NOT NULL DEFAULT 0,
+	checkpoint_count INTEGER NOT NULL DEFAULT 0,
+	test_evidence TEXT NOT NULL DEFAULT '[]',
+	delivery_json TEXT NOT NULL DEFAULT '{}',
+	efficiency_json TEXT NOT NULL DEFAULT '{}',
+	quality_json TEXT NOT NULL DEFAULT '{}',
+	failure_class TEXT NOT NULL DEFAULT 'none',
+	failure_detail TEXT NOT NULL DEFAULT '',
+	conclusion TEXT NOT NULL DEFAULT '',
+	settle_evidence_json TEXT NOT NULL DEFAULT '{}',
+	evaluated_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL,
+	CHECK (length(lane_id) BETWEEN 1 AND 128),
+	CHECK (length(conclusion) <= 1024),
+	CHECK (length(failure_detail) <= 2048),
+	CHECK (length(test_evidence) <= 8192),
+	CHECK (length(delivery_json) <= 8192),
+	CHECK (length(efficiency_json) <= 8192),
+	CHECK (length(quality_json) <= 8192),
+	CHECK (length(settle_evidence_json) <= 16384)
+);
+CREATE INDEX idx_lane_evaluations_verdict ON lane_evaluations(verdict, evaluated_at);
+CREATE INDEX idx_lane_evaluations_model ON lane_evaluations(model, task_class);
+CREATE INDEX idx_lane_evaluations_failure ON lane_evaluations(failure_class, evaluated_at);
+`
+
+const laneAuthoritySchemaVersion = 8
+
+// schemaV8 adds lane provenance after beta's source_observations migration.
+// Renumbered from V5 to V8 during batch-E integration: V5 is deploy canary
+// results, V6 is executor memory telemetry, and V7 is lane ledger evaluations.
+// Old rows remain readable but cannot be claimed or overwritten by a mirror
+// until an operator reconciles their authority.
+const schemaV8 = `
+ALTER TABLE lane_queue ADD COLUMN authority TEXT NOT NULL DEFAULT 'unclassified'
+	CHECK (authority IN ('unclassified','native','legacy_mirror'));
+`
+
 var migrations = []migration{
 	{Version: 1, Name: "initial_unified_schema", SQL: schemaV1},
 	{Version: 2, Name: "cross_executor_mailbox_v1", SQL: schemaV2},
 	{Version: 3, Name: "lane_queue_attempt_epoch", SQL: schemaV3},
 	{Version: 4, Name: "source_observations", SQL: schemaV4},
+	{Version: 5, Name: "deploy_canary_results", SQL: schemaV5},
+	{Version: 6, Name: "executor_memory_telemetry", SQL: schemaV6},
+	{Version: 7, Name: "lane_ledger_evaluations", SQL: schemaV7},
+	{Version: laneAuthoritySchemaVersion, Name: "lane_queue_authority", SQL: schemaV8},
 }
 
 const schemaMigrationsSQL = `
