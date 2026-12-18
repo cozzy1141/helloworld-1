@@ -261,6 +261,42 @@ class PathSelfCheckTests(unittest.TestCase):
         self.assertIn("deploy/path-selfcheck.py", svc)
         self.assertIn("PATH_SELFCHECK_P0_NOTIFY_CMD", svc)
 
+    def test_timer_installer_and_acceptance_delivered(self):
+        installer = HERE / "path-selfcheck-timer.sh"
+        accept = HERE / "path-selfcheck-timer-accept.sh"
+        self.assertTrue(installer.is_file(), installer)
+        self.assertTrue(accept.is_file(), accept)
+        self.assertTrue(os.access(installer, os.X_OK), installer)
+        self.assertTrue(os.access(accept, os.X_OK), accept)
+        for script in (installer, accept):
+            proc = subprocess.run(["bash", "-n", str(script)],
+                                  stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True,
+                                  timeout=15)
+            self.assertEqual(proc.returncode, 0, (script, proc.stderr))
+            proc = subprocess.run([str(script), "--help"],
+                                  stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True,
+                                  timeout=15)
+            self.assertEqual(proc.returncode, 0, (script, proc.stderr))
+        proc = subprocess.run(
+            [str(installer), "install", "--dry-run"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            timeout=15)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("DRY-RUN install", proc.stdout)
+        self.assertIn("enable --now bridge-path-selfcheck.timer", proc.stdout)
+
+        env = dict(os.environ, SYSTEMD_ANALYZE="/bin/true")
+        proc = subprocess.run(
+            [str(accept), "--sandbox"], env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            timeout=30)
+        self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+        self.assertIn('"accept_verdict":"PASS"', proc.stdout)
+        self.assertIn('"accept":"sandbox-rollback-clean"', proc.stdout)
+        self.assertIn('"result":"PASS"', proc.stdout)
+
     def test_healthy_fixture_all_pass(self):
         proc, data = run_probe(
             self.fx, ["--broker-url", BROKER_URL,
