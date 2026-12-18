@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,6 +21,7 @@ import (
 	"github.com/stickland1101/bridge/internal/procsample"
 	"github.com/stickland1101/bridge/internal/router"
 	"github.com/stickland1101/bridge/internal/sched"
+	"github.com/stickland1101/bridge/internal/sessionclient"
 	"github.com/stickland1101/bridge/internal/tasklog"
 	"github.com/stickland1101/bridge/internal/taskqueue"
 )
@@ -180,16 +182,35 @@ func (s *execSession) appendTask(rec tasklog.Record) {
 }
 
 // endTask 把 rec 写成结束态并追加。
+//
+// 失败任务必须带稳定 error_code，且保留脱敏限长后的 stderr 尾部：本地/远端
+// 命令只往 stderr 报错（如 model 503 / PATH 缺二进制）而退出码为 0 或错误
+// 文本只有 "exit status 1" 时，控制面与 bridge tasks 仍能定位原因。
 func (s *execSession) endTask(code int, errText string, st remoteStats, dur time.Duration) {
+	if strings.TrimSpace(errText) == "" && st.StartErr != "" {
+		errText = st.StartErr
+	}
+	errCode := strings.TrimSpace(st.ErrorCode)
+	if errCode == "" && code != 0 {
+		detail := strings.TrimSpace(st.StderrTail + "\n" + errText)
+		errCode = sessionclient.ClassifyExitError(code, detail)
+	}
 	s.rec.Phase = "end"
 	s.rec.EndedAt = tasklog.NowMS()
 	s.rec.DurMS = dur.Milliseconds()
 	s.rec.ExitCode = code
 	s.rec.Error = errText
+	s.rec.ErrorCode = errCode
+	s.rec.StderrTail = st.StderrTail
 	s.rec.RemotePID = st.PID
 	s.rec.PeakRSSMB = st.PeakRSSMB
 	s.rec.Truncated = st.Truncated
 	s.appendTask(s.rec)
+	if code != 0 || errCode != "" {
+		fmt.Fprintf(os.Stderr, "[bridge] EXEC-END trace=%s error_code=%s exit=%d stderr=%s\n",
+			s.traceID, valueOr(errCode, "-"), code,
+			strings.TrimSpace(tasklog.RedactSecrets(st.StderrTail)))
+	}
 }
 
 // startAttempt 在换端时清掉上一跳的错误/进程字段，避免 Read 合并后
@@ -201,6 +222,7 @@ func (s *execSession) startAttempt(t preflight.Target, fallbackFrom string) {
 	s.rec.ExitCode = 0
 	s.rec.Error = ""
 	s.rec.ErrorCode = ""
+	s.rec.StderrTail = ""
 	s.rec.RemotePID = 0
 	s.rec.PeakRSSMB = 0
 	s.rec.Truncated = false
@@ -218,6 +240,7 @@ func (s *execSession) preflight() {
 			Phase: "end", Trace: s.traceID, Kind: "exec", Agent: s.f.agent,
 			Cwd: s.cwd, EstMB: s.estMB, StartedAt: s.submitAt.UnixMilli(),
 			EndedAt: tasklog.NowMS(), ExitCode: 1, Error: err.Error(),
+			ErrorCode: sessionclient.ClassifyExitError(1, err.Error()),
 		})
 		fmt.Fprintf(os.Stderr, "bridge exec: %v (trace=%s)\n", err, s.traceID)
 		os.Exit(1)
@@ -378,8 +401,8 @@ func (s *execSession) dispatch() {
 				os.Exit(1)
 			}
 			t0 := time.Now()
-			code := runLocalExec(s.ctx, s.f.argv, s.localCwd, s.f.timeout, s.traceID)
-			s.endTask(code, "", remoteStats{}, time.Since(t0))
+			code, st := runLocalExecObserved(s.ctx, s.f.argv, s.localCwd, s.f.timeout, s.traceID)
+			s.endTask(code, "", st, time.Since(t0))
 			os.Exit(code)
 		}
 		c := client.New(b)
@@ -453,6 +476,12 @@ type remoteStats struct {
 	// StartErr 是执行端"进程压根没起来"时 exit 帧带的原因（chdir EACCES、
 	// 二进制缺失……）。client.Exec 不把它变成 error，只能从事件里捞。
 	StartErr string
+	// ErrorCode 允许调用方显式提供稳定分类；为空时 endTask 从 stderr/错误
+	// 文本按 sessionclient 同一规则推断。
+	ErrorCode string
+	// StderrTail 是本次执行最近一段 stderr（未脱敏原文，写任务记录时由
+	// tasklog.Append 统一脱敏并截到 4096 字节）。
+	StderrTail string
 }
 
 // execTargets 把“显式后端/回退/默认排序”收敛成一个可重复调用的函数，
@@ -570,6 +599,7 @@ func execRemote(ctx context.Context, c *client.Client, req client.ExecReq,
 	pidCh := make(chan int, 1)
 	stop := make(chan struct{})
 	var peak atomic.Int64
+	tail := tasklog.NewTail(4096)
 	defer close(stop)
 	// 采样与 -v 解耦：任务日志需要峰值 RSS，只有打印才受 -v 控制。
 	go procsample.Sample(ctx, c, pidCh, stop, 10*time.Second, verbose,
@@ -595,10 +625,12 @@ func execRemote(ctx context.Context, c *client.Client, req client.ExecReq,
 			}
 			os.Stdout.Write(ev.Bytes())
 		case "err":
-			if len(ev.Bytes()) > 0 {
+			data := ev.Bytes()
+			if len(data) > 0 {
 				wrote = true
+				_, _ = tail.Write(data)
 			}
-			os.Stderr.Write(ev.Bytes())
+			os.Stderr.Write(data)
 		case "exit":
 			st.DurMS = ev.DurMS
 			st.Truncated = ev.Truncated
@@ -619,6 +651,7 @@ func execRemote(ctx context.Context, c *client.Client, req client.ExecReq,
 		}
 	})
 	st.PeakRSSMB = peak.Load()
+	st.StderrTail = tail.String()
 	return code, err, wrote, st
 }
 
@@ -633,30 +666,40 @@ func traceEnv(trace string) map[string]string {
 
 // runLocalExec 在本机执行，退出码语义与远端 /v1/exec 对齐。
 func runLocalExec(ctx context.Context, argv []string, dir string, timeoutS int, trace string) int {
+	code, _ := runLocalExecObserved(ctx, argv, dir, timeoutS, trace)
+	return code
+}
+
+// runLocalExecObserved 与 runLocalExec 相同，但同时保留脱敏限长前的 stderr
+// 尾部供任务记录/结构化结束日志使用；stderr 仍原样透传到控制面日志。
+func runLocalExecObserved(ctx context.Context, argv []string, dir string, timeoutS int, trace string) (int, remoteStats) {
 	lctx, lcancel := ctx, func() {}
 	if timeoutS > 0 {
 		lctx, lcancel = context.WithTimeout(ctx, time.Duration(timeoutS)*time.Second)
 	}
 	defer lcancel()
+	tail := tasklog.NewTail(4096)
 	cmd := exec.CommandContext(lctx, argv[0], argv[1:]...)
 	cmd.Env = append(os.Environ(), "BRIDGE_TRACE_ID="+trace, "BRIDGE_TASK_ID="+trace)
 	if ca := agentenv.LocalCABundle(); ca != "" {
 		cmd.Env = agentenv.WithCABundleEnv(cmd.Env, ca)
 	}
 	cmd.Dir = dir
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	cmd.Stdin, cmd.Stdout = os.Stdin, os.Stdout
+	cmd.Stderr = io.MultiWriter(os.Stderr, tail)
 	err := cmd.Run()
+	st := remoteStats{StderrTail: tail.String()}
 	if err == nil {
-		return 0
+		return 0, st
 	}
 	if lctx.Err() == context.DeadlineExceeded {
-		return 124
+		return 124, st
 	}
 	if ee, ok := err.(*exec.ExitError); ok {
-		return ee.ExitCode()
+		return ee.ExitCode(), st
 	}
 	fmt.Fprintf(os.Stderr, "bridge exec(local): %v\n", err)
-	return 1
+	return 1, st
 }
 
 func loadExecPolicy() sched.Policy {
