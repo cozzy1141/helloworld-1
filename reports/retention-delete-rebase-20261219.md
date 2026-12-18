@@ -6,7 +6,7 @@
 - 隔离 clone：`/tmp/lane-retrebase-20261219`（未用共享 `/work/bridge` checkout）
 - 证据环境：hostname `b4d376242719`（租约容器）、Go `go1.27.5`、`GOCACHE=/tmp/lane-retrebase-20261219-cache`
 - Marker：**未写 DONE**（目标分支未能更新）；lane_notify 记 `blocked`
-- 新头：rebase 结果 `425d5d5`（parent `3300bdc`，仅本报告）；目标分支推送 **403 被拒**，未更新（仍 `97ad6c8`）。checkpoint 另推新分支 `fix/retention-delete-to-main-20261219-rebased`。
+- 新头：rebase 结果 `ec13fc1`（parent `3300bdc`，仅本报告）；目标分支推送 **403 被拒**，未更新（仍 `97ad6c8`）。checkpoint 另推新分支 `fix/retention-delete-to-main-20261219-rebased`。
 
 ## 0. 推送结果：BLOCKED（403，force 被拒）
 
