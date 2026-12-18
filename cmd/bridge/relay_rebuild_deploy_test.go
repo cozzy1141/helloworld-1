@@ -20,32 +20,77 @@ import (
 const (
 	relayTestToken         = "0123456789abcdefghijklmnopqrstuv"
 	relayTestPolicyContent = `{"version":2,"name":"colab","listen":{"backend":19002,"relay":18881}}`
+	// relayTestImageUID is the uid the entrypoint tests drop to when run as
+	// root (the legacy relay image user).
+	relayTestImageUID = 10001
+	relayTestImageGID = 10001
 )
+
+func relayImageCredential() *syscall.Credential {
+	return &syscall.Credential{Uid: relayTestImageUID, Gid: relayTestImageGID}
+}
 
 // relayPathAccessibleAsImageUser reports whether uid 10001 (the relay image
 // user) can traverse path. It executes a real child with that uid so ACLs and
 // mount options are honored, not just mode bits.
 func relayPathAccessibleAsImageUser(path string) bool {
 	cmd := exec.Command("sh", "-c", `test -x "$1"`, "sh", path)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 10001, Gid: 10001}}
+	cmd.Dir = "/"
+	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: relayImageCredential()}
+	return cmd.Run() == nil
+}
+
+// relayPolicyReadableByEffectiveUser reports whether the same uid that runs the
+// entrypoint script can read the policy directory and its JSON files. The
+// fixture check below uses this precondition so a mode that only blocks root
+// (root still reads chmod 000) cannot silently turn a fail-loud test into a
+// no-op; when root runs the tests the probe drops to the image uid just like
+// runRelayScript does.
+func relayPolicyReadableByEffectiveUser(policyDir string) bool {
+	probe := `set -eu
+dir=$1
+[ -d "$dir" ] || exit 1
+[ -r "$dir" ] && [ -x "$dir" ] || exit 1
+ls -A "$dir" >/dev/null 2>&1 || exit 1
+for f in "$dir"/*.json; do
+  [ -e "$f" ] || [ -L "$f" ] || continue
+  case "${f##*/}" in *.bak*) continue ;; esac
+  [ ! -d "$f" ] || continue
+  [ -f "$f" ] || exit 1
+  [ -r "$f" ] || exit 1
+done
+exit 0
+`
+	cmd := exec.Command("sh", "-c", probe, "sh", policyDir)
+	cmd.Dir = "/"
+	cmd.Env = []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
+	if os.Geteuid() == 0 {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: relayImageCredential()}
+	}
 	return cmd.Run() == nil
 }
 
 // relayTestTempDir returns a temp root that uid 10001 can traverse when root
 // runs permission tests. TMPDIR may itself be a private session directory
 // (0700), which would make the entrypoint unreadable for the dropped uid and
-// fail the tests for the wrong reason; fall back to /tmp in that case.
-// Unlike t.TempDir, this creates only one directory below the base.
+// fail the tests for the wrong reason; fall back to /tmp or /var/tmp in that
+// case. Unlike t.TempDir, this creates only one directory below the base.
 func relayTestTempDir(t *testing.T) string {
 	t.Helper()
 	base := os.TempDir()
 	if os.Geteuid() == 0 && !relayPathAccessibleAsImageUser(base) {
-		fallback := "/tmp"
-		if !relayPathAccessibleAsImageUser(fallback) {
-			t.Fatalf("no temp base traversable by uid 10001 (TMPDIR=%s, fallback=%s)", base, fallback)
+		usable := ""
+		for _, candidate := range []string{"/tmp", "/var/tmp"} {
+			if relayPathAccessibleAsImageUser(candidate) {
+				usable = candidate
+				break
+			}
 		}
-		t.Logf("TMPDIR %s is not traversable by uid 10001; using %s", base, fallback)
-		base = fallback
+		if usable == "" {
+			t.Fatalf("no temp base traversable by uid %d (TMPDIR=%s, fallbacks=/tmp,/var/tmp)", relayTestImageUID, base)
+		}
+		t.Logf("TMPDIR %s is not traversable by uid %d; using %s", base, relayTestImageUID, usable)
+		base = usable
 	}
 	dir, err := os.MkdirTemp(base, "relaytest-")
 	if err != nil {
@@ -116,9 +161,7 @@ func runRelayScript(t *testing.T, script string, env []string, asImageUser bool)
 	cmd := exec.Command("sh", script)
 	cmd.Env = env
 	if asImageUser && os.Geteuid() == 0 {
-		cmd.SysProcAttr = &syscall.SysProcAttr{
-			Credential: &syscall.Credential{Uid: 10001, Gid: 10001},
-		}
+		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: relayImageCredential()}
 	}
 	out, err := cmd.CombinedOutput()
 	return string(out), err
@@ -135,7 +178,9 @@ func requireRelayArgPair(t *testing.T, argv []string, flag, want string) {
 }
 
 func TestRelayEntrypointFailsLoudWhenPolicyDirUnreadable(t *testing.T) {
-	// Root drops to the legacy image uid; non-root tests remove owner permissions.
+	// The fixture is always chmod 000. Root drops to the legacy image uid, so
+	// root's ability to read chmod 000 cannot mask the fixture; non-root runs as
+	// its own uid and mode 000 blocks it directly.
 	for _, tc := range []struct {
 		name string
 		make func(root string) string
@@ -150,11 +195,7 @@ func TestRelayEntrypointFailsLoudWhenPolicyDirUnreadable(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(dir, "colab.json"), []byte(relayTestPolicyContent), 0o644); err != nil {
 					t.Fatal(err)
 				}
-				mode := os.FileMode(0o700)
-				if os.Geteuid() != 0 {
-					mode = 0o000
-				}
-				if err := os.Chmod(dir, mode); err != nil {
+				if err := os.Chmod(dir, 0o000); err != nil {
 					t.Fatal(err)
 				}
 				t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
@@ -175,11 +216,7 @@ func TestRelayEntrypointFailsLoudWhenPolicyDirUnreadable(t *testing.T) {
 				if err := os.WriteFile(file, []byte(relayTestPolicyContent), 0o644); err != nil {
 					t.Fatal(err)
 				}
-				mode := os.FileMode(0o600)
-				if os.Geteuid() != 0 {
-					mode = 0o000
-				}
-				if err := os.Chmod(file, mode); err != nil {
+				if err := os.Chmod(file, 0o000); err != nil {
 					t.Fatal(err)
 				}
 				t.Cleanup(func() { _ = os.Chmod(file, 0o644) })
@@ -197,11 +234,7 @@ func TestRelayEntrypointFailsLoudWhenPolicyDirUnreadable(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(dir, "colab.json"), []byte(relayTestPolicyContent), 0o644); err != nil {
 					t.Fatal(err)
 				}
-				mode := os.FileMode(0o700)
-				if os.Geteuid() != 0 {
-					mode = 0o000
-				}
-				if err := os.Chmod(parent, mode); err != nil {
+				if err := os.Chmod(parent, 0o000); err != nil {
 					t.Fatal(err)
 				}
 				t.Cleanup(func() { _ = os.Chmod(parent, 0o755) })
@@ -216,6 +249,9 @@ func TestRelayEntrypointFailsLoudWhenPolicyDirUnreadable(t *testing.T) {
 			}
 			script, _, argvFile, env := relayTestEnv(t, root)
 			policyDir := tc.make(root)
+			if relayPolicyReadableByEffectiveUser(policyDir) {
+				t.Fatalf("policy fixture %s is still readable by the effective test uid; unreadable premise not established", policyDir)
+			}
 			env = append(env, "RELAY_TOKEN="+relayTestToken, "RELAY_LISTEN=:0")
 			if !strings.HasPrefix(tc.name, "default-") {
 				env = append(env, "RELAY_POLICY_DIR="+policyDir)
