@@ -13,6 +13,11 @@ Type=oneshot
 #   - 三态 PASS/FAIL/UNKNOWN：UNKNOWN 不推进；非主仓精确 scope 401/403 记
 #     UNKNOWN。任何 FAIL 时 exit 1，并调用 P0 lane_notify 桥入账。
 #   - 凭据由 capability broker/派发注入；本 unit 仅交付，不在本分支安装/启用。
+#   - 安装/回滚（主会话执行，见 deploy/path-selfcheck-timer.sh）：
+#       sudo bash deploy/path-selfcheck-timer.sh install
+#       sudo bash deploy/path-selfcheck-timer.sh rollback
+#     安装脚本会把 ExecStart 的 %h/bridge 渲染为实际 checkout 路径并先跑
+#     systemd-analyze verify；验收见 deploy/path-selfcheck-timer-accept.sh。
 #   - P0 出口：在 /etc/bridge/path-selfcheck.env 配置
 #       PATH_SELFCHECK_P0_NOTIFY_CMD=<lane_notify bridge command>
 #     （等价于 --p0-notify-cmd）；未配置时报告 p0_notify=UNKNOWN，不伪报入账。
