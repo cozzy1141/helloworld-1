@@ -103,6 +103,7 @@ func buildSchedCandidates(ctx context.Context, rt *router.Router, agent string, 
 			Sessions:       h.Sessions,
 			MaxSessions:    h.MaxSessions,
 			PressureFull10: h.PressureFull10,
+			MemOOMKills:    h.MemOOMKills,
 
 			// 临时运行时元信息：Kind 来自 backends.json，其余由执行端自报。
 			Kind:           row.Backend.Kind,

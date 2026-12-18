@@ -429,7 +429,10 @@ func sanitizeColabHealthBackends(backends map[string]ColabHealth) bool {
 			changed = true
 		}
 		if !h.CheckoutQuarantined && len(h.CheckoutQuarantines) == 0 && h.ConsecutiveFailures == 0 && h.CooldownUntil == 0 &&
-			strings.TrimSpace(h.LastError) == "" && h.UpdatedAt == 0 {
+			strings.TrimSpace(h.LastError) == "" && h.UpdatedAt == 0 &&
+			h.OverflowFailures == 0 && h.OverflowCooldownUntil == 0 &&
+			strings.TrimSpace(h.OverflowLastError) == "" && strings.TrimSpace(h.OverflowEvidence) == "" &&
+			h.OverflowUpdatedAt == 0 && h.OverflowHealthKills == 0 {
 			if _, ok := backends[name]; ok {
 				delete(backends, name)
 				changed = true
@@ -1240,17 +1243,19 @@ func (m *Manager) colabAdmissionMem(c Candidate, now time.Time, sessionSlots boo
 			MemOOMKills:    c.MemOOMKills,
 			PressureFull10: c.PressureFull10,
 		}, now)
-		// Observe 重载了外部写入；刷新本行快照避免旧 cooldown 挡住半开。
+		// Observe 重载了外部写入；刷新本行快照避免旧 cooldown 挡住半开，
+		// 并重新合并真实租约上的 checkout 隔离（刷新会覆盖早先的合并）。
 		health = filterHealthForInstance(m.Colab.Health[c.Name], instanceID)
-		adm.Health = health
 		if lease.Backend != c.Name {
 			lh := filterHealthForInstance(m.Colab.Health[lease.Backend], instanceIDFor(lease))
+			mergeCheckoutQuarantine(&health, lh)
 			ost2 := OverflowStatusForHealth(lh, ost.Threshold, now)
 			if OverflowStateRank(ost2.State) > OverflowStateRank(ost.State) ||
 				(ost2.State == ost.State && ost2.Failures > ost.Failures) {
 				ost = ost2
 			}
 		}
+		adm.Health = health
 	}
 	if rec, blocked := ActiveCheckoutQuarantine(health, instanceID, c.Repo, now); blocked {
 		return reject(WaitReasonCheckoutNotReady, checkoutQuarantineReason(label, rec))

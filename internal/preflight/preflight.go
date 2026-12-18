@@ -109,6 +109,12 @@ type Target struct {
 	// 必须 sched.ReleaseColabInflight(Inflight)」；空表示没记账（非池路径、
 	// 预留关闭或写失败）。一次 Choose 最多一个 Target 带这个句柄。
 	Inflight string
+	// 连续溢出降级证据（PLAN §5）：open 会被拒绝；half-open 允许探测，
+	// DecisionLine 仍带状态/失败计数/证据 token。
+	OverflowState     string
+	OverflowFailures  int
+	OverflowThreshold int
+	OverflowEvidence  string
 }
 
 // Plan 是一次预检结论。
@@ -134,6 +140,25 @@ type Plan struct {
 	// 与 Rejected 并存：Rejected 仍是每后端主因，PinReason 专门携带 pin 诊断，
 	// 超时失败时由 Wait 追加 pin_timeout 说明。
 	PinReason string
+	// 本次评估见过的最严重连续溢出状态与证据，供无候选/降级决策日志展示。
+	OverflowState     string
+	OverflowFailures  int
+	OverflowThreshold int
+	OverflowEvidence  string
+}
+
+func (p *Plan) setOverflow(st sched.OverflowStatus) {
+	if st.State == "" || st.State == sched.OverflowStateNone {
+		return
+	}
+	cur := p.OverflowState
+	if cur == "" || sched.OverflowStateRank(st.State) > sched.OverflowStateRank(cur) ||
+		(st.State == cur && st.Failures > p.OverflowFailures) {
+		p.OverflowState = st.State
+		p.OverflowFailures = st.Failures
+		p.OverflowThreshold = st.Threshold
+		p.OverflowEvidence = st.Evidence
+	}
 }
 
 // OK 报告是否有可用目标。
@@ -185,6 +210,7 @@ func (p Plan) DecisionLine(trace string) string {
 		trace = "-"
 	}
 	decision, backend, tier, reason := "no_candidate", "-", "-", "no_admissible_candidate"
+	overflowState, overflowFailures, overflowThreshold, overflowEvidence := p.OverflowState, p.OverflowFailures, p.OverflowThreshold, p.OverflowEvidence
 	if p.OK() {
 		decision = "selected"
 		backend = p.Target.Backend.Name
@@ -193,9 +219,26 @@ func (p Plan) DecisionLine(trace string) string {
 			tier = "-"
 		}
 		reason = p.Target.Reason
+		// 选中目标自身状态优先；但若本轮另一候选被更严重的溢出降级所拒，
+		// 决策行仍带最严重证据，便于回放“为什么没去那台”。
+		tState, tFailures, tThreshold, tEvidence := p.Target.OverflowState, p.Target.OverflowFailures, p.Target.OverflowThreshold, p.Target.OverflowEvidence
+		if tState != "" && (overflowState == "" || sched.OverflowStateRank(tState) > sched.OverflowStateRank(overflowState) ||
+			(tState == overflowState && tFailures > overflowFailures)) {
+			overflowState, overflowFailures, overflowThreshold, overflowEvidence = tState, tFailures, tThreshold, tEvidence
+		}
 	}
-	return fmt.Sprintf("DISPATCH-DECISION trace=%s decision=%s backend=%s tier=%s reason=%q rejected=%q",
-		trace, decision, backend, tier, reason, p.RejectedTextWithCodes())
+	if overflowState == "" {
+		overflowState = sched.OverflowStateNone
+	}
+	if overflowThreshold <= 0 {
+		overflowThreshold = 2
+	}
+	if strings.TrimSpace(overflowEvidence) == "" {
+		overflowEvidence = "-"
+	}
+	return fmt.Sprintf("DISPATCH-DECISION trace=%s decision=%s backend=%s tier=%s reason=%q rejected=%q overflow_state=%s overflow_failures=%d/%d overflow_evidence=%s",
+		trace, decision, backend, tier, reason, p.RejectedTextWithCodes(),
+		overflowState, overflowFailures, overflowThreshold, overflowEvidence)
 }
 
 // Want 为空或 "auto" 时评估全部候选（auto 合并候选集并按执行端分级排序）；
@@ -208,6 +251,12 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 		plan.Rejected[name] = reason
 		if code != "" {
 			plan.RejectedCode[name] = code
+		}
+		if code == sched.WaitReasonMemoryOverflow && plan.OverflowState == "" {
+			plan.OverflowState = sched.OverflowStateOpen
+			if plan.OverflowThreshold <= 0 {
+				plan.OverflowThreshold = 2
+			}
 		}
 	}
 	noteCooldown := func(name string, until int64) {
@@ -314,6 +363,10 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 					pt.RuntimeTier = sched.RuntimeTierOfKind(kind, pt.Health.RuntimeKind)
 					plan.Ordered = append(plan.Ordered, *pt)
 				} else {
+					plan.setOverflow(sched.OverflowStatus{
+						State: cache.overflowState, Failures: cache.overflowFailures,
+						Threshold: cache.overflowThreshold, Evidence: cache.overflowEvidence,
+					})
 					reject(b.Name, rejReason, rejCode)
 					for name, until := range cache.cooldowns {
 						noteCooldown(name, until)
@@ -383,14 +436,36 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 			}
 		}
 
+		residentOverflow := sched.OverflowStatus{State: sched.OverflowStateNone, Threshold: 2}
+		if kind == "" && mgr != nil && mgr.Colab != nil {
+			residentOverflow = mgr.ObserveOverflowHealth(b.Name, h.RuntimeID, h, now)
+			if residentOverflow.State == sched.OverflowStateOpen {
+				plan.setOverflow(residentOverflow)
+				reject(b.Name, sched.OverflowDegradeReason("resident overflow", residentOverflow), sched.WaitReasonMemoryOverflow)
+				continue
+			}
+		}
 		target := Target{Backend: b, Health: h, RemainingS: -1, Reason: "ready", RuntimeTier: tier}
 		if kind == "" {
 			target.Reason = fmt.Sprintf("resident ready: relay 健康探活通过，slots %s，load1 %.2f，mem_avail %dMB", slotText(h, opts.NeedSession), h.Load1, h.MemAvailMB)
+			target.OverflowState = residentOverflow.State
+			target.OverflowFailures = residentOverflow.Failures
+			target.OverflowThreshold = residentOverflow.Threshold
+			target.OverflowEvidence = residentOverflow.Evidence
+			plan.setOverflow(residentOverflow)
 		}
 		if kind != "" {
 			adm := leasedAdmission(mgr, kind, b, h, now, opts.NeedSession)
 			target.Lease = adm.Lease
 			target.RemainingS = adm.RemainingS
+			target.OverflowState = adm.OverflowState
+			target.OverflowFailures = adm.OverflowFailures
+			target.OverflowThreshold = adm.OverflowThreshold
+			target.OverflowEvidence = adm.OverflowEvidence
+			plan.setOverflow(sched.OverflowStatus{
+				State: adm.OverflowState, Failures: adm.OverflowFailures,
+				Threshold: adm.OverflowThreshold, Evidence: adm.OverflowEvidence,
+			})
 			if !adm.Admitted {
 				if opts.ObserveTarget != nil {
 					opts.ObserveTarget(target)
@@ -734,6 +809,7 @@ func leasedAdmission(mgr *sched.Manager, kind string, b client.Backend, h client
 		MaxSessions:    h.MaxSessions,
 		FreeSessions:   h.FreeSessions,
 		PressureFull10: h.PressureFull10,
+		MemOOMKills:    h.MemOOMKills,
 		Kind:           b.Kind,
 		RuntimeTier:    sched.RuntimeTierOfKind(kind, h.RuntimeKind),
 		Provider:       b.Provider,
@@ -764,11 +840,15 @@ func leasedAdmission(mgr *sched.Manager, kind string, b client.Backend, h client
 // 而不是一个后端行一笔）。预留句柄只挂在创建这条决策的那个目标上，复用
 // 行不重复认领。缓存按类别（colab/kaggle/modelscope）分开，互不串用。
 type poolCache struct {
-	done      bool
-	target    *Target // nil 且 done 为 true 表示“全部拒绝”
-	rejReason string
-	rejCode   string
-	cooldowns map[string]int64
+	done              bool
+	target            *Target // nil 且 done 为 true 表示“全部拒绝”
+	rejReason         string
+	rejCode           string
+	cooldowns         map[string]int64
+	overflowState     string
+	overflowFailures  int
+	overflowThreshold int
+	overflowEvidence  string
 }
 
 // leasedPoolTarget 对某类别 leased-runtime 后端做池内准入：把该类别的全部活
@@ -980,7 +1060,9 @@ func leasedPoolTarget(ctx context.Context, rt *router.Router, mgr *sched.Manager
 			reason += "; " + strings.Join(rejects, "; ")
 		}
 		if cache != nil {
-			*cache = poolCache{done: true, rejReason: reason, rejCode: adm.Code, cooldowns: adm.PoolCooldowns}
+			*cache = poolCache{done: true, rejReason: reason, rejCode: adm.Code, cooldowns: adm.PoolCooldowns,
+				overflowState: adm.OverflowState, overflowFailures: adm.OverflowFailures,
+				overflowThreshold: adm.OverflowThreshold, overflowEvidence: adm.OverflowEvidence}
 		}
 		return nil, true, reason, adm.Code
 	}
@@ -993,12 +1075,16 @@ func leasedPoolTarget(ctx context.Context, rt *router.Router, mgr *sched.Manager
 		return nil, false, "", ""
 	}
 	t := &Target{
-		Backend:    b,
-		Health:     wh,
-		Reason:     adm.Reason,
-		Lease:      adm.Lease,
-		RemainingS: adm.RemainingS,
-		Inflight:   inflight,
+		Backend:           b,
+		Health:            wh,
+		Reason:            adm.Reason,
+		Lease:             adm.Lease,
+		RemainingS:        adm.RemainingS,
+		Inflight:          inflight,
+		OverflowState:     adm.OverflowState,
+		OverflowFailures:  adm.OverflowFailures,
+		OverflowThreshold: adm.OverflowThreshold,
+		OverflowEvidence:  adm.OverflowEvidence,
 	}
 	if cache != nil {
 		clone := *t
@@ -1036,6 +1122,7 @@ func leaseCandidate(b client.Backend, h client.Health, l sched.ColabLease, tier 
 		MaxSessions:    h.MaxSessions,
 		FreeSessions:   h.FreeSessions,
 		PressureFull10: h.PressureFull10,
+		MemOOMKills:    h.MemOOMKills,
 		Kind:           kind,
 		Tier:           tier,
 		RuntimeTier:    sched.RuntimeTierOfKind(kind, h.RuntimeKind),
