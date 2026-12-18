@@ -312,6 +312,9 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 		}
 		adaptersDetail := fmt.Sprintf("status=%s adapters=%d scope=%s",
 			adaptersStatus, adaptersN, scope)
+		if adaptersErr != "" {
+			adaptersDetail += " err=" + adaptersErr
+		}
 		var adaptersObserved bool
 		var adaptersErrObj error
 		switch adaptersStatus {
