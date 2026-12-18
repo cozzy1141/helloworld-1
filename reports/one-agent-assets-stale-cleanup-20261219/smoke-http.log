@@ -1,0 +1,42 @@
+server=http://127.0.0.1:36233 public=/work/oa-assets-20261219-01a28a62/public
+127.0.0.1 - - [18/Dec/2026 18:31:54] "GET /index.html HTTP/1.1" 200 -
+GET /index.html -> 200 bytes=3247
+127.0.0.1 - - [18/Dec/2026 18:31:54] "GET /logs.html HTTP/1.1" 200 -
+GET /logs.html -> 200 bytes=4550
+127.0.0.1 - - [18/Dec/2026 18:31:54] "GET /assets/index-5285dcbc10.js HTTP/1.1" 200 -
+GET /assets/index-5285dcbc10.js -> 200 bytes=855313 sha256=5285dcbc105945681798ac32d880dbc9083393039a23eb35c18f8a8b71d06707
+127.0.0.1 - - [18/Dec/2026 18:31:54] "GET /assets/index-7282b95bd7.css HTTP/1.1" 200 -
+GET /assets/index-7282b95bd7.css -> 200 bytes=55584 sha256=8998a78f9c348ab572a32509f7410df176280fea600b39cfbcf559a6b7f96d4e
+127.0.0.1 - - [18/Dec/2026 18:31:54] "GET /assets/pi-logger-c5fd8d090d.js HTTP/1.1" 200 -
+GET /assets/pi-logger-c5fd8d090d.js -> 200 bytes=7778 sha256=797ccdc5bbb5a2a140598385b029fc29244894790decd66bc6f72fb67f0dcbc5
+127.0.0.1 - - [18/Dec/2026 18:31:54] "GET /favicon.1e6bda1f.ico HTTP/1.1" 200 -
+GET /favicon.1e6bda1f.ico -> 200 bytes=139538 sha256=1e6bda1fa803d42d35e86e900cf8b8307870f017c5e42af13c58ffeab1ebcbef
+127.0.0.1 - - [18/Dec/2026 18:31:54] "GET /assets/pi-log-viewer.js HTTP/1.1" 200 -
+GET /assets/pi-log-viewer.js -> 200 bytes=4900 sha256=7d0783aa27c2293ddbee5afa5bb3f86969ec871c0873d2a6285bbc397961b82f
+127.0.0.1 - - [18/Dec/2026 18:31:54] "GET /assets/catalog-data-v3.js HTTP/1.1" 200 -
+GET /assets/catalog-data-v3.js -> 200 bytes=140285 sha256=149aa77d2cc9fc9ff658fd78622ff902e752edb2f8b2aa8bf473f9d26d32aca9
+127.0.0.1 - - [18/Dec/2026 18:31:54] "GET /assets/wave3-app-openrouter-cost-Dn0t07DV.js HTTP/1.1" 200 -
+KEPT GET /assets/wave3-app-openrouter-cost-Dn0t07DV.js -> 200 bytes=608
+127.0.0.1 - - [18/Dec/2026 18:31:54] "GET /assets/wave3-app-sanitize-unicode-cmozpu7l.js HTTP/1.1" 200 -
+KEPT GET /assets/wave3-app-sanitize-unicode-cmozpu7l.js -> 200 bytes=125
+127.0.0.1 - - [18/Dec/2026 18:31:54] code 404, message File not found
+127.0.0.1 - - [18/Dec/2026 18:31:54] "GET /assets/wave3-app-BZUnn3qe.js HTTP/1.1" 404 -
+DELETED GET /assets/wave3-app-BZUnn3qe.js -> 404
+127.0.0.1 - - [18/Dec/2026 18:31:54] code 404, message File not found
+127.0.0.1 - - [18/Dec/2026 18:31:54] "GET /assets/wave3-app-client-TztknZZ0.js HTTP/1.1" 404 -
+DELETED GET /assets/wave3-app-client-TztknZZ0.js -> 404
+127.0.0.1 - - [18/Dec/2026 18:31:54] code 404, message File not found
+127.0.0.1 - - [18/Dec/2026 18:31:54] "GET /assets/wave3-app-google-generative-ai-8j36H4iY.js HTTP/1.1" 404 -
+DELETED GET /assets/wave3-app-google-generative-ai-8j36H4iY.js -> 404
+127.0.0.1 - - [18/Dec/2026 18:31:54] code 404, message File not found
+127.0.0.1 - - [18/Dec/2026 18:31:54] "GET /assets/wave3-app-node.browser-CW9JMCPE.js HTTP/1.1" 404 -
+DELETED GET /assets/wave3-app-node.browser-CW9JMCPE.js -> 404
+127.0.0.1 - - [18/Dec/2026 18:31:54] "GET /assets/catalog-data-v3.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 18:31:54] "GET /assets/index-5285dcbc10.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 18:31:54] "GET /assets/index-7282b95bd7.css HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 18:31:54] "GET /assets/pi-log-viewer.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 18:31:54] "GET /assets/pi-logger-c5fd8d090d.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 18:31:54] "GET /favicon.1e6bda1f.ico HTTP/1.1" 200 -
+entry_refs={'/index.html': ['/assets/index-5285dcbc10.js', '/assets/index-7282b95bd7.css', '/assets/pi-logger-c5fd8d090d.js', '/favicon.1e6bda1f.ico'], '/logs.html': ['/assets/pi-log-viewer.js']}
+unresolved_text_refs=['one-agent-skills-v2.js', 'progressive-skills.js'] (not real assets; excluded from closure)
+closure_assets=5 traversed=6 all_200=True missing=[]
