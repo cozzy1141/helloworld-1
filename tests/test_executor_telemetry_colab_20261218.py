@@ -300,6 +300,75 @@ class ColabTelemetryProducerPublishTest(unittest.TestCase):
         self.assertTrue(card["telemetry"]["stale"])
         self.assertEqual(card["telemetry"]["stale_reason"], "missing_timestamp")
 
+
+    def test_missing_sessions_active_is_no_data_not_zero(self):
+        self.store.add_lease(_lease_row())
+        mgr = self._manager(
+            serve_health=lambda name: {
+                "name": "colab-a",
+                "max_sessions": 4,
+                "telemetry": {
+                    "captured_at_ms": int(self.clock[0] * 1000) - 1000,
+                    "source": "missing",
+                },
+            }
+        )
+        mgr.publish_provider_status(force=True)
+        doc = self._read()
+        backend = self._backend(doc)
+        self.assertIsNone(backend["sessions"]["active"])
+        self.assertEqual(backend["sessions"]["max"], 4)
+        self.assertEqual(backend["telemetry"]["source"], "missing")
+        for key in ("mem_total_mb", "mem_avail_mb", "load1", "acp_sessions"):
+            self.assertIsNone(backend["telemetry"][key])
+
+        card = ap.discovered_snapshot(
+            doc, ap.PoolPaths(provider_status_dir=str(self.ps_dir)), now=T0
+        )["leases"][0]
+        self.assertIsNone(card["sessions"]["active"])
+        self.assertTrue(card["telemetry"]["stale"])
+        self.assertEqual(card["telemetry"]["stale_reason"], "missing")
+
+    def test_explicit_zero_sessions_active_survives_normalization(self):
+        doc = ps.normalize_status_doc({
+            "provider": "colab",
+            "kind": "leased",
+            "updated_at": int(T0),
+            "backends": [{
+                "name": "colab-a",
+                "state": "active",
+                "health_ok": True,
+                "sessions": {"active": 0, "max": 2},
+            }],
+            "events": [],
+        }, now=T0)
+        backend = doc["backends"][0]
+        self.assertEqual(backend["sessions"], {"active": 0, "max": 2})
+        card = ap.discovered_snapshot(doc, ap.PoolPaths(), now=T0)["leases"][0]
+        self.assertEqual(card["sessions"]["active"], 0)
+        self.assertEqual(card["telemetry"]["source"], "missing")
+        self.assertEqual(card["telemetry"]["stale_reason"], "missing")
+
+    def test_legacy_doc_without_telemetry_marks_card_missing_no_data(self):
+        doc = ps.normalize_status_doc({
+            "provider": "colab",
+            "kind": "leased",
+            "updated_at": int(T0),
+            "backends": [{
+                "name": "colab-a",
+                "state": "starting",
+                "health_ok": None,
+            }],
+            "events": [],
+        }, now=T0)
+        card = ap.discovered_snapshot(doc, ap.PoolPaths(), now=T0)["leases"][0]
+        self.assertIsNone(card["sessions"]["active"])
+        self.assertIsNone(card["sessions"]["max"])
+        self.assertEqual(card["telemetry"]["source"], "missing")
+        self.assertTrue(card["telemetry"]["stale"])
+        self.assertEqual(card["telemetry"]["stale_reason"], "missing")
+        self.assertIsNone(card["telemetry"]["mem_total_mb"])
+
     def test_provider_status_normalize_preserves_telemetry_extension(self):
         doc = ps.normalize_status_doc({
             "provider": "colab",

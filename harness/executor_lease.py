@@ -2661,6 +2661,10 @@ class LeaseManager:
         self._provider_status_last_error: str = ""
         self._provider_status_error_sig: str = ""
         self._provider_status_last_periodic: float = 0.0
+        #: overflow 事件去重/节流状态（lease/backend -> 最近状态与上次发出时间）。
+        self._overflow_state: dict[str, dict[str, Any]] = {}
+        #: telemetry JSONL 落盘失败（独立于 provider-status 发布错误，不混淆告警）。
+        self._telemetry_store_last_error: str = ""
         self._stopping: set[str] = set()
         #: 终态租约收敛单飞：monitor 与启动 restore 可能同时扫，避免重复 unassign。
         self._converging: bool = False
@@ -3250,7 +3254,74 @@ class LeaseManager:
     def _build_provider_backends(
         self, rows: list[dict[str, Any]], now: float
     ) -> list[dict[str, Any]]:
-        """把公开视图行翻成冻结契约 backends（与 kaggle 产出端口径对齐）。
+        """向后兼容包装：只返回 backends（生产发布走 _build_provider_outputs）。"""
+        return self._build_provider_outputs(rows, now)[0]
+
+    def _track_overflow(
+        self, row: dict[str, Any], signal: dict[str, Any], now: float
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """更新单租约 overflow 状态，返回 (telemetry overflow 字段, 新事件行)。
+
+        进入溢出立即记一条事件；持续溢出按 provider_status 汇总周期节流，
+        不因 20s 周期发布刷屏；恢复后清当前态（事件历史仍留 provider-status）。
+        """
+        key = str(row.get("id") or row.get("backend") or "")
+        if not key:
+            return {"active": False, "count": 0}, None
+        prev = self._overflow_state.get(key)
+        if not signal.get("active"):
+            self._overflow_state.pop(key, None)
+            return {"active": False, "count": 0}, None
+        active_before = bool(prev and prev.get("active"))
+        count = int(prev.get("count") or 0) + 1 if active_before else 1
+        since = int(prev.get("since") or now) if active_before else int(now)
+        last_emit = float(prev.get("last_emitted_at") or 0.0) if active_before else 0.0
+        rollup = float(getattr(pstatus, "HEALTH_EVENT_ROLLUP_S", 300))
+        emit = (not active_before) or (float(now) - last_emit >= rollup)
+        event = None
+        if emit:
+            detail = str(signal.get("detail") or "admission rejected")
+            if count > 1:
+                detail = f"{detail} (ticks={count})"
+            event = {
+                "ts": int(now),
+                "event": "overflow",
+                "backend": str(row.get("backend") or ""),
+                "detail": detail,
+            }
+            if row.get("id") and str(row.get("id")) != str(row.get("backend") or ""):
+                event["instance_id"] = str(row.get("id"))
+            last_emit = float(now)
+        state = {
+            "active": True,
+            "kind": str(signal.get("kind") or ""),
+            "reason": str(signal.get("reason") or ""),
+            "detail": str(signal.get("detail") or ""),
+            "since": since,
+            "count": count,
+            "last_seen": int(now),
+            "last_emitted_at": last_emit,
+        }
+        self._overflow_state[key] = state
+        record_state = {
+            "active": True,
+            "kind": state["kind"],
+            "reason": state["reason"],
+            "detail": state["detail"],
+            "since": since,
+            "count": count,
+        }
+        return record_state, event
+
+    def _build_provider_outputs(
+        self, rows: list[dict[str, Any]], now: float
+    ) -> tuple[
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+    ]:
+        """把公开视图行翻成 provider-status backends + overflow 事件 + telemetry 记录。
 
         health_ok 三态：非 active → None（未知，由 state 说明）；active 且
         在 draining → False；active 且 serve 面探到 /v1/health 文档 → True；
@@ -3280,6 +3351,9 @@ class LeaseManager:
             parse_health_sessions = None  # type: ignore[assignment]
         cfg_max = self._provider_positive_int(getattr(self.cfg, "max_sessions", None))
         backends: list[dict[str, Any]] = []
+        overflow_events: list[dict[str, Any]] = []
+        telemetry_records: list[dict[str, Any]] = []
+        overflow_meta: list[dict[str, Any]] = []
         for row in rows:
             status = str(row.get("status") or "")
             doc: dict[str, Any] | None = None
@@ -3331,14 +3405,29 @@ class LeaseManager:
             if sessions_max is None:
                 sessions_max = cfg_max
             expires_at = int(row.get("expires_at") or 0)
+            lifecycle = executor_telemetry.lease_lifecycle(row, now=now)
             lease: dict[str, Any] = {
                 "role": row.get("role") or "",
                 "expires_at": expires_at,
-                "activated_at": row.get("activated_at") or 0,
-                "reclaimed_at": row.get("reclaimed_at") or 0,
+                "activated_at": lifecycle["activated_at"],
+                "reclaimed_at": lifecycle["reclaimed_at"],
+                "reclaim_reason": lifecycle["reclaim_reason"],
+                "alive_s": lifecycle["alive_s"],
             }
             if expires_at > 0:
                 lease["remaining_s"] = max(0, expires_at - int(now))
+            signal = executor_telemetry.detect_overflow(
+                doc if status == LEASE_ACTIVE and isinstance(doc, dict) else None
+            )
+            overflow_state, overflow_event = self._track_overflow(row, signal, now)
+            if overflow_event is not None:
+                overflow_events.append(overflow_event)
+                overflow_meta.append({
+                    "row": row,
+                    "signal": signal,
+                    "state": overflow_state,
+                    "event": overflow_event,
+                })
             backend: dict[str, Any] = {
                 "name": row.get("backend") or "",
                 "state": status,
@@ -3355,7 +3444,19 @@ class LeaseManager:
             # stale 布尔；bridge 解析忽略未知字段，向后兼容）。
             backend["telemetry"] = snapshot
             backends.append(backend)
-        return backends
+            telemetry_records.append(executor_telemetry.build_record(
+                str(row.get("backend") or ""),
+                snapshot,
+                observed_at=now,
+                lease={
+                    "activated_at": lifecycle["activated_at"],
+                    "reclaimed_at": lifecycle["reclaimed_at"],
+                    "reclaim_reason": lifecycle["reclaim_reason"],
+                    "alive_s": lifecycle["alive_s"],
+                },
+                overflow=overflow_state,
+            ))
+        return backends, overflow_events, telemetry_records, overflow_meta
 
     def _record_provider_publish_error(self, detail: str) -> None:
         """发布失败不静默：记 _provider_status_last_error + warning（同因节流）。"""
@@ -3377,11 +3478,53 @@ class LeaseManager:
         """
         self._provider_status_last_periodic = float(now)
         try:
-            backends = self._build_provider_backends(rows, now)
+            backends, overflow_events, telemetry_records, overflow_meta = (
+                self._build_provider_outputs(rows, now)
+            )
         except Exception as exc:  # noqa: BLE001 — 构造失败不能影响租约本身
             self._record_provider_publish_error(f"build:{type(exc).__name__}")
             return
         targets = self._provider_status_targets()
+        # 溢出事件同时落 survival JSONL（append-only，不受 provider-status
+        # MAX_EVENTS=100 滚动限制；写失败不阻断发布）。双写目标只记一次。
+        for item in overflow_meta:
+            row = item["row"]
+            signal = item["signal"]
+            state = item["state"]
+            try:
+                survival_log.record(
+                    "colab",
+                    str(row.get("account") or ""),
+                    str(row.get("id") or ""),
+                    survival_log.EVENT_OVERFLOW,
+                    {
+                        "kind": str(signal.get("kind") or ""),
+                        "reason": str(signal.get("reason") or ""),
+                        "detail": str(signal.get("detail") or "")[:300],
+                        "count": int(state.get("count") or 1),
+                        "since": int(state.get("since") or int(now)),
+                    },
+                    ts=float(now),
+                )
+            except Exception:  # noqa: BLE001 — 生存日志失败不影响遥测发布
+                pass
+        # telemetry JSONL 生产落盘（standalone 自动建 state dir/文件；缺文件
+        # 读取为空态）。一次发布只写一份，不随 provider-status 双写重复。
+        if telemetry_records:
+            try:
+                store_path = self._provider_telemetry_store_path(targets)
+                executor_telemetry.append_records(telemetry_records, store_path)
+                self._telemetry_store_last_error = ""
+            except Exception as exc:  # noqa: BLE001 — 遥测落盘失败不拖垮租约/发布
+                self._telemetry_store_last_error = (
+                    f"telemetry_store_failed:{type(exc).__name__}"
+                )[:500]
+                if not getattr(self, "_telemetry_store_warned", ""):
+                    self._telemetry_store_warned = self._telemetry_store_last_error
+                    logger.warning(
+                        "executor_telemetry_store_failed error=%s",
+                        self._telemetry_store_last_error,
+                    )
         errors: list[str] = []
         with self._publish_lock:
             for idx, target in enumerate(targets):
@@ -3391,6 +3534,7 @@ class LeaseManager:
                         kind="leased",
                         backends=backends,
                         status_dir=target,
+                        events=overflow_events,
                         now=float(now),
                         emit_logs=idx == 0,
                         logger=logger,
@@ -3406,6 +3550,31 @@ class LeaseManager:
         else:
             self._provider_status_last_error = ""
             self._provider_status_error_sig = ""
+
+    def _provider_telemetry_store_path(self, targets: list[Path]) -> Path:
+        """telemetry JSONL 落点：显式配置/env > 隔离测试状态目录 > state_dir。"""
+        explicit = str(getattr(self.cfg, "executor_telemetry_path", "") or "").strip()
+        if explicit:
+            return Path(explicit).expanduser()
+        env_path = str(
+            os.environ.get(executor_telemetry.ENV_STORE_PATH, "") or ""
+        ).strip()
+        if env_path:
+            return Path(env_path).expanduser()
+        ps_dir = str(getattr(self.cfg, "provider_status_dir", "") or "").strip()
+        if ps_dir:
+            # canonical provider-status 目录的兄弟目录（即 state dir 根）落
+            # executor-telemetry.jsonl，不污染 provider-status 目录（既有契约
+            # 该目录只放 <provider>.json）。
+            return Path(ps_dir).expanduser().parent / executor_telemetry.STORE_FILENAME
+        state_file = str(getattr(self.cfg, "state_file", "") or "").strip()
+        if state_file:
+            return Path(state_file).expanduser().parent / executor_telemetry.STORE_FILENAME
+        if targets:
+            target = Path(targets[0])
+            if target.name == "provider-status":
+                return target.parent / executor_telemetry.STORE_FILENAME
+        return executor_telemetry.default_store_path()
 
     def publish_provider_status(self, *, force: bool = False) -> None:
         """周期发布入口（rotation tick / monitor loop 调用）：空池也写新鲜文件。
@@ -8965,8 +9134,18 @@ class LeaseManager:
                     probe_fields["degraded"] = False
                     probe_fields["error"] = None
                 self._update_if(lease_id, LEASE_ACTIVE, **probe_fields)
+                alive_now = self.now()
+                activated = int(
+                    rec.get("activated_at") or rec.get("started") or rec.get("started_at") or 0
+                )
+                alive_data: dict[str, Any] = {}
+                if activated > 0:
+                    alive_data = {
+                        "activated_at": activated,
+                        "alive_s": max(0, int(alive_now - activated)),
+                    }
                 survival_log.record(
-                    "colab", account, lease_id, survival_log.EVENT_ALIVE, {}, ts=self.now()
+                    "colab", account, lease_id, survival_log.EVENT_ALIVE, alive_data, ts=alive_now
                 )
                 return
             failures = int(rec.get("probe_failures") or 0) + 1

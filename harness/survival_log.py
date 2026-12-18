@@ -41,6 +41,7 @@ EVENT_PI_VERSION_MISMATCH = "pi_version_mismatch"  # pi 可执行但版本与 bo
 EVENT_PI_REPAIRED = "pi_repaired"        # 原地重装 pi 成功，租约恢复
 EVENT_PI_REPAIR_FAILED = "pi_repair_failed"  # 原地重装 pi 失败，继续走失败计数/轮换
 EVENT_PI_DEGRADED = "pi_degraded"        # 因 pi 缺失/重装失败被标 degraded
+EVENT_OVERFLOW = "overflow"              # admit 溢出（内存/负载拒接新会话）
 
 PROVIDERS = ("kaggle", "colab", "modelscope")
 
@@ -357,6 +358,8 @@ class SurvivalEventLog:
         pi_version = None
         busy: list[list[float]] = []
         span_start: float | None = None
+        overflow_count = 0
+        last_overflow_at = None
         for ev in evs:
             provider = provider or str(ev.get("provider") or "")
             account = account or str(ev.get("account") or "")
@@ -394,6 +397,9 @@ class SurvivalEventLog:
             elif name == EVENT_SUCCESSOR:
                 successor = {"ts": ts, "lease_id": str(data.get("successor_id") or ""),
                              "gap_s": data.get("gap_s")}
+            elif name == EVENT_OVERFLOW:
+                overflow_count += 1
+                last_overflow_at = ts if last_overflow_at is None else max(last_overflow_at, ts)
         end = None
         if death is not None:
             end = death["ts"]
@@ -403,6 +409,11 @@ class SurvivalEventLog:
             end = now
         if span_start is not None and end is not None and end >= span_start:
             busy.append([span_start, end])
+        alive_s = (
+            round(end - span_start, 3)
+            if (span_start is not None and end is not None and end >= span_start)
+            else None
+        )
         queue_s = 0.0
         if t_push is not None:
             if t_running is not None:
@@ -486,6 +497,10 @@ class SurvivalEventLog:
             "checkpoint_loss_min": round(checkpoint_loss_min, 3) if checkpoint_loss_min is not None else None,
             "pi_version": pi_version,
             "regime": regime,
+            "alive_s": alive_s,
+            "uptime_s": alive_s,
+            "overflow_count": overflow_count,
+            "last_overflow_at": last_overflow_at,
         }
 
     def _count_starts_24h(self, provider: str, account: str, ref: float) -> int:

@@ -152,7 +152,10 @@ class ColabProviderStatusPublishTest(unittest.TestCase):
         mgr.publish_provider_status(force=True)
         backend = self._backend(self._read())
         self.assertIs(backend["health_ok"], False)
-        self.assertEqual(backend["sessions"]["active"], 0)
+        self.assertIsNone(
+            backend["sessions"]["active"],
+            "probe failure leaves active sessions unknown (no_data), not 0",
+        )
 
     def test_surface_unavailable_falls_back_to_synthetic_health(self):
         self.store.add_lease(_lease_row())
@@ -169,7 +172,10 @@ class ColabProviderStatusPublishTest(unittest.TestCase):
 
         doc = self._read()
         self.assertIs(self._backend(doc, "colab-a")["health_ok"], True)
-        self.assertEqual(self._backend(doc, "colab-a")["sessions"], {"active": 0, "max": 2})
+        self.assertEqual(
+            self._backend(doc, "colab-a")["sessions"],
+            {"active": None, "max": 2},
+        )
         self.assertIs(self._backend(doc, "colab-b")["health_ok"], False)
 
     def test_sessions_max_null_when_no_real_source(self):
