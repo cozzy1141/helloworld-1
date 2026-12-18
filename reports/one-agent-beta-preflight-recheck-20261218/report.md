@@ -1,10 +1,10 @@
 # one-agent beta 提升 preflight 复核（2026-12-18，纯报告）
 
+- marker：`ONE-AGENT-BETA-PREFLIGHT-RECHECK-DONE`
 - 分支：`fix/one-agent-beta-preflight-recheck-20261218`（从 `origin/beta` 切出，只新增本报告）
 - 会话目录：`/tmp/lane-beta-recheck-2233/`
 - 隔离 clone：`/work/one-agent-beta-recheck-2233`
 - 性质：**纯报告**，不改产品代码；不合并、不提升、不部署 `beta`/`main`。
-- 状态：**checkpoint**（静态证据已出；测试与 HTTP 冒烟随后补入最终提交）。
 
 ## 0. Gate0
 
@@ -67,6 +67,21 @@ $ python3 reports/one-agent-assets-wave3-cleanup-20261218/audit_closure.py publi
 - `wave3_entry.py select` 要求“恰好一个含 `mcp-server-retry` 的 `wave3-app-*.js`”，0 个或多于 1 个均退出 1。
 - `--check` 模式把源码构建结果与 `public/index.html` 指向的已提交 bundle 做 `cmp`，落后即失败。
 
+### 5902 NO-GO（bundle 落后）复核
+
+本次在 clone 内真跑：
+
+```console
+$ bash scripts/build-wave3-release.sh --check
+...
+✓ built in 20.79s
+wave3 bundle fresh: /assets/wave3-app-DqWKKpuX.js
+wave3 bundle sha256: 4adcfbcc1796e9e4c2d0161a3ad30514a1df3020cf660c92159eb1df06af8f56
+rc=0
+```
+
+源码重建入口与已提交 live 入口同为 `wave3-app-DqWKKpuX.js`，`cmp` 通过。**5902 的“bundle 落后”已不再成立。**
+
 ## 4. 金库入口现状
 
 - `rg -n -i 'vault|金库' src worker scripts` 仅剩 `src/app/error-plain.ts:5`、`:18` 两行历史错误码/注释。
@@ -74,7 +89,55 @@ $ python3 reports/one-agent-assets-wave3-cleanup-20261218/audit_closure.py publi
 - live bundle `wave3-app-DqWKKpuX.js` 中 `vault` 命中数 = **0**。
 - `public/index.html` 无金库/解锁文案。
 
-## 5. 结论（checkpoint）
+## 5. 测试
 
-静态四项证据均为 **GO**：双头关系可 FF、live 闭包 25/25、release 选入口逻辑安全、金库入口已移除。
-5902 曾 NO-GO 的“bundle 落后”需用 `build-wave3-release.sh --check` 的本次重建结果最终确认；全量测试与 HTTP 真启动冒烟随后补入。
+```console
+$ bash tests/run_oa_wave3_full_suite.sh
+1..693
+# tests 693
+# pass 692
+# fail 0
+# cancelled 0
+# skipped 1
+# todo 0
+rc=0
+```
+
+纯报告无代码变更，因此不存在“先失败后绿”的修复证据（不适用）。
+
+## 6. 冒烟
+
+**纯报告无代码冒烟**；按验收要求补 HTTP 真启动冒烟。模块：`public/` 静态入口。
+
+```console
+$ python3 -m http.server 2233 --bind 127.0.0.1 --directory public
+Serving HTTP on 127.0.0.1 port 2233 (http://127.0.0.1:2233/) ...
+$ curl -sS -o /dev/null -w 'HTTP %{http_code} bytes=%{size_download}\n' http://127.0.0.1:2233<path>
+```
+
+| 路径 | 结果 |
+|---|---|
+| `/` | HTTP 200 bytes=3249 |
+| `/assets/wave3-app-DqWKKpuX.js`（live 入口） | HTTP 200 bytes=6726971 |
+| `/assets/wave3-app-anthropic-messages-OcmNpttB.js`（闭包 chunk） | HTTP 200 bytes=218286 |
+| `/assets/catalog-data-v3.js` | HTTP 200 bytes=140285 |
+| `/assets/pi-logger-c5fd8d090d.js` | HTTP 200 bytes=7778 |
+| `/favicon.1e6bda1f.ico` | HTTP 200 bytes=139538 |
+
+服务端 access log 对以上请求均为 `200`；测试后已停止服务。
+
+## 7. 新问题
+
+**无。** 本次复核未发现新的阻断项。
+
+## 8. 结论
+
+**GO。**
+
+- 双头：main=`666b198` 是 beta=`1b192d4` 的祖先，main-only=0，可 FF。
+- live 闭包：25/25 可达。
+- release 选入口：隔离构建 + 唯一 marker 选择；`--check` 通过，bundle 不落后。
+- 金库入口：已移除，live bundle 0 残留。
+- 全量测试 693（692 pass / 0 fail / 1 skipped），HTTP 关键页全部 200。
+
+本 lane 只推报告分支，未合并/提升 `beta` 或 `main`。
