@@ -2840,6 +2840,77 @@ class WorkspaceProvisionMaintenanceTest(unittest.TestCase):
         self.assertLess(inject[0], prov[0])
         self.assertIn("cred-git-helper", self.rt.execs[inject[0]]["code"])
 
+    def test_live_shape_degraded_provisioning_retries_within_five_minutes(self):
+        """现网形态：degraded PARTIAL JSON + 上次 07:03 距 08:00 已 57 分钟。
+
+        旧逻辑 degraded 要等 interval=3600s，部署后复探仍不重跑；修复后按
+        retry_s（默认 300s）起跳并指数退避。
+        """
+        self.rt.exec_stdout = self._state_stdout(
+            complete=False, degraded=True, failed=["colab-lab", "newapi", "one-agent"]
+        )
+        rec = self._seed_active()
+        now = time.time()
+        self.assertTrue(self.mgr._maybe_workspace_provision(rec, now))
+        self.assertTrue(self._wait_for(lambda: self.mgr._provisioning == set()))
+        out = self.mgr.get(self.lease_id)
+        last = float(out.get("last_workspace_provision_at") or 0)
+        self.assertFalse(out.get("workspace_provision_complete"))
+        self.assertTrue(out.get("workspace_provision_degraded"))
+        # 5 分钟 + 1s 后必须可重试（旧实现 3600s 会挡住）。
+        self.assertTrue(self.mgr._maybe_workspace_provision(out, last + 301))
+        self.assertTrue(self._wait_for(lambda: self.mgr._provisioning == set()))
+
+    def test_degraded_retry_backoff_doubles_and_caps(self):
+        self.rt.exec_stdout = self._state_stdout(
+            complete=False, degraded=True, failed=["newapi"]
+        )
+        rec = self._seed_active()
+        now = time.time()
+        self.assertTrue(self.mgr._maybe_workspace_provision(rec, now))
+        self.assertTrue(self._wait_for(lambda: self.mgr._provisioning == set()))
+        out = self.mgr.get(self.lease_id)
+        last = float(out.get("last_workspace_provision_at") or 0)
+        attempts = int(out.get("workspace_provision_attempts") or 0)
+        self.assertEqual(attempts, 1)
+        self.assertFalse(self.mgr._maybe_workspace_provision(out, last + 299))
+        self.assertTrue(self.mgr._maybe_workspace_provision(out, last + 301))
+        self.assertTrue(self._wait_for(lambda: self.mgr._provisioning == set()))
+        out2 = self.mgr.get(self.lease_id)
+        last2 = float(out2.get("last_workspace_provision_at") or 0)
+        self.assertEqual(int(out2.get("workspace_provision_attempts") or 0), 2)
+        # 第二次退避 600s：301s 不得重试，601s 才可。
+        self.assertFalse(self.mgr._maybe_workspace_provision(out2, last2 + 301))
+        self.assertTrue(self.mgr._maybe_workspace_provision(out2, last2 + 601))
+        self.assertTrue(self._wait_for(lambda: self.mgr._provisioning == set()))
+
+    def test_complete_lease_reruns_after_harness_version_change(self):
+        """部署/新版 harness 后存量 complete 租约也必须重跑一次。"""
+        self.rt.exec_stdout = self._state_stdout(
+            complete=True, degraded=False, failed=[]
+        )
+        rec = self._seed_active()
+        now = time.time()
+        self.store.update_lease(
+            self.lease_id,
+            workspace_provision_complete=True,
+            workspace_provision_degraded=False,
+            workspace_provision_failed=[],
+            workspace_provision_version="old-harness-version",
+            last_workspace_provision_at=now - 10,
+            workspace_provision_attempts=1,
+        )
+        out = self.mgr.get(self.lease_id)
+        self.assertTrue(self.mgr._maybe_workspace_provision(out, now))
+        self.assertTrue(self._wait_for(lambda: self.mgr._provisioning == set()))
+        refreshed = self.mgr.get(self.lease_id)
+        self.assertEqual(
+            refreshed.get("workspace_provision_version"),
+            el.WORKSPACE_PROVISION_VERSION,
+        )
+        # 同版本 complete 不再重跑。
+        self.assertFalse(self.mgr._maybe_workspace_provision(refreshed, now + 100000))
+
 
 class BridgeMaintPolicyTest(unittest.TestCase):
     """blocking 开时维护面不得经同 kernel cell 队列（AB 饿死修复）。

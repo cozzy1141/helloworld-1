@@ -71,6 +71,7 @@ from colab_templates import (
     WORKSPACE_PROVISION_STATE_MARKER,
     workspace_provision_code,
 )
+from workspace_provision import PROVISION_VERSION as WORKSPACE_PROVISION_VERSION
 
 #: 结构化日志进 admin 日志（admin 用 logging_setup 配根日志器）。
 logger = logging.getLogger(__name__)
@@ -2164,6 +2165,9 @@ def _workspace_provision_state_fields(result: Any, now: float) -> dict[str, Any]
         "workspace_provision_failed": failed,
         "workspace_provision_ok": ok_repos,
         "workspace_provision_repo_count": len(repos) if isinstance(repos, dict) else 0,
+        "workspace_provision_version": str(
+            result.get("version") or WORKSPACE_PROVISION_VERSION or ""
+        ),
     }
 
 
@@ -6728,7 +6732,12 @@ class LeaseManager:
             getattr(self.cfg, "workspace_provision", WORKSPACE_PROVISION_ENABLED)
         ):
             return False
-        if rec.get("workspace_provision_complete"):
+        expected_version = str(WORKSPACE_PROVISION_VERSION or "")
+        seen_version = str(rec.get("workspace_provision_version") or "")
+        version_stale = bool(expected_version and seen_version != expected_version)
+        # 新版 harness 部署后，即使是旧版本标记 complete 的存量租约也要重跑
+        # 一次（旧代码可能只 provision 了 1/4 仓）；同版本 complete 才永久跳过。
+        if rec.get("workspace_provision_complete") and not version_stale:
             return False
         lease_id = str(rec.get("id") or "")
         if not lease_id:
@@ -6739,26 +6748,39 @@ class LeaseManager:
         if status != LEASE_ACTIVE or streak > 0:
             return False
         last = float(rec.get("last_workspace_provision_at") or 0.0)
-        if last > 0:
-            if rec.get("workspace_provision_degraded"):
-                interval = float(
-                    getattr(
-                        self.cfg,
-                        "workspace_provision_interval_s",
-                        WORKSPACE_PROVISION_INTERVAL_S,
-                    )
-                    or WORKSPACE_PROVISION_INTERVAL_S
+        attempts = max(0, int(rec.get("workspace_provision_attempts") or 0))
+        # 每个新版 harness 的首次补跑立即执行，不再被旧的 last 时间戳挡住；
+        # 该版本尝试过之后（含失败）回到下面的退避节奏，避免每 tick 重试风暴。
+        force_now = bool(
+            version_stale
+            and str(rec.get("workspace_provision_attempted_version") or "")
+            != expected_version
+        )
+        if last > 0 and not force_now:
+            base = float(
+                getattr(
+                    self.cfg,
+                    "workspace_provision_retry_s",
+                    WORKSPACE_PROVISION_RETRY_S,
                 )
+                or WORKSPACE_PROVISION_RETRY_S
+            )
+            cap = float(
+                getattr(
+                    self.cfg,
+                    "workspace_provision_interval_s",
+                    WORKSPACE_PROVISION_INTERVAL_S,
+                )
+                or WORKSPACE_PROVISION_INTERVAL_S
+            )
+            cap = max(base, cap)
+            if rec.get("workspace_provision_degraded") or version_stale:
+                # degraded/failed 仓周期重试：base 起跳、指数退避、封顶 cap。
+                exponent = min(max(0, attempts - 1), 8)
+                delay = min(cap, base * (2 ** exponent))
             else:
-                interval = float(
-                    getattr(
-                        self.cfg,
-                        "workspace_provision_retry_s",
-                        WORKSPACE_PROVISION_RETRY_S,
-                    )
-                    or WORKSPACE_PROVISION_RETRY_S
-                )
-            if now - last < max(1.0, interval):
+                delay = base
+            if now - last < max(1.0, delay):
                 return False
         if lease_id in self._provisioning or lease_id in self._restarting_serve:
             return False
@@ -6873,6 +6895,9 @@ class LeaseManager:
                         "last_workspace_provision_at": now,
                         "workspace_provision_attempts": attempts,
                         "workspace_provision_failures": failures,
+                        "workspace_provision_attempted_version": str(
+                            WORKSPACE_PROVISION_VERSION or ""
+                        ),
                     }
                     if result is not None:
                         fields.update(
