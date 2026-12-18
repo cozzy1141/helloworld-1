@@ -71,7 +71,10 @@ from colab_templates import (
     WORKSPACE_PROVISION_STATE_MARKER,
     workspace_provision_code,
 )
-from workspace_provision import PROVISION_VERSION as WORKSPACE_PROVISION_VERSION
+from workspace_provision import (
+    PROVISION_VERSION as WORKSPACE_PROVISION_VERSION,
+    WORKSPACE_REPOS,
+)
 
 #: 结构化日志进 admin 日志（admin 用 logging_setup 配根日志器）。
 logger = logging.getLogger(__name__)
@@ -4612,6 +4615,29 @@ class LeaseManager:
         except Exception:  # noqa: BLE001 — 清理失败不掩盖 fail-closed 主错误
             pass
 
+    def _gitcred_injection_code(self, pairs: dict[str, str]) -> str:
+        """生成 capability 注入 code，并把控制面 per-repo env 随同 stage 到 lane。
+
+        租约 kernel 看不到控制面 cred-broker 目录；不 stage 时四仓全部回落
+        process_env（单个 exact-repo 票），其余仓必然 403。收集失败只降级到
+        旧注入行为（不阻断 capability 注入，不打印值）。
+        """
+        repo_envs: dict[str, dict[str, str]] = {}
+        try:
+            repo_envs = gitcred_capability.collect_repo_envs(
+                tuple(str(item.get("name") or "") for item in WORKSPACE_REPOS)
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "gitcred_repo_env_collect_failed error=%s",
+                type(exc).__name__,
+            )
+        if repo_envs:
+            return gitcred_capability.injection_code(
+                pairs, require_helper=False, repo_envs=repo_envs
+            )
+        return gitcred_capability.injection_code(pairs, require_helper=False)
+
     def _inject_gitcred_capability(
         self,
         lease_id: str,
@@ -4710,7 +4736,7 @@ class LeaseManager:
             )
             self._note_gitcred_capability_ok(lease_id)
             return True
-        code = gitcred_capability.injection_code(pairs, require_helper=False)
+        code = self._gitcred_injection_code(pairs)
         try:
             stdout, stderr, rc = self._maint_execute_code(
                 backend_name,
@@ -8580,7 +8606,7 @@ class LeaseManager:
                 lease_id, "gitcred_capability_skip", "reason=no-live-kernel"
             )
             return False, "capability_no_live_kernel"
-        code = gitcred_capability.injection_code(pairs, require_helper=False)
+        code = self._gitcred_injection_code(pairs)
         secrets = [self.relay_token, *[str(v) for v in pairs.values()]]
         try:
             stdout, stderr, rc = self.execute_code(

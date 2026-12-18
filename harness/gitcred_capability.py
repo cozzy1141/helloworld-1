@@ -18,6 +18,9 @@
 安全边界：
 * 本模块只在异常/审计里出现键名、路径与 token 指纹（sha256 前 12 位），
   绝不出现任何值（capability 或 PAT）。
+* capability 模式不写 ``.git-credentials``/staged PAT；仅按需把控制面
+  per-repo 短期 capability env 以 0600 写入租约 kernel 的私有 staging 目录，
+  供 workspace_provision 按仓取票。
 * scrub 只 ``stat``/``unlink``/``rmtree`` 与读 ``git config`` 的 helper 指针
   （那是命令/路径，不是凭据），不打开任何 ``.git-credentials`` 内容。
 """
@@ -32,7 +35,7 @@ import re
 import shutil
 import subprocess
 import threading
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -75,6 +78,10 @@ LEASE_ENV_DEFAULT_PATHS = (
 #: lane.env 是 ``KEY=VALUE`` 行（cred-lease writeEnvFile）；只认这七个键，
 #: 其它键（含任何 PAT/静态凭据字段）一律忽略。
 LEASE_ENV_KEYS = frozenset(CAPABILITY_KEYS)
+#: 租约 kernel 内的 capability staging 目录（仅当前租约 VM 可见，0700/0600）。
+#: 控制面把 lane.env 与 per-repo lane-<repo>.env 写到这里并把
+#: ``BRIDGE_CRED_LEASE_ENV_FILE`` 指向它；workspace_provision 据此按仓选票。
+REPO_ENV_STAGE_DIR = "/tmp/.colab-lab/cred-broker"
 
 #: lane 侧 git helper：只从 BRIDGE_CRED_TOKEN 读票，不落盘。
 CAPABILITY_HELPER = "!cred-git-helper"
@@ -369,6 +376,68 @@ def _newer_capability_file(
     return loaded_exp > process_exp
 
 
+def repo_env_filename(repo: str) -> str:
+    """per-repo env 文件名（与 workspace_provision._repo_env_filename 同源）。"""
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "-", str(repo or "").strip())
+    if not safe or safe in (".", ".."):
+        return ""
+    return "lane-%s.env" % safe
+
+
+def collect_repo_envs(
+    repos: Iterable[str],
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, dict[str, str]]:
+    """控制面侧收集 per-repo env 文件（lane-<repo>.env，与 lane.env 同目录）。
+
+    现网 per-repo 文件只在控制面 cred-broker 目录；租约 kernel 看不到宿主
+    家目录，所以由注入链路显式 stage 过去。缺失/不完整/非法文件直接跳过
+    （该仓回落 generic capability，不新增 fail-closed）；日志只含仓名/路径/
+    异常类型，绝不打印任何值。
+    """
+    env = os.environ if environ is None else environ
+    out: dict[str, dict[str, str]] = {}
+    for repo in repos:
+        name = str(repo or "").strip()
+        if not name:
+            continue
+        filename = repo_env_filename(name)
+        if not filename:
+            continue
+        for base in _lease_env_candidates(env):
+            candidate = base if base.name == filename else base.parent / filename
+            try:
+                text = candidate.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                continue
+            except (OSError, UnicodeError) as exc:
+                logger.warning(
+                    "gitcred_repo_env_unreadable repo=%s path=%s error=%s",
+                    name,
+                    candidate,
+                    type(exc).__name__,
+                )
+                break
+            try:
+                out[name] = validate(_parse_lease_env(text))
+            except CapabilityUnavailable as exc:
+                logger.warning(
+                    "gitcred_repo_env_invalid repo=%s path=%s code=%s",
+                    name,
+                    candidate,
+                    getattr(exc, "code", ""),
+                )
+            break
+    return out
+
+
+def _render_lease_env(pairs: Mapping[str, str]) -> str:
+    """把校验后的七值渲染成 cred-lease 兼容的裸 KEY=VALUE 行。"""
+    return "".join(
+        f"{key}={pairs[key]}\n" for key in CAPABILITY_KEYS
+    )
+
+
 def collect(environ: Mapping[str, str] | None = None) -> dict[str, str]:
     """取七值并校验；fresh 读 lane.env 补齐/接续控制面续期。
 
@@ -431,18 +500,52 @@ def injection_code(
     *,
     homes: tuple[str, ...] = SESSION_HOMES,
     require_helper: bool = True,
+    repo_envs: Mapping[str, Mapping[str, str]] | None = None,
+    stage_dir: str = REPO_ENV_STAGE_DIR,
 ) -> str:
     """生成远端 execute_code：注入七值 → scrub → helper 指向 cred-git-helper。
 
     值经 repr(json) 嵌入，和旧链路把 PAT base64 嵌进 cell 是同一信任边界；
-    区别是**不落任何凭据文件、不设 store helper**。返回值/日志只含元数据。
+    区别是**不写 .git-credentials、不设 store helper**。若传入控制面收集的
+    per-repo env，则把 lane.env/lane-<repo>.env 以 0600 写入租约 kernel 的
+    staging 目录（``REPO_ENV_STAGE_DIR``），并设置 ``BRIDGE_CRED_LEASE_ENV_FILE``，
+    供 workspace_provision 按仓选票。返回值/日志只含元数据。
     """
     payload = json.dumps(dict(pairs), sort_keys=True)
-    return (
+    head = (
         "import json, os, shutil, subprocess\n"
         "_GIT_CRED_PAIRS = json.loads(" + repr(payload) + ")\n"
         "os.environ.update(_GIT_CRED_PAIRS)\n"
         "del _GIT_CRED_PAIRS\n"
+    )
+    if repo_envs:
+        files: dict[str, str] = {"lane.env": _render_lease_env(validate(pairs))}
+        for repo, raw in sorted(repo_envs.items()):
+            files[repo_env_filename(str(repo))] = _render_lease_env(validate(raw))
+        files_payload = json.dumps(files, sort_keys=True)
+        head += (
+            "_GIT_CRED_STAGE_DIR = " + repr(str(stage_dir)) + "\n"
+            "_GIT_CRED_STAGE_FILES = json.loads(" + repr(files_payload) + ")\n"
+            "os.makedirs(_GIT_CRED_STAGE_DIR, mode=0o700, exist_ok=True)\n"
+            "os.chmod(_GIT_CRED_STAGE_DIR, 0o700)\n"
+            "for _gitcred_name, _gitcred_text in _GIT_CRED_STAGE_FILES.items():\n"
+            "    _gitcred_path = os.path.join(_GIT_CRED_STAGE_DIR, "
+            "os.path.basename(_gitcred_name))\n"
+            "    _gitcred_tmp = _gitcred_path + '.tmp.%d' % os.getpid()\n"
+            "    _gitcred_fd = os.open(_gitcred_tmp, "
+            "os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)\n"
+            "    with os.fdopen(_gitcred_fd, 'w', encoding='utf-8') as _gitcred_fh:\n"
+            "        _gitcred_fh.write(_gitcred_text)\n"
+            "    os.chmod(_gitcred_tmp, 0o600)\n"
+            "    os.replace(_gitcred_tmp, _gitcred_path)\n"
+            "os.environ['BRIDGE_CRED_LEASE_ENV_FILE'] = "
+            "os.path.join(_GIT_CRED_STAGE_DIR, 'lane.env')\n"
+            "del _gitcred_name, _gitcred_text, _gitcred_path, _gitcred_tmp, "
+            "_gitcred_fd, _gitcred_fh\n"
+            "del _GIT_CRED_STAGE_DIR, _GIT_CRED_STAGE_FILES\n"
+        )
+    return (
+        head
         + _GIT_CRED_CAPABILITY_TEMPLATE
         + "_state = ensure_git_cred_capability(homes=" + repr(tuple(homes)) + ", "
         "require_helper=" + repr(bool(require_helper)) + ")\n"
