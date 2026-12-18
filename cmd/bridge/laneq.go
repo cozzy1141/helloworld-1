@@ -615,18 +615,23 @@ func laneqServe(dbPath, ledgerPath string, maxDepth, maxBacktestDepth, maxAttemp
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	var healthStop func()
 	if healthListen != "" {
-		healthStop, err := attachLaneqHealth(healthListen, interval, store, engine, quiet, logf)
+		var err error
+		healthStop, err = attachLaneqHealth(healthListen, interval, store, engine, quiet, logf)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "bridge laneq serve: health listener %s: %v\n", healthListen, err)
 			os.Exit(1)
 		}
-		defer healthStop()
 	}
 	if u := laneqUnifiedWritePath(unifiedDB); u != "" {
 		go runLedgerScanLoop(ctx, u, inboxRoot, interval, logf)
 	}
 	engine.Run(ctx, interval, logf)
+	if healthStop != nil {
+		healthStop()
+	}
+	laneqShutdownMarker("laneq serve")
 }
 
 // runLedgerScanLoop periodically ingests inbox events, refreshes transcript
@@ -737,6 +742,13 @@ func laneqUnifiedWritePath(path string) string {
 		return ""
 	}
 	return path
+}
+
+// laneqShutdownMarker is the single structured shutdown boundary marker for
+// resident laneq roles; it is always emitted even with -quiet so supervisors
+// and smoke logs can distinguish graceful shutdown from a crash.
+func laneqShutdownMarker(role string) {
+	fmt.Fprintf(os.Stderr, "%s %s: shutdown reason=shutdown\n", time.Now().UTC().Format(time.RFC3339), role)
 }
 
 func laneqLogf(quiet bool) func(format string, args ...any) {
@@ -871,6 +883,7 @@ func laneqSink(listen, mode string, paused bool, ledger, models, tokenEnv, codeg
 			fmt.Fprintf(os.Stderr, "sink: serve: %v\n", err)
 			os.Exit(1)
 		}
+		laneqShutdownMarker("laneq sink")
 	case err := <-errCh:
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			fmt.Fprintf(os.Stderr, "sink: serve: %v\n", err)

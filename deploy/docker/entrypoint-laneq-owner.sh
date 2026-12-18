@@ -193,6 +193,7 @@ cleanup() {
 
 on_signal() {
   cleanup
+  printf '%s laneq-owner: shutdown reason=shutdown\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >&2
   exit 0
 }
 trap on_signal TERM INT
