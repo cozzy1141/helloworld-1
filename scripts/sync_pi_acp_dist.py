@@ -17,10 +17,14 @@ import argparse
 import hashlib
 import json
 import os
+import queue
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -343,6 +347,169 @@ def build_bundle(repo_root: Path, manifest_path: Path, manifest: dict, tmpdir: P
     return built
 
 
+
+def _run_initialize_probe(adapter: Path, cwd: Path, label: str, timeout_s: float = 20.0) -> None:
+    """Call real ACP initialize over NDJSON stdio and require a valid result."""
+    node = shutil.which("node")
+    if not node:
+        die(f"initialize smoke requires node (missing from PATH) for {label}")
+    if not adapter.is_file():
+        die(f"initialize smoke adapter missing: {adapter}")
+    proc = subprocess.Popen(
+        [node, str(adapter)],
+        cwd=str(cwd),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+    lines: queue.Queue = queue.Queue()
+    err: list[str] = []
+
+    def pump_out() -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            lines.put(line)
+        lines.put(None)
+
+    def pump_err() -> None:
+        assert proc.stderr is not None
+        for line in proc.stderr:
+            err.append(line)
+
+    threading.Thread(target=pump_out, daemon=True).start()
+    threading.Thread(target=pump_err, daemon=True).start()
+    req = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {"protocolVersion": 1, "clientCapabilities": {}},
+    }
+    assert proc.stdin is not None
+    proc.stdin.write(json.dumps(req) + "\n")
+    proc.stdin.flush()
+    deadline = time.monotonic() + timeout_s
+    response = None
+    while time.monotonic() < deadline:
+        try:
+            line = lines.get(timeout=max(0.05, deadline - time.monotonic()))
+        except queue.Empty:
+            break
+        if line is None:
+            break
+        if not line.strip():
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if msg.get("id") == 1:
+            response = msg
+            break
+    was_alive = proc.poll() is None
+    if was_alive:
+        proc.kill()
+    try:
+        rc = proc.wait(timeout=5)
+    except Exception:
+        rc = proc.poll()
+    if not err:
+        time.sleep(0.05)
+    stderr_text = "".join(err).strip()
+    response_text = (
+        json.dumps(response, ensure_ascii=False, separators=(",", ":"))
+        if response is not None
+        else "<none>"
+    )
+    result = (response or {}).get("result") or {}
+    info = result.get("agentInfo") or {}
+    ok = (
+        response is not None
+        and response.get("jsonrpc") == "2.0"
+        and result.get("protocolVersion") == 1
+        and info.get("name") == "pi-acp"
+    )
+    print(
+        f"INITIALIZE-SMOKE label={label} adapter={adapter} "
+        f"rc={0 if ok else (rc if isinstance(rc, int) and rc != 0 else 1)} "
+        f"response={response_text}"
+    )
+    if stderr_text:
+        print(f"INITIALIZE-SMOKE stderr={stderr_text[:2000]}")
+    if not ok:
+        die(f"initialize smoke failed for {label}: response={response_text} rc={rc}")
+
+
+def smoke_package_layout(repo_root: Path, manifest: dict) -> None:
+    """Reproduce the Docker runtime shape: npm pi-acp tree + overlaid patched dist."""
+    npm = shutil.which("npm")
+    if not npm:
+        die("initialize smoke requires npm (missing from PATH)")
+    version = manifest["pi_acp_version"]
+    dist_path = repo_root / manifest["dist"]["path"]
+    want_dist = manifest["dist"]["sha256"]
+    with tempfile.TemporaryDirectory(prefix="pi-acp-init-pkg-") as td:
+        tmp = Path(td)
+        r = subprocess.run(
+            [npm, "install", "--prefix", td, "--no-audit", "--no-fund", f"pi-acp@{version}"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        if r.returncode != 0:
+            sys.stdout.write(r.stdout[-4000:])
+            die(f"npm install pi-acp@{version} failed rc={r.returncode}")
+        dest = tmp / "node_modules" / "pi-acp" / "dist" / "index.js"
+        if not dest.is_file():
+            die(f"npm pi-acp@{version} did not install dist/index.js at {dest}")
+        shutil.copyfile(dist_path, dest)
+        got_sha = sha256_file(dest)
+        if got_sha != want_dist:
+            die(f"overlaid dist sha mismatch: manifest={want_dist} actual={got_sha}")
+        sdk_dir = tmp / "node_modules" / "@agentclientprotocol" / "sdk"
+        if not sdk_dir.is_dir():
+            die(f"production package layout missing dependency: {sdk_dir}")
+        node = shutil.which("node")
+        r = subprocess.run(
+            [node, "--input-type=module", "-e",
+             "import('@agentclientprotocol/sdk').then(()=>console.log('SDK-IMPORT-OK'))"],
+            cwd=td,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        if r.returncode != 0 or "SDK-IMPORT-OK" not in r.stdout:
+            sys.stdout.write(r.stdout[-4000:])
+            die(f"@agentclientprotocol/sdk import check failed rc={r.returncode}")
+        print(f"PASS package-deps: @agentclientprotocol/sdk importable from npm pi-acp@{version} layout")
+        _run_initialize_probe(dest, tmp, f"production-package-layout(pi-acp@{version})")
+
+
+def cmd_smoke(args) -> int:
+    if args.adapter:
+        adapter = Path(args.adapter).resolve()
+        cwd = Path(args.cwd).resolve() if args.cwd else Path.cwd()
+        _run_initialize_probe(adapter, cwd, "explicit-adapter")
+        print("PASS initialize smoke (explicit adapter)")
+        return 0
+    repo_root, manifest_path = resolve_manifest(args)
+    manifest = load_manifest(manifest_path)
+    check_source(repo_root, manifest)
+    smoke_package_layout(repo_root, manifest)
+    with tempfile.TemporaryDirectory(prefix="pi-acp-init-bundle-") as td:
+        tmp = Path(td)
+        bundle = build_bundle(repo_root, manifest_path, manifest, tmp)
+        got = sha256_file(bundle)
+        want = manifest["bundle"]["sha256"]
+        if got != want:
+            die(f"bundle sha mismatch: manifest={want} built={got}")
+        cwd = tmp / "cwd"
+        cwd.mkdir(parents=True, exist_ok=True)
+        _run_initialize_probe(bundle, cwd, "built-bundle(pi-acp-pkg.cjs)")
+    print("PASS initialize smoke (production package layout + built bundle)")
+    return 0
+
 def cmd_check(args) -> int:
     repo_root, manifest_path = resolve_manifest(args)
     manifest = load_manifest(manifest_path)
@@ -414,6 +581,12 @@ def main() -> int:
     p.add_argument("--colab-root", default=None)
     p.add_argument("--artifacts-root", default=None)
     p.set_defaults(func=cmd_check_consumers)
+
+    p = sub.add_parser("smoke", help="real ACP initialize smoke (package layout + built bundle)")
+    add_common(p)
+    p.add_argument("--adapter", default=None, help="run initialize against one adapter (no npm build)")
+    p.add_argument("--cwd", default=None, help="cwd for --adapter initialize probe")
+    p.set_defaults(func=cmd_smoke)
 
     p = sub.add_parser("sync", help="build/verify bundle and atomically sync bundle+five pins")
     add_common(p)

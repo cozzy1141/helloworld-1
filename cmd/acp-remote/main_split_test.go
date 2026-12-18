@@ -204,6 +204,63 @@ func TestLoadAcpConfig(t *testing.T) {
 	}
 }
 
+// MEM-1 / BRIDGE_LANE 生产注入核：派发侧经进程 env 注入 BRIDGE_LANE 与
+// BRIDGE_EST_MB，默认 -env 白名单必须包含它们；loadAcpConfig 必须把它们
+// 落进 cfg.lane / cfg.estMB，随后由 runAcp 传给 preflight.Options。
+func TestLaneAndEstDeclarationProductionInjection(t *testing.T) {
+	isolateAcpFlagsEnv(t)
+	isolateColabState(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("BRIDGE_LANE", "build-go")
+	t.Setenv("BRIDGE_EST_MB", "777")
+	agent := healthServer(t, client.Health{OK: true, Name: "agent", Session: true,
+		MaxJobs: 4, SessionResume: true})
+	cfgPath := writeBackendsWithPathMap(t, map[string]string{home: "/work"}, []map[string]any{
+		{"name": "agent", "url": agent.URL, "session": true, "exec": true},
+	})
+	f, err := parseAcpFlags([]string{
+		"-adapter", "/work/pi-acp-pkg.cjs", "-config", cfgPath,
+		"-cwd", home, "-tasks", "off",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"BRIDGE_LANE", "BRIDGE_EST_MB"} {
+		if !strings.Contains(","+f.envKeys+",", ","+key+",") {
+			t.Fatalf("默认 -env 白名单缺少 %s: %q", key, f.envKeys)
+		}
+	}
+	cfg, err := loadAcpConfig(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.lane != "build-go" {
+		t.Fatalf("cfg.lane = %q，期望 build-go", cfg.lane)
+	}
+	if cfg.estMB != 777 {
+		t.Fatalf("cfg.estMB = %d，期望 777", cfg.estMB)
+	}
+	opts := preflight.Options{NeedSession: true, Agent: cfg.agent, EstMB: cfg.estMB,
+		Lane: cfg.lane, RemoteOnly: true}
+	if opts.Lane != "build-go" || opts.EstMB != 777 {
+		t.Fatalf("preflight.Options lane/est = %q/%d", opts.Lane, opts.EstMB)
+	}
+	if got := cfg.policy.ProfileEstMB(cfg.agent, cfg.lane, cfg.estMB); got < 777 {
+		t.Fatalf("ProfileEstMB(%s,%s,777) = %d，不得低于显式声明", cfg.agent, cfg.lane, got)
+	}
+	pairs, err := collectAcpEnv(f, "trace-lane")
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(pairs, "\n")
+	for _, want := range []string{"BRIDGE_LANE=build-go", "BRIDGE_EST_MB=777"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("collectAcpEnv 缺少 %s: %v", want, pairs)
+		}
+	}
+}
+
 func TestLoadAcpConfigRootCwd(t *testing.T) {
 	// 回归：codeg 为“加载配置项”等无会话操作派生 adapter 时，进程 cwd
 	// 是 "/"（见 trace 11e48e52，cwd="/" 时远端 Stat 与 session/new 双双
