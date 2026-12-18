@@ -105,16 +105,36 @@ python3 audit_closure.py <public/assets 目录> <入口文件名>
 
 ## 8. 测试
 
-（checkpoint 后补）
+| 检查 | 确切命令 | 结果（原文节选，脱敏） |
+|---|---|---|
+| 类型检查 | `npm run typecheck:app` | `TYPECHECK_RC=0`（无错误输出） |
+| 全量 Wave3 套件 | `OUT=/tmp/oa-assets-2133/full-suite bash tests/run_oa_wave3_full_suite.sh` | rc=1；`# tests 786` / `# pass 783` / `# fail 1` / `# skipped 2` |
+| 失败项定位 | `rg -n '^not ok' /tmp/oa-assets-2133/full-suite.log` | `not ok 412 - P5 no asset/build-surface rollback rode along with the relink` |
+| 基线对照 | `git diff origin/main -- public/index.html` | 无输出（本支未改 index.html） |
+
+P5 断言要求 `index.html` 的 module 入口匹配 `wave3-app-*.js`，而 main 当前入口是 `index-5285dcbc10.js`。该失败在 main 上已存在，与本支删除无关（本支未动 index.html，也未删其闭包文件）。
 
 ## 9. 冒烟
 
-（checkpoint 后补）
+| 模块 | 确切命令 | 结果原文（脱敏） |
+|---|---|---|
+| 静态服务真启动 + 真 HTTP 取 | `python3 /tmp/oa-assets-2133/http_smoke.py`（`ThreadingHTTPServer` 真监听 `127.0.0.1:<ephemeral>`，`SimpleHTTPRequestHandler --directory public`，`urllib` 真取） | `GET /index.html -> 200 bytes=3247`；`GET /logs.html -> 200 bytes=4550`；`GET /favicon.1e6bda1f.ico -> 200`；`GET /assets/index-7282b95bd7.css -> 200 bytes=55584`；`GET /assets/pi-logger-c5fd8d090d.js -> 200 bytes=7778`；`GET /assets/pi-log-viewer.js -> 200 bytes=4900`；`GET /assets/catalog-data-v3.js -> 200 bytes=140285`；`GET /assets/index-5285dcbc10.js -> 200 bytes=855313 sha256=5285dcbc105945681798ac32d880dbc9083393039a23eb35c18f8a8b71d06707`；`closure_entry=index-5285dcbc10.js closure_files=2 all_200=True missing=[]`；保留 chunk `openrouter-cost-Dn0t07DV.js -> 200`、`sanitize-unicode-cmozpu7l.js -> 200`；已删抽查 `BZUnn3qe.js -> 404`、`client-TztknZZ0.js -> 404`、`google-generative-ai-8j36H4iY.js -> 404`、`node.browser-CW9JMCPE.js -> 404` |
+| 真构建（补充） | `npm run build:wave3 -- --outDir /tmp/oa-assets-2133/build` | `BUILD_RC=0`；`✓ built in 29.51s`；产出 25 个 `wave3-app-*` |
+
+冒烟是真实 HTTP 服务与真实取回，不是 unit/build mock；构建作为补充交叉检查。
 
 ## 10. 新问题
 
-（checkpoint 后补）
+- **无阻断新问题。**
+- 观察 1（pre-existing，非本支引入）：main 的 P5 测试失败，因为 committed 入口是 `index-5285dcbc10.js` 而测试期望 `wave3-app-*.js`。影响：main 全量套件恒为 783/786；建议由 owner 决定是对齐 main 入口还是调整该断言。
+- 观察 2（策略观察）：`beta=884f895` 现保留 3 套完整 25 文件闭包（共 63 个 wave3）。若产品策略只是“现行 + 一套回滚”，后续可再退役一整套 25 个；但这需要策略决定，不属于本支的“确证陈旧”范围，本支不动 beta。
 
 ## 11. 结算
 
-（checkpoint 后补）
+- Marker：`ONE-AGENT-ASSETS-WAVE3-CLEANUP-DONE`
+- 分支：`fix/one-agent-assets-wave3-cleanup-20261218`
+- 删除：16 个 wave3 bundle，2,185,717 B；保留：2 个 beta 共享 chunk，733 B
+- 未动：`index-*`（47 JS + 1 CSS）、`pi-*`、`catalog-data-v3.js`、`long-task-evidence.json`、`providers/`
+- 测试：typecheck rc=0；全量套件 786 tests / 783 pass / 1 pre-existing fail / 2 skip
+- 冒烟：真实 HTTP 服务；live 入口 200 + 闭包 2/2 全 200；保留 chunk 200；已删抽查 404；真构建 rc=0（25 chunks）
+- 最终远端头：推送后以 `git ls-remote` 自核，并写入 `lane_notify done`。
