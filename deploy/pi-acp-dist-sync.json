@@ -20,6 +20,10 @@
     "sidecar": "pi-acp-pkg.cjs.sha256",
     "url": "https://raw.githubusercontent.com/stickland1101/bridge-artifacts/main/pi-acp-pkg.cjs"
   },
+  "publish": {
+    "git_remote": "https://github.com/stickland1101/bridge-artifacts.git",
+    "branch": "main"
+  },
   "docker_runtime": {
     "dockerfile": "deploy/docker/Dockerfile",
     "arg": "PI_ACP_PATCHED_DIST_SHA256",
