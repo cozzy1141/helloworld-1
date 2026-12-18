@@ -11,7 +11,6 @@
 package tasklog
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
