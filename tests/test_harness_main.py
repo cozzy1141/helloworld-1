@@ -43,9 +43,31 @@ class HarnessMainTest(unittest.TestCase):
             self.assertEqual(r.returncode, 0, (tool, r.stderr))
             self.assertIn("usage:", r.stdout.lower() + r.stderr.lower())
 
+    def test_main_entry_adds_harness_dir_to_sys_path(self):
+        # 回归（5905）：`python -m harness` 的 sys.path[0] 是仓库根目录，入口
+        # 必须把 harness/ 补进去；否则 runpy 执行的工具裸 import 同目录模块
+        # （config/colab_auth/...）会 ModuleNotFoundError。
+        code = (
+            "import sys\n"
+            "from pathlib import Path\n"
+            "import harness.__main__\n"
+            "target = Path(sys.argv[1]).resolve()\n"
+            "print(any(Path(p).resolve() == target for p in sys.path if p))\n"
+        )
+        r = subprocess.run(
+            [sys.executable, "-c", code, str(REPO_DIR / "harness")],
+            cwd=REPO_DIR,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "True")
+
     def test_cred_module_entry_help(self):
-        # 回归：runpy 执行 harness.cred 时仓库根目录 sys.path 里没有 harness/，
-        # cred.py 必须自己把同目录放进 sys.path，否则 import config 失败。
+        # 回归（5905）：runpy 执行 harness.cred 时仓库根目录 sys.path 里没有
+        # harness/，cred.py 裸 import config 会 ModuleNotFoundError。入口
+        # __main__ 统一补 harness/（cred.py 自身也保留兜底）。
         r = self._run("cred", "--help")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("ModuleNotFoundError", r.stderr)
