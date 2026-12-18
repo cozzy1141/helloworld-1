@@ -3842,6 +3842,21 @@ func (r *acpRunner) handleSessionResult(c *client.Client, res sessionclient.Resu
 	// 会话文件已在控制面持续同步，换一条健康租约 session/load 就能续跑；
 	// codeg 侧的 ACP 会话不中断（acp-remote 不退出）。
 	if res.Migratable && (res.ErrorCode == "stdin_offset_gap" || r.migrationOn()) {
+		// 已正常结算（turn_end/end_turn + 转录停长 + 无在飞 prompt）的会话
+		// 不进入迁移候选：否则会白烧预算并刷 no_alternative_lease 噪音。
+		if settled, reason := r.migrationSettledSkipReason(); settled {
+			from := migrationTargetName(targets[i])
+			r.migrateEvent("skip", from, "-", 0, reason, false)
+			r.logf("MIGRATE-SKIP trace=%s from=%s reason=%s", r.cfg.trace, from, reason)
+			r.revokeDispatchCred("settled-migration-skip", r.ctx.Err() != nil)
+			r.mgr.NoteRemoteSuccess(healthName)
+			if c != nil {
+				r.pullWorkspace(c)
+			}
+			r.emitEnd(0, "settled transcript: "+reason, false)
+			r.endTask(0, "")
+			return stepResult{action: stepExit, code: 0}
+		}
 		if r.f.verbose {
 			fmt.Fprintf(os.Stderr, "[acp-remote] %s 租约死亡，转入会话迁移 (trace=%s code=%s): %s\n",
 				b.Name, r.cfg.trace, res.ErrorCode, res.Reason)
