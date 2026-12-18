@@ -7,8 +7,10 @@ Bundle build:    scripts/build-pi-acp-pkg.sh (must produce manifest bundle sha)
 Consumers:       Docker runtime (COPY + sha gate), bridge-artifacts bundle+sidecar,
                  bridge/colab manifest pins (five-pin set).
 
-No ad-hoc one-off copy is allowed: `sync` verifies/builds the bundle from the
-canonical dist, atomically installs the bundle+sidecar and updates all pins,
+No ad-hoc one-off copy is allowed: `publish` stages/pushes the bundle+sidecar
+and `check-published` fails loudly when the online bundle is stale; `sync`
+verifies/builds the bundle from the canonical dist, atomically installs the
+bundle+sidecar and updates all pins (optionally requiring published proof),
 then re-checks all five consumer pins.
 """
 from __future__ import annotations
@@ -25,6 +27,8 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -42,6 +46,75 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def read_location(location: str, timeout: float = 20.0) -> bytes:
+    """Read a published bundle from http(s)/file URL or a local path."""
+    if location.startswith(("http://", "https://", "file://")):
+        try:
+            with urllib.request.urlopen(location, timeout=timeout) as resp:
+                return resp.read()
+        except Exception as e:
+            die(f"cannot read published location {location}: {e}")
+    path = Path(location)
+    if not path.is_file():
+        die(f"published source not found: {path}")
+    return path.read_bytes()
+
+
+def sidecar_location(bundle_location: str, manifest: dict, explicit: str | None = None) -> str:
+    if explicit:
+        return explicit
+    name = manifest["bundle"]["sidecar"]
+    if bundle_location.startswith(("http://", "https://", "file://")):
+        parsed = urllib.parse.urlsplit(bundle_location)
+        base = parsed.path.rsplit("/", 1)[0]
+        return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, f"{base}/{name}", "", ""))
+    return str(Path(bundle_location).with_name(name))
+
+
+def verify_published(
+    manifest: dict,
+    *,
+    url: str | None = None,
+    published_root: Path | None = None,
+    sidecar_url: str | None = None,
+    timeout: float = 20.0,
+) -> str:
+    """Fail loudly when the published bundle/sidecar is stale vs the manifest pin."""
+    want = manifest["bundle"]["sha256"]
+    if published_root is not None:
+        ab = manifest["artifacts_bundle"]
+        bundle_loc = str(published_root / ab["path"])
+        sidecar_loc = str(published_root / manifest["bundle"]["sidecar"])
+    else:
+        bundle_loc = url or manifest["bundle"]["url"]
+        sidecar_loc = sidecar_location(bundle_loc, manifest, sidecar_url)
+
+    data = read_location(bundle_loc, timeout)
+    got = sha256_bytes(data)
+    text = data.decode("utf-8", errors="replace")
+    missing = [m for m in manifest["dist"].get("markers", []) if m not in text]
+    side_fields = read_location(sidecar_loc, timeout).decode("utf-8", errors="replace").split()
+    sidecar_sha = side_fields[0] if side_fields else ""
+
+    errors: list[str] = []
+    if got != want:
+        errors.append(f"bundle stale: expected={want} actual={got} source={bundle_loc}")
+    if sidecar_sha != want:
+        errors.append(f"sidecar stale: expected={want} actual={sidecar_sha or '<empty>'} source={sidecar_loc}")
+    if missing:
+        errors.append(f"bundle missing markers {missing} source={bundle_loc}")
+    if errors:
+        for e in errors:
+            print(f"FAIL published {e}", file=sys.stderr)
+        raise SystemExit(1)
+    print(f"PASS published: sha256={got} sidecar={sidecar_sha} source={bundle_loc}")
+    return got
 
 
 def load_manifest(manifest_path: Path) -> dict:
@@ -67,6 +140,10 @@ def load_manifest(manifest_path: Path) -> dict:
         die("manifest consumer_pins ids must be 5 unique non-empty ids")
     if not m.get("artifacts_bundle"):
         die("manifest artifacts_bundle missing")
+    publish = m.get("publish")
+    if publish is not None:
+        if not publish.get("git_remote") or not publish.get("branch"):
+            die("manifest publish.git_remote and publish.branch are required")
     return m
 
 
@@ -347,6 +424,17 @@ def build_bundle(repo_root: Path, manifest_path: Path, manifest: dict, tmpdir: P
     return built
 
 
+def materialize_bundle(args, repo_root: Path, manifest_path: Path, manifest: dict):
+    """Return (bundle path, tempdir-or-None) for --bundle or a fresh build."""
+    if getattr(args, "bundle", None):
+        bundle = Path(args.bundle).resolve()
+        if not bundle.is_file():
+            die(f"bundle not found: {bundle}")
+        return bundle, None
+    tmpdir_obj = tempfile.TemporaryDirectory(prefix="pi-acp-dist-bundle-")
+    bundle = build_bundle(repo_root, manifest_path, manifest, Path(tmpdir_obj.name))
+    return bundle, tmpdir_obj
+
 
 def _run_initialize_probe(adapter: Path, cwd: Path, label: str, timeout_s: float = 20.0) -> None:
     """Call real ACP initialize over NDJSON stdio and require a valid result."""
@@ -525,23 +613,155 @@ def cmd_check_consumers(args) -> int:
     return 0
 
 
+def cmd_check_published(args) -> int:
+    _, manifest_path = resolve_manifest(args)
+    manifest = load_manifest(manifest_path)
+    verify_published(
+        manifest,
+        url=args.url,
+        published_root=Path(args.published_root).resolve() if args.published_root else None,
+        sidecar_url=args.sidecar_url,
+        timeout=args.timeout,
+    )
+    return 0
+
+
+def verify_remote_bundle(root: Path, remote: str, branch: str, relpath: str, want: str) -> None:
+    r = subprocess.run(
+        ["git", "-C", str(root), "fetch", "--quiet", remote, branch],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    if r.returncode != 0:
+        die(f"remote verify fetch failed rc={r.returncode}: {r.stdout.strip()}")
+    r = subprocess.run(
+        ["git", "-C", str(root), "cat-file", "blob", f"FETCH_HEAD:{relpath}"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if r.returncode != 0:
+        die(f"remote verify missing {relpath} on {branch}: {r.stderr.decode(errors='replace').strip()}")
+    got = sha256_bytes(r.stdout)
+    if got != want:
+        die(f"remote bundle stale after push: expected={want} actual={got} remote={remote} branch={branch}")
+    print(f"PASS remote published: branch={branch} sha256={got}")
+
+
+def cmd_publish(args) -> int:
+    repo_root, manifest_path = resolve_manifest(args)
+    manifest = load_manifest(manifest_path)
+    check_source(repo_root, manifest)
+    pub = manifest.get("publish") or {}
+    artifacts_root = Path(args.artifacts_root).resolve()
+    if not artifacts_root.is_dir():
+        die(f"artifacts root does not exist: {artifacts_root}")
+    is_git = subprocess.run(
+        ["git", "-C", str(artifacts_root), "rev-parse", "--is-inside-work-tree"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ).returncode == 0
+    if not is_git and not args.allow_non_git:
+        die(f"artifacts root is not a git checkout: {artifacts_root} (use --allow-non-git to stage only)")
+
+    ab = manifest["artifacts_bundle"]
+    sidecar_name = manifest["bundle"]["sidecar"]
+    target = artifacts_root / ab["path"]
+    sidecar_path = artifacts_root / sidecar_name
+    want = manifest["bundle"]["sha256"]
+
+    bundle, tmpdir_obj = materialize_bundle(args, repo_root, manifest_path, manifest)
+    try:
+        got = sha256_file(bundle)
+        if got != want:
+            die(f"bundle sha mismatch: manifest={want} built={got} ({bundle})")
+        data = bundle.read_bytes()
+    finally:
+        if tmpdir_obj is not None:
+            tmpdir_obj.cleanup()
+
+    changed: list[str] = []
+    if not target.is_file() or sha256_file(target) != want:
+        write_bytes_atomic(target, data, 0o755)
+        changed.append(ab["path"])
+    sidecar_text = f"{want}  {ab['path']}\n"
+    if not sidecar_path.is_file() or sidecar_path.read_text(encoding="utf-8") != sidecar_text:
+        write_text_atomic(sidecar_path, sidecar_text)
+        changed.append(sidecar_name)
+    verify_published(manifest, published_root=artifacts_root, timeout=args.timeout)
+    print(f"PUBLISH-STAGE artifacts_root={artifacts_root} changed={len(changed)} bundle={want}")
+
+    branch = args.branch or pub.get("branch") or "main"
+    remote = args.remote or pub.get("git_remote") or "origin"
+    if not args.push:
+        print("not pushed; main-session publish commands:")
+        print(f"  git -C {artifacts_root} add -- {ab['path']} {sidecar_name}")
+        print(f"  git -C {artifacts_root} commit -m {json.dumps(args.message or ('publish pi-acp-pkg ' + want[:12]))}")
+        print(f"  git -C {artifacts_root} push {remote} HEAD:{branch}")
+        print(f"  python3 scripts/sync_pi_acp_dist.py check-published --url {manifest['bundle']['url']}")
+        return 0
+
+    r = subprocess.run(
+        ["git", "-C", str(artifacts_root), "add", "--", ab["path"], sidecar_name],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    if r.returncode != 0:
+        sys.stdout.write(r.stdout)
+        die(f"git add failed rc={r.returncode}")
+    r = subprocess.run(
+        ["git", "-C", str(artifacts_root), "diff", "--cached", "--quiet", "--", ab["path"], sidecar_name]
+    )
+    if r.returncode != 0:
+        msg = args.message or f"publish pi-acp-pkg {want[:12]}"
+        r = subprocess.run(
+            ["git", "-C", str(artifacts_root), "commit", "-m", msg, "--", ab["path"], sidecar_name],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        if r.returncode != 0:
+            sys.stdout.write(r.stdout)
+            die(f"git commit failed rc={r.returncode}")
+        print(r.stdout.strip().splitlines()[0] if r.stdout.strip() else "committed")
+
+    push_cmd = ["git", "-C", str(artifacts_root), "push", remote, f"HEAD:{branch}"]
+    print("PUSH: " + " ".join(push_cmd))
+    r = subprocess.run(push_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if r.returncode != 0:
+        sys.stdout.write(r.stdout)
+        die(f"publish push failed rc={r.returncode}; rerun after credentials: {' '.join(push_cmd)}")
+    print(r.stdout.strip())
+    verify_remote_bundle(artifacts_root, remote, branch, ab["path"], want)
+    if args.verify_url:
+        verify_published(
+            manifest,
+            url=args.url or manifest["bundle"]["url"],
+            sidecar_url=args.sidecar_url,
+            timeout=args.timeout,
+        )
+    return 0
+
+
 def cmd_sync(args) -> int:
     repo_root, manifest_path = resolve_manifest(args)
     manifest = load_manifest(manifest_path)
     check_source(repo_root, manifest)
+    if args.require_published or args.published_root or args.published_url:
+        verify_published(
+            manifest,
+            url=args.published_url,
+            published_root=Path(args.published_root).resolve() if args.published_root else None,
+            sidecar_url=args.published_sidecar_url,
+            timeout=args.timeout,
+        )
     roots = root_paths(args)
     preflight_sync(manifest, roots)
     want = manifest["bundle"]["sha256"]
 
-    tmpdir_obj = None
+    bundle, tmpdir_obj = materialize_bundle(args, repo_root, manifest_path, manifest)
     try:
-        if args.bundle:
-            bundle = Path(args.bundle).resolve()
-            if not bundle.is_file():
-                die(f"bundle not found: {bundle}")
-        else:
-            tmpdir_obj = tempfile.TemporaryDirectory(prefix="pi-acp-dist-sync-")
-            bundle = build_bundle(repo_root, manifest_path, manifest, Path(tmpdir_obj.name))
         got = sha256_file(bundle)
         if got != want:
             die(f"bundle sha mismatch: manifest={want} built={got} ({bundle})")
@@ -588,12 +808,40 @@ def main() -> int:
     p.add_argument("--cwd", default=None, help="cwd for --adapter initialize probe")
     p.set_defaults(func=cmd_smoke)
 
+    p = sub.add_parser("check-published", help="verify published bundle+sidecar match the manifest pin")
+    add_common(p)
+    p.add_argument("--url", default=None, help="published bundle URL/path (default: manifest bundle.url)")
+    p.add_argument("--published-root", default=None, help="local published artifacts root (overrides --url)")
+    p.add_argument("--sidecar-url", default=None)
+    p.add_argument("--timeout", type=float, default=20.0)
+    p.set_defaults(func=cmd_check_published)
+
+    p = sub.add_parser("publish", help="stage/push bundle+sidecar to bridge-artifacts and verify")
+    add_common(p)
+    p.add_argument("--artifacts-root", required=True)
+    p.add_argument("--bundle", default=None, help="prebuilt bundle to verify instead of building")
+    p.add_argument("--push", action="store_true", help="commit and push the staged bundle")
+    p.add_argument("--remote", default=None, help="git remote name/URL (default: manifest publish.git_remote)")
+    p.add_argument("--branch", default=None, help="target branch (default: manifest publish.branch)")
+    p.add_argument("--message", default=None)
+    p.add_argument("--allow-non-git", action="store_true", help="stage into a non-git directory")
+    p.add_argument("--verify-url", action="store_true", help="also verify the public URL after push")
+    p.add_argument("--url", default=None)
+    p.add_argument("--sidecar-url", default=None)
+    p.add_argument("--timeout", type=float, default=20.0)
+    p.set_defaults(func=cmd_publish)
+
     p = sub.add_parser("sync", help="build/verify bundle and atomically sync bundle+five pins")
     add_common(p)
     p.add_argument("--bridge-root", default=None)
     p.add_argument("--colab-root", default=None)
     p.add_argument("--artifacts-root", default=None)
     p.add_argument("--bundle", default=None, help="prebuilt bundle to verify instead of building")
+    p.add_argument("--require-published", action="store_true", help="verify the published bundle before changing pins")
+    p.add_argument("--published-url", default=None)
+    p.add_argument("--published-root", default=None)
+    p.add_argument("--published-sidecar-url", default=None)
+    p.add_argument("--timeout", type=float, default=20.0)
     p.set_defaults(func=cmd_sync)
 
     args = ap.parse_args()
