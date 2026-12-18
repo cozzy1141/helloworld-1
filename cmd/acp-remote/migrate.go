@@ -1283,10 +1283,11 @@ func (r *acpRunner) migrationNow() time.Time {
 // 的旧终局语义（MIGRATION-COOLDOWN-0018/FI 回归）。这类情况不能挂起 2h 等
 // 冷却：冷却解冻点绑定旧迁移预算，等不起就必须按原语义收场。
 func noAltCooldownUnwaitable(why string) bool {
-	if strings.Contains(why, "冷却等不起") || strings.Contains(why, "冷却没有随等待缩短") {
-		return true
-	}
-	return strings.Contains(strings.ToLower(why), "cooldown")
+	// 只认选路器真正给出的“冷却等不起/滚动冷却”终局原因。不能匹配英文
+	// cooldown 子串：真实 router 的健康探测失败原文就带 "failure cooldown
+	// until ..."，把整池瞬时失联误判成冷却边界会直接跳过挂起、按旧预算终局
+	// （LANE-SESSION-SUSPEND-NOALT-DONE 二进制冒烟回归）。
+	return strings.Contains(why, "冷却等不起") || strings.Contains(why, "冷却没有随等待缩短")
 }
 
 // migrationNoAltBackoff 是挂起期的有界退避：生产默认 15s 起翻倍到 60s 上限；

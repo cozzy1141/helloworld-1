@@ -413,6 +413,21 @@ func TestNoAltSuspendEnvMappingAndCapRegistry(t *testing.T) {
 	}
 }
 
+// 真实 router 健康探测失败会带 "failure cooldown until ..." 文案；它只是
+// 候选整池不可达的原因，不是选路器的“冷却等不起”终局边界，必须继续挂起。
+func TestNoAltRouterFailureCooldownTextStillSuspends(t *testing.T) {
+	why := `colab: Get "http://127.0.0.1:1/v1/health": dial tcp: connect: connection refused (failure cooldown until 2026-12-18T12:00:00Z); lease-b: http 503: lease-b not yet available (failure cooldown until 2026-12-18T12:00:00Z)`
+	if noAltCooldownUnwaitable(why) {
+		t.Fatalf("router failure cooldown 文本不应被当成不可等冷却: %q", why)
+	}
+	if !noAltCooldownUnwaitable("colab-x: 全部候选不可用: colab-x: cooldown 1s left; 冷却等不起: colab-x 解冻后只剩 0s") {
+		t.Fatal("真正的冷却等不起终局原因应保持终局语义")
+	}
+	if !noAltCooldownUnwaitable("冷却没有随等待缩短: colab-x 已等 1s，解冻点后移；继续等只会吃满预算") {
+		t.Fatal("滚动冷却终局原因应保持终局语义")
+	}
+}
+
 // 真实 preflight 路径（无 admitFn、候选被拒导致 plan.Ordered 为空）下，
 // migrationTargetLedgerHB 会在内部等待循环里一直等到 deadline；挂起心跳
 // 必须能从该循环回调出去。回归烟雾测试踩到的缺口：只在 freeze 外层循环
