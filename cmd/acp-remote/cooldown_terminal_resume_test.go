@@ -24,7 +24,12 @@ func TestMigrationTerminalCooldownBacksOffAndResumes(t *testing.T) {
 	t.Setenv("BRIDGE_SESSION_MIGRATE_BUDGET", "300ms")
 	t.Setenv("BRIDGE_SESSION_MIGRATE_RECHECK", "20ms")
 
-	r, lg := coolingRunner(t, map[string]time.Duration{"colab-x": time.Second})
+	// coolingRunner truncates the absolute deadline to whole seconds. With a
+	// 1s duration the remaining cooldown can be milliseconds (when the wall
+	// clock is near a second boundary), so the thaw lands inside the 300ms
+	// budget and the terminal-backoff path is never exercised. 2s keeps the
+	// truncated remainder in [1s,2s), always beyond the migration budget.
+	r, lg := coolingRunner(t, map[string]time.Duration{"colab-x": 2 * time.Second})
 	r.ctx = context.Background()
 
 	target := migrateTargetFixture("colab-x", sched.ColabLease{Status: "active"}, "http://127.0.0.1:1")
