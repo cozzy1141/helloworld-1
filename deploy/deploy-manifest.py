@@ -273,9 +273,74 @@ def _parse_env_file(path):
     return entries, file_hash
 
 
-def collect_config_keys(config_env_files=None, config_keys=None, env=None):
+def _read_observe_config_index(observe_dir):
+    """Read <observe-dir>/config-keys.json (same shape as the Go precheck)."""
+    path = os.path.join(observe_dir, "config-keys.json")
+    if not os.path.exists(path):
+        return []
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read(MAX_CONFIG_BYTES + 1)
+    except OSError:
+        return [{"name": UNKNOWN, "source": UNKNOWN}]
+    if len(raw) > MAX_CONFIG_BYTES:
+        return [{"name": UNKNOWN, "source": UNKNOWN}]
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return [{"name": UNKNOWN, "source": UNKNOWN}]
+    if not isinstance(data, list):
+        return [{"name": UNKNOWN, "source": UNKNOWN}]
+    return data
+
+
+def _hash_config_source(observe_dir, source, env):
+    if not isinstance(source, str):
+        return UNKNOWN
+    if source.startswith("env:"):
+        name = source[len("env:"):]
+        value = env.get(name)
+        if not name or value is None or value == "":
+            return UNKNOWN
+        return _sha256_bytes(value.encode("utf-8", "surrogateescape"))
+    if source.startswith("file:"):
+        rel = source[len("file:"):]
+        if not rel:
+            return UNKNOWN
+        path = rel if os.path.isabs(rel) else os.path.join(observe_dir, rel)
+        try:
+            raw = open(path, "rb").read(MAX_CONFIG_BYTES + 1)
+        except OSError:
+            return UNKNOWN
+        if len(raw) > MAX_CONFIG_BYTES:
+            return UNKNOWN
+        return _sha256_bytes(raw)
+    return UNKNOWN
+
+
+def collect_config_keys(config_env_files=None, config_keys=None, env=None,
+                        observe_dir=None):
     env = os.environ if env is None else env
     by_name = {}
+    if observe_dir:
+        for entry in _read_observe_config_index(observe_dir):
+            if not isinstance(entry, dict):
+                by_name[UNKNOWN] = {
+                    "name": UNKNOWN, "source": UNKNOWN, "hash": UNKNOWN,
+                }
+                continue
+            name = entry.get("name")
+            source = entry.get("source")
+            if not isinstance(name, str) or not name or not isinstance(source, str) or not source:
+                by_name[UNKNOWN] = {
+                    "name": UNKNOWN, "source": UNKNOWN, "hash": UNKNOWN,
+                }
+                continue
+            by_name.setdefault(name, {
+                "name": name,
+                "source": source,
+                "hash": _hash_config_source(observe_dir, source, env),
+            })
     for path in config_env_files or []:
         entries, file_hash = _parse_env_file(path)
         source = "file:" + os.path.abspath(path)
@@ -317,7 +382,9 @@ def overall_status(manifest):
         if not SHA256_RE.match(str(digest)):
             return "FAIL"
     config = manifest.get("config", {}) if isinstance(manifest, dict) else {}
-    for key in config.get("keys", []) if isinstance(config, dict) else []:
+    if not isinstance(config, dict) or not isinstance(config.get("keys", []), list):
+        return "FAIL"
+    for key in config.get("keys", []):
         digest = key.get("hash") if isinstance(key, dict) else None
         if not key.get("name") or not key.get("source"):
             return "FAIL"
@@ -325,13 +392,99 @@ def overall_status(manifest):
             status = "UNKNOWN"
         elif not SHA256_RE.match(str(digest)):
             return "FAIL"
+    rollback = manifest.get("rollback", {}) if isinstance(manifest, dict) else {}
+    if not isinstance(rollback, dict):
+        return "FAIL"
+    point = rollback.get("point")
+    if isinstance(point, dict):
+        if point.get("status") == UNKNOWN:
+            status = "UNKNOWN"
+        prev_sha = point.get("previous_manifest_sha256")
+        if point.get("status") not in ("OK", UNKNOWN):
+            return "FAIL"
+        if point.get("status") == "OK" and (
+                not prev_sha or not SHA256_RE.match(str(prev_sha))):
+            return "FAIL"
     return status
+
+
+def build_rollback_point(previous_manifest_path, created_at=None):
+    """Capture a non-secret rollback point from the previous manifest file.
+
+    The point records only the previous manifest path/hash, release_id,
+    known_good pointer, whitelisted component identifiers and config key
+    hashes. Values/tokens are never copied. Missing/unreadable previous
+    manifests produce status=UNKNOWN so callers park instead of guessing.
+    """
+    if created_at is None:
+        created_at = datetime.datetime.now(datetime.timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ")
+    point = {
+        "point_version": 1,
+        "captured_at": created_at,
+        "previous_manifest": os.path.abspath(previous_manifest_path),
+        "previous_manifest_sha256": UNKNOWN,
+        "previous_release_id": UNKNOWN,
+        "previous_known_good": None,
+        "previous_components": {},
+        "previous_config_keys": [],
+        "status": UNKNOWN,
+    }
+    try:
+        with open(previous_manifest_path, "rb") as fh:
+            raw = fh.read(MAX_CONFIG_BYTES + 1)
+        if len(raw) > MAX_CONFIG_BYTES:
+            raise ValueError("previous manifest too large")
+        point["previous_manifest_sha256"] = _sha256_bytes(raw)
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict) or not isinstance(data.get("components"), dict):
+            raise ValueError("previous manifest invalid shape")
+    except (OSError, ValueError, UnicodeDecodeError, json.JSONDecodeError):
+        return point
+    rel = data.get("release_id")
+    point["previous_release_id"] = rel if isinstance(rel, str) and rel.strip() else UNKNOWN
+    kg = data.get("known_good")
+    point["previous_known_good"] = kg if isinstance(kg, str) and kg.strip() else None
+    for name in COMPONENT_NAMES:
+        comp = data.get("components", {}).get(name)
+        if not isinstance(comp, dict):
+            point["previous_components"][name] = UNKNOWN
+            continue
+        field = "tag" if name in TAG_COMPONENTS else "version"
+        ver = comp.get(field)
+        sha = comp.get("sha256")
+        point["previous_components"][name] = {
+            field: ver if isinstance(ver, str) and ver.strip() else UNKNOWN,
+            "sha256": sha if isinstance(sha, str) and sha.strip() else UNKNOWN,
+        }
+    config = data.get("config")
+    keys = config.get("keys") if isinstance(config, dict) else None
+    if isinstance(keys, list):
+        for item in keys:
+            if not isinstance(item, dict):
+                continue
+            name, source, digest = item.get("name"), item.get("source"), item.get("hash")
+            if all(isinstance(v, str) and v for v in (name, source, digest)):
+                point["previous_config_keys"].append(
+                    {"name": name, "source": source, "hash": digest})
+    complete = (
+        point["previous_release_id"] != UNKNOWN
+        and all(
+            isinstance(v, dict) and v.get("sha256") not in (None, "", UNKNOWN)
+            for v in point["previous_components"].values()
+        )
+        and all(k.get("hash") not in (None, "", UNKNOWN)
+                for k in point["previous_config_keys"])
+    )
+    point["status"] = "OK" if complete else UNKNOWN
+    return point
 
 
 def build_manifest(release_id, created_at=None, known_good=None, rollback=None,
                    observe_dir=None, env=None, which=None, image_ref=None,
                    acp_path=None, lease_path=None, local_path=None,
-                   colab_path=None, config_env_files=None, config_keys=None):
+                   colab_path=None, config_env_files=None, config_keys=None,
+                   previous_manifest=None, rollback_point=None):
     if not release_id or not release_id.strip():
         raise ValueError("release_id is required")
     if created_at is None:
@@ -343,13 +496,21 @@ def build_manifest(release_id, created_at=None, known_good=None, rollback=None,
         rollback = {}
     if not isinstance(rollback, dict):
         raise ValueError("rollback must be a JSON object")
+    rollback = dict(rollback)
+    if previous_manifest:
+        rollback["point"] = build_rollback_point(previous_manifest, created_at)
+    if rollback_point is not None:
+        if not isinstance(rollback_point, dict):
+            raise ValueError("rollback_point must be a JSON object")
+        rollback["point"] = rollback_point
     components = collect_components(
         observe_dir=observe_dir, env=env, which=which, image_ref=image_ref,
         acp_path=acp_path, lease_path=lease_path, local_path=local_path,
         colab_path=colab_path,
     )
     keys = collect_config_keys(
-        config_env_files=config_env_files, config_keys=config_keys, env=env)
+        config_env_files=config_env_files, config_keys=config_keys, env=env,
+        observe_dir=observe_dir)
     return {
         "version": SCHEMA_VERSION,
         "created_at": created_at,
@@ -388,6 +549,9 @@ def main(argv=None):
     parser.add_argument("--created-at")
     parser.add_argument("--known-good")
     parser.add_argument("--rollback-json", default="{}")
+    parser.add_argument("--previous-manifest",
+                        help="previous manifest JSON to capture as rollback.point")
+    parser.add_argument("--rollback-point-json", default="")
     parser.add_argument("--observe-dir")
     parser.add_argument("--image-ref")
     parser.add_argument("--acp-remote")
@@ -403,6 +567,13 @@ def main(argv=None):
     except json.JSONDecodeError as exc:
         print(f"deploy-manifest: invalid --rollback-json: {exc}", file=sys.stderr)
         return 2
+    rollback_point = None
+    if args.rollback_point_json:
+        try:
+            rollback_point = json.loads(args.rollback_point_json)
+        except json.JSONDecodeError as exc:
+            print(f"deploy-manifest: invalid --rollback-point-json: {exc}", file=sys.stderr)
+            return 2
     try:
         manifest = build_manifest(
             release_id=args.release_id,
@@ -417,6 +588,8 @@ def main(argv=None):
             colab_path=args.colab_harness,
             config_env_files=args.config_env_file,
             config_keys=args.config_key,
+            previous_manifest=args.previous_manifest,
+            rollback_point=rollback_point,
         )
     except (ValueError, OSError) as exc:
         print(f"deploy-manifest: {exc}", file=sys.stderr)
