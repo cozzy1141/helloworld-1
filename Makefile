@@ -21,6 +21,7 @@ REGRESS_ENV := $(TEST_ENV) RELAY_PORT=$(RELAY_PORT) BACKEND_PORT=$(BACKEND_PORT)
 	docker-smoke docker-smoke-lane docker-smoke-control-cred \
 	lint vuln dist specs sec-check test-lane-notify test-lane-image test-control-image test-transcript-retention \
 	test-session-backups-retention test-mcp-relay-override test-provider-status-retention test-disk-memory-governance \
+	test-disk-memory-audit \
 	test-relay-streamdrop-backtest test-wip-checkpoint \
 	windows-dist
 
@@ -67,6 +68,10 @@ test-provider-status-retention:
 # 磁盘/内存触发线：12/8 GiB、512/256 MiB、内存压力不触发压缩、固定动作不含 --apply-delete。
 test-disk-memory-governance:
 	python3 deploy/test_disk_memory_governance.py
+
+# 磁盘/内存只读审计：目录构成、镜像 running/rollback/regenerable 分类、缺失 UNKNOWN 三态。
+test-disk-memory-audit:
+	python3 deploy/test_disk_memory_audit.py
 
 # relay STREAM-DROP / 热加载回测工具的内置 fixture 自检（不需要 relay 进程）。
 test-relay-streamdrop-backtest:
