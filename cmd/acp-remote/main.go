@@ -42,6 +42,7 @@ import (
 	"github.com/stickland1101/bridge/internal/artifact"
 	"github.com/stickland1101/bridge/internal/client"
 	"github.com/stickland1101/bridge/internal/dispatch"
+	"github.com/stickland1101/bridge/internal/laneinbox"
 	"github.com/stickland1101/bridge/internal/mcpbridge"
 	"github.com/stickland1101/bridge/internal/memtune"
 	"github.com/stickland1101/bridge/internal/pathmap"
@@ -2171,6 +2172,24 @@ func newAcpRunner(f *acpFlags, cfg *acpConfig, mgr *sched.Manager, envPairs []st
 	)
 	// 决策日志带 run 级 trace=，便于按 run 归因（F §4.3(a)）。
 	r.turnRetry.SetTraceID(cfg.trace)
+	// 静默 length：控制面会话文件尾确认（本机 ~/.pi/agent/sessions/--tmp--/）。
+	r.turnRetry.SetLocalCwd(cfg.localCwd)
+	r.turnRetry.SetOnSilentLengthBlocked(func(sessionID, detail string) {
+		lane := strings.TrimSpace(cfg.lane)
+		if lane == "" {
+			r.logf("TURN-RETRY-INBOX-SKIP no BRIDGE_LANE session=%s detail=%s", sessionID, detail)
+			return
+		}
+		ext := strings.TrimSpace(os.Getenv("CODEG_SESSION_ID"))
+		if ext == "" {
+			ext = strings.TrimSpace(cfg.trace)
+		}
+		if _, err := laneinbox.NotifyBlocked("", lane, ext, detail, cfg.trace, "", ""); err != nil {
+			r.logf("TURN-RETRY-INBOX-ERR lane=%s err=%v", lane, err)
+			return
+		}
+		r.logf("TURN-RETRY-INBOX-BLOCKED lane=%s session=%s", lane, sessionID)
+	})
 	// A-v1：注入前查收据（已有收据不注入）与注入后落盘 turn_retry 事件。
 	// 回调在 TurnRetrier 状态机锁内调用，只读 ledger/receipts 文件，
 	// 不再调 TurnRetrier 的方法；读失败时 fail-open（允许注入）。
