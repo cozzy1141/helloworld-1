@@ -23,6 +23,7 @@
  */
 
 import type { WaveAgent, WaveAgentEvent } from "./agent.ts";
+import { calculateContextTokens } from "../compaction/shouldCompact.ts";
 import { BudgetExhaustedError, type Budget, type BudgetSnapshot } from "../execution/budget.ts";
 import type { GateOutcome, LintTestRunner, LintTestScope } from "../tools/lintTest.ts";
 
@@ -62,11 +63,15 @@ const BUDGET_EXHAUSTED_MESSAGE = "budget exhausted, resume?";
 
 function usageTokens(message: unknown): number {
   if (!message || typeof message !== "object") return 0;
-  const record = message as { role?: string; usage?: { totalTokens?: number; input?: number; output?: number } };
+  const record = message as {
+    role?: string;
+    usage?: { totalTokens?: number; input?: number; output?: number; cacheRead?: number; cacheWrite?: number };
+  };
   if (record.role !== "assistant" || !record.usage) return 0;
-  const usage = record.usage;
-  if (typeof usage.totalTokens === "number" && usage.totalTokens > 0) return usage.totalTokens;
-  return (usage.input ?? 0) + (usage.output ?? 0);
+  // Same cache-inclusive aggregate as context accounting: max(totalTokens,
+  // input + output + cacheRead + cacheWrite). Provider totals that omit cache
+  // buckets must not under-record the budget by the cache-hit volume.
+  return calculateContextTokens(record.usage);
 }
 
 function clip(text: string, max: number): string {
