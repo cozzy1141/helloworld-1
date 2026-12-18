@@ -186,6 +186,8 @@ type ColabHealth struct {
 	CheckoutPath        string `json:"checkout_path,omitempty"`
 	CheckoutReason      string `json:"checkout_reason,omitempty"`
 	CheckoutSince       int64  `json:"checkout_since,omitempty"`
+	CheckoutUntil       int64  `json:"checkout_until,omitempty"`
+	CheckoutCheckedAt   int64  `json:"checkout_checked_at,omitempty"`
 	CheckoutInstanceID  string `json:"checkout_instance_id,omitempty"`
 	CheckoutRepo        string `json:"checkout_repo,omitempty"`
 	CheckoutExpiresAt   int64  `json:"checkout_expires_at,omitempty"`
@@ -244,6 +246,12 @@ func (h *ColabHealth) UnmarshalJSON(data []byte) error {
 	}
 	if h.CheckoutNote == "" {
 		h.CheckoutNote = str("legacy_note", "note")
+	}
+	if h.CheckoutUntil == 0 {
+		h.CheckoutUntil = h.CheckoutExpiresAt
+	}
+	if h.CheckoutExpiresAt == 0 {
+		h.CheckoutExpiresAt = h.CheckoutUntil
 	}
 	if len(h.CheckoutQuarantines) == 0 {
 		for _, k := range []string{"quarantines", "checkout_quarantine"} {
@@ -360,6 +368,8 @@ func sanitizeColabHealthBackends(backends map[string]ColabHealth) bool {
 				h.CheckoutPath = ""
 				h.CheckoutReason = ""
 				h.CheckoutSince = 0
+				h.CheckoutUntil = 0
+				h.CheckoutCheckedAt = 0
 				h.CheckoutRepo = ""
 				h.CheckoutInstanceID = ""
 				h.CheckoutExpiresAt = 0
@@ -431,12 +441,20 @@ func recordFromTopLevel(h ColabHealth) CheckoutQuarantineRecord {
 	if inst == "" && h.CheckoutKeyVersion < healthKeyVersionCurrent {
 		inst = CheckoutQuarantineInstanceUnknown
 	}
+	since := h.CheckoutSince
+	if since <= 0 {
+		since = h.UpdatedAt
+	}
+	expiresAt := h.CheckoutExpiresAt
+	if expiresAt <= 0 {
+		expiresAt = h.CheckoutUntil
+	}
 	return CheckoutQuarantineRecord{
 		Repo:       repo,
 		Reason:     h.CheckoutReason,
-		Since:      h.CheckoutSince,
+		Since:      since,
 		InstanceID: inst,
-		ExpiresAt:  h.CheckoutExpiresAt,
+		ExpiresAt:  expiresAt,
 		Note:       h.CheckoutNote,
 	}
 }
@@ -449,6 +467,7 @@ func mirrorCheckoutQuarantine(h *ColabHealth, rec CheckoutQuarantineRecord) {
 	h.CheckoutInstanceID = rec.InstanceID
 	h.CheckoutRepo = rec.Repo
 	h.CheckoutExpiresAt = rec.ExpiresAt
+	h.CheckoutUntil = rec.ExpiresAt
 	h.CheckoutNote = rec.Note
 	h.CheckoutKeyVersion = healthKeyVersionCurrent
 }
@@ -458,6 +477,8 @@ func clearTopLevelCheckoutQuarantine(h *ColabHealth) {
 	h.CheckoutPath = ""
 	h.CheckoutReason = ""
 	h.CheckoutSince = 0
+	h.CheckoutUntil = 0
+	h.CheckoutCheckedAt = 0
 	h.CheckoutInstanceID = ""
 	h.CheckoutRepo = ""
 	h.CheckoutExpiresAt = 0
@@ -1053,6 +1074,8 @@ func (m *Manager) colabAdmissionMem(c Candidate, now time.Time, sessionSlots boo
 			health.CheckoutPath = ""
 			health.CheckoutReason = ""
 			health.CheckoutSince = 0
+			health.CheckoutUntil = 0
+			health.CheckoutCheckedAt = 0
 		}
 	}
 	adm := ColabAdmission{Lease: lease, Drain: ctl, Health: health, RemainingS: -1}
