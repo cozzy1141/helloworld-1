@@ -56,7 +56,7 @@ func startOwner(t *testing.T, socket, db string) (*Client, func()) {
 }
 
 func TestOwner(t *testing.T) {
-	dir := t.TempDir()
+	dir := testOwnerSocketDir(t)
 	if err := os.Chmod(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -167,5 +167,60 @@ func TestOwnerPrivateSocketDirectory(t *testing.T) {
 	}
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("invalid config touched DB: %v", err)
+	}
+}
+
+func TestOwnerDeployCanaryRoute(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path, socket := filepath.Join(dir, "state.db"), filepath.Join(dir, "owner.sock")
+	c, stop := startOwner(t, socket, path)
+	defer stop()
+	ctx := context.Background()
+	checks := map[string]bridgedb.DeployCanaryCheck{}
+	for _, name := range []string{"spawn", "capability_exact_repo", "four_repo_read", "insteadof"} {
+		checks[name] = bridgedb.DeployCanaryCheck{OK: true, DurationMS: 10, Reason: name + " ok"}
+	}
+	in := bridgedb.DeployCanaryResult{
+		RunID: "owner-canary-1", ObservedAtMS: 1_700_000_000_000,
+		Tag: "sha-1eeb091", SHA256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		Checks: checks, Overall: bridgedb.DeployCanaryPass,
+	}
+	got, err := c.RecordDeployCanary(ctx, in)
+	if err != nil || got.RunID != in.RunID || got.Overall != bridgedb.DeployCanaryPass {
+		t.Fatalf("record canary: %+v, %v", got, err)
+	}
+	if again, err := c.RecordDeployCanary(ctx, in); err != nil || again.RunID != in.RunID {
+		t.Fatalf("idempotent canary: %+v, %v", again, err)
+	}
+	conflict := in
+	conflict.Tag = "sha-other"
+	if _, err := c.RecordDeployCanary(ctx, conflict); !errors.Is(err, bridgedb.ErrConflict) {
+		t.Fatalf("conflict canary: %v", err)
+	}
+	bad := in
+	bad.RunID = "owner-canary-bad"
+	bad.Checks = map[string]bridgedb.DeployCanaryCheck{}
+	for k, v := range checks {
+		bad.Checks[k] = v
+	}
+	bad.Checks["spawn"] = bridgedb.DeployCanaryCheck{OK: false, Reason: "bad"}
+	if _, err := c.RecordDeployCanary(ctx, bad); !errors.Is(err, bridgedb.ErrInvalid) {
+		t.Fatalf("invalid passing canary: %v", err)
+	}
+	items, err := c.ListDeployCanary(ctx, 0)
+	if err != nil || len(items) != 1 || items[0].RunID != in.RunID {
+		t.Fatalf("list canary: %+v, %v", items, err)
+	}
+	if _, err := c.ListDeployCanary(ctx, 201); !errors.Is(err, bridgedb.ErrInvalid) {
+		t.Fatalf("list canary limit: %v", err)
+	}
+	if s, err := bridgedb.Open(ctx, bridgedb.Options{Path: path}); !errors.Is(err, fslock.ErrSQLiteWriterBusy) {
+		if s != nil {
+			s.Close()
+		}
+		t.Fatalf("direct writer not fenced while owner active: %v", err)
 	}
 }

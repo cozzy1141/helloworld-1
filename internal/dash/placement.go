@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/stickland1101/bridge/internal/placement"
+	"github.com/stickland1101/bridge/internal/telemetry"
 )
 
 // placementPin 是面板展示/回传的一条放置规则。
@@ -19,6 +20,9 @@ type placementPin struct {
 type placementBackend struct {
 	Name  string `json:"name"`
 	Local bool   `json:"local"`
+	// Telemetry is the same read-only projection exposed on dash cards. It is
+	// reserved for display/placement UI only and never alters placement rules.
+	Telemetry *telemetry.View `json:"telemetry,omitempty"`
 }
 
 type placementView struct {
@@ -32,8 +36,19 @@ type placementView struct {
 func (c *Collector) placementView() placementView {
 	st := c.cfg.Placement
 	v := placementView{OK: true, Enabled: st != nil, Backends: []placementBackend{}, Pins: []placementPin{}}
+	cardTelemetry := map[string]*telemetry.View{}
+	for _, card := range c.Snapshot().Backends {
+		if card.Telemetry != nil {
+			cp := *card.Telemetry
+			cardTelemetry[card.Name] = &cp
+		}
+	}
 	for _, b := range c.rt.Config().Backends {
-		v.Backends = append(v.Backends, placementBackend{Name: b.Name, Local: b.Local})
+		pb := placementBackend{Name: b.Name, Local: b.Local}
+		if tv := cardTelemetry[b.Name]; tv != nil {
+			pb.Telemetry = tv
+		}
+		v.Backends = append(v.Backends, pb)
 	}
 	if st == nil {
 		return v

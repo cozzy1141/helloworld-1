@@ -921,6 +921,85 @@ func TestLaneQueueMissingIsEmptyNotError(t *testing.T) {
 	}
 }
 
+func TestLaneQueueMissingAPIEmptyWithDataSourceAnnotation(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state", "lane-queue.db")
+	c := New(loadRouter(t, ""), Config{History: 10, LaneQueuePath: path})
+	c.Refresh(context.Background())
+	srv := httptest.NewServer(c.Handler(""))
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/api/state?full=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("missing lane queue /api/state status = %d", resp.StatusCode)
+	}
+	var payload struct {
+		LaneQueue *struct {
+			Path        string            `json:"path"`
+			Missing     bool              `json:"missing"`
+			GeneratedMS int64             `json:"generated_ms"`
+			Tickets     []json.RawMessage `json:"tickets"`
+			Stats       struct {
+				Total int `json:"total"`
+			} `json:"stats"`
+		} `json:"lane_queue"`
+		LaneQueueErr string               `json:"lane_queue_err"`
+		DataSources  []DataSourceEnvelope `json:"data_sources"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		t.Fatalf("decode /api/state: %v", err)
+	}
+	if payload.LaneQueueErr != "" {
+		t.Fatalf("missing db must not surface an error: %q", payload.LaneQueueErr)
+	}
+	lq := payload.LaneQueue
+	if lq == nil || !lq.Missing {
+		t.Fatalf("lane_queue = %+v, want missing=true empty state", lq)
+	}
+	if lq.Path != path || lq.GeneratedMS <= 0 || lq.Stats.Total != 0 {
+		t.Fatalf("missing lane_queue empty state lacks path/time/zero stats: %+v", lq)
+	}
+	if lq.Tickets == nil {
+		t.Fatalf("missing lane_queue tickets must serialize as [] not null: %+v", lq)
+	}
+	env := envelopeBySource(t, payload.DataSources, "lane_queue")
+	if !env.Expected || env.Observed || env.Status != DataSourceStatusNoData ||
+		env.Error != "" || env.AgeS != nil {
+		t.Fatalf("missing lane_queue data source must be expected+no_data without fake age/error: %+v", env)
+	}
+	if !strings.Contains(env.Detail, "未初始化") || !strings.Contains(env.Detail, path) {
+		t.Fatalf("missing lane_queue data source detail must identify uninitialized path: %q", env.Detail)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("dash endpoint must not create the lane queue db: stat err=%v", err)
+	}
+}
+
+func TestLaneQueueMissingLegacyCompatibilityReadIsCanonicalEmpty(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state", "lane-queue.db")
+	c := New(loadRouter(t, ""), Config{History: 10, LaneQueuePath: path, LegacySQLiteReads: true})
+	c.Refresh(context.Background())
+	snap := c.Snapshot()
+	if snap.LaneQueueErr != "" {
+		t.Fatalf("missing db must not surface an error: %q", snap.LaneQueueErr)
+	}
+	view := snap.LaneQueue
+	if view == nil || !view.Missing || view.Path != path || view.GeneratedMS <= 0 || view.Tickets == nil {
+		t.Fatalf("missing compatibility view = %+v, want canonical empty state", view)
+	}
+	env := envelopeBySource(t, snap.DataSources, "lane_queue")
+	if !env.Expected || env.Observed || env.Status != DataSourceStatusNoData || !strings.Contains(env.Detail, path) {
+		t.Fatalf("missing lane_queue envelope = %+v", env)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("compatibility read must not create the db: stat err=%v", err)
+	}
+}
+
 func TestLaneQueueCorruptIsError(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "lane-queue.db")
 	if err := os.WriteFile(path, []byte("not a sqlite database\n"), 0o600); err != nil {

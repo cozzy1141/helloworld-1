@@ -36,7 +36,7 @@ import (
 //     corrupted or prerequisite-less bundle is refused before any push;
 //   - deletion is expressible only as an explicit empty-body delete request
 //     (X-Cred-Delete), under the same policy as the smart-HTTP plane: the ref
-//     must be an authorized, non-protected fix/feat/investigate source
+//     must be an authorized, non-protected fix/feat source
 //     branch whose live tip is proven to be an ancestor of the live beta
 //     tip (and equal to X-Cred-Expect when one is given); anything else is
 //     refused as delete-denied before upstream is touched;
@@ -146,11 +146,12 @@ func (b *BundlePush) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// A bundle cannot carry a deletion, so a credential-less lane expresses
 	// one as an empty-body request with X-Cred-Delete set. It is judged by
-	// exactly the relay's deletion policy (capability scope above, explicit
-	// delete and source-namespace gates, merged-into-beta ancestry proof in
-	// deleteRef) — never by the bundle bytes, which are not even read. Any
-	// value other than "false"/"0" counts as a delete request, matching the
-	// header's long-standing trigger semantics.
+	// exactly the relay's deletion policy (capability scope above, static
+	// source-namespace/protected gates, and merged-into-beta ancestry proof in
+	// deleteRef); no explicit Delete grant is required — never by the bundle
+	// bytes, which are not even read. Any value other than "false"/"0" counts
+	// as a delete request, matching the header's long-standing trigger
+	// semantics.
 	isDelete := false
 	if v := strings.TrimSpace(r.Header.Get(bundleHeaderDelete)); v != "" && !strings.EqualFold(v, "false") && v != "0" {
 		isDelete = true
@@ -530,7 +531,7 @@ func (b *BundlePush) pushBundle(ctx context.Context, entry Entry, repo, ref, hea
 // cannot express a delete at all.
 //
 // Gates, in order, all fail-closed before upstream is touched:
-//   - protected refs and refs outside the fix/feat/investigate source
+//   - protected refs and refs outside the fix/feat source
 //     namespaces are refused as delete-denied (capability scope has already
 //     been judged by Authorize in ServeHTTP);
 //   - the source ref must exist upstream, and beta must exist;

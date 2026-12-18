@@ -253,3 +253,71 @@ func TestAdminClientDeriveFromLeaseSendsRepoBinding(t *testing.T) {
 		t.Fatalf("handle repo = %q, want declared binding", h.Repo)
 	}
 }
+
+// productionRenewTooSoonFixture is the verbatim wire shape emitted by the
+// broker's writeDenial for a renew-too-soon refusal: 429, Content-Type
+// application/json, Cache-Control no-store, Retry-After (ceil seconds), and a
+// JSON body with sorted map keys including the precise retry_after_s. The
+// dispatch renewal path must parse this exact shape, not just synthetic
+// one-field JSON.
+const productionRenewTooSoonFixture = `{"code":"renew-too-soon","entry":"","hint":"renewal arrived before the lease renew interval elapsed","op":"","retry_after_s":29.84,"scope":"30s"}` + "\n"
+
+func TestAdminClientRenewLeaseProductionRenewTooSoonFixture(t *testing.T) {
+	var attempts, revokes atomic.Int64
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/lease/renew", func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Retry-After", "30")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(productionRenewTooSoonFixture))
+	})
+	mux.HandleFunc("/v1/capability/revoke", func(w http.ResponseWriter, r *http.Request) {
+		revokes.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{"revoked": 1})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// Parse the raw fixture through the shared parser: body retry_after_s wins
+	// over the whole-second header and keeps millisecond precision.
+	hdr := http.Header{}
+	hdr.Set("Content-Type", "application/json")
+	hdr.Set("Cache-Control", "no-store")
+	hdr.Set("Retry-After", "30")
+	le := parseLeaseDenial(http.StatusTooManyRequests, hdr, []byte(productionRenewTooSoonFixture))
+	if le.Code != CodeRenewTooSoon {
+		t.Fatalf("fixture code = %q, want %s", le.Code, CodeRenewTooSoon)
+	}
+	if le.Message != "renewal arrived before the lease renew interval elapsed" {
+		t.Fatalf("fixture hint = %q", le.Message)
+	}
+	want := 29840 * time.Millisecond
+	if le.RetryAfter < want || le.RetryAfter > want+time.Millisecond {
+		t.Fatalf("fixture RetryAfter = %s, want ~%s (header 30s must not win)", le.RetryAfter, want)
+	}
+
+	// The admin client surfaces the fixture as the typed too-soon refusal and
+	// begins waiting for the advertised 29.84s instead of failing opaquely.
+	c := newAdminClientForURL(srv.URL, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := c.renewLease(ctx, "cbt_child", "lease-1", "lane-1", time.Minute)
+	if !IsRenewTooSoon(err) {
+		t.Fatalf("production fixture renew err = %v, want IsRenewTooSoon", err)
+	}
+	if got := RenewTooSoonRetryAfter(err); got < want || got > want+time.Millisecond {
+		t.Fatalf("production fixture client RetryAfter = %s, want ~%s", got, want)
+	}
+	if got := attempts.Load(); got != 1 {
+		t.Fatalf("renew attempts = %d, want 1 (waiting on the 29.84s fixture, cancelled)", got)
+	}
+	if elapsed := time.Since(start); elapsed < 60*time.Millisecond {
+		t.Fatalf("renewLease returned before waiting on the fixture hint: %s", elapsed)
+	}
+	if got := revokes.Load(); got != 0 {
+		t.Fatalf("renew-too-soon fixture must never revoke, got %d", got)
+	}
+}

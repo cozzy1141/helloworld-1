@@ -548,11 +548,15 @@ type poolScored struct {
 
 // poolOutcome 是一次池决策的结果（通过者已排序，或全部被拒的明细）。
 type poolOutcome struct {
-	label      string
-	admitted   []poolScored
-	rejects    []string
-	rejectCode string
-	cooldowns  map[string]int64
+	label             string
+	admitted          []poolScored
+	rejects           []string
+	rejectCode        string
+	cooldowns         map[string]int64
+	overflowState     string
+	overflowFailures  int
+	overflowThreshold int
+	overflowEvidence  string
 	// pinNote 是 PIN-1 pin 判定记录（strict 过滤/代次失效/prefer 降级/probe
 	// 观测），由调用方打日志；不参与准入与排序。
 	pinNote string
@@ -584,10 +588,14 @@ func (o poolOutcome) rejection(n int) ColabAdmission {
 		reason = o.pinNote + "；" + reason
 	}
 	return ColabAdmission{
-		Admitted:      false,
-		Reason:        reason,
-		Code:          code,
-		PoolCooldowns: o.cooldowns,
+		Admitted:          false,
+		Reason:            reason,
+		Code:              code,
+		PoolCooldowns:     o.cooldowns,
+		OverflowState:     o.overflowState,
+		OverflowFailures:  o.overflowFailures,
+		OverflowThreshold: o.overflowThreshold,
+		OverflowEvidence:  o.overflowEvidence,
 	}
 }
 
@@ -694,6 +702,15 @@ func (m *Manager) poolDecidePinMem(cands []Candidate, inflight map[string]int, r
 			rmb = reservedMB[c.Name]
 		}
 		adm := m.colabAdmissionMem(adj, now, sessionSlots, estMB, rmb)
+		if adm.OverflowState != "" && adm.OverflowState != OverflowStateNone {
+			if out.overflowState == "" || OverflowStateRank(adm.OverflowState) > OverflowStateRank(out.overflowState) ||
+				(adm.OverflowState == out.overflowState && adm.OverflowFailures > out.overflowFailures) {
+				out.overflowState = adm.OverflowState
+				out.overflowFailures = adm.OverflowFailures
+				out.overflowThreshold = adm.OverflowThreshold
+				out.overflowEvidence = adm.OverflowEvidence
+			}
+		}
 		if !adm.Admitted {
 			out.rejects = append(out.rejects, fmt.Sprintf("%s: %s", c.Name, adm.Reason))
 			if adm.CooldownUntil > 0 {
@@ -721,6 +738,10 @@ func (m *Manager) poolDecidePinMem(cands []Candidate, inflight map[string]int, r
 		out.admitted = append(out.admitted, ps)
 	}
 	sort.SliceStable(out.admitted, func(i, j int) bool {
+		ri, rj := OverflowStateRank(out.admitted[i].adm.OverflowState), OverflowStateRank(out.admitted[j].adm.OverflowState)
+		if ri != rj {
+			return ri < rj
+		}
 		if out.admitted[i].score != out.admitted[j].score {
 			return out.admitted[i].score > out.admitted[j].score
 		}

@@ -51,6 +51,7 @@ func (s *Server) newFence() (fence, error) {
 type regRecord struct {
 	idKey      string    // NATS 风格幂等键（空 = 老执行端，不参与去重）
 	runID      string    // frp 风格实例身份
+	lease      string    // 该次注册绑定的租约标识
 	generation uint64    // 该次注册的 fencing generation
 	at         time.Time // 接受时间（去重窗口起点）
 }
@@ -82,7 +83,7 @@ const (
 //
 // 第 1、2、3 条都要求 old != nil：隧道已死时同一个幂等键也必须能重新注册，
 // 否则 2 分钟去重窗口会把故障恢复挡在门外。
-func (s *Server) admitRegister(name, runID, idKey string, now time.Time, f fence) registerDecision {
+func (s *Server) admitRegister(name, runID, idKey, lease string, now time.Time, f fence) registerDecision {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -90,15 +91,21 @@ func (s *Server) admitRegister(name, runID, idKey string, now time.Time, f fence
 	prev := s.regs[name]
 	identity := runID != "" || idKey != ""
 	identityOn := identity && old != nil
+	// 租约轮换：新 lease 已通过校验，与旧注册绑定的 lease 不同。此时旧注册
+	// 的身份不再具有约束力，必须放行新 lease 接管（不能被不同 runID 拒绝或
+	// 同 runID 的 healthy noop 挡在门外）。
+	leaseSwitch := s.cfg.RequireLease && lease != "" && old != nil && old.lease != lease
 
-	if identityOn && idKey != "" && prev.idKey == idKey && now.Sub(prev.at) < s.dedupeWindow() {
-		return registerDecision{action: "dedupe", gen: prev.generation}
-	}
-	if identity && old != nil && old.runID != "" && runID != "" && old.runID != runID && agentHealthy(old) {
-		return registerDecision{action: registerReject, gen: old.fence.generation, reason: "实例身份不符：名字已由另一 runID 持有"}
-	}
-	if identityOn && old.runID == runID && agentHealthy(old) {
-		return registerDecision{action: registerNoop, gen: old.fence.generation}
+	if !leaseSwitch {
+		if identityOn && idKey != "" && prev.idKey == idKey && now.Sub(prev.at) < s.dedupeWindow() {
+			return registerDecision{action: "dedupe", gen: prev.generation}
+		}
+		if identity && old != nil && old.runID != "" && runID != "" && old.runID != runID && agentHealthy(old) {
+			return registerDecision{action: registerReject, gen: old.fence.generation, reason: "实例身份不符：名字已由另一 runID 持有"}
+		}
+		if identityOn && old.runID == runID && agentHealthy(old) {
+			return registerDecision{action: registerNoop, gen: old.fence.generation}
+		}
 	}
 
 	return registerDecision{action: registerAccept, gen: f.generation, old: old, prev: prev}
@@ -128,7 +135,7 @@ func (s *Server) commitRegister(name, runID, idKey string, now time.Time, f fenc
 		s.detached[old] = struct{}{}
 	}
 	s.agents[name] = ag
-	s.regs[name] = regRecord{idKey: idKey, runID: runID, generation: f.generation, at: now}
+	s.regs[name] = regRecord{idKey: idKey, runID: runID, lease: ag.lease, generation: f.generation, at: now}
 	delete(s.rejects, name)
 	return old, true
 }

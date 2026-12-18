@@ -72,6 +72,15 @@ func (r *acpRunner) surfaceFatalExhausted(code, backend, detail string, recovera
 	r.surfaceFatalFrame(code, backend, detail, recoverable, stopReason)
 }
 
+// surfaceFatalBlocked surfaces a structured permanent blocked terminal (e.g.
+// dispatch repo probe failure) with stop_reason=<code>_blocked.
+func (r *acpRunner) surfaceFatalBlocked(code, backend, detail string) {
+	if code == "" {
+		code = "no_alternative_lease"
+	}
+	r.surfaceFatalFrame(code, backend, detail, false, code+"_blocked")
+}
+
 func (r *acpRunner) surfaceFatalFrame(code, backend, detail string, recoverable bool, stopReason string) {
 	if code == "" {
 		code = "remote_session_failed"

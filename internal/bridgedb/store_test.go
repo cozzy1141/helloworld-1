@@ -310,49 +310,42 @@ func TestLaneQueueAttemptEpochFencing(t *testing.T) {
 	}
 }
 
-// TestUpsertLaneTicketEpochNeverRewinds is the v2 regression for the
-// unified-mirror path: a stale mirror carrying an older epoch must not
-// rewind lane_queue.epoch and un-fence a newer attempt, while a forward
-// mirror still advances it.
+// A stale mirror must not rewind epoch or overwrite any data from the
+// current snapshot, even if the stale mirror carries a later timestamp.
 func TestUpsertLaneTicketEpochNeverRewinds(t *testing.T) {
-	s, err := Open(context.Background(), Options{Path: filepath.Join(t.TempDir(), "bridge.db"), Role: "laneq"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := openTest(t, t.TempDir(), "laneq", SourceBridge)
 	ctx := context.Background()
 	base := LaneTicket{
 		TicketID: "epoch-mirror", DispatchID: "epoch-mirror-d", AgentType: "pi",
 		WorkingDir: "/work/x", State: "granted", Epoch: 2,
-		EnqueuedAt: 1000, UpdatedAt: 2000,
+		OwnerInstanceID: "worker-2", ClaimToken: "token-2", EnqueuedAt: 1000, UpdatedAt: 2000,
 	}
-	got, err := s.UpsertLaneTicket(ctx, base)
-	if err != nil {
-		t.Fatal(err)
+	check := func(in LaneTicket, wantEpoch, wantTime int64, wantState, wantOwner, wantToken string) {
+		t.Helper()
+		got, err := s.UpsertLaneTicket(ctx, in)
+		if err != nil || got.Epoch != wantEpoch || got.UpdatedAt != wantTime || got.State != wantState ||
+			got.OwnerInstanceID != wantOwner || got.ClaimToken != "" {
+			t.Fatalf("upsert epoch=%d time=%d returned %+v err=%v", in.Epoch, in.UpdatedAt, got, err)
+		}
+		var hash string
+		if err := s.db.QueryRow(`SELECT claim_token_hash FROM lane_queue WHERE ticket_id=?`, got.TicketID).Scan(&hash); err != nil || hash != tokenHash(wantToken) {
+			t.Fatalf("unexpected token hash after epoch=%d time=%d (query err=%v)", in.Epoch, in.UpdatedAt, err)
+		}
 	}
-	if got.Epoch != 2 {
-		t.Fatalf("first upsert epoch=%d want 2", got.Epoch)
-	}
+	check(base, 2, 2000, "granted", "worker-2", "token-2")
+
 	stale := base
-	stale.Epoch = 1
-	stale.UpdatedAt = 3000 // newer row timestamp, older fencing epoch
-	got, err = s.UpsertLaneTicket(ctx, stale)
-	if err != nil {
-		t.Fatal(err)
+	stale.State, stale.OwnerInstanceID, stale.ClaimToken = "completed", "worker-1", "token-1"
+	for _, snapshot := range []struct{ epoch, timestamp int64 }{{1, 3000}, {2, 1999}, {2, 2000}} {
+		stale.Epoch, stale.UpdatedAt = snapshot.epoch, snapshot.timestamp
+		check(stale, 2, 2000, "granted", "worker-2", "token-2")
 	}
-	if got.Epoch != 2 {
-		t.Fatalf("stale mirror rewound epoch to %d want 2", got.Epoch)
-	}
-	forward := base
-	forward.Epoch = 3
-	forward.UpdatedAt = 4000
-	got, err = s.UpsertLaneTicket(ctx, forward)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Epoch != 3 {
-		t.Fatalf("forward mirror epoch=%d want 3", got.Epoch)
-	}
+	newer := base
+	newer.UpdatedAt, newer.State, newer.OwnerInstanceID, newer.ClaimToken = 2001, "queued", "", ""
+	check(newer, 2, 2001, "queued", "", "token-2")
+	forward := newer
+	forward.Epoch, forward.UpdatedAt, forward.State, forward.OwnerInstanceID = 3, 1500, "granted", "worker-3"
+	check(forward, 3, 1500, "granted", "worker-3", "")
 }
 
 func TestLaneQueueConcurrentClaimsAreUnique(t *testing.T) {

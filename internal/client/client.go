@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/stickland1101/bridge/internal/proto"
+	"github.com/stickland1101/bridge/internal/telemetry"
 
 	"github.com/gorilla/websocket"
 
@@ -294,6 +295,12 @@ type Health struct {
 	LeaseExpiresAt int64  `json:"lease_expires_at,omitempty"`
 	Accelerator    string `json:"accelerator,omitempty"`
 
+	// Telemetry is the normalized executor memory telemetry parsed from the
+	// same /v1/health response. It is nil only when the response could not be
+	// parsed at all; old backends get a legacy+missing snapshot rather than
+	// an invented fresh measurement.
+	Telemetry *telemetry.Snapshot `json:"-"`
+
 	ErrText  string `json:"-"`
 	LatencyM int64  `json:"-"`
 
@@ -406,10 +413,20 @@ func (c *Client) Health(ctx context.Context) Health {
 		return Health{ErrText: text, StatusCode: resp.StatusCode, Failure: FailHTTP,
 			LatencyM: time.Since(start).Milliseconds()}
 	}
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if readErr != nil {
+		return Health{ErrText: readErr.Error(), Failure: FailDecode}
+	}
 	var h Health
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&h); err != nil {
+	if err := json.Unmarshal(raw, &h); err != nil {
 		return Health{ErrText: err.Error(), Failure: FailDecode}
 	}
+	name := strings.TrimSpace(h.Name)
+	if name == "" {
+		name = c.B.Name
+	}
+	snap, _ := telemetry.ParseHealthJSON(name, raw)
+	h.Telemetry = &snap
 	h.LatencyM = time.Since(start).Milliseconds()
 	return h
 }
@@ -804,9 +821,23 @@ func (c *Client) putTar(ctx context.Context, dest string, r io.Reader, size int6
 	return nil
 }
 
-// GetTar 下载 src 的 tar.gz。
+// GetTar 下载 src 的 tar.gz（普通工作区同步，保持跳过 .git）。
 func (c *Client) GetTar(ctx context.Context, src string) (io.ReadCloser, error) {
+	return c.getTar(ctx, src, false)
+}
+
+// GetTarWithGit 下载 src 的 tar.gz，并要求执行端连同 .git 元数据一起打包
+// （迁移隔离目录保留 clone/worktree 的 git 状态用）。旧执行端不认识该参数
+// 时仍会返回不含 .git 的旧包，调用方按原有恢复探针降级告警。
+func (c *Client) GetTarWithGit(ctx context.Context, src string) (io.ReadCloser, error) {
+	return c.getTar(ctx, src, true)
+}
+
+func (c *Client) getTar(ctx context.Context, src string, includeGit bool) (io.ReadCloser, error) {
 	u := c.B.URL + "/v1/fs/get?src=" + url.QueryEscape(src)
+	if includeGit {
+		u += "&include_git=1"
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, fmt.Errorf("new get request: %w", err)

@@ -161,13 +161,15 @@ bridge executor relay -print     # 一条 relay，指向策略目录（热加载
 1. **`listen.backend` 必须唯一**：每个执行端在控制面要一个自己的转发口；
 2. **`listen.relay` 允许相同**（甚至是必须相同）：一个 relay 进程可以挂多个
    backend，隧道入口只有一条 hostname，注册按 name 多路复用；
-3. **共用 relay 端口的策略必须用同一个 `token_file`**：一条 relay 只有一套
-   验签密钥，不同密钥的执行端需要各自的 relay 端口。
+3. **策略目录模式允许共用 relay 端口的策略使用不同 `token_file`**：relay
+   按注册名查策略取密钥（`TokenSourceFor`），enroll 新设备无需重启即可
+   加入；没有 `-policy-dir` 的静态 `-backend` 模式仍只有一套验签密钥，
+   不同 `token_file` 必须分端口。
 
-> 2026-11-22 起支持“单进程多 relay group”：不同 `token_file` 仍然需要不同的
-> `listen.relay` 端口，但不再需要不同的 relay 进程/容器。一个
-> `bridge executor relay -all` 可以同时托管 18880（agent）和 18881（colab），
-> 并允许面板按 group 启停。见 [`relay-groups.md`](relay-groups.md)。
+> 2026-11-22 起支持“单进程多 relay group”：一个 `bridge executor relay
+> -all` 可以同时托管 18880（agent）和 18881（colab），并允许面板按 group
+> 启停；策略目录新增 `listen.relay` 端口时运行期热建 group。见
+> [`relay-groups.md`](relay-groups.md)。
 
 执行端侧（colab-lab）要保证的是 **backend 名按账号唯一**：`serve -name` 就是
 relay 上的身份，两个号都叫 `colab` 时后注册的会被拒（或在 mux 上互相顶掉），
@@ -190,9 +192,10 @@ relay 用 `-policy-dir` 启动后，每次注册与每 `-policy-refresh`（默�
 
 | 策略变化 | relay 侧行为 |
 |---|---|
-| 新增一份策略 | 立刻开 `listen.backend` 端口、把 `name` 加入白名单 |
+| 新增一份策略 | 立刻开 `listen.backend` 端口、把 `name` 加入白名单；若带新 `listen.relay` 端口则热建 group |
 | 删掉一份策略 | 关端口、把该名的执行端从注册表踢掉（它的工装会按退避重连） |
 | 端口被占用 | 只跳过这一个后端并记日志，其它后端照常服务 |
+| 策略半写/坏文件 | 保留上一份可用 group/后端表，不踢在线执行端 |
 | 目录读不出来（瞬时 IO 错误） | `BackendsSource` 返回 `nil` = "这轮读不到真相源"，保持现状，**不会**误踢在线执行端 |
 
 一次性加三个号的效果：

@@ -34,6 +34,10 @@ func (c *Collector) observeLaneQueue(ctx context.Context) (*lanequeue.View, bool
 		view, err := lanequeue.ReadPreferredView(ctx, legacy, unified, 100, 0)
 		return view, true, err
 	}
+	missingPath := legacy
+	if missingPath == "" {
+		missingPath = unified
+	}
 	for _, path := range []string{legacy, unified} {
 		if path == "" {
 			continue
@@ -42,5 +46,5 @@ func (c *Collector) observeLaneQueue(ctx context.Context) (*lanequeue.View, bool
 			return nil, true, err
 		}
 	}
-	return &lanequeue.View{Missing: true}, true, nil
+	return lanequeue.MissingView(missingPath, 0), true, nil
 }

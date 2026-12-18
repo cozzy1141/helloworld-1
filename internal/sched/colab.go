@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/stickland1101/bridge/internal/client"
 	"github.com/stickland1101/bridge/internal/fslock"
 	"github.com/stickland1101/bridge/internal/logx"
 )
@@ -175,9 +176,6 @@ type ColabHealth struct {
 	CooldownUntil       int64  `json:"cooldown_until"`
 	LastError           string `json:"last_error,omitempty"`
 	UpdatedAt           int64  `json:"updated_at"`
-	// 放置前 checkout 就绪门的隔离标记。带 TTL：到期后允许放行到只读
-	// 复探（origin 可达则按 (instance,repo) 清除，仍不可达则 Renew 续期）；
-	// 未过期时保持硬隔离。CheckoutSince 是首次隔离时间，续期不改写它。
 	// InstanceID identifies which runtime instance the failure/cooldown record
 	// belongs to. Empty in legacy/in-memory fixtures; UNKNOWN on migrated old
 	// health files (ignored for concrete instances).
@@ -199,6 +197,13 @@ type ColabHealth struct {
 	// Full per-(instance,repo) quarantine set. Top-level fields mirror the
 	// most recently written entry.
 	CheckoutQuarantines []CheckoutQuarantineRecord `json:"checkout_quarantines,omitempty"`
+	// 连续内存溢出降级（PLAN §5）：实例级计数/冷却/证据与累计 OOM kill 水位。
+	OverflowFailures      int    `json:"overflow_failures,omitempty"`
+	OverflowCooldownUntil int64  `json:"overflow_cooldown_until,omitempty"`
+	OverflowLastError     string `json:"overflow_last_error,omitempty"`
+	OverflowEvidence      string `json:"overflow_evidence,omitempty"`
+	OverflowUpdatedAt     int64  `json:"overflow_updated_at,omitempty"`
+	OverflowHealthKills   uint64 `json:"overflow_health_kills,omitempty"`
 }
 
 // UnmarshalJSON also accepts common alias spellings for legacy fixtures.
@@ -247,11 +252,14 @@ func (h *ColabHealth) UnmarshalJSON(data []byte) error {
 	if h.CheckoutExpiresAt == 0 {
 		h.CheckoutExpiresAt = num("checkout_until", "quarantine_until", "expires_at")
 	}
+	if h.CheckoutNote == "" {
+		h.CheckoutNote = str("legacy_note", "note")
+	}
 	if h.CheckoutUntil == 0 {
 		h.CheckoutUntil = h.CheckoutExpiresAt
 	}
-	if h.CheckoutNote == "" {
-		h.CheckoutNote = str("legacy_note", "note")
+	if h.CheckoutExpiresAt == 0 {
+		h.CheckoutExpiresAt = h.CheckoutUntil
 	}
 	if len(h.CheckoutQuarantines) == 0 {
 		for _, k := range []string{"quarantines", "checkout_quarantine"} {
@@ -302,6 +310,7 @@ func filterHealthForInstance(h ColabHealth, instanceID string) ColabHealth {
 		h.CooldownUntil = 0
 		h.LastError = ""
 		h.LegacyNote = ""
+		clearOverflowFailure(&h, true)
 	}
 	if h.CheckoutQuarantined && !HealthMatchesInstance(h.CheckoutInstanceID, instanceID) {
 		clearTopLevelCheckoutQuarantine(&h)
@@ -420,7 +429,10 @@ func sanitizeColabHealthBackends(backends map[string]ColabHealth) bool {
 			changed = true
 		}
 		if !h.CheckoutQuarantined && len(h.CheckoutQuarantines) == 0 && h.ConsecutiveFailures == 0 && h.CooldownUntil == 0 &&
-			strings.TrimSpace(h.LastError) == "" && h.UpdatedAt == 0 {
+			strings.TrimSpace(h.LastError) == "" && h.UpdatedAt == 0 &&
+			h.OverflowFailures == 0 && h.OverflowCooldownUntil == 0 &&
+			strings.TrimSpace(h.OverflowLastError) == "" && strings.TrimSpace(h.OverflowEvidence) == "" &&
+			h.OverflowUpdatedAt == 0 && h.OverflowHealthKills == 0 {
 			if _, ok := backends[name]; ok {
 				delete(backends, name)
 				changed = true
@@ -441,12 +453,20 @@ func recordFromTopLevel(h ColabHealth) CheckoutQuarantineRecord {
 	if inst == "" && h.CheckoutKeyVersion < healthKeyVersionCurrent {
 		inst = CheckoutQuarantineInstanceUnknown
 	}
+	since := h.CheckoutSince
+	if since <= 0 {
+		since = h.UpdatedAt
+	}
+	expiresAt := h.CheckoutExpiresAt
+	if expiresAt <= 0 {
+		expiresAt = h.CheckoutUntil
+	}
 	return CheckoutQuarantineRecord{
 		Repo:       repo,
 		Reason:     h.CheckoutReason,
-		Since:      h.CheckoutSince,
+		Since:      since,
 		InstanceID: inst,
-		ExpiresAt:  checkoutQuarantineUntil(h),
+		ExpiresAt:  expiresAt,
 		Note:       h.CheckoutNote,
 	}
 }
@@ -456,10 +476,10 @@ func mirrorCheckoutQuarantine(h *ColabHealth, rec CheckoutQuarantineRecord) {
 	h.CheckoutPath = rec.Repo
 	h.CheckoutReason = rec.Reason
 	h.CheckoutSince = rec.Since
-	h.CheckoutUntil = rec.ExpiresAt
 	h.CheckoutInstanceID = rec.InstanceID
 	h.CheckoutRepo = rec.Repo
 	h.CheckoutExpiresAt = rec.ExpiresAt
+	h.CheckoutUntil = rec.ExpiresAt
 	h.CheckoutNote = rec.Note
 	h.CheckoutKeyVersion = healthKeyVersionCurrent
 }
@@ -879,6 +899,11 @@ type ColabAdmission struct {
 	MemReservedMB  int64 // 该后端在途预留的 est_mb 合计
 	MemProjectedMB int64 // 已用 + 预留合计 + 本次 est 的投影值
 	MemLimitMB     int64 // MaxMemUsedPct × MemTotal 的上限
+	// —— 连续溢出降级（PLAN §5） ——
+	OverflowState     string
+	OverflowFailures  int
+	OverflowThreshold int
+	OverflowEvidence  string
 }
 
 // normalizeLeaseKind 把租约类别归一化；空/未知返回 ""。
@@ -1074,10 +1099,13 @@ func (m *Manager) colabAdmissionMem(c Candidate, now time.Time, sessionSlots boo
 	var cooldownReason string
 	reject := func(code, reason string) ColabAdmission {
 		adm.Admitted = false
-		// Keep cooldown's rejection precedence, but only publish a thaw time
-		// if the other gates pass as well.
+		// Keep cooldown's rejection precedence, and publish the thaw whenever
+		// the reported reason is cooldown. Otherwise callers such as migration
+		// see "cooldown" text without a structured thaw and spin recheck until
+		// the whole budget is gone (attempts=0).
 		if cooldownReason != "" {
 			code, reason = WaitReasonCooldown, cooldownReason
+			adm.CooldownUntil = adm.Health.CooldownUntil
 		}
 		adm.Code = code
 		adm.Reason = reason
@@ -1205,8 +1233,40 @@ func (m *Manager) colabAdmissionMem(c Candidate, now time.Time, sessionSlots boo
 	}
 
 	instanceID := instanceIDFor(lease)
+	// 连续溢出：合并健康快照并按实例推进；先观察再判 checkout/冷却，
+	// 半开（冷却到期但尚未成功）放行探测，open 拒绝并携带结构化证据。
+	ost := OverflowStatus{State: OverflowStateNone, Threshold: 2}
+	if m.Colab != nil {
+		ost = m.ObserveOverflowHealth(c.Name, instanceID, client.Health{
+			MemAvailMB:     c.MemAvailMB,
+			MemTotalMB:     c.MemTotalMB,
+			MemOOMKills:    c.MemOOMKills,
+			PressureFull10: c.PressureFull10,
+		}, now)
+		// Observe 重载了外部写入；刷新本行快照避免旧 cooldown 挡住半开，
+		// 并重新合并真实租约上的 checkout 隔离（刷新会覆盖早先的合并）。
+		health = filterHealthForInstance(m.Colab.Health[c.Name], instanceID)
+		if lease.Backend != c.Name {
+			lh := filterHealthForInstance(m.Colab.Health[lease.Backend], instanceIDFor(lease))
+			mergeCheckoutQuarantine(&health, lh)
+			ost2 := OverflowStatusForHealth(lh, ost.Threshold, now)
+			if OverflowStateRank(ost2.State) > OverflowStateRank(ost.State) ||
+				(ost2.State == ost.State && ost2.Failures > ost.Failures) {
+				ost = ost2
+			}
+		}
+		adm.Health = health
+	}
 	if rec, blocked := ActiveCheckoutQuarantine(health, instanceID, c.Repo, now); blocked {
 		return reject(WaitReasonCheckoutNotReady, checkoutQuarantineReason(label, rec))
+	}
+	adm.OverflowState = ost.State
+	adm.OverflowFailures = ost.Failures
+	adm.OverflowThreshold = ost.Threshold
+	adm.OverflowEvidence = ost.Evidence
+	if ost.State == OverflowStateOpen {
+		adm.CooldownUntil = ost.CooldownUntil
+		return reject(WaitReasonMemoryOverflow, overflowDegradeReason(label, ost))
 	}
 
 	// A proxy row can serve a different, concrete lease. Also honor failures
@@ -1323,6 +1383,11 @@ func (s *ColabRuntimeState) NoteFailure(backend, reason string, now time.Time,
 // new failure, so an old instance cannot cool down a new one.
 func (s *ColabRuntimeState) NoteFailureFor(backend, instanceID, reason string, now time.Time,
 	threshold, baseCooldownS int) error {
+	return s.noteFailureFor(backend, instanceID, reason, now, threshold, baseCooldownS, false)
+}
+
+func (s *ColabRuntimeState) noteFailureFor(backend, instanceID, reason string, now time.Time,
+	threshold, baseCooldownS int, forceOverflow bool) error {
 	if s == nil || backend == "" || s.HealthPath == "" {
 		return nil
 	}
@@ -1333,6 +1398,7 @@ func (s *ColabRuntimeState) NoteFailureFor(backend, instanceID, reason string, n
 	if baseCooldownS <= 0 {
 		baseCooldownS = 300
 	}
+	overflow := forceOverflow || IsOverflowFailure(reason, 0, "", "")
 	err := updateJSON(s.HealthPath, &colabHealthFile{Version: 1, Backends: map[string]ColabHealth{}},
 		func(v any) error {
 			f := v.(*colabHealthFile)
@@ -1347,6 +1413,7 @@ func (s *ColabRuntimeState) NoteFailureFor(backend, instanceID, reason string, n
 				h.CooldownUntil = 0
 				h.LastError = ""
 				h.LegacyNote = ""
+				clearOverflowFailure(&h, true)
 			}
 			if instanceID != "" {
 				h.InstanceID = instanceID
@@ -1371,6 +1438,15 @@ func (s *ColabRuntimeState) NoteFailureFor(backend, instanceID, reason string, n
 					cooldown = 3600
 				}
 				h.CooldownUntil = now.Unix() + cooldown
+			}
+			if overflow {
+				ev := OverflowEvidence{Reason: reason}
+				sl := strings.ToLower(reason)
+				if strings.Contains(sl, "137") {
+					ev.ExitCode = 137
+				}
+				ev.ErrorCode = "memory_overflow"
+				applyOverflowFailure(&h, ev, 1, threshold, baseCooldownS, now)
 			}
 			f.Backends[backend] = h
 			return nil
@@ -1422,12 +1498,19 @@ func (s *ColabRuntimeState) NoteSuccessFor(backend, instanceID string) error {
 			h.CooldownUntil = 0
 			h.LastError = ""
 			h.LegacyNote = ""
+			hadOverflow := h.OverflowFailures > 0 || h.OverflowCooldownUntil > 0 || h.OverflowLastError != "" || h.OverflowEvidence != ""
+			// 成功清掉连续溢出状态，但保留累计 OOM kill 水位：否则下一次轮询
+			// 会把同一个历史 kill 再次计成新失败。半开探测成功即恢复。
+			clearOverflowFailure(&h, false)
+			if hadOverflow {
+				h.OverflowUpdatedAt = time.Now().Unix()
+			}
 			if instanceID != "" {
 				h.InstanceID = instanceID
 				h.HealthKeyVer = healthKeyVersionCurrent
 			}
 			// 隔离不能因为一次成功就消失：它只由就绪探测按 repo 清除。
-			if h.CheckoutQuarantined || len(h.CheckoutQuarantines) > 0 {
+			if h.CheckoutQuarantined || len(h.CheckoutQuarantines) > 0 || h.OverflowHealthKills > 0 {
 				f.Backends[backend] = h
 				return nil
 			}

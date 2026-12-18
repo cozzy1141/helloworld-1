@@ -67,6 +67,10 @@ var (
 type Options struct {
 	MaxFileSize int64 // 单文件上限，0 表示不限制
 
+	// IncludeGit 仅用于迁移隔离目录整包保留：默认 SkipDirs 跳过 .git，
+	// 但 clone/worktree 的 git 状态必须随目录到新租约（普通工作区同步保持默认 false）。
+	IncludeGit bool
+
 	// SkipStats 非 nil 时累计本次打包/清单构建跳过的条目数，供调用方计数日志。
 	SkipStats *SkipStats
 	// Logf 非 nil 时逐条记录被跳过的路径；nil 表示不打印（只计数）。
@@ -176,7 +180,7 @@ func walk(tw *tar.Writer, dir string, opt Options) error {
 		if err != nil || rel == "." {
 			return nil
 		}
-		if _, skip := SkipDirs[info.Name()]; skip {
+		if _, skip := SkipDirs[info.Name()]; skip && !(opt.IncludeGit && info.Name() == ".git") {
 			if info.IsDir() {
 				return filepath.SkipDir
 			}

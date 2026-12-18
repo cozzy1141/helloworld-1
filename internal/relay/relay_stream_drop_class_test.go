@@ -56,6 +56,41 @@ func TestStreamDropClassMapping(t *testing.T) {
 	}
 }
 
+// 对端能力维度：只有 FIN-capable 对端发 RST 才能判定为真异常，绝不能
+// 套用旧端 remote-rst 的 5 分钟限频把它藏掉；旧端无能力声明时 RST 仍按
+// 正常的兼容关闭噪音处理。
+func TestStreamDropClassForPeerFINCapability(t *testing.T) {
+	boom := errors.New("tunnel broken")
+	cases := []struct {
+		name      string
+		reason    tunnel.TermReason
+		muxErr    error
+		peerFIN   bool
+		wantClass string
+		wantErr   bool
+		wantSupp  bool
+	}{
+		{"legacy-rst", tunnel.TermRemoteRST, nil, false, "remote-rst", false, true},
+		{"legacy-rst-tunnel-race", tunnel.TermRemoteRST, boom, false, "remote-rst", false, true},
+		{"fin-peer-rst", tunnel.TermRemoteRST, nil, true, "remote-reset", true, false},
+		{"fin-peer-rst-tunnel-race", tunnel.TermRemoteRST, boom, true, "remote-reset", true, false},
+		{"fin-peer-normal-fin", tunnel.TermRemoteClose, nil, true, "remote-close", false, false},
+		{"fin-peer-tunnel-closed", tunnel.TermTunnelClosed, boom, true, "tunnel-closed", true, false},
+	}
+	for _, tc := range cases {
+		class, err := streamDropClassForPeer(tc.reason, tc.muxErr, tc.peerFIN)
+		if class != tc.wantClass {
+			t.Errorf("%s: class=%q want %q", tc.name, class, tc.wantClass)
+		}
+		if (err != nil) != tc.wantErr {
+			t.Errorf("%s: err=%v wantErr=%v", tc.name, err, tc.wantErr)
+		}
+		if got := streamDropSuppressible(class); got != tc.wantSupp {
+			t.Errorf("%s: suppressible=%v want %v", tc.name, got, tc.wantSupp)
+		}
+	}
+}
+
 // local-overflow 逐条可见，绝不进 remote-rst 的限频窗口（回归：过去
 // err=nil 一律抑制，慢消费者打爆窗口的真故障 5 分钟只留一行）。
 func TestStreamDropLocalOverflowNeverSuppressed(t *testing.T) {
