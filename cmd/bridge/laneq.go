@@ -99,6 +99,7 @@ func cmdLaneq(args []string) {
 
 	interval := fs.Duration("interval", 3*time.Second, "serve: 派发 tick 间隔")
 	once := fs.Bool("once", false, "serve: 只跑一个 tick 后退出")
+	healthListen := fs.String("health-listen", strings.TrimSpace(envOr("BRIDGE_LANE_HEALTH_LISTEN", "")), "serve: 常驻 /healthz 监听地址（必须 loopback；空=关闭；-once 不监听）")
 	dispatchURL := fs.String("dispatch-url", strings.TrimSpace(os.Getenv("BRIDGE_LANE_DISPATCH_URL")), "serve: HTTP 派发端点（默认读 BRIDGE_LANE_DISPATCH_URL）")
 	tokenEnv := fs.String("dispatch-token-env", "BRIDGE_LANE_DISPATCH_TOKEN", "serve: 存放 Bearer token 的环境变量名")
 	dispatchTimeout := fs.Duration("dispatch-timeout", 15*time.Second, "serve: 单次派发 HTTP 超时")
@@ -165,7 +166,7 @@ func cmdLaneq(args []string) {
 	case "resume":
 		laneqPause(rest, *dbPath, *ledgerPath, *maxDepth, *unifiedDB, *resumeReason, false, *jsonOut)
 	case "serve":
-		laneqServe(*dbPath, *ledgerPath, *maxDepth, *maxBacktestDepth, *maxAttempts, *unifiedDB, *interval, *once,
+		laneqServe(*dbPath, *ledgerPath, *maxDepth, *maxBacktestDepth, *maxAttempts, *unifiedDB, *interval, *once, *healthListen,
 			*dispatchURL, *tokenEnv, *dispatchTimeout, *grantLease, *dispatchedTTL,
 			*retryBackoff, *maxBatch, *configPath, *jsonOut, *quiet,
 			*inboxRoot, *inboxWatermark, *inboxDebounce,
@@ -491,12 +492,19 @@ func laneqPause(rest []string, dbPath, ledgerPath string, maxDepth int, unifiedD
 	fmt.Printf("%s: paused=%v reason=%s\n", action, state.Paused, dashOr(state.Reason))
 }
 
-func laneqServe(dbPath, ledgerPath string, maxDepth, maxBacktestDepth, maxAttempts int, unifiedDB string, interval time.Duration, once bool,
+func laneqServe(dbPath, ledgerPath string, maxDepth, maxBacktestDepth, maxAttempts int, unifiedDB string, interval time.Duration, once bool, healthListen string,
 	dispatchURL, tokenEnv string, dispatchTimeout, grantLease, dispatchedTTL, retryBackoff time.Duration,
 	maxBatch int, configPath string, jsonOut, quiet bool,
 	inboxRoot, inboxWatermark string, inboxDebounce time.Duration,
 	settleEnabled bool, settleCfg lanequeue.SettleConfig) {
 	logf := laneqLogf(quiet)
+	healthListen = strings.TrimSpace(healthListen)
+	if healthListen != "" {
+		if err := validateLaneqHealthListen(healthListen); err != nil {
+			fmt.Fprintf(os.Stderr, "bridge laneq serve: %v\n", err)
+			os.Exit(2)
+		}
+	}
 	// Fail closed before touching SQLite: a rejected dispatch endpoint must
 	// not create the DB/WAL/lock files as a side effect.
 	disp := lanequeue.NewHTTPDispatcher(lanequeue.HTTPConfig{
@@ -589,6 +597,14 @@ func laneqServe(dbPath, ledgerPath string, maxDepth, maxBacktestDepth, maxAttemp
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if healthListen != "" {
+		healthStop, err := attachLaneqHealth(healthListen, interval, store, engine, quiet, logf)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "bridge laneq serve: health listener %s: %v\n", healthListen, err)
+			os.Exit(1)
+		}
+		defer healthStop()
+	}
 	if u := laneqUnifiedWritePath(unifiedDB); u != "" {
 		go runLedgerScanLoop(ctx, u, inboxRoot, interval, logf)
 	}

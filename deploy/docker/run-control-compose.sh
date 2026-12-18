@@ -41,6 +41,21 @@ CONTROL_IMAGE=$(sed -n 's/^[[:space:]]*BRIDGE_CONTROL_IMAGE=//p' "$ENV_FILE" | t
 CONTROL_IMAGE="${CONTROL_IMAGE:-bridge-control:local}"
 CONTROL_VERSION=$(sed -n 's/^[[:space:]]*BRIDGE_VERSION=//p' "$ENV_FILE" | tail -1)
 CONTROL_VERSION="${CONTROL_VERSION:-dev}"
+# laneq owner 仅在 0600 laneq.env 已就绪时随全栈启动（默认 prod 无该文件则
+# 保持既有行为；文件存在但权限不安全时在停旧服务前 fail-closed）。
+LANEQ_ENV_FILE=/home/collin/.config/bridge/laneq.env
+LANEQ_COMPOSE_ARGS=()
+if [ -e "$LANEQ_ENV_FILE" ]; then
+  if [ ! -f "$LANEQ_ENV_FILE" ] || [ ! -r "$LANEQ_ENV_FILE" ]; then
+    log "ERROR: laneq env-file 不是可读普通文件: $LANEQ_ENV_FILE；未停止旧服务" >&2
+    exit 2
+  fi
+  LANEQ_MODE=$(stat -c '%a' "$LANEQ_ENV_FILE" 2>/dev/null || true)
+  case "$LANEQ_MODE" in
+    600|400) LANEQ_COMPOSE_ARGS=(--profile laneq) ;;
+    *) log "ERROR: laneq env-file 权限必须是 0600/0400（当前 ${LANEQ_MODE:-unknown}）: $LANEQ_ENV_FILE；未停止旧服务" >&2; exit 2 ;;
+  esac
+fi
 
 # 先确认仓内 override 源文件、Compose bind 与 BLOCKED_TOOLS，再动现有服务。
 log "=== 0a. mcp-relay override 静态校验（破坏性步骤之前）==="
@@ -92,7 +107,7 @@ log "=== 3. 构建镜像并启动（--env-file $ENV_FILE）==="
 $SUDO docker build -f deploy/docker/Dockerfile --target control \
   --build-arg VERSION="$CONTROL_VERSION" \
   -t "$CONTROL_IMAGE" .
-$SUDO docker compose -f deploy/docker/compose.control.yml --env-file "$ENV_FILE" up -d
+$SUDO docker compose -f deploy/docker/compose.control.yml --env-file "$ENV_FILE" "${LANEQ_COMPOSE_ARGS[@]}" up -d
 
 log "=== 4. 自检 ==="
 sleep 10
@@ -104,6 +119,10 @@ for p in 18990 18995 18771 8765 8767 18881 19002; do
 done
 curl -fsS http://127.0.0.1:18995/healthz >/dev/null 2>&1 && log "  mcp-bridge /healthz OK" || log "  mcp-bridge /healthz FAIL"
 curl -fsS http://127.0.0.1:18881/v1/health >/dev/null 2>&1 && log "  relay 18881 /v1/health OK" || log "  relay 18881 /v1/health FAIL"
+if [ "${#LANEQ_COMPOSE_ARGS[@]}" -gt 0 ]; then
+  curl -fsS http://127.0.0.1:8790/healthz >/dev/null 2>&1 && log "  laneq serve 8790 /healthz OK" || log "  laneq serve 8790 /healthz FAIL"
+  curl -fsS http://127.0.0.1:8791/healthz >/dev/null 2>&1 && log "  laneq sink 8791 /healthz OK" || log "  laneq sink 8791 /healthz FAIL"
+fi
 log "=== 5. mcp-relay override 固化校验（失败即整脚本失败）==="
 $SUDO python3 deploy/check_mcp_relay_override.py --live || {
   log "ERROR: mcp-relay override --live 校验失败；检查只读 bind、工具表与 BLOCKED_TOOLS，请按 README 重建后重试"

@@ -27,6 +27,7 @@ executor-link 承担，不再复活旧转发。relay 和 dash 已经在 Docker �
 | ui-proxy | `bridge ui-proxy` | 18771 | 入口先等 codeg 3080 就绪 |
 | executor-link | `bridge executor-link run` | — | 配置驱动 tunnel/path-mirror；无目标空转健康，单目标隔离；见 `deploy/executor-link.example.yaml` |
 | a2a-server | `a2a-server`（A2A v1.0） | 18993 | 强制 bearer 文件 + 镜像内 ACP adapter；见下节 |
+| laneq-owner（profile `laneq`） | `entrypoint-laneq-owner.sh`：`bridge laneq sink`（shadow）+ `bridge laneq serve` | 127.0.0.1:8791 / 127.0.0.1:8790 | 默认不启动；需宿主 0600 `/home/collin/.config/bridge/laneq.env`（`BRIDGE_LANE_DISPATCH_TOKEN`）；loopback-only、默认 shadow，real 需 `BRIDGE_LANE_ALLOW_REAL=1` + `CODEG_TOKEN`；见 `scripts/laneq-deploy-owner-smoke.sh` |
 
 共同点：`network_mode: host`（沿用原端口，外部零改动）、`restart: unless-stopped`、
 `user: "1000:1000"`（与宿主 volume 属主一致）、`read_only: true`、
@@ -72,6 +73,39 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18993/.well-known/agen
 curl -fsS -H "Authorization: Bearer $(cat ~/.local/state/bridge/a2a/bearer-token)" \
   http://127.0.0.1:18993/.well-known/agent-card.json         # 200 + bridge-bearer
 ```
+
+## laneq-owner canary 启用/回滚（profile `laneq`）
+
+默认 `docker compose ... up -d` 不会启动 `laneq-owner`；opt-in 步骤如下：
+
+```bash
+# 宿主生成 0600 env 文件（值不进 git/argv/日志）
+umask 077
+python3 -c 'import secrets; print("BRIDGE_LANE_DISPATCH_TOKEN=" + secrets.token_urlsafe(32))' \
+  > /home/collin/.config/bridge/laneq.env
+printf '%s\n' 'BRIDGE_LANE_SINK_MODE=shadow' >> /home/collin/.config/bridge/laneq.env
+chmod 0600 /home/collin/.config/bridge/laneq.env
+
+# 只启动 laneq canary（默认 shadow 记账；不触碰生产 codeg 设置）
+sudo docker compose -f deploy/docker/compose.control.yml --env-file deploy/docker/control.env \
+  --profile laneq up -d laneq-owner
+curl -fsS http://127.0.0.1:8790/healthz
+curl -fsS http://127.0.0.1:8791/healthz
+```
+
+`run-control-compose.sh` 在检测到 0600/0400 的 `laneq.env` 时也会自动带
+`--profile laneq` 全栈启动；不能启用时保持文件不存在即可。回滚：
+
+```bash
+sudo docker compose -f deploy/docker/compose.control.yml --env-file deploy/docker/control.env \
+  --profile laneq stop laneq-owner
+# 彻底移除并回到无 owner/shadow 记账状态：
+sudo docker compose -f deploy/docker/compose.control.yml --env-file deploy/docker/control.env \
+  --profile laneq down --remove-orphans laneq-owner
+```
+
+`laneq serve` 的 pause/resume 仍走 `bridge laneq pause|resume`（队列 DB 卷内），
+pause 时只停新派发且 sink 保持 loopback 健康；真实派发不在默认 canary 范围。
 
 ## 两个不能踩的坑
 

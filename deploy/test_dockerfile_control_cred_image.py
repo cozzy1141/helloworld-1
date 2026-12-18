@@ -227,10 +227,11 @@ def _compose_errors(text):
         if key in block:
             errors.append("cred-broker service must not set %s (default off is "
                           "a config decision, not a compose env)" % key)
-    # Only the two credential services are profiled, so every other service
-    # keeps its existing default `up -d` behaviour byte-for-byte.
+    # Only the two credential services and the opt-in laneq owner are
+    # profiled, so every other service keeps its existing default `up -d`
+    # behaviour byte-for-byte.
     for name in re.findall(r"(?m)^  ([a-z][a-z0-9-]+):\s*$", text):
-        if name in ("cred-broker", "cred-lease"):
+        if name in ("cred-broker", "cred-lease", "laneq-owner"):
             continue
         if "profiles:" in _service_block(text, name):
             errors.append("existing service %r gained a profile" % name)

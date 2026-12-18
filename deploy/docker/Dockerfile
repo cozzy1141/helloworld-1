@@ -285,7 +285,7 @@ HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
 ENTRYPOINT ["/usr/local/bin/entrypoint-a2a-server.sh"]
 
 # ---------- 控制面：胶水层 ----------
-# 一个镜像供 compose.control.yml 的 9 个 service 共用，只换 command/entrypoint。
+# 一个镜像供 compose.control.yml 的常驻 service 与 profile 服务共用，只换 command/entrypoint。
 #   docker build --target control -t bridge-control:local -f deploy/docker/Dockerfile .
 # 与 relay/executor 两个 target 的区别：
 # - 多了 python3（codeg-mcp-relay、claude-transcript-sync 都是 Python 脚本）、
@@ -309,7 +309,7 @@ FROM alpine:3.22 AS control
 ARG VERSION=dev
 LABEL org.opencontainers.image.title="bridge-control" \
       org.opencontainers.image.version="${VERSION}" \
-      org.opencontainers.image.description="bridge control-plane glue: relay, dash, mcp-relay, executor-link, transcript-sync"
+      org.opencontainers.image.description="bridge control-plane glue: relay, dash, mcp-relay, executor-link, transcript-sync, laneq-owner"
 
 RUN apk add --no-cache ca-certificates tzdata bash git python3 py3-yaml rsync openssh-client curl wget procps nodejs npm \
     && mkdir -p /home/bridge \
@@ -366,13 +366,15 @@ COPY deploy/docker/entrypoint-ui-proxy.sh /usr/local/bin/entrypoint-ui-proxy.sh
 COPY deploy/docker/entrypoint-dash-tasks.sh /usr/local/bin/entrypoint-dash-tasks.sh
 COPY deploy/docker/entrypoint-executor-link.sh /usr/local/bin/entrypoint-executor-link.sh
 COPY deploy/docker/entrypoint-a2a-server.sh /usr/local/bin/entrypoint-a2a-server.sh
+COPY deploy/docker/entrypoint-laneq-owner.sh /usr/local/bin/entrypoint-laneq-owner.sh
 COPY deploy/docker/healthcheck-relay.sh /usr/local/bin/healthcheck
+COPY deploy/docker/healthcheck-laneq.sh /usr/local/bin/healthcheck-laneq
 COPY deploy/docker/healthcheck-tcp.sh /usr/local/bin/healthcheck-tcp
 RUN chmod 0755 /usr/local/bin/bridge /usr/local/bin/a2a-server /usr/local/bin/codeg-mcp-relay \
         /usr/local/bin/codeg-mcp-workspace /usr/local/bin/claude-transcript-sync /usr/local/bin/entrypoint-ui-proxy.sh \
         /usr/local/bin/entrypoint-dash-tasks.sh /usr/local/bin/entrypoint-executor-link.sh \
-        /usr/local/bin/entrypoint-a2a-server.sh \
-        /usr/local/bin/healthcheck /usr/local/bin/healthcheck-tcp \
+        /usr/local/bin/entrypoint-a2a-server.sh /usr/local/bin/entrypoint-laneq-owner.sh \
+        /usr/local/bin/healthcheck /usr/local/bin/healthcheck-tcp /usr/local/bin/healthcheck-laneq \
         /usr/local/bin/cred-key /usr/local/bin/cred-broker /usr/local/bin/cred-lease \
         /usr/local/bin/acp-remote \
     && chmod -R a+rX /opt/bridge/acp-bun \
