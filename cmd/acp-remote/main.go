@@ -2708,6 +2708,19 @@ func runAcp(f *acpFlags) (code int, fatalMsg string) {
 			rejected = rejected + "; " + dropped
 		}
 	}
+	// LANE-SESSION-SUSPEND-NOALT-DONE：挂起会话数达到阈值时，新派发排队等待
+	// （延迟绑定握手），不再继续拉起新远端会话，避免 13+ 挂起进程把内存吃满。
+	if !deferQueue && dispatchDeferEnabled() && suspendCapReached() {
+		deferQueue = true
+		detail := fmt.Sprintf("挂起会话达到阈值（suspended=%d cap=%d），新派发排队等待", liveSuspendedCount(), suspendMaxSessions())
+		if rejected == "" {
+			rejected = detail
+		} else {
+			rejected = rejected + "; " + detail
+		}
+		fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s DISPATCH-SUSPEND-CAP-QUEUE suspended=%d cap=%d\n",
+			cfg.trace, liveSuspendedCount(), suspendMaxSessions())
+	}
 	// 先建好与 codeg 的字节流管道，再进连接期排队：排队期间 codeg 仍然
 	// 保持连接（不退出、不报 Initialize 失败），租约一到就继续建会话。
 	r := newAcpRunner(f, cfg, mgr, envPairs, time.Time{}, targets)

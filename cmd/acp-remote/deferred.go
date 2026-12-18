@@ -419,7 +419,55 @@ func (r *acpRunner) runQueuedDispatch(initial []preflight.Target, rejected strin
 //
 // 线上走 waitForTargets（与 -wait 完全同一套语义，含 BRIDGE_DISPATCH_RECHECK
 // 周期再准入）；测试注入 admitFn 时走同一节奏的本地轮询。
+// gateSuspendCap 在挂起会话数达到阈值时阻止新派发继续绑定/拉起新远端会话：
+// 在排队预算内按 dispatchRecheck 周期等待挂起数回落；返回 true 表示结束时
+// 仍处于超阈值/上下文已取消（调用方应按排队耗尽/取消收场）。
+func (r *acpRunner) gateSuspendCap(deadline time.Time) bool {
+	if !suspendCapReached() {
+		return false
+	}
+	queued := false
+	for suspendCapReached() {
+		if r.ctx != nil && r.ctx.Err() != nil {
+			return true
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return true
+		}
+		if !queued {
+			queued = true
+			r.logf("DISPATCH-SUSPEND-CAP-QUEUE trace=%s suspended=%d cap=%d",
+				r.cfg.trace, liveSuspendedCount(), suspendMaxSessions())
+		}
+		wait := dispatchRecheck()
+		if wait > remaining {
+			wait = remaining
+		}
+		if wait <= 0 {
+			return true
+		}
+		if r.ctx != nil {
+			select {
+			case <-time.After(wait):
+			case <-r.ctx.Done():
+				return true
+			}
+		} else {
+			time.Sleep(wait)
+		}
+	}
+	if queued {
+		r.logf("DISPATCH-SUSPEND-CAP-RESUME trace=%s suspended=%d cap=%d",
+			r.cfg.trace, liveSuspendedCount(), suspendMaxSessions())
+	}
+	return false
+}
+
 func (r *acpRunner) awaitAdmission(deadline time.Time, targets []preflight.Target, rejected string) (time.Time, []preflight.Target, string) {
+	if r.gateSuspendCap(deadline) && !time.Now().Before(deadline) {
+		return time.Time{}, nil, rejected
+	}
 	if len(targets) > 0 {
 		return time.Time{}, targets, rejected
 	}
