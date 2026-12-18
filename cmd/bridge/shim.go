@@ -74,6 +74,10 @@ type shimRun struct {
 	remoteOK   bool
 	estRemote  int64
 	resumed    bool
+	// piCredEnv 是本次 pi 配置同步从 cred:// 引用解出的环境变量（值只经
+	// 0600 远端 env 文件注入子进程，不落配置、不进 argv、不进日志）。
+	piCredEnv []string
+	piCredErr error
 }
 
 // stripShimDashDash 去掉可选的 "--" 分隔符（`shim -- --mode rpc` 写法）。
@@ -563,9 +567,21 @@ func (r *shimRun) prepareBackend(c *client.Client, b client.Backend) (client.Hea
 			}
 		}
 	}
+	r.piCredErr = nil
 	if r.cfg.SyncPiAuth && sched.Class(r.agent) == "pi" {
 		r.logf.Printf("AUTH-DIR backend=%s child_home=%q agent_dir=%s sessions=%s", b.Name, h.ChildHome, agentDir, sessionsDir)
-		piauth.Sync(r.ctx, c, agentDir, r.logf.Printf)
+		env, err := piauth.SyncWithLookup(r.ctx, c, agentDir, nil, r.logf.Printf)
+		if err != nil {
+			r.piCredErr = err
+			r.logf.Printf("CRED-PI-REF-REFUSE trace=%s err=%v", r.traceID, err)
+			return h, sessionsDir, false
+		}
+		r.piCredEnv = env
+		if len(env) > 0 {
+			r.logf.Printf("CRED-PI-REF-INJECT trace=%s refs=%d", r.traceID, len(env))
+		}
+	} else {
+		r.piCredEnv = nil
 	}
 	// 会话专属 TMPDIR：建在 sessions 根下，与其他 lane 的 /tmp 隔离。
 	// 创建失败只记日志、不阻塞会话（wrapper 里也有兜底 mkdir）。
@@ -597,7 +613,7 @@ func (r *shimRun) buildRemoteArgv(c *client.Client, sessionsDir string) ([]strin
 }
 
 // runRemoteSession 向一个后端转发完整会话并等待结束。
-func (r *shimRun) runRemoteSession(b client.Backend, c *client.Client, argv []string, sessionRemotePath string, sessionsDir string, h client.Health, start time.Time) sessionclient.Result {
+func (r *shimRun) runRemoteSession(b client.Backend, c *client.Client, argv []string, sessionRemotePath string, sessionsDir string, credEnvPath string, h client.Health, start time.Time) sessionclient.Result {
 	// 是否走可恢复会话由执行端说了算（health.session_resume：它配置了 detach 宽限期）。
 	// BRIDGE_SHIM_RESUME=0 可强制退回直通模式。
 	resume := h.SessionResume && envOr("BRIDGE_SHIM_RESUME", "1") != "0"
@@ -605,7 +621,7 @@ func (r *shimRun) runRemoteSession(b client.Backend, c *client.Client, argv []st
 	// （典型的 UNABLE_TO_GET_ISSUER_CERT_LOCALLY）。执行端的 fs API 只能看
 	// workspace，不能 stat /etc/ssl，因此改用远端 /bin/sh 自选系统 CA；同时把
 	// 控制面 shim 已有的 Node 资源参数带过去，避免远端默认值把内存调优吃掉。
-	dialArgv := remoteEnvArgv(argv, sessionsDir)
+	dialArgv := remoteEnvArgvWithEnv(argv, sessionsDir, credEnvPath)
 	if strings.EqualFold(h.OS, "windows") {
 		// Windows 端点没有 POSIX sh，不能套 /bin/sh -c 的 env 包装；
 		// 服务端 buildEnvHome 已继承 PATH/PATHEXT 并写入 HOME/PI_* 目录。
@@ -716,12 +732,64 @@ func (r *shimRun) tryBackend(b client.Backend) (int, bool) {
 	c := client.New(b)
 	h, sessionsDir, ok := r.prepareBackend(c, b)
 	if !ok {
+		if r.piCredErr != nil {
+			// cred:// 解析/审计失败必须 fail-closed：不换后端、不回退本地。
+			r.logf.Printf("CRED-PI-REF-FAIL trace=%s backend=%s err=%v", r.traceID, b.Name, r.piCredErr)
+			r.logf.event(sessionlog.KindEnd, b.Name, "pi cred ref: "+r.piCredErr.Error(), 1, true)
+			return 1, true
+		}
 		return 0, false
 	}
+	envPath, cleanup, uerr := r.uploadPiCredEnv(c, sessionsDir)
+	if uerr != nil {
+		r.logf.Printf("CRED-PI-REF-ENV-ERR trace=%s backend=%s err=%v", r.traceID, b.Name, uerr)
+		r.logf.event(sessionlog.KindEnd, b.Name, "pi cred env: "+uerr.Error(), 1, true)
+		return 1, true
+	}
+	defer cleanup()
 	start := time.Now()
 	argv, sessionRemotePath := r.buildRemoteArgv(c, sessionsDir)
-	res := r.runRemoteSession(b, c, argv, sessionRemotePath, sessionsDir, h, start)
+	res := r.runRemoteSession(b, c, argv, sessionRemotePath, sessionsDir, envPath, h, start)
 	return r.finishRemoteSession(b, c, res, sessionRemotePath, start)
+}
+
+// uploadPiCredEnv writes the resolved cred:// env pairs to a transient 0600
+// file on the executor and returns a cleanup hook. The remote wrapper sources
+// and deletes it before exec, so the secret never lands in config files, argv,
+// or logs; the explicit chmod is required because old executors ignore tar
+// entry modes on unpack.
+func (r *shimRun) uploadPiCredEnv(c *client.Client, sessionsDir string) (string, func(), error) {
+	noop := func() {}
+	if len(r.piCredEnv) == 0 {
+		return "", noop, nil
+	}
+	payload, err := piauth.RenderEnvFile(r.piCredEnv)
+	if err != nil {
+		return "", noop, err
+	}
+	dir := strings.TrimRight(sessionsDir, "/")
+	if dir == "" {
+		dir = "/tmp"
+	}
+	name := fmt.Sprintf(".bridge-pi-cred-%d-%d.env", os.Getpid(), time.Now().UnixNano())
+	if err := c.PutFile(r.ctx, dir, name, payload, 0o600); err != nil {
+		return "", noop, fmt.Errorf("写入远端 cred env 文件: %w", err)
+	}
+	path := dir + "/" + name
+	cleanup := func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, _ = c.Exec(ctx, client.ExecReq{Argv: []string{"/bin/rm", "-f", path}, Cwd: "/tmp", TimeoutS: 10}, nil)
+	}
+	code, cerr := c.Exec(r.ctx, client.ExecReq{Argv: []string{"/bin/chmod", "0600", path}, Cwd: "/tmp", TimeoutS: 10}, nil)
+	if cerr != nil || code != 0 {
+		cleanup()
+		if cerr != nil {
+			return "", noop, fmt.Errorf("收紧远端 cred env 文件权限: %w", cerr)
+		}
+		return "", noop, fmt.Errorf("收紧远端 cred env 文件权限: chmod exit=%d", code)
+	}
+	return path, cleanup, nil
 }
 
 // sessionSync 是 prepareSession 的结论。
@@ -1213,7 +1281,27 @@ const caShellScript = `for f in /etc/ssl/certs/ca-certificates.crt /etc/ssl/cert
 // 值（控制面进程环境，运维可控；sessionsDir 来自 health）一律经 shSingleQuote
 // 转义；其余 argv 原样追加在 "sh" 之后，不进脚本正文。调用方禁止往脚本里拼用户输入。
 func remoteEnvArgv(argv []string, sessionsDir string) []string {
+	return remoteEnvArgvWithEnv(argv, sessionsDir, "")
+}
+
+// remoteEnvArgvWithEnv is remoteEnvArgv plus an optional transient env file
+// sourced and deleted before exec. envPath is a path, not a secret; all
+// dynamic values go through shSingleQuote. The file contains the resolved
+// cred:// provider keys and is only readable by the lane user (0600).
+func remoteEnvArgvWithEnv(argv []string, sessionsDir string, envPath string) []string {
 	var script strings.Builder
+	if envPath != "" {
+		q := shSingleQuote(envPath)
+		script.WriteString("if [ -f ")
+		script.WriteString(q)
+		script.WriteString(" ]; then set -a; . ")
+		script.WriteString(q)
+		script.WriteString(" || { rm -f ")
+		script.WriteString(q)
+		script.WriteString("; exit 1; }; set +a; rm -f ")
+		script.WriteString(q)
+		script.WriteString("; fi; ")
+	}
 	for _, k := range []string{"NODE_OPTIONS", "UV_THREADPOOL_SIZE"} {
 		if v := os.Getenv(k); v != "" {
 			script.WriteString("export ")

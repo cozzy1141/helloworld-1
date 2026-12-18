@@ -728,13 +728,15 @@ func (r *acpRunner) prepareMigrationLease(ctx context.Context, target preflight.
 	if err := r.forcePushWorkspace(ctx, c); err != nil {
 		return c, nil, "", fmt.Errorf("workspace push: %w", err)
 	}
-	if r.cfg.rt != nil && r.cfg.rt.Config().SyncPiAuth && sched.Class(r.cfg.agent) == "pi" {
-		piauth.SyncAll(ctx, c, piauth.RemoteAgentDir(target.Health), "", r.logf)
+	piCredEnv, piCredErr := r.syncPiCredRefs(ctx, c, target.Health)
+	if piCredErr != nil {
+		return c, nil, "", fmt.Errorf("pi_cred_ref_failed: %w", piCredErr)
 	}
+	r.piCredEnv = piCredEnv
 	if errCode, err := r.refreshBeforeDispatch(ctx, c, &target); err != nil {
 		return c, nil, "", fmt.Errorf("%s: %w", errCode, err)
 	}
-	envPairs := r.envPairsForSessionTmp(ctx, c, target.Health)
+	envPairs := piauth.MergeEnvPairs(r.envPairsForSessionTmp(ctx, c, target.Health), piCredEnv)
 	// Stage4: a migration is a new lease, so it needs its own capability
 	// bound to that lease. Do not replace the active handle until the new env
 	// file is uploaded: a failed attempt must leave the serving lease's
