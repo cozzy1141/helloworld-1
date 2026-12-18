@@ -476,10 +476,15 @@ def write_json(path: Path, data: dict) -> None:
 
 def execute_rollback(args, run_dir: Path, request: dict, redactor: Redactor) -> dict:
     start = time.monotonic()
+    dry_run = bool(getattr(args, "rollback_dry_run", False))
     request_path = run_dir / "rollback-request.json"
     write_json(request_path, request)
     manifest = args.rollback_manifest or os.environ.get("DEPLOY_CANARY_ROLLBACK_MANIFEST", "")
     script = Path(args.sync_script)
+    rollback_env = {
+        "DEPLOY_CANARY_ROLLBACK_REQUEST": str(request_path),
+        "DEPLOY_CANARY_ROLLBACK_DRY_RUN": "1" if dry_run else "0",
+    }
     if args.rollback_cmd:
         cmd = args.rollback_cmd
         if "{request}" in cmd:
@@ -489,35 +494,44 @@ def execute_rollback(args, run_dir: Path, request: dict, redactor: Redactor) -> 
         label = redactor.reason(Path(args.rollback_cmd.split()[0]).name) or "rollback-cmd"
         code, out, err, timed_out, dur = run_command(
             cmd, args.rollback_timeout, redactor,
-            env_extra={"DEPLOY_CANARY_ROLLBACK_REQUEST": str(request_path)},
+            env_extra=rollback_env,
         )
     else:
         if not manifest:
-            return {"attempted": True, "ok": False, "command": "sync-acp-remote-rollback", "reason":
+            return {"attempted": True, "ok": False, "dry_run": dry_run,
+                    "command": "sync-acp-remote-rollback", "reason":
                     "rollback manifest not configured (--rollback-manifest/DEPLOY_CANARY_ROLLBACK_MANIFEST)",
                     "duration_ms": int((time.monotonic() - start) * 1000)}
         if not script.is_file():
-            return {"attempted": True, "ok": False, "command": "sync-acp-remote-rollback",
+            return {"attempted": True, "ok": False, "dry_run": dry_run,
+                    "command": "sync-acp-remote-rollback",
                     "manifest": manifest,
                     "reason": f"rollback dependency missing: {SYNC_ROLLBACK_SCRIPT} "
                               "(origin/fix/deploy-acpbin-sync-20261217@2547eb6)",
                     "duration_ms": int((time.monotonic() - start) * 1000)}
-        cmd = " ".join([
+        argv = [
             shlex.quote(sys.executable), shlex.quote(str(script)),
             "--rollback", shlex.quote(manifest), "--docker", shlex.quote(args.docker),
-        ])
+        ]
+        if dry_run:
+            argv.append("--dry-run")
+        cmd = " ".join(argv)
         label = "sync-acp-remote-rollback"
         code, out, err, timed_out, dur = run_command(
             cmd, args.rollback_timeout, redactor,
-            env_extra={"DEPLOY_CANARY_ROLLBACK_REQUEST": str(request_path)},
+            env_extra=rollback_env,
         )
     duration = int((time.monotonic() - start) * 1000)
     if timed_out:
-        return {"attempted": True, "ok": False, "command": label, "exit_code": code,
+        return {"attempted": True, "ok": False, "dry_run": dry_run,
+                "command": label, "exit_code": code,
                 "reason": f"rollback timed out after {args.rollback_timeout:g}s",
                 "duration_ms": duration, "manifest": manifest}
     reason = "rollback ok" if code == 0 else f"rollback exit={code}: {redactor.reason(err or out)}"
-    rec = {"attempted": True, "ok": code == 0, "command": label, "exit_code": code,
+    if dry_run and code == 0:
+        reason = "rollback dry-run ok"
+    rec = {"attempted": True, "ok": code == 0, "dry_run": dry_run,
+           "command": label, "exit_code": code,
            "reason": reason, "duration_ms": duration}
     if manifest:
         rec["manifest"] = manifest
@@ -664,6 +678,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--sync-script", default=SYNC_ROLLBACK_SCRIPT)
     p.add_argument("--docker", default=os.environ.get("DEPLOY_CANARY_DOCKER", "docker"))
     p.add_argument("--rollback-cmd", default=os.environ.get("DEPLOY_CANARY_ROLLBACK_CMD", ""))
+    p.add_argument("--rollback-dry-run", action="store_true",
+                   default=os.environ.get("DEPLOY_CANARY_ROLLBACK_DRY_RUN", "").strip().lower()
+                   in ("1", "true", "yes", "on"),
+                   help="preflight rollback manifest/backups/image IDs only; do not restore files or tags")
     p.add_argument("--rollback-timeout", type=float, default=120.0)
     p.add_argument("--alarm-cmd", default=os.environ.get("DEPLOY_CANARY_ALARM_CMD", ""))
     p.add_argument("--alarm-timeout", type=float, default=10.0)
@@ -746,10 +764,11 @@ def main(argv: list[str] | None = None) -> int:
             "failed_checks": failed, "checks": checks,
             "action": "rollback control image tag + whole acp-remote cache binary set",
             "manifest": args.rollback_manifest,
+            "dry_run": bool(args.rollback_dry_run),
         }
         rollback = execute_rollback(args, run_dir, request, redactor)
         print(f"[deploy-canary] ROLLBACK attempted={rollback['attempted']} ok={rollback['ok']} "
-              f"{rollback.get('reason', '')}", file=sys.stderr)
+              f"dry_run={rollback.get('dry_run', False)} {rollback.get('reason', '')}", file=sys.stderr)
         alarm_payload = {
             "kind": "deploy-canary-fail", "run_id": run_id,
             "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
