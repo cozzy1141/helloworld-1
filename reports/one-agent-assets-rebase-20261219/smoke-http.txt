@@ -1,0 +1,132 @@
+server=http://127.0.0.1:34439 public=/work/oa-assets-rebase-20261219-01a28a80/public
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /index.html HTTP/1.1" 200 -
+GET /index.html -> 200 bytes=3249
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /logs.html HTTP/1.1" 200 -
+GET /logs.html -> 200 bytes=4550
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/index-7282b95bd7.css HTTP/1.1" 200 -
+GET /assets/index-7282b95bd7.css -> 200 bytes=55584
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/pi-log-viewer.js HTTP/1.1" 200 -
+GET /assets/pi-log-viewer.js -> 200 bytes=4900
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/pi-logger-c5fd8d090d.js HTTP/1.1" 200 -
+GET /assets/pi-logger-c5fd8d090d.js -> 200 bytes=7778
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/wave3-app-DqWKKpuX.js HTTP/1.1" 200 -
+GET /assets/wave3-app-DqWKKpuX.js -> 200 bytes=6726971
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /favicon.1e6bda1f.ico HTTP/1.1" 200 -
+GET /favicon.1e6bda1f.ico -> 200 bytes=139538
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/wave3-app-CHuEiZOY.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/wave3-app-CQfSJAWS.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/wave3-app-DqWKKpuX.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/wave3-app-adapters-BTV-sEcx.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/wave3-app-adapters-CwfDy8CA.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/wave3-app-adapters-D1MLuEMQ.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/wave3-app-anthropic-messages-BJMb0E30.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/wave3-app-anthropic-messages-OcmNpttB.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/wave3-app-anthropic-messages-rfWHXdxR.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/wave3-app-classifier-shared-Bpv3TTgi.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/wave3-app-classifier-shared-C9F0xq6b.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/wave3-app-classifier-shared-eXiMW6nt.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/wave3-app-github-copilot-headers-Ben9Z35M.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/wave3-app-github-copilot-headers-BkGc3mJQ.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/wave3-app-github-copilot-headers-CZvSFKVg.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/wave3-app-google-generative-ai-BZD0mdn7.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/wave3-app-google-generative-ai-D72ixob0.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/wave3-app-google-generative-ai-Db-NdQWm.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/wave3-app-json-request-DVM2NUBh.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/wave3-app-json-request-D_tBk58d.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/wave3-app-json-request-spyEDnYn.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/wave3-app-node.browser-7uSrLbFX.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/wave3-app-node.browser-BMC7zY8I.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/wave3-app-node.browser-CDC3o24E.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/wave3-app-node.browser-CJvDI533.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/wave3-app-node.browser-COS9Nruu.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/wave3-app-node.browser-Dm_mdonR.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/wave3-app-openai-completions-Cf9qDHwM.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/wave3-app-openai-completions-DUHU2N7m.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/wave3-app-openai-completions-tOiUclJ1.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/wave3-app-openai-decisions-BXX3L_7G.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/wave3-app-openai-decisions-_j0CeHeT.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/wave3-app-openai-decisions-wKCpwjuI.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/wave3-app-openai-prompt-cache-BmLgioFH.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/wave3-app-openai-responses-BbqfWgsV.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/wave3-app-openai-responses-DnVKusPk.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/wave3-app-openai-responses-ptSGG9Fk.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/wave3-app-openrouter-chat-images-BDdVZNSb.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:03] "GET /assets/wave3-app-openrouter-chat-images-COuyX_Gr.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:04] "GET /assets/wave3-app-openrouter-chat-images-Cvcyzf8q.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:04] "GET /assets/wave3-app-openrouter-cost-Dn0t07DV.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:04] "GET /assets/wave3-app-openrouter-finish-reason-B-VQjVdQ.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:04] "GET /assets/wave3-app-openrouter-images-BC3XRC47.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:04] "GET /assets/wave3-app-openrouter-images-CEjjzZo5.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:04] "GET /assets/wave3-app-openrouter-images-DcnZEvHS.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:04] "GET /assets/wave3-app-openrouter-images-shared-BMVhN2hG.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:04] "GET /assets/wave3-app-openrouter-images-shared-BuF_efac.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:04] "GET /assets/wave3-app-openrouter-images-shared-CmCxnGZ9.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:04] "GET /assets/wave3-app-opfs-BVtpfDQp.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:04] "GET /assets/wave3-app-opfs-C2XQBNMU.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:04] "GET /assets/wave3-app-opfs-Ci6MTopw.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:04] "GET /assets/wave3-app-portable-BmMaWIJD.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:04] "GET /assets/wave3-app-provider-retry-Bl17_TPo.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:04] "GET /assets/wave3-app-provider-retry-C21XuZeT.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:04] "GET /assets/wave3-app-provider-retry-eXWrC6JW.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:04] "GET /assets/wave3-app-quickjs-DxHHhBGO.wasm HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:04] "GET /assets/wave3-app-sanitize-unicode-cmozpu7l.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:04] "GET /assets/wave3-app-transform-messages-BKwnK_AI.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:04] "GET /assets/wave3-app-transform-messages-CHMfGTvB.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:04] "GET /assets/wave3-app-transform-messages-Caf2tmod.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:04] "GET /assets/wave3-app-typesafe-system-one-DdKUN0SQ.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:04] "GET /assets/wave3-app-typesafe-system-one-xQmVOrUI.js HTTP/1.1" 200 -
+127.0.0.1 - - [18/Dec/2026 19:08:04] "GET /assets/wave3-app-typesafe-system-one-xnWiml14.js HTTP/1.1" 200 -
+live_entry=wave3-app-DqWKKpuX.js live_closure=25 closure_sets=3 union=63
+all_union_200=True missing=[]
+127.0.0.1 - - [18/Dec/2026 19:08:04] "GET /assets/wave3-app-DqWKKpuX.js HTTP/1.1" 200 -
+LIVE GET /assets/wave3-app-DqWKKpuX.js -> 200 bytes=6726971 sha256=4adcfbcc1796e9e4c2d0161a3ad30514a1df3020cf660c92159eb1df06af8f56
+127.0.0.1 - - [18/Dec/2026 19:08:04] code 404, message File not found
+127.0.0.1 - - [18/Dec/2026 19:08:04] "GET /assets/wave3-app-BZUnn3qe.js HTTP/1.1" 404 -
+DELETED GET /assets/wave3-app-BZUnn3qe.js -> 404
+127.0.0.1 - - [18/Dec/2026 19:08:04] code 404, message File not found
+127.0.0.1 - - [18/Dec/2026 19:08:04] "GET /assets/wave3-app-anthropic-messages-C1tXVG-4.js HTTP/1.1" 404 -
+DELETED GET /assets/wave3-app-anthropic-messages-C1tXVG-4.js -> 404
+127.0.0.1 - - [18/Dec/2026 19:08:04] code 404, message File not found
+127.0.0.1 - - [18/Dec/2026 19:08:04] "GET /assets/wave3-app-classifier-shared-B-bWC2Tz.js HTTP/1.1" 404 -
+DELETED GET /assets/wave3-app-classifier-shared-B-bWC2Tz.js -> 404
+127.0.0.1 - - [18/Dec/2026 19:08:04] code 404, message File not found
+127.0.0.1 - - [18/Dec/2026 19:08:04] "GET /assets/wave3-app-client-TztknZZ0.js HTTP/1.1" 404 -
+DELETED GET /assets/wave3-app-client-TztknZZ0.js -> 404
+127.0.0.1 - - [18/Dec/2026 19:08:04] code 404, message File not found
+127.0.0.1 - - [18/Dec/2026 19:08:04] "GET /assets/wave3-app-github-copilot-headers-DJz8daDq.js HTTP/1.1" 404 -
+DELETED GET /assets/wave3-app-github-copilot-headers-DJz8daDq.js -> 404
+127.0.0.1 - - [18/Dec/2026 19:08:04] code 404, message File not found
+127.0.0.1 - - [18/Dec/2026 19:08:04] "GET /assets/wave3-app-google-generative-ai-8j36H4iY.js HTTP/1.1" 404 -
+DELETED GET /assets/wave3-app-google-generative-ai-8j36H4iY.js -> 404
+127.0.0.1 - - [18/Dec/2026 19:08:04] code 404, message File not found
+127.0.0.1 - - [18/Dec/2026 19:08:04] "GET /assets/wave3-app-node.browser-CW9JMCPE.js HTTP/1.1" 404 -
+DELETED GET /assets/wave3-app-node.browser-CW9JMCPE.js -> 404
+127.0.0.1 - - [18/Dec/2026 19:08:04] code 404, message File not found
+127.0.0.1 - - [18/Dec/2026 19:08:04] "GET /assets/wave3-app-node.browser-JjWe8nZZ.js HTTP/1.1" 404 -
+DELETED GET /assets/wave3-app-node.browser-JjWe8nZZ.js -> 404
+127.0.0.1 - - [18/Dec/2026 19:08:04] code 404, message File not found
+127.0.0.1 - - [18/Dec/2026 19:08:04] "GET /assets/wave3-app-openai-completions-C88tp7fT.js HTTP/1.1" 404 -
+DELETED GET /assets/wave3-app-openai-completions-C88tp7fT.js -> 404
+127.0.0.1 - - [18/Dec/2026 19:08:04] code 404, message File not found
+127.0.0.1 - - [18/Dec/2026 19:08:04] "GET /assets/wave3-app-openai-decisions-6h-ynDK8.js HTTP/1.1" 404 -
+DELETED GET /assets/wave3-app-openai-decisions-6h-ynDK8.js -> 404
+127.0.0.1 - - [18/Dec/2026 19:08:04] code 404, message File not found
+127.0.0.1 - - [18/Dec/2026 19:08:04] "GET /assets/wave3-app-openai-prompt-cache-h_V5PL7P.js HTTP/1.1" 404 -
+DELETED GET /assets/wave3-app-openai-prompt-cache-h_V5PL7P.js -> 404
+127.0.0.1 - - [18/Dec/2026 19:08:04] code 404, message File not found
+127.0.0.1 - - [18/Dec/2026 19:08:04] "GET /assets/wave3-app-openai-responses-BzwsQaaP.js HTTP/1.1" 404 -
+DELETED GET /assets/wave3-app-openai-responses-BzwsQaaP.js -> 404
+127.0.0.1 - - [18/Dec/2026 19:08:04] code 404, message File not found
+127.0.0.1 - - [18/Dec/2026 19:08:04] "GET /assets/wave3-app-openrouter-images-e8kVR47-.js HTTP/1.1" 404 -
+DELETED GET /assets/wave3-app-openrouter-images-e8kVR47-.js -> 404
+127.0.0.1 - - [18/Dec/2026 19:08:04] code 404, message File not found
+127.0.0.1 - - [18/Dec/2026 19:08:04] "GET /assets/wave3-app-provider-retry-CYnCh6O4.js HTTP/1.1" 404 -
+DELETED GET /assets/wave3-app-provider-retry-CYnCh6O4.js -> 404
+127.0.0.1 - - [18/Dec/2026 19:08:04] code 404, message File not found
+127.0.0.1 - - [18/Dec/2026 19:08:04] "GET /assets/wave3-app-transform-messages-BAjXbwET.js HTTP/1.1" 404 -
+DELETED GET /assets/wave3-app-transform-messages-BAjXbwET.js -> 404
+127.0.0.1 - - [18/Dec/2026 19:08:04] code 404, message File not found
+127.0.0.1 - - [18/Dec/2026 19:08:04] "GET /assets/wave3-app-typesafe-system-one-CfS6aosh.js HTTP/1.1" 404 -
+DELETED GET /assets/wave3-app-typesafe-system-one-CfS6aosh.js -> 404
+deleted_all_404=True not_404=[]
+SMOKE_RC=0 failures=[]

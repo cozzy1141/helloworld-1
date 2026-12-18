@@ -1,5 +1,7 @@
 # one-agent public/assets 陈旧 wave3 bundle 清理（2026-12-19）
 
+> **Rebase note (2026-12-19, `OA-ASSETS-REBASE-DONE`):** 本报告已从原 main 基线 rebase 到 `beta=e158376`。在 beta 上重算 live/rollback 闭包后，并集覆盖全部 63 个 wave3 文件，闭包外无可删文件，因此 rebase 后分支不删除任何 asset，`public/` 与 beta 完全一致。下文的删除表只记录原始 main 基线的分析，rebase 后的结论见 `reports/one-agent-assets-rebase-20261219/report.md`。
+
 - 分支：`fix/one-agent-assets-stale-cleanup-20261219`
 - Marker：`OA-ASSETS-STALE-CLEANUP-DONE`
 - 基线：`origin/main=666b198`；交叉核对 `origin/beta=e158376`（远端实取，未推送）
