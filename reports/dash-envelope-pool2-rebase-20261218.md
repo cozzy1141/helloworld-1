@@ -1,7 +1,7 @@
 # dash provider_status 聚合信封缺池 no_data 修复 rebase（DASH-ENVELOPE-POOL2-REBASE）
 
 - 分支：`fix/dash-envelope-pool2-rebase-20261218`
-- 基线：最新 `origin/beta` = `c8dbb27ac79ab865e81bd7caa0a3ce143ed951fd`（ls-remote 核实）
+- 基线：起支时最新 `origin/beta` = `c8dbb27ac79ab865e81bd7caa0a3ce143ed951fd`；结算前 `origin/beta` 前进至 `5960c7b`（仅 AF 报告提交），已合入本支（merge `7fdb5ae974f315a048ba8d4a7b81e8a21fc7704e`，无代码变化）
 - 语义来源：`fix/dash-envelope-missing-pool2-20261218@791400b194014ea3003ee20607441244912bd20b`
 - 验收测试提交：`c35d2939e5939a16fe6346330555589e4ce2527e`
 - 隔离目录：`/work/bridge-pool2-2233`；会话 tmp：`/tmp/lane-pool2-2233`
