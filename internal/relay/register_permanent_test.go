@@ -244,3 +244,71 @@ func TestHotReloadRemovalCoexistsWithPermanentRejectAndStats(t *testing.T) {
 		t.Fatalf("真相源不可用时不能发永久拒绝 ERR: ack=%q", ack)
 	}
 }
+
+// CLI offboard（最后一份策略被删后 relay 组也会被停用）必须仍回
+// ERR deregistered，而不是永久 HTTP 503 让执行端无限退避重试。
+func TestRegisterDisabledGroupOffboardIsPermanent(t *testing.T) {
+	token := strings.Repeat("t", 32)
+	var mu sync.Mutex
+	specs := []BackendSpec{{Name: "agent", Addr: "127.0.0.1:0"}}
+	src := func() []BackendSpec {
+		mu.Lock()
+		defer mu.Unlock()
+		out := make([]BackendSpec, 0, len(specs))
+		return append(out, specs...)
+	}
+	rs := New(Config{Token: token, BackendsSource: src, Logf: func(string, ...any) {}})
+	defer rs.CloseBackends()
+	if added, _ := rs.SyncBackends(); len(added) != 1 {
+		t.Fatalf("initial sync: +%v", added)
+	}
+	srv := httptest.NewServer(rs.Handler())
+	defer srv.Close()
+	url := "ws" + strings.TrimPrefix(srv.URL, "http") + RegisterPath
+
+	// offboard：删策略 + 停用 relay group。
+	mu.Lock()
+	specs = []BackendSpec{}
+	mu.Unlock()
+	rs.SetEnabled(false)
+	ack, err := rawRegisterAt(t, url, "agent", token, strconv.FormatInt(time.Now().Unix(), 10))
+	if err != nil {
+		t.Fatalf("read offboard ack: %v", err)
+	}
+	if ack != "ERR deregistered" {
+		t.Fatalf("disabled group after policy removal ack = %q, want ERR deregistered", ack)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := Dial(ctx, url, "agent", token, tunnel.Options{}); !errors.Is(err, ErrRegisterDeregistered) {
+		t.Fatalf("Dial after offboard = %v, want ErrRegisterDeregistered", err)
+	}
+}
+
+// 运维临时停 group（策略里仍有该设备）不是删卡：不能回永久拒绝 ERR。
+func TestRegisterDisabledGroupMaintenanceIsTransient(t *testing.T) {
+	token := strings.Repeat("t", 32)
+	rs := New(Config{
+		Token:    token,
+		Backends: []string{"agent"},
+		BackendsSource: func() []BackendSpec {
+			return []BackendSpec{{Name: "agent", Addr: "127.0.0.1:0"}}
+		},
+		Logf: func(string, ...any) {},
+	})
+	srv := httptest.NewServer(rs.Handler())
+	defer srv.Close()
+	url := "ws" + strings.TrimPrefix(srv.URL, "http") + RegisterPath
+	rs.SetEnabled(false)
+	ack, err := rawRegisterAt(t, url, "agent", token, strconv.FormatInt(time.Now().Unix(), 10))
+	if err == nil && strings.HasPrefix(ack, "ERR ") {
+		t.Fatalf("maintenance disable must not send permanent ERR, ack=%q", ack)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := Dial(ctx, url, "agent", token, tunnel.Options{}); err == nil {
+		t.Fatal("disabled group should reject registration")
+	} else if errors.Is(err, ErrRegisterDeregistered) || errors.Is(err, ErrRegisterUnauthorized) {
+		t.Fatalf("maintenance disable must stay transient, got %v", err)
+	}
+}

@@ -1463,6 +1463,27 @@ type registerMsg struct {
 	IDKey string `json:"id_key,omitempty"`
 }
 
+// sourceRemovedName 在 group 停用状态下直接读一次真相源，判断该设备是否
+// 已被 offboard 删除。只有成功读到非 nil 表且表里确实没有该名字时才返回
+// true；真相源瞬时读不到（nil）或带租约的动态组一律保守返回 false。
+func (s *Server) sourceRemovedName(name string) bool {
+	if name == "" || s.cfg.BackendsSource == nil || s.cfg.RequireLease {
+		return false
+	}
+	items := s.cfg.BackendsSource()
+	if items == nil {
+		s.backendsReady.Store(false)
+		return false
+	}
+	s.backendsReady.Store(true)
+	for _, spec := range items {
+		if spec.Name == name && spec.Addr != "" {
+			return false
+		}
+	}
+	return true
+}
+
 // rejectRegister 给注册被永久拒绝的执行端一个明确的机器可读应答，再关闭 WS。
 // 旧执行端只看到普通断线，仍按原有退避重连；新执行端据 ERR 码停止重连。
 func rejectRegister(ws *websocket.Conn, code string) {
@@ -1479,7 +1500,8 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.endHandler()
-	if !s.Enabled() {
+	disabled := !s.Enabled()
+	if disabled && (s.cfg.BackendsSource == nil || !websocket.IsWebSocketUpgrade(r)) {
 		s.noteReject("", "relay group disabled")
 		http.Error(w, "relay group disabled", http.StatusServiceUnavailable)
 		return
@@ -1507,6 +1529,24 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		s.cfg.Logf("REGISTER bad json from %s", ws.RemoteAddr())
 		s.logLifecycle("error", "error", "", "registration rejected: bad register json")
 		ws.Close()
+		return
+	}
+	if disabled {
+		// 停用中的 group 仍要区分两种情况：
+		//   - offboard 后策略已删（真相源为空/不含该名字）：回永久 ERR，
+		//     执行端才能停止退避并自卸载，而不是永久吃 HTTP 503；
+		//   - 运维临时停组但策略仍在：只普通断开，绝不误触发卸载。
+		if s.sourceRemovedName(msg.Name) {
+			s.noteReject(msg.Name, "relay group disabled; backend removed")
+			s.cfg.Logf("REGISTER reject name=%q: relay group disabled and backend removed (offboard)", msg.Name)
+			s.logLifecycle("error", "error", msg.Name, "registration rejected: backend removed after offboard")
+			rejectRegister(ws, "deregistered")
+		} else {
+			s.noteReject(msg.Name, "relay group disabled")
+			s.cfg.Logf("REGISTER reject name=%q: relay group disabled (maintenance)", msg.Name)
+			s.logLifecycle("error", "error", msg.Name, "registration rejected: relay group disabled")
+			ws.Close()
+		}
 		return
 	}
 	if !s.allowedName(msg.Name) {

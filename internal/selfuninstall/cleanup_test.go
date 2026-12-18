@@ -153,6 +153,9 @@ func TestDeferredCleanupPreservesLogAndDirectory(t *testing.T) {
 		"install.json",
 		"bridge.token",
 		"bridge.exe",
+		"Get-Service -Name 'bridge-serve'",
+		"sc.exe stop 'bridge-serve'",
+		"sc.exe delete 'bridge-serve'",
 	} {
 		if !strings.Contains(script, must) {
 			t.Fatalf("cleanup script missing %q:\n%s", must, script)
