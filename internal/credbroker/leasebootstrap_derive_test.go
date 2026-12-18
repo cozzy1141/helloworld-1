@@ -598,8 +598,8 @@ func TestLeaseDeriveEmptyGrantsClampedToOrdinaryLanePolicy(t *testing.T) {
 					t.Fatalf("clamped child lost ordinary lane push %s: %+v", ref, d)
 				}
 			}
-			if d := rec.checkDeleteGrant("git/test", "refs/heads/fix/child"); d == nil || d.Code != CodeDeleteDenied {
-				t.Fatalf("clamped child delete grant = %+v, want %s", d, CodeDeleteDenied)
+			if d := rec.checkDeleteGrant("git/test", "refs/heads/fix/child"); d != nil {
+				t.Fatalf("clamped child lost static merged-source gate: %+v", d)
 			}
 			if _, d := f.store.Authorize(child.Token, "git/test", rec.Repo, OpPush, tc.deniedRef); d == nil || d.Code != CodeProtectedRef {
 				t.Fatalf("child push to parent integration ref %s = %+v, want %s", tc.deniedRef, d, CodeProtectedRef)
