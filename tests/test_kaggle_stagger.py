@@ -31,8 +31,13 @@ QUEUE_EST_S = 5 * 3600
 
 
 def interval_for(slots: int) -> float:
-    """(session_max + queue_est) / slots —— 与生产默认口径一致。"""
+    """(session_max + queue_est) / slots —— 相位审计口径（非有效提交间隔）。"""
     return kl.stagger_interval_s(slots, 12 * 3600, QUEUE_EST_S)
+
+
+def effective_interval_for(slots: int) -> float:
+    """生产有效提交间隔 = max(相位, 4h push_gap 硬底)。"""
+    return max(interval_for(slots), float(kl.DEFAULT_STAGGER_MIN_PUSH_GAP_S))
 
 
 # ── 1. 相位节流 ─────────────────────────────────────────────────────────
@@ -42,8 +47,9 @@ def test_pool_fills_at_most_one_slot_per_phase(tmp_path):
     """5 槽全空：同 tick 只提交 1 个，其余按相位逐个补（旧行为是同 tick 5 个）。"""
     acct = base.make_account(tmp_path, max_concurrent=5)
     ctrl, api, _ = base.make_ctrl(tmp_path, [acct])
-    iv = interval_for(5)
-    assert iv == kl.DEFAULT_STAGGER_MIN_INTERVAL_S == 14400  # 3.4h 被 4h shaping 下限托住
+    assert interval_for(5) == 12240  # (12h + 5h) / 5 相位
+    iv = effective_interval_for(5)
+    assert iv == 4 * 3600  # 2026-12-18 生产硬底 max(相位, 4h)
 
     assert ctrl._ensure_pool(T0) == 1, "冷启动第一次提交"
     assert len(api.pushed) == 1
@@ -71,8 +77,10 @@ def test_phase_gate_reports_reason_and_slot_phase(tmp_path):
     assert not allowed
     assert gate["reason"] == "phase_pace"
     assert gate["slot"] == 4
-    assert gate["phase_s"] == int(4 * interval_for(5)), "槽位相位 = slot * interval"
-    assert gate["next_allowed_at"] == int(T0 + interval_for(5))
+    assert gate["phase_s"] == int(4 * effective_interval_for(5)), (
+        "槽位相位 = slot * max(phase, push_gap)"
+    )
+    assert gate["next_allowed_at"] == int(T0 + effective_interval_for(5))
     assert gate["empty_slots"] == 4
 
 
@@ -91,8 +99,8 @@ def test_successor_pushes_are_phase_throttled(tmp_path):
     ctrl, api, _ = base.make_ctrl(tmp_path, [acct])
     ctrl.cfg.provisioning = False  # 只测 successor 路径，避免 _ensure_pool 掺和
     recs = [base._active_lease_in_slot(ctrl, slot) for slot in range(5)]
-    iv = interval_for(5)
-    now = T0 + iv + 60  # 已过一个相位：允许提交
+    iv = effective_interval_for(5)
+    now = T0 + iv + 60  # 已过一个有效提交间隔：允许提交
     ctrl._retire(ctrl.store.get(recs[3]["id"]), "drained", now, lost=False)
     ctrl._retire(ctrl.store.get(recs[4]["id"]), "drained", now, lost=False)
     pushes = len(api.pushed)
@@ -232,6 +240,54 @@ def test_desync_drain_makes_reconcile_retire_session_free_slot(tmp_path):
     assert not busy.get("stagger_desync_at")
 
 
+def test_proactive_reclaim_defers_drain_below_online_floor_until_successor_ready(
+    tmp_path,
+):
+    """5 槽账号在线=3 时，11h 主动排空不得退休前代制造缺口（旧行为 min=2）。
+
+    在线=4 时才允许回收一个旧租约，且回收后仍保持 3 个 ACTIVE。
+    """
+    acct = base.make_account(tmp_path, max_concurrent=5)
+    ctrl, _, _ = base.make_ctrl(
+        tmp_path,
+        [acct],
+        session_count=lambda rec: 0,
+        proactive_reclaim=True,
+    )
+    ctrl.cfg.provisioning = False
+    ctrl.cfg.stagger_desync = False
+    recs = [
+        base._active_lease_in_slot(ctrl, slot, started=T0)
+        for slot in range(3)
+    ]
+    at_drain = int(T0 + 11 * 3600 + 60)
+    ctrl.reconcile(now=at_drain)
+    for rec in recs:
+        row = ctrl.store.get(rec["id"])
+        assert row["status"] == kl.LEASE_ACTIVE, "在线=3 时不得提前回收"
+        assert not row.get("draining"), "在线=3 时不得进入 draining"
+
+    # successor 就绪（第 4 个 ACTIVE）后，旧口径恢复：只回收一个，仍保持 3 在线。
+    successor = base._active_lease_in_slot(
+        ctrl, 3, started=at_drain - 6 * 3600
+    )
+    ctrl.reconcile(now=at_drain + 60)
+    rows = [ctrl.store.get(r["id"]) for r in recs]
+    stopped = [r for r in rows if r["status"] == kl.LEASE_STOPPED]
+    assert len(stopped) == 1, "在线=4 时仅允许回收一个旧租约"
+    assert stopped[0]["reclaim_reason"] == "drained"
+    assert sum(1 for r in rows if r["status"] == kl.LEASE_ACTIVE) == 2
+    assert ctrl.store.get(successor["id"])["status"] == kl.LEASE_ACTIVE
+    assert (
+        sum(
+            1
+            for r in ctrl.store.all()
+            if r["account"] == acct.slug and r["status"] == kl.LEASE_ACTIVE
+        )
+        == 3
+    )
+
+
 # ── 4. queue_est = 滚动 p50 ─────────────────────────────────────────────
 
 
@@ -272,16 +328,9 @@ def test_phase_interval_follows_state_p50(tmp_path):
     value, detail = ctrl._queue_est(T0 + 60, ctrl.store.all())
     assert (value, detail["source"]) == (3 * 3600, "state_p50")
     interval, plan = ctrl._stagger_interval(acct, T0 + 60, ctrl.store.all())
-    # PLAN：提交整形 ≤1 台/4h，故 (12h+3h)/5=3h 仍被 4h 下限托住。
-    assert interval == kl.DEFAULT_STAGGER_MIN_INTERVAL_S
+    assert interval == pytest.approx((12 * 3600 + 3 * 3600) / 5)
     assert plan["queue_est_s"] == 3 * 3600
     assert plan["cycle_s"] == 15 * 3600
-    # queue p50 足够大时公式项才主导（(12h+10h)/5=4.4h > 4h）。
-    for rec in ctrl.store.all():
-        rec["queue_latency_s"] = 10 * 3600
-        ctrl.store.upsert(rec)
-    interval2, _ = ctrl._stagger_interval(acct, T0 + 60, ctrl.store.all())
-    assert interval2 == pytest.approx((12 * 3600 + 10 * 3600) / 5)
 
     # 滚动窗口外的旧样本不参与（7 天前）
     for rec in ctrl.store.all():
@@ -367,11 +416,12 @@ def test_snapshot_exposes_stagger_plan(tmp_path):
     assert plan["interval_s"] == int(interval_for(5))
     assert plan["cycle_s"] == int(12 * 3600 + QUEUE_EST_S)
     assert plan["queue_est"]["source"] == "default"
-    iv = int(interval_for(5))
-    assert plan["slot_phase_s"] == [slot * iv for slot in range(5)]
+    eff = int(effective_interval_for(5))
+    assert plan["effective_interval_s"] == eff
+    assert plan["slot_phase_s"] == [0, eff, 2 * eff, 3 * eff, 4 * eff]
     assert plan["push_allowed"] is False
     assert plan["gate_reason"] == "phase_pace"
-    assert plan["next_push_at"] == int(T0 + interval_for(5))
+    assert plan["next_push_at"] == int(T0 + eff)
     rows = [r for r in snap["leases"] if r["status"] == kl.LEASE_STARTING]
     assert rows and rows[0]["pushed_at"] == int(T0), "快照暴露提交时刻，供扫描核验相位"
 

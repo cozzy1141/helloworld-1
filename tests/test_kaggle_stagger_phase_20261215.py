@@ -2,8 +2,8 @@
 """2026-12-15 五槽错峰相位修复专项测试（离线、不触网、不读 token）。
 
 审计结论（5224 同分支结算）：synced-wave attractor——
-1. lead wave ladder 用 30min ``min_gap`` 而非相位间隔（周期/5）；
-2. ``expiry_override`` 在任何时刻放行、只剩 30min 硬底，同步波以 30min
+1. lead wave ladder 用相位间隔（周期/5）而非旧的 30min ``min_gap``；
+2. ``expiry_override`` 在任何时刻放行、旧只剩 30min 硬底，同步波以 30min
    间隔连推、逐代复制同相位簇；
 3. ``queue_latency`` 样本混入仍在排队的 elapsed（每个 tick 覆写）与
    ``queue_timeout`` 的 28800s 截断值，把 queue p50/p95、queue_est、
@@ -138,7 +138,7 @@ def test_lead_wave_ladder_triggers_one_phase_earlier_per_pending_slot(tmp_path):
     rows = ctrl.store.all()
     spacing = ctrl._lead_wave_spacing_s(acct, T0 + 60, rows)
     interval5, _ = ctrl._stagger_interval(acct, T0 + 60, rows)
-    assert spacing == interval5 == kl.DEFAULT_STAGGER_MIN_INTERVAL_S == 14400
+    assert spacing == interval5 == (12 * 3600 + 5 * 3600) / 5
     lead, _d = ctrl._effective_successor_lead_s(T0 + 60, rows)
     trigger = anchor - lead - spacing * 2
     pushes = len(api.pushed)
@@ -160,14 +160,18 @@ def test_lead_wave_ladder_triggers_one_phase_earlier_per_pending_slot(tmp_path):
 
 
 def test_override_window_blocks_second_break_within_one_phase(tmp_path):
-    """最近一次提交本身是 override 时，同波次其余槽不得再连续破相位。"""
-    acct = base.make_account(tmp_path, max_concurrent=2)  # 相位 8.5h > 4h shaping 硬底
+    """最近一次提交本身是 override 时，同波次其余槽不得再连续破相位。
+
+    4h 硬底后只有“相位 > 4h”的配置（如 2 槽 8.5h 相位）才可能用 override
+    在硬底已满、相位未满的窗口内破相位；此时同波次只准破一次。
+    """
+    acct = base.make_account(tmp_path, max_concurrent=2)
     ctrl, _api, _ = base.make_ctrl(tmp_path, [acct])
     ctrl.cfg.provisioning = False
     last = ctrl._start_lease(acct, T0, slot=0)
     assert last is not None
-    anchor = int(T0 + 10 * 3600)  # deadline = anchor - 5h(queue_est默认) - 1h = T0+4h
-    now = T0 + 4 * 3600  # 已过 deadline、已满 4h 硬底、未满一个相位（8.5h）
+    anchor = int(T0 + 7 * 3600)  # deadline = anchor - 5h(queue_est默认) - 1h = T0+1h
+    now = T0 + 5 * 3600  # 已过 deadline 与 4h 硬底；未满 2 槽相位 8.5h
     # 无 override 痕迹：deadline 后紧急放行。
     allowed, gate = ctrl._stagger_gate(acct, 1, now, ctrl.store.all(), expiry_override=anchor)
     assert allowed and gate["reason"] == "expiry_override", gate

@@ -17,6 +17,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -188,15 +189,38 @@ class GitCredDeadLeaseManagerTest(unittest.TestCase):
         self.assertEqual(len(self.remote), 1)
         self.assertFalse(self._inject())
         self.assertEqual(len(self.remote), 1, "退避窗口内不得重复 WS404")
-        self.clock[0] += el.GITCRED_DEAD_BACKOFF_S + 1
+        # 明确 404 证据对同一 (lease, kernel) 实例是终态的：时间越过最大
+        # 退避也不得再打同一死 kernel（旧实现 30min 后会无限重试）。
+        self.clock[0] += el.GITCRED_DEAD_BACKOFF_MAX_S * 10
         self.assertFalse(self._inject())
-        self.assertEqual(len(self.remote), 2, "退避到期后允许一次重试")
+        self.assertEqual(len(self.remote), 1, "同一死 kernel 不得因退避到期再次 WS404")
+        # 只有“证明还活着”（心跳/探活成功）或换 kernel 才恢复。
         self.fail_remote = False
-        self.clock[0] += el.GITCRED_DEAD_BACKOFF_S * 2 + 1
+        self.mgr._note_kernel_alive("L1", source="heartbeat")
         self.assertTrue(self._inject())
-        self.assertEqual(len(self.remote), 3)
+        self.assertEqual(len(self.remote), 2)
         self.assertTrue(self._inject(), "成功后应清零退避")
-        self.assertEqual(len(self.remote), 4)
+        self.assertEqual(len(self.remote), 3)
+
+    def test_404_feeds_shared_kernel_dead_and_recheck_retires(self):
+        """gitcred 的 404 证据进入共享 strike，复核只推进判定不再发请求。"""
+        self._seed()
+        self.fail_remote = True
+        self.assertFalse(self._inject())
+        out = self.mgr.get("L1")
+        self.assertEqual(out.get("kernel_dead_streak"), 1)
+        self.assertEqual(out.get("kernel_dead_source"), "gitcred")
+        self.assertEqual(out.get("kernel_dead_reason"), "404")
+        self.clock[0] += el.KERNEL_DEAD_RECHECK_S + 1
+        rec = self.mgr.get("L1")
+        self.assertTrue(self.mgr._maybe_okx_sweep(rec, self.clock[0]))
+        deadline = time.time() + 5.0
+        while time.time() < deadline and "L1" in self.mgr._sweeping:
+            time.sleep(0.01)
+        out = self.mgr.get("L1")
+        self.assertEqual(out["status"], el.LEASE_LOST)
+        self.assertTrue(out.get("successor_needed"))
+        self.assertEqual(len(self.remote), 1, "复核不得再发 WS404")
 
     def test_revived_lease_clears_terminal_skip(self):
         self._seed(status=el.LEASE_LOST)
@@ -217,6 +241,8 @@ class GitCredDeadLeaseManagerTest(unittest.TestCase):
         self.fail_remote = False
         self.assertTrue(self._inject())
         self.assertEqual(self.remote[-1], ("capability", "kernel-2"))
+        # 换 kernel 后旧实例的共享 dead 证据也必须作废，不能误杀新 kernel。
+        self.assertEqual(self.mgr.get("L1").get("kernel_dead_streak"), 0)
 
     def test_new_lease_with_same_name_is_not_suppressed(self):
         self._seed("L1")
