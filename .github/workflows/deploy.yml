@@ -29,6 +29,9 @@ jobs:
       - name: 安装依赖
         run: npm ci
 
+      - name: 校验仓内 bundle 与源码一致（落后即失败）
+        run: bash scripts/build-wave3-release.sh --check
+
       - name: 生成并切换 Wave 3 生产 bundle
         run: bash scripts/build-wave3-release.sh
 
@@ -187,6 +190,9 @@ jobs:
 
       - name: 安装依赖
         run: npm ci
+
+      - name: 校验仓内 bundle 与源码一致（落后即失败）
+        run: bash scripts/build-wave3-release.sh --check
 
       - name: 生成并切换 Wave 3 生产 bundle
         run: bash scripts/build-wave3-release.sh
