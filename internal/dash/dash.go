@@ -1333,6 +1333,11 @@ func (c *Collector) Handler(authSpec string) http.Handler {
 		raw := r.URL.Path
 		p := strings.TrimSuffix(raw, "/")
 		switch {
+		case p == "/healthz" || strings.HasSuffix(p, "/healthz"):
+			// Liveness only: never let the SPA fallback answer healthz with HTML 200.
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			_, _ = w.Write([]byte(`{"ok":true}` + "\n"))
 		case strings.HasSuffix(p, "/api/keeper/inbox-wake"):
 			c.handleKeeperInboxWake(w, r)
 		case strings.HasSuffix(p, "/api/keeper/snapshot") || strings.HasSuffix(p, "/api/snapshot"):

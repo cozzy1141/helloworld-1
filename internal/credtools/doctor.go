@@ -657,6 +657,25 @@ func brokerHealthURLs(brokerURL string) []string {
 	return out
 }
 
+// brokerLivenessOK grades the healthz body, not just the HTTP status. An SPA
+// fallback (or any proxy) can answer 200 with HTML for unknown paths; only a
+// JSON object with the boolean field "ok":true is broker liveness.
+func brokerLivenessOK(body []byte) (bool, string) {
+	var v struct {
+		OK *bool `json:"ok"`
+	}
+	if err := json.Unmarshal(body, &v); err != nil {
+		return false, "body is not JSON {ok:true}"
+	}
+	if v.OK == nil {
+		return false, "JSON missing boolean ok"
+	}
+	if !*v.OK {
+		return false, "JSON ok=false"
+	}
+	return true, ""
+}
+
 func probeBroker(opts DoctorOptions, brokerURL string) DoctorCheck {
 	targets := brokerHealthURLs(brokerURL)
 	if len(targets) == 0 {
@@ -678,12 +697,17 @@ func probeBroker(opts DoctorOptions, brokerURL string) DoctorCheck {
 			last = "unreachable: " + RedactKeyish(err.Error())
 			continue
 		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		resp.Body.Close()
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			return DoctorCheck{Name: "broker", OK: true, Detail: "healthz HTTP " + fmt.Sprint(resp.StatusCode)}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			last = fmt.Sprintf("healthz HTTP %d", resp.StatusCode)
+			continue
 		}
-		last = fmt.Sprintf("healthz HTTP %d", resp.StatusCode)
+		if ok, why := brokerLivenessOK(body); !ok {
+			last = fmt.Sprintf("healthz HTTP %d %s", resp.StatusCode, why)
+			continue
+		}
+		return DoctorCheck{Name: "broker", OK: true, Detail: fmt.Sprintf("healthz HTTP %d JSON ok=true", resp.StatusCode)}
 	}
 	return DoctorCheck{Name: "broker", OK: false, Detail: last}
 }
