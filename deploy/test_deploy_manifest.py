@@ -234,6 +234,74 @@ class DeployManifestTests(unittest.TestCase):
         m = json.loads(proc.stdout)
         self.assertEqual(m["release_id"], "rel-stdout-01")
 
+    def test_observe_dir_config_index_hashes_without_values(self):
+        obs = make_observe_dir(self.root)
+        write(os.path.join(obs, "config-keys.json"), json.dumps([
+            {"name": "BRIDGE_MODE", "source": "env:BRIDGE_MODE"},
+            {"name": "MISSING_TOKEN", "source": "env:MISSING_TOKEN"},
+        ]))
+        m = DM.build_manifest(
+            release_id="rel-cfgobs-01",
+            created_at="2026-12-18T00:00:00Z",
+            observe_dir=obs,
+            env={"BRIDGE_MODE": "prod"},
+        )
+        keys = {k["name"]: k for k in m["config"]["keys"]}
+        self.assertEqual(keys["BRIDGE_MODE"]["hash"], sha_bytes(b"prod"))
+        self.assertEqual(keys["MISSING_TOKEN"]["hash"], "UNKNOWN")
+        self.assertNotIn("value", keys["BRIDGE_MODE"])
+        self.assertNotIn("prod", json.dumps(m))
+        self.assertEqual(DM.overall_status(m), "UNKNOWN")
+
+    def test_previous_manifest_rollback_point_ok_and_missing_unknown(self):
+        obs = make_observe_dir(self.root)
+        prev = os.path.join(self.root, "prev.json")
+        write(prev, json.dumps({
+            "version": 1, "created_at": "2026-12-17T00:00:00Z",
+            "release_id": "rel-prev-09",
+            "components": {
+                name: (
+                    {"tag": name + "-v0", "sha256": sha_bytes(name.encode())}
+                    if name in ("bridge_image", "colab_harness") else
+                    {"version": name + "-v0", "sha256": sha_bytes(name.encode())}
+                ) for name in COMPONENTS
+            },
+            "config": {"keys": [
+                {"name": "BRIDGE_MODE", "source": "env:BRIDGE_MODE",
+                 "hash": sha_bytes(b"prod")},
+            ]},
+            "known_good": "rel-prev-08", "rollback": {},
+        }))
+        out = os.path.join(self.root, "manifest.json")
+        proc = self.run_cli([
+            "--observe-dir", obs, "--release-id", "rel-rollback-01",
+            "--created-at", "2026-12-18T00:00:00Z",
+            "--previous-manifest", prev, "--out", out,
+        ], env={"BRIDGE_MODE": "prod"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        with open(out, encoding="utf-8") as fh:
+            m = json.load(fh)
+        point = m["rollback"]["point"]
+        self.assertEqual(point["status"], "OK")
+        self.assertEqual(point["previous_release_id"], "rel-prev-09")
+        self.assertEqual(point["previous_known_good"], "rel-prev-08")
+        self.assertEqual(point["previous_config_keys"][0]["name"], "BRIDGE_MODE")
+        self.assertNotIn("value", json.dumps(point))
+        self.assertEqual(DM.overall_status(m), "PASS")
+
+        miss = os.path.join(self.root, "missing-prev.json")
+        proc2 = self.run_cli([
+            "--observe-dir", obs, "--release-id", "rel-rollback-02",
+            "--created-at", "2026-12-18T00:00:00Z",
+            "--previous-manifest", os.path.join(self.root, "nope.json"),
+            "--out", miss,
+        ], env={"BRIDGE_MODE": "prod"})
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+        with open(miss, encoding="utf-8") as fh:
+            m2 = json.load(fh)
+        self.assertEqual(m2["rollback"]["point"]["status"], "UNKNOWN")
+        self.assertEqual(DM.overall_status(m2), "UNKNOWN")
+
 
 if __name__ == "__main__":
     unittest.main()
