@@ -404,7 +404,11 @@ func (r *acpRunner) migrationCooldownUntil(t preflight.Target) int64 {
 	if r == nil || r.mgr == nil || r.mgr.Colab == nil {
 		return 0
 	}
-	return r.mgr.Colab.Health[migrationTargetName(t)].CooldownUntil
+	h := r.mgr.Colab.Health[migrationTargetName(t)]
+	if id := targetInstanceID(t); id != "" && !sched.HealthMatchesInstance(h.InstanceID, id) {
+		return 0
+	}
+	return h.CooldownUntil
 }
 
 func migrationTargetName(t preflight.Target) string {
@@ -780,7 +784,7 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 	// srcName is a routing/log label. A generic pool row can serve many
 	// leases; cooling that row would also reject its healthy peers.
 	if name := migrationTargetName(source); name != "" {
-		r.mgr.NoteRemoteFailure(name, res.Reason)
+		r.mgr.NoteRemoteFailureFor(name, targetInstanceID(source), res.Reason)
 	}
 	r.logf("MIGRATE-START trace=%s from=%s reason=%s code=%s budget=%s leases=%d",
 		r.cfg.trace, srcName, res.Reason, res.ErrorCode, cfg.total, cfg.maxLeases)
@@ -1081,7 +1085,7 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 			r.cfg.trace, tgtName, att.degraded, loadErr)
 		r.migrateEvent("load-failed", curName, tgtName, time.Since(step), loadErr, true)
 		if mres.ErrorCode != proto.CredSpawnRejected {
-			r.mgr.NoteRemoteFailure(tgtName, loadErr)
+			r.mgr.NoteRemoteFailureFor(tgtName, targetInstanceID(target), loadErr)
 		}
 		// 该租约确实不可用（瞬时重试已用尽）：这时才占用一条租约名额。
 		ledger.bumpLease()

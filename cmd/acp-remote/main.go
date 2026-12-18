@@ -2891,7 +2891,7 @@ func (r *acpRunner) handleStepError(target preflight.Target, err error, errCode 
 		errCode, spec = proto.CredSpawnRejected, credSpawnStep
 	}
 	if !spec.adapterStep {
-		r.mgr.NoteRemoteFailure(migrationTargetName(target), err.Error())
+		r.mgr.NoteRemoteFailureFor(migrationTargetName(target), targetInstanceID(target), err.Error())
 	}
 	// ROOTFIX-L3FIX5：延迟绑定模式下既不能本地回退（codeg 已经拿到我们生成
 	// 的 sid，本地 adapter 对不上），也不能直接终局（租约还会再来）。建会话
@@ -3037,7 +3037,7 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		// 目录是可用 checkout。空仓/缺 origin/HEAD 无效/origin 不可达时不
 		// 绑定，先重推一次修复；仍坏就隔离该租约并换下一个。推送失败仍走
 		// 上面的 handleStepError，绑定被阻断。
-		if err := r.ensureCheckoutReady(ctx, c, b.Name, r.cfg.remoteCwd); err != nil {
+		if err := r.ensureCheckoutReadyFor(ctx, c, b.Name, targetInstanceID(target), r.cfg.remoteCwd); err != nil {
 			if errors.Is(err, errCheckoutQuarantined) {
 				r.logf("DISPATCH-CHECKOUT-NEXT trace=%s backend=%s reason=%s",
 					r.cfg.trace, b.Name, err)
@@ -3532,20 +3532,52 @@ func (r *acpRunner) repairCheckout(ctx context.Context, c workspaceSyncClient, s
 // ensureCheckoutReady 是放置前门：就绪放行；空工作区/无法确证损坏降级放行
 // 并留日志（不写隔离）；只有正确路径且确证损坏才先重推一次修复，仍坏才
 // 写隔离标记并返回 errCheckoutQuarantined。修复重推失败按普通推送失败返回。
+func targetInstanceID(t preflight.Target) string {
+	if id := strings.TrimSpace(t.Health.RuntimeID); id != "" {
+		return id
+	}
+	return strings.TrimSpace(t.Lease.ID)
+}
+
+// ensureCheckoutReady is the legacy wrapper without an explicit instance id.
 func (r *acpRunner) ensureCheckoutReady(ctx context.Context, c workspaceSyncClient, backend, remoteCwd string) error {
+	instanceID := ""
+	if st := r.colabState(); st != nil {
+		if l, ok := st.Leases[backend]; ok {
+			instanceID = strings.TrimSpace(l.ID)
+		}
+	}
+	return r.ensureCheckoutReadyFor(ctx, c, backend, instanceID, remoteCwd)
+}
+
+// ensureCheckoutReadyFor is the pre-placement checkout gate keyed by
+// (backend instance, repo). A quarantine for this instance+repo blocks while
+// its TTL is active; after TTL expiry the gate re-probes/repairs and clears
+// only this repo's record when ready. Other repos/instances are untouched.
+func (r *acpRunner) ensureCheckoutReadyFor(ctx context.Context, c workspaceSyncClient, backend, instanceID, remoteCwd string) error {
 	src, ok := r.checkoutGateTargets(remoteCwd)
 	if !ok {
 		return nil
 	}
 	gateRemote := src.Remote
 	now := time.Now()
-	expiredReprobe := r.checkoutQuarantineExpired(backend, now)
+	instanceID = strings.TrimSpace(instanceID)
+	if st := r.colabState(); st != nil && instanceID != "" {
+		if h, ok := st.Health[backend]; ok {
+			if rec, blocked := sched.ActiveCheckoutQuarantine(h, instanceID, gateRemote, now); blocked {
+				r.logf("DISPATCH-CHECKOUT-QUARANTINED trace=%s backend=%s instance=%s path=%s reason=%s",
+					r.cfg.trace, backend, instanceID, gateRemote, rec.Reason)
+				return fmt.Errorf("%w: %s", errCheckoutQuarantined, rec.Reason)
+			}
+		}
+	}
+	expiredReprobe := r.checkoutQuarantineExpired(backend, instanceID, gateRemote, now)
 	probe := r.probeCheckout(ctx, c, gateRemote)
 	if probe.Ready() {
-		r.clearCheckoutQuarantine(backend)
+		r.clearCheckoutQuarantineFor(backend, instanceID, gateRemote)
 		if expiredReprobe {
-			r.logf("DISPATCH-CHECKOUT-REPROBE-CLEARED trace=%s backend=%s path=%s（TTL 到期只读复探：origin 可达，解除隔离）",
-				r.cfg.trace, backend, gateRemote)
+			r.logf("DISPATCH-CHECKOUT-REPROBE-CLEARED trace=%s backend=%s instance=%s path=%s（TTL 到期只读复探：origin 可达，解除隔离）",
+				r.cfg.trace, backend, instanceID, gateRemote)
 		}
 		return nil
 	}
@@ -3560,17 +3592,17 @@ func (r *acpRunner) ensureCheckoutReady(ctx context.Context, c workspaceSyncClie
 			reason = "checkout still not ready"
 		}
 		if st := r.colabState(); st != nil {
-			if err := st.RenewCheckoutQuarantine(backend, now); err != nil {
-				r.logf("DISPATCH-CHECKOUT-REPROBE-RENEW-ERR trace=%s backend=%s err=%v",
-					r.cfg.trace, backend, err)
+			if err := st.RenewCheckoutQuarantineFor(backend, instanceID, gateRemote, now); err != nil {
+				r.logf("DISPATCH-CHECKOUT-REPROBE-RENEW-ERR trace=%s backend=%s instance=%s path=%s err=%v",
+					r.cfg.trace, backend, instanceID, gateRemote, err)
 			}
 		}
-		r.logf("DISPATCH-CHECKOUT-REPROBE-RENEWED trace=%s backend=%s path=%s reason=%s（TTL 到期只读复探仍不可达，续期隔离）",
-			r.cfg.trace, backend, gateRemote, reason)
+		r.logf("DISPATCH-CHECKOUT-REPROBE-RENEWED trace=%s backend=%s instance=%s path=%s reason=%s（TTL 到期只读复探仍不可达，续期隔离）",
+			r.cfg.trace, backend, instanceID, gateRemote, reason)
 		return fmt.Errorf("%w: %s", errCheckoutQuarantined, reason)
 	}
 	if probe.EmptyWorkspace() {
-		r.clearCheckoutQuarantine(backend)
+		r.clearCheckoutQuarantineFor(backend, instanceID, gateRemote)
 		r.logf("DISPATCH-CHECKOUT-ALLOW-EMPTY trace=%s backend=%s path=%s（空工作区缺 .git，降级放行）",
 			r.cfg.trace, backend, gateRemote)
 		return nil
@@ -3599,11 +3631,11 @@ func (r *acpRunner) ensureCheckoutReady(ctx context.Context, c workspaceSyncClie
 
 	probe = r.probeCheckout(ctx, c, gateRemote)
 	if probe.Ready() {
-		r.clearCheckoutQuarantine(backend)
+		r.clearCheckoutQuarantineFor(backend, instanceID, gateRemote)
 		return nil
 	}
 	if probe.EmptyWorkspace() {
-		r.clearCheckoutQuarantine(backend)
+		r.clearCheckoutQuarantineFor(backend, instanceID, gateRemote)
 		r.logf("DISPATCH-CHECKOUT-ALLOW-EMPTY trace=%s backend=%s path=%s（修复后为空工作区，降级放行）",
 			r.cfg.trace, backend, gateRemote)
 		return nil
@@ -3620,25 +3652,28 @@ func (r *acpRunner) ensureCheckoutReady(ctx context.Context, c workspaceSyncClie
 		return nil
 	}
 	if st := r.colabState(); st != nil {
-		if err := st.QuarantineCheckout(backend, gateRemote, reason, time.Now()); err != nil {
+		if err := st.QuarantineCheckoutFor(backend, instanceID, gateRemote, reason, time.Now()); err != nil {
 			r.logf("DISPATCH-CHECKOUT-QUARANTINE-WRITE-ERR trace=%s backend=%s err=%v",
 				r.cfg.trace, backend, err)
 		}
 	}
-	r.logf("DISPATCH-CHECKOUT-QUARANTINE trace=%s backend=%s path=%s reason=%s",
-		r.cfg.trace, backend, gateRemote, reason)
+	r.logf("DISPATCH-CHECKOUT-QUARANTINE trace=%s backend=%s instance=%s path=%s reason=%s",
+		r.cfg.trace, backend, instanceID, gateRemote, reason)
 	return fmt.Errorf("%w: %s", errCheckoutQuarantined, reason)
 }
 
-// checkoutQuarantineExpired 判断该后端当前是否有已过 TTL 的合法隔离标记。
-func (r *acpRunner) checkoutQuarantineExpired(backend string, now time.Time) bool {
+// checkoutQuarantineExpired 判断该后端当前是否有匹配 (instance, repo) 且已过
+// TTL 的合法隔离标记；旧实例/其他 repo 的记录不触发本实例复探。
+func (r *acpRunner) checkoutQuarantineExpired(backend, instanceID, path string, now time.Time) bool {
 	st := r.colabState()
 	if st == nil {
 		return false
 	}
 	h, ok := st.Health[backend]
-	return ok && h.CheckoutQuarantined && sched.ValidCheckoutQuarantinePath(h.CheckoutPath) &&
-		sched.CheckoutQuarantineExpired(h, now)
+	if !ok {
+		return false
+	}
+	return sched.CheckoutQuarantineExpiredFor(h, instanceID, path, now)
 }
 
 // colabState 返回当前调度器的 Colab 状态面（可能为 nil）。
@@ -3649,22 +3684,24 @@ func (r *acpRunner) colabState() *sched.ColabRuntimeState {
 	return r.mgr.Colab
 }
 
-// clearCheckoutQuarantine 只在探测就绪后清隔离；标记不存在时不写盘。
-func (r *acpRunner) clearCheckoutQuarantine(backend string) {
+// clearCheckoutQuarantineFor only clears the ready repo's quarantine; other
+// repo records on the same backend/instance remain blocked.
+func (r *acpRunner) clearCheckoutQuarantineFor(backend, instanceID, path string) {
 	st := r.colabState()
 	if st == nil {
 		return
 	}
 	h, ok := st.Health[backend]
-	if !ok || !h.CheckoutQuarantined {
+	if !ok || (!h.CheckoutQuarantined && len(h.CheckoutQuarantines) == 0) {
 		return
 	}
-	if err := st.ClearCheckoutQuarantine(backend); err != nil {
-		r.logf("DISPATCH-CHECKOUT-CLEAR-ERR trace=%s backend=%s err=%v",
-			r.cfg.trace, backend, err)
+	if err := st.ClearCheckoutQuarantineFor(backend, instanceID, path); err != nil {
+		r.logf("DISPATCH-CHECKOUT-CLEAR-ERR trace=%s backend=%s path=%s err=%v",
+			r.cfg.trace, backend, path, err)
 		return
 	}
-	r.logf("DISPATCH-CHECKOUT-CLEARED trace=%s backend=%s", r.cfg.trace, backend)
+	r.logf("DISPATCH-CHECKOUT-CLEARED trace=%s backend=%s instance=%s path=%s",
+		r.cfg.trace, backend, instanceID, path)
 }
 
 // runSession 启动一次远端会话并返回其结果；采样与 env 文件清理在此收尾。
@@ -3843,8 +3880,9 @@ func (r *acpRunner) shouldMigrate(res sessionclient.Result) bool {
 func (r *acpRunner) handleSessionResult(c *client.Client, res sessionclient.Result, i int, targets []preflight.Target) stepResult {
 	b := targets[i].Backend
 	healthName := migrationTargetName(targets[i])
+	instanceID := targetInstanceID(targets[i])
 	if res.Exited {
-		r.mgr.NoteRemoteSuccess(healthName)
+		r.mgr.NoteRemoteSuccessFor(healthName, instanceID)
 		r.pullWorkspace(c)
 		r.emitEnd(res.Code, res.Reason, res.Code != 0)
 		r.endTask(res.Code, "")
@@ -3870,9 +3908,9 @@ func (r *acpRunner) handleSessionResult(c *client.Client, res sessionclient.Resu
 		return stepResult{action: stepMigrate}
 	}
 	if res.NeverConnected || res.Migratable {
-		r.mgr.NoteRemoteFailure(healthName, res.Reason)
+		r.mgr.NoteRemoteFailureFor(healthName, instanceID, res.Reason)
 	} else {
-		r.mgr.NoteRemoteSuccess(healthName)
+		r.mgr.NoteRemoteSuccessFor(healthName, instanceID)
 	}
 	if res.Fallback && i < len(targets)-1 {
 		r.recordStepNext(b.Name, i+1, targets, res.Code, res.Reason, res.ErrorCode)
