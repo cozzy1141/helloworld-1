@@ -233,6 +233,7 @@ func main() {
 		AuthMethod:       *acpAuthMethod,
 		PermissionPolicy: "approve-first",
 		Timeout:          *acpTimeout,
+		Stderr:           os.Stderr,
 	})
 	if err != nil {
 		fatal(err)
