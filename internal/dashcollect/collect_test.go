@@ -1,0 +1,259 @@
+package dashcollect
+
+import (
+	"context"
+	"database/sql"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stickland1101/bridge/internal/bridgedb"
+)
+
+func writeFile(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeFixtures(t *testing.T) Options {
+	t.Helper()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "bridge.db")
+	backends := filepath.Join(dir, "backends.json")
+	leases := filepath.Join(dir, "leases.json")
+	colab := filepath.Join(dir, "colab-lease.json")
+	kaggle := filepath.Join(dir, "kaggle-lease.json")
+	modelscope := filepath.Join(dir, "modelscope-lease.json")
+	sessions := filepath.Join(dir, "sessions.jsonl")
+
+	writeFile(t, backends, `{"backends":[
+		{"name":"local-a","local":true,"priority":10,"session":true,"exec":true,"max_concurrent":2},
+		{"name":"colab-a","url":"http://127.0.0.1:19001","priority":5,"kind":"colab","session":true,"max_concurrent":1}
+	]}`)
+	writeFile(t, leases, `{"version":1,"leases":{"k1":{
+		"key":"k1","agent":"pi","backend":"local","mode":"local","pid":123,
+		"created_at":1700000000,"heartbeat_at":1700000005,
+		"session_id":"secret-session","resume_token":"secret-token"
+	}}}`)
+	writeFile(t, colab, `{"version":1,"leases":[{
+		"id":"cl1","backend":"colab-a","status":"active","role":"active",
+		"started":1700000000,"updated":1700000005,"expires_at":1700003600
+	}]}`)
+	writeFile(t, kaggle, `{"version":1,"leases":[]}`)
+	writeFile(t, modelscope, `{"version":1,"leases":[]}`)
+	writeFile(t, sessions, strings.Join([]string{
+		`{"ts":1700000000,"id":"s1","kind":"START","trace":"tr-1"}`,
+		`{"ts":1700000001,"id":"s1","kind":"CONNECT","backend":"colab-a","trace":"tr-1"}`,
+		`{"ts":1700000005,"id":"s1","kind":"END","backend":"colab-a","code":0,"trace":"tr-1","ms":5000}`,
+	}, "\n")+"\n")
+	return Options{
+		DBPath: dbPath, BackendsPath: backends, LeasesPath: leases,
+		ColabLeasePath: colab, KaggleLeasePath: kaggle, ModelScopeLeasePath: modelscope,
+		SessionsPath: sessions,
+		Now:          func() time.Time { return time.Unix(1700000100, 0) },
+	}
+}
+
+func openReadOnly(t *testing.T, path string) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
+func countRows(t *testing.T, db *sql.DB, table string) int {
+	t.Helper()
+	var n int
+	if err := db.QueryRow("SELECT count(*) FROM " + table).Scan(&n); err != nil {
+		t.Fatalf("count %s: %v", table, err)
+	}
+	return n
+}
+
+func TestCollectOncePopulatesFourDomainsIdempotently(t *testing.T) {
+	opts := writeFixtures(t)
+	for pass := 0; pass < 2; pass++ {
+		res, err := CollectOnce(context.Background(), opts)
+		if err != nil {
+			t.Fatalf("pass %d: %v", pass, err)
+		}
+		if !res.OK || !res.Components.Present || !res.Leases.Present || !res.Sessions.Present || !res.Events.Present {
+			t.Fatalf("pass %d: unexpected result %+v", pass, res)
+		}
+		if res.Components.Rows != 2 || res.Leases.Rows != 2 || res.Sessions.Rows != 1 || res.Events.Rows != 3 {
+			t.Fatalf("pass %d: unexpected rows %+v", pass, res)
+		}
+		if len(res.Skipped) != 0 {
+			t.Fatalf("pass %d: unexpected skipped %v", pass, res.Skipped)
+		}
+	}
+
+	store, err := bridgedb.Open(context.Background(), bridgedb.Options{Path: opts.DBPath, Role: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if h := store.Health(context.Background()); h.Status != "ok" {
+		t.Fatalf("health not ok: %+v", h)
+	}
+	if h := store.Health(context.Background()); h.SchemaVersion != bridgedb.CurrentSchemaVersion {
+		t.Fatalf("schema=%d want %d", h.SchemaVersion, bridgedb.CurrentSchemaVersion)
+	}
+
+	db := openReadOnly(t, opts.DBPath)
+	var journal string
+	if err := db.QueryRow("PRAGMA journal_mode").Scan(&journal); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.EqualFold(journal, "wal") {
+		t.Fatalf("journal_mode=%q want wal", journal)
+	}
+	want := map[string]int{"backends": 2, "leases": 2, "sessions": 1, "events": 3, "source_observations": 4}
+	for table, n := range want {
+		if got := countRows(t, db, table); got != n {
+			t.Fatalf("%s rows=%d want %d (idempotency)", table, got, n)
+		}
+	}
+	var meta string
+	if err := db.QueryRow("SELECT metadata_json FROM leases WHERE lease_id='k1'").Scan(&meta); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(meta, "secret-token") || strings.Contains(meta, "secret-session") {
+		t.Fatalf("lease metadata leaked session credentials: %s", meta)
+	}
+	for _, source := range []string{
+		bridgedb.SourceDashComponents, bridgedb.SourceDashLeases,
+		bridgedb.SourceDashSessions, bridgedb.SourceDashEvents,
+	} {
+		var n int
+		if err := db.QueryRow("SELECT count(*) FROM source_observations WHERE source=?", source).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != 1 {
+			t.Fatalf("source_observations %s rows=%d want 1", source, n)
+		}
+	}
+}
+
+func TestCollectOnceMissingSourcesEmptyStateNoError(t *testing.T) {
+	dir := t.TempDir()
+	opts := Options{
+		DBPath:              filepath.Join(dir, "bridge.db"),
+		BackendsPath:        filepath.Join(dir, "missing-backends.json"),
+		LeasesPath:          filepath.Join(dir, "missing-leases.json"),
+		ColabLeasePath:      filepath.Join(dir, "missing-colab.json"),
+		KaggleLeasePath:     filepath.Join(dir, "missing-kaggle.json"),
+		ModelScopeLeasePath: filepath.Join(dir, "missing-modelscope.json"),
+		SessionsPath:        filepath.Join(dir, "missing-sessions.jsonl"),
+		Now:                 func() time.Time { return time.Unix(1700000100, 0) },
+	}
+	res, err := CollectOnce(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("missing sources must be empty state, got %v", err)
+	}
+	if !res.OK {
+		t.Fatalf("not ok: %+v", res)
+	}
+	for name, d := range map[string]DomainResult{
+		"components": res.Components, "leases": res.Leases,
+		"sessions": res.Sessions, "events": res.Events,
+	} {
+		if d.Present || d.Rows != 0 || d.Observation != nil {
+			t.Fatalf("%s should be empty/unobserved: %+v", name, d)
+		}
+	}
+	if len(res.Skipped) == 0 {
+		t.Fatal("expected skipped source diagnostics")
+	}
+	db := openReadOnly(t, opts.DBPath)
+	for _, table := range []string{"backends", "leases", "sessions", "events"} {
+		if got := countRows(t, db, table); got != 0 {
+			t.Fatalf("%s rows=%d want 0", table, got)
+		}
+	}
+	if got := countRows(t, db, "source_observations"); got != 0 {
+		t.Fatalf("missing sources must not publish fake observations, got %d", got)
+	}
+	var journal string
+	if err := db.QueryRow("PRAGMA journal_mode").Scan(&journal); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.EqualFold(journal, "wal") {
+		t.Fatalf("journal_mode=%q want wal", journal)
+	}
+}
+
+func TestCollectOnceExistingEmptySourcesPublishObservedEmpty(t *testing.T) {
+	dir := t.TempDir()
+	backends := filepath.Join(dir, "backends.json")
+	leases := filepath.Join(dir, "leases.json")
+	colab := filepath.Join(dir, "colab-lease.json")
+	kaggle := filepath.Join(dir, "kaggle-lease.json")
+	modelscope := filepath.Join(dir, "modelscope-lease.json")
+	sessions := filepath.Join(dir, "sessions.jsonl")
+	writeFile(t, backends, `{"backends":[]}`)
+	writeFile(t, leases, `{"version":1,"leases":{}}`)
+	writeFile(t, colab, `{"version":1,"leases":[]}`)
+	writeFile(t, kaggle, `{"version":1,"leases":[]}`)
+	writeFile(t, modelscope, `{"version":1,"leases":[]}`)
+	writeFile(t, sessions, "")
+	opts := Options{
+		DBPath: filepath.Join(dir, "bridge.db"), BackendsPath: backends, LeasesPath: leases,
+		ColabLeasePath: colab, KaggleLeasePath: kaggle, ModelScopeLeasePath: modelscope,
+		SessionsPath: sessions, Now: func() time.Time { return time.Unix(1700000100, 0) },
+	}
+	res, err := CollectOnce(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("existing empty sources: %v", err)
+	}
+	if !res.OK || !res.Components.Present || !res.Leases.Present || !res.Sessions.Present || !res.Events.Present {
+		t.Fatalf("expected observed empty snapshot, got %+v", res)
+	}
+	if res.Components.Rows != 0 || res.Leases.Rows != 0 || res.Sessions.Rows != 0 || res.Events.Rows != 0 {
+		t.Fatalf("expected zero rows, got %+v", res)
+	}
+	db := openReadOnly(t, opts.DBPath)
+	if got := countRows(t, db, "source_observations"); got != 4 {
+		t.Fatalf("observed empty source_observations=%d want 4", got)
+	}
+}
+
+func TestCollectOnceColabOnlyStillPublishesLeases(t *testing.T) {
+	dir := t.TempDir()
+	colab := filepath.Join(dir, "colab-lease.json")
+	writeFile(t, colab, `{"version":1,"leases":[{
+		"id":"cl-only","backend":"colab-a","status":"active","role":"active",
+		"started":1700000000,"updated":1700000005,"expires_at":1700003600
+	}]}`)
+	opts := Options{
+		DBPath:              filepath.Join(dir, "bridge.db"),
+		BackendsPath:        filepath.Join(dir, "missing-backends.json"),
+		LeasesPath:          filepath.Join(dir, "missing-leases.json"),
+		ColabLeasePath:      colab,
+		KaggleLeasePath:     filepath.Join(dir, "missing-kaggle.json"),
+		ModelScopeLeasePath: filepath.Join(dir, "missing-modelscope.json"),
+		SessionsPath:        filepath.Join(dir, "missing-sessions.jsonl"),
+		Now:                 func() time.Time { return time.Unix(1700000100, 0) },
+	}
+	res, err := CollectOnce(context.Background(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Leases.Present || res.Leases.Rows != 1 || res.Components.Present || res.Sessions.Present {
+		t.Fatalf("unexpected result %+v", res)
+	}
+	db := openReadOnly(t, opts.DBPath)
+	if got := countRows(t, db, "leases"); got != 1 {
+		t.Fatalf("leases rows=%d want 1", got)
+	}
+	if got := countRows(t, db, "source_observations"); got != 1 {
+		t.Fatalf("source_observations=%d want 1", got)
+	}
+}

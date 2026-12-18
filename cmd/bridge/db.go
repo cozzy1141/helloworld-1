@@ -33,8 +33,12 @@ func cmdDB(args []string) {
 	laneqPath := fs.String("laneq", lanequeue.DefaultPath(), "legacy lanequeue SQLite（只读）")
 	backendsPath := fs.String("backends", defaultConfigPath(), "import-dash: legacy backends.json（只读）")
 	leasesPath := fs.String("leases", "", "import-dash: legacy leases.json（只读；空=默认路径）")
-	colabLeasePath := fs.String("colab-lease", "", "import-dash: legacy colab-lease.json（只读；空=默认路径）")
-	sessionsPath := fs.String("sessions", "", "import-dash: legacy session-events.jsonl（只读；空=默认路径）")
+	colabLeasePath := fs.String("colab-lease", "", "import-dash/collect-dash: legacy colab-lease.json（只读；空=默认路径）")
+	kaggleLeasePath := fs.String("kaggle-lease", "", "import-dash/collect-dash: legacy kaggle-lease.json（只读；空=默认路径）")
+	modelScopeLeasePath := fs.String("modelscope-lease", "", "import-dash/collect-dash: legacy modelscope-lease.json（只读；空=默认路径）")
+	sessionsPath := fs.String("sessions", "", "import-dash/collect-dash: legacy session-events.jsonl（只读；空=默认路径）")
+	collectInterval := fs.Duration("interval", 10*time.Second, "collect-dash: 采集间隔")
+	collectOnce := fs.Bool("once", false, "collect-dash: 只采集一轮后退出")
 	statusPath := fs.String("relay-status", relayctl.DefaultStatusPath(), "legacy relay-status.json（只读）")
 	providerStatusDir := fs.String("provider-status-dir", "", "provider-status JSON 目录（只读；空=按 dash 默认目录发现）")
 	jsonOut := fs.Bool("json", false, "输出 JSON")
@@ -101,6 +105,33 @@ func cmdDB(args []string) {
 			colabLease: cp, sessionsPath: sp, laneqPath: *laneqPath,
 			jsonOut: *jsonOut, dryRun: *dryRun,
 		})
+	case "collect-dash":
+		lp := *leasesPath
+		if lp == "" {
+			lp = sched.DefaultLeasesPath()
+		}
+		cp := *colabLeasePath
+		if cp == "" {
+			cp = sched.DefaultColabLeasePath()
+		}
+		kp := *kaggleLeasePath
+		if kp == "" {
+			kp = sched.DefaultKaggleLeasePath()
+		}
+		mp := *modelScopeLeasePath
+		if mp == "" {
+			mp = sched.DefaultModelScopeLeasePath()
+		}
+		sp := *sessionsPath
+		if sp == "" {
+			sp = sessionlog.DefaultPath()
+		}
+		dbCollectDash(dashCollectCLIOptions{
+			dbPath: *dbPath, backendsPath: *backendsPath, leasesPath: lp,
+			colabLease: cp, kaggleLease: kp, modelScopeLease: mp,
+			sessionsPath: sp, interval: *collectInterval, once: *collectOnce,
+			jsonOut: *jsonOut,
+		})
 	case "cred-events":
 		dbCredEvents(*dbPath, *credLane, *credRepo, *credRef, *credDecision, *credCode, *credEntry, *credSinceMS, *credUntilMS, *credLimit, *jsonOut)
 	case "cred-denials":
@@ -120,14 +151,14 @@ func cmdDB(args []string) {
 		dbUsage(os.Stderr)
 		os.Exit(2)
 	}
-	if len(rest) > 0 && sub != "health" && sub != "migrate" && sub != "import-laneq" && sub != "import-relay" && sub != "import-provider-status" && sub != "import-dash" && sub != "cred-events" && sub != "cred-denials" && sub != "prune-cred-events" && sub != "prune-events" && sub != "deploy-canary-record" && sub != "deploy-canary-list" {
+	if len(rest) > 0 && sub != "health" && sub != "migrate" && sub != "import-laneq" && sub != "import-relay" && sub != "import-provider-status" && sub != "import-dash" && sub != "collect-dash" && sub != "cred-events" && sub != "cred-denials" && sub != "prune-cred-events" && sub != "prune-events" && sub != "deploy-canary-record" && sub != "deploy-canary-list" {
 		fmt.Fprintf(os.Stderr, "db %s 不接受位置参数: %s\n", sub, strings.Join(rest, " "))
 		os.Exit(2)
 	}
 }
 
 func dbUsage(w io.Writer) {
-	fmt.Fprint(w, `用法: bridge db <serve|health|migrate|import-laneq|import-relay|import-provider-status|import-dash|cred-events|cred-denials|prune-cred-events|prune-events|deploy-canary-record|deploy-canary-list> [flags]
+	fmt.Fprint(w, `用法: bridge db <serve|health|migrate|import-laneq|import-relay|import-provider-status|import-dash|collect-dash|cred-events|cred-denials|prune-cred-events|prune-events|deploy-canary-record|deploy-canary-list> [flags]
 
 serve                  [-db PATH] -socket PATH      前台运行单写者；v1 只接收 relay 状态镜像
 health                 [-db PATH] [-json]           SQLite 只读检查；不创建主 DB、不迁移
@@ -141,6 +172,10 @@ import-provider-status [-db PATH] [-provider-status-dir DIR] [-dry-run] [-json]
 import-dash            [-db PATH] [-backends PATH] [-leases PATH] [-colab-lease PATH]
                        [-sessions PATH] [-laneq PATH] [-dry-run] [-json]
                        从 dash legacy JSON/JSONL/lanequeue 回填 components/leases/sessions/events/lane_queue 快照与观测水位（缺失文件跳过，不伪造已观测空集）
+collect-dash           [-db PATH] [-backends PATH] [-leases PATH] [-colab-lease PATH]
+                       [-kaggle-lease PATH] [-modelscope-lease PATH] [-sessions PATH]
+                       [-interval 10s] [-once] [-json]
+                       常驻/单轮采集 components/leases/sessions/events 入统一 DB（WAL；缺失文件=空态不报错，不伪造已观测空集）
 cred-events            [-db PATH] [-lane X] [-repo X] [-ref X] [-decision allow|deny] [-code X] [-entry X]
                        [-since-ms N] [-until-ms N] [-limit N] [-json]
                        只读查询 cred_events（缺失 DB=空态，不建库）
