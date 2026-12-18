@@ -139,6 +139,9 @@ class EntrypointTest(unittest.TestCase):
                 "BRIDGE_CONFIG": str(config),
                 "BRIDGE_STATE_DIR": str(state),
                 "BRIDGE_LANE_INTERVAL": "1s",
+                "BRIDGE_LANE_QUEUE": str(tmp / "isolated" / "queue.db"),
+                "BRIDGE_DISPATCH_LEDGER": str(tmp / "isolated" / "dispatch.jsonl"),
+                "BRIDGE_LANE_SINK_LEDGER": str(tmp / "isolated" / "sink-ledger.jsonl"),
             }
         )
         (tmp / "home").mkdir()
@@ -223,6 +226,33 @@ class EntrypointTest(unittest.TestCase):
             env["BRIDGE_LANE_SINK_MODE"] = "real"
             self._run_reject(env, "BRIDGE_LANE_ALLOW_REAL=1")
             self.assertFalse(log.exists(), "guard must fail before spawning either process")
+
+    def test_rejects_shadow_without_explicit_isolated_state(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            env, _ = self._setup(
+                tmp, f"BRIDGE_LANE_DISPATCH_TOKEN={SYNTHETIC_TOKEN}\n"
+            )
+            del env["BRIDGE_LANE_QUEUE"]
+            self._run_reject(env, "shadow mode requires explicit isolated BRIDGE_LANE_QUEUE")
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            env, _ = self._setup(
+                tmp, f"BRIDGE_LANE_DISPATCH_TOKEN={SYNTHETIC_TOKEN}\n"
+            )
+            env["BRIDGE_DISPATCH_LEDGER"] = "/home/collin/.local/state/bridge/dispatches.jsonl"
+            self._run_reject(env, "shadow mode refuses production/shared path in BRIDGE_DISPATCH_LEDGER")
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            env, _ = self._setup(
+                tmp, f"BRIDGE_LANE_DISPATCH_TOKEN={SYNTHETIC_TOKEN}\n"
+            )
+            env["BRIDGE_DB_ENABLE"] = "lane_queue"
+            env["BRIDGE_DB_DUAL_WRITE"] = "1"
+            env.pop("BRIDGE_DB", None)
+            self._run_reject(env, "shadow mode requires isolated BRIDGE_DB")
 
     def test_rejects_unsafe_env_file_missing_token_and_nonloopback_url(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -145,6 +145,8 @@ func cmdLaneq(args []string) {
 
 	flagArgs, rest := splitFlags(args, "json", "quiet", "once", "poll", "sink-paused")
 	fs.Parse(flagArgs)
+	setFlags := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
 	sub := "help"
 	if len(rest) > 0 {
 		sub = rest[0]
@@ -166,6 +168,18 @@ func cmdLaneq(args []string) {
 	case "resume":
 		laneqPause(rest, *dbPath, *ledgerPath, *maxDepth, *unifiedDB, *resumeReason, false, *jsonOut)
 	case "serve":
+		if err := lanequeue.ValidateShadowQueueIsolation(lanequeue.ShadowIsolation{
+			Mode:            lanequeue.ShadowModeFromEnv(),
+			QueuePath:       *dbPath,
+			QueueExplicit:   setFlags["db"] || strings.TrimSpace(os.Getenv("BRIDGE_LANE_QUEUE")) != "",
+			LedgerPath:      *ledgerPath,
+			LedgerExplicit:  setFlags["ledger"] || strings.TrimSpace(os.Getenv("BRIDGE_DISPATCH_LEDGER")) != "",
+			UnifiedPath:     laneqUnifiedWritePath(*unifiedDB),
+			UnifiedExplicit: strings.TrimSpace(os.Getenv("BRIDGE_DB")) != "",
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "bridge laneq serve: 拒绝启动（%v）\n", err)
+			os.Exit(2)
+		}
 		laneqServe(*dbPath, *ledgerPath, *maxDepth, *maxBacktestDepth, *maxAttempts, *unifiedDB, *interval, *once, *healthListen,
 			*dispatchURL, *tokenEnv, *dispatchTimeout, *grantLease, *dispatchedTTL,
 			*retryBackoff, *maxBatch, *configPath, *jsonOut, *quiet,
@@ -183,6 +197,10 @@ func cmdLaneq(args []string) {
 	case "inbox-wake":
 		laneqInboxWake(rest, *inboxRoot, *inboxWatermark, *inboxDebounce, *inboxPoll, *jsonOut)
 	case "sink":
+		if err := lanequeue.ValidateShadowSinkIsolation(*sinkMode, *sinkLedger, setFlags["sink-ledger"] || strings.TrimSpace(os.Getenv("BRIDGE_LANE_SINK_LEDGER")) != ""); err != nil {
+			fmt.Fprintf(os.Stderr, "bridge laneq sink: 拒绝启动（%v）\n", err)
+			os.Exit(2)
+		}
 		laneqSink(*sinkListen, *sinkMode, *sinkPaused, *sinkLedger, *sinkModels, *sinkTokenEnv,
 			*sinkCodegBase, *sinkCodegTokenEnv, *sinkCodegTimeout, *sinkSetModeSettle,
 			*sinkSpawnTimeout, *sinkSpawnPoll, *sinkSettings, *sinkPromptRoot,

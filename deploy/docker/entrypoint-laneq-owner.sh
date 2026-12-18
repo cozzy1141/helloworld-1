@@ -115,6 +115,57 @@ if [ ! -r "$CONFIG" ]; then
   die "backends.json is not readable: $CONFIG"
 fi
 
+is_prod_state_path() {
+  case "$1" in
+    /home/collin/.local/state/bridge|/home/collin/.local/state/bridge/*|\
+    /home/bridge/.local/state/bridge|/home/bridge/.local/state/bridge/*|\
+    /root/.local/state/bridge|/root/.local/state/bridge/*|\
+    /tmp/bridge-state|/tmp/bridge-state/*)
+      return 0 ;;
+  esac
+  return 1
+}
+
+is_truthy() {
+  case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+    1|true|yes|on|all|'*') return 0 ;;
+  esac
+  return 1
+}
+
+if [ "$MODE" = "shadow" ]; then
+  for iso_var in BRIDGE_LANE_QUEUE BRIDGE_DISPATCH_LEDGER BRIDGE_LANE_SINK_LEDGER; do
+    iso_val="${!iso_var:-}"
+    if [ -z "$iso_val" ]; then
+      die "shadow mode requires explicit isolated $iso_var (refuse shared production default)"
+    fi
+    if is_prod_state_path "$iso_val"; then
+      die "shadow mode refuses production/shared path in $iso_var"
+    fi
+  done
+  db_writes_on=0
+  case "$(printf '%s' "${BRIDGE_DB_WRITE:-}" | tr '[:upper:]' '[:lower:]')" in
+    0|false|off|none|no|disabled) ;;
+    *)
+      if [ -n "${BRIDGE_DB_ENABLE:-}" ]; then
+        case "$(printf '%s' "${BRIDGE_DB_ENABLE:-}" | tr '[:upper:]' '[:lower:]')" in
+          *lane_queue*|*laneq*|*lane-queue*|*queue*|all|'*') db_writes_on=1 ;;
+        esac
+      elif is_truthy "${BRIDGE_DB_DUAL_WRITE:-}" || [ -n "${BRIDGE_DB:-}" ]; then
+        db_writes_on=1
+      fi
+      ;;
+  esac
+  if [ "$db_writes_on" -eq 1 ]; then
+    if [ -z "${BRIDGE_DB:-}" ]; then
+      die "shadow mode requires isolated BRIDGE_DB when unified DB writes are enabled"
+    fi
+    if is_prod_state_path "$BRIDGE_DB"; then
+      die "shadow mode refuses production/shared path in BRIDGE_DB"
+    fi
+  fi
+fi
+
 sink_pid=""
 owner_pid=""
 
