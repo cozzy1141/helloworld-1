@@ -467,8 +467,16 @@ def build_card(
         balance = None
     sessions_raw = rec.get("sessions") if isinstance(rec.get("sessions"), dict) else {}
     sessions = {
-        "active": int(_number(sessions_raw.get("active"), 0)),
-        "max": int(_number(sessions_raw.get("max"), 0)),
+        "active": (
+            None
+            if sessions_raw.get("active") is None
+            else int(_number(sessions_raw.get("active"), 0))
+        ),
+        "max": (
+            None
+            if sessions_raw.get("max") is None
+            else int(_number(sessions_raw.get("max"), 0))
+        ),
     }
     health_ok = rec.get("health_ok") if isinstance(rec.get("health_ok"), bool) else None
     if controls is None:
@@ -649,7 +657,7 @@ def _card_from_backend(
         "health_ok": backend.get("health_ok"),
         "load": backend.get("load"),
         "mem_pct": backend.get("mem_pct"),
-        "sessions": backend.get("sessions") or {"active": 0, "max": 0},
+        "sessions": backend.get("sessions") or {"active": None, "max": None},
         "balance": backend.get("balance"),
         "region": backend.get("region") or "",
         "size": backend.get("size") or "",
@@ -658,6 +666,13 @@ def _card_from_backend(
         "degraded": bool(backend.get("degraded")),
         "kind": doc.get("kind") or "leased",
     }
+    # 租约生命周期扩展（provider-status lease.activated_at/reclaimed_at/
+    # reclaim_reason）：透传给 build_card 计算/展示，不伪造旧记录缺失值。
+    for key in ("activated_at", "reclaimed_at", "reclaim_reason"):
+        if lease.get(key) is not None:
+            rec[key] = lease.get(key)
+        elif backend.get(key) is not None:
+            rec[key] = backend.get(key)
     card = build_card(
         str(doc.get("provider") or ""), rec, marker,
         {"day": "", "accounts": {}}, paths, now,
@@ -665,11 +680,16 @@ def _card_from_backend(
         controls={"stop": False, "takeover": False, "sentinel": False},
     )
     # 读侧显式陈旧标注：按当前时钟重算（不信任文件里可能过期的 stale 字段）。
+    # 旧文档没有 telemetry 扩展时也显式投影 source=missing（no_data），
+    # 不用缺失字段伪造 0。
     raw_telemetry = backend.get("telemetry")
-    if isinstance(raw_telemetry, dict):
-        view = executor_telemetry.evaluate_telemetry(raw_telemetry, now=now)
-        view["backend"] = str(backend.get("name") or view.get("backend") or "")
-        card["telemetry"] = view
+    if not isinstance(raw_telemetry, dict):
+        raw_telemetry = executor_telemetry.missing_snapshot(
+            str(backend.get("name") or "")
+        )
+    view = executor_telemetry.evaluate_telemetry(raw_telemetry, now=now)
+    view["backend"] = str(backend.get("name") or view.get("backend") or "")
+    card["telemetry"] = view
     return card
 
 

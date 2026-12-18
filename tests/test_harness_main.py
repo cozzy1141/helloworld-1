@@ -38,10 +38,18 @@ class HarnessMainTest(unittest.TestCase):
 
     def test_help_passthrough(self):
         # --help 只让 argparse 打印帮助就退出，不做任何实际工作。
-        for tool in ("env-report", "bench", "deploy-cf"):
+        for tool in ("env-report", "bench", "deploy-cf", "cred"):
             r = self._run(tool, "--help")
             self.assertEqual(r.returncode, 0, (tool, r.stderr))
             self.assertIn("usage:", r.stdout.lower() + r.stderr.lower())
+
+    def test_cred_module_entry_help(self):
+        # 回归：runpy 执行 harness.cred 时仓库根目录 sys.path 里没有 harness/，
+        # cred.py 必须自己把同目录放进 sys.path，否则 import config 失败。
+        r = self._run("cred", "--help")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("ModuleNotFoundError", r.stderr)
+        self.assertIn("cred", (r.stdout + r.stderr).lower())
 
     def test_main_returns_2_without_args(self):
         self.assertEqual(hm.main([]), 2)
