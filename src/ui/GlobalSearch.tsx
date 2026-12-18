@@ -115,18 +115,29 @@ export function GlobalSearch({
   }, [hits.length]);
 
   const close = useCallback(() => onClose(), [onClose]);
+  // The shell re-renders while an Escape keydown is still being dispatched (its
+  // own document handler clears menus/panels). If this effect depended on the
+  // per-render `close` identity it would remove its listener mid-dispatch and
+  // the event would never reach the new one, so Escape silently did nothing.
+  // Keep one listener for the whole open period and read the latest onClose
+  // through a ref instead.
+  const closeRef = useRef(close);
+  closeRef.current = close;
 
   useEffect(() => {
     if (!open) return;
+    // Capture phase: this overlay is modal, so Escape belongs to it before any
+    // inner composer/menu handler can act on (or swallow) the key.
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        close();
-      }
+      if (event.key !== "Escape" || event.isComposing) return;
+      event.preventDefault();
+      // Do not let the same Escape also dismiss panels layered underneath.
+      event.stopPropagation();
+      closeRef.current();
     };
-    document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
-  }, [open, close]);
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => document.removeEventListener("keydown", onKeyDown, true);
+  }, [open]);
 
   if (!open) return null;
 
@@ -153,9 +164,8 @@ export function GlobalSearch({
     }
   };
 
-  const showPrompt = phase === "idle" && !settledQuery.trim();
   const showLoading = phase === "loading";
-  const showEmpty = !showPrompt && !showLoading && phase === "done" && hits.length === 0;
+  const showEmpty = !showLoading && phase === "done" && hits.length === 0;
 
   return (
     <div
@@ -199,11 +209,6 @@ export function GlobalSearch({
           autoComplete="off"
           spellCheck={false}
         />
-        {showPrompt ? (
-          <p className="oa-gsearch-hint" data-testid="global-search-prompt">
-            输入关键词后搜索本机会话的标题与消息内容。
-          </p>
-        ) : null}
         {showLoading ? (
           <p className="oa-gsearch-hint" data-testid="global-search-loading" aria-busy="true">
             搜索中…
@@ -211,7 +216,7 @@ export function GlobalSearch({
         ) : null}
         {showEmpty ? (
           <p className="oa-gsearch-hint" data-testid="global-search-empty">
-            无匹配：本机会话里没有包含“{settledQuery.trim()}”的标题或消息。
+            无匹配：“{settledQuery.trim()}”
           </p>
         ) : null}
         <ul className="oa-gsearch-results" data-testid="global-search-results" id="oa-gsearch-results" role="listbox">
@@ -246,10 +251,6 @@ export function GlobalSearch({
           })}
         </ul>
         <div className="oa-gsearch-foot">
-          <span>
-            <kbd>↑</kbd>
-            <kbd>↓</kbd> 选择 · <kbd>Enter</kbd> 打开 · <kbd>Esc</kbd> 关闭
-          </span>
           <span data-testid="global-search-count">{hits.length} 条</span>
         </div>
       </div>

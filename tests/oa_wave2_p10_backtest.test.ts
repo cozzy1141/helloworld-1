@@ -281,7 +281,8 @@ test("panel renders the honest copy and tab-bound status labels", async () => {
   await wake(store, { queues: queue, tasks: taskSink }, { now: clock.now });
 
   const html = renderToStaticMarkup(createElement(CronPanel, { store, now: clock.now }));
-  assert.match(html, /关闭标签页即停止/);
+  assert.match(html, /关闭标签页即停止 · 最多补跑一次/);
+  assert.doesNotMatch(html, /60 秒轮询仅在本页存活时生效/);
   assert.match(html, /catch-up running/);
   assert.match(html, /missed \(tab closed\)/);
   assert.match(html, /missed 1 run while closed/);

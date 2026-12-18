@@ -569,8 +569,7 @@ async function main(): Promise<void> {
     `readOnlyMode=true allowWriteTools=3 forms -> exposed=${JSON.stringify(roExposed)}; selectExposedTools=${JSON.stringify(roSelected)}`,
   );
 
-  // The secret must not leak into localStorage, the DOM or the wire.
-  // Write-side contract (reports/oa-vault-write-contract-20261201.md): the
+  // The secret must not leak into localStorage, the DOM or the wire: the
   // header name is persisted, the value never is.
   const html = renderToStaticMarkup(createElement(McpToolsPanel, { tools: registry.exposed, registry }));
   const wireText = requests.map((item) => `${item.url}\n${JSON.stringify(item.headers)}\n${item.body}`).join("\n");

@@ -1,6 +1,6 @@
 /**
  * OA-GAP-Q4 live-path test (3627 reaudit §Q4) — drives the real Wave3App in
- * jsdom with a mock `/api/proxy` fetch (no real key, no vault):
+ * jsdom with a mock `/api/proxy` fetch (no real key, no local secret store):
  *  - Phase A (entry compaction): a seeded long transcript crosses the
  *    (host-overridden small) threshold on the next user prompt → a summary
  *    request goes through the same gateway streamFn, a real `compaction`

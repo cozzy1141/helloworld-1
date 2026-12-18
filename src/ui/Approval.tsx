@@ -331,7 +331,7 @@ export function Approval(props: ApprovalProps): ReactElement {
               checked={snapshot.mode === "auto"}
               onChange={() => controller.setMode("auto")}
             />{" "}
-            auto（按路径模式自动放行）
+            auto（按路径放行）
           </label>
           <input
             aria-label="auto-approve patterns"

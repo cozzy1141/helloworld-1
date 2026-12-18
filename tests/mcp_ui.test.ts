@@ -79,7 +79,7 @@ test("server config: add / edit / delete with confirmation, localStorage persist
   assert.equal(added.protocol, "2026-07-28");
   assert.ok(storage.raw().includes("2026-07-28"), "protocol version must be persisted");
   assert.equal(registry.getConfigs().length, 1);
-  // Write-side contract (reports/oa-vault-write-contract-20261201.md): the
+  // MCP auth-header values stay out of the persisted payload: the
   // header NAME is persisted, the value never is. A store rebuilt in the same
   // session still resolves the value from the session secret sink.
   const reloaded = new McpServerConfigStore(storage).get("demo_server");
@@ -110,7 +110,9 @@ test("server config: add / edit / delete with confirmation, localStorage persist
   const html = panelHtml(registry);
   assert.ok(html.includes("data-testid=\"mcp-server-config\""));
   assert.ok(!html.includes("test-token"), "secret must never be rendered into the DOM");
-  assert.ok(html.includes("浏览器不支持 stdio"), "stdio must be explicitly ruled out");
+  // OA-STRIP-EXPLAINERS: the stdio explanation was shortened to the plain
+  // label 「仅 Streamable HTTP」 (browser tabs cannot spawn stdio children).
+  assert.ok(html.includes("仅 Streamable HTTP"), "stdio must be explicitly ruled out");
   assert.throws(
     () => registry.addConfig({ name: "Bad", url: "http://mcp.example.test/mcp" }),
     /仅支持 https/,

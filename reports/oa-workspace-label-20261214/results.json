@@ -1,0 +1,130 @@
+{
+  "meta": {
+    "url": "http://127.0.0.1:35863/",
+    "time": "2026-12-14T15:49:30.011Z",
+    "checks": [
+      {
+        "id": "desktop:right-panel-start-closed",
+        "desc": "right panel starts collapsed",
+        "pass": true,
+        "detail": "data-right-open=false"
+      },
+      {
+        "id": "desktop:header-settings-entry",
+        "desc": "header has single settings toggle",
+        "pass": true,
+        "detail": "count=1"
+      },
+      {
+        "id": "desktop:menu-no-workspace-entry",
+        "desc": "more menu has no 打开工作区 / 工作区 entry",
+        "pass": true,
+        "detail": "menuText=\"新建任务\""
+      },
+      {
+        "id": "desktop:menu-no-settings-entry",
+        "desc": "more menu has no duplicated settings entry",
+        "pass": true,
+        "detail": "menuText=\"新建任务\""
+      },
+      {
+        "id": "desktop:menu-only-new-task",
+        "desc": "more menu contains only 新建任务",
+        "pass": true,
+        "detail": "items=[\"新建任务\"]"
+      },
+      {
+        "id": "desktop:new-task-behavior",
+        "desc": "新建任务 closes menu and does not open right panel",
+        "pass": true,
+        "detail": "right false->false, menuGone=true"
+      },
+      {
+        "id": "desktop:settings-opens-right-panel",
+        "desc": "header settings toggle opens right panel",
+        "pass": true,
+        "detail": "data-right-open=true aria-label=\"打开设置面板\""
+      },
+      {
+        "id": "desktop:panel-is-settings",
+        "desc": "right panel is the settings panel (header 设置, 模型与网关/开发者模式)",
+        "pass": true,
+        "detail": "aria-label=设置面板, header=设置, has网关=true, has开发者=true"
+      },
+      {
+        "id": "desktop:no-workspace-mislabel",
+        "desc": "settings panel carries no 工作区 header/label",
+        "pass": true,
+        "detail": "设置 全屏 收起 模型与网关 网关地址 API key 未配置网关地址和 API key 模型：Auto · deepseek/deepseek-flash 切换模型 思考 off minimal low medium high xhigh"
+      },
+      {
+        "id": "desktop:no-page-errors",
+        "desc": "no page errors",
+        "pass": true,
+        "detail": ""
+      },
+      {
+        "id": "narrow540:right-panel-start-closed",
+        "desc": "right panel starts collapsed",
+        "pass": true,
+        "detail": "data-right-open=false"
+      },
+      {
+        "id": "narrow540:header-settings-entry",
+        "desc": "header has single settings toggle",
+        "pass": true,
+        "detail": "count=1"
+      },
+      {
+        "id": "narrow540:menu-no-workspace-entry",
+        "desc": "more menu has no 打开工作区 / 工作区 entry",
+        "pass": true,
+        "detail": "menuText=\"新建任务\""
+      },
+      {
+        "id": "narrow540:menu-no-settings-entry",
+        "desc": "more menu has no duplicated settings entry",
+        "pass": true,
+        "detail": "menuText=\"新建任务\""
+      },
+      {
+        "id": "narrow540:menu-only-new-task",
+        "desc": "more menu contains only 新建任务",
+        "pass": true,
+        "detail": "items=[\"新建任务\"]"
+      },
+      {
+        "id": "narrow540:new-task-behavior",
+        "desc": "新建任务 closes menu and does not open right panel",
+        "pass": true,
+        "detail": "right false->false, menuGone=true"
+      },
+      {
+        "id": "narrow540:settings-opens-right-panel",
+        "desc": "header settings toggle opens right panel",
+        "pass": true,
+        "detail": "data-right-open=true aria-label=\"打开设置面板\""
+      },
+      {
+        "id": "narrow540:panel-is-settings",
+        "desc": "right panel is the settings panel (header 设置, 模型与网关/开发者模式)",
+        "pass": true,
+        "detail": "aria-label=设置面板, header=设置, has网关=true, has开发者=true"
+      },
+      {
+        "id": "narrow540:no-workspace-mislabel",
+        "desc": "settings panel carries no 工作区 header/label",
+        "pass": true,
+        "detail": "设置 收起 模型与网关 网关地址 API key 未配置网关地址和 API key 模型：Auto · deepseek/deepseek-flash 切换模型 思考 off minimal low medium high xhigh ma"
+      },
+      {
+        "id": "narrow540:no-page-errors",
+        "desc": "no page errors",
+        "pass": true,
+        "detail": ""
+      }
+    ],
+    "passed": 20,
+    "failed": 0
+  }
+}

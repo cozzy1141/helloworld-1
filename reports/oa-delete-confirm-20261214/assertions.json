@@ -1,0 +1,238 @@
+{
+  "url": "http://127.0.0.1:8899/",
+  "results": [
+    {
+      "check": "desktop-1440: three seeded sessions listed",
+      "ok": true,
+      "detail": "[{\"id\": \"sess-a\", \"title\": \"删除测试 A\", \"active\": true}, {\"id\": \"sess-b\", \"title\": \"删除测试 B\", \"active\": false}, {\"id\": \"sess-c\", \"title\": \"保留测试 C\", \"active\": false}]"
+    },
+    {
+      "check": "desktop-1440: active session is A",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "desktop-1440: row B disappears immediately",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "desktop-1440: undo toast names the deleted session",
+      "ok": true,
+      "detail": "已删除会话「删除测试 B」撤销"
+    },
+    {
+      "check": "desktop-1440: undo button is visible",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "desktop-1440: toast fits the viewport",
+      "ok": true,
+      "detail": "{\"x\": 603.484375, \"y\": 832, \"width\": 233.03125, \"height\": 48}"
+    },
+    {
+      "check": "desktop-1440: undo restores the row",
+      "ok": true,
+      "detail": "[{\"id\": \"sess-a\", \"title\": \"删除测试 A\", \"active\": true}, {\"id\": \"sess-b\", \"title\": \"删除测试 B\", \"active\": false}, {\"id\": \"sess-c\", \"title\": \"保留测试 C\", \"active\": false}]"
+    },
+    {
+      "check": "desktop-1440: undo toast is honest",
+      "ok": true,
+      "detail": "已恢复会话「删除测试 B」"
+    },
+    {
+      "check": "desktop-1440: undo survives a reload",
+      "ok": true,
+      "detail": "[{\"id\": \"sess-a\", \"title\": \"删除测试 A\", \"active\": true}, {\"id\": \"sess-b\", \"title\": \"删除测试 B\", \"active\": false}, {\"id\": \"sess-c\", \"title\": \"保留测试 C\", \"active\": false}]"
+    },
+    {
+      "check": "desktop-1440: undo toast expires after ~6s",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "desktop-1440: lapsed deletion stays deleted after reload",
+      "ok": true,
+      "detail": "[{\"id\": \"sess-a\", \"title\": \"删除测试 A\", \"active\": true}, {\"id\": \"sess-c\", \"title\": \"保留测试 C\", \"active\": false}]"
+    },
+    {
+      "check": "desktop-1440: deleting the active session leaves the existing session",
+      "ok": true,
+      "detail": "[{\"id\": \"sess-c\", \"title\": \"保留测试 C\", \"active\": true}]"
+    },
+    {
+      "check": "desktop-1440: the surviving session becomes active",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "desktop-1440: no 「已新建任务」 toast on delete",
+      "ok": true,
+      "detail": "已删除会话「删除测试 A」撤销"
+    },
+    {
+      "check": "desktop-1440: no 「已新建任务」 text anywhere on the page",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "desktop-1440: no unnamed auto-created row",
+      "ok": true,
+      "detail": "[{\"id\": \"sess-c\", \"title\": \"保留测试 C\", \"active\": true}]"
+    },
+    {
+      "check": "desktop-1440: active-delete result survives reload",
+      "ok": true,
+      "detail": "[{\"id\": \"sess-c\", \"title\": \"保留测试 C\", \"active\": true}]"
+    },
+    {
+      "check": "desktop-1440: deleting the last session shows the empty state",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "desktop-1440: last delete still offers undo",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "desktop-1440: last delete does not say 已新建任务",
+      "ok": true,
+      "detail": "已删除会话「保留测试 C」撤销"
+    },
+    {
+      "check": "desktop-1440: undo brings the last session back",
+      "ok": true,
+      "detail": "[{\"id\": \"sess-c\", \"title\": \"保留测试 C\", \"active\": true}]"
+    },
+    {
+      "check": "desktop-1440: undo reopens it as the active session",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "desktop-1440: no page errors",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "narrow-540: three seeded sessions listed",
+      "ok": true,
+      "detail": "[{\"id\": \"sess-a\", \"title\": \"删除测试 A\", \"active\": true}, {\"id\": \"sess-b\", \"title\": \"删除测试 B\", \"active\": false}, {\"id\": \"sess-c\", \"title\": \"保留测试 C\", \"active\": false}]"
+    },
+    {
+      "check": "narrow-540: active session is A",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "narrow-540: row B disappears immediately",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "narrow-540: undo toast names the deleted session",
+      "ok": true,
+      "detail": "已删除会话「删除测试 B」撤销"
+    },
+    {
+      "check": "narrow-540: undo button is visible",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "narrow-540: toast fits the viewport",
+      "ok": true,
+      "detail": "{\"x\": 153.484375, \"y\": 832, \"width\": 233.03125, \"height\": 48}"
+    },
+    {
+      "check": "narrow-540: undo restores the row",
+      "ok": true,
+      "detail": "[{\"id\": \"sess-a\", \"title\": \"删除测试 A\", \"active\": true}, {\"id\": \"sess-b\", \"title\": \"删除测试 B\", \"active\": false}, {\"id\": \"sess-c\", \"title\": \"保留测试 C\", \"active\": false}]"
+    },
+    {
+      "check": "narrow-540: undo toast is honest",
+      "ok": true,
+      "detail": "已恢复会话「删除测试 B」"
+    },
+    {
+      "check": "narrow-540: undo survives a reload",
+      "ok": true,
+      "detail": "[{\"id\": \"sess-a\", \"title\": \"删除测试 A\", \"active\": true}, {\"id\": \"sess-b\", \"title\": \"删除测试 B\", \"active\": false}, {\"id\": \"sess-c\", \"title\": \"保留测试 C\", \"active\": false}]"
+    },
+    {
+      "check": "narrow-540: undo toast expires after ~6s",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "narrow-540: lapsed deletion stays deleted after reload",
+      "ok": true,
+      "detail": "[{\"id\": \"sess-a\", \"title\": \"删除测试 A\", \"active\": true}, {\"id\": \"sess-c\", \"title\": \"保留测试 C\", \"active\": false}]"
+    },
+    {
+      "check": "narrow-540: deleting the active session leaves the existing session",
+      "ok": true,
+      "detail": "[{\"id\": \"sess-c\", \"title\": \"保留测试 C\", \"active\": true}]"
+    },
+    {
+      "check": "narrow-540: the surviving session becomes active",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "narrow-540: no 「已新建任务」 toast on delete",
+      "ok": true,
+      "detail": "已删除会话「删除测试 A」撤销"
+    },
+    {
+      "check": "narrow-540: no 「已新建任务」 text anywhere on the page",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "narrow-540: no unnamed auto-created row",
+      "ok": true,
+      "detail": "[{\"id\": \"sess-c\", \"title\": \"保留测试 C\", \"active\": true}]"
+    },
+    {
+      "check": "narrow-540: active-delete result survives reload",
+      "ok": true,
+      "detail": "[{\"id\": \"sess-c\", \"title\": \"保留测试 C\", \"active\": true}]"
+    },
+    {
+      "check": "narrow-540: deleting the last session shows the empty state",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "narrow-540: last delete still offers undo",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "narrow-540: last delete does not say 已新建任务",
+      "ok": true,
+      "detail": "已删除会话「保留测试 C」撤销"
+    },
+    {
+      "check": "narrow-540: undo brings the last session back",
+      "ok": true,
+      "detail": "[{\"id\": \"sess-c\", \"title\": \"保留测试 C\", \"active\": true}]"
+    },
+    {
+      "check": "narrow-540: undo reopens it as the active session",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "narrow-540: no page errors",
+      "ok": true,
+      "detail": ""
+    }
+  ],
+  "passed": 46,
+  "total": 46,
+  "at": "2026-12-14T10:53:12Z"
+}

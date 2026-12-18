@@ -83,19 +83,18 @@ test("Q5 settings: default is off and only the documented ladder is accepted", (
   }
 });
 
-test("Q5 acceptance ③: level persists across reload while apiKey stays memory-only", () => {
+test("Q5 acceptance ③: level and apiKey both persist across reload", () => {
   const storage = new MemoryStorage();
   const sink = new MemorySecretSink();
   const settings: AppSettings = { ...defaultSettings(), thinkingLevel: "high", apiKey: KEY };
   assert.deepEqual(saveSettings(settings, storage, sink), { ok: true });
   assert.ok(storage.raw().includes('"thinkingLevel":"high"'), "level is in the persisted payload");
-  assert.ok(!storage.raw().includes(KEY), "apiKey plaintext must not persist");
-  assert.ok(!storage.raw().includes("apiKey"), "apiKey field must not persist");
-  assert.equal(sink.get(SETTINGS_CREDENTIAL_KEY), KEY, "key lives in the session sink");
+  assert.ok(storage.raw().includes('"apiKey"'), "the key is persisted in site storage");
+  assert.equal(sink.get(SETTINGS_CREDENTIAL_KEY), KEY, "key also lands in the redaction sink");
 
   const reloaded = loadSettings(storage, new MemorySecretSink());
   assert.equal(reloaded.thinkingLevel, "high", "level survives a fresh session (reload)");
-  assert.equal(reloaded.apiKey, "", "a new session has no key — memory-only contract holds");
+  assert.equal(reloaded.apiKey, KEY, "the saved key survives reload — no unlock step");
 });
 
 test("Q5 settings shapes: legacy/invalid payloads load as off; persisted projection is exact", () => {
@@ -106,14 +105,14 @@ test("Q5 settings shapes: legacy/invalid payloads load as off; persisted project
   assert.equal(loadSettings(storage, new MemorySecretSink()).thinkingLevel, "off", "invalid stored value → off");
 
   const projected = persistedSettings({ ...defaultSettings(), thinkingLevel: "low", apiKey: KEY });
-  assert.deepEqual(Object.keys(projected).sort(), ["baseUrl", "modelId", "provider", "thinkingLevel"]);
+  assert.deepEqual(Object.keys(projected).sort(), ["apiKey", "baseUrl", "modelId", "provider", "thinkingLevel"]);
   assert.deepEqual(projected, {
     provider: defaultSettings().provider,
     modelId: defaultSettings().modelId,
     baseUrl: defaultSettings().baseUrl,
     thinkingLevel: "low",
+    apiKey: KEY,
   });
-  assert.ok(!JSON.stringify(projected).includes(KEY));
 });
 
 test("Q5 options: reasoning models offer the full ladder, others only off; catalog flag flows to ModelOption", () => {
@@ -245,8 +244,6 @@ test("Q5 live path: panel select persists, appends the entry, and the proxy enve
   Object.defineProperty(globalThis, "IS_REACT_ACT_ENVIRONMENT", { value: true, configurable: true, writable: true });
 
   const originalFetch = globalThis.fetch;
-  const originalSecretSource = process.env.OA_SECRET_SOURCE;
-  process.env.OA_SECRET_SOURCE = "env";
   const requests: Array<{ url: string; envelope: any }> = [];
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : (input as Request).url;
@@ -316,8 +313,6 @@ test("Q5 live path: panel select persists, appends the entry, and the proxy enve
   } finally {
     stopTicker?.();
     globalThis.fetch = originalFetch;
-    if (originalSecretSource === undefined) delete process.env.OA_SECRET_SOURCE;
-    else process.env.OA_SECRET_SOURCE = originalSecretSource;
     for (const [key, descriptor] of saved) {
       if (descriptor) Object.defineProperty(globalThis, key, descriptor);
       else delete (globalThis as Record<string, unknown>)[key];

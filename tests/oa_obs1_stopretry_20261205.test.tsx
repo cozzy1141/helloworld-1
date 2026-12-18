@@ -2,7 +2,7 @@
  * OBS-1 Stop/Retry (3432) — generation-face regression test.
  *
  * Drives the real Wave3App in jsdom with a mock `/api/proxy` fetch (no real
- * key, no vault — mock/env auxiliary track):
+ * key, no local secret store — mock/env auxiliary track):
  *  - fail-first prompt: first generation ends in the error phase and exposes
  *    a Retry entry; clicking Retry re-sends the same prompt (second proxied
  *    request, identical user text, no duplicate user transcript entry) and

@@ -1,23 +1,21 @@
 /**
  * OA-ERROR-TOAST-V2 (2026-12-14) — regression guard for the compact error toast.
  *
- * The live failure was a full-width/column error surface with the raw resolver
- * text (`credential resolution failed: VAULT_LOCKED`) and no way out. These
- * checks pin the replacement contract:
+ * The live failure was a full-width/column error surface with raw resolver
+ * text and no way out. These checks pin the replacement contract:
  *   - the visible prompt is one compact, dismissible toast with Chinese copy;
- *   - its action routes to the vault panel (unlock entry);
+ *   - its action routes to the settings panel;
  *   - dismissing it does not change the send/retry mechanics;
  *   - raw English never reaches the visible toast or transcript.
  *
- * No real vault, passphrase or network request is involved: the resolver is a
- * stub and the fetch mock fails the test if it is ever called.
+ * The provider key now lives in browser site storage, so no secret-store stub
+ * is involved: the fetch mock is the only external surface.
  */
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 
-import { CredentialResolutionError } from "../src/execution/host-credentials.ts";
-import { DEFAULT_PROVIDER, DEFAULT_MODEL_ID, defaultSettings, SETTINGS_KEY } from "../src/providers/settings.ts";
+import { DEFAULT_PROVIDER, DEFAULT_MODEL_ID, SETTINGS_KEY } from "../src/providers/settings.ts";
 import { actionLabel, toUserFacingError } from "../src/app/error-toast-copy.ts";
 
 const require = createRequire(import.meta.url);
@@ -110,20 +108,24 @@ function generationState(win: any): string {
 
 // ---- copy unit checks (no DOM) -------------------------------------------------
 
-test("copy: credential codes become one Chinese sentence plus an unlock route", () => {
-  const locked = toUserFacingError("credential resolution failed: VAULT_LOCKED");
-  assert.equal(locked.code, "VAULT_LOCKED");
-  assert.equal(locked.message, "金库未解锁，消息没有发出去。");
-  assert.equal(locked.action, "unlock-vault");
-  assert.equal(actionLabel(locked.action), "解锁金库");
-  assert.equal(/credential resolution failed|VAULT_LOCKED/i.test(locked.message), false, "raw English/code leaked");
+test("copy: credential codes become one Chinese sentence plus a settings route", () => {
+  const storageFailure = toUserFacingError("key lookup failed: STORAGE_FAILURE");
+  assert.equal(storageFailure.code, "STORAGE_FAILURE");
+  assert.equal(storageFailure.message, "浏览器存储不可用，密钥读写失败。");
+  assert.equal(storageFailure.action, "settings");
+  assert.equal(actionLabel(storageFailure.action), "去配置");
 
-  for (const code of ["UNKNOWN_KEY", "DECRYPT_FAILED", "STORAGE_FAILURE", "INVALID_ENVELOPE"]) {
-    const copy = toUserFacingError(`credential resolution failed: ${code}`);
+  const missing = toUserFacingError("未配置 API key，请先在设置里填写。");
+  assert.equal(missing.code, "MISSING_API_KEY");
+  assert.equal(missing.message, "还没有配置 API key，请先填写密钥。");
+  assert.equal(missing.action, "settings");
+
+  for (const code of ["UNKNOWN_KEY", "DECRYPT_FAILED", "STALE_ENVELOPE", "INVALID_ENVELOPE", "INVALID_CONFIG"]) {
+    const copy = toUserFacingError(`credential lookup failed: ${code}`);
     assert.equal(copy.code, code);
     assert.ok(copy.message.length > 0, `${code} needs copy`);
     assert.equal(copy.message.includes(code), false, `${code} code leaked into copy`);
-    assert.equal(/credential resolution failed/i.test(copy.message), false, `${code} raw English leaked`);
+    assert.equal(/credential lookup failed/i.test(copy.message), false, `${code} raw English leaked`);
   }
 
   const generic = toUserFacingError("mock upstream 500");
@@ -131,120 +133,6 @@ test("copy: credential codes become one Chinese sentence plus an unlock route", 
   assert.equal(generic.message, "生成失败，请重试。");
   assert.equal(generic.action, "retry");
   assert.equal(actionLabel(generic.action), "重试");
-});
-
-// ---- DOM checks ----------------------------------------------------------------
-
-/**
- * SUPERSEDED ON beta (merge OA-MERGE2-20261214, 不强行解决): beta 已合入的
- * OA-VAULT-FLOW（fix/one-agent-vault-flow-20261214）在发送前就拦截了 locked
- * vault（onSend 的 VAULT_LOCKED 早退 + Composer 置灰 + credential-guide），
- * 并让 `reportCredentialFailure` 接管全部 CredentialResolutionError —— 同一句
- * 中文（"金库未解锁，消息没有发出去。"）改由 composer 旁的 credential-guide
- * 呈现。因此"locked 发送 → 错误 toast"这条路径在 beta 上不可达，本用例原样
- * 保留（断言未改，供契约决策后恢复），仅在此标 skip，见
- * reports/oa-merge2-20261214.md。
- */
-test.skip("vault-locked send renders a compact closable toast, not raw English, and routes to unlock", async () => {
-  const dom = installDom();
-  react = await import("react");
-  reactDomClient = await import("react-dom/client");
-  appModule = await import("../src/app/wave3-app.tsx");
-
-  const originalFetch = globalThis.fetch;
-  let fetchCalls = 0;
-  globalThis.fetch = (async () => {
-    fetchCalls += 1;
-    throw new Error("network must not be reached when the vault is locked");
-  }) as typeof globalThis.fetch;
-
-  let stopTicker: (() => void) | undefined;
-  const win = dom.win;
-  try {
-    win.localStorage.setItem(
-      SETTINGS_KEY,
-      JSON.stringify({ provider: DEFAULT_PROVIDER, modelId: DEFAULT_MODEL_ID, baseUrl: GATEWAY, apiKey: KEY }),
-    );
-
-    const resolver = {
-      source: "vault" as const,
-      locked: true,
-      resolve: async () => {
-        throw new CredentialResolutionError("VAULT_LOCKED");
-      },
-      unlock: () => {},
-      lock: () => {},
-      rotate: async () => 0,
-      listKeys: async () => [],
-    };
-
-    const services = await appModule.createWave3Services({ opencodeSessionId: SESSION_ID, credentialResolver: resolver as never });
-    stopTicker = () => services.ticker.stop();
-    const root = reactDomClient.createRoot(win.document.getElementById("root"));
-    try {
-      await react.act(async () => {
-        // OA-HIDE-DEBUG（beta）: 生成调试面板默认不渲染，本用例读它的
-        // data-state，显式开启 devMode（与 oa_obs1 / oa_gapq4 同一约定）。
-        root.render(react.createElement(appModule.Wave3App, { services, devMode: true }));
-      });
-
-      await sendPrompt(win, "OA_ERROR_TOAST_V2 probe");
-      await waitFor(() => generationState(win) === "error", "generation error phase");
-      await waitFor(() => Boolean(win.document.querySelector('[data-testid="error-toast"]')), "error toast");
-
-      assert.equal(fetchCalls, 0, "locked-vault failure must happen before any provider call");
-
-      const toast = win.document.querySelector('[data-testid="error-toast"]') as HTMLElement;
-      const toastText = win.document.querySelector('[data-testid="error-toast-text"]')?.textContent ?? "";
-      assert.equal(toast.getAttribute("role"), "alert", "toast must be announced as an alert");
-      assert.equal(toast.getAttribute("data-code"), "VAULT_LOCKED", "stable code stays on data-code");
-      assert.equal(toastText, "金库未解锁，消息没有发出去。");
-      assert.equal(/credential resolution failed|VAULT_LOCKED/i.test(toastText), false, "raw English in the toast");
-
-      // Compact + top-anchored: not inside the bottom composer dock and not the
-      // old full-width strip. The model selector keeps its own row.
-      assert.equal(Boolean(toast.closest(".oa-composer-dock")), false, "toast must not live in the composer dock");
-      const style = win.getComputedStyle(toast);
-      assert.equal(style.position, "fixed");
-      assert.equal(style.top, "64px");
-      assert.match(style.maxWidth, /360px/);
-      assert.ok(win.document.querySelector('[data-testid="model-selector"]'), "model selector still rendered");
-
-      // No raw resolver text anywhere in the body (transcript is Chinese too).
-      const body = win.document.body.textContent ?? "";
-      assert.equal(/credential resolution failed/i.test(body), false, "raw resolver English leaked into the page");
-      assert.equal(body.includes("VAULT_LOCKED"), false, "machine code leaked into visible page text");
-
-      // The action opens the vault panel and does not send anything.
-      const action = win.document.querySelector('[data-testid="error-toast-action"]') as HTMLButtonElement;
-      assert.ok(action, "toast needs an action button");
-      assert.equal((action.textContent ?? "").trim(), "解锁金库");
-      await click(win, action);
-      const details = win.document.querySelector('[data-testid="vault-details"]') as HTMLDetailsElement;
-      assert.ok(details, "vault details not found");
-      assert.equal(details.open, true, "action must expand the vault panel");
-      assert.ok(win.document.querySelector('[data-testid="vault-unlock-panel"]'), "vault panel must be visible");
-      assert.equal(win.document.querySelector('[data-testid="error-toast"]'), null, "action retires the toast");
-
-      // Second failure -> dismiss with the close button; retry mechanics remain.
-      await sendPrompt(win, "OA_ERROR_TOAST_V2 probe 2");
-      await waitFor(() => Boolean(win.document.querySelector('[data-testid="error-toast"]')), "second error toast");
-      const close = win.document.querySelector('[data-testid="error-toast-close"]') as HTMLButtonElement;
-      assert.ok(close, "toast needs a close button");
-      assert.equal(close.getAttribute("aria-label"), "关闭错误提示");
-      await click(win, close);
-      assert.equal(win.document.querySelector('[data-testid="error-toast"]'), null, "close must remove the toast");
-      assert.equal(generationState(win), "error", "dismissing the toast must not rewrite the generation result");
-      assert.ok(win.document.querySelector('[data-testid="generation-retry"]'), "Retry entry must survive dismissal");
-      assert.equal(fetchCalls, 0, "dismiss/action must not trigger a provider call");
-    } finally {
-      await react.act(async () => root.unmount());
-    }
-  } finally {
-    globalThis.fetch = originalFetch;
-    stopTicker?.();
-    dom.cleanup();
-  }
 });
 
 test("provider failure keeps raw English out of the transcript and the toast Retry re-sends", async () => {
@@ -270,16 +158,7 @@ test("provider failure keeps raw English out of the transcript and the toast Ret
       SETTINGS_KEY,
       JSON.stringify({ provider: DEFAULT_PROVIDER, modelId: DEFAULT_MODEL_ID, baseUrl: GATEWAY, apiKey: KEY }),
     );
-    const resolver = {
-      source: "vault" as const,
-      locked: false,
-      resolve: async () => KEY,
-      unlock: () => {},
-      lock: () => {},
-      rotate: async () => 0,
-      listKeys: async () => [],
-    };
-    const services = await appModule.createWave3Services({ opencodeSessionId: SESSION_ID, credentialResolver: resolver as never });
+    const services = await appModule.createWave3Services({ opencodeSessionId: SESSION_ID });
     stopTicker = () => services.ticker.stop();
     const root = reactDomClient.createRoot(win.document.getElementById("root"));
     try {

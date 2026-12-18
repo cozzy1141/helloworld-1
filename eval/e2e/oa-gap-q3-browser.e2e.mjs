@@ -15,9 +15,8 @@
  * `/api/proxy` envelope: this harness's server intercepts that one route and
  * answers it with scripted OpenAI-compatible SSE. No production gateway is
  * contacted and no real key exists (a one-time fake value is typed into the
- * real settings input and persisted through the vault write path, after the
- * vault is initialized via its own panel), and the envelope `url` points at an
- * `.invalid` host that is never fetched. What is NOT covered here is a live
+ * real settings input and persisted in browser site storage), and the envelope
+ * `url` points at an `.invalid` host that is never fetched. What is NOT covered here is a live
  * upstream model — that remains a real-key smoke, out of scope by discipline.
  *
  * R2 (gateway negative assertion, the Q3-specific API-Testing step): every
@@ -93,7 +92,7 @@ const results = {
   meta: {
     startedAt: new Date().toISOString(),
     bundle: bundle ? `assets/${bundle}` : null,
-    transport: "production-default vault bundle; local /api/proxy stand-in (scripted OpenAI-compatible SSE); no prod gateway, no real key",
+    transport: "production-default wave3 bundle; local /api/proxy stand-in (scripted OpenAI-compatible SSE); no prod gateway, no real key",
     upstreamBase: UPSTREAM_BASE,
     providerModel: `${PROVIDER_MODEL.provider}/${PROVIDER_MODEL.modelId}`,
     sentinel: SENTINEL_PATH,
@@ -283,8 +282,7 @@ results.meta.base = base;
 const browser = await chromium.launch({ headless: true, args: ["--no-sandbox"] });
 const context = await browser.newContext({ viewport: { width: 1400, height: 1600 } });
 // No settings injection: the walk uses the production-default bundle as
-// shipped (vault secret source). The vault is initialized through its own
-// panel and the (fake) provider key + upstream base are typed into the real
+// shipped. The (fake) provider key + upstream base are typed into the real
 // settings inputs — the same path a first-run operator takes.
 const page = await context.newPage();
 page.on("console", (msg) => { if (msg.type() === "error") results.console.push(msg.text().slice(0, 300)); });
@@ -372,30 +370,15 @@ try {
   }, SENTINEL_BEFORE).catch((e) => String(e?.message ?? e));
   check("3.seed", "sentinel seeded into OPFS fixture", seeded === true, String(seeded).slice(0, 120));
 
-  await page.locator('[data-testid="vault-init-toggle"]').click();
-  const VAULT_PASS = "q3-browser-walk-passphrase";
-  await page.locator('[data-testid="vault-init-input"]').fill(VAULT_PASS);
-  await page.locator('[data-testid="vault-init-confirm-input"]').fill(VAULT_PASS);
-  await page.locator('[data-testid="vault-init-submit"]').click();
-  const vaultUnlocked = await page
-    .waitForFunction(
-      () => document.querySelector('[data-testid="vault-unlock-status"]')?.textContent?.includes("已解锁"),
-      undefined,
-      { timeout: 30000, polling: 300 },
-    )
-    .then(() => true)
-    .catch(() => false);
-  check("4a.vault", "vault initialized and unlocked through its own panel", vaultUnlocked);
-
   await page.locator('[data-testid="right-toggle"]').click().catch(() => {});
   await page.waitForSelector('[data-testid="generation-panel"]', { timeout: 15000 }).catch(() => {});
   const selected = await page.locator('[data-testid="model-select"]').inputValue().catch(() => "");
   check("4.model", "real registry model selected in UI", selected === `${PROVIDER_MODEL.provider}/${PROVIDER_MODEL.modelId}`, `selected="${selected}"`);
   await page.locator('[data-testid="gateway-base"]').fill(UPSTREAM_BASE);
   await page.locator('[data-testid="api-key"]').fill(FAKE_KEY);
-  // The key input persists through the vault write path (persistSettingsKeyToVault);
-  // give that async write a moment to land before the first generation call.
-  await page.waitForTimeout(2500);
+  // The key input writes straight to browser site storage; give that write a
+  // moment to land before the first generation call.
+  await page.waitForTimeout(500);
   check("4b.settings", "gateway base + fake key typed into real settings inputs", true, `base=${UPSTREAM_BASE} keyLen=${FAKE_KEY.length}`);
 
   // --- Turn A: read -> edit (reject) -> read -> edit (approve) -> done ---

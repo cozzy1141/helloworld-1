@@ -16,13 +16,16 @@ Phase 0 搭了骨架；Phase D 补齐 runner、参考解、回归门与页面载
 | `tier-a/A01..A10/` | 自家合成 bug（off-by-one / wrong-operator / missing-await / wrong-import） |
 | `tier-b/B01..B40/` | Exercism 风格 JS 练习（stub + 测试；D 组补前 20 题参考解，Wave 7 补后 20 题） |
 | `gen_skeleton.mjs` | 生成器（Phase 0 遗留；重建清单与题目文件） |
-| `report.reference.json` / `report.buggy.json` / `last-report.json` | 最近一次跑分产物 |
+| `report.reference.json` / `report.buggy.json` / `last-report.json` | 最近一次跑分产物（仅在 `--write` 时更新） |
 
 ## Runner
 
 ```bash
 # 参考解基线（可解性证明）：Tier A 10/10、Tier B 40/40
 node eval/runner.mjs --mode reference
+
+# 显式写回仓库（页面「载入报告」用）：更新 eval/report.<mode>.json + eval/last-report.json
+node eval/runner.mjs --mode reference --write
 
 # 交付态基线（按原样）：Tier A 0/10、Tier B 0/40（bug/stub 预期失败）
 node eval/runner.mjs --mode buggy
@@ -35,6 +38,11 @@ node eval/runner.mjs --mode patch --dir /path/to/patches --metrics /path/to/metr
 ```
 
 runner 每次在 `os.tmpdir()` 下建临时副本、覆盖后 `node --test`，跑完即删；不写仓库大文件。
+
+**写回行为**：默认不写仓库。报告写到 `os.tmpdir()` 下的新目录（或 `--out <file>` 指定的路径），
+路径会打印在输出里，跑完 `git status` 保持干净。只有显式加 `--write`（别名 `--write-repo`）
+才写回 `eval/report.<mode>.json` 与 `eval/last-report.json`；`--no-write` 仍被接受，等同于默认。
+CI / 集成 lane 用默认即可。
 
 ## 报告与回归门
 

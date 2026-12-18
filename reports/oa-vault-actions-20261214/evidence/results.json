@@ -1,0 +1,277 @@
+{
+  "results": [
+    {
+      "name": "desktop/未设置",
+      "visible": true,
+      "status": "未设置",
+      "dataStatus": "locked",
+      "buttons": {
+        "unlock": null,
+        "init": "首次设置",
+        "lock": null
+      },
+      "panelText": "未设置首次设置",
+      "summary": "本机密钥（发送前需解锁）",
+      "geometry": {
+        "viewport": [
+          1440,
+          900
+        ],
+        "panel": {
+          "x": 18,
+          "y": 792,
+          "w": 243,
+          "h": 50
+        },
+        "panelInsideViewport": true,
+        "docScrollW": 1440,
+        "btns": [
+          {
+            "text": "首次设置",
+            "inViewport": true,
+            "w": 70,
+            "h": 32
+          }
+        ]
+      },
+      "unlockForm": false,
+      "initForm": false,
+      "hasVaultPrefix": false
+    },
+    {
+      "name": "desktop/已解锁(刚设置)",
+      "visible": true,
+      "status": "已解锁 · 空闲 15 分钟自动锁定",
+      "dataStatus": "unlocked",
+      "buttons": {
+        "unlock": null,
+        "init": null,
+        "lock": "立即锁定"
+      },
+      "panelText": "已解锁 · 空闲 15 分钟自动锁定立即锁定口令只在本页内存中，刷新或关闭即丢失，丢失不可恢复。",
+      "summary": "本机密钥（已解锁）",
+      "geometry": {
+        "viewport": [
+          1440,
+          900
+        ],
+        "panel": {
+          "x": 18,
+          "y": 737,
+          "w": 243,
+          "h": 105
+        },
+        "panelInsideViewport": true,
+        "docScrollW": 1440,
+        "btns": [
+          {
+            "text": "立即锁定",
+            "inViewport": true,
+            "w": 65,
+            "h": 48
+          }
+        ]
+      },
+      "unlockForm": false,
+      "initForm": false,
+      "hasVaultPrefix": false
+    },
+    {
+      "name": "desktop/已锁定(已设置)",
+      "visible": true,
+      "status": "已锁定",
+      "dataStatus": "locked",
+      "buttons": {
+        "unlock": "解锁",
+        "init": null,
+        "lock": null
+      },
+      "panelText": "已锁定解锁发送消息前需要先解锁。",
+      "summary": "本机密钥（发送前需解锁）",
+      "geometry": {
+        "viewport": [
+          1440,
+          900
+        ],
+        "panel": {
+          "x": 18,
+          "y": 770,
+          "w": 243,
+          "h": 73
+        },
+        "panelInsideViewport": true,
+        "docScrollW": 1440,
+        "btns": [
+          {
+            "text": "解锁",
+            "inViewport": true,
+            "w": 46,
+            "h": 32
+          }
+        ]
+      },
+      "unlockForm": false,
+      "initForm": false,
+      "hasVaultPrefix": false
+    },
+    {
+      "name": "desktop/已锁定·展开解锁表单",
+      "visible": true,
+      "status": "已锁定",
+      "dataStatus": "locked",
+      "buttons": {
+        "unlock": "收起",
+        "init": null,
+        "lock": null
+      },
+      "panelText": "已锁定收起解锁口令解锁口令只在本页内存中，刷新或关闭即丢失，丢失不可恢复。",
+      "summary": "本机密钥（发送前需解锁）",
+      "geometry": {
+        "viewport": [
+          1440,
+          900
+        ],
+        "panel": {
+          "x": 18,
+          "y": 699,
+          "w": 243,
+          "h": 143
+        },
+        "panelInsideViewport": true,
+        "docScrollW": 1440,
+        "btns": [
+          {
+            "text": "收起",
+            "inViewport": true,
+            "w": 46,
+            "h": 32
+          },
+          {
+            "text": "解锁",
+            "inViewport": true,
+            "w": 34,
+            "h": 48
+          }
+        ]
+      },
+      "unlockForm": true,
+      "initForm": false,
+      "hasVaultPrefix": false
+    },
+    {
+      "name": "narrow540/未设置",
+      "visible": true,
+      "status": "未设置",
+      "dataStatus": "locked",
+      "buttons": {
+        "unlock": null,
+        "init": "首次设置",
+        "lock": null
+      },
+      "panelText": "未设置首次设置",
+      "summary": "本机密钥（发送前需解锁）",
+      "geometry": {
+        "viewport": [
+          540,
+          812
+        ],
+        "panel": {
+          "x": 14,
+          "y": 704,
+          "w": 291,
+          "h": 50
+        },
+        "panelInsideViewport": true,
+        "docScrollW": 540,
+        "btns": [
+          {
+            "text": "首次设置",
+            "inViewport": true,
+            "w": 70,
+            "h": 32
+          }
+        ]
+      },
+      "unlockForm": false,
+      "initForm": false,
+      "hasVaultPrefix": false
+    },
+    {
+      "name": "narrow540/已解锁(刚设置)",
+      "visible": true,
+      "status": "已解锁 · 空闲 15 分钟自动锁定",
+      "dataStatus": "unlocked",
+      "buttons": {
+        "unlock": null,
+        "init": null,
+        "lock": "立即锁定"
+      },
+      "panelText": "已解锁 · 空闲 15 分钟自动锁定立即锁定口令只在本页内存中，刷新或关闭即丢失，丢失不可恢复。",
+      "summary": "本机密钥（已解锁）",
+      "geometry": {
+        "viewport": [
+          540,
+          812
+        ],
+        "panel": {
+          "x": 14,
+          "y": 665,
+          "w": 291,
+          "h": 89
+        },
+        "panelInsideViewport": true,
+        "docScrollW": 540,
+        "btns": [
+          {
+            "text": "立即锁定",
+            "inViewport": true,
+            "w": 70,
+            "h": 32
+          }
+        ]
+      },
+      "unlockForm": false,
+      "initForm": false,
+      "hasVaultPrefix": false
+    },
+    {
+      "name": "narrow540/已锁定(已设置)",
+      "visible": true,
+      "status": "已锁定",
+      "dataStatus": "locked",
+      "buttons": {
+        "unlock": "解锁",
+        "init": null,
+        "lock": null
+      },
+      "panelText": "已锁定解锁发送消息前需要先解锁。",
+      "summary": "本机密钥（发送前需解锁）",
+      "geometry": {
+        "viewport": [
+          540,
+          812
+        ],
+        "panel": {
+          "x": 14,
+          "y": 682,
+          "w": 291,
+          "h": 73
+        },
+        "panelInsideViewport": true,
+        "docScrollW": 540,
+        "btns": [
+          {
+            "text": "解锁",
+            "inViewport": true,
+            "w": 46,
+            "h": 32
+          }
+        ]
+      },
+      "unlockForm": false,
+      "initForm": false,
+      "hasVaultPrefix": false
+    }
+  ],
+  "errors": []
+}

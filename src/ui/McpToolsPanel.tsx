@@ -151,7 +151,7 @@ export function McpToolsPanel(props: McpToolsPanelProps): ReactElement {
 
       {catalog.length === 0 ? (
         <p data-testid="mcp-empty" style={styles.muted}>
-          暂无 MCP 工具，写操作默认拒绝。
+          暂无 MCP 工具。
         </p>
       ) : visible.length === 0 ? (
         <p data-testid="mcp-search-empty" style={styles.muted}>没有匹配的工具。</p>

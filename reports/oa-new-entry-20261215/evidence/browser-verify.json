@@ -1,0 +1,99 @@
+{
+  "url": "http://127.0.0.1:8942/",
+  "total": 18,
+  "passed": 18,
+  "failed": 0,
+  "results": [
+    {
+      "name": "desktop: exactly one visible new-task entry",
+      "pass": true,
+      "detail": "{\"totalPrimary\": 1, \"visiblePrimary\": 1, \"newTaskButtons\": [\"new-task\"], \"leftovers\": 0, \"overflowItems\": 1, \"hasComposerPlusLabel\": 0}"
+    },
+    {
+      "name": "desktop: no composer more-menu new-task leftovers",
+      "pass": true,
+      "detail": "{\"totalPrimary\": 1, \"visiblePrimary\": 1, \"newTaskButtons\": [\"new-task\"], \"leftovers\": 0, \"overflowItems\": 1, \"hasComposerPlusLabel\": 0}"
+    },
+    {
+      "name": "desktop: overflow menu has no new-task item",
+      "pass": true,
+      "detail": "{\"ok\": true, \"open\": \"true\", \"items\": [\"导入会话 JSONL\"], \"hasNewTask\": false, \"hasImport\": true}"
+    },
+    {
+      "name": "desktop: Ctrl+K opens global search (shortcut preserved)",
+      "pass": true,
+      "detail": "{\"itemCount\": 2, \"forbidden\": [], \"close\": true}"
+    },
+    {
+      "name": "desktop: global search has no new-task item",
+      "pass": true,
+      "detail": "[]"
+    },
+    {
+      "name": "desktop: typed global search still has no new-task command",
+      "pass": true,
+      "detail": "{\"forbidden\": [], \"inputValue\": \"新建任务\"}"
+    },
+    {
+      "name": "desktop: sidebar new-task still creates a real session",
+      "pass": true,
+      "detail": "{\"before\": \"0\", \"rev\": \"1\", \"drawer\": \"false\", \"recent\": true, \"toast\": \"已新建任务\", \"newTaskCount\": 1}"
+    },
+    {
+      "name": "desktop: no page errors",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "narrow: no duplicate new-task entries in main/composer/header",
+      "pass": true,
+      "detail": "{\"totalPrimary\": 1, \"visiblePrimary\": 1, \"newTaskButtons\": [\"new-task\"], \"leftovers\": 0, \"overflowItems\": 1, \"hasComposerPlusLabel\": 0}"
+    },
+    {
+      "name": "narrow: hamburger opens sidebar drawer",
+      "pass": true,
+      "detail": "data-drawer-open=true"
+    },
+    {
+      "name": "narrow: sidebar new-task is visible/clickable inside drawer",
+      "pass": true,
+      "detail": "{\"ok\": true, \"display\": \"flex\", \"visibility\": \"visible\", \"w\": 291, \"h\": 40.140625, \"left\": 14, \"right\": 305, \"top\": 58, \"bottom\": 98.140625, \"inViewport\": true, \"hit\": true}"
+    },
+    {
+      "name": "narrow: overflow menu has no new-task item",
+      "pass": true,
+      "detail": "{\"ok\": true, \"open\": \"true\", \"items\": [\"导入会话 JSONL\"], \"hasNewTask\": false, \"hasImport\": true}"
+    },
+    {
+      "name": "narrow: Ctrl+K opens global search (shortcut preserved)",
+      "pass": true,
+      "detail": "{\"itemCount\": 2, \"forbidden\": [], \"close\": true}"
+    },
+    {
+      "name": "narrow: global search has no new-task item",
+      "pass": true,
+      "detail": "[]"
+    },
+    {
+      "name": "narrow: typed global search still has no new-task command",
+      "pass": true,
+      "detail": "{\"forbidden\": [], \"inputValue\": \"新建任务\"}"
+    },
+    {
+      "name": "narrow: sidebar new-task still creates a real session",
+      "pass": true,
+      "detail": "{\"before\": \"2\", \"rev\": \"3\", \"drawer\": \"false\", \"recent\": true, \"toast\": \"已新建任务\", \"newTaskCount\": 1}"
+    },
+    {
+      "name": "narrow: drawer closes after starting new task",
+      "pass": true,
+      "detail": "data-drawer-open=false"
+    },
+    {
+      "name": "narrow: no page errors",
+      "pass": true,
+      "detail": ""
+    }
+  ],
+  "pageErrors": []
+}

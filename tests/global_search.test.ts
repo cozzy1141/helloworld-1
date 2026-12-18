@@ -145,7 +145,8 @@ test("overlay renders an honest prompt, never results, for an unopened or blank 
   const opened = renderToStaticMarkup(
     createElement(GlobalSearch, { open: true, documents: docs, onOpenSession: () => {}, onClose: () => {} }),
   );
-  assert.match(opened, /data-testid="global-search-prompt"/);
+  assert.match(opened, /placeholder="搜索会话标题与消息内容…"/, "the input carries the only hint");
+  assert.doesNotMatch(opened, /输入关键词后搜索/, "no explainer paragraph under the input");
   assert.doesNotMatch(opened, /data-testid="global-search-hit"/, "no rows before a query is typed");
   assert.doesNotMatch(opened, /斐波那契数/, "demo rows must never come back");
 });
@@ -238,7 +239,8 @@ test("keyboard: ↓/↑ move the selection, Enter opens a real session, Esc clos
       input.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
     });
     assert.deepEqual(opened, [], "blank query opens nothing");
-    assert.ok(container.querySelector('[data-testid="global-search-prompt"]'), "prompt state, not results");
+    assert.ok(container.querySelector('[data-testid="global-search-input"]'), "input state, not results");
+    assert.equal(container.querySelector('[data-testid="global-search-prompt"]'), null, "no explainer paragraph");
 
     // Type via the native setter so React's onChange fires.
     const setValue = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")?.set;
@@ -250,7 +252,7 @@ test("keyboard: ↓/↑ move the selection, Enter opens a real session, Esc clos
 
     const rows = container.querySelectorAll('[data-testid="global-search-hit"]');
     assert.equal(rows.length, 2, "both real sessions are listed");
-    assert.equal(container.querySelector('[data-testid="global-search-prompt"]'), null, "prompt replaced by results");
+    assert.equal(container.querySelector('[data-testid="global-search-prompt"]'), null, "no explainer paragraph after results");
     assert.equal(
       container.querySelector('[data-testid="global-search-hit"]')?.getAttribute("data-session-id"),
       "s-a",
@@ -323,6 +325,60 @@ test("no match renders an explicit empty state, and closing on Esc never fabrica
       dom.window.document.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     });
     assert.equal(closed, 1);
+  });
+});
+
+test("Esc still closes after the shell re-renders during the same keydown dispatch", async () => {
+  // Regression for the reported bug: the shell's own document-level Esc handler
+  // clears menus/panels, re-rendering App while the Escape keydown is still
+  // being dispatched. That used to remove GlobalSearch's listener (its effect
+  // depended on the per-render onClose identity) before it could run, so Esc
+  // silently did nothing whether focus was in the input or outside it.
+  const React = await import("react");
+  const { flushSync } = await import("react-dom");
+  let closed = 0;
+
+  await withDom(async ({ dom, container, act, mount }) => {
+    function Host(): ReactElement {
+      const [open, setOpen] = React.useState(false);
+      const [, setPing] = React.useState(0);
+      // Open after the shell listener exists, mirroring a user opening search
+      // from a long-lived App (shell Esc handler already bound).
+      React.useEffect(() => {
+        setOpen(true);
+      }, []);
+      React.useEffect(() => {
+        const onKeyDown = (event: KeyboardEvent) => {
+          if (event.key !== "Escape") return;
+          // Discrete events flush synchronously, like a real keydown in Chrome.
+          flushSync(() => setPing((value) => value + 1));
+        };
+        dom.window.document.addEventListener("keydown", onKeyDown);
+        return () => dom.window.document.removeEventListener("keydown", onKeyDown);
+      }, []);
+      return createElement(GlobalSearch, {
+        open,
+        documents: docs,
+        debounceMs: 0,
+        onOpenSession: () => {},
+        // Intentionally a fresh identity on every render, exactly like the shell.
+        onClose: () => {
+          closed += 1;
+          setOpen(false);
+        },
+      });
+    }
+
+    await mount(createElement(Host));
+    const input = container.querySelector('[data-testid="global-search-input"]') as HTMLInputElement;
+    assert.ok(input, "search opened after the shell mounted");
+
+    await act(async () => {
+      input.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+
+    assert.equal(closed, 1, "Escape closes even though the shell re-rendered mid-dispatch");
+    assert.equal(container.querySelector('[data-testid="global-search-layer"]'), null, "overlay unmounted");
   });
 });
 

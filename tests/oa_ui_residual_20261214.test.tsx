@@ -6,11 +6,11 @@
  *      「去配置」 that only opened a panel without landing on the key field;
  *   2. deleting a session auto-creating a replacement row + 「已新建任务」 toast;
  *   3. the session ID printed in the chat header;
- *   4. a vault panel labelled 「本机密钥（可选）」 and errors carrying raw codes
- *      (`VAULT-UNAVAILABLE（…）`) with no way to close them.
+ *   4. a passphrase panel for local keys, labelled 「本机密钥（可选）」, and
+ *      errors carrying raw machine codes with no way to close them.
  *
  * These checks pin the fixed contract at the real-DOM level. No network, no
- * real vault, no passphrase material: only UI wiring and copy.
+ * local secret store, no passphrase material: only UI wiring and copy.
  */
 
 import test from "node:test";
@@ -86,7 +86,8 @@ test("disabled composer states the real blocker; 「去配置」 lands on the ke
     assert.equal(/Enter 发送/.test(composer.placeholder), false, "disabled field must not promise Enter 发送");
     const reason = dom.win.document.querySelector('[data-testid="send-disabled-reason"]');
     assert.ok(reason, "disabled reason row missing");
-    assert.match(String(reason.textContent), /未配置|解锁金库/, "the row must keep its visible reason");
+    assert.match(String(reason.textContent), /未配置/, "the row must keep its visible reason");
+    assert.equal(/口令|解锁/.test(String(reason.textContent)), false, "the row must not mention a passphrase prompt");
 
     await react.act(async () => {
       click(dom.win, '[data-testid="send-disabled-config"]');
@@ -133,6 +134,8 @@ test("deleting the open session never auto-creates a row or fires 「已新建�
     assert.ok(activeIndex >= 0, "active session is in the list");
     await react.act(async () => {
       click(dom.win, `[data-testid="recent-delete-${activeIndex}"]`);
+      await tick(40);
+      click(dom.win, `[data-testid="recent-delete-confirm-${activeIndex}"]`);
       await tick(80);
     });
 
@@ -140,19 +143,30 @@ test("deleting the open session never auto-creates a row or fires 「已新建�
     const remaining = recentIds(dom.win);
     assert.equal(remaining.includes(String(activeBefore)), false, "deleted row is gone");
     assert.notEqual(dom.win.localStorage.getItem(ACTIVE_SESSION_KEY), activeBefore, "focus moved to an existing session");
-    assert.ok(dom.win.document.querySelector('[data-testid="toast"]') === null, "delete must not toast");
+    // OA-DELETE-CONFIRM: a successful delete now offers a 6s undo toast. What
+    // must never come back is the fabricated 「已新建任务」 toast or an
+    // auto-created replacement row.
+    await waitFor(() => dom.win.document.querySelector('[data-testid="toast"]') !== null, "delete offers an undo toast");
+    const deleteToast = dom.win.document.querySelector('[data-testid="toast"]') as HTMLElement;
+    assert.match(String(deleteToast.textContent), /已删除会话/, "delete toast names the removed session");
+    assert.ok(deleteToast.querySelector('[data-testid="toast-undo"]'), "delete toast offers undo");
+    assert.equal(/已新建任务/.test(String(deleteToast.textContent)), false, "delete must not fire 「已新建任务」");
     const openRow = dom.win.document.querySelector(`[data-session-id="${remaining[0]}"]`) as Element;
     assert.equal(openRow.getAttribute("data-active"), "true", "the remaining session is open, not a fresh one");
 
-    // Deleting the last one leaves an honest empty workspace: no new row, no toast.
+    // Deleting the last one leaves an honest empty workspace: no new row. The
+    // delete/undo toast is expected; the forbidden one is 「已新建任务」.
     await react.act(async () => {
       click(dom.win, '[data-testid="recent-delete-0"]');
+      await tick(40);
+      click(dom.win, '[data-testid="recent-delete-confirm-0"]');
       await tick(80);
     });
     await waitFor(() => recentIds(dom.win).length === 0, "no session row is auto-created");
     assert.ok(dom.win.document.querySelector('[data-testid="recent-empty"]'), "sidebar says there are no sessions");
     assert.ok(dom.win.document.querySelector('[data-testid="empty-state"]'), "conversation is empty");
-    assert.ok(dom.win.document.querySelector('[data-testid="toast"]') === null, "vacuum must not toast");
+    const lastToast = dom.win.document.querySelector('[data-testid="toast"]');
+    assert.equal(/已新建任务/.test(String(lastToast?.textContent ?? "")), false, "vacuum must not fake a new task");
     await react.act(async () => { await tick(300); });
     assert.equal(recentIds(dom.win).length, 0, "no row appears later either");
   } finally {
@@ -189,89 +203,45 @@ test("session ID stays out of the header; developer mode lists it in the sidebar
   }
 });
 
-test("vault label never says 可选; raw codes live in details; the error can be closed", async () => {
-  const { renderToStaticMarkup } = await import("react-dom/server");
-  const react = await import("react");
-  const { VaultUnlockPanel } = await import("../src/ui/VaultUnlockPanel.tsx");
-  const { VaultUnlockError } = await import("../src/execution/vault-session.ts");
-
-  const staticHtml = renderToStaticMarkup(react.createElement(VaultUnlockPanel, { resolver: null, secretSource: "vault" }));
-  assert.equal(staticHtml.includes("（可选）"), false, "vault panel must never be called optional");
-  assert.equal(staticHtml.includes("本机密钥（可选）"), false, "no optional label anywhere");
-  assert.match(staticHtml, /本部署未接入金库/);
-
+test("settings hold the gateway and key directly; no passphrase panel is rendered", async () => {
   const dom = installDom();
+  const react = await import("react");
   const client = (await import("react-dom/client")) as any;
-  const statusP = dom.win.document.createElement("div");
-  dom.win.document.getElementById("panel").appendChild(statusP);
-  const root = client.createRoot(statusP);
+  const { Wave3App, createWave3Services } = await import("../src/app/wave3-app.tsx");
+  const { SETTINGS_KEY } = await import("../src/providers/settings.ts");
+  const services = await createWave3Services();
+  const root = client.createRoot(dom.win.document.getElementById("root"));
   try {
     await react.act(async () => {
-      root.render(react.createElement(VaultUnlockPanel, { resolver: null, secretSource: "vault" }));
-      await tick(40);
+      root.render(react.createElement(Wave3App, { services }));
+      await tick(80);
     });
-    const status = dom.win.document.querySelector('[data-testid="vault-unlock-status"]');
-    assert.ok(status, "vault status line missing");
-    assert.equal(/VAULT-UNAVAILABLE/.test(String(status.textContent)), false, "status line must be human-only");
-    assert.match(String(status.textContent), /本部署未接入金库/);
-    const details = dom.win.document.querySelector('[data-testid="vault-unavailable-details"]');
-    assert.ok(details, "raw code must be reachable under 详情");
-    assert.match(String(details.textContent), /VAULT-UNAVAILABLE/);
-  } finally {
-    await react.act(async () => { root.unmount(); });
-  }
 
-  // A closable, human-only error: local init validation needs no vault/crypto.
-  const errorHost = dom.win.document.createElement("div");
-  dom.win.document.getElementById("panel").appendChild(errorHost);
-  const errorRoot = client.createRoot(errorHost);
-  const snapshot = {
-    status: "locked" as const,
-    source: "vault" as const,
-    idleTimeoutMs: 60_000,
-    expiresAt: null,
-    passphraseResident: false,
-    lastFailure: null,
-    lastFailureResolverCode: null,
-    lastLockReason: null,
-  };
-  const fakeSession = {
-    subscribe: () => () => {},
-    snapshot: () => snapshot,
-    unlock: async () => { throw new VaultUnlockError("UNLOCK_FAILED"); },
-    initialize: async () => { throw new VaultUnlockError("INIT_FAILED"); },
-    probeInitialization: async () => "empty" as const,
-    lock: () => {},
-    resolveCredential: async () => "",
-    remainingMs: () => null,
-    dispose: () => {},
-    idleTimeoutMs: 60_000,
-  };
-  try {
+    // Nothing in the shell offers a passphrase/unlock flow.
+    const shellText = String(dom.win.document.body.textContent);
+    assert.equal(/口令|解锁|本机密钥/.test(shellText), false, "no passphrase wording anywhere in the shell");
+    assert.equal(dom.win.document.querySelectorAll("details[data-testid^='snapshot-']").length, 0, "no snapshot backend block");
+
+    const key = dom.win.document.querySelector('[data-testid="api-key"]') as HTMLInputElement;
+    const gateway = dom.win.document.querySelector('[data-testid="gateway-base"]') as HTMLInputElement;
+    assert.ok(key && gateway, "gateway + key fields must be in the settings panel");
+    const setValue = Object.getOwnPropertyDescriptor(dom.win.HTMLInputElement.prototype, "value")?.set;
     await react.act(async () => {
-      errorRoot.render(react.createElement(VaultUnlockPanel, { session: fakeSession as never, resolver: null, secretSource: "vault" }));
+      setValue?.call(gateway, "https://gateway.example/v1");
+      gateway.dispatchEvent(new dom.win.Event("input", { bubbles: true }));
+      setValue?.call(key, "sk-local-test");
+      key.dispatchEvent(new dom.win.Event("input", { bubbles: true }));
       await tick(60);
     });
-    await react.act(async () => {
-      click(dom.win, '[data-testid="vault-init-toggle"]');
-      await tick(40);
-    });
-    await react.act(async () => {
-      click(dom.win, '[data-testid="vault-init-submit"]');
-      await tick(40);
-    });
-    const error = dom.win.document.querySelector('[data-testid="vault-init-error"]');
-    assert.ok(error, "init error missing");
-    assert.equal(String(error.textContent), "口令不能为空", "visible error is one human sentence");
-    const close = dom.win.document.querySelector('[data-testid="vault-init-error-close"]');
-    assert.ok(close, "init error needs a close button");
-    await react.act(async () => {
-      (close as HTMLElement).dispatchEvent(new dom.win.MouseEvent("click", { bubbles: true }));
-      await tick(40);
-    });
-    assert.ok(dom.win.document.querySelector('[data-testid="vault-init-error"]') === null, "close removes the error");
+
+    const stored = JSON.parse(dom.win.localStorage.getItem(SETTINGS_KEY) ?? "{}");
+    assert.equal(stored.apiKey, "sk-local-test", "the key is persisted in site storage");
+    assert.equal(stored.baseUrl, "https://gateway.example/v1");
+    const keys = Object.keys(dom.win.localStorage);
+    assert.equal(keys.some((name) => name.includes("secret") || name.includes("passphrase")), false, "only plain settings are stored");
   } finally {
-    await react.act(async () => { errorRoot.unmount(); });
+    await react.act(async () => { root.unmount(); });
+    services.ticker.stop();
     dom.cleanup();
   }
 });

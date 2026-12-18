@@ -2,7 +2,7 @@
  * 开发者模式（developer mode）—— 默认关闭，状态持久化。
  *
  * 为什么单独一个模块：`providers/settings.ts` 的持久化投影
- * (`persistedSettings`) 被 vault 写侧契约锁定为「非密字段 + 思考级别」四键，
+ * (`persistedSettings`) 是设置面板的完整投影（含网关与 API key），
  * 而开发者模式既不是密钥也不是模型配置；把它塞进去会让那份投影多一个键，
  * 触发既有的形状断言，也让「设置」的语义（网关/模型/思考）混入 UI 偏好。
  * 这里用一个独立的 localStorage 键，读写都是纯函数 + 可注入 storage，

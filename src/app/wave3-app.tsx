@@ -45,15 +45,6 @@ import { createCronTicker, type CronTicker } from "../cron/wake.ts";
 import { Budget, type BudgetSnapshot } from "../execution/budget.ts";
 import { lookupModel, makePriceCost, type CatalogSnapshot } from "../providers/catalog.ts";
 import { createGatewayStreamFn } from "../providers/gateway-stream.ts";
-import { resolveProviderCredential } from "../providers/credential.ts";
-import { CredentialResolutionError } from "../execution/host-credentials.ts";
-import {
-  describeCredentialFailure,
-  type CredentialGuide,
-} from "./credential-guide.ts";
-import type { VaultOpenRequest } from "../ui/VaultUnlockPanel.tsx";
-import type { CredentialResolver, SecretSource } from "../execution/host-credentials.ts";
-import { resolveEntrySecretSource } from "./entry-secret-source.ts";
 import { attemptUsageId, UsageLedger } from "../providers/metering.ts";
 import {
   attachSubagentUsageRecorder,
@@ -69,13 +60,13 @@ import {
   chatModelOptions,
   modelOptions,
   normalizeThinkingLevel,
-  persistSettingsKeyToVault,
   saveSettings,
   thinkingLevelOptions,
+  DEFAULT_MODEL_ID,
+  DEFAULT_PROVIDER,
   type AppSettings,
   type AppThinkingLevel,
   type SettingsSaveResult,
-  type SettingsMigrationResult,
 } from "../providers/settings.ts";
 import { applyComposerModelPreset, COMPOSER_MODEL_PRESETS, composerModelChipLabel, composerModelLabel } from "../providers/composerModels.ts";
 import {
@@ -84,9 +75,13 @@ import {
   type ModelMenuPlacement,
 } from "../providers/modelMenuPlacement.ts";
 import {
+  autoPinEntries,
+  autoPinMatchesQuery,
   buildModelGroups,
+  dedupeEntriesByGroup,
   entryMatchesQuery,
   filterModelGroups,
+  groupKeyForEntry,
   MODEL_FAVORITE_STORAGE_KEY,
   MODEL_RECENT_LIMIT,
   MODEL_RECENT_STORAGE_KEY,
@@ -96,7 +91,10 @@ import {
   readKeyList,
   resolveEntryKeys,
   sectionGroups,
+  withoutPinnedVariants,
+  withoutShortcutGroups,
   writeKeyList,
+  type AutoPin,
   type PickerEntry,
 } from "../providers/modelPicker.ts";
 import { SessionManager } from "../session/manager.ts";
@@ -110,9 +108,15 @@ import {
 } from "../session/sessionActions.ts";
 import { Approval, ApprovalController, approvalBeforeToolCall } from "../ui/Approval.tsx";
 import { BudgetGate } from "../ui/BudgetGate.tsx";
-import { VaultUnlockPanel } from "../ui/VaultUnlockPanel.tsx";
 import { ErrorToast } from "../ui/ErrorToast.tsx";
+import { TranscriptError } from "../ui/TranscriptError.tsx";
 import { toUserFacingError, type UserFacingError } from "./error-toast-copy.ts";
+import {
+  loadDismissedFailures,
+  resolveStoredFailure,
+  saveDismissedFailures,
+  withDismissedFailure,
+} from "./error-plain.ts";
 import { Composer } from "../ui/Composer.tsx";
 import { CronPanel } from "../ui/CronPanel.tsx";
 import { DiffPreview, type FileChange } from "../ui/DiffPreview.tsx";
@@ -122,9 +126,6 @@ import { ThemeToggle, useOaTheme } from "../ui/ThemeToggle.tsx";
 import { OA_THEME_CSS } from "../ui/theme.ts";
 import { SessionTree } from "../ui/SessionTree.tsx";
 import { loadDevMode, saveDevMode } from "./dev-mode.ts";
-import { SnapshotVaultPanel, type SnapshotBackend } from "../ui/SnapshotStoragePanel.tsx";
-import type { AsyncSnapshotStorage } from "../execution/snapshot-storage-async.ts";
-import type { VaultSession, VaultSessionSnapshot } from "../execution/vault-session.ts";
 import { TaskPanel } from "../ui/TaskPanel.tsx";
 import { Terminal, TerminalBuffer, runCommandToBuffer } from "../ui/Terminal.tsx";
 import {
@@ -141,7 +142,7 @@ import type { McpToolSource } from "../tools/mcpTools.ts";
 import { activeSecretValues } from "../execution/secret-redaction.ts";
 import { combineTools } from "../tools/mcpTools.ts";
 import { McpToolRegistry } from "./mcp-registry.ts";
-import { SessionStore, formatRelativeTime, titleFromPrompt, type SessionSummary } from "./sessionStore.ts";
+import { SessionStore, formatRelativeTime, titleFromPrompt, type SessionSummary, type StoredSession } from "./sessionStore.ts";
 import { createSessionHistory, type SessionHistoryStore } from "./session-history.ts";
 import {
   createSessionHistoryGateway,
@@ -176,19 +177,6 @@ export interface Wave3AppOptions {
   /** Fail-closed default: write tools stay hidden unless explicitly allowlisted. */
   mcpReadOnlyMode?: boolean;
   mcpAllowWriteTools?: string[];
-  /** Optional resolver injection; absent means the unchanged env default. */
-  credentialResolver?: CredentialResolver;
-  /** Optional vault entry name; does not change env-mode values. */
-  credentialKey?: string;
-  /**
-   * S3 wiring: host-injected snapshot storage. Absent means the panel keeps its
-   * current default (plain IDB) — the pre-wiring behaviour, unchanged.
-   */
-  snapshotStorage?: AsyncSnapshotStorage | null;
-  /** Declared snapshot backend; only "vault+async" enables the locked surface. */
-  snapshotBackend?: SnapshotBackend;
-  /** Host-owned vault session; the unlock panel and this shell share it. */
-  vaultSession?: VaultSession;
   budgetLimits?: ConstructorParameters<typeof Budget>[0];
   /**
    * Stored per-session id to reuse on restore (from the session JSONL header).
@@ -227,13 +215,6 @@ export interface Wave3Services {
   proposedChanges: FileChange[];
   /** Browser-side provider registry — built only from providers/* subpaths. */
   registry: ProviderRegistry;
-  /** Optional credential resolver injected by the host (vault mode only). */
-  credentialResolver?: CredentialResolver;
-  credentialKey?: string;
-  /** S3 wiring: snapshot storage/backend + shared vault session (vault mode only). */
-  snapshotStorage?: AsyncSnapshotStorage | null;
-  snapshotBackend?: SnapshotBackend;
-  vaultSession?: VaultSession;
   /** models.dev snapshot (vendored, never fetched at runtime). */
   catalog: CatalogSnapshot;
   catalogAsOf: string;
@@ -247,8 +228,6 @@ export interface Wave3Services {
   runCommand?: (command: string, buffer: TerminalBuffer) => Promise<void>;
   /** Tool-call loop bound to the injected browser backends and this session's budget. */
   toolLoop?: ToolLoop;
-  /** A4 R-a: outcome of the legacy-plaintext settings migration on load. */
-  settingsMigration?: SettingsMigrationResult;
   /**
    * Contract tools declared to the generation turn, assembled live on every
    * read (OA-GAP-Q1 dynamic registry): ToolLoop `execute` (when a browser
@@ -275,12 +254,6 @@ export interface Wave3Services {
   /** Q4 context-window override (absent = model window at generation time). */
   compactionContextWindow?: number;
 }
-
-/** Stable identity for "no vault session injected" (SSR + client agree). */
-const UNAVAILABLE_VAULT_SNAPSHOT = Object.freeze({
-  status: "unavailable",
-  source: "none",
-}) as unknown as VaultSessionSnapshot;
 
 const SYSTEM_PROMPT =
   "You are the one-agent assistant. Sessions are a JSONL tree; tools run in a browser sandbox only " +
@@ -316,12 +289,7 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
   const catalog = catalogSnapshot();
   const catalogAsOf = catalogMeta().fetchDate;
   const usage = new UsageLedger();
-  const initialSettingsMigration: { result?: SettingsMigrationResult } = {};
-  const initialSettings = loadSettings(undefined, undefined, {
-    onMigration: (result) => {
-      initialSettingsMigration.result = result;
-    },
-  });
+  const initialSettings = loadSettings();
   usage.setActiveModel(initialSettings.provider, initialSettings.modelId);
   // P1-2 residual (postmerge D2): the subagent sink/attach pair was test-only
   // because no app entry wired it. Create the sink over this session's ledger
@@ -511,11 +479,6 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
     mcp,
     proposedChanges,
     registry,
-    ...(options.credentialResolver ? { credentialResolver: options.credentialResolver } : {}),
-    ...(options.credentialKey ? { credentialKey: options.credentialKey } : {}),
-    ...(options.snapshotStorage ? { snapshotStorage: options.snapshotStorage } : {}),
-    ...(options.snapshotBackend ? { snapshotBackend: options.snapshotBackend } : {}),
-    ...(options.vaultSession ? { vaultSession: options.vaultSession } : {}),
     catalog,
     catalogAsOf,
     usage,
@@ -524,7 +487,6 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
     systemPrompt: options.systemPrompt ?? SYSTEM_PROMPT,
     ...(runCommand ? { runCommand } : {}),
     ...(toolLoop ? { toolLoop } : {}),
-    ...(initialSettingsMigration.result ? { settingsMigration: initialSettingsMigration.result } : {}),
   get generationTools(): Tool[] {
     return getGenerationTools();
   },
@@ -648,17 +610,6 @@ function AppIcon({ name, size = 18 }: { name: AppIconName; size?: number }): Rea
 
 export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): ReactElement {
   const { queues, taskStore, cronStore, ticker, budget, approvals, terminal, mcp } = services;
-  // The deployment's *actual* secret source, resolved with the same order as
-  // the app entry (window → build flag → process.env → vault default). It only
-  // selects the correct VAULT-UNAVAILABLE banner/hint copy; it never switches
-  // the wiring. An injected resolver still wins below (it is vault-only).
-  const deploymentSecretSource: SecretSource = (() => {
-    try {
-      return resolveEntrySecretSource();
-    } catch {
-      return "vault";
-    }
-  })();
   const sessionStoreRef = useRef<SessionStore | undefined>(undefined);
   if (!sessionStoreRef.current) sessionStoreRef.current = new SessionStore();
   const sessionStore = sessionStoreRef.current;
@@ -695,30 +646,11 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
   /** Non-null after a settings write failed: rendered as a persistent alert (V12b). */
   const [settingsSaveError, setSettingsSaveError] = useState<SettingsSaveResult | null>(null);
-  /**
-   * OA-VAULT-KEYFIX: last apiKey value known to have landed in the vault entry
-   * (null = none known this session). Dedupes the per-keystroke save path and
-   * lets the generation path complete a pending write exactly once. Holds no
-   * key material beyond what `settings` state already holds.
-   */
-  const vaultPersistedKeyRef = useRef<string | null>(null);
   /** A4 R-d′: the mirror's last failed write, read on every render (setSessions
    *  and setSessionRev re-render right after the failing call, so no new
    *  subscription machinery is needed). */
   const sessionWriteState = sessionStore.getWriteState();
-  /** A4 R-a: a failed legacy-plaintext rewrite, captured during service start. */
-  const settingsMigration = services.settingsMigration;
   const [generation, setGeneration] = useState<GenerationState>(idleGeneration);
-  /**
-   * OA-VAULT-FLOW: the single place a credential failure is reported. Rendered
-   * once, next to the composer, in Chinese and with the button that fixes it —
-   * never duplicated into the transcript + status line as raw English.
-   */
-  const [credentialGuide, setCredentialGuide] = useState<CredentialGuide | null>(null);
-  /** Host-driven "jump into the vault form" request (panel open, one click). */
-  const [vaultOpenRequest, setVaultOpenRequest] = useState<VaultOpenRequest | null>(null);
-  const vaultSeqRef = useRef(0);
-  const vaultDetailsRef = useRef<HTMLDetailsElement | null>(null);
   const [usageSnapshot, setUsageSnapshot] = useState(() => services.usage.snapshot());
   const busyRef = useRef(false);
   const subagentFallbackSeq = useRef(0);
@@ -739,95 +671,25 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
   // old full-width error strip. The raw status stays in `generation.status`
   // for retry/debug; only the Chinese copy is rendered visibly.
   const [errorToast, setErrorToast] = useState<UserFacingError | null>(null);
-
-  // S3 wiring (B4/B9): the host owns the vault session; subscribe so the
-  // snapshot panel re-reads on lock transitions. No session → unavailable.
-  const vaultSession = services.vaultSession;
-  const subscribeVault = useCallback(
-    (listener: () => void) => (vaultSession ? vaultSession.subscribe(listener) : () => {}),
-    [vaultSession],
-  );
-  const vaultRead = useCallback(
-    () => vaultSession?.snapshot() ?? UNAVAILABLE_VAULT_SNAPSHOT,
-    [vaultSession],
-  );
-  const vaultSnapshot = useSyncExternalStore(subscribeVault, vaultRead, vaultRead);
-  const vaultStatus = vaultSession ? vaultSnapshot.status : "unavailable";
-
-  // R11: the shell owns the injected session and disposes it exactly once.
-  useEffect(() => {
-    if (!vaultSession) return;
-    return () => vaultSession.dispose();
-  }, [vaultSession]);
-
-  // OA-VAULT-FLOW (2026-12-14): in vault mode a locked vault blocks sending.
-  // That is a fact of the credential path, so the UI states it up front instead
-  // of calling the panel "optional".
-  const vaultResolver = services.credentialResolver;
-  const vaultRequired = Boolean(vaultResolver && vaultResolver.source === "vault" && vaultResolver.locked);
-  const vaultSummaryLabel = deploymentSecretSource === "env"
-    ? "本机密钥（环境变量）"
-    : !vaultResolver
-      ? "本机密钥（未接入）"
-      : vaultStatus === "unlocked"
-        ? "本机密钥（已解锁）"
-        : "本机密钥（发送前需解锁）";
-
-  /**
-   * Land the user in the vault form that unblocks sending: open the sidebar
-   * details (and the narrow-screen drawer), then hand the panel an open request.
-   */
-  const openVaultPanel = useCallback((panel: "unlock" | "init") => {
-    vaultSeqRef.current += 1;
-    setVaultOpenRequest({ panel, seq: vaultSeqRef.current });
-    setDrawerOpen(true);
-    const details = vaultDetailsRef.current;
-    if (details) {
-      details.open = true;
-      details.scrollIntoView({ block: "nearest" });
-    }
+  // OA-ERROR-PLAIN: transcript failures are dismissible; closed ids persist on
+  // this browser so a dismissed historical error never pops back.
+  const [dismissedFailures, setDismissedFailures] = useState<string[]>(() => loadDismissedFailures());
+  const dismissFailureEntry = useCallback((id: string) => {
+    setDismissedFailures((current) => {
+      const next = withDismissedFailure(current, id);
+      saveDismissedFailures(next);
+      return next;
+    });
   }, []);
 
-  /**
-   * One report path for credential failures. Returns false for anything else,
-   * so the caller's existing (redacted) error handling stays untouched.
-   * The action is refined by probing the vault: an empty vault offers
-   * "设置金库", an existing one "解锁金库".
-   */
-  const reportCredentialFailure = useCallback(async (error: unknown): Promise<boolean> => {
-    const guide = describeCredentialFailure(error);
-    if (!guide) return false;
-    let action = guide.action;
-    if (action === "unlock") {
-      if (!services.credentialResolver) action = null;
-      else if (vaultSession) {
-        try {
-          if ((await vaultSession.probeInitialization()) === "empty") action = "init";
-        } catch {
-          // Probe failure keeps the conservative unlock path.
-        }
-      }
-    }
-    setCredentialGuide({ ...guide, action });
-    return true;
-  }, [services.credentialResolver, vaultSession]);
-
-  // A successful unlock makes the guidance obsolete — but it is the only
-  // pointer back to the failed request, so it flips to a "可以重试" state
-  // instead of vanishing. The next send clears it.
+  /** True once a key is present: that is all sending needs. */
+  const keyReady = Boolean(settings.apiKey.trim());
 
   // OA-ERROR-TOAST-V2: a new turn (or a successful one) retires the old toast;
   // the error phase itself keeps it until the user closes it or acts on it.
   useEffect(() => {
     if (generation.phase !== "error") setErrorToast(null);
   }, [generation.phase]);
-
-  /** Panel props come straight from host injection (B3); no new default. */
-  const snapshotSource = useMemo(() => {
-    if (services.snapshotStorage === undefined) return {};
-    const locked = vaultSession ? vaultStatus !== "unlocked" : services.snapshotBackend === "vault+async";
-    return { storage: services.snapshotStorage, backend: services.snapshotBackend, locked };
-  }, [services.snapshotStorage, services.snapshotBackend, vaultSession, vaultStatus]);
 
   const subscribeApprovals = useCallback((listener: () => void) => approvals.subscribe(listener), [approvals]);
   const approvalSnapshot = useSyncExternalStore(
@@ -845,48 +707,12 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
     return () => clearInterval(handle);
   }, [budget]);
 
-  const applySettings = (next: AppSettings, options?: { apiKeyExplicit?: boolean }) => {
+  const applySettings = (next: AppSettings) => {
     const saved = saveSettings(next);
     // V12b: a failed write must be visible, not silently swallowed. A later
     // successful write clears the notice; the in-memory value always applies
     // (fail-open), and the notice never carries key material.
     setSettingsSaveError(saved.ok ? null : saved);
-    // OA-VAULT-KEYFIX: in vault mode the sink write above is invisible to the
-    // provider call site (it reads only the vault entry), so land the same
-    // value through the resolver's `put` face — the same face vault
-    // initialization uses for the verifier. Env mode is a no-op inside the
-    // helper. A failure is loud, never a silent env downgrade.
-    // OA-GAP-Q5 eviction fix: after a reload the in-memory apiKey is "" by
-    // design (memory-only contract) while the real key sits in the vault
-    // entry, and `vaultPersistedKeyRef` is still null. A settings patch that
-    // does not touch the key field (thinking level, model, base URL, …)
-    // therefore carries "" without the operator clearing anything — landing
-    // it would overwrite the vault entry and the next generation would fail
-    // UNKNOWN_KEY. Only an explicit apiKey patch (the panel key input,
-    // including an explicit clear to "", whose overwrite semantics are the
-    // K4 contract) or a non-empty new key may write through to the vault;
-    // a carried empty value from a non-key patch never evicts the entry.
-    // The generation path still heals a non-empty unlanded key before
-    // resolving, and `persistSettingsKeyToVault` itself is unchanged.
-    const vaultResolver = services.credentialResolver;
-    if (
-      vaultResolver?.source === "vault" &&
-      typeof vaultResolver.put === "function" &&
-      next.apiKey !== vaultPersistedKeyRef.current &&
-      (options?.apiKeyExplicit || next.apiKey)
-    ) {
-      const writtenKey = next.apiKey;
-      void persistSettingsKeyToVault(next, vaultResolver, services.credentialKey).then((vaultSaved) => {
-        if (vaultSaved.ok) {
-          vaultPersistedKeyRef.current = writtenKey;
-          setSettingsSaveError((current) =>
-            current?.code === "VAULT_KEY_WRITE_FAILED" ? null : current,
-          );
-        } else {
-          setSettingsSaveError(vaultSaved);
-        }
-      });
-    }
     const modelChanged =
       next.provider !== settings.provider || next.modelId !== settings.modelId;
     if (modelChanged) {
@@ -906,10 +732,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
   };
 
   const updateSettings = (patch: Partial<AppSettings>) => {
-    applySettings(
-      { ...settings, ...patch },
-      { apiKeyExplicit: Object.prototype.hasOwnProperty.call(patch, "apiKey") },
-    );
+    applySettings({ ...settings, ...patch });
   };
 
   /** Persist the live manager as the one JSONL record the sidebar reads. */
@@ -987,7 +810,6 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
     setGeneration(idleGeneration());
     setLastFailedGeneration(null);
     setSessionRev((value) => value + 1);
-    setPlusOpen(false);
     setDrawerOpen(false);
     if (options.notify) notify("已新建任务");
     window.setTimeout(() => document.getElementById("composer-input")?.focus(), 0);
@@ -1107,16 +929,50 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
   }, []);
 
   /**
+   * OA-DELETE-CONFIRM: put a just-deleted record back into both layers.
+   *
+   * Only called from the undo action on the delete toast, i.e. after the
+   * gateway has already finished deleting the id, so the write cannot be
+   * erased by an in-flight delete. The original `updatedAt` is kept, so the
+   * row returns to the same place in the list.
+   */
+  const restoreDeletedSession = (record: StoredSession, wasActive: boolean) => {
+    setSessions(sessionStore.save(record));
+    setSessionRev((value) => value + 1);
+    void history.save(record, { secrets: activeSecretValues() });
+    notify(`已恢复会话「${record.title}」`);
+    if (wasActive) openSessionRecord(record);
+  };
+
+  /**
    * Delete one stored session and fall back to a fresh one.
    *
    * The gateway removes the mirror row and awaits the durable delete; if the
    * durable layer keeps the record, the row is restored and the failure is
    * reported — a deletion the next reload undoes is worse than a visible error.
+   *
+   * OA-DELETE-CONFIRM: the row is captured before it is removed and the
+   * success path offers a 6s undo toast, so a mis-click is recoverable without
+   * a blocking dialog. A delete whose bytes could not be captured is refused
+   * (row restored) rather than done irreversibly.
    */
   const deleteSession = (id: string) => {
-    setSessions(sessionStore.remove(id));
+    const mirrored = sessionStore.get(id);
+    const title = mirrored?.title ?? sessions.find((session) => session.id === id)?.title ?? "该会话";
+    const wasActive = id === activeSessionId;
+    // Optimistic row removal only: the store record must stay readable until
+    // `gateway.delete` resolves, otherwise a mirror-only row (the boot session)
+    // looks like NOT_FOUND to the gateway and the undo toast never fires.
+    setSessions(sessions.filter((session) => session.id !== id));
     setSessionRev((value) => value + 1);
     void (async () => {
+      const captured = mirrored ?? (await gateway.restore(id)).record;
+      if (!captured) {
+        setSessions(sessionStore.list());
+        setSessionRev((value) => value + 1);
+        terminal.pushLine("system", `未能读取会话「${title}」的内容，已取消删除。`);
+        return;
+      }
       const result = await gateway.delete(id);
       setSessions(result.summaries);
       setSessionRev((value) => value + 1);
@@ -1128,6 +984,11 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
         }
         return;
       }
+      notify(
+        `已删除会话「${title}」`,
+        { label: "撤销", run: () => restoreDeletedSession(captured, wasActive) },
+        6000,
+      );
       if (id !== activeSessionId) return;
       // Deleting the open session never creates a replacement row: land on an
       // existing session, or on an honest empty workspace (no toast either way).
@@ -1287,21 +1148,6 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
     const rememberFailed = () =>
       setLastFailedGeneration({ text, sessionId: activeSessionId, prior: turnPrior });
 
-    // OA-VAULT-FLOW: a locked vault makes `resolveProviderCredential` fail
-    // closed for every send. Intercept it here, before the provider call, so
-    // the only thing shown is one Chinese guidance line with the way in (the
-    // typed message stays in the transcript, so nothing is lost). The check
-    // reads the resolver live, so an unlock made through the panel is honoured
-    // even when the host injected no VaultSession to subscribe to.
-    const sendResolver = services.credentialResolver;
-    if (sendResolver && sendResolver.source === "vault" && sendResolver.locked) {
-      setGeneration(idleGeneration());
-      rememberFailed();
-      await reportCredentialFailure(new CredentialResolutionError("VAULT_LOCKED"));
-      return;
-    }
-    setCredentialGuide(null);
-
     if (busyRef.current) {
       // Q4: a running turn no longer swallows input into a dead-end note.
       // The user message is already appended above (durable transcript);
@@ -1333,59 +1179,10 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
       usage: { input: 0, output: 0, cost: 0, costSource: "none" },
     });
 
-    // Provider call-site adoption (14C3, kept across the beautify refactor): default
-    // env mode returns the settings key verbatim; vault mode is fail-closed and
-    // never falls back to env.
-    // OA-VAULT-KEYFIX: complete a not-yet-landed vault write for the current
-    // in-memory key before resolving, so save-then-generate cannot race the
-    // async put. This writes only — the value returned below still comes
-    // exclusively from the vault entry (or the env rollback), never from the
-    // sink, and a locked/corrupt vault still fails closed at resolve.
-    const generationResolver = services.credentialResolver;
-    if (
-      generationResolver?.source === "vault" &&
-      typeof generationResolver.put === "function" &&
-      active.apiKey &&
-      active.apiKey !== vaultPersistedKeyRef.current
-    ) {
-      const healSaved = await persistSettingsKeyToVault(
-        active,
-        generationResolver,
-        services.credentialKey,
-      );
-      if (healSaved.ok) vaultPersistedKeyRef.current = active.apiKey;
-    }
-    try {
-      active = {
-        ...active,
-        apiKey: await resolveProviderCredential({
-          legacyApiKey: active.apiKey,
-          ...(services.credentialKey ? { credentialKey: services.credentialKey } : {}),
-          ...(services.credentialResolver ? { resolver: services.credentialResolver } : {}),
-        }),
-      };
-    } catch (error) {
-      rememberFailed();
-      setGeneration(idleGeneration());
-      if (await reportCredentialFailure(error)) return;
-      const message = safeError(error, active.apiKey);
-      // OA-ERROR-TOAST-V2: a credential/vault failure is user-actionable, so
-      // it is shown once as Chinese copy + unlock/settings entry instead of the
-      // raw English resolver text. Send/retry mechanics are unchanged.
-      const failure = toUserFacingError(message);
-      appendTranscript({
-        role: "assistant",
-        content: [{ type: "text", text: `生成失败：${failure.message}` }],
-        timestamp: new Date().toISOString(),
-      });
-      setGeneration((current) => ({ ...current, phase: "error", status: failure.message, totalMs: Date.now() - startedAt }));
-      setErrorToast(failure);
-      rememberFailed();
-      return;
-    }
-
+    // The key comes straight from the settings the user typed — no resolver
+    // hop, no unlock step: fill it once and the very next send uses it.
     if (!active.apiKey.trim()) {
-      const note = "未配置 API key 或网关地址，请在「模型与网关」填写。";
+      const note = "未配置 API key，请在「模型与网关」填写。";
       appendTranscript({ role: "assistant", content: [{ type: "text", text: note }], timestamp: new Date().toISOString() });
       setGeneration((current) => ({ ...current, phase: "error", status: note, totalMs: Date.now() - startedAt }));
       rememberFailed();
@@ -1698,24 +1495,12 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
   // Readiness is computed before the layout state: the right panel's *default*
   // visibility depends on whether setup is already done (see `ui-prefs.ts`).
   const gatewayReady = settings.baseUrl.trim().length > 0;
-  // A vault source can be callable without a VaultSession: hosts may inject a
-  // credential resolver directly (no session/store wiring). Send must not be
-  // gated shut in that deployment; fail-closed still applies — a locked
-  // resolver or a non-vault source never counts as ready.
-  const injectedVaultReady = Boolean(
-    services.credentialResolver &&
-    services.credentialResolver.source === "vault" &&
-    !services.credentialResolver.locked,
-  );
-  const keyReady = Boolean(settings.apiKey.trim()) || vaultStatus === "unlocked" || injectedVaultReady || deploymentSecretSource === "env";
   const composerReady = gatewayReady && keyReady;
   const composerReason = !gatewayReady && !keyReady
     ? "未配置网关地址和 API key"
     : !gatewayReady ? "未配置网关地址" : "未配置 API key";
   // A disabled field must state why it is disabled; "Enter 发送" contradicted it.
-  const composerBlockReason = !composerReady
-    ? vaultRequired ? "先解锁金库后再发送" : composerReason
-    : null;
+  const composerBlockReason = composerReady ? null : composerReason;
 
   // Layout-only state. All service wiring above is untouched: the same
   // callbacks, stores and component props are simply projected into a
@@ -1741,10 +1526,17 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
   // is room below the trigger (otherwise the last row's menu is clipped away).
   const [rowMenu, setRowMenu] = useState<{ id: string; dir: "up" | "down" } | null>(null);
   const rowMenuId = rowMenu?.id ?? null;
+  // OA-DELETE-CONFIRM: a row delete is destructive, so the menu first swaps to
+  // an explicit 确认删除 / 取消 step instead of deleting on the first click.
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  // Closing the row menu (outside click, Escape, another row) drops a pending
+  // confirmation so it cannot reappear later on a stale row.
+  useEffect(() => {
+    if (!rowMenuId) setConfirmDeleteId(null);
+  }, [rowMenuId]);
   // The empty state offers one concrete example; clicking it seeds the composer.
   const [composerSeed, setComposerSeed] = useState<{ text: string; nonce: number } | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [plusOpen, setPlusOpen] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
   // 「去配置」lands in the one field that unblocks sending: open the panel, then
   // scroll/focus/highlight the API key input instead of leaving the user to
@@ -1768,37 +1560,36 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
   }, [focusKeyRequest]);
 
   /** OA-ERROR-TOAST-V2: route the toast action to the one place that fixes it. */
-  const onErrorToastAction = (action: "unlock-vault" | "settings" | "retry") => {
+  const onErrorToastAction = (action: "settings" | "retry") => {
     if (action === "retry") {
       retryFailedGeneration();
       return;
     }
     setErrorToast(null);
-    if (action === "settings") {
-      focusApiKey();
-      return;
-    }
-    // Vault panel lives in the sidebar bottom; open it (and the mobile drawer).
-    setSidebarCollapsed(false);
-    setDrawerOpen(true);
-    const details = vaultDetailsRef.current;
-    if (details) {
-      details.open = true;
-      details.scrollIntoView?.({ block: "center" });
-    }
+    focusApiKey();
   };
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   // 开发者模式：默认关闭。关闭时 header 不显 session ID，侧栏不出会话树，
   // 右面板不渲染「详情」与「高级 / 调试」两块内部信息。
   const [devMode, setDevMode] = useState<boolean>(() => devModeInitial ?? loadDevMode());
-  const [toast, setToast] = useState<{ id: number; text: string } | null>(null);
+  const [toast, setToast] = useState<{
+    id: number;
+    text: string;
+    /** Optional single action (OA-DELETE-CONFIRM: undo a just-deleted session). */
+    action?: { label: string; run: () => void };
+  } | null>(null);
   const toastTimer = useRef<number | null>(null);
-  const notify = useCallback((text: string) => {
+  const notify = useCallback((text: string, action?: { label: string; run: () => void }, ms = 1800) => {
     const id = Date.now();
-    setToast({ id, text });
+    setToast({ id, text, ...(action ? { action } : {}) });
     if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToast((current) => (current?.id === id ? null : current)), 1800);
+    toastTimer.current = window.setTimeout(() => setToast((current) => (current?.id === id ? null : current)), ms);
+  }, []);
+  // A toast timer must not outlive the shell (an unmounted React tree would
+  // otherwise dispatch into a torn-down `window` when the 6s undo timer fires).
+  useEffect(() => () => {
+    if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
   }, []);
   // 开关即时生效；状态写进 localStorage（oa-dev-mode-v1），写失败时开关仍生效
   // 但明确告知「刷新后会回到默认关闭」——不静默假装已持久化。
@@ -1826,17 +1617,59 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
   // One picker: chat-capable models only, folded onto canonical model groups so
   // the same model is not listed once per provider/snapshot date (see
   // providers/modelPicker.ts). Variants stay reachable behind a disclosure.
-  const modelGroups = useMemo(() => {
+  const chatOptions = useMemo(() => {
     const chatOptions = chatModelOptions(services.catalog);
     if (!chatOptions.some((option) => `${option.provider}/${option.id}` === selectedKey)) {
       chatOptions.unshift({ provider: settings.provider, id: settings.modelId, name: settings.modelId, label: selectedKey, price: "自定义" });
     }
-    return buildModelGroups(chatOptions);
+    return chatOptions;
   }, [services.catalog, selectedKey, settings.provider, settings.modelId]);
+  const modelGroups = useMemo(() => buildModelGroups(chatOptions), [chatOptions]);
+  // Auto (the composer default route) and the catalog's Auto Router stay at the
+  // top of the picker, before recents/favourites/sections. Search matches them
+  // by label too, so "auto" returns the same first row (OA-AUTO-PIN-20261214).
+  const autoPins = useMemo(
+    () => autoPinEntries(chatOptions, DEFAULT_PROVIDER, DEFAULT_MODEL_ID),
+    [chatOptions],
+  );
+  const pinnedAutoKeys = useMemo(() => autoPins.map((pin) => pickerEntryKey(pin.entry)), [autoPins]);
   const modelSearching = modelQuery.trim().length > 0;
+  const visibleAutoPins = useMemo(
+    () => autoPins.filter((pin) => autoPinMatchesQuery(pin, modelQuery)),
+    [autoPins, modelQuery],
+  );
   const visibleModelGroups = useMemo(() => filterModelGroups(modelGroups, modelQuery), [modelGroups, modelQuery]);
+  const recentEntries = useMemo(
+    () => dedupeEntriesByGroup(
+      modelGroups,
+      resolveEntryKeys(modelGroups, recentModels)
+        .filter((entry) => !pinnedAutoKeys.includes(pickerEntryKey(entry)))
+        .filter((entry) => entryMatchesQuery(entry, modelQuery)),
+    ).slice(0, MODEL_RECENT_LIMIT),
+    [modelGroups, recentModels, modelQuery, pinnedAutoKeys],
+  );
+  const recentGroupKeys = useMemo(
+    () => new Set(recentEntries.map((entry) => groupKeyForEntry(modelGroups, entry))),
+    [modelGroups, recentEntries],
+  );
+  const favoriteEntries = useMemo(
+    () => dedupeEntriesByGroup(
+      modelGroups,
+      resolveEntryKeys(modelGroups, favoriteModels)
+        .filter((entry) => !pinnedAutoKeys.includes(pickerEntryKey(entry)))
+        .filter((entry) => entryMatchesQuery(entry, modelQuery))
+        .filter((entry) => !recentGroupKeys.has(groupKeyForEntry(modelGroups, entry))),
+    ),
+    [modelGroups, favoriteModels, modelQuery, pinnedAutoKeys, recentGroupKeys],
+  );
+  const shortcutKeys = useMemo(
+    () => [...recentEntries, ...favoriteEntries].map((entry) => pickerEntryKey(entry)),
+    [recentEntries, favoriteEntries],
+  );
   const modelSections = useMemo(() => {
-    const sections = sectionGroups(visibleModelGroups);
+    const sections = sectionGroups(
+      withoutShortcutGroups(withoutPinnedVariants(visibleModelGroups, pinnedAutoKeys), shortcutKeys),
+    );
     if (modelQuery.trim()) return sections;
     // Keep the active model at the top of its own section so the current
     // selection is never something the user has to scroll to find.
@@ -1850,15 +1683,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
       groups.unshift(active);
       return { ...section, groups };
     });
-  }, [visibleModelGroups, modelQuery, selectedKey]);
-  const recentEntries = useMemo(
-    () => resolveEntryKeys(modelGroups, recentModels).filter((entry) => entryMatchesQuery(entry, modelQuery)).slice(0, MODEL_RECENT_LIMIT),
-    [modelGroups, recentModels, modelQuery],
-  );
-  const favoriteEntries = useMemo(
-    () => resolveEntryKeys(modelGroups, favoriteModels).filter((entry) => entryMatchesQuery(entry, modelQuery)),
-    [modelGroups, favoriteModels, modelQuery],
-  );
+  }, [visibleModelGroups, modelQuery, selectedKey, pinnedAutoKeys, shortcutKeys]);
   if (!pickerOptions.some((option) => `${option.provider}/${option.id}` === selectedKey)) {
     pickerOptions.unshift({
       provider: settings.provider,
@@ -1901,7 +1726,10 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
-      setPlusOpen(false);
+      // The search overlay is modal and owns Escape while it is open (it closes
+      // itself, in the capture phase). Dismissing the panels underneath here at
+      // the same time would close layers the user never saw.
+      if (searchOpen) return;
       closeModelMenu();
       setDrawerOpen(false);
       setSidebarMenuOpen(false);
@@ -1910,13 +1738,12 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [closeModelMenu]);
+  }, [searchOpen, closeModelMenu]);
   useEffect(() => {
-    if (!plusOpen && !modelOpen && !sidebarMenuOpen && !rowMenuId) return;
+    if (!modelOpen && !sidebarMenuOpen && !rowMenuId) return;
     const onPointerDown = (event: PointerEvent | MouseEvent) => {
       const target = event.target;
       if (!(target instanceof Element)) return;
-      if (plusOpen && !target.closest(".oa-plus-wrap")) setPlusOpen(false);
       // The picker is portalled to <body>, so it is outside .oa-model-wrap.
       if (modelOpen && !target.closest(".oa-model-wrap") && !target.closest(".oa-model-menu-layer")) closeModelMenu();
       if (sidebarMenuOpen && !target.closest(".oa-overflow-wrap")) setSidebarMenuOpen(false);
@@ -1924,7 +1751,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
     };
     document.addEventListener("pointerdown", onPointerDown);
     return () => document.removeEventListener("pointerdown", onPointerDown);
-  }, [plusOpen, modelOpen, sidebarMenuOpen, rowMenuId, closeModelMenu]);
+  }, [modelOpen, sidebarMenuOpen, rowMenuId, closeModelMenu]);
 
   // The picker is anchored to the chip with viewport coordinates and portalled
   // out of the composer, so neither the composer dock's stacking context, the
@@ -2002,11 +1829,6 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
   // user guessing which model the next turn would actually use.
   const modelChipLabel = composerModelChipLabel(settings, activeModelName);
   const model = `${presetLabel} · ${activeModelKey}`;
-  // The guide stays useful after unlocking (a failed send can be retried) and
-  // stops being an "error" the moment the vault is open.
-  const guideUnblocked = Boolean(
-    credentialGuide && credentialGuide.code === "VAULT_LOCKED" && !vaultRequired,
-  );
   const canRetryFailed = lastFailedGeneration?.sessionId === activeSessionId;
 
   const messageText = (content: unknown): string => {
@@ -2084,7 +1906,6 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
       className="oa-app"
       data-drawer-open={drawerOpen}
       data-right-open={rightOpen}
-      data-plus-open={plusOpen}
       data-right-full={rightFull}
       data-sidebar-collapsed={sidebarCollapsed}
       data-theme={theme}
@@ -2104,32 +1925,6 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
           style={{ padding: "6px 10px", background: "var(--oa-error-bg,#f2ebeb)", color: "var(--oa-error,#7c4a4a)", borderBottom: "1px solid var(--oa-error-border,#cdb0b0)", fontSize: 12 }}
         >
           {settingsSaveError.message ?? "保存失败，请重试。"}
-          {settingsSaveError.code === "VAULT_KEY_WRITE_FAILED" ? (
-            <button
-              type="button"
-              className="oa-text-btn"
-              data-testid="settings-save-error-vault"
-              style={{ marginLeft: 8, color: "inherit", textDecoration: "underline" }}
-              onClick={() => openVaultPanel("unlock")}
-            >
-              解锁金库
-            </button>
-          ) : null}
-        </div>
-      ) : null}
-
-      {/* A4 R-a: the legacy-plaintext migration write failed. Fail-open (the turn
-          runs on the in-memory value) but loud — the on-disk copy may still carry
-          the pre-contract plaintext, so the operator is told to re-save. */}
-      {settingsMigration && !settingsMigration.ok ? (
-        <div
-          data-testid="settings-migration-error"
-          data-code={settingsMigration.code ?? "STORAGE_WRITE_FAILED"}
-          role="alert"
-          aria-live="assertive"
-          style={{ padding: "6px 10px", background: "var(--oa-error-bg,#f2ebeb)", color: "var(--oa-error,#7c4a4a)", borderBottom: "1px solid var(--oa-error-border,#cdb0b0)", fontSize: 12 }}
-        >
-          设置迁移失败，请在下方重新保存。
         </div>
       ) : null}
 
@@ -2204,7 +1999,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
       ) : null}
 
       <aside className="oa-sidebar" aria-label="主侧边栏">
-        <div className="oa-brand-row">
+        <div className="oa-brand-row" data-testid="sidebar-brand" data-brand="one-agent">
           <button
             type="button"
             className="oa-icon-btn oa-hamburger"
@@ -2219,7 +2014,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
           >
             <AppIcon name="menu" size={18} />
           </button>
-          <span className="oa-logo" aria-hidden="true"><AppIcon name="spark" size={16} /></span>
+          <span className="oa-logo" role="img" aria-label="one-agent" title="one-agent"><AppIcon name="spark" size={16} /></span>
           <strong className="oa-brand-name">one-agent</strong>
           {/* Overflow (`⋯`) keeps occasional session actions out of the prime
               list area: JSONL import is user-facing (a saved session can be
@@ -2287,7 +2082,8 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
             type="button"
             className="oa-icon-btn oa-collapse-btn"
             data-testid="sidebar-collapse"
-            aria-label="收起侧边栏"
+            aria-label={sidebarCollapsed ? "展开侧边栏" : "收起侧边栏"}
+            title={sidebarCollapsed ? "展开侧边栏" : "收起侧边栏"}
             onClick={() => setSidebarCollapsed((value) => !value)}
           >
             <AppIcon name="panel" size={16} />
@@ -2307,7 +2103,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
           <button type="button" className="oa-new-task" data-testid="new-task" onClick={startNewSession}>
             <span className="oa-plus">＋</span> 新建任务
           </button>
-          <div className="oa-group-label">最近 · 本机会话</div>
+          <div className="oa-group-label">最近</div>
           {sessions.length === 0 ? (
             <p className="oa-empty-recent" data-testid="recent-empty">
               还没有会话。
@@ -2343,8 +2139,10 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
                         onClick={(event) => {
                           if (rowMenuId === session.id) {
                             setRowMenu(null);
+                            setConfirmDeleteId(null);
                             return;
                           }
+                          setConfirmDeleteId(null);
                           // Room below = the menu fits inside the scrolling list; else flip up.
                           const trigger = event.currentTarget.getBoundingClientRect();
                           const scroller = event.currentTarget.closest(".oa-tab-panel")?.getBoundingClientRect();
@@ -2376,18 +2174,47 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
                             <AppIcon name="download" size={15} /> 导出 JSONL
                           </button>
                         ) : null}
-                        <button
-                          type="button"
-                          className="oa-menu-item oa-menu-danger"
-                          role="menuitem"
-                          data-testid={`recent-delete-${index}`}
-                          onClick={() => {
-                            setRowMenu(null);
-                            deleteSession(session.id);
-                          }}
-                        >
-                          <AppIcon name="trash" size={15} /> 删除会话
-                        </button>
+                        {confirmDeleteId === session.id ? (
+                          <>
+                            <button
+                              type="button"
+                              className="oa-menu-item oa-menu-danger"
+                              role="menuitem"
+                              data-testid={`recent-delete-confirm-${index}`}
+                              onClick={() => {
+                                setRowMenu(null);
+                                setConfirmDeleteId(null);
+                                deleteSession(session.id);
+                              }}
+                            >
+                              <AppIcon name="trash" size={15} /> 确认删除
+                            </button>
+                            <button
+                              type="button"
+                              className="oa-menu-item"
+                              role="menuitem"
+                              data-testid={`recent-delete-cancel-${index}`}
+                              onClick={() => {
+                                setRowMenu(null);
+                                setConfirmDeleteId(null);
+                              }}
+                            >
+                              取消
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            className="oa-menu-item oa-menu-danger"
+                            role="menuitem"
+                            data-testid={`recent-delete-${index}`}
+                            onClick={() => {
+                              setConfirmDeleteId(session.id);
+                            }}
+                          >
+                            <AppIcon name="trash" size={15} /> 删除会话
+                          </button>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -2414,24 +2241,9 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
         </div>
 
         <div className="oa-sidebar-bottom">
-          {/* 14C2 vault 最小解锁 UI：句柄来自既有 credentialResolver 注入面；
-              未注入时面板显示 VAULT-UNAVAILABLE，其横幅 + hint 按实际 secret
-              source 条件化（vault 源 fail-closed 不回退 env / env 回滚态明示 env）。
-              OA-VAULT-FLOW：标题不再写“可选”——vault 源下发送前必须解锁。 */}
-          <details ref={vaultDetailsRef} data-testid="vault-details" className="oa-advanced-inline oa-vault-details">
-            <summary data-testid="vault-details-summary">{vaultSummaryLabel}</summary>
-            <VaultUnlockPanel
-              session={vaultSession}
-              resolver={services.credentialResolver ?? null}
-              secretSource={deploymentSecretSource}
-              verifyKey={services.credentialKey ?? null}
-              openRequest={vaultOpenRequest}
-            />
-          </details>
           <div className="oa-user-row" data-testid="user-row">
             <span className="oa-avatar" aria-hidden="true">oa</span>
             <span className="oa-user-name">stickland1101</span>
-            <span className="oa-user-local" title="仅本机展示，无通知服务">本机</span>
           </div>
         </div>
       </aside>
@@ -2439,10 +2251,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
       <main className="oa-main">
         <div className="oa-center">
           <header className="oa-chat-header">
-            <div className="oa-chat-heading">
-              <h1 className="oa-chat-title">one-agent</h1>
-              {/* 会话 ID 是内部标识：不在 header 露出，只有开发者模式把它列在侧栏详情里。 */}
-            </div>
+            {/* 品牌只保留侧栏一处；header 只放动作按钮，窄屏不占宽。 */}
             <div className="oa-chat-actions">
               <ThemeToggle theme={theme} onToggle={toggleTheme} />
               <button
@@ -2469,7 +2278,6 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
                   <button type="button" data-testid="inline-approve" onClick={() => approvals.resolve(request.id, "approve")}>批准执行</button>
                   <button type="button" data-testid="inline-reject" onClick={() => approvals.resolve(request.id, "reject")}>拒绝</button>
                 </div>
-                <small>未作决定前工具不会执行。</small>
               </section>
             ))}
             {messages.length === 0 ? (
@@ -2485,11 +2293,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
                   </>
                 ) : (
                   <p className="oa-empty-hint">
-                    {vaultRequired ? (
-                      <button type="button" className="oa-text-btn" data-testid="empty-open-vault" onClick={() => openVaultPanel("unlock")}>解锁金库</button>
-                    ) : (
-                      <button type="button" className="oa-text-btn" data-testid="empty-open-settings" onClick={focusApiKey}>填上网关与 API key</button>
-                    )}
+                    <button type="button" className="oa-text-btn" data-testid="empty-open-settings" onClick={focusApiKey}>填上网关与 API key</button>
                   </p>
                 )}
               </section>
@@ -2497,6 +2301,11 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
             {messages.map((entry) => {
               const isUser = entry.message.role === "user";
               const text = messageText(entry.message.content);
+              // OA-ERROR-PLAIN: a stored generation failure renders as one
+              // Chinese sentence + 详情, not the raw resolver text. Dismissing it
+              // hides the entry until the user clears browser storage.
+              const failure = isUser ? null : resolveStoredFailure(text);
+              if (failure && dismissedFailures.includes(entry.id)) return null;
               return isUser ? (
                 <div key={entry.id} className="oa-turn oa-turn-user" data-role="user">
                   <div className="oa-user-bubble">{text}</div>
@@ -2519,7 +2328,11 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
               ) : (
                 <div key={entry.id} className="oa-turn oa-turn-assistant" data-role="assistant">
                   <div className="oa-assistant-name">one-agent AI</div>
-                  <div className="oa-assistant-body">{renderMessageBody(text)}</div>
+                  {failure ? (
+                    <TranscriptError failure={failure} onDismiss={() => dismissFailureEntry(entry.id)} />
+                  ) : (
+                    <div className="oa-assistant-body">{renderMessageBody(text)}</div>
+                  )}
                 </div>
               );
             })}
@@ -2547,56 +2360,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
               >
                 {composerBlockReason ?? composerReason}
                 {" · "}
-                {vaultRequired ? (
-                  <>
-                    <button
-                      type="button"
-                      className="oa-text-btn"
-                      data-testid="send-disabled-unlock-vault"
-                      onClick={() => openVaultPanel("unlock")}
-                    >
-                      解锁金库
-                    </button>
-                    {" · "}
-                  </>
-                ) : null}
                 <button type="button" className="oa-text-btn" data-testid="send-disabled-config" onClick={focusApiKey}>去配置</button>
-              </div>
-            ) : null}
-            {/* OA-VAULT-FLOW: the one place a credential failure is reported.
-                Chinese sentence + the action that fixes it; never echoed into
-                the transcript or the generation status line. */}
-            {credentialGuide ? (
-              <div
-                className="oa-credential-guide"
-                data-testid="credential-guide"
-                data-code={credentialGuide.code}
-                data-action={credentialGuide.action ?? "none"}
-                role={guideUnblocked ? "status" : "alert"}
-              >
-                <span data-testid="credential-guide-text">
-                  {guideUnblocked ? "金库已解锁。" : credentialGuide.text}
-                </span>
-                {!guideUnblocked && (credentialGuide.action === "unlock" || credentialGuide.action === "init") ? (
-                  <button
-                    type="button"
-                    className="oa-text-btn"
-                    data-testid="credential-guide-vault"
-                    onClick={() => openVaultPanel(credentialGuide.action === "init" ? "init" : "unlock")}
-                  >
-                    {credentialGuide.action === "init" ? "设置金库" : "解锁金库"}
-                  </button>
-                ) : null}
-                {!guideUnblocked && credentialGuide.action === "config" ? (
-                  <button type="button" className="oa-text-btn" data-testid="credential-guide-config" onClick={focusApiKey}>
-                    去填写
-                  </button>
-                ) : null}
-                {guideUnblocked && canRetryFailed ? (
-                  <button type="button" className="oa-text-btn" data-testid="credential-guide-retry" onClick={retryFailedGeneration}>
-                    重试发送
-                  </button>
-                ) : null}
               </div>
             ) : null}
             {generation.phase === "streaming" || generation.phase === "error" ? (
@@ -2618,19 +2382,6 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
               </div>
             ) : null}
             <div className="oa-composer-tools">
-              <div className="oa-plus-wrap">
-                <button type="button" className="oa-round-tool" data-testid="composer-plus" aria-label="更多操作" onClick={() => setPlusOpen((value) => !value)}><AppIcon name="plus" size={17} /></button>
-                {plusOpen ? (
-                  <div className="oa-popover oa-plus-menu" data-testid="composer-plus-menu">
-                    <button type="button" data-testid="plus-open-workspace" onClick={() => { setRightPanelOpen(true); setPlusOpen(false); }}>
-                      打开工作区 <small>高级设置</small>
-                    </button>
-                    <button type="button" data-testid="plus-new-task" onClick={startNewSession}>
-                      新建任务
-                    </button>
-                  </div>
-                ) : null}
-              </div>
               <div className="oa-model-wrap" ref={modelWrapRef}>
                 <button
                   type="button"
@@ -2672,8 +2423,8 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
                         onChange={(event) => setModelQuery(event.target.value)}
                         onKeyDown={(event) => {
                           if (event.key !== "Enter") return;
-                          const first = visibleModelGroups[0];
-                          if (first) chooseModelEntry(first.preferred);
+                          const first = visibleAutoPins[0]?.entry ?? visibleModelGroups[0]?.preferred;
+                          if (first) chooseModelEntry(first);
                         }}
                       />
                       {modelQuery ? (
@@ -2681,6 +2432,26 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
                       ) : null}
                     </div>
                     <div className="oa-model-list" data-testid="model-list">
+                      {visibleAutoPins.length > 0 ? (
+                        <div className="oa-model-section" data-testid="model-auto-pin">
+                          <div className="oa-model-section-static">自动路由</div>
+                          {visibleAutoPins.map((pin: AutoPin) => {
+                            const key = pickerEntryKey(pin.entry);
+                            return (
+                              <ModelPickerRow
+                                key={`auto-${key}`}
+                                entry={pin.entry}
+                                label={pin.label}
+                                hint={pin.label === "Auto" ? `→ ${pin.entry.name}` : pin.entry.id}
+                                active={key === activeModelKey}
+                                favorite={favoriteModels.includes(key)}
+                                onSelect={chooseModelEntry}
+                                onToggleFavorite={toggleFavorite}
+                              />
+                            );
+                          })}
+                        </div>
+                      ) : null}
                       {recentEntries.length > 0 ? (
                         <div className="oa-model-section" data-testid="model-recent">
                           <div className="oa-model-section-static">最近使用</div>
@@ -2711,14 +2482,13 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
                           ))}
                         </div>
                       ) : null}
-                      {visibleModelGroups.length === 0 && recentEntries.length === 0 && favoriteEntries.length === 0 ? (
+                      {visibleAutoPins.length === 0 && modelSections.length === 0 && recentEntries.length === 0 && favoriteEntries.length === 0 ? (
                         <p className="oa-model-empty">没有匹配的模型</p>
                       ) : null}
                       {modelSections.map((section) => {
-                        // Collapsed by default: the active provider is open so the
-                        // current model is always one glance away, and any search
-                        // auto-expands whatever matched.
-                        const open = modelSearching || (openSections[section.provider] ?? section.provider === settings.provider);
+                        // Collapsed by default so the picker stays short; any
+                        // search auto-expands whatever matched across groups.
+                        const open = modelSearching || Boolean(openSections[section.provider]);
                         return (
                           <div className="oa-model-section" key={section.provider} data-provider={section.provider}>
                             <button
@@ -2747,11 +2517,13 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
                                     className="oa-model-row"
                                     data-active={active}
                                     data-model-id={groupKey}
+                                    aria-current={active ? "true" : undefined}
                                     title={detail}
                                     onClick={() => chooseModelEntry(group.preferred)}
                                   >
                                     <span className="oa-model-name">{group.name}</span>
                                     {group.variants.length > 1 ? <span className="oa-model-count">+{group.variants.length - 1}</span> : null}
+                                    {active ? <span className="oa-model-current">当前</span> : null}
                                   </button>
                                   {group.variants.length > 1 ? (
                                     <button
@@ -2781,11 +2553,13 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
                                               className="oa-model-row"
                                               data-active={variantKey === activeModelKey}
                                               data-model-id={variantKey}
+                                              aria-current={variantKey === activeModelKey ? "true" : undefined}
                                               title={`${variantKey} · ${variant.price ?? "价格未知"}`}
                                               onClick={() => chooseModelEntry(variant)}
                                             >
                                               <span className="oa-model-provider">{variant.provider}</span>
                                               <span className="oa-model-name">{variant.id}</span>
+                                              {variantKey === activeModelKey ? <span className="oa-model-current">当前</span> : null}
                                             </button>
                                             <button
                                               type="button"
@@ -2831,7 +2605,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
               <strong>模型与网关</strong>
               {savedFlash ? <span className="oa-saved" data-testid="settings-saved">已保存</span> : null}
             </div>
-            <label className="oa-field" title="填自己的网关地址和 API key；价格仅供参考，能否调用取决于你的网关">网关地址
+            <label className="oa-field">网关地址
               <input
                 data-testid="gateway-base"
                 aria-label="网关地址"
@@ -2840,7 +2614,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
                 onChange={(event) => updateSettings({ baseUrl: event.target.value })}
               />
             </label>
-            <label className="oa-field" title="API key 只发给你的网关；vault 口令只用于加密本机存储，两者不是一回事">API key
+            <label className="oa-field">API key
               {/*
                 Deliberately uncontrolled: a controlled `value` would write the
                 plaintext key into the value attribute / outerHTML.
@@ -2853,6 +2627,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
                 autoComplete="off"
                 aria-label="API key"
                 placeholder="粘贴你的 API key"
+                value={settings.apiKey}
                 onChange={(event) => updateSettings({ apiKey: event.target.value })}
               />
             </label>
@@ -2914,7 +2689,6 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
                 {devMode ? "已开启" : "已关闭"}
               </span>
             </div>
-            <p className="oa-panel-note">会话 ID、会话树与调试面板只在这里露出。</p>
             <label className="oa-switch-row">
               <input
                 type="checkbox"
@@ -3045,11 +2819,6 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
                 separate shared registry. */}
             <McpToolsPanel tools={tools} failures={mcp.failures} registry={mcp} />
           </section>
-          {/* S3-B 只读面：快照/存储元数据面板。纯插入，无写路径；vault 未解锁时显锁定态，
-              解锁入口沿用 14C2 vault 解锁 UI，本面板不自建解锁流程。 */}
-          <section className="oa-panel-section" data-testid="snapshot-vault-section" aria-label="快照与存储">
-            <SnapshotVaultPanel key={vaultStatus} {...snapshotSource} />
-          </section>
           <section className="oa-panel-section" aria-label="终端">
             <Terminal buffer={terminal} approval={approvals} onSubmit={onTerminal} />
           </section>
@@ -3061,7 +2830,24 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
       {/* Real global search: Cmd/Ctrl+K or the header entry opens it. It only ever
           lists sessions that exist in SessionStore / the live transcript. */}
       {toast ? (
-        <div className="oa-toast" data-testid="toast" role="status" aria-live="polite">{toast.text}</div>
+        <div className="oa-toast" data-testid="toast" role="status" aria-live="polite">
+          <span className="oa-toast-text">{toast.text}</span>
+          {toast.action ? (
+            <button
+              type="button"
+              className="oa-toast-action"
+              data-testid="toast-undo"
+              onClick={() => {
+                const action = toast.action;
+                if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
+                setToast(null);
+                action?.run();
+              }}
+            >
+              {toast.action.label}
+            </button>
+          ) : null}
+        </div>
       ) : null}
 
       <GlobalSearch
@@ -3094,12 +2880,18 @@ function ModelPickerRow({
   favorite,
   onSelect,
   onToggleFavorite,
+  label,
+  hint,
 }: {
   entry: PickerEntry;
   active: boolean;
   favorite: boolean;
   onSelect: (entry: PickerEntry) => void;
   onToggleFavorite: (key: string) => void;
+  /** Override the row label (pinned Auto/Auto Router). */
+  label?: string;
+  /** Secondary text after the label, e.g. the model Auto resolves to. */
+  hint?: string;
 }): ReactElement {
   const key = pickerEntryKey(entry);
   return (
@@ -3109,10 +2901,13 @@ function ModelPickerRow({
         className="oa-model-row"
         data-active={active}
         data-model-id={key}
+        aria-current={active ? "true" : undefined}
         title={`${key} · ${entry.price ?? "价格未知"}`}
         onClick={() => onSelect(entry)}
       >
-        <span className="oa-model-name">{entry.name || entry.id}</span>
+        <span className="oa-model-name">{label ?? (entry.name || entry.id)}</span>
+        {hint ? <span className="oa-model-pin-sub">{hint}</span> : null}
+        {active ? <span className="oa-model-current">当前</span> : null}
       </button>
       <button
         type="button"
@@ -3184,8 +2979,11 @@ const OA_SHELL_CSS = `
 .oa-app[data-sidebar-collapsed="true"] .oa-sidebar .oa-tab,
 .oa-app[data-sidebar-collapsed="true"] .oa-sidebar .oa-tab-panel,
 .oa-app[data-sidebar-collapsed="true"] .oa-sidebar .oa-sidebar-bottom { display: none; }
+.oa-app[data-sidebar-collapsed="true"] .oa-sidebar .oa-brand-row { flex-direction: column; gap: 6px; }
+.oa-app[data-sidebar-collapsed="true"] .oa-sidebar .oa-brand-row .oa-overflow-wrap { display: none; }
 .oa-brand-row { display: flex; align-items: center; gap: 8px; min-height: 32px; }
 .oa-logo {
+  flex: none;
   display: inline-flex; align-items: center; justify-content: center;
   width: 28px; height: 28px; border-radius: 9px;
   background: var(--oa-accent,#4f6f6a); color: var(--oa-on-accent,#ffffff); font-weight: 800; font-size: 15px;
@@ -3283,13 +3081,10 @@ const OA_SHELL_CSS = `
 .oa-user-row { display: flex; align-items: center; gap: 8px; padding: 4px 2px; }
 .oa-avatar { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: 50%; background: var(--oa-accent-bg,#e7eded); color: var(--oa-accent,#4f6f6a); font-size: 10px; font-weight: 700; }
 .oa-user-name { flex: 1; font-size: 13px; }
-.oa-user-local { color: var(--oa-text-muted,#5c5c5c); font-size: 11px; border: 1px solid var(--oa-border,#d9d9d9); border-radius: 999px; padding: 1px 7px; }
 
 .oa-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; min-height: 100vh; min-height: 100dvh; }
 .oa-center { flex: 1; width: 100%; max-width: 935px; margin: 0 auto; padding: 28px 32px 232px; }
-.oa-chat-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 28px; }
-.oa-chat-heading { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-.oa-chat-title { font-size: 20px; font-weight: 700; letter-spacing: -.2px; }
+.oa-chat-header { display: flex; align-items: center; justify-content: flex-end; gap: 16px; margin-bottom: 28px; }
 .oa-chat-subtitle { color: var(--oa-text-muted,#5c5c5c); font-size: 11px; font-family: ui-monospace, monospace; }
 .oa-chat-actions { display: flex; gap: 4px; flex: none; }
 .oa-messages { display: flex; flex-direction: column; }
@@ -3366,21 +3161,43 @@ const OA_SHELL_CSS = `
   background: transparent; color: inherit; font-size: 12px; line-height: 1; cursor: pointer;
 }
 .oa-error-toast-close:hover { background: var(--oa-error-border,#caa9a5); }
+/* OA-ERROR-PLAIN: historical transcript failure — one Chinese line, collapsed
+   raw detail behind 详情, one-click dismiss. Wraps on ~540px, no fixed width. */
+.oa-transcript-error {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  max-width: 640px; padding: 7px 10px;
+  border: 1px solid var(--oa-error-border,#caa9a5);
+  border-radius: 10px;
+  background: var(--oa-error-bg,#f3e8e6);
+  color: var(--oa-error,#774545);
+  font-size: 13px; line-height: 1.45;
+}
+.oa-transcript-error-text { flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
+.oa-transcript-error-toggle,
+.oa-transcript-error-close {
+  flex: none; padding: 2px 8px; border: 1px solid transparent; border-radius: 7px;
+  background: transparent; color: inherit; font: inherit; font-size: 12px; cursor: pointer;
+}
+.oa-transcript-error-close {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 22px; height: 22px; min-height: 22px; padding: 0; border-radius: 50%;
+}
+.oa-transcript-error-toggle:hover,
+.oa-transcript-error-close:hover { background: var(--oa-error-border,#caa9a5); }
+.oa-transcript-error-detail {
+  flex: 1 1 100%; padding: 6px 8px; border-radius: 7px;
+  background: var(--oa-surface-2,#f0eadc); font-size: 12px;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
 .oa-generation-actions-status { flex: 1; min-width: 0; color: var(--oa-text-muted,#5c5c5c); overflow-wrap: anywhere; }
 .oa-generation-stop, .oa-generation-retry { flex: none; border-radius: 999px; padding: 5px 12px; font-size: 12px; }
 .oa-generation-stop { border: 1px solid var(--oa-warning-border,#c9bda0); background: var(--oa-warning-bg,#f1efe8); color: var(--oa-warning,#73613a); }
 .oa-generation-retry { border: 1px solid var(--oa-accent-border,#b5c1be); background: var(--oa-accent-bg,#e7eded); color: var(--oa-accent,#4f6f6a); }
 .oa-composer-tools { position: relative; display: flex; align-items: center; gap: 8px; padding: 6px 4px 2px; }
-.oa-round-tool { width: 32px; height: 32px; border-radius: 50%; border: 1px solid var(--oa-border,#d9d9d9); background: var(--oa-surface,#ffffff); font-size: 18px; line-height: 1; }
 .oa-composer-hint { flex: 1; color: var(--oa-text-muted,#5c5c5c); font-size: 12px; }
 .oa-model-btn { border: 1px solid var(--oa-border,#d9d9d9); border-radius: 999px; background: var(--oa-surface,#ffffff); padding: 4px 10px; font-size: 12px; color: var(--oa-text-secondary,#3d3d3d); }
-.oa-theme-toggle { flex: none; border: 1px solid var(--oa-border,#d9d9d9); border-radius: 999px; background: var(--oa-surface,#ffffff); color: var(--oa-text-secondary,#3d3d3d); font-size: 12px; padding: 4px 10px; white-space: nowrap; }
-.oa-plus-wrap, .oa-model-wrap { position: relative; }
-.oa-popover { position: absolute; bottom: calc(100% + 8px); z-index: 25; border: 1px solid var(--oa-border,#d9d9d9); border-radius: 12px; background: var(--oa-surface,#ffffff); box-shadow: 0 10px 30px rgba(0,0,0,.1); }
-.oa-plus-menu { left: 0; display: flex; flex-direction: column; min-width: 228px; padding: 6px; font-size: 13px; }
-.oa-plus-menu button { display: flex; flex-direction: column; gap: 2px; border: 0; border-radius: 8px; background: transparent; padding: 7px 8px; text-align: left; }
-.oa-plus-menu button:hover { background: var(--oa-surface-2,#ececec); }
-.oa-plus-menu small { color: var(--oa-text-muted,#5c5c5c); font-size: 11px; }
+.oa-theme-toggle { flex: none; padding: 0; }
+.oa-model-wrap { position: relative; }
 
 
 .oa-right {
@@ -3420,13 +3237,14 @@ const OA_SHELL_CSS = `
   .oa-app[data-sidebar-collapsed="true"] .oa-sidebar .oa-tab,
   .oa-app[data-sidebar-collapsed="true"] .oa-sidebar .oa-tab-panel,
   .oa-app[data-sidebar-collapsed="true"] .oa-sidebar .oa-sidebar-bottom { display: revert; }
+  .oa-app[data-sidebar-collapsed="true"] .oa-sidebar .oa-brand-row { flex-direction: row; }
+  .oa-app[data-sidebar-collapsed="true"] .oa-sidebar .oa-brand-row .oa-overflow-wrap { display: flex; }
   .oa-hamburger, .oa-mobile-menu { display: inline-flex; }
   .oa-collapse-btn { display: none; }
   .oa-chat-header { min-height: 44px; align-items: center; }
   .oa-app[data-drawer-open="true"] .oa-backdrop { display: block; position: fixed; inset: 0; z-index: 55; border: 0; background: var(--oa-scrim,rgba(0,0,0,.38)); }
   .oa-main { width: 100%; }
   .oa-center { padding: 18px 16px 224px; }
-  .oa-chat-title { font-size: 18px; }
   .oa-chat-header { margin-bottom: 20px; }
   .oa-composer-dock { padding: 10px 12px 14px; }
   .oa-composer-shell { width: 100%; }
@@ -3480,7 +3298,7 @@ const OA_SHELL_CSS = `
 .oa-gsearch-snippet { font-size: 12.5px; color: var(--oa-text-secondary,#3d3d3d); overflow-wrap: anywhere; }
 .oa-gsearch-snippet mark { background: var(--oa-highlight,#dedac9); color: inherit; border-radius: 3px; padding: 0 1px; }
 .oa-gsearch-foot {
-  display: flex; justify-content: space-between; gap: 8px;
+  display: flex; justify-content: flex-end; gap: 8px;
   font-size: 11.5px; color: var(--oa-text-muted,#5c5c5c); border-top: 1px solid var(--oa-border,#d9d9d9); padding-top: 6px;
 }
 .oa-gsearch-foot kbd {
@@ -3501,17 +3319,13 @@ const OA_SHELL_CSS = `
 }
 .oa-app button:active { transform: translateY(1px); }
 .oa-app svg.oa-icon { flex: none; vertical-align: middle; }
-.oa-chat-title { font-size: 18px !important; font-weight: 700; white-space: nowrap; overflow-wrap: normal; }
 .oa-chat-subtitle { white-space: nowrap; }
-.oa-chat-actions [data-testid="theme-toggle"] {
-  padding: 5px 10px !important; font-size: 12px !important; white-space: nowrap !important;
-  line-height: 1.4 !important; display: inline-flex; align-items: center;
-}
+.oa-chat-actions { flex-wrap: nowrap; }
+.oa-chat-actions [data-testid="theme-toggle"] { padding: 0 !important; }
 .oa-readonly-banner { white-space: nowrap; overflow-wrap: normal; font-size: 12px; padding: 5px 12px; }
 .oa-inline-error { margin: 6px 0 0; font-size: 12px; color: var(--oa-error, #7c4a4a); }
 .oa-drawer-close { display: none; }
 .oa-user-name { flex: 0 0 auto; min-width: 0; white-space: nowrap; overflow-wrap: normal; font-size: 12px; }
-.oa-user-local { margin-left: auto; }
 .oa-empty-state {
   margin: 24px auto; max-width: 520px; padding: 18px 20px;
   border: 1px solid var(--oa-border, #d9d9d9); border-radius: var(--oa-radius-lg, 14px);
@@ -3526,24 +3340,12 @@ const OA_SHELL_CSS = `
 .oa-empty-example::before { content: "示例 · "; color: var(--oa-text-muted, #5c5c5c); }
 .oa-empty-example:hover { background: var(--oa-accent-bg, #e7eded); }
 .oa-send-reason { margin: 0 4px 2px; font-size: 12px; color: var(--oa-text-muted, #5c5c5c); }
-/* OA-VAULT-FLOW: one calm block, one action — not a red wall of error text. */
-.oa-credential-guide {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
-  margin: 0 4px 2px; padding: 6px 10px; font-size: 12px; line-height: 1.5;
-  border: 1px solid var(--oa-error-border, #cdb0b0); border-radius: var(--oa-radius, 10px);
-  background: var(--oa-error-bg, #f2ebeb); color: var(--oa-error, #7c4a4a);
-}
-.oa-credential-guide[data-action="none"] { border-color: var(--oa-border, #d9d9d9); background: var(--oa-surface-2, #ececec); color: var(--oa-text, #2b2b2b); }
-.oa-credential-guide .oa-text-btn { color: inherit; font-weight: 600; text-decoration: underline; }
 .oa-skeleton { display: flex; flex: 1; flex-direction: column; gap: 5px; max-width: 240px; }
 .oa-skeleton i { display: block; height: 8px; border-radius: 4px; background: var(--oa-surface-3, #dedede); animation: oa-pulse 1.1s ease-in-out infinite; }
 .oa-skeleton i:nth-child(2) { width: 76%; }
 .oa-skeleton i:nth-child(3) { width: 48%; }
 @keyframes oa-pulse { 50% { opacity: .38; } }
 .oa-composer-tools { flex-wrap: nowrap; }
-.oa-plus-menu { bottom: auto; top: calc(100% + 8px); left: 0; min-width: 180px; }
-.oa-app[data-plus-open="true"] .oa-composer-dock { padding-bottom: 112px; }
-.oa-plus-menu button small { display: none; }
 .oa-model-btn { display: inline-flex; align-items: center; gap: 6px; max-width: 210px; overflow: hidden; white-space: nowrap; }
 .oa-model-btn .oa-model-btn-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .oa-model-btn svg { flex: none; }
@@ -3580,8 +3382,10 @@ const OA_SHELL_CSS = `
 .oa-model-item { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; column-gap: 2px; border-radius: 8px; }
 .oa-model-item:hover { background: var(--oa-surface-2, #ececec); }
 .oa-model-row { display: flex; align-items: center; gap: 8px; min-width: 0; border: 0; border-radius: 8px; background: transparent; padding: 6px 8px; font-size: 13px; text-align: left; }
-.oa-model-row[data-active="true"] { color: var(--oa-accent, #4f6f6a); font-weight: 700; }
-.oa-model-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.oa-model-row[data-active="true"] { color: var(--oa-accent, #4f6f6a); font-weight: 700; background: var(--oa-accent-bg, #e7eded); }
+.oa-model-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.oa-model-pin-sub { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--oa-text-muted, #5c5c5c); }
+.oa-model-current { flex: none; padding: 0 5px; border-radius: 999px; background: var(--oa-accent-bg, #e7eded); color: var(--oa-accent, #4f6f6a); font-size: 10px; font-weight: 600; line-height: 16px; }
 .oa-model-provider { flex: none; min-width: 62px; font-size: 10px; color: var(--oa-text-muted, #5c5c5c); }
 .oa-model-count { flex: none; font-size: 10px; color: var(--oa-text-muted, #5c5c5c); border: 1px solid var(--oa-border, #d9d9d9); border-radius: 999px; padding: 0 5px; }
 .oa-model-expand, .oa-model-fav { border: 0; background: transparent; padding: 4px 6px; line-height: 1; color: var(--oa-text-muted, #5c5c5c); }
@@ -3622,9 +3426,16 @@ const OA_SHELL_CSS = `
 .oa-tree-section { max-height: 30vh; }
 .oa-toast {
   position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); z-index: 120;
+  display: flex; align-items: center; gap: 10px; max-width: min(560px, calc(100% - 24px));
   padding: 8px 16px; border-radius: 999px; background: var(--oa-text, #1a1a1a); color: var(--oa-surface, #fff);
   font-size: 12px; box-shadow: var(--oa-shadow-md, 0 8px 24px rgba(0,0,0,.18)); animation: oa-toast-in .18s ease;
 }
+.oa-toast-text { min-width: 0; overflow-wrap: anywhere; }
+.oa-toast-action {
+  flex: none; border: 1px solid currentColor; border-radius: 999px; background: transparent;
+  color: inherit; font: inherit; padding: 2px 10px; cursor: pointer;
+}
+.oa-toast-action:hover { background: rgba(255,255,255,.16); }
 @keyframes oa-toast-in { from { opacity: 0; transform: translate(-50%, 8px); } }
 @media (max-width: 767px) {
   .oa-app[data-drawer-open="true"] .oa-drawer-close { display: inline-flex; }
@@ -3634,7 +3445,6 @@ const OA_SHELL_CSS = `
   .oa-right-scrim { display: block; position: fixed; inset: 0; z-index: 69; border: 0; background: var(--oa-scrim, rgba(0,0,0,.38)); }
   .oa-right { z-index: 72; height: 54dvh; max-height: 54dvh; }
   .oa-app[data-right-full="true"] .oa-right { height: 72dvh; max-height: 72dvh; }
-  .oa-chat-title { font-size: 17px !important; }
   .oa-center { padding-bottom: 168px; }
   .oa-composer-hint { display: none; }
   .oa-model-btn { max-width: 168px; }

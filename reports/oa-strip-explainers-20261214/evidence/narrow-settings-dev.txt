@@ -1,0 +1,201 @@
+strong.oa-brand-name | one-agent
+span.oa-plus | ＋
+button.oa-new-task | 新建任务
+div.oa-group-label | 最近 · 本机会话
+span.oa-recent-title | 未命名会话
+span.oa-recent-date | 刚刚
+button.oa-recent-more | ⋯
+summary. | 更多 · 开发者
+div.oa-detail-line | 会话
+div.oa-detail-line | 7c56bca4
+h3. | 会话树
+span. | 0
+span. | 条 ·
+span. | 0
+span. | 个分支
+p. | 会话为空。
+summary. | 本机密钥（发送前需解锁）
+span. | vault
+span. | :
+span. | 已锁定
+button. | 解锁
+button. | 首次设置
+span. | 发送消息前需要先解锁。
+span.oa-avatar | oa
+span.oa-user-name | stickland1101
+span.oa-user-local | 本机
+h1.oa-chat-title | one-agent
+button.oa-theme-toggle | 深色
+button.oa-text-btn | 解锁金库
+button. | 发送
+div.oa-send-reason | 先解锁金库后再发送
+div.oa-send-reason | ·
+button.oa-text-btn | 解锁金库
+div.oa-send-reason | ·
+button.oa-text-btn | 去配置
+span.oa-model-btn-label | Auto · DeepSeek V4.1 Flash 1017
+strong. | 设置
+button.oa-text-btn | 收起
+strong. | 模型与网关
+label.oa-field | 网关地址
+label.oa-field | API key
+p.oa-panel-note | 未配置网关地址和 API key
+span. | 模型：
+span. | Auto · deepseek/deepseek-flash
+button.oa-text-btn | 切换模型
+label. | 思考
+summary. | 详情
+div.oa-detail-line | 注册表：
+div.oa-detail-line | anthropic✓ · openai✓ · google✓ · openrouter✓ · deepseek✓
+div.oa-detail-line | ； 目录快照模型
+div.oa-detail-line | 391
+div.oa-detail-line | 个
+div.oa-detail-line | tokens 上限
+div.oa-detail-line | 2000000
+strong. | 开发者模式
+span.oa-dev-state | 已开启
+span. | 显示内部与调试信息
+summary. | 高级 / 调试
+div. | 生成 ·
+div. | —
+div. | ·
+span. | 未发起生成
+div. | usage in=
+div. | 0
+div. | out=
+div. | 0
+div. | cost=$
+div. | 0.000000
+div. | (
+div. | none
+div. | ) · session in=
+div. | 0
+div. | out=
+div. | 0
+div. | cost=$
+div. | 0.000000
+div. | (catalog
+div. | 2026-12-07
+div. | )
+div. | usage store ·
+div. | deepseek/deepseek-flash
+div. | · in=
+div. | 0
+div. | out=
+div. | 0
+div. | cost=$
+div. | 0.000000
+div. | 首 token
+div. | —
+div. | ms · 总耗时
+div. | —
+div. | ms
+h3. | 预算与门禁
+span. | 预算内
+span. | 门禁：待批
+span. | 0
+span. | · 通过
+span. | 0
+span. | · 拒绝
+span. | 0
+span. | tools
+span. | 0/200
+span. | tokens
+span. | 0/2000000
+span. | test runs
+span. | 0/20
+span. | wall clock
+span. | 1s/1800s
+h2. | 任务账本
+span. | 0
+span. | /
+span. | 0
+span. | 已完成 ·
+span. | 0
+span. | %
+strong. | Done
+div. | 0
+span. | / store
+span. | 0
+strong. | In Progress
+div. | 0
+span. | / store
+span. | 0
+strong. | Blocked
+div. | 0
+span. | / store
+span. | 0
+p. | 暂无任务。
+button.oa-small-btn | 请求示例审批
+button.oa-small-btn | 记一次工具调用
+h3. | 审批
+span. | 待批
+span. | 0
+span. | · 通过
+span. | 0
+span. | · 拒绝
+span. | 0
+label. | ask（每次审批）
+label. | auto（按路径放行）
+p. | 没有待审批的请求。
+h3. | 改动预览
+span. | 0
+span. | 个文件 ·
+span. | +
+span. | 0
+span. | -
+span. | 0
+button. | 全部接受
+p. | 暂无改动。
+span. | 已选
+span. | 0
+span. | /
+span. | 0
+span. | 个文件
+button. | 应用
+button. | 0
+button. | 个文件
+h2. | 定时任务
+span. | 0
+span. | 个计划 · 仅本标签页
+div. | 关闭标签页即停止 · 最多补跑一次。
+button. | 添加
+p. | 暂无定时任务。
+h3. | MCP 工具
+span. | 0
+span. | tool
+span. | s
+label. | 搜索工具（名称 / 描述）
+p. | 暂无 MCP 工具。
+h4. | MCP 服务器配置
+p. | 仅 Streamable HTTP
+p. | 尚未配置服务器。
+label. | 名称
+label. | Streamable HTTP URL
+label. | MCP 协议
+label. | 鉴权头名称（可选）
+label. | 鉴权头值
+button. | 添加服务器
+div. | 快照与存储（只读）
+dt. | 存储后端
+dd. | vault + async（加密信封）
+dt. | 加密状态
+dd. | AES-GCM 信封
+dt. | 信封版本
+dd. | oa-secret-vault/1
+dt. | KDF
+dd. | PBKDF2-HMAC-SHA256 / SHA-256
+dt. | 解锁状态
+dd. | 锁定：不读取密文信封
+dt. | 密钥
+dd. | OA_SECRET_SOURCE · 密钥明文不读入面板
+div. | vault 未解锁：不读取密文信封。
+button.oa-small-btn | 重新读取
+h3. | Terminal
+span. | 2
+span. | line
+span. | s
+button. | Clear
+span. | $
+button. | Run
+div.oa-toast | 开发者模式已开启

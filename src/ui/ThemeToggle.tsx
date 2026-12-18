@@ -62,6 +62,41 @@ export function useOaTheme(): [OaTheme, () => void] {
   return [theme, toggleTheme];
 }
 
+function ThemeIcon({ icon }: { icon: OaTheme }): ReactElement {
+  return (
+    <svg
+      className="oa-icon oa-theme-icon"
+      data-icon={icon}
+      width={17}
+      height={17}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      focusable="false"
+    >
+      {icon === "dark" ? (
+        <path d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5z" />
+      ) : (
+        <>
+          <circle cx="12" cy="12" r="4" />
+          <path d="M12 2v2" />
+          <path d="M12 20v2" />
+          <path d="M4.93 4.93l1.42 1.42" />
+          <path d="M17.66 17.66l1.41 1.41" />
+          <path d="M2 12h2" />
+          <path d="M20 12h2" />
+          <path d="M4.93 19.07l1.42-1.42" />
+          <path d="M17.66 6.34l1.41-1.41" />
+        </>
+      )}
+    </svg>
+  );
+}
+
 export function ThemeToggle({
   theme,
   onToggle,
@@ -74,26 +109,17 @@ export function ThemeToggle({
   return (
     <button
       type="button"
-      className="oa-theme-toggle"
+      className="oa-icon-btn oa-theme-toggle"
       data-testid="theme-toggle"
       data-theme-value={theme}
       data-target-theme={target}
+      data-icon={target}
       aria-label={`切换到${label}主题`}
       title={`切换到${label}主题`}
       onClick={onToggle}
-      style={{
-        font: "inherit",
-        fontSize: 12,
-        padding: "4px 10px",
-        borderRadius: 999,
-        border: "1px solid var(--oa-border, #d9d9d9)",
-        background: "var(--oa-surface, #ffffff)",
-        color: "var(--oa-text-secondary, #3d3d3d)",
-        cursor: "pointer",
-        whiteSpace: "nowrap",
-      }}
+      style={{ color: "var(--oa-text-secondary, #3d3d3d)" }}
     >
-      {label}
+      <ThemeIcon icon={target} />
     </button>
   );
 }

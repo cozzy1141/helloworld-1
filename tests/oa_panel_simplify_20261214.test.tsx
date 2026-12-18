@@ -10,7 +10,8 @@
  *      three-step cards (they duplicated the sidebar / panel / composer entries);
  *   3. import lives in the sidebar overflow (`⋯`) menu, never as a prime-UI
  *      button (and is reachable without developer mode);
- *   4. the long explainer paragraphs are gone (same text survives as tooltips).
+ *   4. the long explainer copy is gone — no paragraphs and no long tooltips;
+ *      field hints live in placeholders (OA-STRIP-EXPLAINERS, 2026-12-14).
  *
  * Browser-level evidence (desktop + ~540px, reload persistence) lives in the
  * iteration report; this file is the cheap static guard.
@@ -162,15 +163,46 @@ test("import sits in the sidebar overflow menu, not in the prime UI", async () =
   }
 });
 
-test("long explainer paragraphs are replaced by tooltips", async () => {
+test("OA-STRIP-EXPLAINERS: explainer copy is gone, placeholders carry the hint", async () => {
+  // 2026-12-14 user direction: no manual-style copy anywhere; a field hint is a
+  // placeholder, never a paragraph and not a long tooltip either.
   const services = await createWave3Services();
   try {
     const html = renderToStaticMarkup(createElement(Wave3App, { services }));
-    assert.ok(!html.includes("填自己的网关地址和 API key；价格仅供参考，能否调用取决于你的网关。"), "gateway explainer still a paragraph");
-    assert.ok(!html.includes("vault 口令只用于加密本机存储；API key 用于向网关鉴权，两者不是一回事。"), "key explainer still a paragraph");
-    assert.match(html, /title="填自己的网关地址和 API key/, "gateway explainer survives as a tooltip");
-    assert.match(html, /title="API key 只发给你的网关/, "key explainer survives as a tooltip");
+    for (const stale of [
+      "填自己的网关地址和 API key",
+      "价格仅供参考",
+      "vault 口令只用于加密本机存储",
+      "两者不是一回事",
+      "会话 ID、会话树与调试面板只在这里露出",
+    ]) {
+      assert.ok(!html.includes(stale), `explainer copy came back: ${stale}`);
+    }
+    assert.match(html, /placeholder="https:\/\/your-provider\.example\/v1"/, "gateway hint must live in the placeholder");
+    assert.match(html, /placeholder="粘贴你的 API key"/, "key hint must live in the placeholder");
   } finally {
     services.ticker.stop();
+  }
+});
+
+test("OA-STRIP-EXPLAINERS: secondary panels keep labels, not explainer sentences", async () => {
+  // Developer/secondary panels are still UI: status labels stay, handbook copy
+  // goes. Source-level guard so a later copy edit cannot quietly restore it.
+  const { readFileSync } = await import("node:fs");
+  const read = (rel: string) => readFileSync(new URL(`../${rel}`, import.meta.url), "utf8");
+  const stales: Record<string, string[]> = {
+    "src/ui/TaskPanel.tsx": ["关闭其他标签页后刷新即可写入"],
+    "src/ui/CronPanel.tsx": ["60 秒轮询仅在本页存活时生效"],
+    "src/ui/GlobalSearch.tsx": ["输入关键词后搜索本机会话的标题与消息内容"],
+    "src/ui/McpServerConfig.tsx": ["仅支持 Streamable HTTP（浏览器不支持 stdio）", "刷新后需重新填写"],
+    "src/ui/McpToolsPanel.tsx": ["暂无 MCP 工具，写操作默认拒绝"],
+    "src/ui/Approval.tsx": ["按路径模式自动放行"],
+    "src/app/wave3-app.tsx": ["未作决定前工具不会执行", "会话 ID、会话树与调试面板只在这里露出"],
+  };
+  for (const [file, copies] of Object.entries(stales)) {
+    const source = read(file);
+    for (const copy of copies) {
+      assert.ok(!source.includes(copy), `${file} explainer copy came back: ${copy}`);
+    }
   }
 });

@@ -1,30 +1,20 @@
 /**
- * Write-side secret contract (OA vault write-side, 2026-12-01).
+ * Write-side secret boundary (2026-12-01, simplified 2026-12-14).
  *
- * Contract: reports/oa-vault-write-contract-20261201.md
+ * Settings the user types (gateway URL, model, provider API key) live in the
+ * browser's own site storage — that is the whole point of the settings panel:
+ * fill once, reload, keep sending. What this module still guards is *output*:
+ * every non-empty secret a session has seen is kept in a plain in-memory `Map`
+ * so transcripts, session records, task/cron text and error copy can redact it
+ * before it is persisted, rendered or echoed.
  *
- * The rule this module exists to enforce: a secret-class value (provider API
- * key, MCP auth-header value) may live in **React form state** and in this
- * **session-scoped process memory**, and nowhere else. Every localStorage
- * payload is built from an explicit public projection, so a secret has no code
- * path into storage. The `credential resolver` (OA-P1-14C) covers the read
- * side; this sink covers the write side.
+ * Scope of "memory": the sink is not serialized, not logged and not exposed on
+ * `globalThis` under a guessable name. Appending a value is append-only for the
+ * lifetime of the page: even `remove()`/`clear()` keep it in
+ * `seenValues()` so a stale redaction set never leaks a previously-seen key.
  *
- * Scope of "memory": the sink is a plain `Map` in the page's JS heap. It is not
- * persisted, not serialized, not logged and not exposed on `globalThis` under a
- * guessable name. A page reload empties it, which is the intended trade-off
- * (see contract §4). Encrypted-at-rest is the OA-P1-14C vault path (AES-256-GCM
- * with a PBKDF2 passphrase-derived key, passphrase never persisted); it is
- * documented in contract §5 and deliberately not wired to these synchronous
- * call sites. (`src/execution/secret-vault.ts` does exist on `main`; what is
- * missing is an async seam, not the module — see the note below.)
- *
- * Comment drift fixed in the A4 registration lane: this paragraph used to claim
- * `src/execution/secret-vault.ts` "is not on `main` yet", which stopped being
- * true when `host-credentials.ts` / `snapshot-storage-async.ts` started
- * importing it. The residual is the *sync* write points, not the module.
- *
- * Ownership: OA vault write-side (2026-12-01).
+ * Ownership: write-side secret boundary (2026-12-01) / passphrase-storage
+ * removal follow-up (2026-12-14).
  */
 
 /** Stable credential key for the provider API key (shared with 14C3 naming). */
@@ -43,8 +33,8 @@ export function mcpAuthHeaderSecretKey(serverId: string, headerName: string): st
 
 /**
  * The whole write-side surface. Intentionally synchronous and in-memory only:
- * a storage-backed (vault) implementation is async and therefore cannot be used
- * on the sync `saveSettings` / `persist` paths — see contract §5.
+ * it exists for redaction, not for persistence (site storage is written by the
+ * settings module directly).
  */
 export interface SecretSink {
   /** Store `plaintext` under `key`; an empty value deletes the entry. */

@@ -4,7 +4,7 @@
  * Source: src/app/wave3-app.tsx @ main 1d81a8ccfb24025b77bf0f036c3ef3672b1b038c,
  * `onSend` lines 378-396 and 464-478 plus `safeError` lines 287-291. The only
  * key read is `settings.apiKey` (localStorage `oa-wave3-settings-v1`); there is
- * no `process.env` provider key read and no vault read. Preserved here as a
+ * no `process.env` provider key read and no local secret store. Preserved as a
  * pure fixture so the adoption test can compare old/new results directly.
  */
 

@@ -141,7 +141,16 @@ function click(win: any, element: Element): Promise<void> {
 async function chooseMenuModel(win: any, modelKey: string): Promise<void> {
   await click(win, win.document.querySelector('[data-testid="model-selector"]') as Element);
   assert.ok(win.document.querySelector('[data-testid="model-menu"]'), "model menu did not open");
-  const row = win.document.querySelector(`[data-testid="model-menu"] [data-model-id="${modelKey}"]`);
+  const selector = `[data-testid="model-menu"] [data-model-id="${modelKey}"]`;
+  let row = win.document.querySelector(selector);
+  if (!row) {
+    // Provider sections are collapsed by default; expand the matching one.
+    const provider = modelKey.split("/")[0];
+    const head = win.document.querySelector(`[data-testid="model-section-${provider}"]`);
+    assert.ok(head, `model section ${provider} not found in the picker`);
+    await click(win, head as Element);
+    row = win.document.querySelector(selector);
+  }
   assert.ok(row, `model row ${modelKey} not found in the picker`);
   await click(win, row as Element);
   assert.equal(win.document.querySelector('[data-testid="model-menu"]'), null, "menu did not close after selection");
@@ -198,11 +207,8 @@ test("switching the Composer menu changes the upstream model field and keeps x-o
   appModule = await import("../src/app/wave3-app.tsx");
 
   const originalFetch = globalThis.fetch;
-  // Deployment switch: OA_SECRET_SOURCE now defaults to vault, so this test
-  // exercises the explicit env fallback (the one-version rollback path) using
-  // the settings-held key. Restored in the finally block below.
-  const originalSecretSource = process.env.OA_SECRET_SOURCE;
-  process.env.OA_SECRET_SOURCE = "env";
+  // The key comes straight from the settings panel, which persists it in the
+  // browser's site storage; no env switch participates in this path.
   const requests: CapturedRequest[] = [];
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : (input as Request).url;
@@ -284,8 +290,6 @@ test("switching the Composer menu changes the upstream model field and keeps x-o
   } finally {
     stopTicker?.();
     globalThis.fetch = originalFetch;
-    if (originalSecretSource === undefined) delete process.env.OA_SECRET_SOURCE;
-    else process.env.OA_SECRET_SOURCE = originalSecretSource;
     dom.cleanup();
   }
 });
