@@ -1088,10 +1088,13 @@ func (s *Server) logLeaseReject(name, lease, reason string) {
 		expected, actual, reason, note))
 }
 
-// invalidateStaleLeaseRegistration 在旧 lease 重试被拒时清理仍挂在同一
+// invalidateStaleLeaseRegistration 在旧 lease 重试被拒时摘掉仍挂在同一
 // backend 上的旧注册：若当前隧道绑定的 lease 已经不在活跃租约文件里，说明
-// 租约已轮换，旧注册立即失效并断开。只关闭确认失活/不符的旧 lease 注册；
-// 新 lease 注册（当前 agent lease 仍有效）不受旧重试影响。
+// 租约已轮换，旧注册不再接收新控制面连接。但**不能立刻关闭旧隧道**：它
+// 上面还有在途流，直接 Close 会把每条流变成 tunnel-closed（STREAM-DROP）。
+// 与同名顶替一致，摘牌后 drain，等在途流自然结束后再关。只处理确认失活/
+// 不符的旧 lease 注册；新 lease 注册（当前 agent lease 仍有效）不受旧重试
+// 影响。
 func (s *Server) invalidateStaleLeaseRegistration(name, presented string) {
 	if !s.cfg.RequireLease {
 		return
@@ -1113,10 +1116,19 @@ func (s *Server) invalidateStaleLeaseRegistration(name, presented string) {
 	}
 	delete(s.agents, name)
 	delete(s.regs, name)
+	if s.detached == nil {
+		s.detached = make(map[*agent]struct{})
+	}
+	s.detached[ag] = struct{}{}
+	ag.retiring.Store(true)
+	if ag.closed == "" {
+		ag.closed = "lease-rotated"
+	}
+	st := ag.mux.Stats()
 	s.mu.Unlock()
-	s.cfg.Logf("REGISTER lease invalidated name=%s old_lease=%s presented=%s reason=rotated",
-		name, leaseLogValue(ag.lease), leaseLogValue(presented))
-	s.closeDetached(ag, "lease-rotated")
+	s.cfg.Logf("REGISTER lease invalidated name=%s old_lease=%s presented=%s old_streams=%d reason=rotated action=drain",
+		name, leaseLogValue(ag.lease), leaseLogValue(presented), st.Streams)
+	s.retireAgent(ag)
 }
 
 // Enabled 报告这个 relay group 当前是否接受新注册。
@@ -1693,11 +1705,19 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 			msg.Name, d.prev.runID, msg.RunID, f.generation)
 	}
 	if old != nil && s.cfg.RequireLease && old.lease != ag.lease {
-		// 租约轮换：新 lease 已通过活跃性校验并接管，旧 lease 的注册失效，
-		// 立即断开旧隧道（这是租约轮换而非同租约网络抖动重连）。
-		s.cfg.Logf("REGISTER-LEASE-ROTATE name=%s old_lease=%s new_lease=%s action=invalidate",
-			msg.Name, leaseLogValue(old.lease), leaseLogValue(ag.lease))
-		s.closeDetached(old, "lease-rotated")
+		// 租约轮换：新 lease 已通过活跃性校验并接管，旧 lease 的注册失效、
+		// 不再接新流；但旧隧道上仍有在途流，必须同样 drain 后再关，不能
+		// 直接 Close 制造一次轮换杀 N 条会话的 tunnel-closed。commitRegister
+		// 已把旧 agent 置 retiring 并挂进 detached。
+		st := old.mux.Stats()
+		s.mu.Lock()
+		if old.closed == "" {
+			old.closed = "lease-rotated"
+		}
+		s.mu.Unlock()
+		s.cfg.Logf("REGISTER-LEASE-ROTATE name=%s old_lease=%s new_lease=%s old_streams=%d action=drain",
+			msg.Name, leaseLogValue(old.lease), leaseLogValue(ag.lease), st.Streams)
+		s.retireAgent(old)
 	} else if old != nil {
 		// 同名重连：新隧道接管新连接，但**不再无条件关掉旧隧道**。
 		// 旧注册方可能只是网络抖动后重连，旧隧道上的会话还活着；
