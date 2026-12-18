@@ -23,6 +23,8 @@
 
 合入后、报告提交前代码头：`6fa8d1d8c7c797bfeec6dcb9d2046b94ec1ac972`。
 
+- 推送前发现远端 `beta` 已被并行 lane 推进到 `695ce5e2a5642a5d8f35a6301ce96937ecb083f2`（新增 disk-memory 审计与报告，未改本次 Go 代码）；已将其无冲突 merge 进本地 `beta`（`Merge remote-tracking branch 'origin/beta' into beta`），并在合并后重跑上述 8 个包测试，全部 PASS（cached）。未 force、未覆盖他人提交。
+
 ## 相关测试
 
 合入后在隔离克隆实跑（全部 PASS，`rc=0`）：
