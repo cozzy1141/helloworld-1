@@ -181,7 +181,11 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 		updated := d.updatedAt
 		detail := d.detail
 		if detail == "" {
-			detail = fmt.Sprintf("rows=%d", rows)
+			if d.err == nil && !d.observed {
+				detail = "未观测"
+			} else {
+				detail = fmt.Sprintf("rows=%d", rows)
+			}
 		}
 		if d.err != nil {
 			return newDataSourceEnvelope(source, label, scope, d.enabled, false, updated, now, d.err, detail)
@@ -208,6 +212,9 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 			"bridge.db backends 表（components 快照）；缺失/未播种=No Data，不按 0",
 			&db.components, len(out.Backends))
 		env.Detail = fmt.Sprintf("unified rows=%d", len(out.Backends))
+		if !db.components.observed {
+			env.Detail = "unified 未观测"
+		}
 		appendEnv(env)
 		appendEnv(domainEnvelope("components", "组件清单",
 			"bridge.db backends 表只读快照（legacy backends.json 仍为权威写入方）",
@@ -329,6 +336,9 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 		}
 		observed := (db.sessions.enabled && db.sessions.observed) || (db.events.enabled && db.events.observed)
 		detail := fmt.Sprintf("source=bridge.db sessions=%d events=%d", len(db.sessionRows), len(db.sessionEvs))
+		if !observed {
+			detail = "source=bridge.db 未观测"
+		}
 		if db.sessions.err != nil || db.events.err != nil {
 			err := db.sessions.err
 			if err == nil {

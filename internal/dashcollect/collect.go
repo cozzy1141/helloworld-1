@@ -97,16 +97,7 @@ func CollectOnce(ctx context.Context, opts Options) (Result, error) {
 	if err != nil {
 		return res, fmt.Errorf("collect-dash/leases: %w", err)
 	}
-	leaseSources := sched.DefaultLeaseSources()
-	if strings.TrimSpace(opts.ColabLeasePath) != "" {
-		leaseSources[0].Path = opts.ColabLeasePath
-	}
-	if strings.TrimSpace(opts.KaggleLeasePath) != "" {
-		leaseSources[1].Path = opts.KaggleLeasePath
-	}
-	if strings.TrimSpace(opts.ModelScopeLeasePath) != "" {
-		leaseSources[2].Path = opts.ModelScopeLeasePath
-	}
+	leaseSources := LeaseSources(opts.ColabLeasePath, opts.KaggleLeasePath, opts.ModelScopeLeasePath)
 	colabPresent, err := LeaseSourcesPresent(leaseSources)
 	if err != nil {
 		return res, fmt.Errorf("collect-dash/colab-leases: %w", err)
@@ -116,13 +107,15 @@ func CollectOnce(ctx context.Context, opts Options) (Result, error) {
 			return res, fmt.Errorf("collect-dash/colab-leases: %w", err)
 		}
 	}
-	leasesPresent = leasesPresent || colabPresent
 	if !leasesPresent {
 		res.Skipped = append(res.Skipped, "leases:"+opts.LeasesPath)
-		res.Skipped = append(res.Skipped, "colab-leases:"+leaseSources[0].Path)
-	} else if !colabPresent {
-		res.Skipped = append(res.Skipped, "colab-leases:"+leaseSources[0].Path)
 	}
+	for i, src := range leaseSources {
+		if _, err := os.Stat(src.Path); errors.Is(err, os.ErrNotExist) {
+			res.Skipped = append(res.Skipped, leaseSourceLabel(i)+":"+src.Path)
+		}
+	}
+	leasesPresent = leasesPresent || colabPresent
 
 	events, sessionsPresent, err := ReadSessionlog(opts.SessionsPath)
 	if err != nil {
@@ -208,6 +201,32 @@ func Run(ctx context.Context, opts Options, interval time.Duration, logf func(fo
 
 // LeaseSourcesPresent reports whether any configured leased-runtime source
 // file exists; missing files are empty state, other stat errors propagate.
+// LeaseSources resolves the runtime lease sources from explicit CLI paths.
+// Empty paths keep the dash defaults, so import-dash and collect-dash share
+// exactly the same Colab/Kaggle/ModelScope path contract.
+func LeaseSources(colab, kaggle, modelscope string) []sched.LeaseSource {
+	sources := sched.DefaultLeaseSources()
+	for i, p := range []string{colab, kaggle, modelscope} {
+		if i < len(sources) && strings.TrimSpace(p) != "" {
+			sources[i].Path = p
+		}
+	}
+	return sources
+}
+
+func leaseSourceLabel(i int) string {
+	switch i {
+	case 0:
+		return "colab-leases"
+	case 1:
+		return "kaggle-leases"
+	case 2:
+		return "modelscope-leases"
+	default:
+		return "leases"
+	}
+}
+
 func LeaseSourcesPresent(sources []sched.LeaseSource) (bool, error) {
 	present := false
 	for _, src := range sources {

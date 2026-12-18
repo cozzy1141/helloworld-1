@@ -91,7 +91,7 @@ func (c *Collector) loadUnifiedDashSources(ctx context.Context) *unifiedDashSour
 	now := time.Now().Unix()
 	_ = now
 
-	if _, err := os.Stat(out.path); err != nil {
+	if fi, err := os.Stat(out.path); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			// Never observed: no_data, not zero and not an error.
 			return out
@@ -101,6 +101,10 @@ func (c *Collector) loadUnifiedDashSources(ctx context.Context) *unifiedDashSour
 				d.fail(err)
 			}
 		}
+		return out
+	} else if fi.Size() == 0 {
+		// An empty placeholder is an uninitialized DB, not an observed
+		// empty set: keep no_data instead of surfacing a schema error.
 		return out
 	}
 	if !c.cfg.LegacySQLiteReads {
@@ -206,7 +210,11 @@ func (c *Collector) loadUnifiedDashSources(ctx context.Context) *unifiedDashSour
 					return out.sessionEvs[i].ID < out.sessionEvs[j].ID
 				})
 				if out.events.detail == "" {
-					out.events.detail = "events=" + formatI64(int64(len(out.sessionEvs)))
+					if out.events.observed {
+						out.events.detail = "events=" + formatI64(int64(len(out.sessionEvs)))
+					} else {
+						out.events.detail = "未观测"
+					}
 				}
 			}
 		}
@@ -243,6 +251,16 @@ func (c *Collector) loadUnifiedDashSources(ctx context.Context) *unifiedDashSour
 }
 
 func setDomainWatermark(d *unifiedDomainObs, obs bridgedb.SourceObservation, rows int) {
+	if obs.Source == "" && obs.Revision == 0 && obs.ObservedAtMS == 0 {
+		// ReadSourceObservation found no watermark: this domain was never
+		// observed. That is no_data, never an observed empty set (row=0).
+		d.observed = false
+		d.updatedAt = 0
+		d.rowCount = 0
+		d.revision = 0
+		d.detail = "未观测"
+		return
+	}
 	d.observed = true
 	d.updatedAt = obs.ObservedAtMS / 1000
 	d.rowCount = obs.RowCount
