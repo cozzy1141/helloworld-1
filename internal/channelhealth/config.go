@@ -65,7 +65,7 @@ func DefaultConfig() Config {
 			{
 				ID: "DS", Provider: "gptload",
 				BaseURL: "https://gptload.stickland.top/v1",
-				Model:   "deepseek-v4.1-flash", APIKeyRef: "$COMMAND_CODE_GPTLOAD_API_KEY",
+				Model:   "deepseek-v4.1-flash", APIKeyRef: "$BRIDGE_CHANNEL_DS_API_KEY",
 				Paid: true,
 			},
 			{

@@ -156,7 +156,7 @@ func ProbeAll(cfg *Config, statePath string, opts ProbeOptions) (ProbeReport, er
 				rep.Results = append(rep.Results, result)
 				continue
 			}
-			if cst != nil && cst.State == CircuitOpen && cst.CooldownUntilMS > 0 && cst.CooldownUntilMS <= nowMs {
+			if cst != nil && cst.State == CircuitOpen && cst.CooldownUntilMS <= nowMs {
 				old := cst.State
 				cst.State = CircuitHalfOpen
 				cst.CooldownUntilMS = 0
