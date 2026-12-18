@@ -6,8 +6,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -19,6 +22,7 @@ import (
 	"github.com/stickland1101/bridge/internal/fslock"
 	"github.com/stickland1101/bridge/internal/laneinbox"
 	"github.com/stickland1101/bridge/internal/lanelledger"
+	"github.com/stickland1101/bridge/internal/laneqsink"
 	"github.com/stickland1101/bridge/internal/lanequeue"
 	"github.com/stickland1101/bridge/internal/sched"
 )
@@ -95,6 +99,7 @@ func cmdLaneq(args []string) {
 
 	interval := fs.Duration("interval", 3*time.Second, "serve: 派发 tick 间隔")
 	once := fs.Bool("once", false, "serve: 只跑一个 tick 后退出")
+	healthListen := fs.String("health-listen", strings.TrimSpace(envOr("BRIDGE_LANE_HEALTH_LISTEN", "")), "serve: 常驻 /healthz 监听地址（必须 loopback；空=关闭；-once 不监听）")
 	dispatchURL := fs.String("dispatch-url", strings.TrimSpace(os.Getenv("BRIDGE_LANE_DISPATCH_URL")), "serve: HTTP 派发端点（默认读 BRIDGE_LANE_DISPATCH_URL）")
 	tokenEnv := fs.String("dispatch-token-env", "BRIDGE_LANE_DISPATCH_TOKEN", "serve: 存放 Bearer token 的环境变量名")
 	dispatchTimeout := fs.Duration("dispatch-timeout", 15*time.Second, "serve: 单次派发 HTTP 超时")
@@ -108,7 +113,37 @@ func cmdLaneq(args []string) {
 	inboxDebounce := fs.Duration("inbox-debounce", laneinbox.DefaultDebounce, "serve/inbox-wake: done/blocked 唤醒防抖 quiet 窗口")
 	inboxPoll := fs.Bool("poll", false, "inbox-wake: 执行一次 Poll 并落盘水位（默认只读 Peek，不消费唤醒）")
 
-	flagArgs, rest := splitFlags(args, "json", "quiet", "once", "poll")
+	sinkListen := fs.String("sink-listen", strings.TrimSpace(envOr("BRIDGE_LANE_SINK_LISTEN", "127.0.0.1:8791")), "sink: 监听地址（必须 loopback）")
+	sinkMode := fs.String("sink-mode", strings.TrimSpace(envOr("BRIDGE_LANE_SINK_MODE", "shadow")), "sink: shadow（默认，安全验证）或 real")
+	sinkPaused := fs.Bool("sink-paused", envBool("BRIDGE_LANE_SINK_PAUSED", false), "sink: 逃生暂停（返回 429+Retry-After，不派发）")
+	sinkLedger := fs.String("sink-ledger", strings.TrimSpace(envOr("BRIDGE_LANE_SINK_LEDGER", "")), "sink/sink-log: 记账 JSONL 路径")
+	sinkModels := fs.String("sink-models", strings.TrimSpace(envOr("BRIDGE_LANE_SINK_MODELS", "")), "sink: 模型占位符绑定 JSON 路径")
+	sinkTokenEnv := fs.String("sink-token-env", "BRIDGE_LANE_DISPATCH_TOKEN", "sink: 入站 Bearer token 环境变量名")
+	sinkCodegBase := fs.String("sink-codeg-base-url", strings.TrimSpace(envOr("BRIDGE_LANE_SINK_CODEG_BASE_URL", "")), "sink: codeg API base URL（默认 loopback :3080/api）")
+	sinkCodegTokenEnv := fs.String("sink-codeg-token-env", "CODEG_TOKEN", "sink: codeg Bearer token 环境变量名")
+	sinkCodegTimeout := fs.Duration("sink-codeg-timeout", 120*time.Second, "sink: 单次 codeg HTTP 超时")
+	sinkSetModeSettle := fs.Duration("sink-set-mode-settle", 2*time.Second, "sink: acp_set_mode 后复核 mode 的等待")
+	sinkSpawnTimeout := fs.Duration("sink-spawn-timeout", 30*time.Second, "sink: 新会话/转录 spawn 证明超时")
+	sinkSpawnPoll := fs.Duration("sink-spawn-poll", 500*time.Millisecond, "sink: spawn 证明轮询间隔")
+	sinkSettings := fs.String("sink-settings", strings.TrimSpace(envOr("BRIDGE_LANE_SINK_SETTINGS", "")), "sink: 逗号分隔的 Pi settings 文件（默认 ~/.pi/agent/settings.json 与 ~/.config/bridge/pi-sync/settings.json）")
+	sinkPromptRoot := fs.String("sink-prompt-root", strings.TrimSpace(envOr("BRIDGE_LANE_SINK_PROMPT_ROOT", "")), "sink: prompt_ref 根目录")
+	sinkLockRoot := fs.String("sink-lock-root", strings.TrimSpace(envOr("BRIDGE_LANE_SINK_LOCK_ROOT", laneqsink.DefaultLockRoot())), "sink: 既有 dispatch-lock-<project> 根目录")
+	sinkLockTTL := fs.Duration("sink-lock-ttl", 20*time.Minute, "sink: per-project lock stale 阈值")
+	sinkModelLock := fs.String("sink-model-lock", strings.TrimSpace(envOr("BRIDGE_LANE_SINK_MODEL_LOCK", "")), "sink: 全局模型锁文件路径")
+	sinkCodegDB := fs.String("sink-codeg-db", strings.TrimSpace(envOr("BRIDGE_LANE_SINK_CODEG_DB", "")), "sink: codeg SQLite DB 路径")
+	sinkTranscriptDir := fs.String("sink-transcript-dir", strings.TrimSpace(envOr("BRIDGE_LANE_SINK_TRANSCRIPT_DIR", "")), "sink: codeg 转录目录（pi-remote）")
+	sinkLogLimit := fs.Int("sink-log-limit", 30, "sink-log: 显示最近多少条记录（<=0 全部）")
+
+	settleEnabled := fs.Bool("settle", envBool("BRIDGE_LANE_SETTLE", true), "serve: dispatched 票据自动结算（inbox+转录证据；pause 时仍结算）")
+	settleTranscripts := fs.String("settle-transcripts", envString("BRIDGE_LANE_SETTLE_TRANSCRIPTS", defaultSettleTranscriptsDir()), "serve: codeg acp-transcripts 根目录（递归找 <external_id>.jsonl）")
+	settleAfter := fs.Duration("settle-after", envDuration("BRIDGE_LANE_SETTLE_AFTER", lanequeue.DefaultSettleAfter), "serve: 正常 turn_end 无 done 时静默多久后 completed")
+	settleZombie := fs.Duration("settle-zombie-after", envDuration("BRIDGE_LANE_SETTLE_ZOMBIE_AFTER", lanequeue.DefaultSettleZombieAfter), "serve: 转录停长无 turn_end 多久后 unknown（迁移挂起宽容）")
+	settleSpawn := fs.Duration("settle-spawn-after", envDuration("BRIDGE_LANE_SETTLE_SPAWN_AFTER", lanequeue.DefaultSettleSpawnAfter), "serve: 空壳（无 external/转录/inbox）多久后 failed spawn")
+	settleBlockedGrace := fs.Duration("settle-blocked-grace", envDuration("BRIDGE_LANE_SETTLE_BLOCKED_GRACE", lanequeue.DefaultSettleBlockedGrace), "serve: blocked inbox 宽限期，超期转 unknown")
+	settleTailBytes := fs.Int64("settle-tail-bytes", envInt64("BRIDGE_LANE_SETTLE_TAIL_BYTES", lanequeue.DefaultSettleTailBytes), "serve: 单次转录尾部读取上限")
+	settleMaxTickets := fs.Int("settle-max-tickets", int(envInt64("BRIDGE_LANE_SETTLE_MAX_TICKETS", int64(lanequeue.DefaultSettleMaxTickets))), "serve: 每 tick 最多结算多少 dispatched 票")
+
+	flagArgs, rest := splitFlags(args, "json", "quiet", "once", "poll", "sink-paused")
 	fs.Parse(flagArgs)
 	sub := "help"
 	if len(rest) > 0 {
@@ -131,12 +166,29 @@ func cmdLaneq(args []string) {
 	case "resume":
 		laneqPause(rest, *dbPath, *ledgerPath, *maxDepth, *unifiedDB, *resumeReason, false, *jsonOut)
 	case "serve":
-		laneqServe(*dbPath, *ledgerPath, *maxDepth, *maxBacktestDepth, *maxAttempts, *unifiedDB, *interval, *once,
+		laneqServe(*dbPath, *ledgerPath, *maxDepth, *maxBacktestDepth, *maxAttempts, *unifiedDB, *interval, *once, *healthListen,
 			*dispatchURL, *tokenEnv, *dispatchTimeout, *grantLease, *dispatchedTTL,
 			*retryBackoff, *maxBatch, *configPath, *jsonOut, *quiet,
-			*inboxRoot, *inboxWatermark, *inboxDebounce)
+			*inboxRoot, *inboxWatermark, *inboxDebounce,
+			*settleEnabled, lanequeue.SettleConfig{
+				TranscriptsDir: *settleTranscripts,
+				InboxRoot:      *inboxRoot,
+				SettleAfter:    *settleAfter,
+				ZombieAfter:    *settleZombie,
+				SpawnAfter:     *settleSpawn,
+				BlockedGrace:   *settleBlockedGrace,
+				TailBytes:      *settleTailBytes,
+				MaxTickets:     *settleMaxTickets,
+			})
 	case "inbox-wake":
 		laneqInboxWake(rest, *inboxRoot, *inboxWatermark, *inboxDebounce, *inboxPoll, *jsonOut)
+	case "sink":
+		laneqSink(*sinkListen, *sinkMode, *sinkPaused, *sinkLedger, *sinkModels, *sinkTokenEnv,
+			*sinkCodegBase, *sinkCodegTokenEnv, *sinkCodegTimeout, *sinkSetModeSettle,
+			*sinkSpawnTimeout, *sinkSpawnPoll, *sinkSettings, *sinkPromptRoot,
+			*sinkLockRoot, *sinkLockTTL, *sinkModelLock, *sinkCodegDB, *sinkTranscriptDir, *quiet)
+	case "sink-log":
+		laneqSinkLog(rest, *sinkLedger, *sinkLogLimit, *jsonOut)
 	case "help", "-h", "--help":
 		laneqUsage(os.Stdout)
 	default:
@@ -147,7 +199,7 @@ func cmdLaneq(args []string) {
 }
 
 func laneqUsage(w io.Writer) {
-	fmt.Fprint(w, `用法: bridge laneq <enqueue|list|cancel|complete|pause|resume|serve> [flags]
+	fmt.Fprint(w, `用法: bridge laneq <enqueue|list|cancel|complete|pause|resume|serve|inbox-wake|sink|sink-log> [flags]
 
 enqueue  -dispatch-id ID -agent TYPE -dir DIR [-prompt TEXT|-prompt-file F|-prompt-ref REF]
          [-env-tier prod|staging|backtest] [-lane-id ID]
@@ -162,8 +214,20 @@ serve    [-once] [-interval 3s] [-dispatch-url URL] [-dispatch-token-env ENV]
          [-config backends.json] [-max-depth 26] [-max-backtest-depth 4]
          [-max-batch 64] [-dispatched-ttl 45m] [-json] [-quiet]
          [-inbox-root DIR] [-inbox-watermark FILE] [-inbox-debounce 60s]
+         [-settle=true] [-settle-transcripts DIR]
+         [-settle-after 10m] [-settle-zombie-after 90m]
+         [-settle-spawn-after 15m] [-settle-blocked-grace 60m]
+         [-settle-tail-bytes 262144] [-settle-max-tickets 64]
 inbox-wake [-poll] [-json] [-inbox-root DIR] [-inbox-watermark FILE] [-inbox-debounce 60s]
          只读查看 lane inbox 唤醒状态（水位/最近事件/待唤醒）；-poll 执行一次轮询并落盘水位
+serve 的 -settle 在每次 tick 用 inbox+转录证据自动终结 dispatched 票据；pause 只停派发不停结算。
+sink     [-sink-listen 127.0.0.1:8791] [-sink-mode shadow|real] [-sink-paused]
+         [-sink-ledger FILE] [-sink-models FILE] [-sink-token-env ENV]
+         [-sink-codeg-base-url URL] [-sink-codeg-token-env ENV]
+         [-sink-settings P1,P2] [-sink-prompt-root DIR] [-sink-lock-root DIR]
+         内嵌 lane 派发接收端；默认 shadow 不碰设置/不调 codeg；real 必须显式 -sink-mode real
+sink-log [-sink-ledger FILE] [-sink-log-limit 30] [-json]
+         查询 sink 记账（不打印 token/任务全文，只显示 dispatch_id/前 80 字/字节数）
 
 默认文件: `+lanequeue.DefaultPath()+`
 派发 token 只从环境变量读取，不落盘、不打印。serve 默认 fail-closed：
@@ -428,11 +492,28 @@ func laneqPause(rest []string, dbPath, ledgerPath string, maxDepth int, unifiedD
 	fmt.Printf("%s: paused=%v reason=%s\n", action, state.Paused, dashOr(state.Reason))
 }
 
-func laneqServe(dbPath, ledgerPath string, maxDepth, maxBacktestDepth, maxAttempts int, unifiedDB string, interval time.Duration, once bool,
+func laneqServe(dbPath, ledgerPath string, maxDepth, maxBacktestDepth, maxAttempts int, unifiedDB string, interval time.Duration, once bool, healthListen string,
 	dispatchURL, tokenEnv string, dispatchTimeout, grantLease, dispatchedTTL, retryBackoff time.Duration,
 	maxBatch int, configPath string, jsonOut, quiet bool,
-	inboxRoot, inboxWatermark string, inboxDebounce time.Duration) {
+	inboxRoot, inboxWatermark string, inboxDebounce time.Duration,
+	settleEnabled bool, settleCfg lanequeue.SettleConfig) {
 	logf := laneqLogf(quiet)
+	healthListen = strings.TrimSpace(healthListen)
+	if healthListen != "" {
+		if err := validateLaneqHealthListen(healthListen); err != nil {
+			fmt.Fprintf(os.Stderr, "bridge laneq serve: %v\n", err)
+			os.Exit(2)
+		}
+	}
+	// Fail closed before touching SQLite: a rejected dispatch endpoint must
+	// not create the DB/WAL/lock files as a side effect.
+	disp := lanequeue.NewHTTPDispatcher(lanequeue.HTTPConfig{
+		URL: dispatchURL, TokenEnv: tokenEnv, Timeout: dispatchTimeout,
+	})
+	if err := disp.Check(); err != nil {
+		fmt.Fprintf(os.Stderr, "bridge laneq serve: 拒绝启动（fail-closed）: %v\n", err)
+		os.Exit(2)
+	}
 	store, err := lanequeue.Open(lanequeue.Options{
 		Path: dbPath, MaxDepth: maxDepth, MaxBacktestDepth: maxBacktestDepth,
 		LedgerPath: ledgerPath, EnvPolicy: envsep.PolicyFromEnv(),
@@ -463,14 +544,6 @@ func laneqServe(dbPath, ledgerPath string, maxDepth, maxBacktestDepth, maxAttemp
 	}
 	defer fslock.Unlock(lockFile)
 
-	disp := lanequeue.NewHTTPDispatcher(lanequeue.HTTPConfig{
-		URL: dispatchURL, TokenEnv: tokenEnv, Timeout: dispatchTimeout,
-	})
-	if err := disp.Check(); err != nil {
-		// Fail closed before any ticket is claimed.
-		fmt.Fprintf(os.Stderr, "bridge laneq serve: 拒绝启动（fail-closed）: %v\n", err)
-		os.Exit(2)
-	}
 	rt, used, err := loadRouterConfig(configPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "加载 router 配置 %s 失败: %v\n", used, err)
@@ -484,6 +557,11 @@ func laneqServe(dbPath, ledgerPath string, maxDepth, maxBacktestDepth, maxAttemp
 		// Fail-open lane-inbox wake: done/blocked lane events mark a refill
 		// trigger in Tick; a missing inbox dir only surfaces in tick errors.
 		InboxWake: laneqInboxWatcher(inboxRoot, inboxWatermark, inboxDebounce),
+	}
+	if settleEnabled {
+		// Settlement runs before the dispatched-TTL fallback and before the
+		// pause switch: pause stops new dispatch, not evidence collection.
+		engine.Settler = lanequeue.NewSettler(store, settleCfg)
 	}
 	if !quiet {
 		fmt.Fprintf(os.Stderr, "%s laneq: db=%s config=%s dispatch=%s interval=%s\n",
@@ -500,6 +578,14 @@ func laneqServe(dbPath, ledgerPath string, maxDepth, maxBacktestDepth, maxAttemp
 		} else {
 			fmt.Printf("tick: dispatched=%d requeued=%d failed=%d expired=%d reclaimed=%d recovered=%d free_slots=%d\n",
 				len(res.Dispatched), res.Requeued, res.Failed, res.Expired, res.Reclaimed, res.Recovered, res.FreeSlots)
+			if st := res.Settle; st != nil {
+				fmt.Printf("settle: scanned=%d completed=%d failed=%d unknown=%d baseline=%d live=%d annotated=%d\n",
+					st.Scanned, st.Completed, st.Failed, st.Unknown, st.Baseline, st.Live, st.Annotated)
+				for _, d := range st.Details {
+					fmt.Printf("  settle: %s %s %s tail=%s bytes=%d %s\n",
+						d.TicketID, d.Outcome, d.Kind, dashOr(d.Tail), d.Bytes, d.Detail)
+				}
+			}
 		}
 		for _, msg := range res.Errors {
 			logf("%s", msg)
@@ -511,6 +597,14 @@ func laneqServe(dbPath, ledgerPath string, maxDepth, maxBacktestDepth, maxAttemp
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if healthListen != "" {
+		healthStop, err := attachLaneqHealth(healthListen, interval, store, engine, quiet, logf)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "bridge laneq serve: health listener %s: %v\n", healthListen, err)
+			os.Exit(1)
+		}
+		defer healthStop()
+	}
 	if u := laneqUnifiedWritePath(unifiedDB); u != "" {
 		go runLedgerScanLoop(ctx, u, inboxRoot, interval, logf)
 	}
@@ -651,4 +745,180 @@ func laneqDeadline(ms int64) string {
 		return "-"
 	}
 	return time.UnixMilli(ms).UTC().Format(time.RFC3339)
+}
+
+func laneqDefaultCodegBaseURL() string {
+	if v := strings.TrimSpace(os.Getenv("BRIDGE_LANE_SINK_CODEG_BASE_URL")); v != "" {
+		return v
+	}
+	port := strings.TrimSpace(os.Getenv("CODEG_PORT"))
+	if port == "" {
+		port = "3080"
+	}
+	return "http://127.0.0.1:" + port + "/api"
+}
+
+func laneqSinkDefaultLedgerPath() string {
+	if v := strings.TrimSpace(os.Getenv("BRIDGE_LANE_SINK_LEDGER")); v != "" {
+		return v
+	}
+	return laneqsink.DefaultLedgerPath("")
+}
+
+func laneqSink(listen, mode string, paused bool, ledger, models, tokenEnv, codegBase, codegTokenEnv string,
+	codegTimeout, settle time.Duration, spawnTimeout, spawnPoll time.Duration,
+	settingsCSV, promptRoot, lockRoot string, lockTTL time.Duration, modelLock, codegDB, transcriptDir string, quiet bool) {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(listen))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "sink: invalid -sink-listen %q: %v\n", listen, err)
+		os.Exit(2)
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	if strings.ToLower(host) != "localhost" && (ip == nil || !ip.IsLoopback()) {
+		fmt.Fprintf(os.Stderr, "sink: -sink-listen must be loopback (127.0.0.1/[::1]/localhost), got %q\n", host)
+		os.Exit(2)
+	}
+	var settings []string
+	if strings.TrimSpace(settingsCSV) != "" {
+		for _, p := range strings.Split(settingsCSV, ",") {
+			p = strings.TrimSpace(p)
+			if p != "" {
+				settings = append(settings, p)
+			}
+		}
+	}
+	cfg := laneqsink.Config{
+		Mode:               mode,
+		TokenEnv:           tokenEnv,
+		Paused:             paused,
+		LedgerPath:         ledger,
+		ModelsPath:         models,
+		CodegBaseURL:       codegBase,
+		CodegTokenEnv:      codegTokenEnv,
+		CodegTimeout:       codegTimeout,
+		SetModeSettle:      settle,
+		SpawnVerifyTimeout: spawnTimeout,
+		SpawnPollInterval:  spawnPoll,
+		SettingsPaths:      settings,
+		PromptRoot:         promptRoot,
+		LockRoot:           lockRoot,
+		ProjectLockTTL:     lockTTL,
+		ModelLockPath:      modelLock,
+		CodegDBPath:        codegDB,
+		TranscriptDir:      transcriptDir,
+	}
+	if cfg.CodegBaseURL == "" {
+		cfg.CodegBaseURL = laneqDefaultCodegBaseURL()
+	}
+	if cfg.LedgerPath == "" {
+		cfg.LedgerPath = laneqSinkDefaultLedgerPath()
+	}
+	if cfg.LockRoot == "" {
+		cfg.LockRoot = laneqsink.DefaultLockRoot()
+	}
+	if cfg.ModelLockPath == "" {
+		cfg.ModelLockPath = filepath.Join(cfg.LockRoot, "bridge-laneq-model-settings.lock")
+	}
+	svc, err := laneqsink.New(cfg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "sink: %v\n", err)
+		os.Exit(2)
+	}
+	srv := &http.Server{
+		Addr:              listen,
+		Handler:           svc,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      10 * time.Minute,
+		IdleTimeout:       60 * time.Second,
+	}
+	ln, err := net.Listen("tcp", listen)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "sink: listen %s: %v\n", listen, err)
+		os.Exit(1)
+	}
+	if !quiet {
+		fmt.Fprintf(os.Stderr, "laneq sink listening=%s mode=%s paused=%t ledger=%s\n", ln.Addr().String(), strings.ToLower(strings.TrimSpace(mode)), paused, cfg.LedgerPath)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.Serve(ln) }()
+	select {
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+		if err := <-errCh; err != nil && !errors.Is(err, http.ErrServerClosed) {
+			fmt.Fprintf(os.Stderr, "sink: serve: %v\n", err)
+			os.Exit(1)
+		}
+	case err := <-errCh:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			fmt.Fprintf(os.Stderr, "sink: serve: %v\n", err)
+			os.Exit(1)
+		}
+	}
+}
+
+func laneqSinkLog(rest []string, ledgerPath string, limit int, jsonOut bool) {
+	if len(rest) > 0 {
+		fmt.Fprintln(os.Stderr, "用法: bridge laneq -sink-log-limit N [-json] sink-log")
+		os.Exit(2)
+	}
+	path := ledgerPath
+	if strings.TrimSpace(path) == "" {
+		path = laneqSinkDefaultLedgerPath()
+	}
+	recs, err := laneqsink.ReadRecords(path, limit)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "sink-log: %v\n", err)
+		os.Exit(1)
+	}
+	if jsonOut {
+		writeJSON(os.Stdout, recs)
+		return
+	}
+	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(tw, "SEQ\tTIME\tDISPATCH\tMODE\tOUTCOME\tHTTP\tEXTERNAL\tPROJECT\tFOLDER\tMODEL\tLOCK\tSPAWN\tPROMPT_BYTES\tPROMPT_HEAD")
+	for _, r := range recs {
+		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%d\t%s/%s\t%s\t%t\t%d\t%s\n",
+			r.Seq, r.Time, r.DispatchID, r.Mode, r.Outcome, r.HTTPStatus, dashOr(r.ExternalID),
+			dashOr(r.Project), r.FolderID, r.Model.Provider, r.Model.Model, dashOr(r.LockResult),
+			r.SpawnVerified, r.PromptBytes, sanitizeSinkCell(r.PromptHead))
+	}
+	_ = tw.Flush()
+}
+
+func sanitizeSinkCell(s string) string {
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\t", " ")
+	if len([]rune(s)) > 80 {
+		s = string([]rune(s)[:80])
+	}
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
+// envString reads a non-empty string environment override.
+func envString(k, def string) string {
+	if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+		return v
+	}
+	return def
+}
+
+// defaultSettleTranscriptsDir mirrors the dash/keepersnap transcript root:
+// explicit CODEG_ACP_TRANSCRIPTS > ~/.local/share/codeg/acp-transcripts.
+func defaultSettleTranscriptsDir() string {
+	if v := strings.TrimSpace(os.Getenv("CODEG_ACP_TRANSCRIPTS")); v != "" {
+		return v
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".local", "share", "codeg", "acp-transcripts")
+	}
+	return "/tmp/acp-transcripts"
 }

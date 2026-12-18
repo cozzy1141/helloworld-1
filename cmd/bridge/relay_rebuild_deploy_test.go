@@ -70,15 +70,31 @@ exit 0
 	return cmd.Run() == nil
 }
 
+// relayCanDropToImageUser reports whether this process can actually switch to
+// the relay image uid. Root in a restricted container may lack CAP_SETUID or
+// CAP_SETGID; then chmod 000 fixtures stay readable and permission tests must
+// skip rather than assert a premise that root bypasses.
+func relayCanDropToImageUser() bool {
+	if os.Geteuid() != 0 {
+		return false
+	}
+	cmd := exec.Command("sh", "-c", "exit 0")
+	cmd.Dir = "/"
+	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: relayImageCredential()}
+	return cmd.Run() == nil
+}
+
 // relayTestTempDir returns a temp root that uid 10001 can traverse when root
 // runs permission tests. TMPDIR may itself be a private session directory
 // (0700), which would make the entrypoint unreadable for the dropped uid and
 // fail the tests for the wrong reason; fall back to /tmp or /var/tmp in that
-// case. Unlike t.TempDir, this creates only one directory below the base.
+// case. When no fallback is traversable, keep the base and let the permission
+// tests skip; tests that stay root can still use it. Unlike t.TempDir, this
+// creates only one directory below the base.
 func relayTestTempDir(t *testing.T) string {
 	t.Helper()
 	base := os.TempDir()
-	if os.Geteuid() == 0 && !relayPathAccessibleAsImageUser(base) {
+	if os.Geteuid() == 0 && relayCanDropToImageUser() && !relayPathAccessibleAsImageUser(base) {
 		usable := ""
 		for _, candidate := range []string{"/tmp", "/var/tmp"} {
 			if relayPathAccessibleAsImageUser(candidate) {
@@ -87,10 +103,11 @@ func relayTestTempDir(t *testing.T) string {
 			}
 		}
 		if usable == "" {
-			t.Fatalf("no temp base traversable by uid %d (TMPDIR=%s, fallbacks=/tmp,/var/tmp)", relayTestImageUID, base)
+			t.Logf("no temp base traversable by uid %d (TMPDIR=%s, fallbacks=/tmp,/var/tmp); continuing as root", relayTestImageUID, base)
+		} else {
+			t.Logf("TMPDIR %s is not traversable by uid %d; using %s", base, relayTestImageUID, usable)
+			base = usable
 		}
-		t.Logf("TMPDIR %s is not traversable by uid %d; using %s", base, relayTestImageUID, usable)
-		base = usable
 	}
 	dir, err := os.MkdirTemp(base, "relaytest-")
 	if err != nil {
@@ -181,6 +198,9 @@ func TestRelayEntrypointFailsLoudWhenPolicyDirUnreadable(t *testing.T) {
 	// The fixture is always chmod 000. Root drops to the legacy image uid, so
 	// root's ability to read chmod 000 cannot mask the fixture; non-root runs as
 	// its own uid and mode 000 blocks it directly.
+	if os.Geteuid() == 0 && !relayCanDropToImageUser() {
+		t.Skipf("cannot switch to uid %d (missing setuid/setgid capability); root reads chmod 000 fixtures", relayTestImageUID)
+	}
 	for _, tc := range []struct {
 		name string
 		make func(root string) string
@@ -244,6 +264,9 @@ func TestRelayEntrypointFailsLoudWhenPolicyDirUnreadable(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := relayTestTempDir(t)
+			if os.Geteuid() == 0 && !relayPathAccessibleAsImageUser(root) {
+				t.Skipf("temp root %s is not traversable by uid %d; cannot run entrypoint as image user", root, relayTestImageUID)
+			}
 			if err := os.Chmod(root, 0o755); err != nil {
 				t.Fatal(err)
 			}

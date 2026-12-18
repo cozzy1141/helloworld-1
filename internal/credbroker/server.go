@@ -198,6 +198,14 @@ func (s *Server) AdminHandler() http.Handler {
 	mux.HandleFunc("/v1/capability/list", s.handleList)
 	mux.HandleFunc("/v1/ai/key", s.handleAIKey)
 	mux.HandleFunc("/v1/ai/usage", s.handleAIUsage)
+	if s.Keys != nil {
+		// Keystore admin surface: only on the 0600 unix socket, never on the
+		// data plane. No decrypt/resolve endpoint exists here.
+		mux.HandleFunc("/v1/keystore/list", s.handleKeystoreList)
+		mux.HandleFunc("/v1/keystore/put", s.handleKeystorePut)
+		mux.HandleFunc("/v1/keystore/rotate", s.handleKeystoreRotate)
+		mux.HandleFunc("/v1/keystore/delete", s.handleKeystoreDelete)
+	}
 	if s.Lease != nil {
 		// Stage6, explicit opt-in only. The admin plane stays a unix socket;
 		// disabling it removes the routes, not just the handlers.

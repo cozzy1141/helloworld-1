@@ -151,11 +151,9 @@ func (a *AuditLog) AddSecret(v string) {
 	a.mu.Unlock()
 }
 
-// Write appends one row. It is safe for concurrent use.
-func (a *AuditLog) Write(ev Event) error {
-	if a == nil {
-		return nil
-	}
+// prepareAuditEvent fills defaults and scrubs every field. Callers hold no
+// audit lock while cleaning; clean snapshots registered secrets itself.
+func (a *AuditLog) prepareAuditEvent(ev Event) Event {
 	if ev.TS == "" {
 		ev.TS = time.Now().UTC().Format(time.RFC3339Nano)
 	}
@@ -181,6 +179,41 @@ func (a *AuditLog) Write(ev Event) error {
 	ev.Result = a.clean(ev.Result)
 	ev.Repo = a.clean(ev.Repo)
 	ev.Ref = a.clean(ev.Ref)
+	return ev
+}
+
+func (a *AuditLog) appendAuditFile(path string, ev Event) error {
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		return fmt.Errorf("cred-broker: marshal audit row: %w", err)
+	}
+	raw = append(raw, '\n')
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return fmt.Errorf("cred-broker: open audit log: %w", err)
+	}
+	if _, err = f.Write(raw); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("cred-broker: write audit row: %w", err)
+	}
+	if err = f.Sync(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("cred-broker: sync audit row: %w", err)
+	}
+	if cerr := f.Close(); cerr != nil {
+		return fmt.Errorf("cred-broker: close audit row: %w", cerr)
+	}
+	return nil
+}
+
+// Write appends one row. It is safe for concurrent use.
+func (a *AuditLog) Write(ev Event) error {
+	if a == nil {
+		return nil
+	}
+	ev = a.prepareAuditEvent(ev)
 
 	a.mu.Lock()
 	fileOn := a.fileOn && (a.fileSet || a.path != "")
@@ -190,27 +223,7 @@ func (a *AuditLog) Write(ev Event) error {
 
 	var fileErr, sinkErr error
 	if fileOn && path != "" {
-		raw, err := json.Marshal(ev)
-		if err != nil {
-			fileErr = fmt.Errorf("cred-broker: marshal audit row: %w", err)
-		} else {
-			raw = append(raw, '\n')
-			a.mu.Lock()
-			f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-			if err != nil {
-				fileErr = fmt.Errorf("cred-broker: open audit log: %w", err)
-			} else {
-				if _, err = f.Write(raw); err != nil {
-					fileErr = fmt.Errorf("cred-broker: write audit row: %w", err)
-				} else if err = f.Sync(); err != nil {
-					fileErr = fmt.Errorf("cred-broker: sync audit row: %w", err)
-				}
-				if cerr := f.Close(); err == nil && cerr != nil {
-					fileErr = fmt.Errorf("cred-broker: close audit row: %w", cerr)
-				}
-			}
-			a.mu.Unlock()
-		}
+		fileErr = a.appendAuditFile(path, ev)
 	}
 	if sink != nil {
 		sinkErr = sink.WriteAuditEvent(ev)
@@ -231,6 +244,24 @@ func (a *AuditLog) Write(ev Event) error {
 		return fmt.Errorf("%v; %w", fileErr, sinkErr)
 	}
 	return nil
+}
+
+// WriteFileOnly appends one scrubbed row to the transition JSONL file without
+// touching the unified sink. DB-transactional keystore writes use it so the
+// same mutation is not audited twice in cred_events.
+func (a *AuditLog) WriteFileOnly(ev Event) error {
+	if a == nil {
+		return nil
+	}
+	a.mu.Lock()
+	fileOn := a.fileOn && (a.fileSet || a.path != "")
+	path := a.path
+	a.mu.Unlock()
+	if !fileOn || path == "" {
+		return nil
+	}
+	ev = a.prepareAuditEvent(ev)
+	return a.appendAuditFile(path, ev)
 }
 
 // clean applies exact-secret scrubbing first (a credential may contain

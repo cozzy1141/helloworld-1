@@ -136,7 +136,7 @@ func cmdDB(args []string) {
 			sp = sessionlog.DefaultPath()
 		}
 		dbCollectDash(dashCollectCLIOptions{
-			dbPath: *dbPath, backendsPath: *backendsPath, leasesPath: lp,
+			dbPath: *dbPath, socket: *socket, backendsPath: *backendsPath, leasesPath: lp,
 			colabLease: cp, kaggleLease: kp, modelScopeLease: mp,
 			sessionsPath: sp, interval: *collectInterval, once: *collectOnce,
 			jsonOut: *jsonOut,
@@ -182,10 +182,10 @@ import-dash            [-db PATH] [-backends PATH] [-leases PATH] [-colab-lease 
                        [-kaggle-lease PATH] [-modelscope-lease PATH]
                        [-sessions PATH] [-laneq PATH] [-dry-run] [-json]
                        从 dash legacy JSON/JSONL/lanequeue 回填 components/leases/sessions/events/lane_queue 快照与观测水位（缺失文件跳过，不伪造已观测空集）
-collect-dash           [-db PATH] [-backends PATH] [-leases PATH] [-colab-lease PATH]
+collect-dash           [-db PATH] [-socket PATH] [-backends PATH] [-leases PATH] [-colab-lease PATH]
                        [-kaggle-lease PATH] [-modelscope-lease PATH] [-sessions PATH]
                        [-interval 10s] [-once] [-json]
-                       常驻/单轮采集 components/leases/sessions/events 入统一 DB（WAL；缺失文件=空态不报错，不伪造已观测空集）
+                       常驻/单轮采集 components/leases/sessions/events 入统一 DB（配置 socket 时经 owner 单写者；缺失文件=空态不报错，不伪造已观测空集）
 cred-events            [-db PATH] [-lane X] [-repo X] [-ref X] [-decision allow|deny] [-code X] [-entry X]
                        [-since-ms N] [-until-ms N] [-limit N] [-json]
                        只读查询 cred_events（缺失 DB=空态，不建库）

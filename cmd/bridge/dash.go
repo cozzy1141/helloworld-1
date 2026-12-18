@@ -87,8 +87,9 @@ func cmdDash(args []string) {
 	agentOps := fs.String("agent-ops", agents.DefaultOpsPath(), "agent 意向队列文件（面板只写不消费）")
 	agentStatus := fs.String("agent-status", agents.DefaultStatusPath(), "agent 状态文件（reconcile 写、面板读）")
 	executorConfig := fs.String("executor-config", dash.ExecutorConfigDirFromEnv(), "执行端安装配置目录（executor.yaml + manifests/ overlay；env BRIDGE_EXECUTOR_CONFIG_DIR）")
-	credsStore := fs.String("creds-store", "", "凭据密钥库目录（含 keys.json；空=禁用密钥库视图）")
-	credsKey := fs.String("creds-key-file", "", "凭据密钥库主密钥文件（32 字节，0600；与 -creds-store 同时给出）")
+	credsBrokerSocket := fs.String("creds-broker-socket", firstNonEmpty(os.Getenv("BRIDGE_CREDS_BROKER_SOCKET"), os.Getenv("BRIDGE_CRED_ADMIN_SOCKET")), "cred-broker 管理面 unix socket；配置后 dash 不持有 master.key，密钥库操作全部经 broker")
+	credsStore := fs.String("creds-store", "", "旧版直连凭据密钥库目录（逃生期保留；配置 -creds-broker-socket 时不使用）")
+	credsKey := fs.String("creds-key-file", "", "旧版直连密钥库主密钥文件（32 字节，0600；配置 -creds-broker-socket 时不读取）")
 	credsAudit := fs.String("creds-audit", "", "凭据密钥库审计日志（空=<creds-store>/audit.jsonl）")
 	credsDB := fs.String("creds-db", "", "统一凭据事件库 bridge.db（空=BRIDGE_DB 或默认 ~/.local/state/bridge/bridge.db）")
 	enrollStorePath := fs.String("enroll-store", envOr("BRIDGE_ENROLL_STORE", filepath.Join(bridgeConfigDir(), "enroll-codes.json")), "一次性注册码存储文件（只存 SHA-256，0600；空表示关闭注册码）")
@@ -245,6 +246,7 @@ func cmdDash(args []string) {
 		AgentOpsPath:            *agentOps,
 		AgentStatusPath:         *agentStatus,
 		ExecutorConfigDir:       *executorConfig,
+		CredsBrokerSocket:       *credsBrokerSocket,
 		CredsStorePath:          *credsStore,
 		CredsKeyFile:            *credsKey,
 		CredsAuditPath:          *credsAudit,

@@ -688,7 +688,12 @@ func (s *Server) attachBackend(name string) {
 	s.mu.Unlock()
 }
 
-// detachBackend 撤销白名单、配额，并踢掉挂在该名下的执行端。
+// detachBackend 撤销白名单、配额，并排空挂在该名下的执行端。
+//
+// 策略文件重写/账号轮换时后端可能短暂从 BackendsSource 消失：监听端口要
+// 立即关闭并摘牌，不再接新注册/新连接；但旧隧道上的在途请求不能随控制面
+// 一起被直接切断（否则每条在途流都被记成 tunnel-closed STREAM-DROP）。
+// 与同名顶替一致，先把旧 agent 摘牌、挂进 detached，等它自然排空后再关。
 func (s *Server) detachBackend(name string) {
 	s.mu.Lock()
 	delete(s.allowed, name)
@@ -696,9 +701,25 @@ func (s *Server) detachBackend(name string) {
 	ag := s.agents[name]
 	delete(s.agents, name)
 	delete(s.regs, name)
+	if ag != nil {
+		if s.detached == nil {
+			s.detached = make(map[*agent]struct{})
+		}
+		s.detached[ag] = struct{}{}
+		ag.retiring.Store(true)
+		if ag.closed == "" {
+			ag.closed = "backend-removed"
+		}
+	}
+	var streams int
+	if ag != nil {
+		streams = ag.mux.Stats().Streams
+	}
 	s.mu.Unlock()
 	if ag != nil {
-		s.closeDetached(ag, "backend-removed")
+		s.cfg.Logf("BACKEND-REMOVED name=%s remote=%s old_streams=%d action=drain",
+			name, ag.remote, streams)
+		s.retireAgent(ag)
 	}
 }
 

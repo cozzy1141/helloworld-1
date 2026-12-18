@@ -95,8 +95,10 @@ func TestCheckoutGateExpiredReprobeRenewsWhenOriginStillUnreachable(t *testing.T
 		LastError: "dial failed",
 	})
 	fc := &checkoutGateClient{
-		probeOut:  "exists=1\ngitdir=1\nhead=1\norigin=https://example.test/newapi.git\n",
-		reachable: false,
+		probeOut: "exists=1\ngitdir=1\nhead=1\norigin=https://example.test/newapi.git\n",
+		originOut: "probe_rc=128\nrefs=0\n" +
+			"effective=https://example.test/v1/cred/v1/git/git/github/stickland1101/newapi.git\n" +
+			"err=fatal: unable to access 'https://example.test/x': The requested URL returned error: 403\n",
 	}
 	r, logs := checkoutGateLogRunner(t, local, remote, st)
 	err := r.ensureCheckoutReady(context.Background(), fc, "colab-a", remote)
@@ -125,5 +127,9 @@ func TestCheckoutGateExpiredReprobeRenewsWhenOriginStillUnreachable(t *testing.T
 	}
 	if !strings.Contains(strings.Join(*logs, "\n"), "DISPATCH-CHECKOUT-REPROBE-RENEWED") {
 		t.Fatalf("应记复探续期事件：%v", *logs)
+	}
+	joined := strings.Join(*logs, "\n")
+	if !strings.Contains(joined, "HTTP 403") || !strings.Contains(joined, "returned error: 403") {
+		t.Fatalf("到期只读复探日志应保留新探测的分型与失败原文：%s", joined)
 	}
 }

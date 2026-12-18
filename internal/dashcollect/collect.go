@@ -18,12 +18,14 @@ import (
 	"github.com/stickland1101/bridge/internal/router"
 	"github.com/stickland1101/bridge/internal/sched"
 	"github.com/stickland1101/bridge/internal/sessionlog"
+	"github.com/stickland1101/bridge/internal/stateowner"
 )
 
 // Options configures one collection pass. Explicit source paths keep tests and
 // host overrides isolated; the CLI fills in the same defaults as dash.
 type Options struct {
 	DBPath              string
+	Socket              string
 	BackendsPath        string
 	LeasesPath          string
 	ColabLeasePath      string
@@ -125,6 +127,40 @@ func CollectOnce(ctx context.Context, opts Options) (Result, error) {
 		res.Skipped = append(res.Skipped, "sessions:"+opts.SessionsPath)
 		res.Skipped = append(res.Skipped, "events:"+opts.SessionsPath)
 	}
+	var sessions []bridgedb.DashSession
+	var eventInputs []bridgedb.EventInput
+	if sessionsPresent {
+		sessions = SessionsFromEvents(events, nowMS)
+		eventInputs = EventInputs(events, nowMS)
+	}
+
+	if socket := strings.TrimSpace(opts.Socket); socket != "" {
+		snap := bridgedb.DashSnapshot{
+			ObservedAtMS:      nowMS,
+			ComponentsPresent: compsPresent, Components: comps,
+			LeasesPresent: leasesPresent, Leases: leases,
+			SessionsPresent: sessionsPresent, Sessions: sessions,
+			EventsPresent: sessionsPresent, Events: eventInputs,
+		}
+		out, err := stateowner.NewClient(socket).CollectDash(ctx, snap)
+		if err != nil {
+			return res, fmt.Errorf("collect-dash/owner: %w", err)
+		}
+		res.Target = out.Target
+		res.ObservedAtMS = out.ObservedAtMS
+		if compsPresent {
+			res.Components = DomainResult{Present: true, Rows: len(comps), Observation: out.Components}
+		}
+		if leasesPresent {
+			res.Leases = DomainResult{Present: true, Rows: len(leases), Observation: out.Leases}
+		}
+		if sessionsPresent {
+			res.Sessions = DomainResult{Present: true, Rows: len(sessions), Observation: out.Sessions}
+			res.Events = DomainResult{Present: true, Rows: len(eventInputs), Observation: out.Events}
+		}
+		res.OK = true
+		return res, nil
+	}
 
 	store, err := bridgedb.Open(ctx, bridgedb.Options{Path: opts.DBPath, Role: opts.Role})
 	if err != nil {
@@ -151,18 +187,16 @@ func CollectOnce(ctx context.Context, opts Options) (Result, error) {
 		res.Leases = DomainResult{Present: true, Rows: len(leases), Observation: &obs}
 	}
 	if sessionsPresent {
-		sessions := SessionsFromEvents(events, nowMS)
 		sobs, err := store.SyncDashSessions(ctx, sessions, nowMS)
 		if err != nil {
 			return res, fmt.Errorf("collect-dash/sessions: %w", err)
 		}
 		res.Sessions = DomainResult{Present: true, Rows: len(sessions), Observation: &sobs}
-		evInputs := EventInputs(events, nowMS)
-		eobs, err := store.SyncDashEvents(ctx, evInputs, nowMS)
+		eobs, err := store.SyncDashEvents(ctx, eventInputs, nowMS)
 		if err != nil {
 			return res, fmt.Errorf("collect-dash/events: %w", err)
 		}
-		res.Events = DomainResult{Present: true, Rows: len(evInputs), Observation: &eobs}
+		res.Events = DomainResult{Present: true, Rows: len(eventInputs), Observation: &eobs}
 	}
 	res.OK = true
 	return res, nil
@@ -481,7 +515,7 @@ func SessionsFromEvents(events []sessionlog.Event, nowMS int64) []bridgedb.DashS
 		if len(reason) > 1024 {
 			reason = reason[:1024]
 		}
-		meta, _ := json.Marshal(map[string]any{"session": s})
+		meta := sessionMetadataJSON(s)
 		sid := s.ID
 		if sid == "" {
 			sid = s.SID
@@ -493,10 +527,71 @@ func SessionsFromEvents(events []sessionlog.Event, nowMS int64) []bridgedb.DashS
 			SessionID: sid, Trace: findSessionTrace(s), Backend: s.Backend,
 			State: state, StartedAt: s.Start, HeartbeatAt: s.LastActive,
 			EndedAt: s.End, ExitCode: s.Code, Reason: reason,
-			MetadataJSON: string(meta),
+			MetadataJSON: meta,
 		})
 	}
 	return out
+}
+
+// dashSessionMetadataBudget stays below the importer's 8 KiB metadata cap so
+// the marker added by bridgedb still fits. The event history is already stored
+// in the events table; embedding all of it in metadata is unbounded and used to
+// abort the whole collection pass for a long-running session.
+const dashSessionMetadataBudget = 8 << 10
+
+// sessionMetadataJSON serializes the embedded session summary, keeping only
+// the newest events that fit the metadata budget.
+func sessionMetadataJSON(s sessionlog.Session) string {
+	const budget = dashSessionMetadataBudget - 256
+	render := func(events []sessionlog.Event) string {
+		cp := s
+		cp.Events = events
+		b, _ := json.Marshal(map[string]any{"session": cp})
+		return string(b)
+	}
+	if meta := render(s.Events); len(meta) <= budget {
+		return meta
+	}
+	lo, hi := 0, len(s.Events)
+	for lo < hi {
+		mid := (lo + hi + 1) / 2
+		if len(render(s.Events[len(s.Events)-mid:])) <= budget {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	events := s.Events[len(s.Events)-lo:]
+	if events == nil {
+		events = []sessionlog.Event{}
+	}
+	meta := render(events)
+	// Free-form strings are the remaining unbounded fields; trim them
+	// defensively if a single row still cannot fit.
+	for len(meta) > budget && (len(s.Reason) > 0 || len(s.Cwd) > 0) {
+		if len(s.Reason) > 0 {
+			s.Reason = s.Reason[:len(s.Reason)/2]
+		} else {
+			s.Cwd = s.Cwd[:len(s.Cwd)/2]
+		}
+		meta = render(events)
+	}
+	if len(meta) > budget {
+		// Last resort for a pathological row: keep only bounded identity
+		// fields so one bad session cannot abort the whole collection pass.
+		clip := func(v string, n int) string {
+			if len(v) > n {
+				return v[:n]
+			}
+			return v
+		}
+		b, _ := json.Marshal(map[string]any{"session": map[string]any{
+			"id": clip(s.ID, 256), "state": clip(s.State, 64), "backend": clip(s.Backend, 256),
+			"start": s.Start, "last_active": s.LastActive, "end": s.End, "code": s.Code,
+		}})
+		meta = string(b)
+	}
+	return meta
 }
 
 func findSessionTrace(s sessionlog.Session) string {

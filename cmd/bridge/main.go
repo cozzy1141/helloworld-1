@@ -89,6 +89,8 @@ func main() {
 		cmdStatus(os.Args[2:])
 	case "dash":
 		cmdDash(os.Args[2:])
+	case "channel-health":
+		cmdChannelHealth(os.Args[2:])
 	case "snapshot":
 		cmdSnapshot(os.Args[2:])
 	case "enroll":
@@ -150,6 +152,7 @@ func usage() {
   bridge status  [-v]
   bridge dash    -listen 127.0.0.1:8765 [-auth-file PATH]  # 凭据 0600 文件；-auth 已废弃
   bridge snapshot [-json] [-transcripts DIR] [-inbox DIR]  # keeper 只读复合快照（磁盘/内存/锁/转录/inbox）
+  bridge channel-health status|probe|decide [-config FILE] [-state FILE] [-json]  # 通道健康/熔断/转移判定（独立层）
   bridge sync     push|pull <local-dir>
   bridge session  ps|kill <id>|list|status   # 会话生命周期：逐条状态 / 按 id 销毁 / 容量 / 韧性配置
   bridge sched    status|leases|why <key>|reap  # 资源调度：本地水位 / 租约 / 解释放置 / 回收 codeg 残留

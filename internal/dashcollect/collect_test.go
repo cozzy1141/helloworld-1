@@ -3,6 +3,7 @@ package dashcollect
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -278,5 +279,51 @@ func TestLeaseSourcesPathContract(t *testing.T) {
 		if explicit[i].Path != want {
 			t.Fatalf("explicit source %d = %q want %q", i, explicit[i].Path, want)
 		}
+	}
+}
+
+// A long-running session can accumulate far more events than the 8 KiB
+// metadata cap. Collection must bound the embedded summary instead of
+// aborting the whole pass.
+func TestCollectOnceBoundsLargeSessionMetadata(t *testing.T) {
+	dir := t.TempDir()
+	sessions := filepath.Join(dir, "sessions.jsonl")
+	var body strings.Builder
+	for i := 0; i < 400; i++ {
+		body.WriteString(fmt.Sprintf(
+			`{"ts":%d,"id":"s-big","kind":"HEARTBEAT","backend":"colab-a","trace":"tr-big","ms":%d,"reason":"%s"}`+"\n",
+			1700000000+i, i, strings.Repeat("x", 40)))
+	}
+	writeFile(t, sessions, body.String())
+	opts := Options{
+		DBPath:       filepath.Join(dir, "bridge.db"),
+		SessionsPath: sessions,
+		Now:          func() time.Time { return time.Unix(1700001000, 0) },
+	}
+	res, err := CollectOnce(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("collect large session: %v", err)
+	}
+	if !res.OK || res.Sessions.Rows != 1 || res.Events.Rows != 400 {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+
+	store, err := bridgedb.Open(context.Background(), bridgedb.Options{Path: opts.DBPath, Role: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	rows, obs, err := store.ListDashSessions(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || obs.Revision == 0 {
+		t.Fatalf("rows=%d obs=%+v", len(rows), obs)
+	}
+	if len(rows[0].MetadataJSON) > 8192 {
+		t.Fatalf("metadata_json=%d bytes exceeds importer cap", len(rows[0].MetadataJSON))
+	}
+	if !strings.Contains(rows[0].MetadataJSON, `"events"`) {
+		t.Fatalf("expected newest events to be kept: %s", rows[0].MetadataJSON)
 	}
 }

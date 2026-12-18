@@ -1,6 +1,7 @@
 package credbroker
 
 import (
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hmac"
@@ -158,26 +159,6 @@ func (e KeyEntry) Expired(now time.Time) bool {
 	return !e.ExpiresAt.IsZero() && !now.Before(e.ExpiresAt)
 }
 
-type keyRecord struct {
-	Name            string    `json:"name"`
-	Kind            string    `json:"kind"`
-	Username        string    `json:"username,omitempty"`
-	Upstream        string    `json:"upstream,omitempty"`
-	Policy          KeyPolicy `json:"policy"`
-	Fingerprint     string    `json:"fingerprint"`
-	Version         int       `json:"version"`
-	CreatedAt       time.Time `json:"created_at"`
-	UpdatedAt       time.Time `json:"updated_at"`
-	ExpiresAt       time.Time `json:"expires_at,omitempty"`
-	RotateAfterDays int       `json:"rotate_after_days,omitempty"`
-	LastUsedAt      time.Time `json:"last_used_at,omitempty"`
-	UseCount        int64     `json:"use_count,omitempty"`
-
-	Cipher string `json:"cipher"`
-	Nonce  string `json:"nonce"`      // base64 raw-std, 12 bytes
-	Data   string `json:"ciphertext"` // base64 raw-std, GCM sealed
-}
-
 type keyFile struct {
 	Version int    `json:"version"`
 	Cipher  string `json:"cipher"`
@@ -199,6 +180,22 @@ type KeyStore struct {
 	now    func() time.Time
 	recs   map[string]*keyRecord
 	audit  *AuditLog
+
+	// Optional unified-DB persistence (secretstore.go). source is "db" when
+	// bridge.db is authoritative, or "keys_json" for legacy/escape mode.
+	secrets       SecretStore
+	source        string
+	dualWriteKeys bool
+	dbNames       map[string]bool
+	legacyRecs    map[string]*keyRecord
+	cache         map[string]cachedKeySecret
+	dbErr         string
+	lastMirrorErr string
+}
+
+type cachedKeySecret struct {
+	version int
+	secret  string
 }
 
 // OpenKeyStore loads (or creates) the encrypted entry file. An empty path keeps
@@ -220,15 +217,10 @@ func ReadKeyEntries(path string, masterKey []byte) ([]KeyEntry, error) {
 }
 
 func openKeyStore(path string, masterKey []byte, audit *AuditLog, createDir bool) (*KeyStore, error) {
-	if len(masterKey) != KeyMasterBytes {
-		return nil, fmt.Errorf("%w: master key must be %d bytes, got %d", ErrKeyLocked, KeyMasterBytes, len(masterKey))
-	}
-	aead, err := newKeyAEAD(masterKey)
+	k, err := newKeyStoreSkeleton(path, masterKey, audit)
 	if err != nil {
 		return nil, err
 	}
-	k := &KeyStore{path: path, aead: aead, now: time.Now, recs: map[string]*keyRecord{}, audit: audit}
-	copy(k.master[:], masterKey)
 	if path == "" {
 		return k, nil
 	}
@@ -237,35 +229,63 @@ func openKeyStore(path string, masterKey []byte, audit *AuditLog, createDir bool
 			return nil, fmt.Errorf("cred-keystore: state dir: %w", err)
 		}
 	}
+	recs, _, err := loadKeyRecordsInto(k, path, createDir)
+	if err != nil {
+		return nil, err
+	}
+	k.recs = recs
+	return k, nil
+}
+
+func newKeyStoreSkeleton(path string, masterKey []byte, audit *AuditLog) (*KeyStore, error) {
+	if len(masterKey) != KeyMasterBytes {
+		return nil, fmt.Errorf("%w: master key must be %d bytes, got %d", ErrKeyLocked, KeyMasterBytes, len(masterKey))
+	}
+	aead, err := newKeyAEAD(masterKey)
+	if err != nil {
+		return nil, err
+	}
+	k := &KeyStore{path: path, aead: aead, now: time.Now, recs: map[string]*keyRecord{},
+		audit: audit, source: "keys_json", dualWriteKeys: true,
+		dbNames: map[string]bool{}, legacyRecs: map[string]*keyRecord{},
+		cache: map[string]cachedKeySecret{}}
+	copy(k.master[:], masterKey)
+	return k, nil
+}
+
+// loadKeyRecordsInto parses keys.json (if present) with the existing mode,
+// key_check and format validation. allowMissing keeps the legacy create path.
+func loadKeyRecordsInto(k *KeyStore, path string, allowMissing bool) (map[string]*keyRecord, bool, error) {
+	recs := map[string]*keyRecord{}
 	fi, err := os.Stat(path)
-	if errors.Is(err, os.ErrNotExist) && createDir {
-		return k, nil
+	if errors.Is(err, os.ErrNotExist) && allowMissing {
+		return recs, false, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("cred-keystore: stat keystore: %w", err)
+		return nil, false, fmt.Errorf("cred-keystore: stat keystore: %w", err)
 	}
 	if fi.Mode().Perm()&0o077 != 0 {
 		// Fail closed: a keystore readable by another user is worse than a
 		// broker that refuses to start.
-		return nil, fmt.Errorf("%w: keystore file mode %04o must be 0600", ErrKeyLocked, fi.Mode().Perm())
+		return nil, false, fmt.Errorf("%w: keystore file mode %04o must be 0600", ErrKeyLocked, fi.Mode().Perm())
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("cred-keystore: read keystore: %w", err)
+		return nil, false, fmt.Errorf("cred-keystore: read keystore: %w", err)
 	}
-	if len(raw) == 0 && createDir {
-		return k, nil
+	if len(raw) == 0 && allowMissing {
+		return recs, false, nil
 	}
 	var f keyFile
 	if err := json.Unmarshal(raw, &f); err != nil {
-		return nil, fmt.Errorf("cred-keystore: parse keystore: %w", err)
+		return nil, false, fmt.Errorf("cred-keystore: parse keystore: %w", err)
 	}
-	if !createDir && (f.Version != 1 || f.Entries == nil) {
-		return nil, errors.New("cred-keystore: invalid keystore version or entries")
+	if !allowMissing && (f.Version != 1 || f.Entries == nil) {
+		return nil, false, errors.New("cred-keystore: invalid keystore version or entries")
 	}
 	if f.Check != "" {
 		if subtle.ConstantTimeCompare([]byte(f.Check), []byte(k.keyCheck())) != 1 {
-			return nil, fmt.Errorf("%w: keystore was sealed with a different master key", ErrKeyLocked)
+			return nil, false, fmt.Errorf("%w: keystore was sealed with a different master key", ErrKeyLocked)
 		}
 	}
 	for _, r := range f.Entries {
@@ -275,9 +295,9 @@ func openKeyStore(path string, masterKey []byte, audit *AuditLog, createDir bool
 		if r.Cipher == "" {
 			r.Cipher = CipherName
 		}
-		k.recs[r.Name] = r
+		recs[r.Name] = r
 	}
-	return k, nil
+	return recs, true, nil
 }
 
 func newKeyAEAD(masterKey []byte) (cipher.AEAD, error) {
@@ -624,32 +644,26 @@ func (k *KeyStore) Put(actor string, in KeyInput, replace bool) (*KeyEntry, erro
 		return nil, err
 	}
 	k.recs[in.Name] = rec
-	if err := k.saveLocked(); err != nil {
-		if exists {
-			k.recs[in.Name] = old
-		} else {
-			delete(k.recs, in.Name)
-		}
-		return nil, err
-	}
 	ev := "key.import"
 	if exists {
 		ev = "key.update"
 	}
-	if err := k.auditKey(Event{Actor: actor, Event: ev, Entry: rec.Name, Kind: rec.Kind,
+	auditEv := Event{Actor: actor, Event: ev, Entry: rec.Name, Kind: rec.Kind,
 		Decision: "allow", Result: "ok",
 		Detail: fmt.Sprintf("version=%d fingerprint=%s rotate_after_days=%d expires_at=%s",
-			rec.Version, rec.Fingerprint, rec.RotateAfterDays, fmtExpiry(rec.ExpiresAt))}); err != nil {
-		// The value is already sealed and the audit failed: roll the store back
-		// to the pre-call state so a change that cannot be accounted for does
-		// not exist.
+			rec.Version, rec.Fingerprint, rec.RotateAfterDays, fmtExpiry(rec.ExpiresAt))}
+	if err := k.persistUpsertLocked(rec, auditEv); err != nil {
+		// Roll back the in-memory view (and the legacy file when applicable);
+		// a failed DB transaction never changed bridge.db.
 		if exists {
 			k.recs[in.Name] = old
 		} else {
 			delete(k.recs, in.Name)
 		}
-		if serr := k.saveLocked(); serr != nil {
-			return nil, fmt.Errorf("%w; rollback failed: %v", err, serr)
+		if !k.dbMode() {
+			if serr := k.saveLocked(); serr != nil {
+				return nil, fmt.Errorf("%w; rollback failed: %v", err, serr)
+			}
 		}
 		return nil, err
 	}
@@ -681,16 +695,15 @@ func (k *KeyStore) Rotate(actor, name, newSecret string) (*KeyEntry, error) {
 		*rec = prev
 		return nil, err
 	}
-	if err := k.saveLocked(); err != nil {
-		*rec = prev
-		return nil, err
-	}
-	if err := k.auditKey(Event{Actor: actor, Event: "key.rotate", Entry: rec.Name, Kind: rec.Kind,
+	auditEv := Event{Actor: actor, Event: "key.rotate", Entry: rec.Name, Kind: rec.Kind,
 		Decision: "allow", Result: "ok",
-		Detail: fmt.Sprintf("version=%d fingerprint=%s", rec.Version, rec.Fingerprint)}); err != nil {
+		Detail: fmt.Sprintf("version=%d fingerprint=%s", rec.Version, rec.Fingerprint)}
+	if err := k.persistUpsertLocked(rec, auditEv); err != nil {
 		*rec = prev
-		if serr := k.saveLocked(); serr != nil {
-			return nil, fmt.Errorf("%w; rollback failed: %v", err, serr)
+		if !k.dbMode() {
+			if serr := k.saveLocked(); serr != nil {
+				return nil, fmt.Errorf("%w; rollback failed: %v", err, serr)
+			}
 		}
 		return nil, err
 	}
@@ -710,16 +723,15 @@ func (k *KeyStore) Delete(actor, name string) error {
 		return fmt.Errorf("%w: %s", ErrKeyNotFound, name)
 	}
 	delete(k.recs, name)
-	if err := k.saveLocked(); err != nil {
-		k.recs[name] = old
-		return err
-	}
-	if err := k.auditKey(Event{Actor: actor, Event: "key.delete", Entry: name, Kind: old.Kind,
+	auditEv := Event{Actor: actor, Event: "key.delete", Entry: name, Kind: old.Kind,
 		Decision: "allow", Result: "ok",
-		Detail: fmt.Sprintf("version=%d fingerprint=%s", old.Version, old.Fingerprint)}); err != nil {
+		Detail: fmt.Sprintf("version=%d fingerprint=%s", old.Version, old.Fingerprint)}
+	if err := k.persistDeleteLocked(old, auditEv); err != nil {
 		k.recs[name] = old
-		if serr := k.saveLocked(); serr != nil {
-			return fmt.Errorf("%w; rollback failed: %v", err, serr)
+		if !k.dbMode() {
+			if serr := k.saveLocked(); serr != nil {
+				return fmt.Errorf("%w; rollback failed: %v", err, serr)
+			}
 		}
 		return err
 	}
@@ -800,11 +812,21 @@ func (k *KeyStore) ResolveEntrySecret(name string) (string, error) {
 		return "", &Denial{Code: CodeTokenExpired, Entry: name, Op: "resolve",
 			Hint: "keystore entry passed its expiry"}
 	}
-	sec, err := k.openLocked(rec)
-	if err != nil {
-		_ = k.auditKey(Event{Actor: "lane", Event: "key.resolve", Entry: name, Kind: rec.Kind,
-			Decision: "deny", Result: "denied", Code: "decrypt-failed"})
-		return "", err
+	var sec *KeySecret
+	if cached, ok := k.cache[rec.Name]; ok && cached.version == rec.Version {
+		sec = &KeySecret{Secret: cached.secret}
+	} else {
+		var err error
+		sec, err = k.openLocked(rec)
+		if err != nil {
+			_ = k.auditKey(Event{Actor: "lane", Event: "key.resolve", Entry: name, Kind: rec.Kind,
+				Decision: "deny", Result: "denied", Code: "decrypt-failed"})
+			return "", err
+		}
+		if k.cache == nil {
+			k.cache = map[string]cachedKeySecret{}
+		}
+		k.cache[rec.Name] = cachedKeySecret{version: rec.Version, secret: sec.Secret}
 	}
 	rec.UseCount++
 	rec.LastUsedAt = now.UTC()
@@ -1107,6 +1129,35 @@ func (k *KeyStore) RotateMasterKey(actor string, newKey []byte) error {
 			return err
 		}
 	}
+	rotateEv := Event{Actor: defaultKeyActor(actor), Event: "key.master.rotate",
+		Decision: "allow", Result: "ok",
+		Detail: fmt.Sprintf("entries=%d", len(k.recs))}
+	if k.dbMode() {
+		names := make([]string, 0, len(k.recs))
+		for n := range k.recs {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		recs := make([]SecretRecord, 0, len(names))
+		for _, n := range names {
+			k.recs[n].EncVersion = 1
+			recs = append(recs, *k.recs[n])
+		}
+		if err := k.secrets.ImportSecretsWithEvent(context.Background(), recs, rotateEv); err != nil {
+			k.aead, k.master = prevAEAD, prevMaster
+			for n, r := range prevRecs {
+				*k.recs[n] = r
+			}
+			return err
+		}
+		for _, n := range names {
+			k.dbNames[n] = true
+		}
+		k.cache = map[string]cachedKeySecret{}
+		k.mirrorKeysJSONLocked()
+		k.writeLegacyAuditFile(rotateEv)
+		return nil
+	}
 	if err := k.saveLocked(); err != nil {
 		k.aead, k.master = prevAEAD, prevMaster
 		for n, r := range prevRecs {
@@ -1114,9 +1165,8 @@ func (k *KeyStore) RotateMasterKey(actor string, newKey []byte) error {
 		}
 		return err
 	}
-	return k.auditKey(Event{Actor: defaultKeyActor(actor), Event: "key.master.rotate",
-		Decision: "allow", Result: "ok",
-		Detail: fmt.Sprintf("entries=%d", len(k.recs))})
+	k.cache = map[string]cachedKeySecret{}
+	return k.auditKey(rotateEv)
 }
 
 // sealLocked encrypts one value into rec. The nonce is fresh per call, so
