@@ -145,7 +145,7 @@ PREFLIGHT_RC=2
 2. **Manifest 部署阻塞（UNKNOWN）**：`bridge_image`、`colab_harness` 为 UNKNOWN；`config.keys=[]`、`known_good=null`、`rollback={}`；preflight `status=UNKNOWN rc=2`。部署 lane 补齐前保持 **NO-GO/HOLD**。
 3. **pi-acp 发布同步阻塞**：线上 bundle 实测仍 `1477fc...`（期望 `58ab67b0...`），缺 `turnLength` 标记，`check-published` rc=1；发布 push 到 `bridge-artifacts` 仍受 403 阻塞（见既有报告）；五消费端 pin 未迁移。
 4. **活动 beta 漂移风险**：本次 pin `beta=7f1bd8d`（相对 `368f025` 已再进 15 提交）；合并前若 beta 继续前进，需要重新 merge refresh、重跑构建/测试/冒烟并重审 manifest。
-5. **旧 PR39 头过期**：`4316cc9` 已双含于 main+beta，旧 manifest `integrate-beta-9db4f7a` 和旧报告口径不应作为当前 pin；建议以本分支头 `645d5eb` 更新/替代 PR#39。
+5. **旧 PR39 头过期**：`4316cc9` 已双含于 main+beta，旧 manifest `integrate-beta-9db4f7a` 和旧报告口径不应作为当前 pin；建议以本分支（集成提交 `645d5eb` + 报告结算提交）更新/替代 PR#39。
 6. **范围限制**：未执行生产部署、未启动真实 Docker/生产 canary、未调用真实 codeg、未推送 main/beta、未尝试/执行任何远端分支删除（无 403 删除记录）；冒烟与测试均在隔离环境完成。
 
 ## 7. 证据位置
