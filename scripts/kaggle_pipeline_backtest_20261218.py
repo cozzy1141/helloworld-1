@@ -60,6 +60,14 @@ def _max_per_tick(items: list[tuple[float, int]]) -> int:
     return max(counts.values()) if counts else 0
 
 
+def _max_slots_per_tick(items: list[tuple[float, int]]) -> int:
+    """同一 tick 内被 push/retire 触及的不同槽数（同槽 push+retire 只算 1）。"""
+    by_tick: dict[float, set[int]] = {}
+    for ts, slot in items:
+        by_tick.setdefault(ts, set()).add(slot)
+    return max((len(slots) for slots in by_tick.values()), default=0)
+
+
 def _max_rolling(items: list[float], window_s: float) -> int:
     """任意窗口 [t, t+window) 内的最大事件数。"""
     ts = sorted(items)
@@ -151,7 +159,7 @@ def run(
     touched = pushes + retires
     max_pushes = _max_per_tick(pushes)
     max_retires = _max_per_tick(retires)
-    max_slots_replaced = _max_per_tick(touched)
+    max_slots_replaced = _max_slots_per_tick(touched)
     max_pushes_4h = _max_rolling([t for t, _s in pushes], 4 * 3600.0)
     cycles = _windows(result, measure_start, end, cycle_s, min_online)
     two_cycles = cycles[:2]
