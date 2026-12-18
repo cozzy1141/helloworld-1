@@ -149,6 +149,38 @@ func DecideCheckoutRepair(p CheckoutProbe, repairTried bool) CheckoutAction {
 	return CheckoutQuarantine
 }
 
+// DefaultCheckoutQuarantineTTL 是 checkout 隔离的默认 TTL：到期后不再永久
+// 拦截，而是在下一次放置前做一次只读复探。证据（2026-12-18）：隔离没有
+// TTL 时，origin 恢复后租约仍被 stale health 永久挡住。
+const DefaultCheckoutQuarantineTTL = 15 * time.Minute
+
+func checkoutQuarantineUntil(h ColabHealth) int64 {
+	if h.CheckoutUntil > 0 {
+		return h.CheckoutUntil
+	}
+	// 兼容旧版本写下的记录（只有 since/updated_at，没有 until）：按首次
+	// 隔离时间 + TTL 推导，保证已存在的 stale quarantine 也能到期复探。
+	base := h.CheckoutSince
+	if base <= 0 {
+		base = h.UpdatedAt
+	}
+	if base <= 0 {
+		return 0
+	}
+	return base + int64(DefaultCheckoutQuarantineTTL/time.Second)
+}
+
+// CheckoutQuarantineExpired 报告隔离标记是否已到 TTL 复探时间。只读判断，
+// 不修改任何状态；未隔离/缺少时间锚点（无法判断年龄）时返回 false，保守
+// 维持隔离而不是静默放行。
+func CheckoutQuarantineExpired(h ColabHealth, now time.Time) bool {
+	if !h.CheckoutQuarantined {
+		return false
+	}
+	until := checkoutQuarantineUntil(h)
+	return until > 0 && now.Unix() >= until
+}
+
 // mergeCheckoutQuarantine 把真实租约名下的隔离字段合并到候选名的健康账本上。
 // 只合并隔离字段：冷却/连续失败计数仍以候选名为准，不能让另一个名字的
 // 冷却拖累候选，也不能让候选的冷却被隔离覆盖。
@@ -163,11 +195,13 @@ func mergeCheckoutQuarantine(dst *ColabHealth, src ColabHealth) {
 	dst.CheckoutPath = src.CheckoutPath
 	dst.CheckoutReason = src.CheckoutReason
 	dst.CheckoutSince = src.CheckoutSince
+	dst.CheckoutUntil = src.CheckoutUntil
+	dst.CheckoutCheckedAt = src.CheckoutCheckedAt
 }
 
 // QuarantineCheckout 把一条租约标记为“checkout 未就绪”，写进
-// colab-health.json。隔离没有到期时间：只能由一次就绪探测后的
-// ClearCheckoutQuarantine 清除（见 PENDING_EDITS 的设计）。
+// colab-health.json。隔离带 TTL（CheckoutUntil = now + DefaultCheckoutQuarantineTTL），
+// 到期后由放置前的只读复探决定清除或续期；不会因为一次普通成功而消失。
 func (s *ColabRuntimeState) QuarantineCheckout(backend, path, reason string, now time.Time) error {
 	if s == nil || backend == "" || s.HealthPath == "" {
 		return nil
@@ -193,6 +227,38 @@ func (s *ColabRuntimeState) QuarantineCheckout(backend, path, reason string, now
 			if h.CheckoutSince == 0 {
 				h.CheckoutSince = now.Unix()
 			}
+			h.CheckoutUntil = now.Add(DefaultCheckoutQuarantineTTL).Unix()
+			h.UpdatedAt = now.Unix()
+			f.Backends[backend] = h
+			return nil
+		})
+	if err == nil {
+		s.Reload()
+	}
+	return err
+}
+
+// RenewCheckoutQuarantine 在 TTL 到期后的只读复探仍不可达时续期：
+// 滚动 CheckoutUntil/CheckedAt/UpdatedAt，保留 CheckoutReason/CheckoutPath/
+// CheckoutSince，且绝不触碰 CooldownUntil/ConsecutiveFailures/LastError。
+func (s *ColabRuntimeState) RenewCheckoutQuarantine(backend string, now time.Time) error {
+	if s == nil || backend == "" || s.HealthPath == "" {
+		return nil
+	}
+	err := updateJSON(s.HealthPath, &colabHealthFile{Version: 1, Backends: map[string]ColabHealth{}},
+		func(v any) error {
+			f := v.(*colabHealthFile)
+			sanitized := sanitizeColabHealthBackends(f.Backends)
+			h, ok := f.Backends[backend]
+			if !ok || !h.CheckoutQuarantined || !ValidCheckoutQuarantinePath(h.CheckoutPath) {
+				if sanitized {
+					return nil
+				}
+				return errNoWrite
+			}
+			// 保留原 reason/path/since，只延长 TTL 并记录复探证据时间。
+			h.CheckoutUntil = now.Add(DefaultCheckoutQuarantineTTL).Unix()
+			h.CheckoutCheckedAt = now.Unix()
 			h.UpdatedAt = now.Unix()
 			f.Backends[backend] = h
 			return nil
@@ -204,7 +270,7 @@ func (s *ColabRuntimeState) QuarantineCheckout(backend, path, reason string, now
 }
 
 // ClearCheckoutQuarantine 清除隔离标记。只应在一次就绪探测之后调用：
-// 隔离不会因为时间过去或一次无关的成功而自动消失。
+// 隔离不会因为一次无关的成功而自动消失（到期后也必须先经过只读复探）。
 func (s *ColabRuntimeState) ClearCheckoutQuarantine(backend string) error {
 	if s == nil || backend == "" || s.HealthPath == "" {
 		return nil
@@ -224,6 +290,8 @@ func (s *ColabRuntimeState) ClearCheckoutQuarantine(backend string) error {
 			h.CheckoutPath = ""
 			h.CheckoutReason = ""
 			h.CheckoutSince = 0
+			h.CheckoutUntil = 0
+			h.CheckoutCheckedAt = 0
 			if h.ConsecutiveFailures == 0 && h.CooldownUntil == 0 &&
 				h.LastError == "" && h.UpdatedAt == 0 {
 				delete(f.Backends, backend)

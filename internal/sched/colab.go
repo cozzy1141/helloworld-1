@@ -90,12 +90,15 @@ type ColabHealth struct {
 	CooldownUntil       int64  `json:"cooldown_until"`
 	LastError           string `json:"last_error,omitempty"`
 	UpdatedAt           int64  `json:"updated_at"`
-	// 放置前 checkout 就绪门的隔离标记。与冷却不同，它没有到期时间：
-	// 只能由一次就绪探测后的 ClearCheckoutQuarantine 清除。
+	// 放置前 checkout 就绪门的隔离标记。带 TTL：到期后允许放行到只读
+	// 复探（origin 可达则 ClearCheckoutQuarantine，仍不可达则 Renew 续期）；
+	// 未过期时保持硬隔离。CheckoutSince 是首次隔离时间，续期不改写它。
 	CheckoutQuarantined bool   `json:"checkout_quarantined,omitempty"`
 	CheckoutPath        string `json:"checkout_path,omitempty"`
 	CheckoutReason      string `json:"checkout_reason,omitempty"`
 	CheckoutSince       int64  `json:"checkout_since,omitempty"`
+	CheckoutUntil       int64  `json:"checkout_until,omitempty"`
+	CheckoutCheckedAt   int64  `json:"checkout_checked_at,omitempty"`
 }
 
 type colabHealthFile struct {
@@ -116,6 +119,8 @@ func sanitizeColabHealthBackends(backends map[string]ColabHealth) bool {
 		h.CheckoutPath = ""
 		h.CheckoutReason = ""
 		h.CheckoutSince = 0
+		h.CheckoutUntil = 0
+		h.CheckoutCheckedAt = 0
 		if h.ConsecutiveFailures == 0 && h.CooldownUntil == 0 &&
 			strings.TrimSpace(h.LastError) == "" && h.UpdatedAt == 0 {
 			delete(backends, name)
@@ -707,6 +712,8 @@ func (m *Manager) colabAdmissionMem(c Candidate, now time.Time, sessionSlots boo
 			health.CheckoutPath = ""
 			health.CheckoutReason = ""
 			health.CheckoutSince = 0
+			health.CheckoutUntil = 0
+			health.CheckoutCheckedAt = 0
 		}
 	}
 	adm := ColabAdmission{Lease: lease, Drain: ctl, Health: health, RemainingS: -1}
@@ -843,7 +850,10 @@ func (m *Manager) colabAdmissionMem(c Candidate, now time.Time, sessionSlots boo
 			shortDuration(ctl.DrainUntil-now.Unix())+" left）")
 	}
 
-	if health.CheckoutQuarantined && ValidCheckoutQuarantinePath(health.CheckoutPath) {
+	// 未过期的隔离仍是硬门；过期的隔离放行到放置前的只读复探，由
+	// ensureCheckoutReady 探测 origin 后显式清除或续期（仅过期本身不清状态）。
+	if health.CheckoutQuarantined && ValidCheckoutQuarantinePath(health.CheckoutPath) &&
+		!CheckoutQuarantineExpired(health, now) {
 		reason := label + " checkout not ready"
 		if health.CheckoutPath != "" {
 			reason += ": " + health.CheckoutPath

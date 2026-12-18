@@ -3519,10 +3519,36 @@ func (r *acpRunner) ensureCheckoutReady(ctx context.Context, c workspaceSyncClie
 		return nil
 	}
 	gateRemote := src.Remote
+	now := time.Now()
+	expiredReprobe := r.checkoutQuarantineExpired(backend, now)
 	probe := r.probeCheckout(ctx, c, gateRemote)
 	if probe.Ready() {
 		r.clearCheckoutQuarantine(backend)
+		if expiredReprobe {
+			r.logf("DISPATCH-CHECKOUT-REPROBE-CLEARED trace=%s backend=%s path=%s（TTL 到期只读复探：origin 可达，解除隔离）",
+				r.cfg.trace, backend, gateRemote)
+		}
 		return nil
+	}
+	// TTL 到期后的复探严格只读：不再重推修复；仍不可达就续期并继续隔离。
+	// 续期只滚动 TTL/复探时间，保留原 reason/since，且绝不触碰 cooldown。
+	if expiredReprobe {
+		reason := checkoutDamageReason(probe)
+		if reason == "" {
+			reason = probe.NotReadyReason()
+		}
+		if reason == "" {
+			reason = "checkout still not ready"
+		}
+		if st := r.colabState(); st != nil {
+			if err := st.RenewCheckoutQuarantine(backend, now); err != nil {
+				r.logf("DISPATCH-CHECKOUT-REPROBE-RENEW-ERR trace=%s backend=%s err=%v",
+					r.cfg.trace, backend, err)
+			}
+		}
+		r.logf("DISPATCH-CHECKOUT-REPROBE-RENEWED trace=%s backend=%s path=%s reason=%s（TTL 到期只读复探仍不可达，续期隔离）",
+			r.cfg.trace, backend, gateRemote, reason)
+		return fmt.Errorf("%w: %s", errCheckoutQuarantined, reason)
 	}
 	if probe.EmptyWorkspace() {
 		r.clearCheckoutQuarantine(backend)
@@ -3583,6 +3609,17 @@ func (r *acpRunner) ensureCheckoutReady(ctx context.Context, c workspaceSyncClie
 	r.logf("DISPATCH-CHECKOUT-QUARANTINE trace=%s backend=%s path=%s reason=%s",
 		r.cfg.trace, backend, gateRemote, reason)
 	return fmt.Errorf("%w: %s", errCheckoutQuarantined, reason)
+}
+
+// checkoutQuarantineExpired 判断该后端当前是否有已过 TTL 的合法隔离标记。
+func (r *acpRunner) checkoutQuarantineExpired(backend string, now time.Time) bool {
+	st := r.colabState()
+	if st == nil {
+		return false
+	}
+	h, ok := st.Health[backend]
+	return ok && h.CheckoutQuarantined && sched.ValidCheckoutQuarantinePath(h.CheckoutPath) &&
+		sched.CheckoutQuarantineExpired(h, now)
 }
 
 // colabState 返回当前调度器的 Colab 状态面（可能为 nil）。
