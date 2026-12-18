@@ -115,6 +115,9 @@ func cmdChannelHealthStatus(args []string) {
 		writeChannelHealthJSON(os.Stdout, channelHealthStatusOutput{OK: ok, Status: st})
 	} else {
 		fmt.Printf("state_path=%s missing=%v generated_at=%s freshness_ttl_s=%d\n", st.StatePath, st.StateMissing, st.GeneratedAt, st.FreshnessTTLS)
+		u := st.UsagePolicy
+		fmt.Printf("usage_primary=%s stable_model=%s stable_model_ref=%s inflight=%d-%d hard_cap=%d\n",
+			u.Primary, u.StableModel, u.StableModelRef, u.StableModelInFlightMin, u.StableModelInFlightMax, u.StableModelHardCap)
 		for _, ch := range st.Channels {
 			fmt.Printf("%-12s state=%-9s healthy=%-5v classification=%-14s fresh=%-5v age_s=%d cooldown_until=%s\n",
 				ch.ID, ch.State, ch.Healthy, ch.Classification, ch.Fresh, ch.AgeS, ch.CooldownUntil)
@@ -209,8 +212,10 @@ func cmdChannelHealthDecide(args []string) {
 		out := channelHealthDecideOutput{OK: ok, Decision: dec}
 		writeChannelHealthJSON(os.Stdout, out)
 	} else {
-		fmt.Printf("class=%s action=%s channel=%s state=%s reason=%s alert=%v degraded=%v\n",
-			dec.Class, dec.Action, dec.Channel, dec.ChannelState, dec.Reason, dec.Alert, dec.Degraded)
+		fmt.Printf("class=%s action=%s channel=%s state=%s reason=%s alert=%v degraded=%v stable_model=%s binding=%s inflight=%d-%d hard_cap=%d\n",
+			dec.Class, dec.Action, dec.Channel, dec.ChannelState, dec.Reason, dec.Alert, dec.Degraded,
+			dec.StableModel, dec.StableModelBinding, dec.UsagePolicy.StableModelInFlightMin,
+			dec.UsagePolicy.StableModelInFlightMax, dec.UsagePolicy.StableModelHardCap)
 		for _, a := range dec.Alerts {
 			fmt.Fprintln(os.Stderr, "alert:", a)
 		}

@@ -167,15 +167,16 @@ func testConfig(baseURL string) *Config {
 		ch := &cfg.Channels[i]
 		ch.BaseURL = baseURL
 		ch.Model = "health-model-" + strings.ToLower(ch.ID)
+		ch.Placeholder = ch.ID == TempModelID
 		switch ch.ID {
-		case "DS":
+		case StableModelID:
 			ch.APIKeyRef = "$TEST_DS_KEY"
 			ch.Paid = true
-		case "subq":
-			ch.APIKeyRef = "$TEST_SUBQ_KEY"
-			ch.Paid = false
-		case "TEMP_MODEL":
+		case TempModelID:
 			ch.APIKeyRef = "$TEST_TEMP_MODEL_KEY"
+			ch.Paid = false
+		default:
+			ch.APIKeyRef = "$TEST_SUBQ_KEY"
 			ch.Paid = false
 		}
 	}
@@ -230,7 +231,7 @@ func TestForbiddenModelRejectedInConfigAndNeverSelected(t *testing.T) {
 	// still be refused by Decide.
 	cfg := testConfig("http://127.0.0.1:1")
 	cfg.Channels[0].Model = "gptload/" + ForbiddenModel
-	cfg.Chains[string(TaskP0)] = []string{"DS"}
+	cfg.Chains[string(TaskP0)] = []string{StableModelID}
 	st := newStateForConfig(cfg, t, time.Now().UTC(), testLookup("secret-forbidden-test"))
 	dec := Decide(cfg, st, TaskP0, time.Now().UTC(), testLookup("secret-forbidden-test"))
 	if dec.Action != "no_dispatch" || dec.Channel != "" {
@@ -246,8 +247,9 @@ func TestForbiddenModelRejectedInConfigAndNeverSelected(t *testing.T) {
 	// selected only with an alert for the rejected forbidden entry.
 	cfg2 := testConfig("http://127.0.0.1:1")
 	cfg2.Channels[0].Model = "gptload/" + ForbiddenModel
+	cfg2.Chains[string(TaskP0)] = []string{StableModelID, "subq"}
 	dec2 := Decide(cfg2, st, TaskP0, time.Now().UTC(), testLookup("secret-forbidden-test"))
-	if dec2.Action != "dispatch" || dec2.Channel == "DS" || !dec2.Alert {
+	if dec2.Action != "dispatch" || dec2.Channel != "subq" || !dec2.Alert {
 		t.Fatalf("expected degradation around forbidden entry with alert, got %+v", dec2)
 	}
 
@@ -275,20 +277,21 @@ func TestProbeClassificationsCooldownAndNoSecretLeak(t *testing.T) {
 	baseNow := time.Date(2026, 12, 19, 0, 30, 0, 0, time.UTC)
 
 	cases := []struct {
-		mode      string
-		wantClass Classification
-		wantCode  string
-		wantReqs  int
-		wantStage string
-		cooldown  time.Duration
+		mode       string
+		wantClass  Classification
+		wantCode   string
+		wantReqs   int
+		wantStage  string
+		transient  bool
+		wantEvents int
 	}{
-		{"ok", ClassOK, "", 2, "tool", 0},
-		{"auth", ClassAuthDisabled, "API_KEY_DISABLED", 1, "chat", DefaultAuthCooldown},
-		{"rate", ClassRateLimited, "RATE_LIMITED", 1, "chat", 30 * time.Second},
-		{"down", ClassUpstreamDown, "UPSTREAM_UNAVAILABLE", 1, "chat", 30 * time.Second},
-		{"slow", ClassTimeout, "timeout", 1, "chat", 30 * time.Second},
-		{"malformed_chat", ClassMalformed, "missing_message_content", 1, "chat", 30 * time.Second},
-		{"malformed_tool", ClassMalformed, "missing_tool_calls", 2, "tool", 30 * time.Second},
+		{"ok", ClassOK, "", 2, "tool", false, 0},
+		{"auth", ClassAuthDisabled, "API_KEY_DISABLED", 1, "chat", false, 1},
+		{"rate", ClassRateLimited, "RATE_LIMITED", 1, "chat", true, 1},
+		{"down", ClassUpstreamDown, "UPSTREAM_UNAVAILABLE", 1, "chat", true, 1},
+		{"slow", ClassTimeout, "timeout", 1, "chat", true, 1},
+		{"malformed_chat", ClassMalformed, "missing_message_content", 1, "chat", true, 1},
+		{"malformed_tool", ClassMalformed, "missing_tool_calls", 2, "tool", true, 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.mode, func(t *testing.T) {
@@ -308,81 +311,98 @@ func TestProbeClassificationsCooldownAndNoSecretLeak(t *testing.T) {
 				Branch:    "fix/channel-health-failover-20261219",
 				Commit:    "testcommit",
 			}
-			rep, err := ProbeAll(cfg, cfg.StatePath, opts)
-			if err != nil {
-				t.Fatalf("ProbeAll: %v", err)
+			passes := 1
+			if tc.transient {
+				passes = 2
 			}
-			if len(rep.Errors) != 0 {
-				t.Fatalf("unexpected report errors: %v", rep.Errors)
-			}
-			if len(rep.Results) != 3 {
-				t.Fatalf("want 3 results, got %d", len(rep.Results))
-			}
-			for _, r := range rep.Results {
-				if r.Classification != tc.wantClass {
-					t.Fatalf("%s classification=%s want %s (code=%s)", r.Channel, r.Classification, tc.wantClass, r.Code)
+			for pass := 1; pass <= passes; pass++ {
+				up.resetObserved()
+				rep, err := ProbeAll(cfg, cfg.StatePath, opts)
+				if err != nil {
+					t.Fatalf("ProbeAll pass %d: %v", pass, err)
 				}
-				if tc.wantCode != "" && r.Code != tc.wantCode {
-					t.Fatalf("%s code=%s want %s", r.Channel, r.Code, tc.wantCode)
+				if len(rep.Errors) != 0 {
+					t.Fatalf("unexpected report errors: %v", rep.Errors)
 				}
-				if r.Requests != tc.wantReqs {
-					t.Fatalf("%s requests=%d want %d", r.Channel, r.Requests, tc.wantReqs)
+				if len(rep.Results) != len(cfg.Channels) {
+					t.Fatalf("want %d results, got %d", len(cfg.Channels), len(rep.Results))
 				}
-				if r.Stage != tc.wantStage {
-					t.Fatalf("%s stage=%s want %s", r.Channel, r.Stage, tc.wantStage)
-				}
-				if tc.wantClass == ClassOK {
-					if r.State != CircuitClosed || r.CooldownUntilMS != 0 {
-						t.Fatalf("%s ok result wrong state/cooldown: %+v", r.Channel, r)
+				openNow := tc.mode == "auth" || (tc.transient && pass == 2)
+				for _, r := range rep.Results {
+					if r.Classification != tc.wantClass {
+						t.Fatalf("%s classification=%s want %s (code=%s)", r.Channel, r.Classification, tc.wantClass, r.Code)
 					}
-				} else {
-					if r.State != CircuitOpen {
-						t.Fatalf("%s expected open, got %s", r.Channel, r.State)
+					if tc.wantCode != "" && r.Code != tc.wantCode {
+						t.Fatalf("%s code=%s want %s", r.Channel, r.Code, tc.wantCode)
 					}
-					wantUntil := nowMS(now) + tc.cooldown.Milliseconds()
-					if r.CooldownUntilMS != wantUntil {
-						t.Fatalf("%s cooldown_until_ms=%d want %d", r.Channel, r.CooldownUntilMS, wantUntil)
+					if r.Requests != tc.wantReqs {
+						t.Fatalf("%s requests=%d want %d", r.Channel, r.Requests, tc.wantReqs)
+					}
+					if r.Stage != tc.wantStage {
+						t.Fatalf("%s stage=%s want %s", r.Channel, r.Stage, tc.wantStage)
+					}
+					if tc.wantClass == ClassOK {
+						if r.State != CircuitClosed || r.CooldownUntilMS != 0 || !r.ObservedPass || r.Quota != 1 {
+							t.Fatalf("%s ok result wrong state/cooldown/observation: %+v", r.Channel, r)
+						}
+					} else if openNow {
+						wantFailures := 2
+						if tc.mode == "auth" {
+							wantFailures = 1
+						}
+						if r.State != CircuitOpen || r.ConsecutiveFailures != wantFailures || r.ObservedPass || r.Quota != 0 {
+							t.Fatalf("%s expected open/failures=%d/observation reset, got %+v", r.Channel, wantFailures, r)
+						}
+						wantCooldown := 60 * time.Second
+						if tc.mode == "auth" {
+							wantCooldown = DefaultAuthCooldown
+						}
+						wantUntil := nowMS(now) + wantCooldown.Milliseconds()
+						if r.CooldownUntilMS != wantUntil {
+							t.Fatalf("%s cooldown_until_ms=%d want %d", r.Channel, r.CooldownUntilMS, wantUntil)
+						}
+					} else {
+						if r.State != CircuitClosed || r.CooldownUntilMS != 0 || r.ConsecutiveFailures != 1 || r.ObservedPass || r.Quota != 0 {
+							t.Fatalf("%s single transient must only count and reset observation: %+v", r.Channel, r)
+						}
 					}
 				}
-			}
-			up.mu.Lock()
-			failures := append([]string(nil), up.requestFailures...)
-			bearerOK := up.seenBearerOK
-			toolSeen := up.seenToolRequest
-			ua := up.seenUA
-			session := up.seenSession
-			up.mu.Unlock()
-			if len(failures) != 0 {
-				t.Fatalf("fake upstream request assertion failures: %v", failures)
-			}
-			if !bearerOK || ua != DefaultUserAgent || session != DefaultSessionID {
-				t.Fatalf("gateway headers/credential injection wrong: bearer=%v ua=%q session=%q", bearerOK, ua, session)
-			}
-			if tc.mode == "ok" || tc.mode == "malformed_tool" {
-				if !toolSeen {
+				up.mu.Lock()
+				failures := append([]string(nil), up.requestFailures...)
+				bearerOK := up.seenBearerOK
+				toolSeen := up.seenToolRequest
+				ua := up.seenUA
+				session := up.seenSession
+				up.mu.Unlock()
+				if len(failures) != 0 {
+					t.Fatalf("fake upstream request assertion failures: %v", failures)
+				}
+				if !bearerOK || ua != DefaultUserAgent || session != DefaultSessionID {
+					t.Fatalf("gateway headers/credential injection wrong: bearer=%v ua=%q session=%q", bearerOK, ua, session)
+				}
+				if tc.wantStage == "tool" && !toolSeen {
 					t.Fatalf("tool probe request with tools definition was not observed")
 				}
-			}
 
-			// State, events, report must never contain the secret or raw body.
-			stateRaw, err := os.ReadFile(cfg.StatePath)
-			if err != nil {
-				t.Fatal(err)
+				// State, events, report must never contain the secret or raw body.
+				stateRaw, err := os.ReadFile(cfg.StatePath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				reportRaw, _ := json.Marshal(rep)
+				eventsRaw := readAllFiles(t, cfg.InboxRoot)
+				combined := string(stateRaw) + string(reportRaw) + eventsRaw
+				if strings.Contains(combined, secret) || strings.Contains(combined, "RAW_BODY_LEAK_MARKER") {
+					t.Fatalf("secret or raw upstream body leaked into persisted/report output")
+				}
+				if _, err := os.Stat(cfg.StatePath); err != nil {
+					t.Fatalf("state file missing: %v", err)
+				}
 			}
-			reportRaw, _ := json.Marshal(rep)
-			eventsRaw := readAllFiles(t, cfg.InboxRoot)
-			combined := string(stateRaw) + string(reportRaw) + eventsRaw
-			if strings.Contains(combined, secret) || strings.Contains(combined, "RAW_BODY_LEAK_MARKER") {
-				t.Fatalf("secret or raw upstream body leaked into persisted/report output")
-			}
-			if _, err := os.Stat(cfg.StatePath); err != nil {
-				t.Fatalf("state file missing: %v", err)
-			}
-			// Event files must exist for failed transitions and carry fields.
-			if tc.wantClass != ClassOK {
+			if tc.wantEvents > 0 {
 				evFiles, _ := filepath.Glob(filepath.Join(cfg.InboxRoot, cfg.LaneID, "*-milestone-*.json"))
-				if len(evFiles) != 3 {
-					t.Fatalf("want 3 transition events, got %d", len(evFiles))
+				if len(evFiles) != len(cfg.Channels) {
+					t.Fatalf("want %d transition events, got %d", len(cfg.Channels), len(evFiles))
 				}
 				raw, _ := os.ReadFile(evFiles[0])
 				var ev TransitionEvent
@@ -418,14 +438,27 @@ func TestOpenCooldownSkipHalfOpenExponentialRecovery(t *testing.T) {
 		LaneID:    cfg.LaneID,
 	}
 
-	// First 503 failure opens with 30s short cooldown.
+	// First 503 only counts: still closed, no cooldown, quota/observation reset.
 	rep, err := ProbeAll(cfg, cfg.StatePath, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, r := range rep.Results {
-		if r.Classification != ClassUpstreamDown || r.State != CircuitOpen || r.CooldownUntilMS != nowMS(now)+30_000 {
-			t.Fatalf("first failure wrong: %+v", r)
+		if r.Classification != ClassUpstreamDown || r.State != CircuitClosed ||
+			r.ConsecutiveFailures != 1 || r.CooldownUntilMS != 0 || r.ObservedPass || r.Quota != 0 {
+			t.Fatalf("first failure must only count: %+v", r)
+		}
+	}
+
+	// Second consecutive 503 opens with exponential cooldown 60s (30s*2).
+	rep, err = ProbeAll(cfg, cfg.StatePath, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rep.Results {
+		if r.Classification != ClassUpstreamDown || r.State != CircuitOpen ||
+			r.ConsecutiveFailures != 2 || r.CooldownUntilMS != nowMS(now)+60_000 {
+			t.Fatalf("second consecutive failure wrong: %+v", r)
 		}
 	}
 
@@ -449,8 +482,8 @@ func TestOpenCooldownSkipHalfOpenExponentialRecovery(t *testing.T) {
 	}
 
 	// After cooldown expires and upstream still fails: half_open single probe
-	// happens, then exponential backoff doubles to 60s and failures=2.
-	now = now.Add(21 * time.Second)
+	// happens, then exponential backoff doubles to 120s and failures=3.
+	now = now.Add(51 * time.Second)
 	rep, err = ProbeAll(cfg, cfg.StatePath, opts)
 	if err != nil {
 		t.Fatal(err)
@@ -459,19 +492,14 @@ func TestOpenCooldownSkipHalfOpenExponentialRecovery(t *testing.T) {
 		if r.Classification != ClassUpstreamDown || r.State != CircuitOpen || r.Requests != 1 {
 			t.Fatalf("half-open failure probe wrong: %+v", r)
 		}
-		if r.CooldownUntilMS != nowMS(now)+60_000 {
-			t.Fatalf("expected 60s second cooldown, got until %d", r.CooldownUntilMS)
-		}
-	}
-	st, _ := LoadState(cfg.StatePath)
-	for _, ch := range cfg.Channels {
-		if st.Channels[ch.ID].ConsecutiveFailures != 2 {
-			t.Fatalf("%s failures=%d want 2", ch.ID, st.Channels[ch.ID].ConsecutiveFailures)
+		if r.CooldownUntilMS != nowMS(now)+120_000 || r.ConsecutiveFailures != 3 {
+			t.Fatalf("expected 120s cooldown/failures=3, got %+v", r)
 		}
 	}
 
-	// Next half-open probe succeeds => closed, failures reset.
-	now = now.Add(61 * time.Second)
+	// Next half-open probe succeeds => closed, failures reset; recovery requires
+	// the chat+tool double-200 probe (2 requests).
+	now = now.Add(121 * time.Second)
 	up.setMode("ok")
 	up.resetObserved()
 	rep, err = ProbeAll(cfg, cfg.StatePath, opts)
@@ -479,14 +507,16 @@ func TestOpenCooldownSkipHalfOpenExponentialRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, r := range rep.Results {
-		if r.Classification != ClassOK || r.State != CircuitClosed || r.Requests != 2 || r.CooldownUntilMS != 0 {
+		if r.Classification != ClassOK || r.State != CircuitClosed || r.Requests != 2 ||
+			r.CooldownUntilMS != 0 || !r.ObservedPass || r.Quota != 1 {
 			t.Fatalf("recovery probe wrong: %+v", r)
 		}
 	}
-	st, _ = LoadState(cfg.StatePath)
+	st, _ := LoadState(cfg.StatePath)
 	for _, ch := range cfg.Channels {
 		cs := st.Channels[ch.ID]
-		if cs.State != CircuitClosed || cs.Classification != ClassOK || cs.ConsecutiveFailures != 0 {
+		if cs.State != CircuitClosed || cs.Classification != ClassOK || cs.ConsecutiveFailures != 0 ||
+			!cs.ObservedPass || cs.Quota != 1 {
 			t.Fatalf("%s not recovered: %+v", ch.ID, cs)
 		}
 	}
@@ -572,6 +602,8 @@ func newStateForConfig(cfg *Config, t *testing.T, now time.Time, lookup func(str
 			LastProbeAtMS:  nowMS(now),
 			LastOKAtMS:     nowMS(now),
 			ConfigHash:     ChannelConfigHash(ch, lookup),
+			ObservedPass:   true,
+			Quota:          1,
 		}
 	}
 	st.UpdatedAt = nowMS(now)
@@ -589,7 +621,7 @@ func TestStatusMissingIsNoDataNotHealthyAndStaleness(t *testing.T) {
 	if err != nil {
 		t.Fatalf("missing state must be empty state, not error: %v", err)
 	}
-	if !missingStatus.StateMissing || missingStatus.Summary.NoData != 3 || missingStatus.Summary.Healthy != 0 {
+	if !missingStatus.StateMissing || missingStatus.Summary.NoData != len(cfg.Channels) || missingStatus.Summary.Healthy != 0 {
 		t.Fatalf("missing state summary wrong: %+v", missingStatus.Summary)
 	}
 	for _, ch := range missingStatus.Channels {
@@ -597,7 +629,7 @@ func TestStatusMissingIsNoDataNotHealthyAndStaleness(t *testing.T) {
 			t.Fatalf("missing entry must be no_data/not healthy: %+v", ch)
 		}
 	}
-	if len(missingStatus.NoDataChannels) != 3 {
+	if len(missingStatus.NoDataChannels) != len(cfg.Channels) {
 		t.Fatalf("missing no_data_channels: %v", missingStatus.NoDataChannels)
 	}
 
@@ -621,7 +653,7 @@ func TestStatusMissingIsNoDataNotHealthyAndStaleness(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.Summary.Healthy != 3 || st.StateMissing {
+	if st.Summary.Healthy != len(weird.Channels) || st.StateMissing {
 		t.Fatalf("health status should be 3 healthy, got %+v", st.Summary)
 	}
 	for _, ch := range st.Channels {
@@ -634,7 +666,7 @@ func TestStatusMissingIsNoDataNotHealthyAndStaleness(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.Summary.Healthy != 0 || st.Summary.Unhealthy != 3 {
+	if st.Summary.Healthy != 0 || st.Summary.Unhealthy != len(weird.Channels) {
 		t.Fatalf("stale status should be unhealthy: %+v", st.Summary)
 	}
 	for _, ch := range st.Channels {
@@ -654,80 +686,116 @@ func TestDecideP0NormalVolumeRules(t *testing.T) {
 	now := time.Date(2026, 12, 19, 4, 0, 0, 0, time.UTC)
 	cfg := testConfig("http://127.0.0.1:1")
 
-	// All healthy.
+	// All healthy: subq is primary for every task class under finalized usage.
 	st := newStateForConfig(cfg, t, now, lookup)
-	dec := Decide(cfg, st, TaskP0, now, lookup)
-	if dec.Action != "dispatch" || dec.Channel != "DS" || dec.Reason != "p0_primary_ok" || dec.Degraded || dec.Alert {
-		t.Fatalf("p0 healthy should prefer DS: %+v", dec)
-	}
-	dec = Decide(cfg, st, TaskNormal, now, lookup)
-	if dec.Action != "dispatch" || dec.Channel != "TEMP_MODEL" || dec.Reason != "normal_primary_ok" || dec.Degraded {
-		t.Fatalf("normal healthy should use TEMP_MODEL: %+v", dec)
-	}
-	dec = Decide(cfg, st, TaskVolume, now, lookup)
-	if dec.Action != "dispatch" || dec.Channel != "subq" || dec.Reason != "volume_primary_ok" {
-		t.Fatalf("volume healthy should use free subq: %+v", dec)
+	for _, class := range []TaskClass{TaskP0, TaskNormal, TaskVolume} {
+		dec := Decide(cfg, st, class, now, lookup)
+		wantReason := string(class) + "_primary_ok"
+		if class == TaskVolume {
+			wantReason = "volume_primary_ok"
+		}
+		if dec.Action != "dispatch" || dec.Channel != "subq" || dec.Reason != wantReason || dec.Degraded || dec.Alert {
+			t.Fatalf("%s healthy should use subq primary: %+v", class, dec)
+		}
+		if dec.StableModelBinding != "gptload/health-model-stable_model" || dec.UsagePolicy.Primary != "subq" ||
+			dec.UsagePolicy.StableModelInFlightMin != 1 || dec.UsagePolicy.StableModelInFlightMax != 2 ||
+			dec.UsagePolicy.StableModelHardCap != 2 {
+			t.Fatalf("%s usage policy wrong: %+v", class, dec)
+		}
 	}
 
-	// TEMP_MODEL fails => normal falls back to subq.
-	stTEMPOpen := newStateForConfig(cfg, t, now, lookup)
-	stTEMPOpen.Channels["TEMP_MODEL"].State = CircuitOpen
-	stTEMPOpen.Channels["TEMP_MODEL"].Classification = ClassRateLimited
-	dec = Decide(cfg, stTEMPOpen, TaskNormal, now, lookup)
+	// TEMP_MODEL failure resets observation/quota and normal reports fallback to subq.
+	stTEMPFail := newStateForConfig(cfg, t, now, lookup)
+	stTEMPFail.Channels[TempModelID].State = CircuitClosed
+	stTEMPFail.Channels[TempModelID].Classification = ClassRateLimited
+	stTEMPFail.Channels[TempModelID].ConsecutiveFailures = 1
+	stTEMPFail.Channels[TempModelID].ObservedPass = false
+	stTEMPFail.Channels[TempModelID].Quota = 0
+	dec := Decide(cfg, stTEMPFail, TaskNormal, now, lookup)
 	if dec.Action != "dispatch" || dec.Channel != "subq" || dec.Reason != "temp_model_failed_fallback_subq" || !dec.Degraded {
 		t.Fatalf("TEMP_MODEL failure must fall back to subq: %+v", dec)
 	}
 
-	// DS fails => P0 degrades to next healthy channel with alert; normal still
-	// prefers TEMP_MODEL because DS is tail.
-	stDSOpen := newStateForConfig(cfg, t, now, lookup)
-	stDSOpen.Channels["DS"].State = CircuitOpen
-	stDSOpen.Channels["DS"].Classification = ClassAuthDisabled
-	dec = Decide(cfg, stDSOpen, TaskP0, now, lookup)
-	if dec.Action != "dispatch" || dec.Channel != "subq" || !dec.Degraded || !dec.Alert ||
-		!strings.HasPrefix(dec.Reason, "p0_primary_unhealthy_degraded_to_") {
-		t.Fatalf("P0 DS failure should degrade with alert: %+v", dec)
+	// subq unavailable with TEMP_MODEL observed PASS => TEMP_MODEL is next.
+	stSubqOpen := newStateForConfig(cfg, t, now, lookup)
+	stSubqOpen.Channels["subq"].State = CircuitOpen
+	stSubqOpen.Channels["subq"].Classification = ClassUpstreamDown
+	stSubqOpen.Channels["subq"].ObservedPass = false
+	stSubqOpen.Channels["subq"].Quota = 0
+	dec = Decide(cfg, stSubqOpen, TaskP0, now, lookup)
+	if dec.Action != "dispatch" || dec.Channel != TempModelID || !dec.Degraded || !dec.Alert ||
+		dec.Reason != "p0_primary_unhealthy_degraded_to_TEMP_MODEL" {
+		t.Fatalf("P0 subq failure should degrade to observed TEMP_MODEL with alert: %+v", dec)
 	}
-	dec = Decide(cfg, stDSOpen, TaskNormal, now, lookup)
-	if dec.Channel != "TEMP_MODEL" || dec.Alert {
-		t.Fatalf("normal should stay on TEMP_MODEL when only paid DS is down: %+v", dec)
+	dec = Decide(cfg, stSubqOpen, TaskNormal, now, lookup)
+	if dec.Action != "dispatch" || dec.Channel != TempModelID || dec.Reason != "normal_fallback_TEMP_MODEL" || !dec.Degraded {
+		t.Fatalf("normal should fall back to observed TEMP_MODEL when subq is open: %+v", dec)
 	}
 
-	// All dead => no_dispatch; P0 alerts.
+	// Unobserved TEMP_MODEL (quota 0) never enters the chain.
+	stTempUnobserved := newStateForConfig(cfg, t, now, lookup)
+	stSubqUnobs := *stTempUnobserved
+	stSubqUnobs.Channels = map[string]*ChannelState{}
+	for id, cs := range stTempUnobserved.Channels {
+		cp := *cs
+		stSubqUnobs.Channels[id] = &cp
+	}
+	stSubqUnobs.Channels["subq"].State = CircuitOpen
+	stSubqUnobs.Channels["subq"].Classification = ClassRateLimited
+	stSubqUnobs.Channels[TempModelID].ObservedPass = false
+	stSubqUnobs.Channels[TempModelID].Quota = 0
+	dec = Decide(cfg, &stSubqUnobs, TaskNormal, now, lookup)
+	if dec.Action != "dispatch" || dec.Channel == TempModelID ||
+		!strings.Contains(strings.Join(dec.Rejected, ","), TempModelID+":placeholder_not_observed_quota_zero") {
+		t.Fatalf("unobserved TEMP_MODEL must not enter chain: %+v", dec)
+	}
+
+	// All transfer chain channels dead, STABLE_MODEL healthy => P0/normal use
+	// stable fallback without rewriting the binding; volume never paid-falls-back.
+	stStableOnly := newStateForConfig(cfg, t, now, lookup)
+	for _, ch := range cfg.Channels {
+		if ch.ID == StableModelID {
+			continue
+		}
+		stStableOnly.Channels[ch.ID].State = CircuitOpen
+		stStableOnly.Channels[ch.ID].Classification = ClassUpstreamDown
+		stStableOnly.Channels[ch.ID].ObservedPass = false
+		stStableOnly.Channels[ch.ID].Quota = 0
+	}
+	beforeBinding := stStableOnly.Channels[StableModelID].ConfigHash
+	dec = Decide(cfg, stStableOnly, TaskP0, now, lookup)
+	if dec.Action != "dispatch" || dec.Channel != StableModelID || dec.Reason != "stable_model_fallback" ||
+		!dec.Degraded || !dec.Alert || dec.StableModelBinding != "gptload/health-model-stable_model" {
+		t.Fatalf("P0 should use STABLE_MODEL stable fallback with alert: %+v", dec)
+	}
+	dec = Decide(cfg, stStableOnly, TaskNormal, now, lookup)
+	if dec.Action != "dispatch" || dec.Channel != StableModelID || dec.Reason != "stable_model_fallback" || !dec.Degraded {
+		t.Fatalf("normal should use STABLE_MODEL stable fallback: %+v", dec)
+	}
+	if stStableOnly.Channels[StableModelID].ConfigHash != beforeBinding {
+		t.Fatalf("failover must not rewrite STABLE_MODEL binding/state")
+	}
+	dec = Decide(cfg, stStableOnly, TaskVolume, now, lookup)
+	if dec.Action != "no_dispatch" || dec.Channel != "" || !dec.Alert ||
+		!strings.Contains(strings.Join(dec.Rejected, ","), StableModelID+":paid_fallback_suppressed") ||
+		dec.Reason != "volume_no_healthy_free_channel_paid_suppressed" {
+		t.Fatalf("volume must not fall back to paid STABLE_MODEL: %+v", dec)
+	}
+
+	// All dead including STABLE_MODEL => no_dispatch; P0 alerts.
 	stAllDead := newStateForConfig(cfg, t, now, lookup)
 	for _, ch := range cfg.Channels {
 		stAllDead.Channels[ch.ID].State = CircuitOpen
 		stAllDead.Channels[ch.ID].Classification = ClassUpstreamDown
+		stAllDead.Channels[ch.ID].ObservedPass = false
+		stAllDead.Channels[ch.ID].Quota = 0
 	}
 	dec = Decide(cfg, stAllDead, TaskP0, now, lookup)
 	if dec.Action != "no_dispatch" || dec.Channel != "" || !dec.Alert || dec.Reason != "p0_no_healthy_channel" {
 		t.Fatalf("P0 with no healthy should no_dispatch+alert: %+v", dec)
 	}
 
-	// Volume: both free channels dead, paid DS healthy => must NOT dispatch paid
-	// DS; output no_dispatch with paid suppressed.
-	stVolumePaidOnly := newStateForConfig(cfg, t, now, lookup)
-	stVolumePaidOnly.Channels["subq"].State = CircuitOpen
-	stVolumePaidOnly.Channels["subq"].Classification = ClassUpstreamDown
-	stVolumePaidOnly.Channels["TEMP_MODEL"].State = CircuitOpen
-	stVolumePaidOnly.Channels["TEMP_MODEL"].Classification = ClassUpstreamDown
-	dec = Decide(cfg, stVolumePaidOnly, TaskVolume, now, lookup)
-	if dec.Action != "no_dispatch" || dec.Channel != "" || !dec.Alert ||
-		!strings.Contains(strings.Join(dec.Rejected, ","), "DS:paid_fallback_suppressed") ||
-		dec.Reason != "volume_no_healthy_free_channel_paid_suppressed" {
-		t.Fatalf("volume must not fall back to paid DS: %+v", dec)
-	}
-
-	// Volume: subq dead but TEMP_MODEL healthy => free fallback TEMP_MODEL.
-	stVolumeTEMP := newStateForConfig(cfg, t, now, lookup)
-	stVolumeTEMP.Channels["subq"].State = CircuitOpen
-	stVolumeTEMP.Channels["subq"].Classification = ClassTimeout
-	dec = Decide(cfg, stVolumeTEMP, TaskVolume, now, lookup)
-	if dec.Action != "dispatch" || dec.Channel != "TEMP_MODEL" || dec.ChannelModel != "temp_model/health-model-temp_model" {
-		t.Fatalf("volume should fall back to free TEMP_MODEL: %+v", dec)
-	}
-
-	// Stale entries are not eligible.
+	// Stale entries are not eligible (including stable fallback).
 	later := now.Add(301 * time.Second)
 	dec = Decide(cfg, newStateForConfig(cfg, t, now, lookup), TaskP0, later, lookup)
 	if dec.Action != "no_dispatch" || !dec.Alert {

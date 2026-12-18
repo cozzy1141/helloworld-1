@@ -30,63 +30,164 @@ type Channel struct {
 
 // Config is the on-disk channel-health configuration.
 type Config struct {
-	Version        int                 `json:"version,omitempty"`
-	StatePath      string              `json:"state_path,omitempty"`
-	InboxRoot      string              `json:"inbox_root,omitempty"`
-	LaneID         string              `json:"lane_id,omitempty"`
-	FreshnessS     int64               `json:"freshness_s,omitempty"`
-	AuthCooldownS  int64               `json:"auth_cooldown_s,omitempty"`
-	ShortCooldownS int64               `json:"short_cooldown_s,omitempty"`
-	MaxCooldownS   int64               `json:"max_cooldown_s,omitempty"`
-	ProbeTimeoutS  int64               `json:"probe_timeout_s,omitempty"`
-	Channels       []Channel           `json:"channels,omitempty"`
-	Chains         map[string][]string `json:"chains,omitempty"`
+	Version        int    `json:"version,omitempty"`
+	StatePath      string `json:"state_path,omitempty"`
+	InboxRoot      string `json:"inbox_root,omitempty"`
+	LaneID         string `json:"lane_id,omitempty"`
+	FreshnessS     int64  `json:"freshness_s,omitempty"`
+	AuthCooldownS  int64  `json:"auth_cooldown_s,omitempty"`
+	ShortCooldownS int64  `json:"short_cooldown_s,omitempty"`
+	MaxCooldownS   int64  `json:"max_cooldown_s,omitempty"`
+	ProbeTimeoutS  int64  `json:"probe_timeout_s,omitempty"`
+	// StableModelInFlightMin/Max/HardCap define the STABLE_MODEL usage envelope.
+	// The hard cap is fixed at 2; failover never changes the stable binding.
+	StableModelInFlightMin int                 `json:"stable_model_inflight_min,omitempty"`
+	StableModelInFlightMax int                 `json:"stable_model_inflight_max,omitempty"`
+	StableModelHardCap     int                 `json:"stable_model_hard_cap,omitempty"`
+	Channels               []Channel           `json:"channels,omitempty"`
+	Chains                 map[string][]string `json:"chains,omitempty"`
 }
 
-var idRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+var idRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$`)
 
 func trimSpace(s string) string { return strings.TrimSpace(s) }
 func hasPrefixFold(s, p string) bool {
 	return len(s) >= len(p) && strings.EqualFold(s[:len(p)], p)
 }
 
-// DefaultConfig returns the three placeholder channels and default chains.
-// Bindings are placeholders / env references; no real credential is embedded.
+// DefaultFailoverChain returns a fresh copy of the finalized transfer order:
+// subq > TEMP_MODEL (after observation PASS) > openrouter/free >
+// gemini-lite family > hy family > claude family > minimax.
+func DefaultFailoverChain() []string {
+	return []string{
+		"subq", TempModelID, "openrouter/free",
+		"gemini-lite", "hy", "claude", "minimax",
+	}
+}
+
+// DefaultConfig returns the finalized default channels and chains. Bindings
+// other than STABLE_MODEL are env placeholders; no secret is embedded.
+// STABLE_MODEL stays bound to gptload/deepseek-v4.1-flash unless the user
+// explicitly edits the config binding.
 func DefaultConfig() Config {
 	return Config{
-		Version:        1,
-		LaneID:         DefaultLaneID,
-		FreshnessS:     int64(DefaultFreshness / time.Second),
-		AuthCooldownS:  int64(DefaultAuthCooldown / time.Second),
-		ShortCooldownS: int64(DefaultShortCooldown / time.Second),
-		MaxCooldownS:   int64(DefaultMaxCooldown / time.Second),
-		ProbeTimeoutS:  int64(DefaultProbeTimeout / time.Second),
+		Version:                1,
+		LaneID:                 DefaultLaneID,
+		FreshnessS:             int64(DefaultFreshness / time.Second),
+		AuthCooldownS:          int64(DefaultAuthCooldown / time.Second),
+		ShortCooldownS:         int64(DefaultShortCooldown / time.Second),
+		MaxCooldownS:           int64(DefaultMaxCooldown / time.Second),
+		ProbeTimeoutS:          int64(DefaultProbeTimeout / time.Second),
+		StableModelInFlightMin: DefaultStableInFlightMin,
+		StableModelInFlightMax: DefaultStableInFlightMax,
+		StableModelHardCap:     DefaultStableHardCap,
 		Channels: []Channel{
 			{
-				ID: "DS", Provider: "gptload",
+				ID: StableModelID, Provider: DefaultStableProvider,
 				BaseURL: "https://gptload.stickland.top/v1",
-				Model:   "deepseek-v4.1-flash", APIKeyRef: "$BRIDGE_CHANNEL_DS_API_KEY",
+				Model:   DefaultStableModel, APIKeyRef: "$BRIDGE_CHANNEL_STABLE_MODEL_API_KEY",
 				Paid: true,
 			},
 			{
 				ID: "subq", Provider: "subq",
 				BaseURL: "$BRIDGE_CHANNEL_SUBQ_BASE_URL",
 				Model:   "$BRIDGE_CHANNEL_SUBQ_MODEL", APIKeyRef: "$BRIDGE_CHANNEL_SUBQ_API_KEY",
-				Placeholder: true,
 			},
 			{
-				ID: "TEMP_MODEL", Provider: "temp_model",
+				ID: TempModelID, Provider: "temp_model",
 				BaseURL: "$BRIDGE_CHANNEL_TEMP_MODEL_BASE_URL",
 				Model:   "$BRIDGE_CHANNEL_TEMP_MODEL_MODEL", APIKeyRef: "$BRIDGE_CHANNEL_TEMP_MODEL_API_KEY",
 				Placeholder: true,
 			},
+			{
+				ID: "openrouter/free", Provider: "openrouter",
+				BaseURL: "$BRIDGE_CHANNEL_OPENROUTER_BASE_URL",
+				Model:   "$BRIDGE_CHANNEL_OPENROUTER_FREE_MODEL", APIKeyRef: "$BRIDGE_CHANNEL_OPENROUTER_API_KEY",
+			},
+			{
+				ID: "gemini-lite", Provider: "gemini-lite",
+				BaseURL: "$BRIDGE_CHANNEL_GEMINI_LITE_BASE_URL",
+				Model:   "$BRIDGE_CHANNEL_GEMINI_LITE_MODEL", APIKeyRef: "$BRIDGE_CHANNEL_GEMINI_LITE_API_KEY",
+			},
+			{
+				ID: "hy", Provider: "hy",
+				BaseURL: "$BRIDGE_CHANNEL_HY_BASE_URL",
+				Model:   "$BRIDGE_CHANNEL_HY_MODEL", APIKeyRef: "$BRIDGE_CHANNEL_HY_API_KEY",
+			},
+			{
+				ID: "claude", Provider: "claude",
+				BaseURL: "$BRIDGE_CHANNEL_CLAUDE_BASE_URL",
+				Model:   "$BRIDGE_CHANNEL_CLAUDE_MODEL", APIKeyRef: "$BRIDGE_CHANNEL_CLAUDE_API_KEY",
+			},
+			{
+				ID: "minimax", Provider: "minimax",
+				BaseURL: "$BRIDGE_CHANNEL_MINIMAX_BASE_URL",
+				Model:   "$BRIDGE_CHANNEL_MINIMAX_MODEL", APIKeyRef: "$BRIDGE_CHANNEL_MINIMAX_API_KEY",
+			},
 		},
 		Chains: map[string][]string{
-			string(TaskP0):     {"DS", "subq", "TEMP_MODEL"},
-			string(TaskNormal): {"TEMP_MODEL", "subq", "DS"},
-			string(TaskVolume): {"subq", "TEMP_MODEL", "DS"},
+			string(TaskP0):     DefaultFailoverChain(),
+			string(TaskNormal): DefaultFailoverChain(),
+			string(TaskVolume): DefaultFailoverChain(),
 		},
 	}
+}
+
+// UsagePolicy is the keeper-readable usage contract for dispatch decisions.
+type UsagePolicy struct {
+	Primary                string `json:"primary"`
+	StableModel            string `json:"stable_model"`
+	StableModelRef         string `json:"stable_model_ref"`
+	StableModelInFlightMin int    `json:"stable_model_inflight_min"`
+	StableModelInFlightMax int    `json:"stable_model_inflight_max"`
+	StableModelHardCap     int    `json:"stable_model_hard_cap"`
+}
+
+// UsagePolicyFor derives the effective usage policy (subq primary, STABLE_MODEL
+// in-flight 1-2 hard cap 2). It never mutates the config or binding.
+func UsagePolicyFor(cfg *Config) UsagePolicy {
+	p := UsagePolicy{
+		Primary: "subq", StableModel: StableModelID,
+		StableModelRef:         DefaultStableModelRef,
+		StableModelInFlightMin: DefaultStableInFlightMin,
+		StableModelInFlightMax: DefaultStableInFlightMax,
+		StableModelHardCap:     DefaultStableHardCap,
+	}
+	if cfg == nil {
+		return p
+	}
+	if cfg.StableModelInFlightMin > 0 {
+		p.StableModelInFlightMin = cfg.StableModelInFlightMin
+	}
+	if cfg.StableModelInFlightMax > 0 {
+		p.StableModelInFlightMax = cfg.StableModelInFlightMax
+	}
+	if cfg.StableModelHardCap > 0 {
+		p.StableModelHardCap = cfg.StableModelHardCap
+	}
+	for _, ch := range cfg.Channels {
+		if ch.ID == StableModelID {
+			if ref := ch.CanonicalModelRef(); ref != "" {
+				p.StableModelRef = ref
+			}
+			break
+		}
+	}
+	return p
+}
+
+// AllowStableModelStart reports whether one more STABLE_MODEL request fits
+// under the hard cap. inFlight is the current count before starting.
+func (c *Config) AllowStableModelStart(inFlight int) bool {
+	p := UsagePolicyFor(c)
+	cap := p.StableModelHardCap
+	if cap > DefaultStableHardCap {
+		cap = DefaultStableHardCap
+	}
+	if p.StableModelInFlightMax > 0 && p.StableModelInFlightMax < cap {
+		cap = p.StableModelInFlightMax
+	}
+	return inFlight >= 0 && inFlight < cap
 }
 
 // DefaultStatePath is <BRIDGE_STATE_DIR or ~/.local/state/bridge>/channel-health.json.
@@ -168,6 +269,30 @@ func validateAndNormalize(cfg *Config) ([]string, error) {
 	if cfg.ProbeTimeoutS <= 0 {
 		cfg.ProbeTimeoutS = int64(DefaultProbeTimeout / time.Second)
 	}
+	if cfg.StableModelInFlightMin <= 0 {
+		cfg.StableModelInFlightMin = DefaultStableInFlightMin
+	}
+	if cfg.StableModelInFlightMax <= 0 {
+		cfg.StableModelInFlightMax = DefaultStableInFlightMax
+	}
+	if cfg.StableModelHardCap <= 0 {
+		cfg.StableModelHardCap = DefaultStableHardCap
+	}
+	if cfg.StableModelInFlightMin < DefaultStableInFlightMin {
+		addErr("stable_model_inflight_min=%d must be >= %d", cfg.StableModelInFlightMin, DefaultStableInFlightMin)
+	}
+	if cfg.StableModelInFlightMax > DefaultStableInFlightMax {
+		addErr("stable_model_inflight_max=%d exceeds max %d", cfg.StableModelInFlightMax, DefaultStableInFlightMax)
+	}
+	if cfg.StableModelInFlightMax < cfg.StableModelInFlightMin {
+		addErr("stable_model_inflight_max=%d must be >= stable_model_inflight_min=%d", cfg.StableModelInFlightMax, cfg.StableModelInFlightMin)
+	}
+	if cfg.StableModelHardCap > DefaultStableHardCap {
+		addErr("stable_model_hard_cap=%d exceeds hard cap %d", cfg.StableModelHardCap, DefaultStableHardCap)
+	}
+	if cfg.StableModelHardCap < cfg.StableModelInFlightMax {
+		addErr("stable_model_hard_cap=%d must be >= stable_model_inflight_max=%d", cfg.StableModelHardCap, cfg.StableModelInFlightMax)
+	}
 	if len(cfg.Channels) == 0 {
 		addErr("channels must not be empty")
 	}
@@ -199,9 +324,8 @@ func validateAndNormalize(cfg *Config) ([]string, error) {
 		if ch.SessionID == "" {
 			ch.SessionID = DefaultSessionID
 		}
-		if ch.ID == "DS" && !ch.Paid && i == 0 {
-			// keep explicit default intent; DS is the paid channel unless config
-			// explicitly constructs a different channel set.
+		if ch.ID == TempModelID {
+			ch.Placeholder = true
 		}
 		if ch.BaseURL == "" {
 			addErr("channel %s: base_url required", ch.ID)
@@ -209,8 +333,8 @@ func validateAndNormalize(cfg *Config) ([]string, error) {
 		if ch.Model == "" {
 			addErr("channel %s: model required", ch.ID)
 		}
-		if IsForbiddenModel(ch.Model) || IsForbiddenModel(ch.CanonicalModelRef()) {
-			msg := fmt.Sprintf("FORBIDDEN model %s rejected in channel %s", ForbiddenModel, ch.ID)
+		if token, forbidden := forbiddenChannelToken(*ch); forbidden {
+			msg := fmt.Sprintf("FORBIDDEN model/identifier %s rejected in channel %s", token, ch.ID)
 			warnings = append(warnings, msg)
 			errs = append(errs, msg)
 		}
@@ -237,12 +361,12 @@ func validateAndNormalize(cfg *Config) ([]string, error) {
 			addErr("chain %s is empty", k)
 		}
 		for _, id := range chain {
-			if IsForbiddenModel(id) {
-				msg := fmt.Sprintf("FORBIDDEN model %s rejected in chain %s", ForbiddenModel, k)
+			if token, forbidden := forbiddenToken(id); forbidden {
+				msg := fmt.Sprintf("FORBIDDEN model/identifier %s rejected in chain %s", token, k)
 				warnings = append(warnings, msg)
 				errs = append(errs, msg)
 			}
-			if !seen[id] {
+			if !chainTokenKnown(cfg.Channels, seen, id) {
 				addErr("chain %s references unknown channel %q", k, id)
 			}
 		}
@@ -253,18 +377,83 @@ func validateAndNormalize(cfg *Config) ([]string, error) {
 	return warnings, nil
 }
 
-// IsForbiddenModel reports whether s names the forbidden 1214 model, with or
+// forbiddenToken reports whether s names a forbidden model/identifier family:
+// deepseek-v4.1-flash-1214, gpt family tokens, or apimoor. Provider names like
+// gptload are intentionally allowed; standalone gpt / gpt-* model tokens are not.
+func forbiddenToken(s string) (string, bool) {
+	raw := strings.TrimSpace(s)
+	if raw == "" {
+		return "", false
+	}
+	lower := strings.ToLower(raw)
+	if strings.Contains(lower, ForbiddenModel) {
+		return ForbiddenModel, true
+	}
+	if strings.Contains(lower, "apimoor") {
+		return "apimoor", true
+	}
+	for _, seg := range strings.FieldsFunc(lower, func(r rune) bool {
+		return r == '/' || r == ' ' || r == ',' || r == ':' || r == '@' || r == '\\'
+	}) {
+		if seg == "gpt" || strings.HasPrefix(seg, "gpt-") ||
+			strings.HasPrefix(seg, "gpt_") || strings.HasPrefix(seg, "gpt.") {
+			return "gpt", true
+		}
+	}
+	return "", false
+}
+
+// IsForbiddenModel reports whether s names a forbidden model family, with or
 // without a provider prefix. It is deliberately case-insensitive.
 func IsForbiddenModel(s string) bool {
-	s = strings.ToLower(strings.TrimSpace(s))
-	if s == "" {
+	_, ok := forbiddenToken(s)
+	return ok
+}
+
+func forbiddenChannelToken(ch Channel) (string, bool) {
+	for _, field := range []string{ch.ID, ch.Provider, ch.Model, ch.CanonicalModelRef()} {
+		if token, ok := forbiddenToken(field); ok {
+			return token, true
+		}
+	}
+	return "", false
+}
+
+// IsForbiddenChannel reports whether any channel identifier/binding field is in
+// a forbidden family. Such channels must never enter a chain or be probed.
+func IsForbiddenChannel(ch Channel) bool {
+	_, ok := forbiddenChannelToken(ch)
+	return ok
+}
+
+func channelMatchesChainToken(token string, ch Channel) bool {
+	tok := strings.ToLower(strings.TrimSpace(token))
+	tok = strings.TrimSuffix(tok, "系")
+	if tok == "" {
 		return false
 	}
-	if strings.Contains(s, ForbiddenModel) {
+	id := strings.ToLower(strings.TrimSpace(ch.ID))
+	prov := strings.ToLower(strings.TrimSpace(ch.Provider))
+	if id == tok || prov == tok {
 		return true
 	}
-	if i := strings.LastIndex(s, "/"); i >= 0 {
-		return strings.TrimSpace(s[i+1:]) == ForbiddenModel
+	for _, candidate := range []string{id, prov} {
+		if strings.HasPrefix(candidate, tok+"-") || strings.HasPrefix(candidate, tok+"/") ||
+			strings.HasPrefix(candidate, tok+"_") || strings.HasPrefix(candidate, tok+".") {
+			return true
+		}
+	}
+	return false
+}
+
+func chainTokenKnown(channels []Channel, seen map[string]bool, token string) bool {
+	if seen[token] {
+		return true
+	}
+	for _, ch := range channels {
+		if channelMatchesChainToken(token, ch) {
+			return true
+		}
 	}
 	return false
 }

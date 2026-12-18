@@ -30,6 +30,7 @@ const (
 	ClassTimeout      Classification = "timeout"
 	ClassMalformed    Classification = "malformed"
 	ClassNoData       Classification = "no_data"
+	ClassForbidden    Classification = "forbidden"
 )
 
 // CircuitState is the persisted per-channel breaker state.
@@ -46,6 +47,22 @@ const (
 	// ForbiddenModel must never enter the failover chain (code-level refusal,
 	// including when it appears in configuration).
 	ForbiddenModel = "deepseek-v4.1-flash-1214"
+
+	// StableModelID is the stable fallback variable channel. Its binding is
+	// owned by the user and is never rewritten by failover.
+	StableModelID         = "STABLE_MODEL"
+	DefaultStableProvider = "gptload"
+	DefaultStableModel    = "deepseek-v4.1-flash"
+	DefaultStableModelRef = "gptload/deepseek-v4.1-flash"
+
+	// TempModelID is the temporary placeholder variable. It only enters the
+	// transfer chain after observation PASS (quota 1); failures reset quota to 0.
+	TempModelID = "TEMP_MODEL"
+
+	// StableModel in-flight usage policy: min 1, max 2, hard cap 2.
+	DefaultStableInFlightMin = 1
+	DefaultStableInFlightMax = 2
+	DefaultStableHardCap     = 2
 
 	DefaultFreshness     = 5 * time.Minute
 	DefaultAuthCooldown  = 6 * time.Hour

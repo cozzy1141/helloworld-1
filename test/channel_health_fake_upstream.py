@@ -12,7 +12,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-MODES = {"ds": "ok", "subq": "ok", "temp": "ok"}
+MODES = {"stable": "ok", "subq": "ok", "temp": "ok", "openrouter": "ok", "gemini": "ok", "hy": "ok", "claude": "ok", "minimax": "ok"}
 LOCK = threading.Lock()
 
 
@@ -42,7 +42,7 @@ class Handler(BaseHTTPRequestHandler):
             q = parse_qs(u.query)
             key = (q.get("key") or [""])[0]
             mode = (q.get("mode") or [""])[0]
-            if key not in MODES or mode not in {"ok", "auth", "rate", "down", "slow"}:
+            if key not in MODES or mode not in {"ok", "auth", "payment", "rate", "down", "slow"}:
                 self._send(400, {"error": {"code": "BAD_CONTROL"}})
                 return
             with LOCK:
@@ -97,6 +97,10 @@ class Handler(BaseHTTPRequestHandler):
             # Echo the bearer token and a raw marker in the response body to
             # prove probe/state/events/report never persist response bodies.
             self._send(401, {"error": {"code": "API_KEY_DISABLED", "message": "RAW_BODY_LEAK_MARKER " + auth}})
+            return
+        if mode == "payment":
+            # 402 is a one-confirmation auth/payment failure like 401.
+            self._send(402, {"error": {"code": "PAYMENT_REQUIRED", "message": "RAW_BODY_LEAK_MARKER " + auth}})
             return
         if mode == "rate":
             self._send(429, {"error": {"code": "RATE_LIMITED", "message": "RAW_BODY_LEAK_MARKER"}})

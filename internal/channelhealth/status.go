@@ -30,6 +30,8 @@ type ChannelHealth struct {
 	ConsecutiveFailures int            `json:"consecutive_failures"`
 	LastError           string         `json:"last_error,omitempty"`
 	ConfigHash          string         `json:"config_hash,omitempty"`
+	ObservedPass        bool           `json:"observed_pass"`
+	Quota               int            `json:"quota"`
 	LastEventPath       string         `json:"last_event_path,omitempty"`
 }
 
@@ -53,6 +55,7 @@ type Status struct {
 	FreshnessTTLMS int64           `json:"freshness_ttl_ms"`
 	Channels       []ChannelHealth `json:"channels"`
 	NoDataChannels []string        `json:"no_data_channels"`
+	UsagePolicy    UsagePolicy     `json:"usage_policy"`
 	Summary        Summary         `json:"summary"`
 	Warnings       []string        `json:"warnings,omitempty"`
 	Errors         []string        `json:"errors,omitempty"`
@@ -94,6 +97,7 @@ func BuildStatus(cfg *Config, statePath string, opts StatusOptions) (Status, err
 		FreshnessTTLS:  int64(ttl / time.Second),
 		FreshnessTTLMS: ttl.Milliseconds(),
 		Channels:       make([]ChannelHealth, 0, len(cfg.Channels)),
+		UsagePolicy:    UsagePolicyFor(cfg),
 	}
 	if _, err := os.Stat(statePath); err != nil {
 		if os.IsNotExist(err) {
@@ -110,8 +114,19 @@ func BuildStatus(cfg *Config, statePath string, opts StatusOptions) (Status, err
 		ch := cfg.Channels[i]
 		entry := ChannelHealth{
 			ID: ch.ID, Provider: ch.Provider, Model: ch.CanonicalModelRef(),
-			Paid: ch.Paid || ch.ID == "DS", State: CircuitNoData,
+			Paid: ch.Paid || ch.ID == "DS" || ch.ID == StableModelID, State: CircuitNoData,
 			Classification: ClassNoData, ConsecutiveFailures: 0,
+		}
+		if IsForbiddenChannel(ch) {
+			entry.Classification = ClassForbidden
+			entry.Unavailable = "forbidden_model"
+			entry.LastError = "forbidden_model"
+			status.Channels = append(status.Channels, entry)
+			status.NoDataChannels = append(status.NoDataChannels, ch.ID)
+			status.Summary.Total++
+			status.Summary.NoData++
+			status.Summary.Unhealthy++
+			continue
 		}
 		if _, rerr := ResolveChannel(ch, lookup); rerr != nil {
 			entry.Unavailable = rerr.Error()
@@ -144,6 +159,8 @@ func BuildStatus(cfg *Config, statePath string, opts StatusOptions) (Status, err
 		entry.ConfigHash = cst.ConfigHash
 		entry.LastEventPath = cst.LastEventPath
 		entry.ConsecutiveFailures = cst.ConsecutiveFailures
+		entry.ObservedPass = cst.ObservedPass
+		entry.Quota = cst.Quota
 		if cst.ConfigHash != "" && cst.ConfigHash != hash {
 			entry.State = CircuitNoData
 			entry.Classification = ClassNoData
@@ -173,7 +190,10 @@ func BuildStatus(cfg *Config, statePath string, opts StatusOptions) (Status, err
 		if entry.Classification == "" {
 			entry.Classification = ClassNoData
 		}
-		entry.Healthy = entry.State == CircuitClosed && entry.Classification == ClassOK && entry.Fresh
+		entry.Healthy = entry.State == CircuitClosed && entry.Fresh &&
+			channelObservationReady(ch, cst) &&
+			(cst.Classification == ClassOK ||
+				(cst.ConsecutiveFailures > 0 && cst.ConsecutiveFailures < failureThreshold(cst.Classification) && cst.CooldownUntilMS == 0))
 		status.Channels = append(status.Channels, entry)
 		status.Summary.Total++
 		if entry.Healthy {
@@ -192,12 +212,23 @@ func BuildStatus(cfg *Config, statePath string, opts StatusOptions) (Status, err
 	return status, err
 }
 
+func channelObservationReady(ch Channel, cst *ChannelState) bool {
+	if !RequiresObservation(ch) {
+		return true
+	}
+	return cst != nil && cst.ObservedPass && cst.Quota > 0
+}
+
 // HealthyForDecision checks whether a channel's stored status can be used for
-// routing at time now: closed+ok+fresh+matching config hash and resolvable
+// routing at time now: observation gate for placeholders, transient failure
+// count below threshold, closed+fresh+matching config hash and resolvable
 // binding.
 func HealthyForDecision(ch Channel, cst *ChannelState, cfg *Config, now time.Time, lookup func(string) (string, bool)) (bool, string) {
 	if cst == nil || cst.LastProbeAtMS == 0 {
 		return false, "no_data"
+	}
+	if !channelObservationReady(ch, cst) {
+		return false, "placeholder_not_observed_quota_zero"
 	}
 	hash := ChannelConfigHash(ch, lookup)
 	if cst.ConfigHash != "" && cst.ConfigHash != hash {
@@ -214,8 +245,13 @@ func HealthyForDecision(ch Channel, cst *ChannelState, cfg *Config, now time.Tim
 	if age > ttl.Milliseconds() {
 		return false, "stale"
 	}
-	if cst.State != CircuitClosed || cst.Classification != ClassOK {
+	if cst.State != CircuitClosed {
 		return false, fmt.Sprintf("%s:%s", cst.State, cst.Classification)
+	}
+	if cst.Classification != ClassOK {
+		if !(cst.ConsecutiveFailures > 0 && cst.ConsecutiveFailures < failureThreshold(cst.Classification) && cst.CooldownUntilMS == 0) {
+			return false, fmt.Sprintf("%s:%s", cst.State, cst.Classification)
+		}
 	}
 	if _, err := ResolveChannel(ch, lookup); err != nil {
 		return false, "binding_unresolved"

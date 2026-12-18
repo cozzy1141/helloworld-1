@@ -45,18 +45,21 @@ func (o ProbeOptions) lookup() func(string) (string, bool) {
 // ProbeChannelResult is one channel's probe outcome in ProbeReport. It never
 // contains credential values or raw upstream response bodies.
 type ProbeChannelResult struct {
-	Channel         string         `json:"channel"`
-	Classification  Classification `json:"classification"`
-	State           CircuitState   `json:"state"`
-	HTTPStatus      int            `json:"http_status,omitempty"`
-	Code            string         `json:"code,omitempty"`
-	Stage           string         `json:"stage,omitempty"`
-	DurationMS      int64          `json:"duration_ms,omitempty"`
-	Requests        int            `json:"requests"`
-	Skipped         bool           `json:"skipped,omitempty"`
-	CooldownUntilMS int64          `json:"cooldown_until_ms,omitempty"`
-	CooldownUntil   string         `json:"cooldown_until,omitempty"`
-	EventPath       string         `json:"event_path,omitempty"`
+	Channel             string         `json:"channel"`
+	Classification      Classification `json:"classification"`
+	State               CircuitState   `json:"state"`
+	HTTPStatus          int            `json:"http_status,omitempty"`
+	Code                string         `json:"code,omitempty"`
+	Stage               string         `json:"stage,omitempty"`
+	DurationMS          int64          `json:"duration_ms,omitempty"`
+	Requests            int            `json:"requests"`
+	Skipped             bool           `json:"skipped,omitempty"`
+	CooldownUntilMS     int64          `json:"cooldown_until_ms,omitempty"`
+	CooldownUntil       string         `json:"cooldown_until,omitempty"`
+	ConsecutiveFailures int            `json:"consecutive_failures,omitempty"`
+	ObservedPass        bool           `json:"observed_pass"`
+	Quota               int            `json:"quota"`
+	EventPath           string         `json:"event_path,omitempty"`
 }
 
 // ProbeReport is the JSON output of `bridge channel-health probe`.
@@ -119,6 +122,16 @@ func ProbeAll(cfg *Config, statePath string, opts ProbeOptions) (ProbeReport, er
 		for i := range cfg.Channels {
 			ch := cfg.Channels[i]
 			result := ProbeChannelResult{Channel: ch.ID, State: CircuitNoData, Requests: 0}
+			if IsForbiddenChannel(ch) {
+				token, _ := forbiddenChannelToken(ch)
+				result.Classification = ClassForbidden
+				result.Code = "forbidden_model"
+				result.Stage = "policy"
+				result.Skipped = true
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("channel %s forbidden identifier %s skipped; never probed", ch.ID, token))
+				rep.Results = append(rep.Results, result)
+				continue
+			}
 			hash := ChannelConfigHash(ch, lookup)
 			cst := st.Channels[ch.ID]
 			prevState := CircuitClosed
@@ -135,6 +148,8 @@ func ProbeAll(cfg *Config, statePath string, opts ProbeOptions) (ProbeReport, er
 				cst.State = CircuitHalfOpen
 				cst.CooldownUntilMS = 0
 				cst.ConsecutiveFailures = 0
+				cst.ObservedPass = false
+				cst.Quota = 0
 				cst.LastTransitionAtMS = nowMs
 				evPath, evErr := WriteTransitionEvent(inboxRoot, laneID, transitionEventFor(cfg, laneID, opts, now, ch.ID, ClassAuthDisabled, old, CircuitHalfOpen, 0, "config_changed"))
 				if evErr != nil {
@@ -153,6 +168,9 @@ func ProbeAll(cfg *Config, statePath string, opts ProbeOptions) (ProbeReport, er
 				result.Skipped = true
 				result.CooldownUntilMS = cst.CooldownUntilMS
 				result.CooldownUntil = msToISO(cst.CooldownUntilMS)
+				result.ConsecutiveFailures = cst.ConsecutiveFailures
+				result.ObservedPass = cst.ObservedPass
+				result.Quota = cst.Quota
 				rep.Results = append(rep.Results, result)
 				continue
 			}
@@ -181,6 +199,11 @@ func ProbeAll(cfg *Config, statePath string, opts ProbeOptions) (ProbeReport, er
 			if rerr != nil {
 				// Missing/unbound credential or binding is no_data, not an
 				// upstream failure; do not trip the breaker.
+				if RequiresObservation(ch) && (cst.ObservedPass || cst.Quota != 0) {
+					cst.ObservedPass = false
+					cst.Quota = 0
+					dirty = true
+				}
 				result.State = cst.State
 				if result.State == "" {
 					result.State = CircuitNoData
@@ -190,6 +213,9 @@ func ProbeAll(cfg *Config, statePath string, opts ProbeOptions) (ProbeReport, er
 				result.Stage = "resolve"
 				result.CooldownUntilMS = cst.CooldownUntilMS
 				result.CooldownUntil = msToISO(cst.CooldownUntilMS)
+				result.ConsecutiveFailures = cst.ConsecutiveFailures
+				result.ObservedPass = false
+				result.Quota = 0
 				rep.Results = append(rep.Results, result)
 				continue
 			}
@@ -216,6 +242,8 @@ func ProbeAll(cfg *Config, statePath string, opts ProbeOptions) (ProbeReport, er
 					LastProbeAtMS:       nowMs,
 					LastOKAtMS:          nowMs,
 					ConfigHash:          hash,
+					ObservedPass:        true,
+					Quota:               1,
 					LastTransitionAtMS:  cst.LastTransitionAtMS,
 					LastEventPath:       lastEvent,
 				}
@@ -231,37 +259,65 @@ func ProbeAll(cfg *Config, statePath string, opts ProbeOptions) (ProbeReport, er
 				result.State = CircuitClosed
 				result.CooldownUntilMS = 0
 				result.CooldownUntil = ""
+				result.ConsecutiveFailures = 0
+				result.ObservedPass = true
+				result.Quota = 1
 			} else {
 				failures := cst.ConsecutiveFailures + 1
-				var cooldown time.Duration
-				if outcome.Classification == ClassAuthDisabled {
-					sec := cfg.AuthCooldownS
-					if sec <= 0 {
-						sec = int64(DefaultAuthCooldown / time.Second)
+				threshold := failureThreshold(outcome.Classification)
+				if outcome.Classification != ClassAuthDisabled && failures < threshold && fromState != CircuitHalfOpen {
+					// Single transient: only count; stay closed, no transfer.
+					*cst = ChannelState{
+						ID:                  ch.ID,
+						State:               CircuitClosed,
+						Classification:      outcome.Classification,
+						ConsecutiveFailures: failures,
+						LastProbeAtMS:       nowMs,
+						LastOKAtMS:          cst.LastOKAtMS,
+						LastError:           outcome.Code,
+						ConfigHash:          hash,
+						ObservedPass:        false,
+						Quota:               0,
+						LastTransitionAtMS:  cst.LastTransitionAtMS,
+						LastEventPath:       cst.LastEventPath,
 					}
-					cooldown = time.Duration(sec) * time.Second
+					result.State = CircuitClosed
+					result.CooldownUntilMS = 0
+					result.CooldownUntil = ""
+					result.ConsecutiveFailures = failures
+					result.ObservedPass = false
+					result.Quota = 0
 				} else {
-					base := time.Duration(cfg.ShortCooldownS) * time.Second
-					max := time.Duration(cfg.MaxCooldownS) * time.Second
-					cooldown = shortCooldown(base, max, failures)
-				}
-				until := nowMs + cooldown.Milliseconds()
-				wasState := fromState
-				lastEvent := cst.LastEventPath
-				*cst = ChannelState{
-					ID:                  ch.ID,
-					State:               CircuitOpen,
-					Classification:      outcome.Classification,
-					ConsecutiveFailures: failures,
-					LastProbeAtMS:       nowMs,
-					LastOKAtMS:          cst.LastOKAtMS,
-					CooldownUntilMS:     until,
-					LastError:           outcome.Code,
-					ConfigHash:          hash,
-					LastTransitionAtMS:  nowMs,
-					LastEventPath:       lastEvent,
-				}
-				if wasState != CircuitOpen || outcome.Classification != ClassAuthDisabled {
+					var cooldown time.Duration
+					if outcome.Classification == ClassAuthDisabled {
+						sec := cfg.AuthCooldownS
+						if sec <= 0 {
+							sec = int64(DefaultAuthCooldown / time.Second)
+						}
+						cooldown = time.Duration(sec) * time.Second
+					} else {
+						base := time.Duration(cfg.ShortCooldownS) * time.Second
+						max := time.Duration(cfg.MaxCooldownS) * time.Second
+						cooldown = shortCooldown(base, max, failures)
+					}
+					until := nowMs + cooldown.Milliseconds()
+					wasState := fromState
+					lastEvent := cst.LastEventPath
+					*cst = ChannelState{
+						ID:                  ch.ID,
+						State:               CircuitOpen,
+						Classification:      outcome.Classification,
+						ConsecutiveFailures: failures,
+						LastProbeAtMS:       nowMs,
+						LastOKAtMS:          cst.LastOKAtMS,
+						CooldownUntilMS:     until,
+						LastError:           outcome.Code,
+						ConfigHash:          hash,
+						ObservedPass:        false,
+						Quota:               0,
+						LastTransitionAtMS:  nowMs,
+						LastEventPath:       lastEvent,
+					}
 					evPath, evErr := WriteTransitionEvent(inboxRoot, laneID, transitionEventFor(cfg, laneID, opts, now, ch.ID, outcome.Classification, wasState, CircuitOpen, until, "probe_failed"))
 					if evErr != nil {
 						rep.Warnings = append(rep.Warnings, fmt.Sprintf("channel %s inbox event failed: %v", ch.ID, evErr))
@@ -269,10 +325,13 @@ func ProbeAll(cfg *Config, statePath string, opts ProbeOptions) (ProbeReport, er
 						cst.LastEventPath = evPath
 						result.EventPath = evPath
 					}
+					result.State = CircuitOpen
+					result.CooldownUntilMS = until
+					result.CooldownUntil = msToISO(until)
+					result.ConsecutiveFailures = failures
+					result.ObservedPass = false
+					result.Quota = 0
 				}
-				result.State = CircuitOpen
-				result.CooldownUntilMS = until
-				result.CooldownUntil = msToISO(until)
 			}
 			dirty = true
 			rep.Results = append(rep.Results, result)
@@ -315,6 +374,22 @@ func transitionEventFor(cfg *Config, laneID string, opts ProbeOptions, now time.
 		CooldownUntilMS: cooldownUntilMS,
 		Reason:          reason,
 	}
+}
+
+// RequiresObservation reports whether a channel needs observation PASS/quota
+// before entering a transfer chain (TEMP_MODEL placeholder semantics).
+func RequiresObservation(ch Channel) bool {
+	return ch.ID == TempModelID || ch.Placeholder
+}
+
+// failureThreshold returns the consecutive failure count needed to open/transfer.
+// 401/402-class auth failures need one confirmation; 429/503 and other transient
+// failures need two consecutive probes; a success clears the count.
+func failureThreshold(c Classification) int {
+	if c == ClassAuthDisabled {
+		return 1
+	}
+	return 2
 }
 
 // ProbeOutcome is the internal normalized result of the chat+tool probe pair.
@@ -469,10 +544,15 @@ func doProbeRequest(parent context.Context, rc ResolvedChannel, tool bool, timeo
 	code := extractErrorCode(body)
 	lowerBody := strings.ToLower(string(body))
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden ||
-		strings.Contains(lowerBody, "api_key_disabled") {
+		resp.StatusCode == http.StatusPaymentRequired ||
+		strings.Contains(lowerBody, "api_key_disabled") || strings.Contains(lowerBody, "payment_required") {
 		out.Classification = ClassAuthDisabled
 		if code == "" {
-			code = fmt.Sprintf("http_%d", resp.StatusCode)
+			if resp.StatusCode == http.StatusPaymentRequired {
+				code = "PAYMENT_REQUIRED"
+			} else {
+				code = fmt.Sprintf("http_%d", resp.StatusCode)
+			}
 		}
 		out.Code = code
 		return out

@@ -23,6 +23,8 @@ type ChannelState struct {
 	CooldownUntilMS     int64          `json:"cooldown_until_ms,omitempty"`
 	LastError           string         `json:"last_error,omitempty"`
 	ConfigHash          string         `json:"config_hash,omitempty"`
+	ObservedPass        bool           `json:"observed_pass"`
+	Quota               int            `json:"quota"`
 	LastTransitionAtMS  int64          `json:"last_transition_at_ms,omitempty"`
 	LastEventPath       string         `json:"last_event_path,omitempty"`
 }
