@@ -160,7 +160,7 @@ def test_lead_trigger_is_configurable_via_accounts_file(tmp_path):
 
 def test_expiry_override_waits_for_coverage_deadline(tmp_path):
     """相位修复：expiry_override 不再提前放行——deadline 前按相位等，deadline
-    时刻才破相位（4h 只是那时的硬底）；满 4h 本身不再是放行时刻。
+    时刻才破相位（30min 只是那时的硬底）；满 30min 本身不再是放行时刻。
 
     2 槽账号相位 8.5h、queue_est 回落默认 5h：deadline =
     drain(T0+11h) - 5h - margin 1h = T0+5h。修复前 T0+1800 就会以
@@ -173,8 +173,8 @@ def test_expiry_override_waits_for_coverage_deadline(tmp_path):
     anchor = rec["drain_at"]
     deadline = anchor - kl.DEFAULT_STAGGER_QUEUE_EST_S - kl.DEFAULT_SUCCESSOR_LEAD_MARGIN_S
     assert deadline == int(T0 + 5 * 3600)
-    assert kl.DEFAULT_STAGGER_MIN_PUSH_GAP_S == kl.DEFAULT_STAGGER_MIN_INTERVAL_S == 14400
-    # deadline 前均不得破相位（phase_pace 等 deadline）。
+    assert kl.DEFAULT_STAGGER_MIN_PUSH_GAP_S == 1800
+    # T0+600 / T0+1800：30min 已满或未满都不得破相位（phase_pace 等 deadline）。
     for now in (T0 + 600, T0 + 1800, deadline - 60):
         allowed, gate = ctrl._stagger_gate(
             acct, 1, now, ctrl.store.all(), expiry_override=anchor
@@ -191,7 +191,7 @@ def test_expiry_override_waits_for_coverage_deadline(tmp_path):
 
 
 def test_min_push_gap_waits_and_stamps_state(tmp_path):
-    """lead 窗口与别的 push 撞在同一 4h 内：gate 挡住并留审计，到点立刻推。"""
+    """lead 窗口与别的 push 撞在同一 30min 内：gate 挡住并留审计，到点立刻推。"""
     acct = base.make_account(tmp_path, max_concurrent=3)
     ctrl, api, _ = base.make_ctrl(tmp_path, [acct])
     ctrl.cfg.provisioning = False
@@ -204,23 +204,19 @@ def test_min_push_gap_waits_and_stamps_state(tmp_path):
     api.statuses[other["ref"]] = "queued"
     pushes = len(api.pushed)
     ctrl.reconcile(now=trigger_at)
-    assert len(api.pushed) == pushes, "4h 内不得连推（即使 lead 窗口已到）"
+    assert len(api.pushed) == pushes, "30min 内不得连推（即使 lead 窗口已到）"
     row = ctrl.store.get(pred["id"])
     assert row["lead_successor_stagger_reason"] == "min_push_gap"
-    assert row["lead_successor_stagger_next_at"] == int(
-        trigger_at - 600 + kl.DEFAULT_STAGGER_MIN_PUSH_GAP_S
-    )
-    assert row["lead_successor_gap_wait_s"] == int(
-        kl.DEFAULT_STAGGER_MIN_PUSH_GAP_S - 600
-    )
+    assert row["lead_successor_stagger_next_at"] == int(trigger_at - 600 + 1800)
+    assert row["lead_successor_gap_wait_s"] == 1200
     waited = [
         r
         for r in ctrl.snapshot(now=trigger_at)["leases"]
         if r["id"] == pred["id"]
     ][0]
     assert waited["stagger_wait_reason"] == "min_push_gap"
-    # 满 4h（且已过覆盖 deadline）：放行。
-    ctrl.reconcile(now=trigger_at - 600 + kl.DEFAULT_STAGGER_MIN_PUSH_GAP_S + 1)
+    # 满 30min：立刻放行（不额外等一个相位）。
+    ctrl.reconcile(now=trigger_at + 1201)
     assert len(api.pushed) == pushes + 1
     assert ctrl.store.get(pred["id"])["lead_successor_ref"]
 
@@ -322,7 +318,7 @@ def test_batch_20261215_timeline_successors_spaced_by_phase_interval(
     started = T0  # 08:17
     drain_at = int(started + 11 * 3600)  # 19:17
     phase_s = kl.stagger_interval_s(5, kl.SESSION_MAX_S, queue_s)
-    assert phase_s == kl.DEFAULT_STAGGER_MIN_INTERVAL_S == 4 * 3600
+    assert phase_s == 3 * 3600
     acct = base.make_account(tmp_path, max_concurrent=5, max_starts_per_day=40)
     clock = [started]
     ctrl, api, _ = base.make_ctrl(
@@ -357,39 +353,33 @@ def test_batch_20261215_timeline_successors_spaced_by_phase_interval(
                 r["ref"] for r in predecessors
             }:
                 push_times[spec.ref] = t
-        t += 600
+        t += 60
     new_pushes = sorted(push_times.items(), key=lambda kv: kv[1])
-    # PLAN 4h shaping 下，5 槽同步波在 drain 前最多交班 3 个（0/4/8h），
-    # 其余 2 个槽按正常 drain 离场；关键回归是“不得再出现 <4h 的连推”。
-    assert len(new_pushes) >= 3, f"4h shaping 下应至少交班 3 个，实际 {len(new_pushes)}"
+    assert len(new_pushes) == 5, f"应恰好 5 个 successor，实际 {len(new_pushes)}"
     push_ts = [at for _ref, at in new_pushes]
     gaps = [b - a for a, b in zip(push_ts, push_ts[1:], strict=False)]
-    assert gaps and min(gaps) >= kl.DEFAULT_STAGGER_MIN_PUSH_GAP_S, f"pushed stagger 不足 4h: {gaps}"
+    assert gaps and min(gaps) >= 1800, f"pushed stagger 不足 30min: {gaps}"
     short_gaps = [g for g in gaps if g < phase_s * 0.9]
-    assert len(short_gaps) == 0, f"同步波仍在以短间隔连推: gaps={gaps}"
-    assert max(push_ts) - min(push_ts) >= (len(push_ts) - 1) * phase_s * 0.9, gaps
+    assert len(short_gaps) <= 1, f"同步波仍在以短间隔连推: gaps={gaps}"
+    assert max(push_ts) - min(push_ts) >= 3 * phase_s * 0.9, gaps
     # 阶梯触发点 drain-lead-4*phase 落在种子起点之前，故首推被夹在第一个 tick，
     # 但必须远早于单槽窗口 drain-5.2h（这里首推在 run_start=T0+10min）。
     assert push_ts[0] <= drain_at - kl.SUCCESSOR_LEAD_MIN_S, push_ts
     assert online_min >= 1, "同步波修复后全程不得出现 active=0"
     started_ts = [at + queue_s for at in push_ts]
-    assert len(set(started_ts)) == len(new_pushes)
+    assert len(set(started_ts)) == 5
     expiries = [int(s_ + ctrl.cfg.session_max_s) for s_ in started_ts]
-    assert len(set(expiries)) == len(new_pushes)
+    assert len(set(expiries)) == 5
     rows = ctrl.store.all()
     linked = []
     for pred in predecessors:
         row = next(r for r in rows if r["id"] == pred["id"])
-        if row.get("lead_handover_at"):
-            assert row["reclaim_reason"] == "lead_handover_drain"
-            assert row["status"] == kl.LEASE_STOPPED
-            assert row["successor_needed"] is False
-            linked.append(row["lead_successor_ref"])
-        else:
-            # 4h shaping 下未及交班的槽只能正常 drain 离场，不能凭空消失。
-            assert row["status"] == kl.LEASE_STOPPED
-    assert 1 <= len(linked) <= len(new_pushes)
-    assert len(set(linked)) == len(linked)
+        assert row["lead_handover_at"] > 0, "票满必须靠提前离场腾票（lead_handover_at）"
+        assert row["reclaim_reason"] == "lead_handover_drain"
+        assert row["status"] == kl.LEASE_STOPPED
+        assert row["successor_needed"] is False
+        linked.append(row["lead_successor_ref"])
+    assert len(set(linked)) == 5
     first_row = next(r for r in rows if r["id"] == predecessors[0]["id"])
     assert first_row["lead_wave_slots"] == 5
     assert first_row["lead_wave_interval_s"] == int(phase_s)
@@ -464,16 +454,13 @@ def test_sim_proactive_reclaim_steady_state_keeps_coverage_with_stagger():
         result,
         start=t0 + 12 * 3600,
         end=t0 + 36 * 3600,
-        min_online=2,
+        min_online=3,
         expected_interval_s=phase_s,
         interval_tolerance=0.05,
         slots=slots,
         tick_s=tick_s,
     )
     assert summary["ticks_with_batch_push"] == 0, summary
-    assert summary["min_push_gap_s"] >= kl.DEFAULT_STAGGER_MIN_PUSH_GAP_S, summary
+    assert summary["min_push_gap_s"] >= 1800, summary
     assert summary["min_push_gap_s"] >= phase_s * 0.95, summary
-    # proactive_reclaim 在 drain_at=11h 提前离场；4h shaping 下稳态在线上限
-    # 11h/4h=2.75（phase 对齐无波动时最低 2），PLAN 的在线目标 3 对应默认
-    # proactive_reclaim=False / 12h 全生命周期（见 test_kaggle_stagger_sim.py）。
-    assert summary["online_min"] >= 2, summary
+    assert summary["online_min"] >= 3, summary
