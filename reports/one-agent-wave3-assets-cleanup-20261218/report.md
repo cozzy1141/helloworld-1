@@ -47,7 +47,7 @@ current_missing [] rollback_missing []
 | 两套共享 | 6 | 保留 | `wave3-app-openai-prompt-cache-BmLgioFH.js`、`wave3-app-openrouter-cost-Dn0t07DV.js`、`wave3-app-openrouter-finish-reason-B-VQjVdQ.js`、`wave3-app-portable-BmMaWIJD.js`、`wave3-app-quickjs-DxHHhBGO.wasm`、`wave3-app-sanitize-unicode-cmozpu7l.js` |
 | **删除** | **0** | — | 无 `outside_union` 文件 |
 
-原始闭包集合的完整清单见随本报告保存的复核输出；现行闭包 25：
+现行闭包 25：
 
 `wave3-app-CHuEiZOY.js`、`wave3-app-adapters-BTV-sEcx.js`、`wave3-app-anthropic-messages-rfWHXdxR.js`、`wave3-app-classifier-shared-Bpv3TTgi.js`、`wave3-app-github-copilot-headers-Ben9Z35M.js`、`wave3-app-google-generative-ai-D72ixob0.js`、`wave3-app-json-request-D_tBk58d.js`、`wave3-app-node.browser-7uSrLbFX.js`、`wave3-app-node.browser-BMC7zY8I.js`、`wave3-app-openai-completions-Cf9qDHwM.js`、`wave3-app-openai-decisions-BXX3L_7G.js`、`wave3-app-openai-prompt-cache-BmLgioFH.js`、`wave3-app-openai-responses-ptSGG9Fk.js`、`wave3-app-openrouter-chat-images-Cvcyzf8q.js`、`wave3-app-openrouter-cost-Dn0t07DV.js`、`wave3-app-openrouter-finish-reason-B-VQjVdQ.js`、`wave3-app-openrouter-images-DcnZEvHS.js`、`wave3-app-openrouter-images-shared-CmCxnGZ9.js`、`wave3-app-opfs-Ci6MTopw.js`、`wave3-app-portable-BmMaWIJD.js`、`wave3-app-provider-retry-eXWrC6JW.js`、`wave3-app-quickjs-DxHHhBGO.wasm`、`wave3-app-sanitize-unicode-cmozpu7l.js`、`wave3-app-transform-messages-BKwnK_AI.js`、`wave3-app-typesafe-system-one-xQmVOrUI.js`
 
@@ -91,6 +91,7 @@ $ sha256sum /tmp/lane-nup-20261218/build/assets/wave3-app-DqWKKpuX.js
 |---|---|---|
 | 类型检查 | `npm run typecheck:app` | RC=0，无错误输出 |
 | 构建入口选择回归 | `OUT=/tmp/lane-nup-20261218/build-entry-tests bash tests/run_oa_wave3_build_entry_selection_20261215.sh` | RC=0；`# tests 4` / `# pass 4` / `# fail 0` |
+| 全量 Wave3 套件 | `OUT=/tmp/lane-nup-20261218/full-build bash tests/run_oa_wave3_full_suite.sh` | 无失败（RC=0）；`# tests 688` / `# pass 687` / `# fail 0` / `# skipped 1` |
 
 ## 6. 冒烟
 
@@ -109,4 +110,4 @@ $ sha256sum /tmp/lane-nup-20261218/build/assets/wave3-app-DqWKKpuX.js
 
 ## 8. 结算
 
-`ONE-AGENT-WAVE3-ASSETS-CLEANUP-DONE | fix/one-agent-wave3-assets-cleanup-20261218@最终远端头（推送后 ls-remote 复核） | 删除 0：wave3 44 = 现行闭包 25 + 回滚独有 19 + 共享 6，outside_union=[] | 保留 index-*.js 42（CI/回测 fixture）+ index css 1 + 运行时资产 | 测试: typecheck rc0; build-entry 4/4 | 冒烟: 真构建 rc0 (新入口 DqWKKpuX sha 4adcfb…8f56); http.server 真取 index 200 + live bundle 200 (CHuEiZOY sha 46237a…6629) + 现行闭包 25/25 + 回滚闭包 25/25 全 200; 删前删后 manifest 44/44 identical | 新问题: 无阻断（观察: committed bundle 落后源码、发布仍会累积闭包）`
+`ONE-AGENT-WAVE3-ASSETS-CLEANUP-DONE | fix/one-agent-wave3-assets-cleanup-20261218@最终远端头（推送后 ls-remote 复核） | 删除 0：wave3 44 = 现行闭包 25 + 回滚独有 19 + 共享 6，outside_union=[] | 保留 index-*.js 42（CI/回测 fixture）+ index css 1 + 运行时资产 | 测试: typecheck rc0; build-entry 4/4; full suite 688 tests/687 pass/0 fail/1 skip | 冒烟: 真构建 rc0 (新入口 DqWKKpuX sha 4adcfb…8f56); http.server 真取 index 200 + live bundle 200 (CHuEiZOY sha 46237a…6629) + 现行闭包 25/25 + 回滚闭包 25/25 全 200; 删前删后 manifest 44/44 identical | 新问题: 无阻断（观察: committed bundle 落后源码、发布仍会累积闭包）`
