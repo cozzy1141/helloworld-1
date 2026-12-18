@@ -10,9 +10,11 @@
    前代尚未进入 lead 窗口（remaining > lead），ensure_pool 仍以“本相位内会
    进窗口”为由返回 lead_reserved，空槽补不进去。
 
-本脚本在修复前必须失败（退出码 1），修复后全部检查通过（退出码 0）。
-默认运行参数校验 + lead_reserved 场景 + 72h 仿真（tick=1800s，约 10s CPU）；
-``--quick`` 跳过仿真，供快速回归/单测使用。
+2026-12-18 二次裁定（KAGGLE-SHAPING-PUSHGAP）：生产提交硬底改为 4h
+（滚动 4h 内 <=1 台提交），不再要求硬底 <= 11h/3；以 72h 真 reconcile 仿真
+验收 min online>=3、空窗 0、同 tick 替换<=1、滚动 4h 提交<=1。lead_reserved
+饥饿检查保留。默认参数校验 + 72h 仿真（tick=1800s，约 10s CPU）；``--quick``
+跳过仿真，供快速回归/单测使用。
 """
 
 from __future__ import annotations
@@ -74,10 +76,10 @@ def param_failures() -> list[str]:
             )
         )
     min_gap = int(getattr(kl, "DEFAULT_STAGGER_MIN_PUSH_GAP_S", 0) or 0)
-    if min_gap > max_interval_s + 1e-6:
+    if min_gap != 4 * 3600:
         failures.append(
-            "min_push_gap_conflict: %ss > DRAIN_AT_S/online_target=%.0fs"
-            % (min_gap, max_interval_s)
+            "push_gap_contract: DEFAULT_STAGGER_MIN_PUSH_GAP_S=%ss (expected 14400s / 4h)"
+            % min_gap
         )
     # 2 槽接班管线：lead 必须盖住 queue（后继在前代 drain 前可用），且同时在途
     # 的 successor 数 ceil(lead/interval) 不超过 2 槽。
@@ -96,6 +98,8 @@ def param_failures() -> list[str]:
         failures.append("accounts.json successor_lead_s != 5.2h")
     if int(lease.get("successor_lead_min_s", 0) or 0) != PLAN_LEAD_S:
         failures.append("accounts.json successor_lead_min_s != 5.2h")
+    if int(lease.get("stagger_min_push_gap_s", 0) or 0) != 4 * 3600:
+        failures.append("accounts.json stagger_min_push_gap_s != 4h")
     enabled = [a for a in acct_cfg.get("accounts", []) if a.get("enabled")]
     if not enabled or any(int(a.get("max_concurrent", 0)) != PLAN_MAX_CONCURRENT for a in enabled):
         failures.append("accounts.json enabled account max_concurrent != 5")
@@ -183,6 +187,16 @@ def simulate_contract(hours: float = 72.0, tick_s: float = 1800.0) -> list[str]:
                 kl.DEFAULT_STAGGER_MIN_PUSH_GAP_S,
             )
         )
+    if not summary["checks"]["submit_at_most_one_per_4h"]["ok"]:
+        failures.append(
+            "sim_rolling_4h_submissions: max=%s > 1"
+            % summary.get("max_pushes_in_rolling_4h")
+        )
+    if not summary["checks"]["same_tick_replacement_at_most_one"]["ok"]:
+        failures.append(
+            "sim_same_tick_replacement: max=%s > 1"
+            % summary.get("max_same_tick_slot_replacements")
+        )
     if not summary["checks"]["phase_cycle"]["ok"]:
         failures.append(
             "sim_phase_cycle: cycles=%s expected=%.2fh"
@@ -230,7 +244,8 @@ def main(argv: list[str] | None = None) -> int:
     print("FAIL_TO_PASS shaping contract: PASS")
     print(
         " - lead=5.2h, online_target=3, successor_slots=2, max_concurrent=5, "
-        "phase_interval<=DRAIN_AT_S/3, 5 slots resident, min_online>=3"
+        "push_gap=4h (rolling 4h<=1), same-tick replacement<=1, "
+        "5 slots resident, min_online>=3, zero-gap=0"
     )
     return 0
 

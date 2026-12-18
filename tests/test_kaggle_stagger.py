@@ -31,8 +31,13 @@ QUEUE_EST_S = 5 * 3600
 
 
 def interval_for(slots: int) -> float:
-    """(session_max + queue_est) / slots —— 与生产默认口径一致。"""
+    """(session_max + queue_est) / slots —— 相位审计口径（非有效提交间隔）。"""
     return kl.stagger_interval_s(slots, 12 * 3600, QUEUE_EST_S)
+
+
+def effective_interval_for(slots: int) -> float:
+    """生产有效提交间隔 = max(相位, 4h push_gap 硬底)。"""
+    return max(interval_for(slots), float(kl.DEFAULT_STAGGER_MIN_PUSH_GAP_S))
 
 
 # ── 1. 相位节流 ─────────────────────────────────────────────────────────
@@ -42,8 +47,9 @@ def test_pool_fills_at_most_one_slot_per_phase(tmp_path):
     """5 槽全空：同 tick 只提交 1 个，其余按相位逐个补（旧行为是同 tick 5 个）。"""
     acct = base.make_account(tmp_path, max_concurrent=5)
     ctrl, api, _ = base.make_ctrl(tmp_path, [acct])
-    iv = interval_for(5)
-    assert iv == 12240  # (12h + 5h) / 5
+    assert interval_for(5) == 12240  # (12h + 5h) / 5 相位
+    iv = effective_interval_for(5)
+    assert iv == 4 * 3600  # 2026-12-18 生产硬底 max(相位, 4h)
 
     assert ctrl._ensure_pool(T0) == 1, "冷启动第一次提交"
     assert len(api.pushed) == 1
@@ -71,8 +77,10 @@ def test_phase_gate_reports_reason_and_slot_phase(tmp_path):
     assert not allowed
     assert gate["reason"] == "phase_pace"
     assert gate["slot"] == 4
-    assert gate["phase_s"] == int(4 * interval_for(5)), "槽位相位 = slot * interval"
-    assert gate["next_allowed_at"] == int(T0 + interval_for(5))
+    assert gate["phase_s"] == int(4 * effective_interval_for(5)), (
+        "槽位相位 = slot * max(phase, push_gap)"
+    )
+    assert gate["next_allowed_at"] == int(T0 + effective_interval_for(5))
     assert gate["empty_slots"] == 4
 
 
@@ -91,8 +99,8 @@ def test_successor_pushes_are_phase_throttled(tmp_path):
     ctrl, api, _ = base.make_ctrl(tmp_path, [acct])
     ctrl.cfg.provisioning = False  # 只测 successor 路径，避免 _ensure_pool 掺和
     recs = [base._active_lease_in_slot(ctrl, slot) for slot in range(5)]
-    iv = interval_for(5)
-    now = T0 + iv + 60  # 已过一个相位：允许提交
+    iv = effective_interval_for(5)
+    now = T0 + iv + 60  # 已过一个有效提交间隔：允许提交
     ctrl._retire(ctrl.store.get(recs[3]["id"]), "drained", now, lost=False)
     ctrl._retire(ctrl.store.get(recs[4]["id"]), "drained", now, lost=False)
     pushes = len(api.pushed)
@@ -360,10 +368,12 @@ def test_snapshot_exposes_stagger_plan(tmp_path):
     assert plan["interval_s"] == int(interval_for(5))
     assert plan["cycle_s"] == int(12 * 3600 + QUEUE_EST_S)
     assert plan["queue_est"]["source"] == "default"
-    assert plan["slot_phase_s"] == [0, 12240, 24480, 36720, 48960]
+    eff = int(effective_interval_for(5))
+    assert plan["effective_interval_s"] == eff
+    assert plan["slot_phase_s"] == [0, eff, 2 * eff, 3 * eff, 4 * eff]
     assert plan["push_allowed"] is False
     assert plan["gate_reason"] == "phase_pace"
-    assert plan["next_push_at"] == int(T0 + interval_for(5))
+    assert plan["next_push_at"] == int(T0 + eff)
     rows = [r for r in snap["leases"] if r["status"] == kl.LEASE_STARTING]
     assert rows and rows[0]["pushed_at"] == int(T0), "快照暴露提交时刻，供扫描核验相位"
 

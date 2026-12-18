@@ -124,15 +124,19 @@ DEFAULT_SUCCESSOR_LEAD_ALERT_HORIZON_S = SUCCESSOR_LEAD_MIN_S
 #: 且该槽**无会话**时生效（健康租约默认不回收的语义不变：proactive_reclaim 默认
 #: False 时此开关无效，只保留 at_max_concurrent 告警）。
 DEFAULT_SUCCESSOR_LEAD_HANDOVER = True
-#: 5 槽 pushed 强制最小间隔（秒）：仅作为 expiry_override 破相后的防连推硬底，
-#: 不能高于 min online 可达间隔上限（DRAIN_AT_S / DEFAULT_ONLINE_TARGET = 3h40m）。
-#: 2026-12-18 冲突修正：4h 硬底（14400s）> 3h40m，会让 5 槽/在线目标 3 时
-#: 稳态在线均值上限跌到 5*11/20=2.75（min online 必为 2），因此回调到 30min；
-#: 常态提交间距仍由相位门 ``(12h+5h)/5=3.4h`` 保证。仅在 stagger_enabled
-#: 且多槽账号生效。
-DEFAULT_STAGGER_MIN_PUSH_GAP_S = 30 * 60
-#: 相位间隔下限（秒）：0 表示不设额外硬下限，相位完全由生命周期/槽数导出；
-#: 不能再设 4h（见上：与 min online>=3 数学冲突）。
+#: 5 槽 pushed 全局提交间隔硬底（秒）：相邻两次 kernel 提交必须间隔 >= 4h，
+#: 等价于“滚动 4h 内至多提交 1 台”（PLAN 行 61「提交 <=1 台/4h」口径）。
+#: 2026-12-18 二次修正（KAGGLE-SHAPING-PUSHGAP）：此前 30min 硬底 + 3.4h/3.18h
+#: 相位在滚动 4h 内会出现 2 次提交；改为 4h 后有效提交间隔
+#: ``max(相位, 4h) = 4h``，72h 仿真 min online=3、空窗 0、同 tick 替换<=1、
+#: 滚动 4h 提交<=1。取舍：4h 硬底优先于“5 槽全轮转”；相位仍保留
+#: ``(12h+queue_est)/5`` 审计口径（3.4h/3.18h），但被 4h 硬底托住后有效间距为
+#: 4h，queue≈3.9h 场景只轮转 4/5 槽（槽 4 作为备用槽不被 lead_reserved 饿死，
+#: 需要补位时可启用），online 仍恒为 3。仅在 stagger_enabled 且多槽账号生效。
+DEFAULT_STAGGER_MIN_PUSH_GAP_S = 4 * 3600
+#: 相位间隔额外下限（秒）：0 表示不另设门槛，相位基数仍由生命周期/槽数导出；
+#: 实际提交间距由 ``max(相位 interval, DEFAULT_STAGGER_MIN_PUSH_GAP_S=4h)``
+#: 统一托底（见上），无需也不应再单独把相位下限抬到 4h。
 DEFAULT_STAGGER_MIN_INTERVAL_S = 0
 #: queue_latency 样本只收**已完成排队**（观测到 RUNNING/ACTIVE）的租约：
 #: 仍在排队的租约每个 tick 都把 elapsed 写进 queue_latency_s，那是删失下界
@@ -564,9 +568,11 @@ class KaggleLeaseConfig:
     successor_lead_alert_horizon_s: int = DEFAULT_SUCCESSOR_LEAD_ALERT_HORIZON_S
     #: lead 交接：票满时允许提前 drain 无会话的空闲前代腾票（需 proactive_reclaim）。
     successor_lead_handover: bool = DEFAULT_SUCCESSOR_LEAD_HANDOVER
-    #: 5 槽 pushed 强制最小间隔（秒）：相邻 kernel 提交 ≥30min（即便 expiry_override）。
+    #: 5 槽 pushed 全局提交间隔硬底（秒）：相邻 kernel 提交 ≥4h（滚动 4h≤1，即便 expiry_override）。
     stagger_min_push_gap_s: int = DEFAULT_STAGGER_MIN_PUSH_GAP_S
-    #: 相位错峰：同账号相邻两次 kernel 提交至少间隔 (session_max_s+queue_est)/max_concurrent。
+    #: 相位错峰：同账号相邻两次 kernel 提交的有效间隔
+    #: ``max((session_max_s+queue_est)/max_concurrent, stagger_min_push_gap_s)``；
+    #: 2026-12-18 起 5 槽账号由 4h 硬底托底，滚动 4h 至多 1 次提交。
     stagger_enabled: bool = DEFAULT_STAGGER_ENABLED
     #: queue_est 覆盖（秒）；0 = 用状态文件里近 7 天实测 queue_latency 的滚动 p50。
     stagger_queue_est_s: int = 0
@@ -2760,13 +2766,14 @@ class KaggleLeaseController:
            （reason=expiry_override，见 ``_stagger_expiry_override_detail``）；
            deadline 之前仍是 phase_pace——错峰只在截止时刻后才为覆盖破例。
         5. 其余：``now >= 最近一次提交 + interval`` 才放行，否则 phase_pace。
-        6. 硬底（2026-12-15）：不论 phase_due 还是 expiry_override，多槽账号
-           ``now - last_push < stagger_min_push_gap_s``（默认 30min）→ 不放行
-           （reason=min_push_gap）。30min 只是紧急放行的硬底，常态间距是
-           上面的相位 ``interval``，不是 30min。
+        6. 硬底（2026-12-18 二次裁定）：不论 phase_due 还是 expiry_override，多槽账号
+           ``now - last_push < stagger_min_push_gap_s``（默认 4h=14400s）→ 不放行
+           （reason=min_push_gap）。有效提交间距 = ``max(相位 interval, 4h)``；
+           3.4h/3.18h 相位因此统一落到 4h，满足「滚动 4h 至多 1 台提交」，
+           代价是 queue≈3.9h 时仅轮转 4/5 槽（第 5 槽备用补位）。
 
         返回 ``(allowed, detail)``；detail 含 ``next_allowed_at`` 与槽位相位
-        ``phase_s = slot * interval``，供状态快照/扫描核验。
+        ``phase_s = slot * max(interval, min_push_gap)``，供状态快照/扫描核验。
         """
         if not bool(getattr(self.cfg, "stagger_enabled", DEFAULT_STAGGER_ENABLED)):
             return True, {"allowed": True, "reason": "disabled", "slot": int(slot)}
@@ -2775,13 +2782,25 @@ class KaggleLeaseController:
             return True, {"allowed": True, "reason": "single_slot_account", "slot": int(slot)}
         rows = self.store.all() if leases is None else leases
         interval, detail = self._stagger_interval(account, now, rows)
+        min_gap = max(
+            0,
+            _as_int(
+                getattr(self.cfg, "stagger_min_push_gap_s", DEFAULT_STAGGER_MIN_PUSH_GAP_S),
+                DEFAULT_STAGGER_MIN_PUSH_GAP_S,
+            ),
+        )
+        # 生产 shaping：提交间隔取 max(相位, push_gap 硬底)。2026-12-18 起
+        # push_gap=4h，故 3.4h/3.18h 相位被 4h 托住；门与审计统一用 effective。
+        effective_interval = max(float(interval), float(min_gap))
         mine = [r for r in rows if r.get("account") == account.slug]
         live = [r for r in mine if r.get("status") in LIVE_STATUSES]
         last_push = self._account_last_push_at(account, mine)
         out: dict[str, Any] = {
             **detail,
             "slot": int(slot),
-            "phase_s": int(round(max(0, int(slot)) * interval)),
+            "min_push_gap_s": int(min_gap),
+            "effective_interval_s": int(round(effective_interval)),
+            "phase_s": int(round(max(0, int(slot)) * effective_interval)),
             "last_push_at": int(last_push),
         }
         if not mine:
@@ -2803,15 +2822,7 @@ class KaggleLeaseController:
                 if slot_no not in live_slots and slot_no != reserved
             ]
         )
-        next_at = last_push + interval
-        min_gap = max(
-            0,
-            _as_int(
-                getattr(self.cfg, "stagger_min_push_gap_s", DEFAULT_STAGGER_MIN_PUSH_GAP_S),
-                DEFAULT_STAGGER_MIN_PUSH_GAP_S,
-            ),
-        )
-        out["min_push_gap_s"] = int(min_gap)
+        next_at = last_push + effective_interval
         # 先仲裁“相位 vs 接班覆盖”（可选补槽的保留也要在 phase_due 之前生效：
         # 一旦推出去，相位就被占掉了）。
         override = self._stagger_expiry_override_detail(
@@ -2822,7 +2833,7 @@ class KaggleLeaseController:
             discretionary=discretionary,
             account=account,
             last_push=last_push,
-            interval=interval,
+            interval=effective_interval,
             leases=rows,
         )
         if override is not None:
@@ -2840,6 +2851,13 @@ class KaggleLeaseController:
                 return False, out
             out.update({"allowed": True, "reason": "phase_due", "next_allowed_at": int(next_at)})
             return True, out
+        # 相位已到但 4h push_gap 硬底未满：用 min_push_gap 原因留审计（而不是
+        # 误报还在等相位）；next_allowed_at 仍是硬底到点时刻。
+        if min_gap > 0 and now + 1e-6 >= last_push + float(interval):
+            gap = self._min_push_gap_detail(last_push, min_gap, now)
+            if gap is not None:
+                out.update(gap)
+                return False, out
         out.update(
             {
                 "allowed": False,
@@ -2854,12 +2872,12 @@ class KaggleLeaseController:
     def _min_push_gap_detail(
         last_push: float, min_gap_s: int, now: float
     ) -> dict[str, Any] | None:
-        """5 槽 pushed 强制最小间隔闸门（≥30min）：命不命中都返回阻塞明细或 None。
+        """5 槽 pushed 强制最小间隔硬闸（默认 4h=14400s，滚动 4h<=1 次）：命中返回阻塞明细。
 
-        这是紧急放行（``expiry_override``，仅在覆盖截止时刻后触发）时的硬底：
-        即使为保覆盖而破相位，也不得在同一 30min 内连推两个槽。常态提交的
-        间距由相位门（interval，前置于本闸）保证，本闸只防止截止时刻后的
-        连推风暴。
+        2026-12-18 起为 PLAN「提交<=1 台/4h」硬底：即使为保覆盖而破相位
+        （``expiry_override``），也不得在 4h 内再提交第二台。常态有效提交
+        间距由相位门取 ``max(phase_interval, min_gap)``；本闸保留为覆盖路径
+        的最终安全闸与审计。
         """
         if min_gap_s <= 0 or last_push <= 0:
             return None
@@ -2925,7 +2943,7 @@ class KaggleLeaseController:
           前代 ``drain_at``，旧版是 ``expires_at``）。若等到相位时刻
           ``next_at`` 已晚于它 → **等到 deadline 本身才破相位**
           （reason=expiry_override）：相位修复前这里在任何时刻都放行、只剩
-          30min 硬底挡，同步波的后继总能以 30min 间隔连推，下一代继续同相位
+          旧的 30min 硬底挡，同步波的后继总能以 30min 间隔连推，下一代继续同相位
           （synced-wave attractor）。改成「deadline 前不破相位、deadline 后
           才紧急放行」后，波次的头部提交按相位间隔拉开，只有截止时刻已过、
           等相位必然丢覆盖的槽才允许破相位跟进。且**一次破相位之后、到下
@@ -2958,7 +2976,8 @@ class KaggleLeaseController:
             # 可选补槽：如果推出去，这个相位就被占到最后到 ``now + interval``。
             # 只要强制推送的最晚提交时刻落在这段时间内，就让出相位（否则 lead
             # 推送会被逼成同一相位里破相）。
-            interval = _as_float(detail.get("interval_s"), 0.0)
+            if interval <= 0:
+                interval = _as_float(detail.get("interval_s"), 0.0)
             if deadline < now + interval:
                 reserve_until = max(now + interval, next_at)
                 return {
@@ -2980,7 +2999,7 @@ class KaggleLeaseController:
             return None
         if now < deadline:
             # 还没到最晚提交时刻：等相位虽会晚于 deadline，但现在破相位只会
-            # 把同步波以 30min 间隔原样复制到下一代。先按相位等（reason=
+            # 把同步波以旧的 30min 间隔原样复制到下一代。先按相位等（reason=
             # phase_pace），到 deadline 那一刻仍未轮到才走下面的紧急放行。
             return {
                 "allowed": False,
@@ -2997,7 +3016,7 @@ class KaggleLeaseController:
             }
         # 一次破相位窗口：最近一次提交本身就是 override 的，后继槽即便同样已
         # 过 deadline 也必须等到下一个相位时刻（phase_due 在门里另行放行），
-        # 不得连续破相位把同步波尾部以 30min 间隔整批推出去。
+        # 不得连续破相位把同步波尾部以旧 30min 间隔整批推出去。
         latest_override_at = 0.0
         for row in leases or []:
             if account is None or str(row.get("account") or "") != str(account.slug):
@@ -3323,11 +3342,11 @@ class KaggleLeaseController:
     ) -> list[dict[str, Any]]:
         """同一“离场波次”里还没有 in-flight 后继的槽（用于算 pushed 阶梯）。
 
-        波次的尺度是**一个相位间隔**（周期/槽数，5 槽 queue≈5h 时 ≈3.4h），
-        不是 30min 硬底：anchor 相距不超过一个相位的槽算同一波次，触发窗口
+        波次的尺度是**一个相位间隔**（周期/槽数，5 槽 queue≈5h 时 ≈3.4h 审计
+        口径）；旧 30min 硬底不再作阶梯：anchor 相距不超过一个相位的槽算同一波次，触发窗口
         必须额外提前 ``interval*(n-1)``，让相位门能把这一波的提交按相位逐个
-        拉开（修复前用 min_gap 算阶梯，5 台只提前 2h、然后以 30min 间隔连推，
-        下一代 drain 仍相距 30min——同步波吸引子）。稳态错峰后相邻 drain
+        拉开（修复前用旧 30min min_gap 算阶梯，5 台只提前 2h、然后以 30min
+        间隔连推，下一代 drain 仍相距 30min——同步波吸引子）。稳态错峰后相邻 drain
         相距恰好一个相位、波次仍可能把相邻两槽算进去，但此时各自的 lead
         窗口本就相差一个相位，阶梯=interval 正好让两者同 tick 到期触发、
         由相位门串行，不改变稳态节奏。
@@ -3353,8 +3372,8 @@ class KaggleLeaseController:
     ) -> float:
         """lead 波次阶梯间距：错峰开启时用该账号相位间隔（周期/槽数）。
 
-        stagger 关闭/单槽账号回落 30min 硬底（门本身在这些情况下直接放行，
-        阶梯只影响触发提前量，保持旧行为不横生变数）。
+        stagger 关闭/单槽账号回落 ``stagger_min_push_gap_s``（默认 4h；门本身
+        在这些情况下直接放行，阶梯只影响触发提前量，保持旧行为不横生变数）。
         """
         if (
             account is not None
@@ -3387,9 +3406,10 @@ class KaggleLeaseController:
           同 tick 在其空出的槽 push successor（健康租约默认仍不回收：开关关闭时
           只打 ``at_max_concurrent`` 告警）；
         * **波次阶梯按相位间隔**：同波次 n 个无后继槽时触发窗口再提前
-          ``interval*(n-1)``（interval=周期/槽数），推送由 ``_stagger_gate``
-          按相位串行（30min 只是覆盖截止后的硬底）；同步波的头部后继因此
-          按相位拉开、remaining 离散，而不是以 30min 间隔复制同步波。
+          ``interval*(n-1)``（interval=周期/槽数审计口径），推送由
+          ``_stagger_gate`` 按有效间隔 ``max(相位, 4h)`` 串行（4h 是覆盖截止
+          后的最终硬底）；同步波的头部后继因此按有效间隔拉开、remaining 离散，
+          而不是复制旧的 30min 同步波。
         * **先过相位门、再腾票交接**：handover 退休前代必须在门放行之后，
           否则门挡住时前代已被退休、后继却没 push，纯白丢一个 active。
 
@@ -3478,7 +3498,7 @@ class KaggleLeaseController:
             )
             if not allowed:
                 if str(gate.get("reason") or "") == "min_push_gap":
-                    # 5 槽 pushed 阶梯：等下一个 >=30min 窗口（不是失败，不烧 attempts）。
+                    # 5 槽 pushed 阶梯：等下一个 >=4h 窗口（不是失败，不烧 attempts）。
                     rec["lead_successor_stagger_reason"] = "min_push_gap"
                     rec["lead_successor_stagger_next_at"] = int(gate.get("next_allowed_at") or 0)
                     rec["lead_successor_gap_wait_s"] = int(gate.get("wait_s") or 0)
@@ -3739,7 +3759,10 @@ class KaggleLeaseController:
             # lookahead 一个相位：本相位内会进入 lead 窗口的前代也算“应急”。
             # 2026-12-18 冲突修正：保留量为在线目标留底 —— live 数未达 resident
             # 目标（5 槽 online target=3）时不得 lead_reserved，否则空槽会被长期
-            # 饿死（只轮转 4 槽，第 5 槽永不启用）。达到目标后才让相位给 lead。
+            # 饿死。达到目标后才让相位给 lead。注意取舍：resident_floor 只保
+            # 第 5 槽不被 lead_reserved 挡住；若全局 4h 提交硬底生效，3.9h queue
+            # 场景的有效节奏由 4h 硬底主导（只轮转 4/5 槽），第 5 槽仍可补位但
+            # 不参与稳定轮转——这是满足「提交<=1 台/4h」的显式代价。
             resident_floor = min(
                 DEFAULT_ONLINE_TARGET,
                 max(1, account.max_concurrent - DEFAULT_SUCCESSOR_SLOTS),
@@ -4185,10 +4208,25 @@ class KaggleLeaseController:
             allowed, gate = self._stagger_gate(
                 account, 0, now, leases, expiry_override=urgent_expiry
             )
+            eff_interval = float(
+                gate.get("effective_interval_s")
+                or max(
+                    interval,
+                    _as_int(
+                        getattr(
+                            self.cfg,
+                            "stagger_min_push_gap_s",
+                            DEFAULT_STAGGER_MIN_PUSH_GAP_S,
+                        ),
+                        DEFAULT_STAGGER_MIN_PUSH_GAP_S,
+                    ),
+                )
+            )
             accounts_stagger[account.slug] = {
                 **detail,
+                "effective_interval_s": int(round(eff_interval)),
                 "slot_phase_s": [
-                    int(round(slot * interval)) for slot in range(account.max_concurrent)
+                    int(round(slot * eff_interval)) for slot in range(account.max_concurrent)
                 ],
                 "last_push_at": int(gate.get("last_push_at") or 0),
                 "next_push_at": int(gate.get("next_allowed_at") or 0),

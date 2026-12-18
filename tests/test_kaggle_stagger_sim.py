@@ -8,9 +8,9 @@ queue=5h、5 槽、11h 排空 / 12h 上限，与 2026-12-14 实测口径一致�
 
 * 测量窗口内 ACTIVE 在线数最小值 ≥ 3（旧行为是整批 5 → 整批 0）；
 * 没有同一 tick 提交 ≥2 个 kernel（不再整批）；
-* 相邻提交间隔 ≥ 30min 硬闸（2026-12-15 起 lead 锚 ``drain_at``、覆盖余量
-  1h，lead/覆盖 override 允许把个别提交从相位时刻提前到 ``drain-lead``，
-  实测最小间隔 3.0h（相位 3.4h），但槽周期仍 ≈17h 且五槽相位互不相同）。
+* 相邻提交间隔 ≥ 4h 硬闸（2026-12-18 二次裁定：有效间隔
+  ``max(相位 3.4h, 4h) = 4h``；滚动 4h 内至多 1 次提交）；
+* 同 tick 替换 ≤1，槽周期 ≈ 4h × 5 = 20h，五槽相位互不相同。
 
 跑得慢（每个 tick 都要发布状态文件），因此用 10min tick；相位 12240s 远大于 tick，
 抖动不会改变结论。
@@ -31,7 +31,10 @@ T0 = 1_800_000_000.0
 QUEUE_S = 5 * 3600
 SLOTS = 5
 TICK_S = 600.0
-PHASE_S = kl.stagger_interval_s(SLOTS, kl.SESSION_MAX_S, QUEUE_S)
+PHASE_S = max(
+    kl.stagger_interval_s(SLOTS, kl.SESSION_MAX_S, QUEUE_S),
+    float(kl.DEFAULT_STAGGER_MIN_PUSH_GAP_S),
+)
 
 
 def _summary(result: sim.SimResult, warmup_h: float, hours: float, min_online: int = 3) -> dict:
@@ -58,12 +61,14 @@ def test_72h_simulation_min_online_three_and_no_batch_push():
         tick_s=TICK_S,
     )
     summary = _summary(result, warmup_h=24, hours=72)
-    # 硬闸：任何两次提交间隔 ≥30min（不再 24min 连推 5 台）。
+    # 硬闸：任何两次提交间隔 ≥4h，滚动 4h 内至多 1 次，同 tick 替换 ≤1。
     assert summary["min_push_gap_s"] >= kl.DEFAULT_STAGGER_MIN_PUSH_GAP_S, summary
     assert summary["ticks_with_batch_push"] == 0, summary
+    assert summary["max_pushes_in_rolling_4h"] <= 1, summary
+    assert summary["max_same_tick_slot_replacements"] <= 1, summary
     assert summary["online_min"] >= 3, summary
-    # 槽周期仍按相位走（每槽 ≈ (session+queue) = 17h，允许 tick 量化 5%）。
-    expected_cycle_h = (kl.SESSION_MAX_S + QUEUE_S) / 3600.0
+    # 有效间隔 max(相位,4h)=4h；五槽周期 ≈ 4h × 5 = 20h（允许 tick 量化 5%）。
+    expected_cycle_h = PHASE_S * SLOTS / 3600.0
     for slot, cycle in summary["slot_avg_cycle_h"].items():
         assert cycle is not None
         assert abs(cycle - expected_cycle_h) <= expected_cycle_h * 0.05, (
@@ -73,7 +78,7 @@ def test_72h_simulation_min_online_three_and_no_batch_push():
             summary,
         )
     # 相位确实被拉开：5 个槽在窗口内的首推落在互不相同的相位上（旧行为是全部同一时刻），
-    # 相邻首推 ≥30min 且不超过一个相位 (+tick 抖动)。
+    # 相邻首推 ≥4h 且不超过一个有效相位 (+tick 抖动)。
     phases = summary["slot_first_push_phase_h"]
     assert len(phases) == SLOTS
     assert len(set(phases.values())) == SLOTS

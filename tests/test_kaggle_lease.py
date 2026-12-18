@@ -2033,7 +2033,7 @@ def test_five_slots_publish_unique_names_and_per_slot_health(tmp_path, capsys):
 
 
 def test_successor_lead_default_is_four_hours_and_cannot_go_below():
-    """PLAN 口径：锚 drain_at、lead = max(5.2h 下限, queue p95 + 1h margin)；相位 3.4h、硬底 30min。"""
+    """PLAN 口径：锚 drain_at、lead = max(5.2h 下限, queue p95 + 1h margin)；相位 3.4h、提交硬底 4h。"""
     cfg = kl.KaggleLeaseConfig()
     assert kl.SUCCESSOR_LEAD_MIN_S == int(5.2 * 3600)
     assert kl.DEFAULT_SUCCESSOR_LEAD_S == int(5.2 * 3600)
@@ -2042,7 +2042,7 @@ def test_successor_lead_default_is_four_hours_and_cannot_go_below():
     assert cfg.successor_lead_margin_s == 3600
     assert cfg.successor_lead_alert_s == 3600
     assert cfg.successor_lead_alert_horizon_s == int(5.2 * 3600)
-    assert cfg.stagger_min_push_gap_s == kl.DEFAULT_STAGGER_MIN_PUSH_GAP_S == 1800
+    assert cfg.stagger_min_push_gap_s == kl.DEFAULT_STAGGER_MIN_PUSH_GAP_S == 4 * 3600
     assert kl.DEFAULT_STAGGER_MIN_INTERVAL_S == 0
     # 配置写小了也按 5.2h 下限执行；写大了（8h）尊重配置。
     assert kl.clamp_successor_lead_s(3600) == int(5.2 * 3600)
@@ -2066,7 +2066,7 @@ def test_successor_lead_configurable_via_accounts_file_and_env(tmp_path, monkeyp
     assert repo.successor_lead_s == int(5.2 * 3600)
     assert repo.successor_lead_margin_s == 3600
     assert repo.successor_lead_alert_horizon_s == int(5.2 * 3600)
-    assert repo.stagger_min_push_gap_s == 1800
+    assert repo.stagger_min_push_gap_s == 4 * 3600
     monkeypatch.setenv("KAGGLE_SUCCESSOR_LEAD_S", "32400")
     assert kl.load_lease_config(path).successor_lead_s == 32400
 

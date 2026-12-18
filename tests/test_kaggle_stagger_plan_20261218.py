@@ -4,10 +4,12 @@
 2026-12-18 对账后的目标：
 1. 在线目标 3（3 online）+ 2 槽接班（2 successor slots）→ 账号总并发票数 5；
 2. successor lead 5.2h（18720s，锚 drain_at，含自适应下限）；
-3. 提交相位间隔由生命周期/槽数导出：(12h+5h)/5 = 3.4h (12240s)，必须
-   <= DRAIN_AT_S / online_target = 11h/3 = 3h40m (13200s)，否则 min online>=3
-   在数学上不可达（4h 硬底上限只有 2.75，已移除）；expiry_override 的防连推
-   硬底保持 30min (1800s)。
+3. 提交相位间隔由生命周期/槽数导出：(12h+5h)/5 = 3.4h (12240s)；
+   2026-12-18 二次裁定（KAGGLE-SHAPING-PUSHGAP）：生产提交硬底改为
+   4h (14400s)，即“滚动 4h 内至多提交 1 台”。有效 shaping 间隔 =
+   max(相位, 4h) = 4h；72h 真 reconcile 仿真验证 min online=3、空窗 0、
+   同 tick 替换<=1、滚动 4h 提交<=1。取舍：4h 硬底使 3.9h queue 场景
+   只轮转 4/5 槽，第 5 槽作为补位备用（resident floor 防 lead_reserved 饿死）。
 """
 
 from __future__ import annotations
@@ -62,26 +64,31 @@ def test_plan_online_target_3_plus_two_successor_slots():
 
 
 def test_plan_shaping_interval_is_self_consistent_with_online_target_3():
-    # 4h 硬底与 min online>=3 不可兼得：相位间隔必须 <= drain_at / online_target。
-    max_interval_s = kl.DRAIN_AT_S / kl.DEFAULT_ONLINE_TARGET
-    assert kl.DEFAULT_STAGGER_MIN_PUSH_GAP_S == 30 * 60
+    # PLAN 提交间距口径：滚动 4h 内 <=1 台。相位仍按生命周期导出 (12h+5h)/5=3.4h
+    # 供审计，但生产有效 shaping 间隔由 4h 硬底托住：max(相位, 4h)=4h。
+    assert kl.DEFAULT_STAGGER_MIN_PUSH_GAP_S == 4 * 3600
     assert kl.DEFAULT_STAGGER_MIN_INTERVAL_S == 0
     iv = kl.stagger_interval_s(5, kl.SESSION_MAX_S, kl.DEFAULT_STAGGER_QUEUE_EST_S)
     assert iv == PLAN_PHASE_S
-    assert iv <= max_interval_s
+    assert max(iv, kl.DEFAULT_STAGGER_MIN_PUSH_GAP_S) == 4 * 3600
     acct_cfg = json.loads((ROOT / "harness" / "kaggle-accounts.json").read_text())
-    assert acct_cfg["lease"]["stagger_min_push_gap_s"] == 30 * 60
+    assert acct_cfg["lease"]["stagger_min_push_gap_s"] == 4 * 3600
 
 
 def test_plan_phase_gate_blocks_second_push_before_phase_interval(tmp_path):
     acct = base.make_account(tmp_path, max_concurrent=5)
     ctrl, _api, _ = base.make_ctrl(tmp_path, [acct])
     assert ctrl._start_lease(acct, T0, slot=0) is not None
-    # 3.3h 后：未满相位 3.4h，必须挡住。
+    # 3.3h：未满 4h 硬底，必须挡住；下一次实际可推 >= T0+4h。
     allowed, gate = ctrl._stagger_gate(acct, 1, T0 + int(3.3 * 3600))
     assert not allowed
     assert gate["reason"] in ("phase_pace", "min_push_gap")
-    assert int(gate["next_allowed_at"]) >= int(T0 + PLAN_PHASE_S)
-    # 满 3.4h 后放行。
-    allowed, _gate = ctrl._stagger_gate(acct, 1, T0 + PLAN_PHASE_S)
-    assert allowed
+    assert int(gate["next_allowed_at"]) >= int(T0 + 4 * 3600)
+    assert gate["effective_interval_s"] == 4 * 3600
+    # 相位 3.4h 已满但未满 4h 硬底：仍须挡住并报 min_push_gap。
+    allowed, gate = ctrl._stagger_gate(acct, 1, T0 + PLAN_PHASE_S)
+    assert not allowed and gate["reason"] == "min_push_gap", gate
+    assert int(gate["next_allowed_at"]) == int(T0 + 4 * 3600)
+    # 满 4h 后放行。
+    allowed, gate = ctrl._stagger_gate(acct, 1, T0 + 4 * 3600)
+    assert allowed and gate["reason"] == "phase_due", gate
