@@ -1577,7 +1577,7 @@ body.modal-open .content{overflow:hidden}
           </div>
           <div class="panel-body">
             <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px">
-              <label>名称<input class="input" id="credName" placeholder="git/github 或 ai/openai"></label>
+              <label>名称<input class="input" id="credName" placeholder="git/github、ai/gptload 或 api/foo"></label>
               <label>类型<select class="input" id="credKind"><option value="git">git</option><option value="ai">ai</option><option value="api">api</option><option value="site">site（仅存储）</option></select></label>
               <label>用户名 / 账号<input class="input" id="credUser" placeholder="x-access-token"></label>
               <label>上游<select class="input" id="credUpstreamMode"><option value="auto">按类型默认</option><option value="custom">自定义</option></select></label>
@@ -1585,7 +1585,7 @@ body.modal-open .content{overflow:hidden}
               <label>ops（逗号）<input class="input" id="credOps" placeholder="fetch,push / POST / chat"></label>
               <label>repos / hosts<input class="input" id="credScope" placeholder="owner/repo* 或 api.openai.com/v1"></label>
               <label>refs（git）<input class="input" id="credRefs" placeholder="refs/heads/fix/*, refs/heads/feat/*"></label>
-              <label>models（ai）<input class="input" id="credModels" placeholder="gpt-4o*"></label>
+              <label>models（ai，必填）<input class="input" id="credModels" placeholder="gpt-4o* 或 *"></label>
               <label>过期<input class="input" id="credExpires" placeholder="90d 或 2027-03-01T00:00:00Z"></label>
               <label>轮换提醒（天）<input class="input" id="credRotateDays" placeholder="90"></label>
             </div>
@@ -1604,7 +1604,7 @@ body.modal-open .content{overflow:hidden}
           </div>
         </div>
         <div class="panel" style="margin-top:12px">
-          <div class="panel-head"><div><h2>已入库条目</h2><p>只有元数据：名称、类型、策略、版本、使用计数、轮换期限、HMAC 指纹。任何视图都不含凭据值。</p></div></div>
+          <div class="panel-head"><div><h2>已入库条目</h2><p>只有元数据：名称、类型、策略、版本、使用计数、轮换期限。任何视图都不含凭据值与值指纹。provider key 录入后可在 pi 配置中用 cred://ai/<名称> 引用（启动时注入、不落盘）。</p></div></div>
           <div class="panel-body">
             <div class="tbl-wrap"><table class="tbl"><thead>
               <tr><th>名称</th><th>类型</th><th>版本</th><th>状态</th><th>使用</th><th>过期</th><th>策略</th><th>操作</th></tr>

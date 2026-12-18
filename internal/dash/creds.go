@@ -43,7 +43,6 @@ type credsEntryView struct {
 	RotateAfterDays int                  `json:"rotate_after_days,omitempty"`
 	NeedsRotation   bool                 `json:"needs_rotation"`
 	Policy          credbroker.KeyPolicy `json:"policy"`
-	Fingerprint     string               `json:"fingerprint"`
 }
 
 func credsEntryViews(entries []credbroker.KeyEntry, now time.Time) []credsEntryView {
@@ -55,7 +54,7 @@ func credsEntryViews(entries []credbroker.KeyEntry, now time.Time) []credsEntryV
 			ExpiresAt:       credbroker.FormatExpiry(e.ExpiresAt),
 			UpdatedAt:       e.UpdatedAt.UTC().Format(time.RFC3339),
 			RotateAfterDays: e.RotateAfterDays, NeedsRotation: e.NeedsRotation(now),
-			Policy: e.Policy, Fingerprint: e.Fingerprint,
+			Policy: e.Policy,
 		}
 		if !e.LastUsedAt.IsZero() {
 			v.LastUsedAt = e.LastUsedAt.UTC().Format(time.RFC3339)
@@ -255,6 +254,9 @@ func (c *Collector) handleCredsEvents(w http.ResponseWriter, r *http.Request) {
 	if events == nil {
 		events = []credevents.Event{}
 	}
+	for i := range events {
+		events[i].Detail = redactCredDetail(events[i].Detail)
+	}
 	writeJSON(w, map[string]any{"ok": true, "db_path": st.Path(), "missing_db": false, "count": len(events), "events": events})
 }
 
@@ -333,6 +335,9 @@ func (c *Collector) handleCredsDenials(w http.ResponseWriter, r *http.Request) {
 		writeJSONStatus(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
+	for i := range d.Recent {
+		d.Recent[i].Detail = redactCredDetail(d.Recent[i].Detail)
+	}
 	writeJSON(w, map[string]any{"ok": true, "db_path": st.Path(), "missing_db": false, "denials": d})
 }
 
@@ -365,6 +370,34 @@ func (c *Collector) handleCredsRenewals(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, map[string]any{"ok": true, "db_path": st.Path(), "missing_db": false, "renewals": h})
+}
+
+// redactCredDetail removes keystore HMAC fingerprint fields from audit detail
+// before it crosses an HTTP route (no route may echo a value fingerprint).
+func redactCredDetail(detail string) string {
+	const marker = "fingerprint="
+	if !strings.Contains(detail, marker) {
+		return detail
+	}
+	var b strings.Builder
+	rest := detail
+	for {
+		idx := strings.Index(rest, marker)
+		if idx < 0 {
+			b.WriteString(rest)
+			break
+		}
+		b.WriteString(rest[:idx+len(marker)])
+		b.WriteString("<redacted>")
+		rest = rest[idx+len(marker):]
+		if sp := strings.IndexAny(rest, " \t"); sp >= 0 {
+			b.WriteString(rest[sp:])
+			rest = ""
+			break
+		}
+		rest = ""
+	}
+	return b.String()
 }
 
 func queryWindowMS(r *http.Request, key string, def time.Duration) int64 {
@@ -534,7 +567,10 @@ func (c *Collector) handleCreds(w http.ResponseWriter, r *http.Request) {
 	c.audit(r, action, req.Name, true, op)
 	out := map[string]any{"ok": true, "op": op, "name": req.Name}
 	if entry != nil {
-		out["entry"] = entry
+		views := credsEntryViews([]credbroker.KeyEntry{*entry}, time.Now())
+		if len(views) > 0 {
+			out["entry"] = views[0]
+		}
 	}
 	// Re-list so the UI gets the fresh metadata in the same round trip; it
 	// never contains a value.

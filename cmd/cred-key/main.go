@@ -8,7 +8,7 @@
 //     readable on Linux), only from stdin or a 0600 file named by -in;
 //   - a value is never printed back: there is no "show secret" command;
 //   - `list`/`show` print metadata only (name, kind, policy, version, rotation,
-//     use counters, an HMAC fingerprint);
+//     use counters) and never a credential value or value-derived fingerprint;
 //   - the master key file must be 0600 and is never printed.
 //
 // Subcommands: init-key, import, update, rotate, delete, list, show,

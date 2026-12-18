@@ -11,6 +11,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -257,23 +258,59 @@ func RemoteAgentDir(h client.Health) string {
 //
 // 失败只记日志、不返回错误：调用方继续建会话（与 shim 旧行为一致）；
 // 远端缺认证时会话会在 session/new 报 authRequired，那时再排障。
+// 需要感知 cred:// 解析失败（fail-closed）的调用方使用 SyncWithLookup。
 func Sync(ctx context.Context, c *client.Client, remoteDir string, logf func(format string, args ...any)) {
-	home := os.Getenv("HOME")
+	if _, err := syncWithLookup(ctx, c, remoteDir, os.Getenv, logf); err != nil && logf != nil {
+		logf("AUTH-PUSH-ERR cred-ref: %v", err)
+	}
+}
+
+// SyncWithLookup is Sync with an env-file-first lookup function. It returns
+// the KEY=VALUE pairs needed by the remote process for any cred:// references
+// rewritten out of auth.json/models.json. The values are never logged or
+// written into the synced files; a resolve/audit failure returns an error
+// before any remote file is pushed.
+func SyncWithLookup(ctx context.Context, c *client.Client, remoteDir string, lookup func(string) string, logf func(format string, args ...any)) ([]string, error) {
+	return syncWithLookup(ctx, c, remoteDir, lookup, logf)
+}
+
+func syncWithLookup(ctx context.Context, c *client.Client, remoteDir string, lookup func(string) string, logf func(format string, args ...any)) ([]string, error) {
+	if lookup == nil {
+		lookup = os.Getenv
+	}
+	if logf == nil {
+		logf = func(string, ...any) {}
+	}
+	if remoteDir == "" {
+		remoteDir = "/tmp/.pi/agent"
+	}
+	files, pairs, err := buildPiFiles(lookup, logf)
+	if err != nil {
+		return nil, err
+	}
+	pushPiFiles(ctx, c, remoteDir, files, logf)
+	return pairs, nil
+}
+
+// buildPiFiles reads the control-plane pi configs, applies the models/settings
+// patches and rewrites cred:// references into "$PI_CRED_KEY_*". It returns
+// the transformed files plus the env pairs required on the remote side.
+func buildPiFiles(lookup func(string) string, logf func(string, ...any)) (map[string][]byte, []string, error) {
+	home := strings.TrimSpace(lookup("HOME"))
+	if home == "" {
+		home = os.Getenv("HOME")
+	}
 	if home == "" {
 		if u, err := user.Current(); err == nil {
 			home = u.HomeDir
 		}
 	}
 	if home == "" {
-		return
+		return nil, nil, nil
 	}
-	if remoteDir == "" {
-		remoteDir = "/tmp/.pi/agent"
-	}
-	if logf == nil {
-		logf = func(string, ...any) {}
-	}
-
+	files := make(map[string][]byte, len(Files))
+	credEnv := map[string]string{}
+	resolve := newKeystoreCredResolver(lookup)
 	for _, name := range Files {
 		data, err := os.ReadFile(filepath.Join(home, ".pi", "agent", name))
 		if err != nil {
@@ -298,6 +335,25 @@ func Sync(ctx context.Context, c *client.Client, remoteDir string, logf func(for
 				data = patched
 			}
 		}
+		if name == "models.json" || name == "auth.json" {
+			if rewritten, changed, refs, rerr := rewriteCredRefs(name, data, resolve, credEnv); rerr != nil {
+				return nil, nil, fmt.Errorf("pi cred ref %s: %w", name, rerr)
+			} else if changed {
+				logf("AUTH-PUSH-CRED-REF %s refs=%d 已改写为 $PI_CRED_KEY_*（值只经进程环境下发，不写配置）", name, refs)
+				data = rewritten
+			}
+		}
+		files[name] = data
+	}
+	return files, envPairs(credEnv), nil
+}
+
+func pushPiFiles(ctx context.Context, c *client.Client, remoteDir string, files map[string][]byte, logf func(string, ...any)) {
+	for _, name := range Files {
+		data, ok := files[name]
+		if !ok {
+			continue
+		}
 		remotePath := remotepath.Join(remoteDir, name)
 		if cur, gerr := c.GetFile(ctx, remotePath); gerr == nil && bytes.Equal(cur, data) {
 			continue
@@ -319,16 +375,37 @@ func Sync(ctx context.Context, c *client.Client, remoteDir string, logf func(for
 // “推到了 A、会话落在 B”的不一致。直推失败只记日志、不阻塞建会话。
 // executorsDir 为空时取 ~/.config/bridge/executors。
 func SyncAll(ctx context.Context, c *client.Client, remoteDir string, executorsDir string, logf func(format string, args ...any)) {
-	Sync(ctx, c, remoteDir, logf)
-	if executorsDir == "" {
-		executorsDir = defaultExecutorsDir()
+	if _, err := SyncAllWithLookup(ctx, c, remoteDir, executorsDir, os.Getenv, logf); err != nil && logf != nil {
+		logf("AUTH-PUSH-ERR cred-ref: %v", err)
 	}
-	pols, err := executor.LoadDir(executorsDir)
+}
+
+// SyncAllWithLookup is SyncAll with an env-file-first lookup and fail-closed
+// error return for cred:// resolution/audit failures. Files are built once so
+// every backend receives identical content and the secret is resolved (and
+// audited) once per sync.
+func SyncAllWithLookup(ctx context.Context, c *client.Client, remoteDir string, executorsDir string, lookup func(string) string, logf func(format string, args ...any)) ([]string, error) {
+	if lookup == nil {
+		lookup = os.Getenv
+	}
+	if logf == nil {
+		logf = func(string, ...any) {}
+	}
+	if remoteDir == "" {
+		remoteDir = "/tmp/.pi/agent"
+	}
+	files, pairs, err := buildPiFiles(lookup, logf)
 	if err != nil {
-		if logf != nil {
-			logf("AUTH-PUSH-ALL executors dir %s: %v", executorsDir, err)
-		}
-		return
+		return nil, err
+	}
+	pushPiFiles(ctx, c, remoteDir, files, logf)
+	if executorsDir == "" {
+		executorsDir = defaultExecutorsDirFor(lookup)
+	}
+	pols, lerr := executor.LoadDir(executorsDir)
+	if lerr != nil {
+		logf("AUTH-PUSH-ALL executors dir %s: %v", executorsDir, lerr)
+		return pairs, nil
 	}
 	for _, p := range pols {
 		// colab/kaggle/modelscope 都可能把会话落到任一租约后端，各自直推一份。
@@ -341,18 +418,25 @@ func SyncAll(ctx context.Context, c *client.Client, remoteDir string, executorsD
 			TokenFile: expandHome(p.TokenFile),
 		}
 		cc := client.New(b)
-		if logf != nil {
-			logf("AUTH-PUSH-ALL backend=%s port=%d", p.Name, p.Listen.Backend)
-		}
-		Sync(ctx, cc, remoteDir, logf)
+		logf("AUTH-PUSH-ALL backend=%s port=%d", p.Name, p.Listen.Backend)
+		pushPiFiles(ctx, cc, remoteDir, files, logf)
 	}
+	return pairs, nil
 }
 
 // defaultExecutorsDir 返回默认执行端策略目录。
 func defaultExecutorsDir() string {
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return ""
+	return defaultExecutorsDirFor(os.Getenv)
+}
+
+func defaultExecutorsDirFor(lookup func(string) string) string {
+	home := strings.TrimSpace(lookup("HOME"))
+	if home == "" {
+		var err error
+		home, err = os.UserHomeDir()
+		if err != nil || home == "" {
+			return ""
+		}
 	}
 	return filepath.Join(home, ".config", "bridge", "executors")
 }
