@@ -13,7 +13,12 @@
 // Optional:
 //   --metrics <file>   JSON map id -> { tokens, cost, turns } merged into results
 //                      (populate from a real agent run; deterministic modes use 0).
-//   --out <file>       also write the report here.
+//   --out <file>       write the report here (instead of the default temp copy).
+//   --write            also write eval/report.<mode>.json + eval/last-report.json
+//                      back into the repo. Default is NOT to write the repo: the
+//                      report goes to a fresh directory under os.tmpdir() and the
+//                      path is printed, so the git tree stays clean.
+//   --no-write         accepted for compatibility; no-write is already the default.
 //
 // The report schema matches eval/app.js (`EvalHarness.getReport()`), plus a
 // `gate` block; the browser page can load it (see app.js "Load report").
@@ -33,13 +38,15 @@ const TIER_A_REQUIRED = 10;
 const TIER_B_REQUIRED = 40;
 
 function parseArgs(argv) {
-  const args = { mode: "reference", dir: null, out: null, metrics: null };
+  const args = { mode: "reference", dir: null, out: null, metrics: null, write: false };
   for (let i = 0; i < argv.length; i++) {
     const key = argv[i];
     if (key === "--mode") args.mode = argv[++i];
     else if (key === "--dir") args.dir = argv[++i];
     else if (key === "--out") args.out = argv[++i];
     else if (key === "--metrics") args.metrics = argv[++i];
+    else if (key === "--write" || key === "--write-repo") args.write = true;
+    else if (key === "--no-write") args.write = false;
   }
   return args;
 }
@@ -160,10 +167,24 @@ function main() {
     results,
   };
 
-  const reportPath = join(HERE, `report.${args.mode}.json`);
-  writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`);
-  writeFileSync(join(HERE, "last-report.json"), `${JSON.stringify(report, null, 2)}\n`);
-  if (args.out) writeFileSync(args.out, `${JSON.stringify(report, null, 2)}\n`);
+  const payload = `${JSON.stringify(report, null, 2)}\n`;
+  let reportPath;
+  if (args.out) {
+    reportPath = args.out;
+    writeFileSync(reportPath, payload);
+  } else {
+    const dir = mkdtempSync(join(tmpdir(), `oa-eval-${args.mode}-`));
+    reportPath = join(dir, `report.${args.mode}.json`);
+    writeFileSync(reportPath, payload);
+    writeFileSync(join(dir, "last-report.json"), payload);
+  }
+  if (args.write) {
+    writeFileSync(join(HERE, `report.${args.mode}.json`), payload);
+    writeFileSync(join(HERE, "last-report.json"), payload);
+    console.log(`repo report: eval/report.${args.mode}.json + eval/last-report.json`);
+  } else {
+    console.log("repo report: not written (default; pass --write to update eval/*.json)");
+  }
 
   console.log(`mode=${args.mode}  total=${totals.total}  pass=${totals.pass}  fail=${totals.fail}`);
   console.log(`Tier A: ${passA}/${tierA.length}   Tier B: ${passB}/${tierB.length}`);
