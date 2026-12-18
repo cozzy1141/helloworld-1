@@ -134,7 +134,7 @@ type KeyEntry struct {
 	Username        string    `json:"username,omitempty"`
 	Upstream        string    `json:"upstream,omitempty"`
 	Policy          KeyPolicy `json:"policy"`
-	Fingerprint     string    `json:"fingerprint"`
+	Fingerprint     string    `json:"-"` // 内部 HMAC 标签，不对外输出（路由/CLI/dash/socket 不回显值指纹）
 	Version         int       `json:"version"`
 	CreatedAt       time.Time `json:"created_at"`
 	UpdatedAt       time.Time `json:"updated_at"`
