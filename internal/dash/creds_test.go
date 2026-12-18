@@ -462,3 +462,36 @@ func TestCredsCutoverStopsAuditJSONL(t *testing.T) {
 		t.Fatal("bridge.db contains plaintext keystore secret")
 	}
 }
+
+func TestCredProviderKeyImportNoEchoNoFingerprint(t *testing.T) {
+	c, _, _ := setupCredsDash(t, true)
+	h := c.Handler("")
+	body := credsBody(t, map[string]any{
+		"op": "import", "name": "ai/gptload", "kind": "ai",
+		"upstream": "https://gptload.stickland.top/v1",
+		"models":   []string{"*"}, "secret": dashFakeSecret,
+	})
+	w := doReq(h, "POST", "/api/creds", "admin", "apw", body)
+	if w.Code != http.StatusOK {
+		t.Fatalf("provider import status=%d body=%s", w.Code, w.Body.String())
+	}
+	if bytes.Contains(w.Body.Bytes(), []byte(dashFakeSecret)) {
+		t.Fatal("provider import response echoed the value")
+	}
+	if bytes.Contains(w.Body.Bytes(), []byte(`"fingerprint"`)) {
+		t.Fatalf("provider import response leaked fingerprint field: %s", w.Body.String())
+	}
+	w = doReq(h, "GET", "/api/creds", "admin", "apw", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("list status=%d", w.Code)
+	}
+	if bytes.Contains(w.Body.Bytes(), []byte(dashFakeSecret)) || bytes.Contains(w.Body.Bytes(), []byte(`"fingerprint"`)) {
+		t.Fatalf("list response leaked value/fingerprint: %s", w.Body.String())
+	}
+	if !bytes.Contains(w.Body.Bytes(), []byte("ai/gptload")) {
+		t.Fatalf("list missing ai/gptload: %s", w.Body.String())
+	}
+	if got := redactCredDetail("version=1 fingerprint=0123456789abcdef rotate=90"); got != "version=1 fingerprint=<redacted> rotate=90" {
+		t.Fatalf("redactCredDetail = %q", got)
+	}
+}

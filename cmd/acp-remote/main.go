@@ -1894,11 +1894,14 @@ func waitForTargets(rt *router.Router, ctx context.Context, f *acpFlags, opts pr
 // 任务记录、可重放输入与远端会话句柄。runTargets 的各步骤是它的方法，
 // 共享同一份任务记录与日志，避免 main 里层层传参。
 type acpRunner struct {
-	f                   *acpFlags
-	cfg                 *acpConfig
-	ctx                 context.Context
-	mgr                 *sched.Manager
-	envPairs            []string
+	f        *acpFlags
+	cfg      *acpConfig
+	ctx      context.Context
+	mgr      *sched.Manager
+	envPairs []string
+	// piCredEnv 是本次同步从 cred:// 引用解出的密钥环境变量（只进 0600
+	// env 文件 / 子进程环境，不写配置、不进日志）。
+	piCredEnv           []string
 	logf                func(format string, args ...any)
 	appendTask          func(tasklog.Record)
 	rec                 tasklog.Record
@@ -2742,7 +2745,7 @@ func (r *acpRunner) noTargets(rejected string) (int, string) {
 				rejected, r.cfg.trace, f.localAdapter)
 		}
 		r.markLocal("remote unavailable")
-		code := runLocalFallback(f.localAdapter, r.cfg.localCwd, f.adapterArgs, r.envPairs, r.in, r.cfg.trace)
+		code := runLocalFallback(f.localAdapter, r.cfg.localCwd, f.adapterArgs, piauth.MergeEnvPairs(r.envPairs, r.piCredEnv), r.in, r.cfg.trace)
 		r.endTask(code, "")
 		return code, ""
 	}
@@ -2919,7 +2922,7 @@ func (r *acpRunner) handleStepError(target preflight.Target, err error, errCode 
 			fmt.Fprintf(os.Stderr, "[acp-remote] %s (trace=%s)\n", spec.localLog, r.cfg.trace)
 		}
 		r.markLocal(spec.localReason)
-		code := runLocalFallback(r.f.localAdapter, r.cfg.localCwd, r.f.adapterArgs, r.envPairs, r.in, r.cfg.trace)
+		code := runLocalFallback(r.f.localAdapter, r.cfg.localCwd, r.f.adapterArgs, piauth.MergeEnvPairs(r.envPairs, r.piCredEnv), r.in, r.cfg.trace)
 		r.endTask(code, "")
 		return stepResult{action: stepExit, code: code}
 	}
@@ -2927,6 +2930,25 @@ func (r *acpRunner) handleStepError(target preflight.Target, err error, errCode 
 	r.surfaceFatal(errCode, backend, msg)
 	r.endTaskWithCode(1, msg, errCode)
 	return stepResult{action: stepFatal, code: 1, fatal: msg}
+}
+
+// syncPiCredRefs synchronizes pi configs and resolves any cred:// provider
+// key references. It is a no-op outside pi sessions / when SyncPiAuth is off.
+// Failures are fail-closed: the caller must not start a session whose remote
+// models.json still expects a key env var that was never delivered.
+func (r *acpRunner) syncPiCredRefs(ctx context.Context, c *client.Client, h client.Health) ([]string, error) {
+	if r.cfg.rt == nil || !r.cfg.rt.Config().SyncPiAuth || sched.Class(r.cfg.agent) != "pi" {
+		return nil, nil
+	}
+	env, err := piauth.SyncAllWithLookup(ctx, c, piauth.RemoteAgentDir(h), "", r.f.lookupEnv, r.logf)
+	if err != nil {
+		r.logf("CRED-PI-REF-REFUSE trace=%s err=%v", r.cfg.trace, err)
+		return nil, err
+	}
+	if len(env) > 0 {
+		r.logf("CRED-PI-REF-INJECT trace=%s refs=%d", r.cfg.trace, len(env))
+	}
+	return env, nil
 }
 
 // runTargets 按预检顺序尝试各远端；返回 (退出码, fatal 文案)。
@@ -3053,10 +3075,18 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 
 		// ACP 会话不走 shim：轮转后的全新运行时上没有 pi 认证时，建会话前
 		// 在这里同步一次，否则 Pi 在 session/new 报 authRequired 起不来。
-		// 与 shim 的 prepareBackend 同款门控；失败只记日志、不阻塞建会话。
-		if r.cfg.rt != nil && r.cfg.rt.Config().SyncPiAuth && sched.Class(r.cfg.agent) == "pi" {
-			piauth.SyncAll(ctx, c, piauth.RemoteAgentDir(target.Health), "", r.logf)
+		// 与 shim 的 prepareBackend 同款门控。cred:// 引用解析/审计失败
+		// 必须 fail-closed（绝不带着未解析的占位符或明文回退起会话）。
+		r.piCredEnv = nil
+		piCredEnv, piCredErr := r.syncPiCredRefs(ctx, c, target.Health)
+		if piCredErr != nil {
+			r.revokeDispatchCred("pi-cred-ref-failed", false)
+			if s := r.handleStepError(target, piCredErr, "pi_cred_ref_failed", i, len(targets), credRefreshStep); s.action != stepNext {
+				return s.code, s.fatal
+			}
+			continue
 		}
+		r.piCredEnv = piCredEnv
 
 		// Real dispatch-path refresh: verify/repair the lease credential
 		// plane before building/uploading the per-lane env file. Failure is
@@ -3068,7 +3098,7 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 			}
 			continue
 		}
-		envPairs := r.envPairsForSessionTmp(ctx, c, target.Health)
+		envPairs := piauth.MergeEnvPairs(r.envPairsForSessionTmp(ctx, c, target.Health), piCredEnv)
 		// Stage4: issue right before the env file is uploaded. The token only
 		// exists in the 0600 env file (and later the adapter's environment).
 		// Configured dispatch refuses any issuance failure rather than passing
@@ -3926,7 +3956,7 @@ func (r *acpRunner) handleSessionResult(c *client.Client, res sessionclient.Resu
 				b.Name, r.cfg.trace, res.ErrorCode, res.Reason)
 		}
 		r.markLocal("session start failed: " + res.ErrorCode)
-		code := runLocalFallback(r.f.localAdapter, r.cfg.localCwd, r.f.adapterArgs, r.envPairs, r.in, r.cfg.trace)
+		code := runLocalFallback(r.f.localAdapter, r.cfg.localCwd, r.f.adapterArgs, piauth.MergeEnvPairs(r.envPairs, r.piCredEnv), r.in, r.cfg.trace)
 		r.emitEndOnce(code, "local", "local fallback: "+res.ErrorCode, code != 0)
 		r.endTask(code, "")
 		return stepResult{action: stepExit, code: code}
@@ -4314,7 +4344,9 @@ func readExecutorPolicy(path string) (executorPolicy, error) {
 // 让 tar 名穿越出 /tmp/.acp-env。
 func buildArgv(ctx context.Context, c *client.Client, adapter string, adapterArgs, envPairs []string,
 	envFile bool, trace string) (argv []string, envPath string, err error) {
-	if envFile && hasSecretEnv(envPairs) {
+	// cred:// provider keys must never fall back to export-in-argv even when
+	// the operator disabled -env-file for other variables.
+	if (envFile || hasPiCredEnv(envPairs)) && hasSecretEnv(envPairs) {
 		remoteDir := "/tmp/.acp-env"
 		name := "acp-" + envFileTrace(trace) + ".env"
 		payload, rerr := renderEnvFile(envPairs)
@@ -4351,6 +4383,18 @@ func buildArgv(ctx context.Context, c *client.Client, adapter string, adapterArg
 	argv = append(argv, "/bin/sh", "-c", script, "acp-env", adapter)
 	argv = append(argv, adapterArgs...)
 	return argv, "", nil
+}
+
+// hasPiCredEnv reports whether envPairs carries a resolved cred:// provider
+// key injected by piauth (PI_CRED_KEY_*). These always go through the 0600
+// remote env file.
+func hasPiCredEnv(pairs []string) bool {
+	for _, p := range pairs {
+		if strings.HasPrefix(p, "PI_CRED_KEY_") {
+			return true
+		}
+	}
+	return false
 }
 
 // envPairsForSessionTmp 把 TMPDIR 指向当前落点的会话专属目录。
