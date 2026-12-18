@@ -531,7 +531,9 @@ func sessionEventFromRow(ev bridgedb.Event) (sessionlog.Event, bool) {
 	if !knownSessionKind(kind) {
 		return sessionlog.Event{}, false
 	}
-	se.Kind = kind
+	// sessionlog 的状态机按大写常量（START/END/...）比较；这里只做
+	// 大小写归一，不能把已结束事件降成 unknown 而让会话一直算 running。
+	se.Kind = strings.ToUpper(kind)
 	if se.TS == 0 {
 		se.TS = ev.OccurredAt / 1000
 	}

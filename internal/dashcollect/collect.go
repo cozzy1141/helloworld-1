@@ -481,7 +481,7 @@ func SessionsFromEvents(events []sessionlog.Event, nowMS int64) []bridgedb.DashS
 		if len(reason) > 1024 {
 			reason = reason[:1024]
 		}
-		meta, _ := json.Marshal(map[string]any{"session": s})
+		meta := sessionMetadataJSON(s)
 		sid := s.ID
 		if sid == "" {
 			sid = s.SID
@@ -493,10 +493,71 @@ func SessionsFromEvents(events []sessionlog.Event, nowMS int64) []bridgedb.DashS
 			SessionID: sid, Trace: findSessionTrace(s), Backend: s.Backend,
 			State: state, StartedAt: s.Start, HeartbeatAt: s.LastActive,
 			EndedAt: s.End, ExitCode: s.Code, Reason: reason,
-			MetadataJSON: string(meta),
+			MetadataJSON: meta,
 		})
 	}
 	return out
+}
+
+// dashSessionMetadataBudget stays below the importer's 8 KiB metadata cap so
+// the marker added by bridgedb still fits. The event history is already stored
+// in the events table; embedding all of it in metadata is unbounded and used to
+// abort the whole collection pass for a long-running session.
+const dashSessionMetadataBudget = 8 << 10
+
+// sessionMetadataJSON serializes the embedded session summary, keeping only
+// the newest events that fit the metadata budget.
+func sessionMetadataJSON(s sessionlog.Session) string {
+	const budget = dashSessionMetadataBudget - 256
+	render := func(events []sessionlog.Event) string {
+		cp := s
+		cp.Events = events
+		b, _ := json.Marshal(map[string]any{"session": cp})
+		return string(b)
+	}
+	if meta := render(s.Events); len(meta) <= budget {
+		return meta
+	}
+	lo, hi := 0, len(s.Events)
+	for lo < hi {
+		mid := (lo + hi + 1) / 2
+		if len(render(s.Events[len(s.Events)-mid:])) <= budget {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	events := s.Events[len(s.Events)-lo:]
+	if events == nil {
+		events = []sessionlog.Event{}
+	}
+	meta := render(events)
+	// Free-form strings are the remaining unbounded fields; trim them
+	// defensively if a single row still cannot fit.
+	for len(meta) > budget && (len(s.Reason) > 0 || len(s.Cwd) > 0) {
+		if len(s.Reason) > 0 {
+			s.Reason = s.Reason[:len(s.Reason)/2]
+		} else {
+			s.Cwd = s.Cwd[:len(s.Cwd)/2]
+		}
+		meta = render(events)
+	}
+	if len(meta) > budget {
+		// Last resort for a pathological row: keep only bounded identity
+		// fields so one bad session cannot abort the whole collection pass.
+		clip := func(v string, n int) string {
+			if len(v) > n {
+				return v[:n]
+			}
+			return v
+		}
+		b, _ := json.Marshal(map[string]any{"session": map[string]any{
+			"id": clip(s.ID, 256), "state": clip(s.State, 64), "backend": clip(s.Backend, 256),
+			"start": s.Start, "last_active": s.LastActive, "end": s.End, "code": s.Code,
+		}})
+		meta = string(b)
+	}
+	return meta
 }
 
 func findSessionTrace(s sessionlog.Session) string {

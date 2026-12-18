@@ -348,3 +348,23 @@ func TestRefreshKaggleProviderStatusStale(t *testing.T) {
 		t.Fatalf("总览过期池应只有 kaggle: %+v", ov)
 	}
 }
+
+// Fresh provider-status files do not make a zero session count trustworthy
+// when the live session registry is unavailable and no card can report slots.
+func TestOverviewFreshProviderWithoutRegistryIsNoData(t *testing.T) {
+	now := int64(1_800_000_000)
+	ov := aggregateOverviewWith(nil, overviewBothChecked(now, providersFixture(now, 10, 10), nil))
+	checkOverviewSums(t, ov)
+	for _, pool := range []string{OverviewPoolColab, OverviewPoolKaggle} {
+		p := overviewPoolByName(t, ov, pool)
+		if p.Sessions != 0 || p.SessionsStatus != DataSourceStatusNoData || !p.Incomplete {
+			t.Fatalf("池 %s 无 registry/卡片时必须是 no_data: %+v", pool, p)
+		}
+		if p.SessionsError == "" || p.SessionsAgeS != nil {
+			t.Fatalf("池 %s no_data 应带原因且无伪造年龄: %+v", pool, p)
+		}
+	}
+	if ov.SessionsStatus != DataSourceStatusNoData || ov.SessionsError == "" || !ov.Incomplete {
+		t.Fatalf("总览应为 no_data: %+v", ov)
+	}
+}
