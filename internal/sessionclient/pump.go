@@ -296,6 +296,9 @@ func ClassifyExitError(code int, detail string) string {
 	if code == 0 {
 		return ""
 	}
+	if code == 137 {
+		return "memory_overflow"
+	}
 	if c := tasklog.ClassifyStderr(detail); c != "" {
 		return c
 	}

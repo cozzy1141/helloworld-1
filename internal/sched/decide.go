@@ -44,6 +44,7 @@ const (
 	// 放置前 checkout 就绪门：目标工作区缺 .git/origin/HEAD 或 origin 不可达。
 	WaitReasonCheckoutNotReady = "checkout_not_ready"
 	WaitReasonCooldown         = "cooldown"
+	WaitReasonMemoryOverflow   = "memory_overflow"
 	WaitReasonAgentUnsupported = "agent_unsupported"
 	WaitReasonRemoteDisabled   = "remote_disabled"
 	WaitReasonControlPlane     = "control_plane_excluded"
@@ -95,6 +96,8 @@ func WaitReasonText(code string) string {
 		return "工作区结账未就绪（缺 .git/origin/HEAD 或 origin 不可达）"
 	case WaitReasonCooldown:
 		return "后端冷却中"
+	case WaitReasonMemoryOverflow:
+		return "连续内存溢出，已降级等待冷却/半开探测"
 	case WaitReasonAgentUnsupported:
 		return "后端跑不了该 agent"
 	case WaitReasonRemoteDisabled:
@@ -135,6 +138,7 @@ var waitReasonPriority = []string{
 	WaitReasonLeaseDegraded,
 	WaitReasonCheckoutNotReady,
 	WaitReasonCooldown,
+	WaitReasonMemoryOverflow,
 	WaitReasonRemoteDisabled,
 	WaitReasonControlPlane,
 	WaitReasonAgentUnsupported,
@@ -203,6 +207,9 @@ type Candidate struct {
 	// MaxSessions-Sessions 为准（见 poolScore）。
 	FreeSessions   int
 	PressureFull10 float64
+	// MemOOMKills 是执行端自报的累计 cgroup OOM kill 计数，用于连续溢出
+	// 降级（新 kill 才推进计数，历史累计不重复计）。
+	MemOOMKills uint64
 	// Tier 是执行端档位（T1..T4），来自 executors/*.json 的可选 tier 字段。
 	// 缺失/未知时 tierWeight 取 1.0（不报错）。只供广义成本派发（影子）打分。
 	Tier string
@@ -680,6 +687,15 @@ func newDecideState(m *Manager, lf *leasesFile, req Request, usage LocalUsage, a
 	// 注意不要写成 req.RemoteCapable && adapterFits：adapterFits 是独立条件，
 	// 提前与运算会把「本机内存连 adapter 都放不下」错报成「没有执行端」，
 	// 排查时会照着错误方向去查 relay/后端（2026-11-22 实战踩到）。
+	// 连续溢出：常驻候选按资源快照推进实例级状态；open 会在准入/排序中
+	// 被降级，但不会触碰任何正在运行的会话。
+	if m != nil && m.Colab != nil {
+		for _, c := range req.Candidates {
+			if c.IsResidentRuntime() {
+				m.ObserveCandidateOverflow(c, now)
+			}
+		}
+	}
 	s.d.Rejected, s.d.RejectedCode = m.rejectReasons(req.Candidates, req.RemoteCapable,
 		remoteCost, s.adapterFits, s.adapterRejectCode(), s.adapterWhy, now)
 	return s
@@ -1363,6 +1379,11 @@ func (m *Manager) candidateAdmission(c Candidate, remoteAllowed bool, estMB int6
 		if !adm.Admitted {
 			return false, adm.Code, adm.Reason
 		}
+	} else if c.IsResidentRuntime() && m.Colab != nil {
+		// 常驻候选连续溢出 open：降级等待冷却/半开探测，不杀在跑会话。
+		if st := m.OverflowStatusFor(c.Name, c.RuntimeID, now); st.State == OverflowStateOpen {
+			return false, WaitReasonMemoryOverflow, overflowDegradeReason("resident overflow", st)
+		}
 	}
 	return true, WaitReasonOK, ""
 }
@@ -1391,6 +1412,10 @@ func (m *Manager) fitForAffinity(c Candidate, estMB int64, adapterFits bool, now
 	if c.IsLeasedRuntime() {
 		adm := m.ColabAdmission(c, now)
 		if !adm.Admitted && (adm.Fatal || adm.Health.CooldownUntil > now.Unix()) {
+			return false
+		}
+	} else if c.IsResidentRuntime() && m.Colab != nil {
+		if st := m.OverflowStatusFor(c.Name, c.RuntimeID, now); st.State == OverflowStateOpen {
 			return false
 		}
 	}

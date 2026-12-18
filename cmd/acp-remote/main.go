@@ -4110,7 +4110,12 @@ func (r *acpRunner) handleSessionResult(c *client.Client, res sessionclient.Resu
 			errCode = "-"
 		}
 		r.decisionf("spawn", "exit", errCode, "backend=%s exit=%d reason=%s", b.Name, res.Code, res.Reason)
-		r.mgr.NoteRemoteSuccessFor(healthName, instanceID)
+		if res.Code != 0 && (errCode == "memory_overflow" || sched.IsOverflowFailure(res.Reason, res.Code, res.StderrTail, errCode)) {
+			r.mgr.NoteRemoteFailureFor(healthName, instanceID,
+				fmt.Sprintf("exit_code=%d memory_overflow: %s %s", res.Code, res.Reason, res.StderrTail))
+		} else {
+			r.mgr.NoteRemoteSuccessFor(healthName, instanceID)
+		}
 		r.pullWorkspace(c)
 		r.mergeStderrTail(res.StderrTail)
 		if res.Code != 0 {
@@ -4162,8 +4167,12 @@ func (r *acpRunner) handleSessionResult(c *client.Client, res sessionclient.Resu
 		}
 		return stepResult{action: stepMigrate}
 	}
-	if res.NeverConnected || res.Migratable {
-		r.mgr.NoteRemoteFailureFor(healthName, instanceID, res.Reason)
+	if res.NeverConnected || res.Migratable || sched.IsOverflowFailure(res.Reason, res.Code, res.StderrTail, errCode) {
+		reason := res.Reason
+		if sched.IsOverflowFailure(res.Reason, res.Code, res.StderrTail, errCode) {
+			reason = fmt.Sprintf("exit_code=%d memory_overflow: %s %s", res.Code, res.Reason, res.StderrTail)
+		}
+		r.mgr.NoteRemoteFailureFor(healthName, instanceID, reason)
 	} else {
 		r.mgr.NoteRemoteSuccessFor(healthName, instanceID)
 	}

@@ -419,7 +419,10 @@ func (s *execSession) dispatch() {
 			Trace:    s.traceID,
 		}, s.f.verbose, s.traceID, b.Name)
 		if werr == nil {
-			if isColabTarget(b, tgt.Health) {
+			if code != 0 && sched.IsOverflowFailure("", code, "", "") {
+				s.mgr.NoteRemoteFailureFor(b.Name, bridgeTargetInstanceID(tgt),
+					fmt.Sprintf("exit_code=%d memory_overflow", code))
+			} else if isColabTarget(b, tgt.Health) {
 				s.mgr.NoteRemoteSuccess(b.Name)
 			}
 			dur := time.Duration(st.DurMS) * time.Millisecond
@@ -429,8 +432,12 @@ func (s *execSession) dispatch() {
 			s.endTask(code, "", st, dur)
 			os.Exit(code)
 		}
-		if isColabTarget(b, tgt.Health) {
-			s.mgr.NoteRemoteFailure(b.Name, werr.Error())
+		if isColabTarget(b, tgt.Health) || sched.IsOverflowFailure(werr.Error(), code, "", "") {
+			reason := werr.Error()
+			if sched.IsOverflowFailure(werr.Error(), code, "", "") && !strings.Contains(reason, "137") {
+				reason = fmt.Sprintf("exit_code=%d %s", code, reason)
+			}
+			s.mgr.NoteRemoteFailureFor(b.Name, bridgeTargetInstanceID(tgt), reason)
 		}
 		if !wrote && preflight.Retryable(werr) && i < len(s.targets)-1 {
 			s.endTask(codeOr1(code), werr.Error(), st, time.Since(t0))
@@ -727,6 +734,13 @@ func agentFromArgv(argv []string) string {
 
 // isColabTarget 判断后端是否带租约 TTL（colab/kaggle/modelscope）：这类后端
 // 的连接失败要记进租约健康冷却，常驻执行端不记。
+func bridgeTargetInstanceID(t preflight.Target) string {
+	if strings.TrimSpace(t.Lease.ID) != "" {
+		return t.Lease.ID
+	}
+	return strings.TrimSpace(t.Health.RuntimeID)
+}
+
 func isColabTarget(b client.Backend, h client.Health) bool {
 	for _, k := range []string{b.Kind, h.RuntimeKind} {
 		switch strings.ToLower(strings.TrimSpace(k)) {
