@@ -757,6 +757,30 @@ func TestComputeRetryDelayRetryAfter(t *testing.T) {
 	}
 }
 
+// TestComputeRetryDelay429RetryAfter：429 走同一套确定性退避，并认
+// Retry-After（取大者、封顶 MaxDelay）。504 的用例在
+// TestComputeRetryDelayRetryAfter；这里钉死 429，避免限流路径回归成
+// 「立即重试」或「忽略 Retry-After」。
+func TestComputeRetryDelay429RetryAfter(t *testing.T) {
+	cfg := DefaultTurnRetryConfig()
+	dec := decideTurnRetry("rejected", "API Error: 429 Too Many Requests")
+	if !dec.retry || dec.rule != "code:429" {
+		t.Fatalf("429 前置判定不对：%+v", dec)
+	}
+	// 无 Retry-After：仍须退避（96–144s），不是立即重试。
+	if d, rule := computeRetryDelay(cfg, 1, "sess-1", "API Error: 429 Too Many Requests", dec); d < 96*time.Second || d > 144*time.Second || rule != "code:429" {
+		t.Errorf("429 无 Retry-After: delay=%s rule=%q, want [96s,144s] code:429", d, rule)
+	}
+	// Retry-After 大于本地退避：取大者。
+	if d, rule := computeRetryDelay(cfg, 1, "sess-1", "API Error: 429 Too Many Requests retry_after=130", dec); d != 130*time.Second || rule != "retry-after:130" {
+		t.Errorf("429 retry_after=130: delay=%s rule=%q, want 130s retry-after:130", d, rule)
+	}
+	// 超大树值封顶 MaxDelay，不能撑爆 idle 窗口。
+	if d, rule := computeRetryDelay(cfg, 1, "sess-1", "API Error: 429 retry-after: 3600", dec); d != 480*time.Second || rule != "retry-after:480" {
+		t.Errorf("429 retry-after=3600: delay=%s rule=%q, want 480s retry-after:480", d, rule)
+	}
+}
+
 // TestTurnRetrierScheduledRuleAndOutcomeSaved：D §7 验收 1–3——504 排期
 // 记 rule=code:504 + trace=，重试 turn 以 end_turn 结束记 OUTCOME saved。
 func TestTurnRetrierScheduledRuleAndOutcomeSaved(t *testing.T) {
@@ -1081,6 +1105,9 @@ func TestTurnRetrierEndTurnSilent429Retried(t *testing.T) {
 	endTurn := "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"stopReason\":\"end_turn\"}}\n"
 	if got := h.tr.ObserveServerLine([]byte(endTurn)); got != nil {
 		t.Fatalf("零产出 + 429 的 end_turn 应扣住重试，got %q", got)
+	}
+	if !h.hasLog("rule=end_turn_silent_code:429") || !h.hasLog("delay=") {
+		t.Fatalf("429 应按退避排期（rule=end_turn_silent_code:429 且带 delay），现有日志：%v", h.logs)
 	}
 	injected := h.waitInject(t)
 	if !strings.Contains(injected, "HTTP 429") || !strings.Contains(injected, "继续") {
@@ -1617,6 +1644,12 @@ func TestClassifyProviderFatal(t *testing.T) {
 		{"Done. Crawl is running in the background.", ""},
 		{"we returned 403 rows from the API", ""},
 		{"API Error: 504 Gateway time-out", ""},
+		// 429/503 是瞬断/限流，不是 billing：只有真正的配额/计费语义
+		// （insufficient_quota 等）才允许标成 ProviderFatalBilling。
+		{"API Error: 429 Too Many Requests", ""},
+		{"API Error: 503 Service Unavailable", ""},
+		{"429 rate limit exceeded; retry later", ""},
+		{"API Error: 429 insufficient_quota", ProviderFatalBilling},
 		{"", ""},
 	}
 	for _, c := range cases {
