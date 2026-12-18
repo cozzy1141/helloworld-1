@@ -284,5 +284,84 @@ class EntrypointTest(unittest.TestCase):
             self._run_reject(env, "loopback")
 
 
+class HealthcheckGuardTest(unittest.TestCase):
+    def _run(self, serve: dict, sink: dict):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bindir = tmp / "bin"
+            bindir.mkdir()
+            serve_path = tmp / "serve.json"
+            sink_path = tmp / "sink.json"
+            serve_path.write_text(json.dumps(serve) + "\n", encoding="utf-8")
+            sink_path.write_text(json.dumps(sink) + "\n", encoding="utf-8")
+            fake_curl = bindir / "curl"
+            fake_curl.write_text(
+                "#!/bin/sh\n"
+                'case "$*" in\n'
+                "  *18790/healthz) cat \"$FAKE_SERVE\" ;;\n"
+                "  *18791/healthz) cat \"$FAKE_SINK\" ;;\n"
+                "  *) exit 7 ;;\n"
+                "esac\n",
+                encoding="utf-8",
+            )
+            fake_curl.chmod(0o755)
+            env = os.environ.copy()
+            env.update(
+                {
+                    "PATH": f"{bindir}:{env.get('PATH', '/usr/bin:/bin')}",
+                    "BRIDGE_LANE_HEALTH_LISTEN": "127.0.0.1:18790",
+                    "BRIDGE_LANE_SINK_LISTEN": "127.0.0.1:18791",
+                    "FAKE_SERVE": str(serve_path),
+                    "FAKE_SINK": str(sink_path),
+                }
+            )
+            return subprocess.run(
+                ["/bin/sh", str(HEALTHCHECK)],
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=5,
+            )
+
+    def _serve(self, **overrides) -> dict:
+        data = {
+            "ok": True,
+            "role": "laneq-serve",
+            "paused": False,
+            "loop_started": True,
+            "degraded": False,
+            "consecutive_errors": 0,
+        }
+        data.update(overrides)
+        return data
+
+    def _sink(self, **overrides) -> dict:
+        data = {"detail": "ok mode=shadow", "mode": "shadow", "paused": False}
+        data.update(overrides)
+        return data
+
+    def test_accepts_unpaused_shadow_contract(self) -> None:
+        proc = self._run(self._serve(), self._sink())
+        self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr!r}")
+
+    def test_rejects_real_mode_sink(self) -> None:
+        proc = self._run(self._serve(), self._sink(detail="ok mode=real", mode="real"))
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("sink mode='real'", proc.stderr)
+
+    def test_rejects_paused_or_degraded_services(self) -> None:
+        proc = self._run(self._serve(), self._sink(paused=True))
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("sink paused!=false", proc.stderr)
+
+        proc = self._run(self._serve(paused=True), self._sink())
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("serve paused!=false", proc.stderr)
+
+        proc = self._run(self._serve(degraded=True, consecutive_errors=1), self._sink())
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("serve degraded/errors", proc.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
