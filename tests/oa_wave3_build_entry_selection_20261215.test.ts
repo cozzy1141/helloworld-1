@@ -67,8 +67,8 @@ function makeRepo(opts: { emitted: string[] }): { repo: string; bin: string; tmp
   return { repo, bin, tmp };
 }
 
-function runRelease(repo: string, bin: string, tmp: string) {
-  return spawnSync("bash", [path.join(repo, "scripts", "build-wave3-release.sh")], {
+function runRelease(repo: string, bin: string, tmp: string, args: string[] = []) {
+  return spawnSync("bash", [path.join(repo, "scripts", "build-wave3-release.sh"), ...args], {
     cwd: repo,
     encoding: "utf-8",
     env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, TMPDIR: tmp },
@@ -132,5 +132,31 @@ test("static guards: isolated temp build output and no stale public/assets searc
   const vitePath = path.join(REPO, "vite.config.ts");
   if (existsSync(vitePath)) {
     assert.match(readFileSync(vitePath, "utf-8"), /publicDir:\s*false/);
+  }
+});
+
+test("freshness check fails when committed live bundle lags source build", () => {
+  const { repo, bin, tmp } = makeRepo({ emitted: ["wave3-app-tXnz1aet.js"] });
+  try {
+    const before = readFileSync(path.join(repo, "public", "index.html"), "utf-8");
+    const r = runRelease(repo, bin, tmp, ["--check"]);
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /STALE committed bundle/);
+    assert.equal(readFileSync(path.join(repo, "public", "index.html"), "utf-8"), before);
+  } finally {
+    rmSync(path.dirname(repo), { recursive: true, force: true });
+  }
+});
+
+test("freshness check passes after release build switches to this source build", () => {
+  const { repo, bin, tmp } = makeRepo({ emitted: ["wave3-app-tXnz1aet.js"] });
+  try {
+    const rel = runRelease(repo, bin, tmp);
+    assert.equal(rel.status, 0, `stdout:\n${rel.stdout}\nstderr:\n${rel.stderr}`);
+    const r = runRelease(repo, bin, tmp, ["--check"]);
+    assert.equal(r.status, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+    assert.match(r.stdout, /wave3 bundle fresh: \/assets\/wave3-app-tXnz1aet\.js/);
+  } finally {
+    rmSync(path.dirname(repo), { recursive: true, force: true });
   }
 });

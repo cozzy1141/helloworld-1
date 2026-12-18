@@ -59,6 +59,8 @@ main:
       script: ': > "${GITHUB_OUTPUT}"'
     - name: 安装依赖
       script: npm ci
+    - name: 校验仓内 bundle 与源码一致（落后即失败）
+      script: bash scripts/build-wave3-release.sh --check
     - name: 生成并切换 Wave 3 生产 bundle
       script: bash scripts/build-wave3-release.sh
     - name: Worker 构建校验（dry-run）

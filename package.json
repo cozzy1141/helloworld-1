@@ -6,6 +6,7 @@
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1",
     "build:wave3": "vite build --config vite.config.ts",
+    "check:bundle-fresh": "bash scripts/build-wave3-release.sh --check",
     "typecheck:app": "tsc -p tsconfig.app.json"
   },
   "keywords": [],
