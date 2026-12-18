@@ -5,14 +5,14 @@
 # 用法：
 #   scripts/relay-stream-drop-root2-repro.sh                  # 当前支验收（必须 PASS）
 #   scripts/relay-stream-drop-root2-repro.sh --baseline [rev] # 把同一测试放进旧代码
-#                                                             # worktree，必须 FAIL（默认 rev=HEAD^）
+#                                                             # worktree，必须 FAIL（默认 rev=origin/beta）
 set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$ROOT"
 TEST='^TestBackendRemovedDrainsActiveTunnel$'
 
 if [[ "${1:-}" == "--baseline" ]]; then
-  rev=${2:-HEAD^}
+  rev=${2:-origin/beta}
   wt=$(mktemp -d /tmp/lane-keeper0048-root2-baseline.XXXXXX)
   cleanup() {
     git -C "$ROOT" worktree remove --force "$wt" >/dev/null 2>&1 || true

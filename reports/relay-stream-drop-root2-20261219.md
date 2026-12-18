@@ -31,17 +31,17 @@ c1f934973af3acf212dfc98437d673e6382e8b1a	refs/heads/fix/relay-stream-drop-root2-
 
 新增回归 `internal/relay/relay_backend_removed_drain_test.go`：`TestBackendRemovedDrainsActiveTunnel` 使用动态 `BackendsSource`，真实注册一条 WS 隧道并把延迟 HTTP 请求发到 `part1` 在途状态，然后从源里删除 `agent` 并调用 `SyncBackends()`。
 
-复现脚本：`scripts/relay-stream-drop-root2-repro.sh --baseline HEAD^`（把同一测试贴进旧代码 worktree，保持旧生产代码不动）。在旧实现上的实际输出：
+复现脚本：`scripts/relay-stream-drop-root2-repro.sh --baseline origin/beta`（把同一测试贴进旧代码 worktree，保持旧生产代码不动）。在旧实现上的实际输出：
 
 ```text
 === RUN   TestBackendRemovedDrainsActiveTunnel
     relay_backend_removed_drain_test.go:95: part2 应恰出现 1 次（0），剩余 ""
-        RELAY-STREAM-DROP backend=agent remote=127.0.0.1:53046 class=tunnel-closed err=tunnel: closed
-        DISCONNECT name=agent remote=127.0.0.1:58326 uptime=0s streams=1 opened=1 rtt_ms=0 err=tunnel: closed
+        RELAY-STREAM-DROP backend=agent remote=127.0.0.1:45100 class=tunnel-closed err=tunnel: closed
+        DISCONNECT name=agent remote=127.0.0.1:46870 uptime=0s streams=1 opened=1 rtt_ms=0 err=tunnel: closed
         DISCONNECT-CLASS name=agent kind=planned dead=false reason="planned: relay closed tunnel (backend-removed)"
---- FAIL: TestBackendRemovedDrainsActiveTunnel (0.02s)
+--- FAIL: TestBackendRemovedDrainsActiveTunnel (0.01s)
 FAIL
-BASELINE_FAIL_CONFIRMED rev=HEAD^ (expected: 在途流被 tunnel-closed/backend-removed 切断)
+BASELINE_FAIL_CONFIRMED rev=origin/beta (expected: 在途流被 tunnel-closed/backend-removed 切断)
 ```
 
 ## 最小修复
