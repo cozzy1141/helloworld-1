@@ -26,24 +26,20 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
-	"regexp"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/stickland1101/bridge/internal/credbroker"
 	"github.com/stickland1101/bridge/internal/credtools"
-	"github.com/stickland1101/bridge/internal/laneinbox"
 )
 
 const (
 	credRepoProbeTimeout    = 10 * time.Second
 	credRepoProbeMaxBody    = 64 << 10
 	credRepoProbeSnippetMax = 512
-	// error_code emitted on the JSON-RPC error frame; surfaceFatalBlocked
-	// turns it into stop_reason=dispatch_repo_probe_failed_blocked and a
-	// lane-inbox blocked event.
+	// error_code emitted on the JSON-RPC error frame; surfaceFatalExhausted
+	// turns it into stop_reason=dispatch_repo_probe_failed_blocked and the
+	// lane-inbox marker of the same name.
 	credRepoProbeBlockedCode = "dispatch_repo_probe_failed"
 )
 
@@ -388,7 +384,7 @@ func (r *acpRunner) repoProbeBlockedResult(pf *credRepoProbeFailure, backend str
 	// it cancelled because the session is ending abnormally.
 	r.revokeDispatchCred("dispatch-repo-probe-failed", true)
 	r.inflight.releaseAll()
-	r.surfaceFatalBlocked(code, backend, msg)
+	r.surfaceFatalExhausted(code, backend, msg, false)
 	if sid := r.currentSID(); sid != "" {
 		r.writeUpstream(sessionErrorNotice(sid, msg))
 	}
@@ -398,58 +394,6 @@ func (r *acpRunner) repoProbeBlockedResult(pf *credRepoProbeFailure, backend str
 	r.emitEnd(1, msg, true)
 	r.endTaskWithCode(1, msg, code)
 	detailForInbox := fmt.Sprintf("repo=%s status=%d denial=%s hint=%s detail=%s", repo, status, denial, hint, detail)
-	r.noteRepoProbeBlocked(code, detailForInbox, msg)
+	r.noteMigrationBlocked(code, detailForInbox, msg)
 	return stepResult{action: stepFatal, code: 1, fatal: msg}
-}
-
-var (
-	credRepoLaneIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
-	credRepoExtIDRe  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,191}$`)
-)
-
-func clipRunes(s string, limit int) string {
-	if limit <= 0 || utf8.RuneCountInString(s) <= limit {
-		return s
-	}
-	r := []rune(s)
-	return string(r[:limit])
-}
-
-// noteRepoProbeBlocked records the structured blocked terminal in the lane
-// inbox via the existing laneinbox.NotifyBlocked writer.
-func (r *acpRunner) noteRepoProbeBlocked(code, detail, msg string) {
-	lane := ""
-	for _, k := range []string{"BRIDGE_LANE_ID", "BRIDGE_LANE", "CODEG_LANE_ID"} {
-		if v := strings.TrimSpace(os.Getenv(k)); v != "" && credRepoLaneIDRe.MatchString(v) {
-			lane = v
-			break
-		}
-	}
-	if lane == "" && r != nil && r.cfg != nil {
-		if v := strings.TrimSpace(r.cfg.lane); credRepoLaneIDRe.MatchString(v) {
-			lane = v
-		}
-	}
-	if lane == "" {
-		return
-	}
-	ext := ""
-	if r != nil {
-		ext = strings.TrimSpace(r.currentSID())
-		if ext == "" && r.cfg != nil {
-			ext = strings.TrimSpace(r.cfg.trace)
-		}
-	}
-	if !credRepoExtIDRe.MatchString(ext) {
-		ext = lane
-	}
-	if _, err := laneinbox.NotifyBlocked("", lane, ext, fmt.Sprintf("%s: %s", code, msg), clipRunes(detail, 256), os.Getenv("BRIDGE_BRANCH"), os.Getenv("BRIDGE_COMMIT")); err != nil {
-		if r != nil && r.logf != nil {
-			r.logf("MIGRATE-INBOX-BLOCKED-ERR lane=%s code=%s err=%v", lane, code, err)
-		}
-		return
-	}
-	if r != nil && r.logf != nil {
-		r.logf("MIGRATE-INBOX-BLOCKED lane=%s code=%s", lane, code)
-	}
 }
