@@ -145,6 +145,8 @@ def test_injection_stages_control_plane_per_repo_envs_for_lane(tmp_path: Path):
         captured: list[dict] = []
         result = wp.provision_workspaces(
             work_root=str(tmp_path / "work"),
+            # Keep this staging test scoped to the four staged repo envs.
+            repos=[dict(item) for item in wp.WORKSPACE_REPOS if item["name"] in REPO_NAMES],
             env=dict(os.environ),
             runner=_auth_runner(tokens, captured),
         )

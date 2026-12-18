@@ -2,6 +2,11 @@
 
 ## 强制条款（派发/merge 任务书必须原文包含）
 
+> 2026-12-19 起 lease bootstrap 也会把常驻派发目录 `/work/okx` 作为普通
+> checkout 准备好（`workspace_provision.WORKSPACE_REPOS`，broker `insteadOf`
+> + `cred-git-helper`）；它只用于 `workdir=/work/okx` 的派发，不替代下面的
+> 隔离 lane 工作区。
+>
 > OKX lane 只允许通过 `harness/okx_hygiene.py::clone_lane()` 建立隔离工作区，
 > 结束（含失败 `finally`）必须调用 `finish_lane()`。**禁止**手写
 > `git clone --filter=tree:0 --no-checkout --single-branch ... /work/okx-merge-<name>`
