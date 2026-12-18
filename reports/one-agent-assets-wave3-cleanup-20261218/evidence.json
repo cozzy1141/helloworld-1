@@ -1,0 +1,237 @@
+[
+  {
+    "name": "wave3-app-BZUnn3qe.js",
+    "size": 1008605,
+    "sha256": "d371944c53e6d4d3d07c732189e3c6b165b1f3353017c8bec2c23625b4545369",
+    "in_main_bz": true,
+    "in_beta_live": false,
+    "in_beta_chu": false,
+    "in_beta_cq": false,
+    "outside_refs": [
+      "reports/oa-obs1-merge-20261203.md",
+      "reports/oa-obs1-stopretry-20261205.md",
+      "reports/oa-darkmode-merge-20261206.md",
+      "reports/oa-vault-g0-merge-20261203.md",
+      "reports/oa-obs1-merge-20261205.md",
+      "reports/oa-rebuild-20261204.md",
+      "reports/oa-vault-g0fix-r3-20261203.md",
+      "reports/oa-rebuild-20261203.md",
+      "reports/oa-p2-merge-20261205.md",
+      "reports/oa-obs1-bundlefix-20261205.md",
+      "reports/oa-obs1-copyfix-20261203.md",
+      "reports/evidence-oa-vault-g0fix-r3-20261203/g3-bundle-assert-default.txt",
+      "reports/evidence-oa-vault-g0fix-r3-20261203/g3-browser.txt",
+      "reports/oa-mcp-kv-deploy-20261205-evidence/home.html"
+    ],
+    "nonreport_refs": []
+  },
+  {
+    "name": "wave3-app-anthropic-messages-C1tXVG-4.js",
+    "size": 217841,
+    "sha256": "c6d5fb54270398817bfe07a220f6bc8163e8c958756a0be94cbfd1f899ec8b0a",
+    "in_main_bz": true,
+    "in_beta_live": false,
+    "in_beta_chu": false,
+    "in_beta_cq": false,
+    "outside_refs": [],
+    "nonreport_refs": []
+  },
+  {
+    "name": "wave3-app-classifier-shared-B-bWC2Tz.js",
+    "size": 1946,
+    "sha256": "a7ceec046739521b741c2811a1a0a595ed09c592ded76497bb7d51427a85fb3c",
+    "in_main_bz": true,
+    "in_beta_live": false,
+    "in_beta_chu": false,
+    "in_beta_cq": false,
+    "outside_refs": [],
+    "nonreport_refs": []
+  },
+  {
+    "name": "wave3-app-client-TztknZZ0.js",
+    "size": 395873,
+    "sha256": "873783a93442d2ebff34857cf0ef460fe52dc968e6ab74cafbda5785f1b07f79",
+    "in_main_bz": true,
+    "in_beta_live": false,
+    "in_beta_chu": false,
+    "in_beta_cq": false,
+    "outside_refs": [
+      "reports/oa-decision-d-entry-20261201.md",
+      "reports/oa-s2-f1-release-20261202.md",
+      "reports/merge-vault-write-contract-20261201.md",
+      "reports/evidence-oa-vault-merge-20261203/g3-product-build.txt"
+    ],
+    "nonreport_refs": []
+  },
+  {
+    "name": "wave3-app-github-copilot-headers-DJz8daDq.js",
+    "size": 11884,
+    "sha256": "aa1b7b9792d7cb658da6c527237d00ef53424f67c00568c07b3eb3130327ff07",
+    "in_main_bz": true,
+    "in_beta_live": false,
+    "in_beta_chu": false,
+    "in_beta_cq": false,
+    "outside_refs": [],
+    "nonreport_refs": []
+  },
+  {
+    "name": "wave3-app-google-generative-ai-8j36H4iY.js",
+    "size": 478007,
+    "sha256": "121117d840f828a0036093fc4b8c4b6796df3931c51b42b8862f22082b35c56f",
+    "in_main_bz": true,
+    "in_beta_live": false,
+    "in_beta_chu": false,
+    "in_beta_cq": false,
+    "outside_refs": [],
+    "nonreport_refs": []
+  },
+  {
+    "name": "wave3-app-node.browser-CW9JMCPE.js",
+    "size": 2136,
+    "sha256": "54d242264d9bde8963b8b3d2320f049512fe31f5d7a88d5d012a487ed7e789f0",
+    "in_main_bz": true,
+    "in_beta_live": false,
+    "in_beta_chu": false,
+    "in_beta_cq": false,
+    "outside_refs": [],
+    "nonreport_refs": []
+  },
+  {
+    "name": "wave3-app-node.browser-JjWe8nZZ.js",
+    "size": 574,
+    "sha256": "9e3a2b2018219292c25d8c676ca3238cbfb220f844be1926291ba975f61937dd",
+    "in_main_bz": true,
+    "in_beta_live": false,
+    "in_beta_chu": false,
+    "in_beta_cq": false,
+    "outside_refs": [],
+    "nonreport_refs": []
+  },
+  {
+    "name": "wave3-app-openai-completions-C88tp7fT.js",
+    "size": 24464,
+    "sha256": "f5745b2420f07ff64027316fef1ab3c7e8f99a8249c46e86a401c1b6430b3742",
+    "in_main_bz": true,
+    "in_beta_live": false,
+    "in_beta_chu": false,
+    "in_beta_cq": false,
+    "outside_refs": [],
+    "nonreport_refs": []
+  },
+  {
+    "name": "wave3-app-openai-decisions-6h-ynDK8.js",
+    "size": 3290,
+    "sha256": "830dd135b51e0a1eb4a6570915b1a4f0b850dd7aa35ab51bc98b203beeacca6a",
+    "in_main_bz": true,
+    "in_beta_live": false,
+    "in_beta_chu": false,
+    "in_beta_cq": false,
+    "outside_refs": [],
+    "nonreport_refs": []
+  },
+  {
+    "name": "wave3-app-openai-prompt-cache-h_V5PL7P.js",
+    "size": 118,
+    "sha256": "8faa62192fa293413035507fcd99e641d311afc41e06b18b3024b0a8d5bc5607",
+    "in_main_bz": true,
+    "in_beta_live": false,
+    "in_beta_chu": false,
+    "in_beta_cq": false,
+    "outside_refs": [
+      "reports/oa-s2-f1-release-20261202.md",
+      "reports/merge-vault-write-contract-20261201.md",
+      "reports/evidence-oa-vault-merge-20261203/g3-product-build.txt"
+    ],
+    "nonreport_refs": []
+  },
+  {
+    "name": "wave3-app-openai-responses-BzwsQaaP.js",
+    "size": 20877,
+    "sha256": "3cf799bcd718d4dfc1a4870ad8e51168d88bdec2a05bb205840909907e161f8a",
+    "in_main_bz": true,
+    "in_beta_live": false,
+    "in_beta_chu": false,
+    "in_beta_cq": false,
+    "outside_refs": [],
+    "nonreport_refs": []
+  },
+  {
+    "name": "wave3-app-openrouter-cost-Dn0t07DV.js",
+    "size": 608,
+    "sha256": "7480ab4f5e1a03fe8a88e1dd13d782c836afe64f795fb2d15871d84b04922e7c",
+    "in_main_bz": true,
+    "in_beta_live": true,
+    "in_beta_chu": true,
+    "in_beta_cq": true,
+    "outside_refs": [
+      "reports/oa-s2-f1-release-20261202.md",
+      "reports/merge-vault-write-contract-20261201.md",
+      "reports/oa-obs1-merge-20261205.md",
+      "reports/evidence-oa-vault-merge-20261203/g3-product-build.txt",
+      "reports/oa-gap-q3-20261206-browser-evidence/results.json",
+      "reports/oa-piai-browser-20261214-evidence/build-baseline.txt"
+    ],
+    "nonreport_refs": []
+  },
+  {
+    "name": "wave3-app-openrouter-images-e8kVR47-.js",
+    "size": 2422,
+    "sha256": "bec68894e498e8522b21fbb79eb2e2c2ef68d28b27884b4e2702a8d6ddd7c8f0",
+    "in_main_bz": true,
+    "in_beta_live": false,
+    "in_beta_chu": false,
+    "in_beta_cq": false,
+    "outside_refs": [],
+    "nonreport_refs": []
+  },
+  {
+    "name": "wave3-app-provider-retry-CYnCh6O4.js",
+    "size": 3739,
+    "sha256": "f2bc703afe1b77af43999a07ac6466b8efa4e6dc238ab467f45c3a586d1c292d",
+    "in_main_bz": true,
+    "in_beta_live": false,
+    "in_beta_chu": false,
+    "in_beta_cq": false,
+    "outside_refs": [],
+    "nonreport_refs": []
+  },
+  {
+    "name": "wave3-app-sanitize-unicode-cmozpu7l.js",
+    "size": 125,
+    "sha256": "b5693701f50d13c5d22f352b3dca41c312f2aa36bbc0d24df19dfabd34149ccf",
+    "in_main_bz": true,
+    "in_beta_live": true,
+    "in_beta_chu": true,
+    "in_beta_cq": true,
+    "outside_refs": [
+      "reports/oa-s2-f1-release-20261202.md",
+      "reports/merge-vault-write-contract-20261201.md",
+      "reports/evidence-oa-vault-merge-20261203/g3-product-build.txt",
+      "reports/oa-gap-q3-20261206-browser-evidence/results.json",
+      "reports/oa-piai-browser-20261214-evidence/build-baseline.txt"
+    ],
+    "nonreport_refs": []
+  },
+  {
+    "name": "wave3-app-transform-messages-BAjXbwET.js",
+    "size": 10307,
+    "sha256": "e7886a9b5d2ce3c1ca86b8dd91ea6cc3ed65c4eab7670cacddd5e52b2aa8f53e",
+    "in_main_bz": true,
+    "in_beta_live": false,
+    "in_beta_chu": false,
+    "in_beta_cq": false,
+    "outside_refs": [],
+    "nonreport_refs": []
+  },
+  {
+    "name": "wave3-app-typesafe-system-one-CfS6aosh.js",
+    "size": 3634,
+    "sha256": "f2c98b842de2468a418bba68588942899989d2539a35e33f59d012a11f97b694",
+    "in_main_bz": true,
+    "in_beta_live": false,
+    "in_beta_chu": false,
+    "in_beta_cq": false,
+    "outside_refs": [],
+    "nonreport_refs": []
+  }
+]
