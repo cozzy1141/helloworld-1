@@ -411,3 +411,49 @@ func TestRewriteArgsAddsNoLocalFallback(t *testing.T) {
 		t.Fatalf("-no-local-fallback 应恰出现 1 次，实际 %d: %v", n, out2)
 	}
 }
+
+// MEM-1 声明通道：所有驱动渲染出的 spec 都必须把 BRIDGE_EST_MB /
+// BRIDGE_LANE 放进 acp-remote 的 -env 白名单，否则派发侧注入的 lane/est
+// 到不了远端（antigravity 独立渲染路径曾漏掉这两个键）。
+func TestDriverSpecEnvWhitelistCarriesLaneDeclaration(t *testing.T) {
+	envValue := func(args []string) string {
+		for i := 0; i+1 < len(args); i++ {
+			if args[i] == "-env" {
+				return args[i+1]
+			}
+		}
+		return ""
+	}
+	check := func(label, val string) {
+		t.Helper()
+		for _, want := range []string{"BRIDGE_LANE", "BRIDGE_EST_MB"} {
+			if !strings.Contains(","+val+",", ","+want+",") {
+				t.Errorf("%s -env 白名单缺少 %s: %q", label, want, val)
+			}
+		}
+	}
+	for _, d := range All() {
+		spec, err := RenderSpec(opencodeTemplate(), d, "sk-gateway-key")
+		if err != nil {
+			t.Fatalf("%s 渲染失败: %v", d.RegistryID, err)
+		}
+		for plat, tgt := range spec.Spec.Binary {
+			check(d.RegistryID+"/"+plat, envValue(tgt.Args))
+		}
+	}
+	raw, err := RenderAntigravitySpec("antigravity-remote")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Spec struct {
+			Binary map[string]struct {
+				Args []string `json:"args"`
+			} `json:"binary"`
+		} `json:"spec"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	check("antigravity-remote", envValue(doc.Spec.Binary["linux-x86_64"].Args))
+}

@@ -119,8 +119,16 @@ func TestRenderAntigravitySpec(t *testing.T) {
 	if !hasArg(args, "-adapter", "/work/antigravity/agy_acp_server.par") {
 		t.Errorf("args 缺少 -adapter 落点：%v", args)
 	}
-	if !hasArg(args, "-env", "AGY_LLM_GATEWAY_API_KEY") {
-		t.Errorf("args 缺少 -env AGY_LLM_GATEWAY_API_KEY：%v", args)
+	envKeys := ""
+	for i, a := range args {
+		if a == "-env" && i+1 < len(args) {
+			envKeys = args[i+1]
+		}
+	}
+	for _, want := range []string{"AGY_LLM_GATEWAY_API_KEY", "BRIDGE_LANE", "BRIDGE_EST_MB"} {
+		if !strings.Contains(","+envKeys+",", ","+want+",") {
+			t.Errorf("args -env 缺少 %s：%q", want, envKeys)
+		}
 	}
 	for _, a := range args {
 		if strings.HasPrefix(a, "AGY_LLM_GATEWAY_API_KEY=") {

@@ -151,7 +151,33 @@ def main() -> int:
         r = run("check", "--repo-root", str(repo), "--manifest", str(manifest_path))
         assert r.returncode != 0 and "dist sha mismatch" in r.stdout, r.stdout
 
-    print("PASS test_pi_acp_dist_sync (5 scenarios)")
+        # 6) smoke runs a real initialize round trip against an explicit adapter
+        good = tmp / "fake_adapter.js"
+        write(good, """
+const readline = require("readline");
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const req = JSON.parse(line);
+  process.stdout.write(JSON.stringify({
+    jsonrpc: "2.0", id: req.id,
+    result: { protocolVersion: 1, agentInfo: { name: "pi-acp" } }
+  }) + "\\n");
+  process.exit(0);
+});
+""")
+        r = run("smoke", "--adapter", str(good), "--cwd", str(tmp))
+        assert r.returncode == 0, r.stdout
+        assert "INITIALIZE-SMOKE label=explicit-adapter " in r.stdout, r.stdout
+        assert 'rc=0 response={"jsonrpc":"2.0","id":1' in r.stdout, r.stdout
+        assert "PASS initialize smoke" in r.stdout, r.stdout
+
+        # 7) smoke fails closed when initialize gets no valid response
+        bad = tmp / "bad_adapter.js"
+        write(bad, "process.stderr.write('boom\\n'); process.exit(7);\n")
+        r = run("smoke", "--adapter", str(bad), "--cwd", str(tmp))
+        assert r.returncode != 0 and "initialize smoke failed" in r.stdout, r.stdout
+
+    print("PASS test_pi_acp_dist_sync (7 scenarios)")
     return 0
 
 

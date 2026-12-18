@@ -91,7 +91,7 @@ func RenderAntigravitySpec(registryID string) ([]byte, error) {
 	args := []string{
 		"-backend", "agent",
 		"-adapter", d.AdapterPath,
-		"-env", d.Auth.EnvKey,
+		"-env", driverEnvWhitelist(d),
 	}
 	for _, k := range setKeys {
 		args = append(args, "-set", k+"="+d.Env[k])
