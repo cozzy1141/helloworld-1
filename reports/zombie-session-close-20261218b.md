@@ -1,45 +1,38 @@
-# DB 僵尸会话 5663/5699 官方 API 收口实现（B）
+# DB 僵尸会话 5663/5699 官方 API 收口（rebase 任务 6125）
 
-- Lane：`fix/zombie-session-close-20261218b`
-- Marker：`ZOMBIE-SESSION-CLOSE-B-DONE`
-- 基线：`main@3cc0ea3`
-- 实现提交：`94dc952`（internal/sched）、`522fcd9`（cmd/bridge + docs）+ 本报告提交
+- Lane：`fix/zombie-session-close-rebase-20261218`（任务 6125）
+- Marker：`ZOMBIE-SESSION-CLOSE-REBASE-DONE`
+- 源分支：`fix/zombie-session-close-20261218b@d56395c`
+- 当前基线：`main@b4ce142`（`ls-remote` 实测；账本原记 `3cc0ea3`，main 已前进）
+- rebase 后提交：`8ed8ace`（internal/sched）、`bcdce52`（cmd/bridge + docs）、
+  `049c06b`（原 B 报告）、`b0163d9`（源分支删除 403 记录）+ 本报告更新提交
+- 上游原提交对应：`94dc952` → `8ed8ace`，`522fcd9` → `bcdce52`，
+  `78e1bb6` → `049c06b`，`d56395c` → `b0163d9`
 - 审计依据：`fix/zombie-session-audit-20261218@4d86ff5`
   `reports/zombie-session-audit-20261218.md`（5663/5699 为真僵尸，非 length 静默；
   给出官方 API fail-closed 方案）
-- 范围：按审计方案复用 6034 旧实现，补到当前 main；不直接改 SQLite，不触碰
+- 范围：按审计方案复用旧实现，rebase 到当前 main；不直接改 SQLite，不触碰
   5663/5699 线上状态。
 
-## Gate0 与会话迁移说明
+## Gate0 与隔离目录
 
-- 新租约上重新核对：`hostname=2eb2fddd80b3`，`/work` 存在，`df /work` 可用约
-  106G；`/work/bridge` 为 git 仓，`url.*.insteadOf` 指向 broker
-  `code.stickland.top`。隔离目录 `/work/bridge-lane-zombie18b`、`/tmp/lane-zombie18b`。
-- 上一个 turn 因网关错误/会话迁移中断；迁移后核对发现旧主机上的
-  `/work/bridge-lane-zombie18b` 与 `/tmp/lane-zombie18b` 已不存在。本轮以磁盘现状
-  为准，在新隔离目录重新 clone、重新应用已审阅的旧实现提交并重新跑测试与冒烟，
-  未声称旧中间产物仍在。
+- 本轮复核：`hostname=c158420dc3e3`（非 `hcss-ecs-47d5`；12 位 hex 主机名不单独
+  判沙箱，按正面条件放行）；`/work` 存在且可写；`df -h /work` 可用约 106G（>=20G）。
+- `git config --get-regexp insteadof` 已存在 broker rewrite（GitHub/CNB → 
+  `code.stickland.top/v1/cred/v1/git/git/...`），隔离 clone 直接经 broker。
+- 唯一隔离目录：`/work/bridge-zombie2248`；会话专属临时目录：
+  `/tmp/lane-zombie2248`；未共享 `/work/bridge` checkout，未直连 github.com。
+- 基线复现使用独立 detached worktree `/tmp/lane-zombie2248/main-baseline` 构建
+  `bridge-main`；分支验证构建 `bridge-branch`。
 
-## 与旧分支 `fix/zombie-session-close-20261218@fb8ad61` 的关系与取舍
+## 判定与安全收口实现（沿用审计方案）
 
-- `ls-remote` 核对旧分支头仍为 `fb8ad61`，审计报告支头为 `4d86ff5`。
-- 旧分支从旧 `beta@c46b0ce` 分出，diff 范围含大量与僵尸收口无关的 beta 合并历史
-  （254 文件、3 万+ 行）；直接在其上续会带着旧 beta 分叉，不利于合入当前 main。
-- 旧分支真正相关改动仅 3 个提交：
-  - `793def3` `internal/sched`（官方 API 客户端扩展 + `CloseZombieSessions` + 单测）
-  - `0c27e11` `cmd/bridge sched close-zombies` CLI + 验收测试 + 文档
-  - `fb8ad61` 旧结算报告
-- 审计报告明确“建议复用/合入该实现，而不是在审计 lane 重写”。因此本轮不重复
-  实现，**将 `793def3`、`0c27e11` 精确 cherry-pick 到当前 main**（对应 `94dc952`、
-  `522fcd9`），保留其验收测试原样（未改验收脚本）；旧报告不复制，改为本 B 结算报告。
-
-## 实现要点（沿用审计方案）
-
-- 新增 `internal/sched/zombieclose.go`：`CloseZombieSessions` 必须同时满足：
+- `internal/sched/zombieclose.go`：`CloseZombieSessions` 必须同时满足：
   1. conversation 仍为 `in_progress`；
   2. `updated_at` 停长 >= 阈值（默认 6h，安全下限 1h）；
   3. 转录文件存在且 mtime 停长 >= 同一阈值；
-  4. 间隔 `SampleWindow`（默认 30s，下限 1s）两次 stat，size 与 mtime 不变；
+  4. 间隔 `SampleWindow`（默认 30s，下限 1s）两次 stat，size 与 mtime 不变
+     （增长即跳过）；
   5. 无活 ACP 连接绑定；连接列表/快照/会话列表任一读失败即 fail-closed 跳过。
 - 收口走官方 `POST /api/update_conversation_status`
   `{"conversationId": <int>, "status": "cancelled"}`；默认 dry-run，单次最多 5 条、
@@ -49,111 +42,122 @@
 - `cmd/bridge/sched_zombieclose.go` 接入 `bridge sched close-zombies`，默认 dry-run，
   `-apply` 才调用更新端点。全程不直接改 DB。
 
-## FAIL_TO_PASS / 验收测试
+## FAIL_TO_PASS：main 基线复现无收口能力 → rebase 分支转绿
 
-旧分支报告记录基线失败为 `bridge sched close-zombies` 落入通用 flag 解析
-（`flag provided but not defined: -apply`，exit 2）。本轮 cherry-pick 后原验收脚本
-`cmd/bridge/sched_zombieclose_accept_test.go::TestZombieSessionClosedViaOfficialAPI`
-（构建真实 bridge 二进制 + fake codeg HTTP server，fixture 5663）真跑通过：
+夹具（`/tmp/lane-zombie2248/fixture_smoke.py`）：Python 标准库 fake codeg HTTP server，
+dummy Bearer token；5663 为停长 36h + 转录不增长的僵尸；5699 停长 38h，在首个
+`acp_list_connections` 后 0.45s 向转录追加一行，触发双快照增长；无活连接。
+两只会话均只在 fixture 内存态，未接触生产 DB/codeg。
+
+main 基线（真实二进制 `bridge-main`，同一夹具同一命令）：
 
 ```text
-$ TMPDIR=/tmp/lane-zombie18b go test ./cmd/bridge -run TestZombieSessionClosedViaOfficialAPI -count=1 -v
-=== RUN   TestZombieSessionClosedViaOfficialAPI
-    sched_zombieclose_accept_test.go:144: CLI output: zombie-close: candidates=1 closed=1 would_close=0 verified=1 dry_run=false ... 
-          cancelled conversation=5663 status=in_progress->cancelled ... reason=zombie: stalled + transcript non-growing + no live connection
---- PASS: TestZombieSessionClosedViaOfficialAPI (2.64s)
-PASS
-ok  	github.com/stickland1101/bridge/cmd/bridge	2.661s
-ACCEPT_RC=0
+$ python3 /tmp/lane-zombie2248/fixture_smoke.py baseline /tmp/lane-zombie2248/bridge-main
+FIXTURE=baseline BIN=/tmp/lane-zombie2248/bridge-main
+CMD=/tmp/lane-zombie2248/bridge-main sched close-zombies -apply -sample-window 1s
+RC=2 ELAPSED=0.03s
+STDOUT=''
+STDERR='flag provided but not defined: -apply\nUsage of sched close-zombies:\n  -agent string\n ...'
+FAKE_UPDATES=[]
+FAKE_STATE={"5699":"in_progress","5663":"in_progress"}
+FAKE_GROWTH=[]
+AUDIT_RECORDS=0
+ASSERT_BASELINE=PASS
 ```
 
-## 相关包测试与构建
+rebase 分支（真实二进制 `bridge-branch`，同一夹具同一命令）：
 
 ```text
-$ TMPDIR=/tmp/lane-zombie18b go test ./internal/sched -count=1
-ok  	github.com/stickland1101/bridge/internal/sched	3.030s
-SCHED_RC=0
+$ python3 /tmp/lane-zombie2248/fixture_smoke.py branch /tmp/lane-zombie2248/bridge-branch
+FIXTURE=branch BIN=/tmp/lane-zombie2248/bridge-branch
+CMD=/tmp/lane-zombie2248/bridge-branch sched close-zombies -apply -sample-window 1s
+RC=0 ELAPSED=2.25s
+STDOUT='zombie-close: candidates=2 closed=1 would_close=0 verified=1 dry_run=false skipped_live=0 skipped_growing=1 skipped_recent=0 skipped_missing_transcript=0 skipped_limit=0\n  skipped_growing conversation=5699 status=in_progress-> age=136800s agent=custom:pi-remote branch=fix/growing-5699 transcript_bytes=37 reason=transcript grew between two snapshots\n  cancelled conversation=5663 status=in_progress->cancelled age=129600s agent=custom:pi-remote branch=fix/zombie-5663 transcript_bytes=20 reason=zombie: stalled + transcript non-growing + no live connection\n'
+STDERR=''
+FAKE_UPDATES=[{"conversationId":5663,"status":"cancelled"}]
+FAKE_STATE={"5699":"in_progress","5663":"cancelled"}
+FAKE_GROWTH=[{"size":37,"at":1797607034.1653717}]
+AUDIT_RECORDS=1
+AUDIT_BRIEF={"dry_run":false,"candidates":2,"closed":1,"verified":1,"skipped_growing":1,"actions":[{"conversation_id":5699,"result":"skipped_growing","reason":"transcript grew between two snapshots"},{"conversation_id":5663,"result":"cancelled","reason":"zombie: stalled + transcript non-growing + no live connection"}]}
+ASSERT_BRANCH=PASS
+```
 
-$ TMPDIR=/tmp/lane-zombie18b go test ./cmd/bridge -count=1
-ok  	github.com/stickland1101/bridge/cmd/bridge	35.159s
-CMD_BRIDGE_RC=0
+结论：5663 仅通过官方 `update_conversation_status` 收口一次；5699 因双快照间
+转录增长被拒，无 update 调用，仍保持 `in_progress`。
 
-$ go build ./...
-BUILD_RC=0
+验收测试 `TestZombieSessionClosedViaOfficialAPI`（真实 bridge 二进制 + fake
+codeg HTTP server）亦转绿：
 
-$ go vet ./internal/sched ./cmd/bridge
+```text
+$ cd /work/bridge-zombie2248 && go test ./cmd/bridge -run TestZombieSessionClosedViaOfficialAPI -count=1 -v
+=== RUN   TestZombieSessionClosedViaOfficialAPI
+    sched_zombieclose_accept_test.go:144: CLI output: zombie-close: candidates=1 closed=1 would_close=0 verified=1 dry_run=false skipped_live=0 skipped_growing=0 skipped_recent=0 skipped_missing_transcript=0 skipped_limit=0
+          cancelled conversation=5663 status=in_progress->cancelled age=129615s agent=custom:pi-remote branch=fix/fixture transcript_bytes=15 reason=zombie: stalled + transcript non-growing + no live connection
+--- PASS: TestZombieSessionClosedViaOfficialAPI (15.94s)
+PASS
+ok  	github.com/stickland1101/bridge/cmd/bridge	16.025s
+ACCEPT_TEST_RC=0
+```
+
+## PASS_TO_PASS：相关测试、构建与 bridge 真启动探活
+
+```text
+$ cd /work/bridge-zombie2248 && go test ./internal/sched -count=1
+ok  	github.com/stickland1101/bridge/internal/sched	6.585s
+SCHED_TEST_RC=0
+
+$ cd /work/bridge-zombie2248 && go test ./cmd/bridge -count=1
+ok  	github.com/stickland1101/bridge/cmd/bridge	50.252s
+CMD_BRIDGE_TEST_RC=0
+
+$ cd /work/bridge-zombie2248 && go build ./...
+BUILD_ALL_RC=0
+$ cd /work/bridge-zombie2248 && go vet ./internal/sched ./cmd/bridge
 VET_RC=0
 ```
 
-现有单测覆盖：停长僵尸收口、活连接跳过、转录增长跳过、转录最近写入跳过、会话
-太新/缺转录跳过、dry-run、连接/快照/列表错误 fail-closed、非 in_progress 跳过、
-`max-close` 上限与最旧优先、update 报错降级 warning、鉴权与 `null` 响应拒绝等。
-
-## 冒烟（固定段：真实启动 bridge 二进制 + 真实调用收口接口 fixture）
-
-修改模块：`internal/sched`（会话判定/官方 API 客户端）与 `cmd/bridge`
-（`sched close-zombies` CLI/审计）。使用本地 Python 标准库 fake codeg HTTP server
-（要求 dummy Bearer token，实现 `list_all_conversations`、`acp_list_connections`、
-`acp_get_session_snapshot`、`update_conversation_status`）与夹具转录；无生产写入，
-不连接线上 codeg。
-
-命令：
-
-```bash
-$ cd /work/bridge-lane-zombie18b
-$ TMPDIR=/tmp/lane-zombie18b go build -o /tmp/lane-zombie18b/bridge-smoke ./cmd/bridge
-BUILD_RC=0
-$ python3 /tmp/lane-zombie18b/smoke.py
-```
-
-输出原文（脱敏，dummy token 未写入）：
+bridge 真启动探活（真实 `bridge-branch` 启动 `mcp-bridge`，监听随机 loopback
+端口，临时 dummy secret 文件，真实 HTTP 请求 `/healthz`；随后 SIGTERM）：
 
 ```text
---- dry-run zombie 5663 ---
-CMD: bridge sched close-zombies -sample-window 1s
-RC: 0
-STDOUT: zombie-close: candidates=1 closed=0 would_close=1 verified=0 dry_run=true skipped_live=0 skipped_growing=0 skipped_recent=0 skipped_missing_transcript=0 skipped_limit=0
-  dry-run conversation=5663 status=in_progress->cancelled age=129600s agent=custom:pi-remote branch=smoke/fixture transcript_bytes=15 reason=all zombie criteria met; would cancel via /api/update_conversation_status
---- apply zombie 5663 ---
-CMD: bridge sched close-zombies -apply -sample-window 1s
-RC: 0
-STDOUT: zombie-close: candidates=1 closed=1 would_close=0 verified=1 dry_run=false skipped_live=0 skipped_growing=0 skipped_recent=0 skipped_missing_transcript=0 skipped_limit=0
-  cancelled conversation=5663 status=in_progress->cancelled age=129601s agent=custom:pi-remote branch=smoke/fixture transcript_bytes=15 reason=zombie: stalled + transcript non-growing + no live connection
-FAKE_STATE_ZOMBIE: {"status": "cancelled", "updates": [{"conversationId": 5663, "status": "cancelled"}]}
---- apply live transcript growth 5699 ---
-CMD: bridge sched close-zombies -apply -sample-window 1s
-RC: 0
-STDOUT: zombie-close: candidates=1 closed=0 would_close=0 verified=0 dry_run=false skipped_live=0 skipped_growing=1 skipped_recent=0 skipped_missing_transcript=0 skipped_limit=0
-  skipped_growing conversation=5699 status=in_progress-> age=129602s agent=custom:pi-remote branch=smoke/fixture transcript_bytes=29 reason=transcript grew between two snapshots
-FAKE_STATE_LIVE: {"status": "in_progress", "updates": []}
-SMOKE_RC=0
+$ python3 /tmp/lane-zombie2248/startup_probe.py
+CMD=/tmp/lane-zombie2248/bridge-branch mcp-bridge -listen 127.0.0.1:58725 -secret-file /tmp/lane-zombie2248/startup-5yz5pk5i/mcp.secret -target 127.0.0.1:1
+HEALTH_HTTP=200 BODY='ok' LAST_ERR=None
+PROC_RC_AFTER_TERM=-15
+STDERR='2026/12/18 15:21:53 mcp-bridge: generated secret /tmp/lane-zombie2248/startup-5yz5pk5i/mcp.secret\n2026/12/18 15:21:53 mcp-bridge listen=127.0.0.1:58725 target=127.0.0.1:1 secret=/tmp/lane-zombie2248/startup-5yz5pk5i/mcp.secret\n'
+STARTUP_PROBE=PASS
+PROBE_RC=0
+
+$ env -i PATH="$PATH" HOME=/tmp/lane-zombie2248/probe-home /tmp/lane-zombie2248/bridge-branch sched status
+SCHED_STATUS_RC=0
 ```
 
-审计 JSONL 产生 dry-run/apply/活会话拒绝三行，均含 `event:"zombie-close"`、
-`conversation_id`、`result`；活会话行 `skipped_growing` 且无 update 调用，证明
-transcript 增长时绝不误关。
+## 冒烟（修改模块 + 确切命令 + 原文/状态码）
 
-## PASS_TO_PASS
+修改模块：`internal/sched`（会话判定/官方 API 客户端）与 `cmd/bridge`
+（`sched close-zombies` CLI/审计）。使用真实构建二进制 + 本地 fake codeg HTTP
+server + 夹具转录；无生产写入、无 DB 直改。
 
-- 未修改 spawn / lane_notify / 四仓读相关路径；仅新增 sched 僵尸收口文件与
-  `sched.go` 子命令分派。
-- 活会话（转录两次 stat 间增长）在冒烟中实际被拒：`skipped_growing=1`、无
-  `/api/update_conversation_status` 调用、状态保持 `in_progress`。
+- `internal/sched`：`go test ./internal/sched -count=1` → `ok`、`SCHED_TEST_RC=0`；
+  并经由真实 `bridge-branch` 触发 API 调用，fake server 实际收到 401 鉴权校验后
+  的合法请求并记录 `FAKE_UPDATES=[{"conversationId":5663,"status":"cancelled"}]`。
+- `cmd/bridge`：`python3 /tmp/lane-zombie2248/fixture_smoke.py branch ...` 原文见上，
+  `RC=0`、`ASSERT_BRANCH=PASS`；5699 输出 `skipped_growing` 且 `FAKE_STATE` 保持
+  `in_progress`，5663 输出 `cancelled`、`verified=1`、审计 JSONL 1 行。
+- bridge 真启动探活：`mcp-bridge` `/healthz` → `HEALTH_HTTP=200 BODY='ok'`，
+  `STARTUP_PROBE=PASS`；`bridge sched status` → `SCHED_STATUS_RC=0`。
 
 ## 新问题
 
-- 迁移后旧主机隔离目录不可达，本轮已在当前主机隔离目录重新落盘并复测；此前
-  未推分支，无远端中间状态丢失。未发现新的功能性问题。
-- 尝试删除旧源分支 `fix/zombie-session-close-20261218` 一次被 broker 返回 HTTP 403，
-  已如实记录且未重试，需有权限方清理该旧分支（不影响新分支实现/验收）。
+无（本轮 rebase 与复测未发现新问题）。
 
-## 分支推送与源分支清理
+历史注记（非本轮新增）：旧源分支 `fix/zombie-session-close-20261218` 删除一次被
+broker 返回 HTTP 403，已如实记录未重试；需有权限方清理，不影响本分支实现/验收。
 
-- 已推送 `fix/zombie-session-close-20261218b`（不推 beta/main）。
-- 未部署、未在控制面线上 codeg 或 5663/5699 上实际执行；线上收口仍由主会话按审计
-  报告步骤 dry-run 核对后再 `-apply`。
-- 源分支清理尝试一次：`git push origin --delete fix/zombie-session-close-20261218`
-  返回 `HTTP 403`（`DELETE_RC=1`），未重试；`ls-remote` 复核旧源分支仍为
-  `fb8ad61`，新分支头已推送。
+## 分支推送与线上收口边界
 
-ZOMBIE-SESSION-CLOSE-B-DONE
+- 仅推送本任务分支 `fix/zombie-session-close-rebase-20261218`，不直推 main/beta。
+- 未部署、未在控制面线上 codeg 或 5663/5699 上实际执行；线上收口仍由主会话按
+  `docs/zombie-session-closeout.md` 先 dry-run 核对再 `-apply`。
+
+ZOMBIE-SESSION-CLOSE-REBASE-DONE
