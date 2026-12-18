@@ -468,6 +468,12 @@ func (r *acpRunner) awaitAdmission(deadline time.Time, targets []preflight.Targe
 	if r.gateSuspendCap(deadline) && !time.Now().Before(deadline) {
 		return time.Time{}, nil, rejected
 	}
+	// Deploy drain/pause gate: while the credential broker is rebuilding, a
+	// queued spawn stays queued (handshake already answered locally) instead
+	// of being admitted onto a lease where capability issuance can only fail.
+	if !r.holdForCredPlane(deadline) {
+		return time.Time{}, nil, rejected
+	}
 	if len(targets) > 0 {
 		return time.Time{}, targets, rejected
 	}
