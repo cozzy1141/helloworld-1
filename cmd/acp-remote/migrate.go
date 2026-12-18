@@ -892,7 +892,13 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 		r.inflight.releaseAll()
 		target, ok, why := r.migrationTargetLedger(deadline, tried, cfg.recheck, ledger)
 		if !ok {
-			noAlt = why
+			// A recheck can cross the deadline at the ledger boundary and return
+			// an empty why; keep the last concrete no-alt reason so the terminal
+			// blocked frame reports no_alternative_lease instead of a generic
+			// budget_exhausted.
+			if why != "" {
+				noAlt = why
+			}
 			// 没有一条可换的租约（全死/全冷却/预检空）时，选路器可能立即返回。
 			// 迁移不是终局：在墙钟预算内按有界退避继续观察新租约，替代租约出现
 			// 就重新进入选路并 resume 原会话；只有预算耗尽才 surface blocked。
