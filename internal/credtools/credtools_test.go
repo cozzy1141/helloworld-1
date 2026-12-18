@@ -296,7 +296,8 @@ func TestDoctorBrokerProbe(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
-		w.WriteHeader(http.StatusOK)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}` + "\n"))
 	}))
 	defer srv.Close()
 	env := fullEnv(time.Now())
@@ -320,6 +321,92 @@ func TestDoctorBrokerProbe(t *testing.T) {
 	}
 	if len(paths) == 0 || paths[0] != "/v1/cred/healthz" {
 		t.Fatalf("probe paths = %v", paths)
+	}
+}
+
+// CRED-BROKER-HEALTHZ: an SPA fallback answers HTTP 200 HTML for every path.
+// The doctor must grade that as NOT healthy, even though the status code is 2xx.
+func TestDoctorBrokerRejectsSPA200(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("<!doctype html><html><body>spa fallback</body></html>"))
+	}))
+	defer srv.Close()
+	env := fullEnv(time.Now())
+	env["BRIDGE_CRED_URL"] = srv.URL
+	opts := doctorFor(env, []string{HelperName, LeaseName}, []string{"!cred-git-helper"})
+	opts.SkipBroker = false
+	rep := Doctor(opts)
+	c, ok := checkByName(rep, "broker")
+	if !ok {
+		t.Fatal("missing broker check")
+	}
+	if c.OK {
+		t.Fatalf("SPA HTML 200 was graded healthy: %+v", c)
+	}
+	if rep.Ready {
+		t.Fatalf("report ready with SPA HTML broker: %+v", rep)
+	}
+}
+
+// When the bare root path hits an SPA 200, the prefixed broker path must still
+// be tried and only the JSON liveness body may make the broker healthy.
+func TestDoctorBrokerSkipsSPAThenAcceptsJSON(t *testing.T) {
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		if strings.HasPrefix(r.URL.Path, "/v1/cred/") && strings.TrimPrefix(r.URL.Path, "/v1/cred") == "/healthz" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}` + "\n"))
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("<!doctype html><html><body>spa fallback</body></html>"))
+	}))
+	defer srv.Close()
+	env := fullEnv(time.Now())
+	env["BRIDGE_CRED_URL"] = srv.URL
+	opts := doctorFor(env, []string{HelperName, LeaseName}, []string{"!cred-git-helper"})
+	opts.SkipBroker = false
+	rep := Doctor(opts)
+	c, _ := checkByName(rep, "broker")
+	if !c.OK {
+		t.Fatalf("prefixed JSON healthz not accepted after SPA 200: %+v", c)
+	}
+	if len(paths) < 2 || paths[0] != "/healthz" || paths[1] != "/v1/cred/healthz" {
+		t.Fatalf("probe paths = %v, want bare SPA then prefixed JSON", paths)
+	}
+}
+
+func TestDoctorBrokerRequiresJSONOK(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"empty 200", ""},
+		{"html 200", "<!doctype html><html></html>"},
+		{"json missing ok", `{"status":"up"}`},
+		{"json ok false", `{"ok":false}`},
+		{"json ok string", `{"ok":"true"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			env := fullEnv(time.Now())
+			env["BRIDGE_CRED_URL"] = srv.URL
+			opts := doctorFor(env, []string{HelperName, LeaseName}, []string{"!cred-git-helper"})
+			opts.SkipBroker = false
+			rep := Doctor(opts)
+			c, _ := checkByName(rep, "broker")
+			if c.OK {
+				t.Fatalf("body %q was graded healthy: %+v", tc.body, c)
+			}
+		})
 	}
 }
 
