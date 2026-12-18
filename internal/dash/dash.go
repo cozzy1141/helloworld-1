@@ -825,6 +825,7 @@ func (c *Collector) Run(ctx context.Context, interval time.Duration) {
 // 启用探活分级（probe_tier.go）时，只有到点的后端才真发请求：健康检查走
 // Router.AllDue，画像/进程表用上一轮样本回填，卡片上带 Fresh=false。
 func (c *Collector) Refresh(ctx context.Context) Snapshot {
+	dbSources := c.loadUnifiedDashSources(ctx)
 	rows, _, due := c.probeRows(ctx)
 	freshRow := func(name string) bool {
 		if due == nil {
@@ -852,6 +853,9 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 	out := Snapshot{TS: time.Now().Unix(), Version: c.cfg.Version, Backends: make([]Backend, 0, len(ordered))}
 	// 调度快照先算：local 卡片的会话数从这里取（见下）。
 	schedState := c.collectSched()
+	// Unified DB leases replace the legacy lease snapshot when enabled;
+	// missing/unobserved data stays explicitly no_data.
+	applyUnifiedLeases(dbSources, &schedState)
 	// 动态执行端视图：colab 租约展开成一条一卡，服务器执行端一台一卡。
 	// 两者都在这里一次性算好，旧 backends.json 卡片只负责"没被展开的部分"。
 	relayState := c.collectRelay(ctx)
@@ -1002,6 +1006,11 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 		}
 		out.Backends = append(out.Backends, pc)
 	}
+	if dbSources.active && dbSources.components.enabled {
+		// The unified components table is authoritative for the card list
+		// when explicitly enabled; never fall back to hidden legacy cards.
+		out.Backends = append([]Backend{}, dbSources.backends...)
+	}
 	out.Providers = providerStatuses
 	if schedState != nil {
 		schedState.ColabPool = summarizeColabPool(colabCards)
@@ -1046,7 +1055,52 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 	sidPool := map[string]string{}
 	var eventReg *SessionRegistry
 	var registryReadError string
-	if c.cfg.SessionEventsPath != "" {
+	unifiedSessions := dbSources.active && (dbSources.sessions.enabled || dbSources.events.enabled)
+	if unifiedSessions {
+		var readErr error
+		for _, d := range []*unifiedDomainObs{&dbSources.sessions, &dbSources.events} {
+			if d.enabled && d.err != nil {
+				readErr = d.err
+				break
+			}
+		}
+		if readErr != nil {
+			out.EventsErr = "事件库不可读: " + readErr.Error()
+			registryReadError = out.EventsErr
+		} else {
+			now := time.Now()
+			events := dbSources.sessionEvs
+			out.Sessions = sessionlog.BuildSessionsAt(events, now, sessionlog.ShimAlive)
+			if dbSources.sessions.enabled && dbSources.sessions.observed && len(dbSources.sessionRows) > 0 {
+				out.Sessions = append([]sessionlog.Session{}, dbSources.sessionRows...)
+			}
+			out.Failures = sessionlog.FailureEvents(events)
+			if len(events) > 0 || (dbSources.events.enabled && dbSources.events.observed) {
+				eventReg = buildSessionRegistry(events, now, sessionlog.ShimAlive, backendPools)
+				eventReg.Source = "bridge.db"
+				updated := dbSources.events.updatedAt
+				if dbSources.sessions.updatedAt > updated {
+					updated = dbSources.sessions.updatedAt
+				}
+				if updated > 0 {
+					eventReg.UpdatedAt = updated
+					eventReg.AgeS = dataSourceAge(out.TS, eventReg.UpdatedAt)
+				}
+			}
+			for i := range events {
+				e := &events[i]
+				if e.Backend == "" {
+					continue
+				}
+				pool := poolOfBackend(e.Backend, backendPools)
+				for _, id := range []string{e.SID, e.Trace} {
+					if key := normalizeSessionID(id); key != "" {
+						sidPool[key] = pool
+					}
+				}
+			}
+		}
+	} else if c.cfg.SessionEventsPath != "" {
 		n := c.cfg.SessionEventsN
 		if n <= 0 {
 			n = 500
@@ -1144,7 +1198,14 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 		}
 	}
 
-	if view, enabled, err := c.observeLaneQueue(ctx); enabled {
+	if dbSources.active && dbSources.laneQueue.enabled {
+		out.LaneQueueOn = true
+		if dbSources.laneQueue.err != nil {
+			out.LaneQueueErr = "lane 队列不可读: " + dbSources.laneQueue.err.Error()
+		} else if dbSources.laneQueue.observed {
+			out.LaneQueue = dbSources.laneQueueView
+		}
+	} else if view, enabled, err := c.observeLaneQueue(ctx); enabled {
 		out.LaneQueueOn = true
 		if err != nil {
 			out.LaneQueueErr = "lane 队列不可读: " + err.Error()
@@ -1155,7 +1216,7 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 
 	// 聚合数据源信封：期望清单固定，缺失=no_data / 读取失败=error，
 	// 并带 age/口径；放在快照与概览上供接口与页面显式降级。
-	out.DataSources = c.buildDataSources(&out, schedState, relayState, providerStatuses, out.ThreePool, len(out.Backends), out.TS)
+	out.DataSources = c.buildDataSources(&out, schedState, relayState, providerStatuses, out.ThreePool, len(out.Backends), out.TS, dbSources)
 
 	c.mu.Lock()
 	for i := range out.Backends {
@@ -1656,6 +1717,40 @@ func (c *Collector) collectSched() *SchedState {
 		AffinitiesError:  affError,
 		Colab:            collectColab(c.cfg),
 	}
+}
+
+func applyUnifiedLeases(db *unifiedDashSources, sp **SchedState) {
+	if db == nil || !db.active || !db.leases.enabled {
+		return
+	}
+	if *sp == nil {
+		*sp = &SchedState{
+			Leases:           []sched.Lease{},
+			LeasesStatus:     DataSourceStatusNoData,
+			Affinities:       []sched.Affinity{},
+			AffinitiesStatus: DataSourceStatusNoData,
+		}
+	}
+	st := *sp
+	st.LeasesPath = db.path
+	switch {
+	case db.leases.err != nil:
+		st.Leases = []sched.Lease{}
+		st.LeasesStatus = DataSourceStatusError
+		st.LeasesError = db.leases.err.Error()
+	case !db.leases.observed:
+		st.Leases = []sched.Lease{}
+		st.LeasesStatus = DataSourceStatusNoData
+		st.LeasesError = ""
+	default:
+		st.Leases = append([]sched.Lease{}, db.schedLeases...)
+		st.LeasesStatus = DataSourceStatusOK
+		st.LeasesError = ""
+	}
+	if st.Colab == nil {
+		st.Colab = &ColabState{Leases: []sched.ColabLease{}}
+	}
+	st.Colab.Leases = append([]sched.ColabLease{}, db.colabLeases...)
 }
 
 func observationStatus(err error) (status, detail string) {

@@ -6,6 +6,8 @@ import (
 	"io/fs"
 	"os"
 	"strings"
+
+	"github.com/stickland1101/bridge/internal/lanequeue"
 )
 
 // 数据源聚合信封（DASH-DATA-ENVELOPE P0）。
@@ -168,20 +170,56 @@ func providerStatusUpdatedAt(statuses []ProviderStatus) int64 {
 // 可选源按 Config 是否配置决定 expected；provider-status 与 three_pool 的
 // 每个实际源再各出一条明细信封。
 func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, relay *RelayState,
-	providers []ProviderStatus, threePool *ThreePoolState, probeCount int, now int64) []DataSourceEnvelope {
+	providers []ProviderStatus, threePool *ThreePoolState, probeCount int, now int64,
+	db *unifiedDashSources) []DataSourceEnvelope {
 
-	envs := make([]DataSourceEnvelope, 0, 24)
+	envs := make([]DataSourceEnvelope, 0, 32)
 	appendEnv := func(env DataSourceEnvelope) {
 		envs = append(envs, env)
 	}
+	domainEnvelope := func(source, label, scope string, d *unifiedDomainObs, rows int) DataSourceEnvelope {
+		updated := d.updatedAt
+		detail := d.detail
+		if detail == "" {
+			detail = fmt.Sprintf("rows=%d", rows)
+		}
+		if d.err != nil {
+			return newDataSourceEnvelope(source, label, scope, d.enabled, false, updated, now, d.err, detail)
+		}
+		return newDataSourceEnvelope(source, label, scope, d.enabled, d.observed, updated, now, nil, detail)
+	}
+	upsertEnv := func(env DataSourceEnvelope) {
+		for i := range envs {
+			if envs[i].Source == env.Source {
+				envs[i] = env
+				return
+			}
+		}
+		envs = append(envs, env)
+	}
+	unifiedComponents := db != nil && db.active && db.components.enabled
+	unifiedLeases := db != nil && db.active && db.leases.enabled
+	unifiedSessions := db != nil && db.active && (db.sessions.enabled || db.events.enabled)
+	unifiedLane := db != nil && db.active && db.laneQueue.enabled
 
-	// 1. router 探活（backends.json + 动态卡）。
-	appendEnv(newDataSourceEnvelope(
-		"backends_probe", "后端探活",
-		"router /v1/health 探活 + 本地画像；失败卡片不计入容量与会话，标 error/不完整而非 0",
-		true, true, now, now, nil,
-		fmt.Sprintf("本轮生成 %d 张卡（含动态租约/执行端/provider 卡）", probeCount),
-	))
+	// 1. router 探活（backends.json + 动态卡）或 unified components 快照。
+	if unifiedComponents {
+		env := domainEnvelope("backends_probe", "后端组件",
+			"bridge.db backends 表（components 快照）；缺失/未播种=No Data，不按 0",
+			&db.components, len(out.Backends))
+		env.Detail = fmt.Sprintf("unified rows=%d", len(out.Backends))
+		appendEnv(env)
+		appendEnv(domainEnvelope("components", "组件清单",
+			"bridge.db backends 表只读快照（legacy backends.json 仍为权威写入方）",
+			&db.components, len(out.Backends)))
+	} else {
+		appendEnv(newDataSourceEnvelope(
+			"backends_probe", "后端探活",
+			"router /v1/health 探活 + 本地画像；失败卡片不计入容量与会话，标 error/不完整而非 0",
+			true, true, now, now, nil,
+			fmt.Sprintf("本轮生成 %d 张卡（含动态租约/执行端/provider 卡）", probeCount),
+		))
+	}
 
 	// 2. provider-status discovery 聚合源。
 	// 期望池固定为 colab/kaggle（与概览 providerSourceChecked 同口径）：
@@ -255,7 +293,36 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 
 	// 3. Pure event registry status must not be replaced by the overview's
 	// transcript union or by a second stat of the path after collection.
-	if out.SessionReconcile != nil {
+	if unifiedSessions {
+		updated := db.sessions.updatedAt
+		if db.events.updatedAt > updated {
+			updated = db.events.updatedAt
+		}
+		observed := (db.sessions.enabled && db.sessions.observed) || (db.events.enabled && db.events.observed)
+		detail := fmt.Sprintf("source=bridge.db sessions=%d events=%d", len(db.sessionRows), len(db.sessionEvs))
+		if db.sessions.err != nil || db.events.err != nil {
+			err := db.sessions.err
+			if err == nil {
+				err = db.events.err
+			}
+			upsertEnv(newDataSourceEnvelope("session_registry", "会话注册表",
+				"bridge.db sessions/events 表只读快照", true, false, updated, now, err, detail))
+		} else {
+			upsertEnv(newDataSourceEnvelope("session_registry", "会话注册表",
+				"bridge.db sessions/events 表只读快照", true, observed, updated, now, nil, detail))
+		}
+		if db.sessions.enabled {
+			appendEnv(domainEnvelope("sessions", "会话生命周期",
+				"bridge.db sessions 表只读快照；未观测=No Data，不按 0",
+				&db.sessions, len(db.sessionRows)))
+		}
+		if db.events.enabled {
+			env := domainEnvelope("events", "会话事件",
+				"bridge.db events 表只读快照；未观测=No Data，不按 0",
+				&db.events, len(db.sessionEvs))
+			appendEnv(env)
+		}
+	} else if out.SessionReconcile != nil {
 		src := reconcileSourceByKey(out.SessionReconcile.Sources, "session_registry")
 		appendEnv(DataSourceEnvelope{
 			Source: src.Key, Label: src.Label, Scope: src.Scope,
@@ -302,9 +369,13 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 
 	// 4. 调度快照。
 	{
-		expected := strings.TrimSpace(c.cfg.SchedPolicyPath) != "" || strings.TrimSpace(c.cfg.LeasesPath) != ""
+		expected := strings.TrimSpace(c.cfg.SchedPolicyPath) != "" || strings.TrimSpace(c.cfg.LeasesPath) != "" || unifiedLeases
 		observed := schedState != nil
 		updated := latestUpdated(c.cfg.SchedPolicyPath, c.cfg.LeasesPath)
+		if unifiedLeases {
+			observed = db.leases.err == nil && db.leases.observed
+			updated = db.leases.updatedAt
+		}
 		if observed && updated == 0 {
 			updated = now
 		}
@@ -315,13 +386,27 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 			if schedState.LeasesStatus == DataSourceStatusOK {
 				detail += fmt.Sprintf(" leases=%d", len(schedState.Leases))
 			}
+			if unifiedLeases {
+				detail += " source=bridge.db"
+			}
+		} else if unifiedLeases && db.leases.err != nil {
+			detail = "bridge.db 租约读取失败"
 		} else if expected {
 			detail = "调度状态不可用"
 		}
+		var schedErr error
+		if unifiedLeases && db.leases.err != nil {
+			schedErr = db.leases.err
+		}
 		appendEnv(newDataSourceEnvelope(
 			"sched", "调度", "sched 策略 + 租约 + 本地水位只读快照",
-			expected, observed, updated, now, nil, detail,
+			expected, observed, updated, now, schedErr, detail,
 		))
+		if unifiedLeases {
+			appendEnv(domainEnvelope("leases", "租约",
+				"bridge.db leases 表只读快照；未观测=No Data，不按 0",
+				&db.leases, len(db.schedLeases)))
+		}
 
 		// 4b. 本地进程/adapter 扫描源：dash 以 pid:host 读宿主 /proc，
 		// 不能把“扫描失败/未接通”伪装成真实的 local_adapters=0。
@@ -540,7 +625,11 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 
 	// 10. lane 持久队列。缺失是已观测到的空态（no_data，不是 0），
 	// 保留路径标注供接口/页面区分“未初始化”和“没有票据”。
-	{
+	if unifiedLane {
+		appendEnv(domainEnvelope("lane_queue", "Lane 队列",
+			"bridge.db lane_queue 表只读视图（legacy mirror 兼容）；未观测=No Data",
+			&db.laneQueue, laneQueueLen(out.LaneQueue)))
+	} else {
 		view := out.LaneQueue
 		observed := view != nil && !view.Missing
 		var err error
@@ -565,4 +654,11 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 	}
 
 	return envs
+}
+
+func laneQueueLen(v *lanequeue.View) int {
+	if v == nil {
+		return 0
+	}
+	return len(v.Tickets)
 }

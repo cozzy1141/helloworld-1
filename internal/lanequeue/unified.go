@@ -155,6 +155,15 @@ func readUnifiedView(ctx context.Context, path string, limit, maxDepth int, shad
 		return nil, err
 	}
 	defer store.Close()
+	return UnifiedViewFromStore(ctx, store, limit, maxDepth, shadowOnly)
+}
+
+// UnifiedViewFromStore builds a lane view from an already-open unified store.
+// shadowOnly restricts it to pure legacy-mirror rows (dash legacy preference).
+func UnifiedViewFromStore(ctx context.Context, store *bridgedb.Store, limit, maxDepth int, shadowOnly bool) (*View, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if h := store.Health(ctx); h.Status == "degraded" {
 		return nil, fmt.Errorf("unified lane read degraded: %s", h.DegradedReason)
 	}

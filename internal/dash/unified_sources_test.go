@@ -1,0 +1,98 @@
+package dash
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stickland1101/bridge/internal/bridgedb"
+)
+
+func TestUnifiedDashSourcesObservedAndMissingNoData(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "bridge.db")
+	st, err := bridgedb.Open(ctx, bridgedb.Options{Path: dbPath, Role: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.SyncDashComponents(ctx, []bridgedb.DashComponent{{
+		Name: "leased-a", Kind: "leased", URL: "http://127.0.0.1:9001", Priority: 3,
+		SessionEnabled: true, State: "active", UpdatedAt: 100, MetadataJSON: `{"provider":"colab"}`,
+	}}, 1000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.SyncDashLeases(ctx, []bridgedb.DashLease{{
+		LeaseID: "lease-1", Kind: "leased", Source: "bridge", Backend: "leased-a",
+		State: "active", UpdatedAt: 100, MetadataJSON: `{"agent":"a"}`,
+	}}, 1000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.SyncDashSessions(ctx, []bridgedb.DashSession{{
+		SessionID: "sess-1", Backend: "leased-a", State: "active",
+		StartedAt: 100, HeartbeatAt: 200,
+	}}, 1000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.SyncDashEvents(ctx, []bridgedb.EventInput{{
+		OccurredAt: 100000, Kind: "session.start", SessionID: "sess-1", Backend: "leased-a",
+		PayloadJSON: `{"id":"sess-1","kind":"start","ts":100,"id":"sess-1"}`,
+	}}, 1000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RecordDashLaneQueueObservation(ctx, 1000); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+
+	t.Setenv(bridgedb.ReadEnv, "components,leases,sessions,events,lane_queue")
+	cfg := Config{
+		History: 5, BridgeDBPath: dbPath, LegacySQLiteReads: true,
+		SessionEventsPath: filepath.Join(dir, "missing-events.jsonl"),
+		TasksPath:         filepath.Join(dir, "missing-tasks.json"),
+		QueuePath:         filepath.Join(dir, "missing-queue.json"),
+	}
+	isolateColabStatePaths(t, &cfg)
+	snap := New(loadRouter(t, ""), cfg).Refresh(ctx)
+	if len(snap.Backends) != 1 || snap.Backends[0].Name != "leased-a" {
+		t.Fatalf("unified components not used: %+v", snap.Backends)
+	}
+	leasesStatus := ""
+	if snap.Sched != nil {
+		leasesStatus = snap.Sched.LeasesStatus
+	}
+	if leasesStatus != DataSourceStatusOK {
+		t.Fatalf("unified leases status=%q sched=%+v", leasesStatus, snap.Sched)
+	}
+	statusBySource := map[string]string{}
+	obsBySource := map[string]bool{}
+	for _, e := range snap.DataSources {
+		statusBySource[e.Source] = e.Status
+		obsBySource[e.Source] = e.Observed
+	}
+	for _, src := range []string{"components", "leases", "sessions", "events", "lane_queue"} {
+		if statusBySource[src] != DataSourceStatusOK || !obsBySource[src] {
+			t.Errorf("source %s = %q observed=%v", src, statusBySource[src], obsBySource[src])
+		}
+	}
+
+	// Missing DB => enabled domains are no_data, never synthetic zero/ok.
+	missingCfg := cfg
+	missingCfg.BridgeDBPath = filepath.Join(dir, "missing.db")
+	if _, err := os.Stat(missingCfg.BridgeDBPath); !os.IsNotExist(err) {
+		t.Fatal("expected missing db")
+	}
+	snap2 := New(loadRouter(t, ""), missingCfg).Refresh(ctx)
+	if len(snap2.Backends) != 0 {
+		t.Fatalf("missing db should not fall back to legacy cards: %+v", snap2.Backends)
+	}
+	for _, e := range snap2.DataSources {
+		switch e.Source {
+		case "components", "leases", "sessions", "events", "lane_queue":
+			if e.Status != DataSourceStatusNoData || e.Observed {
+				t.Errorf("missing db source %s status=%q observed=%v", e.Source, e.Status, e.Observed)
+			}
+		}
+	}
+}
