@@ -42,8 +42,8 @@ bb2dd012d1391dd273deaa06afab97085e2f3bfa	refs/heads/beta
 
 ## 推送
 
-- `git push origin beta`：beta 无新提交（远端仍 `bb2dd012d139`）。
-- `git push -u origin fix/merge-colab-batch-g-20261219`：仅推本报告分支。
+- `git push origin beta`：`Everything up-to-date`（beta 无新提交，远端仍 `bb2dd012d139`）。
+- `git push -u origin fix/merge-colab-batch-g-20261219`：仅推本报告分支；首次尝试遇 `HTTP 502`（`RPC failed; curl 22`），重试成功。
 
 ## 冒烟（模块 + 确切命令 + 结果）
 
