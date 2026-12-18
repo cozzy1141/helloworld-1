@@ -412,3 +412,37 @@ func TestNoAltSuspendEnvMappingAndCapRegistry(t *testing.T) {
 		t.Fatal("BRIDGE_SUSPEND_MAX_SESSIONS=0 应关闭阈值")
 	}
 }
+
+// 真实 preflight 路径（无 admitFn、候选被拒导致 plan.Ordered 为空）下，
+// migrationTargetLedgerHB 会在内部等待循环里一直等到 deadline；挂起心跳
+// 必须能从该循环回调出去。回归烟雾测试踩到的缺口：只在 freeze 外层循环
+// 发心跳时，真实二进制挂起 6s 后整个 2h 窗口没有任何 MIGRATE-NOALT-HB。
+func TestNoAltHeartbeatCallbackInsidePreflightWaitLoop(t *testing.T) {
+	c := newVClock()
+	r, _, _ := migrationPoolRunner(t, "colab", c.now(), "colab-a")
+	r.nowFn = c.now
+	r.sleepFn = c.sleep
+	// 估算远超租约内存，迫使 preflight 拒绝所有候选（Ordered 为空），
+	// 走真实二进制里会长时间等待的内部循环。
+	r.opts.EstMB = 999999
+	calls := 0
+	whySeen := ""
+	ledger := newMigrationLedger(c.now(), migrationConfig{total: 10 * time.Second, maxLeases: 3, leaseRetries: 3, recheck: 200 * time.Millisecond})
+	start := c.now()
+	_, ok, why := r.migrationTargetLedgerHB(start.Add(2*time.Second), &migrationTried{}, 200*time.Millisecond, ledger, func(now time.Time, why string) {
+		calls++
+		whySeen = why
+	})
+	if ok {
+		t.Fatalf("不存在的 kind 不应选中租约: %s", why)
+	}
+	if calls < 2 {
+		t.Fatalf("内部等待循环至少应回调 2 次，实得 %d (why=%s)", calls, why)
+	}
+	if whySeen == "" {
+		t.Fatal("onWait 应带出无替代租约原因")
+	}
+	if got := c.waited(); got < 1800*time.Millisecond {
+		t.Fatalf("应虚拟等待到 deadline 附近，实得 %s", got)
+	}
+}
