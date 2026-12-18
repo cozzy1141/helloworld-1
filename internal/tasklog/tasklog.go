@@ -568,6 +568,17 @@ func ClassifyStderr(text string) string {
 	if strings.Contains(l, "cannot find module") || strings.Contains(l, "module not found") {
 		return "path_env"
 	}
+	if strings.Contains(l, "out of memory") || strings.Contains(l, "oom_killed") ||
+		strings.Contains(l, "oom-kill") || strings.Contains(l, "oomkilled") ||
+		strings.Contains(l, "killed process") || strings.Contains(l, "cannot allocate memory") ||
+		(strings.Contains(l, "oom") && (strings.Contains(l, "kill") || strings.Contains(l, "memory"))) {
+		return "memory_overflow"
+	}
+	if hasStandaloneCode(l, "137") &&
+		(strings.Contains(l, "exit") || strings.Contains(l, "killed") ||
+			strings.Contains(l, "signal") || strings.Contains(l, "oom")) {
+		return "memory_overflow"
+	}
 	return ""
 }
 
