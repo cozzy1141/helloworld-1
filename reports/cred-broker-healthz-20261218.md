@@ -120,11 +120,128 @@ HTTP=200 CONTENT_TYPE=text/html; charset=utf-8 BYTES=247289
 <!doctype html>
 ```
 
+## 复验（2026-12-18 下午，当前 beta）
+
+本轮是同一 lane 的复验检查点，不改生产代码：代码检查点 `e30d841` 已由
+`1addbad` 合入 `beta`。隔离目录 `/work/bridge-healthz-2203`（从
+`fix/cred-broker-healthz-20261218` 隔离 clone），会话临时目录
+`/tmp/lane-cred-broker-healthz-20261218/`。
+
+- Gate0：`hostname=52c533a5e6d0`、`/work` 存在、`df /work` 可用 107G；
+  `git config --get-regexp insteadOf` 有 github→broker rewrite，
+  `credential.helper=!cred-git-helper`；基线回读
+  `beta=37b364c290434238fbce668fdea54fafb5844bd0`、
+  `main=b4ce14235c4ccf5d55d7bc975c3ad3aa5505afb0`；隔离 clone rc=0。
+- 起点分支头：`4741bb96558cc7f2ac37be532a901eea78f23847`。
+
+### 先失败（c46b0ce 代码 + e30d841 的断言，原文脱敏）
+
+```text
+$ go test ./internal/credtools -run 'TestDoctorBroker' -count=1   # RC=1
+--- FAIL: TestDoctorBrokerRejectsSPA200
+    credtools_test.go:346: SPA HTML 200 was graded healthy: {Name:broker OK:true Fatal:false Skipped:false Detail:healthz HTTP 200}
+--- FAIL: TestDoctorBrokerSkipsSPAThenAcceptsJSON
+    credtools_test.go:379: probe paths = [/healthz], want bare SPA then prefixed JSON
+--- FAIL: TestDoctorBrokerRequiresJSONOK（empty_200/html_200/json_missing_ok/json_ok_false/json_ok_string 均报 was graded healthy）
+FAIL	github.com/stickland1101/bridge/internal/credtools
+
+$ go test ./internal/dash -run 'TestDashHealthzIsJSONNotSPA' -count=1   # RC=1
+--- FAIL: TestDashHealthzIsJSONNotSPA
+    healthz_test.go:19: /healthz = HTTP 404 "404 page not found\n", want 200
+FAIL	github.com/stickland1101/bridge/internal/dash
+
+$ python3 deploy/test_cred_ingress_config.py   # RC=1
+- []
++ [':80 block has no /healthz broker liveness location',
++  ':1443 block has no /healthz broker liveness location',
++  'broker must appear exactly in the data-plane + healthz locations']
+FAILED (failures=2)
+```
+
+### 修后（4741bb9，真跑）
+
+```text
+$ go test ./internal/credtools -run 'TestDoctorBroker' -count=1
+ok  github.com/stickland1101/bridge/internal/credtools  0.016s   RC=0
+
+$ go test ./internal/dash -run 'TestDashHealthzIsJSONNotSPA' -count=1
+ok  github.com/stickland1101/bridge/internal/dash  0.012s   RC=0
+
+$ go test ./internal/credbroker -run 'TestHealthzJSONLiveness|TestDataPlaneIngressPrefix' -count=1
+ok  github.com/stickland1101/bridge/internal/credbroker  0.097s   RC=0
+
+$ python3 deploy/test_cred_ingress_config.py
+Ran 6 tests in 0.022s ... OK   RC=0
+
+$ go test ./internal/credtools ./internal/dash ./internal/credbroker -count=1
+ok  github.com/stickland1101/bridge/internal/credtools  14.596s
+ok  github.com/stickland1101/bridge/internal/dash  14.433s
+ok  github.com/stickland1101/bridge/internal/credbroker  41.281s
+RC=0
+
+$ go vet ./internal/credtools ./internal/dash ./internal/credbroker
+VET_RC=0
+```
+
+### 冒烟（真构建 / 真启动 / 真调用，原文脱敏）
+
+- 构建：`go build -o $SM/bin/bridge ./cmd/bridge` rc=0；
+  `go build -o $SM/bin/cred-broker ./cmd/cred-broker` rc=0。
+- broker：临时 `entries:[]` 配置 + 临时 HOME/state，日志
+  `data plane on 127.0.0.1:49995 (entries=0)`、
+  `admin plane on unix:.../admin.sock (0600)`。
+- dash：临时 HOME/backends（`{"backends":[]}`），日志
+  `bridge dash 已启动: http://127.0.0.1:33837/ ... 认证 关闭（仅回环）`。
+
+```text
+--- broker GET /healthz ---
+HTTP/1.1 200 OK
+Cache-Control: no-store
+Content-Type: application/json
+{"ok":true}
+
+--- broker GET /v1/cred/healthz ---
+HTTP/1.1 200 OK
+Content-Type: application/json
+{"ok":true}
+
+--- broker GET /healthz/ ---
+HTTP/1.1 404 Not Found
+Content-Type: text/plain; charset=utf-8
+404 page not found
+
+--- dash GET /healthz | /healthz/ | /dash/healthz ---
+HTTP/1.1 200 OK
+Content-Type: application/json; charset=utf-8
+{"ok":true}
+
+--- dash GET /（仅 SPA 标记）---
+HTTP/1.1 200 OK
+Content-Type: text/html; charset=utf-8
+BYTES=247289
+```
+
+```text
+--- doctor 真调用（BRIDGE_CRED_URL=http://127.0.0.1:49995，临时 HOME）---
+DOCTOR_RC=0  ok=True ready=True mode=bootstrap
+  helpers        ok=True  helper+lease present
+  gitconfig      ok=True  credential.helper = capability helper
+  broker-remote  ok=True  url.<broker>/v1/git/git/github/insteadOf -> https://github.com/ present
+  broker         ok=True  healthz HTTP 200 JSON ok=true
+
+--- doctor 对真 SPA mock（所有路径 200 text/html）---
+旧二进制（c46b0ce）：{'name': 'broker', 'ok': True,  'detail': 'healthz HTTP 200'}          # 误导
+新二进制（4741bb9）：{'name': 'broker', 'ok': False, 'detail': 'healthz HTTP 200 body is not JSON {ok:true}'}
+```
+
+全部进程测后 kill，`STOP_RC=0`；未触碰生产配置或真实凭据。
+
 ## 推送与结算
 
 - 代码检查点已推送：`e30d84185f3907c23825bc23182ce62bb2aa9dca`
   （`git ls-remote origin refs/heads/fix/cred-broker-healthz-20261218` 回读一致）。
 - 本报告随后提交并推送同一分支；最终头以结算回执的 `ls-remote` 回读为准。
+- 2026-12-18 复验报告同样只推 `fix/cred-broker-healthz-20261218`（不推 `beta`/`main`，不 force）。
 - 未部署生产；canonical nginx 的 `/healthz` 路由需按既有控制面部署流程同步生效。
 
 ## 新问题
