@@ -5,7 +5,8 @@
 1. 4h 提交整形硬底 vs min online >= 3：
    5 槽、ACTIVE 生存期 drain_at=11h，稳态 min online >= 3 要求全局提交间隔
    <= drain_at / online_target = 11h / 3 = 3h40m (13200s)。把间隔/硬底抬到
-   4h (14400s) 后在线均值上限只有 5*11/20=2.75，min online 必为 2；
+   4h (14400s) 后，旧 proactive_reclaim 口径在 11h 提前排空会制造 1h 缺口、
+   min online=2（2026-12-18 已修为在线低于 3 时保留前代到接班/12h 自然到期）；
 2. ``lead_reserved`` 抢走相位导致第 5 槽长期空置：
    前代尚未进入 lead 窗口（remaining > lead），ensure_pool 仍以“本相位内会
    进窗口”为由返回 lead_reserved，空槽补不进去。

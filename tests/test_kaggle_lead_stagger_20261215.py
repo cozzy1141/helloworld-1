@@ -312,9 +312,10 @@ def test_batch_20261215_timeline_successors_spaced_by_phase_interval(
     * 全程 active 不归零；successor started/expires 互不相同；
     * 波次触发按阶梯提前：首推发生在 drain - lead - interval*(n-1) 处，
       首个前代的 lead_wave_* 审计字段留档该阶梯。
-    * 注：proactive_reclaim 开且 queue=3h 时 ACTIVE 生命 11h，4 个旋转槽
-      稳态在线均值 4×11/16=2.75（min 2），这是 4h 硬底/4-of-5 轮转的显式
-      取舍；生产默认 proactive_reclaim=False 的 12h 生命验收仍为 min≥3。
+    * 注：proactive_reclaim 开且 queue=3h 时，旧 11h 主动排空会造成 1h 缺口
+      （4 个旋转槽均值 4×11/16=2.75、min=2）。2026-12-18 修复后，主动排空
+      不得把在线数打到 min_online=3 以下：前代保留到 successor 接班或 12h
+      自然到期，稳态在线恒为 3。
     """
     queue_s = 3 * 3600
     started = T0  # 08:17
@@ -369,7 +370,7 @@ def test_batch_20261215_timeline_successors_spaced_by_phase_interval(
     # 阶梯触发点 drain-lead-4*phase 落在种子起点之前，故首推被夹在第一个 tick，
     # 但必须远早于单槽窗口 drain-5.2h（这里首推在 run_start=T0+10min）。
     assert push_ts[0] <= drain_at - kl.SUCCESSOR_LEAD_MIN_S, push_ts
-    assert online_min >= 2, "4-of-5 轮转（11h 生命）不得破到 <2"
+    assert online_min >= 3, "主动排空不得把在线数打到 min_online=3 以下"
     started_ts = [at + queue_s for at in push_ts]
     assert len(set(started_ts)) == len(new_pushes)
     expiries = [int(s_ + ctrl.cfg.session_max_s) for s_ in started_ts]
@@ -440,7 +441,7 @@ def test_batch_proactive_reclaim_off_does_not_reclaim_or_push_healthy_leases(
 
 
 def test_sim_proactive_reclaim_steady_state_keeps_coverage_with_stagger():
-    """36h 仿真（queue 3h、proactive_reclaim 开）：4h 硬底下 4/5 槽轮转、min_online≥2、不整批。"""
+    """36h 仿真（queue 3h、proactive_reclaim 开）：4h 硬底下 4 槽轮转、min_online≥3、不整批。"""
     import kaggle_stagger_sim as sim
 
     queue_s = 3 * 3600
@@ -466,7 +467,7 @@ def test_sim_proactive_reclaim_steady_state_keeps_coverage_with_stagger():
         result,
         start=t0 + 12 * 3600,
         end=t0 + 36 * 3600,
-        min_online=2,
+        min_online=3,
         expected_interval_s=phase_s,
         interval_tolerance=0.05,
         slots=slots,
@@ -476,7 +477,7 @@ def test_sim_proactive_reclaim_steady_state_keeps_coverage_with_stagger():
     assert summary["min_push_gap_s"] >= kl.DEFAULT_STAGGER_MIN_PUSH_GAP_S, summary
     assert summary["min_push_gap_s"] >= phase_s * 0.95, summary
     assert summary["max_pushes_in_rolling_4h"] <= 1, summary
-    assert summary["online_min"] >= 2, summary
+    assert summary["online_min"] >= 3, summary
     assert summary["ok"], summary
     assert len(summary["pushes_per_slot"]) == 4, "4h 硬底下只轮转 4/5 槽，第 5 槽备用"
     cycles = [c for c in summary["slot_avg_cycle_h"].values() if c is not None]
