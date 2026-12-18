@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -57,7 +58,7 @@ func (s *Server) handleLeaseRenew(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad json", http.StatusBadRequest)
 		return
 	}
-	cap, err := s.Lease.Renew(req.Token, req.Lease, req.Lane, time.Duration(req.TTLSec)*time.Second)
+	cap, err := s.Lease.RenewWithEpoch(req.Token, req.Lease, req.Lane, req.WatchEpoch, time.Duration(req.TTLSec)*time.Second)
 	if err != nil {
 		s.writeLeaseError(w, err)
 		return
@@ -66,6 +67,43 @@ func (s *Server) handleLeaseRenew(w http.ResponseWriter, r *http.Request) {
 		ID: cap.ID, ExpiresAt: cap.ExpiresAt, MaxExpiresAt: cap.MaxExpiresAt,
 		RenewCount: cap.RenewCount, MaxRenews: cap.MaxRenews,
 	})
+}
+
+func (s *Server) handleLeaseWatch(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	var req leaseWatchRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		http.Error(w, "bad json", http.StatusBadRequest)
+		return
+	}
+	ttl := time.Duration(req.TTLSec) * time.Second
+	switch strings.ToLower(strings.TrimSpace(req.Action)) {
+	case "claim":
+		epoch, expires, err := s.Lease.ClaimWatcher(req.Token, req.Lease, req.Lane, req.Owner, ttl)
+		if err != nil {
+			s.writeLeaseError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, leaseWatchResponse{Epoch: epoch, ExpiresAt: expires})
+	case "refresh":
+		epoch, expires, err := s.Lease.RefreshWatcher(req.Token, req.Lease, req.Lane, req.Owner, req.Epoch, ttl)
+		if err != nil {
+			s.writeLeaseError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, leaseWatchResponse{Epoch: epoch, ExpiresAt: expires})
+	case "release":
+		if err := s.Lease.ReleaseWatcher(req.Token, req.Lease, req.Lane, req.Owner, req.Epoch); err != nil {
+			s.writeLeaseError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, leaseWatchResponse{Released: true})
+	default:
+		s.writeLeaseError(w, &Denial{Code: CodeBadRequest, Hint: "unknown watcher action"})
+	}
 }
 
 func (s *Server) handleLeaseEnd(w http.ResponseWriter, r *http.Request) {

@@ -1374,7 +1374,7 @@ func statusFor(code DenialCode) int {
 		return http.StatusUnauthorized
 	case CodeBadRequest, CodeBundleInvalid, CodeBundleIncomplete:
 		return http.StatusBadRequest
-	case CodeRenewTooSoon, CodeRenewCapReached:
+	case CodeRenewTooSoon, CodeRenewCapReached, CodeDuplicateWatcher, CodeWatcherSuperseded:
 		return http.StatusTooManyRequests
 	case CodeBundleTooLarge:
 		return http.StatusRequestEntityTooLarge
