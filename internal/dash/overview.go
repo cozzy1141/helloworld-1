@@ -314,6 +314,7 @@ func aggregateOverviewWith(backends []Backend, src overviewSources) *OverviewSum
 	if now <= 0 {
 		now = time.Now().Unix()
 	}
+	registryKnown := src.Registry != nil && src.Registry.Known
 	for i := range ov.Pools {
 		p := &ov.Pools[i]
 		if p.SessionsStatus == "" {
@@ -345,6 +346,14 @@ func aggregateOverviewWith(backends []Backend, src overviewSources) *OverviewSum
 			}
 			if age != nil && (p.SessionsStatus == DataSourceStatusOK || p.SessionsStatus == DataSourceStatusStale) {
 				p.SessionsAgeS = age
+			}
+			// provider-status 新鲜不等于会话数可信：live registry 不可用且该池
+			// 没有在线卡片可上报时，0 是未知而不是观测值。
+			if !registryKnown && p.Sessions == 0 && p.Online == 0 && p.SessionsStatus == DataSourceStatusOK {
+				p.Incomplete = true
+				p.SessionsStatus = DataSourceStatusNoData
+				p.SessionsAgeS = nil
+				p.SessionsError = fmt.Sprintf("live session registry 不可用且 %s 无在线卡片，会话数未知", providerPoolDisplayName(p.Pool))
 			}
 		}
 		if p.SessionsAgeS == nil && src.Registry != nil && src.Registry.Known && src.Registry.AgeS != nil {
@@ -390,6 +399,9 @@ func aggregateOverviewWith(backends []Backend, src overviewSources) *OverviewSum
 			}
 			if p.DataSourceStale {
 				notes = append(notes, "数据源过期（data source stale）："+p.SessionsError)
+			}
+			if p.SessionsStatus == DataSourceStatusNoData && !p.DataSourceMissing {
+				notes = append(notes, "会话数据源不可用（session data source unavailable）："+p.SessionsError)
 			}
 			if len(notes) > 0 {
 				p.IncompleteNote = strings.Join(notes, "；")
