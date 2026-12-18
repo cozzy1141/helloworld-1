@@ -4063,6 +4063,20 @@ class WorkspaceSyncBackoffManagerTest(unittest.TestCase):
         self.fetch_calls += 1
         raise el.WorkspaceSourceMissing(["newapi/src"], self.base)
 
+    def _empty_shell_source(self) -> Path:
+        """现网空仓形态：newapi 目录在，但只剩恢复占位与 .secrets。"""
+        shell = self.base / "newapi"
+        (shell / ".secrets").mkdir(parents=True, exist_ok=True)
+        (shell / ".restore-placeholder").write_text(
+            "placeholder to restore executor cwd\n"
+        )
+        return self.base
+
+    def _absent_source(self) -> Path:
+        """现网源仓缺失形态：整个 newapi 目录不在挂载里。"""
+        shutil.rmtree(self.base / "newapi", ignore_errors=True)
+        return self.base
+
     def _deferred(self, now: float) -> None:
         self.clock[0] = now
         self.mgr._maybe_deferred_workspace_sync(self.rec, now)
@@ -4097,37 +4111,31 @@ class WorkspaceSyncBackoffManagerTest(unittest.TestCase):
         self.assertEqual(snap["repos"]["newapi"]["attempts"], 2)
         self.assertAlmostEqual(snap["repos"]["newapi"]["next_at"], t0 + 60 + 120)
 
-    def test_empty_shell_source_skips_without_outage_and_records_reason(self):
-        """真空壳源（repo_empty）：明确 skip、不计 outage/deferred。
-
-        事故回归（2026-12-15 21:00）：空壳 newapi 持续约 9h，日志每 1800s
-        一条 workspace_sync_failed（attempt=23/outage_s=32931/deferred=76）且
-        另打 workspace_source_git origin=unverified。源确不可用时应是
-        workspace_sync_skipped + origin=absent 的语义，租约记录留 skip 痕迹。
-        """
-        shell = self.base / "newapi"
-        (shell / ".secrets").mkdir(parents=True, exist_ok=True)
-        (shell / ".restore-placeholder").write_text("placeholder to restore executor cwd\n")
+    def test_empty_shell_source_no_data_without_outage_or_error(self):
+        """现网空仓形态（repo_empty）：显式 no_data，不报 error/skipped 刷屏。"""
+        self._empty_shell_source()
         t0 = self.clock[0]
-        with self.assertLogs(el.logger, level="WARNING") as logs:
+        with self.assertLogs(el.logger, level="INFO") as logs:
             self._deferred(t0)
         joined = "\n".join(logs.output)
-        lines = [ln for ln in logs.output if "workspace_sync_skipped" in ln]
+        lines = [ln for ln in logs.output if "workspace_sync_no_data" in ln]
         self.assertEqual(len(lines), 1, lines)
         self.assertIn("stage=fetch", lines[0])
-        self.assertIn("error=source_skipped", lines[0])
+        self.assertIn("status=no_data", lines[0])
+        self.assertIn("source=missing", lines[0])
         self.assertIn("repos=newapi", lines[0])
         self.assertIn("reason=newapi=repo_empty", lines[0])
         self.assertIn("missing=newapi/src", lines[0])
-        self.assertIn("action=skip", lines[0])
-        # 不再是故障：没有 workspace_sync_failed 行，也没有误导性的
-        # workspace_source_git origin=unverified 行（空壳无 .git 可探测）。
+        self.assertIn("action=no_data", lines[0])
+        self.assertNotIn("error=", lines[0])
+        # 缺失不是故障：不出现 failed/skipped 行，也没有误导性的 git 诊断。
         self.assertNotIn("workspace_sync_failed", joined)
+        self.assertNotIn("workspace_sync_skipped", joined)
         self.assertNotIn("workspace_source_git", joined)
-        self.assertEqual(
-            self.mgr.get(self.rec["id"])["error"],
-            "workspace_sync_failed:source_skipped:newapi=repo_empty",
-        )
+        rec = self.mgr.get(self.rec["id"])
+        self.assertIsNone(rec["error"], "no_data 不应把 error/last_error 留成故障")
+        self.assertEqual(rec["workspace_sync_state"], el.WORKSPACE_SYNC_STATE_NO_DATA)
+        self.assertEqual(rec["workspace_sync_reason"], "newapi=repo_empty")
         snap = self.mgr._ws_backoff.snapshot()
         self.assertEqual(snap["missing"], ())
         self.assertEqual(snap["repos"], {}, "repo_empty 不计 attempt/outage")
@@ -4137,12 +4145,41 @@ class WorkspaceSyncBackoffManagerTest(unittest.TestCase):
         snap = self.mgr._ws_backoff.snapshot()
         self.assertEqual(snap["repos"], {})
         self.assertAlmostEqual(snap["skipped"]["newapi"]["next_at"], t0 + 1800)
-        # 到期复查仍是空壳：继续 skip，仍不建 outage。
-        self._deferred(t0 + 1800)
+        # 到期复查仍是空仓：继续 no_data，仍不建 outage/error。
+        with self.assertLogs(el.logger, level="INFO"):
+            self._deferred(t0 + 1800)
         snap = self.mgr._ws_backoff.snapshot()
         self.assertEqual(snap["missing"], ())
         self.assertEqual(snap["repos"], {})
         self.assertAlmostEqual(snap["skipped"]["newapi"]["next_at"], t0 + 3600)
+
+    def test_absent_source_repo_no_data_without_outage_or_error(self):
+        """现网源仓缺失形态（repo_absent）：整个 newapi 不在挂载也走 no_data。"""
+        self._absent_source()
+        t0 = self.clock[0]
+        with self.assertLogs(el.logger, level="INFO") as logs:
+            self._deferred(t0)
+        joined = "\n".join(logs.output)
+        lines = [ln for ln in logs.output if "workspace_sync_no_data" in ln]
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("status=no_data", lines[0])
+        self.assertIn("source=missing", lines[0])
+        self.assertIn("repos=newapi", lines[0])
+        self.assertIn("reason=newapi=repo_absent", lines[0])
+        self.assertIn("missing=newapi/src", lines[0])
+        self.assertIn("action=no_data", lines[0])
+        self.assertNotIn("error=", lines[0])
+        self.assertNotIn("workspace_sync_failed", joined)
+        self.assertNotIn("workspace_sync_skipped", joined)
+        self.assertNotIn("workspace_source_git", joined)
+        rec = self.mgr.get(self.rec["id"])
+        self.assertIsNone(rec["error"])
+        self.assertEqual(rec["workspace_sync_state"], el.WORKSPACE_SYNC_STATE_NO_DATA)
+        self.assertEqual(rec["workspace_sync_reason"], "newapi=repo_absent")
+        snap = self.mgr._ws_backoff.snapshot()
+        self.assertEqual(snap["missing"], ())
+        self.assertEqual(snap["repos"], {})
+        self.assertAlmostEqual(snap["skipped"]["newapi"]["next_at"], t0 + 1800)
 
     def test_git_missing_source_still_logs_failed_with_classification(self):
         """残缺 checkout（git_missing）不是纯空壳：保持 outage 路径与分类日志。"""
