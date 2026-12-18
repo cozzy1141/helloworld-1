@@ -4339,7 +4339,9 @@ func readExecutorPolicy(path string) (executorPolicy, error) {
 // 让 tar 名穿越出 /tmp/.acp-env。
 func buildArgv(ctx context.Context, c *client.Client, adapter string, adapterArgs, envPairs []string,
 	envFile bool, trace string) (argv []string, envPath string, err error) {
-	if envFile && hasSecretEnv(envPairs) {
+	// cred:// provider keys must never fall back to export-in-argv even when
+	// the operator disabled -env-file for other variables.
+	if (envFile || hasPiCredEnv(envPairs)) && hasSecretEnv(envPairs) {
 		remoteDir := "/tmp/.acp-env"
 		name := "acp-" + envFileTrace(trace) + ".env"
 		payload, rerr := renderEnvFile(envPairs)
@@ -4376,6 +4378,18 @@ func buildArgv(ctx context.Context, c *client.Client, adapter string, adapterArg
 	argv = append(argv, "/bin/sh", "-c", script, "acp-env", adapter)
 	argv = append(argv, adapterArgs...)
 	return argv, "", nil
+}
+
+// hasPiCredEnv reports whether envPairs carries a resolved cred:// provider
+// key injected by piauth (PI_CRED_KEY_*). These always go through the 0600
+// remote env file.
+func hasPiCredEnv(pairs []string) bool {
+	for _, p := range pairs {
+		if strings.HasPrefix(p, "PI_CRED_KEY_") {
+			return true
+		}
+	}
+	return false
 }
 
 // envPairsForSessionTmp 把 TMPDIR 指向当前落点的会话专属目录。
