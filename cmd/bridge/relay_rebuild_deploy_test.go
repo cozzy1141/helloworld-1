@@ -22,18 +22,40 @@ const (
 	relayTestPolicyContent = `{"version":2,"name":"colab","listen":{"backend":19002,"relay":18881}}`
 )
 
-// TMPDIR must be traversable by uid 10001 when root runs permission tests.
-// Unlike t.TempDir, this creates only one private directory below TMPDIR.
+// relayPathAccessibleAsImageUser reports whether uid 10001 (the relay image
+// user) can traverse path. It executes a real child with that uid so ACLs and
+// mount options are honored, not just mode bits.
+func relayPathAccessibleAsImageUser(path string) bool {
+	cmd := exec.Command("sh", "-c", `test -x "$1"`, "sh", path)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 10001, Gid: 10001}}
+	return cmd.Run() == nil
+}
+
+// relayTestTempDir returns a temp root that uid 10001 can traverse when root
+// runs permission tests. TMPDIR may itself be a private session directory
+// (0700), which would make the entrypoint unreadable for the dropped uid and
+// fail the tests for the wrong reason; fall back to /tmp in that case.
+// Unlike t.TempDir, this creates only one directory below the base.
 func relayTestTempDir(t *testing.T) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("", "relaytest-")
+	base := os.TempDir()
+	if os.Geteuid() == 0 && !relayPathAccessibleAsImageUser(base) {
+		fallback := "/tmp"
+		if !relayPathAccessibleAsImageUser(fallback) {
+			t.Fatalf("no temp base traversable by uid 10001 (TMPDIR=%s, fallback=%s)", base, fallback)
+		}
+		t.Logf("TMPDIR %s is not traversable by uid 10001; using %s", base, fallback)
+		base = fallback
+	}
+	dir, err := os.MkdirTemp(base, "relaytest-")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		_ = os.Chmod(dir, 0o755)
+	if err := os.Chmod(dir, 0o755); err != nil {
 		_ = os.RemoveAll(dir)
-	})
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	return dir
 }
 
