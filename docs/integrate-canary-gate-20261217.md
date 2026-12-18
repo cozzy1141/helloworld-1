@@ -26,8 +26,10 @@ marker `INTEGRATE-CANARY-GATE-DONE`
    - When unset, pass reason explicitly records
      `shape-probes=absent(delete-branch,merge-protected): gap` (named gap, never pretended).
 3. **Existing probes kept separate and fail-closed**: spawn / capability_exact_repo /
-   four_repo_read / insteadOf behavior and source tests remain intact; insteadOf remains
-   read-only; four-repo uses per-repo commands (bridge capability not reused).
+   four_repo_read / insteadOf behavior and source tests remain intact; insteadOf
+   verifies the effective broker rewrite (read-only when already correct; v2
+   auto-injects once when missing/wrong); four-repo uses per-repo commands
+   (bridge capability not reused).
 
 ## Migration / conflict note for later merge batches
 
@@ -94,7 +96,8 @@ go test ./internal/credgate ./internal/server ./internal/credtools ./internal/br
 5. Set `DEPLOY_CANARY_SPAWN_CMD`, four per-repo commands
    (`--repo-cmd NAME=CMD` / `DEPLOY_CANARY_FOUR_REPO_CMD_*`), capability commands,
    optional delete/merge shape commands, and alarm (`DEPLOY_CANARY_ALARM_CMD` or
-   `WEBHOOK_URL`). Keep global `insteadOf` intact (probe reads it only).
+   `WEBHOOK_URL`). Ensure global `insteadOf` is correct (probe reads it when
+   correct and auto-injects once when missing/wrong).
 6. Invoke `deploy/deploy_canary_gate.py --tag ... --sha256 ... --image-before ...
    --image-after ...` after switch. Handle exit status in wrapper:
    `0` advance; `1` rollback already attempted; `3` UNKNOWN stop (do not advance or
