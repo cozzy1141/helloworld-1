@@ -197,6 +197,7 @@ services:
       -config /home/bridge/.config/bridge/backends.json
       -relay-control /home/bridge/.local/state/bridge/relay-control.json
       -relay-status /home/bridge/.local/state/bridge/relay-status.json
+      -creds-broker-socket /home/bridge/.local/state/bridge/cred-broker/admin.sock
       -trust-proxy-auth
     healthcheck:
       test: ["CMD", "/usr/local/bin/healthcheck-tcp", "127.0.0.1", "8765"]
@@ -405,6 +406,12 @@ services:
     <<: *control-image
     container_name: bridge-cred-broker
     profiles: ["cred-broker"]
+    environment:
+      HOME: /home/bridge
+      # 统一 bridge.db 密钥库（cred_secrets）默认主存；keys.json 观察期双写
+      # 兜底。逃生：BRIDGE_CRED_SECRETS_SOURCE=keys_json（需重启 broker）。
+      BRIDGE_CRED_SECRETS_SOURCE: "${BRIDGE_CRED_SECRETS_SOURCE:-db}"
+      BRIDGE_CRED_SECRETS_DUALWRITE: "${BRIDGE_CRED_SECRETS_DUALWRITE:-on}"
     volumes:
       - /home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw
       - /home/collin/.config/bridge:/home/bridge/.config/bridge:ro

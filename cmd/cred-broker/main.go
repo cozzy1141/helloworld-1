@@ -33,6 +33,8 @@ func main() {
 	dataAddr := flag.String("data-addr", "", "override data plane address (must be loopback)")
 	adminSock := flag.String("admin-socket", "", "override admin unix socket path")
 	stateDir := flag.String("state-dir", "", "override state dir (capabilities.json, audit.jsonl)")
+	keystoreSource := flag.String("keystore-source", "", "secret store source: db (default, unified bridge.db + keys.json fallback) or keys_json (escape hatch)")
+	keystoreDual := flag.String("keystore-dualwrite", "", "mirror DB secret mutations to keys.json during observation: on (default) or off")
 	flag.Parse()
 
 	log.SetFlags(log.LstdFlags | log.LUTC)
@@ -127,10 +129,57 @@ func main() {
 			log.Printf("cred-broker: keystore master key: %v", err)
 			os.Exit(1)
 		}
-		ks, err := credbroker.OpenKeyStore(filepath.Join(cfg.StateDir, credbroker.KeystoreFile), master, audit)
+		sourceRaw := strings.TrimSpace(*keystoreSource)
+		if sourceRaw == "" {
+			sourceRaw = strings.TrimSpace(os.Getenv("BRIDGE_CRED_SECRETS_SOURCE"))
+		}
+		source := "db"
+		switch strings.ToLower(sourceRaw) {
+		case "", "db", "bridge.db", "sqlite":
+			source = "db"
+		case "keys_json", "keys.json", "legacy", "file":
+			source = "keys_json"
+		default:
+			log.Printf("cred-broker: unknown keystore source %q (want db or keys_json)", sourceRaw)
+			os.Exit(2)
+		}
+		dualRaw := strings.TrimSpace(*keystoreDual)
+		if dualRaw == "" {
+			dualRaw = strings.TrimSpace(os.Getenv("BRIDGE_CRED_SECRETS_DUALWRITE"))
+		}
+		disableMirror := false
+		switch strings.ToLower(dualRaw) {
+		case "off", "0", "false", "no":
+			disableMirror = true
+		case "", "on", "1", "true", "yes":
+		default:
+			log.Printf("cred-broker: unknown keystore-dualwrite %q (want on or off)", dualRaw)
+			os.Exit(2)
+		}
+		ksPath := filepath.Join(cfg.StateDir, credbroker.KeystoreFile)
+		var secretDB credbroker.SecretStore
+		if source == "db" {
+			secretDB = credevents.NewBrokerSecretStore(credSink)
+		}
+		ks, err := credbroker.OpenKeyStoreWithOptions(ksPath, master, audit, credbroker.KeyStoreOptions{
+			DB: secretDB, Source: source, DisableKeysJSONMirror: disableMirror,
+		})
 		if err != nil {
 			log.Printf("cred-broker: keystore: %v", err)
 			os.Exit(1)
+		}
+		if source == "db" {
+			res, ierr := ks.ImportLegacy(context.Background())
+			if ierr != nil {
+				log.Printf("cred-broker: legacy keys.json import deferred: %v (entries=%d existing=%d imported=%d)",
+					ierr, res.Total, res.Existing, res.Imported)
+				if ks.DBError() != "" {
+					log.Printf("cred-broker: database unavailable at open; serving keys.json fallback (entries=%d)", len(ks.List()))
+				}
+			} else {
+				log.Printf("cred-broker: legacy keys.json import entries=%d existing=%d imported=%d names=%v",
+					res.Total, res.Existing, res.Imported, res.Names)
+			}
 		}
 		// Fail fast on a typo: a key_ref that does not resolve would otherwise
 		// only surface on the first lane request, as a deny.
@@ -168,7 +217,8 @@ func main() {
 		}
 		cfg.BindKeyStore(ks)
 		srv.SetKeyStore(ks)
-		log.Printf("cred-broker: encrypted keystore enabled (%s, %d entries)", credbroker.KeystoreFile, len(ks.List()))
+		log.Printf("cred-broker: encrypted keystore enabled (source=%s, keys_json_mirror=%v, entries=%d)",
+			source, source == "db" && !disableMirror, len(ks.List()))
 	}
 
 	// Admin plane: unix socket only, 0600. Remove a stale socket first, but

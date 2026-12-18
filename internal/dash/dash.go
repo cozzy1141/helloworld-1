@@ -443,13 +443,17 @@ type Config struct {
 	// AgentStatusPath 是 reconcile/status 写回的状态文件（面板只读）。
 	AgentStatusPath string
 
-	// CredsStorePath 是凭据密钥库目录（含 keys.json）。空表示禁用凭据视图。
-	// 与 CredsKeyFile 必须同时给出；缺一即视为未启用。
+	// CredsBrokerSocket 是 cred-broker 0600 管理面 unix socket（如
+	// <state>/cred-broker/admin.sock）。配置后 dash 的密钥库列表/增删改轮换
+	// 全部走 broker 接口，dash 进程无需也不持有 master.key。
+	CredsBrokerSocket string
+	// CredsStorePath 是旧版直连密钥库目录（含 keys.json）。仅在未配置
+	// CredsBrokerSocket 的逃生期保留；与 CredsKeyFile 同时给出才启用。
 	CredsStorePath string
-	// CredsKeyFile 是 32 字节主密钥文件（0600）。缺失/权限不对时面板只报错，
-	// 绝不降级到明文或默认密钥。
+	// CredsKeyFile 是旧版直连主密钥文件（32 字节，0600）。配置了
+	// CredsBrokerSocket 时不再读取；缺失/权限不对时旧路径只报错不降级。
 	CredsKeyFile string
-	// CredsAuditPath 是密钥库审计日志路径（空=<store>/audit.jsonl）。
+	// CredsAuditPath 是旧版密钥库审计日志路径（空=<store>/audit.jsonl）。
 	CredsAuditPath string
 	// CredsDBPath 是统一凭据事件库路径（bridge.db；空=BRIDGE_DB/默认）。
 	// 凭据事件与当前态元数据写入 cred_events/cred_capabilities 表，
