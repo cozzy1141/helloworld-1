@@ -13,6 +13,7 @@
 
 - 初次 `git ls-remote origin`：`beta=cbac788ec08af701b09f2839c0c9c724d8c7838f`。
 - 本 lane 开工期间批 X 推进了 `beta`：再次 fresh `ls-remote` / `fetch` 得到 `beta=0f5db66b2f9e8777e78c1ea6090cc99b0f2a369a`（`fix/merge-bridge-batch-x-20261218` 同头）。已以最新 `origin/beta=0f5db66` 为准重建本地 `beta` 后再核验，未强推、无冲突。
+- 首次尝试普通 push `beta` 被 broker 以 `non-fast-forward` 拒绝（rc=1，远端 `beta` 未变）：原因是本地 `beta` 分支仍停在旧头 `cbac788`，报告提交误基于该旧本地头；随后已 `fetch origin beta` 并将报告提交 cherry-pick 到最新 `origin/beta=0f5db66`。为把旧 checkpoint 分支同步到新基，尝试 `--force-with-lease` 更新自己的 `fix` 分支被 broker 403 拒绝（`beta` 未变）；最终改为在旧 checkpoint 与修正提交之间建立快进合并提交（树为修正后的报告树，父提交含 `0f5db66`）同步自己的 `fix` 分支与 `beta`，全程未 force `beta`/`main`。
 - 四支源分支远端头均与任务给定一致：
   - `fix/dash-v3-pool-20261218@b0a706672db7203f3da344106eb3a7f3e6bce196`
   - `fix/deploy-manifest-atomic-20261218@182a10aa9271698ccff6220ee69dea3f7378e651`
@@ -91,7 +92,7 @@
 ## 新问题
 
 - 四支源分支在批 Y 开工前已全部是 `beta` 祖先（各自已有历史 merge commit）；本批合入代码 delta=0，仅新增结算报告。属重复派批/幂等合入情况，未发现新代码冲突或回退。
-- 开工期间 `beta` 被批 X 从 `cbac788` 推进到 `0f5db66`（`fix/merge-bridge-batch-x-20261218` 同头）；已按 fresh `ls-remote` 取最新头并在其上核验/操作，无冲突、无强推。
+- 开工期间 `beta` 被批 X 从 `cbac788` 推进到 `0f5db66`（`fix/merge-bridge-batch-x-20261218` 同头）；已按 fresh `ls-remote` 取最新头并在其上核验/操作，无冲突、无强推。首次 `beta` push 因本地分支未同步到 `0f5db66` 被拒（non-fast-forward，远端未变），已修正为基于 `0f5db66` 后再普通 push。
 - `deploy/test_deploy_atomic.py` 既有 1 项 `test_preflight_four_fixtures` 因 lane baseline fixtures 未保留而 skip；已另用真实 CLI preflight 同态/漂移冒烟覆盖，非产品缺陷。
 - 其余无。
 
