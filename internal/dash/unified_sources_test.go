@@ -96,3 +96,44 @@ func TestUnifiedDashSourcesObservedAndMissingNoData(t *testing.T) {
 		}
 	}
 }
+
+func TestUnifiedDashSourcesNeverObservedIsNoData(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	initialized := filepath.Join(dir, "initialized.db")
+	st, err := bridgedb.Open(ctx, bridgedb.Options{Path: initialized, Role: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	empty := filepath.Join(dir, "empty.db")
+	if err := os.WriteFile(empty, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv(bridgedb.ReadEnv, "components,leases,sessions,events")
+	for _, dbPath := range []string{initialized, empty} {
+		cfg := Config{
+			History: 5, BridgeDBPath: dbPath, LegacySQLiteReads: true,
+			SessionEventsPath: filepath.Join(dir, "missing-events.jsonl"),
+			TasksPath:         filepath.Join(dir, "missing-tasks.json"),
+			QueuePath:         filepath.Join(dir, "missing-queue.json"),
+		}
+		isolateColabStatePaths(t, &cfg)
+		snap := New(loadRouter(t, ""), cfg).Refresh(ctx)
+		if len(snap.Backends) != 0 {
+			t.Fatalf("%s: never-observed components must not synthesize cards: %+v", dbPath, snap.Backends)
+		}
+		for _, e := range snap.DataSources {
+			switch e.Source {
+			case "components", "backends_probe", "leases", "sessions", "events", "session_registry":
+				if e.Status != DataSourceStatusNoData || e.Observed {
+					t.Errorf("%s: source %s status=%q observed=%v err=%v", dbPath, e.Source, e.Status, e.Observed, e.Error)
+				}
+			}
+		}
+		if snap.Sched != nil && snap.Sched.LeasesStatus != DataSourceStatusNoData {
+			t.Errorf("%s: leases status=%q want no_data", dbPath, snap.Sched.LeasesStatus)
+		}
+	}
+}

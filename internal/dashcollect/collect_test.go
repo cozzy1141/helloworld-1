@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/stickland1101/bridge/internal/bridgedb"
+	"github.com/stickland1101/bridge/internal/sched"
 )
 
 func writeFile(t *testing.T, path, body string) {
@@ -255,5 +256,27 @@ func TestCollectOnceColabOnlyStillPublishesLeases(t *testing.T) {
 	}
 	if got := countRows(t, db, "source_observations"); got != 1 {
 		t.Fatalf("source_observations=%d want 1", got)
+	}
+}
+
+func TestLeaseSourcesPathContract(t *testing.T) {
+	t.Setenv("BRIDGE_KAGGLE_LEASE", "")
+	t.Setenv("BRIDGE_MODELSCOPE_LEASE", "")
+	srcs := LeaseSources("", "", "")
+	want := []string{sched.DefaultColabLeasePath(), sched.DefaultKaggleLeasePath(), sched.DefaultModelScopeLeasePath()}
+	for i := range want {
+		if i >= len(srcs) || srcs[i].Path != want[i] {
+			t.Fatalf("default source %d = %q want %q (sources=%+v)", i, srcs[i].Path, want[i], srcs)
+		}
+	}
+	t.Setenv("BRIDGE_KAGGLE_LEASE", "/env/kaggle-lease.json")
+	if got := LeaseSources("", "", "")[1].Path; got != "/env/kaggle-lease.json" {
+		t.Fatalf("kaggle env default not honored: %q", got)
+	}
+	explicit := LeaseSources("/x/colab.json", "/x/kaggle.json", "/x/modelscope.json")
+	for i, want := range []string{"/x/colab.json", "/x/kaggle.json", "/x/modelscope.json"} {
+		if explicit[i].Path != want {
+			t.Fatalf("explicit source %d = %q want %q", i, explicit[i].Path, want)
+		}
 	}
 }

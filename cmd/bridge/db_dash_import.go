@@ -12,18 +12,19 @@ import (
 	"github.com/stickland1101/bridge/internal/bridgedb"
 	"github.com/stickland1101/bridge/internal/dashcollect"
 	"github.com/stickland1101/bridge/internal/lanequeue"
-	"github.com/stickland1101/bridge/internal/sched"
 )
 
 type dashImportOptions struct {
-	dbPath       string
-	backendsPath string
-	leasesPath   string
-	colabLease   string
-	sessionsPath string
-	laneqPath    string
-	jsonOut      bool
-	dryRun       bool
+	dbPath          string
+	backendsPath    string
+	leasesPath      string
+	colabLease      string
+	kaggleLease     string
+	modelScopeLease string
+	sessionsPath    string
+	laneqPath       string
+	jsonOut         bool
+	dryRun          bool
 }
 
 // dbImportDash snapshots legacy dash inputs into the unified DB. Legacy files
@@ -60,10 +61,7 @@ func dbImportDash(o dashImportOptions) {
 	} else {
 		skipped = append(skipped, "leases:"+o.leasesPath)
 	}
-	colabSources := sched.DefaultLeaseSources()
-	if strings.TrimSpace(o.colabLease) != "" {
-		colabSources[0].Path = o.colabLease
-	}
+	colabSources := dashcollect.LeaseSources(o.colabLease, o.kaggleLease, o.modelScopeLease)
 	colabPresent, err := dashcollect.LeaseSourcesPresent(colabSources)
 	if err != nil {
 		dbImportErr("import-dash/colab-leases", err, o.jsonOut)

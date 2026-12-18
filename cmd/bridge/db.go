@@ -100,9 +100,18 @@ func cmdDB(args []string) {
 		if cp == "" {
 			cp = sched.DefaultColabLeasePath()
 		}
+		kp := *kaggleLeasePath
+		if kp == "" {
+			kp = sched.DefaultKaggleLeasePath()
+		}
+		mp := *modelScopeLeasePath
+		if mp == "" {
+			mp = sched.DefaultModelScopeLeasePath()
+		}
 		dbImportDash(dashImportOptions{
 			dbPath: *dbPath, backendsPath: *backendsPath, leasesPath: lp,
-			colabLease: cp, sessionsPath: sp, laneqPath: *laneqPath,
+			colabLease: cp, kaggleLease: kp, modelScopeLease: mp,
+			sessionsPath: sp, laneqPath: *laneqPath,
 			jsonOut: *jsonOut, dryRun: *dryRun,
 		})
 	case "collect-dash":
@@ -170,6 +179,7 @@ import-relay           [-db PATH] [-relay-status PATH] [-dry-run] [-json]
 import-provider-status [-db PATH] [-provider-status-dir DIR] [-dry-run] [-json]
                        从 provider-status JSON 目录回填当前状态/历史/事件（JSON 仍是权威）
 import-dash            [-db PATH] [-backends PATH] [-leases PATH] [-colab-lease PATH]
+                       [-kaggle-lease PATH] [-modelscope-lease PATH]
                        [-sessions PATH] [-laneq PATH] [-dry-run] [-json]
                        从 dash legacy JSON/JSONL/lanequeue 回填 components/leases/sessions/events/lane_queue 快照与观测水位（缺失文件跳过，不伪造已观测空集）
 collect-dash           [-db PATH] [-backends PATH] [-leases PATH] [-colab-lease PATH]
