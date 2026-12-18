@@ -6,6 +6,7 @@
 - 性质：**纯报告 + 集成支**；本 lane 未推 `main`/`beta`、未部署、未删任何分支、未改共享 `/work/bridge`。
 - 核对/验证时点：`2026-12-18T22:39Z–22:50Z`（UTC）。pin 快照：`main=7d80b3e`、`beta=7f1bd8d`。
 - 候选集成头：`645d5ebec9a4c43b1880b964f13232e0a39e7767`；其树与 `origin/beta` 完全一致（`git diff --quiet HEAD origin/beta` rc=0）。
+- 分支最终头：在集成头之后仅追加本报告与 manifest 的结算提交（详见 §7 `ls-remote` 自核）。
 
 ## 0. Gate0 与隔离环境
 
@@ -22,7 +23,7 @@
     /work/bridge-promote-refresh-0548
   ```
   之后仅 fetch 所需 refs：`origin/beta`、`origin/main`、本 fix 分支、`refs/pull/39/head`；未用 `--no-filter`、未 `--unshallow`、未做全量历史取回。
-- **会话迁移记录（新问题）**：约 `22:36Z` 网关报旧租约传输中断，旧沙箱的隔离目录和 `/tmp` 临时产物丢失。因 checkpoint `a148580` 已推远端，在新沙箱按上述配方重建隔离 clone、从远端取回本 fix 支并继续；随后 `--no-ff` 合并当前 `origin/beta` 得到最终头 `645d5eb`。本报告中全部 build/测试/冒烟均在新沙箱最终树上重新实跑。
+- **会话迁移记录（新问题）**：约 `22:36Z` 网关报旧租约传输中断，旧沙箱的隔离目录和 `/tmp` 临时产物丢失。因 checkpoint `a148580` 已推远端，在新沙箱按上述配方重建隔离 clone、从远端取回本 fix 支并继续；随后 `--no-ff` 合并当前 `origin/beta` 得到集成头 `645d5eb`（树==beta）；其后仅追加报告/manifest 结算提交。本报告中全部 build/测试/冒烟均在新沙箱集成树上重新实跑。
 
 ## 1. beta 相对 main 超前/落后（ls-remote + 本地对象）
 
@@ -32,7 +33,7 @@
 |---|---|
 | `origin/main` | `7d80b3e09d0cbaac732ce4af0a2f5d51ea41911a` |
 | `origin/beta` | `7f1bd8d356e460a27a88fdadb249d38bb4316fef` |
-| 本 fix 支 | `645d5ebec9a4c43b1880b964f13232e0a39e7767` |
+| 本 fix 支（核对时；报告结算提交前） | `645d5ebec9a4c43b1880b964f13232e0a39e7767` |
 | `refs/pull/39/head`（旧 PR39） | `4316cc91fc0ae08cc8e41a8b2ab5ba5fd9ee32cf` |
 
 - `git merge-base --all origin/main origin/beta` → **仅单一基** `7d80b3e09d0cbaac732ce4af0a2f5d51ea41911a`（旧 `e9097ed` 时点的 criss-cross 双基已被 beta 合并 main 的历史消除）。
@@ -55,10 +56,10 @@
   git merge --no-ff origin/beta -m 'merge(beta): refresh integrate beta 7f1bd8d into main 7d80b3e'
   ```
   merge rc=0，自动合并无冲突文件；`git diff --quiet HEAD origin/beta` rc=0（结果树与 beta 完全一致）。
-- 最终集成提交：`645d5ebec9a4c43b1880b964f13232e0a39e7767`，父提交 `a148580`（前次 checkpoint，合并 `368f025`）与 `7f1bd8d`（beta）。保留单支 checkpoint 历史，未 force push。
+- 最终集成提交：`645d5ebec9a4c43b1880b964f13232e0a39e7767`，父提交 `a148580`（前次 checkpoint，合并 `368f025`）与 `7f1bd8d`（beta）。保留单支 checkpoint 历史，未 force push；之后仅追加报告/manifest 结算提交。
 - **排除 cherry-pick**：52 个非合并提交（且伴随 22 个合并提交）逐个 pick 冗余、易丢顺序/重复历史；整提零冲突时无必要。
 - **排除作废**：旧 PR39 只是旧 sha/旧报告过期，不等于 beta 增量作废；beta 74 提交仍需进 main。
-- PR 建议：将 PR#39 头更新为本 fix 支 `645d5eb`（或由 merge lane 将该支纳入 main）；旧 `4316cc9` 不应继续作为 PR 头。本 lane **只推本 fix 分支**，未推 main/beta。
+- PR 建议：将 PR#39 头更新为本 fix 支（集成提交 `645d5eb` + 报告结算提交；或由 merge lane 将该支纳入 main）；旧 `4316cc9` 不应继续作为 PR 头。本 lane **只推本 fix 分支**，未推 main/beta。
 - **部署结论：NO-GO / HOLD**：manifest 五件套缺件、preflight `UNKNOWN rc=2`、pi-acp online bundle 仍 stale（详见 §3），不得把代码整提 GO 等同于可部署。
 
 ## 3. Manifest 五件套缺口清单
@@ -117,7 +118,7 @@ PREFLIGHT_RC=2
 - [ ] `relay`：部署前后各 4h 对比 `STREAM-DROP`/`class=tunnel-closed` 等分类计数与恢复率，结合既有 kernel_dead 调查观察无异常增长。
 - [ ] 收尾：保留日志/DB/回滚证据；若发现问题按回滚命令执行并如实记录 rc/文本（不重试越权/不删非授权分支）。
 
-## 5. 构建、测试与冒烟（最终树 `645d5eb`，EXACT 命令/结果/rc）
+## 5. 构建、测试与冒烟（最终集成树 `645d5eb`，EXACT 命令/结果/rc）
 
 环境：Go `go1.27.5 linux/amd64`；所有 Go 命令均使用会话缓存 `GOPATH=/tmp/promote-refresh-0548/go GOMODCACHE=.../gomodcache GOCACHE=.../gocache TMPDIR=.../tmp`。未使用 `--no-filter`/`--unshallow`。
 
@@ -151,6 +152,6 @@ PREFLIGHT_RC=2
 
 - 会话临时目录：`/tmp/promote-refresh-0548/logs/`（`build-bridge.txt`、`go-tests-final.txt`、`deploy-pytests.txt`、`pi-acp-sync-test.txt`、`pi-acp-check-published.txt`、`regress-test.txt`、`dash-smoke.txt`、`dash-state.json`、`channel-health-smoke.txt`、`laneq-deploy-smoke.txt`、`manifest-gen.txt`、`manifest-pretty.txt`、`preflight.txt`）。
 - 候选 manifest JSON：`reports/bridge-beta-promote-refresh-20261219-manifest.json`。
-- 远端自核：`git ls-remote origin refs/heads/fix/bridge-beta-promote-refresh-20261219` → `645d5ebec9a4c43b1880b964f13232e0a39e7767`。
+- 远端自核：`git ls-remote origin refs/heads/fix/bridge-beta-promote-refresh-20261219` 的分支头（含本报告/manifest 结算提交）与本地 `git rev-parse HEAD` 一致（最终核对结果见任务结算输出）。
 
 BRIDGE-BETA-PROMOTE-REFRESH-DONE
