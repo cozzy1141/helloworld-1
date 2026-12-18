@@ -12,9 +12,11 @@ Four independent probes are judged separately:
                          their own per-folder/per-repo capability command.  A
                          bridge capability must never be reused for the other
                          repositories (that would misjudge a legitimate 403).
-  insteadof              reads real git config + effective `git ls-remote
-                         --get-url`; the broker rewrite must already exist and
-                         must never be written by this probe.
+  insteadof              verifies the effective GitHub -> broker rewrite via
+                         real git config + `git ls-remote --get-url`; when the
+                         rewrite is missing or wrong it auto-injects the
+                         broker insteadOf entries once and re-verifies.  An
+                         already-correct config is only read, never modified.
 
 Any failed probe triggers exactly one automatic rollback attempt (control image
 tag + whole acp-remote cache binary set via the sync rollback manifest) and one
@@ -29,8 +31,10 @@ unified DB through `bridge db deploy-canary-record` (state-owner socket when
 configured).  Every command/network operation has an explicit timeout.
 
 Security: command output is redacted and truncated before recording; tokens
-are never written to result files or printed.  This script never writes git
-config and never inspects credential file contents.
+are never written to result files or printed.  This script only writes the
+broker `insteadOf` rewrite when the `insteadof` probe finds it missing/wrong
+(one idempotent auto-inject attempt), only reads an already-correct git config,
+and never inspects credential file contents.
 """
 
 from __future__ import annotations
@@ -46,6 +50,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -411,56 +416,147 @@ def probe_four_repo(commands: dict[str, str], timeout: float, redactor: Redactor
 
 
 # ---------------------------------------------------------------------------
-# Probe 4: insteadOf read from real git config (never written)
+# Probe 4: insteadOf auto-inject + effective rewrite verification
 # ---------------------------------------------------------------------------
 
-def probe_insteadof(git_bin: str, github_url: str, broker_base: str, timeout: float,
-                    redactor: Redactor) -> dict:
-    start = time.monotonic()
-    base = broker_base.rstrip("/") + "/"
+def _github_rewrite_parts(github_url: str) -> tuple[str, str]:
+    parsed = urllib.parse.urlsplit(github_url)
+    prefix = f"{parsed.scheme}://{parsed.netloc}/"
+    repo_path = parsed.path.lstrip("/")
+    return prefix, repo_path
+
+
+def _insteadof_state(git_bin: str, base: str, github_url: str, timeout: float,
+                     redactor: Redactor) -> dict:
+    """Read real git config and the effective rewrite URL (no writes)."""
     config_cmd = f"{shlex.quote(git_bin)} config --show-origin --get-regexp " + shlex.quote(r"^url\..*\.insteadof$")
     code, out, err, timed_out, _ = run_command(config_cmd, timeout, redactor)
-    if timed_out:
-        return check_result(False, int((time.monotonic() - start) * 1000),
-                            f"git config read timed out after {timeout:g}s")
-    if is_unknown_exit(code):
-        return check_result(False, int((time.monotonic() - start) * 1000),
-                            f"UNKNOWN: git config read indeterminate (exit={UNKNOWN_EXIT}): {redactor.reason(err)}",
-                            unknown=True)
-    if code != 0:
-        return check_result(False, int((time.monotonic() - start) * 1000),
-                            f"insteadOf missing/unreadable (git config exit={code}): {redactor.reason(err)}")
+    state = {"code": code, "out": out, "err": err, "timed_out": timed_out,
+             "configured": False, "has_ssh": False, "origin": "",
+             "got": "", "rewrite_code": None, "rewrite_err": "",
+             "rewrite_timed_out": False}
+    if timed_out or is_unknown_exit(code):
+        return state
     key_needle = ("url." + base + ".insteadof").lower()
-    configured = False
-    origin = ""
-    for line in out.splitlines():
-        low = line.lower()
-        if key_needle in low and "https://github.com/" in line:
-            configured = True
-            origin = line.split("\t", 1)[0][:200]
-            break
-    if not configured:
-        return check_result(False, int((time.monotonic() - start) * 1000),
-                            "gitconfig has no broker insteadOf -> https://github.com/ entry")
+    github_prefix, _ = _github_rewrite_parts(github_url)
+    if code == 0:
+        for line in out.splitlines():
+            low = line.lower()
+            if key_needle in low and github_prefix.lower() in low:
+                state["configured"] = True
+                state["origin"] = line.split("\t", 1)[0][:200]
+            if key_needle in low and "git@github.com:" in line:
+                state["has_ssh"] = True
     rewrite_cmd = f"{shlex.quote(git_bin)} ls-remote --get-url {shlex.quote(github_url)}"
     rcode, rout, rerr, rtimed, _ = run_command(rewrite_cmd, timeout, redactor)
-    duration = int((time.monotonic() - start) * 1000)
-    if rtimed:
-        return check_result(False, duration, f"effective git rewrite read timed out after {timeout:g}s")
-    if is_unknown_exit(rcode):
-        return check_result(False, duration,
-                            f"UNKNOWN: effective git rewrite read indeterminate (exit={UNKNOWN_EXIT}): {redactor.reason(rerr)}",
+    state.update({"rewrite_code": rcode, "rewrite_err": rerr,
+                  "rewrite_timed_out": rtimed,
+                  "got": rout.strip().splitlines()[-1].strip() if rout.strip() else ""})
+    return state
+
+
+def _inject_insteadof_cmd(git_bin: str, base: str, github_url: str, timeout: float,
+                          redactor: Redactor, custom_cmd: str) -> tuple[bool, str]:
+    """Inject the broker insteadOf entry once. Returns (ok, detail)."""
+    if custom_cmd:
+        cmd = (custom_cmd
+               .replace("{broker_base}", shlex.quote(base))
+               .replace("{github_url}", shlex.quote(github_url)))
+        code, out, err, timed_out, _ = run_command(cmd, timeout, redactor)
+        if timed_out:
+            return False, f"inject command timed out after {timeout:g}s"
+        if is_unknown_exit(code):
+            return False, f"inject command indeterminate (exit={UNKNOWN_EXIT})"
+        if code != 0:
+            return False, f"inject command exit={code}: {redactor.reason(err or out)}"
+        return True, "custom inject command ok"
+    key = f"url.{base}.insteadOf"
+    github_prefix, _ = _github_rewrite_parts(github_url)
+    # Match `bridge cred install`: install both https and ssh GitHub rewrites.
+    for value in (github_prefix, "git@github.com:"):
+        cmd = (f"{shlex.quote(git_bin)} config --global --add "
+               f"{shlex.quote(key)} {shlex.quote(value)}")
+        code, out, err, timed_out, _ = run_command(cmd, timeout, redactor)
+        if timed_out:
+            return False, f"git config --global --add timed out after {timeout:g}s"
+        if code != 0:
+            return False, (f"git config --global --add exit={code}: "
+                           f"{redactor.reason(err or out)}")
+    return True, "git config --global --add ok"
+
+
+def probe_insteadof(git_bin: str, github_url: str, broker_base: str, timeout: float,
+                    redactor: Redactor, *, inject_cmd: str = "",
+                    auto_inject: bool = True) -> dict:
+    start = time.monotonic()
+    base = broker_base.rstrip("/") + "/"
+    _, repo_path = _github_rewrite_parts(github_url)
+    want = base + repo_path
+    state = _insteadof_state(git_bin, base, github_url, timeout, redactor)
+    if state["timed_out"]:
+        return check_result(False, int((time.monotonic() - start) * 1000),
+                            f"git config read timed out after {timeout:g}s")
+    if is_unknown_exit(state["code"]) or is_unknown_exit(state["rewrite_code"]):
+        return check_result(False, int((time.monotonic() - start) * 1000),
+                            f"UNKNOWN: insteadOf probe indeterminate (exit={UNKNOWN_EXIT}): "
+                            f"{redactor.reason(state['err'] or state['rewrite_err'])}",
                             unknown=True)
-    if rcode != 0:
-        return check_result(False, duration,
-                            f"effective git rewrite read failed exit={rcode}: {redactor.reason(rerr)}")
-    got = rout.strip().splitlines()[-1].strip() if rout.strip() else ""
-    want = base + "stickland1101/bridge.git"
-    if got != want:
-        return check_result(False, duration,
-                            f"effective github rewrite mismatch: got={redactor.reason(got)[:160]} want={want}")
+
+    def _effective_checks() -> tuple[bool, str]:
+        if state["rewrite_timed_out"]:
+            return False, f"effective git rewrite read timed out after {timeout:g}s"
+        if state["rewrite_code"] != 0:
+            return False, (f"effective git rewrite read failed exit={state['rewrite_code']}: "
+                           f"{redactor.reason(state['rewrite_err'])}")
+        if state["got"] != want:
+            return False, (f"effective github rewrite mismatch: got="
+                           f"{redactor.reason(state['got'])[:160]} want={want}")
+        return True, ""
+
+    if state["code"] not in (0, 1):
+        return check_result(False, int((time.monotonic() - start) * 1000),
+                            f"insteadOf missing/unreadable (git config exit={state['code']}): "
+                            f"{redactor.reason(state['err'])}")
+
+    # Fast path: already configured and effective -> read-only pass (no writes).
+    if state["configured"]:
+        eff_ok, eff_detail = _effective_checks()
+        if eff_ok:
+            return check_result(True, int((time.monotonic() - start) * 1000),
+                                f"read from gitconfig ({state['origin'] or 'origin-not-shown'}); "
+                                "effective rewrite verified")
+        if not auto_inject:
+            return check_result(False, int((time.monotonic() - start) * 1000), eff_detail)
+
+    if not auto_inject:
+        return check_result(False, int((time.monotonic() - start) * 1000),
+                            "insteadOf missing/unreadable or not configured "
+                            "(gitconfig has no broker insteadOf -> https://github.com/ entry)")
+
+    # Missing or wrong: auto-inject once, then re-read and re-verify.
+    inj_ok, inj_detail = _inject_insteadof_cmd(git_bin, base, github_url, timeout,
+                                               redactor, inject_cmd)
+    if not inj_ok:
+        return check_result(False, int((time.monotonic() - start) * 1000),
+                            f"insteadOf auto-inject failed: {inj_detail}")
+    state = _insteadof_state(git_bin, base, github_url, timeout, redactor)
+    if state["timed_out"] or is_unknown_exit(state["code"]) or is_unknown_exit(state["rewrite_code"]):
+        return check_result(False, int((time.monotonic() - start) * 1000),
+                            f"UNKNOWN: insteadOf probe indeterminate after auto-inject (exit={UNKNOWN_EXIT}): "
+                            f"{redactor.reason(state['err'] or state['rewrite_err'])}",
+                            unknown=True)
+    if state["code"] != 0 or not state["configured"]:
+        return check_result(False, int((time.monotonic() - start) * 1000),
+                            "insteadOf auto-inject did not produce broker "
+                            "insteadOf -> https://github.com/ entry "
+                            f"(git config exit={state['code']})")
+    eff_ok, eff_detail = _effective_checks()
+    duration = int((time.monotonic() - start) * 1000)
+    if not eff_ok:
+        return check_result(False, duration, eff_detail)
     return check_result(True, duration,
-                        f"read from gitconfig ({origin or 'origin-not-shown'}); effective rewrite verified")
+                        f"insteadOf auto-injected ({inj_detail}; "
+                        f"{state['origin'] or 'origin-not-shown'}); effective rewrite verified")
 
 
 # ---------------------------------------------------------------------------
@@ -674,6 +770,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--insteadof-url", default=DEFAULT_GITHUB)
     p.add_argument("--insteadof-broker-base", default=os.environ.get("DEPLOY_CANARY_INSTEADOF_BASE", DEFAULT_BROKER_BASE))
     p.add_argument("--insteadof-timeout", type=float, default=5.0)
+    p.add_argument("--insteadof-inject-cmd", default=os.environ.get("DEPLOY_CANARY_INSTEADOF_INJECT_CMD", ""),
+                   help="override auto-inject command for missing/wrong insteadOf ({broker_base}/{github_url} placeholders)")
+    p.add_argument("--no-insteadof-auto-inject", action="store_true",
+                   default=os.environ.get("DEPLOY_CANARY_INSTEADOF_AUTO_INJECT", "").strip().lower()
+                   in ("0", "false", "no", "off"),
+                   help="disable auto-injection; missing/wrong insteadOf fails read-only probe")
     p.add_argument("--rollback-manifest", default=os.environ.get("DEPLOY_CANARY_ROLLBACK_MANIFEST", ""))
     p.add_argument("--sync-script", default=SYNC_ROLLBACK_SCRIPT)
     p.add_argument("--docker", default=os.environ.get("DEPLOY_CANARY_DOCKER", "docker"))
@@ -735,8 +837,11 @@ def main(argv: list[str] | None = None) -> int:
     checks["four_repo_read"] = probe_four_repo(repo_cmds, args.four_repo_timeout, redactor)
     print(f"[deploy-canary] four_repo_read ok={checks['four_repo_read']['ok']} "
           f"{checks['four_repo_read']['reason']}", file=sys.stderr)
-    checks["insteadof"] = probe_insteadof(args.git_bin, args.insteadof_url, args.insteadof_broker_base,
-                                          args.insteadof_timeout, redactor)
+    checks["insteadof"] = probe_insteadof(
+        args.git_bin, args.insteadof_url, args.insteadof_broker_base,
+        args.insteadof_timeout, redactor,
+        inject_cmd=args.insteadof_inject_cmd or "",
+        auto_inject=not args.no_insteadof_auto_inject)
     print(f"[deploy-canary] insteadof ok={checks['insteadof']['ok']} {checks['insteadof']['reason']}", file=sys.stderr)
 
     failed = [name for name in CHECK_NAMES

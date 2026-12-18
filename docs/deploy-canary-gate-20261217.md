@@ -10,8 +10,10 @@ acp-remote cache binary set) and one alarm, then records the result in the
 unified DB. G (scheduled probe) and C (deployment manifest generator) are not
 implemented here; their interfaces are noted below.
 
-This branch has **not** deployed anything, merged to main/beta, or changed the
-existing global git `insteadOf` entry (the probe only reads it).
+This branch has **not** deployed anything or merged to main/beta. A v2 follow-up
+(`fix/deploy-canary-gate-v2-20261218`) adds one-shot auto-injection of the broker
+`insteadOf` entries when the probe finds them missing/wrong; an already-correct
+config is still only read.
 
 ## Mechanism (single path)
 
@@ -36,8 +38,12 @@ Entry: [`deploy/deploy_canary_gate.py`](../deploy/deploy_canary_gate.py)
 4. `insteadof`: read real git config
    (`git config --show-origin --get-regexp '^url\..*\.insteadof$'`) and verify
    the effective rewrite (`git ls-remote --get-url
-   https://github.com/stickland1101/bridge.git`) equals the broker rewrite. It
-   never writes git config.
+   https://github.com/stickland1101/bridge.git`) equals the broker rewrite. If
+   missing or wrong it auto-injects the broker `insteadOf` entries once
+   (`git config --global --add` for `https://github.com/` and
+   `git@github.com:`, or `--insteadof-inject-cmd`), then re-reads and re-verifies
+   fail-closed. An already-correct config is read-only; `--no-insteadof-auto-inject`
+   disables injection for read-only audits.
 
 Every subprocess/network operation has an explicit timeout, kills its process
 group on timeout, and is attempted once. Failures are never retried to mask a
@@ -124,6 +130,7 @@ and is refused while the owner is active.
 - [ ] `DEPLOY_CANARY_ROLLBACK_MANIFEST` points to a pre-deploy manifest with
       old/new image ID and full acp-remote binary set sha256/backups.
 - [ ] Spawn, capability, four per-repo command envs and alarm channel set.
-- [ ] Global `insteadOf` left intact; probe only reads it.
+- [ ] Global `insteadOf` present/correct or auto-injection allowed; probe
+      verifies the effective broker rewrite (read-only when already correct).
 - [ ] Post-deploy gate exit 0 and row visible in `deploy-canary-list`.
 - [ ] Failure drill/alarm path verified in target environment before relying on it.

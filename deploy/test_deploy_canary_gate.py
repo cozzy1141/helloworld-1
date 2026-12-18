@@ -9,13 +9,16 @@ Covers:
     automatic rollback + alarm and records the failed verdict;
   * rollback failure is recorded truthfully and remains non-zero;
   * timeouts are explicit, kill the process and never retry;
-  * insteadOf probing only reads git config (never writes it).
+  * insteadOf probing reads an already-correct git config without writing,
+    and auto-injects missing/wrong broker rewrite entries once before
+    re-verifying the effective `git ls-remote --get-url` result.
 """
 
 from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import shutil
 import stat
 import tempfile
@@ -23,6 +26,7 @@ import textwrap
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 GATE_PATH = HERE / "deploy_canary_gate.py"
@@ -240,6 +244,40 @@ class CanaryGateTest(unittest.TestCase):
         args = [a.replace(f"{self.repo_script} colab-lab", f"{self.repo_script} colab-lab fail") for a in args]
         result = self._assert_bad_case(args, "four_repo_read")
         self.assertIn("colab-lab", result["checks"]["four_repo_read"]["reason"])
+
+    def test_missing_insteadof_auto_injected_once_and_verified_with_real_git(self) -> None:
+        cfg = self.tmp / "isolated-gitconfig"
+        args = self.base_args()
+        args[args.index("--git-bin") + 1] = "git"
+        with mock.patch.dict(os.environ, {
+            "GIT_CONFIG_GLOBAL": str(cfg),
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }):
+            code, result, request = self.run_gate(args)
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result["overall"], "pass")
+        self.assertTrue(result["checks"]["insteadof"]["ok"])
+        self.assertIn("auto-injected", result["checks"]["insteadof"]["reason"])
+        self.assertFalse(result["rollback"]["attempted"])
+        self.assertFalse(request)
+        text = cfg.read_text()
+        self.assertIn(f'[url "{BROKER_BASE}"]', text)
+        self.assertIn("insteadOf = https://github.com/", text)
+        self.assertIn("insteadOf = git@github.com:", text)
+
+    def test_no_auto_inject_flag_keeps_missing_rewrite_read_only_fail(self) -> None:
+        cfg = self.tmp / "isolated-gitconfig-noinject"
+        args = self.base_args() + ["--no-insteadof-auto-inject"]
+        args[args.index("--git-bin") + 1] = "git"
+        with mock.patch.dict(os.environ, {
+            "GIT_CONFIG_GLOBAL": str(cfg),
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }):
+            code, result, _ = self.run_gate(args)
+        self.assertEqual(code, 1, result)
+        self.assertFalse(result["checks"]["insteadof"]["ok"])
+        self.assertIn("insteadOf", result["checks"]["insteadof"]["reason"])
+        self.assertFalse(cfg.exists())
 
     def test_bad_insteadof_missing_or_wrong_rewrite_triggers_rollback(self) -> None:
         (self.tmp / "git-mode").write_text("missing")
