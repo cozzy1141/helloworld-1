@@ -45,6 +45,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -68,6 +69,12 @@ const (
 type isoSource interface {
 	Exec(ctx context.Context, r client.ExecReq, onEvent func(client.Event)) (int, error)
 	GetTar(ctx context.Context, src string) (io.ReadCloser, error)
+}
+
+// isoGitSource 是可选能力：带 .git 元数据打包隔离目录（新执行端提供）。
+// 旧执行端/测试替身只实现 isoSource 时回退 GetTar，恢复探针会显式降级告警。
+type isoGitSource interface {
+	GetTarWithGit(ctx context.Context, src string) (io.ReadCloser, error)
 }
 
 // isoTarget 是目标租约的最小能力（*client.Client 天然满足）。
@@ -332,7 +339,7 @@ func harvestIsolation(ctx context.Context, src isoSource, trace string, explicit
 	// /work/bridge-<lane>-uniq 等 /work/*-* 隔离目录，并附加显式路径
 	// （BRIDGE_PRESERVE_DIRS）。重复命中由 seen 去重。
 	args := append([]string{}, explicit...)
-	script := `seen=":"; for d in /tmp/lane-* /work/lane-* /work/bridge-* /work/*-*; do
+	script := `seen=":"; for d in /tmp/lane-* /work/lane-* /work/bridge-* /work/*-* /work/*; do
   [ -d "$d" ] || continue
   case "$seen" in *":$d:"*) continue;; esac
   seen="$seen$d:"
@@ -440,8 +447,8 @@ done`, "sh", d.Path}, "/tmp", 15)
 		}
 		d.Repos = append(d.Repos, repo)
 	}
-	if !d.dirty() && !isExplicit {
-		return // 干净目录：零回归，不整包、不导出。
+	if len(d.Repos) == 0 && !isExplicit {
+		return // 非仓库且未显式声明：零回归，不整包、不导出。
 	}
 	if d.Size > maxIsolationTarBytes {
 		d.Warnings = append(d.Warnings, fmt.Sprintf(
@@ -460,7 +467,13 @@ done`, "sh", d.Path}, "/tmp", 15)
 
 // spoolSourceTar 把源目录 tar.gz 流式落到控制面临时文件（上限封顶）。
 func spoolSourceTar(ctx context.Context, src isoSource, remoteDir string, capBytes int64) (string, int64, error) {
-	rc, err := src.GetTar(ctx, remoteDir)
+	var rc io.ReadCloser
+	var err error
+	if gs, ok := src.(isoGitSource); ok {
+		rc, err = gs.GetTarWithGit(ctx, remoteDir)
+	} else {
+		rc, err = src.GetTar(ctx, remoteDir)
+	}
 	if err != nil {
 		return "", 0, err
 	}
@@ -544,8 +557,8 @@ func restoreIsolationWork(ctx context.Context, tgt isoTarget, h *isolationHarves
 		if d.Trace == "" {
 			d.Trace = trace
 		}
-		if !d.dirty() && d.Spool == "" {
-			continue // 干净目录跳过（tar 也没收获），零动作。
+		if len(d.Repos) == 0 && d.Spool == "" {
+			continue // 非仓库且未收获 tar：零动作。
 		}
 		if d.Spool != "" {
 			n, err := restoreSpoolDir(ctx, tgt, d)
@@ -590,7 +603,7 @@ func isoRestoreNote(res isoRestoreResult) string {
 	var parts []string
 	if len(res.Restored) > 0 {
 		parts = append(parts, fmt.Sprintf(
-			"迁移保留：旧租约隔离目录已恢复到新租约同名路径 %s（整包 tar 不含 .git 元数据，里面的未提交文件已恢复；先对这些路径跑 git status 核对，若 git 不可用按恢复指引处理，再继续原任务）",
+			"迁移保留：旧租约隔离目录已恢复到新租约同名路径 %s（整包 tar 已带 .git 元数据；若为 linked worktree 且 gitdir 指向外部仓库，恢复后 git 可能仍不可用，按恢复指引处理；先对这些路径跑 git status 核对，再继续原任务）",
 			strings.Join(res.Restored, "、")))
 	}
 	if len(res.Patched) > 0 {
@@ -669,9 +682,10 @@ func uploadIsoBundle(ctx context.Context, tgt isoTarget, d *isoDirHarvest, dir, 
 	return nil
 }
 
-// restoreSpoolDir 整包恢复并核对每个仓库恢复后 git status 条数。若探针失败
-// （典型：整包 tar 不含 .git 元数据，linked worktree 的 gitdir/对象库不在
-// 目标机），除了告警外自动导出 WIP 恢复包并写入恢复指引，绝不静默。
+// restoreSpoolDir 整包恢复并核对每个仓库恢复后 git status 条数。整包 tar
+// 通过 GetTarWithGit 带 .git 元数据；若探针仍失败（典型：旧执行端不认
+// include_git，或 linked worktree 的 gitdir/对象库不在目标机），除了告警外
+// 自动导出 WIP 恢复包并写入恢复指引，绝不静默。
 func restoreSpoolDir(ctx context.Context, tgt isoTarget, d *isoDirHarvest) ([]string, error) {
 	var warns []string
 	f, err := os.Open(d.Spool)
@@ -768,6 +782,48 @@ func exportPatchDir(ctx context.Context, tgt isoTarget, d *isoDirHarvest, trace 
 	return warns, nil
 }
 
+// safeExplicitIsolationDir 判断会话工作区是否可作为显式保留目录：
+// 必须是绝对且非系统根的目录，避免把 /work、/tmp 整棵打包。
+func safeExplicitIsolationDir(p string) bool {
+	p = filepath.Clean(strings.TrimSpace(p))
+	if p == "" || p == "." || !filepath.IsAbs(p) || p == string(filepath.Separator) {
+		return false
+	}
+	switch p {
+	case "/work", "/tmp", "/var/tmp", "/home", "/root":
+		return false
+	}
+	return true
+}
+
+// isolationExplicitDirs 汇总本次会话要显式保留的目录：环境声明优先，
+// 再补会话真实工作区（session/new cwd 映射到执行端拼写，以及 remoteCwd）。
+// 现网 /work/okx 这类无连字符租约仓库即使 mtime 早于会话也必须保留。
+func (r *acpRunner) isolationExplicitDirs() []string {
+	dirs := explicitPreserveDirs(r.envPairs)
+	seen := make(map[string]bool, len(dirs))
+	for _, d := range dirs {
+		seen[filepath.Clean(d)] = true
+	}
+	add := func(p string) {
+		p = filepath.Clean(strings.TrimSpace(p))
+		if !safeExplicitIsolationDir(p) || seen[p] {
+			return
+		}
+		seen[p] = true
+		dirs = append(dirs, p)
+	}
+	if r.cfg != nil {
+		add(r.cfg.remoteCwd)
+	}
+	if sc := strings.TrimSpace(r.currentSessionCwd()); sc != "" {
+		if src := r.resolveWorkspaceSyncSource(sc, ""); src.Remote != "" {
+			add(src.Remote)
+		}
+	}
+	return dirs
+}
+
 // harvestSourceIsolation 是 migrateSessionRound 的入口包装：从 runner 取
 // trace / 显式目录 / 会话开始时间，源端不可达时只记日志（事件由调用方发）。
 func (r *acpRunner) harvestSourceIsolation(ctx context.Context, src *client.Client) *isolationHarvest {
@@ -782,7 +838,7 @@ func (r *acpRunner) harvestSourceIsolation(ctx context.Context, src *client.Clie
 	// 收获整体设限：源端半死（连得上不回话）不能吃掉迁移预算。
 	hctx, cancel := context.WithTimeout(ctx, 120*time.Second)
 	defer cancel()
-	h := harvestIsolation(hctx, srcI, trace, explicitPreserveDirs(r.envPairs), r.startedAt)
+	h := harvestIsolation(hctx, srcI, trace, r.isolationExplicitDirs(), r.startedAt)
 	if h.Unreachable {
 		r.logf("MIGRATE-PRESERVE-ISO-UNREACHABLE trace=%s err=%v（旧租约隔离目录无法收获，将在恢复提示中告知）", trace, h.Err)
 	} else if len(h.Dirs) > 0 {
