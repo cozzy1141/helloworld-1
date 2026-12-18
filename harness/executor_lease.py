@@ -4594,6 +4594,7 @@ class LeaseManager:
         """
         kernel_id = str((live or {}).get("kernel_id") or "")
         now = self.now()
+        kernel_changed = False
         try:
             rec = self.store.find_lease(lease_id)
         except Exception:  # noqa: BLE001 — 状态库暂时读不到时不额外拦
@@ -4613,6 +4614,7 @@ class LeaseManager:
                     # 同租约换 kernel = 新实例：旧 404/终态证据立即作废。
                     self._gitcred_remote_state.pop(lease_id, None)
                     entry = None
+                    kernel_changed = True
             if terminal:
                 reason = f"lease_terminal:{status}"
                 if entry is None or not str(entry.get("reason") or "").startswith(
@@ -4655,6 +4657,9 @@ class LeaseManager:
                 kernel_id or "-",
                 log_terminal,
             )
+        if kernel_changed:
+            # 旧 kernel 的 dead 证据不能算到新 kernel 头上（共享 strike 一并清）。
+            self._note_kernel_alive(lease_id, source="gitcred_kernel_changed")
         return skip
 
     def _note_gitcred_remote_failure(
@@ -4675,30 +4680,31 @@ class LeaseManager:
             entry = self._gitcred_remote_state.get(lease_id)
             same = entry is not None and str(entry.get("kernel_id") or "") == kernel_id
             failures = (int(entry.get("failures") or 0) + 1) if same else 1
-            delay = min(
-                GITCRED_DEAD_BACKOFF_MAX_S,
-                GITCRED_DEAD_BACKOFF_S
-                * (GITCRED_DEAD_BACKOFF_FACTOR ** (failures - 1)),
-            )
             suppressed = int(entry.get("suppressed") or 0) if same else 0
             self._gitcred_remote_state[lease_id] = {
                 "kernel_id": kernel_id,
                 "reason": evidence,
                 "failures": failures,
-                "until": now + delay,
+                # 明确 404/kernel-missing 对同一 (lease, kernel) 实例是终态
+                # 证据：时间退避到期后重试同一死 kernel 只会无限刷 WS404。
+                # 只有换 kernel 或一次成功执行证明 kernel 复活才作废
+                # （见 _gitcred_remote_skip / _note_kernel_alive）。
+                "until": float("inf"),
                 "suppressed": suppressed,
                 "last_at": now,
             }
         logger.warning(
             "gitcred_remote_dead_backoff lease_id=%s kernel_id=%s evidence=%s "
-            "failures=%d retry_in_s=%.0f suppressed=%d",
+            "failures=%d retry_in_s=never suppressed=%d",
             lease_id,
             kernel_id or "-",
             evidence,
             failures,
-            delay,
             suppressed,
         )
+        # 与 heartbeat/okx sweep 共用同一份 dead-kernel 证据：达到阈值时由
+        # 复核路径注销租约（释放账号槽位、安排后继），而不是只做时间退避。
+        self._note_kernel_dead_failure(lease_id, source="gitcred", evidence=evidence)
 
     def _note_gitcred_remote_ok(self, lease_id: str) -> None:
         """一次成功注入/scrub：清掉该租约的 404 退避与抑制计数。"""
@@ -4715,6 +4721,8 @@ class LeaseManager:
                 entry.get("failures") or 0,
                 entry.get("suppressed") or 0,
             )
+        # 成功调用也是“kernel 还活着”的证据：清共享 strike，避免旧 404 误杀。
+        self._note_kernel_alive(lease_id, source="gitcred")
 
     def _log_gitcred_capability_failure(
         self, lease_id: str, event: str, error: str
@@ -6489,6 +6497,10 @@ class LeaseManager:
             cur = self.store.find_lease(lease_id) or {}
             if cur.get("status") != LEASE_ACTIVE:
                 return
+            # 成功执行同样作废该实例的 gitcred 404 熔断；否则 kernel 复活后
+            # git staging 会被永久跳过。
+            with self._lock:
+                self._gitcred_remote_state.pop(lease_id, None)
             if not int(cur.get("kernel_dead_streak") or 0):
                 return
             updated = self._update_if(
