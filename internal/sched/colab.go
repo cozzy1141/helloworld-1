@@ -1059,10 +1059,13 @@ func (m *Manager) colabAdmissionMem(c Candidate, now time.Time, sessionSlots boo
 	var cooldownReason string
 	reject := func(code, reason string) ColabAdmission {
 		adm.Admitted = false
-		// Keep cooldown's rejection precedence, but only publish a thaw time
-		// if the other gates pass as well.
+		// Keep cooldown's rejection precedence, and publish the thaw whenever
+		// the reported reason is cooldown. Otherwise callers such as migration
+		// see "cooldown" text without a structured thaw and spin recheck until
+		// the whole budget is gone (attempts=0).
 		if cooldownReason != "" {
 			code, reason = WaitReasonCooldown, cooldownReason
+			adm.CooldownUntil = adm.Health.CooldownUntil
 		}
 		adm.Code = code
 		adm.Reason = reason
