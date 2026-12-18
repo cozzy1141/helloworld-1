@@ -31,6 +31,7 @@ _CONTROL_LIMITS = {
     "cred-broker": "BRIDGE_CRED_BROKER_MEM_LIMIT:-256m",
     "cred-lease": "BRIDGE_CRED_LEASE_MEM_LIMIT:-128m",
     "executor-link": "BRIDGE_EXECUTOR_LINK_MEM_LIMIT:-128m",
+    "laneq-owner": "BRIDGE_LANE_OWNER_MEM_LIMIT:-256m",
 }
 
 
@@ -99,6 +100,11 @@ class SystemdLimitsTest(unittest.TestCase):
         self.assertIn("MemoryAccounting=yes", dash)
         self.assertIn("MemoryHigh=256M", dash)
         self.assertIn("MemoryMax=384M", dash)
+        for name in ("bridge-laneq-sink.service", "bridge-laneq-owner.service"):
+            laneq = (_REPO / "deploy/systemd" / name).read_text(encoding="utf-8")
+            self.assertIn("MemoryAccounting=yes", laneq, name)
+            self.assertIn("MemoryHigh=128M", laneq, name)
+            self.assertIn("MemoryMax=256M", laneq, name)
         # 执行端保持动态容量：不写死 MemoryMax/MemoryHigh。
         runner = (_REPO / "deploy/systemd/bridge-runner-connect.service").read_text(
             encoding="utf-8")
@@ -109,7 +115,9 @@ class SystemdLimitsTest(unittest.TestCase):
         if not exe:
             self.skipTest("systemd-analyze not installed")
         for rel in ("deploy/systemd/bridge-relay.service",
-                    "deploy/systemd/bridge-dash.service"):
+                    "deploy/systemd/bridge-dash.service",
+                    "deploy/systemd/bridge-laneq-sink.service",
+                    "deploy/systemd/bridge-laneq-owner.service"):
             text = (_REPO / rel).read_text(encoding="utf-8")
             text = re.sub(r"(?m)^ExecStart=.*$", "ExecStart=/bin/true", text)
             with tempfile.TemporaryDirectory(prefix="unit-mem-") as tmp:

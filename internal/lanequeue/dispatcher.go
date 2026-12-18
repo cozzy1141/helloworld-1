@@ -570,6 +570,10 @@ type Engine struct {
 	// evidence before the dispatched-TTL fallback runs. It runs even while
 	// the queue is paused: pause stops new dispatch, not settlement.
 	Settler *Settler
+	// OnTick optionally observes each completed Tick attempt from Run
+	// (including storage/settle errors). It must be fast and non-blocking;
+	// deploy health uses it as a loop heartbeat without altering Tick.
+	OnTick func(res TickResult, err error)
 
 	lastWakeErr string // joined watcher errors last reported to TickResult
 }
@@ -1105,6 +1109,9 @@ func (e *Engine) Run(ctx context.Context, interval time.Duration, logf func(stri
 	}
 	tick := func() {
 		res, err := e.Tick(ctx)
+		if e.OnTick != nil {
+			e.OnTick(res, err)
+		}
 		if err != nil {
 			logf("laneq tick error: %v", err)
 			return

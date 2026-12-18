@@ -9,9 +9,10 @@
 #   sudo docker compose -f deploy/docker/compose.control.yml down
 #
 # 设计原则
-# - 一个镜像 bridge-control:local，9 个常驻 service + 2 个 profile 内的凭据服务
-#   （cred-broker、cred-lease），只换 command/entrypoint，不换镜像。两者默认都
-#   不随 `up -d` 启动；cred-lease 只在 broker 与租约声明都就绪后显式启用。
+# - 一个镜像 bridge-control:local，9 个常驻 service + 3 个 profile 内服务
+#   （cred-broker、cred-lease、laneq-owner），只换 command/entrypoint，不换镜像。
+#   三者默认都不随 `up -d` 启动；cred-lease 只在 broker 与租约声明都就绪后显式启用；
+#   laneq-owner 需要 0600 laneq.env 后按 canary 显式启用。
 # - 全部 network_mode: host，沿用原端口，外部零改动。
 #   relay 18881/19002/19003/19004/19005（18880/19001 随 agent.json 删除已停用；恢复 agent.json 时改回），dash 8765，dash-tasks 8767，
 #   mcp-relay 18990，mcp-bridge 18995，ui-proxy 18771，codeg 3080（宿主，不在 compose 里）。
@@ -384,6 +385,42 @@ services:
       test: ["CMD", "/usr/local/bin/healthcheck-tcp", "127.0.0.1", "18771"]
       interval: 15s
       timeout: 3s
+      retries: 3
+      start_period: 10s
+
+  # laneq 常驻 owner：一个容器内由 entrypoint 拉起 loopback shadow sink
+  # （127.0.0.1:8791 记账/锁探针）与 pause-aware serve 循环（/healthz
+  # 127.0.0.1:8790）；任一子进程退出 entrypoint 即非零退出由 Docker 重启。
+  # 默认 profile "laneq" 不随普通 `up -d` 启动；canary 启用：
+  #   sudo docker compose -f deploy/docker/compose.control.yml --profile laneq up -d laneq-owner
+  # 需要宿主 /home/collin/.config/bridge/laneq.env（0600，BRIDGE_LANE_DISPATCH_TOKEN）
+  # 与 backends.json；缺文件/权限不对/非 loopback URL 均在 entrypoint 内 fail-closed。
+  # 默认 BRIDGE_LANE_SINK_MODE=shadow；real 还需 BRIDGE_LANE_ALLOW_REAL=1 + CODEG_TOKEN，
+  # 绝不把 token 写进 compose environment（由 entrypoint 解析 0600 文件，非 shell source）。
+  # 挂宿主 /tmp 与 shadow 的 per-project dispatch-lock-<project> 探针共享。
+  laneq-owner:
+    <<: *control-image
+    container_name: bridge-laneq-owner
+    profiles: ["laneq"]
+    environment:
+      HOME: /home/bridge
+      BRIDGE_LANE_SINK_LISTEN: "${BRIDGE_LANE_SINK_LISTEN:-127.0.0.1:8791}"
+      BRIDGE_LANE_HEALTH_LISTEN: "${BRIDGE_LANE_HEALTH_LISTEN:-127.0.0.1:8790}"
+      BRIDGE_LANE_SINK_MODE: "${BRIDGE_LANE_SINK_MODE:-shadow}"
+      BRIDGE_LANE_INTERVAL: "${BRIDGE_LANE_INTERVAL:-3s}"
+    volumes:
+      - /home/collin/.config/bridge:/home/bridge/.config/bridge:ro
+      - /home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw
+      # 复用既有 dispatch-lock-<project> 协议（/tmp 宿主共享；不是新锁）。
+      - /tmp:/tmp
+    pids_limit: 128
+    mem_limit: "${BRIDGE_LANE_OWNER_MEM_LIMIT:-256m}"
+    stop_grace_period: 15s
+    entrypoint: ["/usr/local/bin/entrypoint-laneq-owner.sh"]
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/healthcheck-laneq"]
+      interval: 15s
+      timeout: 5s
       retries: 3
       start_period: 10s
 
