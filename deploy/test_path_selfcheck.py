@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -60,6 +61,24 @@ class Fixture:
             "\tinsteadOf = git@github.com:\n" % (
                 HELPER_NAME, BROKER_PREFIX, BROKER_PREFIX))
         self.repo = self._make_bare_repo()
+        self.ledger = self.home / ".local" / "state" / "bridge" / "dispatches.jsonl"
+        self.ledger.parent.mkdir(parents=True)
+        self.ledger.write_text(json.dumps({
+            "kind": "started", "trace": "trace-test",
+            "ts_ms": int(time.time() * 1000) - 5000,
+            "agent": "pi", "external_id": "s-test",
+        }) + "\n", encoding="utf-8")
+        self.transcript_root = self.root / "acp-transcripts" / "pi-remote"
+        self.transcript_root.mkdir(parents=True)
+        self.transcript = self.transcript_root / "s-test.jsonl"
+        self.transcript.write_text('{"type":"turn_end"}\n' * 20, encoding="utf-8")
+        self.transcript_state = self.home / ".local" / "state" / "bridge" / "path-selfcheck-transcript.json"
+        self.transcript_state.write_text(json.dumps({
+            "v": 1, "root": str(self.transcript_root),
+            "latest": str(self.transcript), "size": self.transcript.stat().st_size - 10,
+            "mtime_ns": self.transcript.stat().st_mtime_ns,
+            "ts": int(time.time()) - 60,
+        }), encoding="utf-8")
 
     def write_config(self, text):
         self.gitconfig.write_text(text, encoding="utf-8")
@@ -79,7 +98,25 @@ class Fixture:
         env["HOME"] = str(self.home)
         env["PATH"] = str(self.bin) + os.pathsep + env.get("PATH", "")
         env.pop("GIT_CONFIG_GLOBAL", None)
-        env.pop("BRIDGE_CRED_URL", None)
+        for key in list(env):
+            if key.startswith("BRIDGE_CRED_") or key.startswith("PATH_SELFCHECK_"):
+                env.pop(key, None)
+        now = int(time.time())
+        env.update({
+            "BRIDGE_CRED_URL": BROKER_URL,
+            "BRIDGE_CRED_TOKEN": "cbt_" + "A" * 44,
+            "BRIDGE_CRED_EXPIRES": time.strftime(
+                "%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + 3600)),
+            "BRIDGE_CRED_MAX_EXPIRES": time.strftime(
+                "%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + 7200)),
+            "BRIDGE_CRED_ID": "fixture-cred",
+            "BRIDGE_CRED_LANE": "fixture-lane",
+            "BRIDGE_CRED_LEASE": "fixture-lease",
+            "BRIDGE_TRACE_ID": "trace-test",
+            "BRIDGE_DISPATCH_LEDGER": str(self.ledger),
+            "PATH_SELFCHECK_TRANSCRIPT_ROOT": str(self.transcript_root),
+            "PATH_SELFCHECK_TRANSCRIPT_STATE": str(self.transcript_state),
+        })
         return env
 
 
@@ -120,6 +157,109 @@ class PathSelfCheckTests(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def test_schema_v2_and_transcript_growth(self):
+        proc, data = run_probe(
+            self.fx, ["--broker-url", BROKER_URL,
+                      "--lane-notify-cmd", "/bin/true"])
+        self.assertEqual(proc.returncode, 0, data)
+        self.assertEqual(data["schema"], "path-selfcheck/v2", data)
+        self.assertEqual(data["checks"]["spawn_evidence"]["status"], "PASS", data)
+        self.assertEqual(data["checks"]["transcript_growth"]["status"], "PASS", data)
+        self.assertGreater(data["checks"]["transcript_growth"]["evidence"]["delta_bytes"], 0)
+        self.assertNotIn("cbt_", json.dumps(data))
+
+    def test_transcript_no_growth_is_unknown_not_pass(self):
+        proc, data = run_probe(
+            self.fx, ["--broker-url", BROKER_URL,
+                      "--lane-notify-cmd", "/bin/true"])
+        self.assertEqual(proc.returncode, 0, data)
+        proc, data = run_probe(
+            self.fx, ["--broker-url", BROKER_URL,
+                      "--lane-notify-cmd", "/bin/true"])
+        self.assertEqual(proc.returncode, 2, data)
+        self.assertEqual(data["overall"], "UNKNOWN", data)
+        self.assertEqual(data["checks"]["transcript_growth"]["status"], "UNKNOWN", data)
+
+    def test_transcript_missing_is_unknown(self):
+        proc, data = run_probe(
+            self.fx, ["--broker-url", BROKER_URL,
+                      "--lane-notify-cmd", "/bin/true"],
+            env_extra={"PATH_SELFCHECK_TRANSCRIPT_ROOT": str(self.fx.root / "nope")})
+        self.assertEqual(proc.returncode, 2, data)
+        self.assertEqual(data["overall"], "UNKNOWN", data)
+        self.assertEqual(data["checks"]["transcript_growth"]["status"], "UNKNOWN", data)
+
+    def test_spawn_evidence_requires_external_ledger(self):
+        self.fx.ledger.unlink()
+        proc, data = run_probe(
+            self.fx, ["--broker-url", BROKER_URL,
+                      "--lane-notify-cmd", "/bin/true"])
+        self.assertEqual(proc.returncode, 2, data)
+        self.assertEqual(data["overall"], "UNKNOWN", data)
+        self.assertEqual(data["checks"]["spawn_evidence"]["status"], "UNKNOWN", data)
+        self.assertEqual(data["checks"]["spawn_evidence"]["evidence"]["dispatch"]
+                         ["reason"], "ledger_missing")
+
+    def test_spawn_evidence_expired_is_fail(self):
+        proc, data = run_probe(
+            self.fx, ["--broker-url", BROKER_URL,
+                      "--lane-notify-cmd", "/bin/true"],
+            env_extra={"BRIDGE_CRED_EXPIRES": "2020-01-01T00:00:00Z",
+                       "BRIDGE_CRED_MAX_EXPIRES": "2020-01-01T01:00:00Z"})
+        self.assertEqual(proc.returncode, 1, data)
+        self.assertEqual(data["overall"], "FAIL", data)
+        self.assertEqual(data["checks"]["spawn_evidence"]["status"], "FAIL", data)
+        self.assertEqual(data["classification"], "path_broken", data)
+
+    def test_fail_invokes_p0_lane_notify_bridge(self):
+        capture = self.fx.root / "p0.json"
+        notify = self.fx.root / "notify.sh"
+        notify.write_text(
+            "#!/bin/sh\n"
+            "printf '%s\\n%s\\n' \"$PATH_SELFCHECK_NOTIFY_KIND\" "
+            "\"$PATH_SELFCHECK_NOTIFY_PAYLOAD\" > " + str(capture) + "\n",
+            encoding="utf-8")
+        notify.chmod(0o755)
+        self.fx.helper.unlink()
+        proc, data = run_probe(
+            self.fx, ["--broker-url", BROKER_URL,
+                      "--lane-notify-cmd", "/bin/true",
+                      "--p0-notify-cmd", str(notify)])
+        self.assertEqual(proc.returncode, 1, data)
+        self.assertEqual(data["p0_notify"]["status"], "PASS", data)
+        lines = capture.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(lines[0], "blocked")
+        payload = json.loads(lines[1])
+        self.assertEqual(payload["kind"], "blocked")
+        self.assertEqual(payload["priority"], "P0")
+        self.assertEqual(payload["marker"], "PATH-SELFCHECK-V2-FAIL-P0")
+        self.assertIn("cred_helper", payload["failed_checks"])
+        self.assertNotIn("cbt_", capture.read_text(encoding="utf-8"))
+
+    def test_repeated_repo_flags_aggregate_verdicts(self):
+        proc, data = run_probe(
+            self.fx, ["--broker-url", BROKER_URL,
+                      "--lane-notify-cmd", "/bin/true",
+                      "--repo", str(self.fx.repo)])
+        self.assertEqual(proc.returncode, 0, data)
+        ls = data["checks"]["ls_remote"]
+        self.assertEqual(ls["status"], "PASS", ls)
+        self.assertEqual(ls["evidence"]["repo_count"], 2, ls)
+        self.assertIn("repos:", ls["detail"])
+        self.assertEqual(len(ls["evidence"]["repos"]), 2)
+
+    def test_timer_wiring_delivered(self):
+        timer = HERE / "systemd" / "bridge-path-selfcheck.timer"
+        service = HERE / "systemd" / "bridge-path-selfcheck.service"
+        self.assertTrue(timer.is_file(), timer)
+        self.assertTrue(service.is_file(), service)
+        t = timer.read_text(encoding="utf-8")
+        svc = service.read_text(encoding="utf-8")
+        self.assertIn("OnUnitActiveSec=4h", t)
+        self.assertIn("bridge-path-selfcheck.service", t)
+        self.assertIn("deploy/path-selfcheck.py", svc)
+        self.assertIn("PATH_SELFCHECK_P0_NOTIFY_CMD", svc)
 
     def test_healthy_fixture_all_pass(self):
         proc, data = run_probe(
