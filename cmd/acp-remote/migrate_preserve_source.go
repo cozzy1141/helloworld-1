@@ -64,6 +64,23 @@ const (
 	isolationSessionGrace = 5 * time.Minute
 )
 
+// isolationDiscoveryScript 同时被迁移现捞（harvestIsolation）与周期远端
+// 快照（captureRemoteGitSnapshot）复用，保证两条路径发现规则完全一致。
+// 覆盖 /tmp/lane-*、/work/lane-*、/work/bridge-*、/work/*-*，并附加显式
+// BRIDGE_PRESERVE_DIRS；重复命中由 seen 去重。
+const isolationDiscoveryScript = `seen=":"; for d in /tmp/lane-* /work/lane-* /work/bridge-* /work/*-*; do
+  [ -d "$d" ] || continue
+  case "$seen" in *":$d:"*) continue;; esac
+  seen="$seen$d:"
+  printf 'DIR\t%s\t%s\t%s\n' "$d" "$(stat -c %Y "$d" 2>/dev/null)" "$(du -s --block-size=1 "$d" 2>/dev/null | cut -f1)"
+done
+for d in "$@"; do
+  [ -d "$d" ] || continue
+  case "$seen" in *":$d:"*) continue;; esac
+  seen="$seen$d:"
+  printf 'DIR\t%s\t%s\t%s\n' "$d" "$(stat -c %Y "$d" 2>/dev/null)" "$(du -s --block-size=1 "$d" 2>/dev/null | cut -f1)"
+done`
+
 // isoSource 是源租约的最小能力（*client.Client 天然满足）。
 type isoSource interface {
 	Exec(ctx context.Context, r client.ExecReq, onEvent func(client.Event)) (int, error)
@@ -80,7 +97,7 @@ type isoTarget interface {
 func isoExec(ctx context.Context, c isoExecer, argv []string, cwd string, timeoutS int) (string, int, error) {
 	var out strings.Builder
 	code, err := c.Exec(ctx, client.ExecReq{Argv: argv, Cwd: cwd, TimeoutS: timeoutS},
-		func(ev client.Event) { out.WriteString(ev.D) })
+		func(ev client.Event) { _, _ = out.Write(execEventText(ev)) })
 	return out.String(), code, err
 }
 
@@ -332,19 +349,7 @@ func harvestIsolation(ctx context.Context, src isoSource, trace string, explicit
 	// /work/bridge-<lane>-uniq 等 /work/*-* 隔离目录，并附加显式路径
 	// （BRIDGE_PRESERVE_DIRS）。重复命中由 seen 去重。
 	args := append([]string{}, explicit...)
-	script := `seen=":"; for d in /tmp/lane-* /work/lane-* /work/bridge-* /work/*-*; do
-  [ -d "$d" ] || continue
-  case "$seen" in *":$d:"*) continue;; esac
-  seen="$seen$d:"
-  printf 'DIR\t%s\t%s\t%s\n' "$d" "$(stat -c %Y "$d" 2>/dev/null)" "$(du -s --block-size=1 "$d" 2>/dev/null | cut -f1)"
-done
-for d in "$@"; do
-  [ -d "$d" ] || continue
-  case "$seen" in *":$d:"*) continue;; esac
-  seen="$seen$d:"
-  printf 'DIR\t%s\t%s\t%s\n' "$d" "$(stat -c %Y "$d" 2>/dev/null)" "$(du -s --block-size=1 "$d" 2>/dev/null | cut -f1)"
-done`
-	argv := append([]string{"/bin/sh", "-c", script, "sh"}, args...)
+	argv := append([]string{"/bin/sh", "-c", isolationDiscoveryScript, "sh"}, args...)
 	out, code, err := isoExec(ctx, src, argv, "/tmp", 30)
 	if err != nil {
 		h.Unreachable = true

@@ -18,13 +18,11 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -74,6 +72,9 @@ type sessionSyncer struct {
 	root       string // 远端 sessions 根（来自执行端 health）
 	lastGit    *gitSnapshot
 	missing    bool // 远端文件还没出现（pi 尚未落盘），避免每轮都刷日志
+	// 远端隔离目录快照的节流状态（默认 90s，BRIDGE_SESSION_GIT_INTERVAL 可调）。
+	lastRemoteGitAt   time.Time
+	remoteGitInterval time.Duration
 
 	// runMu 序列化一轮同步。syncOnce 有三个触发源（ticker、turn_end 行、
 	// 迁移后的立即同步），Puller 的增量偏移不是并发安全的：两条协程同时
@@ -404,6 +405,18 @@ type gitSnapshot struct {
 	Untracked          []string `json:"untracked,omitempty"`
 	UntrackedTruncated bool     `json:"untracked_truncated,omitempty"`
 	At                 int64    `json:"at"`
+	// 以下为周期远端快照（session_git_snapshot.go）扩展字段；旧单仓字段
+	// 仍保留并取第一个仓库，兼容既有测试/读取方。
+	Version           int               `json:"version,omitempty"`
+	SID               string            `json:"sid,omitempty"`
+	Trace             string            `json:"trace,omitempty"`
+	Root              string            `json:"root,omitempty"`
+	Source            string            `json:"source,omitempty"`
+	Dirs              []string          `json:"dirs,omitempty"`
+	Repos             []snapshotRepo    `json:"repos,omitempty"`
+	UntrackedContents []snapshotFile    `json:"untracked_contents,omitempty"`
+	Skipped           []snapshotSkipped `json:"skipped,omitempty"`
+	Warnings          []string          `json:"warnings,omitempty"`
 }
 
 const gitSnapshotMaxDiff = 256 << 10
@@ -459,29 +472,72 @@ func captureGit(dir string) *gitSnapshot {
 }
 
 // gitSync 每个同步周期抓一次 git 状态；有变化时落盘 + 记事件。
+//
+// 远端优先：通过当前租约 executor API 抓本会话隔离目录（/tmp/lane-*、
+// /work/*-* 等，发现规则复用 migrate_preserve_source），按
+// remoteGitInterval（默认 90s）节流；本地 captureGit 仅作兼容兜底（生产
+// 控制面 localCwd=/tmp 不是 git 仓库，旧路径只会 nil）。远端失败只记日志，
+// 绝不向 syncOnce/pull 抛错，也不影响会话存活。
 func (s *sessionSyncer) gitSync(ctx context.Context, c *client.Client, reason string) {
-	if s.r.cfg == nil || s.r.cfg.localCwd == "" {
+	if s.r == nil || s.r.cfg == nil {
 		return
 	}
-	if ctx.Err() != nil {
+	interval := s.remoteGitInterval
+	if interval <= 0 {
+		interval = sessionGitIntervalFromEnv(os.Getenv)
+	}
+	now := time.Now()
+	s.mu.Lock()
+	due := c != nil && (s.lastRemoteGitAt.IsZero() || now.Sub(s.lastRemoteGitAt) >= interval)
+	s.mu.Unlock()
+	if due {
+		// 独立超时：会话文件 pull 已经用掉同一轮 30s 预算时仍尽量抓完；
+		// 失败只记日志，下个周期重试。
+		gctx, cancel := context.WithTimeout(context.Background(), remoteGitSnapshotTimeout)
+		snap, err := captureRemoteGitSnapshot(gctx, c, s.r.cfg.trace, s.sid,
+			explicitPreserveDirs(s.r.envPairs), s.r.startedAt)
+		cancel()
+		s.mu.Lock()
+		s.lastRemoteGitAt = time.Now()
+		s.mu.Unlock()
+		switch {
+		case err != nil:
+			s.r.logf("SESSION-GIT-REMOTE-ERR sid=%s reason=%s err=%v", s.sid, reason, err)
+		case snap == nil:
+			s.r.logf("SESSION-GIT-REMOTE-EMPTY sid=%s reason=%s（尚未发现本会话隔离目录，下周期重试）", s.sid, reason)
+		default:
+			s.recordGitSnapshot(snap, reason, "remote")
+			return
+		}
+	}
+	if s.r.cfg.localCwd == "" || ctx.Err() != nil {
 		return
 	}
 	snap := captureGit(s.r.cfg.localCwd)
 	if snap == nil {
 		return
 	}
-	s.mu.Lock()
-	prev := s.lastGit
-	s.lastGit = snap
-	s.mu.Unlock()
-	if prev != nil && prev.Head == snap.Head && prev.Dirty == snap.Dirty && prev.DiffStat == snap.DiffStat && prev.Diff == snap.Diff && slices.Equal(prev.Untracked, snap.Untracked) {
+	s.recordGitSnapshot(snap, reason, "local")
+}
+
+func (s *sessionSyncer) recordGitSnapshot(snap *gitSnapshot, reason, source string) {
+	if snap == nil {
 		return
 	}
+	s.mu.Lock()
+	prev := s.lastGit
+	if snapshotsEqual(prev, snap) {
+		s.mu.Unlock()
+		return
+	}
+	s.lastGit = snap
+	s.mu.Unlock()
 	if prev == nil {
-		s.r.logf("SESSION-GIT sid=%s head=%s branch=%s dirty=%v reason=%s",
-			s.sid, short12(snap.Head), snap.Branch, snap.Dirty, reason)
+		repos := len(snap.Repos)
+		s.r.logf("SESSION-GIT sid=%s head=%s branch=%s dirty=%v repos=%d skipped=%d source=%s reason=%s",
+			s.sid, short12(snap.Head), snap.Branch, snap.Dirty, repos, len(snap.Skipped), source, reason)
 	} else if prev.Head != snap.Head {
-		s.r.logf("SESSION-GIT-HEAD sid=%s %s -> %s reason=%s", s.sid, short12(prev.Head), short12(snap.Head), reason)
+		s.r.logf("SESSION-GIT-HEAD sid=%s %s -> %s source=%s reason=%s", s.sid, short12(prev.Head), short12(snap.Head), source, reason)
 		s.r.sessionEvent(sessionlog.KindHeartbeat, "git head "+short12(snap.Head), false)
 	}
 	if snap.Dirty != (prev != nil && prev.Dirty) {
@@ -495,31 +551,6 @@ func short12(s string) string {
 		return s[:12]
 	}
 	return s
-}
-
-// writeGitSnapshot 把快照写到控制面状态目录（0600），迁移/排障时用它核对
-// 目标租约的工作区是否与源一致。写失败只记日志。
-func writeGitSnapshot(trace, sid string, snap *gitSnapshot) {
-	if snap == nil {
-		return
-	}
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return
-	}
-	dir := filepath.Join(home, ".local", "state", "bridge", "session-git")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return
-	}
-	data, err := json.Marshal(snap)
-	if err != nil {
-		return
-	}
-	name := trace
-	if name == "" {
-		name = sid
-	}
-	_ = sessionfile.WriteLocal(filepath.Join(dir, name+".json"), append(data, '\n'))
 }
 
 // remoteSessionsRoot 读执行端上报的 pi sessions 根（health.pi_session_dir）。
