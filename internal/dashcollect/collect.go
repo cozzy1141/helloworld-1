@@ -18,12 +18,14 @@ import (
 	"github.com/stickland1101/bridge/internal/router"
 	"github.com/stickland1101/bridge/internal/sched"
 	"github.com/stickland1101/bridge/internal/sessionlog"
+	"github.com/stickland1101/bridge/internal/stateowner"
 )
 
 // Options configures one collection pass. Explicit source paths keep tests and
 // host overrides isolated; the CLI fills in the same defaults as dash.
 type Options struct {
 	DBPath              string
+	Socket              string
 	BackendsPath        string
 	LeasesPath          string
 	ColabLeasePath      string
@@ -125,6 +127,40 @@ func CollectOnce(ctx context.Context, opts Options) (Result, error) {
 		res.Skipped = append(res.Skipped, "sessions:"+opts.SessionsPath)
 		res.Skipped = append(res.Skipped, "events:"+opts.SessionsPath)
 	}
+	var sessions []bridgedb.DashSession
+	var eventInputs []bridgedb.EventInput
+	if sessionsPresent {
+		sessions = SessionsFromEvents(events, nowMS)
+		eventInputs = EventInputs(events, nowMS)
+	}
+
+	if socket := strings.TrimSpace(opts.Socket); socket != "" {
+		snap := bridgedb.DashSnapshot{
+			ObservedAtMS:      nowMS,
+			ComponentsPresent: compsPresent, Components: comps,
+			LeasesPresent: leasesPresent, Leases: leases,
+			SessionsPresent: sessionsPresent, Sessions: sessions,
+			EventsPresent: sessionsPresent, Events: eventInputs,
+		}
+		out, err := stateowner.NewClient(socket).CollectDash(ctx, snap)
+		if err != nil {
+			return res, fmt.Errorf("collect-dash/owner: %w", err)
+		}
+		res.Target = out.Target
+		res.ObservedAtMS = out.ObservedAtMS
+		if compsPresent {
+			res.Components = DomainResult{Present: true, Rows: len(comps), Observation: out.Components}
+		}
+		if leasesPresent {
+			res.Leases = DomainResult{Present: true, Rows: len(leases), Observation: out.Leases}
+		}
+		if sessionsPresent {
+			res.Sessions = DomainResult{Present: true, Rows: len(sessions), Observation: out.Sessions}
+			res.Events = DomainResult{Present: true, Rows: len(eventInputs), Observation: out.Events}
+		}
+		res.OK = true
+		return res, nil
+	}
 
 	store, err := bridgedb.Open(ctx, bridgedb.Options{Path: opts.DBPath, Role: opts.Role})
 	if err != nil {
@@ -151,18 +187,16 @@ func CollectOnce(ctx context.Context, opts Options) (Result, error) {
 		res.Leases = DomainResult{Present: true, Rows: len(leases), Observation: &obs}
 	}
 	if sessionsPresent {
-		sessions := SessionsFromEvents(events, nowMS)
 		sobs, err := store.SyncDashSessions(ctx, sessions, nowMS)
 		if err != nil {
 			return res, fmt.Errorf("collect-dash/sessions: %w", err)
 		}
 		res.Sessions = DomainResult{Present: true, Rows: len(sessions), Observation: &sobs}
-		evInputs := EventInputs(events, nowMS)
-		eobs, err := store.SyncDashEvents(ctx, evInputs, nowMS)
+		eobs, err := store.SyncDashEvents(ctx, eventInputs, nowMS)
 		if err != nil {
 			return res, fmt.Errorf("collect-dash/events: %w", err)
 		}
-		res.Events = DomainResult{Present: true, Rows: len(evInputs), Observation: &eobs}
+		res.Events = DomainResult{Present: true, Rows: len(eventInputs), Observation: &eobs}
 	}
 	res.OK = true
 	return res, nil
