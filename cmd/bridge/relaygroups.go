@@ -92,6 +92,13 @@ func newRelayGroupWithLocksTuned(pols []executor.Policy, dir string, maxConns in
 	}
 	port := pols[0].Listen.Relay
 	id := strconv.Itoa(port)
+	tokenFile := pols[0].TokenFile
+	sharedToken := true
+	for _, p := range pols {
+		if p.TokenFile != tokenFile {
+			sharedToken = false
+		}
+	}
 	names := make([]string, 0, len(pols))
 	for _, p := range pols {
 		if p.Listen.Relay != port {
@@ -143,7 +150,10 @@ func newRelayGroupWithLocksTuned(pols []executor.Policy, dir string, maxConns in
 	var tokenSourceFor func(string) string
 	var backendsSource func() []relay.BackendSpec
 	if dir == "" {
-		tokenSource = relay.TokenSourceFromFile(pols[0].TokenFile)
+		if !sharedToken {
+			return nil, fmt.Errorf("group %d 内 token_file 不一致且没有策略目录：无法按名取密钥", port)
+		}
+		tokenSource = relay.TokenSourceFromFile(tokenFile)
 	} else {
 		tokenSourceFor = policyTokenSource(dir, port)
 		// 不再按 token_file 过滤：组内每台设备一把钥匙（enrollment），
