@@ -666,6 +666,13 @@ def _card_from_backend(
         "degraded": bool(backend.get("degraded")),
         "kind": doc.get("kind") or "leased",
     }
+    # 租约生命周期扩展（provider-status lease.activated_at/reclaimed_at/
+    # reclaim_reason）：透传给 build_card 计算/展示，不伪造旧记录缺失值。
+    for key in ("activated_at", "reclaimed_at", "reclaim_reason"):
+        if lease.get(key) is not None:
+            rec[key] = lease.get(key)
+        elif backend.get(key) is not None:
+            rec[key] = backend.get(key)
     card = build_card(
         str(doc.get("provider") or ""), rec, marker,
         {"day": "", "accounts": {}}, paths, now,

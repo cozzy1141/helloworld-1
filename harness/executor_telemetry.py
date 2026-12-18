@@ -9,8 +9,9 @@ Bridge 49d8eff 的执行端 ``/v1/health`` 新增嵌套 ``telemetry`` 对象：
      load1: number|null, acp_sessions: int|null,
      estimated_mem_mb?: int}
 
-本模块是只读解析/归一化/陈旧判定，不落盘、不联网、不读凭据。语义严格对齐
-bridge 侧：
+本模块负责解析/归一化/陈旧判定，并提供 colab 生产端的 JSONL 落盘与 CLI
+（缺文件=空态 rc0；standalone 部署自动建 state dir/JSONL）。不联网、不读凭据。
+语义严格对齐 bridge 侧：
 
 * 缺失/不可读 = ``null``/省略，绝不伪造 0；显式测到的 0 必须保留（load1=0、
   acp_sessions=0 等）。
@@ -29,8 +30,13 @@ health 文档，用 :func:`evaluate_telemetry` 在读侧给出 ``stale`` /
 
 from __future__ import annotations
 
+import argparse
+import json
 import math
+import os
+import sys
 import time
+from pathlib import Path
 from typing import Any
 
 SOURCE_MEASURED = "measured"
@@ -49,6 +55,11 @@ SOURCES = (
 
 #: 读侧新鲜度窗口（秒），与 bridge telemetry.DefaultStaleAfter 一致。
 DEFAULT_STALE_AFTER_S = 120.0
+
+#: standalone 部署的 JSONL 存储路径覆盖（默认 <state_dir>/executor-telemetry.jsonl）。
+ENV_STORE_PATH = "COLAB_LAB_EXECUTOR_TELEMETRY_PATH"
+STORE_FILENAME = "executor-telemetry.jsonl"
+RECORD_VERSION = 1
 
 _SOURCE_ALIASES = {
     "measured": SOURCE_MEASURED,
@@ -356,3 +367,452 @@ def evaluate_telemetry(
         view["stale"] = True
         view["stale_reason"] = "age_exceeded"
     return view
+
+# —— 生产端扩展：溢出事件 / 租约生命周期 / 存活时长 / JSONL 存储 ——
+
+#: 健康快照里显式表示“因内存/负载拒掉新 admit”的键（与 rotation_controller
+#: 的口径一致：泛化 rejected 归 load，显式内存键/原因归 memory）。
+_OVERFLOW_MEMORY_KEYS = (
+    "mem_rejected",
+    "memory_rejected",
+    "admit_rejected",
+    "memory_admit_rejected",
+    "out_of_memory",
+    "oom",
+)
+_OVERFLOW_LOAD_KEYS = (
+    "rejected",
+    "load_rejected",
+    "overloaded",
+    "at_capacity",
+)
+_OVERFLOW_MEMORY_REASON_KEYS = (
+    "reject_reason",
+    "admit_reject_reason",
+    "admit_rejected_reason",
+    "admit_reason",
+    "reason",
+)
+_MEMORY_REASON_WORDS = (
+    "memory",
+    "out of memory",
+    "oom",
+    "mem_limit",
+    "mem-limit",
+    "内存",
+)
+_LEASE_ACTIVE_STATES = frozenset({"active", "starting", "warm", "running", "queued"})
+
+
+def _truthy(value: Any) -> bool:
+    if value is True:
+        return True
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return False
+
+
+def _reason_says_memory(value: Any) -> bool:
+    text = str(value or "").strip().lower()
+    if not text:
+        return False
+    return any(word in text for word in _MEMORY_REASON_WORDS)
+
+
+def detect_overflow(health_doc: Any) -> dict[str, Any]:
+    """从执行端健康快照识别 admit 溢出（内存/负载拒接）信号。
+
+    返回 ``{active, kind, reason, detail}``；缺失/未拒接 = active False（空态，
+    不伪造事件）。只认显式证据：显式内存/负载布尔键、嵌套 admit 结构或
+    reason 字段提到内存；泛化 rejected 归 load。
+    """
+    empty = {"active": False, "kind": "", "reason": "", "detail": ""}
+    if not isinstance(health_doc, dict):
+        return empty
+    admit = health_doc.get("admit") if isinstance(health_doc.get("admit"), dict) else {}
+    sources = (health_doc, admit)
+    for src in sources:
+        for key in _OVERFLOW_MEMORY_KEYS:
+            if _truthy(src.get(key)):
+                return {
+                    "active": True,
+                    "kind": "memory",
+                    "reason": key,
+                    "detail": f"admission rejected: memory ({key})",
+                }
+    for key in _OVERFLOW_MEMORY_REASON_KEYS:
+        for src in sources:
+            if _reason_says_memory(src.get(key)):
+                reason = str(src.get(key) or "").strip()[:200]
+                return {
+                    "active": True,
+                    "kind": "memory",
+                    "reason": key,
+                    "detail": f"admission rejected: memory ({reason})",
+                }
+    # 嵌套 admit 显式 ok=false 且原因说内存（与 rotation_controller 同口径）。
+    if admit.get("ok") is False and _reason_says_memory(admit.get("reason")):
+        return {
+            "active": True,
+            "kind": "memory",
+            "reason": "admit_ok_false",
+            "detail": "admission rejected: memory (admit.ok=false)",
+        }
+    for key in _OVERFLOW_LOAD_KEYS:
+        for src in sources:
+            if _truthy(src.get(key)):
+                return {
+                    "active": True,
+                    "kind": "load",
+                    "reason": key,
+                    "detail": f"admission rejected: load ({key})",
+                }
+    # 有显式 sessions/max 且 active >= max 时，视为容量拒接（load overflow）。
+    sessions = health_doc.get("sessions")
+    if isinstance(sessions, dict):
+        active_n = _non_negative_int(sessions.get("active"))
+        max_n = _positive_int(sessions.get("max"))
+        if active_n is not None and max_n is not None and active_n >= max_n:
+            return {
+                "active": True,
+                "kind": "load",
+                "reason": "sessions_at_capacity",
+                "detail": f"admission rejected: at_capacity ({active_n}/{max_n})",
+            }
+    return empty
+
+
+def lease_lifecycle(raw: Any, *, now: float | None = None) -> dict[str, Any]:
+    """租约启用/回收时间、原因、存活时长（旧记录缺字段不伪造 0/假时长）。
+
+    ``alive_s``：已回收 -> reclaimed_at - activated_at；仍在运行 -> now -
+    activated_at；未激活/旧记录无激活时间 -> None。字段与 admin_pools 卡片
+    同口径，整数秒对齐 bridge schema。
+    """
+    row = raw if isinstance(raw, dict) else {}
+    now_f = time.time() if now is None else float(now)
+    activated_raw = (
+        row.get("activated_at")
+        or row.get("started_at")
+        or row.get("started")
+        or 0
+    )
+    activated_at = _non_negative_int(activated_raw) or 0
+    reclaimed_at = _non_negative_int(row.get("reclaimed_at")) or 0
+    reclaim_reason = str(
+        row.get("reclaim_reason") or row.get("lost_reason") or ""
+    ).strip()[:200]
+    status = str(row.get("status") or row.get("state") or "").strip().lower()
+    alive_s: int | None = None
+    if activated_at > 0:
+        if reclaimed_at > 0:
+            alive_s = max(0, reclaimed_at - activated_at)
+        elif status in _LEASE_ACTIVE_STATES:
+            alive_s = max(0, int(now_f) - activated_at)
+    return {
+        "activated_at": activated_at,
+        "reclaimed_at": reclaimed_at,
+        "reclaim_reason": reclaim_reason,
+        "alive_s": alive_s,
+    }
+
+
+def default_store_path() -> Path:
+    """standalone 遥测 JSONL 默认落点：env 覆盖 > config.state_dir()。"""
+    override = os.environ.get(ENV_STORE_PATH, "").strip()
+    if override:
+        return Path(override).expanduser()
+    try:
+        import config
+
+        return Path(config.state_dir()).expanduser() / STORE_FILENAME
+    except Exception:  # noqa: BLE001 — 无 config 时退回约定 state dir
+        return Path.home() / ".local" / "state" / "colab-lab" / STORE_FILENAME
+
+
+def build_record(
+    backend: str,
+    snapshot: Any,
+    *,
+    observed_at: float | int | None = None,
+    lease: Any = None,
+    overflow: Any = None,
+) -> dict[str, Any]:
+    """构造一条完整 telemetry 记录（core 字段对齐 bridge schemaV5/V6）。
+
+    core 字段全部保留 nullable 语义（缺失 null，显式 0 保留）；``source``
+    只用 bridge CHECK 词表；``synthetic`` 以 bool 写入（校验/落库按 0/1）。
+    ``lease``（启用/回收时间与原因/存活时长）与 ``overflow``（溢出状态）
+    是向后兼容扩展，bridge SQLite telemetry 表只取 core 列。
+    """
+    snap = normalize_snapshot(snapshot)
+    name = str(backend or "").strip() or str(snap.get("backend") or "")
+    now_f = time.time() if observed_at is None else float(observed_at)
+    observed_at_ms = max(1, int(now_f * 1000))
+    rec: dict[str, Any] = {
+        "version": RECORD_VERSION,
+        "backend": name,
+        "observed_at_ms": observed_at_ms,
+        "captured_at_ms": snap.get("captured_at_ms"),
+        "source": snap.get("source") or SOURCE_MISSING,
+        "synthetic": bool(snap.get("synthetic")),
+        "mem_total_mb": snap.get("mem_total_mb"),
+        "mem_avail_mb": snap.get("mem_avail_mb"),
+        "load1": snap.get("load1"),
+        "acp_sessions": snap.get("acp_sessions"),
+    }
+    if snap.get("estimated_mem_mb") is not None:
+        rec["estimated_mem_mb"] = snap["estimated_mem_mb"]
+    if isinstance(lease, dict):
+        rec["lease"] = {
+            "activated_at": _non_negative_int(lease.get("activated_at")) or 0,
+            "reclaimed_at": _non_negative_int(lease.get("reclaimed_at")) or 0,
+            "reclaim_reason": str(lease.get("reclaim_reason") or "")[:200],
+            "alive_s": _non_negative_int(lease.get("alive_s")),
+        }
+    if isinstance(overflow, dict):
+        out_o: dict[str, Any] = {
+            "active": bool(overflow.get("active")),
+        }
+        if overflow.get("kind"):
+            out_o["kind"] = str(overflow.get("kind"))
+        if overflow.get("reason"):
+            out_o["reason"] = str(overflow.get("reason"))[:120]
+        if overflow.get("detail"):
+            out_o["detail"] = str(overflow.get("detail"))[:300]
+        if overflow.get("since") is not None:
+            out_o["since"] = _non_negative_int(overflow.get("since"))
+        if overflow.get("count") is not None:
+            out_o["count"] = _non_negative_int(overflow.get("count"))
+        rec["overflow"] = out_o
+    return rec
+
+
+def validate_record(record: Any) -> list[str]:
+    """按 bridge schemaV5/V6 ``executor_telemetry_*`` 约束校验一条记录。
+
+    返回错误列表；空列表 = 通过。只校验落库 core 字段与枚举/nullable 语义。
+    """
+    errors: list[str] = []
+    if not isinstance(record, dict):
+        return ["record must be an object"]
+    backend = str(record.get("backend") or "").strip()
+    if not backend:
+        errors.append("backend required")
+    observed = record.get("observed_at_ms")
+    if not isinstance(observed, int) or isinstance(observed, bool) or observed <= 0:
+        errors.append("observed_at_ms must be positive int")
+    captured = record.get("captured_at_ms")
+    if captured is not None and (
+        not isinstance(captured, int) or isinstance(captured, bool) or captured <= 0
+    ):
+        errors.append("captured_at_ms must be null or positive int")
+    source = record.get("source")
+    if source not in SOURCES:
+        errors.append(f"source must be one of {SOURCES}")
+    synthetic = record.get("synthetic")
+    if not isinstance(synthetic, bool):
+        errors.append("synthetic must be bool")
+    for key in ("mem_total_mb", "mem_avail_mb", "acp_sessions"):
+        val = record.get(key)
+        if val is not None and (
+            not isinstance(val, int) or isinstance(val, bool) or val < 0
+        ):
+            errors.append(f"{key} must be null or non-negative int")
+    load1 = record.get("load1")
+    if load1 is not None:
+        if (
+            isinstance(load1, bool)
+            or not isinstance(load1, (int, float))
+            or not math.isfinite(float(load1))
+            or float(load1) < 0
+        ):
+            errors.append("load1 must be null or non-negative finite number")
+    est = record.get("estimated_mem_mb")
+    if est is not None and (
+        not isinstance(est, int) or isinstance(est, bool) or est <= 0
+    ):
+        errors.append("estimated_mem_mb must be null/omitted or positive int")
+    return errors
+
+
+def append_record(record: Any, path: str | Path | None = None) -> Path:
+    """追加一条记录到 JSONL（自动建 state dir / 文件），返回实际落点。"""
+    errs = validate_record(record)
+    if errs:
+        raise ValueError("invalid telemetry record: " + "; ".join(errs))
+    target = Path(path).expanduser() if path else default_store_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(record, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n"
+    with open(target, "a", encoding="utf-8") as fh:
+        fh.write(line)
+        fh.flush()
+        try:
+            os.fsync(fh.fileno())
+        except OSError:
+            pass
+    return target
+
+
+def append_records(records: Any, path: str | Path | None = None) -> Path:
+    """批量追加（空列表也确保路径解析但不创建文件，缺文件仍为空态）。"""
+    target = Path(path).expanduser() if path else default_store_path()
+    rows = list(records or [])
+    if not rows:
+        return target
+    for row in rows:
+        append_record(row, target)
+    return target
+
+
+def load_records(path: str | Path | None = None) -> list[dict[str, Any]]:
+    """读取 JSONL；缺文件/坏行=空态/跳过，不报错。"""
+    target = Path(path).expanduser() if path else default_store_path()
+    try:
+        raw = target.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    out: list[dict[str, Any]] = []
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except (ValueError, TypeError):
+            continue
+        if isinstance(obj, dict):
+            out.append(obj)
+    return out
+
+
+def empty_state(path: str | Path | None = None) -> dict[str, Any]:
+    target = Path(path).expanduser() if path else default_store_path()
+    return {"path": str(target), "count": 0, "empty": True, "records": []}
+
+
+def _emit_from_inputs(
+    backend: str,
+    health_doc: Any,
+    *,
+    now: float,
+    lease_doc: Any,
+    store_path: str | Path | None,
+    write: bool,
+) -> dict[str, Any]:
+    snap = parse_health_telemetry(backend, health_doc)
+    lease = lease_lifecycle(lease_doc, now=now)
+    overflow = detect_overflow(health_doc)
+    record = build_record(
+        backend,
+        snap,
+        observed_at=now,
+        lease=lease,
+        overflow=overflow,
+    )
+    target = Path(store_path).expanduser() if store_path else default_store_path()
+    if write:
+        append_record(record, target)
+    return record
+
+
+def _parse_lease_arg(lease_json: str | None, lease_file: str | None) -> dict[str, Any] | None:
+    if lease_json:
+        try:
+            obj = json.loads(lease_json)
+            return obj if isinstance(obj, dict) else None
+        except ValueError:
+            return None
+    if lease_file:
+        try:
+            obj = json.loads(Path(lease_file).expanduser().read_text(encoding="utf-8"))
+            return obj if isinstance(obj, dict) else None
+        except (OSError, ValueError):
+            return None
+    return None
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="colab executor telemetry producer (JSONL store + schema validation)"
+    )
+    parser.add_argument("--store-path", "--path", dest="store_path", default=None,
+                        help="JSONL store path (default env COLAB_LAB_EXECUTOR_TELEMETRY_PATH or state dir)")
+    sub = parser.add_subparsers(dest="command")
+    emit_p = sub.add_parser("emit", help="emit one telemetry record from a health JSON doc")
+    emit_p.add_argument("--backend", default="colab")
+    emit_p.add_argument("--health-file", default=None, help="health JSON file; missing file -> missing snapshot")
+    emit_p.add_argument("--now", type=float, default=None)
+    emit_p.add_argument("--lease-json", default=None)
+    emit_p.add_argument("--lease-file", default=None)
+    emit_p.add_argument("--no-write", action="store_true")
+    list_p = sub.add_parser("show", help="show stored records; missing file -> empty state rc0")
+    list_p.add_argument("--validate", action="store_true")
+    sub.add_parser("validate", help="validate records in store; missing file -> empty state rc0")
+    args = parser.parse_args(argv)
+
+    command = args.command or "show"
+    now = time.time() if getattr(args, "now", None) is None else float(args.now)
+    if command == "emit":
+        health_doc: Any = None
+        if args.health_file:
+            try:
+                health_doc = json.loads(
+                    Path(args.health_file).expanduser().read_text(encoding="utf-8")
+                )
+            except (OSError, ValueError):
+                health_doc = None
+        elif not sys.stdin.isatty():
+            try:
+                raw = sys.stdin.read().strip()
+                health_doc = json.loads(raw) if raw else None
+            except (OSError, ValueError):
+                health_doc = None
+        lease_doc = _parse_lease_arg(args.lease_json, args.lease_file)
+        record = _emit_from_inputs(
+            str(args.backend or "colab"),
+            health_doc,
+            now=now,
+            lease_doc=lease_doc,
+            store_path=args.store_path,
+            write=not args.no_write,
+        )
+        print(json.dumps(record, ensure_ascii=False, sort_keys=True))
+        return 0
+
+    target = Path(args.store_path).expanduser() if args.store_path else default_store_path()
+    if not target.is_file():
+        state = empty_state(target)
+        if command == "validate" or getattr(args, "validate", False):
+            state["valid"] = True
+            state["failures"] = []
+        print(json.dumps(state, ensure_ascii=False, sort_keys=True))
+        return 0
+    records = load_records(target)
+    if command == "validate" or getattr(args, "validate", False):
+        failures = [
+            {"index": i, "errors": validate_record(row)}
+            for i, row in enumerate(records)
+            if validate_record(row)
+        ]
+        out = {
+            "path": str(target),
+            "count": len(records),
+            "empty": not records,
+            "valid": not failures,
+            "failures": failures,
+        }
+        print(json.dumps(out, ensure_ascii=False, sort_keys=True))
+        return 0 if not failures else 1
+    out = {
+        "path": str(target),
+        "count": len(records),
+        "empty": not records,
+        "records": records,
+    }
+    print(json.dumps(out, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())
