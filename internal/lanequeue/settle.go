@@ -44,6 +44,10 @@ const (
 	// settleTranscriptIndexTTL bounds how often the recursive transcript
 	// index is rebuilt.
 	settleTranscriptIndexTTL = 30 * time.Second
+	// settleTranscriptMissRefresh bounds full rebuilds triggered by a lookup
+	// miss. A dispatch can create a new transcript right after the index was
+	// built; without a miss refresh it would stay invisible until the TTL.
+	settleTranscriptMissRefresh = 5 * time.Second
 )
 
 // SettleConfig controls the dispatched-ticket settlement detector. Zero
@@ -95,6 +99,7 @@ type Settler struct {
 	snaps   map[string]transcriptSnapshot
 	index   map[string]transcriptIndexEntry
 	indexAt time.Time
+	missAt  time.Time
 }
 
 type transcriptSnapshot struct {
@@ -688,7 +693,15 @@ func (st *Settler) transcriptPath(externalID string) string {
 		return ""
 	}
 	now := st.now()
-	if st.index == nil || now.Before(st.indexAt) || now.Sub(st.indexAt) >= settleTranscriptIndexTTL {
+	key := strings.ToLower(externalID)
+	refresh := st.index == nil || now.Before(st.indexAt) || now.Sub(st.indexAt) >= settleTranscriptIndexTTL
+	if !refresh {
+		if _, ok := st.index[key]; !ok && (st.missAt.IsZero() || now.Sub(st.missAt) >= settleTranscriptMissRefresh) {
+			refresh = true
+			st.missAt = now
+		}
+	}
+	if refresh {
 		st.index = map[string]transcriptIndexEntry{}
 		st.indexAt = now
 		_ = filepath.WalkDir(root, func(path string, d os.DirEntry, walkErr error) error {
@@ -711,7 +724,7 @@ func (st *Settler) transcriptPath(externalID string) string {
 			return nil
 		})
 	}
-	if ent, ok := st.index[strings.ToLower(externalID)]; ok {
+	if ent, ok := st.index[key]; ok {
 		return ent.Path
 	}
 	return ""

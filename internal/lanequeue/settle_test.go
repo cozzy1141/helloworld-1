@@ -518,6 +518,39 @@ func TestSettleIsIdempotent(t *testing.T) {
 	}
 }
 
+func TestSettleSeesNewTranscriptWithinIndexTTL(t *testing.T) {
+	s, now, st, inbox, tr := newSettleFixture(t)
+	dispatchSettleTicket(t, s, "d-index-1", "lane-index", "ext-index-1")
+	*now = now.Add(20 * time.Minute)
+	writeSettleTranscript(t, tr, "pi-remote", "ext-index-1", now.Add(-2*time.Minute),
+		`{"k":"turn_end","p":{"stopReason":"end_turn"}}`)
+	writeSettleInbox(t, inbox, "lane-index", "done", 1, now.Add(-time.Minute), "ext-index-1")
+	runSettle(t, st) // baseline; also fills the transcript index
+	if res := runSettle(t, st); res.Completed != 1 {
+		t.Fatalf("first ticket completed = %d, want 1 (%+v)", res.Completed, res)
+	}
+
+	// A refill dispatch creates its transcript immediately after the index was
+	// built. It must become visible on the next settle pass, not 30s later.
+	*now = now.Add(time.Minute)
+	tk2 := dispatchSettleTicket(t, s, "d-index-2", "lane-index", "ext-index-2")
+	*now = now.Add(time.Second)
+	writeSettleTranscript(t, tr, "pi-remote", "ext-index-2", *now,
+		`{"k":"turn_end","p":{"stopReason":"end_turn"}}`)
+	writeSettleInbox(t, inbox, "lane-index", "done", 2, *now, "ext-index-2")
+	*now = now.Add(2 * time.Second)
+
+	if res := runSettle(t, st); res.Baseline != 1 {
+		t.Fatalf("new transcript baseline = %d, want 1 (%+v)", res.Baseline, res)
+	}
+	if res := runSettle(t, st); res.Completed != 1 {
+		t.Fatalf("new transcript completed = %d, want 1 (%+v)", res.Completed, res)
+	}
+	if got := settleTicket(t, s, tk2.TicketID); got.State != StateCompleted {
+		t.Fatalf("refilled ticket state = %s, want completed", got.State)
+	}
+}
+
 // --- Engine integration: pause stops dispatch, not settlement ---------------
 
 func TestEngineSettlesWhilePaused(t *testing.T) {
