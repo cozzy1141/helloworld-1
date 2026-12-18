@@ -3583,10 +3583,64 @@ if [ -n "$origin" ]; then printf 'origin=%s\n' "$origin"; fi
 exit 0
 `
 
-// checkoutOriginReachableScript 用短超时探一次 origin；凭据/网络问题都算不可达。
-const checkoutOriginReachableScript = `cd "$1" || exit 3
-git ls-remote --heads origin >/dev/null 2>&1
+// checkoutOriginReachableScript 用短超时探一次 origin，并分别保留 rc、
+// refs 数、有效 URL（insteadOf 改写后）和 stderr 原文；总是 exit 0 让 Go
+// 侧做失败分型。空载（rc=0 refs=0）也显式输出，不能与可达混淆。
+const checkoutOriginReachableScript = `dir=$1
+cd "$dir" || { echo probe_rc=3; echo err=cd_failed; exit 0; }
+out=$(mktemp "${TMPDIR:-/tmp}/bridge-checkout-origin-out.XXXXXX") || { echo probe_rc=125; echo err=mktemp_failed; exit 0; }
+err=$(mktemp "${TMPDIR:-/tmp}/bridge-checkout-origin-err.XXXXXX") || { rm -f "$out"; echo probe_rc=125; echo err=mktemp_failed; exit 0; }
+trap 'rm -f "$out" "$err"' EXIT HUP INT TERM
+GIT_TERMINAL_PROMPT=0 git ls-remote --heads origin >"$out" 2>"$err"
+rc=$?
+refs=$(wc -l < "$out" 2>/dev/null | tr -d ' ')
+[ -n "$refs" ] || refs=0
+echo probe_rc=$rc
+echo refs=$refs
+effective=$(git ls-remote --get-url origin 2>/dev/null)
+if [ -n "$effective" ]; then printf 'effective=%s\n' "$effective"; fi
+sed -n '1,12{s/^/err=/;p;}' "$err" 2>/dev/null
+exit 0
 `
+
+type checkoutOriginProbeResult struct {
+	structured bool
+	rc         int
+	refs       int
+	effective  string
+	stderr     string
+}
+
+// parseCheckoutOriginProbe 解析 origin 探测脚本输出。旧版脚本/测试假实现
+// 无输出时 structured=false，由调用方保留向后兼容的成功语义。
+func parseCheckoutOriginProbe(out string) checkoutOriginProbeResult {
+	var res checkoutOriginProbeResult
+	var errs []string
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimRight(line, "\r")
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "probe_rc":
+			if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+				res.rc = n
+				res.structured = true
+			}
+		case "refs":
+			if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+				res.refs = n
+			}
+		case "effective":
+			res.effective = v
+		case "err":
+			errs = append(errs, v)
+		}
+	}
+	res.stderr = strings.Join(errs, "\n")
+	return res
+}
 
 // parseCheckoutProbe 解析 checkoutProbeScript 的 key=value 输出。
 func parseCheckoutProbe(out string) sched.CheckoutProbe {
@@ -3633,22 +3687,57 @@ func (r *acpRunner) probeCheckout(ctx context.Context, c workspaceSyncClient, di
 	}
 	p := parseCheckoutProbe(out.String())
 	if p.Exists && p.GitDir && p.HeadOK && strings.TrimSpace(p.Origin) != "" {
-		p.OriginReachable = r.checkoutOriginReachable(ctx, c, dir)
+		reachable, kind, detail := r.checkoutOriginProbe(ctx, c, dir, p.Origin)
+		p.OriginReachable = reachable
+		if !reachable {
+			p.OriginFailureKind = kind
+			p.Detail = detail
+		}
 	}
 	return p
 }
 
-// checkoutOriginReachable 短超时探 origin；失败/超时都返回 false。
-func (r *acpRunner) checkoutOriginReachable(ctx context.Context, c workspaceSyncClient, dir string) bool {
+// checkoutOriginProbe 短超时探 origin；返回是否可达及可分型失败信息。
+func (r *acpRunner) checkoutOriginProbe(ctx context.Context, c workspaceSyncClient, dir, configuredOrigin string) (bool, string, string) {
 	pctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
+	var stdout bytes.Buffer
 	code, err := c.Exec(pctx, client.ExecReq{
 		Argv:     []string{"/bin/sh", "-c", checkoutOriginReachableScript, "sh", dir},
 		Cwd:      "/tmp",
 		TimeoutS: 10,
 		Env:      map[string]string{"GIT_TERMINAL_PROMPT": "0"},
-	}, nil)
-	return err == nil && code == 0
+	}, func(ev client.Event) {
+		if ev.T == "out" {
+			stdout.Write(ev.Bytes())
+		}
+	})
+	if err != nil {
+		return false, sched.OriginFailureExec, "origin 探测执行失败: " + sched.SanitizeOriginDetail(err.Error())
+	}
+	if code != 0 {
+		return false, sched.OriginFailureExec, fmt.Sprintf("origin 探测脚本 exit=%d", code)
+	}
+	raw := stdout.String()
+	res := parseCheckoutOriginProbe(raw)
+	if !res.structured {
+		if strings.TrimSpace(raw) == "" {
+			// 兼容旧版脚本/测试假实现：无非结构化输出且 exit 0 视为旧语义成功。
+			return true, "", ""
+		}
+		return false, sched.OriginFailureExec, "origin 探测输出无效: " + sched.SanitizeOriginDetail(raw)
+	}
+	if res.rc == 0 && res.refs > 0 {
+		return true, "", ""
+	}
+	kind, detail := sched.ClassifyCheckoutOriginFailure(res.rc, res.refs, configuredOrigin, res.effective, res.stderr)
+	return false, kind, detail
+}
+
+// checkoutOriginReachable 保留旧的 bool 探针签名供兼容调用。
+func (r *acpRunner) checkoutOriginReachable(ctx context.Context, c workspaceSyncClient, dir string) bool {
+	reachable, _, _ := r.checkoutOriginProbe(ctx, c, dir, "")
+	return reachable
 }
 
 // checkoutGateTargets 解析 checkout 门要检查的真实工作区：
@@ -3697,7 +3786,7 @@ func (r *acpRunner) checkoutGateTargets(fallbackRemote string) (workspaceSyncSou
 // 证实损坏时返回 ""，调用方降级放行。
 func checkoutDamageReason(p sched.CheckoutProbe) string {
 	reason := p.ConfirmedDamageReason()
-	if reason != "" && p.Detail != "" {
+	if reason != "" && p.Detail != "" && !strings.Contains(reason, p.Detail) {
 		reason += ": " + p.Detail
 	}
 	return reason
