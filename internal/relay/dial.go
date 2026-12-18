@@ -81,11 +81,12 @@ func dial(ctx context.Context, registerURL, name, token, lease string, id Identi
 	}
 	msg, _ := json.Marshal(registerMsg{
 		Name: name, TS: ts, Nonce: nonce,
-		Sig:   auth.Sign(token, ts, nonce, "REGISTER", name, "", ""),
-		Mux:   2,
-		Lease: lease,
-		RunID: id.RunID,
-		IDKey: id.IDKey,
+		Sig:      auth.Sign(token, ts, nonce, "REGISTER", name, "", ""),
+		Mux:      2,
+		Lease:    lease,
+		RunID:    id.RunID,
+		IDKey:    id.IDKey,
+		CloseFIN: true, // 本端 Stream.Close 先发 FIN 再补兼容 RST
 	})
 	_ = ws.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	if err := ws.WriteMessage(websocket.TextMessage, msg); err != nil {

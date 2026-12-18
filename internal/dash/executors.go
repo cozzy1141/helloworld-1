@@ -561,6 +561,15 @@ func (c *Collector) paintHealth(card *Backend, h client.Health, fresh bool, now 
 		card.HealthPending = false
 		card.NeedsConfirm = false
 		card.Serviceable = !card.Expired
+		if v := telemetryViewOf(card.Name, h.Telemetry, now); v != nil {
+			card.Telemetry = v
+			if c != nil && h.OK && h.Telemetry != nil {
+				// 统一 DB 只是镜像；JSON/health 仍是权威，写失败不影响探活。
+				c.recordExecutorTelemetry(card.Name, *h.Telemetry, now)
+			}
+		} else {
+			card.Telemetry = nil
+		}
 		if c != nil {
 			// 台账序号用纳秒时钟，保证每次成功探活序号单调前进；
 			// generation=0 表示这一卡没有租约代次（与租约探活版本独立）。
@@ -588,6 +597,7 @@ func (c *Collector) paintHealth(card *Backend, h client.Health, fresh bool, now 
 			card.CPU = prof.CPU
 			card.MemTotalMB = prof.MemTotalMB
 			card.MemAvailMB = prof.MemAvailMB
+			card.Telemetry = telemetryViewOf(card.Name, prof.Telemetry, now)
 			age := now.Sub(profAt)
 			if age < 0 {
 				age = 0
@@ -827,7 +837,7 @@ func (c *Collector) collectColabCards(ctx context.Context, st *SchedState, proxy
 	} else if c != nil {
 		providerStatuses = c.providerStatusesOf()
 	}
-	overlayColabProviderStatus(cards, providerStatuses)
+	overlayColabProviderStatus(cards, providerStatuses, now)
 	// 只写第一帧字段，派生值不存。
 	if c.cfg.FirstFramePath != "" {
 		ff := make([]FirstFrameCard, 0, len(cards))

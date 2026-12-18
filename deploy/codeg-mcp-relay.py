@@ -1239,6 +1239,7 @@ def pump(conn, child, send_lock, state=None, lf=None):
 def handle(conn, addr, errlog, limiter=None, slot=None):
     child = None
     pump_thread = None
+    pump_started = False
     label = "%s:%s" % addr[:2]
     state = None
     reclaim_reason = None
@@ -1346,6 +1347,7 @@ def handle(conn, addr, errlog, limiter=None, slot=None):
         pump_thread = threading.Thread(
             target=pump, args=(conn, child, send_lock, state, client_lf), daemon=True)
         pump_thread.start()
+        pump_started = True
         lf = LineFilter(lambda line: (filter_server_line(line), None))
         while True:
             now = time.monotonic()
@@ -1398,43 +1400,50 @@ def handle(conn, addr, errlog, limiter=None, slot=None):
         # 需回收时 terminate child、shutdown(RDWR) 唤醒 select/recv 中的 pump、
         # 关 child stdout、有界 join pump、有界 wait child（超时 kill）、关连接，
         # 最后幂等释放槽位。早退/异常路径同样走这里，槽位必还。
-        if child is not None:
-            try:
-                child.stdin.close()
-            except Exception:
-                pass
-            if reclaim_reason:
+        try:
+            if child is not None:
                 try:
-                    child.terminate()
+                    child.stdin.close()
                 except Exception:
                     pass
-        try:
-            conn.shutdown(socket.SHUT_RDWR)
-        except Exception:
-            pass
-        if child is not None:
+                if reclaim_reason:
+                    try:
+                        child.terminate()
+                    except Exception:
+                        pass
             try:
-                child.stdout.close()
+                conn.shutdown(socket.SHUT_RDWR)
             except Exception:
                 pass
-        if pump_thread is not None:
-            pump_thread.join(timeout=2)
-        if child is not None:
-            try:
-                child.wait(timeout=1 if reclaim_reason else 5)
-            except Exception:
+            if child is not None:
                 try:
-                    child.kill()
-                    child.wait(timeout=2)
+                    child.stdout.close()
                 except Exception:
                     pass
-            log("exit %s code=%s" % (label, child.returncode))
-        try:
-            conn.close()
-        except Exception:
-            pass
-        if limiter is not None:
-            limiter.release(slot)
+            # 线程启动失败时 pump_thread 未启动，join 会抛 RuntimeError；
+            # 只有真正启动过才 join，且 join 异常不得阻断槽位回收。
+            if pump_thread is not None and pump_started:
+                try:
+                    pump_thread.join(timeout=2)
+                except Exception:
+                    pass
+            if child is not None:
+                try:
+                    child.wait(timeout=1 if reclaim_reason else 5)
+                except Exception:
+                    try:
+                        child.kill()
+                        child.wait(timeout=2)
+                    except Exception:
+                        pass
+                log("exit %s code=%s" % (label, child.returncode))
+            try:
+                conn.close()
+            except Exception:
+                pass
+        finally:
+            if limiter is not None:
+                limiter.release(slot)
 
 
 def main():

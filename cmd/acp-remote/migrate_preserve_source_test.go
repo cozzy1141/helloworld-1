@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/stickland1101/bridge/internal/client"
+	"github.com/stickland1101/bridge/internal/pathrewrite"
 )
 
 type fakeIsoSource struct {
@@ -244,21 +245,67 @@ func TestHarvestSourceUnreachableNote(t *testing.T) {
 	}
 }
 
-func TestHarvestCleanRepoZeroAction(t *testing.T) {
+// 干净的非仓库目录保持零动作（旧回归口径）。
+func TestHarvestCleanNonRepoDirZeroAction(t *testing.T) {
 	src := isoTestSource(4096, "")
-	src.repoInfo = "@HEAD\n" + testHead + "\n@BRANCH\nbeta\n@STATUS\n@UNTRACKED\n@ENDMULTI\n"
+	src.repos = ""
 	tgt := newFakeIsoTarget()
 	h := harvestIsolation(context.Background(), src, "2048", nil, time.Now())
 	defer h.cleanup()
 	if src.getTarCalls != 0 {
-		t.Fatalf("clean dir must not be tar-harvested")
+		t.Fatalf("clean non-repo dir must not be tar-harvested")
 	}
 	res, err := restoreIsolationWork(context.Background(), tgt, h, "2048")
 	if err != nil {
 		t.Fatalf("err=%v", err)
 	}
 	if res.Note != "" || len(res.Restored) != 0 || len(res.Patched) != 0 || len(tgt.tars) != 0 || len(tgt.files) != 0 {
-		t.Fatalf("clean must be zero-action: res=%+v tars=%v files=%v", res, tgt.tars, tgt.files)
+		t.Fatalf("clean non-repo dir must be zero-action: res=%+v tars=%v files=%v", res, tgt.tars, tgt.files)
+	}
+}
+
+// MIGRATION-WORKTREE-PRESERVE（20261218）：干净 clone 也必须整包保留 git
+// 状态（旧实现按 dirty 跳过，导致 6159/6183 迁移丢 clone）。
+func TestHarvestCleanRepoPreserved(t *testing.T) {
+	src := isoTestSource(4096, "")
+	src.repoInfo = "@HEAD\n" + testHead + "\n@BRANCH\nfix/okx\n@STATUS\n@UNTRACKED\n@GITDIR\n/work/okx/.git\n@ENDMULTI\n"
+	tgt := newFakeIsoTarget()
+	h := harvestIsolation(context.Background(), src, "2048", nil, time.Now())
+	defer h.cleanup()
+	if src.getTarCalls != 1 {
+		t.Fatalf("clean git repo must be tar-harvested, calls=%d", src.getTarCalls)
+	}
+	if len(h.Dirs) != 1 || h.Dirs[0].Spool == "" {
+		t.Fatalf("clean repo spool missing: %+v warnings=%v", h.Dirs, h.warnings())
+	}
+	res, err := restoreIsolationWork(context.Background(), tgt, h, "2048")
+	if err != nil {
+		t.Fatalf("err=%v", err)
+	}
+	if len(res.Restored) != 1 || res.Restored[0] != isoTestDir {
+		t.Fatalf("clean repo not restored: %+v", res)
+	}
+}
+
+func TestIsolationExplicitDirsIncludeSessionWorkspace(t *testing.T) {
+	r := &acpRunner{cfg: &acpConfig{trace: "complete25", localCwd: "/tmp", remoteCwd: "/work"}}
+	r.noteSessionCwd("/work/okx")
+	dirs := r.isolationExplicitDirs()
+	joined := strings.Join(dirs, ",")
+	if !strings.Contains(joined, "/work/okx") {
+		t.Fatalf("session workspace /work/okx not explicit: %v", dirs)
+	}
+	if strings.Contains(joined, ",/work,") || strings.HasSuffix(joined, "/work") || strings.Contains(joined, ",/tmp,") {
+		t.Fatalf("unsafe root leaked into explicit dirs: %v", dirs)
+	}
+	// 控制面拼写也映射到执行端 /work 拼写。
+	r2 := &acpRunner{cfg: &acpConfig{trace: "t", localCwd: "/tmp", remoteCwd: "/work"}}
+	r2.cfg.fwd = pathrewrite.New(map[string]string{"/home/collin/okx": "/work/okx"}, false)
+	r2.cfg.rev = pathrewrite.New(map[string]string{"/home/collin/okx": "/work/okx"}, true)
+	r2.noteSessionCwd("/home/collin/okx")
+	dirs = r2.isolationExplicitDirs()
+	if !strings.Contains(strings.Join(dirs, ","), "/work/okx") {
+		t.Fatalf("mapped session workspace missing from explicit dirs: %v", dirs)
 	}
 }
 

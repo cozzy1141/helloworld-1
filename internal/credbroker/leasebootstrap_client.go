@@ -168,6 +168,12 @@ type LeaseSession struct {
 	// heartbeat plus a one-shot caller) cannot race the broker or the
 	// Cap fields Renew mutates.
 	mu sync.Mutex
+	// watcherID/watchEpoch are set only while KeepAlive owns the broker-side
+	// watcher slot. Renew includes the epoch so a superseded watcher is refused
+	// instead of consuming MaxRenews. Zero means an older broker without the
+	// watch endpoint (legacy fallback).
+	watcherID  string
+	watchEpoch int64
 }
 
 // Bootstrap asks the broker for the lease capability.
@@ -231,10 +237,27 @@ func (s *LeaseSession) LeaseOutputs(brokerURL string) ([]string, string, error) 
 }
 
 type leaseRenewRequest struct {
+	Token      string `json:"token"`
+	Lease      string `json:"lease"`
+	Lane       string `json:"lane"`
+	TTLSec     int    `json:"ttl_s,omitempty"`
+	WatchEpoch int64  `json:"watch_epoch,omitempty"`
+}
+
+type leaseWatchRequest struct {
 	Token  string `json:"token"`
 	Lease  string `json:"lease"`
 	Lane   string `json:"lane"`
+	Owner  string `json:"owner"`
+	Action string `json:"action"`
+	Epoch  int64  `json:"epoch,omitempty"`
 	TTLSec int    `json:"ttl_s,omitempty"`
+}
+
+type leaseWatchResponse struct {
+	Epoch     int64     `json:"epoch"`
+	ExpiresAt time.Time `json:"expires_at"`
+	Released  bool      `json:"released,omitempty"`
 }
 
 type leaseRenewResponse struct {
@@ -260,7 +283,7 @@ func (s *LeaseSession) Renew(ctx context.Context) error {
 	var out leaseRenewResponse
 	err := s.Client.post(ctx, "/v1/lease/renew", leaseRenewRequest{
 		Token: s.Token, Lease: s.Cap.Lease, Lane: s.Cap.Lane,
-		TTLSec: int(s.TTL / time.Second),
+		TTLSec: int(s.TTL / time.Second), WatchEpoch: s.watchEpoch,
 	}, &out)
 	if err != nil {
 		return err
@@ -527,6 +550,88 @@ func LeaseWatcherRunning(s *LeaseSession) bool {
 	return ok
 }
 
+// IsLeaseWatcherSuperseded reports whether err is the broker refusal for a
+// watcher whose slot epoch was taken over by another watcher after expiry.
+// Such a watcher must stop without revoking: the new owner is keeping the
+// lease alive.
+func IsLeaseWatcherSuperseded(err error) bool {
+	var le *LeaseClientError
+	return errors.As(err, &le) && le.Code == CodeWatcherSuperseded
+}
+
+func (s *LeaseSession) leaseWatcherRetryAfter(err error) time.Duration {
+	var le *LeaseClientError
+	if errors.As(err, &le) {
+		return le.RetryAfter
+	}
+	return 0
+}
+
+// claimBrokerWatcher registers this watcher with the broker's lease+lane slot.
+// A 404/405 means an older broker without /v1/lease/watch: KeepAlive falls
+// back to the legacy local-only guard so mixed deployments keep working.
+func (s *LeaseSession) claimBrokerWatcher(ctx context.Context, interval time.Duration) (string, int64, error) {
+	if s == nil || s.Client == nil || s.Cap == nil || s.Cap.Lease == "" || s.Cap.Lane == "" {
+		return "", 0, nil
+	}
+	owner, err := randomID()
+	if err != nil {
+		return "", 0, err
+	}
+	owner = "w-" + owner
+	ttl := 2 * interval
+	if ttl < time.Second {
+		ttl = time.Second
+	}
+	secs := int((ttl + time.Second - time.Nanosecond) / time.Second)
+	if secs < 1 {
+		secs = 1
+	}
+	var out leaseWatchResponse
+	err = s.Client.post(ctx, "/v1/lease/watch", leaseWatchRequest{
+		Token: s.Token, Lease: s.Cap.Lease, Lane: s.Cap.Lane,
+		Owner: owner, Action: "claim", TTLSec: secs,
+	}, &out)
+	if err != nil {
+		var le *LeaseClientError
+		if errors.As(err, &le) {
+			if le.Code == CodeDuplicateWatcher {
+				return "", 0, fmt.Errorf("%w: %v", ErrDuplicateLeaseWatcher, err)
+			}
+			if le.Status == http.StatusNotFound || le.Status == http.StatusMethodNotAllowed {
+				return "", 0, nil
+			}
+		}
+		return "", 0, err
+	}
+	if out.Epoch <= 0 {
+		return "", 0, fmt.Errorf("cred-lease: broker returned no watcher epoch")
+	}
+	s.mu.Lock()
+	s.watcherID = owner
+	s.watchEpoch = out.Epoch
+	s.mu.Unlock()
+	return owner, out.Epoch, nil
+}
+
+func (s *LeaseSession) releaseBrokerWatcher(owner string, epoch int64) {
+	if s == nil || s.Client == nil || s.Cap == nil || owner == "" || epoch <= 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = s.Client.post(ctx, "/v1/lease/watch", leaseWatchRequest{
+		Token: s.Token, Lease: s.Cap.Lease, Lane: s.Cap.Lane,
+		Owner: owner, Action: "release", Epoch: epoch,
+	}, nil)
+	s.mu.Lock()
+	if s.watcherID == owner && s.watchEpoch == epoch {
+		s.watcherID = ""
+		s.watchEpoch = 0
+	}
+	s.mu.Unlock()
+}
+
 func (s *LeaseSession) KeepAlive(ctx context.Context, interval time.Duration, logf func(string, ...any)) error {
 	return s.KeepAliveWithRenew(ctx, interval, logf, nil)
 }
@@ -552,6 +657,28 @@ func (s *LeaseSession) KeepAliveWithRenew(ctx context.Context, interval time.Dur
 	defer releaseLeaseWatcher(key)
 	if interval <= 0 {
 		interval = DefaultLeaseRenewInterval
+	}
+	watcherID, watchEpoch, werr := s.claimBrokerWatcher(ctx, interval)
+	if werr != nil {
+		if errors.Is(werr, ErrDuplicateLeaseWatcher) {
+			lease, lane := "", ""
+			if s != nil && s.Cap != nil {
+				lease, lane = s.Cap.Lease, s.Cap.Lane
+			}
+			retry := s.leaseWatcherRetryAfter(werr)
+			if logf != nil {
+				logf("cred-lease: duplicate watcher for lease=%s lane=%s already owns it on broker; retry_after=%s (lease kept, MaxRenews protected)", lease, lane, retry)
+			}
+			return fmt.Errorf("cred-lease: %w for lease %q lane %q: broker says another watcher already owns it (retry_after=%s)",
+				ErrDuplicateLeaseWatcher, lease, lane, retry)
+		}
+		if logf != nil {
+			logf("cred-lease: claim broker watcher slot failed: %v", werr)
+		}
+		return fmt.Errorf("cred-lease: claim watcher slot: %w", werr)
+	}
+	if watcherID != "" {
+		defer s.releaseBrokerWatcher(watcherID, watchEpoch)
 	}
 	nextRenew := time.Now().Add(interval)
 	var (
@@ -627,6 +754,16 @@ func (s *LeaseSession) KeepAliveWithRenew(ctx context.Context, interval time.Dur
 				}
 				nextRenew = time.Now().Add(retry)
 				continue
+			}
+			if IsLeaseWatcherSuperseded(err) {
+				lease, lane := "", ""
+				if s != nil && s.Cap != nil {
+					lease, lane = s.Cap.Lease, s.Cap.Lane
+				}
+				if logf != nil {
+					logf("cred-lease: watcher superseded for lease=%s lane=%s; stopping without revoking (new owner active): %v", lease, lane, err)
+				}
+				return fmt.Errorf("cred-lease: %w for lease %q lane %q: watcher superseded", ErrDuplicateLeaseWatcher, lease, lane)
 			}
 			if logf != nil {
 				logf("cred-lease: renewal refused: %v", err)

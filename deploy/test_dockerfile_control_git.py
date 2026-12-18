@@ -34,7 +34,8 @@ So this test is stage-scoped by construction:
      ``control`` target and push it: GitHub Actions
      (``.github/workflows/docker.yml`` matrix includes ``control``, triggers
      on ``main`` push / ``v*`` tags) and CNB (``.cnb.yml`` loops
-     ``control relay executor`` -- control first -- on ``main`` push with
+     ``control relay`` -- control first; executor is only a Dockerfile stage
+     used by control COPY acp-bun, not a pushed image -- on ``main`` push with
      ``ifModify``, ``v*`` tag_push pushes, PR build-only).  Neither triggers
      on ``beta``: publishing happens only when beta is promoted to main,
      which is a deployment action, not a build action;
@@ -177,7 +178,7 @@ def _cnb_errors(text):
     required = (
         # control first: the broker-critical image lands even if a later
         # target fails (0adf5ce); each target is attempted independently.
-        ("for target in control relay executor", 3,
+        ("for target in control relay", 3,
          "CNB docker loop must publish control first (main/PR/tag)"),
         ("--file deploy/docker/Dockerfile", 3,
          "CNB docker builds must use deploy/docker/Dockerfile"),
@@ -273,8 +274,8 @@ class ControlGitPipelineTest(unittest.TestCase):
              ("branches: [main]", "branches: [beta]")),
             ("CNB loop loses control-first",
              (cnb, _cnb_errors),
-             ("for target in control relay executor",
-              "for target in relay executor")),
+             ("for target in control relay",
+              "for target in relay")),
             ("CNB loses sha tag",
              (cnb, _cnb_errors),
              ('"${IMAGE}:sha-${SHORT7}"', '"${IMAGE}:latest"')),

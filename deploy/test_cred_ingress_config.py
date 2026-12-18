@@ -115,8 +115,14 @@ def _canonical_errors(text):
     for path in ("/v1/cred", "/v1/git"):
         if code.count("location = %s {" % path) != 2:
             errors.append("missing the %s -> %s/ redirect in both blocks" % (path, path))
-    if code.count(_BROKER) != 4:
-        errors.append("broker must appear exactly in the four data-plane locations")
+    for label, block in ((":80", plain), (":1443", tls)):
+        loc = _locations(block).get("/healthz")
+        if loc is None:
+            errors.append("%s block has no /healthz broker liveness location" % label)
+        elif "proxy_pass http://%s;" % _BROKER not in loc:
+            errors.append("%s /healthz must proxy unchanged to %s" % (label, _BROKER))
+    if code.count(_BROKER) != 6:
+        errors.append("broker must appear exactly in the data-plane + healthz locations")
     for bad in ("admin.sock", "cbt_", "master.key", "/v1/lease/bootstrap", "location /admin"):
         if bad in code:
             errors.append("canonical file mentions admin/secret marker %r" % bad)
@@ -233,6 +239,8 @@ class CredIngressConfigTest(unittest.TestCase):
             ("503 not 429", "        limit_req_status 429;", ""),
             ("strip prefix", "proxy_pass http://127.0.0.1:18996;",
              "proxy_pass http://127.0.0.1:18996/;"),
+            ("missing root healthz", "    location = /healthz {",
+             "    location = /healthz-old {"),
         )
         for label, old, new in mutations:
             with self.subTest(mutation=label):

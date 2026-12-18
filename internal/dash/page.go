@@ -1275,7 +1275,7 @@ body.modal-open .content{overflow:hidden}
           <div class="panel-body" id="relayGroups"></div>
         </div>
       </section>
-      <section class="view" id="queue"><div id="qbox"></div></section>
+      <section class="view" id="queue"><div id="qbox"></div><div id="ledgerbox"></div></section>
       <section class="view" id="sessions" hidden>
         <div class="section-bar"><h2>会话生命周期</h2><span id="sesssub"></span></div>
         <div class="fail-toolbar" style="margin-top:12px">
@@ -1584,7 +1584,7 @@ body.modal-open .content{overflow:hidden}
               <label>上游地址<input class="input" id="credUpstream" placeholder="https://api.openai.com 或 https://github.com"></label>
               <label>ops（逗号）<input class="input" id="credOps" placeholder="fetch,push / POST / chat"></label>
               <label>repos / hosts<input class="input" id="credScope" placeholder="owner/repo* 或 api.openai.com/v1"></label>
-              <label>refs（git）<input class="input" id="credRefs" placeholder="refs/heads/fix/*, refs/heads/feat/*, refs/heads/investigate/*"></label>
+              <label>refs（git）<input class="input" id="credRefs" placeholder="refs/heads/fix/*, refs/heads/feat/*"></label>
               <label>models（ai，必填）<input class="input" id="credModels" placeholder="gpt-4o* 或 *"></label>
               <label>过期<input class="input" id="credExpires" placeholder="90d 或 2027-03-01T00:00:00Z"></label>
               <label>轮换提醒（天）<input class="input" id="credRotateDays" placeholder="90"></label>
@@ -2230,6 +2230,45 @@ body.modal-open .content{overflow:hidden}
       '</div></section>';
   }
 
+  function laneLedgerPanel(v){
+    if(!v) return '';
+    if(v.empty) return '<section class="panel"><header class="panel-head"><div><h2>Lane 账本</h2><p>实时状态 · 结算自动评估 · 只读</p></div><span class="badge badge-outline"><span class="dot"></span>空</span></header><div class="panel-body"><div class="empty-inline">暂无 lane 账本记录；bridge lane-ledger register/scan 后显示。</div></div></section>';
+    var counts=v.counts||{}, lanes=(v.lanes||[]).slice(0,10), evs=(v.evaluations||[]).slice(0,8);
+    var rows=lanes.map(function(x){
+      var tone=x.state==='settled'||x.state==='merged'||x.state==='deployed'?'success':(x.state==='blocked'||x.state==='abandoned'?'danger':(x.state==='stalled'?'warning':''));
+      var sub=esc(x.model||'—')+(x.task_class?' · '+esc(x.task_class):'')+(x.branch?' · '+esc(x.branch):'');
+      return '<li class="qrow">'+badge(x.state||'?','badge-'+(tone||'outline'),true)+
+        '<span class="cmd" title="'+esc(x.lane_id)+'">'+esc(x.lane_id)+'</span>'+
+        '<span class="pid" title="'+sub+'">'+sub+(x.heartbeat_live?' · live':'')+'</span></li>';
+    }).join('');
+    var evrows=evs.map(function(e){
+      var tone=e.verdict==='pass'?'success':(e.verdict==='warn'?'warning':'danger');
+      return '<li class="qrow">'+badge(e.verdict||'?','badge-'+tone,true)+
+        '<span class="when mono">'+esc(e.score)+'</span>'+
+        '<span class="cmd" title="'+esc(e.lane_id)+'">'+esc(e.lane_id)+'</span>'+
+        '<span class="pid" title="'+esc(e.conclusion||'')+'">'+esc(e.model||'—')+(e.failure_class&&e.failure_class!=='none'?' · '+esc(e.failure_class):'')+' · '+esc(e.conclusion||'')+'</span></li>';
+    }).join('');
+    return '<section class="panel"><header class="panel-head"><div><h2>Lane 账本</h2><p>统一 DB 真相源 · 心跳/结算/评估聚合 · 只读</p></div>'+
+      '<span class="badge '+(v.by_model&&v.by_model.length?'badge-success':'badge-outline')+'"><span class="dot"></span>'+(lanes.length+' lanes')+'</span></header>'+
+      '<div class="panel-body"><div class="qfacts">'+
+      '<div><span>运行中</span><strong>'+esc((counts.running||0)+(counts.dispatching||0))+'</strong></div>'+
+      '<div><span>已结算</span><strong>'+esc((counts.settled||0)+(counts.merged||0)+(counts.deployed||0))+'</strong></div>'+
+      '<div><span>停滞/阻塞</span><strong>'+esc((counts.stalled||0)+(counts.blocked||0))+'</strong></div>'+
+      '<div><span>评估</span><strong>'+esc(evs.length)+'</strong></div>'+
+      '</div>'+
+      (rows?'<ul class="qlist">'+rows+'</ul>':'<div class="empty-inline">暂无 lane</div>')+
+      (evrows?'<h3 style="margin:12px 0 4px;font-size:13px">最近评估</h3><ul class="qlist">'+evrows+'</ul>':'')+
+      '</div></section>';
+  }
+  async function loadLedger(){
+    var box=$('#ledgerbox'); if(!box) return;
+    try{
+      var r=await fetch('api/lane-ledger',{cache:'no-store'});
+      if(!r.ok) return;
+      var data=await r.json();
+      box.innerHTML=laneLedgerPanel(data);
+    }catch(e){}
+  }
   function laneQueuePanel(v){
     if(!v) return '';
     if(v.missing){
@@ -2909,6 +2948,7 @@ body.modal-open .content{overflow:hidden}
       fails=0;
       notice.hidden=true;
       render(st);
+      loadLedger();
       // 按当前滚动到的区块加载。页面是长滚动而非切 tab，不能用
       // querySelector(':not([hidden])')（那永远命中第一个可见区块）。
       // 日志由“自动刷新”开关控制，不再每 5s 无条件请求一次。

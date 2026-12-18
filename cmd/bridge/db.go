@@ -21,6 +21,8 @@ import (
 	"github.com/stickland1101/bridge/internal/lanequeue"
 	"github.com/stickland1101/bridge/internal/providerstatus"
 	"github.com/stickland1101/bridge/internal/relayctl"
+	"github.com/stickland1101/bridge/internal/sched"
+	"github.com/stickland1101/bridge/internal/sessionlog"
 	"github.com/stickland1101/bridge/internal/stateowner"
 )
 
@@ -29,6 +31,14 @@ func cmdDB(args []string) {
 	dbPath := fs.String("db", bridgedb.DefaultPath(), "统一 DB 文件")
 	socket := fs.String("socket", os.Getenv(stateowner.SocketEnv), "serve: 专用 Unix socket（父目录须为同 UID 私有目录）")
 	laneqPath := fs.String("laneq", lanequeue.DefaultPath(), "legacy lanequeue SQLite（只读）")
+	backendsPath := fs.String("backends", defaultConfigPath(), "import-dash: legacy backends.json（只读）")
+	leasesPath := fs.String("leases", "", "import-dash: legacy leases.json（只读；空=默认路径）")
+	colabLeasePath := fs.String("colab-lease", "", "import-dash/collect-dash: legacy colab-lease.json（只读；空=默认路径）")
+	kaggleLeasePath := fs.String("kaggle-lease", "", "import-dash/collect-dash: legacy kaggle-lease.json（只读；空=默认路径）")
+	modelScopeLeasePath := fs.String("modelscope-lease", "", "import-dash/collect-dash: legacy modelscope-lease.json（只读；空=默认路径）")
+	sessionsPath := fs.String("sessions", "", "import-dash/collect-dash: legacy session-events.jsonl（只读；空=默认路径）")
+	collectInterval := fs.Duration("interval", 10*time.Second, "collect-dash: 采集间隔")
+	collectOnce := fs.Bool("once", false, "collect-dash: 只采集一轮后退出")
 	statusPath := fs.String("relay-status", relayctl.DefaultStatusPath(), "legacy relay-status.json（只读）")
 	providerStatusDir := fs.String("provider-status-dir", "", "provider-status JSON 目录（只读；空=按 dash 默认目录发现）")
 	jsonOut := fs.Bool("json", false, "输出 JSON")
@@ -45,6 +55,7 @@ func cmdDB(args []string) {
 	pruneMaxAgeDays := fs.Int64("max-age-days", 0, "prune-cred-events/prune-events: 最大保留天数（0=默认 90 天 cred / 30 天 info events）")
 	pruneSevereAgeDays := fs.Int64("max-severe-age-days", 0, "prune-events: warn/error/critical 最大保留天数（0=默认 90 天）")
 	pruneMaxRows := fs.Int64("max-rows", 0, "prune-cred-events/prune-events: 最大保留行数（0=默认 1000000）")
+	canaryFile := fs.String("file", "", "deploy-canary-record: 结果 JSON 文件（<=64KiB）")
 
 	flagArgs, rest := splitFlags(args, "json", "dry-run")
 	fs.Parse(flagArgs)
@@ -76,6 +87,60 @@ func cmdDB(args []string) {
 		dbImportRelay(*dbPath, *statusPath, *jsonOut, *dryRun)
 	case "import-provider-status":
 		dbImportProviderStatus(*dbPath, *providerStatusDir, *jsonOut, *dryRun)
+	case "import-dash":
+		lp := *leasesPath
+		if lp == "" {
+			lp = sched.DefaultLeasesPath()
+		}
+		sp := *sessionsPath
+		if sp == "" {
+			sp = sessionlog.DefaultPath()
+		}
+		cp := *colabLeasePath
+		if cp == "" {
+			cp = sched.DefaultColabLeasePath()
+		}
+		kp := *kaggleLeasePath
+		if kp == "" {
+			kp = sched.DefaultKaggleLeasePath()
+		}
+		mp := *modelScopeLeasePath
+		if mp == "" {
+			mp = sched.DefaultModelScopeLeasePath()
+		}
+		dbImportDash(dashImportOptions{
+			dbPath: *dbPath, backendsPath: *backendsPath, leasesPath: lp,
+			colabLease: cp, kaggleLease: kp, modelScopeLease: mp,
+			sessionsPath: sp, laneqPath: *laneqPath,
+			jsonOut: *jsonOut, dryRun: *dryRun,
+		})
+	case "collect-dash":
+		lp := *leasesPath
+		if lp == "" {
+			lp = sched.DefaultLeasesPath()
+		}
+		cp := *colabLeasePath
+		if cp == "" {
+			cp = sched.DefaultColabLeasePath()
+		}
+		kp := *kaggleLeasePath
+		if kp == "" {
+			kp = sched.DefaultKaggleLeasePath()
+		}
+		mp := *modelScopeLeasePath
+		if mp == "" {
+			mp = sched.DefaultModelScopeLeasePath()
+		}
+		sp := *sessionsPath
+		if sp == "" {
+			sp = sessionlog.DefaultPath()
+		}
+		dbCollectDash(dashCollectCLIOptions{
+			dbPath: *dbPath, backendsPath: *backendsPath, leasesPath: lp,
+			colabLease: cp, kaggleLease: kp, modelScopeLease: mp,
+			sessionsPath: sp, interval: *collectInterval, once: *collectOnce,
+			jsonOut: *jsonOut,
+		})
 	case "cred-events":
 		dbCredEvents(*dbPath, *credLane, *credRepo, *credRef, *credDecision, *credCode, *credEntry, *credSinceMS, *credUntilMS, *credLimit, *jsonOut)
 	case "cred-denials":
@@ -84,6 +149,10 @@ func cmdDB(args []string) {
 		dbPruneCredEvents(*dbPath, *pruneMaxAgeDays, *pruneMaxRows, *dryRun, *jsonOut)
 	case "prune-events":
 		dbPruneEvents(*dbPath, *pruneMaxAgeDays, *pruneSevereAgeDays, *pruneMaxRows, *dryRun, *jsonOut)
+	case "deploy-canary-record":
+		dbDeployCanaryRecord(*socket, *dbPath, *canaryFile, *jsonOut)
+	case "deploy-canary-list":
+		dbDeployCanaryList(*socket, *dbPath, *credLimit, *jsonOut)
 	case "help", "-h", "--help":
 		dbUsage(os.Stdout)
 	default:
@@ -91,14 +160,14 @@ func cmdDB(args []string) {
 		dbUsage(os.Stderr)
 		os.Exit(2)
 	}
-	if len(rest) > 0 && sub != "health" && sub != "migrate" && sub != "import-laneq" && sub != "import-relay" && sub != "import-provider-status" && sub != "cred-events" && sub != "cred-denials" && sub != "prune-cred-events" && sub != "prune-events" {
+	if len(rest) > 0 && sub != "health" && sub != "migrate" && sub != "import-laneq" && sub != "import-relay" && sub != "import-provider-status" && sub != "import-dash" && sub != "collect-dash" && sub != "cred-events" && sub != "cred-denials" && sub != "prune-cred-events" && sub != "prune-events" && sub != "deploy-canary-record" && sub != "deploy-canary-list" {
 		fmt.Fprintf(os.Stderr, "db %s 不接受位置参数: %s\n", sub, strings.Join(rest, " "))
 		os.Exit(2)
 	}
 }
 
 func dbUsage(w io.Writer) {
-	fmt.Fprint(w, `用法: bridge db <serve|health|migrate|import-laneq|import-relay|import-provider-status|cred-events|cred-denials|prune-cred-events|prune-events> [flags]
+	fmt.Fprint(w, `用法: bridge db <serve|health|migrate|import-laneq|import-relay|import-provider-status|import-dash|collect-dash|cred-events|cred-denials|prune-cred-events|prune-events|deploy-canary-record|deploy-canary-list> [flags]
 
 serve                  [-db PATH] -socket PATH      前台运行单写者；v1 只接收 relay 状态镜像
 health                 [-db PATH] [-json]           SQLite 只读检查；不创建主 DB、不迁移
@@ -109,6 +178,14 @@ import-relay           [-db PATH] [-relay-status PATH] [-dry-run] [-json]
                        从 relay-status.json 导入 group 当前状态（JSON 仍是权威）
 import-provider-status [-db PATH] [-provider-status-dir DIR] [-dry-run] [-json]
                        从 provider-status JSON 目录回填当前状态/历史/事件（JSON 仍是权威）
+import-dash            [-db PATH] [-backends PATH] [-leases PATH] [-colab-lease PATH]
+                       [-kaggle-lease PATH] [-modelscope-lease PATH]
+                       [-sessions PATH] [-laneq PATH] [-dry-run] [-json]
+                       从 dash legacy JSON/JSONL/lanequeue 回填 components/leases/sessions/events/lane_queue 快照与观测水位（缺失文件跳过，不伪造已观测空集）
+collect-dash           [-db PATH] [-backends PATH] [-leases PATH] [-colab-lease PATH]
+                       [-kaggle-lease PATH] [-modelscope-lease PATH] [-sessions PATH]
+                       [-interval 10s] [-once] [-json]
+                       常驻/单轮采集 components/leases/sessions/events 入统一 DB（WAL；缺失文件=空态不报错，不伪造已观测空集）
 cred-events            [-db PATH] [-lane X] [-repo X] [-ref X] [-decision allow|deny] [-code X] [-entry X]
                        [-since-ms N] [-until-ms N] [-limit N] [-json]
                        只读查询 cred_events（缺失 DB=空态，不建库）
@@ -118,6 +195,10 @@ prune-cred-events      [-db PATH] [-max-age-days N] [-max-rows N] [-dry-run] [-j
                        双限保留清理：先删超龄（默认 90 天），再删超行数最旧行（默认 1000000 行）
 prune-events           [-db PATH] [-max-age-days N] [-max-severe-age-days N] [-max-rows N] [-dry-run] [-json]
                        通用 events 双限清理：debug/info 默认 30 天、warn/error/critical 默认 90 天，再删超行数最旧行
+deploy-canary-record   [-socket PATH] [-db PATH] -file PATH [-json]
+                       经 state-owner socket（未配置时 fslock 直接写）记录部署 canary：四项判定/回滚/告警
+deploy-canary-list     [-socket PATH] [-db PATH] [-limit N] [-json]
+                       查询部署 canary 结果（默认最新 20，最多 200）
 
 默认 DB: `+bridgedb.DefaultPath()+`
 phase 1 默认全部关闭：组件只在 BRIDGE_DB_ENABLE/BRIDGE_DB_DUAL_WRITE/BRIDGE_DB

@@ -144,11 +144,7 @@ func passiveGET(t *testing.T, h http.Handler, path string, status int, out any) 
 }
 
 func TestTwoPassiveDashboardsLeaveStateUntouched(t *testing.T) {
-	root, err := os.MkdirTemp("", "bridge-observe-") // short Unix socket path
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	root := testSocketDir(t, "bridge-observe-") // short Unix socket path
 	t.Setenv("BRIDGE_STATE_DIR", root)
 	t.Setenv("BRIDGE_AFFINITY", filepath.Join(root, "affinity.json"))
 	t.Setenv(bridgedb.ReadEnv, "relay,lane_queue")
@@ -196,6 +192,7 @@ func TestTwoPassiveDashboardsLeaveStateUntouched(t *testing.T) {
 		"relay-control.json": `{"version":1,"groups":{}}`,
 		"sessions.jsonl":     "",
 		"exec-queue.json":    `{"version":1,"updated":1,"waiters":[{"id":"old","pid":1,"enqueued_at":1}]}`,
+		"tasks.jsonl":        "{\"phase\":\"start\",\"trace\":\"old-task\",\"kind\":\"exec\",\"started_at\":1}\n{\"phase\":\"end\",\"trace\":\"old-task\",\"exit_code\":0,\"ended_at\":2}\n",
 		"history.jsonl":      "{\"name\":\"local\",\"ts\":1,\"mem\":30}\n",
 	} {
 		writeFile(t, p(name), body)
@@ -214,6 +211,7 @@ func TestTwoPassiveDashboardsLeaveStateUntouched(t *testing.T) {
 		LocalSys:        func() proto.SysInfo { return proto.SysInfo{OK: true, Name: "local"} },
 		RelayStatusPath: p("relay-status.json"), RelayControlPath: p("relay-control.json"),
 		BridgeDBSocket: p("state.sock"), BridgeDBPath: p("bridge.db"),
+		TasksPath: p("tasks.jsonl"), TasksN: 10,
 		ExecQueuePath: p("exec-queue.json"), LaneQueuePath: p("lane.db"),
 		SchedPolicyPath: policy, LeasesPath: leases, LeaseParamsPath: p("lease-params.json"),
 		DeviceStatePath: p("devices.json"), ExecutorsPath: p("executors.json"),
@@ -250,6 +248,9 @@ func TestTwoPassiveDashboardsLeaveStateUntouched(t *testing.T) {
 			passiveGET(t, h, "/api/state?full=1", 200, &full)
 			if full.Rev <= 0 || full.ExecQueueStatus != DataSourceStatusOK || len(full.ExecQueue) != 1 || full.ExecQueue[0].ID != "old" {
 				t.Fatalf("queue must retain the publisher's expired ticket: %+v", full.ExecQueue)
+			}
+			if full.TasksErr != "" || len(full.Tasks) != 1 || full.Tasks[0].Trace != "old-task" || full.Tasks[0].Phase != "end" {
+				t.Fatalf("task history changed or unreadable: err=%q tasks=%+v", full.TasksErr, full.Tasks)
 			}
 			if full.Sched == nil || full.Sched.LeasesStatus != DataSourceStatusOK || full.Sched.AffinitiesStatus != DataSourceStatusOK {
 				t.Fatalf("scheduler views not observed: %+v", full.Sched)
@@ -299,15 +300,11 @@ func TestTwoPassiveDashboardsLeaveStateUntouched(t *testing.T) {
 			}
 		}
 	}
-	t.Logf("measured %d refreshes and %d full/delta GETs: zero state-tree mutations across passive observers", 2*rounds, 4*rounds)
+	t.Logf("measured %d refreshes and %d full/delta GETs: zero state-tree mutations across passive observers (exec-queue + tasks log)", 2*rounds, 4*rounds)
 }
 
 func TestRelayPilotProvenanceAndDelta(t *testing.T) {
-	dir, err := os.MkdirTemp("", "bridge-relay-observe-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	dir := testSocketDir(t, "bridge-relay-observe-")
 	socket, legacy := filepath.Join(dir, "state.sock"), filepath.Join(dir, "status.json")
 	client, stop := startObserverOwner(t, socket, filepath.Join(dir, "bridge.db"))
 	c := New(loadRouter(t, ""), Config{BridgeDBSocket: socket, RelayStatusPath: legacy})

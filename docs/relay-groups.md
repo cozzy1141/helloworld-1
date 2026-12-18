@@ -5,7 +5,8 @@
 一个 **relay group** 由三样东西组成：
 
 1. 一条注册入口：`listen.relay`（执行端 `serve -connect` 连的端口）；
-2. 一套验签密钥：该 group 内所有策略共用同一个 `token_file`；
+2. 验签密钥：`-policy-dir` 模式下每台设备可用自己的 `token_file`（relay 按
+   注册名取密钥）；静态 `-backend` 模式仍共用一套 token；
 3. 一组后端：每个执行端一个 `listen.backend` 端口。
 
 一个 `bridge` 进程可以同时托管多个 group。group 之间不共享 token、allowed
@@ -163,12 +164,14 @@ bridge executor check
 
 ## 7. 边界与已知限制
 
-- **group 集合在进程启动时确定**：新增一个 `listen.relay` 端口需要重启合并
-  进程；同一端口内新增/删除执行端仍然热加载。
+- **group 集合热加载**：策略目录新增 `listen.relay` 端口时，运行中的 relay
+  会在下一轮 reconcile 补建 group（坏/半写策略保持现有 group）；同一端口内
+  新增/删除执行端与轮换 token 继续热加载。
 - **单进程共享生死**：一个 Go runtime fatal/OOM 会同时影响所有 group。需要
   最强故障隔离时，仍应一个 group 一个进程。
-- **同一个 group 内仍然是一套 token**：per-backend token 没有实现；不同
-  token 必须属于不同 group（不同 `listen.relay`）。
+- **同组每设备一把钥匙**：`-policy-dir` 模式下同一 group 允许不同
+  `token_file`，relay 按注册名查对应策略取密钥；静态 `-backend` 模式仍只有
+  一套 token。
 - **静态 `bridge relay -backend ...` 模式不接入面板控制**：该路径保持原样；
   面板控制只覆盖 `bridge executor relay`（策略驱动）的 group。
 - 控制文件损坏时 relay 在启动阶段按“全部启用”启动并记日志；运行期损坏则

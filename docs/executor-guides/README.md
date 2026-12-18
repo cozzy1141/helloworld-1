@@ -29,6 +29,7 @@ workspace 里的计划草稿或任务书全文。
 | `README.md` | 本说明：可见性边界、写作规则、bundle 消费方式 |
 | `execution-path-template.md` | 新执行路径指南的模板（复制后填写） |
 | `wip-checkpoint-template.md` | 修改类任务书模板：≤15min checkpoint 推 WIP 分支/等价持久化 + 迁移恢复步骤（校验见 `scripts/validate-wip-checkpoint-template.py`） |
+| `live-shape-gate-template.md` | 现网形态门调研/任务书模板：假设表、不变式、现网原文包、调用方环境/失败模式/迁移序三表、FAIL_TO_PASS/PASS_TO_PASS、冒烟与结算（校验见 `scripts/validate-live-shape-gate-template.py`） |
 | `executor-docs-on-lease.md` | 示例：lane 在租约上读取/打包本目录 |
 
 文件名遵循 `executor-<主题>.md`；模板本身固定叫
@@ -50,6 +51,9 @@ workspace 里的计划草稿或任务书全文。
    回滚/上报路径。
 6. **不写秘密**：token、cookie、私钥、个人邮箱、内网 IP、未去敏日志一律不
    进本目录。示例用 `<placeholder>` 或环境变量名。
+7. **现网形态门先有证据**：调研/修改任务书必须用
+   `live-shape-gate-template.md`，填齐假设表、不变式、现网原文包清单、调用方环境/
+   失败模式/迁移序三表与 FAIL_TO_PASS/PASS_TO_PASS，并在派发前跑校验脚本。
 
 ## 租约上怎么读
 
@@ -79,6 +83,7 @@ executor-docs-stage/
 └── docs/executor-guides/
     ├── README.md
     ├── execution-path-template.md
+    ├── live-shape-gate-template.md
     ├── wip-checkpoint-template.md
     └── executor-docs-on-lease.md
 ```

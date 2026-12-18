@@ -70,6 +70,12 @@ ck() { # 名称 实际 期望
   if [ "$2" = "$3" ]; then echo "  ok   $1"; PASS=$((PASS+1));
   else echo "  FAIL $1  期望[$3] 实际[$2]"; FAIL=$((FAIL+1)); fi
 }
+# bridge 在执行失败/选路时会把结构化诊断（DISPATCH-DECISION/EXEC-END）写到
+# stderr；它们不是被执行的用户命令输出，精确比对命令 stdout/stderr 前先按
+# 稳定前缀剥离，保留诊断能力本身（下方单独断言诊断行仍可见）。
+strip_exec_diag() {
+  printf '%s\n' "$1" | grep -vE '^\[bridge\] (DISPATCH-DECISION|EXEC-END)( |$)'
+}
 ckin() { # 名称 实际 子串
   case "$2" in *"$3"*) echo "  ok   $1"; PASS=$((PASS+1));;
   *) echo "  FAIL $1  期望包含[$3] 实际[$2]"; FAIL=$((FAIL+1));; esac
@@ -83,9 +89,11 @@ echo "[1] 健康检查"
 ckin "health ok" "$(curl -s "http://127.0.0.1:$BACKEND_PORT/v1/health")" '"ok":true'
 
 echo "[2] exec 基础 / 流分离 / 退出码"
-ck "echo" "$("$BIN" exec -cwd "$SRV_ROOT" -- echo hello 2>&1)" "hello"
+EXEC_ECHO=$("$BIN" exec -cwd "$SRV_ROOT" -- echo hello 2>&1)
+ckin "决策诊断仍输出" "$EXEC_ECHO" "[bridge] DISPATCH-DECISION "
+ck "echo" "$(strip_exec_diag "$EXEC_ECHO")" "hello"
 ck "stdout" "$("$BIN" exec -cwd "$SRV_ROOT" -- sh -c 'echo O; echo E 1>&2' 2>/dev/null)" "O"
-ck "stderr" "$("$BIN" exec -cwd "$SRV_ROOT" -- sh -c 'echo O; echo E 1>&2' 2>&1 1>/dev/null)" "E"
+ck "stderr" "$(strip_exec_diag "$("$BIN" exec -cwd "$SRV_ROOT" -- sh -c 'echo O; echo E 1>&2' 2>&1 1>/dev/null)")" "E"
 "$BIN" exec -cwd "$SRV_ROOT" -- sh -c 'exit 42' >/dev/null 2>&1; ck "exit=42" "$?" "42"
 ckin "任务历史 start" "$(cat "$BRIDGE_TASKS" 2>/dev/null)" '"phase":"start"'
 ckin "任务历史 end" "$(cat "$BRIDGE_TASKS" 2>/dev/null)" '"phase":"end"'

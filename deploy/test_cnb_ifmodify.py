@@ -4,6 +4,10 @@
 The pipeline uses ifModify on main push / PR docker jobs. A path used by a job
 must be covered, and pure documentation commits must not silently skip the main
 push verification (see CNB-CRED-BROKER-0848).
+
+P0 build optimization: windows-exe-main-push is intentionally scoped to
+Windows-specific inputs only so ordinary cmd/internal changes stay on the
+docker main path; the full Windows build can still be triggered manually.
 """
 import pathlib
 import re
@@ -45,11 +49,29 @@ class CNBIfModifyTest(unittest.TestCase):
                          "docs/**", "reports/**", "go.mod", "go.sum", ".cnb.yml"):
                 self.assertIn(want, paths, "%s misses %s" % (name, want))
 
-    def test_windows_job_covers_scripts_and_docs(self):
+    def test_windows_job_is_scoped_to_windows_inputs(self):
         paths = if_modify(job_block(self.text, "windows-exe-main-push"))
-        for want in ("cmd/**", "internal/**", "deploy/windows/**", "scripts/**",
-                     "docs/**", "reports/**", "go.mod", "go.sum", ".cnb.yml"):
+        for want in (
+            "cmd/bridge/defaults_windows.go",
+            "internal/credtools/watchlock_windows.go",
+            "internal/dash/owner_windows.go",
+            "internal/fsinfo/fsinfo_windows.go",
+            "internal/fslock/fslock_windows.go",
+            "internal/procutil/procutil_windows.go",
+            "internal/selfuninstall/cleanup_windows.go",
+            "internal/server/command_windows.go",
+            "internal/server/paths_windows.go",
+            "internal/server/procowner_windows.go",
+            "internal/sysprobe/mem_windows.go",
+            "deploy/windows/**",
+            "scripts/build-windows.sh",
+            "docs/windows-serve.md",
+        ):
             self.assertIn(want, paths, "windows misses %s" % want)
+        for broad in ("cmd/**", "internal/**", "scripts/**", "docs/**",
+                      "reports/**", "go.mod", "go.sum", ".cnb.yml"):
+            self.assertNotIn(broad, paths,
+                             "windows job must stay off the broad path %s" % broad)
 
 
 if __name__ == "__main__":

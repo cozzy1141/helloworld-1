@@ -138,3 +138,43 @@ func TestExpiredDeadlineReaped(t *testing.T) {
 		t.Fatalf("Head should reap; total=%d err=%v", total, err)
 	}
 }
+
+func TestHeadUnchangedIsZeroWrite(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "queue.json")
+	q := Open(path)
+	if _, err := q.Enqueue(Ticket{ID: "a", PID: os.Getpid(), StartTicks: SelfStartTicks()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path + ".lock"); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stBefore, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 20; i++ {
+		head, pos, total, err := q.Head("a")
+		if err != nil || !head || pos != 0 || total != 1 {
+			t.Fatalf("Head: head=%v pos=%d total=%d err=%v", head, pos, total, err)
+		}
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stAfter, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(before) != string(after) || !stBefore.ModTime().Equal(stAfter.ModTime()) {
+		t.Fatalf("Head rewrote unchanged queue: bytesEqual=%v mtimeBefore=%v mtimeAfter=%v",
+			string(before) == string(after), stBefore.ModTime(), stAfter.ModTime())
+	}
+	if _, err := os.Stat(path + ".lock"); !os.IsNotExist(err) {
+		t.Fatalf("read-only Head created lock sidecar: err=%v", err)
+	}
+}

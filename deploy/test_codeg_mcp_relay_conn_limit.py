@@ -240,6 +240,53 @@ class AdmitConnectionTest(unittest.TestCase):
         self.assertIn("limit=24", lines[0])
         self.assertIn("thread_budget=49", lines[0])
 
+    def test_default_64_admitted_65th_rejected_and_disconnect_readmits(self):
+        """默认上限 64 的连接口径边界：64 准入 / 65 拒绝 / 断开后回收再准入。"""
+        m.METRICS.reset()
+        lines = []
+        orig_log = m.log
+        m.log = lines.append
+        lim = m.ConnLimiter(m.DEFAULT_MAX_CONN)
+        socks = []
+        tokens = []
+        try:
+            for i in range(64):
+                srv, cli = socket.socketpair()
+                socks.append((srv, cli))
+                tok = m.admit_connection(lim, ("127.0.0.1", 52000 + i), srv)
+                self.assertIsNotNone(tok, "第 %d 条连接不得被拒" % (i + 1))
+                tokens.append(tok)
+            srv65, cli65 = socket.socketpair()
+            socks.append((srv65, cli65))
+            self.assertIsNone(m.admit_connection(lim, ("127.0.0.1", 52999), srv65))
+            cli65.settimeout(2)
+            self.assertEqual(cli65.recv(16), b"", "第 65 条被拒连接必须关闭")
+            self.assertEqual(lim.snapshot(), (64, 64))
+            # 断开一条 -> 槽位立即回收 -> 下一条可准入，且仍保持 64 上限。
+            self.assertTrue(lim.release(tokens.pop(0)))
+            srv66, cli66 = socket.socketpair()
+            socks.append((srv66, cli66))
+            replacement = m.admit_connection(lim, ("127.0.0.1", 53000), srv66)
+            self.assertIsNotNone(replacement, "断开回收后新连接应可准入")
+            tokens.append(replacement)
+            self.assertEqual(lim.snapshot(), (64, 64))
+            srv67, cli67 = socket.socketpair()
+            socks.append((srv67, cli67))
+            self.assertIsNone(m.admit_connection(lim, ("127.0.0.1", 53001), srv67))
+        finally:
+            m.log = orig_log
+            for srv, cli in socks:
+                srv.close()
+                cli.close()
+            for t in tokens:
+                lim.release(t)
+        self.assertEqual(lim.snapshot(), (0, 64))
+        self.assertEqual(len(lines), 1)
+        self.assertIn("too many connections", lines[0])
+        self.assertIn("active=64", lines[0])
+        self.assertIn("peak=64", lines[0])
+        self.assertIn("limit=64", lines[0])
+
     def test_admission_counts_connections_not_unrelated_threads(self):
         """起 40 个无关线程后仍恰好准入 24 条：准入不得看 active_count()。"""
         lim = m.ConnLimiter(24)
@@ -346,6 +393,67 @@ class HandleRecycleTest(_HandleFixture):
             self.assertTrue(self._wait_threads_back(baseline))
         finally:
             cli.close()
+
+    def test_pump_thread_start_failure_releases_slot(self):
+        """回收边界：pump 线程启动失败也不得漏槽或让 finally 抛错跳过 release。"""
+        baseline = threading.active_count()
+        real_thread = threading.Thread
+        real_popen = subprocess.Popen
+        saved_lazy = m.LAZY_SPAWN
+        lines = []
+        errors = []
+        orig_log = m.log
+
+        def popen_no_cwd(*a, **kw):
+            kw.pop("cwd", None)
+            return real_popen(*a, **kw)
+
+        class FailingThread:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def start(self):
+                raise RuntimeError("fixture: thread budget exhausted")
+
+            def join(self, timeout=None):
+                raise RuntimeError("cannot join thread before it is started")
+
+        cli, srv = socket.socketpair()
+        lim = m.ConnLimiter(1)
+        tok = lim.acquire()
+        self.assertIsNotNone(tok)
+        try:
+            m.LAZY_SPAWN = False
+            m.log = lines.append
+            subprocess.Popen = popen_no_cwd
+            threading.Thread = FailingThread
+            cli.sendall(json.dumps({"secret": SECRET, "args": VALID_ARGS}).encode() +
+                        b"\nhello\n")
+
+            def target():
+                try:
+                    m.handle(srv, ("127.0.0.1", 56001), self.errlog, lim, tok)
+                except BaseException as exc:
+                    errors.append(exc)
+
+            th = real_thread(target=target, daemon=True)
+            th.start()
+            th.join(5)
+            self.assertFalse(th.is_alive(), "pump 线程启动失败后 handle 必须退出")
+            self.assertEqual(errors, [], "清理路径不得因未启动线程 join 抛错")
+            self.assertEqual(lim.snapshot(), (0, 1),
+                             "pump 线程启动失败也必须回收槽位")
+            self.assertEqual(lim.stats()["released_total"], 1)
+            self.assertTrue(self._wait_threads_back(baseline))
+        finally:
+            threading.Thread = real_thread
+            subprocess.Popen = real_popen
+            m.LAZY_SPAWN = saved_lazy
+            m.log = orig_log
+            cli.close()
+            srv.close()
+            lim.release(tok)
+        self.assertTrue(any("reclaim" in line for line in lines))
 
     def test_child_exit_client_stays_open_releases_slot_and_pump(self):
         """泄漏核心场景：child 回一行后退出，client 不断开也不再发数据。
