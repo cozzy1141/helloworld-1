@@ -4005,6 +4005,9 @@ func (r *acpRunner) handleSessionResult(c *client.Client, res sessionclient.Resu
 	if res.Exited {
 		errCode := strings.TrimSpace(res.ErrorCode)
 		if res.Code != 0 {
+			if errCode == "" {
+				errCode = sessionclient.ClassifyExitError(res.Code, r.stderrTailText()+"\n"+res.StderrTail+"\n"+res.Reason)
+			}
 			errCode = normalizeFailureCode(res.Code, errCode, r.rec.Backend)
 		} else {
 			errCode = "-"

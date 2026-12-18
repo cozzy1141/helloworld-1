@@ -83,8 +83,8 @@ func TestEndAttemptAndSessionFailureAlwaysCarryErrorCode(t *testing.T) {
 	r, tasks := testRunner(t, nil)
 	r.endAttempt(3, "boom", "")
 	recs := readTaskPhases(t, tasks)
-	if recs[1]["error_code"] != remoteFailureFallback {
-		t.Fatalf("空码失败落账应收敛为 %s: %+v", remoteFailureFallback, recs[1])
+	if code := toStr(recs[1]["error_code"]); code == "" || code == "-" {
+		t.Fatalf("空码失败落账应收敛为非空稳定码: %+v", recs[1])
 	}
 
 	// 会话异常退出但 Result 未带分类码：任务记录与决策日志都不能空码。
@@ -94,12 +94,13 @@ func TestEndAttemptAndSessionFailureAlwaysCarryErrorCode(t *testing.T) {
 		t.Fatalf("action/code = %v/%d, want stepExit/9", s.action, s.code)
 	}
 	recs2 := readTaskPhases(t, tasks2)
-	if recs2[1]["error_code"] != remoteFailureFallback {
-		t.Fatalf("异常退出记录应带 %s: %+v", remoteFailureFallback, recs2[1])
+	code2 := toStr(recs2[1]["error_code"])
+	if code2 == "" || code2 == "-" {
+		t.Fatalf("异常退出记录应带非空稳定码: %+v", recs2[1])
 	}
 	raw2 := readDecisionLog(t, tasks2)
-	if !strings.Contains(raw2, "outcome=exit") || !strings.Contains(raw2, "error_code="+remoteFailureFallback) {
-		t.Fatalf("异常退出决策应带码: %s", raw2)
+	if !strings.Contains(raw2, "outcome=exit") || !strings.Contains(raw2, "error_code="+code2) {
+		t.Fatalf("异常退出决策应带与任务记录一致的码 %s: %s", code2, raw2)
 	}
 	assertDecisionFailureCodes(t, raw2)
 }
