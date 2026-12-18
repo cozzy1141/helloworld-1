@@ -780,6 +780,7 @@ func (r *acpRunner) prepareMigrationLease(ctx context.Context, target preflight.
 	}
 	if newHandle != nil {
 		r.credDispatch.replace(newHandle, r.credDispatch.logf, r.cfg.trace)
+		r.armDispatchRepoProbe(newHandle, target.Backend.Name)
 	}
 	return c, argv, envPath, nil
 }
@@ -1055,6 +1056,10 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 			}
 		}
 		cleanupEnvFile(c, envPath)
+		if pf := r.takeRepoProbeFailure(); pf != nil {
+			s := r.repoProbeBlockedResult(pf, tgtName)
+			return mres, mc, target, &s
+		}
 
 		if att.ok {
 			// session/load 真的成功了：会话已在新租约上重建，这才是 resumed。
@@ -1469,6 +1474,13 @@ func (r *acpRunner) takeoverLease(c *client.Client, argv []string, envPath, back
 		// 投递回执在 runTakeover 收到 session/load result 的当下确认，
 		// 不等整个会话结束；att.cursorGap 由 Takeover 闭包写回。
 		mres, mc, att := r.runMigratedSession(r.ctx, c, argv, envPath, backend, in, resume, clampTimeout(budget, loadDeadline), p)
+		if r.hasRepoProbeFailure() {
+			att.ok = false
+			if att.err == nil {
+				att.err = fmt.Errorf("%s: repo probe failed", credRepoProbeBlockedCode)
+			}
+			return mres, mc, att
+		}
 		if att.cursorGap {
 			r.migrateEvent("cursor-gap", "", backend, time.Since(began), shortErr(att.err), true)
 		}
@@ -1477,6 +1489,9 @@ func (r *acpRunner) takeoverLease(c *client.Client, argv []string, envPath, back
 
 	// 1) 首次 session/load（用全部预算，但不能超过 loadTimeout）。
 	mres, mc, att := attempt(cfg.loadTimeout, proof)
+	if r.hasRepoProbeFailure() {
+		return att, mres, mc
+	}
 	if att.ok {
 		return att, mres, mc
 	}
@@ -1496,6 +1511,9 @@ func (r *acpRunner) takeoverLease(c *client.Client, argv []string, envPath, back
 		}
 		proof = refreshed
 		mres, mc, att = attempt(cfg.loadRetryTimeout, proof)
+		if r.hasRepoProbeFailure() {
+			return att, mres, mc
+		}
 		if att.ok || att.cursorGap {
 			return att, mres, mc
 		}
@@ -1510,6 +1528,9 @@ func (r *acpRunner) takeoverLease(c *client.Client, argv []string, envPath, back
 		r.logf("MIGRATE-TAKEOVER-RETRY trace=%s to=%s reason=%s", r.cfg.trace, backend, shortErr(att.err))
 		r.migrateEvent("takeover-retry", "", backend, time.Since(began), "retry: "+shortErr(att.err), false)
 		mres, mc, att = attempt(cfg.loadRetryTimeout, proof)
+		if r.hasRepoProbeFailure() {
+			return att, mres, mc
+		}
 		if att.ok || att.cursorGap {
 			return att, mres, mc
 		}
@@ -1663,6 +1684,9 @@ func (r *acpRunner) runMigratedSession(ctx context.Context, c *client.Client, ar
 		},
 		OnResume: func() { r.onResume("migrated") },
 		OnWelcome: func(wel proto.Welcome) {
+			// After the replacement session spawns, probe the newly bound repo
+			// with the replacement capability before forwarding any prompt.
+			r.verifyDispatchRepoAccess(ctx, backend)
 			// ROOTFIX-L3FIX2：迁移后新租约绑定成功，交还本次改选的预留。
 			r.inflight.releaseAll()
 			r.dispatchMu.Lock()

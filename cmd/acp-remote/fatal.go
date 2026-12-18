@@ -52,6 +52,26 @@ func (r *acpRunner) surfaceFatalRecoverable(code, backend, detail string, recove
 	if code == "" {
 		code = "remote_session_failed"
 	}
+	stopReason := ""
+	if recoverable {
+		stopReason = code + "_recoverable"
+	}
+	r.surfaceFatalFrame(code, backend, detail, recoverable, stopReason)
+}
+
+// surfaceFatalBlocked surfaces a structured permanent blocked terminal (e.g.
+// dispatch repo probe failure) with stop_reason=<code>_blocked.
+func (r *acpRunner) surfaceFatalBlocked(code, backend, detail string) {
+	if code == "" {
+		code = "no_alternative_lease"
+	}
+	r.surfaceFatalFrame(code, backend, detail, false, code+"_blocked")
+}
+
+func (r *acpRunner) surfaceFatalFrame(code, backend, detail string, recoverable bool, stopReason string) {
+	if code == "" {
+		code = "remote_session_failed"
+	}
 	text := redactSecrets(fmt.Sprintf("会话中断 (error_code=%s backend=%s trace=%s): %s", code, backend, r.cfg.trace, detail))
 	r.promptMu.Lock()
 	id, sid := r.pendingPrompt, r.pendingPromptSID
@@ -67,8 +87,8 @@ func (r *acpRunner) surfaceFatalRecoverable(code, backend, detail string, recove
 		"error_code":  code,
 		"recoverable": recoverable,
 	}
-	if recoverable {
-		data["stop_reason"] = code + "_recoverable"
+	if stopReason != "" {
+		data["stop_reason"] = stopReason
 	}
 	errorFrame := func(reqID json.RawMessage) {
 		frame, _ := json.Marshal(map[string]any{
