@@ -11,8 +11,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"fmt"
 	"io"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,6 +24,7 @@ import (
 
 	"github.com/stickland1101/bridge/internal/archive"
 	"github.com/stickland1101/bridge/internal/client"
+	"github.com/stickland1101/bridge/internal/server"
 )
 
 var _ isoGitSource = (*client.Client)(nil)
@@ -179,5 +182,129 @@ func TestIsolationDiscoveryCoversPlainWorkRepoDirs(t *testing.T) {
 	}
 	if len(src.execs) == 0 || !strings.Contains(src.execs[0], "/work/*;") {
 		t.Fatalf("discovery script must scan /work/* (including /work/okx): %q", src.execs)
+	}
+}
+
+// discoveryOverrideClient 用真实 *client.Client 走完整 HTTP 端点（GET include_git、
+// PUT 解包、Exec 探针），只拦截发现脚本输出以固定测试目录。
+type discoveryOverrideClient struct {
+	*client.Client
+	discoveryOut string
+}
+
+func (s *discoveryOverrideClient) Exec(ctx context.Context, r client.ExecReq, onEvent func(client.Event)) (int, error) {
+	joined := strings.Join(r.Argv, " ")
+	if strings.Contains(joined, "printf 'DIR") {
+		if onEvent != nil {
+			onEvent(client.Event{D: s.discoveryOut})
+		}
+		return 0, nil
+	}
+	return s.Client.Exec(ctx, r, onEvent)
+}
+
+// TestLiveShapeClonePreservedThroughRealServerClient 是现网关键路径冒烟：
+// 真实 server.New HTTP Handler + 真实 client.Client 完成收获/恢复，真实 git
+// 验证干净 clone 的分支与提交跨迁移保留。
+func TestLiveShapeClonePreservedThroughRealServerClient(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git 不可用")
+	}
+	root := t.TempDir()
+	const token = "0123456789abcdef0123456789abcdef"
+	srv := httptest.NewServer(server.New(server.Config{
+		Name: "smoke", Token: token, AllowedRoots: []string{root, "/tmp"}, MaxJobs: 4, MaxOutput: 1 << 20,
+	}).Handler())
+	defer srv.Close()
+	c := client.New(client.Backend{Name: "smoke", URL: srv.URL, Token: token})
+
+	runGit := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t",
+			"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git -C %s %v: %v\n%s", dir, args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	origin := filepath.Join(root, "origin")
+	if err := os.MkdirAll(origin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(origin, "init", "-q")
+	if err := os.WriteFile(filepath.Join(origin, "base.txt"), []byte("base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(origin, "add", "-A")
+	runGit(origin, "commit", "-q", "-m", "base")
+	cloneDir := filepath.Join(root, "okx")
+	if out, err := exec.Command("git", "clone", "-q", origin, cloneDir).CombinedOutput(); err != nil {
+		t.Fatalf("clone: %v\n%s", err, out)
+	}
+	runGit(cloneDir, "checkout", "-q", "-b", "fix/okx-smoke")
+	if err := os.WriteFile(filepath.Join(cloneDir, "smoke.txt"), []byte("smoke\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(cloneDir, "add", "-A")
+	runGit(cloneDir, "commit", "-q", "-m", "smoke")
+	wantHead := runGit(cloneDir, "rev-parse", "HEAD")
+
+	src := &discoveryOverrideClient{Client: c, discoveryOut: fmt.Sprintf("DIR\t%s\t%d\t%d\n", cloneDir, time.Now().Unix(), 4096)}
+	h := harvestIsolation(context.Background(), src, "real-smoke", nil, time.Now().Add(-time.Minute))
+	defer h.cleanup()
+	if h.Unreachable || len(h.Dirs) != 1 || h.Dirs[0].Spool == "" {
+		t.Fatalf("real smoke harvest failed: unreachable=%v err=%v dirs=%+v warnings=%v", h.Unreachable, h.Err, h.Dirs, h.warnings())
+	}
+	if err := os.RemoveAll(cloneDir); err != nil {
+		t.Fatal(err)
+	}
+	res, err := restoreIsolationWork(context.Background(), c, h, "real-smoke")
+	if err != nil {
+		t.Fatalf("real smoke restore: %v warnings=%v", err, res.Warnings)
+	}
+	if len(res.Restored) != 1 || len(res.Warnings) != 0 {
+		t.Fatalf("real smoke restore result: %+v", res)
+	}
+	if got := runGit(cloneDir, "rev-parse", "HEAD"); got != wantHead {
+		t.Fatalf("real smoke HEAD=%s want %s", got, wantHead)
+	}
+	if got := runGit(cloneDir, "rev-parse", "--abbrev-ref", "HEAD"); got != "fix/okx-smoke" {
+		t.Fatalf("real smoke branch=%s", got)
+	}
+	if got := runGit(cloneDir, "status", "--porcelain"); got != "" {
+		t.Fatalf("real smoke status=%q", got)
+	}
+}
+
+type b64ExecSource struct {
+	payload string
+	raw     bool
+}
+
+func (s *b64ExecSource) Exec(_ context.Context, _ client.ExecReq, onEvent func(client.Event)) (int, error) {
+	if onEvent != nil {
+		d := s.payload
+		if !s.raw {
+			d = base64.StdEncoding.EncodeToString([]byte(s.payload))
+		}
+		onEvent(client.Event{D: d})
+	}
+	return 0, nil
+}
+
+// 真实执行端事件协议 D 是 base64；isoExec 必须解码后交给发现/仓库分段解析。
+func TestIsoExecDecodesRealProtocolBase64(t *testing.T) {
+	payload := "DIR\t/work/okx\t1700000000\t4096\n"
+	out, code, err := isoExec(context.Background(), &b64ExecSource{payload: payload}, []string{"/bin/sh", "-c", "true"}, "/tmp", 5)
+	if err != nil || code != 0 || out != payload {
+		t.Fatalf("base64 protocol output mismatch: out=%q code=%d err=%v", out, code, err)
+	}
+	// 旧测试替身直接回明文时仍兼容回退。
+	out, code, err = isoExec(context.Background(), &b64ExecSource{payload: payload, raw: true}, []string{"/bin/sh", "-c", "true"}, "/tmp", 5)
+	if err != nil || code != 0 || out != payload {
+		t.Fatalf("raw test fallback mismatch: out=%q code=%d err=%v", out, code, err)
 	}
 }

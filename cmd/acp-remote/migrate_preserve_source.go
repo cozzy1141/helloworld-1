@@ -40,6 +40,7 @@ package main
 // 零事件、resume prompt 零追加，和未引入本文件时行为一致。
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -50,6 +51,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stickland1101/bridge/internal/client"
 )
@@ -84,10 +86,30 @@ type isoTarget interface {
 	PutTar(ctx context.Context, dest string, r io.Reader) error
 }
 
+// isoEventText 还原 Exec 事件里的 stdout：真实执行端按协议把 Event.D 编成
+// base64（client.Event.Bytes 解码），旧实现直接拼 ev.D 导致真实链路上发现/
+// 仓库分段输出全是 base64，解析永远为空、隔离目录被静默跳过。这里优先按
+// 协议解码；测试替身直接塞明文的场景在解码失败/非文本时回退原文。
+func isoEventText(d string) string {
+	if dec, err := base64.StdEncoding.DecodeString(d); err == nil && utf8.Valid(dec) {
+		printable := true
+		for _, b := range dec {
+			if b < 0x09 || (b > 0x0d && b < 0x20) {
+				printable = false
+				break
+			}
+		}
+		if printable {
+			return string(dec)
+		}
+	}
+	return d
+}
+
 func isoExec(ctx context.Context, c isoExecer, argv []string, cwd string, timeoutS int) (string, int, error) {
 	var out strings.Builder
 	code, err := c.Exec(ctx, client.ExecReq{Argv: argv, Cwd: cwd, TimeoutS: timeoutS},
-		func(ev client.Event) { out.WriteString(ev.D) })
+		func(ev client.Event) { out.WriteString(isoEventText(ev.D)) })
 	return out.String(), code, err
 }
 
