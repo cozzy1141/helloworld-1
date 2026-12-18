@@ -497,6 +497,15 @@ func laneqServe(dbPath, ledgerPath string, maxDepth, maxBacktestDepth, maxAttemp
 	inboxRoot, inboxWatermark string, inboxDebounce time.Duration,
 	settleEnabled bool, settleCfg lanequeue.SettleConfig) {
 	logf := laneqLogf(quiet)
+	// Fail closed before touching SQLite: a rejected dispatch endpoint must
+	// not create the DB/WAL/lock files as a side effect.
+	disp := lanequeue.NewHTTPDispatcher(lanequeue.HTTPConfig{
+		URL: dispatchURL, TokenEnv: tokenEnv, Timeout: dispatchTimeout,
+	})
+	if err := disp.Check(); err != nil {
+		fmt.Fprintf(os.Stderr, "bridge laneq serve: 拒绝启动（fail-closed）: %v\n", err)
+		os.Exit(2)
+	}
 	store, err := lanequeue.Open(lanequeue.Options{
 		Path: dbPath, MaxDepth: maxDepth, MaxBacktestDepth: maxBacktestDepth,
 		LedgerPath: ledgerPath, EnvPolicy: envsep.PolicyFromEnv(),
@@ -527,14 +536,6 @@ func laneqServe(dbPath, ledgerPath string, maxDepth, maxBacktestDepth, maxAttemp
 	}
 	defer fslock.Unlock(lockFile)
 
-	disp := lanequeue.NewHTTPDispatcher(lanequeue.HTTPConfig{
-		URL: dispatchURL, TokenEnv: tokenEnv, Timeout: dispatchTimeout,
-	})
-	if err := disp.Check(); err != nil {
-		// Fail closed before any ticket is claimed.
-		fmt.Fprintf(os.Stderr, "bridge laneq serve: 拒绝启动（fail-closed）: %v\n", err)
-		os.Exit(2)
-	}
 	rt, used, err := loadRouterConfig(configPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "加载 router 配置 %s 失败: %v\n", used, err)
