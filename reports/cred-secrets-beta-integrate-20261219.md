@@ -4,9 +4,11 @@
 - lane: `cred-secrets-beta-integrate-20261219`
 - branch: `fix/cred-secrets-beta-integrate-20261219`
 - source: `fix/cred-secrets-unified-db-20261219@baefcd429c59cbe93547280b0df4cafd12de8c7a`
-- target: `beta@7c64fdefa6ae1afa10019d1ece7f78cf813e7be8`
+- target initial: `beta@7c64fdefa6ae1afa10019d1ece7f78cf813e7be8`
+- target synced before push: `beta@f096a22fde5f6cc8f1510e2e261dee8c53bcecc9`（laneq 集成前进，26 文件，与凭据路径无重叠）
 - merge-base: `9e5fba8638b73503afca37e5c48ae944168c5c5c`
-- merge commit: `8ad9fc8`（后续仅追加本结算报告）
+- merge commit: `8ad9fc8`（source 合入初始 beta）
+- sync merge commit: `81c4031`（合并前进后的 `origin/beta@f096a22`，无冲突）
 
 ## 1. Gate0 与合并前核验
 
@@ -111,7 +113,19 @@ smoke_rc=0
 
 ## 5. 远端复核与删源支
 
-由本分支基线提交推送后复核，结果见下方后续提交记录（不得以本地结果替代）。
+1. 首次推送集成分支成功（`1c94fec`）；推 beta 被 non-FF 拒绝，复核发现 beta 已前进到
+   `f096a22fde5f6cc8f1510e2e261dee8c53bcecc9`（laneq 自动结算/dispatch sink 集成，26 文件）。
+2. 在隔离 clone 合并 `origin/beta@f096a22`：`git merge --no-ff --no-edit origin/beta`，无冲突，提交 `81c4031`。
+   合并后重跑 `go build ./...`、相关 5 包测试、deploy 静态测试与真进程冒烟（复跑输出同第 4 节，`SMOKE_RESULT PASS`、`resmoke_rc=0`）。
+3. 推送集成分支与 beta（均快进成功）：
+   - `beta` → `81c40313bb11753e3e4d527d0588c1b07da2870a`
+   - `fix/cred-secrets-beta-integrate-20261219` → `81c40313bb11753e3e4d527d0588c1b07da2870a`
+   - `git ls-remote` 复核两者均指向 `81c4031`；`git merge-base --is-ancestor origin/fix/cred-secrets-unified-db-20261219 origin/beta` → `rc=0`。
+4. 源支删除：`git push origin --delete fix/cred-secrets-unified-db-20261219`
+   - 首次 `rc=1`：`error: RPC failed; HTTP 502 ... Everything up-to-date`；随即 `ls-remote` 短暂 503，恢复后确认源支仍在。
+   - 服务恢复后重试一次：`- [deleted] fix/cred-secrets-unified-db-20261219`，`delete2_rc=0`。
+   - 复核：源支 `fix/cred-secrets-unified-db-20261219` 已不存在；`beta` 与集成分支仍为 `81c4031`。
+5. 本报告最终补充提交将再次快进推送集成分支与 beta，最终 tip 以末次 `ls-remote` 为准（见 lane_notify done 摘要）。
 
 ## 6. 新问题
 
