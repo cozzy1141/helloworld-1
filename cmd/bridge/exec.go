@@ -74,7 +74,7 @@ func parseExecFlags(args []string) execFlags {
 	cwd := fs.String("cwd", "", "远端工作目录（默认取本地当前目录）")
 	timeout := fs.Int("timeout", 0, "超时秒数，0 表示用服务端默认")
 	cfg := fs.String("config", "", "后端配置文件")
-	backend := fs.String("backend", "", "强制指定后端名")
+	backend := fs.String("backend", "", "指定后端名；auto 或空=合并候选按 resident>colab>kaggle 选择")
 	agent := fs.String("agent", "", "按 agent 能力选端并估算内存（pi/claude）")
 	estMB := fs.Int64("est-mb", 0, "远端进程预估常驻内存 MB（0=按 -agent 策略值）")
 	remoteOnly := fs.Bool("remote", false, "只选远端后端（排除 local）")
@@ -222,6 +222,7 @@ func (s *execSession) preflight() {
 		fmt.Fprintf(os.Stderr, "bridge exec: %v (trace=%s)\n", err, s.traceID)
 		os.Exit(1)
 	}
+	fmt.Fprintf(os.Stderr, "[bridge] %s\n", s.chosen.DecisionLine(s.traceID))
 	if s.f.backend != "" && !chosen.OK() && len(targets) > 0 && !s.f.why {
 		fmt.Fprintf(os.Stderr, "[bridge] %s 不可用：%s；回退 %s (trace=%s)\n",
 			s.f.backend, chosen.Rejected[s.f.backend], targets[0].Backend.Name, s.traceID)
@@ -304,6 +305,7 @@ func (s *execSession) waitForTargets() {
 		_ = queue.Leave(s.traceID)
 	}
 	if len(s.targets) > 0 {
+		fmt.Fprintf(os.Stderr, "[bridge] %s\n", s.chosen.DecisionLine(s.traceID))
 		fmt.Fprintf(os.Stderr, "[bridge] 排队结束 trace=%s：backend=%s reason=%s\n",
 			s.traceID, s.targets[0].Backend.Name, s.targets[0].Reason)
 	}
@@ -318,7 +320,7 @@ func (s *execSession) printWhy() {
 		disp = s.targets[0]
 		reason = "fallback: " + disp.Reason
 	}
-	fmt.Printf("trace=%s backend=%s reason=%s\n", s.traceID, valueOr(disp.Backend.Name, "-"), valueOr(reason, "-"))
+	fmt.Printf("trace=%s backend=%s tier=%s reason=%s\n", s.traceID, valueOr(disp.Backend.Name, "-"), valueOr(disp.RuntimeTier, "-"), valueOr(reason, "-"))
 	if disp.Backend.Name != "" && disp.RemainingS >= 0 {
 		fmt.Printf("lease_remaining_s=%d\n", disp.RemainingS)
 	} else if disp.Lease.ID != "" {
@@ -457,6 +459,15 @@ type remoteStats struct {
 // 供首次预检和 -wait 排队复用。返回的首个候选就是即将执行的后端。
 func execTargets(ctx context.Context, rt *router.Router, mgr *sched.Manager,
 	opts preflight.Options, backend string, fallback bool) ([]preflight.Target, preflight.Plan, error) {
+	auto := isAutoBackend(backend)
+	if auto {
+		// -backend auto：合并全部候选（resident > colab > kaggle），控制平面
+		// 在 Choose 内硬排除；不能走下面的显式后端分支。
+		if strings.EqualFold(strings.TrimSpace(backend), "auto") {
+			opts.Want = ""
+		}
+		backend = ""
+	}
 	chosen, err := preflight.Choose(ctx, rt, mgr, opts)
 	if err != nil {
 		return nil, chosen, err
@@ -808,6 +819,12 @@ func loadRouterConfig(path string) (*router.Router, string, error) {
 	}
 	rt, err := router.Load(path)
 	return rt, path, err
+}
+
+// isAutoBackend 识别 -backend 的自动模式（空或 "auto"）。
+func isAutoBackend(backend string) bool {
+	b := strings.TrimSpace(backend)
+	return b == "" || strings.EqualFold(b, "auto")
 }
 
 // pickRemoteBackend 用于 sync：必须选一个真正的远端执行端。

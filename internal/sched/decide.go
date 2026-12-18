@@ -46,6 +46,7 @@ const (
 	WaitReasonCooldown         = "cooldown"
 	WaitReasonAgentUnsupported = "agent_unsupported"
 	WaitReasonRemoteDisabled   = "remote_disabled"
+	WaitReasonControlPlane     = "control_plane_excluded"
 	WaitReasonAffinityWait     = "affinity_wait"
 	// PIN-1 pin 原因码：strict 候选过滤未命中 / 代次不符 / strict 排队超时。
 	WaitReasonPinMismatch   = "pin_mismatch"
@@ -98,6 +99,8 @@ func WaitReasonText(code string) string {
 		return "后端跑不了该 agent"
 	case WaitReasonRemoteDisabled:
 		return "远端已被禁用"
+	case WaitReasonControlPlane:
+		return "控制平面本机后端不参与执行端分级派发"
 	case WaitReasonAffinityWait:
 		return "在等 affinity 后端恢复"
 	case WaitReasonPinMismatch:
@@ -133,6 +136,7 @@ var waitReasonPriority = []string{
 	WaitReasonCheckoutNotReady,
 	WaitReasonCooldown,
 	WaitReasonRemoteDisabled,
+	WaitReasonControlPlane,
 	WaitReasonAgentUnsupported,
 	WaitReasonBackendNotConfigured,
 	// pin 原因码排在末尾：pin 只是候选过滤/等待附加因，真正的硬门原因
@@ -203,6 +207,10 @@ type Candidate struct {
 	// 缺失/未知时 tierWeight 取 1.0（不报错）。只供广义成本派发（影子）打分。
 	Tier string
 
+	// RuntimeTier 是执行端分级（resident > colab > kaggle），用于 -backend auto
+	// 的严格分层选择；与上面的成本档位 Tier（T1..T4）正交。
+	RuntimeTier string
+
 	// LeaseStartedAt 是租约开始时间（Unix 秒），来自租约文件 started 字段。
 	// 用于广义成本派发的存活年龄/危害判定；0 表示未知（按年龄 0 处理）。
 	LeaseStartedAt int64
@@ -233,6 +241,50 @@ type Candidate struct {
 	// quarantine is repo-scoped, so a bad repo never blocks other repos on the
 	// same backend/instance. Empty during identity-less preflight.
 	Repo string
+}
+
+// 执行端分级（executor tier grading）：严格顺序 resident > colab > kaggle。
+// 边界固定、未知类别（如未来的 modelscope）排在租约类之后；同一级内再按
+// 既有评分/优先级/路由顺序决策。
+const (
+	RuntimeTierResident = "resident"
+	RuntimeTierColab    = "colab"
+	RuntimeTierKaggle   = "kaggle"
+	RuntimeTierOther    = "other"
+)
+
+// RuntimeTierOfKind 把后端配置 kind + 执行端自报 runtime_kind 映射为分级。
+// kind 为空/plain/resident 视为常驻执行端；kind=leased 时看自报 runtime_kind。
+func RuntimeTierOfKind(kind, runtimeKind string) string {
+	k := strings.ToLower(strings.TrimSpace(kind))
+	rk := strings.ToLower(strings.TrimSpace(runtimeKind))
+	if k == "" || k == "leased" {
+		k = rk
+	}
+	switch k {
+	case "", "resident", "plain":
+		return RuntimeTierResident
+	case "colab":
+		return RuntimeTierColab
+	case "kaggle":
+		return RuntimeTierKaggle
+	default:
+		return RuntimeTierOther
+	}
+}
+
+// RuntimeTierRank 返回分级排序名次，越小越优先。
+func RuntimeTierRank(tier string) int {
+	switch strings.ToLower(strings.TrimSpace(tier)) {
+	case RuntimeTierResident:
+		return 0
+	case RuntimeTierColab:
+		return 1
+	case RuntimeTierKaggle:
+		return 2
+	default:
+		return 3
+	}
 }
 
 // Request 是一次放置请求。
