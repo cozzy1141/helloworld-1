@@ -45,7 +45,7 @@ def fixture(tmp: Path) -> tuple[Path, Path, dict[str, Path], Path]:
         'RUN echo "${PI_ACP_PATCHED_DIST_SHA256}  /opt/bridge/pi-acp-pkg/dist/index.js" | sha256sum -c -\n',
     )
     bundle = tmp / "prebuilt.cjs"
-    bundle.write_bytes(b"#!/usr/bin/env node\n// reproducible fixture bundle\n")
+    bundle.write_bytes(b"#!/usr/bin/env node\n// mcp.json --approve turnLength max_tokens\n")
     bundle_sha = sha(bundle.read_bytes())
     manifest = {
         "version": 1,
@@ -62,6 +62,10 @@ def fixture(tmp: Path) -> tuple[Path, Path, dict[str, Path], Path]:
             "sha256": bundle_sha,
             "sidecar": "pi-acp-pkg.cjs.sha256",
             "url": "https://example.invalid/pi-acp-pkg.cjs",
+        },
+        "publish": {
+            "git_remote": "https://example.invalid/bridge-artifacts.git",
+            "branch": "main",
         },
         "docker_runtime": {
             "dockerfile": "deploy/docker/Dockerfile",
@@ -147,9 +151,11 @@ def main() -> int:
         assert r.returncode != 0 and "bridge-agents" in r.stdout, r.stdout
         # 5) source dist drift fails source check
         dist = repo / "deploy/docker/pi-acp-mcp-patched-dist.js"
-        dist.write_text(dist.read_text() + "// drift\n")
+        original_dist = dist.read_text()
+        dist.write_text(original_dist + "// drift\n")
         r = run("check", "--repo-root", str(repo), "--manifest", str(manifest_path))
         assert r.returncode != 0 and "dist sha mismatch" in r.stdout, r.stdout
+        dist.write_text(original_dist)
 
         # 6) smoke runs a real initialize round trip against an explicit adapter
         good = tmp / "fake_adapter.js"
@@ -177,7 +183,65 @@ rl.on("line", (line) => {
         r = run("smoke", "--adapter", str(bad), "--cwd", str(tmp))
         assert r.returncode != 0 and "initialize smoke failed" in r.stdout, r.stdout
 
-    print("PASS test_pi_acp_dist_sync (7 scenarios)")
+        # 8) published stale bundle fails loudly; fresh bundle passes (root + URL form)
+        pub = tmp / "published"
+        pub.mkdir()
+        (pub / "pi-acp-pkg.cjs").write_bytes(b"old bundle")
+        write(pub / "pi-acp-pkg.cjs.sha256", f"{OLD}  pi-acp-pkg.cjs\n")
+        pub_args = ["--repo-root", str(repo), "--manifest", str(manifest_path)]
+        r = run("check-published", *pub_args, "--published-root", str(pub))
+        assert r.returncode != 0 and "bundle stale" in r.stdout, r.stdout
+        (pub / "pi-acp-pkg.cjs").write_bytes(bundle.read_bytes())
+        write(pub / "pi-acp-pkg.cjs.sha256", f"{want}  pi-acp-pkg.cjs\n")
+        r = run("check-published", *pub_args, "--published-root", str(pub))
+        assert r.returncode == 0 and f"sha256={want}" in r.stdout, r.stdout
+        r = run("check-published", *pub_args, "--url", (pub / "pi-acp-pkg.cjs").as_uri())
+        assert r.returncode == 0, r.stdout
+
+        # 9) sync --require-published refuses to move pins while published bundle is stale
+        p = roots["bridge"] / "internal/artifact/agents.json"
+        doc = json.loads(p.read_text())
+        doc["artifacts"][0]["sha256"] = OLD
+        p.write_text(json.dumps(doc))
+        (pub / "pi-acp-pkg.cjs").write_bytes(b"old bundle")
+        write(pub / "pi-acp-pkg.cjs.sha256", f"{OLD}  pi-acp-pkg.cjs\n")
+        r = run("sync", *common, "--bundle", str(bundle),
+                "--require-published", "--published-root", str(pub))
+        assert r.returncode != 0 and "bundle stale" in r.stdout, r.stdout
+        assert json.loads(p.read_text())["artifacts"][0]["sha256"] == OLD, "pin moved before publish proof"
+        (pub / "pi-acp-pkg.cjs").write_bytes(bundle.read_bytes())
+        write(pub / "pi-acp-pkg.cjs.sha256", f"{want}  pi-acp-pkg.cjs\n")
+        r = run("sync", *common, "--bundle", str(bundle),
+                "--require-published", "--published-root", str(pub))
+        assert r.returncode == 0, r.stdout
+        assert json.loads(p.read_text())["artifacts"][0]["sha256"] == want
+
+        # 10) publish stages/pushes to a local bare remote, verifies remote bytes, repeat is a no-op
+        work = tmp / "publish-work"
+        work.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "main", str(work)], check=True)
+        subprocess.run(["git", "-C", str(work), "config", "user.email", "lane@example.invalid"], check=True)
+        subprocess.run(["git", "-C", str(work), "config", "user.name", "lane"], check=True)
+        write(work / "README.md", "bridge-artifacts fixture\n")
+        subprocess.run(["git", "-C", str(work), "add", "README.md"], check=True)
+        subprocess.run(["git", "-C", str(work), "commit", "-q", "-m", "init"], check=True)
+        bare = tmp / "publish-remote.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+        subprocess.run(["git", "-C", str(work), "remote", "add", "origin", str(bare)], check=True)
+        publish_cmd = ["publish", *pub_args, "--artifacts-root", str(work),
+                       "--bundle", str(bundle), "--push", "--remote", "origin", "--branch", "main"]
+        r = run(*publish_cmd)
+        assert r.returncode == 0, r.stdout
+        assert "PASS remote published" in r.stdout, r.stdout
+        remote_blob = subprocess.run(
+            ["git", "--git-dir", str(bare), "show", "main:pi-acp-pkg.cjs"],
+            stdout=subprocess.PIPE, check=True).stdout
+        assert sha(remote_blob) == want
+        r = run(*publish_cmd)
+        assert r.returncode == 0 and "changed=0" in r.stdout, r.stdout
+        assert "PASS remote published" in r.stdout, r.stdout
+
+    print("PASS test_pi_acp_dist_sync (10 scenarios)")
     return 0
 
 

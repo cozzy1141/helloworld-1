@@ -31,6 +31,10 @@ func TestPiACPDistSyncManifest(t *testing.T) {
 			SHA256 string `json:"sha256"`
 			URL    string `json:"url"`
 		} `json:"bundle"`
+		Publish struct {
+			GitRemote string `json:"git_remote"`
+			Branch    string `json:"branch"`
+		} `json:"publish"`
 		DockerRuntime struct {
 			Dockerfile    string `json:"dockerfile"`
 			Arg           string `json:"arg"`
@@ -62,6 +66,9 @@ func TestPiACPDistSyncManifest(t *testing.T) {
 	}
 	if m.ArtifactsBundle.Root == "" || m.ArtifactsBundle.Path == "" {
 		t.Fatalf("missing artifacts_bundle")
+	}
+	if m.Publish.GitRemote == "" || m.Publish.Branch == "" {
+		t.Fatalf("missing publish target: %+v", m.Publish)
 	}
 
 	distBytes, err := os.ReadFile(filepath.Join(root, m.Dist.Path))
