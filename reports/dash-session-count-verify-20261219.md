@@ -2,7 +2,7 @@
 
 - 任务分支：`fix/dash-session-count-verify-20261219`
 - 标记：`DASH-SESSION-COUNT-VERIFY-DONE`
-- 基线：`beta` @ `97257ca92aefd5ba6f30f7d2eb6b2bc911c87c3f`（开工与结算前两次 `ls-remote` 一致）
+- 基线：`beta` @ `97257ca92aefd5ba6f30f7d2eb6b2bc911c87c3f`（开工 `ls-remote`）。复核期间其他 lane 把 beta 前进到 `4ae72f727e115fff59851bcf926a9890d3ada18a`；已核实 `97257ca` 仍是新头祖先，且 `internal/dash`、`internal/sessionlog` 在两 head 间无 diff，故本报告结论同样适用于新头。
 - 隔离仓库：`/work/bridge-dashcount-0648`
 - 会话临时目录：`/tmp/dashcount-0648/`
 - 性质：**纯报告/复核，未改生产代码**。本报告是唯一改动；冒烟使用真实编译出的 `bridge dash` 二进制与真实 `GET /api/state`。
@@ -42,7 +42,7 @@
 | `79296ba` | 2026-12-16T03:13:48Z | dash: add per-source data envelopes and UUID dedupe | 是 |
 | `56863ae` | 2026-12-16T14:03:47Z | Make dashboard observations passive and distinguish unknown from zero | 是 |
 
-**结论：代码层已含。** 这只证明修复提交在 beta 历史中；**不能证明线上运行的就是 beta@97257ca**（无生产 dash 凭据/进程清单，见 §4）。
+**结论：代码层已含。** 这只证明修复提交在 beta 历史中；**不能证明线上运行的就是 beta@97257ca/4ae72f7**（无生产 dash 凭据/进程清单，见 §4）。
 
 ## 2. 口径核对（代码 + 真启动）
 
@@ -218,6 +218,7 @@ hb_colab {'sessions': 1, 'live_sessions': 1, 'sessions_status': 'ok'}
 - 改动：仅本报告文件；未改生产代码、部署配置，未重启任何服务。
 - 只推本分支 `fix/dash-session-count-verify-20261219`；不推 `main`/`beta`，不删任何分支。
 - 推送后以 `git ls-remote` 自核本分支头；结果见 `lane_notify` done 摘要。
+- 同期 `beta` 从 `97257ca` 前进到 `4ae72f7` 是其他 lane 的推送，不是本 lane 所为；本 lane 未推送也未删除 beta。
 
 ## 新问题
 
