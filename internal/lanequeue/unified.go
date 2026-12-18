@@ -130,7 +130,11 @@ func ReadPreferredView(ctx context.Context, legacy, unified string, limit, maxDe
 	if shadowErr != nil {
 		return nil, shadowErr
 	}
-	return &View{Path: unified, Missing: true, Tickets: []Ticket{}}, nil
+	missingPath := unified
+	if legacy != "" {
+		missingPath = legacy
+	}
+	return MissingView(missingPath, maxDepth), nil
 }
 
 // ReadUnifiedView explicitly inspects all unified queue rows via mode=ro.

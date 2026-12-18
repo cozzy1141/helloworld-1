@@ -232,3 +232,34 @@ func TestReadPreferredViewFallsBackForMixedAuthority(t *testing.T) {
 		})
 	}
 }
+
+func TestReadPreferredViewMissingSourcesReturnsCanonicalEmpty(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	legacy := filepath.Join(dir, "legacy", "lane-queue.db")
+	unified := filepath.Join(dir, "unified", "bridge.db")
+	for _, tc := range []struct {
+		name, legacy, unified, wantPath string
+	}{
+		{"both", legacy, unified, legacy},
+		{"unified only", "", unified, unified},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			view, err := ReadPreferredView(ctx, tc.legacy, tc.unified, 10, 0)
+			if err != nil {
+				t.Fatalf("ReadPreferredView(missing): %v", err)
+			}
+			if view == nil || !view.Missing || view.Path != tc.wantPath {
+				t.Fatalf("view = %+v, want missing path %s", view, tc.wantPath)
+			}
+			if view.Tickets == nil || view.GeneratedMS == 0 || view.Stats.MaxDepth != DefaultMaxDepth {
+				t.Fatalf("missing view is not canonical empty state: %+v", view)
+			}
+			for _, p := range []string{legacy, unified} {
+				if _, err := os.Stat(p); !os.IsNotExist(err) {
+					t.Fatalf("ReadPreferredView must not create %s: stat err=%v", p, err)
+				}
+			}
+		})
+	}
+}
