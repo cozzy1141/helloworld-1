@@ -181,7 +181,11 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 		updated := d.updatedAt
 		detail := d.detail
 		if detail == "" {
-			detail = fmt.Sprintf("rows=%d", rows)
+			if d.err == nil && !d.observed {
+				detail = "未观测"
+			} else {
+				detail = fmt.Sprintf("rows=%d", rows)
+			}
 		}
 		if d.err != nil {
 			return newDataSourceEnvelope(source, label, scope, d.enabled, false, updated, now, d.err, detail)
