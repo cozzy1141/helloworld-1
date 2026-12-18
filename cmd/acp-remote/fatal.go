@@ -49,10 +49,23 @@ func (r *acpRunner) surfaceFatal(code, backend, detail string) {
 //
 // 文字保留原 code（旧日志 grep 不变）。
 func (r *acpRunner) surfaceFatalRecoverable(code, backend, detail string, recoverable bool) {
-	if code == "" {
-		code = "remote_session_failed"
-	}
 	stopReason := ""
+	if recoverable {
+		if code == "" {
+			code = "remote_session_failed"
+		}
+		stopReason = code + "_recoverable"
+	}
+	r.surfaceFatalFrame(code, backend, detail, recoverable, stopReason)
+}
+
+// surfaceFatalExhausted 只用于迁移预算真正耗尽：可恢复标记不再出现，
+// 终局带结构化 code + *_blocked stop_reason，避免被下游归成 auth_required。
+func (r *acpRunner) surfaceFatalExhausted(code, backend, detail string, recoverable bool) {
+	if code == "" {
+		code = "no_alternative_lease"
+	}
+	stopReason := code + "_blocked"
 	if recoverable {
 		stopReason = code + "_recoverable"
 	}
