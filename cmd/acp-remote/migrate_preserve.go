@@ -155,7 +155,7 @@ func buildPreservationManifest(snap *gitSnapshot, trace, sid string, extraWarnin
 func execOutput(ctx context.Context, c preserveTarget, argv []string, cwd string, timeoutS int) (string, int, error) {
 	var out strings.Builder
 	code, err := c.Exec(ctx, client.ExecReq{Argv: argv, Cwd: cwd, TimeoutS: timeoutS},
-		func(ev client.Event) { out.WriteString(ev.D) })
+		func(ev client.Event) { _, _ = out.Write(execEventText(ev)) })
 	return out.String(), code, err
 }
 

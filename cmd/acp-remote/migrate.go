@@ -1102,10 +1102,20 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 			r.logf("MIGRATE-PRESERVE trace=%s to=%s dir=%s applied=%v", r.cfg.trace, tgtName, pres.Dir, pres.Applied)
 		}
 		// 会话隔离目录保留：从源租约收获的 /tmp/lane-* 等目录恢复到目标
-		// 同名路径（超限降级 patch 导出）。结论写进 resume.note 进恢复
-		// prompt；失败/降级发 preserve-isolation-* 事件，绝不静默（源端
-		// 不可达的 warn 已在收获时发过，这里只补恢复结果）。
-		if isoRes, isoErr := restoreIsolationWork(r.ctx, c, isoHarvest, r.cfg.trace); isoErr != nil {
+		// 同名路径（超限降级 patch 导出）。源租约不可达时改用控制面周期
+		// 快照（session_git_snapshot.go；HEAD 一致才 apply，否则保留 patch
+		// +提示）；源可达时仍优先现捞，保持原行为。结论写进 resume.note
+		// 进恢复 prompt；失败/降级发 preserve-isolation-* 事件，绝不静默。
+		var isoRes isoRestoreResult
+		var isoErr error
+		if snap, snapPath := r.recoveryGitSnapshot(); isoHarvest.Unreachable && snap != nil {
+			r.logf("MIGRATE-PRESERVE-GIT-SNAPSHOT trace=%s to=%s path=%s repos=%d at=%d",
+				r.cfg.trace, tgtName, snapPath, len(snap.Repos), snap.At)
+			isoRes, isoErr = restoreGitSnapshotIsolation(r.ctx, c, snap, r.cfg.trace, snapPath)
+		} else {
+			isoRes, isoErr = restoreIsolationWork(r.ctx, c, isoHarvest, r.cfg.trace)
+		}
+		if isoErr != nil {
 			r.logf("MIGRATE-PRESERVE-ISO-ERR trace=%s to=%s err=%v", r.cfg.trace, tgtName, isoErr)
 			r.migrateEvent("preserve-isolation-failed", curName, tgtName, time.Since(step), isoErr.Error(), true)
 			if isoRes.Note != "" {
@@ -2137,6 +2147,9 @@ func (r *acpRunner) resumeInterruptedTurn(info migrationResume) bool {
 	}
 	if info.degraded {
 		cause = "会话迁移：控制面会话文件无法在新租约上恢复（session/load 失败），已用空会话重建"
+		if info.note != "" {
+			cause += "；" + info.note
+		}
 	}
 	if r.turnRetry == nil || !r.turnRetry.ResumeInterruptedTurn(cause, r.lastPromptSnapshot()) {
 		r.logf("MIGRATE-RESUME-SKIP trace=%s reason=no_prompt_id", r.cfg.trace)
