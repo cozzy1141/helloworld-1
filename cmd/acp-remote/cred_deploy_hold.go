@@ -1,10 +1,13 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"os"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -12,6 +15,21 @@ import (
 // admin socket or a stopped broker fails immediately; a hung listener must
 // not stall admission for longer than one probe.
 const credPlaneProbeTimeout = 300 * time.Millisecond
+
+// credPlaneDialTransient keeps the deploy hold narrow: only a socket that is
+// absent/refusing/timing out is a deploy window. Permission or path-length
+// errors are configuration bugs and must keep their immediate, explicit
+// failure instead of hiding behind a ten-minute queue budget.
+func credPlaneDialTransient(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EAGAIN) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
 
 // credPlaneUnavailableReason reports why a credential-plane spawn cannot be
 // admitted right now (deploy/container rebuild window). Empty means ready.
@@ -30,14 +48,16 @@ func (r *acpRunner) credPlaneUnavailableReason() string {
 	if sock := strings.TrimSpace(cfg.AdminSocket); sock != "" {
 		conn, err := net.DialTimeout("unix", sock, credPlaneProbeTimeout)
 		if err != nil {
-			reasons = append(reasons, fmt.Sprintf("admin socket %s: %v", sock, err))
+			if credPlaneDialTransient(err) {
+				reasons = append(reasons, fmt.Sprintf("admin socket %s: %v", sock, err))
+			}
 		} else {
 			_ = conn.Close()
 		}
 	}
 	if cfg.credDispatchLeaseMode() {
 		if f := strings.TrimSpace(cfg.LeaseTokenFile); f != "" {
-			if _, err := os.Stat(f); err != nil {
+			if _, err := os.Stat(f); os.IsNotExist(err) {
 				reasons = append(reasons, fmt.Sprintf("lease token %s: %v", f, err))
 			}
 		}
