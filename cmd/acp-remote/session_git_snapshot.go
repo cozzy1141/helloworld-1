@@ -154,11 +154,11 @@ func sessionGitIntervalFromEnv(getenv func(string) string) time.Duration {
 // —— 路径排除/跳过规则（纯函数）————————————————————————
 
 func isCredentialSnapshotPath(low, base string) bool {
-	if base == ".env" || strings.HasPrefix(base, ".env.") || strings.HasPrefix(base, ".env-") ||
-		strings.HasSuffix(base, ".env") || base == "lane.env" || strings.HasPrefix(base, "lane.env.") {
+	if strings.HasPrefix(base, ".env") || strings.HasSuffix(base, ".env") ||
+		base == "lane.env" || strings.HasPrefix(base, "lane.env.") {
 		return true
 	}
-	if strings.Contains(base, "credential") || strings.Contains(base, "secret") {
+	if strings.Contains(low, "credential") || strings.Contains(low, "secret") {
 		return true
 	}
 	for _, suf := range []string{".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".git-credentials"} {
@@ -894,12 +894,31 @@ func restoreSnapshotRepo(ctx context.Context, tgt isoTarget, repo snapshotRepo, 
 	// 复用既有 preserveGitWork：导出 manifest/work.patch/untracked.txt 到
 	// <repo>/.bridge-preserve/<trace>/，HEAD 一致且未截断才 git apply。
 	pres, perr := preserveGitWork(ctx, tgt, repo.Path, snap, trace, "")
-	if perr != nil {
-		err = perr
-		warns = append(warns, fmt.Sprintf("snapshot repo %s preserve: %v", repo.Path, perr))
+	addWarn := func(w string) {
+		w = strings.TrimSpace(w)
+		if w == "" || strings.Contains(w, "their contents travel only via workspace sync") {
+			return
+		}
+		for _, old := range warns {
+			if old == w {
+				return
+			}
+		}
+		warns = append(warns, w)
 	}
-	if len(pres.Warnings) > 0 {
-		warns = append(warns, pres.Warnings...)
+	if perr != nil {
+		msg := perr.Error()
+		// HEAD 不一致/截断是预期内的降级：patch 已落盘，转成 warning 与
+		// prompt 提示，不让迁移恢复路径把它当致命错误（绝不强 apply）。
+		if strings.Contains(msg, "target HEAD") || strings.Contains(msg, "diff truncated at capture") {
+			addWarn(msg)
+		} else {
+			err = perr
+			addWarn(fmt.Sprintf("snapshot repo %s preserve: %v", repo.Path, perr))
+		}
+	}
+	for _, w := range pres.Warnings {
+		addWarn(w)
 	}
 	bundleDir := preservationBundleDir(repo.Path, trace)
 	headMatch := hasGit && targetHead != "" && targetHead == repo.Head

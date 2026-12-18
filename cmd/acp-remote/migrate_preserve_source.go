@@ -537,6 +537,11 @@ func restoreIsolationWork(ctx context.Context, tgt isoTarget, h *isolationHarves
 		return res, fmt.Errorf("isolation restore: no target client")
 	}
 	if h != nil && h.Unreachable {
+		// 源租约不可达：若控制面已有本会话的周期远端快照（P0-b），优先用
+		// 快照替代现捞恢复（HEAD 一致才 apply，否则保留 patch+提示）。
+		if snap, snapPath := latestControlPlaneSnapshot(trace, ""); snap != nil && len(snap.Repos) > 0 {
+			return restoreGitSnapshotIsolation(ctx, tgt, snap, trace, snapPath)
+		}
 		res.Note = unreachableIsoNote()
 		return res, nil
 	}

@@ -510,7 +510,12 @@ func (s *sessionSyncer) gitSync(ctx context.Context, c *client.Client, reason st
 			return
 		}
 	}
-	if s.r.cfg.localCwd == "" || ctx.Err() != nil {
+	// 已经拿到远端隔离目录快照后，不再用控制面本地 captureGit 覆盖最新
+	// 快照（生产 localCwd=/tmp 即便偶发是仓库也不是会话工作区）。
+	s.mu.Lock()
+	haveRemote := s.lastGit != nil && s.lastGit.Source == "remote-executor"
+	s.mu.Unlock()
+	if haveRemote || s.r.cfg.localCwd == "" || ctx.Err() != nil {
 		return
 	}
 	snap := captureGit(s.r.cfg.localCwd)
