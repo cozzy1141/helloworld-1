@@ -2741,6 +2741,21 @@ func runAcp(f *acpFlags) (code int, fatalMsg string) {
 	// 超时（那会得到 external_id=NULL 的空壳 cancelled）。先建延迟绑定态：
 	// 排队期本地应答 initialize/session/new，租约到位再 session/load 绑定。
 	// 开关：BRIDGE_DISPATCH_DEFER=0 退回老语义；等待预算为 0 时也没得等。
+	// 部署重建容器窗：cred-broker 暂时不在时，把有租约的派发也转成延迟
+	// 绑定排队，由 awaitAdmission 的部署门等 broker 回来；否则会像 6246
+	// 那样在每条租约上烧 capability_unavailable，最后 fail-closed 丢 spawn。
+	if !deferQueue {
+		if reason := r.credPlaneUnavailableReason(); reason != "" && dispatchDeferEnabled() && r.waitBudget(f) > 0 {
+			deferQueue = true
+			hold := "credential plane deploy window: " + reason
+			if rejected == "" {
+				rejected = hold
+			} else {
+				rejected = rejected + "; " + hold
+			}
+			fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s DISPATCH-CRED-DEPLOY-HOLD %s\n", cfg.trace, reason)
+		}
+	}
 	if deferQueue {
 		r.enableDeferredHandshake()
 	} else {
