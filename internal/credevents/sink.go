@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -407,4 +408,74 @@ func (s *Sink) Close() error {
 		return err
 	}
 	return nil
+}
+
+// withSecretStore serializes secret mutations with the sink's DB handle. Unlike
+// audit events, encrypted secrets are never spooled: a failed DB transaction
+// returns an error instead of pretending the mutation happened.
+func (s *Sink) withSecretStore(fn func(*Store) error) error {
+	if s == nil {
+		return fmt.Errorf("credevents: nil sink")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return fmt.Errorf("credevents: sink closed")
+	}
+	if err := s.ensureStoreLocked(); err != nil {
+		return err
+	}
+	if err := fn(s.store); err != nil {
+		s.lastErr = err.Error()
+		if !errors.Is(err, ErrNotFound) && !errors.Is(err, ErrInvalid) {
+			s.dropStoreLocked()
+		}
+		return err
+	}
+	s.lastErr = ""
+	return nil
+}
+
+// LoadSecrets reads the encrypted keystore rows from bridge.db.
+func (s *Sink) LoadSecrets(ctx context.Context) ([]SecretRow, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var out []SecretRow
+	err := s.withSecretStore(func(st *Store) error {
+		var err error
+		out, err = st.LoadSecrets(ctx)
+		return err
+	})
+	return out, err
+}
+
+// UpsertSecretWithEvent stores one encrypted entry + audit atomically.
+func (s *Sink) UpsertSecretWithEvent(ctx context.Context, rec SecretRow, ev Event) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return s.withSecretStore(func(st *Store) error {
+		return st.UpsertSecretWithEvent(ctx, rec, ev)
+	})
+}
+
+// ImportSecretsWithEvent stores imported encrypted entries + audit atomically.
+func (s *Sink) ImportSecretsWithEvent(ctx context.Context, recs []SecretRow, ev Event) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return s.withSecretStore(func(st *Store) error {
+		return st.ImportSecretsWithEvent(ctx, recs, ev)
+	})
+}
+
+// DeleteSecretWithEvent deletes one encrypted entry + audit atomically.
+func (s *Sink) DeleteSecretWithEvent(ctx context.Context, name string, ev Event) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return s.withSecretStore(func(st *Store) error {
+		return st.DeleteSecretWithEvent(ctx, name, ev)
+	})
 }

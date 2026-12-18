@@ -4495,7 +4495,7 @@ body.modal-open .content{overflow:hidden}
     var box=$('#credsRows'), sub=$('#credssub'), paths=$('#credsPaths');
     if(!box) return;
     if(!v||v.enabled===false||v.ok===false){
-      box.innerHTML='<tr><td colspan="8" class="tl-muted">'+(v&&v.error?esc(v.error):'未启用（dash -creds-store/-creds-key-file）')+'</td></tr>';
+      box.innerHTML='<tr><td colspan="8" class="tl-muted">'+(v&&v.error?esc(v.error):'未启用（-creds-broker-socket 或旧版 -creds-store/-creds-key-file）')+'</td></tr>';
       if(sub) sub.textContent='';
       return;
     }

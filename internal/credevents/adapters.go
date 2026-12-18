@@ -24,36 +24,7 @@ func (a *BrokerAuditSink) WriteAuditEvent(ev credbroker.Event) error {
 	if a == nil || a.Sink == nil {
 		return nil
 	}
-	row := Event{
-		Actor:        ev.Actor,
-		Event:        ev.Event,
-		Entry:        ev.Entry,
-		Kind:         ev.Kind,
-		Capability:   ev.TokenID,
-		Trace:        ev.Trace,
-		Session:      ev.Session,
-		Lane:         ev.Lane,
-		Lease:        ev.Lease,
-		Backend:      ev.Backend,
-		Repo:         ev.Repo,
-		Ref:          ev.Ref,
-		Op:           ev.Op,
-		Scope:        ev.Scope,
-		GrantType:    ev.GrantType,
-		TargetRef:    ev.TargetRef,
-		Decision:     ev.Decision,
-		Code:         ev.Code,
-		Reason:       ev.Code,
-		Result:       ev.Result,
-		Detail:       ev.Detail,
-		MetadataJSON: "{}",
-	}
-	if ev.TS != "" {
-		if t, err := time.Parse(time.RFC3339Nano, ev.TS); err == nil {
-			row.TS = t.UTC().UnixMilli()
-		}
-	}
-	return a.Sink.WriteEvent(nil, row)
+	return a.Sink.WriteEvent(nil, brokerEventToEvent(ev))
 }
 
 // BrokerCapabilitySink adapts credbroker's current Capability metadata into

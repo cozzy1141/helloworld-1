@@ -84,8 +84,12 @@ func (c *Collector) credsStorePath() string {
 	return filepath.Join(dir, credbroker.KeystoreFile)
 }
 
-// credsEnabled 表示是否配置了密钥库（目录 + 主密钥都要有）。
+// credsEnabled 表示是否配置了密钥库：优先 broker 管理面 socket；仅未配置
+// socket 时保留旧版直连（目录 + 主密钥）作为逃生期兼容。
 func (c *Collector) credsEnabled() bool {
+	if c.credsUseBroker() {
+		return true
+	}
 	return strings.TrimSpace(c.cfg.CredsStorePath) != "" && strings.TrimSpace(c.cfg.CredsKeyFile) != ""
 }
 
@@ -123,7 +127,7 @@ func (c *Collector) credsUnifiedSink() *credevents.Sink {
 // created.
 func (c *Collector) openCreds() (*credbroker.KeyStore, error) {
 	if !c.credsEnabled() {
-		return nil, fmt.Errorf("密钥库未启用（需 -creds-store 与 -creds-key-file）")
+		return nil, fmt.Errorf("密钥库未启用（需 -creds-broker-socket，或旧版 -creds-store 与 -creds-key-file）")
 	}
 	master, err := credbroker.LoadKeyMaster(c.cfg.CredsKeyFile)
 	if err != nil {
@@ -437,6 +441,9 @@ func (c *Collector) credsViewList() credsView {
 	if !v.Enabled {
 		return v
 	}
+	if c.credsUseBroker() {
+		return c.credsBrokerViewList()
+	}
 	v.Store = c.credsStorePath()
 	master, err := credbroker.LoadKeyMaster(c.cfg.CredsKeyFile)
 	if err == nil {
@@ -482,7 +489,7 @@ type credsRequest struct {
 func (c *Collector) handleCreds(w http.ResponseWriter, r *http.Request) {
 	if !c.credsEnabled() {
 		writeJSONStatus(w, http.StatusServiceUnavailable, map[string]any{
-			"ok": false, "error": "密钥库未启用（需 -creds-store 与 -creds-key-file）",
+			"ok": false, "error": "密钥库未启用（需 -creds-broker-socket，或旧版 -creds-store 与 -creds-key-file）",
 		})
 		return
 	}
@@ -507,6 +514,21 @@ func (c *Collector) handleCreds(w http.ResponseWriter, r *http.Request) {
 	op := strings.ToLower(strings.TrimSpace(req.Op))
 	action := "creds." + op
 	if !c.requireAdmin(w, r, action, req.Name) {
+		return
+	}
+	if c.credsUseBroker() {
+		switch op {
+		case "import", "update", "rotate", "delete":
+		case "":
+			c.audit(r, action, req.Name, false, "missing op")
+			writeJSONStatus(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "缺少 op"})
+			return
+		default:
+			c.audit(r, action, req.Name, false, "unknown op")
+			writeJSONStatus(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "未知 op"})
+			return
+		}
+		c.handleCredsBroker(w, r, &req, op, principalName(r))
 		return
 	}
 	ks, err := c.openCreds()
