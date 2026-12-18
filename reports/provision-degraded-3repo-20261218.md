@@ -247,3 +247,31 @@ CLI 结果（`__BRIDGE_WORKSPACE_PROVISION__` 落盘 summary）：
    bootstrap 已由 `executor_lease._gitcred_injection_code()` 覆盖。
 
 PROVISION-DEGRADED-3REPO-DONE
+
+## Addendum: live control-plane per-repo env smoke (2026-12-18)
+
+The earlier smoke fixture in this branch used five copies of the single
+colab-lab-bound capability with a local bare-repo rewrite; it proved only the
+staging/selection wiring, not cross-repo authorization. Re-ran the final smoke
+against the live control-plane cred-broker files (`lane.env` = bridge-bound
+`lane-cred-prod`; `lane-colab-lab.env`, `lane-newapi.env`,
+`lane-one-agent.env` each exact-repo bound; no `lane-bridge.env`, bridge falls
+back to `lane.env`). Secret bytes were copied host-to-host by a script and never
+printed.
+
+- Command (modified CLI):
+  `python harness/workspace_provision.py --work-root /tmp/lane-provision-auth403-tmrZOR/work --state-path /tmp/lane-provision-auth403-tmrZOR/state.json`
+  invoked with the staged env file (`BRIDGE_CRED_LEASE_ENV_FILE=.../stage/lane.env`) and a temp HOME containing `credential.helper=!cred-git-helper` + broker `insteadOf`.
+- rc: `0`; `cli_stderr` empty.
+- Raw masked result: `complete=true`, `degraded=false`,
+  `provisioned=["bridge","colab-lab","newapi","one-agent"]`, `failed=[]`.
+- Per-repo clone evidence (`/tmp/lane-provision-auth403-tmrZOR/git.log`):
+  all four `git clone --depth 1 --no-tags --single-branch https://github.com/stickland1101/<repo>.git ...` and `rev-parse --verify HEAD` returned `rc=0`:
+  - bridge `4ec3e6c6664f16a31b03c3b2249497ad9ffeaed8` (capability source `process_env`, generic bridge-bound `lane.env`)
+  - colab-lab `d61da98f3642e8a68e3d2792d5f79684a6e7a601` (source `repo_env`)
+  - newapi `c0b357adda8d753c804e88b477c53ddf0a729356` (source `repo_env`)
+  - one-agent `666b198c2d2197ab50b5240587656652a3708f05` (source `repo_env`)
+- Staged env files created mode `0600`; `scrub_code()` now removes the staged
+  capability env directory on stop/failure scrub.
+- Test suite after addendum: `51 passed` (stage/per-repo env, capability,
+  renew-socket-provision, dead-lease).
