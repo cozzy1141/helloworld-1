@@ -144,11 +144,7 @@ func passiveGET(t *testing.T, h http.Handler, path string, status int, out any) 
 }
 
 func TestTwoPassiveDashboardsLeaveStateUntouched(t *testing.T) {
-	root, err := os.MkdirTemp("", "bridge-observe-") // short Unix socket path
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	root := testSocketDir(t, "bridge-observe-") // short Unix socket path
 	t.Setenv("BRIDGE_STATE_DIR", root)
 	t.Setenv("BRIDGE_AFFINITY", filepath.Join(root, "affinity.json"))
 	t.Setenv(bridgedb.ReadEnv, "relay,lane_queue")
@@ -303,11 +299,7 @@ func TestTwoPassiveDashboardsLeaveStateUntouched(t *testing.T) {
 }
 
 func TestRelayPilotProvenanceAndDelta(t *testing.T) {
-	dir, err := os.MkdirTemp("", "bridge-relay-observe-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	dir := testSocketDir(t, "bridge-relay-observe-")
 	socket, legacy := filepath.Join(dir, "state.sock"), filepath.Join(dir, "status.json")
 	client, stop := startObserverOwner(t, socket, filepath.Join(dir, "bridge.db"))
 	c := New(loadRouter(t, ""), Config{BridgeDBSocket: socket, RelayStatusPath: legacy})
