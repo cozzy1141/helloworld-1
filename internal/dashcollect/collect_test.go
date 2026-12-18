@@ -224,3 +224,36 @@ func TestCollectOnceExistingEmptySourcesPublishObservedEmpty(t *testing.T) {
 		t.Fatalf("observed empty source_observations=%d want 4", got)
 	}
 }
+
+func TestCollectOnceColabOnlyStillPublishesLeases(t *testing.T) {
+	dir := t.TempDir()
+	colab := filepath.Join(dir, "colab-lease.json")
+	writeFile(t, colab, `{"version":1,"leases":[{
+		"id":"cl-only","backend":"colab-a","status":"active","role":"active",
+		"started":1700000000,"updated":1700000005,"expires_at":1700003600
+	}]}`)
+	opts := Options{
+		DBPath:              filepath.Join(dir, "bridge.db"),
+		BackendsPath:        filepath.Join(dir, "missing-backends.json"),
+		LeasesPath:          filepath.Join(dir, "missing-leases.json"),
+		ColabLeasePath:      colab,
+		KaggleLeasePath:     filepath.Join(dir, "missing-kaggle.json"),
+		ModelScopeLeasePath: filepath.Join(dir, "missing-modelscope.json"),
+		SessionsPath:        filepath.Join(dir, "missing-sessions.jsonl"),
+		Now:                 func() time.Time { return time.Unix(1700000100, 0) },
+	}
+	res, err := CollectOnce(context.Background(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Leases.Present || res.Leases.Rows != 1 || res.Components.Present || res.Sessions.Present {
+		t.Fatalf("unexpected result %+v", res)
+	}
+	db := openReadOnly(t, opts.DBPath)
+	if got := countRows(t, db, "leases"); got != 1 {
+		t.Fatalf("leases rows=%d want 1", got)
+	}
+	if got := countRows(t, db, "source_observations"); got != 1 {
+		t.Fatalf("source_observations=%d want 1", got)
+	}
+}

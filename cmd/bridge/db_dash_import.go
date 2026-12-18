@@ -64,9 +64,16 @@ func dbImportDash(o dashImportOptions) {
 	if strings.TrimSpace(o.colabLease) != "" {
 		colabSources[0].Path = o.colabLease
 	}
+	colabPresent, err := dashcollect.LeaseSourcesPresent(colabSources)
+	if err != nil {
+		dbImportErr("import-dash/colab-leases", err, o.jsonOut)
+	}
 	before := len(leases)
 	if err := dashcollect.AppendColabLeases(colabSources, now, &leases); err != nil {
 		dbImportErr("import-dash/colab-leases", err, o.jsonOut)
+	}
+	if colabPresent {
+		leasesPresent = true
 	}
 	result["colab_leases"] = len(leases) - before
 

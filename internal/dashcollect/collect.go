@@ -107,7 +107,7 @@ func CollectOnce(ctx context.Context, opts Options) (Result, error) {
 	if strings.TrimSpace(opts.ModelScopeLeasePath) != "" {
 		leaseSources[2].Path = opts.ModelScopeLeasePath
 	}
-	colabPresent, err := leaseSourcesPresent(leaseSources)
+	colabPresent, err := LeaseSourcesPresent(leaseSources)
 	if err != nil {
 		return res, fmt.Errorf("collect-dash/colab-leases: %w", err)
 	}
@@ -206,7 +206,9 @@ func Run(ctx context.Context, opts Options, interval time.Duration, logf func(fo
 	}
 }
 
-func leaseSourcesPresent(sources []sched.LeaseSource) (bool, error) {
+// LeaseSourcesPresent reports whether any configured leased-runtime source
+// file exists; missing files are empty state, other stat errors propagate.
+func LeaseSourcesPresent(sources []sched.LeaseSource) (bool, error) {
 	present := false
 	for _, src := range sources {
 		if strings.TrimSpace(src.Path) == "" {
