@@ -51,6 +51,10 @@ DEFAULT_DEPTH = 1
 DEFAULT_TIMEOUT_S = 300
 ERROR_TEXT_LIMIT = 300
 MARKER = "__BRIDGE_WORKSPACE_PROVISION__"
+#: 内嵌 provisioning 模块的版本指纹：写入状态/租约元数据，部署新版 harness
+#: 后 monitor 据此对存量 active 租约强制重跑一次（避免旧 complete/旧 PARTIAL
+#: 状态永久挡住新版修复）。修改本模块行为时同步 bump。
+PROVISION_VERSION = "provision-retry-20261218.1"
 
 #: bridge cred-broker 七值（与 harness/gitcred_capability.py 同源）。provisioning
 #: 内嵌进租约 bootstrap，不能依赖控制面模块，故这里保留同一份最小解析/续期。
@@ -730,6 +734,7 @@ def provision_workspaces(
         timeout_f = float(DEFAULT_TIMEOUT_S)
 
     result: dict[str, Any] = {
+        "version": PROVISION_VERSION,
         "work_root": str(root),
         "repos": {},
         "provisioned": [],
