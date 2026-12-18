@@ -133,6 +133,15 @@ func cmdLaneq(args []string) {
 	sinkTranscriptDir := fs.String("sink-transcript-dir", strings.TrimSpace(envOr("BRIDGE_LANE_SINK_TRANSCRIPT_DIR", "")), "sink: codeg 转录目录（pi-remote）")
 	sinkLogLimit := fs.Int("sink-log-limit", 30, "sink-log: 显示最近多少条记录（<=0 全部）")
 
+	settleEnabled := fs.Bool("settle", envBool("BRIDGE_LANE_SETTLE", true), "serve: dispatched 票据自动结算（inbox+转录证据；pause 时仍结算）")
+	settleTranscripts := fs.String("settle-transcripts", envString("BRIDGE_LANE_SETTLE_TRANSCRIPTS", defaultSettleTranscriptsDir()), "serve: codeg acp-transcripts 根目录（递归找 <external_id>.jsonl）")
+	settleAfter := fs.Duration("settle-after", envDuration("BRIDGE_LANE_SETTLE_AFTER", lanequeue.DefaultSettleAfter), "serve: 正常 turn_end 无 done 时静默多久后 completed")
+	settleZombie := fs.Duration("settle-zombie-after", envDuration("BRIDGE_LANE_SETTLE_ZOMBIE_AFTER", lanequeue.DefaultSettleZombieAfter), "serve: 转录停长无 turn_end 多久后 unknown（迁移挂起宽容）")
+	settleSpawn := fs.Duration("settle-spawn-after", envDuration("BRIDGE_LANE_SETTLE_SPAWN_AFTER", lanequeue.DefaultSettleSpawnAfter), "serve: 空壳（无 external/转录/inbox）多久后 failed spawn")
+	settleBlockedGrace := fs.Duration("settle-blocked-grace", envDuration("BRIDGE_LANE_SETTLE_BLOCKED_GRACE", lanequeue.DefaultSettleBlockedGrace), "serve: blocked inbox 宽限期，超期转 unknown")
+	settleTailBytes := fs.Int64("settle-tail-bytes", envInt64("BRIDGE_LANE_SETTLE_TAIL_BYTES", lanequeue.DefaultSettleTailBytes), "serve: 单次转录尾部读取上限")
+	settleMaxTickets := fs.Int("settle-max-tickets", int(envInt64("BRIDGE_LANE_SETTLE_MAX_TICKETS", int64(lanequeue.DefaultSettleMaxTickets))), "serve: 每 tick 最多结算多少 dispatched 票")
+
 	flagArgs, rest := splitFlags(args, "json", "quiet", "once", "poll", "sink-paused")
 	fs.Parse(flagArgs)
 	sub := "help"
@@ -159,7 +168,17 @@ func cmdLaneq(args []string) {
 		laneqServe(*dbPath, *ledgerPath, *maxDepth, *maxBacktestDepth, *maxAttempts, *unifiedDB, *interval, *once,
 			*dispatchURL, *tokenEnv, *dispatchTimeout, *grantLease, *dispatchedTTL,
 			*retryBackoff, *maxBatch, *configPath, *jsonOut, *quiet,
-			*inboxRoot, *inboxWatermark, *inboxDebounce)
+			*inboxRoot, *inboxWatermark, *inboxDebounce,
+			*settleEnabled, lanequeue.SettleConfig{
+				TranscriptsDir: *settleTranscripts,
+				InboxRoot:      *inboxRoot,
+				SettleAfter:    *settleAfter,
+				ZombieAfter:    *settleZombie,
+				SpawnAfter:     *settleSpawn,
+				BlockedGrace:   *settleBlockedGrace,
+				TailBytes:      *settleTailBytes,
+				MaxTickets:     *settleMaxTickets,
+			})
 	case "inbox-wake":
 		laneqInboxWake(rest, *inboxRoot, *inboxWatermark, *inboxDebounce, *inboxPoll, *jsonOut)
 	case "sink":
@@ -194,8 +213,13 @@ serve    [-once] [-interval 3s] [-dispatch-url URL] [-dispatch-token-env ENV]
          [-config backends.json] [-max-depth 26] [-max-backtest-depth 4]
          [-max-batch 64] [-dispatched-ttl 45m] [-json] [-quiet]
          [-inbox-root DIR] [-inbox-watermark FILE] [-inbox-debounce 60s]
+         [-settle=true] [-settle-transcripts DIR]
+         [-settle-after 10m] [-settle-zombie-after 90m]
+         [-settle-spawn-after 15m] [-settle-blocked-grace 60m]
+         [-settle-tail-bytes 262144] [-settle-max-tickets 64]
 inbox-wake [-poll] [-json] [-inbox-root DIR] [-inbox-watermark FILE] [-inbox-debounce 60s]
          只读查看 lane inbox 唤醒状态（水位/最近事件/待唤醒）；-poll 执行一次轮询并落盘水位
+serve 的 -settle 在每次 tick 用 inbox+转录证据自动终结 dispatched 票据；pause 只停派发不停结算。
 sink     [-sink-listen 127.0.0.1:8791] [-sink-mode shadow|real] [-sink-paused]
          [-sink-ledger FILE] [-sink-models FILE] [-sink-token-env ENV]
          [-sink-codeg-base-url URL] [-sink-codeg-token-env ENV]
@@ -470,7 +494,8 @@ func laneqPause(rest []string, dbPath, ledgerPath string, maxDepth int, unifiedD
 func laneqServe(dbPath, ledgerPath string, maxDepth, maxBacktestDepth, maxAttempts int, unifiedDB string, interval time.Duration, once bool,
 	dispatchURL, tokenEnv string, dispatchTimeout, grantLease, dispatchedTTL, retryBackoff time.Duration,
 	maxBatch int, configPath string, jsonOut, quiet bool,
-	inboxRoot, inboxWatermark string, inboxDebounce time.Duration) {
+	inboxRoot, inboxWatermark string, inboxDebounce time.Duration,
+	settleEnabled bool, settleCfg lanequeue.SettleConfig) {
 	logf := laneqLogf(quiet)
 	store, err := lanequeue.Open(lanequeue.Options{
 		Path: dbPath, MaxDepth: maxDepth, MaxBacktestDepth: maxBacktestDepth,
@@ -524,6 +549,11 @@ func laneqServe(dbPath, ledgerPath string, maxDepth, maxBacktestDepth, maxAttemp
 		// trigger in Tick; a missing inbox dir only surfaces in tick errors.
 		InboxWake: laneqInboxWatcher(inboxRoot, inboxWatermark, inboxDebounce),
 	}
+	if settleEnabled {
+		// Settlement runs before the dispatched-TTL fallback and before the
+		// pause switch: pause stops new dispatch, not evidence collection.
+		engine.Settler = lanequeue.NewSettler(store, settleCfg)
+	}
 	if !quiet {
 		fmt.Fprintf(os.Stderr, "%s laneq: db=%s config=%s dispatch=%s interval=%s\n",
 			time.Now().UTC().Format(time.RFC3339), store.Path(), used, disp.Endpoint(), interval)
@@ -539,6 +569,14 @@ func laneqServe(dbPath, ledgerPath string, maxDepth, maxBacktestDepth, maxAttemp
 		} else {
 			fmt.Printf("tick: dispatched=%d requeued=%d failed=%d expired=%d reclaimed=%d recovered=%d free_slots=%d\n",
 				len(res.Dispatched), res.Requeued, res.Failed, res.Expired, res.Reclaimed, res.Recovered, res.FreeSlots)
+			if st := res.Settle; st != nil {
+				fmt.Printf("settle: scanned=%d completed=%d failed=%d unknown=%d baseline=%d live=%d annotated=%d\n",
+					st.Scanned, st.Completed, st.Failed, st.Unknown, st.Baseline, st.Live, st.Annotated)
+				for _, d := range st.Details {
+					fmt.Printf("  settle: %s %s %s tail=%s bytes=%d %s\n",
+						d.TicketID, d.Outcome, d.Kind, dashOr(d.Tail), d.Bytes, d.Detail)
+				}
+			}
 		}
 		for _, msg := range res.Errors {
 			logf("%s", msg)
@@ -846,4 +884,24 @@ func sanitizeSinkCell(s string) string {
 		return "-"
 	}
 	return s
+}
+
+// envString reads a non-empty string environment override.
+func envString(k, def string) string {
+	if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+		return v
+	}
+	return def
+}
+
+// defaultSettleTranscriptsDir mirrors the dash/keepersnap transcript root:
+// explicit CODEG_ACP_TRANSCRIPTS > ~/.local/share/codeg/acp-transcripts.
+func defaultSettleTranscriptsDir() string {
+	if v := strings.TrimSpace(os.Getenv("CODEG_ACP_TRANSCRIPTS")); v != "" {
+		return v
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".local", "share", "codeg", "acp-transcripts")
+	}
+	return "/tmp/acp-transcripts"
 }
