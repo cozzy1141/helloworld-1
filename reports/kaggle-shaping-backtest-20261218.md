@@ -180,4 +180,11 @@ rc=0
 ## 9. 推送与回读
 
 - 只推本 lane 的 `fix/kaggle-shaping-backtest-20261218`；不直推 `main`/`beta`。
-- 推送后 `git ls-remote origin refs/heads/fix/kaggle-shaping-backtest-20261218` 的回读见本节下方（最终提交后补记）。
+- checkpoint `b8d8679` 推送后回读：
+
+```
+$ git ls-remote origin refs/heads/fix/kaggle-shaping-backtest-20261218
+b8d8679c0b3381c31a4a4090aa2af8b3927f720d	refs/heads/fix/kaggle-shaping-backtest-20261218
+```
+
+- 本节补记提交是上述 checkpoint 的后继；最终 HEAD 以结算时的 ls-remote 为准。
