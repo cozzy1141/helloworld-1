@@ -1,6 +1,6 @@
 # pi-acp dist 同步与 BRIDGE_LANE 注入核验（PLAN §2）
 
-- 分支：`fix/pi-acp-dist-sync-verify-20261219`（基线 `origin/beta@be3fa80`，只读核验，未合 beta）
+- 分支：`fix/pi-acp-dist-sync-verify-20261219`（基线 `origin/beta@be3fa80`；核验期间 beta 继续前进到 `a2abe93`，已在 `a2abe93` 复核关键结论不变；只读核验，未合 beta）
 - 标记：`PI-ACP-DIST-SYNC-VERIFY-DONE`
 - 隔离工作区：`/tmp/lane-pi-acp-dist-0433/bridge`（`--filter=blob:none` 隔离 clone，未改共享 `/work/bridge`）
 - 结论：**beta 源头 dist/manifest/BRIDGE_LANE 注入路径均已具备；无需代码小修。**
@@ -27,10 +27,14 @@
 
 ```text
 386e417df37fcc33963c5a8ef20610584a6f6cc7	refs/heads/beta          # 核验开始
-be3fa80d8bd410bc3c05abdd82df0094cd5e174c	refs/heads/beta          # fetch 期间 beta 前进，以下按 be3fa80
+be3fa80d8bd410bc3c05abdd82df0094cd5e174c	refs/heads/beta          # fetch 期间前进，主体核验按此头
 7d80b3e09d0cbaac732ce4af0a2f5d51ea41911a	refs/heads/main
 6c18f47b38b2c228a89d4f0545d7198305d01f9d	refs/heads/fix/pi-acp-dist-sync-20261218
 # fix/pi-acp-dist-sync-verify-20261219 当时不存在
+
+# 收尾复核时（见 Head self-verify）：beta 已到 a2abe93；
+# a2abe93 上 dist=63afc889、turnLength=5、max_tokens=4、manifest bundle=58ab67b、
+# 6c18f47 仍非祖先（rc=1），与本报告结论一致。
 ```
 
 - `git merge-base --is-ancestor 6c18f47 origin/beta` → rc=1（**不是**祖先）；
@@ -208,4 +212,14 @@ $ curl -fsSL https://raw.githubusercontent.com/stickland1101/bridge-artifacts/ma
 
 ## Head self-verify
 
-推送后由 `git ls-remote` 回填（见下一条 commit）。
+本支 checkpoint 推送后（`c171d74`）的 `git ls-remote` 原文：
+
+```text
+a2abe93a5c522a1b676f9022c884cc1c831a1227	refs/heads/beta
+6c18f47b38b2c228a89d4f0545d7198305d01f9d	refs/heads/fix/pi-acp-dist-sync-20261218
+c171d7434c599efeb39f4a99917a881c0711eda2	refs/heads/fix/pi-acp-dist-sync-verify-20261219
+7d80b3e09d0cbaac732ce4af0a2f5d51ea41911a	refs/heads/main
+```
+
+本回填 commit 推送后的最终支头在 lane done 事件里附最新 `ls-remote` 自核；
+beta 在核验期间由 `386e417 → be3fa80 → a2abe93` 前进，未合入本支。
