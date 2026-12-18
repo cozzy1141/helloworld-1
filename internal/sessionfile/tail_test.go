@@ -1,6 +1,7 @@
 package sessionfile
 
 import (
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -74,5 +75,31 @@ func TestHeaderLineIsValidSessionHeader(t *testing.T) {
 	}
 	if !strings.Contains(string(data), `"version":3`) {
 		t.Fatalf("header 缺 version: %s", data)
+	}
+}
+
+func TestTailSilentLengthFixtures(t *testing.T) {
+	for _, tc := range []struct {
+		file   string
+		tokens int64
+	}{
+		{"testdata/silent-length-a.jsonl", 1},
+		{"testdata/silent-length-b.jsonl", 16384},
+	} {
+		data, err := os.ReadFile(tc.file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ok, why := TailInterrupted(data)
+		if !ok || why != "assistant_length" {
+			t.Fatalf("%s: TailInterrupted = %v,%q; want incomplete assistant_length", tc.file, ok, why)
+		}
+		info, err := ReadTailAssistantFile(tc.file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !info.Found || info.StopReason != "length" || info.OutputTokens != tc.tokens || info.HasText || !info.HasThinking {
+			t.Fatalf("%s: info=%+v; want length output=%d no text thinking", tc.file, info, tc.tokens)
+		}
 	}
 }
