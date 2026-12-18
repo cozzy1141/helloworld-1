@@ -290,6 +290,9 @@ WORKSPACE_SYNC_BACKOFF_MAX_S = 1800.0
 WORKSPACE_SYNC_LOG_WINDOW_S = 3600.0
 #: 缺源退避/抑制状态落盘文件名（与 state.json 同目录，原子替换写入）。
 WORKSPACE_SYNC_BACKOFF_STATE_NAME = "workspace-sync-backoff.json"
+#: 源确不可用（repo_absent/repo_empty）的显式状态语义：不是 sync 故障，
+#: 不写 error/last_error，不刷 workspace_sync_failed/workspace_sync_skipped。
+WORKSPACE_SYNC_STATE_NO_DATA = "no_data"
 
 
 #: 缺源分类：稳定、可 grep 的字符串（只进日志/租约记录，不含敏感值）。
@@ -654,6 +657,15 @@ class WorkspaceSyncBackoff:
                 "next_check_s": int(round(delay)),
                 "suppressed": suppressed,
             }
+
+    def note_no_data(
+        self,
+        repos: tuple[str, ...] | list[str] | set[str],
+        now: float,
+        delay_s: float | None = None,
+    ) -> dict[str, Any]:
+        """源缺失 no_data 状态别名（兼容既有 note_skipped 调用/状态文件）。"""
+        return self.note_skipped(repos, now, delay_s=delay_s)
 
     def note_missing(
         self, repos: tuple[str, ...] | list[str] | set[str], now: float
@@ -3089,6 +3101,8 @@ class LeaseManager:
                     "probe_failures": int(rec.get("probe_failures") or 0),
                     "last_probe_at": int(rec.get("last_probe_at") or 0),
                     "last_error": (rec.get("error") or "")[:MAX_ERROR_CHARS],
+                    "workspace_sync_state": rec.get("workspace_sync_state") or "",
+                    "workspace_sync_reason": rec.get("workspace_sync_reason") or "",
                     "lost_reason": rec.get("lost_reason") or "",
                     "endpoint": rec.get("endpoint") or "",
                     # bridge 侧按 int64 解析（docs/LEASE-ROTATION.md §7.1）；浮点
@@ -3997,7 +4011,39 @@ class LeaseManager:
     def _record_sync_error(self, lease_id: str, reason: str) -> None:
         """把 distinct reason 写进租约记录（发布为 last_error），失败静默。"""
         try:
-            self._update(lease_id, error=f"workspace_sync_failed:{reason}")
+            self._update(
+                lease_id,
+                error=f"workspace_sync_failed:{reason}",
+                workspace_sync_state="error",
+                workspace_sync_reason=reason,
+            )
+        except Exception:  # noqa: BLE001 — 可观测性写入失败不影响租约
+            pass
+
+    def _record_sync_no_data(self, lease_id: str, reason: str) -> None:
+        """源缺失且无数据可同步：写显式 no_data 状态并清 error，不冒充故障。"""
+        try:
+            self._update(
+                lease_id,
+                error=None,
+                workspace_sync_state=WORKSPACE_SYNC_STATE_NO_DATA,
+                workspace_sync_reason=reason,
+            )
+        except Exception:  # noqa: BLE001 — 可观测性写入失败不影响租约
+            pass
+
+    def _record_sync_state(
+        self, lease_id: str, state: str, reason: str = "", *, clear_error: bool = False
+    ) -> None:
+        """写非故障同步状态（例如 partial/synced），不覆盖真实失败 error。"""
+        fields: dict[str, Any] = {
+            "workspace_sync_state": state,
+            "workspace_sync_reason": reason,
+        }
+        if clear_error:
+            fields["error"] = None
+        try:
+            self._update(lease_id, **fields)
         except Exception:  # noqa: BLE001 — 可观测性写入失败不影响租约
             pass
 
@@ -4019,23 +4065,24 @@ class LeaseManager:
         missing_paths = getattr(exc, "missing_paths", "") or ""
         skip_reason = workspace_source_missing_skip_reason(exc)
         if skip_reason:
-            # 源确不可用（纯 repo_absent/repo_empty）：明确 skip，不进 outage
-            # 状态机——不累加 attempt/outage_s/deferred，日志不再是
-            # workspace_sync_failed（否则 9 小时空壳源会把计数刷到 attempt=23）。
-            # 复查节奏由 note_skipped 的固定间隔门控，恢复后正常 fetch 即清态。
-            skipped_info = self._ws_backoff.note_skipped(repos, now)
-            self._record_sync_error(lease_id, "source_skipped:" + skip_reason)
-            if skipped_info["emit"]:
-                logger.warning(
-                    "workspace_sync_skipped lease_id=%s stage=fetch "
-                    "error=source_skipped repos=%s reason=%s missing=%s "
-                    "next_check_s=%d suppressed=%d action=skip",
+            # 源确不可用（纯 repo_absent/repo_empty）：没有任何可同步数据，
+            # 显式记为 no_data（不是故障）：不进 outage 状态机（不累加
+            # attempt/outage_s/deferred），日志用 INFO 且不带 error=，租约
+            # 记录清 error 并写 workspace_sync_state=no_data。复查节奏由
+            # note_skipped 的固定间隔门控，恢复后正常 fetch 即清态。
+            no_data_info = self._ws_backoff.note_skipped(repos, now)
+            self._record_sync_no_data(lease_id, skip_reason)
+            if no_data_info["emit"]:
+                logger.info(
+                    "workspace_sync_no_data lease_id=%s stage=fetch "
+                    "status=no_data source=missing repos=%s reason=%s missing=%s "
+                    "next_check_s=%d suppressed=%d action=no_data",
                     lease_id,
-                    ",".join(skipped_info["repos"]),
+                    ",".join(no_data_info["repos"]),
                     skip_reason,
                     missing_paths or "unknown",
-                    skipped_info["next_check_s"],
-                    skipped_info["suppressed"],
+                    no_data_info["next_check_s"],
+                    no_data_info["suppressed"],
                 )
             return
         info = self._ws_backoff.note_missing(repos, now)
@@ -4215,14 +4262,17 @@ class LeaseManager:
         if skipped_repos:
             # 部分 staging：缺源 repo 没进本次包，健康 repo 已进。不写回
             # workspace_synced_at 的重试路径（租约已拿到可用工作区），但必须
-            # 在租约记录上留痕，避免“同步成功”浮层遮住缺源 repo。
-            self._record_sync_error(
-                lease_id, "source_skipped:" + workspace_source_plan_text(skipped_repos)
+            # 在租约记录上留痕，避免“同步成功”浮层遮住缺源 repo。缺源 repo
+            # 是 no_data/partial 状态，不再包成 workspace_sync_failed。
+            partial_reason = workspace_source_plan_text(skipped_repos)
+            self._record_sync_state(
+                lease_id, "partial", "source_missing:" + partial_reason, clear_error=True
             )
-            logger.warning(
-                "workspace_sync_partial lease_id=%s skipped=%s missing=%s",
+            logger.info(
+                "workspace_sync_partial lease_id=%s status=partial "
+                "reason=%s missing=%s",
                 lease_id,
-                workspace_source_plan_text(skipped_repos),
+                partial_reason,
                 workspace_source_missing_paths_text(skipped_repos),
             )
         try:
@@ -4434,9 +4484,16 @@ class LeaseManager:
         if rc != 0:
             return self._classify_sync_reason(None, stderr or stdout)
         logger.info("workspace_synced lease_id=%s bytes=%d chunks=%d", lease_id, size, total)
-        self._update_if(
-            lease_id, LEASE_ACTIVE, workspace_synced_at=self.now(), updated=self.now()
-        )
+        sync_fields: dict[str, Any] = {
+            "workspace_synced_at": self.now(),
+            "workspace_sync_state": "synced",
+            "workspace_sync_reason": None,
+            "updated": self.now(),
+        }
+        current = self.store.find_lease(lease_id) or {}
+        if str(current.get("error") or "").startswith("workspace_sync_failed:"):
+            sync_fields["error"] = None
+        self._update_if(lease_id, LEASE_ACTIVE, **sync_fields)
         # P0：工作区解压成功后，尽力而为地同步 git 凭证并后台跑 npm ci。
         fresh = dict(self._live.get(lease_id) or {})
         self._sync_git_credentials(lease_id, fresh, backend_name=backend_name)
