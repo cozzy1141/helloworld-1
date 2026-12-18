@@ -27,9 +27,11 @@ const (
 	SocketEnv        = "BRIDGE_DB_SOCKET"
 	relayPath        = "/v1/relay"
 	deployCanaryPath = "/v1/deploy-canary"
+	dashCollectPath  = "/v1/dash-collect"
 	maxCanaryBody    = 64 << 10
 	maxCanaryReply   = 1 << 20
 	maxCanaryList    = 8 << 20
+	maxDashReply     = 1 << 20
 )
 
 // Serve runs the database owner until ctx is canceled. It accepts one trusted
@@ -122,6 +124,8 @@ func (h *ownerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.serveRelay(w, r)
 	case deployCanaryPath:
 		h.serveDeployCanary(w, r)
+	case dashCollectPath:
+		h.serveDashCollect(w, r)
 	default:
 		http.NotFound(w, r)
 	}
@@ -260,6 +264,57 @@ type canaryListResult struct {
 	Results []bridgedb.DeployCanaryResult `json:"results"`
 }
 
+func (h *ownerHandler) collectDash(ctx context.Context, in bridgedb.DashSnapshot) (bridgedb.DashSyncResult, error) {
+	select {
+	case h.writer <- struct{}{}:
+		defer func() { <-h.writer }()
+	case <-ctx.Done():
+		return bridgedb.DashSyncResult{}, ctx.Err()
+	}
+	return h.store.SyncDashSnapshot(ctx, in)
+}
+
+// serveDashCollect publishes one bounded, typed dash snapshot. It is the only
+// write path for collect-dash and runs inside the owner's writer serialization.
+func (h *ownerHandler) serveDashCollect(w http.ResponseWriter, r *http.Request) {
+	if r.URL.RawQuery != "" {
+		http.NotFound(w, r)
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if r.Header.Get("Content-Type") != "application/json" {
+		http.Error(w, "expected application/json", http.StatusUnsupportedMediaType)
+		return
+	}
+	var in bridgedb.DashSnapshot
+	if err := decodeJSON(http.MaxBytesReader(w, r.Body, bridgedb.MaxDashSnapshotBytes), &in); err != nil {
+		code := http.StatusBadRequest
+		var size *http.MaxBytesError
+		if errors.As(err, &size) {
+			code = http.StatusRequestEntityTooLarge
+		}
+		http.Error(w, "invalid dash snapshot", code)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	out, err := h.collectDash(ctx, in)
+	switch {
+	case errors.Is(err, bridgedb.ErrInvalid):
+		http.Error(w, "invalid dash snapshot", http.StatusBadRequest)
+	case errors.Is(err, bridgedb.ErrConflict):
+		http.Error(w, "dash snapshot conflict", http.StatusConflict)
+	case err != nil:
+		http.Error(w, "dash collect unavailable", http.StatusServiceUnavailable)
+	default:
+		writeJSON(w, out)
+	}
+}
+
 func decodeJSON(r io.Reader, dst any) error {
 	d := json.NewDecoder(r)
 	d.DisallowUnknownFields()
@@ -285,7 +340,8 @@ type publishResult struct {
 }
 
 // Client speaks v1 only over a local socket, with no proxy or redirects.
-// ReadRelay never creates or opens a SQLite connection in the client process.
+// ReadRelay and CollectDash never create or open a SQLite connection in the
+// client process.
 type Client struct{ http *http.Client }
 
 func NewClient(socket string) *Client {
@@ -332,6 +388,23 @@ func (c *Client) RecordDeployCanary(ctx context.Context, in bridgedb.DeployCanar
 	return out, err
 }
 
+// CollectDash submits one typed dash snapshot to the single-writer owner.
+func (c *Client) CollectDash(ctx context.Context, in bridgedb.DashSnapshot) (bridgedb.DashSyncResult, error) {
+	var out bridgedb.DashSyncResult
+	err := c.call(ctx, http.MethodPost, dashCollectPath, &in, &out, maxDashReply)
+	if err == nil {
+		consistent := out.Target != "" && out.ObservedAtMS > 0 &&
+			in.ComponentsPresent == (out.Components != nil) &&
+			in.LeasesPresent == (out.Leases != nil) &&
+			in.SessionsPresent == (out.Sessions != nil) &&
+			in.EventsPresent == (out.Events != nil)
+		if !consistent {
+			err = errors.New("state owner: invalid dash collect acknowledgement")
+		}
+	}
+	return out, err
+}
+
 // ListDeployCanary reads recent deploy canary results from the owner.
 func (c *Client) ListDeployCanary(ctx context.Context, limit int) ([]bridgedb.DeployCanaryResult, error) {
 	if limit < 0 || limit > 200 {
@@ -362,6 +435,9 @@ func (c *Client) call(ctx context.Context, method, path string, in, out any, max
 			return bridgedb.ErrInvalid
 		}
 		if len(raw) > bridgedb.MaxRelaySnapshotBytes && path == relayPath {
+			return bridgedb.ErrInvalid
+		}
+		if len(raw) > bridgedb.MaxDashSnapshotBytes && path == dashCollectPath {
 			return bridgedb.ErrInvalid
 		}
 		body = bytes.NewReader(raw)
