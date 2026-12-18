@@ -198,7 +198,15 @@ type responseBody struct {
 	Code       string `json:"code,omitempty"`
 }
 
-func jsonBody(b responseBody) string {
+// healthResponse keeps the historical "detail":"ok mode=<mode>" string while
+// exposing machine-checkable mode and paused fields for healthcheck guards.
+type healthResponse struct {
+	Detail string `json:"detail"`
+	Mode   string `json:"mode"`
+	Paused bool   `json:"paused"`
+}
+
+func jsonBody(b any) string {
 	raw, _ := json.Marshal(b)
 	return string(raw)
 }
@@ -214,7 +222,11 @@ func writeResponse(w http.ResponseWriter, status int, body string, retryAfter in
 
 func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/healthz" && r.Method == http.MethodGet {
-		writeResponse(w, http.StatusOK, jsonBody(responseBody{Detail: "ok mode=" + s.cfg.Mode}), 0)
+		writeResponse(w, http.StatusOK, jsonBody(healthResponse{
+			Detail: "ok mode=" + s.cfg.Mode,
+			Mode:   s.cfg.Mode,
+			Paused: s.cfg.Paused,
+		}), 0)
 		return
 	}
 	if r.URL.Path != "/dispatch" && r.URL.Path != "/" {
