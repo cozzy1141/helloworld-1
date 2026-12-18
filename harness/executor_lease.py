@@ -71,6 +71,10 @@ from colab_templates import (
     WORKSPACE_PROVISION_STATE_MARKER,
     workspace_provision_code,
 )
+from workspace_provision import (
+    PROVISION_VERSION as WORKSPACE_PROVISION_VERSION,
+    WORKSPACE_REPOS,
+)
 
 #: 结构化日志进 admin 日志（admin 用 logging_setup 配根日志器）。
 logger = logging.getLogger(__name__)
@@ -2164,6 +2168,9 @@ def _workspace_provision_state_fields(result: Any, now: float) -> dict[str, Any]
         "workspace_provision_failed": failed,
         "workspace_provision_ok": ok_repos,
         "workspace_provision_repo_count": len(repos) if isinstance(repos, dict) else 0,
+        "workspace_provision_version": str(
+            result.get("version") or WORKSPACE_PROVISION_VERSION or ""
+        ),
     }
 
 
@@ -4608,6 +4615,29 @@ class LeaseManager:
         except Exception:  # noqa: BLE001 — 清理失败不掩盖 fail-closed 主错误
             pass
 
+    def _gitcred_injection_code(self, pairs: dict[str, str]) -> str:
+        """生成 capability 注入 code，并把控制面 per-repo env 随同 stage 到 lane。
+
+        租约 kernel 看不到控制面 cred-broker 目录；不 stage 时四仓全部回落
+        process_env（单个 exact-repo 票），其余仓必然 403。收集失败只降级到
+        旧注入行为（不阻断 capability 注入，不打印值）。
+        """
+        repo_envs: dict[str, dict[str, str]] = {}
+        try:
+            repo_envs = gitcred_capability.collect_repo_envs(
+                tuple(str(item.get("name") or "") for item in WORKSPACE_REPOS)
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "gitcred_repo_env_collect_failed error=%s",
+                type(exc).__name__,
+            )
+        if repo_envs:
+            return gitcred_capability.injection_code(
+                pairs, require_helper=False, repo_envs=repo_envs
+            )
+        return gitcred_capability.injection_code(pairs, require_helper=False)
+
     def _inject_gitcred_capability(
         self,
         lease_id: str,
@@ -4706,7 +4736,7 @@ class LeaseManager:
             )
             self._note_gitcred_capability_ok(lease_id)
             return True
-        code = gitcred_capability.injection_code(pairs, require_helper=False)
+        code = self._gitcred_injection_code(pairs)
         try:
             stdout, stderr, rc = self._maint_execute_code(
                 backend_name,
@@ -6728,7 +6758,12 @@ class LeaseManager:
             getattr(self.cfg, "workspace_provision", WORKSPACE_PROVISION_ENABLED)
         ):
             return False
-        if rec.get("workspace_provision_complete"):
+        expected_version = str(WORKSPACE_PROVISION_VERSION or "")
+        seen_version = str(rec.get("workspace_provision_version") or "")
+        version_stale = bool(expected_version and seen_version != expected_version)
+        # 新版 harness 部署后，即使是旧版本标记 complete 的存量租约也要重跑
+        # 一次（旧代码可能只 provision 了 1/4 仓）；同版本 complete 才永久跳过。
+        if rec.get("workspace_provision_complete") and not version_stale:
             return False
         lease_id = str(rec.get("id") or "")
         if not lease_id:
@@ -6739,26 +6774,39 @@ class LeaseManager:
         if status != LEASE_ACTIVE or streak > 0:
             return False
         last = float(rec.get("last_workspace_provision_at") or 0.0)
-        if last > 0:
-            if rec.get("workspace_provision_degraded"):
-                interval = float(
-                    getattr(
-                        self.cfg,
-                        "workspace_provision_interval_s",
-                        WORKSPACE_PROVISION_INTERVAL_S,
-                    )
-                    or WORKSPACE_PROVISION_INTERVAL_S
+        attempts = max(0, int(rec.get("workspace_provision_attempts") or 0))
+        # 每个新版 harness 的首次补跑立即执行，不再被旧的 last 时间戳挡住；
+        # 该版本尝试过之后（含失败）回到下面的退避节奏，避免每 tick 重试风暴。
+        force_now = bool(
+            version_stale
+            and str(rec.get("workspace_provision_attempted_version") or "")
+            != expected_version
+        )
+        if last > 0 and not force_now:
+            base = float(
+                getattr(
+                    self.cfg,
+                    "workspace_provision_retry_s",
+                    WORKSPACE_PROVISION_RETRY_S,
                 )
+                or WORKSPACE_PROVISION_RETRY_S
+            )
+            cap = float(
+                getattr(
+                    self.cfg,
+                    "workspace_provision_interval_s",
+                    WORKSPACE_PROVISION_INTERVAL_S,
+                )
+                or WORKSPACE_PROVISION_INTERVAL_S
+            )
+            cap = max(base, cap)
+            if rec.get("workspace_provision_degraded") or version_stale:
+                # degraded/failed 仓周期重试：base 起跳、指数退避、封顶 cap。
+                exponent = min(max(0, attempts - 1), 8)
+                delay = min(cap, base * (2 ** exponent))
             else:
-                interval = float(
-                    getattr(
-                        self.cfg,
-                        "workspace_provision_retry_s",
-                        WORKSPACE_PROVISION_RETRY_S,
-                    )
-                    or WORKSPACE_PROVISION_RETRY_S
-                )
-            if now - last < max(1.0, interval):
+                delay = base
+            if now - last < max(1.0, delay):
                 return False
         if lease_id in self._provisioning or lease_id in self._restarting_serve:
             return False
@@ -6873,6 +6921,9 @@ class LeaseManager:
                         "last_workspace_provision_at": now,
                         "workspace_provision_attempts": attempts,
                         "workspace_provision_failures": failures,
+                        "workspace_provision_attempted_version": str(
+                            WORKSPACE_PROVISION_VERSION or ""
+                        ),
                     }
                     if result is not None:
                         fields.update(
@@ -8555,7 +8606,7 @@ class LeaseManager:
                 lease_id, "gitcred_capability_skip", "reason=no-live-kernel"
             )
             return False, "capability_no_live_kernel"
-        code = gitcred_capability.injection_code(pairs, require_helper=False)
+        code = self._gitcred_injection_code(pairs)
         secrets = [self.relay_token, *[str(v) for v in pairs.values()]]
         try:
             stdout, stderr, rc = self.execute_code(

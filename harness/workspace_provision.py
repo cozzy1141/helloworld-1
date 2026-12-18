@@ -51,6 +51,10 @@ DEFAULT_DEPTH = 1
 DEFAULT_TIMEOUT_S = 300
 ERROR_TEXT_LIMIT = 300
 MARKER = "__BRIDGE_WORKSPACE_PROVISION__"
+#: 内嵌 provisioning 模块的版本指纹：写入状态/租约元数据，部署新版 harness
+#: 后 monitor 据此对存量 active 租约强制重跑一次（避免旧 complete/旧 PARTIAL
+#: 状态永久挡住新版修复）。修改本模块行为时同步 bump。
+PROVISION_VERSION = "provision-stage-repo-env-20261218.1"
 
 #: bridge cred-broker 七值（与 harness/gitcred_capability.py 同源）。provisioning
 #: 内嵌进租约 bootstrap，不能依赖控制面模块，故这里保留同一份最小解析/续期。
@@ -162,36 +166,88 @@ def _parse_lane_env_text(text: str) -> dict[str, str]:
     return out
 
 
-def _read_lane_env(env: dict[str, str]) -> dict[str, str]:
+def _lease_env_candidate_paths(env: dict[str, str]) -> list[Path]:
     raw = env.get(LEASE_ENV_FILE_ENV)
     if raw is None and env is not os.environ:
         raw = os.environ.get(LEASE_ENV_FILE_ENV)
     if raw is not None and str(raw).strip():
-        candidates = [str(raw).strip()]
-    else:
-        candidates = list(LEASE_ENV_DEFAULT_PATHS)
-    for path_str in candidates:
+        return [Path(str(raw).strip()).expanduser()]
+    return [Path(str(path)).expanduser() for path in LEASE_ENV_DEFAULT_PATHS]
+
+
+def _read_lane_env_with_path(env: dict[str, str]) -> tuple[dict[str, str], str]:
+    for path in _lease_env_candidate_paths(env):
         try:
-            path = Path(path_str).expanduser()
-            return _parse_lane_env_text(path.read_text(encoding="utf-8"))
+            return _parse_lane_env_text(path.read_text(encoding="utf-8")), str(path)
         except (OSError, UnicodeError):
             continue
-    return {}
+    return {}, ""
+
+
+def _read_lane_env(env: dict[str, str]) -> dict[str, str]:
+    return _read_lane_env_with_path(env)[0]
+
+
+def _repo_env_filename(repo: str) -> str:
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "-", str(repo or "").strip())
+    if not safe or safe in (".", ".."):
+        return ""
+    return "lane-%s.env" % safe
+
+
+def _read_repo_lane_env(env: dict[str, str], repo: str) -> tuple[dict[str, str], str]:
+    """按 repo 读取 cred-broker 目录下的 lane-<repo>.env（与 lane.env 同目录）。"""
+    fname = _repo_env_filename(repo)
+    if not fname:
+        return {}, ""
+    for base in _lease_env_candidate_paths(env):
+        candidate = base if base.name == fname else base.parent / fname
+        try:
+            text = candidate.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            continue
+        return _parse_lane_env_text(text), str(candidate)
+    return {}, ""
+
+
+def _select_repo_capability_pairs(
+    env: dict[str, str], repo: str
+) -> tuple[dict[str, str] | None, dict[str, Any]]:
+    """优先使用该 repo 专属 lane-<repo>.env；缺失/不完整才回落原 generic 逻辑。
+
+    进程 env 是 dispatch 注入的 exact-repo capability（现网为 bridge-bound），
+    不能拿它的 EXPIRES 与 per-repo 文件比较后遮蔽他仓专属凭据。
+    """
+    loaded, loaded_path = _read_repo_lane_env(env, repo)
+    if loaded and all(str(loaded.get(k) or "").strip() for k in CAPABILITY_KEYS):
+        return {k: str(loaded[k]) for k in CAPABILITY_KEYS}, {
+            "active": True,
+            "keys": 7,
+            "source": "repo_env",
+            "env_file": loaded_path,
+        }
+    pairs, meta = _select_capability_pairs(env)
+    if pairs is not None and isinstance(meta, dict):
+        meta = dict(meta)
+        meta.setdefault("source", "lane_or_process_env")
+    return pairs, meta
 
 
 def _select_capability_pairs(env: dict[str, str]) -> tuple[dict[str, str] | None, dict[str, Any]]:
     proc = {k: str(env.get(k) or "").strip() for k in CAPABILITY_KEYS}
-    loaded = _read_lane_env(env)
+    loaded, loaded_path = _read_lane_env_with_path(env)
     any_present = any(proc.values()) or bool(loaded)
     if not any_present:
         return None, {"active": False}
     pairs = dict(proc)
+    used_loaded = False
     if any(not pairs[k] for k in CAPABILITY_KEYS):
         merged = dict(loaded)
         for key in CAPABILITY_KEYS:
             if proc[key]:
                 merged[key] = proc[key]
         pairs = merged
+        used_loaded = bool(loaded)
     else:
         loaded_complete = all(str(loaded.get(k) or "").strip() for k in CAPABILITY_KEYS)
         if loaded_complete:
@@ -199,10 +255,18 @@ def _select_capability_pairs(env: dict[str, str]) -> tuple[dict[str, str] | None
             proc_exp = _parse_iso_time(proc.get("BRIDGE_CRED_EXPIRES"))
             if loaded_exp and proc_exp and loaded_exp > proc_exp:
                 pairs = {k: str(loaded.get(k) or "").strip() for k in CAPABILITY_KEYS}
+                used_loaded = True
     missing = [k for k in CAPABILITY_KEYS if not str(pairs.get(k) or "").strip()]
     if missing:
         return None, {"active": True, "keys": 0, "missing": missing}
-    return {k: str(pairs[k]) for k in CAPABILITY_KEYS}, {"active": True, "keys": 7}
+    meta: dict[str, Any] = {
+        "active": True,
+        "keys": 7,
+        "source": "lane_env" if used_loaded else "process_env",
+    }
+    if used_loaded and loaded_path:
+        meta["env_file"] = loaded_path
+    return {k: str(pairs[k]) for k in CAPABILITY_KEYS}, meta
 
 
 def _capability_freshness(
@@ -428,16 +492,19 @@ def _refresh_capability_env(
 
 
 def _prepare_capability_env(
-    env: dict[str, str]
+    env: dict[str, str], repo: str | None = None
 ) -> tuple[dict[str, str], dict[str, Any]]:
     """为 clone 准备 fresh capability 七值 + 独立于 HOME .gitconfig 的 helper。
 
-    读取 lane.env（比进程 env 新则采用）→ 过期/临期走 renew/bootstrap →
-    把七值放进 clone 子进程 env → 通过 GIT_CONFIG_COUNT 追加
-    credential.helper=!cred-git-helper 与 broker insteadOf。返回元数据只含
-    键数/动作/状态/路径，不含任何凭据值。
+    repo 指定时优先读取该仓专属 lane-<repo>.env；否则沿用 generic
+    lane.env/进程 env。过期/临期走 renew/bootstrap → 把七值放进 clone 子进程
+    env → 通过 GIT_CONFIG_COUNT 追加 credential.helper=!cred-git-helper 与 broker
+    insteadOf。返回元数据只含键数/动作/状态/来源路径，不含任何凭据值。
     """
-    pairs, meta = _select_capability_pairs(env)
+    if repo is not None:
+        pairs, meta = _select_repo_capability_pairs(env, repo)
+    else:
+        pairs, meta = _select_capability_pairs(env)
     if pairs is None:
         return env, meta
     state = _capability_freshness(pairs)
@@ -654,8 +721,9 @@ def provision_workspaces(
         if state_path is not None
         else str(root / DEFAULT_STATE_REL)
     )
-    run_env = _default_env(env)
-    run_env, capability_meta = _prepare_capability_env(run_env)
+    base_env = _default_env(env)
+    generic_prepared: tuple[dict[str, str], dict[str, Any]] | None = None
+    capability_by_repo: dict[str, dict[str, Any]] = {}
     try:
         depth_i = max(1, int(depth))
     except (TypeError, ValueError):
@@ -666,6 +734,7 @@ def provision_workspaces(
         timeout_f = float(DEFAULT_TIMEOUT_S)
 
     result: dict[str, Any] = {
+        "version": PROVISION_VERSION,
         "work_root": str(root),
         "repos": {},
         "provisioned": [],
@@ -677,8 +746,6 @@ def provision_workspaces(
         "depth": depth_i,
         "timestamp": int(time.time()),
     }
-    if capability_meta.get("active"):
-        result["capability"] = capability_meta
     try:
         root.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -720,8 +787,18 @@ def provision_workspaces(
             "error": "",
         }
         try:
+            _repo_pairs, repo_meta = _select_repo_capability_pairs(base_env, name)
+            if repo_meta.get("source") == "repo_env":
+                repo_run_env, repo_cap_meta = _prepare_capability_env(base_env, repo=name)
+            else:
+                if generic_prepared is None:
+                    generic_prepared = _prepare_capability_env(base_env)
+                repo_run_env, repo_cap_meta = generic_prepared
+            capability_by_repo[name] = dict(repo_cap_meta)
+            entry["capability"] = dict(repo_cap_meta)
+
             if (target / ".git").exists():
-                info = _inspect_existing(target, timeout=timeout_f, env=run_env, runner=runner)
+                info = _inspect_existing(target, timeout=timeout_f, env=repo_run_env, runner=runner)
                 entry.update(info)
                 entry["status"] = "existing"
                 entry["reason"] = "existing_git"
@@ -760,7 +837,7 @@ def provision_workspaces(
             try:
                 try:
                     proc = _run(
-                        argv, timeout=timeout_f, env=run_env, runner=runner
+                        argv, timeout=timeout_f, env=repo_run_env, runner=runner
                     )
                     rc = int(getattr(proc, "returncode", 1))
                     out = _result_text(proc, "stdout")
@@ -794,7 +871,7 @@ def provision_workspaces(
                     probe = _run(
                         ["git", "-C", clone_dir, "rev-parse", "--verify", "HEAD"],
                         timeout=min(timeout_f, 30),
-                        env=run_env,
+                        env=repo_run_env,
                         runner=runner,
                     )
                     if getattr(probe, "returncode", 1) == 0:
@@ -837,6 +914,18 @@ def provision_workspaces(
 
     result["degraded"] = bool(result["failed"])
     result["complete"] = bool(not result["failed"] and len(result["ok"]) == len(repo_defs))
+
+    summary: dict[str, Any] = {}
+    if generic_prepared is not None and generic_prepared[1].get("active"):
+        summary = dict(generic_prepared[1])
+    else:
+        for meta in capability_by_repo.values():
+            if meta.get("active"):
+                summary = dict(meta)
+                break
+    if summary:
+        summary["per_repo"] = {n: dict(m) for n, m in capability_by_repo.items()}
+        result["capability"] = summary
 
     if state_file:
         try:
