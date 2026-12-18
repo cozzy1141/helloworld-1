@@ -17,6 +17,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -90,7 +91,9 @@ func Append(path string, rec Record) error {
 	if rec.Phase == "" {
 		return fmt.Errorf("tasklog: phase 不能为空")
 	}
-	rec.Error = trim(rec.Error, 500)
+	rec.Error = RedactSecrets(trim(rec.Error, 500))
+	rec.Reason = RedactSecrets(rec.Reason)
+	rec.StderrTail = TailText(RedactSecrets(rec.StderrTail), 4096)
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -464,4 +467,124 @@ func (t *TailBuffer) String() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return string(t.buf)
+}
+
+// secretKV matches KEY=VALUE secrets in logs/stderr. Keep this central so
+// every observability sink (tasklog, adapter stderr, sessionclient tails)
+// desensitizes with the same rule.
+var secretKV = regexp.MustCompile(`(?i)([A-Z0-9_]*(?:TOKEN|KEY|SECRET|PASSWORD|AUTH)[A-Z0-9_]*=)[^\s",\\]+`)
+
+// HasSecretKV reports whether s contains a KEY=VALUE secret token.
+func HasSecretKV(s string) bool {
+	return secretKV.MatchString(s)
+}
+
+// RedactSecrets replaces KEY=VALUE secret values with <redacted>.
+func RedactSecrets(s string) string {
+	return secretKV.ReplaceAllString(s, "${1}<redacted>")
+}
+
+// TailText returns at most n trailing bytes of s.
+func TailText(s string, n int) string {
+	if n <= 0 || len(s) <= n {
+		return s
+	}
+	return s[len(s)-n:]
+}
+
+// RedactingWriter redacts secrets before forwarding to dst. It buffers a
+// trailing partial line so a secret split across Write calls (for example
+// between WebSocket stderr frames) is still redacted as one KEY=VALUE token.
+// Call Flush when the producer is done to emit a final unterminated line.
+type RedactingWriter struct {
+	mu  sync.Mutex
+	dst io.Writer
+	buf []byte
+}
+
+const maxRedactPending = 64 << 10
+
+// NewRedactingWriter wraps dst. A nil dst discards output.
+func NewRedactingWriter(dst io.Writer) *RedactingWriter {
+	if dst == nil {
+		dst = io.Discard
+	}
+	return &RedactingWriter{dst: dst}
+}
+
+func (w *RedactingWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(p) == 0 {
+		return 0, nil
+	}
+	w.buf = append(w.buf, p...)
+	chunk := w.buf
+	if i := bytes.LastIndexByte(w.buf, '\n'); i >= 0 {
+		chunk = w.buf[:i+1]
+		w.buf = append([]byte(nil), w.buf[i+1:]...)
+	} else if len(w.buf) >= maxRedactPending {
+		chunk = w.buf
+		w.buf = nil
+	} else {
+		return len(p), nil
+	}
+	_, err := io.WriteString(w.dst, RedactSecrets(string(chunk)))
+	return len(p), err
+}
+
+// Flush emits any buffered partial line (redacted).
+func (w *RedactingWriter) Flush() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.buf) == 0 {
+		return nil
+	}
+	chunk := w.buf
+	w.buf = nil
+	_, err := io.WriteString(w.dst, RedactSecrets(string(chunk)))
+	return err
+}
+
+// ClassifyStderr recognizes stable failure classes that are only visible in
+// subprocess stderr/PATH diagnostics. Empty means "not a specific class".
+func ClassifyStderr(text string) string {
+	l := strings.ToLower(text)
+	if strings.Contains(l, "model") &&
+		(hasStandaloneCode(l, "503") || strings.Contains(l, "overloaded") ||
+			strings.Contains(l, "service unavailable") || strings.Contains(l, "capacity")) {
+		return "model_503"
+	}
+	if strings.Contains(l, "command not found") || strings.Contains(l, "executable file not found") {
+		return "path_env"
+	}
+	if strings.Contains(l, "no such file or directory") {
+		for _, mark := range []string{"env:", "path", "node", "python", "bun", "nvm", "executable", "shebang", "fork/exec"} {
+			if strings.Contains(l, mark) {
+				return "path_env"
+			}
+		}
+	}
+	if strings.Contains(l, "cannot find module") || strings.Contains(l, "module not found") {
+		return "path_env"
+	}
+	return ""
+}
+
+func hasStandaloneCode(s, code string) bool {
+	for from := 0; from+len(code) <= len(s); {
+		i := strings.Index(s[from:], code)
+		if i < 0 {
+			return false
+		}
+		i += from
+		end := i + len(code)
+		leftOK := i == 0 || s[i-1] < '0' || s[i-1] > '9'
+		rightOK := end == len(s) || s[end] < '0' || s[end] > '9'
+		if leftOK && rightOK {
+			return true
+		}
+		from = i + 1
+	}
+	return false
 }
