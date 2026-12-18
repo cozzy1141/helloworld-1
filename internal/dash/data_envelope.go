@@ -184,7 +184,17 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 	))
 
 	// 2. provider-status discovery 聚合源。
+	// 期望池固定为 colab/kaggle（与概览 providerSourceChecked 同口径）：
+	// 任一期望池缺失时聚合信封必须降级为 no_data，并为缺失池输出显式
+	// provider_status.<pool> 条目；不能因为另一个池有文件就报 ok。
 	{
+		requiredPools := []string{OverviewPoolColab, OverviewPoolKaggle}
+		missingPools := make([]string, 0, len(requiredPools))
+		for _, pool := range requiredPools {
+			if _, found := poolProviderStatusUpdatedAt(pool, providers); !found {
+				missingPools = append(missingPools, pool)
+			}
+		}
 		observed := len(providers) > 0
 		updated := providerStatusUpdatedAt(providers)
 		detail := "未发现 provider-status/*.json"
@@ -202,11 +212,18 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 		} else {
 			detail += "（目录: " + strings.Join(c.providerStatusDirsOf(), ", ") + "）"
 		}
-		appendEnv(newDataSourceEnvelope(
+		if len(missingPools) > 0 {
+			detail += " missing=" + strings.Join(missingPools, ",")
+		}
+		aggEnv := newDataSourceEnvelope(
 			"provider_status", "provider 状态发现",
-			"provider-status/<provider>.json 冻结契约：backends 是当前态、events 是历史流；缺失=No Data，不按 0",
+			"provider-status/<provider>.json 冻结契约：backends 是当前态、events 是历史流；期望池 colab/kaggle 齐全才算 ok，任一缺失=No Data，不按 0",
 			true, observed, updated, now, nil, detail,
-		))
+		)
+		if len(missingPools) > 0 {
+			aggEnv.Status = DataSourceStatusNoData
+		}
+		appendEnv(aggEnv)
 		for _, st := range providers {
 			updated := st.UpdatedAt
 			if updated <= 0 {
@@ -222,6 +239,16 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 				true, true, updated, now, nil,
 				fmt.Sprintf("kind=%s backends=%d events=%d path=%s",
 					st.Kind, len(st.Backends), len(st.Events), st.Path),
+			))
+		}
+		for _, pool := range missingPools {
+			appendEnv(newDataSourceEnvelope(
+				"provider_status."+pool,
+				"provider:"+pool,
+				"provider-status 单 provider 当前态（backends 去重按 instance_id，events 为历史不参与当前态）",
+				true, false, 0, now, nil,
+				fmt.Sprintf("provider-status/%s.json 不存在（缺失=No Data，不按 0；目录: %s）",
+					pool, strings.Join(c.providerStatusDirsOf(), ", ")),
 			))
 		}
 	}
