@@ -18,7 +18,7 @@ export interface UsageLike {
   output?: number;
   cacheRead?: number;
   cacheWrite?: number;
-  /** Pi's native aggregate. Preferred when present. */
+  /** Pi's native aggregate. Combined with the component sum via max. */
   totalTokens?: number;
   /** Contract Usage uses a number; Pi uses an object. Both are accepted. */
   cost?: number | { total?: number };
@@ -177,12 +177,14 @@ export function estimateMessageTokens(
 /** Pi's context-token aggregate, tolerant of both contract and Pi usage shapes. */
 export function calculateContextTokens(usage: UsageLike | undefined): number {
   if (!usage) return 0;
-  if (typeof usage.totalTokens === "number" && Number.isFinite(usage.totalTokens) && usage.totalTokens > 0) {
-    return usage.totalTokens;
-  }
+  const total =
+    typeof usage.totalTokens === "number" && Number.isFinite(usage.totalTokens) && usage.totalTokens > 0
+      ? usage.totalTokens
+      : 0;
   const sum =
     (usage.input ?? 0) + (usage.output ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0);
-  return Number.isFinite(sum) && sum > 0 ? sum : 0;
+  const tokens = Math.max(total, Number.isFinite(sum) ? sum : 0);
+  return tokens > 0 ? tokens : 0;
 }
 
 function hasUsableUsage(message: TokenizableMessage): boolean {
