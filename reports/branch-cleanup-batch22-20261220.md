@@ -43,6 +43,7 @@ url.https://code.stickland.top/v1/cred/v1/git/git/cnb/.insteadof git@cnb.cool:
 - `beta` = `2282616af99e666c7e880562d0d7ac147ebb43ce`
 - PR refs：**40**，sha256 `1ef1ba447b81aead7e4b373a72d058a7d8a0704894afd070d38d5786458a2525`
 - 写报告前复跑 `ls-remote --heads`：与初始快照 **NO_CHANGE**。
+- 推送后复核（本报告分支已在远端）：**110 heads**；并发变化（非本 lane）：`beta` `2282616` -> `c55223f`（fast-forward），`fix/branch-cleanup-batch21-20261220` 与 `fix/merge-bridge-batch-cl-20261220` 被删，新增 `fix/merge-bridge-batch-cn-20261220`。`fetch --prune` 后重跑祖先核：非主线已证祖先仍为 **0**；`main` 不变。
 - 与 cleanup21（`fix/branch-cleanup-batch21-20261220`，post-push 110-head 报告，tip `9e4c884`）核对：
   - 同名 tip 变化：`beta` `0000f96` -> `2282616`；cleanup21 自己的报告分支 `dfe2aef` -> `9e4c884`（其 post-push 提交）。
   - 新增：`fix/merge-bridge-batch-cm-20261220`；消失：`fix/merge-bridge-batch-ck2-20261220`（并发 lane 行为）。
