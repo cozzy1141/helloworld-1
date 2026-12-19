@@ -65,9 +65,10 @@
 ## 5. 定时接线（只交付文件，不自动安装）
 
 - `deploy/systemd/bridge-session-archive-retention.{service,timer}`（daily，`--apply`）与 `deploy/systemd/bridge-disk-watermark-governor.{service,timer}`（每 15 分钟）；对应 `deploy/cron/*.cron` 二选一。
+- `deploy/systemd/bridge-image-retention.{service,timer}`（daily，默认 dry-run）与 `deploy/cron/bridge-image-retention.cron` 二选一：镜像保留原先只在两个部署脚本末尾触发，现在也有周期接线；审过 `would-delete` 清单后再给 `ExecStart`/cron 命令加 `--apply`。
 - 安装示例（需人工确认后）：
-  - `cp deploy/systemd/bridge-{session-archive-retention,disk-watermark-governor}.{service,timer} ~/.config/systemd/user/`
-  - `systemctl --user daemon-reload && systemctl --user enable --now bridge-session-archive-retention.timer bridge-disk-watermark-governor.timer`
+  - `cp deploy/systemd/bridge-{session-archive-retention,disk-watermark-governor,image-retention}.{service,timer} ~/.config/systemd/user/`
+  - `systemctl --user daemon-reload && systemctl --user enable --now bridge-session-archive-retention.timer bridge-disk-watermark-governor.timer bridge-image-retention.timer`
 - 冒烟/单测：`make test-session-archive-retention test-disk-watermark-governor test-image-retention`。
 
 ## 6. codeg DB 只增不减：评估（本分支不动 DB）
