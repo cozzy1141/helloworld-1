@@ -250,4 +250,13 @@ ok 4 - live 入口存在、唯一且 bundle 不含金库残留
 
 ## 9. 分支自核
 
-（推送后回填：`git ls-remote origin refs/heads/fix/oa-promote-deploy-manifest-20261219`）
+报告首推后的现场复核（`76e89e6` 是含本报告正文的提交）：
+
+```console
+$ git ls-remote origin refs/heads/fix/oa-promote-deploy-manifest-20261219
+76e89e6bfec86901942bf68cc9446b838cfc73c9	refs/heads/fix/oa-promote-deploy-manifest-20261219
+$ git rev-parse HEAD
+76e89e6bfec86901942bf68cc9446b838cfc73c9
+```
+
+本节回填提交（只改本行）的头由 lane done 事件附 `ls-remote` 输出自核；未推 main/beta，未删任何分支。
