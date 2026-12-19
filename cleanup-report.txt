@@ -1,0 +1,107 @@
+OA-CLEANUP3 分支清理结算报告 (ls-remote 全量分类 + 删除 + 复核)
+时间: 2026-12-19T12:30:00Z
+仓库: one-agent (隔离目录 /work/oa-cleanup3-2003)
+主分支 main: 3a8c24422b27be5cdafda9020de4a05da7d85845
+Beta分支: 53d73f709869bb49b8491b81ae1206152a4c8fc6 (main 为 beta 祖先)
+
+=== 保护分支 (保留) ===
+main, beta
+
+=== 在飞 merge-AD (保留) ===
+fix/merge-oa-batch-ad-20261219
+
+=== 报告已入账 (保留) ===
+report/oa-beta-ready-20261214
+
+=== 已合并 main/beta 但未删除 - 已删除 (19) ===
+# 合并到 main (15):
+fix/canary-0fbf895-one-agent-20261218
+fix/canary-818c0e7-one-agent-20261218
+fix/canary-ade3cff-one-agent-20261218
+fix/canary-d61da98-one-agent-20261218
+fix/canary-f4a77cb-one-agent-20261218
+fix/ds-ctx-accounting-v2-20261218
+fix/one-agent-assets-wave3-cleanup-20261218
+fix/one-agent-beta-preflight-20261218
+fix/one-agent-beta-preflight-recheck-20261218
+fix/one-agent-beta-promote-audit-20261218
+fix/one-agent-delete-confirm-20261218
+fix/one-agent-eval-nowrite-20261218
+fix/one-agent-release-entry-20261218
+fix/one-agent-stale-bundle-cleanup-20261218
+fix/one-agent-wave3-assets-cleanup-20261218
+
+# 合并到 beta 仅 (4):
+fix/oa-assets-stale-audit-20261219
+fix/oa-beta-promote-preflight2-20261219
+fix/oa-beta-promote-preflight3-20261219
+fix/oa-promote-deploy-manifest-20261219
+
+=== 未合并/价值不明 - 暂不删除 (16) ===
+fix/branch-audit-one-agent-20261219
+fix/cred-beta-push-retest-20261216
+fix/one-agent-assets-stale-cleanup-20261219
+fix/one-agent-bundle-backfill-20261215
+fix/one-agent-bundle-stale-audit-20261218
+fix/one-agent-eval-nowrite-20261215
+fix/one-agent-integration-20261215
+fix/one-agent-integration2-20261215
+fix/one-agent-integration3-20261215
+fix/one-agent-narrow-20261215
+fix/one-agent-pi-ai-browser-20261215
+fix/one-agent-stale-bundle-cleanup-20261215
+fix/one-agent-wave3-entry-20261215
+investigate/one-agent-beta-ready-20261215
+investigate/one-agent-beta-ready-22a7974-20261215
+
+=== 删除命令与结果 (rc=0 全成功) ===
+git push origin --delete fix/canary-0fbf895-one-agent-20261218 → rc=0 - [deleted]
+git push origin --delete fix/canary-818c0e7-one-agent-20261218 → rc=0 - [deleted]
+git push origin --delete fix/canary-ade3cff-one-agent-20261218 → rc=0 - [deleted]
+git push origin --delete fix/canary-d61da98-one-agent-20261218 → rc=0 - [deleted]
+git push origin --delete fix/canary-f4a77cb-one-agent-20261218 → rc=0 - [deleted]
+git push origin --delete fix/ds-ctx-accounting-v2-20261218 → rc=0 - [deleted]
+git push origin --delete fix/oa-assets-stale-audit-20261219 → rc=0 - [deleted]
+git push origin --delete fix/oa-beta-promote-preflight2-20261219 → rc=0 - [deleted]
+git push origin --delete fix/oa-beta-promote-preflight3-20261219 → rc=0 - [deleted]
+git push origin --delete fix/oa-promote-deploy-manifest-20261219 → rc=0 - [deleted]
+git push origin --delete fix/one-agent-assets-wave3-cleanup-20261218 → rc=0 - [deleted]
+git push origin --delete fix/one-agent-beta-preflight-20261218 → rc=0 - [deleted]
+git push origin --delete fix/one-agent-beta-preflight-recheck-20261218 → rc=0 - [deleted]
+git push origin --delete fix/one-agent-beta-promote-audit-20261218 → rc=0 - [deleted]
+git push origin --delete fix/one-agent-delete-confirm-20261218 → rc=0 - [deleted]
+git push origin --delete fix/one-agent-eval-nowrite-20261218 → rc=0 - [deleted]
+git push origin --delete fix/one-agent-release-entry-20261218 → rc=0 - [deleted]
+git push origin --delete fix/one-agent-stale-bundle-cleanup-20261218 → rc=0 - [deleted]
+git push origin --delete fix/one-agent-wave3-assets-cleanup-20261218 → rc=0 - [deleted]
+
+=== ls-remote 删除前 (脱敏摘要) ===
+53d73f70 refs/heads/beta
+3a8c2442 refs/heads/main
+30019760 refs/heads/fix/branch-audit...
+666b198c refs/heads/fix/canary-0fbf895... (5 refs 同 SHA)
+... 共 36 个 heads refs ...
+
+=== ls-remote 删除后复核 (rc=0) ===
+53d73f709869bb49b8491b81ae1206152a4c8fc6 refs/heads/beta
+300197607a649776e43b78e6fbd5e9190b7d0455 refs/heads/fix/branch-audit-one-agent-20261219
+950ff86fd8ab797f6e5569e6604630e8c681118e refs/heads/fix/cred-beta-push-retest-20261216
+3d8916a7f36807b298528473e7fda14b2810f056 refs/heads/fix/merge-oa-batch-ad-20261219
+2f899b2526d6cd4e502b9e4422c1c983401f46d4 refs/heads/fix/oa-cleanup3-20261219
+885c3725015092be50b4311266fecea55c87e947 refs/heads/fix/one-agent-assets-stale-cleanup-20261219
+... 共 19 个 heads refs (main+beta+16 unmerged+investigate+report+fix分支) ...
+所有 19 个已删除分支已从 remote 消失，保护分支 main/beta/in-flight merge-AD/report 均完好。
+
+=== 冒烟节 ===
+| 模块 | 确切命令 | 结果原文（脱敏） |
+|---|---|---|
+| ls-remote 真调用 (删除前) | git -C /work/oa-cleanup3-2003/tmp/iso-clone ls-remote --heads origin | RC=0；输出 36 行 heads，含 19 待删分支 |
+| 删除推送 (真调用 broker) | git push origin --delete <branch> (19 次) | RC=0 全成功；每行以 "- [deleted]" 结尾 |
+| ls-remote 复核 (删除后) | git -C /work/oa-cleanup3-2003/tmp/iso-clone ls-remote --heads origin | RC=0；输出 19 行 heads，19 待删分支全消失，main/beta/in-flight/report/fix 分支保留 |
+| fix 分支推送 (报告分支) | git push origin fix/oa-cleanup3-20261219 | RC=0（首次 502 重试后成功）；远端建立 fix/oa-cleanup3-20261219 |
+
+=== 新问题 ===
+无新增阻断问题。经纪人瞬时 502 按 3 次退避重试后自愈。
+
+=== 结算 ===
+OA-CLEANUP3-DONE | fix/oa-cleanup3-20261219@094e729 (推送后 ls-remote 复核头) | 删除 19：已合 main 15 + 已合 beta 仅 4 (合并后 ls-remote 确认全消失) | 保留 19：main/beta/in-flight merge-AD/report/16 unmerged/fix分支 | 冒烟: ls-remote 真调用 rc0/删除推送 rc0/复核 ls-remote rc0 | 新问题: 无
