@@ -37,7 +37,7 @@ func lookupEnv(name string) (string, bool) { return os.LookupEnv(name) }
 
 func usage(w io.Writer) {
 	fmt.Fprintln(w, "usage:")
-	fmt.Fprintln(w, "  deploy-manifest build --out FILE --observe-dir DIR --release-id ID [--created-at RFC3339] [--known-good ID] [--rollback-json JSON]")
+	fmt.Fprintln(w, "  deploy-manifest build --out FILE --observe-dir DIR --release-id ID [--created-at RFC3339] [--known-good ID] [--rollback-json JSON] [--pin-file FILE]")
 	fmt.Fprintln(w, "  deploy-manifest validate --manifest FILE")
 	fmt.Fprintln(w, "  deploy-manifest precheck --manifest FILE --observe-dir DIR [--json]")
 	fmt.Fprintln(w, "precheck exits 0=PASS, 1=FAIL, 2=UNKNOWN")
@@ -48,6 +48,7 @@ func runBuild(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	out := fs.String("out", "", "manifest output path")
 	observeDir := fs.String("observe-dir", "", "directory holding observed components and config-keys.json")
+	pinFile := fs.String("pin-file", "", "optional explicit five-component pin source/expectation JSON")
 	releaseID := fs.String("release-id", "", "release identifier")
 	createdAt := fs.String("created-at", "", "RFC3339 creation time (default now UTC)")
 	knownGood := fs.String("known-good", "", "previous known_good release_id (default null)")
@@ -71,6 +72,7 @@ func runBuild(args []string, stdout, stderr io.Writer) int {
 	}
 	m, err := Build(BuildOptions{
 		ObserveDir: *observeDir,
+		PinFile:    *pinFile,
 		ReleaseID:  *releaseID,
 		CreatedAt:  *createdAt,
 		KnownGood:  kg,
@@ -143,6 +145,9 @@ func runPrecheck(args []string, stdout, stderr io.Writer) int {
 			}
 			if c.Actual != "" {
 				line += " actual=" + c.Actual
+			}
+			if c.Probe != "" {
+				line += " probe=" + c.Probe
 			}
 			if c.Reason != "" {
 				line += " reason=" + c.Reason
