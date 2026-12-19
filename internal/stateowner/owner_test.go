@@ -299,3 +299,36 @@ func TestOwnerDashCollectRoute(t *testing.T) {
 		t.Fatalf("events=%+v err=%v", evs, err)
 	}
 }
+
+func TestOwnerDashCollectAbsentDomainsStayUnobserved(t *testing.T) {
+	dir := testOwnerSocketDir(t)
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path, socket := filepath.Join(dir, "state.db"), filepath.Join(dir, "owner.sock")
+	c, stop := startOwner(t, socket, path)
+	ctx := context.Background()
+	at := time.Now().UnixMilli()
+	out, err := c.CollectDash(ctx, bridgedb.DashSnapshot{ObservedAtMS: at})
+	if err != nil {
+		t.Fatalf("absent dash collect: %v", err)
+	}
+	if out.Target != path || out.ObservedAtMS != at ||
+		out.Components != nil || out.Leases != nil || out.Sessions != nil || out.Events != nil {
+		t.Fatalf("absent domains must not fabricate observations: %+v", out)
+	}
+	stop()
+	store, err := bridgedb.Open(ctx, bridgedb.Options{Path: path, NoRegister: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	for _, source := range []string{
+		bridgedb.SourceDashComponents, bridgedb.SourceDashLeases,
+		bridgedb.SourceDashSessions, bridgedb.SourceDashEvents,
+	} {
+		if _, err := store.ReadSourceObservation(ctx, source); !errors.Is(err, bridgedb.ErrNotFound) {
+			t.Fatalf("absent source %s published observation: %v", source, err)
+		}
+	}
+}
