@@ -43,6 +43,7 @@ url.https://code.stickland.top/v1/cred/v1/git/git/cnb/.insteadof git@cnb.cool:
 - `beta` = `dd277fabc7c96e8b6213401204410c9a9a79fc02`
 - PR refs：**40**，sha256 `1ef1ba447b81aead7e4b373a72d058a7d8a0704894afd070d38d5786458a2525`
 - 写报告前复跑 `ls-remote --heads`：与初始快照 **NO_CHANGE**。
+- 推送后复核（本报告分支已在远端）：**112 heads**；并发变化（非本 lane）：新增 `fix/merge-bridge-batch-cq-20261220`（merge lane）。`fetch --prune` 后重跑祖先核：非主线已证祖先仍为 **0**；`main` 不变。
 - 与 cleanup22（`fix/branch-cleanup-batch22-20261220`，post-push 110-head 报告，tip `2b8447ea`）核对：
   - 同名 tip 变化：`main` `d8dbf4c3f18d4af72b8efc6891c56318ec0991ac` -> `d8dbf4c3f18d4af72b8efc6891c56318ec0991ac`（无变化）；cleanup22 自己的报告分支 `2b8447ea` -> `d8dbf4c3f18d4af72b8efc6891c56318ec0991ac`（其 post-push 提交）。
   - 新增：`fix/branch-cleanup-batch23-20261220`（本 lane）；消失：无（本 lane 新增分支）。
