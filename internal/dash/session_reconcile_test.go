@@ -284,6 +284,43 @@ func TestSessionReconciliationThreeSources(t *testing.T) {
 	}
 }
 
+// cloneSessionReconciliation 是概览与 /api/state 的必经深拷贝：by_pool 必须
+// 原样保留（含 0 值池），count 不丢，no_data 源不得被补成 0 或空聚合。
+func TestCloneSessionReconciliationKeepsByPool(t *testing.T) {
+	count := int64(3)
+	rc := &SessionReconciliation{
+		Sources: []ReconcileSource{
+			{
+				Key: "session_registry", Status: DataSourceStatusOK, Count: &count,
+				ByPool: map[string]int64{
+					OverviewPoolColab: 1, OverviewPoolKaggle: 1,
+					OverviewPoolLocal: 1, OverviewPoolDevice: 0,
+				},
+			},
+			{Key: "codeg_connections", Status: DataSourceStatusNoData},
+		},
+	}
+	out := cloneSessionReconciliation(rc)
+	if out == nil || len(out.Sources) != 2 {
+		t.Fatalf("克隆结果不完整: %+v", out)
+	}
+	got := out.Sources[0].ByPool
+	if got[OverviewPoolColab] != 1 || got[OverviewPoolKaggle] != 1 ||
+		got[OverviewPoolLocal] != 1 || got[OverviewPoolDevice] != 0 || len(got) != 4 {
+		t.Fatalf("深拷贝后 by_pool 丢失或错位: %+v", got)
+	}
+	if out.Sources[0].Count == nil || *out.Sources[0].Count != count {
+		t.Fatalf("深拷贝后 count 必须保留: %+v", out.Sources[0])
+	}
+	if nd := out.Sources[1]; nd.Count != nil || nd.ByPool != nil {
+		t.Fatalf("no_data 源不得被补成 0 或空聚合: %+v", nd)
+	}
+	got[OverviewPoolColab] = 99
+	if rc.Sources[0].ByPool[OverviewPoolColab] != 1 {
+		t.Fatalf("克隆与原对象共享 by_pool map: %+v", rc.Sources[0].ByPool)
+	}
+}
+
 func TestRefreshReconcilesRegistryTranscriptsRelayAndCodeg(t *testing.T) {
 	dir := t.TempDir()
 	policy, leases := writeSchedBase(t, dir)
@@ -375,6 +412,9 @@ func TestRefreshReconcilesRegistryTranscriptsRelayAndCodeg(t *testing.T) {
 		!snap.SessionReconcile.Mismatch || snap.SessionReconcile.Degraded {
 		t.Fatalf("transcript-enriched overview agrees with Codeg but independent event count does not: %+v", snap.SessionReconcile)
 	}
+	if got := snap.SessionReconcile.Sources[0].ByPool; got[OverviewPoolColab] != 1 || got[OverviewPoolKaggle] != 1 {
+		t.Fatalf("快照深拷贝后 by_pool 应保留事件源多池拆分: %+v", got)
+	}
 	if d := snap.SessionReconcile.Checks[0].Delta; d == nil || *d != -1 {
 		t.Fatalf("expected event count 2 - API count 3 = -1: %+v", snap.SessionReconcile.Checks[0])
 	}
@@ -427,6 +467,16 @@ func TestRefreshReconcilesRegistryTranscriptsRelayAndCodeg(t *testing.T) {
 		if !strings.Contains(raw, want) {
 			t.Fatalf("/api/state 缺 %s", want)
 		}
+	}
+	sr, _ := apiPayload["session_reconcile"].(map[string]any)
+	srcs, _ := sr["sources"].([]any)
+	if len(srcs) == 0 {
+		t.Fatalf("/api/state 缺 session_reconcile.sources: %v", sr)
+	}
+	first, _ := srcs[0].(map[string]any)
+	bp, _ := first["by_pool"].(map[string]any)
+	if bp[OverviewPoolColab] != float64(1) || bp[OverviewPoolKaggle] != float64(1) {
+		t.Fatalf("/api/state session_reconcile.sources[0].by_pool 丢失: %v", first)
 	}
 	page := httptest.NewRecorder()
 	h.ServeHTTP(page, httptest.NewRequest(http.MethodGet, "/", nil))

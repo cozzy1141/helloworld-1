@@ -63,6 +63,44 @@ func TestResidentAdmissionAndDrain(t *testing.T) {
 	}
 }
 
+func TestResidentFailureCooldownBlocksAdmission(t *testing.T) {
+	m, _ := newTestManager(t, testPolicy(), testUsage(800, 400, 0, 0))
+	now := time.Now()
+	c := residentCandidate()
+	c.RuntimeID = "inst-1"
+	m.Colab.Health[c.Name] = ColabHealth{
+		InstanceID: "inst-1", ConsecutiveFailures: 2, CooldownUntil: now.Add(2 * time.Minute).Unix(),
+	}
+	ok, code, why := m.candidateAdmission(c, true, 200, true, "", "", now)
+	if ok || code != WaitReasonCooldown || !strings.Contains(why, "resident cooldown") {
+		t.Fatalf("resident 冷却应拒绝: ok=%v code=%s why=%s", ok, code, why)
+	}
+	if m.fitForAffinity(c, 200, true, now) {
+		t.Fatal("affinity 也不该撞冷却中的 resident")
+	}
+	// 冷却到期后恢复。
+	m.Colab.Health[c.Name] = ColabHealth{InstanceID: "inst-1", CooldownUntil: now.Add(-time.Second).Unix()}
+	if ok, _, why := m.candidateAdmission(c, true, 200, true, "", "", now); !ok {
+		t.Fatalf("冷却到期后应放行: %s", why)
+	}
+}
+
+func TestRankCandidatesResidentFirst(t *testing.T) {
+	resident := residentCandidate()
+	resident.RuntimeTier = RuntimeTierResident
+	resident.MemAvailMB = 600 // 分数更低，也不能被 leased 挤到后面
+	leased := residentCandidate()
+	leased.Name = "colab-a"
+	leased.Kind = "colab"
+	leased.Provider = "colab"
+	leased.RuntimeTier = RuntimeTierColab
+	leased.MemAvailMB = 8192
+	got := orderByRuntimeTier([]Candidate{leased, resident})
+	if len(got) != 2 || got[0].Name != resident.Name {
+		t.Fatalf("resident 应排第一: %+v", []string{got[0].Name, got[1].Name})
+	}
+}
+
 func TestResidentWhyReadable(t *testing.T) {
 	m, _ := newTestManager(t, testPolicy(), testUsage(800, 400, 0, 0))
 	c := residentCandidate()

@@ -1,10 +1,10 @@
 // Package sessiontmp 把一个会话的临时目录钉在会话自己的 sessions 目录下，
 // 避免同租约的多个 lane 共用 /tmp 时互相踩日志和临时文件。
 //
-// 执行端 buildEnvHome 默认写平台临时目录（Linux /tmp，Windows %TEMP%），
-// 而 session 启动路径没有 extra env 注入点，所以由控制面在 argv wrapper /
-// acp envPairs 里覆盖。Windows serve 不走 POSIX shell wrapper，仍用执行端
-// 默认 TEMP；本包的目录/环境计算在两边都保持形状正确。
+// 执行端 buildEnvHome 默认写平台临时目录（Linux /tmp，Windows %TEMP%）。
+// 控制面在 argv wrapper / acp envPairs 里覆盖；Windows 原生 serve 没有 POSIX
+// wrapper，由 internal/server 在启动会话时把 TMP/TEMP/TMPDIR 直接注入子进程
+// 环境（见 Env/DirFor），两边都保持同一形状。
 package sessiontmp
 
 import (
@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/stickland1101/bridge/internal/client"
-	"github.com/stickland1101/bridge/internal/piauth"
 	"github.com/stickland1101/bridge/internal/remotepath"
 )
 
@@ -23,13 +22,24 @@ const subDir = "tmp"
 // Root 返回执行端上报的 pi sessions 根目录。
 // 与 cmd/bridge 原先的 remoteSessionsDir 同规则：显式环境 > health > child_home。
 func Root(h client.Health) string {
+	// 与 piauth.RemoteAgentDir 同规则。这里不 import piauth：server 依赖
+	// 本包，而 piauth 的测试又 import server，直接复用会形成测试 import 环。
 	if v := strings.TrimSpace(os.Getenv("BRIDGE_REMOTE_SESSION_DIR")); v != "" {
 		return remotepath.Clean(v)
 	}
 	if v := strings.TrimSpace(h.PiSessionDir); v != "" && remotepath.IsAbs(v) {
 		return remotepath.Clean(v)
 	}
-	return remotepath.Join(piauth.RemoteAgentDir(h), "sessions")
+	if v := strings.TrimSpace(os.Getenv("BRIDGE_REMOTE_AGENT_DIR")); v != "" {
+		return remotepath.Join(remotepath.Clean(v), "sessions")
+	}
+	if v := strings.TrimSpace(h.PiAgentDir); v != "" && remotepath.IsAbs(v) {
+		return remotepath.Join(remotepath.Clean(v), "sessions")
+	}
+	if v := strings.TrimSpace(h.ChildHome); v != "" && remotepath.IsAbs(v) {
+		return remotepath.Join(remotepath.Clean(v), ".pi", "agent", "sessions")
+	}
+	return "/tmp/.pi/agent/sessions"
 }
 
 // Dir 返回 sessions 根下的会话专属临时目录。根为空时不注入，
@@ -40,6 +50,63 @@ func Dir(sessionsRoot string) string {
 		return ""
 	}
 	return remotepath.Join(remotepath.Clean(sessionsRoot), subDir)
+}
+
+// DirFor 在 Dir 的基础上再加一层会话 id，避免同一执行端上的多条会话
+// 共用一个临时目录。id 会被限制成单个安全路径分量（拒绝分隔符与 ..），
+// 这样远端传来的 id 不能把 TMPDIR 指到 sessions 根之外。
+func DirFor(sessionsRoot, sessionID string) string {
+	base := Dir(sessionsRoot)
+	if base == "" {
+		return ""
+	}
+	key := sanitizeID(sessionID)
+	if key == "" {
+		return base
+	}
+	return remotepath.Join(base, key)
+}
+
+// sanitizeID 只保留路径分量安全的字符；含 ".." 的 id 整体丢弃。
+func sanitizeID(id string) string {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(id))
+	for _, r := range id {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_', r == '.':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	out := strings.Trim(b.String(), ".")
+	if out == "" || strings.Contains(out, "..") {
+		return ""
+	}
+	if len(out) > 96 {
+		out = out[:96]
+	}
+	return out
+}
+
+// Env 返回把临时目录指向 dir 的环境变量。Windows 的 Node/CMD 认 TMP/TEMP
+// 而不是 TMPDIR，所以 Windows 路径同时设三个；BRIDGE_SESSION_TMP 让执行端
+// 下游（acp-remote）知道这是服务端已经建好的会话专属目录，不要再覆盖回
+// 共享的 sessions/tmp。
+func Env(dir string) map[string]string {
+	if dir == "" {
+		return nil
+	}
+	env := map[string]string{"TMPDIR": dir, "BRIDGE_SESSION_TMP": dir}
+	if remotepath.IsWindowsAbs(dir) {
+		env["TMP"] = dir
+		env["TEMP"] = dir
+	}
+	return env
 }
 
 // Ensure 在执行端创建临时目录。创建失败只记日志并返回 false，
@@ -82,24 +149,26 @@ func Ensure(ctx context.Context, c *client.Client, dir string, logf func(format 
 // Windows 的 Node/CMD 认 TMP/TEMP 而不是 TMPDIR，所以 Windows 路径同时设三个；
 // 不修改传入切片，避免多次换后端时把上一条租约的临时目录带过去。
 func MergeEnv(envPairs []string, dir string) []string {
-	if dir == "" {
+	env := Env(dir)
+	if len(env) == 0 {
 		return envPairs
 	}
-	keys := map[string]bool{"TMPDIR": true}
-	if remotepath.IsWindowsAbs(dir) {
-		keys["TMP"] = true
-		keys["TEMP"] = true
+	keys := make(map[string]bool, len(env))
+	for k := range env {
+		keys[strings.ToUpper(k)] = true
 	}
-	out := make([]string, 0, len(envPairs)+3)
+	out := make([]string, 0, len(envPairs)+len(env))
 	for _, kv := range envPairs {
 		if k, _, _ := strings.Cut(kv, "="); keys[strings.ToUpper(k)] {
 			continue
 		}
 		out = append(out, kv)
 	}
-	out = append(out, "TMPDIR="+dir)
-	if remotepath.IsWindowsAbs(dir) {
-		out = append(out, "TMP="+dir, "TEMP="+dir)
+	// 固定顺序，测试与日志才可复现。
+	for _, k := range []string{"TMPDIR", "TMP", "TEMP", "BRIDGE_SESSION_TMP"} {
+		if v, ok := env[k]; ok {
+			out = append(out, k+"="+v)
+		}
 	}
 	return out
 }

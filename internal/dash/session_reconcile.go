@@ -170,10 +170,11 @@ func cloneSessionReconciliation(rc *SessionReconciliation) *SessionReconciliatio
 			s.AgeS = &v
 		}
 		if s.ByPool != nil {
-			s.ByPool = make(map[string]int64, len(s.ByPool))
+			byPool := make(map[string]int64, len(s.ByPool))
 			for k, v := range s.ByPool {
-				s.ByPool[k] = v
+				byPool[k] = v
 			}
+			s.ByPool = byPool
 		}
 		out.Sources[i] = s
 	}
