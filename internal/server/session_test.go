@@ -182,11 +182,11 @@ func TestSessionsDoNotConsumeJobSlots(t *testing.T) {
 	}
 }
 
-// 默认（未配 -max-sessions）保持旧语义，避免旧部署行为漂移。
-func TestMaxSessionsDefaultsToMaxJobs(t *testing.T) {
+// 默认（未配 -max-sessions）不设自设会话上限；显式配置仍生效。
+func TestMaxSessionsDefaultUnlimited(t *testing.T) {
 	srv := newTestServer(t, Config{MaxJobs: 3, AllowSession: true})
-	if h := healthOf(t, srv); h.MaxSessions != 3 || h.MaxJobs != 3 {
-		t.Fatalf("默认会话上限应等于并发上限: %+v", h)
+	if h := healthOf(t, srv); h.MaxSessions != 0 || h.MaxJobs != 3 {
+		t.Fatalf("默认会话上限应为 0（不限）: %+v", h)
 	}
 }
 

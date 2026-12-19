@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """mcp-relay 连接上限单测（MCP-RELAY-CONN-LIMIT-0100）。
 
-覆盖：上限解析（默认 64/非法回落/硬顶）、槽位上限边界、回收与幂等释放、
+覆盖：上限解析（默认不限/非法回落/硬顶）、槽位上限边界、回收与幂等释放、
 拒绝日志带 active/limit、handle 早退（bad secret）回收槽位、以及泄漏场景——
 child 先退出而 client 保持连接不断开时，pump 必须被 shutdown 唤醒回收，
 槽位与线程都必须归零（旧版 close() 唤不醒阻塞 recv 的 pump，会虚占名额）。
@@ -34,12 +34,12 @@ VALID_ARGS = ["--parent-connection-id", "conn-1",
 
 
 class ParseMaxConnTest(unittest.TestCase):
-    def test_default_64_for_empty(self):
-        self.assertEqual(m.parse_max_conn(None), 64)
-        self.assertEqual(m.parse_max_conn(""), 64)
-        self.assertEqual(m.parse_max_conn("   "), 64)
-        self.assertEqual(m.DEFAULT_MAX_CONN, 64)
-        self.assertGreaterEqual(m.MAX_CONN, 1)
+    def test_default_unlimited_for_empty(self):
+        self.assertEqual(m.parse_max_conn(None), 0)
+        self.assertEqual(m.parse_max_conn(""), 0)
+        self.assertEqual(m.parse_max_conn("   "), 0)
+        self.assertEqual(m.DEFAULT_MAX_CONN, 0)
+        self.assertGreaterEqual(m.MAX_CONN, 0)
 
     def test_explicit_value(self):
         self.assertEqual(m.parse_max_conn("32"), 32)
@@ -48,7 +48,7 @@ class ParseMaxConnTest(unittest.TestCase):
 
     def test_invalid_falls_back_to_default(self):
         for raw in ("abc", "0", "-5", "3.5", "12x"):
-            self.assertEqual(m.parse_max_conn(raw), 64, raw)
+            self.assertEqual(m.parse_max_conn(raw), 0, raw)
 
     def test_hard_cap(self):
         self.assertEqual(m.parse_max_conn("99999"), m.MAX_CONN_HARD_CAP)
@@ -156,9 +156,13 @@ class ConnLimiterTest(unittest.TestCase):
         self.assertLessEqual(len(got), 64)
         self.assertEqual(lim.snapshot(), (0, 8))
 
-    def test_non_positive_limit_rejected(self):
-        with self.assertRaises(ValueError):
-            m.ConnLimiter(0)
+    def test_negative_and_zero_are_unlimited(self):
+        for raw in (-1, 0):
+            lim = m.ConnLimiter(raw)
+            self.assertEqual(lim.limit, 0)
+            tokens = [lim.acquire() for _ in range(128)]
+            self.assertTrue(all(t is not None for t in tokens))
+            self.assertTrue(all(lim.release(t) for t in tokens))
 
 
 class AdmitConnectionTest(unittest.TestCase):
@@ -240,13 +244,13 @@ class AdmitConnectionTest(unittest.TestCase):
         self.assertIn("limit=24", lines[0])
         self.assertIn("thread_budget=49", lines[0])
 
-    def test_default_64_admitted_65th_rejected_and_disconnect_readmits(self):
-        """默认上限 64 的连接口径边界：64 准入 / 65 拒绝 / 断开后回收再准入。"""
+    def test_explicit_64_admitted_65th_rejected_and_disconnect_readmits(self):
+        """显式上限 64 的连接口径边界：64 准入 / 65 拒绝 / 断开后回收再准入。"""
         m.METRICS.reset()
         lines = []
         orig_log = m.log
         m.log = lines.append
-        lim = m.ConnLimiter(m.DEFAULT_MAX_CONN)
+        lim = m.ConnLimiter(64)
         socks = []
         tokens = []
         try:

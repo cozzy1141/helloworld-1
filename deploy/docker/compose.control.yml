@@ -96,8 +96,7 @@ services:
       - /home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw
     tmpfs:
       - /tmp
-    pids_limit: 256
-    mem_limit: "${BRIDGE_RELAY_MEM_LIMIT:-512m}"
+    mem_limit: "${BRIDGE_RELAY_MEM_LIMIT:-0}"
     stop_grace_period: 15s
     entrypoint: ["/usr/local/bin/bridge"]
     command: >
@@ -146,8 +145,7 @@ services:
       - /etc/ld.so.cache:/etc/ld.so.cache:ro
     tmpfs:
       - /tmp
-    pids_limit: 256
-    mem_limit: "${BRIDGE_A2A_MEM_LIMIT:-1g}"
+    mem_limit: "${BRIDGE_A2A_MEM_LIMIT:-0}"
     stop_grace_period: 15s
     entrypoint: ["/usr/local/bin/entrypoint-a2a-server.sh"]
     command: >
@@ -184,8 +182,7 @@ services:
       BRIDGE_OS_RELEASE: /host-os-release
     tmpfs:
       - /tmp
-    pids_limit: 256
-    mem_limit: "${BRIDGE_DASH_MEM_LIMIT:-512m}"
+    mem_limit: "${BRIDGE_DASH_MEM_LIMIT:-0}"
     stop_grace_period: 15s
     entrypoint: ["/usr/local/bin/bridge"]
     command: >
@@ -220,8 +217,7 @@ services:
       - /home/collin/.config/bridge:/home/bridge/.config/bridge:rw
     tmpfs:
       - /tmp
-    pids_limit: 256
-    mem_limit: "${BRIDGE_DASH_TASKS_MEM_LIMIT:-384m}"
+    mem_limit: "${BRIDGE_DASH_TASKS_MEM_LIMIT:-0}"
     entrypoint: ["/usr/local/bin/entrypoint-dash-tasks.sh"]
     healthcheck:
       test: ["CMD", "/usr/local/bin/healthcheck-tcp", "127.0.0.1", "8767"]
@@ -245,9 +241,9 @@ services:
       # 工具封禁名单固化在仓内（与 codeg-mcp-relay.py 默认一致）：三件套在 relay
       # 层摘除并拒绝，lane_notify 不在名单里（必须放行）；置空字符串关闭过滤。
       CODEG_MCP_RELAY_BLOCKED_TOOLS: "workspace_bash,workspace_sync,workspace_control_bash"
-      # 连接上限（MCP-RELAY-CONN-LIMIT-0100）：默认 64 = 18 路并发 x 每会话 2 条
-      # （主连接+重连瞬时叠加 36）留余量；旧版按线程数判门真实上限仅 ~12。
-      CODEG_MCP_RELAY_MAX_CONN: "${CODEG_MCP_RELAY_MAX_CONN:-64}"
+      # 连接上限（MCP-RELAY-CONN-LIMIT-0100）：默认 0=不设自设连接帽；
+      # 需要硬边界时显式设为正值（上限 1024）。旧版按线程数判门真实上限仅 ~12。
+      CODEG_MCP_RELAY_MAX_CONN: "${CODEG_MCP_RELAY_MAX_CONN:-0}"
       # 执行端目标走 executor-link 配置（已挂 /home/collin/.config/bridge）；
       # BRIDGE_EXECUTOR 默认空 = 走配置，不写死旧执行端。
       BRIDGE_EXECUTOR: "${BRIDGE_EXECUTOR:-}"
@@ -298,10 +294,7 @@ services:
       - /home/collin/.local/go:/home/collin/.local/go:ro
       - /usr/local/bin/codeg-mcp:/usr/local/bin/codeg-mcp:ro
       - /tmp:/tmp
-    # 每条连接 = handle+pump 2 线程 + codeg-mcp 子进程（及其子进程）；64 上限下
-    # 256 会先于连接上限触发，抬到 512 与 CODEG_MCP_RELAY_MAX_CONN=64 对齐。
-    pids_limit: 512
-    mem_limit: "${BRIDGE_MCP_RELAY_MEM_LIMIT:-2g}"
+    mem_limit: "${BRIDGE_MCP_RELAY_MEM_LIMIT:-0}"
     entrypoint: ["python3", "/usr/local/bin/codeg-mcp-relay"]
     healthcheck:
       test: ["CMD", "/usr/local/bin/healthcheck-tcp", "127.0.0.1", "18990"]
@@ -321,8 +314,7 @@ services:
       - /home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw
     tmpfs:
       - /tmp
-    pids_limit: 256
-    mem_limit: "${BRIDGE_MCP_BRIDGE_MEM_LIMIT:-128m}"
+    mem_limit: "${BRIDGE_MCP_BRIDGE_MEM_LIMIT:-0}"
     entrypoint: ["/usr/local/bin/bridge"]
     command: >
       mcp-bridge -listen 127.0.0.1:18995 -target 127.0.0.1:18990
@@ -356,8 +348,7 @@ services:
       - /home/collin/.ssh/known_hosts:/home/bridge/.ssh/known_hosts:rw
     tmpfs:
       - /tmp
-    pids_limit: 64
-    mem_limit: "${BRIDGE_TRANSCRIPT_SYNC_MEM_LIMIT:-256m}"
+    mem_limit: "${BRIDGE_TRANSCRIPT_SYNC_MEM_LIMIT:-0}"
     entrypoint: ["python3", "/usr/local/bin/claude-transcript-sync"]
     healthcheck:
       test:
@@ -378,8 +369,7 @@ services:
       - /home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw
     tmpfs:
       - /tmp
-    pids_limit: 256
-    mem_limit: "${BRIDGE_UI_PROXY_MEM_LIMIT:-128m}"
+    mem_limit: "${BRIDGE_UI_PROXY_MEM_LIMIT:-0}"
     entrypoint: ["/usr/local/bin/entrypoint-ui-proxy.sh"]
     healthcheck:
       test: ["CMD", "/usr/local/bin/healthcheck-tcp", "127.0.0.1", "18771"]
@@ -413,8 +403,7 @@ services:
       - /home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw
       # 复用既有 dispatch-lock-<project> 协议（/tmp 宿主共享；不是新锁）。
       - /tmp:/tmp
-    pids_limit: 128
-    mem_limit: "${BRIDGE_LANE_OWNER_MEM_LIMIT:-256m}"
+    mem_limit: "${BRIDGE_LANE_OWNER_MEM_LIMIT:-0}"
     stop_grace_period: 15s
     entrypoint: ["/usr/local/bin/entrypoint-laneq-owner.sh"]
     healthcheck:
@@ -454,8 +443,7 @@ services:
       - /home/collin/.config/bridge:/home/bridge/.config/bridge:ro
     tmpfs:
       - /tmp
-    pids_limit: 64
-    mem_limit: "${BRIDGE_CRED_BROKER_MEM_LIMIT:-256m}"
+    mem_limit: "${BRIDGE_CRED_BROKER_MEM_LIMIT:-0}"
     stop_grace_period: 10s
     entrypoint: ["/usr/local/bin/cred-broker"]
     command: ["-config", "/home/bridge/.config/bridge/cred-broker.json"]
@@ -500,8 +488,7 @@ services:
       - /home/collin/.config/bridge:/home/bridge/.config/bridge:ro
     tmpfs:
       - /tmp
-    pids_limit: 32
-    mem_limit: "${BRIDGE_CRED_LEASE_MEM_LIMIT:-128m}"
+    mem_limit: "${BRIDGE_CRED_LEASE_MEM_LIMIT:-0}"
     stop_grace_period: 20s
     entrypoint: ["/usr/local/bin/cred-lease"]
     # 路径全部来自上面的 BRIDGE_CRED_LEASE_* 环境变量；argv 里不出现 token。
@@ -524,8 +511,7 @@ services:
       - /home/collin/.config/bridge:/home/bridge/.config/bridge
     tmpfs:
       - /tmp
-    pids_limit: 64
-    mem_limit: "${BRIDGE_EXECUTOR_LINK_MEM_LIMIT:-128m}"
+    mem_limit: "${BRIDGE_EXECUTOR_LINK_MEM_LIMIT:-0}"
     entrypoint: ["/usr/local/bin/entrypoint-executor-link.sh"]
     healthcheck:
       test: ["CMD", "/bin/sh", "-c", "pgrep -f 'executor-link run' >/dev/null"]

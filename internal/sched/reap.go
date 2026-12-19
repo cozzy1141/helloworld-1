@@ -45,7 +45,7 @@ const (
 	DefaultReapCgroup                  = "system.slice/codeg.service"
 	defaultReapMinAge                  = 300 * time.Second
 	defaultReapGrace                   = 5 * time.Second
-	defaultReapMaxKills                = 20
+	defaultReapMaxKills                = 0
 	defaultReapZombieMinAge            = 120 * time.Second
 	reapMinZombieMinAge                = 60 * time.Second
 	defaultReapQueuedTimeout           = 600 * time.Second
@@ -312,11 +312,8 @@ func normalizeReapConfig(cfg ReapConfig) ReapConfig {
 	if cfg.ProbeMinAge < reapMinProbeMinAge {
 		cfg.ProbeMinAge = reapMinProbeMinAge
 	}
-	if cfg.MaxKills == 0 {
-		cfg.MaxKills = defaultReapMaxKills
-	}
 	if cfg.MaxKills < 0 {
-		cfg.MaxKills = reapUnlimitedKill
+		cfg.MaxKills = 0
 	}
 	if cfg.StatePath == "" {
 		cfg.StatePath = DefaultReapStatePath()
@@ -415,7 +412,7 @@ func ReapCodegAdapters(cfg ReapConfig) (ReapReport, error) {
 	for _, g := range eligible {
 		for _, p := range g.EligiblePIDs {
 			rep.Eligible++
-			if remaining <= 0 {
+			if cfg.MaxKills > 0 && remaining <= 0 {
 				rep.Skipped++
 				continue
 			}

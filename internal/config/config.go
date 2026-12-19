@@ -84,11 +84,11 @@ const (
 const (
 	DefaultRelayListen       = "127.0.0.1:18880"
 	DefaultChildHome         = "/tmp"
-	DefaultSessionMemReserve = int64(512)
-	DefaultSessionMemSafety  = 1.3
+	DefaultSessionMemReserve = int64(0)
+	DefaultSessionMemSafety  = 1.0
 	DefaultSessionMemWarmup  = 30 * time.Second
-	DefaultSessionMaxCeiling = 256
-	DefaultSessionMin        = 1
+	DefaultSessionMaxCeiling = 0
+	DefaultSessionMin        = 0
 	DefaultCapacityRefresh   = 5 * time.Second
 
 	MinTokenLen     = 24 // 与 serve.go 的 fail-closed 长度一致
@@ -377,8 +377,8 @@ func (c Config) Validate() error {
 	if c.SessionMaxCeiling < -1 {
 		errs = append(errs, fmt.Errorf("%s=%d 非法（-1=不设上限，其余须 >=0）", EnvSessionMaxCeiling, c.SessionMaxCeiling))
 	}
-	if c.SessionMin < 1 {
-		errs = append(errs, fmt.Errorf("%s=%d 必须 >= 1", EnvSessionMin, c.SessionMin))
+	if c.SessionMin < 0 {
+		errs = append(errs, fmt.Errorf("%s=%d 不能为负（0=不设下限）", EnvSessionMin, c.SessionMin))
 	}
 	if c.SessionCapacityRefresh <= 0 {
 		errs = append(errs, fmt.Errorf("%s=%s 必须大于 0", EnvSessionCapacityRef, c.SessionCapacityRefresh))

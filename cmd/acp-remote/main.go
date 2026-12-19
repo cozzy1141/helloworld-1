@@ -44,7 +44,6 @@ import (
 	"github.com/stickland1101/bridge/internal/dispatch"
 	"github.com/stickland1101/bridge/internal/laneinbox"
 	"github.com/stickland1101/bridge/internal/mcpbridge"
-	"github.com/stickland1101/bridge/internal/memtune"
 	"github.com/stickland1101/bridge/internal/pathmap"
 	"github.com/stickland1101/bridge/internal/pathrewrite"
 	"github.com/stickland1101/bridge/internal/piauth"
@@ -1547,7 +1546,7 @@ func parseAcpFlags(args []string) (*acpFlags, error) {
 	queuePriority := fs.Int("queue-priority", 0, "排队优先级（越大越先）")
 	queueDeadline := fs.Duration("queue-deadline", 0, "排队截止时间（从启动起算；0=只用 -wait）")
 	syncMode := fs.String("sync", syncModePushIfManifestMismatch, "工作区同步：none|push|pull|both|push-if-manifest-mismatch（默认会话级按 manifest 判断）")
-	syncMaxMB := fs.Int64("sync-max-mb", 64, "push 前本地目录大小上限（MB，0=不限）")
+	syncMaxMB := fs.Int64("sync-max-mb", 0, "push 前本地目录大小上限（MB，0=不限；默认不限）")
 	syncIfMissing := fs.Bool("sync-if-missing", true, "远端 cwd 不存在时先把本地工作区推上去（新 runtime 自愈）")
 	estMB := fs.Int64("est-mb", 0, "远端进程预估常驻内存 MB（0=读 BRIDGE_EST_MB，再按 agent 策略值）")
 	traceFlag := fs.String("trace", "", "trace id（默认随机生成）")
@@ -1632,10 +1631,7 @@ func resolvePinOptions(f *acpFlags) (lease sched.PinLease, mode string, affinity
 }
 
 func main() {
-	// 第二部署容器内存优化（可单项回滚）：acp-remote 通常由 agent spec 注入
-	// GOMEMLIMIT=64MiB，此处不覆盖；仅补 GOGC 默认值。预计每路省 1-2MiB RSS，
-	// 风险：长上下文导出时 GC 更频繁，env GOGC 可覆盖。
-	memtune.Apply(memtune.Defaults{MemoryLimit: "64MiB", GCPercent: 75})
+	// 不预设 GOMEMLIMIT/GOGC 自设帽；需要边界时由部署/驱动显式注入 env。
 	f, err := parseAcpFlags(os.Args[1:])
 	if err != nil {
 		if errors.Is(err, errNoAdapter) {

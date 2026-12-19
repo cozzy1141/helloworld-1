@@ -53,8 +53,8 @@ shim ── 连上 ────► NoteRemoteSuccess ─────────
 | 排空窗口 | `drain_before_s=600` | `colab draining: 8m0s left < 10m0s` | 否 |
 | 手动排空 | 无 | `colab drain: maintenance（25m0s left）` | 否 |
 | 连续失败冷却 | 2 次 / 300s 起 | `colab cooldown: 4m0s left` | 否 |
-| 保留槽位 | `reserve_slots=1` | `colab reserve: 1/2 sessions, 1 reserved` | 否 |
-| 内存/负载 | 85% / 1.0×CPU | `colab memory 91% > 85%` | 否 |
+| 保留槽位 | `reserve_slots=0`（不预留） | `colab reserve: 0/2 sessions, 0 reserved` | 否 |
+| 内存/负载 | 默认 0=不设自设阈值（显式正数生效） | `colab memory 91% > 85%` | 否 |
 
 **fatal** 表示连接续也没有意义（租约过期/停止/丢失/未知），调度器会同时作废
 该会话的持久 affinity。非 fatal 只阻止新会话，已有会话仍可继续跑或接续。
@@ -74,9 +74,9 @@ Colab 就排在它后面。Colab 只有 2 vCPU 且随时可能被回收，不应
     "require_lease": true,
     "drain_before_s": 600,
     "min_remaining_s": 900,
-    "reserve_slots": 1,
-    "max_load_per_cpu": 1.0,
-    "max_mem_used_pct": 85,
+    "reserve_slots": 0,
+    "max_load_per_cpu": 0,
+    "max_mem_used_pct": 0,
     "failure_threshold": 2,
     "failure_cooldown_s": 300,
     "affinity_scope": "lease",
@@ -85,8 +85,9 @@ Colab 就排在它后面。Colab 只有 2 vCPU 且随时可能被回收，不应
 }
 ```
 
-- `reserve_slots`: `0` 表示用默认 1；**负值**表示不保留（normalize 保留 -1，
-  不再改成 0）。
+- `reserve_slots`: 默认 `0` 表示不预留；负值 normalize 为 `0`（不再保留 -1），
+  显式正数才预留指定槽位。`max_load_per_cpu`/`max_mem_used_pct` 默认 `0` 不限，
+  显式正数才启用对应准入闸门。
 - `affinity_scope`: `lease`（默认）表示 Colab runtime 换代即忘掉 affinity；
   `backend` 退回旧的"只看后端名"语义。
 - `prefer_stable`: 默认 true。常驻执行端（如 `agent`）能接时优先用它，Colab
@@ -104,7 +105,7 @@ Colab 就排在它后面。Colab 只有 2 vCPU 且随时可能被回收，不应
   "priority": 50,
   "session": true,
   "exec": true,
-  "max_concurrent": 2,
+  "max_concurrent": 0,
   "agents": []
 }
 ```
@@ -177,18 +178,13 @@ bridge sched why /work -agent pi                        # remote order 第一是
 
 ### 9.1 `reserve_slots` 在两槽 runtime 上等于「只准用一个」
 
-判定式是 `free <= reserved` 即拒绝。`max_sessions=2` + `reserve_slots=1`
-时，只有 **0 个会话在跑**才准入（2 <= 1 不成立，1 <= 1 成立），看起来像
-"容量永远不够"。两个槽位的 CPU runtime 建议：
-
-```json
-{ "colab": { "reserve_slots": -1 } }
-```
-
-负值表示不保留；detach grace（默认 90s）结束后槽位立刻释放，断线重连不需要
-预留位。真要大并发优先开启执行端动态容量（`BRIDGE_SESSION_MEM_MB`，默认部署已设
-300）：上限按 `当前会话数 + 空余内存/(会话占用/会话数) - 1` 实时折算，不必再手工
-抬 `-max-sessions`；未开启动态容量时才需要重启 serve 调大固定值。
+判定式是 `free <= reserved` 即拒绝。历史上 `max_sessions=2` + `reserve_slots=1`
+时只有 **0 个会话在跑**才准入，看起来像"容量永远不够"；现在默认
+`reserve_slots=0`（负值也 normalize 为 0）且不预设固定 `max_sessions` 帽。
+detach grace（默认 90s）结束后槽位立刻释放，断线重连不需要预留位。需要按
+实测内存折算时显式设置执行端 `BRIDGE_SESSION_MEM_MB` 正数（默认 0 关闭动态
+容量/不预设成本帽）：上限按 `当前会话数 + 空余内存/(实测会话占用) - 1`
+实时折算，不必手工抬 `-max-sessions`。
 
 ### 9.2 `:18881` 的所有权：systemd 与 cron 抢端口
 

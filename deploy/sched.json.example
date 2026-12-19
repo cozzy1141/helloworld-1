@@ -2,10 +2,10 @@
   "mode": "observe",
   "local": {
     "cgroup": "",
-    "mem_reserve_mb": 300,
-    "safety_mb": 200,
-    "max_local_cli": 1,
-    "max_local_adapters": 8,
+    "mem_reserve_mb": 0,
+    "safety_mb": 0,
+    "max_local_cli": 0,
+    "max_local_adapters": 0,
     "agent_cost_mb": {
       "claude": 450,
       "pi": 80,
@@ -18,15 +18,15 @@
       "codex": 64,
       "default": 100
     },
-    "pressure_full_limit": 10,
+    "pressure_full_limit": 0,
     "overflow_no_executor": true,
-    "resume_cost_mb": 180,
-    "resume_safety_mb": 32
+    "resume_cost_mb": 0,
+    "resume_safety_mb": 0
   },
   "remote": {
-    "mem_reserve_mb": 512,
-    "safety": 1.3,
-    "max_load_per_cpu": 1.0,
+    "mem_reserve_mb": 0,
+    "safety": 1.0,
+    "max_load_per_cpu": 0,
     "queue_wait_s": 30,
     "est_mb": {
       "claude": 300,
@@ -37,9 +37,9 @@
   },
   "affinity": {
     "enabled": true,
-    "ttl_hours": 168,
-    "max_entries": 2000,
-    "wait_s": 15,
+    "ttl_hours": 0,
+    "max_entries": 0,
+    "wait_s": 0,
     "strict": false
   },
   "colab": {
@@ -47,9 +47,9 @@
     "require_lease": true,
     "drain_before_s": 600,
     "min_remaining_s": 900,
-    "reserve_slots": 1,
-    "max_load_per_cpu": 1.0,
-    "max_mem_used_pct": 85,
+    "reserve_slots": 0,
+    "max_load_per_cpu": 0,
+    "max_mem_used_pct": 0,
     "failure_threshold": 2,
     "failure_cooldown_s": 300,
     "affinity_scope": "lease",

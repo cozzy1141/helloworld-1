@@ -168,7 +168,7 @@ func (s *Server) memoryInputs() capacityInputs {
 // 动态模式下 -max-sessions 不再当硬顶（否则用户写了 6 就永远用不到空闲内存），
 // 上限由用户要求的公式决定：
 //
-//	当前会话数 + 空余内存 / 平均当前会话内存占用 - 1
+//	当前会话数 + 空余内存 / 平均当前会话内存占用
 //
 // 再用 -session-max-ceiling 兜一个防止公式失控的绝对上限。-max-sessions 只在
 // 关闭动态容量时作为固定上限。
@@ -250,11 +250,9 @@ func (s *Server) capacity() sessionCapacity {
 	// 用采样瞬间的会话数，而不是当前值：MemAvailable 是采样时的快照，
 	// 在 TTL 内新起的会话还没反映到余量里，不能重复加分。
 	//
-	// -1 是公式里的安全余量：余量恰好等于 N 个会话的预算时只再放 N-1 个，
-	// 否则最后一个会话一加载就把内存顶满（这是 OOM 的典型触发点）。
 	sampled := in.Sessions
-	limit := sampled + extra - 1
-	if limit < s.cfg.SessionMin {
+	limit := sampled + extra
+	if s.cfg.SessionMin > 0 && limit < s.cfg.SessionMin {
 		limit = s.cfg.SessionMin
 	}
 	// 已经超过新上限的会话不杀；只停止继续放新会话，所以展示上限至少等于在用数。
@@ -264,9 +262,6 @@ func (s *Server) capacity() sessionCapacity {
 	// 动态模式不使用 -max-sessions 硬顶；只保留一个防止公式失控的绝对上限。
 	if out.Ceiling > 0 && limit > out.Ceiling {
 		limit = out.Ceiling
-	}
-	if limit < 1 && s.cfg.AllowSession {
-		limit = 1
 	}
 	out.Limit = limit
 	out.Sessions = sampled
@@ -278,7 +273,7 @@ func (s *Server) capacity() sessionCapacity {
 	if out.Ceiling > 0 {
 		ceiling = fmt.Sprintf("%d", out.Ceiling)
 	}
-	out.Reason = fmt.Sprintf("%d 在用 + %dMB/%dMB（%s 声明=%dMB%s）− 1 余量 = %d，动态上限=%s，固定配置=%d；宿主余量=%dMB cgroup余量=%dMB reserve=%dMB",
+	out.Reason = fmt.Sprintf("%d 在用 + %dMB/%dMB（%s 声明=%dMB%s）= %d，动态上限=%s，固定配置=%d；宿主余量=%dMB cgroup余量=%dMB reserve=%dMB",
 		sampled, budget, out.PerSessionMB, measured, declared, safetyNote(out.MeasuredMB, s.cfg.SessionMemSafety),
 		limit, ceiling, cap, in.HostAvailMB, in.CgroupHeadroomMB, s.cfg.SessionMemReserveMB)
 	return out
@@ -305,7 +300,7 @@ func (s *Server) tryTakeQueuedSlot(w *slotWaiter) bool {
 	if len(s.waiters) == 0 || s.waiters[0] != w {
 		return false
 	}
-	if s.slotsUsed >= s.effectiveMaxSessions() {
+	if limit := s.effectiveMaxSessions(); limit > 0 && s.slotsUsed >= limit {
 		return false
 	}
 	s.waiters[0] = nil

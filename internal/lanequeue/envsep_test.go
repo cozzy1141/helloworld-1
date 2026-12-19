@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/stickland1101/bridge/internal/envsep"
 )
 
 func testTierStore(t *testing.T, maxDepth, maxBT int) *Store {
@@ -21,7 +23,11 @@ func testTierStore(t *testing.T, maxDepth, maxBT int) *Store {
 	s, err := Open(Options{
 		Path: filepath.Join(dir, "q.db"), MaxDepth: maxDepth, MaxBacktestDepth: maxBT,
 		LedgerPath: filepath.Join(dir, "dispatches.jsonl"),
-		Now:        func() time.Time { return now },
+		EnvPolicy: envsep.Policy{
+			BacktestMaxMemMB: 1024, BacktestMaxCPUPct: 50,
+			BacktestMaxDiskMB: 8192, BacktestMaxRuntimeS: 7200,
+		},
+		Now: func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatalf("Open: %v", err)

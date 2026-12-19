@@ -51,9 +51,6 @@ const (
 	coldStartInitBudgetDefault    = 20 * time.Second
 	coldStartReadyBudgetDefault   = 45 * time.Second
 	coldStartProgressEveryDefault = 10 * time.Second
-	// coldStartMaxPending 限制待应答请求表的规模（codeg 一次连接只会发个位数
-	// 请求；上限只是防御，不让排队期无界增长）。
-	coldStartMaxPending = 32
 	// coldStartErrCode 是冷启动预算耗尽时回给 codeg 的 JSON-RPC 错误码
 	//（-32001 与排队耗尽的 -32000 区分开，便于日志/面板归因）。
 	coldStartErrCode = -32001
@@ -188,9 +185,6 @@ func (c *coldStart) observeClientLine(line []byte) {
 		return // adapter 已就绪：不再需要冷启动观测
 	}
 	if _, ok := c.pending[key]; !ok {
-		if len(c.order) >= coldStartMaxPending {
-			return
-		}
 		c.order = append(c.order, key)
 	}
 	c.pending[key] = method

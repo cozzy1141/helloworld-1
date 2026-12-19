@@ -85,4 +85,4 @@ codeg v0.48.0（与部署版同版）`src-tauri/src/acp/connection.rs`：
   注意宿主机 `/tmp` 没有挂进 executor 容器，容器内那份是 `docker cp` 拷进去的，
   容器重建会丢，届时从宿主机那份再拷。
 - `TarGz` 的 `SkipDirs` 含 `node_modules`/`.git`，同步口径约 51.9MB，
-  未超 `-sync-max-mb` 默认 64MB。
+  当时未超旧 `-sync-max-mb` 默认 64MB（新默认 0=不限，显式正数才限制）。

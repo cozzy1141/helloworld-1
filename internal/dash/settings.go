@@ -269,10 +269,9 @@ func (c *Collector) saveSched(raw json.RawMessage) error {
 	if err := json.Unmarshal(raw, &pol); err != nil {
 		return fmt.Errorf("sched 配置非法：%w", err)
 	}
-	// 两处 max_load_per_cpu 是不同调度门；normalize 会把 <=0 悄悄改成
-	// 1.0，写入口要显式拒绝，避免用户以为保存成功但值被改掉。
-	if pol.Remote.MaxLoadPerCPU <= 0 || pol.Colab.MaxLoadPerCPU <= 0 {
-		return fmt.Errorf("sched remote/colab.max_load_per_cpu 必须 > 0（remote=%v, colab=%v）",
+	// 0 合法（=不设上限）；负值非法。
+	if pol.Remote.MaxLoadPerCPU < 0 || pol.Colab.MaxLoadPerCPU < 0 {
+		return fmt.Errorf("sched remote/colab.max_load_per_cpu 不能为负（0=不设上限），得到 remote=%v, colab=%v",
 			pol.Remote.MaxLoadPerCPU, pol.Colab.MaxLoadPerCPU)
 	}
 	if err := validateRouting(pol.Routing, c.knownBackendNames()); err != nil {
@@ -339,14 +338,10 @@ func (c *Collector) saveBackends(req []settingsBackendIn, maxLoad *float64) erro
 	}
 	disk.Backends = merged
 	if maxLoad != nil {
-		if *maxLoad <= 0 {
-			return fmt.Errorf("max_load_per_cpu 必须 > 0，得到 %v", *maxLoad)
+		if *maxLoad < 0 {
+			return fmt.Errorf("max_load_per_cpu 不能为负（0=不设上限），得到 %v", *maxLoad)
 		}
 		disk.MaxLoadPerCPU = *maxLoad
-	} else if disk.MaxLoadPerCPU <= 0 {
-		// 文件里没写该键时 Load 会默认 1.0；落盘时写明生效值，避免
-		// 文件里留一个会被 Load 纠正的 0。
-		disk.MaxLoadPerCPU = 1.0
 	}
 	out, err := json.MarshalIndent(disk, "", "  ")
 	if err != nil {

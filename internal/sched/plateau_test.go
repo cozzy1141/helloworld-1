@@ -174,11 +174,11 @@ func TestPlateauHeadroomGate(t *testing.T) {
 		t.Fatalf("headroom 门应拒绝: %+v", res)
 	}
 
-	// MemAvailable 未知：不假装有内存。
+	// MemAvailable 未知：没有遥测时不凭预设成本拒绝。
 	res = l.Admit(AdmitRequest{Kind: AdmissionKindDispatch, ReserveMB: 150, CostMB: 100, Now: now},
 		ledgerUsage(0))
-	if res.Admitted || res.Reason != AdmitReasonHeadroomGate {
-		t.Fatalf("MemAvailable 未知应拒绝: %+v", res)
+	if !res.Admitted {
+		t.Fatalf("MemAvailable 未知不应自设准入上限: %+v", res)
 	}
 }
 
@@ -284,9 +284,9 @@ func TestPlateauConfigOmittedWhenUnset(t *testing.T) {
 
 func TestPlateauConfigDefaultsAndOverride(t *testing.T) {
 	d := DefaultPolicy().plateau()
-	if d.PlateauCostMB != 100 || d.PlateauWindowS != 180 || d.SteadyCostMB != 16 ||
-		d.HeadroomGateMB != 184 || d.CalibrateIntervalS != 15 || d.WakeRateS != 45 || d.WakeBurst != 2 {
-		t.Fatalf("默认值不符: %+v", d)
+	if d.PlateauCostMB != 0 || d.PlateauWindowS != 180 || d.SteadyCostMB != 0 ||
+		d.HeadroomGateMB != 0 || d.CalibrateIntervalS != 15 || d.WakeRateS != 0 || d.WakeBurst != 0 {
+		t.Fatalf("默认值应为不设自设上限/估算（保留相位窗口/采样间隔）: %+v", d)
 	}
 	if !d.IsEnabled() {
 		t.Fatal("plateau 默认应开启")
@@ -405,12 +405,8 @@ func TestPlateauCalibrationIntervalDedupAndNonZero(t *testing.T) {
 
 	for _, dt := range []time.Duration{0, 5 * time.Second, 14 * time.Second} {
 		st := l.Status(usage, 150, now.Add(dt))
-		// 节流窗口内只有首次采信实测 RSS=90，窗口内按年龄→成本记 100；
-		// 两者都必须是非零真实值，且不能每轮都触发校准日志。
-		wantLedger := int64(100)
-		if dt == 0 {
-			wantLedger = 90
-		}
+		// 每轮实时 RSS 都直接计量；校准日志按 15s 节流。
+		wantLedger := int64(90)
 		if st.LedgerMB != wantLedger || st.Adapters != 1 || st.PlateauAdapters != 1 {
 			t.Fatalf("dt=%s 账本应保留非零值: %+v", dt, st)
 		}

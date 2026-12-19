@@ -44,11 +44,11 @@ const (
 
 // Defaults from the internal lane-queue investigation (docs/lane-queue-internal-20261216.md).
 const (
-	DefaultMaxDepth     = 26
+	DefaultMaxDepth     = 0
 	DefaultHardMaxDepth = 512
 	// Backtest tickets have their own queue quota so a pile of backtests can
 	// never consume the production lane queue depth.
-	DefaultMaxBacktestDepth     = 4
+	DefaultMaxBacktestDepth     = 0
 	DefaultHardMaxBacktestDepth = 64
 	DefaultTTL                  = 45 * time.Minute
 	DefaultGrantLease           = 2 * time.Minute
@@ -142,11 +142,11 @@ func normalizeOptions(o Options) Options {
 	if o.HardMaxDepth <= 0 {
 		o.HardMaxDepth = DefaultHardMaxDepth
 	}
-	if o.MaxDepth <= 0 {
-		o.MaxDepth = DefaultMaxDepth
+	if o.MaxDepth < 0 {
+		o.MaxDepth = 0
 	}
-	if o.MaxBacktestDepth <= 0 {
-		o.MaxBacktestDepth = DefaultMaxBacktestDepth
+	if o.MaxBacktestDepth < 0 {
+		o.MaxBacktestDepth = 0
 	}
 	o.EnvPolicy = o.EnvPolicy.Normalize()
 	if o.DefaultTTL <= 0 {
@@ -1020,7 +1020,7 @@ func (s *Store) Enqueue(ctx context.Context, req EnqueueRequest) (EnqueueResult,
 	var limits envsep.Limits
 	var sessionTmp string
 	if tier == envsep.TierBacktest {
-		if req.EstMB > 0 && req.EstMB > s.opts.EnvPolicy.BacktestMaxMemMB {
+		if m := s.opts.EnvPolicy.BacktestMaxMemMB; m > 0 && req.EstMB > 0 && req.EstMB > m {
 			return EnqueueResult{}, fmt.Errorf("%w: est_mb=%d exceeds backtest cap %d",
 				ErrInvalid, req.EstMB, s.opts.EnvPolicy.BacktestMaxMemMB)
 		}
@@ -1090,7 +1090,7 @@ func (s *Store) Enqueue(ctx context.Context, req EnqueueRequest) (EnqueueResult,
 	if tier == envsep.TierBacktest {
 		maxDepth = s.opts.MaxBacktestDepth
 	}
-	if depth >= maxDepth {
+	if maxDepth > 0 && depth >= maxDepth {
 		return EnqueueResult{}, &QueueFullError{Depth: depth, MaxDepth: maxDepth, Tier: req.EnvTier, RetryAfter: DefaultRetryAfter}
 	}
 	nowMS := now.UnixMilli()
@@ -1351,9 +1351,6 @@ func (s *Store) Get(ctx context.Context, ref string) (Ticket, error) {
 
 // List returns tickets ordered active-first then priority/enqueue order.
 func (s *Store) List(ctx context.Context, state string, limit int) ([]Ticket, error) {
-	if limit <= 0 {
-		limit = 100
-	}
 	q := `SELECT ` + ticketCols + ` FROM tickets`
 	args := []any{}
 	if state != "" {
@@ -1363,8 +1360,11 @@ func (s *Store) List(ctx context.Context, state string, limit int) ([]Ticket, er
 	q += ` ORDER BY CASE state
 		WHEN 'queued' THEN 0 WHEN 'granted' THEN 1 WHEN 'dispatched' THEN 2
 		WHEN 'unknown' THEN 3 ELSE 4 END,
-		priority DESC, enqueued_at_ms ASC, ticket_id ASC LIMIT ?`
-	args = append(args, limit)
+		priority DESC, enqueued_at_ms ASC, ticket_id ASC`
+	if limit > 0 {
+		q += ` LIMIT ?`
+		args = append(args, limit)
+	}
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("lanequeue: list: %w", err)
@@ -2226,9 +2226,6 @@ func MissingView(path string, maxDepth int) *View {
 	}
 	if abs, err := filepath.Abs(path); err == nil {
 		path = abs
-	}
-	if maxDepth <= 0 {
-		maxDepth = DefaultMaxDepth
 	}
 	return &View{
 		Path:        path,

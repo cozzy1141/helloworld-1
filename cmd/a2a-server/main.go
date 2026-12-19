@@ -25,7 +25,6 @@ import (
 	bridgea2a "github.com/stickland1101/bridge/internal/a2a"
 	"github.com/stickland1101/bridge/internal/a2aacp"
 	"github.com/stickland1101/bridge/internal/a2aserver"
-	"github.com/stickland1101/bridge/internal/memtune"
 	"google.golang.org/grpc"
 )
 
@@ -125,9 +124,7 @@ func workspaceResolver(tasks taskstore.Store, sessions a2aserver.SessionStore, f
 }
 
 func main() {
-	// 第二部署容器内存优化（可单项回滚）：GOMEMLIMIT/GOGC 默认值，env 显式设置优先。
-	// 预计省 3-8MiB RSS；风险：大响应突发时 GC 更频繁，env 可覆盖。
-	memtune.Apply(memtune.Defaults{MemoryLimit: "128MiB", GCPercent: 75})
+	// 不预设 GOMEMLIMIT/GOGC 自设帽；需要边界时由部署显式设置 env。
 	var (
 		addr             = flag.String("addr", ":8080", "listen address")
 		publicURL        = flag.String("public-url", "", "externally reachable base URL (default derived from -addr)")

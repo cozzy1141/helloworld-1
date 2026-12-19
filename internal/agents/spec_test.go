@@ -285,10 +285,8 @@ func TestRenderSpecPiDropsCwd(t *testing.T) {
 	}
 }
 
-// HIB-GOMEMLIMIT：驱动渲染出的 remote spec 必须带默认 GOMEMLIMIT。
-// P1 探针（reports/hibernate-p1-20261202.md）实测不设时平台期 93.7MiB/252s，
-// 设 64MiB 后 64.2MiB/46s（HWM 70.8MiB）且回合延迟无恶化。
-func TestRenderSpecInjectsGOMEMLimit(t *testing.T) {
+// 不再给任务 spec 预设 GOMEMLIMIT/线程池/重连等待帽；需要时由模板或驱动显式设置。
+func TestRenderSpecDoesNotPresetMemoryOrResumeLimits(t *testing.T) {
 	all := All()
 	if len(all) == 0 {
 		t.Fatal("没有注册任何驱动")
@@ -299,22 +297,18 @@ func TestRenderSpecInjectsGOMEMLimit(t *testing.T) {
 			t.Fatalf("%s 渲染失败: %v", d.RegistryID, err)
 		}
 		for plat, tgt := range spec.Spec.Binary {
-			if got := tgt.Env["GOMEMLIMIT"]; got != acpRemoteGOMEMLimit {
-				t.Errorf("%s/%s GOMEMLIMIT = %q，期望 %q", d.RegistryID, plat, got, acpRemoteGOMEMLimit)
+			for _, key := range []string{"GOMEMLIMIT", "UV_THREADPOOL_SIZE", "BRIDGE_RESUME_MAX_ATTEMPTS", "BRIDGE_RESUME_MAX_WAIT_S"} {
+				if got, ok := tgt.Env[key]; ok {
+					t.Errorf("%s/%s 不应预设 %s=%q", d.RegistryID, plat, key, got)
+				}
 			}
-			// 兜底不能挤掉模板已有 env。
 			if tgt.Env["BRIDGE_CONFIG"] != "/home/collin/.config/bridge/backends.json" {
 				t.Errorf("%s/%s 模板 env 被破坏: %v", d.RegistryID, plat, tgt.Env)
-			}
-			// 兜底值只进 env，不进 argv（避免和密钥混在命令行里）。
-			if hasPair(tgt.Args, "-set", "GOMEMLIMIT="+acpRemoteGOMEMLimit) {
-				t.Errorf("%s/%s GOMEMLIMIT 不应进 -set: %v", d.RegistryID, plat, tgt.Args)
 			}
 		}
 	}
 }
 
-// 模板显式写了 GOMEMLIMIT 时不被兜底覆盖（允许单机/激进档覆盖）。
 func TestRenderSpecKeepsExplicitGOMEMLimit(t *testing.T) {
 	tpl := opencodeTemplate()
 	tgt := tpl.Spec.Binary["linux-x86_64"]
@@ -334,7 +328,6 @@ func TestRenderSpecKeepsExplicitGOMEMLimit(t *testing.T) {
 	}
 }
 
-// 驱动级 Env 显式设置同样优先于默认值。
 func TestRenderSpecDriverEnvOverridesGOMEMLimit(t *testing.T) {
 	d := Driver{
 		RegistryID:  "pi-remote",
@@ -352,9 +345,7 @@ func TestRenderSpecDriverEnvOverridesGOMEMLimit(t *testing.T) {
 	}
 }
 
-// antigravity 走独立渲染路径（RenderAntigravitySpec），不走 RenderSpec，
-// 必须同样带默认 GOMEMLIMIT，否则 9 个 agent 里会漏一个。
-func TestRenderAntigravitySpecInjectsGOMEMLimit(t *testing.T) {
+func TestRenderAntigravitySpecDoesNotPresetLimits(t *testing.T) {
 	raw, err := RenderAntigravitySpec("antigravity-remote")
 	if err != nil {
 		t.Fatal(err)
@@ -373,16 +364,10 @@ func TestRenderAntigravitySpecInjectsGOMEMLimit(t *testing.T) {
 	if !ok {
 		t.Fatal("antigravity spec 缺少 linux-x86_64 目标")
 	}
-	if got := tgt.Env["GOMEMLIMIT"]; got != acpRemoteGOMEMLimit {
-		t.Errorf("antigravity GOMEMLIMIT = %q，期望 %q", got, acpRemoteGOMEMLimit)
-	}
-}
-
-// 兜底 helper 对 nil map 也不能 panic。
-func TestApplyAcpRemoteGOMEMLimitNil(t *testing.T) {
-	env := applyAcpRemoteGOMEMLimit(nil)
-	if env["GOMEMLIMIT"] != acpRemoteGOMEMLimit {
-		t.Errorf("nil env 未补默认值: %v", env)
+	for _, key := range []string{"GOMEMLIMIT", "UV_THREADPOOL_SIZE", "BRIDGE_RESUME_MAX_ATTEMPTS", "BRIDGE_RESUME_MAX_WAIT_S"} {
+		if got, ok := tgt.Env[key]; ok {
+			t.Errorf("antigravity 不应预设 %s=%q", key, got)
+		}
 	}
 }
 

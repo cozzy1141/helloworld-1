@@ -139,9 +139,10 @@ func humanDuration(seconds int64) string {
 	return fmt.Sprintf("%d天%d小时", d, h)
 }
 
-// Kaggle 预算文件的每日 starts 配额（colab-lab kaggle-lease-budget.json）：
+// Kaggle 预算文件（colab-lab kaggle-lease-budget.json）只记录当日已用 starts：
 // {"version":1,"day":"YYYY-MM-DD","accounts":{"<slug>":used}}。
-const defaultKaggleBudgetCap = 10
+// 文件本身不含配额；bridge 只读展示 used，不臆造固定 cap/remaining。
+const defaultKaggleBudgetCap = 0
 
 // KaggleBudgetAccount 是单个账号（slug）的当日预算使用情况。
 type KaggleBudgetAccount struct {
@@ -179,13 +180,15 @@ func loadKaggleBudget(path string) KaggleBudget {
 		if used < 0 {
 			used = 0
 		}
-		out.Accounts = append(out.Accounts, KaggleBudgetAccount{
-			Slug: slug, Used: used, Cap: defaultKaggleBudgetCap,
-			Remaining: defaultKaggleBudgetCap - used,
-		})
-		if out.Accounts[len(out.Accounts)-1].Remaining < 0 {
-			out.Accounts[len(out.Accounts)-1].Remaining = 0
+		acct := KaggleBudgetAccount{Slug: slug, Used: used}
+		if defaultKaggleBudgetCap > 0 {
+			acct.Cap = defaultKaggleBudgetCap
+			acct.Remaining = defaultKaggleBudgetCap - used
+			if acct.Remaining < 0 {
+				acct.Remaining = 0
+			}
 		}
+		out.Accounts = append(out.Accounts, acct)
 	}
 	sort.Slice(out.Accounts, func(i, j int) bool { return out.Accounts[i].Slug < out.Accounts[j].Slug })
 	return out

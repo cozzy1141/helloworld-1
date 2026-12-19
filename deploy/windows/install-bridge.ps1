@@ -285,14 +285,8 @@ if (-not $deviceName) { $deviceName = ($env:COMPUTERNAME).ToLowerInvariant() }
 if ($deviceName -notmatch "^[a-z0-9_-]{1,32}$") {
     throw "Device name '$deviceName' is invalid: lowercase letters, digits, '-' and '_' only, max 32. Pass -Name or use the name bound to the enrollment code."
 }
-# max-jobs is one-shot task concurrency, not session slots; default it to CPU count.
-# Session capacity is derived from -session-mem-mb at runtime; -max-sessions is
-# only the fallback when dynamic capacity is disabled, so a 4C/8G box is no
-# longer hard-locked to 2 sessions.
-$cpu = [Environment]::ProcessorCount
-if ($cpu -le 0) { $cpu = 2 }
-if ($MaxJobs -le 0) { $MaxJobs = [Math]::Min(64, [Math]::Max(2, $cpu)) }
-if ($maxConcurrent -le 0) { $maxConcurrent = [Math]::Min(64, [Math]::Max(2, $cpu)) }
+# max-jobs and max-sessions stay explicitly supplied by the caller or unlimited (0).
+# Session capacity is derived from -session-mem-mb at runtime when configured.
 if ($SessionMemReserveMB -lt 0) { $SessionMemReserveMB = 0 }
 
 if (-not $connect) {

@@ -79,7 +79,7 @@ func (s *Store) Poll(ctx context.Context, in PollInput) (PollResult, error) {
 	if limit == 0 {
 		limit = DefaultPollLimit
 	}
-	if limit > MaxPollLimit {
+	if MaxPollLimit > 0 && limit > MaxPollLimit {
 		limit = MaxPollLimit
 	}
 	if in.LeaseEpoch < 0 {
@@ -128,9 +128,13 @@ func (s *Store) Poll(ctx context.Context, in PollInput) (PollResult, error) {
 			  AND ` + stateFilter + `
 			  AND (d.state NOT IN ('pending','sent') OR d.next_attempt_at_ms <= ?)
 			  AND (m.expires_at_ms = 0 OR m.expires_at_ms > ? OR d.state IN ('acked','expired','dead'))
-			ORDER BY m.from_lane ASC, m.channel_key ASC, m.seq ASC
-			LIMIT ?`
-		rows, err := tx.QueryContext(ctx, query, in.LaneID, now, now, limit)
+			ORDER BY m.from_lane ASC, m.channel_key ASC, m.seq ASC`
+		args := []any{in.LaneID, now, now}
+		if limit > 0 {
+			query += ` LIMIT ?`
+			args = append(args, limit)
+		}
+		rows, err := tx.QueryContext(ctx, query, args...)
 		if err != nil {
 			return fmt.Errorf("mailbox: poll query: %w", err)
 		}
@@ -287,37 +291,36 @@ func sweepTx(ctx context.Context, tx *sql.Tx, now int64, maxAttempts int) (Sweep
 		return out, fmt.Errorf("mailbox: sweep expired message flags: %w", err)
 	}
 
-	if maxAttempts <= 0 {
-		maxAttempts = DefaultMaxAttempts
-	}
-	// Control and handoff messages are intentionally not dead-lettered by the
-	// retry cap: they stay deliverable until TTL expiry or explicit dead-letter.
-	res, err = tx.ExecContext(ctx, `
-		UPDATE message_deliveries
-		SET state='dead', dead_letter=1, dead_letter_at_ms=?,
-		    last_error=CASE WHEN last_error='' THEN 'max_attempts_exceeded' ELSE last_error END
-		WHERE state IN ('pending','sent')
-		  AND attempts >= ?
-		  AND next_attempt_at_ms <= ?
-		  AND message_id IN (
-		    SELECT id FROM messages WHERE kind NOT IN ('control','handoff')
-		  )`, now, maxAttempts, now)
-	if err != nil {
-		return out, fmt.Errorf("mailbox: sweep dead deliveries: %w", err)
-	}
-	if n, err := res.RowsAffected(); err == nil {
-		out.DeadLettered = int(n)
-	}
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE messages
-		SET dead_letter=1,
-		    dead_letter_reason=CASE WHEN dead_letter_reason='' THEN 'max_attempts_exceeded' ELSE dead_letter_reason END,
-		    dead_letter_at_ms=CASE WHEN dead_letter_at_ms=0 THEN ? ELSE dead_letter_at_ms END
-		WHERE EXISTS (
-		  SELECT 1 FROM message_deliveries d
-		  WHERE d.message_id=messages.id AND d.dead_letter=1 AND d.state='dead'
-		)`, now); err != nil {
-		return out, fmt.Errorf("mailbox: sweep dead message flags: %w", err)
+	if maxAttempts > 0 {
+		// Control and handoff messages are intentionally not dead-lettered by the
+		// retry cap: they stay deliverable until TTL expiry or explicit dead-letter.
+		res, err = tx.ExecContext(ctx, `
+			UPDATE message_deliveries
+			SET state='dead', dead_letter=1, dead_letter_at_ms=?,
+			    last_error=CASE WHEN last_error='' THEN 'max_attempts_exceeded' ELSE last_error END
+			WHERE state IN ('pending','sent')
+			  AND attempts >= ?
+			  AND next_attempt_at_ms <= ?
+			  AND message_id IN (
+			    SELECT id FROM messages WHERE kind NOT IN ('control','handoff')
+			  )`, now, maxAttempts, now)
+		if err != nil {
+			return out, fmt.Errorf("mailbox: sweep dead deliveries: %w", err)
+		}
+		if n, err := res.RowsAffected(); err == nil {
+			out.DeadLettered = int(n)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE messages
+			SET dead_letter=1,
+			    dead_letter_reason=CASE WHEN dead_letter_reason='' THEN 'max_attempts_exceeded' ELSE dead_letter_reason END,
+			    dead_letter_at_ms=CASE WHEN dead_letter_at_ms=0 THEN ? ELSE dead_letter_at_ms END
+			WHERE EXISTS (
+			  SELECT 1 FROM message_deliveries d
+			  WHERE d.message_id=messages.id AND d.dead_letter=1 AND d.state='dead'
+			)`, now); err != nil {
+			return out, fmt.Errorf("mailbox: sweep dead message flags: %w", err)
+		}
 	}
 	return out, nil
 }

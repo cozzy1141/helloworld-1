@@ -40,7 +40,7 @@ func runZombieClose(args []string, stdout, stderr io.Writer, now time.Time) int 
 	allowShortWindow := fs.Bool("allow-short-window", false, "测试用：允许 sample-window 低于 1s")
 	transcriptsDir := fs.String("transcripts-dir", "", "codeg acp-transcripts 根（默认 CODEG_ACP_TRANSCRIPTS 或 ~/.local/share/codeg/acp-transcripts）")
 	auditPath := fs.String("audit-path", "", "审计 JSONL 路径（默认 <state-dir>/zombie-closeout.jsonl）")
-	maxClose := fs.Int("max-close", sched.DefaultZombieMaxClose, "单次最多收口会话数")
+	maxClose := fs.Int("max-close", sched.DefaultZombieMaxClose, "单次最多收口会话数；0=不限")
 	jsonOut := fs.Bool("json", false, "输出机器可读 JSON 报告")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -65,8 +65,8 @@ func runZombieClose(args []string, stdout, stderr io.Writer, now time.Time) int 
 		fmt.Fprintf(stderr, "sched close-zombies: sample-window %s 低于安全下限，已提升到 %s\n", *sampleWindow, sched.MinZombieSampleWindow)
 		*sampleWindow = sched.MinZombieSampleWindow
 	}
-	if *maxClose <= 0 {
-		fmt.Fprintf(stderr, "sched close-zombies: max-close 必须 > 0\n")
+	if *maxClose < 0 {
+		fmt.Fprintf(stderr, "sched close-zombies: max-close 不能为负（0=不限）\n")
 		return 2
 	}
 

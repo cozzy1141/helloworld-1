@@ -198,11 +198,8 @@ func ValidateParams(p Params) (Params, error) {
 	if p.Profile == ProfileWindows && p.Provider == "" {
 		p.Provider = defaultWindowsProvider
 	}
-	if p.MaxConcurrent <= 0 {
-		p.MaxConcurrent = 2
-	}
-	if p.MaxConcurrent > 64 {
-		return p, fmt.Errorf("并发上限过大（最多 64）")
+	if p.MaxConcurrent < 0 {
+		p.MaxConcurrent = 0
 	}
 	// agents 只允许已知类别（与 executor 默认清单一致），避免把任意字符串
 	// 带进策略/命令。

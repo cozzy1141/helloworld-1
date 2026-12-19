@@ -10,6 +10,17 @@ import (
 	"time"
 )
 
+func rssSeedPolicy() Policy {
+	p := DefaultPolicy()
+	p.Remote.EstMB = map[string]int64{"claude": 300, "pi": 200, "qoder": 410, "codex": 120, "default": 300}
+	p.Plateau = &PlateauPolicy{
+		Enabled: boolPtr(true), PlateauCostMB: 100, PlateauWindowS: 180,
+		SteadyCostMB: 16, HeadroomGateMB: 184, CalibrateIntervalS: 15,
+		WakeRateS: 45, WakeBurst: 2,
+	}
+	return p
+}
+
 // mkSamples 造 n 条同一键的样本；age 决定相位（默认窗口 180s）。
 // 进程/会话标识按内容哈希生成，保证不同批次不会被去重逻辑误合并。
 func mkSamples(n int, rss int64, ageS float64, class, lane string) []RSSSample {
@@ -98,7 +109,7 @@ func TestRSSSummarizeP90NearestRank(t *testing.T) {
 		t.Errorf("空集应返回 0，实际 %d", got)
 	}
 
-	rep := SummarizeRSS(DefaultPolicy(), mkSamples(20, 300, 10, "pi", LaneBuildGo), 20)
+	rep := SummarizeRSS(rssSeedPolicy(), mkSamples(20, 300, 10, "pi", LaneBuildGo), 20)
 	if len(rep.Keys) != 1 || rep.Keys[0].P90MB != 300 || rep.Keys[0].P50MB != 300 {
 		t.Errorf("同值样本汇总错误: %+v", rep.Keys)
 	}
@@ -106,7 +117,7 @@ func TestRSSSummarizeP90NearestRank(t *testing.T) {
 
 // 样本不足只报告不采纳：adopted 保持播种值，不因为 5 个点就改画像。
 func TestRSSSummarizeMinSamplesFallback(t *testing.T) {
-	p := DefaultPolicy() // pi 静态 EstMB=200
+	p := rssSeedPolicy() // pi 静态 EstMB=200
 	rep := SummarizeRSS(p, mkSamples(19, 900, 10, "pi", LaneBuildGo), RSSMinSamplesDefault)
 	s := rep.Keys[0]
 	if s.N != 19 || s.Calibrated || s.AdoptedMB != 200 {
@@ -123,7 +134,7 @@ func TestRSSSummarizeMinSamplesFallback(t *testing.T) {
 // 防低估：实测 p90 低于 agent 静态 EstMB 时夹到播种值并标记 under_seed；
 // 高于播种值时采纳实测值（校准目的就是替换 MEM-1 的 1.5 系数）。
 func TestRSSSummarizeClampToSeed(t *testing.T) {
-	p := DefaultPolicy()
+	p := rssSeedPolicy()
 	low := SummarizeRSS(p, mkSamples(20, 150, 10, "pi", LaneBuildGo), 20).Keys[0]
 	if !low.UnderSeed || low.Calibrated || low.AdoptedMB != 200 || low.Reason != RSSReasonClamped {
 		t.Errorf("p90=150 < 播种 200 应夹到 200 且标记 under_seed: %+v", low)
@@ -141,7 +152,7 @@ func TestRSSSummarizePhaseP90(t *testing.T) {
 		mkSamples(20, 100, 10, "pi", LaneBuildGo),    // 平台期
 		mkSamples(20, 16, 200, "pi", LaneBuildGo)..., // 稳态
 	)
-	rep := SummarizeRSS(DefaultPolicy(), samples, 20)
+	rep := SummarizeRSS(rssSeedPolicy(), samples, 20)
 	s := rep.Keys[0]
 	if s.PlateauN != 20 || s.SteadyN != 20 || s.UnknownPhaseN != 0 {
 		t.Errorf("相位计数错误: %+v", s)
@@ -154,14 +165,14 @@ func TestRSSSummarizePhaseP90(t *testing.T) {
 		mkSamples(19, 100, 10, "pi", LaneBuildGo),
 		mkSamples(20, 16, 200, "pi", LaneBuildGo)...,
 	)
-	s = SummarizeRSS(DefaultPolicy(), short, 20).Keys[0]
+	s = SummarizeRSS(rssSeedPolicy(), short, 20).Keys[0]
 	if s.P90PlateauMB != 0 || s.P90SteadyMB != 16 {
 		t.Errorf("平台期不足 20 点应留 0，实际 plateau=%d steady=%d", s.P90PlateauMB, s.P90SteadyMB)
 	}
 
 	// 年龄未知的样本只进总 p90，不冒充任何相位。
 	unknown := mkSamples(3, 250, -1, "pi", LaneAudit)
-	s = SummarizeRSS(DefaultPolicy(), unknown, 20).Keys[0]
+	s = SummarizeRSS(rssSeedPolicy(), unknown, 20).Keys[0]
 	if s.UnknownPhaseN != 3 || s.PlateauN != 0 || s.SteadyN != 0 {
 		t.Errorf("未知相位应单独计数: %+v", s)
 	}
@@ -185,7 +196,7 @@ func TestRSSDedupAndRejects(t *testing.T) {
 		PID: 44, StartTicks: 79, AgeS: 10, RSSMB: 0, OK: true,
 	})
 
-	rep := SummarizeRSS(DefaultPolicy(), []RSSSample{base, dup, failed, zero}, 1)
+	rep := SummarizeRSS(rssSeedPolicy(), []RSSSample{base, dup, failed, zero}, 1)
 	if rep.Accepted != 1 || rep.Duplicates != 1 || rep.Rejected != 2 {
 		t.Errorf("计数错误: accepted=%d duplicates=%d rejected=%d", rep.Accepted, rep.Duplicates, rep.Rejected)
 	}
@@ -240,7 +251,7 @@ func TestRSSUnknownLaneVisibility(t *testing.T) {
 		mkSamples(10, 200, 10, "pi", ""),
 		mkSamples(10, 200, 10, "pi", "CUDA")...,
 	)
-	rep := SummarizeRSS(DefaultPolicy(), samples, 1)
+	rep := SummarizeRSS(rssSeedPolicy(), samples, 1)
 	if rep.UnknownLane != 10 {
 		t.Errorf("未知 lane 计数应为 10，实际 %d", rep.UnknownLane)
 	}
@@ -272,7 +283,7 @@ func TestRSSSummarizeDeterministicOrdering(t *testing.T) {
 		mkSamples(2, 200, 10, "pi", LaneCrawl)...,
 	)
 	samples = append(samples, mkSamples(2, 300, 10, "pi", LaneAudit)...)
-	rep := SummarizeRSS(DefaultPolicy(), samples, 1)
+	rep := SummarizeRSS(rssSeedPolicy(), samples, 1)
 	var got []string
 	for _, k := range rep.Keys {
 		got = append(got, k.Class+"/"+k.Lane)
@@ -281,7 +292,7 @@ func TestRSSSummarizeDeterministicOrdering(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("顺序应为 %v，实际 %v", want, got)
 	}
-	again := SummarizeRSS(DefaultPolicy(), samples, 1)
+	again := SummarizeRSS(rssSeedPolicy(), samples, 1)
 	if !reflect.DeepEqual(rep, again) {
 		t.Errorf("同输入汇总应可复现")
 	}

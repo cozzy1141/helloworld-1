@@ -30,13 +30,13 @@ import (
 
 // 平台期账本的默认参数（均可由 sched.json 的 plateau 段覆盖）。
 const (
-	DefaultPlateauCostMB      int64 = 100
-	DefaultPlateauWindowS           = 180
-	DefaultSteadyCostMB       int64 = 16
-	DefaultHeadroomGateMB     int64 = 184 // 现行 adapter 门限口径，保持不变
+	DefaultPlateauCostMB      int64 = 0
+	DefaultPlateauWindowS           = 180 // 实测相位分类窗口，不用于预设成本
+	DefaultSteadyCostMB       int64 = 0
+	DefaultHeadroomGateMB     int64 = 0
 	DefaultCalibrateIntervalS       = 15
-	DefaultWakeRateS                = 45
-	DefaultWakeBurst                = 2
+	DefaultWakeRateS                = 0
+	DefaultWakeBurst                = 0
 )
 
 // 准入拒绝原因码（也用作 waitReason，供日志检索与面板过滤）。
@@ -78,14 +78,14 @@ func (p PlateauPolicy) plateauMB() int64 {
 	if p.PlateauCostMB > 0 {
 		return p.PlateauCostMB
 	}
-	return DefaultPlateauCostMB
+	return 0
 }
 
 func (p PlateauPolicy) steadyMB() int64 {
-	if p.SteadyCostMB >= 0 {
+	if p.SteadyCostMB > 0 {
 		return p.SteadyCostMB
 	}
-	return DefaultSteadyCostMB
+	return 0
 }
 
 func (p PlateauPolicy) window() time.Duration {
@@ -99,7 +99,7 @@ func (p PlateauPolicy) gateMB() int64 {
 	if p.HeadroomGateMB > 0 {
 		return p.HeadroomGateMB
 	}
-	return DefaultHeadroomGateMB
+	return 0
 }
 
 func (p PlateauPolicy) calibrateEvery() time.Duration {
@@ -113,14 +113,14 @@ func (p PlateauPolicy) wakeRate() time.Duration {
 	if p.WakeRateS > 0 {
 		return time.Duration(p.WakeRateS) * time.Second
 	}
-	return time.Duration(DefaultWakeRateS) * time.Second
+	return 0
 }
 
 func (p PlateauPolicy) wakeBurst() int {
 	if p.WakeBurst > 0 {
 		return p.WakeBurst
 	}
-	return DefaultWakeBurst
+	return 0
 }
 
 // normalize 把零值补成默认值（LoadPolicy 对缺失字段保留默认值）。
@@ -128,26 +128,26 @@ func (p *PlateauPolicy) normalize() {
 	if p.Enabled == nil {
 		p.Enabled = boolPtr(true)
 	}
-	if p.PlateauCostMB <= 0 {
-		p.PlateauCostMB = DefaultPlateauCostMB
+	if p.PlateauCostMB < 0 {
+		p.PlateauCostMB = 0
 	}
 	if p.PlateauWindowS <= 0 {
 		p.PlateauWindowS = DefaultPlateauWindowS
 	}
-	if p.SteadyCostMB <= 0 {
-		p.SteadyCostMB = DefaultSteadyCostMB
+	if p.SteadyCostMB < 0 {
+		p.SteadyCostMB = 0
 	}
-	if p.HeadroomGateMB <= 0 {
-		p.HeadroomGateMB = DefaultHeadroomGateMB
+	if p.HeadroomGateMB < 0 {
+		p.HeadroomGateMB = 0
 	}
 	if p.CalibrateIntervalS <= 0 {
 		p.CalibrateIntervalS = DefaultCalibrateIntervalS
 	}
-	if p.WakeRateS <= 0 {
-		p.WakeRateS = DefaultWakeRateS
+	if p.WakeRateS < 0 {
+		p.WakeRateS = 0
 	}
-	if p.WakeBurst <= 0 {
-		p.WakeBurst = DefaultWakeBurst
+	if p.WakeBurst < 0 {
+		p.WakeBurst = 0
 	}
 }
 
@@ -318,9 +318,11 @@ func (l *AdmissionLedger) Refresh(usage LocalUsage, now time.Time) LedgerSnapsho
 		l.sampleErr = sourceErr
 		for k, pt := range l.points {
 			pt.Age = now.Sub(pt.StartedAt)
-			pt.CostMB = p.CostForAge(pt.Age)
+			book := p.CostForAge(pt.Age)
+			if book > 0 || !pt.Measured {
+				pt.CostMB = book
+			}
 			pt.Plateau = pt.Age < p.window()
-			pt.Measured = false
 			l.points[k] = pt
 		}
 		l.fallback = len(l.points)
@@ -360,16 +362,12 @@ func (l *AdmissionLedger) Refresh(usage LocalUsage, now time.Time) LedgerSnapsho
 			}
 			continue
 		}
-		book := p.CostForAge(age)
-		cost := book
-		measured := false
-		if calibrate {
-			if a.RSSMB > 0 {
-				cost = a.RSSMB
-				measured = true
-			} else {
-				l.fallback++
-			}
+		cost := a.RSSMB
+		measured := cost > 0
+		if !measured {
+			// 本轮没有实测 RSS 时才使用显式配置的记账值；默认值为 0（不估计）。
+			cost = p.CostForAge(age)
+			l.fallback++
 		}
 		next[key] = ledgerPoint{
 			PID: a.PID, StartTicks: a.StartTicks, StartedAt: now.Add(-age),
@@ -552,9 +550,9 @@ func (l *AdmissionLedger) Admit(req AdmitRequest, usage LocalUsage) AdmitResult 
 		return res
 	}
 	if usage.MemAvailMB <= 0 {
-		res.Reason = AdmitReasonHeadroomGate
-		res.Message = fmt.Sprintf("headroom unknown: mem_available 未读到（cost %dMB, gate %dMB）", cost, res.GateMB)
-		return l.reject(res, req, now)
+		// 没有实时内存遥测时不凭预设成本自设准入上限。
+		res.Admitted = true
+		return res
 	}
 	base := usage.MemAvailMB - req.ReserveMB
 	res.ProjectedMB = base - snap.TotalMB

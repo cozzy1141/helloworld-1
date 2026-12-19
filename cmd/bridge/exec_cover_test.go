@@ -133,8 +133,8 @@ func TestNewExecSession(t *testing.T) {
 	if s.tlPath != tl {
 		t.Fatalf("tlPath=%q", s.tlPath)
 	}
-	if s.estMB != s.policy.RemoteCost("pi") || s.estMB <= 0 {
-		t.Fatalf("estMB=%d policy=%d", s.estMB, s.policy.RemoteCost("pi"))
+	if s.estMB != s.policy.RemoteCost("pi") || s.estMB != 0 {
+		t.Fatalf("默认不应预置远端估算 estMB=%d policy=%d", s.estMB, s.policy.RemoteCost("pi"))
 	}
 	if s.opts.Agent != "pi" || s.opts.EstMB != s.estMB {
 		t.Fatalf("opts=%+v", s.opts)
@@ -628,9 +628,18 @@ func TestLoadExecPolicy(t *testing.T) {
 	if p.Mode != sched.DefaultPolicy().Mode {
 		t.Fatalf("空策略文件应回默认 mode，得到 %q", p.Mode)
 	}
-	if p.RemoteCost("pi") <= 0 {
-		t.Fatalf("RemoteCost(pi) 应 >0，得到 %d", p.RemoteCost("pi"))
+	if p.RemoteCost("pi") != 0 {
+		t.Fatalf("空策略不应预置 RemoteCost(pi)，得到 %d", p.RemoteCost("pi"))
 	}
+	explicit := filepath.Join(dir, "explicit.json")
+	if err := os.WriteFile(explicit, []byte(`{"remote":{"est_mb":{"pi":200}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BRIDGE_SCHED", explicit)
+	if got := loadExecPolicy().RemoteCost("pi"); got != 200 {
+		t.Fatalf("显式 RemoteCost(pi)=%d，期望 200", got)
+	}
+	t.Setenv("BRIDGE_SCHED", valid)
 
 	bad := filepath.Join(dir, "bad.json")
 	if err := os.WriteFile(bad, []byte(`{invalid`), 0o600); err != nil {
