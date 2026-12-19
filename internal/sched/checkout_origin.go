@@ -17,6 +17,11 @@ const (
 	OriginFailureTimeout     = "timeout"
 	OriginFailureExec        = "exec"
 	OriginFailureUnknown     = "unknown"
+	// OriginFailureRepoNotAllowed is the broker's explicit 403 denial for a
+	// capability bound to another repository. A checkout probe runs before a
+	// lane capability exists, so this is an indeterminate probe result, not
+	// proof that the checkout is damaged.
+	OriginFailureRepoNotAllowed = "repo-not-allowed"
 )
 
 var (
@@ -43,6 +48,8 @@ func OriginFailureLabel(kind string) string {
 		return "探测执行失败"
 	case OriginFailureUnknown:
 		return "未分类错误"
+	case OriginFailureRepoNotAllowed:
+		return "仓库未授权（repo-not-allowed）"
 	}
 	if strings.HasPrefix(kind, "http-") {
 		return "HTTP " + strings.TrimPrefix(kind, "http-")
@@ -91,6 +98,12 @@ func originIsDNS(lower string) bool {
 		strings.Contains(lower, "failed to resolve")
 }
 
+func originIsRepoNotAllowed(lower string) bool {
+	return strings.Contains(lower, "repo-not-allowed") ||
+		strings.Contains(lower, "repository not allowed") ||
+		strings.Contains(lower, "not allowed to access repository")
+}
+
 func originIsTimeout(lower string) bool {
 	return strings.Contains(lower, "timed out") ||
 		strings.Contains(lower, "timeout") ||
@@ -122,6 +135,8 @@ func ClassifyCheckoutOriginFailure(rc, refs int, configuredOrigin, effectiveOrig
 		kind = OriginFailureNoInsteadOf
 	case originIsDNS(lower):
 		kind = OriginFailureDNS
+	case originIsRepoNotAllowed(lower):
+		kind = OriginFailureRepoNotAllowed
 	case originHTTPCodeRe.MatchString(lower):
 		kind = "http-" + originHTTPCodeRe.FindStringSubmatch(lower)[1]
 	case strings.Contains(lower, "repository not found") ||
@@ -138,4 +153,49 @@ func ClassifyCheckoutOriginFailure(rc, refs int, configuredOrigin, effectiveOrig
 		detail = fmt.Sprintf("ls-remote --heads origin rc=%d refs=%d", rc, refs)
 	}
 	return kind, detail
+}
+
+// OriginFailureIndeterminate reports failure classes that cannot prove a
+// checkout is damaged when observed by the pre-capability probe. The probe
+// runs before lane capability issuance and without lane credentials, so
+// missing credentials / missing insteadOf / 401 / 403 repo-not-allowed are
+// UNKNOWN: dispatch must proceed and the real capability clone remains the
+// authorization gate. DNS/404/empty/timeout/exec/unreachable remain confirmed
+// failures and continue to quarantine.
+func OriginFailureIndeterminate(kind string) bool {
+	switch strings.TrimSpace(kind) {
+	case OriginFailureAuth, OriginFailureNoInsteadOf, OriginFailureRepoNotAllowed,
+		OriginFailureUnknown, "http-401", "http-403":
+		return true
+	}
+	return false
+}
+
+// OriginFailureReasonIndeterminate recognizes legacy quarantine reasons that
+// were written for an indeterminate origin probe. Those records must not keep
+// blocking dispatch after this fix; they are dropped on admission/placement
+// and replaced by a fresh probe.
+func OriginFailureReasonIndeterminate(reason string) bool {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return false
+	}
+	for _, kind := range []string{
+		OriginFailureAuth, OriginFailureNoInsteadOf, OriginFailureRepoNotAllowed,
+		OriginFailureUnknown, "http-401", "http-403",
+	} {
+		if label := OriginFailureLabel(kind); label != "" && strings.Contains(reason, label) {
+			return true
+		}
+	}
+	lower := strings.ToLower(reason)
+	for _, marker := range []string{
+		"could not read username", "could not read password", "terminal prompts disabled",
+		"authentication failed", "repo-not-allowed", "returned error: 401", "returned error: 403",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
 }

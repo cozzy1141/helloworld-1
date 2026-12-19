@@ -198,22 +198,24 @@ func TestCheckoutGateQuarantinesUnreachableOrigin(t *testing.T) {
 	}
 }
 
-// 失败原文必须可分型：DNS/403/404/缺 insteadOf/空载不能在隔离原因里
-// 全部折叠成同一句“origin 不可达”。
+// 失败原文必须可分型：DNS/404/空载是真损坏并隔离；缺凭据/缺 insteadOf/
+// 403 是预探测无 capability 的 UNKNOWN，放行但日志仍保留分型和脱敏原文。
 func TestCheckoutGateOriginFailureKeepsClassAndRawDetail(t *testing.T) {
 	baseProbe := "exists=1\ngitdir=1\nhead=1\norigin=https://code.example/stickland1101/newapi.git\n"
 	effective := "effective=https://code.example/v1/cred/v1/git/git/github/stickland1101/newapi.git\n"
 	cases := []struct {
-		name      string
-		originOut string
-		want      []string
-		forbid    string
+		name       string
+		originOut  string
+		want       []string
+		forbid     string
+		quarantine bool
 	}{
 		{
 			name: "dns",
 			originOut: "probe_rc=128\nrefs=0\n" + effective +
 				"err=fatal: unable to access 'https://code.example/x': Could not resolve host: code.example\n",
-			want: []string{"DNS 解析失败", "Could not resolve host"},
+			want:       []string{"DNS 解析失败", "Could not resolve host"},
+			quarantine: true,
 		},
 		{
 			name: "403",
@@ -225,7 +227,8 @@ func TestCheckoutGateOriginFailureKeepsClassAndRawDetail(t *testing.T) {
 			name: "404",
 			originOut: "probe_rc=128\nrefs=0\n" + effective +
 				"err=fatal: unable to access 'https://code.example/x': The requested URL returned error: 404\n",
-			want: []string{"HTTP 404", "returned error: 404"},
+			want:       []string{"HTTP 404", "returned error: 404"},
+			quarantine: true,
 		},
 		{
 			name: "no insteadOf",
@@ -235,9 +238,10 @@ func TestCheckoutGateOriginFailureKeepsClassAndRawDetail(t *testing.T) {
 			want: []string{"缺 insteadOf 改写", "could not read Username"},
 		},
 		{
-			name:      "empty",
-			originOut: "probe_rc=0\nrefs=0\n" + effective,
-			want:      []string{"空载", "0 refs"},
+			name:       "empty",
+			originOut:  "probe_rc=0\nrefs=0\n" + effective,
+			want:       []string{"空载", "0 refs"},
+			quarantine: true,
 		},
 		{
 			name: "redacts userinfo",
@@ -253,20 +257,34 @@ func TestCheckoutGateOriginFailureKeepsClassAndRawDetail(t *testing.T) {
 			remote := "/work/newapi"
 			st := checkoutGateState(t)
 			fc := &checkoutGateClient{probeOut: baseProbe, originOut: tc.originOut}
-			r := checkoutGateRunner(t, local, remote, st)
+			r, logs := checkoutGateLogRunner(t, local, remote, st)
 			err := r.ensureCheckoutReady(context.Background(), fc, "colab-a", remote)
-			if !errors.Is(err, errCheckoutQuarantined) {
-				t.Fatalf("分型失败应隔离，got %v", err)
-			}
 			st.Reload()
-			got := st.Health["colab-a"].CheckoutReason
+			h := st.Health["colab-a"]
+			got := strings.Join(*logs, "\n")
+			if tc.quarantine {
+				if !errors.Is(err, errCheckoutQuarantined) {
+					t.Fatalf("分型失败应隔离，got %v", err)
+				}
+				if !h.CheckoutQuarantined {
+					t.Fatalf("应写隔离标记：%+v", h)
+				}
+				got = h.CheckoutReason
+			} else {
+				if err != nil {
+					t.Fatalf("UNKNOWN 分型应放行，got %v", err)
+				}
+				if h.CheckoutQuarantined {
+					t.Fatalf("UNKNOWN 分型不得隔离：%+v", h)
+				}
+			}
 			for _, want := range tc.want {
 				if !strings.Contains(got, want) {
-					t.Fatalf("隔离原因缺 %q: %q", want, got)
+					t.Fatalf("分型证据缺 %q: %q", want, got)
 				}
 			}
 			if tc.forbid != "" && strings.Contains(got, tc.forbid) {
-				t.Fatalf("隔离原因泄漏 %q: %q", tc.forbid, got)
+				t.Fatalf("分型证据泄漏 %q: %q", tc.forbid, got)
 			}
 		})
 	}

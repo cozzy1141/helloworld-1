@@ -68,6 +68,12 @@ func (p CheckoutProbe) NotReadyReason() string {
 
 // EmptyWorkspace 报告目标是否是一个存在的空目录（没有任何条目，也没有
 // .git/HEAD/origin）。空工作区缺 .git 不是损坏：不能因此隔离健康租约。
+// OriginIndeterminate reports an origin probe result that is UNKNOWN rather
+// than confirmed damage (pre-capability probe lacked credentials / got 403).
+func (p CheckoutProbe) OriginIndeterminate() bool {
+	return !p.Ready() && OriginFailureIndeterminate(p.OriginFailureKind)
+}
+
 func (p CheckoutProbe) EmptyWorkspace() bool {
 	return p.Exists && !p.GitDir && !p.HasEntries &&
 		!p.HeadOK && strings.TrimSpace(p.Origin) == ""
@@ -81,6 +87,11 @@ func (p CheckoutProbe) ConfirmedDamageReason() string {
 	}
 	if p.Exists && !p.GitDir && !p.HasEntries {
 		// 没有条目证据时无法证实损坏：按空工作区处理，宁可放行不隔离。
+		return ""
+	}
+	if p.OriginIndeterminate() {
+		// 预探测无 lane capability/缺凭据/403 repo-not-allowed 属 UNKNOWN，
+		// 不能证实 checkout 损坏：放行派发，由真实 capability clone 兜底。
 		return ""
 	}
 	return p.NotReadyReason()
@@ -313,6 +324,12 @@ func ActiveCheckoutQuarantine(h ColabHealth, instanceID, repo string, now time.T
 		}
 		if checkoutQuarantineRecordExpired(rec, now) {
 			// TTL elapsed: placement gate re-probes/self-heals.
+			continue
+		}
+		if OriginFailureReasonIndeterminate(rec.Reason) {
+			// Legacy UNKNOWN probe record (missing capability/credentials or
+			// 403 repo-not-allowed) must not block dispatch; the placement
+			// gate re-probes and allows/refreshes it.
 			continue
 		}
 		if repo != "" && normalizeRepoPath(rec.Repo) != repo {
