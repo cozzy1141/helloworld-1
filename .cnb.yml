@@ -47,6 +47,7 @@ main:
         - "pyproject.toml"
         - "executor.yaml"
         - "harness/**"
+        - "kaggle/**"
         - "docker/**"
         - "scripts/**"
         - "docs/**"
