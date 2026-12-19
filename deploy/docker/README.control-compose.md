@@ -84,6 +84,13 @@ umask 077
 python3 -c 'import secrets; print("BRIDGE_LANE_DISPATCH_TOKEN=" + secrets.token_urlsafe(32))' \
   > /home/collin/.config/bridge/laneq.env
 printf '%s\n' 'BRIDGE_LANE_SINK_MODE=shadow' >> /home/collin/.config/bridge/laneq.env
+# Shadow isolation is mandatory: the entrypoint/serve guard refuses shared or
+# implicit production state. /tmp is host-shared and mounted into the container.
+printf '%s\n' \
+  'BRIDGE_LANE_QUEUE=/tmp/laneq-shadow/lane-queue.db' \
+  'BRIDGE_DISPATCH_LEDGER=/tmp/laneq-shadow/dispatches.jsonl' \
+  'BRIDGE_LANE_SINK_LEDGER=/tmp/laneq-shadow/laneq-sink.jsonl' \
+  >> /home/collin/.config/bridge/laneq.env
 chmod 0600 /home/collin/.config/bridge/laneq.env
 
 # 只启动 laneq canary（默认 shadow 记账；不触碰生产 codeg 设置）
@@ -106,6 +113,15 @@ sudo docker compose -f deploy/docker/compose.control.yml --env-file deploy/docke
 
 `laneq serve` 的 pause/resume 仍走 `bridge laneq pause|resume`（队列 DB 卷内），
 pause 时只停新派发且 sink 保持 loopback 健康；真实派发不在默认 canary 范围。
+
+切流到常驻 owner 前先跑只读闸门（keeper 备票>=6 / 双派零 / 补位<=1min；
+无证据时故意 NO-GO）：
+
+```bash
+BRIDGE_LANE_QUEUE=/tmp/laneq-shadow/lane-queue.db \
+BRIDGE_DISPATCH_LEDGER=/tmp/laneq-shadow/dispatches.jsonl \
+  bash scripts/laneq-cutover-preflight.sh
+```
 
 ## 两个不能踩的坑
 
