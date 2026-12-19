@@ -3,6 +3,7 @@ package dashcollect
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/stickland1101/bridge/internal/bridgedb"
 	"github.com/stickland1101/bridge/internal/sched"
+	"github.com/stickland1101/bridge/internal/stateowner"
 )
 
 func writeFile(t *testing.T, path, body string) {
@@ -325,5 +327,95 @@ func TestCollectOnceBoundsLargeSessionMetadata(t *testing.T) {
 	}
 	if !strings.Contains(rows[0].MetadataJSON, `"events"`) {
 		t.Fatalf("expected newest events to be kept: %s", rows[0].MetadataJSON)
+	}
+}
+
+func TestCollectOnceSocketMissingSourcesStayNoData(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(dir, "bridge.db")
+	socket := filepath.Join(dir, "owner.sock")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- stateowner.Serve(ctx, socket, bridgedb.Options{Path: dbPath, NoRegister: true})
+	}()
+	stopped := false
+	stop := func() {
+		if stopped {
+			return
+		}
+		stopped = true
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil && !errors.Is(err, context.Canceled) {
+				t.Errorf("owner: %v", err)
+			}
+		case <-time.After(6 * time.Second):
+			t.Error("owner did not shut down")
+		}
+	}
+	t.Cleanup(stop)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(socket); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("owner socket not ready")
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("owner exited before ready: %v", err)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	at := time.Unix(1700000100, 0)
+	opts := Options{
+		DBPath:              dbPath,
+		Socket:              socket,
+		BackendsPath:        filepath.Join(dir, "missing-backends.json"),
+		LeasesPath:          filepath.Join(dir, "missing-leases.json"),
+		ColabLeasePath:      filepath.Join(dir, "missing-colab.json"),
+		KaggleLeasePath:     filepath.Join(dir, "missing-kaggle.json"),
+		ModelScopeLeasePath: filepath.Join(dir, "missing-modelscope.json"),
+		SessionsPath:        filepath.Join(dir, "missing-sessions.jsonl"),
+		Now:                 func() time.Time { return at },
+	}
+	res, err := CollectOnce(ctx, opts)
+	if err != nil {
+		t.Fatalf("missing sources through owner: %v", err)
+	}
+	if !res.OK || res.Target != dbPath || res.ObservedAtMS != at.UnixMilli() {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	for name, d := range map[string]DomainResult{
+		"components": res.Components, "leases": res.Leases,
+		"sessions": res.Sessions, "events": res.Events,
+	} {
+		if d.Present || d.Rows != 0 || d.Observation != nil {
+			t.Fatalf("%s must remain no_data/no observation: %+v", name, d)
+		}
+	}
+	if len(res.Skipped) < 4 {
+		t.Fatalf("missing sources not reported as skipped: %v", res.Skipped)
+	}
+	stop()
+	checkCtx := context.Background()
+	store, err := bridgedb.Open(checkCtx, bridgedb.Options{Path: dbPath, NoRegister: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	for _, source := range []string{
+		bridgedb.SourceDashComponents, bridgedb.SourceDashLeases,
+		bridgedb.SourceDashSessions, bridgedb.SourceDashEvents,
+	} {
+		if _, err := store.ReadSourceObservation(checkCtx, source); !errors.Is(err, bridgedb.ErrNotFound) {
+			t.Fatalf("missing source %s published observation: %v", source, err)
+		}
 	}
 }

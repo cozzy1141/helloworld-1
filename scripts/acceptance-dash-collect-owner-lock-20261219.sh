@@ -195,4 +195,134 @@ if counts != want:
     raise SystemExit(f"FAIL: counts={counts} want={want}")
 print("PASS: unified DB contents match one real collection pass")
 PY
+
+echo "== PASS_TO_PASS: missing sources stay no_data (not 0) + aggregate envelope =="
+mfixture="$work/missing-fixture"
+mhome="$work/missing-home"
+msock="$work/missing-sock"
+mkdir -p "$mfixture" "$mhome" "$msock"
+chmod 700 "$msock"
+printf '{"backends":[]}' >"$mfixture/backends.json"
+printf '{"version":1,"leases":{}}' >"$mfixture/leases.json"
+for name in colab-lease kaggle-lease modelscope-lease; do
+  printf '{"version":1,"leases":[]}' >"$mfixture/$name.json"
+done
+: >"$mfixture/sessions.jsonl"
+mdb="$mfixture/run.db"
+msocket="$msock/owner.sock"
+
+"$bin" db serve -db "$mdb" -socket "$msocket" >"$mhome/owner.out" 2>"$mhome/owner.err" &
+owner_pid=$!
+for _ in $(seq 1 100); do
+  [ -S "$msocket" ] && break
+  if ! kill -0 "$owner_pid" 2>/dev/null; then
+    echo "FAIL: missing-case owner exited early" >&2
+    cat "$mhome/owner.err" >&2
+    exit 1
+  fi
+  sleep 0.05
+done
+[ -S "$msocket" ] || { echo "FAIL: missing-case owner socket not ready" >&2; cat "$mhome/owner.err" >&2; exit 1; }
+
+BRIDGE_DB_SOCKET="$msocket" "$bin" db collect-dash -once -json \
+  -db "$mdb" \
+  -backends "$mfixture/no-backends.json" -leases "$mfixture/no-leases.json" \
+  -colab-lease "$mfixture/no-colab.json" -kaggle-lease "$mfixture/no-kaggle.json" \
+  -modelscope-lease "$mfixture/no-modelscope.json" -sessions "$mfixture/no-sessions.jsonl" \
+  >"$mhome/collect.json" 2>"$mhome/collect.err"
+python3 - "$mhome/collect.json" <<'PY'
+import json, sys
+res = json.load(open(sys.argv[1]))
+if not res.get("ok"):
+    raise SystemExit(f"FAIL: missing-source collect not ok: {res}")
+for domain in ("components", "leases", "sessions", "events"):
+    d = res.get(domain) or {}
+    if d.get("present") is not False or d.get("rows") != 0 or d.get("observation") is not None:
+        raise SystemExit(f"FAIL: missing-source {domain} must stay absent/no observation: {d}")
+skipped = " ".join(res.get("skipped") or [])
+for label in ("components", "leases", "sessions", "events", "colab-leases", "kaggle-leases", "modelscope-leases"):
+    if label not in skipped:
+        raise SystemExit(f"FAIL: skipped missing label {label}: {res.get('skipped')}")
+print("PASS: missing-source collect kept all domains unobserved (no fake 0/observation)")
+PY
+
+kill "$owner_pid" 2>/dev/null || true
+wait "$owner_pid" 2>/dev/null || true
+owner_pid=""
+python3 - "$mdb" <<'PY'
+import sqlite3, sys
+con = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+counts = {t: con.execute(f"SELECT count(*) FROM {t}").fetchone()[0]
+          for t in ("backends", "leases", "sessions", "events", "source_observations")}
+print("missing_counts", counts)
+if any(counts.values()):
+    raise SystemExit(f"FAIL: missing sources wrote data/observations: {counts}")
+print("PASS: missing sources wrote zero rows and zero observations")
+PY
+
+port2="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+auth2="$mhome/auth"
+printf 'admin:pw\n' >"$auth2"
+chmod 600 "$auth2"
+HOME="$mhome" BRIDGE_DB_READ=components,leases,sessions,events \
+  "$bin" dash -listen "127.0.0.1:$port2" -interval 1 -auth-file "$auth2" \
+  -config "$mfixture/backends.json" -leases "$mfixture/leases.json" \
+  -colab-lease "$mfixture/colab-lease.json" -kaggle-lease "$mfixture/kaggle-lease.json" \
+  -modelscope-lease "$mfixture/modelscope-lease.json" -events-file "$mfixture/sessions.jsonl" \
+  -bridge-db "$mdb" -legacy-sqlite-reads \
+  -state "$mhome/dash-history.jsonl" -tasks "" -queue-state "" \
+  >"$mhome/dash.out" 2>"$mhome/dash.err" &
+dash_pid=$!
+mstate=""
+for _ in $(seq 1 100); do
+  if ! kill -0 "$dash_pid" 2>/dev/null; then
+    echo "FAIL: missing-case dash exited early" >&2
+    cat "$mhome/dash.err" >&2
+    exit 1
+  fi
+  if curl -fsS -u admin:pw "http://127.0.0.1:$port2/api/state?full=1" >"$mhome/state.json" 2>"$mhome/curl.err"; then
+    if python3 - "$mhome/state.json" <<'PY' 2>/dev/null
+import json, sys
+snap = json.load(open(sys.argv[1]))
+ds = {e.get("source"): e for e in (snap.get("data_sources") or []) if isinstance(e, dict)}
+sys.exit(0 if all((ds.get(x) or {}).get("status") == "no_data" for x in ("components", "leases", "sessions", "events")) else 1)
+PY
+    then
+      mstate="ready"
+      break
+    fi
+  fi
+  sleep 0.1
+done
+if [ "$mstate" != "ready" ]; then
+  echo "FAIL: missing-case /api/state never showed no_data" >&2
+  cat "$mhome/state.json" >&2
+  cat "$mhome/dash.err" >&2
+  exit 1
+fi
+python3 - "$mhome/state.json" <<'PY'
+import json, sys
+snap = json.load(open(sys.argv[1]))
+ds = {e.get("source"): e for e in (snap.get("data_sources") or []) if isinstance(e, dict)}
+for domain in ("components", "leases", "sessions", "events"):
+    d = ds.get(domain) or {}
+    if d.get("status") != "no_data" or d.get("observed") is not False or d.get("detail") != "未观测" or "age_s" in d:
+        raise SystemExit(f"FAIL: missing data_sources[{domain}] not no_data/no fake zero/age: {d}")
+ov = snap.get("overview") or {}
+ovds = {e.get("source"): e for e in (ov.get("data_sources") or []) if isinstance(e, dict)}
+if ov.get("data_source_missing") is not True:
+    raise SystemExit(f"FAIL: aggregate overview data_source_missing not true: {ov}")
+for domain in ("components", "leases", "sessions", "events"):
+    d = ovds.get(domain) or {}
+    if d.get("status") != "no_data" or d.get("observed") is not False:
+        raise SystemExit(f"FAIL: aggregate envelope {domain} not no_data: {d}")
+print(f"PASS: missing /api/state data_sources no_data + aggregate envelope rev={snap.get('rev')} state_bytes={len(json.dumps(snap, ensure_ascii=False))}")
+for d in ("components", "leases", "sessions", "events"):
+    print(f"missing_data_sources[{d}]={json.dumps(ds[d], ensure_ascii=False, sort_keys=True)}")
+PY
+
+kill "$dash_pid" 2>/dev/null || true
+wait "$dash_pid" 2>/dev/null || true
+dash_pid=""
+
 echo "ACCEPTANCE_PASS"
