@@ -578,14 +578,8 @@ func (p *Policy) normalize() {
 			p.Priority = 10
 		}
 	}
-	if p.MaxConcurrent <= 0 {
-		if p.Sessions.Max > 0 {
-			p.MaxConcurrent = p.Sessions.Max
-		} else if p.IsLeasedRuntime() {
-			p.MaxConcurrent = 2
-		} else {
-			p.MaxConcurrent = 4
-		}
+	if p.MaxConcurrent < 0 {
+		p.MaxConcurrent = 0
 	}
 	if len(p.Agents) == 0 {
 		p.Agents = []string{"pi"}

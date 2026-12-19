@@ -1427,7 +1427,7 @@ func dirSizeExceeds(dir string, limit int64) (int64, bool) {
 			return nil
 		}
 		total += info.Size()
-		if total > limit {
+		if limit >= 0 && total > limit {
 			return io.EOF // 提前终止
 		}
 		return nil

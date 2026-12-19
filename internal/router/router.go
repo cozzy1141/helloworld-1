@@ -240,21 +240,21 @@ func normalizeConfig(cfg *Config, path string) {
 		if b.Priority == 0 {
 			b.Priority = 10
 		}
-		if b.MaxConcurrent <= 0 {
-			b.MaxConcurrent = 4
+		if b.MaxConcurrent < 0 {
+			b.MaxConcurrent = 0
 		}
 	}
 	if cfg.HealthTTLS <= 0 {
 		cfg.HealthTTLS = 30
 	}
-	if cfg.RemoteReserveMB <= 0 {
-		cfg.RemoteReserveMB = 512
+	if cfg.RemoteReserveMB < 0 {
+		cfg.RemoteReserveMB = 0
 	}
 	if cfg.MemSafety < 1 {
-		cfg.MemSafety = 1.3
+		cfg.MemSafety = 1.0
 	}
-	if cfg.MaxLoadPerCPU <= 0 {
-		cfg.MaxLoadPerCPU = 1.0
+	if cfg.MaxLoadPerCPU < 0 {
+		cfg.MaxLoadPerCPU = 0
 	}
 	if cfg.FailureThreshold <= 0 {
 		cfg.FailureThreshold = 2
@@ -710,29 +710,19 @@ func (r *Router) resourceFits(h client.Health, req Request) bool {
 		return true
 	}
 	reserve := r.cfg.RemoteReserveMB
-	if reserve <= 0 {
-		reserve = 512
-	}
 	safety := r.cfg.MemSafety
 	if safety < 1 {
-		safety = 1.3
-	}
-	maxLoad := r.cfg.MaxLoadPerCPU
-	if maxLoad <= 0 {
-		maxLoad = 1.0
+		safety = 1.0
 	}
 	host, cg := h.MemAvailMB, cgroupHeadroom(h)
 	need := int64(float64(req.EstMB) * safety)
-	if host > 0 && host-reserve < need {
+	if host > 0 && (host-reserve <= 0 || host-reserve < need) {
 		return false
 	}
-	if cg > 0 && cg-64 < need {
+	if cg > 0 && cg < need {
 		return false
 	}
-	if h.CPU > 0 && h.Load1 > float64(h.CPU)*maxLoad {
-		return false
-	}
-	if h.PressureFull10 > 15 {
+	if r.cfg.MaxLoadPerCPU > 0 && h.CPU > 0 && h.Load1 > float64(h.CPU)*r.cfg.MaxLoadPerCPU {
 		return false
 	}
 	return true
@@ -922,21 +912,13 @@ func (r *Router) ScoreFor(b client.Backend, h client.Health, req Request) float6
 }
 
 func (r *Router) score(b client.Backend, h client.Health, req Request) float64 {
-	reserve := r.cfg.RemoteReserveMB
-	if reserve <= 0 {
-		reserve = 512
-	}
-	maxLoad := r.cfg.MaxLoadPerCPU
-	if maxLoad <= 0 {
-		maxLoad = 1.0
-	}
 	host, cg := h.MemAvailMB, cgroupHeadroom(h)
 	usable := int64(0)
 	if host > 0 {
-		usable = host - reserve
+		usable = host - r.cfg.RemoteReserveMB
 	}
-	if cg > 0 && (usable <= 0 || cg-64 < usable) {
-		usable = cg - 64
+	if cg > 0 && (usable <= 0 || cg < usable) {
+		usable = cg
 	}
 	ratio := 0.0
 	if req.EstMB > 0 && usable > 0 {

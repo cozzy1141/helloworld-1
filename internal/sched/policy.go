@@ -116,7 +116,7 @@ type ColabPolicy struct {
 	DrainBeforeS int `json:"drain_before_s"`
 	// MinRemainingS 是接新会话所需的最小剩余时间（比排空窗口更保守）。
 	MinRemainingS int `json:"min_remaining_s"`
-	// ReserveSlots 是保留的会话槽位数；0 用默认 1，负值表示不保留。
+	// ReserveSlots 是保留的会话槽位数；0 表示不额外预留（默认不设自设保留）。
 	ReserveSlots int `json:"reserve_slots"`
 	// MaxLoadPerCPU / MaxMemUsedPct 是比通用阈值更保守的 Colab 门槛。
 	MaxLoadPerCPU float64 `json:"max_load_per_cpu"`
@@ -156,11 +156,8 @@ func (p ColabPolicy) PrefersStable() bool { return p.PreferStable == nil || *p.P
 
 // Reserved 返回实际保留的槽位数。
 func (p ColabPolicy) Reserved() int {
-	if p.ReserveSlots < 0 {
+	if p.ReserveSlots <= 0 {
 		return 0
-	}
-	if p.ReserveSlots == 0 {
-		return 1
 	}
 	return p.ReserveSlots
 }
@@ -346,31 +343,23 @@ func DefaultPolicy() Policy {
 	return Policy{
 		Mode: ModeObserve,
 		Local: LocalPolicy{
-			MemReserveMB:       300,
-			SafetyMB:           200,
-			MaxLocalCLI:        1,
-			MaxLocalAdapters:   8,
+			// 自设内存/名额闸默认关闭（0=不设上限），只保留成本估算表。
 			AgentCostMB:        map[string]int64{"claude": 450, "pi": 80, "codex": 120, "default": 300},
 			AdapterCostMB:      map[string]int64{"claude": 120, "pi": 60, "codex": 64, "default": 100},
-			PressureFullLimit:  10,
-			ResumeCostMB:       180,
-			ResumeSafetyMB:     32,
 			OverflowNoExecutor: boolPtr(true),
 			PinOverflowMax:     boolPtr(true),
 		},
 		Remote: RemotePolicy{
-			MemReserveMB:  512,
-			Safety:        1.3,
-			MaxLoadPerCPU: 1.0,
+			MemReserveMB:  0,
+			Safety:        1.0,
+			MaxLoadPerCPU: 0,
 			QueueWaitS:    30,
 			EstMB:         map[string]int64{"claude": 300, "pi": 200, "qoder": 410, "codex": 120, "default": 300},
 		},
 		Affinity: AffinityPolicy{
-			Enabled:    boolPtr(true),
-			TTLHours:   168, // 7 天：跨 codeg 重启/周末回来仍能接上
-			MaxEntries: 2000,
-			WaitS:      15,
-			Strict:     boolPtr(false),
+			Enabled: boolPtr(true),
+			// TTL/条目/等待默认 0（不设自设上限/等待门）；可显式配置。
+			Strict: boolPtr(false),
 		},
 		Colab:      defaultLeasedPolicy(),
 		Kaggle:     defaultLeasedPolicy(),
@@ -417,9 +406,9 @@ func defaultLeasedPolicy() ColabPolicy {
 		RequireLease:     boolPtr(true),
 		DrainBeforeS:     600, // 最后 10 分钟不再接新会话
 		MinRemainingS:    900, // 至少还要有 15 分钟
-		ReserveSlots:     1,   // 两个槽位留一个给接续/应急
-		MaxLoadPerCPU:    1.0,
-		MaxMemUsedPct:    85,
+		ReserveSlots:     0,
+		MaxLoadPerCPU:    0,
+		MaxMemUsedPct:    0,
 		FailureThreshold: 2,
 		FailureCooldownS: 300,
 		AffinityScope:    "lease",
@@ -524,8 +513,14 @@ func (p *Policy) normalize() {
 	default:
 		p.Mode = ModeObserve
 	}
-	if p.Local.MemReserveMB <= 0 {
-		p.Local.MemReserveMB = 300
+	if p.Local.MemReserveMB < 0 {
+		p.Local.MemReserveMB = 0
+	}
+	if p.Local.SafetyMB < 0 {
+		p.Local.SafetyMB = 0
+	}
+	if p.Local.PressureFullLimit < 0 {
+		p.Local.PressureFullLimit = 0
 	}
 	if p.Local.MaxLocalCLI < 0 {
 		p.Local.MaxLocalCLI = 0
@@ -533,11 +528,11 @@ func (p *Policy) normalize() {
 	if p.Local.MaxLocalAdapters < 0 {
 		p.Local.MaxLocalAdapters = 0
 	}
-	if p.Local.ResumeCostMB <= 0 {
-		p.Local.ResumeCostMB = 180
+	if p.Local.ResumeCostMB < 0 {
+		p.Local.ResumeCostMB = 0
 	}
-	if p.Local.ResumeSafetyMB <= 0 {
-		p.Local.ResumeSafetyMB = 32
+	if p.Local.ResumeSafetyMB < 0 {
+		p.Local.ResumeSafetyMB = 0
 	}
 	if p.Local.AgentCostMB == nil {
 		p.Local.AgentCostMB = map[string]int64{}
@@ -551,11 +546,14 @@ func (p *Policy) normalize() {
 	if p.Local.PinOverflowMax == nil {
 		p.Local.PinOverflowMax = boolPtr(true)
 	}
-	if p.Remote.Safety < 1 {
-		p.Remote.Safety = 1.3
+	if p.Remote.MemReserveMB < 0 {
+		p.Remote.MemReserveMB = 0
 	}
-	if p.Remote.MaxLoadPerCPU <= 0 {
-		p.Remote.MaxLoadPerCPU = 1.0
+	if p.Remote.Safety < 1 {
+		p.Remote.Safety = 1.0
+	}
+	if p.Remote.MaxLoadPerCPU < 0 {
+		p.Remote.MaxLoadPerCPU = 0
 	}
 	if p.Remote.EstMB == nil {
 		p.Remote.EstMB = map[string]int64{}
@@ -566,20 +564,11 @@ func (p *Policy) normalize() {
 	if p.Affinity.TTLHours < 0 {
 		p.Affinity.TTLHours = 0
 	}
-	if p.Affinity.TTLHours == 0 {
-		p.Affinity.TTLHours = 168
-	}
 	if p.Affinity.MaxEntries < 0 {
 		p.Affinity.MaxEntries = 0
 	}
-	if p.Affinity.MaxEntries == 0 {
-		p.Affinity.MaxEntries = 2000
-	}
 	if p.Affinity.WaitS < 0 {
 		p.Affinity.WaitS = 0
-	}
-	if p.Affinity.WaitS == 0 {
-		p.Affinity.WaitS = 15
 	}
 	if p.Affinity.Strict == nil {
 		p.Affinity.Strict = boolPtr(false)
@@ -708,16 +697,14 @@ func normalizeLeasedPolicy(cp *ColabPolicy) {
 	if cp.MinRemainingS <= 0 {
 		cp.MinRemainingS = 900
 	}
-	// 负数是"不保留槽位"的哨兵（Reserved() 返回 0）。normalize 不能把它
-	// 改成 0，否则 0 又会走"默认保留 1"的分支，显式配置就被悄悄覆盖了。
 	if cp.ReserveSlots < 0 {
-		cp.ReserveSlots = -1
+		cp.ReserveSlots = 0
 	}
-	if cp.MaxLoadPerCPU <= 0 {
-		cp.MaxLoadPerCPU = 1.0
+	if cp.MaxLoadPerCPU < 0 {
+		cp.MaxLoadPerCPU = 0
 	}
-	if cp.MaxMemUsedPct <= 0 {
-		cp.MaxMemUsedPct = 85
+	if cp.MaxMemUsedPct < 0 {
+		cp.MaxMemUsedPct = 0
 	}
 	if cp.FailureThreshold <= 0 {
 		cp.FailureThreshold = 2
@@ -802,5 +789,5 @@ func mapCost(m map[string]int64, cls string) int64 {
 	if v, ok := m["default"]; ok && v > 0 {
 		return v
 	}
-	return 300
+	return 0
 }

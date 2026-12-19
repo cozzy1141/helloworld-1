@@ -166,14 +166,13 @@ func queueLocalCode(pol Policy, g localGate) string {
 	if g.PressureHigh {
 		return WaitReasonResourcePressurePsi
 	}
-	if !g.AdapterFits && g.HeadroomMB < g.AdapterCostMB+64 {
+	if !g.AdapterFits {
 		return WaitReasonAdapterBudget
 	}
-	// 旧口径够、但平台期在途成本把投影吃穿：单独给原因码，不改旧分支条件。
-	if !g.AdapterFits && g.PlateauReason != "" && g.HeadroomMB >= g.AdapterCostMB+64 {
+	if !g.LocalFits && g.PlateauReason != "" {
 		return g.PlateauReason
 	}
-	if !g.LocalFits && g.HeadroomMB < g.LocalNeedMB {
+	if !g.LocalFits && !localMemFits(g.HeadroomMB, g.LocalNeedMB) {
 		return WaitReasonResourcePressureMem
 	}
 	if !g.LocalFits && pol.Local.MaxLocalCLI > 0 {
@@ -637,8 +636,7 @@ func newDecideState(m *Manager, lf *leasesFile, req Request, usage LocalUsage, a
 	// 留 64MB 给 adapter 启动抖动即可，CLI 的大头在执行端。
 	// 2026-11-24 改：adapter 预算只看内存（headroom + PSI 压力），不再看 adapter 个数——
 	// 个数是人为上限，实际每个 acp-remote 只有约 3MB RSS，6 个远端会话就能顶满上限 4。
-	const adapterSafetyMB = 64
-	s.adapterWhy = adapterBudgetWhy(headroom, adapterCost+adapterSafetyMB,
+	s.adapterWhy = adapterBudgetWhy(headroom, adapterCost,
 		s.pressureHigh, usage.Cgroup.PressureFull10)
 	s.adapterFits = s.adapterWhy == ""
 	// 平台期账本只在 enforce 下参与准入；observe 保持纯观测，off 不动。
@@ -666,13 +664,13 @@ func newDecideState(m *Manager, lf *leasesFile, req Request, usage LocalUsage, a
 		}
 	}
 	s.localFits = s.adapterFits &&
-		cliCount < pol.Local.MaxLocalCLI &&
-		headroom >= localCost+pol.Local.SafetyMB
+		(pol.Local.MaxLocalCLI <= 0 || cliCount < pol.Local.MaxLocalCLI) &&
+		localMemFits(headroom, localCost+pol.Local.SafetyMB)
 	if req.Resume {
 		// 恢复会话不新增 adapter，只追加一个 CLI；按内存而不是名额判断，
 		// 否则 codeg 会对被拒的恢复会话反复重试。
 		s.localFits = s.adapterFits &&
-			headroom >= pol.Local.ResumeCostMB+pol.Local.ResumeSafetyMB
+			localMemFits(headroom, pol.Local.ResumeCostMB+pol.Local.ResumeSafetyMB)
 	}
 
 	// localNeed 是本地落点要的 headroom：新建按完整 CLI 预算，恢复只按 CLI 增量。
@@ -877,7 +875,7 @@ func (s *decideState) affinity() (Decision, bool) {
 // adapterRejectCode 给“本机 adapter 进不去”配原因码：旧口径不够时保持
 // adapter_budget；旧口径够、只是平台期账本拒绝时用账本的 code。
 func (s *decideState) adapterRejectCode() string {
-	if s.plateauReason != "" && s.headroom >= s.adapterCost+64 {
+	if s.plateauReason != "" && localMemFits(s.headroom, s.adapterCost) {
 		return s.plateauReason
 	}
 	return WaitReasonAdapterBudget
@@ -1074,12 +1072,12 @@ func queueReason(cls string, pol Policy, g localGate, cands []Candidate, rejecte
 	if g.PressureHigh {
 		fmt.Fprintf(&b, "（本机内存压力过高：PSI full avg10=%.1f > 阈值 %.1f）",
 			g.PressureFull10, pol.Local.PressureFullLimit)
-	} else if !g.AdapterFits && g.HeadroomMB < g.AdapterCostMB+64 {
-		fmt.Fprintf(&b, "（本机内存余量不足：adapter 需 %dMB+64MB，只剩 %dMB）",
+	} else if !g.AdapterFits && !localMemFits(g.HeadroomMB, g.AdapterCostMB) {
+		fmt.Fprintf(&b, "（本机内存余量不足：adapter 需 %dMB，只剩 %dMB）",
 			g.AdapterCostMB, g.HeadroomMB)
 	} else if !g.AdapterFits && g.PlateauWhy != "" {
 		fmt.Fprintf(&b, "（%s）", g.PlateauWhy)
-	} else if !g.LocalFits && g.HeadroomMB < g.LocalNeedMB {
+	} else if !g.LocalFits && !localMemFits(g.HeadroomMB, g.LocalNeedMB) {
 		fmt.Fprintf(&b, "（本机内存余量不足：本地 %s 需 %dMB，只剩 %dMB）",
 			cls, g.LocalNeedMB, g.HeadroomMB)
 	} else if !g.LocalFits && pol.Local.MaxLocalCLI > 0 {
@@ -1236,13 +1234,14 @@ func remoteFits(c Candidate, estMB int64, pol Policy) (bool, string) {
 	}
 	hostHeadroom, cgHeadroom := candidateHeadrooms(c)
 	need := int64(float64(estMB) * pol.Remote.Safety)
-	if hostHeadroom > 0 && hostHeadroom-pol.Remote.MemReserveMB < need {
+	if hostHeadroom > 0 && (hostHeadroom-pol.Remote.MemReserveMB <= 0 ||
+		hostHeadroom-pol.Remote.MemReserveMB < need) {
 		return false, "mem_host"
 	}
-	if cgHeadroom > 0 && cgHeadroom-64 < need {
+	if cgHeadroom >= 0 && (cgHeadroom == 0 || cgHeadroom < need) {
 		return false, "mem_cgroup"
 	}
-	if c.CPU > 0 && c.Load1 > float64(c.CPU)*pol.Remote.MaxLoadPerCPU {
+	if pol.Remote.MaxLoadPerCPU > 0 && c.CPU > 0 && c.Load1 > float64(c.CPU)*pol.Remote.MaxLoadPerCPU {
 		return false, "load"
 	}
 	if c.MaxSessions > 0 && c.Sessions >= int64(c.MaxSessions) {
@@ -1279,7 +1278,7 @@ func candidateHeadrooms(c Candidate) (host, cg int64) {
 	// 执行端没读到自己的 cgroup 时，mem_working_mb 是不可信的 0；此时
 	// 用 high/max 减它会把余量算成"满额"，等于把"未知"当成"无约束"。
 	// 返回 -1 让 remoteFits 跳过 cgroup 那道闸，只按宿主 MemAvailable 判。
-	if !c.CgroupKnown {
+	if !c.CgroupKnown || (c.MemHighMB <= 0 && c.MemMaxMB <= 0) {
 		return host, -1
 	}
 	switch {
@@ -1292,6 +1291,18 @@ func candidateHeadrooms(c Candidate) (host, cg int64) {
 		cg = 0
 	}
 	return host, cg
+}
+
+// localMemFits 用真实余量判断能否再放一个本地会话：未知水位（<0）不设上限，
+// 实测 0 表示已耗尽，其余要求余量 >= 需求。
+func localMemFits(headroomMB, needMB int64) bool {
+	if headroomMB < 0 {
+		return true
+	}
+	if headroomMB == 0 {
+		return false
+	}
+	return headroomMB >= needMB
 }
 
 // adapterBudgetPrefix 是"本机 adapter 预算不够"这类拒绝原因的稳定前缀。
@@ -1309,7 +1320,9 @@ func adapterBudgetWhy(headroomMB, needMB int64, pressureHigh bool, pressureFull1
 	if pressureHigh {
 		parts = append(parts, fmt.Sprintf("PSI full10 %.1f", pressureFull10))
 	}
-	if headroomMB < needMB {
+	if headroomMB == 0 {
+		parts = append(parts, "headroom 0MB (exhausted)")
+	} else if headroomMB > 0 && headroomMB < needMB {
 		parts = append(parts, fmt.Sprintf("headroom %dMB < need %dMB", headroomMB, needMB))
 	}
 	if len(parts) == 0 {
@@ -1593,7 +1606,7 @@ func candidateScore(c Candidate, estMB int64, pol Policy) float64 {
 		usable = host - pol.Remote.MemReserveMB
 	}
 	if cg > 0 {
-		v := cg - 64
+		v := cg
 		if usable <= 0 || v < usable {
 			usable = v
 		}

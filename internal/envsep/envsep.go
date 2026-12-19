@@ -146,12 +146,13 @@ type Policy struct {
 }
 
 const (
-	DefaultBacktestRoot       = "/work/backtest"
-	DefaultTmpRoot            = "/tmp"
-	DefaultBacktestMaxMemMB   = 1024
-	DefaultBacktestMaxCPUPct  = 50
-	DefaultBacktestMaxDiskMB  = 8192
-	DefaultBacktestMaxRuntime = 7200
+	DefaultBacktestRoot = "/work/backtest"
+	DefaultTmpRoot      = "/tmp"
+	// 0 表示默认不设自设资源帽，由真实执行失败/资源遥测驱动。
+	DefaultBacktestMaxMemMB   = 0
+	DefaultBacktestMaxCPUPct  = 0
+	DefaultBacktestMaxDiskMB  = 0
+	DefaultBacktestMaxRuntime = 0
 )
 
 // DefaultPolicy returns the safe defaults for phase 1.
@@ -183,16 +184,16 @@ func (p Policy) Normalize() Policy {
 	if !filepath.IsAbs(p.TmpRoot) {
 		p.TmpRoot = def.TmpRoot
 	}
-	if p.BacktestMaxMemMB <= 0 {
+	if p.BacktestMaxMemMB < 0 {
 		p.BacktestMaxMemMB = def.BacktestMaxMemMB
 	}
-	if p.BacktestMaxCPUPct <= 0 || p.BacktestMaxCPUPct > 100 {
+	if p.BacktestMaxCPUPct < 0 || p.BacktestMaxCPUPct > 100 {
 		p.BacktestMaxCPUPct = def.BacktestMaxCPUPct
 	}
-	if p.BacktestMaxDiskMB <= 0 {
+	if p.BacktestMaxDiskMB < 0 {
 		p.BacktestMaxDiskMB = def.BacktestMaxDiskMB
 	}
-	if p.BacktestMaxRuntimeS <= 0 {
+	if p.BacktestMaxRuntimeS < 0 {
 		p.BacktestMaxRuntimeS = def.BacktestMaxRuntimeS
 	}
 	return p
@@ -348,6 +349,9 @@ func (p Policy) LimitsFor(tier Tier, requested Limits) (Limits, error) {
 		return requested, nil
 	}
 	p = p.Normalize()
+	if p.BacktestMaxMemMB <= 0 && p.BacktestMaxCPUPct <= 0 && p.BacktestMaxDiskMB <= 0 && p.BacktestMaxRuntimeS <= 0 {
+		return requested, nil
+	}
 	cap := Limits{
 		MaxMemMB:    p.BacktestMaxMemMB,
 		MaxCPUPct:   p.BacktestMaxCPUPct,
@@ -358,6 +362,9 @@ func (p Policy) LimitsFor(tier Tier, requested Limits) (Limits, error) {
 	check := func(name string, req, hard int64) (int64, error) {
 		if req < 0 {
 			return 0, fmt.Errorf("%w: %s must be >= 0", ErrLimitExceeded, name)
+		}
+		if hard <= 0 {
+			return req, nil
 		}
 		if req == 0 {
 			return hard, nil

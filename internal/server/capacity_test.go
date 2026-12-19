@@ -34,8 +34,8 @@ func TestCapacityFromHostHeadroom(t *testing.T) {
 	})
 	atomic.StoreInt64(&s.sessions, 2)
 	sc := s.capacity()
-	// 3000-512=2488，2488/300=8，已有 2 个 -> 10，再减 1 个安全余量 -> 9。
-	if !sc.Dynamic || sc.Limit != 9 || sc.BudgetMB != 2488 || sc.PerSessionMB != 300 {
+	// 3000-512=2488，2488/300=8，已有 2 个 -> 10（不自设 -1 余量）。
+	if !sc.Dynamic || sc.Limit != 10 || sc.BudgetMB != 2488 || sc.PerSessionMB != 300 {
 		t.Fatalf("宿主余量折算不对: %+v", sc)
 	}
 	if sc.MeasuredMB != -1 || sc.Reason == "" {
@@ -52,8 +52,8 @@ func TestCapacityRespectsCgroupHeadroom(t *testing.T) {
 	})
 	atomic.StoreInt64(&s.sessions, 2)
 	sc := s.capacity()
-	// 宿主预算 3488，但 cgroup 只剩 600；600/300=2，已有 2 个 -> 4，减 1 余量 -> 3。
-	if sc.Limit != 3 || sc.BudgetMB != 600 || sc.HeadroomMB != 600 {
+	// 宿主预算 3488，但 cgroup 只剩 600；600/300=2，已有 2 个 -> 4。
+	if sc.Limit != 4 || sc.BudgetMB != 600 || sc.HeadroomMB != 600 {
 		t.Fatalf("cgroup 余量应压过宿主余量: %+v", sc)
 	}
 }
@@ -98,8 +98,8 @@ func TestSessionSlotUsesDynamicLimit(t *testing.T) {
 		}
 		return capacityInputs{HostAvailMB: avail, CgroupHeadroomMB: -1}
 	})
-	// 450-1=449，按 100MB/会话余 4 个，减 1 安全余量 -> 3 个。
-	for i := 0; i < 3; i++ {
+	// 450-1=449，按 100MB/会话余 4 个。
+	for i := 0; i < 4; i++ {
 		if !s.tryAcquireSessionSlot() {
 			t.Fatalf("动态容量应允许第 %d 个会话", i+1)
 		}
@@ -151,15 +151,15 @@ func TestHealthReportsDynamicCapacity(t *testing.T) {
 	defer ts.Close()
 
 	h := healthOf(t, ts)
-	// 1000-512=488，488/100=4，初始 0 个 -> 4，减 1 余量 -> 3；9 是配置硬顶。
-	if h.MaxSessions != 3 || h.MaxSessionsCap != 9 {
+	// 1000-512=488，488/100=4，初始 0 个 -> 4；9 是配置硬顶。
+	if h.MaxSessions != 4 || h.MaxSessionsCap != 9 {
 		t.Fatalf("health 应区分有效上限与硬顶: %+v", h)
 	}
 	if h.CapacityMode != "dynamic" || h.SessionMemMB != 100 || h.MemBudgetMB != 488 {
 		t.Fatalf("health 动态容量字段不对: %+v", h)
 	}
 	// 新字段必须可观测：动态绝对上限、warmup 窗口、实测样本。
-	if h.MaxSessionsCeiling != 256 || h.SessionMemWarmupS != 30 {
+	if h.MaxSessionsCeiling != 0 || h.SessionMemWarmupS != 30 {
 		t.Fatalf("health 缺少动态上限/warmup 字段: %+v", h)
 	}
 	if h.SessionMemMeasuredMB != -1 || h.SessionMemSamples != 0 {
@@ -177,8 +177,8 @@ func TestSessionsSnapshotReportsEffectiveMax(t *testing.T) {
 	}, func() capacityInputs {
 		return capacityInputs{HostAvailMB: 250, CgroupHeadroomMB: -1}
 	})
-	// 249/100=2，初始 0 个 -> 2，减 1 余量 -> 有效上限 1，配置硬顶 9。
-	if got := s.sessionsSnapshot().Max; got != 1 {
+	// 249/100=2，初始 0 个 -> 2，配置硬顶 9。
+	if got := s.sessionsSnapshot().Max; got != 2 {
 		t.Fatalf("sessions 列表应报有效上限: %d", got)
 	}
 }
@@ -194,8 +194,8 @@ func TestCapacityUsesMeasuredSessionRSSWhenBigger(t *testing.T) {
 	s.capRSS = func(int) int64 { return 800 } // 2 个会话共 800MB，即每个 400MB
 	atomic.StoreInt64(&s.sessions, 2)
 	sc := s.capacity()
-	// 2000MB 预算 / 400MB = 5，已有 2 个 -> 7，减 1 余量 -> 6。
-	if sc.MeasuredMB != 400 || sc.PerSessionMB != 400 || sc.Limit != 6 {
+	// 2000MB 预算 / 400MB = 5，已有 2 个 -> 7。
+	if sc.MeasuredMB != 400 || sc.PerSessionMB != 400 || sc.Limit != 7 {
 		t.Fatalf("实测占用应抬高每会话预算: %+v", sc)
 	}
 }
@@ -216,8 +216,8 @@ func TestCapacityUsesMeasuredAverageBelowDeclared(t *testing.T) {
 	if sc.PerSessionMB != 30 || sc.MeasuredMB != 30 {
 		t.Fatalf("每会话预算应改用实测均值: %+v", sc)
 	}
-	// 2000/30=66，2+66-1=67；旧的 -max-sessions=20 不再压住动态上限。
-	if sc.Limit != 67 {
+	// 2000/30=66，2+66=68；旧的 -max-sessions=20 不再压住动态上限。
+	if sc.Limit != 68 {
 		t.Fatalf("动态上限不应被 -max-sessions 压住: %+v", sc)
 	}
 }
@@ -234,8 +234,8 @@ func TestCapacityMeasuredAverageIgnoresSafety(t *testing.T) {
 	s.capRSS = func(int) int64 { return 60 } // 2 个会话共 60MB，即每个 30MB
 	atomic.StoreInt64(&s.sessions, 2)
 	sc := s.capacity()
-	// 2000/30=66，2+66-1=67；若乘 1.3 会变成 ceil(39)=39，上限只有 50。
-	if sc.PerSessionMB != 30 || sc.Limit != 67 {
+	// 2000/30=66，2+66=68；若乘 1.3 会变成 ceil(39)=39，上限只有 50。
+	if sc.PerSessionMB != 30 || sc.Limit != 68 {
 		t.Fatalf("实测均值不应乘 safety: %+v", sc)
 	}
 }
@@ -266,9 +266,9 @@ func TestCapacityFallsBackWhenRSSUnknown(t *testing.T) {
 	s.capRSS = func(int) int64 { return -1 }
 	atomic.StoreInt64(&s.sessions, 4)
 	sc := s.capacity()
-	// reserve 默认 512：预算 2000-512=1488；per = ceil(200*1.5) = 300；
-	// 1488/300=4，4+4-1=7。
-	if sc.MeasuredMB != -1 || sc.PerSessionMB != 300 || sc.Limit != 7 {
+	// reserve 默认 0：预算 2000；per = ceil(200*1.5) = 300；
+	// 2000/300=6，4+6=10。
+	if sc.MeasuredMB != -1 || sc.PerSessionMB != 300 || sc.Limit != 10 {
 		t.Fatalf("测不到会话内存时应退回声明值: %+v", sc)
 	}
 }

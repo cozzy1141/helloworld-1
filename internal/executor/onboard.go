@@ -297,9 +297,6 @@ func CanonicalSyncChecklist(p Policy) []string {
 // ServeCommand 渲染执行端 bridge serve 命令行（token 只经环境变量）。
 func ServeCommand(p Policy) string {
 	maxJobs := p.MaxConcurrent
-	if maxJobs <= 0 {
-		maxJobs = p.Sessions.Max
-	}
 	idle := p.Sessions.Idle
 	if idle == "" {
 		idle = "45m"

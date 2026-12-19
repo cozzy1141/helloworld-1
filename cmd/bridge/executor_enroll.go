@@ -301,9 +301,6 @@ func startEnrolledServe(res enrollRedeemResponse, tokenFile string, force bool) 
 
 func enrollServeArgs(res enrollRedeemResponse) []string {
 	maxJobs := res.MaxConcurrent
-	if maxJobs <= 0 {
-		maxJobs = 2
-	}
 	roots := "/work,/tmp"
 	if len(res.Roots) > 0 {
 		roots = strings.Join(res.Roots, ",")

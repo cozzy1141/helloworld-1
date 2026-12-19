@@ -39,7 +39,7 @@ const (
 	// DefaultRatePerMinute is the per-sender send quota from the design.
 	DefaultRatePerMinute = 30
 	// DefaultMaxPendingPerLane bounds unacked direct deliveries per lane.
-	DefaultMaxPendingPerLane = 256
+	DefaultMaxPendingPerLane = 0
 )
 
 // Message kinds. Handoff is a first-class package kind (see HandoffPackage).
@@ -156,9 +156,7 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 	} else if opts.RatePerMinute < 0 {
 		opts.RatePerMinute = 0
 	}
-	if opts.MaxPendingPerLane == 0 {
-		opts.MaxPendingPerLane = DefaultMaxPendingPerLane
-	} else if opts.MaxPendingPerLane < 0 {
+	if opts.MaxPendingPerLane < 0 {
 		opts.MaxPendingPerLane = 0
 	}
 	owns := false

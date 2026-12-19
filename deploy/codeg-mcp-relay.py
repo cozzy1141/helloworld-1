@@ -45,12 +45,12 @@ MAX_HEADER = 64 * 1024
 #   改为显式连接槽位计数（见 ConnLimiter），不再以线程总数冒充连接数。
 #   默认 64 = 18 路并发 x 每会话 2 条（主连接 + 重连/迁移瞬时叠加）= 36，留 ~78% 余量；
 #   可用 CODEG_MCP_RELAY_MAX_CONN（别名 CODEG_MCP_RELAY_MAX_CONNS）覆盖，非法/非正回落 64。
-DEFAULT_MAX_CONN = 64
+DEFAULT_MAX_CONN = 0
 MAX_CONN_HARD_CAP = 1024
 
 
 def parse_max_conn(raw, default=DEFAULT_MAX_CONN):
-    """解析连接上限配置：空/非法/非正 -> default；超过硬顶 -> 硬顶。"""
+    """解析连接上限配置：空/非法/非正 -> default（默认 0=不设上限）；超过硬顶 -> 硬顶。"""
     if raw is None:
         return default
     try:
@@ -204,9 +204,7 @@ class ConnLimiter:
     """
 
     def __init__(self, limit):
-        if int(limit) <= 0:
-            raise ValueError("conn limit must be positive")
-        self._limit = int(limit)
+        self._limit = max(0, int(limit))
         self._active = 0
         self._peak = 0
         self._acquired_total = 0
@@ -223,7 +221,7 @@ class ConnLimiter:
         """占一个槽位并返回 token；已满返回 None（不阻塞）。"""
         token = object()
         with self._lock:
-            if self._active >= self._limit:
+            if self._limit > 0 and self._active >= self._limit:
                 self._denied_total += 1
                 return None
             self._held.add(token)

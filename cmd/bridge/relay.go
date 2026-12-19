@@ -69,7 +69,7 @@ func cmdRelay(args []string) {
 	listen := fs.String("listen", ":8780", "注册端点监听地址（WS，执行端主动连这里）")
 	tokenEnv := fs.String("token-env", "RELAY_TOKEN", "共享密钥环境变量名（与执行端 BRIDGE_TOKEN 一致）")
 	tokenFile := fs.String("token-file", "", "共享密钥文件（优先于 -token-env）：每轮验签前重读，跟住 token 轮换")
-	maxConns := fs.Int("max-conns", int(envInt64("BRIDGE_RELAY_MAX_CONNS", relay.DefaultMaxConns)), "每个后端端口的并发连接上限，超出回 503（env BRIDGE_RELAY_MAX_CONNS）")
+	maxConns := fs.Int("max-conns", int(envInt64("BRIDGE_RELAY_MAX_CONNS", relay.DefaultMaxConns)), "每个后端端口的并发连接上限，超出回 503；0=不设上限（env BRIDGE_RELAY_MAX_CONNS）")
 	copyBuf := fs.Int("relay-copy-buffer", int(envInt64("BRIDGE_RELAY_COPY_BUFFER", int64(relay.DefaultCopyBufferSize))), "每条逻辑流每方向转发缓冲字节（默认 16KiB，env BRIDGE_RELAY_COPY_BUFFER；第二部署内存优化）")
 	wsBuf := fs.Int("relay-ws-buffer", int(envInt64("BRIDGE_RELAY_WS_BUFFER", int64(relay.DefaultWSBufferSize))), "注册 WS 读写缓冲字节（默认 16KiB，env BRIDGE_RELAY_WS_BUFFER；第二部署内存优化）")
 	policyDir := fs.String("policy-dir", "", "执行端策略目录（热加载）：每份策略自动成为一条后端，加账号不用重启 relay")

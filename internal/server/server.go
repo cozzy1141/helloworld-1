@@ -45,7 +45,7 @@ type Config struct {
 	BridgeVersion string
 	AllowedRoots  []string      // 允许的 cwd 前缀；为空表示不限制（仅建议本地用）
 	MaxJobs       int           // 并发任务上限（一次性 exec / fs）
-	MaxSessions   int           // 并发会话上限；<=0 表示与 MaxJobs 相同（旧行为）
+	MaxSessions   int           // 并发会话上限；<=0 表示不设上限
 	SessionIdle   time.Duration // 会话空闲上限：超时未收到任何帧即回收；0 表示不回收
 	JobTimeout    time.Duration // 单任务默认超时
 	MaxOutput     int64         // 单任务输出上限（字节）
@@ -154,13 +154,7 @@ type Server struct {
 
 // New 构造服务端。
 func New(cfg Config) *Server {
-	if cfg.MaxJobs <= 0 {
-		cfg.MaxJobs = 4
-	}
-	// 未显式配置时保持旧语义：会话上限 = 任务上限。
-	if cfg.MaxSessions <= 0 {
-		cfg.MaxSessions = cfg.MaxJobs
-	}
+	// MaxJobs / MaxSessions <= 0 表示不设自设上限。
 	if cfg.JobTimeout <= 0 {
 		cfg.JobTimeout = 15 * time.Minute
 	}
@@ -184,23 +178,20 @@ func New(cfg Config) *Server {
 	if cfg.SessionReplayBytes < minReplayBytes {
 		cfg.SessionReplayBytes = minReplayBytes
 	}
-	if cfg.SessionMemReserveMB <= 0 {
-		cfg.SessionMemReserveMB = 512
+	if cfg.SessionMemReserveMB < 0 {
+		cfg.SessionMemReserveMB = 0
 	}
 	if cfg.SessionMemSafety <= 0 {
-		cfg.SessionMemSafety = 1.3
+		cfg.SessionMemSafety = 1.0
 	}
 	if cfg.SessionMemWarmup <= 0 {
 		cfg.SessionMemWarmup = 30 * time.Second
 	}
-	switch {
-	case cfg.SessionMaxCeiling == 0:
-		cfg.SessionMaxCeiling = 256
-	case cfg.SessionMaxCeiling < 0:
+	if cfg.SessionMaxCeiling < 0 {
 		cfg.SessionMaxCeiling = 0
 	}
-	if cfg.SessionMin <= 0 {
-		cfg.SessionMin = 1
+	if cfg.SessionMin < 0 {
+		cfg.SessionMin = 0
 	}
 	if cfg.SessionCapacityRefresh <= 0 {
 		cfg.SessionCapacityRefresh = 5 * time.Second
@@ -224,9 +215,13 @@ func New(cfg Config) *Server {
 	for i, r := range cfg.AllowedRoots {
 		cfg.AllowedRoots[i] = filepath.Clean(r)
 	}
+	var sem chan struct{}
+	if cfg.MaxJobs > 0 {
+		sem = make(chan struct{}, cfg.MaxJobs)
+	}
 	return &Server{
 		cfg:     cfg,
-		sem:     make(chan struct{}, cfg.MaxJobs),
+		sem:     sem,
 		started: time.Now(),
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  32 << 10,
@@ -672,6 +667,10 @@ func pathWithin(root, p string) bool {
 
 // acquire 拿并发槽位，带上下文取消，避免排队请求无限堆积。
 func (s *Server) acquire(ctx context.Context) error {
+	if s.sem == nil {
+		atomic.AddInt64(&s.active, 1)
+		return nil
+	}
 	select {
 	case s.sem <- struct{}{}:
 		atomic.AddInt64(&s.active, 1)
@@ -682,7 +681,9 @@ func (s *Server) acquire(ctx context.Context) error {
 }
 
 func (s *Server) release() {
-	<-s.sem
+	if s.sem != nil {
+		<-s.sem
+	}
 	atomic.AddInt64(&s.active, -1)
 }
 
@@ -706,7 +707,7 @@ type slotWaiter struct {
 func (s *Server) tryAcquireSessionSlot() bool {
 	s.qmu.Lock()
 	defer s.qmu.Unlock()
-	if len(s.waiters) > 0 || s.slotsUsed >= s.effectiveMaxSessions() {
+	if limit := s.effectiveMaxSessions(); limit > 0 && (len(s.waiters) > 0 || s.slotsUsed >= limit) {
 		return false
 	}
 	s.slotsUsed++
@@ -723,9 +724,6 @@ func (s *Server) canFreeze() bool {
 		return false
 	}
 	limit := s.effectiveMaxSessions()
-	if limit <= 0 {
-		limit = 1
-	}
 	n := 0
 	for _, sess := range s.smgr.all() {
 		sess.mu.Lock()
@@ -735,7 +733,7 @@ func (s *Server) canFreeze() bool {
 			n++
 		}
 	}
-	return n < limit
+	return limit <= 0 || n < limit
 }
 
 // releaseSession 归还一个会话槽位；有人排队时直接移交给队首。
@@ -812,7 +810,7 @@ func (s *Server) waitSessionSlotFor(ctx context.Context, id, cwd string, onQueue
 	w := &slotWaiter{id: id, cwd: cwd, since: time.Now(), ready: make(chan struct{}), moved: make(chan struct{}, 1)}
 	s.qmu.Lock()
 	// 入队前再看一眼：上面那次尝试之后可能刚好有槽位空出来。
-	if len(s.waiters) == 0 && s.slotsUsed < s.effectiveMaxSessions() {
+	if limit := s.effectiveMaxSessions(); len(s.waiters) == 0 && (limit <= 0 || s.slotsUsed < limit) {
 		s.slotsUsed++
 		atomic.StoreInt64(&s.sessions, int64(s.slotsUsed))
 		s.qmu.Unlock()

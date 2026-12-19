@@ -1291,13 +1291,13 @@ func (m *Manager) colabAdmissionMem(c Candidate, now time.Time, sessionSlots boo
 
 	if c.MemTotalMB > 0 && c.MemAvailMB > 0 {
 		usedPct := float64(c.MemTotalMB-c.MemAvailMB) * 100 / float64(c.MemTotalMB)
-		if usedPct > pol.MaxMemUsedPct {
+		if pol.MaxMemUsedPct > 0 && usedPct > pol.MaxMemUsedPct {
 			return reject(WaitReasonResourcePressureMem, fmt.Sprintf("%s memory %.0f%% > %.0f%%", label, usedPct, pol.MaxMemUsedPct))
 		}
 	}
 	// MEM-1 投影准入门：已用 + 在途预留合计 + 本次 est 不超过 MaxMemUsedPct×总内存。
 	// estMB/reservedMB 都为 0 时与旧行为逐字一致（不触发投影门）。
-	if c.MemTotalMB > 0 && (estMB > 0 || reservedMB > 0) {
+	if pol.MaxMemUsedPct > 0 && c.MemTotalMB > 0 && (estMB > 0 || reservedMB > 0) {
 		used := c.MemTotalMB - c.MemAvailMB
 		projected := used + reservedMB + estMB
 		limit := int64(float64(c.MemTotalMB) * pol.MaxMemUsedPct / 100)
@@ -1312,7 +1312,7 @@ func (m *Manager) colabAdmissionMem(c Candidate, now time.Time, sessionSlots boo
 				label, projected, used, reservedMB, estMB, limit, pol.MaxMemUsedPct, c.MemTotalMB))
 		}
 	}
-	if c.CPU > 0 && c.Load1 > float64(c.CPU)*pol.MaxLoadPerCPU {
+	if pol.MaxLoadPerCPU > 0 && c.CPU > 0 && c.Load1 > float64(c.CPU)*pol.MaxLoadPerCPU {
 		return reject(WaitReasonResourcePressureCPU, fmt.Sprintf("%s load %.2f > %.2f", label, c.Load1,
 			float64(c.CPU)*pol.MaxLoadPerCPU))
 	}
