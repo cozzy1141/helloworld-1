@@ -821,7 +821,7 @@ func (p *pump) serve(ctx context.Context, ws *websocket.Conn) (out outcome) {
 		bg.Wait() // 后台协程全部退出后才返回：下一条连接开始时没有上一条的残留写入方
 	}()
 
-	seqMode, ackMode, stdinOff, out, ok := p.serveHandshake(c)
+	seqMode, ackMode, stdinOff, out, ok := p.serveHandshake(ctx, c)
 	if !ok {
 		return out
 	}
@@ -864,7 +864,7 @@ func (p *pump) serve(ctx context.Context, ws *websocket.Conn) (out outcome) {
 
 // serveHandshake 做握手并处理 legacy / resync / 已建立会话的恢复记账。
 // ok=false 时调用方应直接返回 out（握手失败，连接未 attach）。
-func (p *pump) serveHandshake(c *conn) (seqMode, ackMode bool, stdinOff uint64, out outcome, ok bool) {
+func (p *pump) serveHandshake(ctx context.Context, c *conn) (seqMode, ackMode bool, stdinOff uint64, out outcome, ok bool) {
 	cfg := p.cfg
 	stdinOff = p.sentOff
 	var wel proto.Welcome
@@ -934,6 +934,16 @@ func (p *pump) serveHandshake(c *conn) (seqMode, ackMode bool, stdinOff uint64, 
 			}
 		}
 	}
+	if cfg.OnWelcome != nil && welOK {
+		// OnWelcome may reject the lease's dispatch capability (repo probe).
+		// Abort before marking the session established or starting stdin, so
+		// a transient failure can switch leases without leaking a half-bound
+		// session or forwarding the prompt twice.
+		cfg.OnWelcome(wel)
+		if err := ctx.Err(); err != nil {
+			return false, false, stdinOff, outcome{kind: outRetry, err: fmt.Errorf("dispatch repo probe retry")}, false
+		}
+	}
 	if !p.established {
 		p.established = true
 		// 记下执行端的会话 id：`bridge session ps` 里看到的就是它，两边能对上。
@@ -942,9 +952,6 @@ func (p *pump) serveHandshake(c *conn) (seqMode, ackMode bool, stdinOff uint64, 
 			note = "remote=" + p.id
 		}
 		cfg.Event(sessionlog.KindConnect, note, false)
-	}
-	if cfg.OnWelcome != nil && welOK {
-		cfg.OnWelcome(wel)
 	}
 	return seqMode, ackMode, stdinOff, outcome{}, true
 }

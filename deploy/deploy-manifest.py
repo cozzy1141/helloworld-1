@@ -480,11 +480,76 @@ def build_rollback_point(previous_manifest_path, created_at=None):
     return point
 
 
+PIN_PROBES = {"file", "docker-image"}
+PIN_SOURCE_MAX = 4096
+
+
+def load_pin_file(path):
+    """Load an explicit five-piece pin source/expectation JSON file.
+
+    Rejects unknown fields, invalid probes, and malformed sha256 values so a
+    pin file can never smuggle secret values into the manifest.
+    """
+    with open(path, "rb") as fh:
+        raw = fh.read(MAX_CONFIG_BYTES + 1)
+    if len(raw) > MAX_CONFIG_BYTES:
+        raise ValueError("pin file too large")
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"invalid pin file JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError("pin file root must be an object")
+    extra = set(data) - {"version", "components"}
+    if extra:
+        raise ValueError("pin file unexpected fields: " + ",".join(sorted(extra)))
+    if data.get("version") != 1:
+        raise ValueError(f"unsupported pin file version {data.get('version')!r}")
+    comps = data.get("components")
+    if not isinstance(comps, dict):
+        raise ValueError("pin file components must be an object")
+    extra_comps = set(comps) - set(COMPONENT_NAMES)
+    if extra_comps:
+        raise ValueError("pin file unexpected components: " + ",".join(sorted(extra_comps)))
+    pins = {}
+    for name, entry in comps.items():
+        if not isinstance(entry, dict):
+            raise ValueError(f"pin {name}: entry must be an object")
+        field = "tag" if name in TAG_COMPONENTS else "version"
+        other = "version" if field == "tag" else "tag"
+        allowed = {"probe", "source", field, "sha256"}
+        extra = set(entry) - allowed
+        if extra:
+            raise ValueError(f"pin {name}: unexpected fields " + ",".join(sorted(extra)))
+        probe = entry.get("probe")
+        if probe not in PIN_PROBES:
+            raise ValueError(f"pin {name}: probe must be file or docker-image")
+        if probe == "docker-image" and name != "bridge_image":
+            raise ValueError(f"pin {name}: docker-image probe is only valid for bridge_image")
+        source = entry.get("source")
+        if not isinstance(source, str) or not source.strip():
+            raise ValueError(f"pin {name}: source is required")
+        if len(source) > PIN_SOURCE_MAX or "\x00" in source or "\n" in source or "\r" in source:
+            raise ValueError(f"pin {name}: source is invalid or too long")
+        value = entry.get(field, UNKNOWN)
+        if not isinstance(value, str):
+            raise ValueError(f"pin {name}: {field} must be a string")
+        value = value.strip() or UNKNOWN
+        digest = entry.get("sha256", UNKNOWN)
+        if not isinstance(digest, str):
+            raise ValueError(f"pin {name}: sha256 must be a string")
+        digest = digest.strip() or UNKNOWN
+        if digest != UNKNOWN and not SHA256_RE.match(digest):
+            raise ValueError(f"pin {name}: sha256 must be 64 lowercase hex characters, UNKNOWN, or omitted")
+        pins[name] = {"probe": probe, "source": source, field: value, "sha256": digest}
+    return pins
+
+
 def build_manifest(release_id, created_at=None, known_good=None, rollback=None,
                    observe_dir=None, env=None, which=None, image_ref=None,
                    acp_path=None, lease_path=None, local_path=None,
                    colab_path=None, config_env_files=None, config_keys=None,
-                   previous_manifest=None, rollback_point=None):
+                   previous_manifest=None, rollback_point=None, pin_file=None):
     if not release_id or not release_id.strip():
         raise ValueError("release_id is required")
     if created_at is None:
@@ -503,15 +568,24 @@ def build_manifest(release_id, created_at=None, known_good=None, rollback=None,
         if not isinstance(rollback_point, dict):
             raise ValueError("rollback_point must be a JSON object")
         rollback["point"] = rollback_point
-    components = collect_components(
-        observe_dir=observe_dir, env=env, which=which, image_ref=image_ref,
-        acp_path=acp_path, lease_path=lease_path, local_path=local_path,
-        colab_path=colab_path,
-    )
+    embedded_pins = {}
+    if pin_file:
+        pins = load_pin_file(pin_file)
+        components = {name: _unknown_component(name) for name in COMPONENT_NAMES}
+        for name, pin in pins.items():
+            field = "tag" if name in TAG_COMPONENTS else "version"
+            components[name] = _component(name, pin[field], pin["sha256"])
+            embedded_pins[name] = {"probe": pin["probe"], "source": pin["source"]}
+    else:
+        components = collect_components(
+            observe_dir=observe_dir, env=env, which=which, image_ref=image_ref,
+            acp_path=acp_path, lease_path=lease_path, local_path=local_path,
+            colab_path=colab_path,
+        )
     keys = collect_config_keys(
         config_env_files=config_env_files, config_keys=config_keys, env=env,
         observe_dir=observe_dir)
-    return {
+    manifest = {
         "version": SCHEMA_VERSION,
         "created_at": created_at,
         "release_id": release_id,
@@ -520,6 +594,9 @@ def build_manifest(release_id, created_at=None, known_good=None, rollback=None,
         "known_good": known_good,
         "rollback": rollback,
     }
+    if embedded_pins:
+        manifest["pins"] = embedded_pins
+    return manifest
 
 
 def _write_atomic(path, raw):
@@ -553,6 +630,8 @@ def main(argv=None):
                         help="previous manifest JSON to capture as rollback.point")
     parser.add_argument("--rollback-point-json", default="")
     parser.add_argument("--observe-dir")
+    parser.add_argument("--pin-file",
+                        help="explicit five-component pin source/expectation JSON")
     parser.add_argument("--image-ref")
     parser.add_argument("--acp-remote")
     parser.add_argument("--lease-bin")
@@ -590,6 +669,7 @@ def main(argv=None):
             config_keys=args.config_key,
             previous_manifest=args.previous_manifest,
             rollback_point=rollback_point,
+            pin_file=args.pin_file,
         )
     except (ValueError, OSError) as exc:
         print(f"deploy-manifest: {exc}", file=sys.stderr)

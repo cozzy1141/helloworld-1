@@ -1962,7 +1962,12 @@ type acpRunner struct {
 	credRepoProbeTarget  *credRepoProbeTarget
 	credRepoProbeDone    string
 	credRepoProbeFailure *credRepoProbeFailure
+	credRepoProbeRetries int
 	repoProbeFn          credRepoProbeFunc
+	// attemptCancel cancels only the current session attempt (transient probe
+	// retry must not poison r.ctx for the replacement lease).
+	attemptCancelMu sync.Mutex
+	attemptCancel   context.CancelFunc
 	// 心跳驱动的滑动续期（与 credDispatch 同时创建；见 credHeartbeat）。
 	credRenew *credHeartbeat
 	// 派发路径上的租约凭据刷新（见 cred_refresh.go）。
@@ -3295,6 +3300,24 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 			// explicitly so a capability never survives on the remote disk.
 			cleanupEnvFile(c, envPath)
 			if pf := r.takeRepoProbeFailure(); pf != nil {
+				if pf.transient() {
+					r.revokeDispatchCred("probe-transient", false)
+					attempt, maxAttempts, wait, retry := r.beginRepoProbeRetry(pf, b.Name)
+					if retry {
+						next := 0
+						if i+1 < len(targets) {
+							next = i + 1
+						}
+						r.logf("CRED-DISPATCH-PROBE-SWITCH trace=%s from_backend=%s to_backend=%s from_lease=%s repo=%s class=%s attempt=%d/%d wait=%s status=%d",
+							r.cfg.trace, b.Name, targets[next].Backend.Name, target.Lease.ID, pf.Repo, pf.FailureClass,
+							attempt, maxAttempts, wait.Round(time.Millisecond), pf.StatusCode)
+						if !r.migrationSleep(wait) {
+							return 1, "cancelled"
+						}
+						i = next - 1
+						continue
+					}
+				}
 				s := r.repoProbeBlockedResult(pf, b.Name)
 				return s.code, s.fatal
 			}
@@ -3315,6 +3338,24 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 			res = r.runSession(ctx, c, argv, envPath, b.Name)
 		}
 		if pf := r.takeRepoProbeFailure(); pf != nil {
+			if pf.transient() {
+				r.revokeDispatchCred("probe-transient", false)
+				attempt, maxAttempts, wait, retry := r.beginRepoProbeRetry(pf, b.Name)
+				if retry {
+					next := 0
+					if i+1 < len(targets) {
+						next = i + 1
+					}
+					r.logf("CRED-DISPATCH-PROBE-SWITCH trace=%s from_backend=%s to_backend=%s from_lease=%s repo=%s class=%s attempt=%d/%d wait=%s status=%d",
+						r.cfg.trace, b.Name, targets[next].Backend.Name, target.Lease.ID, pf.Repo, pf.FailureClass,
+						attempt, maxAttempts, wait.Round(time.Millisecond), pf.StatusCode)
+					if !r.migrationSleep(wait) {
+						return 1, "cancelled"
+					}
+					i = next - 1
+					continue
+				}
+			}
 			s := r.repoProbeBlockedResult(pf, b.Name)
 			return s.code, s.fatal
 		}
@@ -3890,6 +3931,17 @@ func (r *acpRunner) ensureCheckoutReadyFor(ctx context.Context, c workspaceSyncC
 		}
 	}
 	probe := r.probeCheckout(ctx, c, gateRemote)
+	if probe.OriginIndeterminate() {
+		reason := probe.NotReadyReason()
+		if reason == "" {
+			reason = "origin probe UNKNOWN"
+		}
+		r.clearCheckoutQuarantineFor(backend, instanceID, gateRemote)
+		r.decisionf("checkout", "allow_unknown", "-", "backend=%s path=%s reason=%s", backend, gateRemote, reason)
+		r.logf("DISPATCH-CHECKOUT-ALLOW-UNKNOWN trace=%s backend=%s instance=%s path=%s reason=%s（预探测无 capability/缺凭据/403 属 UNKNOWN，不隔离；真实 capability clone 为门）",
+			r.cfg.trace, backend, instanceID, gateRemote, reason)
+		return nil
+	}
 	if probe.Ready() {
 		r.decisionf("checkout", "ok", "-", "backend=%s path=%s", backend, gateRemote)
 		r.clearCheckoutQuarantineFor(backend, instanceID, gateRemote)
@@ -3953,6 +4005,17 @@ func (r *acpRunner) ensureCheckoutReadyFor(ctx context.Context, c workspaceSyncC
 	}
 
 	probe = r.probeCheckout(ctx, c, gateRemote)
+	if probe.OriginIndeterminate() {
+		reason := probe.NotReadyReason()
+		if reason == "" {
+			reason = "origin probe UNKNOWN"
+		}
+		r.clearCheckoutQuarantineFor(backend, instanceID, gateRemote)
+		r.decisionf("checkout", "allow_unknown", "-", "backend=%s path=%s stage=after_repair reason=%s", backend, gateRemote, reason)
+		r.logf("DISPATCH-CHECKOUT-ALLOW-UNKNOWN trace=%s backend=%s instance=%s path=%s stage=after_repair reason=%s",
+			r.cfg.trace, backend, instanceID, gateRemote, reason)
+		return nil
+	}
 	if probe.Ready() {
 		r.decisionf("checkout", "ok", "-", "backend=%s path=%s stage=after_repair", backend, gateRemote)
 		r.clearCheckoutQuarantineFor(backend, instanceID, gateRemote)
@@ -4029,6 +4092,16 @@ func (r *acpRunner) clearCheckoutQuarantineFor(backend, instanceID, path string)
 // MaxAttempts 仍为 1：非 1006 的失败（拨号失败、读超时、服务端拒绝等）
 // 不在这里重试，交给 handleSessionResult 的换后端/本地回落逻辑。
 func (r *acpRunner) runSession(ctx context.Context, c *client.Client, argv []string, envPath string, backend string) sessionclient.Result {
+	runCtx, cancelAttempt := context.WithCancel(ctx)
+	defer cancelAttempt()
+	r.attemptCancelMu.Lock()
+	r.attemptCancel = cancelAttempt
+	r.attemptCancelMu.Unlock()
+	defer func() {
+		r.attemptCancelMu.Lock()
+		r.attemptCancel = nil
+		r.attemptCancelMu.Unlock()
+	}()
 	r.dispatchMu.Lock()
 	r.backend = backend
 	r.dispatchMu.Unlock()
@@ -4036,7 +4109,7 @@ func (r *acpRunner) runSession(ctx context.Context, c *client.Client, argv []str
 	r.remotePID.Store(0)
 	stopSample := make(chan struct{})
 	pidCh := make(chan int, 1)
-	go procsample.Sample(ctx, c, pidCh, stopSample, 10*time.Second, r.f.verbose,
+	go procsample.Sample(runCtx, c, pidCh, stopSample, 10*time.Second, r.f.verbose,
 		func(format string, args ...any) {
 			fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s "+format+"\n",
 				append([]any{r.cfg.trace}, args...)...)
@@ -4058,7 +4131,7 @@ func (r *acpRunner) runSession(ctx context.Context, c *client.Client, argv []str
 				r.resumeSID, rec.ExecutorSessionID, rec.Backend, rec.LastSeen)
 		}
 	}
-	res := sessionclient.Run(ctx, sessionclient.Config{
+	res := sessionclient.Run(runCtx, sessionclient.Config{
 		Dial: func(dctx context.Context) (*websocket.Conn, error) {
 			return c.SessionResumableTraced(dctx, r.cfg.remoteCwd, argv, r.cfg.trace)
 		},
@@ -4091,7 +4164,10 @@ func (r *acpRunner) runSession(ctx context.Context, c *client.Client, argv []str
 			// After spawn, verify the capability is actually allowed to reach
 			// the exact repository bound into this dispatch. Failure cancels
 			// the run and is surfaced as structured blocked by runTargets.
-			r.verifyDispatchRepoAccess(r.ctx, backend)
+			r.verifyDispatchRepoAccess(runCtx, backend)
+			if runCtx.Err() != nil {
+				return
+			}
 			// HIB-WAKE-FIX：把执行端会话凭据写到进程外，下一次 acp_connect
 			// 才能用 ResumeFrom 真正 attach（而不是新建会话）。
 			r.resumeAttached.Store(wel.Resumed)

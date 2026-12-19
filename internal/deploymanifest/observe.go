@@ -17,6 +17,7 @@ import (
 // BuildOptions controls manifest creation from an observed deployment fixture.
 type BuildOptions struct {
 	ObserveDir string
+	PinFile    string
 	ReleaseID  string
 	CreatedAt  string
 	KnownGood  *string
@@ -58,9 +59,20 @@ func Build(opts BuildOptions) (*Manifest, error) {
 		rollback = map[string]any{}
 	}
 
-	components, err := observeAllComponents(opts.ObserveDir)
-	if err != nil {
-		return nil, err
+	var components map[string]obsComponent
+	var pins *Pins
+	if strings.TrimSpace(opts.PinFile) != "" {
+		pf, err := loadPinFile(opts.PinFile)
+		if err != nil {
+			return nil, err
+		}
+		components, pins = buildPinnedComponents(pf)
+	} else {
+		var err error
+		components, err = observeAllComponents(opts.ObserveDir)
+		if err != nil {
+			return nil, err
+		}
 	}
 	index, present, err := readConfigIndex(opts.ObserveDir)
 	if err != nil {
@@ -103,6 +115,7 @@ func Build(opts BuildOptions) (*Manifest, error) {
 		Config:    Config{Keys: configKeys},
 		KnownGood: opts.KnownGood,
 		Rollback:  rollback,
+		Pins:      pins,
 	}
 	if err := Validate(m); err != nil {
 		return nil, err

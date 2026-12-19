@@ -41,20 +41,29 @@ const (
 	// turns it into stop_reason=dispatch_repo_probe_failed_blocked and the
 	// lane-inbox marker of the same name.
 	credRepoProbeBlockedCode = "dispatch_repo_probe_failed"
+
+	// Probe failure classes. Transient transport/5xx/429 failures may recover
+	// on another lease with bounded backoff; deterministic missing/denial/
+	// malformed-binding failures fail closed immediately with repo+backend.
+	credRepoProbeClassTransient = "transient"
+	credRepoProbeClassMissing   = "missing"
+	credRepoProbeClassDenied    = "denied"
+	credRepoProbeClassInvalid   = "invalid"
 )
 
 type credRepoProbeResult struct {
-	OK         bool
-	URL        string
-	Repo       string
-	StatusCode int
-	DenialCode string
-	Hint       string
-	Detail     string
-	Err        error
-	Snippet    string
-	Bytes      int
-	Duration   time.Duration
+	OK           bool
+	URL          string
+	Repo         string
+	StatusCode   int
+	DenialCode   string
+	Hint         string
+	Detail       string
+	Err          error
+	FailureClass string
+	Snippet      string
+	Bytes        int
+	Duration     time.Duration
 }
 
 type credRepoProbeFunc func(ctx context.Context, brokerURL, token, repo string) credRepoProbeResult
@@ -69,15 +78,16 @@ type credRepoProbeTarget struct {
 }
 
 type credRepoProbeFailure struct {
-	HandleID   string
-	Repo       string
-	Backend    string
-	Lease      string
-	URL        string
-	StatusCode int
-	DenialCode string
-	Hint       string
-	Detail     string
+	HandleID     string
+	Repo         string
+	Backend      string
+	Lease        string
+	URL          string
+	StatusCode   int
+	DenialCode   string
+	Hint         string
+	Detail       string
+	FailureClass string
 }
 
 // dispatchRepoProbeURL builds the broker relay URL for the bound repo's
@@ -117,6 +127,7 @@ func probeDispatchRepoInfoRefs(ctx context.Context, brokerURL, token, repo strin
 	if err != nil {
 		res.Detail = "invalid repo binding: " + err.Error()
 		res.Err = err
+		res.FailureClass = credRepoProbeClassInvalid
 		res.Duration = time.Since(start)
 		return res
 	}
@@ -124,6 +135,7 @@ func probeDispatchRepoInfoRefs(ctx context.Context, brokerURL, token, repo strin
 	if token == "" {
 		res.Err = fmt.Errorf("dispatch capability token is empty")
 		res.Detail = "dispatch capability token is empty"
+		res.FailureClass = credRepoProbeClassInvalid
 		res.Duration = time.Since(start)
 		return res
 	}
@@ -137,6 +149,7 @@ func probeDispatchRepoInfoRefs(ctx context.Context, brokerURL, token, repo strin
 	if err != nil {
 		res.Err = err
 		res.Detail = "build probe request: " + err.Error()
+		res.FailureClass = credRepoProbeClassInvalid
 		res.Duration = time.Since(start)
 		return res
 	}
@@ -148,6 +161,7 @@ func probeDispatchRepoInfoRefs(ctx context.Context, brokerURL, token, repo strin
 	if err != nil {
 		res.Err = err
 		res.Detail = redactSecrets("probe transport error: " + err.Error())
+		res.FailureClass = credRepoProbeClassTransient
 		res.Duration = time.Since(start)
 		return res
 	}
@@ -157,6 +171,7 @@ func probeDispatchRepoInfoRefs(ctx context.Context, brokerURL, token, repo strin
 	if rerr != nil {
 		res.Err = rerr
 		res.Detail = redactSecrets("read probe response: " + rerr.Error())
+		res.FailureClass = credRepoProbeClassTransient
 		res.Duration = time.Since(start)
 		return res
 	}
@@ -177,6 +192,7 @@ func probeDispatchRepoInfoRefs(ctx context.Context, brokerURL, token, repo strin
 		if len(body) > 0 && !looksLikeService && !looksLikeAdvert && !looksLikePktLine(body) {
 			res.Detail = fmt.Sprintf("HTTP %d did not return a git-upload-pack advertisement", resp.StatusCode)
 			res.Err = fmt.Errorf("%s", res.Detail)
+			res.FailureClass = credRepoProbeClassInvalid
 			res.Duration = time.Since(start)
 			return res
 		}
@@ -195,6 +211,7 @@ func probeDispatchRepoInfoRefs(ctx context.Context, brokerURL, token, repo strin
 	}
 	res.Detail = redactSecrets(strings.Join(parts, " "))
 	res.Err = fmt.Errorf("%s", res.Detail)
+	res.FailureClass = classifyRepoProbeStatus(resp.StatusCode)
 	res.Duration = time.Since(start)
 	return res
 }
@@ -234,6 +251,120 @@ func parseProbeDenial(body []byte) (code, hint string) {
 		code = strings.TrimSpace(d.Scope)
 	}
 	return clipRunes(code, 120), clipRunes(strings.TrimSpace(d.Hint), 240)
+}
+
+// classifyRepoProbeStatus separates a broker/transport hiccup from a stable
+// denial or missing repository. Only clearly transient statuses are retried.
+func classifyRepoProbeStatus(status int) string {
+	switch {
+	case status == http.StatusRequestTimeout || status == http.StatusTooEarly ||
+		status == http.StatusTooManyRequests || status >= 500:
+		return credRepoProbeClassTransient
+	case status == http.StatusNotFound || status == http.StatusGone:
+		return credRepoProbeClassMissing
+	case status == http.StatusBadRequest || status == http.StatusMethodNotAllowed ||
+		status == http.StatusNotAcceptable || status == http.StatusLengthRequired ||
+		status == http.StatusRequestEntityTooLarge || status == http.StatusUnprocessableEntity:
+		return credRepoProbeClassInvalid
+	case status >= 400 && status < 500:
+		return credRepoProbeClassDenied
+	default:
+		return credRepoProbeClassInvalid
+	}
+}
+
+// classifyRepoProbeResult is the fallback classifier for injected probe
+// functions that only fill status/detail fields.
+func classifyRepoProbeResult(res credRepoProbeResult) string {
+	if res.FailureClass != "" {
+		return res.FailureClass
+	}
+	if res.OK {
+		return ""
+	}
+	if res.StatusCode > 0 {
+		return classifyRepoProbeStatus(res.StatusCode)
+	}
+	d := strings.ToLower(res.Detail)
+	if res.Err != nil {
+		d += " " + strings.ToLower(res.Err.Error())
+	}
+	for _, needle := range []string{
+		"invalid repo binding", "broker url", "token is empty", "build probe request",
+		"advertisement", "malformed", "repo-not-allowed", "denied", "forbidden",
+		"not found", "no such", "missing",
+	} {
+		if strings.Contains(d, needle) {
+			return credRepoProbeClassInvalid
+		}
+	}
+	return credRepoProbeClassTransient
+}
+
+func (f *credRepoProbeFailure) transient() bool {
+	return f != nil && f.FailureClass == credRepoProbeClassTransient
+}
+
+// repoProbeRetryDelay is a bounded exponential backoff rooted at the existing
+// migration takeoverDelay (default 2s) and capped at 30s.
+func repoProbeRetryDelay(base time.Duration, retry int) time.Duration {
+	if base <= 0 {
+		base = 2 * time.Second
+	}
+	const capWait = 30 * time.Second
+	if base > capWait {
+		base = capWait
+	}
+	wait := base
+	for i := 1; i < retry && wait < capWait; i++ {
+		wait *= 2
+		if wait > capWait {
+			wait = capWait
+		}
+	}
+	return wait
+}
+
+// beginRepoProbeRetry consumes one bounded retry slot. leaseRetries controls
+// the retry budget (same knob as same-lease takeover retries), so default 3
+// means at most four attempts total across the dispatch.
+func (r *acpRunner) beginRepoProbeRetry(pf *credRepoProbeFailure, backend string) (attempt, maxAttempts int, wait time.Duration, ok bool) {
+	if r == nil || pf == nil {
+		return 0, 1, 0, false
+	}
+	cfg := migrationConfigFromEnv()
+	maxAttempts = cfg.leaseRetries + 1
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+	if backend == "" {
+		backend = pf.Backend
+	}
+	r.credRepoProbeMu.Lock()
+	used := r.credRepoProbeRetries
+	if used+1 >= maxAttempts {
+		r.credRepoProbeMu.Unlock()
+		r.logf("CRED-DISPATCH-PROBE-EXHAUSTED trace=%s backend=%s lease=%s repo=%s class=%s attempts=%d status=%d code=%s detail=%s",
+			r.cfg.trace, backend, pf.Lease, pf.Repo, pf.FailureClass, maxAttempts, pf.StatusCode, pf.DenialCode, clipRunes(pf.Detail, 240))
+		return 0, maxAttempts, 0, false
+	}
+	r.credRepoProbeRetries = used + 1
+	r.credRepoProbeMu.Unlock()
+	attempt = used + 2 // initial attempt counted as 1
+	wait = repoProbeRetryDelay(cfg.takeoverDelay, used+1)
+	r.logf("CRED-DISPATCH-PROBE-RETRY trace=%s backend=%s lease=%s repo=%s class=%s attempt=%d/%d wait=%s status=%d code=%s detail=%s",
+		r.cfg.trace, backend, pf.Lease, pf.Repo, pf.FailureClass, attempt, maxAttempts, wait.Round(time.Millisecond),
+		pf.StatusCode, pf.DenialCode, clipRunes(pf.Detail, 240))
+	return attempt, maxAttempts, wait, true
+}
+
+func (r *acpRunner) repoProbeRetryAttempts() int {
+	if r == nil {
+		return 0
+	}
+	r.credRepoProbeMu.Lock()
+	defer r.credRepoProbeMu.Unlock()
+	return r.credRepoProbeRetries + 1
 }
 
 // armDispatchRepoProbe records the exact handle bound by the latest issuance.
@@ -293,8 +424,12 @@ func (r *acpRunner) verifyDispatchRepoAccess(ctx context.Context, backend string
 	if code == "" && !res.OK {
 		code = res.Detail
 	}
-	r.logf("CRED-DISPATCH-PROBE trace=%s backend=%s lease=%s repo=%s id=%s ok=%v status=%d code=%s hint=%q dur=%s",
-		r.cfg.trace, backend, target.Lease, target.Repo, target.HandleID, res.OK, status,
+	class := classifyRepoProbeResult(res)
+	if res.OK {
+		class = ""
+	}
+	r.logf("CRED-DISPATCH-PROBE trace=%s backend=%s lease=%s repo=%s id=%s class=%s ok=%v status=%d code=%s hint=%q dur=%s",
+		r.cfg.trace, backend, target.Lease, target.Repo, target.HandleID, class, res.OK, status,
 		clipRunes(code, 160), clipRunes(res.Hint, 160), res.Duration.Round(time.Millisecond))
 	if res.OK {
 		r.credRepoProbeMu.Lock()
@@ -313,26 +448,51 @@ func (r *acpRunner) verifyDispatchRepoAccess(ctx context.Context, backend string
 		detail = "repo probe failed"
 	}
 	failure := &credRepoProbeFailure{
-		HandleID:   target.HandleID,
-		Repo:       target.Repo,
-		Backend:    backend,
-		Lease:      target.Lease,
-		URL:        res.URL,
-		StatusCode: status,
-		DenialCode: res.DenialCode,
-		Hint:       res.Hint,
-		Detail:     detail,
+		HandleID:     target.HandleID,
+		Repo:         target.Repo,
+		Backend:      backend,
+		Lease:        target.Lease,
+		URL:          res.URL,
+		StatusCode:   status,
+		DenialCode:   res.DenialCode,
+		Hint:         res.Hint,
+		Detail:       detail,
+		FailureClass: class,
 	}
 	r.credRepoProbeMu.Lock()
 	if r.credRepoProbeTarget != nil && r.credRepoProbeTarget.HandleID == target.HandleID {
 		r.credRepoProbeFailure = failure
 	}
 	r.credRepoProbeMu.Unlock()
-	r.logf("CRED-DISPATCH-PROBE-BLOCKED trace=%s backend=%s lease=%s repo=%s id=%s status=%d code=%s hint=%q detail=%s",
-		r.cfg.trace, backend, target.Lease, target.Repo, target.HandleID, status,
-		clipRunes(res.DenialCode, 160), clipRunes(res.Hint, 160), clipRunes(detail, 320))
-	if r.cancelRun != nil {
+	if class == credRepoProbeClassTransient {
+		r.logf("CRED-DISPATCH-PROBE-TRANSIENT trace=%s backend=%s lease=%s repo=%s id=%s class=%s status=%d code=%s hint=%q detail=%s",
+			r.cfg.trace, backend, target.Lease, target.Repo, target.HandleID, class, status,
+			clipRunes(res.DenialCode, 160), clipRunes(res.Hint, 160), clipRunes(detail, 320))
+	} else {
+		r.logf("CRED-DISPATCH-PROBE-BLOCKED trace=%s backend=%s lease=%s repo=%s id=%s class=%s status=%d code=%s hint=%q detail=%s",
+			r.cfg.trace, backend, target.Lease, target.Repo, target.HandleID, class, status,
+			clipRunes(res.DenialCode, 160), clipRunes(res.Hint, 160), clipRunes(detail, 320))
+	}
+	// Abort only the current attempt for a transient failure so the same run
+	// can switch lease and retry; deterministic failures also cancel the root
+	// as before and go straight to structured blocked.
+	r.cancelDispatchAttempt()
+	if class != credRepoProbeClassTransient && r.cancelRun != nil {
 		r.cancelRun()
+	}
+}
+
+// cancelDispatchAttempt stops the active session attempt without poisoning the
+// run context, so a transient probe failure can switch leases and retry.
+func (r *acpRunner) cancelDispatchAttempt() {
+	if r == nil {
+		return
+	}
+	r.attemptCancelMu.Lock()
+	cancel := r.attemptCancel
+	r.attemptCancelMu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 }
 
@@ -368,18 +528,24 @@ func (r *acpRunner) repoProbeBlockedResult(pf *credRepoProbeFailure, backend str
 		backend = r.backend
 		r.dispatchMu.Unlock()
 	}
-	repo, lease, status, denial, hint, detail := "", "", 0, "", "", "repo probe failed"
+	repo, lease, status, denial, hint, detail, class := "", "", 0, "", "", "repo probe failed", ""
 	if pf != nil {
-		repo, lease, status, denial, hint, detail = pf.Repo, pf.Lease, pf.StatusCode, pf.DenialCode, pf.Hint, pf.Detail
+		repo, lease, status, denial, hint, detail, class = pf.Repo, pf.Lease, pf.StatusCode, pf.DenialCode, pf.Hint, pf.Detail, pf.FailureClass
 	}
+	attempts := r.repoProbeRetryAttempts()
 	code := credRepoProbeBlockedCode
-	msg := fmt.Sprintf("派发 capability 仓库探测失败（repo probe failed；dispatch blocked）: repo=%s backend=%s lease=%s status=%d denial=%s hint=%q detail=%s",
-		repo, backend, lease, status, denial, hint, detail)
+	msg := fmt.Sprintf("派发 capability 仓库探测失败（repo probe failed；dispatch blocked）: class=%s attempts=%d repo=%s backend=%s lease=%s status=%d denial=%s hint=%q detail=%s",
+		class, attempts, repo, backend, lease, status, denial, hint, detail)
 	if hint == "" {
 		hint = "-"
 	}
-	r.logf("CRED-DISPATCH-TERMINAL trace=%s backend=%s repo=%s lease=%s code=%s stop_reason=%s status=%d denial=%s",
-		r.cfg.trace, backend, repo, lease, code, code+"_blocked", status, denial)
+	r.logf("CRED-DISPATCH-TERMINAL trace=%s backend=%s repo=%s lease=%s class=%s attempts=%d code=%s stop_reason=%s status=%d denial=%s",
+		r.cfg.trace, backend, repo, lease, class, attempts, code, code+"_blocked", status, denial)
+	// Terminal blocked (including transient retry exhaustion): stop any
+	// background work rooted at this run before surfacing the error.
+	if r.cancelRun != nil {
+		r.cancelRun()
+	}
 	// The capability remains on the lease's disk/env side until cleanup; mark
 	// it cancelled because the session is ending abnormally.
 	r.revokeDispatchCred("dispatch-repo-probe-failed", true)

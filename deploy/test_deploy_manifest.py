@@ -302,6 +302,96 @@ class DeployManifestTests(unittest.TestCase):
         self.assertEqual(m2["rollback"]["point"]["status"], "UNKNOWN")
         self.assertEqual(DM.overall_status(m2), "UNKNOWN")
 
+    def test_pin_file_explicit_sources_and_partial_unknown(self):
+        obs = make_observe_dir(self.root)
+        comps = {}
+        for name in COMPONENTS:
+            with open(os.path.join(obs, name), "rb") as fh:
+                digest = sha_bytes(fh.read())
+            with open(os.path.join(obs, name + ".version"), encoding="utf-8") as fh:
+                version = fh.read().strip()
+            entry = {"probe": "file", "source": os.path.join(obs, name),
+                     "sha256": digest}
+            entry["tag" if name in DM.TAG_COMPONENTS else "version"] = version
+            comps[name] = entry
+        pin = os.path.join(self.root, "pin-full.json")
+        write(pin, json.dumps({"version": 1, "components": comps}))
+        empty = os.path.join(self.root, "empty-observe")
+        os.makedirs(empty, exist_ok=True)
+        m = DM.build_manifest(
+            release_id="rel-pin-01", created_at="2026-12-19T00:00:00Z",
+            observe_dir=empty, pin_file=pin,
+        )
+        self.assertEqual(DM.overall_status(m), "PASS")
+        self.assertEqual(set(m["pins"]), set(COMPONENTS))
+        self.assertEqual(m["pins"]["bridge_image"], {
+            "probe": "file", "source": os.path.join(obs, "bridge_image")})
+        self.assertEqual(m["components"]["bridge_image"]["tag"], "bridge_image-v1")
+        self.assertNotIn("value", json.dumps(m))
+
+        partial = {k: v for k, v in comps.items() if k != "lease_bin"}
+        pin_partial = os.path.join(self.root, "pin-partial.json")
+        write(pin_partial, json.dumps({"version": 1, "components": partial}))
+        mp = DM.build_manifest(
+            release_id="rel-pin-02", created_at="2026-12-19T00:00:00Z",
+            observe_dir=empty, pin_file=pin_partial,
+        )
+        self.assertEqual(DM.overall_status(mp), "UNKNOWN")
+        self.assertEqual(mp["components"]["lease_bin"],
+                         {"version": "UNKNOWN", "sha256": "UNKNOWN"})
+        self.assertNotIn("lease_bin", mp["pins"])
+
+    def test_pin_file_rejects_malformed(self):
+        obs = make_observe_dir(self.root)
+        good = {"probe": "file", "source": os.path.join(obs, "local_bin"),
+                "version": "local_bin-v1", "sha256": sha_bytes(b"local_bin-bytes")}
+        cases = [
+            ("unknown top", {"version": 1, "components": {"local_bin": good}, "token": FAKE_TOKEN}),
+            ("wrong version", {"version": 2, "components": {"local_bin": good}}),
+            ("unknown component", {"version": 1, "components": {"other": good}}),
+            ("unknown entry field", {"version": 1, "components": {"local_bin": dict(good, value=FAKE_TOKEN)}}),
+            ("bad probe", {"version": 1, "components": {"local_bin": dict(good, probe="exec")}}),
+            ("docker on non-image", {"version": 1, "components": {"local_bin": dict(good, probe="docker-image")}}),
+            ("bad sha", {"version": 1, "components": {"local_bin": dict(good, sha256="abc")}}),
+            ("wrong field", {"version": 1, "components": {"bridge_image": {
+                "probe": "file", "source": "/x", "version": "v1",
+                "sha256": "0" * 64}}}),
+            ("missing source", {"version": 1, "components": {"local_bin": dict(good, source="")}}),
+        ]
+        for label, payload in cases:
+            with self.subTest(label):
+                path = os.path.join(self.root, "bad-pin.json")
+                write(path, json.dumps(payload))
+                with self.assertRaises(ValueError):
+                    DM.build_manifest(
+                        release_id="rel-bad-pin", created_at="2026-12-19T00:00:00Z",
+                        observe_dir=obs, pin_file=path,
+                    )
+
+    def test_cli_pin_file_manifest(self):
+        obs = make_observe_dir(self.root)
+        comps = {}
+        for name in COMPONENTS:
+            with open(os.path.join(obs, name), "rb") as fh:
+                digest = sha_bytes(fh.read())
+            entry = {"probe": "file", "source": os.path.join(obs, name),
+                     "sha256": digest}
+            entry["tag" if name in DM.TAG_COMPONENTS else "version"] = name + "-v1"
+            comps[name] = entry
+        pin = os.path.join(self.root, "pin.json")
+        write(pin, json.dumps({"version": 1, "components": comps}))
+        out = os.path.join(self.root, "manifest-pin.json")
+        proc = self.run_cli([
+            "--observe-dir", obs, "--pin-file", pin,
+            "--release-id", "rel-pin-cli", "--created-at", "2026-12-19T00:00:00Z",
+            "--out", out,
+        ])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        with open(out, encoding="utf-8") as fh:
+            m = json.load(fh)
+        self.assertEqual(DM.overall_status(m), "PASS")
+        self.assertEqual(len(m["pins"]), 5)
+
 
 if __name__ == "__main__":
     unittest.main()
