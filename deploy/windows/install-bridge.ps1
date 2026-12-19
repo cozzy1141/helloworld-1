@@ -70,6 +70,11 @@ param(
     [string]$ConnectUrl = "",
     [string]$TaskName = "bridge-serve",
     [int]$MaxConcurrent = 0,
+    [int]$MaxJobs = 0,
+    [int]$SessionMemMB = 2048,
+    [int]$SessionMemReserveMB = 1024,
+    [string]$GitBrokerBase = "",
+    [switch]$SkipGitConfig,
     [switch]$ForceEnroll,
     [switch]$NoStart
 )
@@ -280,7 +285,15 @@ if (-not $deviceName) { $deviceName = ($env:COMPUTERNAME).ToLowerInvariant() }
 if ($deviceName -notmatch "^[a-z0-9_-]{1,32}$") {
     throw "Device name '$deviceName' is invalid: lowercase letters, digits, '-' and '_' only, max 32. Pass -Name or use the name bound to the enrollment code."
 }
-if ($maxConcurrent -le 0) { $maxConcurrent = 2 }
+# max-jobs is one-shot task concurrency, not session slots; default it to CPU count.
+# Session capacity is derived from -session-mem-mb at runtime; -max-sessions is
+# only the fallback when dynamic capacity is disabled, so a 4C/8G box is no
+# longer hard-locked to 2 sessions.
+$cpu = [Environment]::ProcessorCount
+if ($cpu -le 0) { $cpu = 2 }
+if ($MaxJobs -le 0) { $MaxJobs = [Math]::Min(64, [Math]::Max(2, $cpu)) }
+if ($maxConcurrent -le 0) { $maxConcurrent = [Math]::Min(64, [Math]::Max(2, $cpu)) }
+if ($SessionMemReserveMB -lt 0) { $SessionMemReserveMB = 0 }
 
 if (-not $connect) {
     $hostName = ([Uri]$Server).Host
@@ -310,6 +323,7 @@ foreach ($r in ($Roots -split ",")) {
 }
 if ($rootList.Count -eq 0) { throw "-Roots must contain at least one absolute path." }
 $Roots = $rootList -join ","
+foreach ($r in $rootList) { New-Item -ItemType Directory -Force -Path $r | Out-Null }
 
 # Child home must live under one of the allowed roots, otherwise /v1/fs and
 # exec to the pi config/session directory are rejected with 403. Keep the same
@@ -364,9 +378,11 @@ foreach ($bin in @("node.exe", "pi.cmd", "pi.exe", "claude.cmd", "claude.exe", "
 }
 if (-not (Get-Command "node.exe" -ErrorAction SilentlyContinue)) {
     Write-Warn "node.exe is not on the installer PATH. Scheduled Task runs as SYSTEM, so install Node/pi machine-wide (C:\Program Files\nodejs) or edit $wrapperPath to add the directory."
+    Write-Warn "  Node LTS: winget install OpenJS.NodeJS.LTS  (or the MSI from nodejs.org)"
 }
 if (-not (Get-Command "pi.cmd" -ErrorAction SilentlyContinue) -and -not (Get-Command "pi.exe" -ErrorAction SilentlyContinue)) {
     Write-Warn "pi was not found on the installer PATH. A per-user npm install under %APPDATA% is NOT visible to the SYSTEM task; install pi machine-wide or add its directory to $wrapperPath."
+    Write-Warn "  pi: npm install -g @earendil-works/pi-coding-agent"
 }
 
 $lines = New-Object System.Collections.Generic.List[string]
@@ -377,12 +393,46 @@ if ($pathDirs.Count -gt 0) {
     $joined = ($pathDirs -join ";")
     $lines.Add("set `"PATH=$joined;%PATH%`"")
 }
-$serve = '"{0}" serve -name "{1}" -connect "{2}" -token-file "{3}" -roots "{4}" -child-home "{5}" -max-jobs {6} -max-sessions {6} -session-idle 45m -reconnect-delay 1s -watchdog-timeout 3m -orphan-scan-interval 0 >> "{7}" 2>&1' -f `
-    $exePath, $deviceName, $connect, $tokenPath, $Roots, $childHome, $maxConcurrent, $logPath
+$capacityArgs = ""
+if ($SessionMemMB -gt 0) {
+    $capacityArgs = " -session-mem-mb $SessionMemMB -session-mem-reserve-mb $SessionMemReserveMB"
+}
+$serve = '"{0}" serve -name "{1}" -connect "{2}" -token-file "{3}" -roots "{4}" -child-home "{5}" -max-jobs {6} -max-sessions {7}{8} -session-idle 45m -reconnect-delay 1s -watchdog-timeout 3m -orphan-scan-interval 0 >> "{9}" 2>&1' -f `
+    $exePath, $deviceName, $connect, $tokenPath, $Roots, $childHome, $MaxJobs, $maxConcurrent, $capacityArgs, $logPath
 $lines.Add($serve)
 $lines.Add("exit /b %ERRORLEVEL%")
 [IO.File]::WriteAllLines($wrapperPath, $lines, (New-Object System.Text.UTF8Encoding($false)))
 Protect-Path $wrapperPath
+
+# ---- git credential plane (optional) -----------------------------------
+# The broker rewrites github.com to <Server>/v1/cred/.../github; scoping the
+# helper to the broker host leaves any existing corporate helper untouched.
+# BRIDGE_CRED_TOKEN is injected into agent sessions at spawn time, so the
+# helper has no token of its own on disk.
+if (-not $SkipGitConfig) {
+    $git = Get-Command "git.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $git) {
+        Write-Warn "git.exe not found; skipping insteadOf/credential helper. Install Git for Windows, then re-run with -SkipGitConfig:`$false."
+    } else {
+        if (-not $GitBrokerBase) {
+            $GitBrokerBase = $Server.TrimEnd("/") + "/v1/cred/v1/git/git/github/"
+        }
+        $brokerBase = $GitBrokerBase.TrimEnd("/") + "/"
+        foreach ($src in @("https://github.com/", "git@github.com:")) {
+            & $git.Source config --system --replace-all "url.$brokerBase.insteadOf" $src
+            if ($LASTEXITCODE -ne 0) { Write-Warn "git config insteadOf failed for $src (exit $LASTEXITCODE)" }
+        }
+        $helper = '!"' + ($exePath -replace '\\', '/') + '" cred git-helper'
+        $credHost = ([Uri]$Server).GetLeftPart([UriPartial]::Authority)
+        $credKey = "credential.$credHost.helper"
+        $existing = @(& $git.Source config --system --get-all $credKey 2>$null)
+        if (-not ($existing -contains $helper)) {
+            & $git.Source config --system --add $credKey $helper
+            if ($LASTEXITCODE -ne 0) { Write-Warn "git config credential helper failed (exit $LASTEXITCODE)" }
+        }
+        Write-Step "Git insteadOf -> $brokerBase (helper scoped to $credHost)"
+    }
+}
 
 # ---- autostart: Scheduled Task (see docs/windows-serve.md) --------------
 # Rationale: bridge serve is a console program; a real SCM service needs a

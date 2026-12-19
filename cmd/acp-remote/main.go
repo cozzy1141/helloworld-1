@@ -4827,6 +4827,11 @@ func hasPiCredEnv(pairs []string) bool {
 // ACP 会话不走 shim，envPairs 是唯一能覆盖执行端 buildEnvHome 写死 /tmp 的入口；
 // 目录创建失败只记日志并退回默认环境，不阻塞建会话。
 func (r *acpRunner) envPairsForSessionTmp(ctx context.Context, c *client.Client, h client.Health) []string {
+	// Windows 原生 serve 已给本进程注入 BRIDGE_SESSION_TMP（目录已建好），
+	// 不能再覆盖回共享的 sessions/tmp。
+	if dir := strings.TrimSpace(os.Getenv("BRIDGE_SESSION_TMP")); dir != "" {
+		return sessiontmp.MergeEnv(r.envPairs, dir)
+	}
 	dir := sessiontmp.Dir(sessiontmp.Root(h))
 	if dir == "" || !sessiontmp.Ensure(ctx, c, dir, r.logf) {
 		return r.envPairs

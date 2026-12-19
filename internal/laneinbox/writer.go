@@ -8,8 +8,9 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
+
+	"github.com/stickland1101/bridge/internal/fslock"
 )
 
 var (
@@ -94,10 +95,10 @@ func NotifyBlocked(root, laneID, externalID, summary, trace, branch, commit stri
 		return NotifyEvent{}, err
 	}
 	defer lockF.Close()
-	if err := syscall.Flock(int(lockF.Fd()), syscall.LOCK_EX); err != nil {
+	if err := fslock.Lock(lockF, true); err != nil {
 		return NotifyEvent{}, err
 	}
-	defer syscall.Flock(int(lockF.Fd()), syscall.LOCK_UN)
+	defer fslock.Unlock(lockF)
 	if err := ensureContained(rootAbs, laneDir); err != nil {
 		return NotifyEvent{}, err
 	}
