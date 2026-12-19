@@ -194,6 +194,22 @@ fix/colab-integration2-20261215           < fix/colab-integration2-20261215-prob
 - 本结算只代表本轮增量盘点已结算，**不代表整体分支清理完成**；**已结算待合**。
 - Marker：`BRANCH-CLEANUP-COLAB-3-DONE`
 
+## 8. 推支后复核（实际 ls-remote 原文）
+
+```text
+$ git ls-remote --heads origin | wc -l
+28
+$ git ls-remote --heads origin refs/heads/main refs/heads/beta refs/heads/fix/branch-cleanup-colab-3-20261219
+1205839bc1f861fb47e6a9cda7ac6baac0d05f20\trefs/heads/beta
+b0465416ee3c621e899ac00c4b1dac5a50ed249a\trefs/heads/fix/branch-cleanup-colab-3-20261219
+377ac3007e835fd51efd2cf6f08d2038e7a1d01c\trefs/heads/main
+LSREMOTE_RC=0
+```
+
+- `main`/`beta` 头未变（与第 2 节一致）。
+- 远端支总数：盘点时 **27**，推本报告支后 **28**。
+- 本报告支在本次回读时 tip：`b0465416ee3c621e899ac00c4b1dac5a50ed249a`；本节的追加提交会使其再前进 1 个提交，最终 tip 以 done 事件的 commit 字段为准。
+
 ## 附录 A：27 支完整 40 位 SHA（盘点时）
 
 ```text
