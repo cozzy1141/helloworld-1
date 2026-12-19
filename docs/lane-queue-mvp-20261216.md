@@ -54,9 +54,11 @@ queued ──claim──> granted ──2xx──> dispatched ──complete─�
 - **failed**：端点明确拒绝（4xx，不含 408/429），或重试次数用尽。
 - **queued 重试**：仅用于可确定“未送达/未接受”的失败，按 `RetryBackoff` 退避。
 
-默认值：`max_depth=26`（2×目标并发 13），硬顶 `512`；TTL `45m`；grant lease
-`2m`；失败退避 `5s`；最大尝试 `5`。队列满返回 `QueueFullError`，CLI 退出码 `3`
-（429 语义）；`dispatch_id` 与未终结账本冲突返回 `4`；用法错误 `2`。
+默认值：`max_depth=0`（不限，不再预置 2×目标并发），只有显式正数才收紧，
+硬顶 `512`；回测 `max_backtest_depth=0`（硬顶 64）；TTL `45m`；grant lease
+`2m`；失败退避 `5s`；最大尝试 `5`。只有显式深度配置满时才返回
+`QueueFullError`，CLI 退出码 `3`（429 语义）；`dispatch_id` 与未终结账本冲突返回
+`4`；用法错误 `2`。
 
 ## CLI
 

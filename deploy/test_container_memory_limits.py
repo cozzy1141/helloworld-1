@@ -20,18 +20,18 @@ _HERE = Path(__file__).resolve().parent
 _REPO = _HERE.parent
 
 _CONTROL_LIMITS = {
-    "relay": "BRIDGE_RELAY_MEM_LIMIT:-512m",
-    "a2a-server": "BRIDGE_A2A_MEM_LIMIT:-1g",
-    "dash": "BRIDGE_DASH_MEM_LIMIT:-512m",
-    "dash-tasks": "BRIDGE_DASH_TASKS_MEM_LIMIT:-384m",
-    "mcp-relay": "BRIDGE_MCP_RELAY_MEM_LIMIT:-2g",
-    "mcp-bridge": "BRIDGE_MCP_BRIDGE_MEM_LIMIT:-128m",
-    "transcript-sync": "BRIDGE_TRANSCRIPT_SYNC_MEM_LIMIT:-256m",
-    "ui-proxy": "BRIDGE_UI_PROXY_MEM_LIMIT:-128m",
-    "cred-broker": "BRIDGE_CRED_BROKER_MEM_LIMIT:-256m",
-    "cred-lease": "BRIDGE_CRED_LEASE_MEM_LIMIT:-128m",
-    "executor-link": "BRIDGE_EXECUTOR_LINK_MEM_LIMIT:-128m",
-    "laneq-owner": "BRIDGE_LANE_OWNER_MEM_LIMIT:-256m",
+    "relay": "BRIDGE_RELAY_MEM_LIMIT:-0",
+    "a2a-server": "BRIDGE_A2A_MEM_LIMIT:-0",
+    "dash": "BRIDGE_DASH_MEM_LIMIT:-0",
+    "dash-tasks": "BRIDGE_DASH_TASKS_MEM_LIMIT:-0",
+    "mcp-relay": "BRIDGE_MCP_RELAY_MEM_LIMIT:-0",
+    "mcp-bridge": "BRIDGE_MCP_BRIDGE_MEM_LIMIT:-0",
+    "transcript-sync": "BRIDGE_TRANSCRIPT_SYNC_MEM_LIMIT:-0",
+    "ui-proxy": "BRIDGE_UI_PROXY_MEM_LIMIT:-0",
+    "cred-broker": "BRIDGE_CRED_BROKER_MEM_LIMIT:-0",
+    "cred-lease": "BRIDGE_CRED_LEASE_MEM_LIMIT:-0",
+    "executor-link": "BRIDGE_EXECUTOR_LINK_MEM_LIMIT:-0",
+    "laneq-owner": "BRIDGE_LANE_OWNER_MEM_LIMIT:-0",
 }
 
 
@@ -58,7 +58,7 @@ class ComposeLimitsTest(unittest.TestCase):
             self.assertIsInstance(doc, dict, rel)
             self.assertIsInstance(doc.get("services"), dict, rel)
 
-    def test_control_services_have_mem_limits(self):
+    def test_control_services_have_unlimited_mem_defaults(self):
         doc = _load_yaml("deploy/docker/compose.control.yml")
         services = doc["services"]
         self.assertEqual(set(services), set(_CONTROL_LIMITS))
@@ -71,7 +71,7 @@ class ComposeLimitsTest(unittest.TestCase):
     def test_relay_compose_mem_limit(self):
         doc = _load_yaml("deploy/docker/compose.relay.yml")
         expr = doc["services"]["relay"].get("mem_limit")
-        self.assertEqual(_interp(expr), ("BRIDGE_RELAY_MEM_LIMIT", "512m"))
+        self.assertEqual(_interp(expr), ("BRIDGE_RELAY_MEM_LIMIT", "0"))
 
     def test_executor_compose_defaults_unlimited(self):
         # 执行端动态准入：默认 0=unlimited，只能显式用 BRIDGE_MEM_LIMIT 开硬顶。
@@ -89,26 +89,13 @@ class ComposeLimitsTest(unittest.TestCase):
 
 
 class SystemdLimitsTest(unittest.TestCase):
-    def test_units_have_memory_guard(self):
-        relay = (_REPO / "deploy/systemd/bridge-relay.service").read_text(
-            encoding="utf-8")
-        dash = (_REPO / "deploy/systemd/bridge-dash.service").read_text(
-            encoding="utf-8")
-        self.assertIn("MemoryAccounting=yes", relay)
-        self.assertIn("MemoryHigh=384M", relay)
-        self.assertIn("MemoryMax=512M", relay)
-        self.assertIn("MemoryAccounting=yes", dash)
-        self.assertIn("MemoryHigh=256M", dash)
-        self.assertIn("MemoryMax=384M", dash)
-        for name in ("bridge-laneq-sink.service", "bridge-laneq-owner.service"):
-            laneq = (_REPO / "deploy/systemd" / name).read_text(encoding="utf-8")
-            self.assertIn("MemoryAccounting=yes", laneq, name)
-            self.assertIn("MemoryHigh=128M", laneq, name)
-            self.assertIn("MemoryMax=256M", laneq, name)
-        # 执行端保持动态容量：不写死 MemoryMax/MemoryHigh。
-        runner = (_REPO / "deploy/systemd/bridge-runner-connect.service").read_text(
-            encoding="utf-8")
-        self.assertNotRegex(runner, r"(?m)^Memory(Max|High)=")
+    def test_units_have_no_self_imposed_memory_caps(self):
+        for name in ("bridge-relay.service", "bridge-dash.service",
+                     "bridge-laneq-sink.service", "bridge-laneq-owner.service",
+                     "bridge-runner-connect.service"):
+            unit = (_REPO / "deploy/systemd" / name).read_text(encoding="utf-8")
+            self.assertIn("MemoryAccounting=yes", unit, name)
+            self.assertNotRegex(unit, r"(?m)^Memory(Max|High)=", name)
 
     def test_units_verify_with_systemd_analyze(self):
         exe = shutil.which("systemd-analyze")
@@ -130,11 +117,12 @@ class SystemdLimitsTest(unittest.TestCase):
 
 
 class DockerRunScriptTest(unittest.TestCase):
-    def test_run_control_docker_has_memory_flags(self):
+    def test_run_control_docker_has_unlimited_memory_defaults(self):
         text = (_REPO / "deploy/docker/run-control-docker.sh").read_text(
             encoding="utf-8")
-        self.assertIn('--memory "${BRIDGE_RELAY_MEM_LIMIT:-512m}"', text)
-        self.assertIn('--memory "${BRIDGE_DASH_MEM_LIMIT:-512m}"', text)
+        self.assertIn('--memory "${BRIDGE_RELAY_MEM_LIMIT:-0}"', text)
+        self.assertIn('--memory "${BRIDGE_DASH_MEM_LIMIT:-0}"', text)
+        self.assertNotIn("--pids-limit", text)
 
     def test_shell_syntax(self):
         proc = subprocess.run(

@@ -20,8 +20,7 @@ import (
 
 // reservationTTL 覆盖“准入成功 → adapter 出现在 /proc”的窗口。取校准
 // 间隔的 2 倍（默认 30s），比进程启动慢很多的异常情况由实时扫描兜底。
-const reservationMaxEntries = 256
-
+// 不设预留条数自设帽：过期/落地由 pruneReservations 处理，避免丢弃真实在途成本。
 var reservationSeq atomic.Uint64
 
 type reservation struct {
@@ -209,10 +208,6 @@ func (l *AdmissionLedger) reserveAndConsume(req AdmitRequest, liveMB int64, live
 			f.Tokens = tokens - 1
 			f.TokensUpdatedMS = now.UnixMilli()
 			tok = tokenConsume{ok: true, tokens: f.Tokens}
-		}
-		if len(f.Reservations) >= reservationMaxEntries {
-			// 预留表异常膨胀：丢掉最旧的一半，账本仍有实时扫描兜底。
-			f.Reservations = append([]reservation(nil), f.Reservations[len(f.Reservations)/2:]...)
 		}
 		id := fmt.Sprintf("%d-%d", now.UnixNano(), reservationSeq.Add(1))
 		f.Reservations = append(f.Reservations, reservation{

@@ -14,8 +14,6 @@ ExecStart=/usr/local/bin/bridge laneq serve -config /home/collin/.config/bridge/
 Restart=always
 RestartSec=3
 MemoryAccounting=yes
-MemoryHigh=128M
-MemoryMax=256M
 NoNewPrivileges=true
 UMask=0077
 

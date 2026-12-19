@@ -105,12 +105,10 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	}
 
 	store, err := lanequeue.Open(lanequeue.Options{
-		Path:             res.QueuePath,
-		MaxDepth:         64,
-		MaxBacktestDepth: 4,
-		LedgerPath:       res.DispatchLedgerPath,
-		EnvPolicy:        envsep.DefaultPolicy(),
-		Now:              time.Now,
+		Path:       res.QueuePath,
+		LedgerPath: res.DispatchLedgerPath,
+		EnvPolicy:  envsep.DefaultPolicy(),
+		Now:        time.Now,
 	})
 	if err != nil {
 		return res, fmt.Errorf("laneqshadow: open queue: %w", err)
@@ -124,7 +122,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		Store:      store,
 		Dispatcher: disp,
 		Capacity:   capacity,
-		MaxBatch:   64,
+		MaxBatch:   0,
 		Now:        time.Now,
 	}
 

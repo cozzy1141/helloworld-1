@@ -20,7 +20,7 @@ import time
 from datetime import datetime, timezone
 
 DEFAULT_RETENTION_DAYS = 14
-DEFAULT_MAX_EVENTS = 500
+DEFAULT_MAX_EVENTS = 0  # 0 = unlimited; only an explicit --max-events / env caps history
 MAX_DAYS = 3650
 ENV_RETENTION_DAYS = "BRIDGE_PROVIDER_STATUS_RETENTION_DAYS"
 ENV_MAX_EVENTS = "BRIDGE_PROVIDER_STATUS_MAX_EVENTS"

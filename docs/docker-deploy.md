@@ -143,9 +143,9 @@ ports:
   "backends": [
     { "name": "agent", "url": "http://127.0.0.1:19001",
       "token_file": "~/.config/bridge/agent.token",
-      "priority": 90, "session": true, "exec": true, "max_concurrent": 4 },
+      "priority": 90, "session": true, "exec": true, "max_concurrent": 0 },
     { "name": "local", "local": true, "priority": 0,
-      "session": true, "exec": true, "max_concurrent": 8 }
+      "session": true, "exec": true, "max_concurrent": 0 }
   ],
   "path_map": { "/home/collin": "/work" },
   "fallback_local": true
@@ -237,16 +237,15 @@ curl -s http://<relay-host>:8780/v1/agents
 `compose.executor.yml` 默认：
 
 - `mem_limit: "${BRIDGE_MEM_LIMIT:-0}"`：默认 `0`（不设硬顶），执行端按容器
-  cgroup 余量/宿主 `MemAvailable` 动态计算可接会话数（`BRIDGE_SESSION_MEM_MB`，
-  见 `executor.env.example`）。
-- `cpus: 2.0`（`BRIDGE_CPUS`）
-- `pids_limit: 1024`
+  cgroup 余量/宿主 `MemAvailable` 动态计算可接会话数（`BRIDGE_SESSION_MEM_MB`
+  默认 0=关闭预设成本帽；显式正数才启用实测驱动折算，见 `executor.env.example`）。
+- 不预置 `cpus`/`pids_limit` 自设硬限；需要真实资源边界时由部署显式设置。
 - `cap_drop: ALL` + `no-new-privileges:true`
 
 需要给容器留内存安全边界时，在 shell 或 `/opt/bridge/docker/.env` 设置
 `BRIDGE_MEM_LIMIT`（如 `2g`）；它会被当作 cgroup 硬顶参与动态准入。
-执行端每个 claude 会话约 300-450MB，pi 会话更小；`BRIDGE_SESSION_MEM_MB`
-要覆盖 CLI 子进程、MCP client 和会话缓冲。
+`BRIDGE_SESSION_MEM_MB` 只有显式设正数时才作为无成熟实测样本的冷启动声明值；
+显式设置时要覆盖 CLI 子进程、MCP client 和会话缓冲。
 
 控制面 compose、独立 relay compose、systemd relay/dash 的 cgroup 内存默认值、
 覆盖变量、回滚方式与 `/metrics` 内存字段见 `docs/container-memory-limits.md`。

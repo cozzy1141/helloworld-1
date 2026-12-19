@@ -60,7 +60,7 @@ ensure_env() {
 		echo "    + ${key}=${val}"
 	fi
 }
-ensure_env BRIDGE_SESSION_MEM_MB 300
+ensure_env BRIDGE_SESSION_MEM_MB 0
 ensure_env BRIDGE_SESSION_MEM_RESERVE_MB 0
 ensure_env BRIDGE_SESSION_MEM_SAFETY 1.0
 ensure_env BRIDGE_SESSION_MEM_WARMUP 30s

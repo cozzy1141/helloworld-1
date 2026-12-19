@@ -1,6 +1,9 @@
 package sched
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestNoDefaultSelfImposedSchedCaps(t *testing.T) {
 	p := DefaultPolicy()
@@ -34,6 +37,25 @@ func TestLocalMemFitsUnknownVsExhausted(t *testing.T) {
 	}
 	if !localMemFits(500, 500) || localMemFits(499, 500) {
 		t.Fatal("已知余量应实测驱动比较")
+	}
+}
+
+func TestAdmissionLedgerDoesNotSelfCapReservations(t *testing.T) {
+	p := PlateauPolicy{}
+	p.normalize()
+	l := NewAdmissionLedger("", p)
+	now := time.Unix(1790000000, 0)
+	l.Now = func() time.Time { return now }
+	for i := 0; i < 300; i++ {
+		reason, msg, _, _, _, tok, id := l.reserveAndConsume(
+			AdmitRequest{Kind: AdmissionKindWake}, 0, 0, 0, 100000, 1, now)
+		if reason != "" || id == "" || !tok.ok {
+			t.Fatalf("第 %d 条在途预留被自设条数帽拒绝/丢弃: reason=%s msg=%s id=%s", i+1, reason, msg, id)
+		}
+	}
+	_, _, n := l.reservationStatus(now, 0)
+	if n != 300 {
+		t.Fatalf("应保留全部 300 条未过期在途预留，实际 %d（存在自设条数帽）", n)
 	}
 }
 

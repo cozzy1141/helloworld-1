@@ -67,8 +67,8 @@ func cmdLaneq(args []string) {
 	dbPath := fs.String("db", lanequeue.DefaultPath(), "SQLite 队列文件")
 	unifiedDB := fs.String("unified-db", bridgedb.ConfiguredPath("laneq"), "统一 DB（phase 1 可选；写入需 BRIDGE_DB_WRITE/DUAL_WRITE，读取需 BRIDGE_DB_READ=lane_queue；空表示关闭，legacy SQLite 仍是权威）")
 	ledgerPath := fs.String("ledger", dispatch.DefaultLedgerPath(), "dispatch 幂等账本 JSONL")
-	maxDepth := fs.Int("max-depth", lanequeue.DefaultMaxDepth, "排队深度上限（默认 2×目标并发）")
-	maxBacktestDepth := fs.Int("max-backtest-depth", lanequeue.DefaultMaxBacktestDepth, "回测队列独立深度上限（不占普通 lane 槽位）")
+	maxDepth := fs.Int("max-depth", lanequeue.DefaultMaxDepth, "排队深度上限（0=不限，不再按目标并发×2自设）")
+	maxBacktestDepth := fs.Int("max-backtest-depth", lanequeue.DefaultMaxBacktestDepth, "回测队列独立深度上限（0=不限，不占普通 lane 槽位）")
 	maxAttempts := fs.Int("max-attempts", lanequeue.DefaultMaxAttempts, "单票最大派发尝试次数")
 	jsonOut := fs.Bool("json", false, "输出 JSON")
 	quiet := fs.Bool("quiet", false, "serve 时只输出错误")
@@ -233,13 +233,13 @@ resume   [-resume-reason TEXT] [-json]
 status   [-db FILE] [-ledger FILE] [-sink-ledger FILE] [-json]
          只读汇总队列/暂停/补位/dispatch账本/sink shadow证据；缺失数据报 no_data 并非零退出
 serve    [-once] [-interval 3s] [-dispatch-url URL] [-dispatch-token-env ENV]
-         [-config backends.json] [-max-depth 26] [-max-backtest-depth 4]
-         [-max-batch 64] [-dispatched-ttl 45m] [-json] [-quiet]
+         [-config backends.json] [-max-depth 0] [-max-backtest-depth 0]
+         [-max-batch 0] [-dispatched-ttl 45m] [-json] [-quiet]
          [-inbox-root DIR] [-inbox-watermark FILE] [-inbox-debounce 60s]
          [-settle=true] [-settle-transcripts DIR]
          [-settle-after 10m] [-settle-zombie-after 90m]
          [-settle-spawn-after 15m] [-settle-blocked-grace 60m]
-         [-settle-tail-bytes 262144] [-settle-max-tickets 64]
+         [-settle-tail-bytes 262144] [-settle-max-tickets 0]
 inbox-wake [-poll] [-json] [-inbox-root DIR] [-inbox-watermark FILE] [-inbox-debounce 60s]
          只读查看 lane inbox 唤醒状态（水位/最近事件/待唤醒）；-poll 执行一次轮询并落盘水位
 serve 的 -settle 在每次 tick 用 inbox+转录证据自动终结 dispatched 票据；pause 只停派发不停结算。
