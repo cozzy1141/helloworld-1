@@ -677,7 +677,7 @@ func (r *shimRun) runRemoteSession(b client.Backend, c *client.Client, argv []st
 // finishRemoteSession 处理一次转发的结果。返回 (code, done)：
 // done=false 时调用方换下一个后端；否则调用方以 code 退出。
 // （本地回退时 execLocal 接管进程，不返回。）
-func (r *shimRun) finishRemoteSession(b client.Backend, c *client.Client, res sessionclient.Result, sessionRemotePath string, start time.Time) (int, bool) {
+func (r *shimRun) finishRemoteSession(b client.Backend, c *client.Client, res sessionclient.Result, sessionRemotePath string, start time.Time, h client.Health) (int, bool) {
 	if res.ErrorCode == proto.CredSpawnRejected {
 		r.logf.event(sessionlog.KindEnd, b.Name, res.Reason, 1, true)
 		return 1, true
@@ -690,21 +690,22 @@ func (r *shimRun) finishRemoteSession(b client.Backend, c *client.Client, res se
 	if res.NeverConnected && gotSignalOrNil(r.sigDone, &r.gotSignal) == nil {
 		// 这个后端压根没接上：换下一个。输入一个字节都没丢（仍从 0 保留）。
 		r.logf.Printf("DIAL-FAIL backend=%s err=%s%s", b.Name, res.Reason, remoteOwnershipHintText(res.Reason))
-		if isColabBackend(r.rt, b) || overflow {
-			// 临时执行端连不上往往不是“这一条会话的问题”：记录连续失败，
-			// 冷却期内不再把新会话送给它，避免每次重试都白等一轮。
+		if !b.Local {
+			// 连不上往往不是“这一条会话的问题”：常驻/临时执行端都记录
+			// 连续失败，冷却期内不再把新会话送给它。实例 id 用 health 的
+			// runtime_id，避免旧实例的冷却挡住新实例。
 			reason := res.Reason
 			if overflow {
 				reason = overflowReason()
 			}
-			r.schedMgr.NoteRemoteFailureFor(b.Name, "", reason)
-			r.logf.Printf("COLAB-FAIL backend=%s reason=%s", b.Name, reason)
+			r.schedMgr.NoteRemoteFailureFor(b.Name, strings.TrimSpace(h.RuntimeID), reason)
+			r.logf.Printf("REMOTE-FAIL backend=%s reason=%s", b.Name, reason)
 		}
 		r.rt.Invalidate(b.Name)
 		return 0, false
 	}
 	if overflow {
-		r.schedMgr.NoteRemoteFailureFor(b.Name, "", overflowReason())
+		r.schedMgr.NoteRemoteFailureFor(b.Name, strings.TrimSpace(h.RuntimeID), overflowReason())
 	} else if !res.NeverConnected {
 		// 至少成功建立过会话且非溢出失败：清掉该后端的连续失败冷却。
 		r.schedMgr.NoteRemoteSuccess(b.Name)
@@ -761,7 +762,7 @@ func (r *shimRun) tryBackend(b client.Backend) (int, bool) {
 	start := time.Now()
 	argv, sessionRemotePath := r.buildRemoteArgv(c, sessionsDir)
 	res := r.runRemoteSession(b, c, argv, sessionRemotePath, sessionsDir, envPath, h, start)
-	return r.finishRemoteSession(b, c, res, sessionRemotePath, start)
+	return r.finishRemoteSession(b, c, res, sessionRemotePath, start, h)
 }
 
 // uploadPiCredEnv writes the resolved cred:// env pairs to a transient 0600

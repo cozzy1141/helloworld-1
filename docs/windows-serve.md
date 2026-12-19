@@ -133,6 +133,48 @@ dash 命令与上面的手写形式都显式传公开仓 `stickland1101/bridge-r
 `<第一个 root>\.home`（例如 `C:\work\.home`），与 Linux 的 `/work/.home`
 一致；否则 `/v1/fs` 和 exec 访问 pi 配置/会话目录会被 403 拒绝。
 
+### 4.1 容量：不写死 2 条会话
+
+`serve` 的会话上限是动态的（`internal/server/capacity.go`）：用宿主/容器可用
+内存、实测每条会话 RSS、512MB reserve 与 1.3 safety 计算，`-max-sessions`
+只是关闭动态容量时的回退值，不是“这台机器只有 2 槽”。Windows 没有 `/proc`，
+本 lane 用 `GetProcessMemoryInfo`（psapi）按进程树测 working set，所以容量
+预算在原生 Windows 上也有真实数字；读不到时才回退到声明值。
+
+安装器参数（都可省略）：
+
+| 参数 | 默认 | 作用 |
+| --- | --- | --- |
+| `-MaxJobs` | CPU 核数（2..64） | 一次性任务并发，不是会话槽位 |
+| `-MaxConcurrent` | 注册码返回的值 | 仅作 `-max-sessions` 回退值 |
+| `-SessionMemMB` | 2048 | 每条会话的声明内存预算；`0` 关闭动态容量 |
+| `-SessionMemReserveMB` | 1024 | 留给系统/其他进程的内存 |
+| `-GitBrokerBase` | `<Server>/v1/cred/v1/git/git/github/` | git insteadOf 的 broker 前缀 |
+| `-SkipGitConfig` | 关 | 跳过 insteadOf/credential helper 配置 |
+
+8G 机器的起点建议：`-SessionMemMB 2048 -SessionMemReserveMB 1024`，再由
+`unicom-load.ps1` 实测调整；不要为了“稳定”把 `-max-sessions` 固定成 2。
+
+### 4.2 Gate0 与加压验收（真机脚本）
+
+`deploy/windows/gate0.ps1` 只读检查：管理员权限、`C:\work\bridge` 是 git 仓、
+origin 经 insteadOf 指向 broker、磁盘 >= 20GB、node/pi/git 在 SYSTEM PATH 中。
+
+```powershell
+& .\deploy\windows\gate0.ps1 -BridgeRoot 'C:\work\bridge' -Server 'https://code.stickland.top'
+# 期望最后一行 GATE0-OK；失败为 GATE0-BLOCKED 并逐条列出原因。
+```
+
+`deploy/windows/unicom-load.ps1` 逐路加压到失败信号（worker 退出 / 可用内存
+低于 reserve / 下一路放不下），给出机器可承受的每会话内存与建议会话数：
+
+```powershell
+& .\deploy\windows\unicom-load.ps1 -PerWorkerMB 1024 -MaxWorkers 8 -ReserveMB 2048
+# 看 LOAD-SUMMARY 与 LOAD-RECOMMEND，再用 dash 真会话复核。
+```
+
+两个脚本都只在本机做测量，不兑换注册码、不打印任何 token。
+
 ### 为什么用计划任务而不是 SCM 服务
 
 `bridge serve` 是控制台程序。做成真正的 Windows Service 需要额外实现
@@ -161,8 +203,15 @@ dash 命令与上面的手写形式都显式传公开仓 `stickland1101/bridge-r
 - 不可用/降级：`SIGSTOP/SIGCONT` 无等价信号，API 明确拒绝；
   进程表/`/proc` 扫描在 Windows 上不可用（返回空/保守值），
   安装器用 `-orphan-scan-interval 0` 关闭 `/proc` 扫描，清理交给 Job Object；
-  负载/进程表等 `/proc` 指标为 0；内存改用 `GlobalMemoryStatusEx`、
-  磁盘改用 `GetDiskFreeSpaceEx`，CPU 数仍可用。
+  负载等 `/proc` 指标为 0；内存总量用 `GlobalMemoryStatusEx`、单会话 RSS 用
+  `GetProcessMemoryInfo`、磁盘用 `GetDiskFreeSpaceEx`，CPU 数仍可用。
+- 会话临时目录：每条会话在 `<pi_session_dir>\tmp\<session-id>` 建独立目录，
+  并把 `TMP/TEMP/TMPDIR/BRIDGE_SESSION_TMP` 注入子进程；不再让同一台机器
+  上的所有会话共用 `%TEMP%`。
+- git/凭据：安装器把 `https://github.com/`、`git@github.com:` 经 insteadOf
+  改写到 `<Server>/v1/cred/v1/git/git/github/`，credential helper 只对该 broker
+  host 生效（`bridge.exe cred git-helper`）；`BRIDGE_CRED_TOKEN` 由派发时注入，
+  不落在配置文件里。
 - 跨系统工作目录：控制面 Linux 的 `/work/x` 不会自动变成 Windows 的
   `C:\work\x`。设备策略里要配 `path_map`（例如 `/work` -> `C:\work`），
   诊断时检查 `bridge` 日志里的 `PATH-MAP` 行。
@@ -242,7 +291,7 @@ Windows 不允许运行中的 exe 同步删除自己。正常路径由 detached 
 | `403 path outside roots` | `-Roots` 不含 child-home；保持 `<root>\.home`，或同时改 `-ChildHome` |
 | 会话卡在 `authRequired` | 控制面未把 `~/.pi/agent` 推到执行端；确认 health 的 `child_home/pi_agent_dir` 是 Windows 绝对路径，且 relay 能读到 |
 | 设备删除后又上线 | token 未吊销或旧任务仍在跑；先卸载/停任务，再在 UI 删除；检查是否还有手工启动的 `bridge.exe` |
-| 面板进程/负载指标为空 | Windows 无 `/proc`，属预期降级；内存/磁盘仍有数字，不影响会话与文件同步 |
+| 面板进程/负载指标为空 | Windows 无 `/proc`，负载/进程表属预期降级；会话 RSS 已由 psapi 测量，内存/磁盘不影响会话与文件同步 |
 | 无法冻结/恢复 | Windows 不提供 SIGSTOP/SIGCONT 语义，相关 API 会明确报错；使用 detach 宽限/销毁策略 |
 
 ## 9. 构建与发布
@@ -326,25 +375,31 @@ WSL2/Docker。`fix/dash-enroll-windows-command-20261214` 把下面的集成做�
 | PowerShell 语法解析 | 用 PowerShell 7.7.1（Linux）`Parser::ParseFile` 通过；**未用 Windows PowerShell 5.1 执行** |
 | 脚本 ASCII 检查 | Go 测试逐字节检查 `install-bridge.ps1` |
 | 真实 Windows 运行 | 已通过（2026-12-16 真机验收；非本仓 Linux CI 执行） |
+| 2026-12-19 lane 新增项（RSS/会话 TEMP/git 配置/Gate0/加压脚本） | 代码与脚本已交叉编译/解析；**真机执行 UNKNOWN**（本 lane 未接触 unicom-win） |
 
 ## 12. 真实机器验收清单（必须在目标云桌面执行）
 
-1. 在云桌面以管理员 PowerShell 运行 dash 生成页 **Windows (PowerShell)** tab
+1. 在云桌面以管理员 PowerShell 运行 `deploy\windows\gate0.ps1`，必须得到
+   `GATE0-OK`；失败先按 `insteadOf` 提示修 git 远端，仍失败就停，不要零写继续。
+2. 在云桌面以管理员 PowerShell 运行 dash 生成页 **Windows (PowerShell)** tab
    的一条命令（§4），记录退出码与 `serve.log`。
-2. `Get-ScheduledTask bridge-serve` 为 `Running`；重启云桌面后任务自动
+3. 运行 `unicom-load.ps1` 记录 `LOAD-SUMMARY`/`LOAD-RECOMMEND`，并核对
+   `serve.log` 的容量行；如建议值与 `-SessionMemMB` 差异大，调整后重装。
+4. `Get-ScheduledTask bridge-serve` 为 `Running`；重启云桌面后任务自动
    启动，`serve.log` 有新连接。
-3. dash 设备列表出现该设备，卡片在线；`child_home`/`pi_agent_dir` 是
+5. dash 设备列表出现该设备，卡片在线；`child_home`/`pi_agent_dir` 是
    `C:\...` 绝对路径。
-4. 通过 dash 发起一个会话，执行 `cmd /c echo bridge-windows-ok`，确认
-   输出回传、无孤儿进程（任务管理器检查 `pi.exe`/`node.exe`）。
-5. 结束会话后确认子进程树被回收（Job Object）；再启动一次仍正常。
-6. 在 dash UI 删除该设备，观察 `serve.log`：应出现
+6. 通过 dash 发起一个会话，执行 `cmd /c echo bridge-windows-ok`，确认
+   输出回传、无孤儿进程（任务管理器检查 `pi.exe`/`node.exe`）；再开第二条
+   会话，确认两者的 `TEMP` 不同。
+7. 结束会话后确认子进程树被回收（Job Object）；再启动一次仍正常。
+8. 在 dash UI 删除该设备，观察 `serve.log`：应出现
    `registration permanently rejected`，随后进程退出、不再重连；等待约 3 秒后
    `Get-ScheduledTask bridge-serve` 报不存在，`C:\ProgramData\bridge` 下的
    `bridge.token`/`install.json`/`serve.cmd`/`bridge.exe` 消失，
    **`serve.log` 仍在**（日志保留作为验收证据）。若 exe 仍被占用，重启一次
    确认 `MoveFileEx` 兜底已删除。重新生成注册码再次安装应能正常上线。
-7. 手工运行 `deploy/windows/uninstall-bridge.ps1`，确认计划任务消失、
+9. 手工运行 `deploy/windows/uninstall-bridge.ps1`，确认计划任务消失、
    `bridge.token` 不存在、端口/进程无残留。
-8. 记录 Windows 版本、PowerShell 版本、Node/pi 版本、代理/防火墙设置，
-   回填到发布记录。
+10. 记录 Windows 版本、PowerShell 版本、Node/pi 版本、代理/防火墙设置，
+    回填到发布记录。

@@ -20,6 +20,16 @@ func childSysProcAttr(interactive bool) *syscall.SysProcAttr {
 	return &syscall.SysProcAttr{CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP}
 }
 
+func applyChildSysProcAttr(cmd *exec.Cmd, interactive bool) {
+	attr := childSysProcAttr(interactive)
+	if cmd.SysProcAttr != nil && cmd.SysProcAttr.CmdLine != "" {
+		// Preserve the raw command line built for cmd.exe .cmd/.bat shims;
+		// Go would otherwise re-escape its quotes and break paths with spaces.
+		attr.CmdLine = cmd.SysProcAttr.CmdLine
+	}
+	cmd.SysProcAttr = attr
+}
+
 // jobs 保存 leader pid -> Job Object 句柄。leader 退出后由等待协程关闭
 // 句柄；KILL_ON_JOB_CLOSE 会把仍在 Job 里的后代一并带走。
 var (
@@ -205,6 +215,63 @@ var (
 	procNtSuspendProc = ntdll.NewProc("NtSuspendProcess")
 	procNtResumeProc  = ntdll.NewProc("NtResumeProcess")
 )
+
+// processMemoryCounters 对应 Win32 PROCESS_MEMORY_COUNTERS。SIZE_T 用
+// uintptr，32/64 位布局都由字段顺序与对齐自然得到。
+type processMemoryCounters struct {
+	Cb                         uint32
+	PageFaultCount             uint32
+	PeakWorkingSetSize         uintptr
+	WorkingSetSize             uintptr
+	QuotaPeakPagedPoolUsage    uintptr
+	QuotaPagedPoolUsage        uintptr
+	QuotaPeakNonPagedPoolUsage uintptr
+	QuotaNonPagedPoolUsage     uintptr
+	PagefileUsage              uintptr
+	PeakPagefileUsage          uintptr
+}
+
+var procGetProcessMemoryInfo = windows.NewLazySystemDLL("psapi.dll").NewProc("GetProcessMemoryInfo")
+
+// ProcessRSSMB 返回单个进程的常驻内存（MiB）；读不到返回 -1。
+func ProcessRSSMB(pid int) int64 {
+	if pid <= 0 {
+		return -1
+	}
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+	if err != nil {
+		return -1
+	}
+	defer windows.CloseHandle(h)
+	var mc processMemoryCounters
+	mc.Cb = uint32(unsafe.Sizeof(mc))
+	r, _, _ := procGetProcessMemoryInfo.Call(uintptr(h), uintptr(unsafe.Pointer(&mc)), uintptr(mc.Cb))
+	if r == 0 {
+		return -1
+	}
+	return int64(mc.WorkingSetSize / (1 << 20))
+}
+
+// TreeRSSMB 返回 pid 及其后代的常驻内存之和（MiB）；一个都读不到返回 -1。
+// Windows 没有 /proc，容量采样只能按 parent 链走进程树；重定父的进程由
+// Job Object 负责回收，不在这里重复计。
+func TreeRSSMB(pid int) int64 {
+	if pid <= 0 {
+		return -1
+	}
+	var total int64
+	seen := 0
+	for _, p := range treePIDs(pid) {
+		if mb := ProcessRSSMB(int(p)); mb >= 0 {
+			total += mb
+			seen++
+		}
+	}
+	if seen == 0 {
+		return -1
+	}
+	return total
+}
 
 func setSuspended(pid uint32, resume bool) error {
 	h, err := windows.OpenProcess(windows.PROCESS_SUSPEND_RESUME, false, pid)

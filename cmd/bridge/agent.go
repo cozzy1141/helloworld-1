@@ -231,10 +231,12 @@ func loadManifest(path string) (remoteAgentManifest, bool, error) {
 func defaultManifest() remoteAgentManifest {
 	// 只列本会话负责的 agent。qoder-remote 由另一位协调员落地，这里不写，
 	// 避免 reconcile 生成的默认清单碰到别人的工作。
+	// adapter 根按平台取：Linux /work，Windows C:\work。
+	work := defaultAgentWorkDir()
 	return remoteAgentManifest{Agents: []remoteAgentEntry{
-		{RegistryID: "pi-remote", Resident: true, Adapter: "/work/pi-acp-pkg.cjs"},
-		{RegistryID: "claude-remote", Resident: true, Adapter: "/work/acp-bun/claude-agent-acp"},
-		{RegistryID: "opencode-remote", Resident: false, Adapter: "/work/opencode", AutoUnloadAfterDays: 14},
+		{RegistryID: "pi-remote", Resident: true, Adapter: filepath.Join(work, "pi-acp-pkg.cjs")},
+		{RegistryID: "claude-remote", Resident: true, Adapter: filepath.Join(work, "acp-bun", "claude-agent-acp")},
+		{RegistryID: "opencode-remote", Resident: false, Adapter: filepath.Join(work, "opencode"), AutoUnloadAfterDays: 14},
 	}}
 }
 
@@ -1812,24 +1814,44 @@ func defaultRemoteCheck(cfgPath, backend string, now func() time.Time) func(cont
 	}
 }
 
-// defaultPurgeRemote 删除执行端的 /work/<adapter>；只允许 /work/ 下的路径。
+// defaultPurgeRemote 删除执行端工作根下的 <adapter>；只允许该根下的路径。
+// Unix 用 rm -rf /tmp；Windows 用 cmd.exe 的 rmdir，cwd 用工作根。
 func defaultPurgeRemote(cfgPath, backend string) func(context.Context, string) error {
 	return func(ctx context.Context, adapter string) error {
 		adapter = strings.TrimSpace(adapter)
-		if !strings.HasPrefix(adapter, "/work/") {
-			return fmt.Errorf("拒绝删除 %q：只允许 /work/ 下的远端产物", adapter)
-		}
 		target, why, err := chooseArtifactBackend(cfgPath, backend, true)
 		if err != nil {
 			return fmt.Errorf("选择执行端失败: %w（%s）", err, why)
 		}
+		work := "/work"
+		win := target.Health.OS == "windows"
+		if win {
+			work = "C:\\work"
+		}
+		prefix := strings.TrimRight(work, `\/`) + "/"
+		check := adapter
+		if win {
+			prefix = strings.TrimRight(work, `\/`) + `\`
+			check = strings.ReplaceAll(adapter, "/", `\`)
+		}
+		if !strings.HasPrefix(strings.ToLower(check), strings.ToLower(prefix)) {
+			return fmt.Errorf("拒绝删除 %q：只允许 %s 下的远端产物", adapter, prefix)
+		}
 		c := client.New(target.Backend)
-		code, err := c.Exec(ctx, client.ExecReq{Argv: []string{"rm", "-rf", adapter}, Cwd: "/tmp", TimeoutS: 60}, nil)
+		var code int
+		if win {
+			code, err = c.Exec(ctx, client.ExecReq{
+				Argv: []string{"cmd.exe", "/d", "/s", "/c", "rmdir", "/s", "/q", adapter},
+				Cwd:  work, TimeoutS: 60,
+			}, nil)
+		} else {
+			code, err = c.Exec(ctx, client.ExecReq{Argv: []string{"rm", "-rf", adapter}, Cwd: "/tmp", TimeoutS: 60}, nil)
+		}
 		if err != nil {
 			return err
 		}
 		if code != 0 {
-			return fmt.Errorf("rm -rf %s 退出码 %d", adapter, code)
+			return fmt.Errorf("删除 %s 退出码 %d", adapter, code)
 		}
 		return nil
 	}

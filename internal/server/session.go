@@ -25,6 +25,7 @@ import (
 	"github.com/stickland1101/bridge/internal/procutil"
 	"github.com/stickland1101/bridge/internal/proto"
 	lifecycle "github.com/stickland1101/bridge/internal/session"
+	"github.com/stickland1101/bridge/internal/sessiontmp"
 	"github.com/stickland1101/bridge/internal/sysprobe"
 )
 
@@ -797,20 +798,23 @@ var errDuplicate = errors.New("duplicate session")
 // ACTIVE，不存在"有进程但还没人接"的中间态。调用方必须已经拿到会话槽位；
 // 失败时槽位由本函数归还，成功后由 run 在进程退出时归还。
 func (s *Server) startSession(id, token, commandID, cwd string, argv []string, trace string, resumable bool, first *attachment) (*session, error) {
+	if id == "" {
+		id = newID()
+	}
+	// 会话专属临时目录：Windows 原生 serve 没有 POSIX wrapper，只能在这里
+	// 直接写进子进程环境；同机多会话不再共用 %TEMP%。建目录失败只降级。
+	extraEnv := s.sessionTmpEnv(id)
 	// Real credential spawn gate at session start. It runs before the session
 	// manager lock and before startProc; a rejection releases the slot and
 	// returns an explicit start error (never falls back to a static PAT).
 	spawnEnv, cerr := s.prepareSpawnEnv(context.Background(), credgate.SpawnRequest{
-		Kind: "session", Lane: trace, Argv: argv,
+		Kind: "session", Lane: trace, Argv: argv, ExtraEnv: extraEnv,
 	})
 	if cerr != nil {
 		s.releaseSession()
 		return nil, cerr
 	}
 	s.smgr.mu.Lock()
-	if id == "" {
-		id = newID()
-	}
 	if s.smgr.sessions[id] != nil {
 		// 必须先放掉 smgr.mu 再还槽位：releaseSession 会拿 qmu，而
 		// tryAcquireSessionSlot 持有 qmu 时会调用 effectiveMaxSessions()，
@@ -868,6 +872,24 @@ func (s *Server) startSession(id, token, commandID, cwd string, argv []string, t
 	go sess.stdinLoop()
 	go sess.run()
 	return sess, nil
+}
+
+// sessionTmpEnv 返回会话专属的 TMP/TEMP/TMPDIR。目录建在 pi sessions 根下，
+// 与其他会话隔离；失败返回 nil，让子进程继续用平台默认临时目录。
+func (s *Server) sessionTmpEnv(id string) map[string]string {
+	home := s.cfg.ChildHome
+	if home == "" {
+		home = defaultChildHome()
+	}
+	dir := sessiontmp.DirFor(piSessionDirFor(piAgentDirFor(home)), id)
+	if dir == "" {
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		logf("SESSION-TMP-MKDIR-FAIL dir=%s err=%v（TEMP 保持执行端默认，继续建会话）", dir, err)
+		return nil
+	}
+	return sessiontmp.Env(dir)
 }
 
 // Close 终止所有会话（执行端退出时调用），避免把子进程留成孤儿。

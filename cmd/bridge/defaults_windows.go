@@ -28,3 +28,13 @@ func defaultChildHomeFlag() string {
 	}
 	return filepath.Join(drive+string(filepath.Separator), "work", ".home")
 }
+
+// defaultAgentWorkDir 是远端 agent 产物的默认根（清单里的 adapter 路径）。
+// 与默认 roots 的第一个根一致；child-home 在它下面的 .home。
+func defaultAgentWorkDir() string {
+	drive := os.Getenv("SystemDrive")
+	if drive == "" {
+		drive = "C:"
+	}
+	return filepath.Join(drive+string(filepath.Separator), "work")
+}

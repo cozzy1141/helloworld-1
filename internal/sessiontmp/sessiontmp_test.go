@@ -37,7 +37,7 @@ func TestRootAndDir(t *testing.T) {
 func TestMergeEnv(t *testing.T) {
 	in := []string{"A=1", "TMPDIR=/tmp", "B=2"}
 	got := MergeEnv(in, "/x/sessions/tmp")
-	want := []string{"A=1", "B=2", "TMPDIR=/x/sessions/tmp"}
+	want := []string{"A=1", "B=2", "TMPDIR=/x/sessions/tmp", "BRIDGE_SESSION_TMP=/x/sessions/tmp"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("MergeEnv = %#v, want %#v", got, want)
 	}
@@ -66,14 +66,55 @@ func TestEnsureFailureOnlyLogs(t *testing.T) {
 	}
 }
 
+func TestDirForSessionIsolation(t *testing.T) {
+	unixRoot := "/home/c/.pi/agent/sessions"
+	if got := DirFor(unixRoot, "01a28c8d-ed8e"); got != unixRoot+"/tmp/01a28c8d-ed8e" {
+		t.Fatalf("DirFor unix = %q", got)
+	}
+	winRoot := `C:\work\.home\.pi\agent\sessions`
+	if got := DirFor(winRoot, "01a28c8d-ed8e"); got != winRoot+`\tmp\01a28c8d-ed8e` {
+		t.Fatalf("DirFor windows = %q", got)
+	}
+	// 会话 id 不能逃出 sessions 根。
+	for _, id := range []string{"..", "../../x", `a\b`, "a/b", "", "."} {
+		got := DirFor(unixRoot, id)
+		if got != unixRoot+"/tmp" && !strings.HasPrefix(got, unixRoot+"/tmp/") {
+			t.Fatalf("DirFor(%q) escaped: %q", id, got)
+		}
+		if strings.Contains(got, "..") {
+			t.Fatalf("DirFor(%q) kept dotdot: %q", id, got)
+		}
+	}
+}
+
+func TestEnv(t *testing.T) {
+	if got := Env(""); got != nil {
+		t.Fatalf("Env(\"\") = %#v", got)
+	}
+	unix := Env("/x/sessions/tmp/s1")
+	if unix["TMPDIR"] != "/x/sessions/tmp/s1" || unix["BRIDGE_SESSION_TMP"] != "/x/sessions/tmp/s1" {
+		t.Fatalf("unix Env = %#v", unix)
+	}
+	if _, ok := unix["TEMP"]; ok {
+		t.Fatalf("unix Env must not set TEMP: %#v", unix)
+	}
+	win := Env(`C:\work\sessions\tmp\s1`)
+	for _, k := range []string{"TMPDIR", "TMP", "TEMP", "BRIDGE_SESSION_TMP"} {
+		if win[k] != `C:\work\sessions\tmp\s1` {
+			t.Fatalf("windows Env[%s] = %q", k, win[k])
+		}
+	}
+}
+
 func TestMergeEnvWindowsSetsTmpAndTemp(t *testing.T) {
 	in := []string{"PATH=C:\\Windows", "TEMP=C:\\Windows\\Temp", "TMP=old"}
 	got := MergeEnv(in, `C:\work\.home\.pi\agent\sessions\tmp`)
 	want := map[string]bool{
 		"PATH=C:\\Windows": true,
-		"TMPDIR=C:\\work\\.home\\.pi\\agent\\sessions\\tmp": true,
-		"TMP=C:\\work\\.home\\.pi\\agent\\sessions\\tmp":    true,
-		"TEMP=C:\\work\\.home\\.pi\\agent\\sessions\\tmp":   true,
+		"TMPDIR=C:\\work\\.home\\.pi\\agent\\sessions\\tmp":             true,
+		"TMP=C:\\work\\.home\\.pi\\agent\\sessions\\tmp":                true,
+		"TEMP=C:\\work\\.home\\.pi\\agent\\sessions\\tmp":               true,
+		"BRIDGE_SESSION_TMP=C:\\work\\.home\\.pi\\agent\\sessions\\tmp": true,
 	}
 	if len(got) != len(want) {
 		t.Fatalf("MergeEnv len=%d got=%#v", len(got), got)

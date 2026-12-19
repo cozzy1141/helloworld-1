@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -213,13 +214,18 @@ func cmdServe(args []string) {
 	// 一个跑不了 agent 的执行端比“没有这个执行端”更糟：它会持续吸引流量。
 	// 所以声明了 BRIDGE_PREFLIGHT_BINS 就启动即校验，缺失直接拒绝挂载。
 	if cfg.AllowSession {
-		if bins := splitComma(os.Getenv("BRIDGE_PREFLIGHT_BINS")); len(bins) > 0 {
+		bins := splitComma(os.Getenv("BRIDGE_PREFLIGHT_BINS"))
+		if len(bins) > 0 {
 			if missing := missingBins(bins, exec.LookPath); len(missing) > 0 {
 				log.Printf("PREFLIGHT-FAIL 缺少会话运行时 %v（BRIDGE_PREFLIGHT_BINS=%s）：拒绝以 session 模式挂载；补齐二进制，或用 -session=false（容器读 BRIDGE_SESSION=false）只做 exec 执行端",
 					missing, strings.Join(bins, ","))
 				os.Exit(1)
 			}
 			log.Printf("preflight ok: session runtimes %v", bins)
+		} else if runtime.GOOS == "windows" {
+			// Windows 云桌面没有 WSL：给出原生探测与安装指引，但不拒绝挂载
+			// （有些设备只跑 exec，或 agent 路径由 serve.cmd 的 PATH 提供）。
+			warnWindowsAgentPrereqs(exec.LookPath, log.Printf)
 		}
 	}
 	// 远端 claude 的 --resume/auth 需要持久 HOME；/tmp 在 PrivateTmp 下重启即丢。
@@ -569,4 +575,17 @@ func missingBins(bins []string, look func(string) (string, error)) []string {
 		}
 	}
 	return missing
+}
+
+// warnWindowsAgentPrereqs 在 Windows 原生执行端上探测 node/pi 并给出机器级
+// 安装指引。只告警不退出：设备可能只跑 exec，或 PATH 由 serve.cmd 注入。
+func warnWindowsAgentPrereqs(look func(string) (string, error), logf func(string, ...any)) {
+	for _, p := range []struct{ bin, hint string }{
+		{"node", "winget install OpenJS.NodeJS.LTS（或 nodejs.org 的 MSI，装到机器级 PATH）"},
+		{"pi", "npm install -g @earendil-works/pi-coding-agent（SYSTEM 计划任务看不到用户级 %APPDATA% 安装）"},
+	} {
+		if _, err := look(p.bin); err != nil {
+			logf("WINDOWS-AGENT-PREREQ missing %s：会话启动会失败；安装：%s", p.bin, p.hint)
+		}
+	}
 }

@@ -8,9 +8,9 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
+	"github.com/stickland1101/bridge/internal/fslock"
 	"github.com/stickland1101/bridge/internal/laneinbox"
 )
 
@@ -89,10 +89,10 @@ func WriteTransitionEvent(root, laneID string, ev TransitionEvent) (string, erro
 		return "", err
 	}
 	defer lockF.Close()
-	if err := syscall.Flock(int(lockF.Fd()), syscall.LOCK_EX); err != nil {
+	if err := fslock.Lock(lockF, true); err != nil {
 		return "", err
 	}
-	defer syscall.Flock(int(lockF.Fd()), syscall.LOCK_UN)
+	defer fslock.Unlock(lockF)
 	if err := ensureInboxContained(rootAbs, laneDir); err != nil {
 		return "", err
 	}
