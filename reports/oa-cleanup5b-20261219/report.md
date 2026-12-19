@@ -1,7 +1,7 @@
 # one-agent 远端分支清理 5b（2026-12-19）
 
 - 分支：`fix/oa-cleanup5b-20261219`
-- Marker：`OA-CLEANUP5B-DONE`（最终结算提交时写入；本文件先作为 checkpoint）
+- Marker：`OA-CLEANUP5B-DONE`
 - 仓库：`one-agent`；隔离 clone：`/work/oa-cleanup5b-2133`；会话临时目录：`/tmp/oa-cleanup5b-2133`
 - 基线：`main=3a8c24422b27`、`beta=7502488cec05`（均为远端实取头）
 - 性质：只读分类 + 删除已合远端支 + 本支报告；不改 `src/`、不改 UI。
@@ -123,7 +123,46 @@ fa511754e76ddbf9996704cda98ad6036c37c96f	refs/heads/report/oa-beta-ready-2026121
 
 ## 6. 构建与冒烟
 
-（checkpoint；build/smoke 结果在最终结算提交补入）
+在隔离 clone `/work/oa-cleanup5b-2133`（本 fix 分支）上真跑：安装依赖、真实 vite 构建、真实启动 wrangler/workerd 并 curl 关键路径。
+
+| 模块 | 确切命令 | 结果（原文脱敏） | rc |
+|---|---|---|---|
+| 依赖安装 | `npm ci --no-audit --no-fund` | `added 271 packages in 20s` | 0 |
+| 构建 | `npm run build:wave3` | `✓ built in 16.75s`；入口 `wave3-app-DqWKKpuX.js 6,719.67 kB` | 0 |
+| Worker 真启动 | `./node_modules/.bin/wrangler dev --local --ip 127.0.0.1 --port 18937` | `Ready on http://127.0.0.1:18937`（4s 内可访问） | 0 |
+| HTTP `/` | `curl -s -o root.html -w 'http=%{http_code} size=%{size_download}' http://127.0.0.1:18937/` | `http=200 size=3249`；含 `<title>one-agent</title>` | 0 |
+| HTTP 入口资产 | `curl -s -o /dev/null -w 'http=%{http_code} size=%{size_download}' http://127.0.0.1:18937/assets/wave3-app-DqWKKpuX.js` | `http=200 size=6726971` | 0 |
+| 停止复核 | 终止 wrangler/workerd 进程组后再 curl | `http=000`（连接失败），端口 18937 已释放，无残留进程 | 7 |
+
+```text
+$ npm ci --no-audit --no-fund
+added 271 packages in 20s
+npm_ci_rc=0
+（npm warn install-scripts：esbuild/workerd/protobufjs postinstall 未放行；本环境二进制仍可用，构建与启动均成功）
+
+$ npm run build:wave3
+public/assets/wave3-app-DqWKKpuX.js   6,719.67 kB │ gzip: 2,815.97 kB
+✓ built in 16.75s
+build_rc=0
+
+$ ./node_modules/.bin/wrangler dev --local --ip 127.0.0.1 --port 18937
+[wrangler:info] Ready on http://127.0.0.1:18937
+
+$ curl -s -o root.html -w 'http=%{http_code} size=%{size_download}' --max-time 30 http://127.0.0.1:18937/
+http=200 size=3249
+
+$ curl -s -o /dev/null -w 'http=%{http_code} size=%{size_download}' --max-time 60 http://127.0.0.1:18937/assets/wave3-app-DqWKKpuX.js
+http=200 size=6726971
+
+$ # kill wrangler/workerd 进程组后
+$ curl -s -o /dev/null -w 'http=%{http_code}' --max-time 5 http://127.0.0.1:18937/
+http=000
+curl_rc=7
+```
+
+观察（本地 dev 环境，不影响判定）：请求期间 wrangler 日志出现一条 `{"pi_log":1,"level":"error","kind":"system","msg":"d1 write failed","err":{"name":"D1Error","message":"D1_ERROR: no such table: logs: SQLITE_ERROR"}}`；本地 D1 未应用 schema 所致，HTTP 响应仍为 200。
+
+**冒烟判定：PASS**（build rc=0；真启动 + `/` 与入口资产均 200；停止后端口释放）。
 
 ## 7. 前端守则
 
