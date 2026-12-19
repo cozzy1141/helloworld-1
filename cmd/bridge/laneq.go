@@ -145,6 +145,8 @@ func cmdLaneq(args []string) {
 
 	flagArgs, rest := splitFlags(args, "json", "quiet", "once", "poll", "sink-paused")
 	fs.Parse(flagArgs)
+	setFlags := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
 	sub := "help"
 	if len(rest) > 0 {
 		sub = rest[0]
@@ -166,6 +168,18 @@ func cmdLaneq(args []string) {
 	case "resume":
 		laneqPause(rest, *dbPath, *ledgerPath, *maxDepth, *unifiedDB, *resumeReason, false, *jsonOut)
 	case "serve":
+		if err := lanequeue.ValidateShadowQueueIsolation(lanequeue.ShadowIsolation{
+			Mode:            lanequeue.ShadowModeFromEnv(),
+			QueuePath:       *dbPath,
+			QueueExplicit:   setFlags["db"] || strings.TrimSpace(os.Getenv("BRIDGE_LANE_QUEUE")) != "",
+			LedgerPath:      *ledgerPath,
+			LedgerExplicit:  setFlags["ledger"] || strings.TrimSpace(os.Getenv("BRIDGE_DISPATCH_LEDGER")) != "",
+			UnifiedPath:     laneqUnifiedWritePath(*unifiedDB),
+			UnifiedExplicit: strings.TrimSpace(os.Getenv("BRIDGE_DB")) != "",
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "bridge laneq serve: 拒绝启动（%v）\n", err)
+			os.Exit(2)
+		}
 		laneqServe(*dbPath, *ledgerPath, *maxDepth, *maxBacktestDepth, *maxAttempts, *unifiedDB, *interval, *once, *healthListen,
 			*dispatchURL, *tokenEnv, *dispatchTimeout, *grantLease, *dispatchedTTL,
 			*retryBackoff, *maxBatch, *configPath, *jsonOut, *quiet,
@@ -183,6 +197,10 @@ func cmdLaneq(args []string) {
 	case "inbox-wake":
 		laneqInboxWake(rest, *inboxRoot, *inboxWatermark, *inboxDebounce, *inboxPoll, *jsonOut)
 	case "sink":
+		if err := lanequeue.ValidateShadowSinkIsolation(*sinkMode, *sinkLedger, setFlags["sink-ledger"] || strings.TrimSpace(os.Getenv("BRIDGE_LANE_SINK_LEDGER")) != ""); err != nil {
+			fmt.Fprintf(os.Stderr, "bridge laneq sink: 拒绝启动（%v）\n", err)
+			os.Exit(2)
+		}
 		laneqSink(*sinkListen, *sinkMode, *sinkPaused, *sinkLedger, *sinkModels, *sinkTokenEnv,
 			*sinkCodegBase, *sinkCodegTokenEnv, *sinkCodegTimeout, *sinkSetModeSettle,
 			*sinkSpawnTimeout, *sinkSpawnPoll, *sinkSettings, *sinkPromptRoot,
@@ -597,18 +615,23 @@ func laneqServe(dbPath, ledgerPath string, maxDepth, maxBacktestDepth, maxAttemp
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	var healthStop func()
 	if healthListen != "" {
-		healthStop, err := attachLaneqHealth(healthListen, interval, store, engine, quiet, logf)
+		var err error
+		healthStop, err = attachLaneqHealth(healthListen, interval, store, engine, quiet, logf)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "bridge laneq serve: health listener %s: %v\n", healthListen, err)
 			os.Exit(1)
 		}
-		defer healthStop()
 	}
 	if u := laneqUnifiedWritePath(unifiedDB); u != "" {
 		go runLedgerScanLoop(ctx, u, inboxRoot, interval, logf)
 	}
 	engine.Run(ctx, interval, logf)
+	if healthStop != nil {
+		healthStop()
+	}
+	laneqShutdownMarker("laneq serve")
 }
 
 // runLedgerScanLoop periodically ingests inbox events, refreshes transcript
@@ -719,6 +742,13 @@ func laneqUnifiedWritePath(path string) string {
 		return ""
 	}
 	return path
+}
+
+// laneqShutdownMarker is the single structured shutdown boundary marker for
+// resident laneq roles; it is always emitted even with -quiet so supervisors
+// and smoke logs can distinguish graceful shutdown from a crash.
+func laneqShutdownMarker(role string) {
+	fmt.Fprintf(os.Stderr, "%s %s: shutdown reason=shutdown\n", time.Now().UTC().Format(time.RFC3339), role)
 }
 
 func laneqLogf(quiet bool) func(format string, args ...any) {
@@ -853,6 +883,7 @@ func laneqSink(listen, mode string, paused bool, ledger, models, tokenEnv, codeg
 			fmt.Fprintf(os.Stderr, "sink: serve: %v\n", err)
 			os.Exit(1)
 		}
+		laneqShutdownMarker("laneq sink")
 	case err := <-errCh:
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			fmt.Fprintf(os.Stderr, "sink: serve: %v\n", err)

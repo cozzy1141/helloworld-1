@@ -252,7 +252,10 @@ fi
 if curl -fsS --max-time 1 "http://127.0.0.1:$SINK_PORT/healthz" >/dev/null 2>&1; then
   fail "entrypoint 退出后 sink 端口仍可达"
 fi
-echo "entrypoint rc=0 children_stopped=yes ports_closed=yes"
+for role in "laneq-owner: shutdown reason=shutdown" "laneq serve: shutdown reason=shutdown" "laneq sink: shutdown reason=shutdown"; do
+  grep -Fq "$role" "$D/entrypoint.log" || { cat "$D/entrypoint.log" >&2; fail "缺少 shutdown marker: $role"; }
+done
+echo "entrypoint rc=0 children_stopped=yes ports_closed=yes shutdown_markers=owner,serve,sink"
 
 echo "--- sink-ledger summary ---"
 python3 - "$D/sink-ledger.jsonl" <<'PY'
