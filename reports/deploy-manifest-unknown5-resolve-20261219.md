@@ -4,7 +4,7 @@
 - 结论标记：`DEPLOY-MANIFEST-UNKNOWN5-RESOLVE-DONE`
 - 性质：纯报告 + 验收脚本；**未部署、未改任何运行配置、未改业务代码**。
 - 隔离 checkout：`/work/bridge-manifest1018`；会话临时目录：`/tmp/bridge-manifest1018-203892`；未使用共享 checkout `/work/bridge`。
-- 基线：`origin/beta = d5fdd31dd389fb63f231ddb4956f15bf7f985bce`；`origin/main = 9351369ca1a5b189c06d2ae1cfe3e1d0e76bab06`；`merge-base = 65737f22d263830f3bee2408843ae22e5ca938f7`。
+- 基线（开始核查时）：`origin/beta = d5fdd31dd389fb63f231ddb4956f15bf7f985bce`；`origin/main = 9351369ca1a5b189c06d2ae1cfe3e1d0e76bab06`；`merge-base = 65737f22d263830f3bee2408843ae22e5ca938f7`。推送后并发变化见第 6/7 节。
 - 候选 manifest：`origin/main:reports/bridge-beta-promote-integrate2-20261219-manifest.json`，`release_id=integrate2-beta-65737f2`，manifest sha256=`a519205f0770ca1ad3cf1e171e6bae0432bd28f1299e80f775edef6226503adc`。
 
 ## 1. 五件套结论摘要
@@ -169,7 +169,17 @@ origin/beta..origin/main count=2
 git merge-tree --write-tree origin/main origin/beta -> rc=0 tree 3370e50392f7967508e851e1998185771e174d99
 ```
 
-候选 manifest 仍是旧 `release_id=integrate2-beta-65737f2` 且五件套存在 UNKNOWN；当前 beta 已到 `d5fdd31`。本报告不修改 `main`/`beta`，不生成新部署 manifest（纯报告 lane）。
+候选 manifest 仍是旧 `release_id=integrate2-beta-65737f2` 且五件套存在 UNKNOWN；开始核查时 beta 为 `d5fdd31`，本分支即基于该提交。
+
+推送后远端复核（`git ls-remote origin ...`）：
+
+```text
+main = 9351369ca1a5b189c06d2ae1cfe3e1d0e76bab06（未变）
+beta = eada12180309dcffb31ccab2d55549208551a33c（核查期间被其他并发 lane 推进；本 lane 未推送 beta）
+本 lane 分支 = 440509e831617248b268f8d57e26455c6258f174（首次推送后 head，与本地一致）
+```
+
+推送命令明确为 `git push origin HEAD:refs/heads/fix/deploy-manifest-unknown5-resolve-20261219`，远端 raw 输出为 `* [new branch] HEAD -> fix/deploy-manifest-unknown5-resolve-20261219`，未触达 `main`/`beta`。本报告不修改 `main`/`beta`，不生成新部署 manifest（纯报告 lane）。
 
 ## 7. New issues
 
@@ -180,7 +190,8 @@ git merge-tree --write-tree origin/main origin/beta -> rc=0 tree 3370e50392f7967
 5. **`colab_harness` tag 缺失**：sha 已现场证实为 `eb09081d...`，但无 VERSION/version/tag；且 `/work/.colab-lab/harness` 是不同 hash 的旁支目录，需避免误取（owner：colab-harness 发布 owner）。
 6. **配置清单全量 diff**：候选 manifest `config.keys=[]`，16 个默认配置键全部缺失；生产配置挂载不在本容器；当前环境仅 6/16 键存在（owner：部署/租约运维）。
 7. **known_good/rollback 无法落地**：manifest 为 `null`/`{}`，本机无生产 baseline/指针；需控制面 release owner 提供 artifact 级 baseline 与回滚映射。
-8. **候选 manifest 与当前 beta 存在时点差**：manifest 仍锚定 `integrate2-beta-65737f2`，当前 beta=`d5fdd31`；本 lane 只报告不改 manifest。后续发布前需由 deploy owner 用真实挂载观测重新生成并验收（不得把本机缺失的 UNKNOWN 猜成 PASS）。
+8. **候选 manifest 与当前 beta 存在时点差**：manifest 仍锚定 `integrate2-beta-65737f2`，本分支基线 beta=`d5fdd31`；本 lane 只报告不改 manifest。后续发布前需由 deploy owner 用真实挂载观测重新生成并验收（不得把本机缺失的 UNKNOWN 猜成 PASS）。
+9. **核查期间并发 beta 推进**：推送后 `ls-remote` 见 beta 从 `d5fdd31` 变为 `eada1218`（另一并发 lane 所推，非本 lane）；部署复核前需由控制面 deploy owner 确认目标 beta 头与是否需要重新对齐 manifest/报告基线。
 
 ## 8. Smoke（验收脚本实跑）
 
