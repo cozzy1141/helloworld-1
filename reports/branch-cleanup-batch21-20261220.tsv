@@ -1,5 +1,5 @@
 branch	tip	anc_beta	anc_main	pr_head	protection
-beta	9b88019eb44abd44dfe45ad48d80814cc2b1c4cc	0	1	no	permanent-mainline
+beta	0000f962b2ae6491f29de745564005de2ace53e2	0	1	no	permanent-mainline
 feat/deploy-chain-gpt62sol-20261216	1858e234e47d1bbe345fd783271149e12ba1ab51	1	1	no	
 feat/deploy-manifest-order-20261217	55637e9b7b2fbc1199bc17f5545f070d6082cd6c	1	1	no	
 feat/deploy-version-handshake-20261217	f0ed77c849a37cc9f54b5a944741fa84db87be61	1	1	no	
@@ -13,7 +13,7 @@ fix/backtest-check-gate-post-20261216	b3b9a229f05b45bd54595d661244f834201da75f	1
 fix/backtest-env-separation-v2-20261216	3a79ee61ed3c51d0e12b0d4e29dc8a5896dc92ac	1	1	no	
 fix/backtest-env-separation-v3-20261216	62741b82f92935a9afaafd4b8341015fc2008cdf	1	1	no	
 fix/branch-cleanup-batch19-20261220	039a4a7d878c3c7d57182c7f5cd9becfc1ebf1b3	1	1	no	cleanup-report-evidence,inflight-window
-fix/branch-cleanup-batch20-20261220	96994460b0d81b89ba043115530e02b372e33510	1	1	no	cleanup-report-evidence,inflight-window
+fix/branch-cleanup-batch21-20261220	dfe2aef7eaaff232f6d5e2afa2c4d62b8425ca31	1	1	no	cleanup-report-evidence,inflight-window
 fix/bridge-beta-promote-preflight-20261218	292d7a5f40025fbe65c2dbcc4c86e491e34e0941	1	1	no	
 fix/bridge-beta-promote-preflight2-20261218	69cdf68d6c51749590a184cac20e72e5d2e59a2b	1	1	no	
 fix/bridge-beta-promote-rehearsal-20261218	3f68e18fc173ef182111633bd0dbc1e365e60dad	1	1	no	
@@ -77,6 +77,7 @@ fix/mcp-tunnel-failopen-20261215	561f174911ea25fb9e2178680d6a86e9d7385972	1	1	no
 fix/merge-bridge-batch-ce-20261219	5d8a8f124e70d09196c6120e38c2d08ad48787c7	1	1	no	integration-merge,inflight-window
 fix/merge-bridge-batch-cj-20261220	71e27cb5da51361cf1e06b5ad4d4bfec97ab184a	1	1	no	integration-merge,inflight-window
 fix/merge-bridge-batch-ck2-20261220	4f32d578e2e414bc4f94afc46c65b53268f2869e	1	1	no	integration-merge,inflight-window
+fix/merge-bridge-batch-cl-20261220	a7cc59034f872a91bf44bfe103445755fa58761c	1	1	no	integration-merge,inflight-window
 fix/migrate-cred-coords-20261217	f20504194f6e6895d5955725bf9b36d44ba123f9	1	1	no	
 fix/migration-exhausted-cooldown-20261216	cdb6e6a74377b6596d8e903f68896ccdf1c2dad6	1	1	no	
 fix/path-selfcheck-g-20261218	9db12e98a097252cad5341d65dfa6a230e709d09	1	1	no	

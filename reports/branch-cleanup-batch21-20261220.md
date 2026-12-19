@@ -61,6 +61,7 @@ url.https://code.stickland.top/v1/cred/v1/git/git/cnb/.insteadof git@cnb.cool:
 - `beta` = `9b88019eb44abd44dfe45ad48d80814cc2b1c4cc`
 - PR refs：**40**，sha256 `51d2186ee95e07c5ace2fead5aae24cf4bed627872144d635fb7e5efe3c22fc2`
 - 写报告前复跑：与初始快照 **NO_CHANGE**。
+- 推送后复核（本报告分支已在远端）：**110 heads**，sha256 `69dd4135fbf8cdd26f5f10e9fcf5979993dd7009bc384e0938a088366d83631f`。并发变化（非本 lane）：`beta` `9b88019` -> `0000f96`，batch20 分支被删，新增 `fix/merge-bridge-batch-cl-20261220`，以及本报告分支。已重新 fetch `beta` 并重跑祖先核：非主线已证祖先仍为 **0**；`main` 不变。
 
 ## 4. 与 cleanup20 去重
 
@@ -81,8 +82,8 @@ url.https://code.stickland.top/v1/cred/v1/git/git/cnb/.insteadof git@cnb.cool:
 - 非主线已证祖先：**0**。
 - 删除候选：**0**。
 - **本 lane 删除：0**；**删除尝试：0**；**删除 403：0**（无候选，未发 `push --delete`）。
-- 非主线保护保留：**26**（按原因计：inflight-window 13、investigate 8、integration-merge 4、live 3、cleanup-report-evidence 2、pr-head 1、backup 1；原因可重叠）。
-- 未证祖先而保留：**81** 个未保护分支（不猜删）。
+- 非主线保护保留：**26**（推送前 109-head 快照；按原因计：inflight-window 13、investigate 8、integration-merge 4、live 3、cleanup-report-evidence 2、pr-head 1、backup 1；原因可重叠）。推送后 110-head 复核为 **27**（新增本报告分支与 merge-bridge-batch-cl）。
+- 未证祖先而保留：**81** 个未保护分支（推送前后均为 81；不猜删）。
 - 本 lane 唯一远端写入：自己的报告分支。
 
 明细见 `reports/branch-cleanup-batch21-20261220.tsv`（109 行，列：branch/tip/anc_beta/anc_main/pr_head/protection）。
