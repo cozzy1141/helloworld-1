@@ -97,6 +97,7 @@
 
 - `cmd/acp-remote` 既有用例 `TestMigrationNoAltBudgetExhaustedWritesStructuredBlocked` 在全包首跑时偶发失败（单独 `-count=10` / `-run TestMigrationNoAlt -count=50` 均通过）。定位为 `migrateSessionRound` 中迁移截止时间重检返回空 `why` 时覆盖已有 `noAlt` 原因的真实上报缺陷；已修复并提交 `13388fc`，修复后全包 `-count=1` 与目标用例 `-count=20` 均通过。
 - 首次 push 本 lane `fix/merge-bridge-batch-z-20261218` checkpoint 时 broker 返回瞬时 `502`（rc=128，无远端变更）；立即 `ls-remote` 与重试普通 push 成功，未修改权限/凭据配置。已在 `lane_notify` milestone seq 3 同步。
+- 首次普通 push `HEAD:beta` 时 broker 返回瞬时 `522`（rc=128）；立即 `ls-remote` 确认远端 `beta` 仍为 `26eea485` 未变，随后普通 fast-forward push 成功（`26eea48..7402c55`），未 force、未触碰 `main`、未放宽权限。已在 `lane_notify` milestone seq 4 同步。
 - 其余无。
 
 `MERGE-BRIDGE-BATCH-Z-DONE`
