@@ -1,0 +1,112 @@
+{
+  "marker": "OA-ASSETS-REBASE-DONE",
+  "branch": "fix/oa-assets-rebase-20261219",
+  "beta_commit": "e158376f8538e55df7c85e4b5a76ccac1ad6c445",
+  "source_commit": "885c3725015092be50b4311266fecea55c87e947",
+  "merge_base": "666b198c2d2197ab50b5240587656652a3708f05",
+  "closure": {
+    "roots": {
+      "live": "wave3-app-DqWKKpuX.js",
+      "rollback_or_keep_A": "wave3-app-CHuEiZOY.js",
+      "rollback_or_keep_B": "wave3-app-CQfSJAWS.js"
+    },
+    "sizes": {
+      "live": 25,
+      "rollback_or_keep_A": 25,
+      "rollback_or_keep_B": 25
+    },
+    "pairwise_shared": {
+      "live&rollback_or_keep_A": 6,
+      "live&rollback_or_keep_B": 6,
+      "rollback_or_keep_A&rollback_or_keep_B": 6
+    },
+    "triple_shared": 6,
+    "union_size": 63,
+    "wave3_total": 63,
+    "outside_union": []
+  },
+  "rename_delete_conflicts": [
+    {
+      "old": "wave3-app-github-copilot-headers-DJz8daDq.js",
+      "beta_target": "wave3-app-github-copilot-headers-Ben9Z35M.js",
+      "target_in_sets": [
+        "rollback_or_keep_A"
+      ],
+      "resolution": "keep_beta_target"
+    },
+    {
+      "old": "wave3-app-google-generative-ai-8j36H4iY.js",
+      "beta_target": "wave3-app-google-generative-ai-BZD0mdn7.js",
+      "target_in_sets": [
+        "rollback_or_keep_B"
+      ],
+      "resolution": "keep_beta_target"
+    },
+    {
+      "old": "wave3-app-node.browser-CW9JMCPE.js",
+      "beta_target": "wave3-app-node.browser-7uSrLbFX.js",
+      "target_in_sets": [
+        "rollback_or_keep_A"
+      ],
+      "resolution": "keep_beta_target"
+    },
+    {
+      "old": "wave3-app-node.browser-JjWe8nZZ.js",
+      "beta_target": "wave3-app-node.browser-BMC7zY8I.js",
+      "target_in_sets": [
+        "rollback_or_keep_A"
+      ],
+      "resolution": "keep_beta_target"
+    },
+    {
+      "old": "wave3-app-openai-decisions-6h-ynDK8.js",
+      "beta_target": "wave3-app-openai-decisions-BXX3L_7G.js",
+      "target_in_sets": [
+        "rollback_or_keep_A"
+      ],
+      "resolution": "keep_beta_target"
+    },
+    {
+      "old": "wave3-app-client-TztknZZ0.js",
+      "beta_target": "wave3-app-openai-prompt-cache-BmLgioFH.js",
+      "target_in_sets": [
+        "live",
+        "rollback_or_keep_A",
+        "rollback_or_keep_B"
+      ],
+      "resolution": "keep_beta_target"
+    },
+    {
+      "old": "wave3-app-openai-responses-BzwsQaaP.js",
+      "beta_target": "wave3-app-openai-responses-BbqfWgsV.js",
+      "target_in_sets": [
+        "rollback_or_keep_B"
+      ],
+      "resolution": "keep_beta_target"
+    },
+    {
+      "old": "wave3-app-provider-retry-CYnCh6O4.js",
+      "beta_target": "wave3-app-provider-retry-Bl17_TPo.js",
+      "target_in_sets": [
+        "rollback_or_keep_B"
+      ],
+      "resolution": "keep_beta_target"
+    },
+    {
+      "old": "wave3-app-transform-messages-BAjXbwET.js",
+      "beta_target": "wave3-app-transform-messages-BKwnK_AI.js",
+      "target_in_sets": [
+        "rollback_or_keep_A"
+      ],
+      "resolution": "keep_beta_target"
+    }
+  ],
+  "public_identical_to_beta": true,
+  "checks": {
+    "typecheck_rc": 0,
+    "build_rc": 0,
+    "smoke_rc": 0,
+    "build_wave3_count": 25,
+    "live_entry_sha256": "4adcfbcc1796e9e4c2d0161a3ad30514a1df3020cf660c92159eb1df06af8f56"
+  }
+}

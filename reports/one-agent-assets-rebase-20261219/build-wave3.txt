@@ -1,0 +1,47 @@
+
+> workspace@1.0.0 build:wave3
+> vite build --config vite.config.ts --outDir /tmp/oa-assets-rebase-20261219-01a28a80/build --emptyOutDir
+
+[33mThe CJS build of Vite's Node API is deprecated. See https://vite.dev/guide/troubleshooting.html#vite-cjs-node-api-deprecated for more details.[39m
+vite v5.4.21 building for production...
+transforming...
+✓ 785 modules transformed.
+rendering chunks...
+[plugin:vite:reporter] [plugin vite:reporter] 
+(!) /work/oa-assets-rebase-20261219-01a28a80/src/vfs/vfs.ts is dynamically imported by /work/oa-assets-rebase-20261219-01a28a80/src/app/wave3-app.tsx, /work/oa-assets-rebase-20261219-01a28a80/src/app/wave3-app.tsx but also statically imported by /work/oa-assets-rebase-20261219-01a28a80/src/tools/fileTools.ts, /work/oa-assets-rebase-20261219-01a28a80/src/vfs/adapters.ts, /work/oa-assets-rebase-20261219-01a28a80/src/vfs/opfs.ts, /work/oa-assets-rebase-20261219-01a28a80/src/vfs/sync.ts, dynamic import will not move module into another chunk.
+
+[plugin:vite:reporter] [plugin vite:reporter] 
+(!) /work/oa-assets-rebase-20261219-01a28a80/src/vfs/sync.ts is dynamically imported by /work/oa-assets-rebase-20261219-01a28a80/src/app/wave3-app.tsx but also statically imported by /work/oa-assets-rebase-20261219-01a28a80/src/app/wave3-app.tsx, /work/oa-assets-rebase-20261219-01a28a80/src/tools/fileTools.ts, dynamic import will not move module into another chunk.
+
+computing gzip size...
+../../tmp/oa-assets-rebase-20261219-01a28a80/build/assets/wave3-app-quickjs-DxHHhBGO.wasm                   637.41 kB
+../../tmp/oa-assets-rebase-20261219-01a28a80/build/assets/wave3-app-sanitize-unicode-cmozpu7l.js              0.13 kB │ gzip:     0.11 kB
+../../tmp/oa-assets-rebase-20261219-01a28a80/build/assets/wave3-app-openrouter-finish-reason-B-VQjVdQ.js      0.53 kB │ gzip:     0.32 kB
+../../tmp/oa-assets-rebase-20261219-01a28a80/build/assets/wave3-app-node.browser-Dm_mdonR.js                  0.57 kB │ gzip:     0.37 kB
+../../tmp/oa-assets-rebase-20261219-01a28a80/build/assets/wave3-app-openrouter-cost-Dn0t07DV.js               0.61 kB │ gzip:     0.30 kB
+../../tmp/oa-assets-rebase-20261219-01a28a80/build/assets/wave3-app-classifier-shared-C9F0xq6b.js             0.77 kB │ gzip:     0.42 kB
+../../tmp/oa-assets-rebase-20261219-01a28a80/build/assets/wave3-app-json-request-spyEDnYn.js                  1.30 kB │ gzip:     0.72 kB
+../../tmp/oa-assets-rebase-20261219-01a28a80/build/assets/wave3-app-openrouter-images-shared-BuF_efac.js      1.45 kB │ gzip:     0.72 kB
+../../tmp/oa-assets-rebase-20261219-01a28a80/build/assets/wave3-app-openrouter-images-CEjjzZo5.js             1.91 kB │ gzip:     0.98 kB
+../../tmp/oa-assets-rebase-20261219-01a28a80/build/assets/wave3-app-node.browser-CDC3o24E.js                  2.14 kB │ gzip:     0.83 kB
+../../tmp/oa-assets-rebase-20261219-01a28a80/build/assets/wave3-app-openrouter-chat-images-COuyX_Gr.js        2.22 kB │ gzip:     1.07 kB
+../../tmp/oa-assets-rebase-20261219-01a28a80/build/assets/wave3-app-openai-decisions-wKCpwjuI.js              3.34 kB │ gzip:     1.40 kB
+../../tmp/oa-assets-rebase-20261219-01a28a80/build/assets/wave3-app-typesafe-system-one-xnWiml14.js           3.68 kB │ gzip:     1.55 kB
+../../tmp/oa-assets-rebase-20261219-01a28a80/build/assets/wave3-app-provider-retry-C21XuZeT.js                3.74 kB │ gzip:     1.55 kB
+../../tmp/oa-assets-rebase-20261219-01a28a80/build/assets/wave3-app-adapters-D1MLuEMQ.js                      9.59 kB │ gzip:     2.88 kB
+../../tmp/oa-assets-rebase-20261219-01a28a80/build/assets/wave3-app-transform-messages-CHMfGTvB.js           10.31 kB │ gzip:     3.83 kB
+../../tmp/oa-assets-rebase-20261219-01a28a80/build/assets/wave3-app-opfs-C2XQBNMU.js                         10.55 kB │ gzip:     3.66 kB
+../../tmp/oa-assets-rebase-20261219-01a28a80/build/assets/wave3-app-github-copilot-headers-BkGc3mJQ.js       11.88 kB │ gzip:     4.60 kB
+../../tmp/oa-assets-rebase-20261219-01a28a80/build/assets/wave3-app-openai-responses-DnVKusPk.js             20.83 kB │ gzip:     6.89 kB
+../../tmp/oa-assets-rebase-20261219-01a28a80/build/assets/wave3-app-openai-completions-tOiUclJ1.js           25.05 kB │ gzip:     7.76 kB
+../../tmp/oa-assets-rebase-20261219-01a28a80/build/assets/wave3-app-portable-BmMaWIJD.js                     73.02 kB │ gzip:    21.66 kB
+../../tmp/oa-assets-rebase-20261219-01a28a80/build/assets/wave3-app-anthropic-messages-OcmNpttB.js          218.28 kB │ gzip:    58.55 kB
+../../tmp/oa-assets-rebase-20261219-01a28a80/build/assets/wave3-app-openai-prompt-cache-BmLgioFH.js         396.00 kB │ gzip:    86.88 kB
+../../tmp/oa-assets-rebase-20261219-01a28a80/build/assets/wave3-app-google-generative-ai-Db-NdQWm.js        478.01 kB │ gzip:    91.29 kB
+../../tmp/oa-assets-rebase-20261219-01a28a80/build/assets/wave3-app-DqWKKpuX.js                           6,719.67 kB │ gzip: 2,815.97 kB
+
+(!) Some chunks are larger than 500 kB after minification. Consider:
+- Using dynamic import() to code-split the application
+- Use build.rollupOptions.output.manualChunks to improve chunking: https://rollupjs.org/configuration-options/#output-manualchunks
+- Adjust chunk size limit for this warning via build.chunkSizeWarningLimit.
+✓ built in 33.20s
