@@ -119,6 +119,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 
 	capacity := &runnerCapacity{free: 1}
 	disp := &runnerDispatcher{}
+	sinkEndpoint := ""
 	engine := &lanequeue.Engine{
 		Store:      store,
 		Dispatcher: disp,
@@ -179,7 +180,10 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		_ = srv.Close()
 		<-serveErr
 	}()
-	sinkEndpoint := "http://" + ln.Addr().String() + "/dispatch"
+	sinkEndpoint = "http://" + ln.Addr().String() + "/dispatch"
+	disp.endpoint = sinkEndpoint
+	disp.token = syntheticToken
+	disp.client = &http.Client{Timeout: 5 * time.Second}
 
 	// Initial tick dispatches only flow A (capacity=1); flow B stays queued.
 	first, err := engine.Tick(ctx)
@@ -403,14 +407,48 @@ func (c *runnerCapacity) FreeSlots(context.Context, lanequeue.CapacityRequest) (
 }
 
 type runnerDispatcher struct {
-	mu    sync.Mutex
-	calls int
+	mu       sync.Mutex
+	calls    int
+	endpoint string
+	token    string
+	client   *http.Client
 }
 
-func (d *runnerDispatcher) Dispatch(_ context.Context, req lanequeue.Request) (lanequeue.Result, error) {
+func (d *runnerDispatcher) Dispatch(ctx context.Context, req lanequeue.Request) (lanequeue.Result, error) {
 	d.mu.Lock()
 	d.calls++
 	d.mu.Unlock()
+	payload, err := json.Marshal(map[string]string{
+		"ticket_id":   req.TicketID,
+		"dispatch_id": req.DispatchID,
+		"claim_token": req.ClaimToken,
+		"agent_type":  "custom:pi-remote",
+		"working_dir": req.WorkingDir,
+		"prompt":      req.Prompt,
+		"model":       req.Model,
+	})
+	if err != nil {
+		return lanequeue.Result{}, err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, d.endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return lanequeue.Result{}, err
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+d.token)
+	httpReq.Header.Set("Idempotency-Key", req.DispatchID)
+	httpReq.Header.Set("Content-Type", "application/json")
+	resp, err := d.client.Do(httpReq)
+	if err != nil {
+		return lanequeue.Result{}, err
+	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	_ = resp.Body.Close()
+	if readErr != nil {
+		return lanequeue.Result{}, readErr
+	}
+	if resp.StatusCode != http.StatusOK {
+		return lanequeue.Result{}, fmt.Errorf("synthetic sink status=%d body=%s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
 	return lanequeue.Result{
 		ExternalID: "synthetic-ext-" + req.DispatchID,
 		Detail:     "synthetic shadow dispatch " + req.DispatchID,

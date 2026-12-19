@@ -76,7 +76,8 @@ func TestRunRefusesNonIsolatedDirectories(t *testing.T) {
 	if _, err := os.Stat(outside); !os.IsNotExist(err) {
 		t.Fatalf("outside dir was touched: %v", err)
 	}
-	prod := filepath.Join(os.TempDir(), "bridge-state", "laneq-shadow-evidence-refused")
+	t.Setenv("TMPDIR", "/tmp")
+	prod := filepath.Join(string(filepath.Separator), "tmp", "bridge-state", "laneq-shadow-evidence-refused")
 	if _, err := Run(context.Background(), Options{Dir: prod}); err == nil || !strings.Contains(err.Error(), "refusing production/shared") {
 		t.Fatalf("Run production-prefix error = %v, want refusal", err)
 	}
