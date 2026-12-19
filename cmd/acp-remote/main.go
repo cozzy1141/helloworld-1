@@ -3103,6 +3103,25 @@ func (r *acpRunner) syncPiCredRefs(ctx context.Context, c *client.Client, h clie
 
 // runTargets 按预检顺序尝试各远端；返回 (退出码, fatal 文案)。
 func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int, string) {
+	now := time.Now()
+	kept, skipped := filterArtifactBreakerTargets(targets, now)
+	for _, sk := range skipped {
+		r.logf("ARTIFACT-BREAKER-SKIP trace=%s %s", r.cfg.trace, sk)
+		if rejected == "" {
+			rejected = sk
+		} else {
+			rejected += "; " + sk
+		}
+	}
+	if len(skipped) > 0 && len(kept) == 0 {
+		// 显式目标或被熔断目标被剔除后，仍尝试从完整候选池换后端。
+		alts := r.resolveArtifactAlternatives(targets)
+		for _, alt := range alts {
+			r.logf("ARTIFACT-BREAKER-SWITCH trace=%s to=%s", r.cfg.trace, alt.Backend.Name)
+		}
+		kept = alts
+	}
+	targets = kept
 	if len(targets) == 0 {
 		return r.noTargets(rejected)
 	}
@@ -3116,7 +3135,9 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 	r.awaitDispatchCwd()
 	f := r.f
 	ctx := r.ctx
-	for i, target := range targets {
+	// 用索引循环：artifact_failed 换端时会把重新选出的后端追加到 targets。
+	for i := 0; i < len(targets); i++ {
+		target := targets[i]
 		// 接手本轮落点自带的预留（一次 Choose 最多一笔），并交还上一轮的：
 		// 换端/重选不得在交还前重复记账。绑定成功后会在首个 Welcome 处
 		// 提前交还（会话已由执行端的 sessions 计数）。
@@ -3157,6 +3178,34 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		if f.ensure {
 			if err := ensureArtifacts(ctx, c, f.artifactsPath, f.adapter,
 				envValue(r.envPairs, "CLAUDE_CODE_EXECUTABLE"), f.verbose); err != nil {
+				// artifact_failed：写短时工件熔断（独立于后端健康计数），
+				// 并剔除后续熔断目标、追加其它后端候选，再走原有 stepNext/
+				// 本地回退/终局判定。显式单后端也会切到可用备选后端，
+				// 不再因 resident unicom 工件 403 直接 fatal。
+				now := time.Now()
+				entry, merr := markArtifactBreaker(target, err)
+				if merr != nil {
+					r.logf("ARTIFACT-BREAKER-ERROR trace=%s backend=%s err=%v", r.cfg.trace, b.Name, merr)
+				} else {
+					r.logf("ARTIFACT-BREAKER-OPEN trace=%s backend=%s until=%s ttl_s=%d reason=%v",
+						r.cfg.trace, b.Name, time.Unix(entry.UntilUnix, 0).UTC().Format(time.RFC3339),
+						entry.TTLSeconds, err)
+				}
+				kept := targets[:i+1]
+				for j := i + 1; j < len(targets); j++ {
+					if be, open := artifactBreakerOpen(targets[j].Backend.Name, now); open {
+						r.logf("ARTIFACT-BREAKER-SKIP trace=%s backend=%s until=%s reason=%s",
+							r.cfg.trace, targets[j].Backend.Name,
+							time.Unix(be.UntilUnix, 0).UTC().Format(time.RFC3339), be.Reason)
+						continue
+					}
+					kept = append(kept, targets[j])
+				}
+				targets = kept
+				for _, alt := range r.resolveArtifactAlternatives(targets) {
+					r.logf("ARTIFACT-BREAKER-SWITCH trace=%s from=%s to=%s", r.cfg.trace, b.Name, alt.Backend.Name)
+					targets = append(targets, alt)
+				}
 				if s := r.handleStepError(target, err, "artifact_failed", i, len(targets), artifactStep); s.action != stepNext {
 					return s.code, s.fatal
 				}
@@ -4454,6 +4503,27 @@ func remoteTargets(rt *router.Router, ctx context.Context, want string,
 		} else {
 			logDispatchDecision(trace, plan)
 		}
+		out, skipped := filterArtifactBreakerTargets(out, time.Now())
+		for _, sk := range skipped {
+			fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s %s\n", trace, sk)
+			if rejected == "" {
+				rejected = sk
+			} else {
+				rejected += "; " + sk
+			}
+		}
+		if len(out) == 0 && len(skipped) > 0 {
+			// 显式 -backend 命中短熔断：自动换到其它可用后端。
+			opts.Want = ""
+			alt, aerr := preflight.Choose(ctx, rt, mgr, opts)
+			if aerr == nil {
+				altOrdered, askipped := filterArtifactBreakerTargets(alt.Ordered, time.Now())
+				for _, sk := range askipped {
+					fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s %s\n", trace, sk)
+				}
+				out = altOrdered
+			}
+		}
 		return out, rejected
 	}
 	plan, err := preflight.Choose(ctx, rt, mgr, opts)
@@ -4461,7 +4531,17 @@ func remoteTargets(rt *router.Router, ctx context.Context, want string,
 		return nil, err.Error()
 	}
 	logDispatchDecision(trace, plan)
-	return plan.Ordered, plan.RejectedText()
+	ordered, skipped := filterArtifactBreakerTargets(plan.Ordered, time.Now())
+	rejected := plan.RejectedText()
+	for _, sk := range skipped {
+		fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s %s\n", trace, sk)
+		if rejected == "" {
+			rejected = sk
+		} else {
+			rejected += "; " + sk
+		}
+	}
+	return ordered, rejected
 }
 
 // tailText 截取末尾 max 字节（探针输出进错误用）。
