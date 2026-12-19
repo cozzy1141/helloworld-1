@@ -1,0 +1,75 @@
+OA-CLEANUP4 分支清理结算报告 (ls-remote 全量分类 + 祖先复核 + 删除)
+时间: 2026-12-19T12:52:58Z
+仓库: one-agent
+隔离目录: /work/oa-cleanup4-2033b (唯一后缀 2033b, 全新 clone, 非共享 checkout)
+会话 tmp 子目录: /tmp/oa-cleanup4-2033b
+报告分支: fix/oa-cleanup4-20261219 (base origin/main 3a8c24422b27be5cdafda9020de4a05da7d85845)
+Marker: OA-CLEANUP4-DONE
+接续: OA-CLEANUP3 (lane 6640) 的 ls-remote 分类；cleanup3 已删除当时全部已证祖先的 19 支
+
+=== Gate0 ===
+| 检查 | 结果 |
+|---|---|
+| 落租约宿主 | 当前宿主 hostname=4d8bc25e14ba；12 位 hex 不单独作为沙箱证明，仅记录 |
+| /work/one-agent 是 git 仓 | PASS: git -C /work/one-agent rev-parse --show-toplevel -> /work/one-agent |
+| remote 指向 broker | PASS: origin 为 code.stickland.top capability broker 路径，非匿名直连 github.com |
+| insteadOf 注入 | PASS: url.https://code.stickland.top/v1/cred/v1/git/git/github/.insteadOf = https://github.com/ , git@github.com: (cnb 同形) |
+| 磁盘 | PASS: overlay 108G, Avail 102G >= 20G |
+| 隔离 | PASS: 唯一后缀 2033b；会话专属 /tmp/oa-cleanup4-2033b；未复用其他 lane checkout |
+
+结论: Gate0 PASS。
+
+=== 快照 (git ls-remote --heads origin, rc=0) ===
+时刻: 2026-12-19T12:52:31Z；heads 数: 19
+main                        3a8c24422b27be5cdafda9020de4a05da7d85845
+beta                        38fcbebbfb838c50dc639dc1c4fea3086ca3dde0
+fix/merge-oa-batch-ae-20261219  05a4549498679debc69bc2350ab733f6f03932bf (在飞 merge-AE, 保护)
+并发变动: 运行期间 merge-AE 头由 38fcbeb 移到 05a4549 (在飞活动)；beta 头保持 38fcbeb。
+
+=== 保护分支 (不删) ===
+main, beta, fix/merge-oa-batch-ae-20261219 (在飞 merge-AE)
+
+=== 分类与祖先复核 (19 heads, 每支 main/beta 各一次 merge-base --is-ancestor) ===
+rc=0 表示已证祖先；rc=1 表示未证。
+| branch | tip(12) | anc main rc | anc beta rc | 处置 |
+|---|---|---|---|---|
+| main | 3a8c24422b27 | 0 | 0 | 保护 main |
+| beta | 38fcbebbfb83 | 1 | 0 | 保护 beta |
+| fix/merge-oa-batch-ae-20261219 | 05a454949867 | 1 | 1 | 保护 在飞 merge-AE |
+| fix/branch-audit-one-agent-20261219 | 300197607a64 | 1 | 1 | 未证祖先, 保留 |
+| fix/cred-beta-push-retest-20261216 | 950ff86fd8ab | 1 | 1 | 未证祖先, 保留 |
+| fix/one-agent-assets-stale-cleanup-20261219 | 885c37250150 | 1 | 1 | 未证祖先, 保留 |
+| fix/one-agent-bundle-backfill-20261215 | 798d61653b1e | 1 | 1 | 未证祖先, 保留 |
+| fix/one-agent-bundle-stale-audit-20261218 | 2bc22a5c4556 | 1 | 1 | 未证祖先, 保留 |
+| fix/one-agent-eval-nowrite-20261215 | 26d103981c62 | 1 | 1 | 未证祖先, 保留 |
+| fix/one-agent-integration-20261215 | 08b57acc83ea | 1 | 1 | 未证祖先, 保留 |
+| fix/one-agent-integration2-20261215 | 06e08ae80188 | 1 | 1 | 未证祖先, 保留 |
+| fix/one-agent-integration3-20261215 | f08231ff7fc7 | 1 | 1 | 未证祖先, 保留 |
+| fix/one-agent-narrow-20261215 | cda0c4e8f510 | 1 | 1 | 未证祖先, 保留 |
+| fix/one-agent-pi-ai-browser-20261215 | 892878b700e3 | 1 | 1 | 未证祖先, 保留 |
+| fix/one-agent-stale-bundle-cleanup-20261215 | c56592c3f520 | 1 | 1 | 未证祖先, 保留 |
+| fix/one-agent-wave3-entry-20261215 | f5684726bbeb | 1 | 1 | 未证祖先, 保留 |
+| investigate/one-agent-beta-ready-20261215 | 2c4f93869f1d | 1 | 1 | 未证祖先, 保留 |
+| investigate/one-agent-beta-ready-22a7974-20261215 | 2e71e54bf07d | 1 | 1 | 未证祖先, 保留 |
+| report/oa-beta-ready-20261214 | fa511754e76d | 1 | 1 | 未证祖先, 保留 |
+
+=== 删除结果 ===
+- 规则: 仅对同时满足“已证祖先”且“非保护”的分支复核后删除
+- 已删除: 0 (无分支满足条件，故未发出任何 push --delete)
+- 403 列清单: 无 (0 x 403；本轮未尝试删除，无拒绝)
+- 保留: 19 heads = 保护 3 (main/beta/merge-AE) + 未证祖先 16
+- 未对 main/beta 推送；保护分支均在 ls-remote 复核中存在
+
+=== 冒烟节 ===
+| 模块 | 确切命令 | 结果原文（脱敏） |
+|---|---|---|
+| ls-remote 真调用 | git -C /work/oa-cleanup4-2033b ls-remote --heads origin | RC=0；输出 19 行 heads（含 main/beta/merge-AE） |
+| 祖先复核 真调用 | git -C /work/oa-cleanup4-2033b merge-base --is-ancestor origin/<branch> origin/main（beta 同，19 heads x 2） | rc 全部记录于上表；仅 main 对 main/beta、beta 对 beta 为 rc=0，其余 16 支均为 rc=1 |
+| 报告分支推送（首次） | git -C /work/oa-cleanup4-2033b push origin fix/oa-cleanup4-20261219 | RC=0；* [new branch] fix/oa-cleanup4-20261219 -> fix/oa-cleanup4-20261219 |
+| 推送后 ls-remote 自核（首次） | git -C /work/oa-cleanup4-2033b ls-remote --heads origin refs/heads/fix/oa-cleanup4-20261219 | RC=0；3c90e37ee6f693196857ae1f63917f5f2bf5e002 refs/heads/fix/oa-cleanup4-20261219 |
+
+=== 新问题 ===
+无新增阻断问题。观察记录: 在飞 fix/merge-oa-batch-ae-20261219 头在运行期间由 38fcbeb 移到 05a4549，属在飞活动，已按保护处理不删。
+
+=== 结算 ===
+OA-CLEANUP4-DONE | fix/oa-cleanup4-20261219 (头以推送后 ls-remote 自核为准) | 删除 0 (无已证祖先且非保护分支) | 403: 无 | 保护 main/beta/在飞 merge-AE | 冒烟: ls-remote rc=0 / 祖先复核 rc 全记录 / push rc=0 / 复核 ls-remote rc=0 | 新问题: 无
