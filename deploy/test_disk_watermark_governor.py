@@ -41,7 +41,7 @@ class GovernorTest(unittest.TestCase):
         self.old_env = {k: os.environ.get(k) for k in (
             MOD.ENV_DISABLED, MOD.ENV_RUN_BELOW, MOD.ENV_ALERT_BELOW,
             MOD.ENV_COOLDOWN, MOD.ENV_ALERT_COOLDOWN, MOD.ENV_STATE,
-            MOD.ENV_LANE_ROOT)}
+            MOD.ENV_LANE_ROOT, MOD.ENV_TMP_ARTIFACTS_ROOT)}
         for k in self.old_env:
             os.environ.pop(k, None)
 
@@ -174,6 +174,73 @@ class GovernorTest(unittest.TestCase):
         self.assertIn("level=unknown", text)
         self.assertTrue(os.path.exists(old))
         self.assertFalse(os.path.exists(self.lane_root))
+        self.assertTrue(os.path.exists(self.state))
+
+
+    def test_below_run_cleans_tmp_binaries_with_protections(self):
+        tmp_root = os.path.join(self.tmp, "host-tmp")
+        os.makedirs(tmp_root)
+        deploy_state = os.path.join(self.tmp, "bridge-deploy-state.json")
+
+        def put(name, age_days):
+            path = os.path.join(tmp_root, name)
+            with open(path, "wb") as fh:
+                fh.write(b"bin")
+            ts = time.time() - age_days * 86400
+            os.utime(path, (ts, ts))
+            return path
+
+        protected_old = put("acp-remote-aaaaaaa", 40)
+        candidate = put("acp-remote-bbbbbbb", 30)
+        keep1 = put("acp-remote-ccccccc", 20)
+        keep2 = put("acp-remote-ddddddd", 10)
+        unknown = put("acp-remote-NOTHEX1", 99)
+        with open(deploy_state, "w", encoding="utf-8") as fh:
+            json.dump({"newbin": protected_old}, fh)
+        rc, text = self.run_main(
+            "--disk-free-gib", "9.0",
+            "--cooldown-seconds", "3600", "--alert-cooldown-seconds", "3600",
+            "--tmp-artifacts-root", tmp_root,
+            "--tmp-artifacts-min-age-hours", "24",
+            "--tmp-artifacts-keep", "2",
+            "--tmp-artifacts-deploy-state", deploy_state)
+        self.assertEqual(rc, 0, text)
+        self.assertIn("tmp-artifacts triggered=true ran=true skipped=- rc=0",
+                      text)
+        self.assertIn("tmp-artifact-retention mode=apply", text)
+        self.assertIn("deleted=1", text)
+        self.assertTrue(os.path.exists(protected_old))
+        self.assertFalse(os.path.exists(candidate))
+        self.assertTrue(os.path.exists(keep1))
+        self.assertTrue(os.path.exists(keep2))
+        self.assertTrue(os.path.exists(unknown))
+        with open(self.state, "r", encoding="utf-8") as fh:
+            st = json.load(fh)["last_status"]
+        self.assertTrue(st["tmp_retention_ran"])
+        self.assertEqual(st["tmp_retention_rc"], 0)
+        self.assertIn("tmp-artifact-retention", st["tmp_retention_stdout_tail"])
+
+        # Cooldown skips both archive and tmp cleanup.
+        candidate2 = put("acp-remote-eeeeeee", 31)
+        rc, text = self.run_main(
+            "--disk-free-gib", "9.0", "--cooldown-seconds", "3600",
+            "--tmp-artifacts-root", tmp_root,
+            "--tmp-artifacts-min-age-hours", "24",
+            "--tmp-artifacts-keep", "2",
+            "--tmp-artifacts-deploy-state", deploy_state)
+        self.assertEqual(rc, 0, text)
+        self.assertIn("tmp-artifacts triggered=true ran=false skipped=cooldown",
+                      text)
+        self.assertTrue(os.path.exists(candidate2))
+
+    def test_tmp_cleanup_failure_returns_3(self):
+        rc, text = self.run_main(
+            "--disk-free-gib", "9.0", "--cooldown-seconds", "3600",
+            "--tmp-artifacts-root",
+            os.path.join(self.tmp, "missing-tmp-root"))
+        self.assertEqual(rc, 3, text)
+        self.assertIn("tmp-artifacts triggered=true ran=true skipped=- rc=2",
+                      text)
         self.assertTrue(os.path.exists(self.state))
 
     def test_escape_switch_zero_writes(self):
