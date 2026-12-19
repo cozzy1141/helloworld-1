@@ -115,7 +115,7 @@ ROOT_HTTP=200
 
 - 只 push beta 一次：`git push origin beta` → `348f7e5..0bafc64  beta -> beta`，`PUSH_RC=0`。
 - 推送后 `git ls-remote origin refs/heads/beta` 自核：`0bafc646be15c2d71c5f30d0c3506b64da45344a`。
-- 未直推 `main`；`main` 保持 `9351369`。
+- 未直推 `main`；本 lane 从未 push `main`。开工时 `ls-remote` 为 `main=9351369`；最终自核时远端 `main=ea5115e09b2ee8792a777b5d189e8d25200c766b`（`Merge pull request #41 from stickland1101/fix/bridge-promote-integrate3-20261219`，外部 lane 于 2026-12-19 04:49 UTC 推进）。这是外部变化，不是本 lane 所为；记录以免与开工基线混淆。
 
 ## 4. 源支删除尝试与结果
 
