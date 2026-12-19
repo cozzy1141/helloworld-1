@@ -166,7 +166,7 @@ func queueLocalCode(pol Policy, g localGate) string {
 	if g.PressureHigh {
 		return WaitReasonResourcePressurePsi
 	}
-	if !g.AdapterFits {
+	if !g.AdapterFits && !localMemFits(g.HeadroomMB, g.AdapterCostMB) {
 		return WaitReasonAdapterBudget
 	}
 	if !g.LocalFits && g.PlateauReason != "" {

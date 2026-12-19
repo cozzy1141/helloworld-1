@@ -332,8 +332,8 @@ func TestFrozenSessionsCountTowardCapacityBudget(t *testing.T) {
 	atomic.StoreInt64(&s.sessions, 1)
 
 	before := s.capacity()
-	// 2000-512=1488，1488/300=4，1 个在用 -> 1+4-1=4。
-	if before.Limit != 4 || before.MeasuredMB != activeMB || before.MeasuredCount != 1 {
+	// 2000-512=1488，1488/300=4，1 个在用 -> 1+4=5。
+	if before.Limit != 5 || before.MeasuredMB != activeMB || before.MeasuredCount != 1 {
 		t.Fatalf("冻结前容量基线不对: %+v", before)
 	}
 	if before.SuspendedMB != 0 || before.SuspendedCount != 0 {
@@ -349,8 +349,8 @@ func TestFrozenSessionsCountTowardCapacityBudget(t *testing.T) {
 	time.Sleep(time.Millisecond) // 绕过 capacityInputs 的纳秒级 TTL
 
 	after := s.capacity()
-	// (1700-512)/300=3，1 个在用 -> 1+3-1=3：冻结内存让上限从 4 降到 3。
-	if after.Limit != 3 || after.Limit >= before.Limit {
+	// (1700-512)/300=3，1 个在用 -> 1+3=4：冻结内存让上限从 5 降到 4。
+	if after.Limit != 4 || after.Limit >= before.Limit {
 		t.Fatalf("冻结会话的 RSS 未计入预算: before=%+v after=%+v", before, after)
 	}
 	if after.MeasuredCount != 2 || after.MeasuredMB != activeMB {

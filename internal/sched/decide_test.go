@@ -15,6 +15,25 @@ import (
 func testPolicy() Policy {
 	p := DefaultPolicy()
 	p.Mode = ModeEnforce
+	// 旧行为夹具显式固定保守参数；不依赖 DefaultPolicy 的自设上限。
+	p.Local.MemReserveMB = 300
+	p.Local.SafetyMB = 200
+	p.Local.MaxLocalCLI = 1
+	p.Local.MaxLocalAdapters = 8
+	p.Local.PressureFullLimit = 10
+	p.Local.ResumeCostMB = 180
+	p.Local.ResumeSafetyMB = 32
+	p.Remote.MemReserveMB = 512
+	p.Remote.Safety = 1.3
+	p.Remote.MaxLoadPerCPU = 1.0
+	p.Affinity.TTLHours = 168
+	p.Affinity.MaxEntries = 2000
+	p.Affinity.WaitS = 15
+	for _, cp := range []*ColabPolicy{&p.Colab, &p.Kaggle, &p.ModelScope} {
+		cp.ReserveSlots = 1
+		cp.MaxLoadPerCPU = 1.0
+		cp.MaxMemUsedPct = 85
+	}
 	return p
 }
 
@@ -583,9 +602,9 @@ func TestAgentCLIClass(t *testing.T) {
 func TestQueueReasonNamesRealCause(t *testing.T) {
 	cands := []Candidate{testCandidate("agent", 2600, 1800, 500)}
 
-	// A) adapter 预算不够：余量 120MB < 120+64
+	// A) adapter 预算不够：余量 70MB < 需 120MB
 	p := testPolicy()
-	m, _ := newTestManager(t, p, testUsage(120, 1200, 0, 0))
+	m, _ := newTestManager(t, p, testUsage(70, 1200, 0, 0))
 	d, err := m.Decide(Request{Key: "cwd:/a", Agent: "claude", RemoteCapable: true, Candidates: cands})
 	if err != nil {
 		t.Fatal(err)
@@ -600,7 +619,7 @@ func TestQueueReasonNamesRealCause(t *testing.T) {
 	if !strings.HasPrefix(why, "local adapter budget") {
 		t.Fatalf("拒绝原因应为 adapter 预算，实际 %q", why)
 	}
-	if !strings.Contains(why, "headroom 120MB") {
+	if !strings.Contains(why, "headroom 70MB") {
 		t.Fatalf("拒绝原因应带上内存余量数字，实际 %q", why)
 	}
 	// 措辞也要跟上：不能写成"执行端 agent 不可用"，否则读起来像 relay/执行端挂了。

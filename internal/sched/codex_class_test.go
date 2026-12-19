@@ -35,9 +35,9 @@ func TestCodexAgentClassRegistration(t *testing.T) {
 	if got := p.LocalCost("codex") + p.AdapterCost("codex"); got != 184 {
 		t.Errorf("codex 本地预算合计 = %d, want 184", got)
 	}
-	// 回归锁定：claude 仍是 650MB 口径，其他类不受影响。
-	if got := p.LocalCost("claude") + p.Local.SafetyMB; got != 650 {
-		t.Errorf("claude 本地预算 = %d, want 650", got)
+	// 去掉自设 safety 后 claude 成本仍保留 450MB，不额外加 200MB 固定余量。
+	if got := p.LocalCost("claude") + p.Local.SafetyMB; got != 450 {
+		t.Errorf("claude 本地预算 = %d, want 450", got)
 	}
 	if got := p.LocalCost("pi"); got != 80 {
 		t.Errorf("LocalCost(pi) = %d, want 80", got)
