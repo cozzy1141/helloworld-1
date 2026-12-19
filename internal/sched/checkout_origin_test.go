@@ -40,6 +40,13 @@ func TestClassifyCheckoutOriginFailure(t *testing.T) {
 			wantKind:   "http-404", wantLabel: "HTTP 404", wantRaw: "returned error: 404",
 		},
 		{
+			name: "404 git repository not found", rc: 128,
+			configured: "http://127.0.0.1:18404/org/nope.git",
+			effective:  "http://127.0.0.1:18404/org/nope.git",
+			stderr:     "fatal: repository 'http://127.0.0.1:18404/org/nope.git/' not found",
+			wantKind:   "http-404", wantLabel: "HTTP 404", wantRaw: "not found",
+		},
+		{
 			name: "missing capability credentials", rc: 128,
 			configured: "https://github.com/stickland1101/newapi.git",
 			effective:  "https://code.stickland.top/v1/cred/v1/git/git/github/stickland1101/newapi.git",

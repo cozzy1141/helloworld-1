@@ -104,6 +104,12 @@ func originIsRepoNotAllowed(lower string) bool {
 		strings.Contains(lower, "not allowed to access repository")
 }
 
+func originIsRepoNotFound(lower string) bool {
+	return strings.Contains(lower, "repository not found") ||
+		strings.Contains(lower, "not a git repository") ||
+		(strings.Contains(lower, "repository") && strings.Contains(lower, "not found"))
+}
+
 func originIsTimeout(lower string) bool {
 	return strings.Contains(lower, "timed out") ||
 		strings.Contains(lower, "timeout") ||
@@ -139,8 +145,7 @@ func ClassifyCheckoutOriginFailure(rc, refs int, configuredOrigin, effectiveOrig
 		kind = OriginFailureRepoNotAllowed
 	case originHTTPCodeRe.MatchString(lower):
 		kind = "http-" + originHTTPCodeRe.FindStringSubmatch(lower)[1]
-	case strings.Contains(lower, "repository not found") ||
-		strings.Contains(lower, "not a git repository"):
+	case originIsRepoNotFound(lower):
 		kind = "http-404"
 	case originIsUsernamePrompt(lower):
 		kind = OriginFailureAuth
