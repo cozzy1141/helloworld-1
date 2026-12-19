@@ -4,7 +4,8 @@
 - Marker：`COLAB-PROMOTE-DEPLOY-MANIFEST-DONE`
 - 仓库：`stickland1101/colab-lab`
 - 性质：**纯报告**。本 lane 未合并 main、未部署/重启服务、未推送 main/beta、未删除任何分支；只推本报告分支。
-- 基点：`origin/fix/colab-beta-promote-integrate-20261219`（`fb05771`，整提 PR 的集成支）+ 本报告。
+- 基点：`origin/fix/colab-beta-promote-integrate-20261219`（`fb05771`）；该提交已在本 lane 期间被 PR #9 合入 main `05b1aba`。本报告分支保留原基点并追加提交：broker 对非快进推送返回 `403`，本 lane 未改写远端历史。
+- 并发说明：本 lane 运行期间，另一 merge lane 已把 PR #9 合入 main（`05b1aba`），并在远端不再广告集成支；**均非本 lane 所为**。本 lane 仍只推自己的报告分支。
 - 隔离 clone：`/work/colab-manifest-0918`（唯一后缀 `0918`；未修改共享 `/work/colab-lab` checkout，其头仍为 `d61da98` 且工作树干净）。
 - 会话临时目录：`/tmp/colab-manifest-0918/`（smoke、manifest、导出树、kaggle 状态均在此）。
 
@@ -25,6 +26,8 @@ Gate0 正向条件全部满足，继续。
 
 ## 头与祖先方向（隔离 clone 内实测）
 
+### lane 起始（任务给定头）
+
 ```text
 main=d61da98f3642e8a68e3d2792d5f79684a6e7a601
 beta=443c88ba7a7862ee36377587bca0d21061580a58
@@ -42,7 +45,32 @@ $ git rev-list --count origin/beta..origin/main
 0
 ```
 
-- **整提 GO**：`main` 是 `beta` 的祖先，`main-only=0`，`beta-only=60`；集成支 `fb05771` 已含最新 beta 与本 lane 基点。
+起始判定：**整提 GO**。`main` 是 `beta` 的祖先，`main-only=0`，`beta-only=60`；集成支 `fb05771` 已含最新 beta。
+
+### 结算前复核（远端已并发推进）
+
+```text
+$ git ls-remote origin refs/heads/main refs/heads/beta refs/heads/fix/colab-beta-promote-integrate-20261219
+443c88ba7a7862ee36377587bca0d21061580a58	refs/heads/beta
+05b1abaeed54b8c28d157e230e481ab8407c1b1c	refs/heads/main
+（集成支 ref 不再出现）
+
+$ git log --oneline -1 origin/main
+05b1aba Merge pull request #9 from stickland1101/fix/colab-beta-promote-integrate-20261219
+
+$ git rev-list --parents -1 origin/main
+05b1abaeed54b8c28d157e230e481ab8407c1b1c d61da98f3642e8a68e3d2792d5f79684a6e7a601 fb05771b427874e92a3bb226b0e47df62e9ed397
+
+$ git merge-base --is-ancestor origin/beta origin/main
+rc=0
+$ git rev-list --count origin/main..origin/beta
+0
+$ git rev-list --count origin/beta..origin/main
+4
+```
+
+- 结算时：`main=05b1aba`（PR #9，父提交为旧 main `d61da98` 与集成支 `fb05771`），**beta 已是 main 祖先**，整提已由并发 merge lane 完成；本 lane 未执行该合并。
+- 集成支 ref 在远端不再广告（由该 merge 流程处理），但 `fb05771` 仍可达：它是 `05b1aba` 的第二父，也是本报告分支的基点。
 - 本 lane 只核验部署/回滚/canary 文档与工具，不重做代码评审；代码门禁沿用集成支报告。
 
 ## 部署 manifest 核验
@@ -84,9 +112,9 @@ manifest 工具在 `bridge` 仓（本沙箱 `/work/bridge`）：`deploy/deploy-m
 | `acp_remote` | 生产路径不可见 | **UNKNOWN** |
 | `lease_bin` | 生产路径不可见 | **UNKNOWN** |
 | `local_bin` | 生产路径不可见（本沙箱 `bridge version` = `bridge 4c29f40` 是执行端本地二进制，**不是**控制面部署值） | **UNKNOWN** |
-| `colab_harness` | `main`：`sha256=eb09081d5fe97c0552fd18b30fff0d5675d2e81a0f38fd5f8b2de4a1475a970f`；`beta` 与 `integration`：`sha256=5dd381b389f8e522f71cc26eec51e4230b8530704bd2eeb32779bc6c3f43ede7`；`tag=UNKNOWN` | 部分：sha 已核，tag **UNKNOWN** |
+| `colab_harness` | 起始 `main=d61da98`：`sha256=eb09081d5fe97c0552fd18b30fff0d5675d2e81a0f38fd5f8b2de4a1475a970f`；`beta` 与 `integration`：`sha256=5dd381b389f8e522f71cc26eec51e4230b8530704bd2eeb32779bc6c3f43ede7`；结算时 `main=05b1aba`：`sha256=5dd381b389f8e522f71cc26eec51e4230b8530704bd2eeb32779bc6c3f43ede7`；`tag=UNKNOWN` | 部分：sha 已核（新 main 与 beta 一致），tag **UNKNOWN** |
 
-- `beta` 与 `integration` 的 harness sha 相同（集成支只加文档，符合预期）；与 `main` 不同，说明提升确实改变 harness 内容。
+- `beta` 与 `integration` 的 harness sha 相同（集成支只加文档，符合预期）；与起始 `main` 不同，说明提升确实改变 harness 内容；结算时新 `main` 已等于该 beta sha。
 - `tag=UNKNOWN` 的原因：`harness/` 下没有 VERSION sidecar，也没有传 `BRIDGE_COLAB_HARNESS_VERSION`；此值必须由部署 lane 用镜像 tag/release id 显式提供，不能猜。
 - 用 UNKNOWN 件跑原子 preflight 的原文（`PREFLIGHT_RC=2`；JSON 为节选，`...` 与 `[...]` 处省略，完整输出在会话目录 `manifest-integration.json` 与 smoke 日志）：
 
@@ -231,12 +259,14 @@ git config --get credential.helper → !cred-git-helper
    影响：部署后 canary 会 FAIL(bridge)；应给 bridge 独立 per-repo capability 后再跑，不得复用其它仓 capability。
 3. **`colab_harness.tag` 无 sidecar（非阻塞）**：`harness/` 无 VERSION 文件；部署时必须显式传 tag，否则 manifest 永远 UNKNOWN。
 4. **admin 容器挂载文档不全（非阻塞）**：本仓只记录 5 个挂载，`docs/PROVISIONING-4REPO-20261217.md` 明确说该部署“不在本仓代码内”；11 mounts 的完整清单无权威文档依据。
-5. **未发现阻塞代码缺陷**：本 lane 未部署，故无部署后判定；无非阻塞以上的新代码问题。
+5. **并发推进 main（非阻塞，需部署前重核）**：本 lane 运行期间 `main` 由 `d61da98` 推进到 `05b1aba`（PR #9），集成支 ref 不再广告。本 lane 未做该合并。影响：任何部署/回滚记录必须重新 `ls-remote` 取最终头，不得再用任务起始 SHA 硬编码。
+6. **未发现阻塞代码缺陷**：本 lane 未部署，故无部署后判定；无非阻塞以上的新代码问题。
 
 ## 结算
 
-- 只推本报告分支：`fix/colab-promote-deploy-manifest-20261219`（基于 `fb05771`）。
-- done 前执行 `git ls-remote origin refs/heads/fix/colab-promote-deploy-manifest-20261219` 与 `git rev-parse HEAD` 比对，结果一致（commit 字段见 lane done 通知）。
+- 只推本报告分支：`fix/colab-promote-deploy-manifest-20261219`（基于 `fb05771`；该提交现已是 main `05b1aba` 的第二父）。
+- 推送：首次推送 `a11ca7e`。因并发 main 推进需更新报告，`git push --force-with-lease` 被 broker 拒绝：`error: RPC failed; HTTP 403`（未改写远端历史）。改为在 `a11ca7e` 之上追加本更新提交。
+- done 前执行 `git ls-remote origin refs/heads/fix/colab-promote-deploy-manifest-20261219` 与 `git rev-parse HEAD` 比对，两侧一致（具体 commit 见 lane done 通知）。
 - 状态：报告已结算待合；未合并 main、未部署。
 
 `COLAB-PROMOTE-DEPLOY-MANIFEST-DONE`
