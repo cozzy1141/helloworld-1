@@ -54,6 +54,15 @@ merge-base --is-ancestor origin/fix/deploy-manifest-evidence-20261219 HEAD -> 0
 
 语义判定：本次无文本冲突，未做盲目覆盖；main 侧的 integrate4/PR#41/#42 代码与 beta 的两个报告、6535 的 manifest 证据文件均保留。
 
+### 1.1 推送后 beta 外部推进与 resync
+
+首次推送本分支（`fc6ec89`）成功后复核 `ls-remote` 发现 `beta` 由 `1754564` 外部推进到 `e2e808c8badb0ab56d7e6fa2767ea824d221df8c`（`merge(beta): batch BS 6535 fix/deploy-manifest-evidence-20261219`，即把本支已合并的 `77c3e6f` 合入 beta）。
+
+- 复核 `git log 1754564..origin/beta` 仅 `e2e808c` + `77c3e6f`（无新增代码/配置增量）。
+- `git merge-tree --write-tree HEAD origin/beta` → `b7b411615476f75b0d0a8a3943087e8b72a96136`（与合并前 HEAD tree 相同），`RC=0`。
+- 执行 `git merge --no-ff origin/beta` → `39e0edb4ef1c816974a9c3f97b98b3476cf296b2`，`RESYNC_RC=0`，无冲突、树零差异（`TREE_CHANGED=NO`）；`origin/beta` 成为 HEAD 祖先，`main` 与 `77c3e6f` 仍为祖先。
+- 仅以 fast-forward 追加推送同一 fix 分支，未 force、未推 `main`/`beta`。
+
 ## 2. 冒烟（模块 + 真实命令 + 脱敏结果与 rc）
 
 环境：隔离 checkout `@93acc91`，`HOME`/`TMPDIR` 指向会话临时目录；未触生产状态/凭据。
@@ -153,7 +162,8 @@ PREFLIGHT_RC=2
 ## 5. 结算与推送
 
 - 仅推送本分支 `fix/bridge-beta-promote-integrate5-20261219`；不推 `main`/`beta`，不部署、不运行 canary、不删远端分支。
-- 本报告提交后单次推送并在推送后自核远端分支头。供主会话起 PR 合入 `main`。
+- 首次推送后因观测到 `beta` 外部推进，按 §1.1 追加零树差异 resync 合并并 fast-forward 补推同一分支；未 force。
+- 推送后自核远端分支头。供主会话起 PR 合入 `main`。
 - 判定：**集成 PASS（无冲突）、冒烟 PASS、部署 NO-GO/HOLD（五件套 UNKNOWN 缺口）；已结算待合，不是已完成合入 main。**
 
 `BRIDGE-BETA-PROMOTE-INTEGRATE5-DONE`
