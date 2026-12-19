@@ -26,8 +26,11 @@ on:
     branches: [main]
     paths:
       - "Dockerfile"
+      - ".dockerignore"
+      - "executor.yaml"
       - "docker/**"
       - "harness/**"
+      - "scripts/**"
       - "requirements.txt"
       - "pyproject.toml"
       - ".github/workflows/docker.yml"
