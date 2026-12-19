@@ -161,4 +161,8 @@ Python unittest rc=0
 
 ## 7. 提交与推送核验
 
-（推送后由最终结算记录 commit / 远端 head / 核验结果。）
+- 代码/测试/验收脚本/报告代码提交：`7de4ed1 fix(deploy): add explicit five-piece manifest pins and probes`。
+- 推送仅本分支：`git push -u origin fix/deploy-manifest-fivepiece-20261219` → `PUSH_RC=0`（`* [new branch] fix/deploy-manifest-fivepiece-20261219 -> fix/deploy-manifest-fivepiece-20261219`，经既有 broker URL 重写，日志无凭据）。
+- 远端核验：`remote_fix=7de4ed1d02f3fc41db9728863bccd00764a9d45f`；`remote_beta=a0b3d4c0e29ee9743375ac705f71052037fa6f1f`；`remote_main=9351369ca1a5b189c06d2ae1cfe3e1d0e76bab06`。
+- 祖先/独有/冲突核验：`origin/beta` 是 HEAD 祖先（YES）；相对 beta 独有提交 1 个；`git merge-tree --write-tree origin/beta HEAD` rc=0（无冲突）。
+- 结算报告证据随后单独提交并推送到同一 fix 分支，不直推 main、不合入 beta、不部署。
