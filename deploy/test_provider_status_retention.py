@@ -264,6 +264,9 @@ class ProviderStatusRetentionTests(unittest.TestCase):
         self.assertEqual(len(read_json(path)["events"]), 600)
         cfg_cap = PSR.resolve_config("14", "10", env={})
         self.assertEqual(cfg_cap["max_events"], 10)
+        large = PSR.resolve_config("14", "1000001", env={})
+        self.assertEqual(large["max_events"], 1000001)
+        self.assertEqual(large["warnings"], [])
         summary2 = PSR.run([self.root], cfg_cap, apply=True, settle_seconds=0,
                            now=NOW, out=lambda _line: None)
         self.assertEqual(summary2["events_pruned"], 590)
@@ -276,7 +279,7 @@ class ProviderStatusRetentionTests(unittest.TestCase):
         self.assertEqual(len(cfg["warnings"]), 2)
         cfg2 = PSR.resolve_config("0", "99999999", env={})
         self.assertEqual(cfg2["retention_days"], PSR.DEFAULT_RETENTION_DAYS)
-        self.assertEqual(cfg2["max_events"], 0)
+        self.assertEqual(cfg2["max_events"], 99999999)
         roots = PSR.default_roots({"BRIDGE_PROVIDER_STATUS_DIR": "/x",
                                    "COLAB_LAB_PROVIDER_STATUS_DIR": "/y"})
         self.assertEqual(roots, ["/x"])
