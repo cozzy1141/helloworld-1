@@ -1,0 +1,55 @@
+OA-CLEANUP3 分支清理分类报告 (ls-remote 全量)
+时间: $(date -Iseconds)
+仓库: one-agent (隔离目录 /work/oa-cleanup3-2003)
+主分支 main: 3a8c24422b27be5cdafda9020de4a05da7d85845
+Beta分支: 53d73f709869bb49b8491b81ae1206152a4c8fc6 (main 为 beta 祖先)
+
+=== 保护分支 (保留) ===
+main, beta
+
+=== 在飞 merge-AD (保留) ===
+fix/merge-oa-batch-ad-20261219
+
+=== 报告已入账 (保留) ===
+report/oa-beta-ready-20261214
+
+=== 已合并 main/beta 但未删除 - 候选删除 (19) ===
+# 合并到 main (15):
+fix/canary-0fbf895-one-agent-20261218
+fix/canary-818c0e7-one-agent-20261218
+fix/canary-ade3cff-one-agent-20261218
+fix/canary-d61da98-one-agent-20261218
+fix/canary-f4a77cb-one-agent-20261218
+fix/ds-ctx-accounting-v2-20261218
+fix/one-agent-assets-wave3-cleanup-20261218
+fix/one-agent-beta-preflight-20261218
+fix/one-agent-beta-preflight-recheck-20261218
+fix/one-agent-beta-promote-audit-20261218
+fix/one-agent-delete-confirm-20261218
+fix/one-agent-eval-nowrite-20261218
+fix/one-agent-release-entry-20261218
+fix/one-agent-stale-bundle-cleanup-20261218
+fix/one-agent-wave3-assets-cleanup-20261218
+
+# 合并到 beta 仅 (4):
+fix/oa-assets-stale-audit-20261219
+fix/oa-beta-promote-preflight2-20261219
+fix/oa-beta-promote-preflight3-20261219
+fix/oa-promote-deploy-manifest-20261219
+
+=== 未合并/价值不明 - 暂不删除 (16) ===
+fix/branch-audit-one-agent-20261219
+fix/cred-beta-push-retest-20261216
+fix/one-agent-assets-stale-cleanup-20261219
+fix/one-agent-bundle-backfill-20261215
+fix/one-agent-bundle-stale-audit-20261218
+fix/one-agent-eval-nowrite-20261215
+fix/one-agent-integration-20261215
+fix/one-agent-integration2-20261215
+fix/one-agent-integration3-20261215
+fix/one-agent-narrow-20261215
+fix/one-agent-pi-ai-browser-20261215
+fix/one-agent-stale-bundle-cleanup-20261215
+fix/one-agent-wave3-entry-20261215
+investigate/one-agent-beta-ready-20261215
+investigate/one-agent-beta-ready-22a7974-20261215
