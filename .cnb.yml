@@ -37,12 +37,20 @@ main:
         wait: false
         cancel-in-progress: true
         cancel-in-wait: true
+      # 构建输入（Dockerfile COPY + 构建上下文）与 docs/reports 纯文档提交都触发：
+      # main 每个提交都要产出 <short-sha> 镜像；漏掉 docs/reports 会让连续 main
+      # merge 静默跳过构建（2026-12-19 05b1aba 后 3330570/377ac30/68c2311 缺失）。
       ifModify:
         - "Dockerfile"
+        - ".dockerignore"
         - "requirements.txt"
         - "pyproject.toml"
+        - "executor.yaml"
         - "harness/**"
         - "docker/**"
+        - "scripts/**"
+        - "docs/**"
+        - "reports/**"
         - ".cnb.yml"
       stages:
         - name: build and push
