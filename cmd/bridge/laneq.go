@@ -167,6 +167,8 @@ func cmdLaneq(args []string) {
 		laneqPause(rest, *dbPath, *ledgerPath, *maxDepth, *unifiedDB, *pauseReason, true, *jsonOut)
 	case "resume":
 		laneqPause(rest, *dbPath, *ledgerPath, *maxDepth, *unifiedDB, *resumeReason, false, *jsonOut)
+	case "status":
+		laneqStatus(rest, *dbPath, *ledgerPath, *sinkLedger, *jsonOut)
 	case "serve":
 		if err := lanequeue.ValidateShadowQueueIsolation(lanequeue.ShadowIsolation{
 			Mode:            lanequeue.ShadowModeFromEnv(),
@@ -217,7 +219,7 @@ func cmdLaneq(args []string) {
 }
 
 func laneqUsage(w io.Writer) {
-	fmt.Fprint(w, `用法: bridge laneq <enqueue|list|cancel|complete|pause|resume|serve|inbox-wake|sink|sink-log> [flags]
+	fmt.Fprint(w, `用法: bridge laneq <enqueue|list|cancel|complete|pause|resume|status|serve|inbox-wake|sink|sink-log> [flags]
 
 enqueue  -dispatch-id ID -agent TYPE -dir DIR [-prompt TEXT|-prompt-file F|-prompt-ref REF]
          [-env-tier prod|staging|backtest] [-lane-id ID]
@@ -228,6 +230,8 @@ cancel   <ticket_id|dispatch_id> [-reason TEXT] [-json]
 complete <ticket_id|dispatch_id> [-detail TEXT] [-json]
 pause    [-pause-reason TEXT] [-json]
 resume   [-resume-reason TEXT] [-json]
+status   [-db FILE] [-ledger FILE] [-sink-ledger FILE] [-json]
+         只读汇总队列/暂停/补位/dispatch账本/sink shadow证据；缺失数据报 no_data 并非零退出
 serve    [-once] [-interval 3s] [-dispatch-url URL] [-dispatch-token-env ENV]
          [-config backends.json] [-max-depth 26] [-max-backtest-depth 4]
          [-max-batch 64] [-dispatched-ttl 45m] [-json] [-quiet]
