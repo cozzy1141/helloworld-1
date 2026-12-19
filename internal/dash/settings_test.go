@@ -316,13 +316,20 @@ func TestSettingsSaveMaxLoadPerCPU(t *testing.T) {
 	if view.MaxLoadPerCPU != 2.5 {
 		t.Fatalf("GET 应返回 2.5，得到 %v", view.MaxLoadPerCPU)
 	}
-	// 非法值：拒绝且文件不变。
-	before := string(raw)
+	// 0 合法（=不设上限）；负值非法：拒绝且文件不变。
 	code, _ = postSettings(t, srv.URL+"/api/settings",
 		`{"op":"save_backends","backends":[],"max_load_per_cpu":0}`,
 		true, true)
+	if code != http.StatusOK {
+		t.Fatalf("max_load_per_cpu=0 应允许，得到 %d", code)
+	}
+	raw, _ = os.ReadFile(backendsPath)
+	before := string(raw)
+	code, _ = postSettings(t, srv.URL+"/api/settings",
+		`{"op":"save_backends","backends":[],"max_load_per_cpu":-1}`,
+		true, true)
 	if code != http.StatusBadRequest {
-		t.Fatalf("max_load_per_cpu<=0 应 400，得到 %d", code)
+		t.Fatalf("max_load_per_cpu<0 应 400，得到 %d", code)
 	}
 	after, _ := os.ReadFile(backendsPath)
 	if string(after) != before {

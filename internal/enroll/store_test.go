@@ -80,7 +80,7 @@ func TestValidateParamsRejectsInjection(t *testing.T) {
 		}
 	}
 	got, err := ValidateParams(Params{Name: "edge-1", Agents: []string{"codex", "pi"}, Roots: []string{"/work"}})
-	if err != nil || strings.Join(got.Agents, ",") != "codex,pi" || got.Profile != ProfileVMSystemd || got.MaxConcurrent != 2 {
+	if err != nil || strings.Join(got.Agents, ",") != "codex,pi" || got.Profile != ProfileVMSystemd || got.MaxConcurrent != 0 {
 		t.Fatalf("默认值不对: %+v %v", got, err)
 	}
 }
