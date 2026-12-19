@@ -20,7 +20,7 @@ import time
 from datetime import datetime, timezone
 
 DEFAULT_RETENTION_DAYS = 14
-DEFAULT_MAX_EVENTS = 500
+DEFAULT_MAX_EVENTS = 0  # 0 = unlimited; only an explicit --max-events / env caps history
 MAX_DAYS = 3650
 ENV_RETENTION_DAYS = "BRIDGE_PROVIDER_STATUS_RETENTION_DAYS"
 ENV_MAX_EVENTS = "BRIDGE_PROVIDER_STATUS_MAX_EVENTS"
@@ -56,8 +56,9 @@ def resolve_config(retention_raw=None, max_events_raw=None, env=None):
         if max_events_raw not in (None, ""):
             warnings.append(f"invalid {ENV_MAX_EVENTS}={max_events_raw!r}; using {DEFAULT_MAX_EVENTS}")
         max_events = DEFAULT_MAX_EVENTS
-    elif max_events < 0 or max_events > 1000000:
-        warnings.append(f"out-of-range max events {max_events}; using {DEFAULT_MAX_EVENTS}")
+    elif max_events < 0:
+        # 只有负值无意义（回退不限）；显式正数不设自设上界。
+        warnings.append(f"negative max events {max_events}; using {DEFAULT_MAX_EVENTS}")
         max_events = DEFAULT_MAX_EVENTS
     return {"retention_days": days, "max_events": max_events, "warnings": warnings}
 

@@ -42,7 +42,7 @@
 
 | 分级 | 用途 | 队列额度 | 执行端 | 工作区 | 临时目录 | 资源上限 |
 | --- | --- | --- | --- | --- | --- | --- |
-| `prod` | 生产 lane（默认） | `max_depth`（默认 26） | `env_tier` 为空或 `prod` | 原 lane 工作区，禁止位于回测根目录 | 沿用现状 | 无 Phase 1 新增上限 |
+| `prod` | 生产 lane（默认） | `max_depth`（默认 0=不限，硬上限 512） | `env_tier` 为空或 `prod` | 原 lane 工作区，禁止位于回测根目录 | 沿用现状 | 无 Phase 1 新增上限 |
 | `staging` | 预发布验证 | 与 prod 共用 lane 额度 | `env_tier=staging` | 独立 staging 工作区，禁止位于回测根目录 | 沿用现状 | 无 Phase 1 新增上限 |
 | `backtest` | 回测、基准、一次性验证 | 独立 `max_backtest_depth`（默认 4，硬上限 64） | 必须显式 `env_tier=backtest` | 必须在 `/work/backtest/<lane_id>/...` | `/tmp/lane-<lane_id>/` | 内存 1024MB、CPU 50%、磁盘 8192MB、运行 7200s（可按请求下调，不可上调） |
 
@@ -100,7 +100,7 @@
 ```
 -env-tier prod|staging|backtest   # 默认 $BRIDGE_ENV_TIER 或 prod
 -lane-id ID                       # backtest 必填；默认 $BRIDGE_LANE_ID
--max-backtest-depth 4             # 回测独立队列深度
+-max-backtest-depth 0             # 回测独立队列深度（0=不限；显式正数生效）
 ```
 
 `serve` 同样接受 `-max-backtest-depth`，并以 `envsep.PolicyFromEnv()` 构造策略。
@@ -109,11 +109,11 @@
 
 | 维度 | Phase 1 值 | 说明 |
 | --- | --- | --- |
-| 回测队列深度 | 默认 4，硬上限 64 | 与 prod `max_depth=26` 完全分开；`max-backtest-depth` 超过硬上限时 Open 会拒绝 |
-| 内存 | 1024MB/回测任务 | 低于常见 lane 的构建峰值，避免与 `sched` 的 `mem_profile` 争抢；`est_mb` 超限拒绝 |
-| CPU | 50% | 给同机 lane 留出余量 |
-| 磁盘 | 8192MB/回测任务 | 要求回测前预检可用空间 ≥20G（本 lane Gate0 已核 106G）；清理仍走既有低风险策略 |
-| 运行时长 | 7200s | 超时由执行端/调度侧终止，防止回测长期占用 |
+| 回测队列深度 | 默认 0=不限，显式正数才有界（硬上限 64） | 与 prod `max_depth=0`（硬上限 512）完全分开；只有显式超硬上限时 Open 才拒绝 |
+| 内存 | 默认 0=不限；显式正数（如 1024MB）才校验 | 不预设估算帽；需要回测预算时由调用方显式声明 |
+| CPU | 默认 0=不限；显式正数（如 50%）才校验 | 不预留给同机 lane 的固定比例 |
+| 磁盘 | 默认 0=不限；显式正数（如 8192MB）才校验 | Gate0 可用空间仍按外部真限（20G）检查 |
+| 运行时长 | 默认 0=不限；显式正数（如 7200s）才设超时 | 不预设固定运行时长帽；超时由显式策略/执行端失败信号处理 |
 | 临时目录 | `/tmp/lane-<lane_id>` | 与 Gate 隔离约定一致，便于按 lane 清理 |
 
 > 说明：Phase 1 只做“声明 + 校验 + 透传 + 队列/路由隔离”，不新增 cgroup/namespace 强制。执行端需要按 payload 中的 `max_*` 字段落实硬限制；未落实前，这些字段仍是调度侧的准入契约。

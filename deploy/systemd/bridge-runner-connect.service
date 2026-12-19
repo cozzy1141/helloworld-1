@@ -31,7 +31,6 @@ RestartSec=3
 # 不再写死 MemoryHigh/MemoryMax：执行端按宿主 MemAvailable 和自身 cgroup
 # 余量动态计算可再开的会话数（BRIDGE_SESSION_MEM_MB 开启），空闲时不浪费、
 # 紧张时自动收紧。调度器仍读 cgroup 的 high/max/working，没有硬顶时退回宿主口径。
-# CPU/任务数保留硬限，避免单个执行端拖垮宿主。
 Environment=BRIDGE_CHILD_HOME=/work/.home
 
 # 会话运行时预检：在 /opt/bridge/bridge.env 里声明本执行端承诺能跑的 agent，
@@ -39,8 +38,6 @@ Environment=BRIDGE_CHILD_HOME=/work/.home
 # 避免“健康但 start_session 必失败”的执行端继续吸走会话（2026-11-22 事故）。
 # 只做 exec 执行端时改成 -session=false，不写这个变量。
 MemoryAccounting=yes
-CPUQuota=180%
-TasksMax=512
 
 # ---- 沙箱加固（反向模式不需要网络入站，进一步收紧）----
 CapabilityBoundingSet=

@@ -87,7 +87,7 @@ the codeg UI.
 - No secrets in argv: acp-remote writes sensitive env to a remote 0600 file
   (`/tmp/.acp-env`) by default; bridge redacts its logs. `artifacts gc` removes
   stale env files left by abnormal exits.
-- Colab has only 2 session slots; do not fill them with trivial jobs.
+- Colab session slots are backend/lease-reported; check `bridge status` (0/unknown means no self-imposed cap) and do not fill reported slots with trivial jobs.
 - The Colab runtime is ephemeral. If the lease is stopped/expired, the user must
   start/renew it; the skill only uses an available runtime.
 - Remote `codeg-mcp` is unavailable; ACP host fs/terminal still work.

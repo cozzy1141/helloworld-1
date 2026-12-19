@@ -28,7 +28,7 @@ import (
 const (
 	defaultNoAltSuspendTTL   = 2 * time.Hour
 	defaultNoAltHeartbeat    = 60 * time.Second
-	defaultSuspendMaxSession = 16
+	defaultSuspendMaxSession = 0
 )
 
 func envOff(v string) bool {

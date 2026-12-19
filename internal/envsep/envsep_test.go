@@ -115,17 +115,19 @@ func TestLimitsFor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.MaxMemMB != 1024 || got.MaxCPUPct != 50 || got.MaxDiskMB != 8192 || got.MaxRuntimeS != 7200 {
-		t.Fatalf("default backtest limits = %+v", got)
+	if got.MaxMemMB != 0 || got.MaxCPUPct != 0 || got.MaxDiskMB != 0 || got.MaxRuntimeS != 0 {
+		t.Fatalf("default backtest limits should be unlimited: %+v", got)
 	}
 	got, err = p.LimitsFor(TierBacktest, Limits{MaxMemMB: 512, MaxCPUPct: 25, MaxDiskMB: 1024, MaxRuntimeS: 60})
 	if err != nil || got.MaxMemMB != 512 || got.MaxCPUPct != 25 || got.MaxDiskMB != 1024 || got.MaxRuntimeS != 60 {
 		t.Fatalf("custom backtest limits = %+v, %v", got, err)
 	}
-	if _, err := p.LimitsFor(TierBacktest, Limits{MaxMemMB: 2048}); !errors.Is(err, ErrLimitExceeded) {
+	// 显式设置的帽仍生效；默认不限时仅拒绝负值。
+	capPol := Policy{BacktestMaxMemMB: 1024, BacktestMaxCPUPct: 50, BacktestMaxDiskMB: 8192, BacktestMaxRuntimeS: 7200}.Normalize()
+	if _, err := capPol.LimitsFor(TierBacktest, Limits{MaxMemMB: 2048}); !errors.Is(err, ErrLimitExceeded) {
 		t.Fatalf("over-cap mem err=%v", err)
 	}
-	if _, err := p.LimitsFor(TierBacktest, Limits{MaxCPUPct: 75}); !errors.Is(err, ErrLimitExceeded) {
+	if _, err := capPol.LimitsFor(TierBacktest, Limits{MaxCPUPct: 75}); !errors.Is(err, ErrLimitExceeded) {
 		t.Fatalf("over-cap cpu err=%v", err)
 	}
 	if _, err := p.LimitsFor(TierBacktest, Limits{MaxMemMB: -1}); !errors.Is(err, ErrLimitExceeded) {

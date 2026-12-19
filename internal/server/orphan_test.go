@@ -522,7 +522,7 @@ func TestOrphanScanDefaults(t *testing.T) {
 	if !srv.cfg.OrphanScanDryRun {
 		t.Fatal("默认应为 dry-run（首发只记日志不杀）")
 	}
-	if srv.cfg.OrphanScanMaxKills != defaultOrphanMaxKills {
-		t.Fatalf("默认 MaxKills 应为 %d，实际 %d", defaultOrphanMaxKills, srv.cfg.OrphanScanMaxKills)
+	if srv.cfg.OrphanScanMaxKills != 0 {
+		t.Fatalf("默认 MaxKills 应为 0(不限)，实际 %d", srv.cfg.OrphanScanMaxKills)
 	}
 }

@@ -252,14 +252,34 @@ class ProviderStatusRetentionTests(unittest.TestCase):
         self.assertEqual(summary["backends_pruned"], 0)
         self.assertEqual(len(read_json(path)["backends"]), 2)
 
+    def test_default_is_unlimited_events_and_explicit_cap_works(self):
+        # B 类自设帽禁用：默认保留全部事件（600 条不丢）；显式正数才裁剪。
+        path = os.path.join(self.root, "bridge.json")
+        write_json(path, {"events": [{"ts": NOW - 1, "i": i} for i in range(600)]})
+        cfg = PSR.resolve_config("14", None, env={})
+        self.assertEqual(cfg["max_events"], 0)
+        summary = PSR.run([self.root], cfg, apply=True, settle_seconds=0,
+                          now=NOW, out=lambda _line: None)
+        self.assertEqual(summary["events_pruned"], 0)
+        self.assertEqual(len(read_json(path)["events"]), 600)
+        cfg_cap = PSR.resolve_config("14", "10", env={})
+        self.assertEqual(cfg_cap["max_events"], 10)
+        large = PSR.resolve_config("14", "1000001", env={})
+        self.assertEqual(large["max_events"], 1000001)
+        self.assertEqual(large["warnings"], [])
+        summary2 = PSR.run([self.root], cfg_cap, apply=True, settle_seconds=0,
+                           now=NOW, out=lambda _line: None)
+        self.assertEqual(summary2["events_pruned"], 590)
+        self.assertEqual(len(read_json(path)["events"]), 10)
+
     def test_config_fallbacks_and_default_roots(self):
         cfg = PSR.resolve_config("nope", "-1", env={})
         self.assertEqual(cfg["retention_days"], PSR.DEFAULT_RETENTION_DAYS)
-        self.assertEqual(cfg["max_events"], PSR.DEFAULT_MAX_EVENTS)
+        self.assertEqual(cfg["max_events"], 0)
         self.assertEqual(len(cfg["warnings"]), 2)
         cfg2 = PSR.resolve_config("0", "99999999", env={})
         self.assertEqual(cfg2["retention_days"], PSR.DEFAULT_RETENTION_DAYS)
-        self.assertEqual(cfg2["max_events"], PSR.DEFAULT_MAX_EVENTS)
+        self.assertEqual(cfg2["max_events"], 99999999)
         roots = PSR.default_roots({"BRIDGE_PROVIDER_STATUS_DIR": "/x",
                                    "COLAB_LAB_PROVIDER_STATUS_DIR": "/y"})
         self.assertEqual(roots, ["/x"])

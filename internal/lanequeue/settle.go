@@ -39,8 +39,8 @@ const (
 	// DefaultSettleTailBytes bounds transcript reads; settlement only needs
 	// the tail of one turn.
 	DefaultSettleTailBytes = 256 * 1024
-	// DefaultSettleMaxTickets bounds per-tick settlement work.
-	DefaultSettleMaxTickets = 64
+	// DefaultSettleMaxTickets: 0 = unlimited per-tick settlement work.
+	DefaultSettleMaxTickets = 0
 	// settleTranscriptIndexTTL bounds how often the recursive transcript
 	// index is rebuilt.
 	settleTranscriptIndexTTL = 30 * time.Second
@@ -167,6 +167,7 @@ func (st *Settler) Run(ctx context.Context) (SettleResult, error) {
 	if limit <= 0 {
 		limit = DefaultSettleMaxTickets
 	}
+	// limit <= 0 asks Store.List for all dispatched tickets.
 	tickets, err := st.store.List(ctx, StateDispatched, limit)
 	if err != nil {
 		return SettleResult{}, err

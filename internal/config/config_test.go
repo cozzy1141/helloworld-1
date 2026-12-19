@@ -21,8 +21,8 @@ func TestLoadDefaults(t *testing.T) {
 	if c.RelayListen != DefaultRelayListen {
 		t.Errorf("RelayListen=%q，应为默认 %q", c.RelayListen, DefaultRelayListen)
 	}
-	if c.SessionMemSafety != DefaultSessionMemSafety || c.SessionMin != 1 ||
-		c.SessionMaxCeiling != 256 || c.SessionMemWarmup != 30*time.Second {
+	if c.SessionMemSafety != DefaultSessionMemSafety || c.SessionMin != 0 ||
+		c.SessionMaxCeiling != 0 || c.SessionMemWarmup != 30*time.Second {
 		t.Errorf("默认值漂移: %+v", c)
 	}
 	if c.TokenSet {
@@ -66,7 +66,7 @@ func TestLoadInvalidFailClosed(t *testing.T) {
 		{"非法浮点", map[string]string{EnvSessionMemSafety: "高"}},
 		{"内存为负", map[string]string{EnvSessionMemMB: "-1"}},
 		{"放大系数小于1", map[string]string{EnvSessionMemSafety: "0.5"}},
-		{"会话下限为0", map[string]string{EnvSessionMin: "0"}},
+		{"会话下限为负", map[string]string{EnvSessionMin: "-1"}},
 		{"relay绑公网", map[string]string{EnvRelayListen: "0.0.0.0:18880"}},
 		{"relay端口越界", map[string]string{EnvRelayListen: "127.0.0.1:99999"}},
 		{"relay不是host:port", map[string]string{EnvRelayListen: "127.0.0.1"}},

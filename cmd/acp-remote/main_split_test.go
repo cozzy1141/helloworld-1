@@ -71,7 +71,7 @@ func TestParseAcpFlags(t *testing.T) {
 	if !f.syncIfMissing || !f.envFile || !f.ensure || !f.pathRewrite || !f.mcpTunnel {
 		t.Fatal("sync-if-missing/env-file/ensure/path-rewrite/mcp-tunnel 默认应为 true")
 	}
-	if f.syncMaxMB != 64 || f.mcpURL != "wss://colab.uglycat.cc/v1/mcp" {
+	if f.syncMaxMB != 0 || f.mcpURL != "wss://colab.uglycat.cc/v1/mcp" {
 		t.Fatalf("syncMaxMB/mcpURL = %d/%q", f.syncMaxMB, f.mcpURL)
 	}
 }
@@ -196,7 +196,7 @@ func TestLoadAcpConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg2.trace == "" || cfg2.agent != "pi" || cfg2.estMB <= 0 {
+	if cfg2.trace == "" || cfg2.agent != "pi" || cfg2.estMB != 0 {
 		t.Fatalf("trace/agent/estMB = %q/%q/%d", cfg2.trace, cfg2.agent, cfg2.estMB)
 	}
 	if _, err := loadAcpConfig(&acpFlags{cfgPath: filepath.Join(home, "no-such.json")}); err == nil {
@@ -722,9 +722,14 @@ func TestAgentFromAdapterQoder(t *testing.T) {
 			t.Fatalf("agentFromAdapter(%q) = %q, want %q", c.path, got, c.want)
 		}
 	}
-	// 映射链收尾：qoder 键在默认策略里是 410，不是 pi 的 200。
-	if got := sched.DefaultPolicy().RemoteCost("qoder"); got != 410 {
-		t.Fatalf("RemoteCost(qoder) = %d, want 410", got)
+	// 默认不再预置发明成本；显式配置 qoder 键时才返回其预算。
+	if got := sched.DefaultPolicy().RemoteCost("qoder"); got != 0 {
+		t.Fatalf("default RemoteCost(qoder) = %d, want 0 (no preset estimate)", got)
+	}
+	p := sched.DefaultPolicy()
+	p.Remote.EstMB = map[string]int64{"qoder": 410}
+	if got := p.RemoteCost("qoder"); got != 410 {
+		t.Fatalf("configured RemoteCost(qoder) = %d, want 410", got)
 	}
 }
 
@@ -746,11 +751,17 @@ func TestAgentFromAdapterCodex(t *testing.T) {
 		}
 	}
 	p := sched.DefaultPolicy()
+	if got := p.RemoteCost(agentFromAdapter("/work/codexacp/node_modules/@agentclientprotocol/codex-acp/dist/index.js")); got != 0 {
+		t.Fatalf("default codex adapter RemoteCost = %d, want 0 (no preset estimate)", got)
+	}
+	p.Remote.EstMB = map[string]int64{"codex": 120}
+	p.Local.AgentCostMB = map[string]int64{"codex": 64}
+	p.Local.AdapterCostMB = map[string]int64{"codex": 120}
 	if got := p.RemoteCost(agentFromAdapter("/work/codexacp/node_modules/@agentclientprotocol/codex-acp/dist/index.js")); got != 120 {
-		t.Fatalf("codex adapter 的 RemoteCost = %d, want 120", got)
+		t.Fatalf("configured codex adapter RemoteCost = %d, want 120", got)
 	}
 	if got := p.LocalCost("codex") + p.AdapterCost("codex"); got != 184 {
-		t.Fatalf("codex 内存预算 = %d, want 184", got)
+		t.Fatalf("configured codex 内存预算 = %d, want 184", got)
 	}
 }
 

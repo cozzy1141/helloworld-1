@@ -31,15 +31,17 @@ const (
 	MaxPayloadRefBytes = 512
 	// MaxMetadataBytes bounds metadata_json (small structured fields only).
 	MaxMetadataBytes = 16384
-	// DefaultPollLimit / MaxPollLimit match the mailbox poll API contract.
-	DefaultPollLimit = 20
-	MaxPollLimit     = 50
+	// DefaultPollLimit / MaxPollLimit: 0 means unlimited. Explicit positive
+	// poll limits are honoured; there is no self-imposed default or ceiling.
+	DefaultPollLimit = 0
+	MaxPollLimit     = 0
 	// DefaultMaxAttempts is the delivery retry cap before dead-lettering.
-	DefaultMaxAttempts = 5
-	// DefaultRatePerMinute is the per-sender send quota from the design.
-	DefaultRatePerMinute = 30
+	// 0 means unlimited; explicit positive values still dead-letter at the cap.
+	DefaultMaxAttempts = 0
+	// DefaultRatePerMinute is the per-sender send quota. 0 means unlimited.
+	DefaultRatePerMinute = 0
 	// DefaultMaxPendingPerLane bounds unacked direct deliveries per lane.
-	DefaultMaxPendingPerLane = 256
+	DefaultMaxPendingPerLane = 0
 )
 
 // Message kinds. Handoff is a first-class package kind (see HandoffPackage).
@@ -148,17 +150,13 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
-	if opts.MaxAttempts <= 0 {
-		opts.MaxAttempts = DefaultMaxAttempts
+	if opts.MaxAttempts < 0 {
+		opts.MaxAttempts = 0
 	}
-	if opts.RatePerMinute == 0 {
-		opts.RatePerMinute = DefaultRatePerMinute
-	} else if opts.RatePerMinute < 0 {
+	if opts.RatePerMinute < 0 {
 		opts.RatePerMinute = 0
 	}
-	if opts.MaxPendingPerLane == 0 {
-		opts.MaxPendingPerLane = DefaultMaxPendingPerLane
-	} else if opts.MaxPendingPerLane < 0 {
+	if opts.MaxPendingPerLane < 0 {
 		opts.MaxPendingPerLane = 0
 	}
 	owns := false

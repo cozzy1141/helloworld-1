@@ -300,8 +300,8 @@ func TestLoadKaggleBudget(t *testing.T) {
 		t.Fatalf("budget parse: %+v", b)
 	}
 	a := b.Accounts[0]
-	if a.Used != 3 || a.Cap != defaultKaggleBudgetCap || a.Remaining != defaultKaggleBudgetCap-3 {
-		t.Fatalf("budget account: %+v", a)
+	if a.Used != 3 || a.Cap != 0 || a.Remaining != 0 {
+		t.Fatalf("budget account should expose observed used without invented cap: %+v", a)
 	}
 	if got := loadKaggleBudget(filepath.Join(dir, "nope.json")); got.State != SentinelMissing {
 		t.Fatalf("missing budget state = %q", got.State)

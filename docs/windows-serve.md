@@ -59,9 +59,10 @@ Content-Type: application/json
 {"ok":true,"name":"win-desk-1","token":"...",
  "register_path":"/v1/tunnel/register-windows",
  "connect_url":"wss://...","server":"https://...","relay_host":"...",
- "max_concurrent":4,"agents":["pi"]}
+ "max_concurrent":0,"agents":["pi"]}
 ```
 
+- `max_concurrent` 由注册码/策略显式给出，`0` 表示不设自设并发上限；安装器不再回落固定值。
 - `profile=windows` 已被注册码存储接受（`enroll.ProfileWindows`），并且在
   `provider` 留空时自动回落 `provider=windows`：dash 生成的策略与命令都走
   `/v1/tunnel/register-windows`（见 §10）。roots 缺省为 `C:\work`、
@@ -136,8 +137,8 @@ dash 命令与上面的手写形式都显式传公开仓 `stickland1101/bridge-r
 ### 4.1 容量：不写死 2 条会话
 
 `serve` 的会话上限是动态的（`internal/server/capacity.go`）：用宿主/容器可用
-内存、实测每条会话 RSS、512MB reserve 与 1.3 safety 计算，`-max-sessions`
-只是关闭动态容量时的回退值，不是“这台机器只有 2 槽”。Windows 没有 `/proc`，
+内存、实测每条会话 RSS、显式 reserve 与 safety 计算（默认 0 / 1.0，不预设帽），
+`-max-sessions` 只是关闭动态容量时的回退值，不是“这台机器只有 2 槽”。Windows 没有 `/proc`，
 本 lane 用 `GetProcessMemoryInfo`（psapi）按进程树测 working set，所以容量
 预算在原生 Windows 上也有真实数字；读不到时才回退到声明值。
 
@@ -145,8 +146,8 @@ dash 命令与上面的手写形式都显式传公开仓 `stickland1101/bridge-r
 
 | 参数 | 默认 | 作用 |
 | --- | --- | --- |
-| `-MaxJobs` | CPU 核数（2..64） | 一次性任务并发，不是会话槽位 |
-| `-MaxConcurrent` | 注册码返回的值 | 仅作 `-max-sessions` 回退值 |
+| `-MaxJobs` | `0`（不限） | 一次性任务并发，不是会话槽位；显式正数才设限 |
+| `-MaxConcurrent` | 注册码返回的值 | 仅作 `-max-sessions` 回退值；缺省/0 不限 |
 | `-SessionMemMB` | 2048 | 每条会话的声明内存预算；`0` 关闭动态容量 |
 | `-SessionMemReserveMB` | 1024 | 留给系统/其他进程的内存 |
 | `-GitBrokerBase` | `<Server>/v1/cred/v1/git/git/github/` | git insteadOf 的 broker 前缀 |

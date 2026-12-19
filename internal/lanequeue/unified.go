@@ -178,8 +178,8 @@ func UnifiedViewFromStore(ctx context.Context, store *bridgedb.Store, limit, max
 	if err != nil {
 		return nil, err
 	}
-	if maxDepth <= 0 {
-		maxDepth = DefaultMaxDepth
+	if maxDepth < 0 {
+		maxDepth = 0
 	}
 	v := &View{
 		Path:        store.Path(),

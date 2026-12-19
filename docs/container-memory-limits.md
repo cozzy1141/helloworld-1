@@ -1,39 +1,39 @@
 # 容器内存护栏与内存指标（第二部署）
 
 > 范围：第二次部署的 cgroup 内存限额与 `/metrics` 内存暴露。
-> 本改动只进代码与部署配置，不执行部署/重启；GOMEMLIMIT 默认值见
-> `reports/container-memory-impl-20261216.md` 与 `internal/memtune`。
+> 本改动只进代码与部署配置，不执行部署/重启；不再预设 GOMEMLIMIT/GOGC 或
+> 容器/systemd 自设硬限，只有部署显式设置 env/覆盖变量才生效。
 
 ## 1. cgroup 内存限额
 
 ### 1.1 控制面 compose（`deploy/docker/compose.control.yml`）
 
-每个常驻 service 都通过 Compose 插值变量暴露 `mem_limit`，不填时使用表中默认值。
+每个常驻 service 都通过 Compose 插值变量暴露 `mem_limit`，不填时默认 `0`（不设硬顶）；只有显式正数才形成 cgroup 内存边界。
 变量要放在 `--env-file` 指定的文件、`deploy/docker/.env` 或 shell 环境里；Compose
 插值不会读取容器内的环境文件。
 
 | service | 默认 `mem_limit` | 覆盖变量 |
 |---|---|---|
-| `relay` | `512m` | `BRIDGE_RELAY_MEM_LIMIT` |
-| `a2a-server` | `1g` | `BRIDGE_A2A_MEM_LIMIT` |
-| `dash` | `512m` | `BRIDGE_DASH_MEM_LIMIT` |
-| `dash-tasks` | `384m` | `BRIDGE_DASH_TASKS_MEM_LIMIT` |
-| `mcp-relay` | `2g` | `BRIDGE_MCP_RELAY_MEM_LIMIT` |
-| `mcp-bridge` | `128m` | `BRIDGE_MCP_BRIDGE_MEM_LIMIT` |
-| `transcript-sync` | `256m` | `BRIDGE_TRANSCRIPT_SYNC_MEM_LIMIT` |
-| `ui-proxy` | `128m` | `BRIDGE_UI_PROXY_MEM_LIMIT` |
-| `cred-broker` | `256m` | `BRIDGE_CRED_BROKER_MEM_LIMIT` |
-| `cred-lease` | `128m` | `BRIDGE_CRED_LEASE_MEM_LIMIT` |
-| `executor-link` | `128m` | `BRIDGE_EXECUTOR_LINK_MEM_LIMIT` |
-| `laneq-owner` | `256m` | `BRIDGE_LANE_OWNER_MEM_LIMIT` |
+| `relay` | `0`（不限） | `BRIDGE_RELAY_MEM_LIMIT` |
+| `a2a-server` | `0`（不限） | `BRIDGE_A2A_MEM_LIMIT` |
+| `dash` | `0`（不限） | `BRIDGE_DASH_MEM_LIMIT` |
+| `dash-tasks` | `0`（不限） | `BRIDGE_DASH_TASKS_MEM_LIMIT` |
+| `mcp-relay` | `0`（不限） | `BRIDGE_MCP_RELAY_MEM_LIMIT` |
+| `mcp-bridge` | `0`（不限） | `BRIDGE_MCP_BRIDGE_MEM_LIMIT` |
+| `transcript-sync` | `0`（不限） | `BRIDGE_TRANSCRIPT_SYNC_MEM_LIMIT` |
+| `ui-proxy` | `0`（不限） | `BRIDGE_UI_PROXY_MEM_LIMIT` |
+| `cred-broker` | `0`（不限） | `BRIDGE_CRED_BROKER_MEM_LIMIT` |
+| `cred-lease` | `0`（不限） | `BRIDGE_CRED_LEASE_MEM_LIMIT` |
+| `executor-link` | `0`（不限） | `BRIDGE_EXECUTOR_LINK_MEM_LIMIT` |
+| `laneq-owner` | `0`（不限） | `BRIDGE_LANE_OWNER_MEM_LIMIT` |
 
-这些是单容器硬顶（Docker `--memory` -> cgroup `memory.max`），用于防止单个
-service 失控拖垮控制面；不是内存节省声明。`mcp-relay` 会 spawn `codeg-mcp`
-子进程，默认给到 `2g`，连接上限仍由 `CODEG_MCP_RELAY_MAX_CONN` 控制。
+默认不预置单容器内存硬顶，也不预置 `pids_limit`；需要真实边界时用对应覆盖变量
+显式设正数。内存/进程压力由实测指标与失败退避处理；连接上限由显式
+`CODEG_MCP_RELAY_MAX_CONN` 控制（默认 0=不限）。
 
 ### 1.2 独立 relay compose（`deploy/docker/compose.relay.yml`）
 
-`relay` service 默认 `mem_limit: 512m`，同样由 `BRIDGE_RELAY_MEM_LIMIT` 覆盖
+`relay` service 默认 `mem_limit: 0`（不限），同样由 `BRIDGE_RELAY_MEM_LIMIT` 显式覆盖
 （放 `.env` 或 shell，不要写进只作为 `env_file` 的 `relay.env`）。Caddy 服务
 不设内存硬顶，避免 TLS 终止层被误杀。
 
@@ -47,25 +47,21 @@ service 失控拖垮控制面；不是内存节省声明。`mcp-relay` 会 spawn
 
 ### 1.4 systemd unit
 
-- `deploy/systemd/bridge-relay.service`：`MemoryAccounting=yes`、
-  `MemoryHigh=384M`、`MemoryMax=512M`。
-- `deploy/systemd/bridge-dash.service`：`MemoryAccounting=yes`、
-  `MemoryHigh=256M`、`MemoryMax=384M`。
-- `deploy/systemd/bridge-laneq-sink.service` 与
-  `deploy/systemd/bridge-laneq-owner.service`：`MemoryAccounting=yes`、
-  `MemoryHigh=128M`、`MemoryMax=256M`（常驻 loopback shadow 记账与 serve 循环）。
-- `bridge-runner-connect.service` 保持不写死（执行端动态容量，见 README 与
-  `docs/docker-deploy.md` §3.3）；需要硬边界时用 `systemctl edit bridge-runner`
-  写 drop-in。
+- `deploy/systemd/bridge-relay.service`、`bridge-dash.service`、
+  `bridge-laneq-sink.service`、`bridge-laneq-owner.service`：
+  仅 `MemoryAccounting=yes` 做记账/遥测，不预置 `MemoryHigh`/`MemoryMax` 自设硬限。
+- `bridge-runner-connect.service` 同样不写死（执行端动态容量，见 README 与
+  `docs/docker-deploy.md` §3.3）。
 
-`MemoryHigh` 是节流阈值，`MemoryMax` 才是硬顶；两者都可在运行期用 systemd
-drop-in 覆盖，不需要改仓内 unit。
+需要真实硬边界时，用 `systemctl edit <unit>` 写 drop-in 显式设置
+`MemoryHigh`/`MemoryMax`，不需要改仓内 unit。
 
 ### 1.5 旧 docker run 脚本（`deploy/docker/run-control-docker.sh`）
 
 `bridge-relay` 与 `bridge-dash` 容器分别加
-`--memory "${BRIDGE_RELAY_MEM_LIMIT:-512m}"` /
-`--memory "${BRIDGE_DASH_MEM_LIMIT:-512m}"`，与 compose/systemd 默认口径一致。
+`--memory "${BRIDGE_RELAY_MEM_LIMIT:-0}"` /
+`--memory "${BRIDGE_DASH_MEM_LIMIT:-0}"`（默认 0=不限），也不再带 `--pids-limit`
+自设进程帽，与 compose/systemd 默认口径一致；显式正数覆盖才设边界。
 
 ## 2. 内存指标暴露
 
@@ -107,7 +103,7 @@ drop-in 覆盖，不需要改仓内 unit。
     "sys_bytes": 8000000,
     "next_gc_bytes": 4194304,
     "num_gc": 3,
-    "gomemlimit_bytes": 67108864,
+    "gomemlimit_bytes": 0,
     "gogc_percent": 75,
     "cgroup_readable": true,
     "cgroup_current_mb": 12,

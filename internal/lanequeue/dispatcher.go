@@ -652,7 +652,7 @@ func (e *Engine) maxBatch() int {
 	if e.MaxBatch > 0 {
 		return e.MaxBatch
 	}
-	return 64
+	return 0 // 0 = unlimited; admission is bounded by measured capacity/slots
 }
 
 func (e *Engine) refillRate() time.Duration {
@@ -774,7 +774,8 @@ func (e *Engine) tick(ctx context.Context, requireTrigger bool) (TickResult, err
 	seen := map[string]bool{}
 	blockedTiers := map[string]bool{}
 	cursor := 0
-	for attempted := 0; attempted < e.maxBatch(); attempted++ {
+	maxBatch := e.maxBatch()
+	for attempted := 0; maxBatch <= 0 || attempted < maxBatch; attempted++ {
 		if ctx.Err() != nil {
 			break
 		}

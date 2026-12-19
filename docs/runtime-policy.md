@@ -35,13 +35,13 @@
   "token_file": "~/.config/bridge/colab.token",
   "lease_file": "~/.config/bridge/colab-lease.json",
   "roots": ["/work", "/tmp", "/content"],
-  "sessions": { "max": 2, "idle": "45m" },
+  "sessions": { "max": 0, "idle": "45m" },
   "path_map": { "/home/collin": "/work" },
   "priority": 50,
-  "max_concurrent": 2,
+  "max_concurrent": 0,
   "agents": ["pi"],
   "listen": { "backend": 19002, "relay": 18881 },
-  "sched": { "reserve_slots": -1 }
+  "sched": { "reserve_slots": 0 }
 }
 ```
 

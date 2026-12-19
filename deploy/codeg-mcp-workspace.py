@@ -39,7 +39,6 @@ import sys
 import tempfile
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 
 MCP_BIN = os.environ.get("CODEG_MCP_BIN", "/usr/local/bin/codeg-mcp")
 CONFIG = os.environ.get("CODEG_BRIDGE_CONFIG",
@@ -1125,7 +1124,6 @@ class Proxy:
         self.pending = {}
         self.pending_lock = threading.Lock()
         self.init_ids = set()
-        self.pool = ThreadPoolExecutor(max_workers=4)
         # The native codeg-mcp child is optional: workspace_* and
         # lane_notify are implemented here.  A dead child (missing
         # delegation socket, binary crash, ...) must degrade only the
@@ -1358,6 +1356,12 @@ class Proxy:
         res = handle_workspace_tool(name, args)
         self.emit({"jsonrpc": "2.0", "id": mid, "result": res})
 
+    def submit_tool_call(self, mid, name, args):
+        # 每次调用独立非 daemon 线程：不设自设并发帽，stdio 结束时等待已接
+        # 工具调用回复（SIGTERM 仍由退出路径 os._exit 立即回收）。
+        threading.Thread(target=self.handle_tool,
+                         args=(mid, name, args), daemon=False).start()
+
     def initialize_response(self, mid, msg):
         """Answer initialize locally so the MCP server is usable even
         when the native child is gone; the child still gets the same
@@ -1415,9 +1419,9 @@ class Proxy:
                 if name in WORKSPACE_NAMES or name in RETIRED_WORKSPACE_TOOLS:
                     # Retired names are answered locally with a retired
                     # error instead of being forwarded to codeg-mcp.
-                    # 放到线程池：慢命令不阻塞 MCP 心跳/其他 read。
-                    self.pool.submit(self.handle_tool, mid, name,
-                                     params.get("arguments") or {})
+                    # 独立线程：慢命令不阻塞 MCP 心跳/其他 read。
+                    self.submit_tool_call(mid, name,
+                                          params.get("arguments") or {})
                     continue
                 gate = broker_unavailable(
                     name, getattr(self, "broker_socket", ""),

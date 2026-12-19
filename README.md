@@ -97,7 +97,7 @@ BRIDGE_TOKEN=... ./bridge serve -connect wss://relay.example.com:18880/v1/tunnel
 
 # 3) backends.json 里把 url 指向 relay 的后端端口，其余字段不变
 { "name": "agent", "url": "http://127.0.0.1:19001", "token_file": "...",
-  "priority": 90, "session": true, "exec": true, "max_concurrent": 4 }
+  "priority": 90, "session": true, "exec": true, "max_concurrent": 0 }
 ```
 
 关键性质：
@@ -270,7 +270,8 @@ bridge artifacts gc -backend colab -ttl 168h
 
 新 Colab runtime 的 `/work/<cwd>` 可能不存在；`acp-remote -sync-if-missing`
 （默认开）会先把本地工作区用带 Content-Length 的 tar 推上去，再启动会话。
-显式同步用 `-sync push|pull|both`，大目录受 `-sync-max-mb` 限制。
+显式同步用 `-sync push|pull|both`，默认 `-sync-max-mb 0` 不设目录大小帽；
+只有显式正数才限制 push 体积。
 
 任务生命周期写入 `~/.local/state/bridge/tasks.jsonl`（0600，8MB 轮转，
 `BRIDGE_TASKS` 可覆盖）。每条记录按 `trace` 合并 start/end，包含落点、EstMB、
@@ -326,9 +327,9 @@ chmod 0600（旧执行端 tar 解包会落成 0644），异常退出由 `artifac
 
 ```ini
 MemoryAccounting=yes
-CPUQuota=180%
-TasksMax=512
 ```
+
+不再预置 `CPUQuota`/`TasksMax` 自设硬限；需要真实资源边界时由宿主/部署显式配置。
 
 执行端先给宿主 `MemAvailable` 扣掉 reserve，再与自身 cgroup 余量取小，然后按**实测**
 每会话占用（`/proc/<pid>/statm` 按进程组求和，含子孙）计算：
@@ -339,19 +340,20 @@ TasksMax=512
 
 实测单会话占用 = 成熟会话占用内存 / 成熟会话数，**不乘 safety**；`safety` 只在
 一个成熟样本都没有时放大 `BRIDGE_SESSION_MEM_MB` 声明值。`-1` 是 OOM 安全余量。
-刚启动、还没到 `BRIDGE_SESSION_MEM_WARMUP` 的会话不纳入均值；`BRIDGE_SESSION_MAX_CEILING`（默认 256，-1 关闭）是防公式
-失控的绝对上限。动态模式不再用 `-max-sessions` 当硬顶（否则写了 6 就永远用不到空闲
-内存），它只在关闭动态容量时作为固定上限，或内存水位读不到时回退。内存紧张时先收紧到
-在用会话数（不杀已有会话），余量恢复后再放行。
+刚启动、还没到 `BRIDGE_SESSION_MEM_WARMUP` 的会话不纳入均值；`BRIDGE_SESSION_MAX_CEILING`
+默认 0=不额外封顶。动态模式不再用 `-max-sessions` 当硬顶（写正数才是显式上限）；
+默认不预设任何固定/动态会话帽，只有显式配置 `BRIDGE_SESSION_MEM_MB` 正数才启用按实测
+内存折算。内存紧张时先收紧到在用会话数（不杀已有会话），余量恢复后再放行；真实 OOM/
+连续失败由退避/降级处理。
 
 ```ini
-BRIDGE_MAX_SESSIONS=64          # 固定模式上限 / 动态模式的回退展示值
-BRIDGE_SESSION_MEM_MB=300       # 无成熟实测样本时的单会话预算；0 = 关闭动态容量
-BRIDGE_SESSION_MEM_RESERVE_MB=512
-BRIDGE_SESSION_MEM_SAFETY=1.3
+BRIDGE_MAX_SESSIONS=0           # 0=不限，不设固定会话帽
+BRIDGE_SESSION_MEM_MB=0         # 0=关闭动态容量；显式正数才用声明值作冷启动预算
+BRIDGE_SESSION_MEM_RESERVE_MB=0
+BRIDGE_SESSION_MEM_SAFETY=1.0
 BRIDGE_SESSION_MEM_WARMUP=30s
-BRIDGE_SESSION_MAX_CEILING=256
-BRIDGE_SESSION_MIN=1
+BRIDGE_SESSION_MAX_CEILING=0    # 0=不额外封顶
+BRIDGE_SESSION_MIN=0            # 0=不设下限
 BRIDGE_SESSION_CAPACITY_REFRESH=5s
 ```
 
@@ -381,7 +383,7 @@ free_sessions`。旧执行端不报这些字段时，路由自动退回槽位口
 
 **连接是附件，进程才是会话。** `-session-detach-grace 90s`（默认）打开可恢复会话：客户端断开后进程保活，输出进**按字节封顶**的环，重连按 seq 续传、按 stdin 字节偏移补发输入——不丢、不重。协议 2 的客户端显式确认输出，环只淘汰已确认的帧，环满就暂停读管道（背压回子进程），所以"无损"和"有界"同时成立。shim 被终止时主动通知执行端立即回收，不等宽限期。宽限期过完进程还活着就**冻结**（SIGSTOP）而不是杀掉，再保活 `-session-suspend-ttl`（默认 2h）等重连：冻结期间不占会话槽位，新会话照样能开；超过 TTL 才 TERM→KILL。客户端重连预算（`BRIDGE_RESUME_MAX_WAIT_S`）默认直接取执行端上报的 `grace + suspend_ttl`（当前 90s + 2h），可在不超过该窗口的前提下显式调小；不会在注定失败之后还傻等，也不会在执行端还冻着会话时先放弃。
 
-**容量可以按实测内存折算。** 设 `-session-mem-mb 300`（或 `BRIDGE_SESSION_MEM_MB`）后，执行端按 `/proc` 实测每个会话进程组的 RSS（含子孙进程），结合宿主 MemAvailable 与自身 cgroup 余量算上限：`上限 = 在跑会话数 + 余量/(实测单会话占用) - 1`（实测均值不乘 safety；-1 是安全余量，最后一个会话一加载就顶满内存是 OOM 的典型触发点）。刚启动不足 `-session-mem-warmup`（默认 30s）的会话不纳入均值，一个成熟样本都没有时才退回 `声明值×safety`；`-session-max-ceiling`（默认 256，-1 关闭）是防公式失控的绝对上限。动态模式不再拿 `-max-sessions` 当硬顶，它只在关闭动态容量或读不到内存水位时兜底。`/v1/health` 的 `capacity_reason` 把整条算式写出来。
+**容量可以按实测内存折算，但默认不预设会话帽。** 默认 `-max-sessions 0`（不限）且 `-session-mem-mb 0`（关闭动态容量）。显式设 `-session-mem-mb <正数>`（或 `BRIDGE_SESSION_MEM_MB`）后，执行端按 `/proc` 实测每个会话进程组的 RSS（含子孙进程），结合宿主 MemAvailable 与自身 cgroup 余量算上限：`上限 = 在跑会话数 + 余量/(实测单会话占用) - 1`（实测均值不乘 safety；-1 是安全余量，最后一个会话一加载就顶满内存是 OOM 的典型触发点）。刚启动不足 `-session-mem-warmup`（默认 30s）的会话不纳入均值，一个成熟样本都没有时才退回 `声明值×safety`；`-session-max-ceiling` 默认 0=不额外封顶。`/v1/health` 的 `capacity_reason` 把整条算式写出来。
 
 **放置是硬约束，不是偏好。** 面板里把会话卡片拖到某个后端（或"本地"），规则写进 `~/.config/bridge/placement.json`；shim 下次接续该会话时按规则选路：钉到 `local` 就绝不分流，钉到某个执行端就只去那里，它离线时**宁可失败也不悄悄换地方跑**。规则按 pi 会话 id 优先、工作目录兜底。边界很清楚：它决定"下一次在哪跑"，不迁移正在运行的进程（进程状态搬不走）。
 
@@ -551,7 +553,7 @@ sudo bash install.sh --token <至少24字符的HMAC密钥> \
 ```bash
 export BRIDGE_TOKEN=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
 ./bridge serve -connect wss://relay.example.com:18880/v1/tunnel/register \
-  -name agent -roots /work,/tmp -max-jobs 4 -timeout 20m -max-output 8388608
+  -name agent -roots /work,/tmp -max-jobs 0 -timeout 20m -max-output 8388608
 ```
 
 服务管理：`systemctl {status|restart|stop} bridge-runner`，日志 `journalctl -u bridge-runner -f`。
@@ -562,10 +564,10 @@ export BRIDGE_TOKEN=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
 {
   "backends": [
     { "name": "agent", "url": "http://127.0.0.1:19001", "token_file": "~/.config/bridge/agent.token",
-      "priority": 90, "session": true, "exec": true, "max_concurrent": 4 },
+      "priority": 90, "session": true, "exec": true, "max_concurrent": 0 },
     { "name": "agent2", "url": "http://127.0.0.1:19002", "token_file": "~/.config/bridge/agent2.token",
-      "priority": 80, "session": true, "exec": true, "max_concurrent": 4 },
-    { "name": "local", "local": true, "priority": 0, "session": true, "exec": true, "max_concurrent": 8 }
+      "priority": 80, "session": true, "exec": true, "max_concurrent": 0 },
+    { "name": "local", "local": true, "priority": 0, "session": true, "exec": true, "max_concurrent": 0 }
   ],
   "path_map": { "/home/collin": "/work" },
   "auto_push": true,
@@ -653,7 +655,7 @@ sudo loginctl enable-linger $USER
 | 认证 | HMAC-SHA256 覆盖 `v｜ts｜nonce｜method｜path｜query｜bodyhash`，token 不进请求头；nonce 只能用一次，300s 窗口后的签名自动失效 |
 | 密钥存放 | `token_file`（600 权限），不写 DB、不写环境变量、不进 git |
 | 进程隔离 | 非 root（uid 10001）、systemd 能力裁剪（`CapabilityBoundingSet=`）、`NoNewPrivileges`、`ProtectSystem=strict` 只读根 |
-| 资源 | systemd `CPUQuota`/`TasksMax` 硬限，内存按宿主/cgroup 余量动态准入；进程组整体回收，输出硬截断 |
+| 资源 | 不预置 `CPUQuota`/`TasksMax` 自设硬限，内存按宿主/cgroup 真实余量动态准入；进程组整体回收，输出硬截断 |
 | 路径 | `-roots` 白名单，非绝对路径与越界路径直接 403 |
 | 文件 | tar 解包拒绝 `..`、绝对路径、软链、设备节点 |
 | 失败姿态 | 无 token 拒绝启动（fail-closed）；签名不符一律 401；空载后端 503 |

@@ -70,8 +70,8 @@ func TestLeasedKindValidateAndDefaults(t *testing.T) {
 		if p.Priority != 50 {
 			t.Errorf("%s priority=%d want 50（leased-runtime 默认溢出层）", tc.kind, p.Priority)
 		}
-		if p.MaxConcurrent != 2 {
-			t.Errorf("%s max_concurrent=%d want 2", tc.kind, p.MaxConcurrent)
+		if p.MaxConcurrent != 0 {
+			t.Errorf("%s max_concurrent=%d want 0（不限）", tc.kind, p.MaxConcurrent)
 		}
 		if !p.IsLeasedRuntime() || p.IsColab() {
 			t.Errorf("%s 应属于 leased-runtime 但不是 colab", tc.kind)

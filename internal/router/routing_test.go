@@ -263,7 +263,7 @@ func TestBalanceDoesNotBypassLoadGate(t *testing.T) {
 			{"name": "hot", "url": hot.URL, "priority": 100, "session": true, "exec": true},
 			{"name": "cool", "url": cool.URL, "priority": 50, "session": true, "exec": true},
 		},
-		"health_ttl_s": 30, // max_load_per_cpu 缺省 1.0：2 核后端线是 Load1 > 2.0
+		"health_ttl_s": 30, "max_load_per_cpu": 1.0, // 夹具显式固定旧口径：2 核后端线是 Load1 > 2.0
 	})
 	ctx := context.Background()
 	rp := sched.RoutingPolicy{Mode: sched.RoutingModeBalance, BalanceMetric: sched.BalanceMetricSessions}

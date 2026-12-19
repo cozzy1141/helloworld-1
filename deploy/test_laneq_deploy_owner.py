@@ -58,7 +58,7 @@ class ComposeWiringTest(unittest.TestCase):
         self.assertEqual(svc.get("user"), "1000:1000")
         self.assertTrue(svc.get("read_only"))
         self.assertIn("ALL", svc.get("cap_drop", []))
-        self.assertEqual(svc.get("mem_limit"), "${BRIDGE_LANE_OWNER_MEM_LIMIT:-256m}")
+        self.assertEqual(svc.get("mem_limit"), "${BRIDGE_LANE_OWNER_MEM_LIMIT:-0}")
         self.assertEqual(svc.get("entrypoint"), ["/usr/local/bin/entrypoint-laneq-owner.sh"])
 
         env = svc.get("environment") or {}

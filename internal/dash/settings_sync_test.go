@@ -267,13 +267,19 @@ func TestSettingsSchedMaxLoadRoundTrip(t *testing.T) {
 	if pol.Remote.MaxLoadPerCPU != 2.25 || pol.Colab.MaxLoadPerCPU != 7.5 {
 		t.Fatalf("往返丢值：%+v", pol)
 	}
-	// <=0 显式拒绝，不能让 normalize 悄悄改成 1.0。
-	before := mustRead(t, schedPath)
+	// 0 合法（=不设上限），负值显式拒绝且文件不变。
 	_, _, view = getSettings(t, s1.URL+"/api/settings")
 	code, body = postSettings(t, s1.URL+"/api/settings",
 		schedBody("save_sched", `{"colab":{"max_load_per_cpu":0}}`, view.Versions), true, true)
+	if code != http.StatusOK {
+		t.Fatalf("0（不设上限）应允许保存：%d %v", code, body)
+	}
+	before := mustRead(t, schedPath)
+	_, _, view = getSettings(t, s1.URL+"/api/settings")
+	code, body = postSettings(t, s1.URL+"/api/settings",
+		schedBody("save_sched", `{"colab":{"max_load_per_cpu":-1}}`, view.Versions), true, true)
 	if code != http.StatusBadRequest || string(mustRead(t, schedPath)) != string(before) {
-		t.Fatalf("非法 max_load 应 400 且文件不变：%d %v", code, body)
+		t.Fatalf("负 max_load 应 400 且文件不变：%d %v", code, body)
 	}
 }
 

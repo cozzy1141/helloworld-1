@@ -20,8 +20,7 @@ import (
 
 // reservationTTL 覆盖“准入成功 → adapter 出现在 /proc”的窗口。取校准
 // 间隔的 2 倍（默认 30s），比进程启动慢很多的异常情况由实时扫描兜底。
-const reservationMaxEntries = 256
-
+// 不设预留条数自设帽：过期/落地由 pruneReservations 处理，避免丢弃真实在途成本。
 var reservationSeq atomic.Uint64
 
 type reservation struct {
@@ -60,6 +59,9 @@ func (l *AdmissionLedger) reservationTTL() time.Duration {
 
 // refillTokens 把上次状态按经过时间补充到桶深上限。
 func refillTokens(tokens float64, updatedMS int64, burst int, rate time.Duration, now time.Time) float64 {
+	if burst <= 0 || rate <= 0 {
+		return 0
+	}
 	if updatedMS <= 0 {
 		return float64(burst)
 	}
@@ -187,7 +189,7 @@ func (l *AdmissionLedger) reserveAndConsume(req AdmitRequest, liveMB int64, live
 				baseMB-(liveMB+resMB), liveMB+resMB, costMB, gate)
 			return
 		}
-		if req.Kind == AdmissionKindWake {
+		if req.Kind == AdmissionKindWake && burst > 0 && rate > 0 {
 			tokens := refillTokens(f.Tokens, f.TokensUpdatedMS, burst, rate, now)
 			if tokens < 1 {
 				reason = AdmitReasonTokenBucket
@@ -207,16 +209,12 @@ func (l *AdmissionLedger) reserveAndConsume(req AdmitRequest, liveMB int64, live
 			f.TokensUpdatedMS = now.UnixMilli()
 			tok = tokenConsume{ok: true, tokens: f.Tokens}
 		}
-		if len(f.Reservations) >= reservationMaxEntries {
-			// 预留表异常膨胀：丢掉最旧的一半，账本仍有实时扫描兜底。
-			f.Reservations = append([]reservation(nil), f.Reservations[len(f.Reservations)/2:]...)
-		}
 		id := fmt.Sprintf("%d-%d", now.UnixNano(), reservationSeq.Add(1))
 		f.Reservations = append(f.Reservations, reservation{
 			ID: id, Kind: req.Kind, CostMB: costMB,
 			CreatedMS: now.UnixMilli(), ExpiresMS: now.Add(l.reservationTTL()).UnixMilli(),
 			BaseAdapters: liveAdapters,
-			Plateau:      costMB >= p.plateauMB(),
+			Plateau:      p.plateauMB() > 0 && costMB >= p.plateauMB(),
 		})
 		resID = id
 		tok.ok = true

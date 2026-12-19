@@ -16,8 +16,6 @@ ExecStart=/usr/local/bin/bridge laneq sink -sink-listen 127.0.0.1:8791 -sink-mod
 Restart=always
 RestartSec=3
 MemoryAccounting=yes
-MemoryHigh=128M
-MemoryMax=256M
 NoNewPrivileges=true
 UMask=0077
 

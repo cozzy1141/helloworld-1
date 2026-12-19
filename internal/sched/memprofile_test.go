@@ -3,8 +3,14 @@ package sched
 import "testing"
 
 // 播种值 = 静态 EstMB（pi 200 / claude 300 / qoder 410 / codex 120 / default 300）× lane 系数。
-func TestMemProfileSeedValues(t *testing.T) {
+func memProfilePolicy() Policy {
 	p := DefaultPolicy()
+	p.Remote.EstMB = map[string]int64{"claude": 300, "pi": 200, "qoder": 410, "codex": 120, "default": 300}
+	return p
+}
+
+func TestMemProfileSeedValues(t *testing.T) {
+	p := memProfilePolicy()
 	cases := []struct {
 		agent, lane string
 		want        int64
@@ -26,7 +32,7 @@ func TestMemProfileSeedValues(t *testing.T) {
 
 // 声明只选 lane 类防低估：画像 p90 与声明值取大。
 func TestMemProfileEstMBMaxAntiUnderestimate(t *testing.T) {
-	p := DefaultPolicy()
+	p := memProfilePolicy()
 	if got := p.ProfileEstMB("pi", "build-go", 100); got != 300 {
 		t.Errorf("声明 100 低于画像 300，应取大得 300，实际 %d", got)
 	}
@@ -40,7 +46,7 @@ func TestMemProfileEstMBMaxAntiUnderestimate(t *testing.T) {
 
 // sched.json 可选段 mem_profile.lanes 覆盖播种值；缺省条目仍用播种值。
 func TestMemProfileConfigOverride(t *testing.T) {
-	p := DefaultPolicy()
+	p := memProfilePolicy()
 	p.MemProfile = &MemProfilePolicy{Lanes: map[string]map[string]int64{
 		"build-go": {"pi": 512, "default": 700},
 	}}

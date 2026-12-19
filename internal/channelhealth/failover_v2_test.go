@@ -398,21 +398,32 @@ func TestV2PlaceholderObservationLifecycleUsageCapAndStableBinding(t *testing.T)
 	if _, err := validateAndNormalize(&defCfg); err != nil {
 		t.Fatalf("default config must validate: %v", err)
 	}
-	if defCfg.StableModelInFlightMin != 1 || defCfg.StableModelInFlightMax != 2 || defCfg.StableModelHardCap != 2 {
-		t.Fatalf("default usage envelope wrong: min=%d max=%d cap=%d",
+	if defCfg.StableModelInFlightMin != 0 || defCfg.StableModelInFlightMax != 0 || defCfg.StableModelHardCap != 0 {
+		t.Fatalf("default usage envelope should be uncapped (0/0/0): min=%d max=%d cap=%d",
 			defCfg.StableModelInFlightMin, defCfg.StableModelInFlightMax, defCfg.StableModelHardCap)
 	}
-	if !defCfg.AllowStableModelStart(0) || !defCfg.AllowStableModelStart(1) || defCfg.AllowStableModelStart(2) {
-		t.Fatalf("STABLE_MODEL allow range must be in-flight 0/1 allowed, 2 denied (hard cap 2)")
+	if !defCfg.AllowStableModelStart(0) || !defCfg.AllowStableModelStart(2) || !defCfg.AllowStableModelStart(100) {
+		t.Fatalf("STABLE_MODEL should not be capped by default; no invented N+1 rejection")
+	}
+	// Explicit user configuration still works above the old invented cap 2.
+	wide := DefaultConfig()
+	wide.StableModelInFlightMin = 1
+	wide.StableModelInFlightMax = 3
+	wide.StableModelHardCap = 3
+	if _, err := validateAndNormalize(&wide); err != nil {
+		t.Fatalf("explicit envelope 1/3/3 must be accepted: %v", err)
+	}
+	if !wide.AllowStableModelStart(2) || wide.AllowStableModelStart(3) {
+		t.Fatalf("explicit cap 3 should allow in-flight 2 and reject 3")
 	}
 	for _, mutate := range []func(*Config){
-		func(c *Config) { c.StableModelInFlightMax = 3 },
-		func(c *Config) { c.StableModelInFlightMin = 0; c.StableModelInFlightMax = 0; c.StableModelHardCap = 3 },
+		func(c *Config) { c.StableModelInFlightMin = -1 },
+		func(c *Config) { c.StableModelInFlightMax = -1; c.StableModelHardCap = -1 },
 	} {
 		bad := DefaultConfig()
 		mutate(&bad)
 		if _, err := validateAndNormalize(&bad); err == nil {
-			t.Fatalf("usage envelope above max/hard cap 2 must be rejected: %+v", bad)
+			t.Fatalf("negative usage envelope must be rejected: %+v", bad)
 		}
 	}
 	// Forbidden gpt/apimoor config validation, not only runtime skip.

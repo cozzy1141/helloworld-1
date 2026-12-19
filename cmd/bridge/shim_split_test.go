@@ -384,8 +384,8 @@ func TestShimRunPrepareRoute(t *testing.T) {
 	if r.pinBackend != "" || !r.remoteOK || r.resumed {
 		t.Fatalf("pin/remoteOK/resumed = %q/%v/%v, want \"\"/true/false (pi 恒可远端)", r.pinBackend, r.remoteOK, r.resumed)
 	}
-	if r.estRemote <= 0 {
-		t.Fatalf("estRemote = %d", r.estRemote)
+	if r.estRemote != 0 {
+		t.Fatalf("默认不应预置 estRemote，得到 %d", r.estRemote)
 	}
 	if r.policy.Mode == "" || r.schedMgr == nil {
 		t.Fatal("policy/mgr 不应为空")

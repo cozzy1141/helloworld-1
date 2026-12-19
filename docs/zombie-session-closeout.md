@@ -21,7 +21,7 @@
    任何连接快照读失败都整体 fail-closed，不进入收口。
 
 任一信息缺失（API 错误、转录缺失/不可读、时间缺失）都跳过并记 warning。
-默认 **dry-run**；单次最多收口 `-max-close`（默认 5）条；更新后回读 `cancelled`
+默认 **dry-run**；单次最多收口 `-max-close`（默认 0=不限，可显式设正整数上限）条；更新后回读 `cancelled`
 校验；每次运行写审计 JSONL（默认 `<BRIDGE_STATE_DIR|~/.local/state/bridge>/zombie-closeout.jsonl`）。
 
 ## 用法
@@ -34,7 +34,8 @@ bridge sched close-zombies
 bridge sched close-zombies -apply
 
 # 3) 机器可读 + 自定义参数（测试/夹具可用 -allow-short-* 放宽下限）
-bridge sched close-zombies -apply -json -max-close 5
+bridge sched close-zombies -apply -json             # 默认不限条数
+bridge sched close-zombies -apply -json -max-close 5 # 可选显式上限
 ```
 
 codeg 鉴权沿用现有 `sched.NewCodegAPI`：优先 `CODEG_TOKEN`，其次

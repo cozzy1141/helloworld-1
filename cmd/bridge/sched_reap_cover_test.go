@@ -125,8 +125,8 @@ func TestNewReapRunner(t *testing.T) {
 		interval: time.Minute,
 	}
 	r := newReapRunner(o, policy)
-	if r.reserve != 300 {
-		t.Fatalf("reserve<=0 时应回填 300，得到 %d", r.reserve)
+	if r.reserve != 0 {
+		t.Fatalf("reserve<=0 时不应回填固定值 300，得到 %d", r.reserve)
 	}
 	if r.cgroup != "cg" || r.interval != time.Minute {
 		t.Fatalf("cgroup/interval 不对: %q %v", r.cgroup, r.interval)

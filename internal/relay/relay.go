@@ -40,7 +40,7 @@ const RegisterPath = "/v1/tunnel/register"
 // DefaultMaxConns 是每个后端端口允许的并发连接数上限。
 // 正常负载是个位数（几条会话 + dash 的 keep-alive）；上限只为挡住失控的调用方。
 // 可用环境变量 BRIDGE_RELAY_MAX_CONNS 或 -max-conns 覆盖。
-const DefaultMaxConns = 256
+const DefaultMaxConns = 0
 
 // 转发缓冲默认值（第二部署容器内存优化，可独立回滚）：
 //   - CopyBufferSize 是每条逻辑流每个方向 io.Copy 的缓冲，原为 32KiB；
@@ -474,8 +474,11 @@ func (s *Server) leaseBackedName(name string) bool {
 	return false
 }
 
-// slotFor 返回某个后端的连接配额（动态后端按需创建）。
+// slotFor 返回某个后端的连接配额（动态后端按需创建）；未设上限返回 nil。
 func (s *Server) slotFor(name string) chan struct{} {
+	if s.cfg.MaxConns <= 0 {
+		return nil
+	}
 	s.mu.RLock()
 	slot := s.slots[name]
 	s.mu.RUnlock()
@@ -484,7 +487,7 @@ func (s *Server) slotFor(name string) chan struct{} {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if slot = s.slots[name]; slot == nil {
+	if slot = s.slots[name]; slot == nil && s.cfg.MaxConns > 0 {
 		slot = make(chan struct{}, s.cfg.MaxConns)
 		s.slots[name] = slot
 	}
@@ -682,7 +685,7 @@ func (s *Server) ReserveAddr(addr string) {
 func (s *Server) attachBackend(name string) {
 	s.mu.Lock()
 	s.allowed[name] = true
-	if s.slots[name] == nil {
+	if s.cfg.MaxConns > 0 && s.slots[name] == nil {
 		s.slots[name] = make(chan struct{}, s.cfg.MaxConns)
 	}
 	s.mu.Unlock()
@@ -1315,8 +1318,8 @@ func TokenSourceFromFile(path string) func() string {
 
 // New 构造 relay。
 func New(cfg Config) *Server {
-	if cfg.MaxConns <= 0 {
-		cfg.MaxConns = envPositiveInt("BRIDGE_RELAY_MAX_CONNS", DefaultMaxConns)
+	if cfg.MaxConns < 0 {
+		cfg.MaxConns = 0
 	}
 	if cfg.CopyBufferSize <= 0 {
 		cfg.CopyBufferSize = envPositiveInt("BRIDGE_RELAY_COPY_BUFFER", DefaultCopyBufferSize)
@@ -1377,7 +1380,9 @@ func New(cfg Config) *Server {
 	}
 	for _, name := range cfg.Backends {
 		s.allowed[name] = true
-		s.slots[name] = make(chan struct{}, cfg.MaxConns)
+		if cfg.MaxConns > 0 {
+			s.slots[name] = make(chan struct{}, cfg.MaxConns)
+		}
 	}
 	s.enabled.Store(true)
 	return s
@@ -2168,14 +2173,15 @@ func (s *Server) handleConn(conn net.Conn, name string, f fence) {
 		refuse(conn)
 		return
 	}
-	slot := s.slotFor(name)
-	select {
-	case slot <- struct{}{}:
-		defer func() { <-slot }()
-	default:
-		s.cfg.Logf("BACKEND %s 连接数达到上限 %d，拒绝 %s", name, cap(slot), conn.RemoteAddr())
-		refuse(conn)
-		return
+	if slot := s.slotFor(name); slot != nil {
+		select {
+		case slot <- struct{}{}:
+			defer func() { <-slot }()
+		default:
+			s.cfg.Logf("BACKEND %s 连接数达到上限 %d，拒绝 %s", name, cap(slot), conn.RemoteAddr())
+			refuse(conn)
+			return
+		}
 	}
 
 	st, err := ag.mux.Open()

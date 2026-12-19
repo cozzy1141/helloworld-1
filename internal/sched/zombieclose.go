@@ -38,8 +38,8 @@ const (
 	// DefaultZombieSampleWindow 是双快照的默认间隔。
 	DefaultZombieSampleWindow = 30 * time.Second
 	MinZombieSampleWindow     = time.Second
-	// DefaultZombieMaxClose 是单次收口的最大会话数，防止 API 异常时批量误伤。
-	DefaultZombieMaxClose = 5
+	// DefaultZombieMaxClose 为 0：默认不设单次收口数量上限，由双快照和状态复核防误伤。
+	DefaultZombieMaxClose = 0
 )
 
 // ZombieConversationAPI 是僵尸收口所需的最小 codeg API 集合，便于单测注入。
@@ -123,9 +123,6 @@ func CloseZombieSessions(ctx context.Context, cfg ZombieCloseConfig) (ZombieClos
 	}
 	if cfg.MaxClose < 0 {
 		return rep, fmt.Errorf("zombie close: max close must be >= 0")
-	}
-	if cfg.MaxClose == 0 {
-		cfg.MaxClose = DefaultZombieMaxClose
 	}
 
 	convs, err := cfg.API.ListAllConversations(ctx, "in_progress")
@@ -221,7 +218,7 @@ func CloseZombieSessions(ctx context.Context, cfg ZombieCloseConfig) (ZombieClos
 			rep.Actions = append(rep.Actions, act)
 			continue
 		}
-		if planned >= cfg.MaxClose {
+		if cfg.MaxClose > 0 && planned >= cfg.MaxClose {
 			rep.SkippedLimit++
 			act.Result = "skipped_limit"
 			act.Reason = fmt.Sprintf("max close limit %d reached", cfg.MaxClose)

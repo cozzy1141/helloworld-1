@@ -698,8 +698,8 @@ func TestDecideP0NormalVolumeRules(t *testing.T) {
 			t.Fatalf("%s healthy should use subq primary: %+v", class, dec)
 		}
 		if dec.StableModelBinding != "gptload/health-model-stable_model" || dec.UsagePolicy.Primary != "subq" ||
-			dec.UsagePolicy.StableModelInFlightMin != 1 || dec.UsagePolicy.StableModelInFlightMax != 2 ||
-			dec.UsagePolicy.StableModelHardCap != 2 {
+			dec.UsagePolicy.StableModelInFlightMin != 0 || dec.UsagePolicy.StableModelInFlightMax != 0 ||
+			dec.UsagePolicy.StableModelHardCap != 0 {
 			t.Fatalf("%s usage policy wrong: %+v", class, dec)
 		}
 	}

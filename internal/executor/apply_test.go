@@ -101,8 +101,8 @@ func TestApplyAddsColabExecutor(t *testing.T) {
 	if got["kind"] != "colab" {
 		t.Errorf("kind = %v", got["kind"])
 	}
-	if got["max_concurrent"] != float64(2) {
-		t.Errorf("max_concurrent = %v（应跟随 sessions.max）", got["max_concurrent"])
+	if got["max_concurrent"] != float64(0) {
+		t.Errorf("max_concurrent = %v（默认 0=不设自设上限）", got["max_concurrent"])
 	}
 	if got["priority"] != float64(50) {
 		t.Errorf("priority = %v", got["priority"])

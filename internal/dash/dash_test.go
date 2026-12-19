@@ -772,8 +772,8 @@ func TestSchedEndpoint(t *testing.T) {
 	if len(st.Leases) != 1 || st.Leases[0].Key != "sid:a" {
 		t.Fatalf("leases = %+v", st.Leases)
 	}
-	if st.MaxLocalCLI != 1 {
-		t.Fatalf("max_local_cli = %d", st.MaxLocalCLI)
+	if st.MaxLocalCLI != 0 {
+		t.Fatalf("max_local_cli = %d（默认 0=不设自设帽）", st.MaxLocalCLI)
 	}
 }
 

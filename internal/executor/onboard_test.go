@@ -35,8 +35,8 @@ func TestPlanOnboardPrizedDefaults(t *testing.T) {
 	if p.Kind != KindResident || p.Provider != "prized" || !p.IsResidentRuntime() || p.IsLeasedRuntime() {
 		t.Fatalf("kind/provider = %q/%q", p.Kind, p.Provider)
 	}
-	if p.MaxConcurrent != 2 || p.Priority != 100 {
-		t.Fatalf("max_concurrent/priority = %d/%d want 2/100", p.MaxConcurrent, p.Priority)
+	if p.MaxConcurrent != 0 || p.Priority != 100 {
+		t.Fatalf("max_concurrent/priority = %d/%d want 0(不限)/100", p.MaxConcurrent, p.Priority)
 	}
 	if got := strings.Join(p.Agents, ","); got != "pi,claude,qoder,codex" {
 		t.Fatalf("agents = %s", got)
