@@ -2,6 +2,8 @@ package main
 
 import (
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -35,5 +37,19 @@ func TestSplitComma(t *testing.T) {
 	}
 	if got := splitComma("   "); len(got) != 0 {
 		t.Fatalf("空白应返回空，得到 %#v", got)
+	}
+}
+
+func TestWarnWindowsAgentPrereqs(t *testing.T) {
+	look := func(p string) (string, error) {
+		if p == "node" {
+			return `C:\Program Files\nodejs\node.exe`, nil
+		}
+		return "", errors.New("exec: not found")
+	}
+	var logs []string
+	warnWindowsAgentPrereqs(look, func(f string, a ...any) { logs = append(logs, fmt.Sprintf(f, a...)) })
+	if len(logs) != 1 || !strings.Contains(logs[0], "WINDOWS-AGENT-PREREQ missing pi") {
+		t.Fatalf("应只报 pi 缺失: %v", logs)
 	}
 }

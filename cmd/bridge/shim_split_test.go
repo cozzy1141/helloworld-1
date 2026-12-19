@@ -471,28 +471,28 @@ func TestFinishRemoteSession(t *testing.T) {
 	r := testFinishRun(t)
 	r.rt = rt
 	if code, done := r.finishRemoteSession(client.Backend{Name: "agent"}, client.New(client.Backend{Name: "agent"}),
-		sessionclient.Result{NeverConnected: true, Reason: "dial fail"}, "", time.Now()); done || code != 0 {
+		sessionclient.Result{NeverConnected: true, Reason: "dial fail"}, "", time.Now(), client.Health{}); done || code != 0 {
 		t.Fatalf("code/done = %d/%v", code, done)
 	}
 	// colab 没接上：记一次连续失败，同样换下一个。
 	r = testFinishRun(t)
 	r.rt = rt
 	if code, done := r.finishRemoteSession(client.Backend{Name: "colab", Kind: "colab"}, client.New(client.Backend{Name: "colab"}),
-		sessionclient.Result{NeverConnected: true, Reason: "dial fail"}, "", time.Now()); done || code != 0 {
+		sessionclient.Result{NeverConnected: true, Reason: "dial fail"}, "", time.Now(), client.Health{}); done || code != 0 {
 		t.Fatalf("code/done = %d/%v", code, done)
 	}
 	// 正常退出。
 	r = testFinishRun(t)
 	r.rt = rt
 	if code, done := r.finishRemoteSession(client.Backend{Name: "agent"}, client.New(client.Backend{Name: "agent"}),
-		sessionclient.Result{Exited: true, Code: 3}, "", time.Now()); !done || code != 3 {
+		sessionclient.Result{Exited: true, Code: 3}, "", time.Now(), client.Health{}); !done || code != 3 {
 		t.Fatalf("code/done = %d/%v", code, done)
 	}
 	// 不可回退的异常结束：按退出码结束。
 	r = testFinishRun(t)
 	r.rt = rt
 	if code, done := r.finishRemoteSession(client.Backend{Name: "agent"}, client.New(client.Backend{Name: "agent"}),
-		sessionclient.Result{Code: 5, Reason: "boom"}, "", time.Now()); !done || code != 5 {
+		sessionclient.Result{Code: 5, Reason: "boom"}, "", time.Now(), client.Health{}); !done || code != 5 {
 		t.Fatalf("code/done = %d/%v", code, done)
 	}
 	// 收到信号：128+信号号。
@@ -501,7 +501,7 @@ func TestFinishRemoteSession(t *testing.T) {
 	r.gotSignal = syscall.SIGTERM
 	close(r.sigDone)
 	if code, done := r.finishRemoteSession(client.Backend{Name: "agent"}, client.New(client.Backend{Name: "agent"}),
-		sessionclient.Result{Exited: true, Code: 0}, "", time.Now()); !done || code != 143 {
+		sessionclient.Result{Exited: true, Code: 0}, "", time.Now(), client.Health{}); !done || code != 143 {
 		t.Fatalf("code/done = %d/%v, want 143/true", code, done)
 	}
 }

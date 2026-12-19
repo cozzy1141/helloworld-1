@@ -1380,12 +1380,29 @@ func (m *Manager) candidateAdmission(c Candidate, remoteAllowed bool, estMB int6
 			return false, adm.Code, adm.Reason
 		}
 	} else if c.IsResidentRuntime() && m.Colab != nil {
-		// 常驻候选连续溢出 open：降级等待冷却/半开探测，不杀在跑会话。
-		if st := m.OverflowStatusFor(c.Name, c.RuntimeID, now); st.State == OverflowStateOpen {
-			return false, WaitReasonMemoryOverflow, overflowDegradeReason("resident overflow", st)
+		// 常驻候选连续溢出/连不上：降级等待冷却/半开探测，不杀在跑会话。
+		if code, reason := m.residentBlockedReason(c, now); reason != "" {
+			return false, code, reason
 		}
 	}
 	return true, WaitReasonOK, ""
+}
+
+// residentBlockedReason 统一常驻候选的冷却/溢出判定：准入与 affinity
+// 接续共用同一套账本，避免“写入了失败计数但没人读”的假退避。
+func (m *Manager) residentBlockedReason(c Candidate, now time.Time) (code, reason string) {
+	if m == nil || m.Colab == nil || !c.IsResidentRuntime() {
+		return "", ""
+	}
+	if st := m.OverflowStatusFor(c.Name, c.RuntimeID, now); st.State == OverflowStateOpen {
+		return WaitReasonMemoryOverflow, overflowDegradeReason("resident overflow", st)
+	}
+	h := filterHealthForInstance(m.Colab.Health[c.Name], strings.TrimSpace(c.RuntimeID))
+	if h.CooldownUntil > now.Unix() {
+		left := shortDuration(h.CooldownUntil - now.Unix())
+		return WaitReasonCooldown, fmt.Sprintf("resident cooldown: %s left (failures=%d)", left, h.ConsecutiveFailures)
+	}
+	return "", ""
 }
 
 // fitForAffinity 用于"会话本来就该回这里"的场景：通用资源仍然要满足，
@@ -1415,7 +1432,7 @@ func (m *Manager) fitForAffinity(c Candidate, estMB int64, adapterFits bool, now
 			return false
 		}
 	} else if c.IsResidentRuntime() && m.Colab != nil {
-		if st := m.OverflowStatusFor(c.Name, c.RuntimeID, now); st.State == OverflowStateOpen {
+		if _, reason := m.residentBlockedReason(c, now); reason != "" {
 			return false
 		}
 	}
@@ -1507,7 +1524,7 @@ func (m *Manager) rankCandidates(cs []Candidate, remoteAllowed bool, estMB int64
 		sort.SliceStable(out, func(i, j int) bool {
 			return balanceLess(out[i], out[j], estMB, m.Policy)
 		})
-		return out
+		return orderByRuntimeTier(out)
 	}
 	if order := m.Policy.Routing.Order; len(order) > 0 {
 		// 通用分层：Order 的位置就是层，组内仍按 score 排。
@@ -1524,7 +1541,7 @@ func (m *Manager) rankCandidates(cs []Candidate, remoteAllowed bool, estMB int64
 			}
 			return candidateScore(out[i], estMB, m.Policy) > candidateScore(out[j], estMB, m.Policy)
 		})
-		return out
+		return orderByRuntimeTier(out)
 	}
 	if m.Policy.Colab.PrefersStable() || m.Policy.Kaggle.PrefersStable() || m.Policy.ModelScope.PrefersStable() {
 		// 分层：常驻执行端是主层，leased-runtime（colab/kaggle/modelscope）
@@ -1541,10 +1558,34 @@ func (m *Manager) rankCandidates(cs []Candidate, remoteAllowed bool, estMB int64
 		}
 		byScore(stable)
 		byScore(ephemeral)
-		return append(stable, ephemeral...)
+		return orderByRuntimeTier(append(stable, ephemeral...))
 	}
 	byScore(out)
-	return out
+	return orderByRuntimeTier(out)
+}
+
+// orderByRuntimeTier 在既有排序之后做稳定的分级分层：resident > colab >
+// kaggle > other。只在至少一个候选带分级时生效，旧执行端（不带
+// runtime_kind）保持原来的 score/order 行为。这是常驻优先的最后一层，
+// 不推翻 Order/balance 组内已有的顺序。
+func orderByRuntimeTier(cs []Candidate) []Candidate {
+	if len(cs) < 2 {
+		return cs
+	}
+	any := false
+	for _, c := range cs {
+		if strings.TrimSpace(c.RuntimeTier) != "" {
+			any = true
+			break
+		}
+	}
+	if !any {
+		return cs
+	}
+	sort.SliceStable(cs, func(i, j int) bool {
+		return RuntimeTierRank(cs[i].RuntimeTier) < RuntimeTierRank(cs[j].RuntimeTier)
+	})
+	return cs
 }
 
 // routingTier 返回后端在 Order 中的层级；未列出的排最后（Order 长度）。

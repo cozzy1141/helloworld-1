@@ -23,6 +23,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -304,16 +305,25 @@ func enrollServeArgs(res enrollRedeemResponse) []string {
 	if maxJobs <= 0 {
 		maxJobs = 2
 	}
-	roots := "/work,/tmp"
+	roots := defaultRootsFlag()
 	if len(res.Roots) > 0 {
 		roots = strings.Join(res.Roots, ",")
+	}
+	// Windows 的 child-home 必须在某个 root 下（默认 C:\work\.home）；
+	// Unix 保持既有 /work/.home，避免改变已部署 Linux 执行端的行为。
+	childHome := "/work/.home"
+	if runtime.GOOS == "windows" {
+		childHome = defaultChildHomeFlag()
+		if len(res.Roots) > 0 {
+			childHome = filepath.Join(res.Roots[0], ".home")
+		}
 	}
 	return []string{
 		"serve", "-connect", res.ConnectURL, "-name", res.Name,
 		"-roots", roots, "-max-jobs", fmt.Sprint(maxJobs),
 		"-max-sessions", fmt.Sprint(maxJobs), "-session-idle", "45m",
 		"-reconnect-delay", "1s", "-watchdog-timeout", "3m",
-		"-child-home", "/work/.home", "-token-env", "BRIDGE_TOKEN",
+		"-child-home", childHome, "-token-env", "BRIDGE_TOKEN",
 	}
 }
 
