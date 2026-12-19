@@ -139,6 +139,7 @@ after : heads=209
   `pre_delete_tip=2cd9bbdc05a8e4fc295d535d5fc47493504a0d6e`,
   `report_marker=BRANCH-DELETE-VERIFIED refs/heads/fix/lane-queue-depends-on-v2-20261216`
 - 其余 59 支: `git push origin --delete refs/heads/<branch>` 逐支 rc=0；删后 `git ls-remote --heads origin` 复核全部为空（不存在）。
+- 相关测试: `go test ./internal/branchcleanup` -> `ok github.com/stickland1101/bridge/internal/branchcleanup 0.368s`，rc=0。
 - 纯报告部分: 本次未修改代码；除上述真实 CLI 调用外，报告/清单生成为纯脚本分析，不涉及运行时代码路径。
 
 ## 保留清单（209，按类别）
@@ -159,4 +160,4 @@ after : heads=209
 - 状态: **已结算待合**（合并后才算完成）
 - 分支: `fix/branch-cleanup-batch2-20261219`
 - marker: `BRANCH-CLEANUP-BATCH2-DONE`
-- 推送后 ls-remote 自核头: 待推送后回填
+- 推送后 ls-remote 自核: `git ls-remote origin refs/heads/fix/branch-cleanup-batch2-20261219` 与 lane 本地 HEAD 一致（已核；最终头见 lane_notify done 事件 commit 字段）
