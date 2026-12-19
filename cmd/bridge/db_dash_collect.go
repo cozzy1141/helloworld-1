@@ -16,6 +16,7 @@ import (
 
 type dashCollectCLIOptions struct {
 	dbPath          string
+	socket          string
 	backendsPath    string
 	leasesPath      string
 	colabLease      string
@@ -30,12 +31,13 @@ type dashCollectCLIOptions struct {
 // dbCollectDash runs the DB collection layer: one shot with -once, otherwise
 // a foreground loop that refreshes the four dash domains until interrupted.
 func dbCollectDash(o dashCollectCLIOptions) {
-	if strings.EqualFold(strings.TrimSpace(os.Getenv(bridgedb.ModeEnv)), "service") {
-		fmt.Fprintln(os.Stderr, "bridge db collect-dash: BRIDGE_DB_MODE=service 在 phase 1 未实现")
+	if strings.EqualFold(strings.TrimSpace(os.Getenv(bridgedb.ModeEnv)), "service") && strings.TrimSpace(o.socket) == "" {
+		fmt.Fprintln(os.Stderr, "bridge db collect-dash: BRIDGE_DB_MODE=service 需要 -socket/BRIDGE_DB_SOCKET")
 		os.Exit(2)
 	}
 	opts := dashcollect.Options{
 		DBPath:              o.dbPath,
+		Socket:              o.socket,
 		BackendsPath:        o.backendsPath,
 		LeasesPath:          o.leasesPath,
 		ColabLeasePath:      o.colabLease,

@@ -22,8 +22,12 @@ type CheckoutProbe struct {
 	// Origin 是 remote.origin.url 的本地配置值；空表示没配远端。
 	Origin string
 	// OriginReachable 表示一次短超时的 `git ls-remote --heads origin`
-	// 成功。网络/凭据问题都按不可达处理（保守：宁可换租约，不静默落空仓）。
+	// 成功且至少返回一个 ref。网络/凭据/403/404/空载都按不可达处理
+	// （保守：宁可换租约，不静默落空仓）。
 	OriginReachable bool
+	// OriginFailureKind 是 origin 探测失败分型（DNS/HTTP 403/404/缺
+	// insteadOf/空载等）；Detail 保留脱敏后的 git 失败原文。
+	OriginFailureKind string
 	// HasEntries 表示目录里至少有一个条目（含隐藏文件）。缺 .git 时用它
 	// 区分“真正空的工作区”和“有内容但不是 git checkout”：前者降级放行，
 	// 后者才是已证实损坏、可以隔离。
@@ -50,7 +54,14 @@ func (p CheckoutProbe) NotReadyReason() string {
 	case strings.TrimSpace(p.Origin) == "":
 		return "缺 remote.origin"
 	case !p.OriginReachable:
-		return "origin 不可达"
+		reason := "origin 不可达"
+		if label := OriginFailureLabel(p.OriginFailureKind); label != "" {
+			reason += "（" + label + "）"
+		}
+		if detail := strings.TrimSpace(p.Detail); detail != "" {
+			reason += ": " + detail
+		}
+		return reason
 	}
 	return ""
 }

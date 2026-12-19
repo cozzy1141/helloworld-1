@@ -227,10 +227,11 @@ def _compose_errors(text):
         if key in block:
             errors.append("cred-broker service must not set %s (default off is "
                           "a config decision, not a compose env)" % key)
-    # Only the two credential services are profiled, so every other service
-    # keeps its existing default `up -d` behaviour byte-for-byte.
+    # Only the two credential services and the opt-in laneq owner are
+    # profiled, so every other service keeps its existing default `up -d`
+    # behaviour byte-for-byte.
     for name in re.findall(r"(?m)^  ([a-z][a-z0-9-]+):\s*$", text):
-        if name in ("cred-broker", "cred-lease"):
+        if name in ("cred-broker", "cred-lease", "laneq-owner"):
             continue
         if "profiles:" in _service_block(text, name):
             errors.append("existing service %r gained a profile" % name)
@@ -364,6 +365,18 @@ class ControlComposeTest(unittest.TestCase):
 
     def test_cred_broker_service_contract(self):
         self.assertEqual([], _compose_errors(self.text))
+
+    def test_dash_uses_cred_broker_socket_without_legacy_key_flags(self):
+        block = _service_block(self.text, "dash")
+        self.assertTrue(block, "compose.control.yml has no dash service")
+        self.assertIn("-creds-broker-socket /home/bridge/.local/state/bridge/cred-broker/admin.sock", block)
+        self.assertNotIn("-creds-store", block)
+        self.assertNotIn("-creds-key-file", block)
+
+    def test_cred_broker_unified_db_env_defaults(self):
+        block = _service_block(self.text, "cred-broker")
+        self.assertIn('BRIDGE_CRED_SECRETS_SOURCE: "${BRIDGE_CRED_SECRETS_SOURCE:-db}"', block)
+        self.assertIn('BRIDGE_CRED_SECRETS_DUALWRITE: "${BRIDGE_CRED_SECRETS_DUALWRITE:-on}"', block)
 
     def test_cred_lease_service_contract(self):
         self.assertEqual([], _cred_lease_errors(self.text))

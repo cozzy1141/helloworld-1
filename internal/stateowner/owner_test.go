@@ -224,3 +224,78 @@ func TestOwnerDeployCanaryRoute(t *testing.T) {
 		t.Fatalf("direct writer not fenced while owner active: %v", err)
 	}
 }
+
+func TestOwnerDashCollectRoute(t *testing.T) {
+	dir := testOwnerSocketDir(t)
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path, socket := filepath.Join(dir, "state.db"), filepath.Join(dir, "owner.sock")
+	c, stop := startOwner(t, socket, path)
+	ctx := context.Background()
+	at := time.Now().UnixMilli()
+	in := bridgedb.DashSnapshot{
+		ObservedAtMS:      at,
+		ComponentsPresent: true,
+		Components: []bridgedb.DashComponent{{
+			Name: "owner-a", Kind: "leased", URL: "http://127.0.0.1:9001",
+			State: "active", UpdatedAt: at,
+		}},
+		LeasesPresent: true,
+		Leases: []bridgedb.DashLease{{
+			LeaseID: "lease-1", Kind: "colab", Source: "colab-lab", Backend: "owner-a",
+			State: "active", UpdatedAt: at,
+		}},
+		SessionsPresent: true,
+		Sessions: []bridgedb.DashSession{{
+			SessionID: "sess-1", Backend: "owner-a", State: "active",
+			StartedAt: at, HeartbeatAt: at,
+		}},
+		EventsPresent: true,
+		Events: []bridgedb.EventInput{{
+			OccurredAt: at, Kind: "session.start", SessionID: "sess-1", Backend: "owner-a",
+		}},
+	}
+	out, err := c.CollectDash(ctx, in)
+	if err != nil {
+		t.Fatalf("collect dash: %v", err)
+	}
+	if out.Target != path || out.ObservedAtMS != at || out.Components == nil || out.Components.RowCount != 1 ||
+		out.Leases == nil || out.Leases.RowCount != 1 || out.Sessions == nil || out.Sessions.RowCount != 1 ||
+		out.Events == nil || out.Events.RowCount != 1 {
+		t.Fatalf("collect dash result: %+v", out)
+	}
+	bad := in
+	bad.Components = []bridgedb.DashComponent{{Name: "bad", State: "bogus"}}
+	if _, err := c.CollectDash(ctx, bad); !errors.Is(err, bridgedb.ErrInvalid) {
+		t.Fatalf("invalid dash snapshot: %v", err)
+	}
+	if s, err := bridgedb.Open(ctx, bridgedb.Options{Path: path}); !errors.Is(err, fslock.ErrSQLiteWriterBusy) {
+		if s != nil {
+			s.Close()
+		}
+		t.Fatalf("direct writer not fenced after dash collect: %v", err)
+	}
+	stop()
+	store, err := bridgedb.Open(ctx, bridgedb.Options{Path: path, NoRegister: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	comps, cobs, err := store.ListDashComponents(ctx)
+	if err != nil || len(comps) != 1 || cobs.RowCount != 1 || comps[0].Name != "owner-a" {
+		t.Fatalf("components=%+v obs=%+v err=%v", comps, cobs, err)
+	}
+	leases, lobby, err := store.ListDashLeases(ctx)
+	if err != nil || len(leases) != 1 || lobby.RowCount != 1 || leases[0].LeaseID != "lease-1" {
+		t.Fatalf("leases=%+v obs=%+v err=%v", leases, lobby, err)
+	}
+	sessions, sob, err := store.ListDashSessions(ctx)
+	if err != nil || len(sessions) != 1 || sob.RowCount != 1 || sessions[0].SessionID != "sess-1" {
+		t.Fatalf("sessions=%+v obs=%+v err=%v", sessions, sob, err)
+	}
+	evs, err := store.QueryDashEvents(ctx, "", 10)
+	if err != nil || len(evs) != 1 || evs[0].Kind != "session.start" {
+		t.Fatalf("events=%+v err=%v", evs, err)
+	}
+}

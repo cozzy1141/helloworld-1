@@ -8,10 +8,12 @@
 // the file/tables/migration idempotently so a component can start standalone
 // with no peer present (missing DB is simply empty state).
 //
-// Security: no plaintext token, token hash, password, private key or ciphertext
-// is ever stored here. Events carry allow/deny coordinates and sanitized
-// reason codes; capabilities carry public metadata only (id, kind, entries,
-// ops, ref_allow, repo binding, issue/expiry/revoke/renew counters).
+// Security: no plaintext token, token hash, password or private key is ever
+// stored here. Events carry allow/deny coordinates and sanitized reason
+// codes; capabilities carry public metadata only (id, kind, entries, ops,
+// ref_allow, repo binding, issue/expiry/revoke/renew counters); cred_secrets
+// holds only AEAD ciphertext/nonce/encryption metadata (the master key never
+// enters SQLite or any DB backup).
 package credevents
 
 import (
@@ -46,7 +48,7 @@ const (
 	// track their own applied migrations in cred_schema_migrations so two
 	// independent domain packages can migrate the same physical file without
 	// fighting over one integer.
-	CredSchemaVersion = 2
+	CredSchemaVersion = 3
 
 	sqliteBusyTimeoutMS = 5000
 	sqliteReadBusyTOMS  = 2000
@@ -351,6 +353,46 @@ CREATE INDEX IF NOT EXISTS idx_cred_cap_lane ON cred_capabilities(lane_id, statu
 CREATE INDEX IF NOT EXISTS idx_cred_events_ref ON cred_events(ref, ts);
 CREATE INDEX IF NOT EXISTS idx_cred_events_repo_ref ON cred_events(repo, ref, ts);
 CREATE INDEX IF NOT EXISTS idx_cred_events_lane_decision ON cred_events(lane_id, decision, ts);
+`,
+	},
+	{
+		// v3: encrypted credential store in the unified DB. Only ciphertext,
+		// nonce, encryption version and non-secret metadata live here; the
+		// master key stays in its separate 0600 file and never enters SQLite.
+		Version: 3,
+		Name:    "cred_secrets_table",
+		SQL: `
+CREATE TABLE IF NOT EXISTS cred_secrets (
+	name TEXT PRIMARY KEY,
+	kind TEXT NOT NULL DEFAULT '',
+	cipher TEXT NOT NULL DEFAULT 'aes-256-gcm',
+	enc_version INTEGER NOT NULL DEFAULT 1,
+	nonce TEXT NOT NULL DEFAULT '',
+	ciphertext TEXT NOT NULL DEFAULT '',
+	version INTEGER NOT NULL DEFAULT 1,
+	fingerprint TEXT NOT NULL DEFAULT '',
+	username TEXT NOT NULL DEFAULT '',
+	upstream TEXT NOT NULL DEFAULT '',
+	policy_json TEXT NOT NULL DEFAULT '{}',
+	created_at INTEGER NOT NULL DEFAULT 0,
+	updated_at INTEGER NOT NULL DEFAULT 0,
+	expires_at INTEGER NOT NULL DEFAULT 0,
+	rotate_after_days INTEGER NOT NULL DEFAULT 0,
+	last_used_at INTEGER NOT NULL DEFAULT 0,
+	use_count INTEGER NOT NULL DEFAULT 0,
+	CHECK (length(name) BETWEEN 1 AND 128),
+	CHECK (length(kind) <= 32),
+	CHECK (length(cipher) <= 64),
+	CHECK (length(enc_version) >= 1),
+	CHECK (length(nonce) <= 128),
+	CHECK (length(ciphertext) <= 65536),
+	CHECK (length(fingerprint) <= 128),
+	CHECK (length(username) <= 512),
+	CHECK (length(upstream) <= 2048),
+	CHECK (length(policy_json) <= 8192)
+);
+CREATE INDEX IF NOT EXISTS idx_cred_secrets_kind ON cred_secrets(kind);
+CREATE INDEX IF NOT EXISTS idx_cred_secrets_updated ON cred_secrets(updated_at);
 `,
 	},
 }

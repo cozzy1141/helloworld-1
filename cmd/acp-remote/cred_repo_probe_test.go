@@ -262,13 +262,30 @@ func TestDispatchRepoProbeFailureMarksBlocked(t *testing.T) {
 	if strings.Contains(output, strings.TrimPrefix(gotAuth, "Bearer ")) {
 		t.Fatalf("output leaked probe capability token")
 	}
-	// The failed dispatch must leave a blocked lane-inbox event, not silently
-	// rely on codeg interpreting auth_required.
+	// The failed dispatch must leave a structured blocked lane-inbox event
+	// (marker + error_code), not a generic or silent-length marker.
 	files, _ := filepath.Glob(filepath.Join(home, ".local", "state", "bridge", "lane-inbox", "lane-repo-probe-test", "*blocked*.json"))
 	if len(files) == 0 {
-		// laneinbox root may be XDG-based; verify through the audit log too.
-		if !lg.has("MIGRATE-INBOX-BLOCKED") {
-			t.Fatalf("no lane-inbox blocked event recorded: %s", strings.Join(lg.snapshot(), "\n"))
-		}
+		t.Fatalf("no lane-inbox blocked event recorded: %s", strings.Join(lg.snapshot(), "\n"))
+	}
+	evRaw, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ev map[string]any
+	if err := json.Unmarshal(evRaw, &ev); err != nil {
+		t.Fatalf("bad lane-inbox blocked event json: %v", err)
+	}
+	if ev["marker"] != "dispatch_repo_probe_failed_blocked" {
+		t.Fatalf("lane-inbox marker=%v want dispatch_repo_probe_failed_blocked payload=%s", ev["marker"], evRaw)
+	}
+	if ev["error_code"] != "dispatch_repo_probe_failed" {
+		t.Fatalf("lane-inbox error_code=%v want dispatch_repo_probe_failed payload=%s", ev["error_code"], evRaw)
+	}
+	if ev["kind"] != "blocked" || ev["trace"] == "" {
+		t.Fatalf("lane-inbox event missing kind/trace: %s", evRaw)
+	}
+	if strings.Contains(string(evRaw), strings.TrimPrefix(gotAuth, "Bearer ")) {
+		t.Fatalf("lane-inbox leaked capability token")
 	}
 }

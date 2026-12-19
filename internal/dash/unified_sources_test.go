@@ -5,8 +5,10 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stickland1101/bridge/internal/bridgedb"
+	"github.com/stickland1101/bridge/internal/sessionlog"
 )
 
 func TestUnifiedDashSourcesObservedAndMissingNoData(t *testing.T) {
@@ -135,5 +137,27 @@ func TestUnifiedDashSourcesNeverObservedIsNoData(t *testing.T) {
 		if snap.Sched != nil && snap.Sched.LeasesStatus != DataSourceStatusNoData {
 			t.Errorf("%s: leases status=%q want no_data", dbPath, snap.Sched.LeasesStatus)
 		}
+	}
+}
+
+func TestUnifiedSessionEventKindKeepsCanonicalCase(t *testing.T) {
+	rows := []bridgedb.Event{
+		{Kind: "session.start", SessionID: "s1", PayloadJSON: `{"id":"s1","kind":"start","ts":10}`},
+		{Kind: "session.end", SessionID: "s1", PayloadJSON: `{"id":"s1","kind":"end","ts":20}`},
+	}
+	events := make([]sessionlog.Event, 0, len(rows))
+	for _, row := range rows {
+		ev, ok := sessionEventFromRow(row)
+		if !ok {
+			t.Fatalf("row %q not accepted", row.Kind)
+		}
+		events = append(events, ev)
+	}
+	if events[1].Kind != sessionlog.KindEnd {
+		t.Fatalf("kind=%q want %q", events[1].Kind, sessionlog.KindEnd)
+	}
+	reg := buildSessionRegistry(events, time.Unix(30, 0), nil)
+	if reg.Live != 0 {
+		t.Fatalf("ended session counted live: %+v", reg)
 	}
 }

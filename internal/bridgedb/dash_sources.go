@@ -101,6 +101,34 @@ type DashSession struct {
 	MetadataJSON string `json:"metadata_json,omitempty"`
 }
 
+// MaxDashSnapshotBytes bounds one state-owner collect-dash request.
+const MaxDashSnapshotBytes = 16 << 20
+
+// DashSnapshot is one complete collection pass submitted to the state owner.
+// Present flags distinguish an observed empty domain from an unobserved file.
+type DashSnapshot struct {
+	ObservedAtMS      int64           `json:"observed_at_ms"`
+	ComponentsPresent bool            `json:"components_present"`
+	Components        []DashComponent `json:"components,omitempty"`
+	LeasesPresent     bool            `json:"leases_present"`
+	Leases            []DashLease     `json:"leases,omitempty"`
+	SessionsPresent   bool            `json:"sessions_present"`
+	Sessions          []DashSession   `json:"sessions,omitempty"`
+	EventsPresent     bool            `json:"events_present"`
+	Events            []EventInput    `json:"events,omitempty"`
+}
+
+// DashSyncResult returns the committed observation watermark for each present
+// domain. Absent domains have nil observations.
+type DashSyncResult struct {
+	Target       string             `json:"target"`
+	ObservedAtMS int64              `json:"observed_at_ms"`
+	Components   *SourceObservation `json:"components,omitempty"`
+	Leases       *SourceObservation `json:"leases,omitempty"`
+	Sessions     *SourceObservation `json:"sessions,omitempty"`
+	Events       *SourceObservation `json:"events,omitempty"`
+}
+
 const dashImportMarker = `"_bridge_dash":true`
 
 // markDashImportMetadata adds a marker used only to prune rows owned by the
@@ -201,28 +229,30 @@ func pruneImportedTx(ctx context.Context, tx *sql.Tx, table, idCol string, keep 
 	return nil
 }
 
-// SyncDashComponents replaces the importer's component snapshot atomically.
-func (s *Store) SyncDashComponents(ctx context.Context, rows []DashComponent, observedAtMS int64) (SourceObservation, error) {
-	if s.degraded != "" {
-		return SourceObservation{}, fmt.Errorf("bridgedb: degraded: %s", s.degraded)
-	}
+type dashComponentBatch struct {
+	items []DashComponent
+	keep  map[string]bool
+	fp    string
+}
+
+func (s *Store) prepareDashComponents(rows []DashComponent) (dashComponentBatch, error) {
 	items := make([]DashComponent, 0, len(rows))
 	keep := make(map[string]bool, len(rows))
 	seenName := make(map[string]bool, len(rows))
 	for _, r := range rows {
 		r.Name = strings.TrimSpace(r.Name)
 		if r.Name == "" || len(r.Name) > 256 {
-			return SourceObservation{}, fmt.Errorf("%w: component name must be 1..256 bytes", ErrInvalid)
+			return dashComponentBatch{}, fmt.Errorf("%w: component name must be 1..256 bytes", ErrInvalid)
 		}
 		if seenName[r.Name] {
-			return SourceObservation{}, fmt.Errorf("%w: duplicate component %q", ErrInvalid, r.Name)
+			return dashComponentBatch{}, fmt.Errorf("%w: duplicate component %q", ErrInvalid, r.Name)
 		}
 		seenName[r.Name] = true
 		if r.BackendID == "" {
 			r.BackendID = StableID("backend", r.Name)
 		}
 		if keep[r.BackendID] {
-			return SourceObservation{}, fmt.Errorf("%w: duplicate backend_id %q", ErrInvalid, r.BackendID)
+			return dashComponentBatch{}, fmt.Errorf("%w: duplicate backend_id %q", ErrInvalid, r.BackendID)
 		}
 		keep[r.BackendID] = true
 		if r.Kind == "" {
@@ -239,14 +269,14 @@ func (s *Store) SyncDashComponents(ctx context.Context, rows []DashComponent, ob
 		switch r.State {
 		case "active", "draining", "disabled":
 		default:
-			return SourceObservation{}, fmt.Errorf("%w: component state %q", ErrInvalid, r.State)
+			return dashComponentBatch{}, fmt.Errorf("%w: component state %q", ErrInvalid, r.State)
 		}
 		if len(r.URL) > 2048 {
-			return SourceObservation{}, fmt.Errorf("%w: component url too long", ErrInvalid)
+			return dashComponentBatch{}, fmt.Errorf("%w: component url too long", ErrInvalid)
 		}
 		meta, err := markDashImportMetadata(r.MetadataJSON, 4096)
 		if err != nil {
-			return SourceObservation{}, err
+			return dashComponentBatch{}, err
 		}
 		r.MetadataJSON = meta
 		if r.UpdatedAt <= 0 {
@@ -257,30 +287,46 @@ func (s *Store) SyncDashComponents(ctx context.Context, rows []DashComponent, ob
 	slices.SortFunc(items, func(a, b DashComponent) int { return strings.Compare(a.BackendID, b.BackendID) })
 	fp, err := canonicalFingerprint(items)
 	if err != nil {
+		return dashComponentBatch{}, err
+	}
+	return dashComponentBatch{items: items, keep: keep, fp: fp}, nil
+}
+
+func (s *Store) writeDashComponentsTx(ctx context.Context, tx *sql.Tx, b dashComponentBatch, observedAtMS int64) (SourceObservation, error) {
+	if err := pruneImportedTx(ctx, tx, "backends", "backend_id", b.keep); err != nil {
+		return SourceObservation{}, err
+	}
+	for _, r := range b.items {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO backends(backend_id,name,kind,url,priority,session_enabled,exec_enabled,
+				max_sessions,state,config_revision,updated_at,metadata_json)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+			ON CONFLICT(backend_id) DO UPDATE SET name=excluded.name, kind=excluded.kind,
+				url=excluded.url, priority=excluded.priority, session_enabled=excluded.session_enabled,
+				exec_enabled=excluded.exec_enabled, max_sessions=excluded.max_sessions,
+				state=excluded.state, config_revision=excluded.config_revision,
+				updated_at=excluded.updated_at, metadata_json=excluded.metadata_json`,
+			r.BackendID, r.Name, r.Kind, r.URL, r.Priority, boolInt(r.SessionEnabled),
+			boolInt(r.ExecEnabled), r.MaxSessions, r.State, r.ConfigRevision, r.UpdatedAt, r.MetadataJSON); err != nil {
+			return SourceObservation{}, fmt.Errorf("bridgedb: upsert component %q: %w", r.Name, err)
+		}
+	}
+	return s.setSourceObservationTx(ctx, tx, SourceDashComponents, observedAtMS, len(b.items), b.fp)
+}
+
+// SyncDashComponents replaces the importer's component snapshot atomically.
+func (s *Store) SyncDashComponents(ctx context.Context, rows []DashComponent, observedAtMS int64) (SourceObservation, error) {
+	if s.degraded != "" {
+		return SourceObservation{}, fmt.Errorf("bridgedb: degraded: %s", s.degraded)
+	}
+	b, err := s.prepareDashComponents(rows)
+	if err != nil {
 		return SourceObservation{}, err
 	}
 	var obs SourceObservation
 	err = s.WithTx(ctx, func(tx *sql.Tx) error {
-		if err := pruneImportedTx(ctx, tx, "backends", "backend_id", keep); err != nil {
-			return err
-		}
-		for _, r := range items {
-			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO backends(backend_id,name,kind,url,priority,session_enabled,exec_enabled,
-					max_sessions,state,config_revision,updated_at,metadata_json)
-				VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
-				ON CONFLICT(backend_id) DO UPDATE SET name=excluded.name, kind=excluded.kind,
-					url=excluded.url, priority=excluded.priority, session_enabled=excluded.session_enabled,
-					exec_enabled=excluded.exec_enabled, max_sessions=excluded.max_sessions,
-					state=excluded.state, config_revision=excluded.config_revision,
-					updated_at=excluded.updated_at, metadata_json=excluded.metadata_json`,
-				r.BackendID, r.Name, r.Kind, r.URL, r.Priority, boolInt(r.SessionEnabled),
-				boolInt(r.ExecEnabled), r.MaxSessions, r.State, r.ConfigRevision, r.UpdatedAt, r.MetadataJSON); err != nil {
-				return fmt.Errorf("bridgedb: upsert component %q: %w", r.Name, err)
-			}
-		}
 		var err error
-		obs, err = s.setSourceObservationTx(ctx, tx, SourceDashComponents, observedAtMS, len(items), fp)
+		obs, err = s.writeDashComponentsTx(ctx, tx, b, observedAtMS)
 		return err
 	})
 	return obs, err
@@ -316,31 +362,33 @@ func (s *Store) ListDashComponents(ctx context.Context) ([]DashComponent, Source
 	return out, obs, nil
 }
 
-// SyncDashLeases replaces the importer's lease snapshot atomically.
-func (s *Store) SyncDashLeases(ctx context.Context, rows []DashLease, observedAtMS int64) (SourceObservation, error) {
-	if s.degraded != "" {
-		return SourceObservation{}, fmt.Errorf("bridgedb: degraded: %s", s.degraded)
-	}
+type dashLeaseBatch struct {
+	items []DashLease
+	keep  map[string]bool
+	fp    string
+}
+
+func (s *Store) prepareDashLeases(rows []DashLease) (dashLeaseBatch, error) {
 	items := make([]DashLease, 0, len(rows))
 	keep := make(map[string]bool, len(rows))
 	for _, r := range rows {
 		r.LeaseID = strings.TrimSpace(r.LeaseID)
 		if r.LeaseID == "" || len(r.LeaseID) > 256 {
-			return SourceObservation{}, fmt.Errorf("%w: lease_id must be 1..256 bytes", ErrInvalid)
+			return dashLeaseBatch{}, fmt.Errorf("%w: lease_id must be 1..256 bytes", ErrInvalid)
 		}
 		if keep[r.LeaseID] {
-			return SourceObservation{}, fmt.Errorf("%w: duplicate lease_id %q", ErrInvalid, r.LeaseID)
+			return dashLeaseBatch{}, fmt.Errorf("%w: duplicate lease_id %q", ErrInvalid, r.LeaseID)
 		}
 		keep[r.LeaseID] = true
 		switch r.Kind {
 		case "colab", "kaggle", "modelscope", "leased", "resident":
 		default:
-			return SourceObservation{}, fmt.Errorf("%w: lease kind %q", ErrInvalid, r.Kind)
+			return dashLeaseBatch{}, fmt.Errorf("%w: lease kind %q", ErrInvalid, r.Kind)
 		}
 		switch r.Source {
 		case "bridge", "colab-lab", "kaggle", "modelscope", "external":
 		default:
-			return SourceObservation{}, fmt.Errorf("%w: lease source %q", ErrInvalid, r.Source)
+			return dashLeaseBatch{}, fmt.Errorf("%w: lease source %q", ErrInvalid, r.Source)
 		}
 		if r.Role == "" {
 			r.Role = "active"
@@ -356,17 +404,17 @@ func (s *Store) SyncDashLeases(ctx context.Context, rows []DashLease, observedAt
 		switch r.State {
 		case "requested", "starting", "active", "draining", "lost", "stopped":
 		default:
-			return SourceObservation{}, fmt.Errorf("%w: lease state %q", ErrInvalid, r.State)
+			return dashLeaseBatch{}, fmt.Errorf("%w: lease state %q", ErrInvalid, r.State)
 		}
 		if len(r.Endpoint) > 2048 {
-			return SourceObservation{}, fmt.Errorf("%w: lease endpoint too long", ErrInvalid)
+			return dashLeaseBatch{}, fmt.Errorf("%w: lease endpoint too long", ErrInvalid)
 		}
 		if len(r.Reason) > 1024 {
 			r.Reason = r.Reason[:1024]
 		}
 		meta, err := markDashImportMetadata(r.MetadataJSON, 8192)
 		if err != nil {
-			return SourceObservation{}, err
+			return dashLeaseBatch{}, err
 		}
 		r.MetadataJSON = meta
 		if r.UpdatedAt <= 0 {
@@ -380,39 +428,55 @@ func (s *Store) SyncDashLeases(ctx context.Context, rows []DashLease, observedAt
 	slices.SortFunc(items, func(a, b DashLease) int { return strings.Compare(a.LeaseID, b.LeaseID) })
 	fp, err := canonicalFingerprint(items)
 	if err != nil {
+		return dashLeaseBatch{}, err
+	}
+	return dashLeaseBatch{items: items, keep: keep, fp: fp}, nil
+}
+
+func (s *Store) writeDashLeasesTx(ctx context.Context, tx *sql.Tx, b dashLeaseBatch, observedAtMS int64) (SourceObservation, error) {
+	if err := pruneImportedTx(ctx, tx, "leases", "lease_id", b.keep); err != nil {
+		return SourceObservation{}, err
+	}
+	for _, r := range b.items {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO leases(lease_id,request_id,kind,source,backend_id,backend,account,
+				instance_id,provider,role,state,generation,requested_at,starting_at,active_at,
+				draining_at,lost_at,stopped_at,expires_at,heartbeat_at,updated_at,
+				relay_group,endpoint,reason,metadata_json)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			ON CONFLICT(lease_id) DO UPDATE SET request_id=excluded.request_id,kind=excluded.kind,
+				source=excluded.source,backend_id=excluded.backend_id,backend=excluded.backend,
+				account=excluded.account,instance_id=excluded.instance_id,provider=excluded.provider,
+				role=excluded.role,state=excluded.state,generation=excluded.generation,
+				requested_at=excluded.requested_at,starting_at=excluded.starting_at,
+				active_at=excluded.active_at,draining_at=excluded.draining_at,lost_at=excluded.lost_at,
+				stopped_at=excluded.stopped_at,expires_at=excluded.expires_at,
+				heartbeat_at=excluded.heartbeat_at,updated_at=excluded.updated_at,
+				relay_group=excluded.relay_group,endpoint=excluded.endpoint,
+				reason=excluded.reason,metadata_json=excluded.metadata_json`,
+			r.LeaseID, r.RequestID, r.Kind, r.Source, r.BackendID, r.Backend, r.Account,
+			r.InstanceID, r.Provider, r.Role, r.State, r.Generation, r.RequestedAt,
+			r.StartingAt, r.ActiveAt, r.DrainingAt, r.LostAt, r.StoppedAt, r.ExpiresAt,
+			r.HeartbeatAt, r.UpdatedAt, r.RelayGroup, r.Endpoint, r.Reason, r.MetadataJSON); err != nil {
+			return SourceObservation{}, fmt.Errorf("bridgedb: upsert lease %q: %w", r.LeaseID, err)
+		}
+	}
+	return s.setSourceObservationTx(ctx, tx, SourceDashLeases, observedAtMS, len(b.items), b.fp)
+}
+
+// SyncDashLeases replaces the importer's lease snapshot atomically.
+func (s *Store) SyncDashLeases(ctx context.Context, rows []DashLease, observedAtMS int64) (SourceObservation, error) {
+	if s.degraded != "" {
+		return SourceObservation{}, fmt.Errorf("bridgedb: degraded: %s", s.degraded)
+	}
+	b, err := s.prepareDashLeases(rows)
+	if err != nil {
 		return SourceObservation{}, err
 	}
 	var obs SourceObservation
 	err = s.WithTx(ctx, func(tx *sql.Tx) error {
-		if err := pruneImportedTx(ctx, tx, "leases", "lease_id", keep); err != nil {
-			return err
-		}
-		for _, r := range items {
-			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO leases(lease_id,request_id,kind,source,backend_id,backend,account,
-					instance_id,provider,role,state,generation,requested_at,starting_at,active_at,
-					draining_at,lost_at,stopped_at,expires_at,heartbeat_at,updated_at,
-					relay_group,endpoint,reason,metadata_json)
-				VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-				ON CONFLICT(lease_id) DO UPDATE SET request_id=excluded.request_id,kind=excluded.kind,
-					source=excluded.source,backend_id=excluded.backend_id,backend=excluded.backend,
-					account=excluded.account,instance_id=excluded.instance_id,provider=excluded.provider,
-					role=excluded.role,state=excluded.state,generation=excluded.generation,
-					requested_at=excluded.requested_at,starting_at=excluded.starting_at,
-					active_at=excluded.active_at,draining_at=excluded.draining_at,lost_at=excluded.lost_at,
-					stopped_at=excluded.stopped_at,expires_at=excluded.expires_at,
-					heartbeat_at=excluded.heartbeat_at,updated_at=excluded.updated_at,
-					relay_group=excluded.relay_group,endpoint=excluded.endpoint,
-					reason=excluded.reason,metadata_json=excluded.metadata_json`,
-				r.LeaseID, r.RequestID, r.Kind, r.Source, r.BackendID, r.Backend, r.Account,
-				r.InstanceID, r.Provider, r.Role, r.State, r.Generation, r.RequestedAt,
-				r.StartingAt, r.ActiveAt, r.DrainingAt, r.LostAt, r.StoppedAt, r.ExpiresAt,
-				r.HeartbeatAt, r.UpdatedAt, r.RelayGroup, r.Endpoint, r.Reason, r.MetadataJSON); err != nil {
-				return fmt.Errorf("bridgedb: upsert lease %q: %w", r.LeaseID, err)
-			}
-		}
 		var err error
-		obs, err = s.setSourceObservationTx(ctx, tx, SourceDashLeases, observedAtMS, len(items), fp)
+		obs, err = s.writeDashLeasesTx(ctx, tx, b, observedAtMS)
 		return err
 	})
 	return obs, err
@@ -450,20 +514,22 @@ func (s *Store) ListDashLeases(ctx context.Context) ([]DashLease, SourceObservat
 	return out, obs, nil
 }
 
-// SyncDashSessions replaces the importer's session summary snapshot.
-func (s *Store) SyncDashSessions(ctx context.Context, rows []DashSession, observedAtMS int64) (SourceObservation, error) {
-	if s.degraded != "" {
-		return SourceObservation{}, fmt.Errorf("bridgedb: degraded: %s", s.degraded)
-	}
+type dashSessionBatch struct {
+	items []DashSession
+	keep  map[string]bool
+	fp    string
+}
+
+func (s *Store) prepareDashSessions(rows []DashSession, observedAtMS int64) (dashSessionBatch, error) {
 	items := make([]DashSession, 0, len(rows))
 	keep := make(map[string]bool, len(rows))
 	for _, r := range rows {
 		r.SessionID = strings.TrimSpace(r.SessionID)
 		if r.SessionID == "" || len(r.SessionID) > 256 {
-			return SourceObservation{}, fmt.Errorf("%w: session_id must be 1..256 bytes", ErrInvalid)
+			return dashSessionBatch{}, fmt.Errorf("%w: session_id must be 1..256 bytes", ErrInvalid)
 		}
 		if keep[r.SessionID] {
-			return SourceObservation{}, fmt.Errorf("%w: duplicate session_id %q", ErrInvalid, r.SessionID)
+			return dashSessionBatch{}, fmt.Errorf("%w: duplicate session_id %q", ErrInvalid, r.SessionID)
 		}
 		keep[r.SessionID] = true
 		if r.State == "" {
@@ -476,7 +542,7 @@ func (s *Store) SyncDashSessions(ctx context.Context, rows []DashSession, observ
 		}
 		meta, err := markDashImportMetadata(r.MetadataJSON, 8192)
 		if err != nil {
-			return SourceObservation{}, err
+			return dashSessionBatch{}, err
 		}
 		r.MetadataJSON = meta
 		if r.StartedAt <= 0 {
@@ -496,33 +562,49 @@ func (s *Store) SyncDashSessions(ctx context.Context, rows []DashSession, observ
 	slices.SortFunc(items, func(a, b DashSession) int { return strings.Compare(a.SessionID, b.SessionID) })
 	fp, err := canonicalFingerprint(items)
 	if err != nil {
+		return dashSessionBatch{}, err
+	}
+	return dashSessionBatch{items: items, keep: keep, fp: fp}, nil
+}
+
+func (s *Store) writeDashSessionsTx(ctx context.Context, tx *sql.Tx, b dashSessionBatch, observedAtMS int64) (SourceObservation, error) {
+	if err := pruneImportedTx(ctx, tx, "sessions", "session_id", b.keep); err != nil {
+		return SourceObservation{}, err
+	}
+	for _, r := range b.items {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO sessions(session_id,lane_id,instance_id,external_id,trace,agent,backend,
+				mode,state,pid,started_at,heartbeat_at,ended_at,exit_code,reason,metadata_json)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			ON CONFLICT(session_id) DO UPDATE SET lane_id=excluded.lane_id,
+				instance_id=excluded.instance_id,external_id=excluded.external_id,
+				trace=excluded.trace,agent=excluded.agent,backend=excluded.backend,
+				mode=excluded.mode,state=excluded.state,pid=excluded.pid,
+				started_at=excluded.started_at,heartbeat_at=excluded.heartbeat_at,
+				ended_at=excluded.ended_at,exit_code=excluded.exit_code,
+				reason=excluded.reason,metadata_json=excluded.metadata_json`,
+			r.SessionID, r.LaneID, r.InstanceID, r.ExternalID, r.Trace, r.Agent,
+			r.Backend, r.Mode, r.State, r.PID, r.StartedAt, r.HeartbeatAt,
+			r.EndedAt, r.ExitCode, r.Reason, r.MetadataJSON); err != nil {
+			return SourceObservation{}, fmt.Errorf("bridgedb: upsert session %q: %w", r.SessionID, err)
+		}
+	}
+	return s.setSourceObservationTx(ctx, tx, SourceDashSessions, observedAtMS, len(b.items), b.fp)
+}
+
+// SyncDashSessions replaces the importer's session summary snapshot.
+func (s *Store) SyncDashSessions(ctx context.Context, rows []DashSession, observedAtMS int64) (SourceObservation, error) {
+	if s.degraded != "" {
+		return SourceObservation{}, fmt.Errorf("bridgedb: degraded: %s", s.degraded)
+	}
+	b, err := s.prepareDashSessions(rows, observedAtMS)
+	if err != nil {
 		return SourceObservation{}, err
 	}
 	var obs SourceObservation
 	err = s.WithTx(ctx, func(tx *sql.Tx) error {
-		if err := pruneImportedTx(ctx, tx, "sessions", "session_id", keep); err != nil {
-			return err
-		}
-		for _, r := range items {
-			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO sessions(session_id,lane_id,instance_id,external_id,trace,agent,backend,
-					mode,state,pid,started_at,heartbeat_at,ended_at,exit_code,reason,metadata_json)
-				VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-				ON CONFLICT(session_id) DO UPDATE SET lane_id=excluded.lane_id,
-					instance_id=excluded.instance_id,external_id=excluded.external_id,
-					trace=excluded.trace,agent=excluded.agent,backend=excluded.backend,
-					mode=excluded.mode,state=excluded.state,pid=excluded.pid,
-					started_at=excluded.started_at,heartbeat_at=excluded.heartbeat_at,
-					ended_at=excluded.ended_at,exit_code=excluded.exit_code,
-					reason=excluded.reason,metadata_json=excluded.metadata_json`,
-				r.SessionID, r.LaneID, r.InstanceID, r.ExternalID, r.Trace, r.Agent,
-				r.Backend, r.Mode, r.State, r.PID, r.StartedAt, r.HeartbeatAt,
-				r.EndedAt, r.ExitCode, r.Reason, r.MetadataJSON); err != nil {
-				return fmt.Errorf("bridgedb: upsert session %q: %w", r.SessionID, err)
-			}
-		}
 		var err error
-		obs, err = s.setSourceObservationTx(ctx, tx, SourceDashSessions, observedAtMS, len(items), fp)
+		obs, err = s.writeDashSessionsTx(ctx, tx, b, observedAtMS)
 		return err
 	})
 	return obs, err
@@ -558,12 +640,12 @@ func (s *Store) ListDashSessions(ctx context.Context) ([]DashSession, SourceObse
 	return out, obs, nil
 }
 
-// SyncDashEvents appends idempotent event rows and records an events coverage
-// watermark. Events are append-only: a snapshot does not rewrite history.
-func (s *Store) SyncDashEvents(ctx context.Context, rows []EventInput, observedAtMS int64) (SourceObservation, error) {
-	if s.degraded != "" {
-		return SourceObservation{}, fmt.Errorf("bridgedb: degraded: %s", s.degraded)
-	}
+type dashEventBatch struct {
+	items []EventInput
+	fp    string
+}
+
+func (s *Store) prepareDashEvents(rows []EventInput) (dashEventBatch, error) {
 	items := make([]EventInput, 0, len(rows))
 	dedupeSeen := make(map[string]bool, len(rows))
 	keys := make([]string, 0, len(rows))
@@ -572,21 +654,21 @@ func (s *Store) SyncDashEvents(ctx context.Context, rows []EventInput, observedA
 			in.Source = s.opts.Source
 		}
 		if !validSources[in.Source] {
-			return SourceObservation{}, fmt.Errorf("%w: source %q", ErrInvalid, in.Source)
+			return dashEventBatch{}, fmt.Errorf("%w: source %q", ErrInvalid, in.Source)
 		}
 		if in.Level == "" {
 			in.Level = "info"
 		}
 		if !validLevels[in.Level] {
-			return SourceObservation{}, fmt.Errorf("%w: level %q", ErrInvalid, in.Level)
+			return dashEventBatch{}, fmt.Errorf("%w: level %q", ErrInvalid, in.Level)
 		}
 		in.Kind = strings.TrimSpace(in.Kind)
 		if in.Kind == "" {
-			return SourceObservation{}, fmt.Errorf("%w: event kind required", ErrInvalid)
+			return dashEventBatch{}, fmt.Errorf("%w: event kind required", ErrInvalid)
 		}
 		payload, err := normalizeJSON(in.PayloadJSON, maxEventPayloadBytes)
 		if err != nil {
-			return SourceObservation{}, err
+			return dashEventBatch{}, err
 		}
 		in.PayloadJSON = payload
 		if len(in.Message) > 4096 {
@@ -607,32 +689,128 @@ func (s *Store) SyncDashEvents(ctx context.Context, rows []EventInput, observedA
 	slices.Sort(keys)
 	fp, err := canonicalFingerprint(keys)
 	if err != nil {
+		return dashEventBatch{}, err
+	}
+	return dashEventBatch{items: items, fp: fp}, nil
+}
+
+func (s *Store) writeDashEventsTx(ctx context.Context, tx *sql.Tx, b dashEventBatch, observedAtMS int64) (SourceObservation, error) {
+	now := s.nowMS()
+	for _, in := range b.items {
+		occurred := in.OccurredAt
+		if occurred == 0 {
+			occurred = now
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO events(event_id,occurred_at,received_at,source,instance_id,level,kind,
+				trace,session_id,lane_id,lease_id,backend,message,payload_json,dedupe_key)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			ON CONFLICT(dedupe_key) DO NOTHING`,
+			newUUID(), occurred, now, in.Source, in.InstanceID, in.Level, in.Kind,
+			in.Trace, in.SessionID, in.LaneID, in.LeaseID, in.Backend, in.Message,
+			in.PayloadJSON, in.DedupeKey); err != nil {
+			return SourceObservation{}, fmt.Errorf("bridgedb: import event %q: %w", in.DedupeKey, err)
+		}
+	}
+	return s.setSourceObservationTx(ctx, tx, SourceDashEvents, observedAtMS, len(b.items), b.fp)
+}
+
+// SyncDashEvents appends idempotent event rows and records an events coverage
+// watermark. Events are append-only: a snapshot does not rewrite history.
+func (s *Store) SyncDashEvents(ctx context.Context, rows []EventInput, observedAtMS int64) (SourceObservation, error) {
+	if s.degraded != "" {
+		return SourceObservation{}, fmt.Errorf("bridgedb: degraded: %s", s.degraded)
+	}
+	b, err := s.prepareDashEvents(rows)
+	if err != nil {
 		return SourceObservation{}, err
 	}
 	var obs SourceObservation
 	err = s.WithTx(ctx, func(tx *sql.Tx) error {
-		now := s.nowMS()
-		for _, in := range items {
-			occurred := in.OccurredAt
-			if occurred == 0 {
-				occurred = now
-			}
-			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO events(event_id,occurred_at,received_at,source,instance_id,level,kind,
-					trace,session_id,lane_id,lease_id,backend,message,payload_json,dedupe_key)
-				VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-				ON CONFLICT(dedupe_key) DO NOTHING`,
-				newUUID(), occurred, now, in.Source, in.InstanceID, in.Level, in.Kind,
-				in.Trace, in.SessionID, in.LaneID, in.LeaseID, in.Backend, in.Message,
-				in.PayloadJSON, in.DedupeKey); err != nil {
-				return fmt.Errorf("bridgedb: import event %q: %w", in.DedupeKey, err)
-			}
-		}
 		var err error
-		obs, err = s.setSourceObservationTx(ctx, tx, SourceDashEvents, observedAtMS, len(items), fp)
+		obs, err = s.writeDashEventsTx(ctx, tx, b, observedAtMS)
 		return err
 	})
 	return obs, err
+}
+
+// SyncDashSnapshot validates all present domains before writing them in one
+// transaction. The state owner calls this so collect-dash never opens SQLite.
+func (s *Store) SyncDashSnapshot(ctx context.Context, snap DashSnapshot) (DashSyncResult, error) {
+	if s.degraded != "" {
+		return DashSyncResult{}, fmt.Errorf("bridgedb: degraded: %s", s.degraded)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	observedAtMS := snap.ObservedAtMS
+	if observedAtMS <= 0 {
+		observedAtMS = s.nowMS()
+	}
+	var compBatch dashComponentBatch
+	var leaseBatch dashLeaseBatch
+	var sessBatch dashSessionBatch
+	var evBatch dashEventBatch
+	var err error
+	if snap.ComponentsPresent {
+		if compBatch, err = s.prepareDashComponents(snap.Components); err != nil {
+			return DashSyncResult{}, err
+		}
+	}
+	if snap.LeasesPresent {
+		if leaseBatch, err = s.prepareDashLeases(snap.Leases); err != nil {
+			return DashSyncResult{}, err
+		}
+	}
+	if snap.SessionsPresent {
+		if sessBatch, err = s.prepareDashSessions(snap.Sessions, observedAtMS); err != nil {
+			return DashSyncResult{}, err
+		}
+	}
+	if snap.EventsPresent {
+		if evBatch, err = s.prepareDashEvents(snap.Events); err != nil {
+			return DashSyncResult{}, err
+		}
+	}
+	res := DashSyncResult{Target: s.path, ObservedAtMS: observedAtMS}
+	if !snap.ComponentsPresent && !snap.LeasesPresent && !snap.SessionsPresent && !snap.EventsPresent {
+		return res, nil
+	}
+	err = s.WithTx(ctx, func(tx *sql.Tx) error {
+		if snap.ComponentsPresent {
+			obs, err := s.writeDashComponentsTx(ctx, tx, compBatch, observedAtMS)
+			if err != nil {
+				return err
+			}
+			res.Components = &obs
+		}
+		if snap.LeasesPresent {
+			obs, err := s.writeDashLeasesTx(ctx, tx, leaseBatch, observedAtMS)
+			if err != nil {
+				return err
+			}
+			res.Leases = &obs
+		}
+		if snap.SessionsPresent {
+			obs, err := s.writeDashSessionsTx(ctx, tx, sessBatch, observedAtMS)
+			if err != nil {
+				return err
+			}
+			res.Sessions = &obs
+		}
+		if snap.EventsPresent {
+			obs, err := s.writeDashEventsTx(ctx, tx, evBatch, observedAtMS)
+			if err != nil {
+				return err
+			}
+			res.Events = &obs
+		}
+		return nil
+	})
+	if err != nil {
+		return DashSyncResult{}, err
+	}
+	return res, nil
 }
 
 // American spelling alias used by callers that prefer the dominant package style.

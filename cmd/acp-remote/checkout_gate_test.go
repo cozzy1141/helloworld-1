@@ -22,6 +22,7 @@ import (
 type checkoutGateClient struct {
 	probeOut  string
 	reachable bool
+	originOut string
 	pushed    int
 	probedDir string
 	files     map[string][]byte
@@ -68,6 +69,12 @@ func (f *checkoutGateClient) Exec(_ context.Context, req client.ExecReq, onEvent
 		}
 		return 0, nil
 	case checkoutOriginReachableScript:
+		if f.originOut != "" {
+			if onEvent != nil {
+				onEvent(client.Event{T: "out", D: base64.StdEncoding.EncodeToString([]byte(f.originOut))})
+			}
+			return 0, nil
+		}
 		if f.reachable {
 			return 0, nil
 		}
@@ -188,6 +195,101 @@ func TestCheckoutGateQuarantinesUnreachableOrigin(t *testing.T) {
 	st.Reload()
 	if h := st.Health["colab-a"]; !strings.Contains(h.CheckoutReason, "不可达") {
 		t.Fatalf("原因应说明 origin 不可达：%+v", h)
+	}
+}
+
+// 失败原文必须可分型：DNS/403/404/缺 insteadOf/空载不能在隔离原因里
+// 全部折叠成同一句“origin 不可达”。
+func TestCheckoutGateOriginFailureKeepsClassAndRawDetail(t *testing.T) {
+	baseProbe := "exists=1\ngitdir=1\nhead=1\norigin=https://code.example/stickland1101/newapi.git\n"
+	effective := "effective=https://code.example/v1/cred/v1/git/git/github/stickland1101/newapi.git\n"
+	cases := []struct {
+		name      string
+		originOut string
+		want      []string
+		forbid    string
+	}{
+		{
+			name: "dns",
+			originOut: "probe_rc=128\nrefs=0\n" + effective +
+				"err=fatal: unable to access 'https://code.example/x': Could not resolve host: code.example\n",
+			want: []string{"DNS 解析失败", "Could not resolve host"},
+		},
+		{
+			name: "403",
+			originOut: "probe_rc=128\nrefs=0\n" + effective +
+				"err=fatal: unable to access 'https://code.example/x': The requested URL returned error: 403\n",
+			want: []string{"HTTP 403", "returned error: 403"},
+		},
+		{
+			name: "404",
+			originOut: "probe_rc=128\nrefs=0\n" + effective +
+				"err=fatal: unable to access 'https://code.example/x': The requested URL returned error: 404\n",
+			want: []string{"HTTP 404", "returned error: 404"},
+		},
+		{
+			name: "no insteadOf",
+			originOut: "probe_rc=128\nrefs=0\n" +
+				"effective=https://code.example/stickland1101/newapi.git\n" +
+				"err=fatal: could not read Username for 'https://code.example': terminal prompts disabled\n",
+			want: []string{"缺 insteadOf 改写", "could not read Username"},
+		},
+		{
+			name:      "empty",
+			originOut: "probe_rc=0\nrefs=0\n" + effective,
+			want:      []string{"空载", "0 refs"},
+		},
+		{
+			name: "redacts userinfo",
+			originOut: "probe_rc=128\nrefs=0\n" + effective +
+				"err=fatal: unable to access 'https://user:secret@code.example/x': error 403\n",
+			want:   []string{"HTTP 403", "<redacted>@code.example"},
+			forbid: "secret",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			local := writeWorkspace(t, map[string]string{"go.mod": "module x\n"})
+			remote := "/work/newapi"
+			st := checkoutGateState(t)
+			fc := &checkoutGateClient{probeOut: baseProbe, originOut: tc.originOut}
+			r := checkoutGateRunner(t, local, remote, st)
+			err := r.ensureCheckoutReady(context.Background(), fc, "colab-a", remote)
+			if !errors.Is(err, errCheckoutQuarantined) {
+				t.Fatalf("分型失败应隔离，got %v", err)
+			}
+			st.Reload()
+			got := st.Health["colab-a"].CheckoutReason
+			for _, want := range tc.want {
+				if !strings.Contains(got, want) {
+					t.Fatalf("隔离原因缺 %q: %q", want, got)
+				}
+			}
+			if tc.forbid != "" && strings.Contains(got, tc.forbid) {
+				t.Fatalf("隔离原因泄漏 %q: %q", tc.forbid, got)
+			}
+		})
+	}
+}
+
+func TestCheckoutGateStructuredOriginReady(t *testing.T) {
+	local := writeWorkspace(t, map[string]string{"go.mod": "module x\n"})
+	remote := "/work/newapi"
+	st := checkoutGateState(t)
+	fc := &checkoutGateClient{
+		probeOut:  "exists=1\ngitdir=1\nhead=1\ntarget=1\norigin=https://code.example/stickland1101/newapi.git\n",
+		originOut: "probe_rc=0\nrefs=12\neffective=https://code.example/v1/cred/v1/git/git/github/stickland1101/newapi.git\n",
+	}
+	r := checkoutGateRunner(t, local, remote, st)
+	if err := r.ensureCheckoutReady(context.Background(), fc, "colab-a", remote); err != nil {
+		t.Fatalf("有 refs 的 origin 应放行：%v", err)
+	}
+	if fc.pushed != 0 {
+		t.Fatalf("就绪探测不应重推，pushed=%d", fc.pushed)
+	}
+	st.Reload()
+	if h := st.Health["colab-a"]; h.CheckoutQuarantined {
+		t.Fatalf("就绪探测不应隔离：%+v", h)
 	}
 }
 
