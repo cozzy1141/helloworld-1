@@ -36,6 +36,9 @@ COMPOSE = ROOT / "deploy/docker/compose.control.yml"
 DOCKERFILE = ROOT / "deploy/docker/Dockerfile"
 SYSTEMD_SINK = ROOT / "deploy/systemd/bridge-laneq-sink.service"
 SYSTEMD_OWNER = ROOT / "deploy/systemd/bridge-laneq-owner.service"
+DOCKER_ENV_EXAMPLE = ROOT / "deploy/docker/laneq.env.example"
+SYSTEMD_ENV_EXAMPLE = ROOT / "deploy/systemd/laneq.env.example"
+COMPOSE_README = ROOT / "deploy/docker/README.control-compose.md"
 SYNTHETIC_TOKEN = "synthetic-laneq-owner-token-NOT-REAL"
 
 
@@ -96,6 +99,15 @@ class ComposeWiringTest(unittest.TestCase):
         self.assertIn("-health-listen 127.0.0.1:8790", owner)
         self.assertIn("Restart=always", owner)
         self.assertIn("EnvironmentFile=/etc/bridge/laneq.env", owner)
+
+    def test_env_examples_document_shadow_isolation(self) -> None:
+        # G1 guard: shadow serve/sink refuse implicit production state, so the
+        # shipped canary docs must tell the operator to set all three paths.
+        required = ("BRIDGE_LANE_QUEUE", "BRIDGE_DISPATCH_LEDGER", "BRIDGE_LANE_SINK_LEDGER")
+        for path in (DOCKER_ENV_EXAMPLE, SYSTEMD_ENV_EXAMPLE, COMPOSE_README):
+            text = path.read_text(encoding="utf-8")
+            for key in required:
+                self.assertIn(key, text, f"{path} must document {key} for shadow isolation")
 
 
 class EntrypointTest(unittest.TestCase):
