@@ -98,7 +98,7 @@ git merge-base --is-ancestor <tip> origin/beta   # rc=0 即 beta 祖先
 | 删除候选 | **0** |
 | 本轮已删 | **0** |
 | 真实分支删除真跑 rc | **N/A**（无候选，未对任何真实分支执行） |
-| 删除通路探测 | HTTP 403，`rc=1`（见第 7 节，不重试） |
+| 删除通路探测 | 不存在 ref：HTTP 403，`rc=1`；自有分支 dry-run：`rc=0`（见第 7 节，403 不重试） |
 | 删后 `ls-remote` 复核 | 仍 **28** 支，与快照逐名一致 |
 
 推送删除计数：已删 0 / 剩余 28。
@@ -116,11 +116,22 @@ Everything up-to-date
 rc=1
 ```
 
-按“403 如实记清单不重试”，未重试；未对任何真实分支执行删除。
+按“403 如实记清单不重试”，未重试。
+
+对已存在的自有分支再做删除 dry-run（不发送更新，无删除效果）：
+
+```text
+$ git push --dry-run origin --delete fix/cleanup-colab6-20261219
+To https://code.stickland.top/<cred>/github/stickland1101/colab-lab.git
+ - [deleted]         fix/cleanup-colab6-20261219
+rc=0
+```
+
+dry-run 后 `ls-remote` 复核该支仍在：`b7726cc1bfd2878b0badaf36ae80d65f32bdfa3c`。未对任何真实分支执行删除。
 
 ## 8. 新问题
 
-1. **删除通路 403**：对不存在 ref 的删除请求返回 HTTP 403（`rc=1`）。影响：未来若有删除候选，经该 broker 路径可能同样被拒。建议：由 owner/executor 核查删除 capability 授权，不要盲目重试。
+1. **删除通路 403（仅不存在 ref）**：对不存在 ref 的删除请求返回 HTTP 403（`rc=1`）；对已存在自有分支的删除 dry-run 为 `rc=0`。影响：403 可能来自 ref 不存在而非权限，真实删除仍未验证（本轮无候选）。建议：有候选时先 dry-run 再真删，403 不重试。
 2. **main/beta 分叉**：`rev-list --left-right --count main...beta` = `1 16`（main 有 1 个合并提交不在 beta，beta 领先 16）。观察项，非阻断；提升方向仍为 beta → main。
 3. **源 checkout 为 shallow**：`/work/colab-lab` 的 clone 是 shallow，基于它做祖先证明不可靠。本次改用 broker 完整 clone（未 `--unshallow`）。建议 clone 配方注明此坑。
 4. **6594/6597/6608 映射未全证实**：无法从本地 refs/报告唯一对应；所有未合支默认保留，无盲删。
