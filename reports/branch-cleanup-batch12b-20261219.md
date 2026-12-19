@@ -61,11 +61,11 @@ CLEANUP-BATCH12B-DONE
 
 | branch | deletion result | ls-remote recheck |
 |---|---|---|
-| fix/merge-bridge-batch-bq-202619 | HTTP 403 (forbidden) | still exists: ea8041f |
-| fix/merge-bridge-batch-bw-202619 | HTTP 403 (forbidden) | still exists: 7f67f30 |
-| fix/merge-bridge-batch-z-202618 | HTTP 403 (forbidden) | still exists: df6c159 |
-| fix/merge-bridge-batch54-202617 | HTTP 403 (forbidden) | still exists: 152abbd |
-| fix/branch-cleanup-batch7-202619 | HTTP 403 (forbidden) | still exists: 272dd5a |
+| fix/merge-bridge-batch-bq-20261219 | HTTP 403 (forbidden) | still exists: ea8041f |
+| fix/merge-bridge-batch-bw-20261219 | HTTP 403 (forbidden) | still exists: 7f67f30 |
+| fix/merge-bridge-batch-z-20261218 | HTTP 403 (forbidden) | still exists: df6c159 |
+| fix/merge-bridge-batch54-20261217 | HTTP 403 (forbidden) | still exists: 152abbd |
+| fix/branch-cleanup-batch7-20261219 | HTTP 403 (forbidden) | still exists: 272dd5a |
 
 *Per rule: 403 recorded as-is, no retry attempted.*
 
