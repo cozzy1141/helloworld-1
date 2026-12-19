@@ -3,6 +3,7 @@ package sched
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -309,6 +310,27 @@ func TestCloseZombieSessionsMaxCloseLimit(t *testing.T) {
 	// oldest updated_at first: 5708 (old-1s) before 5707
 	if api.updates[0].ID != 5708 {
 		t.Fatalf("closed %d, want oldest 5708", api.updates[0].ID)
+	}
+}
+
+func TestCloseZombieSessionsDefaultUnlimitedNoCapAtFive(t *testing.T) {
+	root := t.TempDir()
+	oldT := zombieTestNow.Add(-36 * time.Hour)
+	var convs []CodegConversationSummary
+	for i := 0; i < 8; i++ {
+		ext := fmt.Sprintf("ext-nolimit-%d", i)
+		writeZombieTranscript(t, root, "custom:pi-remote", ext, oldT.Add(-time.Duration(i)*time.Second), "{\"k\":\"header\"}\n")
+		convs = append(convs, zombieSummary(int64(6000+i), ext, oldT))
+	}
+	api := &fakeZombieAPI{convs: convs}
+	cfg := zombieBaseConfig(api, root)
+	cfg.MaxClose = 0 // default: no self-imposed cap
+	rep, err := CloseZombieSessions(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Closed != 8 || rep.SkippedLimit != 0 || len(api.updates) != 8 {
+		t.Fatalf("default must not stop at old invented cap 5: report=%+v updates=%d", rep, len(api.updates))
 	}
 }
 

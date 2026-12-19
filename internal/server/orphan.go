@@ -86,11 +86,9 @@ const (
 	// defaultOrphanScanInterval / defaultOrphanMaxKills 是 New() 在调用方未配置
 	// 时的默认值；OrphanScanDryRun 同样默认 true（首发 dry-run，只记日志不杀）。
 	defaultOrphanScanInterval = 60 * time.Second
-	defaultOrphanMaxKills     = 10
-
-	// defaultDestroyMaxPgids 是 New() 在调用方未配置 destroy 段时的默认值：
-	// 每次 destroy 最多补杀的逃逸进程组数；DestroyDryRun 同样默认 true。
-	defaultDestroyMaxPgids = 10
+	// 0 表示默认不设单次扫描/销毁数量上限；防误伤靠 dry-run/归属复核。
+	defaultOrphanMaxKills  = 0
+	defaultDestroyMaxPgids = 0
 )
 
 // tombstone 是一条已销毁会话在 destroy 时刻的进程树快照。
@@ -388,8 +386,8 @@ func (s *Server) destroyEscaped(id string, leaderPid int, snap *tombstoneData, t
 	}
 	livePgids, livePids, selfPid, selfPgid := s.liveSets(table)
 	maxPids := 5 * s.cfg.DestroyMaxPgids
-	if maxPids <= 0 {
-		maxPids = 5 * defaultDestroyMaxPgids
+	if maxPids < 0 {
+		maxPids = 0
 	}
 	dryRun := s.cfg.DestroyDryRun
 
@@ -422,7 +420,7 @@ func (s *Server) destroyEscaped(id string, leaderPid int, snap *tombstoneData, t
 			skipped++
 			continue
 		}
-		if killed >= maxPids {
+		if maxPids > 0 && killed >= maxPids {
 			truncated = true
 			skipped++
 			continue
@@ -532,8 +530,8 @@ func (s *Server) scanTombstone(table map[int]procEntry, tb *tombstone, livePgids
 	sort.Ints(pgids)
 
 	maxPgids := s.cfg.OrphanScanMaxKills
-	if maxPgids <= 0 {
-		maxPgids = defaultOrphanMaxKills
+	if maxPgids < 0 {
+		maxPgids = 0
 	}
 	maxPids := 5 * maxPgids
 	dryRun := s.cfg.OrphanScanDryRun
@@ -545,7 +543,7 @@ func (s *Server) scanTombstone(table map[int]procEntry, tb *tombstone, livePgids
 	// dry-run 下不摘除（dry-run 只是观察，enforce 翻过来后还要凭墓碑动手）。
 	all8787 := len(cands) > 0 && !dryRun
 	for _, pgid := range pgids {
-		if killedPgids >= maxPgids || killedPids >= maxPids {
+		if maxPgids > 0 && (killedPgids >= maxPgids || killedPids >= maxPids) {
 			truncated = true
 			break
 		}

@@ -141,7 +141,7 @@ func parseReapFlags(args []string, policy sched.Policy, cfgPath string) reapOpti
 	bootstrap := fs.Bool("bootstrap-orphans", false, "一次性清理“从未观察到活跃”的历史孤儿；务必先 -dry-run")
 	noSigkill := fs.Bool("no-sigkill", false, "只发 SIGTERM，不做 SIGKILL 兜底")
 	grace := fs.Duration("grace", time.Duration(policy.Reap.GraceS)*time.Second, "SIGTERM 后等待多久再考虑 SIGKILL")
-	maxKills := fs.Int("max-kills", policy.Reap.MaxKills, "单次最多处理的进程数；<0 表示不限")
+	maxKills := fs.Int("max-kills", policy.Reap.MaxKills, "单次最多处理的进程数；<=0 表示不限")
 	noDisconnectZombies := fs.Bool("no-disconnect-zombies", false, "不清理 adapter 已死但 codeg 线程仍在的僵尸连接")
 	zombieMinAge := fs.Duration("zombie-min-age", time.Duration(policy.Reap.ZombieMinAgeS)*time.Second, "僵尸 acp-conn 的判定阈值（不低于 60s）")
 	noDisconnectQueued := fs.Bool("no-disconnect-queued", false, "不断开“adapter 空转（agent 已退出）”的排队超时连接")
@@ -240,8 +240,8 @@ type reapRunner struct {
 func newReapRunner(o reapOptions, policy sched.Policy) *reapRunner {
 	r := &reapRunner{opts: o, cgroup: o.cgroup, interval: o.interval}
 	r.reserve = policy.Local.MemReserveMB
-	if r.reserve <= 0 {
-		r.reserve = 300
+	if r.reserve < 0 {
+		r.reserve = 0
 	}
 	r.cfg = sched.ReapConfig{
 		CgroupPath:          o.cgroup,

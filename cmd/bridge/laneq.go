@@ -105,7 +105,7 @@ func cmdLaneq(args []string) {
 	dispatchTimeout := fs.Duration("dispatch-timeout", 15*time.Second, "serve: 单次派发 HTTP 超时")
 	grantLease := fs.Duration("grant-lease", lanequeue.DefaultGrantLease, "serve: granted 票据租约")
 	retryBackoff := fs.Duration("retry-backoff", lanequeue.DefaultRetryBackoff, "serve: 失败后的默认退避")
-	maxBatch := fs.Int("max-batch", 64, "serve: 单 tick 最多派发多少票")
+	maxBatch := fs.Int("max-batch", 0, "serve: 单 tick 最多派发多少票（0=不限）")
 	dispatchedTTL := fs.Duration("dispatched-ttl", lanequeue.DefaultDispatchedTTL, "serve: dispatched 无回执超时后转 unknown")
 	configPath := fs.String("config", defaultConfigPath(), "serve: backends.json 路径（router 健康探测）")
 	inboxRoot := fs.String("inbox-root", laneinbox.DefaultRoot(), "serve/inbox-wake: lane inbox 目录（空=关闭 serve 的 inbox 唤醒轮询）")
@@ -141,7 +141,7 @@ func cmdLaneq(args []string) {
 	settleSpawn := fs.Duration("settle-spawn-after", envDuration("BRIDGE_LANE_SETTLE_SPAWN_AFTER", lanequeue.DefaultSettleSpawnAfter), "serve: 空壳（无 external/转录/inbox）多久后 failed spawn")
 	settleBlockedGrace := fs.Duration("settle-blocked-grace", envDuration("BRIDGE_LANE_SETTLE_BLOCKED_GRACE", lanequeue.DefaultSettleBlockedGrace), "serve: blocked inbox 宽限期，超期转 unknown")
 	settleTailBytes := fs.Int64("settle-tail-bytes", envInt64("BRIDGE_LANE_SETTLE_TAIL_BYTES", lanequeue.DefaultSettleTailBytes), "serve: 单次转录尾部读取上限")
-	settleMaxTickets := fs.Int("settle-max-tickets", int(envInt64("BRIDGE_LANE_SETTLE_MAX_TICKETS", int64(lanequeue.DefaultSettleMaxTickets))), "serve: 每 tick 最多结算多少 dispatched 票")
+	settleMaxTickets := fs.Int("settle-max-tickets", int(envInt64("BRIDGE_LANE_SETTLE_MAX_TICKETS", int64(lanequeue.DefaultSettleMaxTickets))), "serve: 每 tick 最多结算多少 dispatched 票（0=不限）")
 
 	flagArgs, rest := splitFlags(args, "json", "quiet", "once", "poll", "sink-paused")
 	fs.Parse(flagArgs)

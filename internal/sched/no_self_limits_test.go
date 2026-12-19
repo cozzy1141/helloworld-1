@@ -40,7 +40,7 @@ func TestLocalMemFitsUnknownVsExhausted(t *testing.T) {
 func TestDefaultPolicyStillBacksOffOnRealMemPressure(t *testing.T) {
 	p := DefaultPolicy()
 	p.Mode = ModeEnforce
-	m, _ := newTestManager(t, p, testUsage(100, 400, 0, 0))
+	m, _ := newTestManager(t, p, testUsage(0, 400, 0, 0))
 	d, err := m.Decide(Request{Key: "sid:oom", Agent: "claude", Pin: "local", RemoteCapable: true,
 		Candidates: []Candidate{testCandidate("agent", 50, 0, 0)}})
 	if err != nil {

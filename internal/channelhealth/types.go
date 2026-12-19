@@ -59,10 +59,10 @@ const (
 	// transfer chain after observation PASS (quota 1); failures reset quota to 0.
 	TempModelID = "TEMP_MODEL"
 
-	// StableModel in-flight usage policy: min 1, max 2, hard cap 2.
-	DefaultStableInFlightMin = 1
-	DefaultStableInFlightMax = 2
-	DefaultStableHardCap     = 2
+	// StableModel in-flight usage policy: 0 means no self-imposed cap.
+	DefaultStableInFlightMin = 0
+	DefaultStableInFlightMax = 0
+	DefaultStableHardCap     = 0
 
 	DefaultFreshness     = 5 * time.Minute
 	DefaultAuthCooldown  = 6 * time.Hour

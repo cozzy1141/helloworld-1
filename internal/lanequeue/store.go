@@ -1351,9 +1351,6 @@ func (s *Store) Get(ctx context.Context, ref string) (Ticket, error) {
 
 // List returns tickets ordered active-first then priority/enqueue order.
 func (s *Store) List(ctx context.Context, state string, limit int) ([]Ticket, error) {
-	if limit <= 0 {
-		limit = 100
-	}
 	q := `SELECT ` + ticketCols + ` FROM tickets`
 	args := []any{}
 	if state != "" {
@@ -1363,8 +1360,11 @@ func (s *Store) List(ctx context.Context, state string, limit int) ([]Ticket, er
 	q += ` ORDER BY CASE state
 		WHEN 'queued' THEN 0 WHEN 'granted' THEN 1 WHEN 'dispatched' THEN 2
 		WHEN 'unknown' THEN 3 ELSE 4 END,
-		priority DESC, enqueued_at_ms ASC, ticket_id ASC LIMIT ?`
-	args = append(args, limit)
+		priority DESC, enqueued_at_ms ASC, ticket_id ASC`
+	if limit > 0 {
+		q += ` LIMIT ?`
+		args = append(args, limit)
+	}
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("lanequeue: list: %w", err)

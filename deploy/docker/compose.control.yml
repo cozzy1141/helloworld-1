@@ -245,8 +245,8 @@ services:
       # 工具封禁名单固化在仓内（与 codeg-mcp-relay.py 默认一致）：三件套在 relay
       # 层摘除并拒绝，lane_notify 不在名单里（必须放行）；置空字符串关闭过滤。
       CODEG_MCP_RELAY_BLOCKED_TOOLS: "workspace_bash,workspace_sync,workspace_control_bash"
-      # 连接上限（MCP-RELAY-CONN-LIMIT-0100）：默认 64 = 18 路并发 x 每会话 2 条
-      # （主连接+重连瞬时叠加 36）留余量；旧版按线程数判门真实上限仅 ~12。
+      # 连接上限（MCP-RELAY-CONN-LIMIT-0100）：默认 0=不设自设连接帽；
+      # 需要硬边界时显式设为正值（上限 1024）。旧版按线程数判门真实上限仅 ~12。
       CODEG_MCP_RELAY_MAX_CONN: "${CODEG_MCP_RELAY_MAX_CONN:-0}"
       # 执行端目标走 executor-link 配置（已挂 /home/collin/.config/bridge）；
       # BRIDGE_EXECUTOR 默认空 = 走配置，不写死旧执行端。

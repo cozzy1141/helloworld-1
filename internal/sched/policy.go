@@ -343,9 +343,7 @@ func DefaultPolicy() Policy {
 	return Policy{
 		Mode: ModeObserve,
 		Local: LocalPolicy{
-			// 自设内存/名额闸默认关闭（0=不设上限），只保留成本估算表。
-			AgentCostMB:        map[string]int64{"claude": 450, "pi": 80, "codex": 120, "default": 300},
-			AdapterCostMB:      map[string]int64{"claude": 120, "pi": 60, "codex": 64, "default": 100},
+			// 不预置成本估算/内存/名额闸；显式配置后才参与准入估算。
 			OverflowNoExecutor: boolPtr(true),
 			PinOverflowMax:     boolPtr(true),
 		},
@@ -354,7 +352,6 @@ func DefaultPolicy() Policy {
 			Safety:        1.0,
 			MaxLoadPerCPU: 0,
 			QueueWaitS:    30,
-			EstMB:         map[string]int64{"claude": 300, "pi": 200, "qoder": 410, "codex": 120, "default": 300},
 		},
 		Affinity: AffinityPolicy{
 			Enabled: boolPtr(true),
@@ -371,7 +368,7 @@ func DefaultPolicy() Policy {
 			KeepNewest:        intPtr(1),
 			Scope:             ReapScopeWrapper,
 			Sigkill:           boolPtr(true),
-			MaxKills:          20,
+			MaxKills:          0,
 			GraceS:            5,
 			DisconnectZombies: boolPtr(true),
 			ZombieMinAgeS:     120,
@@ -600,8 +597,8 @@ func (p *Policy) normalize() {
 	if p.Reap.Sigkill == nil {
 		p.Reap.Sigkill = boolPtr(true)
 	}
-	if p.Reap.MaxKills <= 0 {
-		p.Reap.MaxKills = 20
+	if p.Reap.MaxKills < 0 {
+		p.Reap.MaxKills = 0
 	}
 	if p.Reap.GraceS <= 0 {
 		p.Reap.GraceS = 5

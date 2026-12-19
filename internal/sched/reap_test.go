@@ -471,8 +471,8 @@ func TestReapPolicyDefaultsAndFloor(t *testing.T) {
 	if got.Reap.KeepNewest == nil || *got.Reap.KeepNewest != 0 {
 		t.Fatalf("keep_newest = %v, want 0", got.Reap.KeepNewest)
 	}
-	if got.Reap.GraceS != 5 || got.Reap.MaxKills != 20 {
-		t.Fatalf("grace/max = %d/%d, want 5/20", got.Reap.GraceS, got.Reap.MaxKills)
+	if got.Reap.GraceS != 5 || got.Reap.MaxKills != 0 {
+		t.Fatalf("grace/max = %d/%d, want 5/0 (0=unlimited)", got.Reap.GraceS, got.Reap.MaxKills)
 	}
 }
 

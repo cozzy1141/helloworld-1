@@ -280,7 +280,6 @@ if (-not $deviceName) { $deviceName = ($env:COMPUTERNAME).ToLowerInvariant() }
 if ($deviceName -notmatch "^[a-z0-9_-]{1,32}$") {
     throw "Device name '$deviceName' is invalid: lowercase letters, digits, '-' and '_' only, max 32. Pass -Name or use the name bound to the enrollment code."
 }
-if ($maxConcurrent -le 0) { $maxConcurrent = 2 }
 
 if (-not $connect) {
     $hostName = ([Uri]$Server).Host

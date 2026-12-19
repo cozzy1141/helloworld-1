@@ -60,6 +60,9 @@ func (l *AdmissionLedger) reservationTTL() time.Duration {
 
 // refillTokens 把上次状态按经过时间补充到桶深上限。
 func refillTokens(tokens float64, updatedMS int64, burst int, rate time.Duration, now time.Time) float64 {
+	if burst <= 0 || rate <= 0 {
+		return 0
+	}
 	if updatedMS <= 0 {
 		return float64(burst)
 	}
@@ -187,7 +190,7 @@ func (l *AdmissionLedger) reserveAndConsume(req AdmitRequest, liveMB int64, live
 				baseMB-(liveMB+resMB), liveMB+resMB, costMB, gate)
 			return
 		}
-		if req.Kind == AdmissionKindWake {
+		if req.Kind == AdmissionKindWake && burst > 0 && rate > 0 {
 			tokens := refillTokens(f.Tokens, f.TokensUpdatedMS, burst, rate, now)
 			if tokens < 1 {
 				reason = AdmitReasonTokenBucket
@@ -216,7 +219,7 @@ func (l *AdmissionLedger) reserveAndConsume(req AdmitRequest, liveMB int64, live
 			ID: id, Kind: req.Kind, CostMB: costMB,
 			CreatedMS: now.UnixMilli(), ExpiresMS: now.Add(l.reservationTTL()).UnixMilli(),
 			BaseAdapters: liveAdapters,
-			Plateau:      costMB >= p.plateauMB(),
+			Plateau:      p.plateauMB() > 0 && costMB >= p.plateauMB(),
 		})
 		resID = id
 		tok.ok = true

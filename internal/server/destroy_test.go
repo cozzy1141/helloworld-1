@@ -221,8 +221,8 @@ func TestDestroyDefaults(t *testing.T) {
 	if !srv.cfg.DestroyDryRun {
 		t.Fatalf("零配置时 DestroyDryRun 应默认 true")
 	}
-	if srv.cfg.DestroyMaxPgids != defaultDestroyMaxPgids {
-		t.Fatalf("零配置时 DestroyMaxPgids 应默认 %d，实际 %d", defaultDestroyMaxPgids, srv.cfg.DestroyMaxPgids)
+	if srv.cfg.DestroyMaxPgids != 0 {
+		t.Fatalf("零配置时 DestroyMaxPgids 应默认 0(不限)，实际 %d", srv.cfg.DestroyMaxPgids)
 	}
 }
 

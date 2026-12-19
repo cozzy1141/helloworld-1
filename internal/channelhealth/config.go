@@ -39,8 +39,8 @@ type Config struct {
 	ShortCooldownS int64  `json:"short_cooldown_s,omitempty"`
 	MaxCooldownS   int64  `json:"max_cooldown_s,omitempty"`
 	ProbeTimeoutS  int64  `json:"probe_timeout_s,omitempty"`
-	// StableModelInFlightMin/Max/HardCap define the STABLE_MODEL usage envelope.
-	// The hard cap is fixed at 2; failover never changes the stable binding.
+	// StableModelInFlightMin/Max/HardCap optionally bound STABLE_MODEL in-flight.
+	// Zero means no self-imposed cap; failover never changes the stable binding.
 	StableModelInFlightMin int                 `json:"stable_model_inflight_min,omitempty"`
 	StableModelInFlightMax int                 `json:"stable_model_inflight_max,omitempty"`
 	StableModelHardCap     int                 `json:"stable_model_hard_cap,omitempty"`
@@ -144,7 +144,7 @@ type UsagePolicy struct {
 }
 
 // UsagePolicyFor derives the effective usage policy (subq primary, STABLE_MODEL
-// in-flight 1-2 hard cap 2). It never mutates the config or binding.
+// in-flight unbounded unless explicitly configured). It never mutates the config or binding.
 func UsagePolicyFor(cfg *Config) UsagePolicy {
 	p := UsagePolicy{
 		Primary: "subq", StableModel: StableModelID,
@@ -181,11 +181,11 @@ func UsagePolicyFor(cfg *Config) UsagePolicy {
 func (c *Config) AllowStableModelStart(inFlight int) bool {
 	p := UsagePolicyFor(c)
 	cap := p.StableModelHardCap
-	if cap > DefaultStableHardCap {
-		cap = DefaultStableHardCap
-	}
-	if p.StableModelInFlightMax > 0 && p.StableModelInFlightMax < cap {
+	if p.StableModelInFlightMax > 0 && (cap <= 0 || p.StableModelInFlightMax < cap) {
 		cap = p.StableModelInFlightMax
+	}
+	if cap <= 0 {
+		return true
 	}
 	return inFlight >= 0 && inFlight < cap
 }
@@ -269,28 +269,19 @@ func validateAndNormalize(cfg *Config) ([]string, error) {
 	if cfg.ProbeTimeoutS <= 0 {
 		cfg.ProbeTimeoutS = int64(DefaultProbeTimeout / time.Second)
 	}
-	if cfg.StableModelInFlightMin <= 0 {
-		cfg.StableModelInFlightMin = DefaultStableInFlightMin
+	if cfg.StableModelInFlightMin < 0 {
+		addErr("stable_model_inflight_min=%d must be >= 0", cfg.StableModelInFlightMin)
 	}
-	if cfg.StableModelInFlightMax <= 0 {
-		cfg.StableModelInFlightMax = DefaultStableInFlightMax
+	if cfg.StableModelInFlightMax < 0 {
+		addErr("stable_model_inflight_max=%d must be >= 0", cfg.StableModelInFlightMax)
 	}
-	if cfg.StableModelHardCap <= 0 {
-		cfg.StableModelHardCap = DefaultStableHardCap
+	if cfg.StableModelHardCap < 0 {
+		addErr("stable_model_hard_cap=%d must be >= 0", cfg.StableModelHardCap)
 	}
-	if cfg.StableModelInFlightMin < DefaultStableInFlightMin {
-		addErr("stable_model_inflight_min=%d must be >= %d", cfg.StableModelInFlightMin, DefaultStableInFlightMin)
-	}
-	if cfg.StableModelInFlightMax > DefaultStableInFlightMax {
-		addErr("stable_model_inflight_max=%d exceeds max %d", cfg.StableModelInFlightMax, DefaultStableInFlightMax)
-	}
-	if cfg.StableModelInFlightMax < cfg.StableModelInFlightMin {
+	if cfg.StableModelInFlightMax > 0 && cfg.StableModelInFlightMin > 0 && cfg.StableModelInFlightMax < cfg.StableModelInFlightMin {
 		addErr("stable_model_inflight_max=%d must be >= stable_model_inflight_min=%d", cfg.StableModelInFlightMax, cfg.StableModelInFlightMin)
 	}
-	if cfg.StableModelHardCap > DefaultStableHardCap {
-		addErr("stable_model_hard_cap=%d exceeds hard cap %d", cfg.StableModelHardCap, DefaultStableHardCap)
-	}
-	if cfg.StableModelHardCap < cfg.StableModelInFlightMax {
+	if cfg.StableModelHardCap > 0 && cfg.StableModelInFlightMax > 0 && cfg.StableModelHardCap < cfg.StableModelInFlightMax {
 		addErr("stable_model_hard_cap=%d must be >= stable_model_inflight_max=%d", cfg.StableModelHardCap, cfg.StableModelInFlightMax)
 	}
 	if len(cfg.Channels) == 0 {

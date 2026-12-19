@@ -43,8 +43,8 @@ MAX_HEADER = 64 * 1024
 #   1+2*N > 26 => N<=12（第 13 条即拒），与 18 路 lane 并发带完全错位——
 #   2026-12-15 19:09/22:08、12-16 00:49 三次 "too many connections" 爆发同源。
 #   改为显式连接槽位计数（见 ConnLimiter），不再以线程总数冒充连接数。
-#   默认 64 = 18 路并发 x 每会话 2 条（主连接 + 重连/迁移瞬时叠加）= 36，留 ~78% 余量；
-#   可用 CODEG_MCP_RELAY_MAX_CONN（别名 CODEG_MCP_RELAY_MAX_CONNS）覆盖，非法/非正回落 64。
+#   默认 0 = 不设自设连接帽（不再用估算并发数预设上限）；
+#   可用 CODEG_MCP_RELAY_MAX_CONN（别名 CODEG_MCP_RELAY_MAX_CONNS）显式设正值，非法/非正回落 0。
 DEFAULT_MAX_CONN = 0
 MAX_CONN_HARD_CAP = 1024
 

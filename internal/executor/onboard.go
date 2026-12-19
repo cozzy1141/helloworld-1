@@ -153,8 +153,8 @@ func PlanOnboard(o OnboardOptions, existing []Policy) (OnboardPlan, error) {
 
 	// 口径默认（prized 验收值与通用默认一致）。
 	maxConcurrent := o.MaxConcurrent
-	if maxConcurrent <= 0 {
-		maxConcurrent = 2
+	if maxConcurrent < 0 {
+		maxConcurrent = 0
 	}
 	priority := o.Priority
 	if priority == 0 {

@@ -13,6 +13,9 @@ func TestCodexAgentClassRegistration(t *testing.T) {
 	}
 
 	p := DefaultPolicy()
+	p.Local.AgentCostMB = map[string]int64{"claude": 450, "pi": 80, "codex": 120, "default": 300}
+	p.Local.AdapterCostMB = map[string]int64{"claude": 120, "pi": 60, "codex": 64, "default": 100}
+	p.Remote.EstMB = map[string]int64{"claude": 300, "pi": 200, "qoder": 410, "codex": 120, "default": 300}
 	ap, ok := p.Agents["codex"]
 	if !ok {
 		t.Fatal("默认策略未注册 codex agent 类")

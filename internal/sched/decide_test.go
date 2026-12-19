@@ -16,6 +16,9 @@ func testPolicy() Policy {
 	p := DefaultPolicy()
 	p.Mode = ModeEnforce
 	// 旧行为夹具显式固定保守参数；不依赖 DefaultPolicy 的自设上限。
+	p.Local.AgentCostMB = map[string]int64{"claude": 450, "pi": 80, "codex": 120, "default": 300}
+	p.Local.AdapterCostMB = map[string]int64{"claude": 120, "pi": 60, "codex": 64, "default": 100}
+	p.Remote.EstMB = map[string]int64{"claude": 300, "pi": 200, "qoder": 410, "codex": 120, "default": 300}
 	p.Local.MemReserveMB = 300
 	p.Local.SafetyMB = 200
 	p.Local.MaxLocalCLI = 1
@@ -370,8 +373,11 @@ func TestLoadPolicyPartialKeepsDefaults(t *testing.T) {
 	if p.Mode != ModeEnforce || p.Local.MaxLocalCLI != 2 {
 		t.Fatalf("policy=%+v", p)
 	}
-	if p.Local.AgentCostMB["claude"] != 450 || p.Remote.EstMB["claude"] != 300 {
-		t.Fatalf("默认值丢失: %+v", p)
+	if p.Local.AgentCostMB["claude"] != 0 || p.Remote.EstMB["claude"] != 0 {
+		t.Fatalf("未配置时不应预置成本估算: %+v", p)
+	}
+	if p.Remote.Safety != 1.0 || p.Remote.QueueWaitS != 30 {
+		t.Fatalf("运行默认值丢失: %+v", p)
 	}
 }
 

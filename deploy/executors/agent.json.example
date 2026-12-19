@@ -2,10 +2,23 @@
   "version": 1,
   "name": "agent",
   "token_file": "~/.config/bridge/ecs.token",
-  "roots": ["/work", "/tmp"],
-  "sessions": { "max": 4, "idle": "45m" },
+  "roots": [
+    "/work",
+    "/tmp"
+  ],
+  "sessions": {
+    "max": 0,
+    "idle": "45m"
+  },
   "priority": 100,
-  "max_concurrent": 4,
-  "agents": ["pi", "claude", "codex"],
-  "listen": { "backend": 19001, "relay": 18880 }
+  "max_concurrent": 0,
+  "agents": [
+    "pi",
+    "claude",
+    "codex"
+  ],
+  "listen": {
+    "backend": 19001,
+    "relay": 18880
+  }
 }

@@ -59,9 +59,10 @@ Content-Type: application/json
 {"ok":true,"name":"win-desk-1","token":"...",
  "register_path":"/v1/tunnel/register-windows",
  "connect_url":"wss://...","server":"https://...","relay_host":"...",
- "max_concurrent":4,"agents":["pi"]}
+ "max_concurrent":0,"agents":["pi"]}
 ```
 
+- `max_concurrent` 由注册码/策略显式给出，`0` 表示不设自设并发上限；安装器不再回落固定值。
 - `profile=windows` 已被注册码存储接受（`enroll.ProfileWindows`），并且在
   `provider` 留空时自动回落 `provider=windows`：dash 生成的策略与命令都走
   `/v1/tunnel/register-windows`（见 §10）。roots 缺省为 `C:\work`、

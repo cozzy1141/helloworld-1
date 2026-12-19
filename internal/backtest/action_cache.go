@@ -41,10 +41,10 @@ const (
 	// ActionCacheEntryVersion 是落盘条目格式版本。
 	ActionCacheEntryVersion = "backtest-action-cache-entry/v1"
 
-	// DefaultActionCacheMaxEntries 是默认缓存条目上限。
-	DefaultActionCacheMaxEntries = 512
-	// DefaultActionCacheMaxBytes 是默认缓存占用上限（64 MiB）。
-	DefaultActionCacheMaxBytes int64 = 64 << 20
+	// DefaultActionCacheMaxEntries: 0 = unlimited default.
+	DefaultActionCacheMaxEntries = 0
+	// DefaultActionCacheMaxBytes: 0 = unlimited default.
+	DefaultActionCacheMaxBytes int64 = 0
 
 	actionCacheFileExt = ".json"
 )
@@ -418,7 +418,7 @@ func (c *ActionCache) runOnce(ctx context.Context, norm NormalizedActionInput, d
 		if err != nil {
 			return err
 		}
-		cached := int64(len(encoded)) <= c.maxBytes
+		cached := c.maxBytes <= 0 || int64(len(encoded)) <= c.maxBytes
 		if cached {
 			if err := c.writeEntryLocked(digest, encoded, now); err != nil {
 				return err
@@ -572,7 +572,9 @@ func (c *ActionCache) evictLocked(keep string) error {
 	})
 	count := len(cands)
 	for _, cand := range cands {
-		if count <= c.maxEntries && totalBytes <= c.maxBytes {
+		entriesOK := c.maxEntries <= 0 || count <= c.maxEntries
+		bytesOK := c.maxBytes <= 0 || totalBytes <= c.maxBytes
+		if entriesOK && bytesOK {
 			break
 		}
 		if cand.path == keep {
