@@ -4,6 +4,7 @@
 - Marker：`COLAB-BETA-PROMOTE-INTEGRATE-DONE`
 - 仓库：`stickland1101/colab-lab`
 - 性质：为“主会话在主分支建 PR / 整提 beta→main”准备的集成支；**本 lane 未合并 main、未推送 main/beta、未部署/重启服务、未删除任何分支**。
+- 最终 beta 头：`443c88ba`（批 N 文档合入）；本 lane 起始核验头为任务给定 `b1a242c`，并发推进后已把集成支更新到最新 beta（详见“并发推进与最终核验”）。
 - 隔离 clone：`/tmp/lane-colab-beta-promote-integrate-20261219/colab-lab-aec0b1cc`（唯一后缀 `aec0b1cc`，未修改共享 `/work/colab-lab` checkout）
 - 会话临时目录：`/tmp/lane-colab-beta-promote-integrate-20261219/`（`TMPDIR` 亦在此）
 
@@ -43,7 +44,17 @@ $ git rev-list --count origin/beta..origin/main
 - 集成支创建：`git checkout -b fix/colab-beta-promote-integrate-20261219 origin/beta`，基点为 `b1a242c`。
 - 冲突语义解：**无需冲突解**（main 为祖先，无三方冲突；分支保持 beta 全部 58 个提交，再追加本结算报告提交）。未做 cherry-pick/rebase 改写历史。
 
-## beta 独有清单（58 = 40 内容提交 + 18 merge）
+## 并发推进与最终核验（beta 由 b1a242c → 443c88ba）
+
+- 本 lane 起始核验时 `ls-remote` 与任务给定一致：`beta=b1a242c`、`main=d61da98`，当时 `beta-only=58`。
+- 在推送本 lane 分支后复核 `ls-remote` 发现并发 merge lane 已把 `beta` 推至 `443c88ba`：
+  - `443c88b merge: fix/colab-kaggle-shaping-verify2-20261219@7ceed32 into beta (batch N)`
+  - `7ceed32 docs(kaggle): re-verify 72h shaping on beta b1a242c + marker COLAB-KAGGLE-SHAPING-VERIFY2-DONE`
+  - 该增量 `git diff --stat b1a242c..443c88ba` 仅新增 `reports/kaggle-shaping-verify2-20261219.md`（文档，无运行时代码/测试变更）。
+- 处理：将 `origin/beta@443c88ba` 合入本集成支（无冲突），保留本结算报告，使集成支基于最新 beta；最终 `main-only=0`、`beta-only=60`（41 内容提交 + 19 merge）。
+- 因新增 beta 增量仅文档，前文针对 runtime 的定向 pytest 与 CLI/harness 冒烟结果仍有效；合并前主会话仍须按最终 `ls-remote` 再核头。
+
+## beta 独有清单（最终 60 = 41 内容提交 + 19 merge；下列 58 为起始 b1a242c 清单，另含上述批 N 2 项）
 
 ### 内容提交（40）
 
@@ -117,7 +128,7 @@ e0dcb76 Merge remote-tracking branch 'origin/fix/colab-harness-cred-module-20261
 
 **GO（整提，供主会话 PR）**：
 
-- `main` 是 `beta` 祖先，`main-only=0`，可 ff 整提；当前集成支基点等于任务给定 `beta=b1a242c`。
+- `main` 是 `beta` 祖先（最终 `beta=443c88ba`），`main-only=0`，可整提；集成支已包含最新 beta 全部 60 个独有提交与本结算报告。
 - beta 相对 main 的受影响运行时代码集中在 workspace provision、Kaggle shaping/autostart、executor lease/telemetry/provider status、cred/harness 入口；对应定向 pytest 与 CLI/harness 真冒烟均通过（见下节）。
 - 新增 batch L/M 仅合入报告文档，未改运行时代码；lease API v2 仍未进入 beta（源分支缺失，见新问题/部署说明）。
 - 本 lane 不合并 main、不部署；主会话合并前必须重新核 `ls-remote` 头、祖先方向与冒烟查收，若 beta 头再移动需重跑预检/冒烟。
@@ -154,7 +165,7 @@ e0dcb76 Merge remote-tracking branch 'origin/fix/colab-harness-cred-module-20261
 
 ### 0. 提升前
 
-- 记录锚点：`main_prev=d61da98`、`beta_verified=b1a242c`；主会话合并前重新 `ls-remote` 确认 `main`/`beta` 未再移动；若 `beta` 移动，重跑本集成冒烟。
+- 记录锚点：`main_prev=d61da98`、`beta_verified=443c88ba`（起始任务头 `b1a242c` 已被批 N 文档推进）；主会话合并前重新 `ls-remote` 确认 `main`/`beta` 未再移动；若 `beta` 再移动，重跑本集成冒烟。
 - 备份/确认上一版 harness 部署可回滚；确认 executor 磁盘 ≥20G。
 - 只由 merge 会话在主分支执行提升；建议 `git merge --ff-only origin/beta`（或合入本集成支）后只推一次 `main`；本 lane 未直推 `main`/`beta`。
 
@@ -194,7 +205,8 @@ e0dcb76 Merge remote-tracking branch 'origin/fix/colab-harness-cred-module-20261
 ## 新问题
 
 1. **任务背景 count 与当前 beta 头差异（非阻塞，已解释）**：背景称 beta 领先 main 53，现远端 beta=`b1a242c` 已到 58（预检后新增 5 个提交：3 文档 + 2 merge），均为文档/合并，未改运行时代码；当前 `ls-remote` 与任务给定头一致。影响：报告/脚本不要硬编码 53，应以本次核验/合并时 ls-remote 为准。
-2. **本沙箱全量 pytest 不可作为完整绿证（非阻塞，环境/基线）**：全量跑到 91% 超时；单跑失败节点为缺 `mcp_server_colab_exec`、Python 3.13/HOME=/tmp、`/content` 存在及未改动文档断言；另 2 个 executor_lease 时序用例在共享负载下全量中出现失败、单独重跑通过。影响：建议主会话在 Python 3.11 全依赖 CI 再跑全量；本次整提判定基于受影响模块定向 pytest 全绿 + CLI/harness 真冒烟全绿。
-3. **无新增阻塞代码缺陷**：未发现需要 BLOCKED 的新问题；未部署，故无部署后判定。
+2. **集成期间 beta 并发推进（非阻塞，已跟进）**：任务给定 `beta=b1a242c` 在本 lane 运行期间被批 N 推进到 `443c88ba`（仅新增 Kaggle shaping 复核报告文档 + merge）；已将新 beta 合入集成支，最终 head 见推送核验/结算。影响：主会话合并前必须再次 `ls-remote`，不能仅依赖任务初始 SHA。
+3. **本沙箱全量 pytest 不可作为完整绿证（非阻塞，环境/基线）**：全量跑到 91% 超时；单跑失败节点为缺 `mcp_server_colab_exec`、Python 3.13/HOME=/tmp、`/content` 存在及未改动文档断言；另 2 个 executor_lease 时序用例在共享负载下全量中出现失败、单独重跑通过。影响：建议主会话在 Python 3.11 全依赖 CI 再跑全量；本次整提判定基于受影响模块定向 pytest 全绿 + CLI/harness 真冒烟全绿。
+4. **无新增阻塞代码缺陷**：未发现需要 BLOCKED 的新问题；未部署，故无部署后判定。
 
 `COLAB-BETA-PROMOTE-INTEGRATE-DONE`
