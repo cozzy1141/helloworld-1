@@ -134,6 +134,35 @@ def _valid_time(value: str) -> bool:
         return False
 
 
+def _validate_pins_schema(pins) -> list[str]:
+    errors = []
+    if not isinstance(pins, dict):
+        return ["pins must be an object"]
+    extra = set(pins) - set(COMPONENT_NAMES)
+    if extra:
+        errors.append("unexpected pins components: " + ",".join(sorted(extra)))
+    for name, pin in pins.items():
+        if name not in COMPONENT_NAMES:
+            continue
+        if not isinstance(pin, dict):
+            errors.append(f"pin {name}: entry must be an object")
+            continue
+        if set(pin) != {"probe", "source"}:
+            errors.append(f"pin {name}: expected only probe and source")
+            continue
+        probe = pin.get("probe")
+        source = pin.get("source")
+        if probe not in ("file", "docker-image"):
+            errors.append(f"pin {name}: probe must be file or docker-image")
+        if probe == "docker-image" and name != "bridge_image":
+            errors.append(f"pin {name}: docker-image probe only valid for bridge_image")
+        if not isinstance(source, str) or not source.strip():
+            errors.append(f"pin {name}: source is required")
+        elif len(source) > 4096 or "\x00" in source or "\n" in source or "\r" in source:
+            errors.append(f"pin {name}: source invalid or too long")
+    return errors
+
+
 def validate_target_schema(m) -> tuple[str, list[str]]:
     """Return (state, reasons). UNKNOWN=missing/unjudgeable; FAIL=known bad."""
     if not isinstance(m, dict):
@@ -145,10 +174,12 @@ def validate_target_schema(m) -> tuple[str, list[str]]:
     for key in required:
         if key not in m:
             unknown.append(f"required field {key!r} missing")
-    allowed_top = set(required)
+    allowed_top = set(required) | {"pins"}
     extra = set(m) - allowed_top
     if extra:
         fail.append("unexpected top-level fields: " + ",".join(sorted(extra)))
+    if "pins" in m:
+        fail.extend(_validate_pins_schema(m.get("pins")))
     if "version" in m and m.get("version") != 1:
         fail.append(f"unsupported manifest version {m.get('version')!r}")
     if "created_at" in m and m.get("created_at") not in (None, "") and not _valid_time(m.get("created_at")):

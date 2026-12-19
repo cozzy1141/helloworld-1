@@ -43,6 +43,7 @@ type Manifest struct {
 	Config     Config         `json:"config"`
 	KnownGood  *string        `json:"known_good"`
 	Rollback   map[string]any `json:"rollback"`
+	Pins       *Pins          `json:"pins,omitempty"`
 }
 
 type Components struct {
@@ -118,6 +119,10 @@ func Validate(m *Manifest) error {
 		if err := validateComponent(item.name, item.c); err != nil {
 			return err
 		}
+	}
+
+	if err := validatePins(m.Pins); err != nil {
+		return err
 	}
 
 	if m.Config.Keys == nil {
