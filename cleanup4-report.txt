@@ -65,9 +65,11 @@ rc=0 表示已证祖先；rc=1 表示未证。
 |---|---|---|
 | ls-remote 真调用 | git -C /work/oa-cleanup4-2033b ls-remote --heads origin | RC=0；输出 19 行 heads（含 main/beta/merge-AE） |
 | 祖先复核 真调用 | git -C /work/oa-cleanup4-2033b merge-base --is-ancestor origin/<branch> origin/main（beta 同，19 heads x 2） | rc 全部记录于上表；仅 main 对 main/beta、beta 对 beta 为 rc=0，其余 16 支均为 rc=1 |
+| 报告分支推送（首次） | git -C /work/oa-cleanup4-2033b push origin fix/oa-cleanup4-20261219 | RC=0；* [new branch] fix/oa-cleanup4-20261219 -> fix/oa-cleanup4-20261219 |
+| 推送后 ls-remote 自核（首次） | git -C /work/oa-cleanup4-2033b ls-remote --heads origin refs/heads/fix/oa-cleanup4-20261219 | RC=0；3c90e37ee6f693196857ae1f63917f5f2bf5e002 refs/heads/fix/oa-cleanup4-20261219 |
 
 === 新问题 ===
 无新增阻断问题。观察记录: 在飞 fix/merge-oa-batch-ae-20261219 头在运行期间由 38fcbeb 移到 05a4549，属在飞活动，已按保护处理不删。
 
 === 结算 ===
-OA-CLEANUP4-DONE | fix/oa-cleanup4-20261219 (头以推送后 ls-remote 自核为准) | 删除 0 (无已证祖先且非保护分支) | 403: 无 | 保护 main/beta/在飞 merge-AE | 冒烟: ls-remote rc=0 / 祖先复核 rc 全记录 | 新问题: 无
+OA-CLEANUP4-DONE | fix/oa-cleanup4-20261219 (头以推送后 ls-remote 自核为准) | 删除 0 (无已证祖先且非保护分支) | 403: 无 | 保护 main/beta/在飞 merge-AE | 冒烟: ls-remote rc=0 / 祖先复核 rc 全记录 / push rc=0 / 复核 ls-remote rc=0 | 新问题: 无
