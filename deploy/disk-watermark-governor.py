@@ -4,6 +4,9 @@
 Triggers (strictly less-than, CLI > env > defaults):
   * free < 9.5 GiB  -> run deploy/session-archive-retention.py --apply once,
     protected by a per-state cooldown (default 3600s) to avoid hammering;
+    when --tmp-artifacts-root is configured, also run
+    deploy/tmp-build-artifact-retention.py --apply for hash-suffixed deploy
+    binaries in that flat root (same cooldown; dry-run remains no-op);
   * free < 8.5 GiB  -> write a lane-inbox style alert event to
     <lane-inbox-root>/disk-watermark-alerts/<seq>-blocked-<ts>.json
     (same v1 format as lane_notify), throttled by alert cooldown; the JSON
@@ -43,6 +46,7 @@ ENV_COOLDOWN = "BRIDGE_DISK_GOVERNOR_COOLDOWN_SECONDS"
 ENV_ALERT_COOLDOWN = "BRIDGE_DISK_GOVERNOR_ALERT_COOLDOWN_SECONDS"
 ENV_STATE = "BRIDGE_DISK_GOVERNOR_STATE"
 ENV_LANE_ROOT = "BRIDGE_LANE_INBOX_ROOT"
+ENV_TMP_ARTIFACTS_ROOT = "BRIDGE_TMP_ARTIFACTS_ROOT"
 LANE_ID = "disk-watermark-alerts"
 LANE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 EVENT_RE = re.compile(r"^(\d+)-([a-z]+)-(\d{8}T\d{6}Z)\.json$")
@@ -293,6 +297,16 @@ def main(argv=None, out=print):
     parser.add_argument("--pi-root", default=None)
     parser.add_argument("--archive-index", default=None)
     parser.add_argument("--archive-settle-seconds", default=None)
+    parser.add_argument("--tmp-artifacts-root",
+                        default=os.environ.get(ENV_TMP_ARTIFACTS_ROOT) or None,
+                        help="optional flat root (e.g. /tmp) for regenerable deploy-binary retention")
+    parser.add_argument("--tmp-artifacts-script",
+                        default=os.path.join(
+                            os.path.dirname(os.path.abspath(__file__)),
+                            "tmp-build-artifact-retention.py"))
+    parser.add_argument("--tmp-artifacts-min-age-hours", default=None)
+    parser.add_argument("--tmp-artifacts-keep", default=None)
+    parser.add_argument("--tmp-artifacts-deploy-state", default=None)
     parser.add_argument("--dry-run", action="store_true",
                         help="evaluate/print only; do not run archive or write alert/state")
     parser.add_argument("--disabled", action="store_true",
@@ -372,11 +386,21 @@ def main(argv=None, out=print):
     retention_rc = None
     retention_stdout_tail = ""
     retention_stderr_tail = ""
+    tmp_retention_ran = False
+    tmp_retention_rc = None
+    tmp_retention_stdout_tail = ""
+    tmp_retention_stderr_tail = ""
+    tmp_retention_skipped = (
+        "not-configured" if not args.tmp_artifacts_root else "above-threshold")
     if run_triggered:
         if args.dry_run:
             retention_skipped = "dry-run"
+            if args.tmp_artifacts_root:
+                tmp_retention_skipped = "dry-run"
         elif prior_run is not None and (now - prior_run) < cfg["cooldown_seconds"]:
             retention_skipped = "cooldown"
+            if args.tmp_artifacts_root:
+                tmp_retention_skipped = "cooldown"
         else:
             retention_skipped = ""
             retention_ran = True
@@ -398,6 +422,29 @@ def main(argv=None, out=print):
             except Exception as exc:
                 retention_rc = 126
                 retention_stderr_tail = str(exc)
+            if args.tmp_artifacts_root:
+                tmp_retention_skipped = ""
+                tmp_retention_ran = True
+                tmp_cmd = [sys.executable, args.tmp_artifacts_script,
+                           "--root", args.tmp_artifacts_root, "--apply"]
+                if args.tmp_artifacts_min_age_hours is not None:
+                    tmp_cmd += ["--min-age-hours",
+                                str(args.tmp_artifacts_min_age_hours)]
+                if args.tmp_artifacts_keep is not None:
+                    tmp_cmd += ["--keep", str(args.tmp_artifacts_keep)]
+                if args.tmp_artifacts_deploy_state:
+                    tmp_cmd += ["--deploy-state",
+                                args.tmp_artifacts_deploy_state]
+                try:
+                    tmp_proc = subprocess.run(
+                        tmp_cmd, capture_output=True, text=True,
+                        timeout=120, check=False)
+                    tmp_retention_rc = tmp_proc.returncode
+                    tmp_retention_stdout_tail = (tmp_proc.stdout or "")[-4000:]
+                    tmp_retention_stderr_tail = (tmp_proc.stderr or "")[-4000:]
+                except Exception as exc:
+                    tmp_retention_rc = 126
+                    tmp_retention_stderr_tail = str(exc)
             state["last_run_at"] = now
 
     alert_written = False
@@ -429,6 +476,9 @@ def main(argv=None, out=print):
                 "retention_ran": retention_ran,
                 "retention_rc": retention_rc,
                 "retention_skipped": retention_skipped,
+                "tmp_retention_ran": tmp_retention_ran,
+                "tmp_retention_rc": tmp_retention_rc,
+                "tmp_retention_skipped": tmp_retention_skipped,
             }
             alert_path, alert_error = write_lane_alert(
                 args.lane_inbox_root, alert_event_payload)
@@ -465,6 +515,12 @@ def main(argv=None, out=print):
         "retention_rc": retention_rc,
         "retention_stdout_tail": retention_stdout_tail,
         "retention_stderr_tail": retention_stderr_tail,
+        "tmp_retention_ran": tmp_retention_ran,
+        "tmp_retention_rc": tmp_retention_rc,
+        "tmp_retention_stdout_tail": tmp_retention_stdout_tail,
+        "tmp_retention_stderr_tail": tmp_retention_stderr_tail,
+        "tmp_retention_skipped_reason": (
+            None if tmp_retention_skipped == "" else tmp_retention_skipped),
         "alert_triggered": alert_triggered,
         "alert_written": alert_written,
         "alert_skipped_reason": alert_skipped or None,
@@ -493,18 +549,30 @@ def main(argv=None, out=print):
     if retention_stdout_tail:
         for line in retention_stdout_tail.strip().splitlines()[-3:]:
             out("  archive: %s" % line)
+    if args.tmp_artifacts_root:
+        out("tmp-artifacts triggered=%s ran=%s skipped=%s rc=%s"
+            % (str(run_triggered).lower(), str(tmp_retention_ran).lower(),
+               tmp_retention_skipped or "-",
+               "none" if tmp_retention_rc is None else tmp_retention_rc))
+        if tmp_retention_stdout_tail:
+            for line in tmp_retention_stdout_tail.strip().splitlines()[-2:]:
+                out("  tmp: %s" % line)
     out("alert triggered=%s written=%s skipped=%s channel=%s path=%s"
         % (str(alert_triggered).lower(), str(alert_written).lower(),
            alert_skipped or "-", status["alert_channel"] or "-",
            alert_path or "-"))
     out("summary mode=%s disabled=false free_bytes=%s level=%s "
         "retention_triggered=%s retention_ran=%s retention_skipped=%s "
-        "alert_written=%s alert_fallback=%s state=%s"
+        "alert_written=%s alert_fallback=%s state=%s "
+        "tmp_retention_ran=%s tmp_retention_rc=%s"
         % (mode_label, "unknown" if free_bytes is None else free_bytes,
            level, str(run_triggered).lower(), str(retention_ran).lower(),
            retention_skipped or "-", str(alert_written).lower(),
-           str(status["alert_fallback"]).lower(), args.state))
-    if retention_ran and retention_rc not in (0, None):
+           str(status["alert_fallback"]).lower(), args.state,
+           str(tmp_retention_ran).lower(),
+           "none" if tmp_retention_rc is None else tmp_retention_rc))
+    if ((retention_ran and retention_rc not in (0, None))
+            or (tmp_retention_ran and tmp_retention_rc not in (0, None))):
         return 3
     return 0
 
