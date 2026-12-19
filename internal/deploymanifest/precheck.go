@@ -25,6 +25,7 @@ type Check struct {
 	Reason   string `json:"reason,omitempty"`
 	Expected string `json:"expected,omitempty"`
 	Actual   string `json:"actual,omitempty"`
+	Probe    string `json:"probe,omitempty"`
 }
 
 // Report is the result of a read-only precheck.
@@ -60,14 +61,18 @@ func Precheck(manifestPath, observeDir string, getenv func(string) (string, bool
 		{"colab_harness", m.Components.ColabHarness},
 	}
 	for _, item := range expectedComponents {
-		report.Checks = append(report.Checks, checkComponent(observeDir, item.name, item.c))
+		var pin *Pin
+		if m.Pins != nil {
+			pin = m.Pins.forName(item.name)
+		}
+		report.Checks = append(report.Checks, checkComponent(observeDir, item.name, item.c, pin))
 	}
 	report.Checks = append(report.Checks, checkConfig(observeDir, m.Config.Keys, getenv)...)
 	report.Status = aggregate(report.Checks)
 	return report, nil
 }
 
-func checkComponent(observeDir, name string, expected Component) Check {
+func checkComponent(observeDir, name string, expected Component, pin *Pin) Check {
 	check := Check{Name: name, Kind: "component"}
 	wantVersion := expected.Version
 	if isTagComponent(name) {
@@ -75,8 +80,23 @@ func checkComponent(observeDir, name string, expected Component) Check {
 	}
 	check.Expected = fmt.Sprintf("%s@%s", wantVersion, expected.SHA256)
 
+	var actualVersion, actualSHA string
+	if pin != nil {
+		check.Probe = pin.Probe + ":" + pin.Source
+		var err error
+		actualVersion, actualSHA, err = probePinnedComponent(name, pin)
+		if err != nil {
+			check.State = UNKNOWN
+			check.Reason = "pin probe unavailable: " + err.Error()
+			return check
+		}
+		check.Actual = fmt.Sprintf("%s@%s", actualVersion, actualSHA)
+		return compareComponent(check, wantVersion, expected, actualVersion, actualSHA)
+	}
+
 	artifactPath := filepath.Join(observeDir, name)
-	actualSHA, err := hashFile(artifactPath)
+	var err error
+	actualSHA, err = hashFile(artifactPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			check.State = UNKNOWN
@@ -100,13 +120,17 @@ func checkComponent(observeDir, name string, expected Component) Check {
 		}
 		return check
 	}
-	actualVersion := strings.TrimSpace(string(rawVersion))
+	actualVersion = strings.TrimSpace(string(rawVersion))
 	if actualVersion == "" {
 		check.State = UNKNOWN
 		check.Reason = "component version file empty"
 		return check
 	}
 	check.Actual = fmt.Sprintf("%s@%s", actualVersion, actualSHA)
+	return compareComponent(check, wantVersion, expected, actualVersion, actualSHA)
+}
+
+func compareComponent(check Check, wantVersion string, expected Component, actualVersion, actualSHA string) Check {
 	if wantVersion == UnknownValue || expected.SHA256 == UnknownValue {
 		check.State = UNKNOWN
 		var reasons []string

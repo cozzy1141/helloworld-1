@@ -376,6 +376,34 @@ sys.exit(1)
         self.assertIn("gate_result", " ".join(data["steps"]))
         self.assertFalse((fixture.tmp / "atomic-bad-pointer.json").exists())
 
+    def test_validate_target_schema_optional_pins(self):
+        spec = importlib.util.spec_from_file_location("deploy_atomic_schema", ATOMIC)
+        atomic = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(atomic)
+        obs = self.tmp / "pins-obs"
+        self._make_obs(obs, "pins")
+        base = DM.build_manifest(
+            "rel-schema-pins", observe_dir=str(obs), env={"BRIDGE_MODE": "prod"},
+            which=lambda _n: None)
+        state, reasons = atomic.validate_target_schema(base)
+        self.assertEqual(state, atomic.PASS, reasons)
+        pinned = dict(base)
+        pinned["pins"] = {
+            name: {"probe": "file", "source": str(obs / name)}
+            for name in COMPONENTS
+        }
+        state, reasons = atomic.validate_target_schema(pinned)
+        self.assertEqual(state, atomic.PASS, reasons)
+        bad = dict(pinned)
+        bad["pins"] = {"local_bin": {"probe": "docker-image", "source": "x"}}
+        state, reasons = atomic.validate_target_schema(bad)
+        self.assertEqual(state, atomic.FAIL)
+        self.assertTrue(any("docker-image" in r for r in reasons))
+        extra = dict(pinned)
+        extra["pins"] = {"local_bin": {"probe": "file", "source": "/x", "value": "ghp_FAKE_SECRET_SCHEMA_123456"}}
+        state, _ = atomic.validate_target_schema(extra)
+        self.assertEqual(state, atomic.FAIL)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
