@@ -18,10 +18,13 @@
 
 1. 测量窗口内 ACTIVE 在线数 ``min >= --min-online``（默认 3）；
 2. 测量窗口内没有同一 tick 提交 ≥2 个 kernel（整批提交）；
-3. 提交硬闸：测量窗口内相邻两次提交间隔 ≥ ``stagger_min_push_gap_s``（PLAN
-   提交整形 ≤1 台/4h，默认 14400s；lead 锚 ``drain_at``、下限 5.2h）；
+3. 提交硬闸：测量窗口内相邻两次提交间隔 ≥ ``stagger_min_push_gap_s``（生产
+   默认 4h = 14400s，等价“滚动 4h 内至多提交 1 台”；相位目标
+   (12h+queue_est)/5，lead 锚 ``drain_at``、下限 5.2h。有效提交间隔为
+   ``max(相位, 4h)``，取舍见 harness/kaggle_lease.py 常量注释）；
 4. 提交频率：每个槽的平均提交周期不得小于 ``(session_max + queue)`` 的
-   ``1 - tolerance``（默认 5%）——lead/覆盖破相位只允许提前，不得推高频率。
+   ``1 - tolerance``（默认 5%）——lead/覆盖破相位只允许提前，不得推高频率；
+5. 滚动 4h 窗口内提交次数 <= 1（与生产 ``push_gap >= 4h`` 硬底一致）。
 
 用法::
 
@@ -284,6 +287,19 @@ def summarize(
     online_zero_s = sum(1 for n in online_values if n == 0) * tick_s
     gaps = [b[0] - a[0] for a, b in zip(win.pushes, win.pushes[1:], strict=False)]
     min_gap = min(gaps) if gaps else 0.0
+    push_ts = [t for t, _slot in win.pushes]
+    max_rolling_4h = max(
+        (sum(1 for u in push_ts if t <= u < t + 4 * 3600.0) for t in push_ts),
+        default=0,
+    )
+    retired_slots_at: dict[float, set[int]] = {}
+    for ts, slot, _reason in win.retires:
+        retired_slots_at.setdefault(ts, set()).add(int(slot))
+    same_tick_replacements: dict[float, int] = {}
+    for ts, slot in win.pushes:
+        if int(slot) in retired_slots_at.get(ts, set()):
+            same_tick_replacements[ts] = same_tick_replacements.get(ts, 0) + 1
+    max_same_tick_replacement = max(same_tick_replacements.values(), default=0)
     expected_cycle_s = float(expected_interval_s) * max(1, slots)
     push_deltas_by_slot: dict[int, list[float]] = {}
     for ts, slot in win.pushes:
@@ -297,6 +313,15 @@ def summarize(
         for slot, ts in push_deltas_by_slot.items()
         if ts
     }
+    # 4h 硬底与相位同为 4h 时，约 3.9h 相位/5 槽场景只轮转 4/5 槽（第 5 槽备用），
+    # 因此槽周期下限按 slots-1 个旋转槽计；仍禁止快于这个最小轮转周期。
+    min_cycle_slots = (
+        max(1, slots - 1)
+        if slots >= 4 and abs(expected_interval_s - kl.DEFAULT_STAGGER_MIN_PUSH_GAP_S) <= 1e-6
+        else max(1, slots)
+    )
+    min_cycle_s = float(min_cycle_slots) * expected_interval_s
+    observed_cycles = [c for c in per_slot_cycle.values() if c is not None]
     checks = {
         "min_online": {
             "ok": online_min >= min_online,
@@ -313,17 +338,28 @@ def summarize(
             "value_s": int(min_gap),
             "required_min_s": int(kl.DEFAULT_STAGGER_MIN_PUSH_GAP_S),
         },
+        "submit_at_most_one_per_4h": {
+            "ok": max_rolling_4h <= 1,
+            "value": int(max_rolling_4h),
+            "required": 1,
+        },
+        "same_tick_replacement_at_most_one": {
+            "ok": max_same_tick_replacement <= 1,
+            "value": int(max_same_tick_replacement),
+            "required": 1,
+        },
         "phase_cycle": {
-            # 只校验“不更快”：票数/相位联动可能把某个槽的周期拉长（如 queue 3h 时
-            # 5 票 + 相位 3h → 实测 ≈16.5h vs 理论 15h），但不得因 lead 覆盖而变快。
-            "ok": all(
-                cycle is not None
-                and cycle * 3600.0 >= expected_cycle_s * (1.0 - interval_tolerance)
-                for cycle in per_slot_cycle.values()
+            # 只校验“不更快”：4h 硬底下允许 4/5 槽轮转（第 5 槽备用补位），
+            # 槽周期不得快于 min_cycle_slots × 有效间隔。
+            "ok": bool(observed_cycles)
+            and all(
+                cycle * 3600.0 >= min_cycle_s * (1.0 - interval_tolerance)
+                for cycle in observed_cycles
             ),
             "value_h": per_slot_cycle,
             "expected_h": round(expected_cycle_s / 3600.0, 2),
-            "required_min_h": round(expected_cycle_s * (1.0 - interval_tolerance) / 3600.0, 2),
+            "min_rotation_slots": min_cycle_slots,
+            "required_min_h": round(min_cycle_s * (1.0 - interval_tolerance) / 3600.0, 2),
         },
         # 仅供参考：lead/覆盖 override 允许个别间隔短于一个相位（提前不推高频率）。
         "phase_gap": {
@@ -335,7 +371,14 @@ def summarize(
     }
     ok = all(
         checks[name]["ok"]
-        for name in ("min_online", "no_same_tick_batch_push", "push_gap_floor", "phase_cycle")
+        for name in (
+            "min_online",
+            "no_same_tick_batch_push",
+            "push_gap_floor",
+            "submit_at_most_one_per_4h",
+            "same_tick_replacement_at_most_one",
+            "phase_cycle",
+        )
     )
     return {
         "ok": ok,
@@ -351,6 +394,8 @@ def summarize(
         "slot_first_push_phase_h": {str(k): v for k, v in sorted(slot_phase.items())},
         "slot_avg_cycle_h": {str(k): v for k, v in sorted(per_slot_cycle.items())},
         "min_push_gap_s": int(min_gap) if gaps else None,
+        "max_pushes_in_rolling_4h": int(max_rolling_4h),
+        "max_same_tick_slot_replacements": int(max_same_tick_replacement),
         "expected_interval_s": int(expected_interval_s),
         "checks": checks,
     }
@@ -410,6 +455,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="冷启动整批（显式 override，仅用于对照；正常运行应保持关闭）",
     )
+    p.add_argument(
+        "--proactive-reclaim",
+        action="store_true",
+        help="开启 proactive_reclaim（11h 主动排空；默认关闭，仅用于验证冲突场景）",
+    )
     p.add_argument("--json", action="store_true", help="只输出 JSON 摘要")
     p.add_argument("--workdir", default="", help="保留工作目录（默认临时目录自动清理）")
     args = p.parse_args(argv)
@@ -430,11 +480,13 @@ def main(argv: list[str] | None = None) -> int:
         legacy=args.legacy,
         cold_start_batch=args.cold_start_batch,
         tick_s=sim_tick,
+        proactive_reclaim=args.proactive_reclaim,
     )
     end = start_ts + args.hours * 3600.0
     measure_start = start_ts + args.warmup_h * 3600.0
-    expected_interval = kl.stagger_interval_s(
-        args.slots, kl.SESSION_MAX_S, args.queue_h * 3600.0
+    expected_interval = max(
+        kl.stagger_interval_s(args.slots, kl.SESSION_MAX_S, args.queue_h * 3600.0),
+        float(kl.DEFAULT_STAGGER_MIN_PUSH_GAP_S),
     )
     summary = summarize(
         result,
@@ -465,6 +517,7 @@ def main(argv: list[str] | None = None) -> int:
         "busy_ratio": args.busy_ratio,
         "legacy": bool(args.legacy),
         "cold_start_batch": bool(args.cold_start_batch),
+        "proactive_reclaim": bool(args.proactive_reclaim),
     }
     if args.json:
         print(json.dumps(summary, ensure_ascii=False, indent=2))

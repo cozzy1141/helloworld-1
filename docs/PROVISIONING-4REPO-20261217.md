@@ -1,4 +1,4 @@
-# 四仓 lease-bootstrap provisioning（2026-12-17）
+# 四仓 lease-bootstrap provisioning（2026-12-17；2026-12-19 起含 okx）
 
 分支：`fix/provisioning-4repo-20261217`（基线 main `aefb18c`）  
 标记：`PROVISIONING-4REPO-DONE`
@@ -14,10 +14,15 @@
 
 新增 `harness/workspace_provision.py`：bootstrap 期按 repo 独立做有界浅克隆。
 
-* 四仓：`bridge` / `colab-lab` / `newapi` / `one-agent`，URL 固定为
+* 工作区仓：`bridge` / `colab-lab` / `newapi` / `one-agent`（顺序与行为不变）
+  + `okx`（2026-12-19 追加），URL 固定为
   `https://github.com/stickland1101/<repo>.git`。
-* okx 不并入四仓：继续走 `okx_hygiene.clone_lane()`（只读镜像 +
-  sparse-checkout + 硬链接 `data/market` + 20 GiB 预检）。
+* okx 的派发工作目录是 `/work/okx`（dispatch folder 62），所以 bootstrap 也按
+  同一克隆配方落下 `/work/okx`（broker `insteadOf` + `cred-git-helper`，绝不
+  匿名 clone github）。OKX lane 的隔离工作区仍走
+  `okx_hygiene.clone_lane()`（只读镜像 + sparse-checkout + 硬链接
+  `data/market` + 20 GiB 预检），两者职责不同：前者是常驻派发目录，后者是
+  lane 独占可写工作区。
 * 克隆参数：`git clone --depth 1 --no-tags --single-branch <url> <tmp>`，
   超时默认 300s；凭据只继承调用方 git 配置（`credential.helper`、
   `insteadOf`、HOME），不读/不写/不打印任何 token。
@@ -78,9 +83,10 @@ exact-repo 签发，当前仅覆盖 `colab-lab`。因此在真实租约里：
      路径不变，按现有 compose/run 参数保留。
 3. **租约执行端挂载/目录**：Colab runtime 无额外宿主挂载；需要可写的
    `/work`（全新 lease 可以是空目录），`WORKSPACE_REPOS` 克隆到
-   `/work/{bridge,colab-lab,newapi,one-agent}`，状态写
-   `/work/.colab-lab/workspace-provision.json`。okx 仍按
-   `docs/OKX-LANE-CHECKOUT.md` 使用 `/work/ref/okx.git` + `/work/okx`。
+   `/work/{bridge,colab-lab,newapi,one-agent,okx}`，状态写
+   `/work/.colab-lab/workspace-provision.json`。okx 的隔离 lane 仍按
+   `docs/OKX-LANE-CHECKOUT.md` 使用 `/work/ref/okx.git` +
+   `/work/.okx-lanes/okx-<id>`。
 4. **admin 环境变量**（按现有部署保留）：`BRIDGE_CRED_URL`（公开 broker
    URL，不含 userinfo）；启用 capability 时 `COLAB_LEASE_GITCRED_CAPABILITY=1`
    与既有 `BRIDGE_CRED_*` 七值（token 只走 env/0600 文件，不进 argv/日志）。
@@ -94,7 +100,7 @@ exact-repo 签发，当前仅覆盖 `colab-lab`。因此在真实租约里：
 
 ```bash
 # 1) 新租约（或清空 /work 的隔离 lease）启动后，在 lease executor 上：
-for r in bridge colab-lab newapi one-agent; do
+for r in bridge colab-lab newapi one-agent okx; do
   test -d "/work/$r/.git" && echo "$r git=ok" || echo "$r git=MISSING"
   git -C "/work/$r" rev-parse --verify HEAD 2>&1 | head -1
   git -C "/work/$r" config --get remote.origin.url

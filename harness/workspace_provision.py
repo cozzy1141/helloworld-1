@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""租约 bootstrap 期四仓（bridge / colab-lab / newapi / one-agent）浅克隆。
+"""租约 bootstrap 期工作区仓（bridge / colab-lab / newapi / one-agent / okx）浅克隆。
 
 背景：协作租约轮换后 ``/work`` 是空目录（没有 ``.git``），控制面挂载又只
 包含 ``newapi`` 且 ``.git`` 可能缺失；把控制面整包 push 当唯一取码路径已被
@@ -33,13 +33,16 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-#: 四仓清单（顺序固定）。okx 体积大且有独立只读镜像/硬链接机制
-#: (okx_hygiene)，不在这条四仓 bootstrap 路径里重复克隆。
+#: 工作区仓清单（顺序固定：四个既有仓在前，okx 追加在后，保持既有行为）。
+#: okx 的派发工作目录是 ``/work/okx``（dispatch folder 62），因此 bootstrap
+#: 也必须在这里落下真实 checkout；OKX lane 的隔离工作区仍由
+#: ``okx_hygiene.clone_lane()`` 负责（共享 mirror + sparse checkout）。
 WORKSPACE_REPOS: tuple[dict[str, str], ...] = (
     {"name": "bridge", "url": "https://github.com/stickland1101/bridge.git"},
     {"name": "colab-lab", "url": "https://github.com/stickland1101/colab-lab.git"},
     {"name": "newapi", "url": "https://github.com/stickland1101/newapi.git"},
     {"name": "one-agent", "url": "https://github.com/stickland1101/one-agent.git"},
+    {"name": "okx", "url": "https://github.com/stickland1101/okx.git"},
 )
 #: 兼容别名：调用方/验收脚本可按名字引用。
 REPOS = WORKSPACE_REPOS
@@ -54,7 +57,7 @@ MARKER = "__BRIDGE_WORKSPACE_PROVISION__"
 #: 内嵌 provisioning 模块的版本指纹：写入状态/租约元数据，部署新版 harness
 #: 后 monitor 据此对存量 active 租约强制重跑一次（避免旧 complete/旧 PARTIAL
 #: 状态永久挡住新版修复）。修改本模块行为时同步 bump。
-PROVISION_VERSION = "provision-stage-repo-env-20261218.1"
+PROVISION_VERSION = "provision-okx-workspace-20261219.1"
 
 #: bridge cred-broker 七值（与 harness/gitcred_capability.py 同源）。provisioning
 #: 内嵌进租约 bootstrap，不能依赖控制面模块，故这里保留同一份最小解析/续期。
@@ -713,7 +716,7 @@ def provision_workspaces(
     env: dict[str, str] | None = None,
     filter_blobs: bool = False,
 ) -> dict[str, Any]:
-    """幂等/有界/单仓隔离地准备四仓 checkout；永远返回证据字典不抛单仓错误。"""
+    """幂等/有界/单仓隔离地准备工作区仓 checkout；永远返回证据字典不抛单仓错误。"""
     root = Path(str(work_root or DEFAULT_WORK_ROOT))
     repo_defs = _normalize_repos(repos)
     state_file = (
@@ -942,7 +945,7 @@ def provision_workspaces(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="provision four repos into a work root")
+    parser = argparse.ArgumentParser(description="provision workspace repos into a work root")
     parser.add_argument("--work-root", default=DEFAULT_WORK_ROOT)
     parser.add_argument("--state-path", default=None)
     parser.add_argument("--depth", type=int, default=DEFAULT_DEPTH)

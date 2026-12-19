@@ -34,6 +34,14 @@ import provider_bootstrap as pb  # noqa: E402
 REPO_NAMES = ("bridge", "colab-lab", "newapi", "one-agent")
 
 
+def _four_repo_defs() -> list[dict[str, str]]:
+    """Explicit four-repo list: this file keeps the pre-okx behaviour under test."""
+    return [
+        {"name": name, "url": f"https://github.com/stickland1101/{name}.git"}
+        for name in REPO_NAMES
+    ]
+
+
 def _git(*args: str, cwd: Path | None = None, env: dict | None = None) -> subprocess.CompletedProcess:
     return subprocess.run(
         ["git", *args], cwd=None if cwd is None else str(cwd),
@@ -62,10 +70,7 @@ def _global_config_rewriting_github(tmp_path: Path, local_repos: dict[str, Path]
     """GIT_CONFIG_GLOBAL mapping the real GitHub URLs to local bare repos."""
     cfg = tmp_path / "gitconfig"
     lines: list[str] = []
-    for name in REPO_NAMES:
-        bare = local_repos.get(name)
-        if bare is None:
-            continue
+    for name, bare in local_repos.items():
         url = bare.resolve().as_uri()
         origin = f"https://github.com/stickland1101/{name}.git"
         lines += [f'[url "{url}"]', f"\tinsteadOf = {origin}"]
@@ -103,10 +108,13 @@ def test_clean_work_root_provisions_four_repos_with_git_and_shallow_head(tmp_pat
         )
 
     result = wp.provision_workspaces(
-        work_root=str(work), runner=runner, env=_env_with_config(cfg)
+        work_root=str(work),
+        repos=_four_repo_defs(),
+        runner=runner,
+        env=_env_with_config(cfg),
     )
 
-    assert [r["name"] for r in wp.WORKSPACE_REPOS] == list(REPO_NAMES)
+    assert [r["name"] for r in wp.WORKSPACE_REPOS if r["name"] in REPO_NAMES] == list(REPO_NAMES)
     assert result["complete"] is True
     assert result["degraded"] is False
     assert sorted(result["provisioned"]) == sorted(REPO_NAMES)
@@ -152,7 +160,9 @@ def test_one_repo_source_missing_leaves_other_three_working(tmp_path: Path):
         % (tmp_path / "missing-newapi.git")
     )
     work = tmp_path / "work"
-    result = wp.provision_workspaces(work_root=str(work), env=_env_with_config(cfg))
+    result = wp.provision_workspaces(
+        work_root=str(work), repos=_four_repo_defs(), env=_env_with_config(cfg)
+    )
 
     assert result["degraded"] is True
     assert result["complete"] is False
@@ -174,7 +184,9 @@ def test_idempotent_rerun_preserves_lane_dirty_and_untracked_trees(tmp_path: Pat
     cfg = _global_config_rewriting_github(tmp_path, local)
     work = tmp_path / "work"
     env = _env_with_config(cfg)
-    first = wp.provision_workspaces(work_root=str(work), env=env)
+    first = wp.provision_workspaces(
+        work_root=str(work), repos=_four_repo_defs(), env=env
+    )
     assert first["complete"] is True
 
     dirty = work / "colab-lab" / "file-0.txt"
@@ -190,7 +202,9 @@ def test_idempotent_rerun_preserves_lane_dirty_and_untracked_trees(tmp_path: Pat
             argv, text=True, capture_output=True, timeout=timeout, env=env
         )
 
-    second = wp.provision_workspaces(work_root=str(work), runner=runner, env=env)
+    second = wp.provision_workspaces(
+        work_root=str(work), repos=_four_repo_defs(), runner=runner, env=env
+    )
     assert second["complete"] is True
     assert sorted(second["existing"]) == sorted(REPO_NAMES)
     assert second["provisioned"] == []
@@ -210,7 +224,9 @@ def test_preexisting_non_git_dot_pi_dirs_are_preserved_when_grafted(tmp_path: Pa
         (work / name / ".pi").mkdir(parents=True)
         (work / name / ".pi" / "settings.json").write_text('{"keep": true}\n')
 
-    result = wp.provision_workspaces(work_root=str(work), env=_env_with_config(cfg))
+    result = wp.provision_workspaces(
+        work_root=str(work), repos=_four_repo_defs(), env=_env_with_config(cfg)
+    )
     assert result["complete"] is True
     for name in REPO_NAMES:
         assert (work / name / ".git").exists()
@@ -292,7 +308,9 @@ def test_embedded_template_runs_and_degrades_with_marker_output(tmp_path: Path):
     )
     env = _env_with_config(cfg)
     work = tmp_path / "work"
-    result = ns["run_workspace_provision"](work_root=str(work), env=env)
+    result = ns["run_workspace_provision"](
+        work_root=str(work), repos=_four_repo_defs(), env=env
+    )
     assert result["degraded"] is True
     assert result["failed"] == ["one-agent"]
     for name in ("bridge", "colab-lab", "newapi"):
@@ -302,7 +320,8 @@ def test_embedded_template_runs_and_degrades_with_marker_output(tmp_path: Path):
 
 
 def test_active_lease_maintenance_code_prints_state_marker_and_lands_repos(tmp_path: Path):
-    local = {name: _make_bare_repo(tmp_path, name) for name in REPO_NAMES}
+    all_names = (*REPO_NAMES, "okx")
+    local = {name: _make_bare_repo(tmp_path, name) for name in all_names}
     cfg = _global_config_rewriting_github(tmp_path, local)
     work = tmp_path / "work"
     code = ct.workspace_provision_code(work_root=str(work))
@@ -320,5 +339,6 @@ def test_active_lease_maintenance_code_prints_state_marker_and_lands_repos(tmp_p
     assert result["complete"] is True
     assert result["degraded"] is False
     assert (work / ".colab-lab" / "workspace-provision.json").exists()
-    for name in REPO_NAMES:
+    assert "okx" in result["provisioned"]
+    for name in all_names:
         assert (work / name / ".git").exists(), f"{name} missing .git"

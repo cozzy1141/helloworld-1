@@ -253,7 +253,7 @@ class ProvisionCapabilityTest(unittest.TestCase):
             runner=self._capturing_runner(captured),
         )
         self.assertTrue(result["complete"], result)
-        self.assertEqual(len(captured), 4)
+        self.assertEqual(len(captured), len(wp.WORKSPACE_REPOS))
         for item in captured:
             clone_env = item["env"]
             self.assertEqual(clone_env["BRIDGE_CRED_TOKEN"], fresh_token)

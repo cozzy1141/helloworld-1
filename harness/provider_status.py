@@ -20,8 +20,11 @@
   ``backends[].migration_gate``（resident 迁移门布尔值）、
   ``backends[].telemetry``（executor 遥测快照扩展：nullable 原始字段 +
   source/synthetic/captured_at_ms；陈旧由读侧按 captured_at_ms 评估，
-  发布方不持久化 stale 布尔）、``backends[].degraded`` / 顶层 ``stale`` /
-  ``degraded``（聚合时由 admin 标注，发布方不写）。事件行可带 ``instance_id``：发布方给出 lease/slot
+  发布方不持久化 stale 布尔）、``backends[].lease.activated_at`` /
+  ``reclaimed_at`` / ``reclaim_reason`` / ``alive_s``（租约启用/回收时间与
+  原因/存活时长扩展；缺失保持 0/空/null）、``backends[].degraded`` / 顶层
+  ``stale`` / ``degraded``（聚合时由 admin 标注，发布方不写）。事件行可带
+  ``instance_id``：发布方给出 lease/slot
   唯一标识后，同名 backend（例如多个槽位都注册为裸 ``kaggle``）也能逐个
   追踪；``backend`` 字段始终只是展示名。health 事件行还可带 ``suppressed``
   （被抑制未记录的重复观测次数），仅在 ``health_ok`` 值未变时累计。
@@ -82,7 +85,8 @@ def _writer_for(path: Path) -> dg.ResilientStateWriter:
 
 PROVIDER_KINDS = ("resident", "leased")
 LOG_EVENTS = frozenset(
-    {"onboard", "register", "health", "drain", "migrate", "offboard", "error", "info"}
+    {"onboard", "register", "health", "drain", "migrate", "offboard", "error",
+     "info", "overflow"}
 )
 EVENTS = LOG_EVENTS
 STALE_S = 120
@@ -219,8 +223,12 @@ def normalize_backend(raw: Any, *, now: float | None = None) -> dict[str, Any] |
 
     lease_raw = raw.get("lease") if isinstance(raw.get("lease"), dict) else None
     expires_at = _int_or_none((lease_raw or {}).get("expires_at", raw.get("expires_at")))
+    _lifecycle_keys = ("activated_at", "reclaimed_at", "reclaim_reason", "alive_s")
+    _has_lifecycle = any(
+        key in (lease_raw or {}) or key in raw for key in _lifecycle_keys
+    )
     lease: dict[str, Any] | None = None
-    if lease_raw is not None or expires_at:
+    if lease_raw is not None or expires_at or _has_lifecycle:
         remaining = _int_or_none((lease_raw or {}).get("remaining_s"))
         if remaining is None and expires_at:
             remaining = max(0, expires_at - int(now_f))
@@ -229,6 +237,21 @@ def normalize_backend(raw: Any, *, now: float | None = None) -> dict[str, Any] |
             "remaining_s": remaining,
             "expires_at": expires_at or 0,
         }
+        # 可选生命周期扩展：只在发布方提供时保留，不改变旧发布方（如 kaggle）
+        # 的精确字段集合；缺失不伪造 0/假时长。
+        for key in ("activated_at", "reclaimed_at"):
+            src = lease_raw or {}
+            if key in src or key in raw:
+                val = _int_or_none(src.get(key, raw.get(key)))
+                lease[key] = max(0, val) if val is not None else 0
+        src = lease_raw or {}
+        if "reclaim_reason" in src or "reclaim_reason" in raw:
+            lease["reclaim_reason"] = str(
+                src.get("reclaim_reason", raw.get("reclaim_reason")) or ""
+            )[:200]
+        if "alive_s" in src or "alive_s" in raw:
+            alive = _int_or_none(src.get("alive_s", raw.get("alive_s")))
+            lease["alive_s"] = max(0, alive) if alive is not None else None
 
     balance_raw = raw.get("balance") if isinstance(raw.get("balance"), dict) else None
     balance: dict[str, Any] | None = None
@@ -245,7 +268,9 @@ def normalize_backend(raw: Any, *, now: float | None = None) -> dict[str, Any] |
         "health_ok": health_ok,
         "load": _float_or_none(raw.get("load")),
         "mem_pct": _float_or_none(raw.get("mem_pct")),
-        "sessions": {"active": active or 0, "max": smax},
+        # 缺失/未知的 active 保持 null（no_data），绝不用 0 冒充真实会话数；
+        # 显式 0 仍原样保留。
+        "sessions": {"active": active, "max": smax},
         "lease": lease,
         "balance": balance,
         "region": str(raw.get("region") or ""),
@@ -345,9 +370,11 @@ def resident_readiness(backend: Any) -> dict[str, Any]:
     """
     row = backend if isinstance(backend, dict) else {}
     sessions = row.get("sessions") if isinstance(row.get("sessions"), dict) else {}
+    active = sessions.get("active")
+    real_session: bool | None = None if active is None else int(_number(active, 0)) > 0
     return {
         "health_200": _bool_or_none(row.get("health_ok")),
-        "real_session": int(_number(sessions.get("active"), 0)) > 0,
+        "real_session": real_session,
         "migration_gate": _bool_or_none(row.get("migration_gate")),
     }
 

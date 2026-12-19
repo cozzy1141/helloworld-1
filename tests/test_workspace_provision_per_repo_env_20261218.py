@@ -20,6 +20,13 @@ sys.path.insert(0, str(ROOT / "harness"))
 import workspace_provision as wp  # noqa: E402
 
 REPO_NAMES = ("bridge", "colab-lab", "newapi", "one-agent")
+
+
+def _four_repo_defs() -> list[dict[str, str]]:
+    """Explicit four-repo list: per-repo env isolation keeps its original scope."""
+    return [dict(item) for item in wp.WORKSPACE_REPOS if item["name"] in REPO_NAMES]
+
+
 FRESH = "2099-01-01T00:00:00Z"
 FRESH_MAX = "2099-01-02T00:00:00Z"
 
@@ -136,6 +143,7 @@ def test_four_repos_clone_with_corresponding_per_repo_lane_env(tmp_path: Path):
     captured: list[dict] = []
     result = wp.provision_workspaces(
         work_root=str(tmp_path / "work"),
+        repos=_four_repo_defs(),
         env=env,
         runner=_auth_runner(tokens, captured),
     )
@@ -174,6 +182,7 @@ def test_degraded_retry_after_missing_repo_env_turns_green(tmp_path: Path):
     first_captured: list[dict] = []
     first = wp.provision_workspaces(
         work_root=str(work),
+        repos=_four_repo_defs(),
         env=env,
         runner=_auth_runner(tokens, first_captured),
     )
@@ -189,6 +198,7 @@ def test_degraded_retry_after_missing_repo_env_turns_green(tmp_path: Path):
     second_captured: list[dict] = []
     second = wp.provision_workspaces(
         work_root=str(work),
+        repos=_four_repo_defs(),
         env=env,
         runner=_auth_runner(tokens, second_captured),
     )
@@ -219,6 +229,7 @@ def test_embedded_bootstrap_template_uses_per_repo_lane_env(tmp_path: Path):
     captured: list[dict] = []
     result = ns["provision_workspaces"](
         work_root=str(tmp_path / "work"),
+        repos=_four_repo_defs(),
         env=_clean_env(tmp_path, cred),
         runner=_auth_runner(tokens, captured),
     )

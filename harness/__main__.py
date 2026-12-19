@@ -10,6 +10,14 @@ from __future__ import annotations
 
 import runpy
 import sys
+from pathlib import Path
+
+# 工具模块按脚本约定裸 import 同目录模块（如 cred.py 的 `import config`）。
+# `python -m harness` 时 sys.path[0] 是仓库根目录而不是 harness/，这里统一补齐，
+# 免去各工具各自插路径（漏一个就 ModuleNotFoundError）。
+_HARNESS_DIR = Path(__file__).resolve().parent
+if str(_HARNESS_DIR) not in sys.path:
+    sys.path.insert(0, str(_HARNESS_DIR))
 
 TOOLS: dict[str, str] = {
     "admin": "admin_app",

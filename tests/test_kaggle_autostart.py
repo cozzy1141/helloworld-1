@@ -236,8 +236,8 @@ def test_stagger_defaults_not_regressed_for_single_account_five_slots():
     cfg = kl.KaggleLeaseConfig()
     assert cfg.stagger_enabled is True
     assert cfg.stagger_cold_start_batch is False
-    assert cfg.stagger_min_push_gap_s >= 1800
-    assert kl.DEFAULT_STAGGER_MIN_PUSH_GAP_S >= 1800
+    assert cfg.stagger_min_push_gap_s == 4 * 3600
+    assert kl.DEFAULT_STAGGER_MIN_PUSH_GAP_S == 4 * 3600
     assert kl.DEFAULT_STAGGER_ENABLED is True
     assert kl.DEFAULT_STAGGER_COLD_START_BATCH is False
 
