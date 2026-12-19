@@ -214,6 +214,7 @@ rc=0
 - 观察（非阻断）：`6544` 仍无法从仓库证据映射到分支；已用“未合支全不删”兜底。
 - 观察（非阻断）：未合支继续堆积：非保护未合 22（19 有价值 + 2 被取代 + 1 冲突），另保护未合 2（`backup-local`、`align2`）。建议 owner 排期合并/归档。
 - 观察（非阻断）：`fix/cred-lane-bridge-version-20261215` 对 main/beta 仍冲突，越晚处理越易腐化。
+- 观察（非阻断）：推支回读时 `beta` 被并发 lane 从 `1205839bc1` 前进到 `9da80742e5`（合入 `fix/branch-cleanup-colab-20261219`）；只前进未重写。该支因此已合，但因 6544 在飞映射 UNKNOWN，本轮仍不删，详见第 9 节。
 
 ## 8. 结算
 
@@ -222,9 +223,34 @@ rc=0
 - 本轮耗时 < 30 分钟，未触发 30 分钟 checkpoint。
 - Marker：`BRANCH-CLEANUP-COLAB-4-DONE`
 
-## 9. 推支后复核
+## 9. 推支后复核（含并发 beta 前进）
 
-（推送后回读填入。）
+首次推本报告支（`7a70bc7`）后回读：
+
+```text
+$ git ls-remote --heads origin | wc -l
+29
+$ git ls-remote --heads origin refs/heads/main refs/heads/beta refs/heads/fix/branch-cleanup-colab-4-20261219
+9da80742e521367c8f23e019a9cb87aa86d243a8	refs/heads/beta
+7a70bc7be584eccef12310762548f750027419b2	refs/heads/fix/branch-cleanup-colab-4-20261219
+377ac3007e835fd51efd2cf6f08d2038e7a1d01c	refs/heads/main
+LSREMOTE_RC=0
+```
+
+- `main` 未变；`beta` 由 `1205839bc1` 前进到 `9da80742e5`（并发 lane 合入 `fix/branch-cleanup-colab-20261219`）。
+- `git merge-base --is-ancestor 1205839bc1 9da80742e5` → `rc=0`（只前进，未重写）。
+- `git rev-list --left-right --count 1205839bc1...9da80742e5` = `0 2`（新 beta 多 2 提交：`77eb207` 报告 tip + `9da8074` 合并提交）。
+
+并发前进后的增量修正（以本节为准）：
+
+| 分支 | 变化 | 复核 |
+|---|---|---|
+| `fix/branch-cleanup-colab-20261219 @ 77eb207` | 原“未合有价值/报告待入账” → 已成为 `beta` 祖先 | `git merge-base --is-ancestor refs/heads/fix/branch-cleanup-colab-20261219 refs/tmp/beta-new` → `rc=0` |
+
+- 其余 27 支分类不变（逐支对 `refs/tmp/beta-new` 重跑 `is-ancestor`，只有上述 1 支新命中）。
+- **未删除该已合支**：`beta` 在本轮执行期间并发前进，且 `6544` 在飞映射仍 UNKNOWN，不能证明它非在飞；按“不明不盲删列清单”保留。删除真跑仍为 `rc = N/A`。
+- 远端支总数：盘点 **28** → 推本报告支后 **29**。
+- 本节追加提交会使本支 tip 再前进 1；最终 tip 以 done 事件 commit 字段为准。
 
 ## 附录 A：28 支完整 40 位 SHA（盘点时）
 
