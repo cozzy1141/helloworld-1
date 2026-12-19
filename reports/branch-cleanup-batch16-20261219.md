@@ -22,7 +22,8 @@ Conclusion: Gate0 PASS. No broker 522/5xx was seen in this run, so no retry was 
 
 ## Snapshot
 - total heads (before report push): 122
-- canonical sha256: [computed after snapshot; format: awk '{print $2, $1}' | sort | sha256sum]
+- canonical sha256: 0d03d7434bb5b72a1c4b663f18f1cc6744050ee7bb9a22b8b071f994bbcb8e23  -
+- canonical sha256 computation command: `awk '{print $2, $1}' heads.txt | sort | sha256sum`
 - main tip: d8dbf4c3f18d; beta tip: effaaf97f718
 - main/beta divergence: merge-base 41ea9afb2e5e; main 1 ahead of beta, beta 10 ahead of main
 
@@ -65,10 +66,20 @@ Conclusion: Gate0 PASS. No broker 522/5xx was seen in this run, so no retry was 
 - 403/unretry: 0 (quota preserved)
 
 ## Smoke
-- `git -C /work/bridge ls-remote --heads origin` -> rc=0, output snippet: effaaf97f7183cb56fb7f36a2b78c36774350511	refs/heads/beta
-1858e234e47d1bbe345fd78...
-- `git -C /work/bridge ls-remote origin refs/pull/*/head` -> rc=0, output snippet: 787335d8ce6e366cae41518eeb726a7957eaa7ce	refs/pull/10/head
-bd32ccb59ed856a4d0912...
+- `git -C /work/bridge ls-remote --heads origin` -> rc=0, output: 123 lines (first 5 shown):
+effaaf97f7183cb56fb7f36a2b78c36774350511	refs/heads/beta
+1858e234e47d1bbe345fd783271149e12ba1ab51	refs/heads/feat/deploy-chain-gpt62sol-20261216
+55637e9b7b2fbc1199bc17f5545f070d6082cd6c	refs/heads/feat/deploy-manifest-order-20261217
+f0ed77c849a37cc9f54b5a944741fa84db87be61	refs/heads/feat/deploy-version-handshake-20261217
+670bbd9ba0f1ab6174eb07d3d73c581497a6665a	refs/heads/feat/infra-perf-gpt62sol-20261216
+- `git -C /work/bridge ls-remote origin refs/pull/*/head` -> rc=0, output: 40 lines (first 5 shown):
+787335d8ce6e366cae41518eeb726a7957eaa7ce	refs/pull/10/head
+bd32ccb59ed856a4d0912dee9e929db8c448f960	refs/pull/11/head
+a311adda7f9241197f4376393b70a77094489814	refs/pull/12/head
+3589113d38f5bb6eed30135bd2c237428046f91d	refs/pull/13/head
+bcd94f7b6f995f46cdc82442e83217c864c85f38	refs/pull/14/head
+- `git -C /work/bridge ls-remote origin refs/heads/fix/branch-cleanup-batch16-20261219` -> rc=0, output:
+3a11b42dde5c5f9a23ac2d4f501bf65bc203eb6c	refs/heads/fix/branch-cleanup-batch16-20261219
 
 ## Settlement
 - 已结算待合: this report and its marker are pushed on `fix/branch-cleanup-batch16-20261219`; this lane did not merge it into `beta` and does not claim completion beyond the marker.
