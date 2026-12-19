@@ -997,6 +997,7 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 		ledger.thaw = time.Time{}
 		return true
 	}
+	var probeRetryPending *preflight.Target
 	for {
 		if !ledger.slotsLeft() {
 			// 名额用完 / 无可换租约：先把待处理 prompt 自动重驱一次（FI-2）。
@@ -1023,7 +1024,28 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 		}
 		// 上一轮（或迁移前）的预留已随换租约作废：改选前先交还，避免重选时叠加。
 		r.inflight.releaseAll()
-		target, ok, why := r.migrationTargetLedgerHB(deadline, tried, cfg.recheck, ledger, onWait)
+		var target preflight.Target
+		var ok bool
+		var why string
+		if probeRetryPending != nil {
+			// A transient probe failure may retry: switch to a ready alternative
+			// if one exists, otherwise retry the same lease within the bounded
+			// probe-retry/backoff budget instead of entering no-alt suspension.
+			nowSel := r.migrationNow()
+			selDeadline := nowSel.Add(time.Millisecond)
+			target, ok, why = r.migrationTargetLedgerHB(selDeadline, tried, cfg.recheck, nil, nil)
+			if !ok || target.Lease.ID == probeRetryPending.Lease.ID && target.Backend.URL == probeRetryPending.Backend.URL {
+				if dead := r.migrationLeaseDead(*probeRetryPending, nowSel); dead == "" {
+					target = *probeRetryPending
+					delete(tried.attempts, migrationLeaseGeneration(target))
+					ok = true
+					why = ""
+				}
+			}
+			probeRetryPending = nil
+		} else {
+			target, ok, why = r.migrationTargetLedgerHB(deadline, tried, cfg.recheck, ledger, onWait)
+		}
 		if !ok {
 			// A recheck can cross the deadline at the ledger boundary and return
 			// an empty why; keep the last concrete no-alt reason so the terminal
@@ -1292,6 +1314,33 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 		}
 		cleanupEnvFile(c, envPath)
 		if pf := r.takeRepoProbeFailure(); pf != nil {
+			if pf.transient() {
+				r.revokeDispatchCred("probe-transient", false)
+				attempt, maxAttempts, wait, retry := r.beginRepoProbeRetry(pf, tgtName)
+				if retry {
+					cp := target
+					probeRetryPending = &cp
+					nextName := srcName
+					if r.admitFn != nil {
+						opts := r.opts
+						opts.Want = ""
+						for _, cand := range r.admitFn(opts) {
+							if !tried.contains(migrationLeaseGeneration(cand)) {
+								nextName = migrationTargetName(cand)
+								break
+							}
+						}
+					}
+					r.logf("CRED-DISPATCH-PROBE-SWITCH trace=%s from_backend=%s to_backend=%s from_lease=%s repo=%s class=%s attempt=%d/%d wait=%s status=%d",
+						r.cfg.trace, tgtName, nextName, target.Lease.ID, pf.Repo, pf.FailureClass,
+						attempt, maxAttempts, wait.Round(time.Millisecond), pf.StatusCode)
+					if !r.migrationSleep(wait) {
+						return mres, mc, target, &stepResult{action: stepFatal, code: 1, fatal: "cancelled"}
+					}
+					cur, curName = mc, tgtName
+					continue
+				}
+			}
 			s := r.repoProbeBlockedResult(pf, tgtName)
 			return mres, mc, target, &s
 		}
@@ -1921,6 +1970,16 @@ func (r *acpRunner) forceDegradedSession(ctx context.Context, c *client.Client) 
 //   - StdinBase：旧租约上已发出的 stdin 不再重放（Rebase 后的绝对偏移）；
 //   - 不清理旧租约的 env 文件（对端已经没了，清理由调用方 best-effort 做）。
 func (r *acpRunner) runMigratedSession(ctx context.Context, c *client.Client, argv []string, envPath, backend string, in migrationInputs, resume migrationResume, loadBudget time.Duration, proof *deliveryProof) (sessionclient.Result, *client.Client, takeoverResult) {
+	runCtx, cancelAttempt := context.WithCancel(ctx)
+	defer cancelAttempt()
+	r.attemptCancelMu.Lock()
+	r.attemptCancel = cancelAttempt
+	r.attemptCancelMu.Unlock()
+	defer func() {
+		r.attemptCancelMu.Lock()
+		r.attemptCancel = nil
+		r.attemptCancelMu.Unlock()
+	}()
 	r.dispatchMu.Lock()
 	r.backend = backend
 	r.dispatchMu.Unlock()
@@ -1936,12 +1995,12 @@ func (r *acpRunner) runMigratedSession(ctx context.Context, c *client.Client, ar
 
 	stopSample := make(chan struct{})
 	pidCh := make(chan int, 1)
-	go procsample.Sample(ctx, c, pidCh, stopSample, 10*time.Second, r.f.verbose,
+	go procsample.Sample(runCtx, c, pidCh, stopSample, 10*time.Second, r.f.verbose,
 		func(format string, args ...any) {
 			fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s "+format+"\n",
 				append([]any{r.cfg.trace}, args...)...)
 		}, &r.peakRSS)
-	res := sessionclient.Run(ctx, sessionclient.Config{
+	res := sessionclient.Run(runCtx, sessionclient.Config{
 		Dial: func(dctx context.Context) (*websocket.Conn, error) {
 			return c.SessionResumableTraced(dctx, r.cfg.remoteCwd, argv, r.cfg.trace)
 		},
@@ -1963,7 +2022,10 @@ func (r *acpRunner) runMigratedSession(ctx context.Context, c *client.Client, ar
 		OnWelcome: func(wel proto.Welcome) {
 			// After the replacement session spawns, probe the newly bound repo
 			// with the replacement capability before forwarding any prompt.
-			r.verifyDispatchRepoAccess(ctx, backend)
+			r.verifyDispatchRepoAccess(runCtx, backend)
+			if runCtx.Err() != nil {
+				return
+			}
 			// ROOTFIX-L3FIX2：迁移后新租约绑定成功，交还本次改选的预留。
 			r.inflight.releaseAll()
 			r.dispatchMu.Lock()
