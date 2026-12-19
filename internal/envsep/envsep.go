@@ -349,9 +349,6 @@ func (p Policy) LimitsFor(tier Tier, requested Limits) (Limits, error) {
 		return requested, nil
 	}
 	p = p.Normalize()
-	if p.BacktestMaxMemMB <= 0 && p.BacktestMaxCPUPct <= 0 && p.BacktestMaxDiskMB <= 0 && p.BacktestMaxRuntimeS <= 0 {
-		return requested, nil
-	}
 	cap := Limits{
 		MaxMemMB:    p.BacktestMaxMemMB,
 		MaxCPUPct:   p.BacktestMaxCPUPct,
