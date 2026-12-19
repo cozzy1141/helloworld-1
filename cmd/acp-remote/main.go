@@ -3931,6 +3931,17 @@ func (r *acpRunner) ensureCheckoutReadyFor(ctx context.Context, c workspaceSyncC
 		}
 	}
 	probe := r.probeCheckout(ctx, c, gateRemote)
+	if probe.OriginIndeterminate() {
+		reason := probe.NotReadyReason()
+		if reason == "" {
+			reason = "origin probe UNKNOWN"
+		}
+		r.clearCheckoutQuarantineFor(backend, instanceID, gateRemote)
+		r.decisionf("checkout", "allow_unknown", "-", "backend=%s path=%s reason=%s", backend, gateRemote, reason)
+		r.logf("DISPATCH-CHECKOUT-ALLOW-UNKNOWN trace=%s backend=%s instance=%s path=%s reason=%s（预探测无 capability/缺凭据/403 属 UNKNOWN，不隔离；真实 capability clone 为门）",
+			r.cfg.trace, backend, instanceID, gateRemote, reason)
+		return nil
+	}
 	if probe.Ready() {
 		r.decisionf("checkout", "ok", "-", "backend=%s path=%s", backend, gateRemote)
 		r.clearCheckoutQuarantineFor(backend, instanceID, gateRemote)
@@ -3994,6 +4005,17 @@ func (r *acpRunner) ensureCheckoutReadyFor(ctx context.Context, c workspaceSyncC
 	}
 
 	probe = r.probeCheckout(ctx, c, gateRemote)
+	if probe.OriginIndeterminate() {
+		reason := probe.NotReadyReason()
+		if reason == "" {
+			reason = "origin probe UNKNOWN"
+		}
+		r.clearCheckoutQuarantineFor(backend, instanceID, gateRemote)
+		r.decisionf("checkout", "allow_unknown", "-", "backend=%s path=%s stage=after_repair reason=%s", backend, gateRemote, reason)
+		r.logf("DISPATCH-CHECKOUT-ALLOW-UNKNOWN trace=%s backend=%s instance=%s path=%s stage=after_repair reason=%s",
+			r.cfg.trace, backend, instanceID, gateRemote, reason)
+		return nil
+	}
 	if probe.Ready() {
 		r.decisionf("checkout", "ok", "-", "backend=%s path=%s stage=after_repair", backend, gateRemote)
 		r.clearCheckoutQuarantineFor(backend, instanceID, gateRemote)
