@@ -5,14 +5,17 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stickland1101/bridge/internal/bridgedb"
+	"github.com/stickland1101/bridge/internal/fslock"
 	"github.com/stickland1101/bridge/internal/sched"
 	"github.com/stickland1101/bridge/internal/stateowner"
 	"github.com/stickland1101/bridge/internal/testsock"
@@ -457,6 +460,138 @@ func TestCollectOnceSocketMissingSourcesStayNoData(t *testing.T) {
 	} {
 		if _, err := store.ReadSourceObservation(checkCtx, source); !errors.Is(err, bridgedb.ErrNotFound) {
 			t.Fatalf("missing source %s published observation: %v", source, err)
+		}
+	}
+}
+
+func TestCollectOnceRetriesTransientWriterLock(t *testing.T) {
+	opts := writeFixtures(t)
+	opts.LockTimeout = 2 * time.Second
+	if err := os.MkdirAll(filepath.Dir(opts.DBPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	holder, err := os.OpenFile(opts.DBPath+".writer.lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fslock.Lock(holder, true); err != nil {
+		t.Fatal(err)
+	}
+	released := make(chan struct{})
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		_ = fslock.Unlock(holder)
+		_ = holder.Close()
+		close(released)
+	}()
+	start := time.Now()
+	res, err := CollectOnce(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("collect did not take over released lock: %v", err)
+	}
+	if !res.OK || !res.Components.Present {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if elapsed := time.Since(start); elapsed < 100*time.Millisecond {
+		t.Fatalf("collect returned without backing off: %v", elapsed)
+	}
+	<-released
+}
+
+func TestCollectOnceBusyKeepsLastKnownGood(t *testing.T) {
+	opts := writeFixtures(t)
+	if _, err := CollectOnce(context.Background(), opts); err != nil {
+		t.Fatalf("seed collect: %v", err)
+	}
+	db := openReadOnly(t, opts.DBPath)
+	wantComponents := countRows(t, db, "backends")
+	wantEvents := countRows(t, db, "events")
+	opts.LockTimeout = 100 * time.Millisecond
+	holder, err := os.OpenFile(opts.DBPath+".writer.lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Close()
+	if err := fslock.Lock(holder, true); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = fslock.Unlock(holder) }()
+	res, err := CollectOnce(context.Background(), opts)
+	if !errors.Is(err, fslock.ErrSQLiteWriterBusy) {
+		t.Fatalf("err=%v want ErrSQLiteWriterBusy (res=%+v)", err, res)
+	}
+	if got := countRows(t, db, "backends"); got != wantComponents {
+		t.Fatalf("components changed on failed collect: got %d want %d", got, wantComponents)
+	}
+	if got := countRows(t, db, "events"); got != wantEvents {
+		t.Fatalf("events changed on failed collect: got %d want %d", got, wantEvents)
+	}
+}
+
+func TestCollectOnceStaleOwnerSocketTakesOver(t *testing.T) {
+	opts := writeFixtures(t)
+	dir := testsock.Dir(t, "b-stale-")
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	socket := filepath.Join(dir, "owner.sock")
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: socket, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln.SetUnlinkOnClose(false)
+	if err := ln.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(socket); err != nil {
+		t.Fatalf("stale socket fixture: %v", err)
+	}
+	opts.Socket = socket
+	opts.LockTimeout = 2 * time.Second
+	res, err := CollectOnce(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("stale owner socket should fall back to the free writer lock: %v", err)
+	}
+	if !res.OK || !res.Components.Present || !res.Sessions.Present {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if !strings.Contains(strings.Join(res.Skipped, ","), "owner:stale-takeover") {
+		t.Fatalf("takeover not reported: %v", res.Skipped)
+	}
+	db := openReadOnly(t, opts.DBPath)
+	if got := countRows(t, db, "backends"); got != 2 {
+		t.Fatalf("backends=%d want 2", got)
+	}
+}
+
+func TestCollectOnceConcurrentCollectsBothSucceed(t *testing.T) {
+	opts := writeFixtures(t)
+	opts.LockTimeout = 5 * time.Second
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	results := make([]Result, 2)
+	for i := range errs {
+		o := opts
+		o.InboxRoot = filepath.Join(t.TempDir(), fmt.Sprintf("inbox-%d", i))
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			results[i], errs[i] = CollectOnce(context.Background(), o)
+		}(i)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("collector %d: %v (result=%+v)", i, err, results[i])
+		}
+		if !results[i].OK {
+			t.Fatalf("collector %d not ok: %+v", i, results[i])
+		}
+	}
+	db := openReadOnly(t, opts.DBPath)
+	for table, want := range map[string]int{"backends": 2, "sessions": 1, "events": 3} {
+		if got := countRows(t, db, table); got != want {
+			t.Fatalf("%s=%d want %d after concurrent collects", table, got, want)
 		}
 	}
 }

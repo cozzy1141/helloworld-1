@@ -124,6 +124,10 @@ type Options struct {
 	// ExclusiveWriter is for the owner service. Direct writers from this
 	// release take a shared lock and cannot open while the owner is active.
 	ExclusiveWriter bool
+	// WriterLockTimeout bounds how long Open waits for the cooperative writer
+	// lock. Zero keeps the historical fail-fast behavior; positive values let a
+	// collector retry after a short-lived writer or an owner that just exited.
+	WriterLockTimeout time.Duration
 }
 
 // Health is the non-fatal startup status returned by Health. A newer schema
@@ -211,7 +215,12 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(abs), 0o700); err != nil {
 		return nil, fmt.Errorf("bridgedb: create state dir: %w", err)
 	}
-	abs, lock, err := fslock.SQLiteWriter(abs, opts.ExclusiveWriter)
+	var lock *os.File
+	if opts.WriterLockTimeout > 0 {
+		abs, lock, err = fslock.SQLiteWriterTimeout(abs, opts.ExclusiveWriter, opts.WriterLockTimeout)
+	} else {
+		abs, lock, err = fslock.SQLiteWriter(abs, opts.ExclusiveWriter)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("bridgedb: %w", err)
 	}
