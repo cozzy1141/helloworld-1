@@ -183,3 +183,13 @@ func TestLegacyUnknownOriginQuarantineDoesNotBlock(t *testing.T) {
 		t.Fatalf("DNS 隔离仍必须阻塞")
 	}
 }
+
+func TestCheckoutProbeExecutionFailureIsIndeterminate(t *testing.T) {
+	p := CheckoutProbe{ProbeIndeterminate: true, Detail: "探测执行失败: connection refused"}
+	if !p.OriginIndeterminate() || p.NotReadyReason() != "探测执行失败: connection refused" {
+		t.Fatalf("probe execution failure must be UNKNOWN, got indeterminate=%v reason=%q", p.OriginIndeterminate(), p.NotReadyReason())
+	}
+	if got := p.ConfirmedDamageReason(); got != "" {
+		t.Fatalf("probe execution failure must not be confirmed damage, got %q", got)
+	}
+}

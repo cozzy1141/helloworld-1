@@ -61,7 +61,8 @@ func TestMaybePushWorkspaceSkipsMissingLocalSource(t *testing.T) {
 
 // 现网链路（adapter 启动前）：-cwd /tmp + session cwd /work/bridge +
 // 控制面镜像存在但属于租约拼写。pre-sync 与 checkout 修复都不得把控制面
-// 陈旧镜像推到租约 checkout；探测仍指向 /work/bridge，且不隔离租约。
+// 陈旧镜像推到租约 checkout；探测仍指向 /work/bridge。探测已确定性证实
+// 缺 .git 时跳过重推但必须隔离（交调用方换端），不能静默落到坏 checkout。
 func TestSpawnShapeRemoteSessionCwdSkipsLocalMirrorPushAndAllows(t *testing.T) {
 	controlRoot := filepath.Join(t.TempDir(), "home", "collin")
 	mirror := filepath.Join(controlRoot, "bridge")
@@ -97,8 +98,9 @@ func TestSpawnShapeRemoteSessionCwdSkipsLocalMirrorPushAndAllows(t *testing.T) {
 	if err := r.maybePushWorkspace(context.Background(), fc); err != nil {
 		t.Fatalf("pre-sync must not fail spawn: %v", err)
 	}
-	if err := r.ensureCheckoutReady(context.Background(), fc, "colab-i", "/tmp"); err != nil {
-		t.Fatalf("checkout gate must not fail spawn when local mirror is non-authoritative: %v", err)
+	err := r.ensureCheckoutReady(context.Background(), fc, "colab-i", "/tmp")
+	if !errors.Is(err, errCheckoutQuarantined) {
+		t.Fatalf("deterministic checkout failure with non-authoritative local mirror must quarantine/switch, got %v", err)
 	}
 	if fc.pushed != 0 {
 		t.Fatalf("must not push stale control mirror to lease checkout, pushed=%d", fc.pushed)
@@ -107,12 +109,14 @@ func TestSpawnShapeRemoteSessionCwdSkipsLocalMirrorPushAndAllows(t *testing.T) {
 		t.Fatalf("probe dir = %q, want /work/bridge", fc.probedDir)
 	}
 	st.Reload()
-	if h := st.Health["colab-i"]; h.CheckoutQuarantined {
-		t.Fatalf("non-authoritative local source must not quarantine lease: %+v", h)
+	if h := st.Health["colab-i"]; !h.CheckoutQuarantined {
+		t.Fatalf("non-authoritative local source with confirmed damage must quarantine lease: %+v", h)
 	}
 }
 
-// 控制面本地拼写但本地源缺失：checkout 修复同样 skip+放行，不隔离。
+// 控制面本地拼写但本地源缺失：跳过重推，但确定性探测失败（存在/缺 .git）
+// 必须隔离并交调用方换端，不能再 allow_skip 落到坏 checkout。origin UNKNOWN
+// 才放行（另见 checkout_origin_unknown_test.go）。
 func TestCheckoutGateSkipsMissingLocalSourceAndAllows(t *testing.T) {
 	controlRoot := filepath.Join(t.TempDir(), "home", "collin")
 	pathMap := map[string]string{controlRoot: "/work"}
@@ -131,15 +135,16 @@ func TestCheckoutGateSkipsMissingLocalSourceAndAllows(t *testing.T) {
 		logf: t.Logf,
 	}
 	r.noteSessionCwd(filepath.Join(controlRoot, "bridge"))
-	if err := r.ensureCheckoutReady(context.Background(), fc, "colab-i", "/tmp"); err != nil {
-		t.Fatalf("missing local source must skip repair and allow: %v", err)
+	err := r.ensureCheckoutReady(context.Background(), fc, "colab-i", "/tmp")
+	if !errors.Is(err, errCheckoutQuarantined) {
+		t.Fatalf("missing local source with deterministic probe failure must quarantine/failover, got %v", err)
 	}
 	if fc.pushed != 0 {
 		t.Fatalf("missing local source must not push, pushed=%d", fc.pushed)
 	}
 	st.Reload()
-	if h := st.Health["colab-i"]; h.CheckoutQuarantined {
-		t.Fatalf("missing local source must not quarantine: %+v", h)
+	if h := st.Health["colab-i"]; !h.CheckoutQuarantined {
+		t.Fatalf("missing local source with deterministic probe failure must quarantine: %+v", h)
 	}
 }
 
