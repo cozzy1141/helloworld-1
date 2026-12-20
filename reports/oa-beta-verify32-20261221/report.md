@@ -134,7 +134,7 @@ after 连接测试 tool names: []
 
 1. **已修复**：持久化 MCP 配置重连后“已连接但 0 工具”（§5）。
 2. **非阻断观察（未修）**：客户端连接后会对 `/api/mcp/verify32` 发起 GET（通知流），上游 DeepWiki 返回 405，浏览器控制台因此出现 405 记录并重试；真实 `initialize`、`tools/list`、`tools/call` 均 200，功能不受影响。属上游能力差异，非本轮改动引入。
-3. **非阻断工具观察**：远端分支已就位后再次 push 时，broker 对空的 receive-pack 请求返回 HTTP 400（git 显示 “Everything up-to-date”）；分支实际已指向本地 head。与应用无关。
+3. **非阻断工具观察**：大 pack 推送时 git 先发一个 4 字节（`0000`）探测 POST，broker 以 400（空 receive-pack 命令列表）拒绝，push 报错且分支不落地；把 `http.postBuffer` 提到大于请求体后一次推送成功（`git -c http.postBuffer=268435456 push ...` → rc=0，`* [new branch]`）。与应用无关，记录给后续 lane。
 
 ## 8. UI 规则
 
@@ -159,7 +159,7 @@ after 连接测试 tool names: []
 
 - beta 起点/终点：`4dfb11f5`（本轮期间未变）；`main` = `3a8c244`（未触碰）。
 - verify30：`aac116b7`（已结算）；verify31：`60c5b52e`（在飞，未触碰）。
-- 本分支：`fix/oa-beta-verify32-20261221`，checkpoint `479f711`，本报告为后续提交。
+- 本分支：`fix/oa-beta-verify32-20261221`，checkpoint `479f711`，本报告提交 `789d305`（分支 head；推送需 `-c http.postBuffer=268435456`，见 §7.3）。
 - 结论：MCP 已配置服务器切片通过真启动 + 真浏览器操作 + 真实 MCP 上游调用验证；修复后重连可恢复工具目录。
 
 OA-BETA-VERIFY32-DONE
