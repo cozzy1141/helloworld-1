@@ -469,6 +469,21 @@ func (c *coldStart) markLocalInitAnswered(key string) {
 	}
 }
 
+// disarmForRetry stops the current candidate's ready clock while a transient
+// post-Welcome repo probe backs off between attempts. The failed attempt has
+// no live adapter to handshake; the next candidate's arm() starts a fresh
+// budget. An already-expired watchdog stays expired so its cancellation wins.
+func (c *coldStart) disarmForRetry() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	if !c.stopped && !c.expired {
+		c.armed = false
+	}
+	c.mu.Unlock()
+}
+
 func (c *coldStart) stop() {
 	c.mu.Lock()
 	c.stopped = true
