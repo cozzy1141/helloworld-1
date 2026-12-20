@@ -27,6 +27,13 @@ const maxDirLen = 80
 func Dir(t testing.TB, prefix string) string {
 	t.Helper()
 	dir := t.TempDir()
+	if runtime.GOOS != "windows" {
+		// t.TempDir creates its first directory 0700 but later ones with
+		// 0777&umask; state-owner sockets require a private parent.
+		if err := os.Chmod(dir, 0o700); err != nil {
+			t.Fatalf("testsock: chmod %s: %v", dir, err)
+		}
+	}
 	if runtime.GOOS == "windows" || len(dir) <= maxDirLen {
 		return dir
 	}
@@ -40,6 +47,9 @@ func Dir(t testing.TB, prefix string) string {
 	short := filepath.Join(base, sanitizePrefix(prefix)+hex.EncodeToString(sum[:8]))
 	if err := os.MkdirAll(short, 0o700); err != nil {
 		t.Fatalf("testsock: create %s: %v", short, err)
+	}
+	if err := os.Chmod(short, 0o700); err != nil {
+		t.Fatalf("testsock: chmod %s: %v", short, err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(short) })
 	return short
