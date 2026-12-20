@@ -230,7 +230,8 @@ func tablePresence(ctx context.Context, db *sql.DB) (watermark, alerts bool, err
 // ledger row explicitly observed the relay source (relay_observed=1) and the
 // row timestamp is within maxAgeMS. A row whose relay observation was stale
 // at write time, or whose age exceeds the window now, is StatusStale while
-// retaining the last-known number for diagnosis.
+// retaining a last-known nonzero number for diagnosis. An unobserved zero is
+// omitted: it is the column default, not a measured agent count.
 func (s Summary) View(pool string, nowMS, maxAgeMS int64) PoolView {
 	v := PoolView{Pool: pool, Status: StatusNoData}
 	if maxAgeMS <= 0 {
@@ -251,7 +252,11 @@ func (s Summary) View(pool string, nowMS, maxAgeMS int64) PoolView {
 	}
 	v.ObservedAtMS = &at
 	v.AgeS = &age
-	v.RelayAgents = &relay
+	// relay_observed=0 且值为 0 时，0 只是列默认值，不能冒充“观测到 0 台”。
+	// 非零值仍保留为上次已知数，并由 StatusStale 标明不新鲜。
+	if p.RelayObserved || relay != 0 {
+		v.RelayAgents = &relay
+	}
 	v.RelayObserved = p.RelayObserved
 	if p.ProviderObserved {
 		active := p.ProviderActive
