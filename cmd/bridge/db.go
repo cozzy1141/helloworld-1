@@ -18,6 +18,7 @@ import (
 
 	"github.com/stickland1101/bridge/internal/bridgedb"
 	"github.com/stickland1101/bridge/internal/credevents"
+	"github.com/stickland1101/bridge/internal/dashcollect"
 	"github.com/stickland1101/bridge/internal/lanequeue"
 	"github.com/stickland1101/bridge/internal/providerstatus"
 	"github.com/stickland1101/bridge/internal/relayctl"
@@ -40,6 +41,7 @@ func cmdDB(args []string) {
 	sessionsPath := fs.String("sessions", "", "import-dash/collect-dash: legacy session-events.jsonl（只读；空=默认路径）")
 	collectInterval := fs.Duration("interval", 10*time.Second, "collect-dash: 采集间隔")
 	collectOnce := fs.Bool("once", false, "collect-dash: 只采集一轮后退出")
+	collectLockTimeout := fs.Duration("lock-timeout", envDuration("BRIDGE_DASH_COLLECT_LOCK_TIMEOUT", dashcollect.DefaultLockTimeout), "collect-dash: 写锁/owner 重试上限（<=0 快速失败；env BRIDGE_DASH_COLLECT_LOCK_TIMEOUT）")
 	statusPath := fs.String("relay-status", relayctl.DefaultStatusPath(), "legacy relay-status.json（只读）")
 	providerStatusDir := fs.String("provider-status-dir", "", "provider-status JSON 目录（只读；空=按 dash 默认目录发现）")
 	jsonOut := fs.Bool("json", false, "输出 JSON")
@@ -146,7 +148,7 @@ func cmdDB(args []string) {
 			dbPath: *dbPath, socket: *socket, backendsPath: *backendsPath, leasesPath: lp,
 			colabLease: cp, kaggleLease: kp, modelScopeLease: mp, modelScopeAILease: mapi,
 			sessionsPath: sp, interval: *collectInterval, once: *collectOnce,
-			jsonOut: *jsonOut,
+			jsonOut: *jsonOut, lockTimeout: *collectLockTimeout,
 		})
 	case "cred-events":
 		dbCredEvents(*dbPath, *credLane, *credRepo, *credRef, *credDecision, *credCode, *credEntry, *credSinceMS, *credUntilMS, *credLimit, *jsonOut)

@@ -796,7 +796,7 @@ func (s *Store) SyncDashSnapshot(ctx context.Context, snap DashSnapshot) (DashSy
 		}
 	}
 	res := DashSyncResult{Target: s.path, ObservedAtMS: observedAtMS}
-	if !snap.ComponentsPresent && !snap.LeasesPresent && !snap.SessionsPresent && !snap.EventsPresent && !snap.TelemetryPresent {
+	if !snap.ComponentsPresent && !snap.LeasesPresent && !snap.SessionsPresent && !snap.EventsPresent && !snap.TelemetryPresent && snap.Supply == nil {
 		return res, nil
 	}
 	err = s.WithTx(ctx, func(tx *sql.Tx) error {

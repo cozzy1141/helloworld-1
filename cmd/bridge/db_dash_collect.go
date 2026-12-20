@@ -27,6 +27,7 @@ type dashCollectCLIOptions struct {
 	interval          time.Duration
 	once              bool
 	jsonOut           bool
+	lockTimeout       time.Duration
 }
 
 // dbCollectDash runs the DB collection layer: one shot with -once, otherwise
@@ -46,6 +47,7 @@ func dbCollectDash(o dashCollectCLIOptions) {
 		ModelScopeLeasePath:   o.modelScopeLease,
 		ModelScopeAILeasePath: o.modelScopeAILease,
 		SessionsPath:          o.sessionsPath,
+		LockTimeout:           o.lockTimeout,
 	}
 	if o.once {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)

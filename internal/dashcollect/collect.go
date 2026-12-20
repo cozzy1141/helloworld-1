@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/stickland1101/bridge/internal/bridgedb"
+	"github.com/stickland1101/bridge/internal/fslock"
 	"github.com/stickland1101/bridge/internal/router"
 	"github.com/stickland1101/bridge/internal/sched"
 	"github.com/stickland1101/bridge/internal/sessionlog"
@@ -39,6 +40,10 @@ type Options struct {
 	// InboxRoot overrides the lane-inbox root (tests/keepers).
 	SupplyPolicy bridgedb.SupplyPolicy
 	InboxRoot    string
+	// LockTimeout bounds waiting for the SQLite writer lock (or for a
+	// configured owner socket to come back) before the pass fails. Zero uses
+	// DefaultLockTimeout; a negative value keeps the old fail-fast behavior.
+	LockTimeout time.Duration
 }
 
 // DomainResult reports one collected domain in a pass.
@@ -67,6 +72,12 @@ func (r Result) Summary() string {
 		strings.Join(r.Skipped, ","))
 }
 
+// DefaultLockTimeout gives a collector time to retry while another writer
+// commits or while the owner restarts. It is deliberately short: a live owner
+// holds its exclusive lock for its whole lifetime, so indefinite waiting would
+// only hide the deployment error.
+const DefaultLockTimeout = 5 * time.Second
+
 func normalizeOptions(o Options) Options {
 	if strings.TrimSpace(o.DBPath) == "" {
 		o.DBPath = bridgedb.DefaultPath()
@@ -76,6 +87,11 @@ func normalizeOptions(o Options) Options {
 	}
 	if o.Now == nil {
 		o.Now = time.Now
+	}
+	if o.LockTimeout == 0 {
+		o.LockTimeout = DefaultLockTimeout
+	} else if o.LockTimeout < 0 {
+		o.LockTimeout = 0
 	}
 	return o
 }
@@ -155,96 +171,151 @@ func CollectOnce(ctx context.Context, opts Options) (Result, error) {
 	now := opts.Now()
 	supply := buildSupplyInput(opts, leases, leaseSources, leasesPresent, now)
 
-	if socket := strings.TrimSpace(opts.Socket); socket != "" {
-		snap := bridgedb.DashSnapshot{
-			ObservedAtMS:      nowMS,
-			ComponentsPresent: compsPresent, Components: comps,
-			LeasesPresent: leasesPresent, Leases: leases,
-			SessionsPresent: sessionsPresent, Sessions: sessions,
-			EventsPresent: sessionsPresent, Events: eventInputs,
-			TelemetryPresent: telemetry != nil, Telemetry: telemetry,
-			Supply: &supply,
-		}
-		out, err := stateowner.NewClient(socket).CollectDash(ctx, snap)
-		if err != nil {
-			return res, fmt.Errorf("collect-dash/owner: %w", err)
-		}
-		res.Target = out.Target
-		res.ObservedAtMS = out.ObservedAtMS
-		if compsPresent {
-			res.Components = DomainResult{Present: true, Rows: len(comps), Observation: out.Components}
-		}
-		if leasesPresent {
-			res.Leases = DomainResult{Present: true, Rows: len(leases), Observation: out.Leases}
-		}
-		if sessionsPresent {
-			res.Sessions = DomainResult{Present: true, Rows: len(sessions), Observation: out.Sessions}
-			res.Events = DomainResult{Present: true, Rows: len(eventInputs), Observation: out.Events}
-		}
-		if out.Telemetry != nil {
-			res.Telemetry = DomainResult{Present: true, Rows: out.Telemetry.LeaseLifecycleRows + out.Telemetry.ReplenishRows}
-		}
-		if out.SupplyError != "" {
-			res.Skipped = append(res.Skipped, "supply:"+out.SupplyError)
-		}
-		if err := writeSupplyInbox(opts.InboxRoot, out.SupplyAlerts); err != nil {
-			res.Skipped = append(res.Skipped, "supply-inbox:"+err.Error())
-		}
-		res.OK = true
-		return res, nil
+	snap := bridgedb.DashSnapshot{
+		ObservedAtMS:      nowMS,
+		ComponentsPresent: compsPresent, Components: comps,
+		LeasesPresent: leasesPresent, Leases: leases,
+		SessionsPresent: sessionsPresent, Sessions: sessions,
+		EventsPresent: sessionsPresent, Events: eventInputs,
+		TelemetryPresent: telemetry != nil, Telemetry: telemetry,
+		Supply: &supply,
 	}
+	sizes := dashDomainSizes{
+		components: len(comps), leases: len(leases),
+		sessions: len(sessions), events: len(eventInputs),
+	}
+	if err := publishDashSnapshot(ctx, opts, snap, &res, sizes); err != nil {
+		return res, err
+	}
+	return res, nil
+}
 
-	store, err := bridgedb.Open(ctx, bridgedb.Options{Path: opts.DBPath, Role: opts.Role})
-	if err != nil {
-		return res, fmt.Errorf("collect-dash/open: %w", err)
-	}
-	defer store.Close()
-	if h := store.Health(ctx); h.Status != "ok" {
-		return res, fmt.Errorf("collect-dash: unified DB degraded=%s", h.DegradedReason)
-	}
-	res.Target = store.Path()
+type dashDomainSizes struct {
+	components, leases, sessions, events int
+}
 
-	if compsPresent {
-		obs, err := store.SyncDashComponents(ctx, comps, nowMS)
-		if err != nil {
-			return res, fmt.Errorf("collect-dash/components: %w", err)
+// publishDashSnapshot prefers the owner socket when configured. If that
+// socket is stale (owner crashed) or the owner is restarting, it retries a
+// direct writer for a bounded time. A direct writer is only used after the
+// cooperative writer lock is actually acquired, so this can never run beside a
+// live owner: the lock is the authority, not the socket file.
+func publishDashSnapshot(ctx context.Context, opts Options, snap bridgedb.DashSnapshot, res *Result, sizes dashDomainSizes) error {
+	socket := strings.TrimSpace(opts.Socket)
+	deadline := time.Now().Add(opts.LockTimeout)
+	backoff := 25 * time.Millisecond
+	var ownerErr error
+	var lastErr error
+	for {
+		if socket != "" {
+			out, err := stateowner.NewClient(socket).CollectDash(ctx, snap)
+			if err == nil {
+				applyDashSync(res, out, sizes, snap)
+				finishDashSupply(res, opts, out)
+				return nil
+			}
+			if errors.Is(err, bridgedb.ErrInvalid) || errors.Is(err, bridgedb.ErrConflict) {
+				return fmt.Errorf("collect-dash/owner: %w", err)
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			ownerErr = fmt.Errorf("collect-dash/owner: %w", err)
 		}
-		res.Components = DomainResult{Present: true, Rows: len(comps), Observation: &obs}
+		wait := time.Until(deadline)
+		if wait < 0 {
+			wait = 0
+		}
+		// Keep each lock attempt short so a restarted owner socket gets a
+		// chance to accept the write instead of us sleeping on its lock.
+		if wait > 250*time.Millisecond {
+			wait = 250 * time.Millisecond
+		}
+		store, err := bridgedb.Open(ctx, bridgedb.Options{
+			Path: opts.DBPath, Role: opts.Role, WriterLockTimeout: wait,
+		})
+		if err == nil {
+			if h := store.Health(ctx); h.Status != "ok" {
+				store.Close()
+				return fmt.Errorf("collect-dash: unified DB degraded=%s", h.DegradedReason)
+			}
+			out, publishErr := store.SyncDashSnapshot(ctx, snap)
+			store.Close()
+			if publishErr == nil {
+				if ownerErr != nil {
+					res.Skipped = append(res.Skipped, "owner:stale-takeover")
+				}
+				applyDashSync(res, out, sizes, snap)
+				finishDashSupply(res, opts, out)
+				return nil
+			}
+			lastErr = publishErr
+			if !isSQLiteBusyError(publishErr) {
+				return fmt.Errorf("collect-dash/publish: %w", publishErr)
+			}
+		} else {
+			lastErr = err
+			// A concurrent collector can hold the SQLite schema lock just
+			// long enough for migrations to report SQLITE_BUSY even though
+			// both processes share the cooperative writer lock. Retry that
+			// transient form as well; the deadline still bounds a real
+			// owner conflict.
+			if !errors.Is(err, fslock.ErrSQLiteWriterBusy) && !isSQLiteBusyError(err) {
+				return fmt.Errorf("collect-dash/open: %w", err)
+			}
+		}
+		if !time.Now().Before(deadline) {
+			if ownerErr != nil {
+				return fmt.Errorf("%v; direct writer: %w", ownerErr, lastErr)
+			}
+			return fmt.Errorf("collect-dash/open: %w", lastErr)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(backoff):
+		}
+		if backoff < time.Second {
+			backoff *= 2
+		}
 	}
-	if leasesPresent {
-		obs, err := store.SyncDashLeases(ctx, leases, nowMS)
-		if err != nil {
-			return res, fmt.Errorf("collect-dash/leases: %w", err)
-		}
-		res.Leases = DomainResult{Present: true, Rows: len(leases), Observation: &obs}
+}
+
+func isSQLiteBusyError(err error) bool {
+	if err == nil {
+		return false
 	}
-	if telemetry != nil {
-		sync, err := store.SyncSchedTelemetry(ctx, *telemetry, nowMS)
-		if err != nil {
-			return res, fmt.Errorf("collect-dash/telemetry: %w", err)
-		}
-		res.Telemetry = DomainResult{Present: true, Rows: sync.LeaseLifecycleRows + sync.ReplenishRows}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "database is locked") ||
+		strings.Contains(msg, "sqlite_busy") ||
+		strings.Contains(msg, "database table is locked")
+}
+
+func applyDashSync(res *Result, out bridgedb.DashSyncResult, sizes dashDomainSizes, snap bridgedb.DashSnapshot) {
+	res.Target = out.Target
+	res.ObservedAtMS = out.ObservedAtMS
+	if snap.ComponentsPresent {
+		res.Components = DomainResult{Present: true, Rows: sizes.components, Observation: out.Components}
 	}
-	if sessionsPresent {
-		sobs, err := store.SyncDashSessions(ctx, sessions, nowMS)
-		if err != nil {
-			return res, fmt.Errorf("collect-dash/sessions: %w", err)
-		}
-		res.Sessions = DomainResult{Present: true, Rows: len(sessions), Observation: &sobs}
-		eobs, err := store.SyncDashEvents(ctx, eventInputs, nowMS)
-		if err != nil {
-			return res, fmt.Errorf("collect-dash/events: %w", err)
-		}
-		res.Events = DomainResult{Present: true, Rows: len(eventInputs), Observation: &eobs}
+	if snap.LeasesPresent {
+		res.Leases = DomainResult{Present: true, Rows: sizes.leases, Observation: out.Leases}
 	}
-	alerts, err := store.RecordSupplyWatermark(ctx, supply)
-	if err != nil {
-		res.Skipped = append(res.Skipped, "supply:"+err.Error())
-	} else if err := writeSupplyInbox(opts.InboxRoot, alerts); err != nil {
+	if snap.SessionsPresent {
+		res.Sessions = DomainResult{Present: true, Rows: sizes.sessions, Observation: out.Sessions}
+		res.Events = DomainResult{Present: true, Rows: sizes.events, Observation: out.Events}
+	}
+	if out.Telemetry != nil {
+		res.Telemetry = DomainResult{Present: true, Rows: out.Telemetry.LeaseLifecycleRows + out.Telemetry.ReplenishRows}
+	}
+}
+
+func finishDashSupply(res *Result, opts Options, out bridgedb.DashSyncResult) {
+	if out.SupplyError != "" {
+		res.Skipped = append(res.Skipped, "supply:"+out.SupplyError)
+	}
+	if err := writeSupplyInbox(opts.InboxRoot, out.SupplyAlerts); err != nil {
 		res.Skipped = append(res.Skipped, "supply-inbox:"+err.Error())
 	}
 	res.OK = true
-	return res, nil
 }
 
 // Run executes CollectOnce immediately and then on each interval until ctx is

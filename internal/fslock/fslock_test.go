@@ -64,3 +64,49 @@ func TestLockTimeout(t *testing.T) {
 		t.Fatalf("LockTimeout err=%v want deadline", err)
 	}
 }
+
+func TestSQLiteWriterTimeoutRetriesUntilRelease(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "bridge.db")
+	_, holder, err := SQLiteWriter(db, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	released := make(chan struct{})
+	go func() {
+		time.Sleep(80 * time.Millisecond)
+		_ = Unlock(holder)
+		_ = holder.Close()
+		close(released)
+	}()
+	start := time.Now()
+	_, lock, err := SQLiteWriterTimeout(db, false, 2*time.Second)
+	if err != nil {
+		t.Fatalf("writer did not take over released lock: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed < 50*time.Millisecond {
+		t.Fatalf("writer returned without backing off: %v", elapsed)
+	}
+	_ = Unlock(lock)
+	_ = lock.Close()
+	<-released
+}
+
+func TestSQLiteWriterTimeoutExpiresAsBusy(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "bridge.db")
+	_, holder, err := SQLiteWriter(db, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = Unlock(holder)
+		_ = holder.Close()
+	}()
+	start := time.Now()
+	_, _, err = SQLiteWriterTimeout(db, false, 60*time.Millisecond)
+	if !errors.Is(err, ErrSQLiteWriterBusy) {
+		t.Fatalf("err=%v want ErrSQLiteWriterBusy", err)
+	}
+	if elapsed := time.Since(start); elapsed < 50*time.Millisecond {
+		t.Fatalf("writer did not wait for bounded timeout: %v", elapsed)
+	}
+}
