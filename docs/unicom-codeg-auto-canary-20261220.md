@@ -78,6 +78,17 @@ Get-ScheduledTask bridge-serve | Select-Object TaskName, State
 if ((Get-FileHash 'C:\Windows\Temp\bridge-canary.exe' -Algorithm SHA256).Hash.ToLowerInvariant() -ne $Sha.ToLowerInvariant()) { throw 'sha256 mismatch' }
 ```
 
+### 2.1 本 lane 构建物的校验值
+
+源码 `1812581` 的 Windows amd64 构建（未提交二进制）：
+
+```
+sha256  9f33f7fdb78f1623a00331989a4a5b3c5933f340ad8889b337759f13b7e6aa71  bridge-windows-amd64.exe
+```
+
+重建命令见 `reports/unicom-codeg-auto-20261220.md`；若重建的 sha256 与上面
+不一致，停下核对源码/工具链，不要带不确定的 exe 上真机。
+
 ## 3. 更新控制面 acp-remote（真正跑选路的二进制）
 
 `internal/router` 同时链接进 `bridge` 和 `acp-remote`。codeg 的 pi-remote
