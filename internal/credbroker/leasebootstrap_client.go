@@ -643,6 +643,18 @@ func (s *LeaseSession) KeepAlive(ctx context.Context, interval time.Duration, lo
 // never blocks the next renewal tick: the watcher logs it explicitly and retries
 // on a capped exponential backoff until it succeeds or the lease ends.
 func (s *LeaseSession) KeepAliveWithRenew(ctx context.Context, interval time.Duration, logf func(string, ...any), onRenew func() error) error {
+	return s.KeepAliveWithRenewAfterClaim(ctx, interval, logf, onRenew, nil)
+}
+
+// KeepAliveWithRenewAfterClaim is KeepAliveWithRenew with an onClaimed hook
+// that runs only after this watcher owns both the in-process and broker-side
+// watcher slots. A duplicate watcher returns ErrDuplicateLeaseWatcher before
+// onClaimed runs, so the caller can defer replacing the env/token files until
+// it knows it is the sole owner instead of clobbering the live watcher's
+// copies and leaving a revoked rival token behind. If onClaimed returns an
+// error the watcher slot is released and the error is returned; the caller
+// owns any lease/end cleanup for that startup failure.
+func (s *LeaseSession) KeepAliveWithRenewAfterClaim(ctx context.Context, interval time.Duration, logf func(string, ...any), onRenew func() error, onClaimed func() error) error {
 	key := leaseWatcherKey(s)
 	if !claimLeaseWatcher(key) {
 		lease, lane := "", ""
@@ -679,6 +691,11 @@ func (s *LeaseSession) KeepAliveWithRenew(ctx context.Context, interval time.Dur
 	}
 	if watcherID != "" {
 		defer s.releaseBrokerWatcher(watcherID, watchEpoch)
+	}
+	if onClaimed != nil {
+		if err := onClaimed(); err != nil {
+			return err
+		}
 	}
 	nextRenew := time.Now().Add(interval)
 	var (

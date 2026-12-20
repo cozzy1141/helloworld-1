@@ -265,6 +265,50 @@ func TestKeepAliveBrokerDuplicateWatcherRefused(t *testing.T) {
 	}
 }
 
+// TestKeepAliveAfterClaimHookNotRunOnBrokerDuplicate pins the ordering that
+// lets cmd/cred-lease avoid touching the owner's env/token files: the
+// onClaimed hook must not run when the broker refuses the watcher slot as a
+// duplicate, and the broker duplicate must still not End the owner's lease.
+func TestKeepAliveAfterClaimHookNotRunOnBrokerDuplicate(t *testing.T) {
+	var ends atomic.Int64
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/lease/watch", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "2")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"code": "duplicate-watcher", "scope": "epoch=1",
+			"hint": "another watcher already owns this lease lane", "retry_after_s": 1.25,
+		})
+	})
+	mux.HandleFunc("/v1/lease/end", func(w http.ResponseWriter, r *http.Request) {
+		ends.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]int{"revoked": 1})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	sess := &LeaseSession{
+		Client: newLeaseClientForURL(srv.URL, nil),
+		Token:  "cbt_rival", TTL: time.Minute,
+		Cap: &Capability{ID: "cap-rival", Lease: "lease-1", Lane: "lane-1",
+			ExpiresAt: time.Now().Add(time.Minute)},
+	}
+	claimed := false
+	err := sess.KeepAliveWithRenewAfterClaim(context.Background(), time.Minute, nil, nil, func() error {
+		claimed = true
+		return nil
+	})
+	if !errors.Is(err, ErrDuplicateLeaseWatcher) {
+		t.Fatalf("err = %v, want ErrDuplicateLeaseWatcher", err)
+	}
+	if claimed {
+		t.Fatal("onClaimed ran for a broker duplicate; owner env/token files would be clobbered")
+	}
+	if got := ends.Load(); got != 0 {
+		t.Fatalf("duplicate watcher ended owner lease %d times, want 0", got)
+	}
+}
+
 // TestKeepAliveWatcherSupersededStopsWithoutRevoking covers the epoch takeover
 // path: when a broker slot expired and another host claimed it, the old
 // watcher's renew returns watcher-superseded. It must stop (as duplicate) and
