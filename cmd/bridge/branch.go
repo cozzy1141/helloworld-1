@@ -228,6 +228,8 @@ precheck（派发 merge lane 前，只读 ls-remote 核源支是否存在）:
                         [-remote origin] [-record PATH] [-dispatch-id ID]
                         [-lane-id ID] [-json]
   源支不存在时不派 merge lane，并把 blocked 记录追加到 -record JSONL；
+  远端缺失时会只读核本地 ref：本地存在则判定为 unpushed（记录 local_head），
+  本地也不存在则为 missing；两种都拒绝派发。
   ls-remote 失败按 error（不是 missing）处理，绝不猜测。
   退出码: 0 全部存在可派发；3 被拦（不得派发）；1 ls-remote/记账失败。
 

@@ -27,7 +27,10 @@ const (
 
 	StatusSourceExists  = "exists"
 	StatusSourceMissing = "missing"
-	StatusSourceError   = "error"
+	// StatusSourceUnpushed means the remote does not advertise the branch but
+	// a local refs/heads/<branch> does exist: the commits were never pushed.
+	StatusSourceUnpushed = "unpushed"
+	StatusSourceError    = "error"
 
 	// RecordKindMergeSourceBlocked / Error are the JSONL record kinds.
 	RecordKindMergeSourceBlocked = "merge-source-blocked"
@@ -49,7 +52,11 @@ type SourceCheck struct {
 	Status       string `json:"status"`
 	Exists       bool   `json:"exists"`
 	Head         string `json:"head,omitempty"`
-	Output       string `json:"output,omitempty"`
+	// LocalHead is the local refs/heads tip when the remote ref is absent.
+	// Together with Unpushed it is the "unpushed branch" determination.
+	LocalHead string `json:"local_head,omitempty"`
+	Unpushed  bool   `json:"unpushed,omitempty"`
+	Output    string `json:"output,omitempty"`
 }
 
 // PrecheckResult is the machine-readable dispatch decision.
@@ -60,6 +67,7 @@ type PrecheckResult struct {
 	Remote       string        `json:"remote"`
 	Sources      []SourceCheck `json:"sources"`
 	Blocked      []string      `json:"blocked,omitempty"`
+	Unpushed     []string      `json:"unpushed,omitempty"`
 	RecordPath   string        `json:"record_path,omitempty"`
 }
 
@@ -123,7 +131,19 @@ func Precheck(ctx context.Context, opts PrecheckOptions) (PrecheckResult, error)
 		}
 		check.Head = parseLSRemoteTip(ls.Stdout, sourceRef)
 		if check.Head == "" {
+			// The remote ref is absent. Distinguish "never pushed" from
+			// "no such branch at all" by looking at the local ref. This is a
+			// read-only rev-parse and never turns the block into a dispatch.
+			local := runner.Run(ctx, opts.Dir, "rev-parse", "--verify", "--quiet", sourceRef)
+			if local.ExitCode == 0 {
+				check.LocalHead = firstNonEmptyLine(local.Stdout)
+				check.Unpushed = check.LocalHead != ""
+			}
 			check.Status = StatusSourceMissing
+			if check.Unpushed {
+				check.Status = StatusSourceUnpushed
+				res.Unpushed = append(res.Unpushed, sourceRef)
+			}
 			res.Blocked = append(res.Blocked, sourceRef)
 			res.Status = StatusPrecheckBlocked
 			res.OK = false
@@ -156,6 +176,7 @@ type PrecheckRecord struct {
 	Reason      string `json:"reason,omitempty"`
 	ExitCode    int    `json:"exit_code"`
 	RemoteHead  string `json:"remote_head,omitempty"`
+	LocalHead   string `json:"local_head,omitempty"`
 	CommandNote string `json:"command_note,omitempty"`
 }
 
@@ -173,6 +194,9 @@ func RecordsFor(res PrecheckResult, dispatchID, laneID string) []PrecheckRecord 
 		}
 		kind := RecordKindMergeSourceBlocked
 		reason := "source branch is not advertised by the remote; do not dispatch a merge lane"
+		if src.Unpushed {
+			reason = "source branch exists locally but was never pushed to the remote (unpushed branch); push it or do not dispatch a merge lane"
+		}
 		exitCode := ExitBlocked
 		if src.Status == StatusSourceError {
 			kind = RecordKindMergeSourceError
@@ -182,11 +206,22 @@ func RecordsFor(res PrecheckResult, dispatchID, laneID string) []PrecheckRecord 
 		out = append(out, PrecheckRecord{
 			At: at, Kind: kind, DispatchID: dispatchID, LaneID: laneID,
 			Remote: res.Remote, SourceRef: src.SourceRef, Status: src.Status,
-			Reason: reason, ExitCode: exitCode, RemoteHead: src.Head,
+			Reason: reason, ExitCode: exitCode, RemoteHead: src.Head, LocalHead: src.LocalHead,
 			CommandNote: "git ls-remote --heads " + res.Remote + " " + src.SourceRef,
 		})
 	}
 	return out
+}
+
+// firstNonEmptyLine returns the first non-empty trimmed line, so a rev-parse
+// result with trailing noise still yields a single head SHA.
+func firstNonEmptyLine(s string) string {
+	for _, line := range strings.Split(s, "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			return line
+		}
+	}
+	return ""
 }
 
 // RecordPrecheck appends records as JSON lines. Each line is written with one
