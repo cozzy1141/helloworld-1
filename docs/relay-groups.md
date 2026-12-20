@@ -215,7 +215,35 @@ curl -s http://127.0.0.1:18881/v1/stats | python3 -m json.tool
 ```
 
 `relay-status.json` 的每个 group 也带同名的 `stream_drops` 与 `hot_reload`
-字段（字段形状一致，dash `/api/state` 原样透传）。回测工具：
+字段（字段形状一致，dash `/api/state` 原样透传）。
+
+### 9.1 DROP/h 口径
+
+- **计数口径**：`stream_drops.total`（及 `by_class`）是进程内单调累计，不受
+  日志限频影响。DROP/h 用两次快照的增量除以间隔小时数，不要用日志行数估算。
+- **日志口径**：`remote-rst` 每 backend 5 分钟最多一行，被吞掉的条数进
+  `log_suppressed`。4h 基线 727-916 行等价于约 182-229 行/小时，只用于与旧
+  基线对比，不等于真实 DROP 数。
+- **重启**：计数随 relay 重启清零；`last_at` 只是最近一次 DROP 时间，不是进程
+  起点。跨重启算 DROP/h 要先在重启前留快照，或直接用日志基线。回测脚本在
+  `stream_drops.total < 日志行数` 时会 WARN（窗口内可能重启过）。
+
+### 9.2 close_fin 残留
+
+`/v1/agents` 的每项带 `mux` 与 `close_fin`：
+
+```bash
+curl -s http://127.0.0.1:18881/v1/agents | python3 -c \
+  'import json,sys; [print(a["name"], "mux=v%d" % a["mux"], "close_fin=%s" % a["close_fin"]) for a in json.load(sys.stdin)["agents"]]'
+```
+
+`close_fin=false` 是尚未升级的旧执行端：它正常关流仍只发 RST，relay 按
+`class=remote-rst` 兼容计数（日志限频，计数不限），所以升级完成前 DROP/h
+不会归零。`close_fin=true` 的对端若仍发 RST，记为 `class=remote-reset`
+真异常，逐条可见、绝不抑制；`class=tunnel-closed` 是整条隧道死亡带走的
+在途流。
+
+回测工具：
 
 ```bash
 # 4h 日志行数对比 727-916 行/4h 基线；同时核对计数、正常关闭类别与坏行
