@@ -207,6 +207,13 @@ func CollectOnce(ctx context.Context, opts Options) (Result, error) {
 // done. Per-pass errors are logged and the loop continues so a transient bad
 // source file does not kill the collector.
 func Run(ctx context.Context, opts Options, interval time.Duration, logf func(format string, args ...any)) error {
+	return RunWithTimeout(ctx, opts, interval, 0, logf)
+}
+
+// RunWithTimeout is Run with a per-pass deadline. A zero timeout keeps the
+// historical unbounded pass. Each pass gets its own context so one stuck
+// collection cannot block the ticker forever, while ctx still stops the loop.
+func RunWithTimeout(ctx context.Context, opts Options, interval, timeout time.Duration, logf func(format string, args ...any)) error {
 	if interval <= 0 {
 		interval = 10 * time.Second
 	}
@@ -214,7 +221,13 @@ func Run(ctx context.Context, opts Options, interval time.Duration, logf func(fo
 		logf = func(string, ...any) {}
 	}
 	runOnce := func() {
-		res, err := CollectOnce(ctx, opts)
+		passCtx := ctx
+		cancel := func() {}
+		if timeout > 0 {
+			passCtx, cancel = context.WithTimeout(ctx, timeout)
+		}
+		res, err := CollectOnce(passCtx, opts)
+		cancel()
 		if err != nil {
 			logf("collect-dash: %v", err)
 			return
