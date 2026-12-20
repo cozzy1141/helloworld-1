@@ -185,6 +185,38 @@ func TestDashDeployScriptsDoNotInlineCredential(t *testing.T) {
 }
 
 // compose 的 dash-tasks 服务必须走 entrypoint，不能在 command 里直接写 -auth。
+func TestDashDeployWiresInProcessCollector(t *testing.T) {
+	cases := map[string][]string{
+		dashControlCompose: {
+			"-collect-interval ${BRIDGE_DASH_COLLECT_INTERVAL:-60s}",
+			"-collect-timeout ${BRIDGE_DASH_COLLECT_TIMEOUT:-50s}",
+		},
+		"../../deploy/docker/run-control-docker.sh": {
+			"-collect-interval ${BRIDGE_DASH_COLLECT_INTERVAL:-60s}",
+			"-collect-timeout ${BRIDGE_DASH_COLLECT_TIMEOUT:-50s}",
+		},
+		"../../deploy/systemd/bridge-dash.service": {
+			"-collect-interval 60s", "-collect-timeout 50s",
+		},
+		"../../deploy/dash-keepalive.sh": {
+			`-collect-interval "${BRIDGE_DASH_COLLECT_INTERVAL:-60s}"`,
+			`-collect-timeout "${BRIDGE_DASH_COLLECT_TIMEOUT:-50s}"`,
+		},
+	}
+	for path, wants := range cases {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		body := string(raw)
+		for _, want := range wants {
+			if !strings.Contains(body, want) {
+				t.Errorf("%s missing %q", path, want)
+			}
+		}
+	}
+}
+
 func TestControlComposeDashTasksUsesEntrypoint(t *testing.T) {
 	src := string(mustReadFile(t, dashControlCompose))
 	block := composeServiceBlock(t, src, "dash-tasks")

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -143,6 +144,36 @@ func TestCollectOncePopulatesFourDomainsIdempotently(t *testing.T) {
 		if n != 1 {
 			t.Fatalf("source_observations %s rows=%d want 1", source, n)
 		}
+	}
+}
+
+func TestRunWithTimeoutRepeatsAndStops(t *testing.T) {
+	opts := writeFixtures(t)
+	var passes int32
+	opts.Now = func() time.Time {
+		atomic.AddInt32(&passes, 1)
+		return time.Unix(1700000100, 0)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- RunWithTimeout(ctx, opts, 20*time.Millisecond, time.Second, nil)
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for atomic.LoadInt32(&passes) < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("RunWithTimeout: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("RunWithTimeout did not stop after cancel")
+	}
+	if got := atomic.LoadInt32(&passes); got < 2 {
+		t.Fatalf("passes=%d want >=2 (ticker must repeat)", got)
 	}
 }
 
