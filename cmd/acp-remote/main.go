@@ -3129,6 +3129,16 @@ var mcpTunnelStep = stepSpec{
 	noLocalFallback: true,
 }
 
+// Pre-session per-step time budgets. Each candidate gets its own short bound
+// per bounded operation so a hung first candidate fails over quickly instead
+// of consuming the caller's total spawn budget. These are time budgets only,
+// never capacity/slot caps.
+const (
+	spawnPrepStepTimeout  = 30 * time.Second // artifact/config/sync/cred/env prep
+	spawnProbeStepTimeout = 12 * time.Second // adapter functional probe
+	spawnMCPTunnelTimeout = 15 * time.Second // wrapper upload/install/verify
+)
+
 // handleStepError 是 artifacts/push/buildArgv 三步共用的失败处置：
 // 记一次远端失败；还有下一个远端就换端；否则本地回退（跑完即退出）；
 // 否则致命。调用方按返回值继续循环 / 退出 / 返回 fatal。
@@ -3144,6 +3154,9 @@ func (r *acpRunner) handleStepError(target preflight.Target, err error, errCode 
 	stage := spec.stage
 	if stage == "" {
 		stage = "spawn"
+	}
+	if cause := r.spawnBudgetCause(); cause != nil {
+		return r.spawnBudgetExhaustedResult(stage, backend, spec.nextLabel, cause, "spawn_budget_exhausted")
 	}
 	if isTransientSpawnError(err) {
 		return r.handleTransientSpawnFailure(target, err, errCode, stage, i, ntargets, spec)
@@ -3298,6 +3311,12 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 	// 用索引循环：artifact_failed 换端时会把重新选出的后端追加到 targets。
 	for i := 0; i < len(targets); i++ {
 		target := targets[i]
+		// Budget-exhausted/canceled run must not select another candidate:
+		// classify as queue/spawn_budget_exhausted instead of continuing.
+		if cause := r.spawnBudgetCause(); cause != nil {
+			s := r.spawnBudgetExhaustedResult("spawn", target.Backend.Name, "prepare", cause, "spawn_budget_exhausted")
+			return s.code, s.fatal
+		}
 		r.applyTarget(target)
 		// 接手本轮落点自带的预留（一次 Choose 最多一笔），并交还上一轮的：
 		// 换端/重选不得在交还前重复记账。绑定成功后会在首个 Welcome 处
@@ -3337,36 +3356,49 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		r.activeClient.Store(c)
 
 		if f.ensure {
-			if err := ensureArtifacts(ctx, c, f.artifactsPath, f.adapter,
+			stepCtx, stepCancel := context.WithTimeout(ctx, spawnPrepStepTimeout)
+			err := ensureArtifacts(stepCtx, c, f.artifactsPath, f.adapter,
 				envValue(r.envPairs, "CLAUDE_CODE_EXECUTABLE"), f.verbose,
-				target.Health, r.pathRules(), r.cfg.trace); err != nil {
-				// artifact_failed：写短时工件熔断（独立于后端健康计数），
-				// 并剔除后续熔断目标、追加其它后端候选，再走原有 stepNext/
-				// 本地回退/终局判定。显式单后端也会切到可用备选后端，
-				// 不再因 resident unicom 工件 403 直接 fatal。
-				now := time.Now()
-				entry, merr := markArtifactBreaker(target, err)
-				if merr != nil {
-					r.logf("ARTIFACT-BREAKER-ERROR trace=%s backend=%s err=%v", r.cfg.trace, b.Name, merr)
-				} else {
-					r.logf("ARTIFACT-BREAKER-OPEN trace=%s backend=%s until=%s ttl_s=%d reason=%v",
-						r.cfg.trace, b.Name, time.Unix(entry.UntilUnix, 0).UTC().Format(time.RFC3339),
-						entry.TTLSeconds, err)
+				target.Health, r.pathRules(), r.cfg.trace)
+			stepCancel()
+			if err != nil {
+				// Canceled/deadline budget exhaustion is not an artifact
+				// defect: classify as queue/budget without marking the
+				// artifact breaker. Step-local transient timeouts likewise
+				// fail over through the normal transient breaker path.
+				if cause := r.spawnBudgetCause(); cause != nil {
+					s := r.spawnBudgetExhaustedResult("spawn", b.Name, artifactStep.nextLabel, cause, "spawn_budget_exhausted")
+					return s.code, s.fatal
 				}
-				kept := targets[:i+1]
-				for j := i + 1; j < len(targets); j++ {
-					if be, open := artifactBreakerOpen(targets[j].Backend.Name, now); open {
-						r.logf("ARTIFACT-BREAKER-SKIP trace=%s backend=%s until=%s reason=%s",
-							r.cfg.trace, targets[j].Backend.Name,
-							time.Unix(be.UntilUnix, 0).UTC().Format(time.RFC3339), be.Reason)
-						continue
+				if !isTransientSpawnError(err) {
+					// artifact_failed：写短时工件熔断（独立于后端健康计数），
+					// 并剔除后续熔断目标、追加其它后端候选，再走原有 stepNext/
+					// 本地回退/终局判定。显式单后端也会切到可用备选后端，
+					// 不再因 resident unicom 工件 403 直接 fatal。
+					now := time.Now()
+					entry, merr := markArtifactBreaker(target, err)
+					if merr != nil {
+						r.logf("ARTIFACT-BREAKER-ERROR trace=%s backend=%s err=%v", r.cfg.trace, b.Name, merr)
+					} else {
+						r.logf("ARTIFACT-BREAKER-OPEN trace=%s backend=%s until=%s ttl_s=%d reason=%v",
+							r.cfg.trace, b.Name, time.Unix(entry.UntilUnix, 0).UTC().Format(time.RFC3339),
+							entry.TTLSeconds, err)
 					}
-					kept = append(kept, targets[j])
-				}
-				targets = kept
-				for _, alt := range r.resolveArtifactAlternatives(targets) {
-					r.logf("ARTIFACT-BREAKER-SWITCH trace=%s from=%s to=%s", r.cfg.trace, b.Name, alt.Backend.Name)
-					targets = append(targets, alt)
+					kept := targets[:i+1]
+					for j := i + 1; j < len(targets); j++ {
+						if be, open := artifactBreakerOpen(targets[j].Backend.Name, now); open {
+							r.logf("ARTIFACT-BREAKER-SKIP trace=%s backend=%s until=%s reason=%s",
+								r.cfg.trace, targets[j].Backend.Name,
+								time.Unix(be.UntilUnix, 0).UTC().Format(time.RFC3339), be.Reason)
+							continue
+						}
+						kept = append(kept, targets[j])
+					}
+					targets = kept
+					for _, alt := range r.resolveArtifactAlternatives(targets) {
+						r.logf("ARTIFACT-BREAKER-SWITCH trace=%s from=%s to=%s", r.cfg.trace, b.Name, alt.Backend.Name)
+						targets = append(targets, alt)
+					}
 				}
 				if s := r.handleStepError(target, err, "artifact_failed", i, len(targets), artifactStep); s.action != stepNext {
 					if s.action == stepRetry {
@@ -3384,8 +3416,11 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		}
 
 		if f.configDir != "" {
-			if err := ensureAgentConfig(ctx, c, f.configDir, f.configManifest,
-				target.Health, r.pathRules(), r.cfg.trace); err != nil {
+			stepCtx, stepCancel := context.WithTimeout(ctx, spawnPrepStepTimeout)
+			err := ensureAgentConfig(stepCtx, c, f.configDir, f.configManifest,
+				target.Health, r.pathRules(), r.cfg.trace)
+			stepCancel()
+			if err != nil {
 				if s := r.handleStepError(target, err, "agent_config_invalid", i, len(targets), configStep); s.action != stepNext {
 					if s.action == stepRetry {
 						if i == len(targets)-1 {
@@ -3402,8 +3437,11 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		}
 
 		if drv, ok := driverForAdapter(f.adapter); ok && len(drv.Probe.Argv) > 0 {
-			if err := runAgentProbe(ctx, c, f.adapter, drv.Probe,
-				target.Health, r.pathRules(), r.cfg.trace); err != nil {
+			stepCtx, stepCancel := context.WithTimeout(ctx, spawnProbeStepTimeout)
+			err := runAgentProbe(stepCtx, c, f.adapter, drv.Probe,
+				target.Health, r.pathRules(), r.cfg.trace)
+			stepCancel()
+			if err != nil {
 				if s := r.handleStepError(target, err, "agent_probe_failed", i, len(targets), probeStep); s.action != stepNext {
 					if s.action == stepRetry {
 						if i == len(targets)-1 {
@@ -3420,7 +3458,9 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		}
 
 		if f.mcpTunnel {
-			eff, err := ensureMCPTunnel(ctx, c, f.mcpURL, f.mcpSecret, f.mcpWrapper, f.verbose, target.Health)
+			stepCtx, stepCancel := context.WithTimeout(ctx, spawnMCPTunnelTimeout)
+			eff, err := ensureMCPTunnel(stepCtx, c, f.mcpURL, f.mcpSecret, f.mcpWrapper, f.verbose, target.Health)
+			stepCancel()
 			if err != nil {
 				r.mcpWrapperEffective.Store("")
 				fmt.Fprintf(os.Stderr, "[acp-remote] MCP-TUNNEL-FAIL trace=%s %v\n", r.cfg.trace, err)
@@ -3441,7 +3481,10 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 			r.mcpWrapperEffective.Store(eff)
 		}
 
-		if err := r.maybePushWorkspace(ctx, c); err != nil {
+		stepCtx, stepCancel := context.WithTimeout(ctx, spawnPrepStepTimeout)
+		err := r.maybePushWorkspace(stepCtx, c)
+		stepCancel()
+		if err != nil {
 			errCode := "sync_failed"
 			if archive.IsUnreadableFile(err) {
 				errCode = "workspace_unreadable"
@@ -3464,8 +3507,11 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		// 目录是可用 checkout。空仓/缺 origin/HEAD 无效/origin 不可达时不
 		// 绑定，先重推一次修复；仍坏就隔离该租约并换下一个。推送失败仍走
 		// 上面的 handleStepError，绑定被阻断。
-		if err := r.ensureCheckoutReadyFor(ctx, c, b.Name, targetInstanceID(target), r.cfg.remoteCwd); err != nil {
-			if errors.Is(err, errCheckoutQuarantined) {
+		stepCtx, stepCancel = context.WithTimeout(ctx, spawnPrepStepTimeout)
+		err = r.ensureCheckoutReadyFor(stepCtx, c, b.Name, targetInstanceID(target), r.cfg.remoteCwd)
+		stepCancel()
+		if err != nil {
+			if errors.Is(err, errCheckoutQuarantined) && r.spawnBudgetCause() == nil {
 				r.logf("DISPATCH-CHECKOUT-NEXT trace=%s backend=%s reason=%s",
 					r.cfg.trace, b.Name, err)
 				r.decisionf("checkout", "next", "checkout_not_ready", "backend=%s reason=%s", b.Name, err)
@@ -3492,7 +3538,9 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		// 与 shim 的 prepareBackend 同款门控。cred:// 引用解析/审计失败
 		// 必须 fail-closed（绝不带着未解析的占位符或明文回退起会话）。
 		r.piCredEnv = nil
-		piCredEnv, piCredErr := r.syncPiCredRefs(ctx, c, target.Health)
+		stepCtx, stepCancel = context.WithTimeout(ctx, spawnPrepStepTimeout)
+		piCredEnv, piCredErr := r.syncPiCredRefs(stepCtx, c, target.Health)
+		stepCancel()
 		if piCredErr != nil {
 			r.revokeDispatchCred("pi-cred-ref-failed", false)
 			if s := r.handleStepError(target, piCredErr, "pi_cred_ref_failed", i, len(targets), credRefreshStep); s.action != stepNext {
@@ -3513,7 +3561,10 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		// Real dispatch-path refresh: verify/repair the lease credential
 		// plane before building/uploading the per-lane env file. Failure is
 		// fail-closed (never falls back to a staged PAT).
-		if errCode, err := r.refreshBeforeDispatch(ctx, c, &target); err != nil {
+		stepCtx, stepCancel = context.WithTimeout(ctx, spawnPrepStepTimeout)
+		refreshCode, refreshErr := r.refreshBeforeDispatch(stepCtx, c, &target)
+		stepCancel()
+		if errCode, err := refreshCode, refreshErr; err != nil {
 			r.revokeDispatchCred("cred-refresh-failed", false)
 			if s := r.handleStepError(target, err, errCode, i, len(targets), credRefreshStep); s.action != stepNext {
 				if s.action == stepRetry {
@@ -3535,9 +3586,15 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		// exists in the 0600 env file (and later the adapter's environment).
 		// Configured dispatch refuses any issuance failure rather than passing
 		// a pre-staged credential through to the adapter.
-		envPairs, cerr := r.issueDispatchCredential(ctx, target, envPairs)
+		stepCtx, stepCancel = context.WithTimeout(ctx, spawnPrepStepTimeout)
+		envPairs, cerr := r.issueDispatchCredential(stepCtx, target, envPairs)
+		stepCancel()
 		if cerr != nil {
 			r.revokeDispatchCred("capability-unavailable", false)
+			if cause := r.spawnBudgetCause(); cause != nil {
+				s := r.spawnBudgetExhaustedResult("capability", b.Name, capabilityStep.nextLabel, cause, "spawn_budget_exhausted")
+				return s.code, s.fatal
+			}
 			r.logf("CRED-DISPATCH-REFUSE trace=%s err=%v", r.cfg.trace, cerr)
 			r.decisionf("capability", "refuse", "capability_unavailable", "backend=%s lease=%s err=%v",
 				b.Name, target.Lease.ID, cerr)
@@ -3557,7 +3614,9 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 			continue
 		}
 		r.decisionf("capability", "ok", "-", "backend=%s lease=%s", b.Name, target.Lease.ID)
-		argv, envPath, err := r.buildArgvForTarget(ctx, c, envPairs)
+		stepCtx, stepCancel = context.WithTimeout(ctx, spawnPrepStepTimeout)
+		argv, envPath, err := r.buildArgvForTarget(stepCtx, c, envPairs)
+		stepCancel()
 		if err != nil {
 			r.revokeDispatchCred("env-upload-failed", false)
 			if s := r.handleStepError(target, err, "env_upload_failed", i, len(targets), argvStep); s.action != stepNext {
@@ -3578,6 +3637,12 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		// 并重置本轮退避预算，避免成功恢复的候选在下次 spawn 被误跳过。
 		clearSpawnBreaker(b.Name)
 		r.transientDeadline = time.Time{}
+		// Each candidate's cold-start ready budget starts only now, at its
+		// own session entry. Pre-session prep above never consumes it, and a
+		// later candidate gets a fresh budget via arm().
+		if r.cold != nil {
+			r.cold.arm()
+		}
 		var res sessionclient.Result
 		if r.deferHandshakeOn() {
 			// 任务记录的落点：延迟绑定没有「启动时的 targets[0]」，绑定到哪
@@ -3667,10 +3732,8 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 			if r.flushOut != nil {
 				_ = r.flushOut()
 			}
-			r.decisionf("spawn", "fail", "coldstart_timeout", "backend=%s reason=%s", b.Name, msg)
-			r.endAttempt(1, msg, "coldstart_timeout")
-			r.logf("DISPATCH-COLDSTART-TERMINAL trace=%s backend=%s", r.cfg.trace, b.Name)
-			return 1, msg
+			s := r.spawnBudgetExhaustedResult("spawn", b.Name, "coldstart", errors.New(msg), "coldstart_timeout")
+			return s.code, s.fatal
 		}
 		// 绑定阶段结束（成功时 OnWelcome 已提前交还）：本轮的池内在途预留
 		// 到此使命结束，失败/取消同样交还。
@@ -4585,6 +4648,9 @@ func (r *acpRunner) handleSessionResult(c *client.Client, res sessionclient.Resu
 	b := targets[i].Backend
 	healthName := migrationTargetName(targets[i])
 	instanceID := targetInstanceID(targets[i])
+	if cause := r.spawnBudgetCause(); cause != nil && !(res.Exited && res.Code == 0) {
+		return r.spawnBudgetExhaustedResult("spawn", b.Name, "session", cause, "spawn_budget_exhausted")
+	}
 	if res.Exited {
 		errCode := strings.TrimSpace(res.ErrorCode)
 		if res.Code != 0 {
