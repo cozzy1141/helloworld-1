@@ -306,6 +306,7 @@ func cmdDash(args []string) {
 			KaggleLeasePath:     *kaggleLease,
 			ModelScopeLeasePath: *modelScopeCNLease,
 			SessionsPath:        *eventsFile,
+			RelayStatusPath:     *relayStatus,
 		}
 		go func() {
 			logger := log.New(os.Stderr, "dash-collect ", log.LstdFlags)
