@@ -251,4 +251,83 @@ print("PASS: bridge.db absent->5->6 leases; per-kind 3/1/2; no duplicates; obser
 PY
 
 echo
+echo "== 5. read-only freshness verifier: cron source match + bridge.db observations =="
+verify="$repo/scripts/verify-collect-cron-freshness.py"
+verify_cron="$work/verify-cron/bridge-collect-dash"
+bash "$installer" --enable --cron-file "$verify_cron" --log "$work/verify-cron/collect-dash.cron.log" >/dev/null
+db_sum_before="$(sha256sum "$row_db" | cut -d' ' -f1)"
+echo "\$ python3 scripts/verify-collect-cron-freshness.py --db $row_db --cron-file $verify_cron --max-age 3600 --json"
+python3 "$verify" --db "$row_db" --cron-file "$verify_cron" --max-age 3600 --json >"$work/verify-ok.json"
+echo "rc=0 $(cat "$work/verify-ok.json")"
+db_sum_after="$(sha256sum "$row_db" | cut -d' ' -f1)"
+[ "$db_sum_before" = "$db_sum_after" ] || { echo "FAIL: verifier modified bridge.db" >&2; exit 1; }
+python3 - "$work/verify-ok.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+if not r.get("ok"):
+    raise SystemExit(f"FAIL: verifier expected ok: {r}")
+if r["cron"]["state"] != "installed" or not r["cron"]["ok"]:
+    raise SystemExit(f"FAIL: cron={r['cron']}")
+if r["db"]["state"] != "ok":
+    raise SystemExit(f"FAIL: db={r['db']}")
+want = {"components": 0, "leases": 6, "sessions": 0, "events": 0}
+got = {k: v["observed_rows"] for k, v in r["db"]["domains"].items()}
+if got != want:
+    raise SystemExit(f"FAIL: observed rows {got} want {want}")
+if any(v["status"] != "ok" for v in r["db"]["domains"].values()):
+    raise SystemExit(f"FAIL: domain status {r['db']['domains']}")
+print("PASS: cron installed from repo; four domains observed and fresh; read-only sha256 unchanged")
+PY
+
+echo
+echo "-- stale (now far in the future) must fail --"
+stale_rc=0
+python3 "$verify" --db "$row_db" --cron-file "$verify_cron" --max-age 60 --now-ms 4102444800000 --json >"$work/verify-stale.json" || stale_rc=$?
+echo "stale_rc=$stale_rc $(cat "$work/verify-stale.json")"
+[ "$stale_rc" = 1 ] || { echo "FAIL: stale verifier rc=$stale_rc want 1" >&2; exit 1; }
+python3 - "$work/verify-stale.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+if r.get("ok"):
+    raise SystemExit("FAIL: stale verifier reported ok")
+bad = {k: v["status"] for k, v in r["db"]["domains"].items() if v["status"] != "stale"}
+if bad:
+    raise SystemExit(f"FAIL: domains not stale: {bad}")
+print("PASS: stale observations fail with per-domain stale status")
+PY
+
+echo
+echo "-- missing DB must stay missing and fail --"
+missing_db="$work/verify-missing/bridge.db"
+missing_rc=0
+python3 "$verify" --db "$missing_db" --cron-file "$verify_cron" --json >"$work/verify-missing.json" || missing_rc=$?
+echo "missing_rc=$missing_rc $(cat "$work/verify-missing.json")"
+[ "$missing_rc" = 1 ] || { echo "FAIL: missing-db verifier rc=$missing_rc want 1" >&2; exit 1; }
+[ ! -e "$missing_db" ] || { echo "FAIL: verifier created missing DB $missing_db" >&2; exit 1; }
+python3 - "$work/verify-missing.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+if r.get("ok") or r["db"]["state"] != "missing":
+    raise SystemExit(f"FAIL: missing-db report {r}")
+if any(v["status"] != "no_data" for v in r["db"]["domains"].values()):
+    raise SystemExit(f"FAIL: missing DB should be no_data, got {r['db']['domains']}")
+print("PASS: missing DB reports no_data, exits 1, and is not created")
+PY
+
+echo
+echo "-- drifted cron must fail --"
+printf '\n# drift\n' >>"$verify_cron"
+drift_rc=0
+python3 "$verify" --db "$row_db" --cron-file "$verify_cron" --max-age 3600 --json >"$work/verify-drift.json" || drift_rc=$?
+echo "drift_rc=$drift_rc $(cat "$work/verify-drift.json")"
+[ "$drift_rc" = 1 ] || { echo "FAIL: drift verifier rc=$drift_rc want 1" >&2; exit 1; }
+python3 - "$work/verify-drift.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+if r.get("ok") or r["cron"]["state"] != "drift":
+    raise SystemExit(f"FAIL: drift cron report {r['cron']}")
+print("PASS: drifted cron fails")
+PY
+
+echo
 echo "ALL PASS"
