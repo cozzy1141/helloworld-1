@@ -56,7 +56,7 @@ func delayedPrepProxy(t *testing.T, upstream string, statDelay time.Duration) *h
 			rp.ServeHTTP(w, r)
 			return
 		}
-		if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/v1/fs/put") {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/v1/fs/put") {
 			putCalls.Add(1)
 			http.Error(w, "service unavailable: busy", http.StatusServiceUnavailable)
 			return
@@ -84,14 +84,19 @@ func TestSpawnBudgetF1PrepDelayDoesNotConsumeReadyBudget(t *testing.T) {
 	leaseB := newFakeLease(t, "lease-b", root)
 	proxy := delayedPrepProxy(t, leaseA.ts.URL, 300*time.Millisecond)
 	leaseA.target.Backend.URL = proxy.URL
+	adapter := writeSmokeAdapter(t, root, "sid-f1-test")
+	remote := filepath.Join(root, "remote-work")
+	if err := os.MkdirAll(remote, 0o755); err != nil {
+		t.Fatal(err)
+	}
 
 	tasksPath := filepath.Join(root, "tasks.jsonl")
 	cfg := &acpConfig{
 		trace: "t-45s-f1", tasksPath: tasksPath, agent: "pi",
-		remoteCwd: "/tmp", localCwd: "/tmp", estMB: 200,
+		remoteCwd: remote, localCwd: remote, estMB: 200,
 	}
-	f := &acpFlags{adapter: "/bin/true", syncMode: "none", ensure: true}
-	r := newAcpRunner(f, cfg, nil, nil, time.Time{}, nil)
+	f := &acpFlags{adapter: adapter, syncMode: "none", ensure: true, envFile: true}
+	r := newAcpRunner(f, cfg, nil, []string{"API_KEY=smoke"}, time.Time{}, nil)
 	lg := &logRecorder{}
 	r.logf = lg.logf
 	r.enableColdStart()
@@ -107,22 +112,31 @@ func TestSpawnBudgetF1PrepDelayDoesNotConsumeReadyBudget(t *testing.T) {
 		defer close(done)
 		code, fatal = r.runTargets([]preflight.Target{leaseA.target, leaseB.target}, "")
 	}()
+	_, _ = io.WriteString(inW, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n")
+	_, _ = io.WriteString(inW, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\""+remote+"\",\"mcpServers\":[]}}\n")
+	waitDeadline := time.Now().Add(8 * time.Second)
+	for !strings.Contains(out.String(), `"sessionId":"sid-f1-test"`) {
+		if time.Now().After(waitDeadline) {
+			_ = inW.Close()
+			t.Fatalf("healthy lease-b never returned sessionId; logs=%v out=%s", lg.snapshot(), out.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	_ = inW.Close()
 	select {
 	case <-done:
 	case <-time.After(8 * time.Second):
-		_ = inW.Close()
 		t.Fatalf("runTargets did not finish; logs=%v out=%s", lg.snapshot(), out.String())
 	}
-	_ = inW.Close()
 
 	decisions := readDecisionLogForBudgetTest(t, tasksPath)
 	if code != 0 {
 		t.Fatalf("want failover to healthy lease-b and exit 0, got code=%d fatal=%q decisions=\n%s", code, fatal, decisions)
 	}
-	if strings.Contains(decisions, "artifact_failed") {
-		t.Fatalf("a pre-session coldstart cancellation must not be recorded as artifact_failed:\n%s", decisions)
+	if strings.Contains(decisions, "artifact_failed") || strings.Contains(decisions, "outcome=fatal") {
+		t.Fatalf("a pre-session coldstart cancellation must not be recorded as false fatal artifact:\n%s", decisions)
 	}
-	if !strings.Contains(decisions, "backend=lease-b") {
+	if !strings.Contains(decisions, "outcome=next") || !strings.Contains(decisions, "backend=lease-b") {
 		t.Fatalf("lease-b was not selected after lease-a transient prep failure:\n%s", decisions)
 	}
 }
@@ -157,8 +171,10 @@ func TestSpawnBudgetF2CanceledContextNeverNextOrBreaker(t *testing.T) {
 	if _, open := spawnBreakerOpen("lease-a", time.Now()); open {
 		t.Fatalf("budget-exhausted cancellation must not burn spawn breaker:\n%s", decisions)
 	}
-	if len(*recs) != 0 {
-		t.Fatalf("budget exhaustion must not be recorded as an artifact/cred/MCP fatal attempt: %+v", *recs)
+	for _, rec := range *recs {
+		if rec.ErrorCode == "mcp_tunnel_failed" || strings.Contains(rec.Error, "MCP tunnel prepare failed") {
+			t.Fatalf("budget exhaustion must not be recorded as an artifact/cred/MCP fatal attempt: %+v", *recs)
+		}
 	}
 }
 

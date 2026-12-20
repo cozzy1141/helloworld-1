@@ -114,6 +114,7 @@ type coldStart struct {
 	deadline time.Time
 
 	mu           sync.Mutex
+	armed        bool              // 本次候选会话已进入 runSession，预算计时开始
 	initSeen     bool              // adapter 自己回了 initialize（真就绪）
 	localInit    bool              // 我们已经本地回过 initialize
 	localInitIDs map[string]bool   // 已本地应答过的 initialize 请求 id（重复应答按 id 丢弃）
@@ -131,16 +132,49 @@ type coldStart struct {
 }
 
 func newColdStart(r *acpRunner, cfg coldStartConfig) *coldStart {
-	now := time.Now()
 	return &coldStart{
 		r: r, cfg: cfg,
-		start:        now,
-		deadline:     now.Add(cfg.readyBudget),
 		localInitIDs: map[string]bool{},
 		pending:      map[string]string{},
 		closedIDs:    map[string]bool{},
 		done:         make(chan struct{}),
 	}
+}
+
+// arm starts this candidate's cold-start clock when runTargets is about to
+// enter its session. Pre-session preparation (artifact/config push, MCP
+// tunnel, checkout, credential refresh) must not consume the handshake
+// budget: otherwise a slow first candidate expires coldstart while still
+// preparing, cancels the shared ctx, and every later step is falsely
+// recorded as artifact/cred/MCP fatal. Called again before a later candidate's
+// session, it gives that candidate an independent ready budget and clears
+// only the previous adapter's readiness observation (initSeen). Client-side
+// pending/order and ids already answered/closed on this connection belong to
+// the client protocol, not to one candidate, so they must survive failover
+// (e.g. a session/new still awaiting a reply when the first repo probe fails).
+func (c *coldStart) arm() bool {
+	if c == nil {
+		return false
+	}
+	now := time.Now()
+	c.mu.Lock()
+	if c.stopped {
+		c.mu.Unlock()
+		return false
+	}
+	if c.armed {
+		c.initSeen = false
+		c.expired = false
+		c.expireMsg = ""
+	}
+	c.armed = true
+	c.start = now
+	c.deadline = now.Add(c.cfg.readyBudget)
+	cfg := c.cfg
+	c.mu.Unlock()
+	c.r.logf("DISPATCH-COLDSTART-ARM trace=%s init_budget=%s ready_budget=%s",
+		c.r.cfg.trace, cfg.initBudget, cfg.readyBudget)
+	return true
 }
 
 // enableColdStart 在「有可准入租约」的普通派发路径上开冷启动分级预算。
@@ -219,7 +253,7 @@ func (c *coldStart) watch() {
 
 func (c *coldStart) tick(now time.Time) {
 	c.mu.Lock()
-	if c.stopped || c.initSeen {
+	if c.stopped || !c.armed || c.initSeen {
 		c.mu.Unlock()
 		return
 	}
@@ -395,7 +429,9 @@ func (c *coldStart) observeAdapterLine(line []byte) (keep bool) {
 	if isInit {
 		c.r.logf("DISPATCH-COLDSTART-ADAPTER-READY trace=%s（adapter 自己回了 initialize，冷启动窗口结束）",
 			c.r.cfg.trace)
-		c.stop()
+		// Do not close the watcher: another candidate may be armed later in
+		// the same runTargets (failover) and needs its own independent budget.
+		// tick already exits while initSeen is true; stopColdStart closes it.
 	}
 	if dup {
 		c.r.logf("DISPATCH-COLDSTART-INIT-DUP-DROP trace=%s id=%s（本地已应答过，丢弃 adapter 的重复应答）",

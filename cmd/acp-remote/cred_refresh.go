@@ -230,7 +230,7 @@ func runLaneRefresh(ctx context.Context, c *client.Client, cfg credRefreshConfig
 		Argv:           []string{"/bin/sh", "-c", refreshScript},
 		Cwd:            "/tmp",
 		Env:            env,
-		TimeoutS:       150,
+		TimeoutS:       30,
 		Trace:          "cred-refresh",
 		SkipBackendEnv: true,
 	}
