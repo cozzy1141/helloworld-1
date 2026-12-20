@@ -143,7 +143,7 @@ PASS acceptance-okx-spawn-probe-20261221: duplicate watcher preserved live owner
 - **N2（低，观测性）：duplicate-watcher 的 broker audit 未记录 rival 的 peer/owner/spec 标识。**
   现象：`cap.revoke` 行仅有 `detail=reason=duplicate-watcher`，无法从生产审计直接定位第二 watcher 所在 host/container/pid；本次仅能确认 `token_id=8a9d52e74b6b` 被撤销及 lane env 指向它。
   建议：在 audit/broker watcher 冲突日志补充 watcher owner 标识（不含凭据），便于后续定位跨容器重复启动源。
-- `lane_notify` 尝试：已构造 blocked 摘要（包含 N1、生产 E2E `UNKNOWN`、修复分支与本地 smoke PASS），但调用 `mcp__codeg_mcp__lane_notify` 因上述 `codeg-mcp` 控制通道 DNS/超时失败，未成功写入 inbox；控制通道恢复后需补发并重试 E2E。
+- `lane_notify`：首次调用因上述 `codeg-mcp` 控制通道 DNS/超时失败；控制通道恢复后已重试成功写入 inbox：`seq=1 kind=blocked`（摘要含 N1、生产 E2E `UNKNOWN`、修复分支与本地 smoke PASS）与 `seq=2 kind=done`（marker/分支/报告提交）。
 
 ## 9. 结算
 
@@ -153,4 +153,4 @@ PASS acceptance-okx-spawn-probe-20261221: duplicate watcher preserved live owner
 - 测试：§5 全部 PASS（修改模块三包 + acp-remote 租约/凭据子集 + 其他仓 spawn failover 验收 PASS_TO_PASS）。
 - 冒烟：§6 真实 `cred-broker`+`cred-lease` 关键路径，修复分支 PASS/基线 FAIL。
 - E2E：修复分支 `UNKNOWN`（未部署/控制面 MCP 不可用/无新建 lane 通道）；未部署现网 `FAIL`。
-- 新问题：N1（okx checkout provisioning 403）、N2（duplicate-watcher 审计缺 peer 标识）；`lane_notify` 因控制通道失败未送达，需补发。
+- 新问题：N1（okx checkout provisioning 403）、N2（duplicate-watcher 审计缺 peer 标识）；`lane_notify` 已补发成功（seq=1 blocked、seq=2 done）。
