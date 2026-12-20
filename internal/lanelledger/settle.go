@@ -20,8 +20,13 @@ type SettleOptions struct {
 	VerifyRemote   bool
 	AllowNoMarker  bool
 	AllowNoHead    bool
-	SkipEvaluate   bool
-	GitTimeout     time.Duration
+	// AllowUnpushed permits settling when the branch is proven absent from
+	// the remote. Default false: an unpushed branch is a settlement block,
+	// not a successful merge. ls-remote errors still block (unknown is not
+	// the same as absent).
+	AllowUnpushed bool
+	SkipEvaluate  bool
+	GitTimeout    time.Duration
 }
 
 // SettleResult is returned by SettleLane.
@@ -158,12 +163,16 @@ func (l *Ledger) SettleLane(ctx context.Context, laneID string, opts SettleOptio
 			return res, nil
 		}
 		if head == "" {
+			ev.BranchPushKnown = true
+			ev.BranchPushed = false
 			ev.Reason = "remote_head_missing"
 			res.Evidence, res.Reason = ev, ev.Reason
 			return res, nil
 		}
 		ev.RemoteHead = head
 		ev.RemoteVerified = true
+		ev.BranchPushKnown = true
+		ev.BranchPushed = true
 		if candidate != "" && !strings.EqualFold(candidate, head) {
 			ev.Reason = "head_mismatch"
 			res.Evidence, res.Reason = ev, ev.Reason
@@ -171,12 +180,31 @@ func (l *Ledger) SettleLane(ctx context.Context, laneID string, opts SettleOptio
 		}
 		candidate = head
 		ev.HeadVerified = true
-	} else if candidate == "" && branch != "" && (lane.Repo != "" || lane.Folder != "") {
-		if head, err := remoteHead(ctx, lane, branch, opts.GitTimeout); err == nil && head != "" {
-			candidate = head
+	} else if branch != "" && (lane.Repo != "" || lane.Folder != "") {
+		head, err := remoteHead(ctx, lane, branch, opts.GitTimeout)
+		switch {
+		case err != nil:
+			ev.BranchPushKnown = false
+			ev.Reason = "remote_check_failed:" + clipText(err.Error(), 180)
+			res.Evidence, res.Reason = ev, ev.Reason
+			return res, nil
+		case head == "":
+			ev.BranchPushKnown = true
+			ev.BranchPushed = false
+			ev.Reason = "branch_unpushed"
+			if !opts.AllowUnpushed {
+				res.Evidence, res.Reason = ev, ev.Reason
+				return res, nil
+			}
+		default:
+			ev.BranchPushKnown = true
+			ev.BranchPushed = true
 			ev.RemoteHead = head
 			ev.RemoteVerified = true
-			ev.HeadVerified = true
+			if candidate == "" {
+				candidate = head
+				ev.HeadVerified = true
+			}
 		}
 	}
 	if candidate == "" && !opts.AllowNoHead {
@@ -212,6 +240,7 @@ func (l *Ledger) SettleLane(ctx context.Context, laneID string, opts SettleOptio
 			"settled": true, "settle_reason": "settled",
 			"transcript_turn_end": true, "marker_verified": ev.MarkerVerified,
 			"remote_verified": ev.RemoteVerified, "remote_head": ev.RemoteHead,
+			"branch_pushed": ev.BranchPushed, "branch_push_known": ev.BranchPushKnown,
 			"head": head, "last_kind": ev.LastKind, "last_stop": ev.LastStop,
 		})
 		x.UpdatedAt = settledAt

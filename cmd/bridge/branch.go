@@ -11,23 +11,40 @@ import (
 	"github.com/stickland1101/bridge/internal/branchcleanup"
 )
 
-// cmdBranch implements post-merge branch cleanup:
+// cmdBranch implements the merge branch toolchain:
 //
-//	bridge branch cleanup -dir DIR -source BRANCH [-merged-into REF]
-//	                       [-remote origin] [-keep PATTERNS] [-json]
+//	bridge branch cleanup  -dir DIR -source BRANCH [-merged-into REF]
+//	                        [-remote origin] [-keep PATTERNS] [-json]
+//	bridge branch precheck -dir DIR -source BRANCH[,BRANCH...]
+//	                        [-remote origin] [-record PATH] [-json]
 //
-// The command never force-pushes and never deletes protected refs. Exit
-// codes: 0 deleted/verified absent, 2 refused (protected/not merged),
-// 4 delete denied fail-closed by broker policy (reportable pending cleanup), 1 hard failure.
+// cleanup never force-pushes and never deletes protected refs. precheck is the
+// read-only pre-dispatch gate: a source branch absent from the remote blocks
+// the merge lane and is recorded. Exit codes for cleanup: 0 deleted/verified
+// absent, 2 refused (protected/not merged), 4 delete denied fail-closed by
+// broker policy (reportable pending cleanup), 1 hard failure. precheck: 0 all
+// sources exist, 3 blocked (do not dispatch), 1 ls-remote/record failure.
 func cmdBranch(args []string) {
 	os.Exit(branchMain(args, os.Stdout, os.Stderr))
 }
 
 func branchMain(args []string, stdout, stderr io.Writer) int {
-	if len(args) == 0 || args[0] != "cleanup" {
+	if len(args) == 0 {
 		branchUsage(stderr)
 		return 2
 	}
+	switch args[0] {
+	case "cleanup":
+		return branchCleanupMain(args[1:], stdout, stderr)
+	case "precheck":
+		return branchPrecheckMain(args[1:], stdout, stderr)
+	default:
+		branchUsage(stderr)
+		return 2
+	}
+}
+
+func branchCleanupMain(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("branch cleanup", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	dir := fs.String("dir", ".", "git checkout directory")
@@ -36,7 +53,7 @@ func branchMain(args []string, stdout, stderr io.Writer) int {
 	mergedInto := fs.String("merged-into", branchcleanup.DefaultIntegrationRef, "integration ref that must contain the source branch")
 	keep := fs.String("keep", "", "extra protected branch names/globs, comma-separated")
 	jsonOut := fs.Bool("json", false, "output JSON")
-	if err := fs.Parse(args[1:]); err != nil {
+	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if fs.NArg() > 0 {
@@ -97,6 +114,80 @@ func branchMain(args []string, stdout, stderr io.Writer) int {
 	return res.ExitCode()
 }
 
+func branchPrecheckMain(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("branch precheck", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dir := fs.String("dir", ".", "git checkout directory")
+	remote := fs.String("remote", branchcleanup.DefaultRemote, "git remote name")
+	var sources csvFlag
+	fs.Var(&sources, "source", "source branch to verify (repeatable, comma-separated; refs/heads/... accepted)")
+	record := fs.String("record", "", "append blocked/error entries to this JSONL ledger")
+	dispatchID := fs.String("dispatch-id", "", "dispatch id written to the accounting record")
+	laneID := fs.String("lane-id", "", "lane id written to the accounting record")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected arguments: %s\n", strings.Join(fs.Args(), " "))
+		branchUsage(stderr)
+		return 2
+	}
+	if len(sources) == 0 {
+		fmt.Fprintln(stderr, "branch precheck requires -source BRANCH")
+		branchUsage(stderr)
+		return 2
+	}
+	res, err := branchcleanup.Precheck(context.Background(), branchcleanup.PrecheckOptions{
+		Dir: *dir, Remote: *remote, SourceBranches: []string(sources),
+	})
+	if err != nil {
+		if *jsonOut {
+			writeJSON(stdout, map[string]any{"ok": false, "status": branchcleanup.StatusPrecheckError, "error": err.Error()})
+		} else {
+			fmt.Fprintf(stderr, "bridge branch precheck: %v\n", err)
+		}
+		return branchcleanup.ExitError
+	}
+	res.RecordPath = strings.TrimSpace(*record)
+	if rerr := branchcleanup.RecordPrecheck(res.RecordPath, branchcleanup.RecordsFor(res, *dispatchID, *laneID)); rerr != nil {
+		if *jsonOut {
+			writeJSON(stdout, map[string]any{"ok": false, "status": branchcleanup.StatusPrecheckError, "precheck": res, "error": rerr.Error()})
+		} else {
+			fmt.Fprintf(stderr, "bridge branch precheck: %v\n", rerr)
+		}
+		return branchcleanup.ExitError
+	}
+	if *jsonOut {
+		writeJSON(stdout, res)
+	} else {
+		printBranchPrecheck(stdout, res)
+	}
+	return res.ExitCode()
+}
+
+func printBranchPrecheck(w io.Writer, res branchcleanup.PrecheckResult) {
+	fmt.Fprintf(w, "status: %s\n", res.Status)
+	fmt.Fprintf(w, "remote: %s\n", res.Remote)
+	fmt.Fprintf(w, "dispatchable: %v\n", res.Dispatchable)
+	for _, src := range res.Sources {
+		fmt.Fprintf(w, "source_ref: %s exists=%v status=%s", src.SourceRef, src.Exists, src.Status)
+		if src.Head != "" {
+			fmt.Fprintf(w, " head=%s", src.Head)
+		}
+		fmt.Fprintln(w)
+		if src.Output != "" {
+			fmt.Fprintf(w, "  output: %s\n", src.Output)
+		}
+	}
+	for _, ref := range res.Blocked {
+		fmt.Fprintf(w, "blocked: %s\n", ref)
+	}
+	if res.RecordPath != "" {
+		fmt.Fprintf(w, "record: %s\n", res.RecordPath)
+	}
+}
+
 func printBranchCleanup(w io.Writer, res branchcleanup.Result) {
 	fmt.Fprintf(w, "status: %s\n", res.Status)
 	fmt.Fprintf(w, "remote: %s\n", res.Remote)
@@ -130,9 +221,17 @@ func printBranchCleanup(w io.Writer, res branchcleanup.Result) {
 }
 
 func branchUsage(w io.Writer) {
-	fmt.Fprint(w, `用法: bridge branch cleanup -source BRANCH [flags]
+	fmt.Fprint(w, `用法: bridge branch <cleanup|precheck> [flags]
 
-合入后删源分支并复核：
+precheck（派发 merge lane 前，只读 ls-remote 核源支是否存在）:
+  bridge branch precheck -dir DIR -source BRANCH[,BRANCH...]
+                        [-remote origin] [-record PATH] [-dispatch-id ID]
+                        [-lane-id ID] [-json]
+  源支不存在时不派 merge lane，并把 blocked 记录追加到 -record JSONL；
+  ls-remote 失败按 error（不是 missing）处理，绝不猜测。
+  退出码: 0 全部存在可派发；3 被拦（不得派发）；1 ls-remote/记账失败。
+
+cleanup（合入后删源分支并复核）：
   1. 保护分支（main/master/beta/backup*/*-backup*/live* 及 -keep）永不删除；
   2. ls-remote 预检源分支，已不存在则视为已清理；
   3. ls-remote 读取目标分支实时 tip，必要时 fetch 缺失对象，
