@@ -5,6 +5,7 @@
 #   sudo bash deploy/collect-dash-cron/install.sh --enable
 #   bash deploy/collect-dash-cron/install.sh --enable --dry-run
 #   sudo bash deploy/collect-dash-cron/install.sh --status
+#   sudo bash deploy/collect-dash-cron/install.sh --check
 #   sudo bash deploy/collect-dash-cron/install.sh --disable
 #   sudo bash deploy/collect-dash-cron/install.sh --uninstall
 #   sudo bash deploy/collect-dash-cron/install.sh --enable --cron-dir DIR --log FILE  # tests/staging
@@ -15,6 +16,9 @@
 # the checked-in content, so there is never a duplicate schedule line.
 # --dry-run prints the planned create/update/unchanged/remove action and makes
 # no filesystem changes (no target, parent directory, or log creation).
+# --check is read-only: the target must match the checked-in source, and unless
+# --no-db-check is given, the running dash container must be able to open its DB
+# with `bridge db health`. A missing DB fails; it is never created.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -25,9 +29,14 @@ CRON_FILE=""
 LOG=/home/collin/.local/state/bridge/collect-dash.cron.log
 ACTION=""
 DRY_RUN=0
+DOCKER=${DOCKER:-docker}
+DASH_CONTAINER=bridge-dash
+DASH_DB=/home/bridge/.local/state/bridge/bridge.db
+DASH_BRIDGE=/usr/local/bin/bridge
+DB_CHECK=1
 
 usage() {
-  sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [ $# -gt 0 ]; do
@@ -35,7 +44,17 @@ while [ $# -gt 0 ]; do
     --enable) ACTION=enable ;;
     --disable|--uninstall) ACTION=disable ;;
     --status) ACTION=status ;;
+    --check) ACTION=check ;;
     --dry-run) DRY_RUN=1 ;;
+    --docker) DOCKER=${2:?--docker 需要命令}; shift ;;
+    --docker=*) DOCKER=${1#*=} ;;
+    --container) DASH_CONTAINER=${2:?--container 需要名字}; shift ;;
+    --container=*) DASH_CONTAINER=${1#*=} ;;
+    --dash-db) DASH_DB=${2:?--dash-db 需要路径}; shift ;;
+    --dash-db=*) DASH_DB=${1#*=} ;;
+    --dash-bridge) DASH_BRIDGE=${2:?--dash-bridge 需要路径}; shift ;;
+    --dash-bridge=*) DASH_BRIDGE=${1#*=} ;;
+    --no-db-check) DB_CHECK=0 ;;
     --cron-dir) CRON_DIR=${2:?--cron-dir 需要目录}; shift ;;
     --cron-dir=*) CRON_DIR=${1#*=} ;;
     --cron-file|--crontab-file) CRON_FILE=${2:?--cron-file 需要文件}; shift ;;
@@ -141,6 +160,33 @@ case "$ACTION" in
       echo "已移除：$TARGET（日志保留：$LOG）"
     else
       echo "未安装：$TARGET（无需移除；日志保留：$LOG）"
+    fi
+    ;;
+  check)
+    echo "== cron =="
+    if [ ! -f "$TARGET" ]; then
+      echo "not installed: $TARGET" >&2
+      exit 1
+    fi
+    if ! cmp -s "$SRC" "$TARGET"; then
+      echo "drift: $TARGET 与仓库源不一致（重跑 --enable 覆盖）" >&2
+      exit 1
+    fi
+    echo "installed: $TARGET (与仓库源一致)"
+    command_line
+    if [ "$DB_CHECK" = 1 ]; then
+      echo "== dash db read =="
+      command -v "$DOCKER" >/dev/null 2>&1 || {
+        echo "找不到 docker 命令: $DOCKER（或加 --no-db-check）" >&2
+        exit 1
+      }
+      running=$("$DOCKER" inspect -f '{{.State.Running}}' "$DASH_CONTAINER" 2>/dev/null || true)
+      if [ "$running" != true ]; then
+        echo "dash 容器未运行: $DASH_CONTAINER（或加 --no-db-check）" >&2
+        exit 1
+      fi
+      "$DOCKER" exec "$DASH_CONTAINER" "$DASH_BRIDGE" db health -db "$DASH_DB" -json
+      echo "dash db read: ok ($DASH_CONTAINER:$DASH_DB)"
     fi
     ;;
   status)

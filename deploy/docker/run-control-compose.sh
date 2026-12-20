@@ -103,6 +103,11 @@ crontab -l 2>/dev/null | sed \
   | crontab -
 crontab -l | grep -E "keepalive" || log "  no keepalive cron left (colab harness untouched above)"
 
+# collect-dash 由 /etc/cron.d 单文件管理；重复执行只会原子覆盖同一目标，
+# 不会再叠加第二条调度。宿主机此前手装的同路径文件会被幂等接管。
+log "=== 2b. collect-dash cron（幂等安装）==="
+$SUDO bash deploy/collect-dash-cron/install.sh --enable --log "$STATE/collect-dash.cron.log"
+
 log "=== 3. 构建镜像并启动（--env-file $ENV_FILE）==="
 $SUDO docker build -f deploy/docker/Dockerfile --target control \
   --build-arg VERSION="$CONTROL_VERSION" \
@@ -118,6 +123,13 @@ for p in 18990 18995 18771 8765 8767 18881 19002; do
   if ss -tln 2>/dev/null | grep -q ":$p "; then log "  port $p OK"; else log "  port $p MISSING"; fi
 done
 curl -fsS http://127.0.0.1:18995/healthz >/dev/null 2>&1 && log "  mcp-bridge /healthz OK" || log "  mcp-bridge /healthz FAIL"
+
+log "=== 4b. collect-dash cron + dash DB 只读检查 ==="
+if $SUDO bash deploy/collect-dash-cron/install.sh --check; then
+  log "  collect-dash cron + dash DB read OK"
+else
+  log "  WARN: collect-dash check 失败（不阻断部署；首次部署 DB 可能尚未建立）"
+fi
 curl -fsS http://127.0.0.1:18881/v1/health >/dev/null 2>&1 && log "  relay 18881 /v1/health OK" || log "  relay 18881 /v1/health FAIL"
 if [ "${#LANEQ_COMPOSE_ARGS[@]}" -gt 0 ]; then
   curl -fsS http://127.0.0.1:8790/healthz >/dev/null 2>&1 && log "  laneq serve 8790 /healthz OK" || log "  laneq serve 8790 /healthz FAIL"
