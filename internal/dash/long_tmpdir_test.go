@@ -11,19 +11,12 @@ import (
 	"testing"
 
 	"github.com/stickland1101/bridge/internal/bridgedb"
+	"github.com/stickland1101/bridge/internal/testsock"
 )
 
 func testSocketDir(t *testing.T, pattern string) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", pattern)
-	if err != nil {
-		dir, err = os.MkdirTemp("", pattern)
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	return dir
+	return testsock.Dir(t, pattern)
 }
 
 // TestObserverLongTMPDIR pins the sun_path limit for the passive observer's

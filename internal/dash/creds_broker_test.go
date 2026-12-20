@@ -51,7 +51,7 @@ func startBrokerAdminForDash(t *testing.T) (sock, dbPath, keyPath string, ks *cr
 	srv := credbroker.NewServer(store, audit, map[string]credbroker.Entry{})
 	srv.SetKeyStore(ks)
 
-	sock = filepath.Join(dir, "admin.sock")
+	sock = filepath.Join(testSocketDir(t, "b-dash-sock-"), "admin.sock")
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
 		t.Fatal(err)

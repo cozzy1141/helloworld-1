@@ -14,6 +14,7 @@ import (
 
 	"github.com/stickland1101/bridge/internal/credbroker"
 	"github.com/stickland1101/bridge/internal/credtools"
+	"github.com/stickland1101/bridge/internal/testsock"
 )
 
 // shortSocketDir returns a short directory for the fixture's unix socket. A
@@ -24,12 +25,7 @@ import (
 // need the short prefix.
 func shortSocketDir(t *testing.T) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "b-sock-*")
-	if err != nil {
-		return t.TempDir()
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	return dir
+	return testsock.Dir(t, "b-sock-")
 }
 
 // cliFixture is one broker admin plane on a real 0600 unix socket, exactly the

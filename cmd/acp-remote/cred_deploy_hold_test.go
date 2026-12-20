@@ -17,7 +17,7 @@ import (
 // cancelling the spawn.
 func TestAwaitAdmissionHoldsDuringCredBrokerDeployWindow(t *testing.T) {
 	t.Setenv("BRIDGE_DISPATCH_RECHECK", "40ms")
-	sock := filepath.Join(t.TempDir(), "admin.sock")
+	sock := filepath.Join(shortSocketDir(t), "admin.sock")
 	r := &acpRunner{
 		ctx:          context.Background(),
 		dh:           &deferredHandshake{},
@@ -55,7 +55,7 @@ func TestAwaitAdmissionHoldsDuringCredBrokerDeployWindow(t *testing.T) {
 // the queue budget, never an infinite retry.
 func TestAwaitAdmissionFailsAfterCredBrokerOutageBudget(t *testing.T) {
 	t.Setenv("BRIDGE_DISPATCH_RECHECK", "20ms")
-	sock := filepath.Join(t.TempDir(), "admin.sock")
+	sock := filepath.Join(shortSocketDir(t), "admin.sock")
 	r := &acpRunner{
 		ctx:          context.Background(),
 		dh:           &deferredHandshake{},

@@ -18,6 +18,7 @@ import (
 	"github.com/stickland1101/bridge/internal/credtools"
 	"github.com/stickland1101/bridge/internal/preflight"
 	"github.com/stickland1101/bridge/internal/sched"
+	"github.com/stickland1101/bridge/internal/testsock"
 )
 
 // Stage7 acceptance, runner side. Both wiring points are default-off, so every
@@ -32,12 +33,7 @@ import (
 // stay in t.TempDir().
 func shortSocketDir(t *testing.T) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "b-sock-*")
-	if err != nil {
-		return t.TempDir()
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	return dir
+	return testsock.Dir(t, "b-sock-")
 }
 
 func stage7Broker(t *testing.T) (*credbroker.Server, string, *credbroker.LeaseClient) {
