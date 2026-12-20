@@ -15,6 +15,7 @@ import (
 	"github.com/stickland1101/bridge/internal/bridgedb"
 	"github.com/stickland1101/bridge/internal/sched"
 	"github.com/stickland1101/bridge/internal/stateowner"
+	"github.com/stickland1101/bridge/internal/testsock"
 )
 
 func writeFile(t *testing.T, path, body string) {
@@ -371,7 +372,7 @@ func TestCollectOnceBoundsLargeSessionMetadata(t *testing.T) {
 }
 
 func TestCollectOnceSocketMissingSourcesStayNoData(t *testing.T) {
-	dir := t.TempDir()
+	dir := testsock.Dir(t, "b-collect-")
 	if err := os.Chmod(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
