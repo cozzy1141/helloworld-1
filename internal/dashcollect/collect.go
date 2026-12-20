@@ -34,6 +34,10 @@ type Options struct {
 	SessionsPath        string
 	Role                string
 	Now                 func() time.Time
+	// SupplyPolicy overrides the env/default supply alert thresholds and
+	// InboxRoot overrides the lane-inbox root (tests/keepers).
+	SupplyPolicy bridgedb.SupplyPolicy
+	InboxRoot    string
 }
 
 // DomainResult reports one collected domain in a pass.
@@ -133,6 +137,8 @@ func CollectOnce(ctx context.Context, opts Options) (Result, error) {
 		sessions = SessionsFromEvents(events, nowMS)
 		eventInputs = EventInputs(events, nowMS)
 	}
+	now := opts.Now()
+	supply := buildSupplyInput(opts, leases, leaseSources, leasesPresent, now)
 
 	if socket := strings.TrimSpace(opts.Socket); socket != "" {
 		snap := bridgedb.DashSnapshot{
@@ -141,6 +147,7 @@ func CollectOnce(ctx context.Context, opts Options) (Result, error) {
 			LeasesPresent: leasesPresent, Leases: leases,
 			SessionsPresent: sessionsPresent, Sessions: sessions,
 			EventsPresent: sessionsPresent, Events: eventInputs,
+			Supply: &supply,
 		}
 		out, err := stateowner.NewClient(socket).CollectDash(ctx, snap)
 		if err != nil {
@@ -157,6 +164,12 @@ func CollectOnce(ctx context.Context, opts Options) (Result, error) {
 		if sessionsPresent {
 			res.Sessions = DomainResult{Present: true, Rows: len(sessions), Observation: out.Sessions}
 			res.Events = DomainResult{Present: true, Rows: len(eventInputs), Observation: out.Events}
+		}
+		if out.SupplyError != "" {
+			res.Skipped = append(res.Skipped, "supply:"+out.SupplyError)
+		}
+		if err := writeSupplyInbox(opts.InboxRoot, out.SupplyAlerts); err != nil {
+			res.Skipped = append(res.Skipped, "supply-inbox:"+err.Error())
 		}
 		res.OK = true
 		return res, nil
@@ -197,6 +210,12 @@ func CollectOnce(ctx context.Context, opts Options) (Result, error) {
 			return res, fmt.Errorf("collect-dash/events: %w", err)
 		}
 		res.Events = DomainResult{Present: true, Rows: len(eventInputs), Observation: &eobs}
+	}
+	alerts, err := store.RecordSupplyWatermark(ctx, supply)
+	if err != nil {
+		res.Skipped = append(res.Skipped, "supply:"+err.Error())
+	} else if err := writeSupplyInbox(opts.InboxRoot, alerts); err != nil {
+		res.Skipped = append(res.Skipped, "supply-inbox:"+err.Error())
 	}
 	res.OK = true
 	return res, nil

@@ -871,6 +871,7 @@ CREATE INDEX idx_lane_evaluations_failure ON lane_evaluations(failure_class, eva
 `
 
 const laneAuthoritySchemaVersion = 8
+const supplyWatermarkSchemaVersion = 9
 
 // schemaV8 adds lane provenance after beta's source_observations migration.
 // Renumbered from V5 to V8 during batch-E integration: V5 is deploy canary
@@ -882,6 +883,57 @@ ALTER TABLE lane_queue ADD COLUMN authority TEXT NOT NULL DEFAULT 'unclassified'
 	CHECK (authority IN ('unclassified','native','legacy_mirror'));
 `
 
+// schemaV9 is the supply-watermark ledger. pool_watermark is one row per pool
+// per collection round; the primary watermark is relay_agents (the
+// registered/spawnable executor count), while provider_active is recorded only
+// for the diagnostic difference. supply_alerts keeps open/closed alert history
+// with a partial unique index so a rule+object can never have two open rows.
+const schemaV9 = `
+CREATE TABLE pool_watermark (
+	sample_id INTEGER PRIMARY KEY AUTOINCREMENT,
+	observed_at_ms INTEGER NOT NULL,
+	pool TEXT NOT NULL,
+	relay_agents INTEGER NOT NULL DEFAULT 0,
+	relay_observed INTEGER NOT NULL DEFAULT 0,
+	provider_active INTEGER NOT NULL DEFAULT 0,
+	provider_observed INTEGER NOT NULL DEFAULT 0,
+	active_minus_agents INTEGER NOT NULL DEFAULT 0,
+	cooldown_until_max INTEGER NOT NULL DEFAULT 0,
+	successor_state TEXT,
+	telemetry_bytes INTEGER NOT NULL DEFAULT 0,
+	telemetry_observed INTEGER NOT NULL DEFAULT 0,
+	df_free_bytes INTEGER NOT NULL DEFAULT 0,
+	df_observed INTEGER NOT NULL DEFAULT 0,
+	UNIQUE(pool, observed_at_ms),
+	CHECK (length(pool) BETWEEN 1 AND 32),
+	CHECK (relay_agents >= 0),
+	CHECK (provider_active >= 0)
+);
+CREATE INDEX idx_pool_watermark_time ON pool_watermark(observed_at_ms DESC);
+CREATE INDEX idx_pool_watermark_pool_time ON pool_watermark(pool, observed_at_ms DESC);
+
+CREATE TABLE supply_alerts (
+	alert_id TEXT PRIMARY KEY,
+	dedupe_key TEXT NOT NULL,
+	rule TEXT NOT NULL,
+	object TEXT NOT NULL,
+	state TEXT NOT NULL CHECK (state IN ('open','closed')),
+	severity TEXT NOT NULL DEFAULT 'warn' CHECK (severity IN ('info','warn','critical')),
+	opened_at_ms INTEGER NOT NULL,
+	last_seen_at_ms INTEGER NOT NULL,
+	closed_at_ms INTEGER NOT NULL DEFAULT 0,
+	observed_value REAL NOT NULL DEFAULT 0,
+	threshold_value REAL NOT NULL DEFAULT 0,
+	summary TEXT NOT NULL DEFAULT '',
+	updated_at_ms INTEGER NOT NULL,
+	CHECK (length(dedupe_key) BETWEEN 1 AND 256),
+	CHECK (length(summary) <= 2048)
+);
+CREATE UNIQUE INDEX idx_supply_alerts_open_dedupe ON supply_alerts(dedupe_key) WHERE state='open';
+CREATE INDEX idx_supply_alerts_state ON supply_alerts(state, last_seen_at_ms);
+CREATE INDEX idx_supply_alerts_rule ON supply_alerts(rule, object, opened_at_ms);
+`
+
 var migrations = []migration{
 	{Version: 1, Name: "initial_unified_schema", SQL: schemaV1},
 	{Version: 2, Name: "cross_executor_mailbox_v1", SQL: schemaV2},
@@ -891,6 +943,7 @@ var migrations = []migration{
 	{Version: 6, Name: "executor_memory_telemetry", SQL: schemaV6},
 	{Version: 7, Name: "lane_ledger_evaluations", SQL: schemaV7},
 	{Version: laneAuthoritySchemaVersion, Name: "lane_queue_authority", SQL: schemaV8},
+	{Version: supplyWatermarkSchemaVersion, Name: "pool_supply_watermark", SQL: schemaV9},
 }
 
 const schemaMigrationsSQL = `

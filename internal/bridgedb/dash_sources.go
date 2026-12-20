@@ -116,6 +116,10 @@ type DashSnapshot struct {
 	Sessions          []DashSession   `json:"sessions,omitempty"`
 	EventsPresent     bool            `json:"events_present"`
 	Events            []EventInput    `json:"events,omitempty"`
+	// Supply is the optional supply-watermark sample for this round. It is
+	// written after the dash domains; a watermark error never rolls back the
+	// domain snapshot.
+	Supply *SupplyWatermarkInput `json:"supply,omitempty"`
 }
 
 // DashSyncResult returns the committed observation watermark for each present
@@ -127,6 +131,10 @@ type DashSyncResult struct {
 	Leases       *SourceObservation `json:"leases,omitempty"`
 	Sessions     *SourceObservation `json:"sessions,omitempty"`
 	Events       *SourceObservation `json:"events,omitempty"`
+	// SupplyAlerts are open/close edges produced this round; SupplyError is
+	// non-fatal and reported alongside a committed domain snapshot.
+	SupplyAlerts []SupplyAlertTransition `json:"supply_alerts,omitempty"`
+	SupplyError  string                  `json:"supply_error,omitempty"`
 }
 
 const dashImportMarker = `"_bridge_dash":true`
@@ -809,6 +817,14 @@ func (s *Store) SyncDashSnapshot(ctx context.Context, snap DashSnapshot) (DashSy
 	})
 	if err != nil {
 		return DashSyncResult{}, err
+	}
+	if snap.Supply != nil {
+		alerts, err := s.RecordSupplyWatermark(ctx, *snap.Supply)
+		if err != nil {
+			res.SupplyError = err.Error()
+		} else {
+			res.SupplyAlerts = alerts
+		}
 	}
 	return res, nil
 }

@@ -79,6 +79,8 @@ func cmdDB(args []string) {
 		}
 	case "health":
 		dbHealth(*dbPath, *jsonOut)
+	case "supply":
+		dbSupply(*dbPath, *jsonOut)
 	case "migrate":
 		dbMigrate(*dbPath, *jsonOut)
 	case "import-laneq":
@@ -160,14 +162,14 @@ func cmdDB(args []string) {
 		dbUsage(os.Stderr)
 		os.Exit(2)
 	}
-	if len(rest) > 0 && sub != "health" && sub != "migrate" && sub != "import-laneq" && sub != "import-relay" && sub != "import-provider-status" && sub != "import-dash" && sub != "collect-dash" && sub != "cred-events" && sub != "cred-denials" && sub != "prune-cred-events" && sub != "prune-events" && sub != "deploy-canary-record" && sub != "deploy-canary-list" {
+	if len(rest) > 0 && sub != "health" && sub != "migrate" && sub != "import-laneq" && sub != "import-relay" && sub != "import-provider-status" && sub != "import-dash" && sub != "collect-dash" && sub != "supply" && sub != "cred-events" && sub != "cred-denials" && sub != "prune-cred-events" && sub != "prune-events" && sub != "deploy-canary-record" && sub != "deploy-canary-list" {
 		fmt.Fprintf(os.Stderr, "db %s 不接受位置参数: %s\n", sub, strings.Join(rest, " "))
 		os.Exit(2)
 	}
 }
 
 func dbUsage(w io.Writer) {
-	fmt.Fprint(w, `用法: bridge db <serve|health|migrate|import-laneq|import-relay|import-provider-status|import-dash|collect-dash|cred-events|cred-denials|prune-cred-events|prune-events|deploy-canary-record|deploy-canary-list> [flags]
+	fmt.Fprint(w, `用法: bridge db <serve|health|migrate|import-laneq|import-relay|import-provider-status|import-dash|collect-dash|supply|cred-events|cred-denials|prune-cred-events|prune-events|deploy-canary-record|deploy-canary-list> [flags]
 
 serve                  [-db PATH] -socket PATH      前台运行单写者；v1 只接收 relay 状态镜像
 health                 [-db PATH] [-json]           SQLite 只读检查；不创建主 DB、不迁移
@@ -183,6 +185,7 @@ import-dash            [-db PATH] [-backends PATH] [-leases PATH] [-colab-lease 
                        [-sessions PATH] [-laneq PATH] [-dry-run] [-json]
                        从 dash legacy JSON/JSONL/lanequeue 回填 components/leases/sessions/events/lane_queue 快照与观测水位（缺失文件跳过，不伪造已观测空集）
 collect-dash           [-db PATH] [-socket PATH] [-backends PATH] [-leases PATH] [-colab-lease PATH]
+supply                 [-db PATH] [-json]   # 一行: 三池 relay agents + 未关告警
                        [-kaggle-lease PATH] [-modelscope-lease PATH] [-sessions PATH]
                        [-interval 10s] [-once] [-json]
                        常驻/单轮采集 components/leases/sessions/events 入统一 DB（配置 socket 时经 owner 单写者；缺失文件=空态不报错，不伪造已观测空集）
