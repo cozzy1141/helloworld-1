@@ -126,6 +126,9 @@ func TestScanTranscriptSessionsRulesDedupeAndPools(t *testing.T) {
 	if missing.Known || missing.Status != DataSourceStatusNoData || missing.AgeS != nil {
 		t.Fatalf("缺失目录应为 no_data 且无伪年龄: %+v", missing)
 	}
+	if missing.LiveByPool != nil {
+		t.Fatalf("缺失目录不得发布 live_by_pool 的 0（会被误读成观测到 0）: %+v", missing.LiveByPool)
+	}
 }
 
 func TestMergeTranscriptsWithRegistryDedupesAndKeepsStaleExcluded(t *testing.T) {
