@@ -11,13 +11,12 @@ import (
 )
 
 // TestSchemaV9MigrationAndRollbackOrder freezes the forward/rollback contract
-// for supply-watermark schema v9. The migration is additive: a v8 database
-// keeps its existing data and gains only the two supply tables. Rolling back a
-// binary alone is not supported while schema_migrations still says 9 (older
-// binaries degrade schema_newer by design); with writers stopped, an operator
-// drops the v9 tables and deletes row 9 (or restores the pre-v9 backup), checks
-// MAX(version)=8, then starts the old binary. Re-applying v9 later is clean
-// because older migration checksums stay byte-identical.
+// for supply-watermark schema v9 (with newer additive migrations applied on
+// top). A v8 database keeps its existing data and gains v9 then newer tables.
+// Rollback is reverse-order with writers stopped: drop the newest additive
+// tables and delete their schema_migrations rows; the v9 checksum/name stays
+// byte-identical throughout. Re-applying the pending migrations later is
+// clean because older migration checksums never change.
 func TestSchemaV9MigrationAndRollbackOrder(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "bridge.db")
@@ -58,8 +57,8 @@ func TestSchemaV9MigrationAndRollbackOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("v8 -> v9 open: %v", err)
 	}
-	if h := store.Health(ctx); h.Status != "ok" || h.SchemaVersion != 9 || h.BinarySchemaVersion != 9 {
-		t.Fatalf("v9 health=%+v", h)
+	if h := store.Health(ctx); h.Status != "ok" || h.SchemaVersion != CurrentSchemaVersion || h.BinarySchemaVersion != CurrentSchemaVersion {
+		t.Fatalf("current health=%+v", h)
 	}
 	var checksum, name string
 	if err := store.db.QueryRow(`SELECT name,checksum FROM schema_migrations WHERE version=9`).Scan(&name, &checksum); err != nil {
@@ -83,14 +82,17 @@ func TestSchemaV9MigrationAndRollbackOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Supported rollback order: stop all writers, drop the additive v9 tables
-	// and delete only migration row 9 (or restore the v8 backup), verify the
-	// schema is exactly v8, and only then run the older binary.
+	// Supported rollback order: stop all writers, drop newer additive tables
+	// first (v10 telemetry), then the v9 tables, deleting their migration rows;
+	// verify the schema is exactly v8, and only then run the older binary.
 	db, err = sql.Open("sqlite", sqliteDSN(path, false))
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, q := range []string{
+		`DROP TABLE sched_replenish_observations`,
+		`DROP TABLE sched_lease_lifecycle`,
+		`DELETE FROM schema_migrations WHERE version=10`,
 		`DROP TABLE supply_alerts`,
 		`DROP TABLE pool_watermark`,
 		`DELETE FROM schema_migrations WHERE version=9`,
@@ -117,14 +119,14 @@ func TestSchemaV9MigrationAndRollbackOrder(t *testing.T) {
 		t.Fatalf("v8 -> v9 reapply: %v", err)
 	}
 	defer again.Close()
-	if h := again.Health(ctx); h.Status != "ok" || h.SchemaVersion != 9 {
+	if h := again.Health(ctx); h.Status != "ok" || h.SchemaVersion != CurrentSchemaVersion {
 		t.Fatalf("reapplied health=%+v", h)
 	}
 	if err := again.db.QueryRow(`SELECT observed_at_ms FROM source_observations WHERE source='components'`).Scan(&preserved); err != nil || preserved != 1234 {
 		t.Fatalf("v8 row lost across rollback/reapply: observed=%d err=%v", preserved, err)
 	}
 	var applied int
-	if err := again.db.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&applied); err != nil || applied != 9 {
-		t.Fatalf("reapplied migrations=%d err=%v want 9", applied, err)
+	if err := again.db.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&applied); err != nil || applied != len(migrations) {
+		t.Fatalf("reapplied migrations=%d err=%v want %d", applied, err, len(migrations))
 	}
 }

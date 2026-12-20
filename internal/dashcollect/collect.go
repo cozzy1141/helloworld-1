@@ -57,12 +57,13 @@ type Result struct {
 	Leases       DomainResult `json:"leases"`
 	Sessions     DomainResult `json:"sessions"`
 	Events       DomainResult `json:"events"`
+	Telemetry    DomainResult `json:"telemetry"`
 	Skipped      []string     `json:"skipped"`
 }
 
 func (r Result) Summary() string {
-	return fmt.Sprintf("target=%s components=%d leases=%d sessions=%d events=%d skipped=%s",
-		r.Target, r.Components.Rows, r.Leases.Rows, r.Sessions.Rows, r.Events.Rows,
+	return fmt.Sprintf("target=%s components=%d leases=%d sessions=%d events=%d telemetry=%d skipped=%s",
+		r.Target, r.Components.Rows, r.Leases.Rows, r.Sessions.Rows, r.Events.Rows, r.Telemetry.Rows,
 		strings.Join(r.Skipped, ","))
 }
 
@@ -104,6 +105,7 @@ func CollectOnce(ctx context.Context, opts Options) (Result, error) {
 	if err != nil {
 		return res, fmt.Errorf("collect-dash/leases: %w", err)
 	}
+	legacyLeaseRows := append([]bridgedb.DashLease(nil), leases...)
 	leaseSources := LeaseSources(opts.ColabLeasePath, opts.KaggleLeasePath, opts.ModelScopeLeasePath, opts.ModelScopeAILeasePath)
 	colabPresent, err := LeaseSourcesPresent(leaseSources)
 	if err != nil {
@@ -117,13 +119,25 @@ func CollectOnce(ctx context.Context, opts Options) (Result, error) {
 	if !leasesPresent {
 		res.Skipped = append(res.Skipped, "leases:"+opts.LeasesPath)
 	}
+	allLeaseSourcesPresent := true
 	for i, src := range leaseSources {
 		if _, err := os.Stat(src.Path); errors.Is(err, os.ErrNotExist) {
 			res.Skipped = append(res.Skipped, leaseSourceLabel(i)+":"+src.Path)
+			allLeaseSourcesPresent = false
 		}
 	}
+	leasesComplete := leasesPresent && colabPresent && allLeaseSourcesPresent
 	leasesPresent = leasesPresent || colabPresent
 
+	var telemetry *bridgedb.SchedTelemetryInput
+	if leasesPresent {
+		telLeases := legacyLeaseRows
+		if colabPresent {
+			telLeases = append(telLeases, rawColabTelemetryLeases(leaseSources, nowMS, legacyLeaseRows)...)
+		}
+		t := buildSchedTelemetry(telLeases, nowMS, leasesComplete)
+		telemetry = &t
+	}
 	events, sessionsPresent, err := ReadSessionlog(opts.SessionsPath)
 	if err != nil {
 		return res, fmt.Errorf("collect-dash/sessions: %w", err)
@@ -148,6 +162,7 @@ func CollectOnce(ctx context.Context, opts Options) (Result, error) {
 			LeasesPresent: leasesPresent, Leases: leases,
 			SessionsPresent: sessionsPresent, Sessions: sessions,
 			EventsPresent: sessionsPresent, Events: eventInputs,
+			TelemetryPresent: telemetry != nil, Telemetry: telemetry,
 			Supply: &supply,
 		}
 		out, err := stateowner.NewClient(socket).CollectDash(ctx, snap)
@@ -165,6 +180,9 @@ func CollectOnce(ctx context.Context, opts Options) (Result, error) {
 		if sessionsPresent {
 			res.Sessions = DomainResult{Present: true, Rows: len(sessions), Observation: out.Sessions}
 			res.Events = DomainResult{Present: true, Rows: len(eventInputs), Observation: out.Events}
+		}
+		if out.Telemetry != nil {
+			res.Telemetry = DomainResult{Present: true, Rows: out.Telemetry.LeaseLifecycleRows + out.Telemetry.ReplenishRows}
 		}
 		if out.SupplyError != "" {
 			res.Skipped = append(res.Skipped, "supply:"+out.SupplyError)
@@ -199,6 +217,13 @@ func CollectOnce(ctx context.Context, opts Options) (Result, error) {
 			return res, fmt.Errorf("collect-dash/leases: %w", err)
 		}
 		res.Leases = DomainResult{Present: true, Rows: len(leases), Observation: &obs}
+	}
+	if telemetry != nil {
+		sync, err := store.SyncSchedTelemetry(ctx, *telemetry, nowMS)
+		if err != nil {
+			return res, fmt.Errorf("collect-dash/telemetry: %w", err)
+		}
+		res.Telemetry = DomainResult{Present: true, Rows: sync.LeaseLifecycleRows + sync.ReplenishRows}
 	}
 	if sessionsPresent {
 		sobs, err := store.SyncDashSessions(ctx, sessions, nowMS)
@@ -488,13 +513,26 @@ func AppendColabLeases(sources []sched.LeaseSource, now int64, out *[]bridgedb.D
 		if updated == 0 {
 			updated = now / 1000
 		}
-		*out = append(*out, bridgedb.DashLease{
+		row := bridgedb.DashLease{
 			LeaseID: id, Kind: kind, Source: source, Backend: cl.Backend,
 			Account: cl.Account, Provider: kind, Role: role, State: state,
 			Generation: cl.Generation, RequestedAt: cl.Started, ActiveAt: cl.Started,
 			ExpiresAt: cl.ExpiresAt, HeartbeatAt: cl.Updated, UpdatedAt: updated,
 			RelayGroup: cl.Relay, Endpoint: cl.Endpoint, MetadataJSON: string(meta),
-		})
+		}
+		if state == "draining" {
+			row.DrainingAt = cl.DrainingSince
+			if row.DrainingAt <= 0 {
+				row.DrainingAt = updated
+			}
+		}
+		if state == "lost" {
+			row.LostAt = updated
+		}
+		if state == "stopped" {
+			row.StoppedAt = updated
+		}
+		*out = append(*out, row)
 	}
 	return nil
 }

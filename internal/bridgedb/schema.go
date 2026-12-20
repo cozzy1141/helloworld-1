@@ -934,6 +934,68 @@ CREATE INDEX idx_supply_alerts_state ON supply_alerts(state, last_seen_at_ms);
 CREATE INDEX idx_supply_alerts_rule ON supply_alerts(rule, object, opened_at_ms);
 `
 
+// schemaV10 is the scheduler phase-0 telemetry ledger: lease lifecycle
+// (alive/dead, censoring reasons) and end-to-end replenish observations
+// (drain/death trigger to replacement ready, including right-censored rows).
+// Additive only; legacy leases/lease_transitions stay unchanged.
+const schedTelemetrySchemaVersion = 10
+const schemaV10 = `
+CREATE TABLE sched_lease_lifecycle (
+	lease_id TEXT PRIMARY KEY,
+	kind TEXT NOT NULL CHECK (kind IN ('colab','kaggle','modelscope','leased','resident')),
+	source TEXT NOT NULL CHECK (source IN ('bridge','colab-lab','kaggle','modelscope','external')),
+	backend TEXT NOT NULL DEFAULT '',
+	role TEXT NOT NULL DEFAULT '',
+	state TEXT NOT NULL DEFAULT '',
+	life_state TEXT NOT NULL CHECK (life_state IN ('alive','dead')),
+	born_at_ms INTEGER NOT NULL CHECK (born_at_ms > 0),
+	first_seen_at_ms INTEGER NOT NULL CHECK (first_seen_at_ms > 0),
+	last_seen_at_ms INTEGER NOT NULL CHECK (last_seen_at_ms > 0),
+	died_at_ms INTEGER NOT NULL DEFAULT 0,
+	death_reason TEXT NOT NULL DEFAULT '',
+	censored INTEGER NOT NULL CHECK (censored IN (0,1)),
+	censor_reason TEXT NOT NULL DEFAULT '',
+	generation INTEGER NOT NULL DEFAULT 0,
+	CHECK (length(lease_id) BETWEEN 1 AND 256),
+	CHECK (length(backend) <= 256),
+	CHECK (length(role) <= 64),
+	CHECK (length(state) <= 64),
+	CHECK (length(death_reason) <= 1024),
+	CHECK (length(censor_reason) <= 1024),
+	CHECK (died_at_ms >= 0),
+	CHECK (life_state <> 'alive' OR (died_at_ms = 0 AND censored = 1 AND length(censor_reason) > 0)),
+	CHECK (life_state <> 'dead' OR (died_at_ms > 0 AND censored = 0))
+);
+CREATE INDEX idx_sched_lease_lifecycle_state ON sched_lease_lifecycle(life_state, last_seen_at_ms DESC);
+CREATE INDEX idx_sched_lease_lifecycle_kind ON sched_lease_lifecycle(kind, backend, lease_id);
+
+CREATE TABLE sched_replenish_observations (
+	observation_key TEXT PRIMARY KEY,
+	kind TEXT NOT NULL CHECK (kind IN ('colab','kaggle','modelscope','leased','resident')),
+	source TEXT NOT NULL CHECK (source IN ('bridge','colab-lab','kaggle','modelscope','external')),
+	lease_id TEXT NOT NULL DEFAULT '',
+	trigger_kind TEXT NOT NULL CHECK (trigger_kind IN ('drain','death')),
+	trigger_at_ms INTEGER NOT NULL CHECK (trigger_at_ms > 0),
+	ready_at_ms INTEGER NOT NULL DEFAULT 0,
+	duration_ms INTEGER CHECK (duration_ms IS NULL OR duration_ms >= 0),
+	status TEXT NOT NULL CHECK (status IN ('completed','in_progress','censored')),
+	censor_reason TEXT NOT NULL DEFAULT '',
+	replacement_lease_id TEXT NOT NULL DEFAULT '',
+	first_seen_at_ms INTEGER NOT NULL CHECK (first_seen_at_ms > 0),
+	last_seen_at_ms INTEGER NOT NULL CHECK (last_seen_at_ms > 0),
+	updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms > 0),
+	CHECK (length(observation_key) BETWEEN 1 AND 256),
+	CHECK (length(lease_id) <= 256),
+	CHECK (length(replacement_lease_id) <= 256),
+	CHECK (length(censor_reason) <= 1024),
+	CHECK (ready_at_ms >= 0),
+	CHECK (status <> 'completed' OR (ready_at_ms > 0 AND duration_ms IS NOT NULL AND duration_ms >= 0)),
+	CHECK (status = 'completed' OR duration_ms IS NULL)
+);
+CREATE INDEX idx_sched_replenish_status ON sched_replenish_observations(status, updated_at_ms DESC);
+CREATE INDEX idx_sched_replenish_trigger ON sched_replenish_observations(trigger_kind, kind, trigger_at_ms DESC);
+`
+
 var migrations = []migration{
 	{Version: 1, Name: "initial_unified_schema", SQL: schemaV1},
 	{Version: 2, Name: "cross_executor_mailbox_v1", SQL: schemaV2},
@@ -944,6 +1006,7 @@ var migrations = []migration{
 	{Version: 7, Name: "lane_ledger_evaluations", SQL: schemaV7},
 	{Version: laneAuthoritySchemaVersion, Name: "lane_queue_authority", SQL: schemaV8},
 	{Version: supplyWatermarkSchemaVersion, Name: "pool_supply_watermark", SQL: schemaV9},
+	{Version: schedTelemetrySchemaVersion, Name: "sched_telemetry_policy", SQL: schemaV10},
 }
 
 const schemaMigrationsSQL = `
