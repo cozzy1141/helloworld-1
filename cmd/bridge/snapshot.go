@@ -23,6 +23,7 @@ func cmdSnapshot(args []string) {
 	stateDir := fs.String("state-dir", def.StateDir, "锁文件所在状态目录（默认 BRIDGE_STATE_DIR 或 ~/.local/state/bridge）")
 	transcripts := fs.String("transcripts", def.TranscriptsPath, "转录目录（默认 CODEG_ACP_TRANSCRIPTS 或 ~/.local/share/codeg/acp-transcripts）")
 	inbox := fs.String("inbox", "", "lane inbox 目录（默认 <state-dir>/lane-inbox）")
+	bridgeDB := fs.String("bridge-db", def.BridgeDBPath, "统一 DB 路径（只读读取 schema v9 pool_watermark；缺失=no_data 不是错误）")
 	out := fs.String("out", "", "写入文件（0600，原子替换；空=stdout）")
 	fs.Parse(args)
 	if fs.NArg() > 0 {
@@ -35,6 +36,7 @@ func cmdSnapshot(args []string) {
 	cfg.MeminfoPath = *meminfo
 	cfg.StateDir = *stateDir
 	cfg.TranscriptsPath = *transcripts
+	cfg.BridgeDBPath = *bridgeDB
 	if *inbox != "" {
 		cfg.InboxPath = *inbox
 	} else {
@@ -110,6 +112,15 @@ func printSnapshotText(snap keepersnap.Snapshot) {
 	fmt.Printf("transcripts_bytes: %d\n", snap.Transcripts.Bytes)
 	fmt.Printf("transcripts_mtime: %d\n", snap.Transcripts.Mtime)
 	fmt.Printf("inbox_max_seq: %d\n", snap.Inbox.MaxSeq)
+	fmt.Printf("supply_status: %s\n", snap.Supply.Status)
+	for _, p := range snap.Supply.Pools {
+		agents := "-"
+		if p.RelayAgents != nil {
+			agents = fmt.Sprintf("%d", *p.RelayAgents)
+		}
+		fmt.Printf("supply[%s]: status=%s relay_agents=%s\n", p.Pool, p.Status, agents)
+	}
+	fmt.Printf("supply_open_alerts: %d\n", len(snap.Supply.OpenAlerts))
 	fmt.Printf("errors: %d\n", len(snap.Errors))
 	for _, e := range snap.Errors {
 		fmt.Printf("  - %s\n", e)
