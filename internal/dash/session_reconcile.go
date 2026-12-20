@@ -681,9 +681,6 @@ func buildSessionReconciliation(reg *SessionRegistry, registryErr string, relay 
 		Sources:   make([]ReconcileSource, 0, 3),
 		Checks:    make([]ReconcileCheck, 0, 3),
 	}
-	if now > 0 {
-		rc.AgeS = dataSourceAge(now, now)
-	}
 	registry := ReconcileSource{
 		Key:    "session_registry",
 		Label:  labelForReconcileKey("session_registry"),
@@ -827,5 +824,33 @@ func buildSessionReconciliation(reg *SessionRegistry, registryErr string, relay 
 	default:
 		rc.Summary = "计数检查通过（不代表身份一致）"
 	}
+	// 聚合年龄取有数字源里最旧（最差）的一个：新鲜源不得掩盖过期源；
+	// 任一有数源年龄未知则整体未知，不用 now 伪造 0 岁；没有数字则省略。
+	rc.AgeS = aggregateReconcileAge(rc.Sources)
 	return rc
+}
+
+// aggregateReconcileAge 汇总各源数字的新鲜度：只考虑带 count 的源，
+// 返回最大年龄（最旧）；任一有数源缺 age_s 时返回 nil（未知）。
+func aggregateReconcileAge(sources []ReconcileSource) *int64 {
+	var oldest *int64
+	haveNumber, unknown := false, false
+	for i := range sources {
+		if sources[i].Count == nil {
+			continue
+		}
+		haveNumber = true
+		if sources[i].AgeS == nil {
+			unknown = true
+			continue
+		}
+		if oldest == nil || *sources[i].AgeS > *oldest {
+			v := *sources[i].AgeS
+			oldest = &v
+		}
+	}
+	if !haveNumber || unknown {
+		return nil
+	}
+	return oldest
 }

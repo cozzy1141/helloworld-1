@@ -620,3 +620,40 @@ func TestRefreshRegistryPoolAttributionFromConfiguredBackends(t *testing.T) {
 		}
 	}
 }
+
+// 聚合 age 必须反映最旧的有数源；不能用 now 伪造成 0，也不能让新鲜源
+// 掩盖过期源。任一有数源年龄未知时整体年龄未知（省略）。
+func TestSessionReconciliationAggregateAgeUsesOldestSource(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	ptr := func(v int64) *int64 { return &v }
+	reg := &SessionRegistry{
+		Known: true, Live: 1, EventLive: 1,
+		LiveByPool: map[string]int64{OverviewPoolColab: 1},
+		UpdatedAt:  now.Unix() - 10, AgeS: ptr(10),
+	}
+	relay := &RelayState{
+		Reported: true, Updated: now.Unix() - 120, Stale: true,
+		Groups: []RelayGroup{{ID: "18881", Agents: 1}},
+	}
+	codeg := &CodegConnections{
+		Known: true, Status: DataSourceStatusOK, Count: ptr(1),
+		UpdatedAt: now.Unix() - 5, AgeS: ptr(5),
+	}
+	rc := buildSessionReconciliation(reg, "", relay, codeg, now.Unix())
+	if rc.AgeS == nil || *rc.AgeS != 120 {
+		t.Fatalf("聚合 age 应取最旧源 120s，得到 %+v", rc.AgeS)
+	}
+
+	// 有数但年龄未知的源不能被当作新鲜。
+	codeg.AgeS = nil
+	rc = buildSessionReconciliation(reg, "", relay, codeg, now.Unix())
+	if rc.AgeS != nil {
+		t.Fatalf("任一有数源年龄未知时聚合年龄必须未知，得到 %d", *rc.AgeS)
+	}
+
+	// 没有任何数字（全部缺源）时不得输出 0 岁。
+	rc = buildSessionReconciliation(nil, "", nil, nil, now.Unix())
+	if rc.AgeS != nil {
+		t.Fatalf("无任何数字时聚合年龄必须省略，得到 %d", *rc.AgeS)
+	}
+}
