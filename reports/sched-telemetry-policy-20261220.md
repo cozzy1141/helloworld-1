@@ -1,7 +1,9 @@
 # SCHED-TELEMETRY-POLICY 结算（2026-12-20）
 
 分支：`fix/sched-telemetry-policy-20261220`（基于 beta `4ac4ec7bcb476edab768b8ad571af33a31c6d1c4`）
-状态：已结算待合（未合并；不写 done）。
+标记：`SCHED-TELEMETRY-POLICY-DONE`
+
+状态：已结算待合（分支已推并自核远端头；等待合入 beta，未声明已合并）。
 
 ## 变更
 
