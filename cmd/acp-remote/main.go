@@ -2051,12 +2051,13 @@ type acpRunner struct {
 	credSpawnRefused bool // do not downgrade after an executor credential rejection
 	// 派发能力票的仓绑定探测（见 cred_repo_probe.go）：adapter spawn 后对
 	// 目标仓 info/refs 做一次真实探测，失败按结构化 blocked 终局。
-	credRepoProbeMu      sync.Mutex
-	credRepoProbeTarget  *credRepoProbeTarget
-	credRepoProbeDone    string
-	credRepoProbeFailure *credRepoProbeFailure
-	credRepoProbeRetries int
-	repoProbeFn          credRepoProbeFunc
+	credRepoProbeMu       sync.Mutex
+	credRepoProbeTarget   *credRepoProbeTarget
+	credRepoProbeDone     string
+	credRepoProbeFailure  *credRepoProbeFailure
+	credRepoProbeRetries  int
+	credRepoProbeDeadline time.Time
+	repoProbeFn           credRepoProbeFunc
 	// attemptCancel cancels only the current session attempt (transient probe
 	// retry must not poison r.ctx for the replacement lease).
 	attemptCancelMu sync.Mutex
@@ -3728,6 +3729,10 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 						if i+1 < len(targets) {
 							next = i + 1
 						}
+						// The aborted attempt has no live adapter; stop its
+						// cold-start clock while the probe backoff sleeps, and
+						// let the next candidate arm a fresh budget.
+						r.cold.disarmForRetry()
 						r.logf("CRED-DISPATCH-PROBE-SWITCH trace=%s from_backend=%s to_backend=%s from_lease=%s repo=%s class=%s attempt=%d/%d wait=%s status=%d",
 							r.cfg.trace, b.Name, targets[next].Backend.Name, target.Lease.ID, pf.Repo, pf.FailureClass,
 							attempt, maxAttempts, wait.Round(time.Millisecond), pf.StatusCode)
@@ -3766,6 +3771,7 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 					if i+1 < len(targets) {
 						next = i + 1
 					}
+					r.cold.disarmForRetry()
 					r.logf("CRED-DISPATCH-PROBE-SWITCH trace=%s from_backend=%s to_backend=%s from_lease=%s repo=%s class=%s attempt=%d/%d wait=%s status=%d",
 						r.cfg.trace, b.Name, targets[next].Backend.Name, target.Lease.ID, pf.Repo, pf.FailureClass,
 						attempt, maxAttempts, wait.Round(time.Millisecond), pf.StatusCode)

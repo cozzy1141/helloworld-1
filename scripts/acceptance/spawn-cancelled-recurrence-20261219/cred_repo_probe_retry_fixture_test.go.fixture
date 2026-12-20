@@ -327,7 +327,7 @@ func TestAcceptanceSpawnCancelledRecurrenceTransientProbeRetries(t *testing.T) {
 	for _, want := range []string{
 		"CRED-DISPATCH-PROBE-RETRY",
 		"CRED-DISPATCH-PROBE-SWITCH",
-		"attempt=2/4",
+		"attempt=2/32",
 		"CRED-DISPATCH-PROBE trace=trace-acc-probe",
 		"ok=true status=200",
 	} {
@@ -352,9 +352,10 @@ func TestAcceptanceSpawnCancelledRecurrenceTransientProbeRetries(t *testing.T) {
 // F2P 2: persistent transient probe failure is bounded (no infinite retry) and
 // surfaces structured blocked, never forwarding session/new to any lease.
 func TestAcceptanceSpawnCancelledRecurrenceRetryBounded(t *testing.T) {
-	fx := newAccSpawnProbeFixture(t, 2, "1", func(n int) (int, string) {
+	fx := newAccSpawnProbeFixture(t, 2, "3", func(n int) (int, string) {
 		return http.StatusBadGateway, `{"code":"upstream-error","hint":"still unreachable"}`
 	})
+	t.Setenv("BRIDGE_REPO_PROBE_RETRY_ATTEMPTS", "2")
 	done, code, fatal := fx.start(t)
 	fx.sendSetup(t)
 	select {
@@ -370,7 +371,7 @@ func TestAcceptanceSpawnCancelledRecurrenceRetryBounded(t *testing.T) {
 		t.Fatalf("want blocked failure after retry budget, code=%d fatal=%q", *code, *fatal)
 	}
 	if got := fx.probeCount(); got != 2 {
-		t.Fatalf("leaseRetries=1 must bound total probes to 2, got %d logs=%s",
+		t.Fatalf("BRIDGE_REPO_PROBE_RETRY_ATTEMPTS=2 must bound total probes to 2, got %d logs=%s",
 			got, strings.Join(fx.logs.snapshot(), "\n"))
 	}
 	logs := strings.Join(fx.logs.snapshot(), "\n")
