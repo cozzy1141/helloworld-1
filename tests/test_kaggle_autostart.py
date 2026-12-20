@@ -276,3 +276,58 @@ def test_guard_cli_runs_without_spawning_on_healthy_fixture(tmp_path):
         ]
     )
     assert rc == 0
+
+
+def test_run_loop_repeats_until_iterations_and_sleeps_between_only():
+    rcs = iter([0, 1, 2])
+    runs: list[int] = []
+    sleeps: list[float] = []
+
+    def run() -> int:
+        rc = next(rcs)
+        runs.append(rc)
+        return rc
+
+    rc = ka.run_loop(run=run, sleep=sleeps.append, interval_s=60, iterations=3)
+
+    assert rc == 2
+    assert runs == [0, 1, 2]
+    assert sleeps == [60.0, 60.0], "最后一轮后不再 sleep"
+
+
+def test_main_loop_mode_delegates_without_touching_stagger(tmp_path, monkeypatch):
+    seen: dict = {}
+
+    def fake_loop(**kwargs):
+        seen.update(kwargs)
+        return 7
+
+    monkeypatch.setattr(ka, "run_loop", fake_loop)
+    monkeypatch.delenv("KAGGLE_STAGGER", raising=False)
+    rc = ka.main(
+        [
+            "--loop",
+            "--loop-iterations",
+            "1",
+            "--state-dir",
+            str(tmp_path / "state"),
+            "--lease-file",
+            str(tmp_path / "kaggle-lease.json"),
+            "--dry-run",
+        ]
+    )
+
+    assert rc == 7
+    assert seen["iterations"] == 1
+    assert callable(seen["run"])
+    assert "KAGGLE_STAGGER" not in os.environ
+
+
+def test_entrypoint_wires_container_kaggle_autostart_loop():
+    text = (ROOT / "docker" / "entrypoint.sh").read_text(encoding="utf-8")
+    assert "kaggle-autostart --loop" in text
+    assert "COLAB_LAB_KAGGLE_AUTOSTART" in text
+    assert "kaggle-autostart.lock" not in text  # 锁在 Python loop 里，不在 shell 重复实现
+    # 接线不得顺手关闭/修改错峰参数。
+    assert "KAGGLE_STAGGER" not in text
+    assert "KAGGLE_PUSH" not in text
