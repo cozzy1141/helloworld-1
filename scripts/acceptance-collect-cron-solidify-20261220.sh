@@ -32,8 +32,15 @@ mkdir -p "$fixture" "$home"
 echo
 echo "== 1. cron installer idempotence =="
 cron_dir="$work/etc/cron.d"
+dry_cron_dir="$work/dry/etc/cron.d"
 cron_log="$work/state/collect-dash.cron.log"
 installer="$repo/deploy/collect-dash-cron/install.sh"
+bash "$installer" --enable --dry-run --cron-dir "$dry_cron_dir" --log "$cron_log" >"$work/install-dry.out"
+echo "dry_run_rc=0"
+grep -q '^\[dry-run\] would create:' "$work/install-dry.out"
+[ ! -e "$dry_cron_dir" ] || { echo "FAIL: --dry-run created $dry_cron_dir" >&2; exit 1; }
+[ ! -e "$cron_log" ] || { echo "FAIL: --dry-run created $cron_log" >&2; exit 1; }
+echo "dry_run_output=$(tr '\n' '|' <"$work/install-dry.out")"
 for pass in 1 2; do
   bash "$installer" --enable --cron-dir "$cron_dir" --log "$cron_log" >"$work/install-$pass.out"
   echo "\$ bash deploy/collect-dash-cron/install.sh --enable --cron-dir $cron_dir --log $cron_log  # pass $pass"
@@ -54,7 +61,21 @@ case "$cron_cmd" in
 esac
 bash "$installer" --disable --cron-dir "$cron_dir" --log "$cron_log" >/dev/null
 [ ! -e "$cron_dir/bridge-collect-dash" ] || { echo "FAIL: --disable left the managed file" >&2; exit 1; }
-echo "PASS: installer is idempotent and --disable removes only the managed file"
+
+tmp_crontab="$work/tmp-crontab"
+for pass in 1 2; do
+  bash "$installer" --enable --cron-file "$tmp_crontab" --log "$cron_log" >"$work/file-install-$pass.out"
+  file_sum="$(sha256sum "$tmp_crontab" | cut -d' ' -f1)"
+  echo "temp_crontab_pass=$pass sha256=$file_sum"
+done
+file_lines="$(grep -cE '^[[:space:]]*[^#[:space:]][^=]*collect-dash -once' "$tmp_crontab")"
+[ "$file_lines" = 1 ] || { echo "FAIL: temp crontab has $file_lines schedule lines" >&2; exit 1; }
+bash "$installer" --enable --dry-run --cron-file "$tmp_crontab" --log "$cron_log" >"$work/file-dry.out"
+grep -q '^\[dry-run\] would unchanged:' "$work/file-dry.out"
+bash "$installer" --uninstall --cron-file "$tmp_crontab" --log "$cron_log" >/dev/null
+[ ! -e "$tmp_crontab" ] || { echo "FAIL: --uninstall left temp crontab" >&2; exit 1; }
+echo "temp_crontab_schedule_lines=$file_lines uninstall_rc=0"
+echo "PASS: installer is idempotent, dry-run is write-free, and --disable/--uninstall removes only the managed target"
 
 echo
 echo "== 2. collect-dash reads CN + AI ModelScope leases =="
