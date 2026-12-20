@@ -2133,6 +2133,9 @@ type acpRunner struct {
 	// requeueWanted 由 runTargets 在「所有远端都没绑定成功」时置位：
 	// 延迟绑定模式下这意味着会话还没在任何租约上跑过，可以回到排队态。
 	requeueWanted bool
+	// transientDeadline 是瞬时后端失败（503 busy 等）退避重试的预算终点；
+	// 首次命中瞬时失败时按 waitBudget 初始化（0 预算表示不限）。
+	transientDeadline time.Time
 	// writeMu 串行化我们自己写给 codeg 的应答（排队期本地握手），
 	// 避免与 pump 的输出交错成半行。
 	writeMu          sync.Mutex
@@ -3001,6 +3004,7 @@ const (
 	stepExit                       // 直接退出（本地回退已跑完或会话已退出）
 	stepFatal                      // 致命：end 任务记录已写，返回 fatal 文案
 	stepMigrate                    // 租约死亡：跨租约迁移（见 migrate.go）
+	stepRetry                      // 瞬时失败：退避后重试同一/全部候选
 )
 
 // stepResult 是 handleStepError / handleSessionResult 的返回值。
@@ -3141,6 +3145,9 @@ func (r *acpRunner) handleStepError(target preflight.Target, err error, errCode 
 	if stage == "" {
 		stage = "spawn"
 	}
+	if isTransientSpawnError(err) {
+		return r.handleTransientSpawnFailure(target, err, errCode, stage, i, ntargets, spec)
+	}
 	if !spec.adapterStep {
 		r.mgr.NoteRemoteFailureFor(migrationTargetName(target), targetInstanceID(target), err.Error())
 	}
@@ -3240,6 +3247,44 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 	if len(targets) == 0 {
 		return r.noTargets(rejected)
 	}
+	// 短时瞬时熔断：有健康候选就跳过瞬时失败后端；全部都被熔断时
+	// 不 fatal、不 burn，退避后按原候选列表重试（单候选 503 busy 的
+	// 路径）。延迟绑定模式交回排队预算等待。
+	{
+		now := time.Now()
+		keptSpawn, skippedSpawn := filterSpawnBreakerTargets(targets, now)
+		for _, sk := range skippedSpawn {
+			r.logf("SPAWN-BREAKER-SKIP trace=%s %s", r.cfg.trace, sk)
+			if rejected == "" {
+				rejected = sk
+			} else {
+				rejected += "; " + sk
+			}
+		}
+		if len(skippedSpawn) > 0 {
+			if len(keptSpawn) > 0 {
+				targets = keptSpawn
+			} else {
+				backend := targets[0].Backend.Name
+				failures := 1
+				if e, ok := spawnBreakerOpen(backend, now); ok {
+					failures = e.Failures
+				}
+				wait := spawnRetryBackoff(failures)
+				r.decisionf("spawn", "queue", "spawn_breaker_open", "backend=%s reason=transient_backoff failures=%d wait=%s", backend, failures, wait)
+				r.endAttempt(1, rejected, "spawn_breaker_open")
+				if !r.waitSpawnBackoff(wait, "spawn", "spawn_breaker_open", backend, errors.New(rejected)) {
+					if r.deferHandshakeOn() {
+						r.requeueWanted = true
+						return 1, rejected
+					}
+					s := r.transientRetryExhausted("spawn", "spawn_breaker_open", backend, errors.New(rejected))
+					return s.code, s.fatal
+				}
+				// 退避后忽略熔断重试原列表（没有其它候选可换，不能把候选烧掉）。
+			}
+		}
+	}
 	// ROOTFIX-L3FIX2：无论从哪条路退出（绑定成功/失败/换端/本地回退/取消/
 	// 致命），都不把池内在途预留丢给 60s TTL 兜底。
 	defer r.inflight.releaseAll()
@@ -3324,6 +3369,14 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 					targets = append(targets, alt)
 				}
 				if s := r.handleStepError(target, err, "artifact_failed", i, len(targets), artifactStep); s.action != stepNext {
+					if s.action == stepRetry {
+						if i == len(targets)-1 {
+							i = -1
+						} else {
+							i--
+						}
+						continue
+					}
 					return s.code, s.fatal
 				}
 				continue
@@ -3334,6 +3387,14 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 			if err := ensureAgentConfig(ctx, c, f.configDir, f.configManifest,
 				target.Health, r.pathRules(), r.cfg.trace); err != nil {
 				if s := r.handleStepError(target, err, "agent_config_invalid", i, len(targets), configStep); s.action != stepNext {
+					if s.action == stepRetry {
+						if i == len(targets)-1 {
+							i = -1
+						} else {
+							i--
+						}
+						continue
+					}
 					return s.code, s.fatal
 				}
 				continue
@@ -3344,6 +3405,14 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 			if err := runAgentProbe(ctx, c, f.adapter, drv.Probe,
 				target.Health, r.pathRules(), r.cfg.trace); err != nil {
 				if s := r.handleStepError(target, err, "agent_probe_failed", i, len(targets), probeStep); s.action != stepNext {
+					if s.action == stepRetry {
+						if i == len(targets)-1 {
+							i = -1
+						} else {
+							i--
+						}
+						continue
+					}
 					return s.code, s.fatal
 				}
 				continue
@@ -3357,6 +3426,14 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 				fmt.Fprintf(os.Stderr, "[acp-remote] MCP-TUNNEL-FAIL trace=%s %v\n", r.cfg.trace, err)
 				terr := fmt.Errorf("mcp tunnel prepare failed: %w", err)
 				if s := r.handleStepError(target, terr, "mcp_tunnel_failed", i, len(targets), mcpTunnelStep); s.action != stepNext {
+					if s.action == stepRetry {
+						if i == len(targets)-1 {
+							i = -1
+						} else {
+							i--
+						}
+						continue
+					}
 					return s.code, s.fatal
 				}
 				continue
@@ -3370,6 +3447,14 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 				errCode = "workspace_unreadable"
 			}
 			if s := r.handleStepError(target, err, errCode, i, len(targets), pushStep); s.action != stepNext {
+				if s.action == stepRetry {
+					if i == len(targets)-1 {
+						i = -1
+					} else {
+						i--
+					}
+					continue
+				}
 				return s.code, s.fatal
 			}
 			continue
@@ -3389,6 +3474,14 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 				continue
 			}
 			if s := r.handleStepError(target, err, "sync_failed", i, len(targets), pushStep); s.action != stepNext {
+				if s.action == stepRetry {
+					if i == len(targets)-1 {
+						i = -1
+					} else {
+						i--
+					}
+					continue
+				}
 				return s.code, s.fatal
 			}
 			continue
@@ -3403,6 +3496,14 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		if piCredErr != nil {
 			r.revokeDispatchCred("pi-cred-ref-failed", false)
 			if s := r.handleStepError(target, piCredErr, "pi_cred_ref_failed", i, len(targets), credRefreshStep); s.action != stepNext {
+				if s.action == stepRetry {
+					if i == len(targets)-1 {
+						i = -1
+					} else {
+						i--
+					}
+					continue
+				}
 				return s.code, s.fatal
 			}
 			continue
@@ -3415,6 +3516,14 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		if errCode, err := r.refreshBeforeDispatch(ctx, c, &target); err != nil {
 			r.revokeDispatchCred("cred-refresh-failed", false)
 			if s := r.handleStepError(target, err, errCode, i, len(targets), credRefreshStep); s.action != stepNext {
+				if s.action == stepRetry {
+					if i == len(targets)-1 {
+						i = -1
+					} else {
+						i--
+					}
+					continue
+				}
 				return s.code, s.fatal
 			}
 			continue
@@ -3435,6 +3544,14 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 			// 同上：lane-stale/lease-token 问题是租约局部的，先换租约；
 			// broker 全局故障则逐条试完后显式终局，不静默 EOF 成空壳 cancelled。
 			if s := r.handleStepError(target, cerr, "capability_unavailable", i, len(targets), capabilityStep); s.action != stepNext {
+				if s.action == stepRetry {
+					if i == len(targets)-1 {
+						i = -1
+					} else {
+						i--
+					}
+					continue
+				}
 				return s.code, s.fatal
 			}
 			continue
@@ -3444,11 +3561,23 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		if err != nil {
 			r.revokeDispatchCred("env-upload-failed", false)
 			if s := r.handleStepError(target, err, "env_upload_failed", i, len(targets), argvStep); s.action != stepNext {
+				if s.action == stepRetry {
+					if i == len(targets)-1 {
+						i = -1
+					} else {
+						i--
+					}
+					continue
+				}
 				return s.code, s.fatal
 			}
 			continue
 		}
 
+		// 所有前置步骤（含 MCP 隧道）成功：清除该后端的短时瞬时熔断，
+		// 并重置本轮退避预算，避免成功恢复的候选在下次 spawn 被误跳过。
+		clearSpawnBreaker(b.Name)
+		r.transientDeadline = time.Time{}
 		var res sessionclient.Result
 		if r.deferHandshakeOn() {
 			// 任务记录的落点：延迟绑定没有「启动时的 targets[0]」，绑定到哪
