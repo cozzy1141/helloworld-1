@@ -456,14 +456,19 @@ func (l *AdmissionLedger) calibrateFields(usage LocalUsage, s LedgerSnapshot, no
 		"event", "sched_admission_calibrate",
 		"source", "proc", "source_status", sourceStatus, "source_err", sourceErr,
 		"scan_filter", usage.ScanFilter,
-		"adapters", s.Adapters, "shims", s.Shims,
-		"plateau_adapters", s.PlateauN,
+		"adapters", s.Adapters + s.Shims, "node_adapters", s.Adapters,
+		"shims", s.Shims, "plateau_adapters", s.PlateauN,
 		"ledger_mb", s.TotalMB, "shim_mb", s.ShimMB, "sample_failures", l.fallback,
 		"sample_err", l.sampleErr,
 		"mem_avail_mb", usage.MemAvailMB, "mem_status", memStatus, "mem_err", memErr,
 		"interval_s", int(l.Policy.calibrateEvery().Seconds()), "at", now.Unix(),
 	}
 }
+
+// calibrateLedgerBucketMB 把实测 RSS 的微小抖动归到同一档：校准日志只在
+// 账本发生“可解释的变化”时打，而不是每轮 RSS 差几 MB 就打一条。64MB 既
+// 能吸收常驻 adapter 的正常波动，又保留 90→140MB 这类真实阶跃。
+const calibrateLedgerBucketMB int64 = 64
 
 // calibrateLogKey 是“同一状态”的判定键：只取稳定语义字段，不含
 // mem_available_mb/at 这类每轮都会变的数值，否则抑制永远不生效。
@@ -472,7 +477,7 @@ func (l *AdmissionLedger) calibrateLogKey(usage LocalUsage, s LedgerSnapshot) st
 	memStatus, memErr := memSourceStatus(usage)
 	return fmt.Sprintf("%s|%s|%s|%s|%s|%s|%d|%d|%d|%d|%d|%d",
 		sourceStatus, sourceErr, memStatus, memErr, l.sampleErr, usage.ScanFilter,
-		s.Adapters, s.Shims, s.PlateauN, s.TotalMB, s.Fallback,
+		s.Adapters, s.Shims, s.PlateauN, s.TotalMB/calibrateLedgerBucketMB, s.Fallback,
 		int(l.Policy.calibrateEvery().Seconds()))
 }
 
@@ -541,7 +546,7 @@ func (l *AdmissionLedger) Admit(req AdmitRequest, usage LocalUsage) AdmitResult 
 	}
 	res := AdmitResult{
 		Kind: req.Kind, ID: req.ID, CostMB: cost, LedgerMB: snap.TotalMB,
-		PlateauN: snap.PlateauN, Adapters: snap.Adapters,
+		PlateauN: snap.PlateauN, Adapters: snap.Adapters + snap.Shims,
 		MemAvailMB: usage.MemAvailMB, ReserveMB: req.ReserveMB,
 		GateMB: p.gateMB(),
 	}
@@ -564,7 +569,7 @@ func (l *AdmissionLedger) Admit(req AdmitRequest, usage LocalUsage) AdmitResult 
 	}
 	reason, msg, ledgerMB, plateauN, adapterN, tok, resID := l.reserveAndConsume(
 		req, snap.TotalMB, snap.PlateauN, snap.Adapters, base, cost, now)
-	res.LedgerMB, res.PlateauN, res.Adapters = ledgerMB, plateauN, adapterN
+	res.LedgerMB, res.PlateauN, res.Adapters = ledgerMB, plateauN, adapterN+snap.Shims
 	res.ProjectedMB = base - ledgerMB
 	if reason != "" {
 		res.Reason, res.Message = reason, msg
@@ -608,8 +613,11 @@ func (l *AdmissionLedger) reject(res AdmitResult, req AdmitRequest, now time.Tim
 
 // AdmissionStatus 是 sched status 的账本视图。
 type AdmissionStatus struct {
-	Enabled         bool    `json:"enabled"`
+	Enabled bool `json:"enabled"`
+	// Adapters 是全部 adapter 类进程（含 shim）；NodeAdapters 只含非 shim
+	// 的 node adapter，保留旧口径给名额/兼容消费方。
 	Adapters        int     `json:"adapters"`
+	NodeAdapters    int     `json:"node_adapters"`
 	Shims           int     `json:"shims"`
 	PlateauAdapters int     `json:"plateau_adapters"`
 	LedgerMB        int64   `json:"ledger_mb"`
@@ -641,7 +649,8 @@ func (l *AdmissionLedger) Status(usage LocalUsage, reserveMB int64, now time.Tim
 	adaptersStatus, adaptersErr := adapterSourceStatus(usage)
 	memStatus, _ := memSourceStatus(usage)
 	st := AdmissionStatus{
-		Enabled: p.IsEnabled(), Adapters: snap.Adapters + resN, Shims: snap.Shims,
+		Enabled: p.IsEnabled(), Adapters: snap.Adapters + snap.Shims + resN,
+		NodeAdapters: snap.Adapters + resN, Shims: snap.Shims,
 		PlateauAdapters: snap.PlateauN + resPlateau,
 		LedgerMB:        snap.TotalMB + resMB, ShimMB: snap.ShimMB, MemAvailMB: usage.MemAvailMB, ReserveMB: reserveMB,
 		GateMB: p.gateMB(), Tokens: l.bucketStatus(now), WakeBurst: p.wakeBurst(),

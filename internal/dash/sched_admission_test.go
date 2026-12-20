@@ -212,14 +212,17 @@ func TestCollectSchedShimOnlyIsNotZero(t *testing.T) {
 		t.Fatalf("shim 不应占 node adapter 名额: %+v", st)
 	}
 	if st.AdaptersStatus != "ok" || st.Admission.Shims != 1 ||
-		st.Admission.ShimMB != 80 || st.Admission.LedgerMB != 80 {
+		st.Admission.ShimMB != 80 || st.Admission.LedgerMB != 80 ||
+		st.Admission.Adapters != 1 || st.Admission.NodeAdapters != 0 {
 		t.Fatalf("shim-only admission 应为 ok 且非零: status=%+v admission=%+v",
 			st, st.Admission)
 	}
 	t.Logf("shim-only smoke: node_adapters=%d shims=%d plateau=%d ledger_mb=%d shim_mb=%d status=%q",
 		st.LocalAdapters, st.Admission.Shims, st.Admission.PlateauAdapters,
 		st.Admission.LedgerMB, st.Admission.ShimMB, st.AdaptersStatus)
-	if !strings.Contains(buf.String(), `"shims":1`) || !strings.Contains(buf.String(), `"shim_mb":80`) {
-		t.Fatalf("校准日志缺少 shim 字段: %s", buf.String())
+	for _, want := range []string{`"adapters":1`, `"node_adapters":0`, `"shims":1`, `"shim_mb":80`} {
+		if !strings.Contains(buf.String(), want) {
+			t.Fatalf("校准日志缺少 %s: %s", want, buf.String())
+		}
 	}
 }

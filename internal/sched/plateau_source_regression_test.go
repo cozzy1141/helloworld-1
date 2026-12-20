@@ -130,6 +130,48 @@ func TestAdmissionShimDetailCountsTowardLedger(t *testing.T) {
 		st.Shims != 1 || st.ShimMB != 80 || st.PlateauAdapters != 0 {
 		t.Fatalf("shim-only source must stay ok with non-zero ledger: %+v", st)
 	}
+	// admission 的 adapters 是“adapter 类进程总数”，shim 也是其中一种；
+	// node_adapters 保留旧口径（shim 不占 node 名额），避免两个概念再混淆。
+	if st.Adapters != 1 || st.NodeAdapters != 0 {
+		t.Fatalf("shim must count in adapter total but not node adapters: %+v", st)
+	}
+}
+
+// DASH-SCHED-ADMISSION regression: 校准日志的抑制状态必须跨进程共享，
+// 且 RSS 的小幅抖动不能每轮都触发一条完整日志；真实阶跃仍要可见。
+func TestCalibrationLogSuppressesRSSDriftWithinBucket(t *testing.T) {
+	p := DefaultPolicy().plateau()
+	now := time.Unix(1_800_000_000, 0)
+	usage := func(rss int64) LocalUsage {
+		return LocalUsage{
+			MemAvailMB: 1200,
+			ScanFilter: "全机（测试）",
+			Adapters: []AdapterProc{
+				{PID: 4242, StartTicks: 7, AgeS: 20, RSSMB: rss},
+			},
+		}
+	}
+	var buf bytes.Buffer
+	l := NewAdmissionLedger("", p)
+	l.Logger = logx.New(&buf, slog.LevelDebug)
+	fullLines := func() int {
+		return strings.Count(buf.String(), `"msg":"sched admission ledger calibrated"`)
+	}
+
+	l.Status(usage(877), 0, now)
+	// 同一 adapter、同一档位的小幅 RSS 漂移：不能再来一条完整日志。
+	l.Status(usage(880), 0, now.Add(15*time.Second))
+	if got := fullLines(); got != 1 {
+		t.Fatalf("RSS 小幅漂移应被抑制，完整日志=%d:\n%s", got, buf.String())
+	}
+	if !strings.Contains(buf.String(), `"summary":true`) {
+		t.Fatalf("抑制后应留一条计数汇总:\n%s", buf.String())
+	}
+	// 跨过 64MB 档位是真实变化，必须重新打。
+	l.Status(usage(940), 0, now.Add(30*time.Second))
+	if got := fullLines(); got != 2 {
+		t.Fatalf("RSS 阶跃应重新打日志，完整日志=%d:\n%s", got, buf.String())
+	}
 }
 
 // Aggregate adapter/shim memory without per-process detail is still missing
