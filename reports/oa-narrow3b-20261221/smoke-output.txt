@@ -1,0 +1,32 @@
+PASS 390x844 no horizontal overflow :: {"vw":390,"sw":390,"bw":390}
+PASS 390x844 error toast clears header :: {"header":{"left":16,"top":18,"right":374,"bottom":62,"w":358,"h":44},"errToast":{"left":12,"top":66,"right":378,"bottom":104,"w":366,"h":38},"overlap":null}
+PASS 390x844 drawer opens
+PASS 390x844 icon/overflow touch targets >= 44px :: []
+PASS 390x844 undo toast appears
+PASS 390x844 undo toast clears model chip :: {"toast":{"left":111.984375,"top":596,"right":278.015625,"bottom":644,"w":166.03125,"h":48},"chip":{"left":16,"top":796,"right":184,"bottom":828,"w":168,"h":32},"overlap":null}
+PASS 390x844 undo toast clears send reason :: {"toast":{"left":111.984375,"top":596,"right":278.015625,"bottom":644,"w":166.03125,"h":48},"reason":{"left":16,"top":756,"right":374,"bottom":788,"w":358,"h":32},"overlap":null}
+PASS 390x844 new-task toast appears
+PASS 390x844 new-task toast clears model chip :: {"ntToast":{"left":160.9921875,"top":609.40625,"right":229.0078125,"bottom":644,"w":68.015625,"h":34.59375},"ntChip":{"left":16,"top":796,"right":184,"bottom":828,"w":168,"h":32},"overlap":null}
+PASS 390x844 new-task toast clears send reason :: {"ntToast":{"left":160.9921875,"top":609.40625,"right":229.0078125,"bottom":644,"w":68.015625,"h":34.59375},"ntReason":{"left":16,"top":756,"right":374,"bottom":788,"w":358,"h":32},"overlap":null}
+PASS 390x844 settings sheet reachable
+PASS 390x844 model menu reachable
+PASS 390x844 global search reachable
+PASS 390x844 no horizontal overflow :: {"vw":390,"sw":390,"bw":390}
+PASS 390x844 no page/console errors :: []
+PASS 320x568 no horizontal overflow :: {"vw":320,"sw":320,"bw":320}
+PASS 320x568 error toast clears header :: {"header":{"left":16,"top":18,"right":304,"bottom":62,"w":288,"h":44},"errToast":{"left":12,"top":66,"right":308,"bottom":104,"w":296,"h":38},"overlap":null}
+PASS 320x568 drawer opens
+PASS 320x568 icon/overflow touch targets >= 44px :: []
+PASS 320x568 undo toast appears
+PASS 320x568 undo toast clears model chip :: {"toast":{"left":80,"top":314.8125,"right":240,"bottom":368,"w":160,"h":53.1875},"chip":{"left":16,"top":520,"right":184,"bottom":552,"w":168,"h":32},"overlap":null}
+PASS 320x568 undo toast clears send reason :: {"toast":{"left":80,"top":314.8125,"right":240,"bottom":368,"w":160,"h":53.1875},"reason":{"left":16,"top":480,"right":304,"bottom":512,"w":288,"h":32},"overlap":null}
+PASS 320x568 new-task toast appears
+PASS 320x568 new-task toast clears model chip :: {"ntToast":{"left":125.9921875,"top":333.40625,"right":194.0078125,"bottom":368,"w":68.015625,"h":34.59375},"ntChip":{"left":16,"top":520,"right":184,"bottom":552,"w":168,"h":32},"overlap":null}
+PASS 320x568 new-task toast clears send reason :: {"ntToast":{"left":125.9921875,"top":333.40625,"right":194.0078125,"bottom":368,"w":68.015625,"h":34.59375},"ntReason":{"left":16,"top":480,"right":304,"bottom":512,"w":288,"h":32},"overlap":null}
+PASS 320x568 settings sheet reachable
+PASS 320x568 model menu reachable
+PASS 320x568 global search reachable
+PASS 320x568 no horizontal overflow :: {"vw":320,"sw":320,"bw":320}
+PASS 320x568 no page/console errors :: []
+SMOKE PASS
+SMOKE_RC=0
