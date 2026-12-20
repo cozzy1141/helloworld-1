@@ -92,7 +92,7 @@ func cmdLaneq(args []string) {
 	deadline := fs.String("deadline", "", "enqueue: 绝对截止时间 RFC3339（优先于 -ttl）")
 	taskClass := fs.String("task-class", "", "enqueue: 任务类别（如 backtest.check/gate/post；一期透传元数据）")
 	var mergeSources csvFlag
-	fs.Var(&mergeSources, "merge-source", "enqueue: merge 源支（可重复/逗号分隔）；派发前 ls-remote 核存在，不存在则不派发并记账")
+	fs.Var(&mergeSources, "merge-source", "enqueue: merge 源支（可重复/逗号分隔）；派发前 ls-remote 核存在，不存在则不派发并记账（本地存在则判定 unpushed）")
 	mergeSourceRemote := fs.String("merge-source-remote", branchcleanup.DefaultRemote, "enqueue: merge 源支核查的 git remote")
 	mergeSourceRecord := fs.String("merge-source-record", "", "enqueue: 源支被拦时的 JSONL 记账路径")
 	state := fs.String("state", "", "list: 只看某个状态")

@@ -34,7 +34,7 @@ func TestPrecheckExistingSourceIsDispatchable(t *testing.T) {
 }
 
 func TestPrecheckMissingSourceIsBlockedAndRecorded(t *testing.T) {
-	r := &fakeRunner{t: t, steps: []fakeStep{ok("")}}
+	r := &fakeRunner{t: t, steps: []fakeStep{ok(""), step(CmdResult{ExitCode: 1})}}
 	res, err := Precheck(context.Background(), PrecheckOptions{
 		Remote: "origin", SourceBranches: []string{"fix/missing"}, Runner: r,
 	})
@@ -98,6 +98,7 @@ func TestPrecheckMixedBatchBlocksOnOneMissing(t *testing.T) {
 	r := &fakeRunner{t: t, steps: []fakeStep{
 		ok(lsLine(oidA, "refs/heads/fix/a")),
 		ok(""),
+		step(CmdResult{ExitCode: 1}),
 	}}
 	res, err := Precheck(context.Background(), PrecheckOptions{
 		Remote: "origin", SourceBranches: []string{"fix/a", "fix/b"}, Runner: r,
@@ -114,6 +115,7 @@ func TestPrecheckGitErrorOutranksMissing(t *testing.T) {
 	r := &fakeRunner{t: t, steps: []fakeStep{
 		step(CmdResult{Stderr: "fatal: auth failed", ExitCode: 128}),
 		ok(""),
+		step(CmdResult{ExitCode: 1}),
 	}}
 	res, err := Precheck(context.Background(), PrecheckOptions{
 		Remote: "origin", SourceBranches: []string{"fix/error", "fix/missing"}, Runner: r,
@@ -129,5 +131,49 @@ func TestPrecheckGitErrorOutranksMissing(t *testing.T) {
 func TestPrecheckRequiresSource(t *testing.T) {
 	if _, err := Precheck(context.Background(), PrecheckOptions{Remote: "origin"}); err == nil {
 		t.Fatal("empty source list must fail")
+	}
+}
+
+// A remote miss with a local branch is an unpushed branch, not an anonymous
+// missing ref: the dispatcher must say so and still refuse to dispatch.
+func TestPrecheckUnpushedLocalBranchIsBlockedWithDetermination(t *testing.T) {
+	r := &fakeRunner{t: t, steps: []fakeStep{
+		ok(""),
+		ok(oidA + "\n"),
+	}}
+	res, err := Precheck(context.Background(), PrecheckOptions{
+		Remote: "origin", SourceBranches: []string{"fix/local-only"}, Runner: r,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Dispatchable || res.ExitCode() != ExitBlocked || res.Status != StatusPrecheckBlocked {
+		t.Fatalf("unpushed source must block: %+v", res)
+	}
+	if len(res.Sources) != 1 || !res.Sources[0].Unpushed || res.Sources[0].LocalHead != oidA || res.Sources[0].Status != StatusSourceUnpushed {
+		t.Fatalf("unpushed determination: %+v", res.Sources)
+	}
+	if len(res.Unpushed) != 1 || res.Unpushed[0] != "refs/heads/fix/local-only" {
+		t.Fatalf("unpushed = %v", res.Unpushed)
+	}
+	recs := RecordsFor(res, "merge-9", "lane-9")
+	if len(recs) != 1 || recs[0].LocalHead != oidA || !strings.Contains(recs[0].Reason, "unpushed") {
+		t.Fatalf("records: %+v", recs)
+	}
+}
+
+func TestPrecheckMissingWithoutLocalRefIsNotUnpushed(t *testing.T) {
+	r := &fakeRunner{t: t, steps: []fakeStep{
+		ok(""),
+		step(CmdResult{ExitCode: 1}),
+	}}
+	res, err := Precheck(context.Background(), PrecheckOptions{
+		Remote: "origin", SourceBranches: []string{"fix/never"}, Runner: r,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Dispatchable || res.Sources[0].Unpushed || res.Sources[0].Status != StatusSourceMissing || len(res.Unpushed) != 0 {
+		t.Fatalf("missing source must not be labelled unpushed: %+v", res)
 	}
 }
