@@ -26,8 +26,11 @@ type ThreePoolState struct {
 	Gate         FloorGate       `json:"gate"`
 	Sentinel     SentinelMarker  `json:"sentinel"`
 	KaggleBudget KaggleBudget    `json:"kaggle_budget"`
-	Error        string          `json:"error,omitempty"`
-	Stale        bool            `json:"stale,omitempty"`
+	// LeaseReconcile is the read-side legacy-vs-unified-DB per-pool
+	// reconciliation; nil when the unified DB lease read is not enabled.
+	LeaseReconcile *LeaseReconcile `json:"lease_reconcile,omitempty"`
+	Error          string          `json:"error,omitempty"`
+	Stale          bool            `json:"stale,omitempty"`
 }
 
 const threePoolCacheTTL = 60 * time.Second
@@ -119,6 +122,14 @@ func cloneThreePoolState(in *ThreePoolState) *ThreePoolState {
 		out.Sentinel.Leases[k] = v
 	}
 	out.KaggleBudget = KaggleBudget{Day: in.KaggleBudget.Day, State: in.KaggleBudget.State, Accounts: append([]KaggleBudgetAccount(nil), in.KaggleBudget.Accounts...)}
+	if in.LeaseReconcile != nil {
+		r := *in.LeaseReconcile
+		r.Pools = append([]LeasePoolReconcile(nil), in.LeaseReconcile.Pools...)
+		for i := range r.Pools {
+			r.Pools[i].LegacyPools = append([]string(nil), r.Pools[i].LegacyPools...)
+		}
+		out.LeaseReconcile = &r
+	}
 	return &out
 }
 

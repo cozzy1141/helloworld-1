@@ -1,0 +1,195 @@
+#!/usr/bin/env bash
+# Acceptance for collect-dash cron solidification + dash read-side per-pool reconciliation.
+#
+# Covers, with a real binary and real processes:
+#   1. deploy/collect-dash-cron/install.sh is idempotent (two --enable runs leave one file).
+#   2. collect-dash reads ModelScope CN and AI lease sources into bridge.db.
+#   3. dash reading bridge.db reconciles each lease pool (legacy rows vs DB rows)
+#      and reports ok when they match, mismatch when a pool row is missing.
+#
+# Usage: bash scripts/acceptance-collect-cron-solidify-20261220.sh
+set -euo pipefail
+
+repo="$(cd "$(dirname "$0")/.." && pwd)"
+work="$(mktemp -d "${TMPDIR:-/tmp}/lane-collect-cron-solidify-XXXXXX")"
+dash_pid=""
+cleanup() {
+  if [ -n "$dash_pid" ]; then kill "$dash_pid" 2>/dev/null || true; wait "$dash_pid" 2>/dev/null || true; fi
+  rm -rf "$work"
+}
+trap cleanup EXIT
+
+bin="$work/bridge"
+echo "== build =="
+echo "\$ go build -o $bin ./cmd/bridge"
+go build -o "$bin" "$repo/cmd/bridge"
+echo "build_rc=0"
+
+fixture="$work/fixture"
+home="$work/home"
+mkdir -p "$fixture" "$home"
+
+echo
+echo "== 1. cron installer idempotence =="
+cron_dir="$work/etc/cron.d"
+cron_log="$work/state/collect-dash.cron.log"
+installer="$repo/deploy/collect-dash-cron/install.sh"
+for pass in 1 2; do
+  bash "$installer" --enable --cron-dir "$cron_dir" --log "$cron_log" >"$work/install-$pass.out"
+  echo "\$ bash deploy/collect-dash-cron/install.sh --enable --cron-dir $cron_dir --log $cron_log  # pass $pass"
+  echo "rc=0"
+done
+count="$(find "$cron_dir" -maxdepth 1 -type f | wc -l | tr -d ' ')"
+sum1="$(sha256sum "$cron_dir/bridge-collect-dash" | cut -d' ' -f1)"
+bash "$installer" --enable --cron-dir "$cron_dir" --log "$cron_log" >/dev/null
+sum2="$(sha256sum "$cron_dir/bridge-collect-dash" | cut -d' ' -f1)"
+echo "cron_files=$count sha_after_2=$sum1 sha_after_3=$sum2"
+[ "$count" = 1 ] || { echo "FAIL: expected one managed cron file, got $count" >&2; exit 1; }
+[ "$sum1" = "$sum2" ] || { echo "FAIL: cron file changed across idempotent reinstall" >&2; exit 1; }
+cron_cmd="$(grep -vE '^[[:space:]]*(#|$|[A-Za-z_]+=)' "$cron_dir/bridge-collect-dash" | tail -n1)"
+echo "cron_line=$cron_cmd"
+case "$cron_cmd" in
+  *flock*"docker exec bridge-dash"*"collect-dash -once"*) ;;
+  *) echo "FAIL: cron line is not the expected collect-dash wiring" >&2; exit 1 ;;
+esac
+bash "$installer" --disable --cron-dir "$cron_dir" --log "$cron_log" >/dev/null
+[ ! -e "$cron_dir/bridge-collect-dash" ] || { echo "FAIL: --disable left the managed file" >&2; exit 1; }
+echo "PASS: installer is idempotent and --disable removes only the managed file"
+
+echo
+echo "== 2. collect-dash reads CN + AI ModelScope leases =="
+python3 - "$fixture" <<'PY'
+import json, sys
+from pathlib import Path
+d = Path(sys.argv[1])
+future = 4102444800
+def lease(i, backend, kind=None):
+    row = {"id": i, "backend": backend, "status": "active", "role": "active",
+           "started": 1700000000, "updated": 1700000005, "expires_at": future}
+    if kind:
+        row["kind"] = kind
+    return row
+d.joinpath("backends.json").write_text(json.dumps({"backends": []}))
+d.joinpath("leases.json").write_text(json.dumps({"version": 1, "leases": {}}))
+d.joinpath("sessions.jsonl").write_text("")
+d.joinpath("colab-lease.json").write_text(json.dumps({"version": 1, "leases": [
+    lease("c1", "colab-a"), lease("c2", "colab-b")]}))
+d.joinpath("kaggle-lease.json").write_text(json.dumps({"version": 1, "leases": [
+    lease("k1", "kaggle-a", "kaggle")]}))
+d.joinpath("modelscope-lease.json").write_text(json.dumps({"version": 1, "leases": [
+    lease("m1", "ms-cn-a", "modelscope")]}))
+d.joinpath("modelscope-ai-lease.json").write_text(json.dumps({"version": 1, "leases": [
+    lease("m2", "ms-ai-a", "modelscope")]}))
+PY
+db="$fixture/bridge.db"
+collect_cmd=("$bin" db collect-dash -once -json -db "$db"
+  -backends "$fixture/backends.json" -leases "$fixture/leases.json"
+  -colab-lease "$fixture/colab-lease.json" -kaggle-lease "$fixture/kaggle-lease.json"
+  -modelscope-lease "$fixture/modelscope-lease.json" -modelscope-ai-lease "$fixture/modelscope-ai-lease.json"
+  -sessions "$fixture/sessions.jsonl")
+echo "\$ ${collect_cmd[*]}"
+"${collect_cmd[@]}" >"$work/collect.json" 2>"$work/collect.err"
+collect_rc=$?
+echo "collect_rc=$collect_rc stdout=$(cat "$work/collect.json")"
+[ -s "$work/collect.err" ] && echo "collect_stderr=$(cat "$work/collect.err")"
+[ "$collect_rc" = 0 ] || { echo "FAIL: collect-dash rc=$collect_rc" >&2; exit 1; }
+python3 - "$work/collect.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+if not r.get("ok") or r.get("leases", {}).get("rows") != 5:
+    raise SystemExit(f"FAIL: collect result {r} want ok leases=5 (2 colab + 1 kaggle + 1 CN + 1 AI)")
+print("PASS: collect-dash leases=5 including CN and AI ModelScope")
+PY
+
+start_dash() {
+  local colab_path=$1 port auth
+  port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+  auth="$work/auth"
+  printf 'admin:pw\n' >"$auth"
+  chmod 600 "$auth"
+  HOME="$home" BRIDGE_DB_READ=leases \
+    "$bin" dash -listen "127.0.0.1:$port" -interval 1 -auth-file "$auth" \
+    -config "$fixture/backends.json" -leases "$fixture/leases.json" \
+    -colab-lease "$colab_path" -kaggle-lease "$fixture/kaggle-lease.json" \
+    -modelscope-lease "$fixture/modelscope-lease.json" \
+    -modelscope-ai-lease "$fixture/modelscope-ai-lease.json" \
+    -events-file "$fixture/sessions.jsonl" \
+    -bridge-db "$db" -legacy-sqlite-reads \
+    -state "$work/dash-history-$port.jsonl" -tasks "" -queue-state "" \
+    >"$work/dash-$port.out" 2>"$work/dash-$port.err" &
+  dash_pid=$!
+  local state=""
+  for _ in $(seq 1 200); do
+    if ! kill -0 "$dash_pid" 2>/dev/null; then
+      echo "FAIL: dash exited early" >&2; cat "$work/dash-$port.err" >&2; exit 1
+    fi
+    if state="$(curl -fsS -u admin:pw "http://127.0.0.1:$port/api/state?full=1" 2>"$work/curl.err")" && [ -n "$state" ]; then
+      if printf '%s' "$state" | python3 -c 'import json,sys; s=json.load(sys.stdin); sys.exit(0 if (s.get("three_pool") or {}).get("lease_reconcile") else 1)' 2>/dev/null; then
+        printf '%s' "$state" >"$work/state-$port.json"
+        echo "$port"
+        return 0
+      fi
+    fi
+    sleep 0.1
+  done
+  echo "FAIL: dash did not serve three_pool.lease_reconcile" >&2
+  cat "$work/dash-$port.err" >&2
+  exit 1
+}
+
+stop_dash() {
+  kill "$dash_pid" 2>/dev/null || true
+  wait "$dash_pid" 2>/dev/null || true
+  dash_pid=""
+}
+
+echo
+echo "== 3a. dash read-side per-pool reconcile: matching fixture =="
+port="$(start_dash "$fixture/colab-lease.json")"
+echo "dash_port=$port"
+python3 - "$work/state-$port.json" <<'PY'
+import json, sys
+s = json.load(open(sys.argv[1]))
+r = (s.get("three_pool") or {}).get("lease_reconcile") or {}
+pools = {p.get("pool"): p for p in r.get("pools") or []}
+want = {"colab": (2, 2), "kaggle": (1, 1), "modelscope": (2, 2)}
+if r.get("status") != "ok":
+    raise SystemExit(f"FAIL: reconcile status={r.get('status')} want ok: {json.dumps(r, ensure_ascii=False)}")
+for name, (legacy, db) in want.items():
+    p = pools.get(name) or {}
+    if p.get("status") != "ok" or p.get("legacy_rows") != legacy or p.get("db_rows") != db:
+        raise SystemExit(f"FAIL: pool {name}={p} want ok legacy={legacy} db={db}")
+print("PASS: lease_reconcile ok; colab=2/2 kaggle=1/1 modelscope=2/2")
+PY
+stop_dash
+
+echo
+echo "== 3b. dash read-side per-pool reconcile: one legacy colab row missing in DB =="
+python3 - "$fixture/colab-lease-extra.json" <<'PY'
+import json, sys
+json.dump({"version": 1, "leases": [
+    {"id": "c1", "backend": "colab-a", "status": "active", "role": "active", "started": 1700000000, "updated": 1700000005, "expires_at": 4102444800},
+    {"id": "c2", "backend": "colab-b", "status": "active", "role": "active", "started": 1700000000, "updated": 1700000005, "expires_at": 4102444800},
+    {"id": "c3", "backend": "colab-c", "status": "active", "role": "active", "started": 1700000000, "updated": 1700000005, "expires_at": 4102444800},
+]}, open(sys.argv[1], "w"))
+PY
+port="$(start_dash "$fixture/colab-lease-extra.json")"
+echo "dash_port=$port"
+python3 - "$work/state-$port.json" <<'PY'
+import json, sys
+s = json.load(open(sys.argv[1]))
+r = (s.get("three_pool") or {}).get("lease_reconcile") or {}
+pools = {p.get("pool"): p for p in r.get("pools") or []}
+if r.get("status") != "mismatch":
+    raise SystemExit(f"FAIL: reconcile status={r.get('status')} want mismatch: {json.dumps(r, ensure_ascii=False)}")
+p = pools.get("colab") or {}
+if p.get("status") != "mismatch" or p.get("legacy_rows") != 3 or p.get("db_rows") != 2:
+    raise SystemExit(f"FAIL: colab={p} want mismatch legacy=3 db=2")
+if (pools.get("kaggle") or {}).get("status") != "ok":
+    raise SystemExit(f"FAIL: unrelated kaggle pool should stay ok: {pools.get('kaggle')}")
+print("PASS: mismatch detected per pool (colab legacy=3 db=2), kaggle stays ok")
+PY
+stop_dash
+
+echo
+echo "ALL PASS"

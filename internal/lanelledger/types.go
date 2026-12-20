@@ -260,6 +260,8 @@ type SettleEvidence struct {
 	HeadVerified     bool   `json:"head_verified"`
 	RemoteVerified   bool   `json:"remote_verified"`
 	RemoteHead       string `json:"remote_head,omitempty"`
+	BranchPushed     bool   `json:"branch_pushed"`
+	BranchPushKnown  bool   `json:"branch_push_known"`
 	InboxDone        bool   `json:"inbox_done"`
 	InboxBlocked     bool   `json:"inbox_blocked"`
 	InboxMarker      string `json:"inbox_marker,omitempty"`

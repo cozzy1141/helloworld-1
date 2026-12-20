@@ -11,14 +11,17 @@ import (
 // live-session 对账结果。概览会话数在事件源已知时以它为准，避免把被
 // DISCONNECT/RETRY/MIGRATE 淘汰的旧 SID 继续算作运行中会话。
 type SessionRegistry struct {
-	Known         bool             `json:"known"` // 事件文件可读、口径已知
-	Source        string           `json:"source,omitempty"`
-	Live          int64            `json:"live"`
-	Stale         int64            `json:"stale,omitempty"`
-	LiveByPool    map[string]int64 `json:"live_by_pool,omitempty"`
-	LiveByBackend map[string]int64 `json:"live_by_backend,omitempty"`
-	StaleSIDs     []string         `json:"stale_sids,omitempty"`
-	LiveIDs       []string         `json:"live_ids,omitempty"`
+	Known bool `json:"known"` // 事件文件可读、口径已知
+	// TranscriptOnly 表示事件源不可读/缺失，registry 仅由磁盘转录增长构成：
+	// 它只能补充实活，不得覆盖卡片上报的其它池会话数（overview 回退口径）。
+	TranscriptOnly bool             `json:"transcript_only,omitempty"`
+	Source         string           `json:"source,omitempty"`
+	Live           int64            `json:"live"`
+	Stale          int64            `json:"stale,omitempty"`
+	LiveByPool     map[string]int64 `json:"live_by_pool,omitempty"`
+	LiveByBackend  map[string]int64 `json:"live_by_backend,omitempty"`
+	StaleSIDs      []string         `json:"stale_sids,omitempty"`
+	LiveIDs        []string         `json:"live_ids,omitempty"`
 	// EventLive 是纯事件流口径的 live 数；TranscriptLive 是磁盘转录
 	// live 数；TranscriptAdded 是经 UUID 去重后新增补入的会话数。
 	// 最终 Live = EventLive + TranscriptAdded（重叠只计一次）。
