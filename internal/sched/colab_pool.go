@@ -518,7 +518,7 @@ func (s *ColabRuntimeState) LiveLeasesForPoolKind(kind string, now time.Time) []
 	nowUnix := now.Unix()
 	var out []ColabLease
 	for _, l := range s.leasesOfKind(kind) {
-		if !leaseLive(l, nowUnix) || l.Degraded || l.Draining {
+		if !LeaseLive(l, nowUnix) {
 			continue
 		}
 		out = append(out, l)

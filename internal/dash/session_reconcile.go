@@ -671,6 +671,51 @@ func buildCheck(key string, left, right ReconcileSource, kind string) ReconcileC
 	return c
 }
 
+// relayPoolKey maps an executor/backend name to one of the three leased-runtime
+// pools. Names that do not identify a pool stay empty: they are reported as
+// unattributed, never folded into a synthetic pool.
+func relayPoolKey(backend string) string {
+	return leasePoolKind(sourceForBackend(backend))
+}
+
+// relayAgentsByPool attributes each relay group's live agent count only when
+// the group's configured members all belong to one pool. A group spanning
+// pools (or with unknown members) is unattributed: splitting its aggregate
+// count would be a guess. Observed zeros are kept as map entries; a pool with
+// no observed group is absent, not zero.
+func relayAgentsByPool(groups []RelayGroup) (byPool map[string]int64, unattributed int64) {
+	for _, g := range groups {
+		pools := map[string]bool{}
+		seen := map[string]bool{}
+		for _, names := range [][]string{g.Members, g.Backends} {
+			for _, name := range names {
+				name = strings.TrimSpace(name)
+				if name == "" || seen[name] {
+					continue
+				}
+				seen[name] = true
+				if pool := relayPoolKey(name); pool != "" {
+					pools[pool] = true
+				}
+			}
+		}
+		switch len(pools) {
+		case 1:
+			for pool := range pools {
+				if byPool == nil {
+					byPool = map[string]int64{}
+				}
+				byPool[pool] += int64(g.Agents)
+			}
+		default:
+			if g.Agents > 0 {
+				unattributed += int64(g.Agents)
+			}
+		}
+	}
+	return byPool, unattributed
+}
+
 // buildSessionReconciliation compares independent observations. Count equality
 // between the registry and Codeg is a diagnostic, not an identity match. Relay
 // counts registrations, not sessions, so comparisons with Relay are presence-only.
@@ -717,7 +762,7 @@ func buildSessionReconciliation(reg *SessionRegistry, registryErr string, relay 
 		Label:  labelForReconcileKey("relay_agents"),
 		Status: DataSourceStatusNoData,
 		Unit:   "relay agents",
-		Scope:  "relay-status.json groups[].agents（执行端注册口径，非会话槽；只做存在性对账，不相加）",
+		Scope:  "relay-status.json groups[].agents（执行端注册口径，非会话槽；只做存在性对账，不相加）；by_pool 仅按组成员归属，跨池组不拆",
 	}
 	if relay != nil {
 		if relay.Error != "" {
@@ -733,6 +778,8 @@ func buildSessionReconciliation(reg *SessionRegistry, registryErr string, relay 
 			}
 			relaySrc.Status = DataSourceStatusOK
 			relaySrc.Count = ptrInt64(total)
+			byPool, unattributed := relayAgentsByPool(relay.Groups)
+			relaySrc.ByPool = byPool
 			relaySrc.UpdatedAt = relay.Updated
 			if now > 0 && relay.Updated > 0 {
 				relaySrc.AgeS = dataSourceAge(now, relay.Updated)
@@ -742,6 +789,9 @@ func buildSessionReconciliation(reg *SessionRegistry, registryErr string, relay 
 				relaySrc.Status = DataSourceStatusStale
 			}
 			relaySrc.Detail = fmt.Sprintf("groups=%d agents=%d stale=%t", len(relay.Groups), total, relay.Stale)
+			if unattributed > 0 {
+				relaySrc.Detail += fmt.Sprintf(" unattributed=%d", unattributed)
+			}
 		}
 	} else {
 		relaySrc.Detail = "未配置 relay 状态源"
