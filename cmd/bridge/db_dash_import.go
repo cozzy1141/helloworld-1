@@ -15,16 +15,17 @@ import (
 )
 
 type dashImportOptions struct {
-	dbPath          string
-	backendsPath    string
-	leasesPath      string
-	colabLease      string
-	kaggleLease     string
-	modelScopeLease string
-	sessionsPath    string
-	laneqPath       string
-	jsonOut         bool
-	dryRun          bool
+	dbPath            string
+	backendsPath      string
+	leasesPath        string
+	colabLease        string
+	kaggleLease       string
+	modelScopeLease   string
+	modelScopeAILease string
+	sessionsPath      string
+	laneqPath         string
+	jsonOut           bool
+	dryRun            bool
 }
 
 // dbImportDash snapshots legacy dash inputs into the unified DB. Legacy files
@@ -61,7 +62,7 @@ func dbImportDash(o dashImportOptions) {
 	} else {
 		skipped = append(skipped, "leases:"+o.leasesPath)
 	}
-	colabSources := dashcollect.LeaseSources(o.colabLease, o.kaggleLease, o.modelScopeLease)
+	colabSources := dashcollect.LeaseSources(o.colabLease, o.kaggleLease, o.modelScopeLease, o.modelScopeAILease)
 	colabPresent, err := dashcollect.LeaseSourcesPresent(colabSources)
 	if err != nil {
 		dbImportErr("import-dash/colab-leases", err, o.jsonOut)

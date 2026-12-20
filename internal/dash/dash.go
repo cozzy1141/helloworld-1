@@ -1026,6 +1026,9 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 	out.Relay = relayState
 	out.Registry = registry
 	out.ThreePool = c.cachedThreePool()
+	if out.ThreePool != nil {
+		out.ThreePool.LeaseReconcile = reconcileLeasePools(out.ThreePool, dbSources)
+	}
 
 	// backend 名→池的权威映射：以最终卡片（租约/provider/server/legacy）为准，
 	// 再补 backends.json 配置里的归属（被动态卡抑制/未出卡的 backend 也能命中）。

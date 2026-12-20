@@ -15,17 +15,18 @@ import (
 )
 
 type dashCollectCLIOptions struct {
-	dbPath          string
-	socket          string
-	backendsPath    string
-	leasesPath      string
-	colabLease      string
-	kaggleLease     string
-	modelScopeLease string
-	sessionsPath    string
-	interval        time.Duration
-	once            bool
-	jsonOut         bool
+	dbPath            string
+	socket            string
+	backendsPath      string
+	leasesPath        string
+	colabLease        string
+	kaggleLease       string
+	modelScopeLease   string
+	modelScopeAILease string
+	sessionsPath      string
+	interval          time.Duration
+	once              bool
+	jsonOut           bool
 }
 
 // dbCollectDash runs the DB collection layer: one shot with -once, otherwise
@@ -36,14 +37,15 @@ func dbCollectDash(o dashCollectCLIOptions) {
 		os.Exit(2)
 	}
 	opts := dashcollect.Options{
-		DBPath:              o.dbPath,
-		Socket:              o.socket,
-		BackendsPath:        o.backendsPath,
-		LeasesPath:          o.leasesPath,
-		ColabLeasePath:      o.colabLease,
-		KaggleLeasePath:     o.kaggleLease,
-		ModelScopeLeasePath: o.modelScopeLease,
-		SessionsPath:        o.sessionsPath,
+		DBPath:                o.dbPath,
+		Socket:                o.socket,
+		BackendsPath:          o.backendsPath,
+		LeasesPath:            o.leasesPath,
+		ColabLeasePath:        o.colabLease,
+		KaggleLeasePath:       o.kaggleLease,
+		ModelScopeLeasePath:   o.modelScopeLease,
+		ModelScopeAILeasePath: o.modelScopeAILease,
+		SessionsPath:          o.sessionsPath,
 	}
 	if o.once {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
