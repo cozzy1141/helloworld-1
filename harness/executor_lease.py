@@ -4881,12 +4881,14 @@ class LeaseManager:
         pairs: dict[str, str] | None = None,
         ensure_fresh_capability: bool = True,
     ) -> bool:
-        """capability-only：透传 BRIDGE_CRED_* 七值并 scrub/改 helper（不落盘）。
+        """capability-only：透传 BRIDGE_CRED_* 七值、stage per-repo env 并 scrub/改 helper。
 
-        * 值只来自控制面环境（由 bridge acp-remote dispatch 提供）；本仓只校验
-          存在与形态，不生成、不派生、不写任何文件。
-        * 注入只到租约 kernel 的 os.environ，serve/ lane 子进程自然继承；
-          ``.git-credentials`` 一个字节都不写。
+        * 值只来自控制面环境/cred-broker（bridge acp-remote dispatch 或
+          ensure_fresh）；本仓只校验存在与形态，不生成、不派生。
+        * 七值写入租约 kernel 的 os.environ，serve/lane 子进程自然继承；
+          ``_gitcred_injection_code`` 另把控制面 lane.env/lane-<repo>.env 以
+          0600 stage 到租约 kernel 私有目录并设置 ``BRIDGE_CRED_LEASE_ENV_FILE``，
+          供 workspace_provision 按仓选票；``.git-credentials`` 不写。
         * 新租约 bootstrap 前 helper 可能尚未由 ``bridge cred install`` 安装：
           注入阶段用 ``require_helper=False`` 只校验七值、写 helper 指针并
           scrub；bootstrap 之后的 readiness/doctor 与
