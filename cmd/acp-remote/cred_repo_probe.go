@@ -26,6 +26,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -49,6 +51,16 @@ const (
 	credRepoProbeClassMissing   = "missing"
 	credRepoProbeClassDenied    = "denied"
 	credRepoProbeClassInvalid   = "invalid"
+
+	// Transient probe retries are bounded by wall-clock budget rather than by
+	// the number of scheduler candidates: one slow broker/network window can
+	// time out every candidate once (~18s each in trace b0e6fb14), and a fixed
+	// 4-attempt cap then terminates with no external even though the same
+	// candidates become healthy moments later. The budget is measured from
+	// the first transient probe failure of the dispatch; candidates are reused
+	// in order after wrapping. Deterministic failures never enter this path.
+	credRepoProbeRetryBudgetDefault      = 3 * time.Minute
+	credRepoProbeRetryMaxAttemptsDefault = 32
 )
 
 type credRepoProbeResult struct {
@@ -325,35 +337,84 @@ func repoProbeRetryDelay(base time.Duration, retry int) time.Duration {
 	return wait
 }
 
-// beginRepoProbeRetry consumes one bounded retry slot. leaseRetries controls
-// the retry budget (same knob as same-lease takeover retries), so default 3
-// means at most four attempts total across the dispatch.
+// repoProbeRetryBudget reads the wall-clock retry budget. An explicit 0/off
+// disables retries; unset/invalid uses the minute-level default so a slow
+// broker window can be ridden out instead of exhausting every candidate once.
+func repoProbeRetryBudget() time.Duration {
+	raw := strings.TrimSpace(strings.ToLower(os.Getenv("BRIDGE_REPO_PROBE_RETRY_BUDGET")))
+	if raw == "" {
+		return credRepoProbeRetryBudgetDefault
+	}
+	switch raw {
+	case "0", "off", "false", "no", "disable", "disabled":
+		return 0
+	}
+	if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+		return d
+	}
+	return credRepoProbeRetryBudgetDefault
+}
+
+func repoProbeRetryMaxAttempts() int {
+	if raw := strings.TrimSpace(os.Getenv("BRIDGE_REPO_PROBE_RETRY_ATTEMPTS")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 1 {
+			return n
+		}
+	}
+	return credRepoProbeRetryMaxAttemptsDefault
+}
+
+// beginRepoProbeRetry consumes one bounded retry slot. The primary bound is a
+// wall-clock budget shared by all candidates (minute-level by default), with a
+// generous hard attempt cap as a safety net. Candidate reuse happens in the
+// caller by wrapping the target index, so a transient window that outlasts one
+// pass over four candidates no longer ends the spawn immediately.
 func (r *acpRunner) beginRepoProbeRetry(pf *credRepoProbeFailure, backend string) (attempt, maxAttempts int, wait time.Duration, ok bool) {
 	if r == nil || pf == nil {
 		return 0, 1, 0, false
 	}
 	cfg := migrationConfigFromEnv()
-	maxAttempts = cfg.leaseRetries + 1
+	budget := repoProbeRetryBudget()
+	maxAttempts = repoProbeRetryMaxAttempts()
 	if maxAttempts < 1 {
 		maxAttempts = 1
 	}
 	if backend == "" {
 		backend = pf.Backend
 	}
+	now := time.Now()
 	r.credRepoProbeMu.Lock()
 	used := r.credRepoProbeRetries
-	if used+1 >= maxAttempts {
+	if r.credRepoProbeDeadline.IsZero() && budget > 0 {
+		r.credRepoProbeDeadline = now.Add(budget)
+	}
+	deadline := r.credRepoProbeDeadline
+	remaining := time.Duration(0)
+	if budget > 0 && !deadline.IsZero() {
+		remaining = deadline.Sub(now)
+	}
+	attemptsSoFar := used + 1
+	exhausted := func() {
 		r.credRepoProbeMu.Unlock()
-		r.logf("CRED-DISPATCH-PROBE-EXHAUSTED trace=%s backend=%s lease=%s repo=%s class=%s attempts=%d status=%d code=%s detail=%s",
-			r.cfg.trace, backend, pf.Lease, pf.Repo, pf.FailureClass, maxAttempts, pf.StatusCode, pf.DenialCode, clipRunes(pf.Detail, 240))
+		r.logf("CRED-DISPATCH-PROBE-EXHAUSTED trace=%s backend=%s lease=%s repo=%s class=%s attempts=%d budget=%s remaining=%s status=%d code=%s detail=%s",
+			r.cfg.trace, backend, pf.Lease, pf.Repo, pf.FailureClass, attemptsSoFar, budget.Round(time.Millisecond),
+			remaining.Round(time.Millisecond), pf.StatusCode, pf.DenialCode, clipRunes(pf.Detail, 240))
+	}
+	if budget <= 0 || attemptsSoFar >= maxAttempts || remaining <= 0 {
+		exhausted()
+		return 0, maxAttempts, 0, false
+	}
+	wait = repoProbeRetryDelay(cfg.takeoverDelay, used+1)
+	if wait >= remaining {
+		exhausted()
 		return 0, maxAttempts, 0, false
 	}
 	r.credRepoProbeRetries = used + 1
 	r.credRepoProbeMu.Unlock()
 	attempt = used + 2 // initial attempt counted as 1
-	wait = repoProbeRetryDelay(cfg.takeoverDelay, used+1)
-	r.logf("CRED-DISPATCH-PROBE-RETRY trace=%s backend=%s lease=%s repo=%s class=%s attempt=%d/%d wait=%s status=%d code=%s detail=%s",
+	r.logf("CRED-DISPATCH-PROBE-RETRY trace=%s backend=%s lease=%s repo=%s class=%s attempt=%d/%d wait=%s budget=%s remaining=%s status=%d code=%s detail=%s",
 		r.cfg.trace, backend, pf.Lease, pf.Repo, pf.FailureClass, attempt, maxAttempts, wait.Round(time.Millisecond),
+		budget.Round(time.Millisecond), remaining.Round(time.Millisecond),
 		pf.StatusCode, pf.DenialCode, clipRunes(pf.Detail, 240))
 	return attempt, maxAttempts, wait, true
 }
