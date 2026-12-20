@@ -24,16 +24,17 @@ import (
 // Options configures one collection pass. Explicit source paths keep tests and
 // host overrides isolated; the CLI fills in the same defaults as dash.
 type Options struct {
-	DBPath              string
-	Socket              string
-	BackendsPath        string
-	LeasesPath          string
-	ColabLeasePath      string
-	KaggleLeasePath     string
-	ModelScopeLeasePath string
-	SessionsPath        string
-	Role                string
-	Now                 func() time.Time
+	DBPath                string
+	Socket                string
+	BackendsPath          string
+	LeasesPath            string
+	ColabLeasePath        string
+	KaggleLeasePath       string
+	ModelScopeLeasePath   string
+	ModelScopeAILeasePath string
+	SessionsPath          string
+	Role                  string
+	Now                   func() time.Time
 }
 
 // DomainResult reports one collected domain in a pass.
@@ -99,7 +100,7 @@ func CollectOnce(ctx context.Context, opts Options) (Result, error) {
 	if err != nil {
 		return res, fmt.Errorf("collect-dash/leases: %w", err)
 	}
-	leaseSources := LeaseSources(opts.ColabLeasePath, opts.KaggleLeasePath, opts.ModelScopeLeasePath)
+	leaseSources := LeaseSources(opts.ColabLeasePath, opts.KaggleLeasePath, opts.ModelScopeLeasePath, opts.ModelScopeAILeasePath)
 	colabPresent, err := LeaseSourcesPresent(leaseSources)
 	if err != nil {
 		return res, fmt.Errorf("collect-dash/colab-leases: %w", err)
@@ -238,12 +239,18 @@ func Run(ctx context.Context, opts Options, interval time.Duration, logf func(fo
 // LeaseSources resolves the runtime lease sources from explicit CLI paths.
 // Empty paths keep the dash defaults, so import-dash and collect-dash share
 // exactly the same Colab/Kaggle/ModelScope path contract.
-func LeaseSources(colab, kaggle, modelscope string) []sched.LeaseSource {
+func LeaseSources(colab, kaggle, modelscope, modelscopeAI string) []sched.LeaseSource {
 	sources := sched.DefaultLeaseSources()
 	for i, p := range []string{colab, kaggle, modelscope} {
 		if i < len(sources) && strings.TrimSpace(p) != "" {
 			sources[i].Path = p
 		}
+	}
+	// ModelScope 国际池是可选观测：空路径不追加，避免每轮都产生
+	// “modelscope-ai-leases:” 的 missing 噪声；配置了路径就与国内池一起归入
+	// modelscope 类别采集。
+	if strings.TrimSpace(modelscopeAI) != "" {
+		sources = append(sources, sched.LeaseSource{Kind: sched.LeaseKindModelScope, Path: modelscopeAI})
 	}
 	return sources
 }
@@ -256,6 +263,8 @@ func leaseSourceLabel(i int) string {
 		return "kaggle-leases"
 	case 2:
 		return "modelscope-leases"
+	case 3:
+		return "modelscope-ai-leases"
 	default:
 		return "leases"
 	}

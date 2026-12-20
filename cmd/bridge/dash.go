@@ -34,6 +34,16 @@ import (
 	"github.com/stickland1101/bridge/internal/taskqueue"
 )
 
+// modelScopeCNLeasePath keeps -modelscope-cn-lease as an override of the
+// legacy -modelscope-lease flag instead of freezing the latter's default at
+// flag-definition time.
+func modelScopeCNLeasePath(explicit, legacy string) string {
+	if strings.TrimSpace(explicit) != "" {
+		return explicit
+	}
+	return legacy
+}
+
 // cmdDash 在控制面跑只读面板：聚合全部后端的容量与主机画像。
 //
 // 它与 serve 是两种东西：serve 在执行端提供能力，dash 在控制面只看不干。
@@ -62,7 +72,7 @@ func cmdDash(args []string) {
 	colabLease := fs.String("colab-lease", sched.DefaultColabLeasePath(), "Colab 生命周期租约文件（admin 发布）")
 	kaggleLease := fs.String("kaggle-lease", sched.DefaultKaggleLeasePath(), "Kaggle 生命周期租约文件（只读）")
 	modelScopeLease := fs.String("modelscope-lease", sched.DefaultModelScopeLeasePath(), "ModelScope 生命周期租约文件（只读）")
-	modelScopeCNLease := fs.String("modelscope-cn-lease", *modelScopeLease, "ModelScope 国内租约文件（只读）")
+	modelScopeCNLease := fs.String("modelscope-cn-lease", "", "ModelScope 国内租约文件（只读；空=沿用 -modelscope-lease）")
 	modelScopeAILease := fs.String("modelscope-ai-lease", "", "ModelScope 国际租约文件（只读；空表示无观测）")
 	leaseParams := fs.String("lease-params", "", "lease-params.json 观测文件（只读）")
 	colabControl := fs.String("colab-control", sched.DefaultColabControlPath(), "Colab 排空控制文件")
@@ -220,7 +230,7 @@ func cmdDash(args []string) {
 		LeasesPath:              *leasesFile,
 		ColabLeasePath:          *colabLease,
 		KaggleLeasePath:         *kaggleLease,
-		ModelScopeCNLeasePath:   *modelScopeCNLease,
+		ModelScopeCNLeasePath:   modelScopeCNLeasePath(*modelScopeCNLease, *modelScopeLease),
 		ModelScopeAILeasePath:   *modelScopeAILease,
 		LeaseParamsPath:         *leaseParams,
 		ColabControlPath:        *colabControl,
