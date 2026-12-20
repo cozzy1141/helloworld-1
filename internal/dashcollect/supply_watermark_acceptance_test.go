@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/stickland1101/bridge/internal/bridgedb"
+	"github.com/stickland1101/bridge/internal/relayctl"
 )
 
 type supplyReplay struct {
@@ -111,6 +112,27 @@ func (r *supplyReplay) seedProviderActive(t *testing.T, at time.Time, active int
 	}
 }
 
+// seedRelayStatus writes the authoritative relay-status.json. The sampling
+// pass must consume it even when no separate `db import-relay` step ran.
+func (r *supplyReplay) seedRelayStatus(t *testing.T, at time.Time, colab, kaggle, resident int) {
+	t.Helper()
+	if r.opts.RelayStatusPath == "" {
+		t.Fatal("RelayStatusPath not configured")
+	}
+	st := &relayctl.StatusFile{
+		Version: relayctl.Version,
+		Updated: at.Unix(),
+		Groups: []relayctl.GroupStatus{
+			{ID: "18881", Enabled: true, Agents: colab, Members: names("colab-a", colab), Backends: []string{"colab-a"}, Updated: at.Unix()},
+			{ID: "18882", Enabled: true, Agents: kaggle, Members: names("kaggle-a", kaggle), Backends: []string{"kaggle-a"}, Updated: at.Unix()},
+			{ID: "18883", Enabled: true, Agents: resident, Members: names("local-a", resident), Backends: []string{"local-a"}, Updated: at.Unix()},
+		},
+	}
+	if err := relayctl.WriteStatus(r.opts.RelayStatusPath, st); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func names(prefix string, n int) []string {
 	out := make([]string, 0, n)
 	for i := 0; i < n; i++ {
@@ -176,6 +198,30 @@ func (r *supplyReplay) latestPool(t *testing.T, pool string) (agents, active, di
 		t.Fatalf("latest %s watermark: %v", pool, err)
 	}
 	return agents, active, diff
+}
+
+// TestSupplyThinningFromRelayStatusFile is the fail-first wiring acceptance:
+// a thinning relay-status sample (colab 3 -> 1) must open the pool alert from
+// one sampling round, without a separate manual import step.
+func TestSupplyThinningFromRelayStatusFile(t *testing.T) {
+	r := newSupplyReplay(t)
+	r.opts.RelayStatusPath = filepath.Join(r.dir, "relay-status.json")
+
+	at := r.at(12, 0)
+	r.seedRelayStatus(t, at, 3, 3, 3)
+	r.collect(t, at)
+
+	at = at.Add(time.Minute)
+	r.seedRelayStatus(t, at, 1, 3, 3)
+	r.collect(t, at)
+
+	agents, _, _ := r.latestPool(t, "colab")
+	if agents != 1 {
+		t.Fatalf("colab relay_agents=%d, want 1 from relay-status groups[].agents", agents)
+	}
+	if open := r.openAlerts(t); !contains(open, "pool_agents_low:colab") {
+		t.Fatalf("thinning sample did not open colab low-watermark alert: %v", open)
+	}
 }
 
 // TestSupplyWatermarkReplay is F1+F2: four all-dead waves, the 09:18

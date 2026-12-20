@@ -147,7 +147,7 @@ func cmdDB(args []string) {
 		dbCollectDash(dashCollectCLIOptions{
 			dbPath: *dbPath, socket: *socket, backendsPath: *backendsPath, leasesPath: lp,
 			colabLease: cp, kaggleLease: kp, modelScopeLease: mp, modelScopeAILease: mapi,
-			sessionsPath: sp, interval: *collectInterval, once: *collectOnce,
+			sessionsPath: sp, relayStatusPath: *statusPath, interval: *collectInterval, once: *collectOnce,
 			jsonOut: *jsonOut, lockTimeout: *collectLockTimeout,
 		})
 	case "cred-events":
@@ -193,7 +193,7 @@ import-dash            [-db PATH] [-backends PATH] [-leases PATH] [-colab-lease 
                        从 dash legacy JSON/JSONL/lanequeue 回填 components/leases/sessions/events/lane_queue 快照与观测水位（缺失文件跳过，不伪造已观测空集）
 collect-dash           [-db PATH] [-socket PATH] [-backends PATH] [-leases PATH] [-colab-lease PATH]
                        [-kaggle-lease PATH] [-modelscope-lease PATH] [-modelscope-ai-lease PATH] [-sessions PATH]
-                       [-interval 10s] [-once] [-json]
+                       [-relay-status PATH] [-interval 10s] [-once] [-json]
                        常驻/单轮采集 components/leases/sessions/events 入统一 DB（配置 socket 时经 owner 单写者；缺失文件=空态不报错，不伪造已观测空集）
 supply                 [-db PATH] [-json]   一行: 各池 relay agents + 未关告警（读取 schema v9 水位表）
 sched-telemetry        [-db PATH] [-json]   只读调度期0埋点: 租约生死/删失 + 补齐端到端耗时（缺失 DB=空态，不建库）

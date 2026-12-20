@@ -16,6 +16,7 @@ import (
 
 	"github.com/stickland1101/bridge/internal/bridgedb"
 	"github.com/stickland1101/bridge/internal/fslock"
+	"github.com/stickland1101/bridge/internal/relayctl"
 	"github.com/stickland1101/bridge/internal/router"
 	"github.com/stickland1101/bridge/internal/sched"
 	"github.com/stickland1101/bridge/internal/sessionlog"
@@ -40,6 +41,9 @@ type Options struct {
 	// InboxRoot overrides the lane-inbox root (tests/keepers).
 	SupplyPolicy bridgedb.SupplyPolicy
 	InboxRoot    string
+	// RelayStatusPath is the relay-status.json to mirror into the unified DB
+	// before sampling supply. Empty disables the relay ingest.
+	RelayStatusPath string
 	// LockTimeout bounds waiting for the SQLite writer lock (or for a
 	// configured owner socket to come back) before the pass fails. Zero uses
 	// DefaultLockTimeout; a negative value keeps the old fail-fast behavior.
@@ -169,6 +173,7 @@ func CollectOnce(ctx context.Context, opts Options) (Result, error) {
 		eventInputs = EventInputs(events, nowMS)
 	}
 	now := opts.Now()
+	publishRelayStatus(ctx, opts, &res)
 	supply := buildSupplyInput(opts, leases, leaseSources, leasesPresent, now)
 
 	snap := bridgedb.DashSnapshot{
@@ -277,6 +282,55 @@ func publishDashSnapshot(ctx context.Context, opts Options, snap bridgedb.DashSn
 		if backoff < time.Second {
 			backoff *= 2
 		}
+	}
+}
+
+// publishRelayStatus mirrors the authoritative relay-status.json into the
+// unified DB before the supply watermark is sampled. Without this the supply
+// alert path has no relay source in deployments where the relay process was
+// not started with a DB mirror, so a thinning pool would never alert. Relay
+// errors are diagnostics only: the dash domains and the watermark (with
+// relay_observed=0) still proceed.
+func publishRelayStatus(ctx context.Context, opts Options, res *Result) {
+	path := strings.TrimSpace(opts.RelayStatusPath)
+	if path == "" {
+		return
+	}
+	st, err := relayctl.ObserveStatus(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			res.Skipped = append(res.Skipped, "relay:"+path)
+		} else {
+			res.Skipped = append(res.Skipped, "relay:"+err.Error())
+		}
+		return
+	}
+	observedAtMS := st.Updated * 1000
+	if observedAtMS <= 0 {
+		res.Skipped = append(res.Skipped, "relay:no-timestamp:"+path)
+		return
+	}
+	if len(st.Groups) == 0 {
+		res.Skipped = append(res.Skipped, "relay:no-groups:"+path)
+		return
+	}
+	snap := relayctl.OwnerSnapshot(st, observedAtMS)
+	if socket := strings.TrimSpace(opts.Socket); socket != "" {
+		if _, err := stateowner.NewClient(socket).PublishRelay(ctx, snap); err != nil && !errors.Is(err, bridgedb.ErrConflict) {
+			res.Skipped = append(res.Skipped, "relay:"+err.Error())
+		}
+		return
+	}
+	store, err := bridgedb.Open(ctx, bridgedb.Options{
+		Path: opts.DBPath, Role: opts.Role, WriterLockTimeout: opts.LockTimeout,
+	})
+	if err != nil {
+		res.Skipped = append(res.Skipped, "relay:"+err.Error())
+		return
+	}
+	defer store.Close()
+	if _, err := store.PublishRelaySnapshot(ctx, snap); err != nil && !errors.Is(err, bridgedb.ErrConflict) {
+		res.Skipped = append(res.Skipped, "relay:"+err.Error())
 	}
 }
 
