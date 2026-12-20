@@ -31,6 +31,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import math
 import os
@@ -274,6 +275,18 @@ def _redact(text: Any, *secrets: str) -> str:
 def _redact_bytes(data: bytes, *secrets: str) -> str:
     """把 Kaggle 输出按文本读取并在最终落盘前脱敏。"""
     return _redact(data.decode("utf-8", errors="replace"), *secrets)
+
+
+def _missing_path_suffix(exc: BaseException) -> str:
+    """缺文件异常附带的绝对路径（日志里不能只剩异常类型）。
+
+    ``FileNotFoundError.filename`` 由 ``open``/``subprocess`` 等填好；自己抛的
+    bootstrap 错误也必须用 ``(errno, msg, filename)`` 构造，保证这里取得到。
+    """
+    if not isinstance(exc, FileNotFoundError):
+        return ""
+    name = getattr(exc, "filename", None)
+    return f" path={name}" if name else ""
 
 
 def _as_int(value: Any, default: int = 0) -> int:
@@ -1566,7 +1579,9 @@ class KernelBuilder:
         dataset_sources: Iterable[str] | None = None,
     ) -> KernelSpec:
         if not self.bootstrap_path.is_file():
-            raise FileNotFoundError(f"bootstrap 不存在：{self.bootstrap_path}")
+            raise FileNotFoundError(
+                errno.ENOENT, "bootstrap 不存在", str(self.bootstrap_path)
+            )
         parent = self.root
         if parent is None:
             parent = Path(tempfile.mkdtemp(prefix="kaggle-lease-"))
@@ -2083,7 +2098,11 @@ class KaggleLeaseController:
             if self.builder.root is None:
                 shutil.rmtree(spec.workdir, ignore_errors=True)
         except Exception as exc:  # noqa: BLE001 — push 失败不拖垮整个 tick
-            self._last_error = _redact(f"push_failed:{type(exc).__name__}", nonce)
+            detail = _missing_path_suffix(exc)
+            # 路径是诊断关键信息，只替换已知 nonce，不做通用 token 形脱敏
+            # （否则长随机目录名会被打成 <redacted-token>，反而丢失确切路径）。
+            safe_detail = detail.replace(nonce, "<redacted>") if nonce else detail
+            self._last_error = f"push_failed:{type(exc).__name__}{safe_detail}"
             if nonce_dataset is not None:
                 try:
                     self.api.datasets_delete(nonce_dataset.ref, self._env(account))
@@ -2095,7 +2114,10 @@ class KaggleLeaseController:
                     _log(
                         f"dataset_delete_failed account={account.slug} err={type(cleanup_exc).__name__}"
                     )
-            _log(f"push_failed account={account.slug} err={type(exc).__name__}")
+            _log(
+                f"push_failed account={account.slug} "
+                f"err={type(exc).__name__}{safe_detail}"
+            )
             return None
         finally:
             if dataset_root is not None:

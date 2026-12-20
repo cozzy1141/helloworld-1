@@ -93,6 +93,10 @@ RUN pip install --no-cache-dir -r requirements.txt \
 # tests/test_executor_yaml_packaging_20261212.py。
 COPY executor.yaml ./
 COPY harness/ ./harness/
+# kaggle/bootstrap.py 是 KernelBuilder 的默认模板（DEFAULT_BOOTSTRAP =
+# harness/../kaggle/bootstrap.py）。漏拷时容器内 push 每轮 FileNotFoundError；
+# 回归见 tests/test_kaggle_push_filenotfound_20261220.py。
+COPY kaggle/ ./kaggle/
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint
 # Go 自证脚本烘进镜像（EXECUTOR-GO-TOOLCHAIN-0118）：镜像里可直接
 # `verify-go-toolchain` 复验 which go / 版本 / temp-module go test，

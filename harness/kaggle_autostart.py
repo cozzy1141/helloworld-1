@@ -16,12 +16,15 @@
   * 子进程 ``close_fds=True`` + ``start_new_session=True``：不继承 keepalive
     的 flock fd 9，也不会因启动它的 shell 退出而被杀。
 
-生产自启机制唯一：由 ``harness/keepalive.sh`` 在 cron 中调用本脚本。
+生产自启机制：容器 entrypoint 以 ``--loop`` 常驻调用本脚本（推荐，重建容器
+不丢）；宿主机 cron -> ``harness/keepalive.sh`` 是遗留/兼容路径。两者共用
+``kaggle-autostart.lock`` 单实例锁，不会同时拉起两个控制器。
 """
 
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import signal
@@ -495,6 +498,50 @@ def run_once(
     )
 
 
+def _acquire_state_lock(state_dir: str | Path) -> int | None:
+    """单实例锁：容器 loop 与宿主机 cron 同时调用时只允许一个真正检查。
+
+    flock 跟着打开的 fd 走；返回 fd 由调用方持有到进程/本轮结束。拿不到锁
+    （已有实例在跑）返回 None，调用方安静跳过而不是再拉起一个控制器。
+    """
+    path = Path(state_dir).expanduser() / "kaggle-autostart.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def run_loop(
+    *,
+    run: Callable[[], int],
+    sleep: Callable[[float], None] = time.sleep,
+    interval_s: float = float(DEFAULT_INTERVAL_S),
+    iterations: int | None = None,
+) -> int:
+    """周期性执行 ``run``（容器 entrypoint 用），返回最后一轮 rc。
+
+    ``iterations`` 仅供测试注入；生产为 None 表示一直跑到容器退出。每次
+    调用之间固定 sleep，但不会修改任何错峰参数。
+    """
+    done = 0
+    last_rc = 0
+    while iterations is None or done < iterations:
+        last_rc = int(run())
+        done += 1
+        if iterations is not None and done >= iterations:
+            break
+        sleep(max(1.0, float(interval_s)))
+    return last_rc
+
+
 def _parse_backoff(raw: str) -> tuple[int, ...]:
     vals: list[int] = []
     for part in raw.split(","):
@@ -549,11 +596,21 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--now", type=float, default=None, help="override clock (tests)")
     p.add_argument("--dry-run", action="store_true", help="inspect/alert only; do not spawn/kill")
     p.add_argument("--json", action="store_true", help="emit structured result JSON to stdout")
+    p.add_argument(
+        "--loop",
+        action="store_true",
+        help="keep checking every --interval seconds (container entrypoint)",
+    )
+    p.add_argument(
+        "--loop-iterations",
+        type=int,
+        default=0,
+        help=argparse.SUPPRESS,
+    )
     return p
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    args = _build_parser().parse_args(argv)
+def _run_from_args(args: argparse.Namespace) -> int:
     state_dir = args.state_dir or str(_default_state_dir())
     log_path = args.log or str(Path(state_dir).expanduser() / "logs" / "kaggle-controller.log")
     try:
@@ -583,6 +640,29 @@ def main(argv: Sequence[str] | None = None) -> int:
     if res.get("action") in ("spawn_failed", "terminate_failed"):
         return 1
     return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    state_dir = args.state_dir or str(_default_state_dir())
+    lock_fd = _acquire_state_lock(state_dir)
+    if lock_fd is None:
+        print(
+            "[kaggle-autostart] another instance holds the lock; skip",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 0
+    try:
+        if not args.loop:
+            return _run_from_args(args)
+        return run_loop(
+            run=lambda: _run_from_args(args),
+            interval_s=float(args.interval),
+            iterations=args.loop_iterations or None,
+        )
+    finally:
+        os.close(lock_fd)
 
 
 if __name__ == "__main__":
