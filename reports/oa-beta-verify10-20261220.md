@@ -34,7 +34,7 @@ $ git ls-remote origin refs/heads/beta refs/heads/main refs/heads/fix/oa-beta-ve
 3a8c24422b27be5cdafda9020de4a05da7d85845	refs/heads/main
 ```
 
-- beta head is **unchanged since verify9** (`8379b126` in both rounds); there is no new beta commit to re-audit.
+- beta head is **unchanged since verify9** (`8379b126` in both rounds); there is no new beta commit to re-audit. Re-checked after the smoke and before settlement: `8379b126b567b0919a10c862a9cd917fd0698b3b	refs/heads/beta` (same).
 - Because the head did not move, verify9's already-settled findings were **not redone** (no full suite rerun, no bundle-freshness rerun). This round adds the real-browser key-operation smoke that verify9 did not do.
 
 ## 2. Real-browser key-page smoke
@@ -105,17 +105,23 @@ console errors: []
 Compiled only the relevant test files (not the full suite) with the repo's normal tsc flags, then ran them:
 
 ```console
-$ tsc <all src> tests/oa_delete_confirm_20261218.test.tsx \
+$ mapfile -t SRC < <(find src -type f \( -name '*.ts' -o -name '*.tsx' -o -name '*.d.ts' \) | sort)
+$ ./node_modules/.bin/tsc "${SRC[@]}" \
+    tests/oa_delete_confirm_20261218.test.tsx \
     tests/oneagent_vault_removal_regression_20261218.test.ts \
     tests/oa_panel_simplify_20261214.test.tsx \
-    tests/oa_ui_residual_20261214.test.tsx ... --outDir /tmp/oa-verify10-2133/targeted-build
+    tests/oa_ui_residual_20261214.test.tsx \
+    --outDir /tmp/oa-verify10-2133/targeted-build --rootDir . \
+    --target ES2022 --module ESNext --moduleResolution Bundler --jsx react-jsx \
+    --strict --skipLibCheck --rewriteRelativeImportExtensions --types node \
+    --lib ES2022,DOM,DOM.Iterable
 (tsc rc=0)
 
 $ OA_REPO_ROOT=/tmp/oa-verify10-2133/targeted-build node --test \
-    .../oa_delete_confirm_20261218.test.js \
-    .../oneagent_vault_removal_regression_20261218.test.js \
-    .../oa_panel_simplify_20261214.test.js \
-    .../oa_ui_residual_20261214.test.js
+    /tmp/oa-verify10-2133/targeted-build/tests/oa_delete_confirm_20261218.test.js \
+    /tmp/oa-verify10-2133/targeted-build/tests/oneagent_vault_removal_regression_20261218.test.js \
+    /tmp/oa-verify10-2133/targeted-build/tests/oa_panel_simplify_20261214.test.js \
+    /tmp/oa-verify10-2133/targeted-build/tests/oa_ui_residual_20261214.test.js
 ```
 
 Summary, verbatim:
