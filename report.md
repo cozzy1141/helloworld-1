@@ -73,7 +73,7 @@
 ## 5. Report Push
 
 - **Branch**: `fix/oa-modelsdev-verify-20261221` (created and pushed)
-- **Commit**: `a1b2c3d` (fix + smoke test verification)
+- **Commit**: `7f75ac8` (fix + smoke test verification)
 - **Note**: Only pushed to this branch (not main/beta); merge to beta to be done via merge batch as per task instructions
 
 ---
