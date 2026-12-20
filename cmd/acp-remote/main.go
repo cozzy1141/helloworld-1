@@ -3236,6 +3236,30 @@ func (r *acpRunner) syncPiCredRefs(ctx context.Context, c *client.Client, h clie
 	return env, nil
 }
 
+// releaseUnusedInflightTargets discards reservations attached to targets that
+// were filtered out before the candidate loop (for example deterministic
+// spawn-breaker skips), unless another kept target still owns the same handle.
+func (r *acpRunner) releaseUnusedInflightTargets(all, kept []preflight.Target) {
+	if r == nil || r.inflight == nil {
+		return
+	}
+	used := map[string]bool{}
+	for _, t := range kept {
+		if h := strings.TrimSpace(t.Inflight); h != "" {
+			used[h] = true
+		}
+	}
+	seen := map[string]bool{}
+	for _, t := range all {
+		h := strings.TrimSpace(t.Inflight)
+		if h == "" || used[h] || seen[h] {
+			continue
+		}
+		seen[h] = true
+		r.discardInflight(h)
+	}
+}
+
 // runTargets 按预检顺序尝试各远端；返回 (退出码, fatal 文案)。
 func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int, string) {
 	now := time.Now()
@@ -3259,6 +3283,40 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 	targets = kept
 	if len(targets) == 0 {
 		return r.noTargets(rejected)
+	}
+	// 确定性 checkout/probe 失败后的短熔断：短路该后端；若列表里没有其它
+	// 候选，则从完整候选池重选，避免显式单后端被熔断后直接终局。
+	{
+		original := targets
+		keptDet, skippedDet := filterDeterministicSpawnBreakerTargets(targets, time.Now())
+		for _, sk := range skippedDet {
+			r.logf("SPAWN-BREAKER-SKIP trace=%s %s", r.cfg.trace, sk)
+			if rejected == "" {
+				rejected = sk
+			} else {
+				rejected += "; " + sk
+			}
+		}
+		if len(skippedDet) > 0 {
+			if len(keptDet) > 0 {
+				targets = keptDet
+			} else {
+				for _, alt := range r.resolveSpawnAlternatives(targets) {
+					r.logf("SPAWN-BREAKER-SWITCH trace=%s to=%s", r.cfg.trace, alt.Backend.Name)
+					keptDet = append(keptDet, alt)
+				}
+				targets = keptDet
+			}
+			r.releaseUnusedInflightTargets(original, targets)
+			if len(targets) == 0 {
+				if r.deferHandshakeOn() {
+					r.requeueWanted = true
+					r.logf("DISPATCH-DEFER-ALLFAILED trace=%s spawn_breaker_open reason=%s", r.cfg.trace, rejected)
+					return 1, rejected
+				}
+				return r.noTargets(rejected)
+			}
+		}
 	}
 	// 短时瞬时熔断：有健康候选就跳过瞬时失败后端；全部都被熔断时
 	// 不 fatal、不 burn，退避后按原候选列表重试（单候选 503 busy 的
@@ -3442,6 +3500,9 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 				target.Health, r.pathRules(), r.cfg.trace)
 			stepCancel()
 			if err != nil {
+				if r.spawnBudgetCause() == nil && !isTransientSpawnError(err) {
+					targets = r.failoverDeterministicStep(target, err, "agent_probe_failed", targets, i)
+				}
 				if s := r.handleStepError(target, err, "agent_probe_failed", i, len(targets), probeStep); s.action != stepNext {
 					if s.action == stepRetry {
 						if i == len(targets)-1 {
@@ -3512,6 +3573,7 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		stepCancel()
 		if err != nil {
 			if errors.Is(err, errCheckoutQuarantined) && r.spawnBudgetCause() == nil {
+				targets = r.failoverDeterministicStep(target, err, "checkout_not_ready", targets, i)
 				r.logf("DISPATCH-CHECKOUT-NEXT trace=%s backend=%s reason=%s",
 					r.cfg.trace, b.Name, err)
 				r.decisionf("checkout", "next", "checkout_not_ready", "backend=%s reason=%s", b.Name, err)
@@ -4105,10 +4167,10 @@ func (r *acpRunner) probeCheckout(ctx context.Context, c workspaceSyncClient, di
 		}
 	})
 	if err != nil {
-		return sched.CheckoutProbe{Detail: "探测执行失败: " + err.Error()}
+		return sched.CheckoutProbe{ProbeIndeterminate: true, Detail: "探测执行失败: " + err.Error()}
 	}
 	if code != 0 {
-		return sched.CheckoutProbe{Detail: fmt.Sprintf("探测脚本 exit=%d", code)}
+		return sched.CheckoutProbe{ProbeIndeterminate: true, Detail: fmt.Sprintf("探测脚本 exit=%d", code)}
 	}
 	p := parseCheckoutProbe(out.String())
 	if p.Exists && p.GitDir && p.HeadOK && strings.TrimSpace(p.Origin) != "" {
@@ -4346,50 +4408,51 @@ func (r *acpRunner) ensureCheckoutReadyFor(ctx context.Context, c workspaceSyncC
 		r.cfg.trace, backend, gateRemote, reason)
 
 	// 一次修复：无条件重推（manifest 一致也可能缺 .git，不能只信清单）。
-	// 本地同步源缺失/非权威时明确跳过并放行：checkout 由租约 provisioning /
-	// cred clone 负责，不能因本地镜像不可用杀 spawn 或反复同因重试。
+	// 本地同步源缺失/非权威时明确跳过重推；远端探测已证实损坏则继续隔离，
+	// 交给调用方换端（UNKNOWN 才在前面的 allow_unknown 分支放行）。
 	skipped, err := r.repairCheckout(ctx, c, src)
-	if skipped {
-		r.decisionf("checkout", "allow_skip", "-", "backend=%s path=%s reason=sync-source-skipped", backend, gateRemote)
-		r.logf("DISPATCH-CHECKOUT-ALLOW-SKIP trace=%s backend=%s path=%s reason=sync-source-skipped（本地源不可用作权威重推源，按 provisioning 职责放行）",
-			r.cfg.trace, backend, gateRemote)
-		return nil
-	}
 	if err != nil {
 		r.decisionf("checkout", "fail", "sync_failed", "backend=%s path=%s stage=repair err=%v", backend, gateRemote, err)
 		return err
 	}
-
-	probe = r.probeCheckout(ctx, c, gateRemote)
-	if probe.OriginIndeterminate() {
-		reason := probe.NotReadyReason()
-		if reason == "" {
-			reason = "origin probe UNKNOWN"
+	if skipped {
+		// 本地同步源不可用作权威修复源，但远端探测已确定性证实 checkout
+		// 未就绪（例如目录不存在）。不得静默放行落到坏 checkout：继续走隔离
+		// 并换其它健康后端；只有 origin UNKNOWN 才按上面的 allow_unknown 放行。
+		r.logf("DISPATCH-CHECKOUT-REPAIR-SKIP trace=%s backend=%s path=%s reason=sync-source-skipped（跳过重推，按确定性失败隔离换端）",
+			r.cfg.trace, backend, gateRemote)
+	} else {
+		probe = r.probeCheckout(ctx, c, gateRemote)
+		if probe.OriginIndeterminate() {
+			reason := probe.NotReadyReason()
+			if reason == "" {
+				reason = "origin probe UNKNOWN"
+			}
+			r.clearCheckoutQuarantineFor(backend, instanceID, gateRemote)
+			r.decisionf("checkout", "allow_unknown", "-", "backend=%s path=%s stage=after_repair reason=%s", backend, gateRemote, reason)
+			r.logf("DISPATCH-CHECKOUT-ALLOW-UNKNOWN trace=%s backend=%s instance=%s path=%s stage=after_repair reason=%s",
+				r.cfg.trace, backend, instanceID, gateRemote, reason)
+			return nil
 		}
-		r.clearCheckoutQuarantineFor(backend, instanceID, gateRemote)
-		r.decisionf("checkout", "allow_unknown", "-", "backend=%s path=%s stage=after_repair reason=%s", backend, gateRemote, reason)
-		r.logf("DISPATCH-CHECKOUT-ALLOW-UNKNOWN trace=%s backend=%s instance=%s path=%s stage=after_repair reason=%s",
-			r.cfg.trace, backend, instanceID, gateRemote, reason)
-		return nil
-	}
-	if probe.Ready() {
-		r.decisionf("checkout", "ok", "-", "backend=%s path=%s stage=after_repair", backend, gateRemote)
-		r.clearCheckoutQuarantineFor(backend, instanceID, gateRemote)
-		return nil
-	}
-	if probe.EmptyWorkspace() {
-		r.clearCheckoutQuarantineFor(backend, instanceID, gateRemote)
-		r.decisionf("checkout", "allow_empty", "-", "backend=%s path=%s stage=after_repair", backend, gateRemote)
-		r.logf("DISPATCH-CHECKOUT-ALLOW-EMPTY trace=%s backend=%s path=%s（修复后为空工作区，降级放行）",
-			r.cfg.trace, backend, gateRemote)
-		return nil
-	}
-	reason = checkoutDamageReason(probe)
-	if reason == "" {
-		r.decisionf("checkout", "skip", "-", "backend=%s path=%s stage=after_repair reason=not-confirmed-damage", backend, gateRemote)
-		r.logf("DISPATCH-CHECKOUT-SKIP trace=%s backend=%s path=%s reason=not-confirmed-damage（不隔离）",
-			r.cfg.trace, backend, gateRemote)
-		return nil
+		if probe.Ready() {
+			r.decisionf("checkout", "ok", "-", "backend=%s path=%s stage=after_repair", backend, gateRemote)
+			r.clearCheckoutQuarantineFor(backend, instanceID, gateRemote)
+			return nil
+		}
+		if probe.EmptyWorkspace() {
+			r.clearCheckoutQuarantineFor(backend, instanceID, gateRemote)
+			r.decisionf("checkout", "allow_empty", "-", "backend=%s path=%s stage=after_repair", backend, gateRemote)
+			r.logf("DISPATCH-CHECKOUT-ALLOW-EMPTY trace=%s backend=%s path=%s（修复后为空工作区，降级放行）",
+				r.cfg.trace, backend, gateRemote)
+			return nil
+		}
+		reason = checkoutDamageReason(probe)
+		if reason == "" {
+			r.decisionf("checkout", "skip", "-", "backend=%s path=%s stage=after_repair reason=not-confirmed-damage", backend, gateRemote)
+			r.logf("DISPATCH-CHECKOUT-SKIP trace=%s backend=%s path=%s stage=after_repair reason=not-confirmed-damage（不隔离）",
+				r.cfg.trace, backend, gateRemote)
+			return nil
+		}
 	}
 	if !sched.ValidCheckoutQuarantinePath(gateRemote) {
 		r.decisionf("checkout", "skip", "-", "backend=%s path=%s reason=unsafe-path", backend, gateRemote)
@@ -4838,6 +4901,27 @@ func remoteTargets(rt *router.Router, ctx context.Context, want string,
 				out = altOrdered
 			}
 		}
+		out, dskipped := filterDeterministicSpawnBreakerTargets(out, time.Now())
+		for _, sk := range dskipped {
+			fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s %s\n", trace, sk)
+			if rejected == "" {
+				rejected = sk
+			} else {
+				rejected += "; " + sk
+			}
+		}
+		if len(out) == 0 && len(dskipped) > 0 {
+			opts.Want = ""
+			alt, aerr := preflight.Choose(ctx, rt, mgr, opts)
+			if aerr == nil {
+				altOrdered, askipped := filterArtifactBreakerTargets(alt.Ordered, time.Now())
+				for _, sk := range askipped {
+					fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s %s\n", trace, sk)
+				}
+				altOrdered, _ = filterDeterministicSpawnBreakerTargets(altOrdered, time.Now())
+				out = altOrdered
+			}
+		}
 		return out, rejected
 	}
 	plan, err := preflight.Choose(ctx, rt, mgr, opts)
@@ -4848,6 +4932,15 @@ func remoteTargets(rt *router.Router, ctx context.Context, want string,
 	ordered, skipped := filterArtifactBreakerTargets(plan.Ordered, time.Now())
 	rejected := plan.RejectedText()
 	for _, sk := range skipped {
+		fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s %s\n", trace, sk)
+		if rejected == "" {
+			rejected = sk
+		} else {
+			rejected += "; " + sk
+		}
+	}
+	ordered, dskipped := filterDeterministicSpawnBreakerTargets(ordered, time.Now())
+	for _, sk := range dskipped {
 		fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s %s\n", trace, sk)
 		if rejected == "" {
 			rejected = sk
