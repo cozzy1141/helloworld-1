@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -413,6 +415,111 @@ func TestRunWatchDuplicateLeavesOwnerFilesAlone(t *testing.T) {
 	cancel()
 	if err := <-ownerDone; err != nil {
 		t.Fatalf("owner KeepAlive: %v", err)
+	}
+}
+
+// TestRunWatchBrokerDuplicateLeavesOwnerFilesAlone covers the cross-host /
+// cross-container duplicate path. The owner already holds the broker watcher
+// slot but not this process's in-process slot or host flock, so the rival
+// bootstrap succeeds, writes no files until it claims the broker slot, then
+// loses the claim. It must preserve the owner's env/token files byte-for-byte
+// while revoking only its own rival capability; before the fix it overwrote
+// the files before KeepAlive discovered the broker duplicate and then left a
+// revoked token behind, which made dispatch fail with 401 token-revoked.
+func TestRunWatchBrokerDuplicateLeavesOwnerFilesAlone(t *testing.T) {
+	f := newCLIFixture(t, true)
+	dir := t.TempDir()
+	specPath := writeDecl(t, dir)
+	raw, err := os.ReadFile(specPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec2 := filepath.Join(dir, "lease-copy.json")
+	if err := os.WriteFile(spec2, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	client, err := credbroker.NewLeaseClient(f.socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec, err := credtools.ParseLeaseSpec(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, err := client.Bootstrap(context.Background(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Claim the broker-side watcher slot as an external owner would (a second
+	// host/container sharing the lease but not this process or host flock).
+	tr := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", f.socket)
+	}}
+	defer tr.CloseIdleConnections()
+	hc := &http.Client{Transport: tr, Timeout: 5 * time.Second}
+	claimBody, err := json.Marshal(map[string]any{
+		"token": owner.Token, "lease": spec.Lease, "lane": spec.Lane,
+		"owner": "external-owner", "action": "claim", "ttl_s": 300,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := hc.Post("http://broker/v1/lease/watch", "application/json", bytes.NewReader(claimBody))
+	if err != nil {
+		t.Fatalf("claim owner watcher slot: %v", err)
+	}
+	rawResp, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("claim owner watcher slot status=%d body=%s", resp.StatusCode, rawResp)
+	}
+
+	env2 := filepath.Join(dir, "lane.env")
+	tok2 := filepath.Join(dir, "lease.token")
+	const ownerEnv = "BRIDGE_CRED_LANE=lane-cli\nBRIDGE_CRED_TOKEN=owner-env-sentinel\n"
+	const ownerTok = "owner-token-sentinel\n"
+	for path, body := range map[string]string{env2: ownerEnv, tok2: ownerTok} {
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var out, errb bytes.Buffer
+	code := run(context.Background(), []string{
+		"watch", "-spec", spec2, "-broker-url", "http://127.0.0.1:18996",
+		"-env-out", env2, "-token-out", tok2,
+	}, envFunc(map[string]string{
+		credbroker.EnvLeaseBootstrap: "on",
+		"BRIDGE_CRED_ADMIN_SOCKET":   f.socket,
+	}), &out, &errb)
+
+	if code != 1 {
+		t.Fatalf("duplicate watch exit = %d, want 1 (stderr=%s)", code, errb.String())
+	}
+	if !strings.Contains(errb.String(), "duplicate watcher") || !strings.Contains(errb.String(), "lease-cli") {
+		t.Fatalf("stderr %q does not name the duplicate watcher reason", errb.String())
+	}
+	for path, want := range map[string]string{env2: ownerEnv, tok2: ownerTok} {
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("owner file %s was removed: %v", path, err)
+		}
+		if string(got) != want {
+			t.Fatalf("duplicate watcher clobbered owner file %s", path)
+		}
+	}
+	var active, revoked int
+	for _, cap := range f.store.List() {
+		switch cap.Status {
+		case credbroker.StatusActive:
+			active++
+		case credbroker.StatusRevoked:
+			revoked++
+		}
+	}
+	if active != 1 || revoked != 1 {
+		t.Fatalf("caps active/revoked = %d/%d, want 1/1 (owner active, rival revoked)", active, revoked)
 	}
 }
 
