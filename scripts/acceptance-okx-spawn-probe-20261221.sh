@@ -4,11 +4,14 @@
 # Exercises the real critical path of the duplicate-watcher fix:
 #   build cmd/cred-broker + cmd/cred-lease from this worktree, start a private
 #   loopback broker with lease_bootstrap enabled, run a real `cred-lease watch`
-#   owner, then start a second `cred-lease watch` with different output paths
-#   (simulating a cross-container/cross-host duplicate that shares neither the
-#   process slot nor the host flock). The rival must lose the broker watcher
-#   slot, exit 1, revoke only its own capability with reason=duplicate-watcher,
-#   and leave the live owner's env/token files byte-for-byte untouched.
+#   owner, then start a second `cred-lease watch` with a copied spec path (so
+#   it shares neither the process slot nor the host flock, simulating a
+#   cross-container/cross-host duplicate). The rival's env/token paths are
+#   pre-seeded with the owner's bytes to model a shared output volume: before
+#   the fix the rival removed/overwrote those files and then left its revoked
+#   token behind. The rival must lose the broker watcher slot, exit 1, revoke
+#   only its own capability with reason=duplicate-watcher, and leave both the
+#   live owner's files and the pre-seeded destination bytes untouched.
 #
 # No real credential is used or printed. All state lives in a private TMPDIR.
 set -euo pipefail
@@ -146,7 +149,16 @@ chmod 600 "$RIVAL_SPEC"
 RIVAL_ENV="$TMP/rival-lane-okx.env"
 RIVAL_TOK="$TMP/rival-lease-okx.token"
 RIVAL_ERR="$TMP/rival.err"
-say "== start cross-host duplicate: cred-lease watch with different spec/env/token paths =="
+# Same-host owner+rival with identical output paths would be stopped by the
+# host flock before the broker watcher race. Pre-seed the rival's destination
+# paths with the owner's bytes instead: this is the shared-volume cross-host
+# duplicate case the fix protects (rival must not remove/write before claim).
+printf 'BRIDGE_CRED_LANE=lane-okx-smoke\nBRIDGE_CRED_TOKEN=owner-env-sentinel\n' >"$RIVAL_ENV"
+printf 'owner-token-sentinel\n' >"$RIVAL_TOK"
+chmod 600 "$RIVAL_ENV" "$RIVAL_TOK"
+BEFORE_RIVAL_ENV=$(sha256sum "$RIVAL_ENV" | awk '{print $1}')
+BEFORE_RIVAL_TOK=$(sha256sum "$RIVAL_TOK" | awk '{print $1}')
+say "== start cross-host duplicate: cred-lease watch with copied spec and pre-seeded shared output paths =="
 set +e
 BRIDGE_CRED_LEASE_BOOTSTRAP=on BRIDGE_CRED_ADMIN_SOCKET="$SOCK" \
   "$TMP/cred-lease" watch -spec "$RIVAL_SPEC" -broker-url "$BROKER_URL" \
@@ -158,8 +170,11 @@ sanitize <"$RIVAL_ERR" | sed 's/^/  rival: /'
 [ "$RIVAL_RC" = 1 ] || fail "rival exit=$RIVAL_RC, want 1"
 grep -qi 'duplicate watcher' "$RIVAL_ERR" || fail "rival stderr does not name duplicate watcher"
 grep -q 'lease-okx-smoke' "$RIVAL_ERR" || fail "rival stderr does not name lease"
-[ ! -e "$RIVAL_ENV" ] || fail "rival wrote its own env file"
-[ ! -e "$RIVAL_TOK" ] || fail "rival wrote its own token file"
+[ -e "$RIVAL_ENV" ] || fail "rival removed the pre-seeded env file"
+[ -e "$RIVAL_TOK" ] || fail "rival removed the pre-seeded token file"
+[ "$(sha256sum "$RIVAL_ENV" | awk '{print $1}')" = "$BEFORE_RIVAL_ENV" ] || fail "rival overwrote the pre-seeded env file"
+[ "$(sha256sum "$RIVAL_TOK" | awk '{print $1}')" = "$BEFORE_RIVAL_TOK" ] || fail "rival overwrote the pre-seeded token file"
+say "pre-seeded owner destination files preserved byte-for-byte (env=$BEFORE_RIVAL_ENV token=$BEFORE_RIVAL_TOK)"
 kill -0 "$OWNER_PID" 2>/dev/null || fail "owner watcher died after duplicate attempt"
 AFTER_ENV=$(sha256sum "$ENV_OUT" | awk '{print $1}')
 AFTER_TOK=$(sha256sum "$TOK_OUT" | awk '{print $1}')
