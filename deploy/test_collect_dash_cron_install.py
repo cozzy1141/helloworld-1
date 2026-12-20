@@ -5,6 +5,7 @@ Run: python3 deploy/test_collect_dash_cron_install.py
 """
 import hashlib
 import os
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -30,6 +31,24 @@ def schedule_lines(path):
 
 
 class CollectDashCronInstallTest(unittest.TestCase):
+    def fake_docker(self, root, *, running="true", exec_rc=0):
+        """A docker stand-in: inspect reports state, exec records its argv."""
+        args_log = root / "docker-args.log"
+        script = root / "fake-docker"
+        script.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            "case \"${1:-}\" in\n"
+            f"  inspect) echo {running} ;;\n"
+            "  exec) shift; printf '%s\\n' \"$*\" >> "
+            f"{shlex.quote(str(args_log))}; exit {exec_rc} ;;\n"
+            "  *) echo \"fake docker: unexpected $*\" >&2; exit 2 ;;\n"
+            "esac\n",
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+        return script, args_log
+
     def run_installer(self, *args):
         return subprocess.run(
             ["bash", str(INSTALLER), *map(str, args)],
@@ -110,6 +129,73 @@ class CollectDashCronInstallTest(unittest.TestCase):
             target = root / "bridge-collect-dash"
             self.assertEqual(sha256(target), sha256(CRON))
             self.assertEqual(len(schedule_lines(target)), 1)
+
+    def test_check_requires_matching_cron_and_reads_dash_db(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cron_file = root / "crontab.tmp"
+            log = root / "state/collect-dash.cron.log"
+            proc = self.run_installer(
+                "--enable", "--cron-file", cron_file, "--log", log)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            docker, args_log = self.fake_docker(root)
+
+            proc = self.run_installer(
+                "--check", "--cron-file", cron_file, "--docker", docker,
+                "--dash-db", "/container/state/bridge.db",
+                "--dash-bridge", "/usr/local/bin/bridge")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("installed:", proc.stdout)
+            self.assertIn("dash db read: ok", proc.stdout)
+            called = args_log.read_text(encoding="utf-8")
+            self.assertIn(
+                "bridge-dash /usr/local/bin/bridge db health "
+                "-db /container/state/bridge.db -json", called)
+
+            # Drift must fail before any dash DB access.
+            with cron_file.open("a", encoding="utf-8") as f:
+                f.write("\n# drift\n")
+            proc = self.run_installer(
+                "--check", "--cron-file", cron_file, "--docker", docker)
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("drift:", proc.stderr)
+
+    def test_check_fails_when_dash_container_is_not_running(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cron_file = root / "crontab.tmp"
+            log = root / "state/collect-dash.cron.log"
+            self.assertEqual(self.run_installer(
+                "--enable", "--cron-file", cron_file, "--log", log).returncode, 0)
+            docker, _ = self.fake_docker(root, running="false")
+            proc = self.run_installer(
+                "--check", "--cron-file", cron_file, "--docker", docker)
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("dash 容器未运行", proc.stderr)
+
+    def test_check_no_db_check_skips_docker(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cron_file = root / "crontab.tmp"
+            log = root / "state/collect-dash.cron.log"
+            self.assertEqual(self.run_installer(
+                "--enable", "--cron-file", cron_file, "--log", log).returncode, 0)
+            proc = self.run_installer(
+                "--check", "--no-db-check", "--cron-file", cron_file,
+                "--docker", root / "does-not-exist")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertNotIn("dash db read", proc.stdout)
+
+    def test_deploy_scripts_and_makefile_wire_collect_cron(self):
+        compose = (ROOT / "deploy/docker/run-control-compose.sh").read_text(encoding="utf-8")
+        docker = (ROOT / "deploy/docker/run-control-docker.sh").read_text(encoding="utf-8")
+        makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+        for text in (compose, docker):
+            self.assertIn("deploy/collect-dash-cron/install.sh --enable", text)
+        self.assertIn("deploy/collect-dash-cron/install.sh --check", compose)
+        for target in ("test-collect-cron", "collect-cron-install",
+                       "collect-cron-check", "collect-cron-verify"):
+            self.assertIn(f"{target}:", makefile)
 
     def test_temp_crontab_file_two_installs_disable_and_uninstall(self):
         with tempfile.TemporaryDirectory() as td:

@@ -8,6 +8,10 @@
 #      and reports ok when they match, mismatch when a pool row is missing.
 #   4. a real collect pass changes bridge.db rows (0/absent -> 5 -> 6 leases),
 #      with per-kind counts and the source_observations watermark matching.
+#   5. the read-only freshness verifier accepts a fresh, repo-matching install
+#      and rejects stale/missing/drifted state without modifying bridge.db.
+#   6. `install.sh --check` reads the collected DB through the dash container
+#      path (docker exec stand-in) and fails closed on cron drift.
 #
 # Usage: bash scripts/acceptance-collect-cron-solidify-20261220.sh
 set -euo pipefail
@@ -328,6 +332,35 @@ if r.get("ok") or r["cron"]["state"] != "drift":
     raise SystemExit(f"FAIL: drift cron report {r['cron']}")
 print("PASS: drifted cron fails")
 PY
+
+echo
+echo "== 6. installer --check: cron source + dash DB read =="
+fake_docker="$work/fake-docker"
+cat >"$fake_docker" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+case "\${1:-}" in
+  inspect) echo true ;;
+  exec) shift 3; exec "$bin" "\$@" ;;
+  *) echo "fake docker: unexpected \$*" >&2; exit 2 ;;
+esac
+EOF
+chmod +x "$fake_docker"
+check_cron="$work/check-cron/bridge-collect-dash"
+bash "$installer" --enable --cron-file "$check_cron" --log "$work/check-cron/collect-dash.cron.log" >/dev/null
+echo "\$ bash deploy/collect-dash-cron/install.sh --check --cron-file $check_cron --docker $fake_docker --dash-db $row_db"
+bash "$installer" --check --cron-file "$check_cron" --docker "$fake_docker" \
+  --dash-db "$row_db" --dash-bridge /usr/local/bin/bridge >"$work/check.out"
+echo "rc=0 $(tr '\n' '|' <"$work/check.out")"
+grep -q '^dash db read: ok' "$work/check.out"
+printf '\n# drift\n' >>"$check_cron"
+drift_check_rc=0
+bash "$installer" --check --cron-file "$check_cron" --docker "$fake_docker" \
+  --dash-db "$row_db" >"$work/check-drift.out" 2>&1 || drift_check_rc=$?
+echo "drift_check_rc=$drift_check_rc $(tr '\n' '|' <"$work/check-drift.out")"
+[ "$drift_check_rc" = 1 ] || { echo "FAIL: drifted cron --check rc=$drift_check_rc want 1" >&2; exit 1; }
+grep -q '^drift:' "$work/check-drift.out"
+echo "PASS: --check matched repo cron, read dash DB via docker exec, and failed closed on drift"
 
 echo
 echo "ALL PASS"

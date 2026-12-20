@@ -24,6 +24,7 @@ REGRESS_ENV := $(TEST_ENV) RELAY_PORT=$(RELAY_PORT) BACKEND_PORT=$(BACKEND_PORT)
 	test-mcp-relay-override test-provider-status-retention test-disk-memory-governance \
 	test-disk-memory-audit \
 	test-relay-streamdrop-backtest test-wip-checkpoint test-live-shape-gate \
+	test-collect-cron collect-cron-install collect-cron-check collect-cron-verify \
 	windows-dist
 
 all: build
@@ -44,6 +45,19 @@ vuln:
 
 test:
 	go test ./...
+
+# collect-dash cron：安装器回归 + 仓内安装/只读检查/新鲜度校验入口。
+test-collect-cron:
+	python3 deploy/test_collect_dash_cron_install.py
+
+collect-cron-install:
+	bash deploy/collect-dash-cron/install.sh --enable
+
+collect-cron-check:
+	bash deploy/collect-dash-cron/install.sh --check
+
+collect-cron-verify:
+	python3 scripts/verify-collect-cron-freshness.py
 
 # lane 收件箱：lane_notify 工具 + 参考读者的单测（不需要控制面）
 test-lane-notify:
