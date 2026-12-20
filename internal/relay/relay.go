@@ -216,6 +216,73 @@ type StreamDropStats struct {
 	LastAt        int64             `json:"last_at,omitempty"`
 }
 
+// RegisterRejectStats 是 REGISTER 拒绝的可观测口径：total 是真实拒绝次数
+// （不受日志限频影响），logged/log_suppressed 是文本与生命周期日志的放行/
+// 抑制拆分，by_reason 保留每个原因的次数，last_at 是最近一次拒绝时间。
+type RegisterRejectStats struct {
+	Total         uint64            `json:"total"`
+	Logged        uint64            `json:"logged"`
+	LogSuppressed uint64            `json:"log_suppressed"`
+	ByReason      map[string]uint64 `json:"by_reason,omitempty"`
+	LastAt        int64             `json:"last_at,omitempty"`
+}
+
+// RegisterRejectStatsView 把两类 REGISTER 拒绝分开：lease（租约缺失/不符/
+// 失活）与 identity（runID 身份不符）。两者互不冲刷抑制窗口。
+type RegisterRejectStatsView struct {
+	Lease    RegisterRejectStats `json:"lease"`
+	Identity RegisterRejectStats `json:"identity"`
+}
+
+// rejectCounters 是 RegisterRejectStats 的内部累加器。日志可能被限频，
+// 这里的 total/by_reason 每次都增长；by_reason 的键是有限的原因文案。
+type rejectCounters struct {
+	total      atomic.Uint64
+	logged     atomic.Uint64
+	suppressed atomic.Uint64
+	lastUnix   atomic.Int64
+	reasons    sync.Map // reason -> *atomic.Uint64
+}
+
+func (c *rejectCounters) note(reason string, logged bool) {
+	c.total.Add(1)
+	if logged {
+		c.logged.Add(1)
+	} else {
+		c.suppressed.Add(1)
+	}
+	c.lastUnix.Store(time.Now().Unix())
+	if reason != "" {
+		v, _ := c.reasons.LoadOrStore(reason, &atomic.Uint64{})
+		v.(*atomic.Uint64).Add(1)
+	}
+}
+
+func (c *rejectCounters) snapshot() RegisterRejectStats {
+	out := RegisterRejectStats{
+		Total:         c.total.Load(),
+		Logged:        c.logged.Load(),
+		LogSuppressed: c.suppressed.Load(),
+		LastAt:        c.lastUnix.Load(),
+	}
+	c.reasons.Range(func(key, value any) bool {
+		reason, ok := key.(string)
+		if !ok || reason == "" {
+			return true
+		}
+		counter, ok := value.(*atomic.Uint64)
+		if !ok {
+			return true
+		}
+		if out.ByReason == nil {
+			out.ByReason = make(map[string]uint64)
+		}
+		out.ByReason[reason] = counter.Load()
+		return true
+	})
+	return out
+}
+
 // HotReloadStats 是 SyncBackends 热加载路径的累计口径。
 // LastAdded/LastRemoved 只保留最近一次产生变更的结果；Syncs 每轮都会增长，
 // 用来区分“轮询停了”和“轮询正常但后端没变”。
@@ -349,7 +416,13 @@ type Server struct {
 	// leaseRejectLog 记录 REGISTER lease reject 的限频状态，键是
 	// "name\x00lease"。租约轮换后旧执行端会用旧 lease 标识反复重试，
 	// 按 backend+旧标识 60s 抑制，窗口内只留首条并在下一次放行时带出计数。
-	leaseRejectLog sync.Map
+	leaseRejectLog   sync.Map
+	leaseRejectStats rejectCounters
+	// idRejectLog 记录 REGISTER-ID-REJECT 的限频状态，键是
+	// "name\x00reason"。不同 runID 抢健康同名隧道时，执行端会按退避节奏
+	// 持续重试；拒绝判定不变，但同一原因只留首条日志，并累计可观测计数。
+	idRejectLog   sync.Map
+	idRejectStats rejectCounters
 	// fenceRejectLog 记录 FENCE-REJECT 的限频状态，键是 "op\x00name"。
 	// 空载后端被探活方反复 forward 时，同一个 name 的拒绝曾经每 5 秒刷一行
 	// （问题清单 #48）；按 (op,name) 抑制 + 空载快速路径后，只有真 stale
@@ -936,6 +1009,9 @@ func (l leaseFileEntry) leaseActive(now int64) bool {
 //   - LeaseFilesByName 为空：回退旧语义（LeaseFiles/LeaseFile + backend==name + id==lease）。
 //     两种路径都区分"无活跃租约"与"标识不符"以便排查。
 func (s *Server) verifyLease(name, lease string) string {
+	// lease 是 opaque 标识，首尾空白不携带身份语义：环境变量行尾、JSON 缩进
+	// 残留都可能把同一个 ID 变成“不符”的误拒。只做归一化，不改变精确匹配。
+	lease = strings.TrimSpace(lease)
 	if lease == "" {
 		if s.cfg.LeaseGrace {
 			s.cfg.Logf("WARN REGISTER lease grace: name=%s 未带 lease 标识（过渡期放行，请尽快升级执行端）", name)
@@ -986,17 +1062,18 @@ func (s *Server) verifyLeaseInFiles(name, lease string, files []string, requireB
 			continue
 		}
 		for _, l := range doc.Leases {
+			leaseID := strings.TrimSpace(l.ID)
 			if requireBackend {
 				if l.Backend != name {
 					continue
 				}
 				scopedSeen = true
-				if l.ID == lease && l.leaseActive(now) {
+				if leaseID == lease && l.leaseActive(now) {
 					return ""
 				}
 				continue
 			}
-			if l.ID != lease {
+			if leaseID != lease {
 				continue
 			}
 			scopedSeen = true
@@ -1068,7 +1145,8 @@ func (s *Server) expectedLeaseSummary(name string) string {
 			continue
 		}
 		for _, l := range doc.Leases {
-			if !l.leaseActive(now) || l.ID == "" {
+			id := strings.TrimSpace(l.ID)
+			if !l.leaseActive(now) || id == "" {
 				continue
 			}
 			if requireBackend {
@@ -1078,7 +1156,7 @@ func (s *Server) expectedLeaseSummary(name string) string {
 			} else if !isLegacySharedTunnelName(name) && l.Backend != name {
 				continue
 			}
-			seen[l.ID] = true
+			seen[id] = true
 		}
 	}
 	if len(seen) == 0 {
@@ -1100,6 +1178,7 @@ func (s *Server) logLeaseReject(name, lease, reason string) {
 	v, _ := s.leaseRejectLog.LoadOrStore(name+"\x00"+lease, &rateLog{})
 	rl := v.(*rateLog)
 	ok, note := rl.allow(time.Now().Unix(), leaseRejectLogWindow())
+	s.leaseRejectStats.note(reason, ok)
 	if !ok {
 		return
 	}
@@ -1628,6 +1707,8 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	// colab 组：注册必须绑定到活跃租约（共享 token 只证明"知道密钥"，不证明
 	// "持有活跃租约"）。无活跃租约或 lease 标识不符一律拒绝并记日志。
+	// lease 是 opaque 标识，先去掉环境变量/JSON 残留的首尾空白，再做精确匹配。
+	msg.Lease = strings.TrimSpace(msg.Lease)
 	if s.cfg.RequireLease {
 		if reason := s.verifyLease(msg.Name, msg.Lease); reason != "" {
 			s.invalidateStaleLeaseRegistration(msg.Name, msg.Lease)
@@ -1675,9 +1756,14 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	case registerReject:
 		s.noteReject(msg.Name, d.reason)
-		s.cfg.Logf("REGISTER-ID-REJECT name=%s runid=%s current_runid=%s gen=%d: %s",
-			msg.Name, msg.RunID, s.agentRunID(msg.Name), d.gen, d.reason)
-		s.logLifecycle("error", "error", msg.Name, "registration rejected: instance identity mismatch")
+		v, _ := s.idRejectLog.LoadOrStore(msg.Name+"\x00"+d.reason, &rateLog{})
+		ok, note := v.(*rateLog).allow(now.Unix(), leaseRejectLogWindow())
+		s.idRejectStats.note(d.reason, ok)
+		if ok {
+			s.cfg.Logf("REGISTER-ID-REJECT name=%s runid=%s current_runid=%s gen=%d: %s%s",
+				msg.Name, msg.RunID, s.agentRunID(msg.Name), d.gen, d.reason, note)
+			s.logLifecycle("error", "error", msg.Name, "registration rejected: instance identity mismatch")
+		}
 		ws.Close()
 		return
 	}
@@ -1897,31 +1983,33 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 // StatsView 是 /v1/stats 的只读快照。字段命名与 relay-status 的
 // stream_drops/hot_reload 对齐，回测脚本可以两处共用同一套解析。
 type StatsView struct {
-	OK            bool               `json:"ok"`
-	Role          string             `json:"role"`
-	PID           int                `json:"pid"`
-	Enabled       bool               `json:"enabled"`
-	Agents        int                `json:"agents"`
-	Backends      []string           `json:"backends"`
-	BackendStates []BackendStatus    `json:"backend_states,omitempty"`
-	StreamDrops   StreamDropStats    `json:"stream_drops"`
-	HotReload     HotReloadStats     `json:"hot_reload"`
-	BackendsFile  *BackendsFileStats `json:"backends_file,omitempty"`
+	OK              bool                    `json:"ok"`
+	Role            string                  `json:"role"`
+	PID             int                     `json:"pid"`
+	Enabled         bool                    `json:"enabled"`
+	Agents          int                     `json:"agents"`
+	Backends        []string                `json:"backends"`
+	BackendStates   []BackendStatus         `json:"backend_states,omitempty"`
+	StreamDrops     StreamDropStats         `json:"stream_drops"`
+	HotReload       HotReloadStats          `json:"hot_reload"`
+	RegisterRejects RegisterRejectStatsView `json:"register_rejects"`
+	BackendsFile    *BackendsFileStats      `json:"backends_file,omitempty"`
 }
 
 // handleStats 暴露回测需要的累计计数。只读、无鉴权，与 /v1/health、
 // /v1/agents 同级；不包含 token 或流内容。
 func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	view := StatsView{
-		OK:            true,
-		Role:          "relay",
-		PID:           os.Getpid(),
-		Enabled:       s.Enabled(),
-		Agents:        len(s.Agents()),
-		Backends:      s.BackendNames(),
-		BackendStates: s.BackendStatuses(),
-		StreamDrops:   s.StreamDropStats(),
-		HotReload:     s.HotReloadStats(),
+		OK:              true,
+		Role:            "relay",
+		PID:             os.Getpid(),
+		Enabled:         s.Enabled(),
+		Agents:          len(s.Agents()),
+		Backends:        s.BackendNames(),
+		BackendStates:   s.BackendStatuses(),
+		StreamDrops:     s.StreamDropStats(),
+		HotReload:       s.HotReloadStats(),
+		RegisterRejects: s.RegisterRejectStats(),
 	}
 	if s.cfg.BackendsFileStatsSource != nil {
 		st := s.cfg.BackendsFileStatsSource()
@@ -2077,6 +2165,15 @@ func (s *Server) noteStreamDrop(class string) {
 		v.(*atomic.Uint64).Add(1)
 	}
 	s.streamDropLastUnix.Store(time.Now().Unix())
+}
+
+// RegisterRejectStats 返回 REGISTER 拒绝的累计快照（lease/identity 分开）。
+// 文本日志被限频时 total/by_reason 仍然准确，排障先看 total 再看日志。
+func (s *Server) RegisterRejectStats() RegisterRejectStatsView {
+	return RegisterRejectStatsView{
+		Lease:    s.leaseRejectStats.snapshot(),
+		Identity: s.idRejectStats.snapshot(),
+	}
 }
 
 // HotReloadStats 返回动态后端热加载计数快照。
