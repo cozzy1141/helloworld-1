@@ -558,3 +558,34 @@ func TestPlateauCalibrationErrorSummaryNotSwallowed(t *testing.T) {
 		t.Fatalf("错误恢复必须再打日志: before=%d after=%d\n%s", before, after, buf.String())
 	}
 }
+
+// 未显式配置时不得向 sched.json 新增 dynamic 段（期0只读默认 0=不限）。
+func TestDynamicConfigOmittedWhenUnsetAndEffectiveDefaults(t *testing.T) {
+	p := DefaultPolicy()
+	raw, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"dynamic"`) {
+		t.Fatalf("默认策略不应输出 dynamic 段: %s", raw)
+	}
+	d := p.EffectiveDynamic()
+	if d.Capacity != 0 || d.Breaker.WindowS <= 0 || d.Breaker.MinSamples <= 0 ||
+		d.Breaker.FailureRatio <= 0 || d.Breaker.FailureRatio > 1 || d.Breaker.CooldownS <= 0 || !d.Breaker.IsEnabled() {
+		t.Fatalf("dynamic 生效默认值不符: %+v", d)
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sched.json")
+	if err := os.WriteFile(path, []byte(`{"mode":"observe","dynamic":{"capacity":7,"breaker":{"enabled":true,"window_s":60,"min_samples":5,"failure_ratio":0.6,"cooldown_s":120}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	q, err := LoadPolicy(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq := q.EffectiveDynamic()
+	if eq.Capacity != 7 || eq.Breaker.WindowS != 60 || eq.Breaker.MinSamples != 5 ||
+		eq.Breaker.FailureRatio != 0.6 || eq.Breaker.CooldownS != 120 {
+		t.Fatalf("dynamic 覆写未生效: %+v", eq)
+	}
+}

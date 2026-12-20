@@ -1636,6 +1636,34 @@ func (m *Manager) NoteRemoteSuccessFor(backend, instanceID string) {
 	m.Colab.reload()
 }
 
+// LoadColabLeaseRecordsFromSources returns every raw lease record from the
+// sources without collapsing historical records by backend. Observation-only
+// callers (scheduler telemetry) use it to retain dead/expired/censored rows
+// that the active runtime map intentionally drops in favor of the newest
+// usable record for a backend.
+func LoadColabLeaseRecordsFromSources(sources []LeaseSource) []ColabLease {
+	var out []ColabLease
+	for _, src := range sources {
+		if src.Path == "" {
+			continue
+		}
+		var f colabLeaseFile
+		if readJSON(src.Path, &f) != nil {
+			continue
+		}
+		for _, l := range f.Leases {
+			if l.Backend == "" {
+				continue
+			}
+			if l.Kind == "" {
+				l.Kind = src.Kind
+			}
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
 // ColabLeases 返回按后端名排序的租约快照（CLI 展示用）。
 func (s *ColabRuntimeState) ColabLeases() []ColabLease {
 	if s == nil {
