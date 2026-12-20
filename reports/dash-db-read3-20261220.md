@@ -136,3 +136,5 @@ rc=0
 - 本分支可独立合入；在 7073 schema v9 合入前，`supplyread` 对旧 schema 只输出 `no_data` 且不报错（已有 `TestCollectSupplyOldSchemaIsNoData` / dash 缺失 DB 测试）。
 - 7073 合入后无需改动即可消费其 `pool_watermark`/`supply_alerts`。
 - `immutable=1` 严格避免观测树副作用；若写者长期不 checkpoint 且仅 WAL 中有新行，静态主文件可能暂时看不到最新行（`bridge db collect-dash` 每轮进程退出会 checkpoint）。作为独立可合入的只读消费层不改写 7073 写路径。
+
+DASH-DB-READ3-DONE
