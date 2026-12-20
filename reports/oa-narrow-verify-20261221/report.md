@@ -108,3 +108,19 @@ P1–P4 为本次实测新发现的问题，已通过 `lane_notify` 上报；P5 
 - 本文件在检查点之后的修订提交为分支头；以远端为准，可核：
   `git ls-remote origin refs/heads/fix/oa-narrow-verify-20261221`
 - 未直推 `main` / `beta` / `crawl`。
+
+## 9. 补充复测（迁移后独立复跑，2026-12-20）
+
+本轮在隔离目录 `/work/one-agent-oanarrow-0150` 重新 clone `main` @ `3a8c244` 并独立复跑（Chromium Headless Shell 140.0.7339.16 / Playwright 1.55.0，390×844，未启用 mobile 仿真；构建入口同为 `wave3-app-DqWKKpuX.js`）：
+
+- 12 个状态 `documentElement.scrollWidth = clientWidth = 390`，无整页横向溢出；无 console/page error。
+- 与上文一致的复测值：未命名会话 4 行标题/时间/`aria-label` 全同（仅 `data-session-id` 不同）；模型标签 `clientW 126 / scrollW 242`（省略号）；发送按钮 46×33、header 图标 30×32、复制 24×32、会话 ⋯ 22×32；代码块 `pre` 356 宽 / `scrollWidth` 1034 且 `overflow-x:auto`；滚到底后最后一条消息 bottom 470.8，composer top 668.5，余量 197.7px。
+- **短视口复核（非问题）**：390×600 时设置面板 0,276 390×324，内层 `.oa-right-scroll` 390×254、`scrollHeight 404`、`overflow-y:auto`；滚动到底后最后一个控件 bottom 562.5，仍在视口内。即短视口下设置内容可达，不构成缺陷。
+
+### 新问题 P6（补充）
+
+| ID | 严重度 | 位置 | 现象与量测 |
+| --- | --- | --- | --- |
+| P6 | 低 | 侧栏最近会话的 2 行长标题 | `.oa-recent-title` 223.8×40.3，`scrollHeight 60 / clientHeight 40`（约 1 行被裁），`overflow:hidden`、`text-overflow:clip`、`-webkit-line-clamp:2` 但 `display:flow-root`，因此第二行裁切处**没有省略号**；完整标题仅在按钮 `title` 属性（移动端无 hover）。建议改为 `display:-webkit-box` 或加省略号/渐隐。 |
+
+P6 已通过 `lane_notify` 上报；本任务不修改代码。
