@@ -185,6 +185,31 @@ func markSpawnBreaker(target preflight.Target, errCode string, cause error) (spa
 	return entry, nil
 }
 
+// deterministicSpawnBreakerCode reports failures that are not transient
+// transport/capacity noise but a confirmed backend-local spawn defect
+// (checkout cannot become ready, adapter probe deterministically fails).
+// These entries short-circuit backend selection just like the artifact
+// breaker, instead of entering the transient backoff retry loop.
+func deterministicSpawnBreakerCode(code string) bool {
+	switch strings.TrimSpace(code) {
+	case "checkout_not_ready", "agent_probe_failed":
+		return true
+	}
+	return false
+}
+
+func filterDeterministicSpawnBreakerTargets(targets []preflight.Target, now time.Time) (kept []preflight.Target, skipped []string) {
+	for _, t := range targets {
+		if e, ok := spawnBreakerOpen(t.Backend.Name, now); ok && deterministicSpawnBreakerCode(e.Code) {
+			skipped = append(skipped, fmt.Sprintf("spawn_breaker_open backend=%s until=%s failures=%d reason=%s",
+				t.Backend.Name, time.Unix(e.UntilUnix, 0).UTC().Format(time.RFC3339), e.Failures, e.Reason))
+			continue
+		}
+		kept = append(kept, t)
+	}
+	return kept, skipped
+}
+
 func clearSpawnBreaker(backend string) {
 	backend = strings.TrimSpace(backend)
 	if backend == "" {
@@ -223,6 +248,85 @@ func filterSpawnBreakerTargets(targets []preflight.Target, now time.Time) (kept 
 		kept = append(kept, t)
 	}
 	return kept, skipped
+}
+
+// resolveSpawnAlternatives reselects from the full preflight candidate pool
+// after a confirmed deterministic backend-local failure opened the short
+// spawn breaker. It excludes backends already in tried and any backend whose
+// artifact or spawn breaker is open, so an explicit single -backend can still
+// fail over to a healthy alternative.
+func (r *acpRunner) resolveSpawnAlternatives(tried []preflight.Target) []preflight.Target {
+	if r == nil || r.cfg == nil || r.cfg.rt == nil || r.mgr == nil {
+		return nil
+	}
+	seen := make(map[string]bool, len(tried))
+	for _, t := range tried {
+		seen[t.Backend.Name] = true
+	}
+	opts := r.opts
+	opts.Want = ""
+	ctx := r.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	plan, err := preflight.Choose(ctx, r.cfg.rt, r.mgr, opts)
+	if err != nil {
+		r.logf("SPAWN-BREAKER-RESELECT-ERROR trace=%s err=%v", r.spawnTrace(), err)
+		return nil
+	}
+	now := time.Now()
+	var out []preflight.Target
+	for _, t := range plan.Ordered {
+		name := t.Backend.Name
+		if seen[name] {
+			continue
+		}
+		if e, open := artifactBreakerOpen(name, now); open {
+			r.logf("ARTIFACT-BREAKER-SKIP trace=%s backend=%s until=%s reason=%s",
+				r.cfg.trace, name, time.Unix(e.UntilUnix, 0).UTC().Format(time.RFC3339), e.Reason)
+			continue
+		}
+		if e, open := spawnBreakerOpen(name, now); open {
+			r.logf("SPAWN-BREAKER-SKIP trace=%s backend=%s until=%s failures=%d reason=%s",
+				r.cfg.trace, name, time.Unix(e.UntilUnix, 0).UTC().Format(time.RFC3339), e.Failures, e.Reason)
+			continue
+		}
+		seen[name] = true
+		out = append(out, t)
+	}
+	return out
+}
+
+// failoverDeterministicStep records a confirmed checkout/probe failure in the
+// short spawn breaker and appends healthy alternatives to targets. The caller
+// then uses the normal handleStepError/stepNext path with the expanded target
+// list, so a single explicit backend no longer terminates the whole spawn.
+func (r *acpRunner) failoverDeterministicStep(target preflight.Target, err error, errCode string, targets []preflight.Target, i int) []preflight.Target {
+	backend := target.Backend.Name
+	entry, merr := markSpawnBreaker(target, errCode, err)
+	if merr != nil {
+		r.logf("SPAWN-BREAKER-ERROR trace=%s backend=%s err=%v", r.spawnTrace(), backend, merr)
+	} else {
+		r.logf("SPAWN-BREAKER-OPEN trace=%s backend=%s until=%s ttl_s=%d failures=%d code=%s reason=%v",
+			r.spawnTrace(), backend, time.Unix(entry.UntilUnix, 0).UTC().Format(time.RFC3339),
+			entry.TTLSeconds, entry.Failures, errCode, err)
+	}
+	now := time.Now()
+	kept := append([]preflight.Target(nil), targets[:i+1]...)
+	for j := i + 1; j < len(targets); j++ {
+		if e, open := spawnBreakerOpen(targets[j].Backend.Name, now); open {
+			r.logf("SPAWN-BREAKER-SKIP trace=%s backend=%s until=%s failures=%d reason=%s",
+				r.cfg.trace, targets[j].Backend.Name, time.Unix(e.UntilUnix, 0).UTC().Format(time.RFC3339),
+				e.Failures, e.Reason)
+			continue
+		}
+		kept = append(kept, targets[j])
+	}
+	for _, alt := range r.resolveSpawnAlternatives(kept) {
+		r.logf("SPAWN-BREAKER-SWITCH trace=%s from=%s to=%s code=%s", r.cfg.trace, backend, alt.Backend.Name, errCode)
+		kept = append(kept, alt)
+	}
+	return kept
 }
 
 // waitSpawnBackoff sleeps for the measured backoff while respecting the

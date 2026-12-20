@@ -34,6 +34,10 @@ type CheckoutProbe struct {
 	HasEntries bool
 	// Detail 是探测过程中的诊断信息（脚本错误、git 输出等），只用于日志。
 	Detail string
+	// ProbeIndeterminate 表示探测本身未能完成（Exec 失败/脚本异常退出）。
+	// 这不是已证实的 checkout 损坏，必须按 UNKNOWN 放行/交给真实 clone 门，
+	// 不能当作目录不存在去隔离或打开确定性熔断。
+	ProbeIndeterminate bool
 }
 
 // Ready 报告该 checkout 是否可以直接承接会话。
@@ -44,6 +48,12 @@ func (p CheckoutProbe) Ready() bool {
 
 // NotReadyReason 返回第一条不满足项的中文原因（Ready 时为 ""）。
 func (p CheckoutProbe) NotReadyReason() string {
+	if p.ProbeIndeterminate {
+		if detail := strings.TrimSpace(p.Detail); detail != "" {
+			return detail
+		}
+		return "探测未能完成"
+	}
 	switch {
 	case !p.Exists:
 		return "工作区目录不存在"
@@ -71,7 +81,7 @@ func (p CheckoutProbe) NotReadyReason() string {
 // OriginIndeterminate reports an origin probe result that is UNKNOWN rather
 // than confirmed damage (pre-capability probe lacked credentials / got 403).
 func (p CheckoutProbe) OriginIndeterminate() bool {
-	return !p.Ready() && OriginFailureIndeterminate(p.OriginFailureKind)
+	return !p.Ready() && (p.ProbeIndeterminate || OriginFailureIndeterminate(p.OriginFailureKind))
 }
 
 func (p CheckoutProbe) EmptyWorkspace() bool {
