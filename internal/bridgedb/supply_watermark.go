@@ -402,15 +402,20 @@ func loadRelayForWatermarkTx(ctx context.Context, tx *sql.Tx) (groups []Observed
 	default:
 		hasObservation = true
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT metadata_json FROM relay_groups ORDER BY CAST(name AS INTEGER), name`)
+	rows, err := tx.QueryContext(ctx, `SELECT metadata_json, updated_at FROM relay_groups ORDER BY CAST(name AS INTEGER), name`)
 	if err != nil {
 		return nil, 0, false, fmt.Errorf("bridgedb: supply relay groups: %w", err)
 	}
 	defer rows.Close()
+	var latestGroupUpdateMS int64
 	for rows.Next() {
 		var meta sql.NullString
-		if err := rows.Scan(&meta); err != nil {
+		var updatedAtMS int64
+		if err := rows.Scan(&meta, &updatedAtMS); err != nil {
 			return nil, 0, false, err
+		}
+		if updatedAtMS > latestGroupUpdateMS {
+			latestGroupUpdateMS = updatedAtMS
 		}
 		if !meta.Valid {
 			continue
@@ -445,6 +450,14 @@ func loadRelayForWatermarkTx(ctx context.Context, tx *sql.Tx) (groups []Observed
 	}
 	if err := rows.Err(); err != nil {
 		return nil, 0, false, err
+	}
+	// A phase-1 relay mirror has no owner observation row (SyncRelayGroups
+	// deliberately invalidates it). relay_groups.updated_at still carries the
+	// relay status heartbeat time, so use it as the observation time instead
+	// of treating imported groups as fresh forever.
+	if !hasObservation && latestGroupUpdateMS > 0 {
+		observedAtMS = latestGroupUpdateMS
+		hasObservation = true
 	}
 	return groups, observedAtMS, hasObservation, nil
 }
