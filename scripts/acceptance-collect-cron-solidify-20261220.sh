@@ -6,6 +6,8 @@
 #   2. collect-dash reads ModelScope CN and AI lease sources into bridge.db.
 #   3. dash reading bridge.db reconciles each lease pool (legacy rows vs DB rows)
 #      and reports ok when they match, mismatch when a pool row is missing.
+#   4. a real collect pass changes bridge.db rows (0/absent -> 5 -> 6 leases),
+#      with per-kind counts and the source_observations watermark matching.
 #
 # Usage: bash scripts/acceptance-collect-cron-solidify-20261220.sh
 set -euo pipefail
@@ -95,6 +97,8 @@ d.joinpath("leases.json").write_text(json.dumps({"version": 1, "leases": {}}))
 d.joinpath("sessions.jsonl").write_text("")
 d.joinpath("colab-lease.json").write_text(json.dumps({"version": 1, "leases": [
     lease("c1", "colab-a"), lease("c2", "colab-b")]}))
+d.joinpath("colab-lease-extra.json").write_text(json.dumps({"version": 1, "leases": [
+    lease("c1", "colab-a"), lease("c2", "colab-b"), lease("c3", "colab-c")]}))
 d.joinpath("kaggle-lease.json").write_text(json.dumps({"version": 1, "leases": [
     lease("k1", "kaggle-a", "kaggle")]}))
 d.joinpath("modelscope-lease.json").write_text(json.dumps({"version": 1, "leases": [
@@ -186,14 +190,6 @@ stop_dash
 
 echo
 echo "== 3b. dash read-side per-pool reconcile: one legacy colab row missing in DB =="
-python3 - "$fixture/colab-lease-extra.json" <<'PY'
-import json, sys
-json.dump({"version": 1, "leases": [
-    {"id": "c1", "backend": "colab-a", "status": "active", "role": "active", "started": 1700000000, "updated": 1700000005, "expires_at": 4102444800},
-    {"id": "c2", "backend": "colab-b", "status": "active", "role": "active", "started": 1700000000, "updated": 1700000005, "expires_at": 4102444800},
-    {"id": "c3", "backend": "colab-c", "status": "active", "role": "active", "started": 1700000000, "updated": 1700000005, "expires_at": 4102444800},
-]}, open(sys.argv[1], "w"))
-PY
 port="$(start_dash "$fixture/colab-lease-extra.json")"
 echo "dash_port=$port"
 python3 - "$work/state-$port.json" <<'PY'
@@ -211,6 +207,48 @@ if (pools.get("kaggle") or {}).get("status") != "ok":
 print("PASS: mismatch detected per pool (colab legacy=3 db=2), kaggle stays ok")
 PY
 stop_dash
+
+echo
+echo "== 4. bridge.db row counts change across real collect passes =="
+row_db="$work/rowcount/bridge.db"
+mkdir -p "$work/rowcount"
+[ ! -e "$row_db" ] || { echo "FAIL: rowcount db already exists: $row_db" >&2; exit 1; }
+collect_rowcount() {
+  local colab=$1 out=$2
+  "$bin" db collect-dash -once -json -db "$row_db" \
+    -backends "$fixture/backends.json" -leases "$fixture/leases.json" \
+    -colab-lease "$colab" -kaggle-lease "$fixture/kaggle-lease.json" \
+    -modelscope-lease "$fixture/modelscope-lease.json" \
+    -modelscope-ai-lease "$fixture/modelscope-ai-lease.json" \
+    -sessions "$fixture/sessions.jsonl" >"$out"
+}
+collect_rowcount "$fixture/colab-lease.json" "$work/rowcount-1.json"
+collect_rowcount "$fixture/colab-lease-extra.json" "$work/rowcount-2.json"
+python3 - "$row_db" "$work/rowcount-1.json" "$work/rowcount-2.json" <<'PY'
+import json, sqlite3, sys
+db = sys.argv[1]
+p1 = json.load(open(sys.argv[2]))
+p2 = json.load(open(sys.argv[3]))
+con = sqlite3.connect(db)
+q = lambda sql: con.execute(sql).fetchone()[0]
+counts = {t: q(f"SELECT COUNT(*) FROM {t}") for t in ("backends", "leases", "sessions", "events")}
+obs = dict(con.execute("SELECT source,row_count FROM source_observations").fetchall())
+kinds = dict(con.execute("SELECT kind,COUNT(*) FROM leases GROUP BY kind").fetchall())
+distinct = q("SELECT COUNT(DISTINCT lease_id) FROM leases")
+print(f"pass1_leases={p1['leases']['rows']} pass2_leases={p2['leases']['rows']}")
+print(f"db_counts={counts} db_lease_kinds={kinds} distinct_lease_ids={distinct} observations={obs}")
+if p1["leases"]["rows"] != 5 or p2["leases"]["rows"] != 6:
+    raise SystemExit(f"FAIL: collect lease rows want 5 then 6, got {p1['leases']['rows']} then {p2['leases']['rows']}")
+if counts != {"backends": 0, "leases": 6, "sessions": 0, "events": 0}:
+    raise SystemExit(f"FAIL: db counts {counts}")
+if kinds != {"colab": 3, "kaggle": 1, "modelscope": 2}:
+    raise SystemExit(f"FAIL: db lease kinds {kinds} want colab=3 kaggle=1 modelscope=2")
+if distinct != 6:
+    raise SystemExit(f"FAIL: duplicate lease rows, distinct={distinct}")
+if obs.get("leases") != 6:
+    raise SystemExit(f"FAIL: leases observation {obs.get('leases')} want 6")
+print("PASS: bridge.db absent->5->6 leases; per-kind 3/1/2; no duplicates; observation=6")
+PY
 
 echo
 echo "ALL PASS"
