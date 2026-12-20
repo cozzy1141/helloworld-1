@@ -229,3 +229,40 @@ func TestOverviewMarksColabDataSourceMissing(t *testing.T) {
 		t.Fatalf("colab.json 存在时不应标缺源: %+v", colab2)
 	}
 }
+
+// TestOverviewTranscriptOnlyRegistryKeepsCardSessions 覆盖事件源不可读、
+// registry 仅由磁盘转录构成的情况：转录只观测到 local 时，不得把其它池
+// 卡片上报的会话数覆盖成 0（overview 注释承诺此时回退卡片槽数）。
+func TestOverviewTranscriptOnlyRegistryKeepsCardSessions(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	sid := "aaaaaaaa-1111-4111-8111-111111111111"
+	tr := &SessionTranscripts{
+		Known: true, Status: DataSourceStatusOK, Live: 1,
+		LiveByPool: map[string]int64{
+			OverviewPoolColab: 0, OverviewPoolKaggle: 0, OverviewPoolLocal: 1, OverviewPoolDevice: 0,
+		},
+		LiveIDs:   []string{sid},
+		poolIDs:   map[string]string{strings.ToLower(sid): OverviewPoolLocal},
+		UpdatedAt: now.Unix(),
+	}
+	reg := mergeTranscriptsIntoRegistry(nil, tr, now.Unix())
+	if reg == nil || !reg.Known {
+		t.Fatalf("转录已知时应得到 known registry: %+v", reg)
+	}
+	cards := []Backend{
+		{Name: "kaggle-a", RuntimeKind: "kaggle", URL: "http://127.0.0.1:19018", OK: true, Sessions: 5, MaxSessions: 10},
+	}
+	ov := aggregateOverviewWith(cards, overviewSources{Registry: reg})
+	checkOverviewSums(t, ov)
+	kaggle := overviewPoolByName(t, ov, OverviewPoolKaggle)
+	if kaggle.Sessions != 5 {
+		t.Fatalf("事件源不可读时不得用仅转录口径把 Kaggle 卡片 5 覆盖成 %d: %+v", kaggle.Sessions, kaggle)
+	}
+	if kaggle.LiveSessions == nil || *kaggle.LiveSessions != 0 {
+		t.Fatalf("实活对账字段仍应保留 registry 真值 0: %+v", kaggle)
+	}
+	local := overviewPoolByName(t, ov, OverviewPoolLocal)
+	if local.Sessions != 1 {
+		t.Fatalf("转录新增的 local 会话仍应计入: %+v", local)
+	}
+}

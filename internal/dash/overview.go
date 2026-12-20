@@ -297,8 +297,12 @@ func aggregateOverviewWith(backends []Backend, src overviewSources) *OverviewSum
 	if src.Registry != nil && src.Registry.Known {
 		for i := range ov.Pools {
 			p := &ov.Pools[i]
-			p.Sessions = src.Registry.LiveByPool[p.Pool]
-			live := p.Sessions
+			live := src.Registry.LiveByPool[p.Pool]
+			// 事件源权威时 registry 覆盖卡片；仅转录口径只能补高，
+			// 不得把其它池的卡片会话数覆盖成 0。
+			if !src.Registry.TranscriptOnly || live > p.Sessions {
+				p.Sessions = live
+			}
 			p.LiveSessions = &live
 		}
 	}
