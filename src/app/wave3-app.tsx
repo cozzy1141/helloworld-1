@@ -1501,6 +1501,12 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
     : !gatewayReady ? "未配置网关地址" : "未配置 API key";
   // A disabled field must state why it is disabled; "Enter 发送" contradicted it.
   const composerBlockReason = composerReady ? null : composerReason;
+  // The reason row below the composer already states the blocker (and owns the
+  // 去配置 CTA). Repeating the same sentence inside the field is noise, so the
+  // disabled placeholder stays neutral; only the ready state promises Enter.
+  const composerPlaceholder = composerReady
+    ? "输入任务，Enter 发送，Shift+Enter 换行"
+    : "输入任务";
 
   // Layout-only state. All service wiring above is untouched: the same
   // callbacks, stores and component props are simply projected into a
@@ -2349,7 +2355,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
               storageKey={false}
               inputId="composer-input"
               seed={composerSeed}
-              placeholder={composerBlockReason ?? "输入任务，Enter 发送，Shift+Enter 换行"}
+              placeholder={composerPlaceholder}
             />
             {!composerReady ? (
               <div

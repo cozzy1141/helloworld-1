@@ -82,11 +82,11 @@ test("disabled composer states the real blocker; 「去配置」 lands on the ke
     const composer = dom.win.document.getElementById("composer-input") as HTMLTextAreaElement;
     assert.ok(composer, "composer textarea missing");
     assert.equal(composer.disabled, true, "precondition: send is disabled without a gateway/key");
-    assert.equal(composer.placeholder, "未配置网关地址和 API key", "placeholder must state the blocker");
-    assert.equal(/Enter 发送/.test(composer.placeholder), false, "disabled field must not promise Enter 发送");
+    assert.equal(composer.placeholder, "输入任务", "disabled placeholder must not repeat the blocker");
+    assert.equal(/未配置|Enter 发送/.test(composer.placeholder), false, "disabled field must not promise Enter 发送 or duplicate the reason");
     const reason = dom.win.document.querySelector('[data-testid="send-disabled-reason"]');
     assert.ok(reason, "disabled reason row missing");
-    assert.match(String(reason.textContent), /未配置/, "the row must keep its visible reason");
+    assert.match(String(reason.textContent), /未配置网关地址和 API key/, "the row owns the blocker text");
     assert.equal(/口令|解锁/.test(String(reason.textContent)), false, "the row must not mention a passphrase prompt");
 
     await react.act(async () => {
