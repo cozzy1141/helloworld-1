@@ -5,6 +5,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/stickland1101/bridge/internal/supplyread"
 )
 
 // OverviewSummary 是概览瓦片的服务端口径汇总。
@@ -79,6 +81,22 @@ type OverviewPool struct {
 	IncompleteNote string `json:"incomplete_note,omitempty"`
 	Failed         int    `json:"failed,omitempty"`
 	Deduplicated   int    `json:"deduplicated,omitempty"`
+
+	// SupplyStatus/RelayAgents/SupplyAgeS 是供给水位（schema v9
+	// pool_watermark）对同一池的供给口径。RelayAgents 只统计 relay
+	// 已接受注册的执行端（groups[].agents），与 provider_status active
+	// 诊断值分列；缺失/未观测时 RelayAgents 必须为 nil，绝不合成 0。
+	SupplyStatus      string `json:"supply_status,omitempty"`
+	RelayAgents       *int64 `json:"relay_agents,omitempty"`
+	RelayObserved     bool   `json:"relay_observed,omitempty"`
+	SupplyAgeS        *int64 `json:"supply_age_s,omitempty"`
+	SupplyObservedAt  *int64 `json:"supply_observed_at_ms,omitempty"`
+	ProviderActive    *int64 `json:"provider_active,omitempty"`
+	ProviderObserved  bool   `json:"provider_observed,omitempty"`
+	ActiveMinusAgents *int64 `json:"active_minus_agents,omitempty"`
+	CooldownUntilMax  *int64 `json:"cooldown_until_max,omitempty"`
+	SuccessorState    string `json:"successor_state,omitempty"`
+	SupplyError       string `json:"supply_error,omitempty"`
 }
 
 // OverviewSummary 是概览所有瓦片与按池拆分的数据源；Total/各计数恒等于
@@ -109,6 +127,14 @@ type OverviewSummary struct {
 	SessionsError    string                 `json:"sessions_error,omitempty"`
 	DataSources      []DataSourceEnvelope   `json:"data_sources,omitempty"`
 	SessionReconcile *SessionReconciliation `json:"session_reconcile,omitempty"`
+
+	// SupplyStatus/SupplyAgeS/SupplyError 汇总各池供给水位信封；
+	// SupplyAlerts 是当前未关闭的水位告警（来自 supply_alerts 表）。
+	SupplyStatus     string             `json:"supply_status,omitempty"`
+	SupplyAgeS       *int64             `json:"supply_age_s,omitempty"`
+	SupplyObservedAt *int64             `json:"supply_observed_at_ms,omitempty"`
+	SupplyError      string             `json:"supply_error,omitempty"`
+	SupplyAlerts     []supplyread.Alert `json:"supply_alerts,omitempty"`
 }
 
 // aggregateOverview 从 Snapshot 的最终卡片列表计算概览。
@@ -140,6 +166,10 @@ type overviewSources struct {
 	DataSources               []DataSourceEnvelope
 	Reconcile                 *SessionReconciliation
 	Now                       int64
+	// Supply 是 schema v9 pool_watermark 的只读快照；SupplyErr 非空表示
+	// 读取失败（该池 supply_status=error，不阻塞概览其余部分）。
+	Supply    supplyread.Summary
+	SupplyErr error
 }
 
 // providerStatusStaleAfter 是 provider-status 事实源的新鲜窗口：发布器
@@ -362,6 +392,46 @@ func aggregateOverviewWith(backends []Backend, src overviewSources) *OverviewSum
 		}
 	}
 
+	// 供给水位：per-pool 与 relay 执行端口径对账。missing/未观测（含
+	// schema v9 表尚未建立/DB 缺失）显式 no_data 且不带 relay_agents 数值，
+	// 绝不把缺失显示为 0；last-known 但 relay 未观测或超新鲜窗口标 stale。
+	nowMS := now * 1000
+	if now <= 0 {
+		nowMS = time.Now().UnixMilli()
+	}
+	var supplyViews []supplyread.PoolView
+	if src.SupplyErr != nil {
+		ov.SupplyStatus = supplyread.StatusError
+		ov.SupplyError = src.SupplyErr.Error()
+	} else {
+		ov.SupplyAlerts = append([]supplyread.Alert{}, src.Supply.OpenAlerts...)
+	}
+	for i := range ov.Pools {
+		p := &ov.Pools[i]
+		ledgerPool := supplyPoolForOverview(p.Pool)
+		if src.SupplyErr != nil {
+			p.SupplyStatus = supplyread.StatusError
+			p.SupplyError = src.SupplyErr.Error()
+			continue
+		}
+		if ledgerPool == "" {
+			// device 池没有供给水位映射：仍是 no_data，不合成 0。
+			p.SupplyStatus = supplyread.StatusNoData
+			continue
+		}
+		v := src.Supply.View(ledgerPool, nowMS, supplyread.DefaultRelayMaxAgeMS)
+		p.SupplyStatus = v.Status
+		p.RelayObserved = v.RelayObserved
+		p.ProviderObserved = v.ProviderObserved
+		p.SuccessorState = v.SuccessorState
+		p.RelayAgents = cloneInt64Ptr(v.RelayAgents)
+		p.SupplyAgeS = cloneInt64Ptr(v.AgeS)
+		p.SupplyObservedAt = cloneInt64Ptr(v.ObservedAtMS)
+		p.ProviderActive = cloneInt64Ptr(v.ProviderActive)
+		p.ActiveMinusAgents = cloneInt64Ptr(v.ActiveMinusAgents)
+		p.CooldownUntilMax = cloneInt64Ptr(v.CooldownUntilMax)
+		supplyViews = append(supplyViews, v)
+	}
 	// 总计从拆分回加，结构上保证 Total = sum(Pools)。
 	for i := range ov.Pools {
 		p := &ov.Pools[i]
@@ -439,7 +509,48 @@ func aggregateOverviewWith(backends []Backend, src overviewSources) *OverviewSum
 		v := *src.Registry.AgeS
 		ov.SessionsAgeS = &v
 	}
+	if src.SupplyErr == nil {
+		ov.SupplyStatus = supplyread.AggregateStatus(supplyViews, nil)
+		if src.Supply.Available {
+			at := src.Supply.ObservedAtMS
+			ov.SupplyObservedAt = &at
+		}
+		for i := range supplyViews {
+			v := supplyViews[i]
+			if v.AgeS == nil {
+				continue
+			}
+			if ov.SupplyAgeS == nil || *v.AgeS > *ov.SupplyAgeS {
+				age := *v.AgeS
+				ov.SupplyAgeS = &age
+			}
+		}
+	}
 	return ov
+}
+
+// supplyPoolForOverview maps an overview pool to the schema v9 watermark
+// pool name. "local" cards correspond to the resident (常驻) supply pool.
+// Device cards have no supply watermark mapping.
+func supplyPoolForOverview(pool string) string {
+	switch pool {
+	case OverviewPoolColab:
+		return supplyread.PoolColab
+	case OverviewPoolKaggle:
+		return supplyread.PoolKaggle
+	case OverviewPoolLocal:
+		return supplyread.PoolResident
+	default:
+		return ""
+	}
+}
+
+func cloneInt64Ptr(v *int64) *int64 {
+	if v == nil {
+		return nil
+	}
+	x := *v
+	return &x
 }
 
 // hasColabProviderStatus 判断 discovery 到的 provider-status 事实源里是否
