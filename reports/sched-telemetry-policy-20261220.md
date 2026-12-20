@@ -109,3 +109,17 @@ draining、cl-warm warm、kg-drain kaggle draining）、空 kaggle/modelscope le
    （`423bf36`）移除该预设，实际输出 `max_local_cli=0`；本分支未改
    `Local`/名额逻辑（`git diff internal/sched/policy.go` 仅新增 dynamic 段），
    故为既有回归脚本滞后，不影响本次功能；建议另起小修更新断言。
+3. **broker/git push 兼容性（本次推送时发现）**：隔离目录内普通
+   `git push origin HEAD:refs/heads/fix/sched-telemetry-policy-20261220` 连续失败：
+   `error: RPC failed; HTTP 400 curl 22 The requested URL returned error: 400` +
+   `send-pack: unexpected disconnect while reading sideband packet`。以凭据
+   helper 换取凭据后复现，broker 响应原文（已脱敏）：
+   `{"code":"bad-request","entry":"git/github","hint":"empty receive-pack command list","op":"push","scope":""}`；
+   Git 2.43 remote-curl 在 POST receive-pack 前会发一个 4 字节空命令探针，
+   本 broker 将其判 400（`HTTP/1.1` 与 HTTP/2 均复现，ls-remote/GET 正常）。
+   已改用同一凭据 helper 的认证 stateless `git-receive-pack` POST（非空命令
+   + pack）完成推送，响应 `unpack ok / ok refs/heads/...`，随后 `ls-remote`
+   自核远端头与本地一致；凭据未写入日志或报告。影响：其他 lane 用普通
+   `git push` 也可能失败。建议：broker 对空 receive-pack 探针返回正常
+   advertisement/flush 或 200，兼容标准 Git 客户端；复验后再推广。
+   已知环境边界重试时遇 broker 522，短重试后成功。
