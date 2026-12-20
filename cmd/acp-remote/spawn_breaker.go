@@ -228,12 +228,16 @@ func filterSpawnBreakerTargets(targets []preflight.Target, now time.Time) (kept 
 // connection-phase wait budget. A zero wait budget means unlimited retries
 // (the existing queue-budget convention), bounded only by the run context.
 func (r *acpRunner) waitSpawnBackoff(wait time.Duration, stage, errCode, backend string, err error) bool {
-	budget := r.waitBudget(r.f)
+	var budget time.Duration
+	if r.f != nil {
+		budget = r.waitBudget(r.f)
+	}
 	if budget > 0 {
+		now := r.migrationNow()
 		if r.transientDeadline.IsZero() {
-			r.transientDeadline = time.Now().Add(budget)
+			r.transientDeadline = now.Add(budget)
 		}
-		remaining := time.Until(r.transientDeadline)
+		remaining := r.transientDeadline.Sub(now)
 		if remaining <= 0 {
 			return false
 		}
