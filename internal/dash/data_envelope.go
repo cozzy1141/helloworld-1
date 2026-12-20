@@ -152,20 +152,6 @@ func fileSourceEnvelope(source, label, scope, path string, expected bool, now in
 		updatedAt, now, nil, detail)
 }
 
-func providerStatusUpdatedAt(statuses []ProviderStatus) int64 {
-	var max int64
-	for _, st := range statuses {
-		ts := st.UpdatedAt
-		if ts <= 0 {
-			ts = fileUpdatedAt(st.Path)
-		}
-		if ts > max {
-			max = ts
-		}
-	}
-	return max
-}
-
 // buildDataSources 生成本轮采集的完整数据源信封清单。核心源固定输出，
 // 可选源按 Config 是否配置决定 expected；provider-status 与 three_pool 的
 // 每个实际源再各出一条明细信封。
@@ -231,10 +217,13 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 	// 2. provider-status discovery 聚合源。
 	// 期望池固定为 colab/kaggle（与概览 providerSourceChecked 同口径）：
 	// 任一期望池缺失时聚合信封必须降级为 no_data，并为缺失池输出显式
-	// provider_status.<pool> 条目；不能因为另一个池有文件就报 ok。
+	// provider_status.<pool> 条目；池过期时聚合与条目显式 stale；不能因为
+	// 另一个池新鲜就报 ok。年龄取最旧期望池，未知时间戳不伪造 now。
 	{
 		requiredPools := []string{OverviewPoolColab, OverviewPoolKaggle}
 		missingPools := make([]string, 0, len(requiredPools))
+		stalePools := make([]string, 0, len(requiredPools))
+		staleSet := make(map[string]bool, len(requiredPools))
 		poolUpdated := make(map[string]int64, len(requiredPools))
 		poolFound := make(map[string]bool, len(requiredPools))
 		for _, pool := range requiredPools {
@@ -242,12 +231,45 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 			poolUpdated[pool], poolFound[pool] = updated, found
 			if !found {
 				missingPools = append(missingPools, pool)
+				continue
+			}
+			if updated > 0 {
+				if age := dataSourceAge(now, updated); age != nil && *age > int64(providerStatusStaleAfter.Seconds()) {
+					stalePools = append(stalePools, pool)
+					staleSet[pool] = true
+				}
 			}
 		}
-		observed := len(providers) > 0
-		updated := providerStatusUpdatedAt(providers)
+		// observed 与新鲜度只认期望池：无关 provider 文件不能把双缺池
+		// 聚合成“已观测且新鲜”。年龄取已观测期望池里最旧（最差）的一个；
+		// 任一池时间戳未知时整体年龄保持未知（省略 age_s）。
+		observed := false
+		for _, pool := range requiredPools {
+			if poolFound[pool] {
+				observed = true
+				break
+			}
+		}
+		updated := int64(0)
+		freshnessKnown := observed
+		for _, pool := range requiredPools {
+			if !poolFound[pool] {
+				continue
+			}
+			ts := poolUpdated[pool]
+			if ts <= 0 {
+				freshnessKnown = false
+				break
+			}
+			if updated == 0 || ts < updated {
+				updated = ts
+			}
+		}
+		if !freshnessKnown {
+			updated = 0
+		}
 		detail := "未发现 provider-status/*.json"
-		if observed {
+		if len(providers) > 0 {
 			names := make([]string, 0, len(providers))
 			backends := 0
 			for _, st := range providers {
@@ -255,8 +277,8 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 				backends += len(st.Backends)
 			}
 			detail = fmt.Sprintf("providers=%s backends=%d", strings.Join(names, ","), backends)
-			if updated == 0 {
-				updated = now
+			if !observed {
+				detail += "（无期望池）"
 			}
 		} else {
 			detail += "（目录: " + strings.Join(c.providerStatusDirsOf(), ", ") + "）"
@@ -264,13 +286,22 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 		if len(missingPools) > 0 {
 			detail += " missing=" + strings.Join(missingPools, ",")
 		}
+		if len(stalePools) > 0 {
+			detail += " stale=" + strings.Join(stalePools, ",")
+		}
+		if observed && updated == 0 {
+			detail += " updated=unknown"
+		}
 		aggEnv := newDataSourceEnvelope(
 			"provider_status", "provider 状态发现",
-			"provider-status/<provider>.json 冻结契约：backends 是当前态、events 是历史流；期望池 colab/kaggle 齐全才算 ok，任一缺失=No Data，不按 0",
+			"provider-status/<provider>.json 冻结契约：backends 是当前态、events 是历史流；期望池 colab/kaggle 齐全且新鲜才算 ok，任一缺失=No Data、过期=Stale，不按 0",
 			true, observed, updated, now, nil, detail,
 		)
-		if len(missingPools) > 0 {
+		switch {
+		case len(missingPools) > 0:
 			aggEnv.Status = DataSourceStatusNoData
+		case len(stalePools) > 0:
+			aggEnv.Status = DataSourceStatusStale
 		}
 		appendEnv(aggEnv)
 		canonicalEmitted := make(map[string]bool, len(requiredPools))
@@ -279,21 +310,25 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 			if updated <= 0 {
 				updated = fileUpdatedAt(st.Path)
 			}
-			if updated == 0 {
-				updated = now
-			}
 			key := strings.ToLower(st.Provider)
 			if key == OverviewPoolColab || key == OverviewPoolKaggle {
 				canonicalEmitted[key] = true
 			}
-			appendEnv(newDataSourceEnvelope(
+			env := newDataSourceEnvelope(
 				"provider_status."+key,
 				"provider:"+st.Provider,
 				"provider-status 单 provider 当前态（backends 去重按 instance_id，events 为历史不参与当前态）",
 				true, true, updated, now, nil,
 				fmt.Sprintf("kind=%s backends=%d events=%d path=%s",
 					st.Kind, len(st.Backends), len(st.Events), st.Path),
-			))
+			)
+			if staleSet[key] {
+				env.Status = DataSourceStatusStale
+				if age := dataSourceAge(now, updated); age != nil {
+					env.Detail += fmt.Sprintf(" stale age_s=%d（新鲜窗口 %ds）", *age, int64(providerStatusStaleAfter.Seconds()))
+				}
+			}
+			appendEnv(env)
 		}
 		// 期望池固定输出规范条目：即使池是通过其它 provider 文件的 backend
 		// 归属命中（聚合 ok），也不能只有 provider_status.kaggle 而没有
@@ -304,16 +339,20 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 			}
 			if poolFound[pool] {
 				updated := poolUpdated[pool]
-				if updated == 0 {
-					updated = now
-				}
-				appendEnv(newDataSourceEnvelope(
+				env := newDataSourceEnvelope(
 					"provider_status."+pool,
 					"provider:"+pool,
 					"provider-status 单 provider 当前态（backends 去重按 instance_id，events 为历史不参与当前态）",
 					true, true, updated, now, nil,
 					fmt.Sprintf("provider-status 池 %s 经 provider/文件/backend 归属观测（缺失=No Data，不按 0）", pool),
-				))
+				)
+				if staleSet[pool] {
+					env.Status = DataSourceStatusStale
+					if age := dataSourceAge(now, updated); age != nil {
+						env.Detail += fmt.Sprintf(" stale age_s=%d（新鲜窗口 %ds）", *age, int64(providerStatusStaleAfter.Seconds()))
+					}
+				}
+				appendEnv(env)
 				continue
 			}
 			appendEnv(newDataSourceEnvelope(
