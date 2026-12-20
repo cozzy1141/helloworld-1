@@ -167,3 +167,36 @@ def test_injection_stages_control_plane_per_repo_envs_for_lane(tmp_path: Path):
         assert result["repos"][name]["capability"]["env_file"].endswith(
             f"lane-{name}.env"
         )
+
+
+def test_collect_repo_envs_default_lease_env_path_tolerates_missing_repo(tmp_path: Path):
+    """生产形态：无 LEASE_ENV_FILE 覆盖，默认候选路径 + 部分 per-repo 文件。"""
+    from unittest import mock
+
+    cred = tmp_path / "control-plane-cred-broker"
+    cred.mkdir()
+    tokens = {
+        "bridge": "cbt_default-bridge-0001",
+        "colab-lab": "cbt_default-colab-0001",
+        "newapi": "cbt_default-newapi-0001",
+        "one-agent": "cbt_default-oneagent-0001",
+    }
+    (cred / "lane.env").write_text(
+        _env_text(tokens["bridge"], "lane-bridge", "lease-bridge"), encoding="utf-8"
+    )
+    (cred / "lane-newapi.env").write_text(
+        _env_text(tokens["newapi"], "lane-newapi", "lease-newapi"),
+        encoding="utf-8",
+    )
+    control_env = {
+        k: v for k, v in os.environ.items() if not k.startswith("BRIDGE_CRED_")
+    }
+    control_env.pop(gc.LEASE_ENV_FILE_ENV, None)
+    with mock.patch.object(gc, "LEASE_ENV_DEFAULT_PATHS", (str(cred / "lane.env"),)):
+        control_pairs = gc.collect(environ=control_env)
+        repo_envs = gc.collect_repo_envs(REPO_NAMES, environ=control_env)
+    assert control_pairs["BRIDGE_CRED_TOKEN"] == tokens["bridge"]
+    assert set(repo_envs) == {"newapi"}
+    assert repo_envs["newapi"]["BRIDGE_CRED_TOKEN"] == tokens["newapi"]
+    # bridge/colab-lab/one-agent 缺失 per-repo 文件时静默跳过，由 generic 兜底。
+    assert gc.scrub_code().count(gc.REPO_ENV_STAGE_DIR) >= 1

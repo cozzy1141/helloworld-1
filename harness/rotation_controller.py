@@ -1770,15 +1770,31 @@ class RotationController:
 
     # —— 配置与持久化状态 ——
 
-    def _trim_backoff_counted(self) -> bool:
+    def _trim_backoff_counted(self, live_ids: set[str] | None = None) -> bool:
         """把已计入退避的租约 id 截到 ``MAX_BACKOFF_COUNTED``（防止状态文件膨胀）。
 
-        载入与更新共用同一套截断逻辑：文件里残留的超额条目也不会撑爆内存。
-        返回是否发生了截断。
+        截断**绝不能逐出当前 leases 列表里仍存在的 id**：这些 failed lease
+        下一 tick 还会被读到，一旦从 ``_backoff_counted`` 消失就会被重复
+        计数并反复续期直到（2026-12-20 P0：7/9 账号 locked）。优先裁掉已
+        离开 leases 列表的 stale id；live id 本身超过上限时保留全部 live id，
+        不变量（同一 lease 只计一次）优先于状态体积上限。
+
+        ``live_ids is None`` 表示当前租约列表不可用（未读取/读取失败），此时
+        不裁剪，避免把仍 live 的 failed lease 误删。返回是否发生变化。
         """
-        if len(self._backoff_counted) <= MAX_BACKOFF_COUNTED:
+        if live_ids is None:
             return False
-        self._backoff_counted = set(sorted(self._backoff_counted)[-MAX_BACKOFF_COUNTED:])
+        live = {str(x) for x in live_ids if isinstance(x, str) and x}
+        kept_live = self._backoff_counted & live
+        stale = sorted(self._backoff_counted - live)
+        overflow = len(kept_live) + len(stale) - MAX_BACKOFF_COUNTED
+        if overflow > 0 and stale:
+            keep_stale = len(stale) - min(overflow, len(stale))
+            stale = stale[-keep_stale:] if keep_stale > 0 else []
+        new_counted = kept_live | set(stale)
+        if new_counted == self._backoff_counted:
+            return False
+        self._backoff_counted = new_counted
         return True
 
     def _load_state(self) -> None:
@@ -1855,7 +1871,18 @@ class RotationController:
         counted = doc.get("backoff_counted") or []
         if isinstance(counted, list):
             self._backoff_counted = {str(x) for x in counted if isinstance(x, str)}
-            self._trim_backoff_counted()
+            # 载入时按当前 leases 列表裁剪 stale id；列表读不到时保留原集合，
+            # 等首个正常 tick 再裁，绝不按字典序误删 live failed lease。
+            try:
+                rows = list(self.lease_manager.list())
+                live_ids = {
+                    str(rec.get("id"))
+                    for rec in rows
+                    if isinstance(rec, dict) and rec.get("id")
+                }
+            except Exception:  # noqa: BLE001 — 载入期列表不可用不阻塞启动
+                live_ids = None
+            self._trim_backoff_counted(live_ids)
         death_backoff = doc.get("death_backoff") or {}
         if isinstance(death_backoff, dict):
             for slug, entry in death_backoff.items():
@@ -2487,7 +2514,13 @@ class RotationController:
                     pass
         return consumed
 
-    def _update_bringup_backoff(self, now: float, leases: list[rot.LeaseView]) -> None:
+    def _update_bringup_backoff(
+        self,
+        now: float,
+        leases: list[rot.LeaseView],
+        *,
+        prune_counted: bool = True,
+    ) -> None:
         """两套互不干扰的退避：bring-up 失败 vs 已确认死亡。
 
         * **bring-up 失败**（从未 READY，``death_confirmed=False``）：建租约
@@ -2637,8 +2670,10 @@ class RotationController:
                 kind_failures=kind_failures,
                 failures=failures,
             )
-        if self._trim_backoff_counted():
-            changed = True
+        if prune_counted:
+            live_ids = {lease.id for lease in leases if lease.id}
+            if self._trim_backoff_counted(live_ids):
+                changed = True
         # 过期的死亡冷却顺手清掉，状态文件不膨胀。
         # 注意：_short_lived 的 until 已过不代表计数作废（它记的是“连续短命”）；
         # 只有该账号的租约存活 ≥ SHORT_LIVED_S 后仍 READY，或出现长寿命
@@ -4417,7 +4452,7 @@ class RotationController:
         # 放在 _resolve_accounts 之后：pending 迁移是本轮才登记时，同一轮就能
         # 下发 relay 策略 + 探活验证，不用干等一个 tick。
         self._activate_pending_migrations(now, rows)
-        self._update_bringup_backoff(now, leases)
+        self._update_bringup_backoff(now, leases, prune_counted=not list_failed)
         accounts, unmapped = self._account_views(now, raw_accounts, rows)
         active = self._pick_active_view(leases)
         # 负载快照先算：可达性判定（探活）和 weight_inputs 共用同一份快照，

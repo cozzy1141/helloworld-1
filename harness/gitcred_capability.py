@@ -425,7 +425,7 @@ def collect_repo_envs(
                     "gitcred_repo_env_invalid repo=%s path=%s code=%s",
                     name,
                     candidate,
-                    getattr(exc, "code", ""),
+                    getattr(exc, "code", "") or "invalid",
                 )
             break
     return out
@@ -562,6 +562,13 @@ def scrub_code() -> str:
         "import json, os, shutil, subprocess\n"
         + _GIT_CRED_CAPABILITY_TEMPLATE
         + "_state = scrub_git_cred_staging()\n"
+        "_repo_stage = " + repr(REPO_ENV_STAGE_DIR) + "\n"
+        "if os.path.isdir(_repo_stage):\n"
+        "    try:\n"
+        "        shutil.rmtree(_repo_stage)\n"
+        "        _state['repo_env_stage_removed'] = _repo_stage\n"
+        "    except OSError:\n"
+        "        _state['repo_env_stage_removed'] = ''\n"
         "print('__GITCRED_SCRUB__ ' + json.dumps(_state, sort_keys=True))\n"
     )
 #: existing-lease cred refresh 远端脚本 marker（离线测试用同一常量识别）。

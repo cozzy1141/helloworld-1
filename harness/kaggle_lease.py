@@ -1802,6 +1802,8 @@ class KaggleLeaseController:
         self._sleep = sleep if sleep is not None else time.sleep
         self._monotonic = monotonic if monotonic is not None else time.monotonic
         self._last_error = ""
+        #: 本 tick 的 push/预算事件，供 reconcile 末尾的统一决策行使用。
+        self._round_events: list[dict[str, Any]] = []
         #: stagger 日志抑制表：key → 上次打印时刻（避免每 tick 刷屏）。
         self._stagger_log_at: dict[str, float] = {}
         # 内存中的 nonce 明文（按租约 id）：只在 push 成功后短暂持有，用于判断 claim
@@ -2037,6 +2039,7 @@ class KaggleLeaseController:
     ) -> dict[str, Any] | None:
         limit = account.max_starts_per_day or self.cfg.max_starts_per_day
         if not self.budget.consume(account.slug, now, limit):
+            self._round_events.append({"account": account.slug, "action": "budget_blocked"})
             _log(f"budget_exhausted account={account.slug} day={utc_day(now)}")
             return None
         slug = kernel_slug(account.slug, slot, now)
@@ -2114,6 +2117,13 @@ class KaggleLeaseController:
                     _log(
                         f"dataset_delete_failed account={account.slug} err={type(cleanup_exc).__name__}"
                     )
+            self._round_events.append(
+                {
+                    "account": account.slug,
+                    "action": "push_failed",
+                    "error": self._last_error,
+                }
+            )
             _log(
                 f"push_failed account={account.slug} "
                 f"err={type(exc).__name__}{safe_detail}"
@@ -2169,6 +2179,9 @@ class KaggleLeaseController:
         }
         self._apply_sentinel(rec, self._sentinel_marker(), now)
         self.store.upsert(rec)
+        self._round_events.append(
+            {"account": account.slug, "action": "pushed", "ref": rec["ref"]}
+        )
         _log(
             f"started account={account.slug} backend={rec['backend']} "
             f"name_mode={name_mode} slot={slot} ref={rec['ref']}"
@@ -2857,6 +2870,14 @@ class KaggleLeaseController:
         ):
             out.update(
                 {"allowed": True, "reason": "cold_start_batch_override", "next_allowed_at": int(now)}
+            )
+            return True, out
+        if not live:
+            # 0→1 让位（2026-12-20）：账号只剩终态记录时，4h 整形硬底/相位不得
+            # 挡住首台。错峰只管第 2 台起的节奏（live>0）；否则全 lost 现场要等
+            # 满一个硬底才恢复，期间没有任何 push。
+            out.update(
+                {"allowed": True, "reason": "no_live_cold_start", "next_allowed_at": int(now)}
             )
             return True, out
         reserved = self._sentinel_slot(account, self._sentinel_marker())
@@ -4138,8 +4159,72 @@ class KaggleLeaseController:
 
     # —— 主循环 ——
 
+    def _log_round_decisions(self, now: float) -> None:
+        """每轮每个启用账号一行决策审计（push / 点名不推原因 + 下次时刻）。
+
+        沉默=bug：即使没有任何 push（预算耗尽、容量满、相位未到、接班退避），
+        也必须留下 ``kaggle_decision`` 行，便于现场直接 grep 而不靠猜日志路径。
+        """
+        leases = self.store.all()
+        for account in self.accounts:
+            if not account.enabled:
+                continue
+            mine = [r for r in leases if r.get("account") == account.slug]
+            live = [r for r in mine if r.get("status") in LIVE_STATUSES]
+            cap = max(1, _as_int(account.max_concurrent, 1))
+            events = [e for e in self._round_events if e.get("account") == account.slug]
+            pushed = [e for e in events if e.get("action") == "pushed"]
+            failed = [e for e in events if e.get("action") == "push_failed"]
+            budget_blocked = [e for e in events if e.get("action") == "budget_blocked"]
+            limit = account.max_starts_per_day or self.cfg.max_starts_per_day
+            remaining = self.budget.remaining(account.slug, now, limit)
+            next_at = 0
+            extra = ""
+            if pushed:
+                action, result, reason = "push", "ok", "pushed"
+                extra = "refs=" + ",".join(str(e.get("ref") or "") for e in pushed)
+            elif failed:
+                action, result, reason = "push", "failed", "push_failed"
+                extra = f"last_error={failed[-1].get('error') or self._last_error}"
+            else:
+                action, result = "wait", "blocked"
+                pending_next = min(
+                    (
+                        _as_float(r.get("successor_next_at"), 0.0)
+                        for r in mine
+                        if r.get("successor_needed")
+                        and _as_float(r.get("successor_next_at"), 0.0) > now
+                    ),
+                    default=0.0,
+                )
+                if budget_blocked or remaining <= 0:
+                    reason = "budget_exhausted"
+                    # 预算按 UTC 日重置：下一次可用时刻就是下一个 UTC 零点。
+                    next_at = int((math.floor(now / 86400.0) + 1) * 86400)
+                elif len(live) >= cap:
+                    reason = "at_capacity"
+                elif pending_next > 0:
+                    reason = "successor_backoff"
+                    next_at = int(math.ceil(pending_next))
+                else:
+                    slot = 0
+                    while slot < cap and self._holding(account, slot) is not None:
+                        slot += 1
+                    allowed, gate = self._stagger_gate(
+                        account, min(slot, cap - 1), now, leases
+                    )
+                    reason = str(gate.get("reason") or ("ready" if allowed else "unknown"))
+                    next_at = _as_int(gate.get("next_allowed_at"), 0)
+            _log(
+                f"kaggle_decision account={account.slug} action={action} "
+                f"result={result} reason={reason} next_at={int(next_at)} "
+                f"live={len(live)}/{cap} budget_left={remaining}"
+                + (f" {extra}" if extra else "")
+            )
+
     def reconcile(self, now: float | None = None) -> dict[str, Any]:
         now = self._now() if now is None else float(now)
+        self._round_events = []
         # 每 tick 一次只读轮询：磁盘从 ENOSPC 恢复后，survival 日志 pending 事件自动补写。
         try:
             survival_log.poll_recovery()
@@ -4167,6 +4252,7 @@ class KaggleLeaseController:
             self._last_error = _redact(f"publish_failed:{type(exc).__name__}")
         self._publish_provider_status(now)
         self._log_register_collisions()
+        self._log_round_decisions(now)
         return self.snapshot(now=now, started=started)
 
     def snapshot(self, now: float | None = None, started: int = 0) -> dict[str, Any]:

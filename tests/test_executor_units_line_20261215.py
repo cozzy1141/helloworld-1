@@ -172,3 +172,47 @@ def test_units_line_invalid_runtime_config_marks_fallback_and_keeps_lease(
     doc = _assert_line_persisted(state_dir, line, payload, "image-fallback")
     assert doc["config_origin"]["fallback"]["source"] == "config-dir"
     assert doc["units"] and [u["name"] for u in doc["units"]] == ["pi", "pi-acp-pkg"]
+
+
+# ── 情形 4：真实 bootstrap 成功路径也要落 evidence.line（不只直调 loader） ──
+
+
+def test_bootstrap_success_persists_raw_units_line_sibling(tmp_path: Path, capsys):
+    """防止“loader 单测过、bootstrap 仍嵌旧 loader”的部署回归。
+
+    5249/本 lane 的现场是：beta loader 已有 evidence.line，但新租约里的
+    evidence.json/state.json 没有 evidence_line* 字段，说明实际执行的 bootstrap
+    嵌的是旧 loader。这里从 ``build_bootstrap`` 生成脚本并执行成功路径，直接
+    验证原始行、sibling 文件与 evidence/state 指针同源。
+    """
+    code = el.build_bootstrap(el.LeaseConfig(), "offline-probe-no-token")
+    assert "@@" not in code
+    # 脚本前置的依赖检查不需要执行；只跑 loader 定义 + run_executor_units。
+    script = code.split("\nassert_cpu()\n", 1)[0]
+    ns: dict = {"__name__": "units_line_bootstrap_probe"}
+    exec(compile(script, "<units-line-bootstrap-probe>", "exec"), ns)  # noqa: S102
+    ns["EXECUTOR_STATE_DIR"] = str(tmp_path)
+    ns["executor_installers"] = lambda: _installers()
+    ns["npm_cache_dir"] = lambda: str(tmp_path / "cache" / "npm")
+
+    result = ns["run_executor_units"]("22.23.4")
+    out = capsys.readouterr().out.splitlines()
+
+    assert result["fatal"] == []
+    raw = [ln for ln in out if ln.startswith(ex.EVIDENCE_MARKER + "=")]
+    assert len(raw) == 1
+    payload = json.loads(raw[0].split("=", 1)[1])
+    assert payload["profile"] == "default"
+    assert payload["source"] == "image"
+    assert payload["source_kind"] == "image"
+    assert payload["unit_names"] == ["pi", "pi-acp-pkg"]
+
+    sibling = tmp_path / ex.EVIDENCE_LINE_FILE_NAME
+    assert sibling.read_text(encoding="utf-8") == raw[0] + "\n"
+    doc = json.loads((tmp_path / ex.EVIDENCE_FILE_NAME).read_text(encoding="utf-8"))
+    assert doc["evidence_line"] == raw[0]
+    assert doc["evidence_line_path"] == str(sibling)
+    state = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
+    assert state["evidence_line_ok"] is True
+    assert state["evidence_line_path"] == str(sibling)
+    assert "evidence_line_error" not in state
