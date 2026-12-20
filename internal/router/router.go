@@ -19,6 +19,8 @@ import (
 
 	"github.com/stickland1101/bridge/internal/client"
 	"github.com/stickland1101/bridge/internal/envsep"
+	"github.com/stickland1101/bridge/internal/pathmap"
+	"github.com/stickland1101/bridge/internal/remotepath"
 	"github.com/stickland1101/bridge/internal/sched"
 )
 
@@ -671,7 +673,7 @@ func (r *Router) CandidatesFor(ctx context.Context, req Request) []client.Backen
 		// P0：adapter 路径准入。不通过的后端直接跳过、不进入候选，
 		// 也不消耗该后端的失败计数（这里不碰 r.failures），避免
 		// “放进来、远端工件准备才 403、还触发冷却”（trace a2d919bf）。
-		if !r.adapterFits(b, req.AdapterPath) {
+		if !r.adapterFitsFor(b, h, req.AdapterPath) {
 			Logf("router: backend %s skipped: adapter %s outside allowed roots", b.Name, req.AdapterPath)
 			continue
 		}
@@ -764,7 +766,15 @@ func cgroupHeadroom(h client.Health) int64 {
 // 调用方尚未接线传 adapter 时（AdapterPath 为空）或该后端未配置
 // AllowedRoots 时返回 true（fail-open，服务端 resolvePath 仍是最终防线）。
 func (r *Router) AdapterFits(b client.Backend, adapterPath string) bool {
-	return r.adapterFits(b, adapterPath)
+	return r.adapterFitsFor(b, client.Health{}, adapterPath)
+}
+
+// AdapterFitsFor is AdapterFits with the executor health of this request. A
+// Windows executor reports C:\... roots while the adapter is still spelled
+// with control-plane Linux paths (/work/...); the path check must map into the
+// executor's shape before comparing, exactly like acp-remote does at spawn.
+func (r *Router) AdapterFitsFor(b client.Backend, h client.Health, adapterPath string) bool {
+	return r.adapterFitsFor(b, h, adapterPath)
 }
 
 // CwdFits 报告 cwd 是否在后端 b 的 allowed_roots 内。语义与 AdapterFits
@@ -773,7 +783,7 @@ func (r *Router) AdapterFits(b client.Backend, adapterPath string) bool {
 // serve -roots 兜底，本地后端原本无任何 cwd 限制（runLocalExec 直接
 // chdir），这里是本地侧的准入检查。
 func (r *Router) CwdFits(b client.Backend, cwd string) bool {
-	return r.adapterFits(b, cwd)
+	return r.adapterFitsFor(b, client.Health{}, cwd)
 }
 
 // adapterFits 是 AdapterFits 的实现：复用服务端 resolvePath
@@ -794,12 +804,34 @@ func (r *Router) CwdFits(b client.Backend, cwd string) bool {
 // 执行时兜底拒绝。本层挡的是“配置即错”的情况（如 a2d919bf 的
 // /opt/bridge/pi-acp-pkg/dist/index.js 发往只允许 /work 的 Colab）。
 func (r *Router) adapterFits(b client.Backend, adapterPath string) bool {
+	return r.adapterFitsFor(b, client.Health{}, adapterPath)
+}
+
+// adapterFitsFor is the path-shape-aware implementation. When the target is
+// Windows (either health says so or its allowed roots are C:\...), the Linux
+// adapter spelling is mapped through the same pathmap rules acp-remote uses,
+// then compared as a case-insensitive Windows path. The local symlink walk is
+// only meaningful for the control plane's own filesystem, so it is skipped for
+// remote Windows roots.
+func (r *Router) adapterFitsFor(b client.Backend, h client.Health, adapterPath string) bool {
 	if adapterPath == "" {
 		return true
 	}
 	roots := r.cfg.AllowedRoots[b.Name]
 	if len(roots) == 0 {
 		return true
+	}
+	win := pathmap.IsWindows(h.OS)
+	if !win {
+		for _, root := range roots {
+			if remotepath.IsWindowsAbs(root) {
+				win = true
+				break
+			}
+		}
+	}
+	if win {
+		return r.windowsAdapterFits(h, roots, adapterPath)
 	}
 	if !filepath.IsAbs(adapterPath) {
 		return false
@@ -821,6 +853,44 @@ func (r *Router) adapterFits(b client.Backend, adapterPath string) bool {
 		}
 	}
 	return false
+}
+
+// windowsAdapterFits maps an adapter path into the executor's Windows shape
+// and checks it against the backend's allowed roots. It uses WindowsRoot (the
+// same function acp-remote uses for -cwd/-adapter) so the router and the spawn
+// path cannot disagree about where the adapter will actually live.
+func (r *Router) windowsAdapterFits(h client.Health, roots []string, adapterPath string) bool {
+	tgt := pathmap.Target{Windows: true, Root: pathmap.WindowsRoot(h.ChildHome, r.cfg.PathMap)}
+	mapped := pathmap.MapTarget(adapterPath, r.cfg.PathMap, tgt)
+	if !remotepath.IsWindowsAbs(mapped) {
+		return false
+	}
+	for _, root := range roots {
+		rootWin := root
+		if !remotepath.IsWindowsAbs(rootWin) {
+			// Allowed roots may still be written in Linux spelling (e.g. /work)
+			// for a Windows executor; map them the same way.
+			rootWin = pathmap.MapTarget(root, r.cfg.PathMap, tgt)
+		}
+		if remotepath.IsWindowsAbs(rootWin) && windowsPathWithin(rootWin, mapped) {
+			return true
+		}
+	}
+	return false
+}
+
+// windowsPathWithin reports whether p equals root or is below it, comparing
+// Windows paths case-insensitively and accepting either separator.
+func windowsPathWithin(root, p string) bool {
+	root = strings.TrimRight(remotepath.Clean(root), `\/`)
+	p = strings.TrimRight(remotepath.Clean(p), `\/`)
+	if strings.EqualFold(root, p) {
+		return true
+	}
+	if len(p) <= len(root) || !strings.EqualFold(p[:len(root)], root) {
+		return false
+	}
+	return p[len(root)] == '\\' || p[len(root)] == '/'
 }
 
 // resolveExistingPath 返回 p 的软链真实路径。p 的尾部可以尚不存在。

@@ -38,6 +38,7 @@ import (
 	"github.com/stickland1101/bridge/internal/router"
 	"github.com/stickland1101/bridge/internal/sched"
 	"github.com/stickland1101/bridge/internal/sessionlog"
+	"github.com/stickland1101/bridge/internal/supplyread"
 	"github.com/stickland1101/bridge/internal/tasklog"
 	"github.com/stickland1101/bridge/internal/taskqueue"
 	"github.com/stickland1101/bridge/internal/telemetry"
@@ -657,6 +658,16 @@ func New(rt *router.Router, cfg Config) *Collector {
 
 // Snapshot 返回最近一次采集结果的深拷贝（调用方可以随便改）。
 func (c *Collector) Snapshot() Snapshot {
+	// Supply watermark is read before taking the snapshot lock (local
+	// read-only SQLite query; missing DB/table is no_data, never an error
+	// that blocks the overview). Explicit BridgeDBPath wins; otherwise the
+	// unified default DB is consulted so production dash needs no extra flag.
+	supplyPath := strings.TrimSpace(c.cfg.BridgeDBPath)
+	if supplyPath == "" {
+		supplyPath = bridgedb.DefaultPath()
+	}
+	supplySnap, supplyErr := supplyread.Read(context.Background(), supplyPath, time.Now().UnixMilli())
+
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	out := Snapshot{
@@ -781,6 +792,8 @@ func (c *Collector) Snapshot() Snapshot {
 		DataSources:               c.snap.DataSources,
 		Reconcile:                 c.snap.SessionReconcile,
 		Now:                       out.TS,
+		Supply:                    supplySnap,
+		SupplyErr:                 supplyErr,
 	})
 	return out
 }
@@ -1026,6 +1039,9 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 	out.Relay = relayState
 	out.Registry = registry
 	out.ThreePool = c.cachedThreePool()
+	if out.ThreePool != nil {
+		out.ThreePool.LeaseReconcile = reconcileLeasePools(out.ThreePool, dbSources)
+	}
 
 	// backend 名→池的权威映射：以最终卡片（租约/provider/server/legacy）为准，
 	// 再补 backends.json 配置里的归属（被动态卡抑制/未出卡的 backend 也能命中）。

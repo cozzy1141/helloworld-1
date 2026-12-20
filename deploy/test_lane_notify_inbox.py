@@ -147,11 +147,22 @@ class LaneNotifyTest(unittest.TestCase):
             inbox.scan(self.root, tasks_path=self.tasks)["unseen"][0]["decision"],
             "done")
 
-        # A done without branch/commit is unknown, never done.
-        self.notify("done", seq=2, branch="", commit="")
+        # A done without branch/commit never lands via the writer...
+        res = ws.handle_workspace_tool("lane_notify", {
+            "lane_id": LANE, "kind": "done", "external_id": EXT,
+            "seq": 2, "branch": "", "commit": "", "marker": "M"})
+        self.assertTrue(res.get("isError"), res)
+        self.assertEqual(len(self.events()), 1)
+        # ...and a legacy/manual file like that is unknown to the reader.
+        (Path(self.root) / LANE / "2-done-20260101T000000Z.json").write_text(
+            json.dumps({"lane_id": LANE, "external_id": EXT, "seq": 2,
+                        "kind": "done", "branch": "", "commit": "",
+                        "marker": "M", "summary": "legacy"}))
         item = [u for u in inbox.scan(self.root, tasks_path=self.tasks)["unseen"]
                 if u["seq"] == 2][0]
         self.assertEqual(item["decision"], "unknown", item)
+        self.assertIn("branch", item["reason"], item)
+        self.assertIn("commit", item["reason"], item)
 
     # path/kind/rate hardening --------------------------------------------
     def test_rejects_bad_lane_id_and_kind(self):
@@ -172,7 +183,9 @@ class LaneNotifyTest(unittest.TestCase):
         self.notify("milestone")
         res = ws.handle_workspace_tool(
             "lane_notify", {"lane_id": LANE, "kind": "done",
-                            "external_id": EXT})
+                            "external_id": EXT, "marker": "DONE-MARKER",
+                            "branch": "fix/lane-notify-inbox-20261212",
+                            "commit": "abc1234"})
         self.assertTrue(res.get("isError"), res)
         self.assertIn("rate limited", res["content"][0]["text"])
 
@@ -196,6 +209,133 @@ class LaneNotifyTest(unittest.TestCase):
         self.assertEqual(len(report["unseen"]), 1)
         dups = [w for w in report["warnings"] if w["type"] == "duplicate-seq"]
         self.assertEqual(len(dups), 1, report["warnings"])
+
+    # done 门：缺字段拒写 / 合法落盘 / 同 lane 同 commit 去重 --------------
+    FULL_SHA = "0123456789abcdef0123456789abcdef01234567"
+
+    def done_call(self, **kw):
+        args = {"lane_id": LANE, "kind": "done", "external_id": EXT,
+                "trace": TRACE, "summary": "finished",
+                "marker": "LANE-NOTIFY-DONE-GATE-DONE",
+                "branch": "fix/lane-notify-done-gate-20261216",
+                "commit": self.FULL_SHA}
+        args.update(kw)
+        return ws.handle_workspace_tool("lane_notify", args)
+
+    def test_done_missing_fields_rejected_no_write(self):
+        cases = [
+            ({"branch": ""}, "branch"),
+            ({"branch": "   "}, "branch"),
+            ({"marker": ""}, "marker"),
+            ({"marker": "  "}, "marker"),
+            ({"commit": ""}, "commit"),
+            ({"commit": "abc12"}, "commit"),          # 太短 (<7)
+            ({"commit": "not-a-sha"}, "commit"),       # 非 hex
+            ({"commit": "g" * 40}, "commit"),          # 40 位但非 hex
+            ({"commit": "a" * 41}, "commit"),          # 太长 (>40)
+            ({"branch": "", "marker": "", "commit": ""}, "branch"),
+        ]
+        for override, field in cases:
+            res = self.done_call(**override)
+            self.assertTrue(res.get("isError"), (override, res))
+            text = res["content"][0]["text"]
+            self.assertIn("done requires branch+commit+marker", text, text)
+            self.assertIn(field, text, text)
+            self.assertIn("nothing written", text, text)
+        # 拒写一字未落：连事件文件都没有。
+        lane_dir = os.path.join(self.root, LANE)
+        leftovers = []
+        if os.path.isdir(lane_dir):
+            leftovers = self.events()
+        self.assertEqual(leftovers, [], leftovers)
+        # 非 done 不受此门影响（start 无 branch/commit/marker 仍可落）。
+        res = ws.handle_workspace_tool(
+            "lane_notify", {"lane_id": LANE, "kind": "start",
+                            "external_id": EXT})
+        self.assertFalse(res.get("isError"), res)
+
+    def test_done_valid_full_sha_lands_and_classifies_done(self):
+        res = self.done_call()
+        self.assertFalse(res.get("isError"), res)
+        out = json.loads(res["content"][0]["text"])
+        self.assertFalse(out["dedup"], out)
+        self.assertEqual(len(self.events()), 1)
+        doc = json.loads((Path(self.root) / LANE / self.events()[0]).read_text())
+        self.assertEqual(doc["kind"], "done")
+        self.assertEqual(doc["commit"], self.FULL_SHA)
+        self.assertEqual(doc["branch"], "fix/lane-notify-done-gate-20261216")
+        self.assertEqual(doc["marker"], "LANE-NOTIFY-DONE-GATE-DONE")
+        item = inbox.scan(self.root, tasks_path=self.tasks)["unseen"][0]
+        self.assertEqual(item["decision"], "done", item)
+
+    def test_done_same_lane_same_commit_deduped(self):
+        first = json.loads(self.done_call()["content"][0]["text"])
+        # 无 seq、换 external_id 的结算补写：同 lane 同 commit 仍去重。
+        res2 = self.done_call(external_id="settlement-backfill",
+                              summary="backfilled at turn_end")
+        self.assertFalse(res2.get("isError"), res2)
+        second = json.loads(res2["content"][0]["text"])
+        self.assertTrue(second["dedup"], second)
+        self.assertIn("same lane+commit", second.get("dedup_reason", ""), second)
+        self.assertEqual(second["seq"], first["seq"], second)
+        self.assertEqual(len(self.events()), 1, self.events())
+        # 大小写不敏感：大写 sha 也是同一个 commit。
+        third = json.loads(self.done_call(
+            commit=self.FULL_SHA.upper())["content"][0]["text"])
+        self.assertTrue(third["dedup"], third)
+        self.assertEqual(len(self.events()), 1)
+        # 不同 commit 才是新 done。
+        other = json.loads(self.done_call(commit="f" * 40)["content"][0]["text"])
+        self.assertFalse(other["dedup"], other)
+        self.assertEqual(len(self.events()), 2, self.events())
+
+    def test_backfill_done_interface_idempotent_and_validated(self):
+        # 缺字段：可读拒绝、一字未落。
+        with self.assertRaises(ValueError) as ctx:
+            inbox.write_done(self.root, lane_id=LANE, branch="",
+                             commit="", marker="")
+        self.assertIn("done requires branch+commit+marker", str(ctx.exception))
+        self.assertFalse(os.path.exists(os.path.join(self.root, LANE)))
+        # 合法补写落盘，读者判 done。
+        out = inbox.write_done(self.root, lane_id=LANE,
+                               branch="fix/lane-notify-done-gate-20261216",
+                               commit=self.FULL_SHA,
+                               marker="LANE-NOTIFY-DONE-GATE-DONE",
+                               summary="backfilled", external_id="settlement",
+                               trace=TRACE)
+        self.assertFalse(out["dedup"], out)
+        self.assertEqual(len(self.events()), 1)
+        item = inbox.scan(self.root, tasks_path=self.tasks)["unseen"][0]
+        self.assertEqual(item["decision"], "done", item)
+        # 重复补写幂等：同一文件、dedup、不新增。
+        again = inbox.write_done(self.root, lane_id=LANE,
+                                 branch="fix/ignored-on-dedup",
+                                 commit=self.FULL_SHA.upper(),
+                                 marker="LANE-NOTIFY-DONE-GATE-DONE")
+        self.assertTrue(again["dedup"], again)
+        self.assertEqual(again["seq"], out["seq"], again)
+        self.assertEqual(len(self.events()), 1, self.events())
+        # CLI 入口同口径：坏 commit 退出码 2、无新增文件。
+        self.assertEqual(inbox.main([
+            "--root", self.root, "--backfill-done", "--lane", LANE,
+            "--done-branch", "fix/x", "--done-commit", "nope",
+            "--done-marker", "M"]), 2)
+        self.assertEqual(len(self.events()), 1)
+
+    def test_reader_downgrades_legacy_done_bad_marker_or_commit(self):
+        lane_dir = Path(self.root) / LANE
+        lane_dir.mkdir(parents=True)
+        (lane_dir / "1-done-20260101T000000Z.json").write_text(json.dumps({
+            "lane_id": LANE, "external_id": EXT, "seq": 1, "kind": "done",
+            "branch": "fix/x", "commit": self.FULL_SHA, "marker": ""}))
+        (lane_dir / "2-done-20260101T000001Z.json").write_text(json.dumps({
+            "lane_id": LANE, "external_id": EXT, "seq": 2, "kind": "done",
+            "branch": "fix/x", "commit": "notasha", "marker": "M"}))
+        items = inbox.scan(self.root, tasks_path=self.tasks)["unseen"]
+        self.assertEqual([i["decision"] for i in items],
+                         ["unknown", "unknown"], items)
+        self.assertIn("marker", items[0]["reason"], items[0])
+        self.assertIn("commit", items[1]["reason"], items[1])
 
     # 注册与事件文件格式 ---------------------------------------------------
     def test_lane_notify_registered_in_lane_toolset(self):

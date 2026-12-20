@@ -24,16 +24,17 @@ import (
 // Options configures one collection pass. Explicit source paths keep tests and
 // host overrides isolated; the CLI fills in the same defaults as dash.
 type Options struct {
-	DBPath              string
-	Socket              string
-	BackendsPath        string
-	LeasesPath          string
-	ColabLeasePath      string
-	KaggleLeasePath     string
-	ModelScopeLeasePath string
-	SessionsPath        string
-	Role                string
-	Now                 func() time.Time
+	DBPath                string
+	Socket                string
+	BackendsPath          string
+	LeasesPath            string
+	ColabLeasePath        string
+	KaggleLeasePath       string
+	ModelScopeLeasePath   string
+	ModelScopeAILeasePath string
+	SessionsPath          string
+	Role                  string
+	Now                   func() time.Time
 	// SupplyPolicy overrides the env/default supply alert thresholds and
 	// InboxRoot overrides the lane-inbox root (tests/keepers).
 	SupplyPolicy bridgedb.SupplyPolicy
@@ -103,7 +104,7 @@ func CollectOnce(ctx context.Context, opts Options) (Result, error) {
 	if err != nil {
 		return res, fmt.Errorf("collect-dash/leases: %w", err)
 	}
-	leaseSources := LeaseSources(opts.ColabLeasePath, opts.KaggleLeasePath, opts.ModelScopeLeasePath)
+	leaseSources := LeaseSources(opts.ColabLeasePath, opts.KaggleLeasePath, opts.ModelScopeLeasePath, opts.ModelScopeAILeasePath)
 	colabPresent, err := LeaseSourcesPresent(leaseSources)
 	if err != nil {
 		return res, fmt.Errorf("collect-dash/colab-leases: %w", err)
@@ -225,6 +226,13 @@ func CollectOnce(ctx context.Context, opts Options) (Result, error) {
 // done. Per-pass errors are logged and the loop continues so a transient bad
 // source file does not kill the collector.
 func Run(ctx context.Context, opts Options, interval time.Duration, logf func(format string, args ...any)) error {
+	return RunWithTimeout(ctx, opts, interval, 0, logf)
+}
+
+// RunWithTimeout is Run with a per-pass deadline. A zero timeout keeps the
+// historical unbounded pass. Each pass gets its own context so one stuck
+// collection cannot block the ticker forever, while ctx still stops the loop.
+func RunWithTimeout(ctx context.Context, opts Options, interval, timeout time.Duration, logf func(format string, args ...any)) error {
 	if interval <= 0 {
 		interval = 10 * time.Second
 	}
@@ -232,7 +240,13 @@ func Run(ctx context.Context, opts Options, interval time.Duration, logf func(fo
 		logf = func(string, ...any) {}
 	}
 	runOnce := func() {
-		res, err := CollectOnce(ctx, opts)
+		passCtx := ctx
+		cancel := func() {}
+		if timeout > 0 {
+			passCtx, cancel = context.WithTimeout(ctx, timeout)
+		}
+		res, err := CollectOnce(passCtx, opts)
+		cancel()
 		if err != nil {
 			logf("collect-dash: %v", err)
 			return
@@ -257,12 +271,18 @@ func Run(ctx context.Context, opts Options, interval time.Duration, logf func(fo
 // LeaseSources resolves the runtime lease sources from explicit CLI paths.
 // Empty paths keep the dash defaults, so import-dash and collect-dash share
 // exactly the same Colab/Kaggle/ModelScope path contract.
-func LeaseSources(colab, kaggle, modelscope string) []sched.LeaseSource {
+func LeaseSources(colab, kaggle, modelscope, modelscopeAI string) []sched.LeaseSource {
 	sources := sched.DefaultLeaseSources()
 	for i, p := range []string{colab, kaggle, modelscope} {
 		if i < len(sources) && strings.TrimSpace(p) != "" {
 			sources[i].Path = p
 		}
+	}
+	// ModelScope 国际池是可选观测：空路径不追加，避免每轮都产生
+	// “modelscope-ai-leases:” 的 missing 噪声；配置了路径就与国内池一起归入
+	// modelscope 类别采集。
+	if strings.TrimSpace(modelscopeAI) != "" {
+		sources = append(sources, sched.LeaseSource{Kind: sched.LeaseKindModelScope, Path: modelscopeAI})
 	}
 	return sources
 }
@@ -275,6 +295,8 @@ func leaseSourceLabel(i int) string {
 		return "kaggle-leases"
 	case 2:
 		return "modelscope-leases"
+	case 3:
+		return "modelscope-ai-leases"
 	default:
 		return "leases"
 	}

@@ -11,16 +11,12 @@ import (
 	"testing"
 
 	"github.com/stickland1101/bridge/internal/bridgedb"
+	"github.com/stickland1101/bridge/internal/testsock"
 )
 
 func testOwnerSocketDir(t *testing.T) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "b-sock-*")
-	if err != nil {
-		return t.TempDir()
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	return dir
+	return testsock.Dir(t, "b-sock-")
 }
 
 // TestOwnerLongTMPDIR pins the sun_path limit: t.TempDir() follows $TMPDIR, so

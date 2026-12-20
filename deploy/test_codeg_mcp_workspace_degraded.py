@@ -12,6 +12,9 @@ over stdio with CODEG_MCP_BIN pointing at a fake child:
      broker/native calls fail loud with a clear error.
   2. socket path exists but the child exits immediately -> the
      aggregator survives the exit (no os._exit) and behaves the same.
+  3. socket path exists and the child stays alive but never answers ->
+     tools/list must fall back to the local tool table well inside the
+     MCP client's request timeout, so lane_notify still registers.
 
 Run:  python3 deploy/test_codeg_mcp_workspace_degraded.py
 """
@@ -50,7 +53,7 @@ class DegradedAggregatorTest(unittest.TestCase):
             "raise SystemExit(3)\n" % str(self.spawn_marker))
         self.fake_child.chmod(0o755)
 
-    def _run(self, socket_path):
+    def _run(self, socket_path, messages=None, extra_env=None):
         env = dict(os.environ)
         env.update({
             "HOME": str(self.home),
@@ -60,28 +63,34 @@ class DegradedAggregatorTest(unittest.TestCase):
             "CODEG_BRIDGE_CONFIG": str(Path(self.tmp.name) / "no-config.json"),
             "WORKSPACE_ALLOW_CONTROL_BASH": "1",
         })
+        env.update(extra_env or {})
         argv = [sys.executable, str(AGGREGATOR),
                 "--parent-connection-id", "conn-degraded",
                 "--socket-path", socket_path,
                 "--token", "test-token",
                 "--parent-pid", "999999",
                 "--features", "feedback,sessions,lane"]
-        messages = [
-            {"jsonrpc": "2.0", "id": 1, "method": "initialize",
-             "params": {"protocolVersion": "2024-11-05", "capabilities": {},
-                        "clientInfo": {"name": "regression", "version": "1"}}},
-            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
-            {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-             "params": {"name": "lane_notify",
-                        "arguments": {"lane_id": "lane-notifysock1818",
-                                      "kind": "milestone",
-                                      "external_id": "ext-degraded",
-                                      "summary": "degraded regression"}}},
-            {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
-             "params": {"name": "check_user_feedback", "arguments": {}}},
-            {"jsonrpc": "2.0", "id": 5, "method": "tools/call",
-             "params": {"name": "delegate_to_agent", "arguments": {}}},
-        ]
+        if messages is None:
+            messages = [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                 "params": {"protocolVersion": "2024-11-05",
+                            "capabilities": {},
+                            "clientInfo": {"name": "regression",
+                                           "version": "1"}}},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list",
+                 "params": {}},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                 "params": {"name": "lane_notify",
+                            "arguments": {"lane_id": "lane-notifysock1818",
+                                          "kind": "milestone",
+                                          "external_id": "ext-degraded",
+                                          "summary": "degraded regression"}}},
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                 "params": {"name": "check_user_feedback",
+                            "arguments": {}}},
+                {"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                 "params": {"name": "delegate_to_agent", "arguments": {}}},
+            ]
         proc = subprocess.Popen(argv, stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 env=env)
@@ -159,6 +168,39 @@ class DegradedAggregatorTest(unittest.TestCase):
         self.assertIn("MCP-DEGRADED", log)
         self.assertTrue("child exited" in log or "child write failed" in log
                         or "child stdout closed" in log, log)
+
+    def test_hung_child_keeps_lane_tools_within_client_budget(self):
+        # The child never answers tools/list, like a ws wrapper retrying an
+        # unreachable relay URL forever.  pi-mcp times requests out at 30s by
+        # default, so the aggregator must fall back well before that.
+        self.fake_child.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "sys.stdin.buffer.read()\n")
+        self.fake_child.chmod(0o755)
+        socket_path = Path(self.tmp.name) / "codeg-delegation-8.sock"
+        socket_path.touch()  # presence check only; fake child never connects
+        messages = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+             "params": {"protocolVersion": "2024-11-05", "capabilities": {},
+                        "clientInfo": {"name": "regression", "version": "1"}}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+             "params": {"name": "lane_notify",
+                        "arguments": {"lane_id": "lane-notifysock1818",
+                                      "kind": "milestone",
+                                      "external_id": "ext-hung",
+                                      "summary": "hung child regression"}}},
+        ]
+        responses, log = self._run(
+            str(socket_path), messages=messages,
+            extra_env={"CODEG_MCP_CHILD_LIST_TIMEOUT": "1"})
+        tools = {t["name"] for t in responses[2]["result"]["tools"]}
+        self.assertIn("lane_notify", tools)
+        self.assertIn("workspace_info", tools)
+        self.assertIn(3, responses)
+        self.assertFalse(responses[3]["result"].get("isError"), responses[3])
+        self.assertIn("MCP-DEGRADED tools/list fallback", log)
 
 
 if __name__ == "__main__":

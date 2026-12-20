@@ -459,9 +459,10 @@ func mergeTranscriptsIntoRegistry(reg *SessionRegistry, tr *SessionTranscripts, 
 			return nil
 		}
 		reg = &SessionRegistry{
-			Known:         true,
-			LiveByPool:    map[string]int64{},
-			LiveByBackend: map[string]int64{},
+			Known:          true,
+			TranscriptOnly: true,
+			LiveByPool:     map[string]int64{},
+			LiveByBackend:  map[string]int64{},
 		}
 		for _, pool := range overviewPoolOrder {
 			reg.LiveByPool[pool] = 0

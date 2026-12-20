@@ -25,6 +25,10 @@
   CODEG_BRIDGE_CONFIG /home/collin/.config/bridge/backends.json
   CODEG_PROC_ROOT    扫描 codeg-server 宿主 pid 的 proc 根目录（默认 /proc；
                      单测可指向伪造 proc 树）
+  CODEG_MCP_CHILD_LIST_TIMEOUT  tools/list 等待原生 child 的秒数（默认 10）：
+                     必须明显小于 MCP 客户端的单请求超时（pi-mcp 默认 30s），
+                     否则 child 活着但连不上 relay 时客户端先超时，
+                     lane_notify 永远注册不上。
   WORKSPACE_ALLOW_CONTROL_BASH=1 才暴露 workspace_control_bash
 """
 import errno
@@ -51,6 +55,20 @@ REMOTE_HOME = os.environ.get("CODEG_REMOTE_HOME", "") or "/tmp"
 MAX_TOOL_BYTES = 1024 * 1024
 MAX_CMD_BYTES = 8 * 1024 * 1024
 CONTROL_BASH = os.environ.get("WORKSPACE_ALLOW_CONTROL_BASH", "1") == "1"
+
+
+def _positive_seconds(name, default):
+    try:
+        value = float(os.environ.get(name, "") or default)
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
+# tools/list 对原生 child 的等待上限。pi-mcp 的默认单请求超时是 30s；
+# child 活着但拨不通 relay（例如 ws wrapper 对着不可达 URL 无限重试）时
+# 永远不回 tools/list，等满客户端预算就会整体超时、连 lane_notify 都丢。
+CHILD_LIST_TIMEOUT = _positive_seconds("CODEG_MCP_CHILD_LIST_TIMEOUT", 10.0)
 RELOAD_MARK = os.path.join(STATE, "workspace-mcp.reload")
 
 EXCLUDES = [
@@ -261,6 +279,9 @@ LANE_KINDS = ("start", "milestone", "done", "blocked")
 LANE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 LANE_EXT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,191}$")
 LANE_EVENT_RE = re.compile(r"^(\d+)-([a-z]+)-(\d{8}T\d{6}Z)\.json$")
+# done 门（LANE-NOTIFY-DONE-GATE）：commit 只做格式校验（形似已推 head 的
+# 7-40 位 hex sha），不做网络 ls-remote —— 读者/keeper 仍以 ls-remote 为准。
+LANE_COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}$")
 LANE_MAX_SUMMARY = 4000
 LANE_MAX_MARKER = 200
 LANE_MAX_REF = 256
@@ -276,6 +297,33 @@ def _env_int(name, default):
 
 LANE_RATE_PER_MIN = _env_int("LANE_NOTIFY_RATE_PER_MIN", 30)
 LANE_RATE_WINDOW = _env_int("LANE_NOTIFY_RATE_WINDOW", 60)
+
+
+def validate_done_fields(branch, commit, marker):
+    """Problems with a kind=done event's branch/commit/marker ([] == ok).
+
+    Format-only gate: branch/marker must be non-empty (branch without
+    whitespace/control chars) and commit must look like a pushed head
+    (7-40 hex chars). No network access; keeper still verifies with
+    git ls-remote. Shared wording with deploy/lane_inbox.py.
+    """
+    problems = []
+    branch = "" if branch is None else str(branch).strip()
+    if not branch:
+        problems.append("branch is required (non-empty)")
+    elif re.search(r"[\s\x00-\x1f\x7f]", branch) or branch.startswith("-"):
+        problems.append("branch %r is not a plausible ref name" % branch)
+    marker = "" if marker is None else str(marker).strip()
+    if not marker:
+        problems.append("marker is required (non-empty)")
+    commit_s = "" if commit is None else str(commit).strip().lower()
+    if not commit_s:
+        problems.append("commit is required (non-empty)")
+    elif not LANE_COMMIT_RE.match(commit_s):
+        problems.append(
+            "commit %r must look like a pushed head sha (7-40 hex chars)"
+            % (str(commit).strip(),))
+    return problems
 
 
 def _lane_text(value, limit):
@@ -364,6 +412,21 @@ def lane_notify(args):
     trace, _ = _lane_text(args.get("trace"), LANE_MAX_REF)
     branch, _ = _lane_text(args.get("branch"), LANE_MAX_REF)
     commit, _ = _lane_text(args.get("commit"), LANE_MAX_REF)
+    if kind == "done":
+        # 写盘前拒写：缺字段的 done 一字不落（连 lane 目录都不建）。
+        problems = validate_done_fields(branch, commit, marker)
+        if problems:
+            return text_result(
+                "lane_notify: done requires branch+commit+marker "
+                "(commit must look like a pushed head: 7-40 hex chars; "
+                "format check only, no ls-remote): "
+                + "; ".join(problems)
+                + ". Push the branch first, then retry, or backfill with "
+                  "lane_notify(kind='done', lane_id=%s, branch=<pushed branch>, "
+                  "commit=<pushed head sha>, marker=<marker>); same lane+commit "
+                  "resend is deduped. Refused, nothing written." % lane_id,
+                True)
+        commit = commit.lower()
     raw_seq = args.get("seq")
     seq = None
     if raw_seq not in (None, ""):
@@ -408,6 +471,20 @@ def lane_notify(args):
                     else:
                         # 同一序号被另一个 external_id 占用：换新号，绝不覆盖别人。
                         seq = (max(by_seq) if by_seq else 0) + 1
+                commit_dedup = False
+                if kind == "done" and not dedup:
+                    # 幂等补写：同 lane 已有同 commit 的 done（结算侧 turn_end
+                    # 补写/重试、external_id 或 seq 已不可知时）直接复用那一
+                    # 份，不新增文件、不占限流配额。
+                    for row in existing:
+                        if row[1] != "done":
+                            continue
+                        old = _lane_read_json(row[3])
+                        if str(old.get("commit") or "").strip().lower() == commit:
+                            seq = row[0]
+                            dedup = True
+                            commit_dedup = True
+                            break
                 if seq is None:
                     seq = (max(by_seq) if by_seq else 0) + 1
 
@@ -469,7 +546,7 @@ def lane_notify(args):
                     _atomic_write(rate_path, json.dumps({"ts": stamps}) + "\n")
                 log("lane_notify lane=%s seq=%d kind=%s dedup=%s" %
                     (lane_id, seq, kind, dedup))
-                return text_result(json.dumps({
+                result = {
                     "ok": True,
                     "lane_id": lane_id,
                     "external_id": external_id,
@@ -477,7 +554,11 @@ def lane_notify(args):
                     "kind": kind,
                     "path": path,
                     "dedup": dedup,
-                }, ensure_ascii=False))
+                }
+                if commit_dedup:
+                    result["dedup_reason"] = (
+                        "same lane+commit done already recorded")
+                return text_result(json.dumps(result, ensure_ascii=False))
             finally:
                 fcntl.flock(lockf.fileno(), fcntl.LOCK_UN)
     except Exception as e:
@@ -686,7 +767,11 @@ WORKSPACE_TOOLS = [
                        "~/.local/state/bridge/lane-inbox/<lane_id>/<seq>-<kind>-<ts>.json. "
                        "The path is fixed (no arbitrary writes), seq is allocated by the "
                        "tool and a resend with the same (lane_id, external_id, seq) is "
-                       "idempotent. kind must be start|milestone|done|blocked. The inbox "
+                       "idempotent; a done resend with the same lane_id+commit is also "
+                       "deduped (settlement backfill path). kind=done requires non-empty "
+                       "branch+marker and a commit that looks like a pushed head "
+                       "(7-40 hex chars, format check only) and is refused otherwise. "
+                       "kind must be start|milestone|done|blocked. The inbox "
                        "is a hint only: readers must still verify branch/commit/receipts.",
         "inputSchema": {
             "type": "object",
@@ -697,14 +782,18 @@ WORKSPACE_TOOLS = [
                 "summary": {"type": "string",
                             "description": "short human summary (<=400 chars recommended)"},
                 "marker": {"type": "string",
-                           "description": "milestone marker line, e.g. LANE-...-DONE"},
+                           "description": "milestone marker line, e.g. LANE-...-DONE; "
+                                          "required (non-empty) for kind=done"},
                 "external_id": {"type": "string",
                                 "description": "session/attempt id; defaults to env or lane_id"},
                 "seq": {"type": "integer", "minimum": 1,
                         "description": "explicit seq for retries; omit to allocate the next one"},
                 "trace": {"type": "string", "description": "BRIDGE_TRACE_ID (for tasks.jsonl cross-check)"},
-                "branch": {"type": "string"},
-                "commit": {"type": "string"},
+                "branch": {"type": "string",
+                           "description": "pushed branch; required (non-empty) for kind=done"},
+                "commit": {"type": "string",
+                           "description": "pushed head sha, 7-40 hex chars; "
+                                          "required for kind=done (format check only)"},
             },
             "required": ["lane_id", "kind"],
         },
@@ -1207,7 +1296,7 @@ class Proxy:
             self.pending.clear()
             self.init_ids.clear()
         for mid, holder in items:
-            if holder["event"].is_set():
+            if holder["event"].is_set() or holder.get("discard"):
                 continue
             if holder["tool_call"]:
                 holder["resp"] = {
@@ -1298,6 +1387,9 @@ class Proxy:
                 # initialize is answered by this aggregator (see run),
                 # so the child's copy must not be sent twice.
                 continue
+            if holder is not None and holder.get("discard"):
+                # tools/list already fell back locally; drop the late reply.
+                continue
             if holder is not None:
                 holder["resp"] = msg
                 if holder["auto_emit"]:
@@ -1307,7 +1399,9 @@ class Proxy:
             self.emit(msg)
         self._mark_child_dead("child stdout closed")
 
-    def call_child(self, msg, timeout=30):
+    def call_child(self, msg, timeout=None):
+        if timeout is None:
+            timeout = CHILD_LIST_TIMEOUT
         if not self.child_alive():
             return None
         holder = {"event": threading.Event(), "resp": None,
@@ -1319,8 +1413,11 @@ class Proxy:
                 self.pending.pop(msg.get("id"), None)
             return None
         if not holder["event"].wait(timeout):
+            # Keep the entry marked discard so a late child reply is swallowed
+            # instead of emitted as an unsolicited response with a stale id.
             with self.pending_lock:
-                self.pending.pop(msg.get("id"), None)
+                if self.pending.get(msg.get("id")) is holder:
+                    holder["discard"] = True
             return None
         return holder["resp"]
 

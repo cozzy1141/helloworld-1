@@ -1419,10 +1419,11 @@ func (s *ColabRuntimeState) noteFailureFor(backend, instanceID, reason string, n
 				h.InstanceID = instanceID
 			}
 			// A failure after the cooldown expired is a half-open reprobe, not a
-			// continuation of the old streak: start from the base cooldown so a
-			// stale streak cannot renew itself exponentially forever.
+			// continuation of the old streak: re-arm from the base cooldown so a
+			// stale streak cannot renew itself exponentially forever, while still
+			// making the failed probe renew the cooldown (even at threshold > 1).
 			if h.CooldownUntil > 0 && now.Unix() >= h.CooldownUntil {
-				h.ConsecutiveFailures = 0
+				h.ConsecutiveFailures = threshold - 1
 			}
 			h.HealthKeyVer = healthKeyVersionCurrent
 			h.ConsecutiveFailures++

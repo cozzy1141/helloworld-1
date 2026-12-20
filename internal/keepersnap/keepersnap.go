@@ -8,6 +8,7 @@ package keepersnap
 
 import (
 	"bufio"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -21,8 +22,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/stickland1101/bridge/internal/bridgedb"
 	"github.com/stickland1101/bridge/internal/fsinfo"
 	"github.com/stickland1101/bridge/internal/fslock"
+	"github.com/stickland1101/bridge/internal/supplyread"
 )
 
 const (
@@ -45,6 +48,9 @@ type Config struct {
 	StateDir        string `json:"state_dir"`
 	TranscriptsPath string `json:"transcripts_path"`
 	InboxPath       string `json:"inbox_path"`
+	// BridgeDBPath 是统一 DB（schema v9 pool_watermark / supply_alerts）。
+	// 缺失文件或旧 schema 无表只产生 supply.status=no_data，不记 errors。
+	BridgeDBPath string `json:"bridge_db_path"`
 	// Now 可注入时钟（单测用）；nil 使用 time.Now。
 	Now func() time.Time `json:"-"`
 }
@@ -77,8 +83,20 @@ type Inbox struct {
 	Files  int    `json:"files"`
 }
 
+// Supply 是 db supply（schema v9 pool_watermark）的只读水位摘要。
+// 每个池独立带 status/age；缺失池的 relay_agents 省略（不是 0）。
+type Supply struct {
+	Status       string                `json:"status"`
+	ObservedAtMS *int64                `json:"observed_at_ms,omitempty"`
+	AgeS         *int64                `json:"age_s,omitempty"`
+	Error        string                `json:"error,omitempty"`
+	Pools        []supplyread.PoolView `json:"pools"`
+	OpenAlerts   []supplyread.Alert    `json:"open_alerts"`
+}
+
 // Snapshot 是 keeper 复合快照。字段名与 keeper-snapshot.py 的消费口径
-// 兼容：df_free_gb / mem_available_mb / locks / transcripts / inbox。
+// 兼容：df_free_gb / mem_available_mb / locks / transcripts / inbox；
+// supply 为新增的 db supply 只读摘要。
 type Snapshot struct {
 	V              int                 `json:"v"`
 	TS             int64               `json:"ts"`
@@ -88,6 +106,7 @@ type Snapshot struct {
 	Locks          map[string]LockInfo `json:"locks"`
 	Transcripts    Transcripts         `json:"transcripts"`
 	Inbox          Inbox               `json:"inbox"`
+	Supply         Supply              `json:"supply"`
 	Errors         []string            `json:"errors"`
 }
 
@@ -119,6 +138,7 @@ func DefaultConfig() Config {
 		StateDir:        stateDir,
 		TranscriptsPath: transcripts,
 		InboxPath:       filepath.Join(stateDir, "lane-inbox"),
+		BridgeDBPath:    bridgedb.DefaultPath(),
 		Now:             time.Now,
 	}
 }
@@ -139,6 +159,9 @@ func normalizeConfig(cfg Config) Config {
 	}
 	if strings.TrimSpace(cfg.InboxPath) == "" {
 		cfg.InboxPath = def.InboxPath
+	}
+	if strings.TrimSpace(cfg.BridgeDBPath) == "" {
+		cfg.BridgeDBPath = def.BridgeDBPath
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
@@ -209,6 +232,13 @@ func Collect(cfg Config) Snapshot {
 	snap.Inbox = inb
 	for _, e := range inbErrs {
 		addErr("inbox: %s", e)
+	}
+
+	// supply：只读消费 schema v9 水位（等价于 keeper 自动调用 db supply）。
+	// DB/表缺失是 no_data，不当作 error；真正读取失败才进 errors。
+	snap.Supply = collectSupply(cfg.BridgeDBPath, cfg.Now().UnixMilli())
+	if snap.Supply.Status == supplyread.StatusError && snap.Supply.Error != "" {
+		addErr("supply: %s", snap.Supply.Error)
 	}
 
 	snap.Rev = revOf(snap)
@@ -446,6 +476,52 @@ func collectInbox(root string) (Inbox, []string) {
 
 // revOf 对规范化内容做稳定摘要：排除时间戳与 rev 本身，字段顺序由结构体
 // 与 encoding/json 的 map 排序保证一致，因此只有内容变化时 rev 才变化。
+func collectSupply(dbPath string, nowMS int64) Supply {
+	// All pools present in the v9 ledger are surfaced; only the core pools
+	// (colab/kaggle/resident) gate the aggregate freshness status.
+	allPools := []string{
+		supplyread.PoolColab,
+		supplyread.PoolKaggle,
+		supplyread.PoolModelScope,
+		supplyread.PoolResident,
+	}
+	out := Supply{
+		Status:     supplyread.StatusNoData,
+		Pools:      make([]supplyread.PoolView, 0, len(allPools)),
+		OpenAlerts: []supplyread.Alert{},
+	}
+	summary, err := supplyread.Read(context.Background(), dbPath, nowMS)
+	if err != nil {
+		out.Status = supplyread.StatusError
+		out.Error = err.Error()
+		for _, pool := range allPools {
+			out.Pools = append(out.Pools, supplyread.PoolView{Pool: pool, Status: supplyread.StatusError})
+		}
+		return out
+	}
+	var required []supplyread.PoolView
+	for _, pool := range allPools {
+		v := summary.View(pool, nowMS, supplyread.DefaultRelayMaxAgeMS)
+		out.Pools = append(out.Pools, v)
+		if pool != supplyread.PoolModelScope {
+			required = append(required, v)
+		}
+		if v.AgeS != nil && (out.AgeS == nil || *v.AgeS > *out.AgeS) {
+			age := *v.AgeS
+			out.AgeS = &age
+		}
+	}
+	out.Status = supplyread.AggregateStatus(required, nil)
+	if summary.Available {
+		at := summary.ObservedAtMS
+		out.ObservedAtMS = &at
+	}
+	if len(summary.OpenAlerts) > 0 {
+		out.OpenAlerts = append(out.OpenAlerts, summary.OpenAlerts...)
+	}
+	return out
+}
+
 func revOf(s Snapshot) string {
 	core := s
 	core.TS = 0

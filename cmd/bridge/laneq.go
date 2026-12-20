@@ -16,6 +16,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/stickland1101/bridge/internal/branchcleanup"
 	"github.com/stickland1101/bridge/internal/bridgedb"
 	"github.com/stickland1101/bridge/internal/dispatch"
 	"github.com/stickland1101/bridge/internal/envsep"
@@ -90,6 +91,10 @@ func cmdLaneq(args []string) {
 	ttl := fs.Duration("ttl", lanequeue.DefaultTTL, "enqueue: 票据存活时间")
 	deadline := fs.String("deadline", "", "enqueue: 绝对截止时间 RFC3339（优先于 -ttl）")
 	taskClass := fs.String("task-class", "", "enqueue: 任务类别（如 backtest.check/gate/post；一期透传元数据）")
+	var mergeSources csvFlag
+	fs.Var(&mergeSources, "merge-source", "enqueue: merge 源支（可重复/逗号分隔）；派发前 ls-remote 核存在，不存在则不派发并记账")
+	mergeSourceRemote := fs.String("merge-source-remote", branchcleanup.DefaultRemote, "enqueue: merge 源支核查的 git remote")
+	mergeSourceRecord := fs.String("merge-source-record", "", "enqueue: 源支被拦时的 JSONL 记账路径")
 	state := fs.String("state", "", "list: 只看某个状态")
 	limit := fs.Int("limit", 30, "list: 最多显示多少条（<=0 不限）")
 	reason := fs.String("reason", "operator cancelled", "cancel: 取消原因")
@@ -156,7 +161,7 @@ func cmdLaneq(args []string) {
 	case "enqueue":
 		laneqEnqueue(rest, *dbPath, *ledgerPath, *maxDepth, *maxBacktestDepth, *unifiedDB, *agentType, *envTier, *laneID, *workingDir,
 			*prompt, *promptFile, *promptRef, *dispatchID, *model, *priority, *estMB,
-			*requestedBackend, *ttl, *deadline, *taskClass, dependsOn, *jsonOut)
+			*requestedBackend, *ttl, *deadline, *taskClass, dependsOn, mergeSources, *mergeSourceRemote, *mergeSourceRecord, *jsonOut)
 	case "list":
 		laneqList(rest, *dbPath, *ledgerPath, *maxDepth, *unifiedDB, *state, *limit, *jsonOut)
 	case "cancel":
@@ -225,6 +230,7 @@ enqueue  -dispatch-id ID -agent TYPE -dir DIR [-prompt TEXT|-prompt-file F|-prom
          [-env-tier prod|staging|backtest] [-lane-id ID]
          [-model M] [-priority N] [-est-mb N] [-backend NAME] [-ttl 45m] [-deadline RFC3339]
 		 [-task-class CLASS] [-depends-on ID[,ID...]]
+		 [-merge-source BRANCH[,BRANCH...]] [-merge-source-remote origin] [-merge-source-record FILE]
 list     [-state STATE] [-limit 30] [-json]
 cancel   <ticket_id|dispatch_id> [-reason TEXT] [-json]
 complete <ticket_id|dispatch_id> [-detail TEXT] [-json]
@@ -259,7 +265,8 @@ sink-log [-sink-ledger FILE] [-sink-log-limit 30] [-json]
 
 func laneqEnqueue(rest []string, dbPath, ledgerPath string, maxDepth, maxBacktestDepth int, unifiedDB, agentType, envTier, laneID, workingDir,
 	prompt, promptFile, promptRef, dispatchID, model string, priority int, estMB int64,
-	requestedBackend string, ttl time.Duration, deadlineRaw, taskClass string, dependsOn []string, jsonOut bool) {
+	requestedBackend string, ttl time.Duration, deadlineRaw, taskClass string, dependsOn []string,
+	mergeSources []string, mergeSourceRemote, mergeSourceRecord string, jsonOut bool) {
 	if len(rest) > 0 {
 		fmt.Fprintln(os.Stderr, "用法: bridge laneq enqueue -dispatch-id ID -agent TYPE -dir DIR [-prompt TEXT]")
 		os.Exit(2)
@@ -296,6 +303,48 @@ func laneqEnqueue(rest []string, dbPath, ledgerPath string, maxDepth, maxBacktes
 		fmt.Fprintln(os.Stderr, "-backend 不能包含空白")
 		os.Exit(2)
 	}
+	if len(mergeSources) > 0 && strings.TrimSpace(mergeSourceRecord) == "" {
+		fmt.Fprintln(os.Stderr, "-merge-source 需要 -merge-source-record（被拦决策必须记账）")
+		os.Exit(2)
+	}
+	ctx := context.Background()
+	// Pre-dispatch gate: a merge lane whose source branch is not on the
+	// remote must never be enqueued. The check is read-only ls-remote and
+	// runs before the queue DB is opened, so a blocked attempt leaves no
+	// ticket behind; the blocked attempt is appended to the accounting
+	// ledger when -merge-source-record is set.
+	if len(mergeSources) > 0 {
+		pc, perr := branchcleanup.Precheck(ctx, branchcleanup.PrecheckOptions{
+			Dir: workingDir, Remote: mergeSourceRemote, SourceBranches: mergeSources,
+		})
+		if perr != nil {
+			fmt.Fprintf(os.Stderr, "bridge laneq enqueue: merge source precheck: %v\n", perr)
+			os.Exit(1)
+		}
+		if !pc.Dispatchable {
+			if rerr := branchcleanup.RecordPrecheck(mergeSourceRecord, branchcleanup.RecordsFor(pc, dispatchID, laneID)); rerr != nil {
+				fmt.Fprintf(os.Stderr, "bridge laneq enqueue: %v\n", rerr)
+				os.Exit(1)
+			}
+			if jsonOut {
+				writeJSON(os.Stdout, map[string]any{
+					"ok": false, "status": pc.Status, "dispatchable": false,
+					"precheck": pc, "record_path": strings.TrimSpace(mergeSourceRecord),
+				})
+			} else {
+				for _, ref := range pc.Blocked {
+					fmt.Fprintf(os.Stderr, "merge source blocked (not dispatched): %s\n", ref)
+				}
+				if strings.TrimSpace(mergeSourceRecord) != "" {
+					fmt.Fprintf(os.Stderr, "record: %s\n", mergeSourceRecord)
+				}
+			}
+			if pc.Status == branchcleanup.StatusPrecheckError {
+				os.Exit(1)
+			}
+			os.Exit(branchcleanup.ExitBlocked)
+		}
+	}
 	// dependsOnFlag already split/trimmed the repeatable -depends-on flag;
 	// store-level normalizeDependsOn dedups and validates each reference.
 	store, err := lanequeue.Open(lanequeue.Options{
@@ -308,7 +357,6 @@ func laneqEnqueue(rest []string, dbPath, ledgerPath string, maxDepth, maxBacktes
 		os.Exit(1)
 	}
 	defer store.Close()
-	ctx := context.Background()
 	res, err := store.Enqueue(ctx, lanequeue.EnqueueRequest{
 		DispatchID: dispatchID, AgentType: agentType, EnvTier: envTier,
 		LaneID: laneID, WorkingDir: workingDir,

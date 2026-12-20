@@ -8,12 +8,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stickland1101/bridge/internal/bridgedb"
 	"github.com/stickland1101/bridge/internal/sched"
 	"github.com/stickland1101/bridge/internal/stateowner"
+	"github.com/stickland1101/bridge/internal/testsock"
 )
 
 func writeFile(t *testing.T, path, body string) {
@@ -32,6 +34,7 @@ func writeFixtures(t *testing.T) Options {
 	colab := filepath.Join(dir, "colab-lease.json")
 	kaggle := filepath.Join(dir, "kaggle-lease.json")
 	modelscope := filepath.Join(dir, "modelscope-lease.json")
+	modelscopeAI := filepath.Join(dir, "modelscope-ai-lease.json")
 	sessions := filepath.Join(dir, "sessions.jsonl")
 
 	writeFile(t, backends, `{"backends":[
@@ -49,6 +52,10 @@ func writeFixtures(t *testing.T) Options {
 	}]}`)
 	writeFile(t, kaggle, `{"version":1,"leases":[]}`)
 	writeFile(t, modelscope, `{"version":1,"leases":[]}`)
+	writeFile(t, modelscopeAI, `{"version":1,"leases":[{
+		"id":"ms-ai1","backend":"ms-ai-a","kind":"modelscope","status":"active","role":"active",
+		"started":1700000000,"updated":1700000006,"expires_at":1700003600
+	}]}`)
 	writeFile(t, sessions, strings.Join([]string{
 		`{"ts":1700000000,"id":"s1","kind":"START","trace":"tr-1"}`,
 		`{"ts":1700000001,"id":"s1","kind":"CONNECT","backend":"colab-a","trace":"tr-1"}`,
@@ -57,8 +64,9 @@ func writeFixtures(t *testing.T) Options {
 	return Options{
 		DBPath: dbPath, BackendsPath: backends, LeasesPath: leases,
 		ColabLeasePath: colab, KaggleLeasePath: kaggle, ModelScopeLeasePath: modelscope,
-		SessionsPath: sessions,
-		Now:          func() time.Time { return time.Unix(1700000100, 0) },
+		ModelScopeAILeasePath: modelscopeAI,
+		SessionsPath:          sessions,
+		Now:                   func() time.Time { return time.Unix(1700000100, 0) },
 	}
 }
 
@@ -91,7 +99,7 @@ func TestCollectOncePopulatesFourDomainsIdempotently(t *testing.T) {
 		if !res.OK || !res.Components.Present || !res.Leases.Present || !res.Sessions.Present || !res.Events.Present {
 			t.Fatalf("pass %d: unexpected result %+v", pass, res)
 		}
-		if res.Components.Rows != 2 || res.Leases.Rows != 2 || res.Sessions.Rows != 1 || res.Events.Rows != 3 {
+		if res.Components.Rows != 2 || res.Leases.Rows != 3 || res.Sessions.Rows != 1 || res.Events.Rows != 3 {
 			t.Fatalf("pass %d: unexpected rows %+v", pass, res)
 		}
 		if len(res.Skipped) != 0 {
@@ -119,7 +127,7 @@ func TestCollectOncePopulatesFourDomainsIdempotently(t *testing.T) {
 	if !strings.EqualFold(journal, "wal") {
 		t.Fatalf("journal_mode=%q want wal", journal)
 	}
-	want := map[string]int{"backends": 2, "leases": 2, "sessions": 1, "events": 3, "source_observations": 4}
+	want := map[string]int{"backends": 2, "leases": 3, "sessions": 1, "events": 3, "source_observations": 4}
 	for table, n := range want {
 		if got := countRows(t, db, table); got != n {
 			t.Fatalf("%s rows=%d want %d (idempotency)", table, got, n)
@@ -143,6 +151,36 @@ func TestCollectOncePopulatesFourDomainsIdempotently(t *testing.T) {
 		if n != 1 {
 			t.Fatalf("source_observations %s rows=%d want 1", source, n)
 		}
+	}
+}
+
+func TestRunWithTimeoutRepeatsAndStops(t *testing.T) {
+	opts := writeFixtures(t)
+	var passes int32
+	opts.Now = func() time.Time {
+		atomic.AddInt32(&passes, 1)
+		return time.Unix(1700000100, 0)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- RunWithTimeout(ctx, opts, 20*time.Millisecond, time.Second, nil)
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for atomic.LoadInt32(&passes) < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("RunWithTimeout: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("RunWithTimeout did not stop after cancel")
+	}
+	if got := atomic.LoadInt32(&passes); got < 2 {
+		t.Fatalf("passes=%d want >=2 (ticker must repeat)", got)
 	}
 }
 
@@ -265,19 +303,22 @@ func TestCollectOnceColabOnlyStillPublishesLeases(t *testing.T) {
 func TestLeaseSourcesPathContract(t *testing.T) {
 	t.Setenv("BRIDGE_KAGGLE_LEASE", "")
 	t.Setenv("BRIDGE_MODELSCOPE_LEASE", "")
-	srcs := LeaseSources("", "", "")
+	srcs := LeaseSources("", "", "", "")
 	want := []string{sched.DefaultColabLeasePath(), sched.DefaultKaggleLeasePath(), sched.DefaultModelScopeLeasePath()}
+	if len(srcs) != len(want) {
+		t.Fatalf("default sources=%+v want %d sources", srcs, len(want))
+	}
 	for i := range want {
 		if i >= len(srcs) || srcs[i].Path != want[i] {
 			t.Fatalf("default source %d = %q want %q (sources=%+v)", i, srcs[i].Path, want[i], srcs)
 		}
 	}
 	t.Setenv("BRIDGE_KAGGLE_LEASE", "/env/kaggle-lease.json")
-	if got := LeaseSources("", "", "")[1].Path; got != "/env/kaggle-lease.json" {
+	if got := LeaseSources("", "", "", "")[1].Path; got != "/env/kaggle-lease.json" {
 		t.Fatalf("kaggle env default not honored: %q", got)
 	}
-	explicit := LeaseSources("/x/colab.json", "/x/kaggle.json", "/x/modelscope.json")
-	for i, want := range []string{"/x/colab.json", "/x/kaggle.json", "/x/modelscope.json"} {
+	explicit := LeaseSources("/x/colab.json", "/x/kaggle.json", "/x/modelscope.json", "/x/modelscope-ai.json")
+	for i, want := range []string{"/x/colab.json", "/x/kaggle.json", "/x/modelscope.json", "/x/modelscope-ai.json"} {
 		if explicit[i].Path != want {
 			t.Fatalf("explicit source %d = %q want %q", i, explicit[i].Path, want)
 		}
@@ -331,7 +372,7 @@ func TestCollectOnceBoundsLargeSessionMetadata(t *testing.T) {
 }
 
 func TestCollectOnceSocketMissingSourcesStayNoData(t *testing.T) {
-	dir := t.TempDir()
+	dir := testsock.Dir(t, "b-collect-")
 	if err := os.Chmod(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}

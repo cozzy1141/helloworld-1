@@ -62,6 +62,7 @@ func cmdLaneLedger(args []string) {
 	stallAfter := fs.Duration("stall-after", lanelledger.DefaultStallAfter, "scan: 停滞阈值")
 	verifyRemote := fs.Bool("verify-remote", false, "settle/scan: 用 git ls-remote 校验分支头")
 	allowNoMarker := fs.Bool("allow-no-marker", false, "settle/scan: 允许无 marker 证据")
+	allowUnpushed := fs.Bool("allow-unpushed", false, "settle: 显式允许分支未推送远端也结算（默认拒绝）")
 	noInbox := fs.Bool("no-inbox", false, "scan: 跳过 inbox 入账")
 	noSettle := fs.Bool("no-settle", false, "scan: 跳过自动结算")
 	noEval := fs.Bool("no-eval", false, "scan: 跳过自动评估")
@@ -76,7 +77,7 @@ func cmdLaneLedger(args []string) {
 	gitTimeout := fs.Duration("git-timeout", 5*time.Second, "settle/scan: ls-remote 超时")
 	evalForce := fs.Bool("force", false, "eval: 强制重算并覆盖评估")
 
-	flagArgs, rest := splitFlags(args, "json", "verify-remote", "allow-no-marker", "no-inbox", "no-settle", "no-eval", "skip-inbox", "skip-unified-queue", "force")
+	flagArgs, rest := splitFlags(args, "json", "verify-remote", "allow-no-marker", "allow-unpushed", "no-inbox", "no-settle", "no-eval", "skip-inbox", "skip-unified-queue", "force")
 	fs.Parse(flagArgs)
 	sub := "help"
 	if len(rest) > 0 {
@@ -233,7 +234,8 @@ func cmdLaneLedger(args []string) {
 		res, err := l.SettleLane(ctx, id, lanelledger.SettleOptions{
 			TranscriptRoot: *transcriptRoot, HeadOverride: *head, Marker: *marker,
 			VerifyRemote: *verifyRemote, AllowNoMarker: *allowNoMarker,
-			GitTimeout: *gitTimeout, SkipEvaluate: *noEval,
+			AllowUnpushed: *allowUnpushed,
+			GitTimeout:    *gitTimeout, SkipEvaluate: *noEval,
 		})
 		if err != nil {
 			fail(err)
@@ -433,7 +435,7 @@ list     [-state STATE] [-model M] [-task-class C] [-limit 50] [-json]
 scan     [-transcript-root DIR] [-inbox-root DIR] [-stall-after 10m]
          [-verify-remote] [-allow-no-marker] [-no-inbox] [-no-settle] [-no-eval]
          [-interval 3s] [-max-ticks N] [-json]
-settle   <lane_id> [-marker M] [-head SHA] [-verify-remote] [-allow-no-marker] [-no-eval] [-json]
+settle   <lane_id> [-marker M] [-head SHA] [-verify-remote] [-allow-no-marker] [-allow-unpushed] [-no-eval] [-json]
 eval     [<lane_id>] [-force] [-json]       无 lane_id 时评估所有已结算/失败 lane
 evals    [-limit N] [-json]
 snapshot [-json]                             keeper/API 读模型（含按模型/任务类聚合）

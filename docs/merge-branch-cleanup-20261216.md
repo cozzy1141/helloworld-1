@@ -113,6 +113,27 @@ ref在部分路径返回 `protected-ref`，HTTP层表现为403）。这不是 me
 - pending_cleanup: <无，或控制面待删分支清单>
 ```
 
+## 派发前源支预检（2026-12-20）
+
+merge lane 入队前必须先证明源分支存在于 `origin`。预检只执行
+`git ls-remote --heads <remote> refs/heads/<source>`，不 fetch、不改本地 ref：
+
+```sh
+bridge branch precheck -dir <checkout> -source fix/topic[,fix/other] \
+  -record <dispatch-accounting.jsonl> -dispatch-id <id> -json
+# 或在入队时串联：
+bridge laneq enqueue ... -merge-source fix/topic \
+  -merge-source-record <dispatch-accounting.jsonl>
+```
+
+- 源支存在：exit 0，可派发。
+- 源支不存在：exit 3，**不得派发 merge lane**；`-record` 追加一条
+  `merge-source-blocked` JSONL（含 `dispatch_id`、`lane_id`、`source_ref`、
+  `status`、`exit_code`），且不会创建队列票据。
+- `ls-remote` 失败：exit 1，记为 `merge-source-error`，绝不当作 missing。
+- 结算侧同样 fail-closed：未显式 `-allow-unpushed` 时，分支不在远端会以
+  `branch_unpushed` 拒绝结算，而不是把本地提交当作已合入。
+
 ## 与 lanequeue / dispatch 的边界
 
 - `internal/lanequeue` 只保存/派发任务规格（`queued` → `granted` →

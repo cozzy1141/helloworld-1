@@ -269,7 +269,13 @@ func setDomainWatermark(d *unifiedDomainObs, obs bridgedb.SourceObservation, row
 		d.rowCount = rows
 		d.updatedAt = 0
 	}
-	d.detail = "rows=" + formatI64(int64(d.rowCount))
+	// 水位 row_count 是采集快照时的行数；共享表（backends/leases/events）
+	// 还有原生写入方，读侧实际行数可能已经不同。对账口径必须两个都给出，
+	// 不能只显示水位数字让接口看起来与实际表一致。
+	d.detail = "rows=" + formatI64(int64(rows))
+	if d.rowCount != rows {
+		d.detail += " obs_rows=" + formatI64(int64(d.rowCount))
+	}
 }
 
 func formatI64(v int64) string {

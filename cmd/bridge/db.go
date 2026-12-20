@@ -36,6 +36,7 @@ func cmdDB(args []string) {
 	colabLeasePath := fs.String("colab-lease", "", "import-dash/collect-dash: legacy colab-lease.json（只读；空=默认路径）")
 	kaggleLeasePath := fs.String("kaggle-lease", "", "import-dash/collect-dash: legacy kaggle-lease.json（只读；空=默认路径）")
 	modelScopeLeasePath := fs.String("modelscope-lease", "", "import-dash/collect-dash: legacy modelscope-lease.json（只读；空=默认路径）")
+	modelScopeAILeasePath := fs.String("modelscope-ai-lease", "", "import-dash/collect-dash: legacy modelscope 国际池租约（只读；空=不观测）")
 	sessionsPath := fs.String("sessions", "", "import-dash/collect-dash: legacy session-events.jsonl（只读；空=默认路径）")
 	collectInterval := fs.Duration("interval", 10*time.Second, "collect-dash: 采集间隔")
 	collectOnce := fs.Bool("once", false, "collect-dash: 只采集一轮后退出")
@@ -110,9 +111,10 @@ func cmdDB(args []string) {
 		if mp == "" {
 			mp = sched.DefaultModelScopeLeasePath()
 		}
+		mapi := *modelScopeAILeasePath
 		dbImportDash(dashImportOptions{
 			dbPath: *dbPath, backendsPath: *backendsPath, leasesPath: lp,
-			colabLease: cp, kaggleLease: kp, modelScopeLease: mp,
+			colabLease: cp, kaggleLease: kp, modelScopeLease: mp, modelScopeAILease: mapi,
 			sessionsPath: sp, laneqPath: *laneqPath,
 			jsonOut: *jsonOut, dryRun: *dryRun,
 		})
@@ -133,13 +135,14 @@ func cmdDB(args []string) {
 		if mp == "" {
 			mp = sched.DefaultModelScopeLeasePath()
 		}
+		mapi := *modelScopeAILeasePath
 		sp := *sessionsPath
 		if sp == "" {
 			sp = sessionlog.DefaultPath()
 		}
 		dbCollectDash(dashCollectCLIOptions{
 			dbPath: *dbPath, socket: *socket, backendsPath: *backendsPath, leasesPath: lp,
-			colabLease: cp, kaggleLease: kp, modelScopeLease: mp,
+			colabLease: cp, kaggleLease: kp, modelScopeLease: mp, modelScopeAILease: mapi,
 			sessionsPath: sp, interval: *collectInterval, once: *collectOnce,
 			jsonOut: *jsonOut,
 		})
@@ -181,14 +184,14 @@ import-relay           [-db PATH] [-relay-status PATH] [-dry-run] [-json]
 import-provider-status [-db PATH] [-provider-status-dir DIR] [-dry-run] [-json]
                        从 provider-status JSON 目录回填当前状态/历史/事件（JSON 仍是权威）
 import-dash            [-db PATH] [-backends PATH] [-leases PATH] [-colab-lease PATH]
-                       [-kaggle-lease PATH] [-modelscope-lease PATH]
+                       [-kaggle-lease PATH] [-modelscope-lease PATH] [-modelscope-ai-lease PATH]
                        [-sessions PATH] [-laneq PATH] [-dry-run] [-json]
                        从 dash legacy JSON/JSONL/lanequeue 回填 components/leases/sessions/events/lane_queue 快照与观测水位（缺失文件跳过，不伪造已观测空集）
 collect-dash           [-db PATH] [-socket PATH] [-backends PATH] [-leases PATH] [-colab-lease PATH]
-supply                 [-db PATH] [-json]   # 一行: 三池 relay agents + 未关告警
-                       [-kaggle-lease PATH] [-modelscope-lease PATH] [-sessions PATH]
+                       [-kaggle-lease PATH] [-modelscope-lease PATH] [-modelscope-ai-lease PATH] [-sessions PATH]
                        [-interval 10s] [-once] [-json]
                        常驻/单轮采集 components/leases/sessions/events 入统一 DB（配置 socket 时经 owner 单写者；缺失文件=空态不报错，不伪造已观测空集）
+supply                 [-db PATH] [-json]   一行: 各池 relay agents + 未关告警（读取 schema v9 水位表）
 cred-events            [-db PATH] [-lane X] [-repo X] [-ref X] [-decision allow|deny] [-code X] [-entry X]
                        [-since-ms N] [-until-ms N] [-limit N] [-json]
                        只读查询 cred_events（缺失 DB=空态，不建库）

@@ -494,8 +494,10 @@ func (s *ColabRuntimeState) renewCheckoutQuarantine(backend, instanceID, path st
 			if matched {
 				h.CheckoutQuarantines = kept
 			}
-			if topMatch || (repo != "" && normalizeRepoPath(topPath) == repo) || path == "" {
+			if topMatch || path == "" {
 				// 保留原 reason/path/since，只延长 TTL 并记录复探证据时间。
+				// 同 repo 但不同 instance 的 top-level 镜像属于另一实例，不能借
+				// 本次复探被连带续期。
 				h.CheckoutUntil = until
 				h.CheckoutExpiresAt = until
 				h.CheckoutCheckedAt = now.Unix()

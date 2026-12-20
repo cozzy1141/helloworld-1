@@ -308,8 +308,9 @@ func (m *Manager) ObserveOverflowHealth(backend, instanceID string, hh client.He
 		if kills > 0 {
 			h.OverflowHealthKills = hh.MemOOMKills
 		}
-		if st.State == OverflowStateOpen && kills == 0 {
-			// 已是 open：普通轮询不无限叠加计数/冷却，只刷新证据。
+		if (st.State == OverflowStateOpen || st.State == OverflowStateHalfOpen) && kills == 0 {
+			// 已处于 open/半开：合成健康轮询不是一次真实探测，不叠加失败计数，
+			// 也不延长 cooldown；只刷新证据，等待真实派发结果清除或续期。
 			h.OverflowEvidence = OverflowEvidenceFromHealth(hh.MemOOMKills, hh.MemAvailMB,
 				hh.MemTotalMB, hh.PressureFull10, "health_poll").Text()
 			h.OverflowUpdatedAt = now.Unix()

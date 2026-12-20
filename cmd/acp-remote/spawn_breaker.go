@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -274,8 +275,69 @@ func (r *acpRunner) transientRetryExhausted(stage, errCode, backend string, err 
 // the failing backend, immediate switch when another candidate remains, and
 // backoff+retry when the candidate is the only/last one. Never immediately
 // fatal or cancelled.
+// spawnBudgetCause reports whether this spawn can no longer make progress:
+// either the caller canceled the shared run context or the candidate's
+// cold-start ready budget expired. A step-local timeout (for example a 15s
+// MCP or 30s sync context) does NOT match here; it remains a normal
+// transient step failure and may fail over to the next candidate.
+func (r *acpRunner) spawnBudgetCause() error {
+	if r == nil {
+		return nil
+	}
+	if r.ctx != nil && r.ctx.Err() != nil {
+		return r.ctx.Err()
+	}
+	if r.cold != nil && r.cold.timedOut() {
+		return errors.New(r.cold.timeoutMessage())
+	}
+	return nil
+}
+
+func (r *acpRunner) spawnBudgetExhausted() bool {
+	return r.spawnBudgetCause() != nil
+}
+
+// spawnBudgetExhaustedResult records budget exhaustion as a retryable queue
+// outcome (not a false artifact/credential/MCP fatal), never burns a spawn
+// breaker, and terminates without selecting another candidate. When coldstart
+// expired, teardown already sent the explicit JSON-RPC error frames and the
+// task record keeps the established coldstart_timeout classification.
+func (r *acpRunner) spawnBudgetExhaustedResult(stage, backend, step string, cause error, taskCode string) stepResult {
+	if cause == nil {
+		cause = context.Canceled
+	}
+	if stage == "" {
+		stage = "spawn"
+	}
+	if taskCode == "" {
+		taskCode = "spawn_budget_exhausted"
+	}
+	msg := fmt.Sprintf("spawn time budget exhausted: %v (backend=%s step=%s trace=%s)",
+		cause, backend, step, r.cfg.trace)
+	coldExpired := r.cold != nil && r.cold.timedOut()
+	if coldExpired {
+		msg = r.cold.timeoutMessage()
+		taskCode = "coldstart_timeout"
+	}
+	r.decisionf(stage, "queue", "spawn_budget_exhausted",
+		"backend=%s step=%s reason=spawn_budget_exhausted err=%v", backend, step, cause)
+	r.revokeDispatchCred("spawn-budget-exhausted", true)
+	r.inflight.releaseAll()
+	if !coldExpired {
+		r.surfaceFatalRecoverable("spawn_budget_exhausted", backend, msg, true)
+	}
+	r.endAttempt(1, msg, taskCode)
+	if coldExpired {
+		r.logf("DISPATCH-COLDSTART-TERMINAL trace=%s backend=%s", r.cfg.trace, backend)
+	}
+	return stepResult{action: stepFatal, code: 1, fatal: msg}
+}
+
 func (r *acpRunner) handleTransientSpawnFailure(target preflight.Target, err error, errCode, stage string, i, ntargets int, spec stepSpec) stepResult {
 	backend := target.Backend.Name
+	if cause := r.spawnBudgetCause(); cause != nil {
+		return r.spawnBudgetExhaustedResult(stage, backend, spec.nextLabel, cause, "spawn_budget_exhausted")
+	}
 	entry, merr := markSpawnBreaker(target, errCode, err)
 	failures := 1
 	if merr != nil {
@@ -308,6 +370,9 @@ func (r *acpRunner) handleTransientSpawnFailure(target preflight.Target, err err
 	}
 	r.inflight.releaseAll()
 	if !r.waitSpawnBackoff(wait, stage, errCode, backend, err) {
+		if cause := r.spawnBudgetCause(); cause != nil {
+			return r.spawnBudgetExhaustedResult(stage, backend, spec.nextLabel, cause, "spawn_budget_exhausted")
+		}
 		// Deferred mode hands control back to the queue budget instead of
 		// surfacing a terminal frame from here.
 		if r.deferHandshakeOn() {

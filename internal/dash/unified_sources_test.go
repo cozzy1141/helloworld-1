@@ -161,3 +161,25 @@ func TestUnifiedSessionEventKindKeepsCanonicalCase(t *testing.T) {
 		t.Fatalf("ended session counted live: %+v", reg)
 	}
 }
+
+func TestSetDomainWatermarkShowsActualRowsOnMismatch(t *testing.T) {
+	var d unifiedDomainObs
+	// 共享表还有原生写入方：读侧实际 3 行，而采集水位仍记录快照时的 2 行。
+	setDomainWatermark(&d, bridgedb.SourceObservation{
+		Source: "components", Revision: 2, ObservedAtMS: 1000, RowCount: 2,
+	}, 3)
+	if !d.observed || d.updatedAt != 1 || d.revision != 2 {
+		t.Fatalf("watermark not applied: %+v", d)
+	}
+	if d.detail != "rows=3 obs_rows=2" {
+		t.Fatalf("detail=%q want rows=3 obs_rows=2", d.detail)
+	}
+	// 一致时保持原来的单一 rows= 口径。
+	var same unifiedDomainObs
+	setDomainWatermark(&same, bridgedb.SourceObservation{
+		Source: "components", Revision: 1, ObservedAtMS: 2000, RowCount: 3,
+	}, 3)
+	if same.detail != "rows=3" {
+		t.Fatalf("detail=%q want rows=3", same.detail)
+	}
+}
