@@ -85,3 +85,61 @@ func hasOpenSupplyAlert(sum SupplySummary, dedupe string) bool {
 	}
 	return false
 }
+
+func TestSupplyRelayFreshnessFromImportedGroupUpdatedAt(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "bridge.db")
+	st, err := Open(ctx, Options{Path: path, NoRegister: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	base := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC).UnixMilli()
+	meta := `{"port":18881,"enabled":true,"agents":1,"members":["colab-a"],"backends":["colab-a"]}`
+	group := RelayGroup{Name: "18881", Listen: "127.0.0.1:18881", Enabled: true,
+		ControlState: "active", UpdatedAt: base - 10*60*1000, MetadataJSON: meta}
+	if err := st.SyncRelayGroups(ctx, []RelayGroup{group}, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RecordSupplyWatermark(ctx, SupplyWatermarkInput{ObservedAtMS: base}); err != nil {
+		t.Fatal(err)
+	}
+	sum, err := st.SupplySummary(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := supplyPoolByName(sum, "colab"); p == nil || p.RelayObserved {
+		t.Fatalf("stale imported relay group must not be relay_observed: %+v", p)
+	}
+	if len(sum.OpenAlerts) != 0 {
+		t.Fatalf("stale relay must not open alerts: %+v", sum.OpenAlerts)
+	}
+
+	group.UpdatedAt = base
+	if err := st.SyncRelayGroups(ctx, []RelayGroup{group}, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RecordSupplyWatermark(ctx, SupplyWatermarkInput{ObservedAtMS: base + 1000}); err != nil {
+		t.Fatal(err)
+	}
+	sum, err = st.SupplySummary(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := supplyPoolByName(sum, "colab"); p == nil || !p.RelayObserved || p.RelayAgents != 1 {
+		t.Fatalf("fresh imported relay group must be relay_observed with agents=1: %+v", p)
+	}
+	if !hasOpenSupplyAlert(sum, "pool_agents_low:colab") {
+		t.Fatalf("fresh imported relay group should open colab low alert: %+v", sum.OpenAlerts)
+	}
+}
+
+func supplyPoolByName(sum SupplySummary, name string) *SupplyPoolSummary {
+	for i := range sum.Pools {
+		if sum.Pools[i].Pool == name {
+			return &sum.Pools[i]
+		}
+	}
+	return nil
+}
