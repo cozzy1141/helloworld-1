@@ -89,7 +89,7 @@ func newProbeRetryFixture(t *testing.T, leaseCount int, retries string, seq func
 		root: root, home: home, workdir: workdir, remote: remote,
 		logs: &logRecorder{}, probeSeq: seq,
 	}
-	names := []string{"lease-probe-a", "lease-probe-b"}
+	names := []string{"lease-probe-a", "lease-probe-b", "lease-probe-c", "lease-probe-d"}
 	for i := 0; i < leaseCount; i++ {
 		l := newFakeLease(t, names[i], root)
 		target := l.target
@@ -137,6 +137,12 @@ func newProbeRetryFixture(t *testing.T, leaseCount int, retries string, seq func
 			return
 		}
 		status, body := fx.probeSeq(n)
+		if status == 0 {
+			// Simulate a slow broker/transport: hold the request until the
+			// probe's context deadline cancels it.
+			<-req.Context().Done()
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		if status == http.StatusOK {
 			w.Header().Set("Content-Type", "application/x-git-upload-pack-advertisement")
@@ -267,7 +273,7 @@ func TestDispatchRepoProbeTransientSwitchesLeaseAndRetries(t *testing.T) {
 		t.Fatalf("want 2 probes (one transient + one success), got %d logs=%s", got, strings.Join(fx.logs.snapshot(), "\n"))
 	}
 	logs := strings.Join(fx.logs.snapshot(), "\n")
-	for _, want := range []string{"CRED-DISPATCH-PROBE-TRANSIENT", "CRED-DISPATCH-PROBE-SWITCH", "attempt=2/4", "CRED-DISPATCH-PROBE trace=trace-probe-retry", "ok=true status=200"} {
+	for _, want := range []string{"CRED-DISPATCH-PROBE-TRANSIENT", "CRED-DISPATCH-PROBE-SWITCH", "attempt=2/32", "budget=3m0s", "CRED-DISPATCH-PROBE trace=trace-probe-retry", "ok=true status=200"} {
 		if !strings.Contains(logs, want) {
 			t.Fatalf("missing log %q: %s", want, logs)
 		}
@@ -293,9 +299,10 @@ func TestDispatchRepoProbeTransientSwitchesLeaseAndRetries(t *testing.T) {
 }
 
 func TestDispatchRepoProbeTransientRetryBounded(t *testing.T) {
-	fx := newProbeRetryFixture(t, 2, "1", func(n int) (int, string) {
+	fx := newProbeRetryFixture(t, 2, "3", func(n int) (int, string) {
 		return http.StatusBadGateway, `{"code":"upstream-error","hint":"still unreachable"}`
 	})
+	t.Setenv("BRIDGE_REPO_PROBE_RETRY_ATTEMPTS", "2")
 	done, code, fatal := fx.start(t)
 	fx.sendSetup(t)
 	select {
@@ -308,7 +315,7 @@ func TestDispatchRepoProbeTransientRetryBounded(t *testing.T) {
 		t.Fatalf("want blocked failure after retry budget, code=%d fatal=%q", *code, *fatal)
 	}
 	if got := fx.probeCount(); got != 2 {
-		t.Fatalf("leaseRetries=1 must bound total probes to 2, got %d", got)
+		t.Fatalf("BRIDGE_REPO_PROBE_RETRY_ATTEMPTS=2 must bound total probes to 2, got %d", got)
 	}
 	logs := strings.Join(fx.logs.snapshot(), "\n")
 	if !strings.Contains(logs, "CRED-DISPATCH-PROBE-EXHAUSTED") || !strings.Contains(logs, "attempts=2") {
@@ -321,6 +328,60 @@ func TestDispatchRepoProbeTransientRetryBounded(t *testing.T) {
 		if raw, err := os.ReadFile(filepath.Join(l.home, "received.log")); err == nil && strings.Contains(string(raw), "session/new") {
 			t.Fatalf("lease %d received setup frames despite failed probe: %s", i, raw)
 		}
+	}
+}
+
+func TestDispatchRepoProbeTransientTimeoutReusesCandidatesWithinBudget(t *testing.T) {
+	fx := newProbeRetryFixture(t, 4, "3", func(n int) (int, string) {
+		if n <= 4 {
+			return 0, ""
+		}
+		return http.StatusOK, "001e# service=git-upload-pack\n0000"
+	})
+	t.Setenv("BRIDGE_REPO_PROBE_RETRY_BUDGET", "3s")
+	// Make each probe mimic the trace's transport deadline with a short
+	// context timeout, so the fixture fails on timeout rather than HTTP status.
+	fx.r.repoProbeFn = func(ctx context.Context, brokerURL, token, repo string) credRepoProbeResult {
+		pctx, cancel := context.WithTimeout(ctx, 40*time.Millisecond)
+		defer cancel()
+		return probeDispatchRepoInfoRefs(pctx, brokerURL, token, repo)
+	}
+	done, code, fatal := fx.start(t)
+	fx.sendSetup(t)
+	if !fx.out.waitFor(t, `"sessionId":"sid-int"`, 15*time.Second) {
+		t.Fatalf("timeout retry never established session: out=%s logs=%s", fx.out.String(), strings.Join(fx.logs.snapshot(), "\n"))
+	}
+	fx.finish(t, done, code, fatal)
+	if strings.Contains(fx.out.String(), "dispatch_repo_probe_failed") {
+		t.Fatalf("timeout retry surfaced terminal failure: %s", fx.out.String())
+	}
+	if got := fx.probeCount(); got != 5 {
+		t.Fatalf("want 5 probes across reused candidates (4 transient + success), got %d logs=%s", got, strings.Join(fx.logs.snapshot(), "\n"))
+	}
+	logs := strings.Join(fx.logs.snapshot(), "\n")
+	for _, want := range []string{"class=transient", "attempt=5/32", "CRED-DISPATCH-PROBE-SWITCH", "ok=true status=200"} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("missing log %q: %s", want, logs)
+		}
+	}
+}
+
+func TestRepoProbeRetryBudgetStopsBackoff(t *testing.T) {
+	t.Setenv("BRIDGE_REPO_PROBE_RETRY_BUDGET", "25ms")
+	t.Setenv("BRIDGE_SESSION_MIGRATE_TAKEOVER_DELAY", "5ms")
+	r := &acpRunner{cfg: &acpConfig{trace: "trace-budget"}}
+	r.logf = (&logRecorder{}).logf
+	pf := &credRepoProbeFailure{Backend: "b", Lease: "l", Repo: "o/r.git", FailureClass: credRepoProbeClassTransient, StatusCode: 504}
+	if _, _, wait, ok := r.beginRepoProbeRetry(pf, "b"); !ok || wait != 5*time.Millisecond {
+		t.Fatalf("first retry should be allowed: ok=%v wait=%s", ok, wait)
+	}
+	time.Sleep(8 * time.Millisecond)
+	if _, _, wait, ok := r.beginRepoProbeRetry(pf, "b"); !ok || wait != 10*time.Millisecond {
+		t.Fatalf("second retry should fit budget: ok=%v wait=%s", ok, wait)
+	}
+	time.Sleep(30 * time.Millisecond)
+	if _, _, _, ok := r.beginRepoProbeRetry(pf, "b"); ok {
+		t.Fatal("busy-backoff retry must stop once wall-clock budget is exhausted")
 	}
 }
 

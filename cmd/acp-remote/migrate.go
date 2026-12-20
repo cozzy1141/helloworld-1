@@ -1319,6 +1319,7 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 				r.revokeDispatchCred("probe-transient", false)
 				attempt, maxAttempts, wait, retry := r.beginRepoProbeRetry(pf, tgtName)
 				if retry {
+					r.cold.disarmForRetry()
 					cp := target
 					probeRetryPending = &cp
 					nextName := srcName
