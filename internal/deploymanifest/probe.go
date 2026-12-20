@@ -189,30 +189,58 @@ func executableVersion(path string, args ...string) string {
 	return ""
 }
 
+// hashDir must stay byte-for-byte compatible with the Python reference
+// deploy/deploy-manifest.py::_sha256_dir. os.walk hashes every file in the
+// current directory (sorted) before descending into subdirectories (sorted);
+// filepath.WalkDir's lexical depth-first order differs whenever a directory
+// name sorts before a sibling file. A directory pin produced by one tool is
+// then compared by the other, so the traversal order is part of the contract.
 func hashDir(root string) (string, error) {
 	h := sha256.New()
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if d.IsDir() {
-			return nil
-		}
-		rel, err := filepath.Rel(root, path)
+	var walk func(string) error
+	walk = func(dir string) error {
+		entries, err := os.ReadDir(dir)
 		if err != nil {
 			return err
 		}
-		sum, err := hashFile(path)
-		if err != nil {
-			return err
+		// Files first, in name order, exactly like os.walk's filenames list.
+		for _, d := range entries {
+			if d.IsDir() {
+				continue
+			}
+			path := filepath.Join(dir, d.Name())
+			// os.walk classifies a symlink-to-directory as a directory but,
+			// with followlinks=False, neither hashes nor descends into it.
+			if d.Type()&fs.ModeSymlink != 0 {
+				if info, statErr := os.Stat(path); statErr == nil && info.IsDir() {
+					continue
+				}
+			}
+			rel, err := filepath.Rel(root, path)
+			if err != nil {
+				return err
+			}
+			sum, err := hashFile(path)
+			if err != nil {
+				return err
+			}
+			h.Write([]byte(filepath.ToSlash(rel)))
+			h.Write([]byte{0})
+			h.Write([]byte(sum))
+			h.Write([]byte("\n"))
 		}
-		h.Write([]byte(filepath.ToSlash(rel)))
-		h.Write([]byte{0})
-		h.Write([]byte(sum))
-		h.Write([]byte("\n"))
+		// Then subdirectories, in name order, like os.walk's dirnames list.
+		for _, d := range entries {
+			if !d.IsDir() {
+				continue
+			}
+			if err := walk(filepath.Join(dir, d.Name())); err != nil {
+				return err
+			}
+		}
 		return nil
-	})
-	if err != nil {
+	}
+	if err := walk(root); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil

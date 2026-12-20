@@ -392,6 +392,25 @@ class DeployManifestTests(unittest.TestCase):
         self.assertEqual(DM.overall_status(m), "PASS")
         self.assertEqual(len(m["pins"]), 5)
 
+    def test_directory_hash_matches_go_reference_vector(self):
+        # Keep this fixture identical to
+        # internal/deploymanifest/pins_test.go::TestDirectoryPinHashMatchesPythonReference.
+        harness = os.path.join(self.root, "harness-dir")
+        for rel, content in {
+            "a.txt": "alpha\n",
+            "z.txt": "zulu\n",
+            "sub/b.txt": "bravo\n",
+            "sub/nested/c.txt": "charlie\n",
+            "another/d.txt": "delta\n",
+            "another/e/f.txt": "foxtrot\n",
+            "empty/.keep": "",
+        }.items():
+            write(os.path.join(harness, *rel.split("/")), content)
+        self.assertEqual(
+            DM.hash_path(harness),
+            "b1e2b9c731bbc23d3716063110358257c7fadc59df14633c14450b08126cc2c0",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
