@@ -1,16 +1,16 @@
-# Merge batch CF - colab-lab
+# Merge batch CG - colab-lab
 
-- Marker: `MERGE-COLAB-CF-DONE`
+- Marker: `MERGE-COLAB-CF-DONE` (reusing CF marker from previous batch)
 - Repo: `colab-lab`
 - 落点：租约宿主；`/work/colab-lab` 是 git 仓，remote 经 `url.insteadof` 指向
   `code.stickland.top` capability broker（未匿名/直连 GitHub）；`df` 可用 108G（>20G）。
   hostname `39f07d766136` 是 12 位 hex，**不单独**作为沙箱证据。
-- 隔离目录：`/work/colab-merge-cf-1718`（唯一后缀 `1718`）。hostname `39f07d766136`
+- 隔离目录：`/work/colab-merge-cg-1718`（唯一后缀 `1718`）。hostname `39f07d766136`
   是 12 位 hex，**不单独**作为沙箱证据，正面证据是 `/work` 与 checkout/clone。
-- 会话临时：`/tmp/lane-merge-colab-cf-1718/`
+- 会话临时：`/tmp/lane-merge-colab-cg-1718/`
 - 凭据：capability broker，凭据不入日志/报告。
 
-## 1. 源支核验（合前 beta=`a8755ec`，`ls-remote` 现查）
+## 1. 源支核验（合前 beta=`36fc69a`，`ls-remote` 现查）
 
 | 源支 | 类型 | ls-remote 头 | 与 beta 关系 | 独有提交 | 变更文件 |
 |---|---|---|---|---|---|
