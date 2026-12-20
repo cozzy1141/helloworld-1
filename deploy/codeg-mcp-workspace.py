@@ -25,6 +25,10 @@
   CODEG_BRIDGE_CONFIG /home/collin/.config/bridge/backends.json
   CODEG_PROC_ROOT    扫描 codeg-server 宿主 pid 的 proc 根目录（默认 /proc；
                      单测可指向伪造 proc 树）
+  CODEG_MCP_CHILD_LIST_TIMEOUT  tools/list 等待原生 child 的秒数（默认 10）：
+                     必须明显小于 MCP 客户端的单请求超时（pi-mcp 默认 30s），
+                     否则 child 活着但连不上 relay 时客户端先超时，
+                     lane_notify 永远注册不上。
   WORKSPACE_ALLOW_CONTROL_BASH=1 才暴露 workspace_control_bash
 """
 import errno
@@ -51,6 +55,20 @@ REMOTE_HOME = os.environ.get("CODEG_REMOTE_HOME", "") or "/tmp"
 MAX_TOOL_BYTES = 1024 * 1024
 MAX_CMD_BYTES = 8 * 1024 * 1024
 CONTROL_BASH = os.environ.get("WORKSPACE_ALLOW_CONTROL_BASH", "1") == "1"
+
+
+def _positive_seconds(name, default):
+    try:
+        value = float(os.environ.get(name, "") or default)
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
+# tools/list 对原生 child 的等待上限。pi-mcp 的默认单请求超时是 30s；
+# child 活着但拨不通 relay（例如 ws wrapper 对着不可达 URL 无限重试）时
+# 永远不回 tools/list，等满客户端预算就会整体超时、连 lane_notify 都丢。
+CHILD_LIST_TIMEOUT = _positive_seconds("CODEG_MCP_CHILD_LIST_TIMEOUT", 10.0)
 RELOAD_MARK = os.path.join(STATE, "workspace-mcp.reload")
 
 EXCLUDES = [
@@ -1207,7 +1225,7 @@ class Proxy:
             self.pending.clear()
             self.init_ids.clear()
         for mid, holder in items:
-            if holder["event"].is_set():
+            if holder["event"].is_set() or holder.get("discard"):
                 continue
             if holder["tool_call"]:
                 holder["resp"] = {
@@ -1298,6 +1316,9 @@ class Proxy:
                 # initialize is answered by this aggregator (see run),
                 # so the child's copy must not be sent twice.
                 continue
+            if holder is not None and holder.get("discard"):
+                # tools/list already fell back locally; drop the late reply.
+                continue
             if holder is not None:
                 holder["resp"] = msg
                 if holder["auto_emit"]:
@@ -1307,7 +1328,9 @@ class Proxy:
             self.emit(msg)
         self._mark_child_dead("child stdout closed")
 
-    def call_child(self, msg, timeout=30):
+    def call_child(self, msg, timeout=None):
+        if timeout is None:
+            timeout = CHILD_LIST_TIMEOUT
         if not self.child_alive():
             return None
         holder = {"event": threading.Event(), "resp": None,
@@ -1319,8 +1342,11 @@ class Proxy:
                 self.pending.pop(msg.get("id"), None)
             return None
         if not holder["event"].wait(timeout):
+            # Keep the entry marked discard so a late child reply is swallowed
+            # instead of emitted as an unsolicited response with a stale id.
             with self.pending_lock:
-                self.pending.pop(msg.get("id"), None)
+                if self.pending.get(msg.get("id")) is holder:
+                    holder["discard"] = True
             return None
         return holder["resp"]
 
