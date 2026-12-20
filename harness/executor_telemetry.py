@@ -35,6 +35,7 @@ import json
 import math
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -60,6 +61,16 @@ DEFAULT_STALE_AFTER_S = 120.0
 ENV_STORE_PATH = "COLAB_LAB_EXECUTOR_TELEMETRY_PATH"
 STORE_FILENAME = "executor-telemetry.jsonl"
 RECORD_VERSION = 1
+
+#: 生产端 JSONL 轮转上限（大小/年龄/保留份数，可用 env 或 CLI 覆盖）。
+#: 默认 10 MiB × 5 份 + 24h 年龄轮转，把原本无界增长的遥测日志收敛到有界窗口。
+ENV_MAX_BYTES = "COLAB_LAB_EXECUTOR_TELEMETRY_MAX_BYTES"
+ENV_MAX_BACKUPS = "COLAB_LAB_EXECUTOR_TELEMETRY_MAX_BACKUPS"
+ENV_MAX_AGE_S = "COLAB_LAB_EXECUTOR_TELEMETRY_MAX_AGE_S"
+DEFAULT_MAX_BYTES = 10 * 1024**2
+DEFAULT_MAX_BACKUPS = 5
+DEFAULT_MAX_AGE_S = 24 * 60 * 60
+_ROTATE_LOCK = threading.RLock()
 
 _SOURCE_ALIASES = {
     "measured": SOURCE_MEASURED,
@@ -636,53 +647,258 @@ def validate_record(record: Any) -> list[str]:
     return errors
 
 
-def append_record(record: Any, path: str | Path | None = None) -> Path:
-    """追加一条记录到 JSONL（自动建 state dir / 文件），返回实际落点。"""
+def _env_int(name: str, default: int, *, min_value: int = 0) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return value if value >= min_value else default
+
+
+def max_store_bytes(override: int | None = None) -> int:
+    """单文件字节上限：显式参数 > env > 默认（>=1，非法值回退默认）。"""
+    if override is not None:
+        try:
+            value = int(override)
+        except (TypeError, ValueError):
+            return DEFAULT_MAX_BYTES
+        return value if value > 0 else DEFAULT_MAX_BYTES
+    return _env_int(ENV_MAX_BYTES, DEFAULT_MAX_BYTES, min_value=1)
+
+
+def max_store_backups(override: int | None = None) -> int:
+    """轮转保留份数：显式参数 > env > 默认（允许 0=不保留备份）。"""
+    if override is not None:
+        try:
+            value = int(override)
+        except (TypeError, ValueError):
+            return DEFAULT_MAX_BACKUPS
+        return value if value >= 0 else DEFAULT_MAX_BACKUPS
+    return _env_int(ENV_MAX_BACKUPS, DEFAULT_MAX_BACKUPS, min_value=0)
+
+
+def max_store_age_s(override: float | None = None) -> float:
+    """单文件最长年龄（秒）：显式参数 > env > 默认（0 关闭年龄轮转）。"""
+    if override is not None:
+        try:
+            value = float(override)
+        except (TypeError, ValueError):
+            return float(DEFAULT_MAX_AGE_S)
+        if not math.isfinite(value) or value < 0:
+            return float(DEFAULT_MAX_AGE_S)
+        return value
+    raw = os.environ.get(ENV_MAX_AGE_S, "").strip()
+    if not raw:
+        return float(DEFAULT_MAX_AGE_S)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return float(DEFAULT_MAX_AGE_S)
+    if not math.isfinite(value) or value < 0:
+        return float(DEFAULT_MAX_AGE_S)
+    return value
+
+
+def _backup_path(target: Path, index: int) -> Path:
+    return target.with_name(f"{target.name}.{index}")
+
+
+def _list_backup_paths(target: Path) -> list[Path]:
+    """返回现存轮转备份，按索引从旧到新（.N … .1）。"""
+    prefix = target.name + "."
+    found: list[tuple[int, Path]] = []
+    try:
+        entries = list(target.parent.iterdir())
+    except OSError:
+        return []
+    for entry in entries:
+        if not entry.name.startswith(prefix):
+            continue
+        suffix = entry.name[len(prefix):]
+        if not suffix.isdigit():
+            continue
+        index = int(suffix)
+        if index >= 1 and entry.is_file():
+            found.append((index, entry))
+    found.sort(key=lambda pair: pair[0], reverse=True)
+    return [path for _, path in found]
+
+
+def _first_record_ts(target: Path) -> float | None:
+    """读当前文件首条有效记录的时间戳（秒）；缺失/损坏返回 None。"""
+    try:
+        with open(target, "r", encoding="utf-8") as fh:
+            for _ in range(5):
+                line = fh.readline(65536).strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except (ValueError, TypeError):
+                    return None
+                if isinstance(obj, dict):
+                    observed = obj.get("observed_at_ms")
+                    if (
+                        isinstance(observed, (int, float))
+                        and not isinstance(observed, bool)
+                        and observed > 0
+                    ):
+                        return float(observed) / 1000.0
+                    ts = obj.get("ts")
+                    if (
+                        isinstance(ts, (int, float))
+                        and not isinstance(ts, bool)
+                        and ts > 0
+                    ):
+                        return float(ts)
+                return None
+    except OSError:
+        return None
+    return None
+
+
+def _store_age_s(target: Path, mtime: float, now: float) -> float:
+    # 连续追加会刷新 mtime，因此年龄取 mtime 与首条记录时间中较早者。
+    ref = float(mtime)
+    first_ts = _first_record_ts(target)
+    if first_ts is not None:
+        ref = min(ref, first_ts)
+    return max(0.0, float(now) - ref)
+
+
+def _rotate_store_locked(target: Path, max_backups: int) -> None:
+    """调用方持锁：原子 rename 轮转并裁剪超限备份。"""
+    if max_backups <= 0:
+        for backup in _list_backup_paths(target):
+            try:
+                backup.unlink()
+            except OSError:
+                pass
+        try:
+            target.unlink()
+        except FileNotFoundError:
+            pass
+        return
+    # 先裁剪旧配置遗留的超份备份，再降序移位；os.replace 同目录 rename
+    # 原子覆盖，不产生半截文件。
+    for backup in _list_backup_paths(target):
+        try:
+            index = int(backup.name.rsplit(".", 1)[1])
+        except (IndexError, ValueError):
+            continue
+        if index > max_backups:
+            try:
+                backup.unlink()
+            except OSError:
+                pass
+    for index in range(max_backups - 1, 0, -1):
+        src = _backup_path(target, index)
+        if src.exists():
+            os.replace(src, _backup_path(target, index + 1))
+    os.replace(target, _backup_path(target, 1))
+
+
+def append_record(
+    record: Any,
+    path: str | Path | None = None,
+    *,
+    max_bytes: int | None = None,
+    max_backups: int | None = None,
+    max_age_s: float | None = None,
+    now: float | None = None,
+) -> Path:
+    """追加一条记录到 JSONL（自动建 state dir / 文件），返回实际落点。
+
+    写入前按大小/年龄检查并在需要时原子轮转；旧文件按 ``.1`` … ``.N``
+    保留 ``max_backups`` 份。轮转参数优先显式参数，其次 env，最后默认。
+    """
     errs = validate_record(record)
     if errs:
         raise ValueError("invalid telemetry record: " + "; ".join(errs))
     target = Path(path).expanduser() if path else default_store_path()
-    target.parent.mkdir(parents=True, exist_ok=True)
     line = json.dumps(record, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n"
-    with open(target, "a", encoding="utf-8") as fh:
-        fh.write(line)
-        fh.flush()
+    payload = line.encode("utf-8")
+    limit_bytes = max_store_bytes(max_bytes)
+    backups = max_store_backups(max_backups)
+    max_age = max_store_age_s(max_age_s)
+    now_f = time.time() if now is None else float(now)
+    with _ROTATE_LOCK:
+        target.parent.mkdir(parents=True, exist_ok=True)
         try:
-            os.fsync(fh.fileno())
+            stat = target.stat()
         except OSError:
-            pass
+            stat = None
+        if stat is not None and stat.st_size > 0:
+            should_rotate = False
+            if limit_bytes > 0 and stat.st_size + len(payload) > limit_bytes:
+                should_rotate = True
+            if max_age > 0 and _store_age_s(target, stat.st_mtime, now_f) >= max_age:
+                should_rotate = True
+            if should_rotate:
+                _rotate_store_locked(target, backups)
+        with open(target, "a", encoding="utf-8") as fh:
+            fh.write(line)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
     return target
 
 
-def append_records(records: Any, path: str | Path | None = None) -> Path:
+def append_records(
+    records: Any,
+    path: str | Path | None = None,
+    *,
+    max_bytes: int | None = None,
+    max_backups: int | None = None,
+    max_age_s: float | None = None,
+    now: float | None = None,
+) -> Path:
     """批量追加（空列表也确保路径解析但不创建文件，缺文件仍为空态）。"""
     target = Path(path).expanduser() if path else default_store_path()
     rows = list(records or [])
     if not rows:
         return target
     for row in rows:
-        append_record(row, target)
+        append_record(
+            row,
+            target,
+            max_bytes=max_bytes,
+            max_backups=max_backups,
+            max_age_s=max_age_s,
+            now=now,
+        )
     return target
 
 
 def load_records(path: str | Path | None = None) -> list[dict[str, Any]]:
-    """读取 JSONL；缺文件/坏行=空态/跳过，不报错。"""
+    """读取 JSONL；缺文件/坏行=空态/跳过，不报错。
+
+    消费端兼容轮转：按旧->新顺序读取 ``.N … .1`` 备份与当前文件，保留最近
+    窗口且不因轮转丢记录。
+    """
     target = Path(path).expanduser() if path else default_store_path()
-    try:
-        raw = target.read_text(encoding="utf-8")
-    except OSError:
-        return []
+    candidates = _list_backup_paths(target) + [target]
     out: list[dict[str, Any]] = []
-    for line in raw.splitlines():
-        line = line.strip()
-        if not line:
-            continue
+    for candidate in candidates:
         try:
-            obj = json.loads(line)
-        except (ValueError, TypeError):
+            raw = candidate.read_text(encoding="utf-8")
+        except OSError:
             continue
-        if isinstance(obj, dict):
-            out.append(obj)
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except (ValueError, TypeError):
+                continue
+            if isinstance(obj, dict):
+                out.append(obj)
     return out
 
 
@@ -699,6 +915,9 @@ def _emit_from_inputs(
     lease_doc: Any,
     store_path: str | Path | None,
     write: bool,
+    max_bytes: int | None = None,
+    max_backups: int | None = None,
+    max_age_s: float | None = None,
 ) -> dict[str, Any]:
     snap = parse_health_telemetry(backend, health_doc)
     lease = lease_lifecycle(lease_doc, now=now)
@@ -712,7 +931,14 @@ def _emit_from_inputs(
     )
     target = Path(store_path).expanduser() if store_path else default_store_path()
     if write:
-        append_record(record, target)
+        append_record(
+            record,
+            target,
+            max_bytes=max_bytes,
+            max_backups=max_backups,
+            max_age_s=max_age_s,
+            now=now,
+        )
     return record
 
 
@@ -738,6 +964,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--store-path", "--path", dest="store_path", default=None,
                         help="JSONL store path (default env COLAB_LAB_EXECUTOR_TELEMETRY_PATH or state dir)")
+    parser.add_argument("--max-bytes", type=int, default=None,
+                        help=f"rotation size limit in bytes (default env {ENV_MAX_BYTES} or {DEFAULT_MAX_BYTES})")
+    parser.add_argument("--max-backups", type=int, default=None,
+                        help=f"rotation retention count (default env {ENV_MAX_BACKUPS} or {DEFAULT_MAX_BACKUPS})")
+    parser.add_argument("--max-age-s", type=float, default=None,
+                        help=f"rotation max age seconds (default env {ENV_MAX_AGE_S} or {DEFAULT_MAX_AGE_S})")
     sub = parser.add_subparsers(dest="command")
     emit_p = sub.add_parser("emit", help="emit one telemetry record from a health JSON doc")
     emit_p.add_argument("--backend", default="colab")
@@ -776,12 +1008,15 @@ def main(argv: list[str] | None = None) -> int:
             lease_doc=lease_doc,
             store_path=args.store_path,
             write=not args.no_write,
+            max_bytes=args.max_bytes,
+            max_backups=args.max_backups,
+            max_age_s=args.max_age_s,
         )
         print(json.dumps(record, ensure_ascii=False, sort_keys=True))
         return 0
 
     target = Path(args.store_path).expanduser() if args.store_path else default_store_path()
-    if not target.is_file():
+    if not target.is_file() and not _list_backup_paths(target):
         state = empty_state(target)
         if command == "validate" or getattr(args, "validate", False):
             state["valid"] = True
