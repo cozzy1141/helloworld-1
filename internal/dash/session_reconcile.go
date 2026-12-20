@@ -321,15 +321,17 @@ func transcriptPoolForID(poolByID map[string]string, rawID string) string {
 // 尾部不是 turn_end；另按本任务口径排除仅 usage_update 的尾部。
 func scanTranscriptSessions(dir string, now time.Time, staleAfter time.Duration, poolByID map[string]string, staleIDs ...map[string]bool) *SessionTranscripts {
 	out := &SessionTranscripts{
-		Status:     DataSourceStatusNoData,
-		Path:       dir,
-		LiveByPool: map[string]int64{},
-		poolIDs:    map[string]string{},
-		UpdatedAt:  now.Unix(),
-		Scope:      "codeg acp-transcripts 磁盘转录（.jsonl；按会话 UUID/文件名去重；mtime 新鲜且尾部非 turn_end/仅 usage_update；.jsonl.gz 归档永不计数）",
+		Status:    DataSourceStatusNoData,
+		Path:      dir,
+		poolIDs:   map[string]string{},
+		UpdatedAt: now.Unix(),
+		Scope:     "codeg acp-transcripts 磁盘转录（.jsonl；按会话 UUID/文件名去重；mtime 新鲜且尾部非 turn_end/仅 usage_update；.jsonl.gz 归档永不计数）",
 	}
+	// 只在扫描成功（Known）时发布逐池数字：目录缺失/不可读时带 0 的
+	// live_by_pool 会被误读成“观测到 0 个会话”。已知为空才是可信的 0。
+	byPool := map[string]int64{}
 	for _, pool := range overviewPoolOrder {
-		out.LiveByPool[pool] = 0
+		byPool[pool] = 0
 	}
 	if strings.TrimSpace(dir) == "" {
 		out.Detail = "未配置转录目录（CODEG_ACP_TRANSCRIPTS）"
@@ -419,7 +421,7 @@ func scanTranscriptSessions(dir string, now time.Time, staleAfter time.Duration,
 		seen[key] = true
 		out.Live++
 		pool := transcriptPoolForID(poolByID, rawID)
-		out.LiveByPool[pool]++
+		byPool[pool]++
 		out.poolIDs[key] = pool
 		out.LiveIDs = append(out.LiveIDs, rawID)
 		return nil
@@ -429,15 +431,14 @@ func scanTranscriptSessions(dir string, now time.Time, staleAfter time.Duration,
 		out.Known = false
 		out.Error = err.Error()
 		out.Live = 0
-		for _, pool := range overviewPoolOrder {
-			out.LiveByPool[pool] = 0
-		}
+		out.LiveByPool = nil
 		out.LiveIDs = nil
 		out.poolIDs = map[string]string{}
 		return out
 	}
 	out.Status = DataSourceStatusOK
 	out.Known = true
+	out.LiveByPool = byPool
 	if maxMtime > 0 {
 		out.UpdatedAt = maxMtime
 		out.AgeS = dataSourceAge(now.Unix(), maxMtime)
