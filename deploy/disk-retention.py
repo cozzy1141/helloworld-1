@@ -89,6 +89,44 @@ def _expand(path):
     return os.path.expanduser(path) if isinstance(path, str) else path
 
 
+def _protected_allowlist(policy, policy_path):
+    prot = policy.get("protection", {}) if isinstance(policy, dict) else {}
+    if not isinstance(prot, dict):
+        prot = {}
+    codeg_paths = []
+    for raw in prot.get("codeg_data_paths") or []:
+        if isinstance(raw, str) and raw.strip():
+            codeg_paths.append(os.path.abspath(_expand(raw.strip())))
+    images = prot.get("rollback_images") or {}
+    if not isinstance(images, dict):
+        images = {}
+    try:
+        keep_rollbacks = int(images.get("keep_rollbacks", 2))
+    except (TypeError, ValueError):
+        keep_rollbacks = 2
+    if keep_rollbacks < 2:
+        keep_rollbacks = 2
+    return {
+        "source": "policy:%s:protection" % policy_path,
+        "codeg_data_paths": sorted(set(codeg_paths)),
+        "rollback_images": {
+            "handled_by": images.get("handled_by", "deploy/image-retention.py"),
+            "keep_live": bool(images.get("keep_live", True)),
+            "keep_rollbacks": keep_rollbacks,
+            "source": "policy:%s:protection.rollback_images" % policy_path,
+        },
+    }
+
+
+def _is_protected_path(path, protection):
+    if not isinstance(path, str) or not path:
+        return ""
+    norm = os.path.abspath(path)
+    for root in protection.get("codeg_data_paths", []):
+        if norm == root or norm.startswith(root + os.sep):
+            return root
+    return ""
+
 def _safe_root_for_scan(root):
     if not root:
         return False, "empty-root"
@@ -624,6 +662,7 @@ def _plan_session_git(policy, roots, now, tier, actions, plans, summary):
 
 def _apply_cap(plans, cap_bytes, out):
     remaining = max(0, int(cap_bytes))
+    cap_hits = 0
     for item in plans:
         if item["action"] == "skip":
             continue
@@ -635,9 +674,11 @@ def _apply_cap(plans, cap_bytes, out):
                 item.pop("op", item["would_action"]), cost, remaining)
             item["bytes"] = 0
             item["op"] = None
+            cap_hits += 1
             continue
         remaining -= cost
         item["cap_remaining"] = remaining
+    return cap_hits
 
 
 def _apply_transcript_archive(item, roots, now, settle_seconds):
@@ -797,8 +838,78 @@ def _summary_base(mode, applied, tier, free_bytes, probe_source, actions,
         "max_reclaim_bytes": cap,
         "reclaimed_bytes": 0, "actions": 0, "skipped": 0,
         "missing_roots": 0, "roots_scanned": 0, "errors": 0,
+        "limit_hits": {"round_cap": 0, "protected_paths": 0, "total": 0},
         "config": "loaded", "version": "bridge-disk-retention/v1",
     }
+
+
+def _attach_policy_metadata(s, policy, policy_path, roots, cap, cap_source):
+    wm = policy.get("watermark", {}) if isinstance(policy, dict) else {}
+    if not isinstance(wm, dict):
+        wm = {}
+    try:
+        low_gib = float(wm.get("low_below_gib", 9.5))
+    except (TypeError, ValueError):
+        low_gib = 9.5
+    try:
+        crit_gib = float(wm.get("critical_below_gib", 8.5))
+    except (TypeError, ValueError):
+        crit_gib = 8.5
+    free = s.get("free_bytes")
+    if free is None:
+        low_hit = None
+        crit_hit = None
+    else:
+        low_hit = bool(int(free) < int(low_gib * GIB))
+        crit_hit = bool(int(free) < int(crit_gib * GIB))
+    s["watermark"] = {
+        "tier": s.get("tier"),
+        "free_bytes": free,
+        "source": s.get("free_source"),
+        "measure_path": wm.get("measure_path", "/"),
+        "low_below_gib": low_gib,
+        "critical_below_gib": crit_gib,
+        "thresholds_source": "policy:%s:watermark" % policy_path,
+    }
+    s["threshold_hits"] = {
+        "watermark_low": low_hit,
+        "watermark_critical": crit_hit,
+        "tier": s.get("tier"),
+    }
+    protection = _protected_allowlist(policy, policy_path)
+    retention = {
+        "source": "policy:%s" % policy_path,
+        "schema": policy.get("schema") if isinstance(policy, dict) else None,
+        "max_reclaim_bytes": int(cap) if cap is not None else None,
+        "max_reclaim_bytes_source": cap_source,
+    }
+    if isinstance(policy, dict) and roots:
+        tcfg = policy.get("transcripts", {}) or {}
+        bcfg = policy.get("session_backups", {}) or {}
+        gcfg = policy.get("session_git", {}) or {}
+        retention.update({
+            "roots": {k: roots[k] for k in
+                      ("transcripts", "pi", "backups", "session_git")},
+            "transcripts": {
+                "archive_after_days": tcfg.get("archive_after_days", 14),
+                "archive_retention_days": tcfg.get("archive_retention_days", 90),
+                "settle_seconds": tcfg.get("settle_seconds", 1.0),
+            },
+            "session_backups": {
+                "max_count": bcfg.get("max_count", 6),
+                "max_age_hours": bcfg.get("max_age_hours", 24),
+                "max_total_bytes": bcfg.get("max_total_bytes", 1 << 30),
+                "migration_gate": bcfg.get("migration_gate", "SETTLED-SESSIONS-MIGRATED"),
+            },
+            "session_git": {
+                "keep_per_session": gcfg.get("keep_per_session", 8),
+                "settled_after_hours": gcfg.get("settled_after_hours", 24),
+                "latest_max_age_hours": gcfg.get("latest_max_age_hours", 72),
+            },
+        })
+    s["retention"] = retention
+    s["protection"] = protection
+    return s
 
 
 def main(argv=None, out=print):
@@ -840,6 +951,7 @@ def main(argv=None, out=print):
                           escape_on, 0,
                           _actions_log(actions, escape_on, "unknown"))
         s["config"] = perr
+        _attach_policy_metadata(s, {}, policy_path, None, 0, "config:%s" % perr)
         if escape_on:
             _emit(out, "escape", action="halt", escape="on",
                   reason="escape-switch", config=perr)
@@ -854,22 +966,27 @@ def main(argv=None, out=print):
     actions = _tier_actions(policy, tier)
     defaults = policy.get("defaults", {})
     cap_raw = args.max_reclaim_bytes
+    if cap_raw is not None:
+        cap_source = "cli:--max-reclaim-bytes"
     if cap_raw is None:
-        env_cap = os.environ.get(defaults.get("max_reclaim_bytes_env",
-                                              DEFAULT_CAP_ENV))
+        cap_env_name = defaults.get("max_reclaim_bytes_env", DEFAULT_CAP_ENV)
+        env_cap = os.environ.get(cap_env_name)
         if env_cap and str(env_cap).strip():
             try:
                 cap_raw = int(str(env_cap).strip(), 10)
+                cap_source = "env:%s" % cap_env_name
             except ValueError:
                 cap_raw = None
         if cap_raw is None:
             cap_raw = int(defaults.get("max_reclaim_bytes_per_round",
                                        2147483648))
+            cap_source = "policy:%s:defaults.max_reclaim_bytes_per_round" % policy_path
     cap = max(0, int(cap_raw))
     if escape_on:
         s = _summary_base(mode, args.apply, tier, free_bytes, probe_source,
                           actions, True, cap,
                           _actions_log(actions, True, tier))
+        _attach_policy_metadata(s, policy, policy_path, roots, cap, cap_source)
         _emit(out, "escape", action="halt", escape="on",
               reason="escape-switch", tier=tier,
               actions_log=s["actions_log"])
@@ -886,6 +1003,7 @@ def main(argv=None, out=print):
         s = _summary_base(mode, args.apply, tier, free_bytes, probe_source,
                           actions, False, cap,
                           _actions_log(actions, False, tier))
+        _attach_policy_metadata(s, policy, policy_path, roots, cap, cap_source)
         s["skipped"] = "lock-open-error:%s" % exc
         _emit(out, "error", error=s["skipped"])
         _emit(out, "summary", **s)
@@ -897,6 +1015,7 @@ def main(argv=None, out=print):
             s = _summary_base(mode, args.apply, tier, free_bytes, probe_source,
                               actions, False, cap,
                               _actions_log(actions, False, tier))
+            _attach_policy_metadata(s, policy, policy_path, roots, cap, cap_source)
             s["skipped"] = "lock-held"
             _emit(out, "lock", state="held", path=roots["lock"])
             _emit(out, "summary", **s)
@@ -913,7 +1032,20 @@ def main(argv=None, out=print):
         _plan_transcripts(policy, roots, now, tier, actions, plans, summary)
         _plan_backups(policy, roots, now, tier, actions, plans, summary)
         _plan_session_git(policy, roots, now, tier, actions, plans, summary)
-        _apply_cap(plans, cap, out)
+        protection = _protected_allowlist(policy, policy_path)
+        protected_hits = 0
+        for item in plans:
+            if item["action"] == "skip":
+                continue
+            protected_root = _is_protected_path(item["path"], protection)
+            if protected_root:
+                item["would_action"] = item["action"]
+                item["action"] = "skip"
+                item["reason"] = "protected-path:%s" % protected_root
+                item["bytes"] = 0
+                item["op"] = None
+                protected_hits += 1
+        cap_hits = _apply_cap(plans, cap, out)
 
         settle = float(policy.get("transcripts", {}).get(
             "settle_seconds", 1.0))
@@ -964,6 +1096,7 @@ def main(argv=None, out=print):
         s = _summary_base(mode, args.apply, tier, free_bytes, probe_source,
                           actions, False, cap,
                           _actions_log(actions, False, tier))
+        _attach_policy_metadata(s, policy, policy_path, roots, cap, cap_source)
         s.update({
             "reclaimed_bytes": int(reclaimed),
             "actions": int(action_count),
@@ -973,6 +1106,11 @@ def main(argv=None, out=print):
             "errors": summary["errors"],
             "items": len(plans),
             "now": int(now),
+            "limit_hits": {
+                "round_cap": int(cap_hits),
+                "protected_paths": int(protected_hits),
+                "total": int(cap_hits + protected_hits),
+            },
         })
         _emit(out, "summary", **s)
         if args.apply:

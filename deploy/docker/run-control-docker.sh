@@ -133,6 +133,11 @@ log "  bridge-dash started"
 log "=== 4b. collect-dash cron（幂等安装）==="
 $SUDO bash deploy/collect-dash-cron/install.sh --enable --log /home/collin/.local/state/bridge/collect-dash.cron.log
 
+# 统一磁盘保留默认 dry-run（只报告不删）；策略单一真相源为
+# deploy/disk-retention-policy.json。
+log "=== 4c. disk-retention cron（幂等安装，默认 dry-run）==="
+$SUDO bash deploy/disk-retention-cron/install.sh --enable --log /home/collin/.local/state/bridge/disk-retention.log
+
 # 旧的 bridge-colab-relay 容器已在上面 rm -f；回滚时按 docs/relay-groups.md
 # 重新用 `executor relay -name colab` 拉起即可。这里不再保留第二个 relay。
 
