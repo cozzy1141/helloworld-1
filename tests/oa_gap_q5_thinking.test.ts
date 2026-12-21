@@ -37,6 +37,7 @@ import {
 } from "../src/providers/settings.ts";
 import { resolveThinkingLevel, runGenerationTurn, type ThinkingLevelResolution } from "../src/agent/turn.ts";
 import { SessionManager } from "../src/session/manager.ts";
+import { branchThinkingLevel } from "../src/session/sessionActions.ts";
 import { MemorySecretSink, SETTINGS_CREDENTIAL_KEY } from "../src/execution/secret-sink.ts";
 
 const require = createRequire(import.meta.url);
@@ -220,6 +221,18 @@ test("Q5 acceptance ② (session): currentThinkingLevel is active-branch aware",
   assert.equal(manager.currentThinkingLevel(), "off", "reverting before the change restores the earlier level");
   manager.navigateTree(change.id);
   assert.equal(manager.currentThinkingLevel(), "low", "returning to the change re-applies it");
+});
+test("Q5 acceptance ② (UI restore): branchThinkingLevel follows a tree move, not the stale setting", () => {
+  const manager = SessionManager.inMemory();
+  manager.appendMessage({ role: "user", content: [{ type: "text", text: "one" }] });
+  const high = manager.appendThinkingLevelChange("high");
+  manager.appendThinkingLevelChange("low");
+  assert.equal(branchThinkingLevel(manager, "low"), "low");
+
+  manager.navigateTree(high.id);
+  assert.equal(manager.currentThinkingLevel(), "high", "the manager restores the branch level");
+  assert.equal(branchThinkingLevel(manager, "low"), "high", "the UI adopts the branch level after navigate");
+  assert.equal(branchThinkingLevel(SessionManager.inMemory(), "max"), "max", "no branch entry keeps the saved preference");
 });
 
 function sse(payload: unknown): string {
