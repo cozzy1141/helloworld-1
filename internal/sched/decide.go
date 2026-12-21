@@ -1513,18 +1513,57 @@ func (m *Manager) rankCandidates(cs []Candidate, remoteAllowed bool, estMB int64
 			out = append(out, c)
 		}
 	}
+	dynamic := m.Policy.Routing.DynamicEnabled()
 	// Order 非空时即为候选集全集：未列出的远端后端不参与派发。
 	// 例外：Order 里的通用类别名（colab）也认它当前接棒的具名租约
 	//（colab-i），这样轮转后不必同步改 routing.order，`sched why` 也不会
 	// 因为只剩具名槽位而误报 local fallback。
-	if order := m.Policy.Routing.Order; len(order) > 0 {
-		kept := make([]Candidate, 0, len(out))
-		for _, c := range out {
-			if m.orderIndexWithRebind(c, order, now) >= 0 {
-				kept = append(kept, c)
+	// 动态模式下 Order 只是权重输入，不做白名单过滤。
+	if !dynamic {
+		if order := m.Policy.Routing.Order; len(order) > 0 {
+			kept := make([]Candidate, 0, len(out))
+			for _, c := range out {
+				if m.orderIndexWithRebind(c, order, now) >= 0 {
+					kept = append(kept, c)
+				}
 			}
+			out = kept
 		}
-		out = kept
+	}
+	if dynamic {
+		inputs := make([]DynamicInput, 0, len(out))
+		for i, c := range out {
+			remaining := int64(-1)
+			if c.LeaseExpiresAt > 0 {
+				remaining = c.LeaseExpiresAt - now.Unix()
+			}
+			inputs = append(inputs, DynamicInput{
+				Index:           i,
+				Name:            c.Name,
+				Source:          DynamicSource(c.Kind, c.RuntimeKind),
+				Priority:        c.Priority,
+				OrderIndex:      m.orderIndexWithRebind(c, m.Policy.Routing.Order, now),
+				CPUCores:        c.CPU,
+				MemTotalMB:      c.MemTotalMB,
+				MemAvailMB:      c.MemAvailMB,
+				MemBudgetMB:     cgroupBudget(c),
+				Load1:           c.Load1,
+				Sessions:        c.Sessions,
+				MaxSessions:     c.MaxSessions,
+				FreeSessions:    c.FreeSessions,
+				EstMB:           estMB,
+				LeaseRemainingS: remaining,
+				LeaseStartedAt:  c.LeaseStarted,
+				Draining:        c.Draining,
+				SpawnSuccess:    -1,
+			})
+		}
+		decisions := RankDynamic(inputs, now.Unix())
+		ordered := make([]Candidate, 0, len(decisions))
+		for _, d := range decisions {
+			ordered = append(ordered, out[d.Input.Index])
+		}
+		return ordered
 	}
 	byScore := func(list []Candidate) {
 		sort.SliceStable(list, func(i, j int) bool {

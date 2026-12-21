@@ -345,6 +345,9 @@ func isAutoBackend(backend string) bool {
 
 func logDispatchDecision(trace string, plan preflight.Plan) {
 	fmt.Fprintf(os.Stderr, "[acp-remote] %s\n", plan.DecisionLine(trace))
+	for _, line := range plan.DynamicLines() {
+		fmt.Fprintf(os.Stderr, "[acp-remote] %s\n", line)
+	}
 }
 
 func acpPolicy() sched.Policy {
