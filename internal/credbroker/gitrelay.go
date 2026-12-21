@@ -405,10 +405,11 @@ func copyResponseHeaders(dst, src http.Header) {
 // additionally proves that the live source tip is merged into the live beta
 // tip before anything is sent upstream.
 func (g *GitRelay) checkPushCommand(cap *Capability, rt *gitRoute, cmd pushCommand) *Denial {
-	if d := cap.Authorize(g.store.now(), rt.entryName, rt.repo, OpPush, cmd.Ref); d != nil {
+	deleteRef := isZeroOID(cmd.New)
+	if d := cap.AuthorizePush(g.store.now(), rt.entryName, rt.repo, cmd.Ref, deleteRef); d != nil {
 		return d
 	}
-	if isZeroOID(cmd.New) {
+	if deleteRef {
 		return cap.checkDeleteGrant(rt.entryName, cmd.Ref)
 	}
 	return nil
