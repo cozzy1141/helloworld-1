@@ -11,6 +11,10 @@
 #   ./acceptance.sh --expect-pass  # 修复后：要求全部 PASS
 #
 # 只依赖 go；不需要网络（模块已在本地缓存时）。
+#
+# 三个 _test.go 放在 testdata/ 下：go 工具链会忽略 testdata 目录，避免
+# 同一目录混有 server/sessionclient/main 三个 package 而让 go build ./... 失败；
+# -overlay 仍按原样把它们挂进目标包，测试语义不变。
 
 set -u
 
@@ -31,9 +35,9 @@ trap 'rm -rf "$tmp"' EXIT
 
 cat >"$tmp/overlay.json" <<EOF
 {"Replace":{
- "$root/internal/server/zz_zombie_acceptance_test.go":"$here/attach_revive_test.go",
- "$root/internal/sessionclient/zz_zombie_acceptance_test.go":"$here/pump_no_progress_test.go",
- "$root/cmd/acp-remote/zz_zombie_acceptance_test.go":"$here/sync_stop_test.go"
+ "$root/internal/server/zz_zombie_acceptance_test.go":"$here/testdata/attach_revive_test.go",
+ "$root/internal/sessionclient/zz_zombie_acceptance_test.go":"$here/testdata/pump_no_progress_test.go",
+ "$root/cmd/acp-remote/zz_zombie_acceptance_test.go":"$here/testdata/sync_stop_test.go"
 }}
 EOF
 
