@@ -1657,6 +1657,32 @@ class MinServingPlanTest(unittest.TestCase):
         self.assertFalse(row["ok"])
         self.assertIn("退避", row["reason"])
 
+    def test_backoff_accounts_do_not_lock_free_accounts(self):
+        # 3 个账号 bring-up 退避中（现网快照同量级），其余空闲：退避逐账号生效，
+        # 不得把全池锁死；补位仍选退避外账号。
+        accounts = [acc(f"acct{i}", f"colab-{chr(ord('a') + i)}") for i in range(6)]
+        for i in range(3):
+            accounts[i] = rot.AccountView(
+                slug=f"acct{i}",
+                backend=f"colab-{chr(ord('a') + i)}",
+                budget=generous(),
+                backoff_until=NOW + 900,
+                backoff_failures=2,
+            )
+        p = rot.plan(
+            NOW,
+            cfg(),
+            accounts,
+            [lease("L1", "acct0", "colab-a", expires_at=NOW + 600)],
+        )
+        creates = [a for a in p.actions if isinstance(a, rot.CreateLease)]
+        self.assertEqual(len(creates), 1)
+        self.assertNotIn(creates[0].account, {"acct0", "acct1", "acct2"})
+        for slug in ("acct1", "acct2"):
+            row = next(r for r in p.candidates if r["slug"] == slug)
+            self.assertFalse(row["ok"])
+            self.assertIn("退避", row["reason"])
+
     def test_budget_warning_thresholds(self):
         over_hours = acc(
             "a",
@@ -1706,12 +1732,31 @@ class StaggerPlanTest(unittest.TestCase):
         return [a for a in p.actions if isinstance(a, rot.CreateLease)]
 
     def test_young_active_delays_warm_creation(self):
-        # active 10min 前 READY，warm=null：不立刻成对创建，等满 30min。
+        # 达标（3/3）且 active 10min 前 READY、warm=null：不立刻成对创建，等满 30min。
+        # 低于 min_serving 时错峰不挡补位，由 test_stagger_released_below_min_serving 覆盖。
         p = rot.plan(
             NOW,
             self._cfg(),
             self._accounts(),
-            [lease("L1", "acct0", "colab-a", started=NOW - 600, expires_at=NOW + 6 * HOUR)],
+            [
+                lease("L1", "acct0", "colab-a", started=NOW - 600, expires_at=NOW + 6 * HOUR),
+                lease(
+                    "L2",
+                    "acct1",
+                    "colab-b",
+                    role=rot.ROLE_POOL,
+                    started=NOW - 600,
+                    expires_at=NOW + 6 * HOUR,
+                ),
+                lease(
+                    "L3",
+                    "acct2",
+                    "colab-c",
+                    role=rot.ROLE_POOL,
+                    started=NOW - 600,
+                    expires_at=NOW + 6 * HOUR,
+                ),
+            ],
         )
         self.assertEqual(self._creates(p), [])
         self.assertEqual(p.pool_state["top_up"], rot.ROLE_WARM)
@@ -1772,7 +1817,7 @@ class StaggerPlanTest(unittest.TestCase):
                 self.assertNotEqual(p.pool_state.get("top_up_blocked"), "stagger")
 
     def test_stagger_uses_newest_serving_lease_as_anchor(self):
-        # active 已老，但 pool 刚起 10min：新 warm 仍要与最新租约错开。
+        # 达标（3/3）：active 已老，但 pool 刚起 10min：新 warm 仍要与最新租约错开。
         p = rot.plan(
             NOW,
             self._cfg(),
@@ -1787,11 +1832,75 @@ class StaggerPlanTest(unittest.TestCase):
                     started=NOW - 600,
                     expires_at=NOW + 6 * HOUR,
                 ),
+                lease(
+                    "L3",
+                    "acct2",
+                    "colab-c",
+                    role=rot.ROLE_POOL,
+                    started=NOW - 7200,
+                    expires_at=NOW + 6 * HOUR,
+                ),
             ],
         )
         self.assertEqual(self._creates(p), [])
         self.assertEqual(p.pool_state["top_up_blocked"], "stagger")
         self.assertAlmostEqual(p.pool_state["stagger_wait_s"], 1200.0)
+
+    def test_stagger_released_below_min_serving(self):
+        # 现网 2026-12-21 14:50：serviceable 2/4（缺口 2）、warm 错峰等待 438s
+        # 仍挡补位 = 自我设限。低于 min_serving 必须先补缺口，错峰只在达标后生效。
+        p = rot.plan(
+            NOW,
+            self._cfg(),
+            self._accounts(8),  # N=8 → floor=4, cap=7
+            [
+                lease("L1", "acct0", "colab-a", started=NOW - 1362, expires_at=NOW + 6 * HOUR),
+                lease(
+                    "L2",
+                    "acct1",
+                    "colab-b",
+                    role=rot.ROLE_POOL,
+                    started=NOW - 1362,
+                    expires_at=NOW + 6 * HOUR,
+                ),
+            ],
+        )
+        self.assertEqual(p.pool_state["serviceable"], 2)
+        self.assertEqual(p.pool_state["min_serving"], 4)
+        self.assertEqual(p.pool_state["gap"], 2)
+        self.assertAlmostEqual(p.pool_state.get("stagger_wait_s"), 438.0)
+        self.assertNotEqual(p.pool_state.get("top_up_blocked"), "stagger")
+        self.assertEqual(p.pool_state.get("stagger_bypass"), "below_min_serving")
+        self.assertEqual([c.role for c in self._creates(p)], [rot.ROLE_WARM])
+        self.assertIn("错峰放行", p.reason)
+
+    def test_stagger_still_applies_at_min_serving(self):
+        # 4/4 达标：错峰照旧（相位优化）；只有低于下限才放行。
+        p = rot.plan(
+            NOW,
+            self._cfg(),
+            self._accounts(8),
+            [
+                lease("L1", "acct0", "colab-a", started=NOW - 1362, expires_at=NOW + 6 * HOUR),
+                *[
+                    lease(
+                        f"L{i}",
+                        f"acct{i - 1}",
+                        f"colab-{chr(ord('a') + i - 1)}",
+                        role=rot.ROLE_POOL,
+                        started=NOW - 1362,
+                        expires_at=NOW + 6 * HOUR,
+                    )
+                    for i in (2, 3, 4)
+                ],
+            ],
+        )
+        self.assertEqual(p.pool_state["serviceable"], 4)
+        self.assertEqual(p.pool_state["min_serving"], 4)
+        self.assertEqual(self._creates(p), [])
+        self.assertEqual(p.pool_state["top_up_blocked"], "stagger")
+        self.assertAlmostEqual(p.pool_state["stagger_wait_s"], 438.0)
+        self.assertNotIn("stagger_bypass", p.pool_state)
 
     def test_stagger_keeps_offset_after_failover(self):
         # active 死亡、30min 前创建的 warm 接管：新 warm 与接管者已错开，
