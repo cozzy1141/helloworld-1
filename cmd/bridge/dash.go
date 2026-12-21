@@ -46,6 +46,39 @@ func modelScopeCNLeasePath(explicit, legacy string) string {
 	return legacy
 }
 
+// dashCollectWiring is the dash flag subset that feeds the in-process
+// collect-dash loop. Keeping it in one place makes the flag -> Options wiring
+// directly testable instead of hiding it in a composite literal at the call
+// site.
+type dashCollectWiring struct {
+	DBPath            string
+	Socket            string
+	BackendsPath      string
+	LeasesPath        string
+	ColabLeasePath    string
+	KaggleLeasePath   string
+	ModelScopeCNLease string
+	ModelScopeLease   string
+	ModelScopeAILease string
+	SessionsPath      string
+	RelayStatusPath   string
+}
+
+func dashCollectOptions(w dashCollectWiring) dashcollect.Options {
+	return dashcollect.Options{
+		DBPath:                w.DBPath,
+		Socket:                w.Socket,
+		BackendsPath:          w.BackendsPath,
+		LeasesPath:            w.LeasesPath,
+		ColabLeasePath:        w.ColabLeasePath,
+		KaggleLeasePath:       w.KaggleLeasePath,
+		ModelScopeLeasePath:   modelScopeCNLeasePath(w.ModelScopeCNLease, w.ModelScopeLease),
+		ModelScopeAILeasePath: w.ModelScopeAILease,
+		SessionsPath:          w.SessionsPath,
+		RelayStatusPath:       w.RelayStatusPath,
+	}
+}
+
 // cmdDash 在控制面跑只读面板：聚合全部后端的容量与主机画像。
 //
 // 它与 serve 是两种东西：serve 在执行端提供能力，dash 在控制面只看不干。
@@ -297,17 +330,19 @@ func cmdDash(args []string) {
 	if *collectInterval > 0 {
 		// 宿主机手装的每分钟 collect cron 在 cron 重建时会丢；dash 常驻进程
 		// 自己按固定间隔采集，部署入口只要传 -collect-interval 60s 即可。
-		collectOpts := dashcollect.Options{
-			DBPath:              *bridgeDBFile,
-			Socket:              *bridgeDBSocket,
-			BackendsPath:        cfgPath,
-			LeasesPath:          *leasesFile,
-			ColabLeasePath:      *colabLease,
-			KaggleLeasePath:     *kaggleLease,
-			ModelScopeLeasePath: *modelScopeCNLease,
-			SessionsPath:        *eventsFile,
-			RelayStatusPath:     *relayStatus,
-		}
+		collectOpts := dashCollectOptions(dashCollectWiring{
+			DBPath:            *bridgeDBFile,
+			Socket:            *bridgeDBSocket,
+			BackendsPath:      cfgPath,
+			LeasesPath:        *leasesFile,
+			ColabLeasePath:    *colabLease,
+			KaggleLeasePath:   *kaggleLease,
+			ModelScopeCNLease: *modelScopeCNLease,
+			ModelScopeLease:   *modelScopeLease,
+			ModelScopeAILease: *modelScopeAILease,
+			SessionsPath:      *eventsFile,
+			RelayStatusPath:   *relayStatus,
+		})
 		go func() {
 			logger := log.New(os.Stderr, "dash-collect ", log.LstdFlags)
 			_ = dashcollect.RunWithTimeout(ctx, collectOpts, *collectInterval, *collectTimeout, logger.Printf)
