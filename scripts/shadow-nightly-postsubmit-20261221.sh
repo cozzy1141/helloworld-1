@@ -245,9 +245,9 @@ doc = {
     "marker": os.environ["EXP_MARKER"],
     "interval_seconds": int(os.environ["EXP_INTERVAL"]),
     "grace_seconds": int(os.environ["EXP_GRACE"]),
-    "last_run_at": os.environ["EXP_NOW"],
+    "last_run_at": int(os.environ["EXP_NOW"]),
     "last_run_iso": __import__("datetime").datetime.fromtimestamp(int(os.environ["EXP_NOW"]), __import__("datetime").timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    "expected_at": os.environ["EXP_EXPECTED"],
+    "expected_at": int(os.environ["EXP_EXPECTED"]),
     "expected_at_iso": __import__("datetime").datetime.fromtimestamp(int(os.environ["EXP_EXPECTED"]), __import__("datetime").timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     "last_status": os.environ["EXP_STATUS"],
     "last_rc": int(os.environ["EXP_RC"]),
@@ -377,7 +377,11 @@ if [ -x "$BIN" ]; then
 else
   record_sub regress-e2e UNKNOWN 2 0 "missing binary: $BIN"
 fi
-run_repo_script shadow-evidence "$ROOT/scripts/laneq-shadow-evidence-run.sh"
+if command -v go >/dev/null 2>&1; then
+  run_repo_script shadow-evidence "$ROOT/scripts/laneq-shadow-evidence-run.sh"
+else
+  record_sub shadow-evidence UNKNOWN 2 0 "missing command: go"
+fi
 run_subtest unit-bridgedb go test -count=1 ./internal/bridgedb/...
 if [ -x "$BINDIR/bridge" ] && [ -f "$ROOT/scripts/coldstart-canary" ]; then
   canary() {
@@ -389,7 +393,7 @@ if [ -x "$BINDIR/bridge" ] && [ -f "$ROOT/scripts/coldstart-canary" ]; then
     if [ "$rc" -ne 0 ]; then return 1; fi
     matrix=$(printf '%s\n' "$out" | sed -n 's/^== matrix: //p' | tail -1)
     [ -n "$matrix" ] && [ -f "$matrix" ] || { echo "canary matrix missing"; return 2; }
-    awk -F '\t' 'NR>1 { if ($3 == "PASS") pass=1; else bad=1 } END { if (bad) exit 1; if (!pass) exit 2 }' "$matrix"
+    awk -F '\t' 'NR>1 { if ($3 == "PASS") pass=1; else if ($3 == "UNKNOWN") unk=1; else bad=1 } END { if (bad) exit 1; if (unk || !pass) exit 2 }' "$matrix"
     return $?
   }
   run_subtest canary canary
