@@ -903,6 +903,11 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
           // would add one dead record per fresh visit. The first real turn (or
           // 新建任务) persists it durably through saveActiveSession.
           sessionStore.save(record);
+          // VERIFY42-NEW-01: the boot id is the only handle the next load has to
+          // this row. Without it, every refresh mints another unnamed session
+          // (and never runs the restore below), so the sidebar grows 1→2→3…
+          // Persisting it makes the next boot reopen this row instead.
+          sessionStore.writeActiveId(activeSessionId);
         }
         setSessions(sessionStore.list().length > 0 ? sessionStore.list() : snapshot.summaries);
         if (snapshot.corrupt.length > 0) {
