@@ -138,7 +138,7 @@ git push origin --delete fix/merge-bridge-batch-ew-20261221     -> - [deleted]  
 
 ## 8. Settlement
 
-- branch@head：`fix/merge-bridge-batch-ex-20261221@12d6f5d2dfb58bd5d0dc8ffb56239394e4da02b0`（本报告提交，已推送）。
+- branch@head：`fix/merge-bridge-batch-ex-20261221@本报告提交（远端 head 见推送输出）`（本报告提交，已推送）。
 - beta head：`15904f6dd4b81cd323fbf654aa35b9c9cbd5ee8b`（`b9643e2..15904f6`，已推送一次）。
 - merged sources：`fix/dash-relay-pool-measure-20261221`、`fix/merge-bridge-batch-ew-20261221`（已删除）。
 - 未触碰 `fix/spawn-probe-transient-main-20261221`（lane7361）与 7362 colab403。
