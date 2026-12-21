@@ -5,6 +5,20 @@
 # any non-shadow mode instead of treating a live-but-idle process as healthy.
 set -eu
 
+# A deliberately disabled owner is healthy-idle: the entrypoint stays alive
+# without ticking, so the healthcheck must not report zero rows as unhealthy.
+case "$(printf '%s' "${BRIDGE_RECONCILER_ENABLED:-1}" | tr '[:upper:]' '[:lower:]')" in
+  1|true|yes|on) ;;
+  0|false|no|off)
+    printf 'healthcheck-reconciler-owner: disabled via BRIDGE_RECONCILER_ENABLED\n'
+    exit 0
+    ;;
+  *)
+    printf 'healthcheck-reconciler-owner: invalid BRIDGE_RECONCILER_ENABLED\n' >&2
+    exit 1
+    ;;
+esac
+
 bin="${BRIDGE_BIN:-/usr/local/bin/bridge}"
 db="${BRIDGE_DB:-/home/bridge/.local/state/bridge/bridge.db}"
 max_age="${BRIDGE_RECONCILER_HEALTH_MAX_AGE:-3m}"

@@ -26,6 +26,7 @@ from pathlib import Path
 from .common import (
     ChainError,
     Checks,
+    DEFAULT_CREATE_MISSING,
     DEFAULT_SWITCH_ORDER,
     SERVICE_CONTAINERS,
     default_state_dir,
@@ -154,6 +155,14 @@ def service_probe(
             check=False,
         )
         return proc.returncode == 0, f"lease files exit={proc.returncode}"
+    if service == "reconciler-owner":
+        name = SERVICE_CONTAINERS["reconciler-owner"]
+        proc = run_cmd(
+            [docker, "exec", name, "/usr/local/bin/healthcheck-reconciler-owner"],
+            check=False,
+        )
+        out = ((proc.stdout or "") + (proc.stderr or "")).strip()
+        return proc.returncode == 0, tail(out, 400) or f"healthcheck exit {proc.returncode}"
     return True, "no dedicated probe; health status checked"
 
 
@@ -355,9 +364,11 @@ def run_switch(args) -> int:
                 checks.add(f"{service}:known", False, "not in SERVICE_CONTAINERS", fatal=False)
                 continue
             snap = (snapshot.get("containers") or {}).get(container) or {}
-            if not snap.get("exists") and not args.include_missing:
+            if not snap.get("exists") and not args.include_missing and service not in DEFAULT_CREATE_MISSING:
                 checks.add(f"{service}:skipped", True, "container absent; --include-missing to create", fatal=False)
                 continue
+            if not snap.get("exists") and service in DEFAULT_CREATE_MISSING:
+                checks.add(f"{service}:auto-create", True, "required default service absent; creating", fatal=False)
             run_cmd(base + ["up", "-d", "--no-deps", "--force-recreate", service], env=image_env)
             switched.append(service)
             status = wait_health(docker, container, timeout=args.health_timeout)
