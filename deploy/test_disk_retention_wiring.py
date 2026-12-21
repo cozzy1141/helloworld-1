@@ -33,7 +33,7 @@ def service_argv():
     for line in SERVICE.read_text(encoding="utf-8").splitlines():
         if line.startswith("ExecStart="):
             cmd = line.split("=", 1)[1]
-            return shlex.split(cmd.replace("%h", str(ROOT.parent)))
+            return shlex.split(cmd.replace("%h/bridge", str(ROOT)))
     raise AssertionError("no ExecStart in %s" % SERVICE)
 
 
