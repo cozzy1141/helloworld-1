@@ -32,22 +32,24 @@ export type HostCapabilityStatus = "available" | "degraded" | "unsupported";
 export type HostHealthStatus = "ready" | "busy" | "degraded" | "unsupported";
 
 /** Closed reason-code enum shared by health snapshots and typed errors. */
-export type HostBridgeReasonCode =
-  | "NONE"
-  | "PROBE_IN_FLIGHT"
-  | "PROBE_NOT_RUN"
-  | "CAPABILITY_UNSUPPORTED"
-  | "ALL_CAPABILITIES_UNAVAILABLE"
-  | "CAPABILITY_DEGRADED"
-  | "HOST_PROBE_FAILED"
-  | "HOST_VERSION_MISMATCH"
-  | "HOST_ORIGIN_BLOCKED"
-  | "HOST_BUSY"
-  | "HOST_CALL_FAILED"
-  | "HOST_CANCELLED"
-  | "HOST_TIMEOUT"
-  | "RUNTIME_NOT_AVAILABLE"
-  | "SERVER_EXEC_OUT_OF_SCOPE";
+export const HOST_BRIDGE_REASON_CODES = [
+  "NONE",
+  "PROBE_IN_FLIGHT",
+  "PROBE_NOT_RUN",
+  "CAPABILITY_UNSUPPORTED",
+  "ALL_CAPABILITIES_UNAVAILABLE",
+  "CAPABILITY_DEGRADED",
+  "HOST_PROBE_FAILED",
+  "HOST_VERSION_MISMATCH",
+  "HOST_ORIGIN_BLOCKED",
+  "HOST_BUSY",
+  "HOST_CALL_FAILED",
+  "HOST_CANCELLED",
+  "HOST_TIMEOUT",
+  "RUNTIME_NOT_AVAILABLE",
+  "SERVER_EXEC_OUT_OF_SCOPE",
+] as const;
+export type HostBridgeReasonCode = (typeof HOST_BRIDGE_REASON_CODES)[number];
 
 export interface HostCapabilityHealth {
   status: HostCapabilityStatus;
