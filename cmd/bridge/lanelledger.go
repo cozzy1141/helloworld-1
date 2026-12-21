@@ -72,6 +72,7 @@ func cmdLaneLedger(args []string) {
 	noEval := fs.Bool("no-eval", false, "scan: 跳过自动评估")
 	interval := fs.Duration("interval", 0, "scan: 周期秒数（0=只跑一次；>0 周期运行直到信号）")
 	maxTicks := fs.Int("max-ticks", 0, "scan: 周期运行最多 tick 数（0=不限）")
+	watchLanes := fs.Bool("watch", false, "reconcile-lanes: 按 -interval 周期运行（默认 60s）直到信号")
 	legacyDB := fs.String("legacy-db", lanequeue.DefaultPath(), "sync-queue: legacy lanequeue SQLite（只读，缺失忽略）")
 	skipUnified := fs.Bool("skip-unified-queue", false, "sync-queue: 不镜像统一 DB lane_queue")
 	codegDB := fs.String("codeg-db", lanelledger.DefaultCodegDBPath(), "backfill: codeg DB（只读）")
@@ -378,19 +379,18 @@ func cmdLaneLedger(args []string) {
 	case "reconcile-lanes", "lanes-reconcile":
 		l := open(true)
 		defer l.Close()
-		res, err := l.ReconcileLanes(ctx, lanelledger.ReconcileOptions{
+		opts := lanelledger.ReconcileOptions{
 			TranscriptRoot: *transcriptRoot, InboxRoot: *inboxRoot,
 			LegacyQueueDB: *legacyDB, StallAfter: *stallAfter, ZombieAfter: *zombieAfter,
 			SpawnAfter: *spawnAfter, MergeAfter: *mergeAfter, MergeP0After: *mergeP0After,
 			VerifyRemote: *verifyRemote, DisableSettle: *noSettle, DisableEvaluate: *noEval,
 			GitTimeout: *gitTimeout,
-		})
-		if err != nil {
-			fail(err)
 		}
-		if *jsonOut {
-			ledgerPrintJSON(res)
-		} else {
+		printReconcile := func(res lanelledger.LaneReconcileResult) {
+			if *jsonOut {
+				ledgerPrintJSON(res)
+				return
+			}
 			fmt.Printf("reconcile-lanes: rows=%d queue=%d legacy=%d errors=%d\n", len(res.Rows), res.Queue.Scanned, res.LegacyQueue.Scanned, len(res.Errors))
 			for k, v := range res.Counts {
 				if strings.HasPrefix(k, "class.") || k == "running_live" || k == "abnormal" || k == "overdue" || k == "candidate_strict_growth" {
@@ -401,6 +401,21 @@ func cmdLaneLedger(args []string) {
 				fmt.Printf("  source %-18s available=%-5v rows=%-5d %s\n", src.Name, src.Available, src.Rows, src.Reason)
 			}
 		}
+		if *watchLanes {
+			i := *interval
+			if i <= 0 {
+				i = lanelledger.DefaultReconcileInterval
+			}
+			for res := range l.WatchReconcile(ctx, i, opts) {
+				printReconcile(res)
+			}
+			return
+		}
+		res, err := l.ReconcileLanes(ctx, opts)
+		if err != nil {
+			fail(err)
+		}
+		printReconcile(res)
 	case "export", "export-md":
 		l := open(false)
 		defer l.Close()
@@ -494,7 +509,7 @@ sync-queue [-legacy-db PATH] [-skip-unified-queue] [-json]
 backfill [-codeg-db PATH] [-since 168h] [-transcript-root DIR] [-inbox-root DIR]
          [-skip-inbox] [-json]              近 7 天 codeg DB + 转录 + inbox 幂等回填并评估
 reconcile [-plan FILE] [-json]              未派队列与 PLAN 对账（缺失 PLAN 为空态）
-reconcile-lanes [-json] [-no-settle] [-verify-remote]  单写者对账 lanes（queue/dispatch/tasks/codeg/转录）
+reconcile-lanes [-json] [-no-settle] [-verify-remote] [-watch -interval 60s]  单写者对账 lanes（queue/dispatch/tasks/codeg/转录）
 export [-view running|abnormal|all] [-out FILE]  LANE-LEDGER markdown 导出
 
 默认 DB: `+bridgedb.DefaultPath()+`
