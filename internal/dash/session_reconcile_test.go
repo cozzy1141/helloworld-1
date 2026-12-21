@@ -668,12 +668,14 @@ func TestSessionReconciliationRelayByPool(t *testing.T) {
 			{ID: "18881", Agents: 2, Members: []string{"colab-a", "colab-b"}},
 			{ID: "18882", Agents: 2, Members: []string{"kaggle-a", "ms-cn-a"}},
 			{ID: "18883", Agents: 0, Members: []string{"ms-ai-a"}},
+			{ID: "18884", Agents: 3, Members: []string{"colab-c", "mystery-x"}},
+			{ID: "18885", Agents: 1, Members: []string{"local-a"}},
 		},
 	}
 	rc := buildSessionReconciliation(nil, "", relay, nil, now.Unix())
 	src := reconcileSourceByKey(rc.Sources, "relay_agents")
-	if src.Status != DataSourceStatusOK || src.Count == nil || *src.Count != 4 {
-		t.Fatalf("relay source=%+v want ok count=4", src)
+	if src.Status != DataSourceStatusOK || src.Count == nil || *src.Count != 8 {
+		t.Fatalf("relay source=%+v want ok count=8", src)
 	}
 	if src.ByPool == nil {
 		t.Fatal("relay source must carry by_pool")
@@ -687,8 +689,11 @@ func TestSessionReconciliationRelayByPool(t *testing.T) {
 	if got, ok := src.ByPool["modelscope"]; !ok || got != 0 {
 		t.Fatalf("observed zero modelscope must be present as 0, got %v", src.ByPool)
 	}
-	if !strings.Contains(src.Detail, "unattributed=2") {
-		t.Fatalf("detail must expose unattributed agents: %q", src.Detail)
+	if got := src.ByPool[OverviewPoolLocal]; got != 1 {
+		t.Fatalf("local by_pool=%d want 1 (%v)", got, src.ByPool)
+	}
+	if !strings.Contains(src.Detail, "unattributed=5") {
+		t.Fatalf("detail must expose unattributed agents (cross-pool and unknown members): %q", src.Detail)
 	}
 
 	// No relay groups -> no per-pool map at all; missing is not zero.

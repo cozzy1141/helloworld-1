@@ -193,7 +193,9 @@ print("reconcile_age_s=" + json.dumps(r.get("age_s")))
 assert reg["count"] == sum(reg["by_pool"].values()), reg
 assert set(reg["by_pool"]) == {"colab", "device", "kaggle", "local"}, reg["by_pool"]
 assert relay["count"] == 4 and 118 <= relay["age_s"] <= 122 and relay["stale"] is True, relay
-assert "by_pool" not in relay, f"relay source is a total, not per-pool: {relay}"
+# 7322 added by_pool to the relay source; it must still reconcile to the total.
+assert relay["by_pool"] == {"colab": 2, "kaggle": 2}, relay
+assert sum(relay["by_pool"].values()) == relay["count"], relay
 assert r["age_s"] == relay["age_s"], f"aggregate age must be the oldest source, not 0: {r.get('age_s')}"
 print("PASS: per-pool supply values carry freshness; missing relay pool omitted; reconcile age=oldest source")
 PY

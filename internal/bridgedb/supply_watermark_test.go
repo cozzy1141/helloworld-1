@@ -135,6 +135,42 @@ func TestSupplyRelayFreshnessFromImportedGroupUpdatedAt(t *testing.T) {
 	}
 }
 
+func TestSupplyRelayObservedIsPerPool(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, Options{Path: filepath.Join(t.TempDir(), "bridge.db"), NoRegister: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	base := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC).UnixMilli()
+	meta := `{"port":18881,"enabled":true,"agents":1,"members":["colab-a"],"backends":["colab-a"]}`
+	group := RelayGroup{Name: "18881", Listen: "127.0.0.1:18881", Enabled: true,
+		ControlState: "active", UpdatedAt: base, MetadataJSON: meta}
+	if err := st.SyncRelayGroups(ctx, []RelayGroup{group}, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RecordSupplyWatermark(ctx, SupplyWatermarkInput{ObservedAtMS: base + 1000}); err != nil {
+		t.Fatal(err)
+	}
+	sum, err := st.SupplySummary(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := supplyPoolByName(sum, SupplyPoolColab); p == nil || !p.RelayObserved || p.RelayAgents != 1 {
+		t.Fatalf("colab is covered by relay and must be observed: %+v", p)
+	}
+	for _, pool := range []string{SupplyPoolKaggle, SupplyPoolResident} {
+		p := supplyPoolByName(sum, pool)
+		if p == nil {
+			t.Fatalf("%s row missing: %+v", pool, sum.Pools)
+		}
+		if p.RelayObserved {
+			t.Fatalf("%s was not covered by relay and must not publish relay_observed: %+v", pool, p)
+		}
+	}
+}
+
 func supplyPoolByName(sum SupplySummary, name string) *SupplyPoolSummary {
 	for i := range sum.Pools {
 		if sum.Pools[i].Pool == name {

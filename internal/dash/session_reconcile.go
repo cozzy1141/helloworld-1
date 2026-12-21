@@ -676,7 +676,15 @@ func buildCheck(key string, left, right ReconcileSource, kind string) ReconcileC
 // pools. Names that do not identify a pool stay empty: they are reported as
 // unattributed, never folded into a synthetic pool.
 func relayPoolKey(backend string) string {
-	return leasePoolKind(sourceForBackend(backend))
+	if pool := leasePoolKind(sourceForBackend(backend)); pool != "" {
+		return pool
+	}
+	b := strings.ToLower(strings.TrimSpace(backend))
+	switch {
+	case strings.HasPrefix(b, "local"), strings.HasPrefix(b, "resident"):
+		return OverviewPoolLocal
+	}
+	return ""
 }
 
 // relayAgentsByPool attributes each relay group's live agent count only when
@@ -688,6 +696,7 @@ func relayAgentsByPool(groups []RelayGroup) (byPool map[string]int64, unattribut
 	for _, g := range groups {
 		pools := map[string]bool{}
 		seen := map[string]bool{}
+		unknown := false
 		for _, names := range [][]string{g.Members, g.Backends} {
 			for _, name := range names {
 				name = strings.TrimSpace(name)
@@ -697,11 +706,13 @@ func relayAgentsByPool(groups []RelayGroup) (byPool map[string]int64, unattribut
 				seen[name] = true
 				if pool := relayPoolKey(name); pool != "" {
 					pools[pool] = true
+				} else {
+					unknown = true
 				}
 			}
 		}
-		switch len(pools) {
-		case 1:
+		switch {
+		case len(pools) == 1 && !unknown:
 			for pool := range pools {
 				if byPool == nil {
 					byPool = map[string]int64{}
