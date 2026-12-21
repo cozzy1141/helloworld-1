@@ -1,75 +1,42 @@
 /**
  * Catalog capability snapshot (OA-P1-14C, first slice).
  *
- * Capability ids, statuses and reason codes are copied verbatim from the
- * OA-P0-57A host bridge (`src/execution/host-bridge.ts` on branch
- * `oa-host-bridge-57a-20261130`). That branch is intentionally not merged here,
- * so this module keeps the same closed vocabulary by value and never invents
- * new names. It is detection/diff/persistence only: no writes, no rollback,
- * no secrets, no server.
+ * Capability ids, contract version and reason codes come from the single
+ * source of truth, the pure OA-P0-57A host bridge contract
+ * (`src/execution/host-bridge.ts`). This module never invents new names. It is
+ * detection/diff/persistence only: no writes, no rollback, no secrets, no
+ * server.
  *
- * Pure TS module: no runtime imports; clock and storage are injectable.
+ * Pure TS module: imports only the dependency-free host-bridge contract;
+ * clock and storage are injectable.
  */
+
+import {
+  HOST_BRIDGE_CONTRACT_VERSION,
+  HOST_BRIDGE_REASON_CODES,
+  HOST_CAPABILITIES,
+  type HostBridgeReasonCode,
+  type HostCapability,
+} from "./host-bridge.ts";
 
 /** Snapshot format version. A capability-set change requires a bump. */
 export const SNAPSHOT_SCHEMA_VERSION = "oa-capability-snapshot/1" as const;
-/** Mirrors HOST_BRIDGE_CONTRACT_VERSION from OA-P0-57A. */
-export const HOST_BRIDGE_CONTRACT_VERSION = "oa-host-bridge/1" as const;
 /** Canonical localStorage key for the most recent snapshot. */
 export const SNAPSHOT_STORAGE_KEY = "oa.capability-snapshot.14c.v1" as const;
 
-/** Closed capability set, identical to HOST_CAPABILITIES in the host bridge. */
-export const HOST_CAPABILITIES = [
-  "webcontainer.node",
-  "pyodide.python",
-  "codemode.js",
-  "vfs.opfs",
-  "worker.proxy",
-  "native.process",
-] as const;
-export type HostCapability = (typeof HOST_CAPABILITIES)[number];
+// Re-exported for existing snapshot consumers; both are owned by host-bridge.
+export { HOST_BRIDGE_CONTRACT_VERSION, HOST_CAPABILITIES };
+export type { HostCapability };
 
 /** Where the capability is captured; worker is proxy-only, never execution. */
 export type SnapshotSource = "host" | "browser" | "worker";
 export type CapabilityStatus = "available" | "degraded" | "unsupported";
 
-/** Closed reason-code enum, identical to HostBridgeReasonCode in OA-P0-57A. */
-export type SnapshotReasonCode =
-  | "NONE"
-  | "PROBE_IN_FLIGHT"
-  | "PROBE_NOT_RUN"
-  | "CAPABILITY_UNSUPPORTED"
-  | "ALL_CAPABILITIES_UNAVAILABLE"
-  | "CAPABILITY_DEGRADED"
-  | "HOST_PROBE_FAILED"
-  | "HOST_VERSION_MISMATCH"
-  | "HOST_ORIGIN_BLOCKED"
-  | "HOST_BUSY"
-  | "HOST_CALL_FAILED"
-  | "HOST_CANCELLED"
-  | "HOST_TIMEOUT"
-  | "RUNTIME_NOT_AVAILABLE"
-  | "SERVER_EXEC_OUT_OF_SCOPE";
+/** Closed reason-code enum, owned by the host-bridge contract. */
+export type SnapshotReasonCode = HostBridgeReasonCode;
 
 const STATUSES: readonly CapabilityStatus[] = ["available", "degraded", "unsupported"];
 const SOURCES: readonly SnapshotSource[] = ["host", "browser", "worker"];
-const REASON_CODES: readonly SnapshotReasonCode[] = [
-  "NONE",
-  "PROBE_IN_FLIGHT",
-  "PROBE_NOT_RUN",
-  "CAPABILITY_UNSUPPORTED",
-  "ALL_CAPABILITIES_UNAVAILABLE",
-  "CAPABILITY_DEGRADED",
-  "HOST_PROBE_FAILED",
-  "HOST_VERSION_MISMATCH",
-  "HOST_ORIGIN_BLOCKED",
-  "HOST_BUSY",
-  "HOST_CALL_FAILED",
-  "HOST_CANCELLED",
-  "HOST_TIMEOUT",
-  "RUNTIME_NOT_AVAILABLE",
-  "SERVER_EXEC_OUT_OF_SCOPE",
-];
 
 /** Ownership of each capability, per the host-bridge contract. */
 export const CAPABILITY_SOURCES: Readonly<Record<HostCapability, SnapshotSource>> = {
@@ -132,7 +99,7 @@ function isSource(value: unknown): value is SnapshotSource {
 }
 
 function isReasonCode(value: unknown): value is SnapshotReasonCode {
-  return typeof value === "string" && (REASON_CODES as readonly string[]).includes(value);
+  return typeof value === "string" && (HOST_BRIDGE_REASON_CODES as readonly string[]).includes(value);
 }
 
 function reasonForMissing(capability: HostCapability): SnapshotReasonCode {
