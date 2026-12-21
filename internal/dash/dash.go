@@ -1365,6 +1365,8 @@ func (c *Collector) Handler(authSpec string) http.Handler {
 		case strings.HasSuffix(p, "/api/lane-ledger") || strings.HasSuffix(p, "/api/lane-ledger/snapshot") ||
 			strings.HasSuffix(p, "/api/lane-ledger/lanes") || strings.Contains(p, "/api/lane-ledger/lanes/") ||
 			strings.HasSuffix(p, "/api/lane-ledger/evaluations") || strings.HasSuffix(p, "/api/lane-ledger/evals") ||
+			strings.HasSuffix(p, "/api/lane-ledger/events") ||
+			strings.HasSuffix(p, "/api/lane-ledger/export.md") || strings.HasSuffix(p, "/api/lane-ledger/export") ||
 			strings.HasSuffix(p, "/api/lane-ledger/lane"):
 			c.handleLaneLedger(w, r)
 		case strings.HasSuffix(p, "/api/state"):

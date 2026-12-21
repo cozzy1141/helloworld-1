@@ -189,6 +189,8 @@ func (l *Ledger) ReconcileLanes(ctx context.Context, opts ReconcileOptions) (Lan
 				res.Errors = append(res.Errors, "legacy queue: "+serr.Error())
 			}
 			addSource(SourceStatus{Name: "lane_queue_legacy", Path: opts.LegacyQueueDB, Available: true, Rows: len(entries), Reason: "deprecated read-only compatibility; migrate tickets into lane_queue"})
+		} else if _, statErr := os.Stat(opts.LegacyQueueDB); statErr != nil {
+			addSource(SourceStatus{Name: "lane_queue_legacy", Path: opts.LegacyQueueDB, Available: false, Reason: "missing; deprecated read-only compatibility (bridge.db is the truth)"})
 		} else {
 			addSource(SourceStatus{Name: "lane_queue_legacy", Path: opts.LegacyQueueDB, Available: true, Rows: 0, Reason: "deprecated read-only compatibility; empty"})
 		}
@@ -481,7 +483,7 @@ func (l *Ledger) reconcileLane(ctx context.Context, lane Lane, index map[string]
 	if lane.HeartbeatLive && prevBytes < size {
 		prevBytes = size - 1 // Scan already consumed the growth; keep the live evidence
 	}
-	class, reason, wantState, failure := classifyLaneWithPrev(lane, tail, tailOK, prevBytes, size, stopped, nowMS, opts)
+	class, reason, wantState, failure := classifyLaneWithPrev(lane, tail, tailOK, trPath != "", prevBytes, size, stopped, nowMS, opts)
 	row.Class, row.Reason = class, reason
 	if failure != "" {
 		row.State = firstNonEmpty(wantState, row.State)
@@ -517,10 +519,10 @@ func (l *Ledger) reconcileLane(ctx context.Context, lane Lane, index map[string]
 }
 
 func classifyLane(l Lane, tail lanequeue.TailEvidence, tailOK bool, size, stopped int64, nowMS int64, opts ReconcileOptions) (class, reason, wantState, failure string) {
-	return classifyLaneWithPrev(l, tail, tailOK, l.HeartbeatBytes, size, stopped, nowMS, opts)
+	return classifyLaneWithPrev(l, tail, tailOK, strings.TrimSpace(l.TranscriptPath) != "", l.HeartbeatBytes, size, stopped, nowMS, opts)
 }
 
-func classifyLaneWithPrev(l Lane, tail lanequeue.TailEvidence, tailOK bool, prevBytes, size, stopped int64, nowMS int64, opts ReconcileOptions) (class, reason, wantState, failure string) {
+func classifyLaneWithPrev(l Lane, tail lanequeue.TailEvidence, tailOK, hasTranscript bool, prevBytes, size, stopped int64, nowMS int64, opts ReconcileOptions) (class, reason, wantState, failure string) {
 	state := CanonicalState(l.State)
 	terminal := isTerminalLaneState(state)
 	age := nowMS - firstNonZero(l.DispatchedAt, l.QueuedAt, l.CreatedAt)
@@ -530,7 +532,7 @@ func classifyLaneWithPrev(l Lane, tail lanequeue.TailEvidence, tailOK bool, prev
 	if size > prevBytes && size > 0 {
 		return "live", fmt.Sprintf("transcript bytes %d->%d (growth overrides DB status)", prevBytes, size), StateRunning, ""
 	}
-	if !terminal && strings.TrimSpace(l.ExternalID) == "" && size == 0 &&
+	if !terminal && !hasTranscript && strings.TrimSpace(l.ExternalID) == "" && size == 0 &&
 		(state == StateQueued || state == StateDispatching) && age >= opts.SpawnAfter.Milliseconds() {
 		return "no_external", fmt.Sprintf("no external id/transcript after %s", opts.SpawnAfter), StateAbandoned, "no_external"
 	}
