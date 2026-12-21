@@ -1,6 +1,6 @@
 # 控制面胶水层：Docker Compose 设计
 
-一句话：**codeg 留在宿主 systemd，9 个胶水 service 进一个 Compose 栈，一行命令部署。**
+一句话：**codeg 留在宿主 systemd，10 个常驻胶水 service（另 3 个 profile 服务）进一个 Compose 栈，一行命令部署。**
 
 ## 现在是什么
 
@@ -14,7 +14,7 @@ executor-link 承担，不再复活旧转发。relay 和 dash 已经在 Docker �
 ## Compose 里有什么
 
 文件：`deploy/docker/compose.control.yml`，镜像 `bridge-control:local`（Dockerfile
-新增 `control` target），9 个 service 只换 command/entrypoint：
+新增 `control` target），10 个常驻 service + 3 个 profile 服务只换 command/entrypoint：
 
 | service | 跑什么 | 端口 | 特殊点 |
 |---|---|---|---|
@@ -28,6 +28,7 @@ executor-link 承担，不再复活旧转发。relay 和 dash 已经在 Docker �
 | executor-link | `bridge executor-link run` | — | 配置驱动 tunnel/path-mirror；无目标空转健康，单目标隔离；见 `deploy/executor-link.example.yaml` |
 | a2a-server | `a2a-server`（A2A v1.0） | 18993 | 强制 bearer 文件 + 镜像内 ACP adapter；见下节 |
 | laneq-owner（profile `laneq`） | `entrypoint-laneq-owner.sh`：`bridge laneq sink`（shadow）+ `bridge laneq serve` | 127.0.0.1:8791 / 127.0.0.1:8790 | 默认不启动；需宿主 0600 `/home/collin/.config/bridge/laneq.env`（`BRIDGE_LANE_DISPATCH_TOKEN`）；loopback-only、默认 shadow，real 需 `BRIDGE_LANE_ALLOW_REAL=1` + `CODEG_TOKEN`；见 `scripts/laneq-deploy-owner-smoke.sh` |
+| reconciler-owner（常驻默认） | `entrypoint-reconciler-owner.sh`：`bridge reconciler-owner serve`（默认 60s shadow tick，单写者） | — | 随默认 `up -d` 启动；写 `bridge.db` 的 `lanes`/`lane_events`/`dynconc_*`，只观测不派发；state rw + codeg 只读挂载；healthcheck 校验 `status` fresh 且四表非空；见 `scripts/reconciler-owner-coldstart-smoke.sh` |
 
 共同点：`network_mode: host`（沿用原端口，外部零改动）、`restart: unless-stopped`、
 `user: "1000:1000"`（与宿主 volume 属主一致）、`read_only: true`、
@@ -73,6 +74,26 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18993/.well-known/agen
 curl -fsS -H "Authorization: Bearer $(cat ~/.local/state/bridge/a2a/bearer-token)" \
   http://127.0.0.1:18993/.well-known/agent-card.json         # 200 + bridge-bearer
 ```
+
+## reconciler-owner 默认常驻（shadow 单写者）
+
+`reconciler-owner` 没有 profile，默认 `up -d` 就会启动。它不派发、不改 codeg
+设置，只做 lane 对账和 dynconc shadow tick，并写入统一 DB 的五张表：
+`lanes`、`lane_events`、`dynconc_ticks`、`dynconc_state`、`dynconc_metrics`。
+状态自检：
+
+```bash
+sudo docker compose -f deploy/docker/compose.control.yml --env-file deploy/docker/control.env \
+  exec -T reconciler-owner /usr/local/bin/healthcheck-reconciler-owner
+sudo docker compose -f deploy/docker/compose.control.yml --env-file deploy/docker/control.env \
+  exec -T reconciler-owner /usr/local/bin/bridge reconciler-owner status \
+    -db /home/bridge/.local/state/bridge/bridge.db -max-age 3m
+```
+
+宿主 systemd 等价单元是 `deploy/systemd/bridge-reconciler-owner.service`（不要与
+compose 同时启用，二者都靠 SQLite writer lock 保证单写者）。临时停用可
+`docker compose ... stop reconciler-owner`；持久回滚可移除该 service 或停用
+systemd unit，已落库的只读观测行保留供审计。
 
 ## laneq-owner canary 启用/回滚（profile `laneq`）
 
@@ -204,9 +225,11 @@ chmod 600 deploy/docker/control.env
 bash deploy/docker/run-control-compose.sh
 ```
 
-它会先打 `bridge sched leases` 让你看一眼当前会话，停掉旧拉起源，注释掉
+它会先打 `bridge sched leases` 让你看一眼当前会话，停掉旧拉起源（含宿主
+`bridge-reconciler-owner.service`，避免和 compose 默认单写者双跑），注释掉
 4 条 bridge keepalive cron（colab-lab 的 harness 不动），构建镜像，`up -d`，
-最后自检 9 个端口 + 两个 health 端点。relay 服务在 compose 中固定
+最后自检 9 个端口 + 两个 health 端点，并用 `healthcheck-reconciler-owner` 确认
+默认常驻 owner 已跑出新鲜 shadow tick；失败直接退出，不宣称部署完成。relay 服务在 compose 中固定
 `user: "1000:1000"`（读宿主 0700 executors 策略目录）；若策略目录不可读，
 入口会直接失败退出且 healthcheck 报不健康，不会静默降级为单后端。
 

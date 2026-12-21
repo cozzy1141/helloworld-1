@@ -72,6 +72,10 @@ log "=== 0. 当前会话（切之前先看一眼）==="
 log "=== 1. 停旧的 systemd / 容器 / 宿主进程 ==="
 $SUDO systemctl stop bridge-relay 2>/dev/null || true
 $SUDO systemctl disable bridge-relay 2>/dev/null || true
+# reconciler-owner 随 compose 默认常驻；停掉宿主同名 unit，避免两个单写者
+# 抢 SQLite writer lock / 重复 tick。
+$SUDO systemctl stop bridge-reconciler-owner.service 2>/dev/null || true
+$SUDO systemctl disable bridge-reconciler-owner.service 2>/dev/null || true
 systemctl --user stop bridge-dash 2>/dev/null || true
 systemctl --user disable bridge-dash 2>/dev/null || true
 for c in bridge-relay bridge-dash bridge-colab-relay; do
@@ -134,6 +138,15 @@ curl -fsS http://127.0.0.1:18881/v1/health >/dev/null 2>&1 && log "  relay 18881
 if [ "${#LANEQ_COMPOSE_ARGS[@]}" -gt 0 ]; then
   curl -fsS http://127.0.0.1:8790/healthz >/dev/null 2>&1 && log "  laneq serve 8790 /healthz OK" || log "  laneq serve 8790 /healthz FAIL"
   curl -fsS http://127.0.0.1:8791/healthz >/dev/null 2>&1 && log "  laneq sink 8791 /healthz OK" || log "  laneq sink 8791 /healthz FAIL"
+fi
+# reconciler-owner 必须已经跑出新鲜 shadow tick 并写入 five-table rows；
+# 否则不能宣称默认部署完成。
+if $SUDO docker compose -f deploy/docker/compose.control.yml --env-file "$ENV_FILE" \
+    exec -T reconciler-owner /usr/local/bin/healthcheck-reconciler-owner; then
+  log "  reconciler-owner fresh shadow tick + rows OK"
+else
+  log "ERROR: reconciler-owner health/tick check failed; refusing to claim deploy complete"
+  exit 1
 fi
 log "=== 5. mcp-relay override 固化校验（失败即整脚本失败）==="
 $SUDO python3 deploy/check_mcp_relay_override.py --live || {

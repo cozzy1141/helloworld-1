@@ -32,6 +32,7 @@ _CONTROL_LIMITS = {
     "cred-lease": "BRIDGE_CRED_LEASE_MEM_LIMIT:-0",
     "executor-link": "BRIDGE_EXECUTOR_LINK_MEM_LIMIT:-0",
     "laneq-owner": "BRIDGE_LANE_OWNER_MEM_LIMIT:-0",
+    "reconciler-owner": "BRIDGE_RECONCILER_MEM_LIMIT:-0",
 }
 
 
@@ -92,6 +93,7 @@ class SystemdLimitsTest(unittest.TestCase):
     def test_units_have_no_self_imposed_memory_caps(self):
         for name in ("bridge-relay.service", "bridge-dash.service",
                      "bridge-laneq-sink.service", "bridge-laneq-owner.service",
+                     "bridge-reconciler-owner.service",
                      "bridge-runner-connect.service"):
             unit = (_REPO / "deploy/systemd" / name).read_text(encoding="utf-8")
             self.assertIn("MemoryAccounting=yes", unit, name)
@@ -104,7 +106,8 @@ class SystemdLimitsTest(unittest.TestCase):
         for rel in ("deploy/systemd/bridge-relay.service",
                     "deploy/systemd/bridge-dash.service",
                     "deploy/systemd/bridge-laneq-sink.service",
-                    "deploy/systemd/bridge-laneq-owner.service"):
+                    "deploy/systemd/bridge-laneq-owner.service",
+                    "deploy/systemd/bridge-reconciler-owner.service"):
             text = (_REPO / rel).read_text(encoding="utf-8")
             text = re.sub(r"(?m)^ExecStart=.*$", "ExecStart=/bin/true", text)
             with tempfile.TemporaryDirectory(prefix="unit-mem-") as tmp:
