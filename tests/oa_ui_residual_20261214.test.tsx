@@ -105,6 +105,48 @@ test("disabled composer states the real blocker; 「去配置」 lands on the ke
   }
 });
 
+test("「去配置」 lands on the gateway field when only the gateway is missing", async () => {
+  const dom = installDom();
+  const react = await import("react");
+  const client = (await import("react-dom/client")) as any;
+  const { Wave3App, createWave3Services } = await import("../src/app/wave3-app.tsx");
+  const services = await createWave3Services();
+  const root = client.createRoot(dom.win.document.getElementById("root"));
+  try {
+    await react.act(async () => {
+      root.render(react.createElement(Wave3App, { services }));
+      await tick(80);
+    });
+
+    const key = dom.win.document.querySelector('[data-testid="api-key"]') as HTMLInputElement;
+    const gateway = dom.win.document.querySelector('[data-testid="gateway-base"]') as HTMLInputElement;
+    assert.ok(key && gateway, "gateway + key fields must be in the settings panel");
+    // Only the gateway is missing: keep a key so the reason row names the gateway.
+    const setValue = Object.getOwnPropertyDescriptor(dom.win.HTMLInputElement.prototype, "value")?.set;
+    await react.act(async () => {
+      setValue?.call(key, "sk-local-test");
+      key.dispatchEvent(new dom.win.Event("input", { bubbles: true }));
+      await tick(60);
+    });
+
+    const reason = dom.win.document.querySelector('[data-testid="send-disabled-reason"]');
+    assert.match(String(reason?.textContent), /未配置网关地址/, "the row names the missing gateway");
+
+    await react.act(async () => {
+      click(dom.win, '[data-testid="send-disabled-config"]');
+      await tick(40);
+    });
+
+    assert.equal(dom.win.document.activeElement, gateway, "「去配置」 must focus the field that is actually missing");
+    assert.match(gateway.className, /oa-field-attention/, "the focused field must be visibly highlighted");
+    assert.doesNotMatch(key.className, /oa-field-attention/, "the key field is not the blocker here");
+  } finally {
+    await react.act(async () => { root.unmount(); });
+    services.ticker.stop();
+    dom.cleanup();
+  }
+});
+
 test("deleting the open session never auto-creates a row or fires 「已新建任务」", async () => {
   const dom = installDom();
   const react = await import("react");
