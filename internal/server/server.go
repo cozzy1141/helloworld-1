@@ -283,6 +283,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/exec", s.auth(s.handleExec))
 	mux.HandleFunc("/v1/session", s.auth(s.handleSession))
 	mux.HandleFunc("/v1/sessions", s.auth(s.handleSessions))
+	// 执行端主动推送遥测（长连 websocket）：与 exec/fs 同一套 HMAC 保护。
+	mux.HandleFunc("/v1/executor/telemetry", s.auth(s.handleExecutorTelemetry))
 	mux.HandleFunc("/v1/sessions/kill", s.auth(s.handleSessionKill))
 	mux.HandleFunc("/v1/fs/put", s.auth(s.handleFSPut))
 	mux.HandleFunc("/v1/fs/get", s.auth(s.handleFSGet))

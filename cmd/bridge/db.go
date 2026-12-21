@@ -19,6 +19,7 @@ import (
 	"github.com/stickland1101/bridge/internal/bridgedb"
 	"github.com/stickland1101/bridge/internal/credevents"
 	"github.com/stickland1101/bridge/internal/dashcollect"
+	"github.com/stickland1101/bridge/internal/execmodel"
 	"github.com/stickland1101/bridge/internal/lanequeue"
 	"github.com/stickland1101/bridge/internal/providerstatus"
 	"github.com/stickland1101/bridge/internal/relayctl"
@@ -59,6 +60,19 @@ func cmdDB(args []string) {
 	pruneSevereAgeDays := fs.Int64("max-severe-age-days", 0, "prune-events: warn/error/critical 最大保留天数（0=默认 90 天）")
 	pruneMaxRows := fs.Int64("max-rows", 0, "prune-cred-events/prune-events: 最大保留行数（0=默认 1000000）")
 	canaryFile := fs.String("file", "", "deploy-canary-record: 结果 JSON 文件（<=64KiB）")
+
+	// executor-heartbeat：执行端主动推送遥测的期 1 shadow 消费者。
+	hbExecutors := fs.String("executors", "", "executor-heartbeat: 逗号分隔的执行端基地址（http(s):// 或 ws(s)://）")
+	hbNames := fs.String("executor-names", "", "executor-heartbeat: 与 -executors 对齐的名字（可空=用帧内名字）")
+	hbTokenEnv := fs.String("token-env", "BRIDGE_EXECUTOR_TOKEN", "executor-heartbeat: 读取执行端 token 的环境变量")
+	hbTokenFile := fs.String("token-file", "", "executor-heartbeat: 读取执行端 token 的文件（优先于 -token-env）")
+	hbInterval := fs.Duration("hb-interval", 15*time.Second, "executor-heartbeat: 推送间隔")
+	hbJitter := fs.Int("hb-jitter", execmodel.DefaultJitterPct, "executor-heartbeat: 间隔抖动百分比")
+	hbSuspect := fs.Duration("hb-suspect-after", 0, "executor-heartbeat: 丢帧判 SUSPECT 的阈值（0=2x 间隔）")
+	hbStale := fs.Duration("hb-stale-after", 0, "executor-heartbeat: 判 stale/UNKNOWN 的阈值（0=3x 间隔）")
+	hbRecover := fs.Duration("hb-recover-after", 0, "executor-heartbeat: 恢复 HEALTHY 所需的持续健康跨度（0=2x 间隔）")
+	hbFrames := fs.Int("hb-frames", 0, "executor-heartbeat: 每个执行端收到 N 帧后退出（0=长驻）")
+	hbDuration := fs.Duration("hb-duration", 0, "executor-heartbeat: 运行时长后退出（0=长驻）")
 
 	flagArgs, rest := splitFlags(args, "json", "dry-run")
 	fs.Parse(flagArgs)
@@ -160,6 +174,29 @@ func cmdDB(args []string) {
 		dbPruneEvents(*dbPath, *pruneMaxAgeDays, *pruneSevereAgeDays, *pruneMaxRows, *dryRun, *jsonOut)
 	case "deploy-canary-record":
 		dbDeployCanaryRecord(*socket, *dbPath, *canaryFile, *jsonOut)
+	case "executor-heartbeat":
+		code := runExecutorHeartbeat(heartbeatIngestOptions{
+			dbPath:     *dbPath,
+			executors:  splitCSV(*hbExecutors),
+			names:      splitCSV(*hbNames),
+			token:      executorToken(*hbTokenEnv, *hbTokenFile),
+			frameLimit: *hbFrames,
+			duration:   *hbDuration,
+			cfg: execmodel.Config{
+				IntervalMS:     hbInterval.Milliseconds(),
+				JitterPct:      *hbJitter,
+				SuspectAfterMS: hbSuspect.Milliseconds(),
+				StaleAfterMS:   hbStale.Milliseconds(),
+				RecoverAfterMS: hbRecover.Milliseconds(),
+			},
+		})
+		if code != 0 {
+			os.Exit(code)
+		}
+	case "executor-heartbeat-list":
+		if code := listExecutorHeartbeats(*dbPath, *jsonOut); code != 0 {
+			os.Exit(code)
+		}
 	case "deploy-canary-list":
 		dbDeployCanaryList(*socket, *dbPath, *credLimit, *jsonOut)
 	case "help", "-h", "--help":
@@ -176,7 +213,7 @@ func cmdDB(args []string) {
 }
 
 func dbUsage(w io.Writer) {
-	fmt.Fprint(w, `用法: bridge db <serve|health|migrate|import-laneq|import-relay|import-provider-status|import-dash|collect-dash|supply|sched-telemetry|cred-events|cred-denials|prune-cred-events|prune-events|deploy-canary-record|deploy-canary-list> [flags]
+	fmt.Fprint(w, `用法: bridge db <serve|health|migrate|import-laneq|import-relay|import-provider-status|import-dash|collect-dash|supply|sched-telemetry|cred-events|cred-denials|prune-cred-events|prune-events|deploy-canary-record|deploy-canary-list|executor-heartbeat|executor-heartbeat-list> [flags]
 
 serve                  [-db PATH] -socket PATH      前台运行单写者；v1 只接收 relay 状态镜像
 health                 [-db PATH] [-json]           SQLite 只读检查；不创建主 DB、不迁移
