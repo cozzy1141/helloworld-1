@@ -5,6 +5,15 @@ Installed as a thin launcher in ~/.local/bin/bridge-deploy-agent (systemd user
 unit template in deploy/systemd/bridge-deploy-agent.service).  The agent is
 versioned independently from the control image and never self-updates.
 
+Seven owner preconditions gate auto-deploy: single-writer lock, minimum agent
+version, ROLLED_BACK SHA bar, disk free, available memory, credential window,
+and drain flag.  Post-switch layer-1 FAIL (canary hard failure) triggers
+exactly one automatic rollback; UNKNOWN holds and never rolls back.
+``PIPELINE_ENABLED=0`` is the emergency escape hatch that disables automatic
+claim/deploy (manual trigger remains available), and
+``--escape-hatch`` / ``BRIDGE_DEPLOY_AGENT_ESCAPE_HATCH`` bypasses pre-deploy
+gates with an audited reason.
+
 Reuses existing tables: advisory_locks (single writer + epoch),
 idempotency_keys (state/meta/requests/runs/drain), receipts (run summary),
 and deploy/sync-acp-remote-from-image.py (acp-remote backup+swap+rollback).
@@ -250,14 +259,14 @@ def db_idem_put(conn, scope, key, payload, request_hash="", expires_at=FAR_EXPIR
     if len(raw.encode("utf-8")) > MAX_IDEM_BYTES:
         raise AgentError(f"state payload too large for idempotency_keys ({len(raw)} bytes): {scope}/{key}")
     conn.execute(
-        """INSERT INTO idempotency_keys(scope,key,request_hash,response_json,response_code,expires_at)
-           VALUES(?,?,?,?,?,?)
+        """INSERT INTO idempotency_keys(scope,key,request_hash,response_json,response_code,created_at,expires_at)
+           VALUES(?,?,?,?,?,?,?)
            ON CONFLICT(scope,key) DO UPDATE SET
              request_hash=excluded.request_hash,
              response_json=excluded.response_json,
              response_code=excluded.response_code,
              expires_at=excluded.expires_at""",
-        (scope, key, request_hash, raw, int(code), int(expires_at)))
+        (scope, key, request_hash, raw, int(code), int(now_epoch()), int(expires_at)))
 
 
 def load_state(conn) -> dict:
@@ -284,9 +293,15 @@ def write_meta(conn, state, extra=None):
         "pid": os.getpid(),
         "epoch": state.get("epoch", 0),
         "updated_at": utcnow(),
-        "auto_claim": env_truthy("BRIDGE_DEPLOY_AGENT_AUTO_CLAIM"),
+        "pipeline_enabled": pipeline_enabled(),
+        "auto_claim": auto_claim_enabled(),
         "escape_hatch": env_truthy("BRIDGE_DEPLOY_AGENT_ESCAPE_HATCH"),
     }
+    prev = db_idem_get(conn, IDEM_SCOPE, "meta")
+    old = prev["payload"] if prev and isinstance(prev["payload"], dict) else {}
+    if "escape_hatch_used" in old:
+        # Keep the audited bypass reasons across later last_status writes.
+        meta["escape_hatch_used"] = old["escape_hatch_used"]
     if extra:
         meta.update(extra)
     db_idem_put(conn, IDEM_SCOPE, "meta", meta)
@@ -295,6 +310,24 @@ def write_meta(conn, state, extra=None):
 
 def env_truthy(name: str) -> bool:
     return str(os.environ.get(name, "")).strip().lower() in ("1", "true", "yes", "on")
+
+
+def pipeline_enabled() -> bool:
+    """Emergency escape hatch: PIPELINE_ENABLED=0 disables auto claim/deploy.
+
+    Unset means no kill switch is active; explicit false tokens turn automatic
+    pipeline processing off while keeping manual trigger/operations available.
+    """
+    raw = os.environ.get("PIPELINE_ENABLED")
+    if raw is None or not str(raw).strip():
+        return True
+    return str(raw).strip().lower() in ("1", "true", "yes", "on")
+
+
+def auto_claim_enabled() -> bool:
+    if not pipeline_enabled():
+        return False
+    return env_truthy("PIPELINE_ENABLED") or env_truthy("BRIDGE_DEPLOY_AGENT_AUTO_CLAIM")
 
 
 class AgentLock:
@@ -719,7 +752,7 @@ def check_gates(args, state_dir: Path, control_env: dict, conn, state, persist=T
             cred["status"] = "PASS"
     details["cred"] = cred
 
-    drain = db_idem_get(conn, IDEM_SCOPE, "drain")
+    drain = db_idem_get(conn, IDEM_SCOPE, "drain") if conn is not None else None
     drain_active = False
     if drain and isinstance(drain["payload"], dict):
         until = float(drain["payload"].get("until") or 0)
@@ -876,7 +909,11 @@ def check_acp_manifest(manifest_path: str, expect="new"):
         return {"status": "FAIL", "reason": "acp manifest incomplete"}
     failures = []
     for t in targets:
-        path = Path(t.get("target"))
+        raw_target = t.get("target") or t.get("path")
+        if not raw_target:
+            failures.append("target path missing in manifest record")
+            continue
+        path = Path(raw_target)
         if not path.exists():
             failures.append(f"target missing: {path}")
             continue
@@ -1000,7 +1037,11 @@ def evaluate_layer1(args, spec, services_present, expected_image_by_container, i
                                  ("relay", args.relay_port, "relay"),
                                  ("dash", args.dash_port, "dash")):
         if service not in services_present:
-            add(f"port:{label}", "UNKNOWN", f"{service} not in checked service set")
+            # Profile-gated / subset deploys do not manage this service; a
+            # port probe for an unmanaged service must not hold the train in
+            # UNKNOWN forever.
+            checks.append({"name": f"port:{label}", "status": "SKIP",
+                           "reason": f"{service} not in desired service set"})
             continue
         ok, why = probe_tcp_port(int(port))
         add(f"port:{label}", "PASS" if ok else "FAIL", "" if ok else why, port=int(port))
@@ -1080,9 +1121,10 @@ def db_insert_receipt(conn, run_id, sha, status, summary):
                (receipt_id, dispatch_id, trace, session_id, transcript_path, transcript_sha256,
                 accepted, received_at, archived_at, metadata_json)
                VALUES (?,?,?,?,?,?,?,?,?,?)""",
-            (run_id, run_id, sha, "deploy-agent", None, None, accepted, utcnow(), None, meta))
+            (run_id, run_id, sha, "deploy-agent", "", "", accepted,
+             int(now_epoch()), 0, meta))
     except Exception:
-        # receipts table may have different optional columns in older schemas;
+        # receipts table requires NOT NULL optional fields on older schemas;
         # a receipt failure must be visible in the report, not silently pass.
         raise
 
@@ -1112,9 +1154,11 @@ def layer1_failure_reasons(layer1):
 def perform_rollback(args, conn, state, lock, active_run, spec, run_ctx, layer1, reason):
     """Restore previous LIVE once.  Never called for UNKNOWN or acceptance failures."""
     if active_run.get("rollback_attempted"):
-        run_ctx["rollback"]["skipped"] = "max 1 rollback per train already used"
+        detail = run_ctx.get("rollback") or {}
+        detail["skipped"] = "max 1 rollback per train already used"
+        run_ctx["rollback"] = detail
         return {"status": "FAIL", "rollback": "skipped_max1",
-                "post_rollback_layer1": None, "details": run_ctx["rollback"]}
+                "post_rollback_layer1": None, "details": detail}
     active_run["rollback_attempted"] = True
     state["phase"] = "rolling_back"
     state["active_run"] = active_run
@@ -1153,22 +1197,25 @@ def perform_rollback(args, conn, state, lock, active_run, spec, run_ctx, layer1,
                 # newly created container did not exist in previous LIVE
             elif act == "recreate":
                 bak = sw.get("bak")
-                cur = docker.inspect_container(cname)
-                if cur is not None:
-                    p = docker.run(["rm", "-f", cname], timeout=120)
-                    rec["steps"].append({"cmd": "rm -f new", "rc": p.returncode})
                 bak_cur = docker.inspect_container(bak) if bak else None
+                cur = docker.inspect_container(cname)
                 if bak and bak_cur is not None:
+                    if cur is not None:
+                        p = docker.run(["rm", "-f", cname], timeout=120)
+                        rec["steps"].append({"cmd": "rm -f new", "rc": p.returncode})
                     p = docker.run(["rename", bak, cname], timeout=60)
                     rec["steps"].append({"cmd": "rename bak", "rc": p.returncode})
                     pstart = docker.run(["start", cname], timeout=120)
                     rec["steps"].append({"cmd": "start restored", "rc": pstart.returncode})
                 else:
-                    # failure may have happened after stop but before rename
-                    cur2 = docker.inspect_container(cname)
-                    if cur2 is not None and not cur2.get("running"):
+                    # Stop/rename failed before a backup existed: preserve the
+                    # old live container (never delete it) and only restart if
+                    # the failed switch left it stopped.
+                    if cur is not None and not cur.get("running"):
                         pstart = docker.run(["start", cname], timeout=120)
                         rec["steps"].append({"cmd": "start existing", "rc": pstart.returncode})
+                    elif cur is not None:
+                        rec["steps"].append({"cmd": "kept existing running", "rc": 0})
                     else:
                         rec["steps"].append({"cmd": "no bak found", "rc": 1})
         except Exception as exc:
@@ -1258,7 +1305,7 @@ def dry_run_plan(args, spec):
     existing = {name: bool(all_inspect[rec["container_name"]])
                 for name, rec in spec["services"].items()}
     desired = desired_services(spec, args.services, existing)
-    diff = compute_diff(spec, desired, docker, state, None, image_ref, cache=all_inspect)
+    diff = compute_diff(spec, desired, docker, state, None, image_ref, inspect_cache=all_inspect)
     reasons, gates = check_gates(args, Path(args.state_dir), load_control_env(args), None, state, persist=False)
     return {
         "status": "DRY_RUN", "sha": args.sha, "image_ref": image_ref,
@@ -1268,6 +1315,7 @@ def dry_run_plan(args, spec):
         "gates": gates, "gate_refusals": reasons,
         "unknown": spec.get("unknown", []),
         "would_rollback_on": "only layer-1 hard failures (FAIL); UNKNOWN never rolls back",
+        "pipeline_enabled": pipeline_enabled(),
         "dry_run_no_writes": True,
     }
 
@@ -1379,7 +1427,7 @@ def execute_deploy(args, spec, request_sha=None, request_min_agent_version=None)
         desired = desired_services(spec, args.services,
                                    {k: bool(v) for k, v in existing_by_service.items()})
         report["desired_services"] = desired
-        pre_diff = compute_diff(spec, desired, docker, state, None, image_ref, cache=all_inspect)
+        pre_diff = compute_diff(spec, desired, docker, state, None, image_ref, inspect_cache=all_inspect)
         report["planned_diff"] = pre_diff
 
         prev_present = [n for n in desired if existing_by_service.get(n) is not None]
@@ -1528,7 +1576,7 @@ def execute_deploy(args, spec, request_sha=None, request_min_agent_version=None)
             rec = spec["services"][name]
             cname = rec["container_name"]
             one_diff = compute_diff(spec, [name], docker, state, image_id, image_ref,
-                                    cache={cname: current_inspect.get(cname)})
+                                    inspect_cache={cname: current_inspect.get(cname)})
             action = one_diff["details"][name]["action"]
             if action == "unchanged":
                 report.setdefault("applied", []).append({"service": name, "action": "unchanged"})
@@ -1653,8 +1701,9 @@ def execute_deploy(args, spec, request_sha=None, request_min_agent_version=None)
             acp_backups = []
             if acp_info:
                 for t in acp_info["data"].get("targets") or []:
-                    if t.get("backup_path"):
-                        acp_backups.append(t["backup_path"])
+                    bpath = t.get("backup_path") or t.get("backup")
+                    if bpath:
+                        acp_backups.append(bpath)
             state["known_good"] = known_good
             state["current"] = {
                 "sha": sha, "image_ref": image_ref, "image_id": image_id,
@@ -2154,12 +2203,13 @@ def serve_tick(args, spec):
             recon = stable_reconcile(args, conn, state, spec, docker)
             state["last_reconcile"] = recon
             save_state(conn, state)
-            auto = env_truthy("BRIDGE_DEPLOY_AGENT_AUTO_CLAIM")
+            auto = auto_claim_enabled()
             pending = pending_ready_request(conn)
             claim = None
             if pending and auto:
                 claim = pending
             out = {"status": "OK", "reconciled": recon, "resumed": resumed,
+                   "pipeline_enabled": pipeline_enabled(),
                    "auto_claim": auto, "pending_request": pending,
                    "claimed": claim, "agent_version": AGENT_VERSION,
                    "epoch": state.get("epoch")}
