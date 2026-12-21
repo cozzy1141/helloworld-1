@@ -13,6 +13,7 @@ package diskalert
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -113,6 +114,11 @@ func Read(inboxRoot string, now time.Time) Status {
 		return out
 	}
 	if len(view.Events) == 0 {
+		// A readable lane with no valid event is no_data, unless the scan
+		// itself saw malformed files: then we cannot claim "nothing there".
+		if len(errs) > 0 {
+			out.State = StateUnknown
+		}
 		out.Error = strings.Join(errs, "; ")
 		return out
 	}
@@ -171,12 +177,7 @@ func readCapped(path string) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
-	buf := make([]byte, 1<<20)
-	n, err := f.Read(buf)
-	if err != nil && n == 0 {
-		return nil, err
-	}
-	return buf[:n], nil
+	return io.ReadAll(io.LimitReader(f, 1<<20))
 }
 
 // parseFree keeps only real, non-negative payload numbers. A missing field

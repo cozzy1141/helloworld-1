@@ -123,6 +123,11 @@ python3 deploy/disk-retention.py --root /tmp/tree --config deploy/disk-retention
   （`--max-heartbeat-age-minutes`，默认 45）在 heartbeat 缺失（从未真跑）或过旧
   （已停跑）时 rc=1；`--status` 打印 heartbeat 年龄与日志尾部。这样“已安装但从未运行”
   不再显示为 OK。
+- **告警消费方**：`internal/diskalert` 只读消费 `disk-watermark-alerts` lane-inbox
+  事件（单真相源，不写第二套），`bridge snapshot` / dash `GET /api/keeper/snapshot`
+  的 `disk_alert` 输出 `state/freshness/age_s/free_gib/unacked`。缺失或不可读证据
+  为 `unknown` 且数值字段省略（绝不报 0）；超过 30 分钟的观测标 `stale` 但仍保留
+  `critical`，由 keeper 判读。
 - `deploy/docker/run-control-compose.sh` 与 `deploy/docker/run-control-docker.sh` 均调用
   `install.sh --enable`；只有显式设置 `BRIDGE_DISK_RETENTION_APPLY_ACK` 才同时安装
   `--apply`，且 ack 必须与 policy 一致。安装后的 `--check` 失败现在会**中止部署**（不再

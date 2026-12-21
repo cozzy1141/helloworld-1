@@ -1042,7 +1042,9 @@ func ViewLane(cfg Config, laneID string, limit int) LaneView {
 	var maxSeq int
 	info, err := os.Stat(n.root)
 	if err != nil {
-		out.Errors = append(out.Errors, fmt.Sprintf("lane-inbox: stat %s: %v", n.root, err))
+		if !os.IsNotExist(err) {
+			out.Errors = append(out.Errors, fmt.Sprintf("lane-inbox: stat %s: %v", n.root, err))
+		}
 	} else {
 		out.RootExists = true
 		if !info.IsDir() {
