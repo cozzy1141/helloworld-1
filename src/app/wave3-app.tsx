@@ -3254,7 +3254,8 @@ const OA_SHELL_CSS = `
   .oa-chat-header { margin-bottom: 20px; }
   .oa-composer-dock { padding: 10px 12px 14px; }
   .oa-composer-shell { width: 100%; }
-  .oa-error-toast { top: 56px; left: 12px; right: 12px; width: auto; max-width: none; }
+  /* Sit below the 44px chat header (ends at y=62) instead of clipping it. */
+  .oa-error-toast { top: 66px; left: 12px; right: 12px; width: auto; max-width: none; }
   /* Narrow screens: a bottom sheet, never a full-height page takeover. */
   .oa-right {
     position: fixed; top: auto; right: 0; bottom: 0; left: 0; z-index: 70;
@@ -3452,6 +3453,12 @@ const OA_SHELL_CSS = `
   .oa-right { z-index: 72; height: 54dvh; max-height: 54dvh; }
   .oa-app[data-right-full="true"] .oa-right { height: 72dvh; max-height: 72dvh; }
   .oa-center { padding-bottom: 168px; }
+  /* The composer is sticky at the bottom; keep the transient toast above it so
+     it never covers the model chip or the send-disabled reason row. */
+  .oa-toast { bottom: calc(200px + env(safe-area-inset-bottom, 0px)); }
+  /* Touch targets: the header icons and per-row overflow trigger were 22-30px
+     wide. 44px is the minimum reliable tap size. */
+  .oa-icon-btn, .oa-recent-more { width: 44px; height: 44px; }
   .oa-composer-hint { display: none; }
   .oa-model-btn { max-width: 168px; }
   .oa-panel-section form { grid-template-columns: minmax(0, 1fr) !important; }
