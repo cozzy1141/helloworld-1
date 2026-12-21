@@ -3,8 +3,8 @@ package main
 // LANE-SESSION-SUSPEND-NOALT-DONE (2026-12-18)
 //
 // 无替代租约时的挂起（suspend）运行时：
-//   - 挂起上限：BRIDGE_SESSION_SUSPEND_TTL（默认 2h，0/off=不限；兼容旧
-//     BRIDGE_DISPATCH_WAIT 正值映射；BRIDGE_SESSION_MIGRATE_BUDGET 不再影响挂起）；
+//   - 挂起上限：BRIDGE_SESSION_SUSPEND_TTL（默认 2h，0/off=不限；
+//     BRIDGE_DISPATCH_WAIT / BRIDGE_SESSION_MIGRATE_BUDGET 不再影响挂起）；
 //   - 关闭开关：BRIDGE_SESSION_NOALT_SUSPEND=0/off/false/no/disable/disabled；
 //   - 心跳：每 BRIDGE_SESSION_NOALT_HEARTBEAT（默认 60s）写 tasks phase=noalt-wait、
 //     $/progress 帧 kind=bridge/noalt-suspend 与 MIGRATE-NOALT-HB 日志；
@@ -47,11 +47,13 @@ func noAltSuspendDisabled() bool {
 // noAltSuspendTTL 返回无替代租约挂起的窗口上限（0 表示不限，真正关闭挂起
 // 走 BRIDGE_SESSION_NOALT_SUSPEND=0/off）。映射优先级：
 //
-//	BRIDGE_SESSION_SUSPEND_TTL > BRIDGE_DISPATCH_WAIT(仅正值) > 2h
+//	BRIDGE_SESSION_SUSPEND_TTL > 2h
 //
-// BRIDGE_SESSION_MIGRATE_BUDGET 不再映射为挂起窗口：它只约束单次迁移尝试
-// 预算。旧实现把 10m 的 MIGRATE_BUDGET 当成 suspendCap，导致
-// suspendDeadline == attemptDeadline，挂起放宽恒假（POOL-COLLAPSE-COLABH H4）。
+// BRIDGE_SESSION_MIGRATE_BUDGET 只约束单次迁移尝试预算，映射为挂起上限会
+// 导致 suspendDeadline == attemptDeadline（POOL-COLLAPSE-COLABH H4）。
+// BRIDGE_DISPATCH_WAIT 是连接期队列等待预算（默认语义 10m），也不映射：
+// 当它与 MIGRATE_BUDGET 相等时同样会把挂起窗口压塌成 0
+// （POOL-COLLAPSE-COLABA 残余塌缩口）。
 // BRIDGE_SESSION_SUSPEND_TTL=0/off 表示挂起窗口不限（0=不限），要关闭挂起
 // 请显式设置 BRIDGE_SESSION_NOALT_SUSPEND=0/off。
 func noAltSuspendTTL() time.Duration {
@@ -67,11 +69,6 @@ func noAltSuspendTTL() time.Duration {
 			if d, err := time.ParseDuration(v); err == nil && d > 0 {
 				return d
 			}
-		}
-	}
-	if v := strings.TrimSpace(os.Getenv("BRIDGE_DISPATCH_WAIT")); v != "" && !envOff(v) {
-		if d, err := time.ParseDuration(v); err == nil && d > 0 {
-			return d
 		}
 	}
 	return defaultNoAltSuspendTTL

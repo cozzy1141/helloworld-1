@@ -23,14 +23,17 @@ func TestColabaFourWayExhaustionDoesNotCollapseSuspendCap(t *testing.T) {
 		name         string
 		budget       string
 		dispatchWait string
+		suspendTTL   string
+		wantCap      time.Duration
 	}{
-		{name: "legacy_budget_only", budget: "10m", dispatchWait: ""},
-		{name: "legacy_budget_and_dispatch_wait_equal", budget: "10m", dispatchWait: "10m"},
+		{name: "legacy_budget_only", budget: "10m", dispatchWait: "", wantCap: 2 * time.Hour},
+		{name: "legacy_budget_and_dispatch_wait_equal", budget: "10m", dispatchWait: "10m", wantCap: 2 * time.Hour},
+		{name: "explicit_short_suspend_ttl", budget: "10m", suspendTTL: "5m", wantCap: 15 * time.Minute},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("BRIDGE_SESSION_NOALT_SUSPEND", "1")
-			t.Setenv("BRIDGE_SESSION_SUSPEND_TTL", "")
+			t.Setenv("BRIDGE_SESSION_SUSPEND_TTL", tc.suspendTTL)
 			t.Setenv("BRIDGE_SESSION_MIGRATE_BUDGET", tc.budget)
 			t.Setenv("BRIDGE_DISPATCH_WAIT", tc.dispatchWait)
 
@@ -51,9 +54,9 @@ func TestColabaFourWayExhaustionDoesNotCollapseSuspendCap(t *testing.T) {
 							idx, cfg.suspendCap, cfg.total)
 						return
 					}
-					if cfg.suspendCap != defaultNoAltSuspendTTL {
-						errs <- fmt.Sprintf("session %d: suspendCap=%s want default %s (legacy budgets must not cap suspend)",
-							idx, cfg.suspendCap, defaultNoAltSuspendTTL)
+					if cfg.suspendCap != tc.wantCap {
+						errs <- fmt.Sprintf("session %d: suspendCap=%s want %s (legacy budgets must not cap suspend)",
+							idx, cfg.suspendCap, tc.wantCap)
 					}
 				}(i)
 			}

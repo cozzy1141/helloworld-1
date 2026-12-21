@@ -76,8 +76,8 @@ type migrationConfig struct {
 	leaseRetries int
 	// suspendCap 是「无替代租约」时允许挂起等待的总上限（LANE-SESSION-SUSPEND-NOALT-DONE）。
 	// 与 total 分开：total 约束真正尝试租约的墙钟；no-alt 阶段不烧租约名额，
-	// 但同样不能超过 suspendCap。默认 2h，可由 BRIDGE_SESSION_SUSPEND_TTL 或旧
-	// BRIDGE_SESSION_MIGRATE_BUDGET/BRIDGE_DISPATCH_WAIT 映射（见 noAltSuspendTTL）。
+	// 但同样不能超过 suspendCap。默认 2h，仅由 BRIDGE_SESSION_SUSPEND_TTL
+	// 配置（见 noAltSuspendTTL）；legacy BUDGET/DISPATCH_WAIT 不映射。
 	suspendCap time.Duration
 }
 
@@ -191,9 +191,11 @@ func migrationConfigFromEnv() migrationConfig {
 	if noAltSuspendDisabled() {
 		// 显式关闭挂起：退回旧总预算语义（suspendDeadline == attemptDeadline）。
 		c.suspendCap = c.total
-	} else if c.suspendCap > 0 && c.suspendCap < c.total {
-		// 挂起窗口不得短于尝试预算；0 表示不限（不设上限）。
-		c.suspendCap = c.total
+	} else if c.suspendCap > 0 && c.suspendCap <= c.total {
+		// 正值挂起窗口必须留下真实的挂起时间：若配置值 <= 尝试预算，
+		// 视为尝试预算之后的附加挂起窗口，不能压成 suspendCap == total
+		// 让挂起放宽恒假。0 保持不限（不设上限）。
+		c.suspendCap = c.total + c.suspendCap
 	}
 	return c
 }
