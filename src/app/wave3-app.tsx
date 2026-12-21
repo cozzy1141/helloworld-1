@@ -1554,26 +1554,31 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
   const [composerSeed, setComposerSeed] = useState<{ text: string; nonce: number } | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
-  // 「去配置」lands in the one field that unblocks sending: open the panel, then
-  // scroll/focus/highlight the API key input instead of leaving the user to
-  // hunt for it.
+  // 「去配置」lands in the field that actually unblocks sending: open the
+  // panel, then scroll/focus/highlight the missing input instead of leaving the
+  // user to hunt for it.
   const apiKeyInputRef = useRef<HTMLInputElement | null>(null);
-  const [focusKeyRequest, setFocusKeyRequest] = useState(0);
-  const [keyAttention, setKeyAttention] = useState(false);
-  const focusApiKey = useCallback(() => {
+  const gatewayInputRef = useRef<HTMLInputElement | null>(null);
+  const focusTargetRef = useRef<"api-key" | "gateway-base">("api-key");
+  const [focusFieldRequest, setFocusFieldRequest] = useState(0);
+  const [attentionField, setAttentionField] = useState<"api-key" | "gateway-base" | null>(null);
+  const focusField = useCallback((target: "api-key" | "gateway-base") => {
+    focusTargetRef.current = target;
     setRightPanelOpen(true);
-    setFocusKeyRequest((value) => value + 1);
+    setFocusFieldRequest((value) => value + 1);
   }, [setRightPanelOpen]);
+  const focusApiKey = useCallback(() => focusField("api-key"), [focusField]);
   useEffect(() => {
-    if (focusKeyRequest === 0) return;
-    const input = apiKeyInputRef.current;
+    if (focusFieldRequest === 0) return;
+    const target = focusTargetRef.current;
+    const input = target === "gateway-base" ? gatewayInputRef.current : apiKeyInputRef.current;
     if (!input) return;
     input.scrollIntoView?.({ block: "nearest" });
     input.focus({ preventScroll: true });
-    setKeyAttention(true);
-    const timer = window.setTimeout(() => setKeyAttention(false), 1800);
+    setAttentionField(target);
+    const timer = window.setTimeout(() => setAttentionField(null), 1800);
     return () => window.clearTimeout(timer);
-  }, [focusKeyRequest]);
+  }, [focusFieldRequest]);
 
   /** OA-ERROR-TOAST-V2: route the toast action to the one place that fixes it. */
   const onErrorToastAction = (action: "settings" | "retry") => {
@@ -2376,7 +2381,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
               >
                 {composerBlockReason ?? composerReason}
                 {" · "}
-                <button type="button" className="oa-text-btn" data-testid="send-disabled-config" onClick={focusApiKey}>去配置</button>
+                <button type="button" className="oa-text-btn" data-testid="send-disabled-config" onClick={() => focusField(!gatewayReady && keyReady ? "gateway-base" : "api-key")}>去配置</button>
               </div>
             ) : null}
             {generation.phase === "streaming" || generation.phase === "error" ? (
@@ -2624,6 +2629,8 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
             <label className="oa-field">网关地址
               <input
                 data-testid="gateway-base"
+                ref={gatewayInputRef}
+                className={attentionField === "gateway-base" ? "oa-field-attention" : undefined}
                 aria-label="网关地址"
                 placeholder="https://your-provider.example/v1"
                 value={settings.baseUrl}
@@ -2638,7 +2645,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
               <input
                 data-testid="api-key"
                 ref={apiKeyInputRef}
-                className={keyAttention ? "oa-field-attention" : undefined}
+                className={attentionField === "api-key" ? "oa-field-attention" : undefined}
                 type="password"
                 autoComplete="off"
                 aria-label="API key"
