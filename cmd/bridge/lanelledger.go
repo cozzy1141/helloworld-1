@@ -60,6 +60,10 @@ func cmdLaneLedger(args []string) {
 	transcriptRoot := fs.String("transcript-root", lanelledger.DefaultTranscriptRoot(), "scan/backfill: 转录目录")
 	inboxRoot := fs.String("inbox-root", lanelledger.DefaultInboxRoot(), "scan/backfill: lane-inbox 目录")
 	stallAfter := fs.Duration("stall-after", lanelledger.DefaultStallAfter, "scan: 停滞阈值")
+	zombieAfter := fs.Duration("zombie-after", 0, "reconcile-lanes: 僵尸阈值（0=复用 90m 默认）")
+	spawnAfter := fs.Duration("spawn-after", 0, "reconcile-lanes: 无 external 的 spawn 宽限（0=15m）")
+	mergeAfter := fs.Duration("merge-after", 0, "reconcile-lanes: 已结算未合超龄（0=2h）")
+	mergeP0After := fs.Duration("merge-p0-after", 0, "reconcile-lanes: 已结算未合 P0（0=6h）")
 	verifyRemote := fs.Bool("verify-remote", false, "settle/scan: 用 git ls-remote 校验分支头")
 	allowNoMarker := fs.Bool("allow-no-marker", false, "settle/scan: 允许无 marker 证据")
 	allowUnpushed := fs.Bool("allow-unpushed", false, "settle: 显式允许分支未推送远端也结算（默认拒绝）")
@@ -68,6 +72,7 @@ func cmdLaneLedger(args []string) {
 	noEval := fs.Bool("no-eval", false, "scan: 跳过自动评估")
 	interval := fs.Duration("interval", 0, "scan: 周期秒数（0=只跑一次；>0 周期运行直到信号）")
 	maxTicks := fs.Int("max-ticks", 0, "scan: 周期运行最多 tick 数（0=不限）")
+	watchLanes := fs.Bool("watch", false, "reconcile-lanes: 按 -interval 周期运行（默认 60s）直到信号")
 	legacyDB := fs.String("legacy-db", lanequeue.DefaultPath(), "sync-queue: legacy lanequeue SQLite（只读，缺失忽略）")
 	skipUnified := fs.Bool("skip-unified-queue", false, "sync-queue: 不镜像统一 DB lane_queue")
 	codegDB := fs.String("codeg-db", lanelledger.DefaultCodegDBPath(), "backfill: codeg DB（只读）")
@@ -76,6 +81,8 @@ func cmdLaneLedger(args []string) {
 	planPath := fs.String("plan", defaultPlanPath(), "reconcile: PLAN 文件路径（缺失为空态）")
 	gitTimeout := fs.Duration("git-timeout", 5*time.Second, "settle/scan: ls-remote 超时")
 	evalForce := fs.Bool("force", false, "eval: 强制重算并覆盖评估")
+	exportView := fs.String("view", "all", "export: running|abnormal|all")
+	exportOut := fs.String("out", "", "export: 输出文件（空=stdout）")
 
 	flagArgs, rest := splitFlags(args, "json", "verify-remote", "allow-no-marker", "allow-unpushed", "no-inbox", "no-settle", "no-eval", "skip-inbox", "skip-unified-queue", "force")
 	fs.Parse(flagArgs)
@@ -369,6 +376,65 @@ func cmdLaneLedger(args []string) {
 				fmt.Printf("  reason=%s\n", res.Reason)
 			}
 		}
+	case "reconcile-lanes", "lanes-reconcile":
+		l := open(true)
+		defer l.Close()
+		opts := lanelledger.ReconcileOptions{
+			TranscriptRoot: *transcriptRoot, InboxRoot: *inboxRoot,
+			LegacyQueueDB: *legacyDB, StallAfter: *stallAfter, ZombieAfter: *zombieAfter,
+			SpawnAfter: *spawnAfter, MergeAfter: *mergeAfter, MergeP0After: *mergeP0After,
+			VerifyRemote: *verifyRemote, DisableSettle: *noSettle, DisableEvaluate: *noEval,
+			GitTimeout: *gitTimeout,
+		}
+		printReconcile := func(res lanelledger.LaneReconcileResult) {
+			if *jsonOut {
+				ledgerPrintJSON(res)
+				return
+			}
+			fmt.Printf("reconcile-lanes: rows=%d queue=%d legacy=%d errors=%d\n", len(res.Rows), res.Queue.Scanned, res.LegacyQueue.Scanned, len(res.Errors))
+			for k, v := range res.Counts {
+				if strings.HasPrefix(k, "class.") || k == "running_live" || k == "abnormal" || k == "overdue" || k == "candidate_strict_growth" {
+					fmt.Printf("  %-28s %d\n", k, v)
+				}
+			}
+			for _, src := range res.Sources {
+				fmt.Printf("  source %-18s available=%-5v rows=%-5d %s\n", src.Name, src.Available, src.Rows, src.Reason)
+			}
+		}
+		if *watchLanes {
+			i := *interval
+			if i <= 0 {
+				i = lanelledger.DefaultReconcileInterval
+			}
+			for res := range l.WatchReconcile(ctx, i, opts) {
+				printReconcile(res)
+			}
+			return
+		}
+		res, err := l.ReconcileLanes(ctx, opts)
+		if err != nil {
+			fail(err)
+		}
+		printReconcile(res)
+	case "export", "export-md":
+		l := open(false)
+		defer l.Close()
+		var w io.Writer = os.Stdout
+		if strings.TrimSpace(*exportOut) != "" {
+			f, err := os.Create(*exportOut)
+			if err != nil {
+				fail(err)
+			}
+			defer f.Close()
+			w = f
+		}
+		n, err := l.ExportMarkdown(ctx, w, lanelledger.MarkdownOptions{View: *exportView, Limit: *limit})
+		if err != nil {
+			fail(err)
+		}
+		if *jsonOut {
+			ledgerPrintJSON(map[string]any{"rows": n, "view": *exportView, "out": *exportOut})
+		}
 	case "reconcile", "reconcile-plan":
 		l := open(true)
 		defer l.Close()
@@ -424,7 +490,7 @@ func clipCLI(s string, n int) string {
 }
 
 func laneLedgerUsage(w io.Writer) {
-	fmt.Fprint(w, `用法: bridge lane-ledger <register|show|list|scan|settle|eval|evals|snapshot|sync-queue|backfill|reconcile> [flags]
+	fmt.Fprint(w, `用法: bridge lane-ledger <register|show|list|scan|settle|eval|evals|snapshot|sync-queue|backfill|reconcile|reconcile-lanes> [flags]
 
 register -lane-id ID [-state STATE] [-branch B] [-marker M] [-model M] [-task-class C]
          [-repo R] [-folder DIR] [-ticket-id ID] [-dispatch-id ID] [-session-id ID]
@@ -443,6 +509,8 @@ sync-queue [-legacy-db PATH] [-skip-unified-queue] [-json]
 backfill [-codeg-db PATH] [-since 168h] [-transcript-root DIR] [-inbox-root DIR]
          [-skip-inbox] [-json]              近 7 天 codeg DB + 转录 + inbox 幂等回填并评估
 reconcile [-plan FILE] [-json]              未派队列与 PLAN 对账（缺失 PLAN 为空态）
+reconcile-lanes [-json] [-no-settle] [-verify-remote] [-watch -interval 60s]  单写者对账 lanes（queue/dispatch/tasks/codeg/转录）
+export [-view running|abnormal|all] [-out FILE]  LANE-LEDGER markdown 导出
 
 默认 DB: `+bridgedb.DefaultPath()+`
 `)

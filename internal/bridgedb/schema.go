@@ -873,6 +873,12 @@ CREATE INDEX idx_lane_evaluations_failure ON lane_evaluations(failure_class, eva
 const laneAuthoritySchemaVersion = 8
 const supplyWatermarkSchemaVersion = 9
 
+// laneEventsSchemaVersion adds the lane event journal. Renumbered from V11 to
+// V13 during the merge with beta: V11 is executor heartbeat state and V12 is
+// the dynconc shadow controller, so this additive migration takes the next
+// free version instead of colliding with either.
+const laneEventsSchemaVersion = 13
+
 // executorHeartbeatSchemaVersion adds the executor heartbeat state table.
 // Renumbered from V9 to V11 during the merge-fi batch: V9 is the supply
 // watermark ledger and V10 is scheduler phase-0 telemetry.
@@ -1099,6 +1105,32 @@ CREATE TABLE dynconc_metrics (
 CREATE INDEX idx_dynconc_metrics_group ON dynconc_metrics(group_name, tick_id);
 `
 
+// schemaV13 adds the lane event journal (illegal transitions and reconciler
+// decisions are recorded, never silently swallowed). It does not duplicate the
+// 34 lanes columns. External ids stay on sessions/external_id plus the event
+// payload; the existing events table is not rebuilt for this.
+const schemaV13 = `
+CREATE TABLE IF NOT EXISTS lane_events (
+	event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+	lane_id TEXT NOT NULL,
+	kind TEXT NOT NULL,
+	from_state TEXT NOT NULL DEFAULT '',
+	to_state TEXT NOT NULL DEFAULT '',
+	source TEXT NOT NULL DEFAULT '',
+	external_id TEXT NOT NULL DEFAULT '',
+	reason TEXT NOT NULL DEFAULT '',
+	payload_json TEXT NOT NULL DEFAULT '{}',
+	created_at INTEGER NOT NULL,
+	CHECK (length(lane_id) BETWEEN 1 AND 128),
+	CHECK (length(kind) BETWEEN 1 AND 64),
+	CHECK (length(reason) <= 2048),
+	CHECK (length(payload_json) <= 8192)
+);
+CREATE INDEX IF NOT EXISTS idx_lane_events_lane ON lane_events(lane_id, event_id);
+CREATE INDEX IF NOT EXISTS idx_lane_events_created ON lane_events(created_at);
+CREATE INDEX IF NOT EXISTS idx_lane_events_kind ON lane_events(kind, created_at);
+`
+
 var migrations = []migration{
 	{Version: 1, Name: "initial_unified_schema", SQL: schemaV1},
 	{Version: 2, Name: "cross_executor_mailbox_v1", SQL: schemaV2},
@@ -1112,6 +1144,7 @@ var migrations = []migration{
 	{Version: schedTelemetrySchemaVersion, Name: "sched_telemetry_policy", SQL: schemaV10},
 	{Version: executorHeartbeatSchemaVersion, Name: "executor_heartbeat_state", SQL: schemaV11},
 	{Version: dynconcSchemaVersion, Name: "dynconc_shadow_controller", SQL: schemaDynconc},
+	{Version: laneEventsSchemaVersion, Name: "lane_events", SQL: schemaV13},
 }
 
 const schemaMigrationsSQL = `

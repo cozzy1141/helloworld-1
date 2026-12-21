@@ -48,6 +48,9 @@ type Options struct {
 	// configured owner socket to come back) before the pass fails. Zero uses
 	// DefaultLockTimeout; a negative value keeps the old fail-fast behavior.
 	LockTimeout time.Duration
+	// SessionStaleAfter closes a session whose heartbeat stopped for this
+	// long, even if the shim process still exists. Zero uses the default.
+	SessionStaleAfter time.Duration
 }
 
 // DomainResult reports one collected domain in a pass.
@@ -86,6 +89,11 @@ func (r Result) Summary() string {
 // only hide the deployment error.
 const DefaultLockTimeout = 5 * time.Second
 
+// DefaultSessionStaleAfter is deliberately longer than sessionlog.StaleAfter
+// (90s, process liveness probe): this is the hard no-heartbeat closure that
+// prevents an active row from staying active for hours after its writer died.
+const DefaultSessionStaleAfter = 10 * time.Minute
+
 func normalizeOptions(o Options) Options {
 	if strings.TrimSpace(o.DBPath) == "" {
 		o.DBPath = bridgedb.DefaultPath()
@@ -100,6 +108,9 @@ func normalizeOptions(o Options) Options {
 		o.LockTimeout = DefaultLockTimeout
 	} else if o.LockTimeout < 0 {
 		o.LockTimeout = 0
+	}
+	if o.SessionStaleAfter <= 0 {
+		o.SessionStaleAfter = DefaultSessionStaleAfter
 	}
 	return o
 }
@@ -173,7 +184,7 @@ func CollectOnce(ctx context.Context, opts Options) (Result, error) {
 	var sessions []bridgedb.DashSession
 	var eventInputs []bridgedb.EventInput
 	if sessionsPresent {
-		sessions = SessionsFromEvents(events, nowMS)
+		sessions = SessionsFromEventsAt(events, nowMS, opts.SessionStaleAfter)
 		eventInputs = EventInputs(events, nowMS)
 	}
 	now := opts.Now()
@@ -735,8 +746,19 @@ func ReadSessionlog(path string) ([]sessionlog.Event, bool, error) {
 	return events, true, nil
 }
 
-// SessionsFromEvents derives current session summary rows.
+// SessionsFromEvents derives current session summary rows with the default
+// stale-heartbeat closure.
 func SessionsFromEvents(events []sessionlog.Event, nowMS int64) []bridgedb.DashSession {
+	return SessionsFromEventsAt(events, nowMS, DefaultSessionStaleAfter)
+}
+
+// SessionsFromEventsAt derives current session summary rows. Identity fields
+// come only from events that carried them; old rows keep empty identity.
+// A session whose last heartbeat is older than staleAfter is no longer active.
+func SessionsFromEventsAt(events []sessionlog.Event, nowMS int64, staleAfter time.Duration) []bridgedb.DashSession {
+	if staleAfter <= 0 {
+		staleAfter = DefaultSessionStaleAfter
+	}
 	sessions := sessionlog.BuildSessionsAt(events, time.Unix(nowMS/1000, 0), sessionlog.ShimAlive)
 	out := make([]bridgedb.DashSession, 0, len(sessions))
 	for _, s := range sessions {
@@ -761,8 +783,14 @@ func SessionsFromEvents(events []sessionlog.Event, nowMS int64) []bridgedb.DashS
 		if sid == "" {
 			continue
 		}
+		if state == "active" && nowMS > 0 && s.LastActive > 0 &&
+			nowMS-s.LastActive*1000 >= staleAfter.Milliseconds() {
+			state = "lost"
+			reason = fmt.Sprintf("heartbeat stale %s (last_active=%d)", staleAfter, s.LastActive)
+		}
 		out = append(out, bridgedb.DashSession{
-			SessionID: sid, Trace: findSessionTrace(s), Backend: s.Backend,
+			SessionID: sid, LaneID: s.LaneID, ExternalID: s.ExternalID,
+			Trace: findSessionTrace(s), Backend: s.Backend,
 			State: state, StartedAt: s.Start, HeartbeatAt: s.LastActive,
 			EndedAt: s.End, ExitCode: s.Code, Reason: reason,
 			MetadataJSON: meta,
@@ -861,7 +889,7 @@ func EventInputs(events []sessionlog.Event, nowMS int64) []bridgedb.EventInput {
 		out = append(out, bridgedb.EventInput{
 			OccurredAt: occ, Source: "bridge", Level: level,
 			Kind: "session." + strings.ToLower(e.Kind), Trace: e.Trace,
-			SessionID: e.ID, Backend: e.Backend, Message: msg,
+			SessionID: e.ID, LaneID: e.LaneID, Backend: e.Backend, Message: msg,
 			PayloadJSON: string(payload),
 			DedupeKey:   fmt.Sprintf("sessionlog:%s:%s:%d:%s:%d", e.ID, e.Kind, e.TS, e.Trace, e.MS),
 		})

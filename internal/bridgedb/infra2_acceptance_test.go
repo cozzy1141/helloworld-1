@@ -64,6 +64,7 @@ func TestINFRA2MigrationNumberingAndNewTables(t *testing.T) {
 		"lanes",
 		"lane_evaluations",
 		"lane_inbox",
+		"lane_events",
 	} {
 		var name string
 		err := db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name=?`, table).Scan(&name)

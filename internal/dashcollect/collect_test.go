@@ -17,6 +17,7 @@ import (
 	"github.com/stickland1101/bridge/internal/bridgedb"
 	"github.com/stickland1101/bridge/internal/fslock"
 	"github.com/stickland1101/bridge/internal/sched"
+	"github.com/stickland1101/bridge/internal/sessionlog"
 	"github.com/stickland1101/bridge/internal/stateowner"
 	"github.com/stickland1101/bridge/internal/testsock"
 )
@@ -596,5 +597,23 @@ func TestCollectOnceConcurrentCollectsBothSucceed(t *testing.T) {
 		if got := countRows(t, db, table); got != want {
 			t.Fatalf("%s=%d want %d after concurrent collects", table, got, want)
 		}
+	}
+}
+
+func TestSessionsFromEventsAtClosesStaleHeartbeatAndKeepsIdentity(t *testing.T) {
+	now := time.Unix(10_000, 0)
+	events := []sessionlog.Event{{
+		TS: now.Add(-11 * time.Minute).Unix(), ID: "s-stale", Kind: "start",
+		LaneID: "lane-a", ExternalID: "ext-a",
+	}}
+	got := SessionsFromEventsAt(events, now.UnixMilli(), 10*time.Minute)
+	if len(got) != 1 {
+		t.Fatalf("sessions=%d want 1", len(got))
+	}
+	if got[0].State == "active" {
+		t.Fatalf("stale heartbeat stayed active: %+v", got[0])
+	}
+	if got[0].LaneID != "lane-a" || got[0].ExternalID != "ext-a" {
+		t.Fatalf("identity lost: %+v", got[0])
 	}
 }

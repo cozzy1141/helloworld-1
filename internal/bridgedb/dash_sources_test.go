@@ -69,3 +69,30 @@ func TestDashSourcesSnapshotPruneAndWatermarks(t *testing.T) {
 		t.Fatalf("query events: %+v err=%v", events, err)
 	}
 }
+
+func TestDashSessionEmptyIdentityDoesNotClobberKnownValues(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, Options{Path: filepath.Join(t.TempDir(), "bridge.db"), Role: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.SyncDashSessions(ctx, []DashSession{{
+		SessionID: "s-id", LaneID: "lane-1", ExternalID: "ext-1", State: "active", HeartbeatAt: 10,
+	}}, 1000); err != nil {
+		t.Fatal(err)
+	}
+	// A later observation without identity must not erase the join.
+	if _, err := st.SyncDashSessions(ctx, []DashSession{{
+		SessionID: "s-id", State: "active", HeartbeatAt: 20,
+	}}, 2000); err != nil {
+		t.Fatal(err)
+	}
+	rows, _, err := st.ListDashSessions(ctx)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("rows=%v err=%v", rows, err)
+	}
+	if rows[0].LaneID != "lane-1" || rows[0].ExternalID != "ext-1" {
+		t.Fatalf("identity clobbered: %+v", rows[0])
+	}
+}
