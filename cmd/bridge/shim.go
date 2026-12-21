@@ -640,6 +640,7 @@ func (r *shimRun) runRemoteSession(b client.Backend, c *client.Client, argv []st
 			return c.SessionTraced(ctx, r.remoteCwd, dialArgv, r.traceID)
 		},
 		Resume: resume,
+		Env:    nestedEnvFrom(os.Getenv),
 		Input:  r.stdinBuf,
 		Stdout: os.Stdout,
 		Stderr: os.Stderr,
