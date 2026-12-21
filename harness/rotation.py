@@ -1745,6 +1745,9 @@ def _finalize_pool_reason(out: Plan) -> None:
             clause = "min_serving top-up"
         elif ROLE_WARM in issued:
             clause = f"min_serving unmet {serving}/{floor}（缺口 {gap}）, warm 创建中"
+            if state.get("stagger_bypass"):
+                # 放行理由与输入同 pool_state；reason 里只给短句，细节看字段。
+                clause += "，错峰放行（低于 min_serving 先补缺口）"
         else:
             clause = f"min_serving unmet {serving}/{floor}（缺口 {gap}）, 未补位原因: {label}"
     else:
@@ -1954,8 +1957,9 @@ def _warm_stagger_remaining(
       时 active 已经到期；
     * 否则以**最年轻的可服务租约**为锚，等它满 ``stagger_s`` 再补 warm。
 
-    上限就是 ``stagger_s``：即最多让 serviceable 停在 1 约 30 分钟，不会
-    长期低于 min_serving；存活租约死亡后 serving 归零，立即解除等待。
+    错峰只是达标后的相位优化：调用方在 ``serving < min_serving`` 时必须放行
+    （见 ``_capacity_actions``），这里只负责算“若错峰生效还要等多久”。
+    上限就是 ``stagger_s``；存活租约死亡后 serving 归零，立即解除等待。
     """
     stagger_s = max(0.0, float(getattr(cfg, "stagger_s", 0.0) or 0.0))
     if stagger_s <= 0 or serving <= 0 or active is None:
@@ -2107,10 +2111,19 @@ def _capacity_actions(
     if want_warm:
         wait_s = _warm_stagger_remaining(now, cfg, active, live, serving, unreachable)
         if wait_s > 0:
-            out.pool_state["top_up"] = ROLE_WARM
             out.pool_state["stagger_wait_s"] = wait_s
-            _block("stagger", f"warm 错峰等待 {wait_s:.0f}s（避免与 active 同生同死）")
-            return []
+            if serving < floor:
+                # 低于 min_serving：先补缺口，错峰只在达标后优化相位。
+                # 输入/缺口/放行理由都进 pool_state（随 last_plan 落盘可巡检）。
+                out.pool_state["stagger_bypass"] = "below_min_serving"
+                out.pool_state["stagger_bypass_detail"] = (
+                    f"serviceable {serving} < min_serving {floor}"
+                    f"（缺口 {floor - serving}），错峰等待 {wait_s:.0f}s 不挡补位"
+                )
+            else:
+                out.pool_state["top_up"] = ROLE_WARM
+                _block("stagger", f"warm 错峰等待 {wait_s:.0f}s（避免与 active 同生同死）")
+                return []
     role = ROLE_WARM if want_warm else ROLE_POOL
     out.pool_state["top_up"] = role
     # 可服务租约低于 min_serving 时才允许 T4 兜底（池已达标时 T4 不无谓扩容）。
