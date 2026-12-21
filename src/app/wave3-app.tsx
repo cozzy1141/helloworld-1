@@ -99,6 +99,7 @@ import {
 } from "../providers/modelPicker.ts";
 import { SessionManager } from "../session/manager.ts";
 import {
+  branchThinkingLevel,
   downloadSessionExport,
   forkSessionAt,
   navigateSessionTo,
@@ -1012,6 +1013,12 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
       terminal.pushLine("system", `跳转失败：${result.error.message}`);
       return;
     }
+    // The branch may sit before a later thinking_level_change: restore its
+    // level so the selector and the next turn match the branch just selected.
+    const branchLevel = branchThinkingLevel(manager, settings.thinkingLevel);
+    if (branchLevel !== settings.thinkingLevel) {
+      updateSettings({ thinkingLevel: normalizeThinkingLevel(branchLevel) });
+    }
     saveActiveSession();
     setSessionRev((value) => value + 1);
     terminal.pushLine("system", `已跳转到条目 ${entryId.slice(0, 8)}，后续写入从这里继续分支。`);
@@ -1026,6 +1033,10 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
     if (!result.ok) {
       terminal.pushLine("system", `fork 失败：${result.error.message}`);
       return;
+    }
+    const branchLevel = branchThinkingLevel(manager, settings.thinkingLevel);
+    if (branchLevel !== settings.thinkingLevel) {
+      updateSettings({ thinkingLevel: normalizeThinkingLevel(branchLevel) });
     }
     saveActiveSession();
     setSessionRev((value) => value + 1);
