@@ -823,17 +823,7 @@ func (s *Server) startSession(id, token, commandID, cwd string, argv []string, t
 	}
 	// 会话专属临时目录：Windows 原生 serve 没有 POSIX wrapper，只能在这里
 	// 直接写进子进程环境；同机多会话不再共用 %TEMP%。建目录失败只降级。
-	extraEnv := s.sessionTmpEnv(id)
-	// 嵌套 env 继承：仅首次创建会话时合并，会话专属 TMP/TEMP/TMPDIR 优先，
-	// 不让调用方覆盖隔离目录。
-	for k, v := range sanitizeSessionEnv(env) {
-		if extraEnv == nil {
-			extraEnv = map[string]string{}
-		}
-		if _, reserved := extraEnv[k]; !reserved {
-			extraEnv[k] = v
-		}
-	}
+	extraEnv := mergeSessionEnv(s.sessionTmpEnv(id), env)
 	// Real credential spawn gate at session start. It runs before the session
 	// manager lock and before startProc; a rejection releases the slot and
 	// returns an explicit start error (never falls back to a static PAT).
@@ -904,8 +894,24 @@ func (s *Server) startSession(id, token, commandID, cwd string, argv []string, t
 	return sess, nil
 }
 
-// sessionTmpEnv 返回会话专属的 TMP/TEMP/TMPDIR。目录建在 pi sessions 根下，
-// 与其他会话隔离；失败返回 nil，让子进程继续用平台默认临时目录。
+// mergeSessionEnv 合并会话专属 env 与嵌套 env：会话专属 TMP/TEMP/TMPDIR
+// 优先，调用方同名键不覆盖隔离目录。
+func mergeSessionEnv(base, env map[string]string) map[string]string {
+	clean := sanitizeSessionEnv(env)
+	if len(clean) == 0 {
+		return base
+	}
+	if base == nil {
+		base = map[string]string{}
+	}
+	for k, v := range clean {
+		if _, reserved := base[k]; !reserved {
+			base[k] = v
+		}
+	}
+	return base
+}
+
 // sanitizeSessionEnv 过滤嵌套 env：只接受合法变量名/无 NUL 值，并限制
 // 键数与总字节，避免异常 Hello 把子进程环境污染或撑爆。
 func sanitizeSessionEnv(in map[string]string) map[string]string {
@@ -934,6 +940,8 @@ func sanitizeSessionEnv(in map[string]string) map[string]string {
 	return out
 }
 
+// sessionTmpEnv 返回会话专属的 TMP/TEMP/TMPDIR。目录建在 pi sessions 根下，
+// 与其他会话隔离；失败返回 nil，让子进程继续用平台默认临时目录。
 func (s *Server) sessionTmpEnv(id string) map[string]string {
 	home := s.cfg.ChildHome
 	if home == "" {

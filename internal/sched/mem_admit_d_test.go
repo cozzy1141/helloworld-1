@@ -170,3 +170,74 @@ func TestAdmissionFailOpenAccounted(t *testing.T) {
 		t.Fatalf("state fail-open not accounted: %+v", st2)
 	}
 }
+
+// 默认策略的新预算字段必须是 0=不限，且两项旧 CLI 仍不排队（PASS_TO_PASS 明确约束）。
+func TestLocalBudgetDefaultsUnlimited(t *testing.T) {
+	p := DefaultPolicy()
+	if p.Local.MaxLocalMB != 0 || p.Local.MaxLocalCPUCores != 0 || p.Local.AdapterCPUCores != 0 ||
+		p.Local.MaxLocalCLI != 0 || p.Local.MaxLocalAdapters != 0 {
+		t.Fatalf("defaults must be 0=unlimited: %+v", p.Local)
+	}
+	p.Mode = ModeEnforce
+	p.Local.OverflowNoExecutor = boolPtr(false)
+	p.Agents["claude"] = AgentPolicy{Home: "local", Spill: "none"}
+	p.Agents["pi"] = AgentPolicy{Home: "local", Spill: "none"}
+	m, _ := newTestManager(t, p, testUsage(2000, 400, 0, 0))
+	cands := []Candidate{testCandidate("agent", 2600, 2400, 200)}
+	for i, agent := range []string{"claude", "pi"} {
+		d, err := m.Decide(Request{Key: "sid:def" + agent, Agent: agent, RemoteCapable: true, Candidates: cands})
+		if err != nil || d.Mode != DecisionLocal {
+			t.Fatalf("job %d %s should not queue by default: mode=%s err=%v", i, agent, d.Mode, err)
+		}
+	}
+}
+
+// XL 独占：XL 权重等于整机预算时，任一第二个本地会话都会超预算排队。
+func TestLocalWeightedMBExclusiveXL(t *testing.T) {
+	p := DefaultPolicy()
+	p.Mode = ModeEnforce
+	p.Local.OverflowNoExecutor = boolPtr(false)
+	p.Local.AgentWeightMB = map[string]int64{"xl": 1024, "pi": 1}
+	p.Local.MaxLocalMB = 1024
+	p.Agents["xl"] = AgentPolicy{Home: "local", Spill: "none"}
+	p.Agents["pi"] = AgentPolicy{Home: "local", Spill: "none"}
+	m, _ := newTestManager(t, p, testUsage(4000, 400, 0, 0))
+	cands := []Candidate{testCandidate("agent", 4600, 4400, 200)}
+	if d, err := m.Decide(Request{Key: "sid:xl", Agent: "xl", RemoteCapable: true, Candidates: cands}); err != nil || d.Mode != DecisionLocal {
+		t.Fatalf("XL alone should fit: %+v err=%v", d, err)
+	}
+	d, err := m.Decide(Request{Key: "sid:after-xl", Agent: "pi", RemoteCapable: true, Candidates: cands})
+	if err != nil || d.Mode != DecisionQueue || d.WaitReason != WaitReasonResourcePressureMem {
+		t.Fatalf("XL must exclude co-located work: mode=%s wait=%s err=%v", d.Mode, d.WaitReason, err)
+	}
+}
+
+// CPU 预算也计入 adapter CPU 权重（不是按进程个数）。
+func TestLocalCPUCoreBudgetIncludesAdapters(t *testing.T) {
+	p := DefaultPolicy()
+	p.Mode = ModeEnforce
+	p.Local.OverflowNoExecutor = boolPtr(false)
+	p.Local.AgentCPUCores = map[string]float64{"claude": 0.5}
+	p.Local.AdapterCPUCores = 0.5
+	p.Local.MaxLocalCPUCores = 1.0
+	p.Agents["claude"] = AgentPolicy{Home: "local", Spill: "none"}
+	m, _ := newTestManager(t, p, testUsage(2000, 400, 0, 2))
+	cands := []Candidate{testCandidate("agent", 2600, 2400, 200)}
+	d, _ := m.Decide(Request{Key: "sid:ad", Agent: "claude", RemoteCapable: true, Candidates: cands})
+	if d.Mode != DecisionQueue || d.WaitReason != WaitReasonResourcePressureCPU {
+		t.Fatalf("claude 0.5 + adapters 2*0.5 = 1.5 > 1.0 should queue cpu: mode=%s wait=%s", d.Mode, d.WaitReason)
+	}
+}
+
+// 显式 WaitPhase 优先于 Status；未知状态保持旧行为（返回空）。
+func TestClassifyWaitPhaseOrdering(t *testing.T) {
+	if got := ClassifyWaitPhase(CodegConnection{Status: "connected", WaitPhase: WaitPhaseToken}); got != WaitPhaseToken {
+		t.Fatalf("explicit wait_phase = %q", got)
+	}
+	if got := ClassifyWaitPhase(CodegConnection{Status: "waiting_token"}); got != WaitPhaseToken {
+		t.Fatalf("status fallback = %q", got)
+	}
+	if got := ClassifyWaitPhase(CodegConnection{Status: "connected"}); got != "" {
+		t.Fatalf("unknown should be empty, got %q", got)
+	}
+}
