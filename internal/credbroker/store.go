@@ -492,6 +492,22 @@ func (s *Store) Authorize(token, entry, repo, op, ref string) (*Capability, *Den
 	return c, nil
 }
 
+// AuthorizePush resolves the token and applies the push gate, including the
+// deletion dimension for merge-lane source cleanup.
+func (s *Store) AuthorizePush(token, entry, repo, ref string, deleteRef bool) (*Capability, *Denial) {
+	c, err := s.Lookup(token)
+	if err != nil {
+		if strings.TrimSpace(token) == "" {
+			return nil, &Denial{Code: CodeTokenMissing, Entry: entry, Op: OpPush, Hint: "no bearer token"}
+		}
+		return nil, &Denial{Code: CodeTokenMissing, Entry: entry, Op: OpPush, Hint: "unknown token"}
+	}
+	if d := c.AuthorizePush(s.clock(), entry, repo, ref, deleteRef); d != nil {
+		return c, d
+	}
+	return c, nil
+}
+
 // AuthorizeAIKey resolves a virtual key and applies the AI gate without
 // touching quota. Used by the model-listing endpoint, which is a read-only
 // discovery call and must not burn a chat request.

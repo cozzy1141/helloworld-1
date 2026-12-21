@@ -700,12 +700,57 @@ func (c *Capability) Authorize(now time.Time, entry, repo, op, ref string) *Deni
 		Hint: "ref is outside ref_allow or the lane policy"}
 }
 
+// mergeBetaCleanupGrant reports whether g is an explicit merge grant bound to
+// beta. Only the beta integration target carries source-branch cleanup
+// authority; other integration targets keep the old ref_allow-gated scope.
+// Malformed merge bindings fail closed.
+func mergeBetaCleanupGrant(g Grant) bool {
+	target, has, err := mergeGrantTarget(g)
+	return err == nil && has && target == MergeRefBeta
+}
+
+// mergeBetaSourceDeleteAllowed is the static half of merge-lane cleanup: a
+// beta-bound merge grant may delete a fix/feat source branch even without
+// ordinary ref_allow patterns. Protected refs, other namespaces and ref_deny
+// stay closed; checkAncestry still has to prove the live source tip is merged
+// into the live beta tip before the deletion reaches upstream.
+func (c *Capability) mergeBetaSourceDeleteAllowed(entry, ref string) bool {
+	if protectedDelete(ref) || !deletableSourceRef(ref) {
+		return false
+	}
+	g := c.grant(entry)
+	if g == nil || !containsOp(g.Ops, OpPush) || !mergeBetaCleanupGrant(*g) {
+		return false
+	}
+	for _, pat := range g.RefDeny {
+		if matchRef(pat, ref) {
+			return false
+		}
+	}
+	return true
+}
+
+// AuthorizePush applies the push policy, with the deletion dimension made
+// explicit. A beta-bound merge grant can delete merged fix/feat sources even
+// when its ordinary ref_allow has no source patterns; ordinary (non-delete)
+// pushes are judged exactly like Authorize.
+func (c *Capability) AuthorizePush(now time.Time, entry, repo, ref string, deleteRef bool) *Denial {
+	d := c.Authorize(now, entry, repo, OpPush, ref)
+	if d == nil || !deleteRef {
+		return d
+	}
+	if d.Code == CodeScopeExceeded && c.mergeBetaSourceDeleteAllowed(entry, ref) {
+		return nil
+	}
+	return d
+}
+
 // checkDeleteGrant is the static deletion gate used by both relays after
 // scoped push authorization (and by tests): only fix/feat source branches
-// inside the capability's push scope survive it. It deliberately does not
-// require Grant.Delete: the merge-lane cleanup path uses the ordinary
-// delete-less lane capability, and checkAncestry still has to prove the live
-// source tip is an ancestor of the live beta tip before any deletion reaches
+// survive it, either inside the capability's ref_allow push scope or under a
+// beta-bound explicit merge grant (merge-lane cleanup). It deliberately does
+// not require Grant.Delete: checkAncestry still has to prove the live source
+// tip is an ancestor of the live beta tip before any deletion reaches
 // upstream. A missing/mismatched grant, ref_deny or protected/other namespace
 // fails closed here. Explicit Delete grants never widen this gate.
 func (c *Capability) checkDeleteGrant(entry, ref string) *Denial {
@@ -714,7 +759,8 @@ func (c *Capability) checkDeleteGrant(entry, ref string) *Denial {
 			Hint: "ref deletion is limited to merged fix/feat source branches; protected refs are never deletable"}
 	}
 	g := c.grant(entry)
-	if g == nil || !containsOp(g.Ops, OpPush) || !matchAnyRef(g.RefAllow, ref) {
+	if g == nil || !containsOp(g.Ops, OpPush) ||
+		(!matchAnyRef(g.RefAllow, ref) && !mergeBetaCleanupGrant(*g)) {
 		return &Denial{Code: CodeDeleteDenied, Entry: entry, Op: OpPush, Scope: ref,
 			Hint: "ref deletion is outside the capability's push scope"}
 	}
