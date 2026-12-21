@@ -1,10 +1,10 @@
 # 存量重复代码盘点与模块化分批方案（colab-lab）
 
 - Lane：`COLAB-DEDUP-INVENTORY-DONE`
-- Marker：`COLAB-DEDUP-INVENTORY-CHECKPOINT`（本提交是 30 分钟 checkpoint；最终提交为 `COLAB-DEDUP-INVENTORY-DONE`）
+- Marker：`COLAB-DEDUP-INVENTORY-DONE`
 - Branch：`fix/colab-dedup-inventory-20261221`
 - Date：2026-12-21
-- Baseline：beta `f5a4004a970794f4ba81238e00b7c3b22f5ba150`（`git ls-remote` 实核）；线上 colab `main`/HEAD `d1fe1e090bff83540d22a0e8b74f3a7de00e20c5`
+- Baseline（最终 `git ls-remote` 实核）：beta `f5a4004a970794f4ba81238e00b7c3b22f5ba150`（未动）；main `9af86124c9705bd07076aa38851394d3dedfccd3`（任务开始时线上 colab 为 `d1fe1e090bff83540d22a0e8b74f3a7de00e20c5`，期间 main 已前进）
 - Isolation：`/work/colab-dedup-1245`；会话目录 `/tmp/lane-dedup-colab-1245/`
 - Nature：**纯文档/报告，无冒烟**。本 lane 不改产品代码、不重构、不部署、不推 main/beta。
 
@@ -24,9 +24,7 @@
 - 基线以 `git ls-remote origin HEAD beta main` 实核，不信本地缓存。
 - 只读调查：`rg` 定位 + 小段 `sed -n` 阅读；不整读大文件。
 - Python 克隆组：按函数/方法体做归一化 AST 序列（去 docstring、标识符/常量归一），用 `difflib` 分组；Shell 按去注释行做匹配段。排除 `reports/`、`docs/reports/`、`artifacts/`、`results/`、`notebooks/`、`tests/fixtures/`（归档证据/生成物/夹具）。
-- 复跑命令（会话内工具，156 行，只读）：
-  - `cd /work/colab-dedup-1245 && python3 /tmp/lane-dedup-colab-1245/dup_inventory.py --root . --min-lines 8`
-  - 近似克隆实验：`near075.txt`（≥10 行、ratio≥0.75、非 tests）；8 行窗口滚动块：`block_dups.txt`。
+- 复跑口径：会话内有一个 156 行只读盘点脚本 `dup_inventory.py --root . --min-lines 8`（临时，未入库；会话迁移后可能不存在），其口径见本节。近似克隆实验参数为 ≥10 行、ratio≥0.75、非 tests；另有 8 行窗口滚动块匹配。关键证据可用文末 `rg` 命令复跑。
 - 行数口径：克隆组按“最大副本行数 × (副本数−1)”计“额外重复行”，是下界，不含语义相同的不同写法。
 - “真相同”= 归一化后逐行相同/几乎相同且行为契约一致；“表面相似”= 形状像但状态机、返回值或失败语义不同。
 
@@ -41,7 +39,7 @@
 | H3 | chromium deps 清单有五个落点 | **CONFIRMED** | `tests/test_chromium_deps.py:165 test_five_landing_points_same_lists` 钉住：colab 模板、kaggle 模块、kernel-blocking 渲染 python、vm-systemd 渲染 bash、docker bake。常量在 `colab_templates.py:2073/2101/2124`、`kaggle/bootstrap.py:1678/1706/1729`、`provider_bootstrap.py:116/144/167`，三表合计 75 行 × 5 落点。 |
 | H4 | lane.env / per-repo env 解析在 credential 与 workspace 两条链路各写一份 | **CONFIRMED** | `gitcred_capability.py:1013-1030` 与 `workspace_provision.py:370-387` 的 `_parse_print_env` 完全相同（18L）；`_parse_lease_env` ↔ `_parse_lane_env_text` ratio 0.73（14 匹配行；差异只在空值兜底与键集合常量）；`repo_env_filename` 同源（`gitcred_capability.py:379` 注释明说）；`LEASE_ENV_FILE_ENV`/`LEASE_ENV_DEFAULT_PATHS` 两处重复定义（`gitcred_capability.py:73-82`、`workspace_provision.py:73-82`）。 |
 | H5 | `/v1/health` 探活有多份实现 | **CONFIRMED** | 4 份：`serve_client.py:74-88`、`rotation_controller.py:456-478`、`rotation_rescue.py:326-343`、`kaggle_lease.py:954-987`。`modelscope_lease.py` 反过来复用了 `rc.read_backend_health`（正面例子）。 |
-| H6 | 原子写工具重复 | **CONFIRMED** | 12 个定义/11 个文件（见 F7）。`disk_guard.py:46/79` 是既有共享实现，但 `modelscope_lease.py:601`、`provider_lifecycle.py:97`、`relay_policy.py:153`、`lease_params.py:1023`、`admin_pools.py:234`、`acp_env.py:109`、`acp_agent_env_migrate.py:108`、`executor_loader.py:741`、`sync_executor_loader.py:282` 各自实现。 |
+| H6 | 原子写工具重复 | **CONFIRMED** | 15 个定义/13 个文件；去掉 `disk_guard` 的 canonical 实现与 `kaggle_lease` 的两个委托 wrapper，仍有 11 份独立实现（见 F7）。`disk_guard.py:46/79` 是既有共享实现，但 `modelscope_lease.py:601`、`provider_lifecycle.py:97`、`relay_policy.py:153`、`lease_params.py:1023`、`admin_pools.py:234`、`acp_env.py:109`、`acp_agent_env_migrate.py:108`、`executor_loader.py:741`、`sync_executor_loader.py:282` 各自实现。 |
 | H7 | 指数退避公式多处重写 | **CONFIRMED** | `scheduler.py:52`、`kaggle_lease.py:2565-2570`、`modelscope_lease.py:526-536` 与模板镜像 `1215-1223`、`executor_lease.py:7046` 与 `7615`；另有 `disk_guard.ExponentialBackoff` 共享类、`prized_provider.py:150-175` 的 503/429 重试。 |
 | H8 | 测试夹具与路径样板大量重复 | **CONFIRMED** | 136 个测试文件、**没有** `tests/conftest.py`；131/136 文件手写 `sys.path.insert`（148 行）、114 文件定义 `ROOT`；纯测试克隆组 26 个、额外重复 521 行（`account_dicts`×6、`create`×4、`_lease_row`×3 等）。 |
 | H9 | workspace 同步代码是复制粘贴重灾区 | **REJECTED（按现有证据）** | 各层职责不同：`executor_lease.py:340-521/1883-2010`（源分类+tar）、`workspace_provision.py:708+`（checkout）、`rotation_rescue.py:376-410/814+`（Stop 前抢救）、`drive_scheduler.py`/`vault_backup.py`（rclone，且 drive_scheduler 已 import `vault_backup.Rclone`）。只有 `default_workspace_fetch` ↔ `..._to_file` 的 tar argv 有 14 匹配行（`executor_lease.py:1949-1981` ↔ `1983-2015`）。 |
@@ -121,12 +119,12 @@
 
 ### F7 Kaggle-Colab 共用逻辑 / 小工具
 
-- `colab_templates` ↔ `kaggle/bootstrap` 286L；`kaggle_lease` ↔ `modelscope_lease` 301L 同名匹配。
+- `colab_templates` ↔ `kaggle/bootstrap` 286L；`kaggle_lease` ↔ `modelscope_lease` 同名函数 249 匹配行（块 ≥4 行）。
 - marker：`admin_pools.py:154-230` vs `sentinel.py:52-91`（3 个函数近同，约 45L + 2 个常量）。
 - `_number` 3 份完全相同：`sentinel.py:41`、`admin_pools.py:147`、`provider_status.py:111`。
 - `_as_int/_as_float`：`kaggle_lease.py:292/299` = `modelscope_lease.py:177/184`。
 - `utc_day`：`kaggle_lease.py:464` = `modelscope_lease.py:192`。
-- 原子写 12 个定义/11 文件（见 H6）。
+- 原子写 15 个定义/13 文件；独立实现 11 份（见 H6）。
 - 判定：小工具**真相同**；控制器主体**分叉**。
 
 ### F8 脚本
@@ -184,7 +182,7 @@
 | `vault_backup.Rclone` | `drive_scheduler`、`admin_app` | — | 2 处复用（正面例子）。 |
 | `logging_setup` | `admin_app`、`bridge_executor`、`colab_proxy` | 看护脚本仍自带 shell 日志 | 4 个入口已统一；shell 脚本是另一语言。 |
 | `claim` | `kaggle_lease`、`modelscope_lease` 控制器 | 客户端 `claim_config` ×3（模板/kernel 内） | 客户端要在单文件 kernel 里跑，不能 import harness。 |
-| `lease_params` | `recalibrate.py`、`supply_policy.py` | 三个租约控制器都不 import | 命名像共享参数，实际未被控制器采用；需确认是历史遗留还是别处规划。 |
+| `lease_params` | `recalibrate.py`、`supply_policy.py` | 三个租约控制器都不 import | 它是生存/危害模型参数（`BUCKET_EDGES`、`DEFAULT_WINDOW_S` 等），不是租约生命周期参数；控制器不 import 是合理的，只是名字易误导。 |
 
 ## 4. 模块化分批
 
@@ -268,14 +266,14 @@
 5. **`admin_app` 路由对**：`_route_job_artifact` 与 `_route_job_log` 0.83、`_route_lease_create` 与 `_route_lease_ensure` 0.76；路径、权限、返回体不同，合并会制造分支地狱。
 6. **`vault_backup` 的 Drive/OneDrive 操作**：`delete_drive_account` 与 `delete_onedrive_account` 0.83，但远端后端、OAuth section、错误语义不同；共享的应是 `Rclone`/Vault 原语，不是这两个函数。
 7. **同一测试文件内的 `setUp` 重复**（`test_rotation_controller.py:205-212` 与 `2036-2043`）：不同测试类故意隔离状态；抽基类会把两个 fixture 生命周期耦合。只在语义确实相同时抽 helper。
-8. **原子写的格式差异**：`relay_policy` 用 indent=1、`rotation_controller` 用尾换行、`provider_lifecycle` 用 sort_keys。统一实现时必须显式传格式，不能为了“一个函数”改变磁盘字节。
+8. **同名常量 ≠ 同语义**：`DEFAULT_CLAIM_TTL_S` 在 `kaggle_lease.py:213` 是 32400（队列+注册余量），在 `modelscope_lease.py:125` 是 600。合并常量会直接改行为。
+9. **原子写的格式差异**：`relay_policy` 用 indent=1、`rotation_controller` 用尾换行、`provider_lifecycle` 用 sort_keys。统一实现时必须显式传格式，不能为了“一个函数”改变磁盘字节。
 
 ## 6. UNKNOWN
 
 - **跨仓拷贝**（bridge、deploy 等）：只有 `bridge_executor_keepalive.sh:3` 的注释证据；本仓无对应源码，无法实核。**UNKNOWN**，不跨仓克隆凑数。
 - **运行期模板漂移**：仓库里的镜像与真实 kernel/Space 里跑的是否一致，仅有部分测试钉住（chromium、gitcred staging）；其余无运行时样本。**UNKNOWN**。
 - **生产状态文件形态**：沙箱内没有真实 `rotation.json`、`provider-status.json`、`kaggle-lease-state.json`；B5 的 golden 需要从脱敏样本取得。**UNKNOWN**。
-- **`lease_params.py` 是否已死代码**：控制器都不 import，只有 recalibrate/supply_policy 用；是历史遗留还是给未来用，未确认。**UNKNOWN**。
 - **跨仓共享包通路**：是否存在可放共享模块的包/镜像，本仓内无法判定。**UNKNOWN**。
 
 ---
@@ -285,7 +283,8 @@
 ```bash
 cd /work/colab-dedup-1245
 git ls-remote origin HEAD beta main
-python3 /tmp/lane-dedup-colab-1245/dup_inventory.py --root . --min-lines 8
+# 会话内只读盘点脚本（临时，未入库）：dup_inventory.py --root . --min-lines 8；
+# 其口径见 §0，会话迁移后该临时文件可能不存在，关键证据以下面的 rg 命令为准
 rg -n 'strike|kernel_dead|404' harness/kaggle_lease.py harness/modelscope_lease.py
 rg -n 'urlopen' harness/*.py kaggle/*.py
 rg -n 'def _atomic_write_json|def .*atomic.*write|def write_secure' harness/*.py kaggle/*.py
