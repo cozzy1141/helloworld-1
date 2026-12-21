@@ -1183,7 +1183,6 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
     // hop, no unlock step: fill it once and the very next send uses it.
     if (!active.apiKey.trim()) {
       const note = "未配置 API key，请在「模型与网关」填写。";
-      appendTranscript({ role: "assistant", content: [{ type: "text", text: note }], timestamp: new Date().toISOString() });
       setGeneration((current) => ({ ...current, phase: "error", status: note, totalMs: Date.now() - startedAt }));
       rememberFailed();
       return;
