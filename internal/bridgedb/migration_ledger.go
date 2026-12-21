@@ -171,8 +171,17 @@ func (s *Store) applyMigrations(ctx context.Context, tx *sql.Tx, list []migratio
 			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(version),0)+1 FROM schema_migrations`).Scan(&version); err != nil {
 				return fmt.Errorf("bridgedb: allocate compatibility version for %s: %w", id, err)
 			}
-			if version <= int64(CurrentSchemaVersion) {
-				version = int64(CurrentSchemaVersion) + 1
+			// Timestamp migrations always sort above every frozen legacy
+			// version. CurrentSchemaVersion is the binary's expected
+			// high-water, not a floor applied on top of the ledger.
+			legacyMax := int64(0)
+			for _, candidate := range list {
+				if int64(candidate.Version) > legacyMax {
+					legacyMax = int64(candidate.Version)
+				}
+			}
+			if version <= legacyMax {
+				version = legacyMax + 1
 			}
 			if version <= 0 {
 				return fmt.Errorf("%w: compatibility version overflow for %s", ErrInvalid, id)

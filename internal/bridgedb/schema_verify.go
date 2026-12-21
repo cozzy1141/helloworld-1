@@ -13,14 +13,16 @@ import (
 // DDL ran: half-completed/partially restored databases can advertise v12 (or
 // v13) while missing a table, column, or index.
 type schemaTableRequirement struct {
-	Version int
-	Name    string
-	Columns []string
+	Version     int
+	MigrationID string
+	Name        string
+	Columns     []string
 }
 
 type schemaIndexRequirement struct {
-	Version int
-	Name    string
+	Version     int
+	MigrationID string
+	Name        string
 }
 
 var requiredSchemaTables = []schemaTableRequirement{
@@ -49,6 +51,24 @@ var requiredSchemaTables = []schemaTableRequirement{
 		Name:    "lane_events",
 		Columns: []string{"event_id", "lane_id", "kind", "from_state", "to_state", "source", "external_id", "reason", "payload_json", "created_at"},
 	},
+	{
+		Version:     pipelineTablesSchemaVersion,
+		MigrationID: "20261221214736_pipeline_tables",
+		Name:        "changes",
+		Columns:     []string{"change_id", "repo", "branch", "lane_id", "external_id", "head_sha", "marker", "state", "source", "created_at_ms", "updated_at_ms", "metadata_json"},
+	},
+	{
+		Version:     pipelineTablesSchemaVersion,
+		MigrationID: "20261221214736_pipeline_tables",
+		Name:        "trains",
+		Columns:     []string{"train_id", "change_id", "repo", "branch", "lane_id", "head_sha", "marker", "state", "phase", "source", "created_at_ms", "updated_at_ms", "deployed_at_ms", "metadata_json"},
+	},
+	{
+		Version:     pipelineTablesSchemaVersion,
+		MigrationID: "20261221214736_pipeline_tables",
+		Name:        "pipeline_events",
+		Columns:     []string{"event_id", "event_key", "change_id", "train_id", "lane_id", "kind", "from_state", "to_state", "source", "reason", "payload_json", "created_at_ms"},
+	},
 }
 
 var requiredSchemaIndexes = []schemaIndexRequirement{
@@ -57,6 +77,16 @@ var requiredSchemaIndexes = []schemaIndexRequirement{
 	{Version: laneEventsSchemaVersion, Name: "idx_lane_events_lane"},
 	{Version: laneEventsSchemaVersion, Name: "idx_lane_events_created"},
 	{Version: laneEventsSchemaVersion, Name: "idx_lane_events_kind"},
+	{Version: pipelineTablesSchemaVersion, MigrationID: "20261221214736_pipeline_tables", Name: "idx_changes_lane"},
+	{Version: pipelineTablesSchemaVersion, MigrationID: "20261221214736_pipeline_tables", Name: "idx_changes_state_updated"},
+	{Version: pipelineTablesSchemaVersion, MigrationID: "20261221214736_pipeline_tables", Name: "idx_changes_repo_branch"},
+	{Version: pipelineTablesSchemaVersion, MigrationID: "20261221214736_pipeline_tables", Name: "idx_trains_change"},
+	{Version: pipelineTablesSchemaVersion, MigrationID: "20261221214736_pipeline_tables", Name: "idx_trains_state_updated"},
+	{Version: pipelineTablesSchemaVersion, MigrationID: "20261221214736_pipeline_tables", Name: "idx_trains_lane"},
+	{Version: pipelineTablesSchemaVersion, MigrationID: "20261221214736_pipeline_tables", Name: "idx_pipeline_events_change"},
+	{Version: pipelineTablesSchemaVersion, MigrationID: "20261221214736_pipeline_tables", Name: "idx_pipeline_events_train"},
+	{Version: pipelineTablesSchemaVersion, MigrationID: "20261221214736_pipeline_tables", Name: "idx_pipeline_events_lane"},
+	{Version: pipelineTablesSchemaVersion, MigrationID: "20261221214736_pipeline_tables", Name: "idx_pipeline_events_kind_created"},
 }
 
 type schemaQueryer interface {
@@ -106,6 +136,9 @@ func verifySchema(ctx context.Context, q schemaQueryer, diskVersion int) error {
 		if req.Version > limit {
 			continue
 		}
+		if req.MigrationID != "" && !registryHasMigrationID(migrations, req.MigrationID) {
+			continue
+		}
 		var n int
 		if err := q.QueryRowContext(ctx,
 			`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, req.Name).Scan(&n); err != nil {
@@ -144,6 +177,9 @@ func verifySchema(ctx context.Context, q schemaQueryer, diskVersion int) error {
 		if req.Version > limit {
 			continue
 		}
+		if req.MigrationID != "" && !registryHasMigrationID(migrations, req.MigrationID) {
+			continue
+		}
 		var n int
 		if err := q.QueryRowContext(ctx,
 			`SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?`, req.Name).Scan(&n); err != nil {
@@ -153,5 +189,32 @@ func verifySchema(ctx context.Context, q schemaQueryer, diskVersion int) error {
 			return fmt.Errorf("%w: version %d missing index %s", ErrSchemaIncomplete, req.Version, req.Name)
 		}
 	}
+	if limit > laneEventsSchemaVersion {
+		for _, m := range migrations {
+			if m.ID == "" {
+				continue
+			}
+			var checksum string
+			err := q.QueryRowContext(ctx, `SELECT checksum FROM schema_migrations WHERE name=?`, m.ID).Scan(&checksum)
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("%w: missing schema_migrations row %s", ErrSchemaIncomplete, m.ID)
+			}
+			if err != nil {
+				return fmt.Errorf("bridgedb: verify schema %s ledger: %w", m.ID, err)
+			}
+			if checksum != migrationChecksum(m) {
+				return fmt.Errorf("%w: migration %s (%s)", ErrMigrationChanged, m.ID, m.Name)
+			}
+		}
+	}
 	return nil
+}
+
+func registryHasMigrationID(list []migration, id string) bool {
+	for _, m := range list {
+		if m.ID == id {
+			return true
+		}
+	}
+	return false
 }
