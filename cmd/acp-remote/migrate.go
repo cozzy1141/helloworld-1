@@ -33,6 +33,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/stickland1101/bridge/internal/client"
+	"github.com/stickland1101/bridge/internal/credbroker"
 	"github.com/stickland1101/bridge/internal/piauth"
 	"github.com/stickland1101/bridge/internal/preflight"
 	"github.com/stickland1101/bridge/internal/procsample"
@@ -855,6 +856,47 @@ func (r *acpRunner) prepareMigrationLease(ctx context.Context, target preflight.
 	return c, argv, envPath, nil
 }
 
+// existingCheckoutEvidence reports whether the destination workspace is an
+// existing checkout already bound to repo. It is read-only and local to the
+// executor: no origin fetch, so a transient probe cannot amplify into another
+// network failure. The origin must name the same exact repository.
+func (r *acpRunner) existingCheckoutEvidence(ctx context.Context, c workspaceSyncClient, repo string) (bool, string) {
+	if r == nil || r.cfg == nil || c == nil {
+		return false, ""
+	}
+	dir := strings.TrimSpace(r.cfg.remoteCwd)
+	if dir == "" || strings.TrimSpace(repo) == "" {
+		return false, ""
+	}
+	p := r.probeCheckoutFacts(ctx, c, dir)
+	if !p.Exists || !p.GitDir || !p.HeadOK || strings.TrimSpace(p.Origin) == "" {
+		return false, ""
+	}
+	got, err := repoFromRemoteURL(p.Origin)
+	if err != nil {
+		return false, ""
+	}
+	want, err := credbroker.NormalizeRepoBinding(repo)
+	if err != nil || got != want {
+		return false, ""
+	}
+	return true, "origin_matches head_ok=true"
+}
+
+// resumableProbeSuspend turns an interrupted probe wait into a resumable
+// result. It deliberately avoids the old fatal "cancelled": the session can be
+// resumed (same sid, same workspace), and the reason is settled in the task log.
+func resumableProbeSuspend(last sessionclient.Result, pf *credRepoProbeFailure) sessionclient.Result {
+	last.Migratable = true
+	last.Exited = false
+	last.ErrorCode = "repo_probe_transient"
+	last.Reason = "repo probe transient; migration suspended"
+	if pf != nil && pf.Repo != "" {
+		last.Reason += " repo=" + pf.Repo
+	}
+	return last
+}
+
 // migrateSession 在租约级传输死亡后把会话迁到健康租约继续跑。
 //
 // 返回 (最终结果, 最终 client, 最终租约, fatal)。fatal 非空表示预算耗尽——
@@ -942,6 +984,7 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 	cursor := session.ReadCursor{}
 	redrives := 0
 	noAltWait := 0
+	probeSuspendWait := 0
 	suspendActive := false
 	suspendRegistered := false
 	releaseSuspend := func() {}
@@ -1337,11 +1380,60 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 						r.cfg.trace, tgtName, nextName, target.Lease.ID, pf.Repo, pf.FailureClass,
 						attempt, maxAttempts, wait.Round(time.Millisecond), pf.StatusCode)
 					if !r.migrationSleep(wait) {
-						return mres, mc, target, &stepResult{action: stepFatal, code: 1, fatal: "cancelled"}
+						// Interrupted wait (pause/context): do not convert it
+						// into an unrecoverable cancelled result. The session is
+						// resumable (same sid, same workspace).
+						r.logf("CRED-DISPATCH-PROBE-SUSPEND-INTERRUPTED trace=%s backend=%s class=%s attempt=%d/%d; resumable result",
+							r.cfg.trace, tgtName, pf.FailureClass, attempt, maxAttempts)
+						return resumableProbeSuspend(last, pf), mc, target, nil
 					}
+					// Abandon this half-open session on the target before
+					// preparing the same lease again; otherwise the next
+					// session/load races a stale pump on the same sid.
+					r.teardownExhausted(mc, true)
 					cur, curName = mc, tgtName
 					continue
 				}
+				// Still transient after the shared probe budget: a migration
+				// is resumable, so suspend with backoff instead of ending the
+				// lane. The suspend window is bounded by suspendDeadline and
+				// every wait is logged; the final exhausted path is a
+				// structured blocked result, never a bare cancelled.
+				r.resetRepoProbeRetryBudget()
+				noAlt = "repo_probe_transient"
+				now := r.migrationNow()
+				if !suspendActive && ledger.slotsLeft() && suspendDeadline.After(deadline) {
+					deadline = suspendDeadline
+					suspendActive = true
+				}
+				remaining := deadline.Sub(now)
+				if remaining <= 0 {
+					break
+				}
+				if !suspendRegistered {
+					releaseSuspend = registerNoAltSuspend(r.cfg.trace, noAlt)
+					suspendRegistered = true
+					lastHB = now
+				}
+				suspendWait := migrationNoAltBackoff(cfg.recheck, probeSuspendWait)
+				if suspendWait > remaining {
+					suspendWait = remaining
+				}
+				probeSuspendWait++
+				ledger.bumpSuspend(suspendWait)
+				r.logf("CRED-DISPATCH-PROBE-SUSPEND trace=%s backend=%s lease=%s repo=%s class=%s wait=%s n=%d elapsed=%s remaining=%s harvest_unreachable=%v",
+					r.cfg.trace, tgtName, target.Lease.ID, pf.Repo, pf.FailureClass,
+					suspendWait.Round(time.Millisecond), probeSuspendWait, now.Sub(start).Round(time.Millisecond),
+					remaining.Round(time.Millisecond), isoHarvest.Unreachable)
+				if !r.migrationSleep(suspendWait) {
+					r.logf("CRED-DISPATCH-PROBE-SUSPEND-INTERRUPTED trace=%s backend=%s class=%s wait=%s; resumable result",
+						r.cfg.trace, tgtName, pf.FailureClass, suspendWait.Round(time.Millisecond))
+					return resumableProbeSuspend(last, pf), mc, target, nil
+				}
+				r.teardownExhausted(mc, true)
+				delete(tried.attempts, migrationLeaseGeneration(target))
+				cur, curName = mc, tgtName
+				continue
 			}
 			s := r.repoProbeBlockedResult(pf, tgtName)
 			return mres, mc, target, &s
@@ -1355,8 +1447,8 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 			if att.degraded {
 				result = "degraded_replay"
 			}
-			r.logf("MIGRATE-OK trace=%s from=%s to=%s dur=%s load=%s degraded=%v exited=%v code=%d",
-				r.cfg.trace, srcName, tgtName, r.migrationNow().Sub(start), att.took, att.degraded, mres.Exited, mres.Code)
+			r.logf("MIGRATE-OK trace=%s from=%s to=%s dur=%s load=%s degraded=%v probe_degraded=%s exited=%v code=%d",
+				r.cfg.trace, srcName, tgtName, r.migrationNow().Sub(start), att.took, att.degraded, r.takeRepoProbeDegraded(), mres.Exited, mres.Code)
 			r.migrateEvent("done", curName, tgtName, r.migrationNow().Sub(step), result, false)
 			r.inflight.releaseAll()
 			if !mres.Exited && mres.Migratable {
@@ -2024,7 +2116,15 @@ func (r *acpRunner) runMigratedSession(ctx context.Context, c *client.Client, ar
 		OnWelcome: func(wel proto.Welcome) {
 			// After the replacement session spawns, probe the newly bound repo
 			// with the replacement capability before forwarding any prompt.
+			// The workspace checkout is evidence only for a transient probe;
+			// it never turns a deterministic denial into a pass.
+			r.setRepoProbeMigration(true)
+			r.setRepoProbeEvidence(func(ctx context.Context, repo string) (bool, string) {
+				return r.existingCheckoutEvidence(ctx, c, repo)
+			})
 			r.verifyDispatchRepoAccess(runCtx, backend)
+			r.setRepoProbeEvidence(nil)
+			r.setRepoProbeMigration(false)
 			if runCtx.Err() != nil {
 				return
 			}
