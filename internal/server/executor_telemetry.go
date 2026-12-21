@@ -113,14 +113,14 @@ func (s *Server) executorDescriptor(now time.Time) execmodel.Descriptor {
 	tel := sysprobe.ReadExecutorTelemetry()
 	rt := runtimeLeaseFromEnv()
 	d := execmodel.Descriptor{
-		Name:            s.cfg.Name,
-		Host:            hostname(),
-		OS:              runtime.GOOS,
-		Version:         s.cfg.BridgeVersion,
-		Source:          execmodel.SourceResident,
-		RunningSessions: i64ptr(atomic.LoadInt64(&s.sessions)),
-		CPUCores:        intPtr(runtime.NumCPU()),
-		Capabilities:    s.executorCapabilities(),
+		Name:         s.cfg.Name,
+		Host:         hostname(),
+		OS:           runtime.GOOS,
+		Version:      s.cfg.BridgeVersion,
+		Source:       execmodel.SourceResident,
+		Sessions:     i64ptr(atomic.LoadInt64(&s.sessions)),
+		CPUCores:     intPtr(runtime.NumCPU()),
+		Capabilities: s.executorCapabilities(),
 	}
 	uptime := int64(now.Sub(s.started) / time.Second)
 	if uptime >= 0 {
@@ -139,7 +139,7 @@ func (s *Server) executorDescriptor(now time.Time) execmodel.Descriptor {
 		d.Load1 = &v
 	}
 	if rt.Kind != "" || rt.ID != "" || rt.ExpiresAt > 0 || rt.Status != "" {
-		d.Source = execmodel.SourceColabLab
+		d.Source = execmodel.SourceFromRuntime("", rt.Kind)
 		d.Lease = execmodel.Lease{
 			Kind:        rt.Kind,
 			ID:          rt.ID,

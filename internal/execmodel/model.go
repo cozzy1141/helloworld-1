@@ -16,27 +16,58 @@ package execmodel
 
 import "strings"
 
-// Source 是执行端的来源形态：常驻机器还是带 TTL 的租约 runtime。
+// Source 是执行端的来源形态。词汇与在飞分支 7411 的动态路由模型一致
+// （internal/sched/dynamic.go:23-30 的 DynamicSource*，归一化见 :54-78）：
+// 常驻云电脑/云服务器是 resident，colab/kaggle/modelscope 是带 TTL 的租约，
+// local 是本机 agent，未知一律 unknown。
 type Source string
 
 const (
-	// SourceResident 是常驻云电脑/云服务器（无租约 TTL）。
-	SourceResident Source = "resident"
-	// SourceColabLab 是 colab-lab 管理的租约执行端（colab/kaggle/modelscope 等）。
-	SourceColabLab Source = "colab_lab"
-	// SourceUnknown 是旧执行端或字段缺失：既不能当常驻，也不能当租约。
-	SourceUnknown Source = "unknown"
+	SourceResident   Source = "resident"
+	SourceLocal      Source = "local"
+	SourceColab      Source = "colab"
+	SourceKaggle     Source = "kaggle"
+	SourceModelScope Source = "modelscope"
+	SourceUnknown    Source = "unknown"
 )
 
-// NormalizeSource 把任意输入收敛到三个合法值之一。
+// NormalizeSource 把任意输入收敛到合法词汇；未知值保留小写原文（与
+// sched.DynamicSource 的 default 分支一致），空值才是 unknown。
 func NormalizeSource(s Source) Source {
-	switch Source(strings.ToLower(strings.TrimSpace(string(s)))) {
-	case SourceResident:
-		return SourceResident
-	case SourceColabLab, "colab", "lease", "leased":
-		return SourceColabLab
-	default:
+	v := strings.ToLower(strings.TrimSpace(string(s)))
+	switch v {
+	case "":
 		return SourceUnknown
+	case "colab_lab", "lease", "leased":
+		return SourceColab
+	case "plain":
+		return SourceResident
+	}
+	return Source(v)
+}
+
+// IsLeasedSource 报告来源是否带 TTL 租约（对齐 sched.IsLeasedDynamicSource，
+// internal/sched/dynamic.go:71-78）。
+func IsLeasedSource(s Source) bool {
+	switch NormalizeSource(s) {
+	case SourceColab, SourceKaggle, SourceModelScope:
+		return true
+	}
+	return false
+}
+
+// SourceFromRuntime 用与 sched.DynamicSource 相同的优先级归一来源：
+// kind 非空且不是 leased 时用 kind，否则用 runtimeKind。
+func SourceFromRuntime(kind, runtimeKind string) Source {
+	k := strings.ToLower(strings.TrimSpace(kind))
+	if k == "" || k == "leased" {
+		k = strings.ToLower(strings.TrimSpace(runtimeKind))
+	}
+	switch k {
+	case "", "resident", "plain":
+		return SourceResident
+	default:
+		return NormalizeSource(Source(k))
 	}
 }
 
@@ -59,19 +90,20 @@ func (l Lease) Empty() bool {
 // Descriptor 是一台执行端的当前画像。所有资源字段可空：nil=没有测到，
 // 不是 0。Name 必填（同一 relay 后端名）。
 type Descriptor struct {
-	Name            string   `json:"name"`
-	Host            string   `json:"host,omitempty"`
-	OS              string   `json:"os,omitempty"`
-	Version         string   `json:"version,omitempty"`
-	UptimeS         *int64   `json:"uptime_s,omitempty"`
-	CPUCores        *int     `json:"cpu_cores,omitempty"`
-	MemTotalMB      *int64   `json:"mem_total_mb,omitempty"`
-	MemAvailMB      *int64   `json:"mem_avail_mb,omitempty"`
-	Load1           *float64 `json:"load1,omitempty"`
-	RunningSessions *int64   `json:"running_sessions,omitempty"`
-	Source          Source   `json:"source"`
-	Lease           Lease    `json:"lease,omitempty"`
-	Capabilities    []string `json:"capabilities,omitempty"`
+	Name       string   `json:"name"`
+	Host       string   `json:"host,omitempty"`
+	OS         string   `json:"os,omitempty"`
+	Version    string   `json:"version,omitempty"`
+	UptimeS    *int64   `json:"uptime_s,omitempty"`
+	CPUCores   *int     `json:"cpu_cores,omitempty"`
+	MemTotalMB *int64   `json:"mem_total_mb,omitempty"`
+	MemAvailMB *int64   `json:"mem_avail_mb,omitempty"`
+	Load1      *float64 `json:"load1,omitempty"`
+	// Sessions 是在跑会话数（对齐 sched.DynamicInput.Sessions，dynamic.go:101）。
+	Sessions     *int64   `json:"sessions,omitempty"`
+	Source       Source   `json:"source"`
+	Lease        Lease    `json:"lease,omitempty"`
+	Capabilities []string `json:"capabilities,omitempty"`
 }
 
 // Normalize 收敛来源并清理空白名字/能力项；幂等。
@@ -84,7 +116,7 @@ func (d Descriptor) Normalize() Descriptor {
 	if d.Source == SourceUnknown && !d.Lease.Empty() {
 		// 有租约字段却没说来源：按租约执行端处理，避免把带 TTL 的机器
 		// 误当常驻（调度侧会因此少算一条稳定性约束）。
-		d.Source = SourceColabLab
+		d.Source = SourceFromRuntime(d.Lease.Kind, d.Lease.Kind)
 	}
 	if d.Lease.ExpiresAtMS < 0 {
 		d.Lease.ExpiresAtMS = 0
@@ -112,6 +144,15 @@ func (d Descriptor) Normalize() Descriptor {
 // LeaseExpired 报告租约在 nowMS 时是否已到期；无 TTL 时返回 false（未知≠过期）。
 func (d Descriptor) LeaseExpired(nowMS int64) bool {
 	return d.Lease.ExpiresAtMS > 0 && nowMS >= d.Lease.ExpiresAtMS
+}
+
+// RemainingS 对齐 sched.DynamicInput.LeaseRemainingS（dynamic.go:108）：
+// <0 = 未知/无租约，>=0 = 剩余秒数。用绝对到期时刻计算，不存会过时的剩余值。
+func (l Lease) RemainingS(nowMS int64) int64 {
+	if l.ExpiresAtMS <= 0 {
+		return -1
+	}
+	return (l.ExpiresAtMS - nowMS) / 1000
 }
 
 // FrameVersion 是遥测帧的线格式版本。字段只增不改；消费者必须忽略未知字段。

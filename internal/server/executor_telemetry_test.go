@@ -62,7 +62,7 @@ func TestExecutorTelemetryPushResident(t *testing.T) {
 	if d.Source != execmodel.SourceResident || d.Lease.Kind != "" {
 		t.Fatalf("resident source = %q lease=%+v", d.Source, d.Lease)
 	}
-	if d.CPUCores == nil || *d.CPUCores <= 0 || d.RunningSessions == nil || d.UptimeS == nil {
+	if d.CPUCores == nil || *d.CPUCores <= 0 || d.Sessions == nil || d.UptimeS == nil {
 		t.Fatalf("resources missing: %+v", d)
 	}
 	wantCap := map[string]bool{"exec": false, "fs": false, "session": false}
@@ -97,7 +97,7 @@ func TestExecutorTelemetryPushLease(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := readFrame(t, conn).Executor
-	if d.Source != execmodel.SourceColabLab {
+	if d.Source != execmodel.SourceColab {
 		t.Fatalf("lease source = %q", d.Source)
 	}
 	if d.Lease.Kind != "colab" || d.Lease.ID != "lease-42" || d.Lease.ExpiresAtMS != 1900000000*1000 || d.Lease.Accelerator != "T4" {

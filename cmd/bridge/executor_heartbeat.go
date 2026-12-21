@@ -257,7 +257,7 @@ func listExecutorHeartbeats(dbPath string, jsonOut bool) int {
 		fmt.Printf("%-24s %-8s %-16s src=%-9s lease=%-24s cores=%s mem=%s/%s load=%s sessions=%s last_frame_age=%s updated=%s\n",
 			d.Name, r.State, r.Reason, d.Source, lease,
 			fmtPtrInt(d.CPUCores), fmtPtrInt64(d.MemAvailMB), fmtPtrInt64(d.MemTotalMB),
-			fmtPtrFloat(d.Load1), fmtPtrInt64(d.RunningSessions), age,
+			fmtPtrFloat(d.Load1), fmtPtrInt64(d.Sessions), age,
 			time.UnixMilli(r.UpdatedAtMS).Format(time.RFC3339))
 	}
 	return 0

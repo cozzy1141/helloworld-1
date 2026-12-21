@@ -70,7 +70,7 @@ func TestConsumerEndToEndWithRealServer(t *testing.T) {
 	if rec.Descriptor.Source != execmodel.SourceResident || rec.Descriptor.Version != "vtest" {
 		t.Fatalf("descriptor = %+v", rec.Descriptor)
 	}
-	if rec.Descriptor.RunningSessions == nil || rec.Descriptor.CPUCores == nil || rec.LastSeq == 0 {
+	if rec.Descriptor.Sessions == nil || rec.Descriptor.CPUCores == nil || rec.LastSeq == 0 {
 		t.Fatalf("missing resource fields / seq: %+v", rec)
 	}
 	cancel()

@@ -51,7 +51,7 @@ func (s *Store) UpsertExecutorHeartbeat(ctx context.Context, rec ExecutorHeartbe
 		`INSERT INTO executor_heartbeat_state(
 			executor,state,reason,source,lease_kind,lease_id,lease_status,lease_expires_at_ms,
 			accelerator,host,os,version,uptime_s,cpu_cores,mem_total_mb,mem_avail_mb,load1,
-			running_sessions,capabilities,last_seq,last_frame_at_ms,consecutive_healthy,
+			sessions,capabilities,last_seq,last_frame_at_ms,consecutive_healthy,
 			healthy_since_ms,updated_at_ms)
 		 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		 ON CONFLICT(executor) DO UPDATE SET
@@ -61,7 +61,7 @@ func (s *Store) UpsertExecutorHeartbeat(ctx context.Context, rec ExecutorHeartbe
 		   accelerator=excluded.accelerator, host=excluded.host, os=excluded.os,
 		   version=excluded.version, uptime_s=excluded.uptime_s, cpu_cores=excluded.cpu_cores,
 		   mem_total_mb=excluded.mem_total_mb, mem_avail_mb=excluded.mem_avail_mb,
-		   load1=excluded.load1, running_sessions=excluded.running_sessions,
+		   load1=excluded.load1, sessions=excluded.sessions,
 		   capabilities=excluded.capabilities, last_seq=excluded.last_seq,
 		   last_frame_at_ms=excluded.last_frame_at_ms,
 		   consecutive_healthy=excluded.consecutive_healthy,
@@ -71,7 +71,7 @@ func (s *Store) UpsertExecutorHeartbeat(ctx context.Context, rec ExecutorHeartbe
 		d.Lease.Accelerator, d.Host, d.OS, d.Version,
 		nullableInt64(d.UptimeS), nullableInt(d.CPUCores),
 		nullableInt64(d.MemTotalMB), nullableInt64(d.MemAvailMB), nullableFloat64(d.Load1),
-		nullableInt64(d.RunningSessions), string(caps),
+		nullableInt64(d.Sessions), string(caps),
 		int64(rec.LastSeq), nullablePositive(rec.LastFrameAtMS), rec.ConsecutiveHealthy,
 		nullablePositive(rec.HealthySinceMS), rec.UpdatedAtMS)
 	if err != nil {
@@ -119,7 +119,7 @@ func (s *Store) ListExecutorHeartbeats(ctx context.Context) ([]ExecutorHeartbeat
 
 const executorHeartbeatSelect = `SELECT executor,state,reason,source,lease_kind,lease_id,lease_status,
 	lease_expires_at_ms,accelerator,host,os,version,uptime_s,cpu_cores,mem_total_mb,
-	mem_avail_mb,load1,running_sessions,capabilities,last_seq,last_frame_at_ms,
+	mem_avail_mb,load1,sessions,capabilities,last_seq,last_frame_at_ms,
 	consecutive_healthy,healthy_since_ms,updated_at_ms
 	FROM executor_heartbeat_state`
 
@@ -163,7 +163,7 @@ func scanExecutorHeartbeat(row interface{ Scan(...any) error }) (ExecutorHeartbe
 	rec.Descriptor.MemTotalMB = int64Ptr(memTotal)
 	rec.Descriptor.MemAvailMB = int64Ptr(memAvail)
 	rec.Descriptor.Load1 = float64Ptr(load1)
-	rec.Descriptor.RunningSessions = int64Ptr(sessions)
+	rec.Descriptor.Sessions = int64Ptr(sessions)
 	if strings.TrimSpace(caps) != "" {
 		if err := json.Unmarshal([]byte(caps), &rec.Descriptor.Capabilities); err != nil {
 			return ExecutorHeartbeatRecord{}, fmt.Errorf("bridgedb: decode capabilities for %s: %w", name, err)

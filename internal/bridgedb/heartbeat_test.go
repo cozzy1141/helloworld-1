@@ -27,7 +27,7 @@ func TestExecutorHeartbeatRoundTrip(t *testing.T) {
 		Descriptor: execmodel.Descriptor{
 			Name: "exec-a", Host: "host-a", OS: "linux", Version: "vtest",
 			UptimeS: i64(123), CPUCores: i(8), MemTotalMB: i64(16000),
-			MemAvailMB: i64(0), Load1: f(0), RunningSessions: i64(2),
+			MemAvailMB: i64(0), Load1: f(0), Sessions: i64(2),
 			Source:       execmodel.SourceResident,
 			Lease:        execmodel.Lease{},
 			Capabilities: []string{"git", "session"},
@@ -53,7 +53,7 @@ func TestExecutorHeartbeatRoundTrip(t *testing.T) {
 
 	// Lease source + upsert idempotence (same executor, new state).
 	rec.Descriptor.Name = "exec-b"
-	rec.Descriptor.Source = execmodel.SourceColabLab
+	rec.Descriptor.Source = execmodel.SourceColab
 	rec.Descriptor.Lease = execmodel.Lease{Kind: "colab", ID: "lease-1", ExpiresAtMS: 9000}
 	rec.Descriptor.MemTotalMB = nil
 	rec.State = execmodel.StateSuspect
@@ -76,7 +76,7 @@ func TestExecutorHeartbeatRoundTrip(t *testing.T) {
 	if all[1].State != execmodel.StateUnknown || all[1].Descriptor.MemTotalMB != nil {
 		t.Fatalf("upsert/scan = %+v", all[1])
 	}
-	if all[1].Descriptor.Source != execmodel.SourceColabLab || all[1].Descriptor.Lease.ExpiresAtMS != 9000 {
+	if all[1].Descriptor.Source != execmodel.SourceColab || all[1].Descriptor.Lease.ExpiresAtMS != 9000 {
 		t.Fatalf("lease lost: %+v", all[1].Descriptor)
 	}
 
