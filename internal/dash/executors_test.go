@@ -220,9 +220,10 @@ func TestLeaseProbeURLRelayFallback(t *testing.T) {
 	}
 }
 
-// TestColabCardProbeUsesRelayAddrFallback：新账号不在静态表、租约也无
-// endpoint 时，卡片应使用 relay 上报的 listen addr 真正走健康探测。
-func TestColabCardProbeUsesRelayAddrFallback(t *testing.T) {
+// TestColabCardUsesRelayAddrWithoutProbe：新账号不在静态表、租约也无
+// endpoint 时，卡片仍用 relay 上报的 listen addr 展示 URL，但 relay 后端
+// 端口一律不做 TCP 探活；agents 未上报时在线态是 UNKNOWN/未注册，不是 200。
+func TestColabCardUsesRelayAddrWithoutProbe(t *testing.T) {
 	now := time.Now().Unix()
 	healthy := newHealthServer(t, 1.2, 2, 8)
 	addr := strings.TrimPrefix(healthy.URL, "http://")
@@ -247,13 +248,13 @@ func TestColabCardProbeUsesRelayAddrFallback(t *testing.T) {
 	c := New(loadRouter(t, ""), fx.cfg)
 	b := cardsByName(c.Refresh(context.Background()))["colab-h"]
 	if b.URL != healthy.URL {
-		t.Fatalf("URL = %q，期望 relay addr 回退到 %q", b.URL, healthy.URL)
+		t.Fatalf("URL = %q，期望 relay addr 展示为 %q", b.URL, healthy.URL)
 	}
-	if !b.OK || b.State != "online" {
-		t.Fatalf("卡片应通过 relay addr 探活成功：%+v", b)
+	if b.OK || b.Online || b.State != "unregistered" {
+		t.Fatalf("relay agents=0 时不得探活/显示在线：%+v", b)
 	}
-	if b.Sessions != 2 {
-		t.Fatalf("画像未更新，Sessions = %d，期望 2", b.Sessions)
+	if b.Sessions != 0 {
+		t.Fatalf("零探活不应有画像，Sessions = %d", b.Sessions)
 	}
 }
 
