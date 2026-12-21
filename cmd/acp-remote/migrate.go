@@ -1552,9 +1552,6 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 	// budget left is recoverable.
 	failureClass := classifyMigrationFailure(reason, code)
 	transient := failureClass.Class == migrationFailureTransient
-	if noAltSuspendDisabled() || !r.migrationOn() {
-		transient = false
-	}
 	recoverable := transient && nowDone.Before(deadline)
 	if !sameCauseRecorded {
 		r.noteMigrationSameCause(code, reason, exhaustedTo, "exhausted")
