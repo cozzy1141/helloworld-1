@@ -180,8 +180,14 @@ env | grep -o '^BRIDGE_CRED_[A-Za-z0-9_]*' | sort
 ## 13. 收尾与结算报告
 
 - 只推 `fix/bridge-canary-owner-acceptance-20261221`；合入目标 `beta`；不直推 `main`；不删他人分支。
-- 30 分钟内推送 checkpoint：当前已准备提交脚本+报告并推本分支；推送前 `git ls-remote --heads origin main beta fix/...` 确认 `beta=402346e6...`、`main=53f7c508...`、本分支尚未存在。
-- 分支@头自核命令：`git ls-remote origin refs/heads/fix/bridge-canary-owner-acceptance-20261221`（推送后执行，结果与最终结算 `lane_notify` 的 `commit` 字段一致；本地基线为 `53f7c50853d79db53b334b8c034315c16dfea26e`）。
+- 30 分钟内推送 checkpoint：已提交并推送本分支 `fix/bridge-canary-owner-acceptance-20261221`；推送前 `git ls-remote --heads origin main beta fix/...` 确认 `beta=402346e627d1f36a06bb71e3b1a52b61c66a3d58`、`main=53f7c50853d79db53b334b8c034315c16dfea26e`、本分支尚未存在（只推本分支，不推 `beta`/`main`）。
+- 分支@头自核命令：`git ls-remote origin refs/heads/fix/bridge-canary-owner-acceptance-20261221`；推送后真跑原文：
+
+```text
+c851692547c1a3001ad38cf6a88805725a6b6833	refs/heads/fix/bridge-canary-owner-acceptance-20261221
+```
+
+  本地基线为 `53f7c50853d79db53b334b8c034315c16dfea26e`；本条报告追加提交后的最终头由 `lane_notify(kind="done")` 的 `commit` 字段登记，并在收尾再次用同一 `ls-remote` 命令自核。
 - marker：`BRIDGE-CANARY-OWNER-ACCEPTANCE-DONE`。
 - `lane_notify(kind="done", ...)` 仅在本分支已推 + marker 已提交后调用；同时先用 `lane_notify(kind="milestone")` 记录本报告落盘/推送点。
 
