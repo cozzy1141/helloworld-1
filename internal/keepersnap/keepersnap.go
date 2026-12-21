@@ -2,8 +2,9 @@
 //
 // 它替代控制面独立脚本 ~/bin/keeper-snapshot.py 的 SSH 调用：一次采集
 // 主机磁盘/可用内存、派发等锁文件状态、转录文件 bytes+mtime、lane inbox
-// 最大 seq，任何单个来源缺失或损坏只进入 errors，不会让整份快照失败。
-// 本包不做 --watch、不发网络请求、不落独立缓存，也不读取转录/inbox 内容。
+// 最大 seq 与磁盘告警 lane 的只读消费视图，任何单个来源缺失或损坏只进入
+// errors，不会让整份快照失败。本包不做 --watch、不发网络请求、不落独立缓存，
+// 不读取转录内容；inbox 只读最新磁盘告警事件 payload（由 internal/diskalert）。
 package keepersnap
 
 import (
@@ -23,6 +24,7 @@ import (
 	"time"
 
 	"github.com/stickland1101/bridge/internal/bridgedb"
+	"github.com/stickland1101/bridge/internal/diskalert"
 	"github.com/stickland1101/bridge/internal/fsinfo"
 	"github.com/stickland1101/bridge/internal/fslock"
 	"github.com/stickland1101/bridge/internal/supplyread"
@@ -106,8 +108,11 @@ type Snapshot struct {
 	Locks          map[string]LockInfo `json:"locks"`
 	Transcripts    Transcripts         `json:"transcripts"`
 	Inbox          Inbox               `json:"inbox"`
-	Supply         Supply              `json:"supply"`
-	Errors         []string            `json:"errors"`
+	// DiskAlert 是 disk-watermark-alerts lane 的单真相源消费视图。
+	// 缺失/不可读证据为 unknown 且数值字段省略，绝不合成 0。
+	DiskAlert diskalert.Status `json:"disk_alert"`
+	Supply    Supply           `json:"supply"`
+	Errors    []string         `json:"errors"`
 }
 
 // DefaultConfig 返回控制面默认路径：磁盘 /、/proc/meminfo、
@@ -232,6 +237,12 @@ func Collect(cfg Config) Snapshot {
 	snap.Inbox = inb
 	for _, e := range inbErrs {
 		addErr("inbox: %s", e)
+	}
+
+	// disk alert：只读消费既有 lane-inbox 真相源；不写事件、不推进 watermark。
+	snap.DiskAlert = diskalert.Read(cfg.InboxPath, cfg.Now())
+	if snap.DiskAlert.Error != "" {
+		addErr("disk_alert: %s", snap.DiskAlert.Error)
 	}
 
 	// supply：只读消费 schema v9 水位（等价于 keeper 自动调用 db supply）。

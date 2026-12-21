@@ -440,11 +440,78 @@ func (w *Watcher) ensureLoadedLocked() {
 // --- scan -----------------------------------------------------------------
 
 type scanResult struct {
+	exists    bool
 	available bool
 	errors    []string
 	laneNames []string           // sorted
 	events    map[string][]Event // per lane, seq ascending, payloads NOT read
 	maxSeq    map[string]int     // per lane
+}
+
+type laneScan struct {
+	events    []Event
+	maxSeq    int
+	errs      []string
+	used      int
+	truncated bool
+	readable  bool
+}
+
+// scanLaneDir reads one lane directory. budget caps how many entries may be
+// consumed (the caller's remaining global scan budget). Hidden .json control
+// files (for example .keeper-seen.json) are not events and are ignored. A
+// missing lane directory is an empty lane, not an error.
+func scanLaneDir(root, lane string, budget int) laneScan {
+	var out laneScan
+	files, err := os.ReadDir(filepath.Join(root, lane))
+	if err != nil {
+		if !os.IsNotExist(err) {
+			out.errs = append(out.errs, fmt.Sprintf("lane-inbox: read lane %s: %v", lane, err))
+		}
+		return out
+	}
+	out.readable = true
+	seen := map[int]bool{}
+	dupWarned := map[int]bool{}
+	for _, f := range files {
+		if f.IsDir() {
+			continue
+		}
+		name := f.Name()
+		if out.used >= budget {
+			out.truncated = true
+			return out
+		}
+		out.used++
+		m := eventFileRe.FindStringSubmatch(name)
+		if m == nil {
+			if strings.HasSuffix(name, ".json") && !strings.HasPrefix(name, ".") {
+				out.errs = append(out.errs, fmt.Sprintf("lane-inbox: lane %s: malformed event file %q ignored", lane, name))
+			}
+			continue
+		}
+		seq, _ := strconv.Atoi(m[1])
+		if seen[seq] {
+			if !dupWarned[seq] {
+				dupWarned[seq] = true
+				out.errs = append(out.errs, fmt.Sprintf("lane-inbox: lane %s: duplicate seq %d, keeping first", lane, seq))
+			}
+			continue
+		}
+		seen[seq] = true
+		out.events = append(out.events, Event{
+			LaneID: lane,
+			Seq:    seq,
+			Kind:   m[2],
+			TS:     m[3],
+			File:   filepath.Join(root, lane, name),
+		})
+		if seq > out.maxSeq {
+			out.maxSeq = seq
+		}
+	}
+	sort.Slice(out.events, func(i, j int) bool { return out.events[i].Seq < out.events[j].Seq })
+	return out
 }
 
 func scanInbox(root string) scanResult {
@@ -457,6 +524,7 @@ func scanInbox(root string) scanResult {
 		res.errors = append(res.errors, fmt.Sprintf("lane-inbox: stat %s: %v", root, err))
 		return res
 	}
+	res.exists = true
 	if !info.IsDir() {
 		res.errors = append(res.errors, fmt.Sprintf("lane-inbox: %s is not a directory", root))
 		return res
@@ -475,55 +543,20 @@ func scanInbox(root string) scanResult {
 			continue
 		}
 		lane := le.Name()
-		files, err := os.ReadDir(filepath.Join(root, lane))
-		if err != nil {
-			res.errors = append(res.errors, fmt.Sprintf("lane-inbox: read lane %s: %v", lane, err))
-			continue
+		ls := scanLaneDir(root, lane, maxScanFiles-total)
+		total += ls.used
+		if ls.readable {
+			res.laneNames = append(res.laneNames, lane)
 		}
-		res.laneNames = append(res.laneNames, lane)
-		seen := map[int]bool{}
-		dupWarned := map[int]bool{}
-		for _, f := range files {
-			if f.IsDir() {
-				continue
-			}
-			name := f.Name()
-			total++
-			if total > maxScanFiles {
-				if !truncated {
-					truncated = true
-					res.errors = append(res.errors, fmt.Sprintf("lane-inbox: scan truncated at %d files", maxScanFiles))
-				}
-				continue
-			}
-			m := eventFileRe.FindStringSubmatch(name)
-			if m == nil {
-				if strings.HasSuffix(name, ".json") {
-					res.errors = append(res.errors, fmt.Sprintf("lane-inbox: lane %s: malformed event file %q ignored", lane, name))
-				}
-				continue
-			}
-			seq, _ := strconv.Atoi(m[1])
-			if seen[seq] {
-				if !dupWarned[seq] {
-					dupWarned[seq] = true
-					res.errors = append(res.errors, fmt.Sprintf("lane-inbox: lane %s: duplicate seq %d, keeping first", lane, seq))
-				}
-				continue
-			}
-			seen[seq] = true
-			res.events[lane] = append(res.events[lane], Event{
-				LaneID: lane,
-				Seq:    seq,
-				Kind:   m[2],
-				TS:     m[3],
-				File:   filepath.Join(root, lane, name),
-			})
-			if seq > res.maxSeq[lane] {
-				res.maxSeq[lane] = seq
-			}
+		res.errors = append(res.errors, ls.errs...)
+		if len(ls.events) > 0 {
+			res.events[lane] = ls.events
+			res.maxSeq[lane] = ls.maxSeq
 		}
-		sort.Slice(res.events[lane], func(i, j int) bool { return res.events[lane][i].Seq < res.events[lane][j].Seq })
+		if ls.truncated && !truncated {
+			truncated = true
+			res.errors = append(res.errors, fmt.Sprintf("lane-inbox: scan truncated at %d files", maxScanFiles))
+		}
 	}
 	sort.Strings(res.laneNames)
 	return res
@@ -970,4 +1003,89 @@ func (w *Watcher) Peek() Status {
 		st.Errors = append(st.Errors, lw.errStr)
 	}
 	return st
+}
+
+// LaneView is a focused, read-only consumer view of one inbox lane. It never
+// advances the persisted wake watermark. Numeric fields that could not be
+// measured stay nil (UNKNOWN) instead of being reported as 0.
+type LaneView struct {
+	LaneID     string   `json:"lane_id"`
+	Root       string   `json:"root"`
+	RootExists bool     `json:"root_exists"`
+	Available  bool     `json:"available"`
+	Present    bool     `json:"present"`
+	Baseline   bool     `json:"baseline"`
+	MaxSeq     int      `json:"max_seq"`
+	Watermark  *int     `json:"watermark,omitempty"`
+	Unacked    *int     `json:"unacked,omitempty"`
+	Events     []Event  `json:"events"`
+	Errors     []string `json:"errors"`
+}
+
+// ViewLane scans root and returns the newest limit events for laneID with
+// payloads filled. Missing root/lane is an empty view; a missing or corrupt
+// watermark leaves Watermark/Unacked nil (UNKNOWN), never 0. This composes
+// the same scan/watermark parsing as Poll/Peek instead of duplicating the
+// lane-inbox format in each consumer.
+func ViewLane(cfg Config, laneID string, limit int) LaneView {
+	n := normalize(cfg)
+	if limit <= 0 {
+		limit = 1
+	}
+	out := LaneView{
+		LaneID: laneID,
+		Root:   n.root,
+		Events: []Event{},
+		Errors: []string{},
+	}
+	var events []Event
+	var maxSeq int
+	info, err := os.Stat(n.root)
+	if err != nil {
+		out.Errors = append(out.Errors, fmt.Sprintf("lane-inbox: stat %s: %v", n.root, err))
+	} else {
+		out.RootExists = true
+		if !info.IsDir() {
+			out.Errors = append(out.Errors, fmt.Sprintf("lane-inbox: %s is not a directory", n.root))
+		} else {
+			out.Available = true
+			ls := scanLaneDir(n.root, laneID, maxScanFiles)
+			out.Errors = append(out.Errors, ls.errs...)
+			events = ls.events
+			maxSeq = ls.maxSeq
+		}
+	}
+
+	lw := loadWatermark(n.watermarkPath)
+	out.Baseline = !lw.existed || lw.errStr != ""
+	if lw.errStr != "" {
+		out.Errors = append(out.Errors, lw.errStr)
+	}
+	if seq, ok := lw.lanes[laneID]; ok {
+		s := seq
+		out.Watermark = &s
+	}
+
+	out.Present = len(events) > 0
+	if len(events) == 0 {
+		return out
+	}
+	out.MaxSeq = maxSeq
+	if out.Watermark != nil {
+		unacked := out.MaxSeq - *out.Watermark
+		if unacked < 0 {
+			unacked = 0
+		}
+		out.Unacked = &unacked
+	}
+	start := len(events) - limit
+	if start < 0 {
+		start = 0
+	}
+	for i := len(events) - 1; i >= start; i-- {
+		ev := events[i]
+		fillPayload(&ev)
+		out.Events = append(out.Events, ev)
+	}
+	return out
 }
