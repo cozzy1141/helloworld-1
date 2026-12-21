@@ -90,6 +90,24 @@ type Request struct {
 	// EnvTier 是请求的环境分级（空=prod）。执行端只匹配同分级，backtest
 	// 后端因此不会进入普通 lane 的候选集，反之亦然。
 	EnvTier string
+	// Only 非空时只探测/返回这些后端名。显式钉住一个后端
+	// （-backend NAME / placement）不应该为了过滤而把其它后端都探一遍：
+	// 每次失败探测是 HealthDebounce 次请求，黑洞后端会放大成探活风暴。
+	// 空=不过滤（保持旧行为）。
+	Only []string
+}
+
+// onlyMatches 报告后端是否在 Only 里；Only 为空时全部匹配。
+func onlyMatches(only []string, name string) bool {
+	if len(only) == 0 {
+		return true
+	}
+	for _, n := range only {
+		if n == name {
+			return true
+		}
+	}
+	return false
 }
 
 type cached struct {
@@ -652,6 +670,9 @@ func (r *Router) CandidatesFor(ctx context.Context, req Request) []client.Backen
 		if len(rp.Order) > 0 && rp.OrderIndex(b.Name) < 0 {
 			continue // Order 非空时即为候选集全集：未列出的后端不参与派发
 		}
+		if !onlyMatches(req.Only, b.Name) {
+			continue // 显式钉住的后端：其余后端连探活都不做
+		}
 		eligible = append(eligible, b)
 	}
 	probes := r.probeAll(ctx, eligible)
@@ -1024,6 +1045,9 @@ func (r *Router) QueuedCandidatesFor(ctx context.Context, req Request) []client.
 		}
 		if len(rp.Order) > 0 && rp.OrderIndex(b.Name) < 0 {
 			continue // Order 非空时即为候选集全集：未列出的后端不参与派发
+		}
+		if !onlyMatches(req.Only, b.Name) {
+			continue // 与 CandidatesFor 一致：显式钉住时不探测其它后端
 		}
 		eligible = append(eligible, b)
 	}
