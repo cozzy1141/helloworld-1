@@ -145,6 +145,11 @@ type Plan struct {
 	OverflowFailures  int
 	OverflowThreshold int
 	OverflowEvidence  string
+	// Dynamic 表示本次选路启用了动态候选/打分；DynamicDecisions 是逐台
+	// 执行端的输入、分项与 UNKNOWN/降权原因，DynamicShadow 是旧逻辑对比行。
+	Dynamic          bool
+	DynamicDecisions []sched.DynamicDecision
+	DynamicShadow    string
 }
 
 func (p *Plan) setOverflow(st sched.OverflowStatus) {
@@ -241,6 +246,22 @@ func (p Plan) DecisionLine(trace string) string {
 		overflowState, overflowFailures, overflowThreshold, overflowEvidence)
 }
 
+// DynamicLines 输出动态模式的逐台决策行与 shadow 对比行；未启用时为空。
+// 与 DecisionLine 分开：旧行格式逐字不变，新证据不挤进既有字段。
+func (p Plan) DynamicLines() []string {
+	if !p.Dynamic {
+		return nil
+	}
+	lines := make([]string, 0, len(p.DynamicDecisions)+1)
+	for _, d := range p.DynamicDecisions {
+		lines = append(lines, d.Line())
+	}
+	if p.DynamicShadow != "" {
+		lines = append(lines, p.DynamicShadow)
+	}
+	return lines
+}
+
 // Want 为空或 "auto" 时评估全部候选（auto 合并候选集并按执行端分级排序）；
 // Want 为非空具体后端名时只评估该后端。返回 error 仅表示“配置里没有这个后端”，
 // 后端存在但不可用时通过 Plan.Rejected 解释。
@@ -268,6 +289,11 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 	if rt == nil {
 		return plan, errors.New("router 未初始化")
 	}
+	rp := sched.RoutingPolicy{Mode: sched.RoutingModePriority, BalanceMetric: sched.BalanceMetricScore}
+	if opts.Routing != nil {
+		rp = *opts.Routing
+	}
+	dynamic := rp.DynamicEnabled()
 	if opts.pinActive() {
 		plan.PinReason = fmt.Sprintf("pin %s 模式=%s", opts.PinLease.String(), opts.PinMode)
 	} else if opts.PinLease.Backend != "" && opts.PinMode == sched.PinModeStrict {
@@ -318,7 +344,7 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 
 	for _, row := range rows {
 		b, h := row.Backend, row.Health
-		if want != "" && b.Name != want {
+		if want != "" && b.Name != want && !dynamic {
 			continue
 		}
 		if autoMode && b.Local {
@@ -414,6 +440,12 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 				continue
 			}
 			reject(b.Name, fmt.Sprintf("saturated %s", slotText(h, opts.NeedSession)), sched.WaitReasonExecutionSlot)
+			continue
+		}
+		// 能力匹配：Windows 路径任务只能落能映射该路径的执行端。动态模式下
+		// 把 adapter 路径准入明确放进候选过滤（旧逻辑保持不动）。
+		if dynamic && opts.AdapterPath != "" && !rt.AdapterFitsFor(b, h, opts.AdapterPath) {
+			reject(b.Name, fmt.Sprintf("adapter %s 不在允许根目录内（os=%q host=%q）", opts.AdapterPath, h.OS, h.Host), sched.WaitReasonAgentUnsupported)
 			continue
 		}
 		if !rt.ResourceFits(h, req) {
@@ -534,15 +566,61 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 		plan.Ordered = append(plan.Ordered, target)
 	}
 
+	if dynamic && len(plan.Ordered) > 0 {
+		original := append([]Target(nil), plan.Ordered...)
+		nowUnix := now.Unix()
+		inputs := make([]sched.DynamicInput, 0, len(original))
+		for i, t := range original {
+			failures, cooldown, _ := rt.FailureSnapshot(t.Backend.Name)
+			cooldownUnix := int64(0)
+			if !cooldown.IsZero() && cooldown.Unix() > nowUnix {
+				cooldownUnix = cooldown.Unix()
+			}
+			inputs = append(inputs, sched.DynamicInput{
+				Index:           i,
+				Name:            t.Backend.Name,
+				Source:          sched.DynamicSource(t.Backend.Kind, t.Health.RuntimeKind),
+				Priority:        t.Backend.Priority,
+				OrderIndex:      rp.OrderIndex(t.Backend.Name),
+				Wanted:          wantMatches(want, t.Backend, t.Health),
+				CPUCores:        t.Health.CPU,
+				MemTotalMB:      t.Health.MemTotalMB,
+				MemAvailMB:      t.Health.MemAvailMB,
+				MemBudgetMB:     router.CgroupHeadroom(t.Health),
+				Load1:           t.Health.Load1,
+				Sessions:        t.Health.Sessions,
+				MaxSessions:     t.Health.MaxSessions,
+				FreeSessions:    t.Health.FreeSessions,
+				EstMB:           opts.EstMB,
+				UptimeS:         t.Health.UptimeS,
+				LeaseRemainingS: t.RemainingS,
+				LeaseStartedAt:  t.Lease.Started,
+				Draining:        t.Lease.Draining,
+				Failures:        failures,
+				CooldownUntil:   cooldownUnix,
+				SpawnSuccess:    -1,
+				OS:              t.Health.OS,
+				AdapterFits:     true,
+			})
+		}
+		plan.Dynamic = true
+		plan.DynamicDecisions = sched.RankDynamic(inputs, nowUnix)
+		old := oldPreflightShadow(original, rt, rp, req, want, autoMode)
+		reordered := make([]Target, 0, len(plan.DynamicDecisions))
+		for _, d := range plan.DynamicDecisions {
+			reordered = append(reordered, original[d.Input.Index])
+		}
+		plan.Ordered = reordered
+		newNames := sched.DynamicNames(plan.DynamicDecisions)
+		plan.DynamicShadow = fmt.Sprintf("DYN-SHADOW want=%q order=%v old=%v new=%v changed=%v",
+			want, rp.Order, old, newNames, !sameDynamicNames(old, newNames))
+	}
+
 	// 排序与 router.CandidatesFor 保持一致，避免两处选端结果不同：
 	// balance 模式按 BalanceMetric，priority+Order 时 Order 分层先于打分，
 	// 无 Order 时 EstMB>0 才按余量/负载打分（EstMB==0 保持纯 priority 序，
 	// 即 rt.All 的顺序）。
-	if want == "" && len(plan.Ordered) > 1 {
-		rp := sched.RoutingPolicy{Mode: sched.RoutingModePriority, BalanceMetric: sched.BalanceMetricScore}
-		if opts.Routing != nil {
-			rp = *opts.Routing
-		}
+	if !dynamic && want == "" && len(plan.Ordered) > 1 {
 		if rp.IsBalance() || len(rp.Order) > 0 || opts.EstMB > 0 {
 			sort.SliceStable(plan.Ordered, func(i, j int) bool {
 				ti := router.RoutingTier(rp.Order, plan.Ordered[i].Backend.Name)
@@ -565,7 +643,7 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 	}
 	// 执行端分级：auto 模式严格按 resident > colab > kaggle 分层，层内保留
 	// 上面的既有评分/优先级/路由顺序（稳定排序不改同层相对顺序）。
-	if autoMode && len(plan.Ordered) > 1 {
+	if !dynamic && autoMode && len(plan.Ordered) > 1 {
 		sort.SliceStable(plan.Ordered, func(i, j int) bool {
 			return sched.RuntimeTierRank(plan.Ordered[i].RuntimeTier) < sched.RuntimeTierRank(plan.Ordered[j].RuntimeTier)
 		})
@@ -581,6 +659,80 @@ func PreflightOne(ctx context.Context, rt *router.Router, mgr *sched.Manager,
 	name string, opts Options) (Plan, error) {
 	opts.Want = name
 	return Choose(ctx, rt, mgr, opts)
+}
+
+// wantMatches 报告显式 -backend 是否命中这台执行端（名字、类别 kind、
+// leased-runtime 类别或具名租约前缀）。动态模式下 want 只是权重输入，
+// 不再是候选白名单。
+func wantMatches(want string, b client.Backend, h client.Health) bool {
+	want = strings.TrimSpace(want)
+	if want == "" || strings.EqualFold(want, "auto") {
+		return false
+	}
+	lw := strings.ToLower(want)
+	if strings.EqualFold(b.Name, want) {
+		return true
+	}
+	if b.Kind != "" && strings.EqualFold(b.Kind, want) {
+		return true
+	}
+	if kind := leasedRuntimeKind(b, h); kind != "" && strings.EqualFold(kind, want) {
+		return true
+	}
+	return strings.HasPrefix(strings.ToLower(b.Name), lw+"-")
+}
+
+// oldPreflightShadow 复现旧 Choose 的排序（want 白名单 + order 分层 + 旧打分
+// + auto 分级），只用作动态模式的 shadow 对比，不参与真实决策。
+func oldPreflightShadow(ts []Target, rt *router.Router, rp sched.RoutingPolicy,
+	req router.Request, want string, autoMode bool) []string {
+	kept := make([]Target, 0, len(ts))
+	for _, t := range ts {
+		if want != "" && t.Backend.Name != want {
+			continue
+		}
+		kept = append(kept, t)
+	}
+	if want == "" && len(kept) > 1 && (rp.IsBalance() || len(rp.Order) > 0 || req.EstMB > 0) {
+		sort.SliceStable(kept, func(i, j int) bool {
+			ti := router.RoutingTier(rp.Order, kept[i].Backend.Name)
+			tj := router.RoutingTier(rp.Order, kept[j].Backend.Name)
+			if ti != tj {
+				return ti < tj
+			}
+			if rp.IsBalance() {
+				return rt.BalanceKey(kept[i].Backend, kept[i].Health, req) >
+					rt.BalanceKey(kept[j].Backend, kept[j].Health, req)
+			}
+			if req.EstMB > 0 {
+				return rt.ScoreFor(kept[i].Backend, kept[i].Health, req) >
+					rt.ScoreFor(kept[j].Backend, kept[j].Health, req)
+			}
+			return false
+		})
+	}
+	if autoMode && len(kept) > 1 {
+		sort.SliceStable(kept, func(i, j int) bool {
+			return sched.RuntimeTierRank(kept[i].RuntimeTier) < sched.RuntimeTierRank(kept[j].RuntimeTier)
+		})
+	}
+	names := make([]string, 0, len(kept))
+	for _, t := range kept {
+		names = append(names, t.Backend.Name)
+	}
+	return names
+}
+
+func sameDynamicNames(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // Wait 在容量不足时轮询，直到出现可用目标、超时或 ctx 取消。

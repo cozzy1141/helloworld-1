@@ -389,3 +389,14 @@ func TestSettingsSaveBackendsPreservesAllowedRoots(t *testing.T) {
 		t.Fatalf("热重载后 allowed_roots[local] 丢失：%v", rt.Config().AllowedRoots)
 	}
 }
+
+// TestSettingsSaveRoutingDynamicAllowsUnknownOrder：动态模式下 order 只是
+// 权重输入，允许先配权重后接执行端（未知名字不再拒绝落盘）。
+func TestSettingsSaveRoutingDynamicAllowsUnknownOrder(t *testing.T) {
+	srv, _, _, _ := settingsServer(t)
+	code, body := postSettings(t, srv.URL+"/api/settings",
+		`{"op":"save_routing","routing":{"mode":"priority","dynamic":true,"order":["agent","not-yet-joined"]}}`, true, true)
+	if code != http.StatusOK || body["ok"] != true {
+		t.Fatalf("动态模式下未知 order 名字应允许保存，得到 %d %v", code, body)
+	}
+}

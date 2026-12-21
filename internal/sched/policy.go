@@ -247,6 +247,10 @@ type RoutingPolicy struct {
 	// AffinityWaitS 是排队等待上限秒数，FailoverOnDrop=false 时生效；
 	// 0 表示用 Affinity.WaitS 的现有默认值。
 	AffinityWaitS int `json:"affinity_wait_s"`
+	// Dynamic 打开动态执行端路由（默认 false，行为与旧逻辑逐字一致）：
+	// Order/Priority 只作打分权重，候选集来自当前真实接入的执行端。
+	// 环境变量 BRIDGE_ROUTING_DYNAMIC=1/0 可显式覆盖（灰度/逃生）。
+	Dynamic *bool `json:"dynamic"`
 }
 
 // IsBalance 报告是否为负载均衡模式。

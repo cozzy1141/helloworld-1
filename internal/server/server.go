@@ -74,7 +74,7 @@ type Config struct {
 	SessionMemReserveMB    int64         // 从宿主 MemAvailable 里留给其他负载的余量
 	SessionMemSafety       float64       // 估算放大系数，给启动抖动留余量
 	SessionMemWarmup       time.Duration // 会话启动后多久才纳入实测样本；<=0 用默认 30s
-	SessionMaxCeiling      int           // 动态模式绝对上限；0 用默认 256，-1 表示不设
+	SessionMaxCeiling      int           // 动态模式绝对上限；0/-1 都表示不设（0=不限，不把 256 当天花板）
 	SessionMin             int           // 动态容量下限（<=0 用默认 1）
 	SessionCapacityRefresh time.Duration // 内存采样 TTL
 

@@ -246,6 +246,9 @@ func (s *execSession) preflight() {
 		os.Exit(1)
 	}
 	fmt.Fprintf(os.Stderr, "[bridge] %s\n", s.chosen.DecisionLine(s.traceID))
+	for _, line := range s.chosen.DynamicLines() {
+		fmt.Fprintf(os.Stderr, "[bridge] %s\n", line)
+	}
 	if s.f.backend != "" && !chosen.OK() && len(targets) > 0 && !s.f.why {
 		fmt.Fprintf(os.Stderr, "[bridge] %s 不可用：%s；回退 %s (trace=%s)\n",
 			s.f.backend, chosen.Rejected[s.f.backend], targets[0].Backend.Name, s.traceID)
@@ -329,6 +332,9 @@ func (s *execSession) waitForTargets() {
 	}
 	if len(s.targets) > 0 {
 		fmt.Fprintf(os.Stderr, "[bridge] %s\n", s.chosen.DecisionLine(s.traceID))
+		for _, line := range s.chosen.DynamicLines() {
+			fmt.Fprintf(os.Stderr, "[bridge] %s\n", line)
+		}
 		fmt.Fprintf(os.Stderr, "[bridge] 排队结束 trace=%s：backend=%s reason=%s\n",
 			s.traceID, s.targets[0].Backend.Name, s.targets[0].Reason)
 	}
