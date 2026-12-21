@@ -179,12 +179,14 @@ python3 deploy/deploy-chain.py switch --candidate <beta-sha> --execute --yes \
    | 9 | a2a-server | A2A |
    | 10 | executor-link | 执行端链路 |
    | 11 | transcript-sync | 转录同步 |
+   | 12 | reconciler-owner | 执行 `healthcheck-reconciler-owner`（默认缺失自动创建） |
 
 6. 任一服务失败：按已切换服务的**反向顺序**回滚到 snapshot 镜像，等待
    healthy，并重新校验 mcp-relay。`--no-rollback-on-fail` 只用于调试。
 
-容器不存在时默认跳过；`--include-missing` 才创建（例如首次启用 broker
-profile）。
+容器不存在时默认跳过，但默认常驻必启服务 `reconciler-owner` 例外：即使不带
+`--include-missing` 也会自动创建并健康检查（防止旧 10 容器部署继续静默跳过
+owner）。其余缺失服务（例如首次启用 broker profile）仍需 `--include-missing`。
 
 ### 6. 部署后回测清单
 
