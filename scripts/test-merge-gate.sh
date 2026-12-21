@@ -13,6 +13,9 @@
 #                                                      -> gate rc 1 RED, names the package
 #   vet     : go build green, go vet red               -> gate rc 1 RED, names the package
 #   no-go   : go binary absent from PATH               -> gate rc 2 UNKNOWN (never PASS)
+#   timeout : go phase exceeds MERGE_GATE_TIMEOUT       -> gate rc 2 UNKNOWN (never PASS)
+#   escape  : MERGE_GATE_ESCAPE without reason          -> gate rc 3 UNKNOWN (no silent bypass)
+#             MERGE_GATE_ESCAPE with reason             -> rc 0 but ESCAPED (never PASS), reason logged
 #
 # Usage: scripts/test-merge-gate.sh [-k]   (-k keeps the temp dir for inspection)
 set -uo pipefail
@@ -62,7 +65,7 @@ run_gate() {
   local dir="$1" out="$2"
   shift 2
   local rc=0
-  env TMPDIR="$tmp/tmpdir" MERGE_GATE_TIMEOUT="${MERGE_GATE_TIMEOUT:-2m}" "$@" \
+  env TMPDIR="$tmp/tmpdir" MERGE_GATE_TIMEOUT="${MERGE_GATE_TIMEOUT:-10m}" "$@" \
     "$GATE" -C "$dir" >"$out" 2>&1 || rc=$?
   printf '%s' "$rc"
 }
@@ -177,6 +180,43 @@ if [ "$rc" -eq 2 ] && grep -q '^MERGE_GATE=UNKNOWN$' "$tmp/nogo.out"; then
   pass "missing go toolchain classified UNKNOWN rc=2 (not PASS)"
 else
   bad "missing go toolchain rc=$rc (want 2 UNKNOWN)"; show no-go "$tmp/nogo.out"
+fi
+
+# ---------------------------------------------------------------------------
+# timeout: a go that never finishes is UNKNOWN, never PASS
+# ---------------------------------------------------------------------------
+mkdir -p "$tmp/slowbin"
+cat >"$tmp/slowbin/go" <<'EOF'
+#!/bin/sh
+sleep 30
+EOF
+chmod +x "$tmp/slowbin/go"
+rc=$(run_gate "$clean" "$tmp/timeout.out" MERGE_GATE_TIMEOUT=1s "PATH=$tmp/slowbin:$PATH")
+echo "CASE timeout: cmd='MERGE_GATE_TIMEOUT=1s PATH=$tmp/slowbin:\$PATH merge-gate.sh -C $clean' rc=$rc"
+if [ "$rc" -eq 2 ] && grep -q '^MERGE_GATE=UNKNOWN$' "$tmp/timeout.out"; then
+  pass "timeout classified UNKNOWN rc=2 (not PASS)"
+else
+  bad "timeout rc=$rc (want 2 UNKNOWN)"; show timeout "$tmp/timeout.out"
+fi
+
+# ---------------------------------------------------------------------------
+# escape hatch: explicit + reason required + never printed as PASS
+# ---------------------------------------------------------------------------
+rc=$(run_gate "$clean" "$tmp/escape-noreason.out" MERGE_GATE_ESCAPE=1)
+echo "CASE escape-no-reason: cmd='MERGE_GATE_ESCAPE=1 merge-gate.sh -C $clean' rc=$rc"
+if [ "$rc" -eq 3 ] && ! grep -q '^MERGE_GATE=PASS$' "$tmp/escape-noreason.out"; then
+  pass "escape without reason refused rc=3 (no silent bypass)"
+else
+  bad "escape without reason rc=$rc (want 3, not PASS)"; show escape-no-reason "$tmp/escape-noreason.out"
+fi
+rc=$(run_gate "$clean" "$tmp/escape.out" MERGE_GATE_ESCAPE=1 "MERGE_GATE_ESCAPE_REASON=selftest main-session finalization")
+echo "CASE escape: cmd='MERGE_GATE_ESCAPE=1 MERGE_GATE_ESCAPE_REASON=... merge-gate.sh -C $clean' rc=$rc"
+if [ "$rc" -eq 0 ] && grep -q '^MERGE_GATE=ESCAPED$' "$tmp/escape.out" \
+   && ! grep -q '^MERGE_GATE=PASS$' "$tmp/escape.out" \
+   && grep -q 'ESCAPE HATCH USED' "$tmp/escape.out"; then
+  pass "escape hatch explicit, logged, and not reported as PASS"
+else
+  bad "escape hatch rc=$rc (want 0 ESCAPED with log)"; show escape "$tmp/escape.out"
 fi
 
 echo
