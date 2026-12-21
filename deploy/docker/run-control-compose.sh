@@ -108,6 +108,11 @@ crontab -l | grep -E "keepalive" || log "  no keepalive cron left (colab harness
 log "=== 2b. collect-dash cron（幂等安装）==="
 $SUDO bash deploy/collect-dash-cron/install.sh --enable --log "$STATE/collect-dash.cron.log"
 
+# 统一磁盘保留默认 dry-run（只报告不删）；策略单一真相源为
+# deploy/disk-retention-policy.json。重复执行只原子覆盖同一 /etc/cron.d 目标。
+log "=== 2c. disk-retention cron（幂等安装，默认 dry-run）==="
+$SUDO bash deploy/disk-retention-cron/install.sh --enable --log "$STATE/disk-retention.log"
+
 log "=== 3. 构建镜像并启动（--env-file $ENV_FILE）==="
 $SUDO docker build -f deploy/docker/Dockerfile --target control \
   --build-arg VERSION="$CONTROL_VERSION" \
@@ -129,6 +134,13 @@ if $SUDO bash deploy/collect-dash-cron/install.sh --check; then
   log "  collect-dash cron + dash DB read OK"
 else
   log "  WARN: collect-dash check 失败（不阻断部署；首次部署 DB 可能尚未建立）"
+fi
+
+log "=== 4c. disk-retention cron + dry-run smoke 检查 ==="
+if $SUDO bash deploy/disk-retention-cron/install.sh --check; then
+  log "  disk-retention cron + dry-run smoke OK"
+else
+  log "  WARN: disk-retention check 失败（不阻断部署；未删除任何文件）"
 fi
 curl -fsS http://127.0.0.1:18881/v1/health >/dev/null 2>&1 && log "  relay 18881 /v1/health OK" || log "  relay 18881 /v1/health FAIL"
 if [ "${#LANEQ_COMPOSE_ARGS[@]}" -gt 0 ]; then

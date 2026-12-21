@@ -66,6 +66,21 @@
     ],
     "in_flight": "recent snapshot, dirty worktree, missing repo/head, or branch not verifiably merged/pushed; uncertain is kept"
   },
+  "protection": {
+    "codeg_data_paths": [
+      "~/.local/.codeg",
+      "~/.codeg",
+      "~/.config/codeg",
+      "~/.local/state/codeg"
+    ],
+    "codeg_data_reason": "codeg DB/state/config are protected data and never retention deletion candidates",
+    "rollback_images": {
+      "keep_live": true,
+      "keep_rollbacks": 2,
+      "handled_by": "deploy/image-retention.py",
+      "reason": "live image plus newest 2 rollback images are protected"
+    }
+  },
   "out_of_scope": {
     "old_images": "handled separately by deploy/image-retention.py; not part of disk-retention.py"
   }

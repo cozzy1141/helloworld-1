@@ -335,6 +335,129 @@ class DiskRetentionTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertEqual(self.summary(ev).get("reclaimed_bytes"), 0)
 
+    def test_dry_run_over_watermark_lists_inventory_with_sources_and_no_deletes(self):
+        before_digest = tree_digest(self.tree)
+        proc, ev = self.run_tool("--disk-free-bytes", str(8 * 1024 ** 3))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(tree_digest(self.tree), before_digest,
+                         "over-watermark dry-run must list inventory without deleting")
+        s = self.summary(ev)
+        self.assertEqual(s.get("mode"), "dry-run")
+        self.assertEqual(s.get("tier"), "critical")
+        self.assertEqual(s["watermark"]["free_bytes"], 8 * 1024 ** 3)
+        self.assertEqual(s["watermark"]["source"], "injected-bytes")
+        self.assertEqual(
+            s["watermark"]["thresholds_source"],
+            "policy:%s:watermark" % POLICY)
+        self.assertTrue(s["threshold_hits"]["watermark_low"])
+        self.assertTrue(s["threshold_hits"]["watermark_critical"])
+        self.assertEqual(s["retention"]["source"], "policy:%s" % POLICY)
+        self.assertEqual(s["retention"]["schema"],
+                         "bridge-disk-retention-policy/v1")
+        self.assertEqual(s["retention"]["roots"]["transcripts"],
+                         str(self.tree / "acp-transcripts"))
+        self.assertEqual(s["retention"]["transcripts"]["archive_after_days"], 14)
+        self.assertEqual(s["retention"]["session_backups"]["max_count"], 6)
+        self.assertEqual(s["retention"]["session_git"]["keep_per_session"], 8)
+        self.assertEqual(s["retention"]["max_reclaim_bytes"], 2147483648)
+        self.assertIn("policy:%s:defaults.max_reclaim_bytes_per_round" % POLICY,
+                      s["retention"]["max_reclaim_bytes_source"])
+        prot = s["protection"]
+        self.assertIn(os.path.abspath(os.path.expanduser("~/.local/.codeg")),
+                      prot["codeg_data_paths"])
+        self.assertTrue(prot["rollback_images"]["keep_live"])
+        self.assertEqual(prot["rollback_images"]["keep_rollbacks"], 2)
+        self.assertEqual(prot["rollback_images"]["handled_by"],
+                         "deploy/image-retention.py")
+        self.assertEqual(s["limit_hits"]["round_cap"], 0)
+        self.assertGreater(s["reclaimed_bytes"], 0)
+        self.assertTrue(self.settled.exists())
+        self.assertTrue(self.inflight.exists())
+        self.assertTrue(self.unsettled.exists())
+        self.assertTrue(all(p.exists() for p in self.merged_paths))
+
+    def test_disk_full_injected_zero_is_critical_dry_run_zero_mutation(self):
+        before_digest = tree_digest(self.tree)
+        proc, ev = self.run_tool("--disk-free-bytes", "0")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(tree_digest(self.tree), before_digest,
+                         "disk-full dry-run must not mutate tree")
+        s = self.summary(ev)
+        self.assertEqual(s.get("mode"), "dry-run")
+        self.assertEqual(s.get("tier"), "critical")
+        self.assertEqual(s["watermark"]["free_bytes"], 0)
+        self.assertEqual(s["watermark"]["source"], "injected-bytes")
+        self.assertTrue(s["threshold_hits"]["watermark_low"])
+        self.assertTrue(s["threshold_hits"]["watermark_critical"])
+        self.assertGreaterEqual(s["limit_hits"]["total"], 0)
+        self.assertTrue(self.settled.exists())
+        self.assertTrue(self.backups_keep.exists())
+        self.assertTrue(self.merged_paths[0].exists())
+
+    def test_missing_directories_are_counted_and_rc_zero(self):
+        empty = self.tmp / "missing-tree"
+        empty.mkdir()
+        before_digest = tree_digest(empty)
+        proc, ev = self.run_tool("--root", str(empty),
+                                 "--disk-free-gib", "8.0")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(tree_digest(empty), before_digest)
+        s = self.summary(ev)
+        self.assertEqual(s.get("mode"), "dry-run")
+        self.assertEqual(s.get("missing_roots"), 4)
+        self.assertEqual(s.get("roots_scanned"), 0)
+        self.assertEqual(s.get("errors"), 0)
+        self.assertEqual(s.get("reclaimed_bytes"), 0)
+        self.assertEqual(s.get("items"), 0)
+
+    def test_round_cap_hits_counted_with_zero_mutation(self):
+        before_digest = tree_digest(self.tree)
+        proc, ev = self.run_tool("--disk-free-gib", "8.0",
+                                 "--max-reclaim-bytes", "1")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(tree_digest(self.tree), before_digest)
+        s = self.summary(ev)
+        self.assertEqual(s.get("mode"), "dry-run")
+        self.assertGreater(s["limit_hits"]["round_cap"], 0)
+        self.assertEqual(s["limit_hits"]["total"],
+                         s["limit_hits"]["round_cap"] +
+                         s["limit_hits"]["protected_paths"])
+        self.assertEqual(s["retention"]["max_reclaim_bytes"], 1)
+        self.assertEqual(s["retention"]["max_reclaim_bytes_source"],
+                         "cli:--max-reclaim-bytes")
+        self.assertEqual(s.get("reclaimed_bytes"), 0)
+        self.assertEqual(s.get("actions"), 0)
+        self.assertTrue(self.settled.exists())
+        self.assertTrue(any("round-cap" in e.get("reason", "")
+                            for e in self.items(ev)))
+
+    def test_protected_codeg_data_is_never_actioned(self):
+        fake_home = self.tmp / "fake-home"
+        protected_root = fake_home / ".local" / ".codeg" / "acp-transcripts"
+        protected_file = protected_root / "agent" / "protected-old.jsonl"
+        write_transcript(protected_file)
+        age_path(protected_file, 30)
+        before_digest = tree_digest(protected_root)
+        proc, ev = self.run_tool(
+            "--disk-free-gib", "8.0",
+            "--transcripts-root", str(protected_root),
+            "--pi-root", str(self.tmp / "no-pi"),
+            "--backups-root", str(self.tmp / "no-backups"),
+            "--session-git-root", str(self.tmp / "no-git"),
+            env={"HOME": str(fake_home)})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(tree_digest(protected_root), before_digest)
+        self.assertTrue(protected_file.exists())
+        s = self.summary(ev)
+        self.assertEqual(s.get("reclaimed_bytes"), 0)
+        self.assertEqual(s["limit_hits"]["protected_paths"], 1)
+        self.assertIn(str(fake_home / ".local" / ".codeg"),
+                      s["protection"]["codeg_data_paths"])
+        self.assertTrue(any(
+            e.get("path") == str(protected_file)
+            and e.get("reason", "").startswith("protected-path:")
+            for e in self.items(ev)))
+
     def test_expired_archive_delete_requires_index_and_decompress_verify(self):
         gz = self.tr / "old-archived.jsonl.gz"
         payload = b'{"kind":"turn_end"}\n' * 100

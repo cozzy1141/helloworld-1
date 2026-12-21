@@ -17,6 +17,7 @@ retention 平行的实现，而是把仓内已验证的归档、备份、水位�
 | session-backups | `max_count=6`、`max_age_hours=24`、`max_total_bytes=1GiB`、`migration_gate=SETTLED-SESSIONS-MIGRATED` | 保留最新 N 份与 `latest`；迁移门缺失/空/符号链接时 fail-closed 不删 |
 | session-git | `keep_per_session=8`、`settled_after_hours=24`、`latest_max_age_hours=72`、`integration_refs` 含 origin/main、origin/beta 等 | 仅当快照已结算、工作树干净、仓库/head 存在且分支可验证已合入 integration ref 或已推到远端时才可回收；任一不确定项保留 |
 | 安全轨 | 默认 dry-run；`escape_env=BRIDGE_DISK_RETENTION_DISABLED`；`max_reclaim_bytes_per_round=2GiB`；flock 锁 | 逃生开关命中时输出 `event=escape` + `summary.escape=on/halted=true`，零写入；锁被占输出 `summary.skipped=lock-held` 并零写入返回 0 |
+| 保护名单 | `protection.codeg_data_paths`（`~/.local/.codeg`、`~/.codeg`、`~/.config/codeg`、`~/.local/state/codeg`）+ `protection.rollback_images`（线上 + 最新 2 回滚，由 `deploy/image-retention.py` 负责） | 任何命中的候选强制转 `skip`（`protected-path:*`）并计入 `limit_hits.protected_paths`；回滚镜像语义不在本工具内重写 |
 | 旧镜像 | 仅点名，不在本工具范围 | 由既有 `deploy/image-retention.py` 负责，本路不改其逻辑 |
 
 阈值是策略配置，不是事故期估算值；事故证据（2026-12-21 控制面剩余约 5.3G、
@@ -74,7 +75,15 @@ python3 deploy/disk-retention.py --root /tmp/tree --config deploy/disk-retention
   `defer-tier-normal-*`、`round-cap`）、`mode`，apply 时附 `applied`。
 - `event=summary`：`mode`（`dry-run`/`apply`）、`tier`、`escape`、`halted`、
   `actions_log`、`reclaimed_bytes`、`actions`、`skipped`、`free_bytes`、
-  `free_source`、`max_reclaim_bytes`、`missing_roots`、`errors` 等。
+  `free_source`、`max_reclaim_bytes`、`missing_roots`、`errors` 等，并带：
+  - `watermark`：`tier/free_bytes/source/measure_path/low_below_gib/`
+    `critical_below_gib/thresholds_source`（水位值 + 来源）；
+  - `retention`：`source`（策略文件）、`schema`、实际四个 `roots`、
+    `transcripts/session_backups/session_git` 保留量配置、
+    `max_reclaim_bytes` 与其 `max_reclaim_bytes_source`（CLI/env/policy）；
+  - `threshold_hits`：水位 low/critical 是否命中与当前 tier；
+  - `limit_hits`：`round_cap`、`protected_paths` 与 `total` 触限计数；
+  - `protection`：codeg 数据保护路径、回滚镜像保留策略与来源。
 - 逃生：`event=escape` + summary `halted=true`；锁冲突：`event=lock state=held` +
   summary `skipped=lock-held`；缺配置：`event=config_missing` + 空结果 summary 且不崩溃。
 
@@ -91,6 +100,15 @@ python3 deploy/disk-retention.py --root /tmp/tree --config deploy/disk-retention
   `bridge-disk-retention.timer`（每 15 分钟）；
 - cron：`deploy/cron/bridge-disk-retention.cron`（`/etc/cron.d` 形式，活跃行为 dry-run，
   `--apply` 行注释保留）。两者二选一，不要同时安装。
+- 安装器/部署接线：`deploy/disk-retention-cron/install.sh` 幂等管理单目标
+  `/etc/cron.d/bridge-disk-retention`（`--enable` / `--dry-run` / `--status` / `--check` /
+  `--disable` / `--uninstall`，`--cron-file` 可测临时目标）。`--check` 要求受管文件与仓库
+  源逐字节一致、活跃行不含 `--apply`，并在临时缺失根上用 `--disk-free-bytes 0` 实跑一轮
+  dry-run smoke 校验 `mode=dry-run/tier=critical/rc=0` 及 metadata 字段。
+  `deploy/docker/run-control-compose.sh` 与 `deploy/docker/run-control-docker.sh` 均调用
+  `install.sh --enable`；compose 自检再跑 `--check`（失败告警不阻断；不删除任何文件）。
+  collect-dash cron 同理已由 `deploy/collect-dash-cron/install.sh` 与两个部署脚本固化，
+  两个安装器都只原子覆盖各自受管目标，不叠加调度行。
 
 迁移序（避免旧调度器与新工具双跑/互相抢删）：
 
@@ -147,14 +165,34 @@ keeper 在 `hcss-ecs-47d5` 控制面执行，生产启用前必须以现场 dry-
 
 ## 6. 测试与验收
 
-- `make test-disk-retention`（或 `TMPDIR=/tmp/lane-diskretention-1311 python3 deploy/test_disk_retention.py`）：
-  FAIL_TO_PASS 夹具先失败（工具不存在时 rc=2），实现后 5 项通过；覆盖 in-flight 近期
-  mtime / 未结算旧转录零入选且跳过原因明确、已结算旧转录归档可解压且索引可查、
-  excess backups 保留最新 6 份、session-git 只回收已合并分支最旧 2 份且未合分支 uncertain
-  保留、dry-run 零改树、apply 回收字节与清单一致、二次 apply 幂等、normal/low/critical
-  分级动作与日志、逃生开关零变更、锁占用让行、缺配置/空树不崩溃、过期归档删除需索引+解压
-  校验。
+- `make test-disk-retention`（或 `python3 deploy/test_disk_retention.py`）：
+  FAIL_TO_PASS 夹具覆盖 in-flight 近期 mtime / 未结算旧转录零入选且跳过原因明确、
+  已结算旧转录归档可解压且索引可查、excess backups 保留最新 6 份、session-git 只回收已合并
+  分支最旧 2 份且未合分支 uncertain 保留、dry-run 零改树、apply 回收字节与清单一致、二次
+  apply 幂等、normal/low/critical 分级动作与日志、逃生开关零变更、锁占用让行、缺配置/空树
+  不崩溃、过期归档删除需索引+解压校验；并新增超水位 dry-run 清单 rc=0 且零删除（含水位
+  来源、保留量来源、水位命中/触限计数、codeg 数据/回滚镜像保护名单）、disk-full（注入
+  free=0）、缺失目录（missing_roots=4/errors=0）、round-cap 触限计数、受保护 codeg 路径
+  强制 skip 的夹具。
+- `make test-disk-retention-cron`（或 `python3 deploy/test_disk_retention_cron_install.py`）：
+  校验 cron 源仅 1 条 dry-run 调度行、`--enable` 幂等/原子覆盖陈旧或 `--apply` 行、
+  `--dry-run` 零写入、`--check` 校验源一致+dry-run smoke、`--disable/--uninstall` 只删受管
+  目标、部署脚本与 Makefile 接线。
 - 关联 PASS_TO_PASS 回归：`make test-session-backups-retention`、
   `make test-session-archive-retention`、`make test-disk-watermark-governor`、
   `make test-transcript-retention`、`make test-disk-memory-governance`、
-  `make test-image-retention`、`make test-provider-status-retention`。
+  `make test-image-retention`、`make test-provider-status-retention`、
+  `make test-collect-cron`。
+
+## 7. 已知欠账（PLAN 记录）
+
+1. 生产控制面 `hcss-ecs-47d5` 的真实 dry-run 审核与首次 `--apply` 启用仍须主会话/keeper
+   执行；本仓只固化代码、安装器、部署接线与隔离 smoke，不把执行器侧通过当成控制面已生效。
+2. 旧手装 `~/bin/session-backups-retention.py` cron 与旧 archive/backups/watermark/transcript
+   timer/cron 的停用属于控制面操作，仓库不代为删除/停用；启用新 `--apply` 前必须现场确认无残留。
+3. `collect-dash` 手装 cron 已由 `deploy/collect-dash-cron/install.sh` 与两个部署脚本固化，
+   控制面实际文件需现场 `install.sh --check` 核对（本执行器无 /etc/cron.d 宿主视图）。
+4. 周期镜像保留（旁路 `image-retention.py` timer/cron）与 codeg DB 定时维护（`prune-events` /
+   WAL checkpoint）仍为独立欠账，不在本工具范围；不得把本次保护名单当成已自动执行镜像清理。
+5. `PLAN` 正文不在本仓（`rg/find` 未定位独立 PLAN 文件）；以上欠账已写入本报告/文档，
+   待 keeper 同步至 Muse 侧 PLAN。
