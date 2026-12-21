@@ -16,10 +16,55 @@ package main
 import (
 	"fmt"
 	"os"
+	"runtime/debug"
+	"strings"
 )
 
 // Version 由构建参数注入。
 var Version = "dev"
+
+// Commit 由构建参数注入（commit SHA）。未注入时回退到 Go 构建信息里的
+// vcs.revision，保证本地/容器构建也能报出 commit。
+var Commit = ""
+
+// buildCommit 返回构建 commit：优先 ldflags 注入，其次 vcs.revision。
+func buildCommit() string {
+	if c := strings.TrimSpace(Commit); c != "" {
+		return c
+	}
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return ""
+	}
+	for _, s := range info.Settings {
+		if s.Key == "vcs.revision" {
+			return s.Value
+		}
+	}
+	return ""
+}
+
+func commitDisplay() string {
+	if c := buildCommit(); c != "" {
+		return c
+	}
+	return "unknown"
+}
+
+// versionLine 是既有消费者依赖的兼容格式：最后一个字段必须是 Version。
+// internal/credgate/gate.go:probeBridgeVersion 取 --version 输出末字段做
+// 精确版本比对，deploy/docker/run-control-docker.sh 也直接消费整行。
+func versionLine() string {
+	return fmt.Sprintf("bridge %s", Version)
+}
+
+// versionFull 在兼容行之外附带 commit，供人工/工件排障使用。
+func versionFull() string {
+	if c := buildCommit(); c != "" {
+		return fmt.Sprintf("bridge %s commit %s", Version, c)
+	}
+	return versionLine()
+}
 
 func main() {
 	// 不预设 GOMEMLIMIT/GOGC 自设帽；需要边界时由部署显式设置 env。
@@ -36,7 +81,7 @@ func main() {
 	// 版本查询要先于 drop-in 分流：否则 "-v" 会被当成 shim 的选项，
 	// 永远打不出版本号。
 	if len(os.Args) == 2 && (os.Args[1] == "-v" || os.Args[1] == "--version") {
-		fmt.Printf("bridge %s\n", Version)
+		fmt.Println(versionLine())
 		return
 	}
 	// 兼容 drop-in 用法：PI_ACP_PI_COMMAND 只能填一个可执行文件路径，
@@ -114,8 +159,14 @@ func main() {
 		cmdAdmin(os.Args[2:])
 	case "cred":
 		cmdCred(os.Args[2:])
-	case "version", "-v", "--version":
-		fmt.Printf("bridge %s\n", Version)
+	case "version":
+		if len(os.Args) > 2 && (os.Args[2] == "-full" || os.Args[2] == "--full") {
+			fmt.Println(versionFull())
+			return
+		}
+		fmt.Println(versionLine())
+	case "-v", "--version":
+		fmt.Println(versionLine())
 	case "help", "-h", "--help":
 		usage()
 	default:
@@ -127,6 +178,7 @@ func main() {
 
 func usage() {
 	fmt.Fprintf(os.Stderr, `bridge %s — 通用执行端 / 分流代理
+commit: %s
 
 用法:
   bridge relay    -listen :8780 -backend agent=:19001 -token-env RELAY_TOKEN       # 控制面：反向中继
@@ -171,5 +223,5 @@ func usage() {
   BRIDGE_LOG          shim 日志路径
   BRIDGE_TASKS        任务生命周期日志 (默认 ~/.local/state/bridge/tasks.jsonl)
   BRIDGE_FALLBACK     1/0 是否允许回退本地 (默认 1)
-`, Version)
+`, Version, commitDisplay())
 }
