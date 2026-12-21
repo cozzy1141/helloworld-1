@@ -57,6 +57,15 @@ DEFAULT_SWITCH_ORDER = [
     "reconciler-owner",
 ]
 
+# Services that must be auto-created when their container is absent even without
+# --include-missing. reconciler-owner is a required default resident service:
+# on the 2026-12-21 main deploy all ten pre-existing containers were recreated
+# with sha-6e16c99 but the absent owner container was silently skipped, leaving
+# bridge.db lanes/lane_events/dynconc_* at zero rows. Profile-gated first-enable
+# services (cred-broker/cred-lease/laneq) intentionally remain opt-in via
+# --include-missing or a profile.
+DEFAULT_CREATE_MISSING = ("reconciler-owner",)
+
 SECRET_ENV_RE = re.compile(
     r"(TOKEN|SECRET|PASSW|PASSWORD|PASS$|_PASS|KEY$|_KEY|CRED|AUTH|PAT$|_PAT|COOKIE|PRIVATE)",
     re.IGNORECASE,

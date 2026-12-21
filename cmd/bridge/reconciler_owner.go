@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/stickland1101/bridge/internal/bridgedb"
 	"github.com/stickland1101/bridge/internal/dispatch"
 	"github.com/stickland1101/bridge/internal/dynconc"
+	"github.com/stickland1101/bridge/internal/fslock"
 	"github.com/stickland1101/bridge/internal/lanelledger"
 	"github.com/stickland1101/bridge/internal/lanequeue"
 	"github.com/stickland1101/bridge/internal/tasklog"
@@ -108,6 +110,20 @@ type ownerTickSummary struct {
 func reconcilerOwnerServe(args []string) {
 	fs, f := newReconcilerOwnerFlags("reconciler-owner serve")
 	_ = fs.Parse(args)
+	// Single-writer guard: hold a process-wide exclusive lock beside bridge.db
+	// for the lifetime of serve (including -once). A second owner process must
+	// fail closed instead of double-ticking lanes/dynconc_* tables. The lock is
+	// separate from the SQLite writer lock so collectors/readers keep their
+	// existing shared access and the kernel releases it automatically on exit.
+	lock, err := acquireReconcilerOwnerLock(f.db)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "bridge reconciler-owner serve: %v\n", err)
+		os.Exit(1)
+	}
+	defer func() {
+		_ = fslock.Unlock(lock)
+		_ = lock.Close()
+	}()
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
@@ -150,6 +166,41 @@ func reconcilerOwnerServe(args []string) {
 			}
 		}
 	}
+}
+
+// acquireReconcilerOwnerLock takes a non-blocking exclusive flock next to the
+// unified DB. fslock.TryLock/Unlock use the same flock primitive as
+// SQLiteWriter, so bind mounts and symlinked state dirs resolve consistently.
+func acquireReconcilerOwnerLock(dbPath string) (*os.File, error) {
+	abs, err := filepath.Abs(dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("resolve owner lock path %s: %w", dbPath, err)
+	}
+	if err := os.MkdirAll(filepath.Dir(abs), 0o700); err != nil {
+		return nil, fmt.Errorf("create owner lock dir for %s: %w", dbPath, err)
+	}
+	canonical := abs
+	if resolvedDir, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
+		canonical = filepath.Join(resolvedDir, filepath.Base(abs))
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		canonical = resolved
+	}
+	lockPath := canonical + ".reconciler-owner.lock"
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("open owner lock %s: %w", lockPath, err)
+	}
+	ok, err := fslock.TryLock(f, true)
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("lock owner single-writer %s: %w", lockPath, err)
+	}
+	if !ok {
+		_ = f.Close()
+		return nil, fmt.Errorf("single-writer lock busy: another reconciler-owner is already running for %s (%s)", dbPath, lockPath)
+	}
+	return f, nil
 }
 
 func runReconcilerOwnerTick(ctx context.Context, f reconcilerOwnerFlags) (ownerTickSummary, error) {
