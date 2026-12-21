@@ -165,3 +165,68 @@ func TestTelemetryURL(t *testing.T) {
 		t.Fatal("empty accepted")
 	}
 }
+
+// TestConsumerAcceptsProducerSeqRestart 回归“生产者重连后 seq 从 1 重新计数”：
+// 第二个消费者从 DB 恢复了 LastSeq=3，但新流的第一帧 seq=1 必须被接受，
+// 不能被当成迟到帧丢掉（否则重连后的执行端永远停在旧画像）。
+func TestConsumerAcceptsProducerSeqRestart(t *testing.T) {
+	up := websocket.Upgrader{}
+	conns := make(chan chan execmodel.Frame, 2)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		var cfg execmodel.Config
+		_ = conn.ReadJSON(&cfg)
+		ch := make(chan execmodel.Frame)
+		conns <- ch
+		for f := range ch {
+			if err := conn.WriteJSON(f); err != nil {
+				return
+			}
+		}
+	}))
+	defer ts.Close()
+	db := openTestDB(t)
+
+	waitVersion := func(want string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if rec, err := db.GetExecutorHeartbeat(context.Background(), "exec-a"); err == nil &&
+				rec.Descriptor.Version == want {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		rec, _ := db.GetExecutorHeartbeat(context.Background(), "exec-a")
+		t.Fatalf("descriptor version never became %q: %+v", want, rec)
+	}
+
+	runOnce := func(f execmodel.Frame) {
+		t.Helper()
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = New(Options{
+				URL: ts.URL, Name: "exec-a",
+				Config: execmodel.Config{IntervalMS: execmodel.MinInterval},
+			}).Run(ctx, db)
+		}()
+		ch := <-conns
+		ch <- f
+		waitVersion(f.Executor.Version)
+		cancel()
+		<-done
+	}
+
+	runOnce(execmodel.Frame{V: 1, Seq: 3, SentAtMS: 1, Executor: execmodel.Descriptor{Name: "exec-a", Version: "v1", Source: execmodel.SourceResident}})
+	if rec, err := db.GetExecutorHeartbeat(context.Background(), "exec-a"); err != nil || rec.LastSeq != 3 {
+		t.Fatalf("first run last_seq=%+v err=%v", rec, err)
+	}
+	// 新连接 seq 重新从 1 开始。
+	runOnce(execmodel.Frame{V: 1, Seq: 1, SentAtMS: 2, Executor: execmodel.Descriptor{Name: "exec-a", Version: "v2", Source: execmodel.SourceResident}})
+}

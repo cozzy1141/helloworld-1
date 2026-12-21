@@ -137,6 +137,9 @@ func (c *Consumer) Run(ctx context.Context, sink Sink) error {
 
 	// 从 DB 恢复上次状态机：进程重启不能把 DEAD 洗成 UNKNOWN，也不能靠
 	// 一帧复活。名字未知（Name 为空）时等首帧再确定。
+	// 注意 LastSeq 是“每条生产者连接”内单调的：serve 重连后从 1 重新计数，
+	// 所以新的流必须把 LastSeq 归零（保留 State/LastFrameAt 的滞回历史），
+	// 否则重连后的前 N 帧会被当成迟到帧丢掉。
 	name := strings.TrimSpace(c.opts.Name)
 	rec := bridgedb.ExecutorHeartbeatRecord{State: execmodel.StateUnknown, Reason: "no_telemetry"}
 	if name != "" {
@@ -147,6 +150,7 @@ func (c *Consumer) Run(ctx context.Context, sink Sink) error {
 		}
 	}
 
+	rec.LastSeq = 0
 	frames := make(chan execmodel.Frame, 8)
 	readErr := make(chan error, 1)
 	go func() {
@@ -224,9 +228,10 @@ func (c *Consumer) Run(ctx context.Context, sink Sink) error {
 				name = f.Executor.Name
 				rec = bridgedb.ExecutorHeartbeatRecord{State: execmodel.StateUnknown, Reason: "no_telemetry"}
 			}
-			if f.Seq == 0 || f.Seq > rec.LastSeq {
-				rec.Descriptor = f.Executor
+			if f.Seq > 0 && rec.LastSeq > 0 && f.Seq <= rec.LastSeq {
+				continue // 同一连接内的迟到/重复帧
 			}
+			rec.Descriptor = f.Executor
 			advance(execmodel.Input{Frame: &f, HasTelemetry: true})
 		case <-ticker.C:
 			advance(execmodel.Input{HasTelemetry: rec.LastFrameAtMS > 0})
