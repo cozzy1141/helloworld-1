@@ -19,13 +19,23 @@ case "$(printf '%s' "${BRIDGE_RECONCILER_ENABLED:-1}" | tr '[:upper:]' '[:lower:
     ;;
 esac
 
+pipeline="$(printf '%s' "${BRIDGE_OWNER_PIPELINE:-1}" | tr '[:upper:]' '[:lower:]')"
+case "$pipeline" in
+  1|true|yes|on) require_pipeline=1 ;;
+  0|false|no|off) require_pipeline=0 ;;
+  *)
+    printf 'healthcheck-reconciler-owner: invalid BRIDGE_OWNER_PIPELINE\n' >&2
+    exit 1
+    ;;
+esac
+
 bin="${BRIDGE_BIN:-/usr/local/bin/bridge}"
 db="${BRIDGE_DB:-/home/bridge/.local/state/bridge/bridge.db}"
 max_age="${BRIDGE_RECONCILER_HEALTH_MAX_AGE:-3m}"
 
 status_json="$("$bin" reconciler-owner status -db "$db" -max-age "$max_age" -json)"
 
-python3 - "$status_json" "$db" <<'PY'
+python3 - "$status_json" "$db" "$require_pipeline" <<'PY'
 import json
 import sqlite3
 import sys
@@ -49,8 +59,10 @@ else:
     if not status.get("latest_tick"):
         errors.append("latest_tick is empty")
     counts = status.get("counts") or {}
-    for table in ("lanes", "lane_events", "dynconc_ticks", "dynconc_state",
-                  "changes", "trains", "pipeline_events"):
+    tables = ["lanes", "lane_events", "dynconc_ticks", "dynconc_state"]
+    if sys.argv[3] == "1":
+        tables += ["changes", "trains", "pipeline_events"]
+    for table in tables:
         try:
             n = int(counts.get(table, 0))
         except Exception:

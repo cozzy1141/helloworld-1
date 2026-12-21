@@ -38,6 +38,16 @@ if [ "$ENABLED" = 0 ]; then
   done
 fi
 
+# Materialization switches are default-on; explicit off values are the escape
+# hatch and must be valid so a typo never silently changes production behavior.
+for switch in BRIDGE_OWNER_MATERIALIZE BRIDGE_OWNER_PIPELINE; do
+  raw="${!switch:-1}"
+  case "$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]')" in
+    1|true|yes|on|0|false|no|off) ;;
+    *) die "$switch must be 1/true/yes/on or 0/false/no/off (got: $raw)" ;;
+  esac
+done
+
 MODE="$(printf '%s' "${BRIDGE_RECONCILER_MODE:-shadow}" | tr '[:upper:]' '[:lower:]')"
 case "$MODE" in
   shadow) ;;

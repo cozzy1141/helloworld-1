@@ -273,10 +273,28 @@ class EntrypointTest(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 2)
             self.assertIn("not executable", proc.stderr)
+            for switch in ("BRIDGE_OWNER_MATERIALIZE", "BRIDGE_OWNER_PIPELINE"):
+                proc = subprocess.run(
+                    [str(ENTRYPOINT)],
+                    env=self._env(tmp, **{switch: "maybe"}),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 2)
+                self.assertIn(switch, proc.stderr)
 
 
 class HealthcheckTest(unittest.TestCase):
-    def _run(self, tmp: Path, status: dict, *, real_db: bool = True, max_age_expect: str = "3m"):
+    def _run(
+        self,
+        tmp: Path,
+        status: dict,
+        *,
+        real_db: bool = True,
+        max_age_expect: str = "3m",
+        extra_env: dict[str, str] | None = None,
+    ):
         (tmp / "bin").mkdir(exist_ok=True)
         db = tmp / "bridge.db"
         if real_db:
@@ -302,6 +320,8 @@ class HealthcheckTest(unittest.TestCase):
                 "BRIDGE_RECONCILER_HEALTH_MAX_AGE": "3m",
             }
         )
+        if extra_env:
+            env.update(extra_env)
         return subprocess.run(
             [str(HEALTHCHECK)],
             env=env,
@@ -349,6 +369,24 @@ class HealthcheckTest(unittest.TestCase):
                 mutate(status)
                 proc = self._run(Path(raw), status)
                 self.assertNotEqual(proc.returncode, 0, f"{name} must fail closed")
+
+    def test_pipeline_escape_switch_is_honored_and_invalid_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            status = self._good()
+            status["counts"].update(changes=0, trains=0, pipeline_events=0)
+            proc = self._run(
+                Path(raw),
+                status,
+                extra_env={"BRIDGE_OWNER_PIPELINE": "0"},
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+        with tempfile.TemporaryDirectory() as raw:
+            proc = self._run(
+                Path(raw),
+                self._good(),
+                extra_env={"BRIDGE_OWNER_PIPELINE": "maybe"},
+            )
+            self.assertNotEqual(proc.returncode, 0, "invalid pipeline switch must fail closed")
 
     def test_rejects_missing_metrics_rows(self) -> None:
         with tempfile.TemporaryDirectory() as raw:

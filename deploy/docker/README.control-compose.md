@@ -84,7 +84,8 @@ codeg 设置，只做 lane 对账和 dynconc shadow tick，并写入统一 DB �
 `lanes`、`lane_events`、`lane_queue`、`lane_bindings`、`changes`、`trains`、
 `pipeline_events`、`dynconc_ticks`、`dynconc_state`、`dynconc_metrics`。
 queue/bindings 与 pipeline 三表默认开启，逃生开关为
-`BRIDGE_OWNER_MATERIALIZE=0` / `BRIDGE_OWNER_PIPELINE=0`。
+`BRIDGE_OWNER_MATERIALIZE=0` / `BRIDGE_OWNER_PIPELINE=0`（关闭 pipeline 时
+healthcheck 同步跳过三表非空要求；非法开关值 entrypoint/healthcheck 都 fail-closed）。
 默认 `BRIDGE_RECONCILER_ENABLED=1`；逃生关闭设 `BRIDGE_RECONCILER_ENABLED=0`
 （容器保持 Up、不跑 tick、不写库，healthcheck 返回 disabled 健康态）。
 单写者由 `bridge reconciler-owner serve` 在 `bridge.db` 旁持有的

@@ -25,10 +25,7 @@ HOME_DIR="$WORK/home"
 LANE_ID="lane-pipeline-realrows-20261222"
 COMMIT="0123456789abcdef0123456789abcdef01234567"
 mkdir -p "$TRANSCRIPTS" "$INBOX/$LANE_ID" "$HOME_DIR"
-DISPATCH_LEDGER="$WORK/dispatches.jsonl"
-cat >"$DISPATCH_LEDGER" <<'JSONL'
-{"dispatch_id":"disp-pipeline-realrows-20261222","execution_ref":"exec-pipeline-realrows-1","seq":1,"ts_ms":1766361600000,"kind":"started","agent":"pi","lane_id":"lane-pipeline-realrows-20261222","external_id":"ext-pipeline-realrows-20261222"}
-JSONL
+DISPATCH_LEDGER="$WORK/missing-dispatches.jsonl"
 cat >"$INBOX/$LANE_ID/0001-done-20261222T000000Z.json" <<JSON
 {"event_id":"evt-pipeline-realrows-1","external_id":"ext-pipeline-realrows-20261222","summary":"pipeline tables real rows smoke","branch":"fix/pipeline-smoke-20261222","commit":"$COMMIT","marker":"PIPELINE-SMOKE-DONE","model":"pi"}
 JSON
@@ -216,5 +213,16 @@ if counts["changes"] != 0 or counts["trains"] != 0 or counts["pipeline_events"] 
     sys.exit("FAIL: BRIDGE_OWNER_PIPELINE=0 still wrote pipeline rows: %r" % counts)
 print("escape_switch=PASS")
 PY
+set +e
+HOME="$WORK/escape/home" BRIDGE_BIN="$BIN" BRIDGE_DB="$ESC_DB" BRIDGE_OWNER_PIPELINE=0 \
+  "$ROOT/deploy/docker/healthcheck-reconciler-owner.sh" >"$ESC_LOGS/escape-healthcheck.log" 2>&1
+esc_hc_rc=$?
+set -e
+echo "escape_healthcheck_rc=$esc_hc_rc"
+cat "$ESC_LOGS/escape-healthcheck.log"
+if [ "$esc_hc_rc" -ne 0 ]; then
+  echo "FAIL: healthcheck rejected deliberate pipeline escape state" >&2
+  exit 1
+fi
 
 echo "RESULT=PASS pipeline_tables_realrows_coldstart"

@@ -33,12 +33,7 @@ func setupOwnerPipelineFixture(t *testing.T) (bin, dir, dbPath string, args []st
 	if err := os.WriteFile(filepath.Join(inbox, laneID, "0001-done-20261222T000000Z.json"), []byte(event), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	dispatchLedger := filepath.Join(dir, "dispatches.jsonl")
-	line := `{"dispatch_id":"disp-pipeline-1","execution_ref":"exec-pipe-1","seq":1,"ts_ms":1766361600000,` +
-		`"kind":"started","agent":"pi","lane_id":"` + laneID + `","external_id":"ext-pipe-1"}` + "\n"
-	if err := os.WriteFile(dispatchLedger, []byte(line), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	dispatchLedger := filepath.Join(dir, "missing-dispatches.jsonl")
 	args = []string{
 		"reconciler-owner", "serve", "-once",
 		"-db", dbPath,
@@ -121,7 +116,7 @@ func TestReconcilerOwnerMaterializesPipelineDefaultOnAndIdempotent(t *testing.T)
 		}
 		if round == 2 {
 			if counts["pipeline_events"] != 2 {
-				t.Fatalf("round 2 duplicated pipeline history: counts=%v", counts)
+				t.Fatalf("round 2 duplicated pipeline history: counts=%v events=%+v changes=%+v", counts, snap.Events, snap.Changes)
 			}
 			if !rec.OK {
 				t.Fatalf("round 2 pipeline reconcile failed: %+v", rec)
