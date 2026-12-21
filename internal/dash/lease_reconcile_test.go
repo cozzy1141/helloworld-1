@@ -2,6 +2,7 @@ package dash
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/stickland1101/bridge/internal/sched"
@@ -103,5 +104,48 @@ func TestReconcileLeasePoolsDisabledIsAbsent(t *testing.T) {
 	db.active = false
 	if r := reconcileLeasePools(tp, db); r != nil {
 		t.Fatalf("inactive reconcile=%+v want nil", r)
+	}
+}
+
+func TestReconcileLeasePoolsSeparatesLifecycleFromLive(t *testing.T) {
+	tp, db := reconcileFixture()
+	now := int64(1_800_000_000)
+	active := "active"
+	stopped := "stopped"
+	db.leases.updatedAt = now - 120
+	db.colabLeases = []sched.ColabLease{
+		{ID: "c1", Kind: sched.LeaseKindColab, Status: active, ExpiresAt: now + 600},
+		{ID: "c2", Kind: sched.LeaseKindColab, Status: active, ExpiresAt: now + 600},
+		{ID: "c3", Kind: sched.LeaseKindColab, Status: stopped},
+		{ID: "c4", Kind: sched.LeaseKindColab, Status: stopped},
+		{ID: "k1", Kind: sched.LeaseKindKaggle, Status: active, ExpiresAt: now + 600},
+		{ID: "m1", Kind: sched.LeaseKindModelScope, Status: active, ExpiresAt: now + 600},
+	}
+	tp.Sources = []SupplySource{
+		{Key: "colab", Total: 2},
+		{Key: "kaggle", Total: 1},
+		{Key: "modelscope-cn", Total: 1},
+	}
+	r := reconcileLeasePools(tp, db, now)
+	if r == nil {
+		t.Fatal("reconcile missing")
+	}
+	colab := poolByName(t, r, "colab")
+	if colab.DBRows != 4 || colab.LiveRows == nil || *colab.LiveRows != 2 {
+		t.Fatalf("colab=%+v want lifecycle=4 live=2", colab)
+	}
+	if colab.Status != DataSourceStatusOK {
+		t.Fatalf("colab status=%s want ok (legacy matches live, not lifecycle)", colab.Status)
+	}
+	if !strings.Contains(colab.Detail, "db_lifecycle=4") || !strings.Contains(colab.Detail, "db_live=2") {
+		t.Fatalf("colab detail must label lifecycle vs live: %q", colab.Detail)
+	}
+	if r.ObservedAt != now-120 || r.AgeS == nil || *r.AgeS != 120 || r.Stale {
+		t.Fatalf("freshness=%+v want observed_at=%d age=120 fresh", r, now-120)
+	}
+	db.leases.updatedAt = now - 600
+	r = reconcileLeasePools(tp, db, now)
+	if !r.Stale || r.AgeS == nil || *r.AgeS != 600 {
+		t.Fatalf("old observation must be stale: %+v", r)
 	}
 }

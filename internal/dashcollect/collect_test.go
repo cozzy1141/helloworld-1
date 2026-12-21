@@ -105,6 +105,9 @@ func TestCollectOncePopulatesFourDomainsIdempotently(t *testing.T) {
 		if res.Components.Rows != 2 || res.Leases.Rows != 3 || res.Sessions.Rows != 1 || res.Events.Rows != 3 {
 			t.Fatalf("pass %d: unexpected rows %+v", pass, res)
 		}
+		if res.Leases.LiveRows == nil || *res.Leases.LiveRows != 2 {
+			t.Fatalf("pass %d: leases lifecycle=%d must expose live=2 separately: %+v", pass, res.Leases.Rows, res.Leases)
+		}
 		if len(res.Skipped) != 0 {
 			t.Fatalf("pass %d: unexpected skipped %v", pass, res.Skipped)
 		}

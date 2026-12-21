@@ -52,8 +52,12 @@ type Options struct {
 
 // DomainResult reports one collected domain in a pass.
 type DomainResult struct {
-	Present     bool                        `json:"present"`
-	Rows        int                         `json:"rows"`
+	Present bool `json:"present"`
+	Rows    int  `json:"rows"`
+	// LiveRows is the live-registry subset of Rows when the source carries
+	// lifecycle state. It is a pointer so "not measured" (nil) stays distinct
+	// from an observed zero; lifecycle history is never presented as live.
+	LiveRows    *int                        `json:"live_rows,omitempty"`
 	Observation *bridgedb.SourceObservation `json:"observation,omitempty"`
 }
 
@@ -351,7 +355,8 @@ func applyDashSync(res *Result, out bridgedb.DashSyncResult, sizes dashDomainSiz
 		res.Components = DomainResult{Present: true, Rows: sizes.components, Observation: out.Components}
 	}
 	if snap.LeasesPresent {
-		res.Leases = DomainResult{Present: true, Rows: sizes.leases, Observation: out.Leases}
+		liveRows, liveKnown := liveLeaseRows(snap.Leases, snap.ObservedAtMS/1000)
+		res.Leases = leaseDomainResult(snap.Leases, out.Leases, liveRows, liveKnown)
 	}
 	if snap.SessionsPresent {
 		res.Sessions = DomainResult{Present: true, Rows: sizes.sessions, Observation: out.Sessions}
@@ -660,6 +665,35 @@ func AppendColabLeases(sources []sched.LeaseSource, now int64, out *[]bridgedb.D
 		*out = append(*out, row)
 	}
 	return nil
+}
+
+// liveLeaseRows counts the live registry subset of collected lease rows using
+// the scheduler's own rule. Known is false when no leased-runtime row carries
+// liveness state, so callers can omit the field instead of publishing zero.
+func liveLeaseRows(rows []bridgedb.DashLease, now int64) (live int, known bool) {
+	for _, r := range rows {
+		switch r.Kind {
+		case sched.LeaseKindColab, sched.LeaseKindKaggle, sched.LeaseKindModelScope:
+		default:
+			continue
+		}
+		l := sched.ColabLease{Kind: r.Kind, Status: r.State, ExpiresAt: r.ExpiresAt}
+		if sched.LeaseLivenessKnown(l) {
+			known = true
+		}
+		if sched.LeaseLive(l, now) {
+			live++
+		}
+	}
+	return live, known
+}
+
+func leaseDomainResult(rows []bridgedb.DashLease, obs *bridgedb.SourceObservation, live int, liveKnown bool) DomainResult {
+	out := DomainResult{Present: true, Rows: len(rows), Observation: obs}
+	if liveKnown {
+		out.LiveRows = &live
+	}
+	return out
 }
 
 func leaseState(cl sched.ColabLease, now int64) string {

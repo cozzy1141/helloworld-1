@@ -737,6 +737,21 @@ func leaseLive(l ColabLease, now int64) bool {
 	return true
 }
 
+// LeaseLive reports whether a lease is part of the live registry: status
+// active/starting, unexpired, and not draining or degraded. It is the same
+// rule LiveLeasesForPoolKind uses, exported so read-side diagnostics can
+// distinguish lifecycle rows from live supply without inventing a new rule.
+func LeaseLive(l ColabLease, now int64) bool {
+	return leaseLive(l, now) && !l.Degraded && !l.Draining
+}
+
+// LeaseLivenessKnown reports whether a lease carries enough state to decide
+// liveness. A row with no status and no draining/degraded flag is unknown, not
+// dead: callers must omit the live count instead of publishing a zero.
+func LeaseLivenessKnown(l ColabLease) bool {
+	return strings.TrimSpace(l.Status) != "" || l.Draining || l.Degraded
+}
+
 // LeaseFor 返回某个 colab 后端的租约（旧入口，等价于 LeaseForKind(colab,...)）。
 func (s *ColabRuntimeState) LeaseFor(backend, runtimeID string) (ColabLease, bool) {
 	return s.LeaseForKind(LeaseKindColab, backend, runtimeID)

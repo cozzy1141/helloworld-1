@@ -660,3 +660,41 @@ func TestSessionReconciliationAggregateAgeUsesOldestSource(t *testing.T) {
 		t.Fatalf("无任何数字时聚合年龄必须省略，得到 %d", *rc.AgeS)
 	}
 }
+func TestSessionReconciliationRelayByPool(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	relay := &RelayState{
+		Reported: true, Updated: now.Unix() - 2,
+		Groups: []RelayGroup{
+			{ID: "18881", Agents: 2, Members: []string{"colab-a", "colab-b"}},
+			{ID: "18882", Agents: 2, Members: []string{"kaggle-a", "ms-cn-a"}},
+			{ID: "18883", Agents: 0, Members: []string{"ms-ai-a"}},
+		},
+	}
+	rc := buildSessionReconciliation(nil, "", relay, nil, now.Unix())
+	src := reconcileSourceByKey(rc.Sources, "relay_agents")
+	if src.Status != DataSourceStatusOK || src.Count == nil || *src.Count != 4 {
+		t.Fatalf("relay source=%+v want ok count=4", src)
+	}
+	if src.ByPool == nil {
+		t.Fatal("relay source must carry by_pool")
+	}
+	if got := src.ByPool["colab"]; got != 2 {
+		t.Fatalf("colab by_pool=%d want 2 (%v)", got, src.ByPool)
+	}
+	if _, ok := src.ByPool["kaggle"]; ok {
+		t.Fatalf("mixed group must not be attributed to kaggle: %v", src.ByPool)
+	}
+	if got, ok := src.ByPool["modelscope"]; !ok || got != 0 {
+		t.Fatalf("observed zero modelscope must be present as 0, got %v", src.ByPool)
+	}
+	if !strings.Contains(src.Detail, "unattributed=2") {
+		t.Fatalf("detail must expose unattributed agents: %q", src.Detail)
+	}
+
+	// No relay groups -> no per-pool map at all; missing is not zero.
+	rc = buildSessionReconciliation(nil, "", nil, nil, now.Unix())
+	src = reconcileSourceByKey(rc.Sources, "relay_agents")
+	if src.ByPool != nil || src.Count != nil || src.Status != DataSourceStatusNoData {
+		t.Fatalf("missing relay must stay no_data/nil: %+v", src)
+	}
+}
