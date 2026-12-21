@@ -559,6 +559,8 @@ type Collector struct {
 
 	// gate 是探活分级门（probe_tier.go）；nil 表示未启用分级。
 	gate *probeGate
+	// probeAudit 是逐目标探活对账账本（probe_audit.go）。
+	probeAudit probeAudit
 	// sysSamples/procsSamples 缓存未到点轮次的画像与进程表，避免慢档
 	// 后端在面板上变成空卡片。sampleMu 保护这两个 map。
 	sampleMu     sync.Mutex
@@ -830,7 +832,12 @@ func (c *Collector) Run(ctx context.Context, interval time.Duration) {
 // Router.AllDue，画像/进程表用上一轮样本回填，卡片上带 Fresh=false。
 func (c *Collector) Refresh(ctx context.Context) Snapshot {
 	dbSources := c.loadUnifiedDashSources(ctx)
-	rows, _, due := c.probeRows(ctx)
+	// relay 状态先读：它既是渲染事实，也是“哪些目标是 relay 后端端口、
+	// 一律不做 TCP 探活”的判定依据（relay_sessions.go）。
+	relayState := c.collectRelay(ctx)
+	relayTargets := newRelayTargetSet(relayState)
+	relayFacts := relaySessionFacts(relayState, time.Now())
+	rows, _, due := c.probeRows(ctx, relayState)
 	freshRow := func(name string) bool {
 		if due == nil {
 			return true // 未启用分级：保持改动前的每轮全量采样
@@ -844,7 +851,7 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 	legacyProbed := make(map[string]client.Health, len(rows))
 	for _, r := range rows {
 		byName[r.Backend.Name] = r
-		if due == nil || due[r.Backend.Name] {
+		if (due == nil || due[r.Backend.Name]) && !relayTargets.matches(r.Backend.URL) {
 			legacyProbed[r.Backend.Name] = r.Health
 		}
 	}
@@ -862,7 +869,6 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 	applyUnifiedLeases(dbSources, &schedState)
 	// 动态执行端视图：colab 租约展开成一条一卡，服务器执行端一台一卡。
 	// 两者都在这里一次性算好，旧 backends.json 卡片只负责"没被展开的部分"。
-	relayState := c.collectRelay(ctx)
 	var registry *RegistryState
 	if c.cfg.LegacyStateWriter {
 		registry = c.reconcileState(relayState, time.Now())
@@ -926,7 +932,8 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 		}
 		row := byName[b.Name]
 		isFresh := freshRow(b.Name)
-		sys, sysAt, sysFresh := c.sampleSys(ctx, row, isFresh)
+		allowProbe := !relayTargets.matches(b.URL)
+		sys, sysAt, sysFresh := c.sampleSys(ctx, row, isFresh, allowProbe)
 		e := Backend{
 			Name:  b.Name,
 			URL:   b.URL,
@@ -973,7 +980,7 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 		// 画像都拿不到就别再问进程表了，省一个超时等待。
 		if e.Sys.OK && c.cfg.ProcsLimit > 0 {
 			if sysFresh {
-				pr, _ := c.sampleProcs(ctx, row)
+				pr, _ := c.sampleProcs(ctx, row, allowProbe)
 				e.Procs = pr.List
 				e.ProcsTotal = pr.Total
 				e.ProcsErr = pr.ErrText
@@ -988,6 +995,17 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 			}
 		} else {
 			e.Procs = []proto.Proc{}
+		}
+		if !allowProbe {
+			if f, ok := relayFacts[b.Name]; ok {
+				applyRelaySessionFact(&e, f, time.Now())
+			} else {
+				e.OK, e.Online, e.ProbeOK, e.Fresh = false, false, false, false
+				e.State = "unknown"
+				e.StateText = "relay 后端端口不做探活；relay-status 无该后端事实：在线态 UNKNOWN"
+				e.HealthPending = true
+				e.Stale = true
+			}
 		}
 		out.Backends = append(out.Backends, e)
 	}

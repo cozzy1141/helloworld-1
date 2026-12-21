@@ -693,6 +693,9 @@ func (c *Collector) collectColabCards(ctx context.Context, st *SchedState, proxy
 		return nil, names
 	}
 	relayStates := relayBackendStates(relay)
+	relayTargets := newRelayTargetSet(relay)
+	relayFacts := relaySessionFacts(relay, time.Now())
+	relayBacked := map[string]bool{}
 	now := time.Now()
 	nowUnix := now.Unix()
 	leases := liveColabLeases(st.Colab.Leases)
@@ -756,7 +759,16 @@ func (c *Collector) collectColabCards(ctx context.Context, st *SchedState, proxy
 		}
 		if url := c.leaseProbeURL(l, relayStates); url != "" {
 			card.URL = url
-			targets = append(targets, healthTarget{name: name, url: url})
+			if relayTargets.matches(url) {
+				// relay 后端端口：不发任何 TCP/HTTP 探活，在线态只读会话表。
+				relayBacked[name] = true
+				c.probeAudit.note(name, probeClassRelayBackend, 0, true)
+			} else {
+				targets = append(targets, healthTarget{name: name, url: url})
+			}
+		} else if f, ok := relayFacts[name]; ok {
+			relayBacked[name] = true
+			applyRelaySessionFact(&card, f, now)
 		} else {
 			card.State = "no_port"
 			card.StateText = "找不到租约 relay 端口（画像不可用）"
@@ -837,7 +849,33 @@ func (c *Collector) collectColabCards(ctx context.Context, st *SchedState, proxy
 	} else if c != nil {
 		providerStatuses = c.providerStatusesOf()
 	}
+	// relay 后端端口零探活：用会话表事实覆盖 ledger/旧画像的在线态，避免
+	// “端口在听”被画成在线。逐台归属缺失时明确 UNKNOWN。此处先于
+	// provider 状态合并：provider 发布的是另一条有新鲜度的事实源，可继续兜底。
+	for i := range cards {
+		if !relayBacked[cards[i].Name] {
+			continue
+		}
+		if f, ok := relayFacts[cards[i].Name]; ok {
+			applyRelaySessionFact(&cards[i], f, now)
+		} else {
+			cards[i].OK, cards[i].Online, cards[i].ProbeOK, cards[i].Fresh = false, false, false, false
+			cards[i].State = "unknown"
+			cards[i].StateText = "relay 后端端口不做探活；relay-status 无该后端事实：在线态 UNKNOWN"
+			cards[i].HealthPending = true
+		}
+	}
 	overlayColabProviderStatus(cards, providerStatuses, now)
+	// agents=0 是明确的“未注册”事实：即使 provider 状态文件滞后说健康，
+	// 也不得显示在线（隔离态假 200 的主要来源）。
+	for i := range cards {
+		if !relayBacked[cards[i].Name] {
+			continue
+		}
+		if f, ok := relayFacts[cards[i].Name]; ok && f.Fresh && f.Agents == 0 {
+			applyRelaySessionFact(&cards[i], f, now)
+		}
+	}
 	// 只写第一帧字段，派生值不存。
 	if c.cfg.FirstFramePath != "" {
 		ff := make([]FirstFrameCard, 0, len(cards))
@@ -1033,6 +1071,10 @@ func (c *Collector) collectServerCards(ctx context.Context, relay *RelayState, c
 		return nil, names
 	}
 	srcs := c.serverSources(relay, colabNames)
+	relayTargets := newRelayTargetSet(relay)
+	nowSrv := time.Now()
+	relayFacts := relaySessionFacts(relay, nowSrv)
+	relayByURL := map[string]bool{}
 
 	// 按 backend_url 分组：同一 URL 上的多个注册名（kaggle 与
 	// kaggle-balsercamps-2 都指向 19020、kaggle-probe 与 kaggle-balsercamps
@@ -1085,11 +1127,15 @@ func (c *Collector) collectServerCards(ctx context.Context, relay *RelayState, c
 			}
 		}
 	}
-	nowSrv := time.Now()
 	targets := make([]healthTarget, 0, len(gs))
 	health := map[string]client.Health{}
 	for _, g := range gs {
 		if g.url == "" {
+			continue
+		}
+		if relayTargets.matches(g.url) {
+			relayByURL[g.url] = true
+			c.probeAudit.note(g.pref, probeClassRelayBackend, 0, true)
 			continue
 		}
 		if h, ok := urlProbed[g.url]; ok {
@@ -1158,6 +1204,17 @@ func (c *Collector) collectServerCards(ctx context.Context, relay *RelayState, c
 				card.Updated = card.ProbeTS
 			}
 			c.cardObserved(canonical, "server", card.Priority, h, nowSrv)
+		} else if relayByURL[g.url] {
+			// relay 后端端口零探活：在线态只读会话表事实。
+			if f, ok := relayFacts[canonical]; ok {
+				applyRelaySessionFact(&card, f, nowSrv)
+			} else {
+				card.OK, card.Online, card.ProbeOK, card.Fresh = false, false, false, false
+				card.State = "unknown"
+				card.StateText = "relay 后端端口不做探活；relay-status 无该后端事实：在线态 UNKNOWN"
+				card.HealthPending = true
+				card.Stale = true
+			}
 		} else {
 			// 未到点：用上一轮探活结果重画，不发请求。
 			c.carryPrevCard(&card)
