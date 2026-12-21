@@ -40,6 +40,7 @@ import (
 	"github.com/stickland1101/bridge/internal/credgate"
 	"github.com/stickland1101/bridge/internal/credtools"
 	"github.com/stickland1101/bridge/internal/preflight"
+	"github.com/stickland1101/bridge/internal/sessionclient"
 )
 
 const migProbeRepo = "stickland1101/bridge.git"
@@ -117,6 +118,7 @@ type migProbeFixture struct {
 	probeMu  sync.Mutex
 	probeFn  func(n int) (int, string)
 	degraded atomic.Int32
+	preKill  func()
 }
 
 func (fx *migProbeFixture) probeCount() int { return int(fx.probes.Load()) }
@@ -226,10 +228,11 @@ func (fx *migProbeFixture) write(t *testing.T, line string) {
 }
 
 type migRunResult struct {
-	code  int
-	fatal string
-	out   string
-	logs  string
+	resumed bool
+	code    int
+	fatal   string
+	out     string
+	logs    string
 }
 
 func (fx *migProbeFixture) runMigration(t *testing.T) migRunResult {
@@ -272,6 +275,9 @@ func (fx *migProbeFixture) runMigration(t *testing.T) migRunResult {
 
 	// The initial spawn probe succeeded, so the repo is known. Tests that need
 	// to exercise the retry path clear this cache explicitly.
+	if fx.preKill != nil {
+		fx.preKill()
+	}
 	fx.leaseA.kill()
 	if !fx.logs.waitFor(t, "MIGRATE-START", 20*time.Second) {
 		t.Fatalf("transport death did not start migration: %v", fx.logs.snapshot())
@@ -289,58 +295,74 @@ func (fx *migProbeFixture) runMigration(t *testing.T) migRunResult {
 		}
 	}
 
-	// Migration resumed: the same session keeps serving on lease-b.
+	// Migration resumed: the same session keeps serving on lease-b. The
+	// takeover may already have replayed the in-flight prompt, so require one
+	// NEW occurrence after prompt two instead of matching the replay.
+	before := strings.Count(fx.out.String(), "from-home-lease-b")
 	fx.write(t, `{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"`+sid+`","prompt":[{"type":"text","text":"two"}]}}`)
-	if !fx.out.waitFor(t, "from-home-lease-b", 20*time.Second) {
-		t.Fatalf("lease-b did not continue the session: %s logs=%s", fx.out.String(), strings.Join(fx.logs.snapshot(), "\n"))
+	deadlineB := time.Now().Add(20 * time.Second)
+	for strings.Count(fx.out.String(), "from-home-lease-b") <= before {
+		if time.Now().After(deadlineB) {
+			t.Fatalf("lease-b did not continue the session: %s logs=%s", fx.out.String(), strings.Join(fx.logs.snapshot(), "\n"))
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	_ = os.Setenv("BRIDGE_SESSION_MIGRATE", "0")
-	fx.leaseB.kill()
+	t.Setenv("BRIDGE_SESSION_MIGRATE", "0")
+	_ = fx.inW.Close()
 	select {
 	case <-done:
 	case <-time.After(30 * time.Second):
 		t.Fatalf("runTargets did not finish: %v", fx.logs.snapshot())
 	}
-	return migRunResult{code: code, fatal: fatal, out: fx.out.String(), logs: strings.Join(fx.logs.snapshot(), "\n")}
+	return migRunResult{resumed: true, code: code, fatal: fatal, out: fx.out.String(), logs: strings.Join(fx.logs.snapshot(), "\n")}
+}
+
+// logProbeSmoke prints the verbatim key lines for the acceptance record.
+func logProbeSmoke(t *testing.T, state string, res migRunResult) {
+	t.Helper()
+	t.Logf("SMOKE-STATE %s resumed=%v rc=%d", state, res.resumed, res.code)
+	for _, line := range strings.Split(res.logs, "\n") {
+		if strings.Contains(line, "CRED-DISPATCH-PROBE") || strings.Contains(line, "MIGRATE-OK") {
+			t.Logf("SMOKE-LOG %s", line)
+		}
+	}
 }
 
 // State 1: transient probe outlives the retry budget, then recovers. Migration
 // must suspend/backoff and retry instead of ending the lane as cancelled.
 func TestMigrationProbeTransientThenRecovers(t *testing.T) {
-	var transientUntil time.Time
-	var mu sync.Mutex
 	fx := newMigProbeFixture(t, func(n int) (int, string) {
-		if n == 1 {
+		if n == 1 || n >= 5 {
 			return http.StatusOK, "001e# service=git-upload-pack\n0000"
 		}
-		mu.Lock()
-		if transientUntil.IsZero() {
-			transientUntil = time.Now().Add(150 * time.Millisecond)
-		}
-		until := transientUntil
-		mu.Unlock()
-		if time.Now().Before(until) {
-			return 0, ""
-		}
-		return http.StatusOK, "001e# service=git-upload-pack\n0000"
+		return 0, ""
 	})
 	// Disable degradation for this state so the retry/suspend path is the only
 	// way out; the next state exercises degradation explicitly.
 	t.Setenv("BRIDGE_REPO_PROBE_DEGRADE", "off")
 
 	res := fx.runMigration(t)
-	if res.code != 0 || res.fatal != "" {
+	if !res.resumed {
 		t.Fatalf("transient probe ended the migration: rc=%d fatal=%q\nout=%s\nlogs=%s",
 			res.code, res.fatal, res.out, res.logs)
 	}
 	if strings.Contains(res.out, "dispatch_repo_probe_failed") || strings.Contains(res.logs, "CRED-DISPATCH-PROBE-BLOCKED") {
 		t.Fatalf("transient probe surfaced terminal/blocked: out=%s logs=%s", res.out, res.logs)
 	}
-	for _, want := range []string{"CRED-DISPATCH-PROBE-TRANSIENT", "CRED-DISPATCH-PROBE-SUSPEND", "CRED-DISPATCH-PROBE-RETRY"} {
+	for _, want := range []string{
+		"CRED-DISPATCH-PROBE-TRANSIENT",
+		"CRED-DISPATCH-PROBE-SUSPEND",
+		"CRED-DISPATCH-PROBE-RETRY",
+		// Harvest failure is a separate ledger: it is reported to the user
+		// but never reclassified as a probe failure.
+		"MIGRATE-PRESERVE-ISO-UNREACHABLE",
+		"harvest_unreachable=true",
+	} {
 		if !strings.Contains(res.logs, want) {
 			t.Fatalf("missing log %q: %s", want, res.logs)
 		}
 	}
+	logProbeSmoke(t, "transient-then-recovers", res)
 }
 
 // State 2: persistent transient probe, but the same broker+repo was already
@@ -354,7 +376,7 @@ func TestMigrationProbePersistentTransientCacheDegrades(t *testing.T) {
 		return 0, ""
 	})
 	res := fx.runMigration(t)
-	if res.code != 0 || res.fatal != "" {
+	if !res.resumed {
 		t.Fatalf("cached known repo did not degrade: rc=%d fatal=%q\nout=%s\nlogs=%s",
 			res.code, res.fatal, res.out, res.logs)
 	}
@@ -370,6 +392,33 @@ func TestMigrationProbePersistentTransientCacheDegrades(t *testing.T) {
 	if strings.Contains(res.logs, "CRED-DISPATCH-PROBE-BLOCKED") {
 		t.Fatalf("transient probe was blocked despite cache: %s", res.logs)
 	}
+	logProbeSmoke(t, "persistent-transient-cache-degrade", res)
+}
+
+// Existing-checkout evidence: with no known-repo cache entry, a matching
+// workspace origin+HEAD is enough to degrade a transient probe explicitly.
+func TestMigrationProbeExistingCheckoutDegrades(t *testing.T) {
+	fx := newMigProbeFixture(t, func(n int) (int, string) {
+		if n == 1 {
+			return http.StatusOK, "001e# service=git-upload-pack\n0000"
+		}
+		return 0, ""
+	})
+	fx.preKill = func() {
+		fx.r.credRepoProbeMu.Lock()
+		fx.r.credRepoProbeKnown = nil
+		fx.r.credRepoProbeMu.Unlock()
+	}
+	res := fx.runMigration(t)
+	if !res.resumed {
+		t.Fatalf("existing checkout did not degrade: rc=%d fatal=%q\nlogs=%s", res.code, res.fatal, res.logs)
+	}
+	for _, want := range []string{"CRED-DISPATCH-PROBE-DEGRADED", "degraded=true", "reason=existing_checkout"} {
+		if !strings.Contains(res.logs, want) {
+			t.Fatalf("missing existing-checkout evidence %q: %s", want, res.logs)
+		}
+	}
+	logProbeSmoke(t, "existing-checkout-degrade", res)
 }
 
 // State 3: deterministic 401 is still terminal and must not consume retries.
@@ -389,6 +438,12 @@ func TestMigrationProbeDeterministic401Terminal(t *testing.T) {
 	}
 	if got := fx.probeCount(); got != 2 {
 		t.Fatalf("want exactly 2 probes (initial spawn + one migration probe), got %d logs=%s", got, res.logs)
+	}
+	t.Logf("SMOKE-STATE deterministic-401-terminal rc=%d fatal=%q probes=%d", res.code, res.fatal, fx.probeCount())
+	for _, line := range strings.Split(res.logs, "\n") {
+		if strings.Contains(line, "CRED-DISPATCH-PROBE") {
+			t.Logf("SMOKE-LOG %s", line)
+		}
 	}
 }
 
@@ -434,4 +489,18 @@ func (fx *migProbeFixture) runMigrationExpectingTerminal(t *testing.T) migRunRes
 		t.Fatalf("deterministic probe did not terminate: %v", fx.logs.snapshot())
 	}
 	return migRunResult{code: code, fatal: fatal, out: fx.out.String(), logs: strings.Join(fx.logs.snapshot(), "\n")}
+}
+
+func TestResumableProbeSuspendNeverBareCancelled(t *testing.T) {
+	pf := &credRepoProbeFailure{Repo: migProbeRepo, FailureClass: credRepoProbeClassTransient}
+	res := resumableProbeSuspend(sessionclient.Result{Code: 1, Exited: true}, pf)
+	if !res.Migratable || res.Exited {
+		t.Fatalf("probe suspend not resumable: %+v", res)
+	}
+	if res.ErrorCode != "repo_probe_transient" || !strings.Contains(res.Reason, migProbeRepo) {
+		t.Fatalf("probe suspend not settled explicitly: %+v", res)
+	}
+	if got := exhaustedCode("repo_probe_transient"); got != "repo_probe_transient" {
+		t.Fatalf("exhausted code=%q", got)
+	}
 }

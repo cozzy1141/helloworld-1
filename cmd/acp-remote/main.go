@@ -2057,7 +2057,15 @@ type acpRunner struct {
 	credRepoProbeFailure  *credRepoProbeFailure
 	credRepoProbeRetries  int
 	credRepoProbeDeadline time.Time
-	repoProbeFn           credRepoProbeFunc
+	// credRepoProbeKnown remembers broker+repo bindings already verified by a
+	// real probe in this process. A migration re-issues the capability on a
+	// new lease but does not change the repository binding, so a transient
+	// probe there may degrade explicitly instead of ending the lane.
+	credRepoProbeKnown     map[string]time.Time
+	credRepoProbeEvidence  func(context.Context, string) (bool, string)
+	credRepoProbeDegraded  string
+	credRepoProbeMigration bool
+	repoProbeFn            credRepoProbeFunc
 	// attemptCancel cancels only the current session attempt (transient probe
 	// retry must not poison r.ctx for the replacement lease).
 	attemptCancelMu sync.Mutex
@@ -4160,7 +4168,11 @@ func parseCheckoutProbe(out string) sched.CheckoutProbe {
 }
 
 // probeCheckout 在远端工作目录上做一次只读 checkout 探测。
-func (r *acpRunner) probeCheckout(ctx context.Context, c workspaceSyncClient, dir string) sched.CheckoutProbe {
+// probeCheckoutFacts runs the read-only checkout facts probe without the
+// origin reachability check. Migration evidence only needs to know that the
+// workspace is an existing checkout bound to the same repo; it must not turn a
+// probe into another network dependency.
+func (r *acpRunner) probeCheckoutFacts(ctx context.Context, c workspaceSyncClient, dir string) sched.CheckoutProbe {
 	var out bytes.Buffer
 	pctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -4178,7 +4190,12 @@ func (r *acpRunner) probeCheckout(ctx context.Context, c workspaceSyncClient, di
 	if code != 0 {
 		return sched.CheckoutProbe{ProbeIndeterminate: true, Detail: fmt.Sprintf("探测脚本 exit=%d", code)}
 	}
-	p := parseCheckoutProbe(out.String())
+	return parseCheckoutProbe(out.String())
+}
+
+// probeCheckout 在远端工作目录上做一次只读 checkout 探测。
+func (r *acpRunner) probeCheckout(ctx context.Context, c workspaceSyncClient, dir string) sched.CheckoutProbe {
+	p := r.probeCheckoutFacts(ctx, c, dir)
 	if p.Exists && p.GitDir && p.HeadOK && strings.TrimSpace(p.Origin) != "" {
 		reachable, kind, detail := r.checkoutOriginProbe(ctx, c, dir, p.Origin)
 		p.OriginReachable = reachable
