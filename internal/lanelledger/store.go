@@ -263,6 +263,7 @@ func (l *Ledger) register(ctx context.Context, in RegisterInput) (Lane, bool, bo
 	}
 	now := l.nowMS()
 	var out Lane
+	var rejectedFrom, rejectedTo string
 	created, changed := false, false
 	err := l.store.WithTx(ctx, func(tx *sql.Tx) error {
 		old, found, err := loadLaneTx(ctx, tx, in.LaneID)
@@ -389,6 +390,7 @@ func (l *Ledger) register(ctx context.Context, in RegisterInput) (Lane, bool, bo
 		}
 		if target != "" && target != x.State {
 			if !CanTransition(x.State, target) {
+				rejectedFrom, rejectedTo = x.State, target
 				return fmt.Errorf("%w: %s -> %s", ErrTransition, x.State, target)
 			}
 			x.State = target
@@ -438,6 +440,13 @@ func (l *Ledger) register(ctx context.Context, in RegisterInput) (Lane, bool, bo
 		return nil
 	})
 	if err != nil {
+		if rejectedFrom != "" || rejectedTo != "" {
+			_, _ = l.AppendLaneEvent(ctx, LaneEvent{
+				LaneID: in.LaneID, Kind: "illegal_transition",
+				FromState: rejectedFrom, ToState: rejectedTo, Source: "register",
+				ExternalID: in.ExternalID, Reason: err.Error(),
+			})
+		}
 		return Lane{}, false, false, err
 	}
 	out.State = CanonicalState(out.State)

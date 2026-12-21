@@ -171,6 +171,7 @@ type Event struct {
 	WorkingDir   string `json:"working_dir,omitempty"`
 	Backend      string `json:"backend,omitempty"`
 	ExternalID   string `json:"external_id,omitempty"`
+	LaneID       string `json:"lane_id,omitempty"`
 	PromptSHA256 string `json:"prompt_sha256,omitempty"`
 	Attempt      int    `json:"attempt,omitempty"`
 	Detail       string `json:"detail,omitempty"`
@@ -542,6 +543,7 @@ type ClaimRequest struct {
 	WorkingDir   string
 	Backend      string
 	ExternalID   string // session/new 的 sessionId
+	LaneID       string // 已知时带上，供 lane reconciler 做身份 join
 	PromptSHA256 string // prompt 文本 SHA-256 hex（ledger 只存前 16）
 	Trace        string // 本 acp-remote 进程的 trace
 	// WelcomeDetail 是接管时写进 accepted 行的 Welcome 摘要
@@ -804,7 +806,7 @@ func Claim(ledgerPath string, c ClaimRequest) (ClaimResult, error) {
 				DispatchID: c.DispatchID, ExecutionRef: refOf(c.DispatchID),
 				TsMS: now, Kind: kind, Trace: c.Trace, Agent: c.Agent,
 				WorkingDir: c.WorkingDir, Backend: c.Backend,
-				ExternalID: c.ExternalID, PromptSHA256: shortHash(c.PromptSHA256),
+				ExternalID: c.ExternalID, LaneID: c.LaneID, PromptSHA256: shortHash(c.PromptSHA256),
 				PID: c.PID,
 			}
 		}

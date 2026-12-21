@@ -730,3 +730,33 @@ func (st *Settler) transcriptPath(externalID string) string {
 	}
 	return ""
 }
+
+// TailEvidence is the exported form of the bounded transcript-tail judgement.
+// It is shared by queue settlement and the lane reconciler so there is one
+// silent-length / zombie model, not two.
+type TailEvidence struct {
+	Kind          string `json:"kind,omitempty"`
+	HasTurnEnd    bool   `json:"has_turn_end"`
+	StopReason    string `json:"stop_reason,omitempty"`
+	HasTool       bool   `json:"has_tool"`
+	TextAfterTool int    `json:"text_after_tool"`
+	Silent        bool   `json:"silent"`
+	Normal        bool   `json:"normal"`
+}
+
+// InspectTranscriptTail reads at most maxBytes from the end of a transcript and
+// returns the same judgement the settler uses. maxBytes<=0 uses the default.
+func InspectTranscriptTail(path string, maxBytes int64) (TailEvidence, error) {
+	if maxBytes <= 0 {
+		maxBytes = DefaultSettleTailBytes
+	}
+	t, err := readTranscriptTail(path, maxBytes)
+	if err != nil {
+		return TailEvidence{}, err
+	}
+	return TailEvidence{
+		Kind: t.Kind, HasTurnEnd: t.HasTurnEnd, StopReason: t.Turn.StopReason,
+		HasTool: t.Turn.HasTool, TextAfterTool: t.Turn.TextAfterTool,
+		Silent: t.Turn.Silent, Normal: t.Turn.Normal,
+	}, nil
+}

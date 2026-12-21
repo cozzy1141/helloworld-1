@@ -77,6 +77,26 @@ func (c *Collector) handleLaneLedger(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, lanes)
 		return
+	case strings.HasSuffix(p, "/api/lane-ledger/export.md") || strings.HasSuffix(p, "/api/lane-ledger/export"):
+		var b strings.Builder
+		if _, err := l.ExportMarkdown(ctx, &b, lanelledger.MarkdownOptions{
+			View: r.URL.Query().Get("view"), Limit: queryInt(r.URL.Query().Get("limit"), 500),
+		}); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+		_, _ = w.Write([]byte(b.String()))
+		return
+	case strings.HasSuffix(p, "/api/lane-ledger/events"):
+		q := r.URL.Query()
+		evs, err := l.ListLaneEvents(ctx, q.Get("lane_id"), queryInt(q.Get("limit"), 100))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, evs)
+		return
 	case strings.HasSuffix(p, "/api/lane-ledger/evaluations") || strings.HasSuffix(p, "/api/lane-ledger/evals"):
 		limit := queryInt(r.URL.Query().Get("limit"), 200)
 		evs, err := l.ListEvaluations(ctx, limit)

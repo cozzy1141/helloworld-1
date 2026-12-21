@@ -567,6 +567,45 @@ func (e Evaluation) GroupModel() string {
 	return ""
 }
 
+// DeriveCounts returns the raw state counts plus the three operating numbers
+// consumers actually need: running_live (heartbeat growth), abnormal
+// (stalled/blocked/abandoned or classified), and overdue (settled but not
+// merged/deployed past 2h). candidate_strict_growth is the strict subset used
+// as the capacity candidate, never a hard ceiling.
+func DeriveCounts(lanes []Lane, nowMS int64) map[string]int {
+	counts := map[string]int{"total": len(lanes)}
+	for _, x := range lanes {
+		st := CanonicalState(x.State)
+		counts[st]++
+		switch st {
+		case StateRunning:
+			if x.HeartbeatLive {
+				counts["running_live"]++
+			}
+		case StateStalled, StateBlocked, StateAbandoned:
+			counts["abnormal"]++
+		}
+		if x.HeartbeatLive && x.HeartbeatBytes > 0 {
+			counts["candidate_strict_growth"]++
+		}
+		switch x.FailureClass {
+		case "zombie", "silent_length", "no_external":
+			counts["abnormal"]++
+			counts["failure."+x.FailureClass]++
+		}
+		if (st == StateSettled || st == StateMerged) && x.SettledAt > 0 {
+			age := nowMS - x.SettledAt
+			if age >= DefaultMergeOverdueAfter.Milliseconds() {
+				counts["overdue"]++
+				if age >= DefaultMergeP0After.Milliseconds() {
+					counts["overdue_p0"]++
+				}
+			}
+		}
+	}
+	return counts
+}
+
 // Snapshot builds the keeper/API/dash read model.
 func (l *Ledger) Snapshot(ctx context.Context) (Snapshot, error) {
 	lanes, err := l.List(ctx, LaneFilter{Limit: 5000})
@@ -577,10 +616,7 @@ func (l *Ledger) Snapshot(ctx context.Context) (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, err
 	}
-	counts := map[string]int{}
-	for _, x := range lanes {
-		counts[x.State]++
-	}
+	counts := DeriveCounts(lanes, l.nowMS())
 	byModel, byTask := AggregateEvaluations(evals)
 	return Snapshot{
 		GeneratedAt: l.nowMS(), Path: l.Path(), Lanes: lanes, Evaluations: evals,

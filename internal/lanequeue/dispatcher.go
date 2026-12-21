@@ -874,7 +874,7 @@ func (e *Engine) tick(ctx context.Context, requireTrigger bool) (TickResult, err
 		token := randomToken()
 		claimRes, claimErr := dispatch.Claim(ledger, dispatch.ClaimRequest{
 			DispatchID: t.DispatchID, ClaimToken: token, Agent: t.AgentType,
-			WorkingDir: t.WorkingDir, Backend: slot.Backend,
+			WorkingDir: t.WorkingDir, Backend: slot.Backend, LaneID: t.LaneID,
 			PromptSHA256: promptHash(t.Prompt), Trace: "laneq:" + t.TicketID,
 			PID: os.Getpid(),
 		})

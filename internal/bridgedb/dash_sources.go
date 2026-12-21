@@ -589,8 +589,10 @@ func (s *Store) writeDashSessionsTx(ctx context.Context, tx *sql.Tx, b dashSessi
 			INSERT INTO sessions(session_id,lane_id,instance_id,external_id,trace,agent,backend,
 				mode,state,pid,started_at,heartbeat_at,ended_at,exit_code,reason,metadata_json)
 			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-			ON CONFLICT(session_id) DO UPDATE SET lane_id=excluded.lane_id,
-				instance_id=excluded.instance_id,external_id=excluded.external_id,
+			ON CONFLICT(session_id) DO UPDATE SET
+				lane_id=CASE WHEN excluded.lane_id<>'' THEN excluded.lane_id ELSE sessions.lane_id END,
+				external_id=CASE WHEN excluded.external_id<>'' THEN excluded.external_id ELSE sessions.external_id END,
+				instance_id=excluded.instance_id,
 				trace=excluded.trace,agent=excluded.agent,backend=excluded.backend,
 				mode=excluded.mode,state=excluded.state,pid=excluded.pid,
 				started_at=excluded.started_at,heartbeat_at=excluded.heartbeat_at,

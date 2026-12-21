@@ -872,6 +872,7 @@ CREATE INDEX idx_lane_evaluations_failure ON lane_evaluations(failure_class, eva
 
 const laneAuthoritySchemaVersion = 8
 const supplyWatermarkSchemaVersion = 9
+const laneEventsSchemaVersion = 11
 
 // schemaV8 adds lane provenance after beta's source_observations migration.
 // Renumbered from V5 to V8 during batch-E integration: V5 is deploy canary
@@ -996,6 +997,32 @@ CREATE INDEX idx_sched_replenish_status ON sched_replenish_observations(status, 
 CREATE INDEX idx_sched_replenish_trigger ON sched_replenish_observations(trigger_kind, kind, trigger_at_ms DESC);
 `
 
+// schemaV11 adds the lane event journal (illegal transitions and reconciler
+// decisions are recorded, never silently swallowed). It does not duplicate the
+// 34 lanes columns. External ids stay on sessions/external_id plus the event
+// payload; the existing events table is not rebuilt for this.
+const schemaV11 = `
+CREATE TABLE IF NOT EXISTS lane_events (
+	event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+	lane_id TEXT NOT NULL,
+	kind TEXT NOT NULL,
+	from_state TEXT NOT NULL DEFAULT '',
+	to_state TEXT NOT NULL DEFAULT '',
+	source TEXT NOT NULL DEFAULT '',
+	external_id TEXT NOT NULL DEFAULT '',
+	reason TEXT NOT NULL DEFAULT '',
+	payload_json TEXT NOT NULL DEFAULT '{}',
+	created_at INTEGER NOT NULL,
+	CHECK (length(lane_id) BETWEEN 1 AND 128),
+	CHECK (length(kind) BETWEEN 1 AND 64),
+	CHECK (length(reason) <= 2048),
+	CHECK (length(payload_json) <= 8192)
+);
+CREATE INDEX IF NOT EXISTS idx_lane_events_lane ON lane_events(lane_id, event_id);
+CREATE INDEX IF NOT EXISTS idx_lane_events_created ON lane_events(created_at);
+CREATE INDEX IF NOT EXISTS idx_lane_events_kind ON lane_events(kind, created_at);
+`
+
 var migrations = []migration{
 	{Version: 1, Name: "initial_unified_schema", SQL: schemaV1},
 	{Version: 2, Name: "cross_executor_mailbox_v1", SQL: schemaV2},
@@ -1007,6 +1034,7 @@ var migrations = []migration{
 	{Version: laneAuthoritySchemaVersion, Name: "lane_queue_authority", SQL: schemaV8},
 	{Version: supplyWatermarkSchemaVersion, Name: "pool_supply_watermark", SQL: schemaV9},
 	{Version: schedTelemetrySchemaVersion, Name: "sched_telemetry_policy", SQL: schemaV10},
+	{Version: laneEventsSchemaVersion, Name: "lane_events", SQL: schemaV11},
 }
 
 const schemaMigrationsSQL = `

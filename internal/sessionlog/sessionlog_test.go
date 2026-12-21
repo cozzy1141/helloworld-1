@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestWriterAndReadTail(t *testing.T) {
@@ -244,5 +245,21 @@ func TestBuildSessionsDialFailThenCloseout(t *testing.T) {
 	}
 	if s.DurationS != 8 {
 		t.Fatalf("时长应为 108-100=8, 得到 %d", s.DurationS)
+	}
+}
+
+func TestBuildSessionsCarriesLaneIdentity(t *testing.T) {
+	now := time.Unix(100, 0)
+	events := []Event{
+		{TS: 99, ID: "s1", Kind: "start", LaneID: "lane-1", ExternalID: "ext-1", DispatchID: "disp-1"},
+		{TS: 100, ID: "s1", Kind: "turn_end"},
+	}
+	got := BuildSessionsAt(events, now, nil)
+	if len(got) != 1 {
+		t.Fatalf("sessions=%d want 1", len(got))
+	}
+	s := got[0]
+	if s.LaneID != "lane-1" || s.ExternalID != "ext-1" || s.DispatchID != "disp-1" {
+		t.Fatalf("identity lost: lane=%q external=%q dispatch=%q", s.LaneID, s.ExternalID, s.DispatchID)
 	}
 }
