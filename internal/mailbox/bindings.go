@@ -74,6 +74,18 @@ func (s *Store) BindLane(ctx context.Context, in Binding) (Binding, error) {
 	return s.bindLane(ctx, in, false)
 }
 
+// LookupBinding returns a lane's current binding without mutating state. It is
+// used by idempotent owner materialization to avoid rewriting unchanged rows.
+func (s *Store) LookupBinding(ctx context.Context, laneID string) (Binding, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := validateLaneID("lane_id", laneID); err != nil {
+		return Binding{}, false, err
+	}
+	return loadBinding(ctx, s.db.SQL(), laneID)
+}
+
 // RebindLane unconditionally advances the lane's lease epoch and requeues
 // pending/sent deliveries to the new lease.
 func (s *Store) RebindLane(ctx context.Context, laneID, leaseID, sessionID, trace string) (Binding, error) {
