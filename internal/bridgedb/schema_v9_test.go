@@ -83,13 +83,16 @@ func TestSchemaV9MigrationAndRollbackOrder(t *testing.T) {
 	}
 
 	// Supported rollback order: stop all writers, drop newer additive tables
-	// first (v10 telemetry), then the v9 tables, deleting their migration rows;
-	// verify the schema is exactly v8, and only then run the older binary.
+	// first (v11 heartbeat, v10 telemetry), then the v9 tables, deleting their
+	// migration rows; verify the schema is exactly v8, and only then run the
+	// older binary.
 	db, err = sql.Open("sqlite", sqliteDSN(path, false))
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, q := range []string{
+		`DROP TABLE executor_heartbeat_state`,
+		`DELETE FROM schema_migrations WHERE version=11`,
 		`DROP TABLE sched_replenish_observations`,
 		`DROP TABLE sched_lease_lifecycle`,
 		`DELETE FROM schema_migrations WHERE version=10`,
