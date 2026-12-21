@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"strings"
+
+	"github.com/stickland1101/bridge/internal/execmodel"
 )
 
 // collectSupply reads executor supply from the existing heartbeat state table
@@ -16,8 +18,9 @@ func (c *Collector) collectSupply(ctx context.Context) SupplyMetrics {
 	var db = c.sqlDB()
 	var execs []ExecutorSupply
 
-	switch {
-	case c.tableExists(ctx, db, "executor_heartbeat_state"):
+	hasHeartbeat := c.tableExists(ctx, db, "executor_heartbeat_state")
+	hasTelemetry := c.tableExists(ctx, db, "executor_telemetry_current")
+	if hasHeartbeat {
 		rows, err := queryRowMaps(ctx, db, `SELECT * FROM executor_heartbeat_state`)
 		if err == nil {
 			for _, r := range rows {
@@ -26,7 +29,10 @@ func (c *Collector) collectSupply(ctx context.Context) SupplyMetrics {
 		} else {
 			out.MissingSources = append(out.MissingSources, "heartbeat:error")
 		}
-	case c.tableExists(ctx, db, "executor_telemetry_current"):
+	}
+	// An existing but empty heartbeat table is not supply=0: fall through to
+	// telemetry, then to relay/session rows.
+	if len(execs) == 0 && hasTelemetry {
 		rows, err := queryRowMaps(ctx, db, `SELECT * FROM executor_telemetry_current`)
 		if err == nil {
 			for _, r := range rows {
@@ -35,7 +41,8 @@ func (c *Collector) collectSupply(ctx context.Context) SupplyMetrics {
 		} else {
 			out.MissingSources = append(out.MissingSources, "telemetry:error")
 		}
-	default:
+	}
+	if !hasHeartbeat && !hasTelemetry {
 		out.MissingSources = append(out.MissingSources, "heartbeat", "telemetry")
 	}
 
@@ -339,28 +346,20 @@ func mergeLeases(ctx context.Context, db *sql.DB, execs []ExecutorSupply, nowMS 
 
 // classifySource maps existing source/lease labels onto the two supply
 // classes the controller cares about: resident capacity vs leased capacity.
-func classifySource(source, kind string) string {
-	s := strings.ToLower(strings.TrimSpace(source))
-	k := strings.ToLower(strings.TrimSpace(kind))
-	switch {
-	case strings.Contains(s, "colab"):
-		return "colab"
-	case strings.Contains(s, "kaggle"):
-		return "kaggle"
-	case strings.Contains(s, "modelscope"):
-		return "modelscope"
-	case s == "measured" || s == "synthetic" || s == "legacy" || s == "provider_status" || s == "missing":
-		if k == "" {
-			return SourceUnknown
+func classifySource(s, k string) string {
+	for _, raw := range []string{k, s} {
+		raw = strings.ToLower(strings.TrimSpace(raw))
+		if raw == "" || raw == "measured" || raw == "synthetic" || raw == "legacy" || raw == "provider_status" || raw == "missing" {
+			continue
 		}
-		return k
-	case k == "resident" || strings.Contains(s, "resident") || s == "bridge" || s == "local":
-		return "resident"
-	case k != "":
-		return k
-	case s == "":
-		return SourceUnknown
-	default:
-		return s
+		if raw == "bridge" {
+			return string(execmodel.SourceResident)
+		}
+		switch n := execmodel.NormalizeSource(execmodel.Source(raw)); n {
+		case execmodel.SourceResident, execmodel.SourceLocal, execmodel.SourceColab,
+			execmodel.SourceKaggle, execmodel.SourceModelScope:
+			return string(n)
+		}
 	}
+	return SourceUnknown
 }

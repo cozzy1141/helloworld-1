@@ -101,19 +101,12 @@ func TestCollectHeartbeatTableReuse(t *testing.T) {
 	db := testStore(t)
 	ctx := context.Background()
 	now := time.Now()
-	// Fixture-only simulation of the in-flight 7414 heartbeat state table.
-	// Production never creates this table in this package: it reuses 7414's.
-	if _, err := db.SQL().ExecContext(ctx, `CREATE TABLE executor_heartbeat_state (
-		executor TEXT PRIMARY KEY, state TEXT, source TEXT, lease_kind TEXT,
-		lease_expires_at_ms INTEGER, cpu_cores INTEGER, mem_total_mb INTEGER,
-		mem_avail_mb INTEGER, load1 REAL, running INTEGER, last_frame_at_ms INTEGER,
-		consecutive_healthy INTEGER)`); err != nil {
-		t.Fatal(err)
-	}
+	// executor_heartbeat_state comes from the shared heartbeat migration
+	// (execmodel); this package only reads it.
 	if _, err := db.SQL().ExecContext(ctx, `INSERT INTO executor_heartbeat_state
-		(executor,state,source,lease_kind,lease_expires_at_ms,cpu_cores,mem_total_mb,mem_avail_mb,load1,running,last_frame_at_ms,consecutive_healthy)
-		VALUES('exec-a','HEALTHY','bridge','resident',?,4,8192,4096,0.2,2,?,3)`,
-		now.Add(time.Hour).UnixMilli(), now.Add(-10*time.Minute).UnixMilli()); err != nil {
+		(executor,state,reason,source,lease_kind,lease_expires_at_ms,cpu_cores,mem_total_mb,mem_avail_mb,load1,sessions,last_frame_at_ms,consecutive_healthy,updated_at_ms)
+		VALUES('exec-a','HEALTHY','ok','resident','resident',?,4,8192,4096,0.2,2,?,3,?)`,
+		now.Add(time.Hour).UnixMilli(), now.Add(-10*time.Minute).UnixMilli(), now.UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()

@@ -289,3 +289,44 @@ func TestDispatchRepoProbeFailureMarksBlocked(t *testing.T) {
 		t.Fatalf("lane-inbox leaked capability token")
 	}
 }
+
+func TestRepoProbeDegradeScopedToMigrationEvidence(t *testing.T) {
+	t.Setenv("BRIDGE_REPO_PROBE_DEGRADE", "on")
+	r := &acpRunner{}
+	target := &credRepoProbeTarget{
+		BrokerURL: "https://broker.example/v1",
+		Repo:      "stickland1101/bridge.git",
+	}
+	r.rememberRepoProbeSuccess(target)
+
+	// Spawn must not degrade on a cache hit: its semantics stay strict.
+	if got := r.repoProbeDegradeReason(context.Background(), target); got != "" {
+		t.Fatalf("spawn degraded unexpectedly: %q", got)
+	}
+
+	r.setRepoProbeMigration(true)
+	if got := r.repoProbeDegradeReason(context.Background(), target); got != "known_repo_cache_hit" {
+		t.Fatalf("migration cache degrade=%q", got)
+	}
+
+	// Checkout evidence is consulted only when the cache has no entry.
+	r.credRepoProbeMu.Lock()
+	r.credRepoProbeKnown = nil
+	r.credRepoProbeMu.Unlock()
+	r.setRepoProbeEvidence(func(context.Context, string) (bool, string) {
+		return true, "origin_matches head_ok=true"
+	})
+	if got := r.repoProbeDegradeReason(context.Background(), target); got != "existing_checkout:origin_matches head_ok=true" {
+		t.Fatalf("migration checkout degrade=%q", got)
+	}
+	r.setRepoProbeEvidence(func(context.Context, string) (bool, string) { return false, "" })
+	if got := r.repoProbeDegradeReason(context.Background(), target); got != "" {
+		t.Fatalf("non-matching evidence degraded: %q", got)
+	}
+
+	// The operator switch disables evidence degrade but keeps the probe.
+	t.Setenv("BRIDGE_REPO_PROBE_DEGRADE", "off")
+	if got := r.repoProbeDegradeReason(context.Background(), target); got != "" {
+		t.Fatalf("degrade switch ignored: %q", got)
+	}
+}

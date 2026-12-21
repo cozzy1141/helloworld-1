@@ -364,6 +364,19 @@ func repoProbeRetryMaxAttempts() int {
 	return credRepoProbeRetryMaxAttemptsDefault
 }
 
+// resetRepoProbeRetryBudget starts a fresh probe burst after a suspend. The
+// per-burst wall-clock budget is unchanged; the suspend backoff is the throttle
+// between bursts (bounded by the migration suspend window).
+func (r *acpRunner) resetRepoProbeRetryBudget() {
+	if r == nil {
+		return
+	}
+	r.credRepoProbeMu.Lock()
+	r.credRepoProbeDeadline = time.Time{}
+	r.credRepoProbeRetries = 0
+	r.credRepoProbeMu.Unlock()
+}
+
 // beginRepoProbeRetry consumes one bounded retry slot. The primary bound is a
 // wall-clock budget shared by all candidates (minute-level by default), with a
 // generous hard attempt cap as a safety net. Candidate reuse happens in the
@@ -451,7 +464,114 @@ func (r *acpRunner) armDispatchRepoProbe(h *credbroker.DispatchHandle, backend s
 	r.credRepoProbeTarget = target
 	r.credRepoProbeDone = ""
 	r.credRepoProbeFailure = nil
+	r.credRepoProbeDegraded = ""
 	r.credRepoProbeMu.Unlock()
+}
+
+// repoProbeCacheKey identifies one verified broker+repository binding. The
+// lease and capability handle are deliberately excluded: a migration re-issues
+// the capability on another lease, but the repository binding fact is the same.
+func repoProbeCacheKey(brokerURL, repo string) string {
+	brokerURL = strings.TrimRight(strings.TrimSpace(brokerURL), "/")
+	repo = strings.TrimSpace(repo)
+	if normalized, err := credbroker.NormalizeRepoBinding(repo); err == nil {
+		repo = normalized
+	}
+	return brokerURL + "|" + repo
+}
+
+// repoProbeDegradeEnabled is the operator/test switch for degrading a
+// transient migration probe on evidence. Default on: a transient probe must
+// not end a resumable lane when the same binding was already verified or the
+// workspace checkout proves it.
+func repoProbeDegradeEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("BRIDGE_REPO_PROBE_DEGRADE"))) {
+	case "0", "off", "false", "no", "disable", "disabled":
+		return false
+	}
+	return true
+}
+
+func (r *acpRunner) rememberRepoProbeSuccess(target *credRepoProbeTarget) {
+	if r == nil || target == nil {
+		return
+	}
+	key := repoProbeCacheKey(target.BrokerURL, target.Repo)
+	r.credRepoProbeMu.Lock()
+	if r.credRepoProbeKnown == nil {
+		r.credRepoProbeKnown = map[string]time.Time{}
+	}
+	r.credRepoProbeKnown[key] = time.Now()
+	r.credRepoProbeMu.Unlock()
+}
+
+// setRepoProbeMigration scopes evidence-based degrade to migration resume:
+// spawn probes keep their existing strict fail-closed semantics.
+func (r *acpRunner) setRepoProbeMigration(on bool) {
+	if r == nil {
+		return
+	}
+	r.credRepoProbeMu.Lock()
+	r.credRepoProbeMigration = on
+	r.credRepoProbeMu.Unlock()
+}
+
+// setRepoProbeEvidence installs an optional checkout-based evidence source for
+// the current verification. It is cleared by the caller after verify returns.
+func (r *acpRunner) setRepoProbeEvidence(fn func(context.Context, string) (bool, string)) {
+	if r == nil {
+		return
+	}
+	r.credRepoProbeMu.Lock()
+	r.credRepoProbeEvidence = fn
+	r.credRepoProbeMu.Unlock()
+}
+
+// repoProbeDegradeReason returns a non-empty, loggable reason when a transient
+// probe may pass on evidence: a known repo cache hit or an existing checkout
+// whose origin matches the bound repo. It never returns a reason for a
+// deterministic failure class, and it is scoped to migration resume.
+func (r *acpRunner) repoProbeDegradeReason(ctx context.Context, target *credRepoProbeTarget) string {
+	if r == nil || target == nil || !repoProbeDegradeEnabled() {
+		return ""
+	}
+	key := repoProbeCacheKey(target.BrokerURL, target.Repo)
+	r.credRepoProbeMu.Lock()
+	migration := r.credRepoProbeMigration
+	_, known := r.credRepoProbeKnown[key]
+	evidence := r.credRepoProbeEvidence
+	r.credRepoProbeMu.Unlock()
+	if !migration {
+		// Spawn keeps its existing strict semantics; evidence-based degrade is
+		// a migration-resume behavior only.
+		return ""
+	}
+	if known {
+		return "known_repo_cache_hit"
+	}
+	if evidence != nil {
+		if ok, detail := evidence(ctx, target.Repo); ok {
+			detail = strings.TrimSpace(detail)
+			if detail != "" {
+				return "existing_checkout:" + detail
+			}
+			return "existing_checkout"
+		}
+	}
+	return ""
+}
+
+// takeRepoProbeDegraded returns and clears the reason of the last degraded
+// probe, so a resumed migration can state it instead of looking like a plain OK.
+func (r *acpRunner) takeRepoProbeDegraded() string {
+	if r == nil {
+		return ""
+	}
+	r.credRepoProbeMu.Lock()
+	defer r.credRepoProbeMu.Unlock()
+	reason := r.credRepoProbeDegraded
+	r.credRepoProbeDegraded = ""
+	return reason
 }
 
 // verifyDispatchRepoAccess runs the probe at most once per armed handle. It is
@@ -499,6 +619,7 @@ func (r *acpRunner) verifyDispatchRepoAccess(ctx context.Context, backend string
 			r.credRepoProbeFailure = nil
 		}
 		r.credRepoProbeMu.Unlock()
+		r.rememberRepoProbeSuccess(target)
 		return
 	}
 	detail := strings.TrimSpace(res.Detail)
@@ -519,6 +640,24 @@ func (r *acpRunner) verifyDispatchRepoAccess(ctx context.Context, backend string
 		Hint:         res.Hint,
 		Detail:       detail,
 		FailureClass: class,
+	}
+	if class == credRepoProbeClassTransient {
+		if reason := r.repoProbeDegradeReason(ctx, target); reason != "" {
+			// Evidence already proves this exact binding; do not cancel the
+			// attempt and do not record a probe failure. The log is the
+			// contract: degraded is explicit and carries its reason.
+			r.logf("CRED-DISPATCH-PROBE-DEGRADED trace=%s backend=%s lease=%s repo=%s id=%s class=%s degraded=true reason=%s status=%d code=%s hint=%q detail=%s",
+				r.cfg.trace, backend, target.Lease, target.Repo, target.HandleID, class, reason, status,
+				clipRunes(res.DenialCode, 160), clipRunes(res.Hint, 160), clipRunes(detail, 320))
+			r.credRepoProbeMu.Lock()
+			if r.credRepoProbeTarget != nil && r.credRepoProbeTarget.HandleID == target.HandleID {
+				r.credRepoProbeDone = target.HandleID
+				r.credRepoProbeFailure = nil
+				r.credRepoProbeDegraded = reason
+			}
+			r.credRepoProbeMu.Unlock()
+			return
+		}
 	}
 	r.credRepoProbeMu.Lock()
 	if r.credRepoProbeTarget != nil && r.credRepoProbeTarget.HandleID == target.HandleID {

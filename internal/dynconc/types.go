@@ -13,6 +13,8 @@
 // raising concurrency.
 package dynconc
 
+import "github.com/stickland1101/bridge/internal/execmodel"
+
 // Source labels. They are deliberately short so they fit a reason code.
 const (
 	SourceHeartbeat = "heartbeat"
@@ -26,16 +28,17 @@ const (
 	SourceKeeper    = "keeper"
 	SourceEvents    = "events"
 	SourceProc      = "proc"
-	SourceUnknown   = "unknown"
+	SourceUnknown   = string(execmodel.SourceUnknown)
 )
 
-// Executor states mirror the heartbeat state machine; an executor without a
-// fresh frame is UNKNOWN, never HEALTHY by default.
+// Executor states come from the shared heartbeat model (execmodel); dynconc
+// does not define a second state vocabulary. An executor without a fresh frame
+// is UNKNOWN, never HEALTHY by default.
 const (
-	ExecutorHealthy = "HEALTHY"
-	ExecutorSuspect = "SUSPECT"
-	ExecutorDead    = "DEAD"
-	ExecutorUnknown = "UNKNOWN"
+	ExecutorHealthy = string(execmodel.StateHealthy)
+	ExecutorSuspect = string(execmodel.StateSuspect)
+	ExecutorDead    = string(execmodel.StateDead)
+	ExecutorUnknown = string(execmodel.StateUnknown)
 )
 
 // Metric status values.

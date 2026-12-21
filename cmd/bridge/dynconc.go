@@ -197,14 +197,14 @@ func dynconcStatus(args []string) {
 	fmt.Printf("dynconc: %s\npolicy revision=%d baseline=%d frame=%d..%d escape=%v shadow=%v queue_truth=%s\n",
 		f.db, pol.Revision, pol.Baseline, pol.Lower(), pol.Upper(), pol.Escape, pol.Shadow, pol.QueueTruth)
 	fmt.Printf("state target=%d breaker=%s level=%d until=%s\n", st.Target, st.Breaker.State,
-		st.Breaker.Level, fmtMS(st.Breaker.UntilMS))
+		st.Breaker.Level, dynconcFmtMS(st.Breaker.UntilMS))
 	if len(ticks) == 0 {
 		fmt.Println("ticks: none")
 		return
 	}
 	for _, tick := range ticks {
 		fmt.Printf("  %s at=%s old=%d desired=%d clamped=%d reasons=%s\n",
-			tick.TickID, fmtMS(tick.AtMS), tick.OldTarget, tick.Desired, tick.Clamped, tick.ReasonCodes)
+			tick.TickID, dynconcFmtMS(tick.AtMS), tick.OldTarget, tick.Desired, tick.Clamped, tick.ReasonCodes)
 	}
 }
 
@@ -363,36 +363,36 @@ func printDynconcDecision(dec dynconc.Decision, obs dynconc.Observation, pol dyn
 	fmt.Printf("  reasons: %s\n", strings.Join(dec.ReasonCodes, ","))
 	fmt.Printf("  supply:  status=%s known=%v headroom=%v executors=%d\n", obs.Supply.Status, obs.Supply.Known, obs.Supply.HeadroomKnown, len(obs.Supply.Executors))
 	fmt.Printf("  demand:  %s\n", obs.Demand.String())
-	fmt.Printf("  inflight live=%s spawn=%s 429=%s\n", fmtPtrInt(obs.Inflight.Live),
-		fmtPtrFloat(obs.Inflight.SpawnSuccessRate), fmtPtrInt(obs.Inflight.Model429))
-	fmt.Printf("  control: mem_avail=%sMB load=%s df=%s\n", fmtPtrInt64(obs.Control.MemAvailableMB),
-		fmtPtrFloat(obs.Control.Load1), fmtPtrInt64(obs.Control.DFFreeBytes))
+	fmt.Printf("  inflight live=%s spawn=%s 429=%s\n", dynconcFmtPtrInt(obs.Inflight.Live),
+		dynconcFmtPtrFloat(obs.Inflight.SpawnSuccessRate), dynconcFmtPtrInt(obs.Inflight.Model429))
+	fmt.Printf("  control: mem_avail=%sMB load=%s df=%s\n", dynconcFmtPtrInt64(obs.Control.MemAvailableMB),
+		dynconcFmtPtrFloat(obs.Control.Load1), dynconcFmtPtrInt64(obs.Control.DFFreeBytes))
 	fmt.Printf("  pools:   lane=%d backtest=%d canary_reserved=%d (clamped=%d, frame=%d..%d)\n",
 		dec.LaneSlots, dec.BacktestSlots, dec.CanaryReserved, dec.Clamped, pol.Lower(), pol.Upper())
 }
 
-func fmtPtrInt(v *int) string {
+func dynconcFmtPtrInt(v *int) string {
 	if v == nil {
 		return "UNKNOWN"
 	}
 	return fmt.Sprint(*v)
 }
 
-func fmtPtrInt64(v *int64) string {
+func dynconcFmtPtrInt64(v *int64) string {
 	if v == nil {
 		return "UNKNOWN"
 	}
 	return fmt.Sprint(*v)
 }
 
-func fmtPtrFloat(v *float64) string {
+func dynconcFmtPtrFloat(v *float64) string {
 	if v == nil {
 		return "UNKNOWN"
 	}
 	return fmt.Sprintf("%.2f", *v)
 }
 
-func fmtMS(ms int64) string {
+func dynconcFmtMS(ms int64) string {
 	if ms <= 0 {
 		return "-"
 	}
