@@ -202,6 +202,11 @@ func validateRouting(rt sched.RoutingPolicy, known []string) error {
 	default:
 		return fmt.Errorf("routing.balance_metric 非法：%q（只能是 score/sessions/load）", rt.BalanceMetric)
 	}
+	// 动态模式下 Order 只是权重输入，不再决定候选集：先配权重、后接执行端
+	// 是合法灰度顺序，未知名字不致命（接入后自动生效）。
+	if rt.Dynamic != nil && *rt.Dynamic {
+		return nil
+	}
 	for _, n := range rt.Order {
 		found := false
 		for _, k := range known {

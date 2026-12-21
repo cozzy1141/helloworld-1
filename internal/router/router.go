@@ -90,6 +90,32 @@ type Request struct {
 	// EnvTier 是请求的环境分级（空=prod）。执行端只匹配同分级，backtest
 	// 后端因此不会进入普通 lane 的候选集，反之亦然。
 	EnvTier string
+	// Only 非空时只探测/返回这些后端名。显式钉住一个后端
+	// （-backend NAME / placement）不应该为了过滤而把其它后端都探一遍：
+	// 每次失败探测是 HealthDebounce 次请求，黑洞后端会放大成探活风暴。
+	// 空=不过滤（保持旧行为）。
+	Only []string
+}
+
+// onlyMatches 报告后端是否在 Only 里；Only 为空时全部匹配。
+func onlyMatches(only []string, name string) bool {
+	if len(only) == 0 {
+		return true
+	}
+	for _, n := range only {
+		if n == name {
+			return true
+		}
+	}
+	return false
+}
+
+// routingCandidate 是过了健康/准入门、待排序的一台执行端。
+type routingCandidate struct {
+	b     client.Backend
+	h     client.Health
+	score float64 // priority 口径
+	key   float64 // balance 口径
 }
 
 type cached struct {
@@ -623,12 +649,8 @@ func (r *Router) BalanceKey(b client.Backend, h client.Health, req Request) floa
 //   - balance：全体按 BalanceMetric 打分；local 默认不参与均衡
 //     （除非 IncludeLocal=true），只做兜底；Order 只过滤远端后端。
 func (r *Router) CandidatesFor(ctx context.Context, req Request) []client.Backend {
-	type scored struct {
-		b     client.Backend
-		score float64 // priority 口径
-		key   float64 // balance 口径
-	}
 	rp := routingOf(req)
+	dynamic := rp.DynamicEnabled()
 	balance := rp.IsBalance()
 	reqTier, err := envsep.ParseTier(req.EnvTier)
 	if err != nil {
@@ -649,13 +671,16 @@ func (r *Router) CandidatesFor(ctx context.Context, req Request) []client.Backen
 		if balance && b.Local && !rp.IncludeLocalEnabled() {
 			continue // balance 模式下本地默认不参与，只做兜底
 		}
-		if len(rp.Order) > 0 && rp.OrderIndex(b.Name) < 0 {
+		if !dynamic && len(rp.Order) > 0 && rp.OrderIndex(b.Name) < 0 {
 			continue // Order 非空时即为候选集全集：未列出的后端不参与派发
+		}
+		if !onlyMatches(req.Only, b.Name) {
+			continue // 显式钉住的后端：其余后端连探活都不做
 		}
 		eligible = append(eligible, b)
 	}
 	probes := r.probeAll(ctx, eligible)
-	var out []scored
+	var out []routingCandidate
 	for i, b := range eligible {
 		h, ok := probes[i].h, probes[i].ok
 		// 只有“探测成功但已饱和”才立刻重探一次：容量可能在探测后释放。
@@ -677,7 +702,10 @@ func (r *Router) CandidatesFor(ctx context.Context, req Request) []client.Backen
 			Logf("router: backend %s skipped: adapter %s outside allowed roots", b.Name, req.AdapterPath)
 			continue
 		}
-		out = append(out, scored{b: b, score: r.score(b, h, req), key: r.BalanceKey(b, h, req)})
+		out = append(out, routingCandidate{b: b, h: h, score: r.score(b, h, req), key: r.BalanceKey(b, h, req)})
+	}
+	if dynamic {
+		return r.dynamicOrder(out, rp, req)
 	}
 	switch {
 	case balance:
@@ -701,6 +729,118 @@ func (r *Router) CandidatesFor(ctx context.Context, req Request) []client.Backen
 		bs = append(bs, x.b)
 	}
 	return bs
+}
+
+// dynamicOrder 是动态候选/打分的排序入口：候选集已经由准入决定，这里只
+// 按可解释分数排序，并把每台执行端的输入、分项、UNKNOWN/降权原因写进
+// 决策日志；同时输出旧逻辑的 shadow 决策，便于灰度期逐条比对。
+func (r *Router) dynamicOrder(out []routingCandidate, rp sched.RoutingPolicy, req Request) []client.Backend {
+	if len(out) == 0 {
+		return nil
+	}
+	now := time.Now()
+	inputs := make([]sched.DynamicInput, 0, len(out))
+	for i, x := range out {
+		failures, cooldown, _ := r.FailureSnapshot(x.b.Name)
+		cooldownUnix := int64(0)
+		if !cooldown.IsZero() && cooldown.After(now) {
+			cooldownUnix = cooldown.Unix()
+		}
+		remaining := int64(-1)
+		if x.h.LeaseExpiresAt > 0 {
+			remaining = x.h.LeaseExpiresAt - now.Unix()
+		}
+		inputs = append(inputs, sched.DynamicInput{
+			Index:           i,
+			Name:            x.b.Name,
+			Source:          sched.DynamicSource(x.b.Kind, x.h.RuntimeKind),
+			Priority:        x.b.Priority,
+			OrderIndex:      rp.OrderIndex(x.b.Name),
+			CPUCores:        x.h.CPU,
+			MemTotalMB:      x.h.MemTotalMB,
+			MemAvailMB:      x.h.MemAvailMB,
+			MemBudgetMB:     cgroupHeadroom(x.h),
+			Load1:           x.h.Load1,
+			Sessions:        x.h.Sessions,
+			MaxSessions:     x.h.MaxSessions,
+			FreeSessions:    x.h.FreeSessions,
+			EstMB:           req.EstMB,
+			UptimeS:         x.h.UptimeS,
+			LeaseRemainingS: remaining,
+			Failures:        failures,
+			CooldownUntil:   cooldownUnix,
+			SpawnSuccess:    -1,
+			OS:              x.h.OS,
+			AdapterFits:     true,
+		})
+	}
+	decisions := sched.RankDynamic(inputs, now.Unix())
+	for _, d := range decisions {
+		Logf("%s", d.Line())
+	}
+	old := oldShadowOrder(out, rp, req.EstMB > 0)
+	newNames := sched.DynamicNames(decisions)
+	Logf("DYN-SHADOW order=%v old=%v new=%v changed=%v", rp.Order, old, newNames, !sameNames(old, newNames))
+	bs := make([]client.Backend, 0, len(decisions))
+	for _, d := range decisions {
+		bs = append(bs, out[d.Input.Index].b)
+	}
+	return bs
+}
+
+// oldShadowOrder 复现旧 CandidatesFor 的排序（含 order 白名单过滤），只用于
+// 动态模式的 shadow 日志，不参与真实决策。
+func oldShadowOrder(out []routingCandidate, rp sched.RoutingPolicy, hasEst bool) []string {
+	kept := make([]routingCandidate, 0, len(out))
+	for _, x := range out {
+		if len(rp.Order) > 0 && rp.OrderIndex(x.b.Name) < 0 {
+			continue
+		}
+		kept = append(kept, x)
+	}
+	switch {
+	case rp.IsBalance():
+		sort.SliceStable(kept, func(i, j int) bool { return kept[i].key > kept[j].key })
+	case len(rp.Order) > 0:
+		sort.SliceStable(kept, func(i, j int) bool {
+			ti, tj := RoutingTier(rp.Order, kept[i].b.Name), RoutingTier(rp.Order, kept[j].b.Name)
+			if ti != tj {
+				return ti < tj
+			}
+			if hasEst {
+				return kept[i].score > kept[j].score
+			}
+			return false
+		})
+	case hasEst:
+		sort.SliceStable(kept, func(i, j int) bool { return kept[i].score > kept[j].score })
+	}
+	names := make([]string, 0, len(kept))
+	for _, x := range kept {
+		names = append(names, x.b.Name)
+	}
+	return names
+}
+
+func sameNames(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// FailureSnapshot 返回某后端当前连续失败计数、冷却截止与最近错误，供动态
+// 打分把“实测不稳定”作为降权输入（读锁快照，不发起探测）。
+func (r *Router) FailureSnapshot(name string) (count int, cooldownUntil time.Time, lastErr string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	fs := r.failures[name]
+	return fs.count, fs.cooldownUntil, fs.lastErr
 }
 
 // resourceFits 判断执行端能否立即接一个 EstMB 的会话。
@@ -741,6 +881,9 @@ func hasResource(h client.Health) bool {
 // 执行端 cgroup 读不到时 mem_working_mb 是假的 0，减出来等于满额余量——把
 // "未知"当成"无约束"。这里统一：显式报 cgroup_readable=false 或一个限制都没
 // 设时都返回 0，绝不拿不可信的 working 去减。
+// CgroupHeadroom 暴露 cgroup 余量计算，供 preflight 动态打分复用同一口径。
+func CgroupHeadroom(h client.Health) int64 { return cgroupHeadroom(h) }
+
 func cgroupHeadroom(h client.Health) int64 {
 	if h.CgroupReadable != nil && !*h.CgroupReadable {
 		return 0
@@ -1011,6 +1154,7 @@ func (r *Router) QueuedCandidates(ctx context.Context, needSession bool) []clien
 // Order 非空时只对 Order 里的后端排队（未列出的后端不参与派发）。
 func (r *Router) QueuedCandidatesFor(ctx context.Context, req Request) []client.Backend {
 	rp := routingOf(req)
+	dynamic := rp.DynamicEnabled()
 	var eligible []client.Backend
 	for _, b := range r.ordered() {
 		if b.Local {
@@ -1022,8 +1166,11 @@ func (r *Router) QueuedCandidatesFor(ctx context.Context, req Request) []client.
 		if !req.NeedSession && !b.Exec {
 			continue
 		}
-		if len(rp.Order) > 0 && rp.OrderIndex(b.Name) < 0 {
+		if !dynamic && len(rp.Order) > 0 && rp.OrderIndex(b.Name) < 0 {
 			continue // Order 非空时即为候选集全集：未列出的后端不参与派发
+		}
+		if !onlyMatches(req.Only, b.Name) {
+			continue // 与 CandidatesFor 一致：显式钉住时不探测其它后端
 		}
 		eligible = append(eligible, b)
 	}

@@ -320,6 +320,13 @@ type ProbeStats struct {
 	IntervalsS map[string]int `json:"intervals_s"`
 	// Since 是计数起点（进程启动）。
 	Since time.Time `json:"since"`
+	// Targets 是逐目标对账：requests 是真实发出的 TCP/HTTP 探活数，
+	// suppressed 是按 relay 会话表抑制的次数。relay_backend 的 requests
+	// 必须恒为 0；direct 只代表显式直连（非 relay）执行端。
+	Targets map[string]probeTargetStat `json:"targets,omitempty"`
+	// RelayBackendRequests / DirectRequests 是 Targets 的分类合计。
+	RelayBackendRequests int64 `json:"relay_backend_requests"`
+	DirectRequests       int64 `json:"direct_requests"`
 }
 
 // probeGate 是分级调度的全部状态。Refresh 是唯一使用者（单 goroutine），
@@ -487,12 +494,13 @@ func (c *Collector) probeGateOf() *probeGate {
 
 // ProbeStats 给 /api/dash/probe-stats 用；未启用分级时返回 Enabled=false。
 func (c *Collector) ProbeStats() ProbeStats {
+	var st ProbeStats
 	if g := c.probeGateOf(); g != nil {
-		st := g.ProbeStats()
+		st = g.ProbeStats()
 		st.Enabled = true
-		return st
 	}
-	return ProbeStats{Enabled: false}
+	st.Targets, st.RelayBackendRequests, st.DirectRequests = c.probeAudit.snapshot()
+	return st
 }
 
 // backendSubjects 把 backends.json 的后端翻成观测对象。
@@ -518,10 +526,19 @@ func backendSubject(b client.Backend) probeSubject {
 //
 // 启用分级时走 Router.AllDue：只对到点的后端真探活，其余直接用 Router
 // 缓存合成（不发请求）；未启用时保持原来的全量 rt.All。
-func (c *Collector) probeRows(ctx context.Context) ([]router.Row, time.Time, map[string]bool) {
+func (c *Collector) probeRows(ctx context.Context, relay *RelayState) ([]router.Row, time.Time, map[string]bool) {
+	targets := newRelayTargetSet(relay)
 	g := c.probeGateOf()
 	if g == nil {
-		return c.rt.All(ctx), time.Now(), nil
+		// 未启用分级也要守住 relay 后端：不能因为没开分级就回到全量探活。
+		rows := c.rt.AllDue(ctx, func(b client.Backend) bool {
+			if targets.matches(b.URL) {
+				c.probeAudit.note(b.Name, probeClassRelayBackend, 0, true)
+				return false
+			}
+			return true
+		})
+		return rows, time.Now(), nil
 	}
 	now := g.StartRound()
 	bs, subs := c.backendSubjects()
@@ -530,8 +547,16 @@ func (c *Collector) probeRows(ctx context.Context) ([]router.Row, time.Time, map
 	}
 	due := make(map[string]bool, len(bs))
 	rows := c.rt.AllDue(ctx, func(b client.Backend) bool {
+		if targets.matches(b.URL) {
+			c.probeAudit.note(b.Name, probeClassRelayBackend, 0, true)
+			due[b.Name] = false
+			return false
+		}
 		d := g.Due(backendSubject(b), now)
 		due[b.Name] = d
+		if d {
+			c.probeAudit.note(b.Name, probeClassDirect, 1, false)
+		}
 		return d
 	})
 	for _, r := range rows {
@@ -567,23 +592,37 @@ func (c *Collector) cardObserved(name, kind string, priority int, h client.Healt
 
 // sampleSys 取一张传统卡片的画像：到点则现拉并缓存，未到点用上次样本。
 // 返回 (画像, 采样时刻 Unix 秒, 是否本轮现采)。
-func (c *Collector) sampleSys(ctx context.Context, row router.Row, fresh bool) (proto.SysInfo, int64, bool) {
+func (c *Collector) sampleSys(ctx context.Context, row router.Row, fresh, allowProbe bool) (proto.SysInfo, int64, bool) {
 	if !fresh {
 		if s, at, ok := c.cachedSys(row.Backend.Name); ok {
 			return s, at.Unix(), false
 		}
-		// 没有历史样本（新后端/刚重启）：本轮补采一次，别给空卡片。
+		// 没有历史样本（新后端/刚重启）：只有允许探活时才补采。
+	}
+	if !allowProbe {
+		if s, at, ok := c.cachedSys(row.Backend.Name); ok {
+			return s, at.Unix(), false
+		}
+		return proto.SysInfo{}, 0, false
 	}
 	si := c.sysFor(ctx, row)
 	at := time.Now()
 	c.storeSys(row.Backend.Name, si, at)
+	c.probeAudit.note(row.Backend.Name, probeClassDirect, 1, false)
 	return si, at.Unix(), true
 }
 
-// sampleProcs 同上，取进程表。
-func (c *Collector) sampleProcs(ctx context.Context, row router.Row) (proto.Procs, bool) {
+// sampleProcs 同上，取进程表。allowProbe=false 时只用缓存。
+func (c *Collector) sampleProcs(ctx context.Context, row router.Row, allowProbe bool) (proto.Procs, bool) {
+	if !allowProbe {
+		if pr, ok := c.cachedProcs(row.Backend.Name); ok {
+			return pr, false
+		}
+		return proto.Procs{}, false
+	}
 	pr := c.procsFor(ctx, row)
 	c.storeProcs(row.Backend.Name, pr)
+	c.probeAudit.note(row.Backend.Name, probeClassDirect, 1, false)
 	return pr, true
 }
 
