@@ -63,19 +63,20 @@ BRIDGE_LANE_SINK_MODE=real + BRIDGE_LANE_ALLOW_REAL=1 + CODEG_TOKEN。
 }
 
 type reconcilerOwnerFlags struct {
-	db             string
-	transcriptRoot string
-	inboxRoot      string
-	dispatchLedger string
-	tasks          string
-	codegDB        string
-	legacyDB       string
-	plan           string
-	interval       time.Duration
-	once           bool
-	jsonOut        bool
-	maxAge         time.Duration
-	materialize    bool
+	db              string
+	transcriptRoot  string
+	inboxRoot       string
+	dispatchLedger  string
+	tasks           string
+	codegDB         string
+	legacyDB        string
+	plan            string
+	interval        time.Duration
+	once            bool
+	jsonOut         bool
+	maxAge          time.Duration
+	materialize     bool
+	materializePipe bool
 }
 
 func newReconcilerOwnerFlags(name string) (*flag.FlagSet, *reconcilerOwnerFlags) {
@@ -97,19 +98,25 @@ func newReconcilerOwnerFlags(name string) (*flag.FlagSet, *reconcilerOwnerFlags)
 	// lane_bindings as well as lanes/lane_events. BRIDGE_OWNER_MATERIALIZE=0
 	// is the explicit escape hatch; shadow-only gating is forbidden here.
 	fs.BoolVar(&f.materialize, "materialize-queue-bindings", envBool("BRIDGE_OWNER_MATERIALIZE", true), "materialize lane_queue/lane_bindings real rows (env BRIDGE_OWNER_MATERIALIZE)")
+	// Default ON: the owner is also the production writer for changes/trains/
+	// pipeline_events. BRIDGE_OWNER_PIPELINE=0 is the explicit escape hatch.
+	fs.BoolVar(&f.materializePipe, "materialize-pipeline", envBool("BRIDGE_OWNER_PIPELINE", true), "materialize changes/trains/pipeline_events real rows (env BRIDGE_OWNER_PIPELINE)")
 	return fs, f
 }
 
 type ownerTickSummary struct {
-	AtMS       int64  `json:"at_ms"`
-	Mode       string `json:"mode"`
-	DB         string `json:"db"`
-	Lanes      int    `json:"lanes"`
-	LaneEvents int    `json:"lane_events"`
-	TickID     string `json:"tick_id"`
-	Desired    int    `json:"desired"`
-	Clamped    int    `json:"clamped"`
-	Errors     int    `json:"errors"`
+	AtMS           int64  `json:"at_ms"`
+	Mode           string `json:"mode"`
+	DB             string `json:"db"`
+	Lanes          int    `json:"lanes"`
+	LaneEvents     int    `json:"lane_events"`
+	Changes        int    `json:"changes"`
+	Trains         int    `json:"trains"`
+	PipelineEvents int    `json:"pipeline_events"`
+	TickID         string `json:"tick_id"`
+	Desired        int    `json:"desired"`
+	Clamped        int    `json:"clamped"`
+	Errors         int    `json:"errors"`
 }
 
 func reconcilerOwnerServe(args []string) {
@@ -140,8 +147,8 @@ func reconcilerOwnerServe(args []string) {
 		if f.jsonOut {
 			writeJSON(os.Stdout, sum)
 		} else {
-			fmt.Printf("reconciler-owner shadow tick: db=%s lanes=%d lane_events=%d tick=%s desired=%d clamped=%d errors=%d mode=shadow\n",
-				sum.DB, sum.Lanes, sum.LaneEvents, sum.TickID, sum.Desired, sum.Clamped, sum.Errors)
+			fmt.Printf("reconciler-owner shadow tick: db=%s lanes=%d lane_events=%d changes=%d trains=%d pipeline_events=%d tick=%s desired=%d clamped=%d errors=%d mode=shadow\n",
+				sum.DB, sum.Lanes, sum.LaneEvents, sum.Changes, sum.Trains, sum.PipelineEvents, sum.TickID, sum.Desired, sum.Clamped, sum.Errors)
 		}
 		return nil
 	}
@@ -232,8 +239,13 @@ func runReconcilerOwnerTick(ctx context.Context, f reconcilerOwnerFlags) (ownerT
 	sum.TickID = dec.TickID
 	sum.Desired = dec.Desired
 	sum.Clamped = dec.Clamped
-	if err := db.SQL().QueryRowContext(ctx, `SELECT COUNT(*) FROM lane_events`).Scan(&sum.LaneEvents); err != nil {
-		return sum, fmt.Errorf("count lane_events: %w", err)
+	for table, dst := range map[string]*int{
+		"lane_events": &sum.LaneEvents, "changes": &sum.Changes,
+		"trains": &sum.Trains, "pipeline_events": &sum.PipelineEvents,
+	} {
+		if err := db.SQL().QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table).Scan(dst); err != nil {
+			return sum, fmt.Errorf("count %s: %w", table, err)
+		}
 	}
 	return sum, nil
 }
@@ -249,6 +261,7 @@ func runOwnerReconcile(ctx context.Context, f reconcilerOwnerFlags) (lanelledger
 		LegacyQueueDB: f.legacyDB, DispatchLedger: f.dispatchLedger,
 		TasksPath: f.tasks, CodegDB: f.codegDB,
 		MaterializeQueueBindings: f.materialize,
+		MaterializePipeline:      f.materializePipe,
 	})
 	if err != nil {
 		return res, fmt.Errorf("reconcile lanes: %w", err)
@@ -300,7 +313,7 @@ func reconcilerOwnerStatus(args []string) {
 	}
 	defer db.Close()
 	counts := map[string]int{}
-	for _, table := range []string{"lanes", "lane_events", "dynconc_ticks", "dynconc_state"} {
+	for _, table := range []string{"lanes", "lane_events", "dynconc_ticks", "dynconc_state", "changes", "trains", "pipeline_events"} {
 		var n int
 		if err := db.SQL().QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table).Scan(&n); err == nil {
 			counts[table] = n
@@ -332,7 +345,8 @@ func printOwnerStatus(f *reconcilerOwnerFlags, out map[string]any) {
 		return
 	}
 	counts, _ := out["counts"].(map[string]int)
-	fmt.Printf("reconciler-owner status: mode=shadow path=%s status=%v lanes=%d lane_events=%d dynconc_ticks=%d dynconc_state=%d latest_tick=%v fresh=%v age=%v max_age=%s\n",
+	fmt.Printf("reconciler-owner status: mode=shadow path=%s status=%v lanes=%d lane_events=%d dynconc_ticks=%d dynconc_state=%d changes=%d trains=%d pipeline_events=%d latest_tick=%v fresh=%v age=%v max_age=%s\n",
 		f.db, out["status"], counts["lanes"], counts["lane_events"], counts["dynconc_ticks"], counts["dynconc_state"],
+		counts["changes"], counts["trains"], counts["pipeline_events"],
 		out["latest_tick"], out["fresh"], out["age"], f.maxAge)
 }

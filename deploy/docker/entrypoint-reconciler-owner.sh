@@ -1,10 +1,11 @@
 #!/bin/bash
 # Default control-plane entrypoint for the reconciler-owner single writer.
 # It runs `bridge reconciler-owner serve` in shadow/observation mode: lanes,
-# lane_events, lane_queue, lane_bindings and dynconc_* are written to the
-# unified DB, while dispatch stays owned by laneq. lane_queue/lane_bindings
-# materialization is default-on; BRIDGE_OWNER_MATERIALIZE=0 is the escape
-# switch. The loop is resident by default (compose `up -d` / systemd);
+# lane_events, lane_queue, lane_bindings, changes, trains, pipeline_events and
+# dynconc_* are written to the unified DB, while dispatch stays owned by laneq.
+# Queue/binding and pipeline table materialization are default-on;
+# BRIDGE_OWNER_MATERIALIZE=0 / BRIDGE_OWNER_PIPELINE=0 are the escape
+# switches. The loop is resident by default (compose `up -d` / systemd);
 # BRIDGE_RECONCILER_ONCE=1 is only for cold-start/deploy-form smoke runs.
 set -euo pipefail
 umask 077

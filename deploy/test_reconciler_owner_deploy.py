@@ -78,6 +78,8 @@ class WiringTest(unittest.TestCase):
         env = svc.get("environment") or {}
         self.assertEqual(env.get("BRIDGE_RECONCILER_MODE"), "${BRIDGE_RECONCILER_MODE:-shadow}")
         self.assertEqual(env.get("BRIDGE_RECONCILER_INTERVAL"), "${BRIDGE_RECONCILER_INTERVAL:-60s}")
+        self.assertEqual(env.get("BRIDGE_OWNER_MATERIALIZE"), "${BRIDGE_OWNER_MATERIALIZE:-1}")
+        self.assertEqual(env.get("BRIDGE_OWNER_PIPELINE"), "${BRIDGE_OWNER_PIPELINE:-1}")
         self.assertIn("bridge.db", env.get("BRIDGE_DB", ""))
         self.assertIn("dispatches.jsonl", env.get("BRIDGE_DISPATCH_LEDGER", ""))
         self.assertNotIn("BRIDGE_DB_WRITE", env, "owner must not inherit the shadow kill switch")
@@ -113,6 +115,7 @@ class WiringTest(unittest.TestCase):
         self.assertIn("ExecStart=/usr/local/bin/bridge reconciler-owner serve", text)
         self.assertIn("-db /home/collin/.local/state/bridge/bridge.db", text)
         self.assertIn("Environment=BRIDGE_RECONCILER_MODE=shadow", text)
+        self.assertIn("Environment=BRIDGE_OWNER_PIPELINE=1", text)
         self.assertIn("Restart=always", text)
         self.assertIn("MemoryAccounting=yes", text)
         self.assertNotIn("MemoryMax=", text)
@@ -318,6 +321,9 @@ class HealthcheckTest(unittest.TestCase):
                 "lane_events": 1,
                 "dynconc_ticks": 1,
                 "dynconc_state": 1,
+                "changes": 1,
+                "trains": 1,
+                "pipeline_events": 2,
             },
         }
 
@@ -333,6 +339,9 @@ class HealthcheckTest(unittest.TestCase):
             "status": lambda s: s.update(status="no_data"),
             "zero_lanes": lambda s: s["counts"].update(lanes=0),
             "zero_ticks": lambda s: s["counts"].update(dynconc_ticks=0),
+            "zero_changes": lambda s: s["counts"].update(changes=0),
+            "zero_trains": lambda s: s["counts"].update(trains=0),
+            "zero_pipeline_events": lambda s: s["counts"].update(pipeline_events=0),
         }
         for name, mutate in cases.items():
             with self.subTest(name=name), tempfile.TemporaryDirectory() as raw:

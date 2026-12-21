@@ -49,7 +49,8 @@ else:
     if not status.get("latest_tick"):
         errors.append("latest_tick is empty")
     counts = status.get("counts") or {}
-    for table in ("lanes", "lane_events", "dynconc_ticks", "dynconc_state"):
+    for table in ("lanes", "lane_events", "dynconc_ticks", "dynconc_state",
+                  "changes", "trains", "pipeline_events"):
         try:
             n = int(counts.get(table, 0))
         except Exception:
