@@ -1218,10 +1218,10 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 			}
 			noAltWait++
 			ledger.bumpSuspend(wait)
-			r.logf("MIGRATE-NOALT-WAIT trace=%s wait=%s n=%d elapsed=%s reason=%s suspend=true",
-				r.cfg.trace, wait.Round(time.Millisecond), noAltWait, now.Sub(start).Round(time.Second), why)
+			r.logf("MIGRATE-NOALT-WAIT trace=%s wait=%s n=%d elapsed=%s reason=%s suspend=%v",
+				r.cfg.trace, wait.Round(time.Millisecond), noAltWait, now.Sub(start).Round(time.Second), why, suspendActive)
 			r.migrateEvent("noalt-wait", srcName, "-", wait,
-				fmt.Sprintf("elapsed=%s wait=%s reason=%s suspend=true", now.Sub(start).Round(time.Second), wait.Round(time.Millisecond), why), false)
+				fmt.Sprintf("elapsed=%s wait=%s reason=%s suspend=%v", now.Sub(start).Round(time.Second), wait.Round(time.Millisecond), why, suspendActive), false)
 			if r.cfg.rt != nil {
 				for _, b := range r.cfg.rt.Config().Backends {
 					r.cfg.rt.Invalidate(b.Name)
