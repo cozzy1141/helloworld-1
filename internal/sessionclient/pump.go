@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -137,6 +138,10 @@ type Config struct {
 
 	// PingEvery 是保活间隔；3 倍间隔内收不到任何帧即判定链路失联。
 	PingEvery time.Duration
+	// MaxSilence 是数据面无进展上限（stdout/stderr/meta/snapshot）。即使
+	// 应用层心跳持续有应答，超过此上限也主动断开并走既有重连/resume。
+	// 默认 20m；BRIDGE_ACP_MAX_SILENCE 可覆盖（如 300ms），0 表示关闭。
+	MaxSilence time.Duration
 	// OnHeartbeat 在每个保活心跳节拍调用（与 ping/应用层心跳同一 ticker）；
 	// 可为 nil。acp-remote 用它按同一节拍滑动续期派发能力：续期与心跳同
 	// 节拍，且由调用方保证单飞与失败退避（不另起 watcher）。回调在保活
@@ -165,6 +170,14 @@ func (c Config) withDefaults() Config {
 	}
 	if c.PingEvery <= 0 {
 		c.PingEvery = 25 * time.Second
+	}
+	if c.MaxSilence == 0 {
+		c.MaxSilence = defaultACPMaxSilence
+	}
+	if v := os.Getenv("BRIDGE_ACP_MAX_SILENCE"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d >= 0 {
+			c.MaxSilence = d
+		}
 	}
 	if len(c.AbnormalCloseDelays) == 0 {
 		c.AbnormalCloseDelays = []time.Duration{5 * time.Second, 15 * time.Second, 30 * time.Second}
@@ -407,10 +420,11 @@ func IsTransportDeath(reason string) bool {
 }
 
 const (
-	ackEveryBytes = 16 << 10
-	ackEvery      = 250 * time.Millisecond
-	writeWait     = 30 * time.Second
-	helloWait     = 30 * time.Second
+	ackEveryBytes        = 16 << 10
+	ackEvery             = 250 * time.Millisecond
+	writeWait            = 30 * time.Second
+	helloWait            = 30 * time.Second
+	defaultACPMaxSilence = 20 * time.Minute
 )
 
 type outcomeKind int
@@ -455,6 +469,7 @@ type pump struct {
 	transportDeath string
 
 	lastFrameUnixNano atomic.Int64 // 最近一次收到对端帧（握手/业务帧）的 UnixNano；0=从未收到
+	lastDataUnixNano  atomic.Int64 // 最近一次数据面进展（stdout/stderr/meta/snapshot）的 UnixNano
 	abnFails          int          // 当前异常断开恢复期内的连续失败次数
 	abnormalRecovery  bool         // 正在 1006 恢复期内：后续失败也计入同一预算
 	abnormalErr       error        // 本恢复期第一次异常断开的原始错误（耗尽时写入结果）
@@ -544,6 +559,10 @@ func (p *pump) resetWriteErr() {
 // noteFrame 记下“刚收到对端一帧”的时间，供断开日志定位“死前最后一次活动”。
 func (p *pump) noteFrame() {
 	p.lastFrameUnixNano.Store(time.Now().UnixNano())
+}
+
+func (p *pump) noteData() {
+	p.lastDataUnixNano.Store(time.Now().UnixNano())
 }
 
 // lastFrameAgo 返回距最后一次收到帧的时间；从未收到过帧时为 "n/a"。
@@ -855,6 +874,23 @@ func (p *pump) serve(ctx context.Context, ws *websocket.Conn) (out outcome) {
 	if cfg.OnReady != nil && !p.establishedBefore {
 		cfg.OnReady()
 	}
+	p.noteData()
+	if seqMode && cfg.MaxSilence > 0 {
+		// 数据面进展上限：读 deadline 仍允许心跳帧续链路层超时，但绝不
+		// 允许心跳把 deadline 推过 lastData + MaxSilence。超过即读超时，
+		// readLoop 返回 outRetry，Run 走既有重连/resume/thaw。
+		alive = func() {
+			now := time.Now()
+			d := now.Add(3 * cfg.PingEvery)
+			if last := p.lastDataUnixNano.Load(); last != 0 {
+				if md := time.Unix(0, last).Add(cfg.MaxSilence); md.Before(d) {
+					d = md
+				}
+			}
+			_ = ws.SetReadDeadline(d)
+		}
+		alive()
+	}
 	p.startStdinSender(&bg, done, c, ws, stdinOff)
 	p.startKeepalive(&bg, done, ctx, c, ws, seqMode, appHeartbeat, ackMode)
 	out = p.readLoop(c, ws, seqMode, ackMode, alive)
@@ -1089,6 +1125,21 @@ func (p *pump) readLoop(c *conn, ws *websocket.Conn, seqMode, ackMode bool, aliv
 	for {
 		_, data, err := ws.ReadMessage()
 		if err != nil {
+			noProgress := false
+			if seqMode && cfg.MaxSilence > 0 {
+				if last := p.lastDataUnixNano.Load(); last != 0 && time.Since(time.Unix(0, last)) >= cfg.MaxSilence {
+					noProgress = true
+				}
+			}
+			if noProgress {
+				last := time.Unix(0, p.lastDataUnixNano.Load())
+				out.kind = outRetry
+				out.err = fmt.Errorf("pump no-progress: no data for %s (max_silence=%s): ws read: %w",
+					time.Since(last).Round(time.Millisecond), cfg.MaxSilence, err)
+				cfg.Logf("pump no-progress %s no_data_for=%s max_silence=%s",
+					p.logPrefix(), time.Since(last).Round(time.Millisecond), cfg.MaxSilence)
+				return out
+			}
 			// 写路径可能先撞上真正的死因（RST/1006）并已记录：读循环这里
 			// 读到的常常只是随后本地 Close 带来的附带错误，用写错误为准。
 			if werr := p.takeWriteErr(); werr != nil {
@@ -1098,12 +1149,18 @@ func (p *pump) readLoop(c *conn, ws *websocket.Conn, seqMode, ackMode bool, aliv
 			}
 			return out
 		}
-		alive()
 		p.noteFrame()
 		f, err := proto.Parse(data)
 		if err != nil {
+			alive()
 			continue
 		}
+		switch f.Type {
+		case proto.TypeStdout, proto.TypeStderr, proto.TypeMeta, proto.TypeSnapshot:
+			// 只有数据面进展才刷新无进展上限；心跳应答只续链路层 deadline。
+			p.noteData()
+		}
+		alive()
 		switch f.Type {
 		case proto.TypeSeq:
 			if s, ok := proto.ParseSeq(f.Data); ok {

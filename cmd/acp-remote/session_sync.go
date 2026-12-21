@@ -93,13 +93,12 @@ func (r *acpRunner) startSessionSync(sid string) *sessionSyncer {
 		return nil
 	}
 	r.syncMu.Lock()
-	defer r.syncMu.Unlock()
 	if r.syncer != nil && r.syncer.sid == sid {
-		return r.syncer
+		s := r.syncer
+		r.syncMu.Unlock()
+		return s
 	}
-	if r.syncer != nil {
-		r.syncer.stop()
-	}
+	old := r.syncer
 	local := sessionfile.FindByID(sid, r.cfg.localCwd, "", true)
 	if local == "" {
 		// 控制面还没有副本：pi 的命名是 <ts>_<sid>.jsonl，先用时间戳占位，
@@ -125,6 +124,14 @@ func (r *acpRunner) startSessionSync(sid string) *sessionSyncer {
 	go s.loop()
 	go s.syncOnce("start")
 	r.logf("SESSION-SYNC-START sid=%s local=%s interval=%s", sid, local, sessionSyncInterval)
+	r.syncMu.Unlock()
+	if old != nil {
+		// 旧同步器的 loop 可能正卡在 syncOnce（runMu/pullMu）；stop 的
+		// wg.Wait 不能放在 syncMu 内，否则换会话、session/load 与泵热路径
+		// 的 currentSyncer 都会被这条无界等待串行拖死。异步收尾，stop 自身
+		// 有超时兜底。
+		go old.stop()
+	}
 	return s
 }
 
@@ -187,9 +194,22 @@ func (r *acpRunner) stopSessionSync() {
 	}
 }
 
+const sessionSyncStopTimeout = 5 * time.Second
+
 func (s *sessionSyncer) stop() {
 	s.stopOnce.Do(func() { close(s.stopc) })
-	s.wg.Wait()
+	done := make(chan struct{})
+	go func() {
+		s.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(sessionSyncStopTimeout):
+		if s.r != nil {
+			s.r.logf("SESSION-SYNC-STOP-TIMEOUT sid=%s timeout=%s", s.sid, sessionSyncStopTimeout)
+		}
+	}
 }
 
 func (s *sessionSyncer) loop() {

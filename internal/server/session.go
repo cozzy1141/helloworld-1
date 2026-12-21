@@ -500,6 +500,12 @@ func (s *session) attach(a *attachment) bool {
 	s.mu.Unlock()
 	if wasFrozen {
 		s.thaw()
+	} else {
+		// 冻结标记可能与真实进程状态脱节：freeze 置位解锁后才发 SIGSTOP，
+		// 期间 attach 的 thaw 先发 SIGCONT（空操作）再被 STOP 追上；外部
+		// Ctrl-Z/调试器 SIGSTOP 也不经过 frozen 标记。SIGCONT 对运行中的
+		// 进程幂等，attach 时以真实进程状态为准，不再只看 frozen 布尔。
+		_ = procutil.ResumeGroup(s.p.pid)
 	}
 	if old != nil {
 		old.shut()
@@ -600,6 +606,20 @@ func (s *session) freeze(gen uint64) {
 		s.mu.Lock()
 		s.frozen = false
 		s.mu.Unlock()
+		return
+	}
+	// 置 frozen 解锁到 SIGSTOP 落地之间，attach 可能已经接进来并 thaw：
+	// 那次 SIGCONT 发生在 STOP 之前，是空操作。STOP 落地后必须复核；
+	// 若会话已重新 attach / 标记已清除 / 已销毁，立即 SIGCONT 撤销冻结，
+	// 且不归还槽位，避免留下 attached + stopped + frozen=false 的僵尸。
+	s.mu.Lock()
+	aborted := s.att != nil || s.destroyed || s.exited || !s.frozen || s.detachGen != gen
+	if aborted {
+		s.frozen = false
+	}
+	s.mu.Unlock()
+	if aborted {
+		_ = procutil.ResumeGroup(s.p.pid)
 		return
 	}
 	s.releaseSlot() // 冻住的会话不占槽位：新会话可以进来
