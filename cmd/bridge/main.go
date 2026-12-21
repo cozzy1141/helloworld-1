@@ -143,6 +143,8 @@ func main() {
 		cmdSession(os.Args[2:])
 	case "sched":
 		cmdSched(os.Args[2:])
+	case "dynconc":
+		cmdDynconc(os.Args[2:])
 	case "agent":
 		cmdAgent(os.Args[2:])
 	case "executor":
@@ -193,6 +195,7 @@ commit: %s
   bridge laneq    enqueue|list|cancel|serve|inbox-wake ... # lane 持久派发队列 + inbox 唤醒状态
   bridge lane-ledger register|show|list|scan|settle|eval|snapshot|sync-queue|backfill|reconcile [-json]  # 实时 lane 账本/结算评估/回填
   bridge db       health|migrate|import-laneq|import-relay|import-provider-status|import-dash|collect-dash|cred-events|cred-denials|prune-cred-events  # 统一 DB（默认关闭；cred-* 只读查询）
+  bridge dynconc  tick|status|policy|serve|demo              # 动态并发 shadow 控制器（只记录，不派发/不杀 lane）
   bridge backtest plan -config FILE [-changed a,b] [-requests] # 候选树与 digest（只读规划）
   bridge branch   cleanup -source BRANCH [-merged-into beta] [-json] # 合入后删源分支 + ls-remote 复核
   bridge dispatch show <dispatch_id> [-json]              # 派发幂等：ledger 事件 + 完成收据（只读）
