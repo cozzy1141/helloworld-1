@@ -110,11 +110,15 @@ func (b *BundlePush) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Hint: "bundle push only targets refs/heads/*"}, r)
 		return
 	}
+	isDelete := false
+	if v := strings.TrimSpace(r.Header.Get(bundleHeaderDelete)); v != "" && !strings.EqualFold(v, "false") && v != "0" {
+		isDelete = true
+	}
 
 	// One authorize call covers token, entry, operation, repo, ref pattern,
 	// protected refs, expiry and revocation: the same gate the smart-HTTP plane
 	// uses, so the two planes can never disagree about what a token may do.
-	cap, d := b.store.Authorize(tokenFromRequest(r), entryName, repo, OpPush, ref)
+	cap, d := b.store.AuthorizePush(tokenFromRequest(r), entryName, repo, ref, isDelete)
 	if d != nil {
 		b.deny(w, cap, d, r)
 		return
@@ -152,9 +156,7 @@ func (b *BundlePush) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// bytes, which are not even read. Any value other than "false"/"0" counts
 	// as a delete request, matching the header's long-standing trigger
 	// semantics.
-	isDelete := false
-	if v := strings.TrimSpace(r.Header.Get(bundleHeaderDelete)); v != "" && !strings.EqualFold(v, "false") && v != "0" {
-		isDelete = true
+	if isDelete {
 		if d := cap.checkDeleteGrant(entryName, ref); d != nil {
 			b.deny(w, cap, d, r)
 			return

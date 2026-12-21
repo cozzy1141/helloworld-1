@@ -737,6 +737,21 @@ func leaseLive(l ColabLease, now int64) bool {
 	return true
 }
 
+// LeaseLive reports whether a lease is part of the live registry: status
+// active/starting, unexpired, and not draining or degraded. It is the same
+// rule LiveLeasesForPoolKind uses, exported so read-side diagnostics can
+// distinguish lifecycle rows from live supply without inventing a new rule.
+func LeaseLive(l ColabLease, now int64) bool {
+	return leaseLive(l, now) && !l.Degraded && !l.Draining
+}
+
+// LeaseLivenessKnown reports whether a lease carries enough state to decide
+// liveness. A row with no status and no draining/degraded flag is unknown, not
+// dead: callers must omit the live count instead of publishing a zero.
+func LeaseLivenessKnown(l ColabLease) bool {
+	return strings.TrimSpace(l.Status) != "" || l.Draining || l.Degraded
+}
+
 // LeaseFor 返回某个 colab 后端的租约（旧入口，等价于 LeaseForKind(colab,...)）。
 func (s *ColabRuntimeState) LeaseFor(backend, runtimeID string) (ColabLease, bool) {
 	return s.LeaseForKind(LeaseKindColab, backend, runtimeID)
@@ -1634,6 +1649,34 @@ func (m *Manager) NoteRemoteSuccessFor(backend, instanceID string) {
 	}
 	_ = m.Colab.NoteSuccessFor(backend, instanceID)
 	m.Colab.reload()
+}
+
+// LoadColabLeaseRecordsFromSources returns every raw lease record from the
+// sources without collapsing historical records by backend. Observation-only
+// callers (scheduler telemetry) use it to retain dead/expired/censored rows
+// that the active runtime map intentionally drops in favor of the newest
+// usable record for a backend.
+func LoadColabLeaseRecordsFromSources(sources []LeaseSource) []ColabLease {
+	var out []ColabLease
+	for _, src := range sources {
+		if src.Path == "" {
+			continue
+		}
+		var f colabLeaseFile
+		if readJSON(src.Path, &f) != nil {
+			continue
+		}
+		for _, l := range f.Leases {
+			if l.Backend == "" {
+				continue
+			}
+			if l.Kind == "" {
+				l.Kind = src.Kind
+			}
+			out = append(out, l)
+		}
+	}
+	return out
 }
 
 // ColabLeases 返回按后端名排序的租约快照（CLI 展示用）。

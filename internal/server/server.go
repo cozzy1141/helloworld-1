@@ -74,7 +74,7 @@ type Config struct {
 	SessionMemReserveMB    int64         // 从宿主 MemAvailable 里留给其他负载的余量
 	SessionMemSafety       float64       // 估算放大系数，给启动抖动留余量
 	SessionMemWarmup       time.Duration // 会话启动后多久才纳入实测样本；<=0 用默认 30s
-	SessionMaxCeiling      int           // 动态模式绝对上限；0 用默认 256，-1 表示不设
+	SessionMaxCeiling      int           // 动态模式绝对上限；0/-1 都表示不设（0=不限，不把 256 当天花板）
 	SessionMin             int           // 动态容量下限（<=0 用默认 1）
 	SessionCapacityRefresh time.Duration // 内存采样 TTL
 
@@ -283,6 +283,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/exec", s.auth(s.handleExec))
 	mux.HandleFunc("/v1/session", s.auth(s.handleSession))
 	mux.HandleFunc("/v1/sessions", s.auth(s.handleSessions))
+	// 执行端主动推送遥测（长连 websocket）：与 exec/fs 同一套 HMAC 保护。
+	mux.HandleFunc("/v1/executor/telemetry", s.auth(s.handleExecutorTelemetry))
 	mux.HandleFunc("/v1/sessions/kill", s.auth(s.handleSessionKill))
 	mux.HandleFunc("/v1/fs/put", s.auth(s.handleFSPut))
 	mux.HandleFunc("/v1/fs/get", s.auth(s.handleFSGet))

@@ -247,6 +247,10 @@ type RoutingPolicy struct {
 	// AffinityWaitS 是排队等待上限秒数，FailoverOnDrop=false 时生效；
 	// 0 表示用 Affinity.WaitS 的现有默认值。
 	AffinityWaitS int `json:"affinity_wait_s"`
+	// Dynamic 打开动态执行端路由（默认 false，行为与旧逻辑逐字一致）：
+	// Order/Priority 只作打分权重，候选集来自当前真实接入的执行端。
+	// 环境变量 BRIDGE_ROUTING_DYNAMIC=1/0 可显式覆盖（灰度/逃生）。
+	Dynamic *bool `json:"dynamic,omitempty"`
 }
 
 // IsBalance 报告是否为负载均衡模式。
@@ -270,6 +274,61 @@ func (r RoutingPolicy) OrderIndex(name string) int {
 		}
 	}
 	return -1
+}
+
+// DynamicPolicy 是动态资源调度期0配置骨架：只描述容量与实测熔断参数，
+// 不参与 Decide/Admission。Capacity=0 表示不限；超限值一律由运维显式配置，
+// 不从主观估计写死。Breaker 按实测窗口样本/失败比例/冷却配置。
+type DynamicPolicy struct {
+	Capacity int           `json:"capacity"`
+	Breaker  BreakerPolicy `json:"breaker"`
+}
+
+// BreakerPolicy 是实测熔断配置骨架（enabled 默认 true）。
+type BreakerPolicy struct {
+	Enabled      *bool   `json:"enabled"`
+	WindowS      int     `json:"window_s"`
+	MinSamples   int     `json:"min_samples"`
+	FailureRatio float64 `json:"failure_ratio"`
+	CooldownS    int     `json:"cooldown_s"`
+}
+
+// IsEnabled 默认开启熔断（仅在后续阶段消费，期0不改变行为）。
+func (b BreakerPolicy) IsEnabled() bool { return b.Enabled == nil || *b.Enabled }
+
+func defaultDynamicPolicy() DynamicPolicy {
+	return DynamicPolicy{
+		Capacity: 0,
+		Breaker: BreakerPolicy{
+			Enabled:      boolPtr(true),
+			WindowS:      300,
+			MinSamples:   10,
+			FailureRatio: 0.5,
+			CooldownS:    300,
+		},
+	}
+}
+
+func (d *DynamicPolicy) normalize() {
+	def := defaultDynamicPolicy()
+	if d.Capacity < 0 {
+		d.Capacity = 0
+	}
+	if d.Breaker.Enabled == nil {
+		d.Breaker.Enabled = boolPtr(true)
+	}
+	if d.Breaker.WindowS <= 0 {
+		d.Breaker.WindowS = def.Breaker.WindowS
+	}
+	if d.Breaker.MinSamples <= 0 {
+		d.Breaker.MinSamples = def.Breaker.MinSamples
+	}
+	if d.Breaker.FailureRatio <= 0 || d.Breaker.FailureRatio > 1 {
+		d.Breaker.FailureRatio = def.Breaker.FailureRatio
+	}
+	if d.Breaker.CooldownS <= 0 {
+		d.Breaker.CooldownS = def.Breaker.CooldownS
+	}
 }
 
 // Policy 是 sched.json 的全部内容。
@@ -298,6 +357,9 @@ type Policy struct {
 	// MemProfile 是 MEM-1 内存画像可配覆盖段（agent 类 × lane 类 p90）。
 	// nil 时完全用代码常量播种值（memprofile.go），不改变既有行为。
 	MemProfile *MemProfilePolicy `json:"mem_profile,omitempty"`
+	// Dynamic 是动态调度期0配置骨架；缺省/旧配置按默认值补齐，
+	// capacity=0 不限，breaker 只记录配置不改变选路/准入。
+	Dynamic *DynamicPolicy `json:"dynamic,omitempty"`
 }
 
 // FloorPolicy 是「服务容量地板」的计数口径。
@@ -576,6 +638,9 @@ func (p *Policy) normalize() {
 	if p.Plateau != nil {
 		p.Plateau.normalize()
 	}
+	if p.Dynamic != nil {
+		p.Dynamic.normalize()
+	}
 	if p.Reap.Enabled == nil {
 		p.Reap.Enabled = boolPtr(true)
 	}
@@ -734,6 +799,18 @@ func (p Policy) plateau() PlateauPolicy {
 
 // PlateauPolicy 返回生效的平台期策略（给 shim/status 用）。
 func (p Policy) PlateauPolicy() PlateauPolicy { return p.plateau() }
+
+// EffectiveDynamic 返回生效的动态调度期0策略：未配置时返回默认值
+// （capacity=0 不限 + 实测熔断默认参数），不写回 Policy.Dynamic，保证
+// 默认 sched.json 序列化仍不出现 dynamic 段。
+func (p Policy) EffectiveDynamic() DynamicPolicy {
+	d := defaultDynamicPolicy()
+	if p.Dynamic != nil {
+		d = *p.Dynamic
+		d.normalize()
+	}
+	return d
+}
 
 // Class 把 codeg/bridge 里各种 agent 名字归一化成策略键。
 func Class(agent string) string {

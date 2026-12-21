@@ -593,6 +593,8 @@ type TickResult struct {
 
 	Paused            bool `json:"paused,omitempty"`
 	SlotLimit         int  `json:"slot_limit,omitempty"`
+	SlotWatermark     int  `json:"slot_watermark,omitempty"`
+	SlotWatermarkLow  bool `json:"slot_watermark_low,omitempty"`
 	ActiveSlots       int  `json:"active_slots,omitempty"`
 	RefillTriggered   bool `json:"refill_triggered,omitempty"`
 	RefillRateLimited bool `json:"refill_rate_limited,omitempty"`
@@ -747,6 +749,13 @@ func (e *Engine) tick(ctx context.Context, requireTrigger bool) (TickResult, err
 	}
 	limit := policy.Effective()
 	res.SlotLimit = limit
+	if wm := policy.Watermark(); wm > 0 {
+		res.SlotWatermark = wm
+		res.SlotWatermarkLow = limit < wm
+		if _, err := e.Store.NoteSlotWatermark(ctx, limit, wm); err != nil {
+			res.Errors = append(res.Errors, err.Error())
+		}
+	}
 	decision, err := e.Store.ClaimRefillTrigger(ctx, e.now(), e.refillRate())
 	if err != nil {
 		return res, err
@@ -874,7 +883,7 @@ func (e *Engine) tick(ctx context.Context, requireTrigger bool) (TickResult, err
 		token := randomToken()
 		claimRes, claimErr := dispatch.Claim(ledger, dispatch.ClaimRequest{
 			DispatchID: t.DispatchID, ClaimToken: token, Agent: t.AgentType,
-			WorkingDir: t.WorkingDir, Backend: slot.Backend,
+			WorkingDir: t.WorkingDir, Backend: slot.Backend, LaneID: t.LaneID,
 			PromptSHA256: promptHash(t.Prompt), Trace: "laneq:" + t.TicketID,
 			PID: os.Getpid(),
 		})

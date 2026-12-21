@@ -150,7 +150,7 @@ main:
             ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
             echo "[$(ts)] stage=windows-main-build begin"
             SHORT7=$(printf '%s' "$CNB_COMMIT_SHORT" | cut -c1-7)
-            VERSION="$SHORT7" ARCHES="amd64" bash scripts/build-windows.sh
+            COMMIT="${CNB_COMMIT:-$(git rev-parse HEAD)}" VERSION="$SHORT7" ARCHES="amd64" bash scripts/build-windows.sh
             ( cd dist/windows && sha256sum -c SHA256SUMS )
             GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet ./...
             echo "[$(ts)] stage=windows-main-build end status=OK"
@@ -256,11 +256,13 @@ main:
         cancel-in-wait: true
       stages:
         - name: build + executorlink test
-          timeout: 30m
+          timeout: 45m
           script: |
             set -eu
             go version
-            go build ./...
+            # 整树合并门：go build ./... + go vet ./...（单真相源 scripts/merge-gate.sh）。
+            # 只拦 build/vet 红；风格/lint/覆盖率不拦，不跑全量 test。
+            bash scripts/merge-gate.sh
             go test ./internal/executorlink/...
 
 
@@ -363,7 +365,7 @@ main:
           script: |
             set -eu
             VERSION=$(printf '%s' "$CNB_BRANCH" | sed 's/^windows-v//; s/^v//')
-            VERSION="$VERSION" ARCHES="amd64" bash scripts/build-windows.sh
+            COMMIT="${CNB_COMMIT:-$(git rev-parse HEAD)}" VERSION="$VERSION" ARCHES="amd64" bash scripts/build-windows.sh
             ( cd dist/windows && sha256sum -c SHA256SUMS )
             GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet ./...
         - name: sync windows assets to public bridge-release (tag)
@@ -407,7 +409,7 @@ main:
           script: |
             set -eu
             VERSION=$(printf '%s' "$CNB_BRANCH" | sed 's/^windows-v//; s/^v//')
-            VERSION="$VERSION" ARCHES="amd64" bash scripts/build-windows.sh
+            COMMIT="${CNB_COMMIT:-$(git rev-parse HEAD)}" VERSION="$VERSION" ARCHES="amd64" bash scripts/build-windows.sh
             ( cd dist/windows && sha256sum -c SHA256SUMS )
             GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet ./...
         - name: sync windows assets to public bridge-release (tag)
@@ -531,7 +533,7 @@ $:
           script: |
             set -eu
             SHORT7=$(printf '%s' "$CNB_COMMIT_SHORT" | cut -c1-7)
-            VERSION="$SHORT7" ARCHES="amd64" bash scripts/build-windows.sh
+            COMMIT="${CNB_COMMIT:-$(git rev-parse HEAD)}" VERSION="$SHORT7" ARCHES="amd64" bash scripts/build-windows.sh
             ( cd dist/windows && sha256sum -c SHA256SUMS )
             GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet ./...
         - name: upload windows exe to CNB OCI artifacts (internal, no release)
@@ -561,7 +563,7 @@ $:
           script: |
             set -eu
             SHORT7=$(printf '%s' "$CNB_COMMIT_SHORT" | cut -c1-7)
-            VERSION="$SHORT7" ARCHES="amd64" bash scripts/build-windows.sh
+            COMMIT="${CNB_COMMIT:-$(git rev-parse HEAD)}" VERSION="$SHORT7" ARCHES="amd64" bash scripts/build-windows.sh
             ( cd dist/windows && sha256sum -c SHA256SUMS )
             GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet ./...
         - name: upload windows exe to CNB OCI artifacts (internal, no release)

@@ -53,6 +53,27 @@ func sanitizeText(v string, limit int) (string, bool) {
 // The lane directory is created if needed (0700); lane_id/external_id are
 // validated and symlink escapes are rejected, matching lane_notify's rules.
 func NotifyBlocked(root, laneID, externalID, summary, trace, branch, commit string) (NotifyEvent, error) {
+	return notifyEvent(root, laneID, externalID, "blocked", "SILENT-LENGTH-END-TURN-BLOCKED", summary, trace, branch, commit)
+}
+
+// NotifyLifecycle writes one typed lane lifecycle event using the same atomic,
+// locked, symlink-safe path as NotifyBlocked. kind is one of
+// start|milestone|done|blocked; marker is an optional short label.
+func NotifyLifecycle(root, laneID, externalID, kind, marker, summary, trace, branch, commit string) (NotifyEvent, error) {
+	kind = strings.TrimSpace(kind)
+	switch kind {
+	case "start", "milestone", "done", "blocked":
+	default:
+		return NotifyEvent{}, fmt.Errorf("invalid kind %q", kind)
+	}
+	marker, _ = sanitizeText(marker, 200)
+	if marker == "" {
+		marker = strings.ToUpper(kind)
+	}
+	return notifyEvent(root, laneID, externalID, kind, marker, summary, trace, branch, commit)
+}
+
+func notifyEvent(root, laneID, externalID, kind, marker, summary, trace, branch, commit string) (NotifyEvent, error) {
 	laneID = strings.TrimSpace(laneID)
 	if !laneIDRe.MatchString(laneID) {
 		return NotifyEvent{}, fmt.Errorf("invalid lane_id %q", laneID)
@@ -121,15 +142,14 @@ func NotifyBlocked(root, laneID, externalID, summary, trace, branch, commit stri
 	ts := now.Format("2006-01-02T15:04:05Z")
 	tsCompact := now.Format("20060102T150405Z")
 	sum, trunc := sanitizeText(summary, 4000)
-	marker, _ := sanitizeText("SILENT-LENGTH-END-TURN-BLOCKED", 200)
 	host, _ := os.Hostname()
 	ev := NotifyEvent{
-		V: 1, LaneID: laneID, ExternalID: externalID, Seq: seq, Kind: "blocked",
+		V: 1, LaneID: laneID, ExternalID: externalID, Seq: seq, Kind: kind,
 		Marker: marker, Summary: sum, SummaryTruncated: trunc,
 		Trace: trace, Branch: branch, Commit: commit,
 		TS: ts, TSCompact: tsCompact, Host: host,
 	}
-	path := filepath.Join(laneDir, fmt.Sprintf("%d-blocked-%s.json", seq, tsCompact))
+	path := filepath.Join(laneDir, fmt.Sprintf("%d-%s-%s.json", seq, kind, tsCompact))
 	ev.Path = path
 	data, err := json.Marshal(ev)
 	if err != nil {

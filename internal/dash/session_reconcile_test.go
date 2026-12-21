@@ -126,6 +126,9 @@ func TestScanTranscriptSessionsRulesDedupeAndPools(t *testing.T) {
 	if missing.Known || missing.Status != DataSourceStatusNoData || missing.AgeS != nil {
 		t.Fatalf("缺失目录应为 no_data 且无伪年龄: %+v", missing)
 	}
+	if missing.LiveByPool != nil {
+		t.Fatalf("缺失目录不得发布 live_by_pool 的 0（会被误读成观测到 0）: %+v", missing.LiveByPool)
+	}
 }
 
 func TestMergeTranscriptsWithRegistryDedupesAndKeepsStaleExcluded(t *testing.T) {
@@ -618,5 +621,85 @@ func TestRefreshRegistryPoolAttributionFromConfiguredBackends(t *testing.T) {
 		if p := overviewPoolByName(t, snap.Overview, pool); p.Sessions != want {
 			t.Fatalf("overview 池 %s sessions=%d 期望 %d", pool, p.Sessions, want)
 		}
+	}
+}
+
+// 聚合 age 必须反映最旧的有数源；不能用 now 伪造成 0，也不能让新鲜源
+// 掩盖过期源。任一有数源年龄未知时整体年龄未知（省略）。
+func TestSessionReconciliationAggregateAgeUsesOldestSource(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	ptr := func(v int64) *int64 { return &v }
+	reg := &SessionRegistry{
+		Known: true, Live: 1, EventLive: 1,
+		LiveByPool: map[string]int64{OverviewPoolColab: 1},
+		UpdatedAt:  now.Unix() - 10, AgeS: ptr(10),
+	}
+	relay := &RelayState{
+		Reported: true, Updated: now.Unix() - 120, Stale: true,
+		Groups: []RelayGroup{{ID: "18881", Agents: 1}},
+	}
+	codeg := &CodegConnections{
+		Known: true, Status: DataSourceStatusOK, Count: ptr(1),
+		UpdatedAt: now.Unix() - 5, AgeS: ptr(5),
+	}
+	rc := buildSessionReconciliation(reg, "", relay, codeg, now.Unix())
+	if rc.AgeS == nil || *rc.AgeS != 120 {
+		t.Fatalf("聚合 age 应取最旧源 120s，得到 %+v", rc.AgeS)
+	}
+
+	// 有数但年龄未知的源不能被当作新鲜。
+	codeg.AgeS = nil
+	rc = buildSessionReconciliation(reg, "", relay, codeg, now.Unix())
+	if rc.AgeS != nil {
+		t.Fatalf("任一有数源年龄未知时聚合年龄必须未知，得到 %d", *rc.AgeS)
+	}
+
+	// 没有任何数字（全部缺源）时不得输出 0 岁。
+	rc = buildSessionReconciliation(nil, "", nil, nil, now.Unix())
+	if rc.AgeS != nil {
+		t.Fatalf("无任何数字时聚合年龄必须省略，得到 %d", *rc.AgeS)
+	}
+}
+func TestSessionReconciliationRelayByPool(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	relay := &RelayState{
+		Reported: true, Updated: now.Unix() - 2,
+		Groups: []RelayGroup{
+			{ID: "18881", Agents: 2, Members: []string{"colab-a", "colab-b"}},
+			{ID: "18882", Agents: 2, Members: []string{"kaggle-a", "ms-cn-a"}},
+			{ID: "18883", Agents: 0, Members: []string{"ms-ai-a"}},
+			{ID: "18884", Agents: 3, Members: []string{"colab-c", "mystery-x"}},
+			{ID: "18885", Agents: 1, Members: []string{"local-a"}},
+		},
+	}
+	rc := buildSessionReconciliation(nil, "", relay, nil, now.Unix())
+	src := reconcileSourceByKey(rc.Sources, "relay_agents")
+	if src.Status != DataSourceStatusOK || src.Count == nil || *src.Count != 8 {
+		t.Fatalf("relay source=%+v want ok count=8", src)
+	}
+	if src.ByPool == nil {
+		t.Fatal("relay source must carry by_pool")
+	}
+	if got := src.ByPool["colab"]; got != 2 {
+		t.Fatalf("colab by_pool=%d want 2 (%v)", got, src.ByPool)
+	}
+	if _, ok := src.ByPool["kaggle"]; ok {
+		t.Fatalf("mixed group must not be attributed to kaggle: %v", src.ByPool)
+	}
+	if got, ok := src.ByPool["modelscope"]; !ok || got != 0 {
+		t.Fatalf("observed zero modelscope must be present as 0, got %v", src.ByPool)
+	}
+	if got := src.ByPool[OverviewPoolLocal]; got != 1 {
+		t.Fatalf("local by_pool=%d want 1 (%v)", got, src.ByPool)
+	}
+	if !strings.Contains(src.Detail, "unattributed=5") {
+		t.Fatalf("detail must expose unattributed agents (cross-pool and unknown members): %q", src.Detail)
+	}
+
+	// No relay groups -> no per-pool map at all; missing is not zero.
+	rc = buildSessionReconciliation(nil, "", nil, nil, now.Unix())
+	src = reconcileSourceByKey(rc.Sources, "relay_agents")
+	if src.ByPool != nil || src.Count != nil || src.Status != DataSourceStatusNoData {
+		t.Fatalf("missing relay must stay no_data/nil: %+v", src)
 	}
 }

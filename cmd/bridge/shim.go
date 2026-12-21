@@ -1363,8 +1363,12 @@ func pinCandidates(rt *router.Router, ctx context.Context, name string, logf *lo
 	deadline := time.Now().Add(wait)
 	for {
 		rt.Invalidate(name)
+		// 只探钉住的后端：Candidates/QueuedCandidates 内部会对 eligible 全集
+		// 发探活，过滤放在返回之后等于让每一次等待都顺带打所有后端
+		// （失败后端每次 3 次重试、每秒一轮 = 探活风暴）。
+		req := router.Request{NeedSession: true, Only: []string{name}}
 		var out []client.Backend
-		for _, b := range append(rt.Candidates(ctx, true), rt.QueuedCandidates(ctx, true)...) {
+		for _, b := range append(rt.CandidatesFor(ctx, req), rt.QueuedCandidatesFor(ctx, req)...) {
 			if b.Name == name {
 				out = append(out, b)
 			}

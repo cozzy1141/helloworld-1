@@ -397,7 +397,8 @@ func (c *Client) CollectDash(ctx context.Context, in bridgedb.DashSnapshot) (bri
 			in.ComponentsPresent == (out.Components != nil) &&
 			in.LeasesPresent == (out.Leases != nil) &&
 			in.SessionsPresent == (out.Sessions != nil) &&
-			in.EventsPresent == (out.Events != nil)
+			in.EventsPresent == (out.Events != nil) &&
+			in.TelemetryPresent == (out.Telemetry != nil)
 		if !consistent {
 			err = errors.New("state owner: invalid dash collect acknowledgement")
 		}

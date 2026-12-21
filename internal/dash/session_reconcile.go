@@ -321,15 +321,17 @@ func transcriptPoolForID(poolByID map[string]string, rawID string) string {
 // 尾部不是 turn_end；另按本任务口径排除仅 usage_update 的尾部。
 func scanTranscriptSessions(dir string, now time.Time, staleAfter time.Duration, poolByID map[string]string, staleIDs ...map[string]bool) *SessionTranscripts {
 	out := &SessionTranscripts{
-		Status:     DataSourceStatusNoData,
-		Path:       dir,
-		LiveByPool: map[string]int64{},
-		poolIDs:    map[string]string{},
-		UpdatedAt:  now.Unix(),
-		Scope:      "codeg acp-transcripts 磁盘转录（.jsonl；按会话 UUID/文件名去重；mtime 新鲜且尾部非 turn_end/仅 usage_update；.jsonl.gz 归档永不计数）",
+		Status:    DataSourceStatusNoData,
+		Path:      dir,
+		poolIDs:   map[string]string{},
+		UpdatedAt: now.Unix(),
+		Scope:     "codeg acp-transcripts 磁盘转录（.jsonl；按会话 UUID/文件名去重；mtime 新鲜且尾部非 turn_end/仅 usage_update；.jsonl.gz 归档永不计数）",
 	}
+	// 只在扫描成功（Known）时发布逐池数字：目录缺失/不可读时带 0 的
+	// live_by_pool 会被误读成“观测到 0 个会话”。已知为空才是可信的 0。
+	byPool := map[string]int64{}
 	for _, pool := range overviewPoolOrder {
-		out.LiveByPool[pool] = 0
+		byPool[pool] = 0
 	}
 	if strings.TrimSpace(dir) == "" {
 		out.Detail = "未配置转录目录（CODEG_ACP_TRANSCRIPTS）"
@@ -419,7 +421,7 @@ func scanTranscriptSessions(dir string, now time.Time, staleAfter time.Duration,
 		seen[key] = true
 		out.Live++
 		pool := transcriptPoolForID(poolByID, rawID)
-		out.LiveByPool[pool]++
+		byPool[pool]++
 		out.poolIDs[key] = pool
 		out.LiveIDs = append(out.LiveIDs, rawID)
 		return nil
@@ -429,15 +431,14 @@ func scanTranscriptSessions(dir string, now time.Time, staleAfter time.Duration,
 		out.Known = false
 		out.Error = err.Error()
 		out.Live = 0
-		for _, pool := range overviewPoolOrder {
-			out.LiveByPool[pool] = 0
-		}
+		out.LiveByPool = nil
 		out.LiveIDs = nil
 		out.poolIDs = map[string]string{}
 		return out
 	}
 	out.Status = DataSourceStatusOK
 	out.Known = true
+	out.LiveByPool = byPool
 	if maxMtime > 0 {
 		out.UpdatedAt = maxMtime
 		out.AgeS = dataSourceAge(now.Unix(), maxMtime)
@@ -671,6 +672,62 @@ func buildCheck(key string, left, right ReconcileSource, kind string) ReconcileC
 	return c
 }
 
+// relayPoolKey maps an executor/backend name to one of the three leased-runtime
+// pools. Names that do not identify a pool stay empty: they are reported as
+// unattributed, never folded into a synthetic pool.
+func relayPoolKey(backend string) string {
+	if pool := leasePoolKind(sourceForBackend(backend)); pool != "" {
+		return pool
+	}
+	b := strings.ToLower(strings.TrimSpace(backend))
+	switch {
+	case strings.HasPrefix(b, "local"), strings.HasPrefix(b, "resident"):
+		return OverviewPoolLocal
+	}
+	return ""
+}
+
+// relayAgentsByPool attributes each relay group's live agent count only when
+// the group's configured members all belong to one pool. A group spanning
+// pools (or with unknown members) is unattributed: splitting its aggregate
+// count would be a guess. Observed zeros are kept as map entries; a pool with
+// no observed group is absent, not zero.
+func relayAgentsByPool(groups []RelayGroup) (byPool map[string]int64, unattributed int64) {
+	for _, g := range groups {
+		pools := map[string]bool{}
+		seen := map[string]bool{}
+		unknown := false
+		for _, names := range [][]string{g.Members, g.Backends} {
+			for _, name := range names {
+				name = strings.TrimSpace(name)
+				if name == "" || seen[name] {
+					continue
+				}
+				seen[name] = true
+				if pool := relayPoolKey(name); pool != "" {
+					pools[pool] = true
+				} else {
+					unknown = true
+				}
+			}
+		}
+		switch {
+		case len(pools) == 1 && !unknown:
+			for pool := range pools {
+				if byPool == nil {
+					byPool = map[string]int64{}
+				}
+				byPool[pool] += int64(g.Agents)
+			}
+		default:
+			if g.Agents > 0 {
+				unattributed += int64(g.Agents)
+			}
+		}
+	}
+	return byPool, unattributed
+}
+
 // buildSessionReconciliation compares independent observations. Count equality
 // between the registry and Codeg is a diagnostic, not an identity match. Relay
 // counts registrations, not sessions, so comparisons with Relay are presence-only.
@@ -680,9 +737,6 @@ func buildSessionReconciliation(reg *SessionRegistry, registryErr string, relay 
 		UpdatedAt: now,
 		Sources:   make([]ReconcileSource, 0, 3),
 		Checks:    make([]ReconcileCheck, 0, 3),
-	}
-	if now > 0 {
-		rc.AgeS = dataSourceAge(now, now)
 	}
 	registry := ReconcileSource{
 		Key:    "session_registry",
@@ -717,7 +771,7 @@ func buildSessionReconciliation(reg *SessionRegistry, registryErr string, relay 
 		Label:  labelForReconcileKey("relay_agents"),
 		Status: DataSourceStatusNoData,
 		Unit:   "relay agents",
-		Scope:  "relay-status.json groups[].agents（执行端注册口径，非会话槽；只做存在性对账，不相加）",
+		Scope:  "relay-status.json groups[].agents（执行端注册口径，非会话槽；只做存在性对账，不相加）；by_pool 仅按组成员归属，跨池组不拆",
 	}
 	if relay != nil {
 		if relay.Error != "" {
@@ -733,6 +787,8 @@ func buildSessionReconciliation(reg *SessionRegistry, registryErr string, relay 
 			}
 			relaySrc.Status = DataSourceStatusOK
 			relaySrc.Count = ptrInt64(total)
+			byPool, unattributed := relayAgentsByPool(relay.Groups)
+			relaySrc.ByPool = byPool
 			relaySrc.UpdatedAt = relay.Updated
 			if now > 0 && relay.Updated > 0 {
 				relaySrc.AgeS = dataSourceAge(now, relay.Updated)
@@ -742,6 +798,9 @@ func buildSessionReconciliation(reg *SessionRegistry, registryErr string, relay 
 				relaySrc.Status = DataSourceStatusStale
 			}
 			relaySrc.Detail = fmt.Sprintf("groups=%d agents=%d stale=%t", len(relay.Groups), total, relay.Stale)
+			if unattributed > 0 {
+				relaySrc.Detail += fmt.Sprintf(" unattributed=%d", unattributed)
+			}
 		}
 	} else {
 		relaySrc.Detail = "未配置 relay 状态源"
@@ -827,5 +886,33 @@ func buildSessionReconciliation(reg *SessionRegistry, registryErr string, relay 
 	default:
 		rc.Summary = "计数检查通过（不代表身份一致）"
 	}
+	// 聚合年龄取有数字源里最旧（最差）的一个：新鲜源不得掩盖过期源；
+	// 任一有数源年龄未知则整体未知，不用 now 伪造 0 岁；没有数字则省略。
+	rc.AgeS = aggregateReconcileAge(rc.Sources)
 	return rc
+}
+
+// aggregateReconcileAge 汇总各源数字的新鲜度：只考虑带 count 的源，
+// 返回最大年龄（最旧）；任一有数源缺 age_s 时返回 nil（未知）。
+func aggregateReconcileAge(sources []ReconcileSource) *int64 {
+	var oldest *int64
+	haveNumber, unknown := false, false
+	for i := range sources {
+		if sources[i].Count == nil {
+			continue
+		}
+		haveNumber = true
+		if sources[i].AgeS == nil {
+			unknown = true
+			continue
+		}
+		if oldest == nil || *sources[i].AgeS > *oldest {
+			v := *sources[i].AgeS
+			oldest = &v
+		}
+	}
+	if !haveNumber || unknown {
+		return nil
+	}
+	return oldest
 }

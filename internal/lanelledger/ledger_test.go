@@ -79,6 +79,19 @@ func TestRegisterIdempotentLifecycle(t *testing.T) {
 	if _, err := l.Register(ctx, RegisterInput{LaneID: "lane-1", State: StateRunning}); err == nil {
 		t.Fatal("settled -> running must fail")
 	}
+	evs, err := l.ListLaneEvents(ctx, "lane-1", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, e := range evs {
+		if e.Kind == "illegal_transition" && e.FromState == StateSettled && e.ToState == StateRunning {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("illegal transition was not journaled: %+v", evs)
+	}
 }
 
 func writeTranscript(t *testing.T, path string, lines ...string) {

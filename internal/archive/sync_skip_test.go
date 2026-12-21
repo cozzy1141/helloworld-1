@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/stickland1101/bridge/internal/testsock"
 )
 
 func tarEntryNames(t *testing.T, data []byte) map[string]bool {
@@ -45,12 +47,7 @@ func tarEntryNames(t *testing.T, data []byte) map[string]bool {
 // must live inside the walked tree, so the tree root itself is short here.
 func shortSocketDir(t *testing.T) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "b-sock-*")
-	if err != nil {
-		return t.TempDir()
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	return dir
+	return testsock.Dir(t, "b-sock-")
 }
 
 func makeSyncSkipTree(t *testing.T) (root, locked, private string, opt Options) {

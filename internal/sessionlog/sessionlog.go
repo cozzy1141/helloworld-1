@@ -61,17 +61,26 @@ type Event struct {
 	// Trace 是控制面生成的一次调用短 id；用于把 shim 日志、执行端日志与
 	// 面板上的失败事件对上。旧版本没有该字段，读取方应容忍缺失。
 	Trace string `json:"trace,omitempty"`
+	// Identity fields join a session event to a lane. They are emitted only
+	// when the producer actually knows them; readers must never invent them
+	// for old rows (missing identity stays UNKNOWN, not a guessed lane).
+	LaneID     string `json:"lane_id,omitempty"`
+	ExternalID string `json:"external_id,omitempty"`
+	DispatchID string `json:"dispatch_id,omitempty"`
 }
 
 // Writer 追加写事件到 JSONL 文件。
 type Writer struct {
-	path  string
-	start int64
-	id    string
-	mu    sync.RWMutex
-	cwd   string
-	sid   string
-	trace string
+	path       string
+	start      int64
+	id         string
+	mu         sync.RWMutex
+	cwd        string
+	sid        string
+	trace      string
+	laneID     string
+	externalID string
+	dispatchID string
 }
 
 // DefaultPath 返回会话事件文件的默认路径（shim 与 dash 共用）。
@@ -123,7 +132,37 @@ func (w *Writer) SetTrace(id string) {
 	w.mu.Unlock()
 }
 
-// Emit 写一条事件。TS 与 MS 自动补全，ID/Cwd/SID/Trace 自动带入。
+// SetLaneID records the lane identity for subsequent events.
+func (w *Writer) SetLaneID(id string) {
+	if w == nil || id == "" {
+		return
+	}
+	w.mu.Lock()
+	w.laneID = id
+	w.mu.Unlock()
+}
+
+// SetExternalID records the codeg/ACP external id once it is known.
+func (w *Writer) SetExternalID(id string) {
+	if w == nil || id == "" {
+		return
+	}
+	w.mu.Lock()
+	w.externalID = id
+	w.mu.Unlock()
+}
+
+// SetDispatchID records the dispatch id once the prompt marker is parsed.
+func (w *Writer) SetDispatchID(id string) {
+	if w == nil || id == "" {
+		return
+	}
+	w.mu.Lock()
+	w.dispatchID = id
+	w.mu.Unlock()
+}
+
+// Emit 写一条事件。TS 与 MS 自动补全，ID/Cwd/SID/Trace/身份字段 自动带入。
 func (w *Writer) Emit(kind, backend, reason string, code int, fail bool) {
 	if w == nil || w.path == "" {
 		return
@@ -131,19 +170,23 @@ func (w *Writer) Emit(kind, backend, reason string, code int, fail bool) {
 	now := time.Now().UnixNano()
 	w.mu.RLock()
 	cwd, sid, trace := w.cwd, w.sid, w.trace
+	laneID, externalID, dispatchID := w.laneID, w.externalID, w.dispatchID
 	w.mu.RUnlock()
 	e := Event{
-		TS:      now / 1e9,
-		ID:      w.id,
-		Kind:    kind,
-		Backend: backend,
-		Cwd:     cwd,
-		Code:    code,
-		Fail:    fail,
-		Reason:  reason,
-		MS:      (now - w.start) / 1e6,
-		SID:     sid,
-		Trace:   trace,
+		TS:         now / 1e9,
+		ID:         w.id,
+		Kind:       kind,
+		Backend:    backend,
+		Cwd:        cwd,
+		Code:       code,
+		Fail:       fail,
+		Reason:     reason,
+		MS:         (now - w.start) / 1e6,
+		SID:        sid,
+		Trace:      trace,
+		LaneID:     laneID,
+		ExternalID: externalID,
+		DispatchID: dispatchID,
 	}
 	w.write(e)
 }
@@ -349,6 +392,9 @@ type Session struct {
 	FellBack   bool    `json:"fell_back"`
 	State      string  `json:"state"` // running | stale | success | failed | fallback | lost
 	SID        string  `json:"sid,omitempty"`
+	LaneID     string  `json:"lane_id,omitempty"`
+	ExternalID string  `json:"external_id,omitempty"`
+	DispatchID string  `json:"dispatch_id,omitempty"`
 	Fail       bool    `json:"fail"`
 	Reason     string  `json:"reason"`
 	Events     []Event `json:"events"`
@@ -398,6 +444,15 @@ func BuildSessionsAt(events []Event, now time.Time, alive func(id string) (bool,
 		}
 		if e.SID != "" {
 			s.SID = e.SID
+		}
+		if e.LaneID != "" {
+			s.LaneID = e.LaneID
+		}
+		if e.ExternalID != "" {
+			s.ExternalID = e.ExternalID
+		}
+		if e.DispatchID != "" {
+			s.DispatchID = e.DispatchID
 		}
 		s.Events = append(s.Events, e)
 		switch e.Kind {

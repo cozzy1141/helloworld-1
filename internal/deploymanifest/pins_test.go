@@ -301,3 +301,63 @@ func TestPinFileSchemaRejectsMalformed(t *testing.T) {
 		})
 	}
 }
+
+// The digest is the Python deploy-manifest.py::hash_path reference value for
+// this exact tree (also asserted in deploy/test_deploy_manifest.py). It pins
+// the traversal order: files in a directory before its subdirectories.
+func TestDirectoryPinHashMatchesPythonReference(t *testing.T) {
+	f := newFixture(t)
+	dir := filepath.Join(f.root, "harness-dir")
+	for rel, content := range map[string]string{
+		"a.txt":            "alpha\n",
+		"z.txt":            "zulu\n",
+		"sub/b.txt":        "bravo\n",
+		"sub/nested/c.txt": "charlie\n",
+		"another/d.txt":    "delta\n",
+		"another/e/f.txt":  "foxtrot\n",
+		"empty/.keep":      "",
+	} {
+		writeFile(t, filepath.Join(dir, filepath.FromSlash(rel)), content)
+	}
+	writeFile(t, dir+".version", "harness-v1\n")
+	const want = "b1e2b9c731bbc23d3716063110358257c7fadc59df14633c14450b08126cc2c0"
+
+	components := map[string]any{}
+	for name := range fivePieceFixture {
+		if name == "colab_harness" {
+			continue
+		}
+		components[name] = pinEntry(name, filepath.Join(f.obs, name))
+	}
+	components["colab_harness"] = map[string]any{
+		"probe": "file", "source": dir, "tag": "harness-v1", "sha256": want,
+	}
+	pinPath := filepath.Join(f.root, "pins-dir.json")
+	writePinJSON(t, pinPath, components)
+	empty := filepath.Join(f.root, "empty-observe-dir")
+	if err := os.MkdirAll(empty, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	m, err := deploymanifest.Build(deploymanifest.BuildOptions{
+		ObserveDir: empty, PinFile: pinPath, ReleaseID: "rel-dir-pin-01",
+		CreatedAt: "2026-12-19T00:00:00Z", Rollback: map[string]any{},
+	})
+	if err != nil {
+		t.Fatalf("Build directory pin: %v", err)
+	}
+	out := filepath.Join(f.root, "dir-pin-manifest.json")
+	if err := deploymanifest.WriteFile(out, m); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	r, err := deploymanifest.Precheck(out, empty, f.env())
+	if err != nil {
+		t.Fatalf("Precheck directory pin: %v", err)
+	}
+	if r.Status != deploymanifest.PASS {
+		t.Fatalf("directory pin precheck want PASS, got %s: %+v", r.Status, r.Checks)
+	}
+	c, ok := hasCheck(r, "colab_harness", deploymanifest.PASS)
+	if !ok || !strings.Contains(c.Actual, want) {
+		t.Fatalf("directory pin probe mismatch: %+v", c)
+	}
+}

@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stickland1101/bridge/internal/testsock"
 )
 
 // shortSocketDir returns a short directory for unix socket files. A socket
@@ -20,14 +22,7 @@ import (
 // else in t.TempDir().
 func shortSocketDir(t *testing.T) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "b-sock-*")
-	if err != nil {
-		// No /tmp (non-Linux dev box): fall back to the test temp dir; the
-		// socket tests skip or fail exactly as they did before.
-		return t.TempDir()
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	return dir
+	return testsock.Dir(t, "b-sock-")
 }
 
 // newDispatchHarness starts the real admin plane on a unix socket, so the tests

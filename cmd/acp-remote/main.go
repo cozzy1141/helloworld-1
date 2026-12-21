@@ -345,6 +345,9 @@ func isAutoBackend(backend string) bool {
 
 func logDispatchDecision(trace string, plan preflight.Plan) {
 	fmt.Fprintf(os.Stderr, "[acp-remote] %s\n", plan.DecisionLine(trace))
+	for _, line := range plan.DynamicLines() {
+		fmt.Fprintf(os.Stderr, "[acp-remote] %s\n", line)
+	}
 }
 
 func acpPolicy() sched.Policy {
@@ -982,6 +985,7 @@ func (r *acpRunner) noteSessionID(sid string) {
 	r.dispatchMu.Unlock()
 	if r.sesslog != nil {
 		r.sesslog.SetSID(sid)
+		r.sesslog.SetExternalID(sid)
 	}
 	if sched.Class(agent) == "pi" {
 		r.startSessionSync(sid)
@@ -1204,6 +1208,9 @@ func (r *acpRunner) checkDispatchFirstPrompt(promptText string) {
 	if markerID != "" {
 		r.dispatchID = markerID
 		r.dispatchToken = markerToken
+		if r.sesslog != nil {
+			r.sesslog.SetDispatchID(markerID)
+		}
 	}
 	hash := dispatch.PromptSHA256(promptText)
 	// 1. 收据复用（显式 dispatch_id 才有收据）。
@@ -1225,7 +1232,8 @@ func (r *acpRunner) checkDispatchFirstPrompt(promptText string) {
 	res, err := dispatch.Claim(dispatch.DefaultLedgerPath(), dispatch.ClaimRequest{
 		DispatchID: r.dispatchID, ClaimToken: r.dispatchToken,
 		Agent: r.cfg.agent, WorkingDir: r.cfg.remoteCwd, Backend: r.backend,
-		ExternalID: r.dispatchExternalID, PromptSHA256: hash, Trace: r.cfg.trace,
+		ExternalID: r.dispatchExternalID, LaneID: laneInboxLaneID(),
+		PromptSHA256: hash, Trace: r.cfg.trace,
 		WelcomeDetail: r.welcomeDetailLocked(), PID: os.Getpid(),
 	})
 	if err != nil {
@@ -2057,7 +2065,15 @@ type acpRunner struct {
 	credRepoProbeFailure  *credRepoProbeFailure
 	credRepoProbeRetries  int
 	credRepoProbeDeadline time.Time
-	repoProbeFn           credRepoProbeFunc
+	// credRepoProbeKnown remembers broker+repo bindings already verified by a
+	// real probe in this process. A migration re-issues the capability on a
+	// new lease but does not change the repository binding, so a transient
+	// probe there may degrade explicitly instead of ending the lane.
+	credRepoProbeKnown     map[string]time.Time
+	credRepoProbeEvidence  func(context.Context, string) (bool, string)
+	credRepoProbeDegraded  string
+	credRepoProbeMigration bool
+	repoProbeFn            credRepoProbeFunc
 	// attemptCancel cancels only the current session attempt (transient probe
 	// retry must not poison r.ctx for the replacement lease).
 	attemptCancelMu sync.Mutex
@@ -2257,20 +2273,33 @@ func newAcpRunner(f *acpFlags, cfg *acpConfig, mgr *sched.Manager, envPairs []st
 	}
 	tlPath := cfg.tasksPath
 	r.appendTask = func(rec tasklog.Record) {
-		if tlPath != "" {
-			_ = tasklog.Append(tlPath, rec)
+		if tlPath == "" {
+			return
 		}
+		if rec.LaneID == "" {
+			rec.LaneID = laneInboxLaneID()
+		}
+		if rec.ExternalID == "" {
+			r.dispatchMu.Lock()
+			rec.ExternalID = r.dispatchExternalID
+			r.dispatchMu.Unlock()
+		}
+		_ = tasklog.Append(tlPath, rec)
 	}
 	// 会话事件文件：acp-remote 以前不写 sessionlog，迁移/同步的可见性
 	// 全靠 stderr；写入后 dash/排障都能按 trace 对上同一条会话。
 	if cfg != nil && cfg.tasksPath != "" {
 		r.sesslog = sessionlog.NewWriter(sessionlog.DefaultPath(), sessionlog.NewSessionID(), cfg.localCwd)
 		r.sesslog.SetTrace(cfg.trace)
+		// Identity is only recorded when the launcher actually provided it.
+		// A missing BRIDGE_LANE_ID stays empty (UNKNOWN downstream), never a
+		// guessed lane.
+		r.sesslog.SetLaneID(laneInboxLaneID())
 	}
 	r.rec = tasklog.Record{
 		Phase: "start", Trace: cfg.trace, Kind: "acp", Agent: cfg.agent,
 		Cwd: cfg.remoteCwd, Adapter: filepath.Base(f.adapter), EstMB: cfg.estMB,
-		StartedAt: tasklog.NowMS(),
+		LaneID: laneInboxLaneID(), StartedAt: tasklog.NowMS(),
 	}
 	if !queueStarted.IsZero() {
 		r.rec.QueuedMS = time.Since(queueStarted).Milliseconds()
@@ -4160,7 +4189,11 @@ func parseCheckoutProbe(out string) sched.CheckoutProbe {
 }
 
 // probeCheckout 在远端工作目录上做一次只读 checkout 探测。
-func (r *acpRunner) probeCheckout(ctx context.Context, c workspaceSyncClient, dir string) sched.CheckoutProbe {
+// probeCheckoutFacts runs the read-only checkout facts probe without the
+// origin reachability check. Migration evidence only needs to know that the
+// workspace is an existing checkout bound to the same repo; it must not turn a
+// probe into another network dependency.
+func (r *acpRunner) probeCheckoutFacts(ctx context.Context, c workspaceSyncClient, dir string) sched.CheckoutProbe {
 	var out bytes.Buffer
 	pctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -4178,7 +4211,12 @@ func (r *acpRunner) probeCheckout(ctx context.Context, c workspaceSyncClient, di
 	if code != 0 {
 		return sched.CheckoutProbe{ProbeIndeterminate: true, Detail: fmt.Sprintf("探测脚本 exit=%d", code)}
 	}
-	p := parseCheckoutProbe(out.String())
+	return parseCheckoutProbe(out.String())
+}
+
+// probeCheckout 在远端工作目录上做一次只读 checkout 探测。
+func (r *acpRunner) probeCheckout(ctx context.Context, c workspaceSyncClient, dir string) sched.CheckoutProbe {
+	p := r.probeCheckoutFacts(ctx, c, dir)
 	if p.Exists && p.GitDir && p.HeadOK && strings.TrimSpace(p.Origin) != "" {
 		reachable, kind, detail := r.checkoutOriginProbe(ctx, c, dir, p.Origin)
 		p.OriginReachable = reachable

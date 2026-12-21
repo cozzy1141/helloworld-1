@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 // ErrSQLiteWriterBusy means a direct writer already owns a shared lock or
@@ -15,7 +16,20 @@ var ErrSQLiteWriterBusy = errors.New("sqlite writer ownership conflict")
 // Hold it until all SQLite connections have closed. Never unlink the lock
 // file: another process may already have the inode open. Database writers
 // must use the same canonical path (no hard-link or bind-mount aliases).
+//
+// Lock contention fails immediately. Callers that can safely wait (for
+// example a collector retrying after a short-lived writer) should use
+// SQLiteWriterTimeout instead.
 func SQLiteWriter(path string, exclusive bool) (canonical string, lock *os.File, err error) {
+	return SQLiteWriterTimeout(path, exclusive, 0)
+}
+
+// SQLiteWriterTimeout is SQLiteWriter with a bounded wait for lock
+// contention. timeout <= 0 keeps the non-blocking behavior. Expiry of a
+// timeout reports ErrSQLiteWriterBusy. flock locks are released by the kernel
+// when the last holder exits, so a retry also takes over a lock left behind by
+// a dead process; the lock file itself must never be deleted or replaced.
+func SQLiteWriterTimeout(path string, exclusive bool, timeout time.Duration) (canonical string, lock *os.File, err error) {
 	canonical, err = filepath.EvalSymlinks(path)
 	if errors.Is(err, os.ErrNotExist) {
 		// The DB may not exist yet, but the caller has created its directory.
@@ -35,12 +49,20 @@ func SQLiteWriter(path string, exclusive bool) (canonical string, lock *os.File,
 	if err != nil {
 		return "", nil, err
 	}
-	ok, err := TryLock(f, exclusive)
-	if err != nil || !ok {
-		_ = f.Close()
-		if err == nil {
+	if timeout > 0 {
+		err = LockTimeout(f, exclusive, timeout)
+		if errors.Is(err, os.ErrDeadlineExceeded) {
 			err = ErrSQLiteWriterBusy
 		}
+	} else {
+		var ok bool
+		ok, err = TryLock(f, exclusive)
+		if err == nil && !ok {
+			err = ErrSQLiteWriterBusy
+		}
+	}
+	if err != nil {
+		_ = f.Close()
 		return "", nil, fmt.Errorf("%s: %w", canonical, err)
 	}
 	return canonical, f, nil

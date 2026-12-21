@@ -2,8 +2,13 @@ package bridgedb
 
 // migration is one forward-only schema step. SQLite DDL is transactional, so a
 // failed migration leaves the database at the previous version.
+//
+// Legacy migrations set Version (1..13, frozen) and leave ID empty. New
+// migrations set ID to a tool-generated YYYYMMDDHHMMSS_slug and leave Version
+// zero; the integer compatibility high-water is allocated at apply time.
 type migration struct {
 	Version int
+	ID      string
 	Name    string
 	SQL     string
 }
@@ -871,6 +876,18 @@ CREATE INDEX idx_lane_evaluations_failure ON lane_evaluations(failure_class, eva
 `
 
 const laneAuthoritySchemaVersion = 8
+const supplyWatermarkSchemaVersion = 9
+
+// laneEventsSchemaVersion adds the lane event journal. Renumbered from V11 to
+// V13 during the merge with beta: V11 is executor heartbeat state and V12 is
+// the dynconc shadow controller, so this additive migration takes the next
+// free version instead of colliding with either.
+const laneEventsSchemaVersion = 13
+
+// executorHeartbeatSchemaVersion adds the executor heartbeat state table.
+// Renumbered from V9 to V11 during the merge-fi batch: V9 is the supply
+// watermark ledger and V10 is scheduler phase-0 telemetry.
+const executorHeartbeatSchemaVersion = 11
 
 // schemaV8 adds lane provenance after beta's source_observations migration.
 // Renumbered from V5 to V8 during batch-E integration: V5 is deploy canary
@@ -882,6 +899,243 @@ ALTER TABLE lane_queue ADD COLUMN authority TEXT NOT NULL DEFAULT 'unclassified'
 	CHECK (authority IN ('unclassified','native','legacy_mirror'));
 `
 
+// schemaV9 is the supply-watermark ledger. pool_watermark is one row per pool
+// per collection round; the primary watermark is relay_agents (the
+// registered/spawnable executor count), while provider_active is recorded only
+// for the diagnostic difference. supply_alerts keeps open/closed alert history
+// with a partial unique index so a rule+object can never have two open rows.
+const schemaV9 = `
+CREATE TABLE pool_watermark (
+	sample_id INTEGER PRIMARY KEY AUTOINCREMENT,
+	observed_at_ms INTEGER NOT NULL,
+	pool TEXT NOT NULL,
+	relay_agents INTEGER NOT NULL DEFAULT 0,
+	relay_observed INTEGER NOT NULL DEFAULT 0,
+	provider_active INTEGER NOT NULL DEFAULT 0,
+	provider_observed INTEGER NOT NULL DEFAULT 0,
+	active_minus_agents INTEGER NOT NULL DEFAULT 0,
+	cooldown_until_max INTEGER NOT NULL DEFAULT 0,
+	successor_state TEXT,
+	telemetry_bytes INTEGER NOT NULL DEFAULT 0,
+	telemetry_observed INTEGER NOT NULL DEFAULT 0,
+	df_free_bytes INTEGER NOT NULL DEFAULT 0,
+	df_observed INTEGER NOT NULL DEFAULT 0,
+	UNIQUE(pool, observed_at_ms),
+	CHECK (length(pool) BETWEEN 1 AND 32),
+	CHECK (relay_agents >= 0),
+	CHECK (provider_active >= 0)
+);
+CREATE INDEX idx_pool_watermark_time ON pool_watermark(observed_at_ms DESC);
+CREATE INDEX idx_pool_watermark_pool_time ON pool_watermark(pool, observed_at_ms DESC);
+
+CREATE TABLE supply_alerts (
+	alert_id TEXT PRIMARY KEY,
+	dedupe_key TEXT NOT NULL,
+	rule TEXT NOT NULL,
+	object TEXT NOT NULL,
+	state TEXT NOT NULL CHECK (state IN ('open','closed')),
+	severity TEXT NOT NULL DEFAULT 'warn' CHECK (severity IN ('info','warn','critical')),
+	opened_at_ms INTEGER NOT NULL,
+	last_seen_at_ms INTEGER NOT NULL,
+	closed_at_ms INTEGER NOT NULL DEFAULT 0,
+	observed_value REAL NOT NULL DEFAULT 0,
+	threshold_value REAL NOT NULL DEFAULT 0,
+	summary TEXT NOT NULL DEFAULT '',
+	updated_at_ms INTEGER NOT NULL,
+	CHECK (length(dedupe_key) BETWEEN 1 AND 256),
+	CHECK (length(summary) <= 2048)
+);
+CREATE UNIQUE INDEX idx_supply_alerts_open_dedupe ON supply_alerts(dedupe_key) WHERE state='open';
+CREATE INDEX idx_supply_alerts_state ON supply_alerts(state, last_seen_at_ms);
+CREATE INDEX idx_supply_alerts_rule ON supply_alerts(rule, object, opened_at_ms);
+`
+
+// schemaV10 is the scheduler phase-0 telemetry ledger: lease lifecycle
+// (alive/dead, censoring reasons) and end-to-end replenish observations
+// (drain/death trigger to replacement ready, including right-censored rows).
+// Additive only; legacy leases/lease_transitions stay unchanged.
+const schedTelemetrySchemaVersion = 10
+const schemaV10 = `
+CREATE TABLE sched_lease_lifecycle (
+	lease_id TEXT PRIMARY KEY,
+	kind TEXT NOT NULL CHECK (kind IN ('colab','kaggle','modelscope','leased','resident')),
+	source TEXT NOT NULL CHECK (source IN ('bridge','colab-lab','kaggle','modelscope','external')),
+	backend TEXT NOT NULL DEFAULT '',
+	role TEXT NOT NULL DEFAULT '',
+	state TEXT NOT NULL DEFAULT '',
+	life_state TEXT NOT NULL CHECK (life_state IN ('alive','dead')),
+	born_at_ms INTEGER NOT NULL CHECK (born_at_ms > 0),
+	first_seen_at_ms INTEGER NOT NULL CHECK (first_seen_at_ms > 0),
+	last_seen_at_ms INTEGER NOT NULL CHECK (last_seen_at_ms > 0),
+	died_at_ms INTEGER NOT NULL DEFAULT 0,
+	death_reason TEXT NOT NULL DEFAULT '',
+	censored INTEGER NOT NULL CHECK (censored IN (0,1)),
+	censor_reason TEXT NOT NULL DEFAULT '',
+	generation INTEGER NOT NULL DEFAULT 0,
+	CHECK (length(lease_id) BETWEEN 1 AND 256),
+	CHECK (length(backend) <= 256),
+	CHECK (length(role) <= 64),
+	CHECK (length(state) <= 64),
+	CHECK (length(death_reason) <= 1024),
+	CHECK (length(censor_reason) <= 1024),
+	CHECK (died_at_ms >= 0),
+	CHECK (life_state <> 'alive' OR (died_at_ms = 0 AND censored = 1 AND length(censor_reason) > 0)),
+	CHECK (life_state <> 'dead' OR (died_at_ms > 0 AND censored = 0))
+);
+CREATE INDEX idx_sched_lease_lifecycle_state ON sched_lease_lifecycle(life_state, last_seen_at_ms DESC);
+CREATE INDEX idx_sched_lease_lifecycle_kind ON sched_lease_lifecycle(kind, backend, lease_id);
+
+CREATE TABLE sched_replenish_observations (
+	observation_key TEXT PRIMARY KEY,
+	kind TEXT NOT NULL CHECK (kind IN ('colab','kaggle','modelscope','leased','resident')),
+	source TEXT NOT NULL CHECK (source IN ('bridge','colab-lab','kaggle','modelscope','external')),
+	lease_id TEXT NOT NULL DEFAULT '',
+	trigger_kind TEXT NOT NULL CHECK (trigger_kind IN ('drain','death')),
+	trigger_at_ms INTEGER NOT NULL CHECK (trigger_at_ms > 0),
+	ready_at_ms INTEGER NOT NULL DEFAULT 0,
+	duration_ms INTEGER CHECK (duration_ms IS NULL OR duration_ms >= 0),
+	status TEXT NOT NULL CHECK (status IN ('completed','in_progress','censored')),
+	censor_reason TEXT NOT NULL DEFAULT '',
+	replacement_lease_id TEXT NOT NULL DEFAULT '',
+	first_seen_at_ms INTEGER NOT NULL CHECK (first_seen_at_ms > 0),
+	last_seen_at_ms INTEGER NOT NULL CHECK (last_seen_at_ms > 0),
+	updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms > 0),
+	CHECK (length(observation_key) BETWEEN 1 AND 256),
+	CHECK (length(lease_id) <= 256),
+	CHECK (length(replacement_lease_id) <= 256),
+	CHECK (length(censor_reason) <= 1024),
+	CHECK (ready_at_ms >= 0),
+	CHECK (status <> 'completed' OR (ready_at_ms > 0 AND duration_ms IS NOT NULL AND duration_ms >= 0)),
+	CHECK (status = 'completed' OR duration_ms IS NULL)
+);
+CREATE INDEX idx_sched_replenish_status ON sched_replenish_observations(status, updated_at_ms DESC);
+CREATE INDEX idx_sched_replenish_trigger ON sched_replenish_observations(trigger_kind, kind, trigger_at_ms DESC);
+`
+
+// schemaV11 persists the executor heartbeat state machine (phase 1 shadow).
+// One row per executor is the single writer's current-state projection:
+// nullable resource columns keep "unknown" distinct from a measured zero, and
+// the state/reason/healthy-since columns carry the hysteresis record so a
+// restarted consumer can resume instead of reviving a dead executor on one
+// frame. History is deliberately not stored here: frames are high-frequency
+// and the shadow phase only needs the current verdict plus timestamps.
+const schemaV11 = `
+CREATE TABLE IF NOT EXISTS executor_heartbeat_state (
+	executor TEXT PRIMARY KEY,
+	state TEXT NOT NULL CHECK (state IN ('UNKNOWN','HEALTHY','SUSPECT','DEAD')),
+	reason TEXT NOT NULL DEFAULT '',
+	source TEXT NOT NULL DEFAULT 'unknown' CHECK (source IN ('resident','local','colab','kaggle','modelscope','unknown')),
+	lease_kind TEXT NOT NULL DEFAULT '',
+	lease_id TEXT NOT NULL DEFAULT '',
+	lease_status TEXT NOT NULL DEFAULT '',
+	lease_expires_at_ms INTEGER CHECK (lease_expires_at_ms IS NULL OR lease_expires_at_ms > 0),
+	accelerator TEXT NOT NULL DEFAULT '',
+	host TEXT NOT NULL DEFAULT '',
+	os TEXT NOT NULL DEFAULT '',
+	version TEXT NOT NULL DEFAULT '',
+	uptime_s INTEGER CHECK (uptime_s IS NULL OR uptime_s >= 0),
+	cpu_cores INTEGER CHECK (cpu_cores IS NULL OR cpu_cores > 0),
+	mem_total_mb INTEGER CHECK (mem_total_mb IS NULL OR mem_total_mb >= 0),
+	mem_avail_mb INTEGER CHECK (mem_avail_mb IS NULL OR mem_avail_mb >= 0),
+	load1 REAL CHECK (load1 IS NULL OR load1 >= 0),
+	sessions INTEGER CHECK (sessions IS NULL OR sessions >= 0),
+	capabilities TEXT NOT NULL DEFAULT '[]',
+	last_seq INTEGER NOT NULL DEFAULT 0 CHECK (last_seq >= 0),
+	last_frame_at_ms INTEGER CHECK (last_frame_at_ms IS NULL OR last_frame_at_ms > 0),
+	consecutive_healthy INTEGER NOT NULL DEFAULT 0 CHECK (consecutive_healthy >= 0),
+	healthy_since_ms INTEGER CHECK (healthy_since_ms IS NULL OR healthy_since_ms > 0),
+	updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms > 0),
+	CHECK (length(executor) BETWEEN 1 AND 256)
+);
+CREATE INDEX IF NOT EXISTS idx_executor_heartbeat_state_state
+	ON executor_heartbeat_state(state, updated_at_ms DESC);
+`
+
+// schemaDynconc persists the dynamic-concurrency shadow controller: one policy
+// row (hot-reloadable), one AIMD/breaker state row, and the per-tick decision
+// log with its four metric groups. It is observation-only: nothing here is a
+// dispatch authority, so a shadow tick can never move a lane.
+// dynconcSchemaVersion is additive after executor heartbeat v11.
+const dynconcSchemaVersion = 12
+const schemaDynconc = `
+CREATE TABLE dynconc_policy (
+	id INTEGER PRIMARY KEY CHECK (id = 1),
+	revision INTEGER NOT NULL CHECK (revision >= 0),
+	updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms > 0),
+	policy_json TEXT NOT NULL CHECK (length(policy_json) <= 65536)
+);
+
+CREATE TABLE dynconc_state (
+	id INTEGER PRIMARY KEY CHECK (id = 1),
+	target INTEGER NOT NULL CHECK (target >= 0),
+	breaker_until_ms INTEGER NOT NULL DEFAULT 0 CHECK (breaker_until_ms >= 0),
+	breaker_level INTEGER NOT NULL DEFAULT 0 CHECK (breaker_level >= 0),
+	last_spawn_success REAL,
+	last_long_stop REAL,
+	last_429 INTEGER,
+	updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms > 0)
+);
+
+CREATE TABLE dynconc_ticks (
+	tick_id TEXT PRIMARY KEY CHECK (length(tick_id) BETWEEN 1 AND 128),
+	at_ms INTEGER NOT NULL CHECK (at_ms > 0),
+	mode TEXT NOT NULL CHECK (mode IN ('shadow','enforce')),
+	old_target INTEGER NOT NULL,
+	desired INTEGER NOT NULL,
+	clamped INTEGER NOT NULL,
+	reason_codes TEXT NOT NULL DEFAULT '',
+	breaker_state TEXT NOT NULL DEFAULT '',
+	breaker_until_ms INTEGER NOT NULL DEFAULT 0,
+	input_summary TEXT NOT NULL DEFAULT '',
+	policy_revision INTEGER NOT NULL DEFAULT 0,
+	metrics_json TEXT NOT NULL DEFAULT '{}',
+	created_at_ms INTEGER NOT NULL CHECK (created_at_ms > 0),
+	CHECK (length(reason_codes) <= 4096),
+	CHECK (length(input_summary) <= 4096),
+	CHECK (length(metrics_json) <= 262144)
+);
+CREATE INDEX idx_dynconc_ticks_at ON dynconc_ticks(at_ms DESC);
+
+CREATE TABLE dynconc_metrics (
+	tick_id TEXT NOT NULL,
+	group_name TEXT NOT NULL CHECK (group_name IN ('supply','demand','inflight','control')),
+	known INTEGER NOT NULL CHECK (known IN (0,1)),
+	source TEXT NOT NULL DEFAULT '',
+	observed_at_ms INTEGER NOT NULL DEFAULT 0,
+	payload_json TEXT NOT NULL DEFAULT '{}',
+	PRIMARY KEY (tick_id, group_name),
+	CHECK (length(source) <= 256),
+	CHECK (length(payload_json) <= 262144)
+);
+CREATE INDEX idx_dynconc_metrics_group ON dynconc_metrics(group_name, tick_id);
+`
+
+// schemaV13 adds the lane event journal (illegal transitions and reconciler
+// decisions are recorded, never silently swallowed). It does not duplicate the
+// 34 lanes columns. External ids stay on sessions/external_id plus the event
+// payload; the existing events table is not rebuilt for this.
+const schemaV13 = `
+CREATE TABLE IF NOT EXISTS lane_events (
+	event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+	lane_id TEXT NOT NULL,
+	kind TEXT NOT NULL,
+	from_state TEXT NOT NULL DEFAULT '',
+	to_state TEXT NOT NULL DEFAULT '',
+	source TEXT NOT NULL DEFAULT '',
+	external_id TEXT NOT NULL DEFAULT '',
+	reason TEXT NOT NULL DEFAULT '',
+	payload_json TEXT NOT NULL DEFAULT '{}',
+	created_at INTEGER NOT NULL,
+	CHECK (length(lane_id) BETWEEN 1 AND 128),
+	CHECK (length(kind) BETWEEN 1 AND 64),
+	CHECK (length(reason) <= 2048),
+	CHECK (length(payload_json) <= 8192)
+);
+CREATE INDEX IF NOT EXISTS idx_lane_events_lane ON lane_events(lane_id, event_id);
+CREATE INDEX IF NOT EXISTS idx_lane_events_created ON lane_events(created_at);
+CREATE INDEX IF NOT EXISTS idx_lane_events_kind ON lane_events(kind, created_at);
+`
+
 var migrations = []migration{
 	{Version: 1, Name: "initial_unified_schema", SQL: schemaV1},
 	{Version: 2, Name: "cross_executor_mailbox_v1", SQL: schemaV2},
@@ -891,6 +1145,11 @@ var migrations = []migration{
 	{Version: 6, Name: "executor_memory_telemetry", SQL: schemaV6},
 	{Version: 7, Name: "lane_ledger_evaluations", SQL: schemaV7},
 	{Version: laneAuthoritySchemaVersion, Name: "lane_queue_authority", SQL: schemaV8},
+	{Version: supplyWatermarkSchemaVersion, Name: "pool_supply_watermark", SQL: schemaV9},
+	{Version: schedTelemetrySchemaVersion, Name: "sched_telemetry_policy", SQL: schemaV10},
+	{Version: executorHeartbeatSchemaVersion, Name: "executor_heartbeat_state", SQL: schemaV11},
+	{Version: dynconcSchemaVersion, Name: "dynconc_shadow_controller", SQL: schemaDynconc},
+	{Version: laneEventsSchemaVersion, Name: "lane_events", SQL: schemaV13},
 }
 
 const schemaMigrationsSQL = `

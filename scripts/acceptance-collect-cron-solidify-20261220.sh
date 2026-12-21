@@ -6,6 +6,12 @@
 #   2. collect-dash reads ModelScope CN and AI lease sources into bridge.db.
 #   3. dash reading bridge.db reconciles each lease pool (legacy rows vs DB rows)
 #      and reports ok when they match, mismatch when a pool row is missing.
+#   4. a real collect pass changes bridge.db rows (0/absent -> 5 -> 6 leases),
+#      with per-kind counts and the source_observations watermark matching.
+#   5. the read-only freshness verifier accepts a fresh, repo-matching install
+#      and rejects stale/missing/drifted state without modifying bridge.db.
+#   6. `install.sh --check` reads the collected DB through the dash container
+#      path (docker exec stand-in) and fails closed on cron drift.
 #
 # Usage: bash scripts/acceptance-collect-cron-solidify-20261220.sh
 set -euo pipefail
@@ -32,8 +38,15 @@ mkdir -p "$fixture" "$home"
 echo
 echo "== 1. cron installer idempotence =="
 cron_dir="$work/etc/cron.d"
+dry_cron_dir="$work/dry/etc/cron.d"
 cron_log="$work/state/collect-dash.cron.log"
 installer="$repo/deploy/collect-dash-cron/install.sh"
+bash "$installer" --enable --dry-run --cron-dir "$dry_cron_dir" --log "$cron_log" >"$work/install-dry.out"
+echo "dry_run_rc=0"
+grep -q '^\[dry-run\] would create:' "$work/install-dry.out"
+[ ! -e "$dry_cron_dir" ] || { echo "FAIL: --dry-run created $dry_cron_dir" >&2; exit 1; }
+[ ! -e "$cron_log" ] || { echo "FAIL: --dry-run created $cron_log" >&2; exit 1; }
+echo "dry_run_output=$(tr '\n' '|' <"$work/install-dry.out")"
 for pass in 1 2; do
   bash "$installer" --enable --cron-dir "$cron_dir" --log "$cron_log" >"$work/install-$pass.out"
   echo "\$ bash deploy/collect-dash-cron/install.sh --enable --cron-dir $cron_dir --log $cron_log  # pass $pass"
@@ -54,7 +67,21 @@ case "$cron_cmd" in
 esac
 bash "$installer" --disable --cron-dir "$cron_dir" --log "$cron_log" >/dev/null
 [ ! -e "$cron_dir/bridge-collect-dash" ] || { echo "FAIL: --disable left the managed file" >&2; exit 1; }
-echo "PASS: installer is idempotent and --disable removes only the managed file"
+
+tmp_crontab="$work/tmp-crontab"
+for pass in 1 2; do
+  bash "$installer" --enable --cron-file "$tmp_crontab" --log "$cron_log" >"$work/file-install-$pass.out"
+  file_sum="$(sha256sum "$tmp_crontab" | cut -d' ' -f1)"
+  echo "temp_crontab_pass=$pass sha256=$file_sum"
+done
+file_lines="$(grep -cE '^[[:space:]]*[^#[:space:]][^=]*collect-dash -once' "$tmp_crontab")"
+[ "$file_lines" = 1 ] || { echo "FAIL: temp crontab has $file_lines schedule lines" >&2; exit 1; }
+bash "$installer" --enable --dry-run --cron-file "$tmp_crontab" --log "$cron_log" >"$work/file-dry.out"
+grep -q '^\[dry-run\] would unchanged:' "$work/file-dry.out"
+bash "$installer" --uninstall --cron-file "$tmp_crontab" --log "$cron_log" >/dev/null
+[ ! -e "$tmp_crontab" ] || { echo "FAIL: --uninstall left temp crontab" >&2; exit 1; }
+echo "temp_crontab_schedule_lines=$file_lines uninstall_rc=0"
+echo "PASS: installer is idempotent, dry-run is write-free, and --disable/--uninstall removes only the managed target"
 
 echo
 echo "== 2. collect-dash reads CN + AI ModelScope leases =="
@@ -74,6 +101,8 @@ d.joinpath("leases.json").write_text(json.dumps({"version": 1, "leases": {}}))
 d.joinpath("sessions.jsonl").write_text("")
 d.joinpath("colab-lease.json").write_text(json.dumps({"version": 1, "leases": [
     lease("c1", "colab-a"), lease("c2", "colab-b")]}))
+d.joinpath("colab-lease-extra.json").write_text(json.dumps({"version": 1, "leases": [
+    lease("c1", "colab-a"), lease("c2", "colab-b"), lease("c3", "colab-c")]}))
 d.joinpath("kaggle-lease.json").write_text(json.dumps({"version": 1, "leases": [
     lease("k1", "kaggle-a", "kaggle")]}))
 d.joinpath("modelscope-lease.json").write_text(json.dumps({"version": 1, "leases": [
@@ -165,14 +194,6 @@ stop_dash
 
 echo
 echo "== 3b. dash read-side per-pool reconcile: one legacy colab row missing in DB =="
-python3 - "$fixture/colab-lease-extra.json" <<'PY'
-import json, sys
-json.dump({"version": 1, "leases": [
-    {"id": "c1", "backend": "colab-a", "status": "active", "role": "active", "started": 1700000000, "updated": 1700000005, "expires_at": 4102444800},
-    {"id": "c2", "backend": "colab-b", "status": "active", "role": "active", "started": 1700000000, "updated": 1700000005, "expires_at": 4102444800},
-    {"id": "c3", "backend": "colab-c", "status": "active", "role": "active", "started": 1700000000, "updated": 1700000005, "expires_at": 4102444800},
-]}, open(sys.argv[1], "w"))
-PY
 port="$(start_dash "$fixture/colab-lease-extra.json")"
 echo "dash_port=$port"
 python3 - "$work/state-$port.json" <<'PY'
@@ -190,6 +211,156 @@ if (pools.get("kaggle") or {}).get("status") != "ok":
 print("PASS: mismatch detected per pool (colab legacy=3 db=2), kaggle stays ok")
 PY
 stop_dash
+
+echo
+echo "== 4. bridge.db row counts change across real collect passes =="
+row_db="$work/rowcount/bridge.db"
+mkdir -p "$work/rowcount"
+[ ! -e "$row_db" ] || { echo "FAIL: rowcount db already exists: $row_db" >&2; exit 1; }
+collect_rowcount() {
+  local colab=$1 out=$2
+  "$bin" db collect-dash -once -json -db "$row_db" \
+    -backends "$fixture/backends.json" -leases "$fixture/leases.json" \
+    -colab-lease "$colab" -kaggle-lease "$fixture/kaggle-lease.json" \
+    -modelscope-lease "$fixture/modelscope-lease.json" \
+    -modelscope-ai-lease "$fixture/modelscope-ai-lease.json" \
+    -sessions "$fixture/sessions.jsonl" >"$out"
+}
+collect_rowcount "$fixture/colab-lease.json" "$work/rowcount-1.json"
+collect_rowcount "$fixture/colab-lease-extra.json" "$work/rowcount-2.json"
+python3 - "$row_db" "$work/rowcount-1.json" "$work/rowcount-2.json" <<'PY'
+import json, sqlite3, sys
+db = sys.argv[1]
+p1 = json.load(open(sys.argv[2]))
+p2 = json.load(open(sys.argv[3]))
+con = sqlite3.connect(db)
+q = lambda sql: con.execute(sql).fetchone()[0]
+counts = {t: q(f"SELECT COUNT(*) FROM {t}") for t in ("backends", "leases", "sessions", "events")}
+obs = dict(con.execute("SELECT source,row_count FROM source_observations").fetchall())
+kinds = dict(con.execute("SELECT kind,COUNT(*) FROM leases GROUP BY kind").fetchall())
+distinct = q("SELECT COUNT(DISTINCT lease_id) FROM leases")
+print(f"pass1_leases={p1['leases']['rows']} pass2_leases={p2['leases']['rows']}")
+print(f"db_counts={counts} db_lease_kinds={kinds} distinct_lease_ids={distinct} observations={obs}")
+if p1["leases"]["rows"] != 5 or p2["leases"]["rows"] != 6:
+    raise SystemExit(f"FAIL: collect lease rows want 5 then 6, got {p1['leases']['rows']} then {p2['leases']['rows']}")
+if counts != {"backends": 0, "leases": 6, "sessions": 0, "events": 0}:
+    raise SystemExit(f"FAIL: db counts {counts}")
+if kinds != {"colab": 3, "kaggle": 1, "modelscope": 2}:
+    raise SystemExit(f"FAIL: db lease kinds {kinds} want colab=3 kaggle=1 modelscope=2")
+if distinct != 6:
+    raise SystemExit(f"FAIL: duplicate lease rows, distinct={distinct}")
+if obs.get("leases") != 6:
+    raise SystemExit(f"FAIL: leases observation {obs.get('leases')} want 6")
+print("PASS: bridge.db absent->5->6 leases; per-kind 3/1/2; no duplicates; observation=6")
+PY
+
+echo
+echo "== 5. read-only freshness verifier: cron source match + bridge.db observations =="
+verify="$repo/scripts/verify-collect-cron-freshness.py"
+verify_cron="$work/verify-cron/bridge-collect-dash"
+bash "$installer" --enable --cron-file "$verify_cron" --log "$work/verify-cron/collect-dash.cron.log" >/dev/null
+db_sum_before="$(sha256sum "$row_db" | cut -d' ' -f1)"
+echo "\$ python3 scripts/verify-collect-cron-freshness.py --db $row_db --cron-file $verify_cron --max-age 3600 --json"
+python3 "$verify" --db "$row_db" --cron-file "$verify_cron" --max-age 3600 --json >"$work/verify-ok.json"
+echo "rc=0 $(cat "$work/verify-ok.json")"
+db_sum_after="$(sha256sum "$row_db" | cut -d' ' -f1)"
+[ "$db_sum_before" = "$db_sum_after" ] || { echo "FAIL: verifier modified bridge.db" >&2; exit 1; }
+python3 - "$work/verify-ok.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+if not r.get("ok"):
+    raise SystemExit(f"FAIL: verifier expected ok: {r}")
+if r["cron"]["state"] != "installed" or not r["cron"]["ok"]:
+    raise SystemExit(f"FAIL: cron={r['cron']}")
+if r["db"]["state"] != "ok":
+    raise SystemExit(f"FAIL: db={r['db']}")
+want = {"components": 0, "leases": 6, "sessions": 0, "events": 0}
+got = {k: v["observed_rows"] for k, v in r["db"]["domains"].items()}
+if got != want:
+    raise SystemExit(f"FAIL: observed rows {got} want {want}")
+if any(v["status"] != "ok" for v in r["db"]["domains"].values()):
+    raise SystemExit(f"FAIL: domain status {r['db']['domains']}")
+print("PASS: cron installed from repo; four domains observed and fresh; read-only sha256 unchanged")
+PY
+
+echo
+echo "-- stale (now far in the future) must fail --"
+stale_rc=0
+python3 "$verify" --db "$row_db" --cron-file "$verify_cron" --max-age 60 --now-ms 4102444800000 --json >"$work/verify-stale.json" || stale_rc=$?
+echo "stale_rc=$stale_rc $(cat "$work/verify-stale.json")"
+[ "$stale_rc" = 1 ] || { echo "FAIL: stale verifier rc=$stale_rc want 1" >&2; exit 1; }
+python3 - "$work/verify-stale.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+if r.get("ok"):
+    raise SystemExit("FAIL: stale verifier reported ok")
+bad = {k: v["status"] for k, v in r["db"]["domains"].items() if v["status"] != "stale"}
+if bad:
+    raise SystemExit(f"FAIL: domains not stale: {bad}")
+print("PASS: stale observations fail with per-domain stale status")
+PY
+
+echo
+echo "-- missing DB must stay missing and fail --"
+missing_db="$work/verify-missing/bridge.db"
+missing_rc=0
+python3 "$verify" --db "$missing_db" --cron-file "$verify_cron" --json >"$work/verify-missing.json" || missing_rc=$?
+echo "missing_rc=$missing_rc $(cat "$work/verify-missing.json")"
+[ "$missing_rc" = 1 ] || { echo "FAIL: missing-db verifier rc=$missing_rc want 1" >&2; exit 1; }
+[ ! -e "$missing_db" ] || { echo "FAIL: verifier created missing DB $missing_db" >&2; exit 1; }
+python3 - "$work/verify-missing.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+if r.get("ok") or r["db"]["state"] != "missing":
+    raise SystemExit(f"FAIL: missing-db report {r}")
+if any(v["status"] != "no_data" for v in r["db"]["domains"].values()):
+    raise SystemExit(f"FAIL: missing DB should be no_data, got {r['db']['domains']}")
+print("PASS: missing DB reports no_data, exits 1, and is not created")
+PY
+
+echo
+echo "-- drifted cron must fail --"
+printf '\n# drift\n' >>"$verify_cron"
+drift_rc=0
+python3 "$verify" --db "$row_db" --cron-file "$verify_cron" --max-age 3600 --json >"$work/verify-drift.json" || drift_rc=$?
+echo "drift_rc=$drift_rc $(cat "$work/verify-drift.json")"
+[ "$drift_rc" = 1 ] || { echo "FAIL: drift verifier rc=$drift_rc want 1" >&2; exit 1; }
+python3 - "$work/verify-drift.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+if r.get("ok") or r["cron"]["state"] != "drift":
+    raise SystemExit(f"FAIL: drift cron report {r['cron']}")
+print("PASS: drifted cron fails")
+PY
+
+echo
+echo "== 6. installer --check: cron source + dash DB read =="
+fake_docker="$work/fake-docker"
+cat >"$fake_docker" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+case "\${1:-}" in
+  inspect) echo true ;;
+  exec) shift 3; exec "$bin" "\$@" ;;
+  *) echo "fake docker: unexpected \$*" >&2; exit 2 ;;
+esac
+EOF
+chmod +x "$fake_docker"
+check_cron="$work/check-cron/bridge-collect-dash"
+bash "$installer" --enable --cron-file "$check_cron" --log "$work/check-cron/collect-dash.cron.log" >/dev/null
+echo "\$ bash deploy/collect-dash-cron/install.sh --check --cron-file $check_cron --docker $fake_docker --dash-db $row_db"
+bash "$installer" --check --cron-file "$check_cron" --docker "$fake_docker" \
+  --dash-db "$row_db" --dash-bridge /usr/local/bin/bridge >"$work/check.out"
+echo "rc=0 $(tr '\n' '|' <"$work/check.out")"
+grep -q '^dash db read: ok' "$work/check.out"
+printf '\n# drift\n' >>"$check_cron"
+drift_check_rc=0
+bash "$installer" --check --cron-file "$check_cron" --docker "$fake_docker" \
+  --dash-db "$row_db" >"$work/check-drift.out" 2>&1 || drift_check_rc=$?
+echo "drift_check_rc=$drift_check_rc $(tr '\n' '|' <"$work/check-drift.out")"
+[ "$drift_check_rc" = 1 ] || { echo "FAIL: drifted cron --check rc=$drift_check_rc want 1" >&2; exit 1; }
+grep -q '^drift:' "$work/check-drift.out"
+echo "PASS: --check matched repo cron, read dash DB via docker exec, and failed closed on drift"
 
 echo
 echo "ALL PASS"

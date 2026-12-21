@@ -18,6 +18,8 @@ import (
 
 	"github.com/stickland1101/bridge/internal/bridgedb"
 	"github.com/stickland1101/bridge/internal/credevents"
+	"github.com/stickland1101/bridge/internal/dashcollect"
+	"github.com/stickland1101/bridge/internal/execmodel"
 	"github.com/stickland1101/bridge/internal/lanequeue"
 	"github.com/stickland1101/bridge/internal/providerstatus"
 	"github.com/stickland1101/bridge/internal/relayctl"
@@ -40,6 +42,7 @@ func cmdDB(args []string) {
 	sessionsPath := fs.String("sessions", "", "import-dash/collect-dash: legacy session-events.jsonl（只读；空=默认路径）")
 	collectInterval := fs.Duration("interval", 10*time.Second, "collect-dash: 采集间隔")
 	collectOnce := fs.Bool("once", false, "collect-dash: 只采集一轮后退出")
+	collectLockTimeout := fs.Duration("lock-timeout", envDuration("BRIDGE_DASH_COLLECT_LOCK_TIMEOUT", dashcollect.DefaultLockTimeout), "collect-dash: 写锁/owner 重试上限（<=0 快速失败；env BRIDGE_DASH_COLLECT_LOCK_TIMEOUT）")
 	statusPath := fs.String("relay-status", relayctl.DefaultStatusPath(), "legacy relay-status.json（只读）")
 	providerStatusDir := fs.String("provider-status-dir", "", "provider-status JSON 目录（只读；空=按 dash 默认目录发现）")
 	jsonOut := fs.Bool("json", false, "输出 JSON")
@@ -57,6 +60,19 @@ func cmdDB(args []string) {
 	pruneSevereAgeDays := fs.Int64("max-severe-age-days", 0, "prune-events: warn/error/critical 最大保留天数（0=默认 90 天）")
 	pruneMaxRows := fs.Int64("max-rows", 0, "prune-cred-events/prune-events: 最大保留行数（0=默认 1000000）")
 	canaryFile := fs.String("file", "", "deploy-canary-record: 结果 JSON 文件（<=64KiB）")
+
+	// executor-heartbeat：执行端主动推送遥测的期 1 shadow 消费者。
+	hbExecutors := fs.String("executors", "", "executor-heartbeat: 逗号分隔的执行端基地址（http(s):// 或 ws(s)://）")
+	hbNames := fs.String("executor-names", "", "executor-heartbeat: 与 -executors 对齐的名字（可空=用帧内名字）")
+	hbTokenEnv := fs.String("token-env", "BRIDGE_EXECUTOR_TOKEN", "executor-heartbeat: 读取执行端 token 的环境变量")
+	hbTokenFile := fs.String("token-file", "", "executor-heartbeat: 读取执行端 token 的文件（优先于 -token-env）")
+	hbInterval := fs.Duration("hb-interval", 15*time.Second, "executor-heartbeat: 推送间隔")
+	hbJitter := fs.Int("hb-jitter", execmodel.DefaultJitterPct, "executor-heartbeat: 间隔抖动百分比")
+	hbSuspect := fs.Duration("hb-suspect-after", 0, "executor-heartbeat: 丢帧判 SUSPECT 的阈值（0=2x 间隔）")
+	hbStale := fs.Duration("hb-stale-after", 0, "executor-heartbeat: 判 stale/UNKNOWN 的阈值（0=3x 间隔）")
+	hbRecover := fs.Duration("hb-recover-after", 0, "executor-heartbeat: 恢复 HEALTHY 所需的持续健康跨度（0=2x 间隔）")
+	hbFrames := fs.Int("hb-frames", 0, "executor-heartbeat: 每个执行端收到 N 帧后退出（0=长驻）")
+	hbDuration := fs.Duration("hb-duration", 0, "executor-heartbeat: 运行时长后退出（0=长驻）")
 
 	flagArgs, rest := splitFlags(args, "json", "dry-run")
 	fs.Parse(flagArgs)
@@ -80,6 +96,10 @@ func cmdDB(args []string) {
 		}
 	case "health":
 		dbHealth(*dbPath, *jsonOut)
+	case "supply":
+		dbSupply(*dbPath, *jsonOut)
+	case "sched-telemetry":
+		dbSchedTelemetry(*dbPath, *jsonOut)
 	case "migrate":
 		dbMigrate(*dbPath, *jsonOut)
 	case "import-laneq":
@@ -141,8 +161,8 @@ func cmdDB(args []string) {
 		dbCollectDash(dashCollectCLIOptions{
 			dbPath: *dbPath, socket: *socket, backendsPath: *backendsPath, leasesPath: lp,
 			colabLease: cp, kaggleLease: kp, modelScopeLease: mp, modelScopeAILease: mapi,
-			sessionsPath: sp, interval: *collectInterval, once: *collectOnce,
-			jsonOut: *jsonOut,
+			sessionsPath: sp, relayStatusPath: *statusPath, interval: *collectInterval, once: *collectOnce,
+			jsonOut: *jsonOut, lockTimeout: *collectLockTimeout,
 		})
 	case "cred-events":
 		dbCredEvents(*dbPath, *credLane, *credRepo, *credRef, *credDecision, *credCode, *credEntry, *credSinceMS, *credUntilMS, *credLimit, *jsonOut)
@@ -154,6 +174,29 @@ func cmdDB(args []string) {
 		dbPruneEvents(*dbPath, *pruneMaxAgeDays, *pruneSevereAgeDays, *pruneMaxRows, *dryRun, *jsonOut)
 	case "deploy-canary-record":
 		dbDeployCanaryRecord(*socket, *dbPath, *canaryFile, *jsonOut)
+	case "executor-heartbeat":
+		code := runExecutorHeartbeat(heartbeatIngestOptions{
+			dbPath:     *dbPath,
+			executors:  splitCSV(*hbExecutors),
+			names:      splitCSV(*hbNames),
+			token:      executorToken(*hbTokenEnv, *hbTokenFile),
+			frameLimit: *hbFrames,
+			duration:   *hbDuration,
+			cfg: execmodel.Config{
+				IntervalMS:     hbInterval.Milliseconds(),
+				JitterPct:      *hbJitter,
+				SuspectAfterMS: hbSuspect.Milliseconds(),
+				StaleAfterMS:   hbStale.Milliseconds(),
+				RecoverAfterMS: hbRecover.Milliseconds(),
+			},
+		})
+		if code != 0 {
+			os.Exit(code)
+		}
+	case "executor-heartbeat-list":
+		if code := listExecutorHeartbeats(*dbPath, *jsonOut); code != 0 {
+			os.Exit(code)
+		}
 	case "deploy-canary-list":
 		dbDeployCanaryList(*socket, *dbPath, *credLimit, *jsonOut)
 	case "help", "-h", "--help":
@@ -163,14 +206,14 @@ func cmdDB(args []string) {
 		dbUsage(os.Stderr)
 		os.Exit(2)
 	}
-	if len(rest) > 0 && sub != "health" && sub != "migrate" && sub != "import-laneq" && sub != "import-relay" && sub != "import-provider-status" && sub != "import-dash" && sub != "collect-dash" && sub != "cred-events" && sub != "cred-denials" && sub != "prune-cred-events" && sub != "prune-events" && sub != "deploy-canary-record" && sub != "deploy-canary-list" {
+	if len(rest) > 0 && sub != "health" && sub != "migrate" && sub != "import-laneq" && sub != "import-relay" && sub != "import-provider-status" && sub != "import-dash" && sub != "collect-dash" && sub != "supply" && sub != "sched-telemetry" && sub != "cred-events" && sub != "cred-denials" && sub != "prune-cred-events" && sub != "prune-events" && sub != "deploy-canary-record" && sub != "deploy-canary-list" {
 		fmt.Fprintf(os.Stderr, "db %s 不接受位置参数: %s\n", sub, strings.Join(rest, " "))
 		os.Exit(2)
 	}
 }
 
 func dbUsage(w io.Writer) {
-	fmt.Fprint(w, `用法: bridge db <serve|health|migrate|import-laneq|import-relay|import-provider-status|import-dash|collect-dash|cred-events|cred-denials|prune-cred-events|prune-events|deploy-canary-record|deploy-canary-list> [flags]
+	fmt.Fprint(w, `用法: bridge db <serve|health|migrate|import-laneq|import-relay|import-provider-status|import-dash|collect-dash|supply|sched-telemetry|cred-events|cred-denials|prune-cred-events|prune-events|deploy-canary-record|deploy-canary-list|executor-heartbeat|executor-heartbeat-list> [flags]
 
 serve                  [-db PATH] -socket PATH      前台运行单写者；v1 只接收 relay 状态镜像
 health                 [-db PATH] [-json]           SQLite 只读检查；不创建主 DB、不迁移
@@ -187,8 +230,10 @@ import-dash            [-db PATH] [-backends PATH] [-leases PATH] [-colab-lease 
                        从 dash legacy JSON/JSONL/lanequeue 回填 components/leases/sessions/events/lane_queue 快照与观测水位（缺失文件跳过，不伪造已观测空集）
 collect-dash           [-db PATH] [-socket PATH] [-backends PATH] [-leases PATH] [-colab-lease PATH]
                        [-kaggle-lease PATH] [-modelscope-lease PATH] [-modelscope-ai-lease PATH] [-sessions PATH]
-                       [-interval 10s] [-once] [-json]
+                       [-relay-status PATH] [-interval 10s] [-once] [-json]
                        常驻/单轮采集 components/leases/sessions/events 入统一 DB（配置 socket 时经 owner 单写者；缺失文件=空态不报错，不伪造已观测空集）
+supply                 [-db PATH] [-json]   一行: 各池 relay agents + 未关告警（读取 schema v9 水位表）
+sched-telemetry        [-db PATH] [-json]   只读调度期0埋点: 租约生死/删失 + 补齐端到端耗时（缺失 DB=空态，不建库）
 cred-events            [-db PATH] [-lane X] [-repo X] [-ref X] [-decision allow|deny] [-code X] [-entry X]
                        [-since-ms N] [-until-ms N] [-limit N] [-json]
                        只读查询 cred_events（缺失 DB=空态，不建库）

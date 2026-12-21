@@ -116,17 +116,30 @@ type DashSnapshot struct {
 	Sessions          []DashSession   `json:"sessions,omitempty"`
 	EventsPresent     bool            `json:"events_present"`
 	Events            []EventInput    `json:"events,omitempty"`
+	// Supply is the optional supply-watermark sample for this round. It is
+	// written after the dash domains; a watermark error never rolls back the
+	// domain snapshot.
+	Supply *SupplyWatermarkInput `json:"supply,omitempty"`
+	// TelemetryPresent/Telemetry publish scheduler phase-0 lifecycle and
+	// replenish observations in the same typed snapshot transaction.
+	TelemetryPresent bool                 `json:"telemetry_present"`
+	Telemetry        *SchedTelemetryInput `json:"telemetry,omitempty"`
 }
 
 // DashSyncResult returns the committed observation watermark for each present
 // domain. Absent domains have nil observations.
 type DashSyncResult struct {
-	Target       string             `json:"target"`
-	ObservedAtMS int64              `json:"observed_at_ms"`
-	Components   *SourceObservation `json:"components,omitempty"`
-	Leases       *SourceObservation `json:"leases,omitempty"`
-	Sessions     *SourceObservation `json:"sessions,omitempty"`
-	Events       *SourceObservation `json:"events,omitempty"`
+	Target       string              `json:"target"`
+	ObservedAtMS int64               `json:"observed_at_ms"`
+	Components   *SourceObservation  `json:"components,omitempty"`
+	Leases       *SourceObservation  `json:"leases,omitempty"`
+	Sessions     *SourceObservation  `json:"sessions,omitempty"`
+	Events       *SourceObservation  `json:"events,omitempty"`
+	Telemetry    *SchedTelemetrySync `json:"telemetry,omitempty"`
+	// SupplyAlerts are open/close edges produced this round; SupplyError is
+	// non-fatal and reported alongside a committed domain snapshot.
+	SupplyAlerts []SupplyAlertTransition `json:"supply_alerts,omitempty"`
+	SupplyError  string                  `json:"supply_error,omitempty"`
 }
 
 const dashImportMarker = `"_bridge_dash":true`
@@ -576,8 +589,10 @@ func (s *Store) writeDashSessionsTx(ctx context.Context, tx *sql.Tx, b dashSessi
 			INSERT INTO sessions(session_id,lane_id,instance_id,external_id,trace,agent,backend,
 				mode,state,pid,started_at,heartbeat_at,ended_at,exit_code,reason,metadata_json)
 			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-			ON CONFLICT(session_id) DO UPDATE SET lane_id=excluded.lane_id,
-				instance_id=excluded.instance_id,external_id=excluded.external_id,
+			ON CONFLICT(session_id) DO UPDATE SET
+				lane_id=CASE WHEN excluded.lane_id<>'' THEN excluded.lane_id ELSE sessions.lane_id END,
+				external_id=CASE WHEN excluded.external_id<>'' THEN excluded.external_id ELSE sessions.external_id END,
+				instance_id=excluded.instance_id,
 				trace=excluded.trace,agent=excluded.agent,backend=excluded.backend,
 				mode=excluded.mode,state=excluded.state,pid=excluded.pid,
 				started_at=excluded.started_at,heartbeat_at=excluded.heartbeat_at,
@@ -751,6 +766,7 @@ func (s *Store) SyncDashSnapshot(ctx context.Context, snap DashSnapshot) (DashSy
 	var leaseBatch dashLeaseBatch
 	var sessBatch dashSessionBatch
 	var evBatch dashEventBatch
+	var telBatch schedTelemetryBatch
 	var err error
 	if snap.ComponentsPresent {
 		if compBatch, err = s.prepareDashComponents(snap.Components); err != nil {
@@ -772,8 +788,17 @@ func (s *Store) SyncDashSnapshot(ctx context.Context, snap DashSnapshot) (DashSy
 			return DashSyncResult{}, err
 		}
 	}
+	if snap.TelemetryPresent {
+		in := SchedTelemetryInput{}
+		if snap.Telemetry != nil {
+			in = *snap.Telemetry
+		}
+		if telBatch, err = s.prepareSchedTelemetry(in, observedAtMS); err != nil {
+			return DashSyncResult{}, err
+		}
+	}
 	res := DashSyncResult{Target: s.path, ObservedAtMS: observedAtMS}
-	if !snap.ComponentsPresent && !snap.LeasesPresent && !snap.SessionsPresent && !snap.EventsPresent {
+	if !snap.ComponentsPresent && !snap.LeasesPresent && !snap.SessionsPresent && !snap.EventsPresent && !snap.TelemetryPresent && snap.Supply == nil {
 		return res, nil
 	}
 	err = s.WithTx(ctx, func(tx *sql.Tx) error {
@@ -805,10 +830,25 @@ func (s *Store) SyncDashSnapshot(ctx context.Context, snap DashSnapshot) (DashSy
 			}
 			res.Events = &obs
 		}
+		if snap.TelemetryPresent {
+			sync, err := s.writeSchedTelemetryTx(ctx, tx, telBatch, observedAtMS)
+			if err != nil {
+				return err
+			}
+			res.Telemetry = &sync
+		}
 		return nil
 	})
 	if err != nil {
 		return DashSyncResult{}, err
+	}
+	if snap.Supply != nil {
+		alerts, err := s.RecordSupplyWatermark(ctx, *snap.Supply)
+		if err != nil {
+			res.SupplyError = err.Error()
+		} else {
+			res.SupplyAlerts = alerts
+		}
 	}
 	return res, nil
 }

@@ -55,7 +55,7 @@ func TestSmokeRealBrokerRepoProbe(t *testing.T) {
 	}
 	dataAddr := ln.Addr().String()
 	_ = ln.Close()
-	sock := filepath.Join(dir, "admin.sock")
+	sock := filepath.Join(shortSocketDir(t), "admin.sock")
 	cfgPath := filepath.Join(dir, "broker.json")
 	cfg := map[string]any{
 		"data_addr":    dataAddr,

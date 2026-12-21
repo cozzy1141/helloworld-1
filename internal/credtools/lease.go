@@ -221,6 +221,7 @@ func cmdBootstrap(ctx context.Context, args []string, socket string, watch bool,
 		fmt.Fprintf(stderr, "cred-lease: -env-out or -print-env is required\n")
 		return 2
 	}
+	preserveWatcherFiles := false
 	if watch {
 		// Single watcher per lease on this host: claim the watch lock
 		// BEFORE removing the env/token files or bootstrapping, so a
@@ -235,14 +236,20 @@ func cmdBootstrap(ctx context.Context, args []string, socket string, watch bool,
 			return 1
 		}
 		defer release()
-		// A watcher owns the files. Drop any previous capability before the
-		// new bootstrap so a failed start cannot leave a stale (but still
-		// valid until TTL) token that a healthcheck or acp-remote would pick
-		// up. One-shot bootstrap keeps the old file until the new one lands.
-		if !*printEnv {
-			RemoveSecretFile(*envOut)
-		}
-		RemoveSecretFile(*tokenOut)
+		// A watcher owns the files, but do not touch them until the broker
+		// watcher slot is claimed. A cross-host/container duplicate that loses
+		// the broker claim must leave the live owner's env/token files intact
+		// and revoke only its own rival token. Every non-duplicate return path
+		// cleans the files here so a failed start still fails closed.
+		defer func() {
+			if preserveWatcherFiles {
+				return
+			}
+			if !*printEnv {
+				RemoveSecretFile(*envOut)
+			}
+			RemoveSecretFile(*tokenOut)
+		}()
 	}
 	raw, err := os.ReadFile(*specPath)
 	if err != nil {
@@ -270,6 +277,7 @@ func cmdBootstrap(ctx context.Context, args []string, socket string, watch bool,
 		// still be the owner's. Revoke only the rival capability this
 		// invocation just minted (EndLease would revoke the owner's too) and
 		// exit with the reason.
+		preserveWatcherFiles = true
 		if rerr := client.RevokeToken(ctx, sess.Token, "duplicate-watcher"); rerr != nil {
 			fmt.Fprintf(stderr, "cred-lease: duplicate watcher cleanup: %v\n", rerr)
 		}
@@ -277,52 +285,51 @@ func cmdBootstrap(ctx context.Context, args []string, socket string, watch bool,
 			sess.Cap.Lease, sess.Cap.Lane)
 		return 1
 	}
-	env, token, err := sess.LeaseOutputs(*brokerURL)
-	if err != nil {
-		fmt.Fprintf(stderr, "cred-lease: %v\n", err)
-		_, _ = sess.End(context.Background(), "bootstrap-abort")
-		return 1
-	}
-	if *printEnv {
-		for _, kv := range env {
-			fmt.Fprintln(stdout, kv)
+	writeOutputs := func() error {
+		env, token, err := sess.LeaseOutputs(*brokerURL)
+		if err != nil {
+			return err
 		}
-	} else {
-		if err := WriteEnvFile(*envOut, env); err != nil {
-			fmt.Fprintf(stderr, "cred-lease: %v\n", err)
-			_, _ = sess.End(context.Background(), "bootstrap-abort")
-			return 1
-		}
-	}
-	if strings.TrimSpace(*tokenOut) != "" {
-		// A single-token file is what acp-remote reads per dispatch. It is
-		// derived from the bootstrap response, never from a log line.
-		if err := WriteSecretFile(*tokenOut, token); err != nil {
-			fmt.Fprintf(stderr, "cred-lease: %v\n", err)
-			if !*printEnv {
-				RemoveSecretFile(*envOut)
+		if *printEnv {
+			for _, kv := range env {
+				fmt.Fprintln(stdout, kv)
 			}
+		} else if err := WriteEnvFile(*envOut, env); err != nil {
+			return err
+		}
+		if strings.TrimSpace(*tokenOut) != "" {
+			// A single-token file is what acp-remote reads per dispatch. It is
+			// derived from the bootstrap response, never from a log line.
+			if err := WriteSecretFile(*tokenOut, token); err != nil {
+				if !watch && !*printEnv {
+					RemoveSecretFile(*envOut)
+				}
+				return err
+			}
+		}
+		// The summary never contains the token: it goes to the env file only.
+		summary := map[string]any{
+			"id": sess.Cap.ID, "lease": sess.Cap.Lease, "lane": sess.Cap.Lane,
+			"repo": sess.Cap.Repo, "expires_at": sess.Cap.ExpiresAt,
+			"max_expires_at": sess.Cap.MaxExpiresAt, "renew_interval_s": sess.Cap.RenewIntervalS,
+		}
+		if *printEnv {
+			summary["env"] = "stdout"
+		} else {
+			summary["env_file"] = *envOut
+		}
+		if strings.TrimSpace(*tokenOut) != "" {
+			summary["token_file"] = *tokenOut
+		}
+		_ = json.NewEncoder(stdout).Encode(summary)
+		return nil
+	}
+	if !watch {
+		if err := writeOutputs(); err != nil {
+			fmt.Fprintf(stderr, "cred-lease: %v\n", err)
 			_, _ = sess.End(context.Background(), "bootstrap-abort")
 			return 1
 		}
-	}
-	// The summary never contains the token: it goes to the env file only.
-	summary := map[string]any{
-		"id": sess.Cap.ID, "lease": sess.Cap.Lease, "lane": sess.Cap.Lane,
-		"repo": sess.Cap.Repo, "expires_at": sess.Cap.ExpiresAt,
-		"max_expires_at": sess.Cap.MaxExpiresAt, "renew_interval_s": sess.Cap.RenewIntervalS,
-	}
-	if *printEnv {
-		summary["env"] = "stdout"
-	} else {
-		summary["env_file"] = *envOut
-	}
-	if strings.TrimSpace(*tokenOut) != "" {
-		summary["token_file"] = *tokenOut
-	}
-	_ = json.NewEncoder(stdout).Encode(summary)
-
-	if !watch {
 		// One-shot bootstrap: the env file is the deliverable; the token dies
 		// with the TTL unless a watcher (or the lane host) renews it.
 		return 0
@@ -365,27 +372,29 @@ func cmdBootstrap(ctx context.Context, args []string, socket string, watch bool,
 			return writeLaneOutputs(*envOut, *tokenOut, *brokerURL, sess, !*printEnv)
 		}
 	}
-	err = sess.KeepAliveWithRenew(ctx, interval, logf, onRenew)
+	err = sess.KeepAliveWithRenewAfterClaim(ctx, interval, logf, onRenew, func() error {
+		if werr := writeOutputs(); werr != nil {
+			_, _ = sess.End(context.Background(), "bootstrap-abort")
+			return werr
+		}
+		return nil
+	})
 	if errors.Is(err, credbroker.ErrDuplicateLeaseWatcher) {
-		// Another watcher in this process owns this lease/lane. This one never
-		// renewed and never ended the lease, so the env/token files may still
-		// be the owner's: removing them would break the live watcher. Revoke
-		// only our own rival token and exit, saying why, instead of the
-		// unconditional cleanup below.
+		// Another watcher owns this lease/lane (in this process or across a
+		// container/host boundary). This one never wrote the files, renewed,
+		// or ended the lease: leave the live owner's env/token files alone.
+		// Revoke only our own rival token and exit, saying why.
+		preserveWatcherFiles = true
 		if rerr := client.RevokeToken(ctx, sess.Token, "duplicate-watcher"); rerr != nil {
 			fmt.Fprintf(stderr, "cred-lease: duplicate watcher cleanup: %v\n", rerr)
 		}
-		fmt.Fprintf(stderr, "cred-lease: duplicate watcher for lease=%s lane=%s already running in this process; exiting without removing its env/token files\n",
+		fmt.Fprintf(stderr, "cred-lease: duplicate watcher for lease=%s lane=%s already owns this lease/lane; exiting without touching its env/token files\n",
 			sess.Cap.Lease, sess.Cap.Lane)
 		return 1
 	}
-	// The lease is over (clean signal, refusal or broker loss). Remove the
-	// local capability copies so a later reader fails closed instead of
-	// reusing a dead token. The broker already revoked it in KeepAlive.
-	if !*printEnv {
-		RemoveSecretFile(*envOut)
-	}
-	RemoveSecretFile(*tokenOut)
+	// The lease is over (clean signal, refusal or broker loss). The deferred
+	// cleanup removes the local capability copies so a later reader fails
+	// closed instead of reusing a dead token. The broker already revoked it.
 	if err != nil {
 		fmt.Fprintf(stderr, "cred-lease: %v\n", err)
 		return 1

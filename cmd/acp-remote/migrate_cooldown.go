@@ -129,6 +129,8 @@ func exhaustedCode(noAlt string) string {
 	switch {
 	case strings.HasPrefix(noAlt, migrationCooldownCode+":"):
 		return migrationCooldownCode
+	case noAlt == "repo_probe_transient":
+		return "repo_probe_transient"
 	case noAlt != "":
 		return "no_alternative_lease"
 	default:

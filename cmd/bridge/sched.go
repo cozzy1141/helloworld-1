@@ -43,7 +43,7 @@ func normalizeSchedKey(k string) string {
 //	bridge sched drain <backend>   排空：停止接新会话（-for 30m -reason ...）
 //	bridge sched resume <backend>  取消排空
 func cmdSched(args []string) {
-	const usage = "用法: bridge sched status|leases|affinity|colab|why <key>|clear <key>|forget <key>|gc|drain <backend>|resume <backend>|reap [-dry-run] [-min-age 300s] [-scope wrapper|tree] [-watch] [-config PATH]|close-zombies [-apply] [-stalled-min-age 6h] [-sample-window 30s]"
+	const usage = "用法: bridge sched status|policy|leases|affinity|colab|why <key>|clear <key>|forget <key>|gc|drain <backend>|resume <backend>|reap [-dry-run] [-min-age 300s] [-scope wrapper|tree] [-watch] [-config PATH]|close-zombies [-apply] [-stalled-min-age 6h] [-sample-window 30s]"
 	if len(args) == 0 {
 		fmt.Fprintln(os.Stderr, usage)
 		os.Exit(2)
@@ -67,13 +67,38 @@ func cmdSched(args []string) {
 	full := fs.Bool("full", false, "显示完整会话 id（affinity 列表默认脱敏）")
 	drainFor := fs.Duration("for", 30*time.Minute, "排空时长（drain 子命令）")
 	reason := fs.String("reason", "", "排空原因（drain 子命令）")
-	flags, rest := splitFlags(args[1:], "resume", "no-affinity", "full")
+	jsonOut := fs.Bool("json", false, "policy: 输出 JSON")
+	flags, rest := splitFlags(args[1:], "resume", "no-affinity", "full", "json")
 	fs.Parse(flags)
 
 	policy, mgr := loadSchedPolicy(&logger{})
 	// 生命周期日志 schema：排空/恢复的结构化行走 stderr（stdout 保持人类行）。
 	mgr.Lifecyclef = func(l sched.LifecycleLog) { fmt.Fprintln(os.Stderr, l.LogLine()) }
 	switch sub {
+	case "policy":
+		path := strings.TrimSpace(*cfgPath)
+		if path == "" {
+			path = sched.DefaultPath()
+		}
+		p, err := sched.LoadPolicy(path)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "读取策略失败:", err)
+			os.Exit(1)
+		}
+		dyn := p.EffectiveDynamic()
+		if *jsonOut {
+			view := p
+			view.Dynamic = &dyn
+			writeJSON(os.Stdout, map[string]any{"ok": true, "config": path, "policy": view})
+			return
+		}
+		fmt.Printf("policy: %s\n", path)
+		fmt.Printf("mode: %s\n", p.Mode)
+		fmt.Printf("dynamic: capacity=%d breaker_enabled=%v window=%s min_samples=%d failure_ratio=%.2f cooldown=%s\n",
+			dyn.Capacity, dyn.Breaker.IsEnabled(),
+			time.Duration(dyn.Breaker.WindowS)*time.Second,
+			dyn.Breaker.MinSamples, dyn.Breaker.FailureRatio,
+			time.Duration(dyn.Breaker.CooldownS)*time.Second)
 	case "colab":
 		printSchedColab(*cfgPath, &policy, mgr, *agent, *cwd)
 	case "drain":

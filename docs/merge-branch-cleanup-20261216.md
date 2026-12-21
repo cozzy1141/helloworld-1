@@ -129,7 +129,12 @@ bridge laneq enqueue ... -merge-source fix/topic \
 - 源支存在：exit 0，可派发。
 - 源支不存在：exit 3，**不得派发 merge lane**；`-record` 追加一条
   `merge-source-blocked` JSONL（含 `dispatch_id`、`lane_id`、`source_ref`、
-  `status`、`exit_code`），且不会创建队列票据。
+  `status`、`exit_code`），且不会创建队列票据。远端缺失时再只读执行
+  `git rev-parse --verify --quiet refs/heads/<source>` 做未推支判定：
+  - 本地存在 → `status=unpushed`、`unpushed=true`、记录 `local_head`，
+    明确是「本地有提交但未推到远端」，不是匿名缺失；
+  - 本地也不存在 → `status=missing`。
+  两种情况都拒绝派发，判定结果写入 JSON 的 `sources[]`/`unpushed[]`。
 - `ls-remote` 失败：exit 1，记为 `merge-source-error`，绝不当作 missing。
 - 结算侧同样 fail-closed：未显式 `-allow-unpushed` 时，分支不在远端会以
   `branch_unpushed` 拒绝结算，而不是把本地提交当作已合入。
