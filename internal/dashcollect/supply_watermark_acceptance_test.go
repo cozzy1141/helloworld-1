@@ -53,10 +53,15 @@ func newSupplyReplay(t *testing.T) *supplyReplay {
 	}]}`)
 	writeFile(t, sessions, "")
 
+	// Keep the new stale-gap alert short-lived here so F2 still proves that the
+	// low-watermark alerts auto-close on recovery; the production hold is longer.
+	policy := bridgedb.DefaultSupplyPolicy()
+	policy.StaleHoldMS = 5 * 60 * 1000
 	return &supplyReplay{
 		dir: dir,
 		day: day,
 		opts: Options{
+			SupplyPolicy:        policy,
 			DBPath:              filepath.Join(dir, "bridge.db"),
 			BackendsPath:        backends,
 			LeasesPath:          leases,

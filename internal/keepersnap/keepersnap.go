@@ -240,6 +240,15 @@ func Collect(cfg Config) Snapshot {
 	if snap.Supply.Status == supplyread.StatusError && snap.Supply.Error != "" {
 		addErr("supply: %s", snap.Supply.Error)
 	}
+	// A stale watermark with no open stale alert is the silent failure this
+	// snapshot exists to surface. The alert is the writer's job; the keeper
+	// independently reports when it is missing.
+	if snap.Supply.Status == supplyread.StatusStale && snap.Supply.AgeS != nil &&
+		*snap.Supply.AgeS*1000 > bridgedb.DefaultSupplyPolicy().SampleMaxGapMS &&
+		!hasSupplyAlert(snap.Supply.OpenAlerts, bridgedb.SupplyRuleWatermarkStale+":supply") {
+		addErr("supply: watermark stale age=%s and no open %s alert",
+			time.Duration(*snap.Supply.AgeS)*time.Second, bridgedb.SupplyRuleWatermarkStale)
+	}
 
 	snap.Rev = revOf(snap)
 	return snap
@@ -476,6 +485,15 @@ func collectInbox(root string) (Inbox, []string) {
 
 // revOf 对规范化内容做稳定摘要：排除时间戳与 rev 本身，字段顺序由结构体
 // 与 encoding/json 的 map 排序保证一致，因此只有内容变化时 rev 才变化。
+func hasSupplyAlert(alerts []supplyread.Alert, dedupe string) bool {
+	for _, a := range alerts {
+		if a.DedupeKey == dedupe {
+			return true
+		}
+	}
+	return false
+}
+
 func collectSupply(dbPath string, nowMS int64) Supply {
 	// All pools present in the v9 ledger are surfaced; only the core pools
 	// (colab/kaggle/resident) gate the aggregate freshness status.

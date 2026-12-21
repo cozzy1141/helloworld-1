@@ -46,6 +46,7 @@ func cmdDB(args []string) {
 	statusPath := fs.String("relay-status", relayctl.DefaultStatusPath(), "legacy relay-status.json（只读）")
 	providerStatusDir := fs.String("provider-status-dir", "", "provider-status JSON 目录（只读；空=按 dash 默认目录发现）")
 	jsonOut := fs.Bool("json", false, "输出 JSON")
+	supplyMaxAge := fs.Duration("max-age", 0, "supply: 超过该年龄视为 stale 并 exit 1（0=只显示）")
 	dryRun := fs.Bool("dry-run", false, "import/prune: 只统计，不写统一 DB")
 	credLane := fs.String("lane", "", "cred-events/cred-denials: lane 过滤")
 	credRepo := fs.String("repo", "", "cred-events/cred-denials: repo 过滤")
@@ -97,7 +98,7 @@ func cmdDB(args []string) {
 	case "health":
 		dbHealth(*dbPath, *jsonOut)
 	case "supply":
-		dbSupply(*dbPath, *jsonOut)
+		dbSupply(*dbPath, *jsonOut, *supplyMaxAge)
 	case "sched-telemetry":
 		dbSchedTelemetry(*dbPath, *jsonOut)
 	case "migrate":

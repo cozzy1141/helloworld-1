@@ -227,3 +227,64 @@ func TestSupplyStaleGapOpensAlert(t *testing.T) {
 		t.Fatalf("duplicate open transition on healthy round: %v", tr)
 	}
 }
+
+func TestSupplyStaleAlertHoldsThenCloses(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, Options{Path: filepath.Join(t.TempDir(), "bridge.db"), NoRegister: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	pol := DefaultSupplyPolicy()
+	pol.StaleHoldMS = 2 * 60 * 1000
+	base := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC).UnixMilli()
+	in := SupplyWatermarkInput{ObservedAtMS: base, Policy: pol}
+	if _, err := st.RecordSupplyWatermark(ctx, in); err != nil {
+		t.Fatal(err)
+	}
+	in.ObservedAtMS = base + 16*60*1000
+	if tr, err := st.RecordSupplyWatermark(ctx, in); err != nil || !hasSupplyTransition(tr, SupplyRuleWatermarkStale, "supply", SupplyAlertOpen) {
+		t.Fatalf("gap: transitions=%v err=%v", tr, err)
+	}
+	in.ObservedAtMS += 60 * 1000
+	if tr, err := st.RecordSupplyWatermark(ctx, in); err != nil || len(tr) != 0 {
+		t.Fatalf("held alert must not close or reopen: transitions=%v err=%v", tr, err)
+	}
+	in.ObservedAtMS += 2 * 60 * 1000
+	if tr, err := st.RecordSupplyWatermark(ctx, in); err != nil || !hasSupplyTransition(tr, SupplyRuleWatermarkStale, "supply", SupplyAlertClosed) {
+		t.Fatalf("hold expiry: transitions=%v err=%v", tr, err)
+	}
+}
+
+func TestSupplyStaleAlertEscapeHatch(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, Options{Path: filepath.Join(t.TempDir(), "bridge.db"), NoRegister: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	pol := DefaultSupplyPolicy()
+	pol.StaleAlertDisabled = true
+	base := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC).UnixMilli()
+	in := SupplyWatermarkInput{ObservedAtMS: base, Policy: pol}
+	if _, err := st.RecordSupplyWatermark(ctx, in); err != nil {
+		t.Fatal(err)
+	}
+	in.ObservedAtMS = base + 16*60*1000
+	tr, err := st.RecordSupplyWatermark(ctx, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tr) != 0 {
+		t.Fatalf("escape hatch must suppress stale transitions: %v", tr)
+	}
+	sum, err := st.SupplySummary(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasOpenSupplyAlert(sum, "watermark_stale:supply") {
+		t.Fatalf("escape hatch must suppress stale alert: %v", sum.OpenAlerts)
+	}
+}

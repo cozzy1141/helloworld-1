@@ -127,10 +127,19 @@ func CollectOnce(ctx context.Context, opts Options) (Result, error) {
 	opts = normalizeOptions(opts)
 	nowMS := opts.Now().UnixMilli()
 	res := Result{Target: opts.DBPath, ObservedAtMS: nowMS, Skipped: []string{}}
+	var readErrs []error
+	skipRead := func(domain string, err error) {
+		res.Skipped = append(res.Skipped, domain+":"+err.Error())
+		readErrs = append(readErrs, fmt.Errorf("%s: %w", domain, err))
+	}
 
+	// Source read failures are recorded but never abort the pass: supply
+	// sampling and the relay mirror must still run, otherwise one malformed
+	// legacy file silently freezes pool_watermark until someone fixes it.
 	compsPresent, comps, err := ReadComponents(opts.BackendsPath, nowMS)
 	if err != nil {
-		return res, fmt.Errorf("collect-dash/components: %w", err)
+		skipRead("components", err)
+		compsPresent, comps = false, nil
 	}
 	if !compsPresent {
 		res.Skipped = append(res.Skipped, "components:"+opts.BackendsPath)
@@ -138,17 +147,20 @@ func CollectOnce(ctx context.Context, opts Options) (Result, error) {
 
 	leasesPresent, leases, err := ReadLeases(opts.LeasesPath, nowMS)
 	if err != nil {
-		return res, fmt.Errorf("collect-dash/leases: %w", err)
+		skipRead("leases", err)
+		leasesPresent, leases = false, nil
 	}
 	legacyLeaseRows := append([]bridgedb.DashLease(nil), leases...)
 	leaseSources := LeaseSources(opts.ColabLeasePath, opts.KaggleLeasePath, opts.ModelScopeLeasePath, opts.ModelScopeAILeasePath)
 	colabPresent, err := LeaseSourcesPresent(leaseSources)
 	if err != nil {
-		return res, fmt.Errorf("collect-dash/colab-leases: %w", err)
+		skipRead("colab-leases", err)
+		colabPresent = false
 	}
 	if colabPresent {
 		if err := AppendColabLeases(leaseSources, nowMS, &leases); err != nil {
-			return res, fmt.Errorf("collect-dash/colab-leases: %w", err)
+			skipRead("colab-leases", err)
+			colabPresent = false
 		}
 	}
 	if !leasesPresent {
@@ -175,7 +187,9 @@ func CollectOnce(ctx context.Context, opts Options) (Result, error) {
 	}
 	events, sessionsPresent, err := ReadSessionlog(opts.SessionsPath)
 	if err != nil {
-		return res, fmt.Errorf("collect-dash/sessions: %w", err)
+		skipRead("sessions", err)
+		res.Skipped = append(res.Skipped, "events:"+err.Error())
+		sessionsPresent, events = false, nil
 	}
 	if !sessionsPresent {
 		res.Skipped = append(res.Skipped, "sessions:"+opts.SessionsPath)
@@ -206,6 +220,10 @@ func CollectOnce(ctx context.Context, opts Options) (Result, error) {
 	}
 	if err := publishDashSnapshot(ctx, opts, snap, &res, sizes); err != nil {
 		return res, err
+	}
+	if len(readErrs) > 0 {
+		return res, fmt.Errorf("collect-dash: %d source read error(s), partial snapshot published: %w",
+			len(readErrs), errors.Join(readErrs...))
 	}
 	return res, nil
 }
