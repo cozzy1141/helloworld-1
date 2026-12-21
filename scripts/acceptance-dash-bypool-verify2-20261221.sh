@@ -170,7 +170,13 @@ r = s["session_reconcile"]
 src = {x["key"]: x for x in r["sources"]}
 relay = src["relay_agents"]
 print("reconcile_relay=" + json.dumps({k: relay.get(k) for k in ("status", "count", "by_pool", "age_s")}, sort_keys=True))
-assert relay["count"] == 6 and "by_pool" not in relay, relay
+assert relay["count"] == 6, relay
+# 7322 added by_pool to the relay source; unattributed groups are disclosed in
+# detail, so by_pool + unattributed must reconcile to the total.
+import re
+m = re.search(r"unattributed=(\d+)", relay.get("detail", ""))
+unattributed = int(m.group(1)) if m else 0
+assert sum(relay["by_pool"].values()) + unattributed == relay["count"], relay
 assert sum(relay_got.values()) == relay["count"], (relay_got, relay["count"])
 
 tr = s["session_transcripts"]

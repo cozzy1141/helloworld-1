@@ -344,6 +344,34 @@ func relayAgentsByPool(groups []ObservedRelayGroup, classify func(string) string
 	return out
 }
 
+// relayObservedPools returns the pools that relay groups actually cover. A
+// pool absent here must not be written with relay_observed=1: that would turn
+// "relay did not report this pool" into a measured zero.
+func relayObservedPools(groups []ObservedRelayGroup, classify func(string) string) map[string]bool {
+	out := map[string]bool{}
+	for _, g := range groups {
+		named := false
+		seen := map[string]bool{}
+		for _, names := range [][]string{g.Members, g.Backends} {
+			for _, name := range names {
+				name = strings.TrimSpace(name)
+				if name == "" || seen[name] {
+					continue
+				}
+				seen[name] = true
+				named = true
+				out[classify(name)] = true
+			}
+		}
+		if !named && g.Agents > 0 {
+			// relayAgentsByPool falls back to resident for a group with no
+			// member/backend names.
+			out[SupplyPoolResident] = true
+		}
+	}
+	return out
+}
+
 func distributeSupplyAgents(out map[string]int, weights map[string]int, n int) {
 	keys := make([]string, 0, len(weights))
 	total := 0
@@ -535,6 +563,7 @@ func (s *Store) RecordSupplyWatermark(ctx context.Context, in SupplyWatermarkInp
 			relayObserved = true
 		}
 		agents := relayAgentsByPool(groups, classifier.classify)
+		observedPools := relayObservedPools(groups, classifier.classify)
 		providerRows, err := loadProviderRowsTx(ctx, tx)
 		if err != nil {
 			return err
@@ -548,6 +577,7 @@ func (s *Store) RecordSupplyWatermark(ctx context.Context, in SupplyWatermarkInp
 				successor = sig.SuccessorState
 			}
 			relayN := agents[pool]
+			poolRelayObserved := relayObserved && observedPools[pool]
 			activeN := active[pool]
 			if _, err := tx.ExecContext(ctx, `INSERT INTO pool_watermark
 				(observed_at_ms,pool,relay_agents,relay_observed,provider_active,provider_observed,
@@ -563,7 +593,7 @@ func (s *Store) RecordSupplyWatermark(ctx context.Context, in SupplyWatermarkInp
 				 telemetry_bytes=excluded.telemetry_bytes,
 				 telemetry_observed=excluded.telemetry_observed,
 				 df_free_bytes=excluded.df_free_bytes, df_observed=excluded.df_observed`,
-				nowMS, pool, relayN, boolInt(relayObserved), activeN, boolInt(providerObserved[pool]),
+				nowMS, pool, relayN, boolInt(poolRelayObserved), activeN, boolInt(providerObserved[pool]),
 				activeN-relayN, sig.CooldownUntilMax, successor, in.TelemetryBytes,
 				boolInt(in.TelemetryObserved), in.DFFreeBytes, boolInt(in.DFObserved)); err != nil {
 				return fmt.Errorf("bridgedb: supply watermark insert %s: %w", pool, err)
