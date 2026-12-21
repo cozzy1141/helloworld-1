@@ -4,7 +4,7 @@
 - marker：`LEASE-WATERMARK-VERIFY2-DONE`
 - 基线：`origin/beta@db76d113`（本路克隆后 beta 头；隔离目录 `/work/bridge-wm2-0933`）
 - 会话临时目录：`/tmp/lane-0933-wm2/`
-- 结论：**生产 09:18 的三池台数与 30 分钟持续性在本环境查不到，判 UNKNOWN，不猜。** 代码/真实 relay 冒烟能确认的是：供给口径必须用 `relay_agents`（relay 实际接受的注册），`provider_active` 只是诊断差值；`starting` 租约会被 relay 接受并计入 `relay_agents`，但 `provider_status` 里仍是 `starting`，**不计入 `provider_active`**，因此 `active_minus_agents` 可以为负。`active=4` 单独不能证明 `relay>=4`（本路真实冒烟复现了 `active=4 relay=1 gap=3`）。
+- 结论：**生产 09:18 的三池台数与 30 分钟持续性在本环境查不到，判 UNKNOWN，不猜。** 代码/真实 relay 冒烟能确认的是：供给口径必须用 `relay_agents`（relay 实际接受的注册），`provider_active` 只是诊断差值；`starting` 租约会被 relay 接受并计入 `relay_agents`，但 `provider_status` 里仍是 `starting`，**不计入 `provider_active`**，因此 `active_minus_agents` 可以为负。`active=4` 单独不能证明 `relay>=4`（本路真实冒烟复现了 `active=4 relay=1 gap=3`，以及 4/1/1 后变薄到 3/1/1 而 active 仍为 4）。
 
 ## 0. Gate0 / 环境
 
@@ -81,6 +81,22 @@ open: active_agents_gap:colab  "colab provider_active=4 relay_agents=1 gap=3 for
 
 即**真实链路复现了“provider active=4 但 relay=1”**：`active>=4` 不能推出 `relay>=4`。
 
+第三轮（4/1/1 与变薄）：同一真实 relay group 28881 再挂 colab-b/c/d 三台执行端（租约均 active），真实 `/v1/agents` 为 `count=4 names=['colab-a','colab-b','colab-c','colab-d']`；provider-status 写 colab-a..d 全 active，新库采样：
+
+```
+AT 4/1/1: colab=(relay=4, active=4, diff=0) kaggle=(1,1,0) resident=(1,1,0)
+open: pool_agents_low:kaggle, pool_agents_low:resident
+```
+
+随后只杀掉 colab-d 执行端（provider-status 行故意保留为 active，模拟陈旧行），真实 relay 变为 `count=3`，再采样两轮（压缩 active 窗口 1s）：
+
+```
+AFTER THIN: colab=(relay=3, active=4, diff=1) kaggle=(1,1,0) resident=(1,1,0)
+open: active_agents_gap:colab  "colab provider_active=4 relay_agents=3 gap=1 for 1s"
+```
+
+这直接说明：**4/1/1 可以被真实 relay/真实 DB 链路复现；但变薄到 3/1/1 时 provider_active 仍是 4**。所以“active>=4”在变薄后仍为真，不能拿来判持续；必须看 `relay_agents` 的逐轮样本。
+
 相关测试：
 
 ```
@@ -105,8 +121,9 @@ PASS
 | 09:18 provider-status 差值 | **UNKNOWN** | 同上；没有当次 provider_status 行 |
 | starting 注册落点 | **已确认**：relay agents 计入，provider_active 不计入 | 真实 relay 接受 starting 注册 + `UnifiedState(starting)=starting` + `providerActiveByPool` 只数 active |
 | `active>=4` 是否等于 `relay>=4` | **否** | 真实冒烟 `active=4 relay=1 gap=3`；starting 时反向可为负 |
+| 4/1/1 样本 | **可复现**（真实 relay + 真实 DB） | 第三轮 `colab relay=4 active=4`；`/v1/agents count=4` |
 | 30 分钟持续 | **UNKNOWN** | 无生产样本；代码也没有该高位持续判定器 |
-| 变薄 | **UNKNOWN**（生产）；**可检**（若拿到样本：relay 三池任一低于 4 即打断） | 现有 `pool_watermark` 逐轮样本 + 低水位规则 |
+| 变薄 | **UNKNOWN**（生产）；**冒烟可检** | 真实 relay 4→3 时 `provider_active` 仍 4，`active_agents_gap` 打开；生产样本缺失 |
 
 ## 6. 新问题 / 限制
 
