@@ -644,3 +644,16 @@ func TestCollectOnceSourceReadErrorStillSamplesSupply(t *testing.T) {
 		t.Fatal("supply watermark was not sampled after a source read error")
 	}
 }
+
+func TestFinishDashSupplyErrorIsNotOK(t *testing.T) {
+	res := Result{}
+	finishDashSupply(&res, Options{InboxRoot: t.TempDir()}, bridgedb.DashSyncResult{SupplyError: "insert failed"})
+	if res.OK {
+		t.Fatal("supply write error must not be reported as OK")
+	}
+	ok := Result{}
+	finishDashSupply(&ok, Options{InboxRoot: t.TempDir()}, bridgedb.DashSyncResult{})
+	if !ok.OK {
+		t.Fatal("successful supply write must be OK")
+	}
+}

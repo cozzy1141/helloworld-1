@@ -399,11 +399,13 @@ func applyDashSync(res *Result, out bridgedb.DashSyncResult, sizes dashDomainSiz
 func finishDashSupply(res *Result, opts Options, out bridgedb.DashSyncResult) {
 	if out.SupplyError != "" {
 		res.Skipped = append(res.Skipped, "supply:"+out.SupplyError)
+		res.OK = false
+	} else {
+		res.OK = true
 	}
 	if err := writeSupplyInbox(opts.InboxRoot, out.SupplyAlerts); err != nil {
 		res.Skipped = append(res.Skipped, "supply-inbox:"+err.Error())
 	}
-	res.OK = true
 }
 
 // Run executes CollectOnce immediately and then on each interval until ctx is
@@ -433,6 +435,10 @@ func RunWithTimeout(ctx context.Context, opts Options, interval, timeout time.Du
 		cancel()
 		if err != nil {
 			logf("collect-dash: %v", err)
+			return
+		}
+		if !res.OK {
+			logf("collect-dash: NOT OK (supply write failed): %s", res.Summary())
 			return
 		}
 		logf("collect-dash: %s", res.Summary())

@@ -154,6 +154,11 @@ func cmdDash(args []string) {
 	deleteDrain := fs.Duration("device-delete-drain", 30*time.Second, "删除设备时停止新会话的排空窗口")
 	deleteWait := fs.Duration("device-delete-wait", 15*time.Second, "删除设备时等待会话归零的上限")
 	fs.Parse(args)
+	if *collectInterval > 0 && strings.EqualFold(strings.TrimSpace(os.Getenv(bridgedb.ModeEnv)), "service") &&
+		strings.TrimSpace(*bridgeDBSocket) == "" {
+		fmt.Fprintln(os.Stderr, "bridge dash: BRIDGE_DB_MODE=service 时进程内 collect 需要 -bridge-db-socket/BRIDGE_DB_SOCKET（否则单写者锁会让采集静默停更）")
+		os.Exit(2)
+	}
 
 	// 凭据解析：-auth-file 优先；两者同给时只提示覆盖，绝不回显口令值。
 	if *authFile != "" && flagWasSet(fs, "auth") {
