@@ -1,6 +1,11 @@
 package dynconc
 
-import "testing"
+import (
+	"context"
+	"testing"
+
+	"github.com/stickland1101/bridge/internal/bridgedb"
+)
 
 // P0 no-18-cap acceptance (fail-first). The old code clamped every decision to
 // the 8..18 user frame and treated 8 as a floor. The revised contract is:
@@ -30,5 +35,41 @@ func TestNo18CapWatermarkIsNotAFloor(t *testing.T) {
 	dec, _ := Decide(obs, DefaultPolicy(), State{Target: 5}, obs.AtMS)
 	if dec.Clamped != 5 {
 		t.Fatalf("clamped=%d, want hold 5: watermark 8 must not force a floor", dec.Clamped)
+	}
+	if !HasReason(dec, ReasonBelowWatermark) {
+		t.Fatalf("reasons=%s, want below_watermark warning", reasons(dec))
+	}
+}
+
+// The shipped revision-1 default had hard_max=user_max=18. It is migrated to
+// unlimited on load; a later explicit write (revision > 1) is preserved.
+func TestNo18CapLegacyPolicyMigratesOnLoad(t *testing.T) {
+	ctx := context.Background()
+	db := testStore(t)
+	legacy := `{"hard_max":18,"user_max":18}`
+	if err := db.SaveDynconcPolicy(ctx, bridgedb.DynconcPolicyRecord{
+		Revision: 1, UpdatedAtMS: 1, PolicyJSON: legacy,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	p, err := LoadPolicy(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.HardMax != 0 || p.UserMax != 0 {
+		t.Fatalf("legacy revision-1 policy loaded hard=%d user=%d, want 0/0", p.HardMax, p.UserMax)
+	}
+
+	if err := db.SaveDynconcPolicy(ctx, bridgedb.DynconcPolicyRecord{
+		Revision: 2, UpdatedAtMS: 2, PolicyJSON: legacy,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	p, err = LoadPolicy(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.HardMax != 18 || p.UserMax != 18 {
+		t.Fatalf("explicit revision-2 policy loaded hard=%d user=%d, want 18/18", p.HardMax, p.UserMax)
 	}
 }
