@@ -28,7 +28,7 @@ func TestEvaluateStaleIsUnknownAndMissedIsSuspect(t *testing.T) {
 		// 第一帧只是恢复起点，不应直接 HEALTHY。
 		t.Fatalf("first frame state=%s, want SUSPECT (recovering)", rec.State)
 	}
-	rec = Evaluate(rec, Input{Now: base.Add(21 * time.Second), Config: cfg, Frame: frameAt(2, base.Add(21 * time.Second)), HasTelemetry: true})
+	rec = Evaluate(rec, Input{Now: base.Add(21 * time.Second), Config: cfg, Frame: frameAt(2, base.Add(21*time.Second)), HasTelemetry: true})
 	if rec.State != StateHealthy {
 		t.Fatalf("second frame after recoverAfter state=%s, want HEALTHY", rec.State)
 	}
@@ -48,7 +48,7 @@ func TestEvaluateSingleFrameDoesNotReviveDead(t *testing.T) {
 	cfg := Config{IntervalMS: 10_000}.Normalized()
 	base := time.Unix(3000, 0)
 	rec := Evaluate(Record{}, Input{Now: base, Config: cfg, Frame: frameAt(1, base), HasTelemetry: true})
-	rec = Evaluate(rec, Input{Now: base.Add(21 * time.Second), Config: cfg, Frame: frameAt(2, base.Add(21 * time.Second)), HasTelemetry: true})
+	rec = Evaluate(rec, Input{Now: base.Add(21 * time.Second), Config: cfg, Frame: frameAt(2, base.Add(21*time.Second)), HasTelemetry: true})
 	if rec.State != StateHealthy {
 		t.Fatalf("setup state=%s", rec.State)
 	}
@@ -58,12 +58,12 @@ func TestEvaluateSingleFrameDoesNotReviveDead(t *testing.T) {
 		t.Fatalf("tunnel down state=%s, want DEAD", rec.State)
 	}
 	// 一帧不能复活：仍在恢复窗口外只算 recovering/SUSPECT
-	rec = Evaluate(rec, Input{Now: base.Add(23 * time.Second), Config: cfg, Frame: frameAt(3, base.Add(23 * time.Second)), HasTelemetry: true})
+	rec = Evaluate(rec, Input{Now: base.Add(23 * time.Second), Config: cfg, Frame: frameAt(3, base.Add(23*time.Second)), HasTelemetry: true})
 	if rec.State == StateHealthy {
 		t.Fatalf("one frame revived DEAD: %+v", rec)
 	}
 	// 持续健康（>=recoverAfter 的第二帧）才回 HEALTHY
-	rec = Evaluate(rec, Input{Now: base.Add(44 * time.Second), Config: cfg, Frame: frameAt(4, base.Add(44 * time.Second)), HasTelemetry: true})
+	rec = Evaluate(rec, Input{Now: base.Add(44 * time.Second), Config: cfg, Frame: frameAt(4, base.Add(44*time.Second)), HasTelemetry: true})
 	if rec.State != StateHealthy {
 		t.Fatalf("sustained recovery state=%s, want HEALTHY", rec.State)
 	}

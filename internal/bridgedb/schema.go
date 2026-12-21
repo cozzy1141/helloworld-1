@@ -872,6 +872,9 @@ CREATE INDEX idx_lane_evaluations_failure ON lane_evaluations(failure_class, eva
 
 const laneAuthoritySchemaVersion = 8
 
+// executorHeartbeatSchemaVersion adds the executor heartbeat state table.
+const executorHeartbeatSchemaVersion = 9
+
 // schemaV8 adds lane provenance after beta's source_observations migration.
 // Renumbered from V5 to V8 during batch-E integration: V5 is deploy canary
 // results, V6 is executor memory telemetry, and V7 is lane ledger evaluations.
@@ -880,6 +883,45 @@ const laneAuthoritySchemaVersion = 8
 const schemaV8 = `
 ALTER TABLE lane_queue ADD COLUMN authority TEXT NOT NULL DEFAULT 'unclassified'
 	CHECK (authority IN ('unclassified','native','legacy_mirror'));
+`
+
+// schemaV9 persists the executor heartbeat state machine (phase 1 shadow).
+// One row per executor is the single writer's current-state projection:
+// nullable resource columns keep "unknown" distinct from a measured zero, and
+// the state/reason/healthy-since columns carry the hysteresis record so a
+// restarted consumer can resume instead of reviving a dead executor on one
+// frame. History is deliberately not stored here: frames are high-frequency
+// and the shadow phase only needs the current verdict plus timestamps.
+const schemaV9 = `
+CREATE TABLE IF NOT EXISTS executor_heartbeat_state (
+	executor TEXT PRIMARY KEY,
+	state TEXT NOT NULL CHECK (state IN ('UNKNOWN','HEALTHY','SUSPECT','DEAD')),
+	reason TEXT NOT NULL DEFAULT '',
+	source TEXT NOT NULL DEFAULT 'unknown' CHECK (source IN ('resident','colab_lab','unknown')),
+	lease_kind TEXT NOT NULL DEFAULT '',
+	lease_id TEXT NOT NULL DEFAULT '',
+	lease_status TEXT NOT NULL DEFAULT '',
+	lease_expires_at_ms INTEGER CHECK (lease_expires_at_ms IS NULL OR lease_expires_at_ms > 0),
+	accelerator TEXT NOT NULL DEFAULT '',
+	host TEXT NOT NULL DEFAULT '',
+	os TEXT NOT NULL DEFAULT '',
+	version TEXT NOT NULL DEFAULT '',
+	uptime_s INTEGER CHECK (uptime_s IS NULL OR uptime_s >= 0),
+	cpu_cores INTEGER CHECK (cpu_cores IS NULL OR cpu_cores > 0),
+	mem_total_mb INTEGER CHECK (mem_total_mb IS NULL OR mem_total_mb >= 0),
+	mem_avail_mb INTEGER CHECK (mem_avail_mb IS NULL OR mem_avail_mb >= 0),
+	load1 REAL CHECK (load1 IS NULL OR load1 >= 0),
+	running_sessions INTEGER CHECK (running_sessions IS NULL OR running_sessions >= 0),
+	capabilities TEXT NOT NULL DEFAULT '[]',
+	last_seq INTEGER NOT NULL DEFAULT 0 CHECK (last_seq >= 0),
+	last_frame_at_ms INTEGER CHECK (last_frame_at_ms IS NULL OR last_frame_at_ms > 0),
+	consecutive_healthy INTEGER NOT NULL DEFAULT 0 CHECK (consecutive_healthy >= 0),
+	healthy_since_ms INTEGER CHECK (healthy_since_ms IS NULL OR healthy_since_ms > 0),
+	updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms > 0),
+	CHECK (length(executor) BETWEEN 1 AND 256)
+);
+CREATE INDEX IF NOT EXISTS idx_executor_heartbeat_state_state
+	ON executor_heartbeat_state(state, updated_at_ms DESC);
 `
 
 var migrations = []migration{
@@ -891,6 +933,7 @@ var migrations = []migration{
 	{Version: 6, Name: "executor_memory_telemetry", SQL: schemaV6},
 	{Version: 7, Name: "lane_ledger_evaluations", SQL: schemaV7},
 	{Version: laneAuthoritySchemaVersion, Name: "lane_queue_authority", SQL: schemaV8},
+	{Version: executorHeartbeatSchemaVersion, Name: "executor_heartbeat_state", SQL: schemaV9},
 }
 
 const schemaMigrationsSQL = `
