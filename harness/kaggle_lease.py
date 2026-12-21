@@ -3828,20 +3828,30 @@ class KaggleLeaseController:
         """
         if not self.cfg.provisioning:
             return 0
-        pending_accounts = {
-            r.get("account") for r in self.store.all() if r.get("successor_needed")
+        pending = [r for r in self.store.all() if r.get("successor_needed")]
+        pending_accounts = {r.get("account") for r in pending}
+        # 真正 push 失败后的退避要尊重：否则 _start_successors 刚失败写回
+        # successor_next_at，_ensure_pool 又以 0→1 为由同 tick 再推一次，
+        # 退避失效且重复烧 starts 预算。attempts=0 的 next_at 只是相位门
+        # 写回的等待时刻，不应挡住冷启动。
+        push_backoff_accounts = {
+            r.get("account")
+            for r in pending
+            if _as_int(r.get("successor_attempts")) > 0
+            and now < _as_float(r.get("successor_next_at"))
         }
         started = 0
         marker = self._sentinel_marker()
         for account in self.accounts:
             if not account.enabled:
                 continue
-            if (
-                account.slug in pending_accounts
-                and self._live_count(account, self.store.all()) > 0
+            if account.slug in pending_accounts and (
+                self._live_count(account, self.store.all()) > 0
+                or account.slug in push_backoff_accounts
             ):
-                # live>0 才把账号留给接班逻辑；live=0 时 pending successor
-                # 的 successor_next_at 不能阻断 0→1 的首次补台。
+                # live>0 才把账号留给接班逻辑；live=0 时只有“相位门等待”
+                # 的 successor_next_at 不能阻断 0→1 的首次补台，push 失败的
+                # 指数退避仍然生效。
                 continue
             if self._live_count(account, self.store.all()) >= max(1, account.max_concurrent):
                 continue
