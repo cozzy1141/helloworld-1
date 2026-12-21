@@ -996,6 +996,64 @@ CREATE INDEX idx_sched_replenish_status ON sched_replenish_observations(status, 
 CREATE INDEX idx_sched_replenish_trigger ON sched_replenish_observations(trigger_kind, kind, trigger_at_ms DESC);
 `
 
+// schemaV11 persists the dynamic-concurrency shadow controller: one policy
+// row (hot-reloadable), one AIMD/breaker state row, and the per-tick decision
+// log with its four metric groups. It is observation-only: nothing here is a
+// dispatch authority, so a shadow tick can never move a lane.
+const dynconcSchemaVersion = 11
+const schemaV11 = `
+CREATE TABLE dynconc_policy (
+	id INTEGER PRIMARY KEY CHECK (id = 1),
+	revision INTEGER NOT NULL CHECK (revision >= 0),
+	updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms > 0),
+	policy_json TEXT NOT NULL CHECK (length(policy_json) <= 65536)
+);
+
+CREATE TABLE dynconc_state (
+	id INTEGER PRIMARY KEY CHECK (id = 1),
+	target INTEGER NOT NULL CHECK (target >= 0),
+	breaker_until_ms INTEGER NOT NULL DEFAULT 0 CHECK (breaker_until_ms >= 0),
+	breaker_level INTEGER NOT NULL DEFAULT 0 CHECK (breaker_level >= 0),
+	last_spawn_success REAL,
+	last_long_stop REAL,
+	last_429 INTEGER,
+	updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms > 0)
+);
+
+CREATE TABLE dynconc_ticks (
+	tick_id TEXT PRIMARY KEY CHECK (length(tick_id) BETWEEN 1 AND 128),
+	at_ms INTEGER NOT NULL CHECK (at_ms > 0),
+	mode TEXT NOT NULL CHECK (mode IN ('shadow','enforce')),
+	old_target INTEGER NOT NULL,
+	desired INTEGER NOT NULL,
+	clamped INTEGER NOT NULL,
+	reason_codes TEXT NOT NULL DEFAULT '',
+	breaker_state TEXT NOT NULL DEFAULT '',
+	breaker_until_ms INTEGER NOT NULL DEFAULT 0,
+	input_summary TEXT NOT NULL DEFAULT '',
+	policy_revision INTEGER NOT NULL DEFAULT 0,
+	metrics_json TEXT NOT NULL DEFAULT '{}',
+	created_at_ms INTEGER NOT NULL CHECK (created_at_ms > 0),
+	CHECK (length(reason_codes) <= 4096),
+	CHECK (length(input_summary) <= 4096),
+	CHECK (length(metrics_json) <= 262144)
+);
+CREATE INDEX idx_dynconc_ticks_at ON dynconc_ticks(at_ms DESC);
+
+CREATE TABLE dynconc_metrics (
+	tick_id TEXT NOT NULL,
+	group_name TEXT NOT NULL CHECK (group_name IN ('supply','demand','inflight','control')),
+	known INTEGER NOT NULL CHECK (known IN (0,1)),
+	source TEXT NOT NULL DEFAULT '',
+	observed_at_ms INTEGER NOT NULL DEFAULT 0,
+	payload_json TEXT NOT NULL DEFAULT '{}',
+	PRIMARY KEY (tick_id, group_name),
+	CHECK (length(source) <= 256),
+	CHECK (length(payload_json) <= 262144)
+);
+CREATE INDEX idx_dynconc_metrics_group ON dynconc_metrics(group_name, tick_id);
+`
+
 var migrations = []migration{
 	{Version: 1, Name: "initial_unified_schema", SQL: schemaV1},
 	{Version: 2, Name: "cross_executor_mailbox_v1", SQL: schemaV2},
@@ -1007,6 +1065,7 @@ var migrations = []migration{
 	{Version: laneAuthoritySchemaVersion, Name: "lane_queue_authority", SQL: schemaV8},
 	{Version: supplyWatermarkSchemaVersion, Name: "pool_supply_watermark", SQL: schemaV9},
 	{Version: schedTelemetrySchemaVersion, Name: "sched_telemetry_policy", SQL: schemaV10},
+	{Version: dynconcSchemaVersion, Name: "dynconc_shadow_controller", SQL: schemaV11},
 }
 
 const schemaMigrationsSQL = `
