@@ -217,13 +217,12 @@ class DiskRetentionCronInstallTest(unittest.TestCase):
             self.assertIn("alert=written", proc.stdout)
 
             svc = unit_dir / SYSTEMD_SERVICE.name
-            svc.write_text(
-                svc.read_text(encoding="utf-8").replace(
-                    "ExecStart=/usr/bin/python3 %h/bridge/deploy/"
-                    "disk-retention.py\n",
-                    "ExecStart=/usr/bin/python3 %h/bridge/deploy/"
-                    "disk-retention.py --apply\n", 1),
-                encoding="utf-8")
+            lines = svc.read_text(encoding="utf-8").splitlines()
+            for i, line in enumerate(lines):
+                if line.startswith("ExecStart=") and "--apply" not in line:
+                    lines[i] = line + " --apply"
+                    break
+            svc.write_text("\n".join(lines) + "\n", encoding="utf-8")
             proc = self.run_installer(
                 "--check", "--no-smoke", "--systemd-dir", unit_dir)
             self.assertEqual(proc.returncode, 1)

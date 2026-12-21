@@ -61,7 +61,10 @@ class DiskRetentionWiringTest(unittest.TestCase):
         env.update({"HOME": str(home), "TMPDIR": str(tmp / "tmpdir")})
         (tmp / "tmpdir").mkdir()
         env.pop("BRIDGE_DISK_RETENTION_DISABLED", None)
-        args = list(argv) + [
+        # Remap every owner path spelling into the isolated HOME: %h for the
+        # systemd unit and /home/collin for the cron line (heartbeat/log).
+        args = [a.replace("%h", str(home)).replace("/home/collin", str(home))
+                for a in argv] + [
             "--root", str(tmp / "missing-tree"),
             "--index", str(tmp / "index.jsonl"),
             "--lock", str(tmp / "lock"),
