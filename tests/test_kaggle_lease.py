@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "harness"))
 
 import kaggle_lease as kl  # noqa: E402
+import kaggle_slot_backends as ksb  # noqa: E402
 
 NONCE = "nonce-plaintext-abc123-DO-NOT-LEAK"
 FAKE_KEY = "fake-kaggle-key-not-real"
@@ -366,6 +367,63 @@ def test_slot_templates_match_register_names():
         assert doc["lease_file"] == "~/.config/bridge/kaggle-lease.json"
         ports.add(port)
     assert len(ports) == len(expected)  # 端口互不撞车
+
+
+def test_kaggle_slot_count_reconciles_with_relay_templates():
+    # 对账：kaggle-accounts.json 的启用账号并发槽位 ↔ relay-backends 模板 ↔
+    # 合并健康端口表。模板是注册名/端口的唯一来源；槽位超过模板数时由
+    # kaggle_slot_backends 动态顺延。孤儿模板、端口撞车、agents 名单漂移
+    # 都说明“Kaggle 台数”和 relay 注册口径已经对不上。
+    accounts = kl.load_accounts(ROOT / "harness" / "kaggle-accounts.json")
+    enabled = [a for a in accounts if a.enabled]
+    assert enabled, "至少要有一个启用账号"
+    templates = {
+        name: doc
+        for name, doc in ksb.template_docs().items()
+        if doc.get("kind") == "kaggle"
+    }
+    merged = ksb.merged_health_ports()
+    claimed: dict[int, str] = {}
+    slot_names: set[str] = set()
+    for acct in enabled:
+        plan = ksb.slot_ports(acct.slug, acct.max_concurrent)
+        assert sorted(plan) == list(range(acct.max_concurrent))
+        for slot, info in plan.items():
+            name, port = info["name"], info["port"]
+            assert name == ksb.backend_name(acct.slug, slot)
+            assert merged.get(name) == port
+            assert port not in claimed, (port, name, claimed.get(port))
+            claimed[port] = name
+            slot_names.add(name)
+            if name in templates:
+                doc = templates[name]
+                assert doc["kind"] == "kaggle"
+                assert doc["agents"], f"{name} 未声明 agents"
+                assert doc["listen"]["relay"] == 18882
+                assert kl.policy_sessions_max(name) == doc["sessions"]["max"]
+    # 没有“无主模板”：每份 kaggle 模板都对应一个启用账号的槽位。
+    assert set(templates) <= slot_names, sorted(set(templates) - slot_names)
+    # 单 relay 组：所有 kaggle 模板共用一个 relay 端口和同一份 agents 名单。
+    assert {d["listen"]["relay"] for d in templates.values()} == {18882}
+    assert len({tuple(d["agents"]) for d in templates.values()}) == 1
+
+
+def test_dynamic_slot_ports_do_not_collide_across_accounts(tmp_path):
+    # 两个账号各自只有 slot0 模板：slot>=5 的动态端口必须全局唯一，
+    # 不能每个 slug 都从 19024 重新起算。
+    for slug, port in (("alpha", 19018), ("beta", 19020)):
+        doc = {
+            "name": f"kaggle-{slug}",
+            "kind": "kaggle",
+            "listen": {"backend": port, "relay": 18882},
+            "agents": ["pi"],
+            "sessions": {"max": 1},
+        }
+        (tmp_path / f"kaggle-{slug}.json").write_text(json.dumps(doc))
+    ports = ksb.dynamic_ports(directory=tmp_path)
+    assert ports
+    assert len(set(ports.values())) == len(ports)
+    assert ports["kaggle-alpha-6"] != ports["kaggle-beta-6"]
 
 
 def test_parse_kernel_status():
