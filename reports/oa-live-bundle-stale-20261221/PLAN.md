@@ -39,3 +39,18 @@ lacks the source behavior.
 - If a resource is missing (npm registry, Playwright browser CDN, wrangler):
   report UNKNOWN/blocked honestly, never convert it to PASS.
 - Debts go to the settlement report + PLAN; no deploy/merge in this lane.
+
+## Outcome / debts (2026-12-21)
+
+- Fixed: live bundle rebuilt from beta source (`wave3-app-Bv3O2v3X`, sha256
+  `01b8515f…bf20`), `--check` rc=0.
+- Fixed: freshness gate now also runs on `beta` pushes and PRs (not only main
+  deploy), guarded by `tests/oa_live_bundle_ci_wiring_20261221.test.ts`.
+- Observed once in the full suite: `oa_gap_q4_wave3_live` async-after-test flake
+  (`window is not defined`); single-test rerun and the next full suite passed.
+  Watch item, not reproduced as a product failure.
+- Push transport: default chunked push of the ~3 MB bundle pack got HTTP 400
+  from the relay; `git -c http.postBuffer=104857600 push` (Content-Length)
+  succeeded. Environment/tooling note, no credential involved.
+- Debt outside lane scope: beta/main merge + deploy + canary are NOT done
+  (backpressure/canary UNKNOWN by design).
