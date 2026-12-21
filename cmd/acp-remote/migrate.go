@@ -200,13 +200,7 @@ func migrationConfigFromEnv() migrationConfig {
 
 // reasonRetryable 判断失败原因是不是「目标端暂时卡住」类（可以原样重试）。
 func reasonRetryable(reason string) bool {
-	r := strings.ToLower(reason)
-	for _, needle := range []string{"i/o timeout", "等待响应超时", "unexpected eof", "connection reset", "use of closed", "broken pipe"} {
-		if strings.Contains(r, needle) {
-			return true
-		}
-	}
-	return false
+	return classifyMigrationFailure(reason, "").Retryable
 }
 
 // loadFailureRetryable 判断 session/load 的错误是否值得在同一租约上原样重试。
@@ -215,10 +209,7 @@ func loadFailureRetryable(err error) bool {
 	if err == nil {
 		return false
 	}
-	if strings.Contains(strings.ToLower(err.Error()), "invalid params") {
-		return false
-	}
-	return reasonRetryable(err.Error())
+	return classifyMigrationFailure(err.Error(), "").Retryable
 }
 
 // takeoverRetryable 判断 session/load 失败是否是「目标端暂时卡住」类。
@@ -996,6 +987,7 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 	probeSuspendWait := 0
 	suspendActive := false
 	suspendRegistered := false
+	sameCauseRecorded := false
 	releaseSuspend := func() {}
 	defer func() { releaseSuspend() }()
 	lastHB := time.Time{}
@@ -1028,6 +1020,9 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 		if noAltSuspendDisabled() || !suspendDeadline.After(now) {
 			return false
 		}
+		if !isTransientMigrationFailure(why, exhaustedCode(why)) {
+			return false
+		}
 		if suspendDeadline.After(deadline) {
 			deadline = suspendDeadline
 			ledger.rearm(deadline)
@@ -1041,6 +1036,10 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 			r.logf("MIGRATE-EXHAUSTED-SUSPEND trace=%s from=%s elapsed=%s remaining=%s reason=%s ledger=%s",
 				r.cfg.trace, srcName, now.Sub(start).Round(time.Millisecond),
 				remaining.Round(time.Millisecond), exhaustedReason(why), ledger.textAt(now))
+		}
+		if !sameCauseRecorded {
+			r.noteMigrationSameCause(exhaustedCode(why), why, lastTo, "exhausted-suspend")
+			sameCauseRecorded = true
 		}
 		if !suspendRegistered {
 			releaseSuspend = registerNoAltSuspend(r.cfg.trace, why)
@@ -1546,14 +1545,24 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 		exhaustedTo = "-"
 	}
 	reason := exhaustedReason(noAlt)
-	// 可恢复性（FI-FIX-20261206 缺陷 3）：只有墙钟还有剩余才可恢复。
-	// 预算已耗尽（包括还有在途 prompt 的情况）不得再标 *_recoverable 后
-	// 被下游当成 auth_required 终局；按结构化 blocked 结束并通知 lane inbox。
-	recoverable := nowDone.Before(deadline)
+	code := exhaustedCode(noAlt)
+	// Unified classification: unrecognized/exhaustion causes are transient
+	// (suspend/backoff/resume), while permanent/deterministic failures or an
+	// explicit escape switch terminate. Only a transient cause with wall-clock
+	// budget left is recoverable.
+	failureClass := classifyMigrationFailure(reason, code)
+	transient := failureClass.Class == migrationFailureTransient
+	if noAltSuspendDisabled() || !r.migrationOn() {
+		transient = false
+	}
+	recoverable := transient && nowDone.Before(deadline)
+	if !sameCauseRecorded {
+		r.noteMigrationSameCause(code, reason, exhaustedTo, "exhausted")
+		sameCauseRecorded = true
+	}
 	r.migrateEvent("exhausted", srcName, exhaustedTo, doneElapsed, fmt.Sprintf("%s recoverable=%v ledger=%s", reason, recoverable, doneLedger), true)
 	msg := fmt.Sprintf("会话迁移预算耗尽（上限 %s/最多 %d 条租约）：%s (error_code=%s backend=%s trace=%s reason=%s; %s recoverable=%v)",
 		deadline.Sub(start).Round(time.Second), cfg.maxLeases, last.Reason, last.ErrorCode, exhaustedTo, r.cfg.trace, reason, doneLedger, recoverable)
-	code := exhaustedCode(noAlt)
 	// 耗尽后必须拆掉半开会话/连接（FI-2）：否则后续 resume 落到废弃的会话泵上
 	// 静默 no-op，要人工 acp_cancel+acp_disconnect 才能重新发起迁移。
 	r.teardownExhausted(cur, lastTo != "" && lastTo != srcName)

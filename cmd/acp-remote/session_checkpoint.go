@@ -348,7 +348,8 @@ func carryCheckpointMetadata(prev, snap *gitSnapshot) {
 const checkpointRestoreScript = `repo="$1"; ref="$2"; base="$3"
 actual=$(git -C "$repo" rev-parse HEAD 2>/dev/null) || { echo 'CKPT-RESTORE stage=head reason=no_head'; exit 10; }
 if [ "$actual" != "$base" ]; then echo 'CKPT-RESTORE stage=head reason=head_mismatch'; exit 11; fi
-if [ -n "$(git -C "$repo" status --porcelain 2>/dev/null)" ]; then echo 'CKPT-RESTORE stage=worktree reason=dirty_target'; exit 12; fi
+status=$(git -C "$repo" status --porcelain -- . ':(exclude).bridge-preserve' ':(exclude).bridge-workspace-manifest.json' 2>/dev/null)
+if [ -n "$status" ]; then echo 'CKPT-RESTORE stage=worktree reason=dirty_target'; exit 12; fi
 git -C "$repo" fetch -q --no-tags origin "$ref" 2>/dev/null || { echo 'CKPT-RESTORE stage=fetch reason=fetch_failed'; exit 20; }
 ck=$(git -C "$repo" rev-parse FETCH_HEAD 2>/dev/null) || { echo 'CKPT-RESTORE stage=fetch reason=resolve_failed'; exit 21; }
 ckbase=$(git -C "$repo" log -1 --format=%B "$ck" 2>/dev/null | sed -n 's/^Bridge-Base: //p' | head -n 1)

@@ -445,6 +445,9 @@ func fakeLocalAdapter(t *testing.T, code int) string {
 
 func testRunner(t *testing.T, f *acpFlags) (*acpRunner, string) {
 	t.Helper()
+	if os.Getenv("BRIDGE_STATE_DIR") == "" {
+		t.Setenv("BRIDGE_STATE_DIR", t.TempDir())
+	}
 	dir := t.TempDir()
 	tasksFile := filepath.Join(dir, "tasks.jsonl")
 	if f == nil {
