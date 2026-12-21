@@ -36,6 +36,7 @@ SERVICE_CONTAINERS = {
     "cred-broker": "bridge-cred-broker",
     "cred-lease": "bridge-cred-lease",
     "executor-link": "bridge-executor-link",
+    "reconciler-owner": "bridge-reconciler-owner",
 }
 
 # Forward order matters.  The credential plane is verified before the relay
@@ -53,6 +54,7 @@ DEFAULT_SWITCH_ORDER = [
     "a2a-server",
     "executor-link",
     "transcript-sync",
+    "reconciler-owner",
 ]
 
 SECRET_ENV_RE = re.compile(

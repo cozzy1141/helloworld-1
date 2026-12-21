@@ -26,6 +26,7 @@
 | `cred-lease` | `0`（不限） | `BRIDGE_CRED_LEASE_MEM_LIMIT` |
 | `executor-link` | `0`（不限） | `BRIDGE_EXECUTOR_LINK_MEM_LIMIT` |
 | `laneq-owner` | `0`（不限） | `BRIDGE_LANE_OWNER_MEM_LIMIT` |
+| `reconciler-owner` | `0`（不限） | `BRIDGE_RECONCILER_MEM_LIMIT` |
 
 默认不预置单容器内存硬顶，也不预置 `pids_limit`；需要真实边界时用对应覆盖变量
 显式设正数。内存/进程压力由实测指标与失败退避处理；连接上限由显式
@@ -48,7 +49,8 @@
 ### 1.4 systemd unit
 
 - `deploy/systemd/bridge-relay.service`、`bridge-dash.service`、
-  `bridge-laneq-sink.service`、`bridge-laneq-owner.service`：
+  `bridge-laneq-sink.service`、`bridge-laneq-owner.service`、
+  `bridge-reconciler-owner.service`：
   仅 `MemoryAccounting=yes` 做记账/遥测，不预置 `MemoryHigh`/`MemoryMax` 自设硬限。
 - `bridge-runner-connect.service` 同样不写死（执行端动态容量，见 README 与
   `docs/docker-deploy.md` §3.3）。
@@ -150,6 +152,9 @@ service 的 `mem_limit` 与覆盖变量、检查 systemd unit 的 `MemoryHigh/Me
 - **laneq-owner**：调整/删除 compose 中 `laneq-owner.mem_limit` 或用
   `BRIDGE_LANE_OWNER_MEM_LIMIT` 覆盖；systemd 两个 laneq unit 用 drop-in 覆盖
   `MemoryHigh`/`MemoryMax` 后 `daemon-reload` 并重启对应 unit。
+- **reconciler-owner**：调整/删除 compose 中 `reconciler-owner.mem_limit` 或用
+  `BRIDGE_RECONCILER_MEM_LIMIT` 覆盖；systemd `bridge-reconciler-owner.service`
+  用 drop-in 覆盖 `MemoryHigh`/`MemoryMax` 后 `daemon-reload` 并重启该 unit。
 - **run-control-docker.sh**：删除两条 `--memory ...` 参数，按原流程重跑；或把
   `BRIDGE_RELAY_MEM_LIMIT` / `BRIDGE_DASH_MEM_LIMIT` 调大。
 - **/metrics 内存字段**：向后兼容的 JSON 新增字段，采集方不读即无影响；如确需

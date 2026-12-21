@@ -264,6 +264,41 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 	return s, nil
 }
 
+// OpenPassiveReadOnly opens an existing unified main DB with SQLite
+// mode=ro&immutable=1 so strictly observe-only readers (dash DB-read shadow,
+// keeper snapshot) never create or touch -wal/-shm sidecars in a live state
+// tree. It runs no migrations and registers no instance; errors on missing or
+// empty files (callers treat that as no_data/UNKNOWN, never zero).
+func OpenPassiveReadOnly(ctx context.Context, path string) (*Store, error) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return nil, fmt.Errorf("%w: passive read-only path empty", ErrNotFound)
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, fmt.Errorf("bridgedb: resolve passive read-only path: %w", err)
+	}
+	fi, err := os.Stat(abs)
+	if err != nil {
+		return nil, err
+	}
+	if fi.IsDir() || fi.Size() == 0 {
+		return nil, fmt.Errorf("%w: passive read-only db missing/empty", ErrNotFound)
+	}
+	u := url.URL{Scheme: "file", Path: abs}
+	q := u.Query()
+	q.Set("mode", "ro")
+	q.Set("immutable", "1")
+	u.RawQuery = q.Encode()
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return nil, fmt.Errorf("bridgedb: open passive sqlite read-only: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	opts := Options{Path: abs, Role: "dash", ReadOnly: true, NoRegister: true}
+	return &Store{db: db, path: abs, opts: opts, instanceID: newUUID()}, nil
+}
+
 // openReadOnly opens an existing unified main DB without running migrations.
 // WAL/SHM may still be touched. A newer schema is reported as
 // degraded, which lets readers fall back to legacy JSON during a mixed-version

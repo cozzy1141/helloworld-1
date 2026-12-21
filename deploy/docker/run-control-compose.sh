@@ -72,6 +72,10 @@ log "=== 0. 当前会话（切之前先看一眼）==="
 log "=== 1. 停旧的 systemd / 容器 / 宿主进程 ==="
 $SUDO systemctl stop bridge-relay 2>/dev/null || true
 $SUDO systemctl disable bridge-relay 2>/dev/null || true
+# reconciler-owner 随 compose 默认常驻；停掉宿主同名 unit，避免两个单写者
+# 抢 SQLite writer lock / 重复 tick。
+$SUDO systemctl stop bridge-reconciler-owner.service 2>/dev/null || true
+$SUDO systemctl disable bridge-reconciler-owner.service 2>/dev/null || true
 systemctl --user stop bridge-dash 2>/dev/null || true
 systemctl --user disable bridge-dash 2>/dev/null || true
 for c in bridge-relay bridge-dash bridge-colab-relay; do
@@ -108,6 +112,11 @@ crontab -l | grep -E "keepalive" || log "  no keepalive cron left (colab harness
 log "=== 2b. collect-dash cron（幂等安装）==="
 $SUDO bash deploy/collect-dash-cron/install.sh --enable --log "$STATE/collect-dash.cron.log"
 
+# 统一磁盘保留默认 dry-run（只报告不删）；策略单一真相源为
+# deploy/disk-retention-policy.json。重复执行只原子覆盖同一 /etc/cron.d 目标。
+log "=== 2c. disk-retention cron（幂等安装，默认 dry-run）==="
+$SUDO bash deploy/disk-retention-cron/install.sh --enable --log "$STATE/disk-retention.log"
+
 log "=== 3. 构建镜像并启动（--env-file $ENV_FILE）==="
 $SUDO docker build -f deploy/docker/Dockerfile --target control \
   --build-arg VERSION="$CONTROL_VERSION" \
@@ -130,10 +139,26 @@ if $SUDO bash deploy/collect-dash-cron/install.sh --check; then
 else
   log "  WARN: collect-dash check 失败（不阻断部署；首次部署 DB 可能尚未建立）"
 fi
+
+log "=== 4c. disk-retention cron + dry-run smoke 检查 ==="
+if $SUDO bash deploy/disk-retention-cron/install.sh --check; then
+  log "  disk-retention cron + dry-run smoke OK"
+else
+  log "  WARN: disk-retention check 失败（不阻断部署；未删除任何文件）"
+fi
 curl -fsS http://127.0.0.1:18881/v1/health >/dev/null 2>&1 && log "  relay 18881 /v1/health OK" || log "  relay 18881 /v1/health FAIL"
 if [ "${#LANEQ_COMPOSE_ARGS[@]}" -gt 0 ]; then
   curl -fsS http://127.0.0.1:8790/healthz >/dev/null 2>&1 && log "  laneq serve 8790 /healthz OK" || log "  laneq serve 8790 /healthz FAIL"
   curl -fsS http://127.0.0.1:8791/healthz >/dev/null 2>&1 && log "  laneq sink 8791 /healthz OK" || log "  laneq sink 8791 /healthz FAIL"
+fi
+# reconciler-owner 必须已经跑出新鲜 shadow tick 并写入 five-table rows；
+# 否则不能宣称默认部署完成。
+if $SUDO docker compose -f deploy/docker/compose.control.yml --env-file "$ENV_FILE" \
+    exec -T reconciler-owner /usr/local/bin/healthcheck-reconciler-owner; then
+  log "  reconciler-owner fresh shadow tick + rows OK"
+else
+  log "ERROR: reconciler-owner health/tick check failed; refusing to claim deploy complete"
+  exit 1
 fi
 log "=== 5. mcp-relay override 固化校验（失败即整脚本失败）==="
 $SUDO python3 deploy/check_mcp_relay_override.py --live || {

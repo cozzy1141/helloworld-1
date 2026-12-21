@@ -21,7 +21,8 @@ REGRESS_ENV := $(TEST_ENV) RELAY_PORT=$(RELAY_PORT) BACKEND_PORT=$(BACKEND_PORT)
 	docker-smoke docker-smoke-lane docker-smoke-control-cred \
 	lint vuln dist specs sec-check test-lane-notify test-lane-image test-control-image test-transcript-retention \
 	test-session-backups-retention test-session-archive-retention test-disk-watermark-governor test-image-retention \
-	test-disk-retention \
+	test-disk-retention test-disk-retention-cron \
+	disk-retention-cron-install disk-retention-cron-check \
 	test-mcp-relay-override test-provider-status-retention test-disk-memory-governance \
 	test-disk-memory-audit \
 	test-relay-streamdrop-backtest test-wip-checkpoint test-live-shape-gate \
@@ -93,6 +94,16 @@ test-disk-watermark-governor:
 # 统一分级保留策略：policy JSON 单一真相源、dry-run 清单、归档校验后删原、备份、session-git 已合判定、cap/lock/escape。
 test-disk-retention:
 	python3 deploy/test_disk_retention.py
+
+# 统一保留 cron 安装器：默认 dry-run、幂等/原子覆盖、漂移检查、部署脚本接线。
+test-disk-retention-cron:
+	python3 deploy/test_disk_retention_cron_install.py
+
+disk-retention-cron-install:
+	bash deploy/disk-retention-cron/install.sh --enable
+
+disk-retention-cron-check:
+	bash deploy/disk-retention-cron/install.sh --check
 
 # 镜像保留：线上+2 回滚/旧镜像候选/未知组跳过/假清单 dry-run/假 docker apply。
 test-image-retention:
