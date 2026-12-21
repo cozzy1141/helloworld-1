@@ -26,6 +26,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 TOOL = HERE / "disk-retention.py"
 POLICY = HERE / "disk-retention-policy.json"
+APPLY_ACK = "keeper-reviewed-dryrun"
 
 
 def age_path(path, days):
@@ -237,7 +238,7 @@ class DiskRetentionTest(unittest.TestCase):
         self.assertGreater(predicted, 0)
 
         # real run once on temp tree
-        proc, events2 = self.run_tool("--disk-free-gib", "8.0", "--apply")
+        proc, events2 = self.run_tool("--disk-free-gib", "8.0", "--apply", "--apply-ack", APPLY_ACK)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         s2 = self.summary(events2)
         self.assertEqual(s2.get("mode"), "apply")
@@ -269,7 +270,7 @@ class DiskRetentionTest(unittest.TestCase):
         self.assertTrue(all(p.exists() for p in self.unmerged_paths))
 
         # second apply: idempotent, zero reclaimed
-        proc, events3 = self.run_tool("--disk-free-gib", "8.0", "--apply")
+        proc, events3 = self.run_tool("--disk-free-gib", "8.0", "--apply", "--apply-ack", APPLY_ACK)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         s3 = self.summary(events3)
         self.assertEqual(s3["reclaimed_bytes"], 0)
@@ -302,7 +303,7 @@ class DiskRetentionTest(unittest.TestCase):
         self.assertIn("delete_expired_archives=True", s.get("actions_log", ""))
         # escape: halt all deletion/actions and log explicitly
         before = tree_digest(self.tree)
-        proc, ev = self.run_tool("--disk-free-gib", "8.0", "--apply",
+        proc, ev = self.run_tool("--disk-free-gib", "8.0", "--apply", "--apply-ack", APPLY_ACK,
                                  env={"BRIDGE_DISK_RETENTION_DISABLED": "1"})
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         s = self.summary(ev)
@@ -316,7 +317,7 @@ class DiskRetentionTest(unittest.TestCase):
         fd = os.open(str(self.lock), os.O_RDWR | os.O_CREAT, 0o600)
         self.addCleanup(os.close, fd)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        proc, ev = self.run_tool("--disk-free-gib", "8.0", "--apply")
+        proc, ev = self.run_tool("--disk-free-gib", "8.0", "--apply", "--apply-ack", APPLY_ACK)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         s = self.summary(ev)
         self.assertEqual(s.get("skipped"), "lock-held")
@@ -375,6 +376,59 @@ class DiskRetentionTest(unittest.TestCase):
         self.assertTrue(self.inflight.exists())
         self.assertTrue(self.unsettled.exists())
         self.assertTrue(all(p.exists() for p in self.merged_paths))
+
+    def test_watermark_alert_written_then_cooldown_and_normal_silent(self):
+        inbox = self.tmp / "lane-inbox"
+        before_digest = tree_digest(self.tree)
+        proc, ev = self.run_tool(
+            "--disk-free-gib", "8.0",
+            "--lane-inbox-root", str(inbox),
+            "--alert-cooldown-seconds", "3600")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(tree_digest(self.tree), before_digest,
+                         "alerting must never mutate the retention tree")
+        s = self.summary(ev)
+        self.assertTrue(s.get("alert_triggered"))
+        self.assertTrue(s.get("alert_written"))
+        alerts = sorted((inbox / "disk-watermark-alerts").glob(
+            "*-blocked-*.json"))
+        self.assertEqual(len(alerts), 1)
+        doc = json.loads(alerts[0].read_text(encoding="utf-8"))
+        self.assertEqual(doc.get("marker"), "DISK-WATERMARK-CRITICAL-ALERT")
+        self.assertEqual(doc.get("source"), "disk-retention")
+        self.assertEqual(doc.get("tier"), "critical")
+        self.assertEqual(doc.get("kind"), "blocked")
+
+        # Same lane inbox within the cooldown: trigger stays true, no new file.
+        proc, ev = self.run_tool(
+            "--disk-free-gib", "8.0",
+            "--lane-inbox-root", str(inbox),
+            "--alert-cooldown-seconds", "3600")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        s = self.summary(ev)
+        self.assertTrue(s.get("alert_triggered"))
+        self.assertFalse(s.get("alert_written"))
+        self.assertEqual(s.get("alert_skipped"), "cooldown")
+        self.assertEqual(len(list((inbox / "disk-watermark-alerts").glob(
+            "*-blocked-*.json"))), 1)
+
+        # Above both watermarks: no alert attempt at all.
+        proc, ev = self.run_tool(
+            "--disk-free-gib", "100", "--lane-inbox-root", str(inbox))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertFalse(self.summary(ev).get("alert_triggered"))
+
+    def test_apply_without_ack_gate_is_refused_with_zero_writes(self):
+        before_digest = tree_digest(self.tree)
+        proc, ev = self.run_tool("--disk-free-gib", "8.0", "--apply")
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertEqual(tree_digest(self.tree), before_digest,
+                         "a blocked apply gate must not touch the tree")
+        s = self.summary(ev)
+        self.assertEqual(s.get("mode"), "dry-run")
+        self.assertTrue(s.get("apply_requested"))
+        self.assertEqual(s.get("apply_gate"), "blocked")
+        self.assertEqual(s.get("reclaimed_bytes"), 0)
 
     def test_disk_full_injected_zero_is_critical_dry_run_zero_mutation(self):
         before_digest = tree_digest(self.tree)
@@ -465,7 +519,7 @@ class DiskRetentionTest(unittest.TestCase):
             fh.write(payload)
         age_path(gz, 120)
         # without index record -> skip, never delete
-        proc, ev = self.run_tool("--disk-free-gib", "8.0", "--apply")
+        proc, ev = self.run_tool("--disk-free-gib", "8.0", "--apply", "--apply-ack", APPLY_ACK)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertTrue(gz.exists())
         self.assertTrue(any(e.get("path") == str(gz)
@@ -487,7 +541,7 @@ class DiskRetentionTest(unittest.TestCase):
         self.assertTrue(any(e.get("path") == str(gz)
                             and e.get("action") == "delete-expired-archive"
                             for e in self.items(ev)))
-        proc, ev = self.run_tool("--disk-free-gib", "8.0", "--apply",
+        proc, ev = self.run_tool("--disk-free-gib", "8.0", "--apply", "--apply-ack", APPLY_ACK,
                                  "--transcripts-root", str(self.tree / "acp-transcripts"),
                                  "--backups-root", str(self.tmp / "no-backups"),
                                  "--session-git-root", str(self.tmp / "no-git"))

@@ -56,6 +56,11 @@ type ReconcileOptions struct {
 	SkipDispatchSync bool
 	SkipTaskSync     bool
 	SkipCodegSync    bool
+
+	// MaterializeQueueBindings writes real lane_queue and lane_bindings rows
+	// from legacy queue / dispatch ledger / reconciled lanes. The resident
+	// reconciler-owner defaults this on; other reconcile callers may opt in.
+	MaterializeQueueBindings bool
 }
 
 // SourceStatus is the freshness口径 of one reconciliation input. Available
@@ -273,6 +278,9 @@ func (l *Ledger) ReconcileLanes(ctx context.Context, opts ReconcileOptions) (Lan
 		return res.Rows[i].LaneID < res.Rows[j].LaneID
 	})
 	res.Counts = deriveCountsFromRows(res.Rows)
+	if opts.MaterializeQueueBindings {
+		res.Errors = append(res.Errors, l.materializeQueueBindings(ctx, opts, lanes, res.Rows)...)
+	}
 	return res, nil
 }
 

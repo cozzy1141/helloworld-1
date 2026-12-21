@@ -95,9 +95,11 @@ con.execute("INSERT INTO leases(lease_id,kind,source,state,requested_at,updated_
             ("lease-race-a-1", "resident", "bridge", "active", 1766316000000, 1766316001000))
 con.execute("INSERT INTO events(event_id,occurred_at,received_at,source,level,kind,lane_id,message) VALUES(?,?,?,?,?,?,?,?)",
             ("evt-race-a-legacy-1", 1766316000000, 1766316001000, "bridge", "info", "smoke", "lane-race-a-smoke-20261221", "seed"))
-con.execute("INSERT INTO lane_queue(ticket_id,dispatch_id,lane_id,state,enqueued_at,updated_at) VALUES(?,?,?,?,?,?)",
+# The owner now materializes lane_queue/lane_bindings itself, so seed over its
+# rows (idempotent REPLACE) to keep asserting restart non-regression.
+con.execute("INSERT OR REPLACE INTO lane_queue(ticket_id,dispatch_id,lane_id,state,enqueued_at,updated_at) VALUES(?,?,?,?,?,?)",
             ("ticket-race-a-1", "disp-race-a-1", "lane-race-a-smoke-20261221", "completed", 1766316000000, 1766316001000))
-con.execute("INSERT INTO lane_bindings(lane_id,lease_id,lease_epoch,session_id,updated_at_ms) VALUES(?,?,?,?,?)",
+con.execute("INSERT OR REPLACE INTO lane_bindings(lane_id,lease_id,lease_epoch,session_id,updated_at_ms) VALUES(?,?,?,?,?)",
             ("lane-race-a-smoke-20261221", "lease-race-a-1", 1, "sess-race-a-1", 1766316001000))
 con.commit()
 con.close()

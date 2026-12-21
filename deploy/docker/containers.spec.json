@@ -1,0 +1,1045 @@
+{
+  "default_order": [
+    "relay",
+    "mcp-relay",
+    "mcp-bridge",
+    "dash",
+    "dash-tasks",
+    "ui-proxy",
+    "a2a-server",
+    "executor-link",
+    "transcript-sync",
+    "reconciler-owner"
+  ],
+  "min_agent_version": "0.1.0",
+  "order": [
+    "cred-broker",
+    "cred-lease",
+    "relay",
+    "mcp-relay",
+    "mcp-bridge",
+    "dash",
+    "dash-tasks",
+    "ui-proxy",
+    "a2a-server",
+    "executor-link",
+    "transcript-sync",
+    "reconciler-owner",
+    "laneq-owner"
+  ],
+  "schema": 1,
+  "services": {
+    "a2a-server": {
+      "container_hash": "2983af46bf3b8b10aa054e2756dd13feba0149e8d425d3f7fb13803ce1e92064",
+      "container_name": "bridge-a2a-server",
+      "default_enabled": true,
+      "definition": {
+        "cap_drop": [
+          "ALL"
+        ],
+        "command": "-addr 127.0.0.1:18993 -backend claude -runtime-kind control -runtime-id control-1 -cwd /home/bridge/.local/state/bridge/a2a/work -task-store-dir /home/bridge/.local/state/bridge/a2a/taskstore -file-store-dir /home/bridge/.local/state/bridge/a2a/filestore -bearer-token-file /home/bridge/.local/state/bridge/a2a/bearer-token -acp-command /opt/bridge/acp-bun/claude-agent-acp -acp-env-file /home/bridge/.local/state/bridge/a2a/acp.env\n",
+        "entrypoint": [
+          "/usr/local/bin/entrypoint-a2a-server.sh"
+        ],
+        "environment": {
+          "CLAUDE_CODE_EXECUTABLE": "/opt/bridge/acp-bun/claude",
+          "HOME": "/home/bridge/.local/state/bridge/a2a/home"
+        },
+        "healthcheck": {
+          "interval": "15s",
+          "retries": "3",
+          "start_period": "5s",
+          "test": [
+            "CMD",
+            "curl",
+            "-fsS",
+            "http://127.0.0.1:18993/healthz"
+          ],
+          "timeout": "3s"
+        },
+        "image": "${BRIDGE_CONTROL_IMAGE:-bridge-control:local}",
+        "init": true,
+        "logging": {
+          "driver": "json-file",
+          "options": {
+            "max-file": "3",
+            "max-size": "10m"
+          }
+        },
+        "mem_limit": "${BRIDGE_A2A_MEM_LIMIT:-0}",
+        "network_mode": "host",
+        "read_only": true,
+        "restart": "unless-stopped",
+        "security_opt": [
+          "no-new-privileges:true"
+        ],
+        "stop_grace_period": "15s",
+        "tmpfs": [
+          "/tmp"
+        ],
+        "user": "1000:1000",
+        "volumes": [
+          "/home/collin/.config/bridge:/home/bridge/.config/bridge:ro",
+          "/home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw",
+          "/lib64:/lib64:ro",
+          "/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu:ro",
+          "/etc/ld.so.cache:/etc/ld.so.cache:ro"
+        ]
+      },
+      "env_files": [],
+      "environment_keys": [
+        "CLAUDE_CODE_EXECUTABLE",
+        "HOME"
+      ],
+      "image_repo": "ghcr.io/stickland1101/bridge-control",
+      "profiles": [],
+      "service": "a2a-server",
+      "volumes": [
+        "/home/collin/.config/bridge:/home/bridge/.config/bridge:ro",
+        "/home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw",
+        "/lib64:/lib64:ro",
+        "/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu:ro",
+        "/etc/ld.so.cache:/etc/ld.so.cache:ro"
+      ]
+    },
+    "cred-broker": {
+      "container_hash": "c194f331f27a2f6cc84620ce72c39763d1bbadd566c8fbc03b2c584d97973c7d",
+      "container_name": "bridge-cred-broker",
+      "default_enabled": false,
+      "definition": {
+        "cap_drop": [
+          "ALL"
+        ],
+        "command": [
+          "-config",
+          "/home/bridge/.config/bridge/cred-broker.json"
+        ],
+        "entrypoint": [
+          "/usr/local/bin/cred-broker"
+        ],
+        "environment": {
+          "BRIDGE_CRED_SECRETS_DUALWRITE": "${BRIDGE_CRED_SECRETS_DUALWRITE:-on}",
+          "BRIDGE_CRED_SECRETS_SOURCE": "${BRIDGE_CRED_SECRETS_SOURCE:-db}",
+          "HOME": "/home/bridge"
+        },
+        "healthcheck": {
+          "interval": "15s",
+          "retries": "3",
+          "start_period": "5s",
+          "test": [
+            "CMD",
+            "curl",
+            "-fsS",
+            "http://127.0.0.1:18996/healthz"
+          ],
+          "timeout": "3s"
+        },
+        "image": "${BRIDGE_CONTROL_IMAGE:-bridge-control:local}",
+        "init": true,
+        "logging": {
+          "driver": "json-file",
+          "options": {
+            "max-file": "3",
+            "max-size": "10m"
+          }
+        },
+        "mem_limit": "${BRIDGE_CRED_BROKER_MEM_LIMIT:-0}",
+        "network_mode": "host",
+        "read_only": true,
+        "restart": "unless-stopped",
+        "security_opt": [
+          "no-new-privileges:true"
+        ],
+        "stop_grace_period": "10s",
+        "tmpfs": [
+          "/tmp"
+        ],
+        "user": "1000:1000",
+        "volumes": [
+          "/home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw",
+          "/home/collin/.config/bridge:/home/bridge/.config/bridge:ro"
+        ]
+      },
+      "env_files": [],
+      "environment_keys": [
+        "BRIDGE_CRED_SECRETS_DUALWRITE",
+        "BRIDGE_CRED_SECRETS_SOURCE",
+        "HOME"
+      ],
+      "image_repo": "ghcr.io/stickland1101/bridge-control",
+      "profiles": [
+        "cred-broker"
+      ],
+      "service": "cred-broker",
+      "volumes": [
+        "/home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw",
+        "/home/collin/.config/bridge:/home/bridge/.config/bridge:ro"
+      ]
+    },
+    "cred-lease": {
+      "container_hash": "2882b9e3b3ce0230b90cc037fb4c2d9e498e57f5651a78678ee62c30bffac124",
+      "container_name": "bridge-cred-lease",
+      "default_enabled": false,
+      "definition": {
+        "cap_drop": [
+          "ALL"
+        ],
+        "command": [
+          "watch"
+        ],
+        "entrypoint": [
+          "/usr/local/bin/cred-lease"
+        ],
+        "environment": {
+          "BRIDGE_CRED_ADMIN_SOCKET": "/home/bridge/.local/state/bridge/cred-broker/admin.sock",
+          "BRIDGE_CRED_CAPABILITY_ONLY": "on",
+          "BRIDGE_CRED_LEASE_BOOTSTRAP": "on",
+          "BRIDGE_CRED_LEASE_ENV_FILE": "/home/bridge/.local/state/bridge/cred-broker/lane.env",
+          "BRIDGE_CRED_LEASE_SPEC": "/home/bridge/.config/bridge/cred-lease.json",
+          "BRIDGE_CRED_LEASE_TOKEN_FILE": "/home/bridge/.local/state/bridge/cred-broker/lease.token",
+          "BRIDGE_CRED_URL": "http://127.0.0.1:18996",
+          "HOME": "/home/bridge"
+        },
+        "healthcheck": {
+          "interval": "30s",
+          "retries": "3",
+          "start_period": "10s",
+          "test": [
+            "CMD",
+            "/bin/sh",
+            "-c",
+            "test -s /home/bridge/.local/state/bridge/cred-broker/lease.token && test -s /home/bridge/.local/state/bridge/cred-broker/lane.env"
+          ],
+          "timeout": "3s"
+        },
+        "image": "${BRIDGE_CONTROL_IMAGE:-bridge-control:local}",
+        "init": true,
+        "logging": {
+          "driver": "json-file",
+          "options": {
+            "max-file": "3",
+            "max-size": "10m"
+          }
+        },
+        "mem_limit": "${BRIDGE_CRED_LEASE_MEM_LIMIT:-0}",
+        "network_mode": "host",
+        "read_only": true,
+        "restart": "unless-stopped",
+        "security_opt": [
+          "no-new-privileges:true"
+        ],
+        "stop_grace_period": "20s",
+        "tmpfs": [
+          "/tmp"
+        ],
+        "user": "1000:1000",
+        "volumes": [
+          "/home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw",
+          "/home/collin/.config/bridge:/home/bridge/.config/bridge:ro"
+        ]
+      },
+      "env_files": [],
+      "environment_keys": [
+        "BRIDGE_CRED_ADMIN_SOCKET",
+        "BRIDGE_CRED_CAPABILITY_ONLY",
+        "BRIDGE_CRED_LEASE_BOOTSTRAP",
+        "BRIDGE_CRED_LEASE_ENV_FILE",
+        "BRIDGE_CRED_LEASE_SPEC",
+        "BRIDGE_CRED_LEASE_TOKEN_FILE",
+        "BRIDGE_CRED_URL",
+        "HOME"
+      ],
+      "image_repo": "ghcr.io/stickland1101/bridge-control",
+      "profiles": [
+        "cred-lease"
+      ],
+      "service": "cred-lease",
+      "volumes": [
+        "/home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw",
+        "/home/collin/.config/bridge:/home/bridge/.config/bridge:ro"
+      ]
+    },
+    "dash": {
+      "container_hash": "fcb38bb04de7cd4c372b804840b57d25388db106143e610c09e7b019cb68daab",
+      "container_name": "bridge-dash",
+      "default_enabled": true,
+      "definition": {
+        "cap_drop": [
+          "ALL"
+        ],
+        "command": "dash -listen 127.0.0.1:8765 -interval ${BRIDGE_DASH_INTERVAL:-10} -history 90 -procs 12 -collect-interval ${BRIDGE_DASH_COLLECT_INTERVAL:-60s} -collect-timeout ${BRIDGE_DASH_COLLECT_TIMEOUT:-50s} -state /home/bridge/.local/state/bridge/dash-history.jsonl -queue-state= -events-file /home/bridge/.local/state/bridge/sessions.jsonl -logs-file /home/bridge/.config/bridge/logsources.json -placement /home/bridge/.config/bridge/placement.json -sched /home/bridge/.config/bridge/sched.json -config /home/bridge/.config/bridge/backends.json -relay-control /home/bridge/.local/state/bridge/relay-control.json -relay-status /home/bridge/.local/state/bridge/relay-status.json -creds-broker-socket /home/bridge/.local/state/bridge/cred-broker/admin.sock -trust-proxy-auth\n",
+        "entrypoint": [
+          "/usr/local/bin/bridge"
+        ],
+        "environment": {
+          "BRIDGE_CONFIG": "/home/bridge/.config/bridge/backends.json",
+          "BRIDGE_OS_RELEASE": "/host-os-release",
+          "HOME": "/home/bridge"
+        },
+        "healthcheck": {
+          "interval": "15s",
+          "retries": "3",
+          "start_period": "5s",
+          "test": [
+            "CMD",
+            "/usr/local/bin/healthcheck-tcp",
+            "127.0.0.1",
+            "8765"
+          ],
+          "timeout": "3s"
+        },
+        "image": "${BRIDGE_CONTROL_IMAGE:-bridge-control:local}",
+        "init": true,
+        "logging": {
+          "driver": "json-file",
+          "options": {
+            "max-file": "3",
+            "max-size": "10m"
+          }
+        },
+        "mem_limit": "${BRIDGE_DASH_MEM_LIMIT:-0}",
+        "network_mode": "host",
+        "pid": "host",
+        "read_only": true,
+        "restart": "unless-stopped",
+        "security_opt": [
+          "no-new-privileges:true"
+        ],
+        "stop_grace_period": "15s",
+        "tmpfs": [
+          "/tmp"
+        ],
+        "user": "1000:1000",
+        "volumes": [
+          "/home/collin/.config/bridge:/home/bridge/.config/bridge:rw",
+          "/home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw",
+          "/home/collin/.unified-agent:/home/bridge/.unified-agent:ro",
+          "/home/collin/bridge-deploy:/home/bridge/bridge-deploy:ro",
+          "/home/collin/.local/state/bridge-dash-live:/home/bridge/.local/state/bridge-dash-live:ro",
+          "/etc/os-release:/host-os-release:ro",
+          "/sys/fs/cgroup:/sys/fs/cgroup:ro"
+        ]
+      },
+      "env_files": [],
+      "environment_keys": [
+        "BRIDGE_CONFIG",
+        "BRIDGE_OS_RELEASE",
+        "HOME"
+      ],
+      "image_repo": "ghcr.io/stickland1101/bridge-control",
+      "profiles": [],
+      "service": "dash",
+      "volumes": [
+        "/home/collin/.config/bridge:/home/bridge/.config/bridge:rw",
+        "/home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw",
+        "/home/collin/.unified-agent:/home/bridge/.unified-agent:ro",
+        "/home/collin/bridge-deploy:/home/bridge/bridge-deploy:ro",
+        "/home/collin/.local/state/bridge-dash-live:/home/bridge/.local/state/bridge-dash-live:ro",
+        "/etc/os-release:/host-os-release:ro",
+        "/sys/fs/cgroup:/sys/fs/cgroup:ro"
+      ]
+    },
+    "dash-tasks": {
+      "container_hash": "4d7f0fba6f79ee78d77574f8c61d42d63beb969daa2728ad14ee6ec9bb932813",
+      "container_name": "bridge-dash-tasks",
+      "default_enabled": true,
+      "definition": {
+        "cap_drop": [
+          "ALL"
+        ],
+        "entrypoint": [
+          "/usr/local/bin/entrypoint-dash-tasks.sh"
+        ],
+        "environment": {
+          "BRIDGE_CONFIG": "/home/bridge/.config/bridge/backends.json",
+          "HOME": "/home/bridge"
+        },
+        "healthcheck": {
+          "interval": "15s",
+          "retries": "3",
+          "start_period": "5s",
+          "test": [
+            "CMD",
+            "/usr/local/bin/healthcheck-tcp",
+            "127.0.0.1",
+            "8767"
+          ],
+          "timeout": "3s"
+        },
+        "image": "${BRIDGE_CONTROL_IMAGE:-bridge-control:local}",
+        "init": true,
+        "logging": {
+          "driver": "json-file",
+          "options": {
+            "max-file": "3",
+            "max-size": "10m"
+          }
+        },
+        "mem_limit": "${BRIDGE_DASH_TASKS_MEM_LIMIT:-0}",
+        "network_mode": "host",
+        "read_only": true,
+        "restart": "unless-stopped",
+        "security_opt": [
+          "no-new-privileges:true"
+        ],
+        "tmpfs": [
+          "/tmp"
+        ],
+        "user": "1000:1000",
+        "volumes": [
+          "/home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw",
+          "/home/collin/.config/bridge:/home/bridge/.config/bridge:rw"
+        ]
+      },
+      "env_files": [],
+      "environment_keys": [
+        "BRIDGE_CONFIG",
+        "HOME"
+      ],
+      "image_repo": "ghcr.io/stickland1101/bridge-control",
+      "profiles": [],
+      "service": "dash-tasks",
+      "volumes": [
+        "/home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw",
+        "/home/collin/.config/bridge:/home/bridge/.config/bridge:rw"
+      ]
+    },
+    "executor-link": {
+      "container_hash": "be201e259ce5cd148bbcd8884f6a65758e3ef98558b916f89f9114eb61b03256",
+      "container_name": "bridge-executor-link",
+      "default_enabled": true,
+      "definition": {
+        "cap_drop": [
+          "ALL"
+        ],
+        "entrypoint": [
+          "/usr/local/bin/entrypoint-executor-link.sh"
+        ],
+        "environment": {
+          "HOME": "/home/bridge"
+        },
+        "healthcheck": {
+          "interval": "20s",
+          "retries": "3",
+          "start_period": "10s",
+          "test": [
+            "CMD",
+            "/bin/sh",
+            "-c",
+            "pgrep -f 'executor-link run' >/dev/null"
+          ],
+          "timeout": "3s"
+        },
+        "image": "${BRIDGE_CONTROL_IMAGE:-bridge-control:local}",
+        "init": true,
+        "logging": {
+          "driver": "json-file",
+          "options": {
+            "max-file": "3",
+            "max-size": "10m"
+          }
+        },
+        "mem_limit": "${BRIDGE_EXECUTOR_LINK_MEM_LIMIT:-0}",
+        "network_mode": "host",
+        "read_only": true,
+        "restart": "unless-stopped",
+        "security_opt": [
+          "no-new-privileges:true"
+        ],
+        "tmpfs": [
+          "/tmp"
+        ],
+        "user": "1000:1000",
+        "volumes": [
+          "/home/collin/.config/bridge:/home/bridge/.config/bridge"
+        ]
+      },
+      "env_files": [],
+      "environment_keys": [
+        "HOME"
+      ],
+      "image_repo": "ghcr.io/stickland1101/bridge-control",
+      "profiles": [],
+      "service": "executor-link",
+      "volumes": [
+        "/home/collin/.config/bridge:/home/bridge/.config/bridge"
+      ]
+    },
+    "laneq-owner": {
+      "container_hash": "1afd0c0408caf55c8ad2594cb0f68656cea8e658fbf57a543cf484200b4ff7af",
+      "container_name": "bridge-laneq-owner",
+      "default_enabled": false,
+      "definition": {
+        "cap_drop": [
+          "ALL"
+        ],
+        "entrypoint": [
+          "/usr/local/bin/entrypoint-laneq-owner.sh"
+        ],
+        "environment": {
+          "BRIDGE_LANE_HEALTH_LISTEN": "${BRIDGE_LANE_HEALTH_LISTEN:-127.0.0.1:8790}",
+          "BRIDGE_LANE_INTERVAL": "${BRIDGE_LANE_INTERVAL:-3s}",
+          "BRIDGE_LANE_SINK_LISTEN": "${BRIDGE_LANE_SINK_LISTEN:-127.0.0.1:8791}",
+          "BRIDGE_LANE_SINK_MODE": "${BRIDGE_LANE_SINK_MODE:-shadow}",
+          "HOME": "/home/bridge"
+        },
+        "healthcheck": {
+          "interval": "15s",
+          "retries": "3",
+          "start_period": "10s",
+          "test": [
+            "CMD",
+            "/usr/local/bin/healthcheck-laneq"
+          ],
+          "timeout": "5s"
+        },
+        "image": "${BRIDGE_CONTROL_IMAGE:-bridge-control:local}",
+        "init": true,
+        "logging": {
+          "driver": "json-file",
+          "options": {
+            "max-file": "3",
+            "max-size": "10m"
+          }
+        },
+        "mem_limit": "${BRIDGE_LANE_OWNER_MEM_LIMIT:-0}",
+        "network_mode": "host",
+        "read_only": true,
+        "restart": "unless-stopped",
+        "security_opt": [
+          "no-new-privileges:true"
+        ],
+        "stop_grace_period": "15s",
+        "user": "1000:1000",
+        "volumes": [
+          "/home/collin/.config/bridge:/home/bridge/.config/bridge:ro",
+          "/home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw",
+          "/tmp:/tmp"
+        ]
+      },
+      "env_files": [],
+      "environment_keys": [
+        "BRIDGE_LANE_HEALTH_LISTEN",
+        "BRIDGE_LANE_INTERVAL",
+        "BRIDGE_LANE_SINK_LISTEN",
+        "BRIDGE_LANE_SINK_MODE",
+        "HOME"
+      ],
+      "image_repo": "ghcr.io/stickland1101/bridge-control",
+      "profiles": [
+        "laneq"
+      ],
+      "service": "laneq-owner",
+      "volumes": [
+        "/home/collin/.config/bridge:/home/bridge/.config/bridge:ro",
+        "/home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw",
+        "/tmp:/tmp"
+      ]
+    },
+    "mcp-bridge": {
+      "container_hash": "e81edf7c7fa22de45933600d2e5dc8f6d3bc779fbae0df10fe72a32dbb8c51ac",
+      "container_name": "bridge-mcp-bridge",
+      "default_enabled": true,
+      "definition": {
+        "cap_drop": [
+          "ALL"
+        ],
+        "command": "mcp-bridge -listen 127.0.0.1:18995 -target 127.0.0.1:18990 -secret-file /home/bridge/.local/state/bridge/mcp-relay.secret\n",
+        "entrypoint": [
+          "/usr/local/bin/bridge"
+        ],
+        "environment": {
+          "HOME": "/home/bridge"
+        },
+        "healthcheck": {
+          "interval": "15s",
+          "retries": "3",
+          "start_period": "5s",
+          "test": [
+            "CMD",
+            "curl",
+            "-fsS",
+            "http://127.0.0.1:18995/healthz"
+          ],
+          "timeout": "3s"
+        },
+        "image": "${BRIDGE_CONTROL_IMAGE:-bridge-control:local}",
+        "init": true,
+        "logging": {
+          "driver": "json-file",
+          "options": {
+            "max-file": "3",
+            "max-size": "10m"
+          }
+        },
+        "mem_limit": "${BRIDGE_MCP_BRIDGE_MEM_LIMIT:-0}",
+        "network_mode": "host",
+        "read_only": true,
+        "restart": "unless-stopped",
+        "security_opt": [
+          "no-new-privileges:true"
+        ],
+        "tmpfs": [
+          "/tmp"
+        ],
+        "user": "1000:1000",
+        "volumes": [
+          "/home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw"
+        ]
+      },
+      "env_files": [],
+      "environment_keys": [
+        "HOME"
+      ],
+      "image_repo": "ghcr.io/stickland1101/bridge-control",
+      "profiles": [],
+      "service": "mcp-bridge",
+      "volumes": [
+        "/home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw"
+      ]
+    },
+    "mcp-relay": {
+      "container_hash": "d93f366860f983f7f0d2cfe8ff8c1a026b4c003bff5ed32de6350e1150122021",
+      "container_name": "bridge-mcp-relay",
+      "default_enabled": true,
+      "definition": {
+        "cap_drop": [
+          "ALL"
+        ],
+        "entrypoint": [
+          "python3",
+          "/usr/local/bin/codeg-mcp-relay"
+        ],
+        "environment": {
+          "BRIDGE_EXECUTOR": "${BRIDGE_EXECUTOR:-}",
+          "BRIDGE_EXECUTOR_LINK": "${BRIDGE_EXECUTOR_LINK:-/home/collin/.config/bridge/executor-link.yaml}",
+          "CODEG_MCP_BIN": "/usr/local/bin/codeg-mcp-workspace-override",
+          "CODEG_MCP_RELAY_BLOCKED_TOOLS": "workspace_bash,workspace_sync,workspace_control_bash",
+          "CODEG_MCP_RELAY_GITCRED_AUDIT": "${CODEG_MCP_RELAY_GITCRED_AUDIT-/home/bridge/.local/state/bridge/gitcred-audit.jsonl}",
+          "CODEG_MCP_RELAY_GITCRED_DECL": "${CODEG_MCP_RELAY_GITCRED_DECL-/home/bridge/.local/state/bridge/gitcred-fingerprint.json}",
+          "CODEG_MCP_RELAY_GITCRED_HMAC_KEY": "${CODEG_MCP_RELAY_GITCRED_HMAC_KEY:-}",
+          "CODEG_MCP_RELAY_LISTEN": "127.0.0.1:18990",
+          "CODEG_MCP_RELAY_LOG": "/home/bridge/.local/state/bridge/mcp-relay.log",
+          "CODEG_MCP_RELAY_MAX_CONN": "${CODEG_MCP_RELAY_MAX_CONN:-0}",
+          "CODEG_MCP_RELAY_SECRET_FILE": "/home/bridge/.local/state/bridge/mcp-relay.secret",
+          "HOME": "/home/bridge"
+        },
+        "healthcheck": {
+          "interval": "15s",
+          "retries": "3",
+          "start_period": "5s",
+          "test": [
+            "CMD",
+            "/usr/local/bin/healthcheck-tcp",
+            "127.0.0.1",
+            "18990"
+          ],
+          "timeout": "3s"
+        },
+        "image": "${BRIDGE_CONTROL_IMAGE:-bridge-control:local}",
+        "init": true,
+        "logging": {
+          "driver": "json-file",
+          "options": {
+            "max-file": "3",
+            "max-size": "10m"
+          }
+        },
+        "mem_limit": "${BRIDGE_MCP_RELAY_MEM_LIMIT:-0}",
+        "network_mode": "host",
+        "pid": "host",
+        "read_only": true,
+        "restart": "unless-stopped",
+        "security_opt": [
+          "no-new-privileges:true"
+        ],
+        "user": "1000:1000",
+        "volumes": [
+          "/home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw",
+          "/home/collin/.local/state/bridge:/home/collin/.local/state/bridge:rw",
+          "/lib64:/lib64:ro",
+          "/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu:ro",
+          "/etc/ld.so.cache:/etc/ld.so.cache:ro",
+          "/home/collin/.config/bridge:/home/collin/.config/bridge:ro",
+          {
+            "bind": {
+              "create_host_path": false
+            },
+            "read_only": true,
+            "source": "../codeg-mcp-workspace.py",
+            "target": "/usr/local/bin/codeg-mcp-workspace-override",
+            "type": "bind"
+          },
+          "/home/collin/bridge:/home/collin/bridge:rw",
+          "/home/collin/okx:/home/collin/okx:rw",
+          "/home/collin/newapi:/home/collin/newapi:rw",
+          "/home/collin/one-agent:/home/collin/one-agent:rw",
+          "/home/collin/.local/go:/home/collin/.local/go:ro",
+          "/usr/local/bin/codeg-mcp:/usr/local/bin/codeg-mcp:ro",
+          "/tmp:/tmp"
+        ]
+      },
+      "env_files": [],
+      "environment_keys": [
+        "BRIDGE_EXECUTOR",
+        "BRIDGE_EXECUTOR_LINK",
+        "CODEG_MCP_BIN",
+        "CODEG_MCP_RELAY_BLOCKED_TOOLS",
+        "CODEG_MCP_RELAY_GITCRED_AUDIT",
+        "CODEG_MCP_RELAY_GITCRED_DECL",
+        "CODEG_MCP_RELAY_GITCRED_HMAC_KEY",
+        "CODEG_MCP_RELAY_LISTEN",
+        "CODEG_MCP_RELAY_LOG",
+        "CODEG_MCP_RELAY_MAX_CONN",
+        "CODEG_MCP_RELAY_SECRET_FILE",
+        "HOME"
+      ],
+      "image_repo": "ghcr.io/stickland1101/bridge-control",
+      "profiles": [],
+      "service": "mcp-relay",
+      "volumes": [
+        "/home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw",
+        "/home/collin/.local/state/bridge:/home/collin/.local/state/bridge:rw",
+        "/lib64:/lib64:ro",
+        "/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu:ro",
+        "/etc/ld.so.cache:/etc/ld.so.cache:ro",
+        "/home/collin/.config/bridge:/home/collin/.config/bridge:ro",
+        {
+          "bind": {
+            "create_host_path": false
+          },
+          "read_only": true,
+          "source": "../codeg-mcp-workspace.py",
+          "target": "/usr/local/bin/codeg-mcp-workspace-override",
+          "type": "bind"
+        },
+        "/home/collin/bridge:/home/collin/bridge:rw",
+        "/home/collin/okx:/home/collin/okx:rw",
+        "/home/collin/newapi:/home/collin/newapi:rw",
+        "/home/collin/one-agent:/home/collin/one-agent:rw",
+        "/home/collin/.local/go:/home/collin/.local/go:ro",
+        "/usr/local/bin/codeg-mcp:/usr/local/bin/codeg-mcp:ro",
+        "/tmp:/tmp"
+      ]
+    },
+    "reconciler-owner": {
+      "container_hash": "eba1b3ec22a4ada4820c6fef62b1eaa8af232adf88ca1effe405e90996d324d7",
+      "container_name": "bridge-reconciler-owner",
+      "default_enabled": true,
+      "definition": {
+        "cap_drop": [
+          "ALL"
+        ],
+        "entrypoint": [
+          "/usr/local/bin/entrypoint-reconciler-owner.sh"
+        ],
+        "environment": {
+          "BRIDGE_DB": "${BRIDGE_RECONCILER_DB:-/home/bridge/.local/state/bridge/bridge.db}",
+          "BRIDGE_DISPATCH_LEDGER": "${BRIDGE_RECONCILER_DISPATCH_LEDGER:-/home/bridge/.local/state/bridge/dispatches.jsonl}",
+          "BRIDGE_LANE_INBOX": "${BRIDGE_RECONCILER_INBOX:-/home/bridge/.local/state/bridge/lane-inbox}",
+          "BRIDGE_LANE_QUEUE": "${BRIDGE_RECONCILER_LEGACY_DB:-/home/bridge/.local/state/bridge/lane-queue.db}",
+          "BRIDGE_PLAN_PATH": "${BRIDGE_PLAN_PATH:-}",
+          "BRIDGE_RECONCILER_ENABLED": "${BRIDGE_RECONCILER_ENABLED:-1}",
+          "BRIDGE_RECONCILER_HEALTH_MAX_AGE": "${BRIDGE_RECONCILER_HEALTH_MAX_AGE:-3m}",
+          "BRIDGE_RECONCILER_INTERVAL": "${BRIDGE_RECONCILER_INTERVAL:-60s}",
+          "BRIDGE_RECONCILER_MODE": "${BRIDGE_RECONCILER_MODE:-shadow}",
+          "BRIDGE_TASKS": "${BRIDGE_RECONCILER_TASKS:-/home/bridge/.local/state/bridge/tasks.jsonl}",
+          "CODEG_ACP_TRANSCRIPTS": "${BRIDGE_RECONCILER_TRANSCRIPTS:-/home/bridge/.local/share/codeg/acp-transcripts}",
+          "CODEG_DB": "${BRIDGE_RECONCILER_CODEG_DB:-/home/bridge/.local/share/codeg/codeg.db}",
+          "HOME": "/home/bridge"
+        },
+        "healthcheck": {
+          "interval": "15s",
+          "retries": "3",
+          "start_period": "10s",
+          "test": [
+            "CMD",
+            "/usr/local/bin/healthcheck-reconciler-owner"
+          ],
+          "timeout": "5s"
+        },
+        "image": "${BRIDGE_CONTROL_IMAGE:-bridge-control:local}",
+        "init": true,
+        "logging": {
+          "driver": "json-file",
+          "options": {
+            "max-file": "3",
+            "max-size": "10m"
+          }
+        },
+        "mem_limit": "${BRIDGE_RECONCILER_MEM_LIMIT:-0}",
+        "network_mode": "host",
+        "read_only": true,
+        "restart": "unless-stopped",
+        "security_opt": [
+          "no-new-privileges:true"
+        ],
+        "stop_grace_period": "15s",
+        "user": "1000:1000",
+        "volumes": [
+          "/home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw",
+          "/home/collin/.local/share/codeg:/home/bridge/.local/share/codeg:ro"
+        ]
+      },
+      "env_files": [],
+      "environment_keys": [
+        "BRIDGE_DB",
+        "BRIDGE_DISPATCH_LEDGER",
+        "BRIDGE_LANE_INBOX",
+        "BRIDGE_LANE_QUEUE",
+        "BRIDGE_PLAN_PATH",
+        "BRIDGE_RECONCILER_ENABLED",
+        "BRIDGE_RECONCILER_HEALTH_MAX_AGE",
+        "BRIDGE_RECONCILER_INTERVAL",
+        "BRIDGE_RECONCILER_MODE",
+        "BRIDGE_TASKS",
+        "CODEG_ACP_TRANSCRIPTS",
+        "CODEG_DB",
+        "HOME"
+      ],
+      "image_repo": "ghcr.io/stickland1101/bridge-control",
+      "profiles": [],
+      "service": "reconciler-owner",
+      "volumes": [
+        "/home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw",
+        "/home/collin/.local/share/codeg:/home/bridge/.local/share/codeg:ro"
+      ]
+    },
+    "relay": {
+      "container_hash": "5adcd1d5a400d3503c3dc4e61a7ce0dea9a9ac9c17cc696b42c72ec97f5d1946",
+      "container_name": "bridge-relay",
+      "default_enabled": true,
+      "definition": {
+        "cap_drop": [
+          "ALL"
+        ],
+        "command": "executor relay -all -dir /home/bridge/.config/bridge/executors -control /home/bridge/.local/state/bridge/relay-control.json -status /home/bridge/.local/state/bridge/relay-status.json\n",
+        "entrypoint": [
+          "/usr/local/bin/bridge"
+        ],
+        "env_file": [
+          "/home/collin/.config/bridge/relay.env"
+        ],
+        "environment": {
+          "HOME": "/home/bridge",
+          "RELAY_HEALTH_PORTS": "18881",
+          "RELAY_POLICY_DIR": "/home/bridge/.config/bridge/executors"
+        },
+        "healthcheck": {
+          "interval": "15s",
+          "retries": "3",
+          "start_period": "5s",
+          "test": [
+            "CMD",
+            "/usr/local/bin/healthcheck"
+          ],
+          "timeout": "3s"
+        },
+        "image": "${BRIDGE_CONTROL_IMAGE:-bridge-control:local}",
+        "init": true,
+        "logging": {
+          "driver": "json-file",
+          "options": {
+            "max-file": "3",
+            "max-size": "10m"
+          }
+        },
+        "mem_limit": "${BRIDGE_RELAY_MEM_LIMIT:-0}",
+        "network_mode": "host",
+        "read_only": true,
+        "restart": "unless-stopped",
+        "security_opt": [
+          "no-new-privileges:true"
+        ],
+        "stop_grace_period": "15s",
+        "tmpfs": [
+          "/tmp"
+        ],
+        "user": "1000:1000",
+        "volumes": [
+          "/home/collin/.config/bridge:/home/bridge/.config/bridge:ro",
+          "/home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw"
+        ]
+      },
+      "env_files": [
+        "/home/collin/.config/bridge/relay.env"
+      ],
+      "environment_keys": [
+        "HOME",
+        "RELAY_HEALTH_PORTS",
+        "RELAY_POLICY_DIR"
+      ],
+      "image_repo": "ghcr.io/stickland1101/bridge-control",
+      "profiles": [],
+      "service": "relay",
+      "volumes": [
+        "/home/collin/.config/bridge:/home/bridge/.config/bridge:ro",
+        "/home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw"
+      ]
+    },
+    "transcript-sync": {
+      "container_hash": "8020edde2fc07e37b3d1d8e9ad1d5b62d7a5042b90ac44df76b8f8cf886d0587",
+      "container_name": "bridge-transcript-sync",
+      "default_enabled": true,
+      "definition": {
+        "cap_drop": [
+          "ALL"
+        ],
+        "entrypoint": [
+          "python3",
+          "/usr/local/bin/claude-transcript-sync"
+        ],
+        "environment": {
+          "BRIDGE_EXECUTOR": "${BRIDGE_EXECUTOR:-}",
+          "BRIDGE_EXECUTOR_LINK": "${BRIDGE_EXECUTOR_LINK:-/home/bridge/.config/bridge/executor-link.yaml}",
+          "HOME": "/home/bridge"
+        },
+        "healthcheck": {
+          "interval": "30s",
+          "retries": "3",
+          "start_period": "30s",
+          "test": [
+            "CMD-SHELL",
+            "kill -0 1 && test -s /home/bridge/.local/state/bridge/claude-transcript-sync.log"
+          ],
+          "timeout": "3s"
+        },
+        "image": "${BRIDGE_CONTROL_IMAGE:-bridge-control:local}",
+        "init": true,
+        "logging": {
+          "driver": "json-file",
+          "options": {
+            "max-file": "3",
+            "max-size": "10m"
+          }
+        },
+        "mem_limit": "${BRIDGE_TRANSCRIPT_SYNC_MEM_LIMIT:-0}",
+        "network_mode": "host",
+        "read_only": true,
+        "restart": "unless-stopped",
+        "security_opt": [
+          "no-new-privileges:true"
+        ],
+        "tmpfs": [
+          "/tmp"
+        ],
+        "user": "1000:1000",
+        "volumes": [
+          "/home/collin/.claude:/home/bridge/.claude:rw",
+          "/home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw",
+          "/home/collin/.config/bridge:/home/bridge/.config/bridge:ro",
+          "/home/collin/.ssh:/home/bridge/.ssh:ro",
+          "/home/collin/.ssh/known_hosts:/home/bridge/.ssh/known_hosts:rw"
+        ]
+      },
+      "env_files": [],
+      "environment_keys": [
+        "BRIDGE_EXECUTOR",
+        "BRIDGE_EXECUTOR_LINK",
+        "HOME"
+      ],
+      "image_repo": "ghcr.io/stickland1101/bridge-control",
+      "profiles": [],
+      "service": "transcript-sync",
+      "volumes": [
+        "/home/collin/.claude:/home/bridge/.claude:rw",
+        "/home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw",
+        "/home/collin/.config/bridge:/home/bridge/.config/bridge:ro",
+        "/home/collin/.ssh:/home/bridge/.ssh:ro",
+        "/home/collin/.ssh/known_hosts:/home/bridge/.ssh/known_hosts:rw"
+      ]
+    },
+    "ui-proxy": {
+      "container_hash": "d6c3e96e4ddc276c45ef6993d4c5393fd5924219cf53473722f58d63f3bdb27e",
+      "container_name": "bridge-ui-proxy",
+      "default_enabled": true,
+      "definition": {
+        "cap_drop": [
+          "ALL"
+        ],
+        "entrypoint": [
+          "/usr/local/bin/entrypoint-ui-proxy.sh"
+        ],
+        "environment": {
+          "HOME": "/home/bridge"
+        },
+        "healthcheck": {
+          "interval": "15s",
+          "retries": "3",
+          "start_period": "10s",
+          "test": [
+            "CMD",
+            "/usr/local/bin/healthcheck-tcp",
+            "127.0.0.1",
+            "18771"
+          ],
+          "timeout": "3s"
+        },
+        "image": "${BRIDGE_CONTROL_IMAGE:-bridge-control:local}",
+        "init": true,
+        "logging": {
+          "driver": "json-file",
+          "options": {
+            "max-file": "3",
+            "max-size": "10m"
+          }
+        },
+        "mem_limit": "${BRIDGE_UI_PROXY_MEM_LIMIT:-0}",
+        "network_mode": "host",
+        "read_only": true,
+        "restart": "unless-stopped",
+        "security_opt": [
+          "no-new-privileges:true"
+        ],
+        "tmpfs": [
+          "/tmp"
+        ],
+        "user": "1000:1000",
+        "volumes": [
+          "/home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw"
+        ]
+      },
+      "env_files": [],
+      "environment_keys": [
+        "HOME"
+      ],
+      "image_repo": "ghcr.io/stickland1101/bridge-control",
+      "profiles": [],
+      "service": "ui-proxy",
+      "volumes": [
+        "/home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw"
+      ]
+    }
+  },
+  "source": "deploy/docker/compose.control.yml",
+  "unknown": [
+    {
+      "field": "runtime.resolved_control_env_values",
+      "reason": "control.env/shell overrides are host-local; spec stores Compose expressions and resolves them at deploy time without printing values"
+    },
+    {
+      "field": "env_files.content_keys",
+      "reason": "env_file content is a host 0600 secret file; spec records only the path reference, never keys/values"
+    },
+    {
+      "field": "image.digest",
+      "reason": "immutable registry digest is resolved by pull/image-inspect at deploy time"
+    },
+    {
+      "field": "acpbin.targets",
+      "reason": "codeg acp-binaries cache targets are discovered at deploy time by sync-acp-remote-from-image.py"
+    },
+    {
+      "field": "host.bind_source_contents",
+      "reason": "bind mount source paths are declared, but host file contents/permissions are runtime state"
+    },
+    {
+      "field": "runtime.container_health",
+      "reason": "Up/health/RestartCount/port probes are observed after deployment"
+    },
+    {
+      "field": "compose.profile_activation",
+      "reason": "whether profile-gated services are running on a host is observed from live containers; cold start uses default_order"
+    }
+  ]
+}

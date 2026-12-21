@@ -363,13 +363,19 @@ func TestNoAltSuspendEnvMappingAndCapRegistry(t *testing.T) {
 	if got := noAltSuspendTTL(); got != 2*time.Hour {
 		t.Fatalf("默认挂起上限应为 2h，得到 %s", got)
 	}
-	t.Setenv("BRIDGE_DISPATCH_WAIT", "45m")
-	if got := noAltSuspendTTL(); got != 45*time.Minute {
-		t.Fatalf("BRIDGE_DISPATCH_WAIT=45m 应映射为 45m，得到 %s", got)
+	// POOL-COLLAPSE-COLABA：DISPATCH_WAIT 是队列等待预算，不得映射为挂起上限。
+	t.Setenv("BRIDGE_DISPATCH_WAIT", "10m")
+	if got := noAltSuspendTTL(); got != 2*time.Hour {
+		t.Fatalf("BRIDGE_DISPATCH_WAIT=10m 不得压塌挂起上限，应保持默认 2h，得到 %s", got)
 	}
+	// P0 池塌根治：legacy MIGRATE_BUDGET 是尝试预算，不得压塌挂起窗口。
 	t.Setenv("BRIDGE_SESSION_MIGRATE_BUDGET", "10m")
-	if got := noAltSuspendTTL(); got != 10*time.Minute {
-		t.Fatalf("旧 BUDGET=10m 应优先于 DISPATCH_WAIT，得到 %s", got)
+	if got := noAltSuspendTTL(); got != 2*time.Hour {
+		t.Fatalf("旧 BUDGET=10m 不得映射为挂起上限（应保持默认 2h），得到 %s", got)
+	}
+	t.Setenv("BRIDGE_SESSION_SUSPEND_TTL", "0")
+	if got := noAltSuspendTTL(); got != 0 {
+		t.Fatalf("SUSPEND_TTL=0 应表示不限（0），得到 %s", got)
 	}
 	t.Setenv("BRIDGE_SESSION_SUSPEND_TTL", "3h")
 	if got := noAltSuspendTTL(); got != 3*time.Hour {

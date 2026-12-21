@@ -26,6 +26,10 @@ type Server struct {
 	// Lease is the Stage6 lease-bootstrap issuance plane (admin socket only).
 	// Nil (the default) means /v1/lease/* is not registered.
 	Lease *LeaseIssuer
+	// DeleteMerged is the trusted broker-internal delete-merged endpoint on the
+	// admin socket. It is created by NewServer (default on per approval); the
+	// request-time BRIDGE_CRED_DELETE_MERGED escape switch can deny every call.
+	DeleteMerged *DeleteMerged
 	// CapabilityOnly is the Stage8 fail-closed mode: when true the legacy
 	// issue route only accepts requests bound to a lease. Off by default.
 	CapabilityOnly bool
@@ -39,7 +43,7 @@ type Server struct {
 }
 
 func NewServer(store *Store, audit *AuditLog, entries map[string]Entry) *Server {
-	return &Server{
+	s := &Server{
 		Store:   store,
 		Audit:   audit,
 		Git:     NewGitRelay(store, audit, entries),
@@ -47,6 +51,8 @@ func NewServer(store *Store, audit *AuditLog, entries map[string]Entry) *Server 
 		API:     NewAPIRelay(store, audit, entries),
 		entries: entries,
 	}
+	s.DeleteMerged = newDeleteMerged(audit, entries, s.Git)
+	return s
 }
 
 // EnableBundlePush mounts the Stage5 bundle-push plane on the data plane. It is
@@ -198,6 +204,11 @@ func (s *Server) AdminHandler() http.Handler {
 	mux.HandleFunc("/v1/capability/list", s.handleList)
 	mux.HandleFunc("/v1/ai/key", s.handleAIKey)
 	mux.HandleFunc("/v1/ai/usage", s.handleAIUsage)
+	if s.DeleteMerged != nil {
+		// Trusted local-only deletion: admin unix socket only, no capability
+		// token is issued or accepted by this path.
+		mux.HandleFunc(deleteMergedPath, s.DeleteMerged.ServeHTTP)
+	}
 	if s.Keys != nil {
 		// Keystore admin surface: only on the 0600 unix socket, never on the
 		// data plane. No decrypt/resolve endpoint exists here.

@@ -75,6 +75,7 @@ type reconcilerOwnerFlags struct {
 	once           bool
 	jsonOut        bool
 	maxAge         time.Duration
+	materialize    bool
 }
 
 func newReconcilerOwnerFlags(name string) (*flag.FlagSet, *reconcilerOwnerFlags) {
@@ -92,6 +93,10 @@ func newReconcilerOwnerFlags(name string) (*flag.FlagSet, *reconcilerOwnerFlags)
 	fs.BoolVar(&f.once, "once", false, "serve 只跑一个 tick")
 	fs.BoolVar(&f.jsonOut, "json", false, "输出 JSON")
 	fs.DurationVar(&f.maxAge, "max-age", 5*time.Minute, "status 最新 tick 新鲜度阈值")
+	// Default ON: the owner is the production writer for lane_queue and
+	// lane_bindings as well as lanes/lane_events. BRIDGE_OWNER_MATERIALIZE=0
+	// is the explicit escape hatch; shadow-only gating is forbidden here.
+	fs.BoolVar(&f.materialize, "materialize-queue-bindings", envBool("BRIDGE_OWNER_MATERIALIZE", true), "materialize lane_queue/lane_bindings real rows (env BRIDGE_OWNER_MATERIALIZE)")
 	return fs, f
 }
 
@@ -243,6 +248,7 @@ func runOwnerReconcile(ctx context.Context, f reconcilerOwnerFlags) (lanelledger
 		TranscriptRoot: f.transcriptRoot, InboxRoot: f.inboxRoot,
 		LegacyQueueDB: f.legacyDB, DispatchLedger: f.dispatchLedger,
 		TasksPath: f.tasks, CodegDB: f.codegDB,
+		MaterializeQueueBindings: f.materialize,
 	})
 	if err != nil {
 		return res, fmt.Errorf("reconcile lanes: %w", err)
