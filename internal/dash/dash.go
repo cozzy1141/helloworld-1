@@ -280,6 +280,9 @@ type Snapshot struct {
 	// Overview 是概览瓦片的聚合口径：覆盖全部池、隐藏排除、同 URL 别名去重、
 	// 探活失败标不完整；按池拆分之和恒等于总计（overview.go）。
 	Overview *OverviewSummary `json:"overview,omitempty"`
+	// DBReadShadow 是同输入双算 legacy 概览 vs bridge.db 只读对照；
+	// applied 恒为 false，只记录 diff/新鲜度/出口条件，不参与切流。
+	DBReadShadow *DBReadShadowReport `json:"db_read_shadow,omitempty"`
 	// SessionRegistry 是 sessions.jsonl 连接态归并 + 转录增长并集出的
 	// live session 对账结果（按池拆分、UUID 去重）。
 	SessionRegistry *SessionRegistry `json:"session_registry,omitempty"`
@@ -542,6 +545,11 @@ type Collector struct {
 	// 每次 Derive，不缓存布尔值。
 	health HealthLedger
 
+	// shadowMu 只用于节流 db 读 shadow 日志；shadow 结果永远 applied=false。
+	shadowMu      sync.Mutex
+	shadowLogLine string
+	shadowLogAt   time.Time
+
 	// threePoolMu 保护三池页的 60 秒缓存。三池采集读多个状态文件，
 	// 页面请求只拿缓存副本，避免并发 Refresh 或调用方改写缓存。
 	threePoolMu       sync.Mutex
@@ -797,6 +805,18 @@ func (c *Collector) Snapshot() Snapshot {
 		Supply:                    supplySnap,
 		SupplyErr:                 supplyErr,
 	})
+	// Shadow-only DB read compare: always computed from the same overview
+	// snapshot, always applied=false. Explicit BridgeDBPath wins; otherwise
+	// the unified default DB is consulted, matching the supply watermark path.
+	shadowPath := strings.TrimSpace(c.cfg.BridgeDBPath)
+	if shadowPath == "" {
+		shadowPath = bridgedb.DefaultPath()
+	}
+	if shadowPath != "" {
+		rep := buildDBReadShadowReport(context.Background(), shadowPath, out.Overview, time.Now().UnixMilli())
+		out.DBReadShadow = &rep
+		c.logDBReadShadow(&rep)
+	}
 	return out
 }
 
