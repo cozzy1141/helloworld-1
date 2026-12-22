@@ -120,6 +120,8 @@ test("pre-push gate blocks a stale live entry on beta and leaves the remote head
     git(repo, ["add", "note.txt"], env);
     git(repo, ["commit", "-m", "source change"], env);
     writeFileSync(path.join(repo, ".stale"), "stale\n");
+    git(repo, ["add", ".stale"], env);
+    git(repo, ["commit", "-m", "stale live entry"], env);
 
     const blocked = run(repo, "git", ["push", "origin", "beta"], env);
     assert.notEqual(blocked.status, 0, "stale push must be refused");
@@ -128,9 +130,34 @@ test("pre-push gate blocks a stale live entry on beta and leaves the remote head
     assert.equal(checks(root).length, 1);
 
     rmSync(path.join(repo, ".stale"));
+    git(repo, ["add", "-A"], env);
+    git(repo, ["commit", "-m", "rebuild live entry"], env);
     const ok = run(repo, "git", ["push", "origin", "beta"], env);
     assert.equal(ok.status, 0, `stdout:\n${ok.stdout}\nstderr:\n${ok.stderr}`);
     assert.equal(checks(root).length, 2);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("pre-push gate checks the pushed commit, not uncommitted working-tree files", () => {
+  const { root, remote, repo, env } = setupRepo();
+  try {
+    installHook(repo);
+    const before = git(remote, ["rev-parse", "beta"], env).stdout.trim();
+
+    writeFileSync(path.join(repo, ".stale"), "stale\n");
+    git(repo, ["add", ".stale"], env);
+    git(repo, ["commit", "-m", "committed stale live entry"], env);
+    // Local working tree looks fresh after removing the marker, but the commit
+    // being pushed still contains the stale live entry.
+    rmSync(path.join(repo, ".stale"));
+
+    const blocked = run(repo, "git", ["push", "origin", "beta"], env);
+    assert.notEqual(blocked.status, 0, "stale committed tree must be refused");
+    assert.match(blocked.stderr, /STALE committed bundle|live entry/i);
+    assert.equal(git(remote, ["rev-parse", "beta"], env).stdout.trim(), before);
+    assert.equal(checks(root).length, 1);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
