@@ -4,7 +4,7 @@
 - 结算 marker：`COLAB-BETA-PROMOTE-CHECK-DONE`（只在最终结算提交末尾单独一行落）
 - 性质：**只读核验 + 报告分支**。未改产品代码，未合/推 `main` 或 `beta`，未删任何分支，未部署；只推本 fix 支。
 - 冻结目标：`beta=372384d65a499170db3867d06cc81f39f065f571`，`main=7fd7cee4e69fa1fe91daad43ffea5e8d73258c6a`
-- 当前状态：**checkpoint**。Gate0、拓扑、提升三选一、冻结 SHA、定向测试与真冒烟已完成；整树 pytest 正在隔离 `wt-beta@372384d` 上真跑，结果待最终结算提交补入。
+- 当前状态：**核验完成（只读 + 报告支）**。整树 `29 failed / 2479 passed / 9 skipped`（rc=1，已分类：25 既有基线 + 4 fail-first）；提升建议 **整提 FF**；未合/未推 `main`/`beta`，未删分支，未部署；已结算待合。
 
 ## 0. Gate0（正面核验）
 
@@ -105,19 +105,56 @@ TARGET_RC=1
 
 ### 4.3 只读 CLI 真跑
 
-待最终提交补：在隔离树真跑只读 CLI（`harness/env_report.py`，输出仅写会话 `/tmp`），记录确切命令与脱敏 rc。
+模块：`harness/env_report.py`（只读采集环境；唯一写入为会话 `/tmp` 的 JSON 输出，未碰生产状态、未含凭据）。
+
+```text
+$ cd /work/colab-promotecheck-20261223/wt-beta
+$ TMPDIR=/tmp/colab-promotecheck-20261223/tmp PYTHONPYCACHEPREFIX=/tmp/colab-promotecheck-20261223/pycache \
+  PYTHONPATH=.:harness python3 harness/env_report.py --out /tmp/colab-promotecheck-20261223/env-report.json --skip-net
+host          79f708ac2154  (x86_64, 2 cpu, 12975 MiB ram, cgroup None MiB)
+python        3.13.18  torch=2.14.1+cpu
+gpu           (none)  cuda=None
+smoke matmul  None 
+content/ writable   sudo=True   nvcc=False
+-> /tmp/colab-promotecheck-20261223/env-report.json   usable=False
+ENV_REPORT_RC=3
+```
+
+`rc=3` 是“无 GPU → usable=False”的环境判定，不是崩溃；CLI 真实走完采集并写出 JSON。该宿主无 GPU 属环境事实，不冒充 PASS。
 
 ### 4.4 整树门（全量 pytest）
 
-**进行中**：已后台启动
+**已完成**（`wt-beta@372384d`，无 timeout）：
 
 ```text
 $ TMPDIR=/tmp/colab-promotecheck-20261223/tmp PYTHONPYCACHEPREFIX=/tmp/colab-promotecheck-20261223/pycache \
   PYTHONPATH=.:harness python3 -m pytest -q -p no:cacheprovider -rf --durations=10 tests
-# log: /tmp/colab-promotecheck-20261223/full-pytest.log
+29 failed, 2479 passed, 9 skipped, 4 warnings, 68 subtests passed in 1105.48s (0:18:25)
+FULLTEST_RC=1
 ```
 
-目标为 `wt-beta@372384d`。完成后在最终结算提交给出 passed/failed/skipped、rc、失败清单与红分类（对照任务提到的 `8116` 记 31 红口径；本报告只认本轮实测，不照抄旧数）。当前不把 partial 当完成。
+日志：`/tmp/colab-promotecheck-20261223/full-pytest.log`。**`rc=1`，不写成全绿。**
+
+**红分类（29 项逐项对账）**：
+
+1. **既有环境基线 25 项**：在 `wt-main@7fd7cee` 纯基线复跑相同 8 个失败文件：
+
+```text
+$ cd /work/colab-promotecheck-20261223/wt-main
+$ TMPDIR=/tmp/colab-promotecheck-20261223/main-tmp PYTHONPYCACHEPREFIX=/tmp/colab-promotecheck-20261223/main-pycache \
+  PYTHONPATH=.:harness python3 -m pytest -q -p no:cacheprovider \
+  tests/test_colab_auth.py tests/test_config.py tests/test_env_report.py \
+  tests/test_login_finish.py tests/test_login_start.py tests/test_okx_sweep_lifecycle_20261211.py \
+  tests/test_remote_runner.py tests/test_run_remote.py
+25 failed, 48 passed in 23.20s
+BASELINE_SUBSET_RC=1
+```
+
+beta 整树失败集合与 main 基线子集的差集只剩 4 条 `test_cred_traffic_s2_mirror_gate_20261223.py::test_gate_*`；25 条基线失败在 main 原样复现（`mcp_server_colab_exec` 缺失、HOME/宿主环境断言、既有文档路径断言）。25 条分布：`test_colab_auth` 7、`test_config` 1、`test_env_report` 2、`test_login_finish` 3、`test_login_start` 4、`test_okx_sweep_lifecycle_20261211` 1、`test_remote_runner` 2、`test_run_remote` 5。
+
+2. **beta 自有 fail-first 合同门 4 项**：`test_gate_{mirror_freshness,single_repo_isolation,revocation_unreadable,traffic_comparison}`，原文 `S2 contract missing: harness/cred_mirror.py is not wired yet (ModuleNotFoundError: No module named 'cred_mirror')`。由 beta-only `2ffee60` 引入，`docs/cred-traffic-s2-mirror-gate-20261223.md` 明确“接线前必须为红”；不是本 lane 引入的未解释回归，但 beta 整树因此多 4 条预期红。
+
+**与任务口径 `8116` 记 31 红对账**：本轮实测 **29 = 25 基线 + 4 fail-first**；`8116` 的另 2 条为既有 `test_executor_lease.py` tearDown 临时目录抖动（0418 报告已判偶发，非确定性），本轮未复现。**无新增未解释红**；整树判定 **FAIL(rc=1)**，不洗成 PASS。
 
 ## 5. 登记面清单（逐项）
 
@@ -133,9 +170,9 @@ $ TMPDIR=/tmp/colab-promotecheck-20261223/tmp PYTHONPYCACHEPREFIX=/tmp/colab-pro
 
 ## 6. 新问题与观察
 
-- 新问题：**无**（截至 checkpoint）。已知红色：`test_cred_traffic_s2_mirror_gate_20261223.py` 4 条 fail-first 合同门因 `harness/cred_mirror.py` 未接线而红；属 beta 已有提交 `2ffee60` 的预期门，不是本 lane 引入，最终分类见 §4.4。
-- `8136` merge 批在飞，`beta` 可能移动；本报告冻结 SHA 只对 `372384d`/`7fd7cee` 有效，合并前需重核。
-- 生产部署/canary/现网状态本执行端不可见 → **UNKNOWN**。
+- 新问题：**无**。整树 29 红已全部归类：25 条既有基线（main 同复现）+ 4 条 beta 自带 fail-first 合同门（`cred_mirror` 未接线，非本 lane 引入）；`8116` 的另 2 条 executor_lease 抖动本轮未复现。未发现未解释回归/新阻塞。
+- 观察：`8136` merge 批（8120/8095/8127）在飞，`beta` 可能移动；本报告冻结 SHA 只对 `372384d`/`7fd7cee` 有效。结算前 `ls-remote` 复核二者仍未移动（`beta=372384d`、`main=7fd7cee`），本 lane 未触碰 `beta`/`main`。
+- 观察：只读 CLI 在无 GPU 宿主返回 `rc=3`（`usable=False`），属环境事实；生产部署/canary/现网状态本执行端不可见 → **UNKNOWN**。
 
 ## 7. 资源清单与 PLAN 欠账
 
@@ -149,7 +186,8 @@ $ TMPDIR=/tmp/colab-promotecheck-20261223/tmp PYTHONPYCACHEPREFIX=/tmp/colab-pro
 | docker / 生产部署 / canary | 镜像构建与现网验收 | UNKNOWN，本 lane 未部署 |
 
 PLAN 欠账：
-1. 整树 pytest 完成后补最终分类与总数（对照 `8116` 的 31 红口径，只认实测）。
-2. `cred_mirror` fail-first 合同门仍红：需对应实现 lane 接线后转绿，或明确长期接受为已知红。
-3. `8136` merge 批的内部元数据不可见（UNKNOWN），其推进 `beta` 后的提升判断需重算。
-4. 合并/PR 与部署 canary 不在本 lane；本报告“已结算待合”。
+1. 整树 `25` 条环境基线红 + `4` 条 `cred_mirror` fail-first 门仍为已知红；对应实现 lane 接线后 4 门应转绿，环境基线仍需环境侧补依赖/对齐宿主。
+2. `8136` merge 批的内部元数据不可见（UNKNOWN），其推进 `beta` 后的提升判断需按新头重算。
+3. 合并/PR 与部署 canary 不在本 lane；本报告“已结算待合”。
+
+COLAB-BETA-PROMOTE-CHECK-DONE
