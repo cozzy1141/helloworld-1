@@ -240,9 +240,16 @@ func (l *Ledger) ReconcileLanes(ctx context.Context, opts ReconcileOptions) (Lan
 				if strings.TrimSpace(rec.LaneID) == "" {
 					continue
 				}
+				var ev map[string]any
+				if code := strings.TrimSpace(rec.ErrorCode); code != "" {
+					ev = mergeMap(ev, map[string]any{"task_error_code": truncate(code, 120)})
+				}
+				if detail := strings.TrimSpace(rec.Error); detail != "" {
+					ev = mergeMap(ev, map[string]any{"task_error": truncate(detail, 500)})
+				}
 				if _, err := l.Register(ctx, RegisterInput{
 					LaneID: rec.LaneID, ExternalID: rec.ExternalID, DispatchID: rec.DispatchID,
-					Source: "tasks", UpdatedAt: rec.EndedAt,
+					Source: "tasks", UpdatedAt: rec.EndedAt, Evidence: ev,
 				}); err != nil {
 					res.Errors = append(res.Errors, "tasks register "+rec.LaneID+": "+err.Error())
 				}
@@ -560,7 +567,13 @@ func (l *Ledger) reconcileLane(ctx context.Context, lane Lane, index map[string]
 		}
 	}
 	if class == "spawn_no_ext" {
-		requeued, qerr := l.requeueSpawnNoExt(ctx, lane, reason, nowMS)
+		var requeued bool
+		var qerr error
+		if isTerminalLaneState(lane.State) {
+			requeued, qerr = l.requeueSpawnCancelled(ctx, lane, reason, nowMS)
+		} else {
+			requeued, qerr = l.requeueSpawnNoExt(ctx, lane, reason, nowMS)
+		}
 		if qerr != nil {
 			res.Errors = append(res.Errors, "lane "+lane.LaneID+" requeue: "+qerr.Error())
 		} else {
@@ -607,6 +620,10 @@ func classifyLaneWithPrev(l Lane, tail lanequeue.TailEvidence, tailOK, hasTransc
 	if !terminal && !hasTranscript && strings.TrimSpace(l.ExternalID) == "" && size == 0 &&
 		(state == StateQueued || state == StateDispatching) && age >= opts.SpawnAfter.Milliseconds() {
 		return "spawn_no_ext", fmt.Sprintf("no external id/transcript after %s", opts.SpawnAfter), "", "spawn_no_ext"
+	}
+	if terminal && state == StateAbandoned && !hasTranscript && strings.TrimSpace(l.ExternalID) == "" &&
+		size == 0 && spawnCancellationEvidence(l) {
+		return "spawn_no_ext", fmt.Sprintf("spawn cancelled before external id/transcript: %s", truncate(spawnCancellationSummary(l), 200)), "", "spawn_no_ext"
 	}
 	if tailOK && tail.GatewayInterrupted && !terminal {
 		return "gateway_504_429", fmt.Sprintf("upstream gateway interruption stop=%q error=%q status=%d", tail.StopReason, tail.StopError, tail.StopStatus), "", "gateway_504_429"
@@ -737,6 +754,79 @@ func (l *Ledger) requeueSpawnNoExt(ctx context.Context, lane Lane, reason string
 		return false, err
 	}
 	return true, nil
+}
+
+// spawnCancellationEvidence recognizes a spawn that was cancelled/abandoned
+// before it ever produced an external id or transcript. Generic operator
+// abandons deliberately do not match and stay terminal.
+func spawnCancellationEvidence(l Lane) bool {
+	return spawnCancellationSummary(l) != ""
+}
+
+func spawnCancellationSummary(l Lane) string {
+	text := strings.ToLower(strings.Join([]string{
+		l.FailureClass, l.LastError,
+		evidenceString(l.Evidence, "task_error_code"),
+		evidenceString(l.Evidence, "task_error"),
+		evidenceString(l.Evidence, "blocked_summary"),
+		evidenceString(l.Evidence, "settle_reason"),
+	}, " "))
+	needles := []string{
+		"dispatch_repo_probe_failed", "repo_probe_failed", "repo probe failed",
+		"spawn_cancelled", "spawn cancelled", "spawn_no_ext", "spawn failed",
+		"cancelled before spawn", "cancel before spawn", "spawn 取消", "spawn取消",
+		"派发 capability 仓库探测失败",
+	}
+	for _, n := range needles {
+		if strings.Contains(text, n) {
+			return firstNonEmpty(evidenceString(l.Evidence, "task_error_code"), strings.TrimSpace(l.LastError), l.FailureClass)
+		}
+	}
+	return ""
+}
+
+// requeueSpawnCancelled re-dispatches a terminal cancelled spawn exactly once.
+// The deterministic dispatch_id makes the enqueue idempotent across crashes,
+// and the lane evidence marker prevents a still-terminal old lane from being
+// requeued again after the downstream dispatcher consumes the ticket.
+func (l *Ledger) requeueSpawnCancelled(ctx context.Context, lane Lane, reason string, nowMS int64) (bool, error) {
+	if evidenceString(lane.Evidence, "spawn_cancelled_requeue") != "" {
+		return false, nil
+	}
+	dispatchID := "spawn-cancelled-requeue:" + lane.LaneID
+	payload, _ := json.Marshal(map[string]any{
+		"reason": "spawn_cancelled", "class": "spawn_no_ext", "detail": reason,
+		"lane_id": lane.LaneID,
+	})
+	ticket, dedup, err := l.store.EnqueueLane(ctx, bridgedb.LaneEnqueueInput{
+		DispatchID: dispatchID, LaneID: lane.LaneID, AgentType: "lane",
+		WorkingDir: lane.Folder, PayloadJSON: string(payload), MaxAttempts: 5,
+	})
+	if err != nil {
+		return false, err
+	}
+	if _, err := l.touchLane(ctx, lane.LaneID, func(x *Lane) error {
+		x.Evidence = mergeMap(x.Evidence, map[string]any{
+			"spawn_cancelled_requeue": dispatchID, "spawn_cancelled_requeue_ticket_id": ticket.TicketID,
+			"spawn_cancelled_requeue_at_ms": nowMS,
+		})
+		return nil
+	}); err != nil {
+		return false, err
+	}
+	if _, err := l.AppendLaneEvent(ctx, LaneEvent{
+		LaneID: lane.LaneID, Kind: "requeue", FromState: lane.State, ToState: lane.State,
+		Source: "reconciler", ExternalID: lane.ExternalID,
+		Reason: "spawn cancelled before external id -> requeued",
+		Payload: map[string]any{
+			"class": "spawn_no_ext", "dispatch_id": dispatchID, "ticket_id": ticket.TicketID,
+			"dedup": dedup, "requeued_at_ms": nowMS,
+		},
+		CreatedAt: nowMS,
+	}); err != nil {
+		return false, err
+	}
+	return !dedup, nil
 }
 
 func isTerminalLaneState(s string) bool {
