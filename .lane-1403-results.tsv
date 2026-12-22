@@ -108,3 +108,13 @@ tests/test_provider_lifecycle.py	0	16 passed in 3.18s
 tests/test_provider_status_tracking.py	0	10 passed in 1.70s
 tests/test_recalibrate.py	0	8 passed in 0.67s
 tests/test_recalibrate_v2_adapter.py	0	28 passed in 0.88s
+tests/test_remote_runner.py	1	2 failed, 16 passed in 0.91s
+tests/test_rotation.py	0	114 passed, 8 subtests passed in 2.84s
+tests/test_rotation_controller.py	0	221 passed in 25.14s
+tests/test_rotation_dual_lease.py	0	25 passed in 4.07s
+tests/test_rotation_executor_events.py	0	27 passed in 8.87s
+tests/test_rotation_l2fix3.py	0	21 passed in 1.44s
+tests/test_rotation_l2fix4.py	0	34 passed in 4.75s
+tests/test_rotation_portfix.py	0	24 passed in 2.65s
+tests/test_rotation_proxy_target.py	0	5 passed in 3.34s
+tests/test_rotation_reachability.py	0	11 passed in 4.49s
