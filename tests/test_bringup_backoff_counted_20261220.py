@@ -390,6 +390,27 @@ class BringupBackoffCounted20261220Test(unittest.TestCase):
         creates = [a for a in plan.actions if isinstance(a, rot.CreateLease)]
         self.assertEqual([a.account for a in creates], ["primary"], plan.actions)
 
+    def test_active_serving_lease_wins_regardless_of_lease_order(self):
+        """同账号 ACTIVE serving + 历史 failed：退避结果不随列表顺序变化。"""
+        active = lease_row("L-active", "cozzy1141", "colab-b")
+        failed = lease_row(
+            "L-failed",
+            "cozzy1141",
+            "colab-b",
+            status=rot.FAILED,
+            role=rot.ROLE_WARM,
+            created=NOW - 100,
+            started=None,
+            finished=NOW - 5,
+            error="bootstrap 失败",
+        )
+        for order in ((active, failed), (failed, active)):
+            with self.subTest(order=[row["id"] for row in order]):
+                ctl = self._controller(FakeLeaseManager(list(order)))
+                ctl._update_bringup_backoff(NOW, ctl._lease_views(list(order)))
+                self.assertNotIn("cozzy1141", ctl._backoff)
+                self.assertNotIn("L-failed", ctl._backoff_counted)
+
 
 if __name__ == "__main__":
     unittest.main()
