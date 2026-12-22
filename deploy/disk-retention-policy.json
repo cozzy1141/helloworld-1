@@ -38,8 +38,8 @@
         "trim_backups": false,
         "reclaim_session_git": false,
         "delete_expired_archives": false,
-        "reclaim_lane_inbox": false,
-        "prune_lane_history": false
+        "lane_inbox_cleanup": false,
+        "bridge_db_maintenance": false
       },
       "low": {
         "description": "low free space: accelerate reclamation of settled backups and merged/pushed session-git snapshots; archives are still kept",
@@ -47,8 +47,8 @@
         "trim_backups": true,
         "reclaim_session_git": true,
         "delete_expired_archives": false,
-        "reclaim_lane_inbox": true,
-        "prune_lane_history": true
+        "lane_inbox_cleanup": true,
+        "bridge_db_maintenance": true
       },
       "critical": {
         "description": "critical free space: additionally delete oldest already-archived transcripts past archive retention only after gzip decompress and index lookup verify",
@@ -56,8 +56,8 @@
         "trim_backups": true,
         "reclaim_session_git": true,
         "delete_expired_archives": true,
-        "reclaim_lane_inbox": true,
-        "prune_lane_history": true
+        "lane_inbox_cleanup": true,
+        "bridge_db_maintenance": true
       }
     }
   },
@@ -76,7 +76,7 @@
     "max_age_hours": 24,
     "max_total_bytes": 1073741824,
     "migration_gate": "SETTLED-SESSIONS-MIGRATED",
-    "metric": "apparent-bytes-fixed-count-3 (was count 6; hardlink apparent overcount mitigated by 3-slot cap)"
+    "metric": "apparent-bytes-fixed-count-3 (was count 6; hardlink apparent overcount mitigated by 3-slot cap; delete-one-add-one verified)"
   },
   "session_git": {
     "root": "~/.local/state/bridge/session-git",
@@ -92,6 +92,29 @@
       "refs/heads/master"
     ],
     "in_flight": "recent snapshot, dirty worktree, missing repo/head, or branch not verifiably merged/pushed; uncertain is kept"
+  },
+  "lane_inbox": {
+    "root": "~/.local/state/bridge/lane-inbox",
+    "settled_after_hours": 72,
+    "threshold_note": "default >3 days (72h) per 2026-12-22 incident evidence; configurable; settled done lane dirs only, uncertain/in-flight always kept",
+    "alert_lanes": [
+      "disk-watermark-alerts"
+    ],
+    "safety": "only settled done lanes older than settled_after_hours without gaps/duplicates/malformed files or unknown entries; alert lanes, unsettled/in-flight lanes and uncertain lanes are always kept"
+  },
+  "bridge_db": {
+    "path": "~/.local/state/bridge/bridge.db",
+    "bridge_bin_env": "BRIDGE_BIN",
+    "lane_events": {
+      "max_age_days": 30,
+      "max_rows": 200000
+    },
+    "lane_inbox": {
+      "max_age_days": 30,
+      "max_rows": 200000
+    },
+    "wal_checkpoint_mode": "TRUNCATE",
+    "safety": "delegates to bridge db prune-lane-events / prune-lane-inbox / checkpoint-wal (explicit-only maintenance); dry-run inventory is zero-write (passive read / stat), and only low/critical tiers execute under the round cap"
   },
   "protection": {
     "codeg_data_paths": [
@@ -110,19 +133,6 @@
   },
   "out_of_scope": {
     "old_images": "handled separately by deploy/image-retention.py; not part of disk-retention.py"
-  },
-  "lane_inbox": {
-    "root": "~/.local/state/bridge/lane-inbox",
-    "retention_days": 3,
-    "reason": "filesystem lane-inbox dirs: delete only settled (last kind=done), contiguous seq, not active in DB, not disk-watermark-alerts, mtime older than retention_days; default 3 days from 2026-12-22 incident evidence; configurable",
-    "threshold_note": "default >3 days per DISK-RETENTION-20261222 source comment; uncertain/in-flight always kept"
-  },
-  "bridge_db": {
-    "path": "~/.local/state/bridge/bridge.db",
-    "lane_events_retention_days": 30,
-    "lane_inbox_retention_days": 30,
-    "reason": "prune old lane_events/lane_inbox rows (not active lanes, not alert lane) and run wal_checkpoint(TRUNCATE) to reclaim -wal; dry-run inspects a temp copy so source tree/WAL stays byte-identical",
-    "threshold_note": "default >3 days; lane history 30 days configurable"
   },
   "shadow": {
     "schema": "bridge-disk-retention-shadow/v1",

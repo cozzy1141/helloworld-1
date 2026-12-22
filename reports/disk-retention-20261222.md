@@ -2,10 +2,11 @@
 
 - Lane：`fix/disk-retention-20261222`
 - Marker：`DISK-RETENTION-20261222`
-- 仓库：`bridge`；基线 `origin/beta @ 33067f6`（合入时以最新 beta 为准）
-- 实现提交：`fbccf3491ce0ff7a80d6b11004236290c8d6f6fa`（唯一实现提交 1 个；加本结算报告提交后本支相对基线唯一提交数 2，最终分支头以 `origin/fix/disk-retention-20261222` `ls-remote` 为准）
+- 仓库：`bridge`；基线 `origin/beta @ 33067f6`；结算时已合入最新 `origin/beta @ 63610e48`（含 7779/7781），解决与 7779 的重复实现冲突后再推分支/合 beta
+- 实现提交：`fbccf3491ce0ff7a80d6b11004236290c8d6f6fa`（原始唯一实现提交；结算报告提交 `08d0c1e1454cb7635c9de73e08020a23d3503902`；合并 `origin/beta` 的 merge commit 含 7779 冲突解决与 `PruneLaneInbox` 补全；最终分支头/提交数以 `git ls-remote origin refs/heads/fix/disk-retention-20261222` 与 `git rev-list --count` 为准）
 - 时间（UTC）：`2026-12-22`
 - 范围：三源 retention、`session-backups` 指标修正、7720 wiring 验证/加固、部署成功链清理、shadow 退出日期、`lane-inbox` 与 `bridge.db` WAL/rows。未合 main；未在生产执行 `--apply`；所有 apply 仅在 `/tmp` 隔离夹具。
+- 冲突解决说明：`origin/beta` 已先合入 7779 的 `lane-inbox`/`bridge.db` 缺口实现；本支以 7779 的 Go CLI 实现（`bridge db prune-lane-events`/`checkpoint-wal`）为基准，补上 `bridge db prune-lane-inbox`（`internal/bridgedb/retention.go:PruneLaneInbox` + `cmd/bridge/db.go`）使 `lane_inbox` 表也被覆盖，同时保留本支 shadow records、PASS-only 部署清理、count=3 修正与 install smoke 真实加载断言。
 
 ## 0. Gate0 / 隔离环境
 
@@ -21,7 +22,7 @@
 - 消费端真实入口：`deploy/disk-retention-cron/install.sh` 从 `deploy/cron/bridge-disk-retention.cron` / `deploy/systemd/bridge-disk-retention.service` 渲染真实调度行。
 - `deploy/docker/run-control-compose.sh` 与 `run-control-docker.sh` 只有在容器环境设置 `BRIDGE_DISK_RETENTION_APPLY_ACK` 时才追加 `--apply --apply-ack`；未设置时只安装默认 dry-run 调度。7720 容器未带该 env，cron 中又无新条目，因此“看似部署、实际未启用删除”，且原 `--check` smoke 只验证 rc=0/字段存在，不能证明消费端读到了哪份 policy/哪组阈值。
 - 修复：
-  - `install.sh` smoke 断言 `retention.source` 的真实路径 `realpath` 等于传入 `--config` 的 policy，并断言实际加载值 `session_backups.max_count=3`、`lane_inbox.retention_days=3`、`bridge_db.lane_events_retention_days=30`、`shadow.exit_date/owner/cutover_condition` 非空；加载错旧配置会直接失败。
+  - `install.sh` smoke 断言 `retention.source` 的真实路径 `realpath` 等于传入 `--config` 的 policy，并断言实际加载值 `session_backups.max_count=3`、`lane_inbox.settled_after_hours=72`、`bridge_db.lane_events.max_age_days=30`、`bridge_db.lane_inbox.max_age_days=30`、`shadow.exit_date/owner/cutover_condition` 非空；加载错旧配置会直接失败。
   - 两个部署脚本在 dry-run 模式输出显式 NOTE：未设 `BRIDGE_DISK_RETENTION_APPLY_ACK` 只装 dry-run，不删除任何文件；仍不伪造生产 cron 已安装。
   - 安装/启用/check 命令与审核门见 `docs/disk-retention.md`（`install.sh --enable --apply --apply-ack keeper-reviewed-dryrun`；`--check ... --require-fresh`）。
 
@@ -31,8 +32,8 @@
 - `acp-transcripts` / `.pi sessions`：沿用 settled+mtime 守卫、gzip 校验+索引后删原文件；7 天强守卫与在飞尾部不结算保护保留。
 - `session-git`：沿用 settled/clean/merged-or-pushed 验证与每会话/最新保护。
 - `session-backups` 指标修正：`max_count` 由 6→3（policy + `session-backups-retention.py` 默认值 + cron 注释 + 文档）；硬链接 apparent-size 高估的缓解按固定 3 份，30 分钟 `:07,:37` 调度，每次新增一份挤掉一份，delete-one-add-one 真实发生。
-- `lane-inbox`：仅 `last_kind=done`、seq 从 1 连续、单 lane_id、全 regular `.json`、mtime 超 `retention_days=3`、且不在 live `bridge.db` 活跃 lane 中才可删；`disk-watermark-alerts` 永远保护；不确定=保留。
-- `bridge.db`：只从临时副本读取（dry-run 源树逐字节不变）；按 `created_at` 过期 + 排除活跃 lane/告警 lane，`--apply` 在 `BEGIN IMMEDIATE` 内重验后删除 `lane_events`（30d）/`lane_inbox`（30d）指定行；WAL 用 `PRAGMA wal_checkpoint(TRUNCATE)` 回收（apply 后补零字节 `-wal`），不是直接删库文件。
+- `lane-inbox`：仅 `last_kind=done`、seq 从 1 连续、单 lane_id、全 regular `.json`、全目录事件超 `settled_after_hours=72`（默认 >3 天可配）、且不在 live `bridge.db` 活跃 lane 中才可删；`disk-watermark-alerts` 永远保护；不确定/在飞=保留。目录与 `lane_inbox` 表都覆盖。
+- `bridge.db`：不在 Python 内直接写库；dry-run 走 Go `bridge db prune-lane-events`/`prune-lane-inbox`/`checkpoint-wal -dry-run`（`OpenPassiveReadOnly` 与只 `stat -wal`，源树 digest 前后逐字节相同）；`--apply` 由 Go 单事务按 `created_at` 过期 + 排除活跃/告警 lane 删除 `lane_events`（30d）/`lane_inbox`（30d）指定行，WAL 用 `PRAGMA wal_checkpoint(TRUNCATE)` 回收（不是直接删库文件）。
 - 所有删除前复验 dev/ino；单轮 cap 2GiB、flock 锁、逃生开关 `BRIDGE_DISK_RETENTION_DISABLED`、默认 dry-run、`--apply` 需 keeper ack。
 
 ### 1.3 部署链内置清理（仅 PASS）
@@ -213,15 +214,55 @@ GO_BUILD_OK
 $ go vet ./...
 GO_VET_OK
 
-$ python3 deploy/test_disk_retention.py            # Ran 16 tests in 32.259s OK
-$ python3 deploy/test_disk_retention_cron_install.py # Ran 12 tests in 8.773s OK
-$ python3 deploy/test_disk_retention_wiring.py     # Ran 3 tests in 3.695s OK
-$ python3 deploy/test_session_backups_retention.py # Ran 12 tests in 1.416s OK
-$ python3 deploy/test_image_retention.py           # Ran 5 tests in 2.449s OK
-$ python3 deploy/test_deploy_agent.py              # Ran 22 tests in 8.425s OK
+$ python3 deploy/test_disk_retention.py            # 合并后 Ran 16 tests in 66.033s OK
+$ python3 deploy/test_disk_retention_cron_install.py # 合并后 Ran 12 tests in 14.388s OK
+$ python3 deploy/test_disk_retention_wiring.py     # 合并后 Ran 3 tests in 4.264s OK
+$ python3 deploy/test_session_backups_retention.py # 合并后 Ran 12 tests in 1.240s OK
+$ python3 deploy/test_image_retention.py           # 合并后 Ran 5 tests in 2.251s OK
+$ python3 deploy/test_deploy_agent.py              # 合并后 Ran 22 tests in 9.774s OK
+$ go test ./internal/bridgedb -count=1             # ok github.com/stickland1101/bridge/internal/bridgedb 7.448s
+$ go test ./internal/bridgedb -run 'TestPruneLane(Inbox|Events)|TestCheckpointWAL' -count=1
+ok github.com/stickland1101/bridge/internal/bridgedb 0.800s
 ```
 
 `deploy/test_disk_retention.py` 吸收 7779 红夹具 `DiskRetentionUncoveredSourcesTest`（真实 `go build ./cmd/bridge`、真实 schema v13 + WAL）并全绿；`deploy/test_disk_retention_wiring.py` 由真实 systemd `ExecStart=` / cron 活跃行各跑一轮；`deploy/test_disk_retention_cron_install.py` 校验安装器接线与 smoke。
+
+### 2.10 合并 `origin/beta@63610e48` 后的冲突解决回归（7779 重复实现去重）
+
+冲突文件：`deploy/disk-retention-policy.json`、`deploy/disk-retention.py`、`deploy/test_disk_retention.py`、`docs/disk-retention.md`。以 beta 7779 的 Go CLI 架构为基准，新增 `bridge db prune-lane-inbox`/`Store.PruneLaneInbox`，把 `lane_inbox` 表纳入 `disk-retention.py` 的 low/critical 维护与 round-cap；保留本支 shadow records、PASS-only deploy cleanup、count=3 与 installer 真实加载断言。真实命令与原文结果：
+
+```text
+$ cd /work/bridge-disk-retention-d403666f-r2
+$ gofmt -w internal/bridgedb/retention.go internal/bridgedb/retention_test.go cmd/bridge/db.go
+$ go build ./cmd/bridge
+build-ok
+$ go test ./internal/bridgedb -count=1
+ok github.com/stickland1101/bridge/internal/bridgedb 7.448s
+$ go build ./...
+GO_BUILD_OK
+$ go vet ./...
+GO_VET_OK
+$ python3 deploy/test_disk_retention.py
+Ran 16 tests in 66.033s
+OK
+$ python3 deploy/test_disk_retention_wiring.py
+Ran 3 tests in 4.264s
+OK
+$ python3 deploy/test_disk_retention_cron_install.py
+Ran 12 tests in 14.388s
+OK
+$ python3 deploy/test_deploy_agent.py
+Ran 22 tests in 9.774s
+OK
+$ python3 deploy/test_session_backups_retention.py
+Ran 12 tests in 1.240s
+OK
+$ python3 deploy/test_image_retention.py
+Ran 5 tests in 2.251s
+OK
+```
+
+`DiskRetentionUncoveredSourcesTest` 夹具已在本支补入真实 `lane_inbox` 旧/近期行：dry-run 列出 `prune-lane-inbox` 且零改树（digest 不变），apply 后旧 `old-inbox-*` 行消失、`recent-inbox-*` 保留，二次 apply 幂等 0 回收。此前 §2.1 隔离夹具的 `lane_inbox` 2→1 语义与合并后 `prune-lane-inbox` 行为一致。
 
 ### 2.9 文档/lifecycle registry 更新
 
@@ -239,7 +280,7 @@ $ python3 deploy/test_deploy_agent.py              # Ran 22 tests in 8.425s OK
 | 3 7720 wiring | 根因 env ack 未设 + 默认 dry-run；install smoke 证明消费端真实加载 policy；部署脚本显式 dry-run NOTE；安装/check 真跑 §2.6 |
 | 4 部署链清理 | `deploy-cleanup.py` + `deploy_agent.py` PASS 路径；PASS 真删 fake 镜像/旧快照/bak 容器，FAILED/ROLLED_BACK/UNKNOWN 零删除 §2.4/2.5 |
 | 5 shadow 出口 | `--shadow-records` 写清单+金额+exit date/owner/condition；`exit_date=2026-12-29` 写入 policy/docs/registry；§2.1 真写 shadow JSON |
-| 6 lane-inbox + bridge.db | 可判定 settled lane 删除、活跃/未结算/告警保留；DB 临时副本只读 dry-run 源树 digest 不变；`lane_events`/`lane_inbox` 过期行 prune；WAL `TRUNCATE` 回收 §2.1 |
+| 6 lane-inbox + bridge.db | 可判定 settled lane 删除、活跃/未结算/告警保留；dry-run Go passive read 零写（源树 digest 不变）；`lane_events`/`lane_inbox` 过期行经 Go CLI 单事务 prune；WAL `TRUNCATE` 回收 §2.1/2.10 |
 
 ## 4. 新问题 / 未闭合项
 
@@ -250,7 +291,7 @@ $ python3 deploy/test_deploy_agent.py              # Ran 22 tests in 8.425s OK
 
 ## 5. 全流程节
 
-- **碰的资源**：隔离 worktree `/work/bridge-disk-retention-d403666f` / 续推 `/work/bridge-disk-retention-d403666f-r2` 内 18 个文件（含新 `deploy/deploy-cleanup.py`、报告/测试/文档）；临时目录 `/tmp/disk-retention-d403666f`；远端只推 `fix/disk-retention-20261222`，随后合入 `beta`，未推 main。未碰生产目录、`/etc/cron.d`、生产 DB/镜像/容器。
+- **碰的资源**：隔离 worktree `/work/bridge-disk-retention-d403666f` / 续推 `/work/bridge-disk-retention-d403666f-r2` 内 18 个文件（含新 `deploy/deploy-cleanup.py`、报告/测试/文档；合并 beta 后新增修改 `internal/bridgedb/retention.go`、`internal/bridgedb/retention_test.go`、`cmd/bridge/db.go`）；临时目录 `/tmp/disk-retention-d403666f`；远端只推 `fix/disk-retention-20261222`，随后合入 `beta`，未推 main。未碰生产目录、`/etc/cron.d`、生产 DB/镜像/容器。
 - **不存在怎么办**：缺 root 计 `missing_roots` 并 rc=0；缺策略输出 config 错误不崩溃；缺 gate 则备份整类 `gate-blocked`；缺 ack rc=2 零写入；缺 control host 不冒充生产；清理脚本缺失/执行失败只记录 `deploy_cleanup.error`，不回滚成功部署。
 - **欠账入 PLAN**：① 控制面带 ack 安装/核对 apply + `--require-fresh`；② shadow 观察至 `2026-12-29` 后正式退出 dry-run；③ 生产首次 apply 后记录真实 `df` 净回收；④ 评估 session-backups 物理占用去重。
 

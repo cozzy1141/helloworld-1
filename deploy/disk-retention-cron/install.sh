@@ -283,8 +283,11 @@ if not src.startswith("policy:") or \
     print("dry-run smoke: policy source mismatch %r" % src, file=sys.stderr)
     sys.exit(1)
 if ((ret.get("session_backups") or {}).get("max_count") != 3
-        or (ret.get("lane_inbox") or {}).get("retention_days") != 3
-        or (ret.get("bridge_db") or {}).get("lane_events_retention_days") != 30):
+        or (ret.get("lane_inbox") or {}).get("settled_after_hours") != 72
+        or ((ret.get("bridge_db") or {}).get("lane_events") or {}).get(
+            "max_age_days") != 30
+        or ((ret.get("bridge_db") or {}).get("lane_inbox") or {}).get(
+            "max_age_days") != 30):
     print("dry-run smoke: loaded policy values mismatch %r" % (ret,),
           file=sys.stderr)
     sys.exit(1)

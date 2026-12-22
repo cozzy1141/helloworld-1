@@ -147,3 +147,155 @@ func TestPruneEventsLeavesOtherTablesAlone(t *testing.T) {
 		t.Fatalf("provider status after prune rows=%d err=%v", len(rows), err)
 	}
 }
+
+func insertLaneEvent(t *testing.T, s *Store, lane, kind string, createdAt int64, payload int) {
+	t.Helper()
+	pad := strings.Repeat("x", payload)
+	if _, err := s.SQL().ExecContext(context.Background(),
+		`INSERT INTO lane_events(lane_id,kind,from_state,to_state,source,external_id,reason,payload_json,created_at)
+		 VALUES(?,?,?,?,?,?,?,?,?)`,
+		lane, kind, "a", "b", "test", "ext", "reason", `{"pad":"`+pad+`"}`, createdAt); err != nil {
+		t.Fatalf("insert lane_event: %v", err)
+	}
+}
+
+func TestPruneLaneEventsAgeCapDryRunIdempotent(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0).UTC()
+	s := openRetentionTest(t, now)
+	oldMS := now.Add(-40 * 24 * time.Hour).UnixMilli()
+	for i := 0; i < 3; i++ {
+		insertLaneEvent(t, s, "old", "transition", oldMS+int64(i), 100)
+	}
+	for i := 0; i < 5; i++ {
+		insertLaneEvent(t, s, "recent", "tick", now.Add(-time.Duration(5-i)*time.Minute).UnixMilli(), 100)
+	}
+	policy := LaneEventRetentionPolicy{
+		MaxAgeMS: DefaultLaneEventRetentionMaxAgeMS, MaxRows: 3, DryRun: true,
+	}
+	dry, err := s.PruneLaneEvents(context.Background(), policy)
+	if err != nil {
+		t.Fatalf("dry prune lane_events: %v", err)
+	}
+	if dry.DeletedByAge != 3 || dry.DeletedByCap != 2 || dry.DeletedTotal != 5 || dry.Remaining != 3 || dry.BytesEstimated <= 0 {
+		t.Fatalf("dry result=%+v", dry)
+	}
+	var n int
+	if err := s.SQL().QueryRow(`SELECT COUNT(*) FROM lane_events`).Scan(&n); err != nil || n != 8 {
+		t.Fatalf("dry changed rows n=%d err=%v", n, err)
+	}
+	policy.DryRun = false
+	first, err := s.PruneLaneEvents(context.Background(), policy)
+	if err != nil {
+		t.Fatalf("prune lane_events: %v", err)
+	}
+	if first.DeletedTotal != 5 || first.Remaining != 3 {
+		t.Fatalf("first result=%+v", first)
+	}
+	rows, err := s.SQL().Query(`SELECT lane_id FROM lane_events ORDER BY created_at ASC`)
+	if err != nil {
+		t.Fatalf("query remaining: %v", err)
+	}
+	defer rows.Close()
+	var lanes []string
+	for rows.Next() {
+		var lane string
+		if err := rows.Scan(&lane); err != nil {
+			t.Fatal(err)
+		}
+		lanes = append(lanes, lane)
+	}
+	if strings.Join(lanes, ",") != "recent,recent,recent" {
+		t.Fatalf("remaining lanes=%v", lanes)
+	}
+	second, err := s.PruneLaneEvents(context.Background(), policy)
+	if err != nil || second.DeletedTotal != 0 || second.Remaining != 3 {
+		t.Fatalf("second result=%+v err=%v", second, err)
+	}
+}
+
+func TestPruneLaneInboxAgeCapDryRunIdempotent(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0).UTC()
+	s := openRetentionTest(t, now)
+	oldMS := now.Add(-40 * 24 * time.Hour).UnixMilli()
+	insert := func(lane string, seq int, at int64, summary string) {
+		t.Helper()
+		if _, err := s.SQL().Exec(
+			`INSERT INTO lane_inbox(lane_id,seq,event_id,kind,summary,created_at)
+			 VALUES(?,?,?,?,?,?)`,
+			lane, seq, "ev-"+lane+"-"+string(rune('a'+seq)), "done",
+			summary, at); err != nil {
+			t.Fatalf("insert lane_inbox %s/%d: %v", lane, seq, err)
+		}
+	}
+	for i := 0; i < 3; i++ {
+		insert("old", i+1, oldMS+int64(i), strings.Repeat("x", 50))
+	}
+	for i := 0; i < 5; i++ {
+		insert("recent", i+1, now.Add(-time.Duration(5-i)*time.Minute).UnixMilli(), "recent")
+	}
+	policy := LaneInboxRetentionPolicy{
+		MaxAgeMS: DefaultLaneInboxRetentionMaxAgeMS, MaxRows: 3, DryRun: true,
+	}
+	dry, err := s.PruneLaneInbox(context.Background(), policy)
+	if err != nil {
+		t.Fatalf("dry prune lane_inbox: %v", err)
+	}
+	if dry.DeletedByAge != 3 || dry.DeletedByCap != 2 || dry.DeletedTotal != 5 || dry.Remaining != 3 || dry.BytesEstimated <= 0 {
+		t.Fatalf("dry result=%+v", dry)
+	}
+	var n int
+	if err := s.SQL().QueryRow(`SELECT COUNT(*) FROM lane_inbox`).Scan(&n); err != nil || n != 8 {
+		t.Fatalf("dry changed rows n=%d err=%v", n, err)
+	}
+	policy.DryRun = false
+	first, err := s.PruneLaneInbox(context.Background(), policy)
+	if err != nil {
+		t.Fatalf("prune lane_inbox: %v", err)
+	}
+	if first.DeletedTotal != 5 || first.Remaining != 3 {
+		t.Fatalf("first result=%+v", first)
+	}
+	rows, err := s.SQL().Query(`SELECT lane_id, seq FROM lane_inbox ORDER BY seq ASC`)
+	if err != nil {
+		t.Fatalf("query remaining: %v", err)
+	}
+	defer rows.Close()
+	var got []string
+	for rows.Next() {
+		var lane string
+		var seq int
+		if err := rows.Scan(&lane, &seq); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, lane)
+	}
+	if strings.Join(got, ",") != "recent,recent,recent" {
+		t.Fatalf("remaining lanes=%v", got)
+	}
+	second, err := s.PruneLaneInbox(context.Background(), policy)
+	if err != nil || second.DeletedTotal != 0 || second.Remaining != 3 {
+		t.Fatalf("second result=%+v err=%v", second, err)
+	}
+}
+
+func TestCheckpointWALDryRunThenTruncate(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0).UTC()
+	s := openRetentionTest(t, now)
+	for i := 0; i < 80; i++ {
+		insertLaneEvent(t, s, "wal-lane", "tick", now.UnixMilli()+int64(i), 2000)
+	}
+	dry, err := s.CheckpointWAL(context.Background(), "TRUNCATE", true)
+	if err != nil {
+		t.Fatalf("dry checkpoint: %v", err)
+	}
+	if dry.WALBytesBefore != dry.WALBytesAfter || dry.BytesFreed != 0 || !dry.DryRun {
+		t.Fatalf("dry result=%+v", dry)
+	}
+	res, err := s.CheckpointWAL(context.Background(), "TRUNCATE", false)
+	if err != nil {
+		t.Fatalf("checkpoint: %v", err)
+	}
+	if res.Busy != 0 || res.WALBytesAfter != 0 || res.BytesFreed <= 0 {
+		t.Fatalf("checkpoint result=%+v", res)
+	}
+}

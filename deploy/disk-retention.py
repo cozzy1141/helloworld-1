@@ -32,13 +32,10 @@ import json
 import os
 import re
 import shutil
-import sqlite3
 import stat as statmod
 import subprocess
 import sys
-import tempfile
 import time
-from contextlib import contextmanager
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_POLICY = os.path.join(HERE, "disk-retention-policy.json")
@@ -48,8 +45,6 @@ DEFAULT_CAP_ENV = "BRIDGE_DISK_RETENTION_MAX_RECLAIM_BYTES"
 DEFAULT_APPLY_ACK_ENV = "BRIDGE_DISK_RETENTION_APPLY_ACK"
 DEFAULT_ALERT_COOLDOWN_SECONDS = 3600
 DEFAULT_LANE_INBOX_ROOT = "~/.local/state/bridge/lane-inbox"
-DEFAULT_BRIDGE_DB = "~/.local/state/bridge/bridge.db"
-SA_OUT = sys.stdout.write
 SNAPSHOT_NAME_RE = re.compile(r"^snapshot-[0-9]+\.json$")
 HEX_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 
@@ -72,6 +67,7 @@ SB = _load_module("bridge_session_backups_retention",
 # keeping a second alert implementation.
 WM = _load_module("bridge_disk_watermark_governor",
                   "disk-watermark-governor.py")
+LI = _load_module("bridge_lane_inbox", "lane_inbox.py")
 
 
 def _truthy(raw):
@@ -172,24 +168,18 @@ def _resolve_roots(policy, args):
             sg.get("root", "~/.local/state/bridge/session-git")))
     li = policy.get("lane_inbox", {}) if policy else {}
     db = policy.get("bridge_db", {}) if policy else {}
-    # When --root is used the two newer sources live inside that tree too;
-    # otherwise they resolve from CLI/direct policy/default production paths.
-    if base:
-        lane_inbox = os.path.join(base, "lane-inbox")
-        bridge_db = os.path.join(base, "bridge.db")
-    else:
-        lane_inbox = args.lane_inbox_root or _expand(
-            li.get("root", DEFAULT_LANE_INBOX_ROOT))
-        bridge_db = getattr(args, "bridge_db", None) or _expand(
-            db.get("path", DEFAULT_BRIDGE_DB))
+    lane_inbox = (os.path.join(base, "lane-inbox") if base else
+                  _expand(li.get("root", DEFAULT_LANE_INBOX_ROOT)))
+    bridge_db = (os.path.join(base, "bridge.db") if base else
+                 _expand(db.get("path", "~/.local/state/bridge/bridge.db")))
     index = args.index or _expand(
         tr.get("index_path", "~/.local/state/bridge/session-archive-index.jsonl"))
     lock = args.lock or _expand("~/.local/state/bridge/disk-retention.lock")
     state = args.state or _expand("~/.local/state/bridge/disk-retention-state.json")
     return {"transcripts": acp, "pi": pi, "backups": backups,
             "session_git": git, "lane_inbox": lane_inbox,
-            "bridge_db": bridge_db, "index": index, "lock": lock,
-            "state": state}
+            "bridge_db": bridge_db,
+            "index": index, "lock": lock, "state": state}
 
 
 def _resolve_tier(policy, args):
@@ -226,33 +216,29 @@ def _tier_actions(policy, tier):
         return {"transcripts_archive": False, "trim_backups": False,
                 "reclaim_session_git": False,
                 "delete_expired_archives": False,
-                "reclaim_lane_inbox": False,
-                "prune_lane_history": False}
-    # Older policy files predate the lane-inbox/bridge-db classes; their
-    # low/critical tiers still enable those reclamation actions by default.
-    default_extended = tier in ("low", "critical")
+                "lane_inbox_cleanup": False,
+                "bridge_db_maintenance": False}
     return {
         "transcripts_archive": bool(base.get("transcripts_archive", False)),
         "trim_backups": bool(base.get("trim_backups", False)),
         "reclaim_session_git": bool(base.get("reclaim_session_git", False)),
         "delete_expired_archives": bool(
             base.get("delete_expired_archives", False)),
-        "reclaim_lane_inbox": bool(base.get(
-            "reclaim_lane_inbox", default_extended)),
-        "prune_lane_history": bool(base.get(
-            "prune_lane_history", default_extended)),
+        "lane_inbox_cleanup": bool(base.get("lane_inbox_cleanup", False)),
+        "bridge_db_maintenance": bool(
+            base.get("bridge_db_maintenance", False)),
     }
 
 
 def _actions_log(actions, escape_on, tier):
     return ("tier=%s archive=%s trim_backups=%s reclaim_session_git=%s "
-            "delete_expired_archives=%s reclaim_lane_inbox=%s "
-            "prune_lane_history=%s escape=%s"
+            "delete_expired_archives=%s lane_inbox_cleanup=%s "
+            "bridge_db_maintenance=%s escape=%s"
             % (tier, actions["transcripts_archive"], actions["trim_backups"],
                actions["reclaim_session_git"],
                actions["delete_expired_archives"],
-               actions.get("reclaim_lane_inbox", False),
-               actions.get("prune_lane_history", False),
+               actions["lane_inbox_cleanup"],
+               actions["bridge_db_maintenance"],
                "on" if escape_on else "off"))
 
 
@@ -698,319 +684,355 @@ def _plan_session_git(policy, roots, now, tier, actions, plans, summary):
     plans.extend(candidates)
 
 
+def _resolve_bridge_bin(policy, args):
+    dbcfg = policy.get("bridge_db", {}) if isinstance(policy, dict) else {}
+    env_name = str(dbcfg.get("bridge_bin_env") or "BRIDGE_BIN")
+    for cand in (args.bridge_bin, os.environ.get(env_name),
+                 dbcfg.get("bridge_bin"), shutil.which("bridge"),
+                 _expand("~/.local/bin/bridge")):
+        if isinstance(cand, str) and cand.strip():
+            cand = _expand(cand.strip())
+            if os.path.isabs(cand) or os.path.sep in cand:
+                if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                    return cand
+            else:
+                found = shutil.which(cand)
+                if found:
+                    return found
+    return ""
 
-@contextmanager
-def _db_copy_for_read(db_path):
-    """Copy a SQLite DB (+ live WAL/SHM sidecars) to a temp dir for
-    read-only planning. Never opens the production DB directly so dry-run
-    leaves the source tree byte-identical (even a WAL recovery would mutate
-    the source header/WAL)."""
-    td = tempfile.TemporaryDirectory(prefix="disk-retention-db-")
+
+def _run_bridge_db_json(bridge_bin, db_path, subargs, timeout=90):
+    if not bridge_bin:
+        return None, "bridge-bin-missing"
+    cmd = [bridge_bin, "db", "-db", db_path] + list(subargs)
     try:
-        dst = os.path.join(td.name, os.path.basename(db_path))
-        for suffix in ("", "-wal", "-shm"):
-            src = db_path + suffix
-            try:
-                st = os.lstat(src)
-            except OSError:
-                continue
-            if statmod.S_ISREG(st.st_mode):
-                shutil.copy2(src, dst + suffix)
-        yield dst
-    finally:
-        td.cleanup()
-
-
-def _table_exists(conn, name):
-    row = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-        (name,)).fetchone()
-    return row is not None
-
-
-def _active_lanes_conn(conn):
-    active = set()
-    if _table_exists(conn, "lanes"):
-        try:
-            for (lane_id,) in conn.execute(
-                    "SELECT lane_id FROM lanes WHERE lower(COALESCE(state,'')) "
-                    "IN ('starting','active','draining','in_progress',"
-                    "'in-progress','running','streaming')"):
-                if lane_id:
-                    active.add(str(lane_id))
-        except sqlite3.Error:
-            pass
-    if _table_exists(conn, "sessions"):
-        try:
-            for (lane_id,) in conn.execute(
-                    "SELECT DISTINCT lane_id FROM sessions WHERE "
-                    "lower(COALESCE(state,'')) IN "
-                    "('starting','active','draining','in_progress',"
-                    "'in-progress','running','streaming')"):
-                if lane_id:
-                    active.add(str(lane_id))
-        except sqlite3.Error:
-            pass
-    return active
-
-
-def _db_active_lanes(db_path):
-    if not db_path or not os.path.isfile(db_path) or os.path.islink(db_path):
-        return set()
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True,
+                              timeout=timeout, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, "cli-exec-error:%s" % exc
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+        return None, "cli-rc=%d:%s" % (
+            proc.returncode, detail[-1] if detail else "no-output")
     try:
-        with _db_copy_for_read(db_path) as copy:
-            conn = sqlite3.connect(copy)
-            try:
-                return _active_lanes_conn(conn)
-            finally:
-                conn.close()
-    except (OSError, sqlite3.Error):
-        return set()
+        doc = json.loads(proc.stdout)
+    except Exception as exc:
+        return None, "cli-json-error:%s" % exc
+    if not isinstance(doc, dict) or not doc.get("ok", False):
+        return None, "cli-not-ok"
+    return doc, ""
 
 
-def _table_columns(table):
-    if table == "lane_events":
-        return ["lane_id", "kind", "from_state", "to_state", "source",
-                "external_id", "reason", "payload_json"]
-    return ["lane_id", "kind", "external_id", "summary", "trace",
-            "branch", "commit_ref", "marker"]
-
-
-def _table_where(table, cutoff_ms, active_lanes):
-    clauses = ["created_at < ?"]
-    params = [int(cutoff_ms)]
-    if table == "lane_inbox":
-        clauses.append("COALESCE(lane_id,'') != ?")
-        params.append("disk-watermark-alerts")
-    if active_lanes:
-        marks = ",".join("?" for _ in sorted(active_lanes))
-        clauses.append("COALESCE(lane_id,'') NOT IN (%s)" % marks)
-        params.extend(sorted(active_lanes))
-    return " AND ".join(clauses), params
-
-
-def _eligible_row_stats(conn, table, cutoff_ms, active_lanes):
-    if not _table_exists(conn, table):
-        return 0, 0, False
-    cols = _table_columns(table)
-    where, params = _table_where(table, cutoff_ms, active_lanes)
-    byte_expr = " + ".join("length(COALESCE(%s,''))" % c for c in cols)
+def _lane_inbox_entries(lane_dir):
+    """Fail-closed snapshot of one lane directory; (ok, reason, files, bytes)."""
     try:
-        rows, total = conn.execute(
-            "SELECT COUNT(*), COALESCE(SUM(%s),0) FROM %s WHERE %s"
-            % (byte_expr, table, where), params).fetchone()
-        return int(rows or 0), int(total or 0), True
-    except sqlite3.Error:
-        try:
-            rows = conn.execute(
-                "SELECT COUNT(*) FROM %s WHERE %s" % (table, where),
-                params).fetchone()[0]
-            return int(rows or 0), int(rows or 0) * 256, True
-        except sqlite3.Error:
-            return 0, 0, False
-
-
-def _classify_lane_dir(dirpath, active_lanes):
-    """Classify one lane-inbox directory using its filesystem files only.
-    settled => newest event is done; everything uncertain is kept."""
-    try:
-        dst = os.lstat(dirpath)
+        names = sorted(os.listdir(lane_dir))
     except OSError as exc:
-        return "skip", "uncertain:stat-error:%s" % exc, 0, {}
-    if not statmod.S_ISDIR(dst.st_mode) or statmod.S_ISLNK(dst.st_mode):
-        return "skip", "uncertain:not-a-directory", 0, {}
-    name = os.path.basename(dirpath)
-    if name == "disk-watermark-alerts":
-        return "skip", "alert-lane:protected-alert-lane", 0, {}
-    files = []
-    total = 0
-    newest_ns = dst.st_mtime_ns
-    for root, dirs, names in os.walk(dirpath, followlinks=False):
-        for d in list(dirs):
-            dp = os.path.join(root, d)
-            try:
-                if statmod.S_ISLNK(os.lstat(dp).st_mode):
-                    return "skip", "uncertain:symlink-entry", 0, {}
-            except OSError:
-                return "skip", "uncertain:stat-error", 0, {}
-        for fn in sorted(names):
-            fp = os.path.join(root, fn)
-            try:
-                st = os.lstat(fp)
-            except OSError:
-                return "skip", "uncertain:stat-error", 0, {}
-            if statmod.S_ISLNK(st.st_mode) or not statmod.S_ISREG(st.st_mode):
-                return "skip", "uncertain:non-regular-entry", 0, {}
-            if not fn.endswith(".json"):
-                continue
-            total += st.st_size
-            newest_ns = max(newest_ns, st.st_mtime_ns)
-            files.append((fn, fp))
-    if not files:
-        return "skip", "uncertain:empty-lane-inbox", 0, {}
-    parsed = []
-    for fn, fp in files:
+        return False, "dir-read-error:%s" % exc, [], 0
+    files, total = [], 0
+    for name in names:
+        path = os.path.join(lane_dir, name)
         try:
-            with open(fp, "r", encoding="utf-8") as fh:
-                docs = [json.loads(line) for line in fh if line.strip()]
-        except (OSError, ValueError, json.JSONDecodeError):
-            return "skip", "uncertain:malformed-json", total, {}
-        if len(docs) != 1 or not isinstance(docs[0], dict):
-            return "skip", "uncertain:malformed-record", total, {}
-        doc = docs[0]
-        seq = doc.get("seq")
-        lane_id = doc.get("lane_id")
-        if not isinstance(seq, int) or isinstance(seq, bool) or seq < 1:
-            return "skip", "uncertain:bad-seq", total, {}
-        if not isinstance(lane_id, str) or not lane_id:
-            return "skip", "uncertain:missing-lane-id", total, {}
-        if lane_id == "disk-watermark-alerts":
-            return "skip", "alert-lane:protected-alert-lane", total, {}
-        if lane_id in active_lanes:
-            return "skip", "active-lane:lane-not-settled", total, {}
-        if not fn.startswith("%d-" % seq):
-            return "skip", "uncertain:filename-seq-mismatch", total, {}
-        if doc.get("kind") not in ("start", "milestone", "done", "blocked"):
-            return "skip", "uncertain:bad-kind", total, {}
-        parsed.append((seq, lane_id, doc.get("kind"), doc))
-    parsed.sort(key=lambda x: x[0])
-    expected = 1
-    seen = set()
-    lane_ids = set()
-    for seq, lane_id, kind, doc in parsed:
-        if seq in seen or seq != expected:
-            return "skip", "uncertain:gap-or-malformed-sequence", total, {}
-        seen.add(seq)
-        lane_ids.add(lane_id)
-        expected += 1
-    if len(lane_ids) != 1:
-        return "skip", "uncertain:mixed-lane-ids", total, {}
-    last_kind = parsed[-1][2]
-    info = {"lane_id": next(iter(lane_ids)), "files": len(files),
-            "last_kind": last_kind, "bytes": total, "newest_ns": newest_ns}
-    if last_kind == "done":
-        return "candidate", "settled-lane-inbox:last-kind=done", total, info
-    if last_kind in ("start", "milestone", "blocked"):
-        return "skip", "unsettled-lane:last-kind=%s" % last_kind, total, info
-    return "skip", "uncertain:unknown-last-kind", total, info
+            st = os.lstat(path)
+        except OSError as exc:
+            return False, "stat-error:%s" % exc, [], 0
+        if name.startswith("."):
+            if not statmod.S_ISREG(st.st_mode):
+                return False, "uncertain-hidden-non-regular:%s" % name, [], 0
+            files.append({"name": name, "size": st.st_size,
+                          "ino": st.st_ino, "mtime_ns": st.st_mtime_ns})
+            total += st.st_size
+            continue
+        if statmod.S_ISLNK(st.st_mode) or not statmod.S_ISREG(st.st_mode):
+            return False, "uncertain-non-regular-entry:%s" % name, [], 0
+        if not LI.EVENT_RE.match(name):
+            return False, "uncertain-unknown-entry:%s" % name, [], 0
+        files.append({"name": name, "size": st.st_size,
+                      "ino": st.st_ino, "mtime_ns": st.st_mtime_ns})
+        total += st.st_size
+    return True, "", files, total
 
 
-def _plan_lane_inbox(roots, policy, actions, tier, now, plans, limit_hits):
-    root = roots.get("lane_inbox")
-    if not root or not os.path.isdir(root) or os.path.islink(root):
+def _plan_lane_inbox(policy, roots, now, tier, actions, plans, summary):
+    root = roots["lane_inbox"]
+    if not os.path.exists(root):
         return
-    cfg = policy.get("lane_inbox") or {}
-    retention_days = float(cfg.get("retention_days", 3.0))
-    if retention_days < 0:
-        retention_days = 3.0
-    db_path = roots.get("bridge_db")
-    active_lanes = _db_active_lanes(db_path)
-    try:
-        entries = sorted(os.listdir(root))
-    except OSError:
+    if os.path.islink(root) or not os.path.isdir(root):
+        summary["errors"] += 1
+        _emit(SA_OUT, "error", data_class="lane-inbox", root=root,
+              error="not-directory-or-symlink")
         return
-    for name in entries:
-        dirpath = os.path.join(root, name)
-        if not os.path.isdir(dirpath) or os.path.islink(dirpath):
+    summary["roots_scanned"] += 1
+    cfg = policy.get("lane_inbox", {}) if isinstance(policy, dict) else {}
+    settle_hours = float(cfg.get("settled_after_hours", 72))
+    alert_cfg = policy.get("alerts", {}) if isinstance(policy, dict) else {}
+    alert_lanes = set(cfg.get("alert_lanes") or [])
+    if isinstance(alert_cfg, dict) and alert_cfg.get("lane_id"):
+        alert_lanes.add(str(alert_cfg.get("lane_id")))
+    for lane_id in LI.list_lanes(root):
+        lane_dir = os.path.join(root, lane_id)
+        if lane_id in alert_lanes:
+            _add_item(plans, "lane-inbox", lane_dir, "skip", 0,
+                      "alert-lane:retained")
             continue
-        state, reason, nbytes, info = _classify_lane_dir(dirpath, active_lanes)
-        mtime_ns = int(info.get("newest_ns") or 0)
-        if state == "candidate":
-            age_s = max(0.0, now - mtime_ns / 1e9)
-            age_days = age_s / 86400.0
-            if age_days < retention_days:
-                state = "skip"
-                reason = "recent:age=%.2fd<%.2fd" % (age_days, retention_days)
-        if not actions.get("reclaim_lane_inbox", False):
-            _add_item(plans, "lane-inbox", dirpath, "skip", 0,
-                      "defer-tier-%s:reclaim_lane_inbox_disabled" % tier)
+        try:
+            info = LI.load_lane(root, lane_id)
+        except Exception as exc:
+            _add_item(plans, "lane-inbox", lane_dir, "skip", 0,
+                      "uncertain-load-error:%s" % exc)
             continue
-        if state == "candidate":
-            st = os.lstat(dirpath)
-            _add_item(plans, "lane-inbox", dirpath, "delete-lane-inbox",
-                      nbytes, "settled-lane-inbox:last-kind=done",
-                      op="delete_lane_inbox",
-                      meta={"st": {"dev": st.st_dev, "ino": st.st_ino},
-                            "bytes": nbytes, "lane_id": info.get("lane_id")},
-                      mtime_ns=mtime_ns)
-        else:
-            _add_item(plans, "lane-inbox", dirpath, "skip", 0, reason,
-                      mtime_ns=mtime_ns)
+        if not info["events"]:
+            _add_item(plans, "lane-inbox", lane_dir, "skip", 0,
+                      "uncertain-no-events:keep")
+            continue
+        if info["gaps"] or info["duplicates"] or info["malformed"]:
+            why = []
+            if info["gaps"]:
+                why.append("gap=%s" % info["gaps"][:5])
+            if info["duplicates"]:
+                why.append("duplicates=%d" % len(info["duplicates"]))
+            if info["malformed"]:
+                why.append("malformed=%d" % len(info["malformed"]))
+            _add_item(plans, "lane-inbox", lane_dir, "skip", 0,
+                      "uncertain-incomplete-lane:%s" % ";".join(why))
+            continue
+        last = info["events"][-1]
+        if last.get("kind") != "done":
+            _add_item(plans, "lane-inbox", lane_dir, "skip", 0,
+                      "unsettled-lane:last-kind=%s" % last.get("kind"))
+            continue
+        decision, detail = LI.classify(last, tasks={})
+        if decision != "done":
+            _add_item(plans, "lane-inbox", lane_dir, "skip", 0,
+                      "uncertain-done-fields:%s" % detail)
+            continue
+        ok, why, files, total = _lane_inbox_entries(lane_dir)
+        if not ok:
+            _add_item(plans, "lane-inbox", lane_dir, "skip", 0, why)
+            continue
+        mtimes = [rec["mtime_ns"] for rec in files
+                  if not rec["name"].startswith(".")]
+        if not mtimes:
+            _add_item(plans, "lane-inbox", lane_dir, "skip", 0,
+                      "uncertain-no-event-mtime:keep")
+            continue
+        latest_ns = max(mtimes)
+        age_hours = max(0.0, (now - latest_ns / 1e9) / 3600.0)
+        if age_hours < settle_hours:
+            _add_item(plans, "lane-inbox", lane_dir, "skip", 0,
+                      "recent-done:age=%.2fh<%gh" % (age_hours, settle_hours))
+            continue
+        if not actions.get("lane_inbox_cleanup", False):
+            _add_item(plans, "lane-inbox", lane_dir, "skip", 0,
+                      "defer-tier-%s-lane-inbox-cleanup" % tier)
+            continue
+        plans.append({
+            "data_class": "lane-inbox", "path": lane_dir,
+            "action": "delete-lane-inbox", "bytes": int(total),
+            "reason": "settled-done-lane:age=%.2fh>=%gh:events=%d"
+                      % (age_hours, settle_hours, len(info["events"])),
+            "op": "delete_lane_inbox",
+            "meta": {"lane_id": lane_id, "files": files,
+                     "root": root},
+            "mtime_ns": int(latest_ns),
+        })
 
 
-def _inspect_db_for_plan(db_path, now, policy):
-    cfg = policy.get("bridge_db") or {}
-    events_days = float(cfg.get("lane_events_retention_days", 30.0))
-    inbox_days = float(cfg.get("lane_inbox_retention_days", 30.0))
-    cutoff_events = int((now - events_days * 86400.0) * 1000)
-    cutoff_inbox = int((now - inbox_days * 86400.0) * 1000)
-    out = {"active_lanes": set(), "lane_events": (0, 0, False),
-           "lane_inbox": (0, 0, False), "wal_size": 0, "cutoffs": {}}
-    wal = db_path + "-wal"
-    try:
-        st = os.lstat(wal)
-        if statmod.S_ISREG(st.st_mode) and not statmod.S_ISLNK(st.st_mode):
-            out["wal_size"] = st.st_size
-    except OSError:
-        pass
-    try:
-        with _db_copy_for_read(db_path) as copy:
-            conn = sqlite3.connect(copy)
-            try:
-                active = _active_lanes_conn(conn)
-                out["active_lanes"] = active
-                out["lane_events"] = _eligible_row_stats(
-                    conn, "lane_events", cutoff_events, active)
-                out["lane_inbox"] = _eligible_row_stats(
-                    conn, "lane_inbox", cutoff_inbox, active)
-                out["cutoffs"] = {"lane_events": cutoff_events,
-                                  "lane_inbox": cutoff_inbox}
-            finally:
-                conn.close()
-    except (OSError, sqlite3.Error):
-        return out
-    return out
-
-
-def _plan_bridge_db(roots, policy, actions, tier, now, plans, limit_hits):
-    db_path = roots.get("bridge_db")
-    if not db_path or not os.path.isfile(db_path) or os.path.islink(db_path):
+def _plan_bridge_db(policy, roots, tier, actions, plans, summary, args):
+    db_path = roots["bridge_db"]
+    if not os.path.isfile(db_path):
         return
-    info = _inspect_db_for_plan(db_path, now, policy)
-    allow = bool(actions.get("prune_lane_history", False))
-    for table, data_class in (("lane_events", "bridge-db-lane-events"),
-                              ("lane_inbox", "bridge-db-lane-inbox")):
-        rows, nbytes, exists = info[table]
-        if not exists or rows <= 0:
-            continue
-        if not allow:
-            _add_item(plans, data_class, db_path, "skip", 0,
-                      "defer-tier-%s:would-prune-%s:rows=%d"
-                      % (tier, table, rows))
-            continue
-        _add_item(plans, data_class, db_path,
-                  "prune-" + table.replace("_", "-"),
-                  nbytes, "expired-%s:rows=%d" % (table, rows),
-                  op="prune_table",
-                  meta={"table": table,
-                        "cutoff_ms": info["cutoffs"][table],
-                        "active_lanes": sorted(info["active_lanes"]),
-                        "planned_bytes": nbytes, "rows": rows})
-    wal_size = info["wal_size"]
-    if wal_size > 0:
-        wal_path = db_path + "-wal"
-        if not allow:
-            _add_item(plans, "bridge-db-wal", wal_path, "skip", 0,
-                      "defer-tier-%s:would-checkpoint-wal" % tier)
-        else:
-            try:
-                st = os.lstat(wal_path)
-                st_meta = {"dev": st.st_dev, "ino": st.st_ino}
-            except OSError:
-                st_meta = {}
-            _add_item(plans, "bridge-db-wal", wal_path, "checkpoint-wal",
-                      wal_size, "wal-checkpoint-needed", op="checkpoint_wal",
-                      meta={"planned_bytes": wal_size, "st": st_meta})
+    summary["roots_scanned"] += 1
+    dbcfg = policy.get("bridge_db", {}) if isinstance(policy, dict) else {}
+    lecfg = dbcfg.get("lane_events", {}) if isinstance(dbcfg, dict) else {}
+    if not isinstance(lecfg, dict):
+        lecfg = {}
+    try:
+        max_age_days = max(0, int(lecfg.get("max_age_days", 30)))
+    except (TypeError, ValueError):
+        max_age_days = 30
+    try:
+        max_rows = max(0, int(lecfg.get("max_rows", 200000)))
+    except (TypeError, ValueError):
+        max_rows = 200000
+    wal_mode = str(dbcfg.get("wal_checkpoint_mode") or "TRUNCATE")
+    bridge_bin = _resolve_bridge_bin(policy, args)
+    doc, err = _run_bridge_db_json(
+        bridge_bin, db_path,
+        ["prune-lane-events", "-max-age-days", str(max_age_days),
+         "-max-rows", str(max_rows), "-dry-run", "-json"])
+    if err:
+        summary["errors"] += 1
+        _emit(SA_OUT, "error", data_class="bridge-db-lane-events",
+              root=db_path, error=err)
+        _add_item(plans, "bridge-db-lane-events", db_path, "skip", 0,
+                  "bridge-db-inspect-failed:%s" % err)
+    else:
+        pr = doc.get("prune") if isinstance(doc.get("prune"), dict) else {}
+        deleted = int(pr.get("deleted_total") or 0)
+        bytes_est = int(pr.get("bytes_estimated") or 0)
+        if deleted > 0:
+            if actions.get("bridge_db_maintenance", False):
+                plans.append({
+                    "data_class": "bridge-db-lane-events", "path": db_path,
+                    "action": "prune-lane-events",
+                    "bytes": max(0, bytes_est),
+                    "reason": "lane-events:age=%d:cap=%d:cutoff_ms=%s"
+                              % (int(pr.get("deleted_by_age") or 0),
+                                 int(pr.get("deleted_by_cap") or 0),
+                                 pr.get("cutoff_ms")),
+                    "op": "prune_lane_events",
+                    "meta": {"max_age_days": max_age_days,
+                             "max_rows": max_rows,
+                             "dry": pr},
+                    "mtime_ns": 0,
+                })
+            else:
+                _add_item(plans, "bridge-db-lane-events", db_path, "skip",
+                          max(0, bytes_est),
+                          "defer-tier-%s-bridge-db-maintenance" % tier)
+    licfg = dbcfg.get("lane_inbox", {}) if isinstance(dbcfg, dict) else {}
+    if not isinstance(licfg, dict):
+        licfg = {}
+    try:
+        li_max_age_days = max(0, int(licfg.get("max_age_days", 30)))
+    except (TypeError, ValueError):
+        li_max_age_days = 30
+    try:
+        li_max_rows = max(0, int(licfg.get("max_rows", 200000)))
+    except (TypeError, ValueError):
+        li_max_rows = 200000
+    doc, err = _run_bridge_db_json(
+        bridge_bin, db_path,
+        ["prune-lane-inbox", "-max-age-days", str(li_max_age_days),
+         "-max-rows", str(li_max_rows), "-dry-run", "-json"])
+    if err:
+        summary["errors"] += 1
+        _emit(SA_OUT, "error", data_class="bridge-db-lane-inbox",
+              root=db_path, error=err)
+        _add_item(plans, "bridge-db-lane-inbox", db_path, "skip", 0,
+                  "bridge-db-inspect-failed:%s" % err)
+    else:
+        pr = doc.get("prune") if isinstance(doc.get("prune"), dict) else {}
+        deleted = int(pr.get("deleted_total") or 0)
+        bytes_est = int(pr.get("bytes_estimated") or 0)
+        if deleted > 0:
+            if actions.get("bridge_db_maintenance", False):
+                plans.append({
+                    "data_class": "bridge-db-lane-inbox", "path": db_path,
+                    "action": "prune-lane-inbox",
+                    "bytes": max(0, bytes_est),
+                    "reason": "lane-inbox:age=%d:cap=%d:cutoff_ms=%s"
+                              % (int(pr.get("deleted_by_age") or 0),
+                                 int(pr.get("deleted_by_cap") or 0),
+                                 pr.get("cutoff_ms")),
+                    "op": "prune_lane_inbox",
+                    "meta": {"max_age_days": li_max_age_days,
+                             "max_rows": li_max_rows,
+                             "dry": pr},
+                    "mtime_ns": 0,
+                })
+            else:
+                _add_item(plans, "bridge-db-lane-inbox", db_path, "skip",
+                          max(0, bytes_est),
+                          "defer-tier-%s-bridge-db-maintenance" % tier)
+    doc, err = _run_bridge_db_json(
+        bridge_bin, db_path,
+        ["checkpoint-wal", "-wal-mode", wal_mode, "-dry-run", "-json"])
+    if err:
+        summary["errors"] += 1
+        _emit(SA_OUT, "error", data_class="bridge-db-wal",
+              root=db_path, error=err)
+        _add_item(plans, "bridge-db-wal", db_path, "skip", 0,
+                  "bridge-db-inspect-failed:%s" % err)
+    else:
+        cp = doc.get("checkpoint") if isinstance(doc.get("checkpoint"), dict) else {}
+        wal_bytes = int(cp.get("wal_bytes_before") or 0)
+        if wal_bytes > 0:
+            if actions.get("bridge_db_maintenance", False):
+                plans.append({
+                    "data_class": "bridge-db-wal", "path": db_path,
+                    "action": "checkpoint-wal",
+                    "bytes": wal_bytes,
+                    "reason": "wal-bytes=%d:mode=%s" % (wal_bytes, wal_mode),
+                    "op": "checkpoint_wal",
+                    "meta": {"wal_mode": wal_mode, "dry": cp},
+                    "mtime_ns": 0,
+                })
+            else:
+                _add_item(plans, "bridge-db-wal", db_path, "skip",
+                          wal_bytes,
+                          "defer-tier-%s-bridge-db-maintenance" % tier)
+
+
+def _apply_delete_lane_inbox(item):
+    lane_dir = item["path"]
+    meta = item.get("meta") or {}
+    if os.path.islink(lane_dir) or not os.path.isdir(lane_dir):
+        return False, 0, "changed-before-rmtree"
+    ok, why, files, total = _lane_inbox_entries(lane_dir)
+    if not ok:
+        return False, 0, "candidate-revalidation-failed:%s" % why
+    expected = meta.get("files")
+    if isinstance(expected, list) and files != expected:
+        return False, 0, "changed-before-rmtree"
+    try:
+        shutil.rmtree(lane_dir)
+        SA._fsync_dir(meta.get("root") or os.path.dirname(lane_dir) or ".")
+    except OSError as exc:
+        return False, 0, "rmtree-error:%s" % exc
+    return True, int(total), "deleted-lane-inbox"
+
+
+def _apply_prune_lane_events(item, policy, args):
+    meta = item.get("meta") or {}
+    db_path = item["path"]
+    bridge_bin = _resolve_bridge_bin(policy, args)
+    doc, err = _run_bridge_db_json(
+        bridge_bin, db_path,
+        ["prune-lane-events", "-max-age-days", str(meta.get("max_age_days", 30)),
+         "-max-rows", str(meta.get("max_rows", 200000)), "-json"])
+    if err:
+        return False, 0, err
+    pr = doc.get("prune") if isinstance(doc.get("prune"), dict) else {}
+    actual = int(pr.get("bytes_estimated") or 0)
+    return True, actual, "pruned-lane-events:%s" % int(pr.get("deleted_total") or 0)
+
+
+def _apply_prune_lane_inbox(item, policy, args):
+    meta = item.get("meta") or {}
+    db_path = item["path"]
+    bridge_bin = _resolve_bridge_bin(policy, args)
+    doc, err = _run_bridge_db_json(
+        bridge_bin, db_path,
+        ["prune-lane-inbox", "-max-age-days", str(meta.get("max_age_days", 30)),
+         "-max-rows", str(meta.get("max_rows", 200000)), "-json"])
+    if err:
+        return False, 0, err
+    pr = doc.get("prune") if isinstance(doc.get("prune"), dict) else {}
+    actual = int(pr.get("bytes_estimated") or 0)
+    return True, actual, "pruned-lane-inbox:%s" % int(pr.get("deleted_total") or 0)
+
+
+def _apply_checkpoint_wal(item, policy, args):
+    meta = item.get("meta") or {}
+    db_path = item["path"]
+    mode = str(meta.get("wal_mode") or "TRUNCATE")
+    bridge_bin = _resolve_bridge_bin(policy, args)
+    doc, err = _run_bridge_db_json(
+        bridge_bin, db_path,
+        ["checkpoint-wal", "-wal-mode", mode, "-json"])
+    if err:
+        return False, 0, err
+    cp = doc.get("checkpoint") if isinstance(doc.get("checkpoint"), dict) else {}
+    if int(cp.get("busy") or 0) > 0:
+        return False, 0, "wal-checkpoint-busy"
+    planned = int(item.get("bytes") or 0)
+    after = int(cp.get("wal_bytes_after") or 0)
+    actual = max(0, planned - after)
+    return True, actual, "wal-checkpoint:%s" % mode
 
 
 def _apply_cap(plans, cap_bytes, out):
@@ -1145,102 +1167,6 @@ def _apply_delete_session_git(item):
     return True, int(st.st_size), "reclaimed-session-git"
 
 
-def _apply_delete_lane_inbox(item):
-    path = item["path"]
-    meta = item.get("meta") or {}
-    st = meta.get("st") or {}
-    planned = int(meta.get("bytes") or 0)
-    try:
-        cur = os.lstat(path)
-        if statmod.S_ISLNK(cur.st_mode) or not statmod.S_ISDIR(cur.st_mode):
-            return False, 0, "changed-before-rmtree"
-        if st and (cur.st_dev, cur.st_ino) != (st.get("dev"), st.get("ino")):
-            return False, 0, "changed-before-rmtree"
-        # Re-check no symlink entries slip in between plan and apply.
-        for root, dirs, names in os.walk(path, followlinks=False):
-            for name in list(dirs) + list(names):
-                if statmod.S_ISLNK(os.lstat(os.path.join(root, name)).st_mode):
-                    return False, 0, "symlink-entry-detected"
-        shutil.rmtree(path)
-        SA._fsync_dir(os.path.dirname(path) or ".")
-    except OSError as exc:
-        return False, 0, "rmtree-error:%s" % exc
-    return True, planned, "deleted-lane-inbox"
-
-
-def _apply_prune_table(item):
-    meta = item.get("meta") or {}
-    table = meta.get("table")
-    if table not in ("lane_events", "lane_inbox"):
-        return False, 0, "bad-table"
-    db_path = item["path"]
-    cutoff_ms = int(meta.get("cutoff_ms") or 0)
-    try:
-        conn = sqlite3.connect(db_path, timeout=30)
-        try:
-            if not _table_exists(conn, table):
-                return False, 0, "table-missing"
-            conn.execute("BEGIN IMMEDIATE")
-            active = _active_lanes_conn(conn)
-            where, params = _table_where(table, cutoff_ms, active)
-            cols = _table_columns(table)
-            byte_expr = " + ".join(
-                "length(COALESCE(%s,''))" % c for c in cols)
-            row = conn.execute(
-                "SELECT COUNT(*), COALESCE(SUM(%s),0) FROM %s WHERE %s"
-                % (byte_expr, table, where), params).fetchone()
-            rows_actual = int(row[0] or 0)
-            bytes_actual = int(row[1] or 0)
-            conn.execute("DELETE FROM %s WHERE %s" % (table, where), params)
-            conn.commit()
-        finally:
-            conn.close()
-    except sqlite3.Error as exc:
-        return False, 0, "db-error:%s" % exc
-    # Prefer the planner's byte accounting when rows were identical so
-    # dry-run and apply reports agree byte-for-byte.
-    planned = int(meta.get("planned_bytes") or 0)
-    actual = planned if rows_actual == int(meta.get("rows") or -1) else bytes_actual
-    return True, actual, "pruned-%s:rows=%d" % (table, rows_actual)
-
-
-def _apply_checkpoint_wal(item):
-    meta = item.get("meta") or {}
-    wal_path = item["path"]
-    db_path = wal_path[:-4] if wal_path.endswith("-wal") else item["path"]
-    st = meta.get("st") or {}
-    planned = int(meta.get("planned_bytes") or 0)
-    try:
-        if st:
-            cur = os.lstat(wal_path)
-            if statmod.S_ISLNK(cur.st_mode) or not statmod.S_ISREG(cur.st_mode):
-                return False, 0, "changed-before-checkpoint"
-            if (cur.st_dev, cur.st_ino) != (st.get("dev"), st.get("ino")):
-                return False, 0, "changed-before-checkpoint"
-    except OSError:
-        pass
-    try:
-        conn = sqlite3.connect(db_path, timeout=30)
-        try:
-            conn.execute("PRAGMA busy_timeout=30000")
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-            conn.commit()
-        finally:
-            conn.close()
-    except sqlite3.Error as exc:
-        return False, 0, "checkpoint-error:%s" % exc
-    # SQLite removes an empty WAL on last-connection close; keep a zero-byte
-    # sidecar so the observable postcondition is "wal exists at size 0".
-    try:
-        if not os.path.exists(wal_path):
-            fd = os.open(wal_path, os.O_WRONLY | os.O_CREAT, 0o600)
-            os.close(fd)
-            SA._fsync_dir(os.path.dirname(wal_path) or ".")
-    except OSError:
-        pass
-    return True, planned, "wal-checkpointed"
-
-
 def _emit_item(out, item, mode, applied=None):
     fields = {
         "data_class": item["data_class"],
@@ -1296,6 +1222,8 @@ def _heartbeat_doc(s):
         "watermark": s.get("watermark"),
         "threshold_hits": s.get("threshold_hits"),
         "retention_source": (s.get("retention") or {}).get("source"),
+        "shadow_exit_date": (s.get("shadow") or {}).get("exit_date"),
+        "shadow_owner": (s.get("shadow") or {}).get("owner"),
         "limit_hits": s.get("limit_hits"),
     }
 
@@ -1426,7 +1354,7 @@ def _attach_policy_metadata(s, policy, policy_path, roots, cap, cap_source):
                 "settle_seconds": tcfg.get("settle_seconds", 1.0),
             },
             "session_backups": {
-                "max_count": bcfg.get("max_count", 6),
+                "max_count": bcfg.get("max_count", 3),
                 "max_age_hours": bcfg.get("max_age_hours", 24),
                 "max_total_bytes": bcfg.get("max_total_bytes", 1 << 30),
                 "migration_gate": bcfg.get("migration_gate", "SETTLED-SESSIONS-MIGRATED"),
@@ -1437,16 +1365,18 @@ def _attach_policy_metadata(s, policy, policy_path, roots, cap, cap_source):
                 "latest_max_age_hours": gcfg.get("latest_max_age_hours", 72),
             },
             "lane_inbox": {
-                "retention_days": (policy.get("lane_inbox") or {}).get(
-                    "retention_days", 3),
+                "settled_after_hours": (policy.get("lane_inbox", {}) or {}).get(
+                    "settled_after_hours", 72),
+                "alert_lanes": (policy.get("lane_inbox", {}) or {}).get(
+                    "alert_lanes", []),
             },
             "bridge_db": {
-                "lane_events_retention_days": (
-                    policy.get("bridge_db") or {}).get(
-                        "lane_events_retention_days", 30),
-                "lane_inbox_retention_days": (
-                    policy.get("bridge_db") or {}).get(
-                        "lane_inbox_retention_days", 30),
+                "lane_events": (policy.get("bridge_db", {}) or {}).get(
+                    "lane_events", {}),
+                "lane_inbox": (policy.get("bridge_db", {}) or {}).get(
+                    "lane_inbox", {}),
+                "wal_checkpoint_mode": (policy.get("bridge_db", {}) or {}).get(
+                    "wal_checkpoint_mode", "TRUNCATE"),
             },
         })
     s["retention"] = retention
@@ -1640,15 +1570,13 @@ def main(argv=None, out=print):
                         help="explicit acknowledgement required by the "
                              "policy apply gate (or set the policy ack_env)")
     parser.add_argument("--lane-inbox-root", default=None,
-                        help="lane-inbox root for watermark alerts and "
-                             "settled lane-inbox retention "
-                             "(default: policy lane_inbox.root / alerts root)")
+                        help="lane-inbox root for watermark alerts "
+                             "(default: policy alerts.lane_inbox_root)")
     parser.add_argument("--bridge-db", default=None,
-                        help="bridge.db path for lane_events/lane_inbox/WAL "
-                             "retention (default: policy bridge_db.path)")
+                        help="override bridge.db path (default: policy bridge_db.path)")
     parser.add_argument("--bridge-bin", default=None,
-                        help="optional bridge binary path (reserved; DB is "
-                             "inspected with a read-only temp copy)")
+                        help="bridge CLI path for db prune/checkpoint "
+                             "(default: env BRIDGE_BIN / PATH / ~/.local/bin/bridge)")
     parser.add_argument("--alert-cooldown-seconds", type=int, default=None,
                         help="minimum seconds between watermark alerts")
     parser.add_argument("--no-alert", action="store_true",
@@ -1687,6 +1615,8 @@ def main(argv=None, out=print):
         return 0 if perr == "missing" else 2
 
     roots = _resolve_roots(policy, args)
+    if args.bridge_db:
+        roots["bridge_db"] = _expand(args.bridge_db)
     tier, free_bytes, probe_source = _resolve_tier(policy, args)
     actions = _tier_actions(policy, tier)
     defaults = policy.get("defaults", {})
@@ -1772,15 +1702,13 @@ def main(argv=None, out=print):
             actions = {"transcripts_archive": False, "trim_backups": False,
                        "reclaim_session_git": False,
                        "delete_expired_archives": False,
-                       "reclaim_lane_inbox": False,
-                       "prune_lane_history": False}
+                       "lane_inbox_cleanup": False,
+                       "bridge_db_maintenance": False}
         _plan_transcripts(policy, roots, now, tier, actions, plans, summary)
         _plan_backups(policy, roots, now, tier, actions, plans, summary)
         _plan_session_git(policy, roots, now, tier, actions, plans, summary)
-        _plan_lane_inbox(policy=policy, roots=roots, actions=actions,
-                         tier=tier, now=now, plans=plans, limit_hits=summary)
-        _plan_bridge_db(policy=policy, roots=roots, actions=actions,
-                        tier=tier, now=now, plans=plans, limit_hits=summary)
+        _plan_lane_inbox(policy, roots, now, tier, actions, plans, summary)
+        _plan_bridge_db(policy, roots, tier, actions, plans, summary, args)
         protection = _protected_allowlist(policy, policy_path)
         protected_hits = 0
         for item in plans:
@@ -1832,10 +1760,15 @@ def main(argv=None, out=print):
                     ok, actual, detail = _apply_delete_session_git(item)
                 elif item["op"] == "delete_lane_inbox":
                     ok, actual, detail = _apply_delete_lane_inbox(item)
-                elif item["op"] == "prune_table":
-                    ok, actual, detail = _apply_prune_table(item)
+                elif item["op"] == "prune_lane_events":
+                    ok, actual, detail = _apply_prune_lane_events(
+                        item, policy, args)
+                elif item["op"] == "prune_lane_inbox":
+                    ok, actual, detail = _apply_prune_lane_inbox(
+                        item, policy, args)
                 elif item["op"] == "checkpoint_wal":
-                    ok, actual, detail = _apply_checkpoint_wal(item)
+                    ok, actual, detail = _apply_checkpoint_wal(
+                        item, policy, args)
                 else:
                     ok, actual, detail = False, 0, "unknown-op"
             except Exception as exc:

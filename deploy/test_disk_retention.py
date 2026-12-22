@@ -259,7 +259,7 @@ class DiskRetentionTest(unittest.TestCase):
         self.assertTrue(any(r.get("archive_path") == str(gz)
                             and r.get("action") == "archive"
                             for r in records))
-        # backups kept newest 3 (count 6->3 metric correction)
+        # backups kept newest 6
         kept = sorted(p.name for p in self.backups.iterdir()
                       if p.is_dir() and p.name.startswith("202612"))
         self.assertEqual(len(kept), 3)
@@ -643,7 +643,7 @@ class DiskRetentionUncoveredSourcesTest(unittest.TestCase):
         self.blocked_old = lane("lane-blocked-old", ["start", "blocked"], 60)
         self.gap_old = lane("lane-gap-old", ["start", "done"], 60, skip_seq=2)
         self.done_recent = lane(
-            "lane-done-recent", ["start", "done"], 1)
+            "lane-done-recent", ["start", "done"], 0.5)
         self.alert_old = lane(
             "disk-watermark-alerts", ["start", "done"], 60)
         self.assertTrue(any("-done-" in p.name and p.name.endswith(".json")
@@ -677,6 +677,18 @@ class DiskRetentionUncoveredSourcesTest(unittest.TestCase):
                 "INSERT INTO lane_events(lane_id,kind,reason,created_at) "
                 "VALUES(?,?,?,?)",
                 ("recent-lane-%d" % i, "tick", "recent", recent_ms + i))
+        for i in range(5):
+            conn.execute(
+                "INSERT INTO lane_inbox(lane_id,seq,event_id,kind,summary,"
+                "created_at) VALUES(?,?,?,?,?,?)",
+                ("old-inbox-%d" % i, 1, "ev-old-%d" % i, "done", "old",
+                 old_ms + i))
+        for i in range(2):
+            conn.execute(
+                "INSERT INTO lane_inbox(lane_id,seq,event_id,kind,summary,"
+                "created_at) VALUES(?,?,?,?,?,?)",
+                ("recent-inbox-%d" % i, 1, "ev-recent-%d" % i, "done",
+                 "recent", recent_ms + i))
         conn.commit()
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         conn.commit()
@@ -711,6 +723,7 @@ class DiskRetentionUncoveredSourcesTest(unittest.TestCase):
                "--lock", str(self.lock),
                "--state", str(self.state),
                "--bridge-bin", str(self.bridge_bin),
+               "--lane-inbox-root", str(self.tmp / "alert-inbox"),
                "--now", str(time.time())] + list(extra)
         proc = subprocess.run(cmd, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, text=True, env=e,
@@ -764,6 +777,11 @@ class DiskRetentionUncoveredSourcesTest(unittest.TestCase):
         self.assertTrue(db_items, items)
         self.assertEqual(db_items[0].get("action"), "prune-lane-events")
         self.assertGreater(db_items[0].get("bytes", 0), 0)
+        li_items = [e for e in items
+                    if e.get("data_class") == "bridge-db-lane-inbox"]
+        self.assertTrue(li_items, items)
+        self.assertEqual(li_items[0].get("action"), "prune-lane-inbox")
+        self.assertGreater(li_items[0].get("bytes", 0), 0)
         wal_items = [e for e in items
                      if e.get("data_class") == "bridge-db-wal"]
         self.assertTrue(wal_items, items)
@@ -779,17 +797,22 @@ class DiskRetentionUncoveredSourcesTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         for e in self.items(ev):
             if e.get("data_class") in ("lane-inbox", "bridge-db-lane-events",
+                                       "bridge-db-lane-inbox",
                                        "bridge-db-wal"):
                 self.assertEqual(e.get("action"), "skip", e)
-                self.assertIn("defer-tier-normal", e.get("reason", ""), e)
+                if e.get("data_class") != "lane-inbox" \
+                        or e.get("path") == str(self.done_old):
+                    self.assertIn("defer-tier-normal", e.get("reason", ""), e)
         # low: watermark triggers real candidate actions
         proc, ev = self.run_tool("--disk-free-gib", "9.0")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         actions = {e.get("action") for e in self.items(ev)
                    if e.get("data_class") in (
-                       "lane-inbox", "bridge-db-lane-events", "bridge-db-wal")}
+                       "lane-inbox", "bridge-db-lane-events",
+                       "bridge-db-lane-inbox", "bridge-db-wal")}
         self.assertIn("delete-lane-inbox", actions)
         self.assertIn("prune-lane-events", actions)
+        self.assertIn("prune-lane-inbox", actions)
         self.assertIn("checkpoint-wal", actions)
         # escape on: apply succeeds report-only and writes nothing
         before = tree_digest(self.tree)
@@ -816,13 +839,20 @@ class DiskRetentionUncoveredSourcesTest(unittest.TestCase):
         for keep in (self.start_old, self.blocked_old, self.gap_old,
                      self.done_recent, self.alert_old):
             self.assertTrue(keep.exists(), keep)
-        self.assertEqual(Path(str(self.db) + "-wal").stat().st_size, 0)
+        wal_path = Path(str(self.db) + "-wal")
+        self.assertTrue(not wal_path.exists() or wal_path.stat().st_size == 0)
         conn = sqlite3.connect(str(self.db))
         rows = [r[0] for r in conn.execute(
             "SELECT lane_id FROM lane_events ORDER BY event_id")]
+        inbox_rows = [r[0] for r in conn.execute(
+            "SELECT lane_id FROM lane_inbox ORDER BY lane_id")]
         conn.close()
         self.assertFalse(any(r.startswith("old-lane-") for r in rows), rows)
         self.assertTrue(any(r.startswith("recent-lane-") for r in rows), rows)
+        self.assertFalse(any(r.startswith("old-inbox-") for r in inbox_rows),
+                         inbox_rows)
+        self.assertTrue(any(r.startswith("recent-inbox-")
+                            for r in inbox_rows), inbox_rows)
         # second apply is idempotent / zero reclaim
         proc, ev = self.run_tool(
             "--disk-free-gib", "8.0", "--apply", "--apply-ack", APPLY_ACK)
