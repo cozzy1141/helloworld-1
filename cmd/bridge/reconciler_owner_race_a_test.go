@@ -136,8 +136,24 @@ func TestReconcilerOwnerSingleWriterAndRestartIdempotent(t *testing.T) {
 	if counts["lanes"] != 1 {
 		t.Fatalf("restart duplicated lanes: counts=%v", counts)
 	}
-	if counts["lane_events"] != 1 {
-		t.Fatalf("restart duplicated first reconcile lane_events: counts=%v", counts)
+	var reconcileEvents, dispositionEvents int
+	if err := db.SQL().QueryRowContext(ctx, "SELECT COUNT(*) FROM lane_events WHERE kind='reconcile'").Scan(&reconcileEvents); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SQL().QueryRowContext(ctx, "SELECT COUNT(*) FROM lane_events WHERE kind='disposition'").Scan(&dispositionEvents); err != nil {
+		t.Fatal(err)
+	}
+	if reconcileEvents != 1 {
+		t.Fatalf("restart duplicated first reconcile lane_events: reconcile=%d disposition=%d counts=%v",
+			reconcileEvents, dispositionEvents, counts)
+	}
+	if dispositionEvents > 1 {
+		t.Fatalf("restart duplicated disposition lane_events: reconcile=%d disposition=%d counts=%v",
+			reconcileEvents, dispositionEvents, counts)
+	}
+	if counts["lane_events"] != reconcileEvents+dispositionEvents {
+		t.Fatalf("unexpected lane_events kinds: reconcile=%d disposition=%d counts=%v",
+			reconcileEvents, dispositionEvents, counts)
 	}
 	var distinctTicks int
 	if err := db.SQL().QueryRowContext(ctx, "SELECT COUNT(DISTINCT tick_id) FROM dynconc_ticks").Scan(&distinctTicks); err != nil {
