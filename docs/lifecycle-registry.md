@@ -65,6 +65,18 @@ invented). `PIPELINE_ENABLED` is also a kill-switch row below.
 | BRIDGE_DASH_DB_READ_DISABLED | unset/0 | internal/dash/db_read_enable.go:16, internal/dash/db_read_enable.go:33, deploy/docker/compose.control.yml:187 | 1/true/yes/on always wins over enable and forces legacy read path (status rollback_disabled); 0/false/no/off/unset does not disable |
 | BRIDGE_DASH_SNAPSHOTS_WRITE | unset/1 (default ON) | internal/bridgedb/dash_snapshots.go:18, internal/bridgedb/dash_snapshots.go:47-54, deploy/docker/compose.control.yml:191, deploy/docker/run-control-docker.sh:117, deploy/systemd/bridge-dash.service:17, deploy/dash-keepalive.sh:11 | 0/false/no/off/disabled skips only the dash_snapshots row while domain collection stays active; default/unset/truthy writes one committed row per collect round |
 
+## Cred traffic verification (registered 2026-12-22)
+
+Emergency git-traffic verification evidence for the active rate-limit window.
+The verifier is read-only and fail-closed; PASS requires >=90% downlink drop
+versus the 483 MiB/min pre-limit baseline, then limit withdrawal with no
+rebound. Live `nft`/canary observations remain UNKNOWN where unavailable and
+are never promoted to PASS.
+
+| Name | Type | Owner | Status | Found | Expires | Exit / cleanup path | Evidence | Touch / invocation signal |
+|---|---|---|---|---|---|---|---|---|
+| cred-traffic-verify-20261222 | shadow | cred-broker | read-only fail-closed verifier landed; live smoke UNKNOWN while nft/canary unavailable; 8001 cred_events byte check degraded to SKIP | 2026-12-22 | 2026-12-28 | keep as acceptance evidence through rate-limit withdrawal; provide nft + canary command for a real PASS, then retire or convert to standing guard after review | scripts/verify-cred-traffic-20261222.py:1, scripts/test_verify_cred_traffic_20261222.py:1, docs/investigations/20261222/cred-traffic-verify.md:1 | `python3 scripts/verify-cred-traffic-20261222.py verify ...` emits CHECK lines and RESULT rc 0 PASS / 1 FAIL / 2 UNKNOWN / 3 BLOCKED |
+
 ## Shadow / dual-run (review 2026-12-28)
 
 | Name | Type | Owner | Status | Found | Expires | Exit / cleanup path | Evidence | Touch / invocation signal |
