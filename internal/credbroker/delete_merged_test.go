@@ -335,3 +335,231 @@ func TestDeleteMergedTrustedCallerOnly(t *testing.T) {
 		t.Fatalf("untrusted remote denial code missing: %s", rec.Body.String())
 	}
 }
+
+// --- propose (shadow) endpoint fixtures -------------------------------------
+//
+// The propose endpoint is the read-only shadow of delete-merged: it must grade
+// the same request with the same gates but never delete or advance any ref.
+
+func (x *deleteMergedTestEnv) postPropose(req deleteMergedRequest) (int, map[string]any) {
+	x.t.Helper()
+	body, err := json.Marshal(req)
+	if err != nil {
+		x.t.Fatal(err)
+	}
+	resp, err := http.Post(x.adminURL+"/v1/delete-merged/propose", "application/json", bytes.NewReader(body))
+	if err != nil {
+		x.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		x.t.Fatal(err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		x.t.Fatalf("propose response is not JSON: %v: %s", err, raw)
+	}
+	return resp.StatusCode, out
+}
+
+func (x *deleteMergedTestEnv) lastProposeEvent() *Event {
+	x.t.Helper()
+	evs := x.events()
+	for i := len(evs) - 1; i >= 0; i-- {
+		if evs[i].Event == "use.propose-delete" {
+			return &evs[i]
+		}
+	}
+	return nil
+}
+
+func (x *deleteMergedTestEnv) countExecuteEvents() int {
+	x.t.Helper()
+	n := 0
+	for _, ev := range x.events() {
+		if ev.Event == "use.delete-merged" {
+			n++
+		}
+	}
+	return n
+}
+
+func TestProposeDeleteEligibleNeverDeletesAndMatchesExecute(t *testing.T) {
+	x := newDeleteMergedTest(t)
+	head := x.createMergedBranch("fix/propose-merged", "beta")
+
+	status, body := x.postPropose(deleteMergedRequest{
+		Mode: "manual", Repo: "owner/demo", Branch: "fix/propose-merged", ExpectedHead: head,
+	})
+	if status != http.StatusOK || body["ok"] != true || body["propose"] != true ||
+		body["grade"] != "eligible" || body["would_delete"] != true {
+		t.Fatalf("propose eligible: status=%d body=%v", status, body)
+	}
+	if body["head"] != head || body["ancestor_of"] != "beta" || body["merge_base"] == "" {
+		t.Fatalf("propose eligible missing evidence: %v", body)
+	}
+	// Zero deletion: the ref is untouched and no execute audit row was written.
+	if got := x.bareRev("refs/heads/fix/propose-merged"); got != head {
+		t.Fatalf("propose deleted the branch: got %q want %q", got, head)
+	}
+	if n := x.countExecuteEvents(); n != 0 {
+		t.Fatalf("propose wrote %d use.delete-merged audit rows, want 0", n)
+	}
+	ev := x.lastProposeEvent()
+	if ev == nil || ev.Op != "propose-delete" || ev.Decision != "propose" || ev.Result != "eligible" {
+		t.Fatalf("propose audit row missing/wrong: %+v", ev)
+	}
+
+	// The shadow verdict is honest: the real execute path then deletes it.
+	status, body = x.post(deleteMergedRequest{
+		Mode: "manual", Repo: "owner/demo", Branch: "fix/propose-merged", ExpectedHead: head,
+	})
+	if status != http.StatusOK || body["deleted"] != true {
+		t.Fatalf("execute after eligible propose: status=%d body=%v", status, body)
+	}
+	if got := x.bareRev("refs/heads/fix/propose-merged"); got != "" {
+		t.Fatalf("execute did not delete: %q", got)
+	}
+
+	// After the delete, propose grades the idempotent already-absent case and
+	// still performs no mutation.
+	status, body = x.postPropose(deleteMergedRequest{
+		Mode: "manual", Repo: "owner/demo", Branch: "fix/propose-merged", ExpectedHead: head,
+	})
+	if status != http.StatusOK || body["grade"] != "already-absent" || body["would_delete"] != false {
+		t.Fatalf("propose already-absent: status=%d body=%v", status, body)
+	}
+}
+
+func TestProposeDeleteGradesUnmergedStaleProtected(t *testing.T) {
+	x := newDeleteMergedTest(t)
+
+	unmerged := x.createBranch("fix/propose-unmerged")
+	status, body := x.postPropose(deleteMergedRequest{
+		Mode: "manual", Repo: "owner/demo", Branch: "fix/propose-unmerged", ExpectedHead: unmerged,
+	})
+	if status != http.StatusForbidden || body["grade"] != "not-merged" || body["would_delete"] != false ||
+		body["code"] != string(CodeDeleteDenied) {
+		t.Fatalf("propose unmerged: status=%d body=%v", status, body)
+	}
+	if got := x.bareRev("refs/heads/fix/propose-unmerged"); got != unmerged {
+		t.Fatalf("propose unmerged changed the ref: got %q want %q", got, unmerged)
+	}
+
+	merged := x.createMergedBranch("fix/propose-stale", "main")
+	stale := x.bareRev("refs/heads/main")
+	if stale == merged {
+		t.Fatal("fixture expected a distinct main tip")
+	}
+	status, body = x.postPropose(deleteMergedRequest{
+		Mode: "manual", Repo: "owner/demo", Branch: "fix/propose-stale", ExpectedHead: stale,
+	})
+	if status != http.StatusConflict || body["grade"] != "stale-head" || body["code"] != string(CodeStaleBase) {
+		t.Fatalf("propose stale: status=%d body=%v", status, body)
+	}
+	if got := x.bareRev("refs/heads/fix/propose-stale"); got != merged {
+		t.Fatalf("propose stale changed the ref: got %q want %q", got, merged)
+	}
+
+	betaTip := x.bareRev("refs/heads/main")
+	x.mustRun(x.bare, "update-ref", "refs/heads/beta", betaTip)
+	status, body = x.postPropose(deleteMergedRequest{
+		Mode: "manual", Repo: "owner/demo", Branch: "beta", ExpectedHead: betaTip,
+	})
+	if status != http.StatusForbidden || body["grade"] != "protected" || body["code"] != string(CodeDeleteDenied) {
+		t.Fatalf("propose protected: status=%d body=%v", status, body)
+	}
+	if got := x.bareRev("refs/heads/beta"); got != betaTip {
+		t.Fatalf("propose protected changed beta: got %q want %q", got, betaTip)
+	}
+}
+
+func TestProposeDeleteRefusedUnknownHasNoSideEffects(t *testing.T) {
+	x := newDeleteMergedTest(t)
+	head := x.createMergedBranch("fix/propose-refused", "main")
+
+	status, body := x.postPropose(deleteMergedRequest{
+		Mode: "manual", Repo: "other/repo", Branch: "fix/propose-refused", ExpectedHead: head,
+	})
+	if status != http.StatusForbidden || body["grade"] != "refused" || body["code"] != string(CodeRepoNotAllowed) {
+		t.Fatalf("propose whitelist: status=%d body=%v", status, body)
+	}
+	status, body = x.postPropose(deleteMergedRequest{
+		Mode: "manual", Repo: "owner/demo", Branch: "fix/propose-refused",
+	})
+	if status != http.StatusForbidden || body["grade"] != "refused" || body["code"] != string(CodeDeleteDenied) {
+		t.Fatalf("propose missing expected_head: status=%d body=%v", status, body)
+	}
+	status, body = x.postPropose(deleteMergedRequest{Mode: "bogus"})
+	if status != http.StatusBadRequest || body["grade"] != "refused" || body["code"] != string(CodeBadRequest) {
+		t.Fatalf("propose bad mode: status=%d body=%v", status, body)
+	}
+
+	// Switch off refuses before any upstream read, exactly like execute.
+	x.upstrm.Close()
+	t.Setenv(EnvDeleteMerged, "off")
+	status, body = x.postPropose(deleteMergedRequest{
+		Mode: "manual", Repo: "owner/demo", Branch: "fix/propose-refused", ExpectedHead: head,
+	})
+	if status != http.StatusForbidden || body["grade"] != "refused" || body["code"] != string(CodeDeleteDenied) {
+		t.Fatalf("propose switch off: status=%d body=%v", status, body)
+	}
+	if hint, _ := body["hint"].(string); !strings.Contains(hint, EnvDeleteMerged) {
+		t.Fatalf("propose switch off hint should name the switch: %v", body)
+	}
+	t.Setenv(EnvDeleteMerged, "on")
+
+	// Unreadable upstream is UNKNOWN. Propose must not poison the execute
+	// cooldown: a second propose still reaches upstream instead of backoff.
+	for i := 0; i < 2; i++ {
+		status, body = x.postPropose(deleteMergedRequest{
+			Mode: "manual", Repo: "owner/demo", Branch: "fix/propose-refused", ExpectedHead: head,
+		})
+		if status != http.StatusBadGateway || body["grade"] != "unknown" || body["code"] != string(CodeUpstreamError) {
+			t.Fatalf("propose unknown #%d: status=%d body=%v", i, status, body)
+		}
+		if hint, _ := body["hint"].(string); strings.Contains(hint, "backoff") {
+			t.Fatalf("propose #%d hit execute backoff: %v", i, body)
+		}
+	}
+	if dny := x.server.DeleteMerged.backoffDenial("owner/demo.git", "refs/heads/fix/propose-refused"); dny != nil {
+		t.Fatalf("propose recorded an execute backoff: %+v", dny)
+	}
+	if got := x.bareRev("refs/heads/fix/propose-refused"); got != head {
+		t.Fatalf("propose unknown changed the ref: got %q want %q", got, head)
+	}
+}
+
+func TestProposeDeleteAdminOnlyAndTrustedCaller(t *testing.T) {
+	x := newDeleteMergedTest(t)
+	reqBody := `{"mode":"manual","repo":"owner/demo","branch":"fix/x","expected_head":"` + strings.Repeat("a", 40) + `"}`
+
+	resp, err := http.Post(x.relay.URL+"/v1/delete-merged/propose", "application/json", strings.NewReader(reqBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("propose unexpectedly reachable on data plane: status=%d", resp.StatusCode)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/delete-merged/propose", strings.NewReader(reqBody))
+	req.RemoteAddr = "203.0.113.9:12345"
+	rec := httptest.NewRecorder()
+	x.server.AdminHandler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), string(CodeScopeExceeded)) {
+		t.Fatalf("propose untrusted remote: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/v1/delete-merged/propose", nil)
+	req.RemoteAddr = "127.0.0.1:12345"
+	rec = httptest.NewRecorder()
+	x.server.AdminHandler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), string(CodeMethodNotAllowed)) {
+		t.Fatalf("propose GET: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("Allow") != http.MethodPost {
+		t.Fatalf("propose GET Allow header = %q", rec.Header().Get("Allow"))
+	}
+}
