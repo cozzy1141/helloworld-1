@@ -54,6 +54,9 @@ END;
 
 -- Registration probe only: a timestamp migration identity above the legacy
 -- high-water. The real implementation must derive its version through the
--- bridgedb registry/ledger, never copy this literal.
+-- bridgedb registry/ledger, never copy a literal. Allocate above the current
+-- ledger high-water so the self-test stays valid as beta merges more layers.
 INSERT INTO schema_migrations(version, name, checksum, applied_at, applied_by)
-VALUES (16, '20261222000000_task_tracking', 's0-fixture-not-a-migration', 0, 's0-fixture');
+SELECT COALESCE(MAX(version), 0) + 1, '20261222000000_task_tracking',
+       's0-fixture-not-a-migration', 0, 's0-fixture'
+FROM schema_migrations;
