@@ -66,6 +66,9 @@ type ReconcileOptions struct {
 	// same pass. The resident reconciler-owner defaults this on; other callers
 	// may opt in.
 	MaterializePipeline bool
+	// Schedule runs the owner-driven lane_queue state machine after
+	// materialization. Nil or off keeps every existing caller unchanged.
+	Schedule *ScheduleOptions
 }
 
 // SourceStatus is the freshness口径 of one reconciliation input. Available
@@ -112,14 +115,15 @@ type ReconcileRow struct {
 
 // LaneReconcileResult is the API/CLI/export read model for one pass.
 type LaneReconcileResult struct {
-	GeneratedAt int64          `json:"generated_at"`
-	Queue       SyncResult     `json:"queue"`
-	LegacyQueue SyncResult     `json:"legacy_queue"`
-	Sources     []SourceStatus `json:"sources"`
-	Scan        ScanResult     `json:"scan"`
-	Rows        []ReconcileRow `json:"rows"`
-	Counts      map[string]int `json:"counts"`
-	Errors      []string       `json:"errors,omitempty"`
+	GeneratedAt int64           `json:"generated_at"`
+	Queue       SyncResult      `json:"queue"`
+	LegacyQueue SyncResult      `json:"legacy_queue"`
+	Sources     []SourceStatus  `json:"sources"`
+	Scan        ScanResult      `json:"scan"`
+	Rows        []ReconcileRow  `json:"rows"`
+	Counts      map[string]int  `json:"counts"`
+	Schedule    *ScheduleResult `json:"schedule,omitempty"`
+	Errors      []string        `json:"errors,omitempty"`
 }
 
 func (o *ReconcileOptions) normalize() {
@@ -288,6 +292,17 @@ func (l *Ledger) ReconcileLanes(ctx context.Context, opts ReconcileOptions) (Lan
 	}
 	if opts.MaterializePipeline {
 		res.Errors = append(res.Errors, l.materializePipeline(ctx, opts, lanes)...)
+	}
+	if opts.Schedule != nil {
+		sched := *opts.Schedule
+		if sched.Now.IsZero() {
+			sched.Now = opts.Now
+		}
+		sr, serr := l.RunScheduler(ctx, sched, opts.DispatchLedger)
+		res.Schedule = &sr
+		if serr != nil {
+			res.Errors = append(res.Errors, "schedule: "+serr.Error())
+		}
 	}
 	return res, nil
 }
