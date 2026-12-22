@@ -1,0 +1,200 @@
+{
+  "_comment": "usage_update fixture: assistant message.usage totalTokens grows per ACP turn; get_session_stats is delayed beyond the legacy 1s timeout to prove the per-turn path does not depend on it.",
+  "contextWindow": 1000000,
+  "sessionStats": {},
+  "sessionStatsDelayMs": 2500,
+  "prompts": [
+    {
+      "events": [
+        {
+          "at": 0,
+          "event": {
+            "type": "agent_start"
+          }
+        },
+        {
+          "at": 5,
+          "event": {
+            "type": "turn_start"
+          }
+        },
+        {
+          "at": 30,
+          "event": {
+            "type": "message_update",
+            "assistantMessageEvent": {
+              "type": "text_delta",
+              "delta": "USAGE-TURN-1"
+            }
+          }
+        },
+        {
+          "at": 60,
+          "event": {
+            "type": "message_end",
+            "message": {
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "USAGE-TURN-1"
+                }
+              ],
+              "stopReason": "stop",
+              "usage": {
+                "input": 12000,
+                "output": 3000,
+                "cacheRead": 125000,
+                "cacheWrite": 0,
+                "reasoning": 0,
+                "totalTokens": 140000,
+                "cost": {
+                  "total": 0.01
+                }
+              }
+            }
+          }
+        },
+        {
+          "at": 80,
+          "event": {
+            "type": "turn_end",
+            "message": {
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "USAGE-TURN-1"
+                }
+              ],
+              "stopReason": "stop",
+              "usage": {
+                "input": 12000,
+                "output": 3000,
+                "cacheRead": 125000,
+                "cacheWrite": 0,
+                "reasoning": 0,
+                "totalTokens": 140000,
+                "cost": {
+                  "total": 0.01
+                }
+              }
+            },
+            "toolResults": []
+          }
+        },
+        {
+          "at": 100,
+          "event": {
+            "type": "agent_end",
+            "messages": [],
+            "willRetry": false
+          }
+        },
+        {
+          "at": 160,
+          "event": {
+            "type": "agent_settled",
+            "aborted": false
+          }
+        }
+      ]
+    },
+    {
+      "events": [
+        {
+          "at": 0,
+          "event": {
+            "type": "agent_start"
+          }
+        },
+        {
+          "at": 5,
+          "event": {
+            "type": "turn_start"
+          }
+        },
+        {
+          "at": 30,
+          "event": {
+            "type": "message_update",
+            "assistantMessageEvent": {
+              "type": "text_delta",
+              "delta": "USAGE-TURN-2"
+            }
+          }
+        },
+        {
+          "at": 60,
+          "event": {
+            "type": "message_end",
+            "message": {
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "USAGE-TURN-2"
+                }
+              ],
+              "stopReason": "stop",
+              "usage": {
+                "input": 20000,
+                "output": 6000,
+                "cacheRead": 254000,
+                "cacheWrite": 0,
+                "reasoning": 0,
+                "totalTokens": 280000,
+                "cost": {
+                  "total": 0.02
+                }
+              }
+            }
+          }
+        },
+        {
+          "at": 80,
+          "event": {
+            "type": "turn_end",
+            "message": {
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "USAGE-TURN-2"
+                }
+              ],
+              "stopReason": "stop",
+              "usage": {
+                "input": 20000,
+                "output": 6000,
+                "cacheRead": 254000,
+                "cacheWrite": 0,
+                "reasoning": 0,
+                "totalTokens": 280000,
+                "cost": {
+                  "total": 0.02
+                }
+              }
+            },
+            "toolResults": []
+          }
+        },
+        {
+          "at": 100,
+          "event": {
+            "type": "agent_end",
+            "messages": [],
+            "willRetry": false
+          }
+        },
+        {
+          "at": 160,
+          "event": {
+            "type": "agent_settled",
+            "aborted": false
+          }
+        }
+      ]
+    }
+  ]
+}

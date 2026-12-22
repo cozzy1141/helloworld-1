@@ -224,6 +224,10 @@ def run_acp_prompt(bundle: Path | str, *, pi_command: str | Path, cwd: str | Pat
             proc.kill()
         except Exception:
             pass
+        try:
+            proc.wait(timeout=3)
+        except Exception:
+            pass
         stderr = ""
         try:
             if proc.stderr is not None:
@@ -237,3 +241,150 @@ def run_acp_prompt(bundle: Path | str, *, pi_command: str | Path, cwd: str | Pat
                 pass
     return AcpRun(elapsed_ms if elapsed_ms is not None else float("inf"),
                   stop_reason, raw_response, updates, lines, stderr)
+
+
+class AcpMultiRun:
+    """Result of one ACP session with several sequential prompts."""
+
+    def __init__(self, responses: list[dict], updates: list[dict], lines: list[dict], stderr: str):
+        self.responses = responses
+        self.updates = updates
+        self.lines = lines
+        self.stderr = stderr
+
+    @property
+    def usage_updates(self) -> list[dict]:
+        return [u for u in self.updates if u.get("sessionUpdate") == "usage_update"]
+
+    @property
+    def texts(self) -> list[str]:
+        out = []
+        for upd in self.updates:
+            content = upd.get("content")
+            if isinstance(content, dict) and content.get("type") == "text":
+                out.append(str(content.get("text") or ""))
+        return out
+
+    @property
+    def transcript(self) -> str:
+        return "\n".join(self.texts)
+
+
+def run_acp_prompts(bundle: Path | str, *, pi_command: str | Path, cwd: str | Path,
+                    prompts: list[str], extra_env: dict | None = None,
+                    hard_timeout_s: float = 60.0, after_done_s: float = 0.5) -> AcpMultiRun:
+    """Run several `session/prompt` requests in one ACP session."""
+    if NODE is None:
+        raise RuntimeError("node is required to drive the pi-acp bundle")
+    env = {
+        **os.environ,
+        "PI_ACP_PI_COMMAND": str(pi_command),
+        **(extra_env or {}),
+    }
+    proc = subprocess.Popen(
+        [NODE, str(bundle)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+        cwd=str(cwd),
+        env=env,
+    )
+    pump = _LinePump(proc)
+    lines: list[dict] = []
+    updates: list[dict] = []
+    responses: list[dict] = []
+    deadline = time.monotonic() + hard_timeout_s
+
+    def record(msg: dict) -> None:
+        msg = dict(msg)
+        msg["_t_ms"] = (time.monotonic() - deadline) * 1000.0
+        lines.append(msg)
+        if msg.get("method") == "session/update":
+            msg["_kind"] = "update"
+            updates.append((msg.get("params") or {}).get("update") or {})
+
+    try:
+        _send(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                     "params": {"protocolVersion": 1, "clientCapabilities": {}}})
+        _send(proc, {"jsonrpc": "2.0", "id": 2, "method": "session/new",
+                     "params": {"cwd": str(cwd), "mcpServers": []}})
+        session_id = None
+        while time.monotonic() < deadline:
+            line = pump.pop(deadline - time.monotonic())
+            if line is None:
+                break
+            if not line.strip():
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            record(msg)
+            if msg.get("id") == 2:
+                session_id = (msg.get("result") or {}).get("sessionId")
+                break
+        if not session_id:
+            raise AssertionError(f"session/new failed: {json.dumps(lines[-3:])[:800]}")
+
+        next_id = 3
+        for text in prompts:
+            prompt_id = next_id
+            next_id += 1
+            _send(proc, {"jsonrpc": "2.0", "id": prompt_id, "method": "session/prompt",
+                         "params": {"sessionId": session_id,
+                                    "prompt": [{"type": "text", "text": text}]}})
+            got = False
+            while time.monotonic() < deadline:
+                line = pump.pop(deadline - time.monotonic())
+                if line is None:
+                    break
+                if not line.strip():
+                    continue
+                try:
+                    msg = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if "method" in msg and msg.get("id") is not None:
+                    record(msg)
+                    _send(proc, {"jsonrpc": "2.0", "id": msg["id"],
+                                 "error": {"code": -32601, "message": "unsupported"}})
+                    continue
+                record(msg)
+                if msg.get("id") == prompt_id:
+                    responses.append(msg)
+                    got = True
+                    break
+            if not got:
+                raise AssertionError(f"prompt {prompt_id} timed out")
+        settle_until = time.monotonic() + after_done_s
+        while time.monotonic() < settle_until and proc.poll() is None:
+            line = pump.pop(settle_until - time.monotonic())
+            if line is None or not line.strip():
+                continue
+            try:
+                record(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+    finally:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=3)
+        except Exception:
+            pass
+        stderr = ""
+        try:
+            if proc.stderr is not None:
+                stderr = proc.stderr.read() or ""
+        except Exception:
+            pass
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            try:
+                stream.close()  # type: ignore[union-attr]
+            except Exception:
+                pass
+    return AcpMultiRun(responses, updates, lines, stderr)

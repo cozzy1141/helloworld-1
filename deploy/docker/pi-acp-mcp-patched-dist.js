@@ -102,7 +102,20 @@ var ANSI_ESCAPE_REGEX = new RegExp(
 function stripAnsi(s) {
   return s.replace(ANSI_ESCAPE_REGEX, "");
 }
-var SESSION_STATS_TIMEOUT_MS = 1e3;
+// pi 1.8.0 get_session_stats walks every session entry (including compacted
+// history): on 1-2MB sessions it takes 1-7s, so the old 1s timeout dropped
+// every post-startup usage_update. Per-turn usage now comes from the
+// assistant `message.usage` carried by pi's `turn_end` event (fast, exact
+// context count), and the RPC fallback gets a wider, env-tunable budget.
+var SESSION_STATS_TIMEOUT_MS = Number(process.env.PI_ACP_SESSION_STATS_TIMEOUT_MS) > 0
+  ? Number(process.env.PI_ACP_SESSION_STATS_TIMEOUT_MS)
+  : 15e3;
+var LEGACY_SESSION_STATS_TIMEOUT_MS = 1e3;
+function getUsageUpdateMode() {
+  const raw = String(process.env.PI_ACP_USAGE_UPDATE_MODE ?? "active").trim().toLowerCase();
+  if (raw === "off" || raw === "shadow") return raw;
+  return "active";
+}
 // Bound for how long an in-flight pi auto-retry may suppress settling
 // (see piAcp.retryLifecycle). pi caps its own backoff at maxAgentDelayMs.
 var RETRY_WATCHDOG_MS = Number(process.env.PI_ACP_RETRY_WATCHDOG_MS) > 0
@@ -113,6 +126,16 @@ var PiRpcProcess = class _PiRpcProcess {
   pending = /* @__PURE__ */ new Map();
   eventHandlers = [];
   preludeLines = [];
+  contextWindow = null;
+  noteModel(model) {
+    const contextWindow = Number(model?.contextWindow);
+    if (Number.isSafeInteger(contextWindow) && contextWindow > 0) {
+      this.contextWindow = contextWindow;
+    }
+  }
+  getContextWindow() {
+    return this.contextWindow;
+  }
   constructor(child) {
     this.child = child;
     const rl = readline.createInterface({ input: child.stdout });
@@ -230,6 +253,7 @@ var PiRpcProcess = class _PiRpcProcess {
   async getState() {
     const res = await this.request({ type: "get_state" });
     if (!res.success) throw new Error(`pi get_state failed: ${res.error ?? JSON.stringify(res.data)}`);
+    this.noteModel(res.data?.model);
     return res.data;
   }
   async getAvailableModels() {
@@ -240,6 +264,7 @@ var PiRpcProcess = class _PiRpcProcess {
   async setModel(provider, modelId) {
     const res = await this.request({ type: "set_model", provider, modelId });
     if (!res.success) throw new Error(`pi set_model failed: ${res.error ?? JSON.stringify(res.data)}`);
+    this.noteModel(res.data);
     return res.data;
   }
   async getAvailableThinkingLevels() {
@@ -277,7 +302,12 @@ var PiRpcProcess = class _PiRpcProcess {
   async getSessionStats(timeoutMs) {
     const res = await this.request({ type: "get_session_stats" }, { timeoutMs });
     if (!res.success) throw new Error(`pi get_session_stats failed: ${res.error ?? JSON.stringify(res.data)}`);
-    return res.data ?? {};
+    const data = res.data ?? {};
+    const statsContextWindow = Number(data?.contextUsage?.contextWindow);
+    if (Number.isSafeInteger(statsContextWindow) && statsContextWindow > 0) {
+      this.contextWindow = statsContextWindow;
+    }
+    return data;
   }
   async setSessionName(name) {
     const res = await this.request({ type: "set_session_name", name });
@@ -761,6 +791,48 @@ function toUsageUpdate(stats) {
   if (typeof size !== "number" || !Number.isSafeInteger(size) || size <= 0) return null;
   return { sessionUpdate: "usage_update", used, size };
 }
+// Mirrors pi's compaction.calculateContextTokens(usage): prefer totalTokens,
+// otherwise sum input/output/cacheRead/cacheWrite.
+function contextTokensFromUsage(usage) {
+  if (!usage || typeof usage !== "object") return null;
+  const total = Number(usage.totalTokens);
+  if (Number.isSafeInteger(total) && total > 0) return total;
+  let sum = 0;
+  for (const key of ["input", "output", "cacheRead", "cacheWrite"]) {
+    const value = Number(usage[key]);
+    if (Number.isFinite(value) && value > 0) sum += value;
+  }
+  return Number.isSafeInteger(sum) && sum > 0 ? sum : null;
+}
+function normalizeAssistantUsage(usage) {
+  if (!usage || typeof usage !== "object") return null;
+  const out = {};
+  let any = false;
+  for (const key of ["input", "output", "cacheRead", "cacheWrite", "reasoning", "totalTokens"]) {
+    const value = Number(usage[key]);
+    if (Number.isFinite(value) && value >= 0) {
+      out[key] = value;
+      if (value > 0) any = true;
+    }
+  }
+  if (typeof usage.cost === "number" && Number.isFinite(usage.cost)) {
+    out.cost = usage.cost;
+  } else if (usage.cost && typeof usage.cost === "object") {
+    const total = Number(usage.cost.total);
+    if (Number.isFinite(total)) out.cost = total;
+  }
+  const contextTokens = contextTokensFromUsage(out);
+  if (contextTokens !== null) {
+    out.totalTokens = contextTokens;
+    any = true;
+  }
+  return any ? out : null;
+}
+function isUsableAssistantMessage(msg) {
+  if (!msg || msg.role !== "assistant") return false;
+  if (msg.stopReason === "aborted" || msg.stopReason === "error") return false;
+  return contextTokensFromUsage(msg.usage) !== null;
+}
 function findUniqueLineNumber(text, needle) {
   if (!needle) return void 0;
   const first = text.indexOf(needle);
@@ -990,6 +1062,15 @@ var PiAcpSession = class {
   fileMutationToolCallIds = /* @__PURE__ */ new Set();
   bashToolCallIds = /* @__PURE__ */ new Set();
   bashOutputSnapshots = /* @__PURE__ */ new Map();
+  // Latest valid assistant usage in the current context window. Populated from
+  // pi's `turn_end` event so per-turn usage_update never depends on the slow
+  // get_session_stats RPC (1-7s on large sessions).
+  lastAssistantUsage = null;
+  // Per-ACP-turn billing totals (all assistant calls inside this prompt),
+  // exposed as _meta.piAcp.usage for codeg token_usage_turn ingestion.
+  turnUsage = null;
+  lastSettledUsage = null;
+  lastUsageError = null;
   // Ensure `session/update` notifications are sent in order and can be awaited
   // before completing a `session/prompt` request.
   lastEmit = Promise.resolve();
@@ -1120,13 +1201,116 @@ var PiAcpSession = class {
    * Queued updates are flushed even when the stats query fails or times out, so callers
    * can await this before resolving `session/prompt`.
    */
-  async publishContextUsage() {
+  resetTurnUsage() {
+    this.turnUsage = {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      reasoning: 0,
+      totalTokens: 0,
+      cost: 0,
+      llmCalls: 0,
+      lastAssistant: null
+    };
+  }
+  recordAssistantUsage(usage) {
+    const normalized = normalizeAssistantUsage(usage);
+    if (!normalized) return;
+    this.lastAssistantUsage = normalized;
+    if (!this.turnUsage) this.resetTurnUsage();
+    const totals = this.turnUsage;
+    for (const key of ["input", "output", "cacheRead", "cacheWrite", "reasoning"]) {
+      totals[key] += normalized[key] || 0;
+    }
+    totals.totalTokens += normalized.totalTokens || 0;
+    totals.cost += normalized.cost || 0;
+    totals.llmCalls += 1;
+    totals.lastAssistant = normalized;
+  }
+  summarizeTurnUsage() {
+    if (!this.turnUsage || this.turnUsage.llmCalls <= 0) return null;
+    return {
+      input: this.turnUsage.input,
+      output: this.turnUsage.output,
+      cacheRead: this.turnUsage.cacheRead,
+      cacheWrite: this.turnUsage.cacheWrite,
+      reasoning: this.turnUsage.reasoning,
+      totalTokens: this.turnUsage.totalTokens,
+      cost: this.turnUsage.cost,
+      llmCalls: this.turnUsage.llmCalls,
+      lastAssistant: this.turnUsage.lastAssistant
+    };
+  }
+  clearContextUsage() {
+    this.lastAssistantUsage = null;
+  }
+  attachUsageMeta(update, source) {
+    const usage = this.summarizeTurnUsage();
+    const piAcp = { usageSource: source };
+    if (usage) piAcp.usage = usage;
+    if (this.lastUsageError) piAcp.usageError = this.lastUsageError;
+    return { ...update, _meta: { ...update._meta ?? {}, piAcp: { ...update._meta?.piAcp ?? {}, ...piAcp } } };
+  }
+  async fetchStatsUsage(timeoutMs) {
+    if (typeof this.proc.getSessionStats !== "function") return null;
     try {
-      if (typeof this.proc.getSessionStats === "function") {
-        const update = toUsageUpdate(await this.proc.getSessionStats(SESSION_STATS_TIMEOUT_MS));
-        if (update) this.emit(update);
+      const stats = await this.proc.getSessionStats(timeoutMs);
+      const update = toUsageUpdate(stats);
+      if (update) this.lastUsageError = null;
+      return update;
+    } catch (err) {
+      const message = String(err?.message ?? err ?? "unknown error");
+      this.lastUsageError = message.slice(0, 300);
+      process.stderr.write(`[pi-acp] publishContextUsage get_session_stats failed: ${this.lastUsageError}\n`);
+      return null;
+    }
+  }
+  /**
+   * Publish pi's real context-window occupancy as ACP `usage_update`.
+   *
+   * Active mode: emit from the latest assistant `message.usage` on every
+   * settled turn (fast), falling back to get_session_stats only when no
+   * assistant usage has been observed yet (startup/load/model change).
+   * Shadow mode: compute + log the new value without emitting it, then run
+   * the legacy 1s stats path so old behavior is unchanged.
+   * Off mode: legacy 1s stats path only (rollback / kill switch).
+   */
+  async publishContextUsage() {
+    const mode = getUsageUpdateMode();
+    if (mode === "off") {
+      try {
+        const legacyUpdate = await this.fetchStatsUsage(LEGACY_SESSION_STATS_TIMEOUT_MS);
+        if (legacyUpdate) this.emit(this.attachUsageMeta(legacyUpdate, "session_stats"));
+      } catch {
       }
-    } catch {
+      await this.flushEmits();
+      return;
+    }
+    let update = null;
+    let source = null;
+    const localUsed = contextTokensFromUsage(this.lastAssistantUsage);
+    const localSize = Number(this.proc.getContextWindow?.());
+    if (localUsed !== null && Number.isSafeInteger(localSize) && localSize > 0) {
+      update = { sessionUpdate: "usage_update", used: localUsed, size: localSize };
+      source = "assistant_usage";
+      this.lastUsageError = null;
+    }
+    if (!update) {
+      const statsUpdate = await this.fetchStatsUsage(SESSION_STATS_TIMEOUT_MS);
+      if (statsUpdate) {
+        update = statsUpdate;
+        source = "session_stats";
+      }
+    }
+    if (update && mode === "shadow") {
+      process.stderr.write(
+        `[pi-acp][usage-shadow] ${JSON.stringify({ sessionId: this.sessionId, used: update.used, size: update.size, source, usage: this.summarizeTurnUsage() })}\n`
+      );
+      const legacyUpdate = await this.fetchStatsUsage(LEGACY_SESSION_STATS_TIMEOUT_MS);
+      if (legacyUpdate) this.emit(this.attachUsageMeta(legacyUpdate, "session_stats"));
+    } else if (update) {
+      this.emit(this.attachUsageMeta(update, source));
     }
     await this.flushEmits();
   }
@@ -1175,6 +1359,7 @@ var PiAcpSession = class {
       return;
     }
     this.cancelRetryWatchdog();
+    this.lastSettledUsage = this.summarizeTurnUsage();
     await this.publishContextUsage();
     // Retry exhaustion is a failure with retry context, not a clean end_turn:
     // publish a visible error chunk plus error metadata before completing.
@@ -1289,6 +1474,9 @@ var PiAcpSession = class {
     this.turnEmpty = false;
     this.turnLength = false;
     this.inAgentLoop = false;
+    this.lastSettledUsage = null;
+    this.lastUsageError = null;
+    this.resetTurnUsage();
     this.pendingTurn = { title: t.title, resolve: t.resolve, reject: t.reject };
     void this.maybeAutoTitle(t.title);
     this.emit({
@@ -1581,6 +1769,7 @@ var PiAcpSession = class {
         break;
       }
       case "auto_compaction_end": {
+        this.clearContextUsage();
         this.emit({
           sessionUpdate: "agent_message_chunk",
           content: {
@@ -1603,6 +1792,9 @@ var PiAcpSession = class {
         // later non-error turn_end clears it (pi may retry after an
         // error and succeed).
         const msg = ev.message;
+        if (isUsableAssistantMessage(msg)) {
+          this.recordAssistantUsage(msg.usage);
+        }
         this.turnEmpty = msg?.role === "assistant" && msg?.stopReason === "empty";
         this.turnLength = msg?.role === "assistant" && (msg?.stopReason === "length" || msg?.stopReason === "max_tokens");
         if (msg?.role === "assistant" && msg?.stopReason === "error") {
@@ -2512,6 +2704,7 @@ var PiAcpAgent = class {
       if (cmd === "compact") {
         const customInstructions = args.join(" ").trim() || void 0;
         const res = await session.proc.compact(customInstructions);
+        session.clearContextUsage();
         const r = res && typeof res === "object" ? res : null;
         const tokensBefore = typeof r?.tokensBefore === "number" ? r.tokensBefore : null;
         const summary = typeof r?.summary === "string" ? r.summary : null;
@@ -2888,7 +3081,19 @@ ${JSON.stringify(stats, null, 2)}`;
         `pi-acp produced invalid stopReason ${JSON.stringify(stopReason)}`
       );
     }
-    return { stopReason };
+    return {
+      stopReason,
+      _meta: {
+        piAcp: {
+          usage: session.lastSettledUsage,
+          contextUsage: {
+            used: contextTokensFromUsage(session.lastAssistantUsage),
+            size: Number(session.proc.getContextWindow?.()) || null
+          },
+          ...(session.lastUsageError ? { usageError: session.lastUsageError } : {})
+        }
+      }
+    };
   }
   async cancel(params) {
     const session = this.sessions.maybeGet(params.sessionId);
