@@ -1,0 +1,14 @@
+# remote heads at 2026-12-22T22:36:34Z
+dcb2d75c3fc890f2c2e15875a055635a3dc86aec	refs/heads/beta
+88aca4dcee33c28e2fc1761f135926958a6f29ee	refs/heads/main
+# local
+main=88aca4dcee33c28e2fc1761f135926958a6f29ee beta=dcb2d75c3fc890f2c2e15875a055635a3dc86aec
+# main is ancestor of beta
+rc=0
+# counts main..beta / beta..main
+22
+0
+# merge-tree main beta
+rc=0 tree=b7ff3c114408e54adfec9c57ce7ce2982d238c6b beta_tree=b7ff3c114408e54adfec9c57ce7ce2982d238c6b
+# non-report diff c8b737d..dcb2d75 (must be empty)
+# end
