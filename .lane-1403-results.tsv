@@ -18,3 +18,13 @@ tests/test_claim.py	0	53 passed in 46.48s
 tests/test_cnb_mirror_fix_20261219.py	0	1 passed in 1.93s
 tests/test_cnb_trigger_paths_20261219.py	0	2 passed in 1.51s
 tests/test_codex_bootstrap_install_20261209.py	0	7 passed in 6.79s
+tests/test_colab_auth.py	1	7 failed, 6 passed in 4.74s
+tests/test_colab_broker403_audit_20261222.py	0	2 passed in 0.48s
+tests/test_colab_cred_helper_install_20261215.py	0	10 passed in 7.54s
+tests/test_colab_migration_cooldown_20261218.py	0	4 passed in 1.83s
+tests/test_colab_provider_status_20261216.py	0	13 passed in 12.28s
+tests/test_colab_proxy.py	0	22 passed in 23.99s
+tests/test_colab_supply_thin2_20261221.py	0	3 passed in 2.57s
+tests/test_config.py	1	1 failed, 9 passed in 1.79s
+tests/test_console_kaggle_leases_key_20261214.py	0	23 passed in 21.75s
+tests/test_console_lease_list_20261214.py	0	5 passed in 1.23s
