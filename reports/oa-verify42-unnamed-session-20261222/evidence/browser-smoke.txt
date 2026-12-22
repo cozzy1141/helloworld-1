@@ -1,0 +1,10 @@
+PASS  A0 main page real startup :: {"http":200,"title":"one-agent","bootGone":true}
+PASS  D1 unnamed session after reload (VERIFY42-NEW-01) :: {"before":["eda339a6-239b-497d-b8c5-ff7b5fd1be47"],"after":["eda339a6-239b-497d-b8c5-ff7b5fd1be47"]}
+PASS  A1 desktop console/page errors :: {"errors":[]}
+PASS  B1 new task creates a row and the same row is restored after reload :: {"r0":1,"r1":2,"r2":2,"active0":"993f4353-1acd-4442-b89b-e3a676879999","active1":"e868bce3-620e-4198-a5b8-e7787fdbdefd","active2":"e868bce3-620e-4198-a5b8-e7787fdbdefd"}
+PASS  B2 new-task console/page errors :: {"errors":[]}
+PASS  C-390x844 narrow viewport: no horizontal overflow, composer in view, drawer opens/closes :: {"innerWidth":390,"scrollWidth":390,"composer":{"x":12,"y":678.5,"width":366,"height":77.5},"drawerOpen":"true","drawerClosed":"false","errors":[]}
+PASS  C-320x568 narrow viewport: no horizontal overflow, composer in view, drawer opens/closes :: {"innerWidth":320,"scrollWidth":320,"composer":{"x":12,"y":402.5,"width":296,"height":77.5},"drawerOpen":"true","drawerClosed":"false","errors":[]}
+PASS  E1 logs page real startup :: {"http":200,"title":"one agent · 日志台"}
+SUMMARY {"PASS":8}
+browser-rc=0
