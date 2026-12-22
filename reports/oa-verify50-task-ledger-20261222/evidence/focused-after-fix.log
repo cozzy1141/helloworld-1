@@ -1,0 +1,23 @@
+TAP version 13
+# Subtest: VERIFY50 task ledger: localStorage tasks load and survive a shell reload
+ok 1 - VERIFY50 task ledger: localStorage tasks load and survive a shell reload
+  ---
+  duration_ms: 2005.135623
+  type: 'test'
+  ...
+# Subtest: VERIFY50 task ledger: latest compaction summary is passed to TaskPanel
+ok 2 - VERIFY50 task ledger: latest compaction summary is passed to TaskPanel
+  ---
+  duration_ms: 820.824758
+  type: 'test'
+  ...
+1..2
+# tests 2
+# suites 0
+# pass 2
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 5119.667463
+focused-rc=0

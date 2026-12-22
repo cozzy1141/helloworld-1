@@ -1,0 +1,3 @@
+GET / -> 200
+GET /logs.html -> 200
+GET /api/logs/health -> 200
