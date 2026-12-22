@@ -80,6 +80,21 @@ func (l *Ledger) materializeQueueBindings(ctx context.Context, opts ReconcileOpt
 			continue
 		}
 		realDispatch := strings.TrimSpace(lane.DispatchID)
+		// A real queue row supersedes the derived snapshot even when it was
+		// materialized earlier in this pass (dispatch/legacy source) or when
+		// the lane's dispatch_id has not caught up yet. Check this before any
+		// early continue so stale lane-snapshot rows are always cleaned up.
+		hasReal, err := l.laneHasQueueRow(ctx, laneID)
+		if err != nil {
+			addErr("lookup lane queue %s: %v", laneID, err)
+			continue
+		}
+		if hasReal {
+			if _, derr := l.store.DeleteLaneSnapshots(ctx, laneID); derr != nil {
+				addErr("delete lane queue snapshot %s: %v", laneID, derr)
+			}
+			continue
+		}
 		d := realDispatch
 		if d == "" {
 			d = laneSnapshotDispatchID(laneID)
@@ -92,6 +107,12 @@ func (l *Ledger) materializeQueueBindings(ctx context.Context, opts ReconcileOpt
 				if rerr := l.refreshLaneSnapshot(ctx, lane, existing); rerr != nil {
 					addErr("refresh lane queue snapshot %s: %v", laneID, rerr)
 				}
+				continue
+			}
+			// A real row already exists under its dispatch identity; any old
+			// synthetic projection for the lane is stale.
+			if _, derr := l.store.DeleteLaneSnapshots(ctx, laneID); derr != nil {
+				addErr("delete lane queue snapshot %s: %v", laneID, derr)
 			}
 			continue
 		}
@@ -106,14 +127,6 @@ func (l *Ledger) materializeQueueBindings(ctx context.Context, opts ReconcileOpt
 				addErr("delete lane queue snapshot %s: %v", laneID, derr)
 				continue
 			}
-		}
-		exists, err := l.laneHasQueueRow(ctx, laneID)
-		if err != nil {
-			addErr("lookup lane queue %s: %v", laneID, err)
-			continue
-		}
-		if exists {
-			continue
 		}
 		ticketID := strings.TrimSpace(lane.TicketID)
 		if ticketID == "" {
@@ -162,13 +175,14 @@ func (l *Ledger) materializeQueueBindings(ctx context.Context, opts ReconcileOpt
 	return errs
 }
 
-// laneHasQueueRow reports whether lane_queue already has a row for the lane.
-// It prevents a second snapshot row when a lane later gains a real dispatch_id
-// or when a legacy/dispatch-ledger ticket already references the same lane.
+// laneHasQueueRow reports whether lane_queue already has a real (non-snapshot)
+// row for the lane. It prevents duplicate queue rows and lets materialization
+// delete stale synthetic projections once a real identity exists.
 func (l *Ledger) laneHasQueueRow(ctx context.Context, laneID string) (bool, error) {
 	var n int
 	if err := l.store.SQL().QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM lane_queue WHERE lane_id=?`, laneID).Scan(&n); err != nil {
+		`SELECT COUNT(*) FROM lane_queue WHERE lane_id=? AND instr(dispatch_id, ?) <> 1`,
+		laneID, bridgedb.LaneSnapshotDispatchPrefix).Scan(&n); err != nil {
 		return false, err
 	}
 	return n > 0, nil

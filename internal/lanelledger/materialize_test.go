@@ -264,3 +264,69 @@ func TestMaterializeLaneWithoutDispatchIDCreatesStableQueueRowsAndGrows(t *testi
 		t.Fatalf("unexpected queue identities: %v", seen)
 	}
 }
+
+func TestMaterializeCleansStaleLaneSnapshotWhenRealQueueRowExists(t *testing.T) {
+	cases := []struct {
+		name         string
+		laneID       string
+		dispatchID   string
+		registerReal bool
+	}{
+		{name: "with_dispatch_id", laneID: "lane-stale-dispatch-1", dispatchID: "disp-stale-real-1", registerReal: true},
+		{name: "without_dispatch_id", laneID: "lane-stale-lane-1", dispatchID: "disp-stale-real-2", registerReal: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			l, dir := testLedger(t)
+			ctx := context.Background()
+			now := time.Now()
+			opts := ReconcileOptions{
+				Now:            now,
+				TranscriptRoot: filepath.Join(dir, "transcripts"),
+				InboxRoot:      filepath.Join(dir, "inbox"),
+				LegacyQueueDB:  filepath.Join(dir, "missing-lane-queue.db"),
+				DispatchLedger: filepath.Join(dir, "missing-dispatches.jsonl"),
+				TasksPath:      filepath.Join(dir, "missing-tasks.jsonl"),
+				CodegDB:        filepath.Join(dir, "missing-codeg.db"),
+				SkipCodegSync:  true, SkipTaskSync: true,
+				DisableEvaluate: true, DisableSettle: true,
+				MaterializeQueueBindings: true,
+			}
+			if _, err := l.Register(ctx, RegisterInput{LaneID: tc.laneID, State: StateRunning}); err != nil {
+				t.Fatalf("register lane: %v", err)
+			}
+			if _, err := l.ReconcileLanes(ctx, opts); err != nil {
+				t.Fatalf("reconcile snapshot: %v", err)
+			}
+			if _, err := l.store.GetLaneTicket(ctx, "lane-snapshot:"+tc.laneID); err != nil {
+				t.Fatalf("expected initial snapshot row: %v", err)
+			}
+			if _, err := l.store.UpsertLaneTicket(ctx, bridgedb.LaneTicket{
+				TicketID: "ticket-" + tc.dispatchID, DispatchID: tc.dispatchID, LaneID: tc.laneID,
+				State: "dispatched", EnqueuedAt: now.UnixMilli(), UpdatedAt: now.UnixMilli(),
+			}); err != nil {
+				t.Fatalf("seed real queue row: %v", err)
+			}
+			if tc.registerReal {
+				if _, err := l.Register(ctx, RegisterInput{
+					LaneID: tc.laneID, DispatchID: tc.dispatchID, State: StateRunning,
+				}); err != nil {
+					t.Fatalf("register real dispatch: %v", err)
+				}
+			}
+			if _, err := l.ReconcileLanes(ctx, opts); err != nil {
+				t.Fatalf("reconcile with existing real row: %v", err)
+			}
+			if _, err := l.store.GetLaneTicket(ctx, "lane-snapshot:"+tc.laneID); err == nil {
+				t.Fatalf("stale lane snapshot survived existing real queue row")
+			}
+			got, err := l.store.GetLaneTicket(ctx, tc.dispatchID)
+			if err != nil {
+				t.Fatalf("real queue row missing: %v", err)
+			}
+			if got.LaneID != tc.laneID || got.DispatchID != tc.dispatchID {
+				t.Fatalf("unexpected real queue row: %+v", got)
+			}
+		})
+	}
+}
