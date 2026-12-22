@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -41,6 +42,27 @@ func MapWorkdir(workingDir string) (project string, folderID int, err error) {
 		return "", 0, fmt.Errorf("%w: %s", errUnknownWorkdir, d)
 	}
 	return m.Project, m.FolderID, nil
+}
+
+// WorkdirsForProject is the reverse of MapWorkdir for the single-project
+// rollout stage. It returns the exact allowlisted directories, never a prefix
+// guess, so a claim filter cannot silently include an unknown path.
+func WorkdirsForProject(project string) ([]string, error) {
+	p := strings.TrimSpace(project)
+	if p == "" {
+		return nil, fmt.Errorf("%w: empty project", errUnknownWorkdir)
+	}
+	var out []string
+	for dir, m := range workdirFolders {
+		if m.Project == p {
+			out = append(out, dir)
+		}
+	}
+	sort.Strings(out)
+	if len(out) == 0 {
+		return nil, fmt.Errorf("%w: project %s", errUnknownWorkdir, p)
+	}
+	return out, nil
 }
 
 // DefaultLockRoot is where the existing per-project dispatch-lock-<project>
