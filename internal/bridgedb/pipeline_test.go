@@ -356,8 +356,10 @@ func TestTrainChangesMigrationRepairsMissingV14Table(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, q := range []string{
+		`DROP TABLE gate_runs`,
+		`DROP TABLE branch_refs`,
 		`DROP TABLE train_changes`,
-		`DELETE FROM schema_migrations WHERE name='20261222072121_train_changes'`,
+		`DELETE FROM schema_migrations WHERE name IN ('20261222072121_train_changes','20261222080000_trunk_queue_gate')`,
 	} {
 		if _, err := raw.Exec(q); err != nil {
 			t.Fatalf("damage fixture %q: %v", q, err)
