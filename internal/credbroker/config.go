@@ -242,6 +242,17 @@ type Config struct {
 	// KeyFile is the path to the 32-byte master key (0600). Required when
 	// Keystore is on; there is no default and no plaintext fallback.
 	KeyFile string `json:"key_file,omitempty"`
+
+	// DirectFetch enables the GitHub App direct-fetch exchange on the data
+	// plane (POST /v1/capability/direct-fetch). Off by default: when false the
+	// route is not mounted and every git fetch continues through the legacy
+	// broker relay byte-for-byte. Requires the encrypted keystore and the
+	// dedicated entry git/bridge-cred-direct.
+	DirectFetch bool `json:"direct_fetch,omitempty"`
+	// DirectFetchAPIBase overrides the GitHub API base for the exchange. It is
+	// empty in production (https://api.github.com); only a loopback/private
+	// test fixture should set it.
+	DirectFetchAPIBase string `json:"direct_fetch_api_base,omitempty"`
 }
 
 // KeyRefs returns the distinct, trimmed keystore entry names this config
@@ -340,6 +351,18 @@ func (c *Config) Validate() error {
 		// a loose file, so the whole lane would remain backed by a staged static
 		// credential even though every capability is lease-bound.
 		return fmt.Errorf("cred-broker: capability_only requires keystore (GitHub entry must use key_ref)")
+	}
+	if c.DirectFetch && !c.Keystore {
+		// Direct fetch resolves the GitHub App private key from the encrypted
+		// keystore entry; without the keystore there is no key to sign with.
+		return fmt.Errorf("cred-broker: direct_fetch requires keystore")
+	}
+	if c.DirectFetchAPIBase != "" {
+		u, err := url.Parse(c.DirectFetchAPIBase)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" ||
+			u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			return fmt.Errorf("cred-broker: direct_fetch_api_base must be an http(s) URL without credentials, query or fragment")
+		}
 	}
 	for i, e := range c.Entries {
 		if strings.TrimSpace(e.Name) == "" {

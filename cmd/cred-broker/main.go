@@ -218,6 +218,16 @@ func main() {
 			source, source == "db" && !disableMirror, len(ks.List()))
 	}
 
+	if cfg.DirectFetch {
+		if err := srv.EnableDirectFetch(credbroker.DirectFetchConfig{
+			APIBaseURL: cfg.DirectFetchAPIBase,
+		}); err != nil {
+			log.Printf("cred-broker: direct-fetch plane: %v", err)
+			os.Exit(1)
+		}
+		log.Printf("cred-broker: direct-fetch exchange enabled (POST %s, entry=%s)", credbroker.DirectFetchPath, credbroker.DirectFetchEntry)
+	}
+
 	// Admin plane: unix socket only, 0600. Remove a stale socket first, but
 	// only if it is a socket (never clobber a regular file).
 	if fi, statErr := os.Lstat(cfg.AdminSocket); statErr == nil {
