@@ -91,6 +91,15 @@ func WithGatewayRetrySettings(raw []byte) ([]byte, bool) {
 // 值为 null 时根本不发 reasoning_effort 参数——两条路都永不发出 "none"。
 // 同理 samplingParams 里若有人写 reasoning_effort=none 一并删除（省略参数）。
 //
+// 2026-12-22 补 xhigh：控制面 models.json 给 reasoning 模型配了
+// thinkingLevelMap {"xhigh": "xhigh", "max": "max"}，pi-ai openai-completions
+// 在 thinkingLevel=xhigh 时把 map 值原样发成 reasoning_effort=xhigh，网关 400
+// invalid_request_error: level "xhigh" not supported, valid levels: none, low, high, max。
+// 下发前把所有 thinkingLevelMap 值（及 samplingParams 的 reasoning_effort/
+// reasoningEffort/reasoning.effort）里的 xhigh 改写成上游合法的 max：
+// pi 仍保留 xhigh 档位可选（settings/ACP 请求 xhigh 不降档），但线名只发 max。
+// 已是 max/其它合法值或 null 的不动。
+//
 // 2026-12-16 补缺档：只改已有 "none" 不够。pi 的 openai-responses / azure /
 // openrouter 等格式在 thinkingLevelMap 缺 off 键时用 `off ?? "none"` 自行合成
 // effort="none"（openai-completions 反而安全：off 非字符串即省略）。即 reasoning
@@ -130,28 +139,51 @@ func sanitizeNoneThinkingLevelMap(v any) bool {
 	case map[string]any:
 		if tlm, ok := node["thinkingLevelMap"].(map[string]any); ok {
 			for level, val := range tlm {
-				if s, ok := val.(string); ok && strings.EqualFold(strings.TrimSpace(s), "none") {
+				s, ok := val.(string)
+				if !ok {
+					continue
+				}
+				switch strings.ToLower(strings.TrimSpace(s)) {
+				case "none":
 					tlm[level] = nil
+					changed = true
+				case "xhigh":
+					tlm[level] = "max"
 					changed = true
 				}
 			}
 		}
 		for key, val := range node {
 			// samplingParams 的线名可写 reasoning_effort，也可写驼峰 reasoningEffort
-			//（部分格式在组装请求时把驼峰重映射成 reasoning_effort），两者为 none 都删。
+			//（部分格式在组装请求时把驼峰重映射成 reasoning_effort）：none 删键，
+			// xhigh 改写为上游合法的 max。
 			if key == "reasoning_effort" || key == "reasoningEffort" {
-				if s, ok := val.(string); ok && strings.EqualFold(strings.TrimSpace(s), "none") {
-					delete(node, key)
-					changed = true
-					continue
+				if s, ok := val.(string); ok {
+					switch strings.ToLower(strings.TrimSpace(s)) {
+					case "none":
+						delete(node, key)
+						changed = true
+						continue
+					case "xhigh":
+						node[key] = "max"
+						changed = true
+						continue
+					}
 				}
 			}
-			// openrouter 风格 samplingParams: {"reasoning": {"effort": "none"}} 同样删 effort。
+			// openrouter 风格 samplingParams: {"reasoning": {"effort": "none"}} 同样删 effort，
+			// xhigh 改写为 max。
 			if key == "reasoning" {
 				if rm, ok := val.(map[string]any); ok {
-					if s, ok := rm["effort"].(string); ok && strings.EqualFold(strings.TrimSpace(s), "none") {
-						delete(rm, "effort")
-						changed = true
+					if s, ok := rm["effort"].(string); ok {
+						switch strings.ToLower(strings.TrimSpace(s)) {
+						case "none":
+							delete(rm, "effort")
+							changed = true
+						case "xhigh":
+							rm["effort"] = "max"
+							changed = true
+						}
 					}
 				}
 			}
@@ -318,11 +350,12 @@ func buildPiFiles(lookup func(string) string, logf func(string, ...any)) (map[st
 		}
 		if name == "models.json" {
 			// thinkingLevelMap 里的 "none" 会被 pi 发成 reasoning_effort=none，
-			// 网关对 muse-ember 等模型直接 400（见 SanitizeNoneThinkingLevelMap）。
-			// 下发前钳制为 null（隐藏 off 档，pi 自动钳到 minimal 或省略参数），
-			// 控制面原文件保持不动，两边行为差异只在这一处且可重复计算、幂等。
+			// "xhigh" 会被发成 reasoning_effort=xhigh，网关均直接 400
+			//（见 SanitizeNoneThinkingLevelMap）。下发前 none->null、xhigh->max、
+			// 缺 off 补 null；控制面原文件保持不动，两边行为差异只在这一处且
+			// 可重复计算、幂等。
 			if patched, ok := SanitizeNoneThinkingLevelMap(data); ok {
-				logf("AUTH-PUSH-MODELS-NONE-CLAMP thinkingLevelMap none->null/缺off补null（防 reasoning_effort=none 被网关 400）")
+				logf("AUTH-PUSH-MODELS-NONE-CLAMP thinkingLevelMap none->null/xhigh->max/缺off补null（防 reasoning_effort=none|xhigh 被网关 400）")
 				data = patched
 			}
 		}
