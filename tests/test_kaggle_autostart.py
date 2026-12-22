@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -233,6 +235,46 @@ def test_process_matcher_handles_module_and_script_forms_only_run():
     assert not ka.is_controller_cmdline(["python3", "/x/harness/kaggle_autostart.py"])
     assert not ka.is_controller_cmdline(["grep", "kaggle-lease", "run"])
     assert not ka.is_controller_cmdline(["bash", "harness/keepalive.sh"])
+
+
+def test_pid_alive_treats_unreaped_child_as_dead():
+    """zombie 不是存活：否则回收路径会假报 terminate_failed。"""
+    child = subprocess.Popen([sys.executable, "-c", "raise SystemExit(0)"])
+    try:
+        deadline = time.time() + 5
+        state = ""
+        while time.time() < deadline:
+            try:
+                raw = Path(f"/proc/{child.pid}/stat").read_text()
+                state = raw.rsplit(")", 1)[1].split()[0]
+            except (OSError, IndexError):
+                state = ""
+            if state == "Z":
+                break
+            time.sleep(0.01)
+        assert state == "Z", "child did not reach zombie state"
+        assert ka._pid_alive(child.pid) is False
+        assert ka._pid_alive(os.getpid()) is True
+    finally:
+        child.wait()
+
+
+def test_terminate_pid_succeeds_when_child_exits_on_sigterm():
+    """真实子进程收到 SIGTERM 退出后应返回 True（不是 terminate_failed）。"""
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import signal,sys,time; "
+            "signal.signal(signal.SIGTERM, lambda *a: sys.exit(0)); "
+            "time.sleep(60)",
+        ]
+    )
+    try:
+        assert ka._terminate_pid(child.pid, grace_s=0.5) is True
+    finally:
+        child.kill()
+        child.wait()
 
 
 def test_stagger_defaults_not_regressed_for_single_account_five_slots():
