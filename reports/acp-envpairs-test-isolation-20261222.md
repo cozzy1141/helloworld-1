@@ -106,6 +106,7 @@ FAIL
 ## 新问题
 
 - 无新增产品问题。
+- 推送期 broker 瞬时失败：`HTTP 502`、两次 `HTTP 524/520`（`send-pack: unexpected disconnect`）；失败尝试未写入，等待重试 3 次后成功（`PUSH_3_RC=0`，`abd1745..1cb86fd`）。未记录/复制任何凭据值。
 - 观察到 `/work/bridge` 共享 checkout 被并发 lane 写入未跟踪文件（含 `internal/dash/readside_registry_empty_test.go`）；本 lane 未触碰、未提交，已在隔离 worktree 完成全部验证。
 - 观察到任务编号 `7818` 无法从环境/仓库解析到具体分支；已按上文范围核对，不冒充已知。
 
