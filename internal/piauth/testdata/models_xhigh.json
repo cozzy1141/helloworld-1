@@ -1,0 +1,59 @@
+{
+  "providers": {
+    "gptload": {
+      "baseUrl": "https://example.invalid/v1",
+      "api": "openai-completions",
+      "apiKey": "k",
+      "name": "GPT-Load",
+      "models": [
+        {
+          "id": "deepseek-v4.1-flash",
+          "name": "deepseek-v4.1-flash",
+          "reasoning": true,
+          "thinkingLevelMap": {
+            "max": "max",
+            "off": null,
+            "xhigh": "xhigh"
+          },
+          "samplingParams": {
+            "reasoning_effort": "xhigh",
+            "reasoningEffort": " XHIGH ",
+            "reasoning": {
+              "effort": "xhigh"
+            },
+            "temperature": 0.5
+          }
+        },
+        {
+          "id": "muse-ember-1.1-free",
+          "name": "muse-ember-1.1-free",
+          "reasoning": true,
+          "thinkingLevelMap": {
+            "max": "max",
+            "off": null,
+            "xhigh": "xhigh"
+          }
+        },
+        {
+          "id": "hy-4-flash",
+          "name": "hy-4-flash",
+          "reasoning": false,
+          "thinkingLevelMap": {
+            "max": null,
+            "off": null,
+            "xhigh": null
+          }
+        }
+      ],
+      "modelOverrides": {
+        "deepseek-v4.1-flash": {
+          "thinkingLevelMap": {
+            "max": "max",
+            "off": null,
+            "xhigh": "xhigh"
+          }
+        }
+      }
+    }
+  }
+}

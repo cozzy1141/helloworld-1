@@ -479,6 +479,142 @@ func TestSyncSanitizesNoneThinkingLevelMap(t *testing.T) {
 	}
 }
 
+// 2026-12-22：thinkingLevelMap.xhigh="xhigh" 会被 pi-ai openai-completions
+// 原样发成 reasoning_effort=xhigh；上游网关 400（valid levels: none, low, high, max）。
+// 夹具先复现 xhigh 形态，下发前必须把映射值 xhigh 改成上游合法的 max，同时保留
+// xhigh 档位本身可选（settings/ACP 仍可请求 xhigh，线名变为 max）。
+func TestSanitizeXhighThinkingLevelMap(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("testdata", "models_xhigh.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"xhigh": "xhigh"`) {
+		t.Fatal("夹具应包含 xhigh->xhigh 形态")
+	}
+	got, ok := SanitizeNoneThinkingLevelMap(raw)
+	if !ok {
+		t.Fatal("含 thinkingLevelMap xhigh->xhigh 时应补丁")
+	}
+	if strings.Contains(string(got), `"xhigh": "xhigh"`) {
+		t.Fatalf("补丁后仍含 xhigh->xhigh: %s", got)
+	}
+	var doc struct {
+		Providers map[string]struct {
+			Models []struct {
+				ID               string             `json:"id"`
+				Reasoning        bool               `json:"reasoning"`
+				ThinkingLevelMap map[string]*string `json:"thinkingLevelMap"`
+				SamplingParams   map[string]any     `json:"samplingParams"`
+			} `json:"models"`
+			ModelOverrides map[string]struct {
+				ThinkingLevelMap map[string]*string `json:"thinkingLevelMap"`
+			} `json:"modelOverrides"`
+		} `json:"providers"`
+	}
+	if err := json.Unmarshal(got, &doc); err != nil {
+		t.Fatalf("补丁后不是合法 JSON: %v\n%s", err, got)
+	}
+	p := doc.Providers["gptload"]
+	for _, m := range p.Models {
+		x := m.ThinkingLevelMap["xhigh"]
+		if !m.Reasoning {
+			if x != nil {
+				t.Fatalf("非 reasoning 模型 %s 的 xhigh 应保持 null: %v", m.ID, x)
+			}
+			continue
+		}
+		if x == nil || *x != "max" {
+			t.Fatalf("模型 %s xhigh 应映射为 max: %v", m.ID, x)
+		}
+		if v := m.ThinkingLevelMap["max"]; v == nil || *v != "max" {
+			t.Fatalf("模型 %s max 映射被改动: %v", m.ID, v)
+		}
+		if v, present := m.ThinkingLevelMap["off"]; !present || v != nil {
+			t.Fatalf("模型 %s off 应保持 null: present=%v v=%v", m.ID, present, v)
+		}
+		if m.ID == "deepseek-v4.1-flash" {
+			for _, key := range []string{"reasoning_effort", "reasoningEffort"} {
+				if v, ok := m.SamplingParams[key].(string); !ok || v != "max" {
+					t.Fatalf("samplingParams.%s 应改写为 max: %v", key, m.SamplingParams[key])
+				}
+			}
+			if rm, ok := m.SamplingParams["reasoning"].(map[string]any); ok {
+				if v, ok := rm["effort"].(string); !ok || v != "max" {
+					t.Fatalf("samplingParams.reasoning.effort 应改写为 max: %v", rm)
+				}
+			}
+			if m.SamplingParams["temperature"] != 0.5 {
+				t.Fatalf("无关 samplingParams 被误伤: %v", m.SamplingParams)
+			}
+		}
+	}
+	if ov := p.ModelOverrides["deepseek-v4.1-flash"].ThinkingLevelMap["xhigh"]; ov == nil || *ov != "max" {
+		t.Fatalf("modelOverrides xhigh 应映射为 max: %v", ov)
+	}
+	again, ok := SanitizeNoneThinkingLevelMap(got)
+	if ok || string(again) != string(got) {
+		t.Fatalf("幂等失败: ok=%v\n%s", ok, again)
+	}
+	clean := []byte(`{"providers":{"gptload":{"models":[{"id":"m","reasoning":true,"thinkingLevelMap":{"off":null,"xhigh":"max","max":"max"}}]}}}`)
+	if out, ok := SanitizeNoneThinkingLevelMap(clean); ok || string(out) != string(clean) {
+		t.Fatalf("xhigh 已为 max 时不应改: ok=%v %s", ok, out)
+	}
+}
+
+// Sync 推到租约的 models.json 必须已把 xhigh 映射钳成 max，且重复 Sync 不重推。
+func TestSyncSanitizesXhighThinkingLevelMap(t *testing.T) {
+	c, root, agentDir := testEnv(t)
+	ctx := context.Background()
+	remoteDir := filepath.Join(root, ".pi", "agent")
+	fixture, err := os.ReadFile(filepath.Join("testdata", "models_xhigh.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agentDir, "models.json"), fixture, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var logs []string
+	logf := func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+	Sync(ctx, c, remoteDir, logf)
+	got, err := c.GetFile(ctx, remoteDir+"/models.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(got), `"xhigh": "xhigh"`) {
+		t.Fatalf("远端 models.json 仍含 xhigh->xhigh: %s", got)
+	}
+	var doc struct {
+		Providers map[string]struct {
+			Models []struct {
+				ID               string             `json:"id"`
+				ThinkingLevelMap map[string]*string `json:"thinkingLevelMap"`
+			} `json:"models"`
+		} `json:"providers"`
+	}
+	if err := json.Unmarshal(got, &doc); err != nil {
+		t.Fatalf("远端 models.json 不是合法 JSON: %v", err)
+	}
+	for _, m := range doc.Providers["gptload"].Models {
+		if m.ID == "hy-4-flash" {
+			continue
+		}
+		if v := m.ThinkingLevelMap["xhigh"]; v == nil || *v != "max" {
+			t.Fatalf("远端模型 %s xhigh 应为 max: %v", m.ID, v)
+		}
+	}
+	before := len(logs)
+	Sync(ctx, c, remoteDir, logf)
+	got2, err := c.GetFile(ctx, remoteDir+"/models.json")
+	if err != nil || string(got2) != string(got) {
+		t.Fatalf("重复 Sync 改动了内容: %q %v", got2, err)
+	}
+	for _, l := range logs[before:] {
+		if strings.Contains(l, "AUTH-PUSH models.json") {
+			t.Fatalf("内容一致时不应重复推送: %v", logs[before:])
+		}
+	}
+}
+
 // L4：Sync 推给租约的 settings.json 自带 retry 预算，且重复 Sync 不会叠加。
 func TestSyncInjectsGatewayRetry(t *testing.T) {
 	c, root, _ := testEnv(t)
