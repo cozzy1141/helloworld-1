@@ -139,6 +139,45 @@ func TestInterruptS2ReconcileRequeueSpawnCancelledOnce(t *testing.T) {
 	}
 }
 
+func TestInterruptS2SpawnCancelledRequeueKillSwitch(t *testing.T) {
+	t.Setenv("BRIDGE_SPAWN_CANCELLED_REQUEUE", "off")
+	l, dir := testLedger(t)
+	ctx := t.Context()
+	now := time.Now()
+	if err := os.MkdirAll(filepath.Join(dir, "transcripts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := now.Add(-30 * time.Minute)
+	if _, err := l.Register(ctx, RegisterInput{
+		LaneID: "lane-kill-switch", State: StateAbandoned,
+		LastError: "cancelled: dispatch_repo_probe_failed (repo probe failed; no external id)",
+		Folder:    "/work/project", CreatedAt: old.UnixMilli(), DispatchedAt: old.UnixMilli(),
+		UpdatedAt: old.UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := l.ReconcileLanes(ctx, ReconcileOptions{
+		Now: now, TranscriptRoot: filepath.Join(dir, "transcripts"), InboxRoot: filepath.Join(dir, "inbox"),
+		SpawnAfter: 10 * time.Minute, StallAfter: 10 * time.Minute, ZombieAfter: 90 * time.Minute,
+		SkipQueueSync: true, SkipDispatchSync: true, SkipTaskSync: true, SkipCodegSync: true,
+		DisableSettle: true, DisableEvaluate: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Errors) != 0 {
+		t.Fatalf("reconcile errors: %v", res.Errors)
+	}
+	row := reconcileRowByLane(res.Rows, "lane-kill-switch")
+	if row.Class != "spawn_no_ext" || row.Requeued {
+		t.Fatalf("kill-switch row=%+v want spawn_no_ext requeued=false", row)
+	}
+	var total int
+	if err := l.store.SQL().QueryRowContext(ctx, `SELECT count(*) FROM lane_queue WHERE lane_id=?`, "lane-kill-switch").Scan(&total); err != nil || total != 0 {
+		t.Fatalf("kill-switch lane_queue count=%d err=%v want 0", total, err)
+	}
+}
+
 func reconcileRowByLane(rows []ReconcileRow, laneID string) ReconcileRow {
 	for _, r := range rows {
 		if r.LaneID == laneID {

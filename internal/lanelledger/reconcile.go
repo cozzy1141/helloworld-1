@@ -773,7 +773,7 @@ func spawnCancellationSummary(l Lane) string {
 	}, " "))
 	needles := []string{
 		"dispatch_repo_probe_failed", "repo_probe_failed", "repo probe failed",
-		"spawn_cancelled", "spawn cancelled", "spawn_no_ext", "spawn failed",
+		"spawn_cancelled", "spawn cancelled", "spawn_no_ext",
 		"cancelled before spawn", "cancel before spawn", "spawn 取消", "spawn取消",
 		"派发 capability 仓库探测失败",
 	}
@@ -785,11 +785,25 @@ func spawnCancellationSummary(l Lane) string {
 	return ""
 }
 
+// spawnCancelledRequeueDisabled is the real-open escape hatch: setting
+// BRIDGE_SPAWN_CANCELLED_REQUEUE=off|0|false keeps cancelled spawns terminal.
+func spawnCancelledRequeueDisabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("BRIDGE_SPAWN_CANCELLED_REQUEUE"))) {
+	case "off", "0", "false", "no":
+		return true
+	default:
+		return false
+	}
+}
+
 // requeueSpawnCancelled re-dispatches a terminal cancelled spawn exactly once.
 // The deterministic dispatch_id makes the enqueue idempotent across crashes,
 // and the lane evidence marker prevents a still-terminal old lane from being
 // requeued again after the downstream dispatcher consumes the ticket.
 func (l *Ledger) requeueSpawnCancelled(ctx context.Context, lane Lane, reason string, nowMS int64) (bool, error) {
+	if spawnCancelledRequeueDisabled() {
+		return false, nil
+	}
 	if evidenceString(lane.Evidence, "spawn_cancelled_requeue") != "" {
 		return false, nil
 	}
