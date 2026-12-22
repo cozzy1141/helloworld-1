@@ -312,16 +312,38 @@ type AggregateRow struct {
 	FailureClasses  map[string]int `json:"failure_classes,omitempty"`
 }
 
+// DispositionLatency summarizes how long interrupted lanes waited for a
+// persisted stopped-SLA disposition. Non-stopped interruption classes have no
+// disposition timestamp and contribute a zero latency to the count.
+type DispositionLatency struct {
+	Count int   `json:"count"`
+	P50   int64 `json:"p50"`
+	P95   int64 `json:"p95"`
+	Max   int64 `json:"max"`
+}
+
+// InterruptReconciliation is the dash read-model section derived from the same
+// reconciled lane evidence as lane-ledger reconcile-lanes.
+type InterruptReconciliation struct {
+	Candidates           int                `json:"candidates"`
+	Live                 int                `json:"live"`
+	Interrupted          int                `json:"interrupted"`
+	InterruptRate        float64            `json:"interrupt_rate"`
+	DispositionLatencyMS DispositionLatency `json:"disposition_latency_ms"`
+	Reconciled           bool               `json:"reconciled"`
+}
+
 // Snapshot is the keeper/API/dash read model.
 type Snapshot struct {
-	GeneratedAt int64          `json:"generated_at"`
-	Path        string         `json:"path,omitempty"`
-	Lanes       []Lane         `json:"lanes"`
-	Evaluations []Evaluation   `json:"evaluations"`
-	ByModel     []AggregateRow `json:"by_model"`
-	ByTaskClass []AggregateRow `json:"by_task_class"`
-	Counts      map[string]int `json:"counts"`
-	Empty       bool           `json:"empty,omitempty"`
+	GeneratedAt             int64                   `json:"generated_at"`
+	Path                    string                  `json:"path,omitempty"`
+	Lanes                   []Lane                  `json:"lanes"`
+	Evaluations             []Evaluation            `json:"evaluations"`
+	ByModel                 []AggregateRow          `json:"by_model"`
+	ByTaskClass             []AggregateRow          `json:"by_task_class"`
+	Counts                  map[string]int          `json:"counts"`
+	InterruptReconciliation InterruptReconciliation `json:"interrupt_reconciliation"`
+	Empty                   bool                    `json:"empty,omitempty"`
 }
 
 // DefaultStallAfter is the quiet period after which a running lane is marked

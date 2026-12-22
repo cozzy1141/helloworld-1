@@ -139,6 +139,17 @@ func mergeStrings(dst *string, vals ...string) {
 	}
 }
 
+func cloneMap(m map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
 func mergeMap(dst map[string]any, src map[string]any) map[string]any {
 	if len(src) == 0 {
 		return dst
@@ -666,6 +677,8 @@ func (l *Ledger) touchLane(ctx context.Context, laneID string, fn func(*Lane) er
 			return ErrNotFound
 		}
 		before := x
+		before.Metadata = cloneMap(x.Metadata)
+		before.Evidence = cloneMap(x.Evidence)
 		if err := fn(&x); err != nil {
 			return err
 		}
