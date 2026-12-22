@@ -1,6 +1,7 @@
 package bridgedb
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -97,6 +98,63 @@ func TestSchemaManifestRegistersV14Layer(t *testing.T) {
 	}
 	if len(trainChanges.Indexes) == 0 {
 		t.Fatalf("train_changes layer=%+v has no verification indexes", trainChanges)
+	}
+}
+
+// TestSchemaManifestMatchesFreshExecutorLedger verifies the derived manifest
+// against the ledger the real executor writes on a fresh database. Every
+// compatibility version and identity in the manifest must be exactly what
+// Open/migrate records in schema_migrations, otherwise script assertions
+// derived from the manifest would describe a shape the executor never applies.
+func TestSchemaManifestMatchesFreshExecutorLedger(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, Options{
+		Path:       filepath.Join(t.TempDir(), "manifest-ledger.db"),
+		Role:       "manifest-ledger-test",
+		NoRegister: true,
+	})
+	if err != nil {
+		t.Fatalf("open fresh db: %v", err)
+	}
+	applied, err := st.AppliedMigrations(ctx)
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("read applied migrations: %v", err)
+	}
+	_ = st.Close()
+
+	manifest := SchemaManifestSnapshot()
+	if manifest.CurrentVersion != CurrentSchemaVersion {
+		t.Fatalf("manifest current=%d, CurrentSchemaVersion=%d", manifest.CurrentVersion, CurrentSchemaVersion)
+	}
+	if len(applied) != len(manifest.Migrations) {
+		t.Fatalf("executor applied %d migrations, manifest has %d", len(applied), len(manifest.Migrations))
+	}
+	byVersion := map[int]SchemaMigrationInfo{}
+	for _, m := range manifest.Migrations {
+		if _, dup := byVersion[m.Version]; dup {
+			t.Fatalf("manifest has duplicate version %d", m.Version)
+		}
+		byVersion[m.Version] = m
+	}
+	for _, row := range applied {
+		m, ok := byVersion[int(row.Version)]
+		if !ok {
+			t.Errorf("executor ledger version %d (%s) is absent from manifest", row.Version, row.ID)
+			continue
+		}
+		if m.Legacy {
+			wantID := LegacyMigrationID(int(row.Version))
+			if row.ID != wantID || row.Name != m.Name {
+				t.Errorf("legacy version %d ledger=(id=%s name=%s) manifest=(id=%s name=%s)",
+					row.Version, row.ID, row.Name, wantID, m.Name)
+			}
+			continue
+		}
+		if row.ID != m.Identity || row.Name != m.Identity {
+			t.Errorf("timestamp version %d ledger=(id=%s name=%s) manifest identity=%s",
+				row.Version, row.ID, row.Name, m.Identity)
+		}
 	}
 }
 
