@@ -23,13 +23,16 @@ import (
 const usage = `bridge-schema - timestamp migration generator and empty-DB replay
 
 usage:
-  bridge-schema gen    --slug <slug> [--sql <sql>|--sql-file <path>] [--out <file>] [--scan-dir <dir>] [--now <RFC3339>] [--json]
-  bridge-schema replay --db <file> [--runs N] [--json]
+  bridge-schema gen      --slug <slug> [--sql <sql>|--sql-file <path>] [--out <file>] [--scan-dir <dir>] [--now <RFC3339>] [--json]
+  bridge-schema replay   --db <file> [--runs N] [--json]
+  bridge-schema manifest [--json]
 
 gen writes a Go file in package bridgedb that registers a new timestamp
 migration through init(), so no human picks a version number.
 replay opens an empty/existing DB through bridgedb.Open (all migrations), then
 re-runs to prove idempotency.
+manifest prints the single schema registry projection (derived versions plus
+per-identity table/index requirements) used by derived acceptance assertions.
 `
 
 func main() {
@@ -49,6 +52,8 @@ func run(args []string) error {
 		return cmdGen(args[1:])
 	case "replay":
 		return cmdReplay(args[1:])
+	case "manifest":
+		return cmdManifest(args[1:])
 	case "help", "-h", "--help":
 		fmt.Print(usage)
 		return nil
@@ -233,6 +238,18 @@ func cmdReplay(args []string) error {
 		}
 	}
 	return nil
+}
+
+func cmdManifest(args []string) error {
+	fs := flag.NewFlagSet("manifest", flag.ContinueOnError)
+	_ = fs.Bool("json", true, "print JSON manifest (always JSON)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("manifest: unexpected arguments %v", fs.Args())
+	}
+	return json.NewEncoder(os.Stdout).Encode(bridgedb.SchemaManifestSnapshot())
 }
 
 func replayOnce(ctx context.Context, path string) (int, bridgedb.Health, error) {
