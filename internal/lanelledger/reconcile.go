@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/stickland1101/bridge/internal/bridgedb"
 	"github.com/stickland1101/bridge/internal/dispatch"
 	"github.com/stickland1101/bridge/internal/lanequeue"
 	"github.com/stickland1101/bridge/internal/tasklog"
@@ -27,6 +28,7 @@ const (
 	DefaultMergeP0After      = 6 * time.Hour
 	DefaultGitCacheTTL       = 5 * time.Minute
 	DefaultTailBytes         = lanequeue.DefaultSettleTailBytes
+	DefaultOversizeBytes     = int64(10 * 1024 * 1024)
 )
 
 // ReconcileOptions controls one single-writer reconciliation pass. Zero
@@ -40,14 +42,15 @@ type ReconcileOptions struct {
 	TasksPath      string
 	CodegDB        string
 
-	StallAfter   time.Duration
-	ZombieAfter  time.Duration
-	SpawnAfter   time.Duration
-	MergeAfter   time.Duration
-	MergeP0After time.Duration
-	GitCacheTTL  time.Duration
-	GitTimeout   time.Duration
-	GitCachePath string
+	StallAfter    time.Duration
+	ZombieAfter   time.Duration
+	SpawnAfter    time.Duration
+	OversizeBytes int64
+	MergeAfter    time.Duration
+	MergeP0After  time.Duration
+	GitCacheTTL   time.Duration
+	GitTimeout    time.Duration
+	GitCachePath  string
 
 	VerifyRemote     bool
 	DisableSettle    bool
@@ -110,6 +113,9 @@ type ReconcileRow struct {
 	RemoteHead      string         `json:"remote_head,omitempty"`
 	RemoteCheckedAt int64          `json:"remote_checked_at,omitempty"`
 	RemoteFresh     bool           `json:"remote_fresh"`
+	Disposition     string         `json:"disposition,omitempty"`
+	DispositionAtMS int64          `json:"disposition_at_ms,omitempty"`
+	Requeued        bool           `json:"requeued,omitempty"`
 	Rating          RatingMaterial `json:"rating"`
 }
 
@@ -153,6 +159,9 @@ func (o *ReconcileOptions) normalize() {
 	}
 	if o.SpawnAfter <= 0 {
 		o.SpawnAfter = DefaultSpawnAfter
+	}
+	if o.OversizeBytes <= 0 {
+		o.OversizeBytes = DefaultOversizeBytes
 	}
 	if o.MergeAfter <= 0 {
 		o.MergeAfter = DefaultMergeOverdueAfter
@@ -530,13 +539,32 @@ func (l *Ledger) reconcileLane(ctx context.Context, lane Lane, index map[string]
 			})
 		}
 	}
-	if failure != "" && failure != lane.FailureClass {
-		if _, err := l.touchLane(ctx, lane.LaneID, func(x *Lane) error {
+	if _, err := l.touchLane(ctx, lane.LaneID, func(x *Lane) error {
+		if failure != "" && failure != lane.FailureClass {
 			x.FailureClass = failure
 			x.LastError = truncate(reason, 1000)
-			return nil
-		}); err != nil {
-			res.Errors = append(res.Errors, "lane "+lane.LaneID+" failure class: "+err.Error())
+		}
+		x.Evidence = mergeMap(x.Evidence, map[string]any{
+			"reconcile_class": class, "reconcile_reason": reason, "reconcile_at_ms": nowMS,
+		})
+		return nil
+	}); err != nil {
+		res.Errors = append(res.Errors, "lane "+lane.LaneID+" reconcile evidence: "+err.Error())
+	}
+	if action := dispositionForClass(class); action != "" {
+		action, at, derr := l.persistDisposition(ctx, lane, class, action, nowMS)
+		if derr != nil {
+			res.Errors = append(res.Errors, "lane "+lane.LaneID+" disposition: "+derr.Error())
+		} else {
+			row.Disposition, row.DispositionAtMS = action, at
+		}
+	}
+	if class == "spawn_no_ext" {
+		requeued, qerr := l.requeueSpawnNoExt(ctx, lane, reason, nowMS)
+		if qerr != nil {
+			res.Errors = append(res.Errors, "lane "+lane.LaneID+" requeue: "+qerr.Error())
+		} else {
+			row.Requeued = requeued
 		}
 	}
 	if class == "live" && isTerminalLaneState(lane.State) {
@@ -560,21 +588,37 @@ func classifyLaneWithPrev(l Lane, tail lanequeue.TailEvidence, tailOK, hasTransc
 	if age < 0 {
 		age = 0
 	}
+	oversize := opts.OversizeBytes
+	if oversize <= 0 {
+		oversize = DefaultOversizeBytes
+	}
+	if !terminal && size >= oversize {
+		return "oversize", fmt.Sprintf("transcript bytes %d >= %d", size, oversize), "", "oversize"
+	}
 	if size > prevBytes && size > 0 {
 		return "live", fmt.Sprintf("transcript bytes %d->%d (growth overrides DB status)", prevBytes, size), StateRunning, ""
 	}
+	if !terminal && leaseMigrationTerminal(l) {
+		return "lease_migration_terminal", fmt.Sprintf("terminal lease migration: %s", firstNonEmpty(l.LastError, l.FailureClass)), "", "lease_migration_terminal"
+	}
 	if !terminal && !hasTranscript && strings.TrimSpace(l.ExternalID) == "" && size == 0 &&
 		(state == StateQueued || state == StateDispatching) && age >= opts.SpawnAfter.Milliseconds() {
-		return "no_external", fmt.Sprintf("no external id/transcript after %s", opts.SpawnAfter), StateAbandoned, "no_external"
+		return "spawn_no_ext", fmt.Sprintf("no external id/transcript after %s", opts.SpawnAfter), "", "spawn_no_ext"
+	}
+	if tailOK && tail.GatewayInterrupted && !terminal {
+		return "gateway_504_429", fmt.Sprintf("upstream gateway interruption stop=%q error=%q status=%d", tail.StopReason, tail.StopError, tail.StopStatus), "", "gateway_504_429"
+	}
+	if tailOK && tail.RepeatedToolCalls >= 3 && !terminal {
+		return "repetition", fmt.Sprintf("repeated identical tool call %d times (%s)", tail.RepeatedToolCalls, truncate(tail.RepeatedTool, 160)), StateStalled, "repetition"
 	}
 	if tailOK && tail.Silent && !terminal {
 		return "silent_length", fmt.Sprintf("turn_end stop=%q tool=%t text_after_tool=%d", tail.StopReason, tail.HasTool, tail.TextAfterTool), StateStalled, "silent_length"
 	}
 	if !terminal && stopped >= opts.ZombieAfter.Milliseconds() {
-		return "zombie", fmt.Sprintf("no transcript/heartbeat for %s (zombie>=%s)", time.Duration(stopped)*time.Millisecond, opts.ZombieAfter), StateStalled, "zombie"
+		return "stall_zombie", fmt.Sprintf("stall_zombie: no transcript/heartbeat for %s (zombie>=%s)", time.Duration(stopped)*time.Millisecond, opts.ZombieAfter), StateStalled, "stall_zombie"
 	}
 	if !terminal && stopped >= opts.StallAfter.Milliseconds() {
-		return "stalled", fmt.Sprintf("no transcript/heartbeat for %s (stalled>=%s)", time.Duration(stopped)*time.Millisecond, opts.StallAfter), StateStalled, "stalled"
+		return "stall_zombie", fmt.Sprintf("stall_zombie: no transcript/heartbeat for %s (stalled>=%s)", time.Duration(stopped)*time.Millisecond, opts.StallAfter), StateStalled, "stall_zombie"
 	}
 	if (state == StateSettled || state == StateMerged) && l.SettledAt > 0 && !isDeliveredState(state) {
 		over := nowMS - l.SettledAt
@@ -589,6 +633,107 @@ func classifyLaneWithPrev(l Lane, tail lanequeue.TailEvidence, tailOK, hasTransc
 		return "terminal", "terminal state", "", ""
 	}
 	return "unknown", "no decisive evidence", "", ""
+}
+
+func leaseMigrationTerminal(l Lane) bool {
+	if normalizeFailureClass(l.FailureClass) == "migration_exhausted" {
+		return true
+	}
+	text := strings.ToLower(l.FailureClass + " " + l.LastError)
+	if v, ok := l.Evidence["blocked_summary"].(string); ok {
+		text += " " + strings.ToLower(v)
+	}
+	return strings.Contains(text, "migration_exhausted") ||
+		strings.Contains(text, "migrate-exhausted") ||
+		strings.Contains(text, "no alternative lease")
+}
+
+// dispositionForClass maps the three stopped classes to the frozen SLA
+// dispositions. Only stopped lanes carry a disposition; other interruption
+// classes are terminals/transients with their own recovery path.
+func dispositionForClass(class string) string {
+	switch class {
+	case "silent_length":
+		return "resume"
+	case "repetition":
+		return "split_race"
+	case "stall_zombie":
+		return "abandon"
+	}
+	return ""
+}
+
+func evidenceInt64(m map[string]any, key string) int64 {
+	if m == nil {
+		return 0
+	}
+	switch v := m[key].(type) {
+	case int64:
+		return v
+	case int:
+		return int64(v)
+	case float64:
+		return int64(v)
+	case json.Number:
+		n, _ := v.Int64()
+		return n
+	}
+	return 0
+}
+
+func (l *Ledger) persistDisposition(ctx context.Context, lane Lane, class, action string, nowMS int64) (string, int64, error) {
+	if existing, _ := lane.Evidence["disposition"].(string); existing == action {
+		if at := evidenceInt64(lane.Evidence, "disposition_at_ms"); at > 0 {
+			return action, at, nil
+		}
+	}
+	if _, err := l.touchLane(ctx, lane.LaneID, func(x *Lane) error {
+		x.Evidence = mergeMap(x.Evidence, map[string]any{
+			"disposition": action, "disposition_at_ms": nowMS,
+			"disposition_class": class,
+		})
+		return nil
+	}); err != nil {
+		return "", 0, err
+	}
+	_, err := l.AppendLaneEvent(ctx, LaneEvent{
+		LaneID: lane.LaneID, Kind: "disposition", FromState: lane.State, ToState: lane.State,
+		Source: "reconciler", ExternalID: lane.ExternalID,
+		Reason: "stopped class " + class + " -> " + action,
+		Payload: map[string]any{
+			"action": action, "disposition": action, "class": class,
+			"disposition_at_ms": nowMS,
+		},
+		CreatedAt: nowMS,
+	})
+	if err != nil {
+		return "", 0, err
+	}
+	return action, nowMS, nil
+}
+
+func (l *Ledger) requeueSpawnNoExt(ctx context.Context, lane Lane, reason string, nowMS int64) (bool, error) {
+	var queued int
+	if err := l.store.SQL().QueryRowContext(ctx,
+		`SELECT count(*) FROM lane_queue WHERE lane_id=? AND state='queued'`, lane.LaneID).Scan(&queued); err != nil {
+		return false, err
+	}
+	if queued > 0 {
+		return false, nil
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"reason": "spawn_no_ext", "class": "spawn_no_ext", "detail": reason,
+		"lane_id": lane.LaneID,
+	})
+	_, _, err := l.store.EnqueueLane(ctx, bridgedb.LaneEnqueueInput{
+		DispatchID: fmt.Sprintf("spawn-requeue:%s:%d", lane.LaneID, nowMS),
+		LaneID:     lane.LaneID, AgentType: "lane", WorkingDir: lane.Folder,
+		PayloadJSON: string(payload), MaxAttempts: 5,
+	})
+	if err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func isTerminalLaneState(s string) bool {
@@ -616,12 +761,14 @@ func deriveCountsFromRows(rows []ReconcileRow) map[string]int {
 		case "live":
 			c["running_live"]++
 			c["candidate_strict_growth"]++
-		case "stalled", "zombie", "silent_length":
+		case "stall_zombie", "stalled", "zombie", "silent_length", "repetition":
 			c["abnormal"]++
 			c["stopped"]++
-		case "no_external":
+		case "spawn_no_ext", "no_external":
 			c["abnormal"]++
 			c["no_external"]++
+		case "lease_migration_terminal", "gateway_504_429", "oversize":
+			c["abnormal"]++
 		case "merge_overdue":
 			c["overdue"]++
 		case "merge_overdue_p0":

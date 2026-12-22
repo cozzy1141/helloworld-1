@@ -512,6 +512,9 @@ type transcriptRecord struct {
 	Type          string `json:"type"`
 	SessionUpdate string `json:"sessionUpdate"`
 	StopReason    string `json:"stopReason"`
+	ToolName      string `json:"toolName"`
+	Error         string `json:"error"`
+	Status        int    `json:"status"`
 	Update        struct {
 		SessionUpdate string `json:"sessionUpdate"`
 	} `json:"update"`
@@ -523,6 +526,9 @@ type transcriptRecord struct {
 	P struct {
 		SessionUpdate string `json:"sessionUpdate"`
 		StopReason    string `json:"stopReason"`
+		ToolName      string `json:"toolName"`
+		Error         string `json:"error"`
+		Status        int    `json:"status"`
 		Content       struct {
 			Text string `json:"text"`
 		} `json:"content"`
@@ -531,6 +537,8 @@ type transcriptRecord struct {
 
 type turnEvidence struct {
 	StopReason    string
+	StopError     string
+	StopStatus    int
 	HasTool       bool
 	TextAfterTool int
 	Text          int
@@ -539,9 +547,11 @@ type turnEvidence struct {
 }
 
 type transcriptTail struct {
-	Kind       string
-	HasTurnEnd bool
-	Turn       turnEvidence
+	Kind              string
+	HasTurnEnd        bool
+	Turn              turnEvidence
+	RepeatedToolCalls int
+	RepeatedTool      string
 }
 
 func (r transcriptRecord) normalizedKind() string {
@@ -583,6 +593,32 @@ func (r transcriptRecord) stopReason() string {
 		return v
 	}
 	return strings.TrimSpace(r.StopReason)
+}
+
+func (r transcriptRecord) stopError() string {
+	if v := strings.TrimSpace(r.P.Error); v != "" {
+		return v
+	}
+	return strings.TrimSpace(r.Error)
+}
+
+func (r transcriptRecord) stopStatus() int {
+	if r.P.Status != 0 {
+		return r.P.Status
+	}
+	return r.Status
+}
+
+func (r transcriptRecord) toolFingerprint(kind string) string {
+	name := strings.TrimSpace(r.P.ToolName)
+	if name == "" {
+		name = strings.TrimSpace(r.ToolName)
+	}
+	text := strings.TrimSpace(r.P.Content.Text)
+	if name == "" && text == "" {
+		return ""
+	}
+	return kind + "|" + name + "|" + text
 }
 
 func isUsageOnly(kind string, r transcriptRecord) bool {
@@ -641,6 +677,7 @@ func readTranscriptTail(path string, max int64) (transcriptTail, error) {
 		lines = lines[1:]
 	}
 	var cur turnEvidence
+	toolSeen := map[string]int{}
 	for _, line := range lines {
 		line = strings.TrimSpace(line)
 		if line == "" || !strings.HasPrefix(line, "{") {
@@ -656,6 +693,8 @@ func readTranscriptTail(path string, max int64) (transcriptTail, error) {
 			// Usage does not start or end a turn; ignore for liveness.
 		case kind == "turn_end":
 			cur.StopReason = rec.stopReason()
+			cur.StopError = rec.stopError()
+			cur.StopStatus = rec.stopStatus()
 			cur.Silent = cur.silentLength()
 			cur.Normal = cur.normalEnd()
 			out.HasTurnEnd = true
@@ -664,6 +703,13 @@ func readTranscriptTail(path string, max int64) (transcriptTail, error) {
 		case isToolCall(kind):
 			cur.HasTool = true
 			cur.TextAfterTool = 0
+			if fp := rec.toolFingerprint(kind); fp != "" {
+				toolSeen[fp]++
+				if toolSeen[fp] > out.RepeatedToolCalls {
+					out.RepeatedToolCalls = toolSeen[fp]
+					out.RepeatedTool = fp
+				}
+			}
 		case isAgentText(kind):
 			n := len(strings.TrimSpace(rec.P.Content.Text))
 			if cur.HasTool {
@@ -735,13 +781,18 @@ func (st *Settler) transcriptPath(externalID string) string {
 // It is shared by queue settlement and the lane reconciler so there is one
 // silent-length / zombie model, not two.
 type TailEvidence struct {
-	Kind          string `json:"kind,omitempty"`
-	HasTurnEnd    bool   `json:"has_turn_end"`
-	StopReason    string `json:"stop_reason,omitempty"`
-	HasTool       bool   `json:"has_tool"`
-	TextAfterTool int    `json:"text_after_tool"`
-	Silent        bool   `json:"silent"`
-	Normal        bool   `json:"normal"`
+	Kind               string `json:"kind,omitempty"`
+	HasTurnEnd         bool   `json:"has_turn_end"`
+	StopReason         string `json:"stop_reason,omitempty"`
+	StopError          string `json:"stop_error,omitempty"`
+	StopStatus         int    `json:"stop_status,omitempty"`
+	HasTool            bool   `json:"has_tool"`
+	TextAfterTool      int    `json:"text_after_tool"`
+	Silent             bool   `json:"silent"`
+	Normal             bool   `json:"normal"`
+	GatewayInterrupted bool   `json:"gateway_interrupted,omitempty"`
+	RepeatedToolCalls  int    `json:"repeated_tool_calls,omitempty"`
+	RepeatedTool       string `json:"repeated_tool,omitempty"`
 }
 
 // InspectTranscriptTail reads at most maxBytes from the end of a transcript and
@@ -754,9 +805,22 @@ func InspectTranscriptTail(path string, maxBytes int64) (TailEvidence, error) {
 	if err != nil {
 		return TailEvidence{}, err
 	}
-	return TailEvidence{
+	ev := TailEvidence{
 		Kind: t.Kind, HasTurnEnd: t.HasTurnEnd, StopReason: t.Turn.StopReason,
+		StopError: t.Turn.StopError, StopStatus: t.Turn.StopStatus,
 		HasTool: t.Turn.HasTool, TextAfterTool: t.Turn.TextAfterTool,
 		Silent: t.Turn.Silent, Normal: t.Turn.Normal,
-	}, nil
+		RepeatedToolCalls: t.RepeatedToolCalls, RepeatedTool: t.RepeatedTool,
+	}
+	ev.GatewayInterrupted = isGatewayInterrupted(ev.StopReason, ev.StopError, ev.StopStatus)
+	return ev, nil
+}
+
+func isGatewayInterrupted(stopReason, stopError string, status int) bool {
+	sr := strings.ToLower(strings.TrimSpace(stopReason))
+	se := strings.ToLower(strings.TrimSpace(stopError))
+	if strings.Contains(se, "upstream_interrupted") || strings.Contains(se, "upstream interrupted") {
+		return true
+	}
+	return sr == "rejected" && (status == 429 || status == 504)
 }
