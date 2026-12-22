@@ -1657,14 +1657,19 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
   // One picker: chat-capable models only, folded onto canonical model groups so
   // the same model is not listed once per provider/snapshot date (see
   // providers/modelPicker.ts). Variants stay reachable behind a disclosure.
+  const catalogChatOptions = useMemo(() => chatModelOptions(services.catalog), [services.catalog]);
   const chatOptions = useMemo(() => {
-    const chatOptions = chatModelOptions(services.catalog);
-    if (!chatOptions.some((option) => `${option.provider}/${option.id}` === selectedKey)) {
-      chatOptions.unshift({ provider: settings.provider, id: settings.modelId, name: settings.modelId, label: selectedKey, price: "自定义" });
+    const next = catalogChatOptions.slice();
+    if (!next.some((option) => `${option.provider}/${option.id}` === selectedKey)) {
+      next.unshift({ provider: settings.provider, id: settings.modelId, name: settings.modelId, label: selectedKey, price: "自定义" });
     }
-    return chatOptions;
-  }, [services.catalog, selectedKey, settings.provider, settings.modelId]);
+    return next;
+  }, [catalogChatOptions, selectedKey, settings.provider, settings.modelId]);
   const modelGroups = useMemo(() => buildModelGroups(chatOptions), [chatOptions]);
+  // The catalog-only groups are the stable denominator for section counts: the
+  // transient current-model row injected above must not add/move a provider
+  // count until the user picks a catalog model (OA-MODEL-GROUP-DRIFT3-20261222).
+  const catalogModelGroups = useMemo(() => buildModelGroups(catalogChatOptions), [catalogChatOptions]);
   // Auto (the composer default route) and the catalog's Auto Router stay at the
   // top of the picker, before recents/favourites/sections. Search matches them
   // by label too, so "auto" returns the same first row (OA-AUTO-PIN-20261214).
@@ -1706,14 +1711,19 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
     () => [...recentEntries, ...favoriteEntries].map((entry) => pickerEntryKey(entry)),
     [recentEntries, favoriteEntries],
   );
-  // Section header counts come from the canonical grouping before shortcut /
-  // current-model filtering, so selecting a model cannot move a count between
-  // providers (OA-MODEL-GROUP-DRIFT-20261222).
+  // Section header counts come from the catalog-only canonical grouping before
+  // shortcut / current-model / injected-custom filtering, so selecting a model
+  // cannot move a count between providers (OA-MODEL-GROUP-DRIFT-20261222 and
+  // OA-MODEL-GROUP-DRIFT3-20261222).
   const sectionBaseGroups = useMemo(
     () => withoutPinnedVariants(visibleModelGroups, pinnedAutoKeys),
     [visibleModelGroups, pinnedAutoKeys],
   );
-  const sectionCounts = useMemo(() => providerGroupCounts(sectionBaseGroups), [sectionBaseGroups]);
+  const sectionCountGroups = useMemo(
+    () => withoutPinnedVariants(filterModelGroups(catalogModelGroups, modelQuery), pinnedAutoKeys),
+    [catalogModelGroups, modelQuery, pinnedAutoKeys],
+  );
+  const sectionCounts = useMemo(() => providerGroupCounts(sectionCountGroups), [sectionCountGroups]);
   const modelSections = useMemo(() => {
     const sections = sectionGroups(withoutShortcutGroups(sectionBaseGroups, shortcutKeys));
     if (modelQuery.trim()) return sections;
