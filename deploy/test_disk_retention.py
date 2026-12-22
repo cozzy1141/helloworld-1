@@ -13,6 +13,7 @@ decompress+index verified, and a second run is idempotent.
 import fcntl
 import gzip
 import hashlib
+import importlib.util
 import json
 import os
 import shutil
@@ -23,6 +24,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 TOOL = HERE / "disk-retention.py"
@@ -700,6 +702,13 @@ class DiskRetentionUncoveredSourcesTest(unittest.TestCase):
         writer.execute(
             "INSERT INTO lane_events(lane_id,kind,reason,created_at) "
             "VALUES(?,?,?,?)", ("wal-lane", "tick", "wal", recent_ms + 9))
+        writer.execute(
+            "INSERT INTO lane_events(lane_id,kind,reason,created_at) "
+            "VALUES(?,?,?,?)", ("wal-old-lane", "tick", "wal-old", old_ms + 9))
+        writer.execute(
+            "INSERT INTO lane_inbox(lane_id,seq,event_id,kind,summary,"
+            "created_at) VALUES(?,?,?,?,?,?)",
+            ("wal-old-inbox", 1, "ev-wal-old", "done", "wal-old", old_ms + 9))
         writer.commit()
         for suffix in ("", "-wal", "-shm"):
             sp = Path(str(src) + suffix)
@@ -777,11 +786,15 @@ class DiskRetentionUncoveredSourcesTest(unittest.TestCase):
         self.assertTrue(db_items, items)
         self.assertEqual(db_items[0].get("action"), "prune-lane-events")
         self.assertGreater(db_items[0].get("bytes", 0), 0)
+        # Old rows that only live in the WAL must be part of the dry-run
+        # inventory too: 5 checkpointed + 1 WAL-only old row.
+        self.assertIn("age=6", db_items[0].get("reason", ""), db_items[0])
         li_items = [e for e in items
                     if e.get("data_class") == "bridge-db-lane-inbox"]
         self.assertTrue(li_items, items)
         self.assertEqual(li_items[0].get("action"), "prune-lane-inbox")
         self.assertGreater(li_items[0].get("bytes", 0), 0)
+        self.assertIn("age=6", li_items[0].get("reason", ""), li_items[0])
         wal_items = [e for e in items
                      if e.get("data_class") == "bridge-db-wal"]
         self.assertTrue(wal_items, items)
@@ -860,6 +873,112 @@ class DiskRetentionUncoveredSourcesTest(unittest.TestCase):
         s2 = self.summary(ev)
         self.assertEqual(s2.get("reclaimed_bytes"), 0)
         self.assertEqual(s2.get("actions"), 0)
+
+    def test_checkpoint_wal_bogus_mode_missing_db_fails_closed(self):
+        """A bad -wal-mode must fail even when the DB does not exist.
+
+        The missing-DB shortcut used to ignore InspectWALCheckpoint's
+        validation error and print ok=true / rc=0.
+        """
+        missing = self.tmp / "missing" / "bridge.db"
+        proc = subprocess.run(
+            [str(self.bridge_bin), "db", "-db", str(missing),
+             "checkpoint-wal", "-wal-mode", "BOGUS", "-dry-run", "-json"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            check=False)
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("checkpoint mode", proc.stdout + proc.stderr)
+        self.assertNotIn('"ok": true', proc.stdout)
+        self.assertFalse(missing.exists(), "validation must not create the DB")
+
+
+def _load_retention_tool():
+    spec = importlib.util.spec_from_file_location(
+        "bridge_disk_retention_under_test", TOOL)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _write_lane_event(lane_dir, seq, kind, age_days, extra=None):
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(
+        time.time() - age_days * 86400 + seq))
+    path = lane_dir / ("%d-%s-%s.json" % (seq, kind, stamp))
+    doc = {"v": 1, "lane_id": lane_dir.name, "seq": seq, "kind": kind,
+           "summary": "fixture"}
+    if extra:
+        doc.update(extra)
+    path.write_text(json.dumps(doc) + "\n")
+    ts = time.time() - age_days * 86400 + seq
+    os.utime(path, (ts, ts))
+    return path
+
+
+class LaneInboxToctouTest(unittest.TestCase):
+    """A lane event that lands after load_lane but before the delete
+    snapshot must not be deleted unclassified."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="lane-inbox-toctou-")
+        self.tmp = Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+        self.mod = _load_retention_tool()
+        self.inbox = self.tmp / "lane-inbox"
+        self.lane = self.inbox / "lane-toctou"
+        self.lane.mkdir(parents=True)
+        _write_lane_event(self.lane, 1, "start", 60)
+        _write_lane_event(self.lane, 2, "done", 60, {
+            "marker": "FIXTURE-DONE", "branch": "fix/fixture",
+            "commit": "abcdef1"})
+        old = time.time() - 60 * 86400
+        os.utime(self.lane, (old, old))
+
+    def _policy(self):
+        return {"lane_inbox": {"settled_after_hours": 72},
+                "alerts": {}}
+
+    def _plan(self):
+        plans, summary = [], {"errors": 0, "roots_scanned": 0}
+        self.mod._plan_lane_inbox(
+            self._policy(), {"lane_inbox": str(self.inbox)}, time.time(),
+            "critical", {"lane_inbox_cleanup": True}, plans, summary)
+        return plans
+
+    def test_plan_skips_when_event_arrives_between_load_and_snapshot(self):
+        real = self.mod._lane_inbox_entries
+
+        def racing(lane_dir):
+            _write_lane_event(self.lane, 3, "blocked", 60)
+            return real(lane_dir)
+
+        plans = self._plan()
+        self.assertTrue(plans, plans)
+        self.assertEqual(plans[0].get("action"), "delete-lane-inbox", plans)
+        # Now the actual race: the second call happens after load_lane and
+        # before the snapshot is classified.
+        with mock.patch.object(self.mod, "_lane_inbox_entries", racing):
+            plans = self._plan()
+        self.assertTrue(plans, plans)
+        self.assertEqual(plans[0].get("action"), "skip", plans)
+        self.assertIn("changed", plans[0].get("reason", ""), plans)
+
+    def test_apply_skips_when_event_arrives_after_snapshot(self):
+        plans = self._plan()
+        self.assertEqual(plans[0].get("action"), "delete-lane-inbox", plans)
+        item = plans[0]
+        real = self.mod._lane_inbox_entries
+
+        def racing(lane_dir):
+            files = real(lane_dir)
+            _write_lane_event(self.lane, 3, "blocked", 60)
+            return files
+
+        with mock.patch.object(self.mod, "_lane_inbox_entries", racing):
+            ok, _n, why = self.mod._apply_delete_lane_inbox(item)
+        self.assertFalse(ok, why)
+        self.assertTrue(self.lane.exists(), "unclassified event was deleted")
+        self.assertTrue(any("-blocked-" in p.name
+                            for p in self.lane.iterdir()))
 
 
 if __name__ == "__main__":
