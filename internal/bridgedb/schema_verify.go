@@ -87,6 +87,18 @@ var requiredSchemaTables = []schemaTableRequirement{
 		Name:        "branch_sla_metrics",
 		Columns:     []string{"metric_id", "repo", "branch", "head_sha", "state", "reason_code", "anchor_kind", "anchor_at_ms", "anchor_source", "age_ms", "has_age", "event_count", "policy_json", "payload_json", "computed_at_ms"},
 	},
+	{
+		Version:     trunkQueueGateSchemaVersion,
+		MigrationID: "20261222000000_trunk_queue_gate",
+		Name:        "gate_runs",
+		Columns:     []string{"run_id", "repo", "train_id", "candidate_parent_sha", "candidate_head_sha", "tree_hash", "runner", "verdict", "affected_json", "command", "duration_ms", "output_excerpt", "created_at_ms", "updated_at_ms", "metadata_json"},
+	},
+	{
+		Version:     trunkQueueGateSchemaVersion,
+		MigrationID: "20261222000000_trunk_queue_gate",
+		Name:        "branch_refs",
+		Columns:     []string{"repo", "ref", "head_sha", "tree_sha", "tested_tree_hash", "locked_train_id", "lock_acquired_at_ms", "created_at_ms", "updated_at_ms", "metadata_json"},
+	},
 }
 
 var requiredSchemaIndexes = []schemaIndexRequirement{
@@ -114,6 +126,11 @@ var requiredSchemaIndexes = []schemaIndexRequirement{
 	{Version: branchEventsSchemaVersion, MigrationID: "20261222071242_branch_events_sla", Name: "idx_branch_sla_metrics_repo_branch"},
 	{Version: branchEventsSchemaVersion, MigrationID: "20261222071242_branch_events_sla", Name: "idx_branch_sla_metrics_state"},
 	{Version: branchEventsSchemaVersion, MigrationID: "20261222071242_branch_events_sla", Name: "idx_branch_sla_metrics_computed"},
+	{Version: trunkQueueGateSchemaVersion, MigrationID: "20261222000000_trunk_queue_gate", Name: "idx_gate_runs_tree"},
+	{Version: trunkQueueGateSchemaVersion, MigrationID: "20261222000000_trunk_queue_gate", Name: "idx_gate_runs_train"},
+	{Version: trunkQueueGateSchemaVersion, MigrationID: "20261222000000_trunk_queue_gate", Name: "idx_gate_runs_verdict"},
+	{Version: trunkQueueGateSchemaVersion, MigrationID: "20261222000000_trunk_queue_gate", Name: "idx_branch_refs_lock"},
+	{Version: trunkQueueGateSchemaVersion, MigrationID: "20261222000000_trunk_queue_gate", Name: "idx_branch_refs_repo_updated"},
 }
 
 type schemaQueryer interface {

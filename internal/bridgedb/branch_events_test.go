@@ -15,8 +15,8 @@ func TestBranchEventsAndSLAMetricsShadowStore(t *testing.T) {
 	}
 	defer st.Close()
 
-	if h := st.Health(ctx); h.SchemaVersion != branchEventsSchemaVersion {
-		t.Fatalf("schema=%d want %d (%+v)", h.SchemaVersion, branchEventsSchemaVersion, h)
+	if h := st.Health(ctx); h.SchemaVersion != CurrentSchemaVersion || h.SchemaVersion < branchEventsSchemaVersion {
+		t.Fatalf("schema=%d want current %d (>= branch_events %d) (%+v)", h.SchemaVersion, CurrentSchemaVersion, branchEventsSchemaVersion, h)
 	}
 	for _, table := range []string{"branch_events", "branch_sla_metrics"} {
 		var n int
