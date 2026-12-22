@@ -250,6 +250,29 @@ bridge exec -cwd /home/collin/colab-lab -- pwd   # 实际落点：local 打印�
 6. 回滚：回退镜像/部署仓库到前一提交并保留状态/租约文件；不要删
    `kaggle-autostart.json`，不要执行 `pkill kaggle-lease` 后不拉起。
 
+### 部署形态回归（entrypoint / compose / cron）
+
+三种形态共用同一套路径与单实例锁，回归夹具在
+`tests/test_kaggle_autostart_deploy_20261222.py`（隔离 `HOME`/state/lease，
+PATH 里用只记录 argv 的 `python3` stub，不需要 `/app` 或 root）：
+
+| 形态 | 实际入口 | 契约 |
+| --- | --- | --- |
+| entrypoint | `docker/entrypoint.sh` 收到显式 `admin ...` | `admin` 且需要时恰好拉起 1 个 `kaggle-autostart --loop`，lease/state/log 与控制面同一路径 |
+| compose | 镜像 `ENTRYPOINT` + 默认 `CMD`（compose 不写 `command`）或不改 entrypoint 的 `command: admin ...` | 与 entrypoint 同；`Dockerfile` 的 `ENTRYPOINT`/`CMD` 组合被测试钉住。仓内没有 compose 文件，实际 compose 由控制面部署仓维护 |
+| cron（遗留） | `harness/keepalive.sh` 的 Kaggle 段 | 同一 `kaggle_autostart.py`，带 `--root/--lease-file/--state-dir/--log` 且 `9>&-` 不继承 flock fd |
+
+`COLAB_LAB_KAGGLE_AUTOSTART`：`auto`（默认，仅 `admin` 且租约文件存在）、
+`1`（强制开）、`0`（关）。冷启/重启演练与真进程冒烟结果见
+`reports/colab-kaggle-autostart-check-20261222.md`。
+
+回归命令：
+
+```bash
+python3 -m pytest -q tests/test_kaggle_autostart.py \
+  tests/test_kaggle_autostart_deploy_20261222.py
+```
+
 ## 已知限制
 
 * `run_lab.sh` 用 `setsid nohup` 脱离父进程组（否则父 shell 退出会把常驻进程一起带走），但机器重启仍不会自启。要长期跑就写 systemd user unit（`Restart=always`）。
