@@ -19,7 +19,11 @@ func setMigrationRegistry(t *testing.T, list []migration) {
 	t.Helper()
 	old := migrations
 	migrations = list
-	t.Cleanup(func() { migrations = old })
+	refreshSchemaDerivedVersions()
+	t.Cleanup(func() {
+		migrations = old
+		refreshSchemaDerivedVersions()
+	})
 }
 
 func legacyRegistryCopy() []migration {

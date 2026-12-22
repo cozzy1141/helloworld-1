@@ -62,10 +62,9 @@ func TestReconcilerOwnerMaterializesQueueBindingsDefaultOnAndIdempotent(t *testi
 			cancel()
 			t.Fatalf("open db round %d: %v", round, err)
 		}
-		var lanes, events, queueN, bindingsN int
+		var lanes, reconcileEvents, dispositionEvents, queueN, bindingsN int
 		for table, dst := range map[string]*int{
-			"lanes": &lanes, "lane_events": &events,
-			"lane_queue": &queueN, "lane_bindings": &bindingsN,
+			"lanes": &lanes, "lane_queue": &queueN, "lane_bindings": &bindingsN,
 		} {
 			if err := db.SQL().QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table).Scan(dst); err != nil {
 				db.Close()
@@ -73,11 +72,23 @@ func TestReconcilerOwnerMaterializesQueueBindingsDefaultOnAndIdempotent(t *testi
 				t.Fatalf("count %s round %d: %v", table, round, err)
 			}
 		}
-		if lanes != 1 || events != 1 || queueN != 1 || bindingsN != 1 {
+		if err := db.SQL().QueryRowContext(ctx,
+			"SELECT COUNT(*) FROM lane_events WHERE kind='reconcile'").Scan(&reconcileEvents); err != nil {
 			db.Close()
 			cancel()
-			t.Fatalf("round %d unexpected counts lanes=%d events=%d queue=%d bindings=%d",
-				round, lanes, events, queueN, bindingsN)
+			t.Fatalf("count reconcile events round %d: %v", round, err)
+		}
+		if err := db.SQL().QueryRowContext(ctx,
+			"SELECT COUNT(*) FROM lane_events WHERE kind='disposition'").Scan(&dispositionEvents); err != nil {
+			db.Close()
+			cancel()
+			t.Fatalf("count disposition events round %d: %v", round, err)
+		}
+		if lanes != 1 || reconcileEvents != 1 || dispositionEvents > 1 || queueN != 1 || bindingsN != 1 {
+			db.Close()
+			cancel()
+			t.Fatalf("round %d unexpected counts lanes=%d reconcile_events=%d disposition_events=%d queue=%d bindings=%d",
+				round, lanes, reconcileEvents, dispositionEvents, queueN, bindingsN)
 		}
 		var ticketID, authority, state string
 		if err := db.SQL().QueryRowContext(ctx,

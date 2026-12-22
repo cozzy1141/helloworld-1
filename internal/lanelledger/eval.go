@@ -618,9 +618,76 @@ func (l *Ledger) Snapshot(ctx context.Context) (Snapshot, error) {
 	}
 	counts := DeriveCounts(lanes, l.nowMS())
 	byModel, byTask := AggregateEvaluations(evals)
+	ir := deriveInterruptReconciliation(lanes)
 	return Snapshot{
 		GeneratedAt: l.nowMS(), Path: l.Path(), Lanes: lanes, Evaluations: evals,
 		ByModel: byModel, ByTaskClass: byTask, Counts: counts,
-		Empty: len(lanes) == 0 && len(evals) == 0,
+		InterruptReconciliation: ir,
+		Empty:                   len(lanes) == 0 && len(evals) == 0,
 	}, nil
+}
+
+func isInterruptClass(class string) bool {
+	switch class {
+	case "spawn_no_ext", "silent_length", "repetition", "stall_zombie",
+		"lease_migration_terminal", "gateway_504_429", "oversize":
+		return true
+	}
+	return false
+}
+
+func deriveInterruptReconciliation(lanes []Lane) InterruptReconciliation {
+	var out InterruptReconciliation
+	var latencies []int64
+	for _, x := range lanes {
+		state := CanonicalState(x.State)
+		switch state {
+		case StateSettled, StateMerged, StateDeployed, StateAbandoned:
+		default:
+			out.Candidates++
+		}
+		if evidenceInt64(x.Evidence, "reconcile_at_ms") > 0 {
+			out.Reconciled = true
+		}
+		class, _ := x.Evidence["reconcile_class"].(string)
+		if class == "live" {
+			out.Live++
+		}
+		if !isInterruptClass(class) {
+			continue
+		}
+		out.Interrupted++
+		var latency int64
+		at := evidenceInt64(x.Evidence, "disposition_at_ms")
+		start := firstNonZero(x.DispatchedAt, x.QueuedAt, x.CreatedAt)
+		if at > 0 && start > 0 && at > start {
+			latency = at - start
+		}
+		latencies = append(latencies, latency)
+	}
+	if out.Candidates > 0 {
+		out.InterruptRate = float64(out.Interrupted) / float64(out.Candidates)
+	}
+	out.DispositionLatencyMS.Count = len(latencies)
+	if len(latencies) > 0 {
+		sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
+		out.DispositionLatencyMS.Max = latencies[len(latencies)-1]
+		out.DispositionLatencyMS.P50 = percentileInt64(latencies, 50)
+		out.DispositionLatencyMS.P95 = percentileInt64(latencies, 95)
+	}
+	return out
+}
+
+func percentileInt64(sorted []int64, p int) int64 {
+	if len(sorted) == 0 {
+		return 0
+	}
+	rank := (p*len(sorted) + 99) / 100
+	if rank < 1 {
+		rank = 1
+	}
+	if rank > len(sorted) {
+		rank = len(sorted)
+	}
+	return sorted[rank-1]
 }

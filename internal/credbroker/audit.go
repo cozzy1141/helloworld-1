@@ -43,6 +43,12 @@ type Event struct {
 	// post-transfer traffic row, never on authorization rows.
 	BytesIn  int64 `json:"bytes_in,omitempty"`
 	BytesOut int64 `json:"bytes_out,omitempty"`
+	// ExpiresAt is the upstream installation-token expiry for direct-fetch
+	// exchange audit rows (RFC3339 UTC); never the token value.
+	ExpiresAt string `json:"expires_at,omitempty"`
+	// Fingerprint is the keystore entry fingerprint hash (value-derived key
+	// metadata, not the secret) for direct-fetch exchange audit rows.
+	Fingerprint string `json:"fingerprint,omitempty"`
 }
 
 // AuditSink is the unified-DB transition hook. The JSONL file remains the

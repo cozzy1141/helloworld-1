@@ -56,6 +56,9 @@ func TestLaneLedgerAPIEmptyAndPopulated(t *testing.T) {
 	if snap.Empty || len(snap.Lanes) != 1 || snap.Lanes[0].LaneID != "lane-dash-1" || snap.Counts["running"] != 1 {
 		t.Fatalf("snapshot = %+v", snap)
 	}
+	if !strings.Contains(w.Body.String(), "\"interrupt_reconciliation\"") {
+		t.Fatalf("snapshot missing interrupt_reconciliation: %s", w.Body.String())
+	}
 
 	if w = doReq(h, "GET", "/api/lane-ledger/events?limit=5", "view", "vpw", ""); w.Code != http.StatusOK {
 		t.Fatalf("events status=%d body=%s", w.Code, w.Body.String())

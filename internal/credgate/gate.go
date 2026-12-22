@@ -95,6 +95,12 @@ type Config struct {
 	// (url.<broker>/v1/git/git/github/.insteadOf). Empty = derive from env /
 	// lane env file / per-spawn creds; unknown = skip.
 	BrokerURL string
+	// DirectFetch opts into the direct GitHub fetch mode
+	// (BRIDGE_CRED_DIRECT_FETCH=on): fetch stays on github.com and the helper
+	// exchanges the capability at the broker for a repo-scoped installation
+	// token, while push still rewrites to the broker via pushInsteadOf. Off by
+	// default so the legacy broker insteadOf path is unchanged.
+	DirectFetch bool
 	// RewriteGitRemote overrides the default broker remote rewrite (tests).
 	RewriteGitRemote func(path string) error
 
@@ -153,6 +159,7 @@ type Audit struct {
 	GitRemoteRewrite   int      `json:"git_remote_rewrite,omitempty"`
 	GitRemoteRewriteOK bool     `json:"git_remote_rewrite_ok,omitempty"`
 	GitRewriteProof    string   `json:"git_rewrite_proof,omitempty"` // digest of the verified broker replacement prefix
+	DirectFetch        bool     `json:"direct_fetch,omitempty"`
 	UpdateMode         string   `json:"update_mode,omitempty"`
 	ServeRestart       string   `json:"serve_restart,omitempty"`
 	InFlightPreserved  bool     `json:"in_flight_preserved,omitempty"`
@@ -205,6 +212,9 @@ func New(cfg Config, deps Deps) *Gate {
 	}
 	if d.Getenv == nil {
 		d.Getenv = func(k string) string { v, _ := d.LookupEnv(k); return v }
+	}
+	if !cfg.DirectFetch && credtools.DirectFetchEnabled(d.Getenv) {
+		cfg.DirectFetch = true
 	}
 	if d.LookPath == nil {
 		d.LookPath = exec.LookPath
@@ -327,7 +337,7 @@ func NewFromEnv(runningVersion string, logf func(string, ...any)) *Gate {
 // of the serving process. An empty home uses the environment (standalone CLI).
 func NewFromEnvForHome(runningVersion, childHome string, logf func(string, ...any)) *Gate {
 	getenv := os.Getenv
-	cfg := Config{BridgeVersion: runningVersion}
+	cfg := Config{BridgeVersion: runningVersion, DirectFetch: credtools.DirectFetchEnabled(getenv)}
 	if filepath.IsAbs(childHome) {
 		cfg.GitConfigPaths = []string{filepath.Join(childHome, ".gitconfig")}
 	}
@@ -698,10 +708,17 @@ func (g *Gate) refreshLeaseLocked(ctx context.Context, audit *Audit, brokerURL s
 	// not a successful no-op: this may be the first spawn on a clean HOME.
 	// brokerURL always carries a value (effective canonical default when the
 	// environment had no BRIDGE_CRED_URL), so the rewrite is never skipped.
+	audit.DirectFetch = g.cfg.DirectFetch
 	rewriteRemote := g.cfg.RewriteGitRemote
 	if rewriteRemote == nil {
-		rewriteRemote = func(path string) error {
-			return credtools.InstallBrokerRemoteRewrite(path, brokerURL)
+		if g.cfg.DirectFetch {
+			rewriteRemote = func(path string) error {
+				return credtools.InstallDirectFetchRewrite(path, brokerURL)
+			}
+		} else {
+			rewriteRemote = func(path string) error {
+				return credtools.InstallBrokerRemoteRewrite(path, brokerURL)
+			}
 		}
 	}
 	for _, p := range gitPaths {
