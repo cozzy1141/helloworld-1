@@ -68,7 +68,7 @@ E1 `/logs.html` 200、E2 日志台错误面。证据随提交放在 `evidence/`�
 | 项 | 实际 |
 |---|---|
 | 推送范围 | 只推 `fix/oa-verify42-session-refresh-20261222` |
-| beta/main | 未写；基线 `66bb65b` / `23ff809` 保持不变 |
+| beta/main | 本 lane 未写；分支基线 `66bb65b`；结算时 `ls-remote` 显示 `beta=ba457dc`（由其他 lane 推进）、`main=23ff809` |
 | 部署 | 无 |
 | 自核 | 结算消息附 `git ls-remote origin refs/heads/fix/oa-verify42-session-refresh-20261222` 实际头 |
 
