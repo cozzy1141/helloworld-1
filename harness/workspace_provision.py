@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -29,6 +30,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -57,7 +59,7 @@ MARKER = "__BRIDGE_WORKSPACE_PROVISION__"
 #: 内嵌 provisioning 模块的版本指纹：写入状态/租约元数据，部署新版 harness
 #: 后 monitor 据此对存量 active 租约强制重跑一次（避免旧 complete/旧 PARTIAL
 #: 状态永久挡住新版修复）。修改本模块行为时同步 bump。
-PROVISION_VERSION = "provision-okx-workspace-20261219.1"
+PROVISION_VERSION = "provision-broker403-audit-20261222.1"
 
 #: bridge cred-broker 七值（与 harness/gitcred_capability.py 同源）。provisioning
 #: 内嵌进租约 bootstrap，不能依赖控制面模块，故这里保留同一份最小解析/续期。
@@ -71,10 +73,19 @@ CAPABILITY_KEYS = (
     "BRIDGE_CRED_LEASE",
 )
 LEASE_ENV_FILE_ENV = "BRIDGE_CRED_LEASE_ENV_FILE"
+#: 租约 kernel 内的 capability staging 目录（与 gitcred_capability 同源）。
+#: 控制面注入时把 lane.env 与 per-repo lane-<repo>.env 写到这里，并把
+#: BRIDGE_CRED_LEASE_ENV_FILE 指向它；显式变量缺失时也要能发现 staged 文件。
+REPO_ENV_STAGE_DIR = "/tmp/.colab-lab/cred-broker"
 LEASE_ENV_DEFAULT_PATHS = (
     "/home/colab/.local/state/bridge/cred-broker/lane.env",
     "/home/collin/.local/state/bridge/cred-broker/lane.env",
+    REPO_ENV_STAGE_DIR + "/lane.env",
 )
+#: 非写入的自服务核对接口（GET /v1/capability/self，只读 token 自身坐标）。
+CAPABILITY_SELF_PATH = "/v1/capability/self"
+CAPABILITY_SELF_TIMEOUT_S = 1.5
+_CAPABILITY_SELF_CACHE: dict[str, Any] = {}
 ADMIN_SOCKET_ENV = "BRIDGE_CRED_ADMIN_SOCKET"
 ADMIN_SOCKET_DEFAULT_PATHS = (
     "/home/colab/.local/state/bridge/cred-broker/admin.sock",
@@ -213,30 +224,117 @@ def _read_repo_lane_env(env: dict[str, str], repo: str) -> tuple[dict[str, str],
     return {}, ""
 
 
+def _complete_capability_pairs(raw: dict[str, str]) -> dict[str, str] | None:
+    pairs = {k: str(raw.get(k) or "").strip() for k in CAPABILITY_KEYS}
+    if not all(pairs.values()):
+        return None
+    return pairs
+
+
+def _normalize_repo_binding(raw: Any) -> str:
+    value = str(raw or "").strip().rstrip("/")
+    if not value:
+        return ""
+    tail = value.rsplit("/", 1)[-1]
+    if tail.endswith(".git"):
+        tail = tail[:-4]
+    return tail
+
+
+def _self_repo_matches(data: dict[str, Any], repo: str) -> bool:
+    target = _normalize_repo_binding(repo)
+    if not target:
+        return False
+    status = str(data.get("status") or "").strip().lower()
+    if status and status != "active":
+        return False
+    return _normalize_repo_binding(data.get("repo")) == target
+
+
+def _capability_self_lookup(
+    pairs: dict[str, str],
+    env: dict[str, str] | None = None,
+    timeout: float | None = None,
+) -> dict[str, Any] | None:
+    """只读 GET /v1/capability/self；返回 token 自身坐标，不返回/记录 token。
+
+    失败（网络/端点/解析）返回 None，由调用方保留旧的 EXPIRES 兜底逻辑；
+    绝不因为自服务接口不可用而阻断 clone。缓存键只保存 sha256，不放原 token。
+    """
+    del env  # 仅为调用约定统一；请求不继承 shell 代理配置以外的凭据。
+    base = str(pairs.get("BRIDGE_CRED_URL") or "").strip().rstrip("/")
+    token = str(pairs.get("BRIDGE_CRED_TOKEN") or "").strip()
+    if not base or not token or not base.startswith(("http://", "https://")):
+        return None
+    endpoint = base + CAPABILITY_SELF_PATH
+    cache_key = hashlib.sha256((endpoint + "\0" + token).encode("utf-8")).hexdigest()
+    if cache_key in _CAPABILITY_SELF_CACHE:
+        cached = _CAPABILITY_SELF_CACHE[cache_key]
+        return dict(cached) if isinstance(cached, dict) else None
+    result: dict[str, Any] | None = None
+    try:
+        req = urllib.request.Request(
+            endpoint,
+            headers={
+                "Authorization": "Bearer " + token,
+                "Accept": "application/json",
+                "Cache-Control": "no-store",
+            },
+            method="GET",
+        )
+        with urllib.request.urlopen(
+            req, timeout=float(CAPABILITY_SELF_TIMEOUT_S if timeout is None else timeout)
+        ) as resp:
+            status = int(getattr(resp, "status", 200) or 200)
+            raw = resp.read(65536) if 200 <= status < 300 else b""
+        if 200 <= status < 300 and raw:
+            data = json.loads(raw.decode("utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("repo"), str):
+                result = data
+    except Exception:  # noqa: BLE001 — 自服务核对是增强证据，不阻断 clone
+        result = None
+    if len(_CAPABILITY_SELF_CACHE) >= 64:
+        _CAPABILITY_SELF_CACHE.clear()
+    _CAPABILITY_SELF_CACHE[cache_key] = result
+    return dict(result) if isinstance(result, dict) else None
+
+
+def _expiry_sort_key(pairs: dict[str, str]) -> float:
+    parsed = _parse_iso_time(pairs.get("BRIDGE_CRED_EXPIRES"))
+    if parsed is None:
+        return 0.0
+    return parsed.timestamp()
+
+
 def _select_repo_capability_pairs(
     env: dict[str, str], repo: str
 ) -> tuple[dict[str, str] | None, dict[str, Any]]:
     """优先使用该 repo 专属 lane-<repo>.env；缺失/不完整才回落原 generic 逻辑。
 
-    进程 env 是 dispatch 注入的 exact-repo capability（现网为 bridge-bound），
-    不能拿它的 EXPIRES 与 per-repo 文件比较后遮蔽他仓专属凭据。
+    进程 env 是 dispatch 注入的 exact-repo capability（可能绑定 colab-lab），
+    不能拿它的 EXPIRES 与 per-repo 文件比较后遮蔽他仓专属凭据。generic 回落
+    有两个来源（进程 env / lane.env）且 token 不同时，用 broker 自服务
+    GET /v1/capability/self 核对 repo 绑定；端点不可用则保留旧的 EXPIRES 比较。
     """
     loaded, loaded_path = _read_repo_lane_env(env, repo)
-    if loaded and all(str(loaded.get(k) or "").strip() for k in CAPABILITY_KEYS):
-        return {k: str(loaded[k]) for k in CAPABILITY_KEYS}, {
+    repo_pairs = _complete_capability_pairs(loaded)
+    if repo_pairs is not None:
+        return repo_pairs, {
             "active": True,
             "keys": 7,
             "source": "repo_env",
             "env_file": loaded_path,
         }
-    pairs, meta = _select_capability_pairs(env)
+    pairs, meta = _select_capability_pairs(env, repo=repo)
     if pairs is not None and isinstance(meta, dict):
         meta = dict(meta)
         meta.setdefault("source", "lane_or_process_env")
     return pairs, meta
 
 
-def _select_capability_pairs(env: dict[str, str]) -> tuple[dict[str, str] | None, dict[str, Any]]:
+def _select_capability_pairs(
+    env: dict[str, str], repo: str | None = None
+) -> tuple[dict[str, str] | None, dict[str, Any]]:
     proc = {k: str(env.get(k) or "").strip() for k in CAPABILITY_KEYS}
     loaded, loaded_path = _read_lane_env_with_path(env)
     any_present = any(proc.values()) or bool(loaded)
@@ -244,6 +342,7 @@ def _select_capability_pairs(env: dict[str, str]) -> tuple[dict[str, str] | None
         return None, {"active": False}
     pairs = dict(proc)
     used_loaded = False
+    extra: dict[str, Any] = {}
     if any(not pairs[k] for k in CAPABILITY_KEYS):
         merged = dict(loaded)
         for key in CAPABILITY_KEYS:
@@ -252,13 +351,65 @@ def _select_capability_pairs(env: dict[str, str]) -> tuple[dict[str, str] | None
         pairs = merged
         used_loaded = bool(loaded)
     else:
-        loaded_complete = all(str(loaded.get(k) or "").strip() for k in CAPABILITY_KEYS)
-        if loaded_complete:
-            loaded_exp = _parse_iso_time(loaded.get("BRIDGE_CRED_EXPIRES"))
-            proc_exp = _parse_iso_time(proc.get("BRIDGE_CRED_EXPIRES"))
-            if loaded_exp and proc_exp and loaded_exp > proc_exp:
-                pairs = {k: str(loaded.get(k) or "").strip() for k in CAPABILITY_KEYS}
-                used_loaded = True
+        loaded_pairs = _complete_capability_pairs(loaded)
+        proc_pairs = _complete_capability_pairs(proc)
+        if loaded_pairs is not None and proc_pairs is not None:
+            loaded_exp = _parse_iso_time(loaded_pairs.get("BRIDGE_CRED_EXPIRES"))
+            proc_exp = _parse_iso_time(proc_pairs.get("BRIDGE_CRED_EXPIRES"))
+            candidates = [
+                {"source": "process_env", "env_file": "", "pairs": proc_pairs},
+                {"source": "lane_env", "env_file": loaded_path, "pairs": loaded_pairs},
+            ]
+            distinct = any(
+                candidates[0]["pairs"].get(k) != candidates[1]["pairs"].get(k)
+                for k in ("BRIDGE_CRED_TOKEN", "BRIDGE_CRED_URL", "BRIDGE_CRED_ID")
+            )
+            chosen = None
+            if repo and distinct:
+                any_self = False
+                for cand in candidates:
+                    data = _capability_self_lookup(cand["pairs"], env)
+                    if isinstance(data, dict):
+                        any_self = True
+                        cand["self"] = data
+                        cand["self_repo"] = _normalize_repo_binding(data.get("repo"))
+                matched = [
+                    cand
+                    for cand in candidates
+                    if isinstance(cand.get("self"), dict)
+                    and _self_repo_matches(cand["self"], repo)
+                ]
+                if matched:
+                    chosen = max(matched, key=lambda c: _expiry_sort_key(c["pairs"]))
+                    extra = {
+                        "self_check": "repo_match",
+                        "repo_binding": chosen.get("self_repo", ""),
+                    }
+                elif any_self:
+                    # 所有可核对候选都绑定到其它仓：保留旧的取新兜底，同时把
+                    # 不匹配事实写进证据，避免静默 403 无从定位。
+                    chosen = (
+                        candidates[1]
+                        if loaded_exp and proc_exp and loaded_exp > proc_exp
+                        else candidates[0]
+                    )
+                    known = next(
+                        cand for cand in candidates if isinstance(cand.get("self"), dict)
+                    )
+                    extra = {
+                        "self_check": "repo_mismatch",
+                        "repo_binding": known.get("self_repo", ""),
+                    }
+                else:
+                    extra = {"self_check": "unavailable"}
+            if chosen is None:
+                chosen = (
+                    candidates[1]
+                    if loaded_exp and proc_exp and loaded_exp > proc_exp
+                    else candidates[0]
+                )
+            pairs = chosen["pairs"]
+            used_loaded = chosen["source"] == "lane_env"
     missing = [k for k in CAPABILITY_KEYS if not str(pairs.get(k) or "").strip()]
     if missing:
         return None, {"active": True, "keys": 0, "missing": missing}
@@ -269,6 +420,7 @@ def _select_capability_pairs(env: dict[str, str]) -> tuple[dict[str, str] | None
     }
     if used_loaded and loaded_path:
         meta["env_file"] = loaded_path
+    meta.update(extra)
     return {k: str(pairs[k]) for k in CAPABILITY_KEYS}, meta
 
 
@@ -510,6 +662,13 @@ def _prepare_capability_env(
         pairs, meta = _select_capability_pairs(env)
     if pairs is None:
         return env, meta
+    return _prepare_selected_capability_env(env, pairs, meta)
+
+
+def _prepare_selected_capability_env(
+    env: dict[str, str], pairs: dict[str, str], meta: dict[str, Any]
+) -> tuple[dict[str, str], dict[str, Any]]:
+    meta = dict(meta)
     state = _capability_freshness(pairs)
     action = "none"
     refresh_error = ""
@@ -726,6 +885,7 @@ def provision_workspaces(
     )
     base_env = _default_env(env)
     generic_prepared: tuple[dict[str, str], dict[str, Any]] | None = None
+    prepared_cache: dict[str, tuple[dict[str, str], dict[str, Any]]] = {}
     capability_by_repo: dict[str, dict[str, Any]] = {}
     try:
         depth_i = max(1, int(depth))
@@ -790,13 +950,30 @@ def provision_workspaces(
             "error": "",
         }
         try:
-            _repo_pairs, repo_meta = _select_repo_capability_pairs(base_env, name)
-            if repo_meta.get("source") == "repo_env":
-                repo_run_env, repo_cap_meta = _prepare_capability_env(base_env, repo=name)
+            repo_pairs, repo_meta = _select_repo_capability_pairs(base_env, name)
+            if repo_pairs is None:
+                repo_run_env, repo_cap_meta = base_env, dict(repo_meta)
             else:
-                if generic_prepared is None:
-                    generic_prepared = _prepare_capability_env(base_env)
-                repo_run_env, repo_cap_meta = generic_prepared
+                identity = hashlib.sha256(
+                    (
+                        str(repo_pairs.get("BRIDGE_CRED_URL") or "")
+                        + "\0"
+                        + str(repo_pairs.get("BRIDGE_CRED_TOKEN") or "")
+                    ).encode("utf-8")
+                ).hexdigest()
+                cached = prepared_cache.get(identity)
+                if cached is None:
+                    cached = _prepare_selected_capability_env(
+                        base_env, repo_pairs, repo_meta
+                    )
+                    prepared_cache[identity] = cached
+                repo_run_env, cached_meta = cached
+                repo_cap_meta = dict(cached_meta)
+                for key in ("source", "env_file", "self_check", "repo_binding"):
+                    if key in repo_meta:
+                        repo_cap_meta[key] = repo_meta[key]
+                if repo_meta.get("source") != "repo_env" and generic_prepared is None:
+                    generic_prepared = (repo_run_env, repo_cap_meta)
             capability_by_repo[name] = dict(repo_cap_meta)
             entry["capability"] = dict(repo_cap_meta)
 
