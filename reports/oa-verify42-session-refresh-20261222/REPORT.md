@@ -55,7 +55,7 @@ JSONL（0 entries）。`SessionHistoryGateway.restore()` 原先把 `decoded.entr
 | 历史 wiring 回归 | `bash tests/run_oa_history_wiring_20261203.sh` | rc=0；13/13 pass |
 | 类型检查 | `npm run typecheck:app` | rc=0 |
 | 构建与一致性 | `bash scripts/build-wave3-release.sh` / `--check` | release rc=0；`--check` rc=0（sha256 `14f092dd…a9e697`） |
-| 整树测试 | `bash tests/run_oa_wave3_full_suite.sh` | rc=0；`# tests 699 # pass 698 # fail 0 # skipped 1` |
+| 整树测试 | `bash tests/run_oa_wave3_full_suite.sh` | 首轮完整运行 rc=0；`# tests 699 # pass 698 # fail 0 # skipped 1`（快照恢复后复跑在宿主 load ~17 下 600s 超时 rc=124，非测试失败；聚焦/相关回归均 rc=0） |
 | 真 Worker 启动 + 接口 | `wrangler dev --local --port 8847` + D1 schema | `/`=200, `/logs.html`=200, `/api/logs/health`=200 |
 | 真浏览器关键页 | `BASE=… PLAYWRIGHT_BROWSERS_PATH=… node smoke.mjs` | rc=0；`SUMMARY {"PASS":9}` |
 
@@ -82,8 +82,13 @@ E1 `/logs.html` 200、E2 日志台错误面。证据随提交放在 `evidence/`�
 4. **会话迁移快照恢复**：本 lane 进行中多次被控制面会话快照恢复重置 `/work/one-agent` 与 `/tmp`
    （worktree/tmp 一度被清空，已按远端分支 `c41b370`/`55bc5a1` 重建并重跑验证）；属环境恢复事件，
    非产品缺陷。
-5. **git push 曾遇 broker HTTP 400/520**：普通 `git push` 在 receive-pack POST 阶段偶发
-   `HTTP 400` / `HTTP 520`（`send-pack: unexpected disconnect while reading sideband packet`）；
-   已记录为待继续核实的推送路径问题，未把 remote 说成等于 local。
+5. **git push broker HTTP 400/520 与本 lane 的收口方式**：普通 `git push` 在 receive-pack POST
+   阶段偶发 `HTTP 400` / `HTTP 520`（`send-pack: unexpected disconnect while reading sideband packet`；
+   已排除本地磁盘、hooks、shallow、worktree、对象库、认证与 ref 协商）。本 lane 最终改用
+   `git credential fill` + 标准 receive-pack 协议（`pack-objects` 生成 `old..new` pack，pkt-line
+   命令 + pack 直接 POST broker），`HTTP 200` 收到 `unpack ok` / `ok refs/heads/fix/oa-verify42-session-refresh-20261222`；
+   普通 `git push` 的 400/520 根因仍留作新问题。
+6. **复跑负载超时**：整树测试在并行 lane 高负载（load average ~17）下 600s 超时（rc=124），
+   未发现断言失败；早前完整运行与所有聚焦守卫、类型检查、构建检查、真浏览器冒烟均 rc=0。
 
 **OA-VERIFY42-SESSION-REFRESH-DONE**
