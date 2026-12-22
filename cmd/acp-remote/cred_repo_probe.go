@@ -314,7 +314,10 @@ func classifyRepoProbeResult(res credRepoProbeResult) string {
 }
 
 func (f *credRepoProbeFailure) transient() bool {
-	return f != nil && f.FailureClass == credRepoProbeClassTransient
+	if f == nil || strings.TrimSpace(f.FailureClass) == "" {
+		return false
+	}
+	return isTransientMigrationFailure(f.Detail, f.FailureClass)
 }
 
 // repoProbeRetryDelay is a bounded exponential backoff rooted at the existing
