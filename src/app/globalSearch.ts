@@ -164,43 +164,50 @@ export function windowSnippet(
   matchLength: number,
   maxLength = SEARCH_SNIPPET_MAX,
 ): { snippet: string; matchStart: number } {
+  const budget = Math.max(1, Math.floor(maxLength));
   if (index < 0 || index >= text.length) {
-    return { snippet: text.slice(0, maxLength), matchStart: -1 };
+    return { snippet: text.slice(0, budget), matchStart: -1 };
   }
-  const budget = Math.max(1, maxLength);
-  // Prefer some leading context, but never so much that the match is cut off.
-  const lead = Math.min(Math.floor(budget / 3), Math.max(0, text.length - index - matchLength));
-  let start = Math.max(0, index - Math.max(0, lead));
-  let end = Math.min(text.length, start + budget);
-  if (end < index + matchLength) end = Math.min(text.length, index + matchLength);
-  start = Math.max(0, Math.min(start, end - budget));
-  let snippet = text.slice(start, end);
-  let matchStart = index - start;
-
-  // Consume budget for the ellipsis markers when the window is clipped.
-  if (start > 0) {
-    snippet = `…${snippet}`;
-    matchStart += 1;
+  // The match keeps priority over context and ellipsis markers. The previous
+  // version appended the leading ellipsis after budgeting the window, so a
+  // left-clipped match that reached the right edge lost its last character.
+  const wanted = Math.max(1, Math.min(matchLength, budget));
+  const extra = budget - wanted;
+  let lead = Math.min(index, Math.floor(extra / 3));
+  let trail = Math.min(text.length - (index + wanted), extra - lead);
+  const markerCount = () =>
+    (index - lead > 0 ? 1 : 0) + (index + wanted + trail < text.length ? 1 : 0);
+  while (lead + trail + markerCount() > extra) {
+    if (trail > 0) trail -= 1;
+    else if (lead > 0) lead -= 1;
+    else break;
   }
-  if (end < text.length && snippet.length < budget) {
-    snippet = `${snippet}…`;
+  const start = index - lead;
+  const end = index + wanted + trail;
+  let leftMark = start > 0;
+  let rightMark = end < text.length;
+  // Degenerate match (longer than the budget): markers are cosmetic, the
+  // match is not; drop a marker instead of overflowing the budget.
+  while ((leftMark ? 1 : 0) + (rightMark ? 1 : 0) + (end - start) > budget) {
+    if (rightMark) rightMark = false;
+    else if (leftMark) leftMark = false;
+    else break;
   }
-  if (snippet.length > budget) {
-    snippet = snippet.slice(0, budget);
-    if (matchStart >= snippet.length) matchStart = -1;
-  }
-  return { snippet, matchStart };
+  const snippet = `${leftMark ? "…" : ""}${text.slice(start, end)}${rightMark ? "…" : ""}`;
+  return { snippet, matchStart: lead + (leftMark ? 1 : 0) };
 }
 
 function allTokensPresent(haystack: string, tokens: readonly string[]): boolean {
   return tokens.every((token) => haystack.includes(token));
 }
 
-function firstTokenIndex(haystack: string, tokens: readonly string[]): number {
-  let best = -1;
+/** Earliest matching token (index + the token itself, so the highlight has
+ * the right length even when it is not the query's first token). */
+function firstTokenMatch(haystack: string, tokens: readonly string[]): { index: number; token: string } {
+  let best: { index: number; token: string } = { index: -1, token: "" };
   for (const token of tokens) {
     const at = haystack.indexOf(token);
-    if (at >= 0 && (best < 0 || at < best)) best = at;
+    if (at >= 0 && (best.index < 0 || at < best.index)) best = { index: at, token };
   }
   return best;
 }
@@ -228,30 +235,31 @@ export function searchDocuments(
     if (!inTitle && !inBody) continue;
 
     if (inTitle) {
-      const index = Math.max(0, firstTokenIndex(titleFolded, tokens));
-      const windowed = windowSnippet(doc.title, index, tokens[0].length, snippetLength);
+      const match = firstTokenMatch(titleFolded, tokens);
+      const index = Math.max(0, match.index);
+      const windowed = windowSnippet(doc.title, index, match.token.length, snippetLength);
       hits.push({
         sessionId: doc.sessionId,
         title: doc.title || "未命名会话",
         updatedAt: doc.updatedAt,
         snippet: windowed.snippet,
         matchStart: windowed.matchStart,
-        matchLength: tokens[0].length,
+        matchLength: match.token.length,
         field: "title",
         rank: 0,
       });
       continue;
     }
 
-    const index = firstTokenIndex(bodyFolded, tokens);
-    const windowed = windowSnippet(doc.body, index, tokens[0].length, snippetLength);
+    const match = firstTokenMatch(bodyFolded, tokens);
+    const windowed = windowSnippet(doc.body, match.index, match.token.length, snippetLength);
     hits.push({
       sessionId: doc.sessionId,
       title: doc.title || "未命名会话",
       updatedAt: doc.updatedAt,
       snippet: windowed.snippet,
       matchStart: windowed.matchStart,
-      matchLength: tokens[0].length,
+      matchLength: match.token.length,
       field: "body",
       rank: 1,
     });
