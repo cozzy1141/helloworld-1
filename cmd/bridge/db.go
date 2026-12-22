@@ -774,7 +774,9 @@ func dbPruneLaneEvents(dbPath string, maxAgeDays, maxRows int64, dryRun, jsonOut
 	var store *bridgedb.Store
 	var err error
 	if dryRun {
-		store, err = bridgedb.OpenPassiveReadOnly(ctx, dbPath)
+		// A WAL-consistent snapshot: immutable=1 would ignore -wal and make
+		// the dry-run inventory smaller than the apply scope.
+		store, err = bridgedb.OpenSnapshotReadOnly(ctx, dbPath)
 	} else {
 		store, err = bridgedb.Open(ctx, bridgedb.Options{Path: dbPath, Role: "db-cli", NoRegister: true})
 	}
@@ -824,7 +826,9 @@ func dbPruneLaneInbox(dbPath string, maxAgeDays, maxRows int64, dryRun, jsonOut 
 	var store *bridgedb.Store
 	var err error
 	if dryRun {
-		store, err = bridgedb.OpenPassiveReadOnly(ctx, dbPath)
+		// Same WAL-consistent snapshot as prune-lane-events: the inventory
+		// must cover every row apply can delete.
+		store, err = bridgedb.OpenSnapshotReadOnly(ctx, dbPath)
 	} else {
 		store, err = bridgedb.Open(ctx, bridgedb.Options{Path: dbPath, Role: "db-cli", NoRegister: true})
 	}
@@ -846,11 +850,16 @@ func dbPruneLaneInbox(dbPath string, maxAgeDays, maxRows int64, dryRun, jsonOut 
 }
 
 func dbCheckpointWAL(dbPath, mode string, dryRun, jsonOut bool) {
+	// Validate the mode before the missing-DB shortcut: a bogus -wal-mode
+	// must fail closed even when there is no database to inspect.
+	res, err := bridgedb.InspectWALCheckpoint(dbPath, mode)
+	if err != nil {
+		dbImportErr("checkpoint-wal", err, jsonOut)
+	}
 	if _, err := os.Stat(dbPath); err != nil {
 		if !os.IsNotExist(err) {
 			dbImportErr("checkpoint-wal", err, jsonOut)
 		}
-		res, _ := bridgedb.InspectWALCheckpoint(dbPath, mode)
 		res.DryRun = dryRun
 		if jsonOut {
 			writeJSON(os.Stdout, map[string]any{"ok": true, "db_path": dbPath, "missing_db": true, "checkpoint": res})
@@ -862,10 +871,6 @@ func dbCheckpointWAL(dbPath, mode string, dryRun, jsonOut bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	if dryRun {
-		res, err := bridgedb.InspectWALCheckpoint(dbPath, mode)
-		if err != nil {
-			dbImportErr("checkpoint-wal", err, jsonOut)
-		}
 		if jsonOut {
 			writeJSON(os.Stdout, map[string]any{"ok": true, "db_path": dbPath, "missing_db": false, "checkpoint": res})
 		} else {
@@ -879,7 +884,7 @@ func dbCheckpointWAL(dbPath, mode string, dryRun, jsonOut bool) {
 		dbImportErr("checkpoint-wal", err, jsonOut)
 	}
 	defer store.Close()
-	res, err := store.CheckpointWAL(ctx, mode, false)
+	res, err = store.CheckpointWAL(ctx, mode, false)
 	if err != nil {
 		dbImportErr("checkpoint-wal", err, jsonOut)
 	}

@@ -787,6 +787,21 @@ def _plan_lane_inbox(policy, roots, now, tier, actions, plans, summary):
             _add_item(plans, "lane-inbox", lane_dir, "skip", 0,
                       "uncertain-no-events:keep")
             continue
+        # Pin the stat identity the classification below is based on. A
+        # same-name rewrite between load_lane and the delete snapshot changes
+        # mtime even when seq/kind look unchanged.
+        base_stats = {}
+        for ev in info["events"]:
+            try:
+                st = os.lstat(ev["_path"])
+            except OSError as exc:
+                base_stats = None
+                _add_item(plans, "lane-inbox", lane_dir, "skip", 0,
+                          "uncertain-stat-error:%s" % exc)
+                break
+            base_stats[ev["_file"]] = (st.st_ino, st.st_size, st.st_mtime_ns)
+        if base_stats is None:
+            continue
         if info["gaps"] or info["duplicates"] or info["malformed"]:
             why = []
             if info["gaps"]:
@@ -812,6 +827,37 @@ def _plan_lane_inbox(policy, roots, now, tier, actions, plans, summary):
         if not ok:
             _add_item(plans, "lane-inbox", lane_dir, "skip", 0, why)
             continue
+        # The snapshot above is what apply will revalidate against. Re-read the
+        # lane now: an event that landed between load_lane and the snapshot
+        # would otherwise be deleted without ever being classified.
+        try:
+            again = LI.load_lane(root, lane_id)
+        except Exception as exc:
+            _add_item(plans, "lane-inbox", lane_dir, "skip", 0,
+                      "uncertain-reread-error:%s" % exc)
+            continue
+        snap = {rec["name"]: rec for rec in files}
+        changed = bool(again["gaps"] or again["duplicates"]
+                       or again["malformed"]
+                       or again["events"] != info["events"])
+        if not changed:
+            for ev in again["events"]:
+                rec = snap.get(ev["_file"])
+                try:
+                    st = os.lstat(ev["_path"])
+                except OSError:
+                    changed = True
+                    break
+                if rec is None or base_stats.get(ev["_file"]) != (
+                        st.st_ino, st.st_size, st.st_mtime_ns) or (
+                        rec["ino"], rec["size"], rec["mtime_ns"]) != (
+                        st.st_ino, st.st_size, st.st_mtime_ns):
+                    changed = True
+                    break
+        if changed:
+            _add_item(plans, "lane-inbox", lane_dir, "skip", 0,
+                      "changed-during-scan:keep")
+            continue
         mtimes = [rec["mtime_ns"] for rec in files
                   if not rec["name"].startswith(".")]
         if not mtimes:
@@ -835,7 +881,10 @@ def _plan_lane_inbox(policy, roots, now, tier, actions, plans, summary):
                       % (age_hours, settle_hours, len(info["events"])),
             "op": "delete_lane_inbox",
             "meta": {"lane_id": lane_id, "files": files,
-                     "root": root},
+                     "root": root,
+                     "max_seq": int(info["events"][-1]["seq"]),
+                     "event_count": len(info["events"]),
+                     "latest_mtime_ns": int(latest_ns)},
             "mtime_ns": int(latest_ns),
         })
 
@@ -970,6 +1019,8 @@ def _plan_bridge_db(policy, roots, tier, actions, plans, summary, args):
 def _apply_delete_lane_inbox(item):
     lane_dir = item["path"]
     meta = item.get("meta") or {}
+    root = meta.get("root") or os.path.dirname(lane_dir)
+    lane_id = meta.get("lane_id") or os.path.basename(lane_dir)
     if os.path.islink(lane_dir) or not os.path.isdir(lane_dir):
         return False, 0, "changed-before-rmtree"
     ok, why, files, total = _lane_inbox_entries(lane_dir)
@@ -978,9 +1029,37 @@ def _apply_delete_lane_inbox(item):
     expected = meta.get("files")
     if isinstance(expected, list) and files != expected:
         return False, 0, "changed-before-rmtree"
+    # Revalidate seq/mtime after the snapshot and immediately before the
+    # delete: a new event or same-name rewrite in that window must skip.
+    try:
+        again = LI.load_lane(root, lane_id)
+    except Exception as exc:
+        return False, 0, "candidate-revalidation-failed:%s" % exc
+    events = again.get("events") or []
+    max_seq = int(events[-1].get("seq") or 0) if events else 0
+    if (again.get("gaps") or again.get("duplicates")
+            or again.get("malformed")
+            or max_seq != int(meta.get("max_seq") or 0)
+            or len(events) != int(meta.get("event_count") or 0)):
+        return False, 0, "changed-before-rmtree"
+    snap = {rec["name"]: rec for rec in files}
+    for ev in events:
+        rec = snap.get(ev.get("_file"))
+        try:
+            st = os.lstat(ev["_path"])
+        except OSError as exc:
+            return False, 0, "candidate-revalidation-failed:%s" % exc
+        if rec is None or (rec["ino"], rec["size"], rec["mtime_ns"]) != (
+                st.st_ino, st.st_size, st.st_mtime_ns):
+            return False, 0, "changed-before-rmtree"
+    mtimes = [rec["mtime_ns"] for rec in files
+              if not rec["name"].startswith(".")]
+    if mtimes and meta.get("latest_mtime_ns") is not None \
+            and max(mtimes) != int(meta["latest_mtime_ns"]):
+        return False, 0, "changed-before-rmtree"
     try:
         shutil.rmtree(lane_dir)
-        SA._fsync_dir(meta.get("root") or os.path.dirname(lane_dir) or ".")
+        SA._fsync_dir(root or ".")
     except OSError as exc:
         return False, 0, "rmtree-error:%s" % exc
     return True, int(total), "deleted-lane-inbox"
