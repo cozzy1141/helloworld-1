@@ -643,7 +643,7 @@ class DiskRetentionUncoveredSourcesTest(unittest.TestCase):
         self.blocked_old = lane("lane-blocked-old", ["start", "blocked"], 60)
         self.gap_old = lane("lane-gap-old", ["start", "done"], 60, skip_seq=2)
         self.done_recent = lane(
-            "lane-done-recent", ["start", "done"], 1)
+            "lane-done-recent", ["start", "done"], 0.5)
         self.alert_old = lane(
             "disk-watermark-alerts", ["start", "done"], 60)
         self.assertTrue(any("-done-" in p.name and p.name.endswith(".json")
@@ -711,6 +711,7 @@ class DiskRetentionUncoveredSourcesTest(unittest.TestCase):
                "--lock", str(self.lock),
                "--state", str(self.state),
                "--bridge-bin", str(self.bridge_bin),
+               "--lane-inbox-root", str(self.tmp / "alert-inbox"),
                "--now", str(time.time())] + list(extra)
         proc = subprocess.run(cmd, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, text=True, env=e,
@@ -781,7 +782,9 @@ class DiskRetentionUncoveredSourcesTest(unittest.TestCase):
             if e.get("data_class") in ("lane-inbox", "bridge-db-lane-events",
                                        "bridge-db-wal"):
                 self.assertEqual(e.get("action"), "skip", e)
-                self.assertIn("defer-tier-normal", e.get("reason", ""), e)
+                if e.get("data_class") != "lane-inbox" \
+                        or e.get("path") == str(self.done_old):
+                    self.assertIn("defer-tier-normal", e.get("reason", ""), e)
         # low: watermark triggers real candidate actions
         proc, ev = self.run_tool("--disk-free-gib", "9.0")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
@@ -816,7 +819,8 @@ class DiskRetentionUncoveredSourcesTest(unittest.TestCase):
         for keep in (self.start_old, self.blocked_old, self.gap_old,
                      self.done_recent, self.alert_old):
             self.assertTrue(keep.exists(), keep)
-        self.assertEqual(Path(str(self.db) + "-wal").stat().st_size, 0)
+        wal_path = Path(str(self.db) + "-wal")
+        self.assertTrue(not wal_path.exists() or wal_path.stat().st_size == 0)
         conn = sqlite3.connect(str(self.db))
         rows = [r[0] for r in conn.execute(
             "SELECT lane_id FROM lane_events ORDER BY event_id")]
