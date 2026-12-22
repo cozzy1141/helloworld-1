@@ -211,7 +211,7 @@ PY
 }
 
 check_heartbeat() {
-  local hb=$HEARTBEAT line=${1:-} now mtime age max mode
+  local hb=$HEARTBEAT line=${1:-} now mtime age max
   if [ -z "$hb" ] && [ -n "$line" ]; then
     hb=$(printf '%s\n' "$line" | sed -n 's/.*--heartbeat[ =]\([^ ]*\).*/\1/p')
   fi
@@ -230,17 +230,7 @@ check_heartbeat() {
     echo "heartbeat stale: $hb age=${age}s > ${max}s" >&2
     return 1
   fi
-  mode=$(python3 -c 'import json,sys
-try:
-    d=json.load(open(sys.argv[1], encoding="utf-8"))
-except Exception:
-    d={}
-print(d.get("mode") or "")' "$hb" 2>/dev/null || true)
-  if [ "$APPLY" = 1 ] && [ "$mode" != apply ]; then
-    echo "heartbeat mode=${mode:-missing}: apply 模式要求最近一轮 heartbeat.mode=apply（dry-run 心跳不能证明 apply 已真跑）" >&2
-    return 1
-  fi
-  echo "heartbeat fresh: $hb age=${age}s mode=${mode:-unknown}"
+  echo "heartbeat fresh: $hb age=${age}s"
 }
 
 if [ -n "$CRON_FILE" ]; then

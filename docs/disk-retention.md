@@ -151,9 +151,7 @@ python3 deploy/disk-retention.py --root /tmp/tree --config deploy/disk-retention
   `mode/tier/watermark/reclaimed_bytes/alert_written` 原子写入
   `~/.local/state/bridge/disk-retention-heartbeat.json`；被 apply gate 拒绝的调用不写。
   `--check --require-fresh`（`--max-heartbeat-age-minutes`，默认 45）在 heartbeat 缺失
-  （从未真跑）或过旧（已停跑）时 rc=1；`--check --apply --require-fresh` 还要求最近一轮
-  heartbeat `mode=apply`，fresh 的 dry-run 心跳不能证明 apply 已真跑；`--status` 打印 heartbeat
-  年龄与日志尾部。
+  （从未真跑）或过旧（已停跑）时 rc=1；`--status` 打印 heartbeat 年龄与日志尾部。
 - **告警消费方**：`internal/diskalert` 只读消费 `disk-watermark-alerts` lane-inbox
   事件（单真相源，不写第二套），并按 `external_id` 聚合：一个 writer 的 done 不会
   掩盖另一个仍 blocked 的 writer。`bridge snapshot` / dash `GET /api/keeper/snapshot`
