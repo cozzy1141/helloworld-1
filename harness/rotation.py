@@ -2525,11 +2525,20 @@ def _pool_replace_dead(
     dead = [lease for lease in leases if lease.role == ROLE_POOL and lease.status in (LOST, FAILED)]
     if not dead:
         return []
-    if any(lease.role == ROLE_POOL and lease.status == STARTING for lease in leases):
-        # pool bootstrap 可能只是慢，不是死；同一成员已有替换在 STARTING 时
-        # 不重复补（跨账号并行只用于 warm successor，见 _capacity_actions /
-        # _plan_rotation；pool 每 tick 最多补 1 台）。
-        return []
+    starting = [
+        lease for lease in leases if lease.role == ROLE_POOL and lease.status == STARTING
+    ]
+    if starting:
+        # pool bootstrap 可能只是慢，不是死：grace 内的 STARTING 不重复补。
+        # 超过 bringup_grace_s 仍 STARTING = 卡住，不能让失联成员永远等它；
+        # 并行上限沿用 max_parallel_bringups（与 _capacity_actions 同口径）。
+        parallel_limit = max(1, int(cfg.max_parallel_bringups or 1))
+        if len(starting) >= parallel_limit:
+            return []
+        for lease in starting:
+            ref = lease.started or lease.created or now
+            if now - float(ref) < float(cfg.bringup_grace_s):
+                return []
     if _in_rotation_lead_window(out.active, out.warm, now, cfg):
         return []
     failed_accounts = {lease.account for lease in dead if lease.account}
