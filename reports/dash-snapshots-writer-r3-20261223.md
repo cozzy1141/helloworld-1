@@ -242,8 +242,17 @@ DIFF_CHECK_BASE_RC=0
 ## 9. 自核
 
 - 本地分支头（本报告提交前）：`8d433d50`（code/registry commits `d472cca6` → `9c18d8eb` → `0b49e9c3` → `8d433d50`），基于 `b861e525`。
-- 推送后执行 `git ls-remote origin refs/heads/fix/dash-snapshots-writer-r3-20261223 refs/heads/main refs/heads/beta` 自核本支远端头与本地 HEAD 一致；最终 SHA 见 lane_notify(kind=done) 摘要（报告无法自包含本报告提交后的 SHA）。
-- 只推 `fix/dash-snapshots-writer-r3-20261223`；未直推 main/beta；未删分支；未部署/未重启；`main`/`beta` 远端头保持 `b861e525`（推送时复核）。
+- 推送后执行 `git ls-remote origin refs/heads/fix/dash-snapshots-writer-r3-20261223 refs/heads/main refs/heads/beta` 自核原文：
+
+```text
+56b735614eb3ab27e960e032761b24c682528693	refs/heads/beta
+bb6d7d7bc98e18489010e3d551da54e9e07f4700	refs/heads/fix/dash-snapshots-writer-r3-20261223
+b861e525fe6112988d32958a519ff24c5a6a44f3	refs/heads/main
+LS_REMOTE_RC=0
+```
+
+- 本支远端头 `bb6d7d7b...` 与本地 HEAD 一致；只推 `fix/dash-snapshots-writer-r3-20261223`；未直推 main/beta（推送后 main=`b861e525`、beta=`56b7356`，本支未改动二者）；未删分支；未部署/未重启。
+- 本报告提交后追加一次纯文档修正以记录上述自核原文；最终分支头以最后一次推送后 `git ls-remote` 与 lane_notify(kind=done) 摘要为准（报告无法自包含自身提交后的 SHA）。
 - Marker：`DASH-SNAPSHOTS-WRITER-R3-DONE`
 
 DASH-SNAPSHOTS-WRITER-R3-DONE
