@@ -6,6 +6,7 @@
 - Base: `358e4f7` (`origin/beta`, merge-batch 1948 settlement; schema high-water 18)
 - Fail-first fixture commit: `be44126`
 - Implementation commit: `79bd780`
+- Published head before final report touch: `b7ce40d` (merge commit, fast-forwardable from both old lane tip `ac4df1d` and current beta `358e4f7`; tree identical to tested `a424c29`)
 - Settlement report commit: branch HEAD (self-checked with `ls-remote` after push)
 - Scope: own branch only; no merge into beta/main; no branch deletion; no changes to 7983 surface (`internal/bridgedb/schema_verify_f1_test.go`, `scripts/verify-schema-v12-rollback-20261221.sh`, `reports/schema-verify-f1-20261222.md`).
 - Supersedes the unmerged `ac4df1d` tip of the same branch (based on old `9e89ae6`); rebuilt directly on current `origin/beta` so it merges fast-forward/cleanly and does not delete later beta work.
@@ -17,6 +18,7 @@
 - `/work/bridge` is a git repo; `git config --get-regexp insteadOf` rewrites GitHub/clone URLs to broker `https://code.stickland.top/v1/cred/v1/git/git/github/`; `origin` fetch/push uses that broker URL.
 - Unique-suffix isolated worktree: `/work/bridge-schema-v14-a8ffa7a0`; session-specific temp dir: `/tmp/lane-schema-v14-a8ffa7a0`; did not write in shared `/work/bridge` checkout.
 - No anonymous direct GitHub access; no `--no-filter`/`--unshallow`/`--find-object`; no bulk whole-file report reads.
+- Credential broker denied force-push (`HTTP 403` with `--force-with-lease`); published via normal fast-forward push of merge commit `b7ce40d` (parents: old lane tip `ac4df1d` + tested branch `a424c29`), preserving both histories and the exact tested tree.
 
 ## Missing references (UNKNOWN, not PASS)
 
