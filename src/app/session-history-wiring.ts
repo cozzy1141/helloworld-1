@@ -164,6 +164,28 @@ function newest(a: StoredSession, b: StoredSession): StoredSession {
   return a.updatedAt >= b.updatedAt ? a : b;
 }
 
+/**
+ * A fresh, untouched session snapshot is a header-only export:
+ * `{"opencodeSessionId":"…","title":"未命名会话"}\n` with zero entries.
+ * That is a valid restorable session (empty pane), not corrupt bytes. Only a
+ * single typeless JSON object line carrying an opencodeSessionId qualifies;
+ * garbage like `{not jsonl` still fails as PARSE_FAILED/NO_ENTRIES.
+ */
+function isHeaderOnlyExport(jsonl: string): boolean {
+  const lines = jsonl.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0);
+  if (lines.length !== 1) return false;
+  let value: unknown;
+  try {
+    value = JSON.parse(lines[0]);
+  } catch {
+    return false;
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const object = value as Record<string, unknown>;
+  if (typeof object.type === "string") return false;
+  return typeof object.opencodeSessionId === "string" && object.opencodeSessionId.length > 0;
+}
+
 export class SessionHistoryGateway {
   private readonly history: SessionHistoryGatewayDeps["history"];
   private readonly sessions: SessionHistoryGatewayDeps["sessions"];
@@ -270,9 +292,9 @@ export class SessionHistoryGateway {
         detail: error instanceof Error ? error.message : "DECODE_FAILED",
       };
     }
-    if (decoded.entries === 0) {
-      // A session record with no entries cannot restore to anything the shell
-      // can render; reporting success here would open an empty look-alike.
+    if (decoded.entries === 0 && !isHeaderOnlyExport(chosen.record.jsonl)) {
+      // A corrupt record with no parsable entries cannot restore to anything
+      // the shell can render; a legitimate header-only empty session can.
       return { ok: false, id, source: chosen.source, reason: "PARSE_FAILED", detail: "NO_ENTRIES" };
     }
     if (chosen.source === "durable") {

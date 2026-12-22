@@ -1,0 +1,16 @@
+TAP version 13
+# Subtest: VERIFY42 refresh: mirror keeps one unnamed boot record and new-task survives reload
+ok 1 - VERIFY42 refresh: mirror keeps one unnamed boot record and new-task survives reload
+  ---
+  duration_ms: 1458.854248
+  type: 'test'
+  ...
+1..1
+# tests 1
+# suites 0
+# pass 1
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 2620.600085

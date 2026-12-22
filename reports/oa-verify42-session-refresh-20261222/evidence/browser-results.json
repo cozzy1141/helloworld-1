@@ -1,0 +1,109 @@
+[
+  {
+    "id": "A0",
+    "name": "main page real startup",
+    "status": "PASS",
+    "detail": {
+      "http": 200,
+      "title": "one-agent",
+      "bootGone": true
+    }
+  },
+  {
+    "id": "D1",
+    "name": "unnamed session after reload (VERIFY42 refresh)",
+    "status": "PASS",
+    "detail": {
+      "before": [
+        "0173e446-c197-4f6d-b736-cca3f372763b"
+      ],
+      "after": [
+        "0173e446-c197-4f6d-b736-cca3f372763b"
+      ],
+      "activeBefore": "0173e446-c197-4f6d-b736-cca3f372763b",
+      "activeAfter": "0173e446-c197-4f6d-b736-cca3f372763b"
+    }
+  },
+  {
+    "id": "A1",
+    "name": "desktop console/page errors",
+    "status": "PASS",
+    "detail": {
+      "errors": []
+    }
+  },
+  {
+    "id": "B1",
+    "name": "new task creates a row and the same row is restored after reload",
+    "status": "PASS",
+    "detail": {
+      "r0": 1,
+      "r1": 2,
+      "r2": 2,
+      "active0": "c2e83f27-8896-453c-b89f-abdf10478644",
+      "active1": "8a5b3b1f-a473-4b32-acdb-650847774fa5",
+      "active2": "8a5b3b1f-a473-4b32-acdb-650847774fa5"
+    }
+  },
+  {
+    "id": "B2",
+    "name": "new-task console/page errors",
+    "status": "PASS",
+    "detail": {
+      "errors": []
+    }
+  },
+  {
+    "id": "C-390x844",
+    "name": "narrow viewport: no horizontal overflow, composer in view, drawer opens/closes",
+    "status": "PASS",
+    "detail": {
+      "innerWidth": 390,
+      "scrollWidth": 390,
+      "composer": {
+        "x": 12,
+        "y": 678.5,
+        "width": 366,
+        "height": 77.5
+      },
+      "drawerOpen": "true",
+      "drawerClosed": "false",
+      "errors": []
+    }
+  },
+  {
+    "id": "C-320x568",
+    "name": "narrow viewport: no horizontal overflow, composer in view, drawer opens/closes",
+    "status": "PASS",
+    "detail": {
+      "innerWidth": 320,
+      "scrollWidth": 320,
+      "composer": {
+        "x": 12,
+        "y": 402.5,
+        "width": 296,
+        "height": 77.5
+      },
+      "drawerOpen": "true",
+      "drawerClosed": "false",
+      "errors": []
+    }
+  },
+  {
+    "id": "E1",
+    "name": "logs page real startup",
+    "status": "PASS",
+    "detail": {
+      "http": 200,
+      "title": "one agent · 日志台"
+    }
+  },
+  {
+    "id": "E2",
+    "name": "logs page console/page errors",
+    "status": "PASS",
+    "detail": {
+      "errors": []
+    }
+  }
+]

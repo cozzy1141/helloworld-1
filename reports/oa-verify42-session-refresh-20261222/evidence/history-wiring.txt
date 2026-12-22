@@ -1,0 +1,88 @@
+TAP version 13
+# Subtest: list: a durable-only record (mirror evicted) is listed and hydrated into the mirror
+ok 1 - list: a durable-only record (mirror evicted) is listed and hydrated into the mirror
+  ---
+  duration_ms: 53.296273
+  type: 'test'
+  ...
+# Subtest: list: newest-per-id wins and mirror-only rows survive the durable merge
+ok 2 - list: newest-per-id wins and mirror-only rows survive the durable merge
+  ---
+  duration_ms: 12.05614
+  type: 'test'
+  ...
+# Subtest: list: durable read failure degrades to mirror and says so (never throws, never empties)
+ok 3 - list: durable read failure degrades to mirror and says so (never throws, never empties)
+  ---
+  duration_ms: 5.730829
+  type: 'test'
+  ...
+# Subtest: restore: durable-only session restores with byte-identical JSONL and real entry count
+ok 4 - restore: durable-only session restores with byte-identical JSONL and real entry count
+  ---
+  duration_ms: 34.41137
+  type: 'test'
+  ...
+# Subtest: restore: mirror hit works without a durable read; missing id reports NOT_FOUND
+ok 5 - restore: mirror hit works without a durable read; missing id reports NOT_FOUND
+  ---
+  duration_ms: 12.619199
+  type: 'test'
+  ...
+# Subtest: restore: corrupt durable bytes fail loudly as PARSE_FAILED and do not reach the manager
+ok 6 - restore: corrupt durable bytes fail loudly as PARSE_FAILED and do not reach the manager
+  ---
+  duration_ms: 1.197235
+  type: 'test'
+  ...
+# Subtest: delete: removes the mirror row and the durable record as one operation
+ok 7 - delete: removes the mirror row and the durable record as one operation
+  ---
+  duration_ms: 14.391614
+  type: 'test'
+  ...
+# Subtest: delete: a durable delete failure rolls the row back and reports DELETE_FAILED (no silent resurrection)
+ok 8 - delete: a durable delete failure rolls the row back and reports DELETE_FAILED (no silent resurrection)
+  ---
+  duration_ms: 19.498747
+  type: 'test'
+  ...
+# Subtest: delete: unknown id is an idempotent no-op and concurrent deletes of one id coalesce
+ok 9 - delete: unknown id is an idempotent no-op and concurrent deletes of one id coalesce
+  ---
+  duration_ms: 12.016886
+  type: 'test'
+  ...
+# Subtest: delete: no durable layer → mirror delete is final and honest about it
+ok 10 - delete: no durable layer → mirror delete is final and honest about it
+  ---
+  duration_ms: 9.307591
+  type: 'test'
+  ...
+# Subtest: secret surface: CREDENTIAL_SHAPES block and the 128 cap are byte-identical to the locked baseline
+ok 11 - secret surface: CREDENTIAL_SHAPES block and the 128 cap are byte-identical to the locked baseline
+  ---
+  duration_ms: 7.185879
+  type: 'test'
+  ...
+# Subtest: secret surface: 128-value cap holds for the gateway's whitelist and shape redaction is unchanged
+ok 12 - secret surface: 128-value cap holds for the gateway's whitelist and shape redaction is unchanged
+  ---
+  duration_ms: 16.402724
+  type: 'test'
+  ...
+# Subtest: secret surface: nothing the gateway lists or restores carries a plaintext secret
+ok 13 - secret surface: nothing the gateway lists or restores carries a plaintext secret
+  ---
+  duration_ms: 25.199027
+  type: 'test'
+  ...
+1..13
+# tests 13
+# suites 0
+# pass 13
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 1682.203398
