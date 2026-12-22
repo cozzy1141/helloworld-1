@@ -29,6 +29,12 @@ func (l *Ledger) QueueEntriesFromUnified(ctx context.Context) ([]QueueEntry, err
 			&e.DispatchedAt, &e.FinishedAt, &e.LastError); err != nil {
 			return nil, fmt.Errorf("lanelledger: scan lane_queue: %w", err)
 		}
+		// Lane snapshots are synthetic queue rows derived from lanes that never
+		// had a real dispatch_id. Do not feed them back into lane fields or the
+		// dispatch plan as if they were real queue tickets.
+		if isLaneSnapshotDispatchID(e.DispatchID) {
+			continue
+		}
 		if strings.HasPrefix(strings.TrimSpace(payload), "{") {
 			m := unmarshalMap(payload)
 			mergeStrings(&e.Model, strAny(m["model"]))
