@@ -49,13 +49,19 @@ def strip(path, target):
     target = int(target)
     c = conn(path)
     try:
+        # Drop additive objects from every layer above the requested fixture
+        # target. Timestamp migrations allocate their compatibility version
+        # dynamically, so the ledger rows are removed by version range rather
+        # than by a hardcoded id.
+        if target < 14:
+            for t in ("pipeline_events", "trains", "changes"):
+                c.execute("DROP TABLE IF EXISTS " + t)
         if target < 13:
             c.execute("DROP TABLE IF EXISTS lane_events")
-            c.execute("DELETE FROM schema_migrations WHERE version=13")
         if target < 12:
             for t in ("dynconc_metrics", "dynconc_ticks", "dynconc_state", "dynconc_policy"):
                 c.execute("DROP TABLE IF EXISTS " + t)
-            c.execute("DELETE FROM schema_migrations WHERE version=12")
+        c.execute("DELETE FROM schema_migrations WHERE version > ?", (target,))
         c.commit()
     finally:
         c.close()
@@ -179,23 +185,47 @@ if ! go build -C "$REPO" -o "$BIN" ./cmd/bridge; then
 fi
 record PASS build_current_binary "built current bridge binary"
 
+# Current schema version is derived from the built binary's migration set --
+# never hardcoded. The cold-start fixture then cross-checks the binary's
+# declared health high-water against that same value.
+DERIVE_DB="$WORK/derive-current.db"
+if "$BIN" db migrate -db "$DERIVE_DB" -json >"$WORK/derive.out" 2>"$WORK/derive.err"; then
+  CURRENT_SCHEMA=$(dbt meta "$DERIVE_DB" | python3 -c 'import json,sys; print(json.load(sys.stdin)["max"])')
+  case "$CURRENT_SCHEMA" in
+    ''|*[!0-9]*) record FAIL derive_current_schema "non-numeric CURRENT_SCHEMA='$CURRENT_SCHEMA'" ; echo "SUMMARY pass=$PASSES fail=$FAILS unknown=$UNKNOWNS" ; exit 1 ;;
+  esac
+  export CURRENT_SCHEMA
+  record PASS derive_current_schema "CURRENT_SCHEMA=$CURRENT_SCHEMA from built binary migration set (single source of truth)"
+else
+  record FAIL derive_current_schema "could not migrate derivation db: $(cat "$WORK/derive.err")"
+  echo "SUMMARY pass=$PASSES fail=$FAILS unknown=$UNKNOWNS"
+  exit 1
+fi
+
 # 1. Empty database cold start.
 DB="$WORK/empty.db"
 if "$BIN" db migrate -db "$DB" -json >"$WORK/empty.out" 2>"$WORK/empty.err" &&
    "$BIN" db health -db "$DB" -json >"$WORK/empty-health.out" 2>"$WORK/empty-health.err"; then
   meta=$(dbt meta "$DB")
-  if META="$meta" python3 - <<'PY'
+  if META="$meta" HEALTH="$(cat "$WORK/empty-health.out")" CURRENT="$CURRENT_SCHEMA" python3 - <<'PY'
 import json, os
 m = json.loads(os.environ["META"])
-ok = m["max"] == 13 and [x[0] for x in m["migrations"]] == list(range(1,14))
+cur = int(os.environ["CURRENT"])
+h = json.loads(os.environ["HEALTH"])
+ok = m["max"] == cur and [x[0] for x in m["migrations"]] == list(range(1,cur+1))
+ok = ok and h.get("health",{}).get("schema_version") == cur
+ok = ok and h.get("health",{}).get("binary_schema_version") == cur
 for t in ("dynconc_policy","dynconc_state","dynconc_ticks","dynconc_metrics","lane_events"):
     ok = ok and t in m["tables"]
+if cur >= 14:
+    for t in ("changes","trains","pipeline_events"):
+        ok = ok and t in m["tables"]
 for i in ("idx_dynconc_ticks_at","idx_dynconc_metrics_group"):
     ok = ok and i in m["indexes"]
 raise SystemExit(0 if ok else 1)
 PY
   then
-    record PASS coldstart_empty_db "bridge db migrate+health rc=0, schema=13, v12 dynconc tables/indexes present"
+    record PASS coldstart_empty_db "bridge db migrate+health rc=0, schema=$CURRENT_SCHEMA, v12 dynconc tables/indexes present"
   else
     record FAIL coldstart_empty_db "schema shape mismatch: $meta"
   fi
@@ -212,11 +242,12 @@ v11meta=$(dbt meta "$DB")
 if "$BIN" db migrate -db "$DB" -json >"$WORK/v11-up.out" 2>"$WORK/v11-up.err"; then
   meta=$(dbt meta "$DB")
   got=$(dbt old-get "$DB")
-  if V11="$v11meta" META="$meta" GOT="$got" python3 - <<'PY'
+  if V11="$v11meta" META="$meta" GOT="$got" CURRENT="$CURRENT_SCHEMA" python3 - <<'PY'
 import json, os
 v11 = json.loads(os.environ["V11"]); m = json.loads(os.environ["META"])
+cur = int(os.environ["CURRENT"])
 ok = v11["max"] == 11 and "dynconc_policy" not in v11["tables"]
-ok = ok and m["max"] == 13
+ok = ok and m["max"] == cur
 names = {x[0]: x[1] for x in m["migrations"]}
 ok = ok and names.get(12) == "dynconc_shadow_controller" and names.get(13) == "lane_events"
 for t in ("dynconc_policy","dynconc_state","dynconc_ticks","dynconc_metrics","lane_events"):
@@ -225,7 +256,7 @@ ok = ok and os.environ["GOT"] == "424242"
 raise SystemExit(0 if ok else 1)
 PY
   then
-    record PASS old_v11_upgrade_through_v12 "v11 -> v13 applied v12 dynconc + v13 lane_events, old row preserved"
+    record PASS old_v11_upgrade_through_v12 "v11 -> v$CURRENT_SCHEMA applied v12 dynconc + v13 lane_events, old row preserved"
   else
     record FAIL old_v11_upgrade_through_v12 "post-upgrade mismatch meta=$meta old=$got"
   fi
@@ -246,11 +277,12 @@ if "$BIN" db migrate -db "$DB" -json >"$WORK/v12-up.out" 2>"$WORK/v12-up.err"; t
   meta=$(dbt meta "$DB")
   after=$(dbt counts "$DB")
   got=$(dbt old-get "$DB")
-  if V12="$v12meta" V12C="$v12counts" META="$meta" AFTER="$after" GOT="$got" python3 - <<'PY'
+  if V12="$v12meta" V12C="$v12counts" META="$meta" AFTER="$after" GOT="$got" CURRENT="$CURRENT_SCHEMA" python3 - <<'PY'
 import json, os
 v = json.loads(os.environ["V12"]); m = json.loads(os.environ["META"])
 vc = json.loads(os.environ["V12C"]); ac = json.loads(os.environ["AFTER"])
-ok = v["max"] == 12 and m["max"] == 13
+cur = int(os.environ["CURRENT"])
+ok = v["max"] == 12 and m["max"] == cur
 ok = ok and vc["dynconc_policy"] == 1 and vc["dynconc_ticks"] >= 1
 ok = ok and ac["dynconc_policy"] == vc["dynconc_policy"]
 ok = ok and ac["dynconc_ticks"] == vc["dynconc_ticks"]
@@ -260,7 +292,7 @@ ok = ok and os.environ["GOT"] == "515151"
 raise SystemExit(0 if ok else 1)
 PY
   then
-    record PASS v12_upgrade_to_current "v12 -> v13, dynconc rows/policy and old row preserved"
+    record PASS v12_upgrade_to_current "v12 -> v$CURRENT_SCHEMA, dynconc rows/policy and old row preserved"
   else
     record FAIL v12_upgrade_to_current "v12=$v12counts after=$after meta=$meta old=$got"
   fi
@@ -321,11 +353,12 @@ down_meta=$(dbt meta "$DB")
 if "$BIN" db migrate -db "$DB" -json >"$WORK/down-up.out" 2>"$WORK/down-up.err"; then
   up_meta=$(dbt meta "$DB")
   got=$(dbt old-get "$DB")
-  if DOWN="$down_meta" UP="$up_meta" GOT="$got" python3 - <<'PY'
+  if DOWN="$down_meta" UP="$up_meta" GOT="$got" CURRENT="$CURRENT_SCHEMA" python3 - <<'PY'
 import json, os
 d = json.loads(os.environ["DOWN"]); u = json.loads(os.environ["UP"])
+cur = int(os.environ["CURRENT"])
 ok = d["max"] == 11 and "dynconc_policy" not in d["tables"] and "lane_events" not in d["tables"]
-ok = ok and u["max"] == 13 and "dynconc_policy" in u["tables"] and "lane_events" in u["tables"]
+ok = ok and u["max"] == cur and "dynconc_policy" in u["tables"] and "lane_events" in u["tables"]
 ok = ok and os.environ["GOT"] == "727272"
 raise SystemExit(0 if ok else 1)
 PY
@@ -480,14 +513,15 @@ if dbt restore "$SNAP" "$DB" &&
    "$BIN" db migrate -db "$DB" -json >"$WORK/smoke-mig.out" 2>"$WORK/smoke-mig.err" &&
    "$BIN" dynconc status -db "$DB" -json >"$WORK/smoke-status.out" 2>"$WORK/smoke-status.err" &&
    "$BIN" dynconc tick -db "$DB" -json >"$WORK/smoke-tick.out" 2>"$WORK/smoke-tick.err"; then
-  if python3 - <<'PY' "$WORK/smoke-status.out" "$WORK/smoke-tick.out" "$WORK/smoke-mig.out"
-import json, sys
+  if CURRENT="$CURRENT_SCHEMA" python3 - <<'PY' "$WORK/smoke-status.out" "$WORK/smoke-tick.out" "$WORK/smoke-mig.out"
+import json, os, sys
 st = json.load(open(sys.argv[1]))
 tk = json.load(open(sys.argv[2]))
 mg = json.load(open(sys.argv[3]))
+cur = int(os.environ["CURRENT"])
 ok = st.get("policy",{}).get("baseline") == 15 and st.get("policy",{}).get("revision") == 1
 ok = ok and tk.get("decision",{}).get("tick_id","") != ""
-ok = ok and mg.get("health",{}).get("status") == "ok" and mg.get("health",{}).get("schema_version") == 13
+ok = ok and mg.get("health",{}).get("status") == "ok" and mg.get("health",{}).get("schema_version") == cur
 raise SystemExit(0 if ok else 1)
 PY
   then
