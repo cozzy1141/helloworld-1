@@ -99,8 +99,9 @@ func newReconcilerOwnerFlags(name string) (*flag.FlagSet, *reconcilerOwnerFlags)
 	// is the explicit escape hatch; shadow-only gating is forbidden here.
 	fs.BoolVar(&f.materialize, "materialize-queue-bindings", envBool("BRIDGE_OWNER_MATERIALIZE", true), "materialize lane_queue/lane_bindings real rows (env BRIDGE_OWNER_MATERIALIZE)")
 	// Default ON: the owner is also the production writer for changes/trains/
-	// pipeline_events. BRIDGE_OWNER_PIPELINE=0 is the explicit escape hatch.
-	fs.BoolVar(&f.materializePipe, "materialize-pipeline", envBool("BRIDGE_OWNER_PIPELINE", true), "materialize changes/trains/pipeline_events real rows (env BRIDGE_OWNER_PIPELINE)")
+	// train_changes/pipeline_events. BRIDGE_OWNER_PIPELINE=0 is the explicit
+	// escape hatch.
+	fs.BoolVar(&f.materializePipe, "materialize-pipeline", envBool("BRIDGE_OWNER_PIPELINE", true), "materialize changes/trains/train_changes/pipeline_events real rows (env BRIDGE_OWNER_PIPELINE)")
 	return fs, f
 }
 
@@ -112,6 +113,7 @@ type ownerTickSummary struct {
 	LaneEvents     int    `json:"lane_events"`
 	Changes        int    `json:"changes"`
 	Trains         int    `json:"trains"`
+	TrainChanges   int    `json:"train_changes"`
 	PipelineEvents int    `json:"pipeline_events"`
 	TickID         string `json:"tick_id"`
 	Desired        int    `json:"desired"`
@@ -147,8 +149,8 @@ func reconcilerOwnerServe(args []string) {
 		if f.jsonOut {
 			writeJSON(os.Stdout, sum)
 		} else {
-			fmt.Printf("reconciler-owner shadow tick: db=%s lanes=%d lane_events=%d changes=%d trains=%d pipeline_events=%d tick=%s desired=%d clamped=%d errors=%d mode=shadow\n",
-				sum.DB, sum.Lanes, sum.LaneEvents, sum.Changes, sum.Trains, sum.PipelineEvents, sum.TickID, sum.Desired, sum.Clamped, sum.Errors)
+			fmt.Printf("reconciler-owner shadow tick: db=%s lanes=%d lane_events=%d changes=%d trains=%d train_changes=%d pipeline_events=%d tick=%s desired=%d clamped=%d errors=%d mode=shadow\n",
+				sum.DB, sum.Lanes, sum.LaneEvents, sum.Changes, sum.Trains, sum.TrainChanges, sum.PipelineEvents, sum.TickID, sum.Desired, sum.Clamped, sum.Errors)
 		}
 		return nil
 	}
@@ -241,7 +243,8 @@ func runReconcilerOwnerTick(ctx context.Context, f reconcilerOwnerFlags) (ownerT
 	sum.Clamped = dec.Clamped
 	for table, dst := range map[string]*int{
 		"lane_events": &sum.LaneEvents, "changes": &sum.Changes,
-		"trains": &sum.Trains, "pipeline_events": &sum.PipelineEvents,
+		"trains": &sum.Trains, "train_changes": &sum.TrainChanges,
+		"pipeline_events": &sum.PipelineEvents,
 	} {
 		if err := db.SQL().QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table).Scan(dst); err != nil {
 			return sum, fmt.Errorf("count %s: %w", table, err)
@@ -313,7 +316,7 @@ func reconcilerOwnerStatus(args []string) {
 	}
 	defer db.Close()
 	counts := map[string]int{}
-	for _, table := range []string{"lanes", "lane_events", "lane_queue", "lane_bindings", "dynconc_ticks", "dynconc_state", "dynconc_metrics", "changes", "trains", "pipeline_events"} {
+	for _, table := range []string{"lanes", "lane_events", "lane_queue", "lane_bindings", "dynconc_ticks", "dynconc_state", "dynconc_metrics", "changes", "trains", "train_changes", "pipeline_events"} {
 		var n int
 		if err := db.SQL().QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table).Scan(&n); err == nil {
 			counts[table] = n
@@ -345,8 +348,8 @@ func printOwnerStatus(f *reconcilerOwnerFlags, out map[string]any) {
 		return
 	}
 	counts, _ := out["counts"].(map[string]int)
-	fmt.Printf("reconciler-owner status: mode=shadow path=%s status=%v lanes=%d lane_events=%d lane_queue=%d lane_bindings=%d dynconc_ticks=%d dynconc_state=%d dynconc_metrics=%d changes=%d trains=%d pipeline_events=%d latest_tick=%v fresh=%v age=%v max_age=%s\n",
+	fmt.Printf("reconciler-owner status: mode=shadow path=%s status=%v lanes=%d lane_events=%d lane_queue=%d lane_bindings=%d dynconc_ticks=%d dynconc_state=%d dynconc_metrics=%d changes=%d trains=%d train_changes=%d pipeline_events=%d latest_tick=%v fresh=%v age=%v max_age=%s\n",
 		f.db, out["status"], counts["lanes"], counts["lane_events"], counts["lane_queue"], counts["lane_bindings"],
-		counts["dynconc_ticks"], counts["dynconc_state"], counts["dynconc_metrics"], counts["changes"], counts["trains"], counts["pipeline_events"],
+		counts["dynconc_ticks"], counts["dynconc_state"], counts["dynconc_metrics"], counts["changes"], counts["trains"], counts["train_changes"], counts["pipeline_events"],
 		out["latest_tick"], out["fresh"], out["age"], f.maxAge)
 }

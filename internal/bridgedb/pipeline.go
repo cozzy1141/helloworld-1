@@ -14,9 +14,10 @@ import (
 // Pipeline change/train/event projection.
 //
 // changes and trains are current-state projections owned by the
-// reconciler-owner; pipeline_events is append-only history. No update/delete
-// API is exposed for pipeline_events, and event_key is stable so replaying the
-// same observation is a no-op instead of duplicating history.
+// reconciler-owner; train_changes is the explicit train<->change relation row
+// written in the same transaction; pipeline_events is append-only history. No
+// update/delete API is exposed for pipeline_events, and event_key is stable so
+// replaying the same observation is a no-op instead of duplicating history.
 
 const (
 	PipelineSourceOwner = "reconciler-owner"
@@ -60,6 +61,24 @@ type PipelineTrain struct {
 	MetadataJSON string `json:"metadata_json"`
 }
 
+// PipelineTrainChange is one row in the train_changes join table: the
+// explicit train<->change relation with the train payload snapshot.
+type PipelineTrainChange struct {
+	TrainID     string `json:"train_id"`
+	ChangeID    string `json:"change_id"`
+	Repo        string `json:"repo"`
+	Branch      string `json:"branch"`
+	LaneID      string `json:"lane_id"`
+	HeadSHA     string `json:"head_sha"`
+	Marker      string `json:"marker"`
+	State       string `json:"state"`
+	Phase       string `json:"phase"`
+	Source      string `json:"source"`
+	PayloadJSON string `json:"payload_json"`
+	CreatedAtMS int64  `json:"created_at_ms"`
+	UpdatedAtMS int64  `json:"updated_at_ms"`
+}
+
 // PipelineEvent is one immutable row in pipeline_events.
 type PipelineEvent struct {
 	EventID     int64  `json:"event_id"`
@@ -93,12 +112,13 @@ type PipelineWriteResult struct {
 	EventsAppended int            `json:"events_appended"`
 }
 
-// PipelineSnapshot is the reader view of the three pipeline tables.
+// PipelineSnapshot is the reader view of the pipeline tables.
 type PipelineSnapshot struct {
-	Changes []PipelineChange `json:"changes"`
-	Trains  []PipelineTrain  `json:"trains"`
-	Events  []PipelineEvent  `json:"pipeline_events"`
-	Counts  map[string]int   `json:"counts"`
+	Changes      []PipelineChange      `json:"changes"`
+	Trains       []PipelineTrain       `json:"trains"`
+	TrainChanges []PipelineTrainChange `json:"train_changes"`
+	Events       []PipelineEvent       `json:"pipeline_events"`
+	Counts       map[string]int        `json:"counts"`
 }
 
 // PipelineReconcileResult compares lanes against the pipeline projection.
@@ -106,13 +126,16 @@ type PipelineReconcileResult struct {
 	Lanes               int      `json:"lanes"`
 	Changes             int      `json:"changes"`
 	Trains              int      `json:"trains"`
+	TrainChanges        int      `json:"train_changes"`
 	Events              int      `json:"pipeline_events"`
 	MissingChanges      []string `json:"missing_changes,omitempty"`
 	MissingTrains       []string `json:"missing_trains,omitempty"`
+	MissingTrainChanges []string `json:"missing_train_changes,omitempty"`
 	MissingChangeEvents []string `json:"missing_change_events,omitempty"`
 	MissingTrainEvents  []string `json:"missing_train_events,omitempty"`
 	StateMismatches     []string `json:"state_mismatches,omitempty"`
 	OrphanChangeEvents  []string `json:"orphan_change_events,omitempty"`
+	OrphanTrainChanges  []string `json:"orphan_train_changes,omitempty"`
 	OK                  bool     `json:"ok"`
 }
 
@@ -206,6 +229,7 @@ func normalizePipelineTrain(in PipelineTrain, nowMS int64) (PipelineTrain, error
 const pipelineChangeCols = `change_id,repo,branch,lane_id,external_id,head_sha,marker,state,source,created_at_ms,updated_at_ms,metadata_json`
 const pipelineTrainCols = `train_id,change_id,repo,branch,lane_id,head_sha,marker,state,phase,source,created_at_ms,updated_at_ms,deployed_at_ms,metadata_json`
 const pipelineEventCols = `event_id,event_key,change_id,train_id,lane_id,kind,from_state,to_state,source,reason,payload_json,created_at_ms`
+const pipelineTrainChangeCols = `train_id,change_id,repo,branch,lane_id,head_sha,marker,state,phase,source,payload_json,created_at_ms,updated_at_ms`
 
 type rowScanner interface {
 	Scan(dest ...any) error
@@ -237,6 +261,20 @@ func scanPipelineTrain(row rowScanner) (PipelineTrain, error) {
 		return PipelineTrain{}, fmt.Errorf("bridgedb: scan pipeline train: %w", err)
 	}
 	return t, nil
+}
+
+func scanPipelineTrainChange(row rowScanner) (PipelineTrainChange, error) {
+	var tc PipelineTrainChange
+	err := row.Scan(&tc.TrainID, &tc.ChangeID, &tc.Repo, &tc.Branch, &tc.LaneID,
+		&tc.HeadSHA, &tc.Marker, &tc.State, &tc.Phase, &tc.Source,
+		&tc.PayloadJSON, &tc.CreatedAtMS, &tc.UpdatedAtMS)
+	if errors.Is(err, sql.ErrNoRows) {
+		return PipelineTrainChange{}, ErrNotFound
+	}
+	if err != nil {
+		return PipelineTrainChange{}, fmt.Errorf("bridgedb: scan pipeline train_changes: %w", err)
+	}
+	return tc, nil
 }
 
 func scanPipelineEvent(row rowScanner) (PipelineEvent, error) {
@@ -356,10 +394,83 @@ func (s *Store) AppendPipelineEvent(ctx context.Context, in PipelineEvent) (Pipe
 	return out, added > 0, nil
 }
 
-// RecordPipelineObservation materializes one change+train projection and any
-// resulting append-only events in a single transaction. Replaying the same
-// observation is idempotent: timestamps never regress and no duplicate history
-// is appended.
+func pipelineTrainChangePayload(t PipelineTrain) string {
+	b, err := json.Marshal(map[string]any{
+		"train_id": t.TrainID, "change_id": t.ChangeID, "repo": t.Repo,
+		"branch": t.Branch, "lane_id": t.LaneID, "head_sha": t.HeadSHA,
+		"marker": t.Marker, "state": t.State, "phase": t.Phase,
+		"source": t.Source, "deployed_at_ms": t.DeployedAtMS,
+	})
+	if err != nil || len(b) == 0 {
+		return "{}"
+	}
+	return string(b)
+}
+
+// writePipelineTrainChangeTx upserts the explicit train<->change relation in
+// the same transaction as the change/train projection. Older observations
+// never regress an existing relation row.
+func writePipelineTrainChangeTx(ctx context.Context, tx *sql.Tx, t PipelineTrain, nowMS int64) error {
+	in := PipelineTrainChange{
+		TrainID: t.TrainID, ChangeID: t.ChangeID, Repo: t.Repo, Branch: t.Branch,
+		LaneID: t.LaneID, HeadSHA: t.HeadSHA, Marker: t.Marker, State: t.State,
+		Phase: t.Phase, Source: t.Source, PayloadJSON: pipelineTrainChangePayload(t),
+		CreatedAtMS: t.CreatedAtMS, UpdatedAtMS: t.UpdatedAtMS,
+	}
+	if in.CreatedAtMS <= 0 {
+		in.CreatedAtMS = nowMS
+	}
+	if in.UpdatedAtMS <= 0 {
+		in.UpdatedAtMS = in.CreatedAtMS
+	}
+	existing, err := scanPipelineTrainChange(tx.QueryRowContext(ctx,
+		`SELECT `+pipelineTrainChangeCols+` FROM train_changes WHERE train_id=? AND change_id=?`,
+		in.TrainID, in.ChangeID))
+	switch {
+	case errors.Is(err, ErrNotFound):
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO train_changes(`+pipelineTrainChangeCols+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			in.TrainID, in.ChangeID, in.Repo, in.Branch, in.LaneID, in.HeadSHA,
+			in.Marker, in.State, in.Phase, in.Source, in.PayloadJSON,
+			in.CreatedAtMS, in.UpdatedAtMS); err != nil {
+			return fmt.Errorf("bridgedb: insert pipeline train_changes: %w", err)
+		}
+		return nil
+	case err != nil:
+		return err
+	}
+	if in.UpdatedAtMS < existing.UpdatedAtMS {
+		return nil
+	}
+	final := existing
+	final.Repo = firstNonEmptyString(in.Repo, existing.Repo)
+	final.Branch = firstNonEmptyString(in.Branch, existing.Branch)
+	final.LaneID = firstNonEmptyString(in.LaneID, existing.LaneID)
+	final.HeadSHA = firstNonEmptyString(in.HeadSHA, existing.HeadSHA)
+	final.Marker = firstNonEmptyString(in.Marker, existing.Marker)
+	final.State = in.State
+	final.Phase = in.Phase
+	final.Source = in.Source
+	final.PayloadJSON = in.PayloadJSON
+	final.CreatedAtMS = minPositive64(existing.CreatedAtMS, in.CreatedAtMS)
+	final.UpdatedAtMS = in.UpdatedAtMS
+	if final == existing {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE train_changes SET repo=?,branch=?,lane_id=?,head_sha=?,marker=?,state=?,phase=?,source=?,payload_json=?,created_at_ms=?,updated_at_ms=? WHERE train_id=? AND change_id=?`,
+		final.Repo, final.Branch, final.LaneID, final.HeadSHA, final.Marker,
+		final.State, final.Phase, final.Source, final.PayloadJSON,
+		final.CreatedAtMS, final.UpdatedAtMS, final.TrainID, final.ChangeID); err != nil {
+		return fmt.Errorf("bridgedb: update pipeline train_changes: %w", err)
+	}
+	return nil
+}
+
+// RecordPipelineObservation materializes one change+train projection, its
+// train_changes relation row, and any resulting append-only events in a single
+// transaction. Replaying the same observation is idempotent: timestamps never
+// regress and no duplicate history is appended.
 func (s *Store) RecordPipelineObservation(ctx context.Context, obs PipelineObservation) (PipelineWriteResult, error) {
 	if s.degraded != "" {
 		return PipelineWriteResult{}, fmt.Errorf("bridgedb: degraded: %s", s.degraded)
@@ -586,6 +697,10 @@ func (s *Store) RecordPipelineObservation(ctx context.Context, obs PipelineObser
 		result.EventsAppended += n
 	}
 
+	if err := writePipelineTrainChangeTx(ctx, tx, result.Train, nowMS); err != nil {
+		return PipelineWriteResult{}, err
+	}
+
 	if err := tx.Commit(); err != nil {
 		return PipelineWriteResult{}, fmt.Errorf("bridgedb: commit pipeline observation: %w", err)
 	}
@@ -693,6 +808,46 @@ func (s *Store) ListPipelineTrains(ctx context.Context, limit int) ([]PipelineTr
 	return out, nil
 }
 
+// GetPipelineTrainChange returns one explicit train<->change relation row.
+func (s *Store) GetPipelineTrainChange(ctx context.Context, trainID, changeID string) (PipelineTrainChange, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return scanPipelineTrainChange(s.db.QueryRowContext(ctx,
+		`SELECT `+pipelineTrainChangeCols+` FROM train_changes WHERE train_id=? AND change_id=?`,
+		strings.TrimSpace(trainID), strings.TrimSpace(changeID)))
+}
+
+// ListPipelineTrainChanges returns train_changes ordered by newest update first.
+func (s *Store) ListPipelineTrainChanges(ctx context.Context, limit int) ([]PipelineTrainChange, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	q := `SELECT ` + pipelineTrainChangeCols + ` FROM train_changes ORDER BY updated_at_ms DESC, train_id ASC, change_id ASC`
+	args := []any{}
+	if limit > 0 {
+		q += ` LIMIT ?`
+		args = append(args, limit)
+	}
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("bridgedb: list pipeline train_changes: %w", err)
+	}
+	defer rows.Close()
+	out := []PipelineTrainChange{}
+	for rows.Next() {
+		tc, err := scanPipelineTrainChange(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, tc)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("bridgedb: iterate pipeline train_changes: %w", err)
+	}
+	return out, nil
+}
+
 // ListPipelineEvents returns immutable history in append order.
 func (s *Store) ListPipelineEvents(ctx context.Context, limit int) ([]PipelineEvent, error) {
 	if ctx == nil {
@@ -723,7 +878,7 @@ func (s *Store) ListPipelineEvents(ctx context.Context, limit int) ([]PipelineEv
 	return out, nil
 }
 
-// PipelineSnapshot reads all three pipeline tables (limit <= 0 is unlimited).
+// PipelineSnapshot reads all pipeline tables (limit <= 0 is unlimited).
 func (s *Store) PipelineSnapshot(ctx context.Context, limit int) (PipelineSnapshot, error) {
 	changes, err := s.ListPipelineChanges(ctx, limit)
 	if err != nil {
@@ -733,22 +888,27 @@ func (s *Store) PipelineSnapshot(ctx context.Context, limit int) (PipelineSnapsh
 	if err != nil {
 		return PipelineSnapshot{}, err
 	}
+	trainChanges, err := s.ListPipelineTrainChanges(ctx, limit)
+	if err != nil {
+		return PipelineSnapshot{}, err
+	}
 	events, err := s.ListPipelineEvents(ctx, limit)
 	if err != nil {
 		return PipelineSnapshot{}, err
 	}
 	return PipelineSnapshot{
-		Changes: changes, Trains: trains, Events: events,
+		Changes: changes, Trains: trains, TrainChanges: trainChanges, Events: events,
 		Counts: map[string]int{
-			"changes": len(changes), "trains": len(trains), "pipeline_events": len(events),
+			"changes": len(changes), "trains": len(trains),
+			"train_changes": len(trainChanges), "pipeline_events": len(events),
 		},
 	}, nil
 }
 
 // ReconcilePipeline compares the unified lanes truth with the changes/trains/
-// pipeline_events projection. Empty slices mean the projection is complete;
-// OK is only true when every lane has change+train rows, states agree, and each
-// projected row has append-only history.
+// train_changes/pipeline_events projection. Empty slices mean the projection is
+// complete; OK is only true when every lane has change+train+relation rows,
+// states agree, and each projected row has append-only history.
 func (s *Store) ReconcilePipeline(ctx context.Context) (PipelineReconcileResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -756,7 +916,8 @@ func (s *Store) ReconcilePipeline(ctx context.Context) (PipelineReconcileResult,
 	var res PipelineReconcileResult
 	for table, dst := range map[string]*int{
 		"lanes": &res.Lanes, "changes": &res.Changes,
-		"trains": &res.Trains, "pipeline_events": &res.Events,
+		"trains": &res.Trains, "train_changes": &res.TrainChanges,
+		"pipeline_events": &res.Events,
 	} {
 		if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table).Scan(dst); err != nil {
 			return res, fmt.Errorf("bridgedb: count %s: %w", table, err)
@@ -787,6 +948,16 @@ func (s *Store) ReconcilePipeline(ctx context.Context) (PipelineReconcileResult,
 		WHERE c.change_id NOT IN (SELECT t.change_id FROM trains t)`); err != nil {
 		return res, fmt.Errorf("bridgedb: reconcile missing trains: %w", err)
 	}
+	if res.MissingTrainChanges, err = queryStrings(`SELECT t.train_id || ':' || t.change_id FROM trains t
+		WHERE NOT EXISTS (SELECT 1 FROM train_changes tc WHERE tc.train_id=t.train_id AND tc.change_id=t.change_id)`); err != nil {
+		return res, fmt.Errorf("bridgedb: reconcile missing train_changes: %w", err)
+	}
+	if res.OrphanTrainChanges, err = queryStrings(`SELECT tc.train_id || ':' || tc.change_id FROM train_changes tc
+		LEFT JOIN trains t ON t.train_id=tc.train_id AND t.change_id=tc.change_id
+		LEFT JOIN changes c ON c.change_id=tc.change_id
+		WHERE t.train_id IS NULL OR c.change_id IS NULL`); err != nil {
+		return res, fmt.Errorf("bridgedb: reconcile orphan train_changes: %w", err)
+	}
 	if res.MissingChangeEvents, err = queryStrings(`SELECT c.change_id FROM changes c
 		WHERE NOT EXISTS (SELECT 1 FROM pipeline_events e WHERE e.change_id=c.change_id AND e.kind IN ('change_observed','change_updated'))`); err != nil {
 		return res, fmt.Errorf("bridgedb: reconcile missing change events: %w", err)
@@ -804,6 +975,7 @@ func (s *Store) ReconcilePipeline(ctx context.Context) (PipelineReconcileResult,
 		return res, fmt.Errorf("bridgedb: reconcile orphan events: %w", err)
 	}
 	res.OK = len(res.MissingChanges) == 0 && len(res.MissingTrains) == 0 &&
+		len(res.MissingTrainChanges) == 0 && len(res.OrphanTrainChanges) == 0 &&
 		len(res.MissingChangeEvents) == 0 && len(res.MissingTrainEvents) == 0 &&
 		len(res.StateMismatches) == 0 && len(res.OrphanChangeEvents) == 0
 	return res, nil

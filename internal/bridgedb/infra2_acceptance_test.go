@@ -15,6 +15,7 @@ func TestINFRA2MigrationNumberingAndNewTables(t *testing.T) {
 		"executor_memory_telemetry": false,
 		"lane_ledger_evaluations":   false,
 		"pipeline_tables":           false,
+		"train_changes":             false,
 	}
 	for _, m := range migrations {
 		if m.Name == "" || m.SQL == "" {
@@ -76,6 +77,7 @@ func TestINFRA2MigrationNumberingAndNewTables(t *testing.T) {
 		"lane_events",
 		"changes",
 		"trains",
+		"train_changes",
 		"pipeline_events",
 	} {
 		var name string

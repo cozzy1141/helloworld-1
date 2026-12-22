@@ -891,6 +891,12 @@ const laneEventsSchemaVersion = 13
 // apply so Health.SchemaVersion and BinarySchemaVersion agree on fresh DBs.
 const pipelineTablesSchemaVersion = 14
 
+// trainChangesSchemaVersion is the compatibility high-water for the timestamp
+// migration 20261222072121_train_changes, which adds the explicit train<->
+// change join table written and reconciled in the same transaction as the
+// pipeline projection.
+const trainChangesSchemaVersion = 15
+
 // executorHeartbeatSchemaVersion adds the executor heartbeat state table.
 // Renumbered from V9 to V11 during the merge-fi batch: V9 is the supply
 // watermark ledger and V10 is scheduler phase-0 telemetry.
