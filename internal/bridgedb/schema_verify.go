@@ -19,10 +19,24 @@ type schemaTableRequirement struct {
 	Columns     []string
 }
 
+func (r schemaTableRequirement) identity() string {
+	if r.MigrationID != "" {
+		return r.MigrationID
+	}
+	return LegacyMigrationID(r.Version)
+}
+
 type schemaIndexRequirement struct {
 	Version     int
 	MigrationID string
 	Name        string
+}
+
+func (r schemaIndexRequirement) identity() string {
+	if r.MigrationID != "" {
+		return r.MigrationID
+	}
+	return LegacyMigrationID(r.Version)
 }
 
 var requiredSchemaTables = []schemaTableRequirement{
