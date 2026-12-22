@@ -107,10 +107,10 @@ crontab -l 2>/dev/null | sed \
   | crontab -
 crontab -l | grep -E "keepalive" || log "  no keepalive cron left (colab harness untouched above)"
 
-# collect-dash 由 /etc/cron.d 单文件管理；重复执行只会原子覆盖同一目标，
-# 不会再叠加第二条调度。宿主机此前手装的同路径文件会被幂等接管。
+# collect-dash 由 /etc/cron.d 单文件管理；--ensure 对已一致目标静默、缺失时新建、
+# 内容不同则报冲突且不覆盖（先审计 diff，再用 --enable 显式接管）。
 log "=== 2b. collect-dash cron（幂等安装）==="
-$SUDO bash deploy/collect-dash-cron/install.sh --enable --log "$STATE/collect-dash.cron.log"
+$SUDO bash deploy/collect-dash-cron/install.sh --ensure --log "$STATE/collect-dash.cron.log"
 
 # 统一磁盘保留默认 dry-run（只报告不删）；策略单一真相源为
 # deploy/disk-retention-policy.json。重复执行只原子覆盖同一 /etc/cron.d 目标。

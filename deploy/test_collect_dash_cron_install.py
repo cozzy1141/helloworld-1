@@ -271,7 +271,9 @@ class CollectDashCronInstallTest(unittest.TestCase):
         docker = (ROOT / "deploy/docker/run-control-docker.sh").read_text(encoding="utf-8")
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
         for text in (compose, docker):
-            self.assertIn("deploy/collect-dash-cron/install.sh --enable", text)
+            self.assertIn("deploy/collect-dash-cron/install.sh --ensure", text)
+            self.assertNotIn("deploy/collect-dash-cron/install.sh --enable", text)
+        self.assertIn("bash deploy/collect-dash-cron/install.sh --ensure", makefile)
         self.assertIn("deploy/collect-dash-cron/install.sh --check", compose)
         for target in ("test-collect-cron", "collect-cron-install",
                        "collect-cron-check", "collect-cron-verify"):
