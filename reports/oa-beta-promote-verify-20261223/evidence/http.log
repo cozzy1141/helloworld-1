@@ -1,0 +1,12 @@
+--- GET /
+http=200
+--- GET /logs.html
+http=200
+--- GET /api/logs/health
+{"ok":true,"service":"one-agent-logs","schema":1,"ts":"2026-12-22T21:12:59.910Z","d1":true,"kv":true,"query_key_required":false,"sample_rate":1,"asset_sample_rate":0.05,"rows":3,"last_event_ms":1797973979801,"last_event_age_s":0}
+http=200
+entry=assets/wave3-app-CneSxvGv.js
+--- GET /assets/wave3-app-CneSxvGv.js
+http=200 size=6734118
+bundle_sha256=86f799cb8f632f9c146dbe4fb93c99e9caeeaad36dc557fe923e56b0a8a56a55
+committed_sha256=86f799cb8f632f9c146dbe4fb93c99e9caeeaad36dc557fe923e56b0a8a56a55

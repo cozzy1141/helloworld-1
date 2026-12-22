@@ -1,0 +1,5 @@
+repo report: not written (default; pass --write to update eval/*.json)
+mode=reference  total=50  pass=50  fail=0
+Tier A: 10/10   Tier B: 40/40
+report: /tmp/.pi/agent/sessions/tmp/oa-eval-reference-LKlEN8/report.reference.json
+regression gate (Tier A 10/10 + Tier B 40/40): PASS
