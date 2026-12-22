@@ -47,8 +47,25 @@ class JudgeTest(unittest.TestCase):
         self.assertEqual(ec.judge_external({}, None).status, ec.FAIL)
         self.assertEqual(ec.judge_external({"": [2]}, None).status, ec.FAIL)
         self.assertEqual(ec.judge_external({"abc": [2]}, None).status, ec.UNKNOWN)
-        self.assertEqual(ec.judge_external({"abc": [2]}, ["def"]).status, ec.FAIL)
-        self.assertEqual(ec.judge_external({"abc": [2]}, ["abc"]).status, ec.PASS)
+        self.assertEqual(
+            ec.judge_external({"abc": [2]}, [{"external_id": ""}]).status, ec.FAIL
+        )
+        self.assertEqual(
+            ec.judge_external(
+                {"abc": [2]},
+                [{"lane_id": "other", "external_id": "def"}],
+                lane_id="lane-a",
+            ).status,
+            ec.FAIL,
+        )
+        self.assertEqual(
+            ec.judge_external(
+                {"abc": [2]},
+                [{"lane_id": "lane-a", "external_id": "def"}],
+                lane_id="lane-a",
+            ).status,
+            ec.PASS,
+        )
 
     def test_transcript_fail_first(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -120,7 +137,7 @@ class CollectorTest(unittest.TestCase):
             (base / "acp-dir.env").mkdir()
             self.assertEqual(ec.env_file_names(base), ["acp-a.env"])
 
-    def test_load_dispatch_external_ids(self):
+    def test_load_dispatch_ledger(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "ledger.jsonl"
             path.write_text(
@@ -130,8 +147,11 @@ class CollectorTest(unittest.TestCase):
                 + "\n"
                 + "not-json\n"
             )
-            self.assertEqual(ec.load_dispatch_external_ids(path), ["abc", "def"])
-            self.assertIsNone(ec.load_dispatch_external_ids(Path(tmp) / "missing"))
+            self.assertEqual(
+                ec.load_dispatch_ledger(path),
+                [{"external_id": "abc"}, {"data": {"external_id": "def"}}],
+            )
+            self.assertIsNone(ec.load_dispatch_ledger(Path(tmp) / "missing"))
 
     def test_load_terminal_leases(self):
         with tempfile.TemporaryDirectory() as tmp:

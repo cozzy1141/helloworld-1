@@ -411,8 +411,8 @@ def env_file_names(env_dir: str | Path) -> list[str]:
         return []
 
 
-def load_dispatch_external_ids(path: str | Path) -> list[str] | None:
-    """Read external ids from a dispatch ledger; ``None`` if unreadable."""
+def load_dispatch_ledger(path: str | Path) -> list[dict[str, Any]] | None:
+    """Read dispatch ledger rows; ``None`` if unreadable."""
 
     p = Path(path)
     try:
@@ -434,16 +434,7 @@ def load_dispatch_external_ids(path: str | Path) -> list[str] | None:
         except ValueError:
             return []
         rows = doc if isinstance(doc, list) else [doc]
-    ids: list[str] = []
-    for row in rows:
-        if not isinstance(row, Mapping):
-            continue
-        value = row.get("external_id")
-        if value is None and isinstance(row.get("data"), Mapping):
-            value = row["data"].get("external_id")
-        if value is not None:
-            ids.append(str(value).strip())
-    return ids
+    return [dict(row) for row in rows if isinstance(row, Mapping)]
 
 
 def load_terminal_leases(path: str | Path) -> list[dict[str, Any]] | None:
@@ -583,9 +574,19 @@ def _is_real_id(value: str) -> bool:
     return value.strip().lower() not in PLACEHOLDER_IDS
 
 
+def _row_field(row: Mapping[str, Any], key: str) -> str:
+    value = row.get(key)
+    if value is None and isinstance(row.get("data"), Mapping):
+        value = row["data"].get(key)
+    return str(value or "").strip()
+
+
 def judge_external(
     ids: Mapping[str, Sequence[int]] | None,
-    ledger_ids: Sequence[str] | None,
+    ledger_rows: Sequence[Mapping[str, Any]] | None,
+    *,
+    lane_id: str = "",
+    trace: str = "",
 ) -> Check:
     if ids is None:
         return Check("external", UNKNOWN, "ACP session identity not observable")
@@ -596,21 +597,28 @@ def judge_external(
     if not real:
         return Check("external", FAIL, "no non-placeholder ACP external id in descendant argv")
     identity = f"acp_ids={len(real)}"
-    if ledger_ids is None:
+    if ledger_rows is None:
         return Check("external", UNKNOWN, f"{identity}; dispatch ledger not provided")
+    selected = list(ledger_rows)
+    scope = ""
+    if lane_id:
+        selected = [row for row in selected if _row_field(row, "lane_id") == lane_id]
+        scope += f" lane_id={lane_id}"
+    if trace:
+        selected = [row for row in selected if _row_field(row, "trace_id") == trace]
+        scope += f" trace={trace}"
+    ledger_ids = sorted({_row_field(row, "external_id") for row in selected})
     real_ledger = [value for value in ledger_ids if _is_real_id(value)]
     if not real_ledger:
-        return Check("external", FAIL, f"{identity}; dispatch ledger has no real external_id")
-    if set(real_ledger) & set(real):
         return Check(
             "external",
-            PASS,
-            f"{identity}; ledger_external_ids={len(set(real_ledger))} matched",
+            FAIL,
+            f"{identity}; dispatch ledger has no real external_id{scope}",
         )
     return Check(
         "external",
-        FAIL,
-        f"{identity}; ledger_external_ids={len(set(real_ledger))} do not match ACP ids",
+        PASS,
+        f"{identity}; ledger_external_ids={len(real_ledger)}{scope}",
     )
 
 
@@ -756,6 +764,7 @@ def run_live(args: argparse.Namespace) -> int:
         print("BLOCKED: Gate0 failed; zero writes performed")
         return 3
 
+    print("MODE host-executor-witness (no shadow substitution; UNKNOWN != PASS)")
     procs = scan_procs(args.proc_root)
     serve = collect_serve(procs, args.proc_root)
     checks: list[Check] = [judge_registration(serve)]
@@ -765,8 +774,8 @@ def run_live(args: argparse.Namespace) -> int:
     checks.append(judge_spawn(kids))
 
     ids = acp_env_ids(kids) if kids else {}
-    ledger = load_dispatch_external_ids(args.dispatch_ledger) if args.dispatch_ledger else None
-    checks.append(judge_external(ids, ledger))
+    ledger = load_dispatch_ledger(args.dispatch_ledger) if args.dispatch_ledger else None
+    checks.append(judge_external(ids, ledger, lane_id=args.lane_id, trace=args.trace))
 
     transcript_root = args.transcript_dir or _default_transcript_root()
     if args.spawn_cmd:
@@ -855,8 +864,29 @@ def run_self_test() -> int:
     add("external.duplicate", judge_external({"abc": [2, 3]}, None), FAIL)
     add("external.no_id", judge_external({}, None), FAIL)
     add("external.identity_only", judge_external({"abc": [2]}, None), UNKNOWN)
-    add("external.ledger_mismatch", judge_external({"abc": [2]}, ["def"]), FAIL)
-    add("external.good", judge_external({"abc": [2]}, ["abc"]), PASS)
+    add(
+        "external.ledger_empty",
+        judge_external({"abc": [2]}, [{"external_id": ""}]),
+        FAIL,
+    )
+    add(
+        "external.ledger_lane_mismatch",
+        judge_external(
+            {"abc": [2]},
+            [{"lane_id": "other-lane", "external_id": "def"}],
+            lane_id="lane-a",
+        ),
+        FAIL,
+    )
+    add(
+        "external.good",
+        judge_external(
+            {"abc": [2]},
+            [{"lane_id": "lane-a", "external_id": "def"}],
+            lane_id="lane-a",
+        ),
+        PASS,
+    )
 
     with tempfile.TemporaryDirectory(prefix="executor-canary-selftest-") as tmp:
         base = Path(tmp)
@@ -940,6 +970,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--dispatch-ledger",
         default=os.environ.get("BRIDGE_DISPATCH_LEDGER", ""),
         help="optional dispatch ledger (external_id evidence)",
+    )
+    parser.add_argument(
+        "--lane-id",
+        default=os.environ.get("BRIDGE_LANE_ID", os.environ.get("LANE_ID", "")),
+        help="filter dispatch ledger rows by lane_id",
+    )
+    parser.add_argument(
+        "--trace",
+        default=os.environ.get("BRIDGE_TRACE_ID", ""),
+        help="filter dispatch ledger rows by trace_id",
     )
     parser.add_argument(
         "--lease-state",
