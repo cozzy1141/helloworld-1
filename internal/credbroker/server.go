@@ -30,6 +30,9 @@ type Server struct {
 	// admin socket. It is created by NewServer (default on per approval); the
 	// request-time BRIDGE_CRED_DELETE_MERGED escape switch can deny every call.
 	DeleteMerged *DeleteMerged
+	// Promote is the trusted broker-internal promote verifier (admin socket
+	// only). It is prepare-only and gated by BRIDGE_CRED_PROMOTE (default off).
+	Promote *Promote
 	// CapabilityOnly is the Stage8 fail-closed mode: when true the legacy
 	// issue route only accepts requests bound to a lease. Off by default.
 	CapabilityOnly bool
@@ -52,6 +55,7 @@ func NewServer(store *Store, audit *AuditLog, entries map[string]Entry) *Server 
 		entries: entries,
 	}
 	s.DeleteMerged = newDeleteMerged(audit, entries, s.Git)
+	s.Promote = newPromote(audit, entries, s.Git)
 	return s
 }
 
@@ -208,6 +212,11 @@ func (s *Server) AdminHandler() http.Handler {
 		// Trusted local-only deletion: admin unix socket only, no capability
 		// token is issued or accepted by this path.
 		mux.HandleFunc(deleteMergedPath, s.DeleteMerged.ServeHTTP)
+	}
+	if s.Promote != nil {
+		// Prepare-only trusted promote verifier: admin unix socket only, no
+		// capability token issued or accepted, and it never pushes.
+		mux.HandleFunc(promotePath, s.Promote.ServeHTTP)
 	}
 	if s.Keys != nil {
 		// Keystore admin surface: only on the 0600 unix socket, never on the
