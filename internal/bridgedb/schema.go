@@ -894,8 +894,23 @@ const pipelineTablesSchemaVersion = 14
 // trainChangesSchemaVersion is the compatibility high-water for the timestamp
 // migration 20261222072121_train_changes, which adds the explicit train<->
 // change join table written and reconciled in the same transaction as the
-// pipeline projection.
+// pipeline projection. Kept at 15 because beta databases already applied it
+// there; timestamp migration identity remains the immutable migration name.
 const trainChangesSchemaVersion = 15
+
+// branchEventsSchemaVersion adds the shadow branch lifecycle journal and the
+// SLA metric rows derived from it. Merged after beta's train_changes (15), so
+// it takes the next free compatibility high-water (16). The timestamp
+// migration id (not this integer) is the immutable identity; the ledger
+// allocates the concrete version at apply time.
+const branchEventsSchemaVersion = 16
+
+// trunkQueueGateSchemaVersion is the compatibility high-water for the
+// timestamp migration 20261222000000_trunk_queue_gate (gate_runs/branch_refs).
+// Merged after beta's train_changes (15) and branch_events (16), so it takes
+// the next free compatibility high-water (17). The timestamp migration id (not
+// this integer) remains the immutable identity.
+const trunkQueueGateSchemaVersion = 17
 
 // executorHeartbeatSchemaVersion adds the executor heartbeat state table.
 // Renumbered from V9 to V11 during the merge-fi batch: V9 is the supply
