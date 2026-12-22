@@ -893,11 +893,56 @@ func findSessionTrace(s sessionlog.Session) string {
 	return ""
 }
 
+// eventPayloadLimit matches the bridgedb events.payload_json schema CHECK.
+// A single oversized session event must not abort the whole collect pass.
+const eventPayloadLimit = 16 << 10
+
+func boundedEventPayload(e sessionlog.Event, limit int) string {
+	clip := func(v string, n int) string {
+		if len(v) > n {
+			return v[:n]
+		}
+		return v
+	}
+	render := func(x sessionlog.Event) string {
+		b, _ := json.Marshal(x)
+		return string(b)
+	}
+	payload := render(e)
+	if len(payload) <= limit {
+		return payload
+	}
+	// Preserve identity fields and reduce the variable text fields until the
+	// JSON fits. This keeps the event row usable instead of dropping the pass.
+	for _, field := range []*string{&e.Reason, &e.Cwd, &e.Backend, &e.Trace, &e.SID, &e.ID, &e.Kind, &e.LaneID, &e.ExternalID, &e.DispatchID} {
+		if field == nil || len(*field) == 0 {
+			continue
+		}
+		for len(payload) > limit && len(*field) > 0 {
+			*field = (*field)[:len(*field)/2]
+			payload = render(e)
+		}
+		if len(payload) <= limit {
+			return payload
+		}
+	}
+	// Last resort for pathological fixed fields: bounded identity envelope.
+	fallback, _ := json.Marshal(map[string]any{
+		"ts": e.TS, "id": clip(e.ID, 256), "kind": clip(e.Kind, 64),
+		"backend": clip(e.Backend, 256), "sid": clip(e.SID, 256),
+		"trace": clip(e.Trace, 256), "lane_id": clip(e.LaneID, 256),
+		"external_id": clip(e.ExternalID, 256), "dispatch_id": clip(e.DispatchID, 256),
+		"reason": clip(e.Reason, 1024), "cwd": clip(e.Cwd, 1024),
+		"code": e.Code, "fail": e.Fail, "ms": e.MS,
+	})
+	return string(fallback)
+}
+
 // EventInputs converts sessionlog rows into idempotent unified-DB events.
 func EventInputs(events []sessionlog.Event, nowMS int64) []bridgedb.EventInput {
 	out := make([]bridgedb.EventInput, 0, len(events))
 	for _, e := range events {
-		payload, _ := json.Marshal(e)
+		payload := boundedEventPayload(e, eventPayloadLimit)
 		level := "info"
 		if e.Fail {
 			level = "error"

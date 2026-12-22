@@ -117,6 +117,7 @@ func cmdDash(args []string) {
 	execQueueFile := fs.String("exec-queue", taskqueue.DefaultPath(), "bridge exec/acp-remote 跨进程排队票据文件（空表示不展示）")
 	laneQueueFile := fs.String("lane-queue", lanequeue.DefaultPath(), "bridge laneq 持久队列 SQLite 文件（空表示不展示）")
 	bridgeDBFile := fs.String("bridge-db", bridgedb.ConfiguredPath("dash"), "phase-1 SQLite 兼容来源（默认不直连）")
+	dashDBReadEnable := fs.Bool("dash-db-read-enable", false, "启用 dash 四个读域走 bridge.db（默认关；须过 2026-12-28 shadow 复核；env BRIDGE_DASH_DB_READ_ENABLE，回滚 BRIDGE_DASH_DB_READ_DISABLED）")
 	executorTelemetryDB := fs.String("executor-telemetry-db", bridgedb.WriteConfiguredPath("executor_telemetry"), "执行端内存遥测统一 DB 写入路径（空=关闭；health/JSON 始终权威，写失败不影响探活）")
 	laneLedgerFile := fs.String("lane-ledger-db", "", "lane 账本统一 DB 路径（/api/lane-ledger*；空=>bridge-db 或默认统一 DB）")
 	bridgeDBSocket := fs.String("bridge-db-socket", os.Getenv(stateowner.SocketEnv), "relay 状态单写者 Unix socket（空则读 legacy JSON）")
@@ -154,6 +155,9 @@ func cmdDash(args []string) {
 	deleteDrain := fs.Duration("device-delete-drain", 30*time.Second, "删除设备时停止新会话的排空窗口")
 	deleteWait := fs.Duration("device-delete-wait", 15*time.Second, "删除设备时等待会话归零的上限")
 	fs.Parse(args)
+	if enabled, _ := dash.DashDBReadCutoverStatus(*dashDBReadEnable, time.Now()); enabled && strings.TrimSpace(*bridgeDBFile) == "" {
+		*bridgeDBFile = bridgedb.DefaultPath()
+	}
 	if *collectInterval > 0 && strings.EqualFold(strings.TrimSpace(os.Getenv(bridgedb.ModeEnv)), "service") &&
 		strings.TrimSpace(*bridgeDBSocket) == "" {
 		fmt.Fprintln(os.Stderr, "bridge dash: BRIDGE_DB_MODE=service 时进程内 collect 需要 -bridge-db-socket/BRIDGE_DB_SOCKET（否则单写者锁会让采集静默停更）")
@@ -282,6 +286,7 @@ func cmdDash(args []string) {
 		ExecQueuePath:           *execQueueFile,
 		LaneQueuePath:           *laneQueueFile,
 		BridgeDBPath:            *bridgeDBFile,
+		DashDBReadEnable:        *dashDBReadEnable,
 		LaneLedgerPath:          *laneLedgerFile,
 		ExecutorTelemetryDBPath: *executorTelemetryDB,
 		BridgeDBSocket:          *bridgeDBSocket,
@@ -370,6 +375,9 @@ func cmdDash(args []string) {
 	}
 	if *collectInterval > 0 {
 		fmt.Printf("  内置采集: 每 %s · 单轮超时 %s\n", *collectInterval, *collectTimeout)
+	}
+	if enabled, reason := dash.DashDBReadCutoverStatus(*dashDBReadEnable, time.Now()); enabled || reason == "rollback_disabled" {
+		fmt.Printf("  DB 读切流: %v (%s)\n", enabled, reason)
 	}
 	if *queuePath != "" {
 		fmt.Printf("  串行闸门: %s\n", *queuePath)

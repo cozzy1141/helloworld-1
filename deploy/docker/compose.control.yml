@@ -181,6 +181,10 @@ services:
       HOME: /home/bridge
       BRIDGE_CONFIG: /home/bridge/.config/bridge/backends.json
       BRIDGE_OS_RELEASE: /host-os-release
+      # Dash DB-read cutover is default OFF; enable only after the 2026-12-28
+      # shadow review. BRIDGE_DASH_DB_READ_DISABLED=1 is the rollback escape.
+      BRIDGE_DASH_DB_READ_ENABLE: "${BRIDGE_DASH_DB_READ_ENABLE:-0}"
+      BRIDGE_DASH_DB_READ_DISABLED: "${BRIDGE_DASH_DB_READ_DISABLED:-0}"
     tmpfs:
       - /tmp
     mem_limit: "${BRIDGE_DASH_MEM_LIMIT:-0}"
