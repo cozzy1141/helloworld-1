@@ -1338,7 +1338,7 @@ def _write_shadow_records(path, policy, tier, now, plans, mode="dry-run"):
         "would_delete": would,
         "would_delete_count": len(would),
         "would_reclaim_bytes": int(total),
-        "exit_date": shadow.get("exit_date", "2026-12-29"),
+        "exit_date": shadow.get("exit_date", "2026-12-28"),
         "cutover_condition": shadow.get("cutover_condition", ""),
         "owner": shadow.get("owner", "keeper/main-session"),
         "policy_source": shadow.get("records_path", path),

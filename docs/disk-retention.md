@@ -23,7 +23,7 @@ retention 平行的实现，而是把仓内已验证的归档、备份、水位�
 | apply 门 | `apply_gate.enabled=true`、`ack=keeper-reviewed-dryrun`、`ack_env=BRIDGE_DISK_RETENTION_APPLY_ACK` | `--apply` 必须同时给 `--apply-ack keeper-reviewed-dryrun` 或该 env；缺失/不匹配时 `event=apply_gate state=blocked`、summary `mode=dry-run/apply_gate=blocked/reclaimed_bytes=0`、rc=2，且在创建锁之前返回，保证零写入 |
 | 保护名单 | `protection.codeg_data_paths`（`~/.local/.codeg`、`~/.codeg`、`~/.config/codeg`、`~/.local/state/codeg`）+ `protection.rollback_images`（线上 + 最新 2 回滚，由 `deploy/image-retention.py` 负责） | 任何命中的候选强制转 `skip`（`protected-path:*`）并计入 `limit_hits.protected_paths`；回滚镜像语义不在本工具内重写 |
 | 旧镜像 | 仅点名，不在本工具范围 | 由既有 `deploy/image-retention.py` 负责；部署成功链由 `deploy/deploy-cleanup.py` 复用其规划/删除，保 live+2 回滚镜像 |
-| shadow 出口 | `shadow.exit_date=2026-12-29`、`owner=keeper/main-session (hcss-ecs-47d5 control-plane owner)`、`cutover_condition` | dry-run 默认写 `disk-retention-shadow.json` 的 would-delete 清单+金额；到期前 keeper 审阅并切 `--apply`，不允许只 shadow 不退出 |
+| shadow 出口 | `shadow.exit_date=2026-12-28`、`owner=keeper/main-session (hcss-ecs-47d5 control-plane owner)`、`cutover_condition` | dry-run 默认写 `disk-retention-shadow.json` 的 would-delete 清单+金额；到期前 keeper 审阅并切 `--apply`，不允许只 shadow 不退出 |
 | 部署链清理 | `deploy/deploy-cleanup.py` + `deploy/deploy_agent.py` PASS 路径 | 仅 `--status PASS` 且 `--apply` 才删旧镜像/旧 DB snapshot（保最新 1 份+当前 run）/`-bak-` 容器；FAILED/ROLLED_BACK/UNKNOWN 零删除，清理失败不回滚成功部署 |
 
 阈值是策略配置，不是事故期估算值；事故证据（2026-12-21 控制面剩余约 5.3G、

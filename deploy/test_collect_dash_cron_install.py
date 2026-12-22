@@ -31,6 +31,28 @@ def schedule_lines(path):
 
 
 class CollectDashCronInstallTest(unittest.TestCase):
+    def fake_crontab(self, root, listing, *, rc=0, stderr=""):
+        """A crontab stand-in: -l prints the fixture listing, other args fail."""
+        payload = root / "crontab.txt"
+        payload.write_text(listing, encoding="utf-8")
+        script = root / "crontab"
+        script.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            "if [ \"${1:-}\" = -l ]; then\n"
+            f"  cat {shlex.quote(str(payload))}\n"
+            f"  [ -n {shlex.quote(stderr)} ] && printf '%s\\n' {shlex.quote(stderr)} >&2\n"
+            f"  exit {rc}\n"
+            "fi\n"
+            "echo \"fake crontab: unexpected $*\" >&2; exit 2\n",
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+        return script
+
+    def path_with(self, root):
+        return {"PATH": f"{root}:{os.environ['PATH']}"}
+
     def fake_docker(self, root, *, running="true", exec_rc=0):
         """A docker stand-in: inspect reports state, exec records its argv."""
         args_log = root / "docker-args.log"
@@ -194,6 +216,62 @@ class CollectDashCronInstallTest(unittest.TestCase):
                 env={"BRIDGE_COLLECT_DASH_CRON_DISABLED": "0"})
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertTrue(target.exists())
+
+    def test_unusable_cron_dir_fails_loud_for_ensure_and_enable(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            not_a_dir = root / "not-a-dir"
+            not_a_dir.write_text("x\n", encoding="utf-8")
+            log = root / "state/collect-dash.cron.log"
+            for action in ("--ensure", "--enable"):
+                proc = self.run_installer(
+                    action, "--cron-dir", not_a_dir, "--log", log)
+                self.assertNotEqual(proc.returncode, 0,
+                                    f"{action} must fail: {proc.stdout}")
+                self.assertNotIn("已确保（新建）", proc.stdout)
+                self.assertNotIn("已安装", proc.stdout)
+                self.assertFalse((not_a_dir / "bridge-collect-dash").exists())
+                self.assertFalse(log.exists())
+
+    def test_crontab_dual_write_detection(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cron_dir = root / "cron.d"
+            log = root / "state/collect-dash.cron.log"
+            self.assertEqual(self.run_installer(
+                "--ensure", "--cron-dir", cron_dir, "--log", log).returncode, 0)
+            entry = ("* * * * * root /usr/bin/docker exec bridge-dash "
+                     "/usr/local/bin/bridge db collect-dash -once\n")
+            self.fake_crontab(root, entry)
+            env = self.path_with(root)
+
+            proc = self.run_installer(
+                "--status", "--crontab-check", "--cron-dir", cron_dir,
+                "--log", log, env=env)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("dual-write", proc.stdout)
+            self.assertIn("collect-dash -once", proc.stdout)
+
+            proc = self.run_installer(
+                "--check", "--no-db-check", "--crontab-check",
+                "--cron-dir", cron_dir, "--log", log, env=env)
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("dual-write", proc.stdout + proc.stderr)
+
+            # ensure still installs the managed file, but warns loudly.
+            proc = self.run_installer(
+                "--ensure", "--crontab-check", "--cron-dir", cron_dir,
+                "--log", log, env=env)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("dual-write", proc.stderr)
+
+            # An unreadable crontab is UNKNOWN, never a silent pass.
+            self.fake_crontab(root, "", rc=1, stderr="crontab: permission denied")
+            proc = self.run_installer(
+                "--status", "--crontab-check", "--cron-dir", cron_dir,
+                "--log", log, env=env)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("UNKNOWN", proc.stdout)
 
     def test_enable_overwrites_stale_duplicate_lines(self):
         with tempfile.TemporaryDirectory() as td:
