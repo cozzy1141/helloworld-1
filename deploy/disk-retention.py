@@ -42,6 +42,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_POLICY = os.path.join(HERE, "disk-retention-policy.json")
 GIB = 1 << 30
 DEFAULT_ESCAPE_ENV = "BRIDGE_DISK_RETENTION_DISABLED"
+DEFAULT_ESCAPE_FILE = "~/.local/state/bridge/disk-retention.disabled"
 DEFAULT_CAP_ENV = "BRIDGE_DISK_RETENTION_MAX_RECLAIM_BYTES"
 DEFAULT_APPLY_ACK_ENV = "BRIDGE_DISK_RETENTION_APPLY_ACK"
 DEFAULT_ALERT_COOLDOWN_SECONDS = 3600
@@ -1732,13 +1733,22 @@ def main(argv=None, out=print):
                              "list + amount + shadow exit metadata)")
     parser.add_argument("--disabled", action="store_true",
                         help="escape switch: halt all actions")
+    parser.add_argument("--disabled-file", default=None,
+                        help="escape switch: halt all actions when this file "
+                             "exists (default: env "
+                             "BRIDGE_DISK_RETENTION_DISABLED_FILE or "
+                             "~/.local/state/bridge/disk-retention.disabled)")
     args = parser.parse_args(argv)
     now = time.time() if args.now is None else args.now
     policy_path = args.config
     policy, perr = _load_policy(policy_path)
     escape_env = (policy or {}).get("defaults", {}).get(
         "escape_env", DEFAULT_ESCAPE_ENV)
-    escape_on = args.disabled or _truthy(os.environ.get(escape_env)) \
+    escape_file = _expand(args.disabled_file or os.environ.get(
+        "BRIDGE_DISK_RETENTION_DISABLED_FILE") or DEFAULT_ESCAPE_FILE)
+    escape_file_on = os.path.lexists(escape_file)
+    escape_on = args.disabled or escape_file_on \
+        or _truthy(os.environ.get(escape_env)) \
         or _truthy(os.environ.get(DEFAULT_ESCAPE_ENV))
     mode = "apply" if (args.apply and not escape_on) else "dry-run"
     if perr:
@@ -1786,9 +1796,13 @@ def main(argv=None, out=print):
                           actions, True, cap,
                           _actions_log(actions, True, tier))
         _attach_policy_metadata(s, policy, policy_path, roots, cap, cap_source, now)
-        _emit(out, "escape", action="halt", escape="on",
-              reason="escape-switch", tier=tier,
-              actions_log=s["actions_log"])
+        fields = {"action": "halt", "escape": "on",
+                  "reason": "escape-switch:file" if escape_file_on
+                  else "escape-switch",
+                  "tier": tier, "actions_log": s["actions_log"]}
+        if escape_file_on:
+            fields["escape_file"] = escape_file
+        _emit(out, "escape", **fields)
         # Escape is fully inert: no lock, no heartbeat/state/alert write.
         _emit_summary(out, s, None)
         return 0
