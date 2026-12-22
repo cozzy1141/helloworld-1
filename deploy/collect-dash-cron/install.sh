@@ -8,6 +8,7 @@
 #   bash deploy/collect-dash-cron/install.sh --enable --dry-run
 #   sudo bash deploy/collect-dash-cron/install.sh --status
 #   sudo bash deploy/collect-dash-cron/install.sh --check [--supply-max-age 20m]
+#   sudo bash deploy/collect-dash-cron/install.sh --status --crontab-check
 #   sudo bash deploy/collect-dash-cron/install.sh --disable
 #   sudo bash deploy/collect-dash-cron/install.sh --uninstall
 #   sudo bash deploy/collect-dash-cron/install.sh --enable --cron-dir DIR --log FILE  # tests/staging
@@ -20,12 +21,17 @@
 # target is silent rc=0; a missing target is created once; a target that exists
 # with different content is a conflict: it is reported and never overwritten
 # (audit it, then use --enable to adopt it explicitly, or --disable first).
+# A failed write is fatal: rc!=0 and no success line is printed unless the target
+# is re-read and matches the checked-in source.
 # It is enabled by default. BRIDGE_COLLECT_DASH_CRON_DISABLED=1|true|yes|on is
 # the escape switch: --ensure/--enable remove the managed target and do not
 # create it (0|false|no|off|unset keeps it enabled). The cron file itself cannot
 # read this env; the escape is applied by this installer at deploy time.
 # Dual-write exit: once this managed /etc/cron.d file is deployed, delete any
 # hand-installed crontab entry for the same collect-dash command; owner keeper.
+# The installer detects such entries by default only for the real /etc/cron.d
+# target (or with --crontab-check): --ensure/--enable warn, --check fails,
+# --status reports none/dual-write/UNKNOWN. It never deletes the hand entry.
 # --dry-run prints the planned create/update/unchanged/remove action and makes
 # no filesystem changes (no target, parent directory, or log creation).
 # --check is read-only: the target must match the checked-in source, and unless
@@ -49,6 +55,9 @@ DASH_BRIDGE=/usr/local/bin/bridge
 DB_CHECK=1
 SUPPLY_MAX_AGE=20m
 ENV_DISABLED=BRIDGE_COLLECT_DASH_CRON_DISABLED
+CRONTAB_CHECK=auto
+CRONTAB_STATE=skipped
+CRONTAB_MATCHES=""
 
 usage() {
   sed -n '2,/^set -euo pipefail$/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
@@ -78,6 +87,8 @@ while [ $# -gt 0 ]; do
     --dash-bridge) DASH_BRIDGE=${2:?--dash-bridge 需要路径}; shift ;;
     --dash-bridge=*) DASH_BRIDGE=${1#*=} ;;
     --no-db-check) DB_CHECK=0 ;;
+    --crontab-check) CRONTAB_CHECK=yes ;;
+    --no-crontab-check) CRONTAB_CHECK=no ;;
     --supply-max-age) SUPPLY_MAX_AGE=${2:?--supply-max-age 需要时长}; shift ;;
     --supply-max-age=*) SUPPLY_MAX_AGE=${1#*=} ;;
     --cron-dir) CRON_DIR=${2:?--cron-dir 需要目录}; shift ;;
@@ -124,24 +135,126 @@ command_line() {
   grep -vE '^[[:space:]]*(#|$|[A-Za-z_]+=)' "$SRC" | tail -n 1
 }
 
+crontab_check_enabled() {
+  case "$CRONTAB_CHECK" in
+    yes) return 0 ;;
+    no) return 1 ;;
+  esac
+  [ -z "$CRON_FILE" ] && [ "$CRON_DIR" = /etc/cron.d ]
+}
+
+# Classify the live user crontab: none / dual-write / UNKNOWN. A hand-installed
+# entry is never removed here (owner keeper); an unreadable crontab is UNKNOWN,
+# never treated as clean.
+check_crontab_dual_write() {
+  local out
+  CRONTAB_MATCHES=""
+  if ! crontab_check_enabled; then
+    CRONTAB_STATE=skipped
+    return 0
+  fi
+  if ! command -v crontab >/dev/null 2>&1; then
+    CRONTAB_STATE=unknown
+    return 0
+  fi
+  if out=$(crontab -l 2>&1); then
+    :
+  else
+    case "$out" in
+      *"no crontab"*) CRONTAB_STATE=none; return 0 ;;
+      *) CRONTAB_STATE=unknown; return 0 ;;
+    esac
+  fi
+  CRONTAB_MATCHES=$(printf '%s\n' "$out" \
+    | grep -vE '^[[:space:]]*(#|$)' \
+    | grep -F 'collect-dash' || true)
+  if [ -n "$CRONTAB_MATCHES" ]; then
+    CRONTAB_STATE=dual-write
+  else
+    CRONTAB_STATE=none
+  fi
+}
+
+warn_crontab_dual_write() {
+  check_crontab_dual_write
+  [ "$CRONTAB_STATE" = dual-write ] || return 0
+  echo "警告：crontab 仍有手工 collect-dash 条目（dual-write）；受管文件部署后请删除（owner keeper）：" >&2
+  printf '%s\n' "$CRONTAB_MATCHES" | sed 's/^/  /' >&2
+}
+
+report_crontab_status() {
+  check_crontab_dual_write
+  case "$CRONTAB_STATE" in
+    skipped) echo "(未检查：非默认 cron 目标；加 --crontab-check 强制)" ;;
+    unknown) echo "UNKNOWN：无法读取 crontab（不当作无手装条目）" ;;
+    none) echo "none：未发现手工 collect-dash 条目" ;;
+    dual-write)
+      echo "dual-write：crontab 仍有手工 collect-dash 条目（owner keeper 删除）："
+      printf '%s\n' "$CRONTAB_MATCHES" | sed 's/^/  /'
+      ;;
+  esac
+}
+
+require_crontab_clean_for_check() {
+  check_crontab_dual_write
+  case "$CRONTAB_STATE" in
+    dual-write)
+      echo "dual-write：crontab 仍有手工 collect-dash 条目；删除后再 check（owner keeper）：" >&2
+      printf '%s\n' "$CRONTAB_MATCHES" | sed 's/^/  /' >&2
+      exit 1
+      ;;
+    unknown)
+      echo "UNKNOWN：无法读取 crontab；未证明无手装条目，不当作 PASS" >&2
+      ;;
+  esac
+}
+
 # Atomically install SRC at TARGET. Returns 1 when TARGET already matches
-# (no write), 0 when it was created/replaced.
+# (no write), 0 when it was created/replaced, 2 on any write failure. Failures
+# are explicit returns (not set -e) because callers test the result.
 atomic_install_target() {
   local target_dir tmp
   target_dir=$(dirname "$TARGET")
-  install -d -m 0755 "$target_dir"
-  tmp=$(mktemp "$target_dir/.${NAME}.XXXXXX")
+  if [ -d "$TARGET" ]; then
+    echo "目标不是普通文件（是目录）：$TARGET" >&2
+    return 2
+  fi
+  if ! install -d -m 0755 "$target_dir"; then
+    echo "无法创建目标目录：$target_dir" >&2
+    return 2
+  fi
+  if ! tmp=$(mktemp "$target_dir/.${NAME}.XXXXXX"); then
+    echo "无法在目标目录创建临时文件：$target_dir" >&2
+    return 2
+  fi
   trap 'rm -f "$tmp"' EXIT
-  cat "$SRC" >"$tmp"
-  chmod 0644 "$tmp"
+  if ! cat "$SRC" >"$tmp" || ! chmod 0644 "$tmp"; then
+    rm -f "$tmp"
+    trap - EXIT
+    echo "写入临时文件失败：$target_dir" >&2
+    return 2
+  fi
   if [ -f "$TARGET" ] && cmp -s "$tmp" "$TARGET"; then
     rm -f "$tmp"
     trap - EXIT
     return 1
   fi
-  mv -f "$tmp" "$TARGET"
+  if ! mv -f "$tmp" "$TARGET"; then
+    rm -f "$tmp"
+    trap - EXIT
+    echo "原子替换失败：$TARGET" >&2
+    return 2
+  fi
   trap - EXIT
   return 0
+}
+
+# Re-read the target after a write: no success line without this passing.
+verify_target_matches() {
+  if [ ! -f "$TARGET" ] || ! cmp -s "$SRC" "$TARGET"; then
+    echo "安装失败：$TARGET 不存在或与仓库源不一致" >&2
+    exit 1
+  fi
 }
 
 # Escape switch: remove the managed schedule and stay off. Silent when the
@@ -180,6 +293,7 @@ case "$ACTION" in
       exit 0
     fi
     need_root_for_default_target
+    warn_crontab_dual_write
     if [ -e "$TARGET" ]; then
       if cmp -s "$SRC" "$TARGET"; then
         exit 0
@@ -187,7 +301,13 @@ case "$ACTION" in
       echo "冲突：$TARGET 已存在且与仓库源不同；ensure 不覆盖。先审计 diff，再用 --enable 显式接管，或 --disable 后重跑。" >&2
       exit 1
     fi
-    atomic_install_target || true
+    rc=0
+    atomic_install_target || rc=$?
+    case "$rc" in
+      0|1) ;;
+      *) exit "$rc" ;;
+    esac
+    verify_target_matches
     if [ ! -e "$LOG" ]; then
       mkdir -p "$(dirname "$LOG")"
       : >"$LOG"
@@ -230,11 +350,15 @@ case "$ACTION" in
       exit 0
     fi
     need_root_for_default_target
-    if atomic_install_target; then
-      state="已安装（幂等覆盖，不会重复）"
-    else
-      state="已安装（无变化，幂等）"
-    fi
+    warn_crontab_dual_write
+    rc=0
+    atomic_install_target || rc=$?
+    case "$rc" in
+      0) state="已安装（幂等覆盖，不会重复）" ;;
+      1) state="已安装（无变化，幂等）" ;;
+      *) exit "$rc" ;;
+    esac
+    verify_target_matches
     if [ ! -e "$LOG" ]; then
       mkdir -p "$(dirname "$LOG")"
       : >"$LOG"
@@ -273,6 +397,7 @@ case "$ACTION" in
     fi
     echo "installed: $TARGET (与仓库源一致)"
     command_line
+    require_crontab_clean_for_check
     if [ "$DB_CHECK" = 1 ]; then
       echo "== dash db read =="
       command -v "$DOCKER" >/dev/null 2>&1 || {
@@ -308,6 +433,8 @@ case "$ACTION" in
     else
       echo "not installed: $TARGET"
     fi
+    echo "== crontab =="
+    report_crontab_status
     echo "== log =="
     if [ -f "$LOG" ]; then
       ls -l "$LOG"
