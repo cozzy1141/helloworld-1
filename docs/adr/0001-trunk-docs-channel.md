@@ -23,11 +23,13 @@ docs」。
 1. **轻门只认 merge-base diff**：以 `merge-base <integration> HEAD` 为基线，
    对路径白名单 `docs/{investigations,adr,rfcs}/**` 内的 `.md` 和小附件做六查：
    无删除/重命名、frontmatter schema、仓内链接、体积、二进制嗅探、密钥扫描，
-   外加支龄 <= 24h。判定完全由机器计算，lane 自报无效。
+   外加支龄 <= 24h（从 `merge-base..HEAD` 最早的独有提交算起，不用基线提交
+   的时间）。判定完全由机器计算，lane 自报无效。
 2. **混合变更整支降级**：任何一个白名单外路径出现，整支退回正常 queue，
    不做「部分文件走轻门」。
-3. **失败分类**：删除/重命名、schema、断链、超体积、二进制、密钥、撞号、
-   lane 改索引文件 -> 拒绝；支龄超限 -> 降级（内容仍可走正常 queue）。
+3. **失败分类**：删除/重命名、schema、断链、超体积、二进制、密钥、撞号
+   （含与树中既有 ADR/RFC 撞号）、lane 改索引文件 -> 拒绝；支龄超限 ->
+   降级（内容仍可走正常 queue）。
 4. **索引单写者**：`bridge docs index` 扫描 frontmatter 生成每个目录的
    `INDEX.md`，防抖写入，落后 SLA（<= 15min）作为指标入 DB。lane 改
    `INDEX.md` 一律拒绝。
