@@ -21,11 +21,11 @@ func TestSchemaV13FreshAndV12Upgrade(t *testing.T) {
 	if laneEventsSchemaVersion != 13 {
 		t.Fatalf("laneEventsSchemaVersion=%d want 13 (next free after beta v12)", laneEventsSchemaVersion)
 	}
-	if pipelineTablesSchemaVersion != 14 || trainChangesSchemaVersion != 15 {
-		t.Fatalf("pipelineTablesSchemaVersion=%d trainChangesSchemaVersion=%d want 14/15", pipelineTablesSchemaVersion, trainChangesSchemaVersion)
+	if pipelineTablesSchemaVersion != 14 || trainChangesSchemaVersion != 15 || trunkQueueGateSchemaVersion != 16 {
+		t.Fatalf("pipelineTablesSchemaVersion=%d trainChangesSchemaVersion=%d trunkQueueGateSchemaVersion=%d want 14/15/16", pipelineTablesSchemaVersion, trainChangesSchemaVersion, trunkQueueGateSchemaVersion)
 	}
-	if CurrentSchemaVersion != trainChangesSchemaVersion {
-		t.Fatalf("CurrentSchemaVersion=%d trainChangesSchemaVersion=%d want 15", CurrentSchemaVersion, trainChangesSchemaVersion)
+	if CurrentSchemaVersion != trunkQueueGateSchemaVersion {
+		t.Fatalf("CurrentSchemaVersion=%d trunkQueueGateSchemaVersion=%d want 16", CurrentSchemaVersion, trunkQueueGateSchemaVersion)
 	}
 	seen := map[int]bool{}
 	for _, m := range migrations {

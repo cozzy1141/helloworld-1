@@ -897,6 +897,12 @@ const pipelineTablesSchemaVersion = 14
 // pipeline projection.
 const trainChangesSchemaVersion = 15
 
+// trunkQueueGateSchemaVersion is the compatibility high-water for the
+// timestamp migration 20261222080000_trunk_queue_gate (gate_runs/branch_refs).
+// Renumbered from 15 to 16 during the rebase onto beta: beta already owns 15
+// for train_changes, so the additive gate tables take the next free version.
+const trunkQueueGateSchemaVersion = 16
+
 // executorHeartbeatSchemaVersion adds the executor heartbeat state table.
 // Renumbered from V9 to V11 during the merge-fi batch: V9 is the supply
 // watermark ledger and V10 is scheduler phase-0 telemetry.
