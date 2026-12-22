@@ -51,6 +51,17 @@ export function navigateSessionTo(manager: SessionManager, entryId: string): Nav
   }
 }
 
+/**
+ * Thinking level the UI should adopt after a tree move. The active branch is
+ * the source of truth when it recorded a level; otherwise the caller's saved
+ * preference is returned unchanged, so a fresh session never clobbers it.
+ */
+export function branchThinkingLevel(manager: SessionManager, saved: string): string {
+  const branch = manager.activeBranch();
+  if (!branch.some((entry) => entry.type === "thinking_level_change")) return saved;
+  return manager.currentThinkingLevel();
+}
+
 export type ForkSessionResult =
   | { ok: true; entry: BranchSummaryEntry; fromLeafId: string | null; toEntryId: string }
   | { ok: false; error: SessionActionError };

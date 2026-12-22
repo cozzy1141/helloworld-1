@@ -1,0 +1,4 @@
+catalogMeta:
+{"schemaVersion":1,"sourceUrl":"https://models.dev/api.json","fetchedAt":"2026-12-20T12:14:11.532Z","fetchDate":"2026-12-20","providerCount":5,"modelCount":396,"excludedZeroCost":18,"excludedUnreleased":59,"guard":{"min":100,"max":4000},"sha256":"dc8ae3620a7b20571a1c0725a7dd043126d38fcf95eabd76fd56c0c3d0f6a163"}
+modelOptions=396 chatModelOptions=327 autoRouter=openrouter/auto
+sha256(models.dev.json)=dc8ae3620a7b20571a1c0725a7dd043126d38fcf95eabd76fd56c0c3d0f6a163 (matches _meta)

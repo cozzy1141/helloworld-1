@@ -1,0 +1,91 @@
+{
+  "deleted": {
+    "assets/wave3-app-BZUnn3qe.js": {
+      "exists": false
+    },
+    "assets/wave3-app-anthropic-messages-C1tXVG-4.js": {
+      "exists": false
+    },
+    "assets/wave3-app-classifier-shared-B-bWC2Tz.js": {
+      "exists": false
+    },
+    "assets/wave3-app-client-TztknZZ0.js": {
+      "exists": false
+    },
+    "assets/wave3-app-github-copilot-headers-DJz8daDq.js": {
+      "exists": false
+    },
+    "assets/wave3-app-google-generative-ai-8j36H4iY.js": {
+      "exists": false
+    },
+    "assets/wave3-app-node.browser-CW9JMCPE.js": {
+      "exists": false
+    },
+    "assets/wave3-app-node.browser-JjWe8nZZ.js": {
+      "exists": false
+    },
+    "assets/wave3-app-openai-completions-C88tp7fT.js": {
+      "exists": false
+    },
+    "assets/wave3-app-openai-decisions-6h-ynDK8.js": {
+      "exists": false
+    },
+    "assets/wave3-app-openai-prompt-cache-h_V5PL7P.js": {
+      "exists": false
+    },
+    "assets/wave3-app-openai-responses-BzwsQaaP.js": {
+      "exists": false
+    },
+    "assets/wave3-app-openrouter-images-e8kVR47-.js": {
+      "exists": false
+    },
+    "assets/wave3-app-provider-retry-CYnCh6O4.js": {
+      "exists": false
+    },
+    "assets/wave3-app-transform-messages-BAjXbwET.js": {
+      "exists": false
+    },
+    "assets/wave3-app-typesafe-system-one-CfS6aosh.js": {
+      "exists": false
+    }
+  },
+  "kept": {
+    "assets/wave3-app-openrouter-cost-Dn0t07DV.js": {
+      "exists": true,
+      "sha256": "7480ab4f5e1a03fe8a88e1dd13d782c836afe64f795fb2d15871d84b04922e7c",
+      "unchanged": true
+    },
+    "assets/wave3-app-sanitize-unicode-cmozpu7l.js": {
+      "exists": true,
+      "sha256": "b5693701f50d13c5d22f352b3dca41c312f2aa36bbc0d24df19dfabd34149ccf",
+      "unchanged": true
+    }
+  },
+  "delete_intersect_beta_union": [],
+  "delete_intersect_main_live": [],
+  "delete_intersect_main_rollback": [],
+  "all_delete_missing": true,
+  "all_keep_intact": true,
+  "build": {
+    "log": "/tmp/oa-assets-20261219-01a28a62/build.log",
+    "rc": 0,
+    "wave3_emitted": 25,
+    "built_line": "✓ built in 12.23s"
+  },
+  "smoke": {
+    "log": "/tmp/oa-assets-20261219-01a28a62/smoke.log",
+    "rc": 0,
+    "summary": "closure_assets=5 traversed=6 all_200=True missing=[]"
+  },
+  "full_suite": {
+    "rc": 1,
+    "tests": 786,
+    "pass": 783,
+    "fail": 1,
+    "skipped": 2,
+    "failing": "not ok 412 - P5 no asset/build-surface rollback rode along with the relink (pre-existing: index.html entry is index-5285dcbc10.js, unchanged vs origin/main)"
+  },
+  "typecheck": {
+    "rc": 0
+  }
+}

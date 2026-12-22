@@ -1,0 +1,12 @@
+wave3 entries: 62 distinct closures: 8
+closure_size=25 entries=19 sample=['wave3-app-CHuEiZOY.js', 'wave3-app-adapters-BTV-sEcx.js', 'wave3-app-anthropic-messages-rfWHXdxR.js', 'wave3-app-classifier-shared-Bpv3TTgi.js']
+closure_size=25 entries=19 sample=['wave3-app-CQfSJAWS.js', 'wave3-app-adapters-CwfDy8CA.js', 'wave3-app-anthropic-messages-BJMb0E30.js', 'wave3-app-classifier-shared-eXiMW6nt.js']
+closure_size=25 entries=19 sample=['wave3-app-DqWKKpuX.js', 'wave3-app-adapters-D1MLuEMQ.js', 'wave3-app-anthropic-messages-OcmNpttB.js', 'wave3-app-classifier-shared-C9F0xq6b.js']
+closure_size=1 entries=1 sample=['wave3-app-openai-prompt-cache-BmLgioFH.js']
+closure_size=1 entries=1 sample=['wave3-app-openrouter-cost-Dn0t07DV.js']
+closure_size=1 entries=1 sample=['wave3-app-openrouter-finish-reason-B-VQjVdQ.js']
+closure_size=1 entries=1 sample=['wave3-app-portable-BmMaWIJD.js']
+closure_size=1 entries=1 sample=['wave3-app-sanitize-unicode-cmozpu7l.js']
+union size: 63
+wave3 outside union: []
+non-wave3 in union: []

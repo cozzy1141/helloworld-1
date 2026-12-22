@@ -109,6 +109,7 @@ async function handleIngest(request, env, ctx) {
       err: item.err,
       traceId: item.traceId,
       spanId: item.spanId,
+      parentSpanId: item.parentSpanId,
       durMs: item.durMs,
       status: item.status,
       route: item.route,

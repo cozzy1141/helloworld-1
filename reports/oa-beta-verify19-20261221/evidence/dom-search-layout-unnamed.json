@@ -1,0 +1,575 @@
+{
+  "url": "https://agent.stickland.top/",
+  "seededIds": [
+    "s-alpha",
+    "s-budget",
+    "s-un-1",
+    "s-un-2"
+  ],
+  "viewports": {
+    "desktop-1280": {
+      "vw": 1280,
+      "vh": 800,
+      "scrollWidth": 1280,
+      "scrollHeight": 800,
+      "hOverflow": 0,
+      "appAttrs": {
+        "data-testid": "wave3-app",
+        "class": "oa-app",
+        "data-drawer-open": "false",
+        "data-right-open": "false",
+        "data-right-full": "false",
+        "data-sidebar-collapsed": "false",
+        "data-theme": "light",
+        "data-dev-mode": "false",
+        "data-session-rev": "1"
+      },
+      "offenderCount": 0,
+      "offenders": [],
+      "rects": {
+        "header": {
+          "x": 348.5,
+          "y": 28,
+          "w": 863,
+          "h": 32,
+          "bottom": 60
+        },
+        "composer": {
+          "x": 312.5,
+          "y": 630.5,
+          "w": 935,
+          "h": 151.5,
+          "bottom": 782
+        },
+        "send": {
+          "x": 1184.890625,
+          "y": 666.15625,
+          "w": 45.609375,
+          "h": 32.84375,
+          "bottom": 699
+        },
+        "reason": {
+          "x": 316.5,
+          "y": 708,
+          "w": 927,
+          "h": 32,
+          "bottom": 740
+        }
+      },
+      "overlap": {
+        "composer_reason": {
+          "w": 927,
+          "h": 32,
+          "area": 29664
+        },
+        "composer_send": {
+          "w": 45.6,
+          "h": 32.8,
+          "area": 1498
+        },
+        "reason_send": {
+          "w": 0,
+          "h": 0,
+          "area": 0
+        }
+      },
+      "sidebarVisible": true,
+      "hamburgerVisible": false,
+      "composerPlaceholder": "未配置网关地址和 API key"
+    },
+    "phone-390": {
+      "vw": 390,
+      "vh": 844,
+      "scrollWidth": 390,
+      "scrollHeight": 844,
+      "hOverflow": 0,
+      "appAttrs": {
+        "data-testid": "wave3-app",
+        "class": "oa-app",
+        "data-drawer-open": "false",
+        "data-right-open": "false",
+        "data-right-full": "false",
+        "data-sidebar-collapsed": "false",
+        "data-theme": "light",
+        "data-dev-mode": "false",
+        "data-session-rev": "1"
+      },
+      "offenderCount": 52,
+      "offenders": [
+        {
+          "tag": "aside",
+          "cls": "oa-sidebar",
+          "testid": null,
+          "left": -320,
+          "right": 0,
+          "width": 320,
+          "overRight": -390,
+          "overLeft": 320
+        },
+        {
+          "tag": "div",
+          "cls": "oa-brand-row",
+          "testid": "sidebar-brand",
+          "left": -306,
+          "right": -15,
+          "width": 291,
+          "overRight": -405,
+          "overLeft": 306
+        },
+        {
+          "tag": "button",
+          "cls": "oa-icon-btn oa-hamburger",
+          "testid": "sidebar-hamburger",
+          "left": -306,
+          "right": -276,
+          "width": 30,
+          "overRight": -666,
+          "overLeft": 306
+        },
+        {
+          "tag": "div",
+          "cls": "oa-tab-panel",
+          "testid": null,
+          "left": -306,
+          "right": -15,
+          "width": 291,
+          "overRight": -405,
+          "overLeft": 306
+        },
+        {
+          "tag": "button",
+          "cls": "oa-new-task",
+          "testid": "new-task",
+          "left": -306,
+          "right": -15,
+          "width": 291,
+          "overRight": -405,
+          "overLeft": 306
+        },
+        {
+          "tag": "div",
+          "cls": "oa-group-label",
+          "testid": null,
+          "left": -306,
+          "right": -15,
+          "width": 291,
+          "overRight": -405,
+          "overLeft": 306
+        },
+        {
+          "tag": "ul",
+          "cls": "oa-recent",
+          "testid": null,
+          "left": -306,
+          "right": -15,
+          "width": 291,
+          "overRight": -405,
+          "overLeft": 306
+        },
+        {
+          "tag": "li",
+          "cls": "",
+          "testid": null,
+          "left": -306,
+          "right": -15,
+          "width": 291,
+          "overRight": -405,
+          "overLeft": 306
+        }
+      ],
+      "rects": {
+        "header": {
+          "x": 16,
+          "y": 18,
+          "w": 358,
+          "h": 44,
+          "bottom": 62
+        },
+        "composer": {
+          "x": 12,
+          "y": 678.5,
+          "w": 366,
+          "h": 151.5,
+          "bottom": 830
+        },
+        "send": {
+          "x": 315.390625,
+          "y": 714.15625,
+          "w": 45.609375,
+          "h": 32.84375,
+          "bottom": 747
+        },
+        "reason": {
+          "x": 16,
+          "y": 756,
+          "w": 358,
+          "h": 32,
+          "bottom": 788
+        }
+      },
+      "overlap": {
+        "composer_reason": {
+          "w": 358,
+          "h": 32,
+          "area": 11456
+        },
+        "composer_send": {
+          "w": 45.6,
+          "h": 32.8,
+          "area": 1498
+        },
+        "reason_send": {
+          "w": 0,
+          "h": 0,
+          "area": 0
+        }
+      },
+      "sidebarVisible": true,
+      "hamburgerVisible": true,
+      "composerPlaceholder": "未配置网关地址和 API key"
+    },
+    "phone-320": {
+      "vw": 320,
+      "vh": 568,
+      "scrollWidth": 320,
+      "scrollHeight": 568,
+      "hOverflow": 0,
+      "appAttrs": {
+        "data-testid": "wave3-app",
+        "class": "oa-app",
+        "data-drawer-open": "false",
+        "data-right-open": "false",
+        "data-right-full": "false",
+        "data-sidebar-collapsed": "false",
+        "data-theme": "light",
+        "data-dev-mode": "false",
+        "data-session-rev": "1"
+      },
+      "offenderCount": 52,
+      "offenders": [
+        {
+          "tag": "aside",
+          "cls": "oa-sidebar",
+          "testid": null,
+          "left": -268.8,
+          "right": 0,
+          "width": 268.8,
+          "overRight": -320,
+          "overLeft": 268.8
+        },
+        {
+          "tag": "div",
+          "cls": "oa-brand-row",
+          "testid": "sidebar-brand",
+          "left": -254.8,
+          "right": -15,
+          "width": 239.8,
+          "overRight": -335,
+          "overLeft": 254.8
+        },
+        {
+          "tag": "button",
+          "cls": "oa-icon-btn oa-hamburger",
+          "testid": "sidebar-hamburger",
+          "left": -254.8,
+          "right": -224.8,
+          "width": 30,
+          "overRight": -544.8,
+          "overLeft": 254.8
+        },
+        {
+          "tag": "div",
+          "cls": "oa-tab-panel",
+          "testid": null,
+          "left": -254.8,
+          "right": -15,
+          "width": 239.8,
+          "overRight": -335,
+          "overLeft": 254.8
+        },
+        {
+          "tag": "button",
+          "cls": "oa-new-task",
+          "testid": "new-task",
+          "left": -254.8,
+          "right": -15,
+          "width": 239.8,
+          "overRight": -335,
+          "overLeft": 254.8
+        },
+        {
+          "tag": "div",
+          "cls": "oa-group-label",
+          "testid": null,
+          "left": -254.8,
+          "right": -15,
+          "width": 239.8,
+          "overRight": -335,
+          "overLeft": 254.8
+        },
+        {
+          "tag": "ul",
+          "cls": "oa-recent",
+          "testid": null,
+          "left": -254.8,
+          "right": -15,
+          "width": 239.8,
+          "overRight": -335,
+          "overLeft": 254.8
+        },
+        {
+          "tag": "li",
+          "cls": "",
+          "testid": null,
+          "left": -254.8,
+          "right": -15,
+          "width": 239.8,
+          "overRight": -335,
+          "overLeft": 254.8
+        }
+      ],
+      "rects": {
+        "header": {
+          "x": 16,
+          "y": 18,
+          "w": 288,
+          "h": 44,
+          "bottom": 62
+        },
+        "composer": {
+          "x": 12,
+          "y": 402.5,
+          "w": 296,
+          "h": 151.5,
+          "bottom": 554
+        },
+        "send": {
+          "x": 245.390625,
+          "y": 438.15625,
+          "w": 45.609375,
+          "h": 32.84375,
+          "bottom": 471
+        },
+        "reason": {
+          "x": 16,
+          "y": 480,
+          "w": 288,
+          "h": 32,
+          "bottom": 512
+        }
+      },
+      "overlap": {
+        "composer_reason": {
+          "w": 288,
+          "h": 32,
+          "area": 9216
+        },
+        "composer_send": {
+          "w": 45.6,
+          "h": 32.8,
+          "area": 1498
+        },
+        "reason_send": {
+          "w": 0,
+          "h": 0,
+          "area": 0
+        }
+      },
+      "sidebarVisible": true,
+      "hamburgerVisible": true,
+      "composerPlaceholder": "未配置网关地址和 API key"
+    }
+  },
+  "search": [
+    {
+      "query": "  quicksort   TYPESCRIPT ",
+      "note": "case+space folded; tokens out of body order",
+      "phase": "done",
+      "count": "1 条",
+      "empty": null,
+      "hits": [
+        {
+          "title": "写一段快速排序",
+          "field": "body",
+          "sessionId": "s-alpha",
+          "snippet": "请用 TypeScript 实现 QuickSort 并解释复杂度",
+          "mark": "TypeScrip",
+          "markBefore": "请用 "
+        }
+      ]
+    },
+    {
+      "query": "typescript quick",
+      "note": "same tokens, query order matches body order",
+      "phase": "done",
+      "count": "1 条",
+      "empty": null,
+      "hits": [
+        {
+          "title": "写一段快速排序",
+          "field": "body",
+          "sessionId": "s-alpha",
+          "snippet": "请用 TypeScript 实现 QuickSort 并解释复杂度",
+          "mark": "TypeScript",
+          "markBefore": "请用 "
+        }
+      ]
+    },
+    {
+      "query": "usage budget",
+      "note": "body has budget before usage",
+      "phase": "done",
+      "count": "1 条",
+      "empty": null,
+      "hits": [
+        {
+          "title": "预算与用量核对",
+          "field": "body",
+          "sessionId": "s-budget",
+          "snippet": "把 budget ledger 和 usage 表格核对一遍",
+          "mark": "budge",
+          "markBefore": "把 "
+        }
+      ]
+    },
+    {
+      "query": "快速",
+      "note": "title match",
+      "phase": "done",
+      "count": "1 条",
+      "empty": null,
+      "hits": [
+        {
+          "title": "写一段快速排序",
+          "field": "title",
+          "sessionId": "s-alpha",
+          "snippet": "写一段快速排序",
+          "mark": "快速",
+          "markBefore": "写一段"
+        }
+      ]
+    },
+    {
+      "query": "zzz-no-such-token",
+      "note": "no match",
+      "phase": "done",
+      "count": "0 条",
+      "empty": "无匹配：“zzz-no-such-token”",
+      "hits": []
+    }
+  ],
+  "unnamed": {
+    "rows": [
+      {
+        "id": "s-un-1",
+        "visibleText": "未命名会话刚刚",
+        "titleAttr": "未命名会话",
+        "openAccessibleName": "未命名会话刚刚",
+        "moreAccessibleName": "会话操作：未命名会话",
+        "testid": "recent-task-2"
+      },
+      {
+        "id": "s-un-2",
+        "visibleText": "未命名会话刚刚",
+        "titleAttr": "未命名会话",
+        "openAccessibleName": "未命名会话刚刚",
+        "moreAccessibleName": "会话操作：未命名会话",
+        "testid": "recent-task-3"
+      }
+    ],
+    "visibleLabelUnique": 1,
+    "rowCount": 2,
+    "searchHits": [
+      {
+        "title": "未命名会话",
+        "field": "title",
+        "sessionId": "s-un-1",
+        "snippet": "未命名会话"
+      },
+      {
+        "title": "未命名会话",
+        "field": "title",
+        "sessionId": "s-un-2",
+        "snippet": "未命名会话"
+      }
+    ],
+    "searchTitleUnique": 1
+  },
+  "toast": {
+    "phone-390": {
+      "toast": {
+        "x": 12,
+        "y": 56,
+        "w": 366,
+        "h": 52.8,
+        "bottom": 108.8
+      },
+      "position": "fixed",
+      "top": "56px",
+      "left": "12px",
+      "right": "12px",
+      "zIndex": "80",
+      "overlapWithHeader": {
+        "w": 358,
+        "h": 6
+      },
+      "overlapWithComposer": {
+        "w": 0,
+        "h": 0
+      },
+      "overlapWithReason": {
+        "w": 0,
+        "h": 0
+      },
+      "header": {
+        "y": 18,
+        "bottom": 62,
+        "h": 44
+      },
+      "composer": {
+        "y": 678.5,
+        "bottom": 830,
+        "h": 151.5
+      }
+    },
+    "phone-320": {
+      "toast": {
+        "x": 12,
+        "y": 56,
+        "w": 296,
+        "h": 52.8,
+        "bottom": 108.8
+      },
+      "position": "fixed",
+      "top": "56px",
+      "left": "12px",
+      "right": "12px",
+      "zIndex": "80",
+      "overlapWithHeader": {
+        "w": 288,
+        "h": 6
+      },
+      "overlapWithComposer": {
+        "w": 0,
+        "h": 0
+      },
+      "overlapWithReason": {
+        "w": 0,
+        "h": 0
+      },
+      "header": {
+        "y": 18,
+        "bottom": 62,
+        "h": 44
+      },
+      "composer": {
+        "y": 402.5,
+        "bottom": 554,
+        "h": 151.5
+      }
+    }
+  },
+  "errors": [
+    "console: Loading the script 'https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092' violates the following Content Security Policy directive: \"script-src 'self' 'wa"
+  ]
+}

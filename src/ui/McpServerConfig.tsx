@@ -54,6 +54,12 @@ export function McpServerConfig(props: McpServerConfigProps): ReactElement {
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
 
+  /** Reconnect a restored config: handshake + tool catalogue, not handshake only. */
+  function reconnect(id: string): Promise<unknown> {
+    const run = registry.refreshServer ? registry.refreshServer(id) : registry.testConnection(id);
+    return run.catch(() => undefined);
+  }
+
   function resetForm(): void {
     setName("");
     setUrl("");
@@ -132,7 +138,7 @@ export function McpServerConfig(props: McpServerConfigProps): ReactElement {
                     style={styles.button}
                     onClick={() => {
                       setBusyId(config.id);
-                      void registry.testConnection(config.id).finally(() => setBusyId(null));
+                      void reconnect(config.id).finally(() => setBusyId(null));
                     }}
                   >
                     {busyId === config.id ? "握手中…" : "连接测试"}
@@ -148,7 +154,9 @@ export function McpServerConfig(props: McpServerConfigProps): ReactElement {
                         // OBS-2: an independent retry control for a failed
                         // server. A successful retry clears the failure banner
                         // (registry.testConnection → clearFailures) promptly.
-                        void registry.testConnection(config.id).finally(() => setBusyId(null));
+                        // It also reloads the catalogue: a handshake-only retry
+                        // left the panel "connected" with zero tools.
+                        void reconnect(config.id).finally(() => setBusyId(null));
                       }}
                     >
                       {busyId === config.id ? "重试中…" : "重试"}

@@ -1,0 +1,8 @@
+$ wrangler dev --local --port 8799
+GET /       -> http=200 bytes=3249 (title one-agent, entry wave3-app-oImO4-4a.js)
+GET /lab    -> http=200
+GET /vault  -> http=404
+[wrangler:info] GET /lab 200 OK (27ms)
+{"pi_log":1,"kind":"asset","route":"/vault","method":"GET","status":404,"msg":"static asset miss"}
+[wrangler:info] GET /vault 404 Not Found (33ms)
+note: local D1 has no logs table (environment only, not a product issue)

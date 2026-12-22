@@ -1,13 +1,19 @@
 name: one-agent CI/CD
 
-# 分支策略：仅 main 单一分支
+# 分支策略：main 部署；beta 与 PR 只跑同一套 CI 校验（不部署）
 #   main  → push 后先跑 CI 校验（构建 + catalog + 九层回测），通过后自动部署到
 #           agent.stickland.top（Cloudflare Worker: one-agent）并做线上冒烟验证。
-# 每次 push / 手动触发都会运行。
+#   beta / pull_request → 同样跑 CI（含 bundle 新鲜度门），但 deploy-production
+#           有 `if: github.ref == 'refs/heads/main'`，不会部署。beta 是源码修复
+#           的汇聚分支，只在 main 上查陈旧会让 beta 的 live bundle 长期漂移
+#           （VERIFY46-NEW-01）。
+# 每次 push / PR / 手动触发都会运行。
 
 on:
   push:
-    branches: [main]
+    branches: [main, beta]
+  pull_request:
+    branches: [main, beta]
   workflow_dispatch:
 
 concurrency:

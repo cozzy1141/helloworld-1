@@ -1,0 +1,1068 @@
+{
+  "viewport": {
+    "width": 390,
+    "height": 844
+  },
+  "url": "http://127.0.0.1:8942/",
+  "states": {
+    "01-chat-empty-390": {
+      "headerActions": {
+        "left": 242,
+        "top": 24,
+        "right": 374,
+        "bottom": 56,
+        "w": 132,
+        "h": 32
+      },
+      "composer": {
+        "left": 0,
+        "top": 668.5,
+        "right": 390,
+        "bottom": 844,
+        "w": 390,
+        "h": 175.5
+      },
+      "emptyState": {
+        "left": 119.3,
+        "top": 106,
+        "right": 270.7,
+        "bottom": 176,
+        "w": 151.4,
+        "h": 70
+      },
+      "sendReason": {
+        "left": 16,
+        "top": 756,
+        "right": 374,
+        "bottom": 788,
+        "w": 358,
+        "h": 32
+      },
+      "modelButton": {
+        "left": 16,
+        "top": 796,
+        "right": 184,
+        "bottom": 828,
+        "w": 168,
+        "h": 32
+      },
+      "headerButtons": [
+        {
+          "label": "切换到深色主题",
+          "w": 30,
+          "h": 32,
+          "left": 242,
+          "right": 272
+        },
+        {
+          "label": "全局搜索（⌘K）",
+          "w": 30,
+          "h": 32,
+          "left": 276,
+          "right": 306
+        },
+        {
+          "label": "打开侧边栏",
+          "w": 30,
+          "h": 32,
+          "left": 310,
+          "right": 340
+        },
+        {
+          "label": "打开设置面板",
+          "w": 30,
+          "h": 32,
+          "left": 344,
+          "right": 374
+        }
+      ],
+      "checks": {
+        "headerActionsInsideViewport": true,
+        "composerInsideViewport": true,
+        "emptyStateOverlapsComposer": null,
+        "sendReasonOverlapsModel": null
+      },
+      "layout": {
+        "innerWidth": 390,
+        "innerHeight": 844,
+        "deClientWidth": 390,
+        "deScrollWidth": 390,
+        "bodyClientWidth": 390,
+        "bodyScrollWidth": 390,
+        "horizontalOverflow": [],
+        "textClipped": [
+          {
+            "tag": "span",
+            "cls": "oa-model-btn-label",
+            "text": "Auto · DeepSeek V4.1 Flash 1017",
+            "left": 27,
+            "top": 801.9,
+            "right": 146,
+            "bottom": 822.1,
+            "scrollW": 242,
+            "clientW": 119,
+            "scrollH": 20,
+            "clientH": 20
+          }
+        ]
+      }
+    },
+    "02-drawer-390": {
+      "sidebar": {
+        "left": 0,
+        "top": 0,
+        "right": 320,
+        "bottom": 844,
+        "w": 320,
+        "h": 844
+      },
+      "closeButton": {
+        "left": 275,
+        "top": 16,
+        "right": 305,
+        "bottom": 48,
+        "w": 30,
+        "h": 32
+      },
+      "newTask": {
+        "left": 14,
+        "top": 58,
+        "right": 305,
+        "bottom": 98.1,
+        "w": 291,
+        "h": 40.1
+      },
+      "userRow": {
+        "left": 14,
+        "top": 796,
+        "right": 305,
+        "bottom": 832,
+        "w": 291,
+        "h": 36
+      },
+      "rows": [
+        {
+          "sessionId": "sess-aaaa1111",
+          "title": "未命名会话",
+          "date": "刚刚",
+          "itemTitleAttr": "未命名会话",
+          "moreAria": "会话操作：未命名会话",
+          "accessibleName": "未命名会话刚刚",
+          "row": {
+            "left": 14,
+            "right": 305,
+            "top": 140.7,
+            "bottom": 176.9
+          },
+          "titleBox": {
+            "left": 24,
+            "right": 247.8,
+            "top": 148.7,
+            "bottom": 168.9,
+            "h": 20.1,
+            "scrollW": 224,
+            "clientW": 224
+          },
+          "dateBox": {
+            "left": 255.8,
+            "right": 269,
+            "top": 150.3,
+            "bottom": 167.3
+          },
+          "moreBox": {
+            "left": 281,
+            "right": 303,
+            "top": 142.8,
+            "bottom": 174.8,
+            "w": 22,
+            "h": 32
+          }
+        },
+        {
+          "sessionId": "sess-bbbb2222",
+          "title": "未命名会话",
+          "date": "刚刚",
+          "itemTitleAttr": "未命名会话",
+          "moreAria": "会话操作：未命名会话",
+          "accessibleName": "未命名会话刚刚",
+          "row": {
+            "left": 14,
+            "right": 305,
+            "top": 178.9,
+            "bottom": 215
+          },
+          "titleBox": {
+            "left": 24,
+            "right": 247.8,
+            "top": 186.9,
+            "bottom": 207,
+            "h": 20.1,
+            "scrollW": 224,
+            "clientW": 224
+          },
+          "dateBox": {
+            "left": 255.8,
+            "right": 269,
+            "top": 188.4,
+            "bottom": 205.5
+          },
+          "moreBox": {
+            "left": 281,
+            "right": 303,
+            "top": 180.9,
+            "bottom": 212.9,
+            "w": 22,
+            "h": 32
+          }
+        },
+        {
+          "sessionId": "sess-cccc3333",
+          "title": "未命名会话",
+          "date": "刚刚",
+          "itemTitleAttr": "未命名会话",
+          "moreAria": "会话操作：未命名会话",
+          "accessibleName": "未命名会话刚刚",
+          "row": {
+            "left": 14,
+            "right": 305,
+            "top": 217,
+            "bottom": 253.2
+          },
+          "titleBox": {
+            "left": 24,
+            "right": 247.8,
+            "top": 225,
+            "bottom": 245.2,
+            "h": 20.1,
+            "scrollW": 224,
+            "clientW": 224
+          },
+          "dateBox": {
+            "left": 255.8,
+            "right": 269,
+            "top": 226.6,
+            "bottom": 243.6
+          },
+          "moreBox": {
+            "left": 281,
+            "right": 303,
+            "top": 219.1,
+            "bottom": 251.1,
+            "w": 22,
+            "h": 32
+          }
+        },
+        {
+          "sessionId": "sess-dddd4444",
+          "title": "这是一个用于检查窄屏两行截断与省略行为的很长很长很长的会话标题",
+          "date": "1小时前",
+          "itemTitleAttr": "这是一个用于检查窄屏两行截断与省略行为的很长很长很长的会话标题",
+          "moreAria": "会话操作：这是一个用于检查窄屏两行截断与省略行为的很长很长很长的会话标题",
+          "accessibleName": "这是一个用于检查窄屏两行截断与省略行为的很长很长很长的会话标题1小时前",
+          "row": {
+            "left": 14,
+            "right": 305,
+            "top": 255.2,
+            "bottom": 311.4
+          },
+          "titleBox": {
+            "left": 24,
+            "right": 234.6,
+            "top": 263.2,
+            "bottom": 303.4,
+            "h": 40.3,
+            "scrollW": 211,
+            "clientW": 211
+          },
+          "dateBox": {
+            "left": 242.6,
+            "right": 269,
+            "top": 274.8,
+            "bottom": 291.8
+          },
+          "moreBox": {
+            "left": 281,
+            "right": 303,
+            "top": 267.3,
+            "bottom": 299.3,
+            "w": 22,
+            "h": 32
+          }
+        },
+        {
+          "sessionId": "sess-eeee5555",
+          "title": "普通会话",
+          "date": "2小时前",
+          "itemTitleAttr": "普通会话",
+          "moreAria": "会话操作：普通会话",
+          "accessibleName": "普通会话2小时前",
+          "row": {
+            "left": 14,
+            "right": 305,
+            "top": 313.4,
+            "bottom": 349.6
+          },
+          "titleBox": {
+            "left": 24,
+            "right": 234.6,
+            "top": 321.4,
+            "bottom": 341.6,
+            "h": 20.1,
+            "scrollW": 211,
+            "clientW": 211
+          },
+          "dateBox": {
+            "left": 242.6,
+            "right": 269,
+            "top": 323,
+            "bottom": 340
+          },
+          "moreBox": {
+            "left": 281,
+            "right": 303,
+            "top": 315.5,
+            "bottom": 347.5,
+            "w": 22,
+            "h": 32
+          }
+        }
+      ],
+      "panel": {
+        "clientH": 728,
+        "scrollH": 728,
+        "top": 58,
+        "bottom": 786,
+        "left": 14,
+        "right": 305
+      },
+      "duplicateVisibleRows": [
+        {
+          "key": "未命名会话|刚刚",
+          "count": 3
+        }
+      ],
+      "duplicateAriaLabels": [
+        [
+          "会话操作：未命名会话",
+          3
+        ]
+      ],
+      "checks": {
+        "sidebarWidth320": true,
+        "sidebarInsideViewport": true,
+        "closeButtonInsideSidebar": true,
+        "newTaskInsideSidebar": true,
+        "userRowInsideSidebar": true,
+        "rowsInsideSidebar": true,
+        "everyRowTitleDateMoreDisjoint": true,
+        "unnamedSessionsVisuallyDistinct": false
+      },
+      "layout": {
+        "innerWidth": 390,
+        "innerHeight": 844,
+        "deClientWidth": 390,
+        "deScrollWidth": 390,
+        "bodyClientWidth": 390,
+        "bodyScrollWidth": 390,
+        "horizontalOverflow": [],
+        "textClipped": [
+          {
+            "tag": "span",
+            "cls": "oa-model-btn-label",
+            "text": "Auto · DeepSeek V4.1 Flash 1017",
+            "left": 27,
+            "top": 801.9,
+            "right": 146,
+            "bottom": 822.1,
+            "scrollW": 242,
+            "clientW": 119,
+            "scrollH": 20,
+            "clientH": 20
+          }
+        ]
+      }
+    },
+    "02b-sidebar-menu-390": {
+      "menu": {
+        "left": 79,
+        "top": 56,
+        "right": 267,
+        "bottom": 103,
+        "w": 188,
+        "h": 47
+      },
+      "sidebar": {
+        "left": 0,
+        "top": 0,
+        "right": 320,
+        "bottom": 844,
+        "w": 320,
+        "h": 844
+      },
+      "importButton": {
+        "left": 85,
+        "top": 62,
+        "right": 261,
+        "bottom": 97,
+        "w": 176,
+        "h": 35
+      },
+      "checks": {
+        "menuInsideSidebar": true,
+        "menuInsideViewport": true,
+        "importVisible": true
+      },
+      "layout": {
+        "innerWidth": 390,
+        "innerHeight": 844,
+        "deClientWidth": 390,
+        "deScrollWidth": 390,
+        "bodyClientWidth": 390,
+        "bodyScrollWidth": 390,
+        "horizontalOverflow": [],
+        "textClipped": [
+          {
+            "tag": "span",
+            "cls": "oa-model-btn-label",
+            "text": "Auto · DeepSeek V4.1 Flash 1017",
+            "left": 27,
+            "top": 801.9,
+            "right": 146,
+            "bottom": 822.1,
+            "scrollW": 242,
+            "clientW": 119,
+            "scrollH": 20,
+            "clientH": 20
+          }
+        ]
+      }
+    },
+    "03-row-menu-390": {
+      "layout": {
+        "innerWidth": 390,
+        "innerHeight": 844,
+        "deClientWidth": 390,
+        "deScrollWidth": 390,
+        "bodyClientWidth": 390,
+        "bodyScrollWidth": 390,
+        "horizontalOverflow": [],
+        "textClipped": [
+          {
+            "tag": "span",
+            "cls": "oa-model-btn-label",
+            "text": "Auto · DeepSeek V4.1 Flash 1017",
+            "left": 27,
+            "top": 801.9,
+            "right": 146,
+            "bottom": 822.1,
+            "scrollW": 242,
+            "clientW": 119,
+            "scrollH": 20,
+            "clientH": 20
+          }
+        ]
+      },
+      "rowIndex": 4,
+      "dataDir": "down",
+      "menuZ": "45",
+      "menu": {
+        "left": 117,
+        "top": 351.5,
+        "right": 305,
+        "bottom": 398.5,
+        "w": 188,
+        "h": 47
+      },
+      "menuConfirm": {
+        "left": 117,
+        "top": 351.5,
+        "right": 305,
+        "bottom": 432.6,
+        "w": 188,
+        "h": 81.1
+      },
+      "panel": {
+        "left": 14,
+        "top": 58,
+        "right": 305,
+        "bottom": 786
+      },
+      "checks": {
+        "menuInsideScroller": true,
+        "menuInsideViewport": true,
+        "confirmMenuInsideScroller": true,
+        "confirmMenuInsideViewport": true
+      }
+    },
+    "04-model-menu-390": {
+      "menu": {
+        "left": 10,
+        "top": 471.5,
+        "right": 370,
+        "bottom": 788,
+        "w": 360,
+        "h": 316.5
+      },
+      "layer": {
+        "left": 0,
+        "top": 0,
+        "right": 390,
+        "bottom": 844,
+        "w": 390,
+        "h": 844
+      },
+      "list": {
+        "clientH": 272,
+        "scrollH": 272,
+        "top": 515,
+        "bottom": 787
+      },
+      "modelButton": {
+        "left": 16,
+        "top": 796,
+        "right": 184,
+        "bottom": 828,
+        "w": 168,
+        "h": 32
+      },
+      "composer": {
+        "left": 0,
+        "top": 668.5,
+        "right": 390,
+        "bottom": 844,
+        "w": 390,
+        "h": 175.5
+      },
+      "textarea": {
+        "left": 29,
+        "top": 691.5,
+        "right": 307.4,
+        "bottom": 747,
+        "w": 278.4,
+        "h": 55.5
+      },
+      "sendButton": {
+        "left": 315.4,
+        "top": 714.2,
+        "right": 361,
+        "bottom": 747,
+        "w": 45.6,
+        "h": 32.8,
+        "disabled": true
+      },
+      "modelRowCount": 9,
+      "menuOverlapsTextarea": {
+        "w": 278.4,
+        "h": 55.5
+      },
+      "menuOverlapsSend": {
+        "w": 45.6,
+        "h": 32.8
+      },
+      "checks": {
+        "menuInsideViewport": true,
+        "menuAboveComposerTop": false,
+        "listScrollable": false
+      },
+      "layout": {
+        "innerWidth": 390,
+        "innerHeight": 844,
+        "deClientWidth": 390,
+        "deScrollWidth": 390,
+        "bodyClientWidth": 390,
+        "bodyScrollWidth": 390,
+        "horizontalOverflow": [],
+        "textClipped": [
+          {
+            "tag": "span",
+            "cls": "oa-model-btn-label",
+            "text": "Auto · DeepSeek V4.1 Flash 1017",
+            "left": 27,
+            "top": 801.9,
+            "right": 146,
+            "bottom": 822.1,
+            "scrollW": 242,
+            "clientW": 119,
+            "scrollH": 20,
+            "clientH": 20
+          }
+        ]
+      }
+    },
+    "05-settings-sheet-390": {
+      "sheet": {
+        "left": 0,
+        "top": 388.3,
+        "right": 390,
+        "bottom": 844,
+        "w": 390,
+        "h": 455.8
+      },
+      "header": {
+        "left": 0,
+        "top": 389.3,
+        "right": 390,
+        "bottom": 458.3,
+        "w": 390,
+        "h": 69
+      },
+      "closeButton": {
+        "left": 319.6,
+        "top": 409.3,
+        "right": 372,
+        "bottom": 441.3,
+        "w": 52.4,
+        "h": 32
+      },
+      "scrim": {
+        "left": 0,
+        "top": 0,
+        "right": 390,
+        "bottom": 844,
+        "w": 390,
+        "h": 844
+      },
+      "fullscreenVisible": false,
+      "zIndex": {
+        "sheet": "72",
+        "scrim": "69"
+      },
+      "scroll": {
+        "clientH": 386,
+        "scrollH": 426
+      },
+      "controls": [
+        {
+          "tag": "button",
+          "testid": "right-close",
+          "w": 52.4,
+          "left": 319.6,
+          "right": 372,
+          "h": 32
+        },
+        {
+          "tag": "input",
+          "testid": "gateway-base",
+          "w": 332,
+          "left": 29,
+          "right": 361,
+          "h": 34.1
+        },
+        {
+          "tag": "input",
+          "testid": "api-key",
+          "w": 332,
+          "left": 29,
+          "right": 361,
+          "h": 34.1
+        },
+        {
+          "tag": "button",
+          "testid": "config-model-picker",
+          "w": 39.2,
+          "left": 321.8,
+          "right": 361,
+          "h": 32
+        },
+        {
+          "tag": "select",
+          "testid": "thinking-level-select",
+          "w": 107.4,
+          "left": 29,
+          "right": 136.4,
+          "h": 32
+        },
+        {
+          "tag": "input",
+          "testid": "dev-mode-toggle",
+          "w": 15,
+          "left": 29,
+          "right": 44,
+          "h": 32
+        }
+      ],
+      "checks": {
+        "sheetWidth390": true,
+        "sheetInsideViewport": true,
+        "headerInsideSheet": true,
+        "closeInsideSheet": true,
+        "fullscreenHiddenAtNarrow": true,
+        "controlsInsideSheet": true,
+        "panelScrollable": true,
+        "sheetAboveScrim": true
+      },
+      "layout": {
+        "innerWidth": 390,
+        "innerHeight": 844,
+        "deClientWidth": 390,
+        "deScrollWidth": 390,
+        "bodyClientWidth": 390,
+        "bodyScrollWidth": 390,
+        "horizontalOverflow": [],
+        "textClipped": [
+          {
+            "tag": "span",
+            "cls": "oa-model-btn-label",
+            "text": "Auto · DeepSeek V4.1 Flash 1017",
+            "left": 27,
+            "top": 801.9,
+            "right": 146,
+            "bottom": 822.1,
+            "scrollW": 242,
+            "clientW": 119,
+            "scrollH": 20,
+            "clientH": 20
+          }
+        ]
+      }
+    },
+    "06-global-search-390": {
+      "panel": {
+        "left": 10,
+        "top": 67.5,
+        "right": 380,
+        "bottom": 414.7,
+        "w": 370,
+        "h": 347.2
+      },
+      "layer": {
+        "left": 0,
+        "top": 0,
+        "right": 390,
+        "bottom": 844,
+        "w": 390,
+        "h": 844
+      },
+      "input": {
+        "left": 23,
+        "top": 80.5,
+        "right": 367,
+        "bottom": 124.7,
+        "w": 344,
+        "h": 44.1
+      },
+      "closeButton": {
+        "left": 343,
+        "top": 76.5,
+        "right": 371,
+        "bottom": 108.5,
+        "w": 28,
+        "h": 32
+      },
+      "resultRows": [
+        {
+          "tag": "li",
+          "text": "未命名会话\n未命名会话",
+          "top": 132.7,
+          "bottom": 191.7,
+          "left": 23,
+          "right": 367
+        },
+        {
+          "tag": "button",
+          "text": "未命名会话\n未命名会话",
+          "top": 132.7,
+          "bottom": 191.7,
+          "left": 23,
+          "right": 367
+        },
+        {
+          "tag": "li",
+          "text": "未命名会话\n未命名会话",
+          "top": 191.7,
+          "bottom": 250.8,
+          "left": 23,
+          "right": 367
+        },
+        {
+          "tag": "button",
+          "text": "未命名会话\n未命名会话",
+          "top": 191.7,
+          "bottom": 250.8,
+          "left": 23,
+          "right": 367
+        },
+        {
+          "tag": "li",
+          "text": "未命名会话\n未命名会话",
+          "top": 250.8,
+          "bottom": 309.8,
+          "left": 23,
+          "right": 367
+        },
+        {
+          "tag": "button",
+          "text": "未命名会话\n未命名会话",
+          "top": 250.8,
+          "bottom": 309.8,
+          "left": 23,
+          "right": 367
+        },
+        {
+          "tag": "li",
+          "text": "未命名会话\n未命名会话",
+          "top": 309.8,
+          "bottom": 368.9,
+          "left": 23,
+          "right": 367
+        },
+        {
+          "tag": "button",
+          "text": "未命名会话\n未命名会话",
+          "top": 309.8,
+          "bottom": 368.9,
+          "left": 23,
+          "right": 367
+        }
+      ],
+      "resultsBox": {
+        "clientH": 236,
+        "scrollH": 236,
+        "top": 132.7,
+        "bottom": 368.9,
+        "left": 23,
+        "right": 367
+      },
+      "checks": {
+        "panelInsideViewport": true,
+        "inputInsidePanel": true,
+        "closeInsidePanel": true,
+        "resultsInsidePanel": true,
+        "resultRowsInsidePanel": true
+      },
+      "layout": {
+        "innerWidth": 390,
+        "innerHeight": 844,
+        "deClientWidth": 390,
+        "deScrollWidth": 390,
+        "bodyClientWidth": 390,
+        "bodyScrollWidth": 390,
+        "horizontalOverflow": [],
+        "textClipped": [
+          {
+            "tag": "span",
+            "cls": "oa-model-btn-label",
+            "text": "Auto · DeepSeek V4.1 Flash 1017",
+            "left": 27,
+            "top": 801.9,
+            "right": 146,
+            "bottom": 822.1,
+            "scrollW": 242,
+            "clientW": 119,
+            "scrollH": 20,
+            "clientH": 20
+          }
+        ]
+      }
+    },
+    "07-new-task-390": {
+      "rowsBefore": 5,
+      "rowsAfter": 6,
+      "drawerOpenAfterClick": "false",
+      "toast": {
+        "text": "已新建任务",
+        "hostClass": "oa-toast",
+        "left": 161,
+        "top": 789.4,
+        "right": 229,
+        "bottom": 824,
+        "w": 68,
+        "h": 34.6,
+        "z": "120",
+        "pointerEvents": "auto"
+      },
+      "header": {
+        "left": 16,
+        "top": 18,
+        "right": 374,
+        "bottom": 62,
+        "w": 358,
+        "h": 44
+      },
+      "toastOverlapsHeader": null,
+      "toastModel": {
+        "w": 23,
+        "h": 28
+      },
+      "checks": {
+        "drawerClosedAfterNewTask": true,
+        "sessionRowAdded": true,
+        "toastInsideViewport": true,
+        "toastOverlapHeader": null,
+        "toastOverlapsModelSelector": {
+          "w": 23,
+          "h": 28
+        }
+      },
+      "layout": {
+        "innerWidth": 390,
+        "innerHeight": 844,
+        "deClientWidth": 390,
+        "deScrollWidth": 390,
+        "bodyClientWidth": 390,
+        "bodyScrollWidth": 390,
+        "horizontalOverflow": [],
+        "textClipped": [
+          {
+            "tag": "span",
+            "cls": "oa-model-btn-label",
+            "text": "Auto · DeepSeek V4.1 Flash 1017",
+            "left": 27,
+            "top": 801.9,
+            "right": 146,
+            "bottom": 822.1,
+            "scrollW": 242,
+            "clientW": 119,
+            "scrollH": 20,
+            "clientH": 20
+          }
+        ]
+      }
+    },
+    "08-composer-long-input-390": {
+      "composerReady": true,
+      "input": {
+        "left": 29,
+        "top": 725.5,
+        "right": 307.4,
+        "bottom": 781,
+        "w": 278.4,
+        "h": 55.5
+      },
+      "composer": {
+        "left": 0,
+        "top": 702.5,
+        "right": 390,
+        "bottom": 844,
+        "w": 390,
+        "h": 141.5
+      },
+      "send": null,
+      "model": {
+        "left": 16,
+        "top": 796,
+        "right": 184,
+        "bottom": 828,
+        "w": 168,
+        "h": 32
+      },
+      "tools": {
+        "left": 12,
+        "top": 790,
+        "right": 378,
+        "bottom": 830,
+        "w": 366,
+        "h": 40
+      },
+      "checks": {
+        "composerInsideViewport": true,
+        "toolsInsideComposer": true,
+        "inputNoHorizontalOverflow": true
+      },
+      "layout": {
+        "innerWidth": 390,
+        "innerHeight": 844,
+        "deClientWidth": 390,
+        "deScrollWidth": 390,
+        "bodyClientWidth": 390,
+        "bodyScrollWidth": 390,
+        "horizontalOverflow": [],
+        "textClipped": [
+          {
+            "tag": "textarea",
+            "left": 29,
+            "top": 725.5,
+            "right": 307.4,
+            "bottom": 781,
+            "scrollW": 278,
+            "clientW": 278,
+            "scrollH": 251,
+            "clientH": 56
+          },
+          {
+            "tag": "span",
+            "cls": "oa-model-btn-label",
+            "text": "Auto · DeepSeek V4.1 Flash 1017",
+            "left": 27,
+            "top": 801.9,
+            "right": 146,
+            "bottom": 822.1,
+            "scrollW": 242,
+            "clientW": 119,
+            "scrollH": 20,
+            "clientH": 20
+          }
+        ]
+      }
+    },
+    "09-drawer-full-390": {
+      "panel": {
+        "clientH": 728,
+        "scrollH": 1217,
+        "top": 58,
+        "bottom": 786,
+        "left": 14,
+        "right": 305
+      },
+      "rowCount": 30,
+      "userRow": {
+        "left": 14,
+        "top": 796,
+        "right": 305,
+        "bottom": 832,
+        "w": 291,
+        "h": 36
+      },
+      "sidebar": {
+        "left": 0,
+        "top": 0,
+        "right": 320,
+        "bottom": 844,
+        "w": 320,
+        "h": 844
+      },
+      "lastRowMenu": {
+        "left": 117,
+        "top": 700.7,
+        "right": 305,
+        "bottom": 747.7,
+        "w": 188,
+        "h": 47
+      },
+      "lastRowMenuDir": "up",
+      "checks": {
+        "listScrolls": true,
+        "userRowStillInsideSidebar": true,
+        "userRowInsideViewport": true,
+        "lastRowMenuInsideScroller": true,
+        "lastRowMenuInsideViewport": true
+      },
+      "layout": {
+        "innerWidth": 390,
+        "innerHeight": 844,
+        "deClientWidth": 390,
+        "deScrollWidth": 390,
+        "bodyClientWidth": 390,
+        "bodyScrollWidth": 390,
+        "horizontalOverflow": [],
+        "textClipped": [
+          {
+            "tag": "span",
+            "cls": "oa-model-btn-label",
+            "text": "Auto · DeepSeek V4.1 Flash 1017",
+            "left": 27,
+            "top": 801.9,
+            "right": 146,
+            "bottom": 822.1,
+            "scrollW": 242,
+            "clientW": 119,
+            "scrollH": 20,
+            "clientH": 20
+          }
+        ]
+      }
+    }
+  },
+  "errors": [],
+  "pageErrors": []
+}

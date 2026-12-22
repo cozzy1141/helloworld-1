@@ -1,0 +1,190 @@
+{
+  "base": "http://127.0.0.1:8797",
+  "viewport": {
+    "width": 390,
+    "height": 844
+  },
+  "steps": [
+    {
+      "step": "01-initial",
+      "dims": {
+        "iw": 390,
+        "cw": 390,
+        "sw": 390,
+        "bw": 390
+      },
+      "vault": [],
+      "sessionIds": [
+        "3615afea-4d78-4a2d-9553-93a2407d6369"
+      ],
+      "text": "one-agent\n＋\n新建任务\n最近\n未命名会话\n刚刚\n⋯\noa\nstickland1101\n\n填上网关与 API key\n\n发送\n未配置网关地址和 API key · 去配置\nAuto · DeepSeek V4.1 Flash 1214"
+    },
+    {
+      "step": "01b-after-scrim-close",
+      "dims": {
+        "iw": 390,
+        "cw": 390,
+        "sw": 390,
+        "bw": 390
+      },
+      "vault": [],
+      "initialScrim": 0
+    },
+    {
+      "step": "02-drawer",
+      "dims": {
+        "iw": 390,
+        "cw": 390,
+        "sw": 390,
+        "bw": 390
+      },
+      "vault": [],
+      "sidebar": {
+        "x": 0,
+        "y": 0,
+        "w": 320,
+        "h": 844,
+        "right": 320,
+        "bottom": 844,
+        "clientW": 319,
+        "scrollW": 319,
+        "clientH": 844,
+        "scrollH": 844
+      },
+      "drawerText": "one-agent\n＋\n新建任务\n最近\n未命名会话\n刚刚\n⋯\noa\nstickland1101\n\n填上网关与 API key\n\n发送\n未配置网关地址和 API key · 去配置\nAuto · DeepSeek V4.1 Flash 1214"
+    },
+    {
+      "step": "03-row-menu",
+      "dims": {
+        "iw": 390,
+        "cw": 390,
+        "sw": 390,
+        "bw": 390
+      },
+      "vault": [],
+      "menu": {
+        "x": 117,
+        "y": 178.8,
+        "w": 188,
+        "h": 47,
+        "right": 305,
+        "bottom": 225.8,
+        "clientW": 186,
+        "scrollW": 186,
+        "clientH": 45,
+        "scrollH": 45
+      },
+      "menuText": "删除会话"
+    },
+    {
+      "step": "04-confirm-step",
+      "dims": {
+        "iw": 390,
+        "cw": 390,
+        "sw": 390,
+        "bw": 390
+      },
+      "vault": [],
+      "confirmVisible": 1,
+      "cancelVisible": 1,
+      "idBefore": "3615afea-4d78-4a2d-9553-93a2407d6369",
+      "idsNow": [
+        "3615afea-4d78-4a2d-9553-93a2407d6369"
+      ],
+      "confirmText": "确认删除\n取消",
+      "confirmGeom": {
+        "x": 123,
+        "y": 184.8,
+        "w": 176,
+        "h": 35,
+        "right": 299,
+        "bottom": 219.8,
+        "clientW": 176,
+        "scrollW": 176,
+        "clientH": 35,
+        "scrollH": 35
+      }
+    },
+    {
+      "step": "05-cancel",
+      "dims": {
+        "iw": 390,
+        "cw": 390,
+        "sw": 390,
+        "bw": 390
+      },
+      "vault": [],
+      "confirmVisible": 0,
+      "idsNow": [
+        "3615afea-4d78-4a2d-9553-93a2407d6369"
+      ]
+    },
+    {
+      "step": "06-confirmed-delete",
+      "dims": {
+        "iw": 390,
+        "cw": 390,
+        "sw": 390,
+        "bw": 390
+      },
+      "vault": [],
+      "toast": {
+        "x": 112,
+        "y": 776,
+        "w": 166,
+        "h": 48,
+        "right": 278,
+        "bottom": 824,
+        "clientW": 166,
+        "scrollW": 166,
+        "clientH": 48,
+        "scrollH": 48
+      },
+      "toastText": "已删除会话「未命名会话」\n撤销",
+      "idBefore": "3615afea-4d78-4a2d-9553-93a2407d6369",
+      "idsNow": []
+    },
+    {
+      "step": "07-right-panel",
+      "dims": {
+        "iw": 390,
+        "cw": 390,
+        "sw": 390,
+        "bw": 390
+      },
+      "vault": [],
+      "panelText": "one-agent\n＋\n新建任务\n最近\n\n还没有会话。\n\noa\nstickland1101\n\n填上网关与 API key\n\n发送\n未配置网关地址和 API key · 去配置\nAuto · DeepSeek V4.1 Flash 1214\n设置\n 收起\n模型与网关\n网关地址\nAPI key\n\n未配置网关地址和 API key\n\n模型：Auto · deepseek/deepseek-flash\n切换模型\n思考\noff\nminimal\nlow\nmedium\nhigh\nxhigh\nmax\n开发者模式\n已关闭\n显示内部与调试信息\n已删除会话「未命名会话」\n撤销",
+      "geometry": {
+        "x": 16,
+        "y": 472.3,
+        "w": 358,
+        "h": 292.7,
+        "right": 374,
+        "bottom": 764.9,
+        "clientW": 356,
+        "scrollW": 356,
+        "clientH": 291,
+        "scrollH": 291
+      }
+    },
+    {
+      "step": "08-sidebar-overflow",
+      "dims": {
+        "iw": 390,
+        "cw": 390,
+        "sw": 390,
+        "bw": 390
+      },
+      "vault": [],
+      "menuText": "导入会话 JSONL"
+    }
+  ],
+  "errors": [],
+  "overflowSteps": [],
+  "finalDims": {
+    "iw": 390,
+    "cw": 390,
+    "sw": 390,
+    "bw": 390
+  }
+}

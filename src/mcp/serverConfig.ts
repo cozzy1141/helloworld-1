@@ -514,6 +514,13 @@ export interface McpUiRegistryApi {
   /** Retry a failed write of the current configs; true when it landed. */
   retryWriteConfig?(): boolean;
   testConnection(server: string): Promise<McpServerStatus>;
+  /**
+   * Handshake **and** reload the tool catalogue. The settings buttons use it so
+   * a config restored from localStorage (no auto-connect on page load) becomes
+   * usable again instead of showing "connected" with an empty catalogue.
+   * Optional so existing UI fakes stay valid.
+   */
+  refreshServer?(server: string): Promise<UiMcpTool[]>;
   uiTools(): UiMcpTool[];
   callTool(request: McpUiCallRequest): Promise<McpUiCallResult>;
 }

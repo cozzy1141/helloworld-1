@@ -82,11 +82,11 @@ test("disabled composer states the real blocker; 「去配置」 lands on the ke
     const composer = dom.win.document.getElementById("composer-input") as HTMLTextAreaElement;
     assert.ok(composer, "composer textarea missing");
     assert.equal(composer.disabled, true, "precondition: send is disabled without a gateway/key");
-    assert.equal(composer.placeholder, "未配置网关地址和 API key", "placeholder must state the blocker");
-    assert.equal(/Enter 发送/.test(composer.placeholder), false, "disabled field must not promise Enter 发送");
+    assert.equal(composer.placeholder, "输入任务", "disabled placeholder must not repeat the blocker");
+    assert.equal(/未配置|Enter 发送/.test(composer.placeholder), false, "disabled field must not promise Enter 发送 or duplicate the reason");
     const reason = dom.win.document.querySelector('[data-testid="send-disabled-reason"]');
     assert.ok(reason, "disabled reason row missing");
-    assert.match(String(reason.textContent), /未配置/, "the row must keep its visible reason");
+    assert.match(String(reason.textContent), /未配置网关地址和 API key/, "the row owns the blocker text");
     assert.equal(/口令|解锁/.test(String(reason.textContent)), false, "the row must not mention a passphrase prompt");
 
     await react.act(async () => {
@@ -98,6 +98,48 @@ test("disabled composer states the real blocker; 「去配置」 lands on the ke
     assert.ok(key, "api key input missing");
     assert.equal(dom.win.document.activeElement, key, "「去配置」 must focus the API key field");
     assert.match(key.className, /oa-field-attention/, "the focused field must be visibly highlighted");
+  } finally {
+    await react.act(async () => { root.unmount(); });
+    services.ticker.stop();
+    dom.cleanup();
+  }
+});
+
+test("「去配置」 lands on the gateway field when only the gateway is missing", async () => {
+  const dom = installDom();
+  const react = await import("react");
+  const client = (await import("react-dom/client")) as any;
+  const { Wave3App, createWave3Services } = await import("../src/app/wave3-app.tsx");
+  const services = await createWave3Services();
+  const root = client.createRoot(dom.win.document.getElementById("root"));
+  try {
+    await react.act(async () => {
+      root.render(react.createElement(Wave3App, { services }));
+      await tick(80);
+    });
+
+    const key = dom.win.document.querySelector('[data-testid="api-key"]') as HTMLInputElement;
+    const gateway = dom.win.document.querySelector('[data-testid="gateway-base"]') as HTMLInputElement;
+    assert.ok(key && gateway, "gateway + key fields must be in the settings panel");
+    // Only the gateway is missing: keep a key so the reason row names the gateway.
+    const setValue = Object.getOwnPropertyDescriptor(dom.win.HTMLInputElement.prototype, "value")?.set;
+    await react.act(async () => {
+      setValue?.call(key, "sk-local-test");
+      key.dispatchEvent(new dom.win.Event("input", { bubbles: true }));
+      await tick(60);
+    });
+
+    const reason = dom.win.document.querySelector('[data-testid="send-disabled-reason"]');
+    assert.match(String(reason?.textContent), /未配置网关地址/, "the row names the missing gateway");
+
+    await react.act(async () => {
+      click(dom.win, '[data-testid="send-disabled-config"]');
+      await tick(40);
+    });
+
+    assert.equal(dom.win.document.activeElement, gateway, "「去配置」 must focus the field that is actually missing");
+    assert.match(gateway.className, /oa-field-attention/, "the focused field must be visibly highlighted");
+    assert.doesNotMatch(key.className, /oa-field-attention/, "the key field is not the blocker here");
   } finally {
     await react.act(async () => { root.unmount(); });
     services.ticker.stop();

@@ -99,6 +99,7 @@ import {
 } from "../providers/modelPicker.ts";
 import { SessionManager } from "../session/manager.ts";
 import {
+  branchThinkingLevel,
   downloadSessionExport,
   forkSessionAt,
   navigateSessionTo,
@@ -902,6 +903,11 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
           // would add one dead record per fresh visit. The first real turn (or
           // 新建任务) persists it durably through saveActiveSession.
           sessionStore.save(record);
+          // VERIFY42-NEW-01: the boot id is the only handle the next load has to
+          // this row. Without it, every refresh mints another unnamed session
+          // (and never runs the restore below), so the sidebar grows 1→2→3…
+          // Persisting it makes the next boot reopen this row instead.
+          sessionStore.writeActiveId(activeSessionId);
         }
         setSessions(sessionStore.list().length > 0 ? sessionStore.list() : snapshot.summaries);
         if (snapshot.corrupt.length > 0) {
@@ -1012,6 +1018,12 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
       terminal.pushLine("system", `跳转失败：${result.error.message}`);
       return;
     }
+    // The branch may sit before a later thinking_level_change: restore its
+    // level so the selector and the next turn match the branch just selected.
+    const branchLevel = branchThinkingLevel(manager, settings.thinkingLevel);
+    if (branchLevel !== settings.thinkingLevel) {
+      updateSettings({ thinkingLevel: normalizeThinkingLevel(branchLevel) });
+    }
     saveActiveSession();
     setSessionRev((value) => value + 1);
     terminal.pushLine("system", `已跳转到条目 ${entryId.slice(0, 8)}，后续写入从这里继续分支。`);
@@ -1026,6 +1038,10 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
     if (!result.ok) {
       terminal.pushLine("system", `fork 失败：${result.error.message}`);
       return;
+    }
+    const branchLevel = branchThinkingLevel(manager, settings.thinkingLevel);
+    if (branchLevel !== settings.thinkingLevel) {
+      updateSettings({ thinkingLevel: normalizeThinkingLevel(branchLevel) });
     }
     saveActiveSession();
     setSessionRev((value) => value + 1);
@@ -1183,7 +1199,6 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
     // hop, no unlock step: fill it once and the very next send uses it.
     if (!active.apiKey.trim()) {
       const note = "未配置 API key，请在「模型与网关」填写。";
-      appendTranscript({ role: "assistant", content: [{ type: "text", text: note }], timestamp: new Date().toISOString() });
       setGeneration((current) => ({ ...current, phase: "error", status: note, totalMs: Date.now() - startedAt }));
       rememberFailed();
       return;
@@ -1501,6 +1516,12 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
     : !gatewayReady ? "未配置网关地址" : "未配置 API key";
   // A disabled field must state why it is disabled; "Enter 发送" contradicted it.
   const composerBlockReason = composerReady ? null : composerReason;
+  // The reason row below the composer already states the blocker (and owns the
+  // 去配置 CTA). Repeating the same sentence inside the field is noise, so the
+  // disabled placeholder stays neutral; only the ready state promises Enter.
+  const composerPlaceholder = composerReady
+    ? "输入任务，Enter 发送，Shift+Enter 换行"
+    : "输入任务";
 
   // Layout-only state. All service wiring above is untouched: the same
   // callbacks, stores and component props are simply projected into a
@@ -1538,26 +1559,31 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
   const [composerSeed, setComposerSeed] = useState<{ text: string; nonce: number } | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
-  // 「去配置」lands in the one field that unblocks sending: open the panel, then
-  // scroll/focus/highlight the API key input instead of leaving the user to
-  // hunt for it.
+  // 「去配置」lands in the field that actually unblocks sending: open the
+  // panel, then scroll/focus/highlight the missing input instead of leaving the
+  // user to hunt for it.
   const apiKeyInputRef = useRef<HTMLInputElement | null>(null);
-  const [focusKeyRequest, setFocusKeyRequest] = useState(0);
-  const [keyAttention, setKeyAttention] = useState(false);
-  const focusApiKey = useCallback(() => {
+  const gatewayInputRef = useRef<HTMLInputElement | null>(null);
+  const focusTargetRef = useRef<"api-key" | "gateway-base">("api-key");
+  const [focusFieldRequest, setFocusFieldRequest] = useState(0);
+  const [attentionField, setAttentionField] = useState<"api-key" | "gateway-base" | null>(null);
+  const focusField = useCallback((target: "api-key" | "gateway-base") => {
+    focusTargetRef.current = target;
     setRightPanelOpen(true);
-    setFocusKeyRequest((value) => value + 1);
+    setFocusFieldRequest((value) => value + 1);
   }, [setRightPanelOpen]);
+  const focusApiKey = useCallback(() => focusField("api-key"), [focusField]);
   useEffect(() => {
-    if (focusKeyRequest === 0) return;
-    const input = apiKeyInputRef.current;
+    if (focusFieldRequest === 0) return;
+    const target = focusTargetRef.current;
+    const input = target === "gateway-base" ? gatewayInputRef.current : apiKeyInputRef.current;
     if (!input) return;
     input.scrollIntoView?.({ block: "nearest" });
     input.focus({ preventScroll: true });
-    setKeyAttention(true);
-    const timer = window.setTimeout(() => setKeyAttention(false), 1800);
+    setAttentionField(target);
+    const timer = window.setTimeout(() => setAttentionField(null), 1800);
     return () => window.clearTimeout(timer);
-  }, [focusKeyRequest]);
+  }, [focusFieldRequest]);
 
   /** OA-ERROR-TOAST-V2: route the toast action to the one place that fixes it. */
   const onErrorToastAction = (action: "settings" | "retry") => {
@@ -2349,7 +2375,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
               storageKey={false}
               inputId="composer-input"
               seed={composerSeed}
-              placeholder={composerBlockReason ?? "输入任务，Enter 发送，Shift+Enter 换行"}
+              placeholder={composerPlaceholder}
             />
             {!composerReady ? (
               <div
@@ -2360,7 +2386,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
               >
                 {composerBlockReason ?? composerReason}
                 {" · "}
-                <button type="button" className="oa-text-btn" data-testid="send-disabled-config" onClick={focusApiKey}>去配置</button>
+                <button type="button" className="oa-text-btn" data-testid="send-disabled-config" onClick={() => focusField(!gatewayReady && keyReady ? "gateway-base" : "api-key")}>去配置</button>
               </div>
             ) : null}
             {generation.phase === "streaming" || generation.phase === "error" ? (
@@ -2608,6 +2634,8 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
             <label className="oa-field">网关地址
               <input
                 data-testid="gateway-base"
+                ref={gatewayInputRef}
+                className={attentionField === "gateway-base" ? "oa-field-attention" : undefined}
                 aria-label="网关地址"
                 placeholder="https://your-provider.example/v1"
                 value={settings.baseUrl}
@@ -2622,7 +2650,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
               <input
                 data-testid="api-key"
                 ref={apiKeyInputRef}
-                className={keyAttention ? "oa-field-attention" : undefined}
+                className={attentionField === "api-key" ? "oa-field-attention" : undefined}
                 type="password"
                 autoComplete="off"
                 aria-label="API key"
@@ -3248,7 +3276,8 @@ const OA_SHELL_CSS = `
   .oa-chat-header { margin-bottom: 20px; }
   .oa-composer-dock { padding: 10px 12px 14px; }
   .oa-composer-shell { width: 100%; }
-  .oa-error-toast { top: 56px; left: 12px; right: 12px; width: auto; max-width: none; }
+  /* Sit below the 44px chat header (ends at y=62) instead of clipping it. */
+  .oa-error-toast { top: 66px; left: 12px; right: 12px; width: auto; max-width: none; }
   /* Narrow screens: a bottom sheet, never a full-height page takeover. */
   .oa-right {
     position: fixed; top: auto; right: 0; bottom: 0; left: 0; z-index: 70;
@@ -3446,6 +3475,12 @@ const OA_SHELL_CSS = `
   .oa-right { z-index: 72; height: 54dvh; max-height: 54dvh; }
   .oa-app[data-right-full="true"] .oa-right { height: 72dvh; max-height: 72dvh; }
   .oa-center { padding-bottom: 168px; }
+  /* The composer is sticky at the bottom; keep the transient toast above it so
+     it never covers the model chip or the send-disabled reason row. */
+  .oa-toast { bottom: calc(200px + env(safe-area-inset-bottom, 0px)); }
+  /* Touch targets: the header icons and per-row overflow trigger were 22-30px
+     wide. 44px is the minimum reliable tap size. */
+  .oa-icon-btn, .oa-recent-more { width: 44px; height: 44px; }
   .oa-composer-hint { display: none; }
   .oa-model-btn { max-width: 168px; }
   .oa-panel-section form { grid-template-columns: minmax(0, 1fr) !important; }
