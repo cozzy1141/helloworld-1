@@ -75,6 +75,18 @@ var requiredSchemaTables = []schemaTableRequirement{
 		Name:        "train_changes",
 		Columns:     []string{"train_id", "change_id", "repo", "branch", "lane_id", "head_sha", "marker", "state", "phase", "source", "payload_json", "created_at_ms", "updated_at_ms"},
 	},
+	{
+		Version:     branchEventsSchemaVersion,
+		MigrationID: "20261222071242_branch_events_sla",
+		Name:        "branch_events",
+		Columns:     []string{"event_id", "event_key", "repo", "branch", "head_sha", "kind", "event_at_ms", "event_source", "payload_json", "recorded_at_ms"},
+	},
+	{
+		Version:     branchEventsSchemaVersion,
+		MigrationID: "20261222071242_branch_events_sla",
+		Name:        "branch_sla_metrics",
+		Columns:     []string{"metric_id", "repo", "branch", "head_sha", "state", "reason_code", "anchor_kind", "anchor_at_ms", "anchor_source", "age_ms", "has_age", "event_count", "policy_json", "payload_json", "computed_at_ms"},
+	},
 }
 
 var requiredSchemaIndexes = []schemaIndexRequirement{
@@ -96,6 +108,12 @@ var requiredSchemaIndexes = []schemaIndexRequirement{
 	{Version: trainChangesSchemaVersion, MigrationID: "20261222072121_train_changes", Name: "idx_train_changes_change"},
 	{Version: trainChangesSchemaVersion, MigrationID: "20261222072121_train_changes", Name: "idx_train_changes_lane"},
 	{Version: trainChangesSchemaVersion, MigrationID: "20261222072121_train_changes", Name: "idx_train_changes_updated"},
+	{Version: branchEventsSchemaVersion, MigrationID: "20261222071242_branch_events_sla", Name: "idx_branch_events_repo_branch_at"},
+	{Version: branchEventsSchemaVersion, MigrationID: "20261222071242_branch_events_sla", Name: "idx_branch_events_kind_at"},
+	{Version: branchEventsSchemaVersion, MigrationID: "20261222071242_branch_events_sla", Name: "idx_branch_events_at"},
+	{Version: branchEventsSchemaVersion, MigrationID: "20261222071242_branch_events_sla", Name: "idx_branch_sla_metrics_repo_branch"},
+	{Version: branchEventsSchemaVersion, MigrationID: "20261222071242_branch_events_sla", Name: "idx_branch_sla_metrics_state"},
+	{Version: branchEventsSchemaVersion, MigrationID: "20261222071242_branch_events_sla", Name: "idx_branch_sla_metrics_computed"},
 }
 
 type schemaQueryer interface {

@@ -38,6 +38,10 @@ func branchMain(args []string, stdout, stderr io.Writer) int {
 		return branchCleanupMain(args[1:], stdout, stderr)
 	case "precheck":
 		return branchPrecheckMain(args[1:], stdout, stderr)
+	case "classify":
+		return branchClassifyMain(args[1:], os.Stdin, stdout, stderr)
+	case "sla":
+		return branchSLAMain(args[1:], os.Stdin, stdout, stderr)
 	default:
 		branchUsage(stderr)
 		return 2
@@ -221,7 +225,7 @@ func printBranchCleanup(w io.Writer, res branchcleanup.Result) {
 }
 
 func branchUsage(w io.Writer) {
-	fmt.Fprint(w, `用法: bridge branch <cleanup|precheck> [flags]
+	fmt.Fprint(w, `用法: bridge branch <cleanup|precheck|classify|sla> [flags]
 
 precheck（派发 merge lane 前，只读 ls-remote 核源支是否存在）:
   bridge branch precheck -dir DIR -source BRANCH[,BRANCH...]
@@ -256,5 +260,25 @@ flags:
      分支保留，按 report_marker 写报告并 lane_notify，交控制面清理
   1  硬失败（删除失败、ls-remote 复核仍存在或无法执行）：
      立即 lane_notify blocked，不得标记 done
+
+classify（纯命名判定，不碰 git/不删除；shadow-only）:
+  bridge branch classify [-repo REPO] [-json] [BRANCH...]
+  无参数时从 stdin 逐行读取分支名。格式 type/slug-YYYYMMDD[-rN]；
+  fix/feat/cleanup/docs 为闭集，data 仅 okx、train-candidate 仅 system；
+  investigate/report/audit/probe 已废除；merge/integrate 为 legacy（deprecated）；
+  main/beta/crawl*/backup* 单独识别为 protected。
+  退出码: 0 全部 canonical/protected；3 存在 invalid 或 legacy；2 参数错误。
+
+sla（基于 branch_events 事件时间的 SLA 判定；shadow-only，绝不删分支）:
+  bridge branch sla -branch BRANCH [-events FILE|-] [-repo REPO] [-head SHA]
+                    [-now RFC3339] [-record] [-db PATH] [-json]
+  -events 为 JSONL，每行 {"branch":"...","kind":"create|merged|docs-filed|delete|recreate",
+  "at":"RFC3339","source":"...","head":"...","repo":"..."}。
+  阈值: pending >2h warn / >6h P0；merged 或 docs-filed 后 >2h 未删 overdue；
+  在飞 >24h zombie-candidate；缺事件/缺时间戳为 UNKNOWN（不是 0、不是 PASS）；
+  同名 recreate（或 delete 后 create）重新起算，不继承旧支龄。
+  -record 只追加到 shadow 表 branch_events / branch_sla_metrics。
+  退出码: 0 ok/pending，10 warn，11 P0，12 overdue，13 zombie-candidate，
+          14 UNKNOWN，1 IO/DB 失败，2 参数错误。
 `)
 }

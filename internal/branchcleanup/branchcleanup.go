@@ -358,7 +358,7 @@ func normalizeSourceBranch(raw string) (ref, branch string, err error) {
 	} else {
 		branch = raw
 	}
-	if !validBranchName(branch) {
+	if !ValidBranchName(branch) {
 		return "", "", fmt.Errorf("invalid source branch name %q", branch)
 	}
 	return "refs/heads/" + branch, branch, nil
@@ -389,7 +389,11 @@ func integrationRemoteRef(integrationRef, remote string) string {
 	return ""
 }
 
-func validBranchName(b string) bool {
+// ValidBranchName reports whether b is a conservative git branch name.
+//
+// It is exported so the branch naming policy and other consumers share one
+// definition instead of copying the character rules.
+func ValidBranchName(b string) bool {
 	if b == "" || b == "HEAD" || b == "@" || strings.HasPrefix(b, "-") {
 		return false
 	}
