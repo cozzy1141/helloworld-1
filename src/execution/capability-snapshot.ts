@@ -36,7 +36,6 @@ export type CapabilityStatus = "available" | "degraded" | "unsupported";
 export type SnapshotReasonCode = HostBridgeReasonCode;
 
 const STATUSES: readonly CapabilityStatus[] = ["available", "degraded", "unsupported"];
-const SOURCES: readonly SnapshotSource[] = ["host", "browser", "worker"];
 
 /** Ownership of each capability, per the host-bridge contract. */
 export const CAPABILITY_SOURCES: Readonly<Record<HostCapability, SnapshotSource>> = {
@@ -92,10 +91,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isStatus(value: unknown): value is CapabilityStatus {
   return typeof value === "string" && (STATUSES as readonly string[]).includes(value);
-}
-
-function isSource(value: unknown): value is SnapshotSource {
-  return typeof value === "string" && (SOURCES as readonly string[]).includes(value);
 }
 
 function isReasonCode(value: unknown): value is SnapshotReasonCode {
@@ -218,15 +213,19 @@ function defaultSnapshotStorage(): SnapshotStorage {
 
 function isValidEntry(value: unknown, capability: HostCapability): value is CapabilitySnapshotEntry {
   if (!isRecord(value)) return false;
-  return (
-    value.capability === capability &&
-    (typeof value.version === "string" || value.version === null) &&
-    typeof value.supported === "boolean" &&
-    isStatus(value.status) &&
-    (value.reasonCode === null || isReasonCode(value.reasonCode)) &&
-    isSource(value.source) &&
-    value.supported === (value.status !== "unsupported")
-  );
+  if (value.capability !== capability) return false;
+  if (value.source !== CAPABILITY_SOURCES[capability]) return false;
+  if (typeof value.supported !== "boolean") return false;
+  if (!isStatus(value.status)) return false;
+  if (value.supported !== (value.status !== "unsupported")) return false;
+  if (value.reasonCode !== null && !isReasonCode(value.reasonCode)) return false;
+  if (value.version !== null && typeof value.version !== "string") return false;
+  // Entries produced by takeCapabilitySnapshot obey these status invariants;
+  // a persisted snapshot that does not is stale or tampered, so fail closed.
+  if (value.status === "available" && value.reasonCode !== null) return false;
+  if (value.status !== "available" && value.reasonCode === null) return false;
+  if (value.status === "unsupported" && value.version !== null) return false;
+  return true;
 }
 
 /** Fail-closed validation: unknown/missing fields mean "no usable snapshot". */
