@@ -97,7 +97,10 @@ func applyColabProviderStatus(card *Backend, b ProviderBackendStatus, updatedAtS
 		// 仅当 sessions 为 0 而 registry 的 free 信号在场时按 max-free
 		// 兜底（不读 health.active：那是 exec 槽，不数 ACP 会话）。
 		if card.Sessions == 0 {
-			card.Sessions = registryCardSessions(card)
+			if n := registryCardSessions(card); n > 0 {
+				card.Sessions = n
+				card.SessionsObserved = true
+			}
 		}
 		return
 	}
@@ -128,6 +131,7 @@ func applyColabProviderStatus(card *Backend, b ProviderBackendStatus, updatedAtS
 		}
 	}
 	card.Sessions = b.Sessions.Active
+	card.SessionsObserved = b.Sessions.ActiveKnown()
 	card.MaxSessionsUnknown = !b.Sessions.MaxKnown()
 	if b.Sessions.MaxKnown() {
 		card.MaxSessions = b.Sessions.Max

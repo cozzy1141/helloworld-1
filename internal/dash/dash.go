@@ -55,14 +55,18 @@ type Sample struct {
 
 // Backend 是面板上的一张卡片。
 type Backend struct {
-	Name               string        `json:"name"`
-	URL                string        `json:"url"`
-	Local              bool          `json:"local"`
-	OK                 bool          `json:"ok"`
-	LatencyMS          int64         `json:"latency_ms"`
-	Active             int64         `json:"active"`
-	MaxJobs            int           `json:"max_jobs"`
-	Sessions           int64         `json:"sessions"`
+	Name      string `json:"name"`
+	URL       string `json:"url"`
+	Local     bool   `json:"local"`
+	OK        bool   `json:"ok"`
+	LatencyMS int64  `json:"latency_ms"`
+	Active    int64  `json:"active"`
+	MaxJobs   int    `json:"max_jobs"`
+	Sessions  int64  `json:"sessions"`
+	// SessionsObserved 表示该卡的 sessions 数字有真实来源（新鲜探活响应带
+	// sessions 字段、provider status 显式 active、或确实计算过租约）；
+	// DB components 快照没有 sessions 字段时保持 false，聚合必须报 UNKNOWN。
+	SessionsObserved   bool          `json:"sessions_observed,omitempty"`
 	MaxSessions        int           `json:"max_sessions"`
 	MaxSessionsUnknown bool          `json:"max_sessions_unknown,omitempty"` // provider 契约 max=null/0（容量未知，不冒充 0）
 	SessionIdleS       int           `json:"session_idle_s"`
@@ -981,20 +985,21 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 			URL:   b.URL,
 			Local: b.Local,
 			// 保留配置里的运行时/厂商归属：归池与概览不能只看 backend 名。
-			RuntimeKind:  normalizeRuntimeKind(b.Kind),
-			Provider:     b.Provider,
-			OK:           row.OK,
-			LatencyMS:    row.Health.LatencyM,
-			Active:       row.Health.Active,
-			MaxJobs:      row.Health.MaxJobs,
-			Sessions:     row.Health.Sessions,
-			MaxSessions:  row.Health.MaxSessions,
-			SessionIdleS: row.Health.SessionIdleS,
-			Note:         row.Health.ErrText,
-			Sys:          sys,
-			Priority:     b.Priority,
-			Fresh:        sysFresh,
-			ProbeTS:      sysAt,
+			RuntimeKind:      normalizeRuntimeKind(b.Kind),
+			Provider:         b.Provider,
+			OK:               row.OK,
+			LatencyMS:        row.Health.LatencyM,
+			Active:           row.Health.Active,
+			MaxJobs:          row.Health.MaxJobs,
+			Sessions:         row.Health.Sessions,
+			SessionsObserved: row.Health.SessionsObserved || row.Health.Sessions > 0,
+			MaxSessions:      row.Health.MaxSessions,
+			SessionIdleS:     row.Health.SessionIdleS,
+			Note:             row.Health.ErrText,
+			Sys:              sys,
+			Priority:         b.Priority,
+			Fresh:            sysFresh,
+			ProbeTS:          sysAt,
 		}
 		if e.Local {
 			e.Note = "本机执行"
@@ -1010,6 +1015,7 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 					}
 				}
 				e.Sessions = live
+				e.SessionsObserved = true
 				if schedState.MaxLocalCLI > 0 {
 					e.MaxSessions = schedState.MaxLocalCLI
 				}

@@ -298,6 +298,7 @@ func aggregateOverviewWith(backends []Backend, src overviewSources) *OverviewSum
 		}
 	}
 
+	observedByPool := make([]bool, len(ov.Pools))
 	for _, rep := range reps {
 		b := rep.card
 		pool := overviewPoolOf(b)
@@ -315,7 +316,11 @@ func aggregateOverviewWith(backends []Backend, src overviewSources) *OverviewSum
 		p.Online++
 		p.Active += b.Active
 		p.MaxJobs += b.MaxJobs
-		p.Sessions += registryCardSessions(b)
+		sessions := registryCardSessions(b)
+		p.Sessions += sessions
+		if cardSessionsObserved(b, sessions) {
+			observedByPool[poolIdx[pool]] = true
+		}
 		p.MaxSessions += b.MaxSessions
 		if b.MaxSessionsUnknown {
 			p.MaxSessionsUnknown = true
@@ -393,6 +398,15 @@ func aggregateOverviewWith(backends []Backend, src overviewSources) *OverviewSum
 		if p.SessionsAgeS == nil && src.Registry != nil && src.Registry.Known && src.Registry.AgeS != nil {
 			v := *src.Registry.AgeS
 			p.SessionsAgeS = &v
+		}
+		// 没有可用 registry，且该池有在线卡却没有任何卡上报真实会话数：
+		// 0 是"缺失"不是"观测到 0"，必须显式 no_data/UNKNOWN。
+		if !registryKnown && p.Online > 0 && p.Sessions == 0 &&
+			!observedByPool[i] && p.SessionsStatus == DataSourceStatusOK {
+			p.Incomplete = true
+			p.SessionsStatus = DataSourceStatusNoData
+			p.SessionsAgeS = nil
+			p.SessionsError = fmt.Sprintf("live session registry 不可用且 %s 无卡片上报真实会话数，会话数未知", providerPoolDisplayName(p.Pool))
 		}
 	}
 
@@ -642,6 +656,18 @@ func overviewCardScore(b *Backend) int {
 // 的 free_sessions 与 max_sessions 同时在场且 free < max 时，按 max-free
 // 兜底反推（free 由执行端按 registry 计数算出，见 server free_sessions）。
 // health.active（exec 任务槽）在此永不参与：它不数 ACP 会话槽位。
+// cardSessionsObserved 判断卡片会话数是否有真实来源：显式观测标记、
+// 正数会话，或由真实 free/max 推得的会话数。
+func cardSessionsObserved(b *Backend, counted int64) bool {
+	if b == nil {
+		return false
+	}
+	if b.SessionsObserved || b.Sessions > 0 || counted > 0 {
+		return true
+	}
+	return b.FreeSessions > 0 && b.MaxSessions > 0
+}
+
 func registryCardSessions(b *Backend) int64 {
 	if b == nil {
 		return 0
