@@ -1,0 +1,46 @@
+TAP version 13
+# Subtest: VERIFY50 task ledger: localStorage tasks load and survive a shell reload
+not ok 1 - VERIFY50 task ledger: localStorage tasks load and survive a shell reload
+  ---
+  duration_ms: 2729.687638
+  type: 'test'
+  location: '/tmp/oa-v50-1797939562-26842/build/focused-before/tests/oa_verify50_task_ledger_20261222.test.js:74:1'
+  failureType: 'testCodeFailure'
+  error: 'seeded task must render from localStorage'
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected:
+  actual: '任务账本0/0 已完成 · 0%Done 0 / store 0In Progress 0 / store 0Blocked 0 / store 0暂无任务。'
+  operator: 'match'
+  stack: |-
+    TestContext.<anonymous> (file:///tmp/oa-v50-1797939562-26842/build/focused-before/tests/oa_verify50_task_ledger_20261222.test.js:98:20)
+    async Test.run (node:internal/test_runner/test:1054:7)
+    async startSubtestAfterBootstrap (node:internal/test_runner/harness:296:3)
+  ...
+# Subtest: VERIFY50 task ledger: latest compaction summary is passed to TaskPanel
+not ok 2 - VERIFY50 task ledger: latest compaction summary is passed to TaskPanel
+  ---
+  duration_ms: 1287.355717
+  type: 'test'
+  location: '/tmp/oa-v50-1797939562-26842/build/focused-before/tests/oa_verify50_task_ledger_20261222.test.js:122:1'
+  failureType: 'testCodeFailure'
+  error: 'TaskPanel must surface Progress/store drift from the latest compaction entry'
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected:
+  actual: '任务账本0/1 已完成 · 0%Done 0 / store 0In Progress 0 / store 0Blocked 0 / store 0[ ]未完成任务task-mxyn2q3v-1-e0dtd4'
+  operator: 'match'
+  stack: |-
+    TestContext.<anonymous> (file:///tmp/oa-v50-1797939562-26842/build/focused-before/tests/oa_verify50_task_ledger_20261222.test.js:150:24)
+    async Test.run (node:internal/test_runner/test:1054:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:744:7)
+  ...
+1..2
+# tests 2
+# suites 0
+# pass 0
+# fail 2
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 10120.260083

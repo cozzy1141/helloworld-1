@@ -1,0 +1,48 @@
+
+ ⛅️ wrangler 4.162.0 (update available 4.176.2)
+───────────────────────────────────────────────
+Your Worker has access to the following bindings:
+Binding                                                           Resource                  Mode
+env.LOG_KV (ad6f37cf40f447e0ab95863a4d0dee5d)                     KV Namespace              local
+env.MCP_SERVERS_KV (ad6f37cf40f447e0ab95863a4d0dee5d)             KV Namespace              local
+env.DB (one-agent-logs)                                           D1 Database               local
+env.ASSETS                                                        Assets                    local
+env.LOG_ENV ("production")                                        Environment Variable      local
+env.LOG_SAMPLE_RATE ("1")                                         Environment Variable      local
+env.LOG_ASSET_SAMPLE_RATE ("0.05")                                Environment Variable      local
+
+⎔ Starting local server...
+Wrangler detected this dev session is running in an AI agent.
+The Local Explorer API is available at http://127.0.0.1:18850/cdn-cgi/local/explorer/api
+Useful routes:
+  GET http://127.0.0.1:18850/cdn-cgi/local/explorer/api/local/workers - local Workers and bindings
+  POST http://127.0.0.1:18850/cdn-cgi/local/explorer/api/local/scheduled?worker=<name> - invoke a Worker's scheduled handler; cron is required (see the OpenAPI schema for the full request)
+  GET http://127.0.0.1:18850/cdn-cgi/local/explorer/api/storage/kv/namespaces - KV namespaces
+  GET http://127.0.0.1:18850/cdn-cgi/local/explorer/api/d1/database - D1 databases
+  GET http://127.0.0.1:18850/cdn-cgi/local/explorer/api/r2/buckets - R2 buckets
+  GET http://127.0.0.1:18850/cdn-cgi/local/explorer/api/workers/durable_objects/namespaces - Durable Object namespaces
+  GET http://127.0.0.1:18850/cdn-cgi/local/explorer/api/workflows - Workflows
+  POST http://127.0.0.1:18850/cdn-cgi/local/explorer/api/local/observability/query - run a read-only SQL query (SELECT/WITH only) over captured request traces and console logs. Tables: spans, logs (read attributes via json(attributes)). Example:
+    curl -X POST http://127.0.0.1:18850/cdn-cgi/local/explorer/api/local/observability/query -H 'Content-Type: application/json' -d '{"sql":"SELECT service, name, outcome, duration_ms FROM spans WHERE parent_id IS NULL LIMIT 20"}'
+  POST http://127.0.0.1:18850/cdn-cgi/local/explorer/api/local/observability/clear - clear all captured traces and logs
+If the routes above don't cover what you need, fetch the full OpenAPI schema (large - use only as a last resort):
+  GET http://127.0.0.1:18850/cdn-cgi/local/explorer/api - OpenAPI schema
+[wrangler:info] Ready on http://127.0.0.1:18850
+{"pi_log":1,"v":1,"ts":"2026-12-22T12:00:24.451Z","ts_ms":1797940824451,"trace_id":"197f51fbf6bd6021c288b98a3c12251d","span_id":"9914f17606f59f15","parent_span_id":null,"level":"info","kind":"access","service":"one-agent","env":"production","route":"/","method":"GET","status":200,"dur_ms":11,"msg":"GET / 200","attrs":"{\"route_kind\":\"access\",\"bytes\":null,\"dropped_events\":null}","err":null,"colo":"SLC","ray":null,"client_hash":"12ca17b49af22894","ingest_src":"edge","ua":"curl/8.5.0"}
+[wrangler:info] GET / 200 OK (752ms)
+{"pi_log":1,"v":1,"ts":"2026-12-22T12:00:26.735Z","ts_ms":1797940826735,"trace_id":"86bad43f45ab25f5bd18d63d1c696c81","span_id":"a437ccd7a5d6c4f1","parent_span_id":null,"level":"info","kind":"access","service":"one-agent","env":"production","route":"/","method":"GET","status":200,"dur_ms":9,"msg":"GET / 200","attrs":"{\"route_kind\":\"access\",\"bytes\":null,\"dropped_events\":null}","err":null,"colo":"SLC","ray":null,"client_hash":"12ca17b49af22894","ingest_src":"edge","ua":"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/161.0.8219.4 Safari/537.36"}
+[wrangler:info] GET / 200 OK (57ms)
+[wrangler:info] GET /assets/pi-logger-c5fd8d090d.js 200 OK (39ms)
+[wrangler:info] GET /assets/index-7282b95bd7.css 200 OK (48ms)
+[wrangler:info] GET /assets/wave3-app-peCENNad.js 200 OK (56ms)
+[wrangler:info] GET /assets/wave3-app-opfs-r2FnR7pX.js 200 OK (35ms)
+{"pi_log":1,"v":1,"ts":"2026-12-22T12:00:29.922Z","ts_ms":1797940829922,"trace_id":"557072f707e4c83100289770822ca8dc","span_id":"dd25a0f1d2e62aaf","parent_span_id":null,"level":"info","kind":"access","service":"one-agent","env":"production","route":"/","method":"GET","status":200,"dur_ms":3,"msg":"GET / 200","attrs":"{\"route_kind\":\"access\",\"bytes\":null,\"dropped_events\":null}","err":null,"colo":"SLC","ray":null,"client_hash":"12ca17b49af22894","ingest_src":"edge","ua":"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/161.0.8219.4 Safari/537.36"}
+[wrangler:info] GET / 200 OK (51ms)
+{"pi_log":1,"kind":"ingest","level":"info","msg":"batch accepted","written":1,"rejected":0,"trace_id":"c5be7a2f076ade6700000001"}
+[wrangler:info] POST /api/logs/ingest 200 OK (118ms)
+{"pi_log":1,"v":1,"ts":"2026-12-22T12:00:31.239Z","ts_ms":1797940831239,"trace_id":"d8d83444a22e13953e91fc7c0dd8e50d","span_id":"2b39d28703f312af","parent_span_id":null,"level":"info","kind":"access","service":"one-agent","env":"production","route":"/","method":"GET","status":200,"dur_ms":2,"msg":"GET / 200","attrs":"{\"route_kind\":\"access\",\"bytes\":null,\"dropped_events\":null}","err":null,"colo":"SLC","ray":null,"client_hash":"12ca17b49af22894","ingest_src":"edge","ua":"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/161.0.8219.4 Safari/537.36"}
+[wrangler:info] GET / 200 OK (32ms)
+{"pi_log":1,"kind":"ingest","level":"info","msg":"batch accepted","written":1,"rejected":0,"trace_id":"7133062f8aa87f8000000001"}
+[wrangler:info] POST /api/logs/ingest 200 OK (67ms)
+{"pi_log":1,"kind":"ingest","level":"info","msg":"batch accepted","written":1,"rejected":0,"trace_id":"cfa68467b1239c5000000001"}
+[wrangler:info] POST /api/logs/ingest 200 OK (145ms)

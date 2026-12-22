@@ -37,7 +37,7 @@ import {
   withTaskToolGuide,
 } from "../agent/generationTools.ts";
 import { AgentQueues } from "../agent/queues.ts";
-import { TaskStore, createMemoryTaskPersistence } from "../agent/taskStore.ts";
+import { TaskStore, createLocalStorageTaskPersistence } from "../agent/taskStore.ts";
 import type { TranscriptMessage } from "../compaction/entries.ts";
 import type { CompactionSettings } from "../compaction/settings.ts";
 import { CronStore, createMemoryCronPersistence, type CreateScheduleInput } from "../cron/schedules.ts";
@@ -280,12 +280,6 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
   // with an honest empty session. Every tree node must come from a real event.
 
   const queues = new AgentQueues<AgentMessage>();
-  const taskStore = await TaskStore.open({ persistence: createMemoryTaskPersistence() });
-  const cronStore = await CronStore.open({ persistence: createMemoryCronPersistence() });
-  const ticker = createCronTicker(cronStore, {
-    queues: { followUp: (message: string) => queues.followUp(userMessage(message)) },
-    tasks: taskStore,
-  });
   const budget = new Budget(options.budgetLimits ?? {});
   const registry = createProviderRegistry();
   const catalog = catalogSnapshot();
@@ -364,6 +358,18 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
     vfsKind = "memory";
     terminal.pushLine("system", "文件工具使用内存 VFS（当前环境无 OPFS；刷新页面后工作区文件不保留）");
   }
+  // Task ledger uses the documented localStorage shim (memory fallback when
+  // storage is unavailable) and shares the workspace writer lease, so a
+  // second tab is read-only here too instead of silently overwriting tasks.
+  const taskStore = await TaskStore.open({
+    persistence: createLocalStorageTaskPersistence(),
+    lease: vfsLease,
+  });
+  const cronStore = await CronStore.open({ persistence: createMemoryCronPersistence() });
+  const ticker = createCronTicker(cronStore, {
+    queues: { followUp: (message: string) => queues.followUp(userMessage(message)) },
+    tasks: taskStore,
+  });
   const leaseForFileTools = vfsLease;
   const fileTools: Tool[] =
     effectiveVfs && fileToolsWanted
@@ -1886,7 +1892,12 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
   // OA-GAP-Q6: the live transcript follows the current leaf (active branch),
   // so a tree navigate/fork visibly rewinds the conversation; abandoned
   // branches remain in the JSONL/tree but leave the live transcript.
-  const messages = manager.activeBranch().filter((entry) => entry.type === "message");
+  const activeBranch = manager.activeBranch();
+  const messages = activeBranch.filter((entry) => entry.type === "message");
+  // Latest compaction summary on the live branch: TaskPanel cross-checks its
+  // `## Progress` block against the durable task store.
+  const latestCompaction = [...activeBranch].reverse().find((entry) => entry.type === "compaction");
+  const compactionSummary = latestCompaction?.type === "compaction" ? latestCompaction.summary : undefined;
 
   // Real corpus for global search: SessionStore snapshots (titles + JSONL message
   // text) plus the live transcript of the active session. Nothing is invented;
@@ -2797,7 +2808,11 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
             />
           </section>
           <section className="oa-panel-section" aria-label="任务账本">
-            <TaskPanel store={taskStore} />
+            <TaskPanel
+              store={taskStore}
+              readOnly={taskStore.isReadOnly}
+              summary={compactionSummary}
+            />
           </section>
           <section className="oa-panel-section" aria-label="审批">
             <div className="oa-toolbar">
