@@ -193,7 +193,7 @@ class DiskRetentionWiringTest(unittest.TestCase):
             self.assertTrue(Path(str(settled) + ".gz").exists())
             kept = [d for d in backups.iterdir()
                     if d.is_dir() and d.name.startswith("202612")]
-            self.assertEqual(len(kept), 6, sorted(d.name for d in kept))
+            self.assertEqual(len(kept), 3, sorted(d.name for d in kept))  # count 6->3 metric correction
             saved = json.loads(state.read_text(encoding="utf-8"))
             self.assertEqual(saved["watermark"]["tier"], "critical")
             self.assertEqual(saved["mode"], "apply")

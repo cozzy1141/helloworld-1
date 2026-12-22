@@ -279,6 +279,135 @@ func (s *Store) PruneLaneEvents(ctx context.Context, p LaneEventRetentionPolicy)
 	return res, nil
 }
 
+// Lane-inbox table retention (schema lane_inbox), complementing filesystem
+// lane-inbox directory cleanup. Uses the same age-first + newest-row-cap
+// dual-limit model as lane_events. Explicit maintenance only.
+
+// LaneInboxRetentionPolicy is the dual-limit retention policy for lane_inbox.
+type LaneInboxRetentionPolicy struct {
+	MaxAgeMS int64 `json:"max_age_ms"`
+	MaxRows  int64 `json:"max_rows"`
+	DryRun   bool  `json:"dry_run,omitempty"`
+}
+
+const (
+	// DefaultLaneInboxRetentionMaxAgeMS keeps lane_inbox rows for 30 days.
+	DefaultLaneInboxRetentionMaxAgeMS = int64(30 * 24 * time.Hour / time.Millisecond)
+	// DefaultLaneInboxRetentionMaxRows keeps at most 200,000 newest rows.
+	DefaultLaneInboxRetentionMaxRows = int64(200_000)
+)
+
+// LaneInboxPruneResult reports what PruneLaneInbox did (or would do).
+type LaneInboxPruneResult struct {
+	DeletedByAge   int64 `json:"deleted_by_age"`
+	DeletedByCap   int64 `json:"deleted_by_cap"`
+	DeletedTotal   int64 `json:"deleted_total"`
+	Remaining      int64 `json:"remaining"`
+	BytesEstimated int64 `json:"bytes_estimated"`
+	CutoffMS       int64 `json:"cutoff_ms,omitempty"`
+	MaxRows        int64 `json:"max_rows"`
+	MaxAgeMS       int64 `json:"max_age_ms"`
+	DryRun         bool  `json:"dry_run,omitempty"`
+}
+
+const laneInboxBytesExpr = `(length(lane_id)+length(kind)+length(external_id)+length(summary)+length(trace)+length(branch)+length(commit_ref)+length(marker))`
+
+// PruneLaneInbox applies the lane_inbox dual-limit policy in one transaction.
+// It never touches any other table.
+func (s *Store) PruneLaneInbox(ctx context.Context, p LaneInboxRetentionPolicy) (LaneInboxPruneResult, error) {
+	res := LaneInboxPruneResult{
+		MaxRows: p.MaxRows, MaxAgeMS: p.MaxAgeMS, DryRun: p.DryRun,
+	}
+	if s == nil || s.db == nil {
+		return res, fmt.Errorf("%w: nil store", ErrInvalid)
+	}
+	if p.MaxAgeMS < 0 || p.MaxRows < 0 {
+		return res, fmt.Errorf("%w: lane_inbox retention limits must be >= 0", ErrInvalid)
+	}
+	if s.degraded != "" {
+		return res, fmt.Errorf("bridgedb: degraded: %s", s.degraded)
+	}
+	var total int64
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM lane_inbox`).Scan(&total); err != nil {
+		return res, fmt.Errorf("bridgedb: count lane_inbox: %w", err)
+	}
+	now := time.Now().UTC().UnixMilli()
+	if s.opts.Now != nil {
+		now = s.nowMS()
+	}
+	byAge, ageBytes := int64(0), int64(0)
+	if p.MaxAgeMS > 0 {
+		res.CutoffMS = now - p.MaxAgeMS
+		if err := s.db.QueryRowContext(ctx,
+			`SELECT COUNT(*), COALESCE(SUM(`+laneInboxBytesExpr+`),0) FROM lane_inbox WHERE created_at < ?`,
+			res.CutoffMS).Scan(&byAge, &ageBytes); err != nil {
+			return res, fmt.Errorf("bridgedb: count expired lane_inbox: %w", err)
+		}
+	}
+	remainingAfterAge := total - byAge
+	byCap, capBytes := int64(0), int64(0)
+	if p.MaxRows > 0 && remainingAfterAge > p.MaxRows {
+		byCap = remainingAfterAge - p.MaxRows
+		query := `SELECT COALESCE(SUM(b),0) FROM (
+			SELECT ` + laneInboxBytesExpr + ` AS b FROM lane_inbox
+			ORDER BY created_at ASC, rowid ASC LIMIT ?)`
+		args := []any{byCap}
+		if p.MaxAgeMS > 0 {
+			query = `SELECT COALESCE(SUM(b),0) FROM (
+				SELECT ` + laneInboxBytesExpr + ` AS b FROM lane_inbox
+				WHERE created_at >= ? ORDER BY created_at ASC, rowid ASC LIMIT ?)`
+			args = []any{res.CutoffMS, byCap}
+		}
+		if err := s.db.QueryRowContext(ctx, query, args...).Scan(&capBytes); err != nil {
+			return res, fmt.Errorf("bridgedb: count lane_inbox cap bytes: %w", err)
+		}
+	}
+	res.DeletedByAge = byAge
+	res.DeletedByCap = byCap
+	res.DeletedTotal = byAge + byCap
+	res.Remaining = remainingAfterAge - byCap
+	res.BytesEstimated = ageBytes + capBytes
+	if p.DryRun || res.DeletedTotal == 0 {
+		return res, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return res, fmt.Errorf("bridgedb: prune lane_inbox begin: %w", err)
+	}
+	defer tx.Rollback()
+	if byAge > 0 {
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM lane_inbox WHERE created_at < ?`, res.CutoffMS); err != nil {
+			return LaneInboxPruneResult{}, fmt.Errorf("bridgedb: prune lane_inbox by age: %w", err)
+		}
+	}
+	if byCap > 0 {
+		if p.MaxAgeMS > 0 {
+			if _, err := tx.ExecContext(ctx,
+				`DELETE FROM lane_inbox WHERE rowid IN (
+					SELECT rowid FROM lane_inbox WHERE created_at >= ?
+					ORDER BY created_at ASC, rowid ASC LIMIT ?)`,
+				res.CutoffMS, byCap); err != nil {
+				return LaneInboxPruneResult{}, fmt.Errorf("bridgedb: prune lane_inbox by cap: %w", err)
+			}
+		} else if _, err := tx.ExecContext(ctx,
+			`DELETE FROM lane_inbox WHERE rowid IN (
+				SELECT rowid FROM lane_inbox
+				ORDER BY created_at ASC, rowid ASC LIMIT ?)`, byCap); err != nil {
+			return LaneInboxPruneResult{}, fmt.Errorf("bridgedb: prune lane_inbox by cap: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return LaneInboxPruneResult{}, fmt.Errorf("bridgedb: prune lane_inbox commit: %w", err)
+	}
+	var after int64
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM lane_inbox`).Scan(&after); err == nil {
+		res.Remaining = after
+		res.DeletedTotal = total - after
+	}
+	return res, nil
+}
+
 // WALCheckpointResult reports a bridge.db WAL checkpoint (or dry-run size).
 type WALCheckpointResult struct {
 	Mode           string `json:"mode"`

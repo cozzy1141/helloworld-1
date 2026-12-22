@@ -213,6 +213,71 @@ func TestPruneLaneEventsAgeCapDryRunIdempotent(t *testing.T) {
 	}
 }
 
+func TestPruneLaneInboxAgeCapDryRunIdempotent(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0).UTC()
+	s := openRetentionTest(t, now)
+	oldMS := now.Add(-40 * 24 * time.Hour).UnixMilli()
+	insert := func(lane string, seq int, at int64, summary string) {
+		t.Helper()
+		if _, err := s.SQL().Exec(
+			`INSERT INTO lane_inbox(lane_id,seq,event_id,kind,summary,created_at)
+			 VALUES(?,?,?,?,?,?)`,
+			lane, seq, "ev-"+lane+"-"+string(rune('a'+seq)), "done",
+			summary, at); err != nil {
+			t.Fatalf("insert lane_inbox %s/%d: %v", lane, seq, err)
+		}
+	}
+	for i := 0; i < 3; i++ {
+		insert("old", i+1, oldMS+int64(i), strings.Repeat("x", 50))
+	}
+	for i := 0; i < 5; i++ {
+		insert("recent", i+1, now.Add(-time.Duration(5-i)*time.Minute).UnixMilli(), "recent")
+	}
+	policy := LaneInboxRetentionPolicy{
+		MaxAgeMS: DefaultLaneInboxRetentionMaxAgeMS, MaxRows: 3, DryRun: true,
+	}
+	dry, err := s.PruneLaneInbox(context.Background(), policy)
+	if err != nil {
+		t.Fatalf("dry prune lane_inbox: %v", err)
+	}
+	if dry.DeletedByAge != 3 || dry.DeletedByCap != 2 || dry.DeletedTotal != 5 || dry.Remaining != 3 || dry.BytesEstimated <= 0 {
+		t.Fatalf("dry result=%+v", dry)
+	}
+	var n int
+	if err := s.SQL().QueryRow(`SELECT COUNT(*) FROM lane_inbox`).Scan(&n); err != nil || n != 8 {
+		t.Fatalf("dry changed rows n=%d err=%v", n, err)
+	}
+	policy.DryRun = false
+	first, err := s.PruneLaneInbox(context.Background(), policy)
+	if err != nil {
+		t.Fatalf("prune lane_inbox: %v", err)
+	}
+	if first.DeletedTotal != 5 || first.Remaining != 3 {
+		t.Fatalf("first result=%+v", first)
+	}
+	rows, err := s.SQL().Query(`SELECT lane_id, seq FROM lane_inbox ORDER BY seq ASC`)
+	if err != nil {
+		t.Fatalf("query remaining: %v", err)
+	}
+	defer rows.Close()
+	var got []string
+	for rows.Next() {
+		var lane string
+		var seq int
+		if err := rows.Scan(&lane, &seq); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, lane)
+	}
+	if strings.Join(got, ",") != "recent,recent,recent" {
+		t.Fatalf("remaining lanes=%v", got)
+	}
+	second, err := s.PruneLaneInbox(context.Background(), policy)
+	if err != nil || second.DeletedTotal != 0 || second.Remaining != 3 {
+		t.Fatalf("second result=%+v err=%v", second, err)
+	}
+}
+
 func TestCheckpointWALDryRunThenTruncate(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0).UTC()
 	s := openRetentionTest(t, now)

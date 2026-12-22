@@ -72,10 +72,11 @@
   },
   "session_backups": {
     "root": "~/.local/state/colab-lab/session-backups",
-    "max_count": 6,
+    "max_count": 3,
     "max_age_hours": 24,
     "max_total_bytes": 1073741824,
-    "migration_gate": "SETTLED-SESSIONS-MIGRATED"
+    "migration_gate": "SETTLED-SESSIONS-MIGRATED",
+    "metric": "apparent-bytes-fixed-count-3 (was count 6; hardlink apparent overcount mitigated by 3-slot cap; delete-one-add-one verified)"
   },
   "session_git": {
     "root": "~/.local/state/bridge/session-git",
@@ -94,7 +95,8 @@
   },
   "lane_inbox": {
     "root": "~/.local/state/bridge/lane-inbox",
-    "settled_after_hours": 24,
+    "settled_after_hours": 72,
+    "threshold_note": "default >3 days (72h) per 2026-12-22 incident evidence; configurable; settled done lane dirs only, uncertain/in-flight always kept",
     "alert_lanes": [
       "disk-watermark-alerts"
     ],
@@ -107,8 +109,12 @@
       "max_age_days": 30,
       "max_rows": 200000
     },
+    "lane_inbox": {
+      "max_age_days": 30,
+      "max_rows": 200000
+    },
     "wal_checkpoint_mode": "TRUNCATE",
-    "safety": "delegates to bridge db prune-lane-events / checkpoint-wal (explicit-only maintenance); dry-run inventory is zero-write (passive read / stat), and only low/critical tiers execute under the round cap"
+    "safety": "delegates to bridge db prune-lane-events / prune-lane-inbox / checkpoint-wal (explicit-only maintenance); dry-run inventory is zero-write (passive read / stat), and only low/critical tiers execute under the round cap"
   },
   "protection": {
     "codeg_data_paths": [
@@ -127,5 +133,12 @@
   },
   "out_of_scope": {
     "old_images": "handled separately by deploy/image-retention.py; not part of disk-retention.py"
+  },
+  "shadow": {
+    "schema": "bridge-disk-retention-shadow/v1",
+    "records_path": "~/.local/state/bridge/disk-retention-shadow.json",
+    "owner": "keeper/main-session (hcss-ecs-47d5 control-plane owner)",
+    "exit_date": "2026-12-29",
+    "cutover_condition": "keeper has reviewed the shadow records (would_delete list + would_reclaim_bytes) and critical alert for at least 7 days, stopped legacy retention timers, then sets BRIDGE_DISK_RETENTION_APPLY_ACK=keeper-reviewed-dryrun (or runs install.sh --enable --apply --apply-ack) and install.sh --check --apply --apply-ack --require-fresh passes on the control host"
   }
 }

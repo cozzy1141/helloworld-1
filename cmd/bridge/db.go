@@ -59,7 +59,7 @@ func cmdDB(args []string) {
 	credLimit := fs.Int("limit", 0, "cred-events/cred-denials: 行数上限（默认 200，clamp 2000）")
 	pruneMaxAgeDays := fs.Int64("max-age-days", 0, "prune-cred-events/prune-events: 最大保留天数（0=默认 90 天 cred / 30 天 info events）")
 	pruneSevereAgeDays := fs.Int64("max-severe-age-days", 0, "prune-events: warn/error/critical 最大保留天数（0=默认 90 天）")
-	pruneMaxRows := fs.Int64("max-rows", 0, "prune-cred-events/prune-events/prune-lane-events: 最大保留行数（0=默认 cred 1000000 / events 1000000 / lane_events 200000）")
+	pruneMaxRows := fs.Int64("max-rows", 0, "prune-cred-events/prune-events/prune-lane-events/prune-lane-inbox: 最大保留行数（0=默认 cred 1000000 / events 1000000 / lane_events 200000 / lane_inbox 200000）")
 	walMode := fs.String("wal-mode", "TRUNCATE", "checkpoint-wal: PASSIVE|FULL|RESTART|TRUNCATE")
 	relayAgentMaxAgeMin := fs.Int64("max-age-minutes", 0, "prune-relay-agents: 过期行保留分钟数（0=默认 5 分钟）")
 	canaryFile := fs.String("file", "", "deploy-canary-record: 结果 JSON 文件（<=64KiB）")
@@ -177,6 +177,8 @@ func cmdDB(args []string) {
 		dbPruneEvents(*dbPath, *pruneMaxAgeDays, *pruneSevereAgeDays, *pruneMaxRows, *dryRun, *jsonOut)
 	case "prune-lane-events":
 		dbPruneLaneEvents(*dbPath, *pruneMaxAgeDays, *pruneMaxRows, *dryRun, *jsonOut)
+	case "prune-lane-inbox":
+		dbPruneLaneInbox(*dbPath, *pruneMaxAgeDays, *pruneMaxRows, *dryRun, *jsonOut)
 	case "checkpoint-wal":
 		dbCheckpointWAL(*dbPath, *walMode, *dryRun, *jsonOut)
 	case "prune-relay-agents":
@@ -215,14 +217,14 @@ func cmdDB(args []string) {
 		dbUsage(os.Stderr)
 		os.Exit(2)
 	}
-	if len(rest) > 0 && sub != "health" && sub != "migrate" && sub != "import-laneq" && sub != "import-relay" && sub != "import-provider-status" && sub != "import-dash" && sub != "collect-dash" && sub != "supply" && sub != "sched-telemetry" && sub != "cred-events" && sub != "cred-denials" && sub != "prune-cred-events" && sub != "prune-events" && sub != "prune-relay-agents" && sub != "prune-lane-events" && sub != "checkpoint-wal" && sub != "deploy-canary-record" && sub != "deploy-canary-list" {
+	if len(rest) > 0 && sub != "health" && sub != "migrate" && sub != "import-laneq" && sub != "import-relay" && sub != "import-provider-status" && sub != "import-dash" && sub != "collect-dash" && sub != "supply" && sub != "sched-telemetry" && sub != "cred-events" && sub != "cred-denials" && sub != "prune-cred-events" && sub != "prune-events" && sub != "prune-relay-agents" && sub != "prune-lane-events" && sub != "prune-lane-inbox" && sub != "checkpoint-wal" && sub != "deploy-canary-record" && sub != "deploy-canary-list" {
 		fmt.Fprintf(os.Stderr, "db %s 不接受位置参数: %s\n", sub, strings.Join(rest, " "))
 		os.Exit(2)
 	}
 }
 
 func dbUsage(w io.Writer) {
-	fmt.Fprint(w, `用法: bridge db <serve|health|migrate|import-laneq|import-relay|import-provider-status|import-dash|collect-dash|supply|sched-telemetry|cred-events|cred-denials|prune-cred-events|prune-events|prune-relay-agents|prune-lane-events|checkpoint-wal|deploy-canary-record|deploy-canary-list|executor-heartbeat|executor-heartbeat-list> [flags]
+	fmt.Fprint(w, `用法: bridge db <serve|health|migrate|import-laneq|import-relay|import-provider-status|import-dash|collect-dash|supply|sched-telemetry|cred-events|cred-denials|prune-cred-events|prune-events|prune-relay-agents|prune-lane-events|prune-lane-inbox|checkpoint-wal|deploy-canary-record|deploy-canary-list|executor-heartbeat|executor-heartbeat-list> [flags]
 
 serve                  [-db PATH] -socket PATH      前台运行单写者；v1 只接收 relay 状态镜像
 health                 [-db PATH] [-json]           SQLite 只读检查；不创建主 DB、不迁移
@@ -253,6 +255,7 @@ prune-cred-events      [-db PATH] [-max-age-days N] [-max-rows N] [-dry-run] [-j
 prune-events           [-db PATH] [-max-age-days N] [-max-severe-age-days N] [-max-rows N] [-dry-run] [-json]
                        通用 events 双限清理：debug/info 默认 30 天、warn/error/critical 默认 90 天，再删超行数最旧行
 prune-lane-events      [-db PATH] [-max-age-days N] [-max-rows N] [-dry-run] [-json]
+prune-lane-inbox       [-db PATH] [-max-age-days N] [-max-rows N] [-dry-run] [-json]
                        清理 lane_events 增长（默认保留 30 天 / 最新 200000 行；dry-run 只读 passive 不写）
 checkpoint-wal         [-db PATH] [-wal-mode TRUNCATE] [-dry-run] [-json]
                        对 bridge.db WAL 显式 checkpoint（TRUNCATE 回收 WAL 文件；dry-run 只报大小零写入）
@@ -782,6 +785,56 @@ func dbPruneLaneEvents(dbPath string, maxAgeDays, maxRows int64, dryRun, jsonOut
 	res, err := store.PruneLaneEvents(ctx, policy)
 	if err != nil {
 		dbImportErr("prune-lane-events", err, jsonOut)
+	}
+	if jsonOut {
+		writeJSON(os.Stdout, map[string]any{"ok": true, "db_path": store.Path(), "missing_db": false, "prune": res})
+		return
+	}
+	fmt.Printf("db: %s cutoff=%d max_age_ms=%d max_rows=%d dry-run=%v\ndeleted_by_age=%d deleted_by_cap=%d deleted_total=%d remaining=%d bytes_estimated=%d\n",
+		store.Path(), res.CutoffMS, res.MaxAgeMS, res.MaxRows, res.DryRun,
+		res.DeletedByAge, res.DeletedByCap, res.DeletedTotal, res.Remaining, res.BytesEstimated)
+}
+
+func dbPruneLaneInbox(dbPath string, maxAgeDays, maxRows int64, dryRun, jsonOut bool) {
+	if maxAgeDays < 0 || maxRows < 0 {
+		dbImportErr("prune-lane-inbox", fmt.Errorf("max-age-days/max-rows must be >= 0"), jsonOut)
+	}
+	maxAgeMS := bridgedb.DefaultLaneInboxRetentionMaxAgeMS
+	if maxAgeDays > 0 {
+		maxAgeMS = maxAgeDays * int64(24*time.Hour/time.Millisecond)
+	}
+	if maxRows == 0 {
+		maxRows = bridgedb.DefaultLaneInboxRetentionMaxRows
+	}
+	policy := bridgedb.LaneInboxRetentionPolicy{MaxAgeMS: maxAgeMS, MaxRows: maxRows, DryRun: dryRun}
+	if _, err := os.Stat(dbPath); err != nil {
+		if !os.IsNotExist(err) {
+			dbImportErr("prune-lane-inbox", err, jsonOut)
+		}
+		res := bridgedb.LaneInboxPruneResult{MaxAgeMS: maxAgeMS, MaxRows: maxRows, DryRun: dryRun}
+		if jsonOut {
+			writeJSON(os.Stdout, map[string]any{"ok": true, "db_path": dbPath, "missing_db": true, "prune": res})
+		} else {
+			fmt.Printf("db: %s (missing: empty state, nothing created)\ndeleted: 0 remaining: 0\n", dbPath)
+		}
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	var store *bridgedb.Store
+	var err error
+	if dryRun {
+		store, err = bridgedb.OpenPassiveReadOnly(ctx, dbPath)
+	} else {
+		store, err = bridgedb.Open(ctx, bridgedb.Options{Path: dbPath, Role: "db-cli", NoRegister: true})
+	}
+	if err != nil {
+		dbImportErr("prune-lane-inbox", err, jsonOut)
+	}
+	defer store.Close()
+	res, err := store.PruneLaneInbox(ctx, policy)
+	if err != nil {
+		dbImportErr("prune-lane-inbox", err, jsonOut)
 	}
 	if jsonOut {
 		writeJSON(os.Stdout, map[string]any{"ok": true, "db_path": store.Path(), "missing_db": false, "prune": res})

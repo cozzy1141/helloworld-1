@@ -762,6 +762,9 @@ class Layer1AndRollbackTest(unittest.TestCase):
             db = tmp / "bridge.db"
             create_db(db)
             args = make_args(tmp, Path(spec["_path"]), sha="d" * 40)
+            old_snap = tmp / "state/db-backups/bridge-oldrun.db"
+            old_snap.parent.mkdir(parents=True, exist_ok=True)
+            old_snap.write_bytes(b"old-snapshot-payload")
             manifest, fake_sync = self._acp_patch(tmp)
             p_port, p_db, p_acp = self._pass_patches()
             with mock.patch.object(da, "Docker", FakeDocker), \
@@ -774,6 +777,11 @@ class Layer1AndRollbackTest(unittest.TestCase):
             self.assertEqual(report["status"], "PASS")
             self.assertEqual(report["layer1"]["status"], "PASS")
             self.assertEqual(len(report["applied"]), 3)
+            self.assertIn("deploy_cleanup", report)
+            self.assertEqual(report["deploy_cleanup"].get("rc"), 0, report)
+            self.assertFalse(old_snap.exists(), "old db snapshot not cleaned on PASS")
+            cur_snap = Path(report["db_backup"]["path"])
+            self.assertTrue(cur_snap.exists(), "current run snapshot must be kept")
             self.assertFalse(manifest.exists() and False)
             conn = da.db_connect(str(db))
             try:
@@ -808,6 +816,9 @@ class Layer1AndRollbackTest(unittest.TestCase):
             db = tmp / "bridge.db"
             create_db(db)
             args = make_args(tmp, Path(spec["_path"]), sha="e" * 40)
+            old_snap = tmp / "state/db-backups/bridge-oldrun.db"
+            old_snap.parent.mkdir(parents=True, exist_ok=True)
+            old_snap.write_bytes(b"rollback-snapshot-keep")
             manifest, fake_sync = self._acp_patch(tmp)
             p_port, p_db, p_acp = self._pass_patches()
             with mock.patch.object(da, "Docker", FakeDocker), \
@@ -818,6 +829,9 @@ class Layer1AndRollbackTest(unittest.TestCase):
                 report, rc = da.execute_deploy(args, spec, request_sha="e" * 40)
             self.assertEqual(rc, 1, report)
             self.assertEqual(report["status"], "ROLLED_BACK")
+            self.assertTrue(old_snap.exists(), "rollback path must keep snapshots")
+            self.assertNotIn("deploy_cleanup", report,
+                             "rollback path must not run destructive cleanup")
             rb = report["rollback"]["rollback"]
             self.assertTrue(rb["attempted"])
             self.assertEqual(report["rollback"]["post_rollback_layer1"]["status"], "PASS")
@@ -911,6 +925,134 @@ class Layer1AndRollbackTest(unittest.TestCase):
                 self.assertEqual(meta["payload"]["escape_hatch_used"], ["forced gate"])
             finally:
                 conn.close()
+
+
+class DeploymentCleanupTest(unittest.TestCase):
+    def _write_fake_docker(self, tmp: Path, state_log: Path) -> Path:
+        bindir = tmp / "bin"
+        bindir.mkdir(exist_ok=True)
+        fake = bindir / "docker"
+        script = """#!/usr/bin/python3
+import json, sys
+log = %r
+args = sys.argv[1:]
+if args[:3] == ["image", "ls", "-q"]:
+    print("\\n".join(["sha256:live", "sha256:r1", "sha256:r2",
+                      "sha256:old1", "sha256:other"]))
+elif args[:2] == ["image", "inspect"]:
+    recs = [
+      {"Id":"sha256:live","RepoTags":["bridge-control:latest"],"Created":"2026-12-18T00:00:00Z"},
+      {"Id":"sha256:r1","RepoTags":["bridge-control:v18"],"Created":"2026-12-17T00:00:00Z"},
+      {"Id":"sha256:r2","RepoTags":["bridge-control:v17"],"Created":"2026-12-16T00:00:00Z"},
+      {"Id":"sha256:old1","RepoTags":["bridge-control:v16"],"Created":"2026-12-15T00:00:00Z"},
+      {"Id":"sha256:other","RepoTags":["nginx:latest"],"Created":"2026-12-01T00:00:00Z"},
+    ]
+    print(json.dumps([r for r in recs if r["Id"] in args[2:]]))
+elif args[:2] == ["ps", "-q"]:
+    print("container-live")
+elif args[:2] == ["inspect", "--format"]:
+    print("sha256:live")
+elif args[:3] == ["ps", "-a", "--format"]:
+    print("bridge-relay-bak-dead1\\nbridge-control")
+elif args[:2] == ["image", "rm"]:
+    with open(log, "a") as fh:
+        fh.write("image-rm " + args[2] + "\\n")
+elif args[:2] == ["rm", "-f"]:
+    with open(log, "a") as fh:
+        fh.write("container-rm " + args[2] + "\\n")
+else:
+    print("unexpected " + repr(args), file=sys.stderr)
+    sys.exit(2)
+""" % (str(state_log),)
+        fake.write_text(script, encoding="utf-8")
+        fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+        return bindir
+
+    def _seed(self, tmp: Path):
+        snaps = tmp / "state/db-backups"
+        snaps.mkdir(parents=True, exist_ok=True)
+        for i, name in enumerate(("bridge-run1.db", "bridge-run2.db",
+                                  "bridge-run3.db")):
+            p = snaps / name
+            p.write_bytes(b"snap-%d" % i)
+            os.utime(p, (1000 + i, 1000 + i))
+        return snaps
+
+    def _run(self, tmp, bindir, log, status="PASS", extra=()):
+        argv = [sys.executable, str(DEPLOY_DIR / "deploy-cleanup.py"),
+                "--status", status, "--state-dir", str(tmp / "state"),
+                "--current-run-id", "run3", "--docker-bin", str(bindir),
+                "--apply"] + list(extra)
+        env = dict(os.environ)
+        env.pop("BRIDGE_DEPLOY_CLEANUP_DISABLED", None)
+        import subprocess
+        proc = subprocess.run(argv, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True, env=env,
+                              check=False)
+        events = [json.loads(line) for line in proc.stdout.splitlines()
+                  if line.strip()]
+        summaries = [e for e in events if e.get("event") == "summary"]
+        return proc, events, summaries[-1]
+
+    def test_pass_apply_deletes_old_image_snapshot_and_bak_container(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            snaps = self._seed(tmp)
+            log = tmp / "fake-docker.log"
+            bindir = self._write_fake_docker(tmp, log)
+            proc, events, summary = self._run(tmp, bindir, log)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(summary["mode"], "apply")
+            self.assertEqual(summary["images"]["deleted"], 1)
+            self.assertEqual(summary["bak_containers"]["deleted"], 1)
+            self.assertEqual(summary["db_snapshots"]["deleted"], 2)
+            self.assertEqual(sorted(p.name for p in snaps.iterdir()
+                                    if p.name.startswith("bridge-")),
+                             ["bridge-run3.db"])
+            self.assertEqual(log.read_text().splitlines(),
+                             ["image-rm sha256:old1",
+                              "container-rm bridge-relay-bak-dead1"])
+
+    def test_failed_or_rolled_back_paths_never_delete(self) -> None:
+        for status in ("FAILED", "ROLLED_BACK", "UNKNOWN"):
+            with tempfile.TemporaryDirectory() as td:
+                tmp = Path(td)
+                snaps = self._seed(tmp)
+                log = tmp / "fake-docker.log"
+                bindir = self._write_fake_docker(tmp, log)
+                proc, _, summary = self._run(tmp, bindir, log, status=status)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertFalse(log.exists(), status)
+                self.assertEqual(len(list(snaps.iterdir())), 3, status)
+                self.assertEqual(summary["actions"], 0)
+                self.assertEqual(summary["reclaimed_bytes"], 0)
+                self.assertEqual(summary["mode"], "dry-run")
+
+    def test_escape_switch_and_dry_run_are_zero_write(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            snaps = self._seed(tmp)
+            log = tmp / "fake-docker.log"
+            bindir = self._write_fake_docker(tmp, log)
+            argv = [sys.executable, str(DEPLOY_DIR / "deploy-cleanup.py"),
+                    "--status", "PASS", "--state-dir", str(tmp / "state"),
+                    "--docker-bin", str(bindir)]
+            env = dict(os.environ)
+            env["BRIDGE_DEPLOY_CLEANUP_DISABLED"] = "1"
+            import subprocess
+            proc = subprocess.run(argv + ["--apply"], stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True, env=env)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            last = json.loads(proc.stdout.splitlines()[-1])
+            self.assertTrue(last["disabled"])
+            self.assertEqual(len(list(snaps.iterdir())), 3)
+            self.assertFalse(log.exists())
+            env.pop("BRIDGE_DEPLOY_CLEANUP_DISABLED")
+            proc2 = subprocess.run(argv, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True, env=env)
+            self.assertEqual(proc2.returncode, 0, proc2.stdout + proc2.stderr)
+            self.assertEqual(len(list(snaps.iterdir())), 3)
+            self.assertFalse(log.exists())
 
 
 class CliTest(unittest.TestCase):

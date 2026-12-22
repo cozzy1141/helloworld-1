@@ -244,7 +244,7 @@ run_smoke() {
     rm -rf "$tmpd"
     return 1
   fi
-  if ! python3 - "$out" "$tmpd/lane-inbox" <<'PY'
+  if ! python3 - "$out" "$tmpd/lane-inbox" "$POLICY" <<'PY'
 import glob
 import json
 import os
@@ -270,10 +270,33 @@ if s.get("mode") != "dry-run" or s.get("tier") != "critical" \
     print("dry-run smoke: unexpected summary %r" % (s,), file=sys.stderr)
     sys.exit(1)
 for key in ("watermark", "retention", "protection", "limit_hits",
-            "alert_triggered", "alert_written"):
+            "alert_triggered", "alert_written", "shadow"):
     if key not in s:
         print("dry-run smoke: missing summary field %s" % key, file=sys.stderr)
         sys.exit(1)
+# Prove the consumer loaded the exact policy file passed via --config (not a
+# stale/default copy), and that the new classes/license values are effective.
+ret = s.get("retention") or {}
+src = str(ret.get("source") or "")
+if not src.startswith("policy:") or \
+        os.path.realpath(src[len("policy:"):]) != os.path.realpath(sys.argv[3]):
+    print("dry-run smoke: policy source mismatch %r" % src, file=sys.stderr)
+    sys.exit(1)
+if ((ret.get("session_backups") or {}).get("max_count") != 3
+        or (ret.get("lane_inbox") or {}).get("settled_after_hours") != 72
+        or ((ret.get("bridge_db") or {}).get("lane_events") or {}).get(
+            "max_age_days") != 30
+        or ((ret.get("bridge_db") or {}).get("lane_inbox") or {}).get(
+            "max_age_days") != 30):
+    print("dry-run smoke: loaded policy values mismatch %r" % (ret,),
+          file=sys.stderr)
+    sys.exit(1)
+shadow = s.get("shadow") or {}
+if not shadow.get("exit_date") or not shadow.get("owner") \
+        or not shadow.get("cutover_condition"):
+    print("dry-run smoke: shadow exit metadata missing %r" % (shadow,),
+          file=sys.stderr)
+    sys.exit(1)
 if s.get("alert_triggered") is not True or s.get("alert_written") is not True:
     print("dry-run smoke: watermark alert did not trigger %r" % (s,),
           file=sys.stderr)

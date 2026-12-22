@@ -766,7 +766,7 @@ def _plan_lane_inbox(policy, roots, now, tier, actions, plans, summary):
         return
     summary["roots_scanned"] += 1
     cfg = policy.get("lane_inbox", {}) if isinstance(policy, dict) else {}
-    settle_hours = float(cfg.get("settled_after_hours", 24))
+    settle_hours = float(cfg.get("settled_after_hours", 72))
     alert_cfg = policy.get("alerts", {}) if isinstance(policy, dict) else {}
     alert_lanes = set(cfg.get("alert_lanes") or [])
     if isinstance(alert_cfg, dict) and alert_cfg.get("lane_id"):
@@ -893,6 +893,51 @@ def _plan_bridge_db(policy, roots, tier, actions, plans, summary, args):
                 _add_item(plans, "bridge-db-lane-events", db_path, "skip",
                           max(0, bytes_est),
                           "defer-tier-%s-bridge-db-maintenance" % tier)
+    licfg = dbcfg.get("lane_inbox", {}) if isinstance(dbcfg, dict) else {}
+    if not isinstance(licfg, dict):
+        licfg = {}
+    try:
+        li_max_age_days = max(0, int(licfg.get("max_age_days", 30)))
+    except (TypeError, ValueError):
+        li_max_age_days = 30
+    try:
+        li_max_rows = max(0, int(licfg.get("max_rows", 200000)))
+    except (TypeError, ValueError):
+        li_max_rows = 200000
+    doc, err = _run_bridge_db_json(
+        bridge_bin, db_path,
+        ["prune-lane-inbox", "-max-age-days", str(li_max_age_days),
+         "-max-rows", str(li_max_rows), "-dry-run", "-json"])
+    if err:
+        summary["errors"] += 1
+        _emit(SA_OUT, "error", data_class="bridge-db-lane-inbox",
+              root=db_path, error=err)
+        _add_item(plans, "bridge-db-lane-inbox", db_path, "skip", 0,
+                  "bridge-db-inspect-failed:%s" % err)
+    else:
+        pr = doc.get("prune") if isinstance(doc.get("prune"), dict) else {}
+        deleted = int(pr.get("deleted_total") or 0)
+        bytes_est = int(pr.get("bytes_estimated") or 0)
+        if deleted > 0:
+            if actions.get("bridge_db_maintenance", False):
+                plans.append({
+                    "data_class": "bridge-db-lane-inbox", "path": db_path,
+                    "action": "prune-lane-inbox",
+                    "bytes": max(0, bytes_est),
+                    "reason": "lane-inbox:age=%d:cap=%d:cutoff_ms=%s"
+                              % (int(pr.get("deleted_by_age") or 0),
+                                 int(pr.get("deleted_by_cap") or 0),
+                                 pr.get("cutoff_ms")),
+                    "op": "prune_lane_inbox",
+                    "meta": {"max_age_days": li_max_age_days,
+                             "max_rows": li_max_rows,
+                             "dry": pr},
+                    "mtime_ns": 0,
+                })
+            else:
+                _add_item(plans, "bridge-db-lane-inbox", db_path, "skip",
+                          max(0, bytes_est),
+                          "defer-tier-%s-bridge-db-maintenance" % tier)
     doc, err = _run_bridge_db_json(
         bridge_bin, db_path,
         ["checkpoint-wal", "-wal-mode", wal_mode, "-dry-run", "-json"])
@@ -954,6 +999,21 @@ def _apply_prune_lane_events(item, policy, args):
     pr = doc.get("prune") if isinstance(doc.get("prune"), dict) else {}
     actual = int(pr.get("bytes_estimated") or 0)
     return True, actual, "pruned-lane-events:%s" % int(pr.get("deleted_total") or 0)
+
+
+def _apply_prune_lane_inbox(item, policy, args):
+    meta = item.get("meta") or {}
+    db_path = item["path"]
+    bridge_bin = _resolve_bridge_bin(policy, args)
+    doc, err = _run_bridge_db_json(
+        bridge_bin, db_path,
+        ["prune-lane-inbox", "-max-age-days", str(meta.get("max_age_days", 30)),
+         "-max-rows", str(meta.get("max_rows", 200000)), "-json"])
+    if err:
+        return False, 0, err
+    pr = doc.get("prune") if isinstance(doc.get("prune"), dict) else {}
+    actual = int(pr.get("bytes_estimated") or 0)
+    return True, actual, "pruned-lane-inbox:%s" % int(pr.get("deleted_total") or 0)
 
 
 def _apply_checkpoint_wal(item, policy, args):
@@ -1162,8 +1222,50 @@ def _heartbeat_doc(s):
         "watermark": s.get("watermark"),
         "threshold_hits": s.get("threshold_hits"),
         "retention_source": (s.get("retention") or {}).get("source"),
+        "shadow_exit_date": (s.get("shadow") or {}).get("exit_date"),
+        "shadow_owner": (s.get("shadow") or {}).get("owner"),
         "limit_hits": s.get("limit_hits"),
     }
+
+
+def _write_shadow_records(path, policy, tier, now, plans, mode="dry-run"):
+    """Persist the dry-run would-delete list + amount (shadow records).
+
+    The shadow mode has an explicit exit: policy.shadow.exit_date and
+    policy.shadow.cutover_condition; until then each dry-run round records
+    exactly what apply would delete, with checkable per-item bytes/reasons.
+    """
+    parent = os.path.dirname(os.path.abspath(path)) or "."
+    os.makedirs(parent, exist_ok=True)
+    would = []
+    total = 0
+    for item in plans:
+        if item.get("action") == "skip":
+            continue
+        nbytes = int(item.get("bytes") or 0)
+        total += nbytes
+        would.append({"data_class": item.get("data_class"),
+                      "path": item.get("path"),
+                      "action": item.get("action"),
+                      "bytes": nbytes,
+                      "reason": item.get("reason")})
+    shadow = (policy or {}).get("shadow", {}) if isinstance(policy, dict) else {}
+    doc = {
+        "schema": "bridge-disk-retention-shadow/v1",
+        "ts": int(now),
+        "ts_iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(now))),
+        "mode": mode,
+        "tier": tier,
+        "would_delete": would,
+        "would_delete_count": len(would),
+        "would_reclaim_bytes": int(total),
+        "exit_date": shadow.get("exit_date", "2026-12-29"),
+        "cutover_condition": shadow.get("cutover_condition", ""),
+        "owner": shadow.get("owner", "keeper/main-session"),
+        "policy_source": shadow.get("records_path", path),
+    }
+    _write_state_atomic(path, doc)
+    return doc
 
 
 def _emit_summary(out, s, heartbeat_path=None):
@@ -1252,7 +1354,7 @@ def _attach_policy_metadata(s, policy, policy_path, roots, cap, cap_source):
                 "settle_seconds": tcfg.get("settle_seconds", 1.0),
             },
             "session_backups": {
-                "max_count": bcfg.get("max_count", 6),
+                "max_count": bcfg.get("max_count", 3),
                 "max_age_hours": bcfg.get("max_age_hours", 24),
                 "max_total_bytes": bcfg.get("max_total_bytes", 1 << 30),
                 "migration_gate": bcfg.get("migration_gate", "SETTLED-SESSIONS-MIGRATED"),
@@ -1264,19 +1366,28 @@ def _attach_policy_metadata(s, policy, policy_path, roots, cap, cap_source):
             },
             "lane_inbox": {
                 "settled_after_hours": (policy.get("lane_inbox", {}) or {}).get(
-                    "settled_after_hours", 24),
+                    "settled_after_hours", 72),
                 "alert_lanes": (policy.get("lane_inbox", {}) or {}).get(
                     "alert_lanes", []),
             },
             "bridge_db": {
                 "lane_events": (policy.get("bridge_db", {}) or {}).get(
                     "lane_events", {}),
+                "lane_inbox": (policy.get("bridge_db", {}) or {}).get(
+                    "lane_inbox", {}),
                 "wal_checkpoint_mode": (policy.get("bridge_db", {}) or {}).get(
                     "wal_checkpoint_mode", "TRUNCATE"),
             },
         })
     s["retention"] = retention
     s["protection"] = protection
+    shadow = (policy.get("shadow") or {}) if isinstance(policy, dict) else {}
+    s["shadow"] = {
+        "records_path": shadow.get("records_path"),
+        "exit_date": shadow.get("exit_date"),
+        "cutover_condition": shadow.get("cutover_condition"),
+        "owner": shadow.get("owner"),
+    }
     return s
 
 
@@ -1473,6 +1584,9 @@ def main(argv=None, out=print):
     parser.add_argument("--heartbeat", default=None,
                         help="write a per-run heartbeat JSON (mode/tier/"
                              "watermark/alert) for freshness checks")
+    parser.add_argument("--shadow-records", default=None,
+                        help="dry-run shadow records JSON path (would-delete "
+                             "list + amount + shadow exit metadata)")
     parser.add_argument("--disabled", action="store_true",
                         help="escape switch: halt all actions")
     args = parser.parse_args(argv)
@@ -1609,6 +1723,14 @@ def main(argv=None, out=print):
                 item["op"] = None
                 protected_hits += 1
         cap_hits = _apply_cap(plans, cap, out)
+        shadow_doc = None
+        if args.shadow_records and not args.apply:
+            try:
+                shadow_doc = _write_shadow_records(
+                    args.shadow_records, policy, tier, now, plans)
+            except Exception as exc:
+                summary["errors"] += 1
+                _emit(out, "error", error="shadow-records-failed:%s" % exc)
 
         settle = float(policy.get("transcripts", {}).get(
             "settle_seconds", 1.0))
@@ -1641,6 +1763,9 @@ def main(argv=None, out=print):
                 elif item["op"] == "prune_lane_events":
                     ok, actual, detail = _apply_prune_lane_events(
                         item, policy, args)
+                elif item["op"] == "prune_lane_inbox":
+                    ok, actual, detail = _apply_prune_lane_inbox(
+                        item, policy, args)
                 elif item["op"] == "checkpoint_wal":
                     ok, actual, detail = _apply_checkpoint_wal(
                         item, policy, args)
@@ -1670,6 +1795,15 @@ def main(argv=None, out=print):
         _attach_policy_metadata(s, policy, policy_path, roots, cap, cap_source)
         s.update(gate_info)
         s.update({
+            "shadow_records": args.shadow_records,
+            "shadow_would_delete_count": len((shadow_doc or {}).get(
+                "would_delete") or []) if shadow_doc else None,
+            "shadow_would_reclaim_bytes": (shadow_doc or {}).get(
+                "would_reclaim_bytes") if shadow_doc else None,
+            "shadow_exit_date": ((policy.get("shadow") or {}).get(
+                "exit_date") if isinstance(policy, dict) else None),
+            "shadow_owner": ((policy.get("shadow") or {}).get(
+                "owner") if isinstance(policy, dict) else None),
             "reclaimed_bytes": int(reclaimed),
             "actions": int(action_count),
             "skipped": sum(1 for it in plans if it["action"] == "skip"),
