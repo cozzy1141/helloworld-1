@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/stickland1101/bridge/internal/backendname"
+	"github.com/stickland1101/bridge/internal/channelhealth"
 	"github.com/stickland1101/bridge/internal/client"
 	"github.com/stickland1101/bridge/internal/envsep"
 	"github.com/stickland1101/bridge/internal/pathmap"
@@ -69,6 +70,24 @@ type Config struct {
 	// 与执行端 serve -roots 对应（如 colab 的 /work,/tmp,/content）。
 	// 未配置的后端不做检查（fail-open，服务端 resolvePath 仍是最终防线）。
 	AllowedRoots map[string][]string `json:"allowed_roots"`
+	// ChannelHealth optionally gates dispatch candidates by the read-only
+	// channel-health breaker state. The gate never probes or writes state;
+	// it only reads the state file (and config) on the dispatch path.
+	ChannelHealth *ChannelHealthConfig `json:"channel_health,omitempty"`
+}
+
+// ChannelHealthConfig wires internal/router to internal/channelhealth.
+//
+// Backends map to channels through client.Backend.ChannelID (or an exact
+// case-insensitive name match against a configured channel id). Enabled=false
+// keeps the legacy behavior byte for byte. When enabled, Unmapped decides what
+// happens to a backend with no channel mapping: "allow" or "deny" (default).
+// A missing/unreadable state file is fail-closed (no_data), never a probe.
+type ChannelHealthConfig struct {
+	Enabled    bool   `json:"enabled"`
+	ConfigPath string `json:"config_path,omitempty"`
+	StatePath  string `json:"state_path,omitempty"`
+	Unmapped   string `json:"unmapped,omitempty"`
 }
 
 // defaultTransientCooldownS 是瞬断短冷却的默认值（秒）。
@@ -350,6 +369,71 @@ func (r *Router) ordered() []client.Backend {
 	return bs
 }
 
+// channelHealthGate is one read-only snapshot of channel-health config/state
+// for a single routing decision. It is nil when the gate is disabled.
+type channelHealthGate struct {
+	cfg      *channelhealth.Config
+	state    *channelhealth.StateFile
+	unmapped string
+	lookup   func(string) (string, bool)
+	now      time.Time
+	err      string
+}
+
+// newChannelHealthGate loads the gate inputs once per routing decision. It
+// never probes and never takes the channel-health state write lock.
+func (r *Router) newChannelHealthGate(now time.Time) *channelHealthGate {
+	hc := r.cfg.ChannelHealth
+	if hc == nil || !hc.Enabled {
+		return nil
+	}
+	g := &channelHealthGate{unmapped: hc.Unmapped, lookup: os.LookupEnv, now: now.UTC()}
+	cfg, _, err := channelhealth.LoadConfig(hc.ConfigPath)
+	if err != nil {
+		g.err = "config_error"
+		return g
+	}
+	g.cfg = cfg
+	statePath := hc.StatePath
+	if statePath == "" {
+		statePath = cfg.EffectiveStatePath()
+	}
+	st, err := channelhealth.LoadState(statePath)
+	if err != nil {
+		g.err = "state_error"
+		return g
+	}
+	g.state = st
+	return g
+}
+
+// allow returns whether backend b may enter the candidate set. A nil gate
+// (disabled) always allows.
+func (g *channelHealthGate) allow(b client.Backend) (bool, string) {
+	if g == nil {
+		return true, ""
+	}
+	if g.err != "" {
+		return false, g.err
+	}
+	id := strings.TrimSpace(b.ChannelID)
+	if id == "" {
+		for _, ch := range g.cfg.Channels {
+			if backendname.Equal(ch.ID, b.Name) {
+				id = ch.ID
+				break
+			}
+		}
+	}
+	if id == "" {
+		if strings.EqualFold(strings.TrimSpace(g.unmapped), "allow") {
+			return true, ""
+		}
+		return false, "unmapped_backend"
+	}
+	return channelhealth.Gate(g.cfg, g.state, id, g.now, g.lookup)
+}
+
 // probeDebounced 在一次 healthy() 判定内连续探测后端至多 attempts 次。
 // 单次失败只记一次告警（Logf）并立即重探；任一次成功即返回成功结果；
 // 全部失败才返回失败结果。重试间隔内若调用方 ctx 已到期，立即返回失败，
@@ -592,14 +676,29 @@ type probeResult struct {
 // 再串行重复一遍。结果按输入下标返回，调用方不再二次探测失败后端。
 func (r *Router) probeAll(ctx context.Context, bs []client.Backend) []probeResult {
 	out := make([]probeResult, len(bs))
+	// Single consumption point: the read-only channel-health gate runs before
+	// any transport probe. Denied backends get a synthetic unhealthy result and
+	// are never dialed; allowed backends keep the existing concurrent probing.
+	gate := r.newChannelHealthGate(time.Now())
+	probeIdx := make([]int, 0, len(bs))
+	probeBs := make([]client.Backend, 0, len(bs))
+	for i, b := range bs {
+		if ok, reason := gate.allow(b); !ok {
+			out[i] = probeResult{h: client.Health{OK: false, Name: b.Name, ErrText: "channel-health: " + reason}}
+			Logf("router: backend %s skipped: channel-health %s", b.Name, reason)
+			continue
+		}
+		probeIdx = append(probeIdx, i)
+		probeBs = append(probeBs, b)
+	}
 	var wg sync.WaitGroup
-	for i := range bs {
-		i := i
+	for j := range probeBs {
+		j := j
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			h, ok := r.healthy(ctx, bs[i])
-			out[i] = probeResult{h: h, ok: ok}
+			h, ok := r.healthy(ctx, probeBs[j])
+			out[probeIdx[j]] = probeResult{h: h, ok: ok}
 		}()
 	}
 	wg.Wait()

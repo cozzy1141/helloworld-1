@@ -41,7 +41,11 @@ import (
 // 因此不需要证书钉扎，也不需要任何启停/唤醒命令。
 type Backend struct {
 	Name string `json:"name"`
-	URL  string `json:"url"` // relay 后端地址，如 http://127.0.0.1:19001；本地后端留空
+	// ChannelID optionally binds this execution backend to a channel-health
+	// channel id. The router then consumes that channel's read-only breaker
+	// state; it never probes or writes it. Empty means unmapped.
+	ChannelID string `json:"channel_id,omitempty"`
+	URL       string `json:"url"` // relay 后端地址，如 http://127.0.0.1:19001；本地后端留空
 	// FallbackURL 是主 URL 连不上时的直连回退（热轮转：url 指向 colab_proxy
 	// :19000 时，这里填直连 relay 的 http://127.0.0.1:19002）。只在 TCP
 	// 拨号失败时试一次；留空表示没有回退。
