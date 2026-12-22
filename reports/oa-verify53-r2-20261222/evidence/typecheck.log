@@ -1,0 +1,4 @@
+
+> workspace@1.0.0 typecheck:app
+> tsc -p tsconfig.app.json
+

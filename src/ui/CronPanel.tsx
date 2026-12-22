@@ -43,6 +43,7 @@ export function CronPanel(props: CronPanelProps): React.JSX.Element {
   const [cron, setCron] = useState("*/15 * * * *");
   const [brief, setBrief] = useState("");
   const [titleInput, setTitleInput] = useState("");
+  const [createError, setCreateError] = useState<string | null>(null);
 
   useEffect(() => {
     ticker?.start();
@@ -81,16 +82,20 @@ export function CronPanel(props: CronPanelProps): React.JSX.Element {
           onSubmit={(event) => {
             event.preventDefault();
             if (!brief.trim()) return;
-            void Promise.resolve(
-              onCreate({
-                cron,
-                brief,
-                ...(titleInput.trim() ? { title: titleInput.trim() } : {}),
-              }),
-            ).then(() => {
-              setBrief("");
-              setTitleInput("");
-            });
+            setCreateError(null);
+            void (async () => {
+              try {
+                await onCreate({
+                  cron,
+                  brief,
+                  ...(titleInput.trim() ? { title: titleInput.trim() } : {}),
+                });
+                setBrief("");
+                setTitleInput("");
+              } catch (error) {
+                setCreateError(error instanceof Error ? error.message : String(error));
+              }
+            })();
           }}
           style={{
             display: "grid",
@@ -122,6 +127,23 @@ export function CronPanel(props: CronPanelProps): React.JSX.Element {
           />
           <button type="submit">添加</button>
         </form>
+      ) : null}
+
+      {createError ? (
+        <p
+          role="alert"
+          data-testid="cron-create-error"
+          style={{
+            margin: "0 0 10px",
+            padding: "6px 10px",
+            border: "1px solid var(--oa-danger-border,#d8a3a3)",
+            background: "var(--oa-danger-bg,#f8eaea)",
+            color: "var(--oa-danger,#8a2f2f)",
+            borderRadius: 6,
+          }}
+        >
+          {createError}
+        </p>
       ) : null}
 
       {views.length === 0 ? (

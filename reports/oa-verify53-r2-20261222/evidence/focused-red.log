@@ -1,0 +1,32 @@
+TAP version 13
+# Subtest: VERIFY53 cron create failure renders an alert, keeps the draft, and emits no unhandled rejection
+not ok 1 - VERIFY53 cron create failure renders an alert, keeps the draft, and emits no unhandled rejection
+  ---
+  duration_ms: 419.848589
+  type: 'test'
+  location: '/tmp/oa-verify53r2-aa7835e8/focused-red/tests/oa_verify53_cron_create_error_20261222.test.js:59:1'
+  failureType: 'unhandledRejection'
+  error: 'cron 表达式需要 5 个字段（分 时 日 月 周），收到 3 个: not a cron'
+  code: 'ECRON'
+  name: 'CronExpressionError'
+  stack: |-
+    parseCron (file:///tmp/oa-verify53r2-aa7835e8/focused-red/src/cron/schedules.js:156:15)
+    CronStore.create (file:///tmp/oa-verify53r2-aa7835e8/focused-red/src/cron/schedules.js:549:24)
+    onCreate (file:///tmp/oa-verify53r2-aa7835e8/focused-red/tests/oa_verify53_cron_create_error_20261222.test.js:79:33)
+    onSubmit (file:///tmp/oa-verify53r2-aa7835e8/focused-red/src/ui/CronPanel.js:41:42)
+    executeDispatch (/work/oa-verify53r2-aa7835e8/repo/node_modules/react-dom/cjs/react-dom-client.development.js:20804:9)
+    runWithFiberInDEV (/work/oa-verify53r2-aa7835e8/repo/node_modules/react-dom/cjs/react-dom-client.development.js:1045:30)
+    processDispatchQueue (/work/oa-verify53r2-aa7835e8/repo/node_modules/react-dom/cjs/react-dom-client.development.js:20854:19)
+    /work/oa-verify53r2-aa7835e8/repo/node_modules/react-dom/cjs/react-dom-client.development.js:21423:9
+    batchedUpdates$1 (/work/oa-verify53r2-aa7835e8/repo/node_modules/react-dom/cjs/react-dom-client.development.js:3437:40)
+    dispatchEventForPluginEventSystem (/work/oa-verify53r2-aa7835e8/repo/node_modules/react-dom/cjs/react-dom-client.development.js:21008:7)
+  ...
+1..1
+# tests 1
+# suites 0
+# pass 0
+# fail 1
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 1473.375486
