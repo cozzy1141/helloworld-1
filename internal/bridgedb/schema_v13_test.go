@@ -18,24 +18,49 @@ import (
 func TestSchemaV13FreshAndV12Upgrade(t *testing.T) {
 	ctx := context.Background()
 
-	if laneEventsSchemaVersion != 13 {
-		t.Fatalf("laneEventsSchemaVersion=%d want 13 (next free after beta v12)", laneEventsSchemaVersion)
+	if err := validateMigrations(migrations); err != nil {
+		t.Fatalf("migration registry invalid: %v", err)
 	}
-	if pipelineTablesSchemaVersion != 14 || trainChangesSchemaVersion != 15 {
-		t.Fatalf("pipelineTablesSchemaVersion=%d trainChangesSchemaVersion=%d want 14/15", pipelineTablesSchemaVersion, trainChangesSchemaVersion)
+	derived := schemaCompatVersions(migrations)
+	if CurrentSchemaVersion != schemaHighWater(migrations) {
+		t.Fatalf("CurrentSchemaVersion=%d want derived registry high-water=%d", CurrentSchemaVersion, schemaHighWater(migrations))
 	}
-	if CurrentSchemaVersion != branchEventsSchemaVersion || branchEventsSchemaVersion != 16 {
-		t.Fatalf("CurrentSchemaVersion=%d branchEventsSchemaVersion=%d want 16", CurrentSchemaVersion, branchEventsSchemaVersion)
+	legacyHigh := legacyHighWater(migrations)
+	seenVersion := map[int]string{}
+	for _, m := range orderedMigrations(migrations) {
+		version := derived[m.Identity()]
+		if prev, dup := seenVersion[version]; dup {
+			t.Fatalf("derived compatibility version %d shared by %s and %s", version, prev, m.Identity())
+		}
+		seenVersion[version] = m.Identity()
+		if m.ID != "" {
+			if version <= legacyHigh {
+				t.Fatalf("timestamp migration %s derived version %d not above legacy high-water %d", m.ID, version, legacyHigh)
+			}
+			if v, ok := SchemaVersionForMigration(m.ID); !ok || v != version {
+				t.Fatalf("SchemaVersionForMigration(%s)=%d ok=%v want %d", m.ID, v, ok, version)
+			}
+		}
 	}
-	seen := map[int]bool{}
+	manifest := SchemaManifestSnapshot()
+	if manifest.CurrentVersion != CurrentSchemaVersion || manifest.LegacyHighWater != legacyHigh || len(manifest.Migrations) != len(migrations) {
+		t.Fatalf("manifest=%+v current=%d migrations=%d", manifest, CurrentSchemaVersion, len(migrations))
+	}
+	v12 := -1
+	v13 := -1
 	for _, m := range migrations {
-		if m.Version == 0 {
+		if m.ID != "" {
 			continue
 		}
-		if seen[m.Version] {
-			t.Fatalf("duplicate migration version %d", m.Version)
+		switch m.Name {
+		case "dynconc_shadow_controller":
+			v12 = m.Version
+		case "lane_events":
+			v13 = m.Version
 		}
-		seen[m.Version] = true
+	}
+	if v12 <= 0 || v13 <= v12 || v13 != laneEventsSchemaVersion {
+		t.Fatalf("frozen legacy versions v12=%d v13=%d laneEventsSchemaVersion=%d", v12, v13, laneEventsSchemaVersion)
 	}
 
 	// Fresh DB: all migrations apply, ending at the current compatibility
@@ -54,7 +79,7 @@ func TestSchemaV13FreshAndV12Upgrade(t *testing.T) {
 		t.Fatalf("fresh max version=%d err=%v want %d", maxVersion, err, CurrentSchemaVersion)
 	}
 	var v13Name, v13Checksum string
-	if err := fresh.db.QueryRow(`SELECT name,checksum FROM schema_migrations WHERE version=13`).Scan(&v13Name, &v13Checksum); err != nil || v13Name != "lane_events" || v13Checksum != fmt.Sprintf("%x", sha256.Sum256([]byte(schemaV13))) {
+	if err := fresh.db.QueryRow(`SELECT name,checksum FROM schema_migrations WHERE version=?`, v13).Scan(&v13Name, &v13Checksum); err != nil || v13Name != "lane_events" || v13Checksum != fmt.Sprintf("%x", sha256.Sum256([]byte(schemaV13))) {
 		t.Fatalf("fresh v13 ledger name=%q checksum=%q err=%v", v13Name, v13Checksum, err)
 	}
 	if err := fresh.db.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&applied); err != nil || applied != len(migrations) {
@@ -75,7 +100,7 @@ func TestSchemaV13FreshAndV12Upgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, m := range migrations {
-		if m.Version == 0 || m.Version > 12 {
+		if m.Version == 0 || m.Version > v12 {
 			continue
 		}
 		sum := fmt.Sprintf("%x", sha256.Sum256([]byte(m.SQL)))
@@ -92,8 +117,8 @@ func TestSchemaV13FreshAndV12Upgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	var version int
-	if err := db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 12 {
-		t.Fatalf("v12 fixture version=%d err=%v", version, err)
+	if err := db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != v12 {
+		t.Fatalf("v12 fixture version=%d err=%v want %d", version, err, v12)
 	}
 	var n int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='lane_events'`).Scan(&n); err != nil || n != 0 {
@@ -114,7 +139,7 @@ func TestSchemaV13FreshAndV12Upgrade(t *testing.T) {
 		t.Fatalf("upgraded max version=%d err=%v want %d", version, err, CurrentSchemaVersion)
 	}
 	var name, checksum string
-	if err := up.db.QueryRow(`SELECT name,checksum FROM schema_migrations WHERE version=13`).Scan(&name, &checksum); err != nil {
+	if err := up.db.QueryRow(`SELECT name,checksum FROM schema_migrations WHERE version=?`, v13).Scan(&name, &checksum); err != nil {
 		t.Fatal(err)
 	}
 	wantSum := fmt.Sprintf("%x", sha256.Sum256([]byte(schemaV13)))
