@@ -35,7 +35,7 @@ invented). `PIPELINE_ENABLED` is also a kill-switch row below.
 | PIPELINE_ENABLED | unset (pipeline_enabled=true, auto_claim still false) | deploy/deploy_agent.py:318-333, deploy/systemd/bridge-deploy-agent.service:12 | 0/false/no/off stops auto claim/deploy; manual trigger stays; truthy enables auto claim |
 | BRIDGE_DEPLOY_AGENT_AUTO_CLAIM | unset/false | deploy/deploy_agent.py:330-333, deploy/systemd/bridge-deploy-agent.service:13 | second explicit truthy gate for auto claim |
 | BRIDGE_DEPLOY_AGENT_ESCAPE_HATCH | unset/false | deploy/deploy_agent.py:301, deploy/deploy_agent.py:1390, deploy/systemd/deploy-agent.env.example:11 | audited bypass of pre-deploy gates; never replaces kill switch |
-| BRIDGE_DB | /home/collin/.local/share/bridge/bridge.db | deploy/deploy_agent.py:2265, deploy/systemd/bridge-deploy-agent.service:14, internal/credbroker/trainresolve.go:44 | bridge.db single writer; broker reads trains read-only |
+| BRIDGE_DB | /home/collin/.local/share/bridge/bridge.db | deploy/deploy_agent.py:2265, deploy/systemd/bridge-deploy-agent.service:14, internal/credbroker/trainresolve.go:43 | bridge.db single writer; broker reads trains read-only |
 | BRIDGE_STATE_DIR | /home/collin/.local/state/bridge/deploy-agent | deploy/deploy_agent.py:2266, deploy/systemd/bridge-deploy-agent.service:15 | agent run/spec state |
 | BRIDGE_CONTROL_ENV_FILE | <repo>/deploy/docker/control.env | deploy/deploy_agent.py:2270, deploy/systemd/bridge-deploy-agent.service:16 | host 0600 control.env for image/env resolution and cred window |
 | BRIDGE_CONTROL_IMAGE | bridge-control:local (compose) | deploy/deploy_agent.py:544, deploy/docker/compose.control.yml:57, deploy/deploy-bridge.py:343 | deploy script sets <repo>:tag; compose reads env file interpolation |

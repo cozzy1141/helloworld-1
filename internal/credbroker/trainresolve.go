@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 
 	_ "modernc.org/sqlite"
@@ -43,7 +44,12 @@ func DefaultTrainLookup(getenv func(string) string) TrainLookup {
 		if dbPath == "" {
 			return TrainRecord{}, fmt.Errorf("trains table lookup unavailable: BRIDGE_DB is unset")
 		}
-		db, err := sql.Open("sqlite", dbPath)
+		if _, err := os.Stat(dbPath); err != nil {
+			return TrainRecord{}, fmt.Errorf("trains table lookup unavailable: BRIDGE_DB missing: %w", err)
+		}
+		// Open the shared bridge.db strictly read-only: the broker is a reader
+		// of the pipeline trains table and must never create or write the DB.
+		db, err := sql.Open("sqlite", "file:"+dbPath+"?mode=ro")
 		if err != nil {
 			return TrainRecord{}, fmt.Errorf("trains table open failed: %w", err)
 		}
