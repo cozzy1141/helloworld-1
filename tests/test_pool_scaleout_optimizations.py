@@ -343,11 +343,67 @@ class LostPoolBackfillTest(ControllerFixture):
             [
                 view(lease_row("L1", "a", "colab-a")),
                 view(lease_row("L2", "b", "colab-b", role=rot.ROLE_POOL, status=rot.LOST)),
-                view(lease_row("L3", "c", "colab-c", role=rot.ROLE_POOL, status=rot.STARTING)),
+                # 刚起的替换：bringup_grace_s 内算“还在路上”，必须等它。
+                view(lease_row(
+                    "L3", "c", "colab-c", role=rot.ROLE_POOL, status=rot.STARTING,
+                    created=NOW - 10,
+                )),
             ],
             backend_load=None,
         )
         self.assertEqual(plan.actions, [])
+
+    def test_stalled_starting_does_not_block_backfill(self):
+        # STARTING 超过 bringup_grace_s 仍未 READY = 卡住，不是“还在路上”。
+        # 若仍按“任意 STARTING 就不补”，失联池成员会永远等一条起不来的租约，
+        # 台数变薄后补位闭环断掉。并行额度由 max_parallel_bringups 兜住。
+        plan = rot.plan(
+            NOW,
+            pool_cfg(),
+            [acc(slug, f"colab-{slug}") for slug in "abcdef"],
+            [
+                view(lease_row("L1", "a", "colab-a")),
+                view(lease_row("L2", "b", "colab-b", role=rot.ROLE_WARM)),
+                view(lease_row("L3", "c", "colab-c", role=rot.ROLE_POOL)),
+                view(lease_row("L4", "d", "colab-d", role=rot.ROLE_POOL)),
+                view(lease_row(
+                    "L5", "e", "colab-e", role=rot.ROLE_POOL, status=rot.LOST,
+                    finished=NOW - 10,
+                )),
+                view(lease_row(
+                    "L6", "e", "colab-e", role=rot.ROLE_POOL, status=rot.STARTING,
+                    created=NOW - 600,
+                )),
+            ],
+            backend_load=None,
+        )
+        self.assertEqual(plan.reason, "pool replace lost")
+        creates = [a for a in plan.actions if isinstance(a, rot.CreateLease)]
+        self.assertEqual([(c.account, c.role) for c in creates], [("f", rot.ROLE_POOL)])
+
+    def test_stalled_starting_respects_parallel_limit(self):
+        # 卡住也受 max_parallel_bringups 约束：额度已满时不再叠加 bring-up。
+        plan = rot.plan(
+            NOW,
+            pool_cfg(max_parallel_bringups=1),
+            [acc(slug, f"colab-{slug}") for slug in "abcdef"],
+            [
+                view(lease_row("L1", "a", "colab-a")),
+                view(lease_row("L2", "b", "colab-b", role=rot.ROLE_WARM)),
+                view(lease_row("L3", "c", "colab-c", role=rot.ROLE_POOL)),
+                view(lease_row("L4", "d", "colab-d", role=rot.ROLE_POOL)),
+                view(lease_row(
+                    "L5", "e", "colab-e", role=rot.ROLE_POOL, status=rot.LOST,
+                    finished=NOW - 10,
+                )),
+                view(lease_row(
+                    "L6", "e", "colab-e", role=rot.ROLE_POOL, status=rot.STARTING,
+                    created=NOW - 600,
+                )),
+            ],
+            backend_load=None,
+        )
+        self.assertEqual([a for a in plan.actions if isinstance(a, rot.CreateLease)], [])
 
     def test_controller_replaces_lost_pool_target_immediately(self):
         self.write_config(scale_out_ticks=3)
