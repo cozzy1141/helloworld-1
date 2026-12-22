@@ -99,7 +99,51 @@ type gitRoute struct {
 	rawQuery  string
 }
 
+// countingReadCloser and countingResponseWriter are the single measurement
+// point for git traffic: every fetch/push HTTP exchange passes through
+// ServeHTTP, so request-body and response-body bytes are counted there
+// regardless of endpoint or upstream path.
+type countingReadCloser struct {
+	io.ReadCloser
+	n int64
+}
+
+func (c *countingReadCloser) Read(p []byte) (int, error) {
+	n, err := c.ReadCloser.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+type countingResponseWriter struct {
+	http.ResponseWriter
+	n      int64
+	status int
+}
+
+func (w *countingResponseWriter) WriteHeader(code int) {
+	if w.status == 0 {
+		w.status = code
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *countingResponseWriter) Write(p []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	n, err := w.ResponseWriter.Write(p)
+	w.n += int64(n)
+	return n, err
+}
+
 func (g *GitRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	cw := &countingResponseWriter{ResponseWriter: w}
+	var cr *countingReadCloser
+	if r.Body != nil {
+		cr = &countingReadCloser{ReadCloser: r.Body}
+		r.Body = cr
+	}
+	w = cw
 	rt, d := g.route(r)
 	if d != nil {
 		g.deny(w, nil, d, r)
@@ -120,6 +164,27 @@ func (g *GitRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.deny(w, cap, d, r)
 		return
 	}
+	// One post-transfer row per authorized exchange carries the byte
+	// baseline. The pre-transfer allow row above stays fail-closed and
+	// byte-free; aggregation is scoped to Event=traffic.git.
+	defer func() {
+		ev := eventFor(cap)
+		ev.Event = "traffic.git"
+		ev.Entry = rt.entryName
+		ev.Op = rt.op
+		ev.Repo = rt.repo
+		ev.Decision = "allow"
+		ev.Result = "ok"
+		if cw.status >= 400 {
+			ev.Result = "error"
+		}
+		ev.Detail = fmt.Sprintf("repo=%s endpoint=%s status=%d", rt.repo, rt.tail, cw.status)
+		if cr != nil {
+			ev.BytesIn = cr.n
+		}
+		ev.BytesOut = cw.n
+		_ = g.audit.Write(ev)
+	}()
 
 	switch {
 	case rt.op == OpPush && rt.tail == "info/refs":

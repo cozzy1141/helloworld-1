@@ -3,8 +3,11 @@ package credevents
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -466,5 +469,51 @@ func TestOpenNewerCredSchemaDegradesReadOnly(t *testing.T) {
 	}
 	if err := ro.UpsertCapability(context.Background(), CapabilityRecord{ID: "aaaaaaaaaaaa"}); !errors.Is(err, ErrDegraded) {
 		t.Fatalf("capability write in degraded mode err = %v", err)
+	}
+}
+
+// TestOpenUpgradesV3SchemaWithBytesColumns covers the real deployment shape:
+// an existing v3 bridge.db gains the additive v4 byte columns without losing
+// old rows (old events read back as zero bytes).
+func TestOpenUpgradesV3SchemaWithBytesColumns(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bridge.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(credMigrationsSQL); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range migrations[:3] {
+		if _, err := db.Exec(m.SQL); err != nil {
+			t.Fatalf("apply v%d: %v", m.Version, err)
+		}
+		sum := fmt.Sprintf("%x", sha256.Sum256([]byte(m.SQL)))
+		if _, err := db.Exec(`INSERT INTO cred_schema_migrations(version,name,checksum,applied_at,applied_by) VALUES(?,?,?,?,?)`,
+			m.Version, m.Name, sum, 1, "test"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Exec(`INSERT INTO cred_events(event_id,ts,event,repo,lane_id) VALUES('old-event',1,'use.git','a/b','lane-old')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := Open(context.Background(), Options{Path: path})
+	if err != nil {
+		t.Fatalf("upgrade v3 -> v4: %v", err)
+	}
+	defer st.Close()
+	old, err := st.QueryEvents(context.Background(), EventQuery{Repo: "a/b"})
+	if err != nil || len(old) != 1 {
+		t.Fatalf("old row after upgrade = %+v err=%v", old, err)
+	}
+	if old[0].BytesIn != 0 || old[0].BytesOut != 0 {
+		t.Fatalf("old row bytes = %+v, want zero", old[0])
+	}
+	if _, err := st.AppendEvent(context.Background(), Event{Event: "traffic.git", Repo: "a/b", BytesIn: 5, BytesOut: 9}); err != nil {
+		t.Fatalf("append after upgrade: %v", err)
 	}
 }

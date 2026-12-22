@@ -72,7 +72,7 @@ func brokerEventToEvent(ev credbroker.Event) Event {
 		Ref: ev.Ref, Op: ev.Op, Scope: ev.Scope, GrantType: ev.GrantType,
 		TargetRef: ev.TargetRef, Decision: ev.Decision, Code: ev.Code,
 		Reason: ev.Code, Result: ev.Result, Detail: ev.Detail,
-		MetadataJSON: "{}",
+		MetadataJSON: "{}", BytesIn: ev.BytesIn, BytesOut: ev.BytesOut,
 	}
 	if ev.TS != "" {
 		if t, err := time.Parse(time.RFC3339Nano, ev.TS); err == nil {
