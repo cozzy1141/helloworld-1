@@ -26,10 +26,14 @@ LANE_ID="lane-pipeline-realrows-20261222"
 COMMIT="0123456789abcdef0123456789abcdef01234567"
 mkdir -p "$TRANSCRIPTS" "$INBOX/$LANE_ID" "$HOME_DIR"
 DISPATCH_LEDGER="$WORK/dispatches.jsonl"
+NOW_MS="$(date +%s%3N)"
 cat >"$DISPATCH_LEDGER" <<JSONL
-{"dispatch_id":"disp-pipeline-realrows-20261222","execution_ref":"exec-pipeline-realrows-1","seq":1,"ts_ms":1766361600000,"kind":"started","agent":"pi","lane_id":"$LANE_ID","external_id":"ext-pipeline-realrows-20261222"}
+{"dispatch_id":"disp-pipeline-realrows-20261222","execution_ref":"exec-pipeline-realrows-1","seq":1,"ts_ms":$NOW_MS,"kind":"started","agent":"pi","lane_id":"$LANE_ID","external_id":"ext-pipeline-realrows-20261222"}
 JSONL
-cat >"$INBOX/$LANE_ID/0001-done-20261222T000000Z.json" <<JSON
+cat >"$INBOX/$LANE_ID/0001-milestone-20261222T000000Z.json" <<JSON
+{"event_id":"evt-pipeline-realrows-0","external_id":"ext-pipeline-realrows-20261222","summary":"pipeline smoke started","branch":"fix/pipeline-smoke-20261222","commit":"$COMMIT","marker":"PIPELINE-SMOKE-DONE","model":"pi"}
+JSON
+cat >"$INBOX/$LANE_ID/0002-done-20261222T000001Z.json" <<JSON
 {"event_id":"evt-pipeline-realrows-1","external_id":"ext-pipeline-realrows-20261222","summary":"pipeline tables real rows smoke","branch":"fix/pipeline-smoke-20261222","commit":"$COMMIT","marker":"PIPELINE-SMOKE-DONE","model":"pi"}
 JSON
 
@@ -118,8 +122,7 @@ PY
 
 run_owner_round round2 env
 
-python3 - "$DB" "$WORK/round1_state.json" <<'PY'
-import json
+python3 - "$DB" <<'PY'
 import sqlite3
 import sys
 
@@ -129,14 +132,60 @@ tables = ["lanes", "changes", "trains", "pipeline_events"]
 counts = {t: con.execute("SELECT COUNT(*) FROM %s" % t).fetchone()[0] for t in tables}
 for t in tables:
     print("round2_count_%s=%d" % (t, counts[t]))
-if counts["lanes"] != 1 or counts["changes"] != 1 or counts["trains"] != 1 or counts["pipeline_events"] != 2:
-    sys.exit("FAIL: round2 duplicated rows/history: %r" % counts)
+# The first tick after lane_queue/lane_bindings appear mirrors the queue
+# ticket metadata back into lanes; one change_updated/train_updated pair is
+# expected here. Row cardinality must never grow.
+if counts["lanes"] != 1 or counts["changes"] != 1 or counts["trains"] != 1 or counts["pipeline_events"] not in (2, 4):
+    sys.exit("FAIL: round2 row cardinality invalid: %r" % counts)
 c = con.execute("SELECT change_id,created_at_ms,updated_at_ms FROM changes").fetchone()
 ev = con.execute("SELECT event_id,event_key,created_at_ms FROM pipeline_events ORDER BY event_id").fetchall()
 print("round2_changes_meta=%r" % (c,))
 print("round2_events_meta=%r" % (ev,))
-if len(ev) != 2 or ev[0][0] == ev[1][0]:
-    sys.exit("FAIL: pipeline_events ids invalid: %r" % (ev,))
+if counts["pipeline_events"] == 4:
+    kinds = [r[0] for r in con.execute("SELECT kind FROM pipeline_events ORDER BY event_id").fetchall()]
+    if kinds != ["change_observed", "train_observed", "change_updated", "train_updated"]:
+        sys.exit("FAIL: unexpected round2 event kinds: %r" % (kinds,))
+PY
+
+run_owner_round round3 env
+
+python3 - "$DB" <<'PY'
+import sqlite3
+import sys
+
+db = sys.argv[1]
+con = sqlite3.connect("file:%s?mode=ro" % db, uri=True)
+tables = ["lanes", "changes", "trains", "pipeline_events"]
+counts3 = {t: con.execute("SELECT COUNT(*) FROM %s" % t).fetchone()[0] for t in tables}
+for t in tables:
+    print("round3_count_%s=%d" % (t, counts3[t]))
+if counts3["lanes"] != 1 or counts3["changes"] != 1 or counts3["trains"] != 1 or counts3["pipeline_events"] not in (2, 4):
+    sys.exit("FAIL: round3 duplicated rows/history: %r" % counts3)
+ev = con.execute("SELECT event_id,event_key,created_at_ms FROM pipeline_events ORDER BY event_id").fetchall()
+print("round3_events_meta=%r" % (ev,))
+keys = [r[1] for r in ev]
+if len(keys) != len(set(keys)):
+    sys.exit("FAIL: duplicate pipeline event keys: %r" % (keys,))
+PY
+
+run_owner_round round4 env
+
+python3 - "$DB" <<'PY'
+import sqlite3
+import sys
+
+db = sys.argv[1]
+con = sqlite3.connect("file:%s?mode=ro" % db, uri=True)
+tables = ["lanes", "changes", "trains", "pipeline_events"]
+counts4 = {t: con.execute("SELECT COUNT(*) FROM %s" % t).fetchone()[0] for t in tables}
+for t in tables:
+    print("round4_count_%s=%d" % (t, counts4[t]))
+ev = con.execute("SELECT event_id,event_key,created_at_ms FROM pipeline_events ORDER BY event_id").fetchall()
+if counts4["lanes"] != 1 or counts4["changes"] != 1 or counts4["trains"] != 1 or counts4["pipeline_events"] not in (2, 4):
+    sys.exit("FAIL: round4 duplicated rows/history: %r" % counts4)
+if len(ev) != counts4["pipeline_events"] or len({r[1] for r in ev}) != len(ev):
+    sys.exit("FAIL: round4 invalid pipeline event history: %r" % (ev,))
+print("round4_rows_pipeline_events=%r" % (ev,))
 PY
 
 # Reader + same-batch reconciliation interface through the real binary/healthcheck.
@@ -175,7 +224,7 @@ ESC_TRANSCRIPTS="$WORK/escape/transcripts"
 ESC_INBOX="$WORK/escape/inbox"
 ESC_LOGS="$WORK/escape/logs"
 mkdir -p "$ESC_TRANSCRIPTS" "$ESC_INBOX/$LANE_ID" "$ESC_LOGS" "$WORK/escape/home"
-cp "$INBOX/$LANE_ID/0001-done-20261222T000000Z.json" "$ESC_INBOX/$LANE_ID/"
+cp "$INBOX/$LANE_ID/"*.json "$ESC_INBOX/$LANE_ID/"
 [ ! -e "$ESC_DB" ] || { echo "FAIL: escape db must start absent" >&2; exit 1; }
 set +e
 HOME="$WORK/escape/home" \
