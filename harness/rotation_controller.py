@@ -2625,6 +2625,38 @@ class RotationController:
                     pass
         return consumed
 
+    def _note_create_failure(self, account: str, now: float, reason: str) -> None:
+        """``manager.create`` 抛错时当场记 bring-up 退避（没有租约行可计数）。
+
+        与 ``_update_bringup_backoff`` 共用同一套 ``_backoff`` 与
+        ``BACKOFF_SCHEDULE_S``；READY 租约出现时由后者照常清零。
+        """
+        slug = str(account or "")
+        if not slug:
+            return
+        prev = self._backoff.get(slug) or {}
+        failures = int(prev.get("failures") or 0) + 1
+        delay = BACKOFF_SCHEDULE_S[min(failures, len(BACKOFF_SCHEDULE_S)) - 1]
+        self._backoff[slug] = {
+            "failures": failures,
+            "until": float(now) + delay,
+            "last_lease": "",
+        }
+        logger.warning(
+            "rotation create failed backoff account=%s failures=%s delay_s=%s reason=%s",
+            slug,
+            failures,
+            delay,
+            reason,
+        )
+        self._record_alert(
+            "bringup_create_failed",
+            f"账号 {slug} 创建租约失败（{reason}），bring-up 退避 {int(delay)}s",
+            account=slug,
+            failures=failures,
+            backoff_s=delay,
+        )
+
     def _clear_account_cooldown(self, slug: str, now: float) -> bool:
         """READY 是账号可用的实证：清掉调度器持久化的旧账号冷却/连续失败。
 
@@ -3850,11 +3882,14 @@ class RotationController:
     ) -> set[str]:
         """可服务租约里“不可达”的后端名集合（与 weight_inputs 同源）。
 
-        判据两条，任一命中即不可达：
+        判据三条，任一命中即不可达：
 
         1. 健康/负载快照显式标了 ``unreachable``（``_dynamic_weight`` 写
            ``weight_inputs.unreachable`` 的同一个信号，pool 打开时每 tick 都有）；
-        2. 探活提供方（生产= ``make_reachability_provider()``）拨 ``/v1/health``
+        2. relay agents 证据明确没有该 backend 的执行端（``connected=False``）：
+           租约 ACTIVE、端口也可拨通，但 relay 没注册执行端时它并不服务，
+           水位必须按实际可服务台数采样，否则池子永远“满”而不补台；
+        3. 探活提供方（生产= ``make_reachability_provider()``）拨 ``/v1/health``
            失败：端口不监听（ECONNREFUSED）或没有执行端注册。
 
         只看 ``status=active`` 的 active/warm/pool 租约；其他状态本来就不计
@@ -3875,6 +3910,10 @@ class RotationController:
             if isinstance(entry, dict) and (
                 entry.get("unreachable") is True or entry.get("source") == "proxy"
             ):
+                out.add(name)
+                continue
+            evidence = (self._target_evidence or {}).get(name)
+            if isinstance(evidence, dict) and evidence.get("connected") is False:
                 out.add(name)
                 continue
             upstream = self.proxy_upstreams().get(name)
@@ -5152,7 +5191,15 @@ class RotationController:
                 return None
             if not self._ensure_policy_before_create(account, backend):
                 return None
-            rec = mgr.create(account, name=backend, role=action.role, ttl_s=ttl_s)
+            try:
+                rec = mgr.create(account, name=backend, role=action.role, ttl_s=ttl_s)
+            except Exception as exc:
+                # 创建抛错时没有租约行，下一 tick 的 _update_bringup_backoff
+                # 看不到这次失败；当场接线退避，避免每 tick 重撞同一账号。
+                self._note_create_failure(
+                    account, now, f"{type(exc).__name__}: {exc}"
+                )
+                raise
             # 地区只能分配后读回；不因美国地区立即 unassign/重试（会烧预算），
             # 只记观察供后续选号降权；euw4/非美地区同理优先保留。
             self._observe_lease_region(rec, now)
