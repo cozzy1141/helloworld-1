@@ -99,6 +99,13 @@ func writeSnapshotFile(path string, data []byte) error {
 	return os.Chmod(path, 0o600)
 }
 
+func optPtr[T any](p *T) string {
+	if p == nil {
+		return "unknown"
+	}
+	return fmt.Sprint(*p)
+}
+
 func printSnapshotText(snap keepersnap.Snapshot) {
 	held := 0
 	for _, l := range snap.Locks {
@@ -112,6 +119,12 @@ func printSnapshotText(snap keepersnap.Snapshot) {
 	fmt.Printf("transcripts_bytes: %d\n", snap.Transcripts.Bytes)
 	fmt.Printf("transcripts_mtime: %d\n", snap.Transcripts.Mtime)
 	fmt.Printf("inbox_max_seq: %d\n", snap.Inbox.MaxSeq)
+	fmt.Printf("disk_alert: state=%s freshness=%s age_s=%s free_gib=%s unacked=%s\n",
+		snap.DiskAlert.State, snap.DiskAlert.Freshness,
+		optPtr(snap.DiskAlert.AgeS), optPtr(snap.DiskAlert.FreeGiB), optPtr(snap.DiskAlert.Unacked))
+	if snap.DiskAlert.Marker != "" {
+		fmt.Printf("disk_alert_marker: %s\n", snap.DiskAlert.Marker)
+	}
 	fmt.Printf("supply_status: %s\n", snap.Supply.Status)
 	for _, p := range snap.Supply.Pools {
 		agents := "-"
