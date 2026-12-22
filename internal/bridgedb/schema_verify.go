@@ -69,6 +69,18 @@ var requiredSchemaTables = []schemaTableRequirement{
 		Name:        "pipeline_events",
 		Columns:     []string{"event_id", "event_key", "change_id", "train_id", "lane_id", "kind", "from_state", "to_state", "source", "reason", "payload_json", "created_at_ms"},
 	},
+	{
+		Version:     trunkQueueGateSchemaVersion,
+		MigrationID: "20261222000000_trunk_queue_gate",
+		Name:        "gate_runs",
+		Columns:     []string{"run_id", "repo", "train_id", "candidate_parent_sha", "candidate_head_sha", "tree_hash", "runner", "verdict", "affected_json", "command", "duration_ms", "output_excerpt", "created_at_ms", "updated_at_ms", "metadata_json"},
+	},
+	{
+		Version:     trunkQueueGateSchemaVersion,
+		MigrationID: "20261222000000_trunk_queue_gate",
+		Name:        "branch_refs",
+		Columns:     []string{"repo", "ref", "head_sha", "tree_sha", "tested_tree_hash", "locked_train_id", "lock_acquired_at_ms", "created_at_ms", "updated_at_ms", "metadata_json"},
+	},
 }
 
 var requiredSchemaIndexes = []schemaIndexRequirement{
@@ -87,6 +99,11 @@ var requiredSchemaIndexes = []schemaIndexRequirement{
 	{Version: pipelineTablesSchemaVersion, MigrationID: "20261221214736_pipeline_tables", Name: "idx_pipeline_events_train"},
 	{Version: pipelineTablesSchemaVersion, MigrationID: "20261221214736_pipeline_tables", Name: "idx_pipeline_events_lane"},
 	{Version: pipelineTablesSchemaVersion, MigrationID: "20261221214736_pipeline_tables", Name: "idx_pipeline_events_kind_created"},
+	{Version: trunkQueueGateSchemaVersion, MigrationID: "20261222000000_trunk_queue_gate", Name: "idx_gate_runs_tree"},
+	{Version: trunkQueueGateSchemaVersion, MigrationID: "20261222000000_trunk_queue_gate", Name: "idx_gate_runs_train"},
+	{Version: trunkQueueGateSchemaVersion, MigrationID: "20261222000000_trunk_queue_gate", Name: "idx_gate_runs_verdict"},
+	{Version: trunkQueueGateSchemaVersion, MigrationID: "20261222000000_trunk_queue_gate", Name: "idx_branch_refs_lock"},
+	{Version: trunkQueueGateSchemaVersion, MigrationID: "20261222000000_trunk_queue_gate", Name: "idx_branch_refs_repo_updated"},
 }
 
 type schemaQueryer interface {

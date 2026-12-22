@@ -891,6 +891,11 @@ const laneEventsSchemaVersion = 13
 // apply so Health.SchemaVersion and BinarySchemaVersion agree on fresh DBs.
 const pipelineTablesSchemaVersion = 14
 
+// trunkQueueGateSchemaVersion is the compatibility high-water for the
+// timestamp migration 20261222000000_trunk_queue_gate (gate_runs/branch_refs).
+// These tables are additive after the pipeline projection tables.
+const trunkQueueGateSchemaVersion = 15
+
 // executorHeartbeatSchemaVersion adds the executor heartbeat state table.
 // Renumbered from V9 to V11 during the merge-fi batch: V9 is the supply
 // watermark ledger and V10 is scheduler phase-0 telemetry.
