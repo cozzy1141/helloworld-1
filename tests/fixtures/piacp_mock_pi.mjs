@@ -39,28 +39,44 @@ rl.on("line", (line) => {
     write(data === undefined ? base : { ...base, data });
   };
   switch (cmd.type) {
-    case "get_state":
+    case "get_state": {
       // pi-acp derives the session model/thinking config from get_state, so the mock
       // has to look like an authenticated pi with one provider and thinking levels.
+      const stateModel = scenario.stateModel || {};
+      const contextWindow = Number(stateModel.contextWindow ?? scenario.contextWindow) || 128000;
       reply({
         sessionId: "mock-session",
         sessionFile: null,
         isStreaming: false,
         messageCount: 0,
         thinkingLevel: "off",
-        model: { provider: "stub", id: "stub-model", name: "Stub Model" }
+        model: {
+          provider: String(stateModel.provider || "stub"),
+          id: String(stateModel.id || "stub-model"),
+          name: String(stateModel.name || "Stub Model"),
+          contextWindow
+        }
       });
       return;
+    }
     case "get_available_models":
       reply({ models: [{ provider: "stub", id: "stub-model", name: "Stub Model" }] });
       return;
     case "get_available_thinking_levels":
       reply({ levels: ["off", "low", "medium", "high"] });
       return;
-    case "get_session_stats":
-      // No contextUsage -> pi-acp emits no usage_update (see toUsageUpdate).
-      reply({});
+    case "get_session_stats": {
+      // Default keeps the legacy shape (no contextUsage) so unrelated scenarios
+      // stay unaffected; usage scenarios opt in via scenario.sessionStats.
+      const stats = scenario.sessionStats || {};
+      const delayMs = Math.max(0, Number(scenario.sessionStatsDelayMs) || 0);
+      if (delayMs > 0) {
+        timers.push(setTimeout(() => reply(stats), delayMs));
+      } else {
+        reply(stats);
+      }
       return;
+    }
     case "prompt": {
       const run = prompts[Math.min(promptCount, prompts.length - 1)];
       promptCount += 1;

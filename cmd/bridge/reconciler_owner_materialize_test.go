@@ -136,3 +136,97 @@ func TestReconcilerOwnerMaterializeEscapeSwitch(t *testing.T) {
 		t.Fatalf("escape switch BRIDGE_OWNER_MATERIALIZE=0 still materialized queue=%d bindings=%d", queueN, bindingsN)
 	}
 }
+
+func TestReconcilerOwnerMaterializesLaneQueueWithoutDispatchIDAndGrows(t *testing.T) {
+	bin := buildBridgeBinary(t)
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "state", "bridge.db")
+	if _, err := os.Stat(dbPath); !os.IsNotExist(err) {
+		t.Fatalf("fixture precondition: db must start absent, stat err=%v", err)
+	}
+	transcripts := filepath.Join(dir, "transcripts")
+	inbox := filepath.Join(dir, "inbox")
+	for _, d := range []string{transcripts, inbox} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeInboxStart := func(laneID string) {
+		t.Helper()
+		laneDir := filepath.Join(inbox, laneID)
+		if err := os.MkdirAll(laneDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		body := `{"event_id":"evt-` + laneID + `","external_id":"ext-` + laneID + `","summary":"start ` + laneID + `","branch":"fix/` + laneID + `","model":"pi"}` + "\n"
+		if err := os.WriteFile(filepath.Join(laneDir, "0001-start-20261222T000000Z.json"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeInboxStart("lane-inbox-a")
+	args := []string{
+		"reconciler-owner", "serve", "-once",
+		"-db", dbPath,
+		"-transcript-root", transcripts,
+		"-inbox-root", inbox,
+		"-dispatch-ledger", filepath.Join(dir, "missing-dispatches.jsonl"),
+		"-tasks", filepath.Join(dir, "missing-tasks.jsonl"),
+		"-codeg-db", filepath.Join(dir, "missing-codeg.db"),
+		"-legacy-db", filepath.Join(dir, "missing-lane-queue.db"),
+		"-plan", "",
+	}
+	countRows := func() (lanes, queueN, bindingsN int, rows []string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		db, err := bridgedb.Open(ctx, bridgedb.Options{Path: dbPath, ReadOnly: true, NoRegister: true})
+		if err != nil {
+			t.Fatalf("open db: %v", err)
+		}
+		defer db.Close()
+		for table, dst := range map[string]*int{"lanes": &lanes, "lane_queue": &queueN, "lane_bindings": &bindingsN} {
+			if err := db.SQL().QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table).Scan(dst); err != nil {
+				t.Fatalf("count %s: %v", table, err)
+			}
+		}
+		qrows, err := db.SQL().QueryContext(ctx,
+			`SELECT lane_id || ':' || dispatch_id || ':' || authority FROM lane_queue ORDER BY lane_id`)
+		if err != nil {
+			t.Fatalf("query lane_queue: %v", err)
+		}
+		defer qrows.Close()
+		for qrows.Next() {
+			var row string
+			if err := qrows.Scan(&row); err != nil {
+				t.Fatal(err)
+			}
+			rows = append(rows, row)
+		}
+		return
+	}
+
+	out, err := runBridge(t, bin, args...)
+	if err != nil {
+		t.Fatalf("owner round 1 failed: %v\n%s", err, out)
+	}
+	lanes, queueN, bindingsN, rows := countRows()
+	if lanes != 1 || queueN != 1 || bindingsN != 1 {
+		t.Fatalf("round 1 counts lanes=%d queue=%d bindings=%d rows=%v\n%s", lanes, queueN, bindingsN, rows, out)
+	}
+	if len(rows) != 1 || rows[0] != "lane-inbox-a:lane-snapshot:lane-inbox-a:legacy_mirror" {
+		t.Fatalf("round 1 unexpected queue rows=%v\n%s", rows, out)
+	}
+
+	writeInboxStart("lane-inbox-b")
+	out, err = runBridge(t, bin, args...)
+	if err != nil {
+		t.Fatalf("owner round 2 failed: %v\n%s", err, out)
+	}
+	lanes, queueN, bindingsN, rows = countRows()
+	if lanes != 2 || queueN != 2 || bindingsN != 2 {
+		t.Fatalf("round 2 counts lanes=%d queue=%d bindings=%d rows=%v\n%s", lanes, queueN, bindingsN, rows, out)
+	}
+	if len(rows) != 2 || rows[0] != "lane-inbox-a:lane-snapshot:lane-inbox-a:legacy_mirror" ||
+		rows[1] != "lane-inbox-b:lane-snapshot:lane-inbox-b:legacy_mirror" {
+		t.Fatalf("round 2 unexpected queue rows=%v\n%s", rows, out)
+	}
+}

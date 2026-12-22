@@ -184,13 +184,14 @@ RUN mkdir -p /opt/bridge/acp-bun /opt/bridge/pi-acp-pkg \
 # writes session stdio MCP servers to <cwd>/.pi/mcp.json with "exposure":
 # "direct" and spawns pi with --approve. Build context file is the source-level
 # path consumed here; sha256sum + marker greps fail the build on any drift.
-ARG PI_ACP_PATCHED_DIST_SHA256=63afc889e56889e5b3f7a2f39410e7a65e61f3578ddf90e68cde452106fc1a06
+ARG PI_ACP_PATCHED_DIST_SHA256=40ca1cefb779784808cb62314ff29455b9c562a508f96088a3eadf0e91bf26e9
 COPY deploy/docker/pi-acp-mcp-patched-dist.js /opt/bridge/pi-acp-pkg/dist/index.js
 RUN echo "${PI_ACP_PATCHED_DIST_SHA256}  /opt/bridge/pi-acp-pkg/dist/index.js" | sha256sum -c - \
     && grep -q "mcp.json" /opt/bridge/pi-acp-pkg/dist/index.js \
     && grep -q -- "--approve" /opt/bridge/pi-acp-pkg/dist/index.js \
     && grep -q "turnLength" /opt/bridge/pi-acp-pkg/dist/index.js \
     && grep -q "max_tokens" /opt/bridge/pi-acp-pkg/dist/index.js \
+    && grep -q "PI_ACP_USAGE_UPDATE_MODE" /opt/bridge/pi-acp-pkg/dist/index.js \
     && node --check /opt/bridge/pi-acp-pkg/dist/index.js \
     && chmod 0755 /opt/bridge/pi-acp-pkg/dist/index.js \
     && chmod -R a+rX /opt/bridge/pi-acp-pkg

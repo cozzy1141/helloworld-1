@@ -16,7 +16,7 @@ The control-plane snapshot writer is outside this repository:
 
 ## Policy
 
-- Default limits: max **6** snapshots, max age **24h**, max total **1 GiB**
+- Default limits: max **3** snapshots (2026-12-22 metric correction from 6; delete-one-add-one keeps the newest 3), max age **24h**, max total **1 GiB**
   (`BRIDGE_SESSION_BACKUPS_MAX_COUNT`,
   `BRIDGE_SESSION_BACKUPS_MAX_AGE_HOURS`,
   `BRIDGE_SESSION_BACKUPS_MAX_TOTAL_BYTES`; CLI overrides env).
@@ -61,8 +61,11 @@ The control-plane snapshot writer is outside this repository:
    `deploy/cron/bridge-session-backups-retention.cron` (offsets `:07,:37`)
    or systemd timer
    `deploy/systemd/bridge-session-backups-retention.{service,timer}`.
+   Retention is checked every 30 minutes (`:07,:37`); with the fixed count at 3
+   each new snapshot pushes out exactly one old snapshot, so delete-one-add-one
+   is exercised on the next cycle after the writer adds a backup.
 5. Verify after 1-2 cycles: `ls -1dt ~/.local/state/colab-lab/session-backups/*/ | wc -l`
-   is `<= 6` and newest + `latest` remain; tail log for one-line summaries
+   is `<= 3` (2026-12-22 metric correction from 6) and newest + `latest` remain; tail log for one-line summaries
    with `gate=open`.
 6. Optional writer-side follow-up in colab-lab (separate repo/lane):
    lower `COLAB_LAB_SESSION_BACKUP_KEEP` or call this tool directly from

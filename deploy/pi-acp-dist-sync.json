@@ -5,18 +5,19 @@
   "esbuild_version": "0.28.2",
   "dist": {
     "path": "deploy/docker/pi-acp-mcp-patched-dist.js",
-    "sha256": "63afc889e56889e5b3f7a2f39410e7a65e61f3578ddf90e68cde452106fc1a06",
+    "sha256": "40ca1cefb779784808cb62314ff29455b9c562a508f96088a3eadf0e91bf26e9",
     "markers": [
       "mcp.json",
       "--approve",
       "turnLength",
-      "max_tokens"
+      "max_tokens",
+      "PI_ACP_USAGE_UPDATE_MODE"
     ],
     "min_max_tokens": 4
   },
   "bundle": {
     "name": "pi-acp-pkg.cjs",
-    "sha256": "58ab67b0812c0a5e4e168844d7dfb0316ece837ec7a36bf33e4edc06b6068153",
+    "sha256": "3a8069500dafd01fe4cdb20291a92967adbe2052f116901b206ea5a0f75f239d",
     "sidecar": "pi-acp-pkg.cjs.sha256",
     "url": "https://raw.githubusercontent.com/stickland1101/bridge-artifacts/main/pi-acp-pkg.cjs"
   },

@@ -27,7 +27,7 @@ import (
 // bridgedb/mailbox APIs:
 //   - legacy lane-queue tickets (read-only compatibility source) -> lane_queue
 //   - dispatch ledger claims/terminal events -> lane_queue
-//   - lanes with dispatch_id but no queue row yet -> lane_queue snapshot
+//   - every reconciled lane with no queue row yet -> lane_queue snapshot
 //   - every reconciled lane -> lane_bindings (idempotent lease binding)
 func (l *Ledger) materializeQueueBindings(ctx context.Context, opts ReconcileOptions, lanes []Lane, rows []ReconcileRow) []string {
 	var errs []string
@@ -68,17 +68,32 @@ func (l *Ledger) materializeQueueBindings(ctx context.Context, opts ReconcileOpt
 		}
 	}
 
-	// Fallback for a rotated/missing dispatch ledger: a lane registered from
-	// tasks/codeg with a dispatch_id still gets a real queue snapshot row.
+	// Fallback for a rotated/missing dispatch ledger or for lanes registered
+	// from inbox/tasks/codeg without a dispatch_id: every reconciled lane gets a
+	// real queue snapshot row. Lanes without a dispatch identity use a stable,
+	// namespaced synthetic id so repeated ticks stay idempotent and never
+	// collide with real dispatch ids.
 	for _, lane := range lanes {
+		laneID := strings.TrimSpace(lane.LaneID)
+		if laneID == "" {
+			continue
+		}
 		d := strings.TrimSpace(lane.DispatchID)
 		if d == "" {
-			continue
+			d = laneSnapshotDispatchID(laneID)
 		}
 		if _, err := l.store.GetLaneTicket(ctx, d); err == nil {
 			continue
 		} else if !errors.Is(err, bridgedb.ErrNotFound) {
 			addErr("lookup queue %s: %v", d, err)
+			continue
+		}
+		exists, err := l.laneHasQueueRow(ctx, laneID)
+		if err != nil {
+			addErr("lookup lane queue %s: %v", laneID, err)
+			continue
+		}
+		if exists {
 			continue
 		}
 		ticketID := strings.TrimSpace(lane.TicketID)
@@ -89,7 +104,7 @@ func (l *Ledger) materializeQueueBindings(ctx context.Context, opts ReconcileOpt
 			"legacy": "lanes", "external_id": lane.ExternalID,
 		})
 		in := bridgedb.LaneTicket{
-			TicketID: ticketID, DispatchID: d, LaneID: lane.LaneID,
+			TicketID: ticketID, DispatchID: d, LaneID: laneID,
 			WorkingDir: lane.Folder, PayloadJSON: string(payload),
 			State: queueStateFromLane(lane.State), Backend: "",
 			MaxAttempts:  lanequeue.DefaultMaxAttempts,
@@ -99,7 +114,7 @@ func (l *Ledger) materializeQueueBindings(ctx context.Context, opts ReconcileOpt
 			FinishedAt:   firstPositive(lane.FinishedAt, lane.SettledAt),
 		}
 		if err := l.upsertMirrorTicket(ctx, in); err != nil {
-			addErr("lane queue snapshot %s: %v", lane.LaneID, err)
+			addErr("lane queue snapshot %s: %v", laneID, err)
 		}
 	}
 
@@ -140,6 +155,36 @@ func (l *Ledger) materializeQueueBindings(ctx context.Context, opts ReconcileOpt
 	}
 	return errs
 }
+
+// laneHasQueueRow reports whether lane_queue already has a row for the lane.
+// It prevents a second snapshot row when a lane later gains a real dispatch_id
+// or when a legacy/dispatch-ledger ticket already references the same lane.
+func (l *Ledger) laneHasQueueRow(ctx context.Context, laneID string) (bool, error) {
+	var n int
+	if err := l.store.SQL().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM lane_queue WHERE lane_id=?`, laneID).Scan(&n); err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+// laneSnapshotDispatchID returns a stable synthetic dispatch identity for a
+// lane that has never had a real dispatch_id. The prefix keeps it disjoint
+// from real dispatch ids.
+func laneSnapshotDispatchID(laneID string) string {
+	id := laneSnapshotDispatchPrefix + laneID
+	if len(id) <= 512 {
+		return id
+	}
+	sum := sha256.Sum256([]byte(laneID))
+	return laneSnapshotDispatchPrefix + hex.EncodeToString(sum[:24])
+}
+
+func isLaneSnapshotDispatchID(dispatchID string) bool {
+	return strings.HasPrefix(strings.TrimSpace(dispatchID), laneSnapshotDispatchPrefix)
+}
+
+const laneSnapshotDispatchPrefix = "lane-snapshot:"
 
 // upsertMirrorTicket writes a legacy-mirror snapshot without ever clobbering
 // native queue rows (EnqueueLane owns those). Existing mirror rows keep their
