@@ -233,6 +233,63 @@ func TestReadPreferredViewFallsBackForMixedAuthority(t *testing.T) {
 	}
 }
 
+func TestUnifiedViewHidesLaneSnapshotProjections(t *testing.T) {
+	ctx := context.Background()
+	now := int64(1700000000000)
+	seed := func(t *testing.T, rows ...bridgedb.LaneTicket) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "bridge.db")
+		db, err := bridgedb.Open(ctx, bridgedb.Options{Path: path, NoRegister: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range rows {
+			if _, err := db.UpsertLaneTicket(ctx, row); err != nil {
+				_ = db.Close()
+				t.Fatal(err)
+			}
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	snapshot := bridgedb.LaneTicket{
+		TicketID: "lane-snapshot:lane-a", DispatchID: "lane-snapshot:lane-a",
+		LaneID: "lane-a", State: "queued", EnqueuedAt: now - 1000, UpdatedAt: now - 1000,
+	}
+	real := bridgedb.LaneTicket{
+		TicketID: "real-ticket", DispatchID: "disp-real", LaneID: "lane-real",
+		State: "queued", EnqueuedAt: now, UpdatedAt: now,
+	}
+	path := seed(t, snapshot, real)
+	view, err := ReadUnifiedView(ctx, path, 10, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.Stats.Total != 1 || view.Stats.Queued != 1 || view.Stats.Depth != 1 {
+		t.Fatalf("lane snapshot counted in display stats: %+v", view.Stats)
+	}
+	if len(view.Tickets) != 1 || view.Tickets[0].DispatchID != "disp-real" {
+		t.Fatalf("lane snapshot exposed as a ticket: %+v", view.Tickets)
+	}
+	pref, err := ReadPreferredView(ctx, "", path, 10, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pref.Missing || pref.Path != path || len(pref.Tickets) != 1 || pref.Tickets[0].DispatchID != "disp-real" {
+		t.Fatalf("preferred display = %+v err=%v", pref, err)
+	}
+
+	only := seed(t, snapshot)
+	if v, err := ReadUnifiedView(ctx, only, 10, 4); err != nil || v.Stats.Total != 0 || len(v.Tickets) != 0 {
+		t.Fatalf("snapshot-only explicit view = %+v err=%v", v, err)
+	}
+	if v, err := ReadPreferredView(ctx, "", only, 10, 4); err != nil || !v.Missing {
+		t.Fatalf("snapshot-only preferred view must be unknown, got %+v err=%v", v, err)
+	}
+}
+
 func TestReadPreferredViewMissingSourcesReturnsCanonicalEmpty(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
