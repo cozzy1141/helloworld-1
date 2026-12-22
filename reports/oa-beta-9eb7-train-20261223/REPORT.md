@@ -55,7 +55,7 @@
 | CronPanel create 失败反馈（verify53） | `OUT=/tmp/oa-9eb7train-66976b80/smoke/out-verify53 bash tests/run_oa_verify53_cron_create_error_20261222.sh` | `ok 1 - VERIFY53 cron create failure renders an alert, keeps the draft, and emits no unhandled rejection` `# pass 1` `# fail 0` | 0 |
 | capability-snapshot（verify57） | `OUT=/tmp/oa-9eb7train-66976b80/smoke/out-verify57 bash tests/run_oa_verify57_capability_snapshot_20261223.sh` | `# tests 8` `# pass 8` `# fail 0`（含 `ok 8 - default storage: the real localStorage path persists and reloads`） | 0 |
 | pre-push live-entry gate | `./node_modules/.bin/tsc tests/oa_live_entry_prepush_gate_20261222.test.ts --outDir /tmp/oa-9eb7train-66976b80/prepush --rootDir . --target ES2022 --module ESNext --moduleResolution Bundler --strict --skipLibCheck --types node --lib ES2022` 然后 `TMPDIR=/tmp/oa-9eb7train-66976b80/tmp OA_REPO_ROOT=/work/oa-9eb7train-66976b80 node --test /tmp/oa-9eb7train-66976b80/prepush/tests/oa_live_entry_prepush_gate_20261222.test.js` | `# tests 4` `# pass 4` `# fail 0`（stale 拦截 / 推送提交而非工作树 / 非 live 分支放行 / hook 接线） | 0 |
-| bundle freshness（辅助） | `bash scripts/build-wave3-release.sh --check` | `wave3 bundle fresh: /assets/wave3-app-CneSxvGv.js`；`wave3 bundle sha256: 86f799cb...a56a55` | 0 |
+| bundle freshness（辅助） | `TMPDIR=/tmp/oa-9eb7train-66976b80/tmp bash scripts/build-wave3-release.sh --check` | `wave3 bundle fresh: /assets/wave3-app-CneSxvGv.js`；`wave3 bundle sha256: 86f799cb...a56a55` | 0 |
 
 原始日志：`evidence/focused-verify52.log`、`focused-verify53.log`、`focused-verify57.log`、`prepush-hook.log`、`bundle-check.log`。未跑全量套件（本切面为整提核对 + 相关冒烟）。
 
