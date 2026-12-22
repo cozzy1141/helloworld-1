@@ -108,7 +108,7 @@ SMOKE_OK
 只推 `fix/relay-supply-r4-20261223`；未直推 main/beta；未删分支；未做控制面构建/部署/重启；
 未整读大文件或 reports；未用 `--no-filter`/`--unshallow`/`--find-object`；凭据只走 capability broker。
 
-- `ls-remote --heads origin fix/relay-supply-r4-20261223` 自核头见下方结算记录；本报告 commit 后再核一次。
+- 推送后 `ls-remote --heads origin fix/relay-supply-r4-20261223` 自核分支头；最终 head 见 lane_notify done 的 commit 字段。
 - Marker：`RELAY-SUPPLY-R4-DONE`
 - **已结算待合**：需要 keeper 合并后才算完成。
 
