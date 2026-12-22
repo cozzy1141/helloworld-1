@@ -68,3 +68,13 @@ tests/test_hazard.py	0	23 passed, 22 subtests passed in 71.58s (0:01:11)
 tests/test_kaggle_autostart.py	0	17 passed in 2.20s
 tests/test_kaggle_bootstrap_pi_acp_mjs.py	0	10 passed in 4.28s
 tests/test_kaggle_bootstrap_register_wiring.py	0	24 passed in 6.03s
+tests/test_kaggle_claim_doc_register_name.py	0	34 passed in 4.54s
+tests/test_kaggle_f4_input_listing.py	0	5 passed in 0.84s
+tests/test_kaggle_gitcred_staging.py	0	6 passed in 0.91s
+tests/test_kaggle_lead_stagger_20261215.py	0	11 passed in 87.83s (0:01:27)
+tests/test_kaggle_lease.py	0	107 passed in 53.81s
+tests/test_kaggle_provider_sessions_max_20261215.py	0	6 passed in 3.46s
+tests/test_kaggle_push_filenotfound_20261220.py	0	4 passed in 0.87s
+tests/test_kaggle_push_silence_20261220.py	0	4 passed in 7.89s
+tests/test_kaggle_shaping_conflict_20261218.py	0	2 passed in 7.52s
+tests/test_kaggle_stagger.py	0	21 passed in 10.29s
