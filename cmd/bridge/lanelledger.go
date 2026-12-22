@@ -55,6 +55,7 @@ func cmdLaneLedger(args []string) {
 	lastError := fs.String("last-error", "", "register: 最近错误")
 	contextPeak := fs.Int("context-peak", 0, "register: 上下文 token 峰值")
 	checkpoints := fs.Int("checkpoints", 0, "register: checkpoint 计数")
+	owner := fs.String("owner", "", "claim: 申请者实例标识")
 
 	limit := fs.Int("limit", 50, "list/evals: 条数上限")
 	transcriptRoot := fs.String("transcript-root", lanelledger.DefaultTranscriptRoot(), "scan/backfill: 转录目录")
@@ -137,6 +138,21 @@ func cmdLaneLedger(args []string) {
 		} else {
 			fmt.Printf("%s %s %s\n", lane.LaneID, lane.State, lane.StateLabel)
 		}
+	case "claim":
+		id := positionalID()
+		if id == "" {
+			fail(fmt.Errorf("需要 lane_id"))
+		}
+		if strings.TrimSpace(*owner) == "" {
+			fail(fmt.Errorf("需要 -owner"))
+		}
+		l := open(true)
+		defer l.Close()
+		res, err := l.ClaimLane(ctx, id, *owner)
+		if err != nil {
+			fail(err)
+		}
+		ledgerPrintJSON(res)
 	case "show", "get":
 		id := positionalID()
 		if id == "" {
@@ -490,12 +506,13 @@ func clipCLI(s string, n int) string {
 }
 
 func laneLedgerUsage(w io.Writer) {
-	fmt.Fprint(w, `用法: bridge lane-ledger <register|show|list|scan|settle|eval|evals|snapshot|sync-queue|backfill|reconcile|reconcile-lanes> [flags]
+	fmt.Fprint(w, `用法: bridge lane-ledger <register|claim|show|list|scan|settle|eval|evals|snapshot|sync-queue|backfill|reconcile|reconcile-lanes> [flags]
 
 register -lane-id ID [-state STATE] [-branch B] [-marker M] [-model M] [-task-class C]
          [-repo R] [-folder DIR] [-ticket-id ID] [-dispatch-id ID] [-session-id ID]
          [-transcript PATH] [-head SHA] [-external-id ID] [-source bridge|external|...]
          [-failure-class CLASS] [-last-error TEXT] [-context-peak N] [-checkpoints N]
+claim    <lane_id> -owner OWNER [-json]     原子 claim（重复/冲突返回 HTTP 等价 409）
 show     <lane_id> [-json]                 lane 状态/心跳/评估（只读）
 list     [-state STATE] [-model M] [-task-class C] [-limit 50] [-json]
 scan     [-transcript-root DIR] [-inbox-root DIR] [-stall-after 10m]
