@@ -120,7 +120,10 @@ python3 deploy/disk-retention.py --root /tmp/tree --config deploy/disk-retention
   `--heartbeat ... --apply --apply-ack keeper-reviewed-dryrun`，注释行保留 dry-run 预览；
   配 `bridge-disk-retention.timer`（每 15 分钟）。`install.sh --enable --systemd-dir DIR`
   默认渲染 dry-run 预览行（`--apply` 行保持注释），只有显式 `--apply --apply-ack <policy ack>`
-  才渲染活跃 apply 行。
+  才渲染活跃 apply 行。管理真实 user 目录（`${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user`）时
+  安装器还会 `daemon-reload` 并 `enable --now` timer；自定义目录默认只写 units，
+  `--activate` 强制激活、`--no-activate` 跳过。`--check --apply` 在真实目录（或
+  `--require-active-timer`）会验证 timer 已 enabled 且 active，未激活即失败。
 - cron：`deploy/cron/bridge-disk-retention.cron`（`/etc/cron.d` 形式）活跃行为 apply（带
   ack 门 + per-run heartbeat），注释行保留 dry-run 预览；`install.sh --enable` 默认切换为
   dry-run 行。cron 与 systemd 二选一，不要同时安装。
@@ -132,7 +135,8 @@ python3 deploy/disk-retention.py --root /tmp/tree --config deploy/disk-retention
   校验，看到活跃 apply 行即 `unsafe`），要求受管文件与期望内容逐字节一致，并在临时缺失根上
   用 `--disk-free-bytes 0` 实跑一轮 dry-run smoke 校验 `mode=dry-run/tier=critical/rc=0`、
   metadata 字段，以及水位告警确实写成 `alert_triggered=true/alert_written=true`（告警写隔离
-  的临时 lane-inbox，不碰生产）。
+  的临时 lane-inbox，不碰生产）。`--check --apply` 本身就要求新鲜 heartbeat（无需再显式
+  `--require-fresh`）；systemd 行的 `%h` heartbeat 路径会按 `$HOME` 展开后校验。
 - **生产 apply/enable 包装**：`deploy/retention-apply-prod.py` 默认 dry-run，`--apply`
   必须带 `--apply-ack <policy ack>`（缺/错 ack 或与 `--image-inventory` 同用均 rc=2 零写入）；
   `BRIDGE_RETENTION_APPLY_DISABLED=1`（及底层各 escape env）为全停零写逃生（rc=0，不建锁/
@@ -158,14 +162,16 @@ python3 deploy/disk-retention.py --root /tmp/tree --config deploy/disk-retention
   `apply_gate.ack`：shell env `BRIDGE_DISK_RETENTION_APPLY_ACK` 优先于 control.env 同名键，
   未设时默认用 policy ack 安装单条 `--apply --apply-ack ...` 调度（并记录 ack 来源）；只有
   显式设置 `BRIDGE_DISK_RETENTION_APPLY_ACK=` 空值才只安装 dry-run 预览。安装后的 `--check`
-  失败会**中止部署**（不再只告警）；heartbeat 已存在时追加 `--require-fresh`。collect-dash
+  失败会**中止部署**（不再只告警）；apply 模式总是追加 `--require-fresh`（不再只在
+  heartbeat 已存在时追加），因此“装好但从未真跑”不会通过部署。collect-dash
   cron 同理已由 `deploy/collect-dash-cron/install.sh` 与两个部署脚本固化，两个安装器都只原子
   覆盖各自受管目标，不叠加调度行。
 - **运行证据/新鲜度**：每次运行（含 dry-run）都把
   `mode/tier/watermark/reclaimed_bytes/alert_written` 原子写入
   `~/.local/state/bridge/disk-retention-heartbeat.json`；被 apply gate 拒绝的调用不写。
   `--check --require-fresh`（`--max-heartbeat-age-minutes`，默认 45）在 heartbeat 缺失
-  （从未真跑）或过旧（已停跑）时 rc=1；与 `--apply` 同用时还要求最新 heartbeat 的
+  （从未真跑）或过旧（已停跑）时 rc=1；`--check --apply` 隐含同样的 freshness 要求；
+  与 `--apply` 同用时还要求最新 heartbeat 的
   schema=v1、`mode=apply`、`apply_gate=passed`，新鲜 dry-run/blocked heartbeat 会被
   拒绝（rc=1，`heartbeat not apply`），避免"调度是 apply 但实际只跑过 dry-run"被误判；
   `--status` 打印 heartbeat 年龄与日志尾部。
@@ -193,8 +199,8 @@ python3 deploy/disk-retention.py --root /tmp/tree --config deploy/disk-retention
    `--apply`。
 3. **安装新接线（默认 dry-run 预览）**：
    `sudo bash deploy/disk-retention-cron/install.sh --enable`（cron）或加
-   `--systemd-dir ~/.config/systemd/user`（systemd，二选一），配合
-   `systemctl --user daemon-reload && systemctl --user enable --now bridge-disk-retention.timer`；
+   `--systemd-dir ~/.config/systemd/user`（systemd，二选一；真实 user 目录会自动
+   `daemon-reload` + `enable --now` timer，自定义目录加 `--activate`）；
    手动/部署跑一轮确认输出 JSON lines，检查 `summary.tier`、候选/跳过原因与
    `reclaimed_bytes`（此时树零变更）。部署脚本默认直接安装 apply 接线（policy ack）；若需
    先看 dry-run，显式 `BRIDGE_DISK_RETENTION_APPLY_ACK=`。
@@ -203,9 +209,10 @@ python3 deploy/disk-retention.py --root /tmp/tree --config deploy/disk-retention
    `sudo bash deploy/disk-retention-cron/install.sh --enable --apply --apply-ack keeper-reviewed-dryrun`
    （或部署时设 `BRIDGE_DISK_RETENTION_APPLY_ACK=keeper-reviewed-dryrun`，或不设由部署脚本
    采用 policy ack；systemd 用户单元用 `--systemd-dir` 加同样参数）。随后
-   `sudo bash deploy/disk-retention-cron/install.sh --check --apply --apply-ack keeper-reviewed-dryrun --require-fresh`
-   在首轮 apply heartbeat 落盘后应 rc=0（刚装好尚未跑到首轮时只做不带 `--require-fresh`
-   的结构+smoke 检查；严格检查会因缺 apply heartbeat 如实失败）。
+   `sudo bash deploy/disk-retention-cron/install.sh --check --apply --apply-ack keeper-reviewed-dryrun`
+   在首轮 apply heartbeat 落盘后应 rc=0（`--check --apply` 已隐含 freshness；刚装好尚未
+   跑到首轮时它会因缺 apply heartbeat 如实失败，用 `--status` 看结构/缺证据，等首轮 tick
+   后再判 OK，不要伪造 heartbeat）。
 5. **≤24h 出口与回滚**：首轮 apply 后 ≤24h 内核对 `summary.reclaimed_bytes` / `actions` 与
    日志无 `apply-failed`/错误/不一致，并跑第二轮验证接近幂等（无新候选时
    `reclaimed_bytes=0`）；出现任何异常立即设 `BRIDGE_DISK_RETENTION_DISABLED=1`（或
