@@ -84,12 +84,19 @@ func TestSchemaManifestRegistersV14Layer(t *testing.T) {
 		}
 	}
 
-	v15, ok := byIdentity["20261222072121_train_changes"]
+	trainChanges, ok := byIdentity["20261222072121_train_changes"]
 	if !ok {
 		t.Fatal("manifest missing 20261222072121_train_changes")
 	}
-	if v15.Version != trainChangesSchemaVersion || !containsString(v15.Tables, "train_changes") {
-		t.Fatalf("train_changes layer=%+v, want derived version %d with train_changes table", v15, trainChangesSchemaVersion)
+	trainChangesDerived, ok := SchemaVersionForMigration("20261222072121_train_changes")
+	if !ok {
+		t.Fatal("registry missing derived version for 20261222072121_train_changes")
+	}
+	if trainChanges.Version != trainChangesDerived || !containsString(trainChanges.Tables, "train_changes") {
+		t.Fatalf("train_changes layer=%+v, want manifest-derived version %d with train_changes table", trainChanges, trainChangesDerived)
+	}
+	if len(trainChanges.Indexes) == 0 {
+		t.Fatalf("train_changes layer=%+v has no verification indexes", trainChanges)
 	}
 }
 
