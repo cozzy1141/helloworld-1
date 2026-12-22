@@ -163,6 +163,8 @@ func TestMigrationNoAltBudgetExhaustedWritesStructuredBlocked(t *testing.T) {
 	state := t.TempDir()
 	t.Setenv("BRIDGE_STATE_DIR", state)
 	r, tasksFile := testRunner(t, nil)
+	lg := &logRecorder{}
+	r.logf = lg.logf
 	r.cfg.localCwd = t.TempDir()
 	r.ctx = context.Background()
 	var out bytes.Buffer
@@ -175,6 +177,21 @@ func TestMigrationNoAltBudgetExhaustedWritesStructuredBlocked(t *testing.T) {
 	_, _, _, fatal := r.migrateSession(nil, migrateResult(), []preflight.Target{dead}, 0)
 	if fatal == nil || fatal.action != stepFatal {
 		t.Fatalf("预算耗尽应 fatal: %+v", fatal)
+	}
+	if lg.has("MIGRATE-EXHAUSTED-SUSPEND") {
+		t.Fatalf("逃生开关 off 不得进入挂起: %v", lg.snapshot())
+	}
+	var waitLine string
+	for _, line := range lg.snapshot() {
+		if strings.Contains(line, "MIGRATE-NOALT-WAIT") {
+			waitLine = line
+			if !strings.Contains(line, "suspend=false") {
+				t.Fatalf("逃生开关 off 的 MIGRATE-NOALT-WAIT 必须如实写 suspend=false: %s", line)
+			}
+		}
+	}
+	if waitLine == "" {
+		t.Fatalf("缺少 MIGRATE-NOALT-WAIT 日志: %v", lg.snapshot())
 	}
 	raw := out.String()
 	if strings.Contains(raw, "auth_required") || strings.Contains(raw, `"recoverable":true`) {
