@@ -49,13 +49,18 @@ class CollectDashCronInstallTest(unittest.TestCase):
         script.chmod(0o755)
         return script, args_log
 
-    def run_installer(self, *args):
+    def run_installer(self, *args, env=None):
+        run_env = None
+        if env is not None:
+            run_env = dict(os.environ)
+            run_env.update(env)
         return subprocess.run(
             ["bash", str(INSTALLER), *map(str, args)],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             check=False,
+            env=run_env,
         )
 
     def test_source_has_single_expected_schedule_line(self):
@@ -114,6 +119,81 @@ class CollectDashCronInstallTest(unittest.TestCase):
             self.assertFalse(target.exists())
             self.assertTrue(unrelated.exists())
             self.assertTrue(log.exists())
+
+    def test_ensure_three_states_then_explicit_enable_adopts(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cron_dir = root / "cron.d"
+            log = root / "state/collect-dash.cron.log"
+            target = cron_dir / "bridge-collect-dash"
+
+            # State 1: missing -> create once.
+            proc = self.run_installer(
+                "--ensure", "--cron-dir", cron_dir, "--log", log)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("已确保（新建）", proc.stdout)
+            self.assertEqual(sha256(target), sha256(CRON))
+            self.assertTrue(log.exists())
+
+            # State 2: already matching -> silent and write-free.
+            before = target.stat().st_mtime_ns
+            proc = self.run_installer(
+                "--ensure", "--cron-dir", cron_dir, "--log", log)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout, "")
+            self.assertEqual(proc.stderr, "")
+            self.assertEqual(target.stat().st_mtime_ns, before)
+
+            # State 3: conflicting content -> error, never overwritten.
+            conflict = "# hand-installed\n" + target.read_text(encoding="utf-8")
+            target.write_text(conflict, encoding="utf-8")
+            before = sha256(target)
+            proc = self.run_installer(
+                "--ensure", "--cron-dir", cron_dir, "--log", log)
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("冲突", proc.stderr)
+            self.assertEqual(sha256(target), before)
+
+            # Explicit --enable is the audited adopt/overwrite path.
+            proc = self.run_installer(
+                "--enable", "--cron-dir", cron_dir, "--log", log)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(sha256(target), sha256(CRON))
+
+    def test_ensure_escape_env_disables_and_reverses(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cron_dir = root / "cron.d"
+            log = root / "state/collect-dash.cron.log"
+            target = cron_dir / "bridge-collect-dash"
+            disabled = {"BRIDGE_COLLECT_DASH_CRON_DISABLED": "1"}
+
+            # Enabled by default: create.
+            self.assertEqual(self.run_installer(
+                "--ensure", "--cron-dir", cron_dir, "--log", log).returncode, 0)
+            self.assertTrue(target.exists())
+
+            # Escape removes the managed target; a second run is silent.
+            for _ in range(2):
+                proc = self.run_installer(
+                    "--ensure", "--cron-dir", cron_dir, "--log", log,
+                    env=disabled)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertFalse(target.exists())
+
+            # Escape also wins over explicit --enable.
+            proc = self.run_installer(
+                "--enable", "--cron-dir", cron_dir, "--log", log,
+                env=disabled)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertFalse(target.exists())
+
+            # 0/off is not the escape: ensure installs again.
+            proc = self.run_installer(
+                "--ensure", "--cron-dir", cron_dir, "--log", log,
+                env={"BRIDGE_COLLECT_DASH_CRON_DISABLED": "0"})
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue(target.exists())
 
     def test_enable_overwrites_stale_duplicate_lines(self):
         with tempfile.TemporaryDirectory() as td:
