@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -154,6 +155,7 @@ type Store struct {
 	writerLock         *os.File
 	preAuthoritySchema bool // read-only handle opened before lane_queue had authority
 	closeOnce          sync.Once
+	cleanup            func() // removes a private snapshot copy on Close
 }
 
 // DefaultPath returns BRIDGE_DB, or <state-dir>/bridge.db, defaulting to
@@ -299,6 +301,147 @@ func OpenPassiveReadOnly(ctx context.Context, path string) (*Store, error) {
 	return &Store{db: db, path: abs, opts: opts, instanceID: newUUID()}, nil
 }
 
+// dbSnapshotSuffixes is the part of the SQLite WAL family a consistent
+// inventory snapshot needs: the main file plus the WAL. -shm is only an index
+// that SQLite rebuilds in the private copy, and it changes on every reader, so
+// including it in the stability check would make a live snapshot retry
+// forever.
+var dbSnapshotSuffixes = [...]string{"", "-wal"}
+
+// dbFileSig is the identity of one file in the SQLite family. Size + mtime +
+// mode are enough to detect a checkpoint, WAL append/truncate or replace while
+// a snapshot copy is in flight; a mismatch makes the copy retry instead of
+// returning a torn inventory.
+type dbFileSig struct {
+	exists  bool
+	size    int64
+	mtimeNS int64
+	mode    os.FileMode
+}
+
+func dbFamilySig(path string) ([len(dbSnapshotSuffixes)]dbFileSig, error) {
+	var out [len(dbSnapshotSuffixes)]dbFileSig
+	for i, suffix := range dbSnapshotSuffixes {
+		st, err := os.Stat(path + suffix)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return out, err
+		}
+		out[i] = dbFileSig{exists: true, size: st.Size(),
+			mtimeNS: st.ModTime().UnixNano(), mode: st.Mode()}
+	}
+	return out, nil
+}
+
+func copyDBFamilyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		return err
+	}
+	if err := out.Sync(); err != nil {
+		_ = out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+// OpenSnapshotReadOnly opens an existing unified main DB for an inventory
+// read that must include committed WAL frames without touching the live state
+// tree. immutable=1 deliberately ignores -wal, so a dry-run built on it can
+// under-report rows that --apply would delete. Instead this copies the main DB
+// and -wal into a private temp dir, verifies they did not change during the
+// copy (retrying otherwise), and opens the copy with mode=ro so SQLite replays
+// the WAL there and rebuilds -shm privately. The original DB/WAL/SHM are only
+// stat'ed and read. Close removes the temp copy.
+func OpenSnapshotReadOnly(ctx context.Context, path string) (*Store, error) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return nil, fmt.Errorf("%w: snapshot read-only path empty", ErrNotFound)
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, fmt.Errorf("bridgedb: resolve snapshot read-only path: %w", err)
+	}
+	fi, err := os.Stat(abs)
+	if err != nil {
+		return nil, err
+	}
+	if fi.IsDir() || fi.Size() == 0 {
+		return nil, fmt.Errorf("%w: snapshot read-only db missing/empty", ErrNotFound)
+	}
+	const attempts = 5
+	var dir string
+	for attempt := 0; attempt < attempts; attempt++ {
+		tmp, err := os.MkdirTemp("", "bridge-db-snapshot-")
+		if err != nil {
+			return nil, fmt.Errorf("bridgedb: snapshot temp dir: %w", err)
+		}
+		before, err := dbFamilySig(abs)
+		if err != nil {
+			_ = os.RemoveAll(tmp)
+			return nil, fmt.Errorf("bridgedb: snapshot stat before copy: %w", err)
+		}
+		copied := true
+		for _, suffix := range dbSnapshotSuffixes {
+			err := copyDBFamilyFile(abs+suffix,
+				filepath.Join(tmp, "bridge.db"+suffix))
+			if err == nil {
+				continue
+			}
+			if suffix != "" && os.IsNotExist(err) {
+				// The sidecar vanished between stat and open; the
+				// after-copy signature check decides whether to retry.
+				continue
+			}
+			_ = os.RemoveAll(tmp)
+			if suffix == "" {
+				return nil, fmt.Errorf("bridgedb: snapshot copy main db: %w", err)
+			}
+			copied = false
+			break
+		}
+		if !copied {
+			if attempt == attempts-1 {
+				return nil, fmt.Errorf("bridgedb: snapshot copy sidecars unstable")
+			}
+			continue
+		}
+		after, err := dbFamilySig(abs)
+		if err != nil {
+			_ = os.RemoveAll(tmp)
+			return nil, fmt.Errorf("bridgedb: snapshot stat after copy: %w", err)
+		}
+		if before == after {
+			dir = tmp
+			break
+		}
+		_ = os.RemoveAll(tmp)
+		if attempt == attempts-1 {
+			return nil, fmt.Errorf("bridgedb: snapshot source changed during copy")
+		}
+	}
+	db, err := sql.Open("sqlite", sqliteDSN(filepath.Join(dir, "bridge.db"), true))
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return nil, fmt.Errorf("bridgedb: open snapshot sqlite read-only: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	opts := Options{Path: abs, Role: "dash", ReadOnly: true, NoRegister: true}
+	return &Store{db: db, path: abs, opts: opts, instanceID: newUUID(),
+		cleanup: func() { _ = os.RemoveAll(dir) }}, nil
+}
+
 // openReadOnly opens an existing unified main DB without running migrations.
 // WAL/SHM may still be touched. A newer schema is reported as
 // degraded, which lets readers fall back to legacy JSON during a mixed-version
@@ -412,6 +555,9 @@ func (s *Store) Close() error {
 		err = s.db.Close()
 		if s.writerLock != nil {
 			err = errors.Join(err, s.writerLock.Close())
+		}
+		if s.cleanup != nil {
+			s.cleanup()
 		}
 	})
 	return err

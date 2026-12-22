@@ -2,6 +2,7 @@ package bridgedb
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -297,5 +298,82 @@ func TestCheckpointWALDryRunThenTruncate(t *testing.T) {
 	}
 	if res.Busy != 0 || res.WALBytesAfter != 0 || res.BytesFreed <= 0 {
 		t.Fatalf("checkpoint result=%+v", res)
+	}
+}
+
+// TestSnapshotReadOnlyIncludesWALCommittedRows pins the dry-run/apply parity
+// gap: immutable=1 ignores -wal, so an inventory built on it can under-report
+// rows that apply would delete. The snapshot reader must see those frames
+// without mutating the source DB/WAL (and it never opens the source -shm).
+func TestSnapshotReadOnlyIncludesWALCommittedRows(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0).UTC()
+	s := openRetentionTest(t, now)
+	// Push the schema into the main file first; the fixture below then leaves
+	// only row frames in -wal (the real long-lived-writer shape).
+	if _, err := s.SQL().ExecContext(context.Background(),
+		`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		t.Fatalf("checkpoint schema: %v", err)
+	}
+	// PruneLaneEvents uses the wall clock unless the store injects Now; the
+	// snapshot copy does not, so make the rows unambiguously older than the
+	// default 30-day cutoff.
+	oldMS := time.Now().UTC().Add(-40 * 24 * time.Hour).UnixMilli()
+	for i := 0; i < 3; i++ {
+		insertLaneEvent(t, s, "wal-only", "transition", oldMS+int64(i), 100)
+	}
+	if n := walSize(s.Path()); n == 0 {
+		t.Fatalf("fixture has no WAL frames (wal size 0)")
+	}
+	before, err := dbFamilySig(s.Path())
+	if err != nil {
+		t.Fatalf("stat family before: %v", err)
+	}
+	policy := LaneEventRetentionPolicy{
+		MaxAgeMS: DefaultLaneEventRetentionMaxAgeMS, MaxRows: 100, DryRun: true,
+	}
+	passive, err := OpenPassiveReadOnly(context.Background(), s.Path())
+	if err != nil {
+		t.Fatalf("open passive: %v", err)
+	}
+	passiveRes, err := passive.PruneLaneEvents(context.Background(), policy)
+	if err != nil {
+		t.Fatalf("passive dry prune: %v", err)
+	}
+	if err := passive.Close(); err != nil {
+		t.Fatalf("close passive: %v", err)
+	}
+	if passiveRes.DeletedTotal != 0 {
+		t.Fatalf("immutable=1 read WAL unexpectedly: %+v", passiveRes)
+	}
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	snap, err := OpenSnapshotReadOnly(context.Background(), s.Path())
+	if err != nil {
+		t.Fatalf("open snapshot: %v", err)
+	}
+	snapRes, err := snap.PruneLaneEvents(context.Background(), policy)
+	if err != nil {
+		t.Fatalf("snapshot dry prune: %v", err)
+	}
+	if snapRes.DeletedTotal != 3 || snapRes.Remaining != 0 {
+		t.Fatalf("snapshot missed WAL rows: %+v", snapRes)
+	}
+	if err := snap.Close(); err != nil {
+		t.Fatalf("close snapshot: %v", err)
+	}
+	after, err := dbFamilySig(s.Path())
+	if err != nil {
+		t.Fatalf("stat family after: %v", err)
+	}
+	if before != after {
+		t.Fatalf("snapshot mutated source family: before=%+v after=%+v",
+			before, after)
+	}
+	left, err := os.ReadDir(tmp)
+	if err != nil {
+		t.Fatalf("read snapshot tmp: %v", err)
+	}
+	if len(left) != 0 {
+		t.Fatalf("snapshot temp not cleaned up: %v", left)
 	}
 }
