@@ -350,8 +350,12 @@ func parseDirectPrivateKey(raw string) (*rsa.PrivateKey, error) {
 
 func signDirectAppJWT(key *rsa.PrivateKey, appID string, now time.Time) (string, error) {
 	head, _ := json.Marshal(map[string]string{"alg": "RS256", "typ": "JWT"})
+	var iss any = appID
+	if digitsOnly(appID) {
+		iss = json.Number(appID)
+	}
 	payload, _ := json.Marshal(map[string]any{
-		"iss": appID,
+		"iss": iss,
 		"iat": now.Add(-60 * time.Second).Unix(),
 		"exp": now.Add(directJWTMaxLifetime - time.Minute).Unix(),
 	})
