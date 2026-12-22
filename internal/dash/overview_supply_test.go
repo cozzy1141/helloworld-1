@@ -233,7 +233,7 @@ func TestOverviewSupplyStaleAndMissingDB(t *testing.T) {
 		t.Fatalf("state status=%d", w.Code)
 	}
 
-	// Stale row (older than 5m) keeps last known value but marks stale.
+	// Stale row (older than 5m) is UNKNOWN: status stale, no agent count.
 	dbPath := filepath.Join(dir, "stale.db")
 	oldMS := time.Now().Add(-10 * time.Minute).UnixMilli()
 	writeSupplyWatermarkFixture(t, dbPath, oldMS)
@@ -254,8 +254,8 @@ func TestOverviewSupplyStaleAndMissingDB(t *testing.T) {
 		if p["pool"] != OverviewPoolColab {
 			continue
 		}
-		if p["supply_status"] != "stale" || p["relay_agents"] != float64(3) {
-			t.Fatalf("stale colab supply_status=%v agents=%v, want stale/3", p["supply_status"], p["relay_agents"])
+		if p["supply_status"] != "stale" || p["relay_agents"] != nil {
+			t.Fatalf("stale colab supply_status=%v agents=%v, want stale/UNKNOWN", p["supply_status"], p["relay_agents"])
 		}
 		return
 	}
@@ -300,8 +300,8 @@ func TestOverviewSupplyStaleRelayObservationIsStaleNotFresh(t *testing.T) {
 		if p["supply_status"] != "stale" {
 			t.Fatalf("relay_observed=0 colab supply_status=%v want stale", p["supply_status"])
 		}
-		if p["relay_agents"] != float64(3) || p["relay_observed"] == true {
-			t.Fatalf("stale last-known colab=%v", p)
+		if p["relay_agents"] != nil || p["relay_observed"] == true {
+			t.Fatalf("stale relay colab must be UNKNOWN, not last-known: %v", p)
 		}
 		return
 	}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -198,21 +199,31 @@ func TestCollectSupplyStaleAndMissingDB(t *testing.T) {
 		t.Fatalf("missing supply db must not fail snapshot: %v", snap.Errors)
 	}
 
-	// Stale row: last known number retained but marked stale; age reported.
+	// Stale row: UNKNOWN, not a last-known number; age reported and the
+	// missing stale alert is surfaced as an error.
 	staleDB := filepath.Join(root, "stale.db")
-	writeKeeperSupplyDB(t, staleDB, now.UnixMilli()-10*60*1000, true)
+	writeKeeperSupplyDB(t, staleDB, now.UnixMilli()-20*60*1000, true)
 	cfg.BridgeDBPath = staleDB
 	snap2 := Collect(cfg)
 	if snap2.Supply.Status != "stale" {
 		t.Fatalf("stale aggregate status=%q", snap2.Supply.Status)
 	}
-	if snap2.Supply.AgeS == nil || *snap2.Supply.AgeS != 600 {
-		t.Fatalf("stale age=%v want 600", snap2.Supply.AgeS)
+	if snap2.Supply.AgeS == nil || *snap2.Supply.AgeS != 1200 {
+		t.Fatalf("stale age=%v want 1200", snap2.Supply.AgeS)
+	}
+	foundErr := false
+	for _, e := range snap2.Errors {
+		if strings.Contains(e, "supply: watermark stale") && strings.Contains(e, "no open watermark_stale alert") {
+			foundErr = true
+		}
+	}
+	if !foundErr {
+		t.Fatalf("stale without alert must be an error, got %v", snap2.Errors)
 	}
 	for _, p := range snap2.Supply.Pools {
 		if p.Pool == "colab" {
-			if p.Status != "stale" || p.RelayAgents == nil || *p.RelayAgents != 3 {
-				t.Fatalf("stale colab=%+v", p)
+			if p.Status != "stale" || p.RelayAgents != nil {
+				t.Fatalf("stale colab=%+v want UNKNOWN/nil", p)
 			}
 			return
 		}

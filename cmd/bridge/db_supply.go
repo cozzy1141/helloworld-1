@@ -14,13 +14,17 @@ import (
 	"github.com/stickland1101/bridge/internal/bridgedb"
 )
 
-func dbSupply(dbPath string, jsonOut bool) {
+func dbSupply(dbPath string, jsonOut bool, maxAge time.Duration) {
 	ctx := context.Background()
 	if _, err := os.Stat(dbPath); err != nil {
 		if jsonOut {
 			_ = json.NewEncoder(os.Stdout).Encode(bridgedb.SupplySummary{})
 		} else {
 			fmt.Printf("supply no-db path=%s\n", dbPath)
+		}
+		if maxAge > 0 {
+			fmt.Fprintf(os.Stderr, "bridge db supply: stale: no db at %s\n", dbPath)
+			os.Exit(1)
 		}
 		return
 	}
@@ -37,6 +41,10 @@ func dbSupply(dbPath string, jsonOut bool) {
 	}
 	if jsonOut {
 		_ = json.NewEncoder(os.Stdout).Encode(sum)
+		if detail := supplyStaleDetail(sum, time.Now().UnixMilli(), maxAge); detail != "" {
+			fmt.Fprintf(os.Stderr, "bridge db supply: stale: %s\n", detail)
+			os.Exit(1)
+		}
 		return
 	}
 	var b strings.Builder
@@ -59,4 +67,34 @@ func dbSupply(dbPath string, jsonOut bool) {
 		b.WriteString("]")
 	}
 	fmt.Println(b.String())
+	if detail := supplyStaleDetail(sum, time.Now().UnixMilli(), maxAge); detail != "" {
+		fmt.Fprintf(os.Stderr, "bridge db supply: stale: %s\n", detail)
+		os.Exit(1)
+	}
+}
+
+// supplyStaleDetail returns an empty string when the newest sample for every
+// pool is within maxAge. maxAge<=0 means display only. A pool with no row is
+// stale, never a synthetic fresh zero.
+func supplyStaleDetail(sum bridgedb.SupplySummary, nowMS int64, maxAge time.Duration) string {
+	if maxAge <= 0 {
+		return ""
+	}
+	if len(sum.Pools) == 0 {
+		return "no pool_watermark rows"
+	}
+	limit := maxAge.Milliseconds()
+	for _, p := range sum.Pools {
+		if p.ObservedAtMS <= 0 {
+			return fmt.Sprintf("pool %s has no observation", p.Pool)
+		}
+		age := nowMS - p.ObservedAtMS
+		if age < 0 {
+			age = 0
+		}
+		if age > limit {
+			return fmt.Sprintf("pool %s age=%s > %s", p.Pool, time.Duration(age)*time.Millisecond, maxAge)
+		}
+	}
+	return ""
 }

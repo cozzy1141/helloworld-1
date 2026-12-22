@@ -50,6 +50,7 @@
 - 阈值：`--run-below-gib` / `BRIDGE_DISK_GOVERNOR_RUN_BELOW_GIB` 默认 **9.5**；`--alert-below-gib` / `BRIDGE_DISK_GOVERNOR_ALERT_BELOW_GIB` 默认 **8.5**（严格 `<`；非法或 alert >= run 回退默认 9.5/8.5 并告警）。为什么与现有 `disk-memory-governance.py`（12/8 GiB）不同：本机制按任务要求采用更低的 9.5/8.5 GiB 水位线，独立运行，不改旧脚本默认值。
 - `<9.5 GiB`：调用 `session-archive-retention.py --apply` 跑一轮；冷却 `--cooldown-seconds` / `BRIDGE_DISK_GOVERNOR_COOLDOWN_SECONDS` 默认 3600s，冷却中只记跳过不重复触发。状态落在 `~/.local/state/bridge/disk-watermark-governor.json`（`--state` / `BRIDGE_DISK_GOVERNOR_STATE`）。
 - `<8.5 GiB`：写 lane-inbox 风格事件到 `<lane-inbox-root>/disk-watermark-alerts/<seq>-blocked-<ts>.json`（`v=1, lane_id=disk-watermark-alerts, external_id=disk-watermark-governor, kind=blocked, marker=DISK-WATERMARK-CRITICAL-ALERT`，复用 `~/.local/state/bridge/lane-inbox` 约定与 flock/原子写/seq 递增；告警冷却默认 3600s，`BRIDGE_DISK_GOVERNOR_ALERT_COOLDOWN_SECONDS`）。inbox 写失败时回退：仍原子更新 status JSON 并标记 `alert_fallback=true, alert_channel="status-file", alert_error=...`，避免静默丢失告警。
+- 告警消费方/owner：`internal/diskalert` 只读消费上述 lane（不写事件、不推进 wake watermark），`bridge snapshot` 与 dash `GET /api/keeper/snapshot` 的 `disk_alert` 字段输出 `state/freshness/age_s/free_gib/unacked`。缺失、不可读或时间不可信一律 `freshness=unknown` 且数值字段省略，绝不合成 0；critical 事件也不会被其他 lane 的更大 seq 从全局 inbox 聚合中挤掉。
 - 取不到可用量/statvfs 失败（`level=unknown`）：不归档、不告警、不改状态，退出 0（fail-safe）。
 - 逃生开关：`BRIDGE_DISK_GOVERNOR_DISABLED=1|true|yes|on` 或 `--disabled`：零 archive 调用、零 lane/state 写入，退出 0。
 - `--dry-run` 只评估打印，不跑 archive 子进程、不写 lane/state。测试注入：`--disk-free-bytes N` 或 `--disk-free-gib X.X` 覆盖 statvfs。
