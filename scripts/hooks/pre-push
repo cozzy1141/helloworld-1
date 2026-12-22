@@ -13,17 +13,39 @@ set -euo pipefail
 repo_root=$(git rev-parse --show-toplevel)
 cd "$repo_root"
 
-gate=0
-while read -r _local_ref _local_sha remote_ref _remote_sha; do
+live_shas=()
+while read -r _local_ref local_sha remote_ref _remote_sha; do
   case "$remote_ref" in
-    refs/heads/beta|refs/heads/main) gate=1 ;;
+    refs/heads/beta|refs/heads/main)
+      case "$local_sha" in
+        *[!0]*) live_shas+=("$local_sha") ;;
+      esac
+      ;;
   esac
 done
-[ "$gate" -eq 1 ] || exit 0
+[ "${#live_shas[@]}" -gt 0 ] || exit 0
 
-if bash scripts/build-wave3-release.sh --check; then
-  exit 0
-fi
+# Check the tree actually being pushed, not uncommitted working-tree files.
+status=0
+checked=""
+for sha in "${live_shas[@]}"; do
+  case " $checked " in *" $sha "*) continue ;; esac
+  checked="$checked $sha"
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/oa-live-entry-pre-push.XXXXXX")
+  if ! git archive "$sha" | tar -x -C "$tmp"; then
+    rm -rf "$tmp"
+    echo "pre-push refused: cannot archive pushed commit $sha" >&2
+    exit 1
+  fi
+  if [ -d "$repo_root/node_modules" ]; then
+    ln -s "$repo_root/node_modules" "$tmp/node_modules"
+  fi
+  if ! (cd "$tmp" && bash scripts/build-wave3-release.sh --check); then
+    status=1
+  fi
+  rm -rf "$tmp"
+done
+[ "$status" -eq 0 ] || {
 
 cat >&2 <<'EOF'
 
@@ -35,3 +57,4 @@ Rebuild and commit it before pushing beta/main:
 (emergency bypass: git push --no-verify)
 EOF
 exit 1
+}
