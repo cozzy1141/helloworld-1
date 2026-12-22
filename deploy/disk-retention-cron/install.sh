@@ -23,7 +23,9 @@
 # dry-run line) and requires --apply-ack matching policy apply_gate.ack.
 # --require-fresh makes --check fail when the per-run heartbeat is missing or
 # older than --max-heartbeat-age-minutes (default 45), so "installed but never
-# ran / stopped running" is not silently reported as OK.
+# ran / stopped running" is not silently reported as OK. With --apply it also
+# requires the fresh heartbeat JSON to prove a real apply run (schema v1,
+# mode=apply, apply_gate=passed); a fresh dry-run/blocked heartbeat is rejected.
 #
 # With --systemd-dir DIR the same installer manages the systemd owner units
 # (bridge-disk-retention.service + .timer) instead of cron: idempotent atomic
@@ -229,6 +231,38 @@ check_heartbeat() {
   if [ "$age" -gt "$max" ]; then
     echo "heartbeat stale: $hb age=${age}s > ${max}s" >&2
     return 1
+  fi
+  if [ "$APPLY" = 1 ]; then
+    if ! python3 - "$hb" <<'PY'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as fh:
+        doc = json.load(fh)
+except Exception as exc:
+    print("apply heartbeat invalid: %s" % exc, file=sys.stderr)
+    sys.exit(1)
+if not isinstance(doc, dict):
+    print("apply heartbeat invalid: not an object", file=sys.stderr)
+    sys.exit(1)
+problems = []
+if doc.get("schema") != "bridge-disk-retention-heartbeat/v1":
+    problems.append("schema=%r" % (doc.get("schema"),))
+if doc.get("mode") != "apply":
+    problems.append("mode=%r" % (doc.get("mode"),))
+if doc.get("apply_gate") != "passed":
+    problems.append("apply_gate=%r" % (doc.get("apply_gate"),))
+if doc.get("halted") is True or str(doc.get("escape", "")).lower() == "on":
+    problems.append("halted/escape")
+if problems:
+    print("apply heartbeat invalid: " + ", ".join(problems), file=sys.stderr)
+    sys.exit(1)
+PY
+    then
+      echo "heartbeat not apply: $hb（需新 apply heartbeat: mode=apply, apply_gate=passed）" >&2
+      return 1
+    fi
   fi
   echo "heartbeat fresh: $hb age=${age}s"
 }

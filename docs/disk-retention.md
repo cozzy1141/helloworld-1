@@ -89,8 +89,9 @@ python3 deploy/disk-retention.py --root /tmp/tree --config deploy/disk-retention
     （含 `lane_inbox`/`bridge_db`）、
     `transcripts/session_backups/session_git/lane_inbox/bridge_db` 保留量配置、
     `max_reclaim_bytes` 与其 `max_reclaim_bytes_source`（CLI/env/policy）；
-  - `shadow`：`records_path/exit_date/cutover_condition/owner`；summary 另带
-    `shadow_records/shadow_would_delete_count/shadow_would_reclaim_bytes/
+  - `shadow`：`records_path/exit_date/cutover_condition/owner/enforced/expired/
+    expires_at`；summary 另带 `retention_exit`（`exit_date/expires_at/expired/
+    owner`）与 `shadow_records/shadow_would_delete_count/shadow_would_reclaim_bytes/
     shadow_exit_date/shadow_owner`；
   - `threshold_hits`：水位 low/critical 是否命中与当前 tier；
   - `limit_hits`：`round_cap`、`protected_paths` 与 `total` 触限计数；
@@ -99,8 +100,11 @@ python3 deploy/disk-retention.py --root /tmp/tree --config deploy/disk-retention
   - 告警：`alert_triggered`、`alert_written`、`alert_skipped`（`cooldown`/`disabled`/
     `above-alert-threshold`/`lane-inbox-failed`）、`alert_marker`、`alert_lane_id`、
     `alert_path` 或 `alert_error`。
-- 逃生：`event=escape` + summary `halted=true`；锁冲突：`event=lock state=held` +
-  summary `skipped=lock-held`；缺配置：`event=config_missing` + 空结果 summary 且不崩溃。
+- 逃生：`event=escape` + summary `halted=true`；硬到期：`event=retention_exit
+  state=expired action=halt` + summary `mode=dry-run/halted=true/skipped=
+  retention-exit-expired/reclaimed_bytes=0`、rc=2，且在创建锁之前返回（零写入）；
+  锁冲突：`event=lock state=held` + summary `skipped=lock-held`；缺配置：
+  `event=config_missing` + 空结果 summary 且不崩溃。
 
 关键安全规则：在飞/不确定转录零入选；归档只有解压+sha256+索引成功后才会删原文件；
 过期 `.jsonl.gz` 删除必须同时满足 critical tier、超过 `archive_retention_days`、索引中
@@ -135,7 +139,10 @@ python3 deploy/disk-retention.py --root /tmp/tree --config deploy/disk-retention
   state/heartbeat/evidence，不启动子进程/不调用 docker）；每次运行记录 `df` 前后可用字节、
   disk/image 子命令 summary 与各步 rc 到 0600 原子 evidence JSON；`--install-schedule` 经
   `install.sh` 安装（默认 dry-run 行；`--apply` 才渲染带 ack+heartbeat 的活跃 apply 行），
-  `--converge` 调 `retention-converge.sh` 退役旧双写手。
+  `--converge` 调 `retention-converge.sh` 退役旧双写手；policy shadow `exit_date` 到期后
+  `--apply` 在调度/证据/磁盘动作前 rc=2 零写入（`retention_exit state=expired`），
+  `--exit-schedule`（别名 `--disable-schedule`）为 retention 出口/回滚，只移除受管
+  cron/systemd 目标（不删数据、不要求 ack、到期后仍可用；与 `--apply` 同用拒绝）。
 - **旧双写手收敛**：`deploy/retention-converge.sh` 幂等停用旧
   `bridge-session-archive-retention.timer`、`bridge-session-backups-retention.timer`、
   `bridge-disk-watermark-governor.timer`、`bridge-transcript-retention.timer`，移除对应
@@ -158,7 +165,10 @@ python3 deploy/disk-retention.py --root /tmp/tree --config deploy/disk-retention
   `mode/tier/watermark/reclaimed_bytes/alert_written` 原子写入
   `~/.local/state/bridge/disk-retention-heartbeat.json`；被 apply gate 拒绝的调用不写。
   `--check --require-fresh`（`--max-heartbeat-age-minutes`，默认 45）在 heartbeat 缺失
-  （从未真跑）或过旧（已停跑）时 rc=1；`--status` 打印 heartbeat 年龄与日志尾部。
+  （从未真跑）或过旧（已停跑）时 rc=1；与 `--apply` 同用时还要求最新 heartbeat 的
+  schema=v1、`mode=apply`、`apply_gate=passed`，新鲜 dry-run/blocked heartbeat 会被
+  拒绝（rc=1，`heartbeat not apply`），避免"调度是 apply 但实际只跑过 dry-run"被误判；
+  `--status` 打印 heartbeat 年龄与日志尾部。
 - **告警消费方**：`internal/diskalert` 只读消费 `disk-watermark-alerts` lane-inbox
   事件（单真相源，不写第二套），并按 `external_id` 聚合：一个 writer 的 done 不会
   掩盖另一个仍 blocked 的 writer。`bridge snapshot` / dash `GET /api/keeper/snapshot`
@@ -194,13 +204,16 @@ python3 deploy/disk-retention.py --root /tmp/tree --config deploy/disk-retention
    （或部署时设 `BRIDGE_DISK_RETENTION_APPLY_ACK=keeper-reviewed-dryrun`，或不设由部署脚本
    采用 policy ack；systemd 用户单元用 `--systemd-dir` 加同样参数）。随后
    `sudo bash deploy/disk-retention-cron/install.sh --check --apply --apply-ack keeper-reviewed-dryrun --require-fresh`
-   应 rc=0。
+   在首轮 apply heartbeat 落盘后应 rc=0（刚装好尚未跑到首轮时只做不带 `--require-fresh`
+   的结构+smoke 检查；严格检查会因缺 apply heartbeat 如实失败）。
 5. **≤24h 出口与回滚**：首轮 apply 后 ≤24h 内核对 `summary.reclaimed_bytes` / `actions` 与
    日志无 `apply-failed`/错误/不一致，并跑第二轮验证接近幂等（无新候选时
    `reclaimed_bytes=0`）；出现任何异常立即设 `BRIDGE_DISK_RETENTION_DISABLED=1`（或
    `--disabled`）全停零写入（`escape=on`、`halted=true`），并在 ≤24h 内回滚到 dry-run
-   （`install.sh --enable` 不带 `--apply`）。2026-12-28 为 hard expiry：届时必须已完成
-   切流或删除 cron/units，禁止开放式 shadow。
+   （`install.sh --enable` 不带 `--apply` 或 `retention-apply-prod.py --exit-schedule`
+   移除受管调度）。2026-12-28 为 hard expiry（代码/包装强制：到期后 `--apply` rc=2 零写入，
+   需重新登记新证据/新策略，不自动续期）：届时必须已完成切流或删除 cron/units，禁止
+   开放式 shadow。
 
 ## 5. 生产启用序列与预期回收估算方法
 
@@ -271,6 +284,12 @@ keeper 在 `hcss-ecs-47d5` 控制面执行，生产启用前必须以现场 dry-
   cutover 含 `≤24h` 出口、checkout cron/systemd 与部署脚本 apply 接线可达、CLI/安装器默认
   dry-run + 缺 ack rc=2 零写入、逃生开关零写入、旧 archive/backups/transcript 定时
   `--apply` 退役、watermark governor 不直接 archive/tmp 删除（delegated）。
+- `make test-retention-apply-r2`（或 `python3 deploy/test_disk_retention_apply_r2.py`）：
+  R2 红先行回归：安装器 `--check --apply --require-fresh` 拒绝新鲜 dry-run/blocked
+  heartbeat、接受真实 apply heartbeat；shadow 到期后直跑/包装 `--apply` 均 rc=2 严格零写入
+  （锁/状态/heartbeat/evidence/调度/树全不变），逃生仍优先零写；`--exit-schedule` 只删受管
+  目标且保留无关文件/日志、与 `--apply` 冲突拒绝；隔离树真实 apply 回收字节 >0、归档+删除、
+  备份裁到 3 份、evidence 0600 且 df before/after/delta 齐全。
 - 关联 PASS_TO_PASS 回归：`make test-session-backups-retention`、
   `make test-session-archive-retention`、`make test-disk-watermark-governor`、
   `make test-transcript-retention`、`make test-disk-memory-governance`、

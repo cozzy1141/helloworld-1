@@ -10,12 +10,16 @@ image retention tool (deploy/image-retention.py) so an operator/cron run:
     no child process, no docker calls;
   * records df free bytes before/after, child summaries, step rcs and the
     enable-package result in an atomic 0600 evidence JSON;
+  * enforces the policy shadow exit_date for --apply (expired => rc=2,
+    zero writes before schedule/evidence/tree) and provides --exit-schedule
+    to disable only the managed schedule as the retention exit/rollback;
   * optionally installs the unified schedule through
     deploy/disk-retention-cron/install.sh (default dry-run line; --apply
     renders the active apply line with ack + heartbeat) and retires legacy
     writers via deploy/retention-converge.sh.
 """
 import argparse
+import calendar
 import hashlib
 import json
 import os
@@ -51,6 +55,42 @@ def _load_policy(path):
         return doc if isinstance(doc, dict) else None
     except Exception:
         return None
+
+
+def _shadow_exit_state(policy, now=None):
+    shadow = (policy or {}).get("shadow") if isinstance(policy, dict) else None
+    shadow = shadow if isinstance(shadow, dict) else {}
+    raw = str(shadow.get("exit_date") or "").strip()
+    doc = {
+        "exit_date": raw or None,
+        "owner": shadow.get("owner"),
+        "expires_at": None,
+        "expired": False,
+        "error": None,
+    }
+    if not raw:
+        return doc
+    try:
+        expires_at = int(calendar.timegm(time.strptime(raw, "%Y-%m-%d")))
+    except (TypeError, ValueError, OverflowError):
+        doc["error"] = "invalid-exit-date"
+        return doc
+    doc["expires_at"] = expires_at
+    if now is None:
+        now = time.time()
+    doc["expired"] = bool(float(now) >= expires_at)
+    return doc
+
+
+def _disable_schedule_cmd(args):
+    cmd = ["bash", INSTALLER, "--disable", "--policy", args.config]
+    if args.cron_file is not None:
+        cmd += ["--cron-file", args.cron_file]
+    if args.systemd_dir is not None:
+        cmd += ["--systemd-dir", args.systemd_dir]
+    if args.log is not None:
+        cmd += ["--log", args.log]
+    return cmd
 
 
 def _escape_on(policy, args):
@@ -269,6 +309,10 @@ def main(argv=None, out=print):
     parser.add_argument("--running-image", action="append", default=[])
     parser.add_argument("--live-image", action="append", default=[])
     parser.add_argument("--install-schedule", action="store_true")
+    parser.add_argument("--exit-schedule", "--disable-schedule",
+                        dest="exit_schedule", action="store_true",
+                        help="retention exit: disable only the managed "
+                             "cron/systemd schedule (does not delete data)")
     parser.add_argument("--cron-file", default=None)
     parser.add_argument("--systemd-dir", default=None)
     parser.add_argument("--log", default=None)
@@ -278,6 +322,8 @@ def main(argv=None, out=print):
     policy = _load_policy(args.config)
     escape_on = _escape_on(policy, args)
     mode = "apply" if (args.apply and not escape_on) else "dry-run"
+    exit_now = args.now if args.now is not None else time.time()
+    exit_state = _shadow_exit_state(policy, exit_now)
 
     if escape_on:
         _emit(out, "escape", action="halt", escape="on",
@@ -288,6 +334,25 @@ def main(argv=None, out=print):
               writes=0, reclaimed_bytes=0)
         return 0
 
+    if args.exit_schedule:
+        if args.apply or args.install_schedule:
+            _emit(out, "error", error="exit-schedule-combined-with-apply-refused")
+            _emit(out, "summary", wrapper="retention-apply-prod", mode="exit",
+                  apply_requested=bool(args.apply), escape="off", halted=True,
+                  writes=0, reclaimed_bytes=0,
+                  error="exit-schedule-combined-with-apply-refused")
+            return 2
+        rc, so, se = _run(_disable_schedule_cmd(args))
+        detail = (so + se).strip()
+        _emit(out, "retention_exit", action="schedule-disabled", rc=rc,
+              target=args.cron_file or args.systemd_dir, detail=detail[-400:])
+        _emit(out, "summary", wrapper="retention-apply-prod", mode="exit",
+              apply_requested=False, escape="off", halted=False,
+              writes=1 if rc == 0 else 0, reclaimed_bytes=0,
+              schedule_rc=rc, target=args.cron_file or args.systemd_dir,
+              retention_exit=exit_state)
+        return rc
+
     gate_ok, gate_info = _apply_gate(policy, args)
     if not gate_ok:
         _emit(out, "apply_gate", state="blocked",
@@ -296,6 +361,18 @@ def main(argv=None, out=print):
         _emit(out, "summary", wrapper="retention-apply-prod", mode="dry-run",
               apply_requested=True, escape="off", halted=True, writes=0,
               reclaimed_bytes=0, **gate_info)
+        return 2
+
+    if args.apply and exit_state.get("expired"):
+        _emit(out, "retention_exit", state="expired", action="halt",
+              exit_date=exit_state.get("exit_date"),
+              expires_at=exit_state.get("expires_at"),
+              owner=exit_state.get("owner"), reason="retention-exit-expired")
+        _emit(out, "summary", wrapper="retention-apply-prod", mode="dry-run",
+              apply_requested=True, escape="off", halted=True, writes=0,
+              reclaimed_bytes=0,
+              apply_gate=gate_info.get("apply_gate"),
+              skipped="retention-exit-expired", retention_exit=exit_state)
         return 2
 
     if args.apply and args.image_inventory is not None:
@@ -323,6 +400,7 @@ def main(argv=None, out=print):
         "apply_requested": bool(args.apply),
         "policy": args.config,
         "apply_gate": gate_info.get("apply_gate"),
+        "retention_exit": exit_state,
     }
 
     def finish(rc, extra_summary=None):
@@ -338,6 +416,7 @@ def main(argv=None, out=print):
             "apply_requested": bool(args.apply), "escape": "off",
             "halted": False, "writes": 1 if args.apply else 0,
             "evidence": args.evidence,
+            "retention_exit": exit_state,
         }
         summary.update(extra_summary or {})
         _emit(out, "summary", **summary)

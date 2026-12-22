@@ -25,6 +25,7 @@ Safety rails:
     actions and writes nothing; structured JSON-line events to stdout.
 """
 import argparse
+import calendar
 import fcntl
 import gzip
 import importlib.util
@@ -1412,7 +1413,31 @@ def _summary_base(mode, applied, tier, free_bytes, probe_source, actions,
     }
 
 
-def _attach_policy_metadata(s, policy, policy_path, roots, cap, cap_source):
+def _shadow_exit_state(policy, now):
+    shadow = (policy or {}).get("shadow") if isinstance(policy, dict) else None
+    shadow = shadow if isinstance(shadow, dict) else {}
+    raw = str(shadow.get("exit_date") or "").strip()
+    doc = {
+        "exit_date": raw or None,
+        "owner": shadow.get("owner"),
+        "expires_at": None,
+        "expired": False,
+        "error": None,
+    }
+    if not raw:
+        return doc
+    try:
+        expires_at = int(calendar.timegm(time.strptime(raw, "%Y-%m-%d")))
+    except (TypeError, ValueError, OverflowError):
+        doc["error"] = "invalid-exit-date"
+        return doc
+    doc["expires_at"] = expires_at
+    doc["expired"] = bool(now is not None and float(now) >= expires_at)
+    return doc
+
+
+def _attach_policy_metadata(s, policy, policy_path, roots, cap, cap_source,
+                            now=None):
     wm = policy.get("watermark", {}) if isinstance(policy, dict) else {}
     if not isinstance(wm, dict):
         wm = {}
@@ -1495,12 +1520,17 @@ def _attach_policy_metadata(s, policy, policy_path, roots, cap, cap_source):
     s["retention"] = retention
     s["protection"] = protection
     shadow = (policy.get("shadow") or {}) if isinstance(policy, dict) else {}
+    exit_state = _shadow_exit_state(policy, now)
     s["shadow"] = {
         "records_path": shadow.get("records_path"),
         "exit_date": shadow.get("exit_date"),
         "cutover_condition": shadow.get("cutover_condition"),
         "owner": shadow.get("owner"),
+        "enforced": True,
+        "expired": exit_state["expired"],
+        "expires_at": exit_state["expires_at"],
     }
+    s["retention_exit"] = exit_state
     return s
 
 
@@ -1717,7 +1747,7 @@ def main(argv=None, out=print):
                           escape_on, 0,
                           _actions_log(actions, escape_on, "unknown"))
         s["config"] = perr
-        _attach_policy_metadata(s, {}, policy_path, None, 0, "config:%s" % perr)
+        _attach_policy_metadata(s, {}, policy_path, None, 0, "config:%s" % perr, now)
         if escape_on:
             _emit(out, "escape", action="halt", escape="on",
                   reason="escape-switch", config=perr)
@@ -1755,7 +1785,7 @@ def main(argv=None, out=print):
         s = _summary_base(mode, args.apply, tier, free_bytes, probe_source,
                           actions, True, cap,
                           _actions_log(actions, True, tier))
-        _attach_policy_metadata(s, policy, policy_path, roots, cap, cap_source)
+        _attach_policy_metadata(s, policy, policy_path, roots, cap, cap_source, now)
         _emit(out, "escape", action="halt", escape="on",
               reason="escape-switch", tier=tier,
               actions_log=s["actions_log"])
@@ -1770,7 +1800,7 @@ def main(argv=None, out=print):
         s = _summary_base("dry-run", args.apply, tier, free_bytes,
                           probe_source, actions, False, cap,
                           _actions_log(actions, False, tier))
-        _attach_policy_metadata(s, policy, policy_path, roots, cap, cap_source)
+        _attach_policy_metadata(s, policy, policy_path, roots, cap, cap_source, now)
         s.update(gate_info)
         s["mode"] = "dry-run"
         s["apply_requested"] = True
@@ -1779,6 +1809,32 @@ def main(argv=None, out=print):
               reason=gate_info.get("apply_gate_reason"),
               env=gate_info.get("apply_gate_source"))
         # Blocked apply is inert: no lock, no state/heartbeat write.
+        _emit_summary(out, s, None)
+        return 2
+
+    # Retention exit (hard expiry): after policy shadow.exit_date, apply is
+    # refused before any lock/state/heartbeat/tree write. Re-registering a
+    # new policy with new evidence is the only way to extend the window.
+    exit_state = _shadow_exit_state(policy, now)
+    if args.apply and exit_state.get("expired"):
+        s = _summary_base("dry-run", args.apply, tier, free_bytes,
+                          probe_source, actions, False, cap,
+                          _actions_log(actions, False, tier))
+        _attach_policy_metadata(s, policy, policy_path, roots, cap, cap_source,
+                                now)
+        s.update(gate_info)
+        s["mode"] = "dry-run"
+        s["apply_requested"] = True
+        s["halted"] = True
+        s["skipped"] = "retention-exit-expired"
+        s["retention_exit"].update({
+            "state": "expired",
+            "reason": "retention-exit-expired",
+        })
+        _emit(out, "retention_exit", state="expired", action="halt",
+              exit_date=exit_state.get("exit_date"),
+              expires_at=exit_state.get("expires_at"),
+              owner=exit_state.get("owner"), reason="retention-exit-expired")
         _emit_summary(out, s, None)
         return 2
 
@@ -1792,7 +1848,7 @@ def main(argv=None, out=print):
         s = _summary_base(mode, args.apply, tier, free_bytes, probe_source,
                           actions, False, cap,
                           _actions_log(actions, False, tier))
-        _attach_policy_metadata(s, policy, policy_path, roots, cap, cap_source)
+        _attach_policy_metadata(s, policy, policy_path, roots, cap, cap_source, now)
         s["skipped"] = "lock-open-error:%s" % exc
         _emit(out, "error", error=s["skipped"])
         _emit_summary(out, s, args.heartbeat)
@@ -1804,7 +1860,7 @@ def main(argv=None, out=print):
             s = _summary_base(mode, args.apply, tier, free_bytes, probe_source,
                               actions, False, cap,
                               _actions_log(actions, False, tier))
-            _attach_policy_metadata(s, policy, policy_path, roots, cap, cap_source)
+            _attach_policy_metadata(s, policy, policy_path, roots, cap, cap_source, now)
             s["skipped"] = "lock-held"
             _emit(out, "lock", state="held", path=roots["lock"])
             _emit_summary(out, s, args.heartbeat)
@@ -1908,7 +1964,7 @@ def main(argv=None, out=print):
         s = _summary_base(mode, args.apply, tier, free_bytes, probe_source,
                           actions, False, cap,
                           _actions_log(actions, False, tier))
-        _attach_policy_metadata(s, policy, policy_path, roots, cap, cap_source)
+        _attach_policy_metadata(s, policy, policy_path, roots, cap, cap_source, now)
         s.update(gate_info)
         s.update({
             "shadow_records": args.shadow_records,
