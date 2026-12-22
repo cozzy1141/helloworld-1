@@ -55,7 +55,7 @@ test-collect-cron:
 	python3 deploy/test_collect_dash_cron_install.py
 
 collect-cron-install:
-	bash deploy/collect-dash-cron/install.sh --enable
+	bash deploy/collect-dash-cron/install.sh --ensure
 
 collect-cron-check:
 	bash deploy/collect-dash-cron/install.sh --check
