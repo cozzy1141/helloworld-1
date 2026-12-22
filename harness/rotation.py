@@ -1796,6 +1796,11 @@ def _apply_create_rate_limit(out: Plan, cfg: RotationConfig, creates_last_hour: 
             if out.pool_state:
                 out.pool_state["top_up_blocked"] = "rate_limited"
                 out.pool_state["top_up_blocked_detail"] = f"近 1h 已创建 {used}/{cap}"
+                # 补位动作已被限流全部丢掉：不能再发布“错峰放行”残留字段，
+                # 否则 last_plan.pool_state 同时声称已放行与 rate_limited。
+                out.pool_state.pop("stagger_bypass", None)
+                out.pool_state.pop("stagger_bypass_detail", None)
+                out.pool_state.pop("stagger_wait_s", None)
         return
     kept = []
     issued = 0
