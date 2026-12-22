@@ -101,7 +101,10 @@ async function openPicker(win: any): Promise<void> {
 async function readCounts(win: any): Promise<Record<string, number>> {
   await openPicker(win);
   const counts: Record<string, number> = {};
-  for (const section of Array.from(win.document.querySelectorAll('[data-testid="model-menu"] .oa-model-section[data-provider]'))) {
+  const sections = Array.from(
+    win.document.querySelectorAll('[data-testid="model-menu"] .oa-model-section[data-provider]'),
+  ) as Element[];
+  for (const section of sections) {
     const provider = section.getAttribute("data-provider")!;
     counts[provider] = Number(section.querySelector(".oa-model-section-count")?.textContent ?? "0");
   }
