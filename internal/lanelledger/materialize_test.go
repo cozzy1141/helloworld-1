@@ -93,6 +93,95 @@ func TestUpsertMirrorTicketDoesNotClobberNativeQueueRow(t *testing.T) {
 	}
 }
 
+func TestMaterializeRefreshesLaneSnapshotProjection(t *testing.T) {
+	l, dir := testLedger(t)
+	ctx := context.Background()
+	now := time.Now()
+	opts := ReconcileOptions{
+		Now:            now,
+		TranscriptRoot: filepath.Join(dir, "transcripts"),
+		InboxRoot:      filepath.Join(dir, "inbox"),
+		LegacyQueueDB:  filepath.Join(dir, "missing-lane-queue.db"),
+		DispatchLedger: filepath.Join(dir, "missing-dispatches.jsonl"),
+		TasksPath:      filepath.Join(dir, "missing-tasks.jsonl"),
+		CodegDB:        filepath.Join(dir, "missing-codeg.db"),
+		SkipCodegSync:  true, SkipTaskSync: true,
+		DisableEvaluate: true, DisableSettle: true,
+		MaterializeQueueBindings: true,
+	}
+	if _, err := l.Register(ctx, RegisterInput{LaneID: "lane-refresh-1", State: StateQueued}); err != nil {
+		t.Fatalf("register lane: %v", err)
+	}
+	if _, err := l.ReconcileLanes(ctx, opts); err != nil {
+		t.Fatalf("reconcile queued: %v", err)
+	}
+	readSnapshot := func() bridgedb.LaneTicket {
+		t.Helper()
+		got, err := l.store.GetLaneTicket(ctx, "lane-snapshot:lane-refresh-1")
+		if err != nil {
+			t.Fatalf("snapshot row: %v", err)
+		}
+		return got
+	}
+	if got := readSnapshot(); got.State != "queued" {
+		t.Fatalf("initial snapshot state=%q want queued: %+v", got.State, got)
+	}
+	if _, err := l.Register(ctx, RegisterInput{LaneID: "lane-refresh-1", State: StateSettled}); err != nil {
+		t.Fatalf("settle lane: %v", err)
+	}
+	if _, err := l.ReconcileLanes(ctx, opts); err != nil {
+		t.Fatalf("reconcile settled: %v", err)
+	}
+	if got := readSnapshot(); got.State != "completed" || got.FinishedAt == 0 {
+		t.Fatalf("stale snapshot after settle: %+v want state=completed finished_at>0", got)
+	}
+}
+
+func TestMaterializeSupersedesLaneSnapshotWhenDispatchAppears(t *testing.T) {
+	l, dir := testLedger(t)
+	ctx := context.Background()
+	now := time.Now()
+	opts := ReconcileOptions{
+		Now:            now,
+		TranscriptRoot: filepath.Join(dir, "transcripts"),
+		InboxRoot:      filepath.Join(dir, "inbox"),
+		LegacyQueueDB:  filepath.Join(dir, "missing-lane-queue.db"),
+		DispatchLedger: filepath.Join(dir, "missing-dispatches.jsonl"),
+		TasksPath:      filepath.Join(dir, "missing-tasks.jsonl"),
+		CodegDB:        filepath.Join(dir, "missing-codeg.db"),
+		SkipCodegSync:  true, SkipTaskSync: true,
+		DisableEvaluate: true, DisableSettle: true,
+		MaterializeQueueBindings: true,
+	}
+	if _, err := l.Register(ctx, RegisterInput{LaneID: "lane-supersede-1", State: StateRunning}); err != nil {
+		t.Fatalf("register lane: %v", err)
+	}
+	if _, err := l.ReconcileLanes(ctx, opts); err != nil {
+		t.Fatalf("reconcile snapshot: %v", err)
+	}
+	if _, err := l.store.GetLaneTicket(ctx, "lane-snapshot:lane-supersede-1"); err != nil {
+		t.Fatalf("expected synthetic snapshot before dispatch: %v", err)
+	}
+	if _, err := l.Register(ctx, RegisterInput{
+		LaneID: "lane-supersede-1", DispatchID: "disp-supersede-1", State: StateRunning,
+	}); err != nil {
+		t.Fatalf("register real dispatch: %v", err)
+	}
+	if _, err := l.ReconcileLanes(ctx, opts); err != nil {
+		t.Fatalf("reconcile real dispatch: %v", err)
+	}
+	if _, err := l.store.GetLaneTicket(ctx, "lane-snapshot:lane-supersede-1"); err == nil {
+		t.Fatalf("stale synthetic snapshot survived a real dispatch identity")
+	}
+	got, err := l.store.GetLaneTicket(ctx, "disp-supersede-1")
+	if err != nil {
+		t.Fatalf("real dispatch queue row missing: %v", err)
+	}
+	if got.LaneID != "lane-supersede-1" || got.DispatchID != "disp-supersede-1" {
+		t.Fatalf("unexpected real dispatch row: %+v", got)
+	}
+}
+
 func TestMaterializeLaneWithoutDispatchIDCreatesStableQueueRowsAndGrows(t *testing.T) {
 	l, dir := testLedger(t)
 	ctx := context.Background()
@@ -117,7 +206,7 @@ func TestMaterializeLaneWithoutDispatchIDCreatesStableQueueRowsAndGrows(t *testi
 	if _, err := l.ReconcileLanes(ctx, opts); err != nil {
 		t.Fatalf("reconcile lane 1: %v", err)
 	}
-	tickets, err := l.store.QueryLaneQueue(ctx, bridgedb.LaneQueueQuery{Limit: 10})
+	tickets, err := l.store.QueryLaneQueue(ctx, bridgedb.LaneQueueQuery{Limit: 10, IncludeSnapshots: true})
 	if err != nil {
 		t.Fatalf("query lane 1: %v", err)
 	}
@@ -135,7 +224,7 @@ func TestMaterializeLaneWithoutDispatchIDCreatesStableQueueRowsAndGrows(t *testi
 	if _, err := l.ReconcileLanes(ctx, opts); err != nil {
 		t.Fatalf("reconcile lane 1 replay: %v", err)
 	}
-	tickets, err = l.store.QueryLaneQueue(ctx, bridgedb.LaneQueueQuery{Limit: 10})
+	tickets, err = l.store.QueryLaneQueue(ctx, bridgedb.LaneQueueQuery{Limit: 10, IncludeSnapshots: true})
 	if err != nil {
 		t.Fatalf("query replay: %v", err)
 	}
@@ -159,7 +248,7 @@ func TestMaterializeLaneWithoutDispatchIDCreatesStableQueueRowsAndGrows(t *testi
 	if _, err := l.ReconcileLanes(ctx, opts); err != nil {
 		t.Fatalf("reconcile lane 2: %v", err)
 	}
-	tickets, err = l.store.QueryLaneQueue(ctx, bridgedb.LaneQueueQuery{Limit: 10})
+	tickets, err = l.store.QueryLaneQueue(ctx, bridgedb.LaneQueueQuery{Limit: 10, IncludeSnapshots: true})
 	if err != nil {
 		t.Fatalf("query lane 2: %v", err)
 	}

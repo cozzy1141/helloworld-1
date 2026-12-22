@@ -15,6 +15,10 @@ import (
 type LaneQueueQuery struct {
 	State string
 	Limit int
+	// IncludeSnapshots keeps owner-derived lane projection rows (the reserved
+	// lane-snapshot: dispatch prefix). They mirror a lane, not a ticket, so
+	// display/list readers exclude them by default.
+	IncludeSnapshots bool
 }
 
 // LaneQueueStats is the subset of lanequeue.Stats derivable from lane_queue.
@@ -154,10 +158,13 @@ func (s *Store) QueryLaneQueue(ctx context.Context, q LaneQueueQuery) ([]LaneTic
 	if limit > 1000 {
 		limit = 1000
 	}
-	sqlText := `SELECT ` + s.laneTicketReadCols() + ` FROM lane_queue`
+	sqlText := `SELECT ` + s.laneTicketReadCols() + ` FROM lane_queue WHERE ` + laneSnapshotExcludeExpr()
 	args := []any{}
+	if q.IncludeSnapshots {
+		sqlText = `SELECT ` + s.laneTicketReadCols() + ` FROM lane_queue WHERE 1=1`
+	}
 	if q.State != "" {
-		sqlText += ` WHERE state=?`
+		sqlText += ` AND state=?`
 		args = append(args, q.State)
 	}
 	sqlText += ` ORDER BY CASE state
@@ -195,13 +202,51 @@ func (s *Store) GetLaneTicket(ctx context.Context, ref string) (LaneTicket, erro
 	return t, err
 }
 
+// DeleteLaneSnapshots removes the owner-derived lane projection rows for a
+// lane. A snapshot is superseded once the lane gains a real dispatch identity.
+func (s *Store) DeleteLaneSnapshots(ctx context.Context, laneID string) (int64, error) {
+	if s.degraded != "" {
+		return 0, fmt.Errorf("bridgedb: degraded: %s", s.degraded)
+	}
+	laneID = strings.TrimSpace(laneID)
+	if laneID == "" {
+		return 0, nil
+	}
+	res, err := s.db.ExecContext(ctx,
+		`DELETE FROM lane_queue WHERE lane_id=? AND authority=? AND instr(dispatch_id, ?) = 1`,
+		laneID, LaneAuthorityLegacyMirror, LaneSnapshotDispatchPrefix)
+	if err != nil {
+		return 0, fmt.Errorf("bridgedb: delete lane snapshots: %w", err)
+	}
+	return res.RowsAffected()
+}
+
+// LaneSnapshotDispatchPrefix namespaces owner-derived lane projections in
+// lane_queue. Such a row mirrors a lane's state; it is not an enqueueable
+// ticket and must not appear in queue/list/dash ticket views.
+const LaneSnapshotDispatchPrefix = "lane-snapshot:"
+
+// IsLaneSnapshotDispatchID reports whether dispatchID is an owner-derived lane
+// snapshot rather than a real queue ticket.
+func IsLaneSnapshotDispatchID(dispatchID string) bool {
+	return strings.HasPrefix(strings.TrimSpace(dispatchID), LaneSnapshotDispatchPrefix)
+}
+
+// laneSnapshotExcludeExpr is the SQL form of !IsLaneSnapshotDispatchID. instr
+// keeps the match exact-prefix and case-sensitive like the Go predicate.
+func laneSnapshotExcludeExpr() string {
+	return `instr(dispatch_id, '` + LaneSnapshotDispatchPrefix + `') <> 1`
+}
+
 // LaneQueueStats returns per-state counts for dash/list. The totals, oldest
 // timestamp and authority count describe the same snapshot, not just one page.
+// Owner-derived lane snapshots are excluded: they are lane projections, not
+// queue tickets, and must not inflate depth.
 func (s *Store) LaneQueueStats(ctx context.Context) (LaneQueueStats, error) {
 	var st LaneQueueStats
 	rows, err := s.db.QueryContext(ctx, `SELECT state, COUNT(*),
 		COUNT(CASE WHEN `+s.laneAuthorityReadExpr()+`=? THEN 1 END), MIN(enqueued_at)
-		FROM lane_queue GROUP BY state`, LaneAuthorityLegacyMirror)
+		FROM lane_queue WHERE `+laneSnapshotExcludeExpr()+` GROUP BY state`, LaneAuthorityLegacyMirror)
 	if err != nil {
 		return st, fmt.Errorf("bridgedb: lane stats: %w", err)
 	}

@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"strings"
+
+	"github.com/stickland1101/bridge/internal/bridgedb"
 )
 
 // QueueEntriesFromUnified reads lane_queue rows from the unified DB and maps
@@ -32,7 +34,7 @@ func (l *Ledger) QueueEntriesFromUnified(ctx context.Context) ([]QueueEntry, err
 		// Lane snapshots are synthetic queue rows derived from lanes that never
 		// had a real dispatch_id. Do not feed them back into lane fields or the
 		// dispatch plan as if they were real queue tickets.
-		if isLaneSnapshotDispatchID(e.DispatchID) {
+		if bridgedb.IsLaneSnapshotDispatchID(e.DispatchID) {
 			continue
 		}
 		if strings.HasPrefix(strings.TrimSpace(payload), "{") {

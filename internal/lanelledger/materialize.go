@@ -72,21 +72,40 @@ func (l *Ledger) materializeQueueBindings(ctx context.Context, opts ReconcileOpt
 	// from inbox/tasks/codeg without a dispatch_id: every reconciled lane gets a
 	// real queue snapshot row. Lanes without a dispatch identity use a stable,
 	// namespaced synthetic id so repeated ticks stay idempotent and never
-	// collide with real dispatch ids.
+	// collide with real dispatch ids. Snapshots are derived data: refresh them
+	// from the lane on every tick and drop them once a real identity appears.
 	for _, lane := range lanes {
 		laneID := strings.TrimSpace(lane.LaneID)
 		if laneID == "" {
 			continue
 		}
-		d := strings.TrimSpace(lane.DispatchID)
+		realDispatch := strings.TrimSpace(lane.DispatchID)
+		d := realDispatch
 		if d == "" {
 			d = laneSnapshotDispatchID(laneID)
 		}
-		if _, err := l.store.GetLaneTicket(ctx, d); err == nil {
+		existing, err := l.store.GetLaneTicket(ctx, d)
+		if err == nil {
+			// A snapshot mirrors its lane: keep it current instead of freezing
+			// the state/depth recorded on the first tick.
+			if bridgedb.IsLaneSnapshotDispatchID(existing.DispatchID) {
+				if rerr := l.refreshLaneSnapshot(ctx, lane, existing); rerr != nil {
+					addErr("refresh lane queue snapshot %s: %v", laneID, rerr)
+				}
+			}
 			continue
-		} else if !errors.Is(err, bridgedb.ErrNotFound) {
+		}
+		if !errors.Is(err, bridgedb.ErrNotFound) {
 			addErr("lookup queue %s: %v", d, err)
 			continue
+		}
+		if realDispatch != "" {
+			// A real dispatch identity supersedes the derived snapshot; keeping
+			// it would leave a stale lane row and block the real ticket below.
+			if _, derr := l.store.DeleteLaneSnapshots(ctx, laneID); derr != nil {
+				addErr("delete lane queue snapshot %s: %v", laneID, derr)
+				continue
+			}
 		}
 		exists, err := l.laneHasQueueRow(ctx, laneID)
 		if err != nil {
@@ -100,20 +119,7 @@ func (l *Ledger) materializeQueueBindings(ctx context.Context, opts ReconcileOpt
 		if ticketID == "" {
 			ticketID = dispatchTicketID(d)
 		}
-		payload, _ := json.Marshal(map[string]any{
-			"legacy": "lanes", "external_id": lane.ExternalID,
-		})
-		in := bridgedb.LaneTicket{
-			TicketID: ticketID, DispatchID: d, LaneID: laneID,
-			WorkingDir: lane.Folder, PayloadJSON: string(payload),
-			State: queueStateFromLane(lane.State), Backend: "",
-			MaxAttempts:  lanequeue.DefaultMaxAttempts,
-			EnqueuedAt:   firstPositive(lane.QueuedAt, lane.CreatedAt),
-			UpdatedAt:    firstPositive(lane.UpdatedAt, lane.CreatedAt),
-			DispatchedAt: lane.DispatchedAt,
-			FinishedAt:   firstPositive(lane.FinishedAt, lane.SettledAt),
-		}
-		if err := l.upsertMirrorTicket(ctx, in); err != nil {
+		if err := l.upsertMirrorTicket(ctx, queueTicketForLane(lane, ticketID, d)); err != nil {
 			addErr("lane queue snapshot %s: %v", laneID, err)
 		}
 	}
@@ -172,19 +178,48 @@ func (l *Ledger) laneHasQueueRow(ctx context.Context, laneID string) (bool, erro
 // lane that has never had a real dispatch_id. The prefix keeps it disjoint
 // from real dispatch ids.
 func laneSnapshotDispatchID(laneID string) string {
-	id := laneSnapshotDispatchPrefix + laneID
+	id := bridgedb.LaneSnapshotDispatchPrefix + laneID
 	if len(id) <= 512 {
 		return id
 	}
 	sum := sha256.Sum256([]byte(laneID))
-	return laneSnapshotDispatchPrefix + hex.EncodeToString(sum[:24])
+	return bridgedb.LaneSnapshotDispatchPrefix + hex.EncodeToString(sum[:24])
 }
 
-func isLaneSnapshotDispatchID(dispatchID string) bool {
-	return strings.HasPrefix(strings.TrimSpace(dispatchID), laneSnapshotDispatchPrefix)
+// queueTicketForLane maps a reconciled lane onto the lane_queue row shape. The
+// same mapping creates and refreshes the derived snapshot.
+func queueTicketForLane(lane Lane, ticketID, dispatchID string) bridgedb.LaneTicket {
+	payload, _ := json.Marshal(map[string]any{
+		"legacy": "lanes", "external_id": lane.ExternalID,
+	})
+	return bridgedb.LaneTicket{
+		TicketID: ticketID, DispatchID: dispatchID, LaneID: strings.TrimSpace(lane.LaneID),
+		WorkingDir: lane.Folder, PayloadJSON: string(payload),
+		State: queueStateFromLane(lane.State), Backend: "",
+		MaxAttempts:  lanequeue.DefaultMaxAttempts,
+		EnqueuedAt:   firstPositive(lane.QueuedAt, lane.CreatedAt),
+		UpdatedAt:    firstPositive(lane.UpdatedAt, lane.CreatedAt),
+		DispatchedAt: lane.DispatchedAt,
+		FinishedAt:   firstPositive(lane.FinishedAt, lane.SettledAt),
+	}
 }
 
-const laneSnapshotDispatchPrefix = "lane-snapshot:"
+// refreshLaneSnapshot keeps a derived snapshot aligned with its lane. The row
+// is not a ticket, so a state correction must win even if the lane timestamp
+// did not advance; updated_at stays monotonic for the upsert guard.
+func (l *Ledger) refreshLaneSnapshot(ctx context.Context, lane Lane, existing bridgedb.LaneTicket) error {
+	in := queueTicketForLane(lane, existing.TicketID, existing.DispatchID)
+	if in.State == existing.State && in.WorkingDir == existing.WorkingDir &&
+		in.PayloadJSON == existing.PayloadJSON && in.EnqueuedAt == existing.EnqueuedAt &&
+		in.DispatchedAt == existing.DispatchedAt && in.FinishedAt == existing.FinishedAt {
+		return nil
+	}
+	if in.UpdatedAt <= existing.UpdatedAt {
+		in.UpdatedAt = existing.UpdatedAt + 1
+	}
+	_, err := l.store.UpsertLaneTicket(ctx, in)
+	return err
+}
 
 // upsertMirrorTicket writes a legacy-mirror snapshot without ever clobbering
 // native queue rows (EnqueueLane owns those). Existing mirror rows keep their
