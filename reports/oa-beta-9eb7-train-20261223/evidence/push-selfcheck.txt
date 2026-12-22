@@ -1,0 +1,8 @@
+# push self-check snapshots 2026-12-22T23:57:33Z
+# checkpoint head (first push)
+8f7b5bded4b2296c11081b266e178844b3de9586 refs/heads/fix/oa-beta-9eb7-train-20261223
+# report head before this self-check commit
+1bca550dc8694a5386682b03c6e3294964b3a27c refs/heads/fix/oa-beta-9eb7-train-20261223
+# git ls-remote (at 23:57:33Z)
+1bca550dc8694a5386682b03c6e3294964b3a27c	refs/heads/fix/oa-beta-9eb7-train-20261223
+# final marker head is re-checked by ls-remote immediately before lane done
