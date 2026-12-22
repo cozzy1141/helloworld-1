@@ -569,16 +569,41 @@ def _seed_bridge_rows(db: Path) -> None:
         con.close()
 
 
+def _table_columns(con: sqlite3.Connection, table: str) -> set[str]:
+    return {row[1] for row in con.execute(f'PRAGMA table_info("{table}")')}
+
+
 def _seed_pipeline_rows(db: Path) -> None:
     now = int(time.time() * 1000)
     con = sqlite3.connect(str(db))
     try:
-        con.execute("CREATE TABLE changes(change_id TEXT PRIMARY KEY, state TEXT NOT NULL, created_at INTEGER NOT NULL)")
-        con.execute("CREATE TABLE trains(train_id TEXT PRIMARY KEY, state TEXT NOT NULL, created_at INTEGER NOT NULL)")
-        con.execute("CREATE TABLE pipeline_events(event_id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, created_at INTEGER NOT NULL)")
-        con.execute("INSERT INTO changes(change_id, state, created_at) VALUES('chg-fixture-1','merged',?)", (now,))
-        con.execute("INSERT INTO trains(train_id, state, created_at) VALUES('train-fixture-1','deployed',?)", (now,))
-        con.execute("INSERT INTO pipeline_events(kind, created_at) VALUES('train.deployed',?)", (now,))
+        # After the pipeline-tables migration the real tables already exist
+        # with the production schema; seed real columns instead of trying to
+        # recreate a minimal fixture table. Keep the legacy fallback for an
+        # older DB that predates that migration.
+        change_cols = _table_columns(con, "changes")
+        if "created_at_ms" in change_cols:
+            con.execute(
+                "INSERT INTO changes(change_id, state, created_at_ms, updated_at_ms) VALUES(?,?,?,?)",
+                ("chg-fixture-1", "merged", now, now),
+            )
+            con.execute(
+                "INSERT INTO trains(train_id, change_id, state, phase, created_at_ms, updated_at_ms) "
+                "VALUES(?,?,?,?,?,?)",
+                ("train-fixture-1", "chg-fixture-1", "deployed", "observed", now, now),
+            )
+            con.execute(
+                "INSERT INTO pipeline_events(event_key, change_id, train_id, kind, created_at_ms) "
+                "VALUES(?,?,?,?,?)",
+                ("train:train-fixture-1:deployed", "chg-fixture-1", "train-fixture-1", "train.deployed", now),
+            )
+        else:
+            con.execute("CREATE TABLE changes(change_id TEXT PRIMARY KEY, state TEXT NOT NULL, created_at INTEGER NOT NULL)")
+            con.execute("CREATE TABLE trains(train_id TEXT PRIMARY KEY, state TEXT NOT NULL, created_at INTEGER NOT NULL)")
+            con.execute("CREATE TABLE pipeline_events(event_id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, created_at INTEGER NOT NULL)")
+            con.execute("INSERT INTO changes(change_id, state, created_at) VALUES('chg-fixture-1','merged',?)", (now,))
+            con.execute("INSERT INTO trains(train_id, state, created_at) VALUES('train-fixture-1','deployed',?)", (now,))
+            con.execute("INSERT INTO pipeline_events(kind, created_at) VALUES('train.deployed',?)", (now,))
         con.commit()
     finally:
         con.close()
