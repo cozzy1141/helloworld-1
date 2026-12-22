@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -569,6 +570,270 @@ class DiskRetentionTest(unittest.TestCase):
                                  "--session-git-root", str(self.tmp / "no-git"))
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertFalse(gz.exists())
+
+
+class DiskRetentionUncoveredSourcesTest(unittest.TestCase):
+    """FAIL_TO_PASS: previously uncovered growth sources.
+
+    Fixture: an old settled lane-inbox directory, an old unsettled lane, a
+    recent done lane, a gap/malformed lane, old + recent lane_events rows, and
+    a real non-empty bridge.db WAL copied from an open WAL writer. Before the
+    fix disk-retention reports neither lane-inbox nor bridge.db candidates and
+    apply cannot reclaim them.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls._build_tmp = tempfile.TemporaryDirectory(prefix="disk-retention-bin-")
+        cls.bridge_bin = Path(cls._build_tmp.name) / "bridge"
+        root = HERE.parent
+        proc = subprocess.run(
+            ["go", "build", "-o", str(cls.bridge_bin), "./cmd/bridge"],
+            cwd=str(root), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError("go build ./cmd/bridge failed rc=%d: %s" % (
+                proc.returncode, proc.stdout + proc.stderr))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._build_tmp.cleanup()
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="disk-retention-gap-")
+        self.tmp = Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+        self.tree = self.tmp / "tree"
+        self.tree.mkdir()
+        self.inbox = self.tree / "lane-inbox"
+        self.inbox.mkdir()
+        self.db = self.tree / "bridge.db"
+        self.idx = self.tmp / "index.jsonl"
+        self.lock = self.tmp / "lock"
+        self.state = self.tmp / "state.json"
+        old = time.time() - 60 * 86400
+
+        def lane(name, kinds, age_days, skip_seq=None):
+            d = self.inbox / name
+            d.mkdir(parents=True)
+            seq = 1
+            for kind in kinds:
+                if skip_seq and seq == skip_seq:
+                    seq += 1
+                stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(
+                    time.time() - age_days * 86400 + seq))
+                p = d / ("%d-%s-%s.json" % (seq, kind, stamp))
+                doc = {"v": 1, "lane_id": name, "external_id": "ext-" + name,
+                       "seq": seq, "kind": kind, "summary": "fixture",
+                       "ts": int(time.time() - age_days * 86400)}
+                if kind == "done":
+                    doc.update({"marker": "FIXTURE-DONE",
+                                "branch": "fix/fixture",
+                                "commit": "abcdef1"})
+                p.write_text(json.dumps(doc) + "\n")
+                p_ts = time.time() - age_days * 86400 + seq
+                os.utime(p, (p_ts, p_ts))
+                seq += 1
+            ts = time.time() - age_days * 86400
+            os.utime(d, (ts, ts))
+            return d
+
+        self.done_old = lane("lane-done-old", ["start", "done"], 60)
+        self.start_old = lane("lane-start-old", ["start"], 60)
+        self.blocked_old = lane("lane-blocked-old", ["start", "blocked"], 60)
+        self.gap_old = lane("lane-gap-old", ["start", "done"], 60, skip_seq=2)
+        self.done_recent = lane(
+            "lane-done-recent", ["start", "done"], 0.5)
+        self.alert_old = lane(
+            "disk-watermark-alerts", ["start", "done"], 60)
+        self.assertTrue(any("-done-" in p.name and p.name.endswith(".json")
+                            for p in self.done_old.iterdir()))
+        done_bytes = sum(p.stat().st_size for p in self.done_old.iterdir())
+        self.assertTrue(done_bytes > 0)
+        self.done_bytes = done_bytes
+
+        # Build a real schema v13 DB with old + recent lane_events, then leave
+        # a real non-empty WAL in the fixture by copying from an open writer.
+        src = self.tmp / "src.db"
+        proc = subprocess.run(
+            [str(self.bridge_bin), "db", "-db", str(src), "migrate", "-json"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            check=False)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        old_ms = int((time.time() - 60 * 86400) * 1000)
+        recent_ms = int((time.time() - 3600) * 1000)
+        conn = sqlite3.connect(str(src))
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA wal_autocheckpoint=0")
+        for i in range(5):
+            conn.execute(
+                "INSERT INTO lane_events(lane_id,kind,from_state,to_state,"
+                "source,external_id,reason,payload_json,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                ("old-lane-%d" % i, "transition", "a", "b", "test", "ext",
+                 "old", json.dumps({"pad": "x" * 512}), old_ms + i))
+        for i in range(2):
+            conn.execute(
+                "INSERT INTO lane_events(lane_id,kind,reason,created_at) "
+                "VALUES(?,?,?,?)",
+                ("recent-lane-%d" % i, "tick", "recent", recent_ms + i))
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        conn.commit()
+        conn.close()
+        # Reopen WAL without checkpointing and copy the open files.
+        writer = sqlite3.connect(str(src))
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute(
+            "INSERT INTO lane_events(lane_id,kind,reason,created_at) "
+            "VALUES(?,?,?,?)", ("wal-lane", "tick", "wal", recent_ms + 9))
+        writer.commit()
+        for suffix in ("", "-wal", "-shm"):
+            sp = Path(str(src) + suffix)
+            if sp.exists():
+                shutil.copy2(sp, Path(str(self.db) + suffix))
+        writer.close()
+        self.assertTrue(Path(str(self.db) + "-wal").exists())
+        self.assertTrue(Path(str(self.db) + "-wal").stat().st_size > 0)
+        self.wal_bytes = Path(str(self.db) + "-wal").stat().st_size
+
+    def run_tool(self, *extra, env=None):
+        e = dict(os.environ)
+        e["TMPDIR"] = str(self.tmp)
+        e.pop("BRIDGE_DISK_RETENTION_DISABLED", None)
+        if env:
+            e.update(env)
+        cmd = [sys.executable, str(TOOL),
+               "--root", str(self.tree),
+               "--config", str(POLICY),
+               "--index", str(self.idx),
+               "--lock", str(self.lock),
+               "--state", str(self.state),
+               "--bridge-bin", str(self.bridge_bin),
+               "--lane-inbox-root", str(self.tmp / "alert-inbox"),
+               "--now", str(time.time())] + list(extra)
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True, env=e,
+                              check=False)
+        events = []
+        for line in proc.stdout.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                events.append(json.loads(line))
+            except json.JSONDecodeError:
+                pass
+        return proc, events
+
+    @staticmethod
+    def items(events):
+        return [e for e in events if e.get("event") == "item"]
+
+    @staticmethod
+    def summary(events):
+        found = [e for e in events if e.get("event") == "summary"]
+        return found[-1] if found else {}
+
+    def test_dry_run_reports_lane_inbox_and_bridge_db_without_mutation(self):
+        before = tree_digest(self.tree)
+        proc, ev = self.run_tool("--disk-free-gib", "8.0")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(tree_digest(self.tree), before,
+                         "over-watermark dry-run must not write any source")
+        items = self.items(ev)
+        by_path = {e.get("path"): e for e in items}
+        done = by_path.get(str(self.done_old))
+        self.assertIsNotNone(done, items)
+        self.assertEqual(done.get("data_class"), "lane-inbox")
+        self.assertEqual(done.get("action"), "delete-lane-inbox")
+        self.assertEqual(done.get("bytes"), self.done_bytes)
+        # PASS_TO_PASS: unsettled/in-flight, malformed/gap, recent and alert
+        # lanes are never candidates.
+        for keep, word in ((self.start_old, "unsettled"),
+                           (self.blocked_old, "unsettled"),
+                           (self.gap_old, "uncertain"),
+                           (self.done_recent, "recent"),
+                           (self.alert_old, "alert-lane")):
+            rec = by_path.get(str(keep))
+            self.assertIsNotNone(rec, (keep, items))
+            self.assertEqual(rec.get("action"), "skip", rec)
+            self.assertIn(word, rec.get("reason", ""), rec)
+        db_items = [e for e in items
+                    if e.get("data_class") == "bridge-db-lane-events"]
+        self.assertTrue(db_items, items)
+        self.assertEqual(db_items[0].get("action"), "prune-lane-events")
+        self.assertGreater(db_items[0].get("bytes", 0), 0)
+        wal_items = [e for e in items
+                     if e.get("data_class") == "bridge-db-wal"]
+        self.assertTrue(wal_items, items)
+        self.assertEqual(wal_items[0].get("action"), "checkpoint-wal")
+        self.assertGreaterEqual(wal_items[0].get("bytes", 0), self.wal_bytes)
+        s = self.summary(ev)
+        self.assertEqual((s.get("mode"), s.get("tier")), ("dry-run", "critical"))
+        self.assertGreater(s.get("reclaimed_bytes", 0), 0)
+
+    def test_watermark_tier_gating_and_escape_zero_write(self):
+        # normal: lane-inbox + bridge-db explicitly deferred
+        proc, ev = self.run_tool("--disk-free-gib", "100")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        for e in self.items(ev):
+            if e.get("data_class") in ("lane-inbox", "bridge-db-lane-events",
+                                       "bridge-db-wal"):
+                self.assertEqual(e.get("action"), "skip", e)
+                if e.get("data_class") != "lane-inbox" \
+                        or e.get("path") == str(self.done_old):
+                    self.assertIn("defer-tier-normal", e.get("reason", ""), e)
+        # low: watermark triggers real candidate actions
+        proc, ev = self.run_tool("--disk-free-gib", "9.0")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        actions = {e.get("action") for e in self.items(ev)
+                   if e.get("data_class") in (
+                       "lane-inbox", "bridge-db-lane-events", "bridge-db-wal")}
+        self.assertIn("delete-lane-inbox", actions)
+        self.assertIn("prune-lane-events", actions)
+        self.assertIn("checkpoint-wal", actions)
+        # escape on: apply succeeds report-only and writes nothing
+        before = tree_digest(self.tree)
+        proc, ev = self.run_tool(
+            "--disk-free-gib", "8.0", "--apply", "--apply-ack", APPLY_ACK,
+            env={"BRIDGE_DISK_RETENTION_DISABLED": "1"})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        s = self.summary(ev)
+        self.assertEqual((s.get("escape"), s.get("halted")), ("on", True))
+        self.assertEqual(tree_digest(self.tree), before)
+        self.assertTrue(self.done_old.exists())
+
+    def test_apply_reclaims_fixture_and_is_idempotent(self):
+        proc, ev = self.run_tool("--disk-free-gib", "8.0")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        predicted = self.summary(ev).get("reclaimed_bytes", 0)
+        proc, ev = self.run_tool(
+            "--disk-free-gib", "8.0", "--apply", "--apply-ack", APPLY_ACK)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        s = self.summary(ev)
+        self.assertEqual(s.get("mode"), "apply")
+        self.assertEqual(s.get("reclaimed_bytes"), predicted)
+        self.assertFalse(self.done_old.exists())
+        for keep in (self.start_old, self.blocked_old, self.gap_old,
+                     self.done_recent, self.alert_old):
+            self.assertTrue(keep.exists(), keep)
+        wal_path = Path(str(self.db) + "-wal")
+        self.assertTrue(not wal_path.exists() or wal_path.stat().st_size == 0)
+        conn = sqlite3.connect(str(self.db))
+        rows = [r[0] for r in conn.execute(
+            "SELECT lane_id FROM lane_events ORDER BY event_id")]
+        conn.close()
+        self.assertFalse(any(r.startswith("old-lane-") for r in rows), rows)
+        self.assertTrue(any(r.startswith("recent-lane-") for r in rows), rows)
+        # second apply is idempotent / zero reclaim
+        proc, ev = self.run_tool(
+            "--disk-free-gib", "8.0", "--apply", "--apply-ack", APPLY_ACK)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        s2 = self.summary(ev)
+        self.assertEqual(s2.get("reclaimed_bytes"), 0)
+        self.assertEqual(s2.get("actions"), 0)
 
 
 if __name__ == "__main__":

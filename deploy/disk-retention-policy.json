@@ -37,21 +37,27 @@
         "transcripts_archive": true,
         "trim_backups": false,
         "reclaim_session_git": false,
-        "delete_expired_archives": false
+        "delete_expired_archives": false,
+        "lane_inbox_cleanup": false,
+        "bridge_db_maintenance": false
       },
       "low": {
         "description": "low free space: accelerate reclamation of settled backups and merged/pushed session-git snapshots; archives are still kept",
         "transcripts_archive": true,
         "trim_backups": true,
         "reclaim_session_git": true,
-        "delete_expired_archives": false
+        "delete_expired_archives": false,
+        "lane_inbox_cleanup": true,
+        "bridge_db_maintenance": true
       },
       "critical": {
         "description": "critical free space: additionally delete oldest already-archived transcripts past archive retention only after gzip decompress and index lookup verify",
         "transcripts_archive": true,
         "trim_backups": true,
         "reclaim_session_git": true,
-        "delete_expired_archives": true
+        "delete_expired_archives": true,
+        "lane_inbox_cleanup": true,
+        "bridge_db_maintenance": true
       }
     }
   },
@@ -85,6 +91,24 @@
       "refs/heads/master"
     ],
     "in_flight": "recent snapshot, dirty worktree, missing repo/head, or branch not verifiably merged/pushed; uncertain is kept"
+  },
+  "lane_inbox": {
+    "root": "~/.local/state/bridge/lane-inbox",
+    "settled_after_hours": 24,
+    "alert_lanes": [
+      "disk-watermark-alerts"
+    ],
+    "safety": "only settled done lanes older than settled_after_hours without gaps/duplicates/malformed files or unknown entries; alert lanes, unsettled/in-flight lanes and uncertain lanes are always kept"
+  },
+  "bridge_db": {
+    "path": "~/.local/state/bridge/bridge.db",
+    "bridge_bin_env": "BRIDGE_BIN",
+    "lane_events": {
+      "max_age_days": 30,
+      "max_rows": 200000
+    },
+    "wal_checkpoint_mode": "TRUNCATE",
+    "safety": "delegates to bridge db prune-lane-events / checkpoint-wal (explicit-only maintenance); dry-run inventory is zero-write (passive read / stat), and only low/critical tiers execute under the round cap"
   },
   "protection": {
     "codeg_data_paths": [
