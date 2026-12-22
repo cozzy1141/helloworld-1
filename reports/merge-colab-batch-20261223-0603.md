@@ -3,8 +3,9 @@
 - 任务 / 本支：`fix/merge-colab-batch-20261223-0603`
 - marker：`MERGE-COLAB-BATCH-0603-DONE`
 - 性质：单写者 merge 批，只合 `beta`；不推 `main`，不部署。
-- `beta` before：`372384d65a499170db3867d06cc81f39f065f571`
-- 8136 防双合核验：`fix/merge-colab-batch-20261223-0518@cac687b9daccb4156df99dde1cc7bf4688ee2de0` 已含 8120/8095/8127 三个顺序 `--no-ff` merge（`f4cfdf9` → `de80fb7` → `cac687b`），但**尚未进入远端 `beta`**（`beta` 仍是 `372384d`，`0518` 不是 `beta` 祖先，`beta` 是 `0518` 祖先）。本后继支直接继承 `0518` 的整合提交作为基线，避免重复合并；三源支均为该基线祖先，逐支跳过重复 merge。
+- `beta` 初始 before：`372384d65a499170db3867d06cc81f39f065f571`
+- 并发变化（已协调）：运行中远端 `beta` 由并发 8136 收尾（`8b87399b` 0518 报告）与 0633 批推进至 `547fb08adfd8cc8c1642aeaf26097bed3ff9ee73`；本支首次 `beta` 推送被 non-fast-forward 拒绝（未写 `beta`），随后无强推并入 `origin/beta@547fb08`（合并 `fdef0d38`），最终报告提交后单次快进推 `beta`。
+- 8136 防双合核验：`fix/merge-colab-batch-20261223-0518@cac687b9daccb4156df99dde1cc7bf4688ee2de0` 已含 8120/8095/8127 三个顺序 `--no-ff` merge（`f4cfdf9` → `de80fb7` → `cac687b`）。运行初期 `beta` 仍为 `372384d`（`0518` 未进 `beta`），本支继承 `0518` 作为基线避免重复合并；随后 8136 收尾推入 `8b87399b`，并发新 `beta@547fb08` 已包含 0518 与三源支，故本支合并新 `beta` 后不重复 merge。
 - 候选与处理：
   - 8120：`fix/instabox-executor-canary-prep-20261223@6899ca7c202f0bb9b160be3feb9d0b70352548a7` → 已由 8136 支合并并继承；相对 `beta` 独有 2 提交，已祖先跳过
   - 8095：`fix/supply-watermark-alert-20261223@c55f119e1f3657929193bd361c98d8c880f54778` → 已由 8136 支合并并继承；相对 `beta` 独有 2 提交，已祖先跳过
@@ -43,6 +44,8 @@ c55f119e1f3657929193bd361c98d8c880f54778	refs/heads/fix/supply-watermark-alert-2
 | marker | `INSTABOX-EXECUTOR-CANARY-PREP-DONE` | `SUPPLY-WATERMARK-ALERT-DONE` | `UNICOM-ROUTING-SHADOW-DONE` |
 | 冲突预检 `merge-tree --write-tree beta <src>` | rc=0 tree `4f616ef0...` | rc=0 tree `0ecd9f96...` | rc=0 tree `8ad9405d...` |
 | 结论 | 可合（已由 8136 支合并，本支跳过重复 merge） | 可合（同上） | 可合（同上） |
+
+并发推进后的远端 `beta@547fb08` 已包含 `0518@8b87399b`，因此三源支亦为新 `beta` 祖先；本支并入新 `beta` 后无重复 merge、无冲突。
 
 ## 2. 合并（不强合、无冲突）
 
@@ -98,7 +101,38 @@ FULLTEST_RC=1
 2. **既有 8097 fail-first 预期红 4 项**：`tests/test_cred_traffic_s2_mirror_gate_20261223.py::test_gate_*`，原因 `harness/cred_mirror.py` 尚未接线（已在 `beta@372384d` 的 0418 批登记），非本批新增。
 3. **既有 `test_executor_lease.py` 清理竞态 1 项**：`LeaseManagerTest::test_ttl_monitor_stops_expired_lease` 在 `tearDown` 报 `OSError: [Errno 39] Directory not empty`；单测复跑 3 次结果 `1 failed / 2 passed`（另次 6.32s fail、5.17s pass、2.25s pass），基线同单测 3 次全过；属既有临时目录清理偶发，非本批改动文件导致。
 
-### 3.3 受影响模块真实冒烟（非仅 unit/build）
+### 3.3 并发协调后复验（并入 `origin/beta@547fb08` 的最终树）
+
+```text
+$ TMPDIR=/tmp/colab-merge0603-01a29fcb/reconcile-target PYTHONPATH=.:harness \
+    python3 -m pytest -q -p no:cacheprovider \
+    tests/test_executor_canary_20261223.py tests/test_supply_watermark_alert_20261223.py \
+    tests/test_routing_shadow_20261223.py tests/test_unicom_accept_20261223.py \
+    tests/test_rotation_controller.py tests/test_pool_scaleout_optimizations.py \
+    tests/test_supply_policy.py tests/test_bringup_backoff_counted_20261220.py \
+    tests/test_rotation.py
+470 passed, 10 subtests passed in 14.54s
+RECONCILE_TARGET_RC=0
+```
+
+协调后复跑真实冒烟：
+
+```text
+$ TMPDIR=/tmp/colab-merge0603-01a29fcb/reconcile-smoke/supply python3 tests/smoke_supply_watermark_alert_20261223.py
+SMOKE_OK
+RECONCILE_SUPPLY_SMOKE_RC=0
+
+$ TMPDIR=/tmp/colab-merge0603-01a29fcb/reconcile-smoke/routing python3 tests/smoke_routing_shadow_20261223.py
+SMOKE rows=2 selected=unicom-relay-8101 applied=False relay_health=online relay_cpu=2 relay_mem_avail=10434MB
+SMOKE-ROUTING-SHADOW-PASS
+RECONCILE_ROUTING_SMOKE_RC=0
+
+$ TMPDIR=/tmp/colab-merge0603-01a29fcb/reconcile-smoke python3 harness/executor_canary.py --self-test
+SELFTEST=PASS cases=20
+RECONCILE_CANARY_SELFTEST_RC=0
+```
+
+### 3.4 受影响模块真实冒烟（非仅 unit/build）
 
 冒烟汇总：8095 真实 `RotationController.tick` 水位路径 **PASS**（`SMOKE_OK`/rc=0）；8127 真实 `routing_shadow` 测量+决策+落盘路径 **PASS**（`SMOKE-ROUTING-SHADOW-PASS`/rc=0）；8120 真启动/真子进程探针 **PASS**（`SELFTEST=PASS cases=20`/rc=0，spawn 探针 `transcript_growth PASS`，总体因缺 dispatch ledger/terminal lease 为 `UNKNOWN`/rc=2，不以 UNKNOWN 冒充 PASS）；`unicom_accept` 真跑为 `UNKNOWN`/rc=3，无假 PASS。
 
@@ -157,8 +191,9 @@ UNICOM_ACCEPT_RC=3
 
 ## 4. `beta` 推送与源支删除
 
-- `beta` before：`372384d65a499170db3867d06cc81f39f065f571`
-- 合并提交（继承 8136 支）：`f4cfdf9`（8120）、`de80fb7`（8095）、`cac687b`（8127）；本报告提交后一次性推送 `HEAD:beta` 并同步本 fix 支到最终头，不推 `main`，不部署。最终 `beta` 头由 `git ls-remote origin refs/heads/beta` 自核（等于本报告提交头）。
+- `beta` 初始 before：`372384d65a499170db3867d06cc81f39f065f571`
+- 合并提交（继承 8136 支）：`f4cfdf9`（8120）、`de80fb7`（8095）、`cac687b`（8127）。
+- 并发协调：首次同时推送本支与 `beta` 时，本支 `f7a82a4` 成功推送，`beta` 因远端已前进到 `547fb08` 被 non-fast-forward 拒绝（未写 `beta`）；`547fb08` 已含 `8b87399b`（0518 收尾）与 0633 的 `4695eb4b`/`b644a17d`。随后无强推执行 `git merge --no-ff origin/beta` 生成协调合并 `fdef0d38`，本报告作为最终提交后单次快进推送 `HEAD:beta` 并同步本 fix 支到最终头，不推 `main`，不部署。最终 `beta` 头由 `git ls-remote origin refs/heads/beta` 自核（等于本报告提交头）。
 - 源支删除尝试（三支均 rc=0，无 403 清单）：
 
 ```text
@@ -191,8 +226,9 @@ DELETE_RC=0
 
 ## 6. 新问题与观察
 
-- 新问题（代码/产品）：**无**（本轮合并/整树/冒烟未发现新的产品缺陷；已通过 `lane_notify` milestone seq=1 记录中间核验状态）。
-- 观察 1（防双合）：8136 支 `fix/merge-colab-batch-20261223-0518@cac687b` 已完成 8120/8095/8127 三次 merge 但未推 `beta`；本支继承该基线后只补报告并单次推 `beta`，避免重复 merge 与提交分叉。
+- 新问题（代码/产品）：**无**（本轮合并/整树/冒烟未发现新的产品缺陷）。
+- 新问题（并发协调，已 `lane_notify` milestone seq=2）：现象=运行中远端 `beta` 由 `372384d` 前进到 `547fb08`（8136 收尾 `8b87399b` + 0633 批 `4695eb4b`/`b644a17d`），本支首次 `beta` push 被 non-fast-forward 拒绝；证据=`ls-remote beta=547fb08`、`own_head=f7a82a4 not in beta`；影响=若强推会覆盖 0518/0633，若重复合会分叉；建议=合并 `origin/beta` 后复验再单次快进推，已按此处理（`fdef0d38` -> 本报告提交）。
+- 观察 1（防双合）：8136 支 `fix/merge-colab-batch-20261223-0518@cac687b` 已完成 8120/8095/8127 三次 merge，运行初期未推 `beta`；本支先继承该基线，后并发收尾进入 `beta@547fb08`，最终合并新 `beta` 后未产生重复 merge，避免分叉/双合。
 - 观察 2（既有测试债）：`beta@372384d` 已带 8097 的 4 条 `cred_mirror` fail-first 预期红；既有环境基线 25 项失败与 `test_executor_lease.py` 清理竞态 1 项仍存在，均与本批 3 源支无关，未写成全绿。
 - 观察 3（继承未决）：8120 的 dispatch ledger/终态 lease state、8127 的真 Windows unicom 主机/跨仓评分漂移、8095 的 relay 实测驱动扩容决策均仍为源支已登记欠账（UNKNOWN 不当 PASS）。
 - 源支删除本次三支均 rc=0 成功，无 403 清单项。
@@ -210,7 +246,7 @@ DELETE_RC=0
 | `fix/unicom-routing-shadow-20261223@814cd34b` | 8127 源支 | 已合并，删除 rc=0 |
 | `fix/merge-colab-batch-20261223-0518@cac687b9` | 8136 支（已整合三源支） | 保留未删；本支继承其 merge 基线 |
 | `fix/merge-colab-batch-20261223-0603` | 本批整合/checkpoint/final 支 | checkpoint `cac687b` 已推；最终报告头随本报告 commit 推送并 `ls-remote` 自核 |
-| `beta` | 合入目标 | before `372384d`；合后整树/冒烟核验后一次性推送并 `ls-remote` 自核 |
+| `beta` | 合入目标 | 初始 before `372384d`；并发推进到 `547fb08` 后已并入协调（`fdef0d38`），最终报告提交后单次快进推送并 `ls-remote` 自核 |
 
 PLAN 欠账：
 
