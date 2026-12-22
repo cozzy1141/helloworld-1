@@ -48,7 +48,7 @@ run_owner() {
   local label="$1"; shift
   local out="$WORK/owner-$label.out"
   local err="$WORK/owner-$label.err"
-  echo "CMD[$label]: bridge reconciler-owner serve -once -db $DB -dispatch-ledger $DISPATCH_LEDGER -legacy-db $LEGACY -schedule-mode $*"
+  echo "CMD[$label]: bridge reconciler-owner serve -once -db $DB -dispatch-ledger $DISPATCH_LEDGER -legacy-db $LEGACY $*"
   set +e
   owner_env "$BIN" reconciler-owner serve -once \
     -db "$DB" -dispatch-ledger "$DISPATCH_LEDGER" -legacy-db "$LEGACY" \
