@@ -83,7 +83,8 @@ func TestSchemaV9MigrationAndRollbackOrder(t *testing.T) {
 	}
 
 	// Supported rollback order: stop all writers, drop newer additive tables
-	// first (v15 trunk gate, v14 pipeline, v13 lane_events, v12 dynconc,
+	// first (v18 train_changes, v17 branch_events, v16 docs_channel, v15
+	// trunk gate, v14 pipeline, v13 lane_events, v12 dynconc,
 	// v11 heartbeat, v10 telemetry), then
 	// the v9 tables, deleting their migration rows; verify the schema is exactly
 	// v8, and only then run the older binary.
@@ -100,6 +101,9 @@ func TestSchemaV9MigrationAndRollbackOrder(t *testing.T) {
 		`DROP TABLE gate_runs`,
 		`DROP TABLE branch_refs`,
 		`DELETE FROM schema_migrations WHERE name='20261222000000_trunk_queue_gate'`,
+		`DROP TABLE docs_index_state`,
+		`DROP TABLE docs_numbers`,
+		`DELETE FROM schema_migrations WHERE name='20261222065500_docs_channel'`,
 		`DROP TABLE pipeline_events`,
 		`DROP TABLE trains`,
 		`DROP TABLE changes`,
