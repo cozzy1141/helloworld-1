@@ -235,6 +235,22 @@ type Config struct {
 	// behaviour byte-identical. It never stages or reads a static PAT.
 	CapabilityOnly bool `json:"capability_only,omitempty"`
 
+	// DirectMint enables the capability-gated GitHub App installation-token
+	// mint endpoint (/v1/git/mint on the data plane). Off by default: while off
+	// the route does not exist and every existing config behaves byte-identically.
+	DirectMint bool `json:"direct_mint,omitempty"`
+	// DirectAppID and DirectInstallID identify the GitHub App and installation
+	// used to mint single-repository installation tokens. Both are required when
+	// DirectMint is on; they are non-secret numeric identifiers (as strings).
+	DirectAppID     string `json:"direct_app_id,omitempty"`
+	DirectInstallID string `json:"direct_install_id,omitempty"`
+	// DirectEntry is the broker git entry whose capabilities may call the mint
+	// endpoint. Defaults to "git/github" and must be a GitHub git entry.
+	DirectEntry string `json:"direct_entry,omitempty"`
+	// DirectAPIBase overrides the GitHub API base (tests/self-hosted proxies).
+	// Defaults to https://api.github.com.
+	DirectAPIBase string `json:"direct_api_base,omitempty"`
+
 	// Keystore enables the encrypted entry keystore (keys.json in StateDir).
 	// Off by default: while it is off, key_ref entries are refused at load time
 	// and every existing env/file entry behaves exactly as before.
@@ -340,6 +356,37 @@ func (c *Config) Validate() error {
 		// a loose file, so the whole lane would remain backed by a staged static
 		// credential even though every capability is lease-bound.
 		return fmt.Errorf("cred-broker: capability_only requires keystore (GitHub entry must use key_ref)")
+	}
+	if c.DirectMint {
+		if !c.Keystore {
+			return fmt.Errorf("cred-broker: direct_mint requires keystore")
+		}
+		if !digitsOnly(strings.TrimSpace(c.DirectAppID)) || !digitsOnly(strings.TrimSpace(c.DirectInstallID)) {
+			return fmt.Errorf("cred-broker: direct_mint requires numeric direct_app_id and direct_install_id")
+		}
+		entryName := strings.TrimSpace(c.DirectEntry)
+		if entryName == "" {
+			entryName = defaultDirectEntry
+		}
+		found := false
+		for _, e := range c.Entries {
+			if e.Name == entryName {
+				found = true
+				if !isGitHubEntry(e) {
+					return fmt.Errorf("cred-broker: direct_mint entry %q must be a GitHub git entry", entryName)
+				}
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("cred-broker: direct_mint entry %q not found", entryName)
+		}
+		if base := strings.TrimSpace(c.DirectAPIBase); base != "" {
+			u, err := url.Parse(base)
+			if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil {
+				return fmt.Errorf("cred-broker: direct_api_base must be an http(s) URL")
+			}
+		}
 	}
 	for i, e := range c.Entries {
 		if strings.TrimSpace(e.Name) == "" {

@@ -51,10 +51,12 @@ package credtools
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -70,6 +72,15 @@ const EnvCredUsername = "BRIDGE_CRED_USERNAME"
 
 // EnvCredURL is the broker base URL; its host is the only host a cbt_ may be handed to.
 const EnvCredURL = "BRIDGE_CRED_URL"
+
+// Direct fetch mode (default off): when BRIDGE_CRED_DIRECT=on, a github.com
+// credential request is exchanged at the broker's capability-gated mint
+// endpoint for a short-lived installation token. BRIDGE_CRED_DIRECT_OP selects
+// the mint operation ("fetch" default -> contents:read, "push" ->
+// contents:write). The capability token is still sent only to the broker host.
+const EnvCredDirect = "BRIDGE_CRED_DIRECT"
+const EnvCredDirectOp = "BRIDGE_CRED_DIRECT_OP"
+const directMintPath = "/v1/git/mint"
 
 // DefaultBrokerURL is the canonical capability broker base used when a lane
 // has no BRIDGE_CRED_URL. The broker is shared lane infrastructure, not a
@@ -463,6 +474,12 @@ func RunGitHelper(args []string, getenv func(string) string, stdin io.Reader, st
 	}
 	switch op {
 	case "get":
+		if directModeEnabled(getenv(EnvCredDirect)) && strings.EqualFold(hostnameOf(req.Host), GitHubHost) {
+			if minted, ok := directMintCredential(token, req, getenv); ok {
+				fmt.Fprintf(stdout, "username=%s\npassword=%s\n", DefaultCredUsername, minted)
+			}
+			return 0
+		}
 		if !tokenAllowedForRequest(token, req, getenv(EnvCredURL)) {
 			return 0
 		}
@@ -470,4 +487,117 @@ func RunGitHelper(args []string, getenv func(string) string, stdin io.Reader, st
 	case "store", "erase":
 	}
 	return 0
+}
+
+func directModeEnabled(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "on", "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
+type directMintWireRequest struct {
+	Repo string `json:"repo"`
+	Op   string `json:"op"`
+}
+
+type directMintWireResponse struct {
+	Token string `json:"token"`
+	Repo  string `json:"repo"`
+	Op    string `json:"op"`
+}
+
+// directMintCredential exchanges the capability token for a short-lived
+// installation token at the broker. Any failure is silent (false): the helper
+// never leaks a credential or breaks the git command.
+func directMintCredential(token string, req gitCredRequest, getenv func(string) string) (string, bool) {
+	if !isCapabilityToken(token) {
+		return "", false
+	}
+	if req.Protocol != "" && req.Protocol != "https" && req.Protocol != "http" {
+		return "", false
+	}
+	op := strings.ToLower(strings.TrimSpace(getenv(EnvCredDirectOp)))
+	if op == "" {
+		op = "fetch"
+	}
+	if op != "fetch" && op != "push" {
+		return "", false
+	}
+	path := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(req.Path), "/"), "/")
+	if path == "" || strings.ContainsAny(path, "?#@ \t\r\n") {
+		return "", false
+	}
+	parts := strings.Split(path, "/")
+	if len(parts) != 2 {
+		return "", false
+	}
+	owner, repo := parts[0], strings.TrimSuffix(parts[1], ".git")
+	if !validOwnerRepoPart(owner) || !validOwnerRepoPart(repo) {
+		return "", false
+	}
+	repoBinding := owner + "/" + repo
+
+	rawBroker := getenv(EnvCredURL)
+	if strings.TrimSpace(rawBroker) == "" {
+		rawBroker = EffectiveBrokerURL(rawBroker)
+	}
+	broker, ok := parseBrokerURL(rawBroker)
+	if !ok {
+		return "", false
+	}
+	brokerHost := strings.ToLower(broker.Hostname())
+	if brokerHost == GitHubHost || strings.HasSuffix(brokerHost, "."+GitHubHost) {
+		return "", false
+	}
+	target := *broker
+	target.Path = strings.TrimRight(target.Path, "/") + directMintPath
+	target.RawPath = ""
+	target.RawQuery = ""
+	target.ForceQuery = false
+
+	body, err := json.Marshal(directMintWireRequest{Repo: repoBinding, Op: op})
+	if err != nil {
+		return "", false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, target.String(), strings.NewReader(string(body)))
+	if err != nil {
+		return "", false
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+token)
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "application/json")
+	client := &http.Client{
+		Timeout: 10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		return "", false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
+		return "", false
+	}
+	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+	if err != nil {
+		return "", false
+	}
+	var minted directMintWireResponse
+	if err := json.Unmarshal(rawResp, &minted); err != nil {
+		return "", false
+	}
+	minted.Token = strings.TrimSpace(minted.Token)
+	if minted.Token == "" || strings.ContainsAny(minted.Token, " \t\r\n") ||
+		minted.Repo != repoBinding || minted.Op != op {
+		return "", false
+	}
+	return minted.Token, true
 }

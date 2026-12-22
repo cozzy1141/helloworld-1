@@ -216,6 +216,24 @@ func main() {
 		srv.SetKeyStore(ks)
 		log.Printf("cred-broker: encrypted keystore enabled (source=%s, keys_json_mirror=%v, entries=%d)",
 			source, source == "db" && !disableMirror, len(ks.List()))
+		if cfg.DirectMint {
+			// Fail fast on a missing direct-mint key without decrypting it here:
+			// the key is resolved and decoded only when minting a token.
+			if _, err := ks.Get(credDirectKeyRef); err != nil {
+				log.Printf("cred-broker: direct_mint key_ref %s: %v", credDirectKeyRef, err)
+				os.Exit(1)
+			}
+			entryName := strings.TrimSpace(cfg.DirectEntry)
+			if entryName == "" {
+				entryName = "git/github"
+			}
+			if err := srv.EnableDirectMint(credDirectMintConfig(cfg, entryName)); err != nil {
+				log.Printf("cred-broker: direct_mint: %v", err)
+				os.Exit(1)
+			}
+			log.Printf("cred-broker: direct git mint enabled (entry=%s app_id=%s install_id=%s key_ref=%s)",
+				entryName, cfg.DirectAppID, cfg.DirectInstallID, credDirectKeyRef)
+		}
 	}
 
 	// Admin plane: unix socket only, 0600. Remove a stale socket first, but
@@ -272,4 +290,13 @@ func main() {
 	_ = dataSrv.Shutdown(shutdownCtx)
 	_ = adminSrv.Shutdown(shutdownCtx)
 	_ = os.Remove(cfg.AdminSocket)
+}
+
+const credDirectKeyRef = credbroker.DirectKeyRef
+
+func credDirectMintConfig(cfg *credbroker.Config, entryName string) credbroker.DirectMintConfig {
+	return credbroker.DirectMintConfig{
+		AppID: cfg.DirectAppID, InstallID: cfg.DirectInstallID,
+		Entry: entryName, KeyRef: credDirectKeyRef, APIBase: cfg.DirectAPIBase,
+	}
 }
