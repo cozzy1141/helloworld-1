@@ -217,6 +217,45 @@ func TestDashDeployWiresInProcessCollector(t *testing.T) {
 	}
 }
 
+// dash_snapshots writer must be genuinely enabled on every deploy form, with
+// BRIDGE_DASH_SNAPSHOTS_WRITE plumbed through so the escape switch reaches the
+// process that runs SyncDashSnapshot. Cron/timer collect uses docker exec into
+// bridge-dash, so the compose dash env covers both schedulers too.
+func TestDashDeployWiresSnapshotWriterEscapeSwitch(t *testing.T) {
+	compose := string(mustReadFile(t, dashControlCompose))
+	dashBlock := composeServiceBlock(t, compose, "dash")
+	if !strings.Contains(dashBlock, `BRIDGE_DASH_SNAPSHOTS_WRITE: "${BRIDGE_DASH_SNAPSHOTS_WRITE:-1}"`) {
+		t.Errorf("compose dash service missing default-ON BRIDGE_DASH_SNAPSHOTS_WRITE passthrough:\n%s", dashBlock)
+	}
+
+	dockerSh := string(mustReadFile(t, "../../deploy/docker/run-control-docker.sh"))
+	if !strings.Contains(dockerSh, `-e BRIDGE_DASH_SNAPSHOTS_WRITE="${BRIDGE_DASH_SNAPSHOTS_WRITE:-1}"`) {
+		t.Errorf("run-control-docker.sh dash container missing BRIDGE_DASH_SNAPSHOTS_WRITE passthrough")
+	}
+
+	systemd := string(mustReadFile(t, "../../deploy/systemd/bridge-dash.service"))
+	envAt := strings.Index(systemd, "Environment=BRIDGE_DASH_SNAPSHOTS_WRITE=1")
+	fileAt := strings.Index(systemd, "EnvironmentFile=-%h/.config/bridge/dash.env")
+	if envAt < 0 || fileAt < 0 || envAt > fileAt {
+		t.Errorf("bridge-dash.service must default BRIDGE_DASH_SNAPSHOTS_WRITE=1 before dash.env override (envAt=%d fileAt=%d)", envAt, fileAt)
+	}
+
+	keepalive := string(mustReadFile(t, "../../deploy/dash-keepalive.sh"))
+	if !strings.Contains(keepalive, `export BRIDGE_DASH_SNAPSHOTS_WRITE="${BRIDGE_DASH_SNAPSHOTS_WRITE:-1}"`) {
+		t.Errorf("dash-keepalive.sh missing BRIDGE_DASH_SNAPSHOTS_WRITE default/override export")
+	}
+
+	for _, path := range []string{
+		"../../deploy/cron/bridge-collect-dash.cron",
+		"../../deploy/systemd/bridge-collect-dash.service",
+	} {
+		body := string(mustReadFile(t, path))
+		if !strings.Contains(body, "docker exec bridge-dash /usr/local/bin/bridge db collect-dash -once") {
+			t.Errorf("%s must collect via docker exec bridge-dash so container env escape applies", path)
+		}
+	}
+}
+
 func TestControlComposeDashTasksUsesEntrypoint(t *testing.T) {
 	src := string(mustReadFile(t, dashControlCompose))
 	block := composeServiceBlock(t, src, "dash-tasks")
