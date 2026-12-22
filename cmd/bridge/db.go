@@ -48,15 +48,16 @@ func cmdDB(args []string) {
 	jsonOut := fs.Bool("json", false, "输出 JSON")
 	supplyMaxAge := fs.Duration("max-age", 0, "supply: 超过该年龄视为 stale 并 exit 1（0=只显示）")
 	dryRun := fs.Bool("dry-run", false, "import/prune: 只统计，不写统一 DB")
-	credLane := fs.String("lane", "", "cred-events/cred-denials: lane 过滤")
-	credRepo := fs.String("repo", "", "cred-events/cred-denials: repo 过滤")
+	credLane := fs.String("lane", "", "cred-events/cred-denials/cred-traffic: lane 过滤")
+	credRepo := fs.String("repo", "", "cred-events/cred-denials/cred-traffic: repo 过滤")
 	credRef := fs.String("ref", "", "cred-events/cred-denials: ref 过滤")
 	credDecision := fs.String("decision", "", "cred-events: allow|deny 过滤")
 	credCode := fs.String("code", "", "cred-events: code 过滤")
-	credEntry := fs.String("entry", "", "cred-events/cred-denials: entry 过滤")
-	credSinceMS := fs.Int64("since-ms", 0, "cred-events/cred-denials: 起始 epoch ms（0=不限/默认窗口见子命令）")
-	credUntilMS := fs.Int64("until-ms", 0, "cred-events/cred-denials: 结束 epoch ms（0=不限）")
-	credLimit := fs.Int("limit", 0, "cred-events/cred-denials: 行数上限（默认 200，clamp 2000）")
+	credEntry := fs.String("entry", "", "cred-events/cred-denials/cred-traffic: entry 过滤")
+	credOp := fs.String("op", "", "cred-traffic: fetch|push 过滤")
+	credSinceMS := fs.Int64("since-ms", 0, "cred-events/cred-denials/cred-traffic: 起始 epoch ms（0=不限/默认窗口见子命令）")
+	credUntilMS := fs.Int64("until-ms", 0, "cred-events/cred-denials/cred-traffic: 结束 epoch ms（0=不限）")
+	credLimit := fs.Int("limit", 0, "cred-events/cred-denials/cred-traffic: 行数/桶上限（默认 200/20，clamp 2000/100）")
 	pruneMaxAgeDays := fs.Int64("max-age-days", 0, "prune-cred-events/prune-events: 最大保留天数（0=默认 90 天 cred / 30 天 info events）")
 	pruneSevereAgeDays := fs.Int64("max-severe-age-days", 0, "prune-events: warn/error/critical 最大保留天数（0=默认 90 天）")
 	pruneMaxRows := fs.Int64("max-rows", 0, "prune-cred-events/prune-events/prune-lane-events/prune-lane-inbox: 最大保留行数（0=默认 cred 1000000 / events 1000000 / lane_events 200000 / lane_inbox 200000）")
@@ -171,6 +172,8 @@ func cmdDB(args []string) {
 		dbCredEvents(*dbPath, *credLane, *credRepo, *credRef, *credDecision, *credCode, *credEntry, *credSinceMS, *credUntilMS, *credLimit, *jsonOut)
 	case "cred-denials":
 		dbCredDenials(*dbPath, *credLane, *credRepo, *credRef, *credEntry, *credSinceMS, *credUntilMS, *credLimit, *jsonOut)
+	case "cred-traffic":
+		dbCredTraffic(*dbPath, *credLane, *credRepo, *credEntry, *credOp, *credSinceMS, *credUntilMS, *credLimit, *jsonOut)
 	case "prune-cred-events":
 		dbPruneCredEvents(*dbPath, *pruneMaxAgeDays, *pruneMaxRows, *dryRun, *jsonOut)
 	case "prune-events":
@@ -217,14 +220,14 @@ func cmdDB(args []string) {
 		dbUsage(os.Stderr)
 		os.Exit(2)
 	}
-	if len(rest) > 0 && sub != "health" && sub != "migrate" && sub != "import-laneq" && sub != "import-relay" && sub != "import-provider-status" && sub != "import-dash" && sub != "collect-dash" && sub != "supply" && sub != "sched-telemetry" && sub != "cred-events" && sub != "cred-denials" && sub != "prune-cred-events" && sub != "prune-events" && sub != "prune-relay-agents" && sub != "prune-lane-events" && sub != "prune-lane-inbox" && sub != "checkpoint-wal" && sub != "deploy-canary-record" && sub != "deploy-canary-list" {
+	if len(rest) > 0 && sub != "health" && sub != "migrate" && sub != "import-laneq" && sub != "import-relay" && sub != "import-provider-status" && sub != "import-dash" && sub != "collect-dash" && sub != "supply" && sub != "sched-telemetry" && sub != "cred-events" && sub != "cred-denials" && sub != "cred-traffic" && sub != "prune-cred-events" && sub != "prune-events" && sub != "prune-relay-agents" && sub != "prune-lane-events" && sub != "prune-lane-inbox" && sub != "checkpoint-wal" && sub != "deploy-canary-record" && sub != "deploy-canary-list" {
 		fmt.Fprintf(os.Stderr, "db %s 不接受位置参数: %s\n", sub, strings.Join(rest, " "))
 		os.Exit(2)
 	}
 }
 
 func dbUsage(w io.Writer) {
-	fmt.Fprint(w, `用法: bridge db <serve|health|migrate|import-laneq|import-relay|import-provider-status|import-dash|collect-dash|supply|sched-telemetry|cred-events|cred-denials|prune-cred-events|prune-events|prune-relay-agents|prune-lane-events|prune-lane-inbox|checkpoint-wal|deploy-canary-record|deploy-canary-list|executor-heartbeat|executor-heartbeat-list> [flags]
+	fmt.Fprint(w, `用法: bridge db <serve|health|migrate|import-laneq|import-relay|import-provider-status|import-dash|collect-dash|supply|sched-telemetry|cred-events|cred-denials|cred-traffic|prune-cred-events|prune-events|prune-relay-agents|prune-lane-events|prune-lane-inbox|checkpoint-wal|deploy-canary-record|deploy-canary-list|executor-heartbeat|executor-heartbeat-list> [flags]
 
 serve                  [-db PATH] -socket PATH      前台运行单写者；v1 只接收 relay 状态镜像
 health                 [-db PATH] [-json]           SQLite 只读检查；不创建主 DB、不迁移
@@ -250,6 +253,8 @@ cred-events            [-db PATH] [-lane X] [-repo X] [-ref X] [-decision allow|
                        只读查询 cred_events（缺失 DB=空态，不建库）
 cred-denials           [-db PATH] [-lane X] [-repo X] [-ref X] [-entry X] [-since-ms N] [-until-ms N] [-limit N] [-json]
                        只读拒绝分布聚合 by code/reason/entry/lane/repo/ref（缺失 DB=空态）
+cred-traffic           [-db PATH] [-lane X] [-repo X] [-entry X] [-op fetch|push] [-since-ms N] [-until-ms N] [-limit N] [-json]
+                       只读 git fetch/push 字节聚合 by repo/lane（traffic.git 行；缺失 DB=空态）
 prune-cred-events      [-db PATH] [-max-age-days N] [-max-rows N] [-dry-run] [-json]
                        双限保留清理：先删超龄（默认 90 天），再删超行数最旧行（默认 1000000 行）
 prune-events           [-db PATH] [-max-age-days N] [-max-severe-age-days N] [-max-rows N] [-dry-run] [-json]
@@ -656,6 +661,49 @@ func dbCredDenials(dbPath, lane, repo, ref, entry string, sinceMS, untilMS int64
 	} {
 		for _, b := range dim.bs {
 			fmt.Printf("%s %s=%d\n", dim.name, b.Key, b.Count)
+		}
+	}
+}
+
+func dbCredTraffic(dbPath, lane, repo, entry, op string, sinceMS, untilMS int64, limit int, jsonOut bool) {
+	op = strings.ToLower(strings.TrimSpace(op))
+	if op != "" && op != "fetch" && op != "push" {
+		dbImportErr("cred-traffic", fmt.Errorf("op must be fetch|push"), jsonOut)
+	}
+	st, missing := dbCredQueryStore("cred-traffic", dbPath, jsonOut)
+	if missing {
+		result := map[string]any{"ok": true, "db_path": dbPath, "missing_db": true, "traffic": credevents.EmptyTrafficStats(sinceMS, untilMS)}
+		if jsonOut {
+			writeJSON(os.Stdout, result)
+		} else {
+			fmt.Printf("db: %s (missing: empty state, nothing created)\nrequests=0 bytes_in=0 bytes_out=0\n", dbPath)
+		}
+		return
+	}
+	defer st.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	traffic, err := st.TrafficStatsFor(ctx, credevents.TrafficQuery{
+		SinceMS: sinceMS, UntilMS: untilMS, Lane: strings.TrimSpace(lane),
+		Repo: strings.TrimSpace(repo), Entry: strings.TrimSpace(entry), Op: op, Limit: limit,
+	})
+	if err != nil {
+		dbImportErr("cred-traffic", err, jsonOut)
+	}
+	if jsonOut {
+		writeJSON(os.Stdout, map[string]any{"ok": true, "db_path": st.Path(), "missing_db": false, "traffic": traffic})
+		return
+	}
+	fmt.Printf("db: %s since=%d until=%d\nrequests=%d bytes_in=%d bytes_out=%d\n",
+		st.Path(), traffic.SinceMS, traffic.UntilMS, traffic.Requests, traffic.BytesIn, traffic.BytesOut)
+	for _, dim := range []struct {
+		name string
+		bs   []credevents.TrafficBucket
+	}{
+		{"by_repo", traffic.ByRepo}, {"by_lane", traffic.ByLane},
+	} {
+		for _, b := range dim.bs {
+			fmt.Printf("%s %s requests=%d bytes_in=%d bytes_out=%d\n", dim.name, b.Key, b.Requests, b.BytesIn, b.BytesOut)
 		}
 	}
 }

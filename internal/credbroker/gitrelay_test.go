@@ -471,6 +471,54 @@ func TestE2ECloneFetchPushPartial(t *testing.T) {
 		os.Getenv("CREDBROKER_TEST_UPSTREAM_TOKEN"))
 }
 
+// TestE2EGitTrafficBytesAudited is the real-git acceptance fixture for the
+// byte instrumentation: every fetch/push HTTP exchange that reaches an
+// authorized route must leave one traffic.git row carrying repo/lane/op and
+// non-zero downstream bytes (and non-zero upload bytes for a push pack).
+func TestE2EGitTrafficBytesAudited(t *testing.T) {
+	e := newE2E(t, defaultE2EGrants())
+	work := e.clone("traffic")
+	e.fetch(work)
+
+	e.mustRun(work, "checkout", "-q", "-b", "fix/traffic")
+	e.commit(work, "TRAFFIC.md", "traffic\n", "traffic change")
+	if out, err := e.run(work, append(authArgs(e.token), "push", "-q", "origin", "HEAD:refs/heads/fix/traffic")...); err != nil {
+		t.Fatalf("push failed: %v\n%s", err, out)
+	}
+
+	var fetchReqs, pushReqs int
+	var fetchOut, pushOut, pushIn int64
+	for _, ev := range e.events() {
+		if ev.Event != "traffic.git" {
+			continue
+		}
+		if ev.Repo != "owner/demo.git" || ev.Lane != "lane-e2e" {
+			t.Fatalf("traffic row without repo/lane attribution: %+v", ev)
+		}
+		if ev.BytesOut <= 0 {
+			t.Fatalf("traffic row without downstream bytes: %+v", ev)
+		}
+		switch ev.Op {
+		case OpFetch:
+			fetchReqs++
+			fetchOut += ev.BytesOut
+		case OpPush:
+			pushReqs++
+			pushOut += ev.BytesOut
+			pushIn += ev.BytesIn
+		default:
+			t.Fatalf("traffic row with unexpected op: %+v", ev)
+		}
+	}
+	if fetchReqs == 0 || fetchOut == 0 {
+		t.Fatalf("no fetch traffic rows (reqs=%d bytes_out=%d)", fetchReqs, fetchOut)
+	}
+	if pushReqs == 0 || pushOut == 0 || pushIn == 0 {
+		t.Fatalf("no push traffic rows (reqs=%d bytes_in=%d bytes_out=%d)", pushReqs, pushIn, pushOut)
+	}
+	assertNoSecrets(t, e.auditFn, e.token, os.Getenv("CREDBROKER_TEST_UPSTREAM_TOKEN"))
+}
+
 func mustStdout(t *testing.T, dir string, e *e2e, args ...string) string {
 	t.Helper()
 	out, err := e.run(dir, args...)
