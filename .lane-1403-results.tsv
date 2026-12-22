@@ -128,3 +128,11 @@ tests/test_sentinel.py	0	19 passed in 0.25s
 tests/test_snt2_hazard_estimator.py	124	.....
 tests/test_supply_policy.py	0	43 passed in 1.80s
 tests/test_survival_log.py	0	17 passed in 5.17s
+tests/test_tier_small_sample_20261212.py	0	30 passed in 3.12s
+tests/test_uploads.py	0	12 passed in 1.61s
+tests/test_vault_backup.py	0	30 passed in 4.39s
+tests/test_waf_exempt.py	0	9 passed in 1.84s
+tests/test_workspace_provision_4repo_20261217.py	0	8 passed in 48.68s
+tests/test_workspace_provision_okx_20261219.py	0	3 passed in 7.04s
+tests/test_workspace_provision_per_repo_env_20261218.py	0	3 passed in 2.46s
+tests/test_workspace_provision_stage_repo_env_20261218.py	0	2 passed in 3.66s
