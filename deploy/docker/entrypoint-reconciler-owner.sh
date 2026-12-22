@@ -1,10 +1,11 @@
 #!/bin/bash
 # Default control-plane entrypoint for the reconciler-owner single writer.
 # It runs `bridge reconciler-owner serve` in shadow/observation mode: lanes,
-# lane_events, lane_queue, lane_bindings and dynconc_* are written to the
-# unified DB, while dispatch stays owned by laneq. lane_queue/lane_bindings
-# materialization is default-on; BRIDGE_OWNER_MATERIALIZE=0 is the escape
-# switch. The loop is resident by default (compose `up -d` / systemd);
+# lane_events, lane_queue, lane_bindings, changes, trains, pipeline_events and
+# dynconc_* are written to the unified DB, while dispatch stays owned by laneq.
+# Queue/binding and pipeline table materialization are default-on;
+# BRIDGE_OWNER_MATERIALIZE=0 / BRIDGE_OWNER_PIPELINE=0 are the escape
+# switches. The loop is resident by default (compose `up -d` / systemd);
 # BRIDGE_RECONCILER_ONCE=1 is only for cold-start/deploy-form smoke runs.
 set -euo pipefail
 umask 077
@@ -37,16 +38,22 @@ if [ "$ENABLED" = 0 ]; then
   done
 fi
 
-# Materialization escape hatch: default ON so production writes real
-# lane_queue/lane_bindings rows. BRIDGE_OWNER_MATERIALIZE=0 disables only those
-# two tables while lanes/lane_events/dynconc_* keep ticking. Invalid values fail
-# closed instead of silently falling back through Go's envBool default.
-MATERIALIZE_RAW="${BRIDGE_OWNER_MATERIALIZE:-1}"
-case "$(printf '%s' "$MATERIALIZE_RAW" | tr '[:upper:]' '[:lower:]')" in
-  1|true|yes|on) MATERIALIZE_FLAG=true ;;
-  0|false|no|off) MATERIALIZE_FLAG=false ;;
-  *) die "BRIDGE_OWNER_MATERIALIZE must be 1/true/yes/on or 0/false/no/off (got: $MATERIALIZE_RAW)" ;;
-esac
+# Materialization switches are default-on; explicit off values are the escape
+# hatch and must be valid so a typo never silently changes production behavior.
+MATERIALIZE_FLAG=true
+PIPELINE_FLAG=true
+for switch in BRIDGE_OWNER_MATERIALIZE BRIDGE_OWNER_PIPELINE; do
+  raw="${!switch:-1}"
+  case "$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]')" in
+    1|true|yes|on) flag=true ;;
+    0|false|no|off) flag=false ;;
+    *) die "$switch must be 1/true/yes/on or 0/false/no/off (got: $raw)" ;;
+  esac
+  case "$switch" in
+    BRIDGE_OWNER_MATERIALIZE) MATERIALIZE_FLAG="$flag" ;;
+    BRIDGE_OWNER_PIPELINE) PIPELINE_FLAG="$flag" ;;
+  esac
+done
 
 MODE="$(printf '%s' "${BRIDGE_RECONCILER_MODE:-shadow}" | tr '[:upper:]' '[:lower:]')"
 case "$MODE" in
@@ -88,10 +95,11 @@ args=(
   -plan "$PLAN"
   -interval "$INTERVAL"
   -materialize-queue-bindings="$MATERIALIZE_FLAG"
+  -materialize-pipeline="$PIPELINE_FLAG"
 )
 case "$(printf '%s' "${BRIDGE_RECONCILER_ONCE:-0}" | tr '[:upper:]' '[:lower:]')" in
   1|true|yes|on) args+=(-once) ;;
 esac
 
-printf 'reconciler-owner: starting mode=shadow db=%s interval=%s materialize=%s\n' "$DB" "$INTERVAL" "$MATERIALIZE_FLAG" >&2
+printf 'reconciler-owner: starting mode=shadow db=%s interval=%s materialize=%s pipeline=%s\n' "$DB" "$INTERVAL" "$MATERIALIZE_FLAG" "$PIPELINE_FLAG" >&2
 exec "$BIN" "${args[@]}"
