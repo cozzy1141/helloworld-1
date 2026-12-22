@@ -1,0 +1,40 @@
+{
+  "base": "http://127.0.0.1:8857",
+  "steps": [
+    {
+      "name": "load",
+      "status": 200,
+      "title": "one-agent"
+    },
+    {
+      "name": "import",
+      "copyButtons": 1,
+      "codeCards": 1
+    },
+    {
+      "name": "message-copy-ok",
+      "feedback": "✓ 已复制",
+      "clipboard": "SMOKE-COPY-需要复制的原文"
+    },
+    {
+      "name": "code-copy-ok",
+      "feedback": "✓ 已复制",
+      "clipboard": "console.log(47)"
+    },
+    {
+      "name": "message-copy-reject",
+      "feedback": "复制失败"
+    },
+    {
+      "name": "code-copy-reject",
+      "feedback": "复制失败"
+    },
+    {
+      "name": "message-copy-unavailable",
+      "feedback": "复制失败"
+    }
+  ],
+  "consoleErrors": [],
+  "pageErrors": [],
+  "unhandledRejections": []
+}

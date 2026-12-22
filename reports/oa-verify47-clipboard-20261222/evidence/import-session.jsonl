@@ -1,0 +1,3 @@
+{"opencodeSessionId":"verify47-smoke","title":"verify47 copy smoke"}
+{"type":"message","id":"m1","parentId":null,"timestamp":1700000000000,"message":{"role":"user","content":[{"type":"text","text":"SMOKE-COPY-需要复制的原文"}]}}
+{"type":"message","id":"m2","parentId":"m1","timestamp":1700000001000,"message":{"role":"assistant","content":[{"type":"text","text":"代码：\n```js\nconsole.log(47)\n```"}]}}
