@@ -1,0 +1,28 @@
+$ hostname
+315e659a99f1
+
+$ env | grep -E "^BRIDGE_(CRED_LEASE|CRED_LANE|TRACE_ID|TASK_ID)="
+BRIDGE_CRED_LANE=ceb7b1f3
+BRIDGE_CRED_LEASE=lease-cred-one-agent-20261216
+BRIDGE_TASK_ID=ceb7b1f3
+BRIDGE_TRACE_ID=ceb7b1f3
+
+$ git -C /work/one-agent rev-parse --is-inside-work-tree
+true
+
+$ git -C /work/one-agent remote -v
+origin	https://code.stickland.top/v1/cred/v1/git/git/github/stickland1101/one-agent.git (fetch)
+origin	https://code.stickland.top/v1/cred/v1/git/git/github/stickland1101/one-agent.git (push)
+
+$ git config --get-regexp insteadOf
+url.https://code.stickland.top/v1/cred/v1/git/git/github/.insteadof https://github.com/
+url.https://code.stickland.top/v1/cred/v1/git/git/github/.insteadof git@github.com:
+url.https://code.stickland.top/v1/cred/v1/git/git/cnb/.insteadof https://cnb.cool/
+url.https://code.stickland.top/v1/cred/v1/git/git/cnb/.insteadof git@cnb.cool:
+
+$ df -h /work
+overlay         108G  7.7G  101G   8% /
+
+$ git worktree list
+/work/one-agent    88aca4d [main]
+/work/oa-verify57  18d49b3 [fix/oa-verify57-20261223]
