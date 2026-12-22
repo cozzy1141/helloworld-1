@@ -132,6 +132,10 @@ func Evaluate(in Input) Decision {
 
 	var total int64
 	numbers := map[string]string{}
+	changed := make(map[string]bool, len(in.Changes))
+	for _, ch := range in.Changes {
+		changed[path.Clean(strings.TrimPrefix(ch.Path, "./"))] = true
+	}
 	fmOK, linksOK, sizeOK, binaryOK, secretOK, noDeleteOK, indexOK := true, true, true, true, true, true, true
 	fmDetail, linkDetail, sizeDetail, binDetail, secDetail := []string{}, []string{}, []string{}, []string{}, []string{}
 	seenPaths := map[string]bool{}
@@ -224,7 +228,13 @@ func Evaluate(in Input) Decision {
 				key := string(fm.Kind) + ":" + fmt.Sprint(fm.Number)
 				if prev, dup := numbers[key]; dup && prev != p {
 					reject = true
+					fmOK = false
 					addReason("number-collision: %s and %s both use %s", prev, p, key)
+				}
+				if owner := existingNumberOwner(p, fm.Number, in.Tree, changed); owner != "" {
+					reject = true
+					fmOK = false
+					addReason("number-collision-with-existing: %s uses %s already owned by %s", p, key, owner)
 				}
 				numbers[key] = p
 			}
@@ -320,6 +330,27 @@ func Evaluate(in Input) Decision {
 		d.Verdict = VerdictLight
 	}
 	return d
+}
+
+// existingNumberOwner finds an unchanged ADR/RFC in the post-image tree that
+// already uses number for the same kind directory. Changed paths are skipped:
+// collisions among them are reported by the numbers map, and a renamed or
+// modified doc must not collide with itself.
+func existingNumberOwner(p string, number int, tree Tree, changed map[string]bool) string {
+	if tree == nil {
+		return ""
+	}
+	dir := path.Dir(p)
+	prefix := fmt.Sprintf("%04d-", number)
+	for q := range tree {
+		if q == p || changed[q] || strings.HasSuffix(q, "/") || path.Dir(q) != dir {
+			continue
+		}
+		if strings.HasPrefix(path.Base(q), prefix) && strings.HasSuffix(q, ".md") {
+			return q
+		}
+	}
+	return ""
 }
 
 func summarize(reasons []string, prefix string) string {

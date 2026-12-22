@@ -98,6 +98,24 @@ func TestGateFixtures(t *testing.T) {
 			want: VerdictReject,
 		},
 		{
+			name: "number collision with existing tree doc rejects",
+			in: Input{
+				Changes: []Change{{Status: 'A', Path: "docs/adr/0001-new.md"}},
+				Files:   map[string][]byte{"docs/adr/0001-new.md": adrDoc(1, "New", "accepted")},
+				Tree:    cleanTree("docs/adr/0001-old.md", "docs/adr/0001-new.md"),
+			},
+			want: VerdictReject,
+		},
+		{
+			name: "different existing number stays light",
+			in: Input{
+				Changes: []Change{{Status: 'A', Path: adrB}},
+				Files:   map[string][]byte{adrB: adrDoc(2, "B", "accepted")},
+				Tree:    cleanTree(adrA, adrB),
+			},
+			want: VerdictLight,
+		},
+		{
 			name: "lane edits index file rejects",
 			in: Input{
 				Changes: []Change{{Status: 'M', Path: "docs/adr/INDEX.md"}},
