@@ -766,6 +766,46 @@ def check_gates(args, state_dir: Path, control_env: dict, conn, state, persist=T
     return reasons, details
 
 
+def run_deployment_cleanup(args, state_dir: Path, run_id: str, status: str):
+    """Run deploy/deploy-cleanup.py on the post-deploy PASS path.
+
+    Keeps live image + 2 rollbacks, newest 1 DB snapshot (+ current run), and
+    removes stale -bak-* containers. Never called on FAIL/ROLLED_BACK/UNKNOWN;
+    the script itself also refuses destructive work unless --status PASS.
+    Failures are reported in the deploy report, never converted into a failed
+    deploy after the new version is already live.
+    """
+    script = Path(__file__).resolve().parent / "deploy-cleanup.py"
+    if not script.is_file():
+        return {"error": "cleanup-script-missing", "path": str(script)}
+    argv = [sys.executable, str(script), "--status", status,
+            "--state-dir", str(state_dir), "--current-run-id", run_id]
+    docker_bin = getattr(args, "docker", None)
+    if docker_bin and docker_bin != "docker":
+        argv += ["--docker-bin", str(docker_bin)]
+    if status == "PASS":
+        argv.append("--apply")
+    try:
+        proc = subprocess.run(argv, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True,
+                              timeout=180, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"error": "cleanup-exec-failed:%s" % exc}
+    events = []
+    for line in proc.stdout.splitlines():
+        try:
+            events.append(json.loads(line))
+        except ValueError:
+            pass
+    summaries = [e for e in events if e.get("event") == "summary"]
+    result = {"rc": proc.returncode,
+              "summary": summaries[-1] if summaries else None,
+              "events": len(events)}
+    if proc.returncode != 0 or not summaries:
+        result["stderr_tail"] = proc.stderr[-400:]
+    return result
+
+
 def snapshot_db(db_path: str, state_dir: Path, run_id: str):
     src = db_connect(db_path)
     try:
@@ -1745,6 +1785,8 @@ def execute_deploy(args, spec, request_sha=None, request_min_agent_version=None)
             report["status"] = "PASS"
             report["state"] = {"phase": "deployed", "epoch": state.get("epoch"),
                                "known_good": known_good}
+            report["deploy_cleanup"] = run_deployment_cleanup(
+                args, state_dir, run_id, "PASS")
             report["commands"] = docker.log
             return report, 0
 
@@ -2159,7 +2201,9 @@ def resume_active_run(args, conn, state, lock, spec):
         db_insert_receipt(conn, run_id, active["sha"], "PASS",
                           {"status": "PASS", "resumed": True, "sha": active["sha"]})
         return {"resumed": "deploying", "status": "PASS", "layer1": layer1,
-                "cleanup": cleanup, "notes": phase_note}
+                "cleanup": cleanup, "notes": phase_note,
+                "deploy_cleanup": run_deployment_cleanup(
+                    args, Path(args.state_dir), run_id, "PASS")}
     if layer1["status"] == "UNKNOWN":
         state["phase"] = "UNKNOWN_HOLD"
         state["active_run"] = active

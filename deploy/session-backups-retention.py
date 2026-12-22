@@ -57,7 +57,7 @@ import stat as statmod
 import sys
 import time
 
-DEFAULT_MAX_COUNT = 6
+DEFAULT_MAX_COUNT = 3
 DEFAULT_MAX_AGE_HOURS = 24.0
 DEFAULT_MAX_TOTAL_BYTES = 1 << 30  # 1 GiB
 MAX_COUNT_LIMIT = 100000

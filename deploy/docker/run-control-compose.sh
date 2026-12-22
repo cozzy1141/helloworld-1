@@ -122,6 +122,9 @@ if [ -n "${BRIDGE_DISK_RETENTION_APPLY_ACK:-}" ]; then
   RETENTION_MODE_ARGS=(--apply --apply-ack "$BRIDGE_DISK_RETENTION_APPLY_ACK")
   RETENTION_MODE=apply
 fi
+if [ "$RETENTION_MODE" = dry-run ]; then
+  log "  NOTE: BRIDGE_DISK_RETENTION_APPLY_ACK 未设置：只安装 dry-run 调度（会写 quiet shadow records，不删除任何文件）；审核后按 docs/disk-retention.md 切 --apply"
+fi
 log "=== 2c. disk-retention cron（幂等安装，模式 $RETENTION_MODE）==="
 $SUDO bash deploy/disk-retention-cron/install.sh --enable \
   ${RETENTION_MODE_ARGS[@]+"${RETENTION_MODE_ARGS[@]}"} \

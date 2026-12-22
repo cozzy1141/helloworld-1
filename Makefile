@@ -28,7 +28,7 @@ REGRESS_ENV := $(TEST_ENV) RELAY_PORT=$(RELAY_PORT) BACKEND_PORT=$(BACKEND_PORT)
 	test-disk-memory-audit \
 	test-relay-streamdrop-backtest test-wip-checkpoint test-live-shape-gate \
 	test-collect-cron collect-cron-install collect-cron-check collect-cron-verify \
-	test-deploy-agent test-deploy-agent-wiring docker-smoke-deploy-agent \
+	test-deploy-agent test-deploy-agent-wiring test-deploy-cleanup docker-smoke-deploy-agent \
 	windows-dist
 
 all: build
@@ -111,6 +111,11 @@ test-deploy-agent:
 
 test-deploy-agent-wiring:
 	python3 deploy/test_deploy_agent_wiring.py
+
+# 部署成功链内置清理：镜像保 live+2 回滚、db snapshot 保最新 1 份、清 -bak- 容器；
+# FAILED/ROLLED_BACK/UNKNOWN 零删除，逃生开关零写入。
+test-deploy-cleanup:
+	python3 deploy/test_deploy_agent.py DeploymentCleanupTest
 
 disk-retention-cron-install:
 	bash deploy/disk-retention-cron/install.sh --enable

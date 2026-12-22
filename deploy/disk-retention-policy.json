@@ -37,21 +37,27 @@
         "transcripts_archive": true,
         "trim_backups": false,
         "reclaim_session_git": false,
-        "delete_expired_archives": false
+        "delete_expired_archives": false,
+        "reclaim_lane_inbox": false,
+        "prune_lane_history": false
       },
       "low": {
         "description": "low free space: accelerate reclamation of settled backups and merged/pushed session-git snapshots; archives are still kept",
         "transcripts_archive": true,
         "trim_backups": true,
         "reclaim_session_git": true,
-        "delete_expired_archives": false
+        "delete_expired_archives": false,
+        "reclaim_lane_inbox": true,
+        "prune_lane_history": true
       },
       "critical": {
         "description": "critical free space: additionally delete oldest already-archived transcripts past archive retention only after gzip decompress and index lookup verify",
         "transcripts_archive": true,
         "trim_backups": true,
         "reclaim_session_git": true,
-        "delete_expired_archives": true
+        "delete_expired_archives": true,
+        "reclaim_lane_inbox": true,
+        "prune_lane_history": true
       }
     }
   },
@@ -66,10 +72,11 @@
   },
   "session_backups": {
     "root": "~/.local/state/colab-lab/session-backups",
-    "max_count": 6,
+    "max_count": 3,
     "max_age_hours": 24,
     "max_total_bytes": 1073741824,
-    "migration_gate": "SETTLED-SESSIONS-MIGRATED"
+    "migration_gate": "SETTLED-SESSIONS-MIGRATED",
+    "metric": "apparent-bytes-fixed-count-3 (was count 6; hardlink apparent overcount mitigated by 3-slot cap)"
   },
   "session_git": {
     "root": "~/.local/state/bridge/session-git",
@@ -103,5 +110,25 @@
   },
   "out_of_scope": {
     "old_images": "handled separately by deploy/image-retention.py; not part of disk-retention.py"
+  },
+  "lane_inbox": {
+    "root": "~/.local/state/bridge/lane-inbox",
+    "retention_days": 3,
+    "reason": "filesystem lane-inbox dirs: delete only settled (last kind=done), contiguous seq, not active in DB, not disk-watermark-alerts, mtime older than retention_days; default 3 days from 2026-12-22 incident evidence; configurable",
+    "threshold_note": "default >3 days per DISK-RETENTION-20261222 source comment; uncertain/in-flight always kept"
+  },
+  "bridge_db": {
+    "path": "~/.local/state/bridge/bridge.db",
+    "lane_events_retention_days": 30,
+    "lane_inbox_retention_days": 30,
+    "reason": "prune old lane_events/lane_inbox rows (not active lanes, not alert lane) and run wal_checkpoint(TRUNCATE) to reclaim -wal; dry-run inspects a temp copy so source tree/WAL stays byte-identical",
+    "threshold_note": "default >3 days; lane history 30 days configurable"
+  },
+  "shadow": {
+    "schema": "bridge-disk-retention-shadow/v1",
+    "records_path": "~/.local/state/bridge/disk-retention-shadow.json",
+    "owner": "keeper/main-session (hcss-ecs-47d5 control-plane owner)",
+    "exit_date": "2026-12-29",
+    "cutover_condition": "keeper has reviewed the shadow records (would_delete list + would_reclaim_bytes) and critical alert for at least 7 days, stopped legacy retention timers, then sets BRIDGE_DISK_RETENTION_APPLY_ACK=keeper-reviewed-dryrun (or runs install.sh --enable --apply --apply-ack) and install.sh --check --apply --apply-ack --require-fresh passes on the control host"
   }
 }
