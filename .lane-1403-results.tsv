@@ -28,3 +28,13 @@ tests/test_colab_supply_thin2_20261221.py	0	3 passed in 2.57s
 tests/test_config.py	1	1 failed, 9 passed in 1.79s
 tests/test_console_kaggle_leases_key_20261214.py	0	23 passed in 21.75s
 tests/test_console_lease_list_20261214.py	0	5 passed in 1.23s
+tests/test_console_no_modelscope_ui.py	0	5 passed in 9.77s
+tests/test_cpu_runner.py	0	19 passed in 9.80s
+tests/test_cred.py	0	15 passed in 2.45s
+tests/test_cred_existing_lease_refresh_20261215.py	0	23 passed in 12.87s
+tests/test_cred_refresh_broker_url_20261217.py	0	4 passed in 10.80s
+tests/test_cred_refresh_resign_20261217.py	0	13 passed in 9.80s
+tests/test_deploy_cf.py	0	26 passed in 1.43s
+tests/test_deploy_cf_routes.py	0	7 passed in 0.44s
+tests/test_drive_creds.py	0	13 passed in 2.47s
+tests/test_drive_phase2.py	0	16 passed in 38.67s
