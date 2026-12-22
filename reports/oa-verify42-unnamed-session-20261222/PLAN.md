@@ -16,10 +16,21 @@ Current baseline already contains the VERIFY42-NEW-01 fix merged via
 record. That active id is the single source of truth for reopening the same row
 on reload (id-based dedup/restore; deliberately not title-based dedup).
 
-This lane independently proves the fixture is red on the pre-fix baseline
-(`b8a5bda`, before `71c7627`) and green on the current fixed baseline, adds an
-independent real-DOM guard, runs repo-equivalent gates, and performs a real
+This lane independently proves the fixture is red on a pre-fix fixture (isolated
+`/tmp/.../prefix` worktree at `main` 23ff809 with only the merged boot
+`writeActiveId(activeSessionId)` line removed; the historical `b8a5bda` object
+was observed red before the gateway session migration, and the committed repro
+log is this reproducible reverse-patch fixture) and green on this branch, adds
+an independent real-DOM guard, runs repo-equivalent gates, and performs a real
 Worker + Chromium key-page refresh smoke.
+
+Residual found and fixed in this branch: the merged active-id fix persists the
+id, but an untouched unnamed boot record is header-only (0 entries), so
+`gateway.restore(lastId)` returns `PARSE_FAILED / NO_ENTRIES` and the refresh
+left the sidebar row inactive while boot minted a fresh ghost id. The boot
+restore branch now reopens the exact mirrored unnamed row for that empty-record
+case (`openSessionRecord(mirroredBoot)`), making id-based single-source-of-truth
+restoration actually active. Covered by the guard's `active === true` check.
 
 ## Surfaces checked (registration / conflict / dual-write)
 
@@ -37,7 +48,7 @@ Worker + Chromium key-page refresh smoke.
 
 ## Acceptance
 
-- Fixture first red on pre-fix baseline `b8a5bda` (unnamed refresh produces
+- Fixture first red on pre-fix fixture (unnamed refresh produces
   `before=1 after=2`), green on this branch.
 - Independent real-DOM guard
   `tests/oa_verify42_unnamed_session_20261222.test.tsx` +

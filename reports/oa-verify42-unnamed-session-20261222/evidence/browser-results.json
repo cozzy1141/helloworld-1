@@ -1,0 +1,99 @@
+[
+  {
+    "id": "A0",
+    "name": "main page real startup",
+    "status": "PASS",
+    "detail": {
+      "http": 200,
+      "title": "one-agent",
+      "bootGone": true
+    }
+  },
+  {
+    "id": "D1",
+    "name": "unnamed session after reload (VERIFY42-NEW-01)",
+    "status": "PASS",
+    "detail": {
+      "before": [
+        "eda339a6-239b-497d-b8c5-ff7b5fd1be47"
+      ],
+      "after": [
+        "eda339a6-239b-497d-b8c5-ff7b5fd1be47"
+      ]
+    }
+  },
+  {
+    "id": "A1",
+    "name": "desktop console/page errors",
+    "status": "PASS",
+    "detail": {
+      "errors": []
+    }
+  },
+  {
+    "id": "B1",
+    "name": "new task creates a row and the same row is restored after reload",
+    "status": "PASS",
+    "detail": {
+      "r0": 1,
+      "r1": 2,
+      "r2": 2,
+      "active0": "993f4353-1acd-4442-b89b-e3a676879999",
+      "active1": "e868bce3-620e-4198-a5b8-e7787fdbdefd",
+      "active2": "e868bce3-620e-4198-a5b8-e7787fdbdefd"
+    }
+  },
+  {
+    "id": "B2",
+    "name": "new-task console/page errors",
+    "status": "PASS",
+    "detail": {
+      "errors": []
+    }
+  },
+  {
+    "id": "C-390x844",
+    "name": "narrow viewport: no horizontal overflow, composer in view, drawer opens/closes",
+    "status": "PASS",
+    "detail": {
+      "innerWidth": 390,
+      "scrollWidth": 390,
+      "composer": {
+        "x": 12,
+        "y": 678.5,
+        "width": 366,
+        "height": 77.5
+      },
+      "drawerOpen": "true",
+      "drawerClosed": "false",
+      "errors": []
+    }
+  },
+  {
+    "id": "C-320x568",
+    "name": "narrow viewport: no horizontal overflow, composer in view, drawer opens/closes",
+    "status": "PASS",
+    "detail": {
+      "innerWidth": 320,
+      "scrollWidth": 320,
+      "composer": {
+        "x": 12,
+        "y": 402.5,
+        "width": 296,
+        "height": 77.5
+      },
+      "drawerOpen": "true",
+      "drawerClosed": "false",
+      "errors": []
+    }
+  },
+  {
+    "id": "E1",
+    "name": "logs page real startup",
+    "status": "PASS",
+    "detail": {
+      "http": 200,
+      "title": "one agent · 日志台"
+    }
+  }
+]

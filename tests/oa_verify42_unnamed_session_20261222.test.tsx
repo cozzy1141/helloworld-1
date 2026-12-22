@@ -130,6 +130,7 @@ test("real DOM: untouched unnamed session stays one row across 3 refreshes (VERI
         const current = rows(dom.win);
         assert.equal(current.length, 1, `reload #${n} must stay at one unnamed row (before=1 after=${current.length})`);
         assert.equal(current[0].id, bootId, `reload #${n} restores the same boot id`);
+        assert.equal(current[0].active, true, `reload #${n} reopens the boot row as active`);
         assert.equal(mirrorCount(dom.win), 1, `reload #${n} keeps one mirror record`);
         assert.equal(dom.win.localStorage.getItem(ACTIVE_SESSION_KEY), bootId, `reload #${n} keeps the persisted active id`);
       }

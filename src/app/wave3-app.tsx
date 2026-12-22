@@ -918,6 +918,17 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
         const restored = await gateway.restore(lastId);
         if (cancelled) return;
         if (!restored.ok || !restored.record) {
+          // VERIFY42: an untouched unnamed boot record is header-only (0
+          // entries), so the generic NO_ENTRIES guard rejects it even though it
+          // is the exact mirror row the persisted active id points at. Reopen
+          // that mirror row directly so a refresh keeps the same row active
+          // instead of leaving the fresh boot id as an unlisted ghost session.
+          const mirroredBoot = sessionStore.get(lastId);
+          if (restored.reason === "PARSE_FAILED" && restored.detail === "NO_ENTRIES" &&
+              mirroredBoot && mirroredBoot.title === "未命名会话") {
+            openSessionRecord(mirroredBoot);
+            return;
+          }
           terminal.pushLine("system", `上次会话未能恢复：${restored.reason ?? "NOT_FOUND"}`);
           return;
         }

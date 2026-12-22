@@ -1,0 +1,22 @@
+TAP version 13
+# Subtest: real DOM: untouched unnamed session stays one row across 3 refreshes (VERIFY42)
+ok 1 - real DOM: untouched unnamed session stays one row across 3 refreshes (VERIFY42)
+  ---
+  duration_ms: 4316.965236
+  type: 'test'
+  ...
+# Subtest: real DOM: a new task adds a distinct row that survives refresh (no over-dedup)
+ok 2 - real DOM: a new task adds a distinct row that survives refresh (no over-dedup)
+  ---
+  duration_ms: 1614.347658
+  type: 'test'
+  ...
+1..2
+# tests 2
+# suites 0
+# pass 2
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 9605.518694
