@@ -46,6 +46,34 @@ integrity_rc=$?
 echo "shadow_integrity_rc=$integrity_rc"
 if [ "$integrity_rc" -ne 0 ]; then exit 2; fi
 
+echo "== cutover status negative gates (fail closed) =="
+for bad in not-a-date 9999-99-99 2026-02-30 2026-12-28x; do
+  out=$(DASH_DB_READ_NOW_DATE="$bad" BRIDGE_DASH_DB_READ_ENABLE=1 BRIDGE_DASH_DB_READ_DISABLED=0 \
+    bash "$repo/scripts/dash-db-read-cutover-status.sh" 2>&1)
+  bad_rc=$?
+  echo "bad_date=$bad rc=$bad_rc $out"
+  if [ "$bad_rc" -ne 0 ] || printf '%s' "$out" | grep -q 'state=enabled'; then
+    echo "FAIL malformed DASH_DB_READ_NOW_DATE=$bad was not fail-closed"
+    exit 1
+  fi
+done
+out=$(DASH_DB_READ_NOW_DATE=2026-12-27 BRIDGE_DASH_DB_READ_ENABLE=1 BRIDGE_DASH_DB_READ_DISABLED=0 \
+  bash "$repo/scripts/dash-db-read-cutover-status.sh" --require-enabled 2>&1)
+pre_rc=$?
+echo "pre_review_rc=$pre_rc $out"
+if [ "$pre_rc" -ne 1 ] || printf '%s' "$out" | grep -q 'state=enabled'; then
+  echo "FAIL pre-review date did not stay fail-closed"
+  exit 1
+fi
+out=$(DASH_DB_READ_NOW_DATE=2026-12-28 BRIDGE_DASH_DB_READ_ENABLE=1 BRIDGE_DASH_DB_READ_DISABLED=1 \
+  bash "$repo/scripts/dash-db-read-cutover-status.sh" --require-enabled 2>&1)
+rollback_rc=$?
+echo "rollback_rc=$rollback_rc $out"
+if [ "$rollback_rc" -ne 1 ] || ! printf '%s' "$out" | grep -q 'state=rollback_disabled'; then
+  echo "FAIL rollback did not win over enable"
+  exit 1
+fi
+
 echo "== cutover status precondition (review date simulated read-only) =="
 DASH_DB_READ_NOW_DATE=2026-12-28 BRIDGE_DASH_DB_READ_ENABLE=1 \
   bash "$repo/scripts/dash-db-read-cutover-status.sh" >"$work/status.txt" 2>&1
@@ -81,6 +109,28 @@ if not os.path.exists(marker):
     print("GAP applied=true in memory but no persistent marker at %s" % marker)
     sys.exit(1)
 print("PASS applied=true and marker present")
+PY
+rc=$?
+if [ "$rc" -ne 0 ]; then
+  echo "APPLIED_VERIFY_RC=$rc"
+  exit "$rc"
+fi
+
+echo "== real rollback clears applied marker =="
+dash_cutover_stop
+BRIDGE_DASH_DB_READ_ENABLE=0 BRIDGE_DASH_DB_READ_DISABLED=1 dash_cutover_start || exit 3
+if ! dash_cutover_shadow; then
+  echo "GAP db_read_shadow missing after rollback restart"
+  exit 1
+fi
+python3 - "$work/shadow.json" "$marker" <<'PY'
+import json, sys
+rep = json.load(open(sys.argv[1])); marker = json.load(open(sys.argv[2]))
+if rep.get("applied") is not False:
+    print("FAIL rollback applied=%r want false" % rep.get("applied")); sys.exit(1)
+if marker.get("applied") is not False or marker.get("reason") != "rollback_disabled":
+    print("FAIL rollback marker=%r" % marker); sys.exit(1)
+print("PASS rollback applied=false reason=rollback_disabled")
 PY
 rc=$?
 echo "APPLIED_VERIFY_RC=$rc"

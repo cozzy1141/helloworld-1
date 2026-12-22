@@ -68,26 +68,39 @@ func TestDBReadCutoverMarkerRequiresExplicitEnabledReviewDate(t *testing.T) {
 }
 
 func TestDBReadCutoverMarkerFailsClosedOnMalformedExisting(t *testing.T) {
-	dir := t.TempDir()
-	markerPath := filepath.Join(dir, "dash-db-read-applied.json")
-	if err := os.WriteFile(markerPath, []byte("{not-json"), 0o600); err != nil {
-		t.Fatal(err)
+	cases := []struct {
+		name string
+		raw  string
+		mode os.FileMode
+	}{
+		{"malformed", "{not-json", 0o600},
+		{"zero_computed_at", `{"version":1,"applied":true,"reason":"enabled","computed_at":0}`, 0o600},
+		{"world_readable", `{"version":1,"applied":true,"reason":"enabled","computed_at":1}`, 0o644},
 	}
-	t.Setenv(DashDBReadEnableEnv, "")
-	t.Setenv(DashDBReadDisabledEnv, "")
-	t.Setenv(DashDBReadNowDateEnv, "2026-12-28")
-	col := &Collector{cfg: Config{DashDBReadEnable: true, DBReadMarkerPath: markerPath}}
-	rep := &DBReadShadowReport{Status: DBReadShadowStatusMatch}
-	col.applyDBReadCutoverState(rep)
-	if rep.Applied {
-		t.Fatal("malformed existing marker must fail closed")
-	}
-	raw, err := os.ReadFile(markerPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(raw) != "{not-json" {
-		t.Fatalf("malformed marker was overwritten: %q", raw)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			markerPath := filepath.Join(dir, "dash-db-read-applied.json")
+			if err := os.WriteFile(markerPath, []byte(tc.raw), tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv(DashDBReadEnableEnv, "")
+			t.Setenv(DashDBReadDisabledEnv, "")
+			t.Setenv(DashDBReadNowDateEnv, "2026-12-28")
+			col := &Collector{cfg: Config{DashDBReadEnable: true, DBReadMarkerPath: markerPath}}
+			rep := &DBReadShadowReport{Status: DBReadShadowStatusMatch}
+			col.applyDBReadCutoverState(rep)
+			if rep.Applied {
+				t.Fatal("malformed/insecure existing marker must fail closed")
+			}
+			raw, err := os.ReadFile(markerPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(raw) != tc.raw {
+				t.Fatalf("malformed marker was overwritten: %q", raw)
+			}
+		})
 	}
 }
 

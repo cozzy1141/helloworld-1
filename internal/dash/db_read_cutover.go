@@ -87,6 +87,9 @@ func readDBReadAppliedMarker(path string) (DBReadAppliedMarker, error) {
 	if obj.Version == nil || obj.Applied == nil || obj.Reason == nil || obj.ComputedAt == nil {
 		return DBReadAppliedMarker{}, errors.New("marker missing required field")
 	}
+	if *obj.ComputedAt <= 0 {
+		return DBReadAppliedMarker{}, errors.New("marker computed_at must be positive")
+	}
 	if *obj.Version != dashDBReadMarkerVersion {
 		return DBReadAppliedMarker{}, fmt.Errorf("unsupported marker version %d", *obj.Version)
 	}
