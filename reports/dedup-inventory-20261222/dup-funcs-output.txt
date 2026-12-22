@@ -1,0 +1,16 @@
+lines=29 copies=2
+  internal/dash/provider_status.go:164 defaultProviderStatusDirs
+  internal/providerstatus/providerstatus.go:52 DefaultDirs
+lines=20 copies=2
+  internal/bridgedb/store.go:1701 newUUID
+  internal/mailbox/mailbox.go:214 newUUID
+lines=19 copies=2
+  internal/channelhealth/events.go:169 ensureInboxContained
+  internal/laneinbox/writer.go:196 ensureContained
+lines=15 copies=2
+  internal/sessionclient/pump.go:333 hasStandaloneCode
+  internal/tasklog/tasklog.go:589 hasStandaloneCode
+lines=14 copies=2
+  internal/credgate/gate.go:352 gitConfigForEnv
+  internal/credtools/install.go:130 installGitConfigPath
+duplicate_groups=5 recoverable_lines=97
