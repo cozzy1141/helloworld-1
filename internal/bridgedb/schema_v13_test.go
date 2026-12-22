@@ -18,30 +18,36 @@ import (
 func TestSchemaV13FreshAndV12Upgrade(t *testing.T) {
 	ctx := context.Background()
 
+	if err := validateMigrations(migrations); err != nil {
+		t.Fatalf("migration registry invalid: %v", err)
+	}
+	derived := schemaCompatVersions(migrations)
+	if CurrentSchemaVersion != schemaHighWater(migrations) {
+		t.Fatalf("CurrentSchemaVersion=%d want derived registry high-water=%d", CurrentSchemaVersion, schemaHighWater(migrations))
+	}
+	legacyHigh := legacyHighWater(migrations)
+	seenVersion := map[int]string{}
+	for _, m := range orderedMigrations(migrations) {
+		version := derived[m.Identity()]
+		if prev, dup := seenVersion[version]; dup {
+			t.Fatalf("derived compatibility version %d shared by %s and %s", version, prev, m.Identity())
+		}
+		seenVersion[version] = m.Identity()
+		if m.ID != "" {
+			if version <= legacyHigh {
+				t.Fatalf("timestamp migration %s derived version %d not above legacy high-water %d", m.ID, version, legacyHigh)
+			}
+			if v, ok := SchemaVersionForMigration(m.ID); !ok || v != version {
+				t.Fatalf("SchemaVersionForMigration(%s)=%d ok=%v want %d", m.ID, v, ok, version)
+			}
+		}
+	}
+	manifest := SchemaManifestSnapshot()
+	if manifest.CurrentVersion != CurrentSchemaVersion || manifest.LegacyHighWater != legacyHigh || len(manifest.Migrations) != len(migrations) {
+		t.Fatalf("manifest=%+v current=%d migrations=%d", manifest, CurrentSchemaVersion, len(migrations))
+	}
 	if laneEventsSchemaVersion != 13 {
-		t.Fatalf("laneEventsSchemaVersion=%d want 13 (next free after beta v12)", laneEventsSchemaVersion)
-	}
-	if pipelineTablesSchemaVersion != 14 || trainChangesSchemaVersion != 15 {
-		t.Fatalf("pipelineTablesSchemaVersion=%d trainChangesSchemaVersion=%d want 14/15", pipelineTablesSchemaVersion, trainChangesSchemaVersion)
-	}
-	if branchEventsSchemaVersion != 16 || trunkQueueGateSchemaVersion != 17 {
-		t.Fatalf("branchEventsSchemaVersion=%d trunkQueueGateSchemaVersion=%d want 16/17", branchEventsSchemaVersion, trunkQueueGateSchemaVersion)
-	}
-	if docsChannelSchemaVersion != 18 {
-		t.Fatalf("docsChannelSchemaVersion=%d want 18", docsChannelSchemaVersion)
-	}
-	if CurrentSchemaVersion != docsChannelSchemaVersion {
-		t.Fatalf("CurrentSchemaVersion=%d docsChannelSchemaVersion=%d want %d", CurrentSchemaVersion, docsChannelSchemaVersion, docsChannelSchemaVersion)
-	}
-	seen := map[int]bool{}
-	for _, m := range migrations {
-		if m.Version == 0 {
-			continue
-		}
-		if seen[m.Version] {
-			t.Fatalf("duplicate migration version %d", m.Version)
-		}
-		seen[m.Version] = true
+		t.Fatalf("laneEventsSchemaVersion=%d want frozen 13", laneEventsSchemaVersion)
 	}
 
 	// Fresh DB: all migrations apply, ending at the current compatibility
