@@ -24,6 +24,9 @@ Checks (ids are stable for grep):
   pipeline.changes        pipeline table exists and has real rows
   pipeline.trains         pipeline table exists and has real rows
   pipeline.pipeline_events pipeline table exists and has real rows
+  pipeline.relations      changes/trains/pipeline_events real-row relations
+                          (trains.change_id -> changes.change_id); no
+                          separate train_changes table is required
   bridge.lane_queue       row count > 0
   bridge.lane_bindings    row count > 0
   bridge.relay_agents     row count > 0
@@ -34,8 +37,9 @@ Checks (ids are stable for grep):
   owner.pipeline_escape   BRIDGE_OWNER_PIPELINE is explicitly 0
   zero_writes             DB/WAL/SHM size+mtime unchanged during this run
 
-Acceptance-first self test (creates temp fixture DBs, runs this script twice and
-prints the raw rc of both shapes):
+Acceptance-first self test (creates temp fixture DBs, runs this script for the
+current-production shape, a real-row shape, and an orphan-relation shape, and
+prints the raw rc of all three):
 
     python3 scripts/acceptance-next-train-20261222.py --self-test
 
@@ -245,6 +249,57 @@ def check_required(con: sqlite3.Connection | None, prefix: str, table: str,
         record("FAIL", check_id, f"{detail} (rows exist but are all-NULL placeholders) (probe_rc=0)")
     else:
         record("PASS", check_id, detail)
+
+
+def check_pipeline_relations(con: sqlite3.Connection | None) -> None:
+    """Verify the real pipeline relations, not a legacy join-table name.
+
+    The design is changes 1:1 lane, trains.change_id -> changes.change_id and
+    append-only pipeline_events carrying change_id/train_id.  There is no
+    separate train_changes table; requiring one would false-positive a valid
+    DB.  A relation that cannot be verified (missing/empty table) is FAIL, not
+    PASS: missing evidence is never 0 and never PASS.
+    """
+    check_id = "pipeline.relations"
+    if con is None:
+        record("FAIL", check_id, "db missing/unreadable (missing != 0 != PASS)")
+        return
+    try:
+        names = {row[0] for row in con.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        absent = [table for table in PIPELINE_TABLES if table not in names]
+        if absent:
+            record("FAIL", check_id,
+                   f"missing tables {absent}; no separate train_changes table is required")
+            return
+        empty = [table for table in PIPELINE_TABLES
+                 if con.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0] <= 0]
+        if empty:
+            record("FAIL", check_id,
+                   f"empty tables {empty}; relation cannot be verified (0 != PASS)")
+            return
+        orphan_trains = con.execute(
+            "SELECT COUNT(*) FROM trains t "
+            "LEFT JOIN changes c ON c.change_id=t.change_id "
+            "WHERE c.change_id IS NULL").fetchone()[0]
+        orphan_events = con.execute(
+            "SELECT COUNT(*) FROM pipeline_events e "
+            "LEFT JOIN changes c ON c.change_id=e.change_id "
+            "LEFT JOIN trains t ON t.train_id=e.train_id "
+            "WHERE (e.change_id <> '' AND c.change_id IS NULL) "
+            "   OR (e.train_id <> '' AND t.train_id IS NULL)").fetchone()[0]
+        if orphan_trains or orphan_events:
+            record("FAIL", check_id,
+                   f"orphans trains.change_id={orphan_trains} "
+                   f"pipeline_events.change_id/train_id={orphan_events} "
+                   "(relation is trains.change_id -> changes.change_id; "
+                   "train_changes is not a table)")
+        else:
+            record("PASS", check_id,
+                   "changes/trains/pipeline_events linked; orphans=0 "
+                   "(no separate train_changes table)")
+    except sqlite3.Error as exc:
+        record("FAIL", check_id, f"{type(exc).__name__}: {exc}")
 
 
 def load_counts(con: sqlite3.Connection, tables: tuple[str, ...]) -> dict[str, int] | None:
@@ -498,6 +553,10 @@ def acceptance(args) -> int:
             # A missing pipeline table/DB is a definite FAIL: the table is
             # required by the next train, and absence is not 0 and not PASS.
             check_required(pcon, "pipeline", table, missing_is_fail=True)
+        # Existence+row checks alone cannot tell a linked pipeline from an
+        # orphaned one, and they must never demand a separate train_changes
+        # table: the train<->change relation lives in trains.change_id.
+        check_pipeline_relations(pcon)
         if pcon is not None and pcon is not con:
             pcon.close()
 
@@ -695,8 +754,31 @@ def self_test(args) -> int:
     )
     print(f"SHAPE_B_REAL_ROWS_RC={rc_b}")
 
-    ok = rc_a == 1 and rc_b == 0
-    print(f"SELFTEST={'PASS' if ok else 'FAIL'} acceptance_first_rc={rc_a} real_rows_rc={rc_b}")
+    # Shape C: same real rows as B, but the train->change relation is broken.
+    # A table-existence-only criterion passes this; the relational criterion
+    # must FAIL it.  Kept as a child-process shape so the assertion exercises
+    # the real CLI, not an internal helper.
+    db_c = work / "orphan-relation.db"
+    if _migrate(bridge, db_c) != 0:
+        return 2
+    _seed_bridge_rows(db_c)
+    _seed_pipeline_rows(db_c)
+    con = sqlite3.connect(str(db_c))
+    try:
+        con.execute("UPDATE trains SET change_id='chg-missing' WHERE train_id='train-fixture-1'")
+        con.commit()
+    finally:
+        con.close()
+    rc_c, _ = run_child(
+        ["--db", str(db_c), "--pipeline-db", str(db_c),
+         "--baseline", str(baseline),
+         "--spawn-cmd", spawn_cmd, "--transcript-dir", str(transcripts)] + common,
+        {"FIXTURE_TRANSCRIPTS": str(transcripts), "BRIDGE_OWNER_PIPELINE": "0"},
+    )
+    print(f"SHAPE_C_ORPHAN_RELATION_RC={rc_c}")
+
+    ok = rc_a == 1 and rc_b == 0 and rc_c == 1
+    print(f"SELFTEST={'PASS' if ok else 'FAIL'} acceptance_first_rc={rc_a} real_rows_rc={rc_b} orphan_relation_rc={rc_c}")
     return 0 if ok else 1
 
 
