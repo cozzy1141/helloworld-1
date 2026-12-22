@@ -2734,6 +2734,16 @@ class RotationController:
         检查 ``backoff_until`` / ``death_backoff_until``。
         """
         changed = False
+        # 同一账号可能同时有 ACTIVE serving 租约和一条历史 failed 租约。
+        # 先算出“本 tick 已 READY 的账号”，failed 侧不再计数：否则结果取决于
+        # leases 的迭代顺序（active 先则先清后记，failed 先则先记后清）。
+        ready_slugs = {
+            lease.account
+            for lease in leases
+            if lease.account
+            and lease.status == rot.ACTIVE
+            and lease.role in rot.SERVING_ROLES
+        }
         for lease in leases:
             slug = lease.account
             if not slug:
@@ -2763,6 +2773,10 @@ class RotationController:
                     changed = True
                 continue
             if lease.status not in (rot.FAILED, rot.LOST):
+                continue
+            if slug in ready_slugs:
+                # 账号本 tick 有 ACTIVE serving 租约：READY 的清零语义优先于
+                # 历史 failed 租约重新计数；不记 id，等它真不 serving 了再计。
                 continue
             if lease.id in self._backoff_counted:
                 continue
