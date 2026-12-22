@@ -130,8 +130,8 @@ $SUDO docker run -d --name bridge-dash \
     -trust-proxy-auth
 log "  bridge-dash started"
 
-log "=== 4b. collect-dash cron（幂等安装）==="
-$SUDO bash deploy/collect-dash-cron/install.sh --ensure --log /home/collin/.local/state/bridge/collect-dash.cron.log
+log "=== 4b. collect-dash 调度（幂等 ensure，systemd timer 优先）==="
+bash deploy/collect-dash-cron/deploy-ensure.sh --log /home/collin/.local/state/bridge/collect-dash.cron.log
 
 # 统一磁盘保留默认 dry-run（只报告不删）；策略单一真相源为
 # deploy/disk-retention-policy.json。显式给出 BRIDGE_DISK_RETENTION_APPLY_ACK

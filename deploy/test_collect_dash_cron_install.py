@@ -31,11 +31,22 @@ def schedule_lines(path):
 
 
 class CollectDashCronInstallTest(unittest.TestCase):
-    def fake_crontab(self, root, listing, *, rc=0, stderr=""):
-        """A crontab stand-in: -l prints the fixture listing, other args fail."""
+    def fake_crontab(self, root, listing, *, rc=0, stderr="", writable=False):
+        """A crontab stand-in: -l prints the fixture listing, other args fail.
+
+        With writable=True, `crontab -` replaces the listing with stdin so the
+        adopt/migration path can be tested without touching a real crontab.
+        """
         payload = root / "crontab.txt"
         payload.write_text(listing, encoding="utf-8")
         script = root / "crontab"
+        install_branch = (
+            "elif [ \"${1:-}\" = - ]; then\n"
+            f"  cat > {shlex.quote(str(payload))}\n"
+            "  exit 0\n"
+            if writable
+            else ""
+        )
         script.write_text(
             "#!/usr/bin/env bash\n"
             "set -euo pipefail\n"
@@ -43,12 +54,35 @@ class CollectDashCronInstallTest(unittest.TestCase):
             f"  cat {shlex.quote(str(payload))}\n"
             f"  [ -n {shlex.quote(stderr)} ] && printf '%s\\n' {shlex.quote(stderr)} >&2\n"
             f"  exit {rc}\n"
+            f"{install_branch}"
             "fi\n"
             "echo \"fake crontab: unexpected $*\" >&2; exit 2\n",
             encoding="utf-8",
         )
         script.chmod(0o755)
-        return script
+        return payload
+
+    def fake_systemctl(self, root, *, show_env=0, enable=0, active=0):
+        """A systemctl --user stand-in; every call is logged for assertions."""
+        args_log = root / "systemctl-args.log"
+        script = root / "systemctl"
+        script.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -u\n"
+            "[ \"${1:-}\" = --user ] && shift\n"
+            f"printf '%s\\n' \"$*\" >> {shlex.quote(str(args_log))}\n"
+            "case \"${1:-}\" in\n"
+            f"  show-environment) exit {show_env} ;;\n"
+            "  daemon-reload) exit 0 ;;\n"
+            f"  enable) exit {enable} ;;\n"
+            f"  is-active) exit {active} ;;\n"
+            "  disable|list-timers|daemon-reexec) exit 0 ;;\n"
+            "  *) exit 0 ;;\n"
+            "esac\n",
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+        return args_log
 
     def path_with(self, root):
         return {"PATH": f"{root}:{os.environ['PATH']}"}
@@ -349,13 +383,150 @@ class CollectDashCronInstallTest(unittest.TestCase):
         docker = (ROOT / "deploy/docker/run-control-docker.sh").read_text(encoding="utf-8")
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
         for text in (compose, docker):
-            self.assertIn("deploy/collect-dash-cron/install.sh --ensure", text)
+            # One entrypoint selects systemd timer first, cron only as fallback.
+            self.assertIn("deploy/collect-dash-cron/deploy-ensure.sh", text)
+            self.assertNotIn("deploy/collect-dash-cron/install.sh --ensure", text)
             self.assertNotIn("deploy/collect-dash-cron/install.sh --enable", text)
         self.assertIn("bash deploy/collect-dash-cron/install.sh --ensure", makefile)
-        self.assertIn("deploy/collect-dash-cron/install.sh --check", compose)
+        self.assertIn("deploy/collect-dash-cron/deploy-ensure.sh --check", compose)
         for target in ("test-collect-cron", "collect-cron-install",
                        "collect-cron-check", "collect-cron-verify"):
             self.assertIn(f"{target}:", makefile)
+
+    def test_systemd_ensure_twice_installs_one_timer_and_no_duplicate(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            unit_dir = root / "systemd/user"
+            log = root / "state/collect-dash.cron.log"
+            outs = []
+            for _ in range(2):
+                proc = self.run_installer(
+                    "--ensure", "--systemd-dir", unit_dir, "--no-activate",
+                    "--log", log)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                outs.append(proc.stdout)
+            self.assertEqual(outs[1], "")
+            files = sorted(p.name for p in unit_dir.iterdir())
+            self.assertEqual(files, ["bridge-collect-dash.service",
+                                     "bridge-collect-dash.timer"])
+            service = (unit_dir / "bridge-collect-dash.service").read_text(encoding="utf-8")
+            cron_cmd = schedule_lines(CRON)[0]
+            for token in ("flock", "docker exec bridge-dash", "collect-dash -once"):
+                self.assertIn(token, service)
+                self.assertIn(token, cron_cmd)
+            timer = (unit_dir / "bridge-collect-dash.timer").read_text(encoding="utf-8")
+            self.assertIn("Unit=bridge-collect-dash.service", timer)
+            self.assertIn("OnUnitActiveSec=60s", timer)
+
+    def test_systemd_activation_failure_is_loud(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            unit_dir = root / "systemd/user"
+            log = root / "state/collect-dash.cron.log"
+            self.fake_systemctl(root, enable=1)
+            proc = self.run_installer(
+                "--ensure", "--systemd-dir", unit_dir, "--log", log,
+                env=self.path_with(root))
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("失败", proc.stdout + proc.stderr)
+            self.assertNotIn("已确保", proc.stdout)
+
+    def test_systemd_check_fails_when_timer_is_not_active(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            unit_dir = root / "systemd/user"
+            log = root / "state/collect-dash.cron.log"
+            self.assertEqual(self.run_installer(
+                "--ensure", "--systemd-dir", unit_dir, "--no-activate",
+                "--log", log).returncode, 0)
+            self.fake_systemctl(root, active=3)
+            proc = self.run_installer(
+                "--check", "--systemd-dir", unit_dir, "--no-db-check",
+                "--log", log, env=self.path_with(root))
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("timer", (proc.stdout + proc.stderr).lower())
+
+    def test_systemd_check_rejects_cron_dual_scheduler(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            unit_dir = root / "systemd/user"
+            cron_dir = root / "cron.d"
+            log = root / "state/collect-dash.cron.log"
+            self.assertEqual(self.run_installer(
+                "--ensure", "--systemd-dir", unit_dir, "--no-activate",
+                "--log", log).returncode, 0)
+            self.assertEqual(self.run_installer(
+                "--ensure", "--cron-dir", cron_dir, "--log", log).returncode, 0)
+            self.fake_systemctl(root, active=0)
+            proc = self.run_installer(
+                "--check", "--systemd-dir", unit_dir, "--cron-dir", cron_dir,
+                "--no-db-check", "--log", log, env=self.path_with(root))
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("双调度", proc.stdout + proc.stderr)
+
+    def test_adopt_crontab_requires_installed_target_and_keeps_unrelated(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cron_dir = root / "cron.d"
+            log = root / "state/collect-dash.cron.log"
+            backup = root / "crontab.backup"
+            original = (
+                "MAILTO=keep\n"
+                "* * * * * root /usr/bin/docker exec bridge-dash /usr/local/bin/bridge db collect-dash -once\n"
+                "*/5 * * * * root /usr/bin/echo unrelated\n")
+            payload = self.fake_crontab(root, original, writable=True)
+            env = self.path_with(root)
+
+            # New scheduler not installed: refuse before touching crontab.
+            proc = self.run_installer(
+                "--adopt-crontab", "--cron-dir", cron_dir, "--log", log,
+                "--crontab-backup", backup, env=env)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(payload.read_text(encoding="utf-8"), original)
+
+            self.assertEqual(self.run_installer(
+                "--ensure", "--cron-dir", cron_dir, "--log", log).returncode, 0)
+            proc = self.run_installer(
+                "--adopt-crontab", "--cron-dir", cron_dir, "--log", log,
+                "--crontab-backup", backup, env=env)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            after = payload.read_text(encoding="utf-8")
+            self.assertNotIn("collect-dash -once", after)
+            self.assertIn("unrelated", after)
+            self.assertIn("MAILTO=keep", after)
+            self.assertEqual(backup.read_text(encoding="utf-8"), original)
+
+    def test_deploy_ensure_prefers_systemd_then_falls_back_to_cron(self):
+        wrapper = ROOT / "deploy/collect-dash-cron/deploy-ensure.sh"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            log = root / "state/collect-dash.cron.log"
+            self.fake_systemctl(root, show_env=0, enable=0, active=0)
+            unit_dir = root / "systemd/user"
+            cron_dir = root / "cron.d"
+            proc = subprocess.run(
+                ["bash", str(wrapper), "--systemd-dir", str(unit_dir),
+                 "--cron-dir", str(cron_dir), "--log", str(log),
+                 "--sudo", ""],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                env={**os.environ, **self.path_with(root)}, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue((unit_dir / "bridge-collect-dash.timer").exists())
+            self.assertFalse((cron_dir / "bridge-collect-dash").exists())
+
+            # No user manager: fall back to the checked-in cron file.
+            self.fake_systemctl(root, show_env=1)
+            unit_dir2 = root / "systemd2"
+            cron_dir2 = root / "cron2"
+            proc = subprocess.run(
+                ["bash", str(wrapper), "--systemd-dir", str(unit_dir2),
+                 "--cron-dir", str(cron_dir2), "--log", str(log),
+                 "--sudo", ""],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                env={**os.environ, **self.path_with(root)}, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue((cron_dir2 / "bridge-collect-dash").exists())
+            self.assertFalse((unit_dir2 / "bridge-collect-dash.timer").exists())
 
     def test_temp_crontab_file_two_installs_disable_and_uninstall(self):
         with tempfile.TemporaryDirectory() as td:

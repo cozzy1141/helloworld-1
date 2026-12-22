@@ -1,0 +1,18 @@
+[Unit]
+Description=bridge collect-dash one pass (dash unified DB)
+Documentation=https://github.com/stickland1101/bridge
+After=network-online.target
+# The collect command is the same single schedule line as
+# deploy/cron/bridge-collect-dash.cron; the installer verifies both agree.
+# Exactly one scheduler may be enabled: this timer OR the managed
+# /etc/cron.d file, never both (see docs/collect-dash-cron.md).
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c '/usr/bin/flock -n /tmp/bridge-collect-dash.lock /usr/bin/docker exec bridge-dash /usr/local/bin/bridge db collect-dash -once >> /home/collin/.local/state/bridge/collect-dash.cron.log 2>&1'
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+# docker exec needs the state volume view from the dash container; no private
+# tmp so the shared flock path is the same one cron uses.
+PrivateTmp=no
