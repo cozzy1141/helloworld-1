@@ -1,0 +1,416 @@
+#!/usr/bin/env python3
+"""unicom-win 只读验收：配置/规格对齐检查，绝不伪造真机 PASS。
+
+为什么放在 colab-lab：本仓库已经拥有 codeg custom-agent spec 的本地处理
+（``acp_agent_env_migrate.py`` 读 ``~/.local/state/bridge/custom-agent-*.json``），
+而 unicom-win 的 ``-backend`` 钉子/别名也落在同一批 spec 与 bridge 配置里。
+本模块只做**只读**验收：不写 backends.json / sched.json / spec，不读 token
+内容，不调用 codeg 写接口。
+
+判定口径（与 bridge unicom canary runbook 对齐）：
+
+* ``unicom-win`` / ``agent`` 是 ``unicom`` 的只读别名；生产写入只认 ``unicom``。
+* ``allowed_roots`` 是 backends.json 的**顶层** map，键为后端名，值必须恰好是
+  ``C:\\work`` + ``C:\\Windows\\Temp``；条目内的 allowed_roots 会被路由器忽略，
+  直接 BLOCKED。
+* ``unicom`` 不得出现在 ``sched.json`` 的 ``routing.order``（当前仍钉 colab）。
+* probe spec 必须恰好一个 ``-backend``（unicom 别名）且无 ``-fallback``；
+  pi-remote spec 当前应恰好一个 ``-backend colab``。
+* relay ``/v1/health`` 必须真的返回 200 且 ``os=windows`` 才可能算 PASS。
+* 证据文件里 ``fixture=1`` / ``--check-only`` 一律拒绝，不能作为解除钉子的证据。
+
+没有真机证据时输出 ``UNICOM-ACCEPTANCE-UNKNOWN`` 并以 3 退出；只有硬配置错误
+才输出 ``...-BLOCKED``（2）；只有所有检查都 PASS 且证据是真 canary 才输出
+``...-PASS``（0）。``UNKNOWN != PASS``。
+
+用法::
+
+    python3 harness/unicom_accept.py \
+      --backends ~/.config/bridge/backends.json \
+      --sched ~/.config/bridge/sched.json \
+      --token-file ~/.config/bridge/unicom.token \
+      --probe-spec ~/.local/state/bridge/custom-agent-pi-unicom-probe.json \
+      --remote-spec ~/.local/state/bridge/custom-agent-pi-remote.json \
+      --relay-health-url http://127.0.0.1:19024/v1/health \
+      --nginx-site /etc/nginx/sites-enabled/code.stickland.top \
+      --evidence /work/unicom-true-canary-<UTC>/evidence.txt
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import stat
+import sys
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterable
+
+#: 只读别名；第一个是唯一可写规范名。
+UNICOM_ALIASES = ("unicom", "unicom-win", "agent")
+CANONICAL_UNICOM = UNICOM_ALIASES[0]
+#: Windows 原生允许根；必须恰好这两项，且写在 backends.json 顶层。
+ALLOWED_ROOTS = ("C:\\work", "C:\\Windows\\Temp")
+#: canary backend 的固定字段（resident / 高优先级 / 会话+执行）。
+REQUIRED_BACKEND_FIELDS = {
+    "kind": "resident",
+    "priority": 200,
+    "session": True,
+    "exec": True,
+    "max_concurrent": 4,
+}
+#: token 文件只做 lstat：普通文件、0600、1..8192 字节；绝不开读。
+TOKEN_MODE = 0o600
+TOKEN_MIN_SIZE = 1
+TOKEN_MAX_SIZE = 8192
+#: 证据文件上限，避免整读大文件。
+EVIDENCE_MAX_BYTES = 256 * 1024
+#: 明确拒绝的“假证据”标记。
+FAKE_EVIDENCE_MARKERS = ("fixture=1", "fixture: 1", "fixture = 1", "--check-only", "preflight-only")
+
+PASS = "PASS"
+BLOCKED = "BLOCKED"
+UNKNOWN = "UNKNOWN"
+
+
+@dataclass(frozen=True)
+class Check:
+    name: str
+    status: str
+    detail: str
+
+
+def _norm_win(path: object) -> str:
+    return str(path).replace("/", "\\").rstrip("\\").lower()
+
+
+def _load_json(path: Path) -> tuple[Any, str | None]:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh), None
+    except OSError as exc:
+        return None, f"unreadable: {type(exc).__name__}"
+    except ValueError as exc:
+        return None, f"invalid-json: {type(exc).__name__}"
+
+
+def _iter_backends(doc: Any) -> Iterable[tuple[str, dict]]:
+    entries = doc.get("backends") if isinstance(doc, dict) else None
+    if isinstance(entries, list):
+        for entry in entries:
+            if isinstance(entry, dict):
+                name = entry.get("name")
+                if isinstance(name, str):
+                    yield name, entry
+    elif isinstance(entries, dict):
+        for name, entry in entries.items():
+            if isinstance(entry, dict):
+                yield str(name), entry
+
+
+def check_backends(path: str | None) -> list[Check]:
+    """backends.json：单一 unicom 条目、顶层 roots、入口字段。"""
+    if not path:
+        return [Check("backends.file", UNKNOWN, "not-provided")]
+    p = Path(path).expanduser()
+    doc, err = _load_json(p)
+    if err:
+        return [Check("backends.file", BLOCKED, f"{p} {err}")]
+    if not isinstance(doc, dict):
+        return [Check("backends.file", BLOCKED, "top-level-not-object")]
+
+    out: list[Check] = [Check("backends.file", PASS, str(p))]
+    matches = [(name, entry) for name, entry in _iter_backends(doc) if name in UNICOM_ALIASES]
+    if not matches:
+        out.append(Check("backends.unicom-entry", BLOCKED, "missing"))
+        return out
+    if len(matches) > 1:
+        names = ",".join(sorted(name for name, _ in matches))
+        out.append(Check("backends.unicom-entry", BLOCKED, f"alias-conflict names={names}"))
+        return out
+    name, entry = matches[0]
+    if name != CANONICAL_UNICOM:
+        out.append(
+            Check(
+                "backends.canonical",
+                UNKNOWN,
+                f"read-only-alias={name} canonical={CANONICAL_UNICOM}",
+            )
+        )
+    else:
+        out.append(Check("backends.canonical", PASS, f"name={name}"))
+
+    if "allowed_roots" in entry:
+        out.append(
+            Check(
+                "backends.allowed-roots",
+                BLOCKED,
+                "misplaced-entry-level (router reads top-level only)",
+            )
+        )
+    roots = doc.get("allowed_roots")
+    if not isinstance(roots, dict) or name not in roots:
+        out.append(Check("backends.allowed-roots", BLOCKED, "missing-top-level"))
+    else:
+        got = roots.get(name)
+        if not isinstance(got, list) or {_norm_win(x) for x in got} != {
+            _norm_win(x) for x in ALLOWED_ROOTS
+        }:
+            out.append(
+                Check(
+                    "backends.allowed-roots",
+                    BLOCKED,
+                    f"mismatch top-level[{name}] expected=C:\\work,C:\\Windows\\Temp",
+                )
+            )
+        else:
+            out.append(Check("backends.allowed-roots", PASS, "top-level exact"))
+
+    url = entry.get("url")
+    if not isinstance(url, str) or not url.startswith("http://127.0.0.1:"):
+        out.append(Check("backends.endpoint", BLOCKED, "url-not-loopback-http"))
+    else:
+        out.append(Check("backends.endpoint", PASS, "loopback-http"))
+    bad = [
+        f"{key}={entry.get(key)!r}"
+        for key, want in REQUIRED_BACKEND_FIELDS.items()
+        if entry.get(key) != want
+    ]
+    if bad:
+        out.append(Check("backends.fields", BLOCKED, "mismatch " + " ".join(bad)))
+    else:
+        out.append(Check("backends.fields", PASS, "resident/200/session/exec/4"))
+    token_file = entry.get("token_file")
+    if not isinstance(token_file, str) or Path(token_file).name != "unicom.token":
+        out.append(Check("backends.token-file", BLOCKED, "not-unicom.token"))
+    else:
+        out.append(Check("backends.token-file", PASS, "unicom.token"))
+    return out
+
+
+def check_token_file(path: str | None) -> Check:
+    """token 文件只 lstat：类型/权限/大小；永不读内容。"""
+    if not path:
+        return Check("token.file", UNKNOWN, "not-provided")
+    p = Path(path).expanduser()
+    try:
+        st = os.lstat(p)
+    except OSError as exc:
+        return Check("token.file", BLOCKED, f"{p} lstat: {type(exc).__name__}")
+    if not stat.S_ISREG(st.st_mode):
+        return Check("token.file", BLOCKED, "not-regular-file")
+    mode = stat.S_IMODE(st.st_mode)
+    if mode != TOKEN_MODE:
+        return Check("token.file", BLOCKED, f"mode={mode:o} expected={TOKEN_MODE:o}")
+    if not TOKEN_MIN_SIZE <= st.st_size <= TOKEN_MAX_SIZE:
+        return Check("token.file", BLOCKED, f"size={st.st_size} out-of-range")
+    return Check("token.file", PASS, f"regular mode={mode:o} size={st.st_size} (not read)")
+
+
+def check_sched(path: str | None) -> Check:
+    """sched.json：unicom 别名不得进入 routing.order（仍钉 colab）。"""
+    if not path:
+        return Check("sched.routing", UNKNOWN, "not-provided")
+    p = Path(path).expanduser()
+    doc, err = _load_json(p)
+    if err:
+        return Check("sched.routing", BLOCKED, f"{p} {err}")
+    routing = doc.get("routing") if isinstance(doc, dict) else None
+    order = routing.get("order") if isinstance(routing, dict) else None
+    if not isinstance(order, list):
+        return Check("sched.routing", BLOCKED, "routing.order-missing")
+    hit = [str(x) for x in order if str(x) in UNICOM_ALIASES]
+    if hit:
+        return Check("sched.routing", BLOCKED, "unicom-in-routing.order=" + ",".join(hit))
+    return Check("sched.routing", PASS, f"order={len(order)} no-unicom-alias")
+
+
+def _iter_binary_args(doc: Any) -> Iterable[list]:
+    """递归找 spec.binary.<platform>.args（兼容 data/agents 包装）。"""
+    if isinstance(doc, dict):
+        for key, value in doc.items():
+            if key == "binary" and isinstance(value, dict):
+                for binary in value.values():
+                    if isinstance(binary, dict) and isinstance(binary.get("args"), list):
+                        yield binary["args"]
+            else:
+                yield from _iter_binary_args(value)
+    elif isinstance(doc, list):
+        for value in doc:
+            yield from _iter_binary_args(value)
+
+
+def check_spec(path: str | None, *, label: str, expect: str) -> Check:
+    """custom-agent spec：恰好一个 -backend、无 -fallback、值符合期望。"""
+    if not path:
+        return Check(f"spec.{label}", UNKNOWN, "not-provided")
+    p = Path(path).expanduser()
+    doc, err = _load_json(p)
+    if err:
+        return Check(f"spec.{label}", BLOCKED, f"{p} {err}")
+    argvs = list(_iter_binary_args(doc))
+    if not argvs:
+        return Check(f"spec.{label}", BLOCKED, "binary-args-missing")
+    seen: set[str] = set()
+    for args in argvs:
+        if "-fallback" in args:
+            return Check(f"spec.{label}", BLOCKED, "fallback-present")
+        values = []
+        for i, arg in enumerate(args):
+            if arg == "-backend":
+                if i + 1 >= len(args) or str(args[i + 1]).startswith("-"):
+                    return Check(f"spec.{label}", BLOCKED, "backend-value-missing")
+                values.append(str(args[i + 1]))
+        if len(values) != 1:
+            return Check(f"spec.{label}", BLOCKED, f"backend-count={len(values)} expected=1")
+        seen.add(values[0])
+    if len(seen) != 1:
+        return Check(f"spec.{label}", BLOCKED, "backend-values-disagree")
+    value = next(iter(seen))
+    if expect == "colab":
+        if value != "colab":
+            return Check(
+                f"spec.{label}",
+                BLOCKED,
+                f"pin={value} expected=colab (no real canary evidence)",
+            )
+        return Check(f"spec.{label}", PASS, "backend=colab pin-intact")
+    if value not in UNICOM_ALIASES:
+        return Check(f"spec.{label}", BLOCKED, f"backend={value} not-unicom-alias")
+    return Check(f"spec.{label}", PASS, f"backend={value} single no-fallback")
+
+
+def check_nginx(path: str | None) -> Check:
+    """nginx site 是否带 codeg-ui-sdk-preflight-patch 的 sub_filter 补丁。"""
+    if not path:
+        return Check("nginx.patch", UNKNOWN, "not-provided")
+    p = Path(path).expanduser()
+    try:
+        with open(p, encoding="utf-8", errors="replace") as fh:
+            text = fh.read(512 * 1024)
+    except OSError as exc:
+        return Check("nginx.patch", UNKNOWN, f"{p} {type(exc).__name__}")
+    if "# codeg-ui-sdk-preflight-patch" in text and "sub_filter" in text:
+        return Check("nginx.patch", PASS, "marker+sub_filter")
+    return Check("nginx.patch", UNKNOWN, "patch-marker-missing (need API installed_version)")
+
+
+def check_relay_health(url: str | None, timeout: float = 5.0) -> Check:
+    """真的发 HTTP GET；只有 200 + os=windows 才是 PASS。"""
+    if not url:
+        return Check("relay.health", UNKNOWN, "not-provided")
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:  # noqa: S310 - 显式操作者 URL
+            code = resp.getcode()
+            body = resp.read(64 * 1024)
+    except urllib.error.HTTPError as exc:
+        return Check("relay.health", BLOCKED, f"http-{exc.code}")
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return Check("relay.health", UNKNOWN, f"unreachable: {type(exc).__name__}")
+    if code != 200:
+        return Check("relay.health", BLOCKED, f"http-{code}")
+    try:
+        doc = json.loads(body)
+    except ValueError:
+        return Check("relay.health", BLOCKED, "body-not-json")
+    if not isinstance(doc, dict):
+        return Check("relay.health", BLOCKED, "body-not-object")
+    os_name = str(doc.get("os", "")).lower()
+    if os_name != "windows":
+        return Check("relay.health", BLOCKED, f"os={os_name or 'missing'} expected=windows")
+    if doc.get("ok") is False:
+        return Check("relay.health", BLOCKED, "ok=false")
+    return Check("relay.health", PASS, "http-200 os=windows ok!=false")
+
+
+def check_evidence(path: str | None) -> Check:
+    """真 canary 证据：拒绝 fixture/check-only；必须含 TRUE-CANARY-PASS。"""
+    if not path:
+        return Check("canary.evidence", UNKNOWN, "not-provided")
+    p = Path(path).expanduser()
+    try:
+        st = os.stat(p)
+    except OSError as exc:
+        return Check("canary.evidence", BLOCKED, f"{p} {type(exc).__name__}")
+    if st.st_size > EVIDENCE_MAX_BYTES:
+        return Check("canary.evidence", BLOCKED, f"too-large size={st.st_size}")
+    try:
+        text = p.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return Check("canary.evidence", BLOCKED, f"{p} {type(exc).__name__}")
+    low = text.lower()
+    fake = [m for m in FAKE_EVIDENCE_MARKERS if m.lower() in low]
+    if fake:
+        return Check("canary.evidence", BLOCKED, "fake-evidence=" + ",".join(fake))
+    if "TRUE-CANARY-PASS" in text:
+        return Check("canary.evidence", PASS, "TRUE-CANARY-PASS real-marker")
+    return Check("canary.evidence", UNKNOWN, "no-TRUE-CANARY-PASS")
+
+
+def evaluate(args: argparse.Namespace) -> list[Check]:
+    checks: list[Check] = []
+    checks.extend(check_backends(args.backends))
+    checks.append(check_token_file(args.token_file))
+    checks.append(check_sched(args.sched))
+    checks.append(check_spec(args.probe_spec, label="probe", expect="unicom"))
+    checks.append(check_spec(args.remote_spec, label="remote-pin", expect="colab"))
+    checks.append(check_nginx(args.nginx_site))
+    checks.append(check_relay_health(args.relay_health_url, timeout=args.timeout_s))
+    checks.append(check_evidence(args.evidence))
+    return checks
+
+
+def verdict(checks: list[Check]) -> tuple[int, str]:
+    blocked = [c.name for c in checks if c.status == BLOCKED]
+    unknown = [c.name for c in checks if c.status == UNKNOWN]
+    if blocked:
+        return 2, "UNICOM-ACCEPTANCE-BLOCKED reasons=" + ",".join(blocked)
+    if unknown:
+        return 3, "UNICOM-ACCEPTANCE-UNKNOWN checks=" + ",".join(unknown) + " real_canary=UNKNOWN"
+    return 0, "UNICOM-ACCEPTANCE-PASS"
+
+
+def _fmt(c: Check) -> str:
+    return f"UNICOM-ACCEPT {c.status:<7} {c.name:<24} {c.detail}"
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="unicom-win 只读验收（不伪造真机 PASS）")
+    ap.add_argument("--backends", default="", help="生产 backends.json（只读）")
+    ap.add_argument("--sched", default="", help="生产 sched.json（只读）")
+    ap.add_argument("--token-file", default="", help="unicom.token（只 lstat，不读内容）")
+    ap.add_argument("--probe-spec", default="", help="custom-agent-pi-unicom-probe.json")
+    ap.add_argument("--remote-spec", default="", help="custom-agent-pi-remote.json")
+    ap.add_argument("--nginx-site", default="", help="code.stickland.top nginx site")
+    ap.add_argument("--relay-health-url", default="", help="unicom relay /v1/health")
+    ap.add_argument("--evidence", default="", help="真 canary evidence.txt")
+    ap.add_argument("--timeout-s", type=float, default=5.0, help="HTTP 超时（默认 5s）")
+    ap.add_argument("--json", action="store_true", help="JSON 输出（仍不含 token）")
+    args = ap.parse_args(argv)
+
+    checks = evaluate(args)
+    rc, line = verdict(checks)
+    if args.json:
+        json.dump(
+            {
+                "checks": [c.__dict__ for c in checks],
+                "verdict": line,
+                "rc": rc,
+            },
+            sys.stdout,
+            indent=2,
+            ensure_ascii=False,
+        )
+        print()
+    else:
+        for check in checks:
+            print(_fmt(check))
+        print(line)
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
