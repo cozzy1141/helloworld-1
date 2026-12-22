@@ -56,7 +56,7 @@ func TestOverviewAggregatesAllPoolsAndSeparatesSessionsFromActive(t *testing.T) 
 	cards := []Backend{
 		{Name: "local", Local: true, OK: true, Active: 1, MaxJobs: 4, Sessions: 1, MaxSessions: 8},
 		{Name: "colab-d", Kind: "colab", URL: "http://127.0.0.1:19005", OK: true, Active: 0, MaxJobs: 4, Sessions: 3, MaxSessions: 12},
-		{Name: "kaggle-a", RuntimeKind: "kaggle", URL: "http://127.0.0.1:19018", OK: true, Active: 0, MaxJobs: 2, Sessions: 0, MaxSessions: 2},
+		{Name: "kaggle-a", RuntimeKind: "kaggle", URL: "http://127.0.0.1:19018", OK: true, Active: 0, MaxJobs: 2, Sessions: 0, SessionsObserved: true, MaxSessions: 2},
 		{Name: "edge-1", Kind: "server", URL: "http://127.0.0.1:19020", OK: true, Active: 2, MaxJobs: 6, Sessions: 2, MaxSessions: 6},
 	}
 	ov := aggregateOverview(cards)

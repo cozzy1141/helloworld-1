@@ -217,13 +217,16 @@ func (c *Client) sign(req *http.Request, bodyHash string) error {
 
 // Health 探测执行端。
 type Health struct {
-	OK          bool   `json:"ok"`
-	Name        string `json:"name"`
-	UptimeS     int    `json:"uptime_s"`
-	Active      int64  `json:"active"`
-	MaxJobs     int    `json:"max_jobs"`
-	Sessions    int64  `json:"sessions"`
-	MaxSessions int    `json:"max_sessions"`
+	OK       bool   `json:"ok"`
+	Name     string `json:"name"`
+	UptimeS  int    `json:"uptime_s"`
+	Active   int64  `json:"active"`
+	MaxJobs  int    `json:"max_jobs"`
+	Sessions int64  `json:"sessions"`
+	// SessionsObserved 表示响应里真的带有 sessions 字段。缺失不能当 0：
+	// 旧执行端/裁剪响应没报会话数时，上层必须显示 UNKNOWN/no_data。
+	SessionsObserved bool `json:"-"`
+	MaxSessions      int  `json:"max_sessions"`
 	// 动态容量：max_sessions 是当前有效上限，max_sessions_cap 是固定配置值，
 	// max_sessions_ceiling 是动态模式的绝对安全上限。
 	MaxSessionsCap       int    `json:"max_sessions_cap,omitempty"`
@@ -438,6 +441,13 @@ func (c *Client) Health(ctx context.Context) Health {
 	var h Health
 	if err := json.Unmarshal(raw, &h); err != nil {
 		return Health{ErrText: err.Error(), Failure: FailDecode}
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) == nil {
+		if v, ok := fields["sessions"]; ok {
+			t := strings.TrimSpace(string(v))
+			h.SessionsObserved = t != "" && t != "null"
+		}
 	}
 	name := strings.TrimSpace(h.Name)
 	if name == "" {

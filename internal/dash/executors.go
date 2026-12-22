@@ -544,6 +544,7 @@ func (c *Collector) paintHealth(card *Backend, h client.Health, fresh bool, now 
 		card.Active = h.Active
 		card.MaxJobs = h.MaxJobs
 		card.Sessions = h.Sessions
+		card.SessionsObserved = h.SessionsObserved || h.Sessions > 0
 		card.MaxSessions = h.MaxSessions
 		card.SessionIdleS = h.SessionIdleS
 		card.Load1 = h.Load1
@@ -591,6 +592,7 @@ func (c *Collector) paintHealth(card *Backend, h client.Health, fresh bool, now 
 			card.Active = prof.Active
 			card.MaxJobs = prof.MaxJobs
 			card.Sessions = prof.Sessions
+			card.SessionsObserved = prof.SessionsObserved || prof.Sessions > 0
 			card.MaxSessions = prof.MaxSessions
 			card.SessionIdleS = prof.SessionIdleS
 			card.Load1 = prof.Load1
