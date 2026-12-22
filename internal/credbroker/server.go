@@ -20,6 +20,9 @@ type Server struct {
 	Git   *GitRelay
 	AI    *AIRelay
 	API   *APIRelay
+	// DirectMint is the capability-gated GitHub App installation-token mint
+	// plane (Stage S1). Nil (the default) means /v1/git/mint is not registered.
+	DirectMint *DirectMint
 	// Bundle is the Stage5 delegated bundle-push plane. Nil (the default) means
 	// the route does not exist at all.
 	Bundle *BundlePush
@@ -159,6 +162,21 @@ func (s *Server) DataHandler() http.Handler {
 	mux.HandleFunc("/v1/capability/self", s.handleCapabilitySelf)
 	if s.DirectFetch != nil {
 		mux.Handle(DirectFetchPath, s.DirectFetch)
+	}
+	if s.DirectMint != nil {
+		mux.Handle(DirectMintPath, s.DirectMint)
+	} else {
+		// Direct mint is off by default: keep the exact path indistinguishable
+		// from any other unknown route instead of letting the /v1/git/ subtree
+		// relay answer it as a malformed git request.
+		mux.HandleFunc(DirectMintPath, func(w http.ResponseWriter, r *http.Request) {
+			_ = s.Audit.Write(Event{
+				Actor: "lane", Event: "deny", Code: "route-not-found",
+				Decision: "deny", Result: "denied",
+				Detail: "method=" + r.Method + " path=" + r.URL.Path,
+			})
+			http.NotFound(w, r)
+		})
 	}
 	mux.Handle(GitPathPrefix, s.Git)
 	mux.Handle("/v1/ai/", s.AI)
