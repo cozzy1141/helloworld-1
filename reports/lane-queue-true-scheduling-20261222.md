@@ -158,7 +158,11 @@ shadow 零派发证据：`before_shadow == after_shadow`，`native=0`、`claim_t
 - `go build ./...`：PASS（干净 worktree）。
 - `go vet ./internal/bridgedb ./internal/lanelledger ./internal/laneqsink ./cmd/bridge`：PASS。
 - 目标包 `go test`：见 §7。
-- 全量 `go test ./...`：见 §11 的收尾记录（若未跑完，不写成 PASS）。
+- 全量 `go test ./...`（bed38b33，完整跑完）：87 个 ok 包；3 个失败均为环境/时序，逐项复跑通过：
+  - `cmd/acp-remote TestMigrationExhaustedSuspendsAndResumesInsteadOfTerminalCancelled`：并行负载下 503/busy 超时；单跑 PASS。
+  - `cmd/acp-remote TestEnvPairsForSessionTmpFallback`：harness 注入了 `TMPDIR`/`BRIDGE_SESSION_TMP`；`env -u TMPDIR -u BRIDGE_SESSION_TMP` 单跑 PASS。
+  - `internal/dash TestTwoPassiveDashboardsLeaveStateUntouched`：relay-status 过期；单跑 PASS。
+  - 本支触及的 `internal/bridgedb`、`internal/lanelledger`、`internal/laneqsink`、`cmd/bridge` 全绿。
 
 ## 10. 全流程（资源/缺失/债务）
 
@@ -171,6 +175,7 @@ shadow 零派发证据：`before_shadow == after_shadow`，`native=0`、`claim_t
 
 - 会话迁移多次把工作区恢复到别的分支/快照，本地分支和未提交文件丢失；已从远端分支重新 fetch/checkout，并在独立 worktree 继续。不是代码问题，但记录以免误判“从头重做”。
 - 无生产 DB 可读：任务给的 2563 行是 14:31 实测；本机没有 `bridge.db`，本报告不伪称独立复测生产行数。
+- 全量套件的 3 个失败不是本支代码：§9 已给出逐项复跑结果，没有把它们写成单次全绿。
 
 ## 12. 给 keeper 的切流
 
