@@ -9,6 +9,10 @@ Checks, without writing anything:
    SQLite read-only mode, and the four dash domains (components/leases/
    sessions/events) have a source_observations watermark no older than
    --max-age seconds.
+3. The keeper read side has a fresh pool_watermark sample (the supply
+   freshness metric collect writes in the same pass), so dash
+   (source_observations) and keeper (pool_watermark) both prove the collector
+   is running, not just that a scheduler file exists.
 
 A missing cron file, a drifted cron file, a missing DB, a missing observation
 (no_data) or an observation older than --max-age all make the command exit 1.
@@ -104,6 +108,13 @@ def check_db(path, max_age_s, now_ms):
         "domains": {},
         "counts": {},
         "latest": {},
+        "supply": {
+            "status": "no_data",
+            "table": "pool_watermark",
+            "observed_at_ms": None,
+            "age_s": None,
+            "rows": None,
+        },
     }
     for name in DOMAINS:
         out["domains"][name] = {
@@ -164,6 +175,20 @@ def check_db(path, max_age_s, now_ms):
             out["latest"]["events_received_at"] = con.execute(
                 "SELECT COALESCE(MAX(received_at),0) FROM events"
             ).fetchone()[0]
+        # keeper read side: supplyread consumes pool_watermark. A missing table
+        # or old sample is no_data/stale, never a silent pass.
+        if table_exists(con, "pool_watermark"):
+            observed_at, rows = con.execute(
+                "SELECT COALESCE(MAX(observed_at_ms),0), COUNT(*) FROM pool_watermark"
+            ).fetchone()
+            out["supply"]["rows"] = rows
+            if observed_at > 0:
+                age_s = (now_ms - observed_at) / 1000.0
+                out["supply"].update(
+                    observed_at_ms=observed_at,
+                    age_s=round(age_s, 3),
+                    status="ok" if age_s <= max_age_s else "stale",
+                )
     except sqlite3.Error as exc:
         out["state"] = "error"
         out["error"] = str(exc)
@@ -179,8 +204,11 @@ def build_report(args):
     now_ms = args.now_ms if args.now_ms is not None else int(time.time() * 1000)
     cron = check_cron(args.cron_file, args.cron_source)
     db = check_db(args.db, args.max_age, now_ms)
-    ok = cron["ok"] and db["state"] == "ok" and all(
-        db["domains"][name]["status"] == "ok" for name in DOMAINS
+    ok = (
+        cron["ok"]
+        and db["state"] == "ok"
+        and all(db["domains"][name]["status"] == "ok" for name in DOMAINS)
+        and db["supply"]["status"] == "ok"
     )
     return {
         "ok": ok,
@@ -217,6 +245,12 @@ def emit(report, as_json):
             f" observed_rows={fmt(entry['observed_rows'])}"
             f" revision={fmt(entry['revision'])} age={age}{suffix}"
         )
+    supply = db["supply"]
+    supply_age = "-" if supply["age_s"] is None else f"{supply['age_s']:.3f}s"
+    print(
+        f"supply(keeper): {supply['status']} table={supply['table']}"
+        f" rows={fmt(supply['rows'])} age={supply_age}"
+    )
     if db["latest"]:
         print("latest: " + " ".join(f"{k}={v}" for k, v in sorted(db["latest"].items())))
     print(f"RESULT: {'PASS' if report['ok'] else 'FAIL'}")

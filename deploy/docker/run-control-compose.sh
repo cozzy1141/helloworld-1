@@ -112,10 +112,10 @@ crontab -l 2>/dev/null | sed \
   | crontab -
 crontab -l | grep -E "keepalive" || log "  no keepalive cron left (colab harness untouched above)"
 
-# collect-dash 由 /etc/cron.d 单文件管理；--ensure 对已一致目标静默、缺失时新建、
-# 内容不同则报冲突且不覆盖（先审计 diff，再用 --enable 显式接管）。
-log "=== 2b. collect-dash cron（幂等安装）==="
-$SUDO bash deploy/collect-dash-cron/install.sh --ensure --log "$STATE/collect-dash.cron.log"
+# collect-dash：systemd user timer 优先，不可用才回退仓内 cron 文件；
+# 安装/激活失败是部署失败，不静默。切换顺序是先证新 timer active，再移除旧 cron。
+log "=== 2b. collect-dash 调度（幂等 ensure，systemd timer 优先）==="
+bash deploy/collect-dash-cron/deploy-ensure.sh --log "$STATE/collect-dash.cron.log"
 
 # 统一磁盘保留：默认按 policy apply_gate.ack 启用 --apply 接线（显式 ack 门 +
 # per-run heartbeat + escape switch）；仅当显式设置 BRIDGE_DISK_RETENTION_APPLY_ACK=""
@@ -163,11 +163,17 @@ for p in 18990 18995 18771 8765 8767 18881 19002; do
 done
 curl -fsS http://127.0.0.1:18995/healthz >/dev/null 2>&1 && log "  mcp-bridge /healthz OK" || log "  mcp-bridge /healthz FAIL"
 
-log "=== 4b. collect-dash cron + dash DB 只读检查 ==="
-if $SUDO bash deploy/collect-dash-cron/install.sh --check; then
-  log "  collect-dash cron + dash DB read OK"
+log "=== 4b. collect-dash 调度结构检查（失败即部署失败）==="
+if ! bash deploy/collect-dash-cron/deploy-ensure.sh --check --no-db-check; then
+  log "ERROR: collect-dash 调度检查失败；部署不算完成" >&2
+  exit 1
+fi
+log "  collect-dash scheduler OK"
+log "=== 4b2. collect-dash DB freshness（首次部署可无 DB：只告警）==="
+if bash deploy/collect-dash-cron/deploy-ensure.sh --check; then
+  log "  collect-dash DB freshness OK"
 else
-  log "  WARN: collect-dash check 失败（不阻断部署；首次部署 DB 可能尚未建立）"
+  log "  WARN: collect-dash DB freshness 未通过（首次部署 DB 可能尚未建立；调度安装已在 2b 验证）"
 fi
 
 log "=== 4c. disk-retention cron + smoke 检查（失败即部署失败）==="

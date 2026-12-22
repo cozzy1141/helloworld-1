@@ -136,8 +136,8 @@ $SUDO docker run -d --name bridge-dash \
     -trust-proxy-auth
 log "  bridge-dash started"
 
-log "=== 4b. collect-dash cron（幂等安装）==="
-$SUDO bash deploy/collect-dash-cron/install.sh --ensure --log /home/collin/.local/state/bridge/collect-dash.cron.log
+log "=== 4b. collect-dash 调度（幂等 ensure，systemd timer 优先）==="
+bash deploy/collect-dash-cron/deploy-ensure.sh --log /home/collin/.local/state/bridge/collect-dash.cron.log
 
 # 统一磁盘保留：默认按 policy apply_gate.ack 启用 --apply 接线（显式 ack 门 +
 # per-run heartbeat + escape switch）；仅显式设置 BRIDGE_DISK_RETENTION_APPLY_ACK=""

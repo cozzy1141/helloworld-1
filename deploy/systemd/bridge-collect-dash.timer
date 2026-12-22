@@ -1,0 +1,11 @@
+[Unit]
+Description=Run bridge collect-dash every minute
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=60s
+AccuracySec=5s
+Unit=bridge-collect-dash.service
+
+[Install]
+WantedBy=timers.target

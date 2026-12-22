@@ -29,6 +29,7 @@ REGRESS_ENV := $(TEST_ENV) RELAY_PORT=$(RELAY_PORT) BACKEND_PORT=$(BACKEND_PORT)
 	test-disk-memory-audit \
 	test-relay-streamdrop-backtest test-wip-checkpoint test-live-shape-gate \
 	test-collect-cron collect-cron-install collect-cron-check collect-cron-verify \
+	collect-cron-ensure collect-cron-systemd collect-cron-adopt \
 	test-deploy-agent test-deploy-agent-wiring test-deploy-cleanup docker-smoke-deploy-agent \
 	windows-dist
 
@@ -63,6 +64,18 @@ collect-cron-check:
 
 collect-cron-verify:
 	python3 scripts/verify-collect-cron-freshness.py
+
+# 生产入口：systemd user timer 优先，不可用才装 cron；失败即非零。
+collect-cron-ensure:
+	bash deploy/collect-dash-cron/deploy-ensure.sh
+
+# 显式只装 systemd user timer（测试/控制面），不动 /etc/cron.d。
+collect-cron-systemd:
+	bash deploy/collect-dash-cron/install.sh --ensure --systemd-dir "$${HOME}/.config/systemd/user"
+
+# 先证新（--check），再显式迁移手装 crontab（有备份）。
+collect-cron-adopt:
+	bash deploy/collect-dash-cron/install.sh --adopt-crontab
 
 # lane 收件箱：lane_notify 工具 + 参考读者的单测（不需要控制面）
 test-lane-notify:
