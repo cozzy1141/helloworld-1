@@ -205,14 +205,33 @@ if "$SCHEMA_BIN" manifest --json >"$MANIFEST" 2>"$WORK/manifest.err" &&
   case "$CURRENT_SCHEMA" in
     ''|*[!0-9]*) record FAIL derive_current_schema "non-numeric CURRENT_SCHEMA='$CURRENT_SCHEMA'" ; echo "SUMMARY pass=$PASSES fail=$FAILS unknown=$UNKNOWNS" ; exit 1 ;;
   esac
-  DERIVED_MAX=$(dbt meta "$DERIVE_DB" | python3 -c 'import json,sys; print(json.load(sys.stdin)["max"])')
+  DERIVED_META=$(dbt meta "$DERIVE_DB")
+  DERIVED_MAX=$(printf '%s' "$DERIVED_META" | python3 -c 'import json,sys; print(json.load(sys.stdin)["max"])')
   if [ "$DERIVED_MAX" != "$CURRENT_SCHEMA" ]; then
     record FAIL derive_current_schema "manifest current=$CURRENT_SCHEMA but migrated DB max=$DERIVED_MAX"
     echo "SUMMARY pass=$PASSES fail=$FAILS unknown=$UNKNOWNS"
     exit 1
   fi
+  if ! META="$DERIVED_META" MANIFEST="$MANIFEST" python3 - <<'PY'
+import json, os
+meta = json.loads(os.environ["META"])
+man = json.load(open(os.environ["MANIFEST"]))
+rows = {int(r[0]): r[1] for r in meta["migrations"]}
+ok = len(rows) == len(man["migrations"])
+for m in man["migrations"]:
+    row_name = rows.get(int(m["version"]))
+    expected = m["identity"] if m.get("timestamp") else m["name"]
+    ok = ok and row_name == expected
+ok = ok and sorted(rows) == list(range(1, int(man["current_version"]) + 1))
+raise SystemExit(0 if ok else 1)
+PY
+  then
+    record FAIL derive_current_schema "manifest per-identity version projection does not match migrated executor ledger: $DERIVED_META"
+    echo "SUMMARY pass=$PASSES fail=$FAILS unknown=$UNKNOWNS"
+    exit 1
+  fi
   export CURRENT_SCHEMA MANIFEST
-  record PASS derive_current_schema "CURRENT_SCHEMA=$CURRENT_SCHEMA from built binary registry manifest (single source of truth), migrated DB max=$DERIVED_MAX"
+  record PASS derive_current_schema "CURRENT_SCHEMA=$CURRENT_SCHEMA from built binary registry manifest (single source of truth), migrated DB max=$DERIVED_MAX and every manifest identity/version matches the executor ledger"
 else
   record FAIL derive_current_schema "manifest/migrate derivation failed: $(cat "$WORK/manifest.err" "$WORK/derive.err" 2>/dev/null)"
   echo "SUMMARY pass=$PASSES fail=$FAILS unknown=$UNKNOWNS"

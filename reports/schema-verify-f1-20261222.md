@@ -1,157 +1,103 @@
-# schema-verify v14 派生断言 F1 拉前（20261222）
+# schema-verify v14 派生断言 F1：核验与硬化（20261222）
 
 - Marker：`SCHEMA-VERIFY-F1-DONE`
 - 任务分支：`fix/schema-verify-f1-20261222`
-- 基线：`main` = `5cdc51b0`（隔离 clone）
-- 隔离工作区：`/work/bridge-schemavf1`；会话专属临时目录：`/tmp/schemavf1.gRVTpX`
-- 检查点：`2e2c1199`（F1 实现 + 夹具；报告提交为分支 HEAD，推后以 `ls-remote` 自核）
+- 基线：`origin/beta` = `358e4f7`（`docs(merge-batch): settle 1948 merge report`）
+- 隔离工作区：`/work/bridge-fix-schema-verify-f1-20261222`（独立 `git worktree`，名含 lane 标识）
+- 会话专属临时目录：`/tmp/schemavf1.poPC64`
+- 源仓库：`/work/bridge`（只读检查；未改其未提交的 `.pi/mcp.json`）
 
 ## Gate0 正面证据
 
-- `hostname` = `373bf9415328`：12 位 hex 只作记录，**不作为**沙箱判据。
-- `/work` 存在；`/work/bridge` 是 git 工作树；隔离目录 `/work/bridge-schemavf1` 为独立 clone。
-- `origin` = `https://code.stickland.top/v1/cred/v1/git/git/github/stickland1101/bridge.git`（broker）。
-- `git config --get-regexp insteadOf`：`https://github.com/` 与 `git@github.com:` 均 rewrite 到 `https://code.stickland.top/v1/cred/v1/git/git/github/`。
-- `df -h /work`：`overlay 108G 2.6G used 106G avail 3%`（>=20G）。
-- 凭据由 capability broker 提供；未匿名直连 github.com 私仓，未把凭据写入日志/报告/提交。
+- `hostname` = `4fa0691ba9bd`（不是 `hcss-ecs-47d5`，非 BLOCKED 主机）。
+- `/work` 存在；`/work/bridge` 是 git 工作树。
+- `origin` 经 `insteadOf` rewrite 到 broker：
+  `https://code.stickland.top/v1/cred/v1/git/git/github/stickland1101/bridge.git`。
+- `df -h /work`：`overlay 108G 1.7G used 107G avail 2%`（余量充足）。
+- 未匿名直连 `github.com` 私仓；凭据值未写入日志、报告或提交。
 
 ## 0. 结论
 
-F1 是“schema-verify 脚本的 layer 断言必须从 registry 派生，不能写死 v14”。本支在 `main` 上独立补齐：
+基线 `origin/beta` 已包含上一轮合并进来的 F1 manifest 投影与脚本改造：
+`cmd/bridge-schema manifest --json`、`SchemaManifestSnapshot()`、脚本从 manifest
+派生 `CURRENT_SCHEMA` / `strip()` / 冷启动表索引断言均已存在。本 lane 不再重复造一套
+投影，而是按“断言必须与真实 executor 落盘 ledger 一致”的口径补齐核验并硬化：
 
-1. `bridge-schema manifest --json` 输出单一 registry 投影（派生兼容版本 + 每个迁移身份的 table/index 要求）。
-2. `verify-schema-v12-rollback-20261221.sh` 的 `strip()`、冷启动断言、v12/v13 名称断言全部改读 manifest，不再出现 `target < 14/13/12`、`if cur >= 14` 或 v14 表名列表。
-3. 失败夹具先红后绿；脚本真跑 `SCRIPT_RC=0`，`SUMMARY pass=15 fail=0 unknown=0`。
+1. 新增 Go 夹具 `TestSchemaManifestMatchesFreshExecutorLedger`：用真实
+   `bridgedb.Open` 迁移空库，逐行核对 executor 写入的 `schema_migrations`
+   与 `SchemaManifestSnapshot()` 的 compatibility version / identity / legacy name。
+2. 脚本 `derive_current_schema` 除核对 `MAX(version)` 外，增加逐 identity 交叉核对：
+   manifest 每个 migration 的 `version` 必须对应 executor ledger 中同名行
+   （legacy 用迁移名，timestamp 用完整 `YYYYMMDDHHMMSS_slug` identity），且版本连续。
+3. 在隔离 worktree 真跑整树门与 schema 校验脚本冒烟：`go test` 全绿，
+   `SCRIPT_RC=0`、`SUMMARY pass=15 fail=0 unknown=0`。
 
 本支只推 fix 分支，未合 `beta`/`main`，未部署。
 
-## 1. 失败夹具（先红）
+## 1. 修改模块
 
-夹具：`internal/bridgedb/schema_verify_f1_test.go`（断言脚本不得写死 layer，且必须使用 `bridge-schema`/`manifest`）。
+- `internal/bridgedb/schema_verify_f1_test.go`
+  - 新增 `TestSchemaManifestMatchesFreshExecutorLedger`：真实 executor 空库迁移后的
+    ledger 与 manifest 投影逐项一致（含 legacy `legacy:<n>`、timestamp identity、
+    版本号）。
+  - 保留原有 `TestSchemaVerifyScriptDerivesLayerAssertionsF1PullForward`
+    （禁止脚本写死 layer）与 `TestSchemaManifestRegistersV14Layer`。
+- `scripts/verify-schema-v12-rollback-20261221.sh`
+  - `derive_current_schema` 在 `manifest current_version == migrated DB max` 基础上，
+    新增 manifest per-identity version 与 executor ledger 行的逐项核对；不匹配即
+    `FAIL` 退出，避免 manifest 描述出 executor 从未应用的形状。
 
-修复前实测：
-
-```text
-=== RUN   TestSchemaVerifyScriptDerivesLayerAssertions
-    schema_verify_f1_test.go:36: schema verify script still hardcodes layer assertion "target < 14"; derive it from the schema manifest
-    schema_verify_f1_test.go:36: schema verify script still hardcodes layer assertion "target < 13"; derive it from the schema manifest
-    schema_verify_f1_test.go:36: schema verify script still hardcodes layer assertion "target < 12"; derive it from the schema manifest
-    schema_verify_f1_test.go:36: schema verify script still hardcodes layer assertion "if cur >= 14"; derive it from the schema manifest
-    schema_verify_f1_test.go:36: schema verify script still hardcodes layer assertion "(\"changes\",\"trains\",\"pipeline_events\")"; derive it from the schema manifest
-    schema_verify_f1_test.go:41: schema verify script does not derive assertions from schema bridge-schema
-    schema_verify_f1_test.go:41: schema verify script does not derive assertions from schema manifest
---- FAIL: TestSchemaVerifyScriptDerivesLayerAssertions (0.00s)
-FAIL
-RED_RC=1
-```
-
-说明：修复提交时为避免与 7895 支同名测试在 merge 后重复定义，测试改名为 `TestSchemaVerifyScriptDerivesLayerAssertionsF1PullForward`；断言内容不变。
-
-修复后：
-
-```text
-=== RUN   TestSchemaVerifyScriptDerivesLayerAssertionsF1PullForward
---- PASS: TestSchemaVerifyScriptDerivesLayerAssertionsF1PullForward (0.00s)
-=== RUN   TestSchemaManifestRegistersV14Layer
---- PASS: TestSchemaManifestRegistersV14Layer (0.00s)
-PASS
-ok  github.com/stickland1101/bridge/internal/bridgedb  0.013s
-RC=0
-```
-
-## 2. 修改内容
-
-- 新增 `internal/bridgedb/schema_registry.go`：`schemaCompatVersions` / `schemaHighWater` / `legacyHighWater` / `SchemaVersionForMigration` / `SchemaManifestSnapshot`。legacy 保留冻结整数；timestamp 按完整 ID 排序后从 legacy 高水位顺序分配。
-- `internal/bridgedb/schema_verify.go`：只给 `schemaTableRequirement` / `schemaIndexRequirement` 增加 `identity()`（timestamp 用 MigrationID，legacy 用 `legacy:<n>`），**未改** `verifySchema` 的签名或判定逻辑。
-- `cmd/bridge-schema/main.go`：新增 `manifest [--json]`（始终输出 JSON）。
-- `scripts/verify-schema-v12-rollback-20261221.sh`：构建 `bridge-schema`，`CURRENT_SCHEMA` 从 manifest 派生并与迁移后 `MAX(version)` 交叉核对；`strip()` 按 manifest 中 `version > target` 的 layer 反向 drop index/table；冷启动遍历 manifest 全部 tables/indexes。
-
-## 3. 登记面清单
-
-`bridge-schema manifest --json`：
-
-```text
-current_version=15 legacy_high_water=13 migrations=15
-```
-
-| version | identity | name | legacy/timestamp | tables | indexes |
-| --- | --- | --- | --- | --- | --- |
-| 1 | `legacy:1` | `initial_unified_schema` | legacy | - | - |
-| 2 | `legacy:2` | `cross_executor_mailbox_v1` | legacy | - | - |
-| 3 | `legacy:3` | `lane_queue_attempt_epoch` | legacy | - | - |
-| 4 | `legacy:4` | `source_observations` | legacy | - | - |
-| 5 | `legacy:5` | `deploy_canary_results` | legacy | - | - |
-| 6 | `legacy:6` | `executor_memory_telemetry` | legacy | - | - |
-| 7 | `legacy:7` | `lane_ledger_evaluations` | legacy | - | - |
-| 8 | `legacy:8` | `lane_queue_authority` | legacy | - | - |
-| 9 | `legacy:9` | `pool_supply_watermark` | legacy | - | - |
-| 10 | `legacy:10` | `sched_telemetry_policy` | legacy | - | - |
-| 11 | `legacy:11` | `executor_heartbeat_state` | legacy | - | - |
-| 12 | `legacy:12` | `dynconc_shadow_controller` | legacy | dynconc_policy, dynconc_state, dynconc_ticks, dynconc_metrics | idx_dynconc_ticks_at, idx_dynconc_metrics_group |
-| 13 | `legacy:13` | `lane_events` | legacy | lane_events | idx_lane_events_lane, idx_lane_events_created, idx_lane_events_kind |
-| 14 | `20261221214736_pipeline_tables` | `pipeline_tables` | timestamp | changes, trains, pipeline_events | idx_changes_lane, idx_changes_state_updated, idx_changes_repo_branch, idx_trains_change, idx_trains_state_updated, idx_trains_lane, idx_pipeline_events_change, idx_pipeline_events_train, idx_pipeline_events_lane, idx_pipeline_events_kind_created |
-| 15 | `20261222072121_train_changes` | `train_changes` | timestamp | train_changes | idx_train_changes_change, idx_train_changes_lane, idx_train_changes_updated |
-
-v14 的关键面：`changes` / `trains` / `pipeline_events` + 10 个索引；v15 为 `train_changes` + 3 个索引。脚本消费的是这份 manifest，不是数字常量。
-
-## 4. 与 7895（`fix/schema-v14-unify-20261222@ac4df1d7`）冲突面逐项
-
-7895 已结算待下批 merge；本支**未改其分支**。以下为 merge 时必须逐项收敛的面：
-
-| # | 面 | 7895 @ac4df1d7 | 本支 F1 | merge 动作 |
-| --- | --- | --- | --- | --- |
-| 1 | `internal/bridgedb/schema_registry.go` | 完整 registry + `refreshCurrentSchemaVersion()`；manifest 含 branch_events_sla | 只加 manifest 投影；不刷新 `CurrentSchemaVersion` | 以 7895 的完整 registry 为准，保留本支 manifest 字段/测试 |
-| 2 | `internal/bridgedb/store.go` | `CurrentSchemaVersion` 从 const 改为 `schemaHighWater(migrations)` 派生变量 | 未改，仍是 `trainChangesSchemaVersion` | 采用 7895 派生变量；本支 `TestSchemaManifestRegistersV14Layer` 的 `manifest.CurrentVersion == CurrentSchemaVersion` 继续成立 |
-| 3 | `internal/bridgedb/schema.go` | 删除 `pipelineTablesSchemaVersion=14`、`trainChangesSchemaVersion=15` 等分支数字常量 | 保留这些常量（verifySchema 仍使用） | 采用 7895 删除；同步改本支 manifest 测试为 identity 断言 |
-| 4 | `internal/bridgedb/schema_verify.go` | 重写 `verifySchema` 为 applied-identity 校验，去掉 requirement 的 timestamp `Version` | 只加 `identity()` 方法，`verifySchema` 行为不变 | 以 7895 重写为准；本支 `identity()` 思路已被其 registry 覆盖，保留其一即可 |
-| 5 | `cmd/bridge-schema/main.go` | 新增 `manifest` + `verify --db` | 只新增 `manifest` | 合并两个子命令；manifest 输出以 7895 的 16 层（多 branch_events_sla）为准 |
-| 6 | `scripts/verify-schema-v12-rollback-20261221.sh` | 同一组 F1 hunk（manifest 派生 strip/冷启动） | 直接复用该组 hunk；manifest 为当前 main 的 15 层 | 文本大概率同块冲突：保留 7895 版本即可，本支无额外语义 |
-| 7 | 测试 | `schema_unify_failfirst_test.go`（collision + CurrentSchemaVersion + 脚本 F1 三个夹具） | `schema_verify_f1_test.go`（脚本 F1 改名 + v14 manifest 登记） | 两个文件可共存；不得保留同名 `TestSchemaVerifyScriptDerivesLayerAssertions` 两份 |
-| 8 | 报告 | `reports/schema-v14-unify-20261222.md` | 本报告 | 各自保留；本报告不声称已合 beta/main |
-
-冲突结论：本支只拉前 F1 的“脚本从 manifest 派生”这一面；7895 的完整 registry/verifySchema 统一仍是下一批 merge 的收敛目标。两者不是互相替代关系。
-
-## 5. 整树门与相关包测试
-
-```bash
-cd /work/bridge-schemavf1
-go build ./...; echo "BUILD_RC=$?"
-go vet ./internal/bridgedb ./cmd/bridge-schema; echo "VET_RC=$?"
-go test ./internal/bridgedb ./cmd/bridge-schema -count=1; echo "TEST_RC=$?"
-```
-
-原文结果：
-
-```text
-BUILD_RC=0
-VET_RC=0
-ok  github.com/stickland1101/bridge/internal/bridgedb  9.292s
-?   github.com/stickland1101/bridge/cmd/bridge-schema  [no test files]
-TEST_RC=0
-```
-
-## 6. 修改模块冒烟（真实运行）
-
-模块：schema v12 rollback/upgrade/downgrade 校验脚本（真实 `bridge` / `bridge-schema` 二进制 + 真实 SQLite 夹具 + 真实旧 v10 二进制）。
+## 2. 测试与整树门
 
 确切命令：
 
 ```bash
-cd /work/bridge-schemavf1
-SCHEMA_V12_WORK=/tmp/schemavf1.gRVTpX/verify-full2 \
-  bash scripts/verify-schema-v12-rollback-20261221.sh
+cd /work/bridge-fix-schema-verify-f1-20261222
+go build ./...; echo BUILD_RC=$?
+go vet ./internal/bridgedb ./cmd/bridge-schema; echo VET_RC=$?
+go test ./internal/bridgedb ./cmd/bridge-schema -count=1; echo TEST_RC=$?
 ```
 
 结果原文：
 
 ```text
-SCRIPT_RC=0
+BUILD_RC=0
+VET_RC=0
+ok  	github.com/stickland1101/bridge/internal/bridgedb	7.879s
+?   	github.com/stickland1101/bridge/cmd/bridge-schema	[no test files]
+TEST_RC=0
+```
+
+## 3. 冒烟（真实运行）
+
+修改模块：schema v12 rollback/upgrade/downgrade 校验脚本 + schema manifest 投影
+（真实 `bridge` / `bridge-schema` 二进制 + 真实 SQLite 夹具 + 真实旧 v10 二进制）。
+
+前置：本机浅克隆缺旧提交 `09bff67`，按 bounded 历史抓取（非 `--unshallow`）：
+
+```bash
+cd /work/bridge-fix-schema-verify-f1-20261222
+git fetch --depth 500 origin beta
+```
+
+确切命令：
+
+```bash
+cd /work/bridge-fix-schema-verify-f1-20261222
+SCHEMA_V12_WORK=/tmp/schemavf1.poPC64/smoke2 \
+  bash scripts/verify-schema-v12-rollback-20261221.sh
+echo SCRIPT_RC=$?
+```
+
+结果原文（无凭据/无敏感路径）：
+
+```text
 PASS build_current_binary: built current bridge binary
 PASS build_schema_binary: built bridge-schema manifest/verify binary
-PASS derive_current_schema: CURRENT_SCHEMA=15 from built binary registry manifest (single source of truth), migrated DB max=15
-PASS coldstart_empty_db: bridge db migrate+health rc=0, schema=15, all manifest tables/indexes present
-PASS old_v11_upgrade_through_v12: v11 -> v15 applied v12 dynconc + v13 lane_events, old row preserved
-PASS v12_upgrade_to_current: v12 -> v15, dynconc rows/policy and old row preserved
+PASS derive_current_schema: CURRENT_SCHEMA=18 from built binary registry manifest (single source of truth), migrated DB max=18 and every manifest identity/version matches the executor ledger
+PASS coldstart_empty_db: bridge db migrate+health rc=0, schema=18, all manifest tables/indexes present
+PASS old_v11_upgrade_through_v12: v11 -> v18 applied v12 dynconc + v13 lane_events, old row preserved
+PASS v12_upgrade_to_current: v12 -> v18, dynconc rows/policy and old row preserved
 PASS snapshot_backup_restore_v12: online snapshot/restore rolled v13 path back to v12 snapshot then reopened cleanly
 PASS schema_downgrade_v12_to_v11_reapply: dropped v13/v12 additive tables+rows to v11, reapply rebuilt cleanly preserving older row
 PASS old_v10_binary_on_v12: v10 health/migrate exit non-zero degraded=schema_newer, v12 DB logical state unchanged
@@ -161,24 +107,38 @@ PASS bad_half_missing_v12_table: migrate rc=1 health rc=1, migration rows/checks
 PASS bad_half_missing_v12_row: migrate rc=1, no row12 inserted and data/meta unchanged
 PASS bad_v12_checksum_drift: migrate rc=1, checksum/data unchanged
 PASS real_consumer_smoke: bridge db migrate + bridge dynconc status + bridge dynconc tick rc=0 on restored snapshot
-SUMMARY pass=15 fail=0 unknown=0 work=/tmp/schemavf1.gRVTpX/verify-full2
+SUMMARY pass=15 fail=0 unknown=0 work=/tmp/schemavf1.poPC64/smoke2
+SCRIPT_RC=0
 ```
 
-## 7. 新问题节
+## 4. 新问题节
 
-无新增阻塞问题。
+非阻塞、已登记观察：`internal/bridgedb/schema_registry.go` 按 timestamp ID 时间序派生
+compatibility version（当前：pipeline=14、trunk_queue_gate=15、docs_channel=16、
+branch_events_sla=17、train_changes=18，fresh executor ledger 与之一致）；而
+`internal/bridgedb/schema.go` 中历史常量/注释仍按旧合并落库顺序写为
+train_changes=15、branch_events=16、trunk_queue_gate=17、docs_channel=18。
+`CurrentSchemaVersion` 与 `MAX(version)` 仍同为 18，且当前 v12 夹具 `strip()` 到
+11/12 会移除全部 timestamp 层，故本次冒烟不受影响；但若后续在既有 beta 库上按
+manifest 的 per-identity version 做层选择，需先统一该历史版本映射或从实际 ledger
+读取。未在本 lane 改动该跨模块注册表，留作后续 PLAN。
 
-过程记录（非阻塞）：首次冒烟时浅 clone 缺旧提交 `09bff67`，脚本如实 `UNKNOWN old_v10_binary_on_v12` 且 `SCRIPT_RC=1`；按 bounded `git fetch --depth 500 origin beta`（非 `--unshallow`）取得该历史后重跑，`SCRIPT_RC=0`。未绕过 broker，未匿名直连。
+## 5. 全流程与结算
 
-## 8. 全流程与结算
-
-- 使用资源：`/work/bridge`（源仓只读检查）；`/work/bridge-schemavf1`（本 lane 独立 clone）；`/tmp/schemavf1.gRVTpX`（会话专属临时目录）。
-- 未使用共享 checkout；未改动 `/work/bridge` 中他人的未提交改动。
-- 远端分支：`origin/fix/schema-verify-f1-20261222`；推送后以 `git ls-remote` 自核 HEAD。
-- 未合 `beta`/`main`，未部署，未删除分支。
-- 结算状态：**已结算待合**（merge 后才算完成）。
+- 资源：
+  - `/work/bridge`：源仓只读检查，未改其未提交改动。
+  - `/work/bridge-fix-schema-verify-f1-20261222`：本 lane 独立 worktree（分支
+    `fix/schema-verify-f1-20261222`，基线 `358e4f7`）。
+  - `/tmp/schemavf1.poPC64`：会话专属临时目录（夹具与二进制输出）。
+  - `origin/fix/schema-verify-f1-20261222`：只推本支；未合 `beta`/`main`，未部署，
+    未删分支。
+- 推送后以 `git ls-remote origin refs/heads/fix/schema-verify-f1-20261222` 自核 HEAD
+  等于本分支提交且提交为本支增量。
+- 结算状态：**已结算待合**（等待进入 `beta`/crawl 合并批）。
 
 ## PLAN / 欠账
 
-- `[PLAN-1]` 与 7895 `ac4df1d7` 的 merge 必须按第 4 节逐项收敛 registry / `verifySchema` / 测试同名问题。
-- `[PLAN-2]` 本支未合 beta/main；由后续 merge 批处理。
+- `[PLAN-1]` 统一 `schema.go` 历史常量/注释与 `schema_registry.go` 派生版本映射（见第 4 节），
+  或在脚本层改为读取实际 ledger 的 identity→version 映射，避免既有 beta 库与 fresh 库
+  映射差异。
+- `[PLAN-2]` 本支未合 `beta`/`main`；按流程由后续 merge 批处理。
