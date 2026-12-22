@@ -17,13 +17,22 @@ import (
 //	                        [-remote origin] [-keep PATTERNS] [-json]
 //	bridge branch precheck -dir DIR -source BRANCH[,BRANCH...]
 //	                        [-remote origin] [-record PATH] [-json]
+//	bridge branch preserve -dir DIR -source BRANCH -rewritten-head SHA
+//	                        [-merged-into beta] [-remote origin]
+//	                        [-record PATH] [-apply] [-json]
+//	bridge branch reconcile -record PATH [-dir DIR] [-remote origin] [-json]
 //
 // cleanup never force-pushes and never deletes protected refs. precheck is the
 // read-only pre-dispatch gate: a source branch absent from the remote blocks
-// the merge lane and is recorded. Exit codes for cleanup: 0 deleted/verified
-// absent, 2 refused (protected/not merged), 4 delete denied fail-closed by
-// broker policy (reportable pending cleanup), 1 hard failure. precheck: 0 all
-// sources exist, 3 blocked (do not dispatch), 1 ls-remote/record failure.
+// the merge lane and is recorded. preserve records the original source tip as
+// an ancestry-only merge parent after proving the source is patch-equivalent
+// to the merged rewritten tip, and reconcile accounts the JSONL ledger against
+// live refs. Exit codes for cleanup: 0 deleted/verified absent, 2 refused
+// (protected/not merged), 4 delete denied fail-closed by broker policy
+// (reportable pending cleanup), 1 hard failure. precheck: 0 all sources exist,
+// 3 blocked (do not dispatch), 1 ls-remote/record failure. preserve: 0
+// planned/applied/already merged, 2 refused, 1 hard failure. reconcile: 0 all
+// resolved or deletable, 4 still pending, 1 error.
 func cmdBranch(args []string) {
 	os.Exit(branchMain(args, os.Stdout, os.Stderr))
 }
@@ -42,6 +51,10 @@ func branchMain(args []string, stdout, stderr io.Writer) int {
 		return branchClassifyMain(args[1:], os.Stdin, stdout, stderr)
 	case "sla":
 		return branchSLAMain(args[1:], os.Stdin, stdout, stderr)
+	case "preserve":
+		return branchPreserveMain(args[1:], stdout, stderr)
+	case "reconcile":
+		return branchReconcileMain(args[1:], stdout, stderr)
 	default:
 		branchUsage(stderr)
 		return 2
@@ -192,6 +205,160 @@ func printBranchPrecheck(w io.Writer, res branchcleanup.PrecheckResult) {
 	}
 }
 
+func branchPreserveMain(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("branch preserve", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dir := fs.String("dir", ".", "git checkout directory")
+	remote := fs.String("remote", branchcleanup.DefaultRemote, "git remote name")
+	source := fs.String("source", "", "source branch to preserve ancestry for (name or refs/heads/...)")
+	mergedInto := fs.String("merged-into", branchcleanup.DefaultIntegrationRef, "integration branch that contains the rewritten source")
+	rewritten := fs.String("rewritten-head", "", "rebased/rewritten tip that was actually merged into the integration branch")
+	record := fs.String("record", "", "append preserve records to this JSONL ledger")
+	apply := fs.Bool("apply", false, "push the ancestry-only merge parent (default: plan only)")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected arguments: %s\n", strings.Join(fs.Args(), " "))
+		branchUsage(stderr)
+		return 2
+	}
+	if strings.TrimSpace(*source) == "" {
+		fmt.Fprintln(stderr, "branch preserve requires -source BRANCH")
+		branchUsage(stderr)
+		return 2
+	}
+	res, err := branchcleanup.Preserve(context.Background(), branchcleanup.PreserveOptions{
+		Dir: *dir, Remote: *remote, SourceBranch: *source,
+		IntegrationRef: *mergedInto, RewrittenHead: *rewritten,
+		Apply: *apply, RecordPath: *record,
+	})
+	if err != nil {
+		if res.Status == "" {
+			res.Status = branchcleanup.StatusPreserveError
+		}
+		if *jsonOut {
+			writeJSON(stdout, map[string]any{"ok": false, "preserve": res, "error": err.Error()})
+		} else {
+			fmt.Fprintf(stderr, "bridge branch preserve: %v\n", err)
+			if res.Reason != "" {
+				fmt.Fprintf(stderr, "reason: %s\n", res.Reason)
+			}
+			if res.Output != "" {
+				fmt.Fprintf(stderr, "output: %s\n", res.Output)
+			}
+		}
+		if res.ExitCode() != 0 {
+			return res.ExitCode()
+		}
+		return branchcleanup.ExitError
+	}
+	if *jsonOut {
+		writeJSON(stdout, res)
+	} else {
+		printBranchPreserve(stdout, res)
+	}
+	return res.ExitCode()
+}
+
+func branchReconcileMain(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("branch reconcile", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dir := fs.String("dir", ".", "git checkout directory")
+	remote := fs.String("remote", branchcleanup.DefaultRemote, "git remote name")
+	record := fs.String("record", "", "preserve JSONL ledger to account")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected arguments: %s\n", strings.Join(fs.Args(), " "))
+		branchUsage(stderr)
+		return 2
+	}
+	if strings.TrimSpace(*record) == "" {
+		fmt.Fprintln(stderr, "branch reconcile requires -record PATH")
+		branchUsage(stderr)
+		return 2
+	}
+	res, err := branchcleanup.ReconcilePreserve(context.Background(), branchcleanup.PreserveReconcileOptions{
+		Dir: *dir, Remote: *remote, RecordPath: *record,
+	})
+	if err != nil {
+		if *jsonOut {
+			writeJSON(stdout, map[string]any{"ok": false, "status": branchcleanup.StatusPreserveReconcileError, "error": err.Error()})
+		} else {
+			fmt.Fprintf(stderr, "bridge branch reconcile: %v\n", err)
+		}
+		return branchcleanup.ExitError
+	}
+	if *jsonOut {
+		writeJSON(stdout, res)
+	} else {
+		printBranchReconcile(stdout, res)
+	}
+	return res.ExitCode()
+}
+
+func printBranchPreserve(w io.Writer, res branchcleanup.PreserveResult) {
+	fmt.Fprintf(w, "status: %s\n", res.Status)
+	fmt.Fprintf(w, "source_ref: %s\n", res.SourceRef)
+	if res.SourceTip != "" {
+		fmt.Fprintf(w, "source_tip: %s\n", res.SourceTip)
+	}
+	fmt.Fprintf(w, "integration_ref: %s\n", res.IntegrationRef)
+	if res.IntegrationTip != "" {
+		fmt.Fprintf(w, "integration_tip: %s\n", res.IntegrationTip)
+	}
+	if res.RewrittenHead != "" {
+		fmt.Fprintf(w, "rewritten_head: %s\n", res.RewrittenHead)
+	}
+	fmt.Fprintf(w, "patches_applied: %v\n", res.PatchesApplied)
+	fmt.Fprintf(w, "applied: %v\n", res.Applied)
+	if res.MergeCommit != "" {
+		fmt.Fprintf(w, "merge_commit: %s\n", res.MergeCommit)
+	}
+	if res.AfterTip != "" {
+		fmt.Fprintf(w, "after_tip: %s\n", res.AfterTip)
+	}
+	if res.RecordPath != "" {
+		fmt.Fprintf(w, "record: %s\n", res.RecordPath)
+	}
+	if res.Reason != "" {
+		fmt.Fprintf(w, "reason: %s\n", res.Reason)
+	}
+	if res.Output != "" {
+		fmt.Fprintf(w, "output: %s\n", res.Output)
+	}
+}
+
+func printBranchReconcile(w io.Writer, res branchcleanup.PreserveReconcileResult) {
+	fmt.Fprintf(w, "status: %s\n", res.Status)
+	fmt.Fprintf(w, "ok: %v\n", res.OK)
+	fmt.Fprintf(w, "record: %s\n", res.RecordPath)
+	for _, e := range res.Entries {
+		fmt.Fprintf(w, "entry: %s -> %s status=%s source_present=%v source_ancestor=%v merge_in_target=%v",
+			e.SourceRef, e.IntegrationRef, e.Status, e.SourcePresent, e.SourceAncestor, e.MergeInTarget)
+		if e.SourceTip != "" {
+			fmt.Fprintf(w, " source_tip=%s", e.SourceTip)
+		}
+		if e.IntegrationTip != "" {
+			fmt.Fprintf(w, " integration_tip=%s", e.IntegrationTip)
+		}
+		fmt.Fprintln(w)
+		if e.Reason != "" {
+			fmt.Fprintf(w, "  reason: %s\n", e.Reason)
+		}
+	}
+	for _, p := range res.Pending {
+		fmt.Fprintf(w, "pending: %s\n", p)
+	}
+	for _, e := range res.Errors {
+		fmt.Fprintf(w, "error: %s\n", e)
+	}
+}
+
 func printBranchCleanup(w io.Writer, res branchcleanup.Result) {
 	fmt.Fprintf(w, "status: %s\n", res.Status)
 	fmt.Fprintf(w, "remote: %s\n", res.Remote)
@@ -225,7 +392,7 @@ func printBranchCleanup(w io.Writer, res branchcleanup.Result) {
 }
 
 func branchUsage(w io.Writer) {
-	fmt.Fprint(w, `用法: bridge branch <cleanup|precheck|classify|sla> [flags]
+	fmt.Fprint(w, `用法: bridge branch <cleanup|precheck|classify|sla|preserve|reconcile> [flags]
 
 precheck（派发 merge lane 前，只读 ls-remote 核源支是否存在）:
   bridge branch precheck -dir DIR -source BRANCH[,BRANCH...]
@@ -252,6 +419,28 @@ flags:
   -merged-into REF     合入目标（默认 refs/heads/beta，可写 beta / origin/beta）
   -keep PATTERNS       额外保护分支（逗号分隔的名字/glob）
   -json                输出 JSON
+
+preserve（源支被 rebase 后，用只改祖先不改树的合并父提交补齐 ancestry）:
+  bridge branch preserve -dir DIR -source BRANCH -rewritten-head SHA
+                         [-merged-into beta] [-remote origin]
+                         [-record PATH] [-apply] [-json]
+  前置证明（任一不满足即拒绝，不猜测）:
+  1. ls-remote 读取源支与目标支实时 tip；源支已不存在=已清理；
+  2. 源支 tip 已是指标祖先=无需处理；
+  3. -rewritten-head 必须已合入实时目标 tip；
+  4. 用 git cherry 证明源支每个提交都已按 patch 进入 rewritten-head，
+     且区间内无 merge commit（无法证明即拒绝）。
+  默认只输出计划；-apply 才 push 一个 tree=目标树、第一父=目标 tip、
+  第二父=源 tip 的合并提交（fast-forward，绝不 force）。
+  -record 追加 JSONL（writer）；bridge branch reconcile 读取并对账。
+  退出码: 0 计划/已完成/无需处理；2 拒绝；1 硬失败。
+
+reconcile（读取 preserve JSONL，对账实时远端）:
+  bridge branch reconcile -record PATH [-dir DIR] [-remote origin] [-json]
+  每个 source/merged-into 取最新 applied 记录，实时 ls-remote 后分类:
+  resolved（源支已删）/ deletable（源支仍在且已是祖先，可 cleanup）/
+  pending（源支在 preserve 后又移动）/ stale（记录的合并父已不在目标 tip）。
+  退出码: 0 全部 resolved/deletable；4 仍有 pending/stale；1 错误。
 
 退出码:
   0  已删除或本来就不存在，ls-remote 复核通过
