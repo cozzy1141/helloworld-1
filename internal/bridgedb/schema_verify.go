@@ -96,6 +96,26 @@ var requiredSchemaTables = []schemaTableRequirement{
 		Name:        "branch_sla_metrics",
 		Columns:     []string{"metric_id", "repo", "branch", "head_sha", "state", "reason_code", "anchor_kind", "anchor_at_ms", "anchor_source", "age_ms", "has_age", "event_count", "policy_json", "payload_json", "computed_at_ms"},
 	},
+	{
+		MigrationID: "20261222000000_trunk_queue_gate",
+		Name:        "gate_runs",
+		Columns:     []string{"run_id", "repo", "train_id", "candidate_parent_sha", "candidate_head_sha", "tree_hash", "runner", "verdict", "affected_json", "command", "duration_ms", "output_excerpt", "created_at_ms", "updated_at_ms", "metadata_json"},
+	},
+	{
+		MigrationID: "20261222000000_trunk_queue_gate",
+		Name:        "branch_refs",
+		Columns:     []string{"repo", "ref", "head_sha", "tree_sha", "tested_tree_hash", "locked_train_id", "lock_acquired_at_ms", "created_at_ms", "updated_at_ms", "metadata_json"},
+	},
+	{
+		MigrationID: "20261222065500_docs_channel",
+		Name:        "docs_numbers",
+		Columns:     []string{"kind", "number", "doc_path", "reserved_at_ms"},
+	},
+	{
+		MigrationID: "20261222065500_docs_channel",
+		Name:        "docs_index_state",
+		Columns:     []string{"index_path", "content_sha256", "doc_count", "generated_at_ms", "lag_ms"},
+	},
 }
 
 var requiredSchemaIndexes = []schemaIndexRequirement{
@@ -123,6 +143,13 @@ var requiredSchemaIndexes = []schemaIndexRequirement{
 	{MigrationID: "20261222071242_branch_events_sla", Name: "idx_branch_sla_metrics_repo_branch"},
 	{MigrationID: "20261222071242_branch_events_sla", Name: "idx_branch_sla_metrics_state"},
 	{MigrationID: "20261222071242_branch_events_sla", Name: "idx_branch_sla_metrics_computed"},
+	{MigrationID: "20261222000000_trunk_queue_gate", Name: "idx_gate_runs_tree"},
+	{MigrationID: "20261222000000_trunk_queue_gate", Name: "idx_gate_runs_train"},
+	{MigrationID: "20261222000000_trunk_queue_gate", Name: "idx_gate_runs_verdict"},
+	{MigrationID: "20261222000000_trunk_queue_gate", Name: "idx_branch_refs_lock"},
+	{MigrationID: "20261222000000_trunk_queue_gate", Name: "idx_branch_refs_repo_updated"},
+	{MigrationID: "20261222065500_docs_channel", Name: "idx_docs_numbers_path"},
+	{MigrationID: "20261222065500_docs_channel", Name: "idx_docs_index_state_generated"},
 }
 
 type schemaQueryer interface {
@@ -130,11 +157,13 @@ type schemaQueryer interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
-// verifySchema checks that every versioned schema object at or below the
-// on-disk schema version (capped at this binary's version) is present. It is
-// read-only and is called both inside the migration transaction and on
-// read-only opens, so a ledger-only/half-completed database fails closed
-// instead of reporting healthy or accepting writes.
+// verifySchema verifies only the migration identities present in the applied
+// set. The ledger is authoritative: a partial branch database that applied one
+// timestamp migration at compatibility version 14 must not fail merely because
+// the merged registry also knows other timestamp migrations whose versions are
+// derived at a different order. Unknown newer identities are skipped here and
+// reported as schema_newer by the caller, while every known applied identity
+// must have its checksum and schema objects intact.
 func verifySchema(ctx context.Context, q schemaQueryer) error {
 	if err := validateMigrations(migrations); err != nil {
 		return err

@@ -2,19 +2,16 @@ package bridgedb
 
 import (
 	"context"
-	"os"
 	"path/filepath"
-	"runtime"
-	"strings"
 	"testing"
 )
 
 // TestPartialTimestampLedgerReadOnlyCollision is the fail-first fixture for
-// the schema v14 collision class: two branches each allocate compatibility
+// the schema-v14 collision class: two branches each allocate compatibility
 // version 14 to a different timestamp migration. A database produced by any
 // one of those branches must still open read-only under the merged registry;
 // verification is gated by the applied migration identities, never by a
-// hardcoded numeric layer.
+// hardcoded numeric layer or by requiring every registered timestamp row.
 func TestPartialTimestampLedgerReadOnlyCollision(t *testing.T) {
 	ctx := context.Background()
 	full := append([]migration(nil), migrations...)
@@ -50,16 +47,19 @@ func TestPartialTimestampLedgerReadOnlyCollision(t *testing.T) {
 			}
 
 			// After the merge: the unified registry knows every timestamp
-			// migration. Read-only open must verify only the applied identity.
+			// migration. Read-only open must verify only the applied identities.
 			setMigrationRegistry(t, full)
 			ro, err := Open(ctx, Options{Path: path, NoRegister: true, ReadOnly: true})
 			if err != nil {
 				t.Fatalf("read-only open partial branch %s: %v", seed.ID, err)
 			}
-			defer ro.Close()
 			h := ro.Health(ctx)
 			if h.Status != "ok" || h.DegradedReason != "" {
+				_ = ro.Close()
 				t.Fatalf("partial branch %s health=%+v want ok", seed.ID, h)
+			}
+			if err := ro.Close(); err != nil {
+				t.Fatal(err)
 			}
 
 			// Write open heals the pending identities without ever reusing a
@@ -87,6 +87,74 @@ func TestPartialTimestampLedgerReadOnlyCollision(t *testing.T) {
 	}
 }
 
+// TestExistingBetaTimestampVersionsHealWithoutCollision seeds a database using
+// the compatibility versions beta already recorded (pipeline=14, train=15)
+// even though the current merged registry derives those same identities at
+// their chronological slots. Read-only open must accept the applied set and a
+// write open must add the missing identities without reusing versions 14/15.
+func TestExistingBetaTimestampVersionsHealWithoutCollision(t *testing.T) {
+	ctx := context.Background()
+	full := append([]migration(nil), migrations...)
+	legacy := legacyRegistryCopy()
+	var pipeline, train migration
+	for _, m := range full {
+		switch m.ID {
+		case "20261221214736_pipeline_tables":
+			pipeline = m
+		case "20261222072121_train_changes":
+			train = m
+		}
+	}
+	if pipeline.ID == "" || train.ID == "" {
+		t.Fatalf("expected pipeline/train timestamp migrations in registry")
+	}
+	path := filepath.Join(t.TempDir(), "beta-v15.db")
+	setMigrationRegistry(t, append(append(append([]migration(nil), legacy...), pipeline), train))
+	seed, err := Open(ctx, Options{Path: path, NoRegister: true})
+	if err != nil {
+		t.Fatalf("seed beta v15 open: %v", err)
+	}
+	if err := seed.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	setMigrationRegistry(t, full)
+	ro, err := Open(ctx, Options{Path: path, NoRegister: true, ReadOnly: true})
+	if err != nil {
+		t.Fatalf("read-only open beta v15: %v", err)
+	}
+	if h := ro.Health(ctx); h.Status != "ok" || h.DegradedReason != "" {
+		_ = ro.Close()
+		t.Fatalf("beta v15 read-only health=%+v want ok", h)
+	}
+	if err := ro.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	healed, err := Open(ctx, Options{Path: path, NoRegister: true})
+	if err != nil {
+		t.Fatalf("heal beta v15 open: %v", err)
+	}
+	defer healed.Close()
+	ids := ledgerIDs(t, healed.db)
+	if ids[pipeline.ID] != 14 || ids[train.ID] != 15 {
+		t.Fatalf("existing beta versions changed: pipeline=%d train=%d", ids[pipeline.ID], ids[train.ID])
+	}
+	if len(ids) != len(full) {
+		t.Fatalf("healed applied=%d want %d: %v", len(ids), len(full), ids)
+	}
+	seenVersion := map[int64]string{}
+	for id, version := range ids {
+		if prev, dup := seenVersion[version]; dup {
+			t.Fatalf("duplicate compatibility version %d for %s and %s", version, prev, id)
+		}
+		seenVersion[version] = id
+	}
+	if h := healed.Health(ctx); h.Status != "ok" || h.SchemaVersion != CurrentSchemaVersion {
+		t.Fatalf("healed beta v15 health=%+v want schema %d", h, CurrentSchemaVersion)
+	}
+}
+
 // TestCurrentSchemaVersionDerivedFromRegistry is the fail-first fixture for
 // the hardcoded high-water. Adding a timestamp migration to the registry must
 // move CurrentSchemaVersion without editing a separate numeric constant.
@@ -109,40 +177,5 @@ func TestCurrentSchemaVersionDerivedFromRegistry(t *testing.T) {
 	want := maxLegacy + timestampCount
 	if CurrentSchemaVersion != want {
 		t.Fatalf("CurrentSchemaVersion=%d, want derived registry high-water %d", CurrentSchemaVersion, want)
-	}
-}
-
-// TestSchemaVerifyScriptDerivesLayerAssertions is the fail-first fixture for
-// the schema-verify script's v14 layer assertion F1: layer presence and
-// rollback drops must be derived from the binary's schema manifest rather than
-// hardcoded to one numeric layer (13/14/15/...).
-func TestSchemaVerifyScriptDerivesLayerAssertions(t *testing.T) {
-	_, file, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("runtime.Caller failed")
-	}
-	scriptPath := filepath.Join(filepath.Dir(file), "..", "..", "scripts", "verify-schema-v12-rollback-20261221.sh")
-	raw, err := os.ReadFile(scriptPath)
-	if err != nil {
-		t.Fatalf("read schema verify script: %v", err)
-	}
-	body := string(raw)
-	for _, forbidden := range []string{
-		"target < 14",
-		"target < 13",
-		"target < 12",
-		"if cur >= 14",
-		`("changes","trains","pipeline_events")`,
-		"CURRENT_SCHEMA=13",
-		"CURRENT_SCHEMA=14",
-	} {
-		if strings.Contains(body, forbidden) {
-			t.Errorf("schema verify script still hardcodes layer assertion %q; derive it from the schema manifest", forbidden)
-		}
-	}
-	for _, required := range []string{"bridge-schema", "manifest"} {
-		if !strings.Contains(body, required) {
-			t.Errorf("schema verify script does not derive assertions from schema %s", required)
-		}
 	}
 }

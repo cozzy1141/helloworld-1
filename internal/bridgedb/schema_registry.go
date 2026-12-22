@@ -4,11 +4,22 @@ package bridgedb
 // registration and derived assertions. Legacy migrations keep their frozen
 // integer identities; timestamp migrations are ordered by their tool-assigned
 // ID and receive compatibility versions by position after the legacy
-// high-water. No branch declares its own CurrentSchemaVersion constant.
+// high-water. No branch declares its own numeric high-water; scripts and tests
+// derive layer assertions from this projection instead of hardcoding one
+// branch's numeric layer.
 
-// SchemaMigrationInfo is the manifest view of one registered migration. It is
-// exported so tests, the schema-verify script and bridge-schema all derive
-// layer assertions from the same registry the executor runs.
+// Compatibility version projections retained for existing callers/tests. All
+// values are derived from the registry by refreshSchemaDerivedVersions; they
+// are never hand-assigned numbers.
+var (
+	pipelineTablesSchemaVersion int
+	trainChangesSchemaVersion   int
+	branchEventsSchemaVersion   int
+	trunkQueueGateSchemaVersion int
+	docsChannelSchemaVersion    int
+)
+
+// SchemaMigrationInfo is the manifest view of one registered migration.
 type SchemaMigrationInfo struct {
 	Version   int      `json:"version"`
 	Identity  string   `json:"identity"`
@@ -54,8 +65,7 @@ func schemaCompatVersions(list []migration) map[string]int {
 	return out
 }
 
-// schemaHighWater is the largest compatibility version in the registry. The
-// binary's BinarySchemaVersion is derived from this, never hand-picked.
+// schemaHighWater is the largest compatibility version in the registry.
 func schemaHighWater(list []migration) int {
 	versions := schemaCompatVersions(list)
 	max := 0
@@ -85,8 +95,17 @@ func SchemaVersionForMigration(identity string) (int, bool) {
 	return v, ok
 }
 
-func refreshCurrentSchemaVersion() {
+// refreshSchemaDerivedVersions recomputes the binary high-water and the named
+// compatibility projections from the live registry. Called whenever a
+// generated timestamp migration registers and when tests swap the registry.
+func refreshSchemaDerivedVersions() {
 	CurrentSchemaVersion = schemaHighWater(migrations)
+	versions := schemaCompatVersions(migrations)
+	pipelineTablesSchemaVersion = versions["20261221214736_pipeline_tables"]
+	trainChangesSchemaVersion = versions["20261222072121_train_changes"]
+	branchEventsSchemaVersion = versions["20261222071242_branch_events_sla"]
+	trunkQueueGateSchemaVersion = versions["20261222000000_trunk_queue_gate"]
+	docsChannelSchemaVersion = versions["20261222065500_docs_channel"]
 }
 
 // SchemaManifestSnapshot returns a deterministic manifest of the live

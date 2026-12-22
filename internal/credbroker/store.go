@@ -408,6 +408,9 @@ func validateGrant(kind string, g Grant) error {
 	if g.Delete && !push {
 		return fmt.Errorf("cred-broker: delete grant for %q needs push", g.Entry)
 	}
+	if err := ApplyRestrictedRefAllow(g, RefRestrictModeFromEnv()); err != nil {
+		return err
+	}
 	for _, pat := range g.RefAllow {
 		if err := laneBranchPattern(pat, target); err != nil {
 			return fmt.Errorf("cred-broker: grant for %q: %w", g.Entry, err)

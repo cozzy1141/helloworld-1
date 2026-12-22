@@ -884,12 +884,6 @@ const supplyWatermarkSchemaVersion = 9
 // free version instead of colliding with either.
 const laneEventsSchemaVersion = 13
 
-// Timestamp migrations do not have hand-maintained numeric constants: their
-// identity is the tool-generated YYYYMMDDHHMMSS_slug ID, and their compatibility
-// version is derived from the single migration registry (see
-// schema_registry.go). This is what makes parallel branches that both landed
-// on compatibility version 14 merge safely instead of colliding.
-
 // executorHeartbeatSchemaVersion adds the executor heartbeat state table.
 // Renumbered from V9 to V11 during the merge-fi batch: V9 is the supply
 // watermark ledger and V10 is scheduler phase-0 telemetry.
@@ -1061,6 +1055,7 @@ CREATE INDEX IF NOT EXISTS idx_executor_heartbeat_state_state
 // row (hot-reloadable), one AIMD/breaker state row, and the per-tick decision
 // log with its four metric groups. It is observation-only: nothing here is a
 // dispatch authority, so a shadow tick can never move a lane.
+// dynconcSchemaVersion is additive after executor heartbeat v11.
 const dynconcSchemaVersion = 12
 const schemaDynconc = `
 CREATE TABLE dynconc_policy (
