@@ -1,0 +1,391 @@
+{
+  "pi_version": "1.8.0",
+  "cwd": "/work/probe-scratch/pi-cwd",
+  "started": "2026-12-22T04:07:29Z",
+  "candidates": [
+    "gemini-3.5-flash-lite",
+    "laguna-xs-2.1",
+    "glm-4.5-flash",
+    "deepseek-v4.1-flash",
+    "nemotron-3.5-lightning"
+  ],
+  "probes": {
+    "set_auto_retry_false": {
+      "command": {
+        "type": "set_auto_retry",
+        "enabled": false
+      },
+      "success": true,
+      "data": null
+    },
+    "get_state_idle": {
+      "command": {
+        "type": "get_state"
+      },
+      "latency_ms": 1.3,
+      "success": true,
+      "data": {
+        "model": {
+          "id": "deepseek-v4.1-flash",
+          "name": "deepseek-v4.1-flash",
+          "api": "openai-completions",
+          "provider": "gptload",
+          "baseUrl": "https://gptload.stickland.top/v1",
+          "reasoning": true,
+          "thinkingLevelMap": {
+            "max": "max",
+            "off": null,
+            "xhigh": "xhigh"
+          },
+          "input": [
+            "text"
+          ],
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          },
+          "contextWindow": 128000,
+          "maxTokens": 16384
+        },
+        "thinkingLevel": "xhigh",
+        "isStreaming": false,
+        "isCompacting": false,
+        "steeringMode": "one-at-a-time",
+        "followUpMode": "one-at-a-time",
+        "sessionId": "01a29bee-d1c5-761e-b77f-526ed5bacb85",
+        "autoCompactionEnabled": true,
+        "messageCount": 0,
+        "pendingMessageCount": 0
+      }
+    },
+    "available_models": {
+      "count": 13,
+      "models": [
+        {
+          "id": "deepseek-v4.1-flash",
+          "provider": "gptload"
+        },
+        {
+          "id": "hy-4-flash",
+          "provider": "gptload"
+        },
+        {
+          "id": "mistralai/mistral-large-4-1t-a52b",
+          "provider": "gptload"
+        },
+        {
+          "id": "muse-ember-1.1-free",
+          "provider": "gptload"
+        },
+        {
+          "id": "subq-savant-1.4-free",
+          "provider": "gptload"
+        },
+        {
+          "id": "deepseek-v4.1-flash-1214",
+          "provider": "gptload"
+        },
+        {
+          "id": "openrouter/free",
+          "provider": "gptload"
+        },
+        {
+          "id": "gemini-3.5-flash-lite",
+          "provider": "gptload"
+        },
+        {
+          "id": "gemini-3.1-flash-lite",
+          "provider": "gptload"
+        },
+        {
+          "id": "nemotron-3.5-super-vl-120b-a12b",
+          "provider": "gptload"
+        },
+        {
+          "id": "nemotron-3.5-lightning",
+          "provider": "gptload"
+        },
+        {
+          "id": "laguna-xs-2.1",
+          "provider": "gptload"
+        },
+        {
+          "id": "glm-4.5-flash",
+          "provider": "gptload"
+        }
+      ]
+    },
+    "set_model_mid_session": {
+      "attempts": [
+        {
+          "model": "gemini-3.5-flash-lite",
+          "set_model_command": {
+            "type": "set_model",
+            "provider": "gptload",
+            "modelId": "gemini-3.5-flash-lite"
+          },
+          "set_model_success": true,
+          "set_model_error": null,
+          "set_model_latency_ms": 2.9,
+          "set_model_data": {
+            "id": "gemini-3.5-flash-lite",
+            "name": "gemini-3.5-flash-lite",
+            "api": "openai-completions",
+            "provider": "gptload",
+            "baseUrl": "https://gptload.stickland.top/v1",
+            "reasoning": false,
+            "thinkingLevelMap": {
+              "max": null,
+              "off": null,
+              "xhigh": null
+            },
+            "input": [
+              "text"
+            ],
+            "cost": {
+              "input": 0,
+              "output": 0,
+              "cacheRead": 0,
+              "cacheWrite": 0
+            },
+            "contextWindow": 128000,
+            "maxTokens": 16384
+          },
+          "real_call": {
+            "prompt_command": {
+              "type": "prompt",
+              "message": "Reply with exactly the token PROBE-MODEL-OK and nothing else."
+            },
+            "accepted": true,
+            "accepted_data": {
+              "disposition": "started"
+            },
+            "accepted_ms": 4.6,
+            "error": null,
+            "settled_ms": 3116.6,
+            "aborted": false,
+            "assistant": {
+              "role": "assistant",
+              "provider": "gptload",
+              "model": "gemini-3.5-flash-lite",
+              "stopReason": "stop",
+              "rawStopReason": "stop",
+              "usage": {
+                "input": 1250,
+                "output": 6,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "reasoning": 0,
+                "totalTokens": 1256,
+                "cost": {
+                  "input": 0,
+                  "output": 0,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "total": 0,
+                  "totalFromProvider": false
+                }
+              },
+              "content": [
+                {
+                  "type": "text",
+                  "text": "PROBE-MODEL-OK"
+                }
+              ],
+              "timestamp": 1797912449670
+            }
+          },
+          "call_ok": true
+        }
+      ],
+      "working_model": "gemini-3.5-flash-lite",
+      "working_assistant": {
+        "role": "assistant",
+        "provider": "gptload",
+        "model": "gemini-3.5-flash-lite",
+        "stopReason": "stop",
+        "rawStopReason": "stop",
+        "usage": {
+          "input": 1250,
+          "output": 6,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "reasoning": 0,
+          "totalTokens": 1256,
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0,
+            "total": 0,
+            "totalFromProvider": false
+          }
+        },
+        "content": [
+          {
+            "type": "text",
+            "text": "PROBE-MODEL-OK"
+          }
+        ],
+        "timestamp": 1797912449670
+      }
+    },
+    "get_state_during_long_bash": {
+      "command": {
+        "type": "bash",
+        "command": "sleep 30; echo LONG-BASH-DONE"
+      },
+      "get_state_latency_ms": 1.1,
+      "get_state_success": true,
+      "resolved_before_bash_finished": true,
+      "isStreaming": false,
+      "model_id": "gemini-3.5-flash-lite",
+      "bash_total_ms": 30017.8,
+      "bash_success": true,
+      "bash_exitCode": 0,
+      "bash_output_tail": "LONG-BASH-DONE\n"
+    },
+    "stop_reason_length": {
+      "attempts": [
+        {
+          "model": "gemini-3.5-flash-lite",
+          "attempt": 1,
+          "stopReason": "error",
+          "rawStopReason": null,
+          "responseModel": null,
+          "provider": "gptload",
+          "model_field": "gemini-3.5-flash-lite",
+          "usage": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0,
+            "totalTokens": 0,
+            "cost": {
+              "input": 0,
+              "output": 0,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "total": 0
+            }
+          },
+          "settled_ms": 2364.1,
+          "get_state_mid_stream": {
+            "latency_ms": 7.9,
+            "success": true,
+            "isStreaming": true,
+            "model_id": "gemini-3.5-flash-lite"
+          },
+          "errorMessage": "Stream ended without finish_reason",
+          "output_chars": 59
+        },
+        {
+          "model": "gemini-3.5-flash-lite",
+          "attempt": 2,
+          "stopReason": "stop",
+          "rawStopReason": "stop",
+          "responseModel": null,
+          "provider": "gptload",
+          "model_field": "gemini-3.5-flash-lite",
+          "usage": {
+            "input": 1386,
+            "output": 140,
+            "cacheRead": 0,
+            "cacheWrite": 0,
+            "reasoning": 0,
+            "totalTokens": 1526,
+            "cost": {
+              "input": 0,
+              "output": 0,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "total": 0,
+              "totalFromProvider": false
+            }
+          },
+          "settled_ms": 1881.3,
+          "get_state_mid_stream": {
+            "latency_ms": 6.5,
+            "success": true,
+            "isStreaming": true,
+            "model_id": "gemini-3.5-flash-lite"
+          },
+          "errorMessage": null,
+          "output_chars": 170
+        },
+        {
+          "model": "subq-savant-1.4-free",
+          "attempt": 1,
+          "stopReason": "stop",
+          "rawStopReason": "stop",
+          "responseModel": null,
+          "provider": "gptload",
+          "model_field": "subq-savant-1.4-free",
+          "usage": {
+            "input": 1226,
+            "output": 415,
+            "cacheRead": 512,
+            "cacheWrite": 0,
+            "reasoning": 255,
+            "totalTokens": 2153,
+            "cost": {
+              "input": 0,
+              "output": 0,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "total": 0,
+              "totalFromProvider": false
+            }
+          },
+          "settled_ms": 7325.4,
+          "get_state_mid_stream": {
+            "latency_ms": 6.0,
+            "success": true,
+            "isStreaming": true,
+            "model_id": "subq-savant-1.4-free"
+          },
+          "errorMessage": null,
+          "output_chars": 2421
+        },
+        {
+          "model": "subq-savant-1.4-free",
+          "attempt": 2,
+          "stopReason": "stop",
+          "rawStopReason": "stop",
+          "responseModel": null,
+          "provider": "gptload",
+          "model_field": "subq-savant-1.4-free",
+          "usage": {
+            "input": 533,
+            "output": 130,
+            "cacheRead": 1664,
+            "cacheWrite": 0,
+            "reasoning": 29,
+            "totalTokens": 2327,
+            "cost": {
+              "input": 0,
+              "output": 0,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "total": 0,
+              "totalFromProvider": false
+            }
+          },
+          "settled_ms": 2879.2,
+          "get_state_mid_stream": {
+            "latency_ms": 6.8,
+            "success": true,
+            "isStreaming": true,
+            "model_id": "subq-savant-1.4-free"
+          },
+          "errorMessage": null,
+          "output_chars": 793
+        }
+      ]
+    }
+  },
+  "pi_exit_code": 0,
+  "stderr_tail": []
+}

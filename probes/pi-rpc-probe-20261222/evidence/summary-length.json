@@ -1,0 +1,87 @@
+{
+  "command_argv": [
+    "/usr/local/bin/pi",
+    "<options>"
+  ],
+  "agent_dir": "/tmp/pi-probe-agent",
+  "started": "2026-12-22T04:14:30Z",
+  "probes": {
+    "get_state_before": {
+      "latency_ms": 569.3,
+      "success": true,
+      "model": {
+        "id": "gemini-3.5-flash-lite",
+        "name": "gemini-3.5-flash-lite",
+        "api": "openai-completions",
+        "provider": "gptload",
+        "baseUrl": "https://gptload.stickland.top/v1",
+        "reasoning": false,
+        "thinkingLevelMap": {
+          "max": null,
+          "off": null,
+          "xhigh": null
+        },
+        "input": [
+          "text"
+        ],
+        "cost": {
+          "input": 0,
+          "output": 0,
+          "cacheRead": 0,
+          "cacheWrite": 0
+        },
+        "contextWindow": 128000,
+        "maxTokens": 48
+      },
+      "thinkingLevel": "off",
+      "isStreaming": false
+    },
+    "length_probe": {
+      "prompt_command": {
+        "type": "prompt",
+        "message": "Count upward from 1, one integer per line, and never stop. This is an output-length stress test."
+      },
+      "accepted": true,
+      "accepted_data": {
+        "disposition": "started"
+      },
+      "accepted_ms": 8.3,
+      "settled_ms": 1481.6,
+      "aborted": false,
+      "assistant": {
+        "role": "assistant",
+        "provider": "gptload",
+        "model": "gemini-3.5-flash-lite",
+        "stopReason": "length",
+        "rawStopReason": "length",
+        "usage": {
+          "input": 443,
+          "output": 44,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "reasoning": 0,
+          "totalTokens": 487,
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0,
+            "total": 0,
+            "totalFromProvider": false
+          }
+        },
+        "content": [
+          {
+            "type": "text",
+            "text": "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18"
+          }
+        ],
+        "timestamp": 1797912870940
+      },
+      "content_head": "[{\"type\": \"text\", \"text\": \"1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n13\\n14\\n15\\n16\\n17\\n18\"}]",
+      "content_tail": "[{\"type\": \"text\", \"text\": \"1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n13\\n14\\n15\\n16\\n17\\n18\"}]"
+    }
+  },
+  "pi_exit_code": 0,
+  "stderr_tail": []
+}
