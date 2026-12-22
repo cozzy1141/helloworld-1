@@ -13,6 +13,41 @@ type Bucket struct {
 	Count int64  `json:"count"`
 }
 
+// TrafficBucket is one repo/lane rollup of git traffic rows: request count
+// plus lane-facing request/response body bytes.
+type TrafficBucket struct {
+	Key      string `json:"key"`
+	Requests int64  `json:"requests"`
+	BytesIn  int64  `json:"bytes_in"`
+	BytesOut int64  `json:"bytes_out"`
+}
+
+// TrafficStats summarizes traffic.git rows for a time window, optionally
+// scoped by lane/repo/entry/op. Bytes are the HTTP body bytes observed at the
+// relay: BytesIn is the git client's request body, BytesOut the response body
+// sent back to the client (the downstream baseline).
+type TrafficStats struct {
+	SinceMS  int64           `json:"since_ms"`
+	UntilMS  int64           `json:"until_ms,omitempty"`
+	Requests int64           `json:"requests"`
+	BytesIn  int64           `json:"bytes_in"`
+	BytesOut int64           `json:"bytes_out"`
+	ByRepo   []TrafficBucket `json:"by_repo"`
+	ByLane   []TrafficBucket `json:"by_lane"`
+}
+
+// TrafficQuery scopes TrafficStatsFor. A zero SinceMS is open-ended (all
+// time); Limit zero defaults to 20 buckets (clamped to 100).
+type TrafficQuery struct {
+	SinceMS int64
+	UntilMS int64
+	Lane    string
+	Repo    string
+	Entry   string
+	Op      string
+	Limit   int
+}
+
 // DenialStats summarizes allow/deny decisions for dash: total counts, denial
 // distribution by reason code / entry / lane / repo / ref, and recent denials.
 type DenialStats struct {
@@ -41,6 +76,12 @@ type DenialQuery struct {
 	Ref         string
 	Entry       string
 	RecentLimit int
+}
+
+// EmptyTrafficStats is the fail-open empty-state payload for a missing DB:
+// zero totals and non-nil empty buckets so JSON renders [] not null.
+func EmptyTrafficStats(sinceMS, untilMS int64) TrafficStats {
+	return TrafficStats{SinceMS: sinceMS, UntilMS: untilMS, ByRepo: []TrafficBucket{}, ByLane: []TrafficBucket{}}
 }
 
 // RenewalHealth summarizes current capability/lease renewal health: active vs
@@ -118,8 +159,10 @@ func (s *Store) DenialStatsFor(ctx context.Context, q DenialQuery) (DenialStats,
 	}
 	st := DenialStats{SinceMS: sinceMS, UntilMS: q.UntilMS}
 	// scopeWhere/scopeArgs: time window + optional exact-match scoping.
-	scopeWhere := `ts >= ?`
-	scopeArgs := []any{sinceMS}
+	// Traffic byte rows are not authorization decisions; excluding them keeps
+	// the denial totals identical to the pre-byte-accounting baseline.
+	scopeWhere := `ts >= ? AND event <> ?`
+	scopeArgs := []any{sinceMS, trafficEvent}
 	if q.UntilMS > 0 {
 		scopeWhere += ` AND ts <= ?`
 		scopeArgs = append(scopeArgs, q.UntilMS)
@@ -242,4 +285,78 @@ func (s *Store) Overview(ctx context.Context, sinceMS, nowMS, windowMS int64) Ov
 	out.Denials = d
 	out.Renewals = r
 	return out
+}
+
+// trafficEvent is the append-only row written after a git HTTP exchange has
+// been proxied. Authorization rows (use.git/deny) never carry bytes, so every
+// aggregation is scoped to this event name.
+const trafficEvent = "traffic.git"
+
+func (s *Store) trafficBuckets(ctx context.Context, expr, where string, args []any, limit int) ([]TrafficBucket, error) {
+	q := fmt.Sprintf(`SELECT COALESCE(NULLIF(%s,''),'(none)') AS k, COUNT(*),
+	        COALESCE(SUM(bytes_in),0), COALESCE(SUM(bytes_out),0)
+	 FROM cred_events WHERE %s GROUP BY k
+	 ORDER BY COALESCE(SUM(bytes_out),0) DESC, k ASC LIMIT ?`, expr, where)
+	rows, err := s.db.QueryContext(ctx, q, append(append([]any{}, args...), limit)...)
+	if err != nil {
+		return nil, fmt.Errorf("credevents: aggregate traffic %s: %w", expr, err)
+	}
+	defer rows.Close()
+	out := make([]TrafficBucket, 0, limit)
+	for rows.Next() {
+		var b TrafficBucket
+		if err := rows.Scan(&b.Key, &b.Requests, &b.BytesIn, &b.BytesOut); err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+// TrafficStatsFor rolls up git fetch/push byte accounting by repo and lane.
+// Only traffic.git rows count, so allow/deny authorization rows can never
+// inflate the baseline.
+func (s *Store) TrafficStatsFor(ctx context.Context, q TrafficQuery) (TrafficStats, error) {
+	st := TrafficStats{SinceMS: q.SinceMS, UntilMS: q.UntilMS}
+	if s == nil || s.db == nil {
+		return st, fmt.Errorf("%w: nil store", ErrInvalid)
+	}
+	if q.SinceMS > 0 && q.UntilMS > 0 && q.UntilMS < q.SinceMS {
+		return st, fmt.Errorf("%w: until_ms < since_ms", ErrInvalid)
+	}
+	if s.degraded != "" {
+		return st, fmt.Errorf("%w: %s", ErrDegraded, s.degraded)
+	}
+	where := `event = ? AND ts >= ?`
+	args := []any{trafficEvent, q.SinceMS}
+	if q.UntilMS > 0 {
+		where += ` AND ts <= ?`
+		args = append(args, q.UntilMS)
+	}
+	for _, f := range []struct{ col, val string }{
+		{"lane_id", q.Lane}, {"repo", q.Repo}, {"entry", q.Entry}, {"op", q.Op},
+	} {
+		if v := strings.TrimSpace(f.val); v != "" {
+			where += ` AND ` + f.col + ` = ?`
+			args = append(args, v)
+		}
+	}
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*), COALESCE(SUM(bytes_in),0), COALESCE(SUM(bytes_out),0)
+		 FROM cred_events WHERE `+where, args...).
+		Scan(&st.Requests, &st.BytesIn, &st.BytesOut); err != nil {
+		return st, fmt.Errorf("credevents: traffic totals: %w", err)
+	}
+	limit := q.Limit
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	var err error
+	if st.ByRepo, err = s.trafficBuckets(ctx, "repo", where, args, limit); err != nil {
+		return st, err
+	}
+	if st.ByLane, err = s.trafficBuckets(ctx, "lane_id", where, args, limit); err != nil {
+		return st, err
+	}
+	return st, nil
 }

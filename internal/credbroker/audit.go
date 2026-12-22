@@ -38,6 +38,11 @@ type Event struct {
 	Detail    string `json:"detail,omitempty"`
 	Repo      string `json:"repo,omitempty"`
 	Ref       string `json:"ref,omitempty"`
+	// BytesIn/BytesOut are the lane-facing HTTP body bytes of a git
+	// exchange (request body in, response body out). They are set on the
+	// post-transfer traffic row, never on authorization rows.
+	BytesIn  int64 `json:"bytes_in,omitempty"`
+	BytesOut int64 `json:"bytes_out,omitempty"`
 }
 
 // AuditSink is the unified-DB transition hook. The JSONL file remains the
