@@ -299,7 +299,9 @@ type DynamicPolicy struct {
 
 // BreakerPolicy 是实测熔断配置骨架（enabled 默认 true）。
 type BreakerPolicy struct {
-	Enabled      *bool   `json:"enabled"`
+	// Enabled 默认 true（IsEnabled 把 nil 当 true）。用 omitempty：未初始化时
+	// 省略而不是输出 null，显式 false/true 仍原样保留。
+	Enabled      *bool   `json:"enabled,omitempty"`
 	WindowS      int     `json:"window_s"`
 	MinSamples   int     `json:"min_samples"`
 	FailureRatio float64 `json:"failure_ratio"`
