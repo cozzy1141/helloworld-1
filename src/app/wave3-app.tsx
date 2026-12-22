@@ -128,6 +128,7 @@ import { ThemeToggle, useOaTheme } from "../ui/ThemeToggle.tsx";
 import { OA_THEME_CSS } from "../ui/theme.ts";
 import { SessionTree } from "../ui/SessionTree.tsx";
 import { loadDevMode, saveDevMode } from "./dev-mode.ts";
+import { copyText } from "./clipboard.ts";
 import { TaskPanel } from "../ui/TaskPanel.tsx";
 import { Terminal, TerminalBuffer, runCommandToBuffer } from "../ui/Terminal.tsx";
 import {
@@ -559,12 +560,7 @@ function assistantText(message: AgentMessage | undefined): string {
 export function CodeCard({ language, code }: { language: string; code: string }): ReactElement {
   const [feedback, setFeedback] = useState<"idle" | "copied" | "failed">("idle");
   const copy = async () => {
-    try {
-      await navigator.clipboard?.writeText(code);
-      setFeedback(navigator.clipboard ? "copied" : "failed");
-    } catch {
-      setFeedback("failed");
-    }
+    setFeedback((await copyText(code)) ? "copied" : "failed");
     window.setTimeout(() => setFeedback("idle"), 1600);
   };
   return (
@@ -1606,7 +1602,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
     setErrorToast(null);
     focusApiKey();
   };
-  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [copyFeedback, setCopyFeedback] = useState<{ id: string; ok: boolean } | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   // 开发者模式：默认关闭。关闭时 header 不显 session ID，侧栏不出会话树，
   // 右面板不渲染「详情」与「高级 / 调试」两块内部信息。
@@ -2359,12 +2355,14 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
                       className="oa-text-btn"
                       data-testid={`message-copy-${entry.id}`}
                       onClick={() => {
-                        void navigator.clipboard?.writeText(text);
-                        setCopiedId(entry.id);
-                        window.setTimeout(() => setCopiedId((current) => (current === entry.id ? null : current)), 1600);
+                        const id = entry.id;
+                        void copyText(text).then((ok) => {
+                          setCopyFeedback({ id, ok });
+                          window.setTimeout(() => setCopyFeedback((current) => (current?.id === id ? null : current)), 1600);
+                        });
                       }}
                     >
-                      {copiedId === entry.id ? "✓ 已复制" : "复制"}
+                      {copyFeedback?.id === entry.id ? (copyFeedback.ok ? "✓ 已复制" : "复制失败") : "复制"}
                     </button>
                     <span>{new Date(entry.timestamp).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })}</span>
                   </div>
