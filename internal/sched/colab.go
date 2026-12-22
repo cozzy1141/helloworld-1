@@ -428,11 +428,7 @@ func sanitizeColabHealthBackends(backends map[string]ColabHealth) bool {
 		if entryChanged {
 			changed = true
 		}
-		if !h.CheckoutQuarantined && len(h.CheckoutQuarantines) == 0 && h.ConsecutiveFailures == 0 && h.CooldownUntil == 0 &&
-			strings.TrimSpace(h.LastError) == "" && h.UpdatedAt == 0 &&
-			h.OverflowFailures == 0 && h.OverflowCooldownUntil == 0 &&
-			strings.TrimSpace(h.OverflowLastError) == "" && strings.TrimSpace(h.OverflowEvidence) == "" &&
-			h.OverflowUpdatedAt == 0 && h.OverflowHealthKills == 0 {
+		if colabHealthEmpty(h) {
 			if _, ok := backends[name]; ok {
 				delete(backends, name)
 				changed = true
@@ -442,6 +438,118 @@ func sanitizeColabHealthBackends(backends map[string]ColabHealth) bool {
 		backends[name] = h
 	}
 	return changed
+}
+
+func colabHealthEmpty(h ColabHealth) bool {
+	return !h.CheckoutQuarantined && len(h.CheckoutQuarantines) == 0 && h.ConsecutiveFailures == 0 && h.CooldownUntil == 0 &&
+		strings.TrimSpace(h.LastError) == "" && h.UpdatedAt == 0 &&
+		h.OverflowFailures == 0 && h.OverflowCooldownUntil == 0 &&
+		strings.TrimSpace(h.OverflowLastError) == "" && strings.TrimSpace(h.OverflowEvidence) == "" &&
+		h.OverflowUpdatedAt == 0 && h.OverflowHealthKills == 0
+}
+
+// healthResidueGrace 是过期记录的复探宽限：TTL/冷却到期后仍保留一个窗口，
+// 让放置门做一次只读复探并清除或续期；超过窗口仍没人处理（后端再也
+// 没被选中），就是纯残留，冷启时清掉，避免健康账本无限增长。
+const healthResidueGrace = CheckoutQuarantineTTL
+
+// pruneExpiredColabHealth 清理过期隔离/冷却残留。没有时间锚点的隔离永远
+// 不会过期，会把后端锁死，必须直接丢弃。返回是否需要写回。
+func pruneExpiredColabHealth(backends map[string]ColabHealth, now time.Time) bool {
+	if len(backends) == 0 {
+		return false
+	}
+	grace := int64(healthResidueGrace / time.Second)
+	changed := false
+	for name, h := range backends {
+		entryChanged := false
+		if len(h.CheckoutQuarantines) > 0 {
+			kept := make([]CheckoutQuarantineRecord, 0, len(h.CheckoutQuarantines))
+			for _, rec := range h.CheckoutQuarantines {
+				if checkoutQuarantineResidue(rec, now, grace) {
+					entryChanged = true
+					continue
+				}
+				kept = append(kept, rec)
+			}
+			if len(kept) == 0 {
+				kept = nil
+			}
+			h.CheckoutQuarantines = kept
+		}
+		if h.CheckoutQuarantined {
+			until := checkoutQuarantineUntil(h)
+			if until <= 0 || now.Unix() >= until+grace {
+				clearTopLevelCheckoutQuarantine(&h)
+				entryChanged = true
+			}
+		}
+		if !h.CheckoutQuarantined && len(h.CheckoutQuarantines) > 0 {
+			// 顶层字段只是最近一条隔离的镜像；列表里还有有效记录时保持镜像。
+			// 已过期的记录留在列表里供复探，但不再写回顶层（否则每次重载
+			// 都会清掉又镜像，形成无谓的写循环）。
+			if last := h.CheckoutQuarantines[len(h.CheckoutQuarantines)-1]; !checkoutQuarantineRecordExpired(last, now) {
+				mirrorCheckoutQuarantine(&h, last)
+				entryChanged = true
+			}
+		}
+		if h.CooldownUntil > 0 && now.Unix() >= h.CooldownUntil+grace {
+			h.CooldownUntil = 0
+			h.ConsecutiveFailures = 0
+			h.LastError = ""
+			h.LegacyNote = ""
+			entryChanged = true
+		}
+		if h.OverflowCooldownUntil > 0 && now.Unix() >= h.OverflowCooldownUntil+grace {
+			clearOverflowFailure(&h, false)
+			entryChanged = true
+		} else if h.OverflowFailures > 0 && h.OverflowCooldownUntil == 0 &&
+			h.OverflowUpdatedAt > 0 && now.Unix() >= h.OverflowUpdatedAt+grace {
+			clearOverflowFailure(&h, false)
+			entryChanged = true
+		}
+		if !entryChanged {
+			continue
+		}
+		changed = true
+		// 清完冷却后如果只剩 updated_at，也一并抹掉，让 sanitize 删除整条记录。
+		if saved := h.UpdatedAt; saved != 0 {
+			h.UpdatedAt = 0
+			if !colabHealthEmpty(h) {
+				h.UpdatedAt = saved
+			}
+		}
+		if colabHealthEmpty(h) {
+			delete(backends, name)
+			continue
+		}
+		backends[name] = h
+	}
+	return changed
+}
+
+func checkoutQuarantineResidue(rec CheckoutQuarantineRecord, now time.Time, grace int64) bool {
+	if rec.ExpiresAt > 0 {
+		return now.Unix() >= rec.ExpiresAt+grace
+	}
+	if rec.Since > 0 {
+		return now.Unix() >= rec.Since+int64(DefaultCheckoutQuarantineTTL/time.Second)+grace
+	}
+	return true
+}
+
+func cloneColabHealthMap(in map[string]ColabHealth) map[string]ColabHealth {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]ColabHealth, len(in))
+	for name, h := range in {
+		if len(h.CheckoutQuarantines) > 0 {
+			h.CheckoutQuarantines = append([]CheckoutQuarantineRecord(nil), h.CheckoutQuarantines...)
+		}
+		out[name] = h
+	}
+	return out
 }
 
 func recordFromTopLevel(h ColabHealth) CheckoutQuarantineRecord {
@@ -510,6 +618,49 @@ func persistSanitizedColabHealth(path string) {
 			}
 			return nil
 		})
+}
+
+func persistColabHealthCleanup(path string, now time.Time) bool {
+	if path == "" {
+		return false
+	}
+	wrote := false
+	_ = updateJSON(path, &colabHealthFile{Version: 1, Backends: map[string]ColabHealth{}},
+		func(v any) error {
+			f := v.(*colabHealthFile)
+			if f.Backends == nil {
+				return errNoWrite
+			}
+			changed := sanitizeColabHealthBackends(f.Backends)
+			if pruneExpiredColabHealth(f.Backends, now) {
+				changed = true
+			}
+			if !changed {
+				return errNoWrite
+			}
+			wrote = true
+			return nil
+		})
+	return wrote
+}
+
+// pruneExpiredHealthOnStart 只在初始加载时清过期隔离/冷却残留。运行中的
+// Reload 保留到期记录，让放置门能做只读复探并清除或续期。
+func (s *ColabRuntimeState) pruneExpiredHealthOnStart() {
+	if s == nil || s.HealthPath == "" {
+		return
+	}
+	now := time.Now()
+	if !pruneExpiredColabHealth(cloneColabHealthMap(s.Health), now) {
+		return
+	}
+	if !persistColabHealthCleanup(s.HealthPath, now) {
+		return
+	}
+	var cleaned colabHealthFile
+	if readJSON(s.HealthPath, &cleaned) == nil && cleaned.Backends != nil {
+		s.Health = cleaned.Backends
+	}
 }
 
 // DefaultColabLeasePath 返回 admin 发布的租约文件路径。
@@ -631,6 +782,9 @@ func LoadColabRuntimeStateFromSources(sources []LeaseSource, controlPath, health
 		}
 	}
 	s.reload()
+	// 冷启时清一次过期残留：运行中的 Reload 不能清，否则放置门永远看不到
+	// 已到期记录，只读复探/续期路径就被跳过了。
+	s.pruneExpiredHealthOnStart()
 	return s
 }
 
