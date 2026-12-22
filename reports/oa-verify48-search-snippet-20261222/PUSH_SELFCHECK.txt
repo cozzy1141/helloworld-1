@@ -1,0 +1,7 @@
+branch: fix/oa-verify48-20261222
+remote (via insteadOf broker): https://code.stickland.top/v1/cred/v1/git/git/github/stickland1101/one-agent.git
+checkpoint: 15d84cd130a11728ecc34169be6894aa0f53c5e9
+settlement: bbd79df50162de000f7a60b2cd578ae0fef3109c
+
+$ git ls-remote --heads origin fix/oa-verify48-20261222
+bbd79df50162de000f7a60b2cd578ae0fef3109c	refs/heads/fix/oa-verify48-20261222
