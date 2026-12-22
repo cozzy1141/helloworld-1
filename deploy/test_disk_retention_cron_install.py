@@ -321,6 +321,36 @@ class DiskRetentionCronInstallTest(unittest.TestCase):
             self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
             self.assertIn("heartbeat stale", proc.stderr)
 
+    def test_check_apply_rejects_fresh_dry_run_heartbeat(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cron_file = root / "crontab.tmp"
+            log = root / "state/disk-retention.log"
+            heartbeat = root / "state/disk-retention-heartbeat.json"
+            self.assertEqual(self.run_installer(
+                "--enable", "--apply", "--apply-ack", "keeper-reviewed-dryrun",
+                "--cron-file", cron_file, "--log", log).returncode, 0)
+            heartbeat.parent.mkdir(parents=True, exist_ok=True)
+            now = int(__import__("time").time())
+            heartbeat.write_text(
+                '{"schema": "bridge-disk-retention-heartbeat/v1", '
+                '"ts": %d, "mode": "dry-run", "tier": "low"}\n' % now,
+                encoding="utf-8")
+            base = ["--check", "--no-smoke", "--apply", "--apply-ack",
+                    "keeper-reviewed-dryrun", "--cron-file", cron_file,
+                    "--log", log, "--heartbeat", heartbeat, "--require-fresh"]
+            proc = self.run_installer(*base)
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("heartbeat mode=dry-run", proc.stderr)
+            heartbeat.write_text(
+                '{"schema": "bridge-disk-retention-heartbeat/v1", '
+                '"ts": %d, "mode": "apply", "apply_gate": "passed"}\n' % now,
+                encoding="utf-8")
+            proc = self.run_installer(*base)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("heartbeat fresh", proc.stdout)
+            self.assertIn("mode=apply", proc.stdout)
+
     def test_temp_crontab_file_two_installs_disable_and_uninstall(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
