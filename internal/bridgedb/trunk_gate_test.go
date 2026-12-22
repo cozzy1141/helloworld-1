@@ -98,8 +98,8 @@ func TestTrunkBranchRefObservationPreservesLock(t *testing.T) {
 	}
 	ref, err := st.UpsertTrunkBranchRef(ctx, TrunkBranchRef{
 		Repo: "bridge", Ref: "refs/heads/main",
-		HeadSHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-		TreeSHA: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		HeadSHA:     "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		TreeSHA:     "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
 		UpdatedAtMS: 1100,
 	})
 	if err != nil {

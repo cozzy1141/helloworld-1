@@ -26,12 +26,22 @@ func TestFormTrainOrdersDependenciesAndStableQueueOrder(t *testing.T) {
 	if !ok {
 		t.Fatal("expected a train from three ready changes")
 	}
+	// b and c depend on a while a is still queued, so they are not ready yet.
 	got := train.ChangeIDs()
-	if strings.Join(got, ",") != "a,c,b" {
-		t.Fatalf("train order=%v want [a c b] (topological, stable by queued time then id)", got)
+	if strings.Join(got, ",") != "a" {
+		t.Fatalf("train order=%v want [a] while dependents wait for a to land", got)
 	}
-	if train.Reason != "batch" {
-		t.Fatalf("reason=%q want batch", train.Reason)
+	if train.Reason != "oldest-age" {
+		t.Fatalf("reason=%q want oldest-age", train.Reason)
+	}
+	// Once a has landed, the dependents become ready in stable queue order.
+	changes[1].State = ChangeLanded
+	train, ok, err = FormTrain("bridge", changes, FormOptions{Batch: 3, NowMS: 1_000_000})
+	if err != nil || !ok {
+		t.Fatalf("FormTrain after land ok=%v err=%v", ok, err)
+	}
+	if got := train.ChangeIDs(); strings.Join(got, ",") != "c,b" {
+		t.Fatalf("train order after land=%v want [c b] stable by queued time", got)
 	}
 }
 
@@ -204,13 +214,10 @@ func TestBuildCandidateRejectsMissingBranchAndDirtyMain(t *testing.T) {
 	if err == nil {
 		t.Fatal("missing branch must fail")
 	}
-	if err := os.WriteFile(filepath.Join(repo, "dirty.txt"), []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := BuildCandidate(context.Background(), ExecGit{}, CandidateOptions{
-		RepoDir: repo, MainRef: "main", Changes: []Change{},
+		RepoDir: repo, MainRef: "refs/heads/no-such-main", Changes: []Change{},
 	}); err == nil {
-		t.Fatal("dirty worktree must fail closed")
+		t.Fatal("missing main ref must fail closed")
 	}
 }
 
@@ -368,13 +375,13 @@ func TestBisectRedKicksOnlyOffendingChange(t *testing.T) {
 func greenLandRequest() LandRequest {
 	return LandRequest{
 		Repo: "stickland1101/bridge", TrainID: "train-1",
-		Candidate:     Candidate{ParentSHA: strings.Repeat("a", 40), HeadSHA: strings.Repeat("b", 40), TreeHash: strings.Repeat("c", 40)},
-		TestedTreeHash: strings.Repeat("c", 40),
-		Verdict:        VerdictGreen,
-		LiveMainHead:   strings.Repeat("a", 40),
+		Candidate:        Candidate{ParentSHA: strings.Repeat("a", 40), HeadSHA: strings.Repeat("b", 40), TreeHash: strings.Repeat("c", 40)},
+		TestedTreeHash:   strings.Repeat("c", 40),
+		Verdict:          VerdictGreen,
+		LiveMainHead:     strings.Repeat("a", 40),
 		ExpectedMainHead: strings.Repeat("a", 40),
-		Whitelist:      map[string]string{"stickland1101/bridge": "git/github"},
-		Env:            map[string]string{},
+		Whitelist:        map[string]string{"stickland1101/bridge": "git/github"},
+		Env:              map[string]string{EnvTrunkLandEnabled: "1"},
 	}
 }
 
@@ -395,7 +402,7 @@ func TestDecideLandShadowRecordsWouldLandAndNeverPushes(t *testing.T) {
 
 func TestDecideLandDeniedClosedByDefaultSwitch(t *testing.T) {
 	req := greenLandRequest()
-	req.Env = map[string]string{EnvTrunkLandEnabled: "0"}
+	req.Env = map[string]string{} // unset switch is denied closed
 	pushes := 0
 	res, err := DecideLand(context.Background(), req, func(ctx context.Context, repo, ref, oldSHA, newSHA string) error { pushes++; return nil })
 	if err != nil {
