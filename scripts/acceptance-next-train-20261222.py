@@ -23,10 +23,11 @@ Checks (ids are stable for grep):
   db.file                 unified DB readable (missing => UNKNOWN)
   pipeline.changes        pipeline table exists and has real rows
   pipeline.trains         pipeline table exists and has real rows
+  pipeline.train_changes  explicit train<->change join table exists and has real rows
   pipeline.pipeline_events pipeline table exists and has real rows
-  pipeline.relations      changes/trains/pipeline_events real-row relations
-                          (trains.change_id -> changes.change_id); no
-                          separate train_changes table is required
+  pipeline.relations      changes/trains/train_changes/pipeline_events real-row
+                          relations (trains.change_id -> changes.change_id and
+                          train_changes linked, non-empty payload, orphans=0)
   bridge.lane_queue       row count > 0
   bridge.lane_bindings    row count > 0
   bridge.relay_agents     row count > 0
@@ -84,7 +85,7 @@ except Exception as exc:  # pragma: no cover - setup failure
     print("SUMMARY pass=0 fail=0 unknown=1 overall=UNKNOWN rc=2")
     raise SystemExit(2)
 
-PIPELINE_TABLES = ("changes", "trains", "pipeline_events")
+PIPELINE_TABLES = ("changes", "trains", "train_changes", "pipeline_events")
 BRIDGE_POSITIVE_TABLES = ("lane_queue", "lane_bindings", "relay_agents")
 BRIDGE_GROWTH_TABLES = ("lanes", "lane_events")
 OWNER_TABLES = ("lanes", "lane_events", "dynconc_ticks", "dynconc_state")
@@ -252,13 +253,13 @@ def check_required(con: sqlite3.Connection | None, prefix: str, table: str,
 
 
 def check_pipeline_relations(con: sqlite3.Connection | None) -> None:
-    """Verify the real pipeline relations, not a legacy join-table name.
+    """Verify the real pipeline relations including the explicit join table.
 
-    The design is changes 1:1 lane, trains.change_id -> changes.change_id and
-    append-only pipeline_events carrying change_id/train_id.  There is no
-    separate train_changes table; requiring one would false-positive a valid
-    DB.  A relation that cannot be verified (missing/empty table) is FAIL, not
-    PASS: missing evidence is never 0 and never PASS.
+    The design is changes 1:1 lane, trains.change_id -> changes.change_id,
+    explicit train_changes(train_id, change_id) rows with non-empty payload_json
+    and append-only pipeline_events carrying change_id/train_id.  A relation
+    that cannot be verified (missing/empty table) is FAIL, not PASS: missing
+    evidence is never 0 and never PASS.
     """
     check_id = "pipeline.relations"
     if con is None:
@@ -269,8 +270,7 @@ def check_pipeline_relations(con: sqlite3.Connection | None) -> None:
             "SELECT name FROM sqlite_master WHERE type='table'")}
         absent = [table for table in PIPELINE_TABLES if table not in names]
         if absent:
-            record("FAIL", check_id,
-                   f"missing tables {absent}; no separate train_changes table is required")
+            record("FAIL", check_id, f"missing tables {absent}")
             return
         empty = [table for table in PIPELINE_TABLES
                  if con.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0] <= 0]
@@ -282,22 +282,30 @@ def check_pipeline_relations(con: sqlite3.Connection | None) -> None:
             "SELECT COUNT(*) FROM trains t "
             "LEFT JOIN changes c ON c.change_id=t.change_id "
             "WHERE c.change_id IS NULL").fetchone()[0]
+        orphan_train_changes = con.execute(
+            "SELECT COUNT(*) FROM train_changes tc "
+            "LEFT JOIN trains t ON t.train_id=tc.train_id AND t.change_id=tc.change_id "
+            "LEFT JOIN changes c ON c.change_id=tc.change_id "
+            "WHERE t.train_id IS NULL OR c.change_id IS NULL").fetchone()[0]
+        empty_payload = con.execute(
+            "SELECT COUNT(*) FROM train_changes "
+            "WHERE TRIM(COALESCE(payload_json,'')) IN ('','{}')").fetchone()[0]
         orphan_events = con.execute(
             "SELECT COUNT(*) FROM pipeline_events e "
             "LEFT JOIN changes c ON c.change_id=e.change_id "
             "LEFT JOIN trains t ON t.train_id=e.train_id "
             "WHERE (e.change_id <> '' AND c.change_id IS NULL) "
             "   OR (e.train_id <> '' AND t.train_id IS NULL)").fetchone()[0]
-        if orphan_trains or orphan_events:
+        if orphan_trains or orphan_train_changes or empty_payload or orphan_events:
             record("FAIL", check_id,
                    f"orphans trains.change_id={orphan_trains} "
-                   f"pipeline_events.change_id/train_id={orphan_events} "
-                   "(relation is trains.change_id -> changes.change_id; "
-                   "train_changes is not a table)")
+                   f"train_changes={orphan_train_changes} "
+                   f"empty_payload={empty_payload} "
+                   f"pipeline_events.change_id/train_id={orphan_events}")
         else:
             record("PASS", check_id,
-                   "changes/trains/pipeline_events linked; orphans=0 "
-                   "(no separate train_changes table)")
+                   "changes/trains/train_changes/pipeline_events linked; "
+                   "orphans=0 empty_payload=0")
     except sqlite3.Error as exc:
         record("FAIL", check_id, f"{type(exc).__name__}: {exc}")
 
@@ -652,6 +660,12 @@ def _seed_pipeline_rows(db: Path) -> None:
                 ("train-fixture-1", "chg-fixture-1", "deployed", "observed", now, now),
             )
             con.execute(
+                "INSERT INTO train_changes(train_id, change_id, state, phase, source, payload_json, created_at_ms, updated_at_ms) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                ("train-fixture-1", "chg-fixture-1", "deployed", "observed", "reconciler-owner",
+                 json.dumps({"train_id": "train-fixture-1", "change_id": "chg-fixture-1"}), now, now),
+            )
+            con.execute(
                 "INSERT INTO pipeline_events(event_key, change_id, train_id, kind, created_at_ms) "
                 "VALUES(?,?,?,?,?)",
                 ("train:train-fixture-1:deployed", "chg-fixture-1", "train-fixture-1", "train.deployed", now),
@@ -659,9 +673,12 @@ def _seed_pipeline_rows(db: Path) -> None:
         else:
             con.execute("CREATE TABLE changes(change_id TEXT PRIMARY KEY, state TEXT NOT NULL, created_at INTEGER NOT NULL)")
             con.execute("CREATE TABLE trains(train_id TEXT PRIMARY KEY, state TEXT NOT NULL, created_at INTEGER NOT NULL)")
+            con.execute("CREATE TABLE train_changes(train_id TEXT NOT NULL, change_id TEXT NOT NULL, state TEXT NOT NULL, phase TEXT NOT NULL, payload_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, PRIMARY KEY(train_id, change_id))")
             con.execute("CREATE TABLE pipeline_events(event_id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, created_at INTEGER NOT NULL)")
             con.execute("INSERT INTO changes(change_id, state, created_at) VALUES('chg-fixture-1','merged',?)", (now,))
             con.execute("INSERT INTO trains(train_id, state, created_at) VALUES('train-fixture-1','deployed',?)", (now,))
+            con.execute("INSERT INTO train_changes VALUES('train-fixture-1','chg-fixture-1','deployed','observed',?,?,?)",
+                        (json.dumps({"train_id": "train-fixture-1", "change_id": "chg-fixture-1"}), now, now))
             con.execute("INSERT INTO pipeline_events(kind, created_at) VALUES('train.deployed',?)", (now,))
         con.commit()
     finally:
