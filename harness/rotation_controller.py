@@ -1521,6 +1521,21 @@ def _account_field(acc: Any, name: str, default: Any = None) -> Any:
     return getattr(acc, name, default)
 
 
+def _account_number(
+    acc: Any, name: str, default: float, cast: Any = float
+) -> tuple[Any, bool]:
+    """账号字段的容错数值读取：坏值回退 default 并返回 ``ok=False``。
+
+    ``cooldown_until`` / ``consecutive_failures`` 可能来自旧版本或人工写坏的
+    state 文件；直接 ``float()`` / ``int()`` 会让整个 rotation tick 抛错。
+    """
+    raw = _account_field(acc, name, default)
+    try:
+        return cast(raw), True
+    except (TypeError, ValueError):
+        return cast(default), False
+
+
 def _derive_rescue_outcome(summary: dict[str, Any]) -> str:
     """抢救 summary → outcome：全部 ok → ``ok``；任一失败/跳过且任一成功 →
     ``partial``；全部失败 → ``failed``。
@@ -2687,9 +2702,11 @@ class RotationController:
             return False
         if acc is None:
             return False
-        cooldown = float(getattr(acc, "cooldown_until", 0.0) or 0.0)
-        failures = int(getattr(acc, "consecutive_failures", 0) or 0)
-        if cooldown <= 0.0 and failures <= 0:
+        cooldown, cooldown_ok = _account_number(acc, "cooldown_until", 0.0)
+        failures, failures_ok = _account_number(acc, "consecutive_failures", 0, int)
+        # 坏字段也走 on_success 清写：READY 是账号可用实证，不能让一个非法
+        # cooldown 字符串把 tick 打崩，也不能把它原样留在状态里。
+        if cooldown_ok and failures_ok and cooldown <= 0.0 and failures <= 0:
             return False
         try:
             sch.on_success(acc, now)
@@ -3676,8 +3693,10 @@ class RotationController:
                     slug=slug,
                     backend=mapping.backend,
                     enabled=bool(_account_field(acc, "enabled", True)),
-                    cooldown_until=float(_account_field(acc, "cooldown_until", 0.0) or 0.0),
-                    consecutive_failures=int(_account_field(acc, "consecutive_failures", 0) or 0),
+                    cooldown_until=_account_number(acc, "cooldown_until", 0.0)[0],
+                    consecutive_failures=_account_number(
+                        acc, "consecutive_failures", 0, int
+                    )[0],
                     last_used=_account_field(acc, "last_used"),
                     usage=ledger.snapshot(now),
                     budget=budget,
