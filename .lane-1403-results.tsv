@@ -78,3 +78,13 @@ tests/test_kaggle_push_filenotfound_20261220.py	0	4 passed in 0.87s
 tests/test_kaggle_push_silence_20261220.py	0	4 passed in 7.89s
 tests/test_kaggle_shaping_conflict_20261218.py	0	2 passed in 7.52s
 tests/test_kaggle_stagger.py	0	21 passed in 10.29s
+tests/test_kaggle_stagger_phase_20261215.py	0	7 passed in 127.99s (0:02:07)
+tests/test_kaggle_stagger_plan_20261218.py	0	4 passed in 6.75s
+tests/test_kaggle_stagger_sim.py	0	2 passed in 206.44s (0:03:26)
+tests/test_kaggle_successor_link.py	0	15 passed in 87.86s (0:01:27)
+tests/test_kaggle_tunnel_host_20261208.py	0	6 passed in 1.45s
+tests/test_keepalive_scripts.py	0	7 passed, 7 subtests passed in 1.38s
+tests/test_lease_bridge_refresh_20261215.py	0	17 passed in 5.96s
+tests/test_lease_no_reclaim_record_times_20261215.py	0	13 passed in 3.13s
+tests/test_lease_params.py	0	35 passed in 0.69s
+tests/test_lease_staging_bundle_20261215.py	0	10 passed in 0.68s
