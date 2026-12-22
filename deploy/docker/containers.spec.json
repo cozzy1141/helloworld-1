@@ -260,7 +260,7 @@
       ]
     },
     "dash": {
-      "container_hash": "fcb38bb04de7cd4c372b804840b57d25388db106143e610c09e7b019cb68daab",
+      "container_hash": "ebb766e007a8c02d68fdad98d99235f09e2656cc94e6ff33f1f09766c22e1046",
       "container_name": "bridge-dash",
       "default_enabled": true,
       "definition": {
@@ -273,6 +273,9 @@
         ],
         "environment": {
           "BRIDGE_CONFIG": "/home/bridge/.config/bridge/backends.json",
+          "BRIDGE_DASH_DB_READ_DISABLED": "${BRIDGE_DASH_DB_READ_DISABLED:-0}",
+          "BRIDGE_DASH_DB_READ_ENABLE": "${BRIDGE_DASH_DB_READ_ENABLE:-0}",
+          "BRIDGE_DASH_SNAPSHOTS_WRITE": "${BRIDGE_DASH_SNAPSHOTS_WRITE:-1}",
           "BRIDGE_OS_RELEASE": "/host-os-release",
           "HOME": "/home/bridge"
         },
@@ -323,6 +326,9 @@
       "env_files": [],
       "environment_keys": [
         "BRIDGE_CONFIG",
+        "BRIDGE_DASH_DB_READ_DISABLED",
+        "BRIDGE_DASH_DB_READ_ENABLE",
+        "BRIDGE_DASH_SNAPSHOTS_WRITE",
         "BRIDGE_OS_RELEASE",
         "HOME"
       ],
