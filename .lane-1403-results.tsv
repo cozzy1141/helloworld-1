@@ -38,3 +38,13 @@ tests/test_deploy_cf.py	0	26 passed in 1.43s
 tests/test_deploy_cf_routes.py	0	7 passed in 0.44s
 tests/test_drive_creds.py	0	13 passed in 2.47s
 tests/test_drive_phase2.py	0	16 passed in 38.67s
+tests/test_drive_rclone_onedrive.py	0	13 passed in 42.71s
+tests/test_drive_scheduler.py	0	11 passed in 2.38s
+tests/test_enospc_hardening.py	0	5 passed in 6.20s
+tests/test_env_report.py	1	2 failed, 10 passed in 63.42s (0:01:03)
+tests/test_executor_evidence_line_warn_20261215.py	0	8 passed in 2.34s
+tests/test_executor_evidence_line_warning_20261218.py	0	2 passed in 1.07s
+tests/test_executor_evidence_persist_20261214.py	0	17 passed in 4.63s
+tests/test_executor_go_toolchain_20261215.py	1	1 failed, 8 passed in 3.51s
+tests/test_executor_go_toolchain_20261216.py	0	12 passed, 2 warnings in 6.87s
+tests/test_executor_lease.py	0	202 passed, 23 subtests passed in 55.02s
