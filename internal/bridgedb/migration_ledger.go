@@ -149,6 +149,13 @@ func (s *Store) applyMigrations(ctx context.Context, tx *sql.Tx, list []migratio
 		applied[id] = row
 		byVersion[row.Version] = id
 	}
+	legacyMax := int64(0)
+	for _, candidate := range list {
+		if int64(candidate.Version) > legacyMax {
+			legacyMax = int64(candidate.Version)
+		}
+	}
+	projectedVersions := schemaCompatVersions(list)
 	for _, m := range orderedMigrations(list) {
 		id := m.Identity()
 		sum := migrationChecksum(m)
@@ -168,18 +175,19 @@ func (s *Store) applyMigrations(ctx context.Context, tx *sql.Tx, list []migratio
 		}
 		version := int64(m.Version)
 		if m.ID != "" {
-			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(version),0)+1 FROM schema_migrations`).Scan(&version); err != nil {
-				return fmt.Errorf("bridgedb: allocate compatibility version for %s: %w", id, err)
+			// Prefer the registry projection so repairing an older missing
+			// migration does not allocate a version above the binary's
+			// current high-water. Fall back to MAX+1 when the projected slot
+			// is occupied by a different applied identity.
+			version = int64(projectedVersions[id])
+			if version <= legacyMax || byVersion[version] != "" {
+				if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(version),0)+1 FROM schema_migrations`).Scan(&version); err != nil {
+					return fmt.Errorf("bridgedb: allocate compatibility version for %s: %w", id, err)
+				}
 			}
 			// Timestamp migrations always sort above every frozen legacy
 			// version. CurrentSchemaVersion is the binary's expected
 			// high-water, not a floor applied on top of the ledger.
-			legacyMax := int64(0)
-			for _, candidate := range list {
-				if int64(candidate.Version) > legacyMax {
-					legacyMax = int64(candidate.Version)
-				}
-			}
 			if version <= legacyMax {
 				version = legacyMax + 1
 			}
