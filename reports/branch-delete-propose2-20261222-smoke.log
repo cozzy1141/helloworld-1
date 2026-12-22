@@ -63,3 +63,21 @@ rc=0
 0
 0 (no secret in audit)
 # smoke end 2026-12-22T09:31:52Z
+
+## follow-up: eligible propose on a second merged branch (2026-12-22T09:32:23Z)
+# fix/smoke-merged2=b662bbca9defd189af24e37f3fccef6ffab2e094 beta=c4773b7e2d9d06417ebadb59799395687dcfbe0c
+### propose merged2 (expect grade=eligible would_delete=true ancestor_of=beta)
+$ curl -sS --max-time 300 --unix-socket /tmp/lane-deletepropose2-20261222/admin.sock -X POST -H Content-Type: application/json http://localhost/v1/delete-merged/propose -d {"mode":"manual","repo":"stickland1101/bridge","branch":"fix/smoke-merged2","expected_head":"b662bbca9defd189af24e37f3fccef6ffab2e094"}
+{"ok":true,"propose":true,"grade":"eligible","would_delete":true,"mode":"manual","repo":"stickland1101/bridge.git","ref":"refs/heads/fix/smoke-merged2","head":"b662bbca9defd189af24e37f3fccef6ffab2e094","expected_head":"b662bbca9defd189af24e37f3fccef6ffab2e094","ancestor_of":"main","merge_base":"b662bbca9defd189af24e37f3fccef6ffab2e094"}
+rc=0
+
+merged2 tip after propose: b662bbca9defd189af24e37f3fccef6ffab2e094 (want b662bbca9defd189af24e37f3fccef6ffab2e094)
+### propose merged2 again (same verdict, still zero deletion)
+$ curl -sS --max-time 300 --unix-socket /tmp/lane-deletepropose2-20261222/admin.sock -X POST -H Content-Type: application/json http://localhost/v1/delete-merged/propose -d {"mode":"manual","repo":"stickland1101/bridge","branch":"fix/smoke-merged2","expected_head":"b662bbca9defd189af24e37f3fccef6ffab2e094"}
+{"ok":true,"propose":true,"grade":"eligible","would_delete":true,"mode":"manual","repo":"stickland1101/bridge.git","ref":"refs/heads/fix/smoke-merged2","head":"b662bbca9defd189af24e37f3fccef6ffab2e094","expected_head":"b662bbca9defd189af24e37f3fccef6ffab2e094","ancestor_of":"main","merge_base":"b662bbca9defd189af24e37f3fccef6ffab2e094"}
+rc=0
+
+merged2 tip after second propose: b662bbca9defd189af24e37f3fccef6ffab2e094 (want b662bbca9defd189af24e37f3fccef6ffab2e094)
+=== eligible propose audit row ===
+{"ts":"2026-12-22T09:32:23.778441539Z","actor":"admin","event":"use.propose-delete","entry":"git/github","op":"propose-delete","scope":"refs/heads/fix/smoke-merged2","decision":"propose","result":"eligible","detail":"via=admin-socket mode=manual branch=refs/heads/fix/smoke-merged2 head=b662bbca9defd189af24e37f3fccef6ffab2e094 expected=b662bbca9defd189af24e37f3fccef6ffab2e094 ancestry=ancestor-of-main:base-b662bbca9defd189af24e37f3fccef6ffab2e094 result=eligible reason=none grade=eligible","repo":"stickland1101/bridge.git","ref":"refs/heads/fix/smoke-merged2"}
+{"ts":"2026-12-22T09:32:23.893639013Z","actor":"admin","event":"use.propose-delete","entry":"git/github","op":"propose-delete","scope":"refs/heads/fix/smoke-merged2","decision":"propose","result":"eligible","detail":"via=admin-socket mode=manual branch=refs/heads/fix/smoke-merged2 head=b662bbca9defd189af24e37f3fccef6ffab2e094 expected=b662bbca9defd189af24e37f3fccef6ffab2e094 ancestry=ancestor-of-main:base-b662bbca9defd189af24e37f3fccef6ffab2e094 result=eligible reason=none grade=eligible","repo":"stickland1101/bridge.git","ref":"refs/heads/fix/smoke-merged2"}
