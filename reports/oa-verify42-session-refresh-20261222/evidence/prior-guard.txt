@@ -1,0 +1,16 @@
+TAP version 13
+# Subtest: real DOM: an untouched unnamed session is restored, not duplicated, across reloads (VERIFY42-NEW-01)
+ok 1 - real DOM: an untouched unnamed session is restored, not duplicated, across reloads (VERIFY42-NEW-01)
+  ---
+  duration_ms: 1785.387284
+  type: 'test'
+  ...
+1..1
+# tests 1
+# suites 0
+# pass 1
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 4865.990007

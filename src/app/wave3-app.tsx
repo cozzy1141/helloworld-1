@@ -79,6 +79,7 @@ import {
   autoPinMatchesQuery,
   buildModelGroups,
   dedupeEntriesByGroup,
+  providerGroupCounts,
   entryMatchesQuery,
   filterModelGroups,
   groupKeyForEntry,
@@ -918,6 +919,17 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
         const restored = await gateway.restore(lastId);
         if (cancelled) return;
         if (!restored.ok || !restored.record) {
+          // VERIFY42: an untouched unnamed boot record is header-only (0
+          // entries), so the generic NO_ENTRIES guard rejects it even though it
+          // is the exact mirror row the persisted active id points at. Reopen
+          // that mirror row directly so a refresh keeps the same row active
+          // instead of leaving the fresh boot id as an unlisted ghost session.
+          const mirroredBoot = sessionStore.get(lastId);
+          if (restored.reason === "PARSE_FAILED" && restored.detail === "NO_ENTRIES" &&
+              mirroredBoot && mirroredBoot.title === "未命名会话") {
+            openSessionRecord(mirroredBoot);
+            return;
+          }
           terminal.pushLine("system", `上次会话未能恢复：${restored.reason ?? "NOT_FOUND"}`);
           return;
         }
@@ -1692,10 +1704,16 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
     () => [...recentEntries, ...favoriteEntries].map((entry) => pickerEntryKey(entry)),
     [recentEntries, favoriteEntries],
   );
+  // Section header counts come from the canonical grouping before shortcut /
+  // current-model filtering, so selecting a model cannot move a count between
+  // providers (OA-MODEL-GROUP-DRIFT-20261222).
+  const sectionBaseGroups = useMemo(
+    () => withoutPinnedVariants(visibleModelGroups, pinnedAutoKeys),
+    [visibleModelGroups, pinnedAutoKeys],
+  );
+  const sectionCounts = useMemo(() => providerGroupCounts(sectionBaseGroups), [sectionBaseGroups]);
   const modelSections = useMemo(() => {
-    const sections = sectionGroups(
-      withoutShortcutGroups(withoutPinnedVariants(visibleModelGroups, pinnedAutoKeys), shortcutKeys),
-    );
+    const sections = sectionGroups(withoutShortcutGroups(sectionBaseGroups, shortcutKeys));
     if (modelQuery.trim()) return sections;
     // Keep the active model at the top of its own section so the current
     // selection is never something the user has to scroll to find.
@@ -1709,7 +1727,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
       groups.unshift(active);
       return { ...section, groups };
     });
-  }, [visibleModelGroups, modelQuery, selectedKey, pinnedAutoKeys, shortcutKeys]);
+  }, [sectionBaseGroups, modelQuery, selectedKey, shortcutKeys]);
   if (!pickerOptions.some((option) => `${option.provider}/${option.id}` === selectedKey)) {
     pickerOptions.unshift({
       provider: settings.provider,
@@ -2526,7 +2544,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
                               onClick={() => toggleSection(section.provider, !open)}
                             >
                               <span className="oa-model-section-name">{section.provider}</span>
-                              <span className="oa-model-section-count">{section.groups.length}</span>
+                              <span className="oa-model-section-count">{sectionCounts[section.provider] ?? section.groups.length}</span>
                               <AppIcon name="chevron" size={12} />
                             </button>
                             {open ? section.groups.map((group) => {
