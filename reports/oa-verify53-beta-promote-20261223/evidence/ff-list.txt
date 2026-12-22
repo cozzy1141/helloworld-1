@@ -1,0 +1,24 @@
+# beta-only commits in origin/main..origin/beta, oldest first (22 total)
+# format: <sha> <author-date> <parents> <subject>
+c47b280de15850cc1686c21d79eb1fb25ffaa1c8 2026-12-22T12:51:56+00:00 3c1436c test(verify52): add failing DiffPreview rejected-residue fixture
+a6d514b1a8f7a1600663f7ba69bd4e318a1971b3 2026-12-22T13:40:00+00:00 3c1436c test(oa-verify53): reproduce cron create failure as red fixture [OA-VERIFY53 checkpoint]
+bb57d06c06c756309473a52744730332ec01fc5b 2026-12-22T14:18:15+00:00 c47b280 fix(oa-verify52): settle rejected proposals with the applied snapshot [OA-VERIFY52 checkpoint]
+11fe3ac7e0dade92a67387e015820308bb803aff 2026-12-22T14:21:30+00:00 bb57d06 docs(oa-verify52-r2): settlement report + smoke evidence [OA-VERIFY52-R2-DONE]
+79d36bde40a6d42decc4c5a2cb6ff30e8c0eb85c 2026-12-22T14:35:18+00:00 3c1436c fix(live-entry): check pushed commit tree in pre-push gate [OA-VERIFY46-LIVE-ENTRY]
+cb1ba31ab2d49231ef49773e85989c9d8294d891 2026-12-22T14:37:13+00:00 79d36bd docs(report): OA-VERIFY46 live-entry pre-push bypass settlement [OA-VERIFY46-LIVE-ENTRY-DONE]
+be3f310b6996dfcfbb39b6f0339c6243a9dc4418 2026-12-22T14:42:58+00:00 a6d514b fix(oa-verify53): surface cron create failure without unhandled rejection [OA-VERIFY53-R2 checkpoint]
+f9dc4ab59255728b9f4fcf50e7b0ac01b8c8ec7c 2026-12-22T14:52:28+00:00 be3f310 docs(oa-verify53-r2): settlement report + smoke evidence [OA-VERIFY53-R2-DONE]
+cac2744b6519a656ef9f276e9244fee9c6e37c88 2026-12-22T14:52:46+00:00 f9dc4ab docs(oa-verify53-r2): include raw evidence logs [OA-VERIFY53-R2-DONE]
+be7b2e7281b4cc6aae4e426ae67791b3888ac46e 2026-12-22T15:08:15+00:00 0a1a2da 11fe3ac Merge remote-tracking branch 'origin/fix/oa-verify52-r2-20261222' into fix/merge-oa-batch-20261222-2248
+d6b03356801123f52bb6e0a54c86ebb017b68971 2026-12-22T15:08:15+00:00 be7b2e7 cb1ba31 Merge remote-tracking branch 'origin/fix/oa-verify46-live-entry-20261222' into fix/merge-oa-batch-20261222-2248
+21e5a38095e89eb323a45f4d7f9986139942ceac 2026-12-22T15:19:26+00:00 d6b0335 build(wave3): refresh live entry after 2248 merge [MERGE-OA-BATCH-2248]
+7877969c260a26db46c3ebf51dac91626daba2fd 2026-12-22T15:31:18+00:00 21e5a38 docs(report): OA merge batch 2248 settlement (verify52-r2+verify46-live-entry) [MERGE-OA-BATCH-2248-DONE]
+18d49b3973d1ae4c9db6d0d68f9d31abbbe0c39c 2026-12-22T16:57:33+00:00 88aca4d fix(oa-verify57): reject semantically invalid capability snapshots [OA-VERIFY57-WIP]
+89c808fa3ac4421fa02a96bb47d8bd3b865ba196 2026-12-22T16:59:09+00:00 18d49b3 docs(oa-verify57): settlement report and evidence [OA-VERIFY57-DONE]
+224a7a5de79ddad5c33732f1f28e4f868d1ef46c 2026-12-22T18:51:27+00:00 7877969 89c808f Merge remote-tracking branch 'origin/fix/oa-verify57-20261223' into fix/merge-oa-batch-r3-20261223
+ec8c2704c0a74015a9b20ca5764561e6e61f9198 2026-12-22T18:51:31+00:00 224a7a5 cac2744 Merge remote-tracking branch 'origin/fix/oa-verify53-r2-20261222' into fix/merge-oa-batch-r3-20261223
+c8b737ddd28845e0be9a71a617470bf55cdf0063 2026-12-22T19:01:42+00:00 ec8c270 build(wave3): refresh live entry after r3 merge [MERGE-OA-BATCH-R3]
+e01bc5d97a11a9df30c2dd2a27734b16941c5784 2026-12-22T20:33:14+00:00 c8b737d docs(oa-beta-promote-verify): checkpoint gate0/ancestry [OA-BETA-PROMOTE-VERIFY-CHECKPOINT]
+955674dad18d7ab8ed651e3591f0dce4de3ff0e3 2026-12-22T21:24:28+00:00 e01bc5d docs(oa-beta-promote-verify): beta c8b737d gate/smoke verdict [OA-BETA-PROMOTE-VERIFY-DONE]
+d7b4f0ec5ae7cfaa0eedb3841c02cbdfdfe349e8 2026-12-22T21:43:18+00:00 c8b737d 955674d Merge fix/oa-beta-promote-verify-20261223 into beta [MERGE-OA-BATCH-0533]
+dcb2d75c3fc890f2c2e15875a055635a3dc86aec 2026-12-22T21:49:40+00:00 d7b4f0e docs(report): OA merge batch 0533 settlement [MERGE-OA-BATCH-0533-DONE]
