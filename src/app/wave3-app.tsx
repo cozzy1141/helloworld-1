@@ -37,7 +37,7 @@ import {
   withTaskToolGuide,
 } from "../agent/generationTools.ts";
 import { AgentQueues } from "../agent/queues.ts";
-import { TaskStore, createMemoryTaskPersistence } from "../agent/taskStore.ts";
+import { TaskStore, createLocalStorageTaskPersistence } from "../agent/taskStore.ts";
 import type { TranscriptMessage } from "../compaction/entries.ts";
 import type { CompactionSettings } from "../compaction/settings.ts";
 import { CronStore, createMemoryCronPersistence, type CreateScheduleInput } from "../cron/schedules.ts";
@@ -128,6 +128,7 @@ import { ThemeToggle, useOaTheme } from "../ui/ThemeToggle.tsx";
 import { OA_THEME_CSS } from "../ui/theme.ts";
 import { SessionTree } from "../ui/SessionTree.tsx";
 import { loadDevMode, saveDevMode } from "./dev-mode.ts";
+import { copyText } from "./clipboard.ts";
 import { TaskPanel } from "../ui/TaskPanel.tsx";
 import { Terminal, TerminalBuffer, runCommandToBuffer } from "../ui/Terminal.tsx";
 import {
@@ -280,12 +281,6 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
   // with an honest empty session. Every tree node must come from a real event.
 
   const queues = new AgentQueues<AgentMessage>();
-  const taskStore = await TaskStore.open({ persistence: createMemoryTaskPersistence() });
-  const cronStore = await CronStore.open({ persistence: createMemoryCronPersistence() });
-  const ticker = createCronTicker(cronStore, {
-    queues: { followUp: (message: string) => queues.followUp(userMessage(message)) },
-    tasks: taskStore,
-  });
   const budget = new Budget(options.budgetLimits ?? {});
   const registry = createProviderRegistry();
   const catalog = catalogSnapshot();
@@ -364,6 +359,18 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
     vfsKind = "memory";
     terminal.pushLine("system", "文件工具使用内存 VFS（当前环境无 OPFS；刷新页面后工作区文件不保留）");
   }
+  // Task ledger uses the documented localStorage shim (memory fallback when
+  // storage is unavailable) and shares the workspace writer lease, so a
+  // second tab is read-only here too instead of silently overwriting tasks.
+  const taskStore = await TaskStore.open({
+    persistence: createLocalStorageTaskPersistence(),
+    lease: vfsLease,
+  });
+  const cronStore = await CronStore.open({ persistence: createMemoryCronPersistence() });
+  const ticker = createCronTicker(cronStore, {
+    queues: { followUp: (message: string) => queues.followUp(userMessage(message)) },
+    tasks: taskStore,
+  });
   const leaseForFileTools = vfsLease;
   const fileTools: Tool[] =
     effectiveVfs && fileToolsWanted
@@ -559,12 +566,7 @@ function assistantText(message: AgentMessage | undefined): string {
 export function CodeCard({ language, code }: { language: string; code: string }): ReactElement {
   const [feedback, setFeedback] = useState<"idle" | "copied" | "failed">("idle");
   const copy = async () => {
-    try {
-      await navigator.clipboard?.writeText(code);
-      setFeedback(navigator.clipboard ? "copied" : "failed");
-    } catch {
-      setFeedback("failed");
-    }
+    setFeedback((await copyText(code)) ? "copied" : "failed");
     window.setTimeout(() => setFeedback("idle"), 1600);
   };
   return (
@@ -1606,7 +1608,7 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
     setErrorToast(null);
     focusApiKey();
   };
-  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [copyFeedback, setCopyFeedback] = useState<{ id: string; ok: boolean } | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   // 开发者模式：默认关闭。关闭时 header 不显 session ID，侧栏不出会话树，
   // 右面板不渲染「详情」与「高级 / 调试」两块内部信息。
@@ -1655,14 +1657,19 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
   // One picker: chat-capable models only, folded onto canonical model groups so
   // the same model is not listed once per provider/snapshot date (see
   // providers/modelPicker.ts). Variants stay reachable behind a disclosure.
+  const catalogChatOptions = useMemo(() => chatModelOptions(services.catalog), [services.catalog]);
   const chatOptions = useMemo(() => {
-    const chatOptions = chatModelOptions(services.catalog);
-    if (!chatOptions.some((option) => `${option.provider}/${option.id}` === selectedKey)) {
-      chatOptions.unshift({ provider: settings.provider, id: settings.modelId, name: settings.modelId, label: selectedKey, price: "自定义" });
+    const next = catalogChatOptions.slice();
+    if (!next.some((option) => `${option.provider}/${option.id}` === selectedKey)) {
+      next.unshift({ provider: settings.provider, id: settings.modelId, name: settings.modelId, label: selectedKey, price: "自定义" });
     }
-    return chatOptions;
-  }, [services.catalog, selectedKey, settings.provider, settings.modelId]);
+    return next;
+  }, [catalogChatOptions, selectedKey, settings.provider, settings.modelId]);
   const modelGroups = useMemo(() => buildModelGroups(chatOptions), [chatOptions]);
+  // The catalog-only groups are the stable denominator for section counts: the
+  // transient current-model row injected above must not add/move a provider
+  // count until the user picks a catalog model (OA-MODEL-GROUP-DRIFT3-20261222).
+  const catalogModelGroups = useMemo(() => buildModelGroups(catalogChatOptions), [catalogChatOptions]);
   // Auto (the composer default route) and the catalog's Auto Router stay at the
   // top of the picker, before recents/favourites/sections. Search matches them
   // by label too, so "auto" returns the same first row (OA-AUTO-PIN-20261214).
@@ -1704,14 +1711,19 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
     () => [...recentEntries, ...favoriteEntries].map((entry) => pickerEntryKey(entry)),
     [recentEntries, favoriteEntries],
   );
-  // Section header counts come from the canonical grouping before shortcut /
-  // current-model filtering, so selecting a model cannot move a count between
-  // providers (OA-MODEL-GROUP-DRIFT-20261222).
+  // Section header counts come from the catalog-only canonical grouping before
+  // shortcut / current-model / injected-custom filtering, so selecting a model
+  // cannot move a count between providers (OA-MODEL-GROUP-DRIFT-20261222 and
+  // OA-MODEL-GROUP-DRIFT3-20261222).
   const sectionBaseGroups = useMemo(
     () => withoutPinnedVariants(visibleModelGroups, pinnedAutoKeys),
     [visibleModelGroups, pinnedAutoKeys],
   );
-  const sectionCounts = useMemo(() => providerGroupCounts(sectionBaseGroups), [sectionBaseGroups]);
+  const sectionCountGroups = useMemo(
+    () => withoutPinnedVariants(filterModelGroups(catalogModelGroups, modelQuery), pinnedAutoKeys),
+    [catalogModelGroups, modelQuery, pinnedAutoKeys],
+  );
+  const sectionCounts = useMemo(() => providerGroupCounts(sectionCountGroups), [sectionCountGroups]);
   const modelSections = useMemo(() => {
     const sections = sectionGroups(withoutShortcutGroups(sectionBaseGroups, shortcutKeys));
     if (modelQuery.trim()) return sections;
@@ -1886,7 +1898,12 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
   // OA-GAP-Q6: the live transcript follows the current leaf (active branch),
   // so a tree navigate/fork visibly rewinds the conversation; abandoned
   // branches remain in the JSONL/tree but leave the live transcript.
-  const messages = manager.activeBranch().filter((entry) => entry.type === "message");
+  const activeBranch = manager.activeBranch();
+  const messages = activeBranch.filter((entry) => entry.type === "message");
+  // Latest compaction summary on the live branch: TaskPanel cross-checks its
+  // `## Progress` block against the durable task store.
+  const latestCompaction = [...activeBranch].reverse().find((entry) => entry.type === "compaction");
+  const compactionSummary = latestCompaction?.type === "compaction" ? latestCompaction.summary : undefined;
 
   // Real corpus for global search: SessionStore snapshots (titles + JSONL message
   // text) plus the live transcript of the active session. Nothing is invented;
@@ -2359,12 +2376,14 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
                       className="oa-text-btn"
                       data-testid={`message-copy-${entry.id}`}
                       onClick={() => {
-                        void navigator.clipboard?.writeText(text);
-                        setCopiedId(entry.id);
-                        window.setTimeout(() => setCopiedId((current) => (current === entry.id ? null : current)), 1600);
+                        const id = entry.id;
+                        void copyText(text).then((ok) => {
+                          setCopyFeedback({ id, ok });
+                          window.setTimeout(() => setCopyFeedback((current) => (current?.id === id ? null : current)), 1600);
+                        });
                       }}
                     >
-                      {copiedId === entry.id ? "✓ 已复制" : "复制"}
+                      {copyFeedback?.id === entry.id ? (copyFeedback.ok ? "✓ 已复制" : "复制失败") : "复制"}
                     </button>
                     <span>{new Date(entry.timestamp).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })}</span>
                   </div>
@@ -2797,7 +2816,11 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
             />
           </section>
           <section className="oa-panel-section" aria-label="任务账本">
-            <TaskPanel store={taskStore} />
+            <TaskPanel
+              store={taskStore}
+              readOnly={taskStore.isReadOnly}
+              summary={compactionSummary}
+            />
           </section>
           <section className="oa-panel-section" aria-label="审批">
             <div className="oa-toolbar">

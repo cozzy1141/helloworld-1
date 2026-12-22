@@ -1,0 +1,14 @@
+branch: fix/oa-verify48-20261222
+remote (via insteadOf broker): https://code.stickland.top/v1/cred/v1/git/git/github/stickland1101/one-agent.git
+
+checkpoint:            15d84cd130a11728ecc34169be6894aa0f53c5e9
+settlement (report):   bbd79df50162de000f7a60b2cd578ae0fef3109c
+self-check docs:       e1836953c533d83e1ae3830edf16d149387cd6e3
+
+$ git ls-remote --heads origin fix/oa-verify48-20261222
+e1836953c533d83e1ae3830edf16d149387cd6e3	refs/heads/fix/oa-verify48-20261222
+
+Note: committing this file advances the branch by one docs commit, so the
+remote tip after this push is one commit newer than the verified head above.
+The ref was verified with ls-remote before and after each push; no history
+was rewritten.

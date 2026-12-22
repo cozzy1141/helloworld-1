@@ -1,0 +1,65 @@
+[
+  {
+    "id": "A0",
+    "name": "real Worker + rebuilt bundle boot",
+    "status": "PASS",
+    "detail": {
+      "http": 200,
+      "title": "one-agent",
+      "bootGone": true,
+      "entry": "/assets/wave3-app-peCENNad.js"
+    }
+  },
+  {
+    "id": "T1",
+    "name": "seeded localStorage task renders in TaskPanel",
+    "status": "PASS",
+    "detail": {
+      "panel": "任务账本0/1 已完成 · 0% · 1 进行中Done 0 / store 0In Progress 0 / store 1Blocked 0 / store 0[~]浏览器持久化任务task-browser-seedacceptance 0/1survives reload in real browser"
+    }
+  },
+  {
+    "id": "T2",
+    "name": "task survives a real browser reload from localStorage",
+    "status": "PASS",
+    "detail": {
+      "panel": "任务账本0/1 已完成 · 0% · 1 进行中Done 0 / store 0In Progress 0 / store 1Blocked 0 / store 0[~]浏览器持久化任务task-browser-seedacceptance 0/1survives reload in real browser"
+    }
+  },
+  {
+    "id": "T3",
+    "name": "updated localStorage status is reflected after reload",
+    "status": "PASS",
+    "detail": {
+      "panel": "任务账本1/1 已完成 · 100%Done 0 / store 1In Progress 0 / store 0Blocked 0 / store 0[x]浏览器持久化任务task-browser-seedacceptance 1/1survives reload in real browser"
+    }
+  },
+  {
+    "id": "T4",
+    "name": "second tab is read-only and TaskPanel shows the lease banner",
+    "status": "PASS",
+    "detail": {
+      "panel": "任务账本1/1 已完成 · 100%只读：另一标签页占用写锁。Done 0 / store 1In Progress 0 / store 0Blocked 0 / store 0[x]浏览器持久化任务task-browser-seedacceptance 1/1survives reload in real browser",
+      "secondBanner": 1,
+      "hasLocks": true,
+      "hasOpfs": true
+    }
+  },
+  {
+    "id": "T5",
+    "name": "first tab keeps the writer lease",
+    "status": "PASS",
+    "detail": {
+      "firstTabBanner": 0
+    }
+  },
+  {
+    "id": "E1",
+    "name": "console/page errors on desktop key path",
+    "status": "PASS",
+    "detail": {
+      "page1": [],
+      "page2": []
+    }
+  }
+]
