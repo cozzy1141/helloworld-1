@@ -172,3 +172,13 @@ exit-schedule 只删受管目标、保留无关文件/日志、与 apply 冲突�
 代码、测试、真实隔离 smoke 证据均已落盘；仅允许推送分支
 `fix/disk-retention-apply-r2-20261223`，不推 `main`/`beta`。推送并 `ls-remote` 自检后追加
 marker；合入前 settlement 保持 **pending merge**。
+
+## 9. Push / ls-remote 自检与 Marker
+
+- 首次分支推送：`git push -u origin fix/disk-retention-apply-r2-20261223` 成功（仅该分支；
+  `main`/`beta` 未推送）。
+- 自检命令：`git ls-remote origin refs/heads/fix/disk-retention-apply-r2-20261223`
+  → `43d012c2c7e4a666242b870e5f5684810910a199`，与本地 HEAD 一致后才写本 marker。
+- Settlement 保持 **pending merge**（待合入 `main`；不在本分支合并/推送 main/beta）。
+
+`DISK-RETENTION-APPLY-R2-DONE`
