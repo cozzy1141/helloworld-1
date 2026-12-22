@@ -11,6 +11,11 @@ func TestRestrictedRefAllowHits(t *testing.T) {
 		want    []string
 	}{
 		{"refs/heads/investigate/*", []string{"refs/heads/investigate/"}},
+		{"refs/heads/investigate/lane-1", []string{"refs/heads/investigate/"}},
+		{"refs/heads/report/2026-12-22/x", []string{"refs/heads/report/"}},
+		{"refs/heads/inv*/x", []string{"refs/heads/investigate/"}},
+		{"refs/heads/*/x", []string{"refs/heads/investigate/", "refs/heads/report/", "refs/heads/audit/", "refs/heads/probe/"}},
+		{"refs/heads/invest", nil},
 		{"refs/heads/report/*", []string{"refs/heads/report/"}},
 		{"refs/heads/audit/*", []string{"refs/heads/audit/"}},
 		{"refs/heads/probe/*", []string{"refs/heads/probe/"}},

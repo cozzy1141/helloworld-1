@@ -171,12 +171,23 @@ func docsFileContent(repo, head, p string) ([]byte, error) {
 	return gitOut(repo, "cat-file", "blob", head+":"+p)
 }
 
-func docsBranchAge(repo, mergeBase string) (time.Duration, error) {
-	raw, err := gitOut(repo, "show", "-s", "--format=%ct", mergeBase)
+// docsBranchAge is the age of the lane's own work, not the age of the base:
+// it starts at the oldest commit unique to mergeBase..head. A branch with no
+// unique commits is zero seconds old.
+func docsBranchAge(repo, mergeBase, head string) (time.Duration, error) {
+	raw, err := gitOut(repo, "rev-list", "--reverse", mergeBase+".."+head)
 	if err != nil {
 		return 0, err
 	}
-	sec, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+	fields := strings.Fields(string(raw))
+	if len(fields) == 0 {
+		return 0, nil
+	}
+	tsRaw, err := gitOut(repo, "show", "-s", "--format=%ct", fields[0])
+	if err != nil {
+		return 0, err
+	}
+	sec, err := strconv.ParseInt(strings.TrimSpace(string(tsRaw)), 10, 64)
 	if err != nil {
 		return 0, err
 	}
@@ -232,7 +243,7 @@ func runDocsGate(args []string) (trunkdocs.Decision, int, error) {
 		}
 		files[ch.Path] = content
 	}
-	age, err := docsBranchAge(repo, mb)
+	age, err := docsBranchAge(repo, mb, *head)
 	if err != nil {
 		return trunkdocs.Decision{}, 2, err
 	}

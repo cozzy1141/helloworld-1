@@ -58,12 +58,33 @@ func RefRestrictModeFromEnv() RefRestrictMode {
 }
 
 // restrictedRefAllowHitsForPattern reports which retired namespaces a
-// ref_allow pattern can match. A probe ref is used so broad patterns such as
-// refs/heads/* are caught as well as exact prefixes.
+// ref_allow pattern can match. Probe refs catch broad globs such as
+// refs/heads/*; the literal-prefix fallback catches specific refs such as
+// refs/heads/investigate/lane-1 that no single probe would hit. The fallback is
+// deliberately conservative: a false positive only warns/blocks a grant,
+// while a false negative would mint a capability for a retired namespace.
 func restrictedRefAllowHitsForPattern(pattern string) []string {
+	p := strings.TrimSpace(pattern)
 	var out []string
 	for _, ns := range restrictedRefAllowNamespaces {
-		if matchRef(pattern, ns+"lane") || matchRef(pattern, strings.TrimSuffix(ns, "/")) {
+		if matchRef(p, ns+"lane") || matchRef(p, strings.TrimSuffix(ns, "/")) {
+			out = append(out, ns)
+			continue
+		}
+		lit := p
+		if i := strings.IndexAny(lit, "*?"); i >= 0 {
+			lit = lit[:i]
+		}
+		if lit == p {
+			// No wildcard: only an exact ref at or below the namespace reaches it.
+			if strings.HasPrefix(p, ns) {
+				out = append(out, ns)
+			}
+			continue
+		}
+		// A wildcard can absorb the rest of the namespace when the literal
+		// prefix already overlaps it (either direction).
+		if strings.HasPrefix(ns, lit) || strings.HasPrefix(lit, ns) {
 			out = append(out, ns)
 		}
 	}
