@@ -63,6 +63,7 @@ import logging_setup
 import relay_policy
 import rotation as rot
 import scheduler as sch
+import supply_watermark as sw
 import survival_tiers
 
 logger = logging_setup.get_logger("rotation")
@@ -1762,6 +1763,12 @@ class RotationController:
         #: 已按租约永久报过的终态告警：key ``kind:lease_id`` → {at,status,message}
         #: （持久化）。同一 lost/failed 租约即使 900s 限频窗口已过也只报一次。
         self._terminal_alerts: dict[str, dict[str, Any]] = {}
+        #: 供给水位样本/告警（持久化到 rotation.json）：台数口径是 relay 实际
+        #: 接受的 agent 行；缺失/过期是未知，不是 0。见 supply_watermark.py。
+        self._watermark_state = sw.WatermarkState()
+        self._watermark_policy = sw.SupplyPolicy(
+            relay_max_age_s=float(RELAY_STATUS_MAX_AGE_S)
+        )
         #: 已消费的执行端死亡事件文件游标（offset + inode，持久化）。
         self._events_offset = 0
         self._events_inode: int | None = None
@@ -1982,6 +1989,9 @@ class RotationController:
                 for k, v in terminal.items()
                 if isinstance(k, str) and isinstance(v, dict)
             }
+        self._watermark_state = sw.WatermarkState.from_dict(
+            doc.get("supply_watermark")
+        )
         events = doc.get("executor_events") or {}
         if isinstance(events, dict):
             offset = events.get("offset")
@@ -3751,6 +3761,42 @@ class RotationController:
         self._extra_proxy_upstreams = extra
         return evidence
 
+    def _observe_supply_watermark(self, now: float) -> None:
+        """采样 relay_agents 水位并只在告警边沿记 alert。
+
+        口径是 relay 实际接受的 agent 行：缺字段/缺池/过期都是未知，不是
+        0（见 supply_watermark.py）。本方法不改租约调度决策。
+        """
+        doc = _read_json(self.relay_status_path)
+        groups = doc.get("groups") if isinstance(doc, dict) else None
+        updated = doc.get("updated") if isinstance(doc, dict) else None
+        sample = sw.sample_watermark(
+            groups,
+            now=now,
+            updated=updated,
+            policy=self._watermark_policy,
+        )
+        try:
+            transitions = self._watermark_state.observe(
+                sample, policy=self._watermark_policy
+            )
+        except Exception as exc:  # noqa: BLE001 — 水位坏数据不能拖垮 tick
+            self._record_alert(
+                "supply_watermark_failed",
+                f"供给水位采样失败：{type(exc).__name__}: {exc}",
+            )
+            return
+        for alert in transitions:
+            opened = alert.state == sw.ALERT_OPEN
+            self._record_alert(
+                "supply_watermark",
+                f"供给水位{'告警' if opened else '恢复'} "
+                f"{alert.marker}: {alert.summary}",
+                pool=alert.object,
+                rule=alert.rule,
+                state=alert.state,
+            )
+
     def _backend_executor_verdict(
         self,
         name: str,
@@ -4592,6 +4638,10 @@ class RotationController:
         leases = self._lease_views(rows)
         # relay 证据每 tick 读一次；target 判活、upstream 补名、可达性共用。
         self._load_target_evidence(now, leases)
+        # 同一份 relay-status 再采一次供给水位：relay_agents 主口径 + 变薄告警。
+        # 只观测/告警，不改变本 tick 的租约调度决策（补台闭环在
+        # supply_watermark.replenish_from_watermark 里单独验证）。
+        self._observe_supply_watermark(now)
         # 死亡事件先消费：把对应租约的探活失败数抬到“再失败就 lost”，
         # 本轮 plan 就能看到即将失联的 active。
         self._consume_executor_events(now)
@@ -4762,6 +4812,12 @@ class RotationController:
         if not list_failed:
             # 软预算预警复用 alerts：跨阈值只发一次，不阻断分配。
             plan.actions += self._check_budget_warnings(now, accounts)
+        if self._watermark_state.latest is not None:
+            # 巡检从 last_plan.pool_state 就能看到水位，不用再翻整份状态。
+            plan.pool_state["supply_watermark"] = {
+                **self._watermark_state.latest.as_dict(),
+                "open_alerts": sorted(self._watermark_state.open_alerts),
+            }
         self._last_plan = {
             "reason": plan.reason,
             "actions": [type(a).__name__ for a in plan.actions],
@@ -5839,6 +5895,7 @@ class RotationController:
             "terminal_alerts": {
                 k: dict(v) for k, v in sorted(self._terminal_alerts.items())
             },
+            "supply_watermark": self._watermark_state.to_dict(),
             "executor_events": {
                 "path": str(self.executor_events_path()),
                 "offset": self._events_offset,
