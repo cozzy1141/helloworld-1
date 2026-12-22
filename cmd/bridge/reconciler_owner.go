@@ -77,6 +77,17 @@ type reconcilerOwnerFlags struct {
 	maxAge          time.Duration
 	materialize     bool
 	materializePipe bool
+
+	scheduleMode         string
+	scheduleProject      string
+	scheduleReadyMin     int
+	scheduleLease        time.Duration
+	scheduleBackoff      time.Duration
+	scheduleBackoffMax   time.Duration
+	scheduleBatch        int
+	scheduleShadowLedger string
+	scheduleAdopt        bool
+	scheduleKill         bool
 }
 
 func newReconcilerOwnerFlags(name string) (*flag.FlagSet, *reconcilerOwnerFlags) {
@@ -102,6 +113,18 @@ func newReconcilerOwnerFlags(name string) (*flag.FlagSet, *reconcilerOwnerFlags)
 	// train_changes/pipeline_events. BRIDGE_OWNER_PIPELINE=0 is the explicit
 	// escape hatch.
 	fs.BoolVar(&f.materializePipe, "materialize-pipeline", envBool("BRIDGE_OWNER_PIPELINE", true), "materialize changes/trains/train_changes/pipeline_events real rows (env BRIDGE_OWNER_PIPELINE)")
+	// lane_queue scheduling is default-off: off -> shadow -> single -> full.
+	// The kill switch forces off regardless of the mode flag.
+	fs.StringVar(&f.scheduleMode, "schedule-mode", envString("BRIDGE_OWNER_SCHEDULE", "off"), "lane_queue schedule stage: off|shadow|single|full (env BRIDGE_OWNER_SCHEDULE)")
+	fs.StringVar(&f.scheduleProject, "schedule-project", strings.TrimSpace(os.Getenv("BRIDGE_OWNER_SCHEDULE_PROJECT")), "single stage: project name (env BRIDGE_OWNER_SCHEDULE_PROJECT)")
+	fs.IntVar(&f.scheduleReadyMin, "schedule-ready-min", int(envInt64("BRIDGE_OWNER_SCHEDULE_READY_MIN", 6)), "cutover gate: minimum ready tickets (env BRIDGE_OWNER_SCHEDULE_READY_MIN)")
+	fs.DurationVar(&f.scheduleLease, "schedule-lease", envDuration("BRIDGE_OWNER_SCHEDULE_LEASE", lanequeue.DefaultGrantLease), "claim lease TTL")
+	fs.DurationVar(&f.scheduleBackoff, "schedule-backoff", envDuration("BRIDGE_OWNER_SCHEDULE_BACKOFF", lanequeue.DefaultRetryBackoff), "retry backoff base")
+	fs.DurationVar(&f.scheduleBackoffMax, "schedule-backoff-max", envDuration("BRIDGE_OWNER_SCHEDULE_BACKOFF_MAX", 5*time.Minute), "retry backoff cap")
+	fs.IntVar(&f.scheduleBatch, "schedule-batch", int(envInt64("BRIDGE_OWNER_SCHEDULE_BATCH", 0)), "max adopts/claims per tick (0=unlimited)")
+	fs.StringVar(&f.scheduleShadowLedger, "schedule-shadow-ledger", strings.TrimSpace(os.Getenv("BRIDGE_OWNER_SCHEDULE_SHADOW_LEDGER")), "shadow would-* JSONL path (default beside bridge.db)")
+	fs.BoolVar(&f.scheduleAdopt, "schedule-adopt-mirrors", envBool("BRIDGE_OWNER_SCHEDULE_ADOPT", true), "promote eligible legacy_mirror queued rows to native authority")
+	fs.BoolVar(&f.scheduleKill, "schedule-kill", envBool("BRIDGE_OWNER_SCHEDULE_KILL", false), "kill switch: force schedule off")
 	return fs, f
 }
 
@@ -119,6 +142,16 @@ type ownerTickSummary struct {
 	Desired        int    `json:"desired"`
 	Clamped        int    `json:"clamped"`
 	Errors         int    `json:"errors"`
+
+	ScheduleMode     string `json:"schedule_mode,omitempty"`
+	ScheduleReady    int    `json:"schedule_ready,omitempty"`
+	ScheduleCutover  bool   `json:"schedule_cutover,omitempty"`
+	ScheduleAdopted  int    `json:"schedule_adopted,omitempty"`
+	ScheduleClaimed  int    `json:"schedule_claimed,omitempty"`
+	ScheduleReclaim  int    `json:"schedule_reclaimed,omitempty"`
+	ScheduleDispatch int    `json:"schedule_dispatched,omitempty"`
+	ScheduleComplete int    `json:"schedule_completed,omitempty"`
+	ScheduleFailed   int    `json:"schedule_failed,omitempty"`
 }
 
 func reconcilerOwnerServe(args []string) {
@@ -149,8 +182,9 @@ func reconcilerOwnerServe(args []string) {
 		if f.jsonOut {
 			writeJSON(os.Stdout, sum)
 		} else {
-			fmt.Printf("reconciler-owner shadow tick: db=%s lanes=%d lane_events=%d changes=%d trains=%d train_changes=%d pipeline_events=%d tick=%s desired=%d clamped=%d errors=%d mode=shadow\n",
-				sum.DB, sum.Lanes, sum.LaneEvents, sum.Changes, sum.Trains, sum.TrainChanges, sum.PipelineEvents, sum.TickID, sum.Desired, sum.Clamped, sum.Errors)
+			fmt.Printf("reconciler-owner shadow tick: db=%s lanes=%d lane_events=%d changes=%d trains=%d train_changes=%d pipeline_events=%d tick=%s desired=%d clamped=%d errors=%d mode=shadow schedule=%s ready=%d cutover=%t adopted=%d claimed=%d reclaimed=%d dispatched=%d completed=%d failed=%d\n",
+				sum.DB, sum.Lanes, sum.LaneEvents, sum.Changes, sum.Trains, sum.TrainChanges, sum.PipelineEvents, sum.TickID, sum.Desired, sum.Clamped, sum.Errors,
+				sum.ScheduleMode, sum.ScheduleReady, sum.ScheduleCutover, sum.ScheduleAdopted, sum.ScheduleClaimed, sum.ScheduleReclaim, sum.ScheduleDispatch, sum.ScheduleComplete, sum.ScheduleFailed)
 		}
 		return nil
 	}
@@ -225,6 +259,17 @@ func runReconcilerOwnerTick(ctx context.Context, f reconcilerOwnerFlags) (ownerT
 	}
 	sum.Lanes = len(reconcile.Rows)
 	sum.Errors = len(reconcile.Errors)
+	if reconcile.Schedule != nil {
+		sum.ScheduleMode = reconcile.Schedule.Mode
+		sum.ScheduleReady = reconcile.Schedule.Ready
+		sum.ScheduleCutover = reconcile.Schedule.CutoverReady
+		sum.ScheduleAdopted = reconcile.Schedule.Adopted
+		sum.ScheduleClaimed = reconcile.Schedule.Claimed
+		sum.ScheduleReclaim = reconcile.Schedule.Reclaimed + reconcile.Schedule.ReclaimFailed
+		sum.ScheduleDispatch = reconcile.Schedule.Dispatched
+		sum.ScheduleComplete = reconcile.Schedule.Completed
+		sum.ScheduleFailed = reconcile.Schedule.Failed
+	}
 
 	db, err := bridgedb.Open(ctx, bridgedb.Options{
 		Path: f.db, Role: "reconciler-owner", WriterLockTimeout: 5 * time.Second,
@@ -259,13 +304,29 @@ func runOwnerReconcile(ctx context.Context, f reconcilerOwnerFlags) (lanelledger
 		return lanelledger.LaneReconcileResult{}, fmt.Errorf("open %s: %w", f.db, err)
 	}
 	defer l.Close()
-	res, err := l.ReconcileLanes(ctx, lanelledger.ReconcileOptions{
+	opts := lanelledger.ReconcileOptions{
 		TranscriptRoot: f.transcriptRoot, InboxRoot: f.inboxRoot,
 		LegacyQueueDB: f.legacyDB, DispatchLedger: f.dispatchLedger,
 		TasksPath: f.tasks, CodegDB: f.codegDB,
 		MaterializeQueueBindings: f.materialize,
 		MaterializePipeline:      f.materializePipe,
-	})
+	}
+	if mode, merr := lanelledger.NormalizeScheduleMode(f.scheduleMode); merr == nil && mode != lanelledger.ScheduleOff {
+		shadowLedger := f.scheduleShadowLedger
+		if shadowLedger == "" && mode == lanelledger.ScheduleShadow {
+			shadowLedger = filepath.Join(filepath.Dir(f.db), "lane-schedule-shadow.jsonl")
+		}
+		opts.Schedule = &lanelledger.ScheduleOptions{
+			Mode: f.scheduleMode, Project: f.scheduleProject,
+			ReadyMin: f.scheduleReadyMin, LeaseTTL: f.scheduleLease,
+			BackoffBase: f.scheduleBackoff, BackoffMax: f.scheduleBackoffMax,
+			Batch: f.scheduleBatch, ShadowLedger: shadowLedger,
+			AdoptMirrors: f.scheduleAdopt, KillSwitch: f.scheduleKill,
+		}
+	} else if merr != nil {
+		return lanelledger.LaneReconcileResult{}, merr
+	}
+	res, err := l.ReconcileLanes(ctx, opts)
 	if err != nil {
 		return res, fmt.Errorf("reconcile lanes: %w", err)
 	}

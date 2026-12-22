@@ -912,6 +912,13 @@ const branchEventsSchemaVersion = 16
 // this integer) remains the immutable identity.
 const trunkQueueGateSchemaVersion = 17
 
+// docsChannelSchemaVersion is the compatibility high-water for the timestamp
+// migration 20261222065500_docs_channel (docs_numbers/docs_index_state).
+// Merged after beta's train_changes (15), branch_events (16) and
+// trunk_queue_gate (17), so it takes the next free compatibility high-water
+// (18). The timestamp migration id remains the immutable identity.
+const docsChannelSchemaVersion = 18
+
 // executorHeartbeatSchemaVersion adds the executor heartbeat state table.
 // Renumbered from V9 to V11 during the merge-fi batch: V9 is the supply
 // watermark ledger and V10 is scheduler phase-0 telemetry.

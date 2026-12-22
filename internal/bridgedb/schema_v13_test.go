@@ -27,8 +27,11 @@ func TestSchemaV13FreshAndV12Upgrade(t *testing.T) {
 	if branchEventsSchemaVersion != 16 || trunkQueueGateSchemaVersion != 17 {
 		t.Fatalf("branchEventsSchemaVersion=%d trunkQueueGateSchemaVersion=%d want 16/17", branchEventsSchemaVersion, trunkQueueGateSchemaVersion)
 	}
-	if CurrentSchemaVersion != trunkQueueGateSchemaVersion {
-		t.Fatalf("CurrentSchemaVersion=%d trunkQueueGateSchemaVersion=%d want %d", CurrentSchemaVersion, trunkQueueGateSchemaVersion, trunkQueueGateSchemaVersion)
+	if docsChannelSchemaVersion != 18 {
+		t.Fatalf("docsChannelSchemaVersion=%d want 18", docsChannelSchemaVersion)
+	}
+	if CurrentSchemaVersion != docsChannelSchemaVersion {
+		t.Fatalf("CurrentSchemaVersion=%d docsChannelSchemaVersion=%d want %d", CurrentSchemaVersion, docsChannelSchemaVersion, docsChannelSchemaVersion)
 	}
 	seen := map[int]bool{}
 	for _, m := range migrations {

@@ -99,6 +99,18 @@ var requiredSchemaTables = []schemaTableRequirement{
 		Name:        "branch_refs",
 		Columns:     []string{"repo", "ref", "head_sha", "tree_sha", "tested_tree_hash", "locked_train_id", "lock_acquired_at_ms", "created_at_ms", "updated_at_ms", "metadata_json"},
 	},
+	{
+		Version:     docsChannelSchemaVersion,
+		MigrationID: "20261222065500_docs_channel",
+		Name:        "docs_numbers",
+		Columns:     []string{"kind", "number", "doc_path", "reserved_at_ms"},
+	},
+	{
+		Version:     docsChannelSchemaVersion,
+		MigrationID: "20261222065500_docs_channel",
+		Name:        "docs_index_state",
+		Columns:     []string{"index_path", "content_sha256", "doc_count", "generated_at_ms", "lag_ms"},
+	},
 }
 
 var requiredSchemaIndexes = []schemaIndexRequirement{
@@ -131,6 +143,8 @@ var requiredSchemaIndexes = []schemaIndexRequirement{
 	{Version: trunkQueueGateSchemaVersion, MigrationID: "20261222000000_trunk_queue_gate", Name: "idx_gate_runs_verdict"},
 	{Version: trunkQueueGateSchemaVersion, MigrationID: "20261222000000_trunk_queue_gate", Name: "idx_branch_refs_lock"},
 	{Version: trunkQueueGateSchemaVersion, MigrationID: "20261222000000_trunk_queue_gate", Name: "idx_branch_refs_repo_updated"},
+	{Version: docsChannelSchemaVersion, MigrationID: "20261222065500_docs_channel", Name: "idx_docs_numbers_path"},
+	{Version: docsChannelSchemaVersion, MigrationID: "20261222065500_docs_channel", Name: "idx_docs_index_state_generated"},
 }
 
 type schemaQueryer interface {

@@ -74,7 +74,18 @@ func (c *Collector) unifiedEnabled(domain string) bool {
 	if strings.TrimSpace(c.cfg.BridgeDBSocket) != "" && !c.cfg.LegacySQLiteReads {
 		return false
 	}
-	return bridgedb.ReadEnabledFor(os.Getenv(bridgedb.ReadEnv), domain)
+	list := strings.TrimSpace(os.Getenv(bridgedb.ReadEnv))
+	if list != "" {
+		return bridgedb.ReadEnabledFor(list, domain)
+	}
+	// The four dash collection domains require either the existing explicit
+	// BRIDGE_DB_READ allowlist or the new approved cutover switch. Never let a
+	// bare -bridge-db path silently flip the read side; lane_queue keeps its
+	// historical path-only behavior.
+	if isDashDBReadDomain(domain) {
+		return c.dashDBReadCutoverEnabled()
+	}
+	return bridgedb.ReadEnabledFor(list, domain)
 }
 
 func (c *Collector) loadUnifiedDashSources(ctx context.Context) *unifiedDashSources {

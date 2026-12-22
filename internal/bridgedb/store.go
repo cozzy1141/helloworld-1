@@ -38,7 +38,7 @@ const (
 	sqliteBusyTimeoutMS = 5000
 	sqliteReadBusyTOMS  = 2000
 	// CurrentSchemaVersion is the largest migration this binary understands.
-	CurrentSchemaVersion = trunkQueueGateSchemaVersion
+	CurrentSchemaVersion = docsChannelSchemaVersion
 
 	defaultLaneTTL       = 45 * time.Minute
 	defaultGrantLease    = 2 * time.Minute
@@ -1019,6 +1019,13 @@ func (s *Store) EnqueueLane(ctx context.Context, in LaneEnqueueInput) (ticket La
 
 // ClaimLane atomically grants the highest-priority claimable queued ticket.
 func (s *Store) ClaimLane(ctx context.Context, ownerInstanceID string, leaseTTL time.Duration) (LaneTicket, error) {
+	return s.ClaimLaneIn(ctx, ownerInstanceID, leaseTTL, nil)
+}
+
+// ClaimLaneIn is ClaimLane restricted to working directories. The single
+// project rollout stage passes that project's directories; an empty list
+// means the full queue.
+func (s *Store) ClaimLaneIn(ctx context.Context, ownerInstanceID string, leaseTTL time.Duration, workingDirs []string) (LaneTicket, error) {
 	if s.degraded != "" {
 		return LaneTicket{}, fmt.Errorf("bridgedb: degraded: %s", s.degraded)
 	}
@@ -1034,11 +1041,13 @@ func (s *Store) ClaimLane(ctx context.Context, ownerInstanceID string, leaseTTL 
 	}
 	defer tx.Rollback()
 	now := s.nowMS()
-	t, err := scanLaneTicket(tx.QueryRowContext(ctx,
-		`SELECT `+laneTicketCols+` FROM lane_queue
+	where, wargs := workdirFilter("working_dir", workingDirs)
+	q := `SELECT ` + laneTicketCols + ` FROM lane_queue
 		 WHERE authority=? AND state='queued' AND epoch<9223372036854775807
-		 AND (not_before_at=0 OR not_before_at<=?) AND (expires_at=0 OR expires_at>?)
-		 ORDER BY priority DESC, enqueued_at ASC, ticket_id ASC LIMIT 1`, LaneAuthorityNative, now, now))
+		 AND (not_before_at=0 OR not_before_at<=?) AND (expires_at=0 OR expires_at>?)` + where + `
+		 ORDER BY priority DESC, enqueued_at ASC, ticket_id ASC LIMIT 1`
+	args := append([]any{LaneAuthorityNative, now, now}, wargs...)
+	t, err := scanLaneTicket(tx.QueryRowContext(ctx, q, args...))
 	if errors.Is(err, ErrNotFound) {
 		return LaneTicket{}, ErrNoTicket
 	}
@@ -1183,43 +1192,7 @@ func (s *Store) CompleteLane(ctx context.Context, ticketID, claimToken, state, l
 // CompleteLaneFenced completes/fails a ticket only if epoch still matches the
 // ticket's current fencing epoch.
 func (s *Store) CompleteLaneFenced(ctx context.Context, ticketID, claimToken string, epoch int64, state, lastError string) error {
-	if s.degraded != "" {
-		return fmt.Errorf("bridgedb: degraded: %s", s.degraded)
-	}
-	if state != "completed" && state != "failed" && state != "cancelled" {
-		return fmt.Errorf("%w: terminal state %q", ErrInvalid, state)
-	}
-	if len(lastError) > 2048 {
-		return fmt.Errorf("%w: last_error too long", ErrInvalid)
-	}
-	now := s.nowMS()
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("bridgedb: begin complete lane ticket: %w", err)
-	}
-	defer tx.Rollback()
-	current, err := nativeLaneEpochTx(ctx, tx, ticketID)
-	if err != nil {
-		return err
-	}
-	if err := ValidateAttemptEpoch(current, epoch); err != nil {
-		return err
-	}
-	res, err := tx.ExecContext(ctx,
-		`UPDATE lane_queue SET state=?, finished_at=?, last_error=?, updated_at=?
-		 WHERE ticket_id=? AND authority=? AND claim_token_hash=? AND state IN ('granted','dispatched') AND epoch=?`,
-		state, now, lastError, now, ticketID, LaneAuthorityNative, tokenHash(claimToken), epoch)
-	if err != nil {
-		return fmt.Errorf("bridgedb: complete lane ticket: %w", err)
-	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return ErrConflict
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("bridgedb: commit complete lane ticket: %w", err)
-	}
-	return nil
+	return s.completeLane(ctx, ticketID, claimToken, "", epoch, state, lastError)
 }
 
 // LeaseRequest is a demand for a lease in lease_queue, before a concrete lease

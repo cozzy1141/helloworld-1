@@ -212,6 +212,10 @@ func (s *Server) AdminHandler() http.Handler {
 		// Trusted local-only deletion: admin unix socket only, no capability
 		// token is issued or accepted by this path.
 		mux.HandleFunc(deleteMergedPath, s.DeleteMerged.ServeHTTP)
+		// The propose shadow is read-only but still admin-socket only: it
+		// reads live upstream refs with the broker credential and must never
+		// be reachable from the data plane.
+		mux.HandleFunc(proposeDeletePath, s.DeleteMerged.ServeProposeHTTP)
 	}
 	if s.Promote != nil {
 		// Prepare-only trusted promote verifier: admin unix socket only, no

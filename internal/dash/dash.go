@@ -392,6 +392,10 @@ type Config struct {
 	LaneQueuePath string
 	// BridgeDBPath is the optional phase-1 (direct SQLite) compatibility path.
 	BridgeDBPath string
+	// DashDBReadEnable is the approved dash DB-read cutover flag (CLI flag
+	// default false; env BRIDGE_DASH_DB_READ_ENABLE; rollback wins via
+	// BRIDGE_DASH_DB_READ_DISABLED). Ignored before the shadow review date.
+	DashDBReadEnable bool
 	// ExecutorTelemetryDBPath enables best-effort persistence of executor
 	// memory telemetry into the unified DB. Empty preserves legacy behavior;
 	// JSON/health remains authoritative and write failures never break probes.

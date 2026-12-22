@@ -22,9 +22,28 @@ import (
 const EnvDeleteMerged = "BRIDGE_CRED_DELETE_MERGED"
 
 const (
-	deleteMergedPath    = "/v1/delete-merged"
+	deleteMergedPath = "/v1/delete-merged"
+	// proposeDeletePath is the read-only shadow of deleteMergedPath: it runs
+	// the same gates and ancestry proof but never mutates an upstream ref.
+	proposeDeletePath   = "/v1/delete-merged/propose"
 	OpDeleteMerged      = "delete-merged"
+	OpProposeDelete     = "propose-delete"
 	deleteMergedBackoff = 15 * time.Second
+)
+
+// deleteMergedGrade is the stable classification shared by the propose shadow
+// and the execute path. It is deliberately coarse: one grade per decision the
+// caller can act on, and "unknown" is never collapsed into a pass.
+type deleteMergedGrade string
+
+const (
+	deleteGradeEligible      deleteMergedGrade = "eligible"
+	deleteGradeAlreadyAbsent deleteMergedGrade = "already-absent"
+	deleteGradeStaleHead     deleteMergedGrade = "stale-head"
+	deleteGradeNotMerged     deleteMergedGrade = "not-merged"
+	deleteGradeProtected     deleteMergedGrade = "protected"
+	deleteGradeRefused       deleteMergedGrade = "refused"
+	deleteGradeUnknown       deleteMergedGrade = "unknown"
 )
 
 // deleteMergedRepoWhitelist is the v1 allowlist. The key is the canonical
@@ -111,6 +130,29 @@ type deleteMergedResponse struct {
 
 // deleteMergedAuditState is the sanitized scalar evidence carried in the
 // audit detail. Credential values and request headers are never part of it.
+// proposeDeleteResponse is the shadow verdict. Grade is the same
+// classification the execute path reaches; would_delete is true only for
+// grade=eligible, so a caller can never read "unknown" as a pass.
+type proposeDeleteResponse struct {
+	OK           bool    `json:"ok"`
+	Propose      bool    `json:"propose"`
+	Grade        string  `json:"grade"`
+	WouldDelete  bool    `json:"would_delete"`
+	Mode         string  `json:"mode,omitempty"`
+	Repo         string  `json:"repo,omitempty"`
+	Ref          string  `json:"ref,omitempty"`
+	Head         string  `json:"head,omitempty"`
+	ExpectedHead string  `json:"expected_head,omitempty"`
+	AncestorOf   string  `json:"ancestor_of,omitempty"`
+	MergeBase    string  `json:"merge_base,omitempty"`
+	Code         string  `json:"code,omitempty"`
+	Entry        string  `json:"entry,omitempty"`
+	Op           string  `json:"op,omitempty"`
+	Scope        string  `json:"scope,omitempty"`
+	Hint         string  `json:"hint,omitempty"`
+	RetryAfterS  float64 `json:"retry_after_s,omitempty"`
+}
+
 type deleteMergedAuditState struct {
 	entry      string
 	mode       string
@@ -126,6 +168,13 @@ type deleteMergedAuditState struct {
 	changeID   string
 	trainID    string
 	remoteAddr string
+	// grade is the coarse decision classification carried into the response
+	// and audit detail. propose/op/event keep the shadow row distinct from a
+	// real delete row.
+	grade   string
+	propose bool
+	op      string
+	event   string
 }
 
 func (d *DeleteMerged) auditEvent(decision string, code DenialCode, st deleteMergedAuditState) Event {
@@ -140,12 +189,15 @@ func (d *DeleteMerged) auditEvent(decision string, code DenialCode, st deleteMer
 	if st.trainID != "" {
 		detail += " train_id=" + st.trainID
 	}
+	if st.grade != "" {
+		detail += " grade=" + st.grade
+	}
 	return Event{
 		TS:       d.now().UTC().Format(time.RFC3339Nano),
 		Actor:    "admin",
-		Event:    "use.delete-merged",
+		Event:    nonEmpty(st.event, "use.delete-merged"),
 		Entry:    st.entry,
-		Op:       OpDeleteMerged,
+		Op:       nonEmpty(st.op, OpDeleteMerged),
 		Scope:    st.ref,
 		Repo:     st.repo,
 		Ref:      st.ref,
@@ -195,7 +247,7 @@ func trustedDeleteMergedCaller(remoteAddr string) bool {
 
 func (d *DeleteMerged) deny(w http.ResponseWriter, r *http.Request, st deleteMergedAuditState, dny *Denial, writeRow bool) {
 	if dny.Op == "" {
-		dny.Op = OpDeleteMerged
+		dny.Op = nonEmpty(st.op, OpDeleteMerged)
 	}
 	if dny.Entry == "" {
 		dny.Entry = st.entry
@@ -211,22 +263,70 @@ func (d *DeleteMerged) deny(w http.ResponseWriter, r *http.Request, st deleteMer
 			st.reason = string(dny.Code)
 		}
 		st.remoteAddr = ""
-		_ = d.audit.Write(d.auditEvent("deny", dny.Code, st))
+		decision := "deny"
+		if st.propose {
+			// A propose row is never mistaken for a real delete decision.
+			decision = "propose"
+		}
+		_ = d.audit.Write(d.auditEvent(decision, dny.Code, st))
+	}
+	if st.propose {
+		d.writeProposeDenial(w, st, dny)
+		return
 	}
 	writeDenial(w, statusFor(dny.Code), dny)
 }
 
+// writeProposeDenial returns the same denial coordinates as execute plus the
+// shadow grade. It never carries a credential or request header.
+func (d *DeleteMerged) writeProposeDenial(w http.ResponseWriter, st deleteMergedAuditState, dny *Denial) {
+	out := proposeDeleteResponse{
+		OK: false, Propose: true, Grade: st.grade, WouldDelete: false,
+		Mode: nonEmpty(st.mode, "auto"), Repo: st.repo, Ref: st.ref,
+		Head: st.head, ExpectedHead: st.expected,
+		Code: string(dny.Code), Entry: dny.Entry, Op: dny.Op, Scope: dny.Scope, Hint: dny.Hint,
+	}
+	if dny.RetryAfter > 0 {
+		ms := int64((dny.RetryAfter + time.Millisecond - time.Nanosecond) / time.Millisecond)
+		out.RetryAfterS = float64(ms) / 1000
+	}
+	writeJSON(w, statusFor(dny.Code), out)
+}
+
+// ServeHTTP is the execute endpoint. It keeps the historical path and
+// behaviour; ServeProposeHTTP is the same evaluation stopped before mutation.
 func (d *DeleteMerged) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	st := deleteMergedAuditState{actorVia: "admin-socket", remoteAddr: r.RemoteAddr}
+	d.serve(w, r, false)
+}
+
+// ServeProposeHTTP is the shadow endpoint: identical request schema, gates and
+// ancestry proof as ServeHTTP, then it returns the grade without deleting,
+// without advancing a ref and without recording the execute backoff.
+func (d *DeleteMerged) ServeProposeHTTP(w http.ResponseWriter, r *http.Request) {
+	d.serve(w, r, true)
+}
+
+func (d *DeleteMerged) serve(w http.ResponseWriter, r *http.Request, propose bool) {
+	st := deleteMergedAuditState{
+		actorVia: "admin-socket", remoteAddr: r.RemoteAddr, propose: propose,
+		grade: string(deleteGradeRefused),
+	}
+	label := "delete-merged"
+	if propose {
+		st.op, st.event = OpProposeDelete, "use.propose-delete"
+		label = "propose-delete"
+	} else {
+		st.op, st.event = OpDeleteMerged, "use.delete-merged"
+	}
 	if !trustedDeleteMergedCaller(r.RemoteAddr) {
 		d.deny(w, r, st, &Denial{Code: CodeScopeExceeded,
-			Hint: "delete-merged is only accepted on the broker admin socket or trusted localhost"}, true)
+			Hint: label + " is only accepted on the broker admin socket or trusted localhost"}, true)
 		return
 	}
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		d.deny(w, r, st, &Denial{Code: CodeMethodNotAllowed,
-			Hint: "delete-merged requires POST"}, true)
+			Hint: label + " requires POST"}, true)
 		return
 	}
 
@@ -235,12 +335,12 @@ func (d *DeleteMerged) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&req); err != nil {
 		d.deny(w, r, st, &Denial{Code: CodeBadRequest,
-			Hint: "delete-merged requires one small JSON object"}, true)
+			Hint: label + " requires one small JSON object"}, true)
 		return
 	}
 	if err := dec.Decode(&struct{}{}); err != io.EOF {
 		d.deny(w, r, st, &Denial{Code: CodeBadRequest,
-			Hint: "delete-merged accepts exactly one JSON object"}, true)
+			Hint: label + " accepts exactly one JSON object"}, true)
 		return
 	}
 
@@ -260,6 +360,7 @@ func (d *DeleteMerged) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !deleteMergedSwitchOn(d.getenv) {
+		st.reason = "switch-off"
 		d.deny(w, r, st, &Denial{Code: CodeDeleteDenied,
 			Hint: EnvDeleteMerged + " disables delete-merged; refusing before touching upstream"}, true)
 		return
@@ -346,6 +447,9 @@ func (d *DeleteMerged) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	st.ref = ref
+	if protectedDelete(ref) {
+		st.grade = string(deleteGradeProtected)
+	}
 	if protectedDelete(ref) || !deletableSourceRef(ref) {
 		d.deny(w, r, st, &Denial{Code: CodeDeleteDenied, Scope: ref,
 			Hint: "ref deletion is limited to merged fix/feat source branches; protected refs are never deletable"}, true)
@@ -368,11 +472,13 @@ func (d *DeleteMerged) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Reject a target while a prior transient upstream failure is still in
 	// its cooldown. Successful or permanent-deny paths never set this.
 	if dny := d.backoffDenial(repoRef, ref); dny != nil {
+		st.grade = string(deleteGradeUnknown)
 		d.deny(w, r, st, dny, true)
 		return
 	}
 
 	if d.git == nil || d.git.gitBin == "" {
+		st.grade = string(deleteGradeUnknown)
 		d.deny(w, r, st, &Denial{Code: CodeUpstreamError, Scope: ref,
 			Hint: "git binary unavailable"}, true)
 		return
@@ -381,6 +487,7 @@ func (d *DeleteMerged) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	mirror, err := os.MkdirTemp("", "cred-broker-delete-merged-*")
 	if err != nil {
+		st.grade = string(deleteGradeUnknown)
 		d.deny(w, r, st, &Denial{Code: CodeUpstreamError, Scope: ref,
 			Hint: "cannot create the verification mirror"}, true)
 		return
@@ -388,6 +495,7 @@ func (d *DeleteMerged) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer os.RemoveAll(mirror)
 
 	if _, err := d.git.runGitTimeout(ctx, ancestryLocalTimeout, mirror, nil, nil, "init", "--bare", "-q"); err != nil {
+		st.grade = string(deleteGradeUnknown)
 		d.deny(w, r, st, &Denial{Code: CodeUpstreamError, Scope: ref,
 			Hint: "cannot initialize the verification mirror"}, true)
 		return
@@ -395,6 +503,7 @@ func (d *DeleteMerged) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	upstream, env, dny := deleteMergedGitEnv(entry, repoRef)
 	if dny != nil {
+		st.grade = string(deleteGradeUnknown)
 		d.deny(w, r, st, dny, true)
 		return
 	}
@@ -403,7 +512,11 @@ func (d *DeleteMerged) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// that the caller's expected_head is still current.
 	heads, err := d.git.remoteHeadsDetailed(ctx, mirror, env, upstream)
 	if err != nil {
-		d.recordTransientFailure(repoRef, ref)
+		st.grade = string(deleteGradeUnknown)
+		// The shadow never records the cooldown; only execute does.
+		if !propose {
+			d.recordTransientFailure(repoRef, ref)
+		}
 		d.deny(w, r, st, &Denial{Code: CodeUpstreamError, Scope: ref,
 			Hint: "cannot read the upstream refs", RetryAfter: deleteMergedBackoff}, true)
 		return
@@ -416,9 +529,23 @@ func (d *DeleteMerged) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if tip == "" {
 		// Already absent is idempotent success: a retry of a completed delete
 		// must not turn into a failure or touch upstream again.
-		d.clearBackoff(repoRef, ref)
 		st.result = "already-absent"
 		st.ancestry = "not-needed"
+		st.grade = string(deleteGradeAlreadyAbsent)
+		if propose {
+			if err := d.audit.Write(d.auditEvent("propose", "", st)); err != nil {
+				d.deny(w, r, st, &Denial{Code: CodeAuditDown, Scope: ref,
+					Hint: "audit unavailable; refusing to report propose success"}, false)
+				return
+			}
+			writeJSON(w, http.StatusOK, proposeDeleteResponse{
+				OK: true, Propose: true, Grade: st.grade, WouldDelete: false,
+				Mode: nonEmpty(st.mode, "auto"), Repo: repoRef, Ref: ref,
+				ExpectedHead: expected,
+			})
+			return
+		}
+		d.clearBackoff(repoRef, ref)
 		ev := d.auditEvent("allow", "", st)
 		if err := d.audit.Write(ev); err != nil {
 			d.deny(w, r, st, &Denial{Code: CodeAuditDown, Scope: ref,
@@ -433,6 +560,7 @@ func (d *DeleteMerged) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	st.head = tip
 	if !strings.EqualFold(expected, tip) {
+		st.grade = string(deleteGradeStaleHead)
 		d.deny(w, r, st, &Denial{Code: CodeStaleBase, Scope: ref,
 			Hint: "upstream tip changed; refusing the delete (expected_head no longer matches)"}, true)
 		return
@@ -446,6 +574,7 @@ func (d *DeleteMerged) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		targets = append(targets, remoteHead{ref: "refs/heads/beta", oid: v})
 	}
 	if len(targets) == 0 {
+		st.grade = string(deleteGradeUnknown)
 		d.deny(w, r, st, &Denial{Code: CodeDeleteDenied, Scope: ref,
 			Hint: "neither main nor beta exists upstream; cannot prove the source branch is merged"}, true)
 		return
@@ -456,9 +585,11 @@ func (d *DeleteMerged) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case unknown:
 			// A fetch/graph read failure is an UNKNOWN ancestry proof.
+			st.grade = string(deleteGradeUnknown)
 			d.deny(w, r, st, &Denial{Code: CodeDeleteDenied, Scope: ref,
 				Hint: "source branch merge into main or beta cannot be verified; refusing the delete"}, true)
 		default:
+			st.grade = string(deleteGradeNotMerged)
 			st.ancestry = "not-ancestor-of-main-or-beta"
 			d.deny(w, r, st, &Denial{Code: CodeDeleteDenied, Scope: ref,
 				Hint: "source branch is not an ancestor of main or beta; refusing the delete"}, true)
@@ -466,6 +597,23 @@ func (d *DeleteMerged) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	st.ancestry = "ancestor-of-" + ancestorOf + ":base-" + mergeBase
+	st.grade = string(deleteGradeEligible)
+
+	if propose {
+		// Shadow stop: no audit allow, no backoff mutation, no push.
+		st.result = "eligible"
+		if err := d.audit.Write(d.auditEvent("propose", "", st)); err != nil {
+			d.deny(w, r, st, &Denial{Code: CodeAuditDown, Scope: ref,
+				Hint: "audit unavailable; refusing to report propose success"}, false)
+			return
+		}
+		writeJSON(w, http.StatusOK, proposeDeleteResponse{
+			OK: true, Propose: true, Grade: st.grade, WouldDelete: true,
+			Mode: nonEmpty(st.mode, "auto"), Repo: repoRef, Ref: ref, Head: tip,
+			ExpectedHead: expected, AncestorOf: ancestorOf, MergeBase: mergeBase,
+		})
+		return
+	}
 
 	// Fail closed if the allow row cannot be written before mutation.
 	st.result = "ok"

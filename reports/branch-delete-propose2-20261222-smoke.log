@@ -1,0 +1,83 @@
+# real-broker smoke 2026-12-22T09:29:05Z host=c86c260e6661
+# module: internal/credbroker propose endpoint; binary: cmd/cred-broker (real) via admin unix socket
+build cred-broker rc=0
+# fixture heads: merged=20e34e2277b22105e74554006532ac692e3b7252 unmerged=9a9da05e00ec335f7dbc5dbeb0dee60895c842fa beta=c868495dc24cde27f752c380853db0f2c9b323fd main=c51ebe0e1a8a630cae672a102da3c841713b6cf7
+### propose merged (expect grade=eligible would_delete=true)
+$ curl -sS --max-time 120 --unix-socket /tmp/lane-deletepropose2-20261222/admin.sock -X POST -H Content-Type: application/json http://localhost/v1/delete-merged/propose -d {"mode":"manual","repo":"stickland1101/bridge","branch":"fix/smoke-merged","expected_head":"20e34e2277b22105e74554006532ac692e3b7252"}
+{"ok":false,"propose":true,"grade":"unknown","would_delete":false,"mode":"manual","repo":"stickland1101/bridge.git","ref":"refs/heads/fix/smoke-merged","expected_head":"20e34e2277b22105e74554006532ac692e3b7252","code":"upstream-error","entry":"git/github","op":"propose-delete","scope":"refs/heads/fix/smoke-merged","hint":"cannot read the upstream refs","retry_after_s":15}
+rc=0
+
+merged tip after propose: 20e34e2277b22105e74554006532ac692e3b7252 (want 20e34e2277b22105e74554006532ac692e3b7252)
+
+### propose unmerged (expect grade=not-merged)
+$ curl -sS --max-time 120 --unix-socket /tmp/lane-deletepropose2-20261222/admin.sock -X POST -H Content-Type: application/json http://localhost/v1/delete-merged/propose -d {"mode":"manual","repo":"stickland1101/bridge","branch":"fix/smoke-unmerged","expected_head":"9a9da05e00ec335f7dbc5dbeb0dee60895c842fa"}
+{"ok":false,"propose":true,"grade":"not-merged","would_delete":false,"mode":"manual","repo":"stickland1101/bridge.git","ref":"refs/heads/fix/smoke-unmerged","head":"9a9da05e00ec335f7dbc5dbeb0dee60895c842fa","expected_head":"9a9da05e00ec335f7dbc5dbeb0dee60895c842fa","code":"delete-denied","entry":"git/github","op":"propose-delete","scope":"refs/heads/fix/smoke-unmerged","hint":"source branch is not an ancestor of main or beta; refusing the delete"}
+rc=0
+
+unmerged tip after propose: 9a9da05e00ec335f7dbc5dbeb0dee60895c842fa (want 9a9da05e00ec335f7dbc5dbeb0dee60895c842fa)
+
+### propose protected beta (expect grade=protected)
+$ curl -sS --max-time 120 --unix-socket /tmp/lane-deletepropose2-20261222/admin.sock -X POST -H Content-Type: application/json http://localhost/v1/delete-merged/propose -d {"mode":"manual","repo":"stickland1101/bridge","branch":"beta","expected_head":"c868495dc24cde27f752c380853db0f2c9b323fd"}
+{"ok":false,"propose":true,"grade":"protected","would_delete":false,"mode":"manual","repo":"stickland1101/bridge.git","ref":"refs/heads/beta","expected_head":"c868495dc24cde27f752c380853db0f2c9b323fd","code":"delete-denied","entry":"git/github","op":"propose-delete","scope":"refs/heads/beta","hint":"ref deletion is limited to merged fix/feat source branches; protected refs are never deletable"}
+rc=0
+
+beta tip after propose: c868495dc24cde27f752c380853db0f2c9b323fd (want c868495dc24cde27f752c380853db0f2c9b323fd)
+
+### execute merged (real delete; must match the eligible shadow)
+$ curl -sS --max-time 120 --unix-socket /tmp/lane-deletepropose2-20261222/admin.sock -X POST -H Content-Type: application/json http://localhost/v1/delete-merged -d {"mode":"manual","repo":"stickland1101/bridge","branch":"fix/smoke-merged","expected_head":"20e34e2277b22105e74554006532ac692e3b7252"}
+{"ok":true,"mode":"manual","repo":"stickland1101/bridge.git","ref":"refs/heads/fix/smoke-merged","deleted":true,"head":"20e34e2277b22105e74554006532ac692e3b7252","expected_head":"20e34e2277b22105e74554006532ac692e3b7252","ancestor_of":"beta","merge_base":"20e34e2277b22105e74554006532ac692e3b7252"}
+rc=0
+
+merged tip after execute: fatal: ambiguous argument 'refs/heads/fix/smoke-merged': unknown revision or path not in the working tree.
+Use '--' to separate paths from revisions, like this:
+'git <command> [<revision>...] -- [<file>...]'
+refs/heads/fix/smoke-merged (want absent)
+
+### propose merged again (expect grade=already-absent)
+$ curl -sS --max-time 120 --unix-socket /tmp/lane-deletepropose2-20261222/admin.sock -X POST -H Content-Type: application/json http://localhost/v1/delete-merged/propose -d {"mode":"manual","repo":"stickland1101/bridge","branch":"fix/smoke-merged","expected_head":"20e34e2277b22105e74554006532ac692e3b7252"}
+{"ok":true,"propose":true,"grade":"already-absent","would_delete":false,"mode":"manual","repo":"stickland1101/bridge.git","ref":"refs/heads/fix/smoke-merged","expected_head":"20e34e2277b22105e74554006532ac692e3b7252"}
+rc=0
+
+
+### propose upstream down (expect grade=unknown)
+$ curl -sS --max-time 120 --unix-socket /tmp/lane-deletepropose2-20261222/admin.sock -X POST -H Content-Type: application/json http://localhost/v1/delete-merged/propose -d {"mode":"manual","repo":"stickland1101/bridge","branch":"fix/smoke-unmerged","expected_head":"9a9da05e00ec335f7dbc5dbeb0dee60895c842fa"}
+{"ok":false,"propose":true,"grade":"unknown","would_delete":false,"mode":"manual","repo":"stickland1101/bridge.git","ref":"refs/heads/fix/smoke-unmerged","expected_head":"9a9da05e00ec335f7dbc5dbeb0dee60895c842fa","code":"upstream-error","entry":"git/github","op":"propose-delete","scope":"refs/heads/fix/smoke-unmerged","hint":"cannot read the upstream refs","retry_after_s":15}
+rc=0
+
+### propose upstream down again (expect unknown, NOT backoff)
+$ curl -sS --max-time 120 --unix-socket /tmp/lane-deletepropose2-20261222/admin.sock -X POST -H Content-Type: application/json http://localhost/v1/delete-merged/propose -d {"mode":"manual","repo":"stickland1101/bridge","branch":"fix/smoke-unmerged","expected_head":"9a9da05e00ec335f7dbc5dbeb0dee60895c842fa"}
+{"ok":false,"propose":true,"grade":"unknown","would_delete":false,"mode":"manual","repo":"stickland1101/bridge.git","ref":"refs/heads/fix/smoke-unmerged","expected_head":"9a9da05e00ec335f7dbc5dbeb0dee60895c842fa","code":"upstream-error","entry":"git/github","op":"propose-delete","scope":"refs/heads/fix/smoke-unmerged","hint":"cannot read the upstream refs","retry_after_s":15}
+rc=0
+
+
+=== propose audit rows ===
+{"ts":"2026-12-22T09:31:50.784492457Z","actor":"admin","event":"use.propose-delete","entry":"git/github","op":"propose-delete","scope":"refs/heads/fix/smoke-merged","decision":"propose","code":"upstream-error","result":"denied","detail":"via=admin-socket mode=manual branch=refs/heads/fix/smoke-merged head=unknown expected=20e34e2277b22105e74554006532ac692e3b7252 ancestry=not-checked result=denied reason=upstream-error grade=unknown","repo":"stickland1101/bridge.git","ref":"refs/heads/fix/smoke-merged"}
+{"ts":"2026-12-22T09:31:51.37546267Z","actor":"admin","event":"use.propose-delete","entry":"git/github","op":"propose-delete","scope":"refs/heads/fix/smoke-unmerged","decision":"propose","code":"delete-denied","result":"denied","detail":"via=admin-socket mode=manual branch=refs/heads/fix/smoke-unmerged head=9a9da05e00ec335f7dbc5dbeb0dee60895c842fa expected=9a9da05e00ec335f7dbc5dbeb0dee60895c842fa ancestry=not-ancestor-of-main-or-beta result=denied reason=delete-denied grade=not-merged","repo":"stickland1101/bridge.git","ref":"refs/heads/fix/smoke-unmerged"}
+{"ts":"2026-12-22T09:31:51.422056887Z","actor":"admin","event":"use.propose-delete","entry":"git/github","op":"propose-delete","scope":"refs/heads/beta","decision":"propose","code":"delete-denied","result":"denied","detail":"via=admin-socket mode=manual branch=refs/heads/beta head=unknown expected=c868495dc24cde27f752c380853db0f2c9b323fd ancestry=not-checked result=denied reason=delete-denied grade=protected","repo":"stickland1101/bridge.git","ref":"refs/heads/beta"}
+{"ts":"2026-12-22T09:31:51.906146877Z","actor":"admin","event":"use.propose-delete","entry":"git/github","op":"propose-delete","scope":"refs/heads/fix/smoke-merged","decision":"propose","result":"already-absent","detail":"via=admin-socket mode=manual branch=refs/heads/fix/smoke-merged head=unknown expected=20e34e2277b22105e74554006532ac692e3b7252 ancestry=not-needed result=already-absent reason=none grade=already-absent","repo":"stickland1101/bridge.git","ref":"refs/heads/fix/smoke-merged"}
+{"ts":"2026-12-22T09:31:52.574743661Z","actor":"admin","event":"use.propose-delete","entry":"git/github","op":"propose-delete","scope":"refs/heads/fix/smoke-unmerged","decision":"propose","code":"upstream-error","result":"denied","detail":"via=admin-socket mode=manual branch=refs/heads/fix/smoke-unmerged head=unknown expected=9a9da05e00ec335f7dbc5dbeb0dee60895c842fa ancestry=not-checked result=denied reason=upstream-error grade=unknown","repo":"stickland1101/bridge.git","ref":"refs/heads/fix/smoke-unmerged"}
+{"ts":"2026-12-22T09:31:52.677612882Z","actor":"admin","event":"use.propose-delete","entry":"git/github","op":"propose-delete","scope":"refs/heads/fix/smoke-unmerged","decision":"propose","code":"upstream-error","result":"denied","detail":"via=admin-socket mode=manual branch=refs/heads/fix/smoke-unmerged head=unknown expected=9a9da05e00ec335f7dbc5dbeb0dee60895c842fa ancestry=not-checked result=denied reason=upstream-error grade=unknown","repo":"stickland1101/bridge.git","ref":"refs/heads/fix/smoke-unmerged"}
+=== execute audit rows ===
+{"ts":"2026-12-22T09:31:51.60156934Z","actor":"admin","event":"use.delete-merged","entry":"git/github","op":"delete-merged","scope":"refs/heads/fix/smoke-merged","decision":"allow","result":"ok","detail":"via=admin-socket mode=manual branch=refs/heads/fix/smoke-merged head=20e34e2277b22105e74554006532ac692e3b7252 expected=20e34e2277b22105e74554006532ac692e3b7252 ancestry=ancestor-of-beta:base-20e34e2277b22105e74554006532ac692e3b7252 result=ok reason=none grade=eligible","repo":"stickland1101/bridge.git","ref":"refs/heads/fix/smoke-merged"}
+=== secret leak check (propose/execute audit) ===
+0
+0 (no secret in audit)
+# smoke end 2026-12-22T09:31:52Z
+
+## follow-up: eligible propose on a second merged branch (2026-12-22T09:32:23Z)
+# fix/smoke-merged2=b662bbca9defd189af24e37f3fccef6ffab2e094 beta=c4773b7e2d9d06417ebadb59799395687dcfbe0c
+### propose merged2 (expect grade=eligible would_delete=true ancestor_of=beta)
+$ curl -sS --max-time 300 --unix-socket /tmp/lane-deletepropose2-20261222/admin.sock -X POST -H Content-Type: application/json http://localhost/v1/delete-merged/propose -d {"mode":"manual","repo":"stickland1101/bridge","branch":"fix/smoke-merged2","expected_head":"b662bbca9defd189af24e37f3fccef6ffab2e094"}
+{"ok":true,"propose":true,"grade":"eligible","would_delete":true,"mode":"manual","repo":"stickland1101/bridge.git","ref":"refs/heads/fix/smoke-merged2","head":"b662bbca9defd189af24e37f3fccef6ffab2e094","expected_head":"b662bbca9defd189af24e37f3fccef6ffab2e094","ancestor_of":"main","merge_base":"b662bbca9defd189af24e37f3fccef6ffab2e094"}
+rc=0
+
+merged2 tip after propose: b662bbca9defd189af24e37f3fccef6ffab2e094 (want b662bbca9defd189af24e37f3fccef6ffab2e094)
+### propose merged2 again (same verdict, still zero deletion)
+$ curl -sS --max-time 300 --unix-socket /tmp/lane-deletepropose2-20261222/admin.sock -X POST -H Content-Type: application/json http://localhost/v1/delete-merged/propose -d {"mode":"manual","repo":"stickland1101/bridge","branch":"fix/smoke-merged2","expected_head":"b662bbca9defd189af24e37f3fccef6ffab2e094"}
+{"ok":true,"propose":true,"grade":"eligible","would_delete":true,"mode":"manual","repo":"stickland1101/bridge.git","ref":"refs/heads/fix/smoke-merged2","head":"b662bbca9defd189af24e37f3fccef6ffab2e094","expected_head":"b662bbca9defd189af24e37f3fccef6ffab2e094","ancestor_of":"main","merge_base":"b662bbca9defd189af24e37f3fccef6ffab2e094"}
+rc=0
+
+merged2 tip after second propose: b662bbca9defd189af24e37f3fccef6ffab2e094 (want b662bbca9defd189af24e37f3fccef6ffab2e094)
+=== eligible propose audit row ===
+{"ts":"2026-12-22T09:32:23.778441539Z","actor":"admin","event":"use.propose-delete","entry":"git/github","op":"propose-delete","scope":"refs/heads/fix/smoke-merged2","decision":"propose","result":"eligible","detail":"via=admin-socket mode=manual branch=refs/heads/fix/smoke-merged2 head=b662bbca9defd189af24e37f3fccef6ffab2e094 expected=b662bbca9defd189af24e37f3fccef6ffab2e094 ancestry=ancestor-of-main:base-b662bbca9defd189af24e37f3fccef6ffab2e094 result=eligible reason=none grade=eligible","repo":"stickland1101/bridge.git","ref":"refs/heads/fix/smoke-merged2"}
+{"ts":"2026-12-22T09:32:23.893639013Z","actor":"admin","event":"use.propose-delete","entry":"git/github","op":"propose-delete","scope":"refs/heads/fix/smoke-merged2","decision":"propose","result":"eligible","detail":"via=admin-socket mode=manual branch=refs/heads/fix/smoke-merged2 head=b662bbca9defd189af24e37f3fccef6ffab2e094 expected=b662bbca9defd189af24e37f3fccef6ffab2e094 ancestry=ancestor-of-main:base-b662bbca9defd189af24e37f3fccef6ffab2e094 result=eligible reason=none grade=eligible","repo":"stickland1101/bridge.git","ref":"refs/heads/fix/smoke-merged2"}
