@@ -56,6 +56,9 @@ type DeleteMerged struct {
 	whitelist map[string]string
 	now       func() time.Time
 	getenv    func(string) string
+	// trains resolves train_id in auto mode from the pipeline trains table.
+	// Fixtures inject a fake lookup; production reads BRIDGE_DB read-only.
+	trains TrainLookup
 
 	backoffMu sync.Mutex
 	backoffTo map[string]time.Time
@@ -69,6 +72,7 @@ func newDeleteMerged(audit *AuditLog, entries map[string]Entry, git *GitRelay) *
 		whitelist: defaultDeleteMergedRepoWhitelist(),
 		now:       time.Now,
 		getenv:    os.Getenv,
+		trains:    DefaultTrainLookup(os.Getenv),
 		backoffTo: map[string]time.Time{},
 	}
 }
@@ -261,21 +265,51 @@ func (d *DeleteMerged) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Batch 0 has no trains/changes tables. Auto mode (the default, including
-	// requests carrying only change_id/train_id) therefore fails closed. The
-	// manual escape exists only for an operator on the admin socket, and it
-	// still has to pass every independent ref/head/ancestry gate below.
+	// Auto mode accepts train_id only and self-verifies the pipeline train:
+	// whitelist + GREEN + merged source head (ancestry/FF proof below). When
+	// the trains table is unreachable (batch 0 cold start, BRIDGE_DB unset) it
+	// fails closed with a trains hint. Manual mode remains the operator escape
+	// for the admin socket and still passes every independent gate below.
 	if st.mode != "manual" {
-		if st.mode == "auto" {
-			d.deny(w, r, st, &Denial{Code: CodeDeleteDenied,
-				Hint: "auto-delete is unavailable in batch 0 (no trains table); fail-closed default deny"}, true)
+		if st.mode != "auto" {
+			d.deny(w, r, st, &Denial{Code: CodeBadRequest,
+				Hint: "delete-merged mode must be auto or manual"}, true)
 			return
 		}
-		d.deny(w, r, st, &Denial{Code: CodeBadRequest,
-			Hint: "delete-merged mode must be manual in batch 0 (auto is fail-closed)"}, true)
-		return
-	}
-	if st.changeID != "" || st.trainID != "" {
+		if st.trainID == "" {
+			d.deny(w, r, st, &Denial{Code: CodeDeleteDenied,
+				Hint: "auto-delete requires train_id (trains table lookup); fail-closed default deny"}, true)
+			return
+		}
+		if d.trains == nil {
+			d.deny(w, r, st, &Denial{Code: CodeDeleteDenied,
+				Hint: "auto-delete train lookup is not wired (trains table); fail-closed default deny"}, true)
+			return
+		}
+		train, err := d.trains(r.Context(), st.trainID)
+		if err != nil {
+			d.deny(w, r, st, &Denial{Code: CodeDeleteDenied,
+				Hint: "auto-delete train lookup failed in trains table; fail-closed default deny"}, true)
+			return
+		}
+		if st.changeID != "" || strings.TrimSpace(req.Repo) != "" ||
+			strings.TrimSpace(req.Ref) != "" || strings.TrimSpace(req.Branch) != "" ||
+			strings.TrimSpace(req.ExpectedHead) != "" {
+			d.deny(w, r, st, &Denial{Code: CodeBadRequest,
+				Hint: "auto delete-merged accepts train_id only (self-verifies repo/ref/head from trains)"}, true)
+			return
+		}
+		if strings.ToUpper(strings.TrimSpace(train.State)) != "GREEN" {
+			d.deny(w, r, st, &Denial{Code: CodeDeleteDenied,
+				Hint: "auto-delete requires a GREEN train; refusing non-GREEN state"}, true)
+			return
+		}
+		req.Repo = train.Repo
+		req.Branch = train.Branch
+		req.Ref = ""
+		req.ExpectedHead = train.HeadSHA
+		st.expected = strings.TrimSpace(train.HeadSHA)
+	} else if st.changeID != "" || st.trainID != "" {
 		d.deny(w, r, st, &Denial{Code: CodeBadRequest,
 			Hint: "manual delete-merged accepts repo, ref/branch and expected_head only"}, true)
 		return
@@ -392,7 +426,7 @@ func (d *DeleteMerged) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, deleteMergedResponse{
-			OK: true, Mode: "manual", Repo: repoRef, Ref: ref,
+			OK: true, Mode: nonEmpty(st.mode, "auto"), Repo: repoRef, Ref: ref,
 			Deleted: false, AlreadyDeleted: true, ExpectedHead: expected,
 		})
 		return
@@ -476,7 +510,7 @@ func (d *DeleteMerged) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	d.clearBackoff(repoRef, ref)
 	writeJSON(w, http.StatusOK, deleteMergedResponse{
-		OK: true, Mode: "manual", Repo: repoRef, Ref: ref,
+		OK: true, Mode: nonEmpty(st.mode, "auto"), Repo: repoRef, Ref: ref,
 		Deleted: true, Head: tip, ExpectedHead: expected,
 		AncestorOf: ancestorOf, MergeBase: mergeBase,
 	})
