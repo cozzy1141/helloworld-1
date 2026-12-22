@@ -210,6 +210,20 @@ export function buildModelGroups(options: readonly ModelOption[]): ModelGroup[] 
   return groups;
 }
 
+/**
+ * Canonical group counts per provider. This is the single source of truth for
+ * picker section headers: it is computed from the canonical grouping, never
+ * from the transient post-shortcut/search row list, so changing the current
+ * model (which updates recents/favourites) cannot move counts between sections.
+ */
+export function providerGroupCounts(groups: readonly ModelGroup[]): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const group of groups) {
+    counts[group.provider] = (counts[group.provider] ?? 0) + 1;
+  }
+  return counts;
+}
+
 /** Section buckets in render order, empty providers dropped. */
 export function sectionGroups(groups: readonly ModelGroup[]): ModelSection[] {
   const byProvider = new Map<string, ModelGroup[]>();
