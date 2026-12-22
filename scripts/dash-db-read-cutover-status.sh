@@ -2,7 +2,8 @@
 # Read-only status/precheck for the dash DB-read cutover switches.
 # Default OFF. Enabling requires BRIDGE_DASH_DB_READ_ENABLE=1 and UTC date
 # >= 2026-12-28 (end of the 2026-12-21..28 shadow window). Rollback wins with
-# BRIDGE_DASH_DB_READ_DISABLED=1.
+# BRIDGE_DASH_DB_READ_DISABLED=1. DASH_DB_READ_NOW_DATE=YYYY-MM-DD overrides
+# the date for the status CLI and the dash process (invalid -> fail closed).
 set -euo pipefail
 now_date="${DASH_DB_READ_NOW_DATE:-$(date -u +%F)}"
 enabled="${BRIDGE_DASH_DB_READ_ENABLE:-0}"

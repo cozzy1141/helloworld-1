@@ -14,9 +14,9 @@ import (
 )
 
 // DB read shadow compares the current legacy overview calculation against a
-// read-only view of the unified bridge.db dash collection tables. It is
-// deliberately observe-only: Applied is always false and no caller may use
-// the report to replace legacy traffic in this phase.
+// read-only view of the unified bridge.db dash collection tables. The compare
+// itself is observe-only; Applied only becomes true after the explicit cutover
+// switch, review date, and persisted marker are all satisfied.
 const (
 	DBReadShadowStatusMatch   = "match"
 	DBReadShadowStatusDiff    = "diff"
@@ -457,7 +457,7 @@ func summarizeDBReadShadow(rep *DBReadShadowReport) string {
 		return "applied=false status=UNKNOWN"
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "applied=false status=%s", rep.Status)
+	fmt.Fprintf(&b, "applied=%t status=%s", rep.Applied, rep.Status)
 	for _, p := range rep.Pools {
 		fmt.Fprintf(&b, " %s=%s", p.Pool, p.Status)
 		keys := make([]string, 0, len(p.Metrics))

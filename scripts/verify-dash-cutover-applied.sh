@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Fail-first acceptance: applied=true evidence for the dash DB-read cutover.
 #
-# RED today (and the point of this script): the shadow report hardcodes
-# applied=false and there is no persistent marker writer/reader.  With the
-# cutover switch explicitly enabled (and the review date simulated for the
-# status CLI), the real dash /api/state still reports applied=false and the
-# default marker path is absent.  Malformed evidence is rejected by the
-# integrity checker before it is interpreted.
+# Regression contract: before the wiring fix the shadow report hardcoded
+# applied=false and no persistent marker existed.  With the cutover switch
+# explicitly enabled (and the review date simulated for both the status CLI
+# and the fixture dash), the real dash /api/state must report applied=true with
+# a persistent 0600 marker.  Malformed evidence is rejected by the integrity
+# checker before it is interpreted.
 #
 # Exit: 0 = applied=true and marker integrity OK; 1 = GAP (not applied yet);
 #       2 = malformed evidence (integrity failure); 3 = fixture/runtime error.
@@ -31,6 +31,9 @@ fi
 
 echo "== fixture =="
 dash_cutover_make_fixture || exit 3
+# Simulate reaching the review date for the fixture dash process only; the
+# date gate remains fail-closed by default and is still tested by cutover tests.
+export DASH_DB_READ_NOW_DATE=2026-12-28
 dash_cutover_start || exit 3
 
 echo "== real /api/state shadow report =="

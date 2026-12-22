@@ -2,10 +2,10 @@
 # Fail-first acceptance: collect-dash timer solidification.
 #
 # Repo/installer form is testable in a lease; production scheduler state is
-# not.  This script integrity-checks the installed systemd units, then shows
-# the two postdeploy verifiers cannot consume the preferred timer form:
-#   scripts/acceptance-dash-collect-postdeploy-20261221.sh --systemd-dir -> 64
-#   scripts/verify-collect-cron-freshness.py --systemd-dir             -> 2
+# not.  This script integrity-checks the installed systemd units, then checks
+# both postdeploy verifiers accept the preferred timer form (--systemd-dir).
+# Before the wiring fix they returned rc=64 and rc=2 respectively; those exit
+# codes remain GAP regressions here.
 #
 # Exit: 0 = timer form installed and both verifiers support it;
 #       1 = GAP (verifier does not support timer form / production UNKNOWN);

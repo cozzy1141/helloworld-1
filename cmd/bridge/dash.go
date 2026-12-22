@@ -118,6 +118,8 @@ func cmdDash(args []string) {
 	laneQueueFile := fs.String("lane-queue", lanequeue.DefaultPath(), "bridge laneq 持久队列 SQLite 文件（空表示不展示）")
 	bridgeDBFile := fs.String("bridge-db", bridgedb.ConfiguredPath("dash"), "phase-1 SQLite 兼容来源（默认不直连）")
 	dashDBReadEnable := fs.Bool("dash-db-read-enable", false, "启用 dash 四个读域走 bridge.db（默认关；须过 2026-12-28 shadow 复核；env BRIDGE_DASH_DB_READ_ENABLE，回滚 BRIDGE_DASH_DB_READ_DISABLED）")
+	dashDBReadMarker := fs.String("dash-db-read-marker", strings.TrimSpace(os.Getenv(dash.DashDBReadMarkerEnv)), "dash DB 读切流 applied 持久 marker 路径（默认 env BRIDGE_DASH_DB_READ_MARKER 或 ~/.local/state/bridge/dash-db-read-applied.json）")
+	dashDBReadShadowLedger := fs.String("dash-db-read-shadow-ledger", strings.TrimSpace(os.Getenv(dash.DashDBReadShadowLedgerEnv)), "dash db_read_shadow 追加式 JSONL 账本路径（空=关闭；env BRIDGE_DASH_DB_READ_SHADOW_LEDGER）")
 	executorTelemetryDB := fs.String("executor-telemetry-db", bridgedb.WriteConfiguredPath("executor_telemetry"), "执行端内存遥测统一 DB 写入路径（空=关闭；health/JSON 始终权威，写失败不影响探活）")
 	laneLedgerFile := fs.String("lane-ledger-db", "", "lane 账本统一 DB 路径（/api/lane-ledger*；空=>bridge-db 或默认统一 DB）")
 	bridgeDBSocket := fs.String("bridge-db-socket", os.Getenv(stateowner.SocketEnv), "relay 状态单写者 Unix socket（空则读 legacy JSON）")
@@ -155,7 +157,7 @@ func cmdDash(args []string) {
 	deleteDrain := fs.Duration("device-delete-drain", 30*time.Second, "删除设备时停止新会话的排空窗口")
 	deleteWait := fs.Duration("device-delete-wait", 15*time.Second, "删除设备时等待会话归零的上限")
 	fs.Parse(args)
-	if enabled, _ := dash.DashDBReadCutoverStatus(*dashDBReadEnable, time.Now()); enabled && strings.TrimSpace(*bridgeDBFile) == "" {
+	if enabled, _ := dash.DashDBReadCutoverStatus(*dashDBReadEnable, dash.DashDBReadNow()); enabled && strings.TrimSpace(*bridgeDBFile) == "" {
 		*bridgeDBFile = bridgedb.DefaultPath()
 	}
 	if *collectInterval > 0 && strings.EqualFold(strings.TrimSpace(os.Getenv(bridgedb.ModeEnv)), "service") &&
@@ -287,6 +289,8 @@ func cmdDash(args []string) {
 		LaneQueuePath:           *laneQueueFile,
 		BridgeDBPath:            *bridgeDBFile,
 		DashDBReadEnable:        *dashDBReadEnable,
+		DBReadMarkerPath:        *dashDBReadMarker,
+		DBReadShadowLedgerPath:  *dashDBReadShadowLedger,
 		LaneLedgerPath:          *laneLedgerFile,
 		ExecutorTelemetryDBPath: *executorTelemetryDB,
 		BridgeDBSocket:          *bridgeDBSocket,
@@ -378,7 +382,7 @@ func cmdDash(args []string) {
 	if *collectInterval > 0 {
 		fmt.Printf("  内置采集: 每 %s · 单轮超时 %s\n", *collectInterval, *collectTimeout)
 	}
-	if enabled, reason := dash.DashDBReadCutoverStatus(*dashDBReadEnable, time.Now()); enabled || reason == "rollback_disabled" {
+	if enabled, reason := dash.DashDBReadCutoverStatus(*dashDBReadEnable, dash.DashDBReadNow()); enabled || reason == "rollback_disabled" {
 		fmt.Printf("  DB 读切流: %v (%s)\n", enabled, reason)
 	}
 	if *queuePath != "" {

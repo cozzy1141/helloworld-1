@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Fail-first acceptance: shadow diff convergence for the dash DB-read cutover.
 #
-# RED today: the shadow report is only an in-memory snapshot plus throttled
-# stderr.  There is no append-only JSONL ledger, no window statistics and no
-# reader CLI, so "7-day diff convergence" cannot be replayed or audited.  This
-# script (1) integrity-checks the real /api/state snapshot, (2) reports the
-# current pool diff state, and (3) attempts the not-yet-wired ledger flag.
+# Regression contract: before the wiring fix the shadow report was only an
+# in-memory snapshot plus throttled stderr, with no append-only JSONL ledger to
+# replay/audit convergence.  This script (1) integrity-checks the real
+# /api/state snapshot, (2) reports the current pool diff state, (3) starts dash
+# with the ledger flag, and (4) verifies the persisted ledger rows.
 #
 # Exit: 0 = ledger present, integrity OK and every pool converged to match;
 #       1 = GAP (no ledger or non-match pools); 2 = malformed evidence;
@@ -49,7 +49,6 @@ import json, sys
 rep = json.load(open(sys.argv[1]))
 pools = {p["pool"]: p["status"] for p in rep.get("pools", [])}
 print("snapshot_status=%s pools=%s" % (rep.get("status"), json.dumps(pools, sort_keys=True)))
-print("window_stats=ABSENT (single snapshot only)")
 PY
 
 echo "== ledger flag attempt (fail-first) =="
@@ -87,6 +86,11 @@ if bad or rep.get("status") != "match":
     print("GAP snapshot not converged: status=%s non_match=%s" %
           (rep.get("status"), json.dumps(bad, sort_keys=True)))
     sys.exit(1)
+rows = [json.loads(line) for line in open(ledger) if line.strip()]
+statuses = sorted({row.get("status") for row in rows})
+print("window_stats rows=%d ts_first=%s ts_last=%s statuses=%s all_match=%s" % (
+    len(rows), rows[0]["ts"], rows[-1]["ts"], statuses,
+    all(row.get("status") == "match" for row in rows)))
 print("PASS shadow converged to match")
 PY
 rc=$?

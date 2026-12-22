@@ -12,7 +12,7 @@ dash_cutover_make_fixture() {
   home="$work/home"
   mkdir -p "$fixture" "$home" "$work/state"
   python3 - "$fixture" <<'PY'
-import json, sys
+import json, sys, time
 from pathlib import Path
 d = Path(sys.argv[1])
 d.joinpath("backends.json").write_text(json.dumps({"backends": []}))
@@ -20,6 +20,17 @@ d.joinpath("leases.json").write_text(json.dumps({"version": 1, "leases": {}}))
 for name in ("colab-lease.json", "kaggle-lease.json", "modelscope-lease.json", "modelscope-ai-lease.json"):
     d.joinpath(name).write_text(json.dumps({"version": 1, "leases": []}))
 d.joinpath("sessions.jsonl").write_text("")
+# Fresh observed-empty provider status + readable empty event log give the
+# legacy side a real observed zero (not missing-source UNKNOWN), so an empty
+# collected DB row can converge to match instead of comparing UNKNOWN.
+status_dir = d / "provider-status"
+status_dir.mkdir(exist_ok=True)
+now = int(time.time())
+for pool in ("colab", "kaggle"):
+    status_dir.joinpath(pool + ".json").write_text(json.dumps({
+        "provider": pool, "kind": "leased", "updated_at": now,
+        "backends": [], "events": [],
+    }))
 PY
   "$bin" db collect-dash -once -json -db "$fixture/bridge.db" \
     -backends "$fixture/backends.json" -leases "$fixture/leases.json" \
@@ -32,6 +43,12 @@ PY
 # dash_cutover_start [extra dash args...]
 dash_cutover_start() {
   port="$(dash_cutover_free_port)"
+  local ledger=""
+  local prev=""
+  for arg in "$@"; do
+    if [ "$prev" = "--dash-db-read-shadow-ledger" ]; then ledger="$arg"; fi
+    prev="$arg"
+  done
   HOME="$home" BRIDGE_STATE_DIR="$work/state" BRIDGE_DASH_DB_READ_ENABLE="${BRIDGE_DASH_DB_READ_ENABLE:-1}" \
     "$bin" dash -listen "127.0.0.1:$port" -interval 1 -history 5 -procs 0 \
     -config "$fixture/backends.json" -leases "$fixture/leases.json" \
@@ -41,7 +58,7 @@ dash_cutover_start() {
     -executor-telemetry-db '' -relay-control '' -executors '' -executor-dead '' -proxy-status '' -enroll-store '' \
     -admin-file '' -logs-file "$work/logs.json" -sched '' -modelscope-cn-lease '' -lease-params '' \
     -colab-control '' -colab-health '' -lane-ledger-db '' -bridge-db-socket '' -device-state '' -agents=false \
-    -snapshot-transcripts '' -provider-status-dir '' -events-file '' \
+    -snapshot-transcripts '' -provider-status-dir "$fixture/provider-status" -events-file "$fixture/sessions.jsonl" \
     -bridge-db "$fixture/bridge.db" -legacy-sqlite-reads \
     -relay-status "$fixture/relay-status.json" "$@" >"$work/dash.out" 2>"$work/dash.err" &
   dash_pid=$!
@@ -54,6 +71,15 @@ dash_cutover_start() {
       return "$early_rc"
     fi
     if curl -fsS "http://127.0.0.1:$port/healthz" >/dev/null 2>&1; then
+      if [ -n "$ledger" ]; then
+        # First Refresh runs asynchronously; wait for its ledger row so the
+        # immediate stop in the fail-first script cannot race the writer.
+        for _ in $(seq 1 70); do
+          [ -s "$ledger" ] && break
+          kill -0 "$dash_pid" 2>/dev/null || break
+          sleep 0.1
+        done
+      fi
       echo "dash_started pid=$dash_pid port=$port"
       return 0
     fi
