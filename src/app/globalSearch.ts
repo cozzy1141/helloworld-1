@@ -168,6 +168,10 @@ export function windowSnippet(
   if (index < 0 || index >= text.length) {
     return { snippet: text.slice(0, budget), matchStart: -1 };
   }
+  // The whole text already fits: no window, no ellipsis arithmetic.
+  if (text.length <= budget) {
+    return { snippet: text, matchStart: index };
+  }
   // The match keeps priority over context and ellipsis markers. The previous
   // version appended the leading ellipsis after budgeting the window, so a
   // left-clipped match that reached the right edge lost its last character.
