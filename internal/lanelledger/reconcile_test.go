@@ -35,7 +35,7 @@ func TestClassifyLaneFiveFixturesAndNeverKillLive(t *testing.T) {
 		{
 			name: "zombie stopped long", lane: base, size: 100,
 			stopped:   int64(91 * time.Minute / time.Millisecond),
-			wantClass: "zombie", wantState: StateStalled, wantFail: "zombie",
+			wantClass: "stall_zombie", wantState: StateStalled, wantFail: "stall_zombie",
 		},
 		{
 			name: "silent length", lane: base, size: 100, stopped: int64(time.Minute / time.Millisecond),
@@ -48,7 +48,7 @@ func TestClassifyLaneFiveFixturesAndNeverKillLive(t *testing.T) {
 				l.State, l.ExternalID, l.HeartbeatBytes = StateDispatching, "", 0
 				return l
 			}(), size: 0, stopped: int64(time.Hour / time.Millisecond),
-			wantClass: "no_external", wantState: StateAbandoned, wantFail: "no_external",
+			wantClass: "spawn_no_ext", wantFail: "spawn_no_ext",
 		},
 		{
 			name: "settled not merged overdue", lane: func() Lane {

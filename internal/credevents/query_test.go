@@ -63,7 +63,7 @@ func TestQueryEventsRefLaneRepoDecisionTimeFilters(t *testing.T) {
 		t.Fatal("until<since accepted")
 	}
 	// v2 migration index exists and schema version advanced.
-	if h := st.Health(ctx); h["cred_schema_version"] != int64(CredSchemaVersion) || CredSchemaVersion != 3 {
+	if h := st.Health(ctx); h["cred_schema_version"] != int64(CredSchemaVersion) || CredSchemaVersion != 4 {
 		t.Fatalf("schema version = %+v (const %d)", h, CredSchemaVersion)
 	}
 	var idxName string
@@ -299,4 +299,114 @@ func TestSecretsNeverPersistInCredEventsTable(t *testing.T) {
 		}
 	}
 	assertNoSecretColumns(t, st)
+}
+
+func TestEventBytesRoundTripAndValidation(t *testing.T) {
+	base := time.Date(2026, 12, 22, 8, 0, 0, 0, time.UTC)
+	st, _ := openTemp(t, base)
+	ctx := context.Background()
+	saved, err := st.AppendEvent(ctx, Event{
+		Event: "traffic.git", Actor: "lane", Lane: "lane-a", Repo: "acme/repo",
+		Op: "fetch", Decision: "allow", Result: "ok", BytesIn: 123, BytesOut: 4567,
+	})
+	if err != nil {
+		t.Fatalf("AppendEvent with bytes: %v", err)
+	}
+	if saved.BytesIn != 123 || saved.BytesOut != 4567 {
+		t.Fatalf("saved bytes = %+v", saved)
+	}
+	got, err := st.QueryEvents(ctx, EventQuery{Repo: "acme/repo"})
+	if err != nil || len(got) != 1 {
+		t.Fatalf("query = %+v err=%v", got, err)
+	}
+	if got[0].BytesIn != 123 || got[0].BytesOut != 4567 {
+		t.Fatalf("round-tripped bytes = %+v", got[0])
+	}
+	if _, err := st.AppendEvent(ctx, Event{Event: "traffic.git", BytesIn: -1}); err == nil {
+		t.Fatal("negative bytes_in accepted")
+	}
+	if _, err := st.AppendEvent(ctx, Event{Event: "traffic.git", BytesOut: -1}); err == nil {
+		t.Fatal("negative bytes_out accepted")
+	}
+}
+
+func hasTrafficBucket(bs []TrafficBucket, key string, requests, bytesIn, bytesOut int64) bool {
+	for _, b := range bs {
+		if b.Key == key {
+			return b.Requests == requests && b.BytesIn == bytesIn && b.BytesOut == bytesOut
+		}
+	}
+	return false
+}
+
+func TestTrafficStatsByRepoAndLane(t *testing.T) {
+	base := time.Date(2026, 12, 22, 9, 0, 0, 0, time.UTC).UnixMilli()
+	st, _ := openTemp(t, time.UnixMilli(base).UTC())
+	ctx := context.Background()
+	for i, e := range []Event{
+		{TS: base, Event: "traffic.git", Lane: "lane-a", Repo: "acme/repo", Op: "fetch", BytesIn: 100, BytesOut: 1000},
+		{TS: base + 1, Event: "traffic.git", Lane: "lane-a", Repo: "acme/repo", Op: "fetch", BytesIn: 50, BytesOut: 500},
+		{TS: base + 2, Event: "traffic.git", Lane: "lane-b", Repo: "acme/repo", Op: "push", BytesIn: 300, BytesOut: 30},
+		{TS: base + 3, Event: "traffic.git", Lane: "lane-b", Repo: "acme/other", Op: "fetch", BytesIn: 7, BytesOut: 70},
+		// Non-traffic rows carry bytes too, but aggregation is scoped to the
+		// traffic event so authorization audit rows can never inflate it.
+		{TS: base + 4, Event: "use.git", Lane: "lane-a", Repo: "acme/repo", Decision: "allow", BytesIn: 999, BytesOut: 9999},
+	} {
+		e.Actor = "lane"
+		if _, err := st.AppendEvent(ctx, e); err != nil {
+			t.Fatalf("seed %d: %v", i, err)
+		}
+	}
+
+	all, err := st.TrafficStatsFor(ctx, TrafficQuery{SinceMS: base - 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Traffic rows must not inflate the authorization denial totals.
+	if denials, err := st.DenialStatsFor(ctx, DenialQuery{SinceMS: base - 1}); err != nil {
+		t.Fatal(err)
+	} else if denials.Total != 1 || denials.Allowed != 1 || denials.Denied != 0 {
+		t.Fatalf("denial totals changed by traffic rows: %+v", denials)
+	}
+	if all.Requests != 4 || all.BytesIn != 457 || all.BytesOut != 1600 {
+		t.Fatalf("totals = %+v", all)
+	}
+	if !hasTrafficBucket(all.ByRepo, "acme/repo", 3, 450, 1530) ||
+		!hasTrafficBucket(all.ByRepo, "acme/other", 1, 7, 70) {
+		t.Fatalf("ByRepo = %+v", all.ByRepo)
+	}
+	if !hasTrafficBucket(all.ByLane, "lane-a", 2, 150, 1500) ||
+		!hasTrafficBucket(all.ByLane, "lane-b", 2, 307, 100) {
+		t.Fatalf("ByLane = %+v", all.ByLane)
+	}
+
+	scoped, err := st.TrafficStatsFor(ctx, TrafficQuery{SinceMS: base - 1, Repo: "acme/other", Lane: "lane-b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scoped.Requests != 1 || scoped.BytesIn != 7 || scoped.BytesOut != 70 {
+		t.Fatalf("scoped totals = %+v", scoped)
+	}
+	if !hasTrafficBucket(scoped.ByLane, "lane-b", 1, 7, 70) {
+		t.Fatalf("scoped ByLane = %+v", scoped.ByLane)
+	}
+
+	byOp, err := st.TrafficStatsFor(ctx, TrafficQuery{SinceMS: base - 1, Op: "push"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if byOp.Requests != 1 || byOp.BytesIn != 300 || byOp.BytesOut != 30 {
+		t.Fatalf("op-scoped totals = %+v", byOp)
+	}
+
+	window, err := st.TrafficStatsFor(ctx, TrafficQuery{SinceMS: base + 2, UntilMS: base + 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if window.Requests != 2 || window.BytesOut != 100 {
+		t.Fatalf("window totals = %+v", window)
+	}
+	if _, err := st.TrafficStatsFor(ctx, TrafficQuery{SinceMS: base + 5, UntilMS: base}); err == nil {
+		t.Fatal("until<since accepted in TrafficStatsFor")
+	}
 }

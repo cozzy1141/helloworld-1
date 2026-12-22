@@ -48,7 +48,7 @@ const (
 	// track their own applied migrations in cred_schema_migrations so two
 	// independent domain packages can migrate the same physical file without
 	// fighting over one integer.
-	CredSchemaVersion = 3
+	CredSchemaVersion = 4
 
 	sqliteBusyTimeoutMS = 5000
 	sqliteReadBusyTOMS  = 2000
@@ -94,6 +94,10 @@ type Event struct {
 	Reason       string `json:"reason,omitempty"`
 	Detail       string `json:"detail,omitempty"`
 	MetadataJSON string `json:"metadata_json,omitempty"`
+	// BytesIn/BytesOut account for lane-facing git HTTP body bytes. They
+	// stay zero on authorization rows and are filled on traffic rows.
+	BytesIn  int64 `json:"bytes_in,omitempty"`
+	BytesOut int64 `json:"bytes_out,omitempty"`
 }
 
 // CapabilityRecord is the current public metadata of one issued capability.
@@ -395,6 +399,19 @@ CREATE INDEX IF NOT EXISTS idx_cred_secrets_kind ON cred_secrets(kind);
 CREATE INDEX IF NOT EXISTS idx_cred_secrets_updated ON cred_secrets(updated_at);
 `,
 	},
+	{
+		// v4: byte accounting for git fetch/push traffic measured at the
+		// relay's single HTTP choke point, plus the aggregation indexes for
+		// per-repo/per-lane rollups. Additive columns keep old rows at 0.
+		Version: 4,
+		Name:    "cred_events_traffic_bytes",
+		SQL: `
+ALTER TABLE cred_events ADD COLUMN bytes_in INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE cred_events ADD COLUMN bytes_out INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS idx_cred_events_event_repo ON cred_events(event, repo, ts);
+CREATE INDEX IF NOT EXISTS idx_cred_events_event_lane ON cred_events(event, lane_id, ts);
+`,
+	},
 }
 
 // init applies forward-only domain migrations inside BEGIN IMMEDIATE. The
@@ -589,6 +606,9 @@ func cleanEvent(e *Event) error {
 	if len(e.MetadataJSON) > maxMetadataBytes {
 		return fmt.Errorf("%w: metadata_json exceeds %d bytes", ErrInvalid, maxMetadataBytes)
 	}
+	if e.BytesIn < 0 || e.BytesOut < 0 {
+		return fmt.Errorf("%w: bytes_in/bytes_out must be >= 0", ErrInvalid)
+	}
 	for name, v := range map[string]string{
 		"entry": e.Entry, "kind": e.Kind, "capability": e.Capability, "trace": e.Trace,
 		"lane": e.Lane, "lease": e.Lease, "repo": e.Repo, "ref": e.Ref,
@@ -619,13 +639,13 @@ func (s *Store) AppendEvent(ctx context.Context, e Event) (Event, error) {
 		return Event{}, err
 	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO cred_events(event_id,ts,actor,event,entry,kind,capability_id,trace,session_id,lane_id,lease_id,backend,repo,ref,op,scope,grant_type,target_ref,decision,code,result,reason,detail,metadata_json)
-		 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		`INSERT INTO cred_events(event_id,ts,actor,event,entry,kind,capability_id,trace,session_id,lane_id,lease_id,backend,repo,ref,op,scope,grant_type,target_ref,decision,code,result,reason,detail,metadata_json,bytes_in,bytes_out)
+		 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		 ON CONFLICT(event_id) DO NOTHING`,
 		e.EventID, e.TS, e.Actor, e.Event, e.Entry, e.Kind, e.Capability,
 		e.Trace, e.Session, e.Lane, e.Lease, e.Backend, e.Repo, e.Ref,
 		e.Op, e.Scope, e.GrantType, e.TargetRef, e.Decision, e.Code,
-		e.Result, e.Reason, e.Detail, e.MetadataJSON)
+		e.Result, e.Reason, e.Detail, e.MetadataJSON, e.BytesIn, e.BytesOut)
 	if err != nil {
 		return Event{}, fmt.Errorf("credevents: append event: %w", err)
 	}
@@ -662,7 +682,7 @@ func (s *Store) QueryEvents(ctx context.Context, q EventQuery) ([]Event, error) 
 		return nil, fmt.Errorf("%w: until_ms < since_ms", ErrInvalid)
 	}
 	var b strings.Builder
-	b.WriteString(`SELECT id,event_id,ts,actor,event,entry,kind,capability_id,trace,session_id,lane_id,lease_id,backend,repo,ref,op,scope,grant_type,target_ref,decision,code,result,reason,detail,metadata_json FROM cred_events WHERE 1=1`)
+	b.WriteString(`SELECT id,event_id,ts,actor,event,entry,kind,capability_id,trace,session_id,lane_id,lease_id,backend,repo,ref,op,scope,grant_type,target_ref,decision,code,result,reason,detail,metadata_json,bytes_in,bytes_out FROM cred_events WHERE 1=1`)
 	args := make([]any, 0, 12)
 	add := func(clause string, v any) {
 		b.WriteString(clause)
@@ -720,7 +740,7 @@ func (s *Store) QueryEvents(ctx context.Context, q EventQuery) ([]Event, error) 
 		if err := rows.Scan(&e.ID, &e.EventID, &e.TS, &e.Actor, &e.Event, &e.Entry, &e.Kind,
 			&e.Capability, &e.Trace, &e.Session, &e.Lane, &e.Lease, &e.Backend, &e.Repo,
 			&e.Ref, &e.Op, &e.Scope, &e.GrantType, &e.TargetRef, &e.Decision, &e.Code,
-			&e.Result, &e.Reason, &e.Detail, &e.MetadataJSON); err != nil {
+			&e.Result, &e.Reason, &e.Detail, &e.MetadataJSON, &e.BytesIn, &e.BytesOut); err != nil {
 			return nil, fmt.Errorf("credevents: scan event: %w", err)
 		}
 		out = append(out, e)

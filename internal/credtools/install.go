@@ -204,7 +204,12 @@ func runInstall(args []string, lookup func(string) (string, bool), getenv func(s
 		fmt.Fprintf(stderr, "cred install: %v\n", err)
 		return 1
 	}
-	if err := InstallBrokerRemoteRewrite(gitConfigPath, brokerURL); err != nil {
+	if DirectFetchEnabled(getenv) {
+		if err := InstallDirectFetchRewrite(gitConfigPath, brokerURL); err != nil {
+			fmt.Fprintf(stderr, "cred install: %v\n", err)
+			return 1
+		}
+	} else if err := InstallBrokerRemoteRewrite(gitConfigPath, brokerURL); err != nil {
 		fmt.Fprintf(stderr, "cred install: %v\n", err)
 		return 1
 	}

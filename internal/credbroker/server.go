@@ -42,6 +42,11 @@ type Server struct {
 	// capability can never reach further than the credential itself allows.
 	Keys *KeyStore
 
+	// DirectFetch is the opt-in GitHub App direct-fetch exchange (nil/off by
+	// default). When off, no route is registered and the legacy git relay path
+	// is unchanged.
+	DirectFetch *DirectFetch
+
 	entries map[string]Entry
 }
 
@@ -71,6 +76,28 @@ func (s *Server) EnableBundlePush(maxBytes int64) {
 // answers /v1/lease/* with the mux's 404 and no token can be minted for a lease.
 func (s *Server) EnableLeaseBootstrap() {
 	s.Lease = NewLeaseIssuer(s.Store, s.Audit, s.entries)
+}
+
+// EnableDirectFetch mounts the GitHub App direct-fetch exchange on the data
+// plane. It is explicit opt-in (config.direct_fetch): while off no route exists
+// and no capability can obtain an installation token. The handler is bound to
+// this server's capability store, and Store revocation hooks delete cached
+// installation tokens upstream.
+func (s *Server) EnableDirectFetch(cfg DirectFetchConfig) error {
+	if cfg.Keys == nil {
+		cfg.Keys = s.Keys
+	}
+	if cfg.Audit == nil {
+		cfg.Audit = s.Audit
+	}
+	df, err := NewDirectFetch(cfg)
+	if err != nil {
+		return err
+	}
+	df.store = s.Store
+	s.DirectFetch = df
+	s.Store.AddRevokeHook(df.RevokeCapability)
+	return nil
 }
 
 // SetKeyStore attaches the encrypted entry keystore. It is deliberately an
@@ -130,6 +157,9 @@ func (s *Server) DataHandler() http.Handler {
 	// route on the data plane; issue/renew/revoke/list stay admin-only
 	// (see AdminHandler) and keep answering 404 here.
 	mux.HandleFunc("/v1/capability/self", s.handleCapabilitySelf)
+	if s.DirectFetch != nil {
+		mux.Handle(DirectFetchPath, s.DirectFetch)
+	}
 	mux.Handle(GitPathPrefix, s.Git)
 	mux.Handle("/v1/ai/", s.AI)
 	mux.Handle("/v1/api/", s.API)

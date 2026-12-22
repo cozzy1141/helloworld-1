@@ -113,10 +113,11 @@ func isCapabilityToken(tok string) bool {
 }
 
 type gitCredRequest struct {
-	Protocol string
-	Host     string
-	Path     string
-	Username string
+	Protocol   string
+	Host       string
+	Path       string
+	Username   string
+	URLInvalid bool
 }
 
 func hostnameOf(host string) string {
@@ -415,11 +416,23 @@ func tokenAllowedForRequest(token string, req gitCredRequest, brokerURL string) 
 }
 
 // RunGitHelper implements the git credential-helper protocol; a token that must not go to the requesting host yields silence (exit 0).
+// In direct-fetch mode (env flag or the per-host helper argument --direct),
+// an exact clean HTTPS github.com request exchanges the capability at the
+// broker for a repo-scoped installation token; malformed/mismatched paths or
+// exchange failures fail closed with exit 1 and no output.
 func RunGitHelper(args []string, getenv func(string) string, stdin io.Reader, stdout io.Writer) int {
 	op := ""
-	if len(args) > 0 {
-		op = args[0]
+	directArg := false
+	for _, a := range args {
+		if a == "--direct" {
+			directArg = true
+			continue
+		}
+		if op == "" {
+			op = a
+		}
 	}
+	directMode := directArg || DirectFetchEnabled(getenv)
 	token := strings.TrimSpace(getenv(EnvCredToken))
 	user := strings.TrimSpace(getenv(EnvCredUsername))
 	if user == "" {
@@ -447,7 +460,12 @@ func RunGitHelper(args []string, getenv func(string) string, stdin io.Reader, st
 			case "username":
 				req.Username = strings.TrimSpace(v)
 			case "url":
-				if u, err := url.Parse(strings.TrimSpace(v)); err == nil && u.Host != "" {
+				rawURL := strings.TrimSpace(v)
+				u, err := url.Parse(rawURL)
+				if err == nil && u.Host != "" {
+					if u.User != nil || u.RawQuery != "" || u.Fragment != "" || strings.Contains(strings.ToLower(rawURL), "%") {
+						req.URLInvalid = true
+					}
 					if req.Protocol == "" {
 						req.Protocol = u.Scheme
 					}
@@ -457,12 +475,17 @@ func RunGitHelper(args []string, getenv func(string) string, stdin io.Reader, st
 					if req.Path == "" {
 						req.Path = strings.TrimPrefix(u.Path, "/")
 					}
+				} else {
+					req.URLInvalid = true
 				}
 			}
 		}
 	}
 	switch op {
 	case "get":
+		if directMode && strings.EqualFold(hostnameOf(req.Host), GitHubHost) {
+			return runDirectFetchHelper(req, getenv, stdout)
+		}
 		if !tokenAllowedForRequest(token, req, getenv(EnvCredURL)) {
 			return 0
 		}

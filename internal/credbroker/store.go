@@ -65,13 +65,14 @@ var ErrNotFound = errors.New("cred-broker: not found")
 // atomic-replace discipline as the existing claim/nonce stores. The POC is a
 // single process, so the mutex is the only concurrency control needed.
 type Store struct {
-	mu      sync.Mutex
-	nowMu   sync.RWMutex
-	path    string
-	now     func() time.Time
-	caps    map[string]*Capability // token sha256 -> record
-	dirty   bool
-	capSink CapabilitySink
+	mu          sync.Mutex
+	nowMu       sync.RWMutex
+	path        string
+	now         func() time.Time
+	caps        map[string]*Capability // token sha256 -> record
+	dirty       bool
+	capSink     CapabilitySink
+	revokeHooks []func(*Capability)
 
 	// leaseWatchers is the broker-side single-owner slot per lease+lane. It is
 	// deliberately not persisted and not part of Capability: it is a short
@@ -548,6 +549,28 @@ func (s *Store) AuthorizeAPI(token, entry, host, p, method, laneHeader string) (
 	return c, nil
 }
 
+// AddRevokeHook registers a callback invoked after a capability transitions
+// to revoked (or is already revoked via a batch match). The callback receives
+// a clone and runs without the store mutex held, so it may perform network
+// settlement (for example deleting a GitHub installation token).
+func (s *Store) AddRevokeHook(fn func(*Capability)) {
+	if fn == nil {
+		return
+	}
+	s.mu.Lock()
+	s.revokeHooks = append(s.revokeHooks, fn)
+	s.mu.Unlock()
+}
+
+func (s *Store) copyRevokeHooksLocked() []func(*Capability) {
+	if len(s.revokeHooks) == 0 {
+		return nil
+	}
+	out := make([]func(*Capability), len(s.revokeHooks))
+	copy(out, s.revokeHooks)
+	return out
+}
+
 // Revoke marks one token revoked. Revoking twice is not an error.
 func (s *Store) Revoke(token, reason string) (*Capability, error) {
 	if strings.TrimSpace(token) == "" {
@@ -555,17 +578,24 @@ func (s *Store) Revoke(token, reason string) (*Capability, error) {
 	}
 	sum := tokenSHA256(token)
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	c, ok := s.caps[sum]
 	if !ok {
+		s.mu.Unlock()
 		return nil, ErrNotFound
 	}
 	s.revokeLocked(c, reason)
 	if err := s.saveLocked(); err != nil {
+		s.mu.Unlock()
 		return nil, err
 	}
 	s.notifyCapabilityLocked(c)
-	return c.Clone(), nil
+	snap := c.Clone()
+	hooks := s.copyRevokeHooksLocked()
+	s.mu.Unlock()
+	for _, hook := range hooks {
+		hook(snap.Clone())
+	}
+	return snap, nil
 }
 
 // RevokeByTrace / RevokeByLease are the batch revocations: turn end and
@@ -584,7 +614,6 @@ func (s *Store) revokeMatching(reason string, match func(*Capability) bool) (int
 		return 0, fmt.Errorf("cred-broker: revoke needs a reason")
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	n := 0
 	var changed []*Capability
 	for _, c := range s.caps {
@@ -592,17 +621,26 @@ func (s *Store) revokeMatching(reason string, match func(*Capability) bool) (int
 			continue
 		}
 		s.revokeLocked(c, reason)
-		changed = append(changed, c)
+		changed = append(changed, c.Clone())
 		n++
 	}
 	if n == 0 {
+		s.mu.Unlock()
 		return 0, nil
 	}
 	if err := s.saveLocked(); err != nil {
+		s.mu.Unlock()
 		return 0, err
 	}
 	for _, c := range changed {
 		s.notifyCapabilityLocked(c)
+	}
+	hooks := s.copyRevokeHooksLocked()
+	s.mu.Unlock()
+	for _, c := range changed {
+		for _, hook := range hooks {
+			hook(c.Clone())
+		}
 	}
 	return n, nil
 }
