@@ -58,7 +58,7 @@ func queryPipelineCounts(t *testing.T, dbPath string) (map[string]int, bridgedb.
 	}
 	defer db.Close()
 	counts := map[string]int{}
-	for _, table := range []string{"lanes", "changes", "trains", "pipeline_events"} {
+	for _, table := range []string{"lanes", "changes", "trains", "train_changes", "pipeline_events"} {
 		var n int
 		if err := db.SQL().QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table).Scan(&n); err != nil {
 			t.Fatalf("count %s: %v", table, err)
@@ -84,8 +84,8 @@ func TestReconcilerOwnerMaterializesPipelineDefaultOnAndIdempotent(t *testing.T)
 			t.Fatalf("owner round %d failed: %v\n%s", round, err, out)
 		}
 		counts, snap, rec := queryPipelineCounts(t, dbPath)
-		if counts["lanes"] != 1 || counts["changes"] != 1 || counts["trains"] != 1 {
-			t.Fatalf("round %d counts=%v want lanes/changes/trains=1", round, counts)
+		if counts["lanes"] != 1 || counts["changes"] != 1 || counts["trains"] != 1 || counts["train_changes"] != 1 {
+			t.Fatalf("round %d counts=%v want lanes/changes/trains/train_changes=1", round, counts)
 		}
 		if round == 1 {
 			if counts["pipeline_events"] < 2 {
@@ -94,8 +94,8 @@ func TestReconcilerOwnerMaterializesPipelineDefaultOnAndIdempotent(t *testing.T)
 			if !rec.OK {
 				t.Fatalf("round 1 pipeline reconcile failed: %+v", rec)
 			}
-			if len(snap.Changes) != 1 || len(snap.Trains) != 1 {
-				t.Fatalf("round 1 snapshot changes=%d trains=%d", len(snap.Changes), len(snap.Trains))
+			if len(snap.Changes) != 1 || len(snap.Trains) != 1 || len(snap.TrainChanges) != 1 {
+				t.Fatalf("round 1 snapshot changes=%d trains=%d train_changes=%d", len(snap.Changes), len(snap.Trains), len(snap.TrainChanges))
 			}
 			c := snap.Changes[0]
 			if c.ChangeID != "lane-pipeline-owner-1" || c.LaneID != "lane-pipeline-owner-1" ||
@@ -136,7 +136,7 @@ func TestReconcilerOwnerPipelineEscapeSwitch(t *testing.T) {
 	if counts["lanes"] != 1 {
 		t.Fatalf("escape switch must keep owner baseline lane row, counts=%v", counts)
 	}
-	if counts["changes"] != 0 || counts["trains"] != 0 || counts["pipeline_events"] != 0 {
+	if counts["changes"] != 0 || counts["trains"] != 0 || counts["train_changes"] != 0 || counts["pipeline_events"] != 0 {
 		t.Fatalf("escape switch BRIDGE_OWNER_PIPELINE=0 still materialized pipeline counts=%v", counts)
 	}
 }
