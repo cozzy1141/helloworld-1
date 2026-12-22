@@ -617,3 +617,43 @@ func TestSessionsFromEventsAtClosesStaleHeartbeatAndKeepsIdentity(t *testing.T) 
 		t.Fatalf("identity lost: %+v", got[0])
 	}
 }
+
+// TestCollectOnceSourceReadErrorStillSamplesSupply: one malformed legacy
+// source must not abort the whole pass before the supply watermark is written.
+// The pass reports the read error, but components are still published and
+// pool_watermark still gets a real row.
+func TestCollectOnceSourceReadErrorStillSamplesSupply(t *testing.T) {
+	opts := writeFixtures(t)
+	writeFile(t, opts.SessionsPath, "{\"ts\":1700000000,\"id\":\"s1\",\"kind\":\"START\"}\nnot-json\n")
+
+	res, err := CollectOnce(context.Background(), opts)
+	if err == nil {
+		t.Fatal("malformed session tail must be reported")
+	}
+	if !strings.Contains(err.Error(), "sessions") {
+		t.Fatalf("error must name the failing source: %v", err)
+	}
+	if !res.Components.Present {
+		t.Fatalf("components must still be published: %+v", res)
+	}
+	if res.Sessions.Present || res.Events.Present {
+		t.Fatalf("unreadable sessions must stay no_data: %+v", res)
+	}
+	db := openReadOnly(t, opts.DBPath)
+	if n := countRows(t, db, "pool_watermark"); n == 0 {
+		t.Fatal("supply watermark was not sampled after a source read error")
+	}
+}
+
+func TestFinishDashSupplyErrorIsNotOK(t *testing.T) {
+	res := Result{}
+	finishDashSupply(&res, Options{InboxRoot: t.TempDir()}, bridgedb.DashSyncResult{SupplyError: "insert failed"})
+	if res.OK {
+		t.Fatal("supply write error must not be reported as OK")
+	}
+	ok := Result{}
+	finishDashSupply(&ok, Options{InboxRoot: t.TempDir()}, bridgedb.DashSyncResult{})
+	if !ok.OK {
+		t.Fatal("successful supply write must be OK")
+	}
+}

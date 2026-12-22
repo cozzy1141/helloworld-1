@@ -2,8 +2,9 @@
 //
 // 它替代控制面独立脚本 ~/bin/keeper-snapshot.py 的 SSH 调用：一次采集
 // 主机磁盘/可用内存、派发等锁文件状态、转录文件 bytes+mtime、lane inbox
-// 最大 seq，任何单个来源缺失或损坏只进入 errors，不会让整份快照失败。
-// 本包不做 --watch、不发网络请求、不落独立缓存，也不读取转录/inbox 内容。
+// 最大 seq 与磁盘告警 lane 的只读消费视图，任何单个来源缺失或损坏只进入
+// errors，不会让整份快照失败。本包不做 --watch、不发网络请求、不落独立缓存，
+// 不读取转录内容；inbox 只读最新磁盘告警事件 payload（由 internal/diskalert）。
 package keepersnap
 
 import (
@@ -23,6 +24,7 @@ import (
 	"time"
 
 	"github.com/stickland1101/bridge/internal/bridgedb"
+	"github.com/stickland1101/bridge/internal/diskalert"
 	"github.com/stickland1101/bridge/internal/fsinfo"
 	"github.com/stickland1101/bridge/internal/fslock"
 	"github.com/stickland1101/bridge/internal/supplyread"
@@ -48,6 +50,9 @@ type Config struct {
 	StateDir        string `json:"state_dir"`
 	TranscriptsPath string `json:"transcripts_path"`
 	InboxPath       string `json:"inbox_path"`
+	// DiskAlertStatusPath 是 disk watermark writer 的状态文件（lane 写失败时的
+	// 回退通道）。空则用 <state>/disk-watermark-governor.json。
+	DiskAlertStatusPath string `json:"disk_alert_status_path"`
 	// BridgeDBPath 是统一 DB（schema v9 pool_watermark / supply_alerts）。
 	// 缺失文件或旧 schema 无表只产生 supply.status=no_data，不记 errors。
 	BridgeDBPath string `json:"bridge_db_path"`
@@ -106,8 +111,12 @@ type Snapshot struct {
 	Locks          map[string]LockInfo `json:"locks"`
 	Transcripts    Transcripts         `json:"transcripts"`
 	Inbox          Inbox               `json:"inbox"`
-	Supply         Supply              `json:"supply"`
-	Errors         []string            `json:"errors"`
+	// DiskAlert 是 disk-watermark-alerts lane 的单真相源消费视图。
+	// 缺失/不可读证据为 unknown 且数值字段省略，绝不合成 0。
+	DiskAlert   diskalert.Status              `json:"disk_alert"`
+	Supply      Supply                        `json:"supply"`
+	RelayAgents supplyread.RelayAgentsSummary `json:"relay_agents"`
+	Errors      []string                      `json:"errors"`
 }
 
 // DefaultConfig 返回控制面默认路径：磁盘 /、/proc/meminfo、
@@ -133,13 +142,14 @@ func DefaultConfig() Config {
 		}
 	}
 	return Config{
-		DiskPath:        "/",
-		MeminfoPath:     "/proc/meminfo",
-		StateDir:        stateDir,
-		TranscriptsPath: transcripts,
-		InboxPath:       filepath.Join(stateDir, "lane-inbox"),
-		BridgeDBPath:    bridgedb.DefaultPath(),
-		Now:             time.Now,
+		DiskPath:            "/",
+		MeminfoPath:         "/proc/meminfo",
+		StateDir:            stateDir,
+		TranscriptsPath:     transcripts,
+		InboxPath:           filepath.Join(stateDir, "lane-inbox"),
+		DiskAlertStatusPath: filepath.Join(stateDir, "disk-watermark-governor.json"),
+		BridgeDBPath:        bridgedb.DefaultPath(),
+		Now:                 time.Now,
 	}
 }
 
@@ -159,6 +169,9 @@ func normalizeConfig(cfg Config) Config {
 	}
 	if strings.TrimSpace(cfg.InboxPath) == "" {
 		cfg.InboxPath = def.InboxPath
+	}
+	if strings.TrimSpace(cfg.DiskAlertStatusPath) == "" {
+		cfg.DiskAlertStatusPath = def.DiskAlertStatusPath
 	}
 	if strings.TrimSpace(cfg.BridgeDBPath) == "" {
 		cfg.BridgeDBPath = def.BridgeDBPath
@@ -234,12 +247,41 @@ func Collect(cfg Config) Snapshot {
 		addErr("inbox: %s", e)
 	}
 
+	// disk alert：只读消费既有 lane-inbox 真相源；不写事件、不推进 watermark。
+	// status 文件只在 lane 写失败时作为显式回退通道参与对账。
+	snap.DiskAlert = diskalert.ReadConfig(diskalert.Config{
+		InboxRoot:  cfg.InboxPath,
+		StatusPath: cfg.DiskAlertStatusPath,
+		Now:        cfg.Now(),
+	})
+	if snap.DiskAlert.Error != "" {
+		addErr("disk_alert: %s", snap.DiskAlert.Error)
+	}
+
 	// supply：只读消费 schema v9 水位（等价于 keeper 自动调用 db supply）。
 	// DB/表缺失是 no_data，不当作 error；真正读取失败才进 errors。
-	snap.Supply = collectSupply(cfg.BridgeDBPath, cfg.Now().UnixMilli())
+	nowMS := cfg.Now().UnixMilli()
+	snap.Supply = collectSupply(cfg.BridgeDBPath, nowMS)
 	if snap.Supply.Status == supplyread.StatusError && snap.Supply.Error != "" {
 		addErr("supply: %s", snap.Supply.Error)
 	}
+	// A stale watermark with no open stale alert is the silent failure this
+	// snapshot exists to surface. The alert is the writer's job; the keeper
+	// independently reports when it is missing.
+	if snap.Supply.Status == supplyread.StatusStale && snap.Supply.AgeS != nil &&
+		*snap.Supply.AgeS*1000 > bridgedb.DefaultSupplyPolicy().SampleMaxGapMS &&
+		!hasSupplyAlert(snap.Supply.OpenAlerts, bridgedb.SupplyRuleWatermarkStale+":supply") {
+		addErr("supply: watermark stale age=%s and no open %s alert",
+			time.Duration(*snap.Supply.AgeS)*time.Second, bridgedb.SupplyRuleWatermarkStale)
+	}
+
+	// relay_agents: same passive read; stale rows are UNKNOWN (no counts).
+	ra, raErr := supplyread.ReadRelayAgents(context.Background(), cfg.BridgeDBPath, nowMS, supplyread.DefaultRelayMaxAgeMS)
+	if raErr != nil {
+		ra = supplyread.RelayAgentsSummary{Status: supplyread.StatusError}
+		addErr("relay_agents: %v", raErr)
+	}
+	snap.RelayAgents = ra
 
 	snap.Rev = revOf(snap)
 	return snap
@@ -476,6 +518,15 @@ func collectInbox(root string) (Inbox, []string) {
 
 // revOf 对规范化内容做稳定摘要：排除时间戳与 rev 本身，字段顺序由结构体
 // 与 encoding/json 的 map 排序保证一致，因此只有内容变化时 rev 才变化。
+func hasSupplyAlert(alerts []supplyread.Alert, dedupe string) bool {
+	for _, a := range alerts {
+		if a.DedupeKey == dedupe {
+			return true
+		}
+	}
+	return false
+}
+
 func collectSupply(dbPath string, nowMS int64) Supply {
 	// All pools present in the v9 ledger are surfaced; only the core pools
 	// (colab/kaggle/resident) gate the aggregate freshness status.

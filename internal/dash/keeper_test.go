@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stickland1101/bridge/internal/keepersnap"
 )
@@ -31,12 +32,22 @@ func TestKeeperSnapshotEndpoint(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(inbox, "lane-x", "9-done-20261216T010203Z.json"), []byte(`{}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// A newer seq in another lane must not hide the disk critical alert, and
+	// the alert consumer must see it with a real freshness (not 0/unknown).
+	if err := os.MkdirAll(filepath.Join(inbox, "disk-watermark-alerts"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(inbox, "disk-watermark-alerts", "1-blocked-20261216T010204Z.json"),
+		[]byte(`{"seq":1,"kind":"blocked","marker":"DISK-WATERMARK-CRITICAL-ALERT","free_gib":2.5}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	col.cfg.KeeperSnapshot = &keepersnap.Config{
 		DiskPath:        root,
 		MeminfoPath:     mem,
 		StateDir:        filepath.Join(root, "state"),
 		TranscriptsPath: tr,
 		InboxPath:       inbox,
+		Now:             func() time.Time { return time.Date(2026, 12, 16, 1, 3, 0, 0, time.UTC) },
 	}
 	h := col.Handler("admin:apw")
 
@@ -55,6 +66,10 @@ func TestKeeperSnapshotEndpoint(t *testing.T) {
 	}
 	if snap.MemAvailableMB != 512 || snap.Inbox.MaxSeq != 9 || snap.Transcripts.Bytes != 12 {
 		t.Fatalf("snapshot fields: %+v", snap)
+	}
+	if snap.DiskAlert.State != "critical" || snap.DiskAlert.Freshness != "fresh" ||
+		snap.DiskAlert.AgeS == nil || *snap.DiskAlert.AgeS != 56 || snap.DiskAlert.FreeGiB == nil {
+		t.Fatalf("disk alert consumer view: %+v", snap.DiskAlert)
 	}
 	if snap.Rev == "" || snap.Locks == nil {
 		t.Fatalf("missing rev/locks: %+v", snap)

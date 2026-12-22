@@ -61,6 +61,11 @@ type ReconcileOptions struct {
 	// from legacy queue / dispatch ledger / reconciled lanes. The resident
 	// reconciler-owner defaults this on; other reconcile callers may opt in.
 	MaterializeQueueBindings bool
+	// MaterializePipeline writes real changes/trains/pipeline_events rows from
+	// the reconciled lanes and runs the pipeline reconciliation check in the
+	// same pass. The resident reconciler-owner defaults this on; other callers
+	// may opt in.
+	MaterializePipeline bool
 }
 
 // SourceStatus is the freshness口径 of one reconciliation input. Available
@@ -280,6 +285,9 @@ func (l *Ledger) ReconcileLanes(ctx context.Context, opts ReconcileOptions) (Lan
 	res.Counts = deriveCountsFromRows(res.Rows)
 	if opts.MaterializeQueueBindings {
 		res.Errors = append(res.Errors, l.materializeQueueBindings(ctx, opts, lanes, res.Rows)...)
+	}
+	if opts.MaterializePipeline {
+		res.Errors = append(res.Errors, l.materializePipeline(ctx, opts, lanes)...)
 	}
 	return res, nil
 }

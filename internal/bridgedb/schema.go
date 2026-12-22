@@ -884,6 +884,13 @@ const supplyWatermarkSchemaVersion = 9
 // free version instead of colliding with either.
 const laneEventsSchemaVersion = 13
 
+// pipelineTablesSchemaVersion is the compatibility high-water for the
+// timestamp migration 20261221214736_pipeline_tables (changes/trains/
+// pipeline_events). The timestamp id, not this integer, is the immutable
+// migration identity; this matches the compatibility version allocated on
+// apply so Health.SchemaVersion and BinarySchemaVersion agree on fresh DBs.
+const pipelineTablesSchemaVersion = 14
+
 // executorHeartbeatSchemaVersion adds the executor heartbeat state table.
 // Renumbered from V9 to V11 during the merge-fi batch: V9 is the supply
 // watermark ledger and V10 is scheduler phase-0 telemetry.

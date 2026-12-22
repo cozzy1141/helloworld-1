@@ -69,7 +69,7 @@ func TestViewUnobservedRelayDoesNotSynthesizeZero(t *testing.T) {
 	s := Summary{Pools: map[string]Pool{
 		// relay 从未观测：0 只是列默认值，不是台数，必须省略。
 		"colab": {Name: "colab", ObservedAtMS: at, RelayAgents: 0, RelayObserved: false},
-		// relay 未观测但有上次已知非零值：保留数字并标 stale。
+		// relay 未观测但有上次已知非零值：stale 即 UNKNOWN，数字必须省略。
 		"kaggle": {Name: "kaggle", ObservedAtMS: at, RelayAgents: 2, RelayObserved: false},
 		// relay 已观测的真实 0：这是观测值，必须保留。
 		"resident": {Name: "resident", ObservedAtMS: at, RelayAgents: 0, RelayObserved: true},
@@ -79,8 +79,8 @@ func TestViewUnobservedRelayDoesNotSynthesizeZero(t *testing.T) {
 	} else if v.Status != StatusStale {
 		t.Fatalf("unobserved relay pool status=%s want stale", v.Status)
 	}
-	if v := s.View("kaggle", nowMS, DefaultRelayMaxAgeMS); v.RelayAgents == nil || *v.RelayAgents != 2 {
-		t.Fatalf("last-known nonzero relay agents must be kept for diagnosis: %+v", v)
+	if v := s.View("kaggle", nowMS, DefaultRelayMaxAgeMS); v.RelayAgents != nil {
+		t.Fatalf("stale relay agents are UNKNOWN and must be omitted: %+v", v)
 	} else if v.Status != StatusStale {
 		t.Fatalf("last-known relay pool status=%s want stale", v.Status)
 	}

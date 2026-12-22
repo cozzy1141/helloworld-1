@@ -98,7 +98,7 @@ import sys
 
 db = sys.argv[1]
 con = sqlite3.connect("file:%s?mode=ro" % db, uri=True)
-tables = ["lanes", "lane_events", "dynconc_ticks", "dynconc_state", "dynconc_metrics"]
+tables = ["lanes", "lane_events", "lane_queue", "lane_bindings", "dynconc_ticks", "dynconc_state", "dynconc_metrics", "changes", "trains", "pipeline_events"]
 counts = {}
 for table in tables:
     counts[table] = con.execute("SELECT COUNT(*) FROM %s" % table).fetchone()[0]
@@ -115,6 +115,14 @@ event = con.execute(
     "SELECT lane_id, kind, source, reason FROM lane_events ORDER BY event_id LIMIT 1"
 ).fetchone()
 print("row lane_events=%r" % (event,))
+queue_row = con.execute(
+    "SELECT ticket_id, dispatch_id, lane_id, state FROM lane_queue ORDER BY ticket_id LIMIT 1"
+).fetchone()
+print("row lane_queue=%r" % (queue_row,))
+binding_row = con.execute(
+    "SELECT lane_id, lease_id, lease_epoch, session_id FROM lane_bindings ORDER BY lane_id LIMIT 1"
+).fetchone()
+print("row lane_bindings=%r" % (binding_row,))
 tick = con.execute(
     "SELECT tick_id, mode, desired, clamped FROM dynconc_ticks ORDER BY at_ms DESC LIMIT 1"
 ).fetchone()
@@ -127,4 +135,16 @@ groups = con.execute(
     "SELECT group_name, known, source FROM dynconc_metrics ORDER BY group_name"
 ).fetchall()
 print("rows dynconc_metrics=%r" % (groups,))
+change = con.execute(
+    "SELECT change_id, lane_id, state, source FROM changes ORDER BY change_id LIMIT 1"
+).fetchone()
+print("row changes=%r" % (change,))
+train = con.execute(
+    "SELECT train_id, change_id, lane_id, state, source FROM trains ORDER BY train_id LIMIT 1"
+).fetchone()
+print("row trains=%r" % (train,))
+events = con.execute(
+    "SELECT event_key, kind, lane_id FROM pipeline_events ORDER BY event_id"
+).fetchall()
+print("rows pipeline_events=%r" % (events,))
 PY

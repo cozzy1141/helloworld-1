@@ -5,7 +5,7 @@
 #   sudo bash deploy/collect-dash-cron/install.sh --enable
 #   bash deploy/collect-dash-cron/install.sh --enable --dry-run
 #   sudo bash deploy/collect-dash-cron/install.sh --status
-#   sudo bash deploy/collect-dash-cron/install.sh --check
+#   sudo bash deploy/collect-dash-cron/install.sh --check [--supply-max-age 20m]
 #   sudo bash deploy/collect-dash-cron/install.sh --disable
 #   sudo bash deploy/collect-dash-cron/install.sh --uninstall
 #   sudo bash deploy/collect-dash-cron/install.sh --enable --cron-dir DIR --log FILE  # tests/staging
@@ -18,7 +18,8 @@
 # no filesystem changes (no target, parent directory, or log creation).
 # --check is read-only: the target must match the checked-in source, and unless
 # --no-db-check is given, the running dash container must be able to open its DB
-# with `bridge db health`. A missing DB fails; it is never created.
+# with `bridge db health` and report a fresh supply watermark (default 20m).
+# A missing DB or stale watermark fails; it is never created or hand-edited.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -34,9 +35,10 @@ DASH_CONTAINER=bridge-dash
 DASH_DB=/home/bridge/.local/state/bridge/bridge.db
 DASH_BRIDGE=/usr/local/bin/bridge
 DB_CHECK=1
+SUPPLY_MAX_AGE=20m
 
 usage() {
-  sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [ $# -gt 0 ]; do
@@ -55,6 +57,8 @@ while [ $# -gt 0 ]; do
     --dash-bridge) DASH_BRIDGE=${2:?--dash-bridge 需要路径}; shift ;;
     --dash-bridge=*) DASH_BRIDGE=${1#*=} ;;
     --no-db-check) DB_CHECK=0 ;;
+    --supply-max-age) SUPPLY_MAX_AGE=${2:?--supply-max-age 需要时长}; shift ;;
+    --supply-max-age=*) SUPPLY_MAX_AGE=${1#*=} ;;
     --cron-dir) CRON_DIR=${2:?--cron-dir 需要目录}; shift ;;
     --cron-dir=*) CRON_DIR=${1#*=} ;;
     --cron-file|--crontab-file) CRON_FILE=${2:?--cron-file 需要文件}; shift ;;
@@ -187,6 +191,8 @@ case "$ACTION" in
       fi
       "$DOCKER" exec "$DASH_CONTAINER" "$DASH_BRIDGE" db health -db "$DASH_DB" -json
       echo "dash db read: ok ($DASH_CONTAINER:$DASH_DB)"
+      echo "== supply freshness (max age $SUPPLY_MAX_AGE) =="
+      "$DOCKER" exec "$DASH_CONTAINER" "$DASH_BRIDGE" db supply -db "$DASH_DB" -max-age "$SUPPLY_MAX_AGE"
     fi
     ;;
   status)

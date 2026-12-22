@@ -60,9 +60,15 @@ func dbCollectDash(o dashCollectCLIOptions) {
 		}
 		if o.jsonOut {
 			writeJSON(os.Stdout, res)
+			if !res.OK {
+				os.Exit(1)
+			}
 			return
 		}
 		fmt.Printf("%s\n", res.Summary())
+		if !res.OK {
+			os.Exit(1)
+		}
 		return
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

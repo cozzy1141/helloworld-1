@@ -23,7 +23,13 @@ func setMigrationRegistry(t *testing.T, list []migration) {
 }
 
 func legacyRegistryCopy() []migration {
-	return append([]migration(nil), migrations...)
+	out := make([]migration, 0, len(migrations))
+	for _, m := range migrations {
+		if m.Version > 0 {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 func testTimestampMigration(id, sql string) migration {
@@ -183,8 +189,8 @@ func TestTimestampMigrationIsSchemaNewerForOldRegistry(t *testing.T) {
 	}
 	ids := ledgerIDs(t, applied.db)
 	version := ids[id]
-	if version <= int64(CurrentSchemaVersion) {
-		t.Fatalf("timestamp migration version=%d, old binary MAX check only triggers above %d", version, CurrentSchemaVersion)
+	if version <= int64(laneEventsSchemaVersion) {
+		t.Fatalf("timestamp migration version=%d, must sort above frozen legacy high-water %d", version, laneEventsSchemaVersion)
 	}
 	if err := applied.Close(); err != nil {
 		t.Fatal(err)

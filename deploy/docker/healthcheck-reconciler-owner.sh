@@ -19,13 +19,35 @@ case "$(printf '%s' "${BRIDGE_RECONCILER_ENABLED:-1}" | tr '[:upper:]' '[:lower:
     ;;
 esac
 
+# Materialization escape hatches mirror the entrypoint. With them ON (default),
+# health must not report green while the corresponding tables are empty; with a
+# switch explicitly OFF, healthy-idle is allowed for only that table group.
+MATERIALIZE_RAW="${BRIDGE_OWNER_MATERIALIZE:-1}"
+case "$(printf '%s' "$MATERIALIZE_RAW" | tr '[:upper:]' '[:lower:]')" in
+  1|true|yes|on) REQUIRE_MATERIALIZE=1 ;;
+  0|false|no|off) REQUIRE_MATERIALIZE=0 ;;
+  *)
+    printf 'healthcheck-reconciler-owner: invalid BRIDGE_OWNER_MATERIALIZE\n' >&2
+    exit 1
+    ;;
+esac
+PIPELINE_RAW="${BRIDGE_OWNER_PIPELINE:-1}"
+case "$(printf '%s' "$PIPELINE_RAW" | tr '[:upper:]' '[:lower:]')" in
+  1|true|yes|on) REQUIRE_PIPELINE=1 ;;
+  0|false|no|off) REQUIRE_PIPELINE=0 ;;
+  *)
+    printf 'healthcheck-reconciler-owner: invalid BRIDGE_OWNER_PIPELINE\n' >&2
+    exit 1
+    ;;
+esac
+
 bin="${BRIDGE_BIN:-/usr/local/bin/bridge}"
 db="${BRIDGE_DB:-/home/bridge/.local/state/bridge/bridge.db}"
 max_age="${BRIDGE_RECONCILER_HEALTH_MAX_AGE:-3m}"
 
 status_json="$("$bin" reconciler-owner status -db "$db" -max-age "$max_age" -json)"
 
-python3 - "$status_json" "$db" <<'PY'
+python3 - "$status_json" "$db" "$REQUIRE_MATERIALIZE" "$REQUIRE_PIPELINE" <<'PY'
 import json
 import sqlite3
 import sys
@@ -49,7 +71,12 @@ else:
     if not status.get("latest_tick"):
         errors.append("latest_tick is empty")
     counts = status.get("counts") or {}
-    for table in ("lanes", "lane_events", "dynconc_ticks", "dynconc_state"):
+    tables = ["lanes", "lane_events", "dynconc_ticks", "dynconc_state"]
+    if sys.argv[3] == "1":
+        tables += ["lane_queue", "lane_bindings"]
+    if sys.argv[4] == "1":
+        tables += ["changes", "trains", "pipeline_events"]
+    for table in tables:
         try:
             n = int(counts.get(table, 0))
         except Exception:
