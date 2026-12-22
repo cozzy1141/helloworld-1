@@ -179,3 +179,112 @@ func supplyPoolByName(sum SupplySummary, name string) *SupplyPoolSummary {
 	}
 	return nil
 }
+
+// TestSupplyStaleGapOpensAlert reproduces the production symptom: the ledger
+// stopped updating for hours, but no supply alert was opened. A sample round
+// that arrives after a gap longer than SampleMaxGapMS must open a durable
+// watermark_stale alert instead of silently resuming.
+func TestSupplyStaleGapOpensAlert(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, Options{Path: filepath.Join(t.TempDir(), "bridge.db"), NoRegister: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	pol := DefaultSupplyPolicy()
+	base := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC).UnixMilli()
+	in := SupplyWatermarkInput{ObservedAtMS: base, Policy: pol}
+	if tr, err := st.RecordSupplyWatermark(ctx, in); err != nil || len(tr) != 0 {
+		t.Fatalf("initial sample: transitions=%v err=%v", tr, err)
+	}
+
+	// 2h48m later: mirrors the keeper observation (04:33 -> 07:21) with no
+	// samples in between.
+	in.ObservedAtMS = base + (2*60+48)*60*1000
+	tr, err := st.RecordSupplyWatermark(ctx, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasSupplyTransition(tr, "watermark_stale", "supply", SupplyAlertOpen) {
+		t.Fatalf("stale gap did not open watermark_stale alert: %v", tr)
+	}
+	sum, err := st.SupplySummary(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasOpenSupplyAlert(sum, "watermark_stale:supply") {
+		t.Fatalf("open alerts=%v, want watermark_stale:supply", sum.OpenAlerts)
+	}
+
+	// The next healthy round must not open a duplicate alert.
+	in.ObservedAtMS += 60 * 1000
+	tr, err = st.RecordSupplyWatermark(ctx, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasSupplyTransition(tr, "watermark_stale", "supply", SupplyAlertOpen) {
+		t.Fatalf("duplicate open transition on healthy round: %v", tr)
+	}
+}
+
+func TestSupplyStaleAlertHoldsThenCloses(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, Options{Path: filepath.Join(t.TempDir(), "bridge.db"), NoRegister: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	pol := DefaultSupplyPolicy()
+	pol.StaleHoldMS = 2 * 60 * 1000
+	base := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC).UnixMilli()
+	in := SupplyWatermarkInput{ObservedAtMS: base, Policy: pol}
+	if _, err := st.RecordSupplyWatermark(ctx, in); err != nil {
+		t.Fatal(err)
+	}
+	in.ObservedAtMS = base + 16*60*1000
+	if tr, err := st.RecordSupplyWatermark(ctx, in); err != nil || !hasSupplyTransition(tr, SupplyRuleWatermarkStale, "supply", SupplyAlertOpen) {
+		t.Fatalf("gap: transitions=%v err=%v", tr, err)
+	}
+	in.ObservedAtMS += 60 * 1000
+	if tr, err := st.RecordSupplyWatermark(ctx, in); err != nil || len(tr) != 0 {
+		t.Fatalf("held alert must not close or reopen: transitions=%v err=%v", tr, err)
+	}
+	in.ObservedAtMS += 2 * 60 * 1000
+	if tr, err := st.RecordSupplyWatermark(ctx, in); err != nil || !hasSupplyTransition(tr, SupplyRuleWatermarkStale, "supply", SupplyAlertClosed) {
+		t.Fatalf("hold expiry: transitions=%v err=%v", tr, err)
+	}
+}
+
+func TestSupplyStaleAlertEscapeHatch(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, Options{Path: filepath.Join(t.TempDir(), "bridge.db"), NoRegister: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	pol := DefaultSupplyPolicy()
+	pol.StaleAlertDisabled = true
+	base := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC).UnixMilli()
+	in := SupplyWatermarkInput{ObservedAtMS: base, Policy: pol}
+	if _, err := st.RecordSupplyWatermark(ctx, in); err != nil {
+		t.Fatal(err)
+	}
+	in.ObservedAtMS = base + 16*60*1000
+	tr, err := st.RecordSupplyWatermark(ctx, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tr) != 0 {
+		t.Fatalf("escape hatch must suppress stale transitions: %v", tr)
+	}
+	sum, err := st.SupplySummary(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasOpenSupplyAlert(sum, "watermark_stale:supply") {
+		t.Fatalf("escape hatch must suppress stale alert: %v", sum.OpenAlerts)
+	}
+}

@@ -229,9 +229,9 @@ func tablePresence(ctx context.Context, db *sql.DB) (watermark, alerts bool, err
 // View returns the freshness-annotated view of one pool. Fresh means the
 // ledger row explicitly observed the relay source (relay_observed=1) and the
 // row timestamp is within maxAgeMS. A row whose relay observation was stale
-// at write time, or whose age exceeds the window now, is StatusStale while
-// retaining a last-known nonzero number for diagnosis. An unobserved zero is
-// omitted: it is the column default, not a measured agent count.
+// at write time, or whose age exceeds the window now, is StatusStale and its
+// counts are omitted: a stale number is UNKNOWN, never a current measurement.
+// Only the timestamp and age remain so callers can explain the staleness.
 func (s Summary) View(pool string, nowMS, maxAgeMS int64) PoolView {
 	v := PoolView{Pool: pool, Status: StatusNoData}
 	if maxAgeMS <= 0 {
@@ -252,12 +252,13 @@ func (s Summary) View(pool string, nowMS, maxAgeMS int64) PoolView {
 	}
 	v.ObservedAtMS = &at
 	v.AgeS = &age
-	// relay_observed=0 且值为 0 时，0 只是列默认值，不能冒充“观测到 0 台”。
-	// 非零值仍保留为上次已知数，并由 StatusStale 标明不新鲜。
-	if p.RelayObserved || relay != 0 {
-		v.RelayAgents = &relay
-	}
 	v.RelayObserved = p.RelayObserved
+	if !p.RelayObserved || !fresh(at, nowMS, maxAgeMS) {
+		v.Status = StatusStale
+		return v
+	}
+	// Fresh observation: a real zero is a measurement and is kept.
+	v.RelayAgents = &relay
 	if p.ProviderObserved {
 		active := p.ProviderActive
 		diff := p.ActiveMinusAgents
@@ -268,11 +269,7 @@ func (s Summary) View(pool string, nowMS, maxAgeMS int64) PoolView {
 		v.CooldownUntilMax = &cool
 	}
 	v.SuccessorState = p.SuccessorState
-	if p.RelayObserved && fresh(at, nowMS, maxAgeMS) {
-		v.Status = StatusOK
-	} else {
-		v.Status = StatusStale
-	}
+	v.Status = StatusOK
 	return v
 }
 

@@ -38,6 +38,7 @@ const (
 	SupplyRuleActiveGap      = "active_agents_gap"
 	SupplyRuleTelemetry      = "telemetry_growth"
 	SupplyRuleDiskFree       = "disk_free_low"
+	SupplyRuleWatermarkStale = "watermark_stale"
 
 	SupplyAlertOpen   = "open"
 	SupplyAlertClosed = "closed"
@@ -58,6 +59,8 @@ type SupplyPolicy struct {
 	TelemetryMinSpanMS   int64 `json:"telemetry_min_span_ms"`
 	SampleMaxGapMS       int64 `json:"sample_max_gap_ms"`
 	RelayMaxAgeMS        int64 `json:"relay_max_age_ms"`
+	StaleHoldMS          int64 `json:"stale_hold_ms"`
+	StaleAlertDisabled   bool  `json:"stale_alert_disabled,omitempty"`
 }
 
 // DefaultSupplyPolicy: total relay agents <=1 for 15m; any pool <2
@@ -79,6 +82,7 @@ func DefaultSupplyPolicy() SupplyPolicy {
 		TelemetryMinSpanMS:   60 * 60 * 1000,
 		SampleMaxGapMS:       15 * 60 * 1000,
 		RelayMaxAgeMS:        5 * 60 * 1000,
+		StaleHoldMS:          60 * 60 * 1000,
 	}
 }
 
@@ -119,6 +123,9 @@ func (p SupplyPolicy) normalized() SupplyPolicy {
 	}
 	if p.RelayMaxAgeMS <= 0 {
 		p.RelayMaxAgeMS = d.RelayMaxAgeMS
+	}
+	if p.StaleHoldMS <= 0 {
+		p.StaleHoldMS = d.StaleHoldMS
 	}
 	return p
 }
@@ -603,8 +610,19 @@ func (s *Store) RecordSupplyWatermark(ctx context.Context, in SupplyWatermarkInp
 		if err != nil {
 			return err
 		}
-		transitions, err = evaluateSupplyAlertsTx(ctx, tx, in, samples, pools)
-		return err
+		staleTr, err := evaluateSupplyStaleTx(ctx, tx, in)
+		if err != nil {
+			return err
+		}
+		alertTrs, err := evaluateSupplyAlertsTx(ctx, tx, in, samples, pools)
+		if err != nil {
+			return err
+		}
+		if staleTr != nil {
+			transitions = append(transitions, *staleTr)
+		}
+		transitions = append(transitions, alertTrs...)
+		return nil
 	})
 	if err != nil {
 		return nil, err
@@ -759,6 +777,82 @@ func supplyDur(ms int64) string {
 		return "0s"
 	}
 	return time.Duration(ms * int64(time.Millisecond)).String()
+}
+
+// evaluateSupplyStaleTx alerts when a new round arrives after a gap longer
+// than SampleMaxGapMS. This is the only rule that looks at the previous sample
+// rather than the current one: a stopped collector cannot evaluate anything,
+// but the first round after the stop must not silently resume. The alert is
+// held for StaleHoldMS after recovery so a keeper poll can still see it.
+func evaluateSupplyStaleTx(ctx context.Context, tx *sql.Tx, in SupplyWatermarkInput) (*SupplyAlertTransition, error) {
+	pol := in.Policy
+	nowMS := in.ObservedAtMS
+	var prevAtMS int64
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(observed_at_ms),0) FROM pool_watermark
+		WHERE observed_at_ms < ?`, nowMS).Scan(&prevAtMS); err != nil {
+		return nil, fmt.Errorf("bridgedb: supply stale lookup: %w", err)
+	}
+	ageMS := nowMS - prevAtMS
+	staleNow := prevAtMS > 0 && ageMS > pol.SampleMaxGapMS
+
+	dedupe := SupplyRuleWatermarkStale + ":supply"
+	var openID, openSummary string
+	var openedAtMS int64
+	err := tx.QueryRowContext(ctx, `SELECT alert_id,summary,opened_at_ms FROM supply_alerts
+		WHERE dedupe_key=? AND state='open' LIMIT 1`, dedupe).Scan(&openID, &openSummary, &openedAtMS)
+	hasOpen := err == nil
+	if err != nil && err != sql.ErrNoRows {
+		return nil, fmt.Errorf("bridgedb: supply stale alert lookup %s: %w", dedupe, err)
+	}
+	if pol.StaleAlertDisabled {
+		return nil, nil
+	}
+	if staleNow {
+		summary := fmt.Sprintf("supply watermark stale: last sample %s old > %s (observed_at_ms=%d)",
+			supplyDur(ageMS), supplyDur(pol.SampleMaxGapMS), prevAtMS)
+		if hasOpen {
+			if _, err := tx.ExecContext(ctx, `UPDATE supply_alerts SET last_seen_at_ms=?,
+				observed_value=?,threshold_value=?,summary=?,updated_at_ms=? WHERE alert_id=?`,
+				nowMS, float64(ageMS), float64(pol.SampleMaxGapMS), summary, nowMS, openID); err != nil {
+				return nil, err
+			}
+			return nil, nil
+		}
+		alertID := StableID("supply_alert", fmt.Sprintf("%s\x00%d", dedupe, nowMS))
+		if _, err := tx.ExecContext(ctx, `INSERT INTO supply_alerts
+			(alert_id,dedupe_key,rule,object,state,severity,opened_at_ms,last_seen_at_ms,
+			 closed_at_ms,observed_value,threshold_value,summary,updated_at_ms)
+			VALUES(?,?,?,'supply','open','critical',?,?,0,?,?,?,?)`,
+			alertID, dedupe, SupplyRuleWatermarkStale, nowMS, nowMS,
+			float64(ageMS), float64(pol.SampleMaxGapMS), summary, nowMS); err != nil {
+			return nil, fmt.Errorf("bridgedb: supply stale alert open %s: %w", dedupe, err)
+		}
+		return &SupplyAlertTransition{
+			AlertID: alertID, DedupeKey: dedupe, Rule: SupplyRuleWatermarkStale, Object: "supply",
+			State: SupplyAlertOpen, Marker: supplyMarker(SupplyRuleWatermarkStale, "supply", SupplyAlertOpen),
+			Summary: summary, ObservedAtMS: nowMS,
+		}, nil
+	}
+	if !hasOpen {
+		return nil, nil
+	}
+	if nowMS-openedAtMS < pol.StaleHoldMS {
+		if _, err := tx.ExecContext(ctx, `UPDATE supply_alerts SET last_seen_at_ms=?,updated_at_ms=?
+			WHERE alert_id=?`, nowMS, nowMS, openID); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE supply_alerts SET state='closed',
+		closed_at_ms=?,last_seen_at_ms=?,updated_at_ms=? WHERE alert_id=? AND state='open'`,
+		nowMS, nowMS, nowMS, openID); err != nil {
+		return nil, fmt.Errorf("bridgedb: supply stale alert close %s: %w", dedupe, err)
+	}
+	return &SupplyAlertTransition{
+		AlertID: openID, DedupeKey: dedupe, Rule: SupplyRuleWatermarkStale, Object: "supply",
+		State: SupplyAlertClosed, Marker: supplyMarker(SupplyRuleWatermarkStale, "supply", SupplyAlertClosed),
+		Summary: "recovered: " + openSummary, ObservedAtMS: nowMS,
+	}, nil
 }
 
 func applySupplyRuleTx(ctx context.Context, tx *sql.Tx, samples []supplyWatermarkSample,

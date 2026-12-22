@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/stickland1101/bridge/internal/bridgedb"
@@ -47,6 +48,11 @@ func SupplyPolicyFromEnv() bridgedb.SupplyPolicy {
 	i64Env("BRIDGE_SUPPLY_TELEMETRY_MIN_SPAN_MS", &p.TelemetryMinSpanMS)
 	i64Env("BRIDGE_SUPPLY_SAMPLE_MAX_GAP_MS", &p.SampleMaxGapMS)
 	i64Env("BRIDGE_SUPPLY_RELAY_MAX_AGE_MS", &p.RelayMaxAgeMS)
+	i64Env("BRIDGE_SUPPLY_STALE_HOLD_MS", &p.StaleHoldMS)
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("BRIDGE_SUPPLY_WATCH_DISABLED"))) {
+	case "1", "true", "yes", "on":
+		p.StaleAlertDisabled = true
+	}
 	return p
 }
 
