@@ -1,3 +1,10 @@
 tests/test_account_prep.py	0	17 passed in 10.44s
 tests/test_acp_agent_env_migrate.py	0	4 passed in 1.51s
 tests/test_acp_env.py	0	8 passed in 2.17s
+tests/test_admin_app.py	0	49 passed, 1 skipped in 152.59s (0:02:32)
+tests/test_admin_drive.py	0	34 passed in 81.57s (0:01:21)
+tests/test_admin_ensure_rotation_gate.py	0	10 passed in 4.99s
+tests/test_admin_extended.py	0	25 passed in 53.36s
+tests/test_admin_lease_routes.py	0	15 passed in 44.20s
+tests/test_admin_leased_pools.py	0	22 passed in 48.18s
+tests/test_bench_matmul.py	0	8 passed in 1.29s
