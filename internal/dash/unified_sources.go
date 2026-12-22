@@ -337,6 +337,11 @@ func metaBool(m map[string]any, key string) bool {
 	return false
 }
 
+func metaHasNumber(m map[string]any, key string) bool {
+	_, ok := m[key].(float64)
+	return ok
+}
+
 func backendFromComponent(r bridgedb.DashComponent) Backend {
 	m := metadataMap(r.MetadataJSON)
 	b := Backend{
@@ -349,11 +354,15 @@ func backendFromComponent(r bridgedb.DashComponent) Backend {
 		Priority:    r.Priority,
 		MaxSessions: r.MaxSessions,
 		Sessions:    metaInt64(m, "sessions"),
-		MaxJobs:     int(metaInt64(m, "max_jobs")),
-		LatencyMS:   metaInt64(m, "latency_ms"),
-		Active:      metaInt64(m, "active"),
-		Note:        metaString(m, "note"),
-		Fresh:       true,
+		// components 快照只有 metadata 里显式带 sessions/free_sessions
+		// 才代表观测值；缺字段时不能把默认 0 当真实会话数。
+		SessionsObserved: metaHasNumber(m, "sessions") ||
+			(metaHasNumber(m, "free_sessions") && r.MaxSessions > 0),
+		MaxJobs:   int(metaInt64(m, "max_jobs")),
+		LatencyMS: metaInt64(m, "latency_ms"),
+		Active:    metaInt64(m, "active"),
+		Note:      metaString(m, "note"),
+		Fresh:     true,
 	}
 	if b.RuntimeKind == "" {
 		switch r.Kind {

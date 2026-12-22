@@ -32,7 +32,13 @@ type ProviderSessions struct {
 	Active int64 `json:"active"`
 	Max    int   `json:"max"`
 
-	maxKnown bool
+	maxKnown    bool
+	activeKnown bool
+}
+
+// ActiveKnown 表示 sessions.active 是否为显式上报值（不是缺失默认 0）。
+func (s ProviderSessions) ActiveKnown() bool {
+	return s.activeKnown || s.Active > 0
 }
 
 // MaxKnown 表示 sessions.max 是否为已知正整数容量。
@@ -78,11 +84,12 @@ func (s *ProviderSessions) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
-	active, _ := decodeProviderInt(raw.Active)
+	active, activeOK := decodeProviderInt(raw.Active)
 	maxVal, maxOK := decodeProviderInt(raw.Max)
 	maxInt := int(maxVal)
 	s.Active = active
 	s.Max = maxInt
+	s.activeKnown = activeOK
 	s.maxKnown = maxOK && maxInt > 0
 	return nil
 }
@@ -486,6 +493,7 @@ func providerCards(statuses []ProviderStatus, priorityByName map[string]int, now
 				Load1:              b.Load,
 				MemPct:             b.MemPct,
 				Sessions:           b.Sessions.Active,
+				SessionsObserved:   b.Sessions.ActiveKnown(),
 				MaxSessions:        b.Sessions.Max,
 				MaxSessionsUnknown: !b.Sessions.MaxKnown(),
 				Status:             b.State,

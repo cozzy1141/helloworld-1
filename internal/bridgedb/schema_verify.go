@@ -69,6 +69,12 @@ var requiredSchemaTables = []schemaTableRequirement{
 		Name:        "pipeline_events",
 		Columns:     []string{"event_id", "event_key", "change_id", "train_id", "lane_id", "kind", "from_state", "to_state", "source", "reason", "payload_json", "created_at_ms"},
 	},
+	{
+		Version:     trainChangesSchemaVersion,
+		MigrationID: "20261222072121_train_changes",
+		Name:        "train_changes",
+		Columns:     []string{"train_id", "change_id", "repo", "branch", "lane_id", "head_sha", "marker", "state", "phase", "source", "payload_json", "created_at_ms", "updated_at_ms"},
+	},
 }
 
 var requiredSchemaIndexes = []schemaIndexRequirement{
@@ -87,6 +93,9 @@ var requiredSchemaIndexes = []schemaIndexRequirement{
 	{Version: pipelineTablesSchemaVersion, MigrationID: "20261221214736_pipeline_tables", Name: "idx_pipeline_events_train"},
 	{Version: pipelineTablesSchemaVersion, MigrationID: "20261221214736_pipeline_tables", Name: "idx_pipeline_events_lane"},
 	{Version: pipelineTablesSchemaVersion, MigrationID: "20261221214736_pipeline_tables", Name: "idx_pipeline_events_kind_created"},
+	{Version: trainChangesSchemaVersion, MigrationID: "20261222072121_train_changes", Name: "idx_train_changes_change"},
+	{Version: trainChangesSchemaVersion, MigrationID: "20261222072121_train_changes", Name: "idx_train_changes_lane"},
+	{Version: trainChangesSchemaVersion, MigrationID: "20261222072121_train_changes", Name: "idx_train_changes_updated"},
 }
 
 type schemaQueryer interface {
