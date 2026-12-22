@@ -23,10 +23,10 @@ Production apply remains **UNKNOWN / not enabled** here. 8067's settlement is
 
 | Condition | Observed | Result |
 |---|---|---|
-| Lease/sandbox host | `89d8a1af1ec2` | recorded; a 12-hex hostname alone is **not** proof of sandbox |
+| Lease/sandbox host | `6e0505822068` (final run; earlier run `89d8a1af1ec2` after migration) | recorded; a 12-hex hostname alone is **not** proof of sandbox |
 | `/work/bridge` is a git repo | `git rev-parse --is-inside-work-tree` = `true` | PASS |
 | Remote via broker | `origin` host `code.stickland.top`; `url.*.insteadOf` rewrite for github.com present | PASS |
-| Disk free | `df -Pk /` → 104 GiB available (Gate0 requires ≥20 GiB) | PASS |
+| Disk free | `df -Pk /` → 105 GiB available (Gate0 requires ≥20 GiB) | PASS |
 
 Isolated clone created with a local no-hardlink clone and `origin` re-pointed to the
 broker URL from `/work/bridge`; no anonymous direct github.com access, no credential
@@ -121,7 +121,7 @@ Absent state is **UNKNOWN**, not PASS; no production path was written.
 
 | Query | Command | rc | Observed |
 |---|---|---|---|
-| disk | `df -B1 /` | 0 | 115658190848 total, ~111.4 GB available (4%) |
+| disk | `df -B1 /` | 0 | 115658190848 total, ~113.0 GB available (3%) |
 | heartbeat stat | `stat -c 'size=%s mtime=%Y path=%n' $STATE_DIR/disk-retention-heartbeat.json` | 1 | absent |
 | heartbeat parse | `python3 -c '...json...' $STATE_DIR/disk-retention-heartbeat.json` | 1 | absent |
 | systemd active | `systemctl is-active bridge-disk-retention.timer` | 1 | not active |
