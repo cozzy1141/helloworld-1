@@ -71,4 +71,6 @@ restoration actually active. Covered by the guard's `active === true` check.
 - Debts (into PLAN): merge/deploy/canary out of scope (UNKNOWN); historical
   unnamed duplicate rows created before fix are not auto-cleaned (separate
   evaluation); pre-existing `reports/oa-verify42-unnamed-dup-20261222/` remains
-  immutable history and is not rewritten.
+  immutable history and is not rewritten; pre-existing whole-tree script tsc
+  warnings remain (overall script rc=0, `typecheck:app` rc=0); historical
+  unnamed duplicate rows are not auto-cleaned; merge/deploy remains out of scope.
