@@ -64,3 +64,14 @@ is unchanged; only the displayed header counts stop drifting.
   local refs/reports and verify42 worktree); only `wave3-app.tsx` shared with
   verify42 session-refresh (different boot-register hunk vs picker hunk),
   no overlapping edits in `modelPicker.ts`.
+
+## Settlement 2026-12-22 (continued from 7839 checkpoint)
+
+- Status: fix complete; focused regression, whole-tree typecheck, whole-tree
+  suite, bundle-fresh gate, wrangler HTTP smoke and real-Chromium picker smoke
+  all green. Branch pushed; marker `OA-MODEL-GROUP-DRIFT2-DONE`.
+- Debts (out of scope here): merge into beta/main, deploy and canary = UNKNOWN.
+  `7864` conflict check = UNKNOWN (no ref exists); re-check when it appears.
+  Beta moved to `ba457dc` after this branch's base `66bb65b`; not merged here by
+  instruction. Browser smoke depends on an ad-hoc Playwright install, not a
+  repo dependency.
