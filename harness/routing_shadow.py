@@ -283,7 +283,13 @@ class Decision:
     selected: bool = False
 
 
-def _num(value: Any, *, integer: bool = False, minimum: float | None = None) -> Any:
+def _num(
+    value: Any,
+    *,
+    integer: bool = False,
+    minimum: float | None = None,
+    maximum: float | None = None,
+) -> Any:
     """只接受真数字（bool 不算），否则返回 None；不猜、不转换字符串。"""
     if isinstance(value, bool):
         return None
@@ -298,6 +304,8 @@ def _num(value: Any, *, integer: bool = False, minimum: float | None = None) -> 
         else:
             return None
     if minimum is not None and out < minimum:
+        return None
+    if maximum is not None and out > maximum:
         return None
     return out
 
@@ -325,7 +333,8 @@ def _merge_health(c: Candidate, health: Health) -> None:
         "est_mb": ("est_mb", True, 0),
     }
     for key, (attr, integer, minimum) in mapping.items():
-        value = _num(doc.get(key), integer=integer, minimum=minimum)
+        maximum = 1.0 if key == "spawn_success" else None
+        value = _num(doc.get(key), integer=integer, minimum=minimum, maximum=maximum)
         if value is not None:
             setattr(c, attr, value)
     if isinstance(doc.get("draining"), bool):
@@ -362,17 +371,19 @@ def candidate_from_entry(entry: dict[str, Any], index: int, timeout: float = 3.0
     if isinstance(entry.get("env_tier"), str) and entry["env_tier"].strip():
         c.env_tier = entry["env_tier"].strip()
 
+    url = entry.get("url")
+    if isinstance(url, str) and url.strip():
+        c.url = url.strip()
+        _merge_health(c, probe_health(c.url, timeout=timeout))
+
     if local:
+        # 本机 /proc/cgroup 是直接实测，优先级高于 relay 自报的同名字段；
+        # health 仍可补充 sessions/spawn_success 等本机读不到的稳定性输入。
         metrics = measure_local()
         for key, value in metrics.items():
             setattr(c, key, value)
         if not c.os:
             c.os = str(metrics.get("os") or "")
-
-    url = entry.get("url")
-    if isinstance(url, str) and url.strip():
-        c.url = url.strip()
-        _merge_health(c, probe_health(c.url, timeout=timeout))
     return c
 
 

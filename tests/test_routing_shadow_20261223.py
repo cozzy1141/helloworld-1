@@ -184,6 +184,23 @@ class HealthTest(unittest.TestCase):
         self.assertEqual(c.cpu_cores, 0)
         self.assertEqual(c.mem_avail_mb, 0)
 
+    def test_out_of_range_spawn_success_is_rejected(self):
+        _Relay.payload = {"os": "windows", "spawn_success": 1.5}
+        c = rs.candidate_from_entry({"name": "relay", "url": self.url}, 0)
+        self.assertEqual(c.spawn_success, -1.0)
+
+    def test_local_proc_measurement_wins_over_relay_self_report(self):
+        _Relay.payload = {"os": "windows", "cpu_cores": 999, "mem_avail_mb": 1}
+        c = rs.candidate_from_entry(
+            {"name": "local", "kind": "local", "url": self.url}, 0
+        )
+        real = rs.measure_local()
+        self.assertEqual(c.cpu_cores, real["cpu_cores"])
+        self.assertEqual(c.mem_avail_mb, real["mem_avail_mb"])
+        self.assertEqual(c.os, real["os"])
+        # health 补充的稳定性字段仍保留。
+        self.assertEqual(c.health, "online")
+
     def test_unreachable_is_unknown_not_exception(self):
         h = rs.probe_health("http://127.0.0.1:1/v1/health", timeout=0.5)
         self.assertEqual(h.status, "unreachable")
