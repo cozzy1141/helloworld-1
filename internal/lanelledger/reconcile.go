@@ -584,7 +584,10 @@ func classifyLane(l Lane, tail lanequeue.TailEvidence, tailOK bool, size, stoppe
 func classifyLaneWithPrev(l Lane, tail lanequeue.TailEvidence, tailOK, hasTranscript bool, prevBytes, size, stopped int64, nowMS int64, opts ReconcileOptions) (class, reason, wantState, failure string) {
 	state := CanonicalState(l.State)
 	terminal := isTerminalLaneState(state)
-	age := nowMS - firstNonZero(l.DispatchedAt, l.QueuedAt, l.CreatedAt)
+	latest := firstNonZero(l.DispatchedAt, l.QueuedAt, l.CreatedAt)
+	latest = maxInt64(latest, l.LastProgressAt)
+	latest = maxInt64(latest, l.HeartbeatAt)
+	age := nowMS - latest
 	if age < 0 {
 		age = 0
 	}

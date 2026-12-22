@@ -191,3 +191,22 @@ FAIL；合计 `pass=1 fail=13`，进程退出码 `1`。
   失败优先，不回退既有断言。
 - 相关测试/冒烟：本 lane 仅新增脚本与文档，无 Go 模块改动；冒烟为真实运行
   上述验收脚本，rc=1 与失败清单已记录在本文第 5 节。
+
+
+## 8. S1 实现登记面清单
+
+S1 已按上述冻结契约落地，登记面如下（详细结算见
+`docs/lane-interrupt-s1-settlement-20261222.md`）：
+
+- `internal/lanequeue/settle.go`：尾部证据补 `error/status/toolName`，输出
+  `GatewayInterrupted`、`RepeatedToolCalls/RepeatedTool`。
+- `internal/lanelledger/reconcile.go`：7 类分类、停长 disposition 落库 +
+  `lane_events(kind='disposition')`、`spawn_no_ext` 自动 requeue、
+  `ReconcileRow` 暴露 `disposition/disposition_at_ms/requeued`。
+- `internal/lanelledger/store.go`：修复 `touchLane` evidence-only 写被
+  no-op 判定跳过的问题。
+- `internal/lanelledger/claim.go`、`cmd/bridge/lanelledger.go`：新增
+  lane-level `claim`（200/409、token/epoch）。
+- `internal/lanelledger/types.go`、`eval.go`、`internal/dash/lane_ledger.go`：
+  统一账本读模型派生并暴露 `interrupt_reconciliation`。
+- 验收脚本断言未改；最终隔离真二进制验收 `pass=19 fail=0 rc=0`。
