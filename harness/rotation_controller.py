@@ -62,6 +62,7 @@ import disk_guard as dg
 import logging_setup
 import relay_policy
 import rotation as rot
+import scheduler as sch
 import survival_tiers
 
 logger = logging_setup.get_logger("rotation")
@@ -613,26 +614,39 @@ def read_relay_target_evidence(
     doc = _read_json(path or default_relay_status_path()) or {}
     groups = doc.get("groups") if isinstance(doc.get("groups"), list) else []
     agent_backends: set[str] = set()
-    has_backend_agents = False
+    #: 每个 group：(该 group 声明的 backend 名, agents 里的 backend 名或 None)。
+    #: None = 该 group 没给 agents 列表（无证据）。否定判断（“列表里没有它
+    #: → 没有执行端”）只能落在声明了该 backend 的每个 group 都有 agents 证据时，
+    #: 否则多 group（colab relay / kaggle relay 各一个）会互相串证。
+    group_agents: list[tuple[set[str], set[str] | None]] = []
     for group in groups:
         if not isinstance(group, dict):
             continue
+        declared = {
+            item.get("name")
+            for item in (group.get("backend_states") or [])
+            if isinstance(item, dict) and isinstance(item.get("name"), str)
+        }
         raw = group.get("agents")
         if not isinstance(raw, list):
+            if declared:
+                group_agents.append((declared, None))
             continue
+        names: set[str] = set()
         for agent in raw:
             if not isinstance(agent, dict):
                 continue
             backend = agent.get("backend")
             if isinstance(backend, str) and backend:
-                has_backend_agents = True
-                agent_backends.add(backend)
+                names.add(backend)
             name = agent.get("name")
             # 只有恰好等于已知 backend 名时才当作 backend 证据；
             # "pi"/"claude" 这类 agent 类型名不能误判成后端在线。
             if isinstance(name, str) and name in states:
-                has_backend_agents = True
-                agent_backends.add(name)
+                names.add(name)
+        if declared:
+            group_agents.append((declared, names))
+        agent_backends |= names
     evidence: dict[str, dict[str, Any]] = {}
     for name, state in states.items():
         port = _addr_port(state.get("addr"))
@@ -652,9 +666,12 @@ def read_relay_target_evidence(
                     break
         if connected is None and name in agent_backends:
             connected = True
-        if connected is None and has_backend_agents and name not in agent_backends:
-            # group.agents 明确列了 backend，这里没有 → 该端没有执行端。
-            connected = False
+        if connected is None and name not in agent_backends:
+            # 只有“声明了该 backend 的每个 group 都给了 agents 列表、且都没有它”
+            # 才是明确的“没有执行端”；任一 group 缺 agents 字段 → 未知（None）。
+            owning = [names for declared, names in group_agents if name in declared]
+            if owning and all(names is not None and name not in names for names in owning):
+                connected = False
         if connected is None and not state.get("listen"):
             connected = False
         evidence[name] = {
@@ -2206,6 +2223,100 @@ class RotationController:
             "warnings": list(warnings),
         }
 
+    def _relay_policy_port_for_create(self, account: str, backend: str) -> int:
+        """取本次 CreateLease 目标 backend 的监听端口（映射/生效配置同源）。"""
+        cfg = self.account_configs.get(account)
+        if cfg is not None and (not backend or cfg.backend == backend):
+            try:
+                return int(cfg.port)
+            except (TypeError, ValueError):
+                pass
+        entry = (self._account_map.get("accounts") or {}).get(account)
+        if isinstance(entry, dict) and (
+            not backend or str(entry.get("backend") or "") == backend
+        ):
+            try:
+                return int(entry.get("port") or 0)
+            except (TypeError, ValueError):
+                pass
+        for cfg in self.account_configs.values():
+            if cfg.backend == backend:
+                try:
+                    return int(cfg.port)
+                except (TypeError, ValueError):
+                    continue
+        return 0
+
+    def _policy_owned_by_pending_migration(self, backend: str) -> bool:
+        """primary 迁移的 pending/verifying 阶段由迁移状态机独占该 backend 策略。
+
+        迁移期间 lease 仍在旧端口创建时，不能被创建路径把策略写回旧端口
+        （否则迁移目标端口永远不监听，回到 L5R2）。
+        """
+        migrations = self._account_map.get("migrations") or {}
+        if not isinstance(migrations, dict):
+            return False
+        for item in migrations.values():
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("backend") or "") != backend:
+                continue
+            state = str(item.get("state") or "")
+            if state in ("pending", "verifying"):
+                return True
+        return False
+
+    def _ensure_policy_before_create(
+        self, account: str, backend: str
+    ) -> bool:
+        """CreateLease 前把 backend 监听策略写好：补位必须真的注册到 relay。
+
+        旧实现只在 primary 迁移/改派冲突时写策略；自动映射出的新 backend
+        （``colab-e/f`` 等）没有模板对应文件，create 成功却永远不会在 relay
+        监听，探活失败 → 不计 serviceable → 反复补位烧预算。这里复用
+        ``_ensure_relay_policy`` 在创建前就位；已由迁移状态机接管的 backend
+        不覆盖。未配置策略目录（离线/回放）保持无副作用。
+        """
+        if self._relay_policy_dir is None:
+            return True
+        if not backend:
+            return True
+        if self._policy_owned_by_pending_migration(backend):
+            return True
+        # 手动映射端口冲突：对账只告警不改派，也不代表用户意图；沿用旧行为
+        # 不覆盖用户手工维护的策略（由运维按告警处理）。
+        for warning in (self._port_reconcile or {}).get("warnings") or []:
+            if (
+                isinstance(warning, dict)
+                and str(warning.get("backend") or "") == backend
+                and str(warning.get("kind") or "") == "port_conflict_manual"
+            ):
+                logger.warning(
+                    "rotation relay policy skipped (manual port conflict) backend=%s port=%s",
+                    backend,
+                    warning.get("port"),
+                )
+                return True
+        port = self._relay_policy_port_for_create(account, backend)
+        if port <= 0:
+            self._record_alert(
+                "relay_policy_port_missing",
+                f"创建 {backend!r} 前找不到映射端口，无法下发 relay 策略",
+                account=account,
+                backend=backend,
+            )
+            return False
+        if self._ensure_relay_policy(backend, port):
+            return True
+        self._record_alert(
+            "relay_policy_register_failed",
+            f"创建 {backend!r} 前下发 relay 策略失败（端口 {port}），拒绝拉起未注册租约",
+            account=account,
+            backend=backend,
+            port=port,
+        )
+        return False
+
     def _ensure_relay_policy(self, backend: str, port: int) -> bool:
         """把目标端口写进 relay 后端策略（监听的前提条件）。
 
@@ -2514,6 +2625,47 @@ class RotationController:
                     pass
         return consumed
 
+    def _clear_account_cooldown(self, slug: str, now: float) -> bool:
+        """READY 是账号可用的实证：清掉调度器持久化的旧账号冷却/连续失败。
+
+        scheduler 的 ``on_failure`` 会把 ``cooldown_until`` 写进账号状态；
+        运行时已经成功 READY 后若不清掉，下一次 runtime 回收换号时该账号仍被
+        旧冷却挡住（补位可用号被无谓耗掉）。只更新已存在账号，失败不拖垮 tick。
+        """
+        store = getattr(self.lease_manager, "store", None)
+        if store is None:
+            return False
+        get = getattr(store, "get", None)
+        update = getattr(store, "update", None)
+        if not callable(get) or not callable(update):
+            return False
+        try:
+            acc = get(slug)
+        except Exception:  # noqa: BLE001 — 账号状态源读失败不影响退避逻辑
+            return False
+        if acc is None:
+            return False
+        cooldown = float(getattr(acc, "cooldown_until", 0.0) or 0.0)
+        failures = int(getattr(acc, "consecutive_failures", 0) or 0)
+        if cooldown <= 0.0 and failures <= 0:
+            return False
+        try:
+            sch.on_success(acc, now)
+            if update(acc) is False:
+                return False
+        except Exception as exc:  # noqa: BLE001 — 清理失败只告警
+            logger.warning(
+                "rotation account cooldown clear failed account=%s err=%s",
+                slug,
+                exc,
+            )
+            return False
+        logger.info(
+            "rotation account cooldown cleared account=%s cooldown_s=0",
+            slug,
+        )
+        return True
+
     def _update_bringup_backoff(
         self,
         now: float,
@@ -2549,6 +2701,8 @@ class RotationController:
                 if self._backoff.pop(slug, None) is not None:
                     changed = True
                 if self._death_backoff.pop(slug, None) is not None:
+                    changed = True
+                if self._clear_account_cooldown(slug, now):
                     changed = True
                 # P0-1：短命计数只在“活够 1800s”时清零。年龄取 started
                 # （真正 READY 的时刻），缺失时回退 created；年龄未知/非有限
@@ -4995,6 +5149,8 @@ class RotationController:
                     f"账号 {account} 预算不足，拒绝创建 {action.role}：{blocked}",
                     account=account,
                 )
+                return None
+            if not self._ensure_policy_before_create(account, backend):
                 return None
             rec = mgr.create(account, name=backend, role=action.role, ttl_s=ttl_s)
             # 地区只能分配后读回；不因美国地区立即 unassign/重试（会烧预算），
