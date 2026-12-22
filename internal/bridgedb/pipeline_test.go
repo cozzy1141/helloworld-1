@@ -204,3 +204,63 @@ func TestPipelineReconcileDetectsMissingAndStateMismatch(t *testing.T) {
 		t.Fatalf("reconcile after transition = %+v", rec)
 	}
 }
+
+// TestPipelineSchemaHasNoSeparateTrainChangesTable locks the in-repo design
+// truth: a train is related to its change by trains.change_id and history is
+// pipeline_events. A separate train_changes join table is not part of the
+// schema, so its accidental introduction (or a missing pipeline table) fails
+// this test.
+func TestPipelineSchemaHasNoSeparateTrainChangesTable(t *testing.T) {
+	ctx := context.Background()
+	st := openPipelineTestStore(t)
+	var n int
+	if err := st.SQL().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='train_changes'`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("unexpected separate train_changes table: count=%d", n)
+	}
+	for _, table := range []string{"changes", "trains", "pipeline_events"} {
+		if err := st.SQL().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, table).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != 1 {
+			t.Fatalf("pipeline table %s missing: count=%d", table, n)
+		}
+	}
+	obs := PipelineObservation{
+		Change: PipelineChange{
+			ChangeID: "lane-rel-1", LaneID: "lane-rel-1", State: "running",
+			Source: PipelineSourceOwner, CreatedAtMS: 1000, UpdatedAtMS: 1000,
+		},
+		Train: PipelineTrain{
+			TrainID: "train:lane-rel-1", ChangeID: "lane-rel-1", LaneID: "lane-rel-1",
+			State: "running", Phase: "observed", Source: PipelineSourceOwner,
+			CreatedAtMS: 1000, UpdatedAtMS: 1000,
+		},
+	}
+	if _, err := st.RecordPipelineObservation(ctx, obs); err != nil {
+		t.Fatal(err)
+	}
+	var changeID string
+	if err := st.SQL().QueryRowContext(ctx,
+		`SELECT t.change_id FROM trains t JOIN changes c ON c.change_id=t.change_id WHERE t.train_id=?`,
+		obs.Train.TrainID).Scan(&changeID); err != nil {
+		t.Fatalf("train->change relation: %v", err)
+	}
+	if changeID != obs.Change.ChangeID {
+		t.Fatalf("train change_id=%q want %q", changeID, obs.Change.ChangeID)
+	}
+	var events int
+	if err := st.SQL().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM pipeline_events e
+		 JOIN changes c ON c.change_id=e.change_id
+		 JOIN trains t ON t.train_id=e.train_id`).Scan(&events); err != nil {
+		t.Fatalf("pipeline event relation: %v", err)
+	}
+	if events < 2 {
+		t.Fatalf("pipeline events linked to change+train=%d want >=2", events)
+	}
+}
