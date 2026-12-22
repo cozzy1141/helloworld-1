@@ -118,4 +118,17 @@ Test fix is one line in `tests/model_picker_clip_v2_20261214.test.ts`: the row-c
 
 ## 9. Push self-check
 
-To be filled after the final push: `git ls-remote --heads origin refs/heads/fix/oa-modelsdev-snapshot-20261222`, head ≠ base `23ff809`, unique commits > 0.
+```
+$ git ls-remote --heads origin refs/heads/fix/oa-modelsdev-snapshot-20261222
+6df2d0c2a62894b9f1cee9b6ae589a64b6097974	refs/heads/fix/oa-modelsdev-snapshot-20261222
+$ git rev-parse HEAD
+6df2d0c2a62894b9f1cee9b6ae589a64b6097974
+$ git rev-parse origin/main
+23ff809384ffc82627dfff762010bbb14c7f2ed3
+$ git rev-list --count origin/main..HEAD
+2
+```
+
+- At the time of this section: head `6df2d0c` ≠ base `23ff809`, 2 unique commits (`a8ef306` snapshot refresh, `6df2d0c` test fix + report). This docs commit follows, so the final tip is re-read with `git ls-remote` immediately before `lane_notify done`; the done event records the final head and the check (head ≠ `23ff809`, unique commits > 0).
+- Transient: one `git push` attempt ended with `send-pack: unexpected disconnect while reading sideband packet` (git_push_rc=1); immediate retry succeeded (`a8ef306..6df2d0c`, git_push_rc=0). No data loss, remote head re-read after push matches local.
+- Checkpoints: first checkpoint `a8ef306` pushed ~6 minutes after lane start; this report/fix push stayed inside the 30-minute follow-up window. `lane_notify` milestone seq 1 was sent; `done` is sent only after the final push with the marker.
