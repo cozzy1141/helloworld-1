@@ -1,0 +1,52 @@
+TAP version 13
+# Subtest: wave3 shell mounts Composer/SessionTree/TaskPanel/Approval/DiffPreview/CronPanel/McpTools/Terminal
+ok 1 - wave3 shell mounts Composer/SessionTree/TaskPanel/Approval/DiffPreview/CronPanel/McpTools/Terminal
+  ---
+  duration_ms: 591.608628
+  type: 'test'
+  ...
+# Subtest: dev surfaces are absent by default and the toggle stays reachable in settings
+ok 2 - dev surfaces are absent by default and the toggle stays reachable in settings
+  ---
+  duration_ms: 243.072897
+  type: 'test'
+  ...
+# Subtest: budget gate marks the exhausted dimension
+ok 3 - budget gate marks the exhausted dimension
+  ---
+  duration_ms: 8.929817
+  type: 'test'
+  ...
+# Subtest: MCP registry exposes read-only tools and hides writes by default
+ok 4 - MCP registry exposes read-only tools and hides writes by default
+  ---
+  duration_ms: 16.464957
+  type: 'test'
+  ...
+# Subtest: MCP registry can expose an explicitly allowlisted write tool
+ok 5 - MCP registry can expose an explicitly allowlisted write tool
+  ---
+  duration_ms: 6.911221
+  type: 'test'
+  ...
+# Subtest: MCP registry records a failing source instead of throwing
+ok 6 - MCP registry records a failing source instead of throwing
+  ---
+  duration_ms: 3.153447
+  type: 'test'
+  ...
+# Subtest: withMcpProxy routes /api/mcp and delegates everything else
+ok 7 - withMcpProxy routes /api/mcp and delegates everything else
+  ---
+  duration_ms: 318.974059
+  type: 'test'
+  ...
+1..7
+# tests 7
+# suites 0
+# pass 7
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 3339.049243

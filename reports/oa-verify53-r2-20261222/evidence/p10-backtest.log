@@ -1,0 +1,130 @@
+TAP version 13
+# Subtest: parses 5-field cron and computes next/occurrences in UTC
+ok 1 - parses 5-field cron and computes next/occurrences in UTC
+  ---
+  duration_ms: 5.460874
+  type: 'test'
+  ...
+# Subtest: supports lists, ranges, steps, names and macros
+ok 2 - supports lists, ranges, steps, names and macros
+  ---
+  duration_ms: 1.690295
+  type: 'test'
+  ...
+# Subtest: day-of-month and day-of-week use Vixie OR semantics
+ok 3 - day-of-month and day-of-week use Vixie OR semantics
+  ---
+  duration_ms: 0.466447
+  type: 'test'
+  ...
+# Subtest: rejects invalid expressions and impossible dates
+ok 4 - rejects invalid expressions and impossible dates
+  ---
+  duration_ms: 5.092367
+  type: 'test'
+  ...
+# Subtest: creates, lists and deletes plans; runsWhileClosed is fixed false
+ok 5 - creates, lists and deletes plans; runsWhileClosed is fixed false
+  ---
+  duration_ms: 6.201493
+  type: 'test'
+  ...
+# Subtest: plans + events survive a reload through the same persistence
+ok 6 - plans + events survive a reload through the same persistence
+  ---
+  duration_ms: 1.570248
+  type: 'test'
+  ...
+# Subtest: VFS (OPFS) persistence round-trips plans
+ok 7 - VFS (OPFS) persistence round-trips plans
+  ---
+  duration_ms: 1.376697
+  type: 'test'
+  ...
+# Subtest: localStorage shim degrades to memory when storage throws
+ok 8 - localStorage shim degrades to memory when storage throws
+  ---
+  duration_ms: 0.676339
+  type: 'test'
+  ...
+# Subtest: writer lease makes the store read-only
+ok 9 - writer lease makes the store read-only
+  ---
+  duration_ms: 2.441563
+  type: 'test'
+  ...
+# Subtest: wake() after 5 closed minutes: one catch-up, one missed run
+ok 10 - wake() after 5 closed minutes: one catch-up, one missed run
+  ---
+  duration_ms: 5.591612
+  type: 'test'
+  ...
+# Subtest: wake() leaves a plan without overdue runs untouched
+ok 11 - wake() leaves a plan without overdue runs untouched
+  ---
+  duration_ms: 1.760302
+  type: 'test'
+  ...
+# Subtest: panel renders the honest copy and tab-bound status labels
+ok 12 - panel renders the honest copy and tab-bound status labels
+  ---
+  duration_ms: 21.726246
+  type: 'test'
+  ...
+# Subtest: in-tab ticker polls every 60s, fires once while open, and stops on unmount
+ok 13 - in-tab ticker polls every 60s, fires once while open, and stops on unmount
+  ---
+  duration_ms: 1.755258
+  type: 'test'
+  ...
+# Subtest: Worker D1: plan create writes a scheduled row; no execution API
+ok 14 - Worker D1: plan create writes a scheduled row; no execution API
+  ---
+  duration_ms: 95.644167
+  type: 'test'
+  ...
+# Subtest: Worker D1: rejects runsWhileClosed=true and unknown event kinds
+ok 15 - Worker D1: rejects runsWhileClosed=true and unknown event kinds
+  ---
+  duration_ms: 3.874328
+  type: 'test'
+  ...
+# Subtest: Worker D1: stores ran/missed/catch-up as one row each and lists plans/events
+ok 16 - Worker D1: stores ran/missed/catch-up as one row each and lists plans/events
+  ---
+  duration_ms: 11.37669
+  type: 'test'
+  ...
+# Subtest: Worker routing: OPTIONS, 503 without DB, schema, DELETE, route hook
+ok 17 - Worker routing: OPTIONS, 503 without DB, schema, DELETE, route hook
+  ---
+  duration_ms: 4.810387
+  type: 'test'
+  ...
+# Subtest: Worker source has no execution primitives (stores plans/logs only)
+ok 18 - Worker source has no execution primitives (stores plans/logs only)
+  ---
+  duration_ms: 0.659434
+  type: 'test'
+  ...
+# Subtest: all cron files state the page must stay open; no background claims
+ok 19 - all cron files state the page must stay open; no background claims
+  ---
+  duration_ms: 3.353287
+  type: 'test'
+  ...
+# Subtest: follow-up brief and event relay wording never promise a closed-page run
+ok 20 - follow-up brief and event relay wording never promise a closed-page run
+  ---
+  duration_ms: 3.177834
+  type: 'test'
+  ...
+1..20
+# tests 20
+# suites 0
+# pass 20
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 502.538014

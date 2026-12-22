@@ -1,0 +1,50 @@
+
+> workspace@1.0.0 build:wave3
+> vite build --config vite.config.ts --outDir /tmp/.pi/agent/sessions/tmp/oa-wave3-release.GNwNgo
+
+[33mThe CJS build of Vite's Node API is deprecated. See https://vite.dev/guide/troubleshooting.html#vite-cjs-node-api-deprecated for more details.[39m
+vite v5.4.21 building for production...
+transforming...
+✓ 786 modules transformed.
+rendering chunks...
+[plugin:vite:reporter] [plugin vite:reporter] 
+(!) /work/oa-verify53r2-aa7835e8/repo/src/vfs/vfs.ts is dynamically imported by /work/oa-verify53r2-aa7835e8/repo/src/app/wave3-app.tsx, /work/oa-verify53r2-aa7835e8/repo/src/app/wave3-app.tsx but also statically imported by /work/oa-verify53r2-aa7835e8/repo/src/tools/fileTools.ts, /work/oa-verify53r2-aa7835e8/repo/src/vfs/adapters.ts, /work/oa-verify53r2-aa7835e8/repo/src/vfs/opfs.ts, /work/oa-verify53r2-aa7835e8/repo/src/vfs/sync.ts, dynamic import will not move module into another chunk.
+
+[plugin:vite:reporter] [plugin vite:reporter] 
+(!) /work/oa-verify53r2-aa7835e8/repo/src/vfs/sync.ts is dynamically imported by /work/oa-verify53r2-aa7835e8/repo/src/app/wave3-app.tsx but also statically imported by /work/oa-verify53r2-aa7835e8/repo/src/app/wave3-app.tsx, /work/oa-verify53r2-aa7835e8/repo/src/tools/fileTools.ts, dynamic import will not move module into another chunk.
+
+computing gzip size...
+../../../tmp/.pi/agent/sessions/tmp/oa-wave3-release.GNwNgo/assets/wave3-app-quickjs-DxHHhBGO.wasm                   637.41 kB
+../../../tmp/.pi/agent/sessions/tmp/oa-wave3-release.GNwNgo/assets/wave3-app-sanitize-unicode-cmozpu7l.js              0.13 kB │ gzip:     0.11 kB
+../../../tmp/.pi/agent/sessions/tmp/oa-wave3-release.GNwNgo/assets/wave3-app-openrouter-finish-reason-B-VQjVdQ.js      0.53 kB │ gzip:     0.32 kB
+../../../tmp/.pi/agent/sessions/tmp/oa-wave3-release.GNwNgo/assets/wave3-app-node.browser-SRFoaue_.js                  0.57 kB │ gzip:     0.37 kB
+../../../tmp/.pi/agent/sessions/tmp/oa-wave3-release.GNwNgo/assets/wave3-app-openrouter-cost-Dn0t07DV.js               0.61 kB │ gzip:     0.30 kB
+../../../tmp/.pi/agent/sessions/tmp/oa-wave3-release.GNwNgo/assets/wave3-app-classifier-shared-DE_yBacs.js             0.77 kB │ gzip:     0.43 kB
+../../../tmp/.pi/agent/sessions/tmp/oa-wave3-release.GNwNgo/assets/wave3-app-json-request-DISLn58C.js                  1.30 kB │ gzip:     0.72 kB
+../../../tmp/.pi/agent/sessions/tmp/oa-wave3-release.GNwNgo/assets/wave3-app-openrouter-images-shared-CehGtpVj.js      1.45 kB │ gzip:     0.72 kB
+../../../tmp/.pi/agent/sessions/tmp/oa-wave3-release.GNwNgo/assets/wave3-app-openrouter-images-B6kxUpev.js             1.91 kB │ gzip:     0.98 kB
+../../../tmp/.pi/agent/sessions/tmp/oa-wave3-release.GNwNgo/assets/wave3-app-node.browser-CS64O38l.js                  2.14 kB │ gzip:     0.83 kB
+../../../tmp/.pi/agent/sessions/tmp/oa-wave3-release.GNwNgo/assets/wave3-app-openrouter-chat-images-DwcDylat.js        2.22 kB │ gzip:     1.07 kB
+../../../tmp/.pi/agent/sessions/tmp/oa-wave3-release.GNwNgo/assets/wave3-app-openai-decisions-C3BG8uJF.js              3.34 kB │ gzip:     1.40 kB
+../../../tmp/.pi/agent/sessions/tmp/oa-wave3-release.GNwNgo/assets/wave3-app-typesafe-system-one-i4XMXN_d.js           3.68 kB │ gzip:     1.55 kB
+../../../tmp/.pi/agent/sessions/tmp/oa-wave3-release.GNwNgo/assets/wave3-app-provider-retry-CrIbtY_z.js                3.74 kB │ gzip:     1.55 kB
+../../../tmp/.pi/agent/sessions/tmp/oa-wave3-release.GNwNgo/assets/wave3-app-adapters-JKBgujPB.js                      9.59 kB │ gzip:     2.88 kB
+../../../tmp/.pi/agent/sessions/tmp/oa-wave3-release.GNwNgo/assets/wave3-app-transform-messages-ByuDF1IL.js           10.31 kB │ gzip:     3.83 kB
+../../../tmp/.pi/agent/sessions/tmp/oa-wave3-release.GNwNgo/assets/wave3-app-opfs-C7YBKDOb.js                         10.55 kB │ gzip:     3.66 kB
+../../../tmp/.pi/agent/sessions/tmp/oa-wave3-release.GNwNgo/assets/wave3-app-github-copilot-headers-CZdf9Svs.js       11.88 kB │ gzip:     4.60 kB
+../../../tmp/.pi/agent/sessions/tmp/oa-wave3-release.GNwNgo/assets/wave3-app-openai-responses-CbJ5K4-G.js             20.83 kB │ gzip:     6.89 kB
+../../../tmp/.pi/agent/sessions/tmp/oa-wave3-release.GNwNgo/assets/wave3-app-openai-completions-Fky2MnPd.js           25.05 kB │ gzip:     7.76 kB
+../../../tmp/.pi/agent/sessions/tmp/oa-wave3-release.GNwNgo/assets/wave3-app-portable-BmMaWIJD.js                     73.02 kB │ gzip:    21.66 kB
+../../../tmp/.pi/agent/sessions/tmp/oa-wave3-release.GNwNgo/assets/wave3-app-anthropic-messages-rtZZ-bxl.js          218.28 kB │ gzip:    58.55 kB
+../../../tmp/.pi/agent/sessions/tmp/oa-wave3-release.GNwNgo/assets/wave3-app-openai-prompt-cache-BmLgioFH.js         396.00 kB │ gzip:    86.88 kB
+../../../tmp/.pi/agent/sessions/tmp/oa-wave3-release.GNwNgo/assets/wave3-app-google-generative-ai-Cb-cHxpe.js        478.01 kB │ gzip:    91.29 kB
+../../../tmp/.pi/agent/sessions/tmp/oa-wave3-release.GNwNgo/assets/wave3-app-C94VYS_d.js                           6,726.51 kB │ gzip: 2,817.21 kB
+
+(!) Some chunks are larger than 500 kB after minification. Consider:
+- Using dynamic import() to code-split the application
+- Use build.rollupOptions.output.manualChunks to improve chunking: https://rollupjs.org/configuration-options/#output-manualchunks
+- Adjust chunk size limit for this warning via build.chunkSizeWarningLimit.
+✓ built in 1m 33s
+entry: wave3-app-CBpeJUXu.js -> wave3-app-C94VYS_d.js
+wave3 release entry: /assets/wave3-app-C94VYS_d.js
+wave3 release sha256: cf8da11144beebe86c17e48a9149e0b971e4669a12fda723e1e5e969174d054e
