@@ -81,7 +81,7 @@ Validator: `python3 scripts/acceptance/disk-retention-enable-gate-20261223/check
 | Schedule / gate | `deploy/disk-retention-cron/install.sh --status`; active line must carry `--apply-ack`; `--check --require-fresh` | active `--apply` without ack, duplicate cron/systemd writers, or check reports `unsafe` |
 | session-backups | timestamp dir count ≤3, total ≤1 GiB, `latest` target exists, `SETTLED-SESSIONS-MIGRATED` non-empty regular file | newest or `latest` target disappears, count grows after delete-one-add-one, or gate is missing/empty/symlink |
 | Telemetry rotation | contiguous `executor-telemetry.<n>.jsonl` indices, base file last, `ReadAllRecords` returns every record in order, corrupt segment returns error | index gap, record count drops, or consumer returns nil error with missing records |
-| Telemetry wiring | `rg -n 'NewJSONLRotator|ReadAllRecords' --glob '*.go'` | only tests/library found: rotation is **not wired in this repo** (see new issues) |
+| Telemetry wiring | `rg -n 'NewJSONLRotator\|ReadAllRecords' --glob '*.go'` | only tests/library found: rotation is **not wired in this repo** (see new issues) |
 | Watermark alerts | true-line criteria above; `bridge snapshot` state/source; per-writer open set | status-file-only “alert”, malformed line, or one writer's done masks another |
 | Dual-write | only `bridge-disk-retention` destructive writer; legacy archive/backups/watermark/transcript timers retired | two apply writers or a legacy `--apply` line reappears |
 
