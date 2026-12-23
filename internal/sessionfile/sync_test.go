@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/stickland1101/bridge/internal/transcriptz"
 )
 
 // fakeRemote 是一个按 offset 提供追加写文件的 RemoteReader，
@@ -225,5 +227,83 @@ func TestRemotePathFromHealthRoot(t *testing.T) {
 	want := "/tmp/.pi/agent/sessions/--work-demo--/2026_x_sid-1.jsonl"
 	if got != want {
 		t.Fatalf("RemotePathFrom = %q want %q", got, want)
+	}
+}
+
+func TestPullerZstdAppendOnlyResumeAndTruncate(t *testing.T) {
+	dir := t.TempDir()
+	local := filepath.Join(dir, "sessions", "sid-1.jsonl")
+	art := filepath.Join(dir, "artifacts")
+	p := &Puller{
+		LocalPath: local, Zstd: true,
+		Truncate: &transcriptz.TruncateConfig{MaxBytes: 200, HeadBytes: 80, TailBytes: 40, ArtifactDir: art},
+	}
+	defer p.Close()
+	rr := &fakeRemote{supported: true}
+	big := strings.Repeat("0123456789", 100)
+	rr.data = appendLine([]byte(testHeader), `{"k":"update","p":{"sessionUpdate":"tool_call_update","toolCallId":"tc1","content":[{"type":"content","content":{"type":"text","text":"`+big+`"}}]}}`)
+	rr.data = appendLine(rr.data, `{"k":"marker","marker":"LANE-DONE","text":"`+big+`"}`)
+
+	res, err := p.Pull(context.Background(), rr, "remote.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Wrote || res.Lines != 3 {
+		t.Fatalf("first pull res=%+v", res)
+	}
+	if _, err := os.Stat(local); !os.IsNotExist(err) {
+		t.Fatalf("zstd mode must not materialize plaintext, stat=%v", err)
+	}
+	if _, err := os.Stat(local + ".zst"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(local + ".zst.source"); err != nil {
+		t.Fatal(err)
+	}
+	l, err := transcriptz.Open(local + ".zst")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := l.ReadFrom(0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(string(got), "\n") {
+		if strings.Contains(line, "tool_call_update") && strings.Contains(line, big) {
+			t.Fatal("tool text was not truncated")
+		}
+	}
+	if !strings.Contains(string(got), "bridge-truncated") || !strings.Contains(string(got), "LANE-DONE") {
+		t.Fatalf("unexpected stored content: %s", got)
+	}
+
+	// A fresh Puller resumes at the recorded remote offset and only appends
+	// the new bytes.
+	p2 := &Puller{LocalPath: local, Zstd: true}
+	defer p2.Close()
+	rr.data = appendLine(rr.data, `{"k":"turn_end","p":{"stopReason":"end_turn"}}`)
+	if _, err := p2.Pull(context.Background(), rr, "remote.jsonl"); err != nil {
+		t.Fatal(err)
+	}
+	if got := rr.offsets[len(rr.offsets)-1]; got == 0 {
+		t.Fatalf("resume requested offset 0, want >0 (offsets=%v)", rr.offsets)
+	}
+	l2, err := transcriptz.Open(local + ".zst")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l2.Close()
+	all, err := l2.ReadFrom(0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(all), "turn_end") {
+		t.Fatalf("resumed content missing turn_end: %s", all)
+	}
+	if st, err := l2.Verify(); err != nil || st.Frames < 2 {
+		t.Fatalf("verify st=%+v err=%v", st, err)
 	}
 }

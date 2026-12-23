@@ -31,6 +31,7 @@ import (
 	"github.com/stickland1101/bridge/internal/sched"
 	"github.com/stickland1101/bridge/internal/sessionfile"
 	"github.com/stickland1101/bridge/internal/sessionlog"
+	"github.com/stickland1101/bridge/internal/transcriptz"
 )
 
 // sessionSyncInterval 是存活期间的同步周期（spec：20s）。
@@ -109,9 +110,20 @@ func (r *acpRunner) startSessionSync(sid string) *sessionSyncer {
 		local = filepath.Join(sessionfile.DefaultDir(r.cfg.localCwd),
 			fmt.Sprintf("%d_%s.jsonl", time.Now().UnixMilli(), sid))
 	}
+	puller := &sessionfile.Puller{LocalPath: local, LocalCwd: r.cfg.localCwd, MaxBytes: 32 << 20}
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("BRIDGE_TRANSCRIPT_ZSTD"))); v == "1" || v == "on" || v == "true" {
+		puller.Zstd = true
+		if v := strings.ToLower(strings.TrimSpace(os.Getenv("BRIDGE_TRANSCRIPT_PLAINTEXT"))); !(v == "0" || v == "off" || v == "false") {
+			puller.KeepPlaintext = true
+		}
+		puller.Truncate = &transcriptz.TruncateConfig{
+			MaxBytes: 8 << 10, HeadBytes: 2 << 10, TailBytes: 1 << 10,
+			ArtifactDir: filepath.Join(filepath.Dir(local), "artifacts"),
+		}
+	}
 	s := &sessionSyncer{
 		r: r, sid: sid, localPath: local,
-		puller: &sessionfile.Puller{LocalPath: local, LocalCwd: r.cfg.localCwd, MaxBytes: 32 << 20},
+		puller: puller,
 		stopc:  make(chan struct{}),
 	}
 	r.syncer = s
