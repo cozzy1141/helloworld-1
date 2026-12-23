@@ -115,6 +115,8 @@ $SUDO docker run -d --name bridge-dash \
   --user 1000:1000 -e HOME=/home/bridge \
   -e BRIDGE_OS_RELEASE=/host-os-release \
   -e BRIDGE_DASH_SNAPSHOTS_WRITE="${BRIDGE_DASH_SNAPSHOTS_WRITE:-1}" \
+  -e BRIDGE_DASH_DB_READ_ENABLE="${BRIDGE_DASH_DB_READ_ENABLE:-0}" \
+  -e BRIDGE_DASH_DB_READ_DISABLED="${BRIDGE_DASH_DB_READ_DISABLED:-0}" \
   -v /etc/os-release:/host-os-release:ro \
   -v /sys/fs/cgroup:/sys/fs/cgroup:ro \
   -v /home/collin/.local/state/bridge:/home/bridge/.local/state/bridge \
