@@ -57,6 +57,9 @@ func cmdExecutor(args []string) {
 	bridgeDBSocket := fs.String("bridge-db-socket", os.Getenv(stateowner.SocketEnv), "单写者 Unix socket（非空则不直连 SQLite；JSON 仍是权威）")
 	maxConns := fs.Int("max-conns", 0, "每个后端端口的并发连接上限（0=不设上限）")
 	policyRefresh := fs.Duration("policy-refresh", 2*time.Second, "策略目录重扫间隔；0 只在启动与注册时扫")
+	relayZstdMode := fs.String("relay-zstd", os.Getenv("BRIDGE_RELAY_ZSTD"), "多 group relay 的数据面流级 zstd：off|shadow|on（env BRIDGE_RELAY_ZSTD）")
+	relayZstdLevel := fs.Int("relay-zstd-level", int(envInt64("BRIDGE_RELAY_ZSTD_LEVEL", 0)), "zstd 级别（0=默认 3；env BRIDGE_RELAY_ZSTD_LEVEL）")
+	relayZstdPlainBelow := fs.Int("relay-zstd-plain-below", int(envInt64("BRIDGE_RELAY_ZSTD_PLAIN_BELOW", 0)), "小帧直通阈值（0=不设固定阈值；env BRIDGE_RELAY_ZSTD_PLAIN_BELOW）")
 	eventsPath := fs.String("executor-events", execstate.DefaultEventsPath(), "执行端死亡事件流（JSONL，异常断开时追加）")
 	deadPath := fs.String("executor-dead", execstate.DefaultDeadPath(), "执行端死亡标记文件（relay 写，sched 读）")
 	jsonOut := fs.Bool("json", false, "JSON 输出")
@@ -217,6 +220,9 @@ func cmdExecutor(args []string) {
 			EventsPath:     *eventsPath,
 			DeadPath:       *deadPath,
 			Tunnel:         tunnelFlags.options(),
+			ZstdMode:       *relayZstdMode,
+			ZstdLevel:      *relayZstdLevel,
+			ZstdPlainBelow: *relayZstdPlainBelow,
 		})
 	default:
 		fmt.Fprintln(os.Stderr, usage)

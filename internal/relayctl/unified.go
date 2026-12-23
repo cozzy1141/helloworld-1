@@ -86,6 +86,15 @@ func relayMetaJSON(st *StatusFile, g GroupStatus) (string, error) {
 		return "", err
 	}
 	if len(raw) > unifiedRelayMetaLimit {
+		// Wire is the newest observability face; keep it through the first
+		// two rounds and only drop it when the 4KiB schema bound still
+		// cannot be met (the JSON status file remains authoritative).
+		meta.Status.Wire = nil
+		if raw, err = json.Marshal(meta); err != nil {
+			return "", err
+		}
+	}
+	if len(raw) > unifiedRelayMetaLimit {
 		return "", fmt.Errorf("%w: relay group %q metadata exceeds %d bytes", bridgedb.ErrInvalid, g.ID, unifiedRelayMetaLimit)
 	}
 	return string(raw), nil

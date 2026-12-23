@@ -8,6 +8,8 @@ package relayzstd_test
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"math/rand"
@@ -85,14 +87,33 @@ func closeWrite(t *testing.T, c net.Conn) {
 	}
 }
 
-// acceptancePayload 模拟会话 JSON + 工具结果：重复字段名、路径、日志文本、
-// 少量数字。真实租约会话载荷以这类内容为主。
+// acceptancePayload 模拟真实租约会话 JSON：混合多轮助手指令、工具日志、
+// 代码片段、递增 id/路径，以及约 1/5 的不可压缩工具输出（base64 二进制）。
+// 不全是重复文本，避免把压缩比测得过于乐观。
 func acceptancePayload(n int) []byte {
 	var b bytes.Buffer
+	r := rand.New(rand.NewSource(11))
+	paths := []string{
+		"/work/bridge/internal/relay/relay.go", "/work/bridge/internal/tunnel/tunnel.go",
+		"/work/bridge/cmd/bridge/serve.go", "/work/bridge/internal/relayzstd/relayzstd.go",
+	}
 	b.WriteString(`{"type":"session","id":"01JRELAY","messages":[`)
 	for i := 0; b.Len() < n; i++ {
-		fmt.Fprintf(&b, `{"role":"assistant","seq":%d,"content":"tool result line %d: /work/bridge/internal/relay/relay.go: stream forwarded ok; status=200; bytes=%d"},`, i, i, i*1024)
-		fmt.Fprintf(&b, `{"role":"tool","seq":%d,"content":"%s"},`, i, "diff --git a/internal/relay/relay.go b/internal/relay/relay.go\n+func handleConn() { /* forward bytes unchanged */ }\n")
+		p := paths[i%len(paths)]
+		switch i % 5 {
+		case 0:
+			fmt.Fprintf(&b, `{"role":"assistant","seq":%d,"content":"I will inspect %s (revision %d) and run the focused test before changing the forwarding path."},`, i, p, i)
+		case 1:
+			fmt.Fprintf(&b, `{"role":"tool","name":"bash","seq":%d,"content":"$ go test ./internal/relay -run TestForward\nok  \tgithub.com/stickland1101/bridge/internal/relay\t%d.%03ds\n# stream %d forwarded %d bytes"},`, i, i%9, i%1000, i, i*1024)
+		case 2:
+			fmt.Fprintf(&b, `{"role":"tool","name":"read","seq":%d,"content":"%s:%d: func (s *Server) handleConn(conn net.Conn, name string, f fence) {\n\tst, err := ag.mux.Open()\n\t// forward bytes unchanged\n}"},`, i, p, 2289+i)
+		case 3:
+			fmt.Fprintf(&b, `{"role":"assistant","seq":%d,"content":"Analysis %d: the relay is a byte-transparent aggregation point; compression must stay on the stream face and never parse business bytes. Next step: verify counter %d."},`, i, i, i)
+		case 4:
+			blob := make([]byte, 96)
+			_, _ = r.Read(blob)
+			fmt.Fprintf(&b, `{"role":"tool","name":"image","seq":%d,"content":"%s"},`, i, base64.StdEncoding.EncodeToString(blob))
+		}
 	}
 	b.WriteString(`],"usage":{"input_tokens":12345,"output_tokens":678}}`)
 	return b.Bytes()
@@ -107,10 +128,10 @@ func incompressiblePayload(n int) []byte {
 
 func TestAcceptanceRoundTripCompressionRatio(t *testing.T) {
 	cfg := relayzstd.Config{Level: 3, MaxFrame: 32 << 10}
-	wraw, rraw := &memConn{}, &memConn{}
+	wire := &memConn{}
 	wstats, rstats := relayzstd.NewStats(), relayzstd.NewStats()
-	w := relayzstd.NewConn(wraw, cfg, wstats)
-	r := relayzstd.NewConn(rraw, cfg, rstats)
+	w := relayzstd.NewConn(wire, cfg, wstats)
+	r := relayzstd.NewConn(wire, cfg, rstats)
 
 	payload := acceptancePayload(1 << 20)
 	if _, err := w.Write(payload); err != nil {
@@ -142,12 +163,81 @@ func TestAcceptanceRoundTripCompressionRatio(t *testing.T) {
 	}
 }
 
+func TestAcceptanceSmallFirstWriteStaysPlaintext(t *testing.T) {
+	// 实测 GET 方向约 85 B/流；21 B 帧头是 +25%。低于 PlainBelow 的首写
+	// 应整方向明文，零开销；后续即使有大块数据也不再切换（对端 fail-open）。
+	cfg := relayzstd.Config{Level: 3, PlainBelow: relayzstd.DefaultPlainBelow, MaxFrame: 32 << 10}
+	wire := &memConn{}
+	wstats := relayzstd.NewStats()
+	w := relayzstd.NewConn(wire, cfg, wstats)
+	r := relayzstd.NewConn(wire, cfg, relayzstd.NewStats())
+
+	first := []byte("GET /metrics HTTP/1.1\r\nHost: relay\r\nUser-Agent: smoke\r\n\r\n")
+	rest := acceptancePayload(1 << 20)
+	if _, err := w.Write(first); err != nil {
+		t.Fatalf("write first: %v", err)
+	}
+	if _, err := w.Write(rest); err != nil {
+		t.Fatalf("write rest: %v", err)
+	}
+	closeWrite(t, w)
+	got, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	want := append(append([]byte(nil), first...), rest...)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("round trip mismatch: got %d want %d", len(got), len(want))
+	}
+	ws := wstats.Snapshot()
+	if ws.WireOut != ws.PayloadOut {
+		t.Fatalf("plaintext direction must have zero framing overhead: wire=%d payload=%d", ws.WireOut, ws.PayloadOut)
+	}
+	if ws.FallbacksOut != 1 || ws.ZstdFramesOut != 0 || ws.FramesOut != 0 {
+		t.Fatalf("expected one plaintext direction: %+v", ws)
+	}
+}
+
+func TestAcceptanceCorruptFrameFailsOpenToPlaintext(t *testing.T) {
+	cfg := relayzstd.Config{Level: 3, MaxFrame: 32 << 10}
+	srcWire := &memConn{}
+	w := relayzstd.NewConn(srcWire, cfg, relayzstd.NewStats())
+	if _, err := w.Write(acceptancePayload(64 << 10)); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	closeWrite(t, w)
+	wire := srcWire.bytes()
+	if len(wire) < len(relayzstd.Magic)+13+8 {
+		t.Fatalf("wire too short: %d", len(wire))
+	}
+	wireLen := binary.BigEndian.Uint32(wire[len(relayzstd.Magic)+1 : len(relayzstd.Magic)+5])
+	corrupt := append([]byte(nil), wire...)
+	corrupt[len(relayzstd.Magic)+13+int(wireLen/2)] ^= 0xff
+
+	stats := relayzstd.NewStats()
+	src := &memConn{}
+	_, _ = src.Write(corrupt)
+	r := relayzstd.NewConn(src, cfg, stats)
+	got, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("corrupt frame must fail open, got error %v after %d bytes", err, len(got))
+	}
+	if len(got) == 0 {
+		t.Fatal("fail-open delivered no bytes")
+	}
+	ss := stats.Snapshot()
+	if ss.DecodeErrors == 0 || ss.FallbacksIn == 0 {
+		t.Fatalf("fail-open counters missing: %+v", ss)
+	}
+	t.Logf("fail-open: delivered=%d decode_errors=%d fallbacks_in=%d", len(got), ss.DecodeErrors, ss.FallbacksIn)
+}
+
 func TestAcceptanceIncompressibleStaysRawWithoutExpansion(t *testing.T) {
 	cfg := relayzstd.Config{Level: 3, MaxFrame: 32 << 10}
-	wraw, rraw := &memConn{}, &memConn{}
+	wire := &memConn{}
 	wstats := relayzstd.NewStats()
-	w := relayzstd.NewConn(wraw, cfg, wstats)
-	r := relayzstd.NewConn(rraw, cfg, relayzstd.NewStats())
+	w := relayzstd.NewConn(wire, cfg, wstats)
+	r := relayzstd.NewConn(wire, cfg, relayzstd.NewStats())
 
 	payload := incompressiblePayload(256 << 10)
 	if _, err := w.Write(payload); err != nil {
@@ -165,18 +255,18 @@ func TestAcceptanceIncompressibleStaysRawWithoutExpansion(t *testing.T) {
 	if ws.RawFramesOut == 0 {
 		t.Fatalf("incompressible payload should use raw frames: %+v", ws)
 	}
-	// 每帧 13 字节头；无压缩收益时不得再膨胀。
-	if max := ws.PayloadOut + 13*ws.FramesOut; ws.WireOut > max {
+	// 每帧 13 字节头 + 8 字节 preamble + END 帧；无压缩收益时不得再膨胀。
+	if max := ws.PayloadOut + 13*ws.FramesOut + uint64(len(relayzstd.Magic)) + 13; ws.WireOut > max {
 		t.Fatalf("wire_out=%d exceeds raw+header bound %d", ws.WireOut, max)
 	}
 }
 
 func TestAcceptanceAlreadyCompressedPassesThrough(t *testing.T) {
 	cfg := relayzstd.Config{Level: 3, MaxFrame: 32 << 10}
-	wraw, rraw := &memConn{}, &memConn{}
+	wire := &memConn{}
 	wstats := relayzstd.NewStats()
-	w := relayzstd.NewConn(wraw, cfg, wstats)
-	r := relayzstd.NewConn(rraw, cfg, relayzstd.NewStats())
+	w := relayzstd.NewConn(wire, cfg, wstats)
+	r := relayzstd.NewConn(wire, cfg, relayzstd.NewStats())
 
 	// zstd magic + 不可压缩内容：模拟 transcript zstd(8370) 这类已压缩载荷。
 	payload := append([]byte{0x28, 0xb5, 0x2f, 0xfd}, incompressiblePayload(64<<10)...)
@@ -262,7 +352,6 @@ func TestAcceptanceStreamsBeforeClose(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatalf("write: %v", err)
 	}
-	closeWrite(t, a)
 }
 
 func TestAcceptanceLatencyBudget(t *testing.T) {

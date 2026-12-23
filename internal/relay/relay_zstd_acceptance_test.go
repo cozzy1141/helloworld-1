@@ -31,6 +31,22 @@ func relayZstdSample(n int) []byte {
 	return b.Bytes()
 }
 
+func statsWire(t *testing.T, f *fixture) WireStats {
+	t.Helper()
+	resp, err := http.Get(f.httpURL + "/v1/stats")
+	if err != nil {
+		t.Fatalf("GET /v1/stats: %v", err)
+	}
+	defer resp.Body.Close()
+	var view struct {
+		Wire WireStats `json:"wire"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&view); err != nil {
+		t.Fatalf("decode /v1/stats: %v", err)
+	}
+	return view.Wire
+}
+
 func postEcho(t *testing.T, f *fixture, payload []byte) []byte {
 	t.Helper()
 	resp, err := f.client().Post("http://"+f.backend+"/echo", "application/json", bytes.NewReader(payload))
@@ -78,8 +94,14 @@ func TestRelayZstdOnCompressesBothDirectionsAndCountsFaces(t *testing.T) {
 	if ws.TunnelIn >= ws.ControlOut {
 		t.Fatalf("response wire not compressed: tunnel_in=%d control_out=%d", ws.TunnelIn, ws.ControlOut)
 	}
-	t.Logf("faces on: control_in=%d tunnel_out=%d payload_out=%d | tunnel_in=%d control_out=%d payload_in=%d | zstd_frames=%d/%d",
-		ws.ControlIn, ws.TunnelOut, ws.PayloadOut, ws.TunnelIn, ws.ControlOut, ws.PayloadIn, ws.ZstdFramesOut, ws.ZstdFramesIn)
+	sw := statsWire(t, f)
+	if sw.Mode != "on" || sw.TunnelOut != ws.TunnelOut || sw.TunnelIn != ws.TunnelIn ||
+		sw.PayloadOut != ws.PayloadOut || sw.PayloadIn != ws.PayloadIn ||
+		sw.ZstdFramesOut != ws.ZstdFramesOut || sw.ZstdStreams != ws.ZstdStreams {
+		t.Fatalf("/v1/stats wire mismatch: %+v vs server %+v", sw, ws)
+	}
+	t.Logf("faces on: control_in=%d tunnel_out=%d payload_out=%d | tunnel_in=%d control_out=%d payload_in=%d | zstd_frames=%d/%d streams=%d",
+		ws.ControlIn, ws.TunnelOut, ws.PayloadOut, ws.TunnelIn, ws.ControlOut, ws.PayloadIn, ws.ZstdFramesOut, ws.ZstdFramesIn, ws.ZstdStreams)
 }
 
 func TestRelayZstdShadowCountsWithoutChangingWire(t *testing.T) {
