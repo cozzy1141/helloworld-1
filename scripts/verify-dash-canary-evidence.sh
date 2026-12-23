@@ -9,7 +9,8 @@ set -uo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 work="$(mktemp -d "${TMPDIR:-/tmp}/dash-canary-evidence-XXXXXX")"
 trap 'rm -rf "$work"' EXIT
-mkdir -p "$work/bin" "$work/state" "$work/systemd" "$work/empty"
+mkdir -p "$work/bin" "$work/state" "$work/systemd" "$work/empty" "$work/missing-home"
+failures=0
 cat >"$work/bin/systemctl" <<'SH'
 #!/bin/sh
 echo active
@@ -58,11 +59,38 @@ run_case() {
   echo "case=$name rc=$rc want_rc=$want_rc"
   if [ "$rc" -ne "$want_rc" ]; then
     echo "FAIL case=$name rc=$rc want=$want_rc"
-    exit 1
+    failures=$((failures + 1))
+    return
   fi
   if [ "$want_rc" -ne 0 ] && printf '%s' "$out" | grep -q 'EVIDENCE_STATUS=PASS'; then
     echo "FAIL case=$name reported PASS"
-    exit 1
+    failures=$((failures + 1))
+  fi
+}
+
+# Raw case: no --evidence-dir, so the script must use HOME's default state dir.
+# Args after the first three are an env assignment list ending in the command.
+run_raw() {
+  local name="$1" want_rc="$2" want_text="$3"
+  shift 3
+  local out rc
+  out=$(env HOME="$work/missing-home" "$@" 2>&1)
+  rc=$?
+  printf '%s\n' "$out"
+  echo "case=$name rc=$rc want_rc=$want_rc"
+  if [ "$rc" -ne "$want_rc" ]; then
+    echo "FAIL case=$name rc=$rc want=$want_rc"
+    failures=$((failures + 1))
+    return
+  fi
+  if [ -n "$want_text" ] && ! printf '%s' "$out" | grep -q "$want_text"; then
+    echo "FAIL case=$name missing output: $want_text"
+    failures=$((failures + 1))
+    return
+  fi
+  if [ "$want_rc" -ne 0 ] && printf '%s' "$out" | grep -q 'EVIDENCE_STATUS=PASS'; then
+    echo "FAIL case=$name reported PASS"
+    failures=$((failures + 1))
   fi
 }
 
@@ -85,6 +113,21 @@ run_case ledger_stale 2
 echo "== empty state dir is UNKNOWN =="
 run_case empty 2 --evidence-dir "$work/empty" --collect-log "$work/empty/missing.log"
 
+echo "== require-evidence with absent state dir is UNKNOWN, never rc=0 =="
+run_raw require_evidence_absent_state 2 'EVIDENCE_STATUS=UNKNOWN' \
+  BRIDGE_DASH_DB_READ_ENABLE=1 BRIDGE_DASH_DB_READ_DISABLED=0 DASH_DB_READ_NOW_DATE=2026-12-28 \
+  bash "$repo/scripts/dash-db-read-cutover-status.sh" --require-evidence
+
+echo "== require-evidence cannot bypass require-enabled =="
+run_raw require_enabled_not_bypassed 1 '' \
+  BRIDGE_DASH_DB_READ_ENABLE=0 BRIDGE_DASH_DB_READ_DISABLED=0 DASH_DB_READ_NOW_DATE=2026-12-28 \
+  bash "$repo/scripts/dash-db-read-cutover-status.sh" --require-evidence --require-enabled
+
+echo "== both require flags: enabled but evidence UNKNOWN stays non-zero =="
+run_raw require_both_evidence_unknown 2 'EVIDENCE_STATUS=UNKNOWN' \
+  BRIDGE_DASH_DB_READ_ENABLE=1 BRIDGE_DASH_DB_READ_DISABLED=0 DASH_DB_READ_NOW_DATE=2026-12-28 \
+  bash "$repo/scripts/dash-db-read-cutover-status.sh" --require-evidence --require-enabled
+
 echo "== switch-only form keeps the old contract =="
 out=$(HOME="$work" BRIDGE_DASH_DB_READ_ENABLE=1 DASH_DB_READ_NOW_DATE=2026-12-28 \
   bash "$repo/scripts/dash-db-read-cutover-status.sh" --no-evidence --require-enabled 2>&1)
@@ -92,6 +135,10 @@ rc=$?
 printf '%s\n' "$out"
 echo "switch_only_rc=$rc"
 [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q 'state=enabled' || {
-  echo "FAIL switch-only contract"; exit 1; }
+  echo "FAIL switch-only contract"; failures=$((failures + 1)); }
 
+if [ "$failures" -ne 0 ]; then
+  echo "RESULT=FAIL dash_canary_evidence failures=$failures"
+  exit 1
+fi
 echo "RESULT=PASS dash_canary_evidence"
