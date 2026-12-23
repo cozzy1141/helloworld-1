@@ -567,6 +567,10 @@ def build_serve_argv(spec: BootstrapSpec) -> list[str]:
         spec.detach_grace,
         "-session-suspend-ttl",
         spec.suspend_ttl,
+        # 只透传 direct-fetch 开关：cred install 在 serve 子进程里执行，
+        # 不透传则又被 spawn 重写成 broker 形态。
+        "-env-passthrough",
+        "BRIDGE_CRED_DIRECT_FETCH",
     ]
     return args
 
@@ -597,6 +601,9 @@ def _env_lines(spec: BootstrapSpec, token_value: str | None) -> list[str]:
         f"BRIDGE_RUNTIME_KIND={spec.provider}",
         f"BRIDGE_PROVIDER={spec.provider}",
         f"BRIDGE_NAME={spec.name}",
+        # cred install/doctor 在 serve 环境里跑：direct 形态（pushInsteadOf +
+        # github 主机级 --direct helper），serve 需 -env-passthrough 透传。
+        "BRIDGE_CRED_DIRECT_FETCH=1",
     ]
     return lines
 
@@ -913,7 +920,7 @@ def render_vm_systemd_install(
         "  fi",
         "  local cred_home rc",
         "  for cred_home in /root /tmp; do",
-        "    if HOME=\"$cred_home\" BRIDGE_CRED_URL=\"$BRIDGE_CRED_URL\" \"$BRIDGE_BIN\" cred install -dir /usr/local/bin >/dev/null 2>&1; then",
+        "    if HOME=\"$cred_home\" BRIDGE_CRED_DIRECT_FETCH=1 BRIDGE_CRED_URL=\"$BRIDGE_CRED_URL\" \"$BRIDGE_BIN\" cred install -dir /usr/local/bin >/dev/null 2>&1; then",
         "      echo \"bridge cred install: installed shims in /usr/local/bin (HOME=$cred_home)\"",
         "    else",
         "      rc=$?",
@@ -925,7 +932,7 @@ def render_vm_systemd_install(
         "      echo \"gitcred capability readiness failed: missing cred-git-helper (PATH or /usr/local/bin/cred-git-helper)\" >&2",
         "    fi",
         "    for cred_home in /root /tmp; do",
-        "      if HOME=\"$cred_home\" BRIDGE_CRED_URL=\"$BRIDGE_CRED_URL\" \"$BRIDGE_BIN\" cred doctor -capability-only -no-broker >/dev/null 2>&1; then",
+        "      if HOME=\"$cred_home\" BRIDGE_CRED_DIRECT_FETCH=1 BRIDGE_CRED_URL=\"$BRIDGE_CRED_URL\" \"$BRIDGE_BIN\" cred doctor -capability-only -no-broker >/dev/null 2>&1; then",
         "        echo \"gitcred capability doctor: ok (HOME=$cred_home)\"",
         "      else",
         "        rc=$?",
@@ -1521,6 +1528,8 @@ def main():
                 ARGV[i + 1] = str(meta["tunnel"])
     env = os.environ.copy()
     env["BRIDGE_TOKEN"] = token
+    # serve 需 -env-passthrough 透传；子进程 cred install 保持 direct 形态。
+    env["BRIDGE_CRED_DIRECT_FETCH"] = "1"
     env["BRIDGE_RUNTIME_KIND"] = PROVIDER
     env["BRIDGE_PROVIDER"] = PROVIDER
     print("__BRIDGE_STATE__", bridge_state, flush=True)

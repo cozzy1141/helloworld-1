@@ -136,7 +136,7 @@ GIT_CRED_CAPABILITY_KEYS = (
     "BRIDGE_CRED_LEASE",
 )
 #: git 经 shell 调 helper；helper 只从环境读票，不落盘、不进 argv。
-GIT_CRED_CAPABILITY_HELPER = "!cred-git-helper"
+GIT_CRED_CAPABILITY_HELPER = "!cred-git-helper --direct"
 GIT_CRED_CAPABILITY_HELPER_PATH = "/usr/local/bin/cred-git-helper"
 #: scrub 路径清单（只 stat/unlink，不读内容）。
 GIT_CRED_SCRUB_DIRS = ("/work/gitcred-stage", "/work/credstage")
@@ -267,15 +267,39 @@ def ensure_git_cred_capability(homes=None, helper=None, require_helper=True):
             check=True, capture_output=True, timeout=30,
         )
         written.append(cfg)
-        # capability helper 只负责取票；clone 前还必须有 broker rewrite，
-        # 否则 git 仍直连 github 被 403。与 helper 同一份 .gitconfig 写入。
+        # direct helper：github https/ssh 只写 pushInsteadOf（fetch 直连），
+        # helper 限定到 github 主机并带 useHttpPath，与 bridge cred install
+        # 的 direct 形态一致。旧租约残留的 https insteadOf 必须 unset，
+        # 否则 fetch 仍被导流到 broker。
         if rewrite_prefix:
             try:
+                for origin in ("https://github.com/", "git@github.com:"):
+                    subprocess.run(
+                        [
+                            "git", "config", "--file", cfg, "--unset-all",
+                            "url.%s.insteadOf" % rewrite_prefix,
+                        ],
+                        capture_output=True, timeout=30,
+                    )
+                    subprocess.run(
+                        [
+                            "git", "config", "--file", cfg, "--add",
+                            "url.%s.pushInsteadOf" % rewrite_prefix,
+                            origin,
+                        ],
+                        check=True, capture_output=True, timeout=30,
+                    )
                 subprocess.run(
                     [
                         "git", "config", "--file", cfg,
-                        "url.%s.insteadOf" % rewrite_prefix,
-                        "https://github.com/",
+                        "credential.https://github.com.helper", helper,
+                    ],
+                    check=True, capture_output=True, timeout=30,
+                )
+                subprocess.run(
+                    [
+                        "git", "config", "--file", cfg,
+                        "credential.https://github.com.useHttpPath", "true",
                     ],
                     check=True, capture_output=True, timeout=30,
                 )
@@ -388,6 +412,9 @@ def _bridge_cred_subprocess(
 ):
     """跑 bridge cred 子命令；显式传 BRIDGE_CRED_URL/HOME，输出只做脱敏诊断。"""
     env = os.environ.copy()
+    # direct fetch：cred install/doctor 写/读 direct 形态（pushInsteadOf +
+    # github 主机级 --direct helper），不再把 fetch 导流到 broker。
+    env["BRIDGE_CRED_DIRECT_FETCH"] = "1"
     url = _bridge_cred_broker_url(cred_url)
     if url:
         env["BRIDGE_CRED_URL"] = url
@@ -2243,9 +2270,13 @@ def start_bridge():
             "-timeout", TIMEOUT, "-session-detach-grace", DETACH_GRACE,
             # 冻结保活时长：过夜停放少走冷恢复。默认 2h，可被
             # COLAB_LEASE_SUSPEND_TTL / 控制面 --lease-suspend-ttl 覆盖。
-            "-session-suspend-ttl", suspend_ttl]
+            "-session-suspend-ttl", suspend_ttl,
+            "-env-passthrough", "BRIDGE_CRED_DIRECT_FETCH"]
     env = os.environ.copy()
     env["BRIDGE_TOKEN"] = RELAY_TOKEN
+    # 子进程（kernel 里的 bridge cred install）必须继承 direct 形态；
+    # serve 只透传显式列出的变量。
+    env["BRIDGE_CRED_DIRECT_FETCH"] = "1"
     # 运行时租约：执行端 /v1/health 会把它自报给控制面，调度器据此做
     # "临期排空 / runtime 换代后作废旧 affinity"。这里只有元数据，没有 token。
     env["BRIDGE_RUNTIME_KIND"] = "colab"
