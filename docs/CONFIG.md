@@ -29,11 +29,17 @@
 | `COLAB_LEASE_EXECUTE_HEARTBEAT_INTERVAL_S` | float | `600.0` | 心跳间隔（秒，至少 30） |
 | `COLAB_LEASE_EXECUTE_HEARTBEAT_TIMEOUT_S` | int | `60` | 单次心跳 execute_code 超时（秒，至少 5） |
 | `COLAB_LEASE_EXECUTOR_CONFIG` | path | 空 | 运行时 executor.yaml 路径（空=专用子目录 `~/.config/colab-lab/executor/executor.yaml` 优先，再回退镜像 `/app/executor.yaml`；见 `docs/EXECUTOR.md` §11） |
+| `COLAB_LAB_CRED_SOURCE` | str | `db` | 凭证读取源：`db`=统一 DB 优先、vault 兜底；`vault`/`vault.json`/`legacy`/`file`/`keys_json`/`old`=一步回退旧 vault（见 `docs/cred-db-dual-read.md`） |
+| `COLAB_LAB_CRED_DB` | path | 跟随 `BRIDGE_DB` / `BRIDGE_STATE_DIR/bridge.db`，否则 `~/.local/state/bridge/bridge.db` | 统一凭证数据库路径（`cred_secrets` / `cred_events`） |
+| `COLAB_LAB_CRED_KEY_FILE` | path | `~/.local/state/bridge/cred-broker/master.key` | 统一 DB `cred_secrets` 加密主密钥（0600；与 bridge credbroker 兼容的 hex/base64/raw 32 字节格式） |
 
 不在这里的变量：`OAUTHLIB_INSECURE_TRANSPORT`（login 的 setdefault，
 不是用户配置）、`LANG`/`LC_ALL`（cpu_runner 透传给子进程）、
 `BRIDGE_REAP`（Colab 模板内读的开关，跑在远端）、`RCLONE_CONFIG`/
 `XDG_CONFIG_HOME`（rclone 自身的标准变量）。
+
+`COLAB_LAB_CRED_DB` 未显式设置时读取 bridge 的 `BRIDGE_DB` /
+`BRIDGE_STATE_DIR` 作为路径发现兜底，但不在本仓注册/修改这两个变量。
 
 ## 探活参数（五档租约改进后）
 
