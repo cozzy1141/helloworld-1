@@ -84,7 +84,9 @@ LEASE_ENV_KEYS = frozenset(CAPABILITY_KEYS)
 REPO_ENV_STAGE_DIR = "/tmp/.colab-lab/cred-broker"
 
 #: lane 侧 git helper：只从 BRIDGE_CRED_TOKEN 读票，不落盘。
-CAPABILITY_HELPER = "!cred-git-helper"
+#: 与 colab_templates / workspace_provision 的 direct 形态同值：--direct 让
+#: github 主机只走 pushInsteadOf（fetch 直连），不再把 fetch 导流到 broker。
+CAPABILITY_HELPER = "!cred-git-helper --direct"
 CAPABILITY_HELPER_PATH = "/usr/local/bin/cred-git-helper"
 #: 租约上 git 实际会读的两个全局配置（bootstrap root=/root，lane 会话 /tmp）。
 SESSION_HOMES = ("/root", "/tmp")
