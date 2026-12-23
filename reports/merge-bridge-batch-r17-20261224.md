@@ -178,17 +178,20 @@ GET /v1/fs/file?path=%2Fwork%2Fsmoke-fdleak%2Fkeep.txt HTTP/1.1 200
 
 - 初始 beta：`86012460893000e4766c1aac93080b35afddefae`。
 - 合后源码树头（报告父提交）：`596c136918e1b9b7ddd33a4b1280604ebe72043a`（`git rev-parse HEAD` 实核）。
-- 本报告提交后单次 `git push origin HEAD:refs/heads/beta`；推后用
-  `git ls-remote origin refs/heads/beta` 自核新头并写回执。
+- 本报告提交后 `git push origin HEAD:refs/heads/beta`；推后 `git ls-remote` 自核。
+  因 §8 shallow 计数更正，追加一次仅含更正的 beta push（源支/代码未变）。
 - 未推 `main`；只推 `fix/merge-bridge-batch-r17-20261224` checkpoint（早期）与 beta 一次。
 
 ## 8. 发车三数
 
-实测时间 2026-12-23T18:53:17Z（推 beta 前；本报告提交会再使 ahead +1）：
+实测时间 2026-12-23T18:53:17Z（推 beta 前；本报告提交使 ahead +1）。
+
+> 更正（第二次 beta push 仅含本更正）：首次结算把 `behind` 写成 `2`，那是 shallow 边界下的不完整遍历；
+> 同一 `origin/main=64b4f865` 复核为 `27`（shallow-limited）。`ahead=11` 不受影响，`behind` 精确值 UNKNOWN。
 
 | 数 | 值 | 来源/口径 |
 |---|---|---|
-| beta 领先 | `ahead(main..beta)=10` → 本报告提交后 **11**；`behind=2`；净 **+9** | `git rev-list --count origin/main..HEAD` / `HEAD..origin/main`（origin/main=`64b4f865` 实核） |
+| beta 领先 | `ahead(main..beta)=11`（精确：本地历史完整）；`behind>=27`，**精确值 UNKNOWN**（本仓是 shallow clone，`.git/shallow` 14 行；任务禁 `--unshallow`，不能补全遍历） | `git rev-list --count 64b4f865..5304f054` / `5304f054..64b4f865`（origin/main=`64b4f865` 实核） |
 | 最老未提 | `dff624fd` = **2026-12-23T18:03:04Z**，结算时年龄 **3013s ≈ 50m** | `git log --reverse --format='%ct' origin/main..HEAD` 最早提交；若“未提”指未合入源支，则最老为 ① `22f8aad4` = 2026-12-23T14:59:33Z（仍未合） |
 | 含 P1 年龄 | **UNKNOWN / FAIL** | 缺口：本 executor 无 taskboard/lane queue priority 数据源；仓库 `trunk.Change` 只有 P0 字段，git 历史不含 P1 标记。需控制面查询，不能从本租约算出 |
 
@@ -200,6 +203,6 @@ GET /v1/fs/file?path=%2Fwork%2Fsmoke-fdleak%2Fkeep.txt HTTP/1.1 200
 | 本地分支 `merge/bridge-batch-r17-20261224` + checkpoint `fix/merge-bridge-batch-r17-20261224` | 合并提交所在分支 | checkpoint 已推 broker（`fix/*`）；`merge/*` 远端 403 未建；结算后由控制面清理 |
 | `/tmp/bridge-merge-r17-20261224` | TMPDIR/GOCACHE/GOTMPDIR/日志/smoke 夹具 | 会话临时目录，可整体删除；未写生产路径 |
 | 冒烟 HTTP 服务 `127.0.0.1:18081` | `python3 smoke_server.py 18081` 临时起 | 冒烟后 `kill` 已停；仅内存状态，无持久化 |
-| 远端 `beta` ref | 本报告提交后单次 push | 推后 `ls-remote` 自核；不由本 lane 回滚（需控制面） |
+| 远端 `beta` ref | 本报告提交后 push；§8 更正追加一次 | 推后 `ls-remote` 自核；不由本 lane 回滚（需控制面） |
 | 5 个源支 refs | 任务给定，已 `ls-remote` 核头 | ②③⑤ 已合但删除 403 → 保留待控制面清理；①④ 未合 → 保留待重做/补结算 |
 | production DB/配置/凭据 | 未触碰 | 不适用：本批只做源码合并、build/vet、隔离冒烟；未部署、未改 config、未写生产 DB、未读取凭据值 |
