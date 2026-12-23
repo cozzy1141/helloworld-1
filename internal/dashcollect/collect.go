@@ -64,6 +64,22 @@ type DomainResult struct {
 	Observation *bridgedb.SourceObservation `json:"observation,omitempty"`
 }
 
+// Busy classifications for transient single-writer contention. Both are
+// retryable with bounded backoff; the class stays visible in Result.Busy.
+const (
+	BusyClassSQLiteBusy = "sqlite_busy"
+	BusyClassWriterLock = "writer_lock"
+)
+
+// BusyInfo records transient lock contention encountered during one pass so a
+// recovered retry is still visible instead of disappearing into a silent OK.
+type BusyInfo struct {
+	Class     string `json:"class"`
+	Retries   int    `json:"retries"`
+	WaitedMS  int64  `json:"waited_ms"`
+	LastError string `json:"last_error,omitempty"`
+}
+
 // Result is the outcome of one collection pass.
 type Result struct {
 	OK           bool         `json:"ok"`
@@ -75,12 +91,17 @@ type Result struct {
 	Events       DomainResult `json:"events"`
 	Telemetry    DomainResult `json:"telemetry"`
 	Skipped      []string     `json:"skipped"`
+	Busy         *BusyInfo    `json:"busy,omitempty"`
 }
 
 func (r Result) Summary() string {
-	return fmt.Sprintf("target=%s components=%d leases=%d sessions=%d events=%d telemetry=%d skipped=%s",
+	s := fmt.Sprintf("target=%s components=%d leases=%d sessions=%d events=%d telemetry=%d skipped=%s",
 		r.Target, r.Components.Rows, r.Leases.Rows, r.Sessions.Rows, r.Events.Rows, r.Telemetry.Rows,
 		strings.Join(r.Skipped, ","))
+	if r.Busy != nil {
+		s += fmt.Sprintf(" busy=%s retries=%d waited_ms=%d", r.Busy.Class, r.Busy.Retries, r.Busy.WaitedMS)
+	}
+	return s
 }
 
 // DefaultLockTimeout gives a collector time to retry while another writer
@@ -232,6 +253,13 @@ type dashDomainSizes struct {
 	components, leases, sessions, events int
 }
 
+// syncDashSnapshot is the transaction seam used by publishDashSnapshot.
+// Tests replace it to inject a deterministic SQLITE_BUSY; production always
+// commits through Store.SyncDashSnapshot.
+var syncDashSnapshot = func(ctx context.Context, store *bridgedb.Store, snap bridgedb.DashSnapshot) (bridgedb.DashSyncResult, error) {
+	return store.SyncDashSnapshot(ctx, snap)
+}
+
 // publishDashSnapshot prefers the owner socket when configured. If that
 // socket is stale (owner crashed) or the owner is restarting, it retries a
 // direct writer for a bounded time. A direct writer is only used after the
@@ -243,72 +271,138 @@ func publishDashSnapshot(ctx context.Context, opts Options, snap bridgedb.DashSn
 	backoff := 25 * time.Millisecond
 	var ownerErr error
 	var lastErr error
+	var lastStage string
+	var busyStart time.Time
+	noteBusy := func(err error) {
+		class := classifyDashBusy(err)
+		if class == "" {
+			return
+		}
+		if res.Busy == nil {
+			res.Busy = &BusyInfo{Class: class}
+			busyStart = time.Now()
+		}
+		res.Busy.Class = class
+		res.Busy.LastError = err.Error()
+		res.Busy.WaitedMS = time.Since(busyStart).Milliseconds()
+	}
+	finishBusy := func() {
+		if res.Busy != nil {
+			res.Busy.WaitedMS = time.Since(busyStart).Milliseconds()
+		}
+	}
+	busySuffix := func() string {
+		if res.Busy == nil {
+			return ""
+		}
+		finishBusy()
+		return fmt.Sprintf(" (busy_class=%s retries=%d waited_ms=%d)",
+			res.Busy.Class, res.Busy.Retries, res.Busy.WaitedMS)
+	}
 	for {
+		retry := false
 		if socket != "" {
 			out, err := stateowner.NewClient(socket).CollectDash(ctx, snap)
 			if err == nil {
-				applyDashSync(res, out, sizes, snap)
-				finishDashSupply(res, opts, out)
-				return nil
-			}
-			if errors.Is(err, bridgedb.ErrInvalid) || errors.Is(err, bridgedb.ErrConflict) {
-				return fmt.Errorf("collect-dash/owner: %w", err)
-			}
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			ownerErr = fmt.Errorf("collect-dash/owner: %w", err)
-		}
-		wait := time.Until(deadline)
-		if wait < 0 {
-			wait = 0
-		}
-		// Keep each lock attempt short so a restarted owner socket gets a
-		// chance to accept the write instead of us sleeping on its lock.
-		if wait > 250*time.Millisecond {
-			wait = 250 * time.Millisecond
-		}
-		store, err := bridgedb.Open(ctx, bridgedb.Options{
-			Path: opts.DBPath, Role: opts.Role, WriterLockTimeout: wait,
-		})
-		if err == nil {
-			if h := store.Health(ctx); h.Status != "ok" {
-				store.Close()
-				return fmt.Errorf("collect-dash: unified DB degraded=%s", h.DegradedReason)
-			}
-			out, publishErr := store.SyncDashSnapshot(ctx, snap)
-			store.Close()
-			if publishErr == nil {
-				if ownerErr != nil {
-					res.Skipped = append(res.Skipped, "owner:stale-takeover")
+				if busyErr := supplyBusyError(out); busyErr != nil {
+					lastErr, lastStage = busyErr, "supply"
+					noteBusy(busyErr)
+					retry = true
+				} else {
+					applyDashSync(res, out, sizes, snap)
+					finishDashSupply(res, opts, out)
+					finishBusy()
+					return nil
 				}
-				applyDashSync(res, out, sizes, snap)
-				finishDashSupply(res, opts, out)
-				return nil
+			} else {
+				if errors.Is(err, bridgedb.ErrInvalid) || errors.Is(err, bridgedb.ErrConflict) {
+					return fmt.Errorf("collect-dash/owner: %w", err)
+				}
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				ownerErr = fmt.Errorf("collect-dash/owner: %w", err)
 			}
-			lastErr = publishErr
-			if !isSQLiteBusyError(publishErr) {
-				return fmt.Errorf("collect-dash/publish: %w", publishErr)
+		}
+		if !retry {
+			wait := time.Until(deadline)
+			if wait < 0 {
+				wait = 0
 			}
-		} else {
-			lastErr = err
-			// A concurrent collector can hold the SQLite schema lock just
-			// long enough for migrations to report SQLITE_BUSY even though
-			// both processes share the cooperative writer lock. Retry that
-			// transient form as well; the deadline still bounds a real
-			// owner conflict.
-			if !errors.Is(err, fslock.ErrSQLiteWriterBusy) && !isSQLiteBusyError(err) {
-				return fmt.Errorf("collect-dash/open: %w", err)
+			// Keep each lock attempt short so a restarted owner socket gets a
+			// chance to accept the write instead of us sleeping on its lock.
+			if wait > 250*time.Millisecond {
+				wait = 250 * time.Millisecond
 			}
+			store, err := bridgedb.Open(ctx, bridgedb.Options{
+				Path: opts.DBPath, Role: opts.Role, WriterLockTimeout: wait,
+			})
+			if err == nil {
+				if h := store.Health(ctx); h.Status != "ok" {
+					store.Close()
+					return fmt.Errorf("collect-dash: unified DB degraded=%s", h.DegradedReason)
+				}
+				out, publishErr := syncDashSnapshot(ctx, store, snap)
+				store.Close()
+				if publishErr == nil {
+					if busyErr := supplyBusyError(out); busyErr != nil {
+						publishErr = busyErr
+					}
+				}
+				if publishErr == nil {
+					if ownerErr != nil {
+						res.Skipped = append(res.Skipped, "owner:stale-takeover")
+					}
+					applyDashSync(res, out, sizes, snap)
+					finishDashSupply(res, opts, out)
+					finishBusy()
+					return nil
+				}
+				lastErr, lastStage = publishErr, "publish"
+				if classifyDashBusy(publishErr) != "" {
+					noteBusy(publishErr)
+					retry = true
+				} else {
+					return fmt.Errorf("collect-dash/publish: %w", publishErr)
+				}
+			} else {
+				lastErr, lastStage = err, "open"
+				// A concurrent collector can hold the SQLite schema lock just
+				// long enough for migrations to report SQLITE_BUSY even though
+				// both processes share the cooperative writer lock. Retry that
+				// transient form as well; the deadline still bounds a real
+				// owner conflict.
+				if classifyDashBusy(err) != "" {
+					noteBusy(err)
+					retry = true
+				} else {
+					return fmt.Errorf("collect-dash/open: %w", err)
+				}
+			}
+		}
+		if !retry {
+			return fmt.Errorf("collect-dash: busy retry state lost")
 		}
 		if !time.Now().Before(deadline) {
+			suffix := busySuffix()
 			if ownerErr != nil {
-				return fmt.Errorf("%v; direct writer: %w", ownerErr, lastErr)
+				return fmt.Errorf("%v; direct writer: %w%s", ownerErr, lastErr, suffix)
 			}
-			return fmt.Errorf("collect-dash/open: %w", lastErr)
+			switch lastStage {
+			case "open":
+				return fmt.Errorf("collect-dash/open: %w%s", lastErr, suffix)
+			case "supply":
+				return fmt.Errorf("collect-dash/supply: %w%s", lastErr, suffix)
+			default:
+				return fmt.Errorf("collect-dash/publish: %w%s", lastErr, suffix)
+			}
+		}
+		if res.Busy != nil {
+			res.Busy.Retries++
 		}
 		select {
 		case <-ctx.Done():
+			finishBusy()
 			return ctx.Err()
 		case <-time.After(backoff):
 		}
@@ -367,14 +461,34 @@ func publishRelayStatus(ctx context.Context, opts Options, res *Result) {
 	}
 }
 
-func isSQLiteBusyError(err error) bool {
-	if err == nil {
-		return false
+func classifyDashBusy(err error) string {
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, fslock.ErrSQLiteWriterBusy):
+		return BusyClassWriterLock
+	case bridgedb.IsSQLiteBusy(err):
+		return BusyClassSQLiteBusy
+	default:
+		return ""
 	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "database is locked") ||
-		strings.Contains(msg, "sqlite_busy") ||
-		strings.Contains(msg, "database table is locked")
+}
+
+func isSQLiteBusyError(err error) bool { return bridgedb.IsSQLiteBusy(err) }
+
+// supplyBusyError promotes a transient SQLITE_BUSY reported by the separate
+// supply-watermark transaction into a retryable publish error. Non-busy supply
+// failures keep the historical non-fatal SupplyError behavior.
+func supplyBusyError(out bridgedb.DashSyncResult) error {
+	raw := strings.TrimSpace(out.SupplyError)
+	if raw == "" {
+		return nil
+	}
+	err := errors.New(raw)
+	if !bridgedb.IsSQLiteBusy(err) {
+		return nil
+	}
+	return err
 }
 
 func applyDashSync(res *Result, out bridgedb.DashSyncResult, sizes dashDomainSizes, snap bridgedb.DashSnapshot) {
