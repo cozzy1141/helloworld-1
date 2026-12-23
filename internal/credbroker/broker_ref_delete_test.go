@@ -128,6 +128,7 @@ func TestProtectedDeletePatternsMirrorBranchCleanup(t *testing.T) {
 	cap.Grants[0].Delete = true
 	for _, ref := range []string{
 		"refs/heads/main", "refs/heads/master", "refs/heads/beta",
+		"refs/heads/crawl", "refs/heads/crawl/full-20261126", "refs/heads/crawl-20261201",
 		"refs/heads/backup", "refs/heads/backup/20261215", "refs/heads/backup-before-hygiene",
 		"refs/heads/backup_20261215",
 		"refs/heads/colab-lab-backup", "refs/heads/colab-lab-backup-20261207",
