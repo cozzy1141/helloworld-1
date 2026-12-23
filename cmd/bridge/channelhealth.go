@@ -78,11 +78,14 @@ func cmdChannelHealth(args []string) {
 		cmdChannelHealthStatus(rest)
 	case "decide":
 		cmdChannelHealthDecide(rest)
+	case "shadow":
+		cmdChannelHealthShadow(rest)
 	case "help", "-h", "--help":
-		fmt.Println("usage: bridge channel-health <status|probe|decide> [flags]")
+		fmt.Println("usage: bridge channel-health <status|probe|decide|shadow> [flags]")
 		fmt.Println("  status [-config FILE] [-state FILE] [-inbox-root DIR] [-json=true|false]")
 		fmt.Println("  probe  [-config FILE] [-state FILE] [-inbox-root DIR] [-lane-id ID] [-timeout 20s] [-json]")
 		fmt.Println("  decide [-config FILE] [-state FILE] -kind p0|normal|volume [-json]")
+		fmt.Println("  shadow [-config FILE] [-state FILE] -kind p0|normal|volume [-log FILE] [-shadow-max 24h] [-json]")
 	default:
 		fmt.Fprintf(os.Stderr, "unknown channel-health subcommand %q\n", sub)
 		os.Exit(2)
@@ -224,6 +227,68 @@ func cmdChannelHealthDecide(args []string) {
 		}
 	}
 	if !ok {
+		os.Exit(1)
+	}
+}
+
+func cmdChannelHealthShadow(args []string) {
+	fs := flag.NewFlagSet("channel-health shadow", flag.ContinueOnError)
+	configPath := fs.String("config", "", "channel-health config JSON")
+	statePath := fs.String("state", "", "state file path override")
+	kind := fs.String("kind", "normal", "task class: p0|normal|volume (alias -class)")
+	classAlias := fs.String("class", "", "task class alias for -kind")
+	logPath := fs.String("log", "", "append one JSONL shadow decision row to this path")
+	maxWindow := fs.Duration("shadow-max", channelhealth.DefaultShadowMax, "shadow cutover window (clamped to 24h)")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		os.Exit(2)
+	}
+	cfg := channelHealthLoad(*jsonOut, channelHealthConfigPath(*configPath))
+	if strings.TrimSpace(*statePath) != "" {
+		cfg.StatePath = strings.TrimSpace(*statePath)
+	}
+	k := strings.TrimSpace(*kind)
+	if k == "" {
+		k = strings.TrimSpace(*classAlias)
+	}
+	class := channelhealth.TaskClass(strings.ToLower(k))
+	if class == "" {
+		class = channelhealth.TaskNormal
+	}
+	valid := class == channelhealth.TaskP0 || class == channelhealth.TaskNormal || class == channelhealth.TaskVolume
+	st, err := channelhealth.LoadState(cfg.EffectiveStatePath())
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+	first := channelhealth.ReadShadowStartMS(*logPath)
+	d := channelhealth.BuildShadowDecisionAt(cfg, st, class, time.Now().UTC(), first, *maxWindow, os.LookupEnv)
+	if strings.TrimSpace(*logPath) != "" {
+		if err := channelhealth.AppendShadowDecisionLog(*logPath, d); err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			os.Exit(1)
+		}
+	}
+	if *jsonOut {
+		writeChannelHealthJSON(os.Stdout, struct {
+			OK bool `json:"ok"`
+			channelhealth.ShadowDecision
+		}{OK: valid, ShadowDecision: d})
+	} else {
+		fmt.Printf("class=%s shadow=%v applied=%v selected=%s stable_binding=%s cutover_exit_at_ms=%d cutover_max_ms=%d cutover_overdue=%v\n",
+			d.Class, d.Shadow, d.Applied, d.Selected, d.StableModelBinding,
+			d.CutoverExitAtMS, d.CutoverMaxMS, d.CutoverOverdue)
+		for _, m := range d.Members {
+			fmt.Printf("member %-12s present=%-5v state=%-9s classification=%-14s failures=%d transfer_after=%d count_breaker=%-5v max_attempts=%d healthy=%-5v reason=%s\n",
+				m.ID, m.Present, m.State, m.Classification, m.ConsecutiveFailures,
+				m.TransferAfter, m.CountBreaker, m.MaxAttempts, m.Healthy, m.Reason)
+		}
+		for _, tr := range d.Transfers {
+			fmt.Printf("transfer %s -> %s classification=%s would_transfer=%v reason=%s\n",
+				tr.From, tr.To, tr.FromClassification, tr.WouldTransfer, tr.Reason)
+		}
+	}
+	if !valid {
 		os.Exit(1)
 	}
 }
