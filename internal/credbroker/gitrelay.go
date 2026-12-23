@@ -118,6 +118,10 @@ type countingResponseWriter struct {
 	http.ResponseWriter
 	n      int64
 	status int
+	// denial is the last refusal written through this exchange, so the
+	// post-exchange traffic row can carry its code/scope even when the
+	// denial happened inside a helper.
+	denial *Denial
 }
 
 func (w *countingResponseWriter) WriteHeader(code int) {
@@ -162,6 +166,9 @@ func (g *GitRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			ev.Repo = rt.repo
 			ev.Detail = fmt.Sprintf("repo=%s endpoint=%s status=%d", rt.repo, rt.tail, cw.status)
 		}
+		if d == nil {
+			d = cw.denial
+		}
 		if d != nil {
 			if ev.Entry == "" {
 				ev.Entry = d.Entry
@@ -177,11 +184,16 @@ func (g *GitRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ev.Decision = "allow"
 		ev.Result = "ok"
 		switch {
+		case d != nil:
+			ev.Decision = "deny"
+			ev.Result = "denied"
 		case cw.status >= 500:
 			ev.Result = "error"
 		case cw.status >= 400:
 			ev.Decision = "deny"
 			ev.Result = "denied"
+		case cw.status == 0:
+			ev.Result = "error"
 		}
 		if cr != nil {
 			ev.BytesIn = cr.n
@@ -1420,6 +1432,9 @@ func (g *GitRelay) auditAllow(cap *Capability, rt *gitRoute, scope string) *Deni
 }
 
 func (g *GitRelay) deny(w http.ResponseWriter, cap *Capability, d *Denial, r *http.Request) {
+	if cw, ok := w.(*countingResponseWriter); ok {
+		cw.denial = d
+	}
 	ev := eventFor(cap)
 	ev.Event = "deny"
 	ev.Entry = d.Entry

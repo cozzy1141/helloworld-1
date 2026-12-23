@@ -676,7 +676,7 @@ func dbCredTraffic(dbPath, lane, repo, entry, op string, sinceMS, untilMS int64,
 		if jsonOut {
 			writeJSON(os.Stdout, result)
 		} else {
-			fmt.Printf("db: %s (missing: empty state, nothing created)\nrequests=0 bytes_in=0 bytes_out=0\n", dbPath)
+			fmt.Printf("db: %s (missing: empty state, nothing created)\nrequests=0 bytes_in=0 bytes_out=0\nattribution lane=0/0 (0.0%%) repo=0/0 (0.0%%)\n", dbPath)
 		}
 		return
 	}

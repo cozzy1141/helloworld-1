@@ -300,9 +300,9 @@ func (s *Store) Overview(ctx context.Context, sinceMS, nowMS, windowMS int64) Ov
 	return out
 }
 
-// trafficEvent is the append-only row written after a git HTTP exchange has
-// been proxied. Authorization rows (use.git/deny) never carry bytes, so every
-// aggregation is scoped to this event name.
+// trafficEvent is the append-only row written after every git HTTP exchange,
+// including route/authorization denials. Authorization rows (use.git/deny)
+// never carry bytes, so every aggregation is scoped to this event name.
 const trafficEvent = "traffic.git"
 
 func (s *Store) trafficBuckets(ctx context.Context, expr, where string, args []any, limit int) ([]TrafficBucket, error) {

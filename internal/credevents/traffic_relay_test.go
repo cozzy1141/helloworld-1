@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -13,6 +14,19 @@ import (
 	"github.com/stickland1101/bridge/internal/credbroker"
 )
 
+// trafficSmokeDir keeps the smoke DB when the operator asks for it, so the
+// same real rows can be inspected with `bridge db cred-traffic` afterwards.
+func trafficSmokeDir(t *testing.T) string {
+	t.Helper()
+	if d := strings.TrimSpace(os.Getenv("BRIDGE_TRAFFIC_SMOKE_DIR")); d != "" {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	return t.TempDir()
+}
+
 // TestGitRelayTrafficCoversDenyAndPersistsToDB drives the real broker HTTP
 // handler (not a stub) through allow, unknown-token deny, malformed push deny
 // and malformed-route deny exchanges, with the broker audit sink writing into
@@ -20,7 +34,7 @@ import (
 // traffic.git row carrying measured bytes; repo/lane attribution must be
 // present whenever the route/capability made them knowable.
 func TestGitRelayTrafficCoversDenyAndPersistsToDB(t *testing.T) {
-	dir := t.TempDir()
+	dir := trafficSmokeDir(t)
 	sink := OpenSink(Options{Path: filepath.Join(dir, "bridge.db"), Spool: filepath.Join(dir, "spool.jsonl")})
 	defer sink.Close()
 
@@ -152,6 +166,9 @@ func TestGitRelayTrafficCoversDenyAndPersistsToDB(t *testing.T) {
 		}
 		if ev.Decision == "deny" {
 			denied++
+			if ev.Code == "" {
+				t.Fatalf("denied traffic row without denial code: %+v", ev)
+			}
 			if ev.BytesIn > 0 {
 				deniedWithBytesIn++
 			}
