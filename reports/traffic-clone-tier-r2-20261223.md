@@ -139,6 +139,26 @@ GOCACHE=$SES/gocache TMPDIR=$SES/tmp go test ./internal/credbroker -count=1
 - 不存在 `--no-filter`、`--unshallow`、`--find-object` 或批量 blob 比对。
 - 不存在控制面写入：本路只在 executor 的 `/work` 与会话 `/tmp` 下操作。
 
+## 合入 beta 后的复验（merged tree `fff788b`）
+
+在独立 worktree 检出 beta 合入点后复跑，避免只验任务支、不验合入树：
+
+```sh
+cd /tmp/trafficclone-r2-8f3c1a/merged-beta   # fff788b
+GOCACHE=$SES/gocache TMPDIR=$SES/tmp go test ./internal/credbroker \
+  -run 'TestDecideCloneTier|TestCloneTierMergeNeverShallow|TestCloneTierPromisorUnresolvedIsNotDefault|TestCloneTierRealCloneBytesAndMergeNotShallow' -count=1
+# ok  github.com/stickland1101/bridge/internal/credbroker  26.228s
+
+GOCACHE=$SES/gocache TMPDIR=$SES/tmp go test ./internal/credbroker -count=1
+# ok  github.com/stickland1101/bridge/internal/credbroker  306.017s
+
+MERGE_GATE_CACHE_DIR=$SES/gocache MERGE_GATE_TMPDIR=$SES/tmp \
+MERGE_GATE_GOMODCACHE=/tmp/go/pkg/mod TMPDIR=$SES/tmp scripts/merge-gate.sh
+# MERGE_GATE_BUILD_RC=0 / CLASS=PASS
+# MERGE_GATE_VET_RC=0 / CLASS=PASS
+# MERGE_GATE=PASS
+```
+
 ## 新问题
 
 - 已发现并修复：`git clone --branch` 不接受 `refs/heads/x` 全 ref，旧 `plan.Args` 真实跑必失败。现改为短名，`Ref` 字段保留全名。
