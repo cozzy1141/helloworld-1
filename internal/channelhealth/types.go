@@ -33,6 +33,33 @@ const (
 	ClassForbidden    Classification = "forbidden"
 )
 
+// ErrorClass is the dispatch-facing retry taxonomy derived from Classification.
+// Permanent errors (auth disabled / policy forbidden) open the breaker on one
+// confirmation; transient errors tolerate the configured consecutive-failure
+// threshold before opening. This method is the single source of truth used by
+// failureThreshold, status and dispatch decisions.
+type ErrorClass string
+
+const (
+	ErrorClassNone      ErrorClass = ""
+	ErrorClassTransient ErrorClass = "transient"
+	ErrorClassPermanent ErrorClass = "permanent"
+)
+
+// ErrorClass maps a probe classification to the unified transient/permanent
+// taxonomy. ok has no error class; auth_disabled/forbidden are permanent;
+// rate_limited/upstream_down/timeout/malformed and missing data are transient.
+func (c Classification) ErrorClass() ErrorClass {
+	switch c {
+	case "", ClassOK:
+		return ErrorClassNone
+	case ClassAuthDisabled, ClassForbidden:
+		return ErrorClassPermanent
+	default:
+		return ErrorClassTransient
+	}
+}
+
 // CircuitState is the persisted per-channel breaker state.
 type CircuitState string
 

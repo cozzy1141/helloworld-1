@@ -15,6 +15,7 @@ type ChannelHealth struct {
 	State               CircuitState   `json:"state"`
 	Healthy             bool           `json:"healthy"`
 	Classification      Classification `json:"classification"`
+	ErrorClass          ErrorClass     `json:"error_class,omitempty"`
 	Fresh               bool           `json:"fresh"`
 	Stale               bool           `json:"stale"`
 	ConfigChanged       bool           `json:"config_changed,omitempty"`
@@ -121,6 +122,7 @@ func BuildStatus(cfg *Config, statePath string, opts StatusOptions) (Status, err
 			entry.Classification = ClassForbidden
 			entry.Unavailable = "forbidden_model"
 			entry.LastError = "forbidden_model"
+			entry.ErrorClass = entry.Classification.ErrorClass()
 			status.Channels = append(status.Channels, entry)
 			status.NoDataChannels = append(status.NoDataChannels, ch.ID)
 			status.Summary.Total++
@@ -131,6 +133,7 @@ func BuildStatus(cfg *Config, statePath string, opts StatusOptions) (Status, err
 		if _, rerr := ResolveChannel(ch, lookup); rerr != nil {
 			entry.Unavailable = rerr.Error()
 			entry.LastError = "binding_unresolved"
+			entry.ErrorClass = entry.Classification.ErrorClass()
 			status.Channels = append(status.Channels, entry)
 			status.NoDataChannels = append(status.NoDataChannels, ch.ID)
 			status.Summary.Total++
@@ -141,6 +144,7 @@ func BuildStatus(cfg *Config, statePath string, opts StatusOptions) (Status, err
 		cst := st.Channels[ch.ID]
 		if cst == nil || cst.LastProbeAtMS == 0 {
 			entry.LastError = "missing_state"
+			entry.ErrorClass = entry.Classification.ErrorClass()
 			status.Channels = append(status.Channels, entry)
 			status.NoDataChannels = append(status.NoDataChannels, ch.ID)
 			status.Summary.Total++
@@ -167,6 +171,7 @@ func BuildStatus(cfg *Config, statePath string, opts StatusOptions) (Status, err
 			entry.ConfigChanged = true
 			entry.Stale = true
 			entry.LastError = "config_changed_requires_probe"
+			entry.ErrorClass = entry.Classification.ErrorClass()
 			status.Channels = append(status.Channels, entry)
 			status.NoDataChannels = append(status.NoDataChannels, ch.ID)
 			status.Summary.Total++
@@ -194,6 +199,7 @@ func BuildStatus(cfg *Config, statePath string, opts StatusOptions) (Status, err
 			channelObservationReady(ch, cst) &&
 			(cst.Classification == ClassOK ||
 				(cst.ConsecutiveFailures > 0 && cst.ConsecutiveFailures < failureThreshold(cst.Classification) && cst.CooldownUntilMS == 0))
+		entry.ErrorClass = entry.Classification.ErrorClass()
 		status.Channels = append(status.Channels, entry)
 		status.Summary.Total++
 		if entry.Healthy {

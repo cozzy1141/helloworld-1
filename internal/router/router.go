@@ -445,26 +445,27 @@ func (r *Router) newChannelHealthGate(now time.Time) *channelHealthGate {
 	return g
 }
 
-// allow returns whether backend b may enter the candidate set. A nil gate
-// (disabled) always allows. In shadow mode a denial is logged with its reason
-// and the cutover deadline but the backend is still allowed, so routing stays
-// unchanged until the outlet is reached; after the deadline the same decision
-// is enforced.
-func (g *channelHealthGate) allow(b client.Backend) (bool, string) {
+// allow returns whether backend b may enter the candidate set plus the gate
+// decision detail (reason/classification/error class) for dispatch logging.
+// A nil gate (disabled) always allows. In shadow mode a denial is logged with
+// its reason and the cutover deadline but the backend is still allowed, so
+// routing stays unchanged until the outlet is reached; after the deadline the
+// same decision is enforced.
+func (g *channelHealthGate) allow(b client.Backend) (bool, channelhealth.GateDecision) {
 	if g == nil {
-		return true, ""
+		return true, channelhealth.GateDecision{Allow: true}
 	}
 	g.checked++
-	ok, reason := g.decide(b)
-	if ok {
-		return true, ""
+	d := g.decide(b)
+	if d.Allow {
+		return true, d
 	}
 	if g.shadowActive() {
 		g.wouldDeny++
-		Logf("router: channel-health shadow would deny backend %s: %s (cutover_at_ms=%d)", b.Name, reason, g.cutoverAtMS)
-		return true, ""
+		Logf("router: channel-health shadow would deny backend %s: %s (cutover_at_ms=%d)", b.Name, d.Reason, g.cutoverAtMS)
+		return true, d
 	}
-	return false, reason
+	return false, d
 }
 
 // shadowActive reports whether this decision is still inside the bounded
@@ -483,9 +484,12 @@ func (g *channelHealthGate) logShadowSummary() {
 		g.checked, g.wouldDeny, g.cutoverAtMS, g.now.UnixMilli() >= g.cutoverAtMS)
 }
 
-func (g *channelHealthGate) decide(b client.Backend) (bool, string) {
+func (g *channelHealthGate) decide(b client.Backend) channelhealth.GateDecision {
 	if g.err != "" {
-		return false, g.err
+		return channelhealth.GateDecision{
+			Reason: g.err, Classification: channelhealth.ClassNoData,
+			ErrorClass: channelhealth.ClassNoData.ErrorClass(),
+		}
 	}
 	id := strings.TrimSpace(b.ChannelID)
 	if id == "" {
@@ -498,11 +502,14 @@ func (g *channelHealthGate) decide(b client.Backend) (bool, string) {
 	}
 	if id == "" {
 		if strings.EqualFold(strings.TrimSpace(g.unmapped), "allow") {
-			return true, ""
+			return channelhealth.GateDecision{Allow: true, Classification: channelhealth.ClassOK}
 		}
-		return false, "unmapped_backend"
+		return channelhealth.GateDecision{
+			Reason: "unmapped_backend", Classification: channelhealth.ClassNoData,
+			ErrorClass: channelhealth.ClassNoData.ErrorClass(),
+		}
 	}
-	return channelhealth.Gate(g.cfg, g.state, id, g.now, g.lookup)
+	return channelhealth.GateDetailed(g.cfg, g.state, id, g.now, g.lookup)
 }
 
 // probeDebounced 在一次 healthy() 判定内连续探测后端至多 attempts 次。
@@ -738,8 +745,24 @@ func (r *Router) Candidates(ctx context.Context, needSession bool) []client.Back
 }
 
 type probeResult struct {
-	h  client.Health
-	ok bool
+	h                 client.Health
+	ok                bool
+	channelHealth     channelhealth.GateDecision
+	channelHealthDeny bool
+}
+
+// rowFromProbe preserves the channel-health gate detail on the row returned to
+// preflight/status, so dispatch rejections can report the classification and
+// transient/permanent error class instead of a generic relay failure.
+func rowFromProbe(b client.Backend, pr probeResult) Row {
+	row := Row{Backend: b, Health: pr.h, OK: pr.ok}
+	if pr.channelHealthDeny {
+		row.ChannelHealthDenied = true
+		row.ChannelHealthReason = pr.channelHealth.Reason
+		row.ChannelHealthClassification = string(pr.channelHealth.Classification)
+		row.ChannelHealthErrorClass = string(pr.channelHealth.ErrorClass)
+	}
+	return row
 }
 
 // probeAll 并发探测一批后端。健康探测是纯网络等待，串行时 3 个黑洞后端
@@ -754,9 +777,13 @@ func (r *Router) probeAll(ctx context.Context, bs []client.Backend) []probeResul
 	probeIdx := make([]int, 0, len(bs))
 	probeBs := make([]client.Backend, 0, len(bs))
 	for i, b := range bs {
-		if ok, reason := gate.allow(b); !ok {
-			out[i] = probeResult{h: client.Health{OK: false, Name: b.Name, ErrText: "channel-health: " + reason}}
-			Logf("router: backend %s skipped: channel-health %s", b.Name, reason)
+		if ok, decision := gate.allow(b); !ok {
+			out[i] = probeResult{
+				h:                 client.Health{OK: false, Name: b.Name, ErrText: "channel-health: " + decision.Reason},
+				channelHealth:     decision,
+				channelHealthDeny: true,
+			}
+			Logf("router: backend %s skipped: channel-health %s", b.Name, decision.Reason)
 			continue
 		}
 		probeIdx = append(probeIdx, i)
@@ -1372,6 +1399,12 @@ type Row struct {
 	Backend client.Backend
 	Health  client.Health
 	OK      bool
+	// ChannelHealthDenied 表示该行在传输探活前被 channel-health 只读门拒绝；
+	// Reason/Classification/ErrorClass 原样来自 GateDetailed，供派发决策透传。
+	ChannelHealthDenied         bool
+	ChannelHealthReason         string
+	ChannelHealthClassification string
+	ChannelHealthErrorClass     string
 }
 
 // All 返回全部后端（含不可用），用于状态展示。
@@ -1380,7 +1413,7 @@ func (r *Router) All(ctx context.Context) []Row {
 	probes := r.probeAll(ctx, bs)
 	out := make([]Row, 0, len(bs))
 	for i, b := range bs {
-		out = append(out, Row{Backend: b, Health: probes[i].h, OK: probes[i].ok})
+		out = append(out, rowFromProbe(b, probes[i]))
 	}
 	return out
 }
@@ -1420,7 +1453,7 @@ func (r *Router) AllDue(ctx context.Context, due func(client.Backend) bool) []Ro
 		r.mu.Unlock()
 		probes := r.probeAll(ctx, dueBs)
 		for j, idx := range probeIdx {
-			out[idx] = Row{Backend: bs[idx], Health: probes[j].h, OK: probes[j].ok}
+			out[idx] = rowFromProbe(bs[idx], probes[j])
 			filled[idx] = true
 		}
 	}

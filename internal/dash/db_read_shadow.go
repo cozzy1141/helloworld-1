@@ -29,8 +29,10 @@ const (
 	DBReadShadowLegacyRetireDate   = "2027-01-04"
 
 	// Align freshness with supplyread.DefaultRelayMaxAgeMS: data older than
-	// this cannot be counted as fresh for shadow exit.
-	DBReadShadowFreshnessMaxAgeS int64 = 300
+	// this cannot be counted as fresh for shadow exit. Derive it from the same
+	// provider-status window the online overlay uses so there is one freshness
+	// truth instead of two independently drifting 300s literals.
+	DBReadShadowFreshnessMaxAgeS int64 = int64(providerStatusStaleAfter / time.Second)
 
 	DBReadShadowLegacySource = "legacy_json_probe"
 	DBReadShadowDBSource     = "bridge.db"
@@ -72,21 +74,22 @@ type DBReadShadowPool struct {
 }
 
 type DBReadShadowReport struct {
-	Applied            bool                  `json:"applied"`
-	ReadOnly           bool                  `json:"read_only"`
-	Status             string                `json:"status"`
-	GeneratedAtMS      int64                 `json:"generated_at_ms"`
-	LegacySource       string                `json:"legacy_source"`
-	DBSource           string                `json:"db_source"`
-	DBPath             string                `json:"db_path,omitempty"`
-	ObservationStart   string                `json:"observation_start"`
-	MinObservationDays int                   `json:"min_observation_days"`
-	ReviewDate         string                `json:"review_date"`
-	LegacyRetireDate   string                `json:"legacy_retire_date"`
-	ExitCriteria       []string              `json:"exit_criteria"`
-	Pools              []DBReadShadowPool    `json:"pools"`
-	Freshness          DBReadShadowFreshness `json:"freshness"`
-	Error              string                `json:"error,omitempty"`
+	Applied            bool                   `json:"applied"`
+	ReadOnly           bool                   `json:"read_only"`
+	Status             string                 `json:"status"`
+	GeneratedAtMS      int64                  `json:"generated_at_ms"`
+	LegacySource       string                 `json:"legacy_source"`
+	DBSource           string                 `json:"db_source"`
+	DBPath             string                 `json:"db_path,omitempty"`
+	ObservationStart   string                 `json:"observation_start"`
+	MinObservationDays int                    `json:"min_observation_days"`
+	ReviewDate         string                 `json:"review_date"`
+	LegacyRetireDate   string                 `json:"legacy_retire_date"`
+	ExitCriteria       []string               `json:"exit_criteria"`
+	Pools              []DBReadShadowPool     `json:"pools"`
+	Freshness          DBReadShadowFreshness  `json:"freshness"`
+	Residuals          []DBReadShadowResidual `json:"residuals,omitempty"`
+	Error              string                 `json:"error,omitempty"`
 }
 
 func dbReadShadowExitCriteria() []string {
@@ -197,6 +200,12 @@ func makeShadowMetric(legacy, db *int64, detail string) DBReadShadowMetric {
 		d := *legacy - *db
 		m.Delta = &d
 		m.Status = DBReadShadowStatusDiff
+		if m.Detail == "" {
+			m.Detail = detail
+		}
+		if m.Detail == "" {
+			m.Detail = fmt.Sprintf("legacy=%d db=%d delta=%d", *legacy, *db, d)
+		}
 	}
 	return m
 }
@@ -277,6 +286,7 @@ func unknownPoolsReport(dbPath string, legacy *OverviewSummary, nowMS int64, err
 			Metrics: metrics, Freshness: fresh,
 		})
 	}
+	rep.Residuals = dbReadShadowResiduals(&rep)
 	return rep
 }
 
@@ -305,7 +315,7 @@ func shadowSessionPool(backend string, pools map[string]string) (string, bool) {
 // the unified DB through bridgedb's read-only handle (no migrations, no
 // registration, no writes), then compares the legacy overview with the DB
 // collection tables. Missing DB/schema/watermarks are UNKNOWN, never zero.
-func buildDBReadShadowReport(ctx context.Context, dbPath string, legacy *OverviewSummary, nowMS int64) DBReadShadowReport {
+func buildDBReadShadowReport(ctx context.Context, dbPath string, legacy *OverviewSummary, nowMS int64, providers []ProviderStatus) DBReadShadowReport {
 	dbPath = strings.TrimSpace(dbPath)
 	if dbPath == "" {
 		return unknownPoolsReport(dbPath, legacy, nowMS, "db path empty")
@@ -349,19 +359,24 @@ func buildDBReadShadowReport(ctx context.Context, dbPath string, legacy *Overvie
 	for _, r := range components {
 		dbBackends = append(dbBackends, backendFromComponent(r))
 	}
+	// Online is a health fact, not a configuration fact: backends.json only
+	// lists configured components and dashcollect writes every row as
+	// state=active. Apply the same provider-status overlay and the same
+	// dedupe/pool attribution as the legacy overview so both sides share one
+	// online truth instead of comparing a stale DB row state with a live probe.
+	if len(providers) > 0 {
+		overlayColabProviderStatus(dbBackends, providers, time.UnixMilli(nowMS))
+	}
 	dbPools := backendPoolsOf(dbBackends)
 	dbTotal := map[string]int64{}
 	dbOnline := map[string]int64{}
-	for i := range dbBackends {
-		b := &dbBackends[i]
-		pool := overviewPoolOf(b)
-		if !isShadowPool(pool) {
+	dbOverview := aggregateOverviewWith(dbBackends, overviewSources{Providers: providers, Now: nowMS / 1000})
+	for _, p := range dbOverview.Pools {
+		if !isShadowPool(p.Pool) {
 			continue
 		}
-		dbTotal[pool]++
-		if b.OK {
-			dbOnline[pool]++
-		}
+		dbTotal[p.Pool] = int64(p.Total)
+		dbOnline[p.Pool] = int64(p.Online)
 	}
 	dbLive := map[string]int64{}
 	unattributedSessions := 0
@@ -485,6 +500,7 @@ func buildDBReadShadowReport(ctx context.Context, dbPath string, legacy *Overvie
 	default:
 		rep.Status = DBReadShadowStatusMatch
 	}
+	rep.Residuals = dbReadShadowResiduals(&rep)
 	return rep
 }
 

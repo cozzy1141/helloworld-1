@@ -20,7 +20,7 @@ import (
 //
 //	bridge tasks list  [-limit 20] [-json] [-tasks PATH]
 //	bridge tasks show  <trace>     [-json] [-tasks PATH]
-//	bridge tasks db <list|show|events|snapshot|create|enqueue|claim|start|transition|renew|reap|demote|reconcile|plan|export> ... [-db PATH] [-json]
+//	bridge tasks db <list|show|events|snapshot|create|enqueue|claim|start|transition|renew|reap|demote|reconcile|plan|export|shadow> ... [-db PATH] [-json]
 func cmdTasks(args []string) {
 	fs := flag.NewFlagSet("tasks", flag.ExitOnError)
 	path := fs.String("tasks", tasklog.DefaultPath(), "任务历史 JSONL（off 表示无）")
@@ -39,8 +39,13 @@ func cmdTasks(args []string) {
 	state := fs.String("state", "", "list/plan 过滤状态")
 	out := fs.String("out", "", "plan 输出文件（空/- 为 stdout）")
 	openOnly := fs.Bool("open", false, "plan 只导出未 done 任务")
+	shadowPath := fs.String("shadow", "", "shadow 账本 DB（tasks db shadow，必须在会话临时目录下）")
+	cutoverAt := fs.String("cutover-at", "", "shadow 切流时间 RFC3339（默认 now+1h，上限 now+24h）")
+	deleteAt := fs.String("delete-at", "", "shadow 删除时间 RFC3339（默认 now+2h，上限 now+24h）")
+	reconcileShadow := fs.Bool("reconcile", false, "shadow run 后对账修复观察侧")
+	retractOrphans := fs.Bool("retract-orphans", false, "shadow 对账时显式撤回孤儿观察（追加撤回记录，不删行）")
 	// 允许 flags 出现在子命令前后（tasks list -limit 2 与 tasks -limit 2 list）。
-	flagArgs, rest := splitFlags(args, "json", "open")
+	flagArgs, rest := splitFlags(args, "json", "open", "reconcile", "retract-orphans")
 	fs.Parse(flagArgs)
 	dbExplicit := false
 	fs.Visit(func(fl *flag.Flag) {
@@ -57,18 +62,20 @@ func cmdTasks(args []string) {
 		db: *dbPath, lane: *lane, title: *title, owner: *owner, token: *token,
 		epoch: *epoch, ttl: *ttl, sla: *sla, to: *to, reason: *reason,
 		state: *state, out: *out, openOnly: *openOnly, jsonOut: *jsonOut, limit: *limit,
+		shadow: *shadowPath, cutoverAt: *cutoverAt, deleteAt: *deleteAt,
+		reconcile: *reconcileShadow, retractOrphans: *retractOrphans,
 	}
 	dbActions := map[string]bool{
 		"state": true, "events": true, "snapshot": true, "create": true, "enqueue": true,
 		"claim": true, "start": true, "transition": true, "settle": true, "merge": true,
 		"deploy": true, "deployed": true, "canary": true, "done": true, "renew": true,
 		"reap": true, "demote": true, "reconcile": true, "plan": true, "export": true,
-		"export-plan": true,
+		"export-plan": true, "shadow": true,
 	}
 	if sub == "db" || dbActions[sub] {
 		if sub == "db" {
 			if len(rest) == 0 {
-				fmt.Fprintln(os.Stderr, "用法: bridge tasks db <list|show|events|snapshot|create|enqueue|claim|start|transition|settle|merge|deploy|canary|done|renew|reap|demote|reconcile|plan|export> ...")
+				fmt.Fprintln(os.Stderr, "用法: bridge tasks db <list|show|events|snapshot|create|enqueue|claim|start|transition|settle|merge|deploy|canary|done|renew|reap|demote|reconcile|plan|export|shadow> ...")
 				os.Exit(2)
 			}
 			action := rest[0]
@@ -124,7 +131,7 @@ func cmdTasks(args []string) {
 		}
 		writeTaskDetail(os.Stdout, rec)
 	default:
-		fmt.Fprintln(os.Stderr, "用法: bridge tasks list|show <trace> [-limit N] [-json] [-tasks PATH] | bridge tasks db <list|show|events|snapshot|create|enqueue|claim|start|transition|settle|merge|deploy|canary|done|renew|reap|demote|reconcile|plan|export> ... [-db PATH]")
+		fmt.Fprintln(os.Stderr, "用法: bridge tasks list|show <trace> [-limit N] [-json] [-tasks PATH] | bridge tasks db <list|show|events|snapshot|create|enqueue|claim|start|transition|settle|merge|deploy|canary|done|renew|reap|demote|reconcile|plan|export|shadow> ... [-db PATH]")
 		os.Exit(2)
 	}
 }

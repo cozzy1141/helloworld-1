@@ -95,8 +95,8 @@
       "refs/remotes/origin/master",
       "refs/heads/master"
     ],
-    "metric": "newest-first contiguous history capped by count (8) and apparent bytes (64MiB default; newest snapshot always kept; 0 disables byte cap); when every recorded repo path is gone (executor lease reclaimed) history beyond the newest source_gone_keep_per_session is reclaimable after source_gone_after_hours, and a whole session after session_max_age_hours",
-    "in_flight": "recent snapshot (history or root latest writer), dirty worktree, malformed newest snapshot, or branch not verifiably merged/pushed; uncertain is kept. Source-gone repo paths are expected on the control plane and are handled by age windows, never by deleting the newest recovery point"
+    "metric": "newest-first contiguous history capped by count (8) and apparent bytes (64MiB default; newest snapshot always kept; 0 disables byte cap); when every recorded repo path is gone (executor lease reclaimed), every repo row has a well-formed head and is clean, history beyond the newest source_gone_keep_per_session is reclaimable after source_gone_after_hours; after session_max_age_hours the rest of the history is reclaimable but the newest recovery point per session is always kept",
+    "in_flight": "recent snapshot (history or root latest writer), dirty worktree, malformed newest snapshot, missing/invalid head, or branch not verifiably merged/pushed; uncertain is kept. Source-gone repo paths are expected on the control plane and are handled by age windows, never by deleting the newest recovery point"
   },
   "lane_inbox": {
     "root": "~/.local/state/bridge/lane-inbox",

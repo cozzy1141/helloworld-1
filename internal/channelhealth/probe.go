@@ -47,6 +47,7 @@ func (o ProbeOptions) lookup() func(string) (string, bool) {
 type ProbeChannelResult struct {
 	Channel             string         `json:"channel"`
 	Classification      Classification `json:"classification"`
+	ErrorClass          ErrorClass     `json:"error_class,omitempty"`
 	State               CircuitState   `json:"state"`
 	HTTPStatus          int            `json:"http_status,omitempty"`
 	Code                string         `json:"code,omitempty"`
@@ -129,6 +130,7 @@ func ProbeAll(cfg *Config, statePath string, opts ProbeOptions) (ProbeReport, er
 				result.Stage = "policy"
 				result.Skipped = true
 				rep.Warnings = append(rep.Warnings, fmt.Sprintf("channel %s forbidden identifier %s skipped; never probed", ch.ID, token))
+				result.ErrorClass = result.Classification.ErrorClass()
 				rep.Results = append(rep.Results, result)
 				continue
 			}
@@ -171,6 +173,7 @@ func ProbeAll(cfg *Config, statePath string, opts ProbeOptions) (ProbeReport, er
 				result.ConsecutiveFailures = cst.ConsecutiveFailures
 				result.ObservedPass = cst.ObservedPass
 				result.Quota = cst.Quota
+				result.ErrorClass = result.Classification.ErrorClass()
 				rep.Results = append(rep.Results, result)
 				continue
 			}
@@ -216,6 +219,7 @@ func ProbeAll(cfg *Config, statePath string, opts ProbeOptions) (ProbeReport, er
 				result.ConsecutiveFailures = cst.ConsecutiveFailures
 				result.ObservedPass = false
 				result.Quota = 0
+				result.ErrorClass = result.Classification.ErrorClass()
 				rep.Results = append(rep.Results, result)
 				continue
 			}
@@ -334,6 +338,7 @@ func ProbeAll(cfg *Config, statePath string, opts ProbeOptions) (ProbeReport, er
 				}
 			}
 			dirty = true
+			result.ErrorClass = result.Classification.ErrorClass()
 			rep.Results = append(rep.Results, result)
 		}
 		if dirty {
@@ -383,10 +388,11 @@ func RequiresObservation(ch Channel) bool {
 }
 
 // failureThreshold returns the consecutive failure count needed to open/transfer.
-// 401/402-class auth failures need one confirmation; 429/503 and other transient
-// failures need two consecutive probes; a success clears the count.
+// Permanent errors (401/402-class auth failures, policy forbidden) need one
+// confirmation; transient failures (429/503/timeout/malformed) need two
+// consecutive probes; a success clears the count.
 func failureThreshold(c Classification) int {
-	if c == ClassAuthDisabled {
+	if c.ErrorClass() == ErrorClassPermanent {
 		return 1
 	}
 	return 2

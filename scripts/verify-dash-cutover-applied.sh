@@ -37,10 +37,17 @@ export DASH_DB_READ_NOW_DATE=2026-12-28
 dash_cutover_start || exit 3
 
 echo "== real /api/state shadow report =="
-if ! dash_cutover_shadow; then
-  echo "GAP db_read_shadow missing from real /api/state"
-  exit 1
-fi
+# Refresh runs asynchronously after /healthz; wait (bounded) for the first
+evidence-backed snapshot instead of reading the pre-Refresh default.
+for _ in $(seq 1 60); do
+  if ! dash_cutover_shadow; then
+    echo "GAP db_read_shadow missing from real /api/state"
+    exit 1
+  fi
+  applied="$(python3 -c 'import json,sys; print(str(json.load(open(sys.argv[1])).get("applied")).lower())' "$work/shadow.json")"
+  [ "$applied" = "true" ] && break
+  sleep 0.1
+done
 python3 "$repo/scripts/lib/dash_cutover_integrity.py" shadow "$work/shadow.json"
 integrity_rc=$?
 echo "shadow_integrity_rc=$integrity_rc"
@@ -104,6 +111,10 @@ rep = json.load(open(sys.argv[1])); marker = sys.argv[2]
 if rep.get("applied") is not True:
     print("GAP applied=%r want true after explicit cutover enable; marker_exists=%s" %
           (rep.get("applied"), os.path.exists(marker)))
+    sys.exit(1)
+if rep.get("status") != "match" or rep.get("freshness", {}).get("status") != "ok":
+    print("GAP applied=true without green evidence: status=%r freshness=%r" %
+          (rep.get("status"), rep.get("freshness", {}).get("status")))
     sys.exit(1)
 if not os.path.exists(marker):
     print("GAP applied=true in memory but no persistent marker at %s" % marker)

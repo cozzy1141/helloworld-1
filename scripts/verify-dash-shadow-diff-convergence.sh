@@ -65,7 +65,7 @@ PY
 echo "== ledger flag attempt (fail-first) =="
 dash_cutover_stop
 if dash_cutover_start --dash-db-read-shadow-ledger "$ledger"; then
-  echo "unexpected: ledger flag accepted"
+  echo "ledger flag accepted"
   dash_cutover_stop
 else
   dash_rc=$?

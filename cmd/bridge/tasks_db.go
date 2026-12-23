@@ -28,6 +28,12 @@ type taskDBFlags struct {
 	openOnly bool
 	jsonOut  bool
 	limit    int
+
+	shadow         string
+	cutoverAt      string
+	deleteAt       string
+	reconcile      bool
+	retractOrphans bool
 }
 
 func openTasksDB(ctx context.Context, f taskDBFlags) (*bridgedb.Store, error) {
@@ -361,6 +367,8 @@ func runTasksDBSub(sub string, rest []string, f taskDBFlags) {
 		if !rec.OK {
 			os.Exit(1)
 		}
+	case "shadow":
+		runTaskShadow(rest, f)
 	case "plan", "export":
 		st, err := openTasksDB(ctx, f)
 		if err != nil {
@@ -389,7 +397,7 @@ func runTasksDBSub(sub string, rest []string, f taskDBFlags) {
 		}
 		fmt.Fprint(os.Stdout, plan)
 	default:
-		taskExit(fmt.Errorf("未知 tasks db 子命令 %q（支持 list|show|events|snapshot|create|enqueue|claim|start|transition|settle|merge|deploy|canary|done|renew|reap|demote|reconcile|plan|export）", sub))
+		taskExit(fmt.Errorf("未知 tasks db 子命令 %q（支持 list|show|events|snapshot|create|enqueue|claim|start|transition|settle|merge|deploy|canary|done|renew|reap|demote|reconcile|plan|export|shadow）", sub))
 	}
 }
 

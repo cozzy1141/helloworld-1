@@ -857,7 +857,7 @@ func (c *Collector) Snapshot() Snapshot {
 		shadowPath = bridgedb.DefaultPath()
 	}
 	if shadowPath != "" {
-		rep := buildDBReadShadowReport(context.Background(), shadowPath, out.Overview, time.Now().UnixMilli())
+		rep := buildDBReadShadowReport(context.Background(), shadowPath, out.Overview, time.Now().UnixMilli(), c.snap.Providers)
 		c.applyDBReadCutoverState(&rep)
 		if ledgerPath := strings.TrimSpace(c.cfg.DBReadShadowLedgerPath); ledgerPath != "" {
 			if err := appendDBReadShadowLedger(ledgerPath, &rep); err != nil {

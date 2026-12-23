@@ -119,6 +119,86 @@ printf '%s\n' "$OUT"
 [[ "$BEFORE" == "$AFTER" ]] || { echo "FAIL: exec rewrote channel-health state" >&2; exit 1; }
 grep -q 'backend=hy' <<<"$OUT" || { echo "FAIL: subq was not gated (backend != hy)" >&2; cat "$TMP/exec.err" >&2; exit 1; }
 grep -q 'order=hy' <<<"$OUT" || { echo "FAIL: candidate order still contains subq" >&2; exit 1; }
+grep -q 'channel-health: open:auth_disabled (permanent)' <<<"$OUT" || { echo "FAIL: dispatch rejection lost channel-health classification/error class" >&2; exit 1; }
+
+# Half-open recovery: cooldown elapsed + chat+tool dual 200 closes subq and
+# dispatch returns to it; a transient 429 needs two probes and then rejects
+# with transient classification; a tool-only 429 during half-open stays open.
+python3 - "$STATE" <<'PY'
+import json, sys, time
+p = sys.argv[1]
+st = json.load(open(p))
+st["channels"]["subq"]["cooldown_until_ms"] = int(time.time() * 1000) - 1
+json.dump(st, open(p, "w"))
+PY
+ctl subq ok
+"$BIN" channel-health probe -config "$CFG" -json >"$TMP/probe-recover.json"
+python3 - "$STATE" "$TMP/probe-recover.json" <<'PY'
+import json, sys
+st = json.load(open(sys.argv[1]))
+rep = json.load(open(sys.argv[2]))
+ch = st["channels"]["subq"]
+r = next(x for x in rep["results"] if x["channel"] == "subq")
+assert ch["state"] == "closed" and ch["classification"] == "ok" and ch["observed_pass"], ch
+assert r["requests"] == 2 and r.get("error_class", "") == "", r
+print("half-open recovery subq: closed/ok requests=2")
+PY
+OUT="$("$BIN" exec -config "$BACKENDS" -why -tasks off -- /bin/echo ok 2>"$TMP/exec-recover.err")"
+printf '%s\n' "$OUT"
+grep -q 'backend=subq' <<<"$OUT" || { echo "FAIL: recovered subq not selected" >&2; cat "$TMP/exec-recover.err" >&2; exit 1; }
+
+ctl subq rate
+"$BIN" channel-health probe -config "$CFG" -json >"$TMP/probe-rate1.json"
+python3 - "$STATE" "$TMP/probe-rate1.json" <<'PY'
+import json, sys
+st = json.load(open(sys.argv[1]))
+rep = json.load(open(sys.argv[2]))
+ch = st["channels"]["subq"]
+r = next(x for x in rep["results"] if x["channel"] == "subq")
+assert ch["state"] == "closed" and ch["consecutive_failures"] == 1, ch
+assert r.get("error_class") == "transient", r
+print("transient 429 pass1: closed/failures=1 error_class=transient")
+PY
+OUT="$("$BIN" exec -config "$BACKENDS" -why -tasks off -- /bin/echo ok 2>"$TMP/exec-rate1.err")"
+printf '%s\n' "$OUT"
+grep -q 'backend=subq' <<<"$OUT" || { echo "FAIL: single transient 429 removed subq" >&2; cat "$TMP/exec-rate1.err" >&2; exit 1; }
+
+"$BIN" channel-health probe -config "$CFG" -json >"$TMP/probe-rate2.json"
+python3 - "$STATE" "$TMP/probe-rate2.json" <<'PY'
+import json, sys
+st = json.load(open(sys.argv[1]))
+rep = json.load(open(sys.argv[2]))
+ch = st["channels"]["subq"]
+r = next(x for x in rep["results"] if x["channel"] == "subq")
+assert ch["state"] == "open" and ch["consecutive_failures"] == 2, ch
+assert r.get("error_class") == "transient", r
+print("transient 429 pass2: open/failures=2 error_class=transient")
+PY
+OUT="$("$BIN" exec -config "$BACKENDS" -why -tasks off -- /bin/echo ok 2>"$TMP/exec-rate2.err")"
+printf '%s\n' "$OUT"
+grep -q 'backend=hy' <<<"$OUT" || { echo "FAIL: open rate-limited subq not gated" >&2; cat "$TMP/exec-rate2.err" >&2; exit 1; }
+grep -q 'channel-health: open:rate_limited (transient)' <<<"$OUT" || { echo "FAIL: transient classification not surfaced" >&2; exit 1; }
+
+# Half-open tool-only failure must not recover (chat 200 + tool 429).
+python3 - "$STATE" <<'PY'
+import json, sys, time
+p = sys.argv[1]
+st = json.load(open(p))
+st["channels"]["subq"]["cooldown_until_ms"] = int(time.time() * 1000) - 1
+json.dump(st, open(p, "w"))
+PY
+ctl subq tool_rate
+"$BIN" channel-health probe -config "$CFG" -json >"$TMP/probe-toolfail.json"
+python3 - "$STATE" "$TMP/probe-toolfail.json" <<'PY'
+import json, sys
+st = json.load(open(sys.argv[1]))
+rep = json.load(open(sys.argv[2]))
+ch = st["channels"]["subq"]
+r = next(x for x in rep["results"] if x["channel"] == "subq")
+assert ch["state"] == "open" and r["requests"] == 2 and r["stage"] == "tool", (ch, r)
+assert r.get("error_class") == "transient", r
+print("half-open tool-only 429: open/stage=tool requests=2 error_class=transient")
+PY
 
 # Shadow mode: the same open subq stays a candidate, but the would-deny and the
 # bounded cutover outlet are logged. Once the deadline passes the gate enforces.

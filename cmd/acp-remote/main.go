@@ -2074,6 +2074,11 @@ type acpRunner struct {
 	credRepoProbeDegraded  string
 	credRepoProbeMigration bool
 	repoProbeFn            credRepoProbeFunc
+	// checkoutOriginNegative is a short negative cache for pre-capability
+	// origin probes whose result is credential-indeterminate. Without it a
+	// missing/expired token is re-probed (and denied) on every placement.
+	checkoutOriginNegativeMu sync.Mutex
+	checkoutOriginNegative   map[string]checkoutOriginNegativeEntry
 	// attemptCancel cancels only the current session attempt (transient probe
 	// retry must not poison r.ctx for the replacement lease).
 	attemptCancelMu sync.Mutex
@@ -4120,6 +4125,25 @@ exit 0
 // 侧做失败分型。空载（rc=0 refs=0）也显式输出，不能与可达混淆。
 const checkoutOriginReachableScript = `dir=$1
 cd "$dir" || { echo probe_rc=3; echo err=cd_failed; exit 0; }
+# Pre-capability probe: a capability helper that has no token cannot
+# authenticate the broker request, so contacting it only produces a
+# token-missing deny event and a retry. Short-circuit locally instead.
+need_token=1
+while IFS= read -r h; do
+  case "$h" in
+    ""|*cred-git-helper*|*"cred git-helper"*) ;;
+    *) need_token=0 ;;
+  esac
+done <<EOF
+$(git config --get-all credential.helper 2>/dev/null)
+EOF
+if [ "$need_token" = 1 ] && [ -z "${BRIDGE_CRED_TOKEN:-}" ] && [ -z "${GIT_ASKPASS:-}" ] && [ -z "${SSH_ASKPASS:-}" ]; then
+  echo probe_rc=0
+  echo refs=0
+  echo skipped=no-credential
+  echo "err=no-credential: origin probe skipped (capability helper installed but BRIDGE_CRED_TOKEN/GIT_ASKPASS empty)"
+  exit 0
+fi
 out=$(mktemp "${TMPDIR:-/tmp}/bridge-checkout-origin-out.XXXXXX") || { echo probe_rc=125; echo err=mktemp_failed; exit 0; }
 err=$(mktemp "${TMPDIR:-/tmp}/bridge-checkout-origin-err.XXXXXX") || { rm -f "$out"; echo probe_rc=125; echo err=mktemp_failed; exit 0; }
 trap 'rm -f "$out" "$err"' EXIT HUP INT TERM
@@ -4140,6 +4164,7 @@ type checkoutOriginProbeResult struct {
 	rc         int
 	refs       int
 	effective  string
+	skipped    string
 	stderr     string
 }
 
@@ -4166,6 +4191,8 @@ func parseCheckoutOriginProbe(out string) checkoutOriginProbeResult {
 			}
 		case "effective":
 			res.effective = v
+		case "skipped":
+			res.skipped = strings.TrimSpace(v)
 		case "err":
 			errs = append(errs, v)
 		}
@@ -4238,8 +4265,63 @@ func (r *acpRunner) probeCheckout(ctx context.Context, c workspaceSyncClient, di
 	return p
 }
 
+const checkoutOriginNegativeTTL = 2 * time.Minute
+
+type checkoutOriginNegativeEntry struct {
+	kind  string
+	until time.Time
+}
+
+func checkoutOriginNegativeKey(dir, origin string) string {
+	return dir + "\x00" + origin
+}
+
+// checkoutOriginNegativeHit reports a cached credential-indeterminate probe.
+func (r *acpRunner) checkoutOriginNegativeHit(key string) (string, time.Time, bool) {
+	r.checkoutOriginNegativeMu.Lock()
+	defer r.checkoutOriginNegativeMu.Unlock()
+	e, ok := r.checkoutOriginNegative[key]
+	if !ok || time.Now().After(e.until) {
+		return "", time.Time{}, false
+	}
+	return e.kind, e.until, true
+}
+
+func (r *acpRunner) rememberCheckoutOriginNegative(key, kind string) {
+	r.checkoutOriginNegativeMu.Lock()
+	defer r.checkoutOriginNegativeMu.Unlock()
+	if r.checkoutOriginNegative == nil {
+		r.checkoutOriginNegative = map[string]checkoutOriginNegativeEntry{}
+	}
+	r.checkoutOriginNegative[key] = checkoutOriginNegativeEntry{kind: kind, until: time.Now().Add(checkoutOriginNegativeTTL)}
+}
+
+func (r *acpRunner) clearCheckoutOriginNegative(key string) {
+	r.checkoutOriginNegativeMu.Lock()
+	defer r.checkoutOriginNegativeMu.Unlock()
+	delete(r.checkoutOriginNegative, key)
+}
+
+// checkoutOriginCacheable is the credential-indeterminate subset: a repeated
+// probe with the same environment cannot succeed, so back off briefly. DNS /
+// timeout / empty are not cached; they go through the quarantine path.
+func checkoutOriginCacheable(kind string) bool {
+	switch kind {
+	case sched.OriginFailureAuth, sched.OriginFailureNoInsteadOf,
+		sched.OriginFailureRepoNotAllowed, sched.OriginFailureNoCredential,
+		"http-401", "http-403":
+		return true
+	}
+	return false
+}
+
 // checkoutOriginProbe 短超时探 origin；返回是否可达及可分型失败信息。
 func (r *acpRunner) checkoutOriginProbe(ctx context.Context, c workspaceSyncClient, dir, configuredOrigin string) (bool, string, string) {
+	key := checkoutOriginNegativeKey(dir, configuredOrigin)
+	if kind, until, ok := r.checkoutOriginNegativeHit(key); ok {
+		return false, kind, fmt.Sprintf("origin 探测负缓存（%s，至 %s）：本轮不再联系 broker",
+			sched.OriginFailureLabel(kind), until.UTC().Format(time.RFC3339))
+	}
 	pctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	var stdout bytes.Buffer
@@ -4268,10 +4350,21 @@ func (r *acpRunner) checkoutOriginProbe(ctx context.Context, c workspaceSyncClie
 		}
 		return false, sched.OriginFailureExec, "origin 探测输出无效: " + sched.SanitizeOriginDetail(raw)
 	}
+	if res.skipped != "" {
+		kind := sched.OriginFailureNoCredential
+		r.rememberCheckoutOriginNegative(key, kind)
+		return false, kind, "origin 探测本地短路（" + res.skipped + "）：未联系 broker"
+	}
 	if res.rc == 0 && res.refs > 0 {
+		r.clearCheckoutOriginNegative(key)
 		return true, "", ""
 	}
 	kind, detail := sched.ClassifyCheckoutOriginFailure(res.rc, res.refs, configuredOrigin, res.effective, res.stderr)
+	if checkoutOriginCacheable(kind) {
+		r.rememberCheckoutOriginNegative(key, kind)
+	} else {
+		r.clearCheckoutOriginNegative(key)
+	}
 	return false, kind, detail
 }
 

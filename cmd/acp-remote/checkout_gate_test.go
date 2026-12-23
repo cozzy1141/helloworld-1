@@ -25,7 +25,10 @@ type checkoutGateClient struct {
 	originOut string
 	pushed    int
 	probedDir string
-	files     map[string][]byte
+	// originCalls counts origin reachability Execs, so tests can prove the
+	// no-credential/negative-cache paths never re-contact the broker.
+	originCalls int
+	files       map[string][]byte
 }
 
 func (f *checkoutGateClient) Stat(context.Context, string) (client.StatResp, error) {
@@ -69,6 +72,7 @@ func (f *checkoutGateClient) Exec(_ context.Context, req client.ExecReq, onEvent
 		}
 		return 0, nil
 	case checkoutOriginReachableScript:
+		f.originCalls++
 		if f.originOut != "" {
 			if onEvent != nil {
 				onEvent(client.Event{T: "out", D: base64.StdEncoding.EncodeToString([]byte(f.originOut))})
@@ -366,5 +370,55 @@ func TestCheckoutGateUsesMappedSessionCwd(t *testing.T) {
 	st.Reload()
 	if h := st.Health["colab-a"]; h.CheckoutQuarantined {
 		t.Fatalf("就绪 session cwd 不应被隔离：%+v", h)
+	}
+}
+
+// 无凭据短路必须按 UNKNOWN 放行，不得因 rc=0 refs=0 被误判成空载隔离；
+// 同一目标的第二次放置命中负缓存，不再 Exec 探测。
+func TestCheckoutOriginNoCredentialShortCircuitAndNegativeCache(t *testing.T) {
+	local := writeWorkspace(t, map[string]string{"go.mod": "module x\n"})
+	remote := "/work/nocred"
+	st := checkoutGateState(t)
+	fc := &checkoutGateClient{
+		probeOut:  "exists=1\ngitdir=1\nhead=1\norigin=https://code.example/stickland1101/bridge.git\n",
+		originOut: "probe_rc=0\nrefs=0\nskipped=no-credential\nerr=no-credential: origin probe skipped\n",
+	}
+	r, logs := checkoutGateLogRunner(t, local, remote, st)
+	for i := 0; i < 2; i++ {
+		if err := r.ensureCheckoutReady(context.Background(), fc, "colab-a", remote); err != nil {
+			t.Fatalf("第 %d 次：无凭据短路应放行，got %v", i+1, err)
+		}
+	}
+	if fc.originCalls != 1 {
+		t.Fatalf("负缓存应抑制重复探测，originCalls=%d", fc.originCalls)
+	}
+	if !strings.Contains(strings.Join(*logs, "\n"), "无凭据") {
+		t.Fatalf("日志应保留短路分型：%q", strings.Join(*logs, "\n"))
+	}
+	st.Reload()
+	if h := st.Health["colab-a"]; h.CheckoutQuarantined {
+		t.Fatalf("无凭据短路不得隔离：%+v", h)
+	}
+}
+
+// 401/缺凭据这类 UNKNOWN 也进负缓存：短窗口内重复放置不再打 broker。
+func TestCheckoutOriginAuthFailureNegativeCache(t *testing.T) {
+	local := writeWorkspace(t, map[string]string{"go.mod": "module x\n"})
+	remote := "/work/authfail"
+	st := checkoutGateState(t)
+	fc := &checkoutGateClient{
+		probeOut: "exists=1\ngitdir=1\nhead=1\norigin=https://code.example/stickland1101/bridge.git\n",
+		originOut: "probe_rc=128\nrefs=0\n" +
+			"effective=https://code.example/v1/cred/v1/git/git/github/stickland1101/bridge.git\n" +
+			"err=fatal: unable to access 'https://code.example/x': The requested URL returned error: 401\n",
+	}
+	r := checkoutGateRunner(t, local, remote, st)
+	for i := 0; i < 2; i++ {
+		if err := r.ensureCheckoutReady(context.Background(), fc, "colab-a", remote); err != nil {
+			t.Fatalf("第 %d 次：401 UNKNOWN 应放行，got %v", i+1, err)
+		}
+	}
+	if fc.originCalls != 1 {
+		t.Fatalf("401 负缓存应抑制重复探测，originCalls=%d", fc.originCalls)
 	}
 }

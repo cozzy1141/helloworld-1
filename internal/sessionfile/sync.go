@@ -14,8 +14,12 @@ package sessionfile
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
+
+	"github.com/stickland1101/bridge/internal/transcriptz"
 )
 
 // RemoteReader 是增量拉取远端会话文件所需的最小接口。
@@ -50,8 +54,131 @@ type Puller struct {
 	// MaxBytes 限制单次增量拉取的字节数（0=64MB，防异常文件吃满内存）。
 	MaxBytes int64
 
+	// Zstd 启用 append-only zstd 转录日志（默认路径 LocalPath+".zst"）。
+	// 该模式以压缩日志为权威副本：offset 增量只追加，不重写、不滚动校验。
+	Zstd bool
+	// ZstdPath 覆盖压缩日志路径（默认 LocalPath+".zst"）。
+	ZstdPath string
+	// Truncate 可选：落盘前截断超阈值 tool 输出并去重。
+	Truncate *transcriptz.TruncateConfig
+	// KeepPlaintext 在 Zstd 模式下把解压后的可读视图写回 LocalPath，
+	// 兼容仍直接读明文文件的消费者（默认 false，即压缩日志为唯一副本）。
+	KeepPlaintext bool
+
 	off    int64
 	remote []byte
+
+	store       *transcriptz.Log
+	proc        *transcriptz.Processor
+	storedLines int64
+}
+
+// sourceState ties the compressed log to the remote offset it represents, so
+// a restarted Puller resumes at the right offset instead of re-appending the
+// whole transcript.
+type sourceState struct {
+	RemoteOffset int64  `json:"remote_offset"`
+	RemoteBytes  int    `json:"remote_bytes"`
+	StoredOffset int64  `json:"stored_offset"`
+	Cursor       string `json:"cursor"`
+}
+
+func (p *Puller) zstdPath() string {
+	if p.ZstdPath != "" {
+		return p.ZstdPath
+	}
+	return p.LocalPath + ".zst"
+}
+
+func (p *Puller) sourcePath() string { return p.zstdPath() + ".source" }
+
+func (p *Puller) ensureStore() error {
+	if !p.Zstd || p.store != nil {
+		return nil
+	}
+	l, err := transcriptz.Open(p.zstdPath())
+	if err != nil {
+		return err
+	}
+	p.store = l
+	if p.Truncate != nil {
+		proc, err := transcriptz.NewProcessor(*p.Truncate)
+		if err != nil {
+			return err
+		}
+		p.proc = proc
+	}
+	content, err := l.ReadFrom(0, 0)
+	if err != nil {
+		return err
+	}
+	p.storedLines = int64(LineCount(content))
+	if l.Offset() > 0 && len(p.remote) == 0 {
+		src, ok := p.readSource()
+		if !ok {
+			return fmt.Errorf("sessionfile: 压缩转录已存在但缺少 %s，拒绝续写", p.sourcePath())
+		}
+		p.off = src.RemoteOffset
+		p.remote = content
+	}
+	return nil
+}
+
+func (p *Puller) readSource() (sourceState, bool) {
+	b, err := os.ReadFile(p.sourcePath())
+	if err != nil {
+		return sourceState{}, false
+	}
+	var s sourceState
+	if json.Unmarshal(b, &s) != nil || s.RemoteOffset < 0 {
+		return sourceState{}, false
+	}
+	return s, true
+}
+
+func (p *Puller) writeSource() error {
+	b, err := json.Marshal(sourceState{
+		RemoteOffset: p.off,
+		RemoteBytes:  len(p.remote),
+		StoredOffset: p.store.Offset(),
+		Cursor:       ComputeCursor(p.remote).Hash,
+	})
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	tmp, err := os.CreateTemp(filepath.Dir(p.sourcePath()), ".source-*")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	defer os.Remove(name)
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(b); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(name, p.sourcePath())
+}
+
+// Close releases the compressed log. It is safe to call more than once.
+func (p *Puller) Close() error {
+	if p.proc != nil {
+		p.proc.Close()
+		p.proc = nil
+	}
+	if p.store != nil {
+		err := p.store.Close()
+		p.store = nil
+		return err
+	}
+	return nil
 }
 
 // Reset 清空游标，下一轮从头拉取。
@@ -90,12 +217,21 @@ func (p *Puller) Pull(ctx context.Context, rr RemoteReader, remotePath string) (
 		return PullResult{}, fmt.Errorf("sessionfile: 空的远端会话路径")
 	}
 	res := PullResult{Offset: p.off}
+	if err := p.ensureStore(); err != nil {
+		return res, err
+	}
 
 	chunk, err := p.readNew(ctx, rr, remotePath)
 	if err != nil {
 		return res, err
 	}
 	if len(chunk) == 0 {
+		if p.Zstd {
+			res.Lines = int(p.storedLines)
+			res.Offset = p.off
+			res.Cursor = ComputeCursor(p.remote)
+			return res, nil
+		}
 		// 没有新增。本地文件缺失时（例如控制面刚重启）仍要写一份。
 		local, lerr := os.ReadFile(p.LocalPath)
 		if lerr == nil && len(local) > 0 {
@@ -120,16 +256,65 @@ func (p *Puller) Pull(ctx context.Context, rr RemoteReader, remotePath string) (
 	if int64(len(p.remote))+int64(len(chunk)) > p.maxBytes() {
 		return res, fmt.Errorf("sessionfile: 会话文件超过增量上限 %d 字节", p.maxBytes())
 	}
+	oldOff, oldLen := p.off, len(p.remote)
 	p.remote = append(p.remote, chunk...)
 	p.off += int64(len(chunk))
 	res.NewBytes = len(chunk)
 	res.Offset = p.off
+
+	if p.Zstd {
+		if err := p.appendStore(chunk); err != nil {
+			p.off, p.remote = oldOff, p.remote[:oldLen]
+			return res, err
+		}
+		if p.KeepPlaintext {
+			content, err := p.store.ReadFrom(0, 0)
+			if err != nil {
+				return res, err
+			}
+			if rewritten, ok := RewriteHeaderCwd(content, p.LocalCwd); ok {
+				content = rewritten
+			}
+			if fixed, _, ok := Sanitize(content); ok {
+				content = fixed
+			}
+			if err := WriteLocal(p.LocalPath, content); err != nil {
+				return res, err
+			}
+			res.Wrote = true
+		}
+		res.Action = MergeRemoteNewer
+		res.Lines = int(p.storedLines)
+		res.Cursor = ComputeCursor(p.remote)
+		return res, nil
+	}
 
 	local, lerr := os.ReadFile(p.LocalPath)
 	if lerr != nil {
 		local = nil // 本地还没有副本（或读失败）：按空内容合并，远端整份写入
 	}
 	return p.merge(local, res)
+}
+
+// appendStore compresses and appends exactly this remote chunk. It is the
+// only write path in Zstd mode: no seek, no rewrite and no rolling checksum.
+func (p *Puller) appendStore(chunk []byte) error {
+	if p.off == int64(len(chunk)) && p.store.Offset() > 0 {
+		return fmt.Errorf("sessionfile: 压缩转录已存在，Reset 会破坏 append-only；请换用新的 ZstdPath")
+	}
+	stored := chunk
+	if p.proc != nil {
+		var err error
+		stored, err = p.proc.Process(chunk)
+		if err != nil {
+			return err
+		}
+	}
+	if err := p.store.Append(stored); err != nil {
+		return err
+	}
+	p.storedLines += int64(LineCount(stored))
+	return p.writeSource()
 }
 
 func (p *Puller) readNew(ctx context.Context, rr RemoteReader, remotePath string) ([]byte, error) {
@@ -194,6 +379,15 @@ func (p *Puller) ForPush(remoteCwd string) ([]byte, bool) {
 	payload := p.RemoteContent()
 	if local, err := os.ReadFile(p.LocalPath); err == nil && len(local) > 0 {
 		payload = local
+	} else if p.Zstd {
+		if _, err := os.Stat(p.zstdPath()); err == nil {
+			if l, err := transcriptz.Open(p.zstdPath()); err == nil {
+				if data, err := l.ReadFrom(0, 0); err == nil {
+					payload = data
+				}
+				l.Close()
+			}
+		}
 	}
 	if len(payload) == 0 {
 		return nil, false

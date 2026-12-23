@@ -129,6 +129,7 @@ func TestOriginProbeIndeterminateOnlyAllowsUnknownClasses(t *testing.T) {
 		{OriginFailureNoInsteadOf, true},
 		{OriginFailureRepoNotAllowed, true},
 		{OriginFailureUnknown, true},
+		{OriginFailureNoCredential, true},
 		{"http-401", true},
 		{"http-403", true},
 		{OriginFailureDNS, false},
