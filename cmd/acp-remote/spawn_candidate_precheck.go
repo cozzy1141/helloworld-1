@@ -13,6 +13,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -113,18 +114,14 @@ func (r *acpRunner) precheckSpawnCandidate(ctx context.Context, c *client.Client
 			defect.add(spawnIssueCredentialConfig, "", "", "", d.err.Error())
 			tokenBlocked = true
 		} else if d.cfg.credDispatchLeaseMode() {
-			repo, source, tokenPath, err := r.precheckDispatchLeaseToken(ctx, d)
+			repo, _, tokenPath, kind, err := r.precheckDispatchLeaseToken(ctx, d)
 			if err != nil {
-				kind := spawnIssueLeaseTokenInvalid
-				if tokenPath == "" {
-					kind = spawnIssueLeaseTokenUnmapped
-				} else if os.IsNotExist(err) {
-					kind = spawnIssueLeaseTokenMissing
+				if kind == "" {
+					kind = spawnIssueLeaseTokenInvalid
 				}
 				defect.add(kind, repo, "", tokenPath, err.Error())
 				tokenBlocked = true
 			} else {
-				_ = source
 				defect.Repo = repo
 			}
 		}
@@ -165,34 +162,27 @@ func (r *acpRunner) precheckSpawnCandidate(ctx context.Context, c *client.Client
 }
 
 // precheckDispatchLeaseToken resolves the exact repo binding and returns the
-// parent lease token path after existence/mode validation. It does not read or
-// log the token contents.
-func (r *acpRunner) precheckDispatchLeaseToken(ctx context.Context, d *credDispatchIssuer) (repo, source, tokenPath string, err error) {
+// parent lease token path after existence/mode/single-token validation. Token
+// contents are never logged.
+func (r *acpRunner) precheckDispatchLeaseToken(ctx context.Context, d *credDispatchIssuer) (repo, source, tokenPath string, kind spawnCandidateIssueKind, err error) {
 	repo, source, err = r.resolveDispatchRepo(ctx, d)
 	if err != nil {
-		return repo, source, "", err
+		return repo, source, "", spawnIssueRepoBindingFailed, err
 	}
 	if repo == "" {
-		return "", source, "", fmt.Errorf("empty repository binding")
+		return "", source, "", spawnIssueRepoBindingFailed, fmt.Errorf("empty repository binding")
 	}
 	tokenPath, err = d.cfg.leaseTokenFileForRepo(repo, source)
 	if err != nil {
-		return repo, source, "", err
+		return repo, source, "", spawnIssueLeaseTokenUnmapped, err
 	}
-	fi, err := os.Lstat(tokenPath)
-	if err != nil {
-		return repo, source, tokenPath, err
+	if _, err = readLeaseTokenFile(tokenPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return repo, source, tokenPath, spawnIssueLeaseTokenMissing, err
+		}
+		return repo, source, tokenPath, spawnIssueLeaseTokenInvalid, err
 	}
-	if fi.Mode()&os.ModeSymlink != 0 {
-		return repo, source, tokenPath, fmt.Errorf("lease token must not be a symlink")
-	}
-	if !fi.Mode().IsRegular() {
-		return repo, source, tokenPath, fmt.Errorf("lease token is not a regular file")
-	}
-	if perm := fi.Mode().Perm(); perm&0o077 != 0 {
-		return repo, source, tokenPath, fmt.Errorf("lease token mode %04o is not 0600", perm)
-	}
-	return repo, source, tokenPath, nil
+	return repo, source, tokenPath, "", nil
 }
 
 // checkoutRepairPossible reports whether the checkout gate could repair a
