@@ -47,3 +47,16 @@ func TestServeArgsParseBoolWithSpace(t *testing.T) {
 		t.Fatalf("残留位置参数 %v", fs.Args())
 	}
 }
+
+func TestAppendUniqueEnv(t *testing.T) {
+	got := appendUniqueEnv([]string{"LD_LIBRARY_PATH", " BRIDGE_WORKSPACE_PUSH_MODE ", ""}, "BRIDGE_WORKSPACE_PUSH_MODE", "FOO")
+	want := []string{"LD_LIBRARY_PATH", "BRIDGE_WORKSPACE_PUSH_MODE", "FOO"}
+	if len(got) != len(want) {
+		t.Fatalf("appendUniqueEnv = %v，期望 %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("appendUniqueEnv = %v，期望 %v", got, want)
+		}
+	}
+}
