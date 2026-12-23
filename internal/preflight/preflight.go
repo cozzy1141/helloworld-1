@@ -353,6 +353,19 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 			reject(b.Name, "control plane excluded (local backend)", sched.WaitReasonControlPlane)
 			continue
 		}
+		if row.ChannelHealthDenied {
+			reason := "channel-health: " + strings.TrimSpace(row.ChannelHealthReason)
+			if reason == "channel-health:" {
+				reason = "channel-health: denied"
+			}
+			if row.ChannelHealthErrorClass != "" {
+				reason += " (" + row.ChannelHealthErrorClass + ")"
+			}
+			// Channel-health is a hard pre-dispatch gate: reject before any
+			// leased-runtime pool path can bypass the row's unhealthy status.
+			reject(b.Name, reason, sched.WaitReasonBackendUnhealthy)
+			continue
+		}
 		if reason, ok := capabilityReason(b, h, opts); !ok {
 			reject(b.Name, reason, sched.WaitReasonAgentUnsupported)
 			continue
