@@ -216,7 +216,7 @@ TIMER_VERIFY_RC=0
 
 ## 9. 自核
 
-- 本地 head `c871ebc4`；只推 `fix/dash-cutover-solidify-r2-0803-20261223`。
+- 本报告提交前的本地 head 为 `c871ebc4`；最终分支头以推送后 `git ls-remote` 为准（报告不能自包含自身提交后的 SHA）。只推 `fix/dash-cutover-solidify-r2-0803-20261223`。
 - `git ls-remote origin refs/heads/fix/dash-cutover-solidify-r2-0803-20261223 refs/heads/main refs/heads/beta`：
 
 ```text
