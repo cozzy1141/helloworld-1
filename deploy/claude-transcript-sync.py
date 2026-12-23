@@ -62,9 +62,16 @@ def ssh_base():
     return base
 
 
-def rsync_base():
-    return ["rsync", "-a", "--update", "--timeout=30",
-            "-e", " ".join(ssh_base())]
+def rsync_base(compress=False, stats=False, resume=False):
+    """rsync 参数：--append-verify/--partial 断点续传，zstd 仅两端都支持时加。"""
+    cmd = ["rsync", "-a", "--update", "--timeout=30"]
+    if resume:
+        cmd += ["--partial", "--append-verify"]
+    if compress:
+        cmd += ["--compress", "--compress-choice=zstd"]
+    if stats:
+        cmd += ["--stats"]
+    return cmd + ["-e", " ".join(ssh_base())]
 
 DEFAULT_CHILD_HOME = "/tmp"
 REDISCOVER_SECONDS = 60
@@ -75,13 +82,332 @@ _cycle_count = 0
 LOG_THROTTLE_SECONDS = 60
 # 锚定 argv[0] 的完整路径，避免匹配 "ssh host pgrep -f bridge serve" 这类命令文本
 PGREP_PATTERN = r"^[^ ]*/bridge[[:space:]]serve([[:space:]]|$)"
-# BusyBox find/stat 不支持 -printf；用 | 分隔，transcript 路径不含该字符
+# BusyBox find/stat 不支持 -printf；用 | 分隔，transcript 路径不含该字符。
+# 第 3 列 dev:ino 用于增量续传判定（文件被重建则 offset 作废）。
 TAR_LIST_SCRIPT = ('exec /usr/bin/find "$1" -type f '
-                   '-exec /bin/stat -c \'%s|%Y|%n\' {} +')
+                   '-exec /bin/stat -c \'%s|%Y|%d:%i|%n\' {} +')
 # 测试目录不同步，避免把日志/临时会话到处复制
 SKIP_PREFIXES = ("-tmp-claude-offload-test", "-tmp-claude-offload-final")
 
 _last_log = {}
+
+# ---- 增量续传 / zstd / 计量 -------------------------------------------------
+# 目标：transcript 是追加写 JSONL，断线后从已落盘 offset 继续，不重传全量；
+# 传输面用标准 zstd frame（与落盘 .zst 的 frame 格式相同，多 frame 可直接
+# 拼接并被 `zstd -d` 解压），不自定义容器格式。
+ZSTD_LEVEL = 3
+TRANSFER_CHUNK = 512 * 1024
+OFFSET_STATE_VERSION = 1
+OFFSET_STATE_TTL = 14 * 86400
+OFFSET_STATE_MAX = 5000
+_CAPS = {}
+_RSYNC_ZSTD = {}
+_OFFSETS = None
+_OFFSETS_DIRTY = False
+_METER = {}
+
+
+def _zstd():
+    try:
+        import zstandard
+        return zstandard
+    except Exception:
+        return None
+
+
+def local_zstd_available():
+    return _zstd() is not None
+
+
+# 远端能力探测：优先 zstd CLI，其次 python3+zstandard；都没有则 raw。
+# 探测失败按 none 处理（绝不因压缩能力缺失阻断同步）。
+REMOTE_CAP_SCRIPT = (
+    'if command -v zstd >/dev/null 2>&1; then echo zstd; '
+    'elif command -v python3 >/dev/null 2>&1 && '
+    'python3 -c "import zstandard" >/dev/null 2>&1; then echo pyzstd; '
+    'else echo none; fi')
+
+PY_ZSTD_COMPRESS = (
+    "import sys,zstandard; "
+    "zstandard.ZstdCompressor(level=%d).copy_stream("
+    "sys.stdin.buffer, sys.stdout.buffer)" % ZSTD_LEVEL)
+PY_ZSTD_DECOMPRESS = (
+    "import sys,zstandard,shutil; "
+    "r=zstandard.ZstdDecompressor().stream_reader("
+    "sys.stdin.buffer, read_across_frames=True); "
+    "shutil.copyfileobj(r, sys.stdout.buffer)")
+
+
+def remote_caps(force=False):
+    host = _ACTIVE["host"]
+    if not force and host in _CAPS:
+        return _CAPS[host]
+    rc, out, _ = ssh([REMOTE_CAP_SCRIPT], timeout=15)
+    cap = "none"
+    if rc == 0:
+        for line in reversed(out.splitlines()):
+            if line.strip() in ("zstd", "pyzstd", "none"):
+                cap = line.strip()
+                break
+    _CAPS[host] = cap
+    return cap
+
+
+def remote_compress_cmd(cap):
+    if cap == "zstd":
+        return "exec zstd -q -c -%d" % ZSTD_LEVEL
+    if cap == "pyzstd":
+        return "exec python3 -c %s" % shlex.quote(PY_ZSTD_COMPRESS)
+    return "exec cat"
+
+
+def remote_decompress_cmd(cap):
+    if cap == "zstd":
+        return "exec zstd -q -d -c"
+    if cap == "pyzstd":
+        return "exec python3 -c %s" % shlex.quote(PY_ZSTD_DECOMPRESS)
+    return "exec cat"
+
+
+def wire_mode():
+    """两端都能 zstd 才压缩；否则 raw，但增量续传仍然生效。"""
+    cap = remote_caps()
+    if cap == "none" or not local_zstd_available():
+        return "raw", cap
+    return "zstd", cap
+
+
+def _copy_stream(src, dst):
+    n = 0
+    while True:
+        chunk = src.read(TRANSFER_CHUNK)
+        if not chunk:
+            break
+        dst.write(chunk)
+        n += len(chunk)
+    return n, n
+
+
+def zstd_compress(data):
+    z = _zstd()
+    if z is None:
+        return data
+    return z.ZstdCompressor(level=ZSTD_LEVEL).compress(data)
+
+
+def zstd_stream_compress(src, dst):
+    """读 src 写 zstd 流到 dst；返回 (raw_read, compressed_written)。"""
+    z = _zstd()
+    if z is None:
+        return _copy_stream(src, dst)
+    comp = z.ZstdCompressor(level=ZSTD_LEVEL).compressobj()
+    n_in = n_out = 0
+    while True:
+        chunk = src.read(TRANSFER_CHUNK)
+        if not chunk:
+            break
+        n_in += len(chunk)
+        out = comp.compress(chunk)
+        if out:
+            dst.write(out)
+            n_out += len(out)
+    out = comp.flush(z.COMPRESSOBJ_FLUSH_FINISH)
+    if out:
+        dst.write(out)
+        n_out += len(out)
+    return n_in, n_out
+
+
+def zstd_stream_decompress(src, dst):
+    """流式解压（多 frame），返回 (wire_read, raw_written)。"""
+    z = _zstd()
+    if z is None:
+        return _copy_stream(src, dst)
+    dobj = z.ZstdDecompressor().decompressobj()
+    n_in = n_out = 0
+    while True:
+        chunk = src.read(TRANSFER_CHUNK)
+        if not chunk:
+            break
+        n_in += len(chunk)
+        buf = chunk
+        while buf:
+            out = dobj.decompress(buf)
+            buf = b""
+            if out:
+                dst.write(out)
+                n_out += len(out)
+            if dobj.eof:
+                rest = dobj.unused_data
+                dobj = z.ZstdDecompressor().decompressobj()
+                buf = rest
+    return n_in, n_out
+
+
+def zstd_frames_decompress(src, on_frame):
+    """按完整 frame 回调，半帧丢弃；返回 (wire_read, raw_frames, complete)。"""
+    z = _zstd()
+    if z is None:
+        n = 0
+        while True:
+            chunk = src.read(TRANSFER_CHUNK)
+            if not chunk:
+                break
+            n += len(chunk)
+            on_frame(chunk)
+        return n, n, True
+    dobj = z.ZstdDecompressor().decompressobj()
+    buf = b""
+    frame = bytearray()
+    n_in = n_raw = 0
+    while True:
+        data = src.read(TRANSFER_CHUNK)
+        if not data:
+            break
+        n_in += len(data)
+        buf += data
+        while buf:
+            out = dobj.decompress(buf)
+            buf = b""
+            if out:
+                frame += out
+            if dobj.eof:
+                on_frame(bytes(frame))
+                n_raw += len(frame)
+                frame.clear()
+                rest = dobj.unused_data
+                dobj = z.ZstdDecompressor().decompressobj()
+                buf = rest
+    return n_in, n_raw, not frame
+
+
+def offset_state_path():
+    return os.path.join(STATE, "transcript-sync-offsets.json")
+
+
+def _load_offsets():
+    global _OFFSETS
+    if _OFFSETS is not None:
+        return _OFFSETS
+    entries = {}
+    try:
+        with open(offset_state_path()) as f:
+            data = json.load(f)
+        if isinstance(data, dict) and data.get("version") == OFFSET_STATE_VERSION:
+            entries = data.get("entries") or {}
+    except (OSError, ValueError):
+        entries = {}
+    _OFFSETS = {"version": OFFSET_STATE_VERSION, "entries": entries}
+    return _OFFSETS
+
+
+def offset_get(key):
+    return _load_offsets()["entries"].get(key)
+
+
+def offset_set(key, offset, size, mtime, ino):
+    global _OFFSETS_DIRTY
+    _load_offsets()["entries"][key] = {
+        "offset": int(offset), "size": int(size), "mtime": int(mtime),
+        "ino": str(ino) if ino is not None else None,
+        "updated": int(time.time())}
+    _OFFSETS_DIRTY = True
+
+
+def save_offsets(force=False):
+    global _OFFSETS_DIRTY
+    if not (_OFFSETS_DIRTY or force):
+        return
+    data = _load_offsets()
+    now = int(time.time())
+    entries = {k: v for k, v in data["entries"].items()
+               if now - int(v.get("updated", 0)) <= OFFSET_STATE_TTL}
+    if len(entries) > OFFSET_STATE_MAX:
+        keep = sorted(entries.items(),
+                      key=lambda kv: kv[1].get("updated", 0),
+                      reverse=True)[:OFFSET_STATE_MAX]
+        entries = dict(keep)
+    data["entries"] = entries
+    try:
+        os.makedirs(STATE, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".transcript-offsets.", dir=STATE)
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, sort_keys=True)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, offset_state_path())
+        _OFFSETS_DIRTY = False
+    except OSError as e:
+        log("offset state save failed: %s" % e, key="offset-save")
+
+
+def plan_pull_offset(entry, local_size, remote_size, remote_mtime, remote_ino):
+    """返回 (offset, reason)；offset>0 才能走续传。"""
+    if not entry:
+        return 0, "no-state"
+    off = int(entry.get("offset") or 0)
+    if remote_ino and entry.get("ino") and str(remote_ino) != str(entry["ino"]):
+        return 0, "inode-changed"
+    if remote_size < off:
+        return 0, "remote-shrank"
+    if remote_size < local_size:
+        return 0, "local-ahead"
+    if local_size < off:
+        return 0, "local-shrank"
+    if local_size > off:
+        off = local_size  # 已落盘但状态未及保存，按本地前缀续传
+    if entry.get("mtime") and remote_mtime + 1 < int(entry["mtime"]):
+        return 0, "mtime-back"
+    if off > remote_size:
+        return 0, "offset-past-eof"
+    return off, "resume"
+
+
+def plan_push_offset(entry, local_size, remote_size, remote_ino):
+    """返回 (offset, reason)；offset 为 None 表示必须全量覆盖。"""
+    if not entry:
+        return None, "no-state"
+    if remote_size > local_size:
+        return None, "remote-ahead"
+    if remote_ino and entry.get("ino") and str(remote_ino) != str(entry["ino"]):
+        return None, "inode-changed"
+    off = int(entry.get("offset") or 0)
+    if remote_size < off:
+        return None, "remote-shrank"
+    # 远端可能因上次半帧留下合法前缀；inode 未变则以远端实际 size 为准。
+    return remote_size, "resume-remote"
+
+
+def meter_record(lane, direction, wire, raw, zstd):
+    """8001 口径：bytes_in/bytes_out 为线上字节，raw_* 为明文字节。"""
+    m = _METER.setdefault(lane, {"bytes_in": 0, "bytes_out": 0,
+                                 "raw_in": 0, "raw_out": 0,
+                                 "zstd_bytes": 0})
+    if direction == "pull":
+        m["bytes_in"] += wire
+        m["raw_in"] += raw
+    else:
+        m["bytes_out"] += wire
+        m["raw_out"] += raw
+    if zstd != "raw":
+        m["zstd_bytes"] += wire
+    ratio = (raw / wire) if wire else 0.0
+    log("meter lane=%s dir=%s bytes_in=%d bytes_out=%d raw_in=%d "
+        "raw_out=%d zstd_bytes=%d zstd=%s ratio=%.3f" %
+        (lane, direction, m["bytes_in"], m["bytes_out"], m["raw_in"],
+         m["raw_out"], m["zstd_bytes"], zstd, ratio), throttle=0)
+    try:
+        os.makedirs(STATE, exist_ok=True)
+        with open(os.path.join(STATE, "transcript-sync-bytes.jsonl"), "a") as f:
+            f.write(json.dumps({
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "lane": lane, "dir": direction, "zstd": zstd,
+                "bytes_in": m["bytes_in"], "bytes_out": m["bytes_out"],
+                "raw_in": m["raw_in"], "raw_out": m["raw_out"],
+                "zstd_bytes": m["zstd_bytes"], "ratio": round(ratio, 4),
+            }, sort_keys=True) + "\n")
+    except OSError:
+        pass
 
 
 def log(msg, key=None, throttle=LOG_THROTTLE_SECONDS):
@@ -100,6 +426,41 @@ def log(msg, key=None, throttle=LOG_THROTTLE_SECONDS):
             f.write("%s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%S"), msg))
     except Exception:
         pass
+
+
+def rsync_remote_zstd():
+    """远端 rsync 是否带 zstd 压缩能力；探测失败按不支持处理。"""
+    host = _ACTIVE["host"]
+    if host in _RSYNC_ZSTD:
+        return _RSYNC_ZSTD[host]
+    rc, out, err = ssh(["rsync --version"], timeout=10)
+    ok = rc == 0 and "zstd" in (out + err).lower()
+    _RSYNC_ZSTD[host] = ok
+    return ok
+
+
+def _rsync_stat(text, label):
+    for line in text.splitlines():
+        low = line.strip().lower()
+        if low.startswith(label):
+            try:
+                return int(line.split(":", 1)[1].strip().replace(",", ""))
+            except (IndexError, ValueError):
+                return 0
+    return 0
+
+
+def meter_rsync(lane, direction, text, zstd):
+    sent = _rsync_stat(text, "total bytes sent")
+    recv = _rsync_stat(text, "total bytes received")
+    raw = _rsync_stat(text, "total transferred file size")
+    literal = _rsync_stat(text, "literal data")
+    matched = _rsync_stat(text, "matched data")
+    wire = recv if direction == "pull" else sent
+    meter_record(lane, direction, wire, raw, zstd)
+    log("rsync-stats lane=%s dir=%s sent=%d recv=%d raw=%d literal=%d "
+        "matched=%d" % (lane, direction, sent, recv, raw, literal, matched),
+        key="rsync-stats:" + lane + direction, throttle=0)
 
 
 def ssh(args, timeout=20):
@@ -351,26 +712,44 @@ def safe_rel(rel):
     return bool(rel) and not rel.startswith("/") and ".." not in rel.split("/")
 
 
-def run_pipeline(producer, consumer, stdin_path=None, timeout=180):
-    """producer stdout -> consumer stdin；stderr 落临时文件，避免管道死锁。"""
+def run_pipeline(producer, consumer, stdin_path=None, timeout=180,
+                 compress=False, decompress=False):
+    """producer stdout -> [zstd] -> consumer stdin。
+
+    返回 (ok, err, stats)；stats.read 为 producer 侧字节，stats.written 为
+    consumer 侧字节（压缩时二者分别是明文/线上字节）。stderr 落临时文件，
+    避免管道死锁。
+    """
     err1 = tempfile.TemporaryFile()
     err2 = tempfile.TemporaryFile()
     fin = open(stdin_path, "rb") if stdin_path else subprocess.DEVNULL
+    stats = {"read": 0, "written": 0,
+             "transform": "zstd" if (compress or decompress) else "raw"}
     try:
         p1 = subprocess.Popen(producer, stdin=fin, stdout=subprocess.PIPE,
                               stderr=err1)
-        p2 = subprocess.Popen(consumer, stdin=p1.stdout,
+        p2 = subprocess.Popen(consumer, stdin=subprocess.PIPE,
                               stdout=subprocess.DEVNULL, stderr=err2)
-        p1.stdout.close()
         try:
+            if compress:
+                read, written = zstd_stream_compress(p1.stdout, p2.stdin)
+            elif decompress:
+                read, written = zstd_stream_decompress(p1.stdout, p2.stdin)
+            else:
+                read, written = _copy_stream(p1.stdout, p2.stdin)
+            stats["read"], stats["written"] = read, written
+            p2.stdin.close()
             rc2 = p2.wait(timeout=timeout)
+            rc1 = p1.wait(timeout=10)
+        except (BrokenPipeError, OSError):
+            rc2 = p2.wait(timeout=10)
             rc1 = p1.wait(timeout=10)
         except subprocess.TimeoutExpired:
             p1.kill()
             p2.kill()
             p1.wait()
             p2.wait()
-            return False, "timeout"
+            return False, "timeout", stats
     finally:
         if stdin_path:
             fin.close()
@@ -380,12 +759,12 @@ def run_pipeline(producer, consumer, stdin_path=None, timeout=180):
         err1.close()
         err2.close()
     if rc1 != 0 or rc2 != 0:
-        return False, ("producer=%s consumer=%s %s" % (rc1, rc2, err))[:400]
-    return True, ""
+        return False, ("producer=%s consumer=%s %s" % (rc1, rc2, err))[:400], stats
+    return True, "", stats
 
 
 def tar_remote_files(pid, base, missing_ok=False):
-    """返回 {相对路径: (size, mtime_seconds)}；失败返回 None。"""
+    """返回 {相对路径: (size, mtime_seconds, dev:ino)}；失败返回 None。"""
     rc, out, err = ssh([nsenter_cmd(pid, TAR_LIST_SCRIPT, base)], timeout=30)
     if rc != 0:
         if missing_ok and "No such file" in err:
@@ -396,10 +775,10 @@ def tar_remote_files(pid, base, missing_ok=False):
     prefix = base.rstrip("/") + "/"
     files = {}
     for line in out.splitlines():
-        parts = line.split("|", 2)
-        if len(parts) != 3:
+        parts = line.split("|", 3)
+        if len(parts) != 4:
             continue
-        size_s, mtime_s, path = parts
+        size_s, mtime_s, ino, path = parts
         try:
             size, mtime = int(size_s), int(mtime_s)
         except ValueError:
@@ -408,18 +787,112 @@ def tar_remote_files(pid, base, missing_ok=False):
             continue
         rel = path[len(prefix):]
         if safe_rel(rel):
-            files[rel] = (size, mtime)
+            files[rel] = (size, mtime, ino)
     return files
+
+
+def _transfer_pull(pid, remote_path, local_path, offset, length, lane):
+    """从远端 offset 处取 length 字节，zstd 过线，按完整 frame 追加落盘。"""
+    mode, cap = wire_mode()
+    cmd = ("exec tail -c +%d %s | head -c %d | %s" %
+           (offset + 1, shlex.quote(remote_path), length,
+            remote_compress_cmd(cap)))
+    producer = ssh_base() + [_ACTIVE["host"], "sh", "-c", shlex.quote(cmd)]
+    os.makedirs(os.path.dirname(local_path), exist_ok=True)
+    raw = {"n": 0}
+    wire = 0
+    complete = False
+    err = ""
+    rc = -1
+    try:
+        p = subprocess.Popen(producer, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except Exception as e:
+        log("delta pull %s offset=%d spawn failed: %s" %
+            (remote_path, offset, e), key="delta-pull-exc")
+        return False, 0, 0, mode
+    with open(local_path, "ab") as f:
+        def on_frame(data):
+            f.write(data)
+            f.flush()
+            raw["n"] += len(data)
+        try:
+            wire, _n, complete = zstd_frames_decompress(p.stdout, on_frame)
+        except Exception as e:
+            err = "%s: %s" % (type(e).__name__, e)
+        finally:
+            p.stdout.close()
+            err = (err + " " + p.stderr.read().decode("utf-8", "replace")).strip()
+            rc = p.wait()
+    ok = rc == 0 and complete
+    if not ok:
+        log("delta pull lane=%s offset=%d wire=%d raw=%d complete=%s rc=%s %s" %
+            (lane, offset, wire, raw["n"], complete, rc, err[:200]),
+            key="delta-pull:" + lane)
+    return ok, wire, raw["n"], mode
+
+
+def _transfer_push(pid, root, remote_dir, rel, local_path, offset, uid, gid,
+                   lane):
+    """把本地 offset 之后的字节 zstd 过线，远端解压后追加到 transcript。"""
+    mode, cap = wire_mode()
+    remote_path = (proc_root(pid, root).rstrip("/") + "/" +
+                   remote_dir.strip("/") + "/" + rel)
+    cmd = (remote_decompress_cmd(cap) + " | " +
+           nsenter_cmd(pid, 'exec cat >> "$1"', remote_path,
+                       uid=uid, gid=gid))
+    consumer = ssh_base() + [_ACTIVE["host"], "sh", "-c", shlex.quote(cmd)]
+    wire = raw = 0
+    err = ""
+    rc = -1
+    try:
+        p = subprocess.Popen(consumer, stdin=subprocess.PIPE,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    except Exception as e:
+        log("delta push %s spawn failed: %s" % (remote_path, e),
+            key="delta-push-exc")
+        return False, 0, 0, mode
+    try:
+        with open(local_path, "rb") as f:
+            f.seek(offset)
+            while True:
+                chunk = f.read(TRANSFER_CHUNK)
+                if not chunk:
+                    break
+                raw += len(chunk)
+                data = zstd_compress(chunk) if mode == "zstd" else chunk
+                p.stdin.write(data)
+                p.stdin.flush()
+                wire += len(data)
+        p.stdin.close()
+        rc = p.wait()
+    except (BrokenPipeError, OSError) as e:
+        err = str(e)
+        try:
+            p.stdin.close()
+        except Exception:
+            pass
+        rc = p.wait()
+    err = (err + " " + p.stderr.read().decode("utf-8", "replace")).strip()
+    ok = rc == 0
+    if not ok:
+        log("delta push lane=%s offset=%d wire=%d raw=%d rc=%s %s" %
+            (lane, offset, wire, raw, rc, err[:200]), key="delta-push:" + lane)
+    return ok, wire, raw, mode
 
 
 def rsync_pull(pid, root, remote_name, local_name):
     src = "%s:%s/%s/" % (_ACTIVE["host"], proc_root(pid, root), remote_name)
     dst = os.path.join(LOCAL_ROOT, local_name) + "/"
     os.makedirs(dst, exist_ok=True)
-    cmd = rsync_base() + ["--chown=collin:collin", src, dst]
+    use_zstd = rsync_remote_zstd()
+    cmd = rsync_base(compress=use_zstd, stats=True, resume=True) + [
+        "--chown=collin:collin", src, dst]
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=120,
                            stdin=subprocess.DEVNULL)
+        meter_rsync(local_name, "pull", (r.stdout or "") + (r.stderr or ""),
+                    "zstd" if use_zstd else "raw")
         if r.returncode != 0:
             log("pull %s/%s -> %s failed: %s" %
                 (root, remote_name, local_name,
@@ -440,7 +913,7 @@ def tar_pull(pid, root, remote_name, local_name):
     if remote_files is None:
         return False
     changed = []
-    for rel, (size, mtime) in remote_files.items():
+    for rel, (size, mtime, _ino) in remote_files.items():
         try:
             st = os.stat(os.path.join(local_dir, rel))
         except OSError:
@@ -451,28 +924,77 @@ def tar_pull(pid, root, remote_name, local_name):
     if not changed:
         return True
     changed.sort()
-    listfile = tempfile.NamedTemporaryFile("w", delete=False)
-    try:
-        listfile.write("\n".join(changed) + "\n")
-        listfile.close()
-        producer = ssh_base() + [_ACTIVE["host"], nsenter_cmd(
-            pid, 'exec /bin/tar -C "$1" -cf - -T -', base)]
-        consumer = ["/bin/tar", "-x", "-o", "-C", local_dir]
-        ok, err = run_pipeline(producer, consumer, stdin_path=listfile.name)
-    finally:
+    ok = True
+    full = []
+    for rel in changed:
+        size, mtime, ino = remote_files[rel]
+        key = "pull|%s|%s|%s|%s" % (_ACTIVE["host"], root, remote_name, rel)
+        local_path = os.path.join(local_dir, rel)
         try:
-            listfile.close()
-        except Exception:
-            pass
-        try:
-            os.unlink(listfile.name)
+            local_size = os.path.getsize(local_path)
         except OSError:
-            pass
-    if not ok:
-        log("tar pull %s -> %s failed: %s" % (base, local_name, err),
-            key="tar-pull")
-        return False
-    return True
+            local_size = 0
+        off, _why = plan_pull_offset(offset_get(key), local_size, size,
+                                    mtime, ino)
+        if off and off >= size:
+            offset_set(key, size, size, mtime, ino)
+            continue
+        if not off:
+            full.append(rel)
+            continue
+        good, wire, raw, mode = _transfer_pull(
+            pid, base.rstrip("/") + "/" + rel, local_path, off, size - off,
+            local_name)
+        meter_record(local_name, "pull", wire, raw, mode)
+        if good:
+            offset_set(key, off + raw, size, mtime, ino)
+        elif raw:
+            # 已有完整 frame 落盘：保留进度，下轮从本地前缀继续，绝不重传全量。
+            offset_set(key, off + raw, size, mtime, ino)
+            ok = False
+        else:
+            full.append(rel)
+            log("delta pull lane=%s rel=%s no-progress; full fallback" %
+                (local_name, rel), key="delta-pull-fallback:" + local_name)
+    if full:
+        batch_ok = False
+        err = ""
+        listfile = tempfile.NamedTemporaryFile("w", delete=False)
+        try:
+            listfile.write("\n".join(full) + "\n")
+            listfile.close()
+            mode, cap = wire_mode()
+            remote_cmd = (nsenter_cmd(pid, 'exec /bin/tar -C "$1" -cf - -T -',
+                                      base) + " | " + remote_compress_cmd(cap))
+            producer = ssh_base() + [_ACTIVE["host"], "sh", "-c",
+                                     shlex.quote(remote_cmd)]
+            consumer = ["/bin/tar", "-x", "-o", "-C", local_dir]
+            batch_ok, err, stats = run_pipeline(
+                producer, consumer, stdin_path=listfile.name,
+                decompress=(mode == "zstd"))
+            meter_record(local_name, "pull", stats["read"],
+                         stats["written"], mode)
+        finally:
+            try:
+                listfile.close()
+            except Exception:
+                pass
+            try:
+                os.unlink(listfile.name)
+            except OSError:
+                pass
+        if not batch_ok:
+            log("tar pull %s -> %s failed: %s" % (base, local_name, err),
+                key="tar-pull")
+            ok = False
+        else:
+            for rel in full:
+                size, mtime, ino = remote_files[rel]
+                offset_set("pull|%s|%s|%s|%s" %
+                           (_ACTIVE["host"], root, remote_name, rel),
+                           size, size, mtime, ino)
+    save_offsets()
+    return ok
 
 
 def pull(pid, root, mode, remote_name, local_name):
@@ -505,10 +1027,15 @@ def rsync_push(pid, root, remote_dir, local_path, uid, gid, contents=False,
     if only_missing:
         # 反向补缺的安全关键：只创建远端缺失的文件，绝不覆盖远端已有文件。
         extra.append("--ignore-existing")
-    cmd = rsync_base() + extra + ["--chown=%d:%d" % (uid, gid), src, dst]
+    use_zstd = rsync_remote_zstd()
+    cmd = rsync_base(compress=use_zstd, stats=True,
+                     resume=not only_missing) + extra + [
+        "--chown=%d:%d" % (uid, gid), src, dst]
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=180,
                            stdin=subprocess.DEVNULL)
+        meter_rsync(remote_dir, "push", (r.stdout or "") + (r.stderr or ""),
+                    "zstd" if use_zstd else "raw")
         if r.returncode != 0:
             log("push %s -> %s/%s failed: %s" %
                 (local_path, root, remote_dir,
@@ -537,7 +1064,8 @@ def tar_push(pid, root, remote_dir, local_path, uid, gid, contents=False,
     if not rels:
         return True
     remote_files = tar_remote_files(pid, remote_base, missing_ok=True) or {}
-    changed = []
+    ok = True
+    full = []
     for rel in rels:
         try:
             st = os.stat(os.path.join(local_base, rel))
@@ -547,15 +1075,39 @@ def tar_push(pid, root, remote_dir, local_path, uid, gid, contents=False,
         if only_missing:
             # 反向补缺：只推远端缺失的文件，绝不覆盖已有文件。
             if known is None:
-                changed.append(rel)
+                full.append(rel)
             continue
         # 与 rsync --update 一致：只推比远端新的文件，避免覆盖执行端正在
         # 追加的新 transcript（resume 前控制面可能比执行端慢一拍）。
-        if known is None or int(st.st_mtime) > known[1]:
-            changed.append(rel)
-    if not changed:
-        return True
-    changed.sort()
+        if known is None or int(st.st_mtime) <= known[1]:
+            continue
+        if known is not None and st.st_size > known[0]:
+            key = "push|%s|%s|%s|%s" % (_ACTIVE["host"], remote_base,
+                                        remote_dir.strip("/"), rel)
+            off, _why = plan_push_offset(offset_get(key), st.st_size,
+                                        known[0], known[2])
+            if off is not None and off < st.st_size:
+                good, wire, raw, mode = _transfer_push(
+                    pid, root, remote_dir.strip("/"), rel,
+                    os.path.join(local_base, rel), off, uid, gid,
+                    remote_dir)
+                meter_record(remote_dir, "push", wire, raw, mode)
+                if good:
+                    offset_set(key, st.st_size, st.st_size,
+                               int(st.st_mtime), known[2])
+                    continue
+                if raw:
+                    offset_set(key, min(off + raw, st.st_size), st.st_size,
+                               int(st.st_mtime), known[2])
+                    ok = False
+                    continue
+                log("delta push lane=%s rel=%s no-progress; full fallback" %
+                    (remote_dir, rel), key="delta-push-fallback:" + remote_dir)
+        full.append(rel)
+    if not full:
+        save_offsets()
+        return ok
+    full.sort()
     mk = nsenter_cmd(pid, '/bin/mkdir -p "$1"', remote_base, uid=uid, gid=gid)
     rc, _, err = ssh([mk], timeout=10)
     if rc != 0:
@@ -563,14 +1115,22 @@ def tar_push(pid, root, remote_dir, local_path, uid, gid, contents=False,
             key="tar-mkdir")
         return False
     listfile = tempfile.NamedTemporaryFile("w", delete=False)
+    batch_ok = False
     try:
-        listfile.write("\n".join(changed) + "\n")
+        listfile.write("\n".join(full) + "\n")
         listfile.close()
-        producer = ["/bin/tar", "-C", local_base, "-cf", "-", "-T", listfile.name]
-        consumer = ssh_base() + [_ACTIVE["host"], nsenter_cmd(
-            pid, 'exec /bin/tar -C "$1" -x -o -f -', remote_base,
-            uid=uid, gid=gid)]
-        ok, err = run_pipeline(producer, consumer)
+        mode, cap = wire_mode()
+        producer = ["/bin/tar", "-C", local_base, "-cf", "-", "-T",
+                    listfile.name]
+        remote_cmd = (remote_decompress_cmd(cap) + " | " +
+                      nsenter_cmd(pid, 'exec /bin/tar -C "$1" -x -o -f -',
+                                  remote_base, uid=uid, gid=gid))
+        consumer = ssh_base() + [_ACTIVE["host"], "sh", "-c",
+                                 shlex.quote(remote_cmd)]
+        batch_ok, err, stats = run_pipeline(
+            producer, consumer, compress=(mode == "zstd"))
+        meter_record(remote_dir, "push", stats["written"], stats["read"],
+                     mode)
     finally:
         try:
             listfile.close()
@@ -580,11 +1140,26 @@ def tar_push(pid, root, remote_dir, local_path, uid, gid, contents=False,
             os.unlink(listfile.name)
         except OSError:
             pass
-    if not ok:
+    if not batch_ok:
         log("tar push %s -> %s failed: %s" % (local_path, remote_base, err),
             key="tar-push")
+        save_offsets()
         return False
-    return True
+    # 刷新远端 inode/mtime，下一轮才能安全续传而不是每轮全量。
+    after = tar_remote_files(pid, remote_base, missing_ok=True) or {}
+    for rel in full:
+        meta = after.get(rel)
+        if meta is None:
+            continue
+        try:
+            st = os.stat(os.path.join(local_base, rel))
+        except OSError:
+            continue
+        offset_set("push|%s|%s|%s|%s" %
+                   (_ACTIVE["host"], remote_base, remote_dir.strip("/"), rel),
+                   st.st_size, meta[0], meta[1], meta[2])
+    save_offsets()
+    return ok
 
 
 def push(pid, root, mode, remote_dir, local_path, uid, gid, contents=False,
