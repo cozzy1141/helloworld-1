@@ -117,7 +117,10 @@ type Snapshot struct {
 	Supply        Supply                          `json:"supply"`
 	RelayAgents   supplyread.RelayAgentsSummary   `json:"relay_agents"`
 	DashSnapshots supplyread.DashSnapshotsSummary `json:"dash_snapshots"`
-	Errors        []string                        `json:"errors"`
+	// ChannelProbe is the shadow-only breaker view of the newest probe tick.
+	// Keeper only reports it; it never dispatches or mutates channel state.
+	ChannelProbe bridgedb.ChannelProbeSummary `json:"channel_probe"`
+	Errors       []string                     `json:"errors"`
 }
 
 // DefaultConfig 返回控制面默认路径：磁盘 /、/proc/meminfo、
@@ -291,6 +294,15 @@ func Collect(cfg Config) Snapshot {
 		addErr("dash_snapshots: %v", dsErr)
 	}
 	snap.DashSnapshots = ds
+
+	// channel_probe: keeper shadow consumption. Missing/stale tick is
+	// UNKNOWN; a read failure is an error but never blocks the snapshot.
+	cp, cpErr := bridgedb.ReadChannelProbeLatest(context.Background(), cfg.BridgeDBPath, nowMS, bridgedb.DefaultChannelProbeMaxAgeMS)
+	if cpErr != nil {
+		cp = bridgedb.ChannelProbeSummary{Status: bridgedb.ChannelProbeStatusError}
+		addErr("channel_probe: %v", cpErr)
+	}
+	snap.ChannelProbe = cp
 
 	snap.Rev = revOf(snap)
 	return snap
