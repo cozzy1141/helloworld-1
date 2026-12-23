@@ -519,6 +519,74 @@ func TestRunWatchBrokerDuplicateLeavesOwnerFilesAlone(t *testing.T) {
 	}
 }
 
+// TestRunBootstrapPassesDirectFetchFlagIntoLaneEnv pins the lease-host
+// passthrough for the direct-fetch canary flag. acp-remote reads the flag from
+// the sourced lane env file, so a Kaggle/Colab bootstrap that drops it sends
+// GitHub fetch back through the broker packfile relay. An explicit off must
+// survive too (rollback), and an unknown value must fail closed instead of
+// being sourced by a shell.
+//
+// Fail-first: before the passthrough the env file held only the seven
+// contract keys, so the enabled/rollback subtests saw no DIRECT_FETCH line.
+func TestRunBootstrapPassesDirectFetchFlagIntoLaneEnv(t *testing.T) {
+	f := newCLIFixture(t, true)
+	dir := t.TempDir()
+	spec := writeDecl(t, dir)
+	const brokerURL = "http://127.0.0.1:18996"
+
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{name: "enabled", raw: "on", want: "BRIDGE_CRED_DIRECT_FETCH=1"},
+		{name: "rollback", raw: "off", want: "BRIDGE_CRED_DIRECT_FETCH=0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			envPath := filepath.Join(dir, tc.name+".env")
+			var out, errb bytes.Buffer
+			code := run(context.Background(), []string{
+				"bootstrap", "-spec", spec, "-broker-url", brokerURL, "-env-out", envPath,
+			}, envFunc(map[string]string{
+				credbroker.EnvLeaseBootstrap: "on",
+				"BRIDGE_CRED_ADMIN_SOCKET":   f.socket,
+				credtools.EnvDirectFetch:     tc.raw,
+			}), &out, &errb)
+			if code != 0 {
+				t.Fatalf("bootstrap exit = %d, stderr=%s", code, errb.String())
+			}
+			raw, err := os.ReadFile(envPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(raw), tc.want+"\n") {
+				t.Fatalf("lane env does not carry %q", tc.want)
+			}
+		})
+	}
+
+	t.Run("invalid_fails_closed", func(t *testing.T) {
+		envPath := filepath.Join(dir, "invalid.env")
+		var out, errb bytes.Buffer
+		code := run(context.Background(), []string{
+			"bootstrap", "-spec", spec, "-broker-url", brokerURL, "-env-out", envPath,
+		}, envFunc(map[string]string{
+			credbroker.EnvLeaseBootstrap: "on",
+			"BRIDGE_CRED_ADMIN_SOCKET":   filepath.Join(shortSocketDir(t), "never.sock"),
+			credtools.EnvDirectFetch:     "maybe",
+		}), &out, &errb)
+		if code != 2 {
+			t.Fatalf("invalid flag exit = %d, want 2; stderr=%s", code, errb.String())
+		}
+		if !strings.Contains(errb.String(), credtools.EnvDirectFetch) {
+			t.Fatalf("stderr %q does not name %s", errb.String(), credtools.EnvDirectFetch)
+		}
+		if _, err := os.Stat(envPath); !os.IsNotExist(err) {
+			t.Fatalf("invalid flag left an env file: err=%v", err)
+		}
+	})
+}
+
 func TestWriteEnvFilePermissions(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "sub", "cred.env")
