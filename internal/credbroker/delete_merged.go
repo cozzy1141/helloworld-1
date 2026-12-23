@@ -21,6 +21,13 @@ import (
 // upstream read or mutation.
 const EnvDeleteMerged = "BRIDGE_CRED_DELETE_MERGED"
 
+// EnvBranchDeleteTrue is the second, independent switch for the real delete.
+// It is default OFF. The execute endpoint still evaluates and audits every
+// gate, but on the enforce path it refuses to mutate an upstream ref until an
+// operator explicitly turns this switch on. It never weakens a gate: shadow
+// stays shadow, and an in-flight lane or an open PR is still denied.
+const EnvBranchDeleteTrue = "BRIDGE_CRED_BRANCH_DELETE_TRUE"
+
 const (
 	deleteMergedPath = "/v1/delete-merged"
 	// proposeDeletePath is the read-only shadow of deleteMergedPath: it runs
@@ -78,6 +85,11 @@ type DeleteMerged struct {
 	// trains resolves train_id in auto mode from the pipeline trains table.
 	// Fixtures inject a fake lookup; production reads BRIDGE_DB read-only.
 	trains TrainLookup
+	// openPR / inFlight are the six-gate use facts. Fixtures inject fakes;
+	// production reads the existing changes/lanes tables in BRIDGE_DB
+	// read-only (no schema change).
+	openPR   branchDeleteLookup
+	inFlight branchDeleteLookup
 
 	backoffMu sync.Mutex
 	backoffTo map[string]time.Time
@@ -92,6 +104,8 @@ func newDeleteMerged(audit *AuditLog, entries map[string]Entry, git *GitRelay) *
 		now:       time.Now,
 		getenv:    os.Getenv,
 		trains:    DefaultTrainLookup(os.Getenv),
+		openPR:    defaultBranchDeletePRLookup(os.Getenv),
+		inFlight:  defaultBranchDeleteInFlightLookup(os.Getenv),
 		backoffTo: map[string]time.Time{},
 	}
 }
@@ -171,7 +185,13 @@ type deleteMergedAuditState struct {
 	// grade is the coarse decision classification carried into the response
 	// and audit detail. propose/op/event keep the shadow row distinct from a
 	// real delete row.
-	grade   string
+	grade string
+	// post is the post-delete ls-remote observation ("absent" only after a
+	// fresh read). It is set on the verified row, never on the pre-delete row.
+	post string
+	// gate carries the six-gate verdict detail (mode, per-gate verdicts,
+	// overall, unique commit count) when the gate ran.
+	gate    string
 	propose bool
 	op      string
 	event   string
@@ -191,6 +211,12 @@ func (d *DeleteMerged) auditEvent(decision string, code DenialCode, st deleteMer
 	}
 	if st.grade != "" {
 		detail += " grade=" + st.grade
+	}
+	if st.post != "" {
+		detail += " post=" + st.post
+	}
+	if st.gate != "" {
+		detail += " gate=" + st.gate
 	}
 	return Event{
 		TS:       d.now().UTC().Format(time.RFC3339Nano),
@@ -222,6 +248,21 @@ func deleteMergedSwitchOn(getenv func(string) string) bool {
 		return false
 	default:
 		return true
+	}
+}
+
+// branchDeleteTrueSwitchOn reports whether the real delete is explicitly
+// armed. Unset, empty, false/0/no/off/disabled and any unrecognized value all
+// stay OFF: a typo can never arm a deletion.
+func branchDeleteTrueSwitchOn(getenv func(string) string) bool {
+	if getenv == nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(getenv(EnvBranchDeleteTrue))) {
+	case "1", "true", "yes", "on", "execute":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -581,6 +622,14 @@ func (d *DeleteMerged) serve(w http.ResponseWriter, r *http.Request, propose boo
 	}
 
 	ancestorOf, mergeBase, proven, unknown := d.proveDeleteMergedAncestor(ctx, mirror, upstream, env, ref, tip, targets)
+	// Six-gate decision (shadow by default): always audited before the
+	// existing ancestry deny/allow path, enforced only when the flag is on.
+	if !propose {
+		if dny := d.branchDeleteGate(ctx, &st, mirror, canonicalRepo, ref, tip, targets, proven, unknown); dny != nil {
+			d.deny(w, r, st, dny, false)
+			return
+		}
+	}
 	if !proven {
 		switch {
 		case unknown:
@@ -612,6 +661,17 @@ func (d *DeleteMerged) serve(w http.ResponseWriter, r *http.Request, propose boo
 			Mode: nonEmpty(st.mode, "auto"), Repo: repoRef, Ref: ref, Head: tip,
 			ExpectedHead: expected, AncestorOf: ancestorOf, MergeBase: mergeBase,
 		})
+		return
+	}
+
+	// The true switch is the second, independent lock on the true-delete
+	// (enforce) path. The full gate verdict was still evaluated and audited
+	// above; in enforce mode an unarmed switch refuses the mutation.
+	if deleteGateModeFromEnv(d.getenv) == deleteGateModeEnforce && !branchDeleteTrueSwitchOn(d.getenv) {
+		st.result = "not-deleted"
+		st.reason = "true-switch-off"
+		d.deny(w, r, st, &Denial{Code: CodeDeleteDenied, Scope: ref,
+			Hint: EnvBranchDeleteTrue + " is off; refusing the real delete (evaluate/audit only)"}, true)
 		return
 	}
 
@@ -650,12 +710,19 @@ func (d *DeleteMerged) serve(w http.ResponseWriter, r *http.Request, propose boo
 		d.recordTransientFailure(repoRef, ref)
 		st.result = "upstream-error"
 		st.reason = "ref-still-present"
+		st.post = "still-present"
 		_ = d.audit.Write(d.auditEvent("deny", CodeUpstreamError, st))
 		writeDenial(w, statusFor(CodeUpstreamError), &Denial{Code: CodeUpstreamError, Entry: entryName,
 			Op: OpDeleteMerged, Scope: ref, Hint: "upstream ref still present after the delete",
 			RetryAfter: deleteMergedBackoff})
 		return
 	}
+	// Record the fresh ls-remote result as its own real row. The pre-delete
+	// allow row is already durable; this row is the post-mutation evidence and
+	// is best-effort because the delete has already happened and verified.
+	st.event, st.op = "use.delete-merged-verified", "delete-merged-verified"
+	st.result, st.reason, st.post = "deleted-verified", "none", "absent"
+	_ = d.audit.Write(d.auditEvent("allow", "", st))
 	d.clearBackoff(repoRef, ref)
 	writeJSON(w, http.StatusOK, deleteMergedResponse{
 		OK: true, Mode: nonEmpty(st.mode, "auto"), Repo: repoRef, Ref: ref,

@@ -49,11 +49,16 @@ const (
 )
 
 // defaultKeepPatterns are short branch names/globs that must never be deleted.
-// backup/live cover both the slash namespace and dash-prefixed history.
+// crawl is the OKX integration namespace; backup/live cover both the slash
+// namespace and dash-prefixed history.
 var defaultKeepPatterns = []string{
 	"main",
 	"master",
 	"beta",
+	"crawl",
+	"crawl/*",
+	"crawl-*",
+	"crawl_*",
 	"backup",
 	"backup/*",
 	"backup-*",
