@@ -180,6 +180,12 @@ func reconcilerOwnerServe(args []string) {
 	}()
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+	// Same-path backup retention hook: production runs this owner as the
+	// long-lived control-plane writer. Deploy scripts create bridge.db.bak-pre*
+	// beside the DB; verify newest + prune older on every owner start.
+	if pr, perr := bridgedb.RunStartupBackupRetention(ctx, f.db); perr != nil {
+		fmt.Fprintf(os.Stderr, "bridge reconciler-owner serve: backup retention failed (%s): %v\n", pr.FailureClass, perr)
+	}
 
 	runOnce := func() error {
 		sum, err := runReconcilerOwnerTick(ctx, *f)
