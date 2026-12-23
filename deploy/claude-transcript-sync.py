@@ -25,6 +25,20 @@ argv[1] 必须是 serve），避免 pgrep 误匹配命令文本里含 "bridge se
 ssh/bash；容器重建、serve 重启后都能自动跟到新 PID。
 
 由 offload-keepalive.sh 常驻；每 3s 一轮增量同步。只复制更新的文件，不删除。
+
+增量续传 / 压缩 / 计量（2026-12-23）：
+  - tar 路径按 (root, 本地目标, 相对文件) 在
+    `$STATE/transcript-sync-offsets.json` 记录 offset/size/mtime/inode；
+    断开后只补远端 offset 之后的字节，已落盘的完整 zstd frame 保留，绝不
+    因断线重传全量。inode 变化或远端变短则作废该 offset。
+  - rsync 路径使用 `--partial --append-verify`；rsync 自身支持 zstd 时加
+    `--compress-choice=zstd`。
+  - 传输面 zstd 仅在两端都支持时启用（远端 `zstd` CLI 或 python3+zstandard，
+    本地 python zstandard）；使用标准 zstd frame，多 frame 可拼接，与落盘
+    `.jsonl.zst` 的 frame 格式兼容，不自定义容器。任一端不支持则 raw。
+  - 每 lane 计量写入 `$STATE/transcript-sync-bytes.jsonl` 和日志：
+    bytes_in/bytes_out 为线上字节，raw_in/raw_out 为明文字节（8001 口径），
+    ratio=raw/wire。日志按 lane/方向限流，文件超 8MiB 轮转一次。
 """
 import json
 import os
@@ -105,6 +119,9 @@ _RSYNC_ZSTD = {}
 _OFFSETS = None
 _OFFSETS_DIRTY = False
 _METER = {}
+_METER_LAST = {}
+METER_LOG_INTERVAL = 60  # 每 lane/方向最多一分钟一条，避免 3s 刷爆日志
+METER_LOG_BYTES = 16 * 1024 * 1024
 
 
 def _zstd():
@@ -128,9 +145,9 @@ REMOTE_CAP_SCRIPT = (
     'else echo none; fi')
 
 PY_ZSTD_COMPRESS = (
-    "import sys,zstandard; "
-    "zstandard.ZstdCompressor(level=%d).copy_stream("
-    "sys.stdin.buffer, sys.stdout.buffer)" % ZSTD_LEVEL)
+    "import sys,zstandard; c=zstandard.ZstdCompressor(level=%d); "
+    "[sys.stdout.buffer.write(c.compress(d)) or sys.stdout.buffer.flush() "
+    "for d in iter(lambda: sys.stdin.buffer.read(262144), b'')]" % ZSTD_LEVEL)
 PY_ZSTD_DECOMPRESS = (
     "import sys,zstandard,shutil; "
     "r=zstandard.ZstdDecompressor().stream_reader("
@@ -155,18 +172,18 @@ def remote_caps(force=False):
 
 def remote_compress_cmd(cap):
     if cap == "zstd":
-        return "exec zstd -q -c -%d" % ZSTD_LEVEL
+        return "zstd -q -c -%d" % ZSTD_LEVEL
     if cap == "pyzstd":
-        return "exec python3 -c %s" % shlex.quote(PY_ZSTD_COMPRESS)
-    return "exec cat"
+        return "python3 -c %s" % shlex.quote(PY_ZSTD_COMPRESS)
+    return "cat"
 
 
 def remote_decompress_cmd(cap):
     if cap == "zstd":
-        return "exec zstd -q -d -c"
+        return "zstd -q -d -c"
     if cap == "pyzstd":
-        return "exec python3 -c %s" % shlex.quote(PY_ZSTD_DECOMPRESS)
-    return "exec cat"
+        return "python3 -c %s" % shlex.quote(PY_ZSTD_DECOMPRESS)
+    return "cat"
 
 
 def wire_mode():
@@ -259,6 +276,7 @@ def zstd_frames_decompress(src, on_frame):
     dobj = z.ZstdDecompressor().decompressobj()
     buf = b""
     frame = bytearray()
+    fed = 0  # 当前 frame 已喂入的压缩字节；eof 后归零
     n_in = n_raw = 0
     while True:
         data = src.read(TRANSFER_CHUNK)
@@ -267,6 +285,7 @@ def zstd_frames_decompress(src, on_frame):
         n_in += len(data)
         buf += data
         while buf:
+            fed += len(buf)
             out = dobj.decompress(buf)
             buf = b""
             if out:
@@ -277,27 +296,33 @@ def zstd_frames_decompress(src, on_frame):
                 frame.clear()
                 rest = dobj.unused_data
                 dobj = z.ZstdDecompressor().decompressobj()
+                fed = 0
                 buf = rest
-    return n_in, n_raw, not frame
+    # 只按完整 frame 计成功：半帧即使已产出明文也丢弃，避免重复前缀。
+    return n_in, n_raw, fed == 0
 
 
 def offset_state_path():
     return os.path.join(STATE, "transcript-sync-offsets.json")
 
 
-def _load_offsets():
-    global _OFFSETS
-    if _OFFSETS is not None:
-        return _OFFSETS
-    entries = {}
+def _read_offsets_file():
     try:
         with open(offset_state_path()) as f:
             data = json.load(f)
         if isinstance(data, dict) and data.get("version") == OFFSET_STATE_VERSION:
-            entries = data.get("entries") or {}
+            return data.get("entries") or {}
     except (OSError, ValueError):
-        entries = {}
-    _OFFSETS = {"version": OFFSET_STATE_VERSION, "entries": entries}
+        pass
+    return {}
+
+
+def _load_offsets():
+    global _OFFSETS
+    if _OFFSETS is not None:
+        return _OFFSETS
+    _OFFSETS = {"version": OFFSET_STATE_VERSION,
+                "entries": _read_offsets_file()}
     return _OFFSETS
 
 
@@ -319,26 +344,48 @@ def save_offsets(force=False):
     if not (_OFFSETS_DIRTY or force):
         return
     data = _load_offsets()
-    now = int(time.time())
-    entries = {k: v for k, v in data["entries"].items()
-               if now - int(v.get("updated", 0)) <= OFFSET_STATE_TTL}
-    if len(entries) > OFFSET_STATE_MAX:
-        keep = sorted(entries.items(),
-                      key=lambda kv: kv[1].get("updated", 0),
-                      reverse=True)[:OFFSET_STATE_MAX]
-        entries = dict(keep)
-    data["entries"] = entries
+    try:
+        import fcntl
+    except Exception:
+        fcntl = None
+    lock = None
     try:
         os.makedirs(STATE, exist_ok=True)
+        if fcntl is not None:
+            lock = open(offset_state_path() + ".lock", "w")
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        # 多进程（daemon + push-session）合并写：磁盘上更新的条目优先。
+        merged = _read_offsets_file()
+        for k, v in data["entries"].items():
+            old = merged.get(k)
+            if (old is None or int(v.get("updated", 0)) >=
+                    int(old.get("updated", 0))):
+                merged[k] = v
+        now = int(time.time())
+        entries = {k: v for k, v in merged.items()
+                   if now - int(v.get("updated", 0)) <= OFFSET_STATE_TTL}
+        if len(entries) > OFFSET_STATE_MAX:
+            entries = dict(sorted(
+                entries.items(), key=lambda kv: kv[1].get("updated", 0),
+                reverse=True)[:OFFSET_STATE_MAX])
         fd, tmp = tempfile.mkstemp(prefix=".transcript-offsets.", dir=STATE)
         with os.fdopen(fd, "w") as f:
-            json.dump(data, f, sort_keys=True)
+            json.dump({"version": OFFSET_STATE_VERSION, "entries": entries},
+                      f, sort_keys=True)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, offset_state_path())
+        data["entries"] = entries
         _OFFSETS_DIRTY = False
     except OSError as e:
         log("offset state save failed: %s" % e, key="offset-save")
+    finally:
+        if lock is not None:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+            except Exception:
+                pass
+            lock.close()
 
 
 def plan_pull_offset(entry, local_size, remote_size, remote_mtime, remote_ino):
@@ -392,13 +439,25 @@ def meter_record(lane, direction, wire, raw, zstd):
     if zstd != "raw":
         m["zstd_bytes"] += wire
     ratio = (raw / wire) if wire else 0.0
+    total = m["bytes_in"] + m["bytes_out"]
+    now = time.time()
+    mk = lane + ":" + direction
+    last = _METER_LAST.get(mk)
+    if (last is not None and now - last[0] < METER_LOG_INTERVAL and
+            abs(total - last[1]) < METER_LOG_BYTES):
+        return
+    _METER_LAST[mk] = (now, total)
     log("meter lane=%s dir=%s bytes_in=%d bytes_out=%d raw_in=%d "
         "raw_out=%d zstd_bytes=%d zstd=%s ratio=%.3f" %
         (lane, direction, m["bytes_in"], m["bytes_out"], m["raw_in"],
          m["raw_out"], m["zstd_bytes"], zstd, ratio), throttle=0)
     try:
         os.makedirs(STATE, exist_ok=True)
-        with open(os.path.join(STATE, "transcript-sync-bytes.jsonl"), "a") as f:
+        meter_path = os.path.join(STATE, "transcript-sync-bytes.jsonl")
+        if (os.path.exists(meter_path) and
+                os.path.getsize(meter_path) > 8 * 1024 * 1024):
+            os.replace(meter_path, meter_path + ".1")
+        with open(meter_path, "a") as f:
             f.write(json.dumps({
                 "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 "lane": lane, "dir": direction, "zstd": zstd,
@@ -444,7 +503,8 @@ def _rsync_stat(text, label):
         low = line.strip().lower()
         if low.startswith(label):
             try:
-                return int(line.split(":", 1)[1].strip().replace(",", ""))
+                val = line.split(":", 1)[1].strip().split()[0]
+                return int(val.replace(",", ""))
             except (IndexError, ValueError):
                 return 0
     return 0
@@ -453,13 +513,16 @@ def _rsync_stat(text, label):
 def meter_rsync(lane, direction, text, zstd):
     sent = _rsync_stat(text, "total bytes sent")
     recv = _rsync_stat(text, "total bytes received")
-    raw = _rsync_stat(text, "total transferred file size")
+    file_size = _rsync_stat(text, "total transferred file size")
     literal = _rsync_stat(text, "literal data")
     matched = _rsync_stat(text, "matched data")
     wire = recv if direction == "pull" else sent
-    meter_record(lane, direction, wire, raw, zstd)
-    log("rsync-stats lane=%s dir=%s sent=%d recv=%d raw=%d literal=%d "
-        "matched=%d" % (lane, direction, sent, recv, raw, literal, matched),
+    # 8001 raw 口径：literal 是压缩前真正上线的明文字节；matched 是接收端
+    # 已有、未上线的块，不能计入。file_size 只用于日志对照。
+    meter_record(lane, direction, wire, literal, zstd)
+    log("rsync-stats lane=%s dir=%s sent=%d recv=%d file_size=%d "
+        "literal=%d matched=%d" %
+        (lane, direction, sent, recv, file_size, literal, matched),
         key="rsync-stats:" + lane + direction, throttle=0)
 
 
@@ -738,6 +801,7 @@ def run_pipeline(producer, consumer, stdin_path=None, timeout=180,
             else:
                 read, written = _copy_stream(p1.stdout, p2.stdin)
             stats["read"], stats["written"] = read, written
+            p1.stdout.close()
             p2.stdin.close()
             rc2 = p2.wait(timeout=timeout)
             rc1 = p1.wait(timeout=10)
@@ -794,7 +858,7 @@ def tar_remote_files(pid, base, missing_ok=False):
 def _transfer_pull(pid, remote_path, local_path, offset, length, lane):
     """从远端 offset 处取 length 字节，zstd 过线，按完整 frame 追加落盘。"""
     mode, cap = wire_mode()
-    cmd = ("exec tail -c +%d %s | head -c %d | %s" %
+    cmd = ("tail -c +%d %s | head -c %d | %s" %
            (offset + 1, shlex.quote(remote_path), length,
             remote_compress_cmd(cap)))
     producer = ssh_base() + [_ACTIVE["host"], "sh", "-c", shlex.quote(cmd)]
@@ -823,6 +887,7 @@ def _transfer_pull(pid, remote_path, local_path, offset, length, lane):
         finally:
             p.stdout.close()
             err = (err + " " + p.stderr.read().decode("utf-8", "replace")).strip()
+            p.stderr.close()
             rc = p.wait()
     ok = rc == 0 and complete
     if not ok:
@@ -874,6 +939,7 @@ def _transfer_push(pid, root, remote_dir, rel, local_path, offset, uid, gid,
             pass
         rc = p.wait()
     err = (err + " " + p.stderr.read().decode("utf-8", "replace")).strip()
+    p.stderr.close()
     ok = rc == 0
     if not ok:
         log("delta push lane=%s offset=%d wire=%d raw=%d rc=%s %s" %
@@ -928,7 +994,7 @@ def tar_pull(pid, root, remote_name, local_name):
     full = []
     for rel in changed:
         size, mtime, ino = remote_files[rel]
-        key = "pull|%s|%s|%s|%s" % (_ACTIVE["host"], root, remote_name, rel)
+        key = "pull|%s|%s|%s|%s" % (_ACTIVE["host"], root, local_name, rel)
         local_path = os.path.join(local_dir, rel)
         try:
             local_size = os.path.getsize(local_path)
@@ -991,7 +1057,7 @@ def tar_pull(pid, root, remote_name, local_name):
             for rel in full:
                 size, mtime, ino = remote_files[rel]
                 offset_set("pull|%s|%s|%s|%s" %
-                           (_ACTIVE["host"], root, remote_name, rel),
+                           (_ACTIVE["host"], root, local_name, rel),
                            size, size, mtime, ino)
     save_offsets()
     return ok
@@ -1063,7 +1129,11 @@ def tar_push(pid, root, remote_dir, local_path, uid, gid, contents=False,
     rels = [rel for rel in rels if safe_rel(rel)]
     if not rels:
         return True
-    remote_files = tar_remote_files(pid, remote_base, missing_ok=True) or {}
+    remote_files = tar_remote_files(pid, remote_base, missing_ok=True)
+    if remote_files is None:
+        log("tar push list %s failed; refuse to overwrite" % remote_base,
+            key="tar-push-list")
+        return False
     ok = True
     full = []
     for rel in rels:
@@ -1079,11 +1149,13 @@ def tar_push(pid, root, remote_dir, local_path, uid, gid, contents=False,
             continue
         # 与 rsync --update 一致：只推比远端新的文件，避免覆盖执行端正在
         # 追加的新 transcript（resume 前控制面可能比执行端慢一拍）。
-        if known is None or int(st.st_mtime) <= known[1]:
+        # mtime 只有秒级精度：同秒追加时 size 变大仍必须继续，不能永久跳过。
+        if (known is not None and st.st_size <= known[0] and
+                int(st.st_mtime) <= known[1]):
             continue
         if known is not None and st.st_size > known[0]:
-            key = "push|%s|%s|%s|%s" % (_ACTIVE["host"], remote_base,
-                                        remote_dir.strip("/"), rel)
+            key = "push|%s|%s|%s|%s|%s" % (_ACTIVE["host"], remote_base,
+                                          remote_dir.strip("/"), rel, local_base)
             off, _why = plan_push_offset(offset_get(key), st.st_size,
                                         known[0], known[2])
             if off is not None and off < st.st_size:
@@ -1155,8 +1227,9 @@ def tar_push(pid, root, remote_dir, local_path, uid, gid, contents=False,
             st = os.stat(os.path.join(local_base, rel))
         except OSError:
             continue
-        offset_set("push|%s|%s|%s|%s" %
-                   (_ACTIVE["host"], remote_base, remote_dir.strip("/"), rel),
+        offset_set("push|%s|%s|%s|%s|%s" %
+                   (_ACTIVE["host"], remote_base, remote_dir.strip("/"), rel,
+                    local_base),
                    st.st_size, meta[0], meta[1], meta[2])
     save_offsets()
     return ok
