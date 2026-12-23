@@ -123,7 +123,18 @@
 
 ## 9. 冒烟
 
-（第一次推送后回填）
+checkpoint 推送（commit `e0ea75fb8facc3ba62b940cc251b3ccb56edca04`）后回读：
+
+```
+$ git ls-remote origin refs/heads/fix/ancestry-oldheads-20261223
+e0ea75fb8facc3ba62b940cc251b3ccb56edca04	refs/heads/fix/ancestry-oldheads-20261223
+rc=0
+
+$ git cat-file -e e0ea75fb8facc3ba62b940cc251b3ccb56edca04:docs/investigations/ancestry-oldheads-20261223.md; echo $?
+0
+```
+
+报告文件已在推送头树中。最终头（本报告更新后的第二次推送）由任务结算再次 ls-remote 回读。
 
 ## 10. 新问题节
 
