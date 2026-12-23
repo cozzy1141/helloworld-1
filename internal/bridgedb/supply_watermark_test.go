@@ -2,6 +2,7 @@ package bridgedb
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -286,5 +287,128 @@ func TestSupplyStaleAlertEscapeHatch(t *testing.T) {
 	}
 	if hasOpenSupplyAlert(sum, "watermark_stale:supply") {
 		t.Fatalf("escape hatch must suppress stale alert: %v", sum.OpenAlerts)
+	}
+}
+
+func TestSupplyRelayTotalUnknownWhenADefaultPoolIsUnobserved(t *testing.T) {
+	partial := supplyWatermarkSample{Pools: map[string]supplyPoolSample{
+		SupplyPoolColab:    {RelayAgents: 5, RelayObserved: true},
+		SupplyPoolKaggle:   {RelayAgents: 3, RelayObserved: true},
+		SupplyPoolResident: {RelayAgents: 0, RelayObserved: false},
+	}}
+	if total, known := partial.relayTotal(); known {
+		t.Fatalf("partial relay observation produced total=%d as known; an unobserved default pool is UNKNOWN, not 0", total)
+	}
+	full := supplyWatermarkSample{Pools: map[string]supplyPoolSample{
+		SupplyPoolColab:      {RelayAgents: 3, RelayObserved: true},
+		SupplyPoolKaggle:     {RelayAgents: 3, RelayObserved: true},
+		SupplyPoolResident:   {RelayAgents: 1, RelayObserved: true},
+		SupplyPoolModelScope: {RelayAgents: 2, RelayObserved: true},
+	}}
+	if total, known := full.relayTotal(); !known || total != 9 {
+		t.Fatalf("complete observation total=%d known=%t, want 9/true", total, known)
+	}
+}
+
+func TestSupplyUnobservedPoolOpensAndClosesAlert(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, Options{Path: filepath.Join(t.TempDir(), "bridge.db"), NoRegister: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	base := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC).UnixMilli()
+	ports := map[string]string{SupplyPoolColab: "18881", SupplyPoolKaggle: "18882", SupplyPoolResident: "18883"}
+	groups := func(at int64, pools ...string) []RelayGroup {
+		out := make([]RelayGroup, 0, len(pools))
+		for _, pool := range pools {
+			name := pool + "-a"
+			meta := fmt.Sprintf(`{"port":%s,"enabled":true,"agents":3,"members":["%s","%s-1","%s-2"],"backends":["%s"]}`,
+				ports[pool], name, name, name, name)
+			out = append(out, RelayGroup{Name: ports[pool], Listen: "127.0.0.1:" + ports[pool],
+				Enabled: true, ControlState: "active", UpdatedAt: at, MetadataJSON: meta})
+		}
+		return out
+	}
+
+	// Cold start without prior relay evidence is UNKNOWN, not "pool is gone":
+	// no unobserved alert may open for a pool that was never observed.
+	if err := st.SyncRelayGroups(ctx, groups(base, SupplyPoolKaggle), true); err != nil {
+		t.Fatal(err)
+	}
+	if tr, err := st.RecordSupplyWatermark(ctx, SupplyWatermarkInput{ObservedAtMS: base + 1000}); err != nil {
+		t.Fatal(err)
+	} else if hasSupplyTransition(tr, SupplyRulePoolUnobserved, SupplyPoolColab, SupplyAlertOpen) {
+		t.Fatalf("never-observed pool must not open unobserved alert: %v", tr)
+	}
+
+	// Colab is observed, then its relay group disappears from the snapshot.
+	if err := st.SyncRelayGroups(ctx, groups(base+2000, SupplyPoolColab, SupplyPoolKaggle, SupplyPoolResident), true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RecordSupplyWatermark(ctx, SupplyWatermarkInput{ObservedAtMS: base + 2000}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SyncRelayGroups(ctx, groups(base+3000, SupplyPoolKaggle, SupplyPoolResident), true); err != nil {
+		t.Fatal(err)
+	}
+	tr, err := st.RecordSupplyWatermark(ctx, SupplyWatermarkInput{ObservedAtMS: base + 3000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasSupplyTransition(tr, SupplyRulePoolUnobserved, SupplyPoolColab, SupplyAlertOpen) {
+		t.Fatalf("vanished colab relay group must open unobserved alert: %v", tr)
+	}
+	sum, err := st.SupplySummary(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasOpenSupplyAlert(sum, "pool_relay_unobserved:colab") {
+		t.Fatalf("open alerts=%v, want pool_relay_unobserved:colab", sum.OpenAlerts)
+	}
+	if p := supplyPoolByName(sum, SupplyPoolColab); p == nil || p.RelayObserved {
+		t.Fatalf("vanished pool must stay unobserved: %+v", p)
+	}
+
+	// Recovery closes the alert.
+	if err := st.SyncRelayGroups(ctx, groups(base+4000, SupplyPoolColab, SupplyPoolKaggle, SupplyPoolResident), true); err != nil {
+		t.Fatal(err)
+	}
+	tr, err = st.RecordSupplyWatermark(ctx, SupplyWatermarkInput{ObservedAtMS: base + 4000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasSupplyTransition(tr, SupplyRulePoolUnobserved, SupplyPoolColab, SupplyAlertClosed) {
+		t.Fatalf("recovered colab relay group must close unobserved alert: %v", tr)
+	}
+}
+
+func TestSupplyTotalAlertDoesNotFireOnPartialRelayObservation(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, Options{Path: filepath.Join(t.TempDir(), "bridge.db"), NoRegister: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	base := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC).UnixMilli()
+	meta := `{"port":18881,"enabled":true,"agents":1,"members":["colab-a"],"backends":["colab-a"]}`
+	group := RelayGroup{Name: "18881", Listen: "127.0.0.1:18881", Enabled: true,
+		ControlState: "active", UpdatedAt: base, MetadataJSON: meta}
+	if err := st.SyncRelayGroups(ctx, []RelayGroup{group}, true); err != nil {
+		t.Fatal(err)
+	}
+	pol := DefaultSupplyPolicy()
+	pol.TotalAgentsLow = 100
+	pol.TotalAgentsForMS = 1
+	for _, at := range []int64{base + 1000, base + 2000} {
+		tr, err := st.RecordSupplyWatermark(ctx, SupplyWatermarkInput{ObservedAtMS: at, Policy: pol})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hasSupplyTransition(tr, SupplyRuleTotalAgentsLow, "total", SupplyAlertOpen) {
+			t.Fatalf("total alert fired from a partial observation (kaggle/resident unobserved): %v", tr)
+		}
 	}
 }
