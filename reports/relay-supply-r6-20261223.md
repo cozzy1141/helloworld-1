@@ -167,6 +167,9 @@ rc=0
 
 - Base：`origin/main` @ `493e724`。
 - 只推 `fix/relay-supply-r6-20261223`；未直推 main/beta，未删分支，未部署/重启。
+- 过程记录：首次 `git push` 误用了 clone 的 `origin`（`/work/bridge`），只在共享
+  checkout 新增同名本地分支 ref，未改其 HEAD/工作树；按“绝不删分支”未删除该 ref。
+  随后按 broker URL 推送，并用 `ls-remote` 自核。
 - 代码与本报告同一提交；最终 head 见 `lane_notify done` 的 commit 字段，推送后
   `git ls-remote --heads <broker> fix/relay-supply-r6-20261223` 自核。
 - 未使用 `--no-filter` / `--unshallow` / `--find-object`；未整读大文件或 reports。
