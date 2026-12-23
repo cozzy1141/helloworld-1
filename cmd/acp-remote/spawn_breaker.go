@@ -187,22 +187,46 @@ func markSpawnBreaker(target preflight.Target, errCode string, cause error) (spa
 
 // deterministicSpawnBreakerCode reports failures that are not transient
 // transport/capacity noise but a confirmed backend-local spawn defect
-// (checkout cannot become ready, adapter probe deterministically fails).
-// These entries short-circuit backend selection just like the artifact
-// breaker, instead of entering the transient backoff retry loop.
+// (checkout cannot become ready, adapter probe deterministically fails, the
+// codeg-mcp wrapper cannot be installed/verified). This is the single
+// classification point shared by selection filtering, failover expansion and
+// decision logging. These entries short-circuit backend selection just like
+// the artifact breaker, instead of entering the transient backoff retry loop.
 func deterministicSpawnBreakerCode(code string) bool {
 	switch strings.TrimSpace(code) {
-	case "checkout_not_ready", "agent_probe_failed":
+	case "checkout_not_ready", "agent_probe_failed", "mcp_tunnel_failed":
 		return true
 	}
 	return false
 }
 
+// handleMCPTunnelFailure is the single failure path for MCP tunnel prepare
+// (wrapper upload/install/verify, secret delivery). A wrapper that cannot be
+// installed or verified is a path defect of this candidate: open the short
+// spawn breaker, switch to the next candidate (reselecting from the full pool
+// when the current list is exhausted), and only end in queue exhaustion after
+// backoff. It must never terminate with a bare mcp_tunnel fatal while another
+// candidate could still carry the lane, and it must never silently continue
+// without lane_notify (the 5268 fail-open regression). Transient transport
+// errors keep the established transient retry path; an expired spawn budget
+// is classified as queue/budget, not as an MCP defect.
+func (r *acpRunner) handleMCPTunnelFailure(target preflight.Target, err error, targets []preflight.Target, i int) ([]preflight.Target, stepResult) {
+	terr := fmt.Errorf("mcp tunnel prepare failed: %w", err)
+	if cause := r.spawnBudgetCause(); cause != nil {
+		return targets, r.spawnBudgetExhaustedResult("spawn", target.Backend.Name, mcpTunnelStep.nextLabel, cause, "spawn_budget_exhausted")
+	}
+	if isTransientSpawnError(terr) {
+		return targets, r.handleStepError(target, terr, "mcp_tunnel_failed", i, len(targets), mcpTunnelStep)
+	}
+	return r.handleDeterministicSpawnFailure(target, terr, "mcp_tunnel_failed",
+		"spawn", "mcp_tunnel_backoff", "mcp_tunnel_failover", "MCP", mcpTunnelStep.nextLabel, targets, i)
+}
+
 func filterDeterministicSpawnBreakerTargets(targets []preflight.Target, now time.Time) (kept []preflight.Target, skipped []string) {
 	for _, t := range targets {
 		if e, ok := spawnBreakerOpen(t.Backend.Name, now); ok && deterministicSpawnBreakerCode(e.Code) {
-			skipped = append(skipped, fmt.Sprintf("spawn_breaker_open backend=%s until=%s failures=%d reason=%s",
-				t.Backend.Name, time.Unix(e.UntilUnix, 0).UTC().Format(time.RFC3339), e.Failures, e.Reason))
+			skipped = append(skipped, fmt.Sprintf("spawn_breaker_open backend=%s until=%s failures=%d code=%s reason=%s",
+				t.Backend.Name, time.Unix(e.UntilUnix, 0).UTC().Format(time.RFC3339), e.Failures, e.Code, e.Reason))
 			continue
 		}
 		kept = append(kept, t)
@@ -241,8 +265,8 @@ func clearSpawnBreaker(backend string) {
 func filterSpawnBreakerTargets(targets []preflight.Target, now time.Time) (kept []preflight.Target, skipped []string) {
 	for _, t := range targets {
 		if e, ok := spawnBreakerOpen(t.Backend.Name, now); ok {
-			skipped = append(skipped, fmt.Sprintf("spawn_breaker_open backend=%s until=%s failures=%d reason=%s",
-				t.Backend.Name, time.Unix(e.UntilUnix, 0).UTC().Format(time.RFC3339), e.Failures, e.Reason))
+			skipped = append(skipped, fmt.Sprintf("spawn_breaker_open backend=%s until=%s failures=%d code=%s reason=%s",
+				t.Backend.Name, time.Unix(e.UntilUnix, 0).UTC().Format(time.RFC3339), e.Failures, e.Code, e.Reason))
 			continue
 		}
 		kept = append(kept, t)
@@ -287,8 +311,8 @@ func (r *acpRunner) resolveSpawnAlternatives(tried []preflight.Target) []preflig
 			continue
 		}
 		if e, open := spawnBreakerOpen(name, now); open {
-			r.logf("SPAWN-BREAKER-SKIP trace=%s backend=%s until=%s failures=%d reason=%s",
-				r.cfg.trace, name, time.Unix(e.UntilUnix, 0).UTC().Format(time.RFC3339), e.Failures, e.Reason)
+			r.logf("SPAWN-BREAKER-SKIP trace=%s backend=%s until=%s failures=%d code=%s reason=%s",
+				r.cfg.trace, name, time.Unix(e.UntilUnix, 0).UTC().Format(time.RFC3339), e.Failures, e.Code, e.Reason)
 			continue
 		}
 		seen[name] = true
@@ -315,9 +339,9 @@ func (r *acpRunner) failoverDeterministicStep(target preflight.Target, err error
 	kept := append([]preflight.Target(nil), targets[:i+1]...)
 	for j := i + 1; j < len(targets); j++ {
 		if e, open := spawnBreakerOpen(targets[j].Backend.Name, now); open {
-			r.logf("SPAWN-BREAKER-SKIP trace=%s backend=%s until=%s failures=%d reason=%s",
+			r.logf("SPAWN-BREAKER-SKIP trace=%s backend=%s until=%s failures=%d code=%s reason=%s",
 				r.cfg.trace, targets[j].Backend.Name, time.Unix(e.UntilUnix, 0).UTC().Format(time.RFC3339),
-				e.Failures, e.Reason)
+				e.Failures, e.Code, e.Reason)
 			continue
 		}
 		kept = append(kept, targets[j])
