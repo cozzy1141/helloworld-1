@@ -3574,19 +3574,20 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 			if err != nil {
 				r.mcpWrapperEffective.Store("")
 				fmt.Fprintf(os.Stderr, "[acp-remote] MCP-TUNNEL-FAIL trace=%s %v\n", r.cfg.trace, err)
-				terr := fmt.Errorf("mcp tunnel prepare failed: %w", err)
-				if s := r.handleStepError(target, terr, "mcp_tunnel_failed", i, len(targets), mcpTunnelStep); s.action != stepNext {
-					if s.action == stepRetry {
-						if i == len(targets)-1 {
-							i = -1
-						} else {
-							i--
-						}
-						continue
-					}
-					return s.code, s.fatal
+				var s stepResult
+				targets, s = r.handleMCPTunnelFailure(target, err, targets, i)
+				if s.action == stepNext {
+					continue
 				}
-				continue
+				if s.action == stepRetry {
+					if i == len(targets)-1 {
+						i = -1
+					} else {
+						i--
+					}
+					continue
+				}
+				return s.code, s.fatal
 			}
 			r.mcpWrapperEffective.Store(eff)
 		}
