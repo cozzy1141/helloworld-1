@@ -122,7 +122,24 @@ conflict is preserved for a rebase lane.
 
 ## Branch deletion attempt
 
-PENDING: attempted after the fix branch is pushed and before the single beta push; result will be recorded here.
+Attempted with the supported path from the isolated checkout after pushing the
+fix branch (never forced):
+
+```
+bridge branch cleanup -dir . -source <branch> \
+  -merged-into refs/heads/fix/merge-bridge-next-0648-20261223 -json
+```
+
+| Source branch | merged | Result | Tip before/after |
+| --- | --- | --- | --- |
+| `fix/disk-retention-enable-r2-20261223` | true | `pending-delete-denied`, HTTP 403, branch remains (rc=4) | `4e5731de` / `4e5731de` |
+| `fix/dash-snapshots-applied-r2-20261223` | true | `pending-delete-denied`, HTTP 403, branch remains (rc=4) | `1847281a` / `1847281a` |
+
+Both attempts returned `denial_code=delete-denied` with
+`error: RPC failed; HTTP 403 ... send-pack: unexpected disconnect ...
+Everything up-to-date`. The capability cannot delete refs. Branches are kept;
+markers `BRANCH-DELETE-PENDING refs/heads/<branch> code=delete-denied` are
+handed off to control-plane cleanup.
 
 ## Beta push
 
