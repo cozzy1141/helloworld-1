@@ -41,15 +41,20 @@ func normalizeSchedKey(k string) string {
 //	bridge sched colab             Colab 租约/准入/冷却（调度模块视图）
 //	bridge sched why <key>         解释“这条会话会怎么放”（dry-run，不写租约）
 //	bridge sched replay            回放 DYN-ROUTE 决策行并对账分数
+//	bridge sched ibx-shadow       InstaBox 影子登记/计量/退出判定（applied=false）
 //	bridge sched drain <backend>   排空：停止接新会话（-for 30m -reason ...）
 //	bridge sched resume <backend>  取消排空
 func cmdSched(args []string) {
-	const usage = "用法: bridge sched status|policy|leases|affinity|colab|why <key>|clear <key>|forget <key>|gc|replay [-file PATH]|drain <backend>|resume <backend>|reap [-dry-run] [-min-age 300s] [-scope wrapper|tree] [-watch] [-config PATH]|close-zombies [-apply] [-stalled-min-age 6h] [-sample-window 30s]"
+	const usage = "用法: bridge sched status|policy|leases|affinity|colab|why <key>|clear <key>|forget <key>|gc|replay [-file PATH]|ibx-shadow register|record|status|exit|drain <backend>|resume <backend>|reap [-dry-run] [-min-age 300s] [-scope wrapper|tree] [-watch] [-config PATH]|close-zombies [-apply] [-stalled-min-age 6h] [-sample-window 30s]"
 	if len(args) == 0 {
 		fmt.Fprintln(os.Stderr, usage)
 		os.Exit(2)
 	}
 	sub := args[0]
+	if sub == "ibx-shadow" {
+		cmdSchedIBXShadow(args[1:])
+		return
+	}
 	if sub == "replay" {
 		cmdSchedReplay(args[1:])
 		return
