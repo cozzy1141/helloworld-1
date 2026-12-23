@@ -18,7 +18,7 @@ retention 平行的实现，而是把仓内已验证的归档、备份、水位�
 | session-git | `keep_per_session=8`、`history_max_bytes=67108864`（64MiB，0 关闭字节上限）、`settled_after_hours=24`、`latest_max_age_hours=72`、`integration_refs` 含 origin/main、origin/beta 等 | 每会话按时间从新到旧连续保留：最多 8 份且总表观字节不超过 `history_max_bytes`（最新一份永不因超限删除）；仅当快照已结算、工作树干净、仓库/head 存在且分支可验证已合入 integration ref 或已推到远端时才可回收；任一不确定项保留 |
 | lane-inbox | `root=~/.local/state/bridge/lane-inbox`、`settled_after_hours=72`（默认 >3 天可配，2026-12-22 事故证据阈值带注释）、`alert_lanes=[disk-watermark-alerts]` | 复用 `deploy/lane_inbox.py` 的 `list_lanes/load_lane/classify/validate_done_fields`；只删尾部为合法 `done` 且全目录事件 >3 天的已结算 lane 目录；未结算（start/blocked/milestone）、gap/重复/畸形、近期、告警 lane 恒 `skip`；文件系统目录与 DB `lane_inbox` 表都覆盖 |
 | bridge-db | `path=~/.local/state/bridge/bridge.db`、`bridge_bin_env=BRIDGE_BIN`、`lane_events{max_age_days=30,max_rows=200000}`、`lane_inbox{max_age_days=30,max_rows=200000}`、`wal_checkpoint_mode=TRUNCATE` | 不在 Python 内直接删库：复用 `bridge db prune-lane-events` / `prune-lane-inbox`（age first + newest-row cap 双限，仅显式维护路径删除、dry-run 走 `OpenSnapshotReadOnly`：复制 DB/WAL/SHM 到私有临时目录并以 `mode=ro` 回放 WAL 的一致快照，源树只读不写，避免 `immutable=1` 忽略 WAL 导致清单小于 apply 范围）与 `bridge db checkpoint-wal`（dry-run 仅 `stat -wal` 零打开，apply 后返回 `wal_bytes_after`；`-wal-mode` 非法值即使 DB 缺失也 fail-closed rc≠0）；候选字节为 ESTIMATE，受单轮 cap 截断 |
-| 安全轨 | 默认 dry-run；`escape_env=BRIDGE_DISK_RETENTION_DISABLED`；`max_reclaim_bytes_per_round=2GiB`；flock 锁 | 逃生开关命中时输出 `event=escape` + `summary.escape=on/halted=true`，零写入；锁被占输出 `summary.skipped=lock-held` 并零写入返回 0 |
+| 安全轨 | 默认 dry-run；`escape_env=BRIDGE_DISK_RETENTION_DISABLED` 或 marker 文件 `~/.local/state/bridge/disk-retention.disabled`（`--disabled-file`/`BRIDGE_DISK_RETENTION_DISABLED_FILE` 可覆盖）；`max_reclaim_bytes_per_round=2GiB`；flock 锁 | 逃生开关命中时输出 `event=escape` + `summary.escape=on/halted=true`，零写入；锁被占输出 `summary.skipped=lock-held` 并零写入返回 0 |
 | 水位告警 | `alerts.enabled=true`、`tiers=[critical]`、`cooldown_seconds=3600`、`lane_inbox_root=~/.local/state/bridge/lane-inbox`、`lane_id=disk-watermark-alerts` | 复用 `deploy/disk-watermark-governor.py:write_lane_alert` 的 v1 lane-inbox 格式（不写第二套）；critical 时写 `kind=blocked`、`marker=DISK-WATERMARK-CRITICAL-ALERT`、`source=disk-retention` 事件，冷却期内不重复写；写失败只在 summary 记 `alert_error`，不影响保留动作 |
 | apply 门 | `apply_gate.enabled=true`、`ack=keeper-reviewed-dryrun`、`ack_env=BRIDGE_DISK_RETENTION_APPLY_ACK` | `--apply` 必须同时给 `--apply-ack keeper-reviewed-dryrun` 或该 env；缺失/不匹配时 `event=apply_gate state=blocked`、summary `mode=dry-run/apply_gate=blocked/reclaimed_bytes=0`、rc=2，且在创建锁之前返回、不写 heartbeat/state/lock，保证全零写入；部署脚本默认取 policy ack，显式置空 env 才只装 dry-run 预览 |
 | 保护名单 | `protection.codeg_data_paths`（`~/.local/.codeg`、`~/.codeg`、`~/.config/codeg`、`~/.local/state/codeg`）+ `protection.rollback_images`（线上 + 最新 2 回滚，由 `deploy/image-retention.py` 负责） | 任何命中的候选强制转 `skip`（`protected-path:*`）并计入 `limit_hits.protected_paths`；回滚镜像语义不在本工具内重写 |
@@ -120,7 +120,10 @@ python3 deploy/disk-retention.py --root /tmp/tree --config deploy/disk-retention
   `--heartbeat ... --apply --apply-ack keeper-reviewed-dryrun`，注释行保留 dry-run 预览；
   配 `bridge-disk-retention.timer`（每 15 分钟）。`install.sh --enable --systemd-dir DIR`
   默认渲染 dry-run 预览行（`--apply` 行保持注释），只有显式 `--apply --apply-ack <policy ack>`
-  才渲染活跃 apply 行。
+  才渲染活跃 apply 行。管理真实 user 目录（`${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user`）时
+  安装器还会 `daemon-reload` 并 `enable --now` timer；自定义目录默认只写 units，
+  `--activate` 强制激活、`--no-activate` 跳过。`--check --apply` 在真实目录（或
+  `--require-active-timer`）会验证 timer 已 enabled 且 active，未激活即失败。
 - cron：`deploy/cron/bridge-disk-retention.cron`（`/etc/cron.d` 形式）活跃行为 apply（带
   ack 门 + per-run heartbeat），注释行保留 dry-run 预览；`install.sh --enable` 默认切换为
   dry-run 行。cron 与 systemd 二选一，不要同时安装。
@@ -132,7 +135,8 @@ python3 deploy/disk-retention.py --root /tmp/tree --config deploy/disk-retention
   校验，看到活跃 apply 行即 `unsafe`），要求受管文件与期望内容逐字节一致，并在临时缺失根上
   用 `--disk-free-bytes 0` 实跑一轮 dry-run smoke 校验 `mode=dry-run/tier=critical/rc=0`、
   metadata 字段，以及水位告警确实写成 `alert_triggered=true/alert_written=true`（告警写隔离
-  的临时 lane-inbox，不碰生产）。
+  的临时 lane-inbox，不碰生产）。`--check --apply` 本身就要求新鲜 heartbeat（无需再显式
+  `--require-fresh`）；systemd 行的 `%h` heartbeat 路径会按 `$HOME` 展开后校验。
 - **生产 apply/enable 包装**：`deploy/retention-apply-prod.py` 默认 dry-run，`--apply`
   必须带 `--apply-ack <policy ack>`（缺/错 ack 或与 `--image-inventory` 同用均 rc=2 零写入）；
   `BRIDGE_RETENTION_APPLY_DISABLED=1`（及底层各 escape env）为全停零写逃生（rc=0，不建锁/
@@ -158,14 +162,16 @@ python3 deploy/disk-retention.py --root /tmp/tree --config deploy/disk-retention
   `apply_gate.ack`：shell env `BRIDGE_DISK_RETENTION_APPLY_ACK` 优先于 control.env 同名键，
   未设时默认用 policy ack 安装单条 `--apply --apply-ack ...` 调度（并记录 ack 来源）；只有
   显式设置 `BRIDGE_DISK_RETENTION_APPLY_ACK=` 空值才只安装 dry-run 预览。安装后的 `--check`
-  失败会**中止部署**（不再只告警）；heartbeat 已存在时追加 `--require-fresh`。collect-dash
+  失败会**中止部署**（不再只告警）；apply 模式总是追加 `--require-fresh`（不再只在
+  heartbeat 已存在时追加），因此“装好但从未真跑”不会通过部署。collect-dash
   cron 同理已由 `deploy/collect-dash-cron/install.sh` 与两个部署脚本固化，两个安装器都只原子
   覆盖各自受管目标，不叠加调度行。
 - **运行证据/新鲜度**：每次运行（含 dry-run）都把
   `mode/tier/watermark/reclaimed_bytes/alert_written` 原子写入
   `~/.local/state/bridge/disk-retention-heartbeat.json`；被 apply gate 拒绝的调用不写。
   `--check --require-fresh`（`--max-heartbeat-age-minutes`，默认 45）在 heartbeat 缺失
-  （从未真跑）或过旧（已停跑）时 rc=1；与 `--apply` 同用时还要求最新 heartbeat 的
+  （从未真跑）或过旧（已停跑）时 rc=1；`--check --apply` 隐含同样的 freshness 要求；
+  与 `--apply` 同用时还要求最新 heartbeat 的
   schema=v1、`mode=apply`、`apply_gate=passed`，新鲜 dry-run/blocked heartbeat 会被
   拒绝（rc=1，`heartbeat not apply`），避免"调度是 apply 但实际只跑过 dry-run"被误判；
   `--status` 打印 heartbeat 年龄与日志尾部。
@@ -193,8 +199,8 @@ python3 deploy/disk-retention.py --root /tmp/tree --config deploy/disk-retention
    `--apply`。
 3. **安装新接线（默认 dry-run 预览）**：
    `sudo bash deploy/disk-retention-cron/install.sh --enable`（cron）或加
-   `--systemd-dir ~/.config/systemd/user`（systemd，二选一），配合
-   `systemctl --user daemon-reload && systemctl --user enable --now bridge-disk-retention.timer`；
+   `--systemd-dir ~/.config/systemd/user`（systemd，二选一；真实 user 目录会自动
+   `daemon-reload` + `enable --now` timer，自定义目录加 `--activate`）；
    手动/部署跑一轮确认输出 JSON lines，检查 `summary.tier`、候选/跳过原因与
    `reclaimed_bytes`（此时树零变更）。部署脚本默认直接安装 apply 接线（policy ack）；若需
    先看 dry-run，显式 `BRIDGE_DISK_RETENTION_APPLY_ACK=`。
@@ -203,9 +209,10 @@ python3 deploy/disk-retention.py --root /tmp/tree --config deploy/disk-retention
    `sudo bash deploy/disk-retention-cron/install.sh --enable --apply --apply-ack keeper-reviewed-dryrun`
    （或部署时设 `BRIDGE_DISK_RETENTION_APPLY_ACK=keeper-reviewed-dryrun`，或不设由部署脚本
    采用 policy ack；systemd 用户单元用 `--systemd-dir` 加同样参数）。随后
-   `sudo bash deploy/disk-retention-cron/install.sh --check --apply --apply-ack keeper-reviewed-dryrun --require-fresh`
-   在首轮 apply heartbeat 落盘后应 rc=0（刚装好尚未跑到首轮时只做不带 `--require-fresh`
-   的结构+smoke 检查；严格检查会因缺 apply heartbeat 如实失败）。
+   `sudo bash deploy/disk-retention-cron/install.sh --check --apply --apply-ack keeper-reviewed-dryrun`
+   在首轮 apply heartbeat 落盘后应 rc=0（`--check --apply` 已隐含 freshness；刚装好尚未
+   跑到首轮时它会因缺 apply heartbeat 如实失败，用 `--status` 看结构/缺证据，等首轮 tick
+   后再判 OK，不要伪造 heartbeat）。
 5. **≤24h 出口与回滚**：首轮 apply 后 ≤24h 内核对 `summary.reclaimed_bytes` / `actions` 与
    日志无 `apply-failed`/错误/不一致，并跑第二轮验证接近幂等（无新候选时
    `reclaimed_bytes=0`）；出现任何异常立即设 `BRIDGE_DISK_RETENTION_DISABLED=1`（或

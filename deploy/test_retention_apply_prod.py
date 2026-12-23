@@ -493,11 +493,22 @@ else:
         self.assertIn("--apply", lines[0])
         self.assertIn("--apply-ack %s" % ACK, lines[0])
         self.assertIn("--heartbeat", lines[0])
-        chk = subprocess.run(
-            ["bash", str(INSTALLER), "--check", "--apply", "--apply-ack", ACK,
-             "--cron-file", str(cron_apply), "--log", str(log),
-             "--no-smoke"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+        heartbeat = self.tmp / "apply-heartbeat.json"
+        check_apply = [
+            "bash", str(INSTALLER), "--check", "--apply", "--apply-ack", ACK,
+            "--cron-file", str(cron_apply), "--log", str(log),
+            "--heartbeat", str(heartbeat), "--no-smoke"]
+        # --check --apply implicitly requires a real apply heartbeat now.
+        chk = subprocess.run(check_apply, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, check=False)
+        self.assertEqual(chk.returncode, 1, chk.stdout + chk.stderr)
+        self.assertIn("heartbeat missing", chk.stderr)
+        heartbeat.write_text(json.dumps({
+            "schema": "bridge-disk-retention-heartbeat/v1",
+            "ts": int(time.time()), "mode": "apply",
+            "apply_gate": "passed"}), encoding="utf-8")
+        chk = subprocess.run(check_apply, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, check=False)
         self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
         doc = json.loads(apply_ev.read_text(encoding="utf-8"))
         self.assertEqual(doc["schedule"]["rc"], 0)
