@@ -48,7 +48,23 @@ func DashDBReadCutoverStatus(explicit bool, now time.Time) (bool, string) {
 
 func (c *Collector) dashDBReadCutoverEnabled() bool {
 	enabled, _ := DashDBReadCutoverStatus(c.cfg.DashDBReadEnable, DashDBReadNow())
-	return enabled
+	if !enabled {
+		return false
+	}
+	// The read switch is not the flag alone: it requires the persisted
+	// applied marker that Refresh only writes after the diff/timer evidence
+	// gate passed. This keeps the first cutover decision non-circular (the
+	// shadow compare runs against the real legacy overview) and makes the
+	// marker the authority a rollback can clear.
+	path := c.dbReadMarkerPath()
+	if path == "" {
+		return false
+	}
+	marker, err := readDBReadAppliedMarker(path)
+	if err != nil || !marker.Applied {
+		return false
+	}
+	return true
 }
 
 func isDashDBReadDomain(domain string) bool {

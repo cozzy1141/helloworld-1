@@ -50,7 +50,7 @@ dash_cutover_start() {
     prev="$arg"
   done
   HOME="$home" BRIDGE_STATE_DIR="$work/state" BRIDGE_DASH_DB_READ_ENABLE="${BRIDGE_DASH_DB_READ_ENABLE:-1}" \
-    "$bin" dash -listen "127.0.0.1:$port" -interval 1 -history 5 -procs 0 \
+    "$bin" dash -listen "127.0.0.1:$port" -interval "${DASH_CUTOVER_INTERVAL:-1}" -history 5 -procs 0 \
     -config "$fixture/backends.json" -leases "$fixture/leases.json" \
     -colab-lease "$fixture/colab-lease.json" -kaggle-lease "$fixture/kaggle-lease.json" \
     -modelscope-lease "$fixture/modelscope-lease.json" -modelscope-ai-lease "$fixture/modelscope-ai-lease.json" \
