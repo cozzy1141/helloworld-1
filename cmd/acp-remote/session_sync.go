@@ -178,6 +178,10 @@ func (r *acpRunner) startSessionSync(sid string) *sessionSyncer {
 			MaxBytes: maxTool, MaxBytesSource: maxSource, ReviewAtBytes: int64(maxTool),
 			BreakerBytes: breaker, BreakerSource: breakerSource,
 			ArtifactDir: filepath.Join(filepath.Dir(local), "artifacts"),
+			// 工具结果已在 acp-remote pump 出口做过结构化 cap（16KiB/8KiB/
+			// read 64KiB），信封带自己的 artifact。这里把信封标记成 marker，
+			// 避免转录持久化面对同一条结果再做一次不一致的 8KiB 截断。
+			MarkerTokens: []string{"-DONE", "MARKER", "SMOKE", "bridge truncated"},
 		}
 	}
 	s := &sessionSyncer{
