@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/stickland1101/bridge/internal/auth"
+	"github.com/stickland1101/bridge/internal/relayzstd"
 	"github.com/stickland1101/bridge/internal/tunnel"
 )
 
@@ -81,8 +83,11 @@ func dial(ctx context.Context, registerURL, name, token, lease string, id Identi
 	}
 	msg, _ := json.Marshal(registerMsg{
 		Name: name, TS: ts, Nonce: nonce,
-		Sig:      auth.Sign(token, ts, nonce, "REGISTER", name, "", ""),
-		Mux:      2,
+		Sig: auth.Sign(token, ts, nonce, "REGISTER", name, "", ""),
+		Mux: 2,
+		// 声明流级 zstd 能力；旧 relay 忽略该字段，旧执行端不发。
+		// relay 只有显式 on 才会在 ack 里回 zstd=1，届时才装 codec。
+		Zstd:     relayzstd.Version,
 		Lease:    lease,
 		RunID:    id.RunID,
 		IDKey:    id.IDKey,
@@ -126,10 +131,18 @@ func dial(ctx context.Context, registerURL, name, token, lease string, id Identi
 
 	opt.V2 = false
 	noop := false
+	codecStats := relayzstd.NewStats()
 	for _, f := range strings.Fields(ack) {
 		switch {
 		case f == "mux=2":
 			opt.V2 = true
+		case f == "zstd=1":
+			// 只在 relay 明确确认后包装 Accept 流。未确认（旧 relay / flag
+			// off / shadow）时保持零行为变化。
+			cfg := codecConfig(Config{})
+			opt.AcceptWrapper = func(c net.Conn) net.Conn {
+				return relayzstd.NewConn(c, cfg, codecStats)
+			}
 		case f == "noop=1" || f == "dedupe=1":
 			noop = true
 		}

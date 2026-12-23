@@ -49,11 +49,16 @@ const (
 )
 
 // defaultKeepPatterns are short branch names/globs that must never be deleted.
-// backup/live cover both the slash namespace and dash-prefixed history.
+// crawl is the OKX integration namespace; backup/live cover both the slash
+// namespace and dash-prefixed history.
 var defaultKeepPatterns = []string{
 	"main",
 	"master",
 	"beta",
+	"crawl",
+	"crawl/*",
+	"crawl-*",
+	"crawl_*",
 	"backup",
 	"backup/*",
 	"backup-*",
@@ -416,6 +421,14 @@ func ValidBranchName(b string) bool {
 		}
 	}
 	return true
+}
+
+// IsProtectedBranch reports whether branch is in the cleanup keep set
+// (main/master/beta/backup*/live* plus extra patterns). It is exported for
+// read-only inventory callers; a real deletion still re-checks the same
+// predicate before touching a ref.
+func IsProtectedBranch(branch string, extra []string) bool {
+	return protectedBranch(branch, "refs/heads/"+branch, extra)
 }
 
 func protectedBranch(branch, fullRef string, extra []string) bool {

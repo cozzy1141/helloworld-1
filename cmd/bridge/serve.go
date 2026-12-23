@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/stickland1101/bridge/internal/auth"
+	"github.com/stickland1101/bridge/internal/config"
 	"github.com/stickland1101/bridge/internal/credgate"
 	"github.com/stickland1101/bridge/internal/credtools"
 	"github.com/stickland1101/bridge/internal/logx"
@@ -27,6 +28,29 @@ import (
 	"github.com/stickland1101/bridge/internal/server"
 	"github.com/stickland1101/bridge/internal/tunnel"
 )
+
+// appendUniqueEnv 去重并丢弃空项。BRIDGE_WORKSPACE_PUSH_MODE 由这里无条件
+// 追加：它是非密钥运维开关，必须到达实际执行进程，不能依赖运维是否记得写进
+// BRIDGE_ENV_PASSTHROUGH（2026-12-23 前的教训：flag 在启动进程里 unset）。
+func appendUniqueEnv(list []string, names ...string) []string {
+	seen := make(map[string]bool, len(list)+len(names))
+	out := make([]string, 0, len(list)+len(names))
+	add := func(v string) {
+		v = strings.TrimSpace(v)
+		if v == "" || seen[v] {
+			return
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	for _, v := range list {
+		add(v)
+	}
+	for _, v := range names {
+		add(v)
+	}
+	return out
+}
 
 // cmdServe 只做一件事：以反向模式主动外连 relay，把本地 handler 跑在反向隧道上。
 //
@@ -162,7 +186,7 @@ func cmdServe(args []string) {
 		AllowSession:       *session,
 		ReadOnly:           *readOnly,
 		ChildHome:          *childHome,
-		EnvPassthrough:     splitComma(*envPass),
+		EnvPassthrough:     appendUniqueEnv(splitComma(*envPass), config.EnvWorkspacePushMode),
 		SessionDetachGrace: *sessionGrace,
 		SessionSuspendTTL:  *sessionSuspendTTL,
 		SessionReplayBytes: *replayBytes,

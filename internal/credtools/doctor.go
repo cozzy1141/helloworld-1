@@ -494,8 +494,20 @@ func Doctor(opts DoctorOptions) DoctorReport {
 	return rep
 }
 
-// brokerRemoteRewriteOK reports whether effective global gitconfig rewrites
-// https://github.com/ to the broker git relay for BRIDGE_CRED_URL.
+// directHostHelper is the host-scoped git credential helper value the
+// direct-fetch installer writes for github.com. The --direct argument forces
+// the exchange even when BRIDGE_CRED_DIRECT_FETCH is not exported.
+const directHostHelper = "!" + HelperName + " --direct"
+
+// brokerRemoteRewriteOK grades the git remote rewrite contract for
+// BRIDGE_CRED_URL. There are two healthy forms:
+//   - legacy: url.<broker>.insteadOf rewrites GitHub fetch+push to the broker;
+//   - direct-fetch: fetch stays on github.com (host helper --direct) while
+//     push is rewritten via url.<broker>.pushInsteadOf.
+//
+// The legacy form stays healthy (it still works) but carries a migration hint.
+// A partially migrated direct form is not healthy: fetch or push would fall
+// through to github.com without the matching helper/rewrite.
 func brokerRemoteRewriteOK(opts DoctorOptions) (bool, string) {
 	brokerURL := EffectiveBrokerURL(opts.getenv(EnvCredURL))
 	prefix, ok := BrokerRemotePrefix(brokerURL)
@@ -506,6 +518,21 @@ func brokerRemoteRewriteOK(opts DoctorOptions) (bool, string) {
 	if err != nil {
 		return false, "git config unreadable: " + RedactKeyish(err.Error())
 	}
+	directFlag := DirectFetchEnabled(opts.getenv)
+	hostHelpers, err := gitConfigValue(opts, "credential.https://github.com.helper")
+	if err != nil {
+		return false, "git config unreadable: " + RedactKeyish(err.Error())
+	}
+	directHelper := false
+	for _, v := range hostHelpers {
+		if strings.TrimSpace(v) == directHostHelper {
+			directHelper = true
+		}
+	}
+	if directFlag || directHelper {
+		return directRemoteRewriteOK(opts, prefix, vals, directFlag)
+	}
+
 	sawTarget := false
 	for _, v := range vals {
 		switch strings.TrimSpace(v) {
@@ -517,12 +544,76 @@ func brokerRemoteRewriteOK(opts DoctorOptions) (bool, string) {
 		}
 	}
 	if sawTarget {
-		return true, "url.<broker>" + BrokerGitEntryPath + "insteadOf -> https://github.com/ present"
+		return true, "url.<broker>" + BrokerGitEntryPath + "insteadOf -> https://github.com/ present (legacy broker fetch; migration: set " + EnvDirectFetch + "=on and run: bridge cred install)"
 	}
 	if len(vals) > 0 {
 		return false, "broker git remote rewrite wrong target (want url.<broker>" + BrokerGitEntryPath + "insteadOf=https://github.com/; run: bridge cred refresh-lane)"
 	}
 	return false, "broker git remote rewrite missing (want url.<broker>" + BrokerGitEntryPath + "insteadOf=https://github.com/; run: bridge cred refresh-lane)"
+}
+
+// directRemoteRewriteOK grades the direct-fetch form: push via the broker
+// pushInsteadOf, fetch direct to github.com through the --direct host helper,
+// and no leftover broker fetch insteadOf. A lane that still carries only the
+// legacy rewrite is healthy with a migration hint rather than FAIL.
+func directRemoteRewriteOK(opts DoctorOptions, prefix string, insteadVals []string, directFlag bool) (bool, string) {
+	pushVals, err := gitConfigValue(opts, "url."+prefix+".pushInsteadOf")
+	if err != nil {
+		return false, "git config unreadable: " + RedactKeyish(err.Error())
+	}
+	hostHelpers, err := gitConfigValue(opts, "credential.https://github.com.helper")
+	if err != nil {
+		return false, "git config unreadable: " + RedactKeyish(err.Error())
+	}
+	useHTTPPath, err := gitConfigValue(opts, "credential.https://github.com.useHttpPath")
+	if err != nil {
+		return false, "git config unreadable: " + RedactKeyish(err.Error())
+	}
+
+	pushURL, pushSSH := false, false
+	for _, v := range pushVals {
+		switch strings.TrimSpace(v) {
+		case gitHubURLPrefix:
+			pushURL = true
+		case gitHubSSHPrefix:
+			pushSSH = true
+		}
+	}
+	directHelper := len(hostHelpers) == 1 && strings.TrimSpace(hostHelpers[0]) == directHostHelper
+	legacyFetch := false
+	for _, v := range insteadVals {
+		if strings.TrimSpace(v) == gitHubURLPrefix {
+			legacyFetch = true
+		}
+	}
+
+	if legacyFetch && !pushURL && !directHelper {
+		hint := "migration: " + EnvDirectFetch + "=on + bridge cred install"
+		if directFlag {
+			hint = EnvDirectFetch + " is on but gitconfig is legacy; run: bridge cred install"
+		}
+		return true, "legacy broker insteadOf fetch rewrite present; " + hint
+	}
+	if !pushURL {
+		return false, "direct-fetch pushInsteadOf missing https://github.com/ (run: bridge cred install)"
+	}
+	if !pushSSH {
+		return false, "direct-fetch pushInsteadOf missing git@github.com: (run: bridge cred install)"
+	}
+	if !directHelper {
+		return false, "direct-fetch GitHub helper missing (want credential.https://github.com.helper=" + directHostHelper + "; run: bridge cred install)"
+	}
+	if len(useHTTPPath) != 1 || !strings.EqualFold(strings.TrimSpace(useHTTPPath[0]), "true") {
+		return false, "direct-fetch credential.https://github.com.useHttpPath missing/not true (run: bridge cred install)"
+	}
+	if legacyFetch {
+		return false, "direct-fetch gitconfig still rewrites fetch to the broker via insteadOf (run: bridge cred install)"
+	}
+	detail := "direct-fetch rewrite present: pushInsteadOf -> broker, fetch -> https://github.com/, helper --direct"
+	if !directFlag {
+		detail += "; hint: " + EnvDirectFetch + " is off (direct helper is active; set it or roll back with bridge cred install)"
+	}
+	return true, detail
 }
 
 func staticVarDetail(vars []string) string {

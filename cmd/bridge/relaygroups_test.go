@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/stickland1101/bridge/internal/relay"
 )
 
 // TestPureJSONLifecycleLogfRealRegisterLine 是复验 3723 Item 5 的回归单测：
@@ -64,5 +66,29 @@ func TestPureJSONLifecycleLogfRealRegisterLine(t *testing.T) {
 	f(tricky)
 	if buf.String() != tricky+"\n" {
 		t.Fatalf("含 %% 的行应原样输出，得到 %q", buf.String())
+	}
+}
+
+// TestWireStatusConversionJSONIdentity 锁住 relay -> relayctl -> bridgedb
+// metadata 的逐字段映射：两边 JSON tag 相同，全字段填值后序列化必须一致。
+func TestWireStatusConversionJSONIdentity(t *testing.T) {
+	in := relay.WireStats{
+		Mode: "on", ControlIn: 1, ControlOut: 2, TunnelIn: 3, TunnelOut: 4,
+		PayloadIn: 5, PayloadOut: 6, FramesIn: 7, FramesOut: 8,
+		ZstdFramesIn: 9, ZstdFramesOut: 10, RawFramesIn: 11, RawFramesOut: 12,
+		FallbacksIn: 13, FallbacksOut: 14, DecodeErrors: 15, Truncated: 16,
+		ShadowCompressedIn: 17, ShadowCompressedOut: 18,
+		SkippedAlreadyCompressed: 19, ZstdStreams: 20,
+	}
+	want, err := json.Marshal(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := json.Marshal(wireStatus(in))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(want) {
+		t.Fatalf("wire mapping mismatch: got %s want %s", got, want)
 	}
 }

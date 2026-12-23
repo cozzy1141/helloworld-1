@@ -67,6 +67,7 @@ const (
 	EnvPreflightBins       = "BRIDGE_PREFLIGHT_BINS"
 	EnvChildHome           = "BRIDGE_CHILD_HOME"
 	EnvEnvPassthrough      = "BRIDGE_ENV_PASSTHROUGH"
+	EnvWorkspacePushMode   = "BRIDGE_WORKSPACE_PUSH_MODE"
 	EnvRemoteAgentDir      = "BRIDGE_REMOTE_AGENT_DIR"
 	EnvRemoteSessionDir    = "BRIDGE_REMOTE_SESSION_DIR"
 	EnvLeaseExpiresAt      = "BRIDGE_LEASE_EXPIRES_AT"

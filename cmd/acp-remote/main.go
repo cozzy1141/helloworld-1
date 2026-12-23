@@ -1770,6 +1770,9 @@ type acpConfig struct {
 	policy    sched.Policy
 	estMB     int64
 	lane      string
+	// pushMode 是启动时校验过的 BRIDGE_WORKSPACE_PUSH_MODE（on|shadow|off）。
+	// 空值只出现在单测/嵌入式 runner，由 workspacePushMode() 按默认 on 解析。
+	pushMode workspacePushMode
 }
 
 // loadAcpConfig 加载路由并派生本地/远端工作目录、路径映射与 trace。
@@ -2798,6 +2801,14 @@ func runAcp(f *acpFlags) (code int, fatalMsg string) {
 		recordEarlySpawnFailure(f, cfg, "capability_only_invalid", 1, err)
 		return 1, err.Error()
 	}
+	// 工作区推送模式在 0600 env 文件解析之后再校验：on|shadow|off，非法值
+	// 点名变量和值直接拒绝启动，绝不静默回落到 on。
+	if mode, merr := parseWorkspacePushMode(f.lookupEnv(envWorkspacePushMode)); merr != nil {
+		recordEarlySpawnFailure(f, cfg, "workspace_push_mode_invalid", 1, merr)
+		return 1, merr.Error()
+	} else {
+		cfg.pushMode = mode
+	}
 	// A-v1 启动时 dispatch 检查（preflight 之前）：只有显式
 	// BRIDGE_DISPATCH_ID 才能查——首个 prompt 到达前不知道 external_id
 	// 与 prompt 文本，完整的 claim 检查在首个 prompt 处做
@@ -3169,9 +3180,10 @@ var mcpTunnelStep = stepSpec{
 // of consuming the caller's total spawn budget. These are time budgets only,
 // never capacity/slot caps.
 const (
-	spawnPrepStepTimeout  = 30 * time.Second // artifact/config/sync/cred/env prep
-	spawnProbeStepTimeout = 12 * time.Second // adapter functional probe
-	spawnMCPTunnelTimeout = 15 * time.Second // wrapper upload/install/verify
+	spawnPrepStepTimeout     = 30 * time.Second  // artifact/config/sync/cred/env prep
+	spawnProbeStepTimeout    = 12 * time.Second  // adapter functional probe
+	spawnMCPTunnelTimeout    = 15 * time.Second  // wrapper upload/install/verify
+	spawnCheckoutStepTimeout = 150 * time.Second // checkout probe + partial clone repair
 )
 
 // handleStepError 是 artifacts/push/buildArgv 三步共用的失败处置：
@@ -3605,7 +3617,7 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		// 目录是可用 checkout。空仓/缺 origin/HEAD 无效/origin 不可达时不
 		// 绑定，先重推一次修复；仍坏就隔离该租约并换下一个。推送失败仍走
 		// 上面的 handleStepError，绑定被阻断。
-		stepCtx, stepCancel = context.WithTimeout(ctx, spawnPrepStepTimeout)
+		stepCtx, stepCancel = context.WithTimeout(ctx, spawnCheckoutStepTimeout)
 		err = r.ensureCheckoutReadyFor(stepCtx, c, b.Name, targetInstanceID(target), r.cfg.remoteCwd)
 		stepCancel()
 		if err != nil {
@@ -3910,6 +3922,17 @@ func (r *acpRunner) maybePushWorkspace(ctx context.Context, c workspaceSyncClien
 		r.logWorkspaceSyncSkip("pre-sync", reason, src, "")
 		return nil
 	}
+	mode, merr := r.workspacePushMode()
+	if merr != nil {
+		r.decisionf("sync", "fail", "workspace_push_mode_invalid", "stage=mode local=%s remote=%s err=%v",
+			src.Local, src.Remote, merr)
+		return merr
+	}
+	if mode == workspacePushModeOff {
+		// off 是移除链终点形态：不再探测/比较/打包，只留一行事件。
+		r.logWorkspacePushModeEvent(mode, "pre-sync", src.Local, src.Remote, "")
+		return nil
+	}
 	pushWorkspace := syncOn(r.f.syncMode, "push")
 	manifestMode := r.f.syncMode == syncModePushIfManifestMismatch
 	var local *archive.WorkspaceManifest
@@ -3946,7 +3969,7 @@ func (r *acpRunner) maybePushWorkspace(ctx context.Context, c workspaceSyncClien
 	if !pushWorkspace {
 		return nil
 	}
-	err := r.pushWorkspaceNowFrom(ctx, c, src.Local, src.Remote, local)
+	err := r.pushWorkspaceNowFromTrigger(ctx, c, src.Local, src.Remote, local, "pre-sync")
 	if err != nil {
 		errCode := "sync_failed"
 		if archive.IsUnreadableFile(err) {
@@ -3974,10 +3997,18 @@ func (r *acpRunner) pushWorkspaceNow(ctx context.Context, c workspaceSyncClient,
 // 推真实工作区，不能用占位目录。
 func (r *acpRunner) pushWorkspaceNowFrom(ctx context.Context, c workspaceSyncClient,
 	localCwd, remoteCwd string, local *archive.WorkspaceManifest) error {
+	return r.pushWorkspaceNowFromTrigger(ctx, c, localCwd, remoteCwd, local, "push-now")
+}
+
+// pushWorkspaceNowFromTrigger 是带触发来源的推送入口（pre-sync / push-now /
+// checkout-repair）。它只负责前置检查与 on 模式的既有大小上限；三模式分流、
+// manifest 前后落盘都在 pushWorkspaceWithMode。
+func (r *acpRunner) pushWorkspaceNowFromTrigger(ctx context.Context, c workspaceSyncClient,
+	localCwd, remoteCwd string, local *archive.WorkspaceManifest, trigger string) error {
 	localCwd = filepath.Clean(strings.TrimSpace(localCwd))
 	remoteCwd = filepath.Clean(strings.TrimSpace(remoteCwd))
 	if unsafeWorkspaceRoot(localCwd) {
-		r.logWorkspaceSyncSkip("push-now", "unsafe-root", workspaceSyncSource{Local: localCwd, Remote: remoteCwd, Raw: localCwd}, "")
+		r.logWorkspaceSyncSkip(trigger, "unsafe-root", workspaceSyncSource{Local: localCwd, Remote: remoteCwd, Raw: localCwd}, "")
 		return nil
 	}
 	if fi, err := os.Stat(localCwd); err != nil {
@@ -3985,46 +4016,74 @@ func (r *acpRunner) pushWorkspaceNowFrom(ctx context.Context, c workspaceSyncCli
 		if os.IsNotExist(err) {
 			reason = "local-source-missing"
 		}
-		r.logWorkspaceSyncSkip("push-now", reason, workspaceSyncSource{Local: localCwd, Remote: remoteCwd, Raw: localCwd}, "")
+		r.logWorkspaceSyncSkip(trigger, reason, workspaceSyncSource{Local: localCwd, Remote: remoteCwd, Raw: localCwd}, "")
 		return nil
 	} else if !fi.IsDir() {
-		r.logWorkspaceSyncSkip("push-now", "local-source-not-dir", workspaceSyncSource{Local: localCwd, Remote: remoteCwd, Raw: localCwd}, "")
+		r.logWorkspaceSyncSkip(trigger, "local-source-not-dir", workspaceSyncSource{Local: localCwd, Remote: remoteCwd, Raw: localCwd}, "")
 		return nil
 	}
-	if local == nil {
+	mode, merr := r.workspacePushMode()
+	if merr != nil {
+		r.decisionf("sync", "fail", "workspace_push_mode_invalid", "local=%s remote=%s err=%v", localCwd, remoteCwd, merr)
+		return merr
+	}
+	if mode == workspacePushModeOff {
+		r.logWorkspacePushModeEvent(mode, trigger, localCwd, remoteCwd, "")
+		return nil
+	}
+	// 只有 on 模式会在传输后写远端 manifest 并核对，需要本地清单；
+	// shadow 只由 pushWorkspaceWithMode 落 inventory manifest，不再多扫一遍。
+	if mode == workspacePushModeOn && local == nil {
 		lman, err := buildLocalWorkspaceManifest(localCwd)
 		if err != nil {
 			return err
 		}
 		local = lman
 	}
+
 	// localDirSize 返回 bytes；-sync-max-mb 是 MB，必须换算后再比较。
-	sizeBytes, szErr := localDirSize(localCwd)
+	// shadow 不造 tar，不需要为上限再走一遍目录；manifest 的 total_bytes
+	// 已由 inventory 统计。
+	var sizeBytes int64
 	var max int64
-	if r.f.syncMaxMB > 0 {
-		max = r.f.syncMaxMB << 20
-		if szErr == nil && sizeBytes > max {
-			szErr = fmt.Errorf("本地目录 %dMB 超过 -sync-max-mb=%d",
-				(sizeBytes+(1<<20)-1)>>20, r.f.syncMaxMB)
+	if mode == workspacePushModeOn {
+		var szErr error
+		sizeBytes, szErr = localDirSize(localCwd)
+		if r.f.syncMaxMB > 0 {
+			max = r.f.syncMaxMB << 20
+			if szErr == nil && sizeBytes > max {
+				szErr = fmt.Errorf("本地目录 %dMB 超过 -sync-max-mb=%d",
+					(sizeBytes+(1<<20)-1)>>20, r.f.syncMaxMB)
+			}
+		}
+		if szErr != nil {
+			r.decisionf("sync", "fail", "sync_failed", "local=%s remote=%s err=%v", localCwd, remoteCwd, szErr)
+			return szErr
 		}
 	}
-	if szErr == nil {
-		sctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+
+	sctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+	if mode == workspacePushModeOn {
 		r.decisionf("sync", "start", "-", "local=%s remote=%s bytes=%d max=%d", localCwd, remoteCwd, sizeBytes, max)
 		fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s WORKSPACE-SYNC-START local=%s remote=%s bytes=%d max=%d\n",
 			r.cfg.trace, localCwd, remoteCwd, sizeBytes, max)
-		_, szErr = c.PushDirStream(sctx, localCwd, remoteCwd, max)
-		cancel()
-		if szErr != nil {
-			szErr = fmt.Errorf("预同步 %s -> %s 失败: %w", localCwd, remoteCwd, szErr)
-		} else {
-			fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s WORKSPACE-SYNC-OK local=%s bytes=%d\n",
-				r.cfg.trace, localCwd, sizeBytes)
-		}
+	}
+	tarBytes, transferred, szErr := r.pushWorkspaceWithMode(sctx, c, trigger, localCwd, remoteCwd, max)
+	if szErr != nil {
+		szErr = fmt.Errorf("预同步 %s -> %s 失败: %w", localCwd, remoteCwd, szErr)
+	} else if transferred {
+		fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s WORKSPACE-SYNC-OK local=%s bytes=%d tar_bytes=%d\n",
+			r.cfg.trace, localCwd, sizeBytes, tarBytes)
 	}
 	if szErr != nil {
 		r.decisionf("sync", "fail", "sync_failed", "local=%s remote=%s err=%v", localCwd, remoteCwd, szErr)
 		return szErr
+	}
+	if !transferred {
+		// shadow：manifest 已落，但没有 tar/远端写入，不能再做远端 manifest 与 ls 核对。
+		r.decisionf("sync", "ok", "-", "mode=%s local=%s remote=%s", mode, localCwd, remoteCwd)
+		return nil
 	}
 	if err := publishWorkspaceManifest(ctx, c, remoteCwd, local); err != nil {
 		r.decisionf("sync", "fail", "sync_failed", "local=%s remote=%s stage=manifest err=%v", localCwd, remoteCwd, err)
@@ -4432,6 +4491,12 @@ func (r *acpRunner) repairCheckout(ctx context.Context, c workspaceSyncClient, s
 	if !sched.ValidCheckoutQuarantinePath(src.Remote) {
 		return true, nil
 	}
+	// 缺 .git 的租约不能靠 workspace_sync 修：同步恒排除 .git，重推只会留下
+	// 非 checkout 目录。先在租约侧用 capability 做 partial clone / 增量
+	// fetch（双 URL：github fetch + broker pushurl），修好后再由调用方复探。
+	if r.repairCheckoutByClone(ctx, c, src) {
+		return false, nil
+	}
 	if reason := r.workspaceSyncSourceSkipReason(src); reason != "" {
 		r.logWorkspaceSyncSkip("checkout-repair", reason, src, "")
 		return true, nil
@@ -4443,7 +4508,7 @@ func (r *acpRunner) repairCheckout(ctx context.Context, c workspaceSyncClient, s
 	if len(local.Manifest) == 0 {
 		return false, nil
 	}
-	if err := r.pushWorkspaceNowFrom(ctx, c, src.Local, src.Remote, local); err != nil {
+	if err := r.pushWorkspaceNowFromTrigger(ctx, c, src.Local, src.Remote, local, "checkout-repair"); err != nil {
 		return false, fmt.Errorf("checkout 修复重推失败: %w", err)
 	}
 	return false, nil

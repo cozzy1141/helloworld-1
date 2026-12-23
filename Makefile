@@ -111,6 +111,11 @@ test-disk-watermark-governor:
 test-disk-retention:
 	python3 deploy/test_disk_retention.py
 	python3 deploy/test_session_git_prune_acceptance.py
+	python3 deploy/test_disk_retention_r2_safety.py
+
+# R2 安全切片：超限/保留期/在飞保护夹具、dry-run/apply 同口径对账、可再生白名单与 manifest/rollback。
+test-disk-retention-r2-safety:
+	python3 deploy/test_disk_retention_r2_safety.py
 
 # 统一保留 cron 安装器：默认 dry-run、幂等/原子覆盖、漂移检查、部署脚本接线。
 test-disk-retention-cron:

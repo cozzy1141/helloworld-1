@@ -50,6 +50,55 @@ DEFAULT_LANE_INBOX_ROOT = "~/.local/state/bridge/lane-inbox"
 DEFAULT_SESSION_GIT_HISTORY_MAX_BYTES = 64 << 20
 SNAPSHOT_NAME_RE = re.compile(r"^snapshot-[0-9]+\.json$")
 HEX_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+APPLY_MANIFEST_SCHEMA = "bridge-disk-retention-apply-manifest/v1"
+APPLY_MANIFEST_NAME = "disk-retention-apply-manifest.json"
+# Central fail-closed allowlist for every destructive apply op.  Dry-run and
+# apply are both filtered through this table so the preview cannot advertise
+# an op/path/data-class that apply would refuse to delete.
+APPLY_RULES = {
+    "transcript_archive": {
+        "action": "archive", "data_class": "transcripts",
+        "root_keys": ("transcripts", "pi"), "kind": "file",
+        "regenerable": True, "rollback_kind": "restore-archive",
+    },
+    "delete_archive": {
+        "action": "delete-expired-archive", "data_class": "transcripts",
+        "root_keys": ("transcripts", "pi"), "kind": "file",
+        "regenerable": True, "rollback_kind": "restore-expired-archive",
+    },
+    "delete_backup": {
+        "action": "delete-backup", "data_class": "session-backups",
+        "root_keys": ("backups",), "kind": "dir",
+        "regenerable": True, "rollback_kind": "restore-backup",
+    },
+    "delete_session_git": {
+        "action": "reclaim-session-git", "data_class": "session-git",
+        "root_keys": ("session_git",), "kind": "file",
+        "regenerable": True, "rollback_kind": "restore-session-git",
+    },
+    "delete_lane_inbox": {
+        "action": "delete-lane-inbox", "data_class": "lane-inbox",
+        "root_keys": ("lane_inbox",), "kind": "dir",
+        "regenerable": True, "rollback_kind": "restore-lane-inbox",
+    },
+    "prune_lane_events": {
+        "action": "prune-lane-events",
+        "data_class": "bridge-db-lane-events",
+        "root_keys": ("bridge_db",), "kind": "db",
+        "regenerable": True, "rollback_kind": "restore-bridge-db-backup",
+    },
+    "prune_lane_inbox": {
+        "action": "prune-lane-inbox",
+        "data_class": "bridge-db-lane-inbox",
+        "root_keys": ("bridge_db",), "kind": "db",
+        "regenerable": True, "rollback_kind": "restore-bridge-db-backup",
+    },
+    "checkpoint_wal": {
+        "action": "checkpoint-wal", "data_class": "bridge-db-wal",
+        "root_keys": ("bridge_db",), "kind": "db",
+        "regenerable": True, "rollback_kind": "verify-bridge-db",
+    },
+}
 
 
 def _load_module(name, filename):
@@ -179,10 +228,14 @@ def _resolve_roots(policy, args):
         tr.get("index_path", "~/.local/state/bridge/session-archive-index.jsonl"))
     lock = args.lock or _expand("~/.local/state/bridge/disk-retention.lock")
     state = args.state or _expand("~/.local/state/bridge/disk-retention-state.json")
+    manifest = _expand(args.manifest) if getattr(args, "manifest", None) else (
+        os.path.join(os.path.dirname(os.path.abspath(state)),
+                     APPLY_MANIFEST_NAME))
     return {"transcripts": acp, "pi": pi, "backups": backups,
             "session_git": git, "lane_inbox": lane_inbox,
             "bridge_db": bridge_db,
-            "index": index, "lock": lock, "state": state}
+            "index": index, "lock": lock, "state": state,
+            "manifest": manifest}
 
 
 def _resolve_tier(policy, args):
@@ -435,7 +488,7 @@ def _plan_transcripts(policy, roots, now, tier, actions, plans, summary):
                 "action": "delete-expired-archive", "bytes": int(st.st_size),
                 "reason": "critical-expired-archive-verified",
                 "op": "delete_archive",
-                "meta": {"st": st},
+                "meta": {"st": st, "root": root, "source": source},
                 "mtime_ns": st.st_mtime_ns,
             })
     archive_jobs.sort(key=lambda x: (x["mtime_ns"], x["path"]))
@@ -1667,6 +1720,250 @@ def _apply_delete_session_git(item):
     return True, int(st.st_size), "reclaimed-session-git"
 
 
+def _manifest_schema(policy):
+    raw = ((policy or {}).get("apply_manifest") or {}).get("schema") \
+        if isinstance(policy, dict) else None
+    return raw if isinstance(raw, str) and raw else APPLY_MANIFEST_SCHEMA
+
+
+def _validate_apply_item(item, roots, policy=None, protection=None):
+    """Fail-closed guard: only allowlisted regenerable ops under configured roots.
+
+    Returns (ok, why, rule).  Re-run immediately before each delete so a
+    path swapped to a symlink, moved outside its root, or under a protected
+    codeg path after planning is refused rather than deleted.
+    """
+    op = item.get("op") if isinstance(item, dict) else None
+    rule = APPLY_RULES.get(op)
+    if not rule:
+        return False, "op-not-allowlisted:%s" % (op,), {}
+    if item.get("data_class") != rule["data_class"]:
+        return False, "data-class-mismatch:%s!=%s" % (
+            item.get("data_class"), rule["data_class"]), rule
+    if item.get("action") != rule["action"]:
+        return False, "action-mismatch:%s!=%s" % (
+            item.get("action"), rule["action"]), rule
+    path = item.get("path")
+    if not isinstance(path, str) or not path:
+        return False, "path-missing", rule
+    abs_path = os.path.abspath(path)
+    allowed = []
+    for key in rule["root_keys"]:
+        raw_root = (roots or {}).get(key) if isinstance(roots, dict) else None
+        if isinstance(raw_root, str) and raw_root:
+            allowed.append((key, os.path.abspath(raw_root)))
+    if not allowed:
+        return False, "root-missing:%s" % ",".join(rule["root_keys"]), rule
+    matched = None
+    for key, root in allowed:
+        try:
+            common = os.path.commonpath([abs_path, root])
+        except ValueError:
+            continue
+        if common == root:
+            if rule["kind"] == "db":
+                if abs_path == root:
+                    matched = (key, root)
+                    break
+            elif abs_path != root:
+                matched = (key, root)
+                break
+    if not matched:
+        return False, "outside-root:%s" % path, rule
+    if rule["kind"] == "db":
+        raw_db = (roots or {}).get("bridge_db")
+        if not isinstance(raw_db, str) or abs_path != os.path.abspath(raw_db):
+            return False, "db-path-mismatch", rule
+    meta = item.get("meta") if isinstance(item.get("meta"), dict) else {}
+    meta_root = meta.get("root")
+    if op in ("transcript_archive", "delete_archive") \
+            and isinstance(meta_root, str) and meta_root:
+        mr = os.path.abspath(meta_root)
+        if mr not in [root for _key, root in allowed]:
+            return False, "meta-root-mismatch", rule
+        try:
+            if os.path.commonpath([abs_path, mr]) != mr or abs_path == mr:
+                return False, "meta-root-mismatch", rule
+        except ValueError:
+            return False, "meta-root-mismatch", rule
+    if protection is None and isinstance(policy, dict):
+        protection = _protected_allowlist(policy, "<policy>")
+    if isinstance(protection, dict):
+        prot = _is_protected_path(abs_path, protection)
+        if prot:
+            return False, "protected-path:%s" % prot, rule
+    try:
+        st = os.lstat(abs_path)
+    except OSError as exc:
+        return False, "stat-error:%s" % exc, rule
+    if statmod.S_ISLNK(st.st_mode):
+        return False, "symlink-path", rule
+    try:
+        real_path = os.path.realpath(abs_path)
+        real_root = os.path.realpath(matched[1])
+        if os.path.commonpath([real_path, real_root]) != real_root:
+            return False, "outside-root-realpath", rule
+    except ValueError:
+        return False, "outside-root-realpath", rule
+    if rule["kind"] in ("file", "db"):
+        if not statmod.S_ISREG(st.st_mode):
+            return False, "not-regular-file", rule
+    elif rule["kind"] == "dir":
+        if not statmod.S_ISDIR(st.st_mode):
+            return False, "not-directory", rule
+        if abs_path == matched[1]:
+            return False, "root-not-allowed", rule
+    return True, "", rule
+
+
+def _rollback_for_item(item, rule):
+    """Per-item rollback/recovery instructions recorded in the apply manifest."""
+    rule = rule or {}
+    op = item.get("op")
+    path = item.get("path") or ""
+    kind = rule.get("rollback_kind") or "manual-review"
+    if op == "transcript_archive":
+        gz = path + ".gz"
+        instructions = [
+            "Restore plain transcript: gzip -dc %s > %s" % (gz, path),
+            "Verify restored bytes against archive-index.jsonl bytes_in and "
+            "keep the .gz archive until the restored file is confirmed.",
+        ]
+    elif op == "delete_archive":
+        instructions = [
+            "Expired archive past archive_retention_days; an index tombstone "
+            "was appended to archive-index.jsonl.",
+            "Restore from the pre-apply backup/snapshot to %s, verify gzip "
+            "decompression and the index, then chmod 0600." % path,
+            "Prevent further expiry with BRIDGE_DISK_RETENTION_DISABLED=1 or "
+            "the retention exit (--exit-schedule).",
+        ]
+    elif op == "delete_backup":
+        instructions = [
+            "Restore %s from the pre-apply backup/snapshot, or regenerate it "
+            "from settled sessions via the session-backups owner." % path,
+            "Re-check SETTLED-SESSIONS-MIGRATED and max_count/max_age_hours "
+            "before re-enabling trim_backups.",
+        ]
+    elif op == "delete_session_git":
+        instructions = [
+            "Restore %s from the pre-apply backup/snapshot, or re-run "
+            "session-git snapshot sync for its session (branch/head are in "
+            "the snapshot; merged/pushed refs remain on the git remote)."
+            % path,
+            "Re-run dry-run to confirm merged/pushed ancestry before another "
+            "apply round.",
+        ]
+    elif op == "delete_lane_inbox":
+        instructions = [
+            "Restore lane directory %s from the pre-apply backup/snapshot, "
+            "or replay its settled done events from bridge.db lane_events."
+            % path,
+            "Confirm the lane was settled done and not an alert lane before "
+            "re-enabling lane_inbox_cleanup.",
+        ]
+    elif op in ("prune_lane_events", "prune_lane_inbox"):
+        instructions = [
+            "Restore bridge.db from the pre-apply backup/snapshot if pruned "
+            "rows are needed; this op prunes old derived lane event rows.",
+            "Re-run bridge db prune only after keeper review of the dry-run "
+            "inventory.",
+        ]
+    elif op == "checkpoint_wal":
+        instructions = [
+            "WAL truncation after checkpoint keeps committed pages in "
+            "bridge.db; verify bridge db integrity.",
+            "Restore bridge.db from the pre-apply backup/snapshot only if "
+            "integrity verification fails.",
+        ]
+    else:
+        instructions = [
+            "Manual keeper review required for %s at %s" % (op, path),
+        ]
+    return {
+        "kind": kind,
+        "regenerable": bool(rule.get("regenerable", False)),
+        "data_class": item.get("data_class"),
+        "op": op,
+        "instructions": instructions,
+        "source": "policy-allowlist:%s" % op,
+    }
+
+
+def _manifest_preflight(path):
+    """Verify the apply manifest target can be atomically written before any delete."""
+    if not isinstance(path, str) or not path:
+        return False, "manifest-path-empty"
+    if os.path.lexists(path):
+        if os.path.islink(path):
+            return False, "manifest-is-symlink"
+        if os.path.isdir(path):
+            return False, "manifest-is-directory"
+        if not os.path.isfile(path):
+            return False, "manifest-not-regular-file"
+    parent = os.path.dirname(os.path.abspath(path)) or "."
+    if os.path.lexists(parent) and not os.path.isdir(parent):
+        return False, "manifest-parent-not-directory"
+    try:
+        os.makedirs(parent, exist_ok=True)
+        probe = os.path.join(
+            parent, ".disk-retention-manifest-probe-%d" % os.getpid())
+        fd = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.close(fd)
+        os.unlink(probe)
+    except OSError as exc:
+        return False, "manifest-parent-unwritable:%s" % exc
+    return True, ""
+
+
+def _build_apply_manifest(policy, policy_path, roots, now, tier, cap,
+                          cap_hits, protected_hits, guard_blocked,
+                          planned_bytes, reclaimed, deleted, failed):
+    return {
+        "schema": _manifest_schema(policy),
+        "ts": int(now),
+        "ts_iso": time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                time.gmtime(int(now))),
+        "host": os.uname().nodename,
+        "pid": os.getpid(),
+        "mode": "apply",
+        "tier": tier,
+        "policy": policy_path,
+        "policy_schema": (policy or {}).get("schema"),
+        "regenerable_only": True,
+        "guard_rules": sorted(APPLY_RULES.keys()),
+        "planned_reclaimed_bytes": int(planned_bytes),
+        "reclaimed_bytes": int(reclaimed),
+        "deleted_count": len(deleted),
+        "failed_count": len(failed),
+        "deleted": deleted,
+        "failed": failed,
+        "cap_bytes": int(cap),
+        "cap_hits": int(cap_hits),
+        "protected_paths": int(protected_hits),
+        "guard_blocked": int(guard_blocked),
+        "rollback": {
+            "escape": "BRIDGE_DISK_RETENTION_DISABLED=1",
+            "exit": "python3 deploy/retention-apply-prod.py --exit-schedule",
+            "instructions": [
+                "Halt all future apply rounds: export "
+                "BRIDGE_DISK_RETENTION_DISABLED=1 (or touch "
+                "~/.local/state/bridge/disk-retention.disabled).",
+                "Disable the managed schedule/retention exit: python3 "
+                "deploy/retention-apply-prod.py --exit-schedule --config %s "
+                "[--cron-file ... | --systemd-dir ...]." % policy_path,
+                "Apply each deleted item's rollback.instructions; transcript "
+                "archives restore with gzip -dc <archive>.gz > <original> "
+                "and archive-index.jsonl verification; expired archives, "
+                "backups, session-git, lane-inbox and bridge.db restore from "
+                "the pre-apply backup/snapshot.",
+                "Re-run a dry-run and reconcile it against this manifest "
+                "before re-enabling apply; record the review in the report.",
+            ],
+        },
+    }
+
+
 def _emit_item(out, item, mode, applied=None):
     fields = {
         "data_class": item["data_class"],
@@ -1797,6 +2094,7 @@ def _summary_base(mode, applied, tier, free_bytes, probe_source, actions,
         "free_bytes": free_bytes, "free_source": probe_source,
         "escape": "on" if escape_on else "off",
         "halted": bool(escape_on),
+        "writes": 0,
         "actions_log": actions_log,
         "max_reclaim_bytes": cap,
         "reclaimed_bytes": 0, "actions": 0, "skipped": 0,
@@ -2138,6 +2436,11 @@ def main(argv=None, out=print):
                              "exists (default: env "
                              "BRIDGE_DISK_RETENTION_DISABLED_FILE or "
                              "~/.local/state/bridge/disk-retention.disabled)")
+    parser.add_argument("--manifest", default=None,
+                        help="apply manifest JSON path (default: sibling of "
+                             "--state: disk-retention-apply-manifest.json); "
+                             "written atomically 0600 on apply, never on "
+                             "dry-run/escape/blocked apply")
     args = parser.parse_args(argv)
     now = time.time() if args.now is None else args.now
     policy_path = args.config
@@ -2169,6 +2472,7 @@ def main(argv=None, out=print):
         return 0 if perr == "missing" else 2
 
     roots = _resolve_roots(policy, args)
+    manifest_schema = _manifest_schema(policy)
     if args.bridge_db:
         roots["bridge_db"] = _expand(args.bridge_db)
     tier, free_bytes, probe_source = _resolve_tier(policy, args)
@@ -2308,6 +2612,19 @@ def main(argv=None, out=print):
                 item["bytes"] = 0
                 item["op"] = None
                 protected_hits += 1
+        guard_blocked = 0
+        for item in plans:
+            if item["action"] == "skip":
+                continue
+            ok_guard, why_guard, _rule = _validate_apply_item(
+                item, roots, policy, protection)
+            if not ok_guard:
+                item["would_action"] = item["action"]
+                item["action"] = "skip"
+                item["reason"] = "guard-blocked:%s" % why_guard
+                item["bytes"] = 0
+                item["op"] = None
+                guard_blocked += 1
         planned_before_cap = sum(int(it["bytes"]) for it in plans
                                  if it["action"] != "skip")
         cap_hits = _apply_cap(plans, cap, out)
@@ -2330,6 +2647,43 @@ def main(argv=None, out=print):
               rounds_to_low=projection.get("rounds_to_low"),
               next_round_required=projection.get("next_round_required"),
               blockers=projection.get("blockers"))
+        manifest_path = roots["manifest"]
+        manifest_why = ""
+        if args.apply:
+            manifest_ok, manifest_why = _manifest_preflight(manifest_path)
+            if not manifest_ok:
+                s = _summary_base(mode, args.apply, tier, free_bytes,
+                                  probe_source, actions, False, cap,
+                                  _actions_log(actions, False, tier))
+                _attach_policy_metadata(s, policy, policy_path, roots, cap,
+                                        cap_source, now)
+                s.update(gate_info)
+                s.update({
+                    "skipped": "manifest-preflight-failed",
+                    "reclaimed_bytes": 0,
+                    "actions": 0,
+                    "items": len(plans),
+                    "errors": summary["errors"] + 1,
+                    "now": int(now),
+                    "watermark_projection": projection,
+                    "guard_blocked": int(guard_blocked),
+                    "manifest_path": manifest_path,
+                    "manifest_schema": manifest_schema,
+                    "manifest_written": False,
+                    "manifest_deleted_count": 0,
+                    "manifest_failed_count": 0,
+                    "limit_hits": {
+                        "round_cap": int(cap_hits),
+                        "protected_paths": int(protected_hits),
+                        "total": int(cap_hits + protected_hits),
+                    },
+                })
+                _emit(out, "error",
+                      error="manifest-preflight-failed:%s" % manifest_why,
+                      path=manifest_path)
+                _emit_summary(out, s, None)
+                return 2
+
         shadow_doc = None
         if args.shadow_records and not args.apply:
             try:
@@ -2349,6 +2703,10 @@ def main(argv=None, out=print):
 
         reclaimed = 0
         action_count = 0
+        planned_selected_bytes = sum(int(it["bytes"]) for it in plans
+                                     if it["action"] != "skip")
+        deleted_records = []
+        failed_records = []
         for item in plans:
             if item["action"] == "skip":
                 _emit_item(out, item, mode)
@@ -2356,42 +2714,87 @@ def main(argv=None, out=print):
             if not args.apply:
                 _emit_item(out, item, "dry-run", applied=None)
                 continue
-            try:
-                if item["op"] == "transcript_archive":
-                    ok, actual, detail = _apply_transcript_archive(
-                        item, roots, now, settle)
-                elif item["op"] == "delete_archive":
-                    ok, actual, detail = _apply_delete_archive(item, roots, now)
-                elif item["op"] == "delete_backup":
-                    ok, actual, detail = _apply_delete_backup(item)
-                elif item["op"] == "delete_session_git":
-                    ok, actual, detail = _apply_delete_session_git(item)
-                elif item["op"] == "delete_lane_inbox":
-                    ok, actual, detail = _apply_delete_lane_inbox(item)
-                elif item["op"] == "prune_lane_events":
-                    ok, actual, detail = _apply_prune_lane_events(
-                        item, policy, args)
-                elif item["op"] == "prune_lane_inbox":
-                    ok, actual, detail = _apply_prune_lane_inbox(
-                        item, policy, args)
-                elif item["op"] == "checkpoint_wal":
-                    ok, actual, detail = _apply_checkpoint_wal(
-                        item, policy, args)
-                else:
-                    ok, actual, detail = False, 0, "unknown-op"
-            except Exception as exc:
-                ok, actual, detail = False, 0, "apply-error:%s" % exc
+            original_action = item["action"]
+            rule = APPLY_RULES.get(item.get("op")) or {}
+            ok_guard, why_guard, rule2 = _validate_apply_item(
+                item, roots, policy, protection)
+            if not ok_guard:
+                ok, actual, detail = False, 0, "guard-blocked:%s" % why_guard
+                rule = rule2 or rule
+            else:
+                rule = rule2 or rule
+                try:
+                    if item["op"] == "transcript_archive":
+                        ok, actual, detail = _apply_transcript_archive(
+                            item, roots, now, settle)
+                    elif item["op"] == "delete_archive":
+                        ok, actual, detail = _apply_delete_archive(
+                            item, roots, now)
+                    elif item["op"] == "delete_backup":
+                        ok, actual, detail = _apply_delete_backup(item)
+                    elif item["op"] == "delete_session_git":
+                        ok, actual, detail = _apply_delete_session_git(item)
+                    elif item["op"] == "delete_lane_inbox":
+                        ok, actual, detail = _apply_delete_lane_inbox(item)
+                    elif item["op"] == "prune_lane_events":
+                        ok, actual, detail = _apply_prune_lane_events(
+                            item, policy, args)
+                    elif item["op"] == "prune_lane_inbox":
+                        ok, actual, detail = _apply_prune_lane_inbox(
+                            item, policy, args)
+                    elif item["op"] == "checkpoint_wal":
+                        ok, actual, detail = _apply_checkpoint_wal(
+                            item, policy, args)
+                    else:
+                        ok, actual, detail = False, 0, "unknown-op"
+                except Exception as exc:
+                    ok, actual, detail = False, 0, "apply-error:%s" % exc
             if not ok:
                 item["action"] = "skip"
                 item["reason"] = "apply-failed:%s" % detail
                 item["bytes"] = 0
+                failed_records.append({
+                    "data_class": item["data_class"],
+                    "path": item["path"],
+                    "action": original_action,
+                    "bytes": 0,
+                    "reason": item["reason"],
+                    "regenerable": bool(rule.get("regenerable", False)),
+                    "rollback": _rollback_for_item(item, rule),
+                })
                 _emit_item(out, item, "apply", applied=False)
                 continue
             item["bytes"] = int(actual)
             item["reason"] = "%s:%s" % (item["reason"], detail)
             reclaimed += int(actual)
             action_count += 1
+            deleted_records.append({
+                "data_class": item["data_class"],
+                "path": item["path"],
+                "action": original_action,
+                "bytes": int(actual),
+                "reason": item["reason"],
+                "regenerable": bool(rule.get("regenerable", False)),
+                "rollback": _rollback_for_item(item, rule),
+            })
             _emit_item(out, item, "apply", applied=True)
+        manifest_doc = None
+        manifest_written = False
+        manifest_error = ""
+        if args.apply:
+            manifest_doc = _build_apply_manifest(
+                policy, policy_path, roots, now, tier, cap, cap_hits,
+                protected_hits, guard_blocked, planned_selected_bytes,
+                reclaimed, deleted_records, failed_records)
+            try:
+                _write_state_atomic(manifest_path, manifest_doc)
+                manifest_written = True
+            except Exception as exc:
+                manifest_error = str(exc)
+                summary["errors"] += 1
+                _emit(out, "error",
+                      error="manifest-write-failed:%s" % manifest_error,
+                      path=manifest_path)
 
         if not args.apply:
             reclaimed = sum(int(it["bytes"]) for it in plans
@@ -2433,6 +2836,16 @@ def main(argv=None, out=print):
                 "protected_paths": int(protected_hits),
                 "total": int(cap_hits + protected_hits),
             },
+            "guard_blocked": int(guard_blocked),
+            "manifest_path": manifest_path,
+            "manifest_schema": manifest_schema,
+            "manifest_written": bool(manifest_written),
+            "manifest_deleted_count": len(deleted_records)
+            if args.apply else 0,
+            "manifest_failed_count": len(failed_records)
+            if args.apply else 0,
+            "manifest_error": manifest_error,
+            "writes": int(action_count) if args.apply else 0,
         })
         _maybe_alert(s, policy, args, now)
         _emit_summary(out, s, args.heartbeat)
@@ -2441,7 +2854,7 @@ def main(argv=None, out=print):
                 _write_state_atomic(roots["state"], s)
             except OSError:
                 pass
-        return 0
+        return 1 if manifest_error else 0
     finally:
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)

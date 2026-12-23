@@ -49,6 +49,8 @@ func branchMain(args []string, stdout, stderr io.Writer) int {
 		return branchPrecheckMain(args[1:], stdout, stderr)
 	case "classify":
 		return branchClassifyMain(args[1:], os.Stdin, stdout, stderr)
+	case "inventory":
+		return branchInventoryMain(args[1:], stdout, stderr)
 	case "sla":
 		return branchSLAMain(args[1:], os.Stdin, stdout, stderr)
 	case "preserve":
@@ -392,7 +394,7 @@ func printBranchCleanup(w io.Writer, res branchcleanup.Result) {
 }
 
 func branchUsage(w io.Writer) {
-	fmt.Fprint(w, `用法: bridge branch <cleanup|precheck|classify|sla|preserve|reconcile> [flags]
+	fmt.Fprint(w, `用法: bridge branch <cleanup|precheck|classify|inventory|sla|preserve|reconcile> [flags]
 
 precheck（派发 merge lane 前，只读 ls-remote 核源支是否存在）:
   bridge branch precheck -dir DIR -source BRANCH[,BRANCH...]
@@ -449,6 +451,18 @@ reconcile（读取 preserve JSONL，对账实时远端）:
      分支保留，按 report_marker 写报告并 lane_notify，交控制面清理
   1  硬失败（删除失败、ls-remote 复核仍存在或无法执行）：
      立即 lane_notify blocked，不得标记 done
+
+inventory（只读 shadow 盘点；ls-remote 快照 + 本地对象，禁懒取回全量比对）:
+  bridge branch inventory [-dir DIR] [-remote origin] [-repo REPO]
+                          [-base BRANCH[,BRANCH...]] [-keep PATTERNS]
+                          [-format summary|json|tsv]
+  一次 ls-remote --heads 取快照，逐支只用本地已有对象判祖先；对象缺失记 UNKNOWN，
+  绝不为此 fetch。分类闭集: protected（主线/集成 base/keep 规则）、
+  merged-not-deleted（tip 是某个实时 base 祖先）、orphan（与所有 base 无共同祖先）、
+  unmerged（有共同祖先但未合入）、unknown（证据不足）。
+  -base 默认 main,beta。不 push、不删除、不改 ref。
+  退出码: 0 全部分类且无 UNKNOWN；4 有 UNKNOWN/基座不可用（UNKNOWN 不是 PASS）；
+          1 ls-remote 失败；2 参数错误。
 
 classify（纯命名判定，不碰 git/不删除；shadow-only）:
   bridge branch classify [-repo REPO] [-json] [BRANCH...]

@@ -75,6 +75,17 @@ func newRelayGroupTuned(pols []executor.Policy, dir string, maxConns int,
 	return newRelayGroupWithLocksTuned(pols, dir, maxConns, refresh, control, topt, relay.NewAddrLocks(), sinks...)
 }
 
+// relayZstdOptions 是数据面流级 zstd 的三个运维参数。
+type relayZstdOptions struct {
+	Mode       string
+	Level      int
+	PlainBelow int
+}
+
+func (o relayGroupOptions) zstd() relayZstdOptions {
+	return relayZstdOptions{Mode: o.ZstdMode, Level: o.ZstdLevel, PlainBelow: o.ZstdPlainBelow}
+}
+
 // newRelayGroupWithLocks 与 newRelayGroup 相同，但多个 group 共享一份端口表。
 // `executor relay -all` 用它保证 canonical/backends.json 重复声明同一
 // listen.backend 时只绑一次，后声明的 group 跳过而不是二次 bind。
@@ -87,6 +98,13 @@ func newRelayGroupWithLocks(pols []executor.Policy, dir string, maxConns int,
 func newRelayGroupWithLocksTuned(pols []executor.Policy, dir string, maxConns int,
 	refresh time.Duration, control *relayctl.ControlFile, topt tunnel.Options,
 	locks *relay.AddrLocks, sinks ...relay.DeathSink) (*relayGroup, error) {
+	return newRelayGroupWithLocksTunedZstd(pols, dir, maxConns, refresh, control, topt, relayZstdOptions{}, locks, sinks...)
+}
+
+// newRelayGroupWithLocksTunedZstd 在共享端口表版本上再带数据面 zstd 参数。
+func newRelayGroupWithLocksTunedZstd(pols []executor.Policy, dir string, maxConns int,
+	refresh time.Duration, control *relayctl.ControlFile, topt tunnel.Options,
+	zopt relayZstdOptions, locks *relay.AddrLocks, sinks ...relay.DeathSink) (*relayGroup, error) {
 	if len(pols) == 0 {
 		return nil, fmt.Errorf("空 relay group")
 	}
@@ -167,6 +185,9 @@ func newRelayGroupWithLocksTuned(pols []executor.Policy, dir string, maxConns in
 		BackendsSource:   backendsSource,
 		MaxConns:         maxConns,
 		Tunnel:           topt,
+		ZstdMode:         zopt.Mode,
+		ZstdLevel:        zopt.Level,
+		ZstdPlainBelow:   zopt.PlainBelow,
 		GroupKind:        groupKind,
 		LeaseFile:        pols[0].LeaseFile,
 		LeaseFiles:       leaseFiles,
@@ -346,6 +367,7 @@ func (g *relayGroup) status() relayctl.GroupStatus {
 		LastAdded:         append([]string(nil), hr.LastAdded...),
 		LastRemoved:       append([]string(nil), hr.LastRemoved...),
 	}
+	st.Wire = wireStatus(g.rs.WireStats())
 	return st
 }
 
@@ -403,8 +425,8 @@ func (s *relayGroupSet) add(pols []executor.Policy, control *relayctl.ControlFil
 		if _, ok := s.byPort[port]; ok {
 			continue
 		}
-		g, err := newRelayGroupWithLocksTuned(executor.RelayGroup(pols, port), s.opt.PolicyDir,
-			s.opt.MaxConns, s.opt.PolicyRefresh, control, s.opt.Tunnel, s.locks, s.sink)
+		g, err := newRelayGroupWithLocksTunedZstd(executor.RelayGroup(pols, port), s.opt.PolicyDir,
+			s.opt.MaxConns, s.opt.PolicyRefresh, control, s.opt.Tunnel, s.opt.zstd(), s.locks, s.sink)
 		if err != nil {
 			return added, err
 		}
@@ -478,6 +500,10 @@ type relayGroupOptions struct {
 	AddrLocks *relay.AddrLocks
 	// Tunnel 是 relay 侧隧道调参（窗口/心跳/早期授信/pong 超时）。
 	Tunnel tunnel.Options
+	// ZstdMode/Level/PlainBelow 是数据面流级 zstd 开关（off 默认；shadow 只计量）。
+	ZstdMode       string
+	ZstdLevel      int
+	ZstdPlainBelow int
 }
 
 // deathReporter 构造全进程共享的死亡信号写入端（多个 group 共用一个，
@@ -642,4 +668,23 @@ func allPortsListening(ports []int) bool {
 		_ = conn.Close()
 	}
 	return true
+}
+
+// wireStatus converts the relay snapshot into the status/DB representation.
+// Kept as a pure function so the relay-status.json -> bridgedb path is unit
+// tested without spinning a relay group.
+func wireStatus(w relay.WireStats) *relayctl.WireStats {
+	return &relayctl.WireStats{
+		Mode: w.Mode, ControlIn: w.ControlIn, ControlOut: w.ControlOut,
+		TunnelIn: w.TunnelIn, TunnelOut: w.TunnelOut,
+		PayloadIn: w.PayloadIn, PayloadOut: w.PayloadOut,
+		FramesIn: w.FramesIn, FramesOut: w.FramesOut,
+		ZstdFramesIn: w.ZstdFramesIn, ZstdFramesOut: w.ZstdFramesOut,
+		RawFramesIn: w.RawFramesIn, RawFramesOut: w.RawFramesOut,
+		FallbacksIn: w.FallbacksIn, FallbacksOut: w.FallbacksOut,
+		DecodeErrors: w.DecodeErrors, Truncated: w.Truncated,
+		ShadowCompressedIn: w.ShadowCompressedIn, ShadowCompressedOut: w.ShadowCompressedOut,
+		SkippedAlreadyCompressed: w.SkippedAlreadyCompressed, ZstdStreams: w.ZstdStreams,
+		Streams: w.Streams,
+	}
 }

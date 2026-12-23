@@ -895,6 +895,21 @@ func evaluateSupplyStaleTx(ctx context.Context, tx *sql.Tx, in SupplyWatermarkIn
 	}, nil
 }
 
+func closeSupplyAlertTx(ctx context.Context, tx *sql.Tx, nowMS int64,
+	rule, object, openID, summary string) (*SupplyAlertTransition, error) {
+	dedupe := rule + ":" + object
+	if _, err := tx.ExecContext(ctx, `UPDATE supply_alerts SET state='closed',
+		closed_at_ms=?,last_seen_at_ms=?,updated_at_ms=? WHERE alert_id=? AND state='open'`,
+		nowMS, nowMS, nowMS, openID); err != nil {
+		return nil, fmt.Errorf("bridgedb: supply alert close %s: %w", dedupe, err)
+	}
+	return &SupplyAlertTransition{
+		AlertID: openID, DedupeKey: dedupe, Rule: rule, Object: object,
+		State: SupplyAlertClosed, Marker: supplyMarker(rule, object, SupplyAlertClosed),
+		Summary: summary, ObservedAtMS: nowMS,
+	}, nil
+}
+
 func applySupplyRuleTx(ctx context.Context, tx *sql.Tx, samples []supplyWatermarkSample,
 	nowMS, maxGapMS int64, rule, object, severity, summary string,
 	observedValue, thresholdValue float64, requiredMS int64,
@@ -903,9 +918,6 @@ func applySupplyRuleTx(ctx context.Context, tx *sql.Tx, samples []supplyWatermar
 		return nil, nil
 	}
 	known, active := pred(samples[len(samples)-1])
-	if !known {
-		return nil, nil
-	}
 	dedupe := rule + ":" + object
 	var openID, openSummary string
 	err := tx.QueryRowContext(ctx, `SELECT alert_id,summary FROM supply_alerts
@@ -913,6 +925,15 @@ func applySupplyRuleTx(ctx context.Context, tx *sql.Tx, samples []supplyWatermar
 	hasOpen := err == nil
 	if err != nil && err != sql.ErrNoRows {
 		return nil, fmt.Errorf("bridgedb: supply alert lookup %s: %w", dedupe, err)
+	}
+	if !known {
+		if !hasOpen {
+			return nil, nil
+		}
+		// An unobservable rule must not leave an old open alert hanging with
+		// a frozen heartbeat. Closing it is explicitly NOT a recovery claim.
+		return closeSupplyAlertTx(ctx, tx, nowMS, rule, object, openID,
+			"closed: observation UNKNOWN (not recovered): "+openSummary)
 	}
 	if active {
 		if hasOpen {
@@ -943,16 +964,8 @@ func applySupplyRuleTx(ctx context.Context, tx *sql.Tx, samples []supplyWatermar
 	if !hasOpen {
 		return nil, nil
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE supply_alerts SET state='closed',
-		closed_at_ms=?,last_seen_at_ms=?,updated_at_ms=? WHERE alert_id=? AND state='open'`,
-		nowMS, nowMS, nowMS, openID); err != nil {
-		return nil, fmt.Errorf("bridgedb: supply alert close %s: %w", dedupe, err)
-	}
-	return &SupplyAlertTransition{
-		AlertID: openID, DedupeKey: dedupe, Rule: rule, Object: object,
-		State: SupplyAlertClosed, Marker: supplyMarker(rule, object, SupplyAlertClosed),
-		Summary: "recovered: " + openSummary, ObservedAtMS: nowMS,
-	}, nil
+	return closeSupplyAlertTx(ctx, tx, nowMS, rule, object, openID,
+		"recovered: "+openSummary)
 }
 
 func supplyTelemetryRate(samples []supplyWatermarkSample, minSpanMS int64) (rate float64, bytes int64, known bool) {
@@ -1002,17 +1015,19 @@ func evaluateSupplyAlertsTx(ctx context.Context, tx *sql.Tx, in SupplyWatermarkI
 		return nil
 	}
 
-	if total, known := latest.relayTotal(); known {
-		summary := fmt.Sprintf("total relay_agents=%d <= %d for %s", total, pol.TotalAgentsLow, supplyDur(pol.TotalAgentsForMS))
-		if err := add(applySupplyRuleTx(ctx, tx, samples, nowMS, pol.SampleMaxGapMS,
-			SupplyRuleTotalAgentsLow, "total", "critical", summary,
-			float64(total), float64(pol.TotalAgentsLow), pol.TotalAgentsForMS,
-			func(s supplyWatermarkSample) (bool, bool) {
-				t, known := s.relayTotal()
-				return known, known && t <= pol.TotalAgentsLow
-			})); err != nil {
-			return nil, err
-		}
+	total, totalKnown := latest.relayTotal()
+	totalSummary := "total relay_agents UNKNOWN: a default relay pool is unobserved (not 0)"
+	if totalKnown {
+		totalSummary = fmt.Sprintf("total relay_agents=%d <= %d for %s", total, pol.TotalAgentsLow, supplyDur(pol.TotalAgentsForMS))
+	}
+	if err := add(applySupplyRuleTx(ctx, tx, samples, nowMS, pol.SampleMaxGapMS,
+		SupplyRuleTotalAgentsLow, "total", "critical", totalSummary,
+		float64(total), float64(pol.TotalAgentsLow), pol.TotalAgentsForMS,
+		func(s supplyWatermarkSample) (bool, bool) {
+			t, known := s.relayTotal()
+			return known, known && t <= pol.TotalAgentsLow
+		})); err != nil {
+		return nil, err
 	}
 
 	for _, pool := range pools {
@@ -1032,15 +1047,17 @@ func evaluateSupplyAlertsTx(ctx context.Context, tx *sql.Tx, in SupplyWatermarkI
 			}
 		}
 		row, ok := latest.Pools[pool]
-		if !ok {
-			continue
-		}
+		relayKnown := ok && row.RelayObserved
 		agents := row.RelayAgents
-		summary := fmt.Sprintf("%s relay_agents=%d (<%d immediate or <%d for %s)",
-			pool, agents, pol.PoolAgentsImmediate, pol.PoolAgentsLow, supplyDur(pol.PoolAgentsForMS))
-		required := pol.PoolAgentsForMS
-		if agents < pol.PoolAgentsImmediate {
-			required = 0
+		summary := fmt.Sprintf("%s relay_agents UNKNOWN: pool unobserved (not 0)", pool)
+		required := int64(0)
+		if relayKnown {
+			summary = fmt.Sprintf("%s relay_agents=%d (<%d immediate or <%d for %s)",
+				pool, agents, pol.PoolAgentsImmediate, pol.PoolAgentsLow, supplyDur(pol.PoolAgentsForMS))
+			required = pol.PoolAgentsForMS
+			if agents < pol.PoolAgentsImmediate {
+				required = 0
+			}
 		}
 		if err := add(applySupplyRuleTx(ctx, tx, samples, nowMS, pol.SampleMaxGapMS,
 			SupplyRulePoolAgentsLow, pool, "warn", summary,
@@ -1055,21 +1072,22 @@ func evaluateSupplyAlertsTx(ctx context.Context, tx *sql.Tx, in SupplyWatermarkI
 			return nil, err
 		}
 
-		if row.ProviderObserved {
-			summary := fmt.Sprintf("%s provider_active=%d relay_agents=%d gap=%d for %s",
+		gapSummary := fmt.Sprintf("%s active_agents_gap UNKNOWN: relay or provider unobserved (not evaluated)", pool)
+		if relayKnown && ok && row.ProviderObserved {
+			gapSummary = fmt.Sprintf("%s provider_active=%d relay_agents=%d gap=%d for %s",
 				pool, row.ProviderActive, row.RelayAgents, row.ActiveMinusAgents, supplyDur(pol.ActiveGapForMS))
-			if err := add(applySupplyRuleTx(ctx, tx, samples, nowMS, pol.SampleMaxGapMS,
-				SupplyRuleActiveGap, pool, "warn", summary,
-				float64(row.ActiveMinusAgents), float64(pol.ActiveGap), pol.ActiveGapForMS,
-				func(s supplyWatermarkSample) (bool, bool) {
-					p, ok := s.Pools[pool]
-					if !ok || !p.RelayObserved || !p.ProviderObserved {
-						return false, false
-					}
-					return true, p.ActiveMinusAgents >= pol.ActiveGap
-				})); err != nil {
-				return nil, err
-			}
+		}
+		if err := add(applySupplyRuleTx(ctx, tx, samples, nowMS, pol.SampleMaxGapMS,
+			SupplyRuleActiveGap, pool, "warn", gapSummary,
+			float64(row.ActiveMinusAgents), float64(pol.ActiveGap), pol.ActiveGapForMS,
+			func(s supplyWatermarkSample) (bool, bool) {
+				p, ok := s.Pools[pool]
+				if !ok || !p.RelayObserved || !p.ProviderObserved {
+					return false, false
+				}
+				return true, p.ActiveMinusAgents >= pol.ActiveGap
+			})); err != nil {
+			return nil, err
 		}
 	}
 
