@@ -263,6 +263,62 @@ class CooldownProofTest(unittest.TestCase):
             self.assertEqual(acc.consecutive_failures, 0)
             logging_setup.reset("rotation")
 
+    def test_corrupt_cooldown_fields_do_not_crash_tick(self):
+        """坏 cooldown/失败计数字段：READY 时清零重写，不抛异常。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_path = root / "sched-state.json"
+            state_path.write_text(json.dumps({
+                "version": 1,
+                "accounts": {
+                    "cozzy1141": {
+                        "slug": "cozzy1141",
+                        "cooldown_until": "soon",
+                        "consecutive_failures": "many",
+                    }
+                },
+                "jobs": [],
+                "leases": {},
+            }))
+            store = sch.StateStore(state_path)
+            mgr = FakeLeaseManager(
+                [lease_row("L1", "cozzy1141", "colab-b")],
+                store=store,
+            )
+            config_path = root / "rotation.json"
+            config_path.write_text(json.dumps({
+                "enabled": True,
+                "lead_s": 3600,
+                "window_s": 21600,
+                "pool": {"min_serving": 1},
+                "accounts": {
+                    "cozzy1141": {"backend": "colab-b", "port": 19003, "budget": BUDGET},
+                },
+            }))
+            ctl = rc.RotationController(
+                mgr,
+                config_path=config_path,
+                state_path=root / "state" / "rotation.json",
+                proxy_control_path=root / "state" / "colab-proxy.json",
+                proxy_status_path=root / "state" / "colab-proxy-status.json",
+                account_map_path=root / "state" / "account-backends.json",
+                relay_status_path=root / "state" / "relay-status.json",
+                reachability_provider=lambda host, port: True,
+                accounts_provider=lambda: [{
+                    "slug": "cozzy1141",
+                    "enabled": True,
+                    "cooldown_until": "soon",
+                    "consecutive_failures": "many",
+                    "last_used": None,
+                }],
+                now=lambda: NOW,
+            )
+            ctl.tick(NOW)
+            acc = store.get("cozzy1141")
+            self.assertEqual(acc.cooldown_until, 0.0)
+            self.assertEqual(acc.consecutive_failures, 0)
+            logging_setup.reset("rotation")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
