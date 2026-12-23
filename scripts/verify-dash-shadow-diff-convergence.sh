@@ -35,10 +35,21 @@ dash_cutover_make_fixture || exit 3
 dash_cutover_start || exit 3
 
 echo "== real /api/state shadow snapshot =="
-if ! dash_cutover_shadow; then
-  echo "GAP db_read_shadow missing from real /api/state"
-  exit 1
-fi
+# Refresh is asynchronous: a fetch immediately after /healthz can observe the
+# pre-Refresh UNKNOWN. Wait a bounded time for the first real snapshot; a
+# persistent UNKNOWN still fails the convergence assertion below and is never
+# treated as PASS.
+snap_status=UNKNOWN
+for _ in $(seq 1 50); do
+  if ! dash_cutover_shadow; then
+    echo "GAP db_read_shadow missing from real /api/state"
+    exit 1
+  fi
+  snap_status="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("status",""))' "$work/shadow.json")"
+  [ "$snap_status" != "UNKNOWN" ] && break
+  sleep 0.2
+done
+echo "snapshot_wait_status=$snap_status"
 python3 "$repo/scripts/lib/dash_cutover_integrity.py" shadow "$work/shadow.json"
 rc=$?
 echo "shadow_integrity_rc=$rc"
@@ -54,7 +65,7 @@ PY
 echo "== ledger flag attempt (fail-first) =="
 dash_cutover_stop
 if dash_cutover_start --dash-db-read-shadow-ledger "$ledger"; then
-  echo "unexpected: ledger flag accepted"
+  echo "ledger flag accepted"
   dash_cutover_stop
 else
   dash_rc=$?

@@ -9,6 +9,8 @@
 set -u
 export PATH=/usr/local/bin:/usr/bin:/bin:/home/collin/.local/bin
 export BRIDGE_DASH_SNAPSHOTS_WRITE="${BRIDGE_DASH_SNAPSHOTS_WRITE:-1}"
+export BRIDGE_DASH_DB_READ_ENABLE="${BRIDGE_DASH_DB_READ_ENABLE:-0}"
+export BRIDGE_DASH_DB_READ_DISABLED="${BRIDGE_DASH_DB_READ_DISABLED:-0}"
 BIN=/home/collin/.local/bin/bridge
 STATE="$HOME/.local/state/bridge"
 LOG="$STATE/dash.log"
