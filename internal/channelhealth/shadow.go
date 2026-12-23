@@ -219,11 +219,21 @@ func AppendShadowDecisionLog(path string, d ShadowDecision) error {
 	}
 	line = append(line, '\n')
 	return withStateLock(path, func() error {
-		f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_RDWR, 0o600)
 		if err != nil {
 			return err
 		}
 		defer f.Close()
+		// A crash can leave a half-written trailing line. Isolate it before
+		// appending so the new record is never merged into a partial row.
+		if fi, err := f.Stat(); err == nil && fi.Size() > 0 {
+			var last [1]byte
+			if _, err := f.ReadAt(last[:], fi.Size()-1); err == nil && last[0] != '\n' {
+				if _, err := f.Write([]byte("\n")); err != nil {
+					return err
+				}
+			}
+		}
 		if _, err := f.Write(line); err != nil {
 			return err
 		}

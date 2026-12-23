@@ -332,3 +332,71 @@ func TestShadowDecisionLogAppend(t *testing.T) {
 		}
 	}
 }
+
+// TestShadowLogLifecycleEdges covers empty, half-written and permission-denied
+// log files: a partial trailing row must be isolated, an empty log is a fresh
+// anchor, and an unwritable path must surface an error instead of silently
+// dropping the decision.
+func TestShadowLogLifecycleEdges(t *testing.T) {
+	now := time.Date(2026, 12, 23, 6, 30, 0, 0, time.UTC)
+	d := BuildShadowDecision(shadowTestConfig(), shadowState(now), TaskNormal, now, shadowLookup)
+
+	t.Run("empty_log", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "empty.jsonl")
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if first := ReadShadowStartMS(path); first != 0 {
+			t.Fatalf("empty log anchor = %d, want 0", first)
+		}
+		if err := AppendShadowDecisionLog(path, d); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if lines := strings.Split(strings.TrimSpace(string(raw)), "\n"); len(lines) != 1 {
+			t.Fatalf("empty log rows = %d, want 1", len(lines))
+		}
+	})
+
+	t.Run("half_written_trailing_line", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "partial.jsonl")
+		if err := os.WriteFile(path, []byte(`{"generated_at_ms":123`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := AppendShadowDecisionLog(path, d); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+		if len(lines) != 2 {
+			t.Fatalf("partial log rows = %d, want 2 (partial isolated + new): %q", len(lines), raw)
+		}
+		var got ShadowDecision
+		if err := json.Unmarshal([]byte(lines[1]), &got); err != nil {
+			t.Fatalf("appended row merged into partial line: %v: %q", err, lines[1])
+		}
+		if !got.Shadow || got.Applied || len(got.Members) != 3 {
+			t.Fatalf("appended row lost invariants: %+v", got)
+		}
+	})
+
+	t.Run("permission_denied", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses directory permissions")
+		}
+		dir := t.TempDir()
+		if err := os.Chmod(dir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(dir, 0o700)
+		if err := AppendShadowDecisionLog(filepath.Join(dir, "denied.jsonl"), d); err == nil {
+			t.Fatalf("append into read-only dir must fail")
+		}
+	})
+}
