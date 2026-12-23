@@ -3,9 +3,11 @@ package dashcollect
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -500,6 +502,168 @@ func TestCollectOnceRetriesTransientWriterLock(t *testing.T) {
 		t.Fatalf("collect returned without backing off: %v", elapsed)
 	}
 	<-released
+}
+
+func realSQLiteBusyError(t *testing.T) error {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "busy.db")
+	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path)+"?_pragma=busy_timeout(0)&_pragma=journal_mode(WAL)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	db.SetMaxOpenConns(2)
+	ctx := context.Background()
+	c1, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	if _, err := c1.ExecContext(ctx, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c1.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+	c2, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+	_, busyErr := c2.ExecContext(ctx, "BEGIN IMMEDIATE")
+	_, _ = c1.ExecContext(ctx, "ROLLBACK")
+	if busyErr == nil {
+		t.Fatal("expected SQLITE_BUSY from second immediate transaction")
+	}
+	return busyErr
+}
+
+// TestCollectOnceRetriesSupplyBusyWithVisibility is the fail-first fixture for
+// the production `supply:... SQLITE_BUSY` line: the domain transaction commits,
+// then the separate supply transaction loses a transient writer race. The
+// collector must classify that busy as retryable, back off and retry the pass,
+// and expose the retry/class instead of reporting a permanent NOT OK.
+func TestCollectOnceRetriesSupplyBusyWithVisibility(t *testing.T) {
+	busyErr := realSQLiteBusyError(t)
+	opts := writeFixtures(t)
+	opts.LockTimeout = 2 * time.Second
+	orig := syncDashSnapshot
+	t.Cleanup(func() { syncDashSnapshot = orig })
+	var calls int32
+	syncDashSnapshot = func(ctx context.Context, store *bridgedb.Store, snap bridgedb.DashSnapshot) (bridgedb.DashSyncResult, error) {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			return bridgedb.DashSyncResult{
+				Target: opts.DBPath, ObservedAtMS: snap.ObservedAtMS,
+				SupplyError: busyErr.Error(),
+			}, nil
+		}
+		return orig(ctx, store, snap)
+	}
+	res, err := CollectOnce(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("transient supply busy must be retried, got error: %v (res=%+v)", err, res)
+	}
+	if !res.OK {
+		t.Fatalf("transient supply busy must recover to OK, got %+v", res)
+	}
+	if got := atomic.LoadInt32(&calls); got < 2 {
+		t.Fatalf("snapshot sync calls=%d want >=2 after busy retry", got)
+	}
+	if strings.Contains(strings.Join(res.Skipped, ","), "supply:") {
+		t.Fatalf("recovered busy must not remain in skipped: %v", res.Skipped)
+	}
+	raw, err := json.Marshal(res)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(raw, &body); err != nil {
+		t.Fatal(err)
+	}
+	busy, ok := body["busy"].(map[string]any)
+	if !ok {
+		t.Fatalf("busy classification/visibility missing from result: %s", raw)
+	}
+	if busy["class"] != "sqlite_busy" {
+		t.Fatalf("busy class=%v want sqlite_busy (result=%s)", busy["class"], raw)
+	}
+	if retries, _ := busy["retries"].(float64); retries < 1 {
+		t.Fatalf("busy retries=%v want >=1 (result=%s)", busy["retries"], raw)
+	}
+	if waited, _ := busy["waited_ms"].(float64); waited <= 0 {
+		t.Fatalf("busy waited_ms=%v want >0 (result=%s)", busy["waited_ms"], raw)
+	}
+	if !strings.Contains(res.Summary(), "busy=sqlite_busy") {
+		t.Fatalf("summary missing busy visibility: %s", res.Summary())
+	}
+	db := openReadOnly(t, opts.DBPath)
+	if n := countRows(t, db, "pool_watermark"); n == 0 {
+		t.Fatal("retried pass did not write a real pool_watermark row")
+	}
+}
+
+func TestCollectOnceOwnerSupplyBusyRetriesOverSocket(t *testing.T) {
+	busyErr := realSQLiteBusyError(t)
+	dir := testsock.Dir(t, "b-ownerbusy-")
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(dir, "bridge.db")
+	socket := filepath.Join(dir, "owner.sock")
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: socket, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln.SetUnlinkOnClose(false)
+	var requests int32
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var in bridgedb.DashSnapshot
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		n := atomic.AddInt32(&requests, 1)
+		out := bridgedb.DashSyncResult{Target: dbPath, ObservedAtMS: in.ObservedAtMS}
+		if n == 1 {
+			out.SupplyError = busyErr.Error()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(out)
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		_ = ln.Close()
+	})
+	at := time.Unix(1700000100, 0)
+	opts := Options{
+		DBPath:              dbPath,
+		Socket:              socket,
+		BackendsPath:        filepath.Join(dir, "missing-backends.json"),
+		LeasesPath:          filepath.Join(dir, "missing-leases.json"),
+		ColabLeasePath:      filepath.Join(dir, "missing-colab.json"),
+		KaggleLeasePath:     filepath.Join(dir, "missing-kaggle.json"),
+		ModelScopeLeasePath: filepath.Join(dir, "missing-modelscope.json"),
+		SessionsPath:        filepath.Join(dir, "missing-sessions.jsonl"),
+		Now:                 func() time.Time { return at },
+		LockTimeout:         2 * time.Second,
+	}
+	res, err := CollectOnce(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("owner transient supply busy must be retried: %v (res=%+v)", err, res)
+	}
+	if !res.OK {
+		t.Fatalf("owner transient supply busy must recover to OK: %+v", res)
+	}
+	if got := atomic.LoadInt32(&requests); got < 2 {
+		t.Fatalf("owner requests=%d want >=2 after busy retry", got)
+	}
+	if res.Busy == nil || res.Busy.Class != BusyClassSQLiteBusy || res.Busy.Retries < 1 {
+		t.Fatalf("owner busy visibility missing: %+v", res.Busy)
+	}
+	if !strings.Contains(res.Summary(), "busy=sqlite_busy") {
+		t.Fatalf("owner summary missing busy visibility: %s", res.Summary())
+	}
 }
 
 func TestCollectOnceBusyKeepsLastKnownGood(t *testing.T) {
