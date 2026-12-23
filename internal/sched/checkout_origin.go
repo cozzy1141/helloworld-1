@@ -17,6 +17,10 @@ const (
 	OriginFailureTimeout     = "timeout"
 	OriginFailureExec        = "exec"
 	OriginFailureUnknown     = "unknown"
+	// OriginFailureNoCredential is a deliberate local short-circuit: the
+	// pre-capability probe found only the capability helper and no token, so
+	// it never contacted the broker. It is UNKNOWN (not damage).
+	OriginFailureNoCredential = "no-credential"
 	// OriginFailureRepoNotAllowed is the broker's explicit 403 denial for a
 	// capability bound to another repository. A checkout probe runs before a
 	// lane capability exists, so this is an indeterminate probe result, not
@@ -48,6 +52,8 @@ func OriginFailureLabel(kind string) string {
 		return "探测执行失败"
 	case OriginFailureUnknown:
 		return "未分类错误"
+	case OriginFailureNoCredential:
+		return "无凭据（本地短路）"
 	case OriginFailureRepoNotAllowed:
 		return "仓库未授权（repo-not-allowed）"
 	}
@@ -170,7 +176,7 @@ func ClassifyCheckoutOriginFailure(rc, refs int, configuredOrigin, effectiveOrig
 func OriginFailureIndeterminate(kind string) bool {
 	switch strings.TrimSpace(kind) {
 	case OriginFailureAuth, OriginFailureNoInsteadOf, OriginFailureRepoNotAllowed,
-		OriginFailureUnknown, "http-401", "http-403":
+		OriginFailureUnknown, OriginFailureNoCredential, "http-401", "http-403":
 		return true
 	}
 	return false
@@ -187,7 +193,7 @@ func OriginFailureReasonIndeterminate(reason string) bool {
 	}
 	for _, kind := range []string{
 		OriginFailureAuth, OriginFailureNoInsteadOf, OriginFailureRepoNotAllowed,
-		OriginFailureUnknown, "http-401", "http-403",
+		OriginFailureUnknown, OriginFailureNoCredential, "http-401", "http-403",
 	} {
 		if label := OriginFailureLabel(kind); label != "" && strings.Contains(reason, label) {
 			return true
