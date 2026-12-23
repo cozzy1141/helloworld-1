@@ -218,8 +218,8 @@ func TestChooseChannelHealthWireDualProbeClassificationAndHalfOpen(t *testing.T)
 	// channel-health classification and transient error class.
 	rep = probeWireChannels(t, cfg, statePath)
 	subq = wireProbeResult(t, rep, "subq")
-	if subq.State != channelhealth.CircuitOpen || subq.ConsecutiveFailures != 2 {
-		t.Fatalf("second transient 429 must open: %+v", subq)
+	if subq.State != channelhealth.CircuitOpen || subq.ConsecutiveFailures != 2 || subq.ErrorClass != channelhealth.ErrorClassTransient {
+		t.Fatalf("second transient 429 must open as transient: %+v", subq)
 	}
 	plan, err = Choose(context.Background(), rt, mgr, opts)
 	if err != nil {
@@ -254,8 +254,8 @@ func TestChooseChannelHealthWireDualProbeClassificationAndHalfOpen(t *testing.T)
 	up.set("subq", "auth")
 	rep = probeWireChannels(t, cfg, statePath)
 	subq = wireProbeResult(t, rep, "subq")
-	if subq.State != channelhealth.CircuitOpen || subq.Classification != channelhealth.ClassAuthDisabled || subq.ConsecutiveFailures != 1 {
-		t.Fatalf("401 must open on first confirmation: %+v", subq)
+	if subq.State != channelhealth.CircuitOpen || subq.Classification != channelhealth.ClassAuthDisabled || subq.ConsecutiveFailures != 1 || subq.ErrorClass != channelhealth.ErrorClassPermanent {
+		t.Fatalf("401 must open on first confirmation as permanent: %+v", subq)
 	}
 	plan, err = Choose(context.Background(), rt, mgr, opts)
 	if err != nil {
