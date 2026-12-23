@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -507,7 +508,12 @@ func (p *pump) stderrTailString() string {
 // termDisplayTransformer 取（懒建）本 pump 的显示归一化器。
 func (p *pump) termDisplayTransformer() *termDisplay {
 	if p.termDisp == nil {
-		p.termDisp = newTermDisplay()
+		cfg := resultCapConfigFromEnv()
+		if p.id != "" {
+			// 原文落盘按会话隔离：临时目录回退到 /tmp 时也不会互相踩。
+			cfg.SpoolDir = filepath.Join(cfg.SpoolDir, safeSpoolName(p.id))
+		}
+		p.termDisp = newTermDisplayWith(cfg)
 	}
 	return p.termDisp
 }
