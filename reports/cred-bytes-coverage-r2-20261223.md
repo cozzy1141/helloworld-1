@@ -173,7 +173,8 @@ $ bridge db cred-traffic -db /tmp/credbytes-r2-smoke2/bridge.db -lane lane-db -r
 
 ## 新问题
 
-无新增问题。既有 dash 偶发 stale 夹具问题在本 lane 全量运行中未复现（`internal/dash` 58.191s 通过）。
+1. **共享 workdir 并发切换（环境）**：作业中途 `/work/bridge` 被另一会话切到 `feat/transcript-zstd-truncate-20261223`，本 lane 未提交的 tracked 修改被丢弃（未跟踪的报告/测试文件保留）。处置：按任务隔离要求新建 `/work/bridge-bytescov-r2-7c1e9a` worktree，从已推 checkpoint 恢复并重放修改，完成验证与推送；未触碰他支改动。建议并发 lane 一律使用独立 worktree。
+2. 既有 dash 偶发 stale 夹具问题在本 lane 全量运行中未复现（`internal/dash` 58.191s 通过）。
 
 ## 边界
 
