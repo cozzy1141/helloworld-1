@@ -547,36 +547,94 @@ def _snapshot_repos(doc):
     return [], "uncertain-no-repo-metadata"
 
 
-def _classify_session_git_file(path, now, cfg, integration_refs):
-    st = os.lstat(path)
-    age_hours = max(0.0, (now - st.st_mtime) / 3600.0)
+def _read_session_git_doc(path):
     try:
         with open(path, "r", encoding="utf-8") as fh:
             doc = json.load(fh)
     except Exception as exc:
-        return "skip", "uncertain-malformed-json:%s" % exc, st, age_hours
+        return None, "uncertain-malformed-json:%s" % exc
     if not isinstance(doc, dict):
-        return "skip", "uncertain-malformed-json:not-object", st, age_hours
+        return None, "uncertain-malformed-json:not-object"
+    return doc, ""
+
+
+def _snapshot_meta(doc):
+    sid = doc.get("sid") if isinstance(doc.get("sid"), str) else ""
+    trace = doc.get("trace") if isinstance(doc.get("trace"), str) else ""
+    try:
+        at = int(doc.get("at") or 0)
+    except (TypeError, ValueError):
+        at = 0
+    return sid, trace, at
+
+
+def _snapshot_source_gone(doc):
+    """True when every recorded repo path is absent on this host.
+
+    Production shape: snapshots record executor isolation dirs such as
+    /tmp/lane-* or /work/<lane>-*, which no longer exist on the control
+    plane after the lease ends.  The snapshot itself is complete and clean;
+    this is different from an unreadable/dirty worktree.
+    """
     if doc.get("dirty") is True:
-        return "skip", "uncertain-dirty-worktree", st, age_hours
+        return False
+    repos, why = _snapshot_repos(doc)
+    if why or not repos:
+        return False
+    for repo in repos:
+        if not isinstance(repo, dict) or repo.get("dirty") is True:
+            return False
+        p = repo.get("path")
+        if not isinstance(p, str) or not p or os.path.isdir(p):
+            return False
+    return True
+
+
+def _classify_session_git_doc(doc, age_hours, cfg, integration_refs):
+    if doc.get("dirty") is True:
+        return "skip", "uncertain-dirty-worktree"
     repos, why = _snapshot_repos(doc)
     if why:
-        return "skip", why, st, age_hours
+        return "skip", why
+    missing = []
     for repo in repos:
         if not isinstance(repo, dict):
-            return "skip", "uncertain-malformed-repo", st, age_hours
+            return "skip", "uncertain-malformed-repo"
         if repo.get("dirty") is True:
-            return "skip", "uncertain-dirty-worktree", st, age_hours
+            return "skip", "uncertain-dirty-worktree"
+        path = repo.get("path")
+        if not isinstance(path, str) or not path or not os.path.isdir(path):
+            missing.append(path or "?")
+            continue
         ok, detail = _repo_pushed_or_merged(
-            repo.get("path"), repo.get("head"), repo.get("branch"),
-            integration_refs)
+            path, repo.get("head"), repo.get("branch"), integration_refs)
         if not ok:
-            return "skip", "%s:[%s]" % (detail, repo.get("path", "?")), \
-                st, age_hours
+            return "skip", "%s:[%s]" % (detail, path)
     if age_hours < cfg["settled_after_hours"]:
         return "skip", "uncertain-not-settled:age=%.2fh<%gh" % (
-            age_hours, cfg["settled_after_hours"]), st, age_hours
-    return "candidate", "settled-clean-pushed-or-merged", st, age_hours
+            age_hours, cfg["settled_after_hours"])
+    if missing:
+        if len(missing) != len(repos):
+            return "skip", "uncertain-partial-source-gone:[%s]" % (
+                ",".join(missing[:3]))
+        grace = float(cfg.get("source_gone_after_hours", 168))
+        if age_hours < grace:
+            return "skip", "uncertain-source-gone-grace:age=%.2fh<%gh" % (
+                age_hours, grace)
+        return "source-gone", "settled-source-gone:age=%.2fh>=%gh" % (
+            age_hours, grace)
+    return "candidate", "settled-clean-pushed-or-merged"
+
+
+def _classify_session_git_file(path, now, cfg, integration_refs):
+    st = os.lstat(path)
+    age_hours = max(0.0, (now - st.st_mtime) / 3600.0)
+    doc, why = _read_session_git_doc(path)
+    if why:
+        return "skip", why, st, age_hours
+    state, reason = _classify_session_git_doc(
+        doc, age_hours, cfg, integration_refs)
+    return state, reason, st, age_hours
 
 
 def _session_git_history_max_bytes(cfg):
@@ -598,10 +656,18 @@ def _plan_session_git(policy, roots, now, tier, actions, plans, summary):
     history_max_bytes = _session_git_history_max_bytes(cfg)
     settled_hours = float(cfg.get("settled_after_hours", 24))
     latest_hours = float(cfg.get("latest_max_age_hours", 72))
+    source_gone_keep = int(cfg.get("source_gone_keep_per_session", 1))
+    if source_gone_keep < 1:
+        source_gone_keep = 1
+    session_max_age_hours = float(cfg.get("session_max_age_hours", 720))
     integration_refs = cfg.get("integration_refs") or [
         "refs/remotes/origin/main", "refs/remotes/origin/beta",
         "refs/heads/main", "refs/heads/beta"]
-    c = {"settled_after_hours": settled_hours}
+    c = {
+        "settled_after_hours": settled_hours,
+        "source_gone_after_hours": float(
+            cfg.get("source_gone_after_hours", 168)),
+    }
     root = roots["session_git"]
     ok, why = _safe_root_for_scan(root)
     if not ok:
@@ -621,6 +687,9 @@ def _plan_session_git(policy, roots, now, tier, actions, plans, summary):
         _emit(SA_OUT, "error", data_class="session-git", root=root,
               error=str(exc))
         return
+
+    sessions = {}
+    latest_files = []
     for entry in entries:
         try:
             if entry.is_symlink():
@@ -630,91 +699,186 @@ def _plan_session_git(policy, roots, now, tier, actions, plans, summary):
                     names = sorted(os.listdir(entry.path))
                 except OSError:
                     continue
-                hist = [n for n in names if SNAPSHOT_NAME_RE.match(n)]
                 hist_entries = []
-                for name in hist:
+                for name in names:
+                    if not SNAPSHOT_NAME_RE.match(name):
+                        continue
                     path = os.path.join(entry.path, name)
                     try:
                         st = os.lstat(path)
-                        if statmod.S_ISLNK(st.st_mode) or not statmod.S_ISREG(st.st_mode):
-                            continue
                     except OSError:
                         continue
-                    hist_entries.append((name, path, st))
-                # Newest-first contiguous protection: keep at most keep
-                # snapshots AND at most history_max_bytes total (always keep
-                # the newest snapshot even if it alone exceeds the budget).
-                protected = set()
-                if keep > 0:
-                    kept = 0
-                    kept_bytes = 0
-                    for name, path, st in reversed(hist_entries):
-                        if kept >= keep:
-                            break
-                        if kept > 0 and history_max_bytes > 0 \
-                                and kept_bytes + st.st_size > history_max_bytes:
-                            break
-                        protected.add(name)
-                        kept += 1
-                        kept_bytes += st.st_size
-                for name, path, st in hist_entries:
-                    if name in protected:
-                        _add_item(plans, "session-git", path, "skip", 0,
-                                  "keep-newest-per-session:%d" % keep,
-                                  mtime_ns=st.st_mtime_ns)
+                    if statmod.S_ISLNK(st.st_mode) \
+                            or not statmod.S_ISREG(st.st_mode):
                         continue
-                    state, reason, st, _ = _classify_session_git_file(
-                        path, now, c, integration_refs)
-                    mtime_ns = st.st_mtime_ns
-                    if state == "candidate":
-                        if actions["reclaim_session_git"]:
-                            candidates.append({
-                                "data_class": "session-git", "path": path,
-                                "action": "reclaim-session-git",
-                                "bytes": int(st.st_size),
-                                "reason": reason, "op": "delete_session_git",
-                                "meta": {"st": st}, "mtime_ns": mtime_ns,
-                            })
-                        else:
-                            _add_item(plans, "session-git", path, "skip", 0,
-                                      "defer-tier-%s-would-reclaim-session-git"
-                                      % tier, mtime_ns=mtime_ns)
-                    else:
-                        _add_item(plans, "session-git", path, "skip", 0,
-                                  reason, mtime_ns=mtime_ns)
+                    hist_entries.append((name, path, st))
+                sessions[entry.name] = hist_entries
             elif entry.is_file(follow_symlinks=False) \
                     and entry.name.endswith(".json") \
                     and not entry.name.startswith("."):
-                path = entry.path
-                st = os.lstat(path)
-                age_hours = max(0.0, (now - st.st_mtime) / 3600.0)
-                if age_hours < latest_hours:
-                    _add_item(plans, "session-git", path, "skip", 0,
-                              "keep-latest:age=%.2fh<%gh"
-                              % (age_hours, latest_hours),
-                              mtime_ns=st.st_mtime_ns)
-                    continue
-                state, reason, st, _ = _classify_session_git_file(
-                    path, now, c, integration_refs)
-                if state == "candidate":
-                    if actions["reclaim_session_git"]:
-                        candidates.append({
-                            "data_class": "session-git", "path": path,
-                            "action": "reclaim-session-git",
-                            "bytes": int(st.st_size), "reason": reason,
-                            "op": "delete_session_git",
-                            "meta": {"st": st},
-                            "mtime_ns": st.st_mtime_ns,
-                        })
-                    else:
-                        _add_item(plans, "session-git", path, "skip", 0,
-                                  "defer-tier-%s-would-reclaim-session-git"
-                                  % tier, mtime_ns=st.st_mtime_ns)
-                else:
-                    _add_item(plans, "session-git", path, "skip", 0,
-                              reason, mtime_ns=st.st_mtime_ns)
+                latest_files.append((entry.name, entry.path,
+                                     os.lstat(entry.path)))
         except OSError:
             continue
+
+    # Root latest files are rewritten every sync cycle; a fresh one marks
+    # the session in-flight even when its history dir was not touched.
+    recent_keys = set()
+    for name, path, st in latest_files:
+        if (now - st.st_mtime) / 3600.0 >= settled_hours:
+            continue
+        doc, _ = _read_session_git_doc(path)
+        if doc is None:
+            continue
+        sid, trace, _ = _snapshot_meta(doc)
+        for key in (sid, trace, name[:-5]):
+            if key:
+                recent_keys.add(key)
+
+    for name, hist_entries in sorted(sessions.items()):
+        if not hist_entries:
+            continue
+        newest_name, newest_path, newest_st = hist_entries[-1]
+        newest_age_h = max(0.0, (now - newest_st.st_mtime) / 3600.0)
+        newest_doc, newest_why = _read_session_git_doc(newest_path)
+        inflight = ""
+        if newest_age_h < settled_hours:
+            inflight = "keep-inflight-session:newest-age=%.2fh<%gh" % (
+                newest_age_h, settled_hours)
+        elif name in recent_keys:
+            inflight = "keep-inflight-session:latest-writer-recent"
+        elif newest_why:
+            inflight = "keep-inflight-session:newest-%s" % newest_why
+        elif newest_doc.get("dirty") is True:
+            inflight = "keep-inflight-session:dirty"
+        expired = (not inflight
+                   and newest_age_h >= session_max_age_hours)
+        source_gone = (newest_doc is not None
+                       and _snapshot_source_gone(newest_doc))
+        protected = set()
+        if inflight:
+            protected = {n for n, _, _ in hist_entries}
+        elif expired:
+            protected = set()
+        elif source_gone:
+            for n, _, _ in hist_entries[-source_gone_keep:]:
+                protected.add(n)
+        elif keep > 0:
+            # Newest-first contiguous protection: keep at most keep
+            # snapshots AND at most history_max_bytes total (always keep
+            # the newest snapshot even if it alone exceeds the budget).
+            kept = 0
+            kept_bytes = 0
+            for n, _, st in reversed(hist_entries):
+                if kept >= keep:
+                    break
+                if kept > 0 and history_max_bytes > 0 \
+                        and kept_bytes + st.st_size > history_max_bytes:
+                    break
+                protected.add(n)
+                kept += 1
+                kept_bytes += st.st_size
+        for n, path, st in hist_entries:
+            if n in protected:
+                if inflight:
+                    reason = inflight
+                elif source_gone and not expired:
+                    reason = "keep-newest-source-gone:%d" % source_gone_keep
+                else:
+                    reason = "keep-newest-per-session:%d" % keep
+                _add_item(plans, "session-git", path, "skip", 0, reason,
+                          mtime_ns=st.st_mtime_ns)
+                continue
+            state, reason, st, _ = _classify_session_git_file(
+                path, now, c, integration_refs)
+            mtime_ns = st.st_mtime_ns
+            if state in ("candidate", "source-gone"):
+                if actions["reclaim_session_git"]:
+                    candidates.append({
+                        "data_class": "session-git", "path": path,
+                        "action": "reclaim-session-git",
+                        "bytes": int(st.st_size), "reason": reason,
+                        "op": "delete_session_git",
+                        "meta": {"st": st}, "mtime_ns": mtime_ns,
+                    })
+                else:
+                    _add_item(plans, "session-git", path, "skip", 0,
+                              "defer-tier-%s-would-reclaim-session-git"
+                              % tier, mtime_ns=mtime_ns)
+            else:
+                _add_item(plans, "session-git", path, "skip", 0,
+                          reason, mtime_ns=mtime_ns)
+
+    for name, path, st in latest_files:
+        age_hours = max(0.0, (now - st.st_mtime) / 3600.0)
+        if age_hours < latest_hours:
+            _add_item(plans, "session-git", path, "skip", 0,
+                      "keep-latest:age=%.2fh<%gh" % (age_hours, latest_hours),
+                      mtime_ns=st.st_mtime_ns)
+            continue
+        doc, why = _read_session_git_doc(path)
+        if why:
+            _add_item(plans, "session-git", path, "skip", 0, why,
+                      mtime_ns=st.st_mtime_ns)
+            continue
+        if doc.get("dirty") is True:
+            _add_item(plans, "session-git", path, "skip", 0,
+                      "uncertain-dirty-worktree", mtime_ns=st.st_mtime_ns)
+            continue
+        sid, trace, at = _snapshot_meta(doc)
+        hist_entries = (sessions.get(sid) or sessions.get(trace)
+                        or sessions.get(name[:-5]) or [])
+        redundant = False
+        if hist_entries:
+            newest_doc, newest_why = _read_session_git_doc(
+                hist_entries[-1][1])
+            if newest_why or newest_doc is None \
+                    or newest_doc.get("dirty") is True:
+                _add_item(plans, "session-git", path, "skip", 0,
+                          "keep-latest-session:newest-uncertain",
+                          mtime_ns=st.st_mtime_ns)
+                continue
+            _, _, newest_at = _snapshot_meta(newest_doc)
+            if at > 0 and newest_at > 0:
+                redundant = newest_at >= at
+            else:
+                # Legacy snapshots may omit "at": compare mtimes instead.
+                redundant = hist_entries[-1][2].st_mtime >= st.st_mtime
+            newest_age_h = max(
+                0.0, (now - hist_entries[-1][2].st_mtime) / 3600.0)
+            if not redundant and newest_age_h < session_max_age_hours:
+                _add_item(plans, "session-git", path, "skip", 0,
+                          "keep-latest-session:age=%.2fh<%gh" % (
+                              newest_age_h, session_max_age_hours),
+                          mtime_ns=st.st_mtime_ns)
+                continue
+        elif age_hours < session_max_age_hours:
+            _add_item(plans, "session-git", path, "skip", 0,
+                      "keep-latest-orphan:age=%.2fh<%gh" % (
+                          age_hours, session_max_age_hours),
+                      mtime_ns=st.st_mtime_ns)
+            continue
+        state, reason, st, _ = _classify_session_git_file(
+            path, now, c, integration_refs)
+        if state in ("candidate", "source-gone"):
+            if redundant:
+                reason = "%s:latest-redundant-history-newer" % reason
+            if actions["reclaim_session_git"]:
+                candidates.append({
+                    "data_class": "session-git", "path": path,
+                    "action": "reclaim-session-git",
+                    "bytes": int(st.st_size), "reason": reason,
+                    "op": "delete_session_git",
+                    "meta": {"st": st}, "mtime_ns": st.st_mtime_ns,
+                })
+            else:
+                _add_item(plans, "session-git", path, "skip", 0,
+                          "defer-tier-%s-would-reclaim-session-git"
+                          % tier, mtime_ns=st.st_mtime_ns)
+        else:
+            _add_item(plans, "session-git", path, "skip", 0, reason,
+                      mtime_ns=st.st_mtime_ns)
+
     candidates.sort(key=lambda x: (x["mtime_ns"], x["path"]))
     plans.extend(candidates)
 
@@ -1170,6 +1334,83 @@ def _apply_cap(plans, cap_bytes, out):
     return cap_hits
 
 
+def _watermark_projection(free_bytes, planned_bytes, cap_bytes, low_gib,
+                          critical_gib, applied=False, cap_hits=0,
+                          missing_roots=0, errors=0):
+    """Project one round against the 9.5/8.5 GiB watermark from real rows.
+
+    ``planned_bytes`` is the uncapped sum of selected item bytes and
+    ``cap_bytes`` is the cap actually enforced.  The result is explicitly a
+    projection (measured free + this round's capped plan), not a claim that
+    those bytes were reclaimed.  It answers the operational question the
+    summary alone did not: after this round, how far is the disk still from
+    the low watermark, and how many further capped rounds are needed?
+    """
+    try:
+        low = int(float(low_gib) * GIB)
+        crit = int(float(critical_gib) * GIB)
+    except (TypeError, ValueError):
+        low, crit = int(9.5 * GIB), int(8.5 * GIB)
+    if free_bytes is None:
+        return {
+            "known": False,
+            "basis": "no-measured-free-bytes",
+            "low_target_bytes": low,
+            "critical_target_bytes": crit,
+            "blockers": ["free-bytes-unknown"],
+            "next_round_required": None,
+        }
+    free = max(0, int(free_bytes))
+    planned = max(0, int(planned_bytes or 0))
+    cap = None if cap_bytes is None else max(0, int(cap_bytes))
+    reclaimable = planned if cap is None else min(planned, cap)
+    projected = free + reclaimable
+    remaining_low = max(0, low - projected)
+    remaining_crit = max(0, crit - projected)
+
+    def rounds_needed(remaining):
+        if remaining <= 0:
+            return 0
+        if cap is None or cap <= 0:
+            return None
+        return (remaining + cap - 1) // cap
+
+    blockers = []
+    if projected < low:
+        if cap is not None and planned > cap:
+            blockers.append("round-cap")
+        else:
+            blockers.append("insufficient-reclaimable")
+        if missing_roots:
+            blockers.append("missing-roots")
+        if errors:
+            blockers.append("plan-errors")
+    if not applied:
+        blockers.append("apply-not-requested")
+    return {
+        "known": True,
+        "basis": "measured-free+selected-plan-bytes-after-round-cap",
+        "free_bytes": free,
+        "planned_reclaim_bytes": planned,
+        "reclaimable_this_round_bytes": reclaimable,
+        "cap_bytes": cap,
+        "cap_hits": int(cap_hits),
+        "projected_free_bytes": projected,
+        "low_target_bytes": low,
+        "critical_target_bytes": crit,
+        "deficit_to_low_bytes": max(0, low - free),
+        "deficit_to_critical_bytes": max(0, crit - free),
+        "projected_deficit_to_low_bytes": remaining_low,
+        "projected_deficit_to_critical_bytes": remaining_crit,
+        "rounds_to_low": rounds_needed(remaining_low),
+        "rounds_to_critical": rounds_needed(remaining_crit),
+        "single_round_can_reach_low": projected >= low,
+        "single_round_can_reach_critical": projected >= crit,
+        "next_round_required": projected < low,
+        "blockers": blockers,
+    }
+
+
 def _apply_transcript_archive(item, roots, now, settle_seconds):
     path = item["path"]
     meta = item["meta"]
@@ -1335,6 +1576,7 @@ def _heartbeat_doc(s):
         "alert_written": s.get("alert_written"),
         "watermark": s.get("watermark"),
         "threshold_hits": s.get("threshold_hits"),
+        "watermark_projection": s.get("watermark_projection"),
         "retention_source": (s.get("retention") or {}).get("source"),
         "shadow_exit_date": (s.get("shadow") or {}).get("exit_date"),
         "shadow_owner": (s.get("shadow") or {}).get("owner"),
@@ -1342,7 +1584,8 @@ def _heartbeat_doc(s):
     }
 
 
-def _write_shadow_records(path, policy, tier, now, plans, mode="dry-run"):
+def _write_shadow_records(path, policy, tier, now, plans, mode="dry-run",
+                          projection=None):
     """Persist the dry-run would-delete list + amount (shadow records).
 
     The shadow mode has an explicit exit: policy.shadow.exit_date and
@@ -1373,7 +1616,11 @@ def _write_shadow_records(path, policy, tier, now, plans, mode="dry-run"):
         "would_delete": would,
         "would_delete_count": len(would),
         "would_reclaim_bytes": int(total),
+        "watermark_projection": projection,
         "exit_date": shadow.get("exit_date", "2026-12-28"),
+        "verify_within_hours": int(shadow.get("verify_within_hours", 24)),
+        "halt_rollback_within_hours": int(
+            shadow.get("halt_rollback_within_hours", 24)),
         "cutover_condition": shadow.get("cutover_condition", ""),
         "owner": shadow.get("owner", "keeper/main-session"),
         "policy_source": shadow.get("records_path", path),
@@ -1502,6 +1749,12 @@ def _attach_policy_metadata(s, policy, policy_path, roots, cap, cap_source,
                 "history_max_bytes": _session_git_history_max_bytes(gcfg),
                 "settled_after_hours": gcfg.get("settled_after_hours", 24),
                 "latest_max_age_hours": gcfg.get("latest_max_age_hours", 72),
+                "source_gone_after_hours": gcfg.get(
+                    "source_gone_after_hours", 168),
+                "source_gone_keep_per_session": gcfg.get(
+                    "source_gone_keep_per_session", 1),
+                "session_max_age_hours": gcfg.get(
+                    "session_max_age_hours", 720),
             },
             "lane_inbox": {
                 "settled_after_hours": (policy.get("lane_inbox", {}) or {}).get(
@@ -1525,6 +1778,9 @@ def _attach_policy_metadata(s, policy, policy_path, roots, cap, cap_source,
     s["shadow"] = {
         "records_path": shadow.get("records_path"),
         "exit_date": shadow.get("exit_date"),
+        "verify_within_hours": shadow.get("verify_within_hours", 24),
+        "halt_rollback_within_hours": shadow.get(
+            "halt_rollback_within_hours", 24),
         "cutover_condition": shadow.get("cutover_condition"),
         "owner": shadow.get("owner"),
         "enforced": True,
@@ -1908,12 +2164,34 @@ def main(argv=None, out=print):
                 item["bytes"] = 0
                 item["op"] = None
                 protected_hits += 1
+        planned_before_cap = sum(int(it["bytes"]) for it in plans
+                                 if it["action"] != "skip")
         cap_hits = _apply_cap(plans, cap, out)
+        wm = policy.get("watermark", {}) if isinstance(policy, dict) else {}
+        projection = _watermark_projection(
+            free_bytes, planned_before_cap, cap,
+            wm.get("low_below_gib", 9.5), wm.get("critical_below_gib", 8.5),
+            applied=args.apply, cap_hits=cap_hits,
+            missing_roots=summary["missing_roots"], errors=summary["errors"])
+        _emit(out, "watermark_projection",
+              state=("reachable" if projection.get("single_round_can_reach_low")
+                     else "deficit"),
+              free_bytes=projection.get("free_bytes"),
+              planned_reclaim_bytes=projection.get("planned_reclaim_bytes"),
+              reclaimable_this_round_bytes=projection.get(
+                  "reclaimable_this_round_bytes"),
+              cap_bytes=projection.get("cap_bytes"),
+              projected_free_bytes=projection.get("projected_free_bytes"),
+              deficit_to_low_bytes=projection.get("deficit_to_low_bytes"),
+              rounds_to_low=projection.get("rounds_to_low"),
+              next_round_required=projection.get("next_round_required"),
+              blockers=projection.get("blockers"))
         shadow_doc = None
         if args.shadow_records and not args.apply:
             try:
                 shadow_doc = _write_shadow_records(
-                    args.shadow_records, policy, tier, now, plans)
+                    args.shadow_records, policy, tier, now, plans,
+                    projection=projection)
             except Exception as exc:
                 summary["errors"] += 1
                 _emit(out, "error", error="shadow-records-failed:%s" % exc)
@@ -1988,6 +2266,12 @@ def main(argv=None, out=print):
                 "would_reclaim_bytes") if shadow_doc else None,
             "shadow_exit_date": ((policy.get("shadow") or {}).get(
                 "exit_date") if isinstance(policy, dict) else None),
+            "shadow_verify_within_hours": ((policy.get("shadow") or {}).get(
+                "verify_within_hours") if isinstance(policy, dict) else None),
+            "shadow_halt_rollback_within_hours": ((
+                policy.get("shadow") or {}).get(
+                    "halt_rollback_within_hours")
+                if isinstance(policy, dict) else None),
             "shadow_owner": ((policy.get("shadow") or {}).get(
                 "owner") if isinstance(policy, dict) else None),
             "reclaimed_bytes": int(reclaimed),
@@ -1998,6 +2282,7 @@ def main(argv=None, out=print):
             "errors": summary["errors"],
             "items": len(plans),
             "now": int(now),
+            "watermark_projection": projection,
             "limit_hits": {
                 "round_cap": int(cap_hits),
                 "protected_paths": int(protected_hits),

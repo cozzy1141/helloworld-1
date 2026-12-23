@@ -280,6 +280,40 @@ class DiskRetentionTest(unittest.TestCase):
         self.assertEqual(s3.get("actions"), 0)
         self.assertTrue(all(p.exists() for p in self.unmerged_paths))
 
+    def test_watermark_projection_counts_deficit_and_rounds(self):
+        shadow = self.tmp / "shadow-projection.json"
+        heartbeat = self.tmp / "heartbeat-projection.json"
+        proc, events = self.run_tool(
+            "--disk-free-gib", "5.0", "--shadow-records", str(shadow),
+            "--heartbeat", str(heartbeat))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        s = self.summary(events)
+        p = s.get("watermark_projection") or {}
+        self.assertTrue(p.get("known"), p)
+        gib = 1 << 30
+        self.assertEqual(p["free_bytes"], 5 * gib)
+        self.assertEqual(p["low_target_bytes"], int(9.5 * gib))
+        self.assertEqual(p["deficit_to_low_bytes"], int(4.5 * gib))
+        self.assertEqual(p["cap_bytes"], 2 * gib)
+        self.assertGreater(p["planned_reclaim_bytes"], 0)
+        self.assertEqual(
+            p["reclaimable_this_round_bytes"],
+            min(p["planned_reclaim_bytes"], p["cap_bytes"]))
+        self.assertEqual(
+            p["projected_free_bytes"],
+            p["free_bytes"] + p["reclaimable_this_round_bytes"])
+        self.assertFalse(p["single_round_can_reach_low"])
+        self.assertTrue(p["next_round_required"])
+        self.assertIn("insufficient-reclaimable", p["blockers"])
+        self.assertIn("apply-not-requested", p["blockers"])
+        shadow_doc = json.loads(shadow.read_text())
+        self.assertEqual(shadow_doc["watermark_projection"]["rounds_to_low"],
+                         p["rounds_to_low"])
+        heartbeat_doc = json.loads(heartbeat.read_text())
+        self.assertEqual(
+            heartbeat_doc["watermark_projection"]["deficit_to_low_bytes"],
+            p["deficit_to_low_bytes"])
+
     def test_tiers_normal_low_critical_and_escape_logged(self):
         # normal: transcripts archive only; backups/session-git deferred
         proc, ev = self.run_tool("--disk-free-gib", "100")
@@ -1004,6 +1038,37 @@ class LaneInboxToctouTest(unittest.TestCase):
         self.assertTrue(self.lane.exists(), "unclassified event was deleted")
         self.assertTrue(any("-blocked-" in p.name
                             for p in self.lane.iterdir()))
+
+
+class WatermarkProjectionTest(unittest.TestCase):
+    """Round-cap/deficit arithmetic must be explicit, never a PASS guess."""
+
+    def setUp(self):
+        self.mod = _load_retention_tool()
+        self.gib = 1 << 30
+
+    def test_round_cap_and_rounds(self):
+        p = self.mod._watermark_projection(
+            5 * self.gib, 6 * self.gib, 2 * self.gib, 9.5, 8.5, applied=True)
+        self.assertEqual(p["reclaimable_this_round_bytes"], 2 * self.gib)
+        self.assertEqual(p["projected_free_bytes"], 7 * self.gib)
+        self.assertEqual(p["rounds_to_low"], 2)  # 2.5 GiB left -> two rounds
+        self.assertEqual(p["rounds_to_critical"], 1)  # 1.5 GiB left
+        self.assertIn("round-cap", p["blockers"])
+        self.assertNotIn("apply-not-requested", p["blockers"])
+
+    def test_unknown_free_bytes_is_not_pass(self):
+        p = self.mod._watermark_projection(
+            None, 10, 2 * self.gib, 9.5, 8.5, applied=True)
+        self.assertFalse(p["known"])
+        self.assertIsNone(p["next_round_required"])
+        self.assertIn("free-bytes-unknown", p["blockers"])
+
+    def test_zero_cap_makes_no_finite_rounds_claim(self):
+        p = self.mod._watermark_projection(
+            3 * self.gib, 1 * self.gib, 0, 9.5, 8.5, applied=True)
+        self.assertEqual(p["reclaimable_this_round_bytes"], 0)
+        self.assertIsNone(p["rounds_to_low"])
 
 
 if __name__ == "__main__":
