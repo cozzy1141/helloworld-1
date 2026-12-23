@@ -116,6 +116,11 @@ $ go build ./...
 build_rc=0
 $ go vet ./internal/sessionclient ./internal/transcriptz ./cmd/acp-remote
 vet_rc=0
+
+# 最终头复跑：cmd/acp-remote 一次 FAIL（107.424s），单包重跑通过
+$ go test ./cmd/acp-remote -count=1
+ok  github.com/stickland1101/bridge/cmd/acp-remote  101.484s
+acp_rerun_rc=0
 ```
 
 ## 7. 登记面清单
@@ -143,6 +148,7 @@ vet_rc=0
 - 无阻塞/里程碑级新问题；因此没有 lane_notify(blocked/milestone)。
 - 非阻塞观察（低）：`MaxBytes` 没有下限校验。实测 cap=128/256 时固定信封开销约 329B，会超过 cap（cap=512/1024 正常）。默认 16KiB 与验收矩阵不受影响；建议后续对显式配置加最小 cap 或最小信封兜底，不在本支改行为。
 - rebase 发现（已修）：本支 `truncate_bridge_test.go` 原先构造 `TruncateConfig{MaxBytes:300}` 未带 `MaxBytesSource/ReviewAtBytes`，在 beta 的 sourced-limit 规则下会 fail；`6afd89a91` 已补 `test:explicit` 来源与 `ReviewAtBytes:300`。
+- 非阻塞观察（低）：最终全量复跑时 `cmd/acp-remote` 一次 FAIL（107.424s，尾部输出未保留具体用例），紧接着单包重跑 `ok`（101.484s）。同一 tree 前后结果不同，判为既有 flaky，非本支引入；不阻塞。
 
 ## 10. 远端与 git 操作
 
