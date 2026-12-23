@@ -94,7 +94,7 @@ func cleanDirectFetchRepo(req gitCredRequest) (string, bool) {
 	return parts[0] + "/" + parts[1], true
 }
 
-func directFetchExchangeURL(rawBroker string) (string, bool) {
+func brokerDataPlaneURL(rawBroker, path string) (string, bool) {
 	raw := strings.TrimSpace(rawBroker)
 	if raw == "" {
 		raw = DefaultBrokerURL
@@ -103,9 +103,96 @@ func directFetchExchangeURL(rawBroker string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	u.Path = strings.TrimRight(u.Path, "/") + credbroker.DirectFetchPath
+	u.Path = strings.TrimRight(u.Path, "/") + path
 	u.RawPath = ""
 	return u.String(), true
+}
+
+func directFetchExchangeURL(rawBroker string) (string, bool) {
+	return brokerDataPlaneURL(rawBroker, credbroker.DirectFetchPath)
+}
+
+// capabilitySelfPath is the data-plane endpoint that reports the presented
+// capability's own binding. The helper reads the binding from the broker, never
+// from the requested URL, so a capability issued for another repository fails
+// closed before any installation token is minted.
+const capabilitySelfPath = "/v1/capability/self"
+
+func capabilitySelfURL(rawBroker string) (string, bool) {
+	return brokerDataPlaneURL(rawBroker, capabilitySelfPath)
+}
+
+func brokerHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout: 15 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return errors.New("direct fetch: redirect refused")
+		},
+	}
+}
+
+// normalizeCapabilityRepo accepts only an exact single-repository binding
+// (owner/name, optional .git). Wildcards, extra segments and malformed names
+// are rejected; the result is lower-case for GitHub's case-insensitive match.
+func normalizeCapabilityRepo(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.ContainsAny(s, " \t\r\n*?[]\\") {
+		return "", false
+	}
+	owner, name, ok := strings.Cut(s, "/")
+	if !ok || strings.Contains(name, "/") {
+		return "", false
+	}
+	name = strings.TrimSuffix(name, ".git")
+	if !validOwnerRepoPart(owner) || !validOwnerRepoPart(name) {
+		return "", false
+	}
+	return strings.ToLower(owner + "/" + name), true
+}
+
+// fetchCapabilityRepoBinding asks the broker what this capability is bound to.
+// It sends the capability only in the Authorization header and refuses any
+// non-200, redirect, malformed or non-git answer.
+func fetchCapabilityRepoBinding(ctx context.Context, brokerRaw, capabilityToken string) (string, bool) {
+	if !strings.HasPrefix(capabilityToken, "cbt_") || !validCredentialOutputValue(capabilityToken, 4096) {
+		return "", false
+	}
+	endpoint, ok := capabilitySelfURL(brokerRaw)
+	if !ok {
+		return "", false
+	}
+	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return "", false
+	}
+	req.Header.Set("Authorization", "Bearer "+capabilityToken)
+	req.Header.Set("Accept", "application/json")
+	resp, err := brokerHTTPClient().Do(req)
+	if err != nil {
+		return "", false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", false
+	}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	var out struct {
+		Kind   string `json:"kind"`
+		Repo   string `json:"repo"`
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return "", false
+	}
+	if !strings.EqualFold(strings.TrimSpace(out.Kind), "git") {
+		return "", false
+	}
+	if st := strings.ToLower(strings.TrimSpace(out.Status)); st != "" && st != "active" {
+		return "", false
+	}
+	return normalizeCapabilityRepo(out.Repo)
 }
 
 func validCredentialOutputValue(v string, max int) bool {
@@ -144,13 +231,7 @@ func exchangeDirectFetchToken(ctx context.Context, brokerRaw, capabilityToken, r
 	req.Header.Set("Authorization", "Bearer "+capabilityToken)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	client := &http.Client{
-		Timeout: 15 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return errors.New("direct fetch: redirect refused")
-		},
-	}
-	resp, err := client.Do(req)
+	resp, err := brokerHTTPClient().Do(req)
 	if err != nil {
 		return "", errors.New("direct fetch: broker exchange failed")
 	}
@@ -178,8 +259,22 @@ func runDirectFetchHelper(req gitCredRequest, getenv func(string) string, stdout
 		return 1
 	}
 	token := strings.TrimSpace(getenv(EnvCredToken))
+	// Only a broker capability is accepted here: a static PAT or SSH-style
+	// credential is never a fallback when the capability is missing/malformed.
+	if !strings.HasPrefix(token, "cbt_") || !validCredentialOutputValue(token, 4096) {
+		return 1
+	}
+	bound, ok := fetchCapabilityRepoBinding(context.Background(), getenv(EnvCredURL), token)
+	if !ok || bound != strings.ToLower(repo) {
+		return 1
+	}
 	instToken, err := exchangeDirectFetchToken(context.Background(), getenv(EnvCredURL), token, repo)
 	if err != nil {
+		return 1
+	}
+	// A broker capability (including the presented one) must never be
+	// forwarded to github.com as if it were an upstream credential.
+	if !validCredentialOutputValue(instToken, 4096) || isCapabilityToken(instToken) {
 		return 1
 	}
 	fmt.Fprintf(stdout, "username=%s\npassword=%s\n", DefaultCredUsername, instToken)
@@ -203,10 +298,11 @@ func InstallDirectFetchRewrite(gitconfigPath, brokerURL string) error {
 	if err := EnsureGitConfig(gitconfigPath); err != nil {
 		return err
 	}
-	// Remove our GitHub values from the broker insteadOf key so fetch no
-	// longer goes through the broker; keep unrelated user insteadOf entries.
+	// Remove only the HTTPS GitHub fetch rewrite from the broker insteadOf key
+	// so fetch goes direct; the SSH rewrite stays as an escape hatch and
+	// unrelated user insteadOf entries are never touched.
 	if err := removeGitConfigValues(gitconfigPath, "url."+prefix+".insteadOf", func(v string) bool {
-		return v == gitHubURLPrefix || v == gitHubSSHPrefix
+		return v == gitHubURLPrefix
 	}); err != nil {
 		return err
 	}
@@ -236,11 +332,11 @@ func InstallDirectFetchRewrite(gitconfigPath, brokerURL string) error {
 		return err
 	}
 
-	// Verify the persisted contract: no GitHub broker insteadOf values and
-	// direct URL expansion does not resolve to the broker.
+	// Verify the persisted contract: the HTTPS fetch rewrite is gone (the SSH
+	// escape may remain) and direct URL expansion does not resolve to the broker.
 	for _, v := range gitConfigValues(gitconfigPath, "url."+prefix+".insteadOf") {
-		if v == gitHubURLPrefix || v == gitHubSSHPrefix {
-			return errors.New("credtools: direct-fetch gitconfig retained a GitHub broker insteadOf")
+		if v == gitHubURLPrefix {
+			return errors.New("credtools: direct-fetch gitconfig retained the GitHub fetch insteadOf")
 		}
 	}
 	if vals := gitConfigValues(gitconfigPath, pushKey); len(vals) != 2 {

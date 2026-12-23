@@ -19,16 +19,20 @@ directly to `github.com` instead of through the broker HTTP git relay:
   pre-expiry guard and never logged. Revocation settles via
   `DELETE /installation/token`.
 * The lane helper (`cred-git-helper --direct`) accepts only a clean HTTPS
-  `github.com` URL, exchanges the broker capability for the repo-scoped token,
-  and emits `username=x-access-token`. `store`/`erase` are no-ops and malformed
-  or mismatched requests fail closed with exit 1. No token is written to git
+  `github.com` URL, first asks `GET /v1/capability/self` what the capability is
+  bound to (must be `kind=git` and exactly the requested single repository),
+  then exchanges the broker capability for the repo-scoped token, and emits
+  `username=x-access-token`. `store`/`erase` are no-ops and malformed,
+  mismatched, or unavailable-binding requests fail closed with exit 1. It never
+  falls back to a static PAT or SSH credential. No token is written to git
   config, the URL, argv, a file, or logs.
 * Lane gitconfig keeps fetch on `https://github.com/`, sets
   `credential.https://github.com.useHttpPath=true`, and rewrites **push** to the
   broker with `url.<broker>.pushInsteadOf` so `ref_allow` enforcement remains
   on every push. `bridge cred install` and the credgate refresh/spawn path both
   honour the flag; flag off keeps the legacy `url.<broker>.insteadOf` rewrite
-  and host-gated helper behavior unchanged.
+  and host-gated helper behavior unchanged. Direct mode removes only the
+  HTTPS GitHub `insteadOf`; the SSH rewrite stays as an escape hatch.
 
 Repo-id map used by the mint (one exact repository id per request):
 
@@ -53,7 +57,8 @@ Repo-id map used by the mint (one exact repository id per request):
    to other lanes), then run `bridge cred install` / let credgate refresh
    install the config rewrite.
 4. Verify before traffic:
-   * `git config --get-all url.<broker>.insteadOf` has no `github.com` value;
+   * `git config --get-all url.<broker>.insteadOf` has no
+     `https://github.com/` value (the `git@github.com:` escape may remain);
    * `git config --get-all url.<broker>.pushInsteadOf` has both
      `https://github.com/` and `git@github.com:`;
    * `credential.https://github.com.helper` is `!cred-git-helper --direct`,
