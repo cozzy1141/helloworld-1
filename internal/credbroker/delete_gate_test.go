@@ -222,12 +222,14 @@ func TestBranchDeleteGateEnforceUnknownDenies(t *testing.T) {
 }
 
 // TestBranchDeleteGateEnforceAllPassDeletes: with the tables present and no
-// matching open rows, a merged branch passes every gate and is deleted.
+// matching open rows, a merged branch passes every gate and is deleted once
+// the independent true-delete switch is armed.
 func TestBranchDeleteGateEnforceAllPassDeletes(t *testing.T) {
 	x := newDeleteMergedTest(t)
 	head := x.createMergedBranch("fix/gate-pass", "main")
 	t.Setenv("BRIDGE_DB", newGateDB(t, nil, nil))
 	t.Setenv(gateEnv, "enforce")
+	t.Setenv(trueEnv, "on")
 
 	status, body := x.post(deleteMergedRequest{
 		Mode: "manual", Repo: "owner/demo", Branch: "fix/gate-pass", ExpectedHead: head,
