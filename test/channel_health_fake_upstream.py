@@ -2,7 +2,7 @@
 """Local fake OpenAI-compatible upstream for channel-health smoke tests.
 
 No real network/upstream is contacted. Control endpoint:
-  GET /__control?key=ds&mode=ok|auth|rate|down|slow
+  GET /__control?key=ds&mode=ok|auth|payment|rate|down|slow|tool_rate
 Modes can be changed per channel key.
 """
 import json
@@ -42,7 +42,7 @@ class Handler(BaseHTTPRequestHandler):
             q = parse_qs(u.query)
             key = (q.get("key") or [""])[0]
             mode = (q.get("mode") or [""])[0]
-            if key not in MODES or mode not in {"ok", "auth", "payment", "rate", "down", "slow"}:
+            if key not in MODES or mode not in {"ok", "auth", "payment", "rate", "down", "slow", "tool_rate"}:
                 self._send(400, {"error": {"code": "BAD_CONTROL"}})
                 return
             with LOCK:
@@ -102,7 +102,7 @@ class Handler(BaseHTTPRequestHandler):
             # 402 is a one-confirmation auth/payment failure like 401.
             self._send(402, {"error": {"code": "PAYMENT_REQUIRED", "message": "RAW_BODY_LEAK_MARKER " + auth}})
             return
-        if mode == "rate":
+        if mode == "rate" or (mode == "tool_rate" and is_tool):
             self._send(429, {"error": {"code": "RATE_LIMITED", "message": "RAW_BODY_LEAK_MARKER"}})
             return
         if mode == "down":
