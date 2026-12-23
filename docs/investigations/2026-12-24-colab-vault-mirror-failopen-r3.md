@@ -1,3 +1,13 @@
+---
+kind: investigation
+title: COLAB-VAULT-MIRROR-R3 settlement (vault mirror fail-open)
+status: active
+created: 2026-12-24
+updated: 2026-12-24
+owners: [bridge]
+tags: [evidence, colab-lab, credential]
+---
+
 # COLAB-VAULT-MIRROR-R3 结算（vault mirror fail-open）
 
 - Lane / branch：`fix/colab-vault-mirror-failopen-r3-20261224`
@@ -56,17 +66,13 @@ vault mirror 写失败秒死租约的取证。
 是同仓库调查文档记录的 trace：
 
 ```
-12:39:23Z trace=eb9cf381 stage=capability outcome=refuse backend=temp-mirror
-          err=... lease-colab-lab.token: no such file or directory
-12:49:10Z trace=eb9cf381 error_code=dispatch_queue_exhausted class=transient
-          reason=transient_retry_budget_exhausted
-          err=checkout 未就绪，租约已隔离: 工作区目录不存在
-```
-
-以及候选遍历中的：
-
-```
-stage=checkout outcome=next error_code=checkout_not_ready backend=colab
+12:36:25Z trace=3ef945f5 stage=checkout outcome=not_ready backend=kaggle-balsercamps-3 path=/work/colab-lab reason=工作区目录不存在
+12:36:29Z trace=3ef945f5 stage=checkout outcome=quarantine backend=kaggle-balsercamps-4 path=/work/colab-lab reason=工作区目录不存在
+12:36:32Z trace=3ef945f5 stage=checkout outcome=next backend=colab ... err=checkout 未就绪，租约已隔离: 工作区目录不存在
+12:36:37Z trace=3ef945f5 stage=capability outcome=fatal backend=temp-mirror err=... lease-colab-lab.token: no such file or directory
+12:39:22Z trace=eb9cf381 stage=checkout outcome=allow_unknown backend=temp-mirror path=/work/colab-lab ...
+12:39:23Z trace=eb9cf381 stage=capability outcome=refuse backend=temp-mirror err=... lease-colab-lab.token: no such file or directory
+12:49:10Z trace=eb9cf381 stage=checkout outcome=fail error_code=dispatch_queue_exhausted ... reason=transient_retry_budget_exhausted err=checkout 未就绪，租约已隔离: 工作区目录不存在
 ```
 
 （以上为调查文档 `docs/investigations/2026-12-23-spawn-folder-landing.md` 的引用，
@@ -83,8 +89,9 @@ stage=checkout outcome=next error_code=checkout_not_ready backend=colab
 补充：temp-mirror 上 checkout 存在但 `lease-colab-lab.token` 缺失，capability 阶段
 `outcome=fatal`；两条路径都没有同时满足，所以“换一个候选”也救不回来。
 
-**id 级映射（8501/8475 → trace/backend）＝ UNKNOWN**：`dispatch-decision` 缺
-folder/project/workdir 字段，且本环境无 codeg DB；不能把上面的 trace 强行认领为 8501。
+**id 级映射（8501/8475 → trace/backend）＝ UNKNOWN**：调查文档自己列的是
+8386/8387/8396/8397，并注明与 trace 的一一对应 UNKNOWN；`dispatch-decision` 缺
+folder/project/workdir 字段，且本环境无 codeg DB，不能把上面的 trace 强行认领为 8501。
 
 ### 建议（未在本 lane 实现）
 
@@ -222,6 +229,9 @@ $ git fetch --filter=tree:0 origin beta:refs/remotes/origin/beta-r3
   → new branch, rc=0
 $ git worktree add -b fix/colab-vault-mirror-failopen-r3-20261224 <tmp> origin/beta-r3
   → HEAD 5931b059c, rc=0
+$ bridge docs index -dir . -json
+  {"ok": true, ..., "lag": 4371543474, "over_sla": false, "scan_time": 2294327}
+  rc=0    # 本文件已进入 docs/investigations/INDEX.md（生成物，未提交）
 ```
 
 （单测/构建不能替代真实冒烟；本次没有可跑的 colab 真 lane。）
