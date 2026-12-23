@@ -400,6 +400,15 @@ func (l *Ledger) register(ctx context.Context, in RegisterInput) (Lane, bool, bo
 			}
 		}
 		if target != "" && target != x.State {
+			// queued is the initial state: no transition leads back to it.
+			// A queue mirror (or a requeued ticket) may lag behind a lane
+			// that already progressed; ignoring the hint keeps the lane from
+			// being demoted and stops one illegal_transition event per pass.
+			if target == StateQueued {
+				target = ""
+			}
+		}
+		if target != "" && target != x.State {
 			if !CanTransition(x.State, target) {
 				rejectedFrom, rejectedTo = x.State, target
 				return fmt.Errorf("%w: %s -> %s", ErrTransition, x.State, target)
