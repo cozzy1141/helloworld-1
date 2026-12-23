@@ -286,7 +286,7 @@ func runOptimized(o options) error {
 			return err
 		}
 		proc, err := transcriptz.NewProcessor(transcriptz.TruncateConfig{
-			MaxBytes: 8 << 10, HeadBytes: 256, TailBytes: 128, ArtifactDir: artDir,
+			MaxBytes: 8 << 10, MaxBytesSource: "acceptance:probe", ReviewAtBytes: 8 << 10, HeadBytes: 256, TailBytes: 128, ArtifactDir: artDir,
 		})
 		if err != nil {
 			l.Close()
@@ -396,7 +396,7 @@ func measuredWindow(o options) (float64, int64, error) {
 		if err != nil {
 			return 0, 0, err
 		}
-		p, err := transcriptz.NewProcessor(transcriptz.TruncateConfig{MaxBytes: 8 << 10, ArtifactDir: art})
+		p, err := transcriptz.NewProcessor(transcriptz.TruncateConfig{MaxBytes: 8 << 10, MaxBytesSource: "acceptance:probe", ReviewAtBytes: 8 << 10, ArtifactDir: art})
 		if err != nil {
 			return 0, 0, err
 		}

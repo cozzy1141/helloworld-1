@@ -109,21 +109,29 @@ func TestTermDisplayPiSequence(t *testing.T) {
 		t.Fatalf("tool_call 只剩 terminal 项时应去掉 content 字段，got %v", u0["content"])
 	}
 
-	// 中间更新（小增长）不注入 content。
+	// 增量注入：每次只发尚未发送的片段，拼接后等于完整文本一次。
 	u1 := tdParseUpdate(t, got[1])
-	if _, has := u1["content"]; has {
-		t.Fatalf("小增长不应注入 content，got %v", u1["content"])
+	if txt := tdTextOf(t, u1); txt != "hello " {
+		t.Fatalf("第一次增量=%q，期望 hello ", txt)
+	}
+	u2 := tdParseUpdate(t, got[2])
+	if txt := tdTextOf(t, u2); txt != "world\n" {
+		t.Fatalf("第二次增量=%q，期望 world\\n", txt)
 	}
 
-	// 最终更新：注入累积全文 + 退出码行，rawOutput 同步，_meta 保留。
+	// 最终更新：只发退出码行（内容已增量发过），不重复全文。
 	u3 := tdParseUpdate(t, got[3])
 	text := tdTextOf(t, u3)
-	want := "hello world\n\n\nCommand exited with code 1"
+	want := "\n\nCommand exited with code 1"
 	if text != want {
 		t.Fatalf("最终 content 文本=%q，期望 %q", text, want)
 	}
-	if u3["rawOutput"] != want {
-		t.Fatalf("rawOutput=%v，期望累积全文 %q", u3["rawOutput"], want)
+	all := tdTextOf(t, u1) + tdTextOf(t, u2) + text
+	if full := "hello world\n\n\nCommand exited with code 1"; all != full {
+		t.Fatalf("增量拼接=%q，期望完整文本 %q", all, full)
+	}
+	if _, has := u3["rawOutput"]; has {
+		t.Fatalf("内容已增量回传时 rawOutput 不应重复全文，got %v", u3["rawOutput"])
 	}
 	items := tdContentText(t, u3)
 	if len(items) != 1 || items[0]["type"] != "content" {
@@ -170,9 +178,13 @@ func TestTermDisplayQoderSequence(t *testing.T) {
 		if ri["command"] != "echo hi" {
 			t.Fatalf("已有 rawInput 不应被改写，got %v", u0["rawInput"])
 		}
+		uM := tdParseUpdate(t, got[1])
+		if txt := tdTextOf(t, uM); txt != "hi\n" {
+			t.Fatalf("增量 content 文本=%q，期望 hi\\n", txt)
+		}
 		uF := tdParseUpdate(t, got[2])
-		if txt := tdTextOf(t, uF); txt != "hi\n" {
-			t.Fatalf("最终 content 文本=%q，期望 hi\\n（completed+exit 0 不追加退出码行）", txt)
+		if _, has := uF["content"]; has {
+			t.Fatalf("最终更新无新内容时不应重复注入，got %v", uF["content"])
 		}
 		if uF["rawOutput"] != "hi\n" {
 			t.Fatalf("已有 rawOutput 应保持不变，got %v", uF["rawOutput"])
@@ -265,67 +277,75 @@ func TestTermDisplayPassthrough(t *testing.T) {
 	}
 }
 
-// 长输出节流：小增长不注入、≥2048 注入、最终必注入。
-func TestTermDisplayThrottle(t *testing.T) {
+// 增量回传：每段只发一次，重复片段用引用，最终不重发全文。
+func TestTermDisplayDeltaNoDuplicate(t *testing.T) {
 	const id = "throttle-1"
 	tr := newTermDisplay()
 	tr.feed([]byte(tdToolCallLine(id, "yes | head -c 5000")))
 
-	// 100 字节：不注入。
-	l1 := string(tr.feed([]byte(tdUpdateLine(id, "in_progress", tdOutMeta(id, strings.Repeat("a", 100))))))
-	if strings.Contains(l1, `"content"`) {
-		t.Fatalf("100 字节小增长不应注入 content：%.80q", l1)
+	var got strings.Builder
+	for _, chunk := range []string{strings.Repeat("a", 100), strings.Repeat("b", 2000), strings.Repeat("c", 10)} {
+		u := tdParseUpdate(t, strings.TrimSuffix(string(tr.feed([]byte(tdUpdateLine(id, "in_progress", tdOutMeta(id, chunk))))), "\n"))
+		got.WriteString(tdTextOf(t, u))
 	}
-	// 再 +2000 = 2100 ≥2048：注入累积全文。
-	l2 := string(tr.feed([]byte(tdUpdateLine(id, "in_progress", tdOutMeta(id, strings.Repeat("b", 2000))))))
-	u2 := tdParseUpdate(t, strings.TrimSuffix(l2, "\n"))
-	if txt := tdTextOf(t, u2); len(txt) != 2100 {
-		t.Fatalf("≥2048 应注入且为累积全文，len=%d", len(txt))
+	if want := 100 + 2000 + 10; got.Len() != want {
+		t.Fatalf("增量总长=%d，期望 %d（不重复全文）", got.Len(), want)
 	}
-	// 再 +10：不注入。
-	l3 := string(tr.feed([]byte(tdUpdateLine(id, "in_progress", tdOutMeta(id, strings.Repeat("c", 10))))))
-	if strings.Contains(l3, `"content"`) {
-		t.Fatalf("小增长不应注入 content：%.80q", l3)
-	}
-	// 最终状态必注入全文（2110 + 退出行文本已含时不重复追加）。
+
 	final := tdUpdateLine(id, "failed", `{"terminal_output":{"terminal_id":"`+id+`","data":"Command exited with code 1\n"},"terminal_exit":{"terminal_id":"`+id+`","exit_code":1}}`)
-	// 注：data 自带退出行，上面的累积并非以它开头；这里仅验最终必注入、
-	// 文本含该退出行且不出现两次。
-	l4 := string(tr.feed([]byte(final)))
-	u4 := tdParseUpdate(t, strings.TrimSuffix(l4, "\n"))
-	txt := tdTextOf(t, u4)
-	if !strings.HasPrefix(txt, strings.Repeat("a", 100)) || !strings.Contains(txt, "Command exited with code 1") {
-		t.Fatalf("最终注入应含累积全文，head=%.40q", txt)
+	uF := tdParseUpdate(t, strings.TrimSuffix(string(tr.feed([]byte(final))), "\n"))
+	txt := tdTextOf(t, uF)
+	if txt != "Command exited with code 1\n" {
+		t.Fatalf("最终增量=%q，期望只带退出码行", txt)
 	}
-	if n := strings.Count(txt, "Command exited with code"); n != 1 {
-		t.Fatalf("退出行已自带时不应重复追加，出现 %d 次，tail=%.60q", n, txt[len(txt)-80:])
-	}
-	if u4["rawOutput"] != txt {
-		t.Fatalf("最终 rawOutput 应等于注入文本")
+	if n := strings.Count(got.String()+txt, "Command exited with code"); n != 1 {
+		t.Fatalf("退出行出现 %d 次", n)
 	}
 }
 
-// 内存上限：单 id 累积封顶 256KB，注入文本带截断标注且不超限太多。
-func TestTermDisplayCap256KB(t *testing.T) {
+// 阈值来自显式配置：超过 MaxInjectBytes 时截断为头+尾+省略计数，
+// 达到实测 BreakerBytes 后熔断，只发一次摘要并停止灌入。
+func TestTermDisplayTruncateBreaker(t *testing.T) {
 	const id = "cap-1"
-	tr := newTermDisplay()
+	tr := newTermDisplayWithPolicy(TermDisplayPolicy{
+		MaxInjectBytes: ByteLimit{Bytes: 1 << 10, Source: "test:explicit", ReviewAt: 1 << 10},
+		BreakerBytes:   ByteLimit{Bytes: 64 << 10, Source: "test:measured", ReviewAt: 64 << 10},
+	})
 	tr.feed([]byte(tdToolCallLine(id, "big")))
-	big := strings.Repeat("x", 300<<10)
-	l1 := string(tr.feed([]byte(tdUpdateLine(id, "in_progress", tdOutMeta(id, big)))))
-	u1 := tdParseUpdate(t, strings.TrimSuffix(l1, "\n"))
+
+	// 8KB 块：注入被截断到 ~1KB，带 omitted 计数。
+	chunk := strings.Repeat("x", 8<<10)
+	u1 := tdParseUpdate(t, strings.TrimSuffix(string(tr.feed([]byte(tdUpdateLine(id, "in_progress", tdOutMeta(id, chunk))))), "\n"))
 	txt := tdTextOf(t, u1)
-	if len(txt) > termDisplayMaxAccum+len(termDisplayTruncMarker)+16 {
-		t.Fatalf("注入文本超限：len=%d（cap=%d）", len(txt), termDisplayMaxAccum)
+	if len(txt) > (1<<10)+160 {
+		t.Fatalf("注入文本超限：len=%d", len(txt))
 	}
-	if !strings.Contains(txt, "truncated") {
-		t.Fatalf("截断时注入文本末尾应标注截断，tail=%.60q", txt[len(txt)-60:])
+	if !strings.Contains(txt, "bridge-truncated") || !strings.Contains(txt, "omitted=") {
+		t.Fatalf("截断应带 omitted 计数：%.120q", txt)
 	}
-	// 最终更新：rawOutput 同样截断封顶。
-	l2 := string(tr.feed([]byte(tdUpdateLine(id, "completed", tdExitMeta(id, 0)))))
-	u2 := tdParseUpdate(t, strings.TrimSuffix(l2, "\n"))
-	ro, _ := u2["rawOutput"].(string)
-	if len(ro) > termDisplayMaxAccum+len(termDisplayTruncMarker)+16 || !strings.Contains(ro, "truncated") {
-		t.Fatalf("最终 rawOutput 应截断封顶并标注，len=%d", len(ro))
+
+	// 同内容再来一次：引用替代重复全文。
+	u2 := tdParseUpdate(t, strings.TrimSuffix(string(tr.feed([]byte(tdUpdateLine(id, "in_progress", tdOutMeta(id, chunk))))), "\n"))
+	if txt2 := tdTextOf(t, u2); !strings.HasPrefix(txt2, "[bridge-repeat") {
+		t.Fatalf("同内容应去重引用，got %.120q", txt2)
+	}
+
+	// 继续灌入直到熔断（64KB），之后只发一次摘要。
+	var summary string
+	for i := 0; i < 12; i++ {
+		line := string(tr.feed([]byte(tdUpdateLine(id, "in_progress", tdOutMeta(id, chunk)))))
+		if strings.Contains(line, "bridge-breaker") {
+			summary = tdTextOf(t, tdParseUpdate(t, strings.TrimSuffix(line, "\n")))
+		}
+	}
+	if summary == "" || !strings.Contains(summary, "omitted=") {
+		t.Fatalf("熔断后应发有界摘要，got %.160q", summary)
+	}
+
+	// 最终更新不再重发全文。
+	uF := tdParseUpdate(t, strings.TrimSuffix(string(tr.feed([]byte(tdUpdateLine(id, "completed", tdExitMeta(id, 0))))), "\n"))
+	if _, has := uF["content"]; has {
+		t.Fatalf("熔断后最终更新不应再灌入内容，got %v", uF["content"])
 	}
 }
 

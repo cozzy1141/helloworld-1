@@ -167,6 +167,16 @@ func (p *Puller) writeSource() error {
 	return os.Rename(name, p.sourcePath())
 }
 
+// TruncateStats returns the cumulative truncation/dedup counters of this
+// Puller (zero when Truncate is not configured). Callers must serialize with
+// Pull (the Puller contract).
+func (p *Puller) TruncateStats() transcriptz.TruncateStats {
+	if p.proc == nil {
+		return transcriptz.TruncateStats{}
+	}
+	return p.proc.Stats()
+}
+
 // Close releases the compressed log. It is safe to call more than once.
 func (p *Puller) Close() error {
 	if p.proc != nil {

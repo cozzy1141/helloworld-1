@@ -82,6 +82,10 @@ type Config struct {
 	// 接回（Welcome.StdinOff）时要加上这个基数才能定位到同一条日志位置。
 	StdinBase uint64
 
+	// TermDisplay 是工具结果显示回传面的限流策略（nil = 0=不限/关）。
+	// 阈值必须由调用方带来源传入，代码里不写估算帽。
+	TermDisplay *TermDisplayPolicy
+
 	// Takeover 在“迁到新执行端”时使用：仅在本次 Run 的第一条连接握手成功
 	// 之后、进入转发循环之前调用一次，给调用方一个同步读写远端 stdio 的
 	// 通道，用来在新 adapter 上重建 ACP 会话（initialize + session/load）。
@@ -507,7 +511,11 @@ func (p *pump) stderrTailString() string {
 // termDisplayTransformer 取（懒建）本 pump 的显示归一化器。
 func (p *pump) termDisplayTransformer() *termDisplay {
 	if p.termDisp == nil {
-		p.termDisp = newTermDisplay()
+		if p.cfg.TermDisplay != nil {
+			p.termDisp = newTermDisplayWithPolicy(*p.cfg.TermDisplay)
+		} else {
+			p.termDisp = newTermDisplay()
+		}
 	}
 	return p.termDisp
 }
