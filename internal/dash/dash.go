@@ -42,6 +42,7 @@ import (
 	"github.com/stickland1101/bridge/internal/tasklog"
 	"github.com/stickland1101/bridge/internal/taskqueue"
 	"github.com/stickland1101/bridge/internal/telemetry"
+	"github.com/stickland1101/bridge/internal/tempkeygate"
 )
 
 // Sample 是一个时间点的趋势样本（只存画曲线要用的几个数，省内存）。
@@ -496,6 +497,9 @@ type Config struct {
 	// 凭据事件与当前态元数据写入 cred_events/cred_capabilities 表，
 	// audit.jsonl 仅保留为双写过渡（BRIDGE_CRED_AUDIT_JSONL=off 后停写）。
 	CredsDBPath string
+	// TempKeysModelsPath 是临时 key 单源生成的 models.json 路径（空则按
+	// BRIDGE_TEMP_KEYS_MODELS / PI_CODING_AGENT_DIR / ~/.pi/agent 解析）。
+	TempKeysModelsPath string
 
 	// FirstFramePath 是首帧快照落盘路径。空表示不启用首帧旧值回填。
 	FirstFramePath string
@@ -568,6 +572,15 @@ type Collector struct {
 	shadowMu      sync.Mutex
 	shadowLogLine string
 	shadowLogAt   time.Time
+
+	// tempKeyGateState is the S3 auto-removal gate. It owns only process-local
+	// in-flight leases and the shadow anchor; DB/config mutations stay in the
+	// dash handler.
+	tempKeyGateMu    sync.Mutex
+	tempKeyGateState *tempkeygate.Gate
+	// tempKeyApplyMu serializes the manual endpoint and the autonomous sweep so
+	// two apply passes cannot interleave DB/models/keystore mutations.
+	tempKeyApplyMu sync.Mutex
 
 	// threePoolMu 保护三池页的 60 秒缓存。三池采集读多个状态文件，
 	// 页面请求只拿缓存副本，避免并发 Refresh 或调用方改写缓存。
@@ -879,6 +892,22 @@ func (c *Collector) Run(ctx context.Context, interval time.Duration) {
 	defer t.Stop()
 	st := time.NewTicker(configSyncInterval)
 	defer st.Stop()
+	// The S3 apply sweep is independent of the collection interval: shadow mode
+	// (the default) returns 0 and keeps the gate observational only.
+	// Cold start: converge models.json with the durable temp-key pool before
+	// the first tick. This repairs a projection left stale by a crash or an
+	// older process without touching pool rows or secrets.
+	if err := c.reconcileTempKeyModels(ctx); err != nil {
+		fmt.Fprintf(os.Stderr, "dash: temp-key models reconcile: %v\n", err)
+	}
+	gateEvery := tempKeyGateSweepInterval()
+	var gateT *time.Ticker
+	var gateC <-chan time.Time
+	if gateEvery > 0 {
+		gateT = time.NewTicker(gateEvery)
+		defer gateT.Stop()
+		gateC = gateT.C
+	}
 	c.Refresh(ctx)
 	for {
 		select {
@@ -886,6 +915,10 @@ func (c *Collector) Run(ctx context.Context, interval time.Duration) {
 			return
 		case <-t.C:
 			c.Refresh(ctx)
+		case <-gateC:
+			if errs := c.tempKeyGateSweep(ctx); len(errs) > 0 {
+				fmt.Fprintf(os.Stderr, "dash: temp-key gate sweep: %s\n", strings.Join(errs, "; "))
+			}
 		case <-st.C:
 			// 另一个 dash 实例/手工改了配置时，本实例的 Router 内存也要
 			// 跟上；失败只记日志，下一轮继续试。
@@ -1521,6 +1554,10 @@ func (c *Collector) Handler(authSpec string) http.Handler {
 			c.handleCredsRenewals(w, r)
 		case strings.HasSuffix(p, "/api/creds"):
 			c.handleCreds(w, r)
+		case strings.HasSuffix(p, "/api/temp-keys/gate"):
+			c.handleTempKeyGate(w, r)
+		case strings.HasSuffix(p, "/api/temp-keys"):
+			c.handleTempKeys(w, r)
 		case strings.HasSuffix(p, "/api/failures"):
 			c.handleFailures(w, r)
 		case strings.HasSuffix(p, "/api/dash/health-ledger"):
