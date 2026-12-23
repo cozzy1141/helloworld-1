@@ -11,30 +11,55 @@ import (
 	"strings"
 
 	"github.com/klauspost/compress/zstd"
+
+	"github.com/stickland1101/bridge/internal/metrics"
 )
 
 // TruncateConfig bounds large tool output before it is persisted.
 //
-// MaxBytes is the per-string threshold. A larger tool text is replaced by
-// HeadBytes/TailBytes plus a sha256 and an artifact reference. Marker and
-// smoke text is never truncated: it is the evidence settlement reports quote.
+// MaxBytes is the per-string threshold. 0 means unlimited: no size cap is
+// applied, only exact-repeat/delta dedup still runs. A positive MaxBytes must
+// carry MaxBytesSource and ReviewAtBytes: estimated caps without provenance
+// and a review trigger are rejected by NewProcessor.
+//
+// BreakerBytes is a measured circuit breaker (0 = off). It must come from an
+// explicit measurement/config source, never from a code estimate; when the
+// observed tool text reaches it the breaker opens and only a bounded
+// head/tail summary plus an artifact reference is emitted.
+//
+// A larger tool text is replaced by HeadBytes/TailBytes plus a sha256, the
+// omitted byte count and an artifact reference. Marker and smoke text is
+// never truncated: it is the evidence settlement reports quote.
 type TruncateConfig struct {
-	MaxBytes     int
-	HeadBytes    int
-	TailBytes    int
-	ArtifactDir  string
-	MarkerTokens []string
+	MaxBytes       int
+	MaxBytesSource string
+	ReviewAtBytes  int64
+	BreakerBytes   int64
+	BreakerSource  string
+	HeadBytes      int
+	TailBytes      int
+	ArtifactDir    string
+	MarkerTokens   []string
 }
 
 func (c TruncateConfig) normalized() TruncateConfig {
-	if c.MaxBytes <= 0 {
-		c.MaxBytes = 8 << 10
+	if c.MaxBytes < 0 {
+		c.MaxBytes = 0
 	}
-	if c.HeadBytes <= 0 || c.HeadBytes >= c.MaxBytes {
-		c.HeadBytes = c.MaxBytes / 2
+	if c.BreakerBytes < 0 {
+		c.BreakerBytes = 0
 	}
-	if c.TailBytes <= 0 || c.TailBytes >= c.MaxBytes {
-		c.TailBytes = c.MaxBytes / 4
+	// Head/tail only split an existing bound; they never invent one. Derive
+	// from the largest explicit bound (cap or measured breaker).
+	effective := c.MaxBytes
+	if int64(effective) < c.BreakerBytes {
+		effective = int(c.BreakerBytes)
+	}
+	if c.HeadBytes <= 0 || (effective > 0 && c.HeadBytes >= effective) {
+		c.HeadBytes = effective / 2
+	}
+	if c.TailBytes <= 0 || (effective > 0 && c.TailBytes >= effective) {
+		c.TailBytes = effective / 4
 	}
 	if len(c.MarkerTokens) == 0 {
 		c.MarkerTokens = []string{"-DONE", "MARKER", "SMOKE"}
@@ -42,20 +67,42 @@ func (c TruncateConfig) normalized() TruncateConfig {
 	return c
 }
 
+func (c TruncateConfig) validate() error {
+	if c.MaxBytes > 0 {
+		if strings.TrimSpace(c.MaxBytesSource) == "" {
+			return fmt.Errorf("tool-result cap MaxBytes=%d has no source: estimated caps are forbidden; set MaxBytesSource", c.MaxBytes)
+		}
+		if c.ReviewAtBytes <= 0 {
+			return fmt.Errorf("tool-result cap MaxBytes=%d has no review trigger: set ReviewAtBytes", c.MaxBytes)
+		}
+		if c.ReviewAtBytes > int64(c.MaxBytes) {
+			return fmt.Errorf("review trigger %d is beyond the cap %d: the trigger must fire before the cap is reached", c.ReviewAtBytes, c.MaxBytes)
+		}
+	}
+	if c.BreakerBytes > 0 && strings.TrimSpace(c.BreakerSource) == "" {
+		return fmt.Errorf("tool-result breaker BreakerBytes=%d has no measured source; set BreakerSource", c.BreakerBytes)
+	}
+	return nil
+}
+
 // TruncateStats is the fail-first evidence: how much of the transcript was
 // tool_call_update traffic, and how much of it survived truncation/dedup.
 type TruncateStats struct {
-	Lines        int64 `json:"lines"`
-	ToolLines    int64 `json:"tool_lines"`
-	MarkerLines  int64 `json:"marker_lines"`
-	Truncated    int64 `json:"truncated"`
-	Deduped      int64 `json:"deduped"`
-	Delta        int64 `json:"delta"`
-	Artifacts    int64 `json:"artifacts"`
-	InBytes      int64 `json:"in_bytes"`
-	OutBytes     int64 `json:"out_bytes"`
-	ToolInBytes  int64 `json:"tool_in_bytes"`
-	ToolOutBytes int64 `json:"tool_out_bytes"`
+	Lines         int64 `json:"lines"`
+	ToolLines     int64 `json:"tool_lines"`
+	MarkerLines   int64 `json:"marker_lines"`
+	Truncated     int64 `json:"truncated"`
+	Deduped       int64 `json:"deduped"`
+	Delta         int64 `json:"delta"`
+	Artifacts     int64 `json:"artifacts"`
+	OmittedBytes  int64 `json:"omitted_bytes"`
+	BreakerTrips  int64 `json:"breaker_trips"`
+	PeakToolBytes int64 `json:"peak_tool_bytes"`
+	ReviewNeeded  bool  `json:"review_needed"`
+	InBytes       int64 `json:"in_bytes"`
+	OutBytes      int64 `json:"out_bytes"`
+	ToolInBytes   int64 `json:"tool_in_bytes"`
+	ToolOutBytes  int64 `json:"tool_out_bytes"`
 }
 
 func (s TruncateStats) ToolShare() float64 {
@@ -89,6 +136,9 @@ type Processor struct {
 
 func NewProcessor(cfg TruncateConfig) (*Processor, error) {
 	cfg = cfg.normalized()
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
 	enc, err := zstd.NewWriter(nil,
 		zstd.WithEncoderLevel(zstd.SpeedBetterCompression),
 		zstd.WithEncoderConcurrency(1))
@@ -163,11 +213,23 @@ func (p *Processor) ProcessLine(line []byte) ([]byte, error) {
 	}
 	p.stats.ToolLines++
 	p.stats.ToolInBytes += int64(len(line))
+	if p.cfg.MaxBytes > 0 && p.cfg.ReviewAtBytes > 0 &&
+		p.stats.InBytes >= p.cfg.ReviewAtBytes && !p.stats.ReviewNeeded {
+		p.stats.ReviewNeeded = true
+	}
 
 	changed := false
 	var walkErr error
 	walkStrings(v, "", func(key, s string) string {
-		if walkErr != nil || !eligibleKey(key) || len(s) <= p.cfg.MaxBytes || p.containsMarker(s) {
+		if walkErr != nil || !eligibleKey(key) || p.containsMarker(s) || s == "" {
+			return s
+		}
+		if int64(len(s)) > p.stats.PeakToolBytes {
+			p.stats.PeakToolBytes = int64(len(s))
+		}
+		overCap := p.cfg.MaxBytes > 0 && len(s) > p.cfg.MaxBytes
+		overBreaker := p.cfg.BreakerBytes > 0 && int64(len(s)) >= p.cfg.BreakerBytes
+		if !overCap && !overBreaker && !p.maybeRepeat(toolID, s) {
 			return s
 		}
 		rep, err := p.truncate(toolID, s)
@@ -175,7 +237,9 @@ func (p *Processor) ProcessLine(line []byte) ([]byte, error) {
 			walkErr = err
 			return s
 		}
-		changed = true
+		if rep != s {
+			changed = true
+		}
 		return rep
 	})
 	if walkErr != nil {
@@ -196,26 +260,59 @@ func (p *Processor) ProcessLine(line []byte) ([]byte, error) {
 	return b, nil
 }
 
+// maybeRepeat reports whether s is an exact repeat or a growth of text this
+// processor has already handled for toolID. It is a cheap pre-check so small
+// unique tool strings stay byte-for-byte untouched.
+func (p *Processor) maybeRepeat(toolID, s string) bool {
+	sum := sha256.Sum256([]byte(s))
+	hash := hex.EncodeToString(sum[:])
+	if si := p.seen[hash]; si != nil && si.count > 0 {
+		return true
+	}
+	prev := p.perTool[toolID]
+	return prev != nil && prev.full > 0 && len(s) > prev.full
+}
+
 func (p *Processor) truncate(toolID, s string) (string, error) {
 	sum := sha256.Sum256([]byte(s))
 	hash := hex.EncodeToString(sum[:])
-	if _, err := p.writeArtifact(hash, s, toolID); err != nil {
-		return "", err
-	}
 	prev := p.perTool[toolID]
+	overBreaker := p.cfg.BreakerBytes > 0 && int64(len(s)) >= p.cfg.BreakerBytes
 	var rep string
 	switch {
 	case prev != nil && prev.hash != hash && prev.full > 0 && len(s) > prev.full && p.hasPrefixArtifact(prev.hash, prev.full, s):
+		if _, err := p.writeArtifact(hash, s, toolID); err != nil {
+			return "", err
+		}
 		suffix := s[prev.full:]
 		rep = fmt.Sprintf("[bridge-delta base=%s off=%d sha256=%s bytes=%d ref=artifact:%s]\n%s",
 			prev.hash, prev.full, hash, len(s), hash, p.clip(suffix))
 		p.stats.Delta++
 	case p.seen[hash] != nil && p.seen[hash].count > 0:
-		rep = fmt.Sprintf("[bridge-repeat sha256=%s bytes=%d ref=artifact:%s]", hash, len(s), hash)
-		p.stats.Deduped++
+		// Only replace by a reference when it actually saves bytes: a small
+		// tool result stays verbatim (PASS_TO_PASS: small results unchanged).
+		ref := fmt.Sprintf("[bridge-repeat sha256=%s bytes=%d ref=artifact:%s]", hash, len(s), hash)
+		if len(ref) < len(s) {
+			if _, err := p.writeArtifact(hash, s, toolID); err != nil {
+				return "", err
+			}
+			rep = ref
+			p.stats.Deduped++
+		}
 	default:
-		rep = p.clipWithMarker(s, hash)
-		p.stats.Truncated++
+		if p.cfg.MaxBytes > 0 || overBreaker {
+			if _, err := p.writeArtifact(hash, s, toolID); err != nil {
+				return "", err
+			}
+			rep = p.clipWithMarker(s, hash)
+			if overBreaker && int64(len(s)) >= p.cfg.BreakerBytes {
+				p.stats.BreakerTrips++
+			}
+			p.stats.Truncated++
+		}
+	}
+	if rep == "" {
+		rep = s
 	}
 	si := p.seen[hash]
 	if si == nil {
@@ -254,17 +351,40 @@ func (p *Processor) readArtifact(hash string) ([]byte, error) {
 }
 
 func (p *Processor) clipWithMarker(s, hash string) string {
-	return fmt.Sprintf("%s\n[bridge-truncated sha256=%s bytes=%d ref=artifact:%s]\n%s",
-		p.head(s), hash, len(s), hash, p.tail(s))
+	head, tail := p.head(s), p.tail(s)
+	omitted := len(s) - len(head) - len(tail)
+	if omitted < 0 {
+		omitted = 0
+	}
+	marker := fmt.Sprintf("[bridge-truncated sha256=%s bytes=%d omitted=%d head=%d tail=%d ref=artifact:%s]",
+		hash, len(s), omitted, len(head), len(tail), hash)
+	if len(marker) >= len(s) {
+		return s
+	}
+	p.stats.OmittedBytes += int64(omitted)
+	metrics.ToolResultOmitted(int64(omitted))
+	metrics.ToolResultTruncated()
+	if p.cfg.BreakerBytes > 0 && int64(len(s)) >= p.cfg.BreakerBytes {
+		metrics.ToolResultBreakerTripped()
+	}
+	return fmt.Sprintf("%s\n%s\n%s", head, marker, tail)
 }
 
 func (p *Processor) clip(s string) string {
-	if len(s) <= p.cfg.MaxBytes {
+	if p.cfg.MaxBytes <= 0 || len(s) <= p.cfg.MaxBytes {
 		return s
 	}
+	head, tail := p.head(s), p.tail(s)
+	omitted := len(s) - len(head) - len(tail)
+	if omitted < 0 {
+		omitted = 0
+	}
 	sum := sha256.Sum256([]byte(s))
-	return fmt.Sprintf("%s\n[bridge-clipped sha256=%s bytes=%d]\n%s",
-		p.head(s), hex.EncodeToString(sum[:]), len(s), p.tail(s))
+	marker := fmt.Sprintf("[bridge-clipped sha256=%s bytes=%d omitted=%d]",
+		hex.EncodeToString(sum[:]), len(s), omitted)
+	p.stats.OmittedBytes += int64(omitted)
+	metrics.ToolResultOmitted(int64(omitted))
+	return fmt.Sprintf("%s\n%s\n%s", head, marker, tail)
 }
 
 func (p *Processor) head(s string) string { return runePrefix(s, p.cfg.HeadBytes) }

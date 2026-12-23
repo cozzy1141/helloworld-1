@@ -35,6 +35,14 @@ type Snapshot struct {
 	DestroysTotal     int64 `json:"destroys_total"`
 	DestroysKilled    int64 `json:"destroys_killed"`
 	DestroysSkipped   int64 `json:"destroys_skipped"`
+
+	// 工具结果回传面：大工具输出被截断/去重/熔断的次数与省下的字节。
+	// 计数只增不减，进程重启清零；用于判断限流是否真的在起作用，
+	// 而不是靠估算的固定帽。
+	ToolResultTruncated    int64 `json:"tool_result_truncated"`
+	ToolResultDeduped      int64 `json:"tool_result_deduped"`
+	ToolResultBreakerTrips int64 `json:"tool_result_breaker_trips"`
+	ToolResultOmittedBytes int64 `json:"tool_result_omitted_bytes"`
 }
 
 // Registry 是一组原子计数器。New 供测试隔离；生产用包级 Default。
@@ -51,6 +59,11 @@ type Registry struct {
 	destroysTotal     atomic.Int64
 	destroysKilled    atomic.Int64
 	destroysSkipped   atomic.Int64
+
+	toolResultTruncated    atomic.Int64
+	toolResultDeduped      atomic.Int64
+	toolResultBreakerTrips atomic.Int64
+	toolResultOmittedBytes atomic.Int64
 }
 
 // New 返回空计数器组。
@@ -106,6 +119,22 @@ func (r *Registry) DestroyKilled(n int) { r.destroysKilled.Add(int64(n)) }
 // DestroySkipped 记 destroy 内被 allowlist / 8787 / dry-run / 上限跳过的逃逸进程数。
 func (r *Registry) DestroySkipped(n int) { r.destroysSkipped.Add(int64(n)) }
 
+// ToolResultTruncated 记一次工具结果被截断（头+尾+省略计数）。
+func (r *Registry) ToolResultTruncated() { r.toolResultTruncated.Add(1) }
+
+// ToolResultDeduped 记一次同内容工具结果被引用替代（不重复回传全文）。
+func (r *Registry) ToolResultDeduped() { r.toolResultDeduped.Add(1) }
+
+// ToolResultBreakerTripped 记一次实测熔断打开（超阈值后停止继续回传）。
+func (r *Registry) ToolResultBreakerTripped() { r.toolResultBreakerTrips.Add(1) }
+
+// ToolResultOmitted 记被省略的原始字节数（截断/熔断时调用）。
+func (r *Registry) ToolResultOmitted(n int64) {
+	if n > 0 {
+		r.toolResultOmittedBytes.Add(n)
+	}
+}
+
 // Snapshot 快照全部计数器。
 func (r *Registry) Snapshot() Snapshot {
 	return Snapshot{
@@ -121,6 +150,11 @@ func (r *Registry) Snapshot() Snapshot {
 		DestroysTotal:     r.destroysTotal.Load(),
 		DestroysKilled:    r.destroysKilled.Load(),
 		DestroysSkipped:   r.destroysSkipped.Load(),
+
+		ToolResultTruncated:    r.toolResultTruncated.Load(),
+		ToolResultDeduped:      r.toolResultDeduped.Load(),
+		ToolResultBreakerTrips: r.toolResultBreakerTrips.Load(),
+		ToolResultOmittedBytes: r.toolResultOmittedBytes.Load(),
 	}
 }
 
@@ -139,3 +173,8 @@ func OrphanSkipped(n int)  { Default.OrphanSkipped(n) }
 func DestroyTotal()        { Default.DestroyTotal() }
 func DestroyKilled(n int)  { Default.DestroyKilled(n) }
 func DestroySkipped(n int) { Default.DestroySkipped(n) }
+
+func ToolResultTruncated()      { Default.ToolResultTruncated() }
+func ToolResultDeduped()        { Default.ToolResultDeduped() }
+func ToolResultBreakerTripped() { Default.ToolResultBreakerTripped() }
+func ToolResultOmitted(n int64) { Default.ToolResultOmitted(n) }

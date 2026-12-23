@@ -4821,13 +4821,14 @@ func (r *acpRunner) runSession(ctx context.Context, c *client.Client, argv []str
 		Dial: func(dctx context.Context) (*websocket.Conn, error) {
 			return c.SessionResumableTraced(dctx, r.cfg.remoteCwd, argv, r.cfg.trace)
 		},
-		Resume:     true,
-		ResumeFrom: resumeFrom,
-		Backend:    backend,
-		Input:      r.in,
-		Stdout:     r.outWriter,
-		Stderr:     r.stderrSink(),
-		Logf:       r.logf,
+		Resume:      true,
+		ResumeFrom:  resumeFrom,
+		Backend:     backend,
+		Input:       r.in,
+		Stdout:      r.outWriter,
+		Stderr:      r.stderrSink(),
+		Logf:        r.logf,
+		TermDisplay: termDisplayPolicyFromEnv(),
 		// 会话生命周期事件：迁移/同步排障与 dash 都看这些。
 		Event: r.sessionEvent,
 		// 断线接回后立刻补一次会话文件同步（断线期间可能落了 turn_end）。
