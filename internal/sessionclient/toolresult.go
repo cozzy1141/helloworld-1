@@ -36,6 +36,12 @@ import (
 	"unicode/utf8"
 )
 
+// 阈值登记（来源/复审触发，禁无来源估算帽）：默认 16KiB 是任务单
+// fix/tool-result-truncate-16k-20261224 的规格值（动机为回传流量实测，见
+// resultcap.go 文件头），不是代码估算；search=16KiB/2、read=16KiB、read 显式
+// range=16KiB*4 均为精确派生。JSON 形状限值只作用于已 capped 的信封内。
+// 复审触发：信封超 cap、artifact 存取失败、工具回传占比重新实测、或 env/JSON
+// 覆盖生效时。完整登记表见 docs/tool-result-truncate-16k-20261224.md。
 const (
 	defaultToolResultBaseBytes       = 16 << 10
 	defaultToolResultSearchBytes     = 8 << 10
