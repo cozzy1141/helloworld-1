@@ -39,6 +39,7 @@ const (
 	SupplyRuleTelemetry      = "telemetry_growth"
 	SupplyRuleDiskFree       = "disk_free_low"
 	SupplyRuleWatermarkStale = "watermark_stale"
+	SupplyRulePoolUnobserved = "pool_relay_unobserved"
 
 	SupplyAlertOpen   = "open"
 	SupplyAlertClosed = "closed"
@@ -655,16 +656,47 @@ type supplyWatermarkSample struct {
 	Pools map[string]supplyPoolSample
 }
 
-func (s supplyWatermarkSample) relayTotal() (int, bool) {
-	total := 0
-	known := false
-	for _, p := range s.Pools {
-		if p.RelayObserved {
-			known = true
-			total += p.RelayAgents
+func isDefaultSupplyPool(pool string) bool {
+	switch pool {
+	case SupplyPoolColab, SupplyPoolKaggle, SupplyPoolResident:
+		return true
+	}
+	return false
+}
+
+// supplyPoolEverObserved reports whether the retained sample window contains
+// any real relay observation for pool. It separates "never had data" (plain
+// UNKNOWN, no alert) from "had data and then vanished" (a thinning alert).
+func supplyPoolEverObserved(samples []supplyWatermarkSample, pool string) bool {
+	for _, s := range samples {
+		if p, ok := s.Pools[pool]; ok && p.RelayObserved {
+			return true
 		}
 	}
-	return total, known
+	return false
+}
+
+func (s supplyWatermarkSample) relayTotal() (int, bool) {
+	// A total is only meaningful when every default relay pool was actually
+	// observed. Summing the observed subset would silently turn a vanished
+	// pool into zero and could fire a false total-low alert.
+	total := 0
+	for _, pool := range []string{SupplyPoolColab, SupplyPoolKaggle, SupplyPoolResident} {
+		p, ok := s.Pools[pool]
+		if !ok || !p.RelayObserved {
+			return 0, false
+		}
+		total += p.RelayAgents
+	}
+	// Optional pools (e.g. modelscope) add when observed; a missing optional
+	// pool does not make an otherwise complete total unknown.
+	for pool, p := range s.Pools {
+		if isDefaultSupplyPool(pool) || !p.RelayObserved {
+			continue
+		}
+		total += p.RelayAgents
+	}
+	return total, true
 }
 
 func (s supplyWatermarkSample) telemetry() (int64, bool) {
@@ -984,6 +1016,21 @@ func evaluateSupplyAlertsTx(ctx context.Context, tx *sql.Tx, in SupplyWatermarkI
 	}
 
 	for _, pool := range pools {
+		if isDefaultSupplyPool(pool) && supplyPoolEverObserved(samples, pool) {
+			summary := fmt.Sprintf("%s relay unobserved: agents UNKNOWN (not 0)", pool)
+			if err := add(applySupplyRuleTx(ctx, tx, samples, nowMS, pol.SampleMaxGapMS,
+				SupplyRulePoolUnobserved, pool, "critical", summary,
+				0, 0, 0,
+				func(s supplyWatermarkSample) (bool, bool) {
+					p, ok := s.Pools[pool]
+					if ok && p.RelayObserved {
+						return true, false
+					}
+					return true, true
+				})); err != nil {
+				return nil, err
+			}
+		}
 		row, ok := latest.Pools[pool]
 		if !ok {
 			continue
