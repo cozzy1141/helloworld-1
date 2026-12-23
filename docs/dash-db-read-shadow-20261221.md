@@ -75,10 +75,15 @@ same refresh that writes the marker:
   reason (`residual_<pool>/<metric>`, `timer_<status>`, `pool_missing_<pool>`).
 
 Named residuals are an explicit operator decision, not a default: the
-allowlist is empty unless set. Known unresolved residual: DB collection marks
-every configured backend `active`, while provider health is not ingested, so
-colab/kaggle `components_online` can over-count. It must be fixed in the
-collector or explicitly named, never hidden.
+allowlist is empty unless set. Known unresolved residual: DB collection writes
+every configured backend as `state=active` and does not ingest provider health,
+so colab/kaggle `components_online` can over-count. The read side only knows a
+health fact for backends present in `provider-status/<pool>.json`; for the rest
+it keeps the numeric diff but attributes it in `detail`
+(`db online unverified=N: no provider-status health fact, state=active is
+config not health`). Old-caliber data (10 colab / 7 kaggle rows, provider status
+only for 5 colab) reproduces `colab legacy=5 db=10` and `kaggle legacy=0 db=7`.
+It must be fixed in the collector or explicitly named, never hidden.
 
 ### The read switch is marker-gated (two-phase)
 

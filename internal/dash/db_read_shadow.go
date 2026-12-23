@@ -367,6 +367,29 @@ func buildDBReadShadowReport(ctx context.Context, dbPath string, legacy *Overvie
 	if len(providers) > 0 {
 		overlayColabProviderStatus(dbBackends, providers, time.UnixMilli(nowMS))
 	}
+	// Provider status is the only health fact available on the DB side. A DB
+	// row without it keeps state=active, which is configuration, not health:
+	// count those per pool so the residual is attributed instead of looking
+	// like a real online number.
+	providerHealth := map[string]bool{}
+	for _, st := range providers {
+		for _, b := range st.Backends {
+			if name := strings.ToLower(strings.TrimSpace(b.Name)); name != "" {
+				providerHealth[name] = true
+			}
+		}
+	}
+	unverifiedOnline := map[string]int{}
+	for i := range dbBackends {
+		b := &dbBackends[i]
+		pool := overviewPoolOf(b)
+		if !b.OK || (pool != OverviewPoolColab && pool != OverviewPoolKaggle) {
+			continue
+		}
+		if !providerHealth[strings.ToLower(strings.TrimSpace(b.Name))] {
+			unverifiedOnline[pool]++
+		}
+	}
 	dbPools := backendPoolsOf(dbBackends)
 	dbTotal := map[string]int64{}
 	dbOnline := map[string]int64{}
@@ -450,9 +473,13 @@ func buildDBReadShadowReport(ctx context.Context, dbPath string, legacy *Overvie
 		} else if legacyLive == nil {
 			liveDetail = "legacy live session registry unavailable"
 		}
+		onlineDetail := ""
+		if n := unverifiedOnline[pool]; n > 0 {
+			onlineDetail = fmt.Sprintf("db online unverified=%d: no provider-status health fact, state=active is config not health", n)
+		}
 		metrics := map[string]DBReadShadowMetric{
 			"components_total":  makeShadowMetric(legacyTotal, dbTotalPtr, ""),
-			"components_online": makeShadowMetric(legacyOnline, dbOnlinePtr, ""),
+			"components_online": makeShadowMetric(legacyOnline, dbOnlinePtr, onlineDetail),
 			"sessions":          makeShadowMetric(legacySessions, dbLivePtr, legacySessionsDetail),
 			"live_sessions":     makeShadowMetric(legacyLive, dbLivePtr, liveDetail),
 		}

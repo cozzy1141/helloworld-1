@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -266,5 +267,44 @@ func TestDBReadShadowProviderStatusIsOnlineTruth(t *testing.T) {
 		if m.Status != DBReadShadowStatusMatch || m.DB == nil || *m.DB != 0 {
 			t.Fatalf("%s components_online should use provider status and match legacy 0: %+v", pool, m)
 		}
+	}
+}
+
+func TestDBReadShadowAttributesUnverifiedOnline(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "bridge.db")
+	nowMS := time.Now().UnixMilli()
+	writeDBReadShadowFixture(t, dbPath, nowMS, true)
+
+	// Legacy probes the real cards: colab-1 is the only colab online and
+	// kaggle-1 is offline. Provider status only covers colab-1, so the DB side
+	// cannot know kaggle-1's health and must attribute that residual instead
+	// of presenting state=active as a real online count.
+	legacy := shadowTestLegacyOverview()
+	for i := range legacy.Pools {
+		switch legacy.Pools[i].Pool {
+		case OverviewPoolColab:
+			legacy.Pools[i].Online, legacy.Pools[i].Offline = 1, 0
+		case OverviewPoolKaggle:
+			legacy.Pools[i].Online, legacy.Pools[i].Offline = 0, 1
+		}
+	}
+	providers := []ProviderStatus{
+		{Provider: "colab", Backends: []ProviderBackendStatus{{Name: "colab-1", State: "active", HealthOK: true}}},
+	}
+	rep := buildDBReadShadowReport(context.Background(), dbPath, legacy, nowMS, providers)
+	byPool := map[string]DBReadShadowPool{}
+	for _, p := range rep.Pools {
+		byPool[p.Pool] = p
+	}
+	if m := byPool[OverviewPoolColab].Metrics["components_online"]; m.Status != DBReadShadowStatusMatch || m.DB == nil || *m.DB != 1 {
+		t.Fatalf("colab components_online should match provider-covered legacy 1: %+v", m)
+	}
+	kg := byPool[OverviewPoolKaggle].Metrics["components_online"]
+	if kg.Status != DBReadShadowStatusDiff || kg.Legacy == nil || *kg.Legacy != 0 || kg.DB == nil || *kg.DB != 1 {
+		t.Fatalf("kaggle components_online should keep the real diff 0 vs 1: %+v", kg)
+	}
+	if !strings.Contains(kg.Detail, "unverified=1") || !strings.Contains(kg.Detail, "no provider-status health fact") {
+		t.Fatalf("kaggle residual must be attributed to missing provider-status health: %q", kg.Detail)
 	}
 }
