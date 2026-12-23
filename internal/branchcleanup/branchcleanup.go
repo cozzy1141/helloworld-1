@@ -423,6 +423,14 @@ func ValidBranchName(b string) bool {
 	return true
 }
 
+// IsProtectedBranch reports whether branch is in the cleanup keep set
+// (main/master/beta/backup*/live* plus extra patterns). It is exported for
+// read-only inventory callers; a real deletion still re-checks the same
+// predicate before touching a ref.
+func IsProtectedBranch(branch string, extra []string) bool {
+	return protectedBranch(branch, "refs/heads/"+branch, extra)
+}
+
 func protectedBranch(branch, fullRef string, extra []string) bool {
 	patterns := make([]string, 0, len(defaultKeepPatterns)+len(extra))
 	patterns = append(patterns, defaultKeepPatterns...)
