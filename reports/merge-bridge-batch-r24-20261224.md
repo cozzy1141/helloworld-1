@@ -38,8 +38,10 @@ marker: `MERGE-BRIDGE-R24-DONE`
   且 `--filter=tree:0` 单支取回（无全量 clone/fetch，无 `--no-filter`/`--unshallow`/
   `--find-object`/批量 blob；merge 未 shallow）。
 - 合并前 head=`5931b059c`；fetch refspec 如上；push 仅推显式 ref
-  `HEAD:refs/heads/beta`（一次）与工作分支 checkpoint；传输字节量级 **UNKNOWN**
-  （git 未报告，push-shadow manifest 无，不猜）。
+  `HEAD:refs/heads/beta`（一次）；工作分支 checkpoint push
+  `HEAD:refs/heads/merge/bridge-batch-r24-20261224` 尝试一次得 HTTP 403（broker
+  ref_allow 限制，不重试；checkpoint commit `a3cc39d3` 保留在本地分支）。
+  传输字节量级 **UNKNOWN**（git 未报告，push-shadow manifest 无，不猜）。
 
 ## 2. 逐支核对
 
@@ -171,19 +173,45 @@ rc=0
 ## 8. 新问题节
 
 无新增需 `lane_notify(blocked|milestone)` 的 merge blocker/milestone。
+记录性新事实（非阻塞，按任务书列清单不重试）：
+- 工作分支 checkpoint push（`merge/bridge-batch-r24-20261224`）rc=1 HTTP 403；
+  未重试，checkpoint commit `a3cc39d3` 保留本地分支，最终结算随 beta 单次 push 交付。
+- 三支源支删除均 rc=1 HTTP 403（见第 9 节，逐支列清单不重试，远端支仍在）。
 既有记录：8506 报告的 `pi-acp-pkg` 清单 pin 与线上 raw 不一致已由源支 milestone
 通知，不属本批新增；真 provider/lane 能力仍 UNKNOWN。
 
-## 9. 源支删除尝试
+## 9. 源支删除尝试（逐支记 rc，403 列清单不重试）
 
-（待 beta push 后逐支执行并补记 rc；403 列清单不重试。）
+| 支 | 命令 | rc / 结果 | ls-remote 复核 |
+|---|---|---|---|
+| `fix/spawn-checkout-candidate-failover-r2-20261224` | `git push origin --delete fix/spawn-checkout-candidate-failover-r2-20261224` | rc=1；HTTP 403 / RPC failed，未重试 | 仍在 `cbbfe3b3` |
+| `fix/eth-rx-github-pages-loop-r2-20261224` | `git push origin --delete fix/eth-rx-github-pages-loop-r2-20261224` | rc=1；HTTP 403 / RPC failed，未重试 | 仍在 `85e3be57` |
+| `fix/colab-vault-mirror-failopen-r3-20261224` | `git push origin --delete fix/colab-vault-mirror-failopen-r3-20261224` | rc=1；HTTP 403 / RPC failed，未重试 | 仍在 `2a5557a0` |
+
+403 清单：以上三支全部 403；按规则不重试，源支保留待有权限侧清理。
 
 ## 10. 发车三数 / beta 新头
 
-- 待最终 push 后补记实测 beta 新头、ahead/behind、最老未提年龄、P1 年龄。
+实测时间 2026-12-23T23:14Z 前后（merge head `72e84db4`，结算提交前）。
+
+| 数 | 值 | 来源 / 说明 |
+|---|---|---|
+| ahead | `ahead(main..HEAD)=10`；对 beta 起点 `ahead=10` | `git rev-list --left-right --count bec55ff9...72e84db4` = `3 10`；`5931b059...72e84db4` = `0 10` |
+| behind | `behind=3`（vs main）；`behind=0`（vs beta 起点） | 同上；main 在 beta 之上另有 3 个 merge 提交（PR #75/#76/#77），本路未推 main |
+| 最老未提 | `82ebcbdd`，`ct=1798064489` = 2026-12-23T22:21:29Z，年龄约 **53m**（3184s） | `git log --reverse --format='%ct %h' bec55ff9..72e84db4 \| head -1` |
+| P1 年龄 | **FAIL / UNKNOWN（缺口点名）** | 本 executor 无 taskboard / lane queue priority 数据源；`/home/collin/.local/state/bridge` 仅有 lane-inbox，无 P1/priority/taskboard 文件；仓库 git 历史与 `trunk.Change` 无 P1 标记，算不出，不猜 |
+
+- 新 beta 头：合并后（结算提交前）`72e84db423977a38f4105e5a16f7789b09f36fd4`；
+  本结算提交随同单次 push 入 beta，最终 beta 头为 push 后 `ls-remote` 实核的结算提交 SHA
+  （见任务回执；本地 merge 分支另记终核头）。
+- main 未动，仍为 `bec55ff956deb43240b501df46101376568baf18`（与已部署 `sha-bec55ff` 一致）。
 
 ## 11. 完成判据 / 三态
 
+- beta 新头 ls-remote 可核：push 后实核（见回执/终核记录）。
 - 逐支合/跳判定：三支均合入（无跳过）；合后冒烟 acp-remote/artifact **PASS**；
   8502 docs-only 模块冒烟 **N/A**（build/vet PASS）；未直推 main。
-- 最终 beta 新头、删支 rc、发车三数待 push 后补记。
+- 删支结果：三支均 403（rc=1，列清单不重试）；登记面/全流程/新问题节齐全；
+  P1 年龄 FAIL 并点名数据源缺口。
+
+MERGE-BRIDGE-R24-DONE
