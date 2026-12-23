@@ -43,7 +43,11 @@ import (
 // 24h，验收 deleted_open<100MB、无>10MB push 文件、60m fetch bytes_out<1MB、
 // eth0<30MiB/min；到期删除 bridge-push 代码。限额按用户 2026-12-23 裁决不另安排。
 const (
-	envWorkspacePushMode                  = "BRIDGE_WORKSPACE_PUSH_MODE"
+	envWorkspacePushMode = "BRIDGE_WORKSPACE_PUSH_MODE"
+	// envPushShadow 是 relay 层的新开关：默认关；显式开启后 bridge-push
+	// 只观察并落真实 manifest 行，不造 tar、不传输。off 仍是最高优先级。
+	// 它由 cmd/bridge/serve 无条件透传，主会话 canary 认领后才在现网打开。
+	envPushShadow                         = "BRIDGE_PUSH_SHADOW"
 	envWorkspacePushManifestDir           = "BRIDGE_WORKSPACE_PUSH_MANIFEST_DIR"
 	envWorkspacePushManifestRetentionDays = "BRIDGE_WORKSPACE_PUSH_MANIFEST_RETENTION_DAYS"
 	envWorkspacePushManifestMaxFiles      = "BRIDGE_WORKSPACE_PUSH_MANIFEST_MAX_FILES"
@@ -79,15 +83,42 @@ func parseWorkspacePushMode(raw string) (workspacePushMode, error) {
 
 // workspacePushMode 取本次进程的生效模式：启动时已验证的 cfg.pushMode 优先；
 // 单测/嵌入式调用没有 cfg 时从 f.lookupEnv（0600 文件 > 进程环境）现解析。
+// BRIDGE_PUSH_SHADOW 是独立的 relay 层 shadow 开关，默认关；开启时把 on
+// 降为 shadow，但绝不覆盖显式 off。
 func (r *acpRunner) workspacePushMode() (workspacePushMode, error) {
+	mode := workspacePushModeOn
 	if r != nil && r.cfg != nil && r.cfg.pushMode != "" {
-		return r.cfg.pushMode, nil
+		mode = r.cfg.pushMode
+	} else {
+		raw := os.Getenv(envWorkspacePushMode)
+		if r != nil && r.f != nil {
+			raw = r.f.lookupEnv(envWorkspacePushMode)
+		}
+		m, err := parseWorkspacePushMode(raw)
+		if err != nil {
+			return "", err
+		}
+		mode = m
 	}
-	raw := os.Getenv(envWorkspacePushMode)
+	if mode != workspacePushModeOff && r.pushShadowEnabled() {
+		return workspacePushModeShadow, nil
+	}
+	return mode, nil
+}
+
+// pushShadowEnabled 只认显式的 1/true/yes/on；未设置或其它值一律关，
+// 保证拼写错误永远不会打开 shadow。0600 文件值优先于进程环境。
+func (r *acpRunner) pushShadowEnabled() bool {
+	raw := os.Getenv(envPushShadow)
 	if r != nil && r.f != nil {
-		raw = r.f.lookupEnv(envWorkspacePushMode)
+		raw = r.f.lookupEnv(envPushShadow)
 	}
-	return parseWorkspacePushMode(raw)
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
 }
 
 // workspacePushRecord 是每次 push 的 manifest sidecar。start 阶段先落一份，

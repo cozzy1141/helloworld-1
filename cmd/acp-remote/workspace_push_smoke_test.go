@@ -57,18 +57,30 @@ func (c *tarWorkspaceClient) PushDirStream(_ context.Context, localDir, _ string
 	return cw.n, err
 }
 
-func TestWorkspacePushSmokeThreeModes(t *testing.T) {
+func TestWorkspacePushSmokeModes(t *testing.T) {
 	files := make(map[string]string, 200)
 	for i := 0; i < 200; i++ {
 		files[fmt.Sprintf("dir%02d/file%03d.txt", i%10, i)] = strings.Repeat("x", 512)
 	}
 	local := writeWorkspace(t, files)
 
-	for _, mode := range []string{"on", "shadow", "off"} {
-		t.Run(mode, func(t *testing.T) {
+	// shadow-flag 覆盖新开关：mode=on + BRIDGE_PUSH_SHADOW=1 仍必须走 shadow。
+	for _, tc := range []struct{ name, mode, shadow string }{
+		{"on", "on", ""},
+		{"shadow", "shadow", ""},
+		{"off", "off", ""},
+		{"shadow-flag", "on", "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mode := tc.mode
+			effective := mode
+			if tc.shadow != "" && mode != "off" {
+				effective = "shadow"
+			}
 			manifestDir := t.TempDir()
 			spoolDir := t.TempDir()
 			t.Setenv("BRIDGE_WORKSPACE_PUSH_MODE", mode)
+			t.Setenv("BRIDGE_PUSH_SHADOW", tc.shadow)
 			t.Setenv("BRIDGE_WORKSPACE_PUSH_MANIFEST_DIR", manifestDir)
 			c := &tarWorkspaceClient{spoolDir: spoolDir}
 			r := &acpRunner{
@@ -104,7 +116,7 @@ func TestWorkspacePushSmokeThreeModes(t *testing.T) {
 				}
 			}
 
-			switch mode {
+			switch effective {
 			case "on":
 				if c.pushed != 1 || !transferred || pushFiles != 1 {
 					t.Fatalf("on: pushed=%d transferred=%v push_files=%d", c.pushed, transferred, pushFiles)
@@ -135,14 +147,14 @@ func TestWorkspacePushSmokeThreeModes(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			t.Logf("%s manifest:\n%s", mode, raw)
+			t.Logf("%s manifest:\n%s", tc.name, raw)
 			if !strings.Contains(string(raw), fmt.Sprintf(`"entry_count": %d`, len(files))) {
 				t.Fatalf("%s: manifest 未覆盖 100%% 文件（期望 %d）:\n%s", mode, len(files), raw)
 			}
-			if mode == "shadow" && !strings.Contains(string(raw), `"phase": "shadow"`) {
+			if effective == "shadow" && !strings.Contains(string(raw), `"phase": "shadow"`) {
 				t.Fatalf("shadow manifest phase 不对:\n%s", raw)
 			}
-			if mode == "on" && !strings.Contains(string(raw), `"phase": "done"`) {
+			if effective == "on" && !strings.Contains(string(raw), `"phase": "done"`) {
 				t.Fatalf("on manifest phase 不对:\n%s", raw)
 			}
 		})

@@ -119,7 +119,7 @@ func RenderAntigravitySpec(registryID string) ([]byte, error) {
 	// 工作区推送模式是运维开关，不是驱动差异：所有 binary 目标都带上，
 	// 否则 acp-remote 在执行端只会看到默认 on（此前 flag unset 的教训）。
 	for _, target := range spec.Spec.Binary {
-		injectWorkspacePushMode(target.Env)
+		injectPushEnv(target.Env)
 	}
 	// 现有 spec 文件用 1 格缩进，保持一致。
 	return json.MarshalIndent(spec, "", " ")
@@ -220,7 +220,7 @@ func RenderSpec(template Spec, d Driver, authKey string) (Spec, error) {
 		tgt := out.Spec.Binary[plat]
 		tgt.Args = rewriteArgs(tgt.Args, d)
 		tgt.Env = mergeEnv(tgt.Env, d, authKey)
-		injectWorkspacePushMode(tgt.Env)
+		injectPushEnv(tgt.Env)
 		out.Spec.Binary[plat] = tgt
 	}
 	return out, nil
@@ -357,21 +357,27 @@ func driverEnvWhitelist(d Driver) string {
 }
 
 // mergeEnv 合并模板 env 块与驱动的认证/env 差异。
-// workspacePushModeEnvName 必须与 cmd/acp-remote 的 envWorkspacePushMode 一致。
-const workspacePushModeEnvName = "BRIDGE_WORKSPACE_PUSH_MODE"
+// workspacePushModeEnvName / pushShadowEnvName 必须与 cmd/acp-remote 的
+// envWorkspacePushMode / envPushShadow 以及 internal/config 的常量一致。
+const (
+	workspacePushModeEnvName = "BRIDGE_WORKSPACE_PUSH_MODE"
+	pushShadowEnvName        = "BRIDGE_PUSH_SHADOW"
+)
 
-// injectWorkspacePushMode 把控制面当前的推送模式带进 spec 的 binary env。
-// 未设置时不注入，保持 acp-remote 自己的默认 on；非法值由 acp-remote 启动时
-// 点名报错（不在渲染层静默纠正）。
-func injectWorkspacePushMode(env map[string]string) {
+// injectPushEnv 把控制面当前的推送模式与 push shadow 开关带进 spec 的
+// binary env。未设置时不注入，保持 acp-remote 自己的默认（mode=on、
+// shadow 关）；非法值由 acp-remote 自己的解析器处理（不在渲染层静默纠正）。
+func injectPushEnv(env map[string]string) {
 	if env == nil {
 		return
 	}
-	v, ok := os.LookupEnv(workspacePushModeEnvName)
-	if !ok || strings.TrimSpace(v) == "" {
-		return
+	for _, name := range []string{workspacePushModeEnvName, pushShadowEnvName} {
+		v, ok := os.LookupEnv(name)
+		if !ok || strings.TrimSpace(v) == "" {
+			continue
+		}
+		env[name] = v
 	}
-	env[workspacePushModeEnvName] = v
 }
 
 func mergeEnv(base map[string]string, d Driver, authKey string) map[string]string {
