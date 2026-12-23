@@ -217,6 +217,12 @@ MANIFEST_SCHEMA=bridge-disk-retention-apply-manifest/v1
    未 fetch 新 main 对象，因此对当前 main 的 ahead/behind 无法本地重算
    （缺口：无对象且禁全量 fetch）。第 8 节的发车数按开工时实核的
    `4b51cb8b` 计算。
+4. source 的 `_plan_transcripts` 把 `recent_guard_h` 同时作为 recent guard
+   与 archive-after 窗口传入 `RU.transcript_decision`；policy 设了
+   `recent_guard_hours=24` 后，`archive_after_days=14` 不再约束 transcript
+   归档窗口（只归档/压缩，不删除；DB ACTIVE 与未 settled tail 仍跳过）。
+   本合并保留 source 行为，R2 safety 夹具显式固定旧窗口；请 keeper 判断
+   这是否是有意统一语义。
 
 ## 8. 发车三数
 
