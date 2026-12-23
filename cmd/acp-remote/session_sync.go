@@ -23,12 +23,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/stickland1101/bridge/internal/client"
 	"github.com/stickland1101/bridge/internal/sched"
+	"github.com/stickland1101/bridge/internal/sessionclient"
 	"github.com/stickland1101/bridge/internal/sessionfile"
 	"github.com/stickland1101/bridge/internal/sessionlog"
 	"github.com/stickland1101/bridge/internal/transcriptz"
@@ -73,6 +75,8 @@ type sessionSyncer struct {
 	root       string // 远端 sessions 根（来自执行端 health）
 	lastGit    *gitSnapshot
 	missing    bool // 远端文件还没出现（pi 尚未落盘），避免每轮都刷日志
+	// lastTruncOut 是上次已记日志的截断输出字节数，避免每轮重复刷同一份累计值。
+	lastTruncOut int64
 	// 远端隔离目录快照的节流状态（默认 90s，BRIDGE_SESSION_GIT_INTERVAL 可调）。
 	lastRemoteGitAt   time.Time
 	remoteGitInterval time.Duration
@@ -92,6 +96,58 @@ type sessionSyncer struct {
 }
 
 // startSessionSync 为一条会话启动持续同步（幂等：同一 sid 只启一次）。
+// transcriptToolMax 返回工具结果落盘阈值及其来源。默认 0 = 不限：
+// 代码里不写估算帽，只有运维显式给 env 才设正值（并带来源与复审触发）。
+func transcriptToolMax() (int, string) {
+	v := strings.TrimSpace(os.Getenv("BRIDGE_TRANSCRIPT_MAX_TOOL_BYTES"))
+	if v == "" {
+		return 0, "default:0=unlimited"
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		return 0, "default:0=unlimited (invalid BRIDGE_TRANSCRIPT_MAX_TOOL_BYTES ignored)"
+	}
+	return n, "env:BRIDGE_TRANSCRIPT_MAX_TOOL_BYTES"
+}
+
+// transcriptToolBreaker 返回实测熔断阈值及其来源。默认 0 = 关：
+// 熔断值必须来自实测/显式配置，不能由代码估算。
+func transcriptToolBreaker() (int64, string) {
+	v := strings.TrimSpace(os.Getenv("BRIDGE_TRANSCRIPT_TOOL_BREAKER_BYTES"))
+	if v == "" {
+		return 0, ""
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n <= 0 {
+		return 0, ""
+	}
+	return n, "env:BRIDGE_TRANSCRIPT_TOOL_BREAKER_BYTES"
+}
+
+// termDisplayPolicyFromEnv 读取工具结果显示面的限流策略。
+//
+// 默认 0=不限/关；只有显式 env 才设正值，并记录来源与复审触发点。
+// 代码里不写估算帽：BRIDGE_TOOL_RESULT_MAX_BYTES 由运维按实测给出，
+// BRIDGE_TOOL_RESULT_BREAKER_BYTES 是实测熔断值。
+func termDisplayPolicyFromEnv() *sessionclient.TermDisplayPolicy {
+	pol := sessionclient.DefaultTermDisplayPolicy()
+	if v := strings.TrimSpace(os.Getenv("BRIDGE_TOOL_RESULT_MAX_BYTES")); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n >= 0 {
+			pol.MaxInjectBytes = sessionclient.ByteLimit{
+				Bytes: n, Source: "env:BRIDGE_TOOL_RESULT_MAX_BYTES", ReviewAt: n,
+			}
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("BRIDGE_TOOL_RESULT_BREAKER_BYTES")); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+			pol.BreakerBytes = sessionclient.ByteLimit{
+				Bytes: n, Source: "env:BRIDGE_TOOL_RESULT_BREAKER_BYTES", ReviewAt: n,
+			}
+		}
+	}
+	return &pol
+}
+
 func (r *acpRunner) startSessionSync(sid string) *sessionSyncer {
 	if sid == "" {
 		return nil
@@ -116,8 +172,11 @@ func (r *acpRunner) startSessionSync(sid string) *sessionSyncer {
 		if v := strings.ToLower(strings.TrimSpace(os.Getenv("BRIDGE_TRANSCRIPT_PLAINTEXT"))); !(v == "0" || v == "off" || v == "false") {
 			puller.KeepPlaintext = true
 		}
+		maxTool, maxSource := transcriptToolMax()
+		breaker, breakerSource := transcriptToolBreaker()
 		puller.Truncate = &transcriptz.TruncateConfig{
-			MaxBytes: 8 << 10, HeadBytes: 2 << 10, TailBytes: 1 << 10,
+			MaxBytes: maxTool, MaxBytesSource: maxSource, ReviewAtBytes: int64(maxTool),
+			BreakerBytes: breaker, BreakerSource: breakerSource,
 			ArtifactDir: filepath.Join(filepath.Dir(local), "artifacts"),
 		}
 	}
@@ -272,10 +331,18 @@ func (s *sessionSyncer) pull(ctx context.Context, c *client.Client, reason strin
 	}
 	s.pullMu.Lock()
 	res, err := p.Pull(ctx, remoteReader{c}, remote)
+	st := p.TruncateStats()
+	logTrunc := st.OutBytes != s.lastTruncOut && (st.Truncated > 0 || st.Deduped > 0 || st.BreakerTrips > 0)
+	s.lastTruncOut = st.OutBytes
 	s.pullMu.Unlock()
 	if err != nil {
 		s.r.logf("SESSION-SYNC-ERR sid=%s reason=%s err=%v", s.sid, reason, err)
 		return
+	}
+	if logTrunc {
+		s.r.logf("SESSION-SYNC-TRUNC sid=%s reason=%s truncated=%d deduped=%d delta=%d breaker=%d omitted=%d tool_in=%d tool_out=%d saved=%d review_needed=%t",
+			s.sid, reason, st.Truncated, st.Deduped, st.Delta, st.BreakerTrips, st.OmittedBytes,
+			st.ToolInBytes, st.ToolOutBytes, st.SavedBytes(), st.ReviewNeeded)
 	}
 	if !res.Wrote {
 		return

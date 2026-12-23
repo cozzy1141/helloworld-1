@@ -236,7 +236,7 @@ func TestPullerZstdAppendOnlyResumeAndTruncate(t *testing.T) {
 	art := filepath.Join(dir, "artifacts")
 	p := &Puller{
 		LocalPath: local, Zstd: true,
-		Truncate: &transcriptz.TruncateConfig{MaxBytes: 200, HeadBytes: 80, TailBytes: 40, ArtifactDir: art},
+		Truncate: &transcriptz.TruncateConfig{MaxBytes: 200, MaxBytesSource: "test:explicit", ReviewAtBytes: 200, HeadBytes: 80, TailBytes: 40, ArtifactDir: art},
 	}
 	defer p.Close()
 	rr := &fakeRemote{supported: true}
