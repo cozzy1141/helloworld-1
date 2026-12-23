@@ -2857,11 +2857,14 @@ export function Wave3App({ services, devMode: devModeInitial }: Wave3AppProps): 
                   terminal.pushLine("system", `已选择 ${accepted.length} 个文件（预览模式，未写盘）`);
                   return;
                 }
+                // Snapshot the decisions the user finalized: rejected proposals
+                // settle too, while proposals pushed during the in-flight write
+                // are newer than this snapshot and must stay pending.
+                const decided = services.proposedChanges.slice();
                 try {
                   const applied = await applyProposedFileChanges(appliedVfs, accepted);
                   for (let i = services.proposedChanges.length - 1; i >= 0; i--) {
-                    const pending = services.proposedChanges[i];
-                    if (accepted.some((change) => change.path === pending.path && change.newText === pending.newText)) {
+                    if (decided.includes(services.proposedChanges[i])) {
                       services.proposedChanges.splice(i, 1);
                     }
                   }

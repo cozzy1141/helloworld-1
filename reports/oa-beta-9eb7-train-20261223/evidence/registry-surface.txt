@@ -1,0 +1,16 @@
+# registry/env/dual-write/schema surface checks 2026-12-22T23:50:14Z
+## changed path names matching registry/env/schema/config patterns in main..beta
+# only report evidence files matched; no runtime registry file
+reports/oa-beta-promote-verify-20261223/evidence/browser-results.json
+reports/oa-beta-promote-verify-20261223/evidence/wrangler-dev.log
+reports/oa-verify53-beta-promote-20261223/evidence/registry-surface.txt
+reports/oa-verify53-r2-20261222/evidence/browser-results.json
+reports/oa-verify53-r2-20261222/evidence/wrangler-dev.log
+## explicit config/schema file diffstat (empty = unchanged)
+## env-var additions in changed code (src/worker/scripts)
+NONE
+## persistence/network write additions in changed product source (src/worker/scripts)
+NONE
+## SNAPSHOT_SCHEMA_VERSION value/definition change in src
+NONE
+# beta defines it as: export const SNAPSHOT_SCHEMA_VERSION = "oa-capability-snapshot/1" as const;

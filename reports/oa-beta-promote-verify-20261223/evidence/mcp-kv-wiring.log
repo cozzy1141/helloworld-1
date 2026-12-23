@@ -1,0 +1,40 @@
+TAP version 13
+# Subtest: wrangler.toml 声明 MCP_SERVERS_KV 绑定（否则 Worker 读不到 KV，seed 无效）
+ok 1 - wrangler.toml 声明 MCP_SERVERS_KV 绑定（否则 Worker 读不到 KV，seed 无效）
+  ---
+  duration_ms: 7.170512
+  type: 'test'
+  ...
+# Subtest: 部署前有 KV seed 步骤，且注入了 CF 凭据（seed 先、部署后）
+ok 2 - 部署前有 KV seed 步骤，且注入了 CF 凭据（seed 先、部署后）
+  ---
+  duration_ms: 1.447337
+  type: 'test'
+  ...
+# Subtest: 部署后有生产 MCP 白名单验证步骤，且验证脚本存在
+ok 3 - 部署后有生产 MCP 白名单验证步骤，且验证脚本存在
+  ---
+  duration_ms: 1.315625
+  type: 'test'
+  ...
+# Subtest: seed 数据源：纯 https URL、不带上游凭据（S5=A fail-open 口径不变）
+ok 4 - seed 数据源：纯 https URL、不带上游凭据（S5=A fail-open 口径不变）
+  ---
+  duration_ms: 3.48761
+  type: 'test'
+  ...
+# Subtest: seed 脚本：幂等 PUT + 读回比对 + 从 wrangler.toml 解析命名空间（不硬编码 id）
+ok 5 - seed 脚本：幂等 PUT + 读回比对 + 从 wrangler.toml 解析命名空间（不硬编码 id）
+  ---
+  duration_ms: 0.892417
+  type: 'test'
+  ...
+1..5
+# tests 5
+# suites 0
+# pass 5
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 611.882148

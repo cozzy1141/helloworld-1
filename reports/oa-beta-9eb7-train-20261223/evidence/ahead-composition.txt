@@ -1,0 +1,46 @@
+# diffstat main..beta
+ 100 files changed, 15735 insertions(+), 34 deletions(-)
+# changed files excluding reports/ and tests/ (product/public/docs)
+public/assets/wave3-app-CneSxvGv.js
+public/assets/wave3-app-P5ktk_qt.js
+public/assets/wave3-app-adapters-ADS8iG0-.js
+public/assets/wave3-app-adapters-BPGfNvpW.js
+public/assets/wave3-app-anthropic-messages-B5xn9G4g.js
+public/assets/wave3-app-anthropic-messages-DQy0-K5H.js
+public/assets/wave3-app-classifier-shared-C5sC2DaS.js
+public/assets/wave3-app-classifier-shared-_tCa_jpn.js
+public/assets/wave3-app-github-copilot-headers-Cdr3x_Q0.js
+public/assets/wave3-app-github-copilot-headers-Uhhvxm3k.js
+public/assets/wave3-app-google-generative-ai-Cm0sZrOz.js
+public/assets/wave3-app-google-generative-ai-DBJ5SXw3.js
+public/assets/wave3-app-json-request-AD3b0JX5.js
+public/assets/wave3-app-json-request-BvTnXr4D.js
+public/assets/wave3-app-node.browser-B-CWScwb.js
+public/assets/wave3-app-node.browser-BwHXKDYi.js
+public/assets/wave3-app-node.browser-bWRRJkJg.js
+public/assets/wave3-app-node.browser-wFERpEKr.js
+public/assets/wave3-app-openai-completions-CXNVMIc6.js
+public/assets/wave3-app-openai-completions-CdYe5VnP.js
+public/assets/wave3-app-openai-decisions-CN7O3wOJ.js
+public/assets/wave3-app-openai-decisions-Cdk8AaX1.js
+public/assets/wave3-app-openai-responses-DCahaJS9.js
+public/assets/wave3-app-openai-responses-DtbKwcYY.js
+public/assets/wave3-app-openrouter-chat-images-BaVntkxw.js
+public/assets/wave3-app-openrouter-chat-images-ByQNqlIR.js
+public/assets/wave3-app-openrouter-images-BdrPdC1J.js
+public/assets/wave3-app-openrouter-images-CG3Oikpc.js
+public/assets/wave3-app-openrouter-images-shared-AccHVfmP.js
+public/assets/wave3-app-openrouter-images-shared-DO_417N4.js
+public/assets/wave3-app-opfs-7aOWqDON.js
+public/assets/wave3-app-opfs-heUO8bS8.js
+public/assets/wave3-app-provider-retry-DB-CpAQ-.js
+public/assets/wave3-app-provider-retry-DuMLgOuo.js
+public/assets/wave3-app-transform-messages-CSlZw6PB.js
+public/assets/wave3-app-transform-messages-i_v-uR57.js
+public/assets/wave3-app-typesafe-system-one-Co82OFLr.js
+public/assets/wave3-app-typesafe-system-one-t5HVRKJi.js
+public/index.html
+scripts/hooks/pre-push
+src/app/wave3-app.tsx
+src/execution/capability-snapshot.ts
+src/ui/CronPanel.tsx

@@ -1,0 +1,46 @@
+[
+  {
+    "id": "A0",
+    "name": "real Worker + rebuilt bundle boot",
+    "status": "PASS",
+    "detail": {
+      "http": 200,
+      "title": "one-agent",
+      "bootGone": true,
+      "entry": "/assets/wave3-app-CneSxvGv.js"
+    }
+  },
+  {
+    "id": "C1",
+    "name": "invalid cron shows inline alert and preserves draft",
+    "status": "PASS",
+    "detail": {
+      "alertRole": "alert",
+      "alertText": "cron 表达式需要 5 个字段（分 时 日 月 周），收到 3 个: not a cron",
+      "headerAfterFailure": "0 个计划 · 仅本标签页",
+      "cronAfterFailure": "not a cron",
+      "briefAfterFailure": "check CI",
+      "unhandledAfterFailure": []
+    }
+  },
+  {
+    "id": "C2",
+    "name": "corrected cron creates schedule, clears alert, resets brief",
+    "status": "PASS",
+    "detail": {
+      "alertCountAfterSuccess": 0,
+      "headerAfterSuccess": "1 个计划 · 仅本标签页",
+      "briefAfterSuccess": "",
+      "unhandledFinal": []
+    }
+  },
+  {
+    "id": "E1",
+    "name": "no console/page errors or unhandled rejections on key path",
+    "status": "PASS",
+    "detail": {
+      "consolePageErrors": [],
+      "unhandled": []
+    }
+  }
+]

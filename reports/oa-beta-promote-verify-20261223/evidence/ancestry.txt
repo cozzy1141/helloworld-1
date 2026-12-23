@@ -1,0 +1,20 @@
+88aca4dcee33c28e2fc1761f135926958a6f29ee
+0	18
+88aca4dcee33c28e2fc1761f135926958a6f29ee
+c8b737ddd28845e0be9a71a617470bf55cdf0063
+f4f331192b7f618b8ee42d476d43f8b415846e6b
+merge-tree: rc=0 tree=f4f331192b7f618b8ee42d476d43f8b415846e6b (equals beta tree)
+c8b737d build(wave3): refresh live entry after r3 merge [MERGE-OA-BATCH-R3]
+89c808f docs(oa-verify57): settlement report and evidence [OA-VERIFY57-DONE]
+18d49b3 fix(oa-verify57): reject semantically invalid capability snapshots [OA-VERIFY57-WIP]
+7877969 docs(report): OA merge batch 2248 settlement (verify52-r2+verify46-live-entry) [MERGE-OA-BATCH-2248-DONE]
+21e5a38 build(wave3): refresh live entry after 2248 merge [MERGE-OA-BATCH-2248]
+cac2744 docs(oa-verify53-r2): include raw evidence logs [OA-VERIFY53-R2-DONE]
+f9dc4ab docs(oa-verify53-r2): settlement report + smoke evidence [OA-VERIFY53-R2-DONE]
+be3f310 fix(oa-verify53): surface cron create failure without unhandled rejection [OA-VERIFY53-R2 checkpoint]
+cb1ba31 docs(report): OA-VERIFY46 live-entry pre-push bypass settlement [OA-VERIFY46-LIVE-ENTRY-DONE]
+79d36bd fix(live-entry): check pushed commit tree in pre-push gate [OA-VERIFY46-LIVE-ENTRY]
+11fe3ac docs(oa-verify52-r2): settlement report + smoke evidence [OA-VERIFY52-R2-DONE]
+bb57d06 fix(oa-verify52): settle rejected proposals with the applied snapshot [OA-VERIFY52 checkpoint]
+a6d514b test(oa-verify53): reproduce cron create failure as red fixture [OA-VERIFY53 checkpoint]
+c47b280 test(verify52): add failing DiffPreview rejected-residue fixture

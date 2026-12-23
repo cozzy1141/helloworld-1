@@ -1,0 +1,40 @@
+
+ ⛅️ wrangler 4.162.0 (update available 4.177.0)
+───────────────────────────────────────────────
+
+Cloudflare collects anonymous telemetry about your usage of Wrangler. Learn more at https://github.com/cloudflare/workers-sdk/tree/main/packages/wrangler/telemetry.md
+Your Worker has access to the following bindings:
+Binding                                                           Resource                  Mode
+env.LOG_KV (ad6f37cf40f447e0ab95863a4d0dee5d)                     KV Namespace              local
+env.MCP_SERVERS_KV (ad6f37cf40f447e0ab95863a4d0dee5d)             KV Namespace              local
+env.DB (one-agent-logs)                                           D1 Database               local
+env.ASSETS                                                        Assets                    local
+env.LOG_ENV ("production")                                        Environment Variable      local
+env.LOG_SAMPLE_RATE ("1")                                         Environment Variable      local
+env.LOG_ASSET_SAMPLE_RATE ("0.05")                                Environment Variable      local
+
+⎔ Starting local server...
+Wrangler detected this dev session is running in an AI agent.
+The Local Explorer API is available at http://127.0.0.1:18931/cdn-cgi/local/explorer/api
+Useful routes:
+  GET http://127.0.0.1:18931/cdn-cgi/local/explorer/api/local/workers - local Workers and bindings
+  POST http://127.0.0.1:18931/cdn-cgi/local/explorer/api/local/scheduled?worker=<name> - invoke a Worker's scheduled handler; cron is required (see the OpenAPI schema for the full request)
+  GET http://127.0.0.1:18931/cdn-cgi/local/explorer/api/storage/kv/namespaces - KV namespaces
+  GET http://127.0.0.1:18931/cdn-cgi/local/explorer/api/d1/database - D1 databases
+  GET http://127.0.0.1:18931/cdn-cgi/local/explorer/api/r2/buckets - R2 buckets
+  GET http://127.0.0.1:18931/cdn-cgi/local/explorer/api/workers/durable_objects/namespaces - Durable Object namespaces
+  GET http://127.0.0.1:18931/cdn-cgi/local/explorer/api/workflows - Workflows
+  POST http://127.0.0.1:18931/cdn-cgi/local/explorer/api/local/observability/query - run a read-only SQL query (SELECT/WITH only) over captured request traces and console logs. Tables: spans, logs (read attributes via json(attributes)). Example:
+    curl -X POST http://127.0.0.1:18931/cdn-cgi/local/explorer/api/local/observability/query -H 'Content-Type: application/json' -d '{"sql":"SELECT service, name, outcome, duration_ms FROM spans WHERE parent_id IS NULL LIMIT 20"}'
+  POST http://127.0.0.1:18931/cdn-cgi/local/explorer/api/local/observability/clear - clear all captured traces and logs
+If the routes above don't cover what you need, fetch the full OpenAPI schema (large - use only as a last resort):
+  GET http://127.0.0.1:18931/cdn-cgi/local/explorer/api - OpenAPI schema
+[wrangler:info] Ready on http://127.0.0.1:18931
+{"pi_log":1,"v":1,"ts":"2026-12-22T21:12:59.481Z","ts_ms":1797973979481,"trace_id":"da8d58bf4bcb1d962c83830ebf768e72","span_id":"b62e95954e7d198e","parent_span_id":null,"level":"info","kind":"access","service":"one-agent","env":"production","route":"/","method":"GET","status":200,"dur_ms":22,"msg":"GET / 200","attrs":"{\"route_kind\":\"access\",\"bytes\":null,\"dropped_events\":null}","err":null,"colo":"SIN","ray":null,"client_hash":"12ca17b49af22894","ingest_src":"edge","ua":"curl/8.5.0"}
+[wrangler:info] GET / 200 OK (1602ms)
+{"pi_log":1,"v":1,"ts":"2026-12-22T21:12:59.701Z","ts_ms":1797973979701,"trace_id":"f7f4d8dd5c2c66faaba7b6de1178cf7a","span_id":"9a10f3a4177d4af2","parent_span_id":null,"level":"info","kind":"access","service":"one-agent","env":"production","route":"/","method":"GET","status":200,"dur_ms":3,"msg":"GET / 200","attrs":"{\"route_kind\":\"access\",\"bytes\":null,\"dropped_events\":null}","err":null,"colo":"SIN","ray":null,"client_hash":"12ca17b49af22894","ingest_src":"edge","ua":"curl/8.5.0"}
+[wrangler:info] GET / 200 OK (69ms)
+{"pi_log":1,"v":1,"ts":"2026-12-22T21:12:59.801Z","ts_ms":1797973979801,"trace_id":"31f999767381eff3a5b8573d69ff7345","span_id":"c4b05d47ed9e4e00","parent_span_id":null,"level":"info","kind":"access","service":"one-agent","env":"production","route":"/logs.html","method":"GET","status":200,"dur_ms":7,"msg":"GET /logs.html 200","attrs":"{\"route_kind\":\"access\",\"bytes\":null,\"dropped_events\":null}","err":null,"colo":"SIN","ray":null,"client_hash":"12ca17b49af22894","ingest_src":"edge","ua":"curl/8.5.0"}
+[wrangler:info] GET /logs.html 200 OK (68ms)
+[wrangler:info] GET /api/logs/health 200 OK (61ms)
+[wrangler:info] GET /assets/wave3-app-CneSxvGv.js 200 OK (27ms)

@@ -1,0 +1,5 @@
+PASS  A0 real Worker + rebuilt bundle boot :: {"http":200,"title":"one-agent","bootGone":true,"entry":"/assets/wave3-app-CneSxvGv.js"}
+PASS  C1 invalid cron shows inline alert and preserves draft :: {"alertRole":"alert","alertText":"cron 表达式需要 5 个字段（分 时 日 月 周），收到 3 个: not a cron","headerAfterFailure":"0 个计划 · 仅本标签页","cronAfterFailure":"not a cron","briefAfterFailure":"check CI","unhandledAfterFailure":[]}
+PASS  C2 corrected cron creates schedule, clears alert, resets brief :: {"alertCountAfterSuccess":0,"headerAfterSuccess":"1 个计划 · 仅本标签页","briefAfterSuccess":"","unhandledFinal":[]}
+PASS  E1 no console/page errors or unhandled rejections on key path :: {"consolePageErrors":[],"unhandled":[]}
+SUMMARY {"PASS":4,"FAIL":0}
