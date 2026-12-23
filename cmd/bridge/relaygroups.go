@@ -59,6 +59,12 @@ type relayGroup struct {
 	mu      sync.Mutex
 	enabled bool
 	err     string
+
+	// pool/epoch attribute wire bytes for settlement. Epoch changes when this
+	// group object is rebuilt, so counter resets are explicit rather than
+	// negative deltas under an unchanged key.
+	pool  string
+	epoch string
 }
 
 // newRelayGroup 为同一 listen.relay 端口的一组策略建一个独立 relay。
@@ -136,6 +142,14 @@ func newRelayGroupWithLocksTunedZstd(pols []executor.Policy, dir string, maxConn
 	if pols[0].IsLeasedRuntime() {
 		groupKind = pols[0].Kind
 	}
+	provider := groupProvider(pols)
+	// Pool attribution reuses the supply watermark classifier. A group whose
+	// members do not identify a pool still gets the classifier's resident
+	// default, matching the supply table, and the raw names remain in status.
+	pool := bridgedb.SupplyPoolFor(groupKind, provider, names[0])
+	// PID alone can be reused after a restart; the group creation timestamp
+	// makes the counter epoch unique within the process as well.
+	epoch := fmt.Sprintf("%d-%d", os.Getpid(), time.Now().UnixNano())
 	leaseFiles := make([]string, 0, len(pols))
 	seenLease := map[string]bool{}
 	// 注册名 -> 该执行端策略绑定的租约文件。Kaggle 已改为每租约唯一注册名
@@ -199,7 +213,7 @@ func newRelayGroupWithLocksTunedZstd(pols []executor.Policy, dir string, maxConn
 		// 生命周期日志 schema：组内 provider 一致时填（一组多厂商留空），
 		// 日志行走无时间戳前缀、无 "relay[<id>]" 前缀的纯 JSON 通道
 		// （pureJSONLifecycleLogf，flags=0），行首即 { 可结构化解析。
-		Provider:      groupProvider(pols),
+		Provider:      provider,
 		LifecycleLogf: pureJSONLifecycleLogf(os.Stderr),
 		DeathSink:     death,
 		AddrLocks:     locks,
@@ -229,6 +243,8 @@ func newRelayGroupWithLocksTunedZstd(pols []executor.Policy, dir string, maxConn
 		ln:     ln,
 		srv:    &http.Server{Handler: rs.Handler(), ReadHeaderTimeout: 10 * time.Second},
 		done:   make(chan struct{}),
+		pool:   pool,
+		epoch:  epoch,
 	}
 
 	// 初始状态来自控制文件；缺失/未知 group 默认启用。
@@ -368,6 +384,10 @@ func (g *relayGroup) status() relayctl.GroupStatus {
 		LastRemoved:       append([]string(nil), hr.LastRemoved...),
 	}
 	st.Wire = wireStatus(g.rs.WireStats())
+	if st.Wire != nil {
+		st.Wire.Pool = g.pool
+		st.Wire.Epoch = g.epoch
+	}
 	return st
 }
 

@@ -27,6 +27,10 @@ const (
 type RelaySnapshot struct {
 	ObservedAtMS int64                `json:"observed_at_ms"`
 	Groups       []ObservedRelayGroup `json:"groups"`
+	// Wire carries per-face byte counters. It is deliberately excluded from
+	// the structural fingerprint: counter movement must not rewrite the
+	// relay_groups snapshot or emit a structural event on every heartbeat.
+	Wire []RelayWire `json:"wire,omitempty"`
 }
 
 type ObservedRelayGroup struct {
@@ -60,36 +64,40 @@ func normalizedRelayNames(names []string) ([]string, error) {
 	return out, nil
 }
 
-func normalizeRelaySnapshot(in RelaySnapshot, now int64) ([]ObservedRelayGroup, string, error) {
+func normalizeRelaySnapshot(in RelaySnapshot, now int64) ([]ObservedRelayGroup, []RelayWire, string, error) {
 	if in.ObservedAtMS <= 0 || in.ObservedAtMS > now+30_000 || in.Groups == nil || len(in.Groups) > maxRelaySnapshotGroups {
-		return nil, "", ErrInvalid
+		return nil, nil, "", ErrInvalid
 	}
 	rows := append([]ObservedRelayGroup{}, in.Groups...)
 	slices.SortFunc(rows, func(a, b ObservedRelayGroup) int { return cmp.Compare(a.Port, b.Port) })
 	for i := range rows {
 		g := &rows[i]
 		if g.Port < 1 || g.Port > 65535 || g.Agents < 0 || g.Agents > 1_000_000 || (i > 0 && g.Port == rows[i-1].Port) {
-			return nil, "", ErrInvalid
+			return nil, nil, "", ErrInvalid
 		}
 		var err error
 		if g.Members, err = normalizedRelayNames(g.Members); err != nil {
-			return nil, "", err
+			return nil, nil, "", err
 		}
 		if g.Backends, err = normalizedRelayNames(g.Backends); err != nil {
-			return nil, "", err
+			return nil, nil, "", err
 		}
 		// relay_groups uses the existing v1 metadata width bound.
 		raw, _ := json.Marshal(g)
 		if len(raw) > 4096 {
-			return nil, "", ErrInvalid
+			return nil, nil, "", ErrInvalid
 		}
+	}
+	wire, err := normalizeRelayWire(in.Wire, rows)
+	if err != nil {
+		return nil, nil, "", err
 	}
 	canonical, _ := json.Marshal(rows)
 	if len(canonical) > MaxRelaySnapshotBytes-128 {
-		return nil, "", ErrInvalid
+		return nil, nil, "", ErrInvalid
 	}
 	sum := sha256.Sum256(canonical)
-	return rows, hex.EncodeToString(sum[:]), nil
+	return rows, wire, hex.EncodeToString(sum[:]), nil
 }
 
 // PublishRelaySnapshot atomically replaces complete relay current state and
@@ -98,7 +106,7 @@ func normalizeRelaySnapshot(in RelaySnapshot, now int64) ([]ObservedRelayGroup, 
 // events log receives a row only for a structural change.
 func (s *Store) PublishRelaySnapshot(ctx context.Context, in RelaySnapshot) (RelayObservation, error) {
 	now := s.nowMS()
-	groups, fingerprint, err := normalizeRelaySnapshot(in, now)
+	groups, wire, fingerprint, err := normalizeRelaySnapshot(in, now)
 	if err != nil {
 		return RelayObservation{}, err
 	}
@@ -116,6 +124,9 @@ func (s *Store) PublishRelaySnapshot(ctx context.Context, in RelaySnapshot) (Rel
 		}
 		if in.ObservedAtMS == previousAt {
 			return nil
+		}
+		if err := writeRelayWireTx(ctx, tx, in.ObservedAtMS, wire); err != nil {
+			return err
 		}
 		if fingerprint != previousHash {
 			revision++
@@ -159,6 +170,7 @@ func (s *Store) PublishRelaySnapshot(ctx context.Context, in RelaySnapshot) (Rel
 		return RelayObservation{}, err
 	}
 	in.Groups = groups
+	in.Wire = wire
 	return RelayObservation{RelaySnapshot: in, Revision: revision}, nil
 }
 
@@ -202,7 +214,7 @@ func (s *Store) ReadRelayObservation(ctx context.Context) (RelayObservation, err
 	}
 	// Validate persisted rows, including the integrity of an observation that
 	// predates this process's clock. The reader applies the freshness policy.
-	groups, hash, err := normalizeRelaySnapshot(out.RelaySnapshot, out.ObservedAtMS)
+	groups, _, hash, err := normalizeRelaySnapshot(out.RelaySnapshot, out.ObservedAtMS)
 	if err != nil || hash != fingerprint {
 		return RelayObservation{}, errors.New("bridgedb: relay observation fingerprint mismatch")
 	}

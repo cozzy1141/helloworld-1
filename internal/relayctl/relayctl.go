@@ -130,7 +130,12 @@ type StreamDropStats struct {
 // 计数是进程生命周期累计值（重启清零），不是速率；本进程不可见的面
 // （Cloudflare 边缘、执行端本地后端）是缺失而不是 0。
 type WireStats struct {
-	Mode                     string `json:"mode"`
+	Mode string `json:"mode"`
+	// Pool/Epoch are settlement attribution, not relay counters. Pool is the
+	// supply pool this group belongs to; Epoch identifies this group's counter
+	// lifetime so a restart is a reset, not a negative delta.
+	Pool                     string `json:"pool,omitempty"`
+	Epoch                    string `json:"epoch,omitempty"`
 	Streams                  uint64 `json:"streams"`
 	ControlIn                uint64 `json:"control_in"`
 	ControlOut               uint64 `json:"control_out"`
@@ -152,6 +157,22 @@ type WireStats struct {
 	ShadowCompressedOut      uint64 `json:"shadow_compressed_out"`
 	SkippedAlreadyCompressed uint64 `json:"skipped_already_compressed"`
 	ZstdStreams              uint64 `json:"zstd_streams"`
+}
+
+// ByteFaces returns the byte counters as a face map. Frames, errors, and
+// stream counts are not bytes and stay out of the settlement. A zero is an
+// observed zero; a missing key means the relay did not observe that face.
+func (w *WireStats) ByteFaces() map[string]uint64 {
+	if w == nil {
+		return nil
+	}
+	return map[string]uint64{
+		"control_in": w.ControlIn, "control_out": w.ControlOut,
+		"tunnel_in": w.TunnelIn, "tunnel_out": w.TunnelOut,
+		"payload_in": w.PayloadIn, "payload_out": w.PayloadOut,
+		"shadow_compressed_in":  w.ShadowCompressedIn,
+		"shadow_compressed_out": w.ShadowCompressedOut,
+	}
 }
 
 // HotReloadStatus 是 relay 进程上报的动态后端热加载计数。
