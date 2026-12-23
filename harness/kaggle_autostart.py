@@ -246,6 +246,20 @@ def _save_state(path: Path, state: Mapping[str, Any]) -> bool:
 
 
 def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    # 已退出但父进程尚未 wait 的子进程是 zombie：kill(pid, 0) 仍成功，会被
+    # 误判为存活（回收路径因此假报 terminate_failed）。先 WNOHANG 回收自己的
+    # 子进程；非子进程抛 ChildProcessError，继续走 kill 探测。
+    try:
+        reaped, _status = os.waitpid(pid, os.WNOHANG)
+    except ChildProcessError:
+        pass
+    except OSError:
+        pass
+    else:
+        if reaped == pid:
+            return False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:

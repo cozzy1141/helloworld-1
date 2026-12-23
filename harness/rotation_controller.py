@@ -63,6 +63,7 @@ import logging_setup
 import relay_policy
 import rotation as rot
 import scheduler as sch
+import supply_watermark as sw
 import survival_tiers
 
 logger = logging_setup.get_logger("rotation")
@@ -1520,6 +1521,21 @@ def _account_field(acc: Any, name: str, default: Any = None) -> Any:
     return getattr(acc, name, default)
 
 
+def _account_number(
+    acc: Any, name: str, default: float, cast: Any = float
+) -> tuple[Any, bool]:
+    """账号字段的容错数值读取：坏值回退 default 并返回 ``ok=False``。
+
+    ``cooldown_until`` / ``consecutive_failures`` 可能来自旧版本或人工写坏的
+    state 文件；直接 ``float()`` / ``int()`` 会让整个 rotation tick 抛错。
+    """
+    raw = _account_field(acc, name, default)
+    try:
+        return cast(raw), True
+    except (TypeError, ValueError):
+        return cast(default), False
+
+
 def _derive_rescue_outcome(summary: dict[str, Any]) -> str:
     """抢救 summary → outcome：全部 ok → ``ok``；任一失败/跳过且任一成功 →
     ``partial``；全部失败 → ``failed``。
@@ -1762,6 +1778,12 @@ class RotationController:
         #: 已按租约永久报过的终态告警：key ``kind:lease_id`` → {at,status,message}
         #: （持久化）。同一 lost/failed 租约即使 900s 限频窗口已过也只报一次。
         self._terminal_alerts: dict[str, dict[str, Any]] = {}
+        #: 供给水位样本/告警（持久化到 rotation.json）：台数口径是 relay 实际
+        #: 接受的 agent 行；缺失/过期是未知，不是 0。见 supply_watermark.py。
+        self._watermark_state = sw.WatermarkState()
+        self._watermark_policy = sw.SupplyPolicy(
+            relay_max_age_s=float(RELAY_STATUS_MAX_AGE_S)
+        )
         #: 已消费的执行端死亡事件文件游标（offset + inode，持久化）。
         self._events_offset = 0
         self._events_inode: int | None = None
@@ -1982,6 +2004,9 @@ class RotationController:
                 for k, v in terminal.items()
                 if isinstance(k, str) and isinstance(v, dict)
             }
+        self._watermark_state = sw.WatermarkState.from_dict(
+            doc.get("supply_watermark")
+        )
         events = doc.get("executor_events") or {}
         if isinstance(events, dict):
             offset = events.get("offset")
@@ -2625,6 +2650,38 @@ class RotationController:
                     pass
         return consumed
 
+    def _note_create_failure(self, account: str, now: float, reason: str) -> None:
+        """``manager.create`` 抛错时当场记 bring-up 退避（没有租约行可计数）。
+
+        与 ``_update_bringup_backoff`` 共用同一套 ``_backoff`` 与
+        ``BACKOFF_SCHEDULE_S``；READY 租约出现时由后者照常清零。
+        """
+        slug = str(account or "")
+        if not slug:
+            return
+        prev = self._backoff.get(slug) or {}
+        failures = int(prev.get("failures") or 0) + 1
+        delay = BACKOFF_SCHEDULE_S[min(failures, len(BACKOFF_SCHEDULE_S)) - 1]
+        self._backoff[slug] = {
+            "failures": failures,
+            "until": float(now) + delay,
+            "last_lease": "",
+        }
+        logger.warning(
+            "rotation create failed backoff account=%s failures=%s delay_s=%s reason=%s",
+            slug,
+            failures,
+            delay,
+            reason,
+        )
+        self._record_alert(
+            "bringup_create_failed",
+            f"账号 {slug} 创建租约失败（{reason}），bring-up 退避 {int(delay)}s",
+            account=slug,
+            failures=failures,
+            backoff_s=delay,
+        )
+
     def _clear_account_cooldown(self, slug: str, now: float) -> bool:
         """READY 是账号可用的实证：清掉调度器持久化的旧账号冷却/连续失败。
 
@@ -2645,9 +2702,11 @@ class RotationController:
             return False
         if acc is None:
             return False
-        cooldown = float(getattr(acc, "cooldown_until", 0.0) or 0.0)
-        failures = int(getattr(acc, "consecutive_failures", 0) or 0)
-        if cooldown <= 0.0 and failures <= 0:
+        cooldown, cooldown_ok = _account_number(acc, "cooldown_until", 0.0)
+        failures, failures_ok = _account_number(acc, "consecutive_failures", 0, int)
+        # 坏字段也走 on_success 清写：READY 是账号可用实证，不能让一个非法
+        # cooldown 字符串把 tick 打崩，也不能把它原样留在状态里。
+        if cooldown_ok and failures_ok and cooldown <= 0.0 and failures <= 0:
             return False
         try:
             sch.on_success(acc, now)
@@ -2692,6 +2751,16 @@ class RotationController:
         检查 ``backoff_until`` / ``death_backoff_until``。
         """
         changed = False
+        # 同一账号可能同时有 ACTIVE serving 租约和一条历史 failed 租约。
+        # 先算出“本 tick 已 READY 的账号”，failed 侧不再计数：否则结果取决于
+        # leases 的迭代顺序（active 先则先清后记，failed 先则先记后清）。
+        ready_slugs = {
+            lease.account
+            for lease in leases
+            if lease.account
+            and lease.status == rot.ACTIVE
+            and lease.role in rot.SERVING_ROLES
+        }
         for lease in leases:
             slug = lease.account
             if not slug:
@@ -2721,6 +2790,10 @@ class RotationController:
                     changed = True
                 continue
             if lease.status not in (rot.FAILED, rot.LOST):
+                continue
+            if slug in ready_slugs:
+                # 账号本 tick 有 ACTIVE serving 租约：READY 的清零语义优先于
+                # 历史 failed 租约重新计数；不记 id，等它真不 serving 了再计。
                 continue
             if lease.id in self._backoff_counted:
                 continue
@@ -3620,8 +3693,10 @@ class RotationController:
                     slug=slug,
                     backend=mapping.backend,
                     enabled=bool(_account_field(acc, "enabled", True)),
-                    cooldown_until=float(_account_field(acc, "cooldown_until", 0.0) or 0.0),
-                    consecutive_failures=int(_account_field(acc, "consecutive_failures", 0) or 0),
+                    cooldown_until=_account_number(acc, "cooldown_until", 0.0)[0],
+                    consecutive_failures=_account_number(
+                        acc, "consecutive_failures", 0, int
+                    )[0],
                     last_used=_account_field(acc, "last_used"),
                     usage=ledger.snapshot(now),
                     budget=budget,
@@ -3751,6 +3826,42 @@ class RotationController:
         self._extra_proxy_upstreams = extra
         return evidence
 
+    def _observe_supply_watermark(self, now: float) -> None:
+        """采样 relay_agents 水位并只在告警边沿记 alert。
+
+        口径是 relay 实际接受的 agent 行：缺字段/缺池/过期都是未知，不是
+        0（见 supply_watermark.py）。本方法不改租约调度决策。
+        """
+        doc = _read_json(self.relay_status_path)
+        groups = doc.get("groups") if isinstance(doc, dict) else None
+        updated = doc.get("updated") if isinstance(doc, dict) else None
+        sample = sw.sample_watermark(
+            groups,
+            now=now,
+            updated=updated,
+            policy=self._watermark_policy,
+        )
+        try:
+            transitions = self._watermark_state.observe(
+                sample, policy=self._watermark_policy
+            )
+        except Exception as exc:  # noqa: BLE001 — 水位坏数据不能拖垮 tick
+            self._record_alert(
+                "supply_watermark_failed",
+                f"供给水位采样失败：{type(exc).__name__}: {exc}",
+            )
+            return
+        for alert in transitions:
+            opened = alert.state == sw.ALERT_OPEN
+            self._record_alert(
+                "supply_watermark",
+                f"供给水位{'告警' if opened else '恢复'} "
+                f"{alert.marker}: {alert.summary}",
+                pool=alert.object,
+                rule=alert.rule,
+                state=alert.state,
+            )
+
     def _backend_executor_verdict(
         self,
         name: str,
@@ -3850,11 +3961,14 @@ class RotationController:
     ) -> set[str]:
         """可服务租约里“不可达”的后端名集合（与 weight_inputs 同源）。
 
-        判据两条，任一命中即不可达：
+        判据三条，任一命中即不可达：
 
         1. 健康/负载快照显式标了 ``unreachable``（``_dynamic_weight`` 写
            ``weight_inputs.unreachable`` 的同一个信号，pool 打开时每 tick 都有）；
-        2. 探活提供方（生产= ``make_reachability_provider()``）拨 ``/v1/health``
+        2. relay agents 证据明确没有该 backend 的执行端（``connected=False``）：
+           租约 ACTIVE、端口也可拨通，但 relay 没注册执行端时它并不服务，
+           水位必须按实际可服务台数采样，否则池子永远“满”而不补台；
+        3. 探活提供方（生产= ``make_reachability_provider()``）拨 ``/v1/health``
            失败：端口不监听（ECONNREFUSED）或没有执行端注册。
 
         只看 ``status=active`` 的 active/warm/pool 租约；其他状态本来就不计
@@ -3875,6 +3989,10 @@ class RotationController:
             if isinstance(entry, dict) and (
                 entry.get("unreachable") is True or entry.get("source") == "proxy"
             ):
+                out.add(name)
+                continue
+            evidence = (self._target_evidence or {}).get(name)
+            if isinstance(evidence, dict) and evidence.get("connected") is False:
                 out.add(name)
                 continue
             upstream = self.proxy_upstreams().get(name)
@@ -4592,6 +4710,10 @@ class RotationController:
         leases = self._lease_views(rows)
         # relay 证据每 tick 读一次；target 判活、upstream 补名、可达性共用。
         self._load_target_evidence(now, leases)
+        # 同一份 relay-status 再采一次供给水位：relay_agents 主口径 + 变薄告警。
+        # 只观测/告警，不改变本 tick 的租约调度决策（补台闭环在
+        # supply_watermark.replenish_from_watermark 里单独验证）。
+        self._observe_supply_watermark(now)
         # 死亡事件先消费：把对应租约的探活失败数抬到“再失败就 lost”，
         # 本轮 plan 就能看到即将失联的 active。
         self._consume_executor_events(now)
@@ -4762,6 +4884,12 @@ class RotationController:
         if not list_failed:
             # 软预算预警复用 alerts：跨阈值只发一次，不阻断分配。
             plan.actions += self._check_budget_warnings(now, accounts)
+        if self._watermark_state.latest is not None:
+            # 巡检从 last_plan.pool_state 就能看到水位，不用再翻整份状态。
+            plan.pool_state["supply_watermark"] = {
+                **self._watermark_state.latest.as_dict(),
+                "open_alerts": sorted(self._watermark_state.open_alerts),
+            }
         self._last_plan = {
             "reason": plan.reason,
             "actions": [type(a).__name__ for a in plan.actions],
@@ -5152,7 +5280,15 @@ class RotationController:
                 return None
             if not self._ensure_policy_before_create(account, backend):
                 return None
-            rec = mgr.create(account, name=backend, role=action.role, ttl_s=ttl_s)
+            try:
+                rec = mgr.create(account, name=backend, role=action.role, ttl_s=ttl_s)
+            except Exception as exc:
+                # 创建抛错时没有租约行，下一 tick 的 _update_bringup_backoff
+                # 看不到这次失败；当场接线退避，避免每 tick 重撞同一账号。
+                self._note_create_failure(
+                    account, now, f"{type(exc).__name__}: {exc}"
+                )
+                raise
             # 地区只能分配后读回；不因美国地区立即 unassign/重试（会烧预算），
             # 只记观察供后续选号降权；euw4/非美地区同理优先保留。
             self._observe_lease_region(rec, now)
@@ -5839,6 +5975,7 @@ class RotationController:
             "terminal_alerts": {
                 k: dict(v) for k, v in sorted(self._terminal_alerts.items())
             },
+            "supply_watermark": self._watermark_state.to_dict(),
             "executor_events": {
                 "path": str(self.executor_events_path()),
                 "offset": self._events_offset,
