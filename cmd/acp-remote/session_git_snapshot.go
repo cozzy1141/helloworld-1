@@ -23,7 +23,8 @@ package main
 //
 // 落盘：~/.local/state/bridge/session-git/
 //   - <key>.json 为最新快照（key=trace，缺省 sid；沿用旧文件名兼容）；
-//   - <sid-or-key>/snapshot-<unixnano>.json 为每会话历史，按时间从新到旧
+//   - <sid-or-key>/snapshot-<unixnano>.json.zst 为每会话历史（zstd 压缩；
+//     旧 .json 明文历史仍兼容读），按时间从新到旧
 //     保留最近 gitSnapshotKeepHistory=8 份且合计不超过
 //     gitSnapshotHistoryMaxBytes（默认 64MiB，env
 //     BRIDGE_SESSION_GIT_HISTORY_MAX_BYTES 可调，0 关闭字节上限；最新一份
@@ -51,6 +52,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/stickland1101/bridge/internal/client"
 )
 
@@ -735,6 +737,41 @@ type snapshotHistoryFile struct {
 	size int64
 }
 
+const snapshotHistoryZstdExt = ".json.zst"
+
+// isSnapshotHistoryName 认新旧两种历史文件名：新写的 zstd 与旧明文 .json。
+func isSnapshotHistoryName(name string) bool {
+	if !strings.HasPrefix(name, "snapshot-") {
+		return false
+	}
+	return strings.HasSuffix(name, ".json") || strings.HasSuffix(name, snapshotHistoryZstdExt)
+}
+
+// encodeSnapshotJSON 用 zstd 压缩历史快照 JSON。latest <key>.json 仍写
+// 明文，兼容 deploy/disk-retention.py 等跨语言读取方。
+func encodeSnapshotJSON(data []byte) ([]byte, error) {
+	enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1))
+	if err != nil {
+		return nil, err
+	}
+	defer enc.Close()
+	return enc.EncodeAll(data, nil), nil
+}
+
+// decodeSnapshotJSON 按文件名后缀解码：.json.zst 走 zstd，其余按旧明文
+// .json 原样返回（旧历史零迁移兼容读）。
+func decodeSnapshotJSON(name string, raw []byte) ([]byte, error) {
+	if !strings.HasSuffix(name, ".zst") {
+		return raw, nil
+	}
+	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
+	if err != nil {
+		return nil, err
+	}
+	defer dec.Close()
+	return dec.DecodeAll(raw, nil)
+}
+
 // pruneSnapshotHistoryBudget 从新到旧连续保留：最多 keep 份且合计不超过
 // maxBytes（maxBytes<=0 只按份数；最新一份即使单份超预算也保留）。
 func pruneSnapshotHistoryBudget(dir string, keep int, maxBytes int64) {
@@ -747,7 +784,7 @@ func pruneSnapshotHistoryBudget(dir string, keep int, maxBytes int64) {
 	}
 	var files []snapshotHistoryFile
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasPrefix(e.Name(), "snapshot-") || !strings.HasSuffix(e.Name(), ".json") {
+		if e.IsDir() || !isSnapshotHistoryName(e.Name()) {
 			continue
 		}
 		var size int64
@@ -811,8 +848,14 @@ func writeGitSnapshot(trace, sid string, snap *gitSnapshot) {
 	if at <= 0 {
 		at = time.Now().Unix()
 	}
-	histName := fmt.Sprintf("snapshot-%020d.json", time.Now().UnixNano())
-	_ = writeJSONAtomic(filepath.Join(histDir, histName), append(data, '\n'))
+	histData := append(data, '\n')
+	if comp, cerr := encodeSnapshotJSON(histData); cerr == nil {
+		histName := fmt.Sprintf("snapshot-%020d%s", time.Now().UnixNano(), snapshotHistoryZstdExt)
+		_ = writeJSONAtomic(filepath.Join(histDir, histName), comp)
+	} else {
+		histName := fmt.Sprintf("snapshot-%020d.json", time.Now().UnixNano())
+		_ = writeJSONAtomic(filepath.Join(histDir, histName), histData)
+	}
 	_ = at
 	pruneSnapshotHistory(histDir, gitSnapshotKeepHistory)
 }
@@ -842,7 +885,7 @@ func latestControlPlaneSnapshot(trace, sid string) (*gitSnapshot, string) {
 		}
 		var names []string
 		for _, e := range entries {
-			if !e.IsDir() && strings.HasPrefix(e.Name(), "snapshot-") && strings.HasSuffix(e.Name(), ".json") {
+			if !e.IsDir() && isSnapshotHistoryName(e.Name()) {
 				names = append(names, e.Name())
 			}
 		}
@@ -856,6 +899,9 @@ func latestControlPlaneSnapshot(trace, sid string) (*gitSnapshot, string) {
 	for _, p := range paths {
 		raw, err := os.ReadFile(p)
 		if err != nil {
+			continue
+		}
+		if raw, err = decodeSnapshotJSON(filepath.Base(p), raw); err != nil {
 			continue
 		}
 		var snap gitSnapshot
