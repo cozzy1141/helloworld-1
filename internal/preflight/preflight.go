@@ -353,6 +353,10 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 			reject(b.Name, "control plane excluded (local backend)", sched.WaitReasonControlPlane)
 			continue
 		}
+		if !sched.CanaryAllows(b.Canary) {
+			reject(b.Name, fmt.Sprintf("canary=%q not passed", b.Canary), sched.WaitReasonCanaryPending)
+			continue
+		}
 		if reason, ok := capabilityReason(b, h, opts); !ok {
 			reject(b.Name, reason, sched.WaitReasonAgentUnsupported)
 			continue
@@ -582,6 +586,7 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 				Index:           i,
 				Name:            t.Backend.Name,
 				Source:          sched.DynamicSource(t.Backend.Kind, t.Health.RuntimeKind),
+				Local:           t.Backend.Local,
 				Priority:        t.Backend.Priority,
 				OrderIndex:      rp.OrderIndex(t.Backend.Name),
 				Wanted:          wantMatches(want, t.Backend, t.Health),
@@ -607,13 +612,14 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 		}
 		plan.Dynamic = true
 		plan.DynamicDecisions = sched.RankDynamic(inputs, nowUnix)
+		dispatched := sched.DynamicDispatchable(plan.DynamicDecisions)
 		old := oldPreflightShadow(original, rt, rp, req, want, autoMode)
-		reordered := make([]Target, 0, len(plan.DynamicDecisions))
-		for _, d := range plan.DynamicDecisions {
+		reordered := make([]Target, 0, len(dispatched))
+		for _, d := range dispatched {
 			reordered = append(reordered, original[d.Input.Index])
 		}
 		plan.Ordered = reordered
-		newNames := sched.DynamicNames(plan.DynamicDecisions)
+		newNames := sched.DynamicNames(dispatched)
 		plan.DynamicShadow = fmt.Sprintf("DYN-SHADOW want=%q order=%v old=%v new=%v changed=%v",
 			want, rp.Order, old, newNames, !sameDynamicNames(old, newNames))
 	}

@@ -66,6 +66,10 @@ type Backend struct {
 	// Kind 标注执行端的运行时类型；目前用于 "colab"（临时 CPU runtime，
 	// 有租约/TTL）。留空表示普通常驻执行端，走通用调度规则。
 	Kind string `json:"kind,omitempty"`
+	// Canary 是执行端 canary 状态：""（未登记，等同 pass）/ "pending" /
+	// "pass" / "fail"。pending/fail（及未知值）不进入候选集，避免未验证的
+	// 执行端接活；pass 或未登记保持旧行为。
+	Canary string `json:"canary,omitempty"`
 	// EnvTier 标注该执行端所属环境分级（prod/staging/backtest，空=prod）。
 	// 回测专用执行端必须显式标 backtest，普通 lane 不会选中它，回测也不会
 	// 占用普通 lane 的会话槽位。

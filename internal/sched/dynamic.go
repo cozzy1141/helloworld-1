@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -22,6 +23,8 @@ import (
 // 动态输入来源类型。
 const (
 	DynamicSourceResident  = "resident"
+	DynamicSourceColab     = "colab"
+	DynamicSourceKaggle    = "kaggle"
 	DynamicSourceLocal     = "local"
 	DynamicSourceUnknown   = "unknown"
 	DynamicUnknownValueS   = "UNKNOWN"
@@ -77,6 +80,52 @@ func IsLeasedDynamicSource(source string) bool {
 	return false
 }
 
+// 来源权重是策略先验，不是实测资源：云服务器/云电脑（resident）3、
+// Kaggle 2、Colab 1、local -1。负数权重表示兜底来源，不进入真实远端
+// 派发（调用方用 DynamicDispatchable 过滤，最后一台兜底除外）。
+// 未列出的来源不猜数字：权重 0，并在决策行标 source_weight UNKNOWN。
+const (
+	DynamicWeightResident = 3
+	DynamicWeightKaggle   = 2
+	DynamicWeightColab    = 1
+	DynamicWeightLocal    = -1
+)
+
+// DynamicSourceWeight 返回来源权重。local 优先于 source（本机永远是 -1）；
+// cloud/cloud-pc/cloud-srv 是云常驻机器的历史拼写，与 resident 同权。
+func DynamicSourceWeight(source string, local bool) int {
+	if local {
+		return DynamicWeightLocal
+	}
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case DynamicSourceResident, "cloud", "cloud-pc", "cloud-srv", "cloud_server", "cloud_pc":
+		return DynamicWeightResident
+	case "kaggle":
+		return DynamicWeightKaggle
+	case DynamicSourceColab:
+		return DynamicWeightColab
+	}
+	return 0
+}
+
+// 执行端 canary 状态。未登记（空串）等同 pass，保持旧配置零回归；
+// pending/fail 与未知值一律拒绝（fail-closed），只有显式 pass 才放行。
+const (
+	CanaryStatePass    = "pass"
+	CanaryStatePending = "pending"
+	CanaryStateFail    = "fail"
+)
+
+// CanaryAllows 报告该状态的执行端能否进入候选集。空串/ pass / passed
+// 放行；pending / fail / failed 与未知值拒绝。
+func CanaryAllows(state string) bool {
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "", CanaryStatePass, "passed":
+		return true
+	}
+	return false
+}
+
 // DynamicInput 是一台执行端在一次选路时的可解释输入快照。
 // 零值字段代表“控制面/执行端没报”，打分时标 UNKNOWN，不当成 0 资源。
 type DynamicInput struct {
@@ -122,8 +171,11 @@ type DynamicInput struct {
 // UNKNOWN/降权原因。Line 的输出是稳定 key=value 单行，便于日志检索与回放。
 type DynamicDecision struct {
 	Input DynamicInput
+	// Now 是本次打分的 unix 秒，随决策行一起记录，回放时原样使用。
+	Now int64
 
 	Score      float64
+	SourceW    float64
 	Resource   float64
 	Stability  float64
 	Capability float64
@@ -268,6 +320,15 @@ func scoreDynamic(in DynamicInput, now int64) DynamicDecision {
 		unknown("spawn_success")
 	}
 
+	// 来源权重：cloud/resident 3、Kaggle 2、Colab 1、local -1。负数只降序，
+	// 是否真的派发由调用方按 DynamicDispatchable 决定（兜底保留最后一台）。
+	d.SourceW = float64(DynamicSourceWeight(in.Source, in.Local))
+	if d.SourceW != 0 {
+		why("source_weight=%.0f", d.SourceW)
+	} else {
+		unknown("source_weight")
+	}
+
 	// 能力：路径/OS 硬门在调用方做；这里只给未知字段一个小降权。
 	switch {
 	case strings.TrimSpace(in.OS) != "":
@@ -297,7 +358,8 @@ func scoreDynamic(in DynamicInput, now int64) DynamicDecision {
 		n = dynamicUnknownMaxPenal
 	}
 	d.UnknownPen = -dynamicUnknownPenalty * float64(n)
-	d.Score = d.Resource + d.Stability + d.Capability + d.PriorityW + d.OrderW + d.WantW + d.UnknownPen
+	d.Now = now
+	d.Score = d.SourceW + d.Resource + d.Stability + d.Capability + d.PriorityW + d.OrderW + d.WantW + d.UnknownPen
 	return d
 }
 
@@ -329,11 +391,12 @@ func (d DynamicDecision) Line() string {
 	if len(d.Downweight) > 0 {
 		down = strings.Join(d.Downweight, ",")
 	}
-	return fmt.Sprintf("DYN-ROUTE candidate=%s source=%s score=%.3f resource=%.3f stability=%.3f capability=%.3f priority=%.3f order=%.3f want=%.3f unknown_penalty=%.3f inputs=[cpu=%d mem_total=%dMB mem_avail=%dMB mem_budget=%dMB load1=%.2f sessions=%s free_sessions=%d uptime=%ds lease_remaining=%s failures=%d cooldown_until=%d spawn_success=%s os=%q] unknown=[%s] downweight=[%s]",
-		in.Name, src, d.Score, d.Resource, d.Stability, d.Capability, d.PriorityW, d.OrderW, d.WantW, d.UnknownPen,
+	return fmt.Sprintf("DYN-ROUTE candidate=%s source=%s now=%d score=%.3f source_weight=%.0f dispatch=%t resource=%.3f stability=%.3f capability=%.3f priority=%.3f order=%.3f want=%.3f unknown_penalty=%.3f inputs=[cpu=%d mem_total=%dMB mem_avail=%dMB mem_budget=%dMB load1=%.2f sessions=%s free_sessions=%d uptime=%ds lease_remaining=%s failures=%d cooldown_until=%d spawn_success=%s os=%q local=%t priority_raw=%d order_index=%d wanted=%t est_mb=%d draining=%t adapter_fits=%t] unknown=[%s] downweight=[%s]",
+		in.Name, src, d.Now, d.Score, d.SourceW, d.Dispatchable(), d.Resource, d.Stability, d.Capability, d.PriorityW, d.OrderW, d.WantW, d.UnknownPen,
 		in.CPUCores, in.MemTotalMB, in.MemAvailMB, in.MemBudgetMB, in.Load1, slots,
 		in.FreeSessions, in.UptimeS, lease, in.Failures, in.CooldownUntil, spawn,
-		in.OS, unknown, down)
+		in.OS, in.Local, in.Priority, in.OrderIndex, in.Wanted, in.EstMB, in.Draining, in.AdapterFits,
+		unknown, down)
 }
 
 // DynamicNames 返回决策顺序里的候选名（测试/日志用）。
@@ -343,4 +406,210 @@ func DynamicNames(ds []DynamicDecision) []string {
 		out = append(out, d.Input.Name)
 	}
 	return out
+}
+
+// Dispatchable 报告该来源是否允许真实远端派发：负数来源权重（local）只能
+// 兜底，不能占远端候选。
+func (d DynamicDecision) Dispatchable() bool { return d.SourceW >= 0 }
+
+// DynamicDispatchable 过滤掉负数来源权重的候选；若过滤后一台不剩，保留
+// 原顺序作为兜底（local 仍是最后落点），绝不把唯一执行端删掉。
+func DynamicDispatchable(ds []DynamicDecision) []DynamicDecision {
+	out := make([]DynamicDecision, 0, len(ds))
+	for _, d := range ds {
+		if d.Dispatchable() {
+			out = append(out, d)
+		}
+	}
+	if len(out) == 0 {
+		return ds
+	}
+	return out
+}
+
+// parseDynamicKV 把决策行拆成 key=value。方括号只是分组，先当空格；
+// 值支持带引号的字符串（os="windows"）与普通 token。
+func parseDynamicKV(line string) map[string]string {
+	line = strings.NewReplacer("[", " ", "]", " ").Replace(line)
+	out := map[string]string{}
+	for _, tok := range strings.Fields(line) {
+		k, v, ok := strings.Cut(tok, "=")
+		if !ok || k == "" {
+			continue
+		}
+		if _, exists := out[k]; !exists {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func dynamicKVInt(m map[string]string, key string) (int, error) {
+	raw, ok := m[key]
+	if !ok {
+		return 0, fmt.Errorf("缺少字段 %s", key)
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("字段 %s=%q 不是整数: %w", key, raw, err)
+	}
+	return v, nil
+}
+
+func dynamicKVInt64(m map[string]string, key string) (int64, error) {
+	v, err := dynamicKVInt(m, key)
+	return int64(v), err
+}
+
+func dynamicKVFloat(m map[string]string, key string) (float64, error) {
+	raw, ok := m[key]
+	if !ok {
+		return 0, fmt.Errorf("缺少字段 %s", key)
+	}
+	v, err := strconv.ParseFloat(raw, 64)
+	if err != nil {
+		return 0, fmt.Errorf("字段 %s=%q 不是浮点: %w", key, raw, err)
+	}
+	return v, nil
+}
+
+func dynamicKVBool(m map[string]string, key string) (bool, error) {
+	raw, ok := m[key]
+	if !ok {
+		return false, fmt.Errorf("缺少字段 %s", key)
+	}
+	switch raw {
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	}
+	return false, fmt.Errorf("字段 %s=%q 不是布尔", key, raw)
+}
+
+// ParseDynamicLine 把一行 DYN-ROUTE 决策解析回原始输入、now 与记录分数。
+func ParseDynamicLine(line string) (DynamicInput, int64, float64, error) {
+	if !strings.HasPrefix(strings.TrimSpace(line), "DYN-ROUTE ") {
+		return DynamicInput{}, 0, 0, fmt.Errorf("不是 DYN-ROUTE 决策行: %q", line)
+	}
+	m := parseDynamicKV(line)
+	var in DynamicInput
+	var err error
+	if in.Name = m["candidate"]; in.Name == "" {
+		return in, 0, 0, fmt.Errorf("缺少 candidate: %q", line)
+	}
+	in.Source = m["source"]
+	if in.Local, err = dynamicKVBool(m, "local"); err != nil {
+		return in, 0, 0, err
+	}
+	if in.Priority, err = dynamicKVInt(m, "priority_raw"); err != nil {
+		return in, 0, 0, err
+	}
+	if in.OrderIndex, err = dynamicKVInt(m, "order_index"); err != nil {
+		return in, 0, 0, err
+	}
+	if in.Wanted, err = dynamicKVBool(m, "wanted"); err != nil {
+		return in, 0, 0, err
+	}
+	if in.CPUCores, err = dynamicKVInt(m, "cpu"); err != nil {
+		return in, 0, 0, err
+	}
+	in.MemTotalMB, err = strconv.ParseInt(strings.TrimSuffix(m["mem_total"], "MB"), 10, 64)
+	if err != nil {
+		return in, 0, 0, fmt.Errorf("mem_total=%q: %w", m["mem_total"], err)
+	}
+	for key, dst := range map[string]*int64{"mem_avail": &in.MemAvailMB, "mem_budget": &in.MemBudgetMB, "est_mb": &in.EstMB} {
+		raw := strings.TrimSuffix(m[key], "MB")
+		v, perr := strconv.ParseInt(raw, 10, 64)
+		if perr != nil {
+			return in, 0, 0, fmt.Errorf("%s=%q: %w", key, m[key], perr)
+		}
+		*dst = v
+	}
+	if in.Load1, err = dynamicKVFloat(m, "load1"); err != nil {
+		return in, 0, 0, err
+	}
+	slots := m["sessions"]
+	left, right, ok := strings.Cut(slots, "/")
+	if !ok {
+		return in, 0, 0, fmt.Errorf("sessions=%q 不是 used/max", slots)
+	}
+	if in.Sessions, err = strconv.ParseInt(left, 10, 64); err != nil {
+		return in, 0, 0, fmt.Errorf("sessions used=%q: %w", left, err)
+	}
+	if right != "∞" {
+		if in.MaxSessions, err = strconv.Atoi(right); err != nil {
+			return in, 0, 0, fmt.Errorf("sessions max=%q: %w", right, err)
+		}
+	}
+	if in.FreeSessions, err = dynamicKVInt(m, "free_sessions"); err != nil {
+		return in, 0, 0, err
+	}
+	in.UptimeS, err = strconv.Atoi(strings.TrimSuffix(m["uptime"], "s"))
+	if err != nil {
+		return in, 0, 0, fmt.Errorf("uptime=%q: %w", m["uptime"], err)
+	}
+	in.LeaseRemainingS = -1
+	if lr := m["lease_remaining"]; lr != DynamicUnknownValueS {
+		in.LeaseRemainingS, err = strconv.ParseInt(strings.TrimSuffix(lr, "s"), 10, 64)
+		if err != nil {
+			return in, 0, 0, fmt.Errorf("lease_remaining=%q: %w", lr, err)
+		}
+	}
+	if in.Failures, err = dynamicKVInt(m, "failures"); err != nil {
+		return in, 0, 0, err
+	}
+	if in.CooldownUntil, err = dynamicKVInt64(m, "cooldown_until"); err != nil {
+		return in, 0, 0, err
+	}
+	in.SpawnSuccess = -1
+	if sp := m["spawn_success"]; sp != DynamicUnknownValueS {
+		in.SpawnSuccess, err = strconv.ParseFloat(sp, 64)
+		if err != nil {
+			return in, 0, 0, fmt.Errorf("spawn_success=%q: %w", sp, err)
+		}
+	}
+	if in.OS, err = strconv.Unquote(m["os"]); err != nil {
+		in.OS = strings.Trim(m["os"], "\"")
+	}
+	if in.Draining, err = dynamicKVBool(m, "draining"); err != nil {
+		return in, 0, 0, err
+	}
+	if in.AdapterFits, err = dynamicKVBool(m, "adapter_fits"); err != nil {
+		return in, 0, 0, err
+	}
+	now, err := dynamicKVInt64(m, "now")
+	if err != nil {
+		return in, 0, 0, err
+	}
+	score, err := dynamicKVFloat(m, "score")
+	if err != nil {
+		return in, 0, 0, err
+	}
+	return in, now, score, nil
+}
+
+// ReplayDynamicLines 逐行回放 DYN-ROUTE 决策：解析记录的原始输入与 now，
+// 重新打分并与记录分数对账（日志 3 位小数，容差 5e-4）。非 DYN-ROUTE 行
+// （如 DYN-SHADOW）跳过。任一台对不上即返回错误，不静默吞掉。
+func ReplayDynamicLines(lines []string) ([]DynamicDecision, error) {
+	out := make([]DynamicDecision, 0, len(lines))
+	for i, line := range lines {
+		if !strings.HasPrefix(strings.TrimSpace(line), "DYN-ROUTE ") {
+			continue
+		}
+		in, now, recorded, err := ParseDynamicLine(line)
+		if err != nil {
+			return out, fmt.Errorf("第 %d 行: %w", i+1, err)
+		}
+		got := scoreDynamic(in, now)
+		if diff := got.Score - recorded; diff > 0.0005 || diff < -0.0005 {
+			return out, fmt.Errorf("第 %d 行 %s 分数不可回放：记录 %.6f 重算 %.6f", i+1, in.Name, recorded, got.Score)
+		}
+		out = append(out, got)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("没有可回放的 DYN-ROUTE 行")
+	}
+	return out, nil
 }

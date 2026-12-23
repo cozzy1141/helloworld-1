@@ -853,6 +853,10 @@ func (r *Router) CandidatesFor(ctx context.Context, req Request) []client.Backen
 		if !dynamic && len(rp.Order) > 0 && rp.OrderIndex(b.Name) < 0 {
 			continue // Order 非空时即为候选集全集：未列出的后端不参与派发
 		}
+		if !sched.CanaryAllows(b.Canary) {
+			Logf("router: backend %s skipped: canary=%q not passed", b.Name, b.Canary)
+			continue // canary 未 PASS 的执行端不进入候选集（不是打分降权）
+		}
 		if !onlyMatches(req.Only, b.Name) {
 			continue // 显式钉住的后端：其余后端连探活都不做
 		}
@@ -933,6 +937,7 @@ func (r *Router) dynamicOrder(out []routingCandidate, rp sched.RoutingPolicy, re
 			Index:           i,
 			Name:            x.b.Name,
 			Source:          sched.DynamicSource(x.b.Kind, x.h.RuntimeKind),
+			Local:           x.b.Local,
 			Priority:        x.b.Priority,
 			OrderIndex:      rp.OrderIndex(x.b.Name),
 			CPUCores:        x.h.CPU,
@@ -957,11 +962,12 @@ func (r *Router) dynamicOrder(out []routingCandidate, rp sched.RoutingPolicy, re
 	for _, d := range decisions {
 		Logf("%s", d.Line())
 	}
+	dispatched := sched.DynamicDispatchable(decisions)
 	old := oldShadowOrder(out, rp, req.EstMB > 0)
-	newNames := sched.DynamicNames(decisions)
+	newNames := sched.DynamicNames(dispatched)
 	Logf("DYN-SHADOW order=%v old=%v new=%v changed=%v", rp.Order, old, newNames, !sameNames(old, newNames))
-	bs := make([]client.Backend, 0, len(decisions))
-	for _, d := range decisions {
+	bs := make([]client.Backend, 0, len(dispatched))
+	for _, d := range dispatched {
 		bs = append(bs, out[d.Input.Index].b)
 	}
 	return bs
@@ -1347,6 +1353,9 @@ func (r *Router) QueuedCandidatesFor(ctx context.Context, req Request) []client.
 		}
 		if !dynamic && len(rp.Order) > 0 && rp.OrderIndex(b.Name) < 0 {
 			continue // Order 非空时即为候选集全集：未列出的后端不参与派发
+		}
+		if !sched.CanaryAllows(b.Canary) {
+			continue // canary 未 PASS 的执行端也不进入排队
 		}
 		if !onlyMatches(req.Only, b.Name) {
 			continue // 与 CandidatesFor 一致：显式钉住时不探测其它后端
