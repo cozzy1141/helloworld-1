@@ -109,6 +109,8 @@ func main() {
 		cmdDocs(os.Args[2:])
 	case "tasks":
 		cmdTasks(os.Args[2:])
+	case "task-rates":
+		cmdTaskRates(os.Args[2:])
 	case "dispatch":
 		cmdDispatch(os.Args[2:])
 	case "queue":
@@ -195,6 +197,7 @@ commit: %s
   bridge transcript archive [-root DIR] [-apply]      # 转录归档：默认 dry-run，校验解压 sha 后才删明文
   bridge docs     bundle [-dir DIR] [-out DIR] [-json]      # 生成租约可读的 executor 指南清单
   bridge tasks    list|show <trace> [-limit 20] [-json]   # trace 级任务历史
+  bridge task-rates wire|write|read|reconcile [-db PATH] [-rates-json FILE] [-json]  # S0 三率接线（events dedupe_key，不碰 S1 表）
   bridge queue    list [-json]                           # exec -wait 跨进程票据
   bridge laneq    enqueue|list|cancel|serve|inbox-wake ... # lane 持久派发队列 + inbox 唤醒状态
   bridge lane-ledger register|show|list|scan|settle|eval|snapshot|sync-queue|backfill|reconcile [-json]  # 实时 lane 账本/结算评估/回填
