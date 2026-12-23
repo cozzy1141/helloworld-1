@@ -6,8 +6,9 @@ package main
 //	run the whole-tree gate (scripts/merge-gate.sh) for real
 //	persist gate_runs evidence and evaluate the shadow land decision
 //
-// It never pushes main: real landing requires both TRUNK_LAND_ENABLED and
-// TRUNK_LAND_REAL, and this command wires no push capability.
+// Real landing is closed by default: it requires the -land-push flag, both
+// TRUNK_LAND_ENABLED and TRUNK_LAND_REAL, and a main-ref target. The default
+// path is shadow-only and never pushes.
 
 import (
 	"context"
@@ -62,7 +63,10 @@ flags (gate):
   -gate-timeout D   per-run timeout (default 30m)
   -db PATH          bridgedb path (default $BRIDGE_DB or standard path)
   -train-id ID      train id (default derived from change ids)
-  -shadow           evaluate the shadow land decision (default true)
+  -shadow           evaluate the land decision (default true; env switches still gate it)
+  -land-push        arm the real push capability (default false; also needs TRUNK_LAND_ENABLED=1,
+                    TRUNK_LAND_REAL=1 and -main-ref main)
+  -land-remote R    remote used only by an armed land push (default origin)
   -json             JSON output
 退出码: 0 GREEN, 1 RED, 2 UNKNOWN, 3 配置/用法错误
 `)
@@ -174,7 +178,9 @@ func cmdTrunkGate(args []string) int {
 	timeout := fs.Duration("gate-timeout", 30*time.Minute, "per-run timeout")
 	dbPath := fs.String("db", bridgedb.DefaultPath(), "bridgedb path")
 	trainID := fs.String("train-id", "", "train id")
-	shadow := fs.Bool("shadow", true, "evaluate the shadow land decision")
+	shadow := fs.Bool("shadow", true, "evaluate the land decision")
+	landPush := fs.Bool("land-push", false, "arm real push capability (also needs both land env switches and a main ref)")
+	landRemote := fs.String("land-remote", "origin", "remote for an armed land push")
 	jsonOut := fs.Bool("json", false, "JSON output")
 	var specs, gateArgs trunkMultiFlag
 	fs.Var(&specs, "change", "ID=BRANCH (repeatable)")
@@ -260,12 +266,17 @@ func cmdTrunkGate(args []string) int {
 
 	land := trunk.LandResult{}
 	if *shadow && dec.Verdict == trunk.VerdictGreen {
+		armed := trunkLandPushArmed(*landPush, *mainRef)
+		if *landPush && !armed {
+			fmt.Fprintf(os.Stderr, "trunk gate: -land-push requires -main-ref main; push capability stays off\n")
+		}
 		land, err = trunk.DecideLand(ctx, trunk.LandRequest{
 			Repo: *name, TrainID: tid, Candidate: cand,
 			TestedTreeHash: dec.TreeHash, Verdict: dec.Verdict,
 			LiveMainHead: cand.ParentSHA, ExpectedMainHead: cand.ParentSHA,
 			Whitelist: map[string]string{*name: "git/github"},
-		}, nil)
+			Env:       trunkLandEnv(os.Getenv),
+		}, trunkLandPush(trunk.ExecGit{}, *repo, *landRemote, *name, armed))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "trunk gate: land decision: %v\n", err)
 		}
