@@ -104,6 +104,49 @@ if [ "$freshness_rc" -eq 2 ]; then
   gaps=1
 fi
 
+echo "== cold-start true rows for timer freshness (needs BRIDGE_BIN) =="
+if [ -n "${BRIDGE_BIN:-}" ] && [ -x "${BRIDGE_BIN}" ]; then
+  bin="$BRIDGE_BIN"
+  # shellcheck source=lib/dash_cutover_fixture.sh
+  . "$repo/scripts/lib/dash_cutover_fixture.sh"
+  dash_cutover_make_fixture
+  fixture_db="$fixture/bridge.db"
+  python3 - "$fixture_db" <<'PY'
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+for table in ("source_observations", "dash_snapshots", "components", "leases", "sessions", "events"):
+    try:
+        rows = db.execute("select count(*) from " + table).fetchone()[0]
+    except sqlite3.Error as exc:
+        rows = "ERR:%s" % exc
+    print("cold_rows %s=%s" % (table, rows))
+PY
+  bash scripts/acceptance-dash-collect-postdeploy-20261221.sh \
+    --systemd-dir "$systemd_dir" --db "$fixture_db" >"$work/acceptance-cold.out" 2>&1
+  cold_acceptance_rc=$?
+  cat "$work/acceptance-cold.out"
+  echo "postdeploy_cold_rc=$cold_acceptance_rc"
+  if [ "$cold_acceptance_rc" -eq 64 ]; then
+    echo "GAP acceptance has no --systemd-dir (rc=64)"
+    gaps=1
+  fi
+  if grep -Eq 'fail=[1-9]' "$work/acceptance-cold.out"; then
+    echo "GAP cold-start acceptance reported FAIL rows"
+    gaps=1
+  fi
+  python3 scripts/verify-collect-cron-freshness.py --systemd-dir "$systemd_dir" \
+    --db "$fixture_db" --max-age 900 >"$work/freshness-cold.out" 2>&1
+  cold_freshness_rc=$?
+  cat "$work/freshness-cold.out"
+  echo "freshness_cold_rc=$cold_freshness_rc"
+  if [ "$cold_freshness_rc" -ne 0 ]; then
+    echo "GAP freshness verifier did not PASS on cold-start true rows"
+    gaps=1
+  fi
+else
+  echo "UNKNOWN cold-start true rows: BRIDGE_BIN not set or not executable"
+fi
+
 echo "production_scheduler_state=UNKNOWN (lease cannot read the host timer/cron)"
 if [ "$gaps" -ne 0 ]; then
   echo "GAP timer form installed in isolation but postdeploy verification path is incomplete"

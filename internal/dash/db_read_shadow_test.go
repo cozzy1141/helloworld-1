@@ -67,7 +67,7 @@ func TestDBReadShadowDiffFixtureAppliedFalse(t *testing.T) {
 	nowMS := time.Now().UnixMilli()
 	writeDBReadShadowFixture(t, dbPath, nowMS, true)
 
-	rep := buildDBReadShadowReport(context.Background(), dbPath, shadowTestLegacyOverview(), nowMS)
+	rep := buildDBReadShadowReport(context.Background(), dbPath, shadowTestLegacyOverview(), nowMS, nil)
 	if rep.Applied {
 		t.Fatal("shadow must never apply traffic cutover")
 	}
@@ -126,7 +126,7 @@ func TestDBReadShadowDiffFixtureAppliedFalse(t *testing.T) {
 
 func TestDBReadShadowMissingDBIsUnknownNotZero(t *testing.T) {
 	nowMS := time.Now().UnixMilli()
-	rep := buildDBReadShadowReport(context.Background(), filepath.Join(t.TempDir(), "missing.db"), shadowTestLegacyOverview(), nowMS)
+	rep := buildDBReadShadowReport(context.Background(), filepath.Join(t.TempDir(), "missing.db"), shadowTestLegacyOverview(), nowMS, nil)
 	if rep.Applied {
 		t.Fatal("applied must stay false")
 	}
@@ -159,7 +159,7 @@ func TestDBReadShadowObservedEmptyMatchesZero(t *testing.T) {
 		{Pool: OverviewPoolKaggle, Online: 0, Total: 0, Sessions: 0, LiveSessions: &zero},
 		{Pool: OverviewPoolLocal, Online: 0, Total: 0, Sessions: 0, LiveSessions: &zero},
 	}}
-	rep := buildDBReadShadowReport(context.Background(), dbPath, legacy, nowMS)
+	rep := buildDBReadShadowReport(context.Background(), dbPath, legacy, nowMS, nil)
 	if rep.Status != DBReadShadowStatusMatch {
 		t.Fatalf("observed-empty should match zero: %+v", rep)
 	}
@@ -180,7 +180,7 @@ func TestDBReadShadowColdEmptyDBUnobservedIsUnknown(t *testing.T) {
 	}
 	st.Close()
 	nowMS := time.Now().UnixMilli()
-	rep := buildDBReadShadowReport(context.Background(), dbPath, shadowTestLegacyOverview(), nowMS)
+	rep := buildDBReadShadowReport(context.Background(), dbPath, shadowTestLegacyOverview(), nowMS, nil)
 	if rep.Status != DBReadShadowStatusUnknown {
 		t.Fatalf("cold empty DB status=%s want UNKNOWN", rep.Status)
 	}
@@ -236,5 +236,35 @@ func TestCollectorSnapshotExposesShadowAppliedFalse(t *testing.T) {
 	if decoded.DBReadShadow.Applied || decoded.DBReadShadow.Status == "" ||
 		decoded.DBReadShadow.LegacyRetireDate != "2027-01-04" {
 		t.Fatalf("api json shadow wrong: %+v", decoded.DBReadShadow)
+	}
+}
+
+func TestDBReadShadowProviderStatusIsOnlineTruth(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "bridge.db")
+	nowMS := time.Now().UnixMilli()
+	writeDBReadShadowFixture(t, dbPath, nowMS, true)
+
+	legacy := shadowTestLegacyOverview()
+	for i := range legacy.Pools {
+		switch legacy.Pools[i].Pool {
+		case OverviewPoolColab, OverviewPoolKaggle:
+			legacy.Pools[i].Online, legacy.Pools[i].Offline = 0, 1
+		}
+	}
+	providers := []ProviderStatus{
+		{Provider: "colab", Backends: []ProviderBackendStatus{{Name: "colab-1", State: "offline"}}},
+		{Provider: "kaggle", Backends: []ProviderBackendStatus{{Name: "kaggle-1", State: "offline"}}},
+	}
+	rep := buildDBReadShadowReport(context.Background(), dbPath, legacy, nowMS, providers)
+	byPool := map[string]DBReadShadowPool{}
+	for _, p := range rep.Pools {
+		byPool[p.Pool] = p
+	}
+	for _, pool := range []string{OverviewPoolColab, OverviewPoolKaggle} {
+		m := byPool[pool].Metrics["components_online"]
+		if m.Status != DBReadShadowStatusMatch || m.DB == nil || *m.DB != 0 {
+			t.Fatalf("%s components_online should use provider status and match legacy 0: %+v", pool, m)
+		}
 	}
 }
