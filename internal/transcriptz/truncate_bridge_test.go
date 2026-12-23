@@ -9,7 +9,8 @@ import (
 // 转录持久化必须按 marker 跳过它，不能对同一条结果再做一次 8KiB 截断。
 func TestTruncateSkipsBridgeToolResultEnvelope(t *testing.T) {
 	p, err := NewProcessor(TruncateConfig{
-		MaxBytes: 300, HeadBytes: 100, TailBytes: 50,
+		MaxBytes: 300, MaxBytesSource: "test:explicit", ReviewAtBytes: 300,
+		HeadBytes: 100, TailBytes: 50,
 		MarkerTokens: []string{"-DONE", "MARKER", "SMOKE", "bridge truncated"},
 	})
 	if err != nil {
