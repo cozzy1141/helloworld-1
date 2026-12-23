@@ -24,6 +24,7 @@ type dynFixtureExec struct {
 	name     string
 	kind     string
 	priority int
+	canary   string
 	health   map[string]any
 }
 
@@ -76,6 +77,7 @@ func dynFixtureRouter(t *testing.T, execs []dynFixtureExec) *router.Router {
 		Session      bool     `json:"session"`
 		Exec         bool     `json:"exec"`
 		Kind         string   `json:"kind,omitempty"`
+		Canary       string   `json:"canary,omitempty"`
 		AllowedRoots []string `json:"allowed_roots,omitempty"`
 	}
 	entries := make([]entry, 0, len(execs))
@@ -92,6 +94,7 @@ func dynFixtureRouter(t *testing.T, execs []dynFixtureExec) *router.Router {
 		t.Cleanup(srv.Close)
 		entries = append(entries, entry{
 			Name: e.name, URL: srv.URL, Priority: e.priority, Session: true, Exec: true, Kind: e.kind,
+			Canary:       e.canary,
 			AllowedRoots: []string{"/work", "/tmp", `C:\work`},
 		})
 	}
@@ -165,6 +168,48 @@ func TestDynamicRoutingAcceptanceFixture(t *testing.T) {
 		}
 		// 派发方规格的失败原文：order 非空即候选集全集，unicom 永不入候选。
 		t.Logf("FAIL(旧逻辑原文): routing.order=%v dynamic=off candidates=%v -> unicom 不在候选集", oldOrder, got)
+	})
+
+	t.Run("unicom-canary-pending-not-candidate", func(t *testing.T) {
+		gated := append([]dynFixtureExec(nil), execs...)
+		for i := range gated {
+			if gated[i].name == "unicom" {
+				gated[i].canary = "pending"
+			}
+		}
+		rp := dynPolicy(oldOrder, true)
+		req := router.Request{NeedSession: true, EstMB: 2048, Routing: &rp}
+		// 候选准入：canary 未 PASS 的 unicom 直接不入候选（不是降权）。
+		pendingRT := dynFixtureRouter(t, gated)
+		if got := dynNames(pendingRT.CandidatesFor(ctx, req)); dynContains(got, "unicom") {
+			t.Fatalf("canary=pending 时 unicom 不得入候选，实际 %v", got)
+		}
+		// 预检装配：rt.All 不被候选过滤，Choose 自己必须拒。
+		mgr := sched.NewManager(sched.DefaultPolicy(), sched.OpenStore(filepath.Join(t.TempDir(), "leases.json")))
+		mgr.Colab = &sched.ColabRuntimeState{
+			Leases: map[string]sched.ColabLease{}, Control: map[string]sched.ColabControl{}, Health: map[string]sched.ColabHealth{},
+		}
+		plan, err := Choose(ctx, pendingRT, mgr, Options{NeedSession: true, EstMB: 2048, Routing: &rp})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(plan.RejectedText(), "unicom") && !strings.Contains(plan.RejectedText(), "canary") {
+			t.Fatalf("unicom 被拒原因应带 canary，实际 %s", plan.RejectedText())
+		}
+		if !strings.Contains(plan.RejectedText(), "canary") {
+			t.Fatalf("预检拒绝原因应包含 canary，实际 %s", plan.RejectedText())
+		}
+		// PASS 后放行，证明门是状态而不是永久剔除。
+		for i := range gated {
+			if gated[i].name == "unicom" {
+				gated[i].canary = "pass"
+			}
+		}
+		passRT := dynFixtureRouter(t, gated)
+		if got := dynNames(passRT.CandidatesFor(ctx, req)); !dynContains(got, "unicom") {
+			t.Fatalf("canary=pass 后 unicom 应入候选，实际 %v", got)
+		}
+		t.Logf("CANARY pending-excluded=%v pass-included=%v rejected=%s", dynNames(pendingRT.CandidatesFor(ctx, req)), dynNames(passRT.CandidatesFor(ctx, req)), plan.RejectedText())
 	})
 
 	t.Run("dynamic-order-is-weight-not-allowlist", func(t *testing.T) {
