@@ -113,6 +113,8 @@ func TestSchemaV9MigrationAndRollbackOrder(t *testing.T) {
 		`DROP TABLE channel_probe_results`,
 		`DROP TABLE channel_probe_ticks`,
 		`DELETE FROM schema_migrations WHERE name='20261222192632_channel_probe_ticker'`,
+		`DROP TABLE temp_key_pool`,
+		`DELETE FROM schema_migrations WHERE name='20261222185341_temp_key_pool'`,
 		`DROP TABLE pipeline_events`,
 		`DROP TABLE trains`,
 		`DROP TABLE changes`,
