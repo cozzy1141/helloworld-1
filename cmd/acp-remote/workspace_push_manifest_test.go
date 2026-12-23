@@ -25,9 +25,10 @@ func workspaceModeRunner(t *testing.T, local, remote string) (*acpRunner, *fakeW
 		execOut: "a.txt\n",
 	}
 	r := &acpRunner{
-		f:    &acpFlags{syncMode: "push", syncMaxMB: 64},
-		cfg:  &acpConfig{localCwd: local, remoteCwd: remote, trace: "t-push-manifest"},
-		logf: t.Logf,
+		f:                  &acpFlags{syncMode: "push", syncMaxMB: 64},
+		cfg:                &acpConfig{localCwd: local, remoteCwd: remote, trace: "t-push-manifest", lane: "lane-raw-name"},
+		dispatchExternalID: "session-raw-id",
+		logf:               t.Logf,
 	}
 	return r, fc
 }
@@ -66,10 +67,16 @@ func TestWorkspacePushManifestOnWritesSidecar(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{`"trigger"`, `"source_path"`, `"st_dev"`, `"entry_count"`, `"total_bytes"`, `"entry_list_sha256"`, `"top_entries"`, `"tar_bytes"`, `"started_at"`, `"ended_at"`} {
+	for _, want := range []string{`"trigger"`, `"source_path"`, `"st_dev"`, `"entry_count"`, `"total_bytes"`, `"entry_list_sha256"`, `"top_entries"`, `"tar_bytes"`, `"started_at"`, `"ended_at"`, `"lane"`, `"session"`} {
 		if !strings.Contains(string(raw), want) {
 			t.Fatalf("manifest 缺字段 %s：%s", want, raw)
 		}
+	}
+	if strings.Contains(string(raw), "lane-raw-name") || strings.Contains(string(raw), "session-raw-id") {
+		t.Fatalf("lane/session 必须脱敏：%s", raw)
+	}
+	if !strings.Contains(string(raw), `"lane": "sha256:`) || !strings.Contains(string(raw), `"session": "sha256:`) {
+		t.Fatalf("lane/session 应为 sha256 前缀：%s", raw)
 	}
 }
 

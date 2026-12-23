@@ -32,6 +32,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"github.com/stickland1101/bridge/internal/archive"
 	"github.com/stickland1101/bridge/internal/client"
 	"github.com/stickland1101/bridge/internal/credbroker"
 	"github.com/stickland1101/bridge/internal/piauth"
@@ -1699,19 +1700,22 @@ func (r *acpRunner) forcePushWorkspace(ctx context.Context, c *client.Client) er
 		r.logWorkspacePushModeEvent(mode, "migration", r.cfg.localCwd, r.cfg.remoteCwd, "")
 		return nil
 	}
-	if need, _, _, err := workspaceNeedsSync(ctx, c, r.cfg.localCwd, r.cfg.remoteCwd); err == nil && !need {
-		r.logf("MIGRATE-WORKSPACE-SKIP trace=%s（目标工作区清单已一致）", r.cfg.trace)
-		return nil
-	}
-	local, err := buildLocalWorkspaceManifest(r.cfg.localCwd)
-	if err != nil {
-		return err
-	}
+	var local *archive.WorkspaceManifest
 	var max int64
-	if r.f.syncMaxMB > 0 {
-		max = r.f.syncMaxMB << 20
-		if size, szErr := localDirSize(r.cfg.localCwd); szErr == nil && size > max {
-			return fmt.Errorf("本地目录 %dMB 超过 -sync-max-mb=%d", (size+(1<<20)-1)>>20, r.f.syncMaxMB)
+	if mode == workspacePushModeOn {
+		if need, _, _, err := workspaceNeedsSync(ctx, c, r.cfg.localCwd, r.cfg.remoteCwd); err == nil && !need {
+			r.logf("MIGRATE-WORKSPACE-SKIP trace=%s（目标工作区清单已一致）", r.cfg.trace)
+			return nil
+		}
+		local, err = buildLocalWorkspaceManifest(r.cfg.localCwd)
+		if err != nil {
+			return err
+		}
+		if r.f.syncMaxMB > 0 {
+			max = r.f.syncMaxMB << 20
+			if size, szErr := localDirSize(r.cfg.localCwd); szErr == nil && size > max {
+				return fmt.Errorf("本地目录 %dMB 超过 -sync-max-mb=%d", (size+(1<<20)-1)>>20, r.f.syncMaxMB)
+			}
 		}
 	}
 	sctx, cancel := context.WithTimeout(ctx, 10*time.Minute)

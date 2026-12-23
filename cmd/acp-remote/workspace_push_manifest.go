@@ -93,24 +93,24 @@ func (r *acpRunner) workspacePushMode() (workspacePushMode, error) {
 // workspacePushRecord 是每次 push 的 manifest sidecar。start 阶段先落一份，
 // 打包/传输结束后用同一路径原子重写为 done/failed（含 tar_bytes、ended_at）。
 type workspacePushRecord struct {
-	SchemaVersion   int                              `json:"schema_version"`
-	Phase           string                           `json:"phase"` // start|shadow|done|failed
-	Mode            string                           `json:"mode"`
-	Trigger         string                           `json:"trigger"`
-	SourcePath      string                           `json:"source_path"`
-	SourceDev       uint64                           `json:"st_dev"`
-	SourceDevKnown  bool                             `json:"st_dev_known"`
-	EntryCount      int                              `json:"entry_count"`
-	TotalBytes      int64                            `json:"total_bytes"`
-	EntryListSHA256 string                           `json:"entry_list_sha256"`
+	SchemaVersion   int                               `json:"schema_version"`
+	Phase           string                            `json:"phase"` // start|shadow|done|failed
+	Mode            string                            `json:"mode"`
+	Trigger         string                            `json:"trigger"`
+	SourcePath      string                            `json:"source_path"`
+	SourceDev       uint64                            `json:"st_dev"`
+	SourceDevKnown  bool                              `json:"st_dev_known"`
+	EntryCount      int                               `json:"entry_count"`
+	TotalBytes      int64                             `json:"total_bytes"`
+	EntryListSHA256 string                            `json:"entry_list_sha256"`
 	TopEntries      []archive.WorkspaceInventoryEntry `json:"top_entries"`
-	TarBytes        int64                            `json:"tar_bytes"`
-	StartedAt       string                           `json:"started_at"`
-	EndedAt         string                           `json:"ended_at,omitempty"`
-	Lane            string                           `json:"lane,omitempty"`
-	Session         string                           `json:"session,omitempty"`
-	Trace           string                           `json:"trace,omitempty"`
-	Error           string                           `json:"error,omitempty"`
+	TarBytes        int64                             `json:"tar_bytes"`
+	StartedAt       string                            `json:"started_at"`
+	EndedAt         string                            `json:"ended_at,omitempty"`
+	Lane            string                            `json:"lane"`
+	Session         string                            `json:"session"`
+	Trace           string                            `json:"trace,omitempty"`
+	Error           string                            `json:"error,omitempty"`
 
 	path string
 }

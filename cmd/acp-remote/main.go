@@ -4016,13 +4016,6 @@ func (r *acpRunner) pushWorkspaceNowFromTrigger(ctx context.Context, c workspace
 		r.logWorkspaceSyncSkip(trigger, "local-source-not-dir", workspaceSyncSource{Local: localCwd, Remote: remoteCwd, Raw: localCwd}, "")
 		return nil
 	}
-	if local == nil {
-		lman, err := buildLocalWorkspaceManifest(localCwd)
-		if err != nil {
-			return err
-		}
-		local = lman
-	}
 	mode, merr := r.workspacePushMode()
 	if merr != nil {
 		r.decisionf("sync", "fail", "workspace_push_mode_invalid", "local=%s remote=%s err=%v", localCwd, remoteCwd, merr)
@@ -4031,6 +4024,15 @@ func (r *acpRunner) pushWorkspaceNowFromTrigger(ctx context.Context, c workspace
 	if mode == workspacePushModeOff {
 		r.logWorkspacePushModeEvent(mode, trigger, localCwd, remoteCwd, "")
 		return nil
+	}
+	// 只有 on 模式会在传输后写远端 manifest 并核对，需要本地清单；
+	// shadow 只由 pushWorkspaceWithMode 落 inventory manifest，不再多扫一遍。
+	if mode == workspacePushModeOn && local == nil {
+		lman, err := buildLocalWorkspaceManifest(localCwd)
+		if err != nil {
+			return err
+		}
+		local = lman
 	}
 
 	// localDirSize 返回 bytes；-sync-max-mb 是 MB，必须换算后再比较。
