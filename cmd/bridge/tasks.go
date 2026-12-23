@@ -20,7 +20,7 @@ import (
 //
 //	bridge tasks list  [-limit 20] [-json] [-tasks PATH]
 //	bridge tasks show  <trace>     [-json] [-tasks PATH]
-//	bridge tasks db <list|show|events|snapshot|create|enqueue|claim|start|transition|renew|reap|demote|reconcile|plan|export> ... [-db PATH] [-json]
+//	bridge tasks db <list|show|events|snapshot|create|enqueue|claim|start|transition|renew|reap|admit|demote|reconcile|plan|export> ... [-db PATH] [-json]
 func cmdTasks(args []string) {
 	fs := flag.NewFlagSet("tasks", flag.ExitOnError)
 	path := fs.String("tasks", tasklog.DefaultPath(), "任务历史 JSONL（off 表示无）")
@@ -39,6 +39,10 @@ func cmdTasks(args []string) {
 	state := fs.String("state", "", "list/plan 过滤状态")
 	out := fs.String("out", "", "plan 输出文件（空/- 为 stdout）")
 	openOnly := fs.Bool("open", false, "plan 只导出未 done 任务")
+	claimMode := fs.String("claim-mode", envString("BRIDGE_TASK_CLAIM_MODE", "off"), "claim 核心模式 off|shadow|claim（默认 off）")
+	claimCap := fs.Int("claim-cap", int(envInt64("BRIDGE_TASK_CLAIM_CAP", 0)), "claim 核心每轮最多处理多少个 task（0=不限）")
+	dedupKey := fs.String("dedup-key", "", "claim 轮次幂等键：同键并发只准入一轮")
+	claimShadow := fs.String("claim-shadow-ledger", "", "shadow 模式 would-claim JSONL（空=不落盘）")
 	// 允许 flags 出现在子命令前后（tasks list -limit 2 与 tasks -limit 2 list）。
 	flagArgs, rest := splitFlags(args, "json", "open")
 	fs.Parse(flagArgs)
@@ -57,12 +61,13 @@ func cmdTasks(args []string) {
 		db: *dbPath, lane: *lane, title: *title, owner: *owner, token: *token,
 		epoch: *epoch, ttl: *ttl, sla: *sla, to: *to, reason: *reason,
 		state: *state, out: *out, openOnly: *openOnly, jsonOut: *jsonOut, limit: *limit,
+		claimMode: *claimMode, claimCap: *claimCap, dedupKey: *dedupKey, claimShadow: *claimShadow,
 	}
 	dbActions := map[string]bool{
 		"state": true, "events": true, "snapshot": true, "create": true, "enqueue": true,
 		"claim": true, "start": true, "transition": true, "settle": true, "merge": true,
 		"deploy": true, "deployed": true, "canary": true, "done": true, "renew": true,
-		"reap": true, "demote": true, "reconcile": true, "plan": true, "export": true,
+		"reap": true, "demote": true, "reconcile": true, "plan": true, "export": true, "admit": true,
 		"export-plan": true,
 	}
 	if sub == "db" || dbActions[sub] {

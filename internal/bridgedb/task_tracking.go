@@ -555,53 +555,64 @@ func (s *Store) ClaimTask(ctx context.Context, taskID, owner string, ttl time.Du
 	if err != nil {
 		return TaskClaim{}, err
 	}
-	now := s.nowMS()
-	expires := now + ttl.Milliseconds()
 	var claim TaskClaim
 	err = s.WithTx(ctx, func(tx *sql.Tx) error {
-		t, err := getTaskWith(ctx, tx, taskID)
-		if err != nil {
-			return err
-		}
-		if t.State == TaskStateClaimed || t.State == TaskStateRunning {
-			if t.ClaimExpiresAt > 0 && t.ClaimExpiresAt <= now {
-				newEpoch := t.Epoch + 1
-				if _, err := tx.ExecContext(ctx, `UPDATE tasks SET state='queued', claim_token_hash='', claim_owner='', claim_expires_at=0, epoch=?, updated_at=? WHERE task_id=? AND state=? AND epoch=?`,
-					newEpoch, now, taskID, t.State, t.Epoch); err != nil {
-					return err
-				}
-				if err := appendTaskEventTx(ctx, tx, taskID, TaskEventClaimExpired, t.State, TaskStateQueued, t.Source, "expired before claim", taskEventPayload(map[string]any{
-					"owner": t.ClaimOwner, "epoch": t.Epoch, "expires_at": t.ClaimExpiresAt, "new_epoch": newEpoch,
-				}), now); err != nil {
-					return err
-				}
-				t.State = TaskStateQueued
-				t.Epoch = newEpoch
-				t.ClaimTokenHash, t.ClaimOwner, t.ClaimExpiresAt = "", "", 0
-			}
-		}
-		if t.State != TaskStateQueued {
-			return fmt.Errorf("%w: task %s is %s", ErrConflict, taskID, t.State)
-		}
-		newEpoch := t.Epoch + 1
-		res, err := tx.ExecContext(ctx, `UPDATE tasks SET state='claimed', claim_token_hash=?, claim_owner=?, claim_expires_at=?, epoch=?, updated_at=? WHERE task_id=? AND state='queued' AND epoch=?`,
-			hash, owner, expires, newEpoch, now, taskID, t.Epoch)
-		if err != nil {
-			return err
-		}
-		n, _ := res.RowsAffected()
-		if n != 1 {
-			return fmt.Errorf("%w: task %s claim raced", ErrConflict, taskID)
-		}
-		if err := appendTaskEventTx(ctx, tx, taskID, TaskEventClaimed, TaskStateQueued, TaskStateClaimed, t.Source, "claimed by "+owner, taskEventPayload(map[string]any{
-			"owner": owner, "epoch": newEpoch, "expires_at": expires,
-		}), now); err != nil {
-			return err
-		}
-		claim = TaskClaim{TaskID: taskID, Owner: owner, Token: token, TokenHash: hash, Epoch: newEpoch, ExpiresAt: expires}
-		return nil
+		c, err := s.claimTaskTx(ctx, tx, taskID, owner, ttl, token, hash)
+		claim = c
+		return err
 	})
 	return claim, err
+}
+
+// claimTaskTx is the single claim CAS shared by ClaimTask and the admission
+// round. It runs inside the caller's transaction so a whole admitted batch and
+// its dedup record commit or roll back together.
+func (s *Store) claimTaskTx(ctx context.Context, tx *sql.Tx, taskID, owner string, ttl time.Duration, token, hash string) (TaskClaim, error) {
+	if ttl <= 0 {
+		ttl = defaultTaskClaimTTL
+	}
+	now := s.nowMS()
+	expires := now + ttl.Milliseconds()
+	t, err := getTaskWith(ctx, tx, taskID)
+	if err != nil {
+		return TaskClaim{}, err
+	}
+	if t.State == TaskStateClaimed || t.State == TaskStateRunning {
+		if t.ClaimExpiresAt > 0 && t.ClaimExpiresAt <= now {
+			newEpoch := t.Epoch + 1
+			if _, err := tx.ExecContext(ctx, `UPDATE tasks SET state='queued', claim_token_hash='', claim_owner='', claim_expires_at=0, epoch=?, updated_at=? WHERE task_id=? AND state=? AND epoch=?`,
+				newEpoch, now, taskID, t.State, t.Epoch); err != nil {
+				return TaskClaim{}, err
+			}
+			if err := appendTaskEventTx(ctx, tx, taskID, TaskEventClaimExpired, t.State, TaskStateQueued, t.Source, "expired before claim", taskEventPayload(map[string]any{
+				"owner": t.ClaimOwner, "epoch": t.Epoch, "expires_at": t.ClaimExpiresAt, "new_epoch": newEpoch,
+			}), now); err != nil {
+				return TaskClaim{}, err
+			}
+			t.State = TaskStateQueued
+			t.Epoch = newEpoch
+			t.ClaimTokenHash, t.ClaimOwner, t.ClaimExpiresAt = "", "", 0
+		}
+	}
+	if t.State != TaskStateQueued {
+		return TaskClaim{}, fmt.Errorf("%w: task %s is %s", ErrConflict, taskID, t.State)
+	}
+	newEpoch := t.Epoch + 1
+	res, err := tx.ExecContext(ctx, `UPDATE tasks SET state='claimed', claim_token_hash=?, claim_owner=?, claim_expires_at=?, epoch=?, updated_at=? WHERE task_id=? AND state='queued' AND epoch=?`,
+		hash, owner, expires, newEpoch, now, taskID, t.Epoch)
+	if err != nil {
+		return TaskClaim{}, err
+	}
+	n, _ := res.RowsAffected()
+	if n != 1 {
+		return TaskClaim{}, fmt.Errorf("%w: task %s claim raced", ErrConflict, taskID)
+	}
+	if err := appendTaskEventTx(ctx, tx, taskID, TaskEventClaimed, TaskStateQueued, TaskStateClaimed, t.Source, "claimed by "+owner, taskEventPayload(map[string]any{
+		"owner": owner, "epoch": newEpoch, "expires_at": expires,
+	}), now); err != nil {
+		return TaskClaim{}, err
+	}
+	return TaskClaim{TaskID: taskID, Owner: owner, Token: token, TokenHash: hash, Epoch: newEpoch, ExpiresAt: expires}, nil
 }
 
 func verifyTaskClaim(t Task, owner, token string, epoch int64, now int64) error {

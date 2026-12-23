@@ -88,7 +88,8 @@ func TestAdmitTaskClaimsConcurrentSameDedupKeySingleWinner(t *testing.T) {
 }
 
 func TestAdmitTaskClaimsStaleFenceCannotWriteBack(t *testing.T) {
-	s := openTaskTestStore(t)
+	now := time.UnixMilli(1700000000000).UTC()
+	s := openTaskTestStoreAt(t, &now)
 	ctx := context.Background()
 	if _, err := s.CreateTask(ctx, TaskCreate{TaskID: "admit-fence-1"}); err != nil {
 		t.Fatalf("create: %v", err)
@@ -100,7 +101,7 @@ func TestAdmitTaskClaimsStaleFenceCannotWriteBack(t *testing.T) {
 		t.Fatalf("first admit = %+v err=%v", first, err)
 	}
 	old := first.Decisions[0]
-	time.Sleep(5 * time.Millisecond)
+	now = now.Add(10 * time.Millisecond)
 	if _, err := s.ReapExpiredTaskClaims(ctx); err != nil {
 		t.Fatalf("reap: %v", err)
 	}
@@ -116,13 +117,14 @@ func TestAdmitTaskClaimsStaleFenceCannotWriteBack(t *testing.T) {
 	if _, err := s.RenewTaskClaim(ctx, "admit-fence-1", "old-holder", old.ClaimToken, old.Epoch, time.Minute); !errors.Is(err, ErrStaleEpoch) {
 		t.Fatalf("stale renew err=%v, want ErrStaleEpoch", err)
 	}
-	if _, err := s.TransitionTask(ctx, "admit-fence-1", TaskStateSettled, "old-holder", old.ClaimToken, old.Epoch, "stale"); !errors.Is(err, ErrStaleEpoch) && !errors.Is(err, ErrConflict) {
+	if _, err := s.TransitionTask(ctx, "admit-fence-1", TaskStateRunning, "old-holder", old.ClaimToken, old.Epoch, "stale"); !errors.Is(err, ErrStaleEpoch) && !errors.Is(err, ErrConflict) {
 		t.Fatalf("stale transition err=%v, want ErrStaleEpoch/ErrConflict", err)
 	}
 }
 
 func TestAdmitTaskClaimsExpiredLeaseReclaimable(t *testing.T) {
-	s := openTaskTestStore(t)
+	now := time.UnixMilli(1700000000000).UTC()
+	s := openTaskTestStoreAt(t, &now)
 	ctx := context.Background()
 	if _, err := s.CreateTask(ctx, TaskCreate{TaskID: "admit-reclaim-1"}); err != nil {
 		t.Fatalf("create: %v", err)
@@ -133,7 +135,7 @@ func TestAdmitTaskClaimsExpiredLeaseReclaimable(t *testing.T) {
 	if err != nil || first.Claimed != 1 {
 		t.Fatalf("first admit = %+v err=%v", first, err)
 	}
-	time.Sleep(5 * time.Millisecond)
+	now = now.Add(10 * time.Millisecond)
 	reaped, err := s.ReapExpiredTaskClaims(ctx)
 	if err != nil || len(reaped) != 1 {
 		t.Fatalf("reaped=%v err=%v, want one", reaped, err)

@@ -13,21 +13,25 @@ import (
 )
 
 type taskDBFlags struct {
-	db       string
-	lane     string
-	title    string
-	owner    string
-	token    string
-	epoch    int64
-	ttl      time.Duration
-	sla      time.Duration
-	to       string
-	reason   string
-	state    string
-	out      string
-	openOnly bool
-	jsonOut  bool
-	limit    int
+	db          string
+	lane        string
+	title       string
+	owner       string
+	token       string
+	epoch       int64
+	ttl         time.Duration
+	sla         time.Duration
+	to          string
+	reason      string
+	state       string
+	out         string
+	openOnly    bool
+	jsonOut     bool
+	limit       int
+	claimMode   string
+	claimCap    int
+	dedupKey    string
+	claimShadow string
 }
 
 func openTasksDB(ctx context.Context, f taskDBFlags) (*bridgedb.Store, error) {
@@ -317,6 +321,30 @@ func runTasksDBSub(sub string, rest []string, f taskDBFlags) {
 		for _, r := range reaped {
 			fmt.Fprintf(os.Stdout, "task_id=%s owner=%s state=%s old_epoch=%d new_epoch=%d\n", r.TaskID, r.Owner, r.PreviousState, r.Epoch, r.NewEpoch)
 		}
+	case "admit":
+		st, err := openTasksDB(ctx, f)
+		if err != nil {
+			taskExit(err)
+		}
+		defer st.Close()
+		round, err := st.AdmitTaskClaims(ctx, bridgedb.TaskClaimOptions{
+			Mode: bridgedb.TaskClaimMode(f.claimMode), Limit: f.claimCap,
+			Owner: taskOwner(f), TTL: f.ttl, DedupKey: f.dedupKey,
+			ShadowLedger: f.claimShadow,
+		})
+		if err != nil {
+			taskExit(err)
+		}
+		if f.jsonOut {
+			writeJSON(os.Stdout, round)
+			return
+		}
+		fmt.Fprintf(os.Stdout, "mode=%s dedup_key=%s replayed=%t claimed=%d skipped=%d decisions=%d\n",
+			round.Mode, round.DedupKey, round.Replayed, round.Claimed, round.Skipped, len(round.Decisions))
+		for _, d := range round.Decisions {
+			fmt.Fprintf(os.Stdout, "task_id=%s rank=%d claimed=%t epoch=%d owner=%s expires_at=%d token=%s reason=%s\n",
+				d.TaskID, d.Rank, d.Claimed, d.Epoch, d.Owner, d.ExpiresAt, d.ClaimToken, d.Reason)
+		}
 	case "demote":
 		if len(rest) == 0 {
 			taskExit(fmt.Errorf("用法: bridge tasks db demote <task_id> <background|attachment> [-reason TEXT] [-db PATH] [-json]"))
@@ -389,7 +417,7 @@ func runTasksDBSub(sub string, rest []string, f taskDBFlags) {
 		}
 		fmt.Fprint(os.Stdout, plan)
 	default:
-		taskExit(fmt.Errorf("未知 tasks db 子命令 %q（支持 list|show|events|snapshot|create|enqueue|claim|start|transition|settle|merge|deploy|canary|done|renew|reap|demote|reconcile|plan|export）", sub))
+		taskExit(fmt.Errorf("未知 tasks db 子命令 %q（支持 list|show|events|snapshot|create|enqueue|claim|start|transition|settle|merge|deploy|canary|done|renew|reap|admit|demote|reconcile|plan|export）", sub))
 	}
 }
 
