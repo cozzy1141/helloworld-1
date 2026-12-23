@@ -27,7 +27,7 @@ func (f *fakeRunner) Run(_ context.Context, _ string, args ...string) branchclea
 		if f.present[oid] {
 			return branchcleanup.CmdResult{}
 		}
-		return branchcleanup.CmdResult{ExitCode: 1}
+		return branchcleanup.CmdResult{ExitCode: 128}
 	case "merge-base":
 		if len(args) > 1 && args[1] == "--is-ancestor" {
 			if f.ancestor[args[2]+" "+args[3]] {

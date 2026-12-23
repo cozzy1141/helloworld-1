@@ -171,11 +171,13 @@ func Inventory(ctx context.Context, opts Options) (Result, error) {
 		}
 		b.Tip = tip
 		obj := run("cat-file", "-e", tip+"^{commit}")
-		switch obj.ExitCode {
-		case 0:
+		switch {
+		case obj.ExitCode == 0:
 			b.Status = BaseStatusOK
 			baseTips[base] = tip
-		case 1:
+		case obj.ExitCode > 0:
+			// git cat-file -e exits 128 for a missing object (and 1 in some
+			// versions); every positive nonzero is "not available locally".
 			b.Status = BaseStatusObjectMissing
 			b.Reason = ReasonLocalObjectMiss
 		default:
@@ -206,7 +208,7 @@ func Inventory(ctx context.Context, opts Options) (Result, error) {
 		if obj.ExitCode != 0 {
 			e.Class = ClassUnknown
 			e.Reason = ReasonLocalObjectMiss
-			if obj.ExitCode != 1 {
+			if obj.ExitCode < 0 {
 				e.Reason = ReasonObjectCheckError
 			}
 			res.Entries = append(res.Entries, e)
