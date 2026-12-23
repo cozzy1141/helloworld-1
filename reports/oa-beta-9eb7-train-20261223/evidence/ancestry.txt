@@ -1,0 +1,41 @@
+# ls-remote snapshot 2026-12-22T23:50:31Z (first attempt at 23:49:35Z got transient broker 502; retry succeeded)
+9eb7bcd671b8a77c3803002c918edd08b9a32799	refs/heads/beta
+88aca4dcee33c28e2fc1761f135926958a6f29ee	refs/heads/main
+# in-flight merge-oa / promote heads at snapshot
+c1c821a8491578e70fb440f2930a6615c9b3fa20	refs/heads/fix/merge-oa-7718-20261222
+b74b5ca93cb6d1a2b52f3ec56e7040e7cde43f24	refs/heads/fix/merge-oa-batch-20261221d
+bc7b393d43bdc589d0c3df9ec29f0325ebe06e18	refs/heads/fix/merge-oa-batch-20261222-1418
+41b79e3fb04b829a89f6e313927e74be9b090df0	refs/heads/fix/merge-oa-batch-20261222-1548
+e4ea318460da895917dbf37af5bceb993ffea580	refs/heads/fix/merge-oa-batch-20261222-1733
+32f70a4fdac6c4ca30fd69680bc5810acbc47ffe	refs/heads/fix/merge-oa-batch-20261222-2003
+e8c6c4cd91f1a47cdea286ede89b59234ae1a9ab	refs/heads/fix/merge-oa-batch-20261222-2348
+4229040b67b12364fe3111a2f1ab8f59a7ac26a1	refs/heads/fix/merge-oa-batch-g-20261221
+687cfacb396924caf5c1563968902200d985d96d	refs/heads/fix/merge-oa-batch-h-20261221
+1d9ff41699cd5db7e24610347e3552d5c051aad6	refs/heads/fix/merge-oa-batch-r3-20261223
+4d87e84f2b812dcc86f40822d97f46bd009f843f	refs/heads/fix/merge-oa-next-0703-20261223
+28c33536afc1a6b793600f8a739f6de0406aa201	refs/heads/fix/merge-oa-next-20261221
+7e2391cdc4731c3673917f66c4296115fc522dc8	refs/heads/fix/merge-oa-next2-20261222
+73677288ba481f3e6001f9235d2589fa39639cc1	refs/heads/fix/merge-oa-next2b-20261222
+8e776024ca89e5fa82e453a1110b56905a1c4254	refs/heads/fix/oa-beta-dcb2-promote-r2-20261223
+d1d007c8f19da4768fcdc6795ca6be37a1cae555	refs/heads/fix/oa-beta-promote-20261222
+cbe1ac01395cd0f3b28065a015b8e5a5109ccd2d	refs/heads/fix/oa-beta-promote-ff-check-20261223
+955674dad18d7ab8ed651e3591f0dce4de3ff0e3	refs/heads/fix/oa-beta-promote-verify-20261223
+aac116b71675f96f01bb886d24ae69c90de2dc8d	refs/heads/fix/oa-beta-verify30-20261221
+60c5b52e7bd72920c57c02231945c95a5d7f4a0f	refs/heads/fix/oa-beta-verify31-20261221
+74db78f872d4608c6a5da4b6ee747dadd4211834	refs/heads/fix/oa-beta-verify42-20261221
+610c1015f70e286c7e6295d860997dca369baf18	refs/heads/fix/oa-beta-verify43-20261221
+75fe712b4a3c5ba721aced8f42d2138da5fa7991	refs/heads/fix/oa-beta-verify45-20261221
+c75eeeb2f41cdd8bcc077ae55ec973ec96e69989	refs/heads/fix/oa-beta-verify46-20261221
+# local resolved refs
+main=88aca4dcee33c28e2fc1761f135926958a6f29ee beta=9eb7bcd671b8a77c3803002c918edd08b9a32799
+# is-ancestor main beta
+rc=0
+# is-ancestor beta main
+rc=1
+# counts main..beta / beta..main
+24
+0
+# merge-base
+88aca4dcee33c28e2fc1761f135926958a6f29ee
+# beta tree
+d02e05f196ec9c5d347b97a5e6b1628369ece0f8

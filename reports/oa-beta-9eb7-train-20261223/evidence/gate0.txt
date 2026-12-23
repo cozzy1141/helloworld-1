@@ -1,0 +1,16 @@
+# Gate0 snapshot 2026-12-22T23:51:34Z
+hostname=53873d5bd4f2 # 12-hex only; not used as sole sandbox proof
+lease=lease-cred-one-agent-20261216
+lane_trace=66976b80/66976b80
+work_repo_git=true
+work_origin=https://code.stickland.top/v1/cred/v1/git/git/github/stickland1101/one-agent.git
+insteadOf:
+url.https://code.stickland.top/v1/cred/v1/git/git/github/.insteadof https://github.com/
+url.https://code.stickland.top/v1/cred/v1/git/git/github/.insteadof git@github.com:
+url.https://code.stickland.top/v1/cred/v1/git/git/cnb/.insteadof https://cnb.cool/
+url.https://code.stickland.top/v1/cred/v1/git/git/cnb/.insteadof git@cnb.cool:
+df /work:
+overlay         108G  4.3G  104G   4% /
+isolated_dir=/work/oa-9eb7train-66976b80
+session_tmp=/tmp/oa-9eb7train-66976b80
+credentials=capability broker (token not logged)
