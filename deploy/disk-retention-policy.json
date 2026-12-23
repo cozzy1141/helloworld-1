@@ -13,6 +13,23 @@
     "ack_env": "BRIDGE_DISK_RETENTION_APPLY_ACK",
     "reason": "--apply is inert until the keeper acknowledges a reviewed dry-run inventory"
   },
+  "apply_manifest": {
+    "schema": "bridge-disk-retention-apply-manifest/v1",
+    "regenerable_only": true,
+    "default_filename": "disk-retention-apply-manifest.json",
+    "allowlist": [
+      "transcript_archive",
+      "delete_archive",
+      "delete_backup",
+      "delete_session_git",
+      "delete_lane_inbox",
+      "prune_lane_events",
+      "prune_lane_inbox",
+      "checkpoint_wal"
+    ],
+    "rollback_escape_env": "BRIDGE_DISK_RETENTION_DISABLED",
+    "rollback_exit_command": "python3 deploy/retention-apply-prod.py --exit-schedule"
+  },
   "alerts": {
     "enabled": true,
     "lane_inbox_root": "~/.local/state/bridge/lane-inbox",

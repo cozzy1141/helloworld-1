@@ -102,6 +102,11 @@ def _escape_on(policy, args):
     for key in (WRAPPER_ESCAPE_ENV, env_name, DEFAULT_DISK_ESCAPE_ENV):
         if key and _truthy(os.environ.get(key)):
             return True
+    disabled_file = getattr(args, "disabled_file", None) or os.environ.get(
+        "BRIDGE_DISK_RETENTION_DISABLED_FILE") or (
+        "~/.local/state/bridge/disk-retention.disabled")
+    if disabled_file and os.path.lexists(os.path.expanduser(disabled_file)):
+        return True
     return False
 
 
@@ -218,6 +223,10 @@ def _disk_cmd(args):
         cmd += ["--heartbeat", args.heartbeat]
     if args.shadow_records is not None:
         cmd += ["--shadow-records", args.shadow_records]
+    if getattr(args, "manifest", None) is not None:
+        cmd += ["--manifest", args.manifest]
+    if getattr(args, "disabled_file", None) is not None:
+        cmd += ["--disabled-file", args.disabled_file]
     if args.disabled:
         cmd += ["--disabled"]
     if args.apply:
@@ -297,6 +306,12 @@ def main(argv=None, out=print):
     parser.add_argument("--no-alert", action="store_true")
     parser.add_argument("--heartbeat", default=None)
     parser.add_argument("--shadow-records", default=None)
+    parser.add_argument("--manifest", default=None,
+                        help="apply manifest JSON path forwarded to "
+                             "disk-retention.py (default: sibling of --state)")
+    parser.add_argument("--disabled-file", default=None,
+                        help="escape switch marker file forwarded to "
+                             "disk-retention.py (default: env/default path)")
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--apply-ack", default=None)
     parser.add_argument("--disabled", action="store_true")
@@ -454,6 +469,19 @@ def main(argv=None, out=print):
         if line.strip():
             out(line)
     disk_summary = _last_event(disk_events, "summary")
+    manifest_path = (disk_summary.get("manifest_path")
+                     or getattr(args, "manifest", None))
+    manifest_written = bool(disk_summary.get("manifest_written"))
+    manifest_info = {
+        "path": manifest_path,
+        "schema": disk_summary.get("manifest_schema"),
+        "written": manifest_written,
+        "deleted_count": disk_summary.get("manifest_deleted_count", 0),
+        "failed_count": disk_summary.get("manifest_failed_count", 0),
+        "sha256": _file_sha256(manifest_path)
+        if manifest_written and manifest_path else None,
+    }
+    evidence["manifest"] = manifest_info
     evidence["disk"] = {
         "rc": disk_rc,
         "summary": disk_summary,
@@ -470,6 +498,20 @@ def main(argv=None, out=print):
             "reclaimed_bytes": disk_summary.get("reclaimed_bytes", 0),
             "disk_rc": disk_rc,
             "apply_gate": disk_summary.get("apply_gate"),
+        })
+
+    if args.apply and not manifest_written:
+        _emit(out, "error", error="apply-manifest-not-written")
+        evidence["steps"] = steps
+        df_after = _df_info(args.df_path)
+        evidence["df"]["after"] = df_after
+        evidence["df"]["delta_free_bytes"] = (
+            df_after["free_bytes"] - df_before["free_bytes"])
+        return finish(1, {
+            "reclaimed_bytes": disk_summary.get("reclaimed_bytes", 0),
+            "disk_rc": disk_rc,
+            "manifest_written": False,
+            "error": "apply-manifest-not-written",
         })
 
     if args.skip_images:
@@ -512,6 +554,8 @@ def main(argv=None, out=print):
         "disk_rc": disk_rc,
         "image_rc": image_info.get("rc", 0),
         "apply_gate": disk_summary.get("apply_gate"),
+        "manifest_path": manifest_info.get("path"),
+        "manifest_written": manifest_info.get("written"),
         "df_before_free_bytes": df_before["free_bytes"],
         "df_after_free_bytes": df_after["free_bytes"],
     })
