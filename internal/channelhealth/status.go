@@ -197,8 +197,7 @@ func BuildStatus(cfg *Config, statePath string, opts StatusOptions) (Status, err
 		}
 		entry.Healthy = entry.State == CircuitClosed && entry.Fresh &&
 			channelObservationReady(ch, cst) &&
-			(cst.Classification == ClassOK ||
-				(cst.ConsecutiveFailures > 0 && cst.ConsecutiveFailures < failureThreshold(cst.Classification) && cst.CooldownUntilMS == 0))
+			(cst.Classification == ClassOK || UsableBelowThreshold(cst))
 		entry.ErrorClass = entry.Classification.ErrorClass()
 		status.Channels = append(status.Channels, entry)
 		status.Summary.Total++
@@ -255,7 +254,7 @@ func HealthyForDecision(ch Channel, cst *ChannelState, cfg *Config, now time.Tim
 		return false, fmt.Sprintf("%s:%s", cst.State, cst.Classification)
 	}
 	if cst.Classification != ClassOK {
-		if !(cst.ConsecutiveFailures > 0 && cst.ConsecutiveFailures < failureThreshold(cst.Classification) && cst.CooldownUntilMS == 0) {
+		if !UsableBelowThreshold(cst) {
 			return false, fmt.Sprintf("%s:%s", cst.State, cst.Classification)
 		}
 	}
