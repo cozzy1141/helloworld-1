@@ -73,6 +73,9 @@ func cmdRelay(args []string) {
 	copyBuf := fs.Int("relay-copy-buffer", int(envInt64("BRIDGE_RELAY_COPY_BUFFER", int64(relay.DefaultCopyBufferSize))), "每条逻辑流每方向转发缓冲字节（默认 16KiB，env BRIDGE_RELAY_COPY_BUFFER；第二部署内存优化）")
 	wsBuf := fs.Int("relay-ws-buffer", int(envInt64("BRIDGE_RELAY_WS_BUFFER", int64(relay.DefaultWSBufferSize))), "注册 WS 读写缓冲字节（默认 16KiB，env BRIDGE_RELAY_WS_BUFFER；第二部署内存优化）")
 	detachDrain := fs.Bool("relay-detach-drain", envBool("BRIDGE_RELAY_DETACH_DRAIN", true), "后端热加载移除时先 drain 在途流再关旧隧道；false=逃生开关立即关（env BRIDGE_RELAY_DETACH_DRAIN）")
+	zstdMode := fs.String("relay-zstd", os.Getenv("BRIDGE_RELAY_ZSTD"), "数据面流级 zstd：off（默认，零线变）|shadow（只估算不改线）|on（协商后压缩）；env BRIDGE_RELAY_ZSTD。landing != deploy != enable")
+	zstdLevel := fs.Int("relay-zstd-level", int(envInt64("BRIDGE_RELAY_ZSTD_LEVEL", 0)), "zstd 压缩级别（0=默认 3；env BRIDGE_RELAY_ZSTD_LEVEL）")
+	zstdPlainBelow := fs.Int("relay-zstd-plain-below", int(envInt64("BRIDGE_RELAY_ZSTD_PLAIN_BELOW", 0)), "小帧直通阈值（0=不设固定阈值，每帧实测；正数须有帧长分布依据；env BRIDGE_RELAY_ZSTD_PLAIN_BELOW）")
 	policyDir := fs.String("policy-dir", "", "执行端策略目录（热加载）：每份策略自动成为一条后端，加账号不用重启 relay")
 	backendsFile := fs.String("backends-file", os.Getenv("BRIDGE_CONFIG"), "backends.json 文件（热加载，与 -policy-dir 二选一）：文件变更防抖后同步后端表，加/删后端不用重启 relay；缺省取 BRIDGE_CONFIG")
 	policyRelayPort := fs.Int("policy-relay-port", 0, "只加载 listen.relay 等于该端口的策略：一条隧道一个 relay 进程")
@@ -148,6 +151,7 @@ func cmdRelay(args []string) {
 	rs := relay.New(relay.Config{
 		TokenSource: src, TokenSourceFor: srcFor, Backends: names, MaxConns: *maxConns,
 		CopyBufferSize: *copyBuf, WSBufferSize: *wsBuf, DetachDrain: detachDrain,
+		ZstdMode: *zstdMode, ZstdLevel: *zstdLevel, ZstdPlainBelow: *zstdPlainBelow,
 		BackendsSource: policySource, BackendsFileStatsSource: fileStats,
 		RegisterPaths: splitComma(*registerPaths),
 		Tunnel:        tunnelFlags.options(),

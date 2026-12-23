@@ -136,6 +136,12 @@ type Options struct {
 	// WriteQueuePerStream 是每条流写队列的帧数上限；零值取
 	// DefaultWriteQueuePerStream。仅限制回压点，不改变线协议。
 	WriteQueuePerStream int
+	// AcceptWrapper, when non-nil, wraps every stream returned by
+	// Listener.Accept. The relay data plane uses it to add a per-stream codec
+	// (stream-level zstd) without changing the tunnel wire protocol. The
+	// wrapper must behave as net.Conn; clean half-close additionally needs
+	// CloseWrite. nil (default) is byte-for-byte the old behavior.
+	AcceptWrapper func(net.Conn) net.Conn
 }
 
 func (o Options) withDefaults() Options {

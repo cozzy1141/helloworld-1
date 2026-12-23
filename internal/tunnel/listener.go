@@ -13,11 +13,12 @@ type Listener struct {
 	addr   net.Addr
 	closed chan struct{}
 	once   sync.Once
+	wrap   func(net.Conn) net.Conn
 }
 
 // NewListener 基于 mux 创建一个 listener。传入的 addr 仅用于日志展示。
 func NewListener(mux *Mux, addr string) *Listener {
-	return &Listener{mux: mux, addr: tunnelAddr(addr), closed: make(chan struct{})}
+	return &Listener{mux: mux, addr: tunnelAddr(addr), closed: make(chan struct{}), wrap: mux.opt.AcceptWrapper}
 }
 
 // Accept 阻塞到有新流、listener 关闭或隧道关闭。
@@ -29,6 +30,9 @@ func (l *Listener) Accept() (net.Conn, error) {
 	}
 	select {
 	case s := <-l.mux.acceptQ:
+		if l.wrap != nil {
+			return l.wrap(s), nil
+		}
 		return s, nil
 	case <-l.closed:
 		return nil, net.ErrClosed

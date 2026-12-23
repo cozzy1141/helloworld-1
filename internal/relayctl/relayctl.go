@@ -125,6 +125,35 @@ type StreamDropStats struct {
 	LastAt        int64             `json:"last_at,omitempty"`
 }
 
+// WireStats 是 relay 数据面 per-face 字节计量快照。字段与
+// relay.WireStats 的 JSON 完全一致，/v1/stats 与 relay-status 共用解析。
+// 计数是进程生命周期累计值（重启清零），不是速率；本进程不可见的面
+// （Cloudflare 边缘、执行端本地后端）是缺失而不是 0。
+type WireStats struct {
+	Mode                     string `json:"mode"`
+	Streams                  uint64 `json:"streams"`
+	ControlIn                uint64 `json:"control_in"`
+	ControlOut               uint64 `json:"control_out"`
+	TunnelIn                 uint64 `json:"tunnel_in"`
+	TunnelOut                uint64 `json:"tunnel_out"`
+	PayloadIn                uint64 `json:"payload_in"`
+	PayloadOut               uint64 `json:"payload_out"`
+	FramesIn                 uint64 `json:"frames_in"`
+	FramesOut                uint64 `json:"frames_out"`
+	ZstdFramesIn             uint64 `json:"zstd_frames_in"`
+	ZstdFramesOut            uint64 `json:"zstd_frames_out"`
+	RawFramesIn              uint64 `json:"raw_frames_in"`
+	RawFramesOut             uint64 `json:"raw_frames_out"`
+	FallbacksIn              uint64 `json:"fallbacks_in"`
+	FallbacksOut             uint64 `json:"fallbacks_out"`
+	DecodeErrors             uint64 `json:"decode_errors"`
+	Truncated                uint64 `json:"truncated"`
+	ShadowCompressedIn       uint64 `json:"shadow_compressed_in"`
+	ShadowCompressedOut      uint64 `json:"shadow_compressed_out"`
+	SkippedAlreadyCompressed uint64 `json:"skipped_already_compressed"`
+	ZstdStreams              uint64 `json:"zstd_streams"`
+}
+
 // HotReloadStatus 是 relay 进程上报的动态后端热加载计数。
 type HotReloadStatus struct {
 	Syncs             uint64   `json:"syncs"`
@@ -157,6 +186,8 @@ type GroupStatus struct {
 	// 这里保留真实累计计数与最近一次热加载变更，避免“日志少了=好了”的误判。
 	StreamDrops *StreamDropStats `json:"stream_drops,omitempty"`
 	HotReload   *HotReloadStatus `json:"hot_reload,omitempty"`
+	// Wire 是 per-face 字节计量（relay 入/出、隧道线字节、压缩前 payload）。
+	Wire *WireStats `json:"wire,omitempty"`
 }
 
 // StatusFile 是 relay-status.json 的磁盘格式。

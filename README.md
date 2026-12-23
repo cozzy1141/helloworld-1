@@ -141,6 +141,29 @@ group；停用一个 group 不会影响另一个。
 `/v1/health` 仍会报告 `enabled:false`。实现与迁移见
 [`docs/relay-groups.md`](docs/relay-groups.md)。
 
+### 2.1.2 数据面流级 zstd（默认关）
+
+relay 与执行端之间的每条逻辑流可以单独做 zstd 压缩，注册握手协商
+（`zstd=1`），旧执行端/旧 relay 自动保持明文。开关默认 **off**：
+
+```bash
+# off（默认，零线变）| shadow（只估算、不改线）| on（协商后压缩）
+bridge relay ... -relay-zstd shadow      # 或 BRIDGE_RELAY_ZSTD=shadow
+bridge relay ... -relay-zstd on          # 先在单条租约上 canary
+```
+
+- `shadow` 不协商、不改线，只累计 `/v1/stats` 里的 `wire.shadow_compressed_in/out`，
+  用来判断真实流量是否值得开。
+- `on` 只与声明同一 codec 版本的执行端压缩；协商失败、解压/CRC 错误都 fail-open
+  到明文并按面计数，不拒绝注册、不断隧道。
+- 每帧独立（RAW/ZSTD 可逐帧切换），已压缩载荷（zstd/gzip/zip/图片等）直接 RAW；
+  `PlainBelow`（默认 256B）让过小的首写方向保持明文，避免 21B 帧头放大 GET 请求。
+- 计数在 off 时也开：`/v1/stats` 的 `wire` 与 `relay-status.json`/统一 DB 的
+  `wire` 字段给出 control/tunnel/payload 各面字节、帧数、fallback、截断与 shadow 估算。
+- **landing != deploy != enable**：合并代码不等于开启；开启/灰度由运维决定，
+  先 shadow 观察，再单租约 canary。验收：
+  `bash scripts/acceptance/relay_zstd.sh && bash scripts/acceptance/relay_zstd_smoke.sh`。
+
 ---
 
 ## 2.2 资源调度：本地保留 1 个，其余溢出到执行端

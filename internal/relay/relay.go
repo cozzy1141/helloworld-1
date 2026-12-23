@@ -31,6 +31,7 @@ import (
 
 	"github.com/stickland1101/bridge/internal/auth"
 	"github.com/stickland1101/bridge/internal/metrics"
+	"github.com/stickland1101/bridge/internal/relayzstd"
 	"github.com/stickland1101/bridge/internal/tunnel"
 )
 
@@ -95,6 +96,16 @@ type Config struct {
 	// WSBufferSize 是注册 WS 的读写缓冲；<=0 取环境变量
 	// BRIDGE_RELAY_WS_BUFFER 或 DefaultWSBufferSize，范围 4KiB..1MiB。
 	WSBufferSize int
+	// ZstdMode 是数据面流级 zstd 开关：off（默认，零线变）/shadow（只估算
+	// 压缩收益，不改线）/on（与支持的执行端协商后压缩）。空值读环境变量
+	// BRIDGE_RELAY_ZSTD。landing != deploy != enable：合并代码不等于开启。
+	ZstdMode string
+	// ZstdLevel 是 zstd 压缩级别；<=0 读 BRIDGE_RELAY_ZSTD_LEVEL 或默认 3。
+	ZstdLevel int
+	// ZstdPlainBelow 是首写明文阈值：某方向第一次写小于它就不加帧头、
+	// 整方向明文（对端 fail-open），避免 ~85B 的 GET 流被 21B 帧头放大。
+	// <=0 取 env BRIDGE_RELAY_ZSTD_PLAIN_BELOW 或实测默认 256；1=总是分帧。
+	ZstdPlainBelow int
 	// Tunnel 调整隧道参数（测试用来缩短心跳）；V2 字段由握手协商决定，这里的值被忽略。
 	Tunnel tunnel.Options
 	// DetachDrain 控制后端从热加载真相源移除时是否先 drain 在途流再关闭旧隧道。
@@ -368,6 +379,10 @@ type Server struct {
 	replay        *auth.ReplayCache
 	upgrader      websocket.Upgrader
 	copyPool      sync.Pool
+	// wire 是 per-face 字节计量；zstdCfg 是解析后的流级编解码参数。
+	// 计数在 flag=off 时也开着（shadow metering），编解码只在 on/negotiated 时启用。
+	wire    *wireCounters
+	zstdCfg relayzstd.Config
 
 	mu      sync.RWMutex
 	agents  map[string]*agent
@@ -463,6 +478,9 @@ type agent struct {
 	// closeFIN 表示注册方声明正常关流会先发 FIN（新执行端）。只有这类
 	// 对端发来的 RST 才能判定为真异常；旧执行端正常 Close 也只发 RST。
 	closeFIN bool
+	// zstd 表示本次注册已协商 stream-level zstd（仅 relay=on 且对端声明
+	// 相同 codec version 时为 true）。false 时该隧道永远走明文。
+	zstd bool
 
 	// retiring 标记这条隧道已被同名新注册顶替、正在 drain 旧流。
 	// handleConn 取到旧 agent 时会重新解析到当前 agent，避免顶替竞态里
@@ -1470,6 +1488,8 @@ func New(cfg Config) *Server {
 			CheckOrigin:     func(*http.Request) bool { return true }, // 非浏览器客户端，靠 HMAC 鉴权
 		},
 	}
+	s.wire = newWireCounters(resolveZstdMode(cfg))
+	s.zstdCfg = codecConfig(cfg)
 	s.copyPool.New = func() any {
 		b := make([]byte, cfg.CopyBufferSize)
 		return &b
@@ -1590,6 +1610,8 @@ type registerMsg struct {
 	Nonce string `json:"nonce"`
 	Sig   string `json:"sig"`
 	Mux   int    `json:"mux,omitempty"`
+	// Zstd 声明对端支持的流级 zstd codec 版本（0/缺省=旧执行端，永远明文）。
+	Zstd  int    `json:"zstd,omitempty"`
 	Lease string `json:"lease,omitempty"`
 	// CloseFIN 声明本端正常关流先发 FIN 再补兼容 RST（旧执行端不发）。
 	// relay 据此区分“旧端正常关闭的 RST 噪音”和“新端异常复位”。
@@ -1742,9 +1764,16 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 
 	v2 := msg.Mux >= 2
+	// stream-level zstd 能力协商：只有 relay 显式 on 且对端声明相同 codec
+	// 版本才在 ack 里确认。旧执行端不发 zstd 字段 -> zstdOK=false，全程明文；
+	// 协商失败绝不拒绝注册，也不改变 mux 版本。
+	zstdOK := s.wire.mode == ZstdOn && msg.Zstd == relayzstd.Version
 	ack := "OK " + msg.Name
 	if v2 {
 		ack += " mux=2"
+	}
+	if zstdOK {
+		ack += " zstd=1"
 	}
 
 	// 阶段 3：先分配 fencing 凭证，再在 mu 下原子完成准入判定 + 提交。
@@ -1811,6 +1840,8 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	_ = ws.SetWriteDeadline(time.Time{})
 	opt := s.cfg.Tunnel
 	opt.V2 = v2
+	// relay 侧只 Open，不 Accept；执行端侧的 codec 由它自己的 Listener 包装。
+	opt.AcceptWrapper = nil
 	ag := &agent{
 		name:     msg.Name,
 		mux:      tunnel.NewWithOptions(ws, false, opt), // relay 侧主动 Open 流
@@ -1821,6 +1852,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		idKey:    msg.IDKey,
 		lease:    msg.Lease,
 		closeFIN: msg.CloseFIN,
+		zstd:     zstdOK,
 	}
 	old, ok := s.commitRegister(msg.Name, msg.RunID, msg.IDKey, now, f, ag)
 	if !ok {
@@ -1871,8 +1903,8 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		s.logLifecycle("register", "warn", msg.Name, "previous tunnel superseded by re-registration; draining old streams")
 		s.retireAgent(old)
 	}
-	s.cfg.Logf("REGISTER OK name=%s remote=%s mux=v%d close_fin=%v", msg.Name, ag.remote, muxVer(v2), msg.CloseFIN)
-	s.logLifecycle("register", "info", msg.Name, fmt.Sprintf("tunnel registered from %s mux=v%d", ag.remote, muxVer(v2)))
+	s.cfg.Logf("REGISTER OK name=%s remote=%s mux=v%d close_fin=%v zstd=%v", msg.Name, ag.remote, muxVer(v2), msg.CloseFIN, zstdOK)
+	s.logLifecycle("register", "info", msg.Name, fmt.Sprintf("tunnel registered from %s mux=v%d zstd=%v", ag.remote, muxVer(v2), zstdOK))
 	// agent 组（18880）的执行端 2026-11-28 已下线：此时仍有人用共享 token 注册
 	// 成功，极可能是误配或伪造，打告警以便被抓出来核查。token 校验不变。
 	if s.cfg.GroupKind == "agent" {
@@ -2015,6 +2047,7 @@ type StatsView struct {
 	StreamDrops     StreamDropStats         `json:"stream_drops"`
 	HotReload       HotReloadStats          `json:"hot_reload"`
 	RegisterRejects RegisterRejectStatsView `json:"register_rejects"`
+	Wire            WireStats               `json:"wire"`
 	BackendsFile    *BackendsFileStats      `json:"backends_file,omitempty"`
 }
 
@@ -2032,6 +2065,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		StreamDrops:     s.StreamDropStats(),
 		HotReload:       s.HotReloadStats(),
 		RegisterRejects: s.RegisterRejectStats(),
+		Wire:            s.WireStats(),
 	}
 	if s.cfg.BackendsFileStatsSource != nil {
 		st := s.cfg.BackendsFileStatsSource()
@@ -2286,11 +2320,11 @@ func envPositiveInt(key string, def int) int {
 	return n
 }
 
-func (s *Server) copyBuf(dst io.Writer, src io.Reader) error {
+func (s *Server) copyBuf(dst io.Writer, src io.Reader) (int64, error) {
 	bp := s.copyPool.Get().(*[]byte)
-	_, err := io.CopyBuffer(struct{ io.Writer }{dst}, struct{ io.Reader }{src}, *bp)
+	n, err := io.CopyBuffer(struct{ io.Writer }{dst}, struct{ io.Reader }{src}, *bp)
 	s.copyPool.Put(bp)
-	return err
+	return n, err
 }
 
 // handleConn 把一条来自控制面的连接接到执行端的一条逻辑流上。
@@ -2324,16 +2358,43 @@ func (s *Server) handleConn(conn net.Conn, name string, f fence) {
 	}
 	defer st.Close()
 
+	// 数据面编解码：on+已协商才真正压缩；shadow 只估算不改线；其余
+	// （含 flag=off）只计数。每种包装都保留 net.Conn 语义与 CloseWrite。
+	var stream net.Conn = st
+	s.wire.streams.Add(1)
+	switch {
+	case s.wire.mode == ZstdOn && ag.zstd:
+		s.wire.zstdStreams.Add(1)
+		stream = relayzstd.NewConn(st, s.zstdCfg, s.wire.codec)
+	case s.wire.mode == ZstdShadow:
+		stream = relayzstd.NewShadow(st, s.zstdCfg, s.wire.codec)
+	default:
+		stream = relayzstd.NewCounting(st, s.wire.codec)
+	}
+
 	// 控制面 -> 执行端。读到 EOF/出错都只做半关闭：响应可能还在路上。
 	upDone := make(chan struct{})
 	go func() {
 		defer close(upDone)
-		s.copyBuf(st, conn)
-		_ = st.CloseWrite()
+		n, _ := s.copyBuf(stream, conn)
+		s.wire.controlIn.Add(uint64(n))
+		_ = closeWriteConn(stream)
 	}()
 
 	// 执行端 -> 控制面。
-	_ = s.copyBuf(conn, st)
+	var decErrBefore uint64
+	if ds, ok := stream.(interface{ DecodeErrors() uint64 }); ok {
+		decErrBefore = ds.DecodeErrors()
+	}
+	n, _ := s.copyBuf(conn, stream)
+	s.wire.controlOut.Add(uint64(n))
+	if ds, ok := stream.(interface{ DecodeErrors() uint64 }); ok {
+		if after := ds.DecodeErrors(); after > decErrBefore {
+			// fail-open 已经保住字节与隧道；这里只告警，绝不主动断开。
+			s.cfg.Logf("RELAY-ZSTD fail-open name=%s decode_errors=+%d（流已降级明文，隧道保持）",
+				name, after-decErrBefore)
+		}
+	}
 	// 按隧道层记下的终止原因分类（DoneReason），不再用非阻塞 select 抢
 	// st.Done()：那条路径靠时序猜——数据已全部送达后执行端随手 RST 与
 	// 隧道中途死亡都会落到同一行 err=<nil|muxErr>，事后分不清常态与真

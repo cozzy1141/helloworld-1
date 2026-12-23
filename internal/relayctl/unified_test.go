@@ -67,6 +67,8 @@ func TestUnifiedRelayStatusRoundTripPruneAndFallback(t *testing.T) {
 		Groups: []GroupStatus{{
 			ID: "18881", Listen: "127.0.0.1:18881", Enabled: true,
 			Agents: 1, Members: []string{"member-b"}, Updated: 1700000003,
+			Wire: &WireStats{Mode: "shadow", ControlIn: 1234, TunnelOut: 567,
+				PayloadOut: 890, ShadowCompressedOut: 90, ZstdStreams: 2},
 		}},
 	}
 	if err := WriteUnifiedStatus(ctx, store, finalStatus); err != nil {
@@ -97,6 +99,10 @@ func TestUnifiedRelayStatusRoundTripPruneAndFallback(t *testing.T) {
 	if len(got.Groups) != 1 || got.Groups[0].ID != "18881" || !got.Groups[0].Enabled ||
 		got.Groups[0].Agents != 1 || got.PID != 4243 {
 		t.Fatalf("loaded status = %+v", got)
+	}
+	if w := got.Groups[0].Wire; w == nil || w.Mode != "shadow" || w.ControlIn != 1234 ||
+		w.TunnelOut != 567 || w.ShadowCompressedOut != 90 || w.ZstdStreams != 2 {
+		t.Fatalf("wire metadata not round-tripped: %+v", w)
 	}
 
 	// Downgrade/newer-schema contract: reader returns an error so dash can use
