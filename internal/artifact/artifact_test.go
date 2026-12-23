@@ -2,13 +2,18 @@ package artifact
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -318,6 +323,184 @@ func fileSHA(t *testing.T, path string) string {
 	}
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
+}
+
+// httpAssetServer 是可计数的工件源：记录请求数、条件请求数、完整响应体
+// 次数与发出去的字节数，用来证明短窗口内没有重复全量拉取。
+type httpAssetServer struct {
+	mu          sync.Mutex
+	etag        string
+	body        []byte
+	status      int
+	requests    int
+	conditional int
+	fullBodies  int
+	notModified int
+	bytesSent   int64
+}
+
+func (s *httpAssetServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.requests++
+	cond := r.Header.Get("If-None-Match")
+	if cond != "" {
+		s.conditional++
+	}
+	if s.status != 0 && s.status != http.StatusOK {
+		w.WriteHeader(s.status)
+		return
+	}
+	if cond != "" && cond == s.etag {
+		s.notModified++
+		w.Header().Set("ETag", s.etag)
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	s.fullBodies++
+	s.bytesSent += int64(len(s.body))
+	w.Header().Set("ETag", s.etag)
+	w.Header().Set("Content-Length", strconv.Itoa(len(s.body)))
+	_, _ = w.Write(s.body)
+}
+
+func (s *httpAssetServer) snapshot() (requests, conditional, full, notMod int, sent int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.requests, s.conditional, s.fullBodies, s.notModified, s.bytesSent
+}
+
+func runSHFail(t *testing.T, script string) string {
+	t.Helper()
+	cmd := exec.Command("sh", "-c", script)
+	raw, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("script 应失败但成功：%s", raw)
+	}
+	return string(raw)
+}
+
+func httpManifest(dir, url, sha string) *Manifest {
+	return &Manifest{
+		Version:  1,
+		CacheDir: filepath.Join(dir, "cache"),
+		Artifacts: []Spec{{
+			Name: "adapter", URL: url, SHA256: sha,
+			Dest: filepath.Join(dir, "bin", "adapter"), Kind: "file", Mode: "0755",
+		}},
+	}
+}
+
+// TestEnsureHTTPConditionalFetchRefusesRepeatFullPull 是本次 RX 连续回源的
+// fail-first 契约：同一 URL、同一期望 sha、短窗口内第二次 ensure 不得再拉
+// 完整响应体；必须带 If-None-Match/If-Modified-Since 并快速失败。
+func TestEnsureHTTPConditionalFetchRefusesRepeatFullPull(t *testing.T) {
+	body := bytes.Repeat([]byte("0123456789abcdef"), 8192) // 128 KiB
+	srv := &httpAssetServer{etag: `"v1"`, body: body}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	dir := t.TempDir()
+	// 故意给错误的期望 sha：缓存永远不会命中，最容易暴露“无条件重拉”。
+	m := httpManifest(dir, ts.URL+"/asset", strings.Repeat("0", 64))
+	script, err := EnsureScript(m, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = runSHFail(t, script)
+	out2 := runSHFail(t, script)
+
+	req, cond, full, notMod, sent := srv.snapshot()
+	if full != 1 || sent != int64(len(body)) {
+		t.Fatalf("同 URL 短窗口重复全量拉取：full_bodies=%d requests=%d bytes=%d（期望第二次退避，不再拉全量）", full, req, sent)
+	}
+	if !strings.Contains(out2, "artifact fetch backoff") || !strings.Contains(out2, "class=permanent") {
+		t.Fatalf("第二次应被 shared backoff 拦下并标注 permanent：%s", out2)
+	}
+
+	// 模拟退避到期（只删时间戳，保留 ETag/内容摘要），验证下一次是条件
+	// 请求而不是无条件全量重拉。
+	httpMeta := filepath.Join(m.CacheDir, "http", strings.Repeat("0", 64))
+	for _, suffix := range []string{".until", ".next"} {
+		if err := os.Remove(httpMeta + suffix); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+	}
+	out3 := runSHFail(t, script)
+	req, cond, full, notMod, sent = srv.snapshot()
+	if full != 1 || sent != int64(len(body)) {
+		t.Fatalf("退避到期后不应再拉全量：full_bodies=%d requests=%d bytes=%d", full, req, sent)
+	}
+	if cond == 0 || notMod == 0 {
+		t.Fatalf("退避到期后应带缓存头发条件请求并得到 304：requests=%d conditional=%d not_modified=%d", req, cond, notMod)
+	}
+	if !strings.Contains(out3, "refusing full re-download") {
+		t.Fatalf("304 且已知内容不匹配时应明确拒绝全量重拉：%s", out3)
+	}
+
+	// 内容真的变了（新 ETag）时必须允许一次新的完整拉取，不能永久卡死。
+	for _, suffix := range []string{".until", ".next"} {
+		if err := os.Remove(httpMeta + suffix); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+	}
+	srv.mu.Lock()
+	srv.etag = `"v2"`
+	srv.body = bytes.Repeat([]byte("fedcba9876543210"), 8192)
+	srv.mu.Unlock()
+	_ = runSHFail(t, script)
+	req, cond, full, notMod, _ = srv.snapshot()
+	if full != 2 {
+		t.Fatalf("ETag 变化后应重新拉取一次：full_bodies=%d requests=%d conditional=%d not_modified=%d", full, req, cond, notMod)
+	}
+}
+
+// TestEnsureHTTPTransientBackoff：503/超时等 transient 失败后短窗口内不得
+// 再次打网络；必须通过共享元数据退避。
+func TestEnsureHTTPTransientBackoff(t *testing.T) {
+	srv := &httpAssetServer{etag: `"v1"`, body: []byte("x"), status: http.StatusServiceUnavailable}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	dir := t.TempDir()
+	m := httpManifest(dir, ts.URL+"/asset", strings.Repeat("0", 64))
+	script, err := EnsureScript(m, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = runSHFail(t, script)
+	out2 := runSHFail(t, script)
+	req, _, _, _, _ := srv.snapshot()
+	if req != 1 {
+		t.Fatalf("503 后未退避：requests=%d（期望 1）", req)
+	}
+	if !strings.Contains(out2, "class=transient") {
+		t.Fatalf("退避输出应标注 transient：%s", out2)
+	}
+}
+
+// TestEnsureHTTPPermanentBackoff：404/403 等 permanent 失败后同样不得在
+// 短窗口内重打网络。
+func TestEnsureHTTPPermanentBackoff(t *testing.T) {
+	srv := &httpAssetServer{etag: `"v1"`, body: []byte("x"), status: http.StatusNotFound}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	dir := t.TempDir()
+	m := httpManifest(dir, ts.URL+"/asset", strings.Repeat("0", 64))
+	script, err := EnsureScript(m, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = runSHFail(t, script)
+	out2 := runSHFail(t, script)
+	req, _, _, _, _ := srv.snapshot()
+	if req != 1 {
+		t.Fatalf("404 后未退避：requests=%d（期望 1）", req)
+	}
+	if !strings.Contains(out2, "class=permanent") {
+		t.Fatalf("退避输出应标注 permanent：%s", out2)
+	}
 }
 
 func runSH(t *testing.T, script string) string {

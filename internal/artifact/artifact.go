@@ -532,33 +532,197 @@ set -eu
 CACHE=`)
 	b.WriteString(sq(m.CacheDir))
 	b.WriteString(`
-mkdir -p "$CACHE/sha256"
+mkdir -p "$CACHE/sha256" "$CACHE/http"
 hash_of() { sha256sum "$1" 2>/dev/null | awk '{print $1}'; }
 verify() {
   [ -f "$1" ] || return 1
   [ "$(hash_of "$1")" = "$2" ]
 }
+_meta_path() { printf '%s/%s.%s' "$CACHE/http" "$1" "$2"; }
+meta_get() {
+  _mp=$(_meta_path "$1" "$2")
+  if [ -f "$_mp" ]; then cat "$_mp" 2>/dev/null || true; fi
+}
+meta_set() {
+  _mp=$(_meta_path "$1" "$2")
+  printf '%s\n' "$3" > "$_mp.tmp.$$"
+  mv -f "$_mp.tmp.$$" "$_mp"
+}
+meta_rm() { rm -f "$(_meta_path "$1" "$2")"; }
+_num() { case ${1:-} in ''|*[!0-9]*) echo 0 ;; *) echo "$1" ;; esac; }
+# 失败分两类：transient（网络/5xx/429）指数退避；permanent（4xx/校验失败/
+# 证书/写盘）长退避。状态写在共享缓存里，跨进程也生效。
+record_failure() {
+  _rf_sha=$1; _rf_class=$2
+  _rf_fail=$(_num "$(meta_get "$_rf_sha" fail)")
+  _rf_fail=$((_rf_fail + 1))
+  meta_set "$_rf_sha" fail "$_rf_fail"
+  meta_set "$_rf_sha" class "$_rf_class"
+  _rf_now=$(date +%s)
+  if [ "$_rf_class" = permanent ]; then
+    meta_set "$_rf_sha" until $((_rf_now + 3600))
+    meta_rm "$_rf_sha" next
+  else
+    case $_rf_fail in
+      1) _rf_delay=30 ;;
+      2) _rf_delay=60 ;;
+      3) _rf_delay=120 ;;
+      4) _rf_delay=300 ;;
+      5) _rf_delay=600 ;;
+      *) _rf_delay=900 ;;
+    esac
+    meta_set "$_rf_sha" next $((_rf_now + _rf_delay))
+  fi
+}
 fetch() {
   url=$1; sha=$2
   entry="$CACHE/sha256/$sha"
   if verify "$entry" "$sha"; then return 0; fi
-  mkdir -p "$CACHE/sha256"
-  tmp="$CACHE/.tmp.$$"
-  rm -f "$tmp"
-  curl -fsSL --retry 3 --connect-timeout 20 -o "$tmp" "$url" || {
-    rc=$?
-    rm -f "$tmp"
-    echo "artifact download failed (curl exit=$rc)" >&2
-    return 3
-  }
-  got=$(hash_of "$tmp")
-  if [ "$got" != "$sha" ]; then
-    rm -f "$tmp"
-    echo "sha256 mismatch: expected $sha got ${got:-none}" >&2
+  mkdir -p "$CACHE/sha256" "$CACHE/http"
+  case "$url" in
+    http://*|https://*) ;;
+    *)
+      tmp="$CACHE/.tmp.$$"
+      rm -f "$tmp"
+      if ! curl -fsSL --connect-timeout 20 -o "$tmp" "$url"; then
+        rc=$?
+        rm -f "$tmp"
+        echo "artifact download failed (curl exit=$rc)" >&2
+        return 3
+      fi
+      got=$(hash_of "$tmp")
+      if [ "$got" != "$sha" ]; then
+        rm -f "$tmp"
+        echo "sha256 mismatch: expected $sha got ${got:-none}" >&2
+        return 3
+      fi
+      chmod 600 "$tmp"
+      mv -f "$tmp" "$entry"
+      return 0
+      ;;
+  esac
+
+  # 同 sha 的并发 ensure 只允许一个进程打网络；mkdir 是原子的，不依赖 flock。
+  lock="$CACHE/http/$sha.lock"
+  waited=0
+  while ! mkdir "$lock" 2>/dev/null; do
+    age=0
+    if [ -d "$lock" ]; then
+      mtime=$(stat -c %Y "$lock" 2>/dev/null || echo 0)
+      age=$(( $(date +%s) - mtime ))
+    fi
+    if [ "$age" -gt 600 ]; then rm -rf "$lock"; continue; fi
+    waited=$((waited + 1))
+    if [ "$waited" -ge 60 ]; then
+      echo "artifact fetch busy: $sha (lock=$lock)" >&2
+      return 5
+    fi
+    sleep 1
+  done
+  trap 'rmdir "$lock" 2>/dev/null || true' 0 1 2 15
+  release_lock() { rmdir "$lock" 2>/dev/null || true; trap - 0 1 2 15; }
+  if verify "$entry" "$sha"; then release_lock; return 0; fi
+
+  now=$(date +%s)
+  until_ts=$(_num "$(meta_get "$sha" until)")
+  next_ts=$(_num "$(meta_get "$sha" next)")
+  fail_class=$(meta_get "$sha" class)
+  [ -n "$fail_class" ] || fail_class=unknown
+  if [ "$until_ts" -gt "$now" ]; then
+    echo "artifact fetch backoff: $sha retry_after=$((until_ts - now))s (class=$fail_class)" >&2
+    release_lock
     return 3
   fi
-  chmod 600 "$tmp"
-  mv -f "$tmp" "$entry"
+  if [ "$next_ts" -gt "$now" ]; then
+    echo "artifact fetch backoff: $sha retry_after=$((next_ts - now))s (class=$fail_class)" >&2
+    release_lock
+    return 3
+  fi
+
+  prev_url=$(meta_get "$sha" url)
+  if [ -n "$prev_url" ] && [ "$prev_url" != "$url" ]; then
+    meta_rm "$sha" etag
+    meta_rm "$sha" lastmod
+    meta_rm "$sha" content_sha
+    meta_rm "$sha" fail
+    meta_rm "$sha" class
+    meta_rm "$sha" until
+    meta_rm "$sha" next
+  fi
+  meta_set "$sha" url "$url"
+  etag=$(meta_get "$sha" etag)
+  lastmod=$(meta_get "$sha" lastmod)
+
+  hdr="$CACHE/http/$sha.hdr.$$"
+  tmp="$CACHE/.tmp.$$"
+  rm -f "$hdr" "$tmp"
+  set -- -sS -L --connect-timeout 20 --max-time 1800 -D "$hdr" -o "$tmp" -w '%{http_code}'
+  [ -n "$etag" ] && set -- "$@" -H "If-None-Match: $etag"
+  [ -n "$lastmod" ] && set -- "$@" -H "If-Modified-Since: $lastmod"
+  rc=0
+  code=$(curl "$@" "$url") || rc=$?
+
+  if [ "$rc" -ne 0 ]; then
+    rm -f "$hdr" "$tmp"
+    case $rc in
+      5|6|7|16|18|28|35|52|55|56|92) fail_class=transient ;;
+      *) fail_class=permanent ;;
+    esac
+    record_failure "$sha" "$fail_class"
+    echo "artifact download failed (curl exit=$rc, class=$fail_class)" >&2
+    release_lock
+    return 3
+  fi
+
+  if [ "$code" = 200 ]; then
+    etag_new=$(sed -n 's/^[Ee][Tt][Aa][Gg]:[[:space:]]*//p' "$hdr" | tr -d '\r' | tail -n 1)
+    lastmod_new=$(sed -n 's/^[Ll]ast-[Mm]odified:[[:space:]]*//p' "$hdr" | tr -d '\r' | tail -n 1)
+    [ -n "$etag_new" ] && meta_set "$sha" etag "$etag_new"
+    [ -n "$lastmod_new" ] && meta_set "$sha" lastmod "$lastmod_new"
+    got=$(hash_of "$tmp")
+    if [ "$got" != "$sha" ]; then
+      meta_set "$sha" content_sha "$got"
+      rm -f "$hdr" "$tmp"
+      record_failure "$sha" permanent
+      echo "sha256 mismatch: expected $sha got ${got:-none} (class=permanent)" >&2
+      release_lock
+      return 3
+    fi
+    chmod 600 "$tmp"
+    mv -f "$tmp" "$entry"
+    rm -f "$hdr"
+    meta_rm "$sha" fail
+    meta_rm "$sha" class
+    meta_rm "$sha" until
+    meta_rm "$sha" next
+    meta_rm "$sha" content_sha
+    release_lock
+    return 0
+  fi
+
+  if [ "$code" = 304 ]; then
+    prev_sha=$(meta_get "$sha" content_sha)
+    rm -f "$hdr" "$tmp"
+    if [ -n "$prev_sha" ] && [ "$prev_sha" != "$sha" ]; then
+      record_failure "$sha" permanent
+      echo "artifact fetch not-modified (304): content sha=$prev_sha != expected $sha; refusing full re-download (class=permanent)" >&2
+    else
+      record_failure "$sha" transient
+      echo "artifact fetch not-modified (304) without usable cached body; refusing full re-download (class=transient)" >&2
+    fi
+    release_lock
+    return 3
+  fi
+
+  rm -f "$hdr" "$tmp"
+  case $code in
+    408|425|429|500|502|503|504) fail_class=transient ;;
+    *) fail_class=permanent ;;
+  esac
+  record_failure "$sha" "$fail_class"
+  echo "artifact download failed (http $code, class=$fail_class)" >&2
+  release_lock
+  return 3
 }
 ensure_file() {
   name=$1; url=$2; sha=$3; dest=$4; mode=$5
@@ -757,6 +921,12 @@ for f in "$CACHE"/sha256/*; do
   mtime=$(stat -c %Y "$f" 2>/dev/null || echo 0)
   if [ $((now - mtime)) -gt $((TTL_H * 3600)) ]; then
     rm -f "$f"
+    # 同步清掉该 sha 的 HTTP 验证器/退避状态，避免缓存被清后仍拿
+    # If-None-Match 换回 304 却永远没有 body。
+    rm -f "$CACHE/http/$sha".etag "$CACHE/http/$sha".lastmod \
+      "$CACHE/http/$sha".url "$CACHE/http/$sha".content_sha \
+      "$CACHE/http/$sha".fail "$CACHE/http/$sha".class \
+      "$CACHE/http/$sha".until "$CACHE/http/$sha".next
     echo "removed cache $sha"
   else
     echo "kept cache $sha (unreferenced, not expired)"
@@ -764,6 +934,9 @@ for f in "$CACHE"/sha256/*; do
 done
 find "$CACHE" -maxdepth 1 -name '.tmp.*' -type f -mmin +60 -delete 2>/dev/null || true
 find "$CACHE" -maxdepth 1 -name '.unpack.*' -type d -mmin +60 -exec rm -rf {} + 2>/dev/null || true
+find "$CACHE/http" -maxdepth 1 -name '*.hdr.*' -type f -mmin +60 -delete 2>/dev/null || true
+find "$CACHE/http" -maxdepth 1 -name '*.tmp.*' -type f -mmin +60 -delete 2>/dev/null || true
+find "$CACHE/http" -maxdepth 1 -name '*.lock' -type d -mmin +60 -exec rmdir {} + 2>/dev/null || true
 find /tmp/.acp-env -maxdepth 1 -name '*.env' -type f -mmin +60 -delete 2>/dev/null || true
 # Go/npm 的构建缓存也挂在 /tmp（bridge exec 固定 HOME=/tmp），不清理会在
 # 临时 runtime 里越积越大；只删超过 TTL 的普通文件，保留目录结构和活跃构建。
