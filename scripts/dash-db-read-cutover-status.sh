@@ -61,7 +61,7 @@ done
 printf 'state=%s date=%s enable=%s disabled=%s\n' "$state" "${now_date:-invalid}" "$enabled" "$disabled"
 
 evidence_rc=0
-if [ "$evidence" = 1 ] && { [ "$evidence_explicit" = 1 ] || [ -d "$evidence_dir" ]; }; then
+if [ "$evidence" = 1 ] && { [ "$evidence_explicit" = 1 ] || [ -d "$evidence_dir" ] || [ "$require_evidence" = 1 ]; }; then
   here=$(cd "$(dirname "$0")" && pwd)
   args=(--state-dir "$evidence_dir" --cli-state "$state")
   [ -n "$collect_log" ] && args+=(--collect-log "$collect_log")
@@ -72,13 +72,13 @@ if [ "$evidence" = 1 ] && { [ "$evidence_explicit" = 1 ] || [ -d "$evidence_dir"
   echo "evidence_rc=$evidence_rc"
 fi
 
+if [ "$require_enabled" = 1 ] && [ "$state" != enabled ]; then
+  exit 1
+fi
 if [ "$require_evidence" = 1 ]; then
   if [ "$evidence" = 0 ]; then
     echo "EVIDENCE_STATUS=UNKNOWN (--no-evidence conflicts with --require-evidence)" >&2
     exit 2
   fi
   exit "$evidence_rc"
-fi
-if [ "$require_enabled" = 1 ] && [ "$state" != enabled ]; then
-  exit 1
 fi
