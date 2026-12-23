@@ -4131,7 +4131,7 @@ cd "$dir" || { echo probe_rc=3; echo err=cd_failed; exit 0; }
 need_token=1
 while IFS= read -r h; do
   case "$h" in
-    ""|*cred-git-helper*) ;;
+    ""|*cred-git-helper*|*"cred git-helper"*) ;;
     *) need_token=0 ;;
   esac
 done <<EOF
