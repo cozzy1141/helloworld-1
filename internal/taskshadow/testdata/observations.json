@@ -1,0 +1,10 @@
+[
+  {"task_id": "t-match", "state": "running", "attempts": 2, "epoch": 3},
+  {"task_id": "t-only-db", "state": "running", "attempts": 1, "epoch": 1},
+  {"task_id": "t-mismatch", "state": "running", "attempts": 1, "epoch": 1},
+  {"task_id": "t-zero", "state": "queued", "attempts": 0, "epoch": 0},
+  {"task_id": "t-missing-attempts", "state": "running", "attempts": 0, "epoch": 1},
+  {"task_id": "t-missing-epoch", "state": "running", "attempts": 1, "epoch": 1},
+  {"task_id": "t-dup", "state": "running", "attempts": 1, "epoch": 1},
+  {"task_id": "t-dup", "state": "running", "attempts": 1, "epoch": 1}
+]
