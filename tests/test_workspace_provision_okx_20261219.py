@@ -180,7 +180,7 @@ def test_okx_clone_env_keeps_broker_insteadof_and_cred_helper(tmp_path: Path):
         run_env.get(f"GIT_CONFIG_KEY_{idx}"): run_env.get(f"GIT_CONFIG_VALUE_{idx}")
         for idx in range(count)
     }
-    assert entries.get("credential.helper") == "!cred-git-helper"
-    rewrite_key = f"url.{BROKER}/v1/git/git/github/.insteadOf"
-    assert entries.get(rewrite_key) == "https://github.com/"
+    assert entries.get("credential.helper") == "!cred-git-helper --direct"
+    rewrite_key = f"url.{BROKER}/v1/git/git/github/.pushInsteadOf"
+    assert entries.get(rewrite_key) == "git@github.com:"
     assert token == run_env.get("BRIDGE_CRED_TOKEN")

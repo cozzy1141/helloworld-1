@@ -102,7 +102,7 @@ DECLARATION_SPEC_DEFAULT_PATHS = (
     "/home/collin/.config/bridge/cred-lease.json",
 )
 LEASE_SPEC_DEFAULT_PATHS = DECLARATION_SPEC_DEFAULT_PATHS
-CAPABILITY_HELPER = "!cred-git-helper"
+CAPABILITY_HELPER = "!cred-git-helper --direct"
 CAPABILITY_HELPER_PATH = "/usr/local/bin/cred-git-helper"
 CAPABILITY_ENV_FILE = "COLAB_LEASE_GITCRED_CAPABILITY"
 CAPABILITY_RENEW_MARGIN_S = 300.0
@@ -653,8 +653,8 @@ def _prepare_capability_env(
 
     repo 指定时优先读取该仓专属 lane-<repo>.env；否则沿用 generic
     lane.env/进程 env。过期/临期走 renew/bootstrap → 把七值放进 clone 子进程
-    env → 通过 GIT_CONFIG_COUNT 追加 credential.helper=!cred-git-helper 与 broker
-    insteadOf。返回元数据只含键数/动作/状态/来源路径，不含任何凭据值。
+    env → 通过 GIT_CONFIG_COUNT 追加 credential.helper=!cred-git-helper --direct
+    与 broker pushInsteadOf（fetch 直连，不再导流）。返回元数据只含键数/动作/状态/来源路径，不含任何凭据值。
     """
     if repo is not None:
         pairs, meta = _select_repo_capability_pairs(env, repo)
@@ -704,8 +704,14 @@ def _prepare_selected_capability_env(
     ):
         entries.append(
             (
-                "url.%s/v1/git/git/github/.insteadOf" % cred_url,
+                "url.%s/v1/git/git/github/.pushInsteadOf" % cred_url,
                 "https://github.com/",
+            )
+        )
+        entries.append(
+            (
+                "url.%s/v1/git/git/github/.pushInsteadOf" % cred_url,
+                "git@github.com:",
             )
         )
     try:

@@ -277,11 +277,13 @@ for line in open(base + "/executor.env"):
     line = line.strip()
     if line and not line.startswith("#"):
         k, v = line.split("=", 1); env[k] = v
+# cred install/doctor 在 serve 子进程里跑：保持 direct 形态并显式透传。
+env["BRIDGE_CRED_DIRECT_FETCH"] = "1"
 log = open(base + "/serve.log", "ab")
 cmd = [base + "/bridge", "serve",
        "-connect", {self.args.relay!r}, "-name", {self.args.name!r},
        "-roots", "/content,/tmp", "-session=false",
-       "-env-passthrough", "LD_LIBRARY_PATH",
+       "-env-passthrough", "LD_LIBRARY_PATH,BRIDGE_CRED_DIRECT_FETCH",
        "-max-jobs", {str(self.args.max_jobs)!r}, "-timeout", "30m",
        "-max-output", "8388608"]
 p = subprocess.Popen(cmd, cwd="/content", env={{**os.environ, **env}},
