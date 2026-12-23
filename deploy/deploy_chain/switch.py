@@ -16,6 +16,7 @@ has been pulled, smoke-tested and snapshotted.
 
 from __future__ import annotations
 
+import os
 import socket
 import sys
 import time
@@ -249,6 +250,31 @@ def rollback_containers(
             raise ChainError("mcp-relay live override check failed after rollback")
 
 
+def cred_lease_autostart_enabled(getenv=os.environ.get) -> bool:
+    """Escape switch: BRIDGE_CRED_LEASE_AUTOSTART=0 restores opt-in."""
+    raw = str(getenv("BRIDGE_CRED_LEASE_AUTOSTART", "1") or "1").strip().lower()
+    return raw not in {"0", "off", "false", "no"}
+
+
+def autocreate_reason(service: str, *, absent: bool, broker_ready: bool,
+                      cred_lease_autostart: bool) -> str:
+    """Why an absent service must be created even without --include-missing.
+
+    Empty string means the old opt-in behaviour. reconciler-owner is a required
+    default resident service. cred-lease is the renewal watcher for an existing
+    broker: once the broker container is really there, leaving the watcher
+    absent stops the sliding renewal and the lease silently ages out.
+    """
+    if not absent:
+        return ""
+    if service in DEFAULT_CREATE_MISSING:
+        return "required default service absent"
+    if service == "cred-lease" and broker_ready and cred_lease_autostart:
+        return ("cred-broker present but renewal watcher absent; creating "
+                "(escape: BRIDGE_CRED_LEASE_AUTOSTART=0)")
+    return ""
+
+
 def run_switch(args) -> int:
     repo_root = Path(args.repo_root).resolve()
     compose = Path(args.compose)
@@ -364,11 +390,21 @@ def run_switch(args) -> int:
                 checks.add(f"{service}:known", False, "not in SERVICE_CONTAINERS", fatal=False)
                 continue
             snap = (snapshot.get("containers") or {}).get(container) or {}
-            if not snap.get("exists") and not args.include_missing and service not in DEFAULT_CREATE_MISSING:
+            absent = not snap.get("exists")
+            broker_container = SERVICE_CONTAINERS.get("cred-broker")
+            broker_ready = bool(
+                broker_container
+                and ((snapshot.get("containers") or {}).get(broker_container) or {}).get("exists")
+            )
+            auto_reason = autocreate_reason(
+                service, absent=absent, broker_ready=broker_ready,
+                cred_lease_autostart=cred_lease_autostart_enabled(),
+            )
+            if absent and not args.include_missing and not auto_reason:
                 checks.add(f"{service}:skipped", True, "container absent; --include-missing to create", fatal=False)
                 continue
-            if not snap.get("exists") and service in DEFAULT_CREATE_MISSING:
-                checks.add(f"{service}:auto-create", True, "required default service absent; creating", fatal=False)
+            if absent and auto_reason:
+                checks.add(f"{service}:auto-create", True, auto_reason + "; creating", fatal=False)
             run_cmd(base + ["up", "-d", "--no-deps", "--force-recreate", service], env=image_env)
             switched.append(service)
             status = wait_health(docker, container, timeout=args.health_timeout)
