@@ -146,9 +146,12 @@ class SessionGitPruneAcceptance(unittest.TestCase):
         self.dirty_repo_hist = []
         for i in range(10):
             p = self.dirty_repo_dir / ("snapshot-%020d.json" % i)
-            p.write_text(json.dumps(snapshot_doc(
-                "sid-dirty-repo", "t-dirty-repo", self.old + i,
-                dirty=(i == 0))))
+            doc = snapshot_doc("sid-dirty-repo", "t-dirty-repo",
+                               self.old + i)
+            if i == 0:
+                # Doc-level dirty stays false: exercise the repo row check.
+                doc["repos"][0]["dirty"] = True
+            p.write_text(json.dumps(doc))
             age_path(p, 10)
             self.dirty_repo_hist.append(p)
 
