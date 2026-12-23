@@ -186,7 +186,10 @@ python3 deploy/deploy-chain.py switch --candidate <beta-sha> --execute --yes \
 
 容器不存在时默认跳过，但默认常驻必启服务 `reconciler-owner` 例外：即使不带
 `--include-missing` 也会自动创建并健康检查（防止旧 10 容器部署继续静默跳过
-owner）。其余缺失服务（例如首次启用 broker profile）仍需 `--include-missing`。
+owner）。`cred-lease` 在 `cred-broker` 容器已存在时同样自动创建：没有 watcher
+就不会滑动续期，租约会在无人察觉时老化。逃生开关
+`BRIDGE_CRED_LEASE_AUTOSTART=0`（或 `off/false/no`）恢复旧的 opt-in 行为。
+其余缺失服务（例如首次启用 broker profile）仍需 `--include-missing`。
 
 ### 6. 部署后回测清单
 

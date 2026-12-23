@@ -18,36 +18,53 @@ type fakeDirectExchange struct {
 	t         *testing.T
 	srv       *httptest.Server
 	gotAuth   []string
+	gotSelf   []string
 	gotBodies []map[string]any
 	status    int
 	token     string
 	redirect  string
+	selfRepo  string
+	selfKind  string
+	selfStat  int
 }
 
 func newFakeDirectExchange(t *testing.T) *fakeDirectExchange {
-	f := &fakeDirectExchange{t: t, status: http.StatusOK, token: "ghs_fixture_direct_token_123456789"}
+	f := &fakeDirectExchange{
+		t: t, status: http.StatusOK, token: "ghs_fixture_direct_token_123456789",
+		selfRepo: "stickland1101/bridge.git", selfKind: "git",
+	}
 	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-		var decoded map[string]any
-		_ = json.Unmarshal(body, &decoded)
-		if f.redirect != "" {
-			http.Redirect(w, r, f.redirect, http.StatusTemporaryRedirect)
-			return
-		}
-		if r.URL.Path != "/v1/cred"+"/v1/capability/direct-fetch" {
-			f.t.Errorf("exchange path = %q", r.URL.Path)
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/cred/v1/capability/self":
+			f.gotSelf = append(f.gotSelf, r.Header.Get("Authorization"))
+			if f.selfStat != 0 && f.selfStat != http.StatusOK {
+				w.WriteHeader(f.selfStat)
+				_, _ = w.Write([]byte(`{"code":"denied"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"kind": f.selfKind, "repo": f.selfRepo, "status": "active"})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/cred/v1/capability/direct-fetch":
+			body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+			var decoded map[string]any
+			_ = json.Unmarshal(body, &decoded)
+			if f.redirect != "" {
+				http.Redirect(w, r, f.redirect, http.StatusTemporaryRedirect)
+				return
+			}
+			f.gotAuth = append(f.gotAuth, r.Header.Get("Authorization"))
+			f.gotBodies = append(f.gotBodies, decoded)
+			if f.status != http.StatusOK {
+				w.WriteHeader(f.status)
+				_, _ = w.Write([]byte(`{"code":"denied"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"username": "x-access-token", "token": f.token})
+		default:
+			f.t.Errorf("unexpected broker request %s %q", r.Method, r.URL.Path)
 			http.NotFound(w, r)
-			return
 		}
-		f.gotAuth = append(f.gotAuth, r.Header.Get("Authorization"))
-		f.gotBodies = append(f.gotBodies, decoded)
-		if f.status != http.StatusOK {
-			w.WriteHeader(f.status)
-			_, _ = w.Write([]byte(`{"code":"denied"}`))
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"username": "x-access-token", "token": f.token})
 	}))
 	t.Cleanup(f.srv.Close)
 	return f
@@ -192,6 +209,77 @@ func TestDirectFetchHelperFlagOffAndPushPathUnchanged(t *testing.T) {
 	}
 }
 
+// The helper must validate the capability's actual repo binding before it
+// exchanges anything: a capability for another repository (the okx/bridge
+// confusion that produced a 403), a wildcard binding, a non-git kind, or an
+// unavailable self endpoint all fail closed with no output.
+func TestDirectFetchHelperBindingValidationFailClosed(t *testing.T) {
+	cases := []struct {
+		name string
+		set  func(*fakeDirectExchange)
+	}{
+		{"other repo", func(f *fakeDirectExchange) { f.selfRepo = "stickland1101/okx.git" }},
+		{"wildcard repo", func(f *fakeDirectExchange) { f.selfRepo = "stickland1101/*" }},
+		{"extra path", func(f *fakeDirectExchange) { f.selfRepo = "stickland1101/bridge/extra" }},
+		{"non-git kind", func(f *fakeDirectExchange) { f.selfKind = "ai" }},
+		{"self unavailable", func(f *fakeDirectExchange) { f.selfStat = http.StatusUnauthorized }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ex := newFakeDirectExchange(t)
+			tc.set(ex)
+			env := map[string]string{EnvCredToken: fakeCBT, EnvCredURL: ex.srv.URL + "/v1/cred"}
+			code, out := runHelperCode(t, []string{"--direct", "get"}, env,
+				"protocol=https\nhost=github.com\npath=stickland1101/bridge.git\n\n")
+			if code != 1 || out != "" {
+				t.Fatalf("binding denial = %d %q, want 1 empty", code, out)
+			}
+			if len(ex.gotAuth) != 0 {
+				t.Fatalf("binding denial still exchanged: %v", ex.gotAuth)
+			}
+		})
+	}
+}
+
+// In direct mode a github.com request never falls back to a static PAT or an
+// SSH-style credential: every failure is exit 1 with no output, and a
+// non-GitHub lookalike host gets silence rather than a token.
+func TestDirectFetchHelperNeverFallsBackToPAT(t *testing.T) {
+	ex := newFakeDirectExchange(t)
+	env := map[string]string{
+		EnvDirectFetch: "1",
+		EnvCredToken:   "ghp_fixture_static_pat_123456789",
+		EnvCredURL:     ex.srv.URL + "/v1/cred",
+	}
+	code, out := runHelperCode(t, []string{"get"}, env,
+		"protocol=https\nhost=github.com\npath=stickland1101/bridge.git\n\n")
+	if code != 1 || out != "" {
+		t.Fatalf("PAT fallback = %d %q, want 1 empty", code, out)
+	}
+	if len(ex.gotAuth) != 0 || len(ex.gotSelf) != 0 {
+		t.Fatalf("non-capability token reached broker: self=%v exchange=%v", ex.gotSelf, ex.gotAuth)
+	}
+
+	// A github.com subdomain must not slip past the direct branch into the
+	// legacy host-gated PAT path.
+	env = map[string]string{
+		EnvDirectFetch: "1",
+		EnvCredToken:   "ghp_fixture_static_pat_123456789",
+	}
+	code, out = runHelperCode(t, []string{"get"}, env,
+		"protocol=https\nhost=www.github.com\npath=stickland1101/bridge.git\n\n")
+	if code != 1 || out != "" {
+		t.Fatalf("subdomain fallback = %d %q, want 1 empty", code, out)
+	}
+
+	// In direct mode a non-GitHub, non-broker host gets no static token.
+	code, out = runHelperCode(t, []string{"get"}, env,
+		"protocol=https\nhost=github.com.evil.example\npath=stickland1101/bridge.git\n\n")
+	if out != "" {
+		t.Fatalf("direct mode leaked a static token to a lookalike host: %d %q", code, out)
+	}
+}
+
 func TestInstallDirectFetchRewriteSeparatesFetchAndPush(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not available")
@@ -215,8 +303,10 @@ func TestInstallDirectFetchRewriteSeparatesFetchAndPush(t *testing.T) {
 		}
 		return strings.Fields(strings.TrimSpace(string(out)))
 	}
-	if vals := getAll("url." + prefix + ".insteadOf"); len(vals) != 0 {
-		t.Fatalf("github insteadOf still present in direct mode: %v", vals)
+	// Only the HTTPS fetch rewrite is removed; the SSH rewrite stays as the
+	// escape hatch and must not be over-deleted.
+	if vals := getAll("url." + prefix + ".insteadOf"); len(vals) != 1 || vals[0] != "git@github.com:" {
+		t.Fatalf("direct mode insteadOf = %v, want only the SSH escape", vals)
 	}
 	vals := getAll("url." + prefix + ".pushInsteadOf")
 	if len(vals) != 2 || vals[0] != "https://github.com/" || vals[1] != "git@github.com:" {

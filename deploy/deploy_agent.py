@@ -36,6 +36,8 @@ import sqlite3
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -691,6 +693,37 @@ def disk_free_mb(path: Path):
         return None
 
 
+def cred_broker_self(url, token, timeout: float = 5.0):
+    """Read the broker's own capability view (MAX truth) without echoing secrets.
+
+    Returns ``(payload, error)``.  ``error`` is a status/type label only: the
+    URL (which may carry userinfo) and the token are never put in it.  Callers
+    must extract only timestamp/counter fields from ``payload``.
+    """
+    url = str(url or "").strip()
+    token = str(token or "").strip()
+    if not url or not token:
+        return None, "not-configured"
+    try:
+        req = urllib.request.Request(
+            url.rstrip("/") + "/v1/capability/self",
+            headers={"Authorization": "Bearer " + token, "Accept": "application/json"},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - configured broker
+            body = resp.read(1 << 20)
+        data = json.loads(body.decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return None, f"http-{exc.code}"
+    except (urllib.error.URLError, OSError) as exc:
+        return None, type(getattr(exc, "reason", exc)).__name__
+    except (ValueError, UnicodeDecodeError):
+        return None, "bad-json"
+    if not isinstance(data, dict):
+        return None, "bad-json"
+    return data, ""
+
+
 def check_gates(args, state_dir: Path, control_env: dict, conn, state, persist=True):
     reasons = []
     details = {}
@@ -721,10 +754,39 @@ def check_gates(args, state_dir: Path, control_env: dict, conn, state, persist=T
             cred_env.update(load_env_file(Path("/home/collin/.config/bridge/relay.env")))
         except Exception:
             pass
-    expires = parse_report_expiry(cred_env.get("BRIDGE_CRED_EXPIRES"))
-    max_expires = parse_report_expiry(cred_env.get("BRIDGE_CRED_MAX_EXPIRES"))
+    env_expires = parse_report_expiry(cred_env.get("BRIDGE_CRED_EXPIRES"))
+    env_max = parse_report_expiry(cred_env.get("BRIDGE_CRED_MAX_EXPIRES"))
+    source_mode = str(getattr(args, "cred_window_source", "auto") or "auto").strip().lower()
+    if source_mode not in ("auto", "env", "broker"):
+        source_mode = "auto"
+    broker = None
+    broker_err = ""
+    if source_mode in ("auto", "broker"):
+        broker, broker_err = cred_broker_self(
+            cred_env.get("BRIDGE_CRED_URL"), cred_env.get("BRIDGE_CRED_TOKEN"),
+            timeout=float(getattr(args, "cred_broker_timeout", 5.0) or 5.0),
+        )
+    if broker is not None:
+        # The live capability wins over any env snapshot: a snapshot can be
+        # older than the lease and must not decide a P0 window by itself.
+        expires = parse_report_expiry(broker.get("expires_at"))
+        max_expires = parse_report_expiry(broker.get("max_expires_at"))
+        source = "broker"
+    elif source_mode == "broker":
+        expires = max_expires = None
+        source = "broker-unavailable"
+    else:
+        expires, max_expires = env_expires, env_max
+        source = "env" if source_mode == "env" else "env-fallback"
     now = now_epoch()
     cred = {"observed_at": utcnow(), "expires": expires, "max_expires": max_expires,
+            "source": source, "env": {"expires": env_expires, "max_expires": env_max},
+            "broker": None if broker is None else {
+                "expires": parse_report_expiry(broker.get("expires_at")),
+                "max_expires": parse_report_expiry(broker.get("max_expires_at")),
+                "renew_count": broker.get("renew_count"),
+            },
+            "broker_error": broker_err,
             "min_expires_min": args.min_cred_expires_min, "min_max_remaining_min": args.min_cred_max_remaining_min}
     if expires is not None:
         cred["expires_remaining_sec"] = int(expires - now)
@@ -2321,6 +2383,8 @@ DEFAULTS = {
     "min_mem_mb": 512,
     "min_cred_max_remaining_min": 30,
     "min_cred_expires_min": 15,
+    "cred_window_source": os.environ.get("BRIDGE_CRED_WINDOW_SOURCE", "auto"),
+    "cred_broker_timeout": 5.0,
     "pull_retries": 26,
     "pull_interval": 60,
     "grace_seconds": 15,
@@ -2357,6 +2421,8 @@ def add_common(p):
     opt("--acp-cache-root")
     opt("--acp-backup-root")
     opt("--cred-env-file")
+    opt("--cred-window-source", choices=("auto", "env", "broker"))
+    opt("--cred-broker-timeout", type=float)
     opt("--df-path")
     opt("--min-free-mb", type=float)
     opt("--min-mem-mb", type=float)

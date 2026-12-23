@@ -56,6 +56,8 @@ CRON_FILE=""
 SYSTEMD_DIR=""
 LOG=/home/collin/.local/state/bridge/disk-retention.log
 LOG_USER=${LOG_USER:-collin}
+CRON_STYLE=auto
+CRON_STYLE_EFFECTIVE=sysv
 ACTION=""
 DRY_RUN=0
 SMOKE=1
@@ -92,6 +94,8 @@ while [ $# -gt 0 ]; do
     --max-heartbeat-age-minutes=*) MAX_HEARTBEAT_AGE_MIN=${1#*=} ;;
     --cron-dir) CRON_DIR=${2:?--cron-dir 需要目录}; shift ;;
     --cron-dir=*) CRON_DIR=${1#*=} ;;
+    --cron-style) CRON_STYLE=${2:?--cron-style 需要 auto|sysv|busybox}; shift ;;
+    --cron-style=*) CRON_STYLE=${1#*=} ;;
     --cron-file|--crontab-file) CRON_FILE=${2:?--cron-file 需要文件}; shift ;;
     --cron-file=*|--crontab-file=*) CRON_FILE=${1#*=} ;;
     --systemd-dir) SYSTEMD_DIR=${2:?--systemd-dir 需要目录}; shift ;;
@@ -144,12 +148,12 @@ require_apply_ack() {
 }
 
 render_cron() {
-  local mode=$1 ack=$2
-  python3 - "$SRC" "$mode" "$ack" <<'PY'
+  local mode=$1 ack=$2 style=${3:-$CRON_STYLE_EFFECTIVE}
+  python3 - "$SRC" "$mode" "$ack" "$style" <<'PY'
 import re
 import sys
 
-src, mode, ack = sys.argv[1:4]
+src, mode, ack, style = sys.argv[1:5]
 lines = open(src, encoding="utf-8").read().splitlines()
 
 
@@ -218,6 +222,15 @@ elif mode == "apply":
     if "--apply-ack" not in line:
         line = line.replace("--apply", "--apply --apply-ack " + ack, 1)
     lines[target] = line
+if style == "busybox":
+    # busybox crontab (/etc/crontabs/<user>) has no user column and does not
+    # need SysV /etc/cron.d env assignment lines. Keep comments for rollback.
+    fields = line.split(None, 6)
+    if len(fields) == 7:
+        line = " ".join(fields[:5] + fields[6:])
+        lines[target] = line
+    lines = [value for value in lines
+             if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", value)]
 sys.stdout.write("\n".join(lines) + "\n")
 PY
 }
@@ -282,17 +295,45 @@ PY
   echo "heartbeat fresh: $hb age=${age}s"
 }
 
-if [ -n "$CRON_FILE" ]; then
-  TARGET=$CRON_FILE
-else
-  TARGET="$CRON_DIR/$NAME"
-fi
+resolve_cron_target() {
+  local style=$CRON_STYLE
+  if [ -n "$CRON_FILE" ]; then
+    TARGET=$CRON_FILE
+    if [ "$style" = auto ]; then
+      case "$TARGET" in
+        */crontabs/*|*/crontab) style=busybox ;;
+        *) style=sysv ;;
+      esac
+    fi
+  else
+    # Alpine/busybox control-plane containers have no /etc/cron.d; busybox
+    # crond reads /etc/crontabs/<user>. Auto-detect instead of installing a
+    # file no scheduler consumes.
+    if [ "$CRON_DIR" = /etc/cron.d ] && [ ! -d /etc/cron.d ] && [ -d /etc/crontabs ]; then
+      CRON_DIR=/etc/crontabs
+    fi
+    if [ "$(basename "$CRON_DIR")" = crontabs ]; then
+      TARGET="$CRON_DIR/$LOG_USER"
+      [ "$style" = auto ] && style=busybox
+    else
+      TARGET="$CRON_DIR/$NAME"
+      [ "$style" = auto ] && style=sysv
+    fi
+  fi
+  case "$style" in
+    sysv|busybox) CRON_STYLE_EFFECTIVE=$style ;;
+    *) echo "--cron-style 只能是 auto|sysv|busybox（实际 $style）" >&2; exit 2 ;;
+  esac
+}
+
+resolve_cron_target
 
 need_root_for_default_target() {
   if [ "$DRY_RUN" = 1 ]; then
     return 0
   fi
-  if [ -z "$CRON_FILE" ] && [ "$CRON_DIR" = /etc/cron.d ] && [ "$(id -u)" != 0 ]; then
+  if [ -z "$CRON_FILE" ] && case "$CRON_DIR" in /etc/*) true ;; *) false ;; esac \
+      && [ "$(id -u)" != 0 ]; then
     echo "写入 $TARGET 需要 root；或用 --cron-dir/--cron-file 指向可写目标。" >&2
     exit 1
   fi
@@ -374,7 +415,9 @@ if ((ret.get("session_backups") or {}).get("max_count") != 3
     sys.exit(1)
 shadow = s.get("shadow") or {}
 if not shadow.get("exit_date") or not shadow.get("owner") \
-        or not shadow.get("cutover_condition"):
+        or not shadow.get("cutover_condition") \
+        or shadow.get("verify_within_hours") != 24 \
+        or shadow.get("halt_rollback_within_hours") != 24:
     print("dry-run smoke: shadow exit metadata missing %r" % (shadow,),
           file=sys.stderr)
     sys.exit(1)
@@ -693,7 +736,7 @@ case "$ACTION" in
     if [ "$mode" = apply ]; then
       require_apply_ack
     fi
-    expected=$(render_cron "$mode" "${APPLY_ACK:-$(policy_ack)}") || exit 1
+    expected=$(render_cron "$mode" "${APPLY_ACK:-$(policy_ack)}" "$CRON_STYLE_EFFECTIVE") || exit 1
     if [ "$DRY_RUN" = 1 ]; then
       if [ -f "$TARGET" ]; then
         if [ "$(cat "$TARGET")" = "$expected" ]; then
@@ -719,7 +762,14 @@ case "$ACTION" in
     tmp=$(mktemp "$target_dir/.${NAME}.XXXXXX")
     trap 'rm -f "$tmp"' EXIT
     printf '%s\n' "$expected" >"$tmp"
-    chmod 0644 "$tmp"
+    if [ "$CRON_STYLE_EFFECTIVE" = busybox ]; then
+      chmod 0600 "$tmp"
+      if [ "$(id -u)" = 0 ] && id "$LOG_USER" >/dev/null 2>&1; then
+        chown "$LOG_USER": "$tmp" 2>/dev/null || true
+      fi
+    else
+      chmod 0644 "$tmp"
+    fi
     if [ -f "$TARGET" ] && cmp -s "$tmp" "$TARGET"; then
       rm -f "$tmp"
       trap - EXIT
@@ -792,7 +842,7 @@ case "$ACTION" in
         exit 1
       fi
     fi
-    expected=$(render_cron "$mode" "${APPLY_ACK:-$(policy_ack)}") || exit 1
+    expected=$(render_cron "$mode" "${APPLY_ACK:-$(policy_ack)}" "$CRON_STYLE_EFFECTIVE") || exit 1
     if [ "$(cat "$TARGET")" != "$expected" ]; then
       echo "drift: $TARGET 与期望内容不一致（重跑 --enable 覆盖）" >&2
       exit 1
@@ -816,7 +866,7 @@ case "$ACTION" in
       line=$(command_line "$TARGET")
       mode=dry-run
       case "$line" in *--apply*) mode=apply ;; esac
-      expected=$(render_cron "$mode" "$(printf '%s\n' "$line" | sed -n 's/.*--apply-ack[ =]\([^ ]*\).*/\1/p')") || expected=""
+      expected=$(render_cron "$mode" "$(printf '%s\n' "$line" | sed -n 's/.*--apply-ack[ =]\([^ ]*\).*/\1/p')" "$CRON_STYLE_EFFECTIVE") || expected=""
       if [ -n "$expected" ] && [ "$(cat "$TARGET")" = "$expected" ]; then
         if [ "$mode" = apply ]; then
           echo "installed: $TARGET（apply 模式）"

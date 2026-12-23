@@ -5,6 +5,8 @@ Run: python3 deploy/test_disk_retention_cron_install.py
 """
 import hashlib
 import json
+import os
+import shlex
 import subprocess
 import tempfile
 import time
@@ -108,6 +110,66 @@ class DiskRetentionCronInstallTest(unittest.TestCase):
             self.assertFalse(target.exists())
             self.assertTrue(unrelated.exists())
             self.assertTrue(log.exists())
+
+    def test_busybox_crontab_target_omits_user_column_and_cold_starts(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cron_dir = root / "etc/crontabs"
+            log = root / "state/disk-retention.log"
+            proc = self.run_installer(
+                "--enable", "--cron-dir", cron_dir, "--cron-style", "busybox",
+                "--log", log)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            target = cron_dir / "collin"
+            self.assertTrue(target.exists())
+            text = target.read_text(encoding="utf-8")
+            # busybox crond crontab has no SysV env lines and no user column.
+            self.assertNotIn("SHELL=", text)
+            lines = schedule_lines(target)
+            self.assertEqual(len(lines), 1, lines)
+            fields = lines[0].split()
+            self.assertEqual(fields[5], "/usr/bin/python3", lines[0])
+            self.assertNotIn(" collin ", lines[0])
+
+            proc = self.run_installer(
+                "--check", "--cron-dir", cron_dir, "--cron-style", "busybox",
+                "--log", log, "--no-smoke")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            # Cold start the installed busybox line (5 schedule fields, no
+            # user) against an isolated HOME/state tree.
+            home = root / "home"
+            home.mkdir()
+            argv = shlex.split(lines[0].split(">>", 1)[0])[5:]
+            argv = [a.replace("/home/collin/bridge", str(ROOT))
+                     .replace("/home/collin", str(home)) for a in argv]
+            inbox = root / "lane-inbox"
+            args = argv + [
+                "--root", str(root / "missing-tree"),
+                "--index", str(root / "index.jsonl"),
+                "--lock", str(root / "lock"),
+                "--state", str(root / "state.json"),
+                "--disk-free-bytes", "0",
+                "--lane-inbox-root", str(inbox),
+            ]
+            env = dict(os.environ)
+            env.update({"HOME": str(home), "TMPDIR": str(root)})
+            env.pop("BRIDGE_DISK_RETENTION_DISABLED", None)
+            run = subprocess.run(args, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True, env=env,
+                                 check=False)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            events = []
+            for line in run.stdout.splitlines():
+                try:
+                    events.append(json.loads(line))
+                except json.JSONDecodeError:
+                    pass
+            summaries = [e for e in events if e.get("event") == "summary"]
+            self.assertTrue(summaries, run.stdout + run.stderr)
+            self.assertEqual(summaries[-1].get("mode"), "dry-run")
+            self.assertEqual(summaries[-1].get("tier"), "critical")
+            self.assertTrue(summaries[-1].get("alert_written"))
 
     def test_enable_overwrites_stale_duplicate_or_apply_lines(self):
         with tempfile.TemporaryDirectory() as td:
