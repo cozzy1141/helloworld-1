@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/stickland1101/bridge/internal/credbroker"
+	"github.com/stickland1101/bridge/internal/credtools"
 )
 
 // newFakeWatchSocket starts a minimal lease admin plane on a real 0600 unix
@@ -136,6 +137,53 @@ func TestRunWatchRenewRewritesEnvAndRotatedToken(t *testing.T) {
 	}
 	if fi, err := os.Stat(tokenPath); err != nil || fi.Mode().Perm() != 0o600 {
 		t.Fatalf("token file mode = %v err=%v, want 0600", fi.Mode(), err)
+	}
+
+	cancel()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("watch exit = %d stderr=%s", code, errb.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("watch did not stop after cancel")
+	}
+}
+
+// TestRunWatchRenewKeepsDirectFetchPassthrough pins the renewal writeback: the
+// watcher rewrites lane.env from the session snapshot, so a passthrough switch
+// that only survived the first write would vanish on the first renew and send
+// fetch back through the broker packfile relay.
+func TestRunWatchRenewKeepsDirectFetchPassthrough(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	initialExp := now.Add(2 * time.Minute)
+	renewedExp := now.Add(2 * time.Hour)
+	maxExp := now.Add(4 * time.Hour)
+	socket := newFakeWatchSocket(t, initialExp, renewedExp, maxExp, "")
+
+	dir := t.TempDir()
+	spec := writeDecl(t, dir)
+	envPath := filepath.Join(dir, "lane.env")
+	env := map[string]string{
+		credbroker.EnvLeaseBootstrap: "on",
+		"BRIDGE_CRED_ADMIN_SOCKET":   socket,
+		credtools.EnvDirectFetch:     "on",
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var out, errb bytes.Buffer
+	done := make(chan int, 1)
+	go func() {
+		done <- run(ctx, []string{
+			"watch", "-spec", spec, "-broker-url", "http://127.0.0.1:18996",
+			"-env-out", envPath,
+		}, envFunc(env), &out, &errb)
+	}()
+
+	wantExp := "BRIDGE_CRED_EXPIRES=" + renewedExp.Format(time.RFC3339)
+	text := waitForEnvLine(t, envPath, wantExp, cancel, done, &errb)
+	if !strings.Contains(text, credtools.EnvDirectFetch+"=1\n") {
+		t.Fatalf("renewed lane env lost the %s passthrough", credtools.EnvDirectFetch)
 	}
 
 	cancel()

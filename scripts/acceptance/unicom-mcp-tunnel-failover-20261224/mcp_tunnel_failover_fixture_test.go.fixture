@@ -1,0 +1,207 @@
+package main
+
+// UNICOM-MCP-FAILOVER fail-first acceptance fixture (2026-12-24).
+//
+// Production shape (desensitized): the resident unicom-win executor is
+// selected even though its codeg-mcp wrapper is known-bad (primary and
+// fallback install both exit=1). The old MCP tunnel branch called
+// handleStepError with adapterStep=true, so the last candidate ended in
+// outcome=fatal error_code=mcp_tunnel_failed: no short breaker was recorded,
+// no other candidate was reselected, and the lane settled as cancelled with
+// no external. These tests drive the real runTargets decision path against
+// real fake-lease HTTP servers; only the wrapper install/verify exec is
+// synthesized by a proxy (never writing /usr/local/bin in the test host).
+//
+// Before the fix:
+//   - single candidate test is RED (fatal mcp_tunnel, breaker not open);
+//   - dual candidate test is RED (first backend never enters the breaker).
+// After the fix both are GREEN, and the explicit no-silent-degrade contract
+// remains: the tunnel failure is never swallowed and no session starts
+// without lane_notify.
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stickland1101/bridge/internal/preflight"
+)
+
+// mcpTunnelExecProxy fronts a fake lease and synthesizes the wrapper
+// install/verify exec result. fail=true reproduces "primary and fallback
+// wrapper install both exit=1"; fail=false lets the healthy candidate install.
+// All other requests (secret fs/put, chmod, sessions) go to the real server.
+func mcpTunnelExecProxy(t *testing.T, upstream string, fail bool) *httptest.Server {
+	t.Helper()
+	u, err := url.Parse(upstream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rp := httputil.NewSingleHostReverseProxy(u)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/exec" {
+			raw, _ := io.ReadAll(r.Body)
+			body := string(raw)
+			if strings.Contains(body, "base64 -d >") || strings.Contains(body, "test -x") {
+				w.Header().Set("Content-Type", "application/x-ndjson")
+				w.WriteHeader(http.StatusOK)
+				code := 0
+				if fail {
+					code = 1
+				}
+				fmt.Fprintf(w, "{\"t\":\"exit\",\"code\":%d}\n", code)
+				return
+			}
+			r.Body = io.NopCloser(strings.NewReader(body))
+			r.ContentLength = int64(len(body))
+		}
+		rp.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func newMCPFailoverRunner(t *testing.T, trace, root, remote, adapter string) (*acpRunner, *logRecorder, string, *io.PipeWriter, *streamSink) {
+	t.Helper()
+	r, lg, tasksPath, inW, out := newOARunner(t, trace, root, remote, adapter, filepath.Join(root, "no-manifest.json"), false)
+	r.f.mcpTunnel = true
+	r.f.mcpURL = "wss://example.test/v1/mcp"
+	r.f.mcpSecret = writeTunnelSecret(t)
+	r.f.mcpWrapper = "/usr/local/bin/codeg-mcp"
+	return r, lg, tasksPath, inW, out
+}
+
+// Single candidate: wrapper install exit=1 must open the short spawn breaker
+// with code=mcp_tunnel_failed and back off/requeue. It must not terminate the
+// decision log with outcome=fatal error_code=mcp_tunnel_failed.
+func TestAcceptanceMCPTunnelSingleCandidateNonFatalBackoff(t *testing.T) {
+	isolateOASpawnTest(t)
+	root := t.TempDir()
+	remote := filepath.Join(root, "remote")
+	readyCheckout(t, remote)
+	adapter := filepath.Join(root, "bin", "mcp-adapter.sh")
+	lease := newFakeLease(t, "mcp-single", root)
+	proxy := mcpTunnelExecProxy(t, lease.ts.URL, true)
+	target := lease.target
+	target.Backend.URL = proxy.URL
+
+	r, lg, tasksPath, inW, _ := newMCPFailoverRunner(t, "t-mcp-single", root, remote, adapter)
+	defer inW.Close()
+	r.f.waitMax = 350 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	code, fatal := waitRunTargets(t, r, []preflight.Target{target}, ctx, 6*time.Second)
+	if code == 0 {
+		t.Fatalf("wrapper install exit=1 single candidate must fail after queue budget, got code=0 fatal=%q", fatal)
+	}
+	decisions := readDecisionLogForBudgetTest(t, tasksPath)
+	if strings.Contains(decisions, "outcome=fatal error_code=mcp_tunnel_failed") {
+		t.Fatalf("MCP tunnel path failure must not be fatal on a single candidate:\n%s", decisions)
+	}
+	line := decisionLineWith(t, decisions, "stage=spawn", "outcome=queue", "error_code=mcp_tunnel_failed", "backend=mcp-single", "reason=mcp_tunnel_backoff")
+	if !strings.Contains(line, "failures=") || !strings.Contains(line, "wait=") {
+		t.Fatalf("MCP tunnel queue decision missing failures/wait: %s", line)
+	}
+	decisionLineWith(t, decisions, "outcome=fail", "error_code=dispatch_queue_exhausted")
+	entry, open := spawnBreakerOpen("mcp-single", time.Now())
+	if !open || entry.Code != "mcp_tunnel_failed" || entry.Failures < 2 {
+		t.Fatalf("MCP tunnel breaker want open code=mcp_tunnel_failed failures>=2, got open=%v entry=%+v", open, entry)
+	}
+	logs := logText(lg)
+	for _, want := range []string{"SPAWN-BREAKER-OPEN", "code=mcp_tunnel_failed"} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("missing log %q:\n%s", want, logs)
+		}
+	}
+	if strings.Contains(logs, "cancelled") {
+		t.Fatalf("unexpected cancelled in MCP tunnel backoff flow:\n%s", logs)
+	}
+}
+
+// Dual candidate: the bad wrapper backend is short-circuited and the lane
+// lands on the healthy candidate. The decision log must carry the failover
+// chain (backend, error_code, next) and the first backend must stay in the
+// breaker so later dispatches skip it.
+func TestAcceptanceMCPTunnelDualCandidateFailsOverAndBreakersFirst(t *testing.T) {
+	isolateOASpawnTest(t)
+	root := t.TempDir()
+	remote := filepath.Join(root, "remote")
+	readyCheckout(t, remote)
+	adapter := writeSmokeAdapter(t, root, "sid-mcp-dual")
+	first := newFakeLease(t, "mcp-first", root)
+	second := newFakeLease(t, "mcp-second", root)
+	firstProxy := mcpTunnelExecProxy(t, first.ts.URL, true)
+	secondProxy := mcpTunnelExecProxy(t, second.ts.URL, false)
+	firstTarget := first.target
+	firstTarget.Backend.URL = firstProxy.URL
+	secondTarget := second.target
+	secondTarget.Backend.URL = secondProxy.URL
+
+	r, lg, tasksPath, inW, out := newMCPFailoverRunner(t, "t-mcp-dual", root, remote, adapter)
+	defer inW.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	r.ctx = ctx
+	done := make(chan struct{})
+	var code int
+	var fatal string
+	go func() {
+		defer close(done)
+		code, fatal = r.runTargets([]preflight.Target{firstTarget, secondTarget}, "")
+	}()
+	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`+"\n")
+	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"`+remote+`","mcpServers":[]}}`+"\n")
+	deadline := time.Now().Add(8 * time.Second)
+	for !strings.Contains(out.String(), `"sessionId":"sid-mcp-dual"`) {
+		if time.Now().After(deadline) {
+			_ = inW.Close()
+			t.Fatalf("healthy candidate never started session; logs=%s decisions=%s", logText(lg), readDecisionLogForBudgetTest(t, tasksPath))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	_ = inW.Close()
+	select {
+	case <-done:
+	case <-time.After(8 * time.Second):
+		t.Fatalf("runTargets did not finish after fallback session")
+	}
+	if code != 0 {
+		t.Fatalf("dual candidate failover should succeed, code=%d fatal=%q logs=%s", code, fatal, logText(lg))
+	}
+	decisions := readDecisionLogForBudgetTest(t, tasksPath)
+	line := decisionLineWith(t, decisions, "outcome=next", "error_code=mcp_tunnel_failed", "backend=mcp-first", "reason=mcp_tunnel_failover")
+	if !strings.Contains(line, "next=mcp-second") {
+		t.Fatalf("MCP failover decision missing next=mcp-second: %s", line)
+	}
+	if strings.Contains(decisions, "outcome=fatal") {
+		t.Fatalf("unexpected fatal decision in dual candidate failover:\n%s", decisions)
+	}
+	entry, open := spawnBreakerOpen("mcp-first", time.Now())
+	if !open || entry.Code != "mcp_tunnel_failed" {
+		t.Fatalf("first backend must stay in MCP tunnel breaker, got open=%v entry=%+v", open, entry)
+	}
+	if _, open := spawnBreakerOpen("mcp-second", time.Now()); open {
+		t.Fatalf("second candidate must not be in spawn breaker")
+	}
+	// Selection filter: a later dispatch must skip the broken-wrapper backend
+	// but keep the healthy one (half-open after TTL expiry is covered by the
+	// existing spawn breaker expiry test).
+	kept, skipped := filterDeterministicSpawnBreakerTargets([]preflight.Target{firstTarget, secondTarget}, time.Now())
+	if len(kept) != 1 || kept[0].Backend.Name != "mcp-second" || len(skipped) != 1 || !strings.Contains(skipped[0], "backend=mcp-first") {
+		t.Fatalf("selection must skip broken-wrapper backend: kept=%v skipped=%v", kept, skipped)
+	}
+	logs := logText(lg)
+	for _, want := range []string{"SPAWN-BREAKER-OPEN", "code=mcp_tunnel_failed", "backend=mcp-second"} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("missing log %q in dual failover:\n%s", want, logs)
+		}
+	}
+}

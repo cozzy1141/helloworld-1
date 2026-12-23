@@ -190,6 +190,27 @@ The command is inert unless BRIDGE_CRED_LEASE_BOOTSTRAP=on.
 `)
 }
 
+// leasePassthroughEnv carries lane-mode switches decided on the lease host
+// into the lane env file. acp-remote reads these from the sourced file, so a
+// Kaggle/Colab bootstrap that drops the direct-fetch flag silently sends
+// GitHub fetch back through the broker packfile relay. An explicit off is kept
+// (rollback must be able to override a process-level default), and any other
+// value is refused because the file is sourced by a shell.
+func leasePassthroughEnv(getenv func(string) string) ([]string, error) {
+	raw := strings.TrimSpace(getenv(EnvDirectFetch))
+	if raw == "" {
+		return nil, nil
+	}
+	switch strings.ToLower(raw) {
+	case "1", "true", "yes", "on":
+		return []string{EnvDirectFetch + "=1"}, nil
+	case "0", "false", "no", "off":
+		return []string{EnvDirectFetch + "=0"}, nil
+	default:
+		return nil, fmt.Errorf("%s wants on/off (got %q)", EnvDirectFetch, raw)
+	}
+}
+
 // cmdBootstrap issues the lease capability and writes the lane env file. In
 // watch mode it then keeps the capability alive and revokes it on exit.
 func cmdBootstrap(ctx context.Context, args []string, socket string, watch bool,
@@ -219,6 +240,11 @@ func cmdBootstrap(ctx context.Context, args []string, socket string, watch bool,
 	}
 	if !*printEnv && *envOut == "" {
 		fmt.Fprintf(stderr, "cred-lease: -env-out or -print-env is required\n")
+		return 2
+	}
+	passthrough, perr := leasePassthroughEnv(getenv)
+	if perr != nil {
+		fmt.Fprintf(stderr, "cred-lease: %v\n", perr)
 		return 2
 	}
 	preserveWatcherFiles := false
@@ -290,6 +316,7 @@ func cmdBootstrap(ctx context.Context, args []string, socket string, watch bool,
 		if err != nil {
 			return err
 		}
+		env = append(env, passthrough...)
 		if *printEnv {
 			for _, kv := range env {
 				fmt.Fprintln(stdout, kv)
@@ -369,7 +396,7 @@ func cmdBootstrap(ctx context.Context, args []string, socket string, watch bool,
 		// timestamp. KeepAliveWithRenew retries failures with explicit logs
 		// and backoff instead of dropping the writeback silently.
 		onRenew = func() error {
-			return writeLaneOutputs(*envOut, *tokenOut, *brokerURL, sess, !*printEnv)
+			return writeLaneOutputs(*envOut, *tokenOut, *brokerURL, sess, !*printEnv, passthrough)
 		}
 	}
 	err = sess.KeepAliveWithRenewAfterClaim(ctx, interval, logf, onRenew, func() error {
@@ -403,15 +430,16 @@ func cmdBootstrap(ctx context.Context, args []string, socket string, watch bool,
 }
 
 // writeLaneOutputs atomically rewrites the watcher-owned env file (all seven
-// BRIDGE_CRED_* values, 0600) and token file from the session's latest
-// snapshot. writeEnv is false for -print-env watchers that only own a token
-// file. Each file is written via temp+rename, so concurrent readers see either
-// the old or the new complete file.
-func writeLaneOutputs(envOut, tokenOut, brokerURL string, sess *credbroker.LeaseSession, writeEnv bool) error {
+// BRIDGE_CRED_* values plus the passthrough switches, 0600) and token file from
+// the session's latest snapshot. writeEnv is false for -print-env watchers that
+// only own a token file. Each file is written via temp+rename, so concurrent
+// readers see either the old or the new complete file.
+func writeLaneOutputs(envOut, tokenOut, brokerURL string, sess *credbroker.LeaseSession, writeEnv bool, passthrough []string) error {
 	env, token, err := sess.LeaseOutputs(brokerURL)
 	if err != nil {
 		return err
 	}
+	env = append(env, passthrough...)
 	// Token first: when acp-remote sees the rotated env token, token-out is
 	// already the matching value (both files are replaced atomically).
 	if strings.TrimSpace(tokenOut) != "" {
