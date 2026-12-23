@@ -25,6 +25,7 @@ const (
 	DynamicSourceResident  = "resident"
 	DynamicSourceColab     = "colab"
 	DynamicSourceKaggle    = "kaggle"
+	DynamicSourceInstaBox  = "instabox"
 	DynamicSourceLocal     = "local"
 	DynamicSourceUnknown   = "unknown"
 	DynamicUnknownValueS   = "UNKNOWN"
@@ -62,7 +63,7 @@ func DynamicSource(kind, runtimeKind string) string {
 		k = strings.ToLower(strings.TrimSpace(runtimeKind))
 	}
 	switch k {
-	case "colab", "kaggle", "modelscope":
+	case "colab", "kaggle", "modelscope", DynamicSourceInstaBox:
 		return k
 	case "", "resident", "plain":
 		return DynamicSourceResident
@@ -74,7 +75,7 @@ func DynamicSource(kind, runtimeKind string) string {
 // IsLeasedDynamicSource 报告来源是否是带 TTL 的租约执行端。
 func IsLeasedDynamicSource(source string) bool {
 	switch strings.ToLower(strings.TrimSpace(source)) {
-	case "colab", "kaggle", "modelscope":
+	case "colab", "kaggle", "modelscope", DynamicSourceInstaBox:
 		return true
 	}
 	return false
