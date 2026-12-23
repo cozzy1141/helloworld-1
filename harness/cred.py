@@ -44,6 +44,7 @@ if str(_HARNESS_DIR) not in sys.path:
     sys.path.insert(0, str(_HARNESS_DIR))
 
 import config
+import cred_db
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 try:  # Linux 控制面有 fcntl；Windows 上退化为纯线程锁
@@ -146,10 +147,55 @@ def _derive_from_passphrase(salt: bytes, params: dict[str, int]) -> bytes:
 class Vault:
     """一个文件一个密钥；条目名建议用 `域/用途` 形式（如 `colab/oauth`）。"""
 
-    def __init__(self, path: Path | None = None, key_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        path: Path | None = None,
+        key_path: Path | None = None,
+        *,
+        db_path: Path | None = None,
+        cred_key_file: Path | None = None,
+    ) -> None:
         self.path = Path(path or VAULT_PATH)
         self.key_path = Path(key_path or KEY_PATH)
+        self._db_path_override = Path(db_path) if db_path is not None else None
+        self._cred_key_override = Path(cred_key_file) if cred_key_file is not None else None
         self._lock = _lock_for(self.path)
+
+    # —— 统一凭证库（bridge.db cred_secrets）双读配置 ——
+
+    def _db_path(self) -> Path:
+        return self._db_path_override or config.cred_db_path()
+
+    def _cred_key_path(self) -> Path:
+        return self._cred_key_override or config.cred_key_file()
+
+    def _cred_source(self) -> str:
+        return config.cred_source()
+
+    def _log_read(
+        self,
+        name: str,
+        decision: str,
+        code: str,
+        result: str,
+        reason: str = "",
+        source: str = "db",
+    ) -> None:
+        cred_db.log_event(
+            self._db_path(),
+            "cred.read",
+            entry=name,
+            decision=decision,
+            code=code,
+            result=result,
+            reason=reason,
+            detail=f"source={source} code={code}",
+            metadata={
+                "source": source,
+                "fallback": code != "source_db" and code != "source_vault_escape",
+                "reason": reason,
+            },
+        )
 
     @contextlib.contextmanager
     def _file_lock(self):
@@ -214,9 +260,9 @@ class Vault:
             return _derive_from_passphrase(_b64d(kdf["salt"]), {k: kdf[k] for k in ("n", "r", "p")})
         raise VaultError(f"未知 KDF：{kdf['algo']}")
 
-    # —— 条目操作 ——
+    # —— 条目操作（旧 vault.json 源） ——
 
-    def put(self, name: str, payload: Any, meta: dict[str, str] | None = None) -> None:
+    def _vault_put(self, name: str, payload: Any, meta: dict[str, str] | None = None) -> None:
         # load-modify-save 必须在一个临界区里；否则两个并发 put 会互相覆盖。
         with self._lock, self._file_lock():
             doc = self._load()
@@ -233,7 +279,7 @@ class Vault:
             }
             self._save(doc)
 
-    def get(self, name: str) -> Any:
+    def _vault_get(self, name: str) -> Any:
         doc = self._load()
         entry = doc["entries"].get(name)
         if not entry:
@@ -247,21 +293,133 @@ class Vault:
             raise VaultError(f"解密失败：{name}（密钥不对或密文被改）") from exc
         return json.loads(raw)
 
-    def meta(self, name: str) -> dict[str, Any]:
-        """条目元数据（不含秘密）。不存在时返回空字典。"""
+    def _vault_meta(self, name: str) -> dict[str, Any]:
         entry = self._load()["entries"].get(name)
         return dict(entry.get("meta") or {}) if entry else {}
 
-    def names(self) -> list[str]:
+    def _vault_names(self) -> list[str]:
         return sorted(self._load()["entries"])
 
-    def delete(self, name: str) -> bool:
+    def _vault_delete(self, name: str) -> bool:
         with self._lock, self._file_lock():
             doc = self._load()
             existed = doc["entries"].pop(name, None) is not None
             if existed:
                 self._save(doc)
             return existed
+
+    # —— 统一 DB 优先 + vault 兜底（COLAB_LAB_CRED_SOURCE=vault 为逃生开关） ——
+
+    def put(self, name: str, payload: Any, meta: dict[str, str] | None = None) -> None:
+        if self._cred_source() == "db":
+            db_path = self._db_path()
+            if cred_db.db_available(db_path):
+                try:
+                    cred_db.upsert_vault_entry(
+                        db_path, self._cred_key_path(), name, payload, meta or {}
+                    )
+                except cred_db.CredDBError as exc:
+                    raise VaultError(f"统一 DB 写入失败：{exc}") from exc
+        self._vault_put(name, payload, meta)
+
+    def get(self, name: str) -> Any:
+        source = self._cred_source()
+        db_path = self._db_path()
+        if source == "vault":
+            try:
+                payload = self._vault_get(name)
+            except VaultError:
+                self._log_read(name, "deny", "source_vault_escape", "error", source="vault")
+                raise
+            self._log_read(name, "allow", "source_vault_escape", "ok", source="vault")
+            return payload
+
+        if not db_path.is_file():
+            try:
+                payload = self._vault_get(name)
+            except VaultError:
+                self._log_read(
+                    name, "deny", "source_vault_fallback", "error", "db_missing"
+                )
+                raise
+            self._log_read(
+                name, "allow", "source_vault_fallback", "ok", "db_missing"
+            )
+            return payload
+
+        try:
+            entry = cred_db.read_entry(db_path, self._cred_key_path(), name)
+        except cred_db.CredDBError as exc:
+            try:
+                payload = self._vault_get(name)
+            except VaultError:
+                self._log_read(
+                    name, "deny", "db_error_fallback", "error", exc.code
+                )
+                raise
+            self._log_read(name, "allow", "db_error_fallback", "ok", exc.code)
+            return payload
+
+        if entry is not None:
+            self._log_read(name, "allow", "source_db", "ok")
+            return entry["payload"]
+
+        try:
+            payload = self._vault_get(name)
+        except VaultError:
+            self._log_read(
+                name, "deny", "not_found", "error", "missing_db_and_vault"
+            )
+            raise
+        self._log_read(name, "allow", "source_vault_fallback", "ok", "missing_db")
+        return payload
+
+    def meta(self, name: str) -> dict[str, Any]:
+        """条目元数据（不含秘密）。DB 优先，vault 兜底；不存在时返回空字典。"""
+        if self._cred_source() == "db":
+            db_path = self._db_path()
+            if db_path.is_file():
+                try:
+                    entry = cred_db.read_entry(db_path, self._cred_key_path(), name)
+                except cred_db.CredDBError:
+                    entry = None
+                if entry is not None:
+                    return dict(entry["meta"])
+        return self._vault_meta(name)
+
+    def names(self) -> list[str]:
+        if self._cred_source() == "vault":
+            return self._vault_names()
+        vault_names: list[str] | None
+        vault_error: VaultError | None = None
+        try:
+            vault_names = self._vault_names()
+        except VaultError as exc:
+            vault_names = None
+            vault_error = exc
+        db_names: list[str] = []
+        db_path = self._db_path()
+        if db_path.is_file():
+            try:
+                db_names = cred_db.list_names(db_path)
+            except cred_db.CredDBError:
+                db_names = []
+        if vault_names is None and not db_names:
+            assert vault_error is not None
+            raise vault_error
+        return sorted(set(db_names) | set(vault_names or []))
+
+    def delete(self, name: str) -> bool:
+        db_deleted = False
+        if self._cred_source() == "db":
+            db_path = self._db_path()
+            if cred_db.db_available(db_path):
+                try:
+                    db_deleted = cred_db.delete_entry(db_path, name)
+                except cred_db.CredDBError as exc:
+                    raise VaultError(f"统一 DB 删除失败：{exc}") from exc
+        vault_deleted = self._vault_delete(name)
+        return db_deleted or vault_deleted
 
     def rotate(self) -> int:
         """换新密钥重加密全部条目，返回条目数。口令模式会换新 salt。
@@ -360,7 +518,7 @@ class Vault:
         row("info", "kdf", json.dumps(doc["kdf"], ensure_ascii=False))
         for name in sorted(doc["entries"]):
             try:
-                self.get(name)
+                self._vault_get(name)
                 row("ok", f"entry:{name}", "解密通过")
             except VaultError as exc:
                 row("FAIL", f"entry:{name}", str(exc)[:120])
@@ -425,6 +583,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_doc = sub.add_parser("doctor", help="自检：权限、KDF、逐条解密、明文残留")
     p_doc.add_argument("--strict", action="store_true", help="出现 warn/BLOCK/FAIL 时返回非 0")
+    p_imp = sub.add_parser("import-db", help="把 vault 条目加密导入统一 DB cred_secrets")
+    p_imp.add_argument("--db", default=None, help="bridge.db 路径（默认跟随配置）")
+    p_imp.add_argument("--cred-key-file", default=None, help="cred-broker master.key 路径")
+    p_imp.add_argument("--overwrite", action="store_true", help="指纹不同时覆盖已有 DB 条目")
+    p_imp.add_argument("--dry-run", action="store_true", help="只对账不写入")
+    p_imp.add_argument("--json", action="store_true", help="输出 JSON 报告")
 
     args = ap.parse_args(argv)
     vault = Vault(args.vault, args.key_file)
@@ -457,11 +621,20 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.cmd == "list":
-            doc = vault._load()
-            for name in sorted(doc["entries"]):
-                entry = doc["entries"][name]
-                meta_json = json.dumps(entry.get("meta") or {}, ensure_ascii=False)
-                print(f"{name:<24} {entry.get('created', '?')}  {meta_json}")
+            raw_entries: dict[str, Any] = {}
+            if vault.path.exists():
+                try:
+                    raw_entries = vault._load().get("entries") or {}
+                except VaultError:
+                    raw_entries = {}
+            for name in vault.names():
+                entry = raw_entries.get(name) or {}
+                try:
+                    meta = vault.meta(name)
+                except VaultError:
+                    meta = entry.get("meta") or {}
+                meta_json = json.dumps(meta, ensure_ascii=False)
+                print(f"{name:<24} {entry.get('created', '-'):<20}  {meta_json}")
             return 0
 
         if args.cmd == "rm":
@@ -485,6 +658,31 @@ def main(argv: list[str] | None = None) -> int:
                 f"sections: {', '.join(result['sections']) or '空'}）"
             )
             return 0
+
+        if args.cmd == "import-db":
+            try:
+                report = cred_db.import_vault(
+                    vault,
+                    db_path=args.db,
+                    key_path=args.cred_key_file,
+                    overwrite=args.overwrite,
+                    dry_run=args.dry_run,
+                )
+            except cred_db.CredDBError as exc:
+                print(f"错误：{exc}", file=sys.stderr)
+                return 3
+            if args.json:
+                print(json.dumps(report, ensure_ascii=False, sort_keys=True))
+            else:
+                print(
+                    f"vault_total={report['vault_total']} imported={report['imported']} "
+                    f"updated={report['updated']} skipped_existing={report['skipped_existing']} "
+                    f"db_total={report['db_total']} "
+                    f"fingerprint_matched={report['fingerprint_matched']} "
+                    f"fingerprint_mismatched={report['fingerprint_mismatched']} "
+                    f"reconciled={'yes' if report['reconciled'] else 'no'}"
+                )
+            return 0 if report["reconciled"] and not report["failed"] else 1
 
         if args.cmd == "doctor":
             rows = vault.doctor()

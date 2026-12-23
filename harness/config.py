@@ -89,6 +89,27 @@ SETTINGS: list[tuple[str, str, str, str, str]] = [
         "probe_assign",
     ),
     (
+        "COLAB_LAB_CRED_SOURCE",
+        "str",
+        "db",
+        "凭证读取源：db=统一 DB 优先、vault 兜底；vault=逃生开关，只读旧 vault.json",
+        "cred, cred_db, cred_import",
+    ),
+    (
+        "COLAB_LAB_CRED_DB",
+        "path",
+        "（跟随 BRIDGE_DB / BRIDGE_STATE_DIR / ~/.local/state/bridge/bridge.db）",
+        "统一 bridge.db 路径（cred_secrets/cred_events）",
+        "cred_db, cred_import",
+    ),
+    (
+        "COLAB_LAB_CRED_KEY_FILE",
+        "path",
+        "~/.local/state/bridge/cred-broker/master.key",
+        "cred-broker 主密钥文件（0600；只用于加解密 cred_secrets，绝不入库/日志）",
+        "cred_db, cred_import",
+    ),
+    (
         "COLAB_LAB_BACKUP_REMOTE",
         "str",
         "colab-lab-backup:vault",
@@ -155,6 +176,8 @@ DEFAULT_LOG_BACKUPS = 10
 DEFAULT_LOG_LEVEL = "INFO"
 DEFAULT_BACKUP_REMOTE = "colab-lab-backup:vault"
 DEFAULT_DATA_REMOTE = "gdrive:colab-lab-data"
+DEFAULT_CRED_DB = Path.home() / ".local" / "state" / "bridge" / "bridge.db"
+DEFAULT_CRED_KEY_FILE = Path.home() / ".local" / "state" / "bridge" / "cred-broker" / "master.key"
 
 
 def env_str(name: str, default: str | None = None) -> str | None:
@@ -255,6 +278,38 @@ def admin_password() -> str | None:
 
 def colab_token() -> str | None:
     return env_str("COLAB_TOKEN")
+
+
+def cred_source() -> str:
+    """凭证读取源：db（默认双读：DB 优先 + vault 兜底）或 vault（逃生开关）。"""
+    raw = (env_str("COLAB_LAB_CRED_SOURCE", "db") or "db").strip().lower()
+    if raw in ("db", "dual", "auto"):
+        return "db"
+    if raw in ("vault", "vault.json", "vault_json", "legacy", "old", "file", "keys_json"):
+        return "vault"
+    raise ValueError(
+        f"COLAB_LAB_CRED_SOURCE 只能是 db 或 vault，收到 {raw!r}"
+    )
+
+
+def cred_db_path() -> Path:
+    """统一 bridge.db 路径：COLAB_LAB_CRED_DB > BRIDGE_DB > BRIDGE_STATE_DIR > 默认。"""
+    raw = env_str("COLAB_LAB_CRED_DB")
+    if raw:
+        return Path(raw).expanduser()
+    bridge_db = env_str("BRIDGE_DB")
+    if bridge_db:
+        return Path(bridge_db).expanduser()
+    bridge_state = env_str("BRIDGE_STATE_DIR")
+    if bridge_state:
+        return Path(bridge_state).expanduser() / "bridge.db"
+    return DEFAULT_CRED_DB
+
+
+def cred_key_file() -> Path:
+    """cred-broker master.key（0600）路径。"""
+    raw = env_str("COLAB_LAB_CRED_KEY_FILE")
+    return Path(raw).expanduser() if raw else DEFAULT_CRED_KEY_FILE
 
 
 def backup_remote() -> str:
