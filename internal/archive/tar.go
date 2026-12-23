@@ -4,6 +4,7 @@ package archive
 import (
 	"archive/tar"
 	"compress/gzip"
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -13,20 +14,11 @@ import (
 	"sync"
 )
 
-// SkipDirs 是打包时跳过的目录名。
+// SkipDirs 是打包时跳过的目录名（由 SyncExclusions 派生，保持旧调用方兼容）。
 // 这些目录体积大、可重建，传过去只会拖慢链路。
 // 打包时还会额外读被同步目录根的 .gitignore，与 SkipDirs 合并成最终排除集
 // （见 gitignore.go）；SkipDirs 是硬编码兜底，即使没有 .gitignore 也生效。
-var SkipDirs = map[string]struct{}{
-	"node_modules": {}, ".git": {}, "dist": {}, ".next": {}, ".cache": {},
-	"__pycache__": {}, ".venv": {}, "venv": {}, ".mypy_cache": {}, ".pytest_cache": {},
-	".turbo": {}, "target": {}, ".gradle": {},
-	// 调查 A1 兜底（git-sync-investigation-20261124）：即使目录没有 .gitignore 也排除。
-	// .wrangler 是构建状态（可重建），.dev.vars 含密钥、.secrets 含敏感配置，绝不能外泄。
-	".wrangler": {}, ".dev.vars": {}, ".secrets": {},
-	// 本仓库的控制面本地状态/恢复归档：推到执行端既无用又可能含历史 transcript。
-	".recover": {}, "probe-tmp": {}, ".tools": {}, ".offload-test": {}, ".lease-port": {},
-}
+var SkipDirs = ExclusionNames()
 
 // SkipNamePatterns 是按文件名模式跳过的条目（目录与文件都适用）。
 // systemd-private-* 是 systemd 的 0700 私有目录：对非 root 不可读，
@@ -66,6 +58,12 @@ var (
 // Options 控制打包行为。
 type Options struct {
 	MaxFileSize int64 // 单文件上限，0 表示不限制
+
+	// Context 在打包/清单扫描期间被检查（每个条目、每次拷贝块）。
+	// 取消后立即返回 ctx.Err()，不把整包压完：调用方的超时/取消要能
+	// 真正缩短暂存 fd 的生命周期（BRIDGE-PUSH-FD-LEAK-20261223）。
+	// nil 等价于 context.Background()。
+	Context context.Context
 
 	// IncludeGit 仅用于迁移隔离目录整包保留：默认 SkipDirs 跳过 .git，
 	// 但 clone/worktree 的 git 状态必须随目录到新租约（普通工作区同步保持默认 false）。
@@ -112,6 +110,13 @@ func (s SkipStats) String() string {
 		s.Unreadable, s.NonRegular, s.Pattern, s.Total())
 }
 
+func (o Options) context() context.Context {
+	if o.Context != nil {
+		return o.Context
+	}
+	return context.Background()
+}
+
 func (o Options) open(p string) (*os.File, error) {
 	if o.openFile != nil {
 		return o.openFile(p)
@@ -133,10 +138,48 @@ func (o Options) skip(kind, p string, err error) {
 }
 
 // TarGz 把 dir 打包写入 w。
+//
+// opt.Context 非 nil 时，打包在每个条目/每个拷贝块前检查取消：超时的推送
+// 不会继续压完整包，暂存 fd 的生命周期因此被真正缩短。
 func TarGz(w io.Writer, dir string, opt Options) error {
 	gz := gzip.NewWriter(w)
 	tw := tar.NewWriter(gz)
-	err := walk(tw, dir, opt)
+	err := walkWorkspace(dir, opt, func(p, rel string, info os.FileInfo) error {
+		if info.IsDir() {
+			return tw.WriteHeader(&tar.Header{
+				Typeflag: tar.TypeDir,
+				Name:     rel + "/",
+				Mode:     0o755,
+				ModTime:  info.ModTime(),
+			})
+		}
+		f, oerr := opt.open(p)
+		if oerr != nil {
+			// 打不开的文件（EACCES/EPERM/EIO…）只跳过这一条并计数；
+			// 旧实现把权限错误升级成 UnreadableFileError，直接 abort 整个 push。
+			opt.skip("unreadable", p, oerr)
+			return nil
+		}
+		// 不 defer：一次同步可能有上万个文件，defer 会把 fd 攒到 Walk 结束。
+		if werr := tw.WriteHeader(&tar.Header{
+			Typeflag: tar.TypeReg,
+			Name:     rel,
+			Mode:     int64(info.Mode().Perm()),
+			Size:     info.Size(),
+			ModTime:  info.ModTime(),
+		}); werr != nil {
+			f.Close()
+			return werr
+		}
+		bufp := copyBufPool.Get().(*[]byte)
+		_, werr := io.CopyBuffer(writerOnly{tw}, &ctxReader{ctx: opt.context(), r: f}, *bufp)
+		copyBufPool.Put(bufp)
+		cerr := f.Close()
+		if werr != nil {
+			return werr
+		}
+		return cerr
+	})
 	if e := tw.Close(); err == nil {
 		err = e
 	}
@@ -158,17 +201,34 @@ var copyBufPool = sync.Pool{New: func() any {
 	return &b
 }}
 
-// writerOnly / readerOnly 收窄接口：屏蔽 tar.Writer.ReadFrom 与 os.File.WriteTo，
-// 否则 io.CopyBuffer 仍会走那两个快路径自己再分配缓冲（那就白用池子了）。
+// writerOnly 收窄写接口：屏蔽 tar.Writer.ReadFrom，否则 io.CopyBuffer 仍会走
+// 那个快路径自己再分配缓冲（那就白用池子了）。
 // 写入语义与 tw.Write 完全一致（tar.Writer.Write 直接转发给当前条目）。
 type writerOnly struct{ io.Writer }
 
-type readerOnly struct{ io.Reader }
+// ctxReader 在每次 Read 前检查 ctx：单个超大文件也能在拷贝途中被取消，
+// 而不是等整个文件读完。
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
 
-func walk(tw *tar.Writer, dir string, opt Options) error {
+func (c *ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
+}
+
+// walkWorkspace 是 tar 打包、workspace manifest、composition 共用的遍历：
+// 排除表、名字模式、根 .gitignore、软链/非常规文件、单文件上限都在这里
+// 统一处理，避免三处各写一份而漂移。fn 收到目录与普通文件（目录由调用方
+// 决定是否写 header / 计入清单）。
+func walkWorkspace(dir string, opt Options, fn func(p, rel string, info os.FileInfo) error) error {
 	// 打包根目录的 .gitignore（若存在）与 SkipDirs 合并；
 	// 无 .gitignore 或读失败时退回仅 SkipDirs。
 	gi := LoadGitignore(dir)
+	ctx := opt.context()
 	return filepath.Walk(dir, func(p string, info os.FileInfo, err error) error {
 		if err != nil {
 			// 2026-12-03：/tmp/systemd-private-* 的 0700 目录会让 Walk
@@ -176,77 +236,47 @@ func walk(tw *tar.Writer, dir string, opt Options) error {
 			opt.skip("unreadable", p, err)
 			return nil
 		}
-		rel, err := filepath.Rel(dir, p)
-		if err != nil || rel == "." {
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
+		rel, rerr := filepath.Rel(dir, p)
+		if rerr != nil || rel == "." {
 			return nil
 		}
+		rel = filepath.ToSlash(rel)
+		isDir := info.IsDir()
 		if _, skip := SkipDirs[info.Name()]; skip && !(opt.IncludeGit && info.Name() == ".git") {
-			if info.IsDir() {
+			if isDir {
 				return filepath.SkipDir
 			}
 			return nil
 		}
 		if SkipPattern(info.Name()) {
 			opt.skip("pattern", p, nil)
-			if info.IsDir() {
+			if isDir {
 				return filepath.SkipDir
 			}
 			return nil
 		}
 		// .gitignore 按相对路径匹配；命中目录时整棵子树跳过。
 		// 注意 .gitignore 本身不被排除（它是源码的一部分，除非规则明确写了它）。
-		if gi != nil && gi.Match(filepath.ToSlash(rel), info.IsDir()) {
-			if info.IsDir() {
+		if gi != nil && gi.Match(rel, isDir) {
+			if isDir {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		// 软链/设备一律不打包：可能指向宿主敏感路径。
-		if info.Mode()&os.ModeSymlink != 0 {
-			opt.skip("nonregular", p, nil)
-			return nil
+		if !isDir {
+			// 软链/设备一律不打包：可能指向宿主敏感路径。
+			if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+				opt.skip("nonregular", p, nil)
+				return nil
+			}
+			if opt.MaxFileSize > 0 && info.Size() > opt.MaxFileSize {
+				return nil
+			}
 		}
-		if info.IsDir() {
-			return tw.WriteHeader(&tar.Header{
-				Typeflag: tar.TypeDir,
-				Name:     filepath.ToSlash(rel) + "/",
-				Mode:     0o755,
-				ModTime:  info.ModTime(),
-			})
-		}
-		if !info.Mode().IsRegular() {
-			opt.skip("nonregular", p, nil)
-			return nil
-		}
-		if opt.MaxFileSize > 0 && info.Size() > opt.MaxFileSize {
-			return nil
-		}
-		f, err := opt.open(p)
-		if err != nil {
-			// 打不开的文件（EACCES/EPERM/EIO…）只跳过这一条并计数；
-			// 旧实现把权限错误升级成 UnreadableFileError，直接 abort 整个 push。
-			opt.skip("unreadable", p, err)
-			return nil
-		}
-		// 不 defer：一次同步可能有上万个文件，defer 会把 fd 攒到 Walk 结束。
-		if err := tw.WriteHeader(&tar.Header{
-			Typeflag: tar.TypeReg,
-			Name:     filepath.ToSlash(rel),
-			Mode:     int64(info.Mode().Perm()),
-			Size:     info.Size(),
-			ModTime:  info.ModTime(),
-		}); err != nil {
-			f.Close()
-			return err
-		}
-		bufp := copyBufPool.Get().(*[]byte)
-		_, werr := io.CopyBuffer(writerOnly{tw}, readerOnly{f}, *bufp)
-		copyBufPool.Put(bufp)
-		cerr := f.Close()
-		if werr != nil {
-			return werr
-		}
-		return cerr
+		return fn(p, rel, info)
 	})
 }
 

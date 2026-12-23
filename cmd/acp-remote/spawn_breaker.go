@@ -477,6 +477,11 @@ func (r *acpRunner) handleTransientSpawnFailure(target preflight.Target, err err
 			entry.TTLSeconds, entry.Failures, err)
 	}
 	wait := spawnRetryBackoff(failures)
+	if spec.stage == "sync" {
+		// 同步失败一次就是一次整包重压，用更长的指数退避 + 抖动，
+		// 避免多路 lane 在同一秒一起重试（BRIDGE-PUSH-FD-LEAK-20261223）。
+		wait = syncRetryBackoff(failures)
+	}
 	hasNext := i < ntargets-1
 	if hasNext {
 		r.decisionf(stage, "next", errCode, "backend=%s step=%s reason=transient_failover failures=%d err=%v",
