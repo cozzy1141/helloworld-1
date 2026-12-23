@@ -9,7 +9,10 @@ TOOL-TRUNCATE-16K-R2-DONE
 - 任务开始时 beta 头: `60b17d959b7d01a2b39baabc1fa4f464773c8c3d`（8492 结算值，ls-remote 实核一致）
 - 最终 rebase 时 beta 头: `5a639600ceedb62c04db9828813300efda1a8724`（本 lane 期间 beta 前进到 r20 结算；ls-remote 实核）
 - 代码头（被测）: `6afd89a91`（rebase 后 4 个独有提交：`1203c3087`、`2403b172f`、`7d684e2fd`、`6afd89a91`）
-- checkpoint 已推头: `86e1cc28bf5fe797d0e7032815fe6bc47d46dc65`（rebase 到 r20 之前；最终推送用 force-with-lease 更新本支）
+- checkpoint 已推头: `86e1cc28bf5fe797d0e7032815fe6bc47d46dc65`（rebase 到 r20 之前）
+- 推送序列: checkpoint `86e1cc28` → force-with-lease 被 broker 403 拒绝（ref_allow 不允许非快进）
+  → 以 merge commit `801dafdca` 快进更新（first parent=`86e1cc28`，second parent=`3532b611d`，
+  tree=`3532b611d`；beta 因此已在 HEAD 祖先内）。本报告修订后最终头仍以 ls-remote 为准。
 - 本报告是 docs-only 追加提交，位于代码头之上；最终分支头以推送后 `git ls-remote` 为准（见 lane done 事件 commit 字段）。
 
 ## 1. 本次补齐的缺口
@@ -131,7 +134,7 @@ vet_rc=0
 | artifact spool（`BRIDGE_SESSION_TMP` 或显式目录下的 `<session>/artifacts/`） | 每条被截断结果写 `<sha256>.bin`(0600)+`.json`；同 hash 去重；store 后按 TTL prune；get 时过期即删；会话临时目录/租约结束整体删除 | 写失败时信封带 `artifact_error` 且仍输出有界 head/tail；不会无限增长 |
 | acp-remote pump 进程/goroutine | 既有进程内同步调用；没有新增 goroutine/timer/监听端口 | 无（不改变启动方式） |
 | 进程内指标（按类 atomic） | 随 pump 生命周期；重启清零；flush 时最多写一行变化日志 | 显示 UNKNOWN，不显示 0 |
-| 远端 refs | 只推本支：checkpoint `86e1cc28`，最终 `--force-with-lease` 更新；beta/main 不推 | 分支保留在 origin，可从本地 worktree 重推 |
+| 远端 refs | 只推本支：checkpoint `86e1cc28`，force-with-lease 403 后改用 merge commit `801dafdca` 快进；beta/main 不推 | 分支保留在 origin，可从本地 worktree 重推 |
 
 不适用项：无 DB/表、无网络监听、无新凭据、无部署单元、无后台常驻任务。
 
@@ -154,4 +157,7 @@ vet_rc=0
   - 原支头 `7080ce505608a29a78687a45d5872fc4619cf444`
   - beta `60b17d959b7d01a2b39baabc1fa4f464773c8c3d` → 期间变为 `5a639600ceedb62c04db9828813300efda1a8724`
   - 新支 checkpoint `86e1cc28bf5fe797d0e7032815fe6bc47d46dc65`
-- 最终推送后新支头见 lane done 事件 / `git ls-remote origin refs/heads/fix/tool-result-truncate-16k-r2-20261224`。
+- force-with-lease 推送被拒原文：`error: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403`。
+  改用快进 merge（不改远端历史）后推送成功：`86e1cc28b..801dafdca  HEAD -> fix/tool-result-truncate-16k-r2-20261224`。
+- 最终新支头见 lane done 事件 / `git ls-remote origin refs/heads/fix/tool-result-truncate-16k-r2-20261224`；
+  本报告修订时实核为 `801dafdcaddf33be2a77c3cf6b1f0d151c09339c`，beta 实核仍为 `5a639600ceedb62c04db9828813300efda1a8724`。
