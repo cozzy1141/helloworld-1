@@ -182,3 +182,26 @@ func TestLocalDirSizeMatchesWorkspaceManifestExclusions(t *testing.T) {
 		t.Fatalf("localDirSize=%d 与 manifest 口径不一致 manifestBytes=%d（排除表漂移）", size, manifestBytes)
 	}
 }
+
+func TestPushWorkspaceSequentialRetryReuses(t *testing.T) {
+	t.Setenv("BRIDGE_STATE_DIR", t.TempDir())
+	local := writeSyncWorkspace(t, map[string]string{"keep.txt": "hello\n"})
+	bc := newBlockingPushClient()
+	bc.release = nil // 不阻塞：只统计推送次数
+	r := &acpRunner{
+		f:   &acpFlags{syncMode: "push", syncMaxMB: 64},
+		cfg: &acpConfig{localCwd: local, remoteCwd: "/work/retry-reuse", trace: "t-retry-reuse"},
+	}
+	ctx := context.Background()
+	for i := 0; i < 3; i++ {
+		if err := r.maybePushWorkspace(ctx, bc); err != nil {
+			t.Fatalf("第 %d 次 push: %v", i+1, err)
+		}
+	}
+	bc.mu.Lock()
+	pushes := bc.pushes
+	bc.mu.Unlock()
+	if pushes != 1 {
+		t.Fatalf("同一进程重试且远端 manifest 未变时不应重压整包：pushes=%d want 1", pushes)
+	}
+}
