@@ -349,7 +349,17 @@ func publishRelayStatus(ctx context.Context, opts Options, res *Result) {
 	}
 	snap := relayctl.OwnerSnapshot(st, observedAtMS)
 	if socket := strings.TrimSpace(opts.Socket); socket != "" {
-		if _, err := stateowner.NewClient(socket).PublishRelay(ctx, snap); err != nil && !errors.Is(err, bridgedb.ErrConflict) {
+		client := stateowner.NewClient(socket)
+		_, err := client.PublishRelay(ctx, snap)
+		if errors.Is(err, bridgedb.ErrConflict) {
+			if cur, readErr := client.ReadRelay(ctx); readErr == nil {
+				if next := sameSecondConflictRetryAt(cur.ObservedAtMS, observedAtMS); next > 0 {
+					snap.ObservedAtMS = next
+					_, err = client.PublishRelay(ctx, snap)
+				}
+			}
+		}
+		if err != nil && !errors.Is(err, bridgedb.ErrConflict) {
 			res.Skipped = append(res.Skipped, "relay:"+err.Error())
 		}
 		return
@@ -362,9 +372,30 @@ func publishRelayStatus(ctx context.Context, opts Options, res *Result) {
 		return
 	}
 	defer store.Close()
-	if _, err := store.PublishRelaySnapshot(ctx, snap); err != nil && !errors.Is(err, bridgedb.ErrConflict) {
+	_, err = store.PublishRelaySnapshot(ctx, snap)
+	if errors.Is(err, bridgedb.ErrConflict) {
+		if cur, readErr := store.ReadRelayObservation(ctx); readErr == nil {
+			if next := sameSecondConflictRetryAt(cur.ObservedAtMS, observedAtMS); next > 0 {
+				snap.ObservedAtMS = next
+				_, err = store.PublishRelaySnapshot(ctx, snap)
+			}
+		}
+	}
+	if err != nil && !errors.Is(err, bridgedb.ErrConflict) {
 		res.Skipped = append(res.Skipped, "relay:"+err.Error())
 	}
+}
+
+// sameSecondConflictRetryAt resolves the second-granularity relay-status
+// timestamp without weakening the owner's stale/conflict contract. A conflict
+// is retryable only when the committed observation is in the same source
+// second (including earlier same-second bumps); a genuinely older file remains
+// rejected so a stale relay snapshot can never masquerade as fresh.
+func sameSecondConflictRetryAt(currentAtMS, sourceAtMS int64) int64 {
+	if currentAtMS < sourceAtMS || currentAtMS/1000 != sourceAtMS/1000 {
+		return 0
+	}
+	return currentAtMS + 1
 }
 
 func isSQLiteBusyError(err error) bool {

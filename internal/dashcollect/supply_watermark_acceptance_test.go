@@ -311,3 +311,29 @@ func contains(list []string, want string) bool {
 	}
 	return false
 }
+
+// TestSupplySameSecondRelayStatusChangeIsNotDelayedByConflict is fail-first
+// for the 1018 new problem: relay-status.json timestamps are second-granularity,
+// so a content change in the same second must update the mirrored snapshot and
+// supply watermark in that collect round instead of waiting for ErrConflict to
+// clear on the next heartbeat.
+func TestSupplySameSecondRelayStatusChangeIsNotDelayedByConflict(t *testing.T) {
+	r := newSupplyReplay(t)
+	r.opts.RelayStatusPath = filepath.Join(r.dir, "relay-status.json")
+
+	at := r.at(12, 0)
+	r.seedRelayStatus(t, at, 3, 3, 3)
+	r.collect(t, at)
+
+	// Same source timestamp second, changed content: colab drops 3 -> 1.
+	r.seedRelayStatus(t, at, 1, 3, 3)
+	r.collect(t, at.Add(10*time.Millisecond))
+
+	agents, _, _ := r.latestPool(t, "colab")
+	if agents != 1 {
+		t.Fatalf("same-second relay change was delayed: colab relay_agents=%d, want 1", agents)
+	}
+	if open := r.openAlerts(t); !contains(open, "pool_agents_low:colab") {
+		t.Fatalf("same-second thinning did not open colab low-watermark alert: %v", open)
+	}
+}

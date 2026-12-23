@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -483,6 +484,15 @@ func TestSupplyPoolLowAlertClosesWhenPoolUnobserved(t *testing.T) {
 	}
 	if !hasSupplyTransition(tr, SupplyRulePoolAgentsLow, SupplyPoolColab, SupplyAlertClosed) {
 		t.Fatalf("unobserved colab must close pool_agents_low: transitions=%v", tr)
+	}
+	closeSummary := ""
+	for _, item := range tr {
+		if item.Rule == SupplyRulePoolAgentsLow && item.Object == SupplyPoolColab && item.State == SupplyAlertClosed {
+			closeSummary = item.Summary
+		}
+	}
+	if !strings.Contains(closeSummary, "UNKNOWN (not recovered)") {
+		t.Fatalf("unobserved close must state UNKNOWN (not recovered): transitions=%v", tr)
 	}
 	if !hasSupplyTransition(tr, SupplyRulePoolUnobserved, SupplyPoolColab, SupplyAlertOpen) {
 		t.Fatalf("unobserved colab must open pool_relay_unobserved: transitions=%v", tr)

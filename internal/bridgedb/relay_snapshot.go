@@ -94,11 +94,8 @@ func normalizeRelaySnapshot(in RelaySnapshot, now int64) ([]ObservedRelayGroup, 
 
 // PublishRelaySnapshot atomically replaces complete relay current state and
 // records its coverage. Identical retransmissions have no side effects;
-// advancing a heartbeat changes only the source watermark. A content change
-// inside the same second is a real new observation (relay-status timestamps
-// are second-granularity) and advances the revision instead of being delayed
-// by ErrConflict. The append-only events log receives a row only for a
-// structural change; older timestamps are still rejected.
+// advancing a heartbeat changes only the source watermark. The append-only
+// events log receives a row only for a structural change.
 func (s *Store) PublishRelaySnapshot(ctx context.Context, in RelaySnapshot) (RelayObservation, error) {
 	now := s.nowMS()
 	groups, fingerprint, err := normalizeRelaySnapshot(in, now)
@@ -114,10 +111,10 @@ func (s *Store) PublishRelaySnapshot(ctx context.Context, in RelaySnapshot) (Rel
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		if in.ObservedAtMS < previousAt {
+		if in.ObservedAtMS < previousAt || in.ObservedAtMS == previousAt && fingerprint != previousHash {
 			return ErrConflict
 		}
-		if in.ObservedAtMS == previousAt && fingerprint == previousHash {
+		if in.ObservedAtMS == previousAt {
 			return nil
 		}
 		if fingerprint != previousHash {
