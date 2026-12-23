@@ -105,6 +105,8 @@ func main() {
 		cmdArtifacts(os.Args[2:])
 	case "transcript":
 		cmdTranscript(os.Args[2:])
+	case "context-meter":
+		cmdContextMeter(os.Args[2:])
 	case "docs":
 		cmdDocs(os.Args[2:])
 	case "tasks":
@@ -199,6 +201,7 @@ commit: %s
   bridge exec     -cwd DIR [-timeout 300] [--why] [--fallback] [-wait 5m] -- <cmd> [args...]
   bridge artifacts list|ensure|gc [-backend colab]   # 幂等安装/校验/清理远端工件
   bridge transcript archive [-root DIR] [-apply]      # 转录归档：默认 dry-run，校验解压 sha 后才删明文
+  bridge context-meter [-session FILE ...] [-json] [-db PATH -write|-read] [-context-window N -reserve-tokens N]  # T0 只读 context 计量（默认不改任何东西）
   bridge docs     bundle [-dir DIR] [-out DIR] [-json]      # 生成租约可读的 executor 指南清单
   bridge tasks    list|show <trace> [-limit 20] [-json]   # trace 级任务历史
   bridge task-rates wire|write|read|reconcile [-db PATH] [-rates-json FILE] [-json]  # S0 三率接线（events dedupe_key，不碰 S1 表）
