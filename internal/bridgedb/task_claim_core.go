@@ -275,3 +275,161 @@ func (s *Store) AdmitTaskClaims(ctx context.Context, opts TaskClaimOptions) (Tas
 	})
 	return res, err
 }
+
+// TaskClaimAckPolicy is the pure policy for acknowledging a granted claim.
+// AckTimeout is the window after ClaimedAtMS in which the claimant must
+// acknowledge; P0Priority is the queue priority used once the claim is
+// overdue. The policy performs no I/O and never mutates a task.
+type TaskClaimAckPolicy struct {
+	AckTimeout time.Duration
+	P0Priority int
+}
+
+// TaskClaimAckState is one claim observation. Timestamps are epoch
+// milliseconds and zero means unset. ClaimedAtMS is when the fence was
+// granted, AckedAtMS is when the claimant first acknowledged it,
+// AckDeadlineMS optionally overrides ClaimedAtMS+AckTimeout, ClaimExpiresAt is
+// the lease expiry and SLADeadlineAt is the task's SLA deadline. Priority is
+// the current queue priority; the decision never lowers it.
+type TaskClaimAckState struct {
+	State          string
+	NowMS          int64
+	ClaimedAtMS    int64
+	AckedAtMS      int64
+	AckDeadlineMS  int64
+	ClaimExpiresAt int64
+	SLADeadlineAt  int64
+	Priority       int
+}
+
+// TaskClaimAckAction is the only outcome of the pure ack decision.
+type TaskClaimAckAction string
+
+const (
+	// TaskClaimAckWait means keep the claim as-is; nothing is overdue.
+	TaskClaimAckWait TaskClaimAckAction = "wait"
+	// TaskClaimAckEscalateP0 means raise the priority to the P0 policy value.
+	TaskClaimAckEscalateP0 TaskClaimAckAction = "escalate_p0"
+	// TaskClaimAckHoldP0 means the claim is overdue but already at P0 or above.
+	TaskClaimAckHoldP0 TaskClaimAckAction = "hold_p0"
+	// TaskClaimAckInvalid means the observation was refused before any decision.
+	TaskClaimAckInvalid TaskClaimAckAction = "invalid"
+)
+
+// TaskClaimAckDecision is a side-effect-free verdict. ReleaseClaim is set only
+// when the lease has expired; Escalated is true only on the transition into P0,
+// so replaying the same observation is idempotent.
+type TaskClaimAckDecision struct {
+	Action        TaskClaimAckAction `json:"action"`
+	Reason        string             `json:"reason"`
+	Priority      int                `json:"priority"`
+	Escalated     bool               `json:"escalated"`
+	ReleaseClaim  bool               `json:"release_claim"`
+	AckDeadlineMS int64              `json:"ack_deadline_ms,omitempty"`
+	AgeMS         int64              `json:"age_ms,omitempty"`
+}
+
+func taskClaimAckTerminal(state string) bool {
+	switch state {
+	case TaskStateSettled, TaskStateMerged, TaskStateDeployed, TaskStateCanary, TaskStateDone,
+		"completed", "failed", "cancelled":
+		return true
+	}
+	return false
+}
+
+// DecideTaskClaimAck is the claim machine's ack/deadline/timeout core. It is a
+// pure function: the same observation always yields the same decision, and the
+// caller remains responsible for persisting any priority or release change.
+//
+// Precedence is lease expiry, missing ack at the ack deadline, late ack, SLA
+// deadline, then normal waiting. An expired lease is always released and is
+// escalated once; a claim already at or above P0 holds instead of escalating
+// again. Invalid observations (for example an ack before the claim) are
+// refused rather than guessed at.
+func DecideTaskClaimAck(s TaskClaimAckState, p TaskClaimAckPolicy) TaskClaimAckDecision {
+	invalid := func(reason string) TaskClaimAckDecision {
+		return TaskClaimAckDecision{Action: TaskClaimAckInvalid, Reason: reason, Priority: s.Priority}
+	}
+	switch {
+	case p.AckTimeout < 0:
+		return invalid("invalid_ack_timeout")
+	case p.P0Priority < 0:
+		return invalid("invalid_p0_priority")
+	case s.Priority < 0:
+		return invalid("invalid_priority")
+	case s.NowMS < 0:
+		return invalid("invalid_now")
+	case s.ClaimedAtMS < 0:
+		return invalid("invalid_claimed_at")
+	case s.AckedAtMS < 0:
+		return invalid("invalid_acked_at")
+	case s.AckDeadlineMS < 0:
+		return invalid("invalid_ack_deadline")
+	case s.ClaimExpiresAt < 0:
+		return invalid("invalid_claim_expires")
+	case s.SLADeadlineAt < 0:
+		return invalid("invalid_sla_deadline")
+	case s.ClaimedAtMS > s.NowMS:
+		return invalid("invalid_claimed_at")
+	case s.AckedAtMS > s.NowMS:
+		return invalid("invalid_acked_at")
+	case s.AckedAtMS > 0 && s.ClaimedAtMS == 0:
+		return invalid("invalid_acked_at")
+	case s.AckedAtMS > 0 && s.AckedAtMS < s.ClaimedAtMS:
+		return invalid("invalid_acked_at")
+	case s.ClaimExpiresAt > 0 && s.ClaimedAtMS > 0 && s.ClaimExpiresAt < s.ClaimedAtMS:
+		return invalid("invalid_claim_expires")
+	case s.AckDeadlineMS > 0 && s.ClaimedAtMS > 0 && s.AckDeadlineMS < s.ClaimedAtMS:
+		return invalid("invalid_ack_deadline")
+	}
+	if taskClaimAckTerminal(s.State) {
+		return TaskClaimAckDecision{Action: TaskClaimAckWait, Reason: "terminal", Priority: s.Priority}
+	}
+	if s.ClaimedAtMS == 0 {
+		if s.State == TaskStateClaimed || s.State == TaskStateRunning {
+			return invalid("invalid_claimed_at")
+		}
+		return TaskClaimAckDecision{Action: TaskClaimAckWait, Reason: "no_claim", Priority: s.Priority}
+	}
+	ackDeadline := s.AckDeadlineMS
+	if ackDeadline == 0 {
+		ackDeadline = s.ClaimedAtMS + p.AckTimeout.Milliseconds()
+	}
+	age := int64(0)
+	if s.NowMS >= s.ClaimedAtMS {
+		age = s.NowMS - s.ClaimedAtMS
+	}
+	wait := func(reason string) TaskClaimAckDecision {
+		return TaskClaimAckDecision{Action: TaskClaimAckWait, Reason: reason, Priority: s.Priority,
+			AckDeadlineMS: ackDeadline, AgeMS: age}
+	}
+	escalate := func(reason string, release bool) TaskClaimAckDecision {
+		d := TaskClaimAckDecision{Reason: reason, Priority: s.Priority, ReleaseClaim: release,
+			AckDeadlineMS: ackDeadline, AgeMS: age}
+		if s.Priority >= p.P0Priority {
+			d.Action = TaskClaimAckHoldP0
+			return d
+		}
+		d.Action = TaskClaimAckEscalateP0
+		d.Priority = p.P0Priority
+		d.Escalated = true
+		return d
+	}
+	switch {
+	case s.ClaimExpiresAt > 0 && s.NowMS >= s.ClaimExpiresAt && s.AckedAtMS > 0:
+		return escalate("claim_expired_after_ack", true)
+	case s.ClaimExpiresAt > 0 && s.NowMS >= s.ClaimExpiresAt:
+		return escalate("claim_expired_without_ack", true)
+	case s.AckedAtMS == 0 && s.NowMS >= ackDeadline:
+		return escalate("ack_deadline_exceeded", false)
+	case s.AckedAtMS > ackDeadline:
+		return escalate("late_ack", false)
+	case s.SLADeadlineAt > 0 && s.NowMS >= s.SLADeadlineAt:
+		return escalate("sla_deadline_exceeded", false)
+	case s.AckedAtMS > 0:
+		return wait("acked")
+	default:
+		return wait("awaiting_ack")
+	}
+}
