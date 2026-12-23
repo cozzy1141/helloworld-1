@@ -145,6 +145,51 @@ func (g *GitRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w = cw
 	rt, d := g.route(r)
+
+	// Every git HTTP exchange leaves exactly one traffic.git row, including
+	// route, authorization and audit denials: this is the single byte carrier
+	// (authorization rows stay fail-closed and byte-free). bytes_in is the
+	// request body actually consumed, bytes_out everything written back to the
+	// lane. repo/lane attribution comes from the route and the capability when
+	// they are known; unknown-token rows legitimately have no lane.
+	var cap *Capability
+	defer func() {
+		ev := eventFor(cap)
+		ev.Event = "traffic.git"
+		if rt != nil {
+			ev.Entry = rt.entryName
+			ev.Op = rt.op
+			ev.Repo = rt.repo
+			ev.Detail = fmt.Sprintf("repo=%s endpoint=%s status=%d", rt.repo, rt.tail, cw.status)
+		}
+		if d != nil {
+			if ev.Entry == "" {
+				ev.Entry = d.Entry
+			}
+			if ev.Op == "" {
+				ev.Op = d.Op
+			}
+			ev.Code = string(d.Code)
+			if d.Scope != "" {
+				ev.Ref = d.Scope
+			}
+		}
+		ev.Decision = "allow"
+		ev.Result = "ok"
+		switch {
+		case cw.status >= 500:
+			ev.Result = "error"
+		case cw.status >= 400:
+			ev.Decision = "deny"
+			ev.Result = "denied"
+		}
+		if cr != nil {
+			ev.BytesIn = cr.n
+		}
+		ev.BytesOut = cw.n
+		_ = g.audit.Write(ev)
+	}()
+
 	if d != nil {
 		g.deny(w, nil, d, r)
 		return
@@ -154,7 +199,6 @@ func (g *GitRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Push requests carry no ref at the HTTP level (the advertisement is
 	// read-only, the command list arrives in the body), so they are gated on
 	// entry+op+repo here; every command in the body is judged later.
-	var cap *Capability
 	if rt.op == OpPush {
 		cap, d = g.store.AuthorizeOp(token, rt.entryName, rt.repo, rt.op)
 	} else {
@@ -164,32 +208,12 @@ func (g *GitRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.deny(w, cap, d, r)
 		return
 	}
-	// One post-transfer row per authorized exchange carries the byte
-	// baseline. The pre-transfer allow row above stays fail-closed and
-	// byte-free; aggregation is scoped to Event=traffic.git.
-	defer func() {
-		ev := eventFor(cap)
-		ev.Event = "traffic.git"
-		ev.Entry = rt.entryName
-		ev.Op = rt.op
-		ev.Repo = rt.repo
-		ev.Decision = "allow"
-		ev.Result = "ok"
-		if cw.status >= 400 {
-			ev.Result = "error"
-		}
-		ev.Detail = fmt.Sprintf("repo=%s endpoint=%s status=%d", rt.repo, rt.tail, cw.status)
-		if cr != nil {
-			ev.BytesIn = cr.n
-		}
-		ev.BytesOut = cw.n
-		_ = g.audit.Write(ev)
-	}()
 
 	switch {
 	case rt.op == OpPush && rt.tail == "info/refs":
-		if d := g.auditAllow(cap, rt, ""); d != nil {
-			g.deny(w, cap, d, r)
+		if dd := g.auditAllow(cap, rt, ""); dd != nil {
+			d = dd
+			g.deny(w, cap, dd, r)
 			return
 		}
 		g.forwardAdvertise(w, r, rt)
@@ -212,8 +236,9 @@ func (g *GitRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// encodings we cannot decode instead of forwarding them blind.
 		body, err := io.ReadAll(io.LimitReader(r.Body, maxPushBody+1))
 		if err != nil || len(body) > maxPushBody {
-			g.deny(w, cap, &Denial{Code: CodeBadRequest, Entry: rt.entryName, Op: rt.op,
-				Hint: "request body unreadable or too large"}, r)
+			d = &Denial{Code: CodeBadRequest, Entry: rt.entryName, Op: rt.op,
+				Hint: "request body unreadable or too large"}
+			g.deny(w, cap, d, r)
 			return
 		}
 		body, d = decodeRequestBody(body, r.Header.Get("Content-Encoding"), "upload-pack")
@@ -222,8 +247,9 @@ func (g *GitRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			g.deny(w, cap, d, r)
 			return
 		}
-		if d := g.auditAllow(cap, rt, ""); d != nil {
-			g.deny(w, cap, d, r)
+		if dd := g.auditAllow(cap, rt, ""); dd != nil {
+			d = dd
+			g.deny(w, cap, dd, r)
 			return
 		}
 		g.forward(w, r, rt, body)
@@ -330,7 +356,7 @@ func (g *GitRelay) route(r *http.Request) (*gitRoute, *Denial) {
 		case "git-receive-pack":
 			rt.op = OpPush
 		default:
-			return nil, &Denial{Code: CodeBadRequest, Entry: name,
+			return rt, &Denial{Code: CodeBadRequest, Entry: name,
 				Hint: "info/refs without a supported service"}
 		}
 	case "git-upload-pack":
@@ -338,7 +364,7 @@ func (g *GitRelay) route(r *http.Request) (*gitRoute, *Denial) {
 	case "git-receive-pack":
 		rt.op = OpPush
 	default:
-		return nil, &Denial{Code: CodeBadRequest, Entry: name, Hint: "unsupported endpoint"}
+		return rt, &Denial{Code: CodeBadRequest, Entry: name, Hint: "unsupported endpoint"}
 	}
 	return rt, nil
 }

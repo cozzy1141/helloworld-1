@@ -388,7 +388,9 @@ func (e *e2e) lastDeny() *Event {
 	e.t.Helper()
 	evs := e.events()
 	for i := len(evs) - 1; i >= 0; i-- {
-		if evs[i].Decision == "deny" {
+		// The post-exchange traffic.git row also carries decision=deny;
+		// callers want the authorization row with its denial code.
+		if evs[i].Event == "deny" {
 			return &evs[i]
 		}
 	}

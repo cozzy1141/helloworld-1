@@ -696,6 +696,9 @@ func dbCredTraffic(dbPath, lane, repo, entry, op string, sinceMS, untilMS int64,
 	}
 	fmt.Printf("db: %s since=%d until=%d\nrequests=%d bytes_in=%d bytes_out=%d\n",
 		st.Path(), traffic.SinceMS, traffic.UntilMS, traffic.Requests, traffic.BytesIn, traffic.BytesOut)
+	fmt.Printf("attribution lane=%d/%d (%.1f%%) repo=%d/%d (%.1f%%)\n",
+		traffic.Attribution.Lane, traffic.Requests, traffic.Attribution.LanePct,
+		traffic.Attribution.Repo, traffic.Requests, traffic.Attribution.RepoPct)
 	for _, dim := range []struct {
 		name string
 		bs   []credevents.TrafficBucket
