@@ -149,6 +149,17 @@ func (s *Store) applyMigrations(ctx context.Context, tx *sql.Tx, list []migratio
 		applied[id] = row
 		byVersion[row.Version] = id
 	}
+	compatVersions := schemaCompatVersions(list)
+	legacyMax := int64(0)
+	timestampCount := 0
+	for _, candidate := range list {
+		if int64(candidate.Version) > legacyMax {
+			legacyMax = int64(candidate.Version)
+		}
+		if candidate.ID != "" {
+			timestampCount++
+		}
+	}
 	for _, m := range orderedMigrations(list) {
 		id := m.Identity()
 		sum := migrationChecksum(m)
@@ -168,20 +179,33 @@ func (s *Store) applyMigrations(ctx context.Context, tx *sql.Tx, list []migratio
 		}
 		version := int64(m.Version)
 		if m.ID != "" {
-			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(version),0)+1 FROM schema_migrations`).Scan(&version); err != nil {
-				return fmt.Errorf("bridgedb: allocate compatibility version for %s: %w", id, err)
-			}
-			// Timestamp migrations always sort above every frozen legacy
-			// version. CurrentSchemaVersion is the binary's expected
-			// high-water, not a floor applied on top of the ledger.
-			legacyMax := int64(0)
-			for _, candidate := range list {
-				if int64(candidate.Version) > legacyMax {
-					legacyMax = int64(candidate.Version)
+			// Prefer the deterministic chronological slot so repairing a
+			// missing middle timestamp migration does not push the ledger
+			// high-water above CurrentSchemaVersion. If that slot was
+			// already claimed by an older branch merge, take the lowest
+			// free compatibility slot above the legacy high-water; only
+			// fall back to MAX+1 if the canonical range is exhausted.
+			if canonical := int64(compatVersions[id]); canonical > legacyMax {
+				if _, used := byVersion[canonical]; !used {
+					version = canonical
 				}
 			}
-			if version <= legacyMax {
-				version = legacyMax + 1
+			if version == 0 {
+				maxSlot := legacyMax + int64(timestampCount)
+				for candidate := legacyMax + 1; candidate <= maxSlot; candidate++ {
+					if _, used := byVersion[candidate]; !used {
+						version = candidate
+						break
+					}
+				}
+			}
+			if version == 0 {
+				if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(version),0)+1 FROM schema_migrations`).Scan(&version); err != nil {
+					return fmt.Errorf("bridgedb: allocate compatibility version for %s: %w", id, err)
+				}
+				if version <= legacyMax {
+					version = legacyMax + 1
+				}
 			}
 			if version <= 0 {
 				return fmt.Errorf("%w: compatibility version overflow for %s", ErrInvalid, id)
