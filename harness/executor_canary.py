@@ -39,6 +39,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import os
 import re
@@ -51,6 +52,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
+from urllib.parse import urlsplit
 
 PASS = "PASS"
 FAIL = "FAIL"
@@ -81,6 +83,8 @@ ACP_ENV_NAME_RE = re.compile(r"acp-[A-Za-z0-9_.-]+\.env")
 #: Deliberately strict: a random filename such as ``acp-remote.env.example``
 #: in some other process's argv is not an external session identity.
 ACP_ENV_RE = re.compile(r"(?:^|\s)acp-env\s+\S*/acp-([A-Za-z0-9_.-]+)\.env(?:\s|$)")
+#: A real lane registers over a secure tunnel; plain ws:// is shadow/off-band.
+TRUE_LANE_SCHEMES = {"wss"}
 
 
 @dataclass(frozen=True)
@@ -525,7 +529,59 @@ def useful_transcript_growth(path: Path, old_size: int, new_size: int) -> tuple[
 # ---------------------------------------------------------------------------
 
 
-def judge_registration(serve: ServeEvidence | None) -> Check:
+def _url_host(value: str) -> str:
+    try:
+        return urlsplit(value).hostname or ""
+    except ValueError:
+        return ""
+
+
+def _is_loopback_host(host: str) -> bool:
+    """True for localhost/loopback literals; a shadow relay is not a lane."""
+
+    if not host:
+        return False
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _display_url(value: str) -> str:
+    """Strip userinfo before a relay URL is printed."""
+
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return "<unparseable-url>"
+    if not (parts.username or parts.password):
+        return value
+    host = parts.hostname or ""
+    if parts.port:
+        host = f"{host}:{parts.port}"
+    return f"{parts.scheme}://{host}{parts.path}"
+
+
+def _normalize_tunnel(value: str) -> str:
+    return value.strip().rstrip("/")
+
+
+def judge_registration(
+    serve: ServeEvidence | None,
+    *,
+    expected_names: Iterable[str] = (),
+    expected_tunnels: Iterable[str] = (),
+) -> Check:
+    """Judge a *true lane* registration, not merely a live process.
+
+    A serve process that exists but is not registered on the relay (no
+    ``-connect``, plain ``ws://``, loopback relay) is shadow/off-band: it may
+    still spawn agents, but its descendants must not be counted as real-lane
+    evidence.  Optional expected identity comes from executor policy files.
+    """
+
     if serve is None:
         return Check("registration", UNKNOWN, "no bridge serve process visible")
     if not serve.connect:
@@ -536,20 +592,167 @@ def judge_registration(serve: ServeEvidence | None) -> Check:
         return Check(
             "registration",
             UNKNOWN,
-            f"serve pid={serve.pid} socket table unreadable (connect={serve.connect})",
+            f"serve pid={serve.pid} socket table unreadable (connect={_display_url(serve.connect)})",
         )
     if serve.established_remote < 1:
         return Check(
             "registration",
             FAIL,
-            f"serve pid={serve.pid} connect={serve.connect} has no established remote socket",
+            f"serve pid={serve.pid} connect={_display_url(serve.connect)} "
+            "has no established remote socket",
+        )
+    parts = urlsplit(serve.connect)
+    host = parts.hostname or ""
+    if parts.scheme not in TRUE_LANE_SCHEMES:
+        return Check(
+            "registration",
+            FAIL,
+            f"serve pid={serve.pid} name={serve.name} connect scheme={parts.scheme or '<missing>'} "
+            "is not wss (shadow/off-band)",
+        )
+    if _is_loopback_host(host):
+        return Check(
+            "registration",
+            FAIL,
+            f"serve pid={serve.pid} name={serve.name} connect host={host} "
+            "is loopback (shadow/off-band)",
+        )
+    names = {name for name in expected_names if name}
+    if names and serve.name not in names:
+        return Check(
+            "registration",
+            FAIL,
+            f"serve pid={serve.pid} name={serve.name} not in executor policy "
+            f"names={','.join(sorted(names))}",
+        )
+    tunnels = {_normalize_tunnel(tunnel) for tunnel in expected_tunnels if tunnel}
+    if tunnels and _normalize_tunnel(serve.connect) not in tunnels:
+        return Check(
+            "registration",
+            FAIL,
+            f"serve pid={serve.pid} connect={_display_url(serve.connect)} "
+            "is not declared by executor policy",
         )
     return Check(
         "registration",
         PASS,
-        f"serve pid={serve.pid} name={serve.name} connect={serve.connect} "
+        f"serve pid={serve.pid} name={serve.name} connect={_display_url(serve.connect)} "
         f"remote_sockets={serve.established_remote} children={serve.children}",
     )
+
+
+def require_true_lane(check: Check, registration: Check) -> Check:
+    """Never let a shadow/off-band executor contribute a real-lane PASS.
+
+    FAIL/UNKNOWN evidence is kept as-is; only PASS is demoted to UNKNOWN when
+    registration itself is not PASS.  No routing or traffic is switched.
+    """
+
+    if check.status == PASS and registration.status != PASS:
+        return Check(
+            check.name,
+            UNKNOWN,
+            f"not a true lane (registration={registration.status}); "
+            f"PASS demoted to UNKNOWN: {check.detail}",
+        )
+    return check
+
+
+def load_executor_policies(root: str | Path) -> tuple[list[dict[str, Any]], list[str]]:
+    """Load executor policy JSON files read-only; return (docs, short errors)."""
+
+    base = Path(root)
+    docs: list[dict[str, Any]] = []
+    errors: list[str] = []
+    try:
+        paths = sorted(base.glob("*.json"))
+    except OSError as exc:
+        return [], [f"{type(exc).__name__}"]
+    for path in paths:
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            errors.append(f"{path.name}: {type(exc).__name__}")
+            continue
+        if not isinstance(doc, Mapping):
+            errors.append(f"{path.name}: not-object")
+            continue
+        docs.append(dict(doc))
+    return docs, errors
+
+
+def judge_executor_policies(
+    docs: Sequence[Mapping[str, Any]], errors: Sequence[str] = ()
+) -> Check:
+    """Validate the registration declarations that a true lane must match."""
+
+    if errors:
+        return Check("executor_policy", FAIL, "invalid policy files=" + ",".join(errors[:8]))
+    if not docs:
+        return Check("executor_policy", FAIL, "no executor policy *.json")
+    problems: list[str] = []
+    names: list[str] = []
+    tunnels: set[str] = set()
+    for doc in docs:
+        name = str(doc.get("name") or "").strip()
+        label = name or "?"
+        if not name:
+            problems.append("policy missing name")
+        elif name in names:
+            problems.append(f"duplicate name={name}")
+        else:
+            names.append(name)
+        tunnel = str(doc.get("tunnel") or "").strip()
+        parts = urlsplit(tunnel)
+        if (
+            parts.scheme not in TRUE_LANE_SCHEMES
+            or not parts.hostname
+            or _is_loopback_host(parts.hostname)
+        ):
+            problems.append(f"{label}: tunnel is not a non-loopback wss URL")
+        else:
+            tunnels.add(_normalize_tunnel(tunnel))
+        listen = doc.get("listen")
+        if not isinstance(listen, Mapping):
+            problems.append(f"{label}: missing listen")
+        else:
+            for key in ("relay", "backend"):
+                port = listen.get(key)
+                if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+                    problems.append(f"{label}: bad listen.{key}")
+        roots = doc.get("roots")
+        if roots is not None and (
+            not isinstance(roots, list)
+            or not all(isinstance(root, str) and root.startswith("/") for root in roots)
+        ):
+            problems.append(f"{label}: bad roots")
+        sessions = doc.get("sessions")
+        if isinstance(sessions, Mapping) and "max" in sessions:
+            maximum = sessions["max"]
+            if isinstance(maximum, bool) or not isinstance(maximum, int) or maximum < 1:
+                problems.append(f"{label}: bad sessions.max")
+        concurrent = doc.get("max_concurrent")
+        if concurrent is not None and (
+            isinstance(concurrent, bool) or not isinstance(concurrent, int) or concurrent < 1
+        ):
+            problems.append(f"{label}: bad max_concurrent")
+    if problems:
+        return Check("executor_policy", FAIL, "; ".join(problems[:8]))
+    return Check(
+        "executor_policy",
+        PASS,
+        f"policies={len(docs)} names={','.join(sorted(names))} tunnels={len(tunnels)}",
+    )
+
+
+def policy_identity(
+    docs: Sequence[Mapping[str, Any]],
+) -> tuple[set[str], set[str]]:
+    """Return declared backend names and tunnel URLs from valid policies."""
+
+    names = {str(doc.get("name") or "").strip() for doc in docs} - {""}
+    tunnels = {str(doc.get("tunnel") or "").strip() for doc in docs} - {""}
+    return names, tunnels
 
 
 def judge_spawn(children: Sequence[ProcInfo]) -> Check:
@@ -767,21 +970,47 @@ def run_live(args: argparse.Namespace) -> int:
     print("MODE host-executor-witness (no shadow substitution; UNKNOWN != PASS)")
     procs = scan_procs(args.proc_root)
     serve = collect_serve(procs, args.proc_root)
-    checks: list[Check] = [judge_registration(serve)]
+
+    policy_check: Check | None = None
+    expected_names: set[str] = set()
+    expected_tunnels: set[str] = set()
+    if args.executor_policy_dir:
+        docs, errors = load_executor_policies(args.executor_policy_dir)
+        policy_check = judge_executor_policies(docs, errors)
+        if policy_check.status == PASS:
+            expected_names, expected_tunnels = policy_identity(docs)
+
+    registration = judge_registration(
+        serve, expected_names=expected_names, expected_tunnels=expected_tunnels
+    )
+    checks: list[Check] = []
+    if policy_check is not None:
+        checks.append(policy_check)
+    checks.append(registration)
+    lane_gate = registration
+    if policy_check is not None and policy_check.status != PASS:
+        lane_gate = Check(
+            "true_lane", policy_check.status, f"executor policy {policy_check.status}"
+        )
 
     root_pid = serve.pid if serve is not None else 0
     kids = descendants(procs, root_pid) if root_pid else []
-    checks.append(judge_spawn(kids))
+    checks.append(require_true_lane(judge_spawn(kids), lane_gate))
 
     ids = acp_env_ids(kids) if kids else {}
     ledger = load_dispatch_ledger(args.dispatch_ledger) if args.dispatch_ledger else None
-    checks.append(judge_external(ids, ledger, lane_id=args.lane_id, trace=args.trace))
+    checks.append(
+        require_true_lane(
+            judge_external(ids, ledger, lane_id=args.lane_id, trace=args.trace), lane_gate
+        )
+    )
 
     transcript_root = args.transcript_dir or _default_transcript_root()
     if args.spawn_cmd:
-        checks.append(_run_spawn_transcript(args.spawn_cmd, transcript_root, args.spawn_timeout))
+        transcript = _run_spawn_transcript(args.spawn_cmd, transcript_root, args.spawn_timeout)
     else:
-        checks.append(_observe_live_transcripts(transcript_root, args.observe_s))
+        transcript = _observe_live_transcripts(transcript_root, args.observe_s)
+    checks.append(require_true_lane(transcript, lane_gate))
 
     env_names = env_file_names(args.env_dir) if args.env_dir else []
     env_orphans: int | None
@@ -930,6 +1159,86 @@ def run_self_test() -> int:
         PASS,
     )
 
+    add(
+        "registration.plain_ws",
+        judge_registration(ServeEvidence(1, "ws://relay/v1/tunnel/register", "colab", 1)),
+        FAIL,
+    )
+    add(
+        "registration.loopback_relay",
+        judge_registration(ServeEvidence(1, "wss://127.0.0.1/v1/tunnel/register", "colab", 1)),
+        FAIL,
+    )
+    add(
+        "registration.name_not_declared",
+        judge_registration(
+            ServeEvidence(1, "wss://relay/v1/tunnel/register", "colab", 1),
+            expected_names={"other"},
+        ),
+        FAIL,
+    )
+    add(
+        "registration.tunnel_not_declared",
+        judge_registration(
+            ServeEvidence(1, "wss://relay/v1/tunnel/register", "colab", 1),
+            expected_tunnels={"wss://relay/other"},
+        ),
+        FAIL,
+    )
+    add(
+        "registration.identity_match",
+        judge_registration(
+            ServeEvidence(1, "wss://relay/v1/tunnel/register", "colab", 1),
+            expected_names={"colab"},
+            expected_tunnels={"wss://relay/v1/tunnel/register/"},
+        ),
+        PASS,
+    )
+
+    policy_good = {
+        "name": "colab",
+        "tunnel": "wss://colab.uglycat.cc/v1/tunnel/register",
+        "listen": {"relay": 18881, "backend": 19002},
+        "roots": ["/work", "/tmp"],
+        "sessions": {"max": 5},
+        "max_concurrent": 5,
+    }
+    add("policy.good", judge_executor_policies([policy_good]), PASS)
+    add("policy.none", judge_executor_policies([]), FAIL)
+    add("policy.load_error", judge_executor_policies([], ["bad.json: ValueError"]), FAIL)
+    add(
+        "policy.bad_tunnel",
+        judge_executor_policies([{**policy_good, "tunnel": "ws://127.0.0.1/x"}]),
+        FAIL,
+    )
+    add(
+        "policy.bad_listen",
+        judge_executor_policies([{**policy_good, "listen": {"relay": 0, "backend": 19002}}]),
+        FAIL,
+    )
+    add(
+        "policy.duplicate_name",
+        judge_executor_policies([policy_good, dict(policy_good)]),
+        FAIL,
+    )
+
+    shadow = Check("registration", FAIL, "no -connect")
+    add(
+        "true_lane.shadow_pass_demoted",
+        require_true_lane(Check("spawn", PASS, "spawned"), shadow),
+        UNKNOWN,
+    )
+    add(
+        "true_lane.shadow_fail_kept",
+        require_true_lane(Check("spawn", FAIL, "broken"), shadow),
+        FAIL,
+    )
+    add(
+        "true_lane.real_pass_kept",
+        require_true_lane(Check("spawn", PASS, "spawned"), Check("registration", PASS, "ok")),
+        PASS,
+    )
+
     failed = 0
     for name, got, want in cases:
         ok = got.status == want
@@ -985,6 +1294,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--lease-state",
         default="",
         help="optional lease state JSON (terminal reclaim fields)",
+    )
+    parser.add_argument(
+        "--executor-policy-dir",
+        default="",
+        help="executor policy dir (*.json) for true-lane registration identity",
     )
     parser.add_argument("--self-test", action="store_true", help="run fail-first judge fixtures")
     return parser

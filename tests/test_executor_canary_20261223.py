@@ -35,6 +35,68 @@ class JudgeTest(unittest.TestCase):
             ec.PASS,
         )
 
+    def test_registration_true_lane_identity(self):
+        good = ec.ServeEvidence(1, "wss://relay/v1/tunnel/register", "colab", 1)
+        self.assertEqual(
+            ec.judge_registration(ec.ServeEvidence(1, "ws://relay", "colab", 1)).status,
+            ec.FAIL,
+        )
+        self.assertEqual(
+            ec.judge_registration(ec.ServeEvidence(1, "wss://127.0.0.1/x", "colab", 1)).status,
+            ec.FAIL,
+        )
+        self.assertEqual(ec.judge_registration(good, expected_names={"other"}).status, ec.FAIL)
+        self.assertEqual(
+            ec.judge_registration(good, expected_tunnels={"wss://relay/other"}).status,
+            ec.FAIL,
+        )
+        self.assertEqual(
+            ec.judge_registration(
+                good,
+                expected_names={"colab"},
+                expected_tunnels={"wss://relay/v1/tunnel/register/"},
+            ).status,
+            ec.PASS,
+        )
+
+    def test_executor_policy_fail_first(self):
+        good = {
+            "name": "colab",
+            "tunnel": "wss://colab.uglycat.cc/v1/tunnel/register",
+            "listen": {"relay": 18881, "backend": 19002},
+            "roots": ["/work"],
+            "sessions": {"max": 5},
+            "max_concurrent": 5,
+        }
+        self.assertEqual(ec.judge_executor_policies([]).status, ec.FAIL)
+        self.assertEqual(ec.judge_executor_policies([], ["bad.json: ValueError"]).status, ec.FAIL)
+        self.assertEqual(ec.judge_executor_policies([good]).status, ec.PASS)
+        self.assertEqual(
+            ec.judge_executor_policies([{**good, "tunnel": "ws://127.0.0.1/x"}]).status,
+            ec.FAIL,
+        )
+        self.assertEqual(
+            ec.judge_executor_policies([{**good, "listen": {"relay": 0}}]).status,
+            ec.FAIL,
+        )
+        self.assertEqual(ec.judge_executor_policies([good, dict(good)]).status, ec.FAIL)
+
+    def test_shadow_pass_is_not_lane(self):
+        shadow = ec.Check("registration", ec.FAIL, "no -connect")
+        real = ec.Check("registration", ec.PASS, "ok")
+        self.assertEqual(
+            ec.require_true_lane(ec.Check("spawn", ec.PASS, "spawned"), shadow).status,
+            ec.UNKNOWN,
+        )
+        self.assertEqual(
+            ec.require_true_lane(ec.Check("spawn", ec.FAIL, "broken"), shadow).status,
+            ec.FAIL,
+        )
+        self.assertEqual(
+            ec.require_true_lane(ec.Check("spawn", ec.PASS, "spawned"), real).status,
+            ec.PASS,
+        )
+
     def test_spawn_fail_first(self):
         zombie = ec.ProcInfo(2, 1, "Z", ("node", "acp"))
         live = ec.ProcInfo(3, 1, "S", ("node", "acp"))
@@ -152,6 +214,23 @@ class CollectorTest(unittest.TestCase):
                 [{"external_id": "abc"}, {"data": {"external_id": "def"}}],
             )
             self.assertIsNone(ec.load_dispatch_ledger(Path(tmp) / "missing"))
+
+    def test_load_executor_policies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "colab.json").write_text(
+                json.dumps(
+                    {
+                        "name": "colab",
+                        "tunnel": "wss://colab.uglycat.cc/v1/tunnel/register",
+                        "listen": {"relay": 18881, "backend": 19002},
+                    }
+                )
+            )
+            (base / "broken.json").write_text("not-json")
+            docs, errors = ec.load_executor_policies(base)
+            self.assertEqual([doc["name"] for doc in docs], ["colab"])
+            self.assertEqual(errors, ["broken.json: JSONDecodeError"])
 
     def test_load_terminal_leases(self):
         with tempfile.TemporaryDirectory() as tmp:
