@@ -562,17 +562,21 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	json.NewEncoder(w).Encode(map[string]any{
-		"name":                s.cfg.Name,
-		"uptime_s":            int(time.Since(s.started).Seconds()),
-		"sessions":            atomic.LoadInt64(&s.sessions),
-		"max_sessions":        s.capacity().Limit,
-		"sessions_current":    snap.SessionsCurrent,
-		"sessions_total":      snap.SessionsTotal,
-		"reaps_queued":        snap.ReapsQueued,
-		"reaps_zombie":        snap.ReapsZombie,
-		"reaps_remote_idle":   snap.ReapsRemoteIdle,
-		"relay_health_checks": snap.RelayHealthChecks,
-		"memory":              metrics.MemorySnapshot(),
+		"name":                      s.cfg.Name,
+		"uptime_s":                  int(time.Since(s.started).Seconds()),
+		"sessions":                  atomic.LoadInt64(&s.sessions),
+		"max_sessions":              s.capacity().Limit,
+		"sessions_current":          snap.SessionsCurrent,
+		"sessions_total":            snap.SessionsTotal,
+		"reaps_queued":              snap.ReapsQueued,
+		"reaps_zombie":              snap.ReapsZombie,
+		"reaps_remote_idle":         snap.ReapsRemoteIdle,
+		"relay_health_checks":       snap.RelayHealthChecks,
+		"tool_result_truncated":     snap.ToolResultTruncated,
+		"tool_result_deduped":       snap.ToolResultDeduped,
+		"tool_result_breaker_trips": snap.ToolResultBreakerTrips,
+		"tool_result_omitted_bytes": snap.ToolResultOmittedBytes,
+		"memory":                    metrics.MemorySnapshot(),
 	})
 }
 

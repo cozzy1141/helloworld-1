@@ -6,6 +6,7 @@
 package fslock
 
 import (
+	"context"
 	"os"
 	"time"
 )
@@ -38,6 +39,29 @@ func LockTimeout(f *os.File, exclusive bool, timeout time.Duration) error {
 			return os.ErrDeadlineExceeded
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// LockContext 在 ctx 结束前重试取锁；ctx 结束返回 ctx.Err()。
+// 与 LockTimeout 的区别是能被取消（进程被 TERM、外层步骤超时），
+// 而不是拿着整包压缩的白等。
+func LockContext(ctx context.Context, f *os.File, exclusive bool) error {
+	t := time.NewTimer(0)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-t.C:
+		}
+		ok, err := tryLock(f, exclusive)
+		if err != nil {
+			return err
+		}
+		if ok {
+			return nil
+		}
+		t.Reset(20 * time.Millisecond)
 	}
 }
 

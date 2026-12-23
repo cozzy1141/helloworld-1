@@ -48,7 +48,12 @@ DEFAULT_APPLY_ACK_ENV = "BRIDGE_DISK_RETENTION_APPLY_ACK"
 DEFAULT_ALERT_COOLDOWN_SECONDS = 3600
 DEFAULT_LANE_INBOX_ROOT = "~/.local/state/bridge/lane-inbox"
 DEFAULT_SESSION_GIT_HISTORY_MAX_BYTES = 64 << 20
-SNAPSHOT_NAME_RE = re.compile(r"^snapshot-[0-9]+\.json$")
+# session-git 历史：旧明文 .json 与新 zstd .json.zst 并存（读取端兼容）。
+SNAPSHOT_NAME_RE = re.compile(r"^snapshot-[0-9]+\.json(\.zst)?$")
+try:  # 可选依赖：缺失时压缩历史按 uncertain 保守保留，绝不当成坏文件删除。
+    import zstandard as _zstandard
+except Exception:  # pragma: no cover - 环境相关
+    _zstandard = None
 HEX_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 APPLY_MANIFEST_SCHEMA = "bridge-disk-retention-apply-manifest/v1"
 APPLY_MANIFEST_NAME = "disk-retention-apply-manifest.json"
@@ -602,8 +607,13 @@ def _snapshot_repos(doc):
 
 def _read_session_git_doc(path):
     try:
-        with open(path, "r", encoding="utf-8") as fh:
-            doc = json.load(fh)
+        with open(path, "rb") as fh:
+            raw = fh.read()
+        if path.endswith(".zst"):
+            if _zstandard is None:
+                return None, "uncertain-zstd-unavailable"
+            raw = _zstandard.ZstdDecompressor().decompress(raw)
+        doc = json.loads(raw)
     except Exception as exc:
         return None, "uncertain-malformed-json:%s" % exc
     if not isinstance(doc, dict):

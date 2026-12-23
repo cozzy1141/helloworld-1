@@ -57,7 +57,16 @@ func WriteUnifiedStatus(ctx context.Context, store *bridgedb.Store, st *StatusFi
 			MetadataJSON: meta,
 		})
 	}
-	return store.SyncRelayGroups(ctx, groups, true)
+	if err := store.SyncRelayGroups(ctx, groups, true); err != nil {
+		return err
+	}
+	// The relay process owns both writes in this path. Counters go to the
+	// generic metrics samples so relay_groups keeps its metadata bound.
+	observedAt := st.Updated * 1000
+	if observedAt <= 0 {
+		observedAt = now
+	}
+	return store.ReplaceRelayWire(ctx, observedAt, relayWires(st))
 }
 
 func relayMetaJSON(st *StatusFile, g GroupStatus) (string, error) {

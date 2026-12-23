@@ -2214,6 +2214,7 @@ func (r *acpRunner) runMigratedSession(ctx context.Context, c *client.Client, ar
 			r.dispatchMu.Unlock()
 		},
 		StdinBase:            in.base,
+		TermDisplay:          termDisplayPolicyFromEnv(),
 		MaxAttempts:          1,
 		FirstAttempts:        1,
 		AbnormalCloseRetries: atoiOrTolerant(envOr("BRIDGE_ABNORMAL_CLOSE_RETRIES", "3"), 3),

@@ -8,6 +8,7 @@
 package archive
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -16,7 +17,6 @@ import (
 	"io"
 	"os"
 	"path"
-	"path/filepath"
 	"sort"
 	"strings"
 )
@@ -92,44 +92,10 @@ func walkWorkspaceEntries(dir string, opt Options, fn func(p, rel string, info o
 	if !fi.IsDir() {
 		return fmt.Errorf("archive: 工作区不是目录: %s", dir)
 	}
-	gi := LoadGitignore(dir)
-	return filepath.Walk(dir, func(p string, info os.FileInfo, err error) error {
-		if err != nil {
-			opt.skip("unreadable", p, err)
-			return nil
-		}
-		rel, err := filepath.Rel(dir, p)
-		if err != nil || rel == "." {
-			return nil
-		}
-		rel = filepath.ToSlash(rel)
-		if rel == WorkspaceManifestFile {
-			return nil
-		}
-		if _, skip := SkipDirs[info.Name()]; skip {
-			if info.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if SkipPattern(info.Name()) {
-			opt.skip("pattern", p, nil)
-			if info.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if gi != nil && gi.Match(rel, info.IsDir()) {
-			if info.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			opt.skip("nonregular", p, nil)
-			return nil
-		}
-		if opt.MaxFileSize > 0 && info.Size() > opt.MaxFileSize {
+	// walkWorkspace 已统一排除表/名字模式/根 .gitignore/软链/单文件上限；
+	// 它会把目录也交给回调，而 manifest/inventory 的历史契约只收常规文件。
+	return walkWorkspace(dir, opt, func(p, rel string, info os.FileInfo) error {
+		if info.IsDir() || rel == WorkspaceManifestFile {
 			return nil
 		}
 		return fn(p, rel, info)
@@ -144,8 +110,11 @@ func walkWorkspaceEntries(dir string, opt Options, fn func(p, rel string, info o
 func BuildWorkspaceManifest(dir string, opt Options) (*WorkspaceManifest, error) {
 	entries := make([]WorkspaceManifestEntry, 0, 256)
 	walkErr := walkWorkspaceEntries(dir, opt, func(p, rel string, info os.FileInfo) error {
-		sum, err := hashFileSHA256With(p, opt.open)
+		sum, err := hashFileSHA256WithContext(opt.context(), p, opt.open)
 		if err != nil {
+			if opt.context().Err() != nil {
+				return opt.context().Err()
+			}
 			opt.skip("unreadable", p, err)
 			return nil
 		}
@@ -262,13 +231,17 @@ func hashFileSHA256(p string) (string, error) {
 }
 
 func hashFileSHA256With(p string, open func(string) (*os.File, error)) (string, error) {
+	return hashFileSHA256WithContext(context.Background(), p, open)
+}
+
+func hashFileSHA256WithContext(ctx context.Context, p string, open func(string) (*os.File, error)) (string, error) {
 	f, err := open(p)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
 	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
+	if _, err := io.Copy(h, &ctxReader{ctx: ctx, r: f}); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil

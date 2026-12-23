@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/stickland1101/bridge/internal/client"
 )
 
@@ -254,7 +255,7 @@ func TestRemoteGitSnapshotCaptureAndStore(t *testing.T) {
 	hist, _ := os.ReadDir(histDir)
 	nHist := 0
 	for _, e := range hist {
-		if strings.HasPrefix(e.Name(), "snapshot-") && strings.HasSuffix(e.Name(), ".json") {
+		if isSnapshotHistoryName(e.Name()) {
 			nHist++
 		}
 	}
@@ -597,5 +598,97 @@ func TestPruneSnapshotHistoryByteBudget(t *testing.T) {
 	pruneSnapshotHistoryBudget(bigDir, 8, 100)
 	if _, err := os.Stat(filepath.Join(bigDir, bigName)); err != nil {
 		t.Fatalf("newest snapshot must always be kept: %v", err)
+	}
+}
+
+// TestSessionGitSnapshotHistoryZstd 是 fail-first 夹具：历史快照必须以 zstd
+// 落盘（压缩比 + 解压往返），且读取端同时兼容旧 .json 历史。
+func TestSessionGitSnapshotHistoryZstd(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	root := filepath.Join(home, ".local", "state", "bridge", "session-git")
+	trace, sid := "tr-zstd", "sid-zstd"
+	bigDiff := strings.Repeat("compressible diff line\n", 8192)
+	snap := &gitSnapshot{
+		Trace: trace, SID: sid, At: 1700000000, Head: "deadbeef", Branch: "b",
+		Dirty: true, Diff: bigDiff,
+		Repos: []snapshotRepo{{Path: "/lane", Head: "deadbeef", DiffStat: "1 file changed"}},
+	}
+	writeGitSnapshot(trace, sid, snap)
+
+	// 1) 新写历史必须是 zstd 压缩文件（.json.zst）。
+	histDir := filepath.Join(root, sid)
+	entries, err := os.ReadDir(histDir)
+	if err != nil {
+		t.Fatalf("历史目录未创建: %v", err)
+	}
+	var names []string
+	zstPath := ""
+	for _, e := range entries {
+		names = append(names, e.Name())
+		if strings.HasPrefix(e.Name(), "snapshot-") && strings.HasSuffix(e.Name(), ".json.zst") {
+			zstPath = filepath.Join(histDir, e.Name())
+		}
+	}
+	if zstPath == "" {
+		t.Fatalf("历史快照未 zstd 压缩, files=%v", names)
+	}
+	raw, err := os.ReadFile(zstPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.HasPrefix(raw, []byte{0x28, 0xb5, 0x2f, 0xfd}) {
+		t.Fatalf("缺 zstd frame magic: %x", raw[:min(8, len(raw))])
+	}
+
+	// 2) 解压往返：解出的 JSON 与写入快照一致。
+	dec, err := zstd.NewReader(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dec.Close()
+	plain, err := dec.DecodeAll(raw, nil)
+	if err != nil {
+		t.Fatalf("zstd 解压失败: %v", err)
+	}
+	var got gitSnapshot
+	if err := json.Unmarshal(plain, &got); err != nil {
+		t.Fatalf("解压内容非 JSON: %v", err)
+	}
+	if got.Head != snap.Head || got.Diff != bigDiff || len(got.Repos) != 1 || got.Repos[0].Path != "/lane" {
+		t.Fatalf("解压往返不一致: head=%q diffLen=%d repos=%+v", got.Head, len(got.Diff), got.Repos)
+	}
+
+	// 3) 压缩比：可压缩 JSON 至少应小于原始一半。
+	if len(raw)*2 >= len(plain) {
+		t.Fatalf("压缩比不足: zst=%d plain=%d", len(raw), len(plain))
+	}
+
+	// 4) 旧格式兼容读：只有旧 snapshot-*.json 时也能读回。
+	oldDir := filepath.Join(root, "sid-old")
+	oldSnap := &gitSnapshot{Trace: "tr-old", SID: "sid-old", At: 1700000001, Head: "oldhead"}
+	oldJSON, _ := json.Marshal(oldSnap)
+	if err := os.MkdirAll(oldDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(oldDir, "snapshot-00000000000000000001.json"), oldJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gotOld, oldPath := latestControlPlaneSnapshot("tr-old", "sid-old")
+	if gotOld == nil || gotOld.Head != "oldhead" {
+		t.Fatalf("旧格式 .json 兼容读失败: %+v path=%s", gotOld, oldPath)
+	}
+
+	// 5) 压缩历史也能经 latestControlPlaneSnapshot 读回（先移除根最新文件，
+	//    强制走历史目录而不是明文 latest 兼容路径）。
+	if err := os.Remove(filepath.Join(root, trace+".json")); err != nil {
+		t.Fatal(err)
+	}
+	gotHist, histPath := latestControlPlaneSnapshot(trace, sid)
+	if gotHist == nil || gotHist.Head != snap.Head || gotHist.Diff != bigDiff {
+		t.Fatalf("压缩历史读回失败: %+v path=%s", gotHist, histPath)
+	}
+	if !strings.HasSuffix(histPath, ".json.zst") {
+		t.Fatalf("预期从压缩历史读回, path=%s", histPath)
 	}
 }

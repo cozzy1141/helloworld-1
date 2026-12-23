@@ -154,7 +154,7 @@ func TestDecompressAllPlainZstd(t *testing.T) {
 
 func TestTruncatePreservesMarkersAndBoundsToolText(t *testing.T) {
 	dir := t.TempDir()
-	p, err := NewProcessor(TruncateConfig{MaxBytes: 300, HeadBytes: 100, TailBytes: 50, ArtifactDir: filepath.Join(dir, "art")})
+	p, err := NewProcessor(TruncateConfig{MaxBytes: 300, MaxBytesSource: "test:explicit", ReviewAtBytes: 300, HeadBytes: 100, TailBytes: 50, ArtifactDir: filepath.Join(dir, "art")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -201,5 +201,38 @@ func TestTruncatePreservesMarkersAndBoundsToolText(t *testing.T) {
 	st := p.Stats()
 	if st.Truncated == 0 || st.Deduped == 0 || st.Delta == 0 || st.ToolShare() == 0 {
 		t.Fatalf("stats=%+v", st)
+	}
+}
+
+// 0=不限：不设帽时大工具结果原样落盘（旧实现默认 8KB 估算帽，此夹具红）。
+func TestTruncateZeroMeansUnlimited(t *testing.T) {
+	p, err := NewProcessor(TruncateConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	big := strings.Repeat("z", 20<<10)
+	line := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"` + big + `"}}]}}}` + "\n"
+	out, err := p.ProcessLine([]byte(line))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(out), "bridge-truncated") {
+		t.Fatalf("0=不限时不应截断，out len=%d", len(out))
+	}
+	if !strings.Contains(string(out), big) {
+		t.Fatalf("大工具结果应原样保留，out len=%d", len(out))
+	}
+}
+
+// 正阈值必须带来源与复审触发：禁止估算帽。
+func TestTruncateCapRequiresSourceAndReview(t *testing.T) {
+	if _, err := NewProcessor(TruncateConfig{MaxBytes: 1024}); err == nil {
+		t.Fatal("没有来源的阈值应被拒绝")
+	}
+	if _, err := NewProcessor(TruncateConfig{MaxBytes: 1024, MaxBytesSource: "test"}); err == nil {
+		t.Fatal("没有复审触发的阈值应被拒绝")
+	}
+	if _, err := NewProcessor(TruncateConfig{MaxBytes: 1024, MaxBytesSource: "test", ReviewAtBytes: 1024}); err != nil {
+		t.Fatalf("带来源与复审触发应通过：%v", err)
 	}
 }

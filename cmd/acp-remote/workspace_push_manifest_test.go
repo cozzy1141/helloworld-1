@@ -53,7 +53,7 @@ func TestWorkspacePushManifestOnWritesSidecar(t *testing.T) {
 	t.Setenv("BRIDGE_WORKSPACE_PUSH_MANIFEST_DIR", manifestDir)
 	local := writeWorkspace(t, map[string]string{"a.txt": "hello", "sub/b.txt": "world"})
 	r, fc := workspaceModeRunner(t, local, "/work/sidecar")
-	if err := r.pushWorkspaceNowFrom(context.Background(), fc, local, "/work/sidecar", nil); err != nil {
+	if err := r.pushWorkspaceNowFrom(context.Background(), fc, local, "/work/sidecar", nil, false); err != nil {
 		t.Fatal(err)
 	}
 	if fc.pushed != 1 {
@@ -86,7 +86,7 @@ func TestWorkspacePushManifestShadowSkipsTarAndTransfer(t *testing.T) {
 	t.Setenv("BRIDGE_WORKSPACE_PUSH_MODE", "shadow")
 	local := writeWorkspace(t, map[string]string{"a.txt": "hello", "sub/b.txt": "world"})
 	r, fc := workspaceModeRunner(t, local, "/work/shadow")
-	if err := r.pushWorkspaceNowFrom(context.Background(), fc, local, "/work/shadow", nil); err != nil {
+	if err := r.pushWorkspaceNowFrom(context.Background(), fc, local, "/work/shadow", nil, false); err != nil {
 		t.Fatal(err)
 	}
 	if fc.pushed != 0 {
@@ -103,7 +103,7 @@ func TestWorkspacePushManifestOffSkipsSidecarAndTransfer(t *testing.T) {
 	t.Setenv("BRIDGE_WORKSPACE_PUSH_MODE", "off")
 	local := writeWorkspace(t, map[string]string{"a.txt": "hello"})
 	r, fc := workspaceModeRunner(t, local, "/work/off")
-	if err := r.pushWorkspaceNowFrom(context.Background(), fc, local, "/work/off", nil); err != nil {
+	if err := r.pushWorkspaceNowFrom(context.Background(), fc, local, "/work/off", nil, false); err != nil {
 		t.Fatal(err)
 	}
 	if fc.pushed != 0 {
@@ -118,7 +118,7 @@ func TestWorkspacePushManifestRejectsInvalidMode(t *testing.T) {
 	t.Setenv("BRIDGE_WORKSPACE_PUSH_MODE", "shdaow")
 	local := writeWorkspace(t, map[string]string{"a.txt": "hello"})
 	r, fc := workspaceModeRunner(t, local, "/work/invalid")
-	err := r.pushWorkspaceNowFrom(context.Background(), fc, local, "/work/invalid", nil)
+	err := r.pushWorkspaceNowFrom(context.Background(), fc, local, "/work/invalid", nil, false)
 	if err == nil {
 		t.Fatal("非法模式必须报错，不能静默回落到 on")
 	}
@@ -135,7 +135,7 @@ func TestWorkspacePushManifestNeverInsideSource(t *testing.T) {
 	// 显式把 sidecar 目录指到源目录内：必须拒绝，绝不写进源目录。
 	t.Setenv("BRIDGE_WORKSPACE_PUSH_MANIFEST_DIR", local)
 	r, fc := workspaceModeRunner(t, local, "/work/self")
-	if err := r.pushWorkspaceNowFrom(context.Background(), fc, local, "/work/self", nil); err == nil {
+	if err := r.pushWorkspaceNowFrom(context.Background(), fc, local, "/work/self", nil, false); err == nil {
 		t.Fatal("manifest 目录落在源目录内必须报错")
 	}
 	if _, err := os.Stat(local + "/workspace-push-manifests"); !os.IsNotExist(err) {
