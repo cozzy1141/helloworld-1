@@ -171,13 +171,21 @@ paths:{backends, sched}}`（只读、脱敏，不要求 admin；面板本身的�
 - **打分只用实测/自报字段**：内存总量与可用、cgroup 余量、核数、`load1`、
   在跑会话/上限、uptime、租约剩余寿命与排空、连续失败与冷却、最近 spawn 成功率、
   OS/路径能力。资源大、稳定、空闲的优先；租约临期/排空/冷却降权。
-  常驻机器靠“resident 稳定性权重”自然胜出，而不是写死第一名。
+- **来源权重是策略先验**：云服务器/云电脑（resident）`3`、Kaggle `2`、Colab `1`、
+  local `-1`（`source_weight=` 在决策行里可见）。负数来源不进入远端派发，只作最后
+  兜底；未列出的来源权重 `0` 并标 UNKNOWN，不猜数字。
+- **canary 未 PASS 不入候选**：`backends.json` 每台可写 `"canary": "pending" |
+  "pass" | "fail"`。`pending`/`fail`（及未知值）在候选准入处直接排除（原因码
+  `canary_pending`），不是打分降权；`pass` 或未登记（空串）保持旧行为。unicom
+  真机 canary PASS 之前必须保持非 `pass`。
 - **缺字段 = UNKNOWN，降权不排除**：不会把没上报当成 0 资源，也不会猜一个数字；
   决策行里 `unknown=[...]` 明列缺口，`downweight=[...]` 明列降权原因。
 - **不设固定槽位帽**：执行端报 `max_sessions=0` 表示不限；只有实测失败
   （连续失败阈值 + 冷却）才熔断退避。
 - **决策日志**：每台一行 `DYN-ROUTE candidate=... score=... resource=...
   stability=... ... inputs=[...] unknown=[...] downweight=[...]`，并附
-  `DYN-SHADOW old=[...] new=[...] changed=...` 与旧决策逐条对比，灰度期可直接回放。
+  `DYN-SHADOW old=[...] new=[...] changed=...` 与旧决策逐条对比。
+- **评分回放**：决策行自带 `now` 与全部原始输入；`bridge sched replay -file
+  <log>`（或 stdin）逐行重算分数并对账，任一台对不上即非零退出。
 
 动态模式不改 `backends.json` 的在线真相源：掉线后端仍在选路时被现探测滤掉。

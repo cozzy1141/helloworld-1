@@ -51,6 +51,9 @@ const (
 	WaitReasonRemoteDisabled   = "remote_disabled"
 	WaitReasonControlPlane     = "control_plane_excluded"
 	WaitReasonAffinityWait     = "affinity_wait"
+	// WaitReasonCanaryPending：执行端 canary 未 PASS（pending/fail/未知），
+	// 在候选准入处直接排除，不进入打分。
+	WaitReasonCanaryPending = "canary_pending"
 	// PIN-1 pin 原因码：strict 候选过滤未命中 / 代次不符 / strict 排队超时。
 	WaitReasonPinMismatch   = "pin_mismatch"
 	WaitReasonPinGeneration = "pin_generation_mismatch"
@@ -108,6 +111,8 @@ func WaitReasonText(code string) string {
 		return "控制平面本机后端不参与执行端分级派发"
 	case WaitReasonAffinityWait:
 		return "在等 affinity 后端恢复"
+	case WaitReasonCanaryPending:
+		return "执行端 canary 未通过，暂不派发"
 	case WaitReasonPinMismatch:
 		return "pin 目标租约不在当前候选集（strict 候选过滤未命中）"
 	case WaitReasonPinGeneration:
@@ -1648,7 +1653,7 @@ func (m *Manager) rankCandidates(cs []Candidate, remoteAllowed bool, estMB int64
 				SpawnSuccess:    -1,
 			})
 		}
-		decisions := RankDynamic(inputs, now.Unix())
+		decisions := DynamicDispatchable(RankDynamic(inputs, now.Unix()))
 		ordered := make([]Candidate, 0, len(decisions))
 		for _, d := range decisions {
 			ordered = append(ordered, out[d.Input.Index])
