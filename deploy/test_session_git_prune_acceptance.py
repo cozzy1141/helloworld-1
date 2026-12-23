@@ -51,11 +51,12 @@ def tree_digest(root):
     return h.hexdigest()
 
 
-def snapshot_doc(sid, trace, at, dirty=False, repo=MISSING_REPO):
+def snapshot_doc(sid, trace, at, dirty=False, repo=MISSING_REPO,
+                 head="a" * 40):
     return {
         "version": 2, "sid": sid, "trace": trace, "at": at,
         "dirty": dirty,
-        "repos": [{"path": repo, "head": "a" * 40,
+        "repos": [{"path": repo, "head": head,
                    "branch": "fix/acceptance", "dirty": dirty}],
     }
 
@@ -125,6 +126,32 @@ class SessionGitPruneAcceptance(unittest.TestCase):
             age_path(p, 10)
             self.malformed_hist.append(p)
 
+        # Missing/malformed head on source-gone rows: cannot prove the
+        # snapshot is a safe recovery point, so every bad-head row is kept.
+        self.bad_head_dir = self.gitroot / "sid-bad-head"
+        self.bad_head_dir.mkdir()
+        self.bad_head_hist = []
+        for i in range(10):
+            head = "" if i == 0 else ("not-a-sha" if i == 1 else "a" * 40)
+            p = self.bad_head_dir / ("snapshot-%020d.json" % i)
+            p.write_text(json.dumps(snapshot_doc(
+                "sid-bad-head", "t-bad-head", self.old + i, head=head)))
+            age_path(p, 10)
+            self.bad_head_hist.append(p)
+
+        # Repo-level dirty on an old source-gone row (outside the newest-8
+        # contiguous protection): dirty is never a pruning candidate.
+        self.dirty_repo_dir = self.gitroot / "sid-dirty-repo"
+        self.dirty_repo_dir.mkdir()
+        self.dirty_repo_hist = []
+        for i in range(10):
+            p = self.dirty_repo_dir / ("snapshot-%020d.json" % i)
+            p.write_text(json.dumps(snapshot_doc(
+                "sid-dirty-repo", "t-dirty-repo", self.old + i,
+                dirty=(i == 0))))
+            age_path(p, 10)
+            self.dirty_repo_hist.append(p)
+
         # Expired session: idle far beyond the session retention window.
         self.expired_dir = self.gitroot / "sid-expired"
         self.expired_dir.mkdir()
@@ -140,16 +167,27 @@ class SessionGitPruneAcceptance(unittest.TestCase):
             snapshot_doc("sid-expired", "t-expired", self.very_old + 4)))
         age_path(self.expired_latest, 40)
 
-    def run_tool(self, *extra):
+    def policy_with(self, **session_git):
+        doc = json.loads(POLICY.read_text(encoding="utf-8"))
+        doc.setdefault("session_git", {}).update(session_git)
+        path = self.tmp / ("policy-%d.json" % len(list(self.tmp.glob(
+            "policy-*.json"))))
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        return path
+
+    def run_tool(self, *extra, policy=None, env=None, session_git_root=None):
         cmd = [sys.executable, str(TOOL),
                "--root", str(self.tree),
-               "--config", str(POLICY),
+               "--config", str(policy or POLICY),
                "--index", str(self.idx),
                "--lock", str(self.lock),
                "--state", str(self.state),
                "--now", str(time.time())] + list(extra)
+        if session_git_root is not None:
+            cmd += ["--session-git-root", str(session_git_root)]
         proc = subprocess.run(cmd, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, text=True, check=False)
+                              stderr=subprocess.PIPE, text=True,
+                              env=env, check=False)
         events = []
         for line in proc.stdout.splitlines():
             try:
@@ -170,6 +208,30 @@ class SessionGitPruneAcceptance(unittest.TestCase):
         found = [e for e in events if e.get("event") == "summary"]
         return found[-1] if found else {}
 
+    def dry_run(self):
+        proc, events = self.run_tool("--disk-free-gib", "5")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        return self.candidates(events), self.summary(events)
+
+    def test_missing_or_malformed_head_is_never_pruned(self):
+        cand, _ = self.dry_run()
+        for p in self.bad_head_hist[:2]:
+            self.assertNotIn(str(p), cand,
+                             "missing/malformed head must be kept: %s" % p)
+
+    def test_repo_dirty_is_never_pruned(self):
+        cand, _ = self.dry_run()
+        p = self.dirty_repo_hist[0]  # oldest row carries repo dirty=true
+        self.assertNotIn(str(p), cand, "dirty repo row must be kept: %s" % p)
+
+    def test_expired_session_keeps_newest_recovery_point(self):
+        cand, _ = self.dry_run()
+        self.assertNotIn(str(self.expired_hist[-1]), cand,
+                         "newest recovery point must survive expiry")
+        expected = {str(p) for p in self.expired_hist[:-1]}
+        expected.add(str(self.expired_latest))
+        self.assertEqual(set(cand) & expected, expected)
+
     def test_production_shape_prunes_without_losing_recovery_point(self):
         before = tree_digest(self.tree)
         proc, events = self.run_tool("--disk-free-gib", "5")
@@ -179,6 +241,14 @@ class SessionGitPruneAcceptance(unittest.TestCase):
         cand = self.candidates(events)
         s = self.summary(events)
         self.assertEqual(s.get("tier"), "critical")
+
+        # Machine-readable counters are emitted on a cold start (no state).
+        sg = s.get("session_git") or {}
+        self.assertGreater(sg.get("files", 0), 0, sg)
+        self.assertGreater(sg.get("bytes", 0), 0, sg)
+        self.assertGreater(sg.get("candidate_files", 0), 0, sg)
+        self.assertGreater(sg.get("protected_files", 0), 0, sg)
+        self.assertGreater(sg.get("source_gone_files", 0), 0, sg)
 
         # Old idle source-gone session: every history file except the newest
         # recovery point, and the redundant root latest, are reclaimable.
@@ -197,8 +267,21 @@ class SessionGitPruneAcceptance(unittest.TestCase):
             for p in protected:
                 self.assertNotIn(str(p), cand)
 
-        # Session beyond the retention window: whole history + latest.
-        expected_expired = {str(p) for p in self.expired_hist}
+        # Missing or malformed head is not provably source-gone: keep it,
+        # even when it is outside the newest-8 contiguous protection.
+        for p in self.bad_head_hist[:2]:
+            self.assertNotIn(str(p), cand,
+                             "missing/malformed head must be kept: %s" % p)
+
+        # Repo-level dirty rows are never candidates.
+        p = self.dirty_repo_hist[0]
+        self.assertNotIn(str(p), cand, "dirty repo row must be kept: %s" % p)
+
+        # Session beyond the retention window: older history + latest, but
+        # never the newest recovery point.
+        self.assertNotIn(str(self.expired_hist[-1]), cand,
+                         "newest recovery point must survive expiry")
+        expected_expired = {str(p) for p in self.expired_hist[:-1]}
         expected_expired.add(str(self.expired_latest))
         self.assertEqual(set(cand) & expected_expired, expected_expired)
 
@@ -225,7 +308,9 @@ class SessionGitPruneAcceptance(unittest.TestCase):
         self.assertFalse(self.old_hist[0].exists())
         self.assertTrue(self.old_hist[-1].exists())
         self.assertFalse(self.old_latest.exists())
-        self.assertFalse(any(p.exists() for p in self.expired_hist))
+        self.assertFalse(any(p.exists() for p in self.expired_hist[:-1]))
+        self.assertTrue(self.expired_hist[-1].exists(),
+                        "newest recovery point must survive expiry")
         self.assertFalse(self.expired_latest.exists())
         for protected in (self.inflight_hist, self.dirty_hist,
                           self.malformed_hist):
@@ -236,6 +321,67 @@ class SessionGitPruneAcceptance(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertEqual(self.summary(events3).get("reclaimed_bytes"), 0)
         self.assertEqual(self.summary(events3).get("actions"), 0)
+
+    def test_size_gate_keeps_newest_and_honors_history_budget(self):
+        repo = self.tmp / "repo"
+        repo.mkdir()
+
+        def git(*args):
+            subprocess.run(["git", "-C", str(repo)] + list(args),
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           check=True)
+
+        git("init", "-b", "main")
+        git("config", "user.email", "acceptance@example.invalid")
+        git("config", "user.name", "acceptance")
+        (repo / "f").write_text("x\n")
+        git("add", "f")
+        git("commit", "-m", "base")
+        head = subprocess.check_output(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+        sid = "sid-visible"
+        sgroot = self.tmp / "sg-size"
+        sgroot.mkdir()
+        for i in range(6):
+            p = sgroot / sid / ("snapshot-%020d.json" % i)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps({
+                "version": 2, "sid": sid, "trace": "t-visible",
+                "at": int(time.time() - (100 - i) * 3600), "dirty": False,
+                "repos": [{"path": str(repo), "head": head,
+                           "branch": "main", "dirty": False}],
+            }), encoding="utf-8")
+            p.write_bytes(p.read_bytes() + b" " * 900)
+            age_path(p, (100 - i) / 24.0)
+        policy = self.policy_with(history_max_bytes=2500, keep_per_session=8)
+        proc, events = self.run_tool("--disk-free-gib", "5", policy=policy,
+                                     session_git_root=sgroot)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        sg = self.summary(events).get("session_git") or {}
+        # 1KiB newest + 1KiB second fit; the third would exceed 2500 bytes.
+        self.assertEqual(sg.get("protected_files"), 2, sg)
+        self.assertGreaterEqual(sg.get("candidate_files", 0), 4, sg)
+
+    def test_escape_switch_halts_apply_with_zero_writes(self):
+        sid = "sid-escape"
+        for i in range(4):
+            p = self.gitroot / sid / ("snapshot-%020d.json" % i)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps(snapshot_doc(
+                sid, "t-escape", self.old + i)))
+            age_path(p, 10)
+        before = tree_digest(self.tree)
+        env = dict(os.environ, BRIDGE_DISK_RETENTION_DISABLED="1")
+        proc, events = self.run_tool("--disk-free-gib", "5", "--apply",
+                                     "--apply-ack", APPLY_ACK, env=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        s = self.summary(events)
+        self.assertEqual(s.get("escape"), "on")
+        self.assertTrue(s.get("halted"), s)
+        self.assertEqual(s.get("reclaimed_bytes"), 0)
+        self.assertEqual(tree_digest(self.tree), before)
+        for name in (self.idx, self.lock, self.state):
+            self.assertFalse(name.exists(), name)
 
 
 if __name__ == "__main__":
