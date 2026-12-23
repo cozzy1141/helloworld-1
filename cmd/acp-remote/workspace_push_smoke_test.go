@@ -72,9 +72,10 @@ func TestWorkspacePushSmokeThreeModes(t *testing.T) {
 			t.Setenv("BRIDGE_WORKSPACE_PUSH_MANIFEST_DIR", manifestDir)
 			c := &tarWorkspaceClient{spoolDir: spoolDir}
 			r := &acpRunner{
-				f:    &acpFlags{syncMode: "push", syncMaxMB: 64},
-				cfg:  &acpConfig{localCwd: local, remoteCwd: "/work/smoke", trace: "t-smoke"},
-				logf: t.Logf,
+				f:                  &acpFlags{syncMode: "push", syncMaxMB: 64},
+				cfg:                &acpConfig{localCwd: local, remoteCwd: "/work/smoke", trace: "t-smoke", lane: "lane-smoke"},
+				dispatchExternalID: "session-smoke",
+				logf:               t.Logf,
 			}
 			_, transferred, err := r.pushWorkspaceWithMode(context.Background(), c, "smoke", local, "/work/smoke", 64<<20)
 			if err != nil {
