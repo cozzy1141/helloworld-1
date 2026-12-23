@@ -104,6 +104,16 @@ APPLY_RULES = {
         "regenerable": True, "rollback_kind": "verify-bridge-db",
     },
 }
+# Unified-retention ops are owned by deploy/retention_unified.py: each has a
+# verified archive/delete helper and is recorded in the unified manifest and
+# retention_audit.  They are deliberately not part of the regenerable-only
+# apply-manifest allowlist above, but they are known ops (not a bypass for
+# arbitrary names), so apply still fails closed for anything else.
+UNIFIED_APPLY_OPS = {
+    "claude_archive", "rotate_audit_log", "delete_audit_archive",
+    "delete_db_bak", "delete_acp_binary", "delete_docker_image",
+    "delete_docker_container",
+}
 
 
 def _load_module(name, filename):
@@ -125,6 +135,7 @@ SB = _load_module("bridge_session_backups_retention",
 WM = _load_module("bridge_disk_watermark_governor",
                   "disk-watermark-governor.py")
 LI = _load_module("bridge_lane_inbox", "lane_inbox.py")
+RU = _load_module("bridge_retention_unified", "retention_unified.py")
 
 
 def _truthy(raw):
@@ -236,9 +247,26 @@ def _resolve_roots(policy, args):
     manifest = _expand(args.manifest) if getattr(args, "manifest", None) else (
         os.path.join(os.path.dirname(os.path.abspath(state)),
                      APPLY_MANIFEST_NAME))
+    cl = policy.get("claude_projects", {}) if policy else {}
+    al = policy.get("audit_log", {}) if policy else {}
+    dbk = policy.get("db_baks", {}) if policy else {}
+    ab = policy.get("acp_binaries", {}) if policy else {}
+    dk = policy.get("docker", {}) if policy else {}
+    claude = (os.path.join(base, "claude-projects") if base else
+              _expand(cl.get("root", "~/.claude/projects")))
+    audit_root = (os.path.join(base, "audit-log") if base else
+                  _expand(al.get("root", "~/.local/state/bridge")))
+    db_bak_root = (os.path.join(base, "db-baks") if base else
+                   _expand(dbk.get("root", "~/.local/state/bridge")))
+    binaries = (os.path.join(base, "acp-binaries") if base else
+                _expand(ab.get("root", "~/.local/share/codeg/acp-binaries")))
+    docker_inventory = (os.path.join(base, "docker-images.json") if base else
+                        _expand(dk.get("inventory_path", "")))
     return {"transcripts": acp, "pi": pi, "backups": backups,
             "session_git": git, "lane_inbox": lane_inbox,
-            "bridge_db": bridge_db,
+            "bridge_db": bridge_db, "claude_projects": claude,
+            "audit_log": audit_root, "db_baks": db_bak_root,
+            "acp_binaries": binaries, "docker_inventory": docker_inventory,
             "index": index, "lock": lock, "state": state,
             "manifest": manifest}
 
@@ -382,18 +410,36 @@ def _walk_regular(root, suffix):
     return sorted(found)
 
 
-def _plan_transcripts(policy, roots, now, tier, actions, plans, summary):
+def _accel_hours(policy, tier, key):
+    """Low-watermark acceleration; 0/absent means no acceleration override."""
+    guards = policy.get("guards", {}) if isinstance(policy, dict) else {}
+    accel = guards.get("watermark_accel", {}) if isinstance(guards, dict) else {}
+    if not isinstance(accel, dict) or not accel.get("enabled", True):
+        return None
+    tiers = accel.get("tiers") or ["low", "critical"]
+    if tier not in tiers:
+        return None
+    raw = accel.get(key)
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if val > 0 else None
+
+
+def _plan_transcripts(policy, roots, now, tier, actions, plans, summary,
+                      codeg=None):
     tcfg = policy.get("transcripts", {})
     days = int(tcfg.get("archive_after_days", 14))
     settle = float(tcfg.get("settle_seconds", 1.0))
     retention_days = float(tcfg.get("archive_retention_days", 90))
-    try:
-        sacfg = SA.resolve_config(str(days), str(settle), env={})
-    except Exception:
-        sacfg = {"archive_after_days": max(days, SA.RECENT_GUARD_DAYS),
-                 "settle_seconds": settle, "warnings": []}
-    for warning in sacfg.get("warnings", []):
-        _emit(SA_OUT, "warning", warning=warning)
+    rg_raw = tcfg.get("recent_guard_hours")
+    recent_guard_h = float(rg_raw) if rg_raw is not None else days * 24.0
+    accel = _accel_hours(policy, tier, "transcripts_recent_guard_hours")
+    if accel is not None:
+        recent_guard_h = min(recent_guard_h, accel)
+    if codeg is None:
+        codeg = RU.CodegStateResolver("")
     index_records = _load_index_records(roots["index"])
     old_archives = []
     archive_jobs = []
@@ -421,8 +467,15 @@ def _plan_transcripts(policy, roots, now, tier, actions, plans, summary):
                 st = os.lstat(path)
             except OSError:
                 continue
-            raw, reason, _, tail = SA._classify(path, source, sacfg, now)
-            if raw == "candidate":
+            meta = SA._header_meta(path)
+            sid = (meta.get("conversation_id")
+                   or os.path.splitext(os.path.basename(path))[0])
+            db = codeg.lookup(sid)
+            tail = SA._tail_state(path, source)
+            age_h = (now - st.st_mtime) / 3600.0
+            decision, why = RU.transcript_decision(
+                tail, db, age_h, recent_guard_h, recent_guard_h)
+            if decision == "candidate":
                 try:
                     snap = SA.snapshot(path)
                     gz_size = SA.measure_gzip_size(path, st.st_mtime)
@@ -434,29 +487,22 @@ def _plan_transcripts(policy, roots, now, tier, actions, plans, summary):
                     continue
                 item_action = "archive" if actions["transcripts_archive"] \
                     else "skip"
-                item_reason = "settled-expired-archive" \
-                    if actions["transcripts_archive"] else \
-                    "defer-tier-%s-archive-disabled" % tier
+                item_reason = why if actions["transcripts_archive"] else \
+                    "defer-tier-%s-archive-disabled:%s" % (tier, why)
                 # fill bytes later after cap using temp var
                 archive_jobs.append({
                     "data_class": "transcripts", "path": path,
                     "action": item_action, "bytes": int(reclaimed),
+                    "file_bytes": int(st.st_size),
                     "reason": item_reason, "op": "transcript_archive",
                     "meta": {"source": source, "root": root, "snap": snap,
-                             "st": st, "tail": tail or {}},
+                             "st": st, "tail": tail or {},
+                             "codeg": db},
                     "mtime_ns": st.st_mtime_ns,
                 })
             else:
-                if raw == "skip-recent-guard":
-                    skip_reason = "in-flight-recent-mtime:%s" % reason
-                elif raw == "skip-inflight":
-                    skip_reason = "skip-inflight:%s" % reason
-                elif raw == "skip-not-expired":
-                    skip_reason = "not-expired:%s" % reason
-                else:
-                    skip_reason = "%s:%s" % (raw, reason)
                 _add_item(plans, "transcripts", path, "skip", 0,
-                          skip_reason, mtime_ns=st.st_mtime_ns)
+                          why, mtime_ns=st.st_mtime_ns)
         # already-archived expired .gz files
         for path in _walk_regular(root, ".jsonl.gz"):
             try:
@@ -786,7 +832,9 @@ def _session_git_limits(cfg):
     return {
         "keep_per_session": integer("keep_per_session", 8, 0),
         "history_max_bytes": _session_git_history_max_bytes(cfg),
-        "settled_after_hours": number("settled_after_hours", 24),
+        "settled_after_hours": number("settled_after_hours", 3),
+        "sidecar_settled_after_hours": number(
+            "sidecar_settled_after_hours", 3),
         "latest_max_age_hours": number("latest_max_age_hours", 72),
         "source_gone_after_hours": number("source_gone_after_hours", 168),
         "source_gone_keep_per_session": integer(
@@ -796,12 +844,44 @@ def _session_git_limits(cfg):
     }
 
 
-def _plan_session_git(policy, roots, now, tier, actions, plans, summary):
+def _codeg_session_gate(codeg, keys):
+    """Return (active|terminal|unknown|no-db, evidence) for session keys.
+
+    ACTIVE always wins.  This is evidence, not a merge decision: an unknown
+    session still goes through the existing merged/pushed/uncertain-keep
+    classifier, so a missing codeg row can never widen deletion.
+    """
+    if codeg is None:
+        return "no-db", {}
+    best = "no-db"
+    hit = {}
+    for key in keys:
+        if not key:
+            continue
+        res = codeg.lookup(key)
+        state = res.get("state") or "unknown"
+        if state == "active":
+            return "active", res
+        if state == "terminal":
+            best = "terminal"
+            hit = hit or res
+        elif state == "unknown" and best != "terminal":
+            best = "unknown"
+            hit = hit or res
+    return best, hit
+
+
+def _plan_session_git(policy, roots, now, tier, actions, plans, summary,
+                      codeg=None):
     cfg = policy.get("session_git", {})
     limits = _session_git_limits(cfg)
     keep = limits["keep_per_session"]
     history_max_bytes = limits["history_max_bytes"]
     settled_hours = limits["settled_after_hours"]
+    accel = _accel_hours(policy, tier, "session_git_settled_hours")
+    if accel is not None:
+        settled_hours = min(settled_hours, accel)
+    sidecar_hours = limits["sidecar_settled_after_hours"]
     latest_hours = limits["latest_max_age_hours"]
     source_gone_keep = limits["source_gone_keep_per_session"]
     session_max_age_hours = limits["session_max_age_hours"]
@@ -832,6 +912,7 @@ def _plan_session_git(policy, roots, now, tier, actions, plans, summary):
         "keep_per_session": keep,
         "history_max_bytes": history_max_bytes,
         "settled_after_hours": settled_hours,
+        "sidecar_settled_after_hours": sidecar_hours,
         "latest_max_age_hours": latest_hours,
         "source_gone_after_hours": limits["source_gone_after_hours"],
         "source_gone_keep_per_session": source_gone_keep,
@@ -921,8 +1002,13 @@ def _plan_session_git(policy, roots, now, tier, actions, plans, summary):
         newest_doc, newest_why = _read_session_git_doc(newest_path)
         newest_age_h = _snapshot_age_hours(
             None if newest_why else newest_doc, newest_st, now)
+        newest_sid, newest_trace, _ = _snapshot_meta(newest_doc or {})
+        gate_state, gate = _codeg_session_gate(
+            codeg, [newest_sid, newest_trace, name])
         inflight = ""
-        if newest_age_h < settled_hours:
+        if gate_state == "active":
+            inflight = "active:codeg=%s" % (gate.get("raw") or "in-flight")
+        elif newest_age_h < settled_hours:
             inflight = "keep-inflight-session:newest-age=%.2fh<%gh" % (
                 newest_age_h, settled_hours)
         elif name in recent_keys:
@@ -945,14 +1031,13 @@ def _plan_session_git(policy, roots, now, tier, actions, plans, summary):
             # Expiry may shorten history but never removes the newest
             # recovery point: one snapshot per session always survives.
             protected.add(newest_name)
-        elif keep > 0:
-            # Newest-first contiguous protection: keep at most keep
-            # snapshots AND at most history_max_bytes total (always keep
-            # the newest snapshot even if it alone exceeds the budget).
+        else:
+            # keep_per_session=0 means no count cap (0=unlimited); the byte
+            # budget still applies, and 0 history_max_bytes means unlimited.
             kept = 0
             kept_bytes = 0
             for n, _, st in reversed(hist_entries):
-                if kept >= keep:
+                if keep > 0 and kept >= keep:
                     break
                 if kept > 0 and history_max_bytes > 0 \
                         and kept_bytes + st.st_size > history_max_bytes:
@@ -1006,13 +1091,23 @@ def _plan_session_git(policy, roots, now, tier, actions, plans, summary):
 
     for name, path, st in latest_files:
         age_hours = _snapshot_age_hours(None, st, now)
-        if age_hours < latest_hours:
+        doc, why = _read_session_git_doc(path)
+        sid, trace, at = _snapshot_meta(doc or {})
+        gate_state, gate = _codeg_session_gate(
+            codeg, [sid, trace, name[:-5]])
+        if gate_state == "active":
             count_file(st, False, True, False)
             _add_item(plans, "session-git", path, "skip", 0,
-                      "keep-latest:age=%.2fh<%gh" % (age_hours, latest_hours),
+                      "active:codeg=%s" % (gate.get("raw") or "in-flight"),
                       mtime_ns=st.st_mtime_ns)
             continue
-        doc, why = _read_session_git_doc(path)
+        if age_hours < min(latest_hours, sidecar_hours):
+            count_file(st, False, True, False)
+            _add_item(plans, "session-git", path, "skip", 0,
+                      "keep-latest:age=%.2fh<%gh"
+                      % (age_hours, min(latest_hours, sidecar_hours)),
+                      mtime_ns=st.st_mtime_ns)
+            continue
         if why:
             count_file(st, False, False, False)
             count_skip(why)
@@ -1055,11 +1150,46 @@ def _plan_session_git(policy, roots, now, tier, actions, plans, summary):
                           mtime_ns=st.st_mtime_ns)
                 continue
         else:
-            # Orphan latest is the only recovery point for this session.
-            count_file(st, _snapshot_source_gone(doc), True, False)
-            _add_item(plans, "session-git", path, "skip", 0,
-                      "keep-latest-orphan:recovery-point",
-                      mtime_ns=st.st_mtime_ns)
+            matching_dir = (sessions.get(sid) is not None
+                            or sessions.get(trace) is not None
+                            or sessions.get(name[:-5]) is not None)
+            if matching_dir:
+                count_file(st, False, True, False)
+                _add_item(plans, "session-git", path, "skip", 0,
+                          "keep-latest-session:history-dir-present",
+                          mtime_ns=st.st_mtime_ns)
+                continue
+            if age_hours < sidecar_hours:
+                count_file(st, _snapshot_source_gone(doc), True, False)
+                _add_item(plans, "session-git", path, "skip", 0,
+                          "keep-latest-orphan:age=%.2fh<%gh"
+                          % (age_hours, sidecar_hours),
+                          mtime_ns=st.st_mtime_ns)
+                continue
+            state, reason, st2, _ = _classify_session_git_file(
+                path, now, c, integration_refs)
+            if state not in ("candidate", "source-gone"):
+                count_file(st, False, False, False)
+                _add_item(plans, "session-git", path, "skip", 0, reason,
+                          mtime_ns=st.st_mtime_ns)
+                continue
+            # A sidecar is a pointer: repo commits are the recovery payload.
+            # Settled orphan metadata is reclaimable; ACTIVE DB still blocks.
+            count_file(st, False, False, True)
+            reason = "%s:orphan-sidecar:db=%s" % (reason, gate_state)
+            if actions["reclaim_session_git"]:
+                candidates.append({
+                    "data_class": "session-git", "path": path,
+                    "action": "reclaim-session-git",
+                    "bytes": int(st.st_size), "reason": reason,
+                    "op": "delete_session_git",
+                    "meta": {"st": st}, "mtime_ns": st.st_mtime_ns,
+                })
+            else:
+                sg["deferred_files"] += 1
+                _add_item(plans, "session-git", path, "skip", 0,
+                          "defer-tier-%s-would-reclaim-session-git" % tier,
+                          mtime_ns=st.st_mtime_ns)
             continue
         state, reason, st, _ = _classify_session_git_file(
             path, now, c, integration_refs)
@@ -1089,6 +1219,166 @@ def _plan_session_git(policy, roots, now, tier, actions, plans, summary):
 
     candidates.sort(key=lambda x: (x["mtime_ns"], x["path"]))
     plans.extend(candidates)
+
+
+def _claude_tail_state(path):
+    """Tail settle for claude project transcripts; unknown => unsettled."""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - SA.TAIL_WINDOW))
+            text = fh.read().decode("utf-8", "replace")
+    except OSError as exc:
+        return {"settled": False, "reason": "tail-read-error:%s" % exc,
+                "last_kind": ""}
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return {"settled": False, "reason": "tail-empty", "last_kind": ""}
+    last = None
+    last_kind = ""
+    for raw in reversed(lines):
+        try:
+            rec = json.loads(raw)
+        except ValueError:
+            return {"settled": False, "reason": "tail-partial",
+                    "last_kind": last_kind}
+        if not isinstance(rec, dict):
+            continue
+        kind = str(rec.get("type") or "")
+        if kind in ("summary", "file-history-snapshot", "queue-operation"):
+            continue
+        last = rec
+        last_kind = kind
+        break
+    if last is None:
+        return {"settled": False, "reason": "tail-metadata-only",
+                "last_kind": ""}
+    if last_kind == "assistant":
+        stop = str((last.get("message") or {}).get("stop_reason") or "")
+        if stop in ("end_turn", "stop_sequence"):
+            return {"settled": True, "reason": "claude-assistant:%s" % stop,
+                    "last_kind": "assistant:%s" % stop}
+        return {"settled": False, "reason": "claude-assistant:%s"
+                % (stop or "tool-or-unknown"),
+                "last_kind": "assistant:%s" % (stop or "?")}
+    if last_kind == "user":
+        return {"settled": False, "reason": "claude-user-tail",
+                "last_kind": "user"}
+    return {"settled": False, "reason": "claude-tail:%s" % last_kind,
+            "last_kind": last_kind}
+
+
+def _plan_claude_projects(policy, roots, now, tier, actions, plans, summary):
+    cfg = policy.get("claude_projects", {})
+    root = roots["claude_projects"]
+    ok, why = _safe_root_for_scan(root)
+    if not ok:
+        if why == "missing":
+            # Optional unified source: absence is reported by the manifest
+            # (present=false), not counted against the legacy root budget.
+            _emit(SA_OUT, "source_missing", data_class="claude-projects",
+                  root=root)
+        else:
+            summary["errors"] += 1
+            _emit(SA_OUT, "error", data_class="claude-projects", root=root,
+                  error=why)
+        return
+    summary["roots_scanned"] += 1
+    recent_h = float(cfg.get("recent_guard_hours", 24))
+    archive_after_h = float(cfg.get("archive_after_hours", 24))
+    retention_days = float(cfg.get("archive_retention_days", 90))
+    window = max(recent_h, archive_after_h)
+    for path in _walk_regular(root, ".jsonl"):
+        try:
+            st = os.lstat(path)
+        except OSError:
+            continue
+        age_h = (now - st.st_mtime) / 3600.0
+        tail = _claude_tail_state(path)
+        if age_h < window:
+            _add_item(plans, "claude-projects", path, "skip", 0,
+                      "in-flight-recent-mtime:age=%.2fh<%gh" % (age_h, window),
+                      mtime_ns=st.st_mtime_ns)
+            continue
+        if not tail["settled"]:
+            _add_item(plans, "claude-projects", path, "skip", 0,
+                      "skip-inflight:%s" % tail["reason"],
+                      mtime_ns=st.st_mtime_ns)
+            continue
+        try:
+            gz_size = SA.measure_gzip_size(path, st.st_mtime)
+            snap = SA.snapshot(path)
+        except Exception as exc:
+            _add_item(plans, "claude-projects", path, "skip", 0,
+                      "measure-error:%s" % exc, mtime_ns=st.st_mtime_ns)
+            continue
+        if actions["transcripts_archive"]:
+            plans.append({
+                "data_class": "claude-projects", "path": path,
+                "action": "archive-claude", "bytes": int(st.st_size - gz_size),
+                "file_bytes": int(st.st_size),
+                "reason": "settled-expired-archive:%s" % tail["reason"],
+                "op": "claude_archive",
+                "meta": {"source": "claude", "root": root, "snap": snap,
+                         "st": st, "tail": tail},
+                "mtime_ns": st.st_mtime_ns})
+        else:
+            _add_item(plans, "claude-projects", path, "skip", 0,
+                      "defer-tier-%s-archive-disabled" % tier,
+                      mtime_ns=st.st_mtime_ns)
+    for path in _walk_regular(root, ".jsonl.gz"):
+        try:
+            st = os.lstat(path)
+        except OSError:
+            continue
+        age_days = (now - st.st_mtime) / 86400.0
+        if age_days < retention_days:
+            _add_item(plans, "claude-projects", path, "skip", 0,
+                      "archive-retention-not-expired:%.2fd<%gd"
+                      % (age_days, retention_days), mtime_ns=st.st_mtime_ns)
+            continue
+        if not actions["delete_expired_archives"]:
+            _add_item(plans, "claude-projects", path, "skip", 0,
+                      "defer-tier-%s-delete-expired-archives" % tier,
+                      mtime_ns=st.st_mtime_ns)
+            continue
+        plans.append({
+            "data_class": "claude-projects", "path": path,
+            "action": "delete-expired-archive", "bytes": int(st.st_size),
+            "file_bytes": int(st.st_size),
+            "reason": "critical-expired-claude-archive",
+            "op": "delete_archive", "meta": {"st": st},
+            "mtime_ns": st.st_mtime_ns})
+
+
+def _plan_unified_sources(policy, roots, now, tier, actions, plans, summary):
+    """Plan the sources formerly owned by the seven hand cron scripts."""
+    def add(data_class, path, action, reclaim, reason, mtime_ns=0):
+        _add_item(plans, data_class, path, action, reclaim, reason,
+                  mtime_ns=mtime_ns)
+
+    _plan_claude_projects(policy, roots, now, tier, actions, plans, summary)
+    acfg = policy.get("audit_log", {})
+    RU.plan_audit_log(roots["audit_log"], acfg.get("files") or ["audit.log"],
+                      now, acfg, add, plans)
+    RU.plan_db_baks(roots["db_baks"], now, policy.get("db_baks", {}), add,
+                    plans, protected_paths=(roots["bridge_db"],))
+    RU.plan_acp_binaries(roots["acp_binaries"], now,
+                        policy.get("acp_binaries", {}), add, plans)
+    dcfg = policy.get("docker", {})
+    docker_source = roots.get("docker_inventory") or ""
+    if dcfg.get("enabled", True) and (os.path.isfile(docker_source)
+                                      or shutil.which("docker")):
+        try:
+            IR = _load_module("bridge_image_retention", "image-retention.py")
+        except Exception as exc:
+            summary["errors"] += 1
+            _emit(SA_OUT, "error", data_class="docker-images",
+                  error="image-retention-load:%s" % exc)
+            IR = None
+        RU.plan_docker(roots.get("docker_inventory"), now, dcfg, add, plans,
+                       image_module=IR)
 
 
 def _resolve_bridge_bin(policy, args):
@@ -1521,6 +1811,87 @@ def _apply_checkpoint_wal(item, policy, args):
     return True, actual, "wal-checkpoint:%s" % mode
 
 
+def _apply_claude_archive(item, roots, now):
+    path = item["path"]
+    meta = item["meta"]
+    snap = meta["snap"]
+    st = meta["st"]
+    try:
+        if SA.snapshot(path) != snap:
+            return False, 0, "changed-during-settle"
+        gz_path, bytes_in, bytes_out = SA._gzip_archive(path, snap)
+    except (RuntimeError, OSError) as exc:
+        return False, 0, "compress-failed:%s" % exc
+    record = {
+        "v": 1, "schema": SA.INDEX_SCHEMA,
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+        "source": "claude", "root": meta["root"],
+        "conversation_id": os.path.splitext(os.path.basename(path))[0],
+        "file_id": os.path.splitext(os.path.basename(path))[0],
+        "original_path": path, "archive_path": gz_path,
+        "bytes_in": bytes_in, "bytes_out": bytes_out,
+        "bytes_saved": max(0, bytes_in - bytes_out),
+        "mtime_ns": st.st_mtime_ns,
+        "age_days": round((now - st.st_mtime) / 86400.0, 4),
+        "last_kind": meta["tail"].get("last_kind") or "",
+        "reason": meta["tail"].get("reason") or "settled",
+        "action": "archive",
+    }
+    try:
+        SA.append_index(roots["index"], record)
+    except Exception as exc:
+        try:
+            os.unlink(gz_path)
+        except OSError:
+            pass
+        return False, 0, "index-error:%s" % exc
+    try:
+        if SA.snapshot(path) != snap:
+            return False, 0, "changed-after-archive:plain-kept"
+        os.unlink(path)
+    except OSError as exc:
+        return False, 0, "unlink-error:%s" % exc
+    return True, max(0, bytes_in - bytes_out), "archived:%s" % gz_path
+
+
+def _apply_rotate_audit(item):
+    ok, actual, detail = RU.rotate_audit_log(
+        item["path"], item["meta"]["st"], time.time(),
+        item["meta"].get("archive_prefix") or "audit-")
+    return ok, actual, detail
+
+
+def _apply_delete_audit_archive(item):
+    return RU.delete_verified(item["path"], item["meta"]["st"])
+
+
+def _apply_delete_db_bak(item):
+    return RU.delete_verified(item["path"], item["meta"]["st"])
+
+
+def _apply_delete_acp_binary(item):
+    root = os.path.dirname(item["path"])
+    return RU.delete_verified(item["path"], item["meta"]["st"],
+                             isdir=bool(item["meta"].get("isdir")),
+                             root=root)
+
+
+def _apply_docker_image(item):
+    rc, out, err = RU._run(["docker", "rmi", item["meta"]["image_id"]])
+    if rc != 0:
+        return False, 0, "docker-rmi-rc=%d:%s" % (
+            rc, (err or out).strip()[:200])
+    return True, int(item.get("bytes") or 0), "docker-rmi"
+
+
+def _apply_docker_container(item):
+    rc, out, err = RU._run(["docker", "rm", item["meta"]["container_id"]])
+    if rc != 0:
+        return False, 0, "docker-rm-rc=%d:%s" % (
+            rc, (err or out).strip()[:200])
+    return True, 0, "docker-rm"
+
+
 def _apply_cap(plans, cap_bytes, out):
     remaining = max(0, int(cap_bytes))
     cap_hits = 0
@@ -1940,8 +2311,10 @@ def _build_apply_manifest(policy, policy_path, roots, now, tier, cap,
         "tier": tier,
         "policy": policy_path,
         "policy_schema": (policy or {}).get("schema"),
-        "regenerable_only": True,
+        "regenerable_only": all(bool(e.get("regenerable")) for e in deleted)
+        if deleted else True,
         "guard_rules": sorted(APPLY_RULES.keys()),
+        "unified_apply_ops": sorted(UNIFIED_APPLY_OPS),
         "planned_reclaimed_bytes": int(planned_bytes),
         "reclaimed_bytes": int(reclaimed),
         "deleted_count": len(deleted),
@@ -2426,6 +2799,19 @@ def main(argv=None, out=print):
                              "(default: policy alerts.lane_inbox_root)")
     parser.add_argument("--bridge-db", default=None,
                         help="override bridge.db path (default: policy bridge_db.path)")
+    parser.add_argument("--codeg-db", default=None,
+                        help="codeg conversation DB for state evidence "
+                             "(default: policy codeg_db.path; missing => no-db "
+                             "fallback, never a deletion widening)")
+    parser.add_argument("--manifest", default=None,
+                        help="apply manifest JSON path (default: sibling of "
+                             "--state: disk-retention-apply-manifest.json); "
+                             "written atomically 0600 on apply, never on "
+                             "dry-run/escape/blocked apply")
+    parser.add_argument("--dry-run-manifest", default=None,
+                        help="write the unified dry-run manifest JSON here")
+    parser.add_argument("--apply-manifest", default=None,
+                        help="write the apply manifest JSON here")
     parser.add_argument("--bridge-bin", default=None,
                         help="bridge CLI path for db prune/checkpoint "
                              "(default: env BRIDGE_BIN / PATH / ~/.local/bin/bridge)")
@@ -2446,11 +2832,6 @@ def main(argv=None, out=print):
                              "exists (default: env "
                              "BRIDGE_DISK_RETENTION_DISABLED_FILE or "
                              "~/.local/state/bridge/disk-retention.disabled)")
-    parser.add_argument("--manifest", default=None,
-                        help="apply manifest JSON path (default: sibling of "
-                             "--state: disk-retention-apply-manifest.json); "
-                             "written atomically 0600 on apply, never on "
-                             "dry-run/escape/blocked apply")
     args = parser.parse_args(argv)
     now = time.time() if args.now is None else args.now
     policy_path = args.config
@@ -2485,6 +2866,9 @@ def main(argv=None, out=print):
     manifest_schema = _manifest_schema(policy)
     if args.bridge_db:
         roots["bridge_db"] = _expand(args.bridge_db)
+    codeg_cfg = policy.get("codeg_db", {}) if isinstance(policy, dict) else {}
+    codeg_path = args.codeg_db or codeg_cfg.get("path") or ""
+    codeg = RU.CodegStateResolver(_expand(codeg_path), codeg_cfg)
     tier, free_bytes, probe_source = _resolve_tier(policy, args)
     actions = _tier_actions(policy, tier)
     defaults = policy.get("defaults", {})
@@ -2604,11 +2988,14 @@ def main(argv=None, out=print):
                        "delete_expired_archives": False,
                        "lane_inbox_cleanup": False,
                        "bridge_db_maintenance": False}
-        _plan_transcripts(policy, roots, now, tier, actions, plans, summary)
+        _plan_transcripts(policy, roots, now, tier, actions, plans, summary,
+                          codeg)
         _plan_backups(policy, roots, now, tier, actions, plans, summary)
-        _plan_session_git(policy, roots, now, tier, actions, plans, summary)
+        _plan_session_git(policy, roots, now, tier, actions, plans, summary,
+                          codeg)
         _plan_lane_inbox(policy, roots, now, tier, actions, plans, summary)
         _plan_bridge_db(policy, roots, tier, actions, plans, summary, args)
+        _plan_unified_sources(policy, roots, now, tier, actions, plans, summary)
         protection = _protected_allowlist(policy, policy_path)
         protected_hits = 0
         for item in plans:
@@ -2622,9 +3009,54 @@ def main(argv=None, out=print):
                 item["bytes"] = 0
                 item["op"] = None
                 protected_hits += 1
+        guards_cfg = policy.get("guards", {}) if isinstance(policy, dict) else {}
+        do_cfg = guards_cfg.get("deleted_open", {}) \
+            if isinstance(guards_cfg, dict) else {}
+        if not isinstance(do_cfg, dict):
+            do_cfg = {}
+        if do_cfg.get("enabled", True):
+            do_scan = RU.deleted_open_scan(
+                _expand(do_cfg.get("proc_root") or "/proc"))
+            deleted_guard = RU.deleted_open_guard(
+                do_scan, do_cfg.get("stop_dispatch_bytes", 2 << 30))
+        else:
+            deleted_guard = {"state": "ok", "bytes": 0, "files": 0,
+                             "stop_bytes": 0, "reason": "disabled"}
+        _emit(out, "deleted_open", state=deleted_guard["state"],
+              bytes=deleted_guard["bytes"], files=deleted_guard.get("files"),
+              stop_bytes=deleted_guard.get("stop_bytes"),
+              reason=deleted_guard.get("reason") or None)
+        if deleted_guard["state"] != "ok":
+            held = 0
+            for item in plans:
+                if item.get("op") == "transcript_archive" \
+                        and item["action"] != "skip":
+                    item["would_action"] = item["action"]
+                    item["action"] = "skip"
+                    item["reason"] = "dispatch-hold:deleted-open=%d>%d" % (
+                        deleted_guard["bytes"],
+                        deleted_guard["stop_bytes"])
+                    item["bytes"] = 0
+                    item["op"] = None
+                    held += 1
+            summary["dispatch_hold"] = held
+            if args.apply and do_cfg.get("signal_path"):
+                try:
+                    RU.write_json_atomic(_expand(do_cfg["signal_path"]), {
+                        "schema": "bridge-retention-dispatch-hold/v1",
+                        "ts": int(now), "state": "hold",
+                        "deleted_open_bytes": deleted_guard["bytes"],
+                        "stop_bytes": deleted_guard["stop_bytes"],
+                        "reason": deleted_guard.get("reason"),
+                    })
+                except OSError as exc:
+                    summary["errors"] += 1
+                    _emit(out, "error", error="dispatch-hold-write:%s" % exc)
         guard_blocked = 0
         for item in plans:
             if item["action"] == "skip":
+                continue
+            if item.get("op") in UNIFIED_APPLY_OPS:
                 continue
             ok_guard, why_guard, _rule = _validate_apply_item(
                 item, roots, policy, protection)
@@ -2657,6 +3089,35 @@ def main(argv=None, out=print):
               rounds_to_low=projection.get("rounds_to_low"),
               next_round_required=projection.get("next_round_required"),
               blockers=projection.get("blockers"))
+        run_id = "%s-%d" % (time.strftime("%Y%m%dT%H%M%SZ",
+                                        time.gmtime(now)), os.getpid())
+        plan_sha = RU.plan_sha256(plans)
+        source_roots = {
+            "transcripts": [roots["transcripts"], roots["pi"]],
+            "session-backups": [roots["backups"]],
+            "session-git": [roots["session_git"]],
+            "lane-inbox": [roots["lane_inbox"]],
+            "bridge-db": [roots["bridge_db"]],
+            "claude-projects": [roots["claude_projects"]],
+            "audit-log": [roots["audit_log"]],
+            "db-baks": [roots["db_baks"]],
+            "acp-binaries": [roots["acp_binaries"]],
+            "docker-images": [roots["docker_inventory"]],
+        }
+        manifest_base = RU.build_manifest(
+            mode, run_id, tier, now, policy_path, policy, source_roots, plans,
+            cap, cap_source, plan_sha,
+            guards={"deleted_open": deleted_guard,
+                    "dispatch_hold": summary.get("dispatch_hold", 0),
+                    "watermark_accel": guards_cfg.get(
+                        "watermark_accel", {})},
+            watermark=projection)
+        if not args.apply and args.dry_run_manifest:
+            try:
+                RU.write_json_atomic(_expand(args.dry_run_manifest), manifest_base)
+            except OSError as exc:
+                summary["errors"] += 1
+                _emit(out, "error", error="manifest-write:%s" % exc)
         manifest_path = roots["manifest"]
         manifest_why = ""
         if args.apply:
@@ -2717,6 +3178,7 @@ def main(argv=None, out=print):
                                      if it["action"] != "skip")
         deleted_records = []
         failed_records = []
+        applied_records = []
         for item in plans:
             if item["action"] == "skip":
                 _emit_item(out, item, mode)
@@ -2726,20 +3188,24 @@ def main(argv=None, out=print):
                 continue
             original_action = item["action"]
             rule = APPLY_RULES.get(item.get("op")) or {}
-            ok_guard, why_guard, rule2 = _validate_apply_item(
-                item, roots, policy, protection)
+            op = item.get("op")
+            if op in APPLY_RULES:
+                ok_guard, why_guard, rule2 = _validate_apply_item(
+                    item, roots, policy, protection)
+                rule = rule2 or rule
+            elif op in UNIFIED_APPLY_OPS:
+                ok_guard, why_guard = True, ""
+            else:
+                ok_guard, why_guard = False, "op-not-allowlisted:%s" % (op,)
             if not ok_guard:
                 ok, actual, detail = False, 0, "guard-blocked:%s" % why_guard
-                rule = rule2 or rule
             else:
-                rule = rule2 or rule
                 try:
                     if item["op"] == "transcript_archive":
                         ok, actual, detail = _apply_transcript_archive(
                             item, roots, now, settle)
                     elif item["op"] == "delete_archive":
-                        ok, actual, detail = _apply_delete_archive(
-                            item, roots, now)
+                        ok, actual, detail = _apply_delete_archive(item, roots, now)
                     elif item["op"] == "delete_backup":
                         ok, actual, detail = _apply_delete_backup(item)
                     elif item["op"] == "delete_session_git":
@@ -2755,6 +3221,21 @@ def main(argv=None, out=print):
                     elif item["op"] == "checkpoint_wal":
                         ok, actual, detail = _apply_checkpoint_wal(
                             item, policy, args)
+                    elif item["op"] == "claude_archive":
+                        ok, actual, detail = _apply_claude_archive(
+                            item, roots, now)
+                    elif item["op"] == "rotate_audit_log":
+                        ok, actual, detail = _apply_rotate_audit(item)
+                    elif item["op"] == "delete_audit_archive":
+                        ok, actual, detail = _apply_delete_audit_archive(item)
+                    elif item["op"] == "delete_db_bak":
+                        ok, actual, detail = _apply_delete_db_bak(item)
+                    elif item["op"] == "delete_acp_binary":
+                        ok, actual, detail = _apply_delete_acp_binary(item)
+                    elif item["op"] == "delete_docker_image":
+                        ok, actual, detail = _apply_docker_image(item)
+                    elif item["op"] == "delete_docker_container":
+                        ok, actual, detail = _apply_docker_container(item)
                     else:
                         ok, actual, detail = False, 0, "unknown-op"
                 except Exception as exc:
@@ -2772,6 +3253,10 @@ def main(argv=None, out=print):
                     "regenerable": bool(rule.get("regenerable", False)),
                     "rollback": _rollback_for_item(item, rule),
                 })
+                applied_records.append({
+                    "data_class": item["data_class"], "path": item["path"],
+                    "action": "apply-failed", "bytes": 0,
+                    "reason": item["reason"]})
                 _emit_item(out, item, "apply", applied=False)
                 continue
             item["bytes"] = int(actual)
@@ -2787,6 +3272,10 @@ def main(argv=None, out=print):
                 "regenerable": bool(rule.get("regenerable", False)),
                 "rollback": _rollback_for_item(item, rule),
             })
+            applied_records.append({
+                "data_class": item["data_class"], "path": item["path"],
+                "action": item["action"], "bytes": int(actual),
+                "reason": detail})
             _emit_item(out, item, "apply", applied=True)
         manifest_doc = None
         manifest_written = False
@@ -2805,6 +3294,58 @@ def main(argv=None, out=print):
                 _emit(out, "error",
                       error="manifest-write-failed:%s" % manifest_error,
                       path=manifest_path)
+
+        audit_info = {"db": roots["bridge_db"], "rows": 0,
+                      "status": "not-apply"}
+        if args.apply:
+            if RU.audit_table_exists(roots["bridge_db"]):
+                try:
+                    rows = RU.write_audit_rows(
+                        roots["bridge_db"], run_id, int(now * 1000), mode,
+                        tier, plan_sha, applied_records)
+                    audit_info = {"db": roots["bridge_db"], "rows": rows,
+                                  "status": "written"}
+                except Exception as exc:
+                    audit_info = {"db": roots["bridge_db"], "rows": 0,
+                                  "status": "error", "error": str(exc)}
+                    summary["errors"] += 1
+                    _emit(out, "error", error="retention-audit-write:%s" % exc)
+            else:
+                audit_info = {"db": roots["bridge_db"], "rows": 0,
+                              "status": "skipped",
+                              "reason": "table-missing:no-adhoc-schema"}
+        if args.apply and args.apply_manifest:
+            prior_sha = ""
+            prior_manifest = _expand(args.manifest) if args.manifest else ""
+            if prior_manifest and os.path.isfile(prior_manifest):
+                try:
+                    with open(prior_manifest, "r", encoding="utf-8") as fh:
+                        prior_sha = json.load(fh).get("plan_sha256") or ""
+                except (OSError, ValueError):
+                    prior_sha = ""
+            apply_doc = dict(manifest_base)
+            apply_doc["schema"] = RU.APPLY_MANIFEST_SCHEMA
+            apply_doc["mode"] = "apply"
+            apply_doc["plan_sha256"] = plan_sha
+            apply_doc["manifest_matches_plan"] = (
+                prior_sha == plan_sha) if prior_sha else True
+            apply_doc["manifest_source"] = (prior_manifest if prior_sha
+                                            else "self")
+            apply_doc["dry_run_plan_sha256"] = prior_sha or None
+            apply_doc["summary"] = {
+                "reclaimed_bytes": int(reclaimed),
+                "actions": int(action_count),
+                "planned_candidates": manifest_base["candidates_total"],
+            }
+            apply_doc["applied"] = applied_records
+            apply_doc["failed"] = [r for r in applied_records
+                                  if r["action"] == "apply-failed"]
+            apply_doc["audit"] = audit_info
+            try:
+                RU.write_json_atomic(_expand(args.apply_manifest), apply_doc)
+            except OSError as exc:
+                summary["errors"] += 1
+                _emit(out, "error", error="apply-manifest-write:%s" % exc)
 
         if not args.apply:
             reclaimed = sum(int(it["bytes"]) for it in plans
@@ -2833,6 +3374,13 @@ def main(argv=None, out=print):
                 "owner") if isinstance(policy, dict) else None),
             "reclaimed_bytes": int(reclaimed),
             "actions": int(action_count),
+            "run_id": run_id,
+            "plan_sha256": plan_sha,
+            "manifest": args.manifest,
+            "apply_manifest": args.apply_manifest,
+            "audit": audit_info,
+            "deleted_open": deleted_guard,
+            "dispatch_hold": summary.get("dispatch_hold", 0),
             "skipped": sum(1 for it in plans if it["action"] == "skip"),
             "missing_roots": summary["missing_roots"],
             "roots_scanned": summary["roots_scanned"],
