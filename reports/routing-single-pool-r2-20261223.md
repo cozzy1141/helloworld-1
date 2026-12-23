@@ -117,3 +117,28 @@ patch-equivalent 内容）后，从新 beta 头重建本分支再做单池接线
 - **lane_notify 不可用**：当前会话工具集只有文件/bash，没有 codeg-mcp 的 `lane_notify`，
   无法即时通知；阻塞状态以本报告和已推送分支为准。
 - **磁盘余量偏紧**：`/work` 所在租约盘 20G 容量、仅 4.0G 可用；后续解阻实跑前需先确认空间。
+
+## 迁移后复核（新租约，2026-12-23T14:24:58Z）
+
+- 上一条租约因网关错误中断，原 worktree `/work/bridge-wt-rsp-r2-20261223T2131-246285`
+  不在新主机；本分支已推送内容不变，复核基于远端 `d9a45a59`。
+- 新租约 Gate0：`hostname` → `c32846d7830c`（12 位 hex，租约正常形态）；
+  `ls /work` 有 `bridge`；`df -h /work /tmp` → `overlay 108G 3.5G 105G 4% /`，远高于 20G 拒绝线。
+  本 lane worktree：`/work/bridge-wt-rsp-r2-20261223T1424-78131`；
+  会话临时目录：`/tmp/rsp-r2-20261223T1424-78131`。
+- 重新 `ls-remote`（原文）：
+
+```
+4572fd03410ac65e835f7050135fe40f2479a257	refs/heads/beta
+52ec95cdbb31765616c611d060a02b7c3dd2aa2a	refs/heads/feat/dynamic-routing-cutover-20261223
+d9a45a59166198ffa349bbe73e757e5d5e1f7d1c	refs/heads/feat/routing-single-pool-r2-20261223
+```
+
+- 依赖仍不可解阻：merge-base `880dd982`；
+  `merge-base --is-ancestor 52ec95cd origin/beta` → rc=1；
+  `rev-list --left-right --count origin/beta...52ec95cd` → `72	3`；
+  `git cherry` 三条仍全为 `+`；beta 中依赖报告文件行数 0。
+- beta 已从旧报告基线 `bf580c5c` 移到 `4572fd03`；本分支相对 beta 为 `24	2`
+  （独有 2 个文档提交）。
+- 结论不变：**BLOCKED-DEP**，不发出 `ROUTING-SINGLE-POOL-R2-DONE`。
+  旧租约的磁盘余量告警（20G 盘剩 4G）在新租约不再适用。
