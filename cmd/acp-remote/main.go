@@ -3164,9 +3164,10 @@ var mcpTunnelStep = stepSpec{
 // of consuming the caller's total spawn budget. These are time budgets only,
 // never capacity/slot caps.
 const (
-	spawnPrepStepTimeout  = 30 * time.Second // artifact/config/sync/cred/env prep
-	spawnProbeStepTimeout = 12 * time.Second // adapter functional probe
-	spawnMCPTunnelTimeout = 15 * time.Second // wrapper upload/install/verify
+	spawnPrepStepTimeout     = 30 * time.Second  // artifact/config/sync/cred/env prep
+	spawnProbeStepTimeout    = 12 * time.Second  // adapter functional probe
+	spawnMCPTunnelTimeout    = 15 * time.Second  // wrapper upload/install/verify
+	spawnCheckoutStepTimeout = 150 * time.Second // checkout probe + partial clone repair
 )
 
 // handleStepError 是 artifacts/push/buildArgv 三步共用的失败处置：
@@ -3600,7 +3601,7 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		// 目录是可用 checkout。空仓/缺 origin/HEAD 无效/origin 不可达时不
 		// 绑定，先重推一次修复；仍坏就隔离该租约并换下一个。推送失败仍走
 		// 上面的 handleStepError，绑定被阻断。
-		stepCtx, stepCancel = context.WithTimeout(ctx, spawnPrepStepTimeout)
+		stepCtx, stepCancel = context.WithTimeout(ctx, spawnCheckoutStepTimeout)
 		err = r.ensureCheckoutReadyFor(stepCtx, c, b.Name, targetInstanceID(target), r.cfg.remoteCwd)
 		stepCancel()
 		if err != nil {
@@ -4338,6 +4339,12 @@ func checkoutDamageReason(p sched.CheckoutProbe) string {
 func (r *acpRunner) repairCheckout(ctx context.Context, c workspaceSyncClient, src workspaceSyncSource) (bool, error) {
 	if !sched.ValidCheckoutQuarantinePath(src.Remote) {
 		return true, nil
+	}
+	// 缺 .git 的租约不能靠 workspace_sync 修：同步恒排除 .git，重推只会留下
+	// 非 checkout 目录。先在租约侧用 capability 做 partial clone / 增量
+	// fetch（双 URL：github fetch + broker pushurl），修好后再由调用方复探。
+	if r.repairCheckoutByClone(ctx, c, src) {
+		return false, nil
 	}
 	if reason := r.workspaceSyncSourceSkipReason(src); reason != "" {
 		r.logWorkspaceSyncSkip("checkout-repair", reason, src, "")
