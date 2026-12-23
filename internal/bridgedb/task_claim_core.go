@@ -214,7 +214,12 @@ func (s *Store) AdmitTaskClaims(ctx context.Context, opts TaskClaimOptions) (Tas
 				prev.Replayed = true
 				prev.Claimed = 0
 				for i := range prev.Decisions {
+					// A replay grants nothing: never expose a claimed decision or
+					// the original plaintext fence, or a naive dispatcher could
+					// double-dispatch on the replayed record.
+					prev.Decisions[i].Claimed = false
 					prev.Decisions[i].ClaimToken = ""
+					prev.Decisions[i].Reason = "replayed"
 				}
 				res = prev
 				return nil

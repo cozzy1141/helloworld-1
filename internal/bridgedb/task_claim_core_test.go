@@ -58,6 +58,9 @@ func TestAdmitTaskClaimsConcurrentSameDedupKeySingleWinner(t *testing.T) {
 	for r := range rounds {
 		winners += r.Claimed
 		for _, d := range r.Decisions {
+			if r.Replayed && (d.Claimed || d.ClaimToken != "") {
+				t.Fatalf("replayed round grants a claim: %+v", d)
+			}
 			if d.Claimed {
 				claimedIDs[d.TaskID] = true
 				if d.ClaimToken != "" {
