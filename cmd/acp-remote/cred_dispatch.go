@@ -477,6 +477,18 @@ func (r *acpRunner) currentDispatchExternalID() string {
 	return strings.TrimSpace(r.dispatchExternalID)
 }
 
+// resolveDispatchRepo is the single repo-binding decision shared by credential
+// issuance and the candidate precheck. A per-repo lease map or folder map makes
+// the declaration an unsafe fallback: an unresolved workspace must not silently
+// mint bridge.
+func (r *acpRunner) resolveDispatchRepo(ctx context.Context, d *credDispatchIssuer) (repo, source string, err error) {
+	if r == nil || r.cfg == nil || d == nil {
+		return "", "", nil
+	}
+	multiRepo := len(d.cfg.LeaseTokenFiles) > 0 || len(d.cfg.FolderRepos) > 0
+	return selectDispatchRepo(ctx, r.currentSessionCwd(), r.cfg.localCwd, d.cfg.Spec.Repo, d.cfg.RepoPinned, d.cfg.FolderRepos, multiRepo)
+}
+
 // dispatchCredentialSpec resolves the expected binding without looking at any
 // token or taking an identity from /healthz. In lease mode the parent lease
 // capability is the binding; preflight.Target.Lease is the scheduler's
@@ -505,11 +517,7 @@ func (r *acpRunner) dispatchCredentialSpec(ctx context.Context, target preflight
 	}
 	spec.Session = r.currentDispatchExternalID()
 
-	// A per-repo lease map or folder map makes the declaration an unsafe
-	// fallback: an unresolved workspace must not silently mint bridge.
-	sessionCwd := r.currentSessionCwd()
-	multiRepo := len(d.cfg.LeaseTokenFiles) > 0 || len(d.cfg.FolderRepos) > 0
-	repo, source, err := selectDispatchRepo(ctx, sessionCwd, r.cfg.localCwd, spec.Repo, d.cfg.RepoPinned, d.cfg.FolderRepos, multiRepo)
+	repo, source, err := r.resolveDispatchRepo(ctx, d)
 	if err != nil {
 		return spec, source, fmt.Errorf("repo binding failed: %w", err)
 	}
