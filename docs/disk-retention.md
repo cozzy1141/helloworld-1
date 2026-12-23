@@ -111,6 +111,20 @@ python3 deploy/disk-retention.py --root /tmp/tree --config deploy/disk-retention
 存在对应 `action=archive` 记录、且当前 gzip 能完整解压并匹配 `bytes_in`；单轮 cap
 按计划顺序截断，剩余条目以 `round-cap` 跳过；所有删除前复验 inode/realpath/符号链接。
 
+**可再生白名单与 apply 清单/回滚**：所有破坏性动作必须先通过 `APPLY_RULES` fail-closed
+白名单（op/action/data_class/roots/文件类型/realpath/保护名单，dry-run 与 apply 同口径；
+plan 后、每个删除前再次复验），未列入的未知文件只报告不删除。`--apply` 在首个删除前
+预检 manifest 目标可原子写入（失败 rc=2、`skipped=manifest-preflight-failed`、零删），
+执行后原子写入 0600 `--manifest`（默认与 `--state` 同目录的
+`disk-retention-apply-manifest.json`，schema=`bridge-disk-retention-apply-manifest/v1`）：
+含 `mode=apply/tier/planned_reclaimed_bytes/reclaimed_bytes/deleted_count/deleted[]/failed[]`，
+每条记录 `path/bytes/reason/regenerable/rollback{kind,regenerable,instructions}`，顶层
+`rollback.instructions` 给出逃生开关 `BRIDGE_DISK_RETENTION_DISABLED=1` 与 retention 出口
+`python3 deploy/retention-apply-prod.py --exit-schedule` 及逐类恢复步骤。dry-run、escape、
+apply gate/retention exit 拒绝路径均不写 manifest；`retention-apply-prod.py` 透传
+`--manifest` 并在 evidence 记录 `manifest{path,schema,written,deleted_count,failed_count,sha256}`，
+apply 后 manifest 未写成即失败。
+
 ## 4. 定时接线与迁移序（统一单 writer，不双跑）
 
 仓库交付的定时接线是**单一破坏性 writer**（`deploy/disk-retention.py`）的活跃 apply 行；
@@ -311,6 +325,11 @@ keeper 在 `hcss-ecs-47d5` 控制面执行，生产启用前必须以现场 dry-
   （锁/状态/heartbeat/evidence/调度/树全不变），逃生仍优先零写；`--exit-schedule` 只删受管
   目标且保留无关文件/日志、与 `--apply` 冲突拒绝；隔离树真实 apply 回收字节 >0、归档+删除、
   备份裁到 3 份、evidence 0600 且 df before/after/delta 齐全。
+- `make test-disk-retention-r2-safety`（或 `python3 deploy/test_disk_retention_r2_safety.py`）：
+  R2 安全切片红先行夹具：超限 dry-run/apply 同口径对账与 0600 manifest、保留期边界
+  （14d 归档/90d 过期归档/索引缺失/校验失败）、in-flight 与不确定数据零删除、可再生白名单
+  拒绝未知 op/data_class/action/越界/符号链接/保护路径、默认 dry-run/escape 关闭与错 ack
+  零写、manifest 预检失败零删、wrapper 透传 manifest 且 evidence 记录 sha256。
 - 关联 PASS_TO_PASS 回归：`make test-session-backups-retention`、
   `make test-session-archive-retention`、`make test-disk-watermark-governor`、
   `make test-transcript-retention`、`make test-disk-memory-governance`、
