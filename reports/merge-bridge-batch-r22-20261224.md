@@ -166,3 +166,11 @@ workspace push，因此没有产生 push-shadow manifest / shadow 日志可供�
 
 merge 头为 `391130ef`。本报告提交后再推一次 beta；最终 beta 头以
 `git ls-remote origin refs/heads/beta` 为准（lane done 事件）。
+
+## 11. 认领单 / 部署后 canary
+
+- 本 lane 只合 beta，不部署；`truncate 默认 16KiB cap` 与 `fd 根治` 随部署生效。
+- 认领单状态：**PENDING（待部署）**。部署后 canary 必须同时验：
+  1. 真行截断：真实工具结果 `before > 16KiB`，输出信封 `retained_bytes <= cap`，artifact 可按 id 取回并与全文一致；
+  2. `deleted_fd = 0`：push 压包/取消路径结束后 `/proc/self/fd` 无 `bridge-push-* (deleted)`。
+- 本 lane 树内已复跑对应关键路径（见第 3 节：205048 -> 16663、`deleted_fds=0`），但生产部署后的 canary 不在本 lane，尚无数据，不预判。
