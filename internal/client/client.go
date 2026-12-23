@@ -847,6 +847,8 @@ func (c *Client) putTar(ctx context.Context, dest string, r io.Reader, size int6
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		// 先读再关：直接 Close 会让 transport 放弃这个连接（RST），
+		// 连接池里少一条可用连接，重试时又要重新握手。
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(msg)))
 	}
@@ -1039,6 +1041,11 @@ func (c *Client) PushDirStream(ctx context.Context, localDir, remoteDir string, 
 	// 顺序：先 Close（defer 后注册先执行），再 Remove（幂等，无副作用）。
 	defer os.Remove(path)
 	defer spool.Close()
+	// ctx 已结束就别再压包：否则取消/超时后仍会把整包写完，暂存 fd 一直
+	// 活到压缩结束（BRIDGE-PUSH-FD-LEAK-20261223 的 deleted_open 增长）。
+	if err := ctx.Err(); err != nil {
+		return 0, fmt.Errorf("打包 %s 前已取消: %w", localDir, err)
+	}
 
 	lw := &limitWriter{w: spool, max: maxBytes}
 	stats := &archive.SkipStats{}
@@ -1046,6 +1053,7 @@ func (c *Client) PushDirStream(ctx context.Context, localDir, remoteDir string, 
 		MaxFileSize: 256 << 20,
 		SkipStats:   stats,
 		Logf:        log.Printf,
+		Context:     ctx,
 	})
 	if stats.Any() {
 		log.Printf("push: %s skipped %s", localDir, stats)
