@@ -15,7 +15,7 @@ retention 平行的实现，而是把仓内已验证的归档、备份、水位�
 | tier 动作 | `normal`：仅归档；`low`：归档 + 备份清理 + 已结算且已推/已合 session-git 回收 + 已结算旧 lane-inbox 目录清理 + `bridge.db` lane_events/lane_inbox/WAL 维护；`critical`：再加“最旧已归档且过保留期的 `.jsonl.gz`”删除 | 每轮都显式输出 `actions_log`（含各动作布尔值与 escape 状态） |
 | 转录 | `archive_after_days=14`、`archive_retention_days=90`、`settle_seconds=1.0` | 在飞（近期 mtime 守卫或尾部未结算）绝不压缩/删除；已结算且过期先归档压缩、校验解压+sha256、写 JSONL 索引后才删原文件 |
 | session-backups | `max_count=3`（2026-12-22 指标修正，原 6；`_dir_bytes` 是 apparent 字节，硬链接会高估，先以固定槽位 3 收敛，删除新增一份后触发 delete-one-add-one）、`max_age_hours=24`、`max_total_bytes=1GiB`、`migration_gate=SETTLED-SESSIONS-MIGRATED` | 保留最新 N 份与 `latest`；迁移门缺失/空/符号链接时 fail-closed 不删；仓内脚本+安装说明见 `docs/session-backups-retention.md` |
-| session-git | `keep_per_session=8`、`history_max_bytes=67108864`（64MiB，0 关闭字节上限）、`settled_after_hours=24`、`latest_max_age_hours=72`、`source_gone_after_hours=168`、`source_gone_keep_per_session=1`、`session_max_age_hours=720`、`integration_refs` 含 origin/main、origin/beta 等 | 每会话按时间从新到旧连续保留：最多 8 份且总表观字节不超过 `history_max_bytes`（最新一份永不因超限删除）；仅当 tier 允许（low/critical）且快照已结算、工作树干净时才可回收。仓库/head 存在时要求分支可验证已合入 integration ref 或已推到远端；控制面上 repo path 不存在（执行器租约已回收）是生产常态：超过 168h 后每会话只保留最新 1 份恢复点、其余历史可回收，根级 latest 在有更新历史时视为冗余；会话整体空闲超过 720h 才可回收最新一份。近期写入、dirty、畸形、可见仓库但未合入等不确定项一律保留 |
+| session-git | `keep_per_session=8`、`history_max_bytes=67108864`（64MiB，0 关闭字节上限）、`settled_after_hours=24`、`latest_max_age_hours=72`、`source_gone_after_hours=168`、`source_gone_keep_per_session=1`、`session_max_age_hours=720`、`integration_refs` 含 origin/main、origin/beta 等 | 每会话按时间从新到旧连续保留：最多 8 份且总表观字节不超过 `history_max_bytes`（最新一份永不因超限删除）；仅当 tier 允许（low/critical）且快照已结算、工作树干净时才可回收。仓库/head 存在时要求分支可验证已合入 integration ref 或已推到远端；控制面上 repo path 不存在（执行器租约已回收）是生产常态：只有 repo path 全部不存在、每行 head 格式合法且干净时才按 source-gone 处理；超过 168h 后每会话只保留最新 1 份恢复点、其余历史可回收，根级 latest 在有更新历史时视为冗余；会话整体空闲超过 720h 也只解锁最新恢复点之外的历史，最新恢复点永不自动回收。近期写入、dirty、畸形、head 缺失/非法、可见仓库但未合入等不确定项一律保留；summary 的 `session_git` 块输出计数与 skip_reasons |
 | lane-inbox | `root=~/.local/state/bridge/lane-inbox`、`settled_after_hours=72`（默认 >3 天可配，2026-12-22 事故证据阈值带注释）、`alert_lanes=[disk-watermark-alerts]` | 复用 `deploy/lane_inbox.py` 的 `list_lanes/load_lane/classify/validate_done_fields`；只删尾部为合法 `done` 且全目录事件 >3 天的已结算 lane 目录；未结算（start/blocked/milestone）、gap/重复/畸形、近期、告警 lane 恒 `skip`；文件系统目录与 DB `lane_inbox` 表都覆盖 |
 | bridge-db | `path=~/.local/state/bridge/bridge.db`、`bridge_bin_env=BRIDGE_BIN`、`lane_events{max_age_days=30,max_rows=200000}`、`lane_inbox{max_age_days=30,max_rows=200000}`、`wal_checkpoint_mode=TRUNCATE` | 不在 Python 内直接删库：复用 `bridge db prune-lane-events` / `prune-lane-inbox`（age first + newest-row cap 双限，仅显式维护路径删除、dry-run 走 `OpenSnapshotReadOnly`：复制 DB/WAL/SHM 到私有临时目录并以 `mode=ro` 回放 WAL 的一致快照，源树只读不写，避免 `immutable=1` 忽略 WAL 导致清单小于 apply 范围）与 `bridge db checkpoint-wal`（dry-run 仅 `stat -wal` 零打开，apply 后返回 `wal_bytes_after`；`-wal-mode` 非法值即使 DB 缺失也 fail-closed rc≠0）；候选字节为 ESTIMATE，受单轮 cap 截断 |
 | 安全轨 | 默认 dry-run；`escape_env=BRIDGE_DISK_RETENTION_DISABLED` 或 marker 文件 `~/.local/state/bridge/disk-retention.disabled`（`--disabled-file`/`BRIDGE_DISK_RETENTION_DISABLED_FILE` 可覆盖）；`max_reclaim_bytes_per_round=2GiB`；flock 锁 | 逃生开关命中时输出 `event=escape` + `summary.escape=on/halted=true`，零写入；锁被占输出 `summary.skipped=lock-held` 并零写入返回 0 |
@@ -36,7 +36,7 @@ acp-transcripts 约 4.2G、session-backups 约 3.0G、session-git 约 1.4G、bri
 |---|---|---|---|
 | 转录 `acp-transcripts` / `.pi` sessions | codeg / pi 会话写入；路径解析见 `cmd/bridge/laneq.go:defaultSettleTranscriptsDir` 与 `internal/keepersnap/keepersnap.go` | `session-archive-retention.py` 归档索引查询、`cmd/bridge` transcript 分析、`laneq --settle-transcripts` | mtime 落在 7 天强守卫内；或尾部最后事件不是 ACP `turn_end` / pi assistant `stopReason=stop`；或双 stat 稳定窗内仍在变化；分类跳过原因显式含 `in-flight`/`skip-inflight`/`uncertain` |
 | session-backups | 仓外 colab-lab `session_backup_cron.sh` 写入带 `YYYYMMDD-HHMMSS` 目录到 `~/.local/state/colab-lab/session-backups` | 会话恢复 / 已结算会话迁移 | 最新一份与 `latest` 目标永远保护；迁移门 `SETTLED-SESSIONS-MIGRATED` 缺失/空/非普通文件时整类不删（`gate-blocked`）；只处理命名合法且 realpath+inode 复验通过的根内目录 |
-| session-git 快照 | `cmd/acp-remote/session_git_snapshot.go` 每 90s 写 `~/.local/state/bridge/session-git/<key>.json` 与 `<sid-or-key>/snapshot-<unixnano>.json`，自身按份数（8）与字节预算（64MiB）裁剪 | lane 追踪/重连恢复读取快照（`latestControlPlaneSnapshot` 取根级 latest 与历史最新一份的较新者，因此删冗余 latest 不丢恢复点） | 每会话保留最新至多 8 份且合计不超过 64MiB（最新一份始终保留），根级 latest 保留 72h；快照年龄 <24h、近期根级 writer、dirty、畸形、仓库可见但未合入/未推，均 skip；repo path 全部不存在时按 `source_gone_after_hours` 保留最新恢复点、按 `session_max_age_hours` 过期整会话 |
+| session-git 快照 | `cmd/acp-remote/session_git_snapshot.go` 每 90s 写 `~/.local/state/bridge/session-git/<key>.json` 与 `<sid-or-key>/snapshot-<unixnano>.json`，自身按份数（8）与字节预算（64MiB）裁剪 | lane 追踪/重连恢复读取快照（`latestControlPlaneSnapshot` 取根级 latest 与历史最新一份的较新者，因此删冗余 latest 不丢恢复点） | 每会话保留最新至多 8 份且合计不超过 64MiB（最新一份始终保留），根级 latest 保留 72h；快照年龄 <24h、近期根级 writer、dirty、畸形、仓库可见但未合入/未推，均 skip；repo path 全部不存在时按 `source_gone_after_hours` 保留最新恢复点、超过 `session_max_age_hours` 也只回收最新恢复点之外的历史；head 缺失/非法或 dirty 一律保留 |
 | 6242 retention 部署载荷 | 当前 beta 分支未找到 6242 payload 文件；部署状态 UNKNOWN | 不假设其存在或已部署 | 本路复用仓内现有 retention 模块，不新增第二套 payload，不把 UNKNOWN 当 PASS；生产实际启用由主会话/keeper 在现场核对 |
 | bridge.db lane_events/lane_inbox/WAL | `internal/bridgedb/retention.go:PruneLaneEvents/PruneLaneInbox/CheckpointWAL`、`cmd/bridge/db.go db prune-lane-events/prune-lane-inbox/checkpoint-wal` | 控制面查询/审计/lane 跟踪/lane inbox 表 | dry-run 零写（passive read-only / 只 `stat` `-wal`）；apply 单事务双限 prune + WAL checkpoint；默认 `normal` tier 显式 `defer-tier-normal`，low/critical 才启用；原始 `prune-events` 仍由既有 DB maintenance 接线独立治理 |
 
@@ -246,7 +246,7 @@ keeper 在 `hcss-ecs-47d5` 控制面执行，生产启用前必须以现场 dry-
   - `transcripts` 过期归档删除：仅 critical tier 下，索引记录通过解压校验且超过保留期的
     `.jsonl.gz` 字节总和；
   - `session-backups`：`plan()` 按最新 3 份/24h/总字节淘汰的候选目录字节总和（迁移门打开时；2026-12-22 由 6 修正为 3）；
-  - `session-git`：每会话超出份数上限（8）或字节预算（64MiB）且结算+已推/已合的快照字节总和；源仓库已不在控制面时，超过 168h 的历史除最新 1 份外的字节总和，以及超过 720h 的整会话；受单轮 cap 截断；
+  - `session-git`：每会话超出份数上限（8）或字节预算（64MiB）且结算+已推/已合的快照字节总和；源仓库已不在控制面且 head 合法、工作树干净时，超过 168h 的历史除最新 1 份外的字节总和；超过 720h 的会话同样只计最新恢复点之外的历史；受单轮 cap 截断；
   - `lane-inbox`：尾部合法 `done` 且超过 `settled_after_hours=72`（3 天）的 lane 目录内普通文件字节总和（未结算/gap/近期/告警 lane 不计）；
   - `bridge-db`：`prune-lane-events`/`prune-lane-inbox` 的 `bytes_estimated` 与 `checkpoint-wal` 的 `wal_bytes_before`（ESTIMATE，apply 后按 `wal_bytes_after` 结算净减）。
   - 部署链：旧镜像（保留 live+2 回滚之外）、过期 DB snapshot（保留最新 1 份）、遗留 `-bak-` 容器，由 `deploy/deploy-cleanup.py` 在 PASS 部署后回收，失败/回滚路径不动。
@@ -285,8 +285,10 @@ keeper 在 `hcss-ecs-47d5` 控制面执行，生产启用前必须以现场 dry-
   部署清理 `DeploymentCleanupTest` 覆盖 PASS 真删与 FAILED/ROLLED_BACK/UNKNOWN 零删除。
 - session-git 生产形态验收（`deploy/test_session_git_prune_acceptance.py`，先红后绿）：repo path
   已随租约消失、多日未动的历史只保留每会话最新恢复点并回收其余；根级 latest 在有更新历史时
-  回收；in-flight（近期 writer）、dirty、畸形会话全保留；超过 `session_max_age_hours` 的整会话
-  可回收；dry-run 零改树，apply 字节与清单一致且二次 apply 幂等。
+  回收；in-flight（近期 writer）、dirty、畸形会话全保留；head 缺失/非法与 repo dirty 的行
+  永不回收；即使超过 `session_max_age_hours`，每会话最新恢复点仍保留；summary 计数（files/
+  bytes/protected/candidate/source-gone/skip_reasons）冷启可见；dry-run 零改树，apply 字节与
+  清单一致且二次 apply 幂等。
 - `make test-disk-retention-wiring`（或 `python3 deploy/test_disk_retention_wiring.py`）：
   从 `bridge-disk-retention.service` 的 `ExecStart` 与 cron 活跃行取出真实入口，断言两者
   指向同一工具且都带 `--apply --apply-ack keeper-reviewed-dryrun --heartbeat`；测试把
