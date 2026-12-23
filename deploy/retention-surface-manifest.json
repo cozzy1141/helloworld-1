@@ -1,0 +1,93 @@
+{
+  "schema": "bridge-retention-surface-manifest/v1",
+  "revision": "2026-12-24-r2",
+  "description": "Data-only registration of the five legacy hand-installed retention cron surfaces plus the unified retention watermark/exit/owner facts. This manifest does not install, remove or edit any cron/systemd unit; deploy/retention-converge.sh remains the only schedule mutation path and deploy/disk-retention.py remains the sole destructive retention writer.",
+  "repo": "bridge",
+  "changes_live_cron_behavior": false,
+  "owner": {
+    "primary": "keeper/main-session (hcss-ecs-47d5 control-plane owner)",
+    "retention_writer": "deploy/disk-retention.py",
+    "alert_consumer": "internal/diskalert",
+    "manifest_maintainer": "retention lane",
+    "escalation": "lane_inbox disk-watermark-alerts (blocked/milestone)"
+  },
+  "watermark": {
+    "policy_path": "deploy/disk-retention-policy.json",
+    "policy_key": "watermark",
+    "low_below_gib": 9.5,
+    "critical_below_gib": 8.5,
+    "state_path": "~/.local/state/bridge/disk-watermark-governor.json",
+    "alert_lane": "~/.local/state/bridge/lane-inbox/disk-watermark-alerts",
+    "mode": "alert-only/delegated; destructive reclamation is deploy/disk-retention.py, never the governor",
+    "exit": "keep the alert lane as the single alert truth; retire the status-file fallback only after a review window with no fallback writes"
+  },
+  "exit": {
+    "hard_date": "2026-12-28",
+    "review_date": "2026-12-24",
+    "source_of_truth": "deploy/disk-retention-policy.json shadow.exit_date (no extension without new evidence)",
+    "managed_schedule_removal": "python3 deploy/retention-apply-prod.py --exit-schedule",
+    "rollback": "BRIDGE_DISK_RETENTION_DISABLED=1, restore the dry-run schedule and keep legacy destructive cron lines retired",
+    "keeper_condition": "review the shadow would-delete list and bytes, confirm legacy schedules stopped, verify one apply round plus a second idempotent round within 24h, then remove the managed schedule or re-register with new evidence"
+  },
+  "apply_gate": {
+    "ack": "keeper-reviewed-dryrun",
+    "env": "BRIDGE_DISK_RETENTION_APPLY_ACK"
+  },
+  "legacy_hand_crons": [
+    {
+      "name": "bridge-session-archive-retention",
+      "installed_path": "/etc/cron.d/bridge-session-archive-retention",
+      "repo_source": "deploy/cron/bridge-session-archive-retention.cron",
+      "owner": "retention",
+      "watermark_role": "delegated: archive work is planned by deploy/disk-retention.py; this file makes no watermark decision",
+      "exit": "retired 2026-12-22; active destructive line removed; file removed by deploy/retention-converge.sh before the unified schedule is installed",
+      "repo_active_schedule_lines": 0,
+      "control_plane_state": "UNKNOWN (not visible from the executor; keeper verifies /etc/cron.d and crontab -l)",
+      "destructive_apply": false
+    },
+    {
+      "name": "bridge-session-backups-retention",
+      "installed_path": "/etc/cron.d/bridge-session-backups-retention",
+      "repo_source": "deploy/cron/bridge-session-backups-retention.cron",
+      "owner": "retention",
+      "watermark_role": "delegated: backup reclamation is planned by deploy/disk-retention.py; this file makes no watermark decision",
+      "exit": "retired 2026-12-22; active destructive line removed; file removed by deploy/retention-converge.sh, which also comments out hand crontab session-backups-retention.py lines",
+      "repo_active_schedule_lines": 0,
+      "control_plane_state": "UNKNOWN (not visible from the executor; keeper verifies /etc/cron.d and crontab -l)",
+      "destructive_apply": false
+    },
+    {
+      "name": "bridge-disk-watermark-governor",
+      "installed_path": "/etc/cron.d/bridge-disk-watermark-governor",
+      "repo_source": "deploy/cron/bridge-disk-watermark-governor.cron",
+      "owner": "retention",
+      "watermark_role": "writes critical/low watermark alerts and delegated status only; performs no archive, tmp or delete action; unified disk-retention owns reclamation",
+      "exit": "file removed by deploy/retention-converge.sh before the unified schedule is installed; BRIDGE_DISK_GOVERNOR_DISABLED=1 is the zero-write escape",
+      "repo_active_schedule_lines": 1,
+      "control_plane_state": "UNKNOWN (not visible from the executor; keeper verifies /etc/cron.d and crontab -l)",
+      "destructive_apply": false
+    },
+    {
+      "name": "bridge-transcript-retention",
+      "installed_path": "/etc/cron.d/bridge-transcript-retention",
+      "repo_source": "deploy/cron/bridge-transcript-retention.cron",
+      "owner": "retention",
+      "watermark_role": "delegated: transcript archive/deletion is planned by deploy/disk-retention.py; this file has no watermark action",
+      "exit": "active repo line is dry-run only (no --apply/--apply-delete); file removed by deploy/retention-converge.sh before the unified schedule is installed",
+      "repo_active_schedule_lines": 1,
+      "control_plane_state": "UNKNOWN (not visible from the executor; keeper verifies /etc/cron.d and crontab -l)",
+      "destructive_apply": false
+    },
+    {
+      "name": "bridge-transcript-archive",
+      "installed_path": "/etc/cron.d/bridge-transcript-archive",
+      "repo_source": "deploy/cron/bridge-transcript-archive.cron",
+      "owner": "retention",
+      "watermark_role": "delegated: archive is owned by deploy/disk-retention.py; this file makes no watermark decision",
+      "exit": "retired 2026-12-22; active destructive line removed; file removed by deploy/retention-converge.sh before the unified schedule is installed",
+      "repo_active_schedule_lines": 0,
+      "control_plane_state": "UNKNOWN (not visible from the executor; keeper verifies /etc/cron.d and crontab -l)",
+      "destructive_apply": false
+    }
+  ]
+}

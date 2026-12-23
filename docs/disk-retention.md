@@ -155,6 +155,11 @@ python3 deploy/disk-retention.py --root /tmp/tree --config deploy/disk-retention
   `/etc/cron.d/bridge-{session-archive-retention,session-backups-retention,disk-watermark-governor,transcript-retention,transcript-archive}`，
   并把用户/root crontab 里的 `session-backups-retention.py` 行注释为 `# legacy-retired:`。
   两个部署脚本在安装统一接线前的步骤 `1b` 先执行该脚本，失败即中止部署（拒绝遗留双写手）。
+- **登记面（数据，不改调度）**：`deploy/retention-surface-manifest.json` 登记上述五条旧手装
+  cron 的仓内源、安装路径、owner、水位角色与出口，并与 policy 的
+  `watermark`/`shadow.exit_date`/`shadow.owner`/`apply_gate.ack` 对齐；只读校验
+  `python3 deploy/retention-surface-check.py`（rc=0 通过，rc=2 漂移/缺失）。manifest 不安装、
+  不删除、不修改任何 cron/systemd 单元。
   旧 archive/backups/watermark/transcript 仓内调度文件已退役：archive/backups/transcript
   cron 的活跃 `--apply` 行删除并标 `RETIRED`，archive/backups systemd service 去掉 `--apply`
   （仅 dry-run 预览），watermark governor 降级为 alert-only/delegated（不再执行任何
