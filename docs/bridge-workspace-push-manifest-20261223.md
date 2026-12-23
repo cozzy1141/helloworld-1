@@ -55,6 +55,20 @@ BRIDGE_WORKSPACE_PUSH_MODE 非法值 "shdaow"（支持 on|shadow|off）
 4. `acp-remote` 在 `runAcp` 启动时解析、校验并存入 `cfg.pushMode`；每次 push
    经 `pushWorkspaceWithMode` 取用。
 
+## 额外 shadow 开关 `BRIDGE_PUSH_SHADOW`
+
+`BRIDGE_PUSH_SHADOW`（默认关；只认 `1/true/yes/on`）是 relay 层的独立
+shadow 开关，不改 `BRIDGE_WORKSPACE_PUSH_MODE` 的三模式语义：
+
+- 未设置/其它值：完全保持上面的 mode 行为；
+- 开启且 mode 不是 `off`：本次 push 按 `shadow` 执行（只落 `phase=shadow`
+  的真实 manifest 行，不造 tar、不调用 `PushDirStream`）；
+- mode 显式为 `off`：`off` 仍最高优先，不落 manifest。
+
+`cmd/bridge/serve` 会把 `BRIDGE_WORKSPACE_PUSH_MODE` 与 `BRIDGE_PUSH_SHADOW`
+一起无条件追加进 `EnvPassthrough`，`internal/agents` 再把两者写进 custom-agent
+spec 的 binary env。默认不开启；开启属于主会话认领单 canary 的决定。
+
 ## Manifest
 
 默认目录：

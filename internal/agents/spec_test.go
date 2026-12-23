@@ -445,6 +445,7 @@ func TestDriverSpecEnvWhitelistCarriesLaneDeclaration(t *testing.T) {
 
 func TestRenderSpecCarriesWorkspacePushMode(t *testing.T) {
 	t.Setenv("BRIDGE_WORKSPACE_PUSH_MODE", "shadow")
+	t.Setenv("BRIDGE_PUSH_SHADOW", "1")
 	d, _ := Get("codebuddy-remote")
 	spec, err := RenderSpec(opencodeTemplate(), d, "k")
 	if err != nil {
@@ -453,10 +454,14 @@ func TestRenderSpecCarriesWorkspacePushMode(t *testing.T) {
 	if got := spec.Spec.Binary["linux-x86_64"].Env["BRIDGE_WORKSPACE_PUSH_MODE"]; got != "shadow" {
 		t.Fatalf("BRIDGE_WORKSPACE_PUSH_MODE = %q，期望 shadow", got)
 	}
+	if got := spec.Spec.Binary["linux-x86_64"].Env["BRIDGE_PUSH_SHADOW"]; got != "1" {
+		t.Fatalf("BRIDGE_PUSH_SHADOW = %q，期望 1", got)
+	}
 }
 
 func TestRenderAntigravitySpecCarriesWorkspacePushMode(t *testing.T) {
 	t.Setenv("BRIDGE_WORKSPACE_PUSH_MODE", "off")
+	t.Setenv("BRIDGE_PUSH_SHADOW", "on")
 	raw, err := RenderAntigravitySpec("antigravity-remote")
 	if err != nil {
 		t.Fatal(err)
@@ -467,5 +472,8 @@ func TestRenderAntigravitySpecCarriesWorkspacePushMode(t *testing.T) {
 	}
 	if got := spec.Spec.Binary["linux-x86_64"].Env["BRIDGE_WORKSPACE_PUSH_MODE"]; got != "off" {
 		t.Fatalf("BRIDGE_WORKSPACE_PUSH_MODE = %q，期望 off", got)
+	}
+	if got := spec.Spec.Binary["linux-x86_64"].Env["BRIDGE_PUSH_SHADOW"]; got != "on" {
+		t.Fatalf("BRIDGE_PUSH_SHADOW = %q，期望 on", got)
 	}
 }
