@@ -83,11 +83,39 @@ type Config struct {
 // keeps the legacy behavior byte for byte. When enabled, Unmapped decides what
 // happens to a backend with no channel mapping: "allow" or "deny" (default).
 // A missing/unreadable state file is fail-closed (no_data), never a probe.
+//
+// Mode selects the consumption stage: "shadow" only observes and logs the
+// would-deny decisions, while "enforce" (the default for compatibility) also
+// removes denied backends from the candidate set. Shadow is never unbounded:
+// EffectiveCutoverMS caps it at MaxShadowWindow (24h) and the gate starts
+// enforcing as soon as that deadline passes. A shadow without an outlet is
+// therefore impossible, and an operator can cut over immediately by setting
+// mode=enforce.
 type ChannelHealthConfig struct {
-	Enabled    bool   `json:"enabled"`
-	ConfigPath string `json:"config_path,omitempty"`
-	StatePath  string `json:"state_path,omitempty"`
-	Unmapped   string `json:"unmapped,omitempty"`
+	Enabled     bool   `json:"enabled"`
+	Mode        string `json:"mode,omitempty"`
+	CutoverAtMS int64  `json:"cutover_at_ms,omitempty"`
+	ConfigPath  string `json:"config_path,omitempty"`
+	StatePath   string `json:"state_path,omitempty"`
+	Unmapped    string `json:"unmapped,omitempty"`
+}
+
+// MaxShadowWindow is the hard ceiling for shadow-only channel-health routing.
+const MaxShadowWindow = 24 * time.Hour
+
+// EffectiveCutoverMS returns the millisecond deadline at which shadow mode
+// starts enforcing. Non-shadow modes have no shadow outlet and return 0. A
+// missing deadline defaults to the 24h ceiling; a deadline beyond the ceiling
+// is clamped to it, so shadow can never outlive MaxShadowWindow.
+func (c ChannelHealthConfig) EffectiveCutoverMS(now time.Time) int64 {
+	if !strings.EqualFold(strings.TrimSpace(c.Mode), "shadow") {
+		return 0
+	}
+	ceiling := now.Add(MaxShadowWindow).UnixMilli()
+	if c.CutoverAtMS <= 0 || c.CutoverAtMS > ceiling {
+		return ceiling
+	}
+	return c.CutoverAtMS
 }
 
 // defaultTransientCooldownS 是瞬断短冷却的默认值（秒）。
@@ -372,12 +400,16 @@ func (r *Router) ordered() []client.Backend {
 // channelHealthGate is one read-only snapshot of channel-health config/state
 // for a single routing decision. It is nil when the gate is disabled.
 type channelHealthGate struct {
-	cfg      *channelhealth.Config
-	state    *channelhealth.StateFile
-	unmapped string
-	lookup   func(string) (string, bool)
-	now      time.Time
-	err      string
+	cfg         *channelhealth.Config
+	state       *channelhealth.StateFile
+	unmapped    string
+	lookup      func(string) (string, bool)
+	now         time.Time
+	err         string
+	mode        string
+	cutoverAtMS int64
+	checked     int
+	wouldDeny   int
 }
 
 // newChannelHealthGate loads the gate inputs once per routing decision. It
@@ -388,6 +420,12 @@ func (r *Router) newChannelHealthGate(now time.Time) *channelHealthGate {
 		return nil
 	}
 	g := &channelHealthGate{unmapped: hc.Unmapped, lookup: os.LookupEnv, now: now.UTC()}
+	if strings.EqualFold(strings.TrimSpace(hc.Mode), "shadow") {
+		g.mode = "shadow"
+		g.cutoverAtMS = hc.EffectiveCutoverMS(g.now)
+	} else {
+		g.mode = "enforce"
+	}
 	cfg, _, err := channelhealth.LoadConfig(hc.ConfigPath)
 	if err != nil {
 		g.err = "config_error"
@@ -408,11 +446,44 @@ func (r *Router) newChannelHealthGate(now time.Time) *channelHealthGate {
 }
 
 // allow returns whether backend b may enter the candidate set. A nil gate
-// (disabled) always allows.
+// (disabled) always allows. In shadow mode a denial is logged with its reason
+// and the cutover deadline but the backend is still allowed, so routing stays
+// unchanged until the outlet is reached; after the deadline the same decision
+// is enforced.
 func (g *channelHealthGate) allow(b client.Backend) (bool, string) {
 	if g == nil {
 		return true, ""
 	}
+	g.checked++
+	ok, reason := g.decide(b)
+	if ok {
+		return true, ""
+	}
+	if g.shadowActive() {
+		g.wouldDeny++
+		Logf("router: channel-health shadow would deny backend %s: %s (cutover_at_ms=%d)", b.Name, reason, g.cutoverAtMS)
+		return true, ""
+	}
+	return false, reason
+}
+
+// shadowActive reports whether this decision is still inside the bounded
+// shadow window. At or after the cutover the gate enforces.
+func (g *channelHealthGate) shadowActive() bool {
+	return g != nil && g.mode == "shadow" && g.now.UnixMilli() < g.cutoverAtMS
+}
+
+// logShadowSummary records one routing decision's shadow evidence. It is a
+// no-op outside shadow mode and never writes channel-health state.
+func (g *channelHealthGate) logShadowSummary() {
+	if g == nil || g.mode != "shadow" {
+		return
+	}
+	Logf("router: channel-health shadow summary: checked=%d would_deny=%d cutover_at_ms=%d enforced=%t",
+		g.checked, g.wouldDeny, g.cutoverAtMS, g.now.UnixMilli() >= g.cutoverAtMS)
+}
+
+func (g *channelHealthGate) decide(b client.Backend) (bool, string) {
 	if g.err != "" {
 		return false, g.err
 	}
@@ -702,6 +773,7 @@ func (r *Router) probeAll(ctx context.Context, bs []client.Backend) []probeResul
 		}()
 	}
 	wg.Wait()
+	gate.logShadowSummary()
 	return out
 }
 

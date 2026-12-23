@@ -3,10 +3,12 @@ package router
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -197,5 +199,97 @@ func TestChannelHealthMissingStateDenies(t *testing.T) {
 	})
 	if got := rt.Candidates(context.Background(), true); len(got) != 0 {
 		t.Fatalf("missing state must be fail-closed when enabled, got %+v", got)
+	}
+}
+
+// Fail-first: shadow mode must observe a would-deny without removing the
+// backend, and it must log both the reason and the <=24h cutover outlet.
+func TestChannelHealthShadowDoesNotFilterAndLogsWouldDeny(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now().UTC()
+	cfgPath, statePath := channelHealthFixture(t, dir, now)
+	cutover := now.Add(time.Hour).UnixMilli()
+	var warnings []string
+	old := Logf
+	Logf = func(format string, a ...any) { warnings = append(warnings, fmt.Sprintf(format, a...)) }
+	t.Cleanup(func() { Logf = old })
+
+	before, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := loadRouter(t, map[string]any{
+		"backends": []map[string]any{
+			{"name": "subq", "local": true, "channel_id": "subq", "priority": 90, "session": true, "exec": true},
+			{"name": "hy", "local": true, "channel_id": "hy", "priority": 50, "session": true, "exec": true},
+		},
+		"channel_health": map[string]any{
+			"enabled": true, "mode": "shadow", "cutover_at_ms": cutover,
+			"config_path": cfgPath, "state_path": statePath,
+		},
+	})
+	got := rt.Candidates(context.Background(), true)
+	if len(got) != 2 || got[0].Name != "subq" || got[1].Name != "hy" {
+		t.Fatalf("shadow must not filter candidates, got %+v", got)
+	}
+	joined := strings.Join(warnings, "\n")
+	if !strings.Contains(joined, "would deny") || !strings.Contains(joined, "subq") {
+		t.Fatalf("shadow must log the would-deny backend, warnings=%v", warnings)
+	}
+	if !strings.Contains(joined, "cutover_at_ms") {
+		t.Fatalf("shadow must log the cutover outlet, warnings=%v", warnings)
+	}
+	after, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(before) != string(after) {
+		t.Fatal("shadow consumer mutated channel-health state")
+	}
+}
+
+// Fail-first: once the shadow deadline is reached the same gate must enforce.
+func TestChannelHealthShadowCutoverEnforces(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now().UTC()
+	cfgPath, statePath := channelHealthFixture(t, dir, now)
+	rt := loadRouter(t, map[string]any{
+		"backends": []map[string]any{
+			{"name": "subq", "local": true, "channel_id": "subq", "priority": 90, "session": true, "exec": true},
+			{"name": "hy", "local": true, "channel_id": "hy", "priority": 50, "session": true, "exec": true},
+		},
+		"channel_health": map[string]any{
+			"enabled": true, "mode": "shadow", "cutover_at_ms": now.Add(-time.Second).UnixMilli(),
+			"config_path": cfgPath, "state_path": statePath,
+		},
+	})
+	got := rt.Candidates(context.Background(), true)
+	if len(got) != 1 || got[0].Name != "hy" {
+		t.Fatalf("expired shadow must enforce and filter subq, got %+v", got)
+	}
+}
+
+// The shadow outlet is bounded to 24h even when the caller asks for longer,
+// and a missing deadline defaults to the same 24h ceiling.
+func TestChannelHealthShadowCutoverBoundedTo24h(t *testing.T) {
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	max := now.Add(24 * time.Hour).UnixMilli()
+	cases := []struct {
+		name string
+		hc   ChannelHealthConfig
+		want int64
+	}{
+		{"missing", ChannelHealthConfig{Mode: "shadow"}, max},
+		{"too_long", ChannelHealthConfig{Mode: "shadow", CutoverAtMS: now.Add(48 * time.Hour).UnixMilli()}, max},
+		{"inside", ChannelHealthConfig{Mode: "shadow", CutoverAtMS: now.Add(2 * time.Hour).UnixMilli()}, now.Add(2 * time.Hour).UnixMilli()},
+		{"expired", ChannelHealthConfig{Mode: "shadow", CutoverAtMS: now.Add(-time.Minute).UnixMilli()}, now.Add(-time.Minute).UnixMilli()},
+		{"enforce_has_no_shadow_outlet", ChannelHealthConfig{Mode: "enforce", CutoverAtMS: now.Add(time.Hour).UnixMilli()}, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.hc.EffectiveCutoverMS(now); got != tc.want {
+				t.Fatalf("EffectiveCutoverMS=%d want %d", got, tc.want)
+			}
+		})
 	}
 }

@@ -120,6 +120,33 @@ printf '%s\n' "$OUT"
 grep -q 'backend=hy' <<<"$OUT" || { echo "FAIL: subq was not gated (backend != hy)" >&2; cat "$TMP/exec.err" >&2; exit 1; }
 grep -q 'order=hy' <<<"$OUT" || { echo "FAIL: candidate order still contains subq" >&2; exit 1; }
 
+# Shadow mode: the same open subq stays a candidate, but the would-deny and the
+# bounded cutover outlet are logged. Once the deadline passes the gate enforces.
+python3 - "$BACKENDS" "$(date +%s%3N)" <<'PY'
+import json, sys
+p, now = sys.argv[1], int(sys.argv[2])
+d = json.load(open(p))
+d["channel_health"]["mode"] = "shadow"
+d["channel_health"]["cutover_at_ms"] = now + 3600_000
+json.dump(d, open(p, "w"))
+PY
+OUT="$("$BIN" exec -config "$BACKENDS" -why -tasks off -- /bin/echo ok 2>"$TMP/exec-shadow.err")"
+printf '%s\n' "$OUT"
+grep -q 'backend=subq' <<<"$OUT" || { echo "FAIL: shadow filtered subq" >&2; cat "$TMP/exec-shadow.err" >&2; exit 1; }
+grep -q 'order=subq,hy' <<<"$OUT" || { echo "FAIL: shadow candidate order lost subq" >&2; exit 1; }
+
+# Expired shadow must enforce the same denial.
+python3 - "$BACKENDS" "$(date +%s%3N)" <<'PY'
+import json, sys
+p, now = sys.argv[1], int(sys.argv[2])
+d = json.load(open(p))
+d["channel_health"]["cutover_at_ms"] = now - 1000
+json.dump(d, open(p, "w"))
+PY
+OUT="$("$BIN" exec -config "$BACKENDS" -why -tasks off -- /bin/echo ok 2>"$TMP/exec-cutover.err")"
+printf '%s\n' "$OUT"
+grep -q 'backend=hy' <<<"$OUT" || { echo "FAIL: expired shadow did not enforce" >&2; cat "$TMP/exec-cutover.err" >&2; exit 1; }
+
 # The ticker must persist real tick/result rows for the same channels.
 "$BIN" channel-health-ticker -config "$CFG" -db "$TMP/bridge.db" -ticks 1 -tick-id smoke-tick -json >"$TMP/tick.json"
 python3 - "$TMP/bridge.db" <<'PY'
