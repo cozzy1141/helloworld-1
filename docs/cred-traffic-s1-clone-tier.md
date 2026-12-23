@@ -1,7 +1,7 @@
 # CRED-TRAFFIC S1: clone 分档决策
 
-状态：checkpoint（S1 规格 + 夹具 + 最小实现）。S0 的埋点结算见
-`reports/cred-traffic-bytes-s0-20261222.md`。
+状态：S1 完成（决策函数 + 真实 clone 字节对比 + merge 非 shallow 实测）。
+S0 的埋点结算见 `reports/cred-traffic-bytes-s0-20261222.md`。
 
 ## 目标
 
@@ -12,7 +12,7 @@
 决策入口（纯函数，不碰网络、不读 env）：
 
 ```go
-func DecideCloneTier(g Grant, ref string, promisorRevoked bool) (ClonePlan, *Denial)
+func DecideCloneTier(g Grant, ref string, promisor PromisorState) (ClonePlan, *Denial)
 ```
 
 前置条件：token/entry/repo/op 已由 `AuthorizeOp` 判定；本函数只判 ref
@@ -25,17 +25,22 @@ func DecideCloneTier(g Grant, ref string, promisorRevoked bool) (ClonePlan, *Den
 | ref 为空或不是 `refs/` 全名 | `reject` (`bad-request`) | — |
 | ref 命中 `ref_deny` | `reject` (`protected-ref`) | — |
 | merge grant 绑定损坏/歧义 | `reject` (`protected-ref`) | — |
-| ref == merge grant 绑定目标（beta / okx crawl） | `merge-full` | `--no-tags --branch <ref>` |
+| ref == merge grant 绑定目标（beta / okx crawl） | `merge-full` | `--no-tags --branch <short>` |
 | protected/integration ref 但没有 merge 绑定 | `reject` (`protected-ref`) | — |
 | ref 不在 `ref_allow` | `reject` (`scope-exceeded`) | — |
-| 普通 lane 且 promisor 可用 | `lane-partial` | `--single-branch --no-tags --filter=blob:none --branch <ref>` |
-| 普通 lane 且 promisor 已撤销 | `promisor-revoked-full` | `--single-branch --no-tags --branch <ref>` |
+| 普通 lane 且 promisor 可用 | `lane-partial` | `--single-branch --no-tags --filter=blob:none --branch <short>` |
+| 普通 lane 且 promisor 已撤销 | `promisor-revoked-full` | `--single-branch --no-tags --branch <short>` |
+| 普通 lane 且撤销状态未解 | `promisor-revoked-full` | `--single-branch --no-tags --branch <short>` |
 
 `merge-full` 不带 `--depth`、`--filter`、`--single-branch`：merge/ancestry
 校验禁止 shallow 或 promisor 不完整的历史。
 
 `promisor-revoked-full` 是安全降级：单分支完整拉取，checkout 不再触发
-无法成功的 lazy fetch；它不会放宽 ref 判定，也不会把 merge 变成 partial。
+无法成功的 lazy fetch；撤销未解与已撤销同样降级，不默认 partial。它不会
+放宽 ref 判定，也不会把 merge 变成 partial。
+
+`--branch` 只接受短分支/标签名（`refs/heads/x` 会被 git 拒绝）；`Ref`
+字段仍保留完整 ref 供策略与审计使用。
 
 ## 不变量
 
@@ -58,9 +63,15 @@ func DecideCloneTier(g Grant, ref string, promisorRevoked bool) (ClonePlan, *Den
 先失败后通过：
 
 ```sh
-go test ./internal/credbroker -run 'TestDecideCloneTier|TestCloneTierMergeNeverShallow' -count=1
-# 实现前：build failed (undefined: CloneTier ...) rc=1
+go test ./internal/credbroker -run 'TestDecideCloneTier|TestCloneTierMergeNeverShallow|TestCloneTierPromisorUnresolvedIsNotDefault|TestCloneTierRealCloneBytesAndMergeNotShallow' -count=1
+# 实现前：undefined: PromisorUnknown（build failed）rc=1
+# 真实 clone 前：--branch refs/heads/... 被 git 拒绝 rc=1
 # 实现后：ok github.com/stickland1101/bridge/internal/credbroker rc=0
 ```
+
+真实 clone 用例经 relay 跑三种配方并读取 S0 `traffic.git` 下行字节：
+`lane-partial=3614`、`safe-full=2626512`、`merge-full=4725315`；并断言
+merge clone `--is-shallow-repository=false`、partial 带 promisor/filter、
+safe-full 无 promisor 且 `git fsck` 完整。
 
 整树：`go build ./...`、`go vet ./...`。

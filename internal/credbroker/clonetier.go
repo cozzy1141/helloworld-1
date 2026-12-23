@@ -17,13 +17,25 @@ const (
 	// all objects. Merge ancestry checks must never run on a shallow or
 	// promisor-incomplete clone.
 	CloneTierMergeFull CloneTier = "merge-full"
-	// CloneTierSafeFull is the downgrade after the promisor remote is
-	// revoked: one complete branch with no filter, so checkout cannot leave
-	// missing blobs that can no longer be fetched lazily.
+	// CloneTierSafeFull is the downgrade when the promisor remote is
+	// revoked or its revocation state is unresolved: one complete branch with
+	// no filter, so checkout cannot leave missing blobs that can no longer be
+	// fetched lazily.
 	CloneTierSafeFull CloneTier = "promisor-revoked-full"
 	// CloneTierReject means the ref is outside the grant or is a protected
 	// integration ref without a merge binding.
 	CloneTierReject CloneTier = "reject"
+)
+
+// PromisorState is the resolved usability of the partial-clone promisor
+// remote. Unknown is treated like revoked: never default to a partial clone
+// whose lazy fetches might be impossible.
+type PromisorState string
+
+const (
+	PromisorAvailable PromisorState = "available"
+	PromisorRevoked   PromisorState = "revoked"
+	PromisorUnknown   PromisorState = "unknown"
 )
 
 // ClonePlan is the decided recipe. Args are git clone flags (after the URL,
@@ -35,6 +47,18 @@ type ClonePlan struct {
 	Reason string
 }
 
+// cloneBranchName is what `git clone --branch` accepts: a short branch/tag
+// name, not a full ref. Git resolves it under refs/heads and refs/tags; passing
+// refs/heads/x verbatim fails with "Remote branch refs/heads/x not found".
+func cloneBranchName(ref string) string {
+	for _, prefix := range []string{"refs/heads/", "refs/tags/"} {
+		if strings.HasPrefix(ref, prefix) {
+			return strings.TrimPrefix(ref, prefix)
+		}
+	}
+	return ref
+}
+
 func cloneArgs(ref string, singleBranch, partial bool) []string {
 	args := make([]string, 0, 6)
 	if singleBranch {
@@ -44,7 +68,7 @@ func cloneArgs(ref string, singleBranch, partial bool) []string {
 	if partial {
 		args = append(args, "--filter=blob:none")
 	}
-	return append(args, "--branch", ref)
+	return append(args, "--branch", cloneBranchName(ref))
 }
 
 // DecideCloneTier chooses the clone recipe for one grant and ref.
@@ -55,13 +79,16 @@ func cloneArgs(ref string, singleBranch, partial bool) []string {
 //     no filter, no single-branch).
 //  3. A protected/integration ref without that binding is refused.
 //  4. A ref outside ref_allow is refused.
-//  5. A revoked promisor downgrades an ordinary lane to a complete
-//     single-branch clone; otherwise the lane stays single-branch + blob:none.
+//  5. Any promisor state other than available downgrades an ordinary lane to
+//     a complete single-branch clone; only a known-usable promisor keeps the
+//     lane single-branch + blob:none. Unresolved revocation is not a default
+//     yes: lazy fetches may already be impossible.
 //
-// promisorRevoked means lazy fetches from the partial-clone promisor remote
-// can no longer succeed (capability revoked/expired). It never widens the ref
-// decision and never turns a merge checkout partial.
-func DecideCloneTier(g Grant, ref string, promisorRevoked bool) (ClonePlan, *Denial) {
+// promisor means lazy fetches from the partial-clone promisor remote can
+// succeed (available), cannot (revoked), or the revocation state is not
+// resolved (unknown). It never widens the ref decision and never turns a
+// merge checkout partial.
+func DecideCloneTier(g Grant, ref string, promisor PromisorState) (ClonePlan, *Denial) {
 	ref = strings.TrimSpace(ref)
 	reject := func(code DenialCode, hint string) (ClonePlan, *Denial) {
 		return ClonePlan{Tier: CloneTierReject, Ref: ref},
@@ -90,10 +117,14 @@ func DecideCloneTier(g Grant, ref string, promisorRevoked bool) (ClonePlan, *Den
 	if !matchAnyRef(g.RefAllow, ref) {
 		return reject(CodeScopeExceeded, "ref is outside ref_allow")
 	}
-	if promisorRevoked {
+	if promisor != PromisorAvailable {
+		reason := "promisor remote revoked; fetch the branch eagerly instead of leaving missing blobs"
+		if promisor != PromisorRevoked {
+			reason = "promisor revocation unresolved; default to an eager single-branch fetch"
+		}
 		return ClonePlan{Tier: CloneTierSafeFull, Ref: ref,
 			Args:   cloneArgs(ref, true, false),
-			Reason: "promisor remote revoked; fetch the branch eagerly instead of leaving missing blobs"}, nil
+			Reason: reason}, nil
 	}
 	return ClonePlan{Tier: CloneTierLanePartial, Ref: ref,
 		Args:   cloneArgs(ref, true, true),
