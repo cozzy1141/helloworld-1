@@ -262,10 +262,37 @@ func ProbeAll(cfg *Config, statePath string, opts ProbeOptions) (ProbeReport, er
 				result.ConsecutiveFailures = 0
 				result.ObservedPass = true
 				result.Quota = 1
+			} else if !outcome.CountsBreaker() {
+				// 400-class request error: record it but never increment or open
+				// the breaker, and keep the channel's observation state.
+				*cst = ChannelState{
+					ID:                  ch.ID,
+					State:               cst.State,
+					Classification:      outcome.Classification,
+					ConsecutiveFailures: cst.ConsecutiveFailures,
+					LastProbeAtMS:       nowMs,
+					LastOKAtMS:          cst.LastOKAtMS,
+					CooldownUntilMS:     cst.CooldownUntilMS,
+					LastError:           outcome.Code,
+					ConfigHash:          hash,
+					ObservedPass:        cst.ObservedPass,
+					Quota:               cst.Quota,
+					LastTransitionAtMS:  cst.LastTransitionAtMS,
+					LastEventPath:       cst.LastEventPath,
+				}
+				result.State = cst.State
+				if result.State == "" {
+					result.State = CircuitNoData
+				}
+				result.CooldownUntilMS = cst.CooldownUntilMS
+				result.CooldownUntil = msToISO(cst.CooldownUntilMS)
+				result.ConsecutiveFailures = cst.ConsecutiveFailures
+				result.ObservedPass = cst.ObservedPass
+				result.Quota = cst.Quota
 			} else {
 				failures := cst.ConsecutiveFailures + 1
-				threshold := failureThreshold(outcome.Classification)
-				if outcome.Classification != ClassAuthDisabled && failures < threshold && fromState != CircuitHalfOpen {
+				threshold := outcome.EffectiveTransferAfter()
+				if failures < threshold && fromState != CircuitHalfOpen {
 					// Single transient: only count; stay closed, no transfer.
 					*cst = ChannelState{
 						ID:                  ch.ID,
@@ -400,6 +427,33 @@ type ProbeOutcome struct {
 	Stage          string
 	DurationMS     int64
 	Requests       int
+	TransferAfter  int
+	CountBreaker   bool
+	MaxAttempts    int
+}
+
+// CountsBreaker reports whether this outcome increments the breaker counter.
+// Classification is authoritative: request errors (400) never count, while
+// malformed 200 bodies and transport failures do. An unclassified legacy
+// outcome keeps the historical counting behavior.
+func (o ProbeOutcome) CountsBreaker() bool {
+	switch o.Classification {
+	case ClassBadRequest, ClassOK, ClassNoData, ClassForbidden:
+		return false
+	case "":
+		return o.CountBreaker || (o.MaxAttempts == 0 && o.TransferAfter == 0)
+	default:
+		return true
+	}
+}
+
+// EffectiveTransferAfter returns the policy threshold, falling back to the
+// classification table for outcomes built without a policy.
+func (o ProbeOutcome) EffectiveTransferAfter() int {
+	if o.TransferAfter > 0 {
+		return o.TransferAfter
+	}
+	return failureThreshold(o.Classification)
 }
 
 func runProbe(ctx context.Context, rc ResolvedChannel, timeout time.Duration, client *http.Client) ProbeOutcome {
@@ -418,13 +472,13 @@ func ProbeCandidate(ctx context.Context, rc ResolvedChannel, timeout time.Durati
 
 func probeWithContext(parent context.Context, rc ResolvedChannel, timeout time.Duration, client *http.Client) ProbeOutcome {
 	start := time.Now()
-	chat := doProbeRequest(parent, rc, false, timeout, client)
+	chat := doProbeRequestBounded(parent, rc, false, timeout, client)
 	chat.DurationMS = time.Since(start).Milliseconds()
 	if chat.Classification != ClassOK {
 		return chat
 	}
 	startTool := time.Now()
-	tool := doProbeRequest(parent, rc, true, timeout, client)
+	tool := doProbeRequestBounded(parent, rc, true, timeout, client)
 	tool.DurationMS = time.Since(startTool).Milliseconds()
 	tool.Requests = chat.Requests + tool.Requests
 	if tool.Classification != ClassOK {
@@ -432,6 +486,23 @@ func probeWithContext(parent context.Context, rc ResolvedChannel, timeout time.D
 	}
 	tool.DurationMS = time.Since(start).Milliseconds()
 	return tool
+}
+
+// doProbeRequestBounded retries only the classes that carry a bounded retry
+// budget (504 gateway timeout), never auth/rate-limit/network classes.
+func doProbeRequestBounded(parent context.Context, rc ResolvedChannel, tool bool, timeout time.Duration, client *http.Client) ProbeOutcome {
+	out := doProbeRequest(parent, rc, tool, timeout, client)
+	max := out.MaxAttempts
+	if max < 1 {
+		max = 1
+	}
+	for attempts := 1; out.HTTPStatus == http.StatusGatewayTimeout && attempts < max; attempts++ {
+		next := doProbeRequest(parent, rc, tool, timeout, client)
+		next.Requests += out.Requests
+		next.DurationMS += out.DurationMS
+		out = next
+	}
+	return out
 }
 
 func endpointURL(base string) (string, error) {
@@ -556,11 +627,10 @@ func doProbeRequest(parent context.Context, rc ResolvedChannel, tool bool, timeo
 		return out
 	}
 	code := extractErrorCode(body)
-	lowerBody := strings.ToLower(string(body))
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden ||
-		resp.StatusCode == http.StatusPaymentRequired ||
-		strings.Contains(lowerBody, "api_key_disabled") || strings.Contains(lowerBody, "payment_required") {
-		out.Classification = ClassAuthDisabled
+	fp := ClassifyHTTP(resp.StatusCode, string(body))
+	out.Classification = fp.Class
+	out.TransferAfter, out.CountBreaker, out.MaxAttempts = fp.TransferAfter, fp.CountBreaker, fp.MaxAttempts
+	if fp.Class != ClassOK {
 		if code == "" {
 			if resp.StatusCode == http.StatusPaymentRequired {
 				code = "PAYMENT_REQUIRED"
@@ -569,27 +639,6 @@ func doProbeRequest(parent context.Context, rc ResolvedChannel, tool bool, timeo
 			}
 		}
 		out.Code = code
-		return out
-	}
-	if resp.StatusCode == http.StatusTooManyRequests {
-		out.Classification = ClassRateLimited
-		if code == "" {
-			code = "http_429"
-		}
-		out.Code = code
-		return out
-	}
-	if resp.StatusCode >= 500 {
-		out.Classification = ClassUpstreamDown
-		if code == "" {
-			code = fmt.Sprintf("http_%d", resp.StatusCode)
-		}
-		out.Code = code
-		return out
-	}
-	if resp.StatusCode != http.StatusOK {
-		out.Classification = ClassMalformed
-		out.Code = fmt.Sprintf("http_%d", resp.StatusCode)
 		return out
 	}
 	if tool {

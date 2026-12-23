@@ -29,6 +29,7 @@ const (
 	ClassUpstreamDown Classification = "upstream_down"
 	ClassTimeout      Classification = "timeout"
 	ClassMalformed    Classification = "malformed"
+	ClassBadRequest   Classification = "bad_request"
 	ClassNoData       Classification = "no_data"
 	ClassForbidden    Classification = "forbidden"
 )
