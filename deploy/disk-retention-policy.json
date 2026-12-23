@@ -1,6 +1,7 @@
 {
   "schema": "bridge-disk-retention-policy/v1",
-  "description": "Single source of truth for control-plane disk retention tiers, class limits and safety rails. Thresholds are policy configuration (not inferred from incident estimates); trigger uses measured statvfs free bytes unless tests inject --disk-free-bytes/--disk-free-gib.",
+  "description": "Single source of truth for control-plane disk retention tiers, class limits and safety rails. Thresholds are policy configuration with an explicit source/review trigger in threshold_registry (not inferred from incident estimates); trigger uses measured statvfs free bytes unless tests inject --disk-free-bytes/--disk-free-gib. A class limit of 0 means unlimited; the watermark breaker, not an estimated cap, stops dispatch.",
+  "policy_revision": "2026-12-23-unified-retention",
   "defaults": {
     "dry_run": true,
     "escape_env": "BRIDGE_DISK_RETENTION_DISABLED",
@@ -83,9 +84,78 @@
     "pi_root": "~/.pi/agent/sessions",
     "index_path": "~/.local/state/bridge/session-archive-index.jsonl",
     "archive_after_days": 14,
+    "recent_guard_hours": 24,
     "archive_retention_days": 90,
     "settle_seconds": 1.0,
-    "in_flight": "recent mtime guard or tail not settled (turn_end / pi assistant stop); uncertain is never compressed or deleted"
+    "in_flight": "recent mtime guard (24h, accelerated only at low/critical) or codeg DB state ACTIVE/PENDING or UNKNOWN (keep+report); a terminal DB state plus a terminal-shaped tail (including silent length) may archive. Uncertain is never compressed or deleted. The old hard 7-day guard in session-archive-retention.py was the root cause of scanned=686/candidates=2 on 2026-12-23."
+  },
+  "codeg_db": {
+    "path": "~/.local/state/codeg/codeg.db",
+    "tables": [
+      "conversations",
+      "sessions",
+      "acp_sessions",
+      "codeg_sessions",
+      "conversation"
+    ],
+    "id_columns": [
+      "id",
+      "session_id",
+      "sessionid",
+      "conversation_id",
+      "conversationid",
+      "external_id",
+      "trace_id"
+    ],
+    "status_columns": [
+      "status",
+      "state"
+    ],
+    "safety": "read-only sqlite (mode=ro); missing DB => no-db fallback to tail/merge evidence; present DB with no row => UNKNOWN keep+report; ACTIVE/PENDING always keep"
+  },
+  "claude_projects": {
+    "root": "~/.claude/projects",
+    "recent_guard_hours": 24,
+    "archive_after_hours": 24,
+    "archive_retention_days": 90,
+    "settle_rule": "last non-metadata record must be assistant with stop_reason end_turn/stop_sequence; user tail, tool_use, max_tokens or partial line => in-flight"
+  },
+  "audit_log": {
+    "root": "~/.local/state/bridge",
+    "files": [
+      "audit.log"
+    ],
+    "archive_prefix": "audit-",
+    "max_bytes": 67108864,
+    "max_age_days": 30,
+    "settle_minutes": 10,
+    "keep_archives": 8,
+    "safety": "copytruncate only after a verified gzip copy; the live inode is truncated, never renamed away from the writer; recent mtime is in-flight"
+  },
+  "db_baks": {
+    "root": "~/.local/state/bridge",
+    "patterns": [
+      ".db.bak",
+      ".bak-pre"
+    ],
+    "keep_per_family": 1,
+    "canary_hours": 24,
+    "safety": "newest bak per DB family is always kept; older ones only after the canary; the live DB path is protected"
+  },
+  "acp_binaries": {
+    "root": "~/.local/share/codeg/acp-binaries",
+    "current_name": "current",
+    "keep_versions": 2,
+    "settled_after_hours": 1,
+    "safety": "current symlink target and newest N versions are kept; only older settled versions are deleted"
+  },
+  "docker": {
+    "enabled": true,
+    "inventory_path": "",
+    "image_repo_prefix": "bridge",
+    "keep_rollbacks": 1,
+    "container_settle_hours": 24,
+    "safety": "reuses deploy/image-retention.py planner; live/running images are kept, one rollback image kept; only tagged managed images are candidates (never docker system prune)"
   },
   "session_backups": {
     "root": "~/.local/state/colab-lab/session-backups",
@@ -99,7 +169,8 @@
     "root": "~/.local/state/bridge/session-git",
     "keep_per_session": 8,
     "history_max_bytes": 67108864,
-    "settled_after_hours": 24,
+    "settled_after_hours": 3,
+    "sidecar_settled_after_hours": 3,
     "latest_max_age_hours": 72,
     "source_gone_after_hours": 168,
     "source_gone_keep_per_session": 1,
@@ -113,7 +184,7 @@
       "refs/heads/master"
     ],
     "metric": "newest-first contiguous history capped by count (8) and apparent bytes (64MiB default; newest snapshot always kept; 0 disables byte cap); when every recorded repo path is gone (executor lease reclaimed), every repo row has a well-formed head and is clean, history beyond the newest source_gone_keep_per_session is reclaimable after source_gone_after_hours; after session_max_age_hours the rest of the history is reclaimable but the newest recovery point per session is always kept",
-    "in_flight": "recent snapshot (history or root latest writer), dirty worktree, malformed newest snapshot, missing/invalid head, or branch not verifiably merged/pushed; uncertain is kept. Source-gone repo paths are expected on the control plane and are handled by age windows, never by deleting the newest recovery point"
+    "in_flight": "codeg DB ACTIVE/PENDING (checked before age), recent snapshot (history or root latest writer), dirty worktree, malformed newest snapshot, missing/invalid head, or branch not verifiably merged/pushed; uncertain is kept. Source-gone repo paths are expected on the control plane and are handled by age windows, never by deleting the newest recovery point. Settled window is 3h (6h was measured on 337 of 427 dirs on 2026-12-23) and is accelerated only at low/critical. Orphan root .json sidecars are metadata pointers (commits remain in repos), so settled ones are reclaimable; ACTIVE DB still blocks them."
   },
   "lane_inbox": {
     "root": "~/.local/state/bridge/lane-inbox",
@@ -138,6 +209,92 @@
     "wal_checkpoint_mode": "TRUNCATE",
     "safety": "delegates to bridge db prune-lane-events / prune-lane-inbox / checkpoint-wal (explicit-only maintenance); dry-run inventory is zero-write (passive read / stat), and only low/critical tiers execute under the round cap"
   },
+  "guards": {
+    "zero_means_unlimited": true,
+    "deleted_open": {
+      "enabled": true,
+      "proc_root": "/proc",
+      "stop_dispatch_bytes": 2147483648,
+      "signal_path": "~/.local/state/bridge/disk-retention-dispatch-hold.json",
+      "safety": "deleted-but-open bytes are measured per unique (dev,ino) from /proc/*/fd; above the cap new archive dispatch is held (already planned deletes still run) and an apply writes the hold signal. No estimated cap is used."
+    },
+    "watermark_accel": {
+      "enabled": true,
+      "tiers": [
+        "low",
+        "critical"
+      ],
+      "session_git_settled_hours": 1,
+      "transcripts_recent_guard_hours": 6,
+      "safety": "low free space may shorten only the settled window; ACTIVE/UNKNOWN protection and merge evidence are unchanged"
+    }
+  },
+  "threshold_registry": {
+    "schema": "bridge-retention-thresholds/v1",
+    "zero_means_unlimited": true,
+    "entries": {
+      "transcripts.recent_guard_hours": {
+        "value": 24,
+        "source": "2026-12-23 production: 256 .jsonl/568MB >24h while the hard 7d guard reported candidates=2",
+        "review_trigger": "archive backlog >2GiB, transcript churn change, or a new incident showing a settled file younger than 24h"
+      },
+      "transcripts.archive_after_days": {
+        "value": 14,
+        "source": "legacy fallback only: when transcripts.recent_guard_hours is absent; the operative 24h guard is recent_guard_hours (production 2026-12-23 measurement)",
+        "review_trigger": "after the hand crons are retired and no caller depends on the 14d fallback"
+      },
+      "transcripts.archive_retention_days": {
+        "value": 90,
+        "source": "existing archive retention (gzip verified + index lookup before delete)",
+        "review_trigger": "archive index size > 1GiB or restore drill changes"
+      },
+      "session_git.settled_after_hours": {
+        "value": 3,
+        "source": "2026-12-23 production: 337/427 dirs in the 6-24h band, only 11 >24h; 24h left settled data on disk",
+        "review_trigger": "6-24h band >1GiB or an active session is ever selected (must be zero by construction)"
+      },
+      "session_git.keep_per_session": {
+        "value": 8,
+        "source": "recovery points per session; aligned with BRIDGE_SESSION_GIT_HISTORY_MAX_BYTES",
+        "review_trigger": "restore drill needs more points or history >64MiB per session"
+      },
+      "session_git.history_max_bytes": {
+        "value": 67108864,
+        "source": "aligned with session_git_snapshot.go default budget",
+        "review_trigger": "code default changes"
+      },
+      "audit_log.max_bytes": {
+        "value": 67108864,
+        "source": "audit writer growth observed on control plane",
+        "review_trigger": "audit consumer needs a longer window"
+      },
+      "db_baks.keep_per_family": {
+        "value": 1,
+        "source": "one verified rollback copy is enough; production had 809MB+125MB baks",
+        "review_trigger": "rollback drill needs a second copy"
+      },
+      "db_baks.canary_hours": {
+        "value": 24,
+        "source": "same canary as other settled classes",
+        "review_trigger": "a rollback needs a bak older than 24h"
+      },
+      "acp_binaries.keep_versions": {
+        "value": 2,
+        "source": "current + one rollback; 716MB unverified versions on 2026-12-23",
+        "review_trigger": "rollback drill needs a version older than the newest two"
+      },
+      "docker.keep_rollbacks": {
+        "value": 1,
+        "source": "current + one rollback; 1.158G tagged reclaimable on 2026-12-23",
+        "review_trigger": "rollback drill needs a second image"
+      },
+      "guards.deleted_open.stop_dispatch_bytes": {
+        "value": 2147483648,
+        "source": "measured 41MB deleted-open on 2026-12-23; 2GiB is a breaker, not a reclaim target",
+        "review_trigger": "deleted-open stays >2GiB across two rounds or df recovers after it drops"
+      }
+    }
+  },
   "protection": {
     "codeg_data_paths": [
       "~/.local/.codeg",
@@ -154,7 +311,8 @@
     }
   },
   "out_of_scope": {
-    "old_images": "handled separately by deploy/image-retention.py; not part of disk-retention.py"
+    "emergency_reserve": ".disk-reserve (1GiB) is the emergency reserve, not reclaimable by this owner",
+    "docker": "docker images/containers are planned here through deploy/image-retention.py; there is no separate hand cron owner after cutover"
   },
   "shadow": {
     "schema": "bridge-disk-retention-shadow/v1",

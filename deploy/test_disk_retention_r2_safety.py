@@ -189,6 +189,13 @@ class DiskRetentionR2SafetyTest(unittest.TestCase):
     def write_policy(self, mutate=None, name="policy.json"):
         doc = json.loads(POLICY.read_text(encoding="utf-8"))
         doc.setdefault("transcripts", {})["settle_seconds"] = 0
+        # This safety suite pins the base settled windows.  The unified
+        # retention owner uses a 24h guard plus low-watermark acceleration;
+        # that behavior is covered by test_unified_retention.py.
+        doc["transcripts"]["recent_guard_hours"] = (
+            float(doc["transcripts"].get("archive_after_days", 14)) * 24.0)
+        doc.setdefault("guards", {}).setdefault(
+            "watermark_accel", {})["enabled"] = False
         if mutate:
             mutate(doc)
         path = self.tmp / name
@@ -389,7 +396,7 @@ class DiskRetentionR2SafetyTest(unittest.TestCase):
                          "delete-expired-archive")
         for path, token in (
                 (too_recent, "in-flight-recent-mtime"),
-                (between, "not-expired"),
+                (between, "in-flight-recent-mtime"),
                 (unsettled, "skip-inflight"),
                 (malformed, "skip-inflight"),
                 (retained_gz, "archive-retention-not-expired"),
