@@ -499,8 +499,23 @@ func RunGitHelper(args []string, getenv func(string) string, stdin io.Reader, st
 	}
 	switch op {
 	case "get":
-		if directMode && strings.EqualFold(hostnameOf(req.Host), GitHubHost) {
+		// Any GitHub host (including subdomains) stays in the direct branch so
+		// a malformed/lookalike request fails closed instead of falling back
+		// to the legacy static-PAT path.
+		if directMode && isGitHubHost(hostnameOf(req.Host)) {
 			return runDirectFetchHelper(req, getenv, stdout)
+		}
+		// Direct mode never falls back to a static PAT for other hosts. Only
+		// the broker itself (the push path) may still receive the capability.
+		if directMode {
+			rawBroker := strings.TrimSpace(getenv(EnvCredURL))
+			if rawBroker == "" {
+				rawBroker = DefaultBrokerURL
+			}
+			broker, ok := parseBrokerURL(rawBroker)
+			if !ok || !hostMatchesBroker(req.Host, broker, req.Protocol) {
+				return 0
+			}
 		}
 		if directModeEnabled(getenv(EnvCredDirect)) && strings.EqualFold(hostnameOf(req.Host), GitHubHost) {
 			if minted, ok := directMintCredential(token, req, getenv); ok {

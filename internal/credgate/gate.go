@@ -183,6 +183,7 @@ type leaseState struct {
 	lastFailure        time.Time
 	lastBrokerURL      string
 	lastGitConfigPaths []string
+	lastDirectFetch    bool
 	failures           int
 }
 
@@ -538,6 +539,7 @@ func (g *Gate) PrepareSpawn(ctx context.Context, req SpawnRequest) (map[string]s
 	// Resolve the values the child will actually see first, including the
 	// sourced file. Bad spawn input is not evidence of a broken lease refresh.
 	sourced, err := g.readSpawnEnvFile(envFile)
+	directFetch := g.directFetchForSpawn(sourced)
 	var creds map[string]string
 	if err == nil {
 		creds, err = g.resolveCreds(req.ExtraEnv, sourced)
@@ -576,10 +578,11 @@ func (g *Gate) PrepareSpawn(ctx context.Context, req SpawnRequest) (map[string]s
 	}
 
 	refreshNeeded := st.lastSuccess.IsZero() || st.lastBrokerURL != brokerURL ||
+		st.lastDirectFetch != directFetch ||
 		!slices.Equal(st.lastGitConfigPaths, gitPaths) || now.Sub(st.lastSuccess) >= g.cfg.MinInterval
 	refreshAction := "noop"
 	if refreshNeeded {
-		act, rerr := g.refreshLeaseLocked(ctx, &audit, brokerURL, gitPaths)
+		act, rerr := g.refreshLeaseLocked(ctx, &audit, brokerURL, gitPaths, directFetch)
 		if rerr != nil {
 			st.failures++
 			st.lastFailure = now
@@ -597,6 +600,7 @@ func (g *Gate) PrepareSpawn(ctx context.Context, req SpawnRequest) (map[string]s
 		st.lastSuccess = now
 		st.lastBrokerURL = brokerURL
 		st.lastGitConfigPaths = slices.Clone(gitPaths)
+		st.lastDirectFetch = directFetch
 	}
 	audit.RefreshAction = refreshAction
 	audit.UpdateMode = "atomic_replace_no_restart"
@@ -632,7 +636,7 @@ func BrokerRewriteProof(brokerURL string) string {
 
 // refreshLeaseLocked performs the actual lease-side repair. It is idempotent:
 // when tools/config/version are already current it records no changes.
-func (g *Gate) refreshLeaseLocked(ctx context.Context, audit *Audit, brokerURL string, gitPaths []string) (string, error) {
+func (g *Gate) refreshLeaseLocked(ctx context.Context, audit *Audit, brokerURL string, gitPaths []string, directFetch bool) (string, error) {
 	brokerURL = credtools.EffectiveBrokerURL(brokerURL)
 	if _, ok := credtools.BrokerRemotePrefix(brokerURL); !ok || len(gitPaths) == 0 {
 		audit.Reason = "gitremote_rewrite_failed"
@@ -708,10 +712,10 @@ func (g *Gate) refreshLeaseLocked(ctx context.Context, audit *Audit, brokerURL s
 	// not a successful no-op: this may be the first spawn on a clean HOME.
 	// brokerURL always carries a value (effective canonical default when the
 	// environment had no BRIDGE_CRED_URL), so the rewrite is never skipped.
-	audit.DirectFetch = g.cfg.DirectFetch
+	audit.DirectFetch = directFetch
 	rewriteRemote := g.cfg.RewriteGitRemote
 	if rewriteRemote == nil {
-		if g.cfg.DirectFetch {
+		if directFetch {
 			rewriteRemote = func(path string) error {
 				return credtools.InstallDirectFetchRewrite(path, brokerURL)
 			}
@@ -781,6 +785,23 @@ func (g *Gate) refreshLeaseLocked(ctx context.Context, audit *Audit, brokerURL s
 		return "refreshed", nil
 	}
 	return "noop", nil
+}
+
+// directFetchForSpawn resolves the lane flag from the env file the child will
+// actually source. A per-lane env file is the delivery vehicle for the canary
+// flag, so the serving process environment alone is not authoritative: an
+// explicit value in the sourced file (including 0/off for rollback) wins over
+// the process-level default. No value is logged.
+func (g *Gate) directFetchForSpawn(sourced map[string]string) bool {
+	if v, ok := sourced[credtools.EnvDirectFetch]; ok {
+		return credtools.DirectFetchEnabled(func(k string) string {
+			if k == credtools.EnvDirectFetch {
+				return v
+			}
+			return ""
+		})
+	}
+	return g.cfg.DirectFetch
 }
 
 func countMissing(total int, present ...string) int {
@@ -1097,7 +1118,7 @@ func (g *Gate) RefreshLocal(ctx context.Context) (Audit, error) {
 		}
 	}
 	brokerURL := g.localBrokerURL()
-	act, err := g.refreshLeaseLocked(ctx, &audit, brokerURL, g.cfg.GitConfigPaths)
+	act, err := g.refreshLeaseLocked(ctx, &audit, brokerURL, g.cfg.GitConfigPaths, g.cfg.DirectFetch)
 	audit.RefreshAction = act
 	audit.UpdateMode = "atomic_replace_no_restart"
 	audit.ServeRestart = "skipped"
