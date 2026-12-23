@@ -29,9 +29,10 @@ import (
 	"github.com/stickland1101/bridge/internal/tunnel"
 )
 
-// appendUniqueEnv 去重并丢弃空项。BRIDGE_WORKSPACE_PUSH_MODE 由这里无条件
-// 追加：它是非密钥运维开关，必须到达实际执行进程，不能依赖运维是否记得写进
-// BRIDGE_ENV_PASSTHROUGH（2026-12-23 前的教训：flag 在启动进程里 unset）。
+// appendUniqueEnv 去重并丢弃空项。BRIDGE_WORKSPACE_PUSH_MODE 与
+// BRIDGE_PUSH_SHADOW 由这里无条件追加：它们是非密钥运维开关，必须到达实际
+// 执行进程，不能依赖运维是否记得写进 BRIDGE_ENV_PASSTHROUGH（2026-12-23
+// 前的教训：flag 在启动进程里 unset）。
 func appendUniqueEnv(list []string, names ...string) []string {
 	seen := make(map[string]bool, len(list)+len(names))
 	out := make([]string, 0, len(list)+len(names))
@@ -186,7 +187,7 @@ func cmdServe(args []string) {
 		AllowSession:       *session,
 		ReadOnly:           *readOnly,
 		ChildHome:          *childHome,
-		EnvPassthrough:     appendUniqueEnv(splitComma(*envPass), config.EnvWorkspacePushMode),
+		EnvPassthrough:     appendUniqueEnv(splitComma(*envPass), config.EnvWorkspacePushMode, config.EnvPushShadow),
 		SessionDetachGrace: *sessionGrace,
 		SessionSuspendTTL:  *sessionSuspendTTL,
 		SessionReplayBytes: *replayBytes,
