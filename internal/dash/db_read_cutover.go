@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -20,6 +21,11 @@ const (
 	// DashDBReadNowDateEnv is the test/ops date gate (YYYY-MM-DD); it lets a
 	// lease verify the post-review-date switch without changing the clock.
 	DashDBReadNowDateEnv = "DASH_DB_READ_NOW_DATE"
+	// DashDBReadResidualAllowEnv is an explicit comma-separated allowlist of
+	// named residuals ("pool/metric"). A diff metric may only survive the
+	// cutover gate when it is named here and carries a non-empty detail;
+	// UNKNOWN/missing metrics are never allowlisted. Empty means diff must be 0.
+	DashDBReadResidualAllowEnv = "BRIDGE_DASH_DB_READ_RESIDUAL_ALLOW"
 
 	dashDBReadMarkerVersion = 1
 )
@@ -304,6 +310,92 @@ func appendDBReadShadowLedger(path string, rep *DBReadShadowReport) error {
 	return nil
 }
 
+// DBReadShadowResidual is one named, non-match shadow metric. It is emitted
+// for audit so a tolerated residual is always visible by pool+metric+detail,
+// never folded into a synthetic zero.
+type DBReadShadowResidual struct {
+	Name   string `json:"name"`
+	Pool   string `json:"pool"`
+	Metric string `json:"metric"`
+	Status string `json:"status"`
+	Detail string `json:"detail,omitempty"`
+}
+
+// dbReadShadowResiduals lists every pool metric that is not an exact match.
+func dbReadShadowResiduals(rep *DBReadShadowReport) []DBReadShadowResidual {
+	if rep == nil {
+		return nil
+	}
+	var out []DBReadShadowResidual
+	for _, p := range rep.Pools {
+		names := make([]string, 0, len(p.Metrics))
+		for name := range p.Metrics {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			m := p.Metrics[name]
+			if m.Status == DBReadShadowStatusMatch {
+				continue
+			}
+			out = append(out, DBReadShadowResidual{
+				Name: p.Pool + "/" + name, Pool: p.Pool, Metric: name,
+				Status: m.Status, Detail: m.Detail,
+			})
+		}
+	}
+	return out
+}
+
+func dashDBReadResidualAllowlist() map[string]bool {
+	out := map[string]bool{}
+	for _, part := range strings.Split(os.Getenv(DashDBReadResidualAllowEnv), ",") {
+		if name := strings.TrimSpace(part); name != "" {
+			out[name] = true
+		}
+	}
+	return out
+}
+
+// DBReadCutoverEvidence decides whether the shadow report is clean enough to
+// flip the read cutover. Three conditions must really hold: the timer/data
+// freshness envelope is ok (no stale/UNKNOWN source), every expected pool is
+// present, and every pool metric is match - or an explicitly named diff
+// residual. UNKNOWN (missing/unobserved) is never tolerated and is never
+// treated as zero.
+func DBReadCutoverEvidence(rep *DBReadShadowReport) (bool, string) {
+	if rep == nil {
+		return false, "evidence_missing"
+	}
+	if rep.Freshness.Status != "ok" {
+		status := strings.TrimSpace(rep.Freshness.Status)
+		if status == "" {
+			status = DBReadShadowStatusUnknown
+		}
+		return false, "timer_" + status
+	}
+	if rep.Error != "" {
+		return false, "evidence_error"
+	}
+	present := map[string]bool{}
+	for _, p := range rep.Pools {
+		present[p.Pool] = true
+	}
+	for _, pool := range []string{OverviewPoolColab, OverviewPoolKaggle, OverviewPoolLocal} {
+		if !present[pool] {
+			return false, "pool_missing_" + pool
+		}
+	}
+	allow := dashDBReadResidualAllowlist()
+	for _, r := range dbReadShadowResiduals(rep) {
+		if r.Status == DBReadShadowStatusDiff && allow[r.Name] && strings.TrimSpace(r.Detail) != "" {
+			continue
+		}
+		return false, "residual_" + r.Name
+	}
+	return true, "evidence_green"
+}
+
 func (c *Collector) dbReadMarkerPath() string {
 	if c != nil && strings.TrimSpace(c.cfg.DBReadMarkerPath) != "" {
 		return strings.TrimSpace(c.cfg.DBReadMarkerPath)
@@ -319,6 +411,11 @@ func (c *Collector) applyDBReadCutoverState(rep *DBReadShadowReport) {
 		return
 	}
 	applied, reason := DashDBReadCutoverStatus(c.cfg.DashDBReadEnable, DashDBReadNow())
+	if applied {
+		if ok, why := DBReadCutoverEvidence(rep); !ok {
+			applied, reason = false, why
+		}
+	}
 	rep.Applied = false
 	markerPath := c.dbReadMarkerPath()
 	if applied {

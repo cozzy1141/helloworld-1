@@ -71,7 +71,8 @@ func (c *Collector) unifiedEnabled(domain string) bool {
 	if strings.TrimSpace(c.cfg.BridgeDBPath) == "" {
 		return false
 	}
-	if strings.TrimSpace(c.cfg.BridgeDBSocket) != "" && !c.cfg.LegacySQLiteReads {
+	cutover := c.dashDBReadCutoverEnabled()
+	if strings.TrimSpace(c.cfg.BridgeDBSocket) != "" && !c.cfg.LegacySQLiteReads && !cutover {
 		return false
 	}
 	list := strings.TrimSpace(os.Getenv(bridgedb.ReadEnv))
@@ -83,7 +84,7 @@ func (c *Collector) unifiedEnabled(domain string) bool {
 	// bare -bridge-db path silently flip the read side; lane_queue keeps its
 	// historical path-only behavior.
 	if isDashDBReadDomain(domain) {
-		return c.dashDBReadCutoverEnabled()
+		return cutover
 	}
 	return bridgedb.ReadEnabledFor(list, domain)
 }
@@ -118,7 +119,19 @@ func (c *Collector) loadUnifiedDashSources(ctx context.Context) *unifiedDashSour
 		// empty set: keep no_data instead of surfacing a schema error.
 		return out
 	}
-	if !c.cfg.LegacySQLiteReads {
+	var store *bridgedb.Store
+	var err error
+	if c.cfg.LegacySQLiteReads {
+		store, err = bridgedb.Open(ctx, bridgedb.Options{
+			Path: out.path, Role: "dash", ReadOnly: true, NoRegister: true,
+		})
+	} else if c.dashDBReadCutoverEnabled() {
+		// The approved cutover is a real read path, not shadow-only: it must
+		// open without the legacy live-WAL opt-in. The passive immutable
+		// handle never creates or touches -wal/-shm in the state tree; a
+		// missing/unobserved watermark stays no_data instead of zero.
+		store, err = bridgedb.OpenPassiveReadOnly(ctx, out.path)
+	} else {
 		for _, d := range []*unifiedDomainObs{&out.components, &out.leases, &out.sessions, &out.events, &out.laneQueue} {
 			if d.enabled {
 				d.fail(errLiveSQLite)
@@ -126,9 +139,6 @@ func (c *Collector) loadUnifiedDashSources(ctx context.Context) *unifiedDashSour
 		}
 		return out
 	}
-	store, err := bridgedb.Open(ctx, bridgedb.Options{
-		Path: out.path, Role: "dash", ReadOnly: true, NoRegister: true,
-	})
 	if err != nil {
 		for _, d := range []*unifiedDomainObs{&out.components, &out.leases, &out.sessions, &out.events, &out.laneQueue} {
 			if d.enabled {

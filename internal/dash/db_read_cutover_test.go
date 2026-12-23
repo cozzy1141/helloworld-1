@@ -5,11 +5,25 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
+
+func greenShadowReportForTest() *DBReadShadowReport {
+	return &DBReadShadowReport{
+		Status:    DBReadShadowStatusMatch,
+		Freshness: DBReadShadowFreshness{Status: "ok"},
+		Pools: []DBReadShadowPool{
+			{Pool: OverviewPoolColab, Status: DBReadShadowStatusMatch},
+			{Pool: OverviewPoolKaggle, Status: DBReadShadowStatusMatch},
+			{Pool: OverviewPoolLocal, Status: DBReadShadowStatusMatch},
+		},
+	}
+}
 
 func TestDBReadCutoverMarkerRequiresExplicitEnabledReviewDate(t *testing.T) {
 	dir := t.TempDir()
@@ -19,7 +33,7 @@ func TestDBReadCutoverMarkerRequiresExplicitEnabledReviewDate(t *testing.T) {
 	t.Setenv(DashDBReadMarkerEnv, markerPath)
 
 	col := &Collector{cfg: Config{DashDBReadEnable: true}}
-	rep := &DBReadShadowReport{Status: DBReadShadowStatusMatch}
+	rep := greenShadowReportForTest()
 
 	// Before the review date the switch stays closed and no marker is written.
 	t.Setenv(DashDBReadNowDateEnv, "2026-12-27")
@@ -171,7 +185,109 @@ func TestDBReadShadowLedgerAppendMonotonicAndObserveOnly(t *testing.T) {
 	}
 }
 
-func TestCollectorSnapshotExposesAppliedMarkerAndLedger(t *testing.T) {
+func TestDBReadCutoverAppliedRequiresDiffAndTimerEvidence(t *testing.T) {
+	t.Setenv(DashDBReadEnableEnv, "")
+	t.Setenv(DashDBReadDisabledEnv, "")
+	t.Setenv(DashDBReadNowDateEnv, "2026-12-28")
+	t.Setenv(DashDBReadResidualAllowEnv, "")
+	cases := []struct {
+		name       string
+		mutate     func(*DBReadShadowReport)
+		wantReason string
+	}{
+		{"diff", func(r *DBReadShadowReport) {
+			r.Pools[0].Status = DBReadShadowStatusDiff
+			r.Pools[0].Metrics = map[string]DBReadShadowMetric{
+				"components_online": {Status: DBReadShadowStatusDiff, Detail: "provider health not ingested"},
+			}
+			r.Status = DBReadShadowStatusDiff
+		}, "residual_colab/components_online"},
+		{"unknown_metric", func(r *DBReadShadowReport) {
+			r.Pools[2].Status = DBReadShadowStatusUnknown
+			r.Pools[2].Metrics = map[string]DBReadShadowMetric{
+				"sessions": {Status: DBReadShadowStatusUnknown, Detail: "db sessions unobserved"},
+			}
+			r.Status = DBReadShadowStatusUnknown
+		}, "residual_local/sessions"},
+		{"timer_stale", func(r *DBReadShadowReport) { r.Freshness.Status = "stale" }, "timer_stale"},
+		{"timer_unknown", func(r *DBReadShadowReport) { r.Freshness.Status = "" }, "timer_UNKNOWN"},
+		{"pool_missing", func(r *DBReadShadowReport) { r.Pools = r.Pools[:2] }, "pool_missing_local"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			markerPath := filepath.Join(t.TempDir(), "dash-db-read-applied.json")
+			col := &Collector{cfg: Config{DashDBReadEnable: true, DBReadMarkerPath: markerPath}}
+			rep := greenShadowReportForTest()
+			tc.mutate(rep)
+			col.applyDBReadCutoverState(rep)
+			if rep.Applied {
+				t.Fatalf("applied=true with non-green evidence: %+v", rep)
+			}
+			marker, err := readDBReadAppliedMarker(markerPath)
+			if err == nil {
+				if marker.Applied || marker.Reason != tc.wantReason {
+					t.Fatalf("marker=%+v want applied=false reason=%q", marker, tc.wantReason)
+				}
+			} else if !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("marker: %v", err)
+			}
+		})
+	}
+}
+
+func TestDBReadCutoverNamedResidualIsExplicit(t *testing.T) {
+	dir := t.TempDir()
+	markerPath := filepath.Join(dir, "dash-db-read-applied.json")
+	t.Setenv(DashDBReadEnableEnv, "")
+	t.Setenv(DashDBReadDisabledEnv, "")
+	t.Setenv(DashDBReadNowDateEnv, "2026-12-28")
+	col := &Collector{cfg: Config{DashDBReadEnable: true, DBReadMarkerPath: markerPath}}
+	mutate := func(r *DBReadShadowReport) {
+		r.Pools[0].Status = DBReadShadowStatusDiff
+		r.Pools[0].Metrics = map[string]DBReadShadowMetric{
+			"components_online": {Status: DBReadShadowStatusDiff, Detail: "provider health not ingested"},
+		}
+		r.Status = DBReadShadowStatusDiff
+	}
+
+	// Unnamed diff blocks the cutover and never writes applied=true.
+	t.Setenv(DashDBReadResidualAllowEnv, "")
+	rep := greenShadowReportForTest()
+	mutate(rep)
+	col.applyDBReadCutoverState(rep)
+	if rep.Applied {
+		t.Fatal("unnamed residual applied")
+	}
+
+	// An explicitly named residual with an attribution detail is tolerated,
+	// and the marker records the residual-bearing decision.
+	t.Setenv(DashDBReadResidualAllowEnv, "colab/components_online")
+	rep = greenShadowReportForTest()
+	mutate(rep)
+	col.applyDBReadCutoverState(rep)
+	if !rep.Applied {
+		t.Fatal("named residual did not apply")
+	}
+	marker, err := readDBReadAppliedMarker(markerPath)
+	if err != nil || !marker.Applied || marker.Reason != "enabled" {
+		t.Fatalf("marker=%+v err=%v", marker, err)
+	}
+
+	// A residual without a detail is not named: it must stay blocked.
+	t.Setenv(DashDBReadResidualAllowEnv, "colab/components_online")
+	rep = greenShadowReportForTest()
+	rep.Pools[0].Status = DBReadShadowStatusDiff
+	rep.Pools[0].Metrics = map[string]DBReadShadowMetric{
+		"components_online": {Status: DBReadShadowStatusDiff},
+	}
+	rep.Status = DBReadShadowStatusDiff
+	col.applyDBReadCutoverState(rep)
+	if rep.Applied {
+		t.Fatal("residual without attribution detail applied")
+	}
+}
+
+func TestCollectorSnapshotExposesEvidenceMarkerAndLedger(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "bridge.db")
 	writeDBReadShadowFixture(t, dbPath, time.Now().UnixMilli(), true)
@@ -190,12 +306,19 @@ func TestCollectorSnapshotExposesAppliedMarkerAndLedger(t *testing.T) {
 	isolateColabStatePaths(t, &cfg)
 	col := New(loadRouter(t, ""), cfg)
 	snap := col.Refresh(context.Background())
-	if snap.DBReadShadow == nil || !snap.DBReadShadow.Applied {
-		t.Fatalf("db_read_shadow=%+v want applied=true", snap.DBReadShadow)
+	if snap.DBReadShadow == nil || snap.DBReadShadow.Applied {
+		t.Fatalf("db_read_shadow=%+v want evidence-blocked applied=false", snap.DBReadShadow)
 	}
 	marker, err := readDBReadAppliedMarker(markerPath)
-	if err != nil || !marker.Applied || marker.Reason != "enabled" {
-		t.Fatalf("marker=%+v err=%v", marker, err)
+	if err == nil {
+		if marker.Applied || !strings.HasPrefix(marker.Reason, "residual_") {
+			t.Fatalf("marker=%+v", marker)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("marker: %v", err)
+	}
+	if len(snap.DBReadShadow.Residuals) == 0 {
+		t.Fatal("evidence-blocked snapshot must keep named residuals, not hide them")
 	}
 	raw, err := os.ReadFile(ledgerPath)
 	if err != nil || len(raw) == 0 {

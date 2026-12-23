@@ -74,21 +74,22 @@ type DBReadShadowPool struct {
 }
 
 type DBReadShadowReport struct {
-	Applied            bool                  `json:"applied"`
-	ReadOnly           bool                  `json:"read_only"`
-	Status             string                `json:"status"`
-	GeneratedAtMS      int64                 `json:"generated_at_ms"`
-	LegacySource       string                `json:"legacy_source"`
-	DBSource           string                `json:"db_source"`
-	DBPath             string                `json:"db_path,omitempty"`
-	ObservationStart   string                `json:"observation_start"`
-	MinObservationDays int                   `json:"min_observation_days"`
-	ReviewDate         string                `json:"review_date"`
-	LegacyRetireDate   string                `json:"legacy_retire_date"`
-	ExitCriteria       []string              `json:"exit_criteria"`
-	Pools              []DBReadShadowPool    `json:"pools"`
-	Freshness          DBReadShadowFreshness `json:"freshness"`
-	Error              string                `json:"error,omitempty"`
+	Applied            bool                   `json:"applied"`
+	ReadOnly           bool                   `json:"read_only"`
+	Status             string                 `json:"status"`
+	GeneratedAtMS      int64                  `json:"generated_at_ms"`
+	LegacySource       string                 `json:"legacy_source"`
+	DBSource           string                 `json:"db_source"`
+	DBPath             string                 `json:"db_path,omitempty"`
+	ObservationStart   string                 `json:"observation_start"`
+	MinObservationDays int                    `json:"min_observation_days"`
+	ReviewDate         string                 `json:"review_date"`
+	LegacyRetireDate   string                 `json:"legacy_retire_date"`
+	ExitCriteria       []string               `json:"exit_criteria"`
+	Pools              []DBReadShadowPool     `json:"pools"`
+	Freshness          DBReadShadowFreshness  `json:"freshness"`
+	Residuals          []DBReadShadowResidual `json:"residuals,omitempty"`
+	Error              string                 `json:"error,omitempty"`
 }
 
 func dbReadShadowExitCriteria() []string {
@@ -199,6 +200,12 @@ func makeShadowMetric(legacy, db *int64, detail string) DBReadShadowMetric {
 		d := *legacy - *db
 		m.Delta = &d
 		m.Status = DBReadShadowStatusDiff
+		if m.Detail == "" {
+			m.Detail = detail
+		}
+		if m.Detail == "" {
+			m.Detail = fmt.Sprintf("legacy=%d db=%d delta=%d", *legacy, *db, d)
+		}
 	}
 	return m
 }
@@ -279,6 +286,7 @@ func unknownPoolsReport(dbPath string, legacy *OverviewSummary, nowMS int64, err
 			Metrics: metrics, Freshness: fresh,
 		})
 	}
+	rep.Residuals = dbReadShadowResiduals(&rep)
 	return rep
 }
 
@@ -492,6 +500,7 @@ func buildDBReadShadowReport(ctx context.Context, dbPath string, legacy *Overvie
 	default:
 		rep.Status = DBReadShadowStatusMatch
 	}
+	rep.Residuals = dbReadShadowResiduals(&rep)
 	return rep
 }
 

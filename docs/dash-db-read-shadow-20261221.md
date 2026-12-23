@@ -27,7 +27,8 @@ Legacy `sessions_status=no_data/error` is also treated as `UNKNOWN`.
 
 ## Traffic rule
 
-`applied` is always `false`. The shadow only logs one bounded line:
+`applied` stays `false` until the evidence gate below is green. The shadow only
+logs one bounded line:
 
 `dash: db-read-shadow applied=false status=<...> ...`
 
@@ -57,6 +58,44 @@ is now wired end-to-end for review and rollback evidence:
   `applied=false, read_only=true` even after cutover so the audit trail never
   borrows live authority.
 
+### Evidence gate: applied is not the flag alone (2026-12-23 r4)
+
+`applied=true` additionally requires a **green shadow report**, checked in the
+same refresh that writes the marker:
+
+- timer criterion: `freshness.status=ok` for every source (300s window);
+  `stale`/`UNKNOWN` blocks with reason `timer_<status>`;
+- diff criterion: all three pools (`colab`, `kaggle`, `local`) present and every
+  metric `match`. A `diff` metric may survive only when it is **named**:
+  `BRIDGE_DASH_DB_READ_RESIDUAL_ALLOW="pool/metric[,pool/metric...]"` and the
+  metric carries an attribution detail. `UNKNOWN`/missing metrics can never be
+  named, and a named residual is never rewritten to zero - the report keeps
+  `legacy`, `db`, `delta` and `detail` for each residual.
+- Any non-green report clears the marker to `applied=false` with the blocking
+  reason (`residual_<pool>/<metric>`, `timer_<status>`, `pool_missing_<pool>`).
+
+Named residuals are an explicit operator decision, not a default: the
+allowlist is empty unless set. Known unresolved residual: DB collection marks
+every configured backend `active`, while provider health is not ingested, so
+colab/kaggle `components_online` can over-count. It must be fixed in the
+collector or explicitly named, never hidden.
+
+### The read switch is marker-gated (two-phase)
+
+`dashDBReadCutoverEnabled` requires the enable flag + review date + rollback
+clear **and** the persisted marker with `applied=true`. A fresh process with the
+enable flag therefore does one refresh against the real legacy overview: if the
+evidence is green it writes the marker, and the *next* refresh switches the
+read path. This keeps the first cutover decision non-circular (the shadow is
+not comparing the DB with itself) and makes rollback immediate: clearing the
+marker returns the read path to legacy.
+
+After the marker is set, the cutover opens `bridgedb.OpenPassiveReadOnly`
+(`mode=ro&immutable=1`, no migrations, no `-wal`/`-shm` sidecar mutation) and no
+longer requires the `-legacy-sqlite-reads` opt-in. A missing/empty DB stays
+`no_data`, never zero. The legacy live-WAL read remains available only through
+the explicit `-legacy-sqlite-reads` compatibility flag.
+
 ## Exit conditions / observation window / legacy retirement
 
 - Observation start: **2026-12-21**.
@@ -69,7 +108,8 @@ is now wired end-to-end for review and rollback evidence:
   3. All four DB collection sources are `ok` fresh (`<=300s`); missing/stale
      sources keep the report non-green.
   4. Any cutover requires a separate approved change that explicitly wires a
-     read switch; this shadow lane does not flip it.
+     read switch; this lane wires it behind the evidence gate + rollback and
+     the persisted marker remains the authority.
 - Review date: **2026-12-28**. If criteria are not met, delete the shadow read
   path on review rather than leaving it indefinitely.
 - Legacy retirement (拆旧): after a green cutover and no regression, retire the

@@ -224,3 +224,44 @@ func TestSetDomainWatermarkShowsActualRowsOnMismatch(t *testing.T) {
 		t.Fatalf("detail=%q want rows=3", same.detail)
 	}
 }
+
+func TestUnifiedDashCutoverReadsPassivelyWithoutLegacyOptIn(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "bridge.db")
+	writeDBReadShadowFixture(t, dbPath, time.Now().UnixMilli(), true)
+	markerPath := filepath.Join(dir, "dash-db-read-applied.json")
+	if err := syncDBReadAppliedMarker(markerPath, true, "enabled", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(DashDBReadEnableEnv, "")
+	t.Setenv(DashDBReadDisabledEnv, "")
+	t.Setenv(DashDBReadNowDateEnv, "2026-12-28")
+	t.Setenv(bridgedb.ReadEnv, "")
+	cfg := Config{
+		History: 5, BridgeDBPath: dbPath, DashDBReadEnable: true,
+		DBReadMarkerPath:  markerPath,
+		SessionEventsPath: filepath.Join(dir, "missing-events.jsonl"),
+		TasksPath:         filepath.Join(dir, "missing-tasks.json"),
+		QueuePath:         filepath.Join(dir, "missing-queue.json"),
+	}
+	isolateColabStatePaths(t, &cfg)
+	col := New(loadRouter(t, ""), cfg)
+
+	src := col.loadUnifiedDashSources(ctx)
+	if !src.active || !src.components.enabled {
+		t.Fatalf("cutover did not enable the components read: %+v", src)
+	}
+	if src.components.err != nil {
+		t.Fatalf("passive cutover read failed: %v", src.components.err)
+	}
+	if len(src.backends) != 4 {
+		t.Fatalf("passive cutover backends=%d want 4", len(src.backends))
+	}
+
+	// The rollback escape wins even with the applied marker present.
+	t.Setenv(DashDBReadDisabledEnv, "1")
+	if col.unifiedEnabled("components") {
+		t.Fatal("rollback did not disable the components read")
+	}
+}
