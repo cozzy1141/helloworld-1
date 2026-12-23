@@ -3404,6 +3404,9 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 	r.awaitDispatchCwd()
 	f := r.f
 	ctx := r.ctx
+	// 预检拒绝的候选只做 decision log，不进入 attempt/breaker/退避预算。
+	var precheckDefects []*spawnCandidateDefect
+	precheckPassed := false
 	// 用索引循环：artifact_failed 换端时会把重新选出的后端追加到 targets。
 	for i := 0; i < len(targets); i++ {
 		target := targets[i]
@@ -3414,19 +3417,8 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 			return s.code, s.fatal
 		}
 		r.applyTarget(target)
-		// 接手本轮落点自带的预留（一次 Choose 最多一笔），并交还上一轮的：
-		// 换端/重选不得在交还前重复记账。绑定成功后会在首个 Welcome 处
-		// 提前交还（会话已由执行端的 sessions 计数）。
 		r.inflight.releaseAll()
-		r.inflight.holdTarget(target)
 		b := target.Backend
-		r.decisionf("spawn", "select", "-", "backend=%s est_mb=%d reason=%s",
-			b.Name, r.cfg.estMB, target.Reason)
-		if f.verbose {
-			// reason 可能包含租约剩余时间；不打印 argv，避免环境变量泄漏。
-			fmt.Fprintf(os.Stderr, "[acp-remote] preflight trace=%s backend=%s reason=%s est_mb=%d\n",
-				r.cfg.trace, b.Name, target.Reason, r.cfg.estMB)
-		}
 		// 租约直连：准入已把本次运行绑定到具体租约（target.Lease.Backend，
 		// 如 colab-d），把它解析到该租约的 relay 直连端口，本次运行的
 		// 全部远端调用（env 文件下发、工作区推送、会话）都走这一个地址，
@@ -3444,6 +3436,26 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 			b.FallbackURL = ""
 		}
 		c := client.New(b)
+		// 候选预检：checkout 无法修复、或该仓的 parent lease token 缺失，
+		// 对这条候选就是永久不可用。直接跳过，不记 attempt、不写 spawn
+		// breaker、不消耗 transient 退避预算。
+		if defect := r.precheckSpawnCandidate(ctx, c, target); defect != nil {
+			precheckDefects = append(precheckDefects, defect)
+			r.logSpawnCandidatePrecheck(defect, true)
+			continue
+		}
+		precheckPassed = true
+		// 接手本轮落点自带的预留（一次 Choose 最多一笔），并交还上一轮的：
+		// 换端/重选不得在交还前重复记账。绑定成功后会在首个 Welcome 处
+		// 提前交还（会话已由执行端的 sessions 计数）。
+		r.inflight.holdTarget(target)
+		r.decisionf("spawn", "select", "-", "backend=%s est_mb=%d reason=%s",
+			b.Name, r.cfg.estMB, target.Reason)
+		if f.verbose {
+			// reason 可能包含租约剩余时间；不打印 argv，避免环境变量泄漏。
+			fmt.Fprintf(os.Stderr, "[acp-remote] preflight trace=%s backend=%s reason=%s est_mb=%d\n",
+				r.cfg.trace, b.Name, target.Reason, r.cfg.estMB)
+		}
 		// 粘性：同一派发的 env PUT 与 session/new 经 proxy 落同一租约。
 		// trace 即 env 文件名里的 acp-<trace>（envFileTrace 已清洗为
 		// 请求头安全字符）；代理以该头为键 pin 租约。直连时该头无用
@@ -3872,6 +3884,12 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 			targets[i] = bound
 			r.migrated.Add(1)
 		}
+	}
+	// 全部候选都在预检被永久拒绝：给出点名终局，绝不落回
+	// dispatch_queue_exhausted / 延迟绑定 requeue 的空转。
+	if !precheckPassed && len(precheckDefects) > 0 {
+		s := r.spawnCandidateUnavailable(precheckDefects)
+		return s.code, s.fatal
 	}
 	msg := fmt.Sprintf("所有远端后端均不可用（trace=%s）", r.cfg.trace)
 	// 延迟绑定模式下「全部没绑定成功」不等于会话结束：prompt 还在可重放的
