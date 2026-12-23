@@ -96,11 +96,12 @@ func (s *termCallState) displayText(rawFallback string, exitCode *int, status st
 // 重连重放已被 pump 的 seq 去重挡在变换之外，故累积不会重复。
 // 仅 readLoop 单 goroutine 调用（flush 在 Run 收尾时同 goroutine 调用）。
 type termDisplay struct {
-	pending  []byte // 未拼完的一行（无 '\n'）
-	calls    map[string]*termCallState
-	finished map[string]bool // 已最终注入过的 id：防重复注入（小标记）
-	cap      *resultCapper   // 工具结果回传瘦身（见 resultcap.go）
-	usage    *usageThrottle  // usage_update 降频
+	pending      []byte // 未拼完的一行（无 '\n'）
+	pendingUsage []byte // 被降频的最近一条 usage_update，等下一条非 usage 行/flush 补发
+	calls        map[string]*termCallState
+	finished     map[string]bool // 已最终注入过的 id：防重复注入（小标记）
+	cap          *resultCapper   // 工具结果回传瘦身（见 resultcap.go）
+	usage        *usageThrottle  // usage_update 降频
 }
 
 func newTermDisplay() *termDisplay {
@@ -142,6 +143,11 @@ func (t *termDisplay) feed(data []byte) []byte {
 		if drop {
 			continue
 		}
+		if t.pendingUsage != nil {
+			out.Write(t.pendingUsage)
+			out.WriteByte('\n')
+			t.pendingUsage = nil
+		}
 		out.Write(b)
 		out.WriteString(cr)
 		out.WriteByte('\n')
@@ -157,13 +163,18 @@ func (t *termDisplay) feed(data []byte) []byte {
 	return out.Bytes()
 }
 
-// flush 冲刷未拼完的半行（原样），供会话收尾时绝不丢行。
+// flush 冲刷未拼完的半行与被降频的最后一条 usage（原样），供会话收尾时绝不丢行。
 func (t *termDisplay) flush() []byte {
-	if len(t.pending) == 0 {
-		return nil
+	var b []byte
+	if t.pendingUsage != nil {
+		b = append(b, t.pendingUsage...)
+		b = append(b, '\n')
+		t.pendingUsage = nil
 	}
-	b := append([]byte(nil), t.pending...)
-	t.pending = t.pending[:0]
+	if len(t.pending) > 0 {
+		b = append(b, t.pending...)
+		t.pending = t.pending[:0]
+	}
 	return b
 }
 
@@ -233,7 +244,16 @@ func (t *termDisplay) transformLine(line []byte) (out []byte, drop bool) {
 			used, size := usageValues(upd)
 			key, _ := rawString(params, "sessionId")
 			if !t.usage.keep(key, used, size) {
+				// 降频：只留最近一条，等下一条非 usage 行/flush 补发，
+				// 下游（含 TurnRetrier）仍能看到突发结束时的最后值。
+				t.pendingUsage = append(t.pendingUsage[:0], line...)
 				return nil, true
+			}
+			if t.pendingUsage != nil {
+				b := append(append([]byte(nil), t.pendingUsage...), '\n')
+				b = append(b, line...)
+				t.pendingUsage = nil
+				return b, false
 			}
 		}
 		return line, false

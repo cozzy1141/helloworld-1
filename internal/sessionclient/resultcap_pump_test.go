@@ -42,8 +42,8 @@ func TestPumpCapsToolResultEndToEnd(t *testing.T) {
 	if !strings.Contains(got, "bridge truncated") {
 		t.Fatalf("缺少截断摘要：%.300q", got)
 	}
-	if n := strings.Count(got, `"usage_update"`); n != 1 {
-		t.Fatalf("usage_update 应降频到 1 条，got %d", n)
+	if n := strings.Count(got, `"usage_update"`); n < 1 || n > 2 {
+		t.Fatalf("usage_update 应降频到 1-2 条（首条+末条），got %d", n)
 	}
 	if !strings.Contains(got, `"tool_call_update"`) {
 		t.Fatal("工具结果行本身不应被丢")

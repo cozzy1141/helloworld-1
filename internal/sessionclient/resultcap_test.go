@@ -184,8 +184,9 @@ func TestUsageThrottle(t *testing.T) {
 		t.Fatalf("窗口未到应丢弃，got %d", n)
 	}
 	now = now.Add(600 * time.Millisecond)
-	if n := feed(4, 100); n != 1 {
-		t.Fatalf("窗口到应回传，got %d", n)
+	// 窗口到：补发突发末条（used=3）+ 当前条（used=4），共 2 行。
+	if n := feed(4, 100); n != 2 {
+		t.Fatalf("窗口到应回传末条+当前条，got %d", n)
 	}
 	if n := feed(100, 100); n != 1 {
 		t.Fatalf("首次满额应回传，got %d", n)
@@ -193,7 +194,8 @@ func TestUsageThrottle(t *testing.T) {
 	if n := feed(102, 100); n != 0 {
 		t.Fatalf("满额后窗口内应丢弃，got %d", n)
 	}
-	if n := feed(1, 100); n != 1 {
+	// 回退（新 turn）：补发刚被丢弃的 used=102 + 当前 used=1。
+	if n := feed(1, 100); n != 2 {
 		t.Fatalf("回退（新 turn）应回传，got %d", n)
 	}
 }
@@ -207,11 +209,16 @@ func TestUsageDropKeepsFollowingLine(t *testing.T) {
 	msg := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}}}` + "\n"
 	b.Write(tr.feed([]byte(msg)))
 	got := b.String()
-	if strings.Count(got, "\n") != 2 {
-		t.Fatalf("期望 1 条 usage + 1 条消息，got %q", got)
+	if n := strings.Count(got, `"usage_update"`); n != 2 {
+		t.Fatalf("期望首条+突发末条 usage 共 2 条，got %d：%q", n, got)
 	}
 	if !strings.Contains(got, `"hi"`) {
 		t.Fatalf("后续消息被吞：%q", got)
+	}
+	// 最后一条 usage（used=2）必须在消息之前补发，不能丢最后值。
+	lastUsage := strings.LastIndex(got, `"used":2`)
+	if lastUsage < 0 || lastUsage > strings.Index(got, `"hi"`) {
+		t.Fatalf("最后一条 usage 未在消息前补发：%q", got)
 	}
 }
 
