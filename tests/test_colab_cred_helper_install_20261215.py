@@ -165,6 +165,7 @@ def test_ensure_bridge_runs_cred_install_after_verification(
     for call in install_calls:
         env = call["kwargs"]["env"]
         assert env.get("BRIDGE_CRED_URL", "").startswith("http")
+        assert env.get("BRIDGE_CRED_DIRECT_FETCH") == "1"
     out = capsys.readouterr().out
     state = _marker(out, "__BRIDGE_CRED_INSTALL__")
     assert state["state"] == "installed" and state["rc"] == 0

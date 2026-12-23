@@ -212,15 +212,17 @@ class ProvisionCapabilityTest(unittest.TestCase):
             env.get(f"GIT_CONFIG_KEY_{i}"): env.get(f"GIT_CONFIG_VALUE_{i}")
             for i in range(count)
         }
-        self.assertEqual(entries.get("credential.helper"), "!cred-git-helper")
-        rewrite_keys = [
-            k for k in entries
-            if k and k.endswith("/v1/git/git/github/.insteadOf")
+        self.assertEqual(entries.get("credential.helper"), "!cred-git-helper --direct")
+        count = int(env.get("GIT_CONFIG_COUNT") or 0)
+        pairs = [
+            (env.get(f"GIT_CONFIG_KEY_{i}"), env.get(f"GIT_CONFIG_VALUE_{i}"))
+            for i in range(count)
         ]
-        self.assertTrue(rewrite_keys)
-        self.assertEqual(
-            entries.get(rewrite_keys[0]), "https://github.com/"
-        )
+        rewrites = [
+            v for k, v in pairs
+            if k and k.endswith("/v1/git/git/github/.pushInsteadOf")
+        ]
+        self.assertEqual(rewrites, ["https://github.com/", "git@github.com:"])
 
     def test_clone_env_uses_fresh_lane_env_and_helper_without_home_gitconfig(self):
         expired = _fixed_env()
