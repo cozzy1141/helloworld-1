@@ -58,6 +58,7 @@ func cmdDB(args []string) {
 	credSinceMS := fs.Int64("since-ms", 0, "cred-events/cred-denials/cred-traffic: 起始 epoch ms（0=不限/默认窗口见子命令）")
 	credUntilMS := fs.Int64("until-ms", 0, "cred-events/cred-denials/cred-traffic: 结束 epoch ms（0=不限）")
 	credLimit := fs.Int("limit", 0, "cred-events/cred-denials/cred-traffic: 行数/桶上限（默认 200/20，clamp 2000/100）")
+	relayReconcile := fs.Bool("reconcile", false, "relay-bytes: 与 -relay-status 的当前值对账（不一致时 exit 1）")
 	pruneMaxAgeDays := fs.Int64("max-age-days", 0, "prune-cred-events/prune-events: 最大保留天数（0=默认 90 天 cred / 30 天 info events）")
 	pruneSevereAgeDays := fs.Int64("max-severe-age-days", 0, "prune-events: warn/error/critical 最大保留天数（0=默认 90 天）")
 	pruneMaxRows := fs.Int64("max-rows", 0, "prune-cred-events/prune-events/prune-lane-events/prune-lane-inbox: 最大保留行数（0=默认 cred 1000000 / events 1000000 / lane_events 200000 / lane_inbox 200000）")
@@ -174,6 +175,10 @@ func cmdDB(args []string) {
 		dbCredDenials(*dbPath, *credLane, *credRepo, *credRef, *credEntry, *credSinceMS, *credUntilMS, *credLimit, *jsonOut)
 	case "cred-traffic":
 		dbCredTraffic(*dbPath, *credLane, *credRepo, *credEntry, *credOp, *credSinceMS, *credUntilMS, *credLimit, *jsonOut)
+	case "relay-bytes":
+		if code := dbRelayBytes(*dbPath, *statusPath, *credSinceMS, *relayReconcile, *jsonOut); code != 0 {
+			os.Exit(code)
+		}
 	case "prune-cred-events":
 		dbPruneCredEvents(*dbPath, *pruneMaxAgeDays, *pruneMaxRows, *dryRun, *jsonOut)
 	case "prune-events":
@@ -220,14 +225,14 @@ func cmdDB(args []string) {
 		dbUsage(os.Stderr)
 		os.Exit(2)
 	}
-	if len(rest) > 0 && sub != "health" && sub != "migrate" && sub != "import-laneq" && sub != "import-relay" && sub != "import-provider-status" && sub != "import-dash" && sub != "collect-dash" && sub != "supply" && sub != "sched-telemetry" && sub != "cred-events" && sub != "cred-denials" && sub != "cred-traffic" && sub != "prune-cred-events" && sub != "prune-events" && sub != "prune-relay-agents" && sub != "prune-lane-events" && sub != "prune-lane-inbox" && sub != "checkpoint-wal" && sub != "deploy-canary-record" && sub != "deploy-canary-list" {
+	if len(rest) > 0 && sub != "health" && sub != "migrate" && sub != "import-laneq" && sub != "import-relay" && sub != "import-provider-status" && sub != "import-dash" && sub != "collect-dash" && sub != "supply" && sub != "sched-telemetry" && sub != "cred-events" && sub != "cred-denials" && sub != "cred-traffic" && sub != "relay-bytes" && sub != "prune-cred-events" && sub != "prune-events" && sub != "prune-relay-agents" && sub != "prune-lane-events" && sub != "prune-lane-inbox" && sub != "checkpoint-wal" && sub != "deploy-canary-record" && sub != "deploy-canary-list" {
 		fmt.Fprintf(os.Stderr, "db %s 不接受位置参数: %s\n", sub, strings.Join(rest, " "))
 		os.Exit(2)
 	}
 }
 
 func dbUsage(w io.Writer) {
-	fmt.Fprint(w, `用法: bridge db <serve|health|migrate|import-laneq|import-relay|import-provider-status|import-dash|collect-dash|supply|sched-telemetry|cred-events|cred-denials|cred-traffic|prune-cred-events|prune-events|prune-relay-agents|prune-lane-events|prune-lane-inbox|checkpoint-wal|deploy-canary-record|deploy-canary-list|executor-heartbeat|executor-heartbeat-list> [flags]
+	fmt.Fprint(w, `用法: bridge db <serve|health|migrate|import-laneq|import-relay|import-provider-status|import-dash|collect-dash|supply|sched-telemetry|cred-events|cred-denials|cred-traffic|relay-bytes|prune-cred-events|prune-events|prune-relay-agents|prune-lane-events|prune-lane-inbox|checkpoint-wal|deploy-canary-record|deploy-canary-list|executor-heartbeat|executor-heartbeat-list> [flags]
 
 serve                  [-db PATH] -socket PATH      前台运行单写者；v1 只接收 relay 状态镜像
 health                 [-db PATH] [-json]           SQLite 只读检查；不创建主 DB、不迁移
@@ -255,6 +260,8 @@ cred-denials           [-db PATH] [-lane X] [-repo X] [-ref X] [-entry X] [-sinc
                        只读拒绝分布聚合 by code/reason/entry/lane/repo/ref（缺失 DB=空态）
 cred-traffic           [-db PATH] [-lane X] [-repo X] [-entry X] [-op fetch|push] [-since-ms N] [-until-ms N] [-limit N] [-json]
                        只读 git fetch/push 字节聚合 by repo/lane（traffic.git 行；缺失 DB=空态）
+relay-bytes            [-db PATH] [-relay-status PATH] [-since-ms N] [-reconcile] [-json]
+                       只读 per-pool/per-face relay wire 字节（metrics_samples 当前行）；-reconcile 与状态文件对账，UNKNOWN/缺失不判 PASS
 prune-cred-events      [-db PATH] [-max-age-days N] [-max-rows N] [-dry-run] [-json]
                        双限保留清理：先删超龄（默认 90 天），再删超行数最旧行（默认 1000000 行）
 prune-events           [-db PATH] [-max-age-days N] [-max-severe-age-days N] [-max-rows N] [-dry-run] [-json]

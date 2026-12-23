@@ -62,13 +62,39 @@ def need(cond, msg):
         sys.exit(1)
 print("read:", json.dumps(r.get("reconcile", {}), sort_keys=True))
 need(r.get("missing_db") is False, "missing_db must be false")
-need(r["pools"]["colab"]["control_in"] == 100, "colab control_in")
-need(r["pools"]["colab"]["payload_out"] == 600, "colab payload_out")
-need(r["pools"]["kaggle"]["tunnel_out"] == 40, "kaggle tunnel_out")
+pools = {p["pool"]: p for p in r["pools"]}
+need(pools["colab"]["faces"]["control_in"] == 100, "colab control_in")
+need(pools["colab"]["faces"]["payload_out"] == 600, "colab payload_out")
+need(pools["kaggle"]["faces"]["tunnel_out"] == 40, "kaggle tunnel_out")
 need(r["reconcile"]["ok"] is True, "reconcile ok")
-need(r["reconcile"]["match"] == 12, "12 matching faces")
+need(r["reconcile"]["match"] == 16, "16 matching faces")
 need(r["reconcile"]["mismatch"] == 0, "no mismatch")
 PY
+
+# Owner path: the same settlement must survive the single-writer socket.
+DB2="$TMP/owner.db"; SOCK="$TMP/owner.sock"
+"$BIN" db serve -db "$DB2" -socket "$SOCK" >"$TMP/owner.out" 2>"$TMP/owner.err" &
+OWNER_PID=$!
+trap 'kill "$OWNER_PID" 2>/dev/null || true; rm -rf "$TMP"' EXIT
+for _ in $(seq 1 50); do [ -S "$SOCK" ] && break; sleep 0.1; done
+[ -S "$SOCK" ] || { echo "FAIL owner socket not ready: $(cat "$TMP/owner.err")"; exit 1; }
+"$BIN" db collect-dash -once -db "$DB2" -socket "$SOCK" -relay-status "$STATUS" \
+  -backends "$TMP/absent-backends.json" -leases "$TMP/absent-leases.json" \
+  -colab-lease "$TMP/absent-colab.json" -kaggle-lease "$TMP/absent-kaggle.json" \
+  -modelscope-lease "$TMP/absent-modelscope.json" -sessions "$TMP/absent-sessions.jsonl" \
+  >"$TMP/collect-owner.out" 2>"$TMP/collect-owner.err" || {
+    echo "FAIL owner collect-dash rc=$? stderr=$(cat "$TMP/collect-owner.err")"
+    exit 1
+  }
+"$BIN" db relay-bytes -db "$DB2" -relay-status "$STATUS" -reconcile -json >"$TMP/read-owner.json"
+python3 - "$TMP/read-owner.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+if r["reconcile"]["ok"] is not True or r["reconcile"]["match"] != 16:
+    print("FAIL owner reconcile", json.dumps(r["reconcile"], sort_keys=True)); sys.exit(1)
+PY
+kill "$OWNER_PID" 2>/dev/null || true
+wait "$OWNER_PID" 2>/dev/null || true
 
 # Reconcile must fail closed on a lower counter and on unknown pool.
 python3 - "$STATUS" "$TMP/relay-status-bad.json" <<'PY'
@@ -94,7 +120,7 @@ r = json.load(open(sys.argv[1]))
 print("bad:", json.dumps(r.get("reconcile", {}), sort_keys=True))
 if r["reconcile"]["ok"] is not False: print("FAIL bad reconcile ok"); sys.exit(1)
 if r["reconcile"]["mismatch"] < 1: print("FAIL mismatch not reported"); sys.exit(1)
-if r["reconcile"]["unknown_pool"] < 6: print("FAIL unknown pool not reported"); sys.exit(1)
+if r["reconcile"]["unknown_pool"] < 8: print("FAIL unknown pool not reported"); sys.exit(1)
 PY
 
 # Missing DB is an explicit empty state, never a fabricated zero/PASS.

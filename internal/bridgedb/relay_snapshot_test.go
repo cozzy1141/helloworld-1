@@ -55,7 +55,7 @@ func TestRelaySnapshotRejectsAmbiguousOrUnsafeInput(t *testing.T) {
 		{{Port: 18881, Members: []string{"name", "name"}}},
 		{{Port: 18881, Backends: []string{"https://user:secret@example.com/"}}},
 	} {
-		if _, _, err := normalizeRelaySnapshot(RelaySnapshot{ObservedAtMS: at, Groups: groups}, at); !errors.Is(err, ErrInvalid) {
+		if _, _, _, err := normalizeRelaySnapshot(RelaySnapshot{ObservedAtMS: at, Groups: groups}, at); !errors.Is(err, ErrInvalid) {
 			t.Fatalf("accepted invalid relay groups: %v (%v)", groups, err)
 		}
 	}
