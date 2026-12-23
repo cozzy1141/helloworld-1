@@ -29,8 +29,10 @@ const (
 	DBReadShadowLegacyRetireDate   = "2027-01-04"
 
 	// Align freshness with supplyread.DefaultRelayMaxAgeMS: data older than
-	// this cannot be counted as fresh for shadow exit.
-	DBReadShadowFreshnessMaxAgeS int64 = 300
+	// this cannot be counted as fresh for shadow exit. Derive it from the same
+	// provider-status window the online overlay uses so there is one freshness
+	// truth instead of two independently drifting 300s literals.
+	DBReadShadowFreshnessMaxAgeS int64 = int64(providerStatusStaleAfter / time.Second)
 
 	DBReadShadowLegacySource = "legacy_json_probe"
 	DBReadShadowDBSource     = "bridge.db"
