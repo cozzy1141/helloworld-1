@@ -676,7 +676,7 @@ func dbCredTraffic(dbPath, lane, repo, entry, op string, sinceMS, untilMS int64,
 		if jsonOut {
 			writeJSON(os.Stdout, result)
 		} else {
-			fmt.Printf("db: %s (missing: empty state, nothing created)\nrequests=0 bytes_in=0 bytes_out=0\n", dbPath)
+			fmt.Printf("db: %s (missing: empty state, nothing created)\nrequests=0 bytes_in=0 bytes_out=0\nattribution lane=0/0 (0.0%%) repo=0/0 (0.0%%)\n", dbPath)
 		}
 		return
 	}
@@ -696,6 +696,9 @@ func dbCredTraffic(dbPath, lane, repo, entry, op string, sinceMS, untilMS int64,
 	}
 	fmt.Printf("db: %s since=%d until=%d\nrequests=%d bytes_in=%d bytes_out=%d\n",
 		st.Path(), traffic.SinceMS, traffic.UntilMS, traffic.Requests, traffic.BytesIn, traffic.BytesOut)
+	fmt.Printf("attribution lane=%d/%d (%.1f%%) repo=%d/%d (%.1f%%)\n",
+		traffic.Attribution.Lane, traffic.Requests, traffic.Attribution.LanePct,
+		traffic.Attribution.Repo, traffic.Requests, traffic.Attribution.RepoPct)
 	for _, dim := range []struct {
 		name string
 		bs   []credevents.TrafficBucket

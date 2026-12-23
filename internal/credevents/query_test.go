@@ -410,3 +410,31 @@ func TestTrafficStatsByRepoAndLane(t *testing.T) {
 		t.Fatal("until<since accepted in TrafficStatsFor")
 	}
 }
+
+func TestTrafficAttributionCompleteness(t *testing.T) {
+	base := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC).UnixMilli()
+	st, _ := openTemp(t, time.UnixMilli(base).UTC())
+	ctx := context.Background()
+	for i, e := range []Event{
+		{TS: base, Event: "traffic.git", Lane: "lane-a", Repo: "acme/repo", Op: "fetch", Decision: "allow", BytesOut: 10},
+		{TS: base + 1, Event: "traffic.git", Repo: "acme/repo", Op: "fetch", Decision: "deny", BytesOut: 20},
+		{TS: base + 2, Event: "traffic.git", Repo: "acme/other", Op: "push", Decision: "deny", BytesOut: 30},
+		{TS: base + 3, Event: "traffic.git", Op: "push", Decision: "deny", BytesOut: 40},
+	} {
+		e.Actor = "lane"
+		if _, err := st.AppendEvent(ctx, e); err != nil {
+			t.Fatalf("seed %d: %v", i, err)
+		}
+	}
+	got, err := st.TrafficStatsFor(ctx, TrafficQuery{SinceMS: base - 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Requests != 4 || got.BytesOut != 100 {
+		t.Fatalf("totals = %+v", got)
+	}
+	if got.Attribution.Lane != 1 || got.Attribution.Repo != 3 ||
+		got.Attribution.LanePct != 25 || got.Attribution.RepoPct != 75 {
+		t.Fatalf("attribution = %+v, want lane=1/4 25%% repo=3/4 75%%", got.Attribution)
+	}
+}

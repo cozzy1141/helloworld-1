@@ -22,18 +22,31 @@ type TrafficBucket struct {
 	BytesOut int64  `json:"bytes_out"`
 }
 
+// TrafficAttribution reports how many traffic rows carry each attribution
+// field and the resulting completeness percentage. Unknown-token denials
+// legitimately have no lane; malformed routes may have no repo either, so the
+// rate is reported instead of assuming every row can be attributed.
+type TrafficAttribution struct {
+	Lane    int64   `json:"lane"`
+	Repo    int64   `json:"repo"`
+	LanePct float64 `json:"lane_pct"`
+	RepoPct float64 `json:"repo_pct"`
+}
+
 // TrafficStats summarizes traffic.git rows for a time window, optionally
 // scoped by lane/repo/entry/op. Bytes are the HTTP body bytes observed at the
 // relay: BytesIn is the git client's request body, BytesOut the response body
-// sent back to the client (the downstream baseline).
+// sent back to the client (the downstream baseline). Attribution is the
+// lane/repo field completeness over the same rows.
 type TrafficStats struct {
-	SinceMS  int64           `json:"since_ms"`
-	UntilMS  int64           `json:"until_ms,omitempty"`
-	Requests int64           `json:"requests"`
-	BytesIn  int64           `json:"bytes_in"`
-	BytesOut int64           `json:"bytes_out"`
-	ByRepo   []TrafficBucket `json:"by_repo"`
-	ByLane   []TrafficBucket `json:"by_lane"`
+	SinceMS     int64              `json:"since_ms"`
+	UntilMS     int64              `json:"until_ms,omitempty"`
+	Requests    int64              `json:"requests"`
+	BytesIn     int64              `json:"bytes_in"`
+	BytesOut    int64              `json:"bytes_out"`
+	Attribution TrafficAttribution `json:"attribution"`
+	ByRepo      []TrafficBucket    `json:"by_repo"`
+	ByLane      []TrafficBucket    `json:"by_lane"`
 }
 
 // TrafficQuery scopes TrafficStatsFor. A zero SinceMS is open-ended (all
@@ -287,9 +300,9 @@ func (s *Store) Overview(ctx context.Context, sinceMS, nowMS, windowMS int64) Ov
 	return out
 }
 
-// trafficEvent is the append-only row written after a git HTTP exchange has
-// been proxied. Authorization rows (use.git/deny) never carry bytes, so every
-// aggregation is scoped to this event name.
+// trafficEvent is the append-only row written after every git HTTP exchange,
+// including route/authorization denials. Authorization rows (use.git/deny)
+// never carry bytes, so every aggregation is scoped to this event name.
 const trafficEvent = "traffic.git"
 
 func (s *Store) trafficBuckets(ctx context.Context, expr, where string, args []any, limit int) ([]TrafficBucket, error) {
@@ -342,10 +355,17 @@ func (s *Store) TrafficStatsFor(ctx context.Context, q TrafficQuery) (TrafficSta
 		}
 	}
 	if err := s.db.QueryRowContext(ctx,
-		`SELECT COUNT(*), COALESCE(SUM(bytes_in),0), COALESCE(SUM(bytes_out),0)
+		`SELECT COUNT(*), COALESCE(SUM(bytes_in),0), COALESCE(SUM(bytes_out),0),
+		        COALESCE(SUM(CASE WHEN lane_id <> '' THEN 1 ELSE 0 END),0),
+		        COALESCE(SUM(CASE WHEN repo <> '' THEN 1 ELSE 0 END),0)
 		 FROM cred_events WHERE `+where, args...).
-		Scan(&st.Requests, &st.BytesIn, &st.BytesOut); err != nil {
+		Scan(&st.Requests, &st.BytesIn, &st.BytesOut,
+			&st.Attribution.Lane, &st.Attribution.Repo); err != nil {
 		return st, fmt.Errorf("credevents: traffic totals: %w", err)
+	}
+	if st.Requests > 0 {
+		st.Attribution.LanePct = 100 * float64(st.Attribution.Lane) / float64(st.Requests)
+		st.Attribution.RepoPct = 100 * float64(st.Attribution.Repo) / float64(st.Requests)
 	}
 	limit := q.Limit
 	if limit <= 0 || limit > 100 {
