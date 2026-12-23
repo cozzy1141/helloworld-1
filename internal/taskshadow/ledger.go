@@ -114,6 +114,9 @@ func OpenLedger(path string) (*Ledger, error) {
 	return &Ledger{db: db, path: abs}, nil
 }
 
+// ResolveShadowPath validates a shadow path without creating anything.
+func ResolveShadowPath(path string) (string, error) { return validateShadowPath(path) }
+
 func validateShadowPath(path string) (string, error) {
 	path = strings.TrimSpace(path)
 	if path == "" {

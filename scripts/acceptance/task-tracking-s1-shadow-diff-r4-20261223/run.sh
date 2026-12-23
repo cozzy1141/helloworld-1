@@ -114,6 +114,10 @@ sleep 16
 "$bin" tasks db shadow purge -db "$db" -shadow "$pshadow" -json >"$tmp/p6-purge.json" 2>"$tmp/p6-purge.err"
 echo $? >"$tmp/p6-purge.rc"
 if [ -e "$pshadow" ]; then echo present >"$tmp/p6-file"; else echo gone >"$tmp/p6-file"; fi
+# Purge is idempotent: an absent ledger is reported, not recreated.
+"$bin" tasks db shadow purge -db "$db" -shadow "$pshadow" -json >"$tmp/p6-purge-again.json" 2>"$tmp/p6-purge-again.err"
+echo $? >"$tmp/p6-purge-again.rc"
+if [ -e "$pshadow" ]; then echo present >"$tmp/p6-file-again"; else echo gone >"$tmp/p6-file-again"; fi
 
 # Final authority digest from a fresh read against the first run.
 "$bin" tasks db shadow read -db "$db" -shadow "$shadow" -json >"$tmp/final-read.json" 2>"$tmp/final-read.err"
@@ -200,6 +204,11 @@ purged = load("p6-purge.json")
 with open(os.path.join(d, "p6-file")) as f:
     fstate = f.read().strip()
 check("purge.after_delete", rc("p6-purge.rc") == 0 and purged.get("purged") is True and fstate == "gone", "file=%s" % fstate)
+again = load("p6-purge-again.json")
+with open(os.path.join(d, "p6-file-again")) as f:
+    fstate2 = f.read().strip()
+check("purge.idempotent_when_absent", rc("p6-purge-again.rc") == 0 and again.get("purged", False) is False and fstate2 == "gone",
+      "file=%s" % fstate2)
 
 # No secret material in any shadow output.
 secret = False

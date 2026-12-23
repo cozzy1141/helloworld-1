@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -59,6 +60,21 @@ func runTaskShadow(rest []string, f taskDBFlags) {
 	}
 	if strings.TrimSpace(f.shadow) == "" {
 		taskExit(fmt.Errorf("shadow 需要 -shadow PATH（会话临时目录下的独立账本 DB）"))
+	}
+	if action == "purge" {
+		abs, err := taskshadow.ResolveShadowPath(f.shadow)
+		if err != nil {
+			taskExit(err)
+		}
+		if _, err := os.Stat(abs); errors.Is(err, os.ErrNotExist) {
+			out := shadowOutput{Action: action, Shadow: abs}
+			if f.jsonOut {
+				writeJSON(os.Stdout, out)
+			} else {
+				fmt.Fprintf(os.Stdout, "shadow purge path=%s due=false (absent)\n", abs)
+			}
+			return
+		}
 	}
 	l, err := taskshadow.OpenLedger(f.shadow)
 	if err != nil {
