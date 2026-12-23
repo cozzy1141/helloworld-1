@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -229,4 +230,99 @@ func TestCheckoutGateReadyLeaseSkipsCloneRepair(t *testing.T) {
 		}
 	}
 	_ = sched.CheckoutProbe{}
+}
+
+// An existing .git with an unborn/invalid HEAD is repaired in place: fetch the
+// remote HEAD, detach it, normalize the dual-URL origin, and never delete
+// untracked worktree files.
+func TestCheckoutGateExistingGitInvalidHeadFetchAndKeepWorktree(t *testing.T) {
+	root := t.TempDir()
+	workRoot := filepath.Join(root, "work")
+	upstream := filepath.Join(root, "upstream")
+	localRoot := filepath.Join(root, "control")
+	for _, d := range []string{workRoot, upstream, localRoot} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gitConfig := filepath.Join(root, "gitconfig")
+	if err := os.WriteFile(gitConfig,
+		[]byte("[url \"file://"+upstream+"/\"]\n\tinsteadOf = https://github.com/\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BRIDGE_CRED_URL", "https://broker.smoke.test/v1/cred")
+	seedBareRepo(t, upstream, "bridge")
+
+	dir := filepath.Join(workRoot, "bridge")
+	if out, err := exec.Command("git", "init", "-q", "-b", "main", dir).CombinedOutput(); err != nil {
+		t.Fatalf("init: %v: %s", err, out)
+	}
+	keep := filepath.Join(dir, "local-note.txt")
+	if err := os.WriteFile(keep, []byte("keep\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "-C", dir, "remote", "add", "origin",
+		"https://code.stickland.top/v1/cred/v1/git/git/github/stickland1101/bridge.git").CombinedOutput(); err != nil {
+		t.Fatalf("remote add: %v: %s", err, out)
+	}
+
+	fc := &localExecWorkspaceClient{t: t, env: []string{"GIT_CONFIG_GLOBAL=" + gitConfig}}
+	st := checkoutGateState(t)
+	r := checkoutGateRunner(t, filepath.Join(localRoot, "unused"), workRoot, st)
+	r.cfg.rev = pathrewrite.New(map[string]string{localRoot: workRoot}, true)
+	r.credDispatch = &credDispatchIssuer{cfg: credDispatchConfig{
+		FolderRepos: map[string]string{dir: "stickland1101/bridge.git"},
+	}}
+	r.noteSessionCwd(dir)
+	if err := r.ensureCheckoutReadyFor(context.Background(), fc, "colab-a", "inst-1", dir); err != nil {
+		t.Fatalf("invalid HEAD checkout must be repaired in place, got %v", err)
+	}
+	if out, err := exec.Command("git", "-C", dir, "rev-parse", "--verify", "HEAD").Output(); err != nil || strings.TrimSpace(string(out)) == "" {
+		t.Fatalf("HEAD invalid after repair: %v %s", err, out)
+	}
+	if got, _ := exec.Command("git", "-C", dir, "config", "--get", "remote.origin.url").Output(); strings.TrimSpace(string(got)) != "https://github.com/stickland1101/bridge.git" {
+		t.Fatalf("origin = %q", got)
+	}
+	if got, _ := exec.Command("git", "-C", dir, "config", "--get", "remote.origin.pushurl").Output(); strings.TrimSpace(string(got)) != "https://broker.smoke.test/v1/cred/v1/git/git/github/stickland1101/bridge.git" {
+		t.Fatalf("pushurl = %q", got)
+	}
+	if b, err := os.ReadFile(keep); err != nil || string(b) != "keep\n" {
+		t.Fatalf("existing worktree file must be preserved: %q %v", b, err)
+	}
+}
+
+// A non-empty non-git directory is never overwritten by clone repair; the
+// gate keeps the existing quarantine/switch behavior and the files survive.
+func TestCheckoutCloneRepairRefusesNonEmptyNonGitDir(t *testing.T) {
+	root := t.TempDir()
+	workRoot := filepath.Join(root, "work")
+	localRoot := filepath.Join(root, "control")
+	dir := filepath.Join(workRoot, "bridge")
+	for _, d := range []string{dir, localRoot} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	keep := filepath.Join(dir, "keep.txt")
+	if err := os.WriteFile(keep, []byte("do not overwrite\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BRIDGE_CRED_URL", "https://broker.smoke.test/v1/cred")
+	fc := &localExecWorkspaceClient{t: t}
+	st := checkoutGateState(t)
+	r := checkoutGateRunner(t, filepath.Join(localRoot, "unused"), workRoot, st)
+	r.cfg.rev = pathrewrite.New(map[string]string{localRoot: workRoot}, true)
+	r.credDispatch = &credDispatchIssuer{cfg: credDispatchConfig{
+		FolderRepos: map[string]string{dir: "stickland1101/bridge.git"},
+	}}
+	r.noteSessionCwd(dir)
+	if err := r.ensureCheckoutReadyFor(context.Background(), fc, "colab-a", "inst-1", dir); !errors.Is(err, errCheckoutQuarantined) {
+		t.Fatalf("non-empty non-git dir must stay quarantined, got %v", err)
+	}
+	if b, err := os.ReadFile(keep); err != nil || string(b) != "do not overwrite\n" {
+		t.Fatalf("existing directory content must be preserved: %q %v", b, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
+		t.Fatalf("clone repair must not create .git inside a non-empty non-git dir")
+	}
 }
