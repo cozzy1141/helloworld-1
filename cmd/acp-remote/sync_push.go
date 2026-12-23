@@ -156,3 +156,21 @@ func remoteManifestMatches(ctx context.Context, c workspaceSyncClient, remoteCwd
 	}
 	return rh == local.Hash, nil
 }
+
+// alreadyPushed/markPushed 是进程内去重：spawn 重试会再次进入预同步，
+// 同一 (local, remote, manifest hash) 已推成功过就不必重压整包。
+func (r *acpRunner) alreadyPushed(key string) bool {
+	r.pushedMu.Lock()
+	defer r.pushedMu.Unlock()
+	_, ok := r.pushedThisProcess[key]
+	return ok
+}
+
+func (r *acpRunner) markPushed(key string) {
+	r.pushedMu.Lock()
+	defer r.pushedMu.Unlock()
+	if r.pushedThisProcess == nil {
+		r.pushedThisProcess = make(map[string]struct{})
+	}
+	r.pushedThisProcess[key] = struct{}{}
+}

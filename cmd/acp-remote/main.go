@@ -2033,8 +2033,13 @@ type acpRunner struct {
 	mcpPathMap      map[string]string
 	pathMapMu       sync.RWMutex
 	targetHealth    atomic.Pointer[client.Health]
-	baseRemoteCwd   string
-	backend         string // 当前落点后端名（runSession 设置）
+	// pushedThisProcess 记录本进程已成功推过的 (local, remote, manifest hash)：
+	// spawn 重试会再次进入预同步，显式 -sync push / checkout 修复路径若不查这里
+	// 就会每轮重压整包（BRIDGE-PUSH-FD-LEAK-20261223 的重试放大面）。
+	pushedMu          sync.Mutex
+	pushedThisProcess map[string]struct{}
+	baseRemoteCwd     string
+	backend           string // 当前落点后端名（runSession 设置）
 	// nowFn/sleepFn 仅供测试注入虚拟时钟（nil = time.Now / 真实等待）。
 	// 迁移选路的分钟级冷却预算场景需要它才能确定性复现（见 migrate.go）。
 	nowFn   func() time.Time
@@ -4045,6 +4050,10 @@ func (r *acpRunner) pushWorkspaceNowFromTrigger(ctx context.Context, c workspace
 		return fmt.Errorf("取同步锁 %s: %w", remoteCwd, lerr)
 	}
 	defer releaseSyncLock(lock)
+	syncKey := ""
+	if local != nil {
+		syncKey = localCwd + "\x00" + remoteCwd + "\x00" + local.Hash
+	}
 	// 只有 on 模式会传输并回写远端 manifest；shadow 的 manifest 只落本地记录，
 	// 不能把“远端已一致”当成复用而跳过 shadow 记录。
 	if reuse && mode == workspacePushModeOn {
@@ -4056,6 +4065,15 @@ func (r *acpRunner) pushWorkspaceNowFromTrigger(ctx context.Context, c workspace
 				return nil
 			}
 			r.decisionf("sync", "reuse_miss", "-", "local=%s remote=%s stage=verify", localCwd, remoteCwd)
+		}
+	} else if syncKey != "" && r.alreadyPushed(syncKey) {
+		// spawn 重试：本进程已把这个 manifest 推到过这个远端，且远端仍是
+		// 同一份内容，不再重压整包（显式 -sync push 的一次性语义在首推已满足）。
+		if ok, rerr := remoteManifestMatches(ctx, c, remoteCwd, local); rerr == nil && ok {
+			fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s WORKSPACE-SYNC-REUSE local=%s remote=%s hash=%s（本进程重试，跳过重压）\n",
+				r.cfg.trace, localCwd, remoteCwd, shortHash(local.Hash))
+			r.decisionf("sync", "reuse", "-", "local=%s remote=%s hash=%s retry=true", localCwd, remoteCwd, shortHash(local.Hash))
+			return nil
 		}
 	}
 	// 构成诊断与大小估算共用同一次遍历（排除口径与 tar/manifest 一致）；
@@ -4128,6 +4146,9 @@ func (r *acpRunner) pushWorkspaceNowFromTrigger(ctx context.Context, c workspace
 		return err
 	}
 	r.decisionf("sync", "ok", "-", "local=%s remote=%s bytes=%d", localCwd, remoteCwd, sizeBytes)
+	if syncKey != "" {
+		r.markPushed(syncKey)
+	}
 	if r.f.verbose {
 		fmt.Fprintf(os.Stderr, "[acp-remote] workspace pushed -> %s (trace=%s)\n", remoteCwd, r.cfg.trace)
 	}
