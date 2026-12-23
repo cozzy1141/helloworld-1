@@ -76,6 +76,8 @@ class ApplyGateContractTest(unittest.TestCase):
         cells = [c.strip() for c in row.strip().strip("|").split("|")]
         expires = cells[5]
         self.assertEqual(shadow["exit_date"], "2026-12-28", shadow)
+        self.assertEqual(shadow.get("verify_within_hours"), 24, shadow)
+        self.assertEqual(shadow.get("halt_rollback_within_hours"), 24, shadow)
         self.assertTrue(expires.startswith("2026-12-28"), expires)
         self.assertLessEqual(shadow["exit_date"], "2026-12-28")
         self.assertIn("24h", shadow["cutover_condition"])

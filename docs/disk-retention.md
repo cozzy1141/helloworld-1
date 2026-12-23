@@ -23,7 +23,7 @@ retention 平行的实现，而是把仓内已验证的归档、备份、水位�
 | apply 门 | `apply_gate.enabled=true`、`ack=keeper-reviewed-dryrun`、`ack_env=BRIDGE_DISK_RETENTION_APPLY_ACK` | `--apply` 必须同时给 `--apply-ack keeper-reviewed-dryrun` 或该 env；缺失/不匹配时 `event=apply_gate state=blocked`、summary `mode=dry-run/apply_gate=blocked/reclaimed_bytes=0`、rc=2，且在创建锁之前返回、不写 heartbeat/state/lock，保证全零写入；部署脚本默认取 policy ack，显式置空 env 才只装 dry-run 预览 |
 | 保护名单 | `protection.codeg_data_paths`（`~/.local/.codeg`、`~/.codeg`、`~/.config/codeg`、`~/.local/state/codeg`）+ `protection.rollback_images`（线上 + 最新 2 回滚，由 `deploy/image-retention.py` 负责） | 任何命中的候选强制转 `skip`（`protected-path:*`）并计入 `limit_hits.protected_paths`；回滚镜像语义不在本工具内重写 |
 | 旧镜像 | 仅点名，不在本工具范围 | 由既有 `deploy/image-retention.py` 负责；部署成功链由 `deploy/deploy-cleanup.py` 复用其规划/删除，保 live+2 回滚镜像 |
-| shadow 出口 | `shadow.exit_date=2026-12-28`（与 registry hard expiry 一致，不延长）、`owner=keeper/main-session (hcss-ecs-47d5 control-plane owner)`、`cutover_condition` | dry-run 默认写 `disk-retention-shadow.json` 的 would-delete 清单+金额；到期前 keeper 审阅并切 `--apply`；首轮 apply 后 ≤24h 内完成结果核验/第二轮幂等验证，出现异常 ≤24h 内用逃生开关停机并回滚 dry-run，2026-12-28 硬退出，不允许只 shadow 不退出 |
+| shadow 出口 | `shadow.exit_date=2026-12-28`（与 registry hard expiry 一致，不延长）、`verify_within_hours=24`、`halt_rollback_within_hours=24`、`owner=keeper/main-session (hcss-ecs-47d5 control-plane owner)`、`cutover_condition` | dry-run 默认写 `disk-retention-shadow.json` 的 would-delete 清单+金额；到期前 keeper 审阅并切 `--apply`；首轮 apply 后 ≤24h 内完成结果核验/第二轮幂等验证，出现异常 ≤24h 内用逃生开关停机并回滚 dry-run，2026-12-28 硬退出，不允许只 shadow 不退出 |
 | 部署链清理 | `deploy/deploy-cleanup.py` + `deploy/deploy_agent.py` PASS 路径 | 仅 `--status PASS` 且 `--apply` 才删旧镜像/旧 DB snapshot（保最新 1 份+当前 run）/`-bak-` 容器；FAILED/ROLLED_BACK/UNKNOWN 零删除，清理失败不回滚成功部署 |
 
 阈值是策略配置，不是事故期估算值；事故证据（2026-12-21 控制面剩余约 5.3G、
@@ -126,7 +126,9 @@ python3 deploy/disk-retention.py --root /tmp/tree --config deploy/disk-retention
   `--require-active-timer`）会验证 timer 已 enabled 且 active，未激活即失败。
 - cron：`deploy/cron/bridge-disk-retention.cron`（`/etc/cron.d` 形式）活跃行为 apply（带
   ack 门 + per-run heartbeat），注释行保留 dry-run 预览；`install.sh --enable` 默认切换为
-  dry-run 行。cron 与 systemd 二选一，不要同时安装。
+  dry-run 行。cron 与 systemd 二选一，不要同时安装。Alpine/busybox 控制面没有
+  `/etc/cron.d`：安装器自动改用 `/etc/crontabs/<user>`（`--cron-style busybox` 可显式指定），
+  去掉 user 列与 SysV env 行，crontab 文件 0600；`--cron-style sysv` 可强制旧形态。
 - 安装器 `deploy/disk-retention-cron/install.sh` 幂等管理单一目标（`/etc/cron.d/bridge-disk-retention`，
   或 `--systemd-dir DIR` 管理 service+timer；`--enable` / `--dry-run` / `--status` / `--check` /
   `--disable` / `--uninstall`，`--cron-file` 可测临时目标）。`--enable --apply --apply-ack <policy ack>`

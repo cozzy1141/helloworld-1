@@ -1538,6 +1538,9 @@ def _write_shadow_records(path, policy, tier, now, plans, mode="dry-run"):
         "would_delete_count": len(would),
         "would_reclaim_bytes": int(total),
         "exit_date": shadow.get("exit_date", "2026-12-28"),
+        "verify_within_hours": int(shadow.get("verify_within_hours", 24)),
+        "halt_rollback_within_hours": int(
+            shadow.get("halt_rollback_within_hours", 24)),
         "cutover_condition": shadow.get("cutover_condition", ""),
         "owner": shadow.get("owner", "keeper/main-session"),
         "policy_source": shadow.get("records_path", path),
@@ -1695,6 +1698,9 @@ def _attach_policy_metadata(s, policy, policy_path, roots, cap, cap_source,
     s["shadow"] = {
         "records_path": shadow.get("records_path"),
         "exit_date": shadow.get("exit_date"),
+        "verify_within_hours": shadow.get("verify_within_hours", 24),
+        "halt_rollback_within_hours": shadow.get(
+            "halt_rollback_within_hours", 24),
         "cutover_condition": shadow.get("cutover_condition"),
         "owner": shadow.get("owner"),
         "enforced": True,
@@ -2158,6 +2164,12 @@ def main(argv=None, out=print):
                 "would_reclaim_bytes") if shadow_doc else None,
             "shadow_exit_date": ((policy.get("shadow") or {}).get(
                 "exit_date") if isinstance(policy, dict) else None),
+            "shadow_verify_within_hours": ((policy.get("shadow") or {}).get(
+                "verify_within_hours") if isinstance(policy, dict) else None),
+            "shadow_halt_rollback_within_hours": ((
+                policy.get("shadow") or {}).get(
+                    "halt_rollback_within_hours")
+                if isinstance(policy, dict) else None),
             "shadow_owner": ((policy.get("shadow") or {}).get(
                 "owner") if isinstance(policy, dict) else None),
             "reclaimed_bytes": int(reclaimed),
