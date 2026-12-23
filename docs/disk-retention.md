@@ -253,7 +253,15 @@ keeper 在 `hcss-ecs-47d5` 控制面执行，生产启用前必须以现场 dry-
 
 - 如果现场空闲空间处于 low/critical，单轮首轮回收还受 `max_reclaim_bytes_per_round`
   （默认 2 GiB）限制；多轮总回收需要按每轮 cap 递推，并扣除期间新写入量，因此只能标注为
-  **ESTIMATE**。以 2026-12-21 证据（约 4.2G 转录 / 3.0G 备份 / 1.4G session-git）为例，
+  **ESTIMATE**。
+- 工具把这条递推显式化：summary（以及 shadow、heartbeat）的
+  `watermark_projection` 给出 `free_bytes`、`planned_reclaim_bytes`（cap 前）、
+  `reclaimable_this_round_bytes`（cap 后）、`projected_free_bytes`、
+  `deficit_to_low_bytes`、`rounds_to_low`（按当前 cap 还需几轮）与 `blockers`
+  （`round-cap` / `insufficient-reclaimable` / `missing-roots` / `plan-errors` /
+  `apply-not-requested`）。它是“若本轮计划全部成功”的投影，**不是已回收事实**；
+  apply 后仍以 `reclaimed_bytes` 为实际值。df 回升到 9.5 GiB 之前不得把
+  `projected_free_bytes` 当作 PASS。以 2026-12-21 证据（约 4.2G 转录 / 3.0G 备份 / 1.4G session-git）为例，
   若全部满足候选条件，首轮预计可回收量级为 GiB 级并受 cap 截断，但精确值必须以控制面
   dry-run summary 为准，不能把事故数字当作工具阈值或保证值。
 - 生产第一轮实际值（`reclaimed_bytes`）用于校准估算；第二轮幂等值验证没有重复回收或误删。
