@@ -260,7 +260,7 @@
       ]
     },
     "dash": {
-      "container_hash": "5911590a64f4fae8005d451b04d6a39bf9c1ef57093263a2e2d624d51b96946f",
+      "container_hash": "9868f37722391e22a439b60c041e4f64e729c5d055277f4d265a6a4357826b6a",
       "container_name": "bridge-dash",
       "default_enabled": true,
       "definition": {
@@ -277,6 +277,7 @@
           "BRIDGE_DASH_DB_READ_ENABLE": "${BRIDGE_DASH_DB_READ_ENABLE:-0}",
           "BRIDGE_DASH_SNAPSHOTS_WRITE": "${BRIDGE_DASH_SNAPSHOTS_WRITE:-1}",
           "BRIDGE_OS_RELEASE": "/host-os-release",
+          "CODEG_ACP_TRANSCRIPTS": "${BRIDGE_DASH_TRANSCRIPTS:-/home/bridge/.local/share/codeg/acp-transcripts}",
           "HOME": "/home/bridge"
         },
         "healthcheck": {
@@ -319,6 +320,7 @@
           "/home/collin/.unified-agent:/home/bridge/.unified-agent:ro",
           "/home/collin/bridge-deploy:/home/bridge/bridge-deploy:ro",
           "/home/collin/.local/state/bridge-dash-live:/home/bridge/.local/state/bridge-dash-live:ro",
+          "/home/collin/.local/share/codeg/acp-transcripts:/home/bridge/.local/share/codeg/acp-transcripts:ro",
           "/etc/os-release:/host-os-release:ro",
           "/sys/fs/cgroup:/sys/fs/cgroup:ro"
         ]
@@ -330,6 +332,7 @@
         "BRIDGE_DASH_DB_READ_ENABLE",
         "BRIDGE_DASH_SNAPSHOTS_WRITE",
         "BRIDGE_OS_RELEASE",
+        "CODEG_ACP_TRANSCRIPTS",
         "HOME"
       ],
       "image_repo": "ghcr.io/stickland1101/bridge-control",
@@ -341,12 +344,13 @@
         "/home/collin/.unified-agent:/home/bridge/.unified-agent:ro",
         "/home/collin/bridge-deploy:/home/bridge/bridge-deploy:ro",
         "/home/collin/.local/state/bridge-dash-live:/home/bridge/.local/state/bridge-dash-live:ro",
+        "/home/collin/.local/share/codeg/acp-transcripts:/home/bridge/.local/share/codeg/acp-transcripts:ro",
         "/etc/os-release:/host-os-release:ro",
         "/sys/fs/cgroup:/sys/fs/cgroup:ro"
       ]
     },
     "dash-tasks": {
-      "container_hash": "4d7f0fba6f79ee78d77574f8c61d42d63beb969daa2728ad14ee6ec9bb932813",
+      "container_hash": "21669df197a6053aa79549f89daf77b639ce204f4cbdd2494d77436e5dc67af2",
       "container_name": "bridge-dash-tasks",
       "default_enabled": true,
       "definition": {
@@ -358,6 +362,7 @@
         ],
         "environment": {
           "BRIDGE_CONFIG": "/home/bridge/.config/bridge/backends.json",
+          "CODEG_ACP_TRANSCRIPTS": "${BRIDGE_DASH_TRANSCRIPTS:-/home/bridge/.local/share/codeg/acp-transcripts}",
           "HOME": "/home/bridge"
         },
         "healthcheck": {
@@ -394,12 +399,14 @@
         "user": "1000:1000",
         "volumes": [
           "/home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw",
-          "/home/collin/.config/bridge:/home/bridge/.config/bridge:rw"
+          "/home/collin/.config/bridge:/home/bridge/.config/bridge:rw",
+          "/home/collin/.local/share/codeg/acp-transcripts:/home/bridge/.local/share/codeg/acp-transcripts:ro"
         ]
       },
       "env_files": [],
       "environment_keys": [
         "BRIDGE_CONFIG",
+        "CODEG_ACP_TRANSCRIPTS",
         "HOME"
       ],
       "image_repo": "ghcr.io/stickland1101/bridge-control",
@@ -407,7 +414,8 @@
       "service": "dash-tasks",
       "volumes": [
         "/home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw",
-        "/home/collin/.config/bridge:/home/bridge/.config/bridge:rw"
+        "/home/collin/.config/bridge:/home/bridge/.config/bridge:rw",
+        "/home/collin/.local/share/codeg/acp-transcripts:/home/bridge/.local/share/codeg/acp-transcripts:ro"
       ]
     },
     "executor-link": {
