@@ -1186,23 +1186,29 @@ class App:
             return 0
         self._note_ensure_active()
         handled = 0
-        for account in list(self.ensure_leases):
+        for seq, account in enumerate(list(self.ensure_leases), start=1):
             handled += 1
+            started = time.time()
+            stage = "ensure"
+            error_code = ""
+            endpoint_nonempty = False
+            activated = False
             try:
                 rec, created = self.ensure_lease(account)
                 if not created and rec.get("account") != account:
-                    # 轮转接管中、别的账号已经有 holding 租约：ensure 只跳过。
-                    LOG.debug(
-                        "ensure skipped account=%s: rotation managed, holding lease=%s account=%s",
-                        account,
-                        rec.get("id"),
-                        rec.get("account"),
+                    stage = "skipped_rotation_managed"
+                else:
+                    stage = "ok" if (created or rec.get("status") in ("active", "starting")) else "reuse"
+                    endpoint_nonempty = bool(
+                        rec.get("endpoint") or rec.get("relay_url") or rec.get("tunnel_url")
                     )
-                    continue
-                self.audit(
-                    "lease_ensure_auto", lease=rec["id"], account=account, created=created
-                )
+                    activated = bool(created or rec.get("status") in ("active", "starting"))
+                    self.audit(
+                        "lease_ensure_auto", lease=rec["id"], account=account, created=created
+                    )
             except Exception as exc:  # noqa: BLE001 — 自动拉起失败不能停 worker
+                stage = "error"
+                error_code = type(exc).__name__
                 LOG.warning(
                     "ensure lease failed account=%s: %s",
                     account,
@@ -1214,7 +1220,36 @@ class App:
                     account=account,
                     error=_scrub(f"{type(exc).__name__}: {exc}"[:300]),
                 )
+            finally:
+                try:
+                    import replenish_r8 as _r8
+
+                    _r8.append_ensure_event(
+                        self._ensure_event_log_path(),
+                        _r8.EnsureEvent(
+                            ts=started,
+                            account_seq=seq,
+                            stage=stage,
+                            error_code=error_code,
+                            endpoint_nonempty=endpoint_nonempty,
+                            activated=activated,
+                            duration_s=time.time() - started,
+                        ),
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
         return handled
+
+    def _ensure_event_log_path(self) -> "Path":
+        try:
+            import config
+
+            base = config.state_dir()
+        except Exception:  # noqa: BLE001
+            from pathlib import Path
+
+            base = Path.home() / ".local" / "state" / "colab-lab"
+        return base / "ensure-events.jsonl"
 
     def _ensure_loop(self) -> None:
         """opt-in：定期确保配置的账号有 active/starting lease。
@@ -1236,6 +1271,15 @@ class App:
             if not first:
                 if self._stop.wait(self.ensure_interval_s):
                     return
+            if first:
+                try:
+                    import replenish_r8 as _r8
+
+                    _r8.write_cold_start_heartbeat(
+                        self._ensure_event_log_path(), detail="container_rebuild"
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
             first = False
             self._ensure_tick()
 
