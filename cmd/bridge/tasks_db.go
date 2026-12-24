@@ -30,6 +30,7 @@ type taskDBFlags struct {
 	limit    int
 
 	shadow         string
+	plan           string
 	cutoverAt      string
 	deleteAt       string
 	reconcile      bool

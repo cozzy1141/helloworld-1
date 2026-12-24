@@ -213,15 +213,42 @@ func (s *Store) RecordTaskObservation(ctx context.Context, obs TaskObservation) 
 		}
 		merged := mergeTaskObservation(existing, task)
 		if targetIdx == curIdx {
+			// Same-state re-projection must never postpone the SLA
+			// deadline (a per-tick refreshed anchor would push it
+			// forever); tightening to an earlier deadline is allowed.
+			// A state advance below installs the new state's deadline.
+			if existing.SLADeadlineAt > 0 && merged.SLADeadlineAt > existing.SLADeadlineAt {
+				merged.SLADeadlineAt = existing.SLADeadlineAt
+			}
+			// A same-state claimed/running observation renews a still
+			// live claim lease: the owner tick observing the lane alive
+			// is the heartbeat. An already-expired claim is NOT
+			// resurrected here; expiry recovery belongs to
+			// ReapExpiredTaskClaims. Renewal lives in this single
+			// writer because only it holds now/TTL and the existing
+			// claim row; materialize-side renewal would need a second
+			// read-modify-write racing this one.
+			renewTo := existing.ClaimExpiresAt
+			if (existing.State == TaskStateClaimed || existing.State == TaskStateRunning) &&
+				existing.ClaimTokenHash != "" && existing.ClaimExpiresAt > nowMS &&
+				claimExpires > renewTo {
+				renewTo = claimExpires
+			}
 			if sameTaskDescription(existing, merged) {
+				if renewTo > existing.ClaimExpiresAt {
+					if _, err := tx.ExecContext(ctx, `UPDATE tasks SET claim_expires_at=? WHERE task_id=? AND state=? AND epoch=? AND claim_token_hash=?`,
+						renewTo, existing.TaskID, existing.State, existing.Epoch, existing.ClaimTokenHash); err != nil {
+						return err
+					}
+				}
 				return nil
 			}
 			newUpdated := existing.UpdatedAt
 			if updated > newUpdated {
 				newUpdated = updated
 			}
-			if _, err := tx.ExecContext(ctx, `UPDATE tasks SET trace_id=?, source=?, lane_id=?, session_id=?, instance_id=?, sla_deadline_at=?, executor_role=?, executor_demoted_to=?, title=?, repo=?, branch=?, marker=?, head_sha=?, updated_at=?, metadata_json=? WHERE task_id=?`,
-				merged.TraceID, merged.Source, merged.LaneID, merged.SessionID, merged.InstanceID, merged.SLADeadlineAt,
+			if _, err := tx.ExecContext(ctx, `UPDATE tasks SET trace_id=?, source=?, lane_id=?, session_id=?, instance_id=?, sla_deadline_at=?, claim_expires_at=?, executor_role=?, executor_demoted_to=?, title=?, repo=?, branch=?, marker=?, head_sha=?, updated_at=?, metadata_json=? WHERE task_id=?`,
+				merged.TraceID, merged.Source, merged.LaneID, merged.SessionID, merged.InstanceID, merged.SLADeadlineAt, renewTo,
 				merged.ExecutorRole, merged.ExecutorDemotedTo, merged.Title, merged.Repo, merged.Branch, merged.Marker, merged.HeadSHA, newUpdated, merged.MetadataJSON, existing.TaskID); err != nil {
 				return err
 			}
@@ -445,7 +472,10 @@ func (s *Store) ExportTaskPlan(ctx context.Context, opts TaskPlanOptions) (strin
 		if it.Done {
 			box = "[x]"
 		}
-		fmt.Fprintf(&b, "- %s %s — state=%s task_id=%s epoch=%d", box, it.Title, it.State, it.TaskID, it.Epoch)
+		// attempts=epoch: the declared epoch_projection (each claim
+		// advances epoch), so this export can feed `tasks db shadow
+		// -plan` as a true diff left side instead of UNKNOWN.
+		fmt.Fprintf(&b, "- %s %s — state=%s task_id=%s epoch=%d attempts=%d", box, it.Title, it.State, it.TaskID, it.Epoch, it.Epoch)
 		if it.Owner != "" {
 			fmt.Fprintf(&b, " owner=%s", it.Owner)
 		}
