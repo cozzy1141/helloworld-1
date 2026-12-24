@@ -217,6 +217,14 @@ type BackendStatus struct {
 	FailedAt int64  `json:"failed_at,omitempty"` // 最近一次监听失败时间（unix 秒）
 	Reject   string `json:"reject,omitempty"`    // 最近一次 REGISTER 被拒原因
 	RejectAt int64  `json:"reject_at,omitempty"`
+	// AgentRegistered/ZstdNegotiated 是 §1.2 启用真行探针口：该后端当前
+	// 注册 agent 是否挂载、是否已协商 stream-level zstd（relay mode=on 且
+	// 注册声明 zstd 版本匹配，源头是 agent.zstd）。不带 omitempty，false
+	// 显式落盘；旧 relay 缺字段时探针须判 UNKNOWN，不得默认 true。
+	// agent_registered=true 且 zstd_negotiated=false = 旧客户端/未协商，
+	// 双 false = 无 agent 挂载。
+	AgentRegistered bool `json:"agent_registered"`
+	ZstdNegotiated  bool `json:"zstd_negotiated"`
 }
 
 // StreamDropStats 是 RELAY-STREAM-DROP 的累计口径（进程内单调递增，重启清零）。
@@ -1349,9 +1357,15 @@ func (s *Server) BackendStatuses() []BackendStatus {
 	for name, r := range s.rejects {
 		rejects[name] = r
 	}
+	// 已注册 agent 也必须有一行：只有监听/失败/拒绝集合时，挂载了 agent
+	// 但监听规格未同步的后端在状态里完全缺席，zstd 协商无从探。
+	agentZstd := make(map[string]bool, len(s.agents))
+	for name, ag := range s.agents {
+		agentZstd[name] = ag.zstd
+	}
 	s.mu.RUnlock()
 
-	names := make(map[string]bool, len(listening)+len(fails)+len(conflicts)+len(rejects))
+	names := make(map[string]bool, len(listening)+len(fails)+len(conflicts)+len(rejects)+len(agentZstd))
 	for name := range listening {
 		names[name] = true
 	}
@@ -1365,6 +1379,9 @@ func (s *Server) BackendStatuses() []BackendStatus {
 		if name != "" {
 			names[name] = true
 		}
+	}
+	for name := range agentZstd {
+		names[name] = true
 	}
 	out := make([]BackendStatus, 0, len(names))
 	for name := range names {
@@ -1390,6 +1407,10 @@ func (s *Server) BackendStatuses() []BackendStatus {
 		if r, ok := rejects[name]; ok {
 			st.Reject = r.reason
 			st.RejectAt = r.at.Unix()
+		}
+		if z, ok := agentZstd[name]; ok {
+			st.AgentRegistered = true
+			st.ZstdNegotiated = z
 		}
 		out = append(out, st)
 	}
@@ -1977,11 +1998,13 @@ type AgentView struct {
 	UptimeS  int64  `json:"uptime_s"`
 	Mux      int    `json:"mux"`
 	CloseFIN bool   `json:"close_fin"`
-	Streams  int    `json:"streams"`
-	Opened   uint64 `json:"opened"`
-	RTTMs    int64  `json:"rtt_ms"`
-	BytesIn  uint64 `json:"bytes_in"`
-	BytesOut uint64 `json:"bytes_out"`
+	// ZstdNegotiated：本次注册是否已协商 stream-level zstd（agent.zstd）。
+	ZstdNegotiated bool   `json:"zstd_negotiated"`
+	Streams        int    `json:"streams"`
+	Opened         uint64 `json:"opened"`
+	RTTMs          int64  `json:"rtt_ms"`
+	BytesIn        uint64 `json:"bytes_in"`
+	BytesOut       uint64 `json:"bytes_out"`
 }
 
 // Agents 返回当前挂载的执行端，按名字排序。
@@ -1994,7 +2017,7 @@ func (s *Server) Agents() []AgentView {
 			Name: a.name, Remote: a.remote,
 			Since:   a.since.Format(time.RFC3339),
 			UptimeS: int64(time.Since(a.since).Seconds()),
-			Mux:     muxVer(st.V2), CloseFIN: a.closeFIN, Streams: st.Streams, Opened: st.Opened,
+			Mux:     muxVer(st.V2), CloseFIN: a.closeFIN, ZstdNegotiated: a.zstd, Streams: st.Streams, Opened: st.Opened,
 			RTTMs:   st.RTT.Milliseconds(),
 			BytesIn: st.BytesIn, BytesOut: st.BytesOut,
 		})
@@ -2002,6 +2025,21 @@ func (s *Server) Agents() []AgentView {
 	s.mu.RUnlock()
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
+}
+
+// AgentsZstd 返回当前已协商 stream-level zstd 的 agent 数（group 级探针
+// 计数，与 relay-status groups[].agents_zstd、/v1/stats agents_zstd 同名）。
+// 0 是实测零（无 agent 或全部未协商）；旧 relay 缺字段才是 UNKNOWN。
+func (s *Server) AgentsZstd() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	n := 0
+	for _, ag := range s.agents {
+		if ag.zstd {
+			n++
+		}
+	}
+	return n
 }
 
 func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
@@ -2054,6 +2092,7 @@ type StatsView struct {
 	PID             int                     `json:"pid"`
 	Enabled         bool                    `json:"enabled"`
 	Agents          int                     `json:"agents"`
+	AgentsZstd      int                     `json:"agents_zstd"`
 	Backends        []string                `json:"backends"`
 	BackendStates   []BackendStatus         `json:"backend_states,omitempty"`
 	StreamDrops     StreamDropStats         `json:"stream_drops"`
@@ -2072,6 +2111,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		PID:             os.Getpid(),
 		Enabled:         s.Enabled(),
 		Agents:          len(s.Agents()),
+		AgentsZstd:      s.AgentsZstd(),
 		Backends:        s.BackendNames(),
 		BackendStates:   s.BackendStatuses(),
 		StreamDrops:     s.StreamDropStats(),

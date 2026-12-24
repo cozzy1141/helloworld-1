@@ -59,6 +59,60 @@ type GitRelay struct {
 	cacheMu   sync.Mutex
 	cacheDirs map[string]string
 	fetchMu   sync.Mutex
+	// Direct-fetch enforce gate (config.direct_fetch_enforce, default off).
+	// While off the relay forwards fetch exactly as before, even when the
+	// direct-fetch exchange is enabled: arming enforcement is a separate,
+	// separately reversible operator decision. While on, fetch endpoints
+	// (info/refs?service=git-upload-pack and git-upload-pack) for a
+	// repository in directFetchRepos are refused before any upstream hop, so
+	// no packfile crosses the broker. Push endpoints are never refused by
+	// this gate: push-direct is not wired yet and refusing receive-pack
+	// would break every session push. gateMu guards both fields so the
+	// switch can be flipped for rollback without a data race.
+	gateMu           sync.RWMutex
+	directFetchGate  bool
+	directFetchRepos map[string]int64
+}
+
+// SetDirectFetchEnforce arms or disarms the fetch refusal gate. A nil repos
+// map selects the default direct-fetch repository table
+// (defaultDirectFetchRepoIDs); EnableDirectFetch passes the exchange's own
+// table so the gate and the mint path can never disagree about which
+// repositories have a direct path.
+func (g *GitRelay) SetDirectFetchEnforce(on bool, repos map[string]int64) {
+	if repos == nil {
+		repos = defaultDirectFetchRepoIDs()
+	}
+	g.gateMu.Lock()
+	g.directFetchGate = on
+	g.directFetchRepos = repos
+	g.gateMu.Unlock()
+}
+
+// directFetchRefusal returns the denial for a fetch route the enforce gate
+// refuses, or nil when the request may proceed: gate off, a push route, or a
+// repository with no direct path (broker fetch stays its only route).
+func (g *GitRelay) directFetchRefusal(rt *gitRoute) *Denial {
+	if rt.op != OpFetch {
+		return nil
+	}
+	g.gateMu.RLock()
+	on, repos := g.directFetchGate, g.directFetchRepos
+	g.gateMu.RUnlock()
+	if !on {
+		return nil
+	}
+	owner, name, ok := splitDirectFetchRepo(rt.repo)
+	if !ok {
+		return nil
+	}
+	if id, mapped := repos[strings.ToLower(owner+"/"+name)]; !mapped || id <= 0 {
+		return nil
+	}
+	return &Denial{
+		Code: CodeDirectFetchRequired, Entry: rt.entryName, Op: OpFetch, Scope: rt.repo,
+		Hint: "fetch for this repository must go direct to GitHub via the direct-fetch exchange; broker-relayed fetch is disabled",
+	}
 }
 
 // NewGitRelay builds the relay over a capability store and a set of entries.
@@ -217,6 +271,17 @@ func (g *GitRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		cap, d = g.store.Authorize(token, rt.entryName, rt.repo, rt.op, "")
 	}
 	if d != nil {
+		g.deny(w, cap, d, r)
+		return
+	}
+
+	// Direct-fetch enforce gate: after authorization (so the denial is
+	// attributed to the session in the traffic.git row and an unauthorized
+	// request still gets its authorization denial), before any body read or
+	// upstream hop (so no packfile bytes cross the broker in either
+	// direction). Fetch only; push keeps the broker path until push-direct
+	// is wired.
+	if d = g.directFetchRefusal(rt); d != nil {
 		g.deny(w, cap, d, r)
 		return
 	}

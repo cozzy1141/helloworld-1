@@ -239,11 +239,12 @@ func main() {
 	if cfg.DirectFetch {
 		if err := srv.EnableDirectFetch(credbroker.DirectFetchConfig{
 			APIBaseURL: cfg.DirectFetchAPIBase,
+			Enforce:    cfg.DirectFetchEnforce,
 		}); err != nil {
 			log.Printf("cred-broker: direct-fetch plane: %v", err)
 			os.Exit(1)
 		}
-		log.Printf("cred-broker: direct-fetch exchange enabled (POST %s, entry=%s)", credbroker.DirectFetchPath, credbroker.DirectFetchEntry)
+		log.Printf("cred-broker: direct-fetch exchange enabled (POST %s, entry=%s, enforce=%v)", credbroker.DirectFetchPath, credbroker.DirectFetchEntry, cfg.DirectFetchEnforce)
 	}
 
 	// Admin plane: unix socket only, 0600. Remove a stale socket first, but

@@ -100,6 +100,12 @@ func (s *Server) EnableDirectFetch(cfg DirectFetchConfig) error {
 	df.store = s.Store
 	s.DirectFetch = df
 	s.Store.AddRevokeHook(df.RevokeCapability)
+	if cfg.Enforce {
+		// Arm the relay refusal gate with the exchange's own repository
+		// table, so mint and refusal can never disagree about which
+		// repositories have a direct path.
+		s.Git.SetDirectFetchEnforce(true, df.repoIDs)
+	}
 	return nil
 }
 
